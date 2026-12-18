@@ -333,17 +333,19 @@ func runSoftKvmTests() {
         try kvmExpectNear(enter.entryX, 6.0, tolerance: 0.1, "entryX clamped 6pt inside left edge")
         try kvmExpectNear(enter.entryY, 1280.0, tolerance: 1.0, "physical mm vertical midpoint mapping")
 
-        // Toggling OFF while crossed MUST keep control on Peer (cursor locked on peer)!
-        let lockOnPeerEffects = macSM.toggleCrossingMode(context: macCtx, cursor: CGPoint(x: 1280, y: 720), nowMs: 1150)
+        // In v2 symmetric mode, Cursor Lock freezes seam crossing while keeping focus on Peer!
+        let lockOnPeerEffects = macSM.toggleCursorLock(context: macCtx, nowMs: 1150)
         try kvmExpectEqual(macSM.state, .crossedToPeer(sessionId: sid))
         try kvmExpectEqual(macSM.isCrossingToggleActive, false)
         try kvmExpectEqual(macSM.isCursorLockedOnPeer, true)
         try kvmExpect(lockOnPeerEffects.contains {
-            if case .sendKeyUpSweep = $0 { return true }
+            if case .sendControlSync(let p) = $0 {
+                return p.action == KvmControlSyncPayload.actionCrossingModeSync && p.cursorLockedOnPeer == true
+            }
             return false
-        }, "locking on peer must send KeyUpSweep to prevent stuck modifier keys")
+        }, "cursor lock must broadcast crossing_mode_sync(cursorLockedOnPeer: true)")
 
-        // Simulate peer side receiving CrossEnter, then Master toggling ON again to unlock return!
+        // Simulate peer side receiving CrossEnter, then unlocking cursor lock!
         let winCtx = SoftKvmContext(
             isEnabled: true,
             isPeerConnected: true,
@@ -357,11 +359,12 @@ func runSoftKvmTests() {
         )
         var winSM = SoftKvmStateMachine()
         let winEnterEffects = winSM.handleIncomingCrossEnter(enter, context: winCtx, nowMs: 1110)
-        try kvmExpectEqual(winSM.state, .controlledByPeer(sessionId: sid))
+        try kvmExpectEqual(winSM.state, .pooledLocalFocus)
+        try kvmExpectEqual(winSM.activeSessionId, sid)
         try kvmExpect(winEnterEffects.contains(.warpLocalCursor(to: CGPoint(x: enter.entryX, y: enter.entryY))))
 
-        // Master toggles ON again -> unlocks shared seam & emits crossing_mode_sync + keepalive batch
-        let rearmEffects = macSM.toggleCrossingMode(context: macCtx, cursor: CGPoint(x: 1280, y: 720), nowMs: 1200)
+        // Unlock cursor lock -> unlocks shared seam & emits crossing_mode_sync + keepalive batch
+        let rearmEffects = macSM.toggleCursorLock(context: macCtx, nowMs: 1200)
         try kvmExpectEqual(macSM.isCrossingToggleActive, true)
         try kvmExpectEqual(macSM.isCursorLockedOnPeer, false)
         guard let rearmBatch = rearmEffects.compactMap({ effect -> KvmInputBatch? in
@@ -634,7 +637,8 @@ func runSoftKvmTests() {
         _ = slaveSM.handleIncomingInputBatch(batch, context: slaveCtx, nowMs: 2050)
         // 3550 - 2050 = 1500ms (not expired yet)
         try kvmExpect(slaveSM.tick(nowMs: 3550, context: slaveCtx).isEmpty)
-        try kvmExpectEqual(slaveSM.state, .controlledByPeer(sessionId: 7))
+        try kvmExpectEqual(slaveSM.state, .pooledLocalFocus)
+        try kvmExpectEqual(slaveSM.activeSessionId, 7)
 
         // 3551 - 2050 = 1501ms (> 1500ms -> watchdog triggers sweep + emergency_reclaim to rescue peer cursor!)
         let wdEffects = slaveSM.tick(nowMs: 3551, context: slaveCtx)
@@ -904,7 +908,8 @@ func runSoftKvmTests() {
             nowMs: 210
         )
         _ = controlledSM.handleControlledCursorAt(CGPoint(x: -12, y: 1270), delta: CGVector(dx: 8, dy: 0), context: controlledCtx, nowMs: 220)
-        try kvmExpectEqual(controlledSM.state, .controlledByPeer(sessionId: 88))
+        try kvmExpectEqual(controlledSM.state, .pooledLocalFocus)
+        try kvmExpectEqual(controlledSM.activeSessionId, 88)
         let returnEffects = controlledSM.handleControlledCursorAt(CGPoint(x: 18, y: 1295), delta: CGVector(dx: 30, dy: 25), context: controlledCtx, nowMs: 235)
         try kvmExpectEqual(controlledSM.state, .locked, "controlled single-frame internal seam jump must return cleanly")
         try kvmExpect(returnEffects.contains {
@@ -942,8 +947,8 @@ func runSoftKvmTests() {
         let moveBatchWhileOpen = sm.buildOutgoingBatch(events: [.mouseMove(dx: 10, dy: 0)], swapCmdCtrl: true, nowMs: 120)
         try kvmExpectEqual(moveBatchWhileOpen?.flags.contains(.crossingArmedOnRemote), true)
 
-        // 跨屏中按 Toggle 关闭 -> 不拉回光标，锁定在被控端并发出 KeyUpSweep + crossing_mode_sync + keepalive
-        let disarmedEffects = sm.toggleCrossingMode(context: ctx, cursor: CGPoint(x: 2559, y: 720), nowMs: 350)
+        // 跨屏中触发 Cursor Lock -> 不拉回光标，锁定在当前屏并发出 crossing_mode_sync + keepalive
+        let disarmedEffects = sm.toggleCursorLock(context: ctx, nowMs: 350)
         try kvmExpectEqual(sm.state, .crossedToPeer(sessionId: sid))
         try kvmExpectEqual(sm.isCursorLockedOnPeer, true)
         try kvmExpectEqual(sm.isEffectiveCrossingArmedOnRemote, false)
@@ -955,8 +960,8 @@ func runSoftKvmTests() {
         }
         try kvmExpectEqual(disarmBatch.flags.contains(.crossingArmedOnRemote), false)
 
-        // 再次按 Toggle 打开 -> 重新解锁共享边允许推回！
-        let rearmEffects = sm.toggleCrossingMode(context: ctx, cursor: CGPoint(x: 2559, y: 720), nowMs: 400)
+        // 再次触发 Cursor Lock 解锁 -> 重新解锁共享边允许推回！
+        let rearmEffects = sm.toggleCursorLock(context: ctx, nowMs: 400)
         try kvmExpectEqual(sm.isCursorLockedOnPeer, false)
         try kvmExpectEqual(sm.isEffectiveCrossingArmedOnRemote, true)
         guard let rearmBatch = rearmEffects.compactMap({ fx -> KvmInputBatch? in
@@ -1071,36 +1076,32 @@ func runSoftKvmTests() {
         )
     }
 
-    // 15. ControlledByPeer strict role gating & >=1200ms remote-idle hardware takeover
-    test("Fix 6: 被控角色（Controlled）忽略本地穿越快捷键，且支持 1.2s 闲置接管与 3×Esc 紧急收回") {
+    // 15. v2 Symmetric Peer: legacy role=.controlled has full parity for Toggle OFF & 3×Esc reclaim
+    test("Fix 6 (v2 对等无主从): 旧 role=.controlled 亦具备完整对称 Toggle OFF 与 3×Esc 紧急收回能力") {
         let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
         let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 3840, boundsH: 2160, widthMm: 597, heightMm: 336)
         let macTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
         let winTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
-        let controlledCtx = SoftKvmContext(isEnabled: true, isPeerConnected: true, role: .controlled, localHostId: "MAC", peerHostName: "Win", localTopology: macTopo, peerTopology: winTopo)
+        let peerCtx = SoftKvmContext(isEnabled: true, isPeerConnected: true, role: .controlled, localHostId: "MAC", peerHostName: "Win", localTopology: macTopo, peerTopology: winTopo)
 
         var macSM = SoftKvmStateMachine()
-        // 1) Windows 跨入 Mac（Mac 角色为 .controlled），持续发送空 keepalive + 按住 Shift 键
+        // 1) Windows 跨入 Mac，持续发送空 keepalive + 按住 Shift 键
         let enter = KvmCrossEnterPayload(sessionId: 51, fromHostId: "WIN", targetDisplayKey: "mac-1", entryX: 400, entryY: 500, swapCmdCtrl: true, tsMs: 1000)
-        _ = macSM.handleIncomingCrossEnter(enter, context: controlledCtx, nowMs: 1000)
+        _ = macSM.handleIncomingCrossEnter(enter, context: peerCtx, nowMs: 1000)
         _ = macSM.handleIncomingInputBatch(
             KvmInputBatch(sessionId: 51, flags: [.swapCmdCtrl], events: [.key(hidUsage: HidKeyMap.Usage.leftShift, isDown: true)]),
-            context: controlledCtx,
+            context: peerCtx,
             nowMs: 1050
         )
         _ = macSM.handleIncomingInputBatch(
             KvmInputBatch(sessionId: 51, flags: [.keepalive, .swapCmdCtrl], events: []),
-            context: controlledCtx,
+            context: peerCtx,
             nowMs: 1200
         )
-        try kvmExpectEqual(macSM.state, .controlledByPeer(sessionId: 51))
+        try kvmExpectEqual(macSM.state, .pooledLocalFocus)
+        try kvmExpectEqual(macSM.activeSessionId, 51)
 
-        // 2) 被控角色下调用 toggleCrossingMode 必须被拒绝，绝不进入 armedLocal / crossedToPeer
-        let ignoredTriggerEffects = macSM.toggleCrossingMode(context: controlledCtx, cursor: CGPoint(x: 2555, y: 720), nowMs: 1210)
-        try kvmExpectEqual(ignoredTriggerEffects, [.notifyToggleRejected(.notController)], "controlled role must reject toggleCrossingMode")
-        try kvmExpectEqual(macSM.state, .controlledByPeer(sessionId: 51))
-
-        // 3) 3×Esc 紧急收回在被控态仍必须立即生效并清理按住的远端修饰键
+        // 2) v2 对等无主从：3×Esc 紧急收回立即生效并清理按住的远端修饰键
         _ = macSM.handleLocalEscapePress(isRepeat: false, nowMs: 1220)
         _ = macSM.handleLocalEscapePress(isRepeat: false, nowMs: 1320)
         let escReclaim = macSM.handleLocalEscapePress(isRepeat: false, nowMs: 1420)
@@ -1113,30 +1114,13 @@ func runSoftKvmTests() {
             return false
         })
 
-        // 4) 验证 >= 1200ms 远端仅发空 keepalive 无实质输入时，本地物理操作自动接管回 .locked
-        var idleSM = SoftKvmStateMachine()
-        _ = idleSM.handleIncomingCrossEnter(
-            KvmCrossEnterPayload(sessionId: 66, fromHostId: "WIN", targetDisplayKey: "mac-1", entryX: 300, entryY: 300, swapCmdCtrl: true, tsMs: 2000),
-            context: controlledCtx,
-            nowMs: 2000
-        )
-        // t = 2500ms (< 1200ms)：远端刚活动不久，本地轻微触碰不误抢
-        try kvmExpect(idleSM.handleLocalPhysicalActivityWhileControlled(isSignificant: true, nowMs: 2500).isEmpty)
-        try kvmExpectEqual(idleSM.state, .controlledByPeer(sessionId: 66))
-
-        // 远端持续发空 keepalive 到 t = 3300ms（距上次实质输入 1300ms >= 1200ms），但看门狗未超时
-        _ = idleSM.handleIncomingInputBatch(KvmInputBatch(sessionId: 66, flags: [.keepalive], events: []), context: controlledCtx, nowMs: 3250)
-        try kvmExpectEqual(idleSM.state, .controlledByPeer(sessionId: 66))
-
-        // 此时用户在 Mac 物理鼠标/键盘操作 -> 自动收回控制权并通知对端释放 ClipCursor！
-        let idleReclaim = idleSM.handleLocalPhysicalActivityWhileControlled(isSignificant: true, nowMs: 3300)
-        try kvmExpectEqual(idleSM.state, .locked)
-        try kvmExpect(idleReclaim.contains {
-            if case .sendControlSync(let p) = $0 {
-                return p.sessionId == 66 && p.action == KvmControlSyncPayload.actionEmergencyReclaim
-            }
-            return false
-        })
+        // 3) 即使传入旧 role=.controlled，本机也可直接 Toggle ON 进入 .pooledLocalFocus 再 Toggle OFF 退回 .locked
+        let toggleOnFx = macSM.toggleCrossingMode(context: peerCtx, cursor: CGPoint(x: 1200, y: 720), nowMs: 2000)
+        try kvmExpectEqual(macSM.state, .pooledLocalFocus)
+        try kvmExpect(toggleOnFx.contains(.notifyCrossingModeChanged(active: true, cursorLockedOnPeer: false, reason: "toggle_on")))
+        let toggleOffFx = macSM.toggleCrossingMode(context: peerCtx, cursor: CGPoint(x: 1200, y: 720), nowMs: 2050)
+        try kvmExpectEqual(macSM.state, .locked)
+        try kvmExpect(toggleOffFx.contains(.notifyCrossingModeChanged(active: false, cursorLockedOnPeer: false, reason: "toggle_off")))
     }
 
     // 16. Real 3-screen physical overlap seam strictness (no blind full-edge expansion, Bug 1B Core Fix)
@@ -1256,10 +1240,11 @@ func runSoftKvmTests() {
         _ = macMaster.toggleCrossingMode(context: SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: "MAC", localTopology: macTopo, peerTopology: winTopo), cursor: CGPoint(x: 2558, y: 720), nowMs: 400)
         _ = macMaster.handleLocalCursorMove(to: CGPoint(x: 2559.8, y: 720), delta: CGVector(dx: 6, dy: 0), context: SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: "MAC", localTopology: macTopo, peerTopology: winTopo), nowMs: 410)
         try kvmExpect(macMaster.state.isCrossedToPeer)
+        let activeCrossSid = macMaster.activeSessionId!
 
         // 假设对端处于 Locked 且超出 300ms 宽限期（t = 500ms）收到 Mac 发来的孤儿 0x32 包：
         let (_, orphanFx) = winSM.handleIncomingInputBatch(
-            KvmInputBatch(sessionId: 1, flags: [], events: [.mouseMove(dx: 10, dy: 2)]),
+            KvmInputBatch(sessionId: activeCrossSid, flags: [], events: [.mouseMove(dx: 10, dy: 2)]),
             context: enabledCtx,
             nowMs: 500
         )
@@ -1442,78 +1427,67 @@ func runSoftKvmTests() {
         ))
     }
 
-    // 20. Strict role hard-gating in SoftKvmStateMachine (Controller vs Controlled)
-    test("SoftKvmStateMachine 按角色硬门控（主控拒收入站控制、被控禁主动跨出且保留返回边缝）") {
+    // 20. v2 Roleless Parity in SoftKvmStateMachine (both legacy .controller and .controlled have 100% symmetric capabilities)
+    test("SoftKvmStateMachine v2 去角色化对等能力（任意角色均允许入站 CrossEnter、InputBatch、Toggle、跨出与切源移交）") {
         let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
         let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
         let macTopo = PeerHostTopology(hostId: "MAC-1", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
         let winTopo = PeerHostTopology(hostId: "WIN-1", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
 
-        let controllerCtx = SoftKvmContext(
+        let legacyCtrlCtx = SoftKvmContext(
             isEnabled: true, isPeerConnected: true, role: .controller,
             localHostId: "MAC-1", peerHostName: "Win", localTopology: macTopo, peerTopology: winTopo
         )
-        let controlledCtx = SoftKvmContext(
+        let legacySlaveCtx = SoftKvmContext(
             isEnabled: true, isPeerConnected: true, role: .controlled,
             localHostId: "MAC-1", peerHostName: "Win", localTopology: macTopo, peerTopology: winTopo
         )
 
-        // (a) Controller role: rejects incoming CrossEnter with emergency_reclaim & ignores incoming InputBatch
-        var ctrlSM = SoftKvmStateMachine()
+        // (a) 即使传入旧 role=.controller，亦完全接受入站 CrossEnter + InputBatch（不再拒收）
+        var peerA = SoftKvmStateMachine()
         let incomingEnter = KvmCrossEnterPayload(
             sessionId: 77, fromHostId: "WIN-1", targetDisplayKey: "mac-1",
             entryX: 10, entryY: 720, swapCmdCtrl: true, tsMs: 1000
         )
-        let rejectEffects = ctrlSM.handleIncomingCrossEnter(incomingEnter, context: controllerCtx, nowMs: 1000)
-        try kvmExpectEqual(ctrlSM.state, .locked, "controller must never enter controlledByPeer")
-        try kvmExpect(rejectEffects.contains(.sendControlSync(KvmControlSyncPayload(
-            sessionId: 77,
-            action: KvmControlSyncPayload.actionEmergencyReclaim,
-            targetDisplayKey: ""
-        ))), "controller rejecting CrossEnter must emit emergency_reclaim")
+        let enterEffects = peerA.handleIncomingCrossEnter(incomingEnter, context: legacyCtrlCtx, nowMs: 1000)
+        try kvmExpectEqual(peerA.state, .pooledLocalFocus)
+        try kvmExpectEqual(peerA.activeSessionId, 77)
+        try kvmExpect(enterEffects.contains(.warpLocalCursor(to: CGPoint(x: 10, y: 720))))
 
-        let (ignoredEvents, ignoredBatchFx) = ctrlSM.handleIncomingInputBatch(
+        let (injectedEvents, _) = peerA.handleIncomingInputBatch(
             KvmInputBatch(sessionId: 77, flags: [], events: [.mouseMove(dx: 12, dy: 5), .key(hidUsage: 0x04, isDown: true)]),
-            context: controllerCtx,
+            context: legacyCtrlCtx,
             nowMs: 1500
         )
-        try kvmExpect(ignoredEvents.isEmpty, "controller must never inject incoming input batch")
-        try kvmExpect(ignoredBatchFx.isEmpty, "controller must ignore incoming input batch completely")
+        try kvmExpectEqual(injectedEvents.count, 2)
 
-        // (b) Controlled role: rejects toggleCrossingMode, ignores handleLocalCursorMove, and triggerSwitchFocusHandoff
-        var slaveSM = SoftKvmStateMachine()
-        try kvmExpectEqual(slaveSM.toggleCrossingMode(context: controlledCtx, cursor: CGPoint(x: 2558, y: 720), nowMs: 2000), [.notifyToggleRejected(.notController)])
-        try kvmExpectEqual(slaveSM.state, .locked, "controlled role must never enter armedLocal or blockedNoPeerDisplay")
-        try kvmExpect(slaveSM.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 8, dy: 0), context: controlledCtx, nowMs: 2010).isEmpty)
-        try kvmExpectEqual(slaveSM.state, .locked)
-        try kvmExpect(slaveSM.triggerSwitchFocusHandoff(targetDisplayKey: "win-1", localCursor: CGPoint(x: 500, y: 500), context: controlledCtx, nowMs: 2020).isEmpty)
-        try kvmExpectEqual(slaveSM.state, .locked, "controlled role must ignore triggerSwitchFocusHandoff")
+        // (b) 即使传入旧 role=.controlled，亦完全允许 Toggle ON、跨出、切源移交与返回边缝
+        var peerB = SoftKvmStateMachine()
+        let toggleOnFx = peerB.toggleCrossingMode(context: legacySlaveCtx, cursor: CGPoint(x: 2550, y: 720), nowMs: 2000)
+        try kvmExpectEqual(peerB.state, .pooledLocalFocus)
+        try kvmExpect(toggleOnFx.contains(.notifyCrossingModeChanged(active: true, cursorLockedOnPeer: false, reason: "toggle_on")))
+        let crossOutFx = peerB.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 10, dy: 0), context: legacySlaveCtx, nowMs: 2010)
+        try kvmExpect(peerB.state.isPooledRemoteFocus)
+        try kvmExpect(crossOutFx.contains {
+            if case .sendCrossEnter = $0 { return true }
+            return false
+        })
 
-        // (c) Controlled role STILL accepts CrossEnter + InputBatch + armedRemoteReturn seam crossing back to controller!
-        let enterFx = slaveSM.handleIncomingCrossEnter(incomingEnter, context: controlledCtx, nowMs: 2100)
-        try kvmExpectEqual(slaveSM.state, .controlledByPeer(sessionId: 77))
-        try kvmExpect(enterFx.contains(.warpLocalCursor(to: CGPoint(x: 10, y: 720))))
-        let (injected, armFx) = slaveSM.handleIncomingInputBatch(
-            KvmInputBatch(sessionId: 77, flags: [.crossingArmedOnRemote], events: [.mouseMove(dx: 5, dy: 0)]),
-            context: controlledCtx,
-            nowMs: 2120
-        )
-        try kvmExpectEqual(injected.count, 1)
-        try kvmExpect(armFx.contains {
-            if case .updateOverlay(.armedRemoteReturn) = $0 { return true }
+        var peerC = SoftKvmStateMachine()
+        let handoffFx = peerC.triggerSwitchFocusHandoff(targetDisplayKey: "win-1", localCursor: CGPoint(x: 500, y: 500), context: legacySlaveCtx, nowMs: 2020)
+        try kvmExpect(peerC.state.isPooledRemoteFocus)
+        try kvmExpect(handoffFx.contains {
+            if case .sendControlSync(let p) = $0 { return p.action == KvmControlSyncPayload.actionSwitchFocusHandoff }
             return false
-        }, "controlled role must still illuminate return portal when controller arms return")
-        let returnFx = slaveSM.handleControlledCursorAt(
-            CGPoint(x: 2559.5, y: 720),
-            delta: CGVector(dx: 6, dy: 0),
-            context: controlledCtx,
-            nowMs: 2140
+        })
+
+        // (c) role_sync 控制报文静默忽略保兼容
+        let roleSyncFx = peerB.handleIncomingControlSync(
+            KvmControlSyncPayload(sessionId: 0, action: KvmControlSyncPayload.actionRoleSync, targetDisplayKey: "", controllerHostId: "WIN-1", roleUpdatedAtMs: 9999),
+            context: legacySlaveCtx,
+            nowMs: 2030
         )
-        try kvmExpectEqual(slaveSM.state, .locked)
-        try kvmExpect(returnFx.contains {
-            if case .sendCrossLeave(let leave) = $0 { return leave.sessionId == 77 }
-            return false
-        }, "controlled role must return cleanly across seam to controller")
+        try kvmExpect(roleSyncFx.isEmpty, "legacy role_sync must be silently ignored in v2")
     }
 
     // 21. Control TCP Socket QoS options (SO_NET_SERVICE_TYPE = NET_SERVICE_TYPE_AV & IP_TOS = IPTOS_LOWDELAY)
@@ -2211,11 +2185,13 @@ func runSoftKvmTests() {
         // 15ms 后发生 -3pt 轻微回跳（到 x=3.0）及再推 -3pt（到 x=0.0）：仍在 28ms 冷却窗内，0 单帧反弹！
         let kick1 = winSM.handleControlledCursorAt(CGPoint(x: 3.0, y: 720.0), delta: CGVector(dx: -3, dy: 0), context: winCtx, nowMs: 1025)
         try kvmExpect(kick1.isEmpty, "15ms -3pt kickback must be blocked by 28ms dwell guard")
-        try kvmExpectEqual(winSM.state, .controlledByPeer(sessionId: enter.sessionId))
+        try kvmExpectEqual(winSM.state, .pooledLocalFocus)
+        try kvmExpectEqual(winSM.activeSessionId, enter.sessionId)
 
         let kick2 = winSM.handleControlledCursorAt(CGPoint(x: 0.0, y: 720.0), delta: CGVector(dx: -3, dy: 0), context: winCtx, nowMs: 1030)
         try kvmExpect(kick2.isEmpty, "20ms kickback to x=0 must still be blocked by 28ms dwell guard")
-        try kvmExpectEqual(winSM.state, .controlledByPeer(sessionId: enter.sessionId))
+        try kvmExpectEqual(winSM.state, .pooledLocalFocus)
+        try kvmExpectEqual(winSM.activeSessionId, enter.sessionId)
 
         // 但若跨向另一侧（win-mid 右边界 -> mac-right），即使 < 28ms 也零限制立刻放行！
         let otherSideFx = winSM.handleControlledCursorAt(CGPoint(x: 2559.5, y: 720.0), delta: CGVector(dx: 10, dy: 0), context: winCtx, nowMs: 1026)
@@ -2251,7 +2227,7 @@ func runSoftKvmTests() {
             guard case .crossedToPeer(let sid) = macSM.state else {
                 throw SoftKvmTestError(description: "round \(round): Mac failed to cross to Win")
             }
-            try kvmExpectEqual(sid, UInt32(round))
+            try kvmExpectEqual(sid, UInt32(round + 1))
             var enterPayload: KvmCrossEnterPayload?
             var initKeepalive: KvmInputBatch?
             for e in crossFx {
@@ -2267,7 +2243,8 @@ func runSoftKvmTests() {
             t += 5
             _ = winSM.handleIncomingCrossEnter(enter, context: winCtx, nowMs: t)
             _ = winSM.handleIncomingInputBatch(ka, context: winCtx, nowMs: t)
-            try kvmExpectEqual(winSM.state, .controlledByPeer(sessionId: sid))
+            try kvmExpectEqual(winSM.state, .pooledLocalFocus)
+            try kvmExpectEqual(winSM.activeSessionId, sid)
 
             // Move >14pt into Win screen, then wait >=28ms and slide back to left edge
             t += 15
@@ -2392,7 +2369,8 @@ func runSoftKvmTests() {
             try kvmExpect(fx.isEmpty, "controlled jitter frame \(i) must never false-cross")
             t += 4
         }
-        try kvmExpectEqual(winSM.state, .controlledByPeer(sessionId: 1))
+        try kvmExpectEqual(winSM.state, .pooledLocalFocus)
+        try kvmExpectEqual(winSM.activeSessionId, 1)
 
         // (b) 主控端返回 .armedLocal 落地 x=2554pt，±3pt 贴边往复抖动 10,000 帧 0 误跨
         var macSM = SoftKvmStateMachine()
@@ -2467,8 +2445,8 @@ func runSoftKvmTests() {
         _ = sm.handleIncomingCrossLeave(KvmCrossLeavePayload(sessionId: sid1, returnDisplayKey: "mac-1", returnX: 2554, returnY: 720, reason: "edge_return"), context: ctx, nowMs: 1050)
         _ = sm.handleLocalCursorMove(to: CGPoint(x: 2530, y: 720), delta: CGVector(dx: -24, dy: 0), context: ctx, nowMs: 1065)
         _ = sm.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 30, dy: 0), context: ctx, nowMs: 1090)
-        let sid2 = sm.state.activeSessionId! // 2
-        try kvmExpectEqual(sid2, 2)
+        let sid2 = sm.state.activeSessionId!
+        try kvmExpectEqual(sid2, sid1 + 1)
 
         // (a) 过期 sessionId=1 的延迟 emergency_reclaim 必须被静默丢弃，绝不误杀新会话 #2！
         let staleFx = sm.handleIncomingControlSync(
@@ -2673,7 +2651,23 @@ func runSoftKvmTests() {
                 localHostId: "MAC", peerHostId: "WIN", peerConnected: true,
                 currentState: .locked, isKvmEnabled: true, persistentRole: .controlled
             ),
-            "WIN", "idle with KVM enabled follows 0x34 persistent controller role"
+            "MAC", "v2 roleless idle Locked state always uses local host that clicked calibrate"
+        )
+        try kvmExpectEqual(
+            SoftKvmCalibrationPolicy.resolveActiveDriverHostId(
+                localHostId: "MAC", peerHostId: "WIN", peerConnected: true,
+                currentState: .pooledLocalFocus, isKvmEnabled: true,
+                activeLeaseOwnerHostId: "WIN", activeFocusHostId: "MAC"
+            ),
+            "WIN", "pooled state prefers active MotionLease owner as calibration driver"
+        )
+        try kvmExpectEqual(
+            SoftKvmCalibrationPolicy.resolveActiveDriverHostId(
+                localHostId: "MAC", peerHostId: "WIN", peerConnected: true,
+                currentState: .pooledLocalFocus, isKvmEnabled: true,
+                activeLeaseOwnerHostId: nil, activeFocusHostId: "WIN"
+            ),
+            "WIN", "pooled state without active lease falls back to activeFocusHostId"
         )
         try kvmExpectEqual(
             SoftKvmCalibrationPolicy.resolveActiveDriverHostId(
@@ -2683,16 +2677,16 @@ func runSoftKvmTests() {
             "MAC", "idle with KVM disabled falls back to local driver"
         )
 
-        // 2) exitCalibrationSession 会话保留判定：仅 normal commit + KVM enabled + 未临时反转角色时保留
+        // 2) exitCalibrationSession 会话保留判定（v2 去角色化：仅 normal commit + KVM enabled）
         try kvmExpectEqual(
             SoftKvmCalibrationPolicy.shouldPreserveSessionOnCalibrationExit(
-                preserveRequested: true, isKvmEnabled: true, persistentRole: .controller, calibrationRoleOverride: .controller
+                preserveRequested: true, isKvmEnabled: true
             ),
             true
         )
         try kvmExpectEqual(
             SoftKvmCalibrationPolicy.shouldPreserveSessionOnCalibrationExit(
-                preserveRequested: true, isKvmEnabled: true, persistentRole: .controlled, calibrationRoleOverride: .controlled
+                preserveRequested: true, isKvmEnabled: true, persistentRole: .controller, calibrationRoleOverride: .controller
             ),
             true
         )
@@ -2707,12 +2701,6 @@ func runSoftKvmTests() {
                 preserveRequested: true, isKvmEnabled: false, persistentRole: .controller, calibrationRoleOverride: .controller
             ),
             false, "disabled KVM must not preserve session"
-        )
-        try kvmExpectEqual(
-            SoftKvmCalibrationPolicy.shouldPreserveSessionOnCalibrationExit(
-                preserveRequested: true, isKvmEnabled: true, persistentRole: .controlled, calibrationRoleOverride: .controller
-            ),
-            false, "temporarily inverted role must release on exit"
         )
 
         // 3) .crossedToPeer 正常退出关闭免按键：保留 .crossedToPeer 并下发 crossingArmedOnRemote=false 的 0x32
@@ -3473,7 +3461,7 @@ func runSoftKvmTests() {
             preserveLeftButtonInSweep: true
         )
         try kvmExpect(blockedLightTouch.isEmpty)
-        try kvmExpect(sm.state.isControlledByPeer)
+        try kvmExpect(sm.state.isPooledLocalFocus)
 
         // 紧贴右边（1919.8pt, dPerp=0.2 <= 0.5pt）单次小推 6pt (< 14pt)：仍被阻尼拦截
         let blockedSmallPush = sm.handleControlledCursorAt(
@@ -3485,7 +3473,7 @@ func runSoftKvmTests() {
             preserveLeftButtonInSweep: true
         )
         try kvmExpect(blockedSmallPush.isEmpty)
-        try kvmExpect(sm.state.isControlledByPeer)
+        try kvmExpect(sm.state.isPooledLocalFocus)
 
         // 150ms 窗口内再推 10pt（累计 16pt >= 14pt）：放行返回，且 Sweep 必须跳过 .left 仅释放 .right 与 A 键
         let crossedEffects = sm.handleControlledCursorAt(
@@ -3807,7 +3795,8 @@ func runSoftKvmTests() {
             context: slaveCtx,
             nowMs: 5020
         )
-        try kvmExpectEqual(sm.state, .controlledByPeer(sessionId: 19))
+        try kvmExpectEqual(sm.state, .pooledLocalFocus)
+        try kvmExpectEqual(sm.activeSessionId, 19)
 
         // 本机 Mac 失去最后一块活跃屏 -> 立即排空按住键 + 发送 emergency_reclaim + 退回 locked
         let macZeroTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 0, displays: [])
@@ -4388,53 +4377,54 @@ func runSoftKvmTests() {
             throw SoftKvmTestError(description: "expected CrossEnter")
         }
         _ = slave.handleIncomingCrossEnter(enterPayload, context: slaveCtx, nowMs: 1225)
-        try kvmExpectEqual(slave.state, .controlledByPeer(sessionId: sid))
-        // 在被控端向内移动 30pt 清掉防反弹门控
+        try kvmExpectEqual(slave.state, .pooledLocalFocus)
+        try kvmExpectEqual(slave.activeSessionId, sid)
+        // 向内移动 30pt 清掉防反弹门控
         _ = slave.handleControlledCursorAt(CGPoint(x: 36, y: 720), delta: CGVector(dx: 30, dy: 0), context: slaveCtx, nowMs: 1260)
 
-        // 转移 5：.crossedToPeer（开）+ Toggle -> 不拉回光标！锁定在被控端 + KeyUpSweep + 0x34(crossingActive=false, cursorLockedOnPeer=true)
-        let t5Fx = master.toggleCrossingMode(context: masterCtx, cursor: CGPoint(x: 1280, y: 720), nowMs: 1300)
+        // 转移 5 (v2 对称 Cursor Lock)：不拉回光标！锁定在当前屏幕 + 0x34(crossingActive=true, cursorLockedOnPeer=true)
+        let t5Fx = master.toggleCursorLock(context: masterCtx, nowMs: 1300)
         try kvmExpectEqual(master.state, .crossedToPeer(sessionId: sid), "must NOT pull cursor back when locking on peer")
         try kvmExpectEqual(master.isCrossingToggleActive, false)
         try kvmExpectEqual(master.isCrossingArmedOnRemote, false)
         try kvmExpectEqual(master.isCursorLockedOnPeer, true)
-        try kvmExpect(t5Fx.contains(.sendKeyUpSweep(KvmKeyUpSweepPayload(sessionId: sid, reason: "toggle_lock_on_peer"))))
-        try kvmExpect(t5Fx.contains(.notifyCrossingModeChanged(active: false, cursorLockedOnPeer: true, reason: "toggle_off")))
+        try kvmExpect(t5Fx.contains(.notifyCrossingModeChanged(active: true, cursorLockedOnPeer: true, reason: "cursor_lock")))
         guard let lockSync = t5Fx.compactMap({ fx -> KvmControlSyncPayload? in
             if case .sendControlSync(let p) = fx, p.action == KvmControlSyncPayload.actionCrossingModeSync { return p }
             return nil
         }).first else {
-            throw SoftKvmTestError(description: "expected 0x34 crossing_mode_sync on lock-on-peer")
+            throw SoftKvmTestError(description: "expected 0x34 crossing_mode_sync on cursor lock")
         }
-        try kvmExpectEqual(lockSync.crossingActive, false)
+        try kvmExpectEqual(lockSync.crossingActive, true)
         try kvmExpectEqual(lockSync.cursorLockedOnPeer, true)
 
-        // 被控端收到锁定同步后，即使光标大力推向共享边也绝不触发 CrossLeave！
+        // 对端收到锁定同步后，即使光标大力推向共享边也绝不触发穿越！
         let slaveLockFx = slave.handleIncomingControlSync(lockSync, context: slaveCtx, nowMs: 1305)
-        try kvmExpectEqual(slave.isRemoteCrossingActive, false)
+        try kvmExpectEqual(slave.isCursorLockedOnPeer, true)
         try kvmExpect(slaveLockFx.contains(.updateOverlay(.hidden)))
-        try kvmExpect(slaveLockFx.contains(.notifyCrossingModeChanged(active: false, cursorLockedOnPeer: true, reason: "toggle_off")))
+        try kvmExpect(slaveLockFx.contains(.notifyCrossingModeChanged(active: true, cursorLockedOnPeer: true, reason: "cursor_lock")))
         let blockedPushFx = slave.handleControlledCursorAt(CGPoint(x: 0.2, y: 720), delta: CGVector(dx: -20, dy: 0), context: slaveCtx, nowMs: 1320)
-        try kvmExpect(blockedPushFx.isEmpty, "cursor locked on peer must NOT cross back when pushing seam")
-        try kvmExpectEqual(slave.state, .controlledByPeer(sessionId: sid))
+        try kvmExpect(blockedPushFx.isEmpty, "cursor locked on screen must NOT cross back when pushing seam")
+        try kvmExpectEqual(slave.state, .pooledLocalFocus)
 
-        // 转移 6：.crossedToPeer（已锁定）+ Toggle -> 保持 .crossedToPeer，重新解锁共享边！
-        let t6Fx = master.toggleCrossingMode(context: masterCtx, cursor: CGPoint(x: 1280, y: 720), nowMs: 1400)
+        // 转移 6 (v2 解锁 Cursor Lock)：保持焦点不变，重新解锁共享边！
+        let t6Fx = master.toggleCursorLock(context: masterCtx, nowMs: 1400)
         try kvmExpectEqual(master.state, .crossedToPeer(sessionId: sid))
         try kvmExpectEqual(master.isCrossingToggleActive, true)
         try kvmExpectEqual(master.isCrossingArmedOnRemote, true)
         try kvmExpectEqual(master.isCursorLockedOnPeer, false)
-        try kvmExpect(t6Fx.contains(.notifyCrossingModeChanged(active: true, cursorLockedOnPeer: false, reason: "toggle_on")))
+        try kvmExpect(t6Fx.contains(.notifyCrossingModeChanged(active: true, cursorLockedOnPeer: false, reason: "cursor_unlock")))
         guard let unlockSync = t6Fx.compactMap({ fx -> KvmControlSyncPayload? in
             if case .sendControlSync(let p) = fx, p.action == KvmControlSyncPayload.actionCrossingModeSync { return p }
             return nil
         }).first else {
-            throw SoftKvmTestError(description: "expected 0x34 crossing_mode_sync on unlock-on-peer")
+            throw SoftKvmTestError(description: "expected 0x34 crossing_mode_sync on cursor unlock")
         }
         try kvmExpectEqual(unlockSync.crossingActive, true)
         try kvmExpectEqual(unlockSync.cursorLockedOnPeer, false)
         _ = slave.handleIncomingControlSync(unlockSync, context: slaveCtx, nowMs: 1405)
-        try kvmExpectEqual(slave.isRemoteCrossingActive, true)
+        try kvmExpectEqual(slave.isCursorLockedOnPeer, false)
+        try kvmExpectEqual(slave.isEdgeGlowAllowed, true)
 
         // 转移 4：解锁后推回共享边 -> 被控端发 CrossLeave，主控端回到 .armedLocal 且保持 isCrossingToggleActive=true（无重复通知）
         let returnFx = slave.handleControlledCursorAt(CGPoint(x: 0.2, y: 720), delta: CGVector(dx: -15, dy: 0), context: slaveCtx, nowMs: 1420)
@@ -4810,6 +4800,768 @@ func runSoftKvmTests() {
         try kvmExpectEqual(LocalSeamWarpEngine.isSuppressed(by: .armedLocal, isHittingCrossDeviceSeam: true), true, "hitting cross-device seam must yield local warp")
         try kvmExpectEqual(LocalSeamWarpEngine.isSuppressed(by: .crossedToPeer(sessionId: 1)), true)
         try kvmExpectEqual(LocalSeamWarpEngine.isSuppressed(by: .controlledByPeer(sessionId: 1)), true)
+    }
+
+    // MARK: - Symmetric KVM v2 (SYMMETRIC_KVM_SPEC §5.4 & §8.3 黄金向量与核心仲裁全量单测)
+
+    test("Golden Vector 1: 0x35 KvmClockSync 12B帧头+25B负载逐字节对齐、0x01/0x02心跳扩展与校准数学期望") {
+        let pong = PeerKvmClockSyncPacket.pong(
+            t1MonoUs: 1_000_000_000,
+            t2MonoUs: 1_500_000_220,
+            t3MonoUs: 1_500_000_240
+        )
+        let payload = pong.encode()
+        let expectedPayload = Data([
+            0x01,
+            0x00, 0x00, 0x00, 0x00, 0x3B, 0x9A, 0xCA, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x59, 0x68, 0x2F, 0xDC,
+            0x00, 0x00, 0x00, 0x00, 0x59, 0x68, 0x2F, 0xF0,
+        ])
+        try kvmExpectEqual(payload.count, 25)
+        try kvmExpectEqual(payload, expectedPayload, "0x35 25B payload must match Golden Vector 1 byte-for-byte")
+
+        let wireFrame = try PeerPlaintextFrameCodec.encode(
+            msgType: .kvmClockSync,
+            flags: 0,
+            streamId: 0,
+            seqLow32: 42,
+            payload: payload
+        )
+        let expectedHeader = Data([0x00, 0x00, 0x00, 0x19, 0x35, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2A])
+        try kvmExpectEqual(wireFrame.count, 37)
+        try kvmExpectEqual(Data(wireFrame.prefix(12)), expectedHeader, "0x35 12B header must match Golden Vector 1")
+        try kvmExpectEqual(Data(wireFrame.dropFirst(12)), expectedPayload)
+
+        let decodedPong = try PeerKvmClockSyncPacket.decode(payload)
+        try kvmExpectEqual(decodedPong, pong)
+
+        // Ping 往返与非法长度/类型拒绝
+        let ping = PeerKvmClockSyncPacket.ping(t1MonoUs: 987_654_321)
+        try kvmExpectEqual(try PeerKvmClockSyncPacket.decode(ping.encode()), ping)
+        do {
+            _ = try PeerKvmClockSyncPacket.decode(Data(repeating: 0, count: 24))
+            throw SoftKvmTestError(description: "expected invalidLength for 24B 0x35 payload")
+        } catch let err as PeerWireError {
+            try kvmExpectEqual(err, .invalidLength(24))
+        }
+
+        // Golden Vector 1 校准数学期望：t4 = 1_000_000_460 -> rtt = 440, offset = +500_000_000, ε = 250
+        var clock = PeerClockSync()
+        try kvmExpectEqual(clock.isSynchronized, false)
+        try kvmExpectEqual(clock.epsilonUs, 2_000, "bootstrap unsynchronized epsilon must be 2000us")
+        let accepted = clock.recordPong(
+            t1MonoUs: decodedPong.t1MonoUs,
+            t2MonoUs: decodedPong.t2MonoUs,
+            t3MonoUs: decodedPong.t3MonoUs,
+            t4MonoUs: 1_000_000_460
+        )
+        try kvmExpectEqual(accepted, true)
+        try kvmExpectEqual(clock.isSynchronized, true)
+        try kvmExpectEqual(clock.minRttUs, 440)
+        try kvmExpectEqual(clock.peerMinusLocalOffsetUs, 500_000_000)
+        try kvmExpectEqual(clock.epsilonUs, 250)
+
+        // 0x01/0x02 心跳 JSON 可选字段向后兼容
+        let legacyHbJson = Data(#"{"tsMs":1700000000000,"echoTsMs":1699999999990}"#.utf8)
+        let decodedLegacyHb = try JSONDecoder().decode(PeerHeartbeatPacket.self, from: legacyHbJson)
+        try kvmExpectEqual(decodedLegacyHb.tsMs, 1_700_000_000_000)
+        try kvmExpectEqual(decodedLegacyHb.kvmSymVer, nil)
+        try kvmExpectEqual(decodedLegacyHb.t1MonoUs, nil)
+
+        let v2Hb = PeerHeartbeatPacket(
+            tsMs: 1_700_000_000_100,
+            echoTsMs: 1_700_000_000_090,
+            kvmSymVer: 2,
+            t1MonoUs: 1_000_000_000,
+            t2MonoUs: 1_500_000_220,
+            t3MonoUs: 1_500_000_240
+        )
+        let decodedV2Hb = try JSONDecoder().decode(PeerHeartbeatPacket.self, from: try JSONEncoder().encode(v2Hb))
+        try kvmExpectEqual(decodedV2Hb, v2Hb)
+    }
+
+    test("Golden Vector 2: 0x32 KvmInputBatch v2 (60B 含时标与租约尾部) 逐字节对齐与 v1 (8+12N) 严格兼容") {
+        let trailer = KvmInputTimingTrailer(
+            baseUnifiedTsUs: 2_400_500_000,
+            leaseStartUnifiedTsUs: 2_400_500_000,
+            firstSourceSeq: 1024,
+            relOffsetUs: [0, 350]
+        )
+        let batch = KvmInputBatch(
+            sessionId: 0x0001_0007,
+            flags: [.swapCmdCtrl, .crossingArmedOnRemote, .hasTimingTrailer, .motionLeaseClaim, .senderClockSynced],
+            events: [
+                .mouseMove(dx: 12, dy: -5),
+                .key(hidUsage: 0x0004, isDown: true),
+            ],
+            timingTrailer: trailer
+        )
+        try kvmExpectEqual(batch.flags.rawValue, 0x003E)
+
+        let encodedPayload = try KvmInputBatchCodec.encode(batch)
+        let expectedPayload = Data([
+            // BatchHdr (8B)
+            0x00, 0x01, 0x00, 0x07, 0x00, 0x02, 0x00, 0x3E,
+            // Event 0 (12B): MouseMoveRelative dx=+12, dy=-5
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0xFF, 0xFF, 0xFF, 0xFB,
+            // Event 1 (12B): KeyEvent Down 'a' (0x0004)
+            0x04, 0x01, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            // Trailer (28B): baseUnifiedTsUs, leaseStartUnifiedTsUs, firstSourceSeq, relOffsetUs[0..1]
+            0x00, 0x00, 0x00, 0x00, 0x8F, 0x14, 0xB9, 0x20,
+            0x00, 0x00, 0x00, 0x00, 0x8F, 0x14, 0xB9, 0x20,
+            0x00, 0x00, 0x04, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x01, 0x5E,
+        ])
+        try kvmExpectEqual(encodedPayload.count, 60)
+        try kvmExpectEqual(encodedPayload, expectedPayload, "0x32 v2 60B payload must match Golden Vector 2 byte-for-byte")
+
+        let wireFrame = try PeerPlaintextFrameCodec.encode(
+            msgType: .kvmInputBatch,
+            flags: 0,
+            streamId: 0,
+            seqLow32: 108,
+            payload: encodedPayload
+        )
+        let expectedHeader = Data([0x00, 0x00, 0x00, 0x3C, 0x32, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x6C])
+        try kvmExpectEqual(Data(wireFrame.prefix(12)), expectedHeader, "0x32 v2 12B header must match Golden Vector 2")
+
+        let decoded = try KvmInputBatchCodec.decode(expectedPayload)
+        try kvmExpectEqual(decoded, batch)
+        try kvmExpectEqual(decoded.events[0].valX, 12)
+        try kvmExpectEqual(decoded.events[0].valY, -5)
+        try kvmExpectEqual(decoded.events[1].code, 0x0004)
+        try kvmExpectEqual(decoded.events[1].isKeyDown, true)
+        try kvmExpectEqual(decoded.timingTrailer?.eventUnifiedTsUs(at: 0), 2_400_500_000)
+        try kvmExpectEqual(decoded.timingTrailer?.eventSourceSeq(at: 0), 1024)
+        try kvmExpectEqual(decoded.timingTrailer?.eventUnifiedTsUs(at: 1), 2_400_500_350)
+        try kvmExpectEqual(decoded.timingTrailer?.eventSourceSeq(at: 1), 1025)
+
+        // v1 (0x0008 == 0) 严格 8 + 12N 兼容 + 错长拒绝
+        let v1Batch = KvmInputBatch(sessionId: 9, flags: [.swapCmdCtrl], events: [.mouseMove(dx: 3, dy: -4)])
+        let v1Data = try KvmInputBatchCodec.encode(v1Batch)
+        try kvmExpectEqual(v1Data.count, 20)
+        let v1Decoded = try KvmInputBatchCodec.decode(v1Data)
+        try kvmExpectEqual(v1Decoded.timingTrailer, nil)
+        try kvmExpectEqual(v1Decoded, v1Batch)
+
+        // 带 0x0008 但截断尾部的畸形帧必须抛出 lengthMismatch
+        var truncatedV2 = expectedPayload
+        truncatedV2.removeLast(4)
+        do {
+            _ = try KvmInputBatchCodec.decode(truncatedV2)
+            throw SoftKvmTestError(description: "expected lengthMismatch for truncated v2 batch")
+        } catch let err as KvmCodecError {
+            try kvmExpectEqual(err, .lengthMismatch(expected: 60, actual: 56))
+        }
+    }
+
+    test("Golden Vector 3: 0x34 KvmControlSync 对称合体开启 JSON 与 Mac 一步切入 PooledRemoteFocus 收敛") {
+        let gv3Json = Data("""
+        {
+          "sessionId": 19,
+          "action": "crossing_mode_sync",
+          "targetDisplayKey": "",
+          "crossingActive": true,
+          "cursorLockedOnPeer": false,
+          "reason": "toggle_on",
+          "epochMs": 1766047512340,
+          "pollingHz": 1000,
+          "kvmSymVer": 2,
+          "writerHostId": "b8c4e1a0-72f1-4d9a-9c10-001122334455",
+          "initiatorHostId": "b8c4e1a0-72f1-4d9a-9c10-001122334455",
+          "activeFocusHostId": "b8c4e1a0-72f1-4d9a-9c10-001122334455"
+        }
+        """.utf8)
+        let decoded = try JSONDecoder().decode(KvmControlSyncPayload.self, from: gv3Json)
+        try kvmExpectEqual(decoded.sessionId, 19)
+        try kvmExpectEqual(decoded.action, KvmControlSyncPayload.actionCrossingModeSync)
+        try kvmExpectEqual(decoded.crossingActive, true)
+        try kvmExpectEqual(decoded.cursorLockedOnPeer, false)
+        try kvmExpectEqual(decoded.reason, "toggle_on")
+        try kvmExpectEqual(decoded.epochMs, 1_766_047_512_340)
+        try kvmExpectEqual(decoded.pollingHz, 1000)
+        try kvmExpectEqual(decoded.kvmSymVer, 2)
+        try kvmExpectEqual(decoded.writerHostId, "b8c4e1a0-72f1-4d9a-9c10-001122334455")
+        try kvmExpectEqual(decoded.initiatorHostId, "b8c4e1a0-72f1-4d9a-9c10-001122334455")
+        try kvmExpectEqual(decoded.activeFocusHostId, "b8c4e1a0-72f1-4d9a-9c10-001122334455")
+
+        // 0x34 motion_lease_sync + 0x30/0x31 v2 可选字段往返编解码
+        let leaseSync = KvmControlSyncPayload(
+            sessionId: 19,
+            action: KvmControlSyncPayload.actionMotionLeaseSync,
+            targetDisplayKey: "",
+            kvmSymVer: 2,
+            leaseOwnerHostId: "a1111111-1111-4111-8111-111111111111",
+            leaseStartUnifiedTsUs: 2_400_500_000
+        )
+        try kvmExpectEqual(try JSONDecoder().decode(KvmControlSyncPayload.self, from: try JSONEncoder().encode(leaseSync)), leaseSync)
+
+        let v2Enter = KvmCrossEnterPayload(
+            sessionId: 20, fromHostId: "a111", targetDisplayKey: "win-1",
+            entryX: 6.0, entryY: 500.0, swapCmdCtrl: true, tsMs: 1_766_047_512_500,
+            unifiedTsUs: 2_400_500_000, leaseOwnerHostId: "a111", heldButtonsMask: 0x01
+        )
+        try kvmExpectEqual(try JSONDecoder().decode(KvmCrossEnterPayload.self, from: try JSONEncoder().encode(v2Enter)), v2Enter)
+
+        // 收敛断言：Mac (a111...) 在 Locked 收到 Win (b8c4...) 的 Golden Vector 3 -> 立即一步切入 PooledRemoteFocus 并隐藏停泊光标！
+        let macId = "a1111111-1111-4111-8111-111111111111"
+        let winId = "b8c4e1a0-72f1-4d9a-9c10-001122334455"
+        let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let macTopo = PeerHostTopology(hostId: macId, hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let winTopo = PeerHostTopology(hostId: winId, hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+        let macCtx = SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: macId, peerHostName: "Win", localTopology: macTopo, peerTopology: winTopo)
+
+        var macSM = SoftKvmStateMachine()
+        let savedCursor = CGPoint(x: 912, y: 640)
+        let fx = macSM.handleIncomingControlSync(decoded, context: macCtx, nowMs: 1_766_047_512_345, localCursor: savedCursor)
+        try kvmExpectEqual(macSM.state, .pooledRemoteFocus(sessionId: 19))
+        try kvmExpectEqual(macSM.ledger.poolMode, .pooledOpen)
+        try kvmExpectEqual(macSM.ledger.activeFocusHostId, winId)
+        try kvmExpectEqual(macSM.ledger.initiatorHostId, winId)
+        try kvmExpectEqual(macSM.ledger.preParkCursorPoint, savedCursor)
+        try kvmExpect(fx.contains(.captureLocalInput(anchorCenter: savedCursor)), "Mac must immediately hide and park cursor on peer Toggle ON")
+        try kvmExpect(fx.contains(.notifyCrossingModeChanged(active: true, cursorLockedOnPeer: false, reason: "toggle_on")))
+    }
+
+    test("PeerClockSync 16 样本最低 RTT 滤波、三档 ε (100/1600/20000us)、异构/同构基准轴与单调时钟桥") {
+        // 1. 16 样本环形窗 + 随机正向排队尖峰 (+500..+18000us) -> 精确锁定最小 RTT 样本
+        var sync = PeerClockSync()
+        let trueOffset: Int64 = -123_456_789
+        let syntheticSpikes: [(rtt: Int64, extraSkew: Int64)] = [
+            (8_400, 3_200), (4_200, 1_100), (15_000, 6_000), (2_400, 400),
+            (18_000, -7_500), (1_800, 200), (6_000, 1_800), (700, 15),   // index 7: min rtt = 700
+            (9_500, -2_000), (1_100, 90), (5_500, 900), (12_000, 4_000),
+            (3_300, -500), (900, 40), (7_100, 1_500), (1_400, -100),
+        ]
+        var baseT1: Int64 = 10_000_000
+        for item in syntheticSpikes {
+            let t1 = baseT1
+            let half = item.rtt / 2
+            let t2 = t1 + half + trueOffset + item.extraSkew
+            let t3 = t2 + 20
+            let t4 = t1 + item.rtt + 20
+            let ok = sync.recordPong(t1MonoUs: t1, t2MonoUs: t2, t3MonoUs: t3, t4MonoUs: t4)
+            try kvmExpectEqual(ok, true)
+            baseT1 += 25_000
+        }
+        try kvmExpectEqual(sync.sampleCount, 16)
+        try kvmExpectEqual(sync.minRttUs, 700)
+        try kvmExpectEqual(sync.peerMinusLocalOffsetUs, trueOffset + 15)
+        try kvmExpectEqual(sync.epsilonUs, 350) // floor(700 / 2) = 350
+
+        // 同最小 RTT 取最新到达样本
+        let newestT1: Int64 = baseT1
+        let okTie = sync.recordPong(
+            t1MonoUs: newestT1,
+            t2MonoUs: newestT1 + 350 + trueOffset + 2,
+            t3MonoUs: newestT1 + 370 + trueOffset + 2,
+            t4MonoUs: newestT1 + 720
+        )
+        try kvmExpectEqual(okTie, true)
+        try kvmExpectEqual(sync.minRttUs, 700)
+        try kvmExpectEqual(sync.peerMinusLocalOffsetUs, trueOffset + 2, "tie on minRtt must pick newest sample")
+
+        // 非法样本过滤：rtt < 0 / dwell < 0 / rtt > 200_000（窗非空）；窗空时允许 <= 500_000
+        try kvmExpectEqual(sync.recordPong(t1MonoUs: 1000, t2MonoUs: 2000, t3MonoUs: 1990, t4MonoUs: 1500), false, "t3 < t2 must drop")
+        try kvmExpectEqual(sync.recordPong(t1MonoUs: 1000, t2MonoUs: 2000, t3MonoUs: 2600, t4MonoUs: 1500), false, "negative rtt must drop")
+        try kvmExpectEqual(sync.recordPong(t1MonoUs: 1000, t2MonoUs: 1000, t3MonoUs: 1010, t4MonoUs: 201_011), false, "rtt > 200ms on non-empty window must drop")
+
+        var cold = PeerClockSync()
+        try kvmExpectEqual(cold.recordPong(t1MonoUs: 1000, t2MonoUs: 200_000, t3MonoUs: 200_010, t4MonoUs: 401_010), true, "bootstrap allows rtt <= 500ms")
+        try kvmExpectEqual(cold.minRttUs, 400_000)
+        try kvmExpectEqual(cold.epsilonUs, 4_000)
+
+        // 2. 三档 ε 断言：100us -> 250, 1600us -> 800, 20_000us -> 4000
+        for (rtt, expectedEps) in [(Int64(100), Int64(250)), (Int64(1_600), Int64(800)), (Int64(20_000), Int64(4_000))] {
+            var c = PeerClockSync()
+            _ = c.recordPong(t1MonoUs: 1_000_000, t2MonoUs: 1_000_000 + rtt / 2, t3MonoUs: 1_000_010 + rtt / 2, t4MonoUs: 1_000_010 + rtt)
+            try kvmExpectEqual(c.minRttUs, rtt)
+            try kvmExpectEqual(c.epsilonUs, expectedEps)
+        }
+
+        // 3. 权威统一时间轴映射：异构固定 Mac 为基准轴；同构小写 hostId 字典序较小为基准轴
+        var winClock = PeerClockSync()
+        _ = winClock.recordPong(t1MonoUs: 1_000_000, t2MonoUs: 6_000_200, t3MonoUs: 6_000_210, t4MonoUs: 1_000_410) // peer(Mac) - local(Win) = +5_000_000
+        try kvmExpectEqual(winClock.peerMinusLocalOffsetUs, 5_000_000)
+        // Win -> unified (Mac axis): local + 5_000_000
+        try kvmExpectEqual(winClock.localToUnifiedUs(2_000_000, localOs: "windows", peerOs: "macos", localHostId: "aaa-win", peerHostId: "zzz-mac"), 7_000_000)
+        // Mac -> unified (Mac axis): local + 0
+        try kvmExpectEqual(winClock.localToUnifiedUs(7_000_000, localOs: "macos", peerOs: "windows", localHostId: "zzz-mac", peerHostId: "aaa-win"), 7_000_000)
+        // 同构 Mac <-> Mac：小写 hostId 较小者为基准轴
+        try kvmExpectEqual(winClock.localToUnifiedUs(2_000_000, localOs: "macos", peerOs: "macos", localHostId: "AAA-MAC", peerHostId: "bbb-mac"), 2_000_000)
+        try kvmExpectEqual(winClock.localToUnifiedUs(2_000_000, localOs: "macos", peerOs: "macos", localHostId: "BBB-MAC", peerHostId: "aaa-mac"), 7_000_000)
+
+        // 4. monotonicNowUs() 单调非减与 cgEventTimestampToMonoUs 钳位 [now - 50_000, now]
+        let m1 = PeerClockSync.monotonicNowUs()
+        let m2 = PeerClockSync.monotonicNowUs()
+        try kvmExpect(m2 >= m1 && m1 > 0)
+        let clampedOld = PeerClockSync.cgEventTimestampToMonoUs(100_000_000, contNowNs: 5_000_000_000, absNowNs: 4_000_000_000, nowMonoUs: 5_000_000)
+        try kvmExpectEqual(clampedOld, 4_950_000, "old CGEvent timestamp must clamp to now - 50ms")
+        let clampedFuture = PeerClockSync.cgEventTimestampToMonoUs(4_900_000_000, contNowNs: 5_000_000_000, absNowNs: 4_000_000_000, nowMonoUs: 5_000_000)
+        try kvmExpectEqual(clampedFuture, 5_000_000, "future CGEvent timestamp must clamp to now")
+        let exactBridge = PeerClockSync.cgEventTimestampToMonoUs(3_995_000_000, contNowNs: 5_000_000_000, absNowNs: 4_000_000_000, nowMonoUs: 5_000_000)
+        try kvmExpectEqual(exactBridge, 4_995_000, "5ms-ago CGEvent timestamp must bridge exact cont-abs delta")
+    }
+
+    test("UnifiedEventPrecedence 异构 Mac-First 边界、同构小写 hostId 决胜与 500 组随机序列三元组严格全序等价性") {
+        let eps: Int64 = 300
+        // 1. 异构 Mac <-> Win：0, +ε, -ε 全部 Mac 优先；t_Win = t_Mac - (ε + 1) 时 Win 严格优先
+        for delta in [Int64(0), eps, -eps] {
+            let tMac: Int64 = 10_000 + delta
+            let tWin: Int64 = 10_000
+            let cmp = UnifiedEventPrecedence.compare(
+                tsA: tMac, osA: "macos", hostIdA: "zzz-mac", seqA: 5,
+                tsB: tWin, osB: "windows", hostIdB: "aaa-win", seqB: 1,
+                epsilonUs: eps
+            )
+            try kvmExpectEqual(cmp, .orderedAscending, "heterogeneous delta=\(delta) within ±ε must favor Mac")
+            let kMac = UnifiedEventPrecedence.sortKey(unifiedTsUs: tMac, isPriorityHost: true, sourceSeq: 5, epsilonUs: eps)
+            let kWin = UnifiedEventPrecedence.sortKey(unifiedTsUs: tWin, isPriorityHost: false, sourceSeq: 1, epsilonUs: eps)
+            try kvmExpect(UnifiedEventPrecedence.isSortKeyLess(kMac, kWin), "sortKey must match Mac-First at delta=\(delta)")
+        }
+
+        // t_Win = t_Mac - (ε + 1) -> Win strictly precedes Mac!
+        let cmpWinEarlier = UnifiedEventPrecedence.compare(
+            tsA: 10_000, osA: "macos", hostIdA: "zzz-mac", seqA: 1,
+            tsB: 10_000 - (eps + 1), osB: "windows", hostIdB: "aaa-win", seqB: 9,
+            epsilonUs: eps
+        )
+        try kvmExpectEqual(cmpWinEarlier, .orderedDescending, "t_Win = t_Mac - (ε+1) must strictly favor Win")
+        let kMacLate = UnifiedEventPrecedence.sortKey(unifiedTsUs: 10_000, isPriorityHost: true, sourceSeq: 1, epsilonUs: eps)
+        let kWinEarly = UnifiedEventPrecedence.sortKey(unifiedTsUs: 10_000 - (eps + 1), isPriorityHost: false, sourceSeq: 9, epsilonUs: eps)
+        try kvmExpect(UnifiedEventPrecedence.isSortKeyLess(kWinEarly, kMacLate))
+
+        // 2. 同构 Mac <-> Mac 与 Win <-> Win：<= ε 内按归一化小写 hostId 字典序决胜
+        try kvmExpectEqual(
+            UnifiedEventPrecedence.compare(
+                tsA: 5_200, osA: "macos", hostIdA: "AAA-MAC", seqA: 2,
+                tsB: 5_000, osB: "macos", hostIdB: "bbb-mac", seqB: 1,
+                epsilonUs: eps
+            ),
+            .orderedAscending
+        )
+        try kvmExpectEqual(
+            UnifiedEventPrecedence.compare(
+                tsA: 5_200, osA: "windows", hostIdA: "win-z", seqA: 1,
+                tsB: 5_000, osB: "windows", hostIdB: "WIN-A", seqB: 2,
+                epsilonUs: eps
+            ),
+            .orderedDescending
+        )
+
+        // 3. 500 组确定性伪随机双源交错事件序列：验证三元组严格全序（反自反/反对称/传递性）、与 compare 100% 等价及单源保序
+        var prng: UInt64 = 0x5EED_CAFE_1234_5678
+        func nextRand() -> UInt64 {
+            prng = prng &* 6364136223846793005 &+ 1442695040888963407
+            return prng
+        }
+        struct TestEv {
+            let isMac: Bool
+            let ts: Int64
+            let seq: UInt32
+            let key: (effectiveTsUs: Int64, prioRank: UInt8, seq: UInt32)
+        }
+        for round in 0..<500 {
+            let testEps = Int64(250 + (nextRand() % 3_751))
+            var macTs: Int64 = 1_000_000
+            var winTs: Int64 = 1_000_000
+            var macSeq: UInt32 = 1
+            var winSeq: UInt32 = 1
+            var events: [TestEv] = []
+            events.reserveCapacity(16)
+            for _ in 0..<16 {
+                let isMac = (nextRand() & 1) == 0
+                let step = Int64(nextRand() % 1_200)
+                if isMac {
+                    macTs += step
+                    let k = UnifiedEventPrecedence.sortKey(unifiedTsUs: macTs, isPriorityHost: true, sourceSeq: macSeq, epsilonUs: testEps)
+                    events.append(TestEv(isMac: true, ts: macTs, seq: macSeq, key: k))
+                    macSeq += 1
+                } else {
+                    winTs += step
+                    let k = UnifiedEventPrecedence.sortKey(unifiedTsUs: winTs, isPriorityHost: false, sourceSeq: winSeq, epsilonUs: testEps)
+                    events.append(TestEv(isMac: false, ts: winTs, seq: winSeq, key: k))
+                    winSeq += 1
+                }
+            }
+            let sorted = events.sorted { UnifiedEventPrecedence.isSortKeyLess($0.key, $1.key) }
+
+            // 验证单源严格保序
+            var lastMacSeq: UInt32 = 0
+            var lastWinSeq: UInt32 = 0
+            for e in sorted {
+                if e.isMac {
+                    try kvmExpect(e.seq > lastMacSeq, "round \(round): Mac per-source seq must strictly increase")
+                    lastMacSeq = e.seq
+                } else {
+                    try kvmExpect(e.seq > lastWinSeq, "round \(round): Win per-source seq must strictly increase")
+                    lastWinSeq = e.seq
+                }
+            }
+
+            // 验证排序后任意相邻及跨越对满足反自反、反对称、传递性，且与 compare() 100% 等价
+            for i in 0..<sorted.count {
+                try kvmExpect(!UnifiedEventPrecedence.isSortKeyLess(sorted[i].key, sorted[i].key), "irreflexivity")
+                for j in (i + 1)..<sorted.count {
+                    let a = sorted[i]
+                    let b = sorted[j]
+                    try kvmExpect(UnifiedEventPrecedence.isSortKeyLess(a.key, b.key), "transitivity/strict total order")
+                    try kvmExpect(!UnifiedEventPrecedence.isSortKeyLess(b.key, a.key), "antisymmetry")
+                    let pairCmp = UnifiedEventPrecedence.compare(
+                        tsA: a.ts, osA: a.isMac ? "macos" : "windows", hostIdA: a.isMac ? "mac" : "win", seqA: a.seq,
+                        tsB: b.ts, osB: b.isMac ? "macos" : "windows", hostIdB: b.isMac ? "mac" : "win", seqB: b.seq,
+                        epsilonUs: testEps
+                    )
+                    try kvmExpectEqual(pairCmp, .orderedAscending, "round \(round): sortKey order must be 100% equivalent to pairwise compare")
+                }
+            }
+        }
+    }
+
+    test("MotionLeaseArbiter 静止 0ms 获锁、飞行 RTT 窗内 Mac 抢占清理乐观键、<150ms 互斥与 2000ms 拖拽永不过期") {
+        var arbiter = MotionLeaseArbiter()
+        let eps: Int64 = 300
+        let raceWin: Int64 = 10_000
+
+        // 1. 静止态 Win 鼠 0ms 乐观获锁并按住左键 (buttonsMask = 0x01)
+        let d1 = arbiter.tryAcquireOrContinue(
+            candidateHostId: "WIN", candidateOs: "windows",
+            otherHostId: "MAC", otherOs: "macos",
+            eventUnifiedTsUs: 1_000, nowMonoUs: 50_000,
+            buttonsMaskAfter: 0x01, isPhysicalAction: true,
+            epsilonUs: eps, raceWindowUs: raceWin
+        )
+        try kvmExpectEqual(d1, .granted(isNewLease: true, preemptedHostId: nil, buttonsToReleaseForPreempted: 0))
+        try kvmExpectEqual(arbiter.activeHolder(atMonoUs: 50_000), "WIN")
+
+        // 2. 2ms 后 (52_000, 在 10ms 飞行 RTT 抢占窗内) 收到 Mac 起动包 t_Mac = 1_150 (|1150-1000| = 150 <= ε=300)
+        //    -> Mac 无感抢占并触发 Win 乐观左键 (0x01) 清理！
+        let d2 = arbiter.tryAcquireOrContinue(
+            candidateHostId: "MAC", candidateOs: "macos",
+            otherHostId: "WIN", otherOs: "windows",
+            eventUnifiedTsUs: 1_150, nowMonoUs: 52_000,
+            buttonsMaskAfter: 0x00, isPhysicalAction: true,
+            epsilonUs: eps, raceWindowUs: raceWin
+        )
+        try kvmExpectEqual(d2, .granted(isNewLease: true, preemptedHostId: "WIN", buttonsToReleaseForPreempted: 0x01))
+        try kvmExpectEqual(arbiter.activeHolder(atMonoUs: 52_000), "MAC")
+
+        // 3. Mac 持续每 100ms (< 150ms) 移动，期间 Win 鼠的移动/点击/滚轮 100% 返回 .swallowIgnore
+        for step in 1...5 {
+            let tMac = Int64(52_000 + step * 100_000)
+            let cont = arbiter.tryAcquireOrContinue(
+                candidateHostId: "MAC", candidateOs: "macos",
+                otherHostId: "WIN", otherOs: "windows",
+                eventUnifiedTsUs: tMac, nowMonoUs: tMac,
+                buttonsMaskAfter: 0x00, isPhysicalAction: true,
+                epsilonUs: eps, raceWindowUs: raceWin
+            )
+            try kvmExpect(cont.isGranted)
+
+            let winBlocked = arbiter.tryAcquireOrContinue(
+                candidateHostId: "WIN", candidateOs: "windows",
+                otherHostId: "MAC", otherOs: "macos",
+                eventUnifiedTsUs: tMac + 20_000, nowMonoUs: tMac + 20_000,
+                buttonsMaskAfter: 0x01, isPhysicalAction: true,
+                epsilonUs: eps, raceWindowUs: raceWin
+            )
+            try kvmExpect(winBlocked.isSwallowed, "non-holder mouse must be 100% swallowed during active <150ms motion")
+        }
+
+        // 4. 拖拽保锁：Mac 按住左键 (mask=0x01) 并静止停顿 2000ms (> 150ms) -> 租约绝不到期，Win 鼠仍被 100% 吞掉
+        let dragStartMono: Int64 = 1_000_000
+        _ = arbiter.tryAcquireOrContinue(
+            candidateHostId: "MAC", candidateOs: "macos",
+            otherHostId: "WIN", otherOs: "windows",
+            eventUnifiedTsUs: dragStartMono, nowMonoUs: dragStartMono,
+            buttonsMaskAfter: 0x01, isPhysicalAction: true,
+            epsilonUs: eps, raceWindowUs: raceWin
+        )
+        let duringLongDrag = dragStartMono + 2_000_000
+        try kvmExpectEqual(arbiter.activeHolder(atMonoUs: duringLongDrag), "MAC", "held button must keep lease alive indefinitely")
+        let winBlockedDuringDrag = arbiter.tryAcquireOrContinue(
+            candidateHostId: "WIN", candidateOs: "windows",
+            otherHostId: "MAC", otherOs: "macos",
+            eventUnifiedTsUs: duringLongDrag, nowMonoUs: duringLongDrag,
+            buttonsMaskAfter: 0x00, isPhysicalAction: true,
+            epsilonUs: eps, raceWindowUs: raceWin
+        )
+        try kvmExpect(winBlockedDuringDrag.isSwallowed)
+
+        // 5. 松开左键 (mask=0x00)，静默 149ms 仍保持持锁，满 150ms 后 Win 鼠首帧 0ms 无缝接棒！
+        _ = arbiter.tryAcquireOrContinue(
+            candidateHostId: "MAC", candidateOs: "macos",
+            otherHostId: "WIN", otherOs: "windows",
+            eventUnifiedTsUs: duringLongDrag, nowMonoUs: duringLongDrag,
+            buttonsMaskAfter: 0x00, isPhysicalAction: false,
+            epsilonUs: eps, raceWindowUs: raceWin
+        )
+        try kvmExpectEqual(arbiter.activeHolder(atMonoUs: duringLongDrag + 149_999), "MAC")
+        try kvmExpectEqual(arbiter.activeHolder(atMonoUs: duringLongDrag + 150_000), nil)
+
+        let winTakeover = arbiter.tryAcquireOrContinue(
+            candidateHostId: "WIN", candidateOs: "windows",
+            otherHostId: "MAC", otherOs: "macos",
+            eventUnifiedTsUs: duringLongDrag + 150_000, nowMonoUs: duringLongDrag + 150_000,
+            buttonsMaskAfter: 0x00, isPhysicalAction: true,
+            epsilonUs: eps, raceWindowUs: raceWin
+        )
+        try kvmExpectEqual(winTakeover, .granted(isNewLease: true, preemptedHostId: nil, buttonsToReleaseForPreempted: 0))
+        try kvmExpectEqual(arbiter.activeHolder(atMonoUs: duringLongDrag + 150_000), "WIN")
+
+        // 6. 跨屏显式继承 inheritLease 与 reset()
+        arbiter.inheritLease(holderHostId: "WIN", holderOs: "windows", leaseStartUnifiedTsUs: 9_000_000, nowMonoUs: 9_000_000, heldButtonsMask: 0x01)
+        try kvmExpectEqual(arbiter.activeHolder(atMonoUs: 15_000_000), "WIN")
+        arbiter.reset()
+        try kvmExpectEqual(arbiter.activeHolder(atMonoUs: 15_000_000), nil)
+    }
+
+    test("UnifiedKeyMergeQueue & PerSourceKeyTracker: 单盘 0ms 直通、双盘微滑窗定序、水位冲刷、跨盘修饰键 OR-Gate 与分源 Sweep") {
+        // 1. 动态 Δ_hold 预算断言：400us -> 2000us, 3000us -> 3000us, 20000us -> 8000us
+        try kvmExpectEqual(UnifiedKeyMergeQueue.holdWindowUs(minRttUs: 400), 2_000)
+        try kvmExpectEqual(UnifiedKeyMergeQueue.holdWindowUs(minRttUs: 3_000), 3_000)
+        try kvmExpectEqual(UnifiedKeyMergeQueue.holdWindowUs(minRttUs: 20_000), 8_000)
+
+        var queue = UnifiedKeyMergeQueue()
+        let eps: Int64 = 300
+        let rtt: Int64 = 1_000 // Δ_hold = 2_000us
+
+        // 2. 单盘快径：本机独自敲击 -> 0ms directPassthrough
+        let fast1 = queue.enqueue(
+            source: .local, hidUsage: 0x04, isDown: true,
+            unifiedTsUs: 1_000_000, sourceSeq: 1, isPriorityHost: true,
+            nowMonoUs: 1_000_000, epsilonUs: eps, minRttUs: rtt
+        )
+        guard case .directPassthrough(let p1) = fast1 else {
+            throw SoftKvmTestError(description: "single-keyboard first press must take 0ms directPassthrough")
+        }
+        try kvmExpectEqual(p1.hidUsage, 0x04)
+        try kvmExpect(queue.isEmpty)
+
+        // 间隔 > 500ms (600_000us) 后远端独自敲击 -> 同样 0ms directPassthrough！
+        let fast2 = queue.enqueue(
+            source: .remote, hidUsage: 0x05, isDown: true,
+            unifiedTsUs: 1_600_001, sourceSeq: 1, isPriorityHost: false,
+            nowMonoUs: 1_600_001, epsilonUs: eps, minRttUs: rtt
+        )
+        guard case .directPassthrough(let p2) = fast2 else {
+            throw SoftKvmTestError(description: "remote key >500ms after local must take 0ms directPassthrough")
+        }
+        try kvmExpectEqual(p2.hidUsage, 0x05)
+
+        // 3. 双盘 500ms 共现微滑窗定序：
+        //    先到达远端 Win 按键 'b' (0x05, t=2_000_000)，100us 后到达本机 Mac 按键 'a' (0x04, t=2_000_200, 落在 ε=300 内!)
+        //    -> 必须排为 Mac 'a' 在前，Win 'b' 在后！
+        let co1 = queue.enqueue(
+            source: .local, hidUsage: 0x06, isDown: true, // 'c' at 1_700_000 (within 500ms of remote 1_600_001)
+            unifiedTsUs: 1_700_000, sourceSeq: 2, isPriorityHost: true,
+            nowMonoUs: 1_700_000, epsilonUs: eps, minRttUs: rtt
+        )
+        guard case .buffered = co1 else {
+            throw SoftKvmTestError(description: "co-active local key within 500ms must enter merge queue")
+        }
+        _ = queue.drainReady(nowMonoUs: 1_703_000, minRttUs: rtt) // flush 'c'
+
+        let winB = queue.enqueue(
+            source: .remote, hidUsage: 0x05, isDown: true,
+            unifiedTsUs: 2_000_000, sourceSeq: 2, isPriorityHost: false,
+            nowMonoUs: 2_000_000, epsilonUs: eps, minRttUs: rtt
+        )
+        guard case .buffered(let ready0) = winB, ready0.isEmpty else {
+            throw SoftKvmTestError(description: "Win 'b' should wait in micro-window")
+        }
+        let macA = queue.enqueue(
+            source: .local, hidUsage: 0x04, isDown: true,
+            unifiedTsUs: 2_000_200, sourceSeq: 3, isPriorityHost: true,
+            nowMonoUs: 2_000_100, epsilonUs: eps, minRttUs: rtt
+        )
+        // 注意：Mac 'a' 的 sortKey=(1_999_900, 0, 3) < Win 'b' 水位 (2_000_000, 1, 2) -> 对立源水位超越提前 0 等待冲刷出 Mac 'a'！
+        guard case .buffered(let earlyFlushed) = macA else {
+            throw SoftKvmTestError(description: "expected buffered result on Mac 'a'")
+        }
+        try kvmExpectEqual(earlyFlushed.map(\.hidUsage), [0x04], "opposite-source watermark overtake must flush Mac 'a' immediately ahead of Win 'b'")
+
+        // 到期 Δ_hold=2000us 后冲刷出 Win 'b'
+        try kvmExpect(queue.drainReady(nowMonoUs: 2_001_999, minRttUs: rtt).isEmpty)
+        let expiredFlushed = queue.drainReady(nowMonoUs: 2_002_000, minRttUs: rtt)
+        try kvmExpectEqual(expiredFlushed.map(\.hidUsage), [0x05])
+
+        // 4. PerSourceKeyTracker 跨盘修饰键 OR-Gate 并集与分源/全量 Sweep
+        var tracker = PerSourceKeyTracker()
+        // 盘 A 按住 LeftShift -> 发射 OS Down(Shift)
+        let s1 = tracker.onKey(source: .local, hidUsage: HidKeyMap.Usage.leftShift, isDown: true)
+        try kvmExpectEqual(s1.shouldEmitOsEvent, true)
+        try kvmExpectEqual(s1.emitIsDown, true)
+        try kvmExpectEqual(s1.unionModifiers, [HidKeyMap.Usage.leftShift])
+
+        // 盘 B 敲 'a' -> unionModifiers 仍含 LeftShift，可合成大写 'A'
+        let s2 = tracker.onKey(source: .remote, hidUsage: 0x04, isDown: true)
+        try kvmExpectEqual(s2.shouldEmitOsEvent, true)
+        try kvmExpectEqual(s2.unionModifiers, [HidKeyMap.Usage.leftShift])
+
+        // 盘 B 也按住 LeftShift -> OR-Gate 抑制重复 OS Shift Down！
+        let s3 = tracker.onKey(source: .remote, hidUsage: HidKeyMap.Usage.leftShift, isDown: true)
+        try kvmExpectEqual(s3.shouldEmitOsEvent, false, "second keyboard pressing same modifier must not emit duplicate OS Down")
+
+        // 盘 A 先松开 LeftShift -> 盘 B 仍按住，绝不发 OS Shift Up！
+        let s4 = tracker.onKey(source: .local, hidUsage: HidKeyMap.Usage.leftShift, isDown: false)
+        try kvmExpectEqual(s4.shouldEmitOsEvent, false, "releasing modifier on one keyboard while other holds it must NOT emit OS Up")
+        try kvmExpectEqual(s4.unionModifiers, [HidKeyMap.Usage.leftShift])
+
+        // 盘 B 也松开 LeftShift -> 此时双盘均已松开，发出唯一一次 OS Shift Up！
+        let s5 = tracker.onKey(source: .remote, hidUsage: HidKeyMap.Usage.leftShift, isDown: false)
+        try kvmExpectEqual(s5.shouldEmitOsEvent, true)
+        try kvmExpectEqual(s5.emitIsDown, false)
+        try kvmExpectEqual(s5.unionModifiers, [])
+
+        // 分源 sweepRemoteOnly：盘 A 按住 Ctrl + 'x'，盘 B 按住 Ctrl + 'a' -> sweepRemoteOnly 仅放 'a'，保留盘 A 的 Ctrl 与 'x'！
+        _ = tracker.onKey(source: .local, hidUsage: HidKeyMap.Usage.leftControl, isDown: true)
+        _ = tracker.onKey(source: .local, hidUsage: 0x1B, isDown: true) // 'x'
+        _ = tracker.onKey(source: .remote, hidUsage: HidKeyMap.Usage.leftControl, isDown: true)
+        let remoteSweep = tracker.sweepRemoteOnly()
+        try kvmExpectEqual(remoteSweep, [0x04], "sweepRemoteOnly must release only heldRemote \\ heldLocal ('a'), preserving local Ctrl & 'x'")
+        try kvmExpectEqual(tracker.isHeld(HidKeyMap.Usage.leftControl, source: .local), true)
+        try kvmExpectEqual(tracker.isInjectedInOs(HidKeyMap.Usage.leftControl), true)
+
+        // 全量 sweepAll：清零所有位图并释放剩余 'x' 与 Ctrl
+        let fullSweep = tracker.sweepAll()
+        try kvmExpectEqual(fullSweep, [0x1B, HidKeyMap.Usage.leftControl])
+        try kvmExpectEqual(tracker.hasAnyHeldKeys, false)
+    }
+
+    test("对称合体状态机：任一端 Toggle ON 一步合体、双端同毫秒 Toggle LWW 收敛、双端同跨 0x30 Glare 零双隐光标、Cursor Lock、3×Esc 与四象限 0x2B 路由") {
+        let macId = "a1111111-1111-4111-8111-111111111111"
+        let winId = "b8c4e1a0-72f1-4d9a-9c10-001122334455"
+        let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let macTopo = PeerHostTopology(hostId: macId, hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let winTopo = PeerHostTopology(hostId: winId, hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+        let layout = PeerLayoutEngine.defaultLayout(anchorHostId: macId, anchorDisplay: macDisp, peerHostId: winId, peerDisplay: winDisp, updatedAtMs: 1000)
+
+        let macCtx = SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: macId, peerHostName: "Win", localTopology: macTopo, peerTopology: winTopo, sharedLayout: layout, localOs: "macos", peerOs: "windows")
+        let winCtx = SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: winId, peerHostName: "Mac", localTopology: winTopo, peerTopology: macTopo, sharedLayout: layout, localOs: "windows", peerOs: "macos")
+
+        // 1. 场景 A：Windows 端发起 Toggle ON -> Win 进 PooledLocalFocus，Mac 收到 0x34 一步进 PooledRemoteFocus 且 Mac 立即能发 0x32 操控 Win！
+        var macSM = SoftKvmStateMachine()
+        var winSM = SoftKvmStateMachine()
+        let winOnFx = winSM.toggleCrossingMode(context: winCtx, cursor: CGPoint(x: 600, y: 720), nowMs: 1_000)
+        try kvmExpectEqual(winSM.state, .pooledLocalFocus)
+        try kvmExpectEqual(winSM.ledger.activeFocusHostId, winId)
+        guard let winSyncOn = winOnFx.compactMap({ fx -> KvmControlSyncPayload? in
+            if case .sendControlSync(let p) = fx, p.action == KvmControlSyncPayload.actionCrossingModeSync { return p }
+            return nil
+        }).first else {
+            throw SoftKvmTestError(description: "expected v2 crossing_mode_sync from Win")
+        }
+        let macRecvOnFx = macSM.handleIncomingControlSync(winSyncOn, context: macCtx, nowMs: 1_002, localCursor: CGPoint(x: 800, y: 500))
+        try kvmExpectEqual(macSM.state, .pooledRemoteFocus(sessionId: winSyncOn.sessionId))
+        try kvmExpect(macRecvOnFx.contains(.captureLocalInput(anchorCenter: CGPoint(x: 800, y: 500))))
+
+        // Mac 物理鼠标立刻打包 0x32 发往 Win，Win 处于 PooledLocalFocus 立即接纳注入！
+        guard let macBatch = macSM.buildOutgoingBatch(events: [.mouseMove(dx: 15, dy: -4)], swapCmdCtrl: true, nowMs: 1_005, context: macCtx) else {
+            throw SoftKvmTestError(description: "Mac in PooledRemoteFocus must build outgoing 0x32 batch")
+        }
+        let (winInjected, _) = winSM.handleIncomingInputBatch(macBatch, context: winCtx, nowMs: 1_006)
+        try kvmExpectEqual(winInjected.count, 1)
+        try kvmExpectEqual(winInjected[0].valX, 15)
+
+        // 2. 场景 B：双端同毫秒按 Toggle ON (LWW 并发冲突) -> 确定性收敛为唯一 Mac 焦点（零双光标）
+        var macRace = SoftKvmStateMachine()
+        var winRace = SoftKvmStateMachine()
+        let macRaceFx = macRace.toggleCrossingMode(context: macCtx, cursor: CGPoint(x: 500, y: 500), nowMs: 5_000)
+        let winRaceFx = winRace.toggleCrossingMode(context: winCtx, cursor: CGPoint(x: 700, y: 500), nowMs: 5_000)
+        let macRaceSync = macRaceFx.compactMap { fx -> KvmControlSyncPayload? in
+            if case .sendControlSync(let p) = fx { return p } else { return nil }
+        }.first!
+        let winRaceSync = winRaceFx.compactMap { fx -> KvmControlSyncPayload? in
+            if case .sendControlSync(let p) = fx { return p } else { return nil }
+        }.first!
+        // 双方互相收到对方同毫秒 0x34：Mac 赢（保持 PooledLocalFocus），Win 退让（一步切入 PooledRemoteFocus 并隐藏光标）
+        let macAfterPeer = macRace.handleIncomingControlSync(winRaceSync, context: macCtx, nowMs: 5_002)
+        let winAfterPeer = winRace.handleIncomingControlSync(macRaceSync, context: winCtx, nowMs: 5_002, localCursor: CGPoint(x: 700, y: 500))
+        try kvmExpect(macAfterPeer.isEmpty, "Mac winning same-ms LWW must ignore losing Win sync")
+        try kvmExpectEqual(macRace.state, .pooledLocalFocus)
+        try kvmExpectEqual(macRace.ledger.activeFocusHostId, macId)
+        try kvmExpect(winRace.state.isPooledRemoteFocus, "Win losing same-ms LWW must converge to PooledRemoteFocus")
+        try kvmExpectEqual(winRace.ledger.activeFocusHostId, macId)
+        try kvmExpect(winAfterPeer.contains(.captureLocalInput(anchorCenter: CGPoint(x: 700, y: 500))))
+
+        // 3. 场景 C：双端同毫秒互发 0x30 KvmCrossEnter（Glare 碰撞）-> 确定性收敛零双隐光标！
+        var macGlare = SoftKvmStateMachine()
+        var winGlare = SoftKvmStateMachine()
+        _ = macGlare.toggleCrossingMode(context: macCtx, cursor: CGPoint(x: 2550, y: 720), nowMs: 6_000)
+        _ = winGlare.toggleCrossingMode(context: winCtx, cursor: CGPoint(x: 10, y: 720), nowMs: 6_000)
+        let macCrossFx = macGlare.handleLocalCursorMove(
+            to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 10, dy: 0),
+            context: macCtx, nowMs: 6_010, unifiedTsUs: 6_010_000, leaseOwnerHostId: macId
+        )
+        let winCrossFx = winGlare.handleLocalCursorMove(
+            to: CGPoint(x: 0.5, y: 720), delta: CGVector(dx: -10, dy: 0),
+            context: winCtx, nowMs: 6_010, unifiedTsUs: 6_010_100, leaseOwnerHostId: winId // 晚 100us <= ε=300
+        )
+        let macEnter = macCrossFx.compactMap { fx -> KvmCrossEnterPayload? in
+            if case .sendCrossEnter(let p) = fx { return p } else { return nil }
+        }.first!
+        let winEnter = winCrossFx.compactMap { fx -> KvmCrossEnterPayload? in
+            if case .sendCrossEnter(let p) = fx { return p } else { return nil }
+        }.first!
+        try kvmExpect(macGlare.state.isPooledRemoteFocus && winGlare.state.isPooledRemoteFocus)
+
+        // 双方互收对方 0x30：Mac 先发/Mac 优先 -> Mac 维持 PooledRemoteFocus，Win 撤回跨屏进入 PooledLocalFocus（显形光标）！
+        let macGlareRes = macGlare.handleIncomingCrossEnter(winEnter, context: macCtx, nowMs: 6_012, epsilonUs: 300)
+        let winGlareRes = winGlare.handleIncomingCrossEnter(macEnter, context: winCtx, nowMs: 6_012, epsilonUs: 300)
+        try kvmExpect(macGlareRes.isEmpty, "Glare winner Mac stays in PooledRemoteFocus")
+        try kvmExpect(macGlare.state.isPooledRemoteFocus)
+        try kvmExpectEqual(winGlare.state, .pooledLocalFocus, "Glare loser Win must withdraw cross and show cursor")
+        try kvmExpectEqual(winGlare.activeSessionId, macEnter.sessionId)
+        try kvmExpect(winGlareRes.contains(.releaseLocalInput(warpTo: CGPoint(x: macEnter.entryX, y: macEnter.entryY))))
+
+        // 4. 场景 D：四象限 0x2B(enter) 零角色门控路由谓词（Mac/Win 鼠 × Mac→Win / Win→Mac）
+        // 象限 1 & 2（正向跨入：对端鼠标拖对端文件进入本机 -> localPhysicalLeftDownInRemote == false）
+        try kvmExpectEqual(
+            SymmetricDragRoutingPolicy.routeIncomingDragEnter(
+                state: .pooledLocalFocus, localPhysicalLeftDownInRemote: false, nowMs: 1000, lastInboundFocusReturnMs: 900
+            ),
+            .forwardClipboardAndFileSync, "forward drag from peer mouse into local focus must go to ClipboardAndFileSync"
+        )
+        try kvmExpectEqual(
+            SymmetricDragRoutingPolicy.routeIncomingDragEnter(
+                state: .pooledRemoteFocus(sessionId: 5), localPhysicalLeftDownInRemote: false, nowMs: 1000, lastInboundFocusReturnMs: 0
+            ),
+            .forwardClipboardAndFileSync, "peer mouse dragging on peer while local physical left is not held must route forward"
+        )
+        // 象限 3 & 4（反向拖回：本机物理左键在远端拖拽并将远端文件拖回本机 -> ReverseInboundDrag）
+        try kvmExpectEqual(
+            SymmetricDragRoutingPolicy.routeIncomingDragEnter(
+                state: .pooledRemoteFocus(sessionId: 5), localPhysicalLeftDownInRemote: true, nowMs: 1000, lastInboundFocusReturnMs: 0
+            ),
+            .reverseInboundDrag, "local physical left held in remote session must route to ReverseInboundDrag"
+        )
+        try kvmExpectEqual(
+            SymmetricDragRoutingPolicy.routeIncomingDragEnter(
+                state: .pooledLocalFocus, localPhysicalLeftDownInRemote: true, nowMs: 1400, lastInboundFocusReturnMs: 1000
+            ),
+            .reverseInboundDrag, "late 0x2B(enter) within 500ms after inbound focus return must still route to ReverseInboundDrag"
+        )
+        try kvmExpectEqual(
+            SymmetricDragRoutingPolicy.routeIncomingDragEnter(
+                state: .pooledLocalFocus, localPhysicalLeftDownInRemote: true, nowMs: 1600, lastInboundFocusReturnMs: 1000
+            ),
+            .forwardClipboardAndFileSync, "stale >500ms after focus return must not hijack forward drag"
+        )
+
+        // 5. Config 旧 role 键兼容忽略，softKvmSwitchFocusFollow 双端独立读写对齐
+        let suite = "MiDisplayTests.symmetricConfig.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            throw SoftKvmTestError(description: "无法创建测试用 UserDefaults")
+        }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("unknown_legacy_role", forKey: Config.softKvmRoleKey)
+        try kvmExpectEqual(Config.softKvmRole(in: defaults), .controller, "unknown legacy role string must safely fallback")
+        Config.setSoftKvmSwitchFocusFollow(true, in: defaults)
+        try kvmExpectEqual(Config.softKvmSwitchFocusFollow(in: defaults), true)
     }
 
     if failed > 0 {
