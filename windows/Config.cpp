@@ -910,8 +910,8 @@ SoftKvm::SoftKvmConfig Config::LoadSoftKvmConfig()
             cfg = *parsed;
         }
     }
-    // Windows 端穿越快捷键固定为 Ctrl + Alt，修饰键映射固定为 Option ↔ Win、Cmd ↔ Alt
-    cfg.triggerPreset = SoftKvm::TriggerPreset::CtrlAlt;
+    // 校验并归一化自定义 Toggle 快捷键（历史 Hold-to-Cross 老配置或非法组合自动迁移为默认 Ctrl + Alt + K）
+    SoftKvm::NormalizeToggleHotkey(cfg);
     cfg.swapCmdCtrl = true;
     return cfg;
 }
@@ -919,7 +919,7 @@ SoftKvm::SoftKvmConfig Config::LoadSoftKvmConfig()
 bool Config::SaveSoftKvmConfig(SoftKvm::SoftKvmConfig const& config)
 {
     SoftKvm::SoftKvmConfig normalized = config;
-    normalized.triggerPreset = SoftKvm::TriggerPreset::CtrlAlt;
+    SoftKvm::NormalizeToggleHotkey(normalized);
     normalized.swapCmdCtrl = true;
     auto encoded = SoftKvm::SerializeSoftKvmConfigJson(normalized);
     return WriteRegistryString(kSoftKvmJsonValue, Util::Utf8ToWide(encoded));
