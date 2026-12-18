@@ -76,15 +76,6 @@ namespace
         }
     }
 
-    std::wstring AudioRoutingModeDescription(AudioVolumeRoutingMode mode)
-    {
-        if (mode == AudioVolumeRoutingMode::AlwaysControlCursorMonitor)
-        {
-            return L"音量键始终优先调节鼠标所在的外接显示器音量（即使当前正在使用蓝牙耳机或内置扬声器）。";
-        }
-        return L"仅当系统默认音频输出指向外接显示器（HDMI / DP / USB-C）时接管音量键；连接蓝牙耳机、USB 声卡或内置扬声器时自动透传系统音量。";
-    }
-
     FontFamily MonospaceFontFamily()
     {
         return FontFamily(L"Cascadia Mono, Consolas, Courier New");
@@ -510,61 +501,6 @@ namespace
         case 2: return Hotkeys::ControlTargetMode::AllOnline;
         default: return Hotkeys::ControlTargetMode::CursorScreen;
         }
-    }
-
-    std::wstring MediaTargetModeDescription(Hotkeys::ControlTargetMode mode)
-    {
-        switch (mode)
-        {
-        case Hotkeys::ControlTargetMode::CursorScreen:
-            return L"按鼠标所在物理屏幕自动控制对应外接显示器（内置屏自动放行系统音量）";
-        case Hotkeys::ControlTargetMode::SelectedMonitor:
-            return L"始终控制主面板当前选中的显示器";
-        case Hotkeys::ControlTargetMode::AllOnline:
-            return L"同步调节所有已连接的外接显示器";
-        case Hotkeys::ControlTargetMode::FixedMonitor:
-            return L"控制指定显示器";
-        }
-        return {};
-    }
-
-    int InputTargetModeToSegmentIndex(Hotkeys::ControlTargetMode mode) noexcept
-    {
-        switch (mode)
-        {
-        case Hotkeys::ControlTargetMode::AllOnline: return 0;
-        case Hotkeys::ControlTargetMode::CursorScreen: return 1;
-        case Hotkeys::ControlTargetMode::SelectedMonitor: return 2;
-        case Hotkeys::ControlTargetMode::FixedMonitor: return 2;
-        }
-        return 0;
-    }
-
-    Hotkeys::ControlTargetMode SegmentIndexToInputTargetMode(int idx) noexcept
-    {
-        switch (idx)
-        {
-        case 0: return Hotkeys::ControlTargetMode::AllOnline;
-        case 1: return Hotkeys::ControlTargetMode::CursorScreen;
-        case 2: return Hotkeys::ControlTargetMode::SelectedMonitor;
-        default: return Hotkeys::ControlTargetMode::AllOnline;
-        }
-    }
-
-    std::wstring InputTargetModeDescription(Hotkeys::ControlTargetMode mode)
-    {
-        switch (mode)
-        {
-        case Hotkeys::ControlTargetMode::AllOnline:
-            return L"一键将所有已连接外接显示器联动切换至同一信号源（软 KVM）";
-        case Hotkeys::ControlTargetMode::CursorScreen:
-            return L"切换鼠标所在物理屏幕对应的显示器，内置屏自动回退当前选中";
-        case Hotkeys::ControlTargetMode::SelectedMonitor:
-            return L"仅切换主面板当前选中的显示器信号源";
-        case Hotkeys::ControlTargetMode::FixedMonitor:
-            return L"切换指定显示器信号源";
-        }
-        return {};
     }
 
     std::wstring TruncateReleaseNotes(std::string const& notesUtf8)
@@ -1014,10 +950,6 @@ void SettingsWindow::SwitchPane(Pane pane)
     }
     else if (pane == Pane::General)
     {
-        if (ComputeUnionSupportedInputsMask() != m_lastRenderedHotkeyInputsMask)
-        {
-            RebuildGeneralPane();
-        }
         SyncGeneralControlsFromConfig();
         RefreshLogSizeLabel();
     }
@@ -1044,20 +976,6 @@ void SettingsWindow::RebuildTopContextButton()
             m_lanScanning);
         m_contextActionHost.Children().Append(btn);
     }
-    else
-    {
-        bool checking = (m_updateStage == UpdateStage::Checking);
-        auto btn = LiquidGlass::CreateGlassCircleButton(
-            L"\uE896",
-            checking ? L"正在检查更新…" : L"检查软件更新",
-            m_palette,
-            [this] {
-                StartCheckForUpdates();
-            },
-            36.0,
-            checking);
-        m_contextActionHost.Children().Append(btn);
-    }
 }
 
 void SettingsWindow::Show()
@@ -1066,10 +984,6 @@ void SettingsWindow::Show()
     if (wasHidden)
     {
         ReloadMonitorsAndDisplays();
-        if (ComputeUnionSupportedInputsMask() != m_lastRenderedHotkeyInputsMask)
-        {
-            RebuildGeneralPane();
-        }
         SyncGeneralControlsFromConfig();
         RefreshLogSizeLabel();
         if (m_activePane == Pane::Synergy && BuildSynergySignature() != m_lastSynergySig)
@@ -1080,10 +994,6 @@ void SettingsWindow::Show()
     }
     else
     {
-        if (ComputeUnionSupportedInputsMask() != m_lastRenderedHotkeyInputsMask)
-        {
-            RebuildGeneralPane();
-        }
         if (m_activePane == Pane::Monitors && !m_canvasDragging && BuildArrangeCanvasSignature() != m_lastArrangeCanvasSig)
         {
             RebuildMonitorsArrangeCard();
@@ -1301,28 +1211,14 @@ void SettingsWindow::ApplySnapshot(TrayProtocol::Snapshot const& state)
     }
     else if (IsVisible() && m_activePane == Pane::General && !m_recordingAction.has_value())
     {
-        if (ComputeUnionSupportedInputsMask() != m_lastRenderedHotkeyInputsMask)
+        if (m_audioActiveOutputText)
         {
-            RebuildGeneralPane();
-            SyncGeneralControlsFromConfig();
-        }
-        else
-        {
-            if (m_audioActiveOutputText)
+            std::wstring outLine = L"当前默认输出：" + DescribeAudioOutputKind(m_snapshot.audioOutputCategory);
+            if (m_snapshot.audioOutputName[0] != L'\0')
             {
-                std::wstring outLine = L"当前默认输出：" + DescribeAudioOutputKind(m_snapshot.audioOutputCategory);
-                if (m_snapshot.audioOutputName[0] != L'\0')
-                {
-                    outLine += L" · " + std::wstring(m_snapshot.audioOutputName);
-                }
-                m_audioActiveOutputText.Text(hstring(outLine));
+                outLine += L" · " + std::wstring(m_snapshot.audioOutputName);
             }
-            if (m_localSeamWarpHintText)
-            {
-                m_localSeamWarpHintText.Text(m_snapshot.localSeamWarpRecommended
-                    ? L"建议开启：检测到本机存在异构 PPI / 不同尺寸的相邻屏幕，开启后跨屏移动鼠标将按物理毫米高度精确对齐（自动与跨屏键鼠互斥）。"
-                    : L"开启后单机多屏跨缝移动鼠标将按物理毫米高度精确重映射（使用跨屏键鼠时自动让位互斥）。");
-            }
+            m_audioActiveOutputText.Text(hstring(outLine));
         }
     }
 }
@@ -1983,24 +1879,6 @@ std::wstring SettingsWindow::BuildSidebarSignature() const
         sig += Util::Utf8ToWide(ip) + L",";
     }
     return sig;
-}
-
-uint8_t SettingsWindow::ComputeUnionSupportedInputsMask() const
-{
-    uint8_t mask = 0;
-    if (m_hasSnapshot)
-    {
-        int count = std::clamp(m_snapshot.monitorCount, 0, TrayProtocol::MaxMonitors);
-        for (int i = 0; i < count; ++i)
-        {
-            mask |= m_snapshot.monitors[i].supportedInputsMask;
-        }
-        if (mask == 0)
-        {
-            mask = m_snapshot.supportedInputsMask;
-        }
-    }
-    return (mask != 0) ? mask : BleProtocol::kDefaultSupportedInputsMask;
 }
 
 std::wstring SettingsWindow::BuildArrangeCanvasSignature() const
@@ -5467,12 +5345,23 @@ void SettingsWindow::RebuildGeneralPane()
         return LiquidGlass::CreateAirInnerTile(row, p, Ui::kInnerTileRadius, 8.0);
     };
 
+    auto makeGroupHeader = [&](std::wstring const& title) {
+        TextBlock hdr;
+        hdr.Text(hstring(title));
+        hdr.FontSize(12.5);
+        hdr.FontWeight(FontWeights::SemiBold());
+        hdr.Foreground(Ui::Brush(p.Titanium));
+        hdr.Margin(Thickness{ 4.0, 2.0, 0.0, -4.0 });
+        return hdr;
+    };
+
     // ========================================================================
-    // 卡片 1：启动与系统集成
+    // 分组 1：启动与外观
     // ========================================================================
+    m_generalStack.Children().Append(makeGroupHeader(L"启动与外观"));
     {
         StackPanel card1;
-        card1.Spacing(8.0);
+        card1.Spacing(4.0);
 
         m_startupToggle = LiquidGlass::InkToggle(p, false, false);
         m_startupToggle.SetAccessibleName(L"开机自启");
@@ -5495,23 +5384,40 @@ void SettingsWindow::RebuildGeneralPane()
         card1.Children().Append(makeSectionRow(
             L"\uE7E8",
             L"开机自启",
-            L"登录 Windows 后自动静默驻留托盘并连接显示器，切换立即生效",
+            L"",
             m_startupToggle.Root()));
 
         m_startupErrorText = TextBlock();
         m_startupErrorText.FontSize(12.0);
         m_startupErrorText.Foreground(Ui::Brush(p.Ember));
         m_startupErrorText.TextWrapping(TextWrapping::Wrap);
-        m_startupErrorText.Margin(Thickness{ 44.0, 0.0, 0.0, 0.0 });
+        m_startupErrorText.Margin(Thickness{ 44.0, 2.0, 0.0, 0.0 });
         m_startupErrorText.Visibility(Visibility::Collapsed);
         card1.Children().Append(m_startupErrorText);
+
+        card1.Children().Append(CreateHairline(p, Thickness{ 44.0, 8.0, 0.0, 8.0 }));
+
+        // 按物理尺寸跨屏（局部接缝重映射，单行无冗余说明小字）
+        m_localSeamWarpToggle = LiquidGlass::InkToggle(p, Config::LocalSeamWarpEnabled(), false);
+        m_localSeamWarpToggle.SetAccessibleName(L"按物理尺寸跨屏");
+        m_localSeamWarpToggle.OnToggled([this](bool on) {
+            Config::SetLocalSeamWarpEnabled(on);
+            if (OnCommand) OnCommand(TrayProtocol::Command::SetLocalSeamWarpEnabled, on ? 1 : 0);
+        });
+
+        card1.Children().Append(makeSectionRow(
+            L"\uE962",
+            L"按物理尺寸跨屏",
+            L"",
+            m_localSeamWarpToggle.Root()));
 
         m_generalStack.Children().Append(LiquidGlass::CreateAirCard(card1, p));
     }
 
     // ========================================================================
-    // 卡片 2：键盘音量与亮度接管
+    // 分组 2：快捷键与音量
     // ========================================================================
+    m_generalStack.Children().Append(makeGroupHeader(L"快捷键与音量"));
     {
         StackPanel card2;
         card2.Spacing(4.0);
@@ -5539,21 +5445,21 @@ void SettingsWindow::RebuildGeneralPane()
 
         card2.Children().Append(makeSectionRow(
             L"\uE767",
-            L"接管键盘音量键（静音 / 音量 ±）",
-            L"在线时控制外接显示器音量，按住 Alt 可临时调节系统音量；慢按 ±1，连按或长按加速",
+            L"接管键盘音量键",
+            L"",
             m_volumeKeyToggle.Root()));
 
         m_volumeKeyErrorText = TextBlock();
         m_volumeKeyErrorText.FontSize(12.0);
         m_volumeKeyErrorText.Foreground(Ui::Brush(p.Ember));
         m_volumeKeyErrorText.TextWrapping(TextWrapping::Wrap);
-        m_volumeKeyErrorText.Margin(Thickness{ 44.0, 4.0, 0.0, 0.0 });
+        m_volumeKeyErrorText.Margin(Thickness{ 44.0, 2.0, 0.0, 0.0 });
         m_volumeKeyErrorText.Visibility(Visibility::Collapsed);
         card2.Children().Append(m_volumeKeyErrorText);
 
         card2.Children().Append(CreateHairline(p, Thickness{ 44.0, 10.0, 0.0, 10.0 }));
 
-        // 2.1.5 智能音频输出路由（自动避让蓝牙耳机 / USB 声卡 / 本机扬声器）
+        // 2.2 智能音频输出路由（保留实时默认输出状态，去掉冗余长说明）
         {
             StackPanel audioRouteBlock;
             audioRouteBlock.Spacing(6.0);
@@ -5576,20 +5482,9 @@ void SettingsWindow::RebuildGeneralPane()
                     ? AudioVolumeRoutingMode::AlwaysControlCursorMonitor
                     : AudioVolumeRoutingMode::FollowActiveOutputDevice;
                 Config::SetAudioVolumeRoutingMode(mode);
-                if (m_audioRoutingDescText)
-                {
-                    m_audioRoutingDescText.Text(hstring(AudioRoutingModeDescription(mode)));
-                }
                 if (OnCommand) OnCommand(TrayProtocol::Command::SetAudioRoutingMode, idx == 1 ? 1 : 0);
             });
             audioRouteBlock.Children().Append(m_audioRoutingSegment.Root());
-
-            m_audioRoutingDescText = TextBlock();
-            m_audioRoutingDescText.Text(hstring(AudioRoutingModeDescription(curRouteMode)));
-            m_audioRoutingDescText.FontSize(11.5);
-            m_audioRoutingDescText.Foreground(Ui::Brush(p.Titanium));
-            m_audioRoutingDescText.TextWrapping(TextWrapping::Wrap);
-            audioRouteBlock.Children().Append(m_audioRoutingDescText);
 
             std::wstring outLine = L"当前默认输出：" + DescribeAudioOutputKind(m_snapshot.audioOutputCategory);
             if (m_snapshot.audioOutputName[0] != L'\0')
@@ -5609,48 +5504,14 @@ void SettingsWindow::RebuildGeneralPane()
 
         card2.Children().Append(CreateHairline(p, Thickness{ 44.0, 10.0, 0.0, 10.0 }));
 
-        // 2.2 显示显示器自带音量条
-        m_monitorOsdToggle = LiquidGlass::InkToggle(p, Config::ShowMonitorVolumeOsd().value_or(false), false);
-        m_monitorOsdToggle.SetAccessibleName(L"显示显示器自带音量条");
-        m_monitorOsdToggle.OnToggled([this](bool on) {
-            if (Config::SetShowMonitorVolumeOsd(on))
-            {
-                if (m_monitorOsdErrorText) m_monitorOsdErrorText.Visibility(Visibility::Collapsed);
-            }
-            else
-            {
-                m_monitorOsdToggle.SetIsOn(!on, false);
-                if (m_monitorOsdErrorText)
-                {
-                    m_monitorOsdErrorText.Text(L"无法保存显示器音量条设置，请稍后重试。");
-                    m_monitorOsdErrorText.Visibility(Visibility::Visible);
-                }
-            }
-        });
-
-        card2.Children().Append(makeSectionRow(
-            L"\uE7F4",
-            L"显示显示器自带音量条",
-            L"默认关闭，仅显示桌面 Liquid Glass 胶囊 HUD；开启后调节音量或静音时同步弹出显示器 OSD",
-            m_monitorOsdToggle.Root()));
-
-        m_monitorOsdErrorText = TextBlock();
-        m_monitorOsdErrorText.FontSize(12.0);
-        m_monitorOsdErrorText.Foreground(Ui::Brush(p.Ember));
-        m_monitorOsdErrorText.TextWrapping(TextWrapping::Wrap);
-        m_monitorOsdErrorText.Margin(Thickness{ 44.0, 4.0, 0.0, 0.0 });
-        m_monitorOsdErrorText.Visibility(Visibility::Collapsed);
-        card2.Children().Append(m_monitorOsdErrorText);
-
-        card2.Children().Append(CreateHairline(p, Thickness{ 44.0, 10.0, 0.0, 10.0 }));
-
         // 2.3 音量与亮度控制目标（单色分段胶囊）
         StackPanel mediaTargetBlock;
         mediaTargetBlock.Spacing(8.0);
+        mediaTargetBlock.Margin(Thickness{ 44.0, 0.0, 0.0, 0.0 });
 
         TextBlock mediaTargetTitle;
         mediaTargetTitle.Text(L"音量与亮度控制目标");
-        mediaTargetTitle.FontSize(14.0);
+        mediaTargetTitle.FontSize(13.5);
         mediaTargetTitle.FontWeight(FontWeights::Medium());
         mediaTargetTitle.Foreground(Ui::Brush(p.Ink));
         mediaTargetBlock.Children().Append(mediaTargetTitle);
@@ -5664,37 +5525,26 @@ void SettingsWindow::RebuildGeneralPane()
             m_hotkeyConfig.volumeTarget.mode = mode;
             m_hotkeyConfig.brightnessTarget.mode = mode;
             Config::SaveHotkeys(m_hotkeyConfig);
-            if (m_mediaTargetDescText)
-            {
-                m_mediaTargetDescText.Text(hstring(MediaTargetModeDescription(mode)));
-            }
             if (OnCommand) OnCommand(TrayProtocol::Command::ReloadHotkeys, 0);
         });
         mediaTargetBlock.Children().Append(m_mediaTargetSegment.Root());
-
-        m_mediaTargetDescText = TextBlock();
-        m_mediaTargetDescText.Text(hstring(MediaTargetModeDescription(m_hotkeyConfig.volumeTarget.mode)));
-        m_mediaTargetDescText.FontSize(12.0);
-        m_mediaTargetDescText.Foreground(Ui::Brush(p.Titanium));
-        m_mediaTargetDescText.TextWrapping(TextWrapping::Wrap);
-        mediaTargetBlock.Children().Append(m_mediaTargetDescText);
 
         card2.Children().Append(mediaTargetBlock);
 
         card2.Children().Append(CreateHairline(p, Thickness{ 0.0, 12.0, 0.0, 10.0 }));
 
-        // 2.4 自定义亮度快捷键录制（亮度增加 / 亮度减少）
+        // 2.4 亮度快捷键录制（亮度增加 / 亮度减少）
         StackPanel brightRows;
         brightRows.Spacing(8.0);
         brightRows.Children().Append(makeHotkeyRecorderRow(Hotkeys::HotkeyAction::BrightnessUp, L"\uE706", L"亮度增加"));
         brightRows.Children().Append(makeHotkeyRecorderRow(Hotkeys::HotkeyAction::BrightnessDown, L"\uE706", L"亮度减少"));
 
         m_brightnessRecordHintText = TextBlock();
-        m_brightnessRecordHintText.Text(L"亮度减到 1% 松手后再按住 3 秒可触发 0% 软熄屏（不断开桌面拓扑，按亮度加或任意唤醒）。");
         m_brightnessRecordHintText.FontSize(12.0);
-        m_brightnessRecordHintText.Foreground(Ui::Brush(p.Titanium));
+        m_brightnessRecordHintText.Foreground(Ui::Brush(p.Ember));
         m_brightnessRecordHintText.TextWrapping(TextWrapping::Wrap);
         m_brightnessRecordHintText.Margin(Thickness{ 2.0, 2.0, 0.0, 0.0 });
+        m_brightnessRecordHintText.Visibility(Visibility::Collapsed);
         brightRows.Children().Append(m_brightnessRecordHintText);
 
         card2.Children().Append(brightRows);
@@ -5702,159 +5552,21 @@ void SettingsWindow::RebuildGeneralPane()
     }
 
     // ========================================================================
-    // 卡片 3：全局切源快捷键 · 软 KVM
+    // 分组 3：软件更新
     // ========================================================================
-    {
-        StackPanel card3;
-        card3.Spacing(10.0);
-
-        StackPanel titleRow;
-        titleRow.Orientation(Orientation::Horizontal);
-        titleRow.Spacing(8.0);
-        titleRow.VerticalAlignment(VerticalAlignment::Center);
-
-        titleRow.Children().Append(LiquidGlass::CreateAirIconWell(L"\uE8AB", p));
-
-        StackPanel titleTexts;
-        titleTexts.Spacing(1.0);
-        TextBlock t3;
-        t3.Text(L"全局切源快捷键 · 软 KVM");
-        t3.FontSize(15.0);
-        t3.FontWeight(FontWeights::SemiBold());
-        t3.Foreground(Ui::Brush(p.Ink));
-        titleTexts.Children().Append(t3);
-
-        m_inputTargetDescText = TextBlock();
-        m_inputTargetDescText.Text(hstring(InputTargetModeDescription(m_hotkeyConfig.inputSwitchTarget.mode)));
-        m_inputTargetDescText.FontSize(12.0);
-        m_inputTargetDescText.Foreground(Ui::Brush(p.Titanium));
-        m_inputTargetDescText.TextWrapping(TextWrapping::Wrap);
-        titleTexts.Children().Append(m_inputTargetDescText);
-        titleRow.Children().Append(titleTexts);
-        card3.Children().Append(titleRow);
-
-        m_inputTargetSegment = LiquidGlass::SegmentedCapsule(p, 34.0, true);
-        m_inputTargetSegment.SetLabels(
-            { L"全部显示器同步切源", L"跟随鼠标所在屏幕", L"跟随面板当前选中" },
-            InputTargetModeToSegmentIndex(m_hotkeyConfig.inputSwitchTarget.mode));
-        m_inputTargetSegment.OnSelectionChanged([this](int idx) {
-            auto mode = SegmentIndexToInputTargetMode(idx);
-            m_hotkeyConfig.inputSwitchTarget.mode = mode;
-            Config::SaveHotkeys(m_hotkeyConfig);
-            if (m_inputTargetDescText)
-            {
-                m_inputTargetDescText.Text(hstring(InputTargetModeDescription(mode)));
-            }
-            if (OnCommand) OnCommand(TrayProtocol::Command::ReloadHotkeys, 0);
-        });
-        card3.Children().Append(m_inputTargetSegment.Root());
-
-        uint8_t unionMask = ComputeUnionSupportedInputsMask();
-        m_lastRenderedHotkeyInputsMask = unionMask;
-
-        StackPanel sourceRows;
-        sourceRows.Spacing(8.0);
-        struct InputHotkeySpec
-        {
-            Hotkeys::HotkeyAction action;
-            wchar_t const* glyph;
-            wchar_t const* label;
-        };
-        constexpr InputHotkeySpec kInputHotkeySpecs[] = {
-            { Hotkeys::HotkeyAction::SwitchDp, L"\uE7F4", L"DP" },
-            { Hotkeys::HotkeyAction::SwitchHdmi1, L"\uE7F4", L"HDMI 1" },
-            { Hotkeys::HotkeyAction::SwitchHdmi2, L"\uE7F4", L"HDMI 2" },
-            { Hotkeys::HotkeyAction::SwitchUsbc, L"\uE88E", L"USB-C" },
-        };
-        for (auto const& spec : kInputHotkeySpecs)
-        {
-            if (Hotkeys::IsHotkeyActionSupported(spec.action, unionMask))
-            {
-                sourceRows.Children().Append(makeHotkeyRecorderRow(spec.action, spec.glyph, spec.label));
-            }
-        }
-        card3.Children().Append(sourceRows);
-
-        m_inputRecordHintText = TextBlock();
-        m_inputRecordHintText.Text(L"点击右侧胶囊后按下带 Ctrl、Alt 或 Win 的组合键（如 Ctrl + Alt + 1）即可保存，冲突快捷键自动解绑。");
-        m_inputRecordHintText.FontSize(12.0);
-        m_inputRecordHintText.Foreground(Ui::Brush(p.Titanium));
-        m_inputRecordHintText.TextWrapping(TextWrapping::Wrap);
-        card3.Children().Append(m_inputRecordHintText);
-
-        m_generalStack.Children().Append(LiquidGlass::CreateAirCard(card3, p));
-    }
-
-    // ========================================================================
-    // 卡片 3.5：异机分屏自动软断开拓扑
-    // ========================================================================
-    {
-        StackPanel cardOffHost;
-        cardOffHost.Spacing(8.0);
-
-        m_offHostDisconnectToggle = LiquidGlass::InkToggle(p, Config::OffHostAutoDisconnectEnabled(), false);
-        m_offHostDisconnectToggle.SetAccessibleName(L"异机分屏自动软断开拓扑");
-        m_offHostDisconnectToggle.OnToggled([this](bool on) {
-            Config::SetOffHostAutoDisconnectEnabled(on);
-            if (OnCommand) OnCommand(TrayProtocol::Command::ReloadOffHostAutoDisconnect, 0);
-        });
-
-        cardOffHost.Children().Append(makeSectionRow(
-            L"\uE7F4",
-            L"异机分屏自动软断开拓扑",
-            L"显示器切至其他电脑且本机仍有可见屏时，自动从系统显示拓扑临时断开该屏幕，彻底消除鼠标越界与隐身窗口，切回本机时自动重连恢复",
-            m_offHostDisconnectToggle.Root()));
-
-        cardOffHost.Children().Append(CreateHairline(p, Thickness{ 44.0, 8.0, 0.0, 8.0 }));
-
-        // 3.6 单机异构 PPI 接缝重映射（含推荐提示）
-        m_localSeamWarpToggle = LiquidGlass::InkToggle(p, Config::LocalSeamWarpEnabled(), false);
-        m_localSeamWarpToggle.SetAccessibleName(L"异构 PPI 接缝重映射");
-        m_localSeamWarpToggle.OnToggled([this](bool on) {
-            Config::SetLocalSeamWarpEnabled(on);
-            if (OnCommand) OnCommand(TrayProtocol::Command::SetLocalSeamWarpEnabled, on ? 1 : 0);
-        });
-
-        std::wstring seamTitle = m_snapshot.localSeamWarpRecommended
-            ? L"单机异构 PPI 接缝重映射（推荐开启）"
-            : L"单机异构 PPI 接缝重映射";
-        std::wstring seamDesc = m_snapshot.localSeamWarpRecommended
-            ? L"建议开启：检测到本机存在异构 PPI / 不同尺寸的相邻屏幕，开启后跨屏移动鼠标将按物理毫米高度精确对齐（自动与跨屏键鼠互斥）。"
-            : L"开启后单机多屏跨缝移动鼠标将按物理毫米高度精确重映射（使用跨屏键鼠时自动让位互斥）。";
-
-        cardOffHost.Children().Append(makeSectionRow(
-            L"\uE962",
-            seamTitle,
-            seamDesc,
-            m_localSeamWarpToggle.Root()));
-
-        m_localSeamWarpHintText = TextBlock();
-        m_localSeamWarpHintText.Text(hstring(seamDesc));
-        m_localSeamWarpHintText.FontSize(11.5);
-        m_localSeamWarpHintText.Foreground(Ui::Brush(m_snapshot.localSeamWarpRecommended ? p.Jade : p.Titanium));
-        m_localSeamWarpHintText.TextWrapping(TextWrapping::Wrap);
-        m_localSeamWarpHintText.Margin(Thickness{ 44.0, 0.0, 0.0, 0.0 });
-        m_localSeamWarpHintText.Visibility(m_snapshot.localSeamWarpRecommended ? Visibility::Visible : Visibility::Collapsed);
-        cardOffHost.Children().Append(m_localSeamWarpHintText);
-
-        m_generalStack.Children().Append(LiquidGlass::CreateAirCard(cardOffHost, p));
-    }
-
-    // ========================================================================
-    // 卡片 4：软件更新与诊断日志（关于 MiDisplay vX.Y.Z）
-    // ========================================================================
+    m_generalStack.Children().Append(makeGroupHeader(L"软件更新"));
     {
         StackPanel card4;
         card4.Spacing(10.0);
 
-        // 4.1 软件更新区
+        // 3.1 软件更新区
         m_updateCheckButtonHost = Grid();
         m_updateCheckButtonHost.VerticalAlignment(VerticalAlignment::Center);
 
         card4.Children().Append(makeSectionRow(
             L"\uE896",
-            std::wstring(L"软件更新 · MiDisplay v") + MIDISPLAY_VERSION_WSTR,
-            L"从 GitHub Releases 检查最新 Windows 安装包，支持 SHA-256 校验与免卸载静默覆盖升级",
+            L"检查更新",
+            std::wstring(L"当前版本 v") + MIDISPLAY_VERSION_WSTR,
             m_updateCheckButtonHost));
 
         m_updateStatusContainer = StackPanel();
@@ -5863,7 +5575,7 @@ void SettingsWindow::RebuildGeneralPane()
 
         card4.Children().Append(CreateHairline(p, Thickness{ 0.0, 4.0, 0.0, 4.0 }));
 
-        // 4.2 诊断日志区
+        // 3.2 诊断日志区
         Grid logHeader;
         logHeader.ColumnSpacing(12.0);
         ColumnDefinition lc0; lc0.Width(GridLength{ 0.0, GridUnitType::Auto });
@@ -5894,7 +5606,7 @@ void SettingsWindow::RebuildGeneralPane()
         logHeader.Children().Append(logTexts);
         card4.Children().Append(logHeader);
 
-        // 详细调试日志开关
+        // 详细调试日志开关（单行极简）
         Grid debugRow;
         debugRow.Margin(Thickness{ 44.0, 2.0, 0.0, 0.0 });
         debugRow.ColumnSpacing(12.0);
@@ -5903,23 +5615,14 @@ void SettingsWindow::RebuildGeneralPane()
         debugRow.ColumnDefinitions().Append(dc0);
         debugRow.ColumnDefinitions().Append(dc1);
 
-        StackPanel debugTextCol;
-        debugTextCol.Spacing(2.0);
         TextBlock debugTitle;
         debugTitle.Text(L"详细调试日志");
         debugTitle.FontSize(13.5);
         debugTitle.FontWeight(FontWeights::Medium());
         debugTitle.Foreground(Ui::Brush(p.Ink));
-        debugTextCol.Children().Append(debugTitle);
-
-        TextBlock debugSub;
-        debugSub.Text(L"记录物理屏幕拓扑变更与高频通道细节，排障时按需开启");
-        debugSub.FontSize(12.0);
-        debugSub.Foreground(Ui::Brush(p.Titanium));
-        debugSub.TextWrapping(TextWrapping::Wrap);
-        debugTextCol.Children().Append(debugSub);
-        Grid::SetColumn(debugTextCol, 0);
-        debugRow.Children().Append(debugTextCol);
+        debugTitle.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(debugTitle, 0);
+        debugRow.Children().Append(debugTitle);
 
         m_debugLogToggle = LiquidGlass::InkToggle(p, Config::DebugLoggingEnabled(), false);
         m_debugLogToggle.SetAccessibleName(L"详细调试日志");
@@ -5998,31 +5701,13 @@ void SettingsWindow::SyncGeneralControlsFromConfig()
         m_volumeKeyErrorText.Visibility(Visibility::Collapsed);
     }
 
-    auto osdOpt = Config::ShowMonitorVolumeOsd();
-    m_monitorOsdToggle.SetIsOn(osdOpt.value_or(false), false);
-    m_monitorOsdToggle.SetEnabled(osdOpt.has_value());
-
     m_hotkeyConfig = Config::LoadHotkeys();
     m_mediaTargetSegment.SetSelectedIndex(MediaTargetModeToSegmentIndex(m_hotkeyConfig.volumeTarget.mode), false);
-    if (m_mediaTargetDescText)
-    {
-        m_mediaTargetDescText.Text(hstring(MediaTargetModeDescription(m_hotkeyConfig.volumeTarget.mode)));
-    }
-    m_inputTargetSegment.SetSelectedIndex(InputTargetModeToSegmentIndex(m_hotkeyConfig.inputSwitchTarget.mode), false);
-    if (m_inputTargetDescText)
-    {
-        m_inputTargetDescText.Text(hstring(InputTargetModeDescription(m_hotkeyConfig.inputSwitchTarget.mode)));
-    }
 
-    m_offHostDisconnectToggle.SetIsOn(Config::OffHostAutoDisconnectEnabled(), false);
     m_localSeamWarpToggle.SetIsOn(Config::LocalSeamWarpEnabled(), false);
     auto routeMode = Config::GetAudioVolumeRoutingMode();
     m_audioRoutingSegment.SetSelectedIndex(
         routeMode == AudioVolumeRoutingMode::AlwaysControlCursorMonitor ? 1 : 0, false);
-    if (m_audioRoutingDescText)
-    {
-        m_audioRoutingDescText.Text(hstring(AudioRoutingModeDescription(routeMode)));
-    }
     if (m_audioActiveOutputText)
     {
         std::wstring outLine = L"当前默认输出：" + DescribeAudioOutputKind(m_snapshot.audioOutputCategory);
@@ -6031,13 +5716,6 @@ void SettingsWindow::SyncGeneralControlsFromConfig()
             outLine += L" · " + std::wstring(m_snapshot.audioOutputName);
         }
         m_audioActiveOutputText.Text(hstring(outLine));
-    }
-    if (m_localSeamWarpHintText)
-    {
-        m_localSeamWarpHintText.Text(m_snapshot.localSeamWarpRecommended
-            ? L"建议开启：检测到本机存在异构 PPI / 不同尺寸的相邻屏幕，开启后跨屏移动鼠标将按物理毫米高度精确对齐（自动与跨屏键鼠互斥）。"
-            : L"开启后单机多屏跨缝移动鼠标将按物理毫米高度精确重映射（使用跨屏键鼠时自动让位互斥）。");
-        m_localSeamWarpHintText.Visibility(m_snapshot.localSeamWarpRecommended ? Visibility::Visible : Visibility::Collapsed);
     }
     m_debugLogToggle.SetIsOn(Config::DebugLoggingEnabled(), false);
     RefreshHotkeyRecorderVisuals();
@@ -6083,7 +5761,6 @@ void SettingsWindow::RefreshHotkeyRecorderVisuals()
     }
 
     bool recBright = m_recordingAction.has_value() && Hotkeys::IsBrightnessAction(*m_recordingAction);
-    bool recInput = m_recordingAction.has_value() && Hotkeys::IsInputSwitchAction(*m_recordingAction);
 
     if (m_brightnessRecordHintText)
     {
@@ -6091,25 +5768,11 @@ void SettingsWindow::RefreshHotkeyRecorderVisuals()
         {
             m_brightnessRecordHintText.Text(hstring(m_recordingHint));
             m_brightnessRecordHintText.Foreground(Ui::Brush(p.Ember));
+            m_brightnessRecordHintText.Visibility(Visibility::Visible);
         }
         else
         {
-            m_brightnessRecordHintText.Text(L"支持 F1–F24 单键（如 F1/F2，注意单键 F2 会全局接管文件重命名）或组合键；减至 1% 松手后再按住 3 秒可 0% 软熄屏。");
-            m_brightnessRecordHintText.Foreground(Ui::Brush(p.Titanium));
-        }
-    }
-
-    if (m_inputRecordHintText)
-    {
-        if (recInput && !m_recordingHint.empty())
-        {
-            m_inputRecordHintText.Text(hstring(m_recordingHint));
-            m_inputRecordHintText.Foreground(Ui::Brush(p.Ember));
-        }
-        else
-        {
-            m_inputRecordHintText.Text(L"支持 F1–F24 单键直绑（除系统保留的 F12）或搭配 Ctrl / Alt / Win 组合键，冲突快捷键自动解绑。");
-            m_inputRecordHintText.Foreground(Ui::Brush(p.Titanium));
+            m_brightnessRecordHintText.Visibility(Visibility::Collapsed);
         }
     }
 }
@@ -7048,6 +6711,7 @@ std::wstring SettingsWindow::BuildSynergySignature() const
     sig += (m_snapshot.peerPaired ? L"P1|" : L"P0|");
     sig += (m_snapshot.peerControlConnected ? L"C1|" : L"C0|");
     sig += (m_snapshot.peerIsScanning ? L"S1|" : L"S0|");
+    sig += Util::Utf8ToWide(m_snapshot.peerHostId) + L"|";
     sig += std::wstring(m_snapshot.peerHostName) + L"|";
     sig += Util::Utf8ToWide(m_snapshot.peerOs) + L"|";
     sig += L"LK:" + Util::Utf8ToWide(m_snapshot.peerActiveIp)
@@ -7545,14 +7209,38 @@ void SettingsWindow::RebuildSynergyPane()
         connCardBody.Children().Append(errTxt);
     }
 
-    // 多信任设备快速切换槽（已保存最多 MaxTrustedPeers 台信任主机，可一键切换目标协同主机）
+    // 多信任设备列表：已连接时自动过滤当前已连设备，无其他设备则隐藏整个区块；未连接时展示全部已信任设备
     int const trustedCount = std::clamp(m_snapshot.trustedPeerCount, 0, TrayProtocol::MaxTrustedPeers);
-    if (trustedCount > 0)
+    bool const peerIsConnected =
+        (m_snapshot.peerStatus == TrayProtocol::PeerLinkStatus::Connected) || m_snapshot.peerControlConnected;
+    std::string const activePeerId(m_snapshot.peerHostId);
+
+    std::vector<int> visibleTrustedIndices;
+    visibleTrustedIndices.reserve(static_cast<size_t>(trustedCount));
+    for (int i = 0; i < trustedCount; ++i)
+    {
+        auto const& tp = m_snapshot.trustedPeers[i];
+        if (peerIsConnected)
+        {
+            bool const matchesCurrentPeer =
+                tp.isConnected ||
+                tp.isActive ||
+                (!activePeerId.empty() && std::string(tp.hostId) == activePeerId);
+            if (matchesCurrentPeer)
+            {
+                continue;
+            }
+        }
+        visibleTrustedIndices.push_back(i);
+    }
+
+    if (!visibleTrustedIndices.empty())
     {
         connCardBody.Children().Append(CreateHairline(m_palette, Thickness{ 0.0, 2.0, 0.0, 2.0 }));
 
         TextBlock slotsTitle;
-        slotsTitle.Text(hstring(L"已信任设备快速切换（" + std::to_wstring(trustedCount) + L"）"));
+        std::wstring const titlePrefix = peerIsConnected ? L"其他已信任设备（" : L"已信任设备（";
+        slotsTitle.Text(hstring(titlePrefix + std::to_wstring(visibleTrustedIndices.size()) + L"）"));
         slotsTitle.FontSize(13.0);
         slotsTitle.FontWeight(FontWeights::SemiBold());
         slotsTitle.Foreground(Ui::Brush(m_palette.Titanium));
@@ -7560,7 +7248,7 @@ void SettingsWindow::RebuildSynergyPane()
 
         StackPanel slotList;
         slotList.Spacing(6.0);
-        for (int i = 0; i < trustedCount; ++i)
+        for (int i : visibleTrustedIndices)
         {
             auto const& tp = m_snapshot.trustedPeers[i];
             Grid sRow;

@@ -572,7 +572,7 @@ namespace
                 break;
             case Command::ReloadHotkeys:
                 state->ReloadHotkeyConfig();
-                LogHotkeyStatus(hotkeys.ApplyConfig(state->HotkeyConfig()));
+                LogHotkeyStatus(hotkeys.ApplyConfig(StripInputSwitchHotkeys(state->HotkeyConfig())));
                 keys.SetCaptureEnabled(capture);
                 break;
             case Command::SetDebugLogging: Config::SetDebugLoggingEnabled(value != 0); break;
@@ -653,10 +653,22 @@ namespace
             return true;
         }
 
+        static Hotkeys::HotkeyConfig StripInputSwitchHotkeys(Hotkeys::HotkeyConfig cfg)
+        {
+            for (auto action : Hotkeys::kAllHotkeyActions)
+            {
+                if (Hotkeys::IsInputSwitchAction(action))
+                {
+                    cfg.ClearBinding(action);
+                }
+            }
+            return cfg;
+        }
+
         void StartHotkeys()
         {
             GlobalHotkeyCallbacks callbacksTable;
-            callbacksTable.onInputSwitch = [this](Hotkeys::HotkeyAction action) { state->HandleInputHotkey(action); };
+            // 全局切源快捷键已取消：不再注册输入源切换热键，仅保留亮度与软件熄屏热键
             callbacksTable.onBrightnessUpDown = [this](bool isRepeat) { state->HandleBrightnessKeyDown(1, isRepeat); };
             callbacksTable.onBrightnessUpUp = [this] { state->HandleBrightnessKeyUp(1); };
             callbacksTable.onBrightnessDownDown = [this](bool isRepeat) { state->HandleBrightnessKeyDown(-1, isRepeat); };
@@ -667,7 +679,7 @@ namespace
                 Log::Line(L"Global hotkeys could not start");
                 return;
             }
-            LogHotkeyStatus(hotkeys.ApplyConfig(state->HotkeyConfig()));
+            LogHotkeyStatus(hotkeys.ApplyConfig(StripInputSwitchHotkeys(state->HotkeyConfig())));
         }
 
         void LogHotkeyStatus(std::array<bool, Hotkeys::kHotkeyActionCount> const& registered)

@@ -31,7 +31,7 @@
 // 1:1 对标 macOS SettingsView 的无边框三页签 Liquid Glass 设置中心（780×680 DIP）。
 // 页签 1「显示器与排列」：4A 融合式屏幕排列画布 + 物理屏幕拓扑 + 外接屏 5-Tier/校准/安全端口学习/脱敏报告 + 折叠小米无线添加；
 // 页签 2「多机协同」：附近设备/多信任快速切换 + 有线直连提速与防火墙一键放行 + 键鼠/剪贴板/文件拖拽控制；
-// 页签 3「通用与快捷键」：开机自启 + 智能音频输出路由 + 异构 PPI 接缝重映射 + 热键录制 + 一键更新 + 诊断日志。
+// 页签 3「通用与快捷键」：开机自启 + 按物理尺寸跨屏 + 智能音频输出路由 + 亮度热键录制 + 一键更新 + 诊断日志。
 class SettingsWindow
 {
 public:
@@ -137,7 +137,6 @@ private:
         ScreenIpBinding::BindableProfile const* profilePtr,
         ScreenRuntimeState const& rt) const;
     std::wstring BuildSidebarSignature() const;
-    uint8_t ComputeUnionSupportedInputsMask() const;
 
     ScreenIpBinding::BindableProfile* FindSelectedProfile();
     ScreenIpBinding::BindableProfile const* FindSelectedProfile() const;
@@ -240,7 +239,6 @@ private:
     bool m_lastStatusBadgeOnline{ false };
     bool m_lastStatusBadgeError{ false };
     bool m_statusBadgeInitialized{ false };
-    uint8_t m_lastRenderedHotkeyInputsMask{ BleProtocol::kDefaultSupportedInputsMask };
     std::vector<std::string> m_unassignedIps;
     std::unordered_set<std::string> m_explicitlyUnboundIps;
     std::unordered_map<std::wstring, ScreenRuntimeState> m_runtimeByKey;
@@ -285,31 +283,22 @@ private:
     std::unique_ptr<BleManager> m_bleScanner;
     std::vector<BleProtocol::DiscoveredBleDevice> m_lastBleDevices;
 
-    // 页签 2 数据与控件
+    // 页签 3 数据与控件
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_generalStack{ nullptr };
     LiquidGlass::InkToggle m_startupToggle{};
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_startupErrorText{ nullptr };
     LiquidGlass::InkToggle m_volumeKeyToggle{};
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_volumeKeyErrorText{ nullptr };
-    LiquidGlass::InkToggle m_monitorOsdToggle{};
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_monitorOsdErrorText{ nullptr };
 
     Hotkeys::HotkeyConfig m_hotkeyConfig{};
     LiquidGlass::SegmentedCapsule m_mediaTargetSegment{};
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_mediaTargetDescText{ nullptr };
-    LiquidGlass::SegmentedCapsule m_inputTargetSegment{};
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_inputTargetDescText{ nullptr };
-    LiquidGlass::InkToggle m_offHostDisconnectToggle{};
     LiquidGlass::SegmentedCapsule m_audioRoutingSegment{};
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_audioRoutingDescText{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_audioActiveOutputText{ nullptr };
     LiquidGlass::InkToggle m_localSeamWarpToggle{};
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_localSeamWarpHintText{ nullptr };
     std::optional<Hotkeys::HotkeyAction> m_recordingAction;
     std::wstring m_recordingHint;
     HHOOK m_recordingHook{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_brightnessRecordHintText{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_inputRecordHintText{ nullptr };
 
     struct HotkeyRowWidgets
     {

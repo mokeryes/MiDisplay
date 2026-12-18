@@ -377,9 +377,17 @@ AppState::AppState(Dispatch dispatch) : m_dispatch(std::move(dispatch))
 {
     m_hostId = Config::HostId();
     m_hotkeyConfig = Config::LoadHotkeys();
+    for (auto action : Hotkeys::kAllHotkeyActions)
+    {
+        if (Hotkeys::IsInputSwitchAction(action))
+        {
+            m_hotkeyConfig.ClearBinding(action);
+        }
+    }
     m_showPictureControls = Config::ShowPictureControlsInPanel();
     m_showDisplayCard = Config::ShowDisplayCardInPanel();
-    m_offHostAutoDisconnectEnabled = Config::OffHostAutoDisconnectEnabled();
+    // 异机分屏自动软断开拓扑改为默认静默开启，不因历史注册表值关闭
+    m_offHostAutoDisconnectEnabled = true;
     m_audioRoutingMode = Config::GetAudioVolumeRoutingMode();
     m_localSeamWarpEnabled = Config::LocalSeamWarpEnabled();
     m_manualDiagonalInchesByKey = Config::LoadManualDiagonalInchesMap();
@@ -1476,7 +1484,7 @@ void AppState::ReloadProfiles()
     m_syncInputSwitch = Config::SyncInputSwitch();
     m_showPictureControls = Config::ShowPictureControlsInPanel();
     m_showDisplayCard = Config::ShowDisplayCardInPanel();
-    m_offHostAutoDisconnectEnabled = Config::OffHostAutoDisconnectEnabled();
+    m_offHostAutoDisconnectEnabled = true;
     auto profiles = Config::LoadMonitors();
     auto selectedId = Config::SelectedMonitorId();
 
@@ -4842,6 +4850,13 @@ bool AppState::SelectedIsPortrait() const
 void AppState::ReloadHotkeyConfig()
 {
     m_hotkeyConfig = Config::LoadHotkeys();
+    for (auto action : Hotkeys::kAllHotkeyActions)
+    {
+        if (Hotkeys::IsInputSwitchAction(action))
+        {
+            m_hotkeyConfig.ClearBinding(action);
+        }
+    }
     m_brightnessAccelerator.Reset();
     RefreshVolumeHookCache();
 }
@@ -5000,82 +5015,10 @@ void AppState::PublishDisplayIdentify(
 
 // MARK: - 全局热键：切源与亮度 / 3 秒长按软熄屏
 
-void AppState::HandleInputHotkey(Hotkeys::HotkeyAction action)
+void AppState::HandleInputHotkey(Hotkeys::HotkeyAction /*action*/)
 {
-    auto sourceId = Hotkeys::HotkeyActionSourceId(action);
-    if (!sourceId) return;
-
-    auto route = ResolveTargetMonitor(m_hotkeyConfig.inputSwitchTarget, true);
-    // #25 「跟随鼠标所在屏幕」且鼠标停在笔记本内屏 / 普通非智能屏（无命中智能显示器）：按设置页文案回退到当前选中显示器
-    if (route.entries.empty() &&
-        m_hotkeyConfig.inputSwitchTarget.mode == Hotkeys::ControlTargetMode::CursorScreen)
-    {
-        if (auto selected = ActiveEntryShared())
-        {
-            route.entries.push_back(selected);
-        }
-    }
-    std::vector<std::shared_ptr<MonitorEntry>> targets;
-    for (auto const& entry : route.entries)
-    {
-        if (entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc)
-        {
-            if (entry->hasPhysicalDisplay && entry->ddcInputSupported)
-            {
-                targets.push_back(entry);
-            }
-            continue;
-        }
-        if (!entry->selection.primary) continue;
-        // 目标显示器不具备该输入端口（如无 USB-C 的机型收到 USB-C 热键）时跳过，避免切到幽灵端口黑屏
-        if (!BleProtocol::IsSourceSupportedByMask(*sourceId, entry->supportedInputsMask)) continue;
-        targets.push_back(entry);
-    }
-    if (targets.empty()) return;
-
-    auto mapSmartSourceToMccs = [](int srcId) -> std::optional<uint8_t> {
-        switch (srcId)
-        {
-        case 29: return uint8_t(0x0F); // DP 1
-        case 23: return uint8_t(0x11); // HDMI 1
-        case 24: return uint8_t(0x12); // HDMI 2
-        case 30: return uint8_t(0x1B); // USB-C
-        default: return std::nullopt;
-        }
-    };
-
-    for (auto const& entry : targets)
-    {
-        if (entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc)
-        {
-            if (auto code = mapSmartSourceToMccs(*sourceId))
-            {
-                EnsureDdcManager();
-                m_ddcManager->SetInputSourceAsync(entry->physicalDisplayKey, entry->gdiDeviceName, *code, {});
-            }
-        }
-        else
-        {
-            SwitchSourceForEntry(entry, *sourceId);
-        }
-    }
-
-    std::wstring sourceName = SourceName(*sourceId);
-    MiDisplay::AppLogger::Shared().Info(
-        "Hotkey input switch to source " + std::to_string(*sourceId) + " on " +
-            std::to_string(targets.size()) + " monitor(s)",
-        MiDisplay::LogCategory::Hotkey);
-
-    if (targets.size() == 1)
-    {
-        PublishInputSwitchHud(targets.front(), EntryName(*targets.front()) + L" → " + sourceName, sourceName, route.display);
-    }
-    else
-    {
-        PublishInputSwitchHud(targets.front(),
-            L"已切换至 " + sourceName + L" · " + std::to_wstring(targets.size()) + L" 台显示器",
-            sourceName, std::nullopt);
-    }
+    // 全局切源快捷键已取消，保留空实现以维持内部接口兼容
+    return;
 }
 
 void AppState::HandleBrightnessKeyDown(int direction, bool isRepeat)
@@ -6369,7 +6312,8 @@ uint64_t AppState::MonotonicNowMs() const noexcept
 
 void AppState::ReloadOffHostAutoDisconnectSetting()
 {
-    bool const enabled = Config::OffHostAutoDisconnectEnabled();
+    // 异机分屏自动软断开拓扑始终默认静默开启，不因历史注册表值关闭
+    bool const enabled = true;
     m_offHostAutoDisconnectEnabled = enabled;
 
     if (!enabled)
