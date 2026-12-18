@@ -30,7 +30,7 @@ public enum SystemCaptureCapability: Equatable, Sendable {
     }
 }
 
-public enum CoreAudioProcessTapError: Error, Equatable, CustomStringConvertible, Sendable {
+public enum CoreAudioProcessTapError: AudioOSStatusError, Equatable, CustomStringConvertible, Sendable {
     case unsupportedMacOSVersion
     case failedToTranslateSelfPid(OSStatus)
     case failedToCreateProcessTap(OSStatus)
@@ -39,20 +39,33 @@ public enum CoreAudioProcessTapError: Error, Equatable, CustomStringConvertible,
     case failedToStartDevice(OSStatus)
     case invalidTapState
 
+    public var audioOSStatus: OSStatus? {
+        switch self {
+        case .failedToTranslateSelfPid(let s),
+             .failedToCreateProcessTap(let s),
+             .failedToCreateAggregateDevice(let s),
+             .failedToCreateIOProc(let s),
+             .failedToStartDevice(let s):
+            return s
+        case .unsupportedMacOSVersion, .invalidTapState:
+            return nil
+        }
+    }
+
     public var description: String {
         switch self {
         case .unsupportedMacOSVersion:
             return "macOS 14.2+ required for AudioHardwareCreateProcessTap and no BlackHole fallback installed"
         case .failedToTranslateSelfPid(let status):
-            return "kAudioHardwarePropertyTranslatePIDToProcessObject failed: OSStatus=\(status)"
+            return "kAudioHardwarePropertyTranslatePIDToProcessObject failed: OSStatus=\(AudioHalStatusFormatter.formatOSStatus(status))"
         case .failedToCreateProcessTap(let status):
-            return "AudioHardwareCreateProcessTap failed: OSStatus=\(status)"
+            return "AudioHardwareCreateProcessTap failed: OSStatus=\(AudioHalStatusFormatter.formatOSStatus(status))"
         case .failedToCreateAggregateDevice(let status):
-            return "AudioHardwareCreateAggregateDevice failed: OSStatus=\(status)"
+            return "AudioHardwareCreateAggregateDevice failed: OSStatus=\(AudioHalStatusFormatter.formatOSStatus(status))"
         case .failedToCreateIOProc(let status):
-            return "AudioDeviceCreateIOProcID failed: OSStatus=\(status)"
+            return "AudioDeviceCreateIOProcID failed: OSStatus=\(AudioHalStatusFormatter.formatOSStatus(status))"
         case .failedToStartDevice(let status):
-            return "AudioDeviceStart failed: OSStatus=\(status)"
+            return "AudioDeviceStart failed: OSStatus=\(AudioHalStatusFormatter.formatOSStatus(status))"
         case .invalidTapState:
             return "invalid process tap state"
         }
@@ -344,12 +357,16 @@ public final class CoreAudioProcessTapCapture {
             guard suppress != previous else { return }
 
             if #available(macOS 14.2, *), tapObjectID != AudioObjectID(kAudioObjectUnknown) {
+                let startNs = DispatchTime.now().uptimeNanoseconds
                 if tryUpdateTapMuteBehaviorInPlace(suppress: suppress) {
                     stateLock.lock()
                     _suppressNativeDirectOutput = suppress
                     stateLock.unlock()
+                    let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
+                    AudioDiagnosticsLog.info("processTap reconfig in-place suppress=\(suppress) elapsed=\(ms)ms")
                     return
                 }
+                AudioDiagnosticsLog.warn("processTap in-place suppress=\(suppress) failed, rebuilding tap")
                 // Fallback: cleanly rebuild tap + aggregate device with updated muteBehavior
                 stopLocked()
                 try startLocked(suppressNativeDirectOutput: suppress)
@@ -364,37 +381,57 @@ public final class CoreAudioProcessTapCapture {
     // MARK: Private Control Queue Implementation
 
     private func startLocked(suppressNativeDirectOutput: Bool) throws {
+        let startNs = DispatchTime.now().uptimeNanoseconds
         stopLocked()
         ringBuffer.reset()
         ioContextPtr.pointee.capturedFrames = 0
         ioContextPtr.pointee.droppedFrames = 0
 
         if #available(macOS 14.2, *) {
-            try startProcessTapMacOS14_2Locked(suppressNativeDirectOutput: suppressNativeDirectOutput)
-            stateLock.lock()
-            _isRunning = true
-            _suppressNativeDirectOutput = suppressNativeDirectOutput
-            _activeCapability = .processTapAvailable
-            stateLock.unlock()
-            return
+            do {
+                try startProcessTapMacOS14_2Locked(suppressNativeDirectOutput: suppressNativeDirectOutput)
+                stateLock.lock()
+                _isRunning = true
+                _suppressNativeDirectOutput = suppressNativeDirectOutput
+                _activeCapability = .processTapAvailable
+                stateLock.unlock()
+                let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
+                AudioDiagnosticsLog.info("processTap start ok mode=processTap14.2 suppress=\(suppressNativeDirectOutput) aggDeviceID=\(aggregateDeviceID) tapID=\(tapObjectID) elapsed=\(ms)ms")
+                return
+            } catch {
+                let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
+                AudioDiagnosticsLog.error("processTap start failed mode=processTap14.2 suppress=\(suppressNativeDirectOutput) elapsed=\(ms)ms err=\(AudioHalStatusFormatter.describeError(error))")
+                throw error
+            }
         }
 
         // macOS 13.0–14.1 fallback: BlackHole 2ch / 16ch input IOProc
         let cap = Self.detectFallbackCapability(from: CoreAudioEndpointCatalogReader().readAllEndpoints())
-        guard case .blackHoleFallback(let deviceId, _) = cap else {
+        guard case .blackHoleFallback(let deviceId, let deviceName) = cap else {
             stateLock.lock()
             _activeCapability = .unsupportedRequiresMacOS14_2
             stateLock.unlock()
+            let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
+            AudioDiagnosticsLog.warn("processTap start unavailable mode=macOS<14.2 elapsed=\(ms)ms reason=no_blackhole")
             throw CoreAudioProcessTapError.unsupportedMacOSVersion
         }
 
-        try attachAndStartIOProcLocked(deviceId: deviceId)
-        fallbackDeviceID = deviceId
-        stateLock.lock()
-        _isRunning = true
-        _suppressNativeDirectOutput = suppressNativeDirectOutput
-        _activeCapability = cap
-        stateLock.unlock()
+        do {
+            try attachAndStartIOProcLocked(deviceId: deviceId)
+            fallbackDeviceID = deviceId
+            stateLock.lock()
+            _isRunning = true
+            _suppressNativeDirectOutput = suppressNativeDirectOutput
+            _activeCapability = cap
+            stateLock.unlock()
+            let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
+            AudioDiagnosticsLog.info("processTap start ok mode=blackHoleFallback deviceID=\(deviceId) name=\(deviceName) elapsed=\(ms)ms")
+        } catch {
+            cleanupResourcesLocked()
+            let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
+            AudioDiagnosticsLog.error("processTap start failed mode=blackHoleFallback deviceID=\(deviceId) name=\(deviceName) elapsed=\(ms)ms err=\(AudioHalStatusFormatter.describeError(error))")
+            throw error
+        }
     }
 
     @available(macOS 14.2, *)
@@ -562,6 +599,8 @@ public final class CoreAudioProcessTapCapture {
     }
 
     private func stopLocked() {
+        let wasActive = (ioProcID != nil) || (aggregateDeviceID != AudioDeviceID(kAudioObjectUnknown)) || (tapObjectID != AudioObjectID(kAudioObjectUnknown))
+        let startNs = DispatchTime.now().uptimeNanoseconds
         ioContextPtr.pointee.active = 0
         OSMemoryBarrier()
         cleanupResourcesLocked()
@@ -569,6 +608,11 @@ public final class CoreAudioProcessTapCapture {
         stateLock.lock()
         _isRunning = false
         stateLock.unlock()
+
+        if wasActive {
+            let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
+            AudioDiagnosticsLog.info("processTap stop ok elapsed=\(ms)ms")
+        }
     }
 
     private func cleanupResourcesLocked() {

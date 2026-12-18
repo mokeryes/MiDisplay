@@ -5,7 +5,7 @@ import Foundation
 
 // MARK: - Directed Renderer Errors & Constants
 
-public enum CoreAudioDirectedRendererError: Error, Equatable, CustomStringConvertible, Sendable {
+public enum CoreAudioDirectedRendererError: AudioOSStatusError, Equatable, CustomStringConvertible, Sendable {
     case halComponentNotFound
     case failedToInstantiateAudioUnit(OSStatus)
     case failedToConfigureAudioUnit(String, OSStatus)
@@ -14,18 +14,30 @@ public enum CoreAudioDirectedRendererError: Error, Equatable, CustomStringConver
     case deviceNotAvailable
     case sourceSlotExhausted
 
+    public var audioOSStatus: OSStatus? {
+        switch self {
+        case .failedToInstantiateAudioUnit(let s),
+             .failedToConfigureAudioUnit(_, let s),
+             .failedToInitializeAudioUnit(let s),
+             .failedToStartAudioUnit(let s):
+            return s
+        case .halComponentNotFound, .deviceNotAvailable, .sourceSlotExhausted:
+            return nil
+        }
+    }
+
     public var description: String {
         switch self {
         case .halComponentNotFound:
             return "kAudioUnitSubType_HALOutput component not found"
         case .failedToInstantiateAudioUnit(let status):
-            return "AudioComponentInstanceNew failed: OSStatus=\(status)"
+            return "AudioComponentInstanceNew failed: OSStatus=\(AudioHalStatusFormatter.formatOSStatus(status))"
         case .failedToConfigureAudioUnit(let step, let status):
-            return "AUHAL configuration failed at \(step): OSStatus=\(status)"
+            return "AUHAL configuration failed at \(step): OSStatus=\(AudioHalStatusFormatter.formatOSStatus(status))"
         case .failedToInitializeAudioUnit(let status):
-            return "AudioUnitInitialize failed: OSStatus=\(status)"
+            return "AudioUnitInitialize failed: OSStatus=\(AudioHalStatusFormatter.formatOSStatus(status))"
         case .failedToStartAudioUnit(let status):
-            return "AudioOutputUnitStart failed: OSStatus=\(status)"
+            return "AudioOutputUnitStart failed: OSStatus=\(AudioHalStatusFormatter.formatOSStatus(status))"
         case .deviceNotAvailable:
             return "target audio device is not available"
         case .sourceSlotExhausted:
@@ -503,13 +515,23 @@ public final class CoreAudioDirectedOutputSink {
     }
 
     private func startLocked() throws {
+        let startNs = DispatchTime.now().uptimeNanoseconds
         stopLocked()
 
         guard Self.isDeviceAlive(deviceId) else {
+            let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
+            AudioDiagnosticsLog.warn("sink start aborted deviceID=\(deviceId) uid=\(deviceUid) elapsed=\(ms)ms reason=deviceNotAlive")
             throw CoreAudioDirectedRendererError.deviceNotAvailable
         }
 
-        let unit = try createAndConfigureAudioUnitLocked()
+        let unit: AudioComponentInstance
+        do {
+            unit = try createAndConfigureAudioUnitLocked()
+        } catch {
+            let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
+            AudioDiagnosticsLog.error("sink configure/init failed deviceID=\(deviceId) uid=\(deviceUid) elapsed=\(ms)ms err=\(AudioHalStatusFormatter.describeError(error))")
+            throw error
+        }
         audioUnit = unit
 
         contextPtr.pointee.active = 1
@@ -522,7 +544,10 @@ public final class CoreAudioDirectedOutputSink {
             AudioUnitUninitialize(unit)
             AudioComponentInstanceDispose(unit)
             audioUnit = nil
-            throw CoreAudioDirectedRendererError.failedToStartAudioUnit(startStatus)
+            let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
+            let err = CoreAudioDirectedRendererError.failedToStartAudioUnit(startStatus)
+            AudioDiagnosticsLog.error("sink start failed deviceID=\(deviceId) uid=\(deviceUid) elapsed=\(ms)ms err=\(AudioHalStatusFormatter.describeError(err))")
+            throw err
         }
 
         installDeviceListenersLocked()
@@ -531,24 +556,39 @@ public final class CoreAudioDirectedOutputSink {
         _isRunning = true
         _isInvalidated = false
         stateLock.unlock()
+
+        let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
+        let ch = contextPtr.pointee.outputChannels
+        let loudspeaker = contextPtr.pointee.isLoudspeaker != 0
+        AudioDiagnosticsLog.info("sink start ok deviceID=\(deviceId) uid=\(deviceUid) ch=\(ch) loudspeaker=\(loudspeaker) elapsed=\(ms)ms")
     }
 
     private func stopLocked() {
+        let hadUnit = (audioUnit != nil)
+        let startNs = DispatchTime.now().uptimeNanoseconds
         contextPtr.pointee.active = 0
         OSMemoryBarrier()
 
         removeDeviceListenersLocked()
 
         if let unit = audioUnit {
-            _ = AudioOutputUnitStop(unit)
+            let stopStatus = AudioOutputUnitStop(unit)
             _ = AudioUnitUninitialize(unit)
             _ = AudioComponentInstanceDispose(unit)
             audioUnit = nil
+            if stopStatus != noErr {
+                AudioDiagnosticsLog.warn("sink AudioOutputUnitStop non-zero deviceID=\(deviceId) uid=\(deviceUid) status=\(AudioHalStatusFormatter.formatOSStatus(stopStatus))")
+            }
         }
 
         stateLock.lock()
         _isRunning = false
         stateLock.unlock()
+
+        if hadUnit {
+            let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
+            AudioDiagnosticsLog.info("sink stop ok deviceID=\(deviceId) uid=\(deviceUid) elapsed=\(ms)ms")
+        }
     }
 
     private func createAndConfigureAudioUnitLocked() throws -> AudioComponentInstance {
@@ -735,7 +775,9 @@ public final class CoreAudioDirectedOutputSink {
     /// 热重配状态机（独立控制串行队列执行）：`Stop -> Uninitialize -> 重新查询物理声道与格式 -> Initialize -> Start`。
     private func reconfigureForDeviceFormatChangeLocked() {
         guard let unit = audioUnit else { return }
+        let startNs = DispatchTime.now().uptimeNanoseconds
         guard Self.isDeviceAlive(deviceId) else {
+            AudioDiagnosticsLog.warn("sink reconfig aborted deviceID=\(deviceId) uid=\(deviceUid) reason=deviceNotAlive")
             handleDeviceInvalidatedLocked()
             return
         }
@@ -756,6 +798,8 @@ public final class CoreAudioDirectedOutputSink {
             try applyInputStreamFormatLocked(unit: unit, channelCount: newChannels)
             let initStatus = AudioUnitInitialize(unit)
             guard initStatus == noErr else {
+                let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
+                AudioDiagnosticsLog.error("sink reconfig init failed deviceID=\(deviceId) uid=\(deviceUid) ch=\(newChannels) rate=\(Int(newRate)) elapsed=\(ms)ms status=\(AudioHalStatusFormatter.formatOSStatus(initStatus))")
                 handleDeviceInvalidatedLocked()
                 return
             }
@@ -763,10 +807,14 @@ public final class CoreAudioDirectedOutputSink {
             OSMemoryBarrier()
             let startStatus = AudioOutputUnitStart(unit)
             guard startStatus == noErr else {
+                let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
+                AudioDiagnosticsLog.error("sink reconfig start failed deviceID=\(deviceId) uid=\(deviceUid) ch=\(newChannels) rate=\(Int(newRate)) elapsed=\(ms)ms status=\(AudioHalStatusFormatter.formatOSStatus(startStatus))")
                 handleDeviceInvalidatedLocked()
                 return
             }
         } catch {
+            let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
+            AudioDiagnosticsLog.error("sink reconfig failed deviceID=\(deviceId) uid=\(deviceUid) ch=\(newChannels) rate=\(Int(newRate)) elapsed=\(ms)ms err=\(AudioHalStatusFormatter.describeError(error))")
             handleDeviceInvalidatedLocked()
             return
         }
@@ -777,10 +825,13 @@ public final class CoreAudioDirectedOutputSink {
         callback = _onFormatReconfigured
         stateLock.unlock()
 
+        let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
+        AudioDiagnosticsLog.info("sink reconfig ok deviceID=\(deviceId) uid=\(deviceUid) ch=\(newChannels) rate=\(Int(newRate)) elapsed=\(ms)ms")
         callback?(newChannels, newRate)
     }
 
     private func handleDeviceInvalidatedLocked() {
+        AudioDiagnosticsLog.warn("sink invalidated deviceID=\(deviceId) uid=\(deviceUid)")
         stopLocked()
 
         let callback: ((String) -> Void)?
@@ -920,11 +971,18 @@ public final class CoreAudioMicCaptureEngine {
     private var _onProcessedMicFrame: ((UnsafePointer<Float>, Int) -> Void)?
     private var _onDeviceInvalidated: ((AudioDeviceID) -> Void)?
     private var _isRunning: Bool = false
+    private var _currentDeviceId: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
 
     public var isRunning: Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
         return _isRunning
+    }
+
+    public var currentDeviceId: AudioDeviceID {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _currentDeviceId
     }
 
     public var aec: AcousticEchoCanceller? {
@@ -1040,9 +1098,9 @@ public final class CoreAudioMicCaptureEngine {
         OSMemoryBarrier()
     }
 
-    public func start(deviceId: AudioDeviceID) throws {
+    public func start(deviceId: AudioDeviceID, deviceUid: String = "") throws {
         try controlQueue.sync {
-            try startLocked(deviceId: deviceId)
+            try startLocked(deviceId: deviceId, deviceUid: deviceUid)
         }
     }
 
@@ -1090,7 +1148,9 @@ public final class CoreAudioMicCaptureEngine {
 
     // MARK: Private AUHAL Input Setup & High-Priority DSP Consumer Thread
 
-    private func startLocked(deviceId: AudioDeviceID) throws {
+    private func startLocked(deviceId: AudioDeviceID, deviceUid: String = "") throws {
+        let startNs = DispatchTime.now().uptimeNanoseconds
+        let resolvedUid = deviceUid.isEmpty ? "deviceID:\(deviceId)" : deviceUid
         stopLocked()
         rawCaptureRingBuffer.reset()
         softLimiter.reset()
@@ -1103,13 +1163,18 @@ public final class CoreAudioMicCaptureEngine {
             componentFlagsMask: 0
         )
         guard let component = AudioComponentFindNext(nil, &desc) else {
+            let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
+            AudioDiagnosticsLog.error("micCapture start failed deviceID=\(deviceId) uid=\(resolvedUid) elapsed=\(ms)ms err=halComponentNotFound")
             throw CoreAudioDirectedRendererError.halComponentNotFound
         }
 
         var unitOpt: AudioComponentInstance?
         let instStatus = AudioComponentInstanceNew(component, &unitOpt)
         guard instStatus == noErr, let unit = unitOpt else {
-            throw CoreAudioDirectedRendererError.failedToInstantiateAudioUnit(instStatus)
+            let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
+            let err = CoreAudioDirectedRendererError.failedToInstantiateAudioUnit(instStatus)
+            AudioDiagnosticsLog.error("micCapture start failed deviceID=\(deviceId) uid=\(resolvedUid) elapsed=\(ms)ms err=\(AudioHalStatusFormatter.describeError(err))")
+            throw err
         }
 
         do {
@@ -1229,16 +1294,25 @@ public final class CoreAudioMicCaptureEngine {
 
             stateLock.lock()
             _isRunning = true
+            _currentDeviceId = deviceId
             stateLock.unlock()
+
+            let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
+            AudioDiagnosticsLog.info("micCapture start ok deviceID=\(deviceId) uid=\(resolvedUid) elapsed=\(ms)ms")
         } catch {
             ioContextPtr.pointee.active = 0
             ioContextPtr.pointee.audioUnit = nil
             AudioComponentInstanceDispose(unit)
+            let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
+            AudioDiagnosticsLog.error("micCapture start failed deviceID=\(deviceId) uid=\(resolvedUid) elapsed=\(ms)ms err=\(AudioHalStatusFormatter.describeError(error))")
             throw error
         }
     }
 
     private func stopLocked() {
+        let prevDeviceId = activeDeviceId
+        let hadUnit = (audioUnit != nil)
+        let startNs = DispatchTime.now().uptimeNanoseconds
         ioContextPtr.pointee.active = 0
         OSMemoryBarrier()
 
@@ -1256,7 +1330,13 @@ public final class CoreAudioMicCaptureEngine {
 
         stateLock.lock()
         _isRunning = false
+        _currentDeviceId = AudioDeviceID(kAudioObjectUnknown)
         stateLock.unlock()
+
+        if hadUnit {
+            let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
+            AudioDiagnosticsLog.info("micCapture stop ok deviceID=\(prevDeviceId) elapsed=\(ms)ms")
+        }
     }
 
     private func startDspConsumerThreadLocked() {
@@ -1336,6 +1416,7 @@ public final class CoreAudioMicCaptureEngine {
                     var size = UInt32(MemoryLayout<UInt32>.size)
                     var addr = addressesPtr[i]
                     if AudioObjectGetPropertyData(deviceId, &addr, 0, nil, &size, &alive) != noErr || alive == 0 {
+                        AudioDiagnosticsLog.warn("micCapture invalidated deviceID=\(deviceId)")
                         self.stopLocked()
                         self.stateLock.lock()
                         let cb = self._onDeviceInvalidated
@@ -1347,7 +1428,12 @@ public final class CoreAudioMicCaptureEngine {
                     // Hot-reconfigure Input AUHAL on sample rate change (e.g., Bluetooth HFP 16/24 kHz)
                     let dev = self.activeDeviceId
                     if dev != AudioDeviceID(kAudioObjectUnknown) {
-                        _ = try? self.startLocked(deviceId: dev)
+                        AudioDiagnosticsLog.info("micCapture reconfig triggered by sampleRate change deviceID=\(dev)")
+                        do {
+                            try self.startLocked(deviceId: dev)
+                        } catch {
+                            AudioDiagnosticsLog.error("micCapture reconfig failed deviceID=\(dev) err=\(AudioHalStatusFormatter.describeError(error))")
+                        }
                     }
                 }
             }
@@ -1466,7 +1552,10 @@ public final class MacVirtualMicBridge {
     }
 
     @discardableResult
-    public func rescan(endpoints: [LocalAudioEndpointSnapshot]? = nil) -> VirtualMicBridgeStatus {
+    public func rescan(
+        endpoints: [LocalAudioEndpointSnapshot]? = nil,
+        restartIfNeeded: Bool = true
+    ) -> VirtualMicBridgeStatus {
         let scanned = endpoints ?? CoreAudioEndpointCatalogReader().readAllEndpoints()
         let detected = Self.detectVirtualMic(from: scanned)
 
@@ -1476,10 +1565,14 @@ public final class MacVirtualMicBridge {
         let wasRunning = (sink?.isRunning == true)
         lock.unlock()
 
-        if previous != detected && wasRunning {
+        if restartIfNeeded && previous != detected && wasRunning {
             stop()
             if case .available = detected {
-                _ = try? start()
+                do {
+                    try start()
+                } catch {
+                    AudioDiagnosticsLog.error("virtualMicBridge rescan restart failed err=\(AudioHalStatusFormatter.describeError(error))")
+                }
             }
         }
         return detected
@@ -1495,12 +1588,14 @@ public final class MacVirtualMicBridge {
     }
 
     public func start() throws {
+        let startNs = DispatchTime.now().uptimeNanoseconds
         lock.lock()
         let currentStatus = _status
         let receiveEnabled = _localReceiveEnabled
         lock.unlock()
 
-        guard case .available(let deviceId, let deviceUid, _) = currentStatus else {
+        guard case .available(let deviceId, let deviceUid, let deviceName) = currentStatus else {
+            AudioDiagnosticsLog.warn("virtualMicBridge start aborted reason=notInstalled")
             throw CoreAudioDirectedRendererError.deviceNotAvailable
         }
 
@@ -1511,27 +1606,42 @@ public final class MacVirtualMicBridge {
             isLoudspeaker: false,
             initialChannelCount: 2
         )
-        let (_, ring) = try newSink.acquireSlot(
-            forSourceId: Self.micSlotSourceId,
-            targetGain: receiveEnabled ? 1.0 : 0.0,
-            targetLevelMs: 10.0
-        )
-        try newSink.start()
+        do {
+            let (_, ring) = try newSink.acquireSlot(
+                forSourceId: Self.micSlotSourceId,
+                targetGain: receiveEnabled ? 1.0 : 0.0,
+                targetLevelMs: 10.0
+            )
+            try newSink.start()
 
-        lock.lock()
-        sink = newSink
-        feedRingBuffer = ring
-        lock.unlock()
+            lock.lock()
+            sink = newSink
+            feedRingBuffer = ring
+            lock.unlock()
+
+            let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
+            AudioDiagnosticsLog.info("virtualMicBridge start ok deviceID=\(deviceId) uid=\(deviceUid) name=\(deviceName) elapsed=\(ms)ms")
+        } catch {
+            newSink.stop()
+            let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
+            AudioDiagnosticsLog.error("virtualMicBridge start failed deviceID=\(deviceId) uid=\(deviceUid) name=\(deviceName) elapsed=\(ms)ms err=\(AudioHalStatusFormatter.describeError(error))")
+            throw error
+        }
     }
 
     public func stop() {
+        let startNs = DispatchTime.now().uptimeNanoseconds
         lock.lock()
         let oldSink = sink
         sink = nil
         feedRingBuffer = nil
         lock.unlock()
 
-        oldSink?.stop()
+        if let oldSink {
+            oldSink.stop()
+            let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
+            AudioDiagnosticsLog.info("virtualMicBridge stop ok deviceID=\(oldSink.deviceId) uid=\(oldSink.deviceUid) elapsed=\(ms)ms")
+        }
     }
 
     /// 写入纯净单声道麦克风帧到虚拟环回设备；若本机未勾选接收（`localReceiveEnabled == false`），自动写入纯零静音帧实现本机软隔离。

@@ -1,0 +1,432 @@
+import CoreAudio
+import Foundation
+
+// MARK: - OSStatus Formatting & Error Inspection
+
+/// 允许 CoreAudio 错误类型向日志层暴露底层 `OSStatus`，统一输出 `0xHEX ('FourCC')`。
+public protocol AudioOSStatusError: Error {
+    var audioOSStatus: OSStatus? { get }
+}
+
+public enum AudioHalStatusFormatter {
+    /// 将 CoreAudio `OSStatus` 格式化为 `0x73746F70 ('stop')`（若为 4 字节可打印 ASCII）或 `0xFFFFD59D (-10851)`。
+    public static func formatOSStatus(_ status: OSStatus) -> String {
+        let bits = UInt32(bitPattern: status)
+        let hex = String(format: "0x%08X", bits)
+        if let fourCC = printableFourCC(bits) {
+            return "\(hex) ('\(fourCC)')"
+        }
+        return "\(hex) (\(status))"
+    }
+
+    public static func printableFourCC(_ bits: UInt32) -> String? {
+        let b0 = UInt8((bits >> 24) & 0xFF)
+        let b1 = UInt8((bits >> 16) & 0xFF)
+        let b2 = UInt8((bits >> 8) & 0xFF)
+        let b3 = UInt8(bits & 0xFF)
+        let bytes = [b0, b1, b2, b3]
+        guard bytes.allSatisfy({ $0 >= 0x20 && $0 <= 0x7E }) else {
+            return nil
+        }
+        return String(bytes: bytes, encoding: .ascii)
+    }
+
+    public static func describeError(_ error: Error) -> String {
+        if let statusErr = error as? AudioOSStatusError, let status = statusErr.audioOSStatus {
+            let formatted = formatOSStatus(status)
+            let base = String(describing: error)
+            if base.contains(formatted) {
+                return base
+            }
+            return "\(base) [status=\(formatted)]"
+        }
+        return String(describing: error)
+    }
+
+    public static func elapsedMs(since startNanos: UInt64, nowNanos: UInt64 = DispatchTime.now().uptimeNanoseconds) -> Int {
+        guard nowNanos >= startNanos else { return 0 }
+        return Int((nowNanos - startNanos) / 1_000_000)
+    }
+}
+
+// MARK: - Repeat-Failure Log Throttler & [Audio] Diagnostics Logger
+
+public struct AudioLogThrottleDecision: Equatable, Sendable {
+    public let shouldEmit: Bool
+    public let suppressedCount: Int
+}
+
+/// 线程安全的重复日志节流器：首次立即放行，窗口期内相同 key 的重复失败计数折叠，窗口到期后携带折叠次数再次输出。
+public final class AudioLogThrottler: @unchecked Sendable {
+    private struct Bucket {
+        var lastEmitTime: TimeInterval
+        var suppressedCount: Int
+    }
+
+    private let lock = NSLock()
+    private let nowProvider: () -> TimeInterval
+    private var buckets: [String: Bucket] = [:]
+
+    public init(nowProvider: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+        self.nowProvider = nowProvider
+    }
+
+    public func evaluate(key: String, minInterval: TimeInterval) -> AudioLogThrottleDecision {
+        let now = nowProvider()
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard var bucket = buckets[key] else {
+            buckets[key] = Bucket(lastEmitTime: now, suppressedCount: 0)
+            return AudioLogThrottleDecision(shouldEmit: true, suppressedCount: 0)
+        }
+
+        if now - bucket.lastEmitTime >= max(0.0, minInterval) {
+            let suppressed = bucket.suppressedCount
+            bucket.lastEmitTime = now
+            bucket.suppressedCount = 0
+            buckets[key] = bucket
+            return AudioLogThrottleDecision(shouldEmit: true, suppressedCount: suppressed)
+        }
+
+        bucket.suppressedCount += 1
+        buckets[key] = bucket
+        return AudioLogThrottleDecision(shouldEmit: false, suppressedCount: bucket.suppressedCount)
+    }
+
+    public func reset(key: String) {
+        lock.lock()
+        buckets.removeValue(forKey: key)
+        lock.unlock()
+    }
+
+    public func resetAll() {
+        lock.lock()
+        buckets.removeAll()
+        lock.unlock()
+    }
+}
+
+/// 统一 `[Audio]` 诊断日志出口：默认写入 `AppLogger.shared`（落盘至 `midisplay.log` 并镜像 os.Logger），
+/// 并支持测试注入 sink 与节流重复错误。
+public enum AudioDiagnosticsLog {
+    public enum Level: String, Equatable, Sendable {
+        case info = "INFO"
+        case warning = "WARN"
+        case error = "ERROR"
+    }
+
+    public typealias Sink = @Sendable (Level, String) -> Void
+
+    private static let lock = NSLock()
+    private static var customSink: Sink?
+    private static var defaultThrottler = AudioLogThrottler()
+
+    public static func setCustomSink(_ sink: Sink?, throttler: AudioLogThrottler? = nil) {
+        lock.lock()
+        customSink = sink
+        if let throttler {
+            defaultThrottler = throttler
+        } else {
+            defaultThrottler.resetAll()
+        }
+        lock.unlock()
+    }
+
+    public static func resetThrottle(key: String) {
+        lock.lock()
+        let t = defaultThrottler
+        lock.unlock()
+        t.reset(key: key)
+    }
+
+    public static func info(_ message: @autoclosure () -> String) {
+        emit(level: .info, message: message())
+    }
+
+    public static func warn(_ message: @autoclosure () -> String) {
+        emit(level: .warning, message: message())
+    }
+
+    public static func error(_ message: @autoclosure () -> String) {
+        emit(level: .error, message: message())
+    }
+
+    public static func throttledWarn(
+        key: String,
+        minInterval: TimeInterval = 15.0,
+        _ messageBuilder: (Int) -> String
+    ) {
+        lock.lock()
+        let throttler = defaultThrottler
+        lock.unlock()
+
+        let decision = throttler.evaluate(key: key, minInterval: minInterval)
+        guard decision.shouldEmit else { return }
+        emit(level: .warning, message: messageBuilder(decision.suppressedCount))
+    }
+
+    public static func throttledError(
+        key: String,
+        minInterval: TimeInterval = 15.0,
+        _ messageBuilder: (Int) -> String
+    ) {
+        lock.lock()
+        let throttler = defaultThrottler
+        lock.unlock()
+
+        let decision = throttler.evaluate(key: key, minInterval: minInterval)
+        guard decision.shouldEmit else { return }
+        emit(level: .error, message: messageBuilder(decision.suppressedCount))
+    }
+
+    private static func emit(level: Level, message: String) {
+        let prefixed = message.hasPrefix("[Audio]") ? message : "[Audio] \(message)"
+        lock.lock()
+        let sink = customSink
+        lock.unlock()
+
+        if let sink {
+            sink(level, prefixed)
+            return
+        }
+
+        switch level {
+        case .info:
+            AppLogger.shared.info(prefixed, category: .app)
+        case .warning:
+            AppLogger.shared.warning(prefixed, category: .app)
+        case .error:
+            AppLogger.shared.error(prefixed, category: .app)
+        }
+    }
+}
+
+// MARK: - Exponential Failure Backoff Tracker
+
+public struct AudioFailureBackoffOutcome: Equatable, Sendable {
+    public let failureCount: Int
+    public let cooldownSeconds: TimeInterval
+}
+
+/// 线程安全的音频端点/组件指数退避冷却追踪器（默认 `2s -> 4s -> 8s -> 16s -> 32s` 上限），
+/// 避免休眠/未就绪 HAL 设备在周期性协调中被反复重试卡死。
+public final class AudioFailureBackoffTracker: @unchecked Sendable {
+    private struct Entry {
+        var failureCount: Int
+        var lastFailureTime: TimeInterval
+        var nextAllowedTime: TimeInterval
+        var lastErrorDescription: String
+    }
+
+    public let baseDelay: TimeInterval
+    public let maxDelay: TimeInterval
+
+    private let lock = NSLock()
+    private let nowProvider: () -> TimeInterval
+    private var entries: [String: Entry] = [:]
+
+    public init(
+        baseDelay: TimeInterval = 2.0,
+        maxDelay: TimeInterval = 32.0,
+        nowProvider: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    ) {
+        self.baseDelay = max(0.1, baseDelay)
+        self.maxDelay = max(self.baseDelay, maxDelay)
+        self.nowProvider = nowProvider
+    }
+
+    public func canAttempt(key: String) -> Bool {
+        let now = nowProvider()
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = entries[key] else { return true }
+        return now >= entry.nextAllowedTime
+    }
+
+    public func remainingCooldownSeconds(key: String) -> TimeInterval {
+        let now = nowProvider()
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = entries[key] else { return 0.0 }
+        return max(0.0, entry.nextAllowedTime - now)
+    }
+
+    public func failureCount(key: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries[key]?.failureCount ?? 0
+    }
+
+    public func isDegraded(key: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return (entries[key]?.failureCount ?? 0) > 0
+    }
+
+    public func lastErrorDescription(key: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries[key]?.lastErrorDescription
+    }
+
+    @discardableResult
+    public func recordFailure(key: String, errorDescription: String) -> AudioFailureBackoffOutcome {
+        let now = nowProvider()
+        lock.lock()
+        defer { lock.unlock() }
+
+        let nextCount = (entries[key]?.failureCount ?? 0) + 1
+        let exponent = min(nextCount - 1, 10)
+        let cooldown = min(maxDelay, baseDelay * pow(2.0, Double(exponent)))
+        entries[key] = Entry(
+            failureCount: nextCount,
+            lastFailureTime: now,
+            nextAllowedTime: now + cooldown,
+            lastErrorDescription: errorDescription
+        )
+        return AudioFailureBackoffOutcome(failureCount: nextCount, cooldownSeconds: cooldown)
+    }
+
+    /// 成功后清除退避状态；返回 `true` 表示此前处于降级/退避态（便于记录恢复日志）。
+    @discardableResult
+    public func recordSuccess(key: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.removeValue(forKey: key) != nil
+    }
+
+    @discardableResult
+    public func reset(key: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.removeValue(forKey: key) != nil
+    }
+
+    public func resetAll() {
+        lock.lock()
+        entries.removeAll()
+        lock.unlock()
+    }
+}
+
+// MARK: - Dedicated Serial HAL Lifecycle Executor with Generation Guard
+
+/// 专用串行音频 HAL 生命周期队列：
+/// - 所有可能阻塞 CoreAudio HAL（`AudioOutputUnitStart/Stop`、`ProcessTap` 启停、设备重配）的操作均在专用串行队列执行，绝不阻塞调用线程（`@MainActor`）；
+/// - 内置单调递增 `generation`（epoch）守卫：设备快速切换或退出时，排队中或执行中的旧代任务自动识别过期并安全丢弃/回滚，绝不覆盖新状态；
+/// - `enqueueCleanup` 始终按序执行，确保旧资源与停止/退出清理无死锁、无竞态。
+public final class AudioHalLifecycleExecutor: @unchecked Sendable {
+    public let queue: DispatchQueue
+    private let lock = NSLock()
+    private var _generation: UInt64 = 0
+    private var _isShutDown: Bool = false
+
+    public init(
+        label: String = "com.midisplay.audio-hal-lifecycle",
+        qos: DispatchQoS = .userInitiated
+    ) {
+        self.queue = DispatchQueue(label: label, qos: qos)
+    }
+
+    public var currentGeneration: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return _generation
+    }
+
+    public var isShutDown: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isShutDown
+    }
+
+    @discardableResult
+    public func advanceGeneration() -> UInt64 {
+        lock.lock()
+        _generation &+= 1
+        let gen = _generation
+        lock.unlock()
+        return gen
+    }
+
+    public func isCurrent(_ generation: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !_isShutDown && _generation == generation
+    }
+
+    /// 标记进入关闭态并推进 generation（使所有排队/在途任务失效），随后异步执行收尾清理，绝不阻塞调用方。
+    @discardableResult
+    public func shutdownAsync(cleanup: @escaping @Sendable () -> Void) -> UInt64 {
+        lock.lock()
+        _isShutDown = true
+        _generation &+= 1
+        let gen = _generation
+        lock.unlock()
+
+        queue.async {
+            cleanup()
+        }
+        return gen
+    }
+
+    /// 退出关闭态（用于重新 `start()` 复用执行器）。
+    @discardableResult
+    public func reopen() -> UInt64 {
+        lock.lock()
+        _isShutDown = false
+        _generation &+= 1
+        let gen = _generation
+        lock.unlock()
+        return gen
+    }
+
+    /// 推进 generation 并向串行 HAL 队列派发最新协调任务；若轮到执行时已有更新代任务入队，则零成本跳过。
+    @discardableResult
+    public func enqueueLatest(
+        onSkippedStale: (@Sendable (UInt64) -> Void)? = nil,
+        _ work: @escaping @Sendable (_ generation: UInt64, _ isCurrent: @escaping @Sendable () -> Bool) -> Void
+    ) -> UInt64 {
+        lock.lock()
+        if _isShutDown {
+            let gen = _generation
+            lock.unlock()
+            onSkippedStale?(gen)
+            return gen
+        }
+        _generation &+= 1
+        let myGen = _generation
+        lock.unlock()
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            guard self.isCurrent(myGen) else {
+                onSkippedStale?(myGen)
+                return
+            }
+            let checkCurrent: @Sendable () -> Bool = { [weak self] in
+                self?.isCurrent(myGen) ?? false
+            }
+            work(myGen, checkCurrent)
+        }
+        return myGen
+    }
+
+    /// 派发不可跳过的异步清理/停止任务（始终在串行 HAL 队列有序执行，绝不阻塞调用方）。
+    public func enqueueCleanup(_ work: @escaping @Sendable () -> Void) {
+        queue.async {
+            work()
+        }
+    }
+
+    /// 仅用于单元测试等待队列排空；生产代码禁止在 `@MainActor` 调用。
+    @discardableResult
+    public func waitUntilIdle(timeout: TimeInterval = 5.0) -> Bool {
+        let sem = DispatchSemaphore(value: 0)
+        queue.async {
+            sem.signal()
+        }
+        return sem.wait(timeout: .now() + timeout) == .success
+    }
+}

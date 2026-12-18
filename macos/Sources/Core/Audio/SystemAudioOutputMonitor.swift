@@ -878,7 +878,7 @@ public struct CoreAudioEndpointCatalogReader: SystemAudioCatalogReading {
 // MARK: - SystemAudioOutputMonitor (Backward-Compatible + Full Catalog & Bidirectional HW Sync)
 
 /// 监听 macOS 默认音频输出切换、全量设备热插拔、硬件音量双向同步与耳机断连防社死保护。
-public final class SystemAudioOutputMonitor {
+public final class SystemAudioOutputMonitor: @unchecked Sendable {
     private struct DeviceListenerRegistration {
         let deviceId: AudioDeviceID
         let deviceUid: String
@@ -895,6 +895,7 @@ public final class SystemAudioOutputMonitor {
     public let echoGuard: SelfWriteEchoGuard
 
     private var _currentOutput: AudioOutputDeviceInfo?
+    private var _defaultOutputDeviceUid: String?
     private var _onChange: ((AudioOutputDeviceInfo?) -> Void)?
 
     private var _allEndpoints: [LocalAudioEndpointSnapshot] = []
@@ -911,6 +912,40 @@ public final class SystemAudioOutputMonitor {
         lock.lock()
         defer { lock.unlock() }
         return _currentOutput
+    }
+
+    /// 零 HAL 调用读取已缓存的当前系统默认输出设备 UID（由后台队列刷新），避免 `@MainActor` 同步查询 CoreAudio。
+    public var cachedDefaultOutputDeviceUid: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let uid = _defaultOutputDeviceUid {
+            return uid
+        }
+        if let cur = _currentOutput {
+            return _allEndpoints.first(where: { $0.deviceId == cur.deviceId && $0.isOutput })?.deviceUid
+        }
+        return nil
+    }
+
+    /// 零 HAL 调用读取已缓存的全量端点快照（含虚拟环回设备，已排除私有聚合设备）。
+    public var cachedAllEndpoints: [LocalAudioEndpointSnapshot] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _allEndpoints
+    }
+
+    /// 异步在后台监视队列刷新默认输出与全量设备目录（不阻塞调用线程）。
+    public func refreshCatalogAsync(notifyIfChanged: Bool = true, completion: (([LocalAudioEndpointSnapshot], String?) -> Void)? = nil) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            _ = self.refresh(notifyIfChanged: notifyIfChanged)
+            _ = self.refreshCatalog(notifyIfChanged: notifyIfChanged)
+            if let completion {
+                let all = self.cachedAllEndpoints
+                let defUid = self.cachedDefaultOutputDeviceUid
+                completion(all, defUid)
+            }
+        }
     }
 
     public var onChange: ((AudioOutputDeviceInfo?) -> Void)? {
@@ -1006,7 +1041,11 @@ public final class SystemAudioOutputMonitor {
         self.queue = queue
         self._currentOutput = reader.readDefaultOutputDevice()
         if self.attachCoreAudioCatalogListeners {
-            self._allEndpoints = self.catalogReader.readAllEndpoints()
+            let eps = self.catalogReader.readAllEndpoints().filter { !$0.isPrivateAggregate }
+            self._allEndpoints = eps
+            if let curId = self._currentOutput?.deviceId {
+                self._defaultOutputDeviceUid = eps.first(where: { $0.deviceId == curId && $0.isOutput })?.deviceUid
+            }
         }
     }
 
@@ -1023,7 +1062,11 @@ public final class SystemAudioOutputMonitor {
         self.attachCoreAudioCatalogListeners = attachCoreAudioCatalogListeners
         self.queue = queue
         self._currentOutput = reader.readDefaultOutputDevice()
-        self._allEndpoints = catalogReader.readAllEndpoints()
+        let eps = catalogReader.readAllEndpoints().filter { !$0.isPrivateAggregate }
+        self._allEndpoints = eps
+        if let curId = self._currentOutput?.deviceId {
+            self._defaultOutputDeviceUid = eps.first(where: { $0.deviceId == curId && $0.isOutput })?.deviceUid
+        }
     }
 
     deinit {
@@ -1033,12 +1076,25 @@ public final class SystemAudioOutputMonitor {
     @discardableResult
     public func refresh(notifyIfChanged: Bool = false) -> AudioOutputDeviceInfo? {
         let latest = reader.readDefaultOutputDevice()
+        let latestUid: String?
+        if attachCoreAudioCatalogListeners {
+            latestUid = CoreAudioEndpointCatalogReader().readDefaultOutputDeviceUid()
+        } else {
+            latestUid = nil
+        }
         let callback: ((AudioOutputDeviceInfo?) -> Void)?
         let didChange: Bool
 
         lock.lock()
         didChange = (_currentOutput != latest)
         _currentOutput = latest
+        if let latestUid {
+            _defaultOutputDeviceUid = latestUid
+        } else if let curId = latest?.deviceId {
+            _defaultOutputDeviceUid = _allEndpoints.first(where: { $0.deviceId == curId && $0.isOutput })?.deviceUid
+        } else {
+            _defaultOutputDeviceUid = nil
+        }
         callback = notifyIfChanged && didChange ? _onChange : nil
         lock.unlock()
 
@@ -1050,6 +1106,9 @@ public final class SystemAudioOutputMonitor {
     @discardableResult
     public func refreshCatalog(notifyIfChanged: Bool = true) -> [LocalAudioEndpointSnapshot] {
         let latestRaw = catalogReader.readAllEndpoints().filter { !$0.isPrivateAggregate }
+        let latestDefaultUid = attachCoreAudioCatalogListeners
+            ? CoreAudioEndpointCatalogReader().readDefaultOutputDeviceUid()
+            : nil
 
         let previousRaw: [LocalAudioEndpointSnapshot]
         let catalogCallback: (([LocalAudioEndpointSnapshot]) -> Void)?
@@ -1060,6 +1119,11 @@ public final class SystemAudioOutputMonitor {
         previousRaw = _allEndpoints
         let didChange = (previousRaw != latestRaw)
         _allEndpoints = latestRaw
+        if let latestDefaultUid {
+            _defaultOutputDeviceUid = latestDefaultUid
+        } else if let curId = _currentOutput?.deviceId {
+            _defaultOutputDeviceUid = latestRaw.first(where: { $0.deviceId == curId && $0.isOutput })?.deviceUid
+        }
         catalogCallback = (notifyIfChanged && didChange) ? _onCatalogChange : nil
         disconnectCallback = notifyIfChanged ? _onPersonalHeadphoneDisconnected : nil
         shouldSyncListeners = isStarted && attachCoreAudioCatalogListeners
@@ -1178,6 +1242,8 @@ public final class SystemAudioOutputMonitor {
             return
         }
         isStarted = true
+        let shouldAttachCatalog = attachCoreAudioCatalogListeners
+        lock.unlock()
 
         let defaultBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             self?.refresh(notifyIfChanged: true)
@@ -1186,16 +1252,15 @@ public final class SystemAudioOutputMonitor {
             }
         }
         var defaultAddr = Self.defaultOutputPropertyAddress()
-        if AudioObjectAddPropertyListenerBlock(
+        let defaultStatus = AudioObjectAddPropertyListenerBlock(
             AudioObjectID(kAudioObjectSystemObject),
             &defaultAddr,
             queue,
             defaultBlock
-        ) == noErr {
-            defaultOutputListenerBlock = defaultBlock
-        }
+        )
 
-        if attachCoreAudioCatalogListeners {
+        var registeredDevicesBlock: AudioObjectPropertyListenerBlock?
+        if shouldAttachCatalog {
             let devicesBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
                 _ = self?.refreshCatalog(notifyIfChanged: true)
             }
@@ -1206,13 +1271,36 @@ public final class SystemAudioOutputMonitor {
                 queue,
                 devicesBlock
             ) == noErr {
-                devicesListListenerBlock = devicesBlock
+                registeredDevicesBlock = devicesBlock
+            }
+        }
+
+        lock.lock()
+        let stillStarted = isStarted
+        if stillStarted {
+            if defaultStatus == noErr {
+                defaultOutputListenerBlock = defaultBlock
+            }
+            if let registeredDevicesBlock {
+                devicesListListenerBlock = registeredDevicesBlock
             }
         }
         lock.unlock()
 
+        if !stillStarted {
+            if defaultStatus == noErr {
+                var addr = Self.defaultOutputPropertyAddress()
+                _ = AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, queue, defaultBlock)
+            }
+            if let registeredDevicesBlock {
+                var addr = Self.devicesListPropertyAddress()
+                _ = AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, queue, registeredDevicesBlock)
+            }
+            return
+        }
+
         _ = refresh(notifyIfChanged: false)
-        if attachCoreAudioCatalogListeners {
+        if shouldAttachCatalog {
             _ = refreshCatalog(notifyIfChanged: false)
         }
     }

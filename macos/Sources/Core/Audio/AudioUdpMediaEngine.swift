@@ -627,6 +627,7 @@ public final class AudioUdpMediaEngine {
     /// 绑定双栈 UDP Socket（优先 `preferredPort`，若被占自动顺延最多 16 个端口）并启动高优先级接收线程。
     @discardableResult
     public func start(preferredPort: UInt16 = AudioUdpMediaEngine.defaultPort) throws -> UInt16 {
+        let startNs = DispatchTime.now().uptimeNanoseconds
         lock.lock()
         if _isRunning {
             let port = _boundPort
@@ -635,10 +636,19 @@ public final class AudioUdpMediaEngine {
         }
         lock.unlock()
 
-        let (fd, actualPort, dualStack) = try bindDualStackUdpSocket(
-            preferredPort: preferredPort,
-            maxAttempts: Self.maxPortProbeAttempts
-        )
+        let fd: Int32
+        let actualPort: UInt16
+        let dualStack: Bool
+        do {
+            (fd, actualPort, dualStack) = try bindDualStackUdpSocket(
+                preferredPort: preferredPort,
+                maxAttempts: Self.maxPortProbeAttempts
+            )
+        } catch {
+            let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
+            AudioDiagnosticsLog.error("udpEngine start failed preferredPort=\(preferredPort) elapsed=\(ms)ms err=\(AudioHalStatusFormatter.describeError(error))")
+            throw error
+        }
 
         lock.lock()
         socketFd = fd
@@ -657,10 +667,13 @@ public final class AudioUdpMediaEngine {
         lock.unlock()
 
         thread.start()
+        let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
+        AudioDiagnosticsLog.info("udpEngine start ok port=\(actualPort) dualStack=\(dualStack) elapsed=\(ms)ms")
         return actualPort
     }
 
     public func stop() {
+        let startNs = DispatchTime.now().uptimeNanoseconds
         lock.lock()
         guard _isRunning || socketFd >= 0 else {
             lock.unlock()
@@ -671,6 +684,7 @@ public final class AudioUdpMediaEngine {
         OSMemoryBarrier()
         let fd = socketFd
         socketFd = -1
+        let prevPort = _boundPort
         _boundPort = 0
         let thread = receiveThread
         receiveThread = nil
@@ -687,6 +701,8 @@ public final class AudioUdpMediaEngine {
                 usleep(2_000)
             }
         }
+        let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
+        AudioDiagnosticsLog.info("udpEngine stop ok prevPort=\(prevPort) elapsed=\(ms)ms")
     }
 
     // MARK: Peer & Subscription Management
