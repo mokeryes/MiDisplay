@@ -8640,7 +8640,7 @@ void AppState::StartSoftKvm()
                 return self->m_peerLink->ClockSyncSnapshot();
             }
         }
-        return decltype(m_peerLink->ClockSyncSnapshot()){};
+        return decltype(std::declval<PeerLink::Manager&>().ClockSyncSnapshot()){};
     };
     cbs.getPeerSupportsSymmetricV2 = [weakSelf]() -> bool {
         if (auto self = weakSelf.lock())
