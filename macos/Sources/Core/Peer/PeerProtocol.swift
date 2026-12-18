@@ -8,9 +8,11 @@ enum PeerWireConstants {
     static let udpDiscoveryPort: UInt16 = 49527
     static let controlPort: UInt16 = 49528
     static let bulkPort: UInt16 = 49529
+    static let udpAudioMediaPort: UInt16 = 49530
 
     static let udpMagic = Data([0x4D, 0x44, 0x50, 0x31])       // "MDP1"
     static let handshakeMagic = Data([0x4D, 0x44, 0x48, 0x32]) // "MDH2"
+    static let audioMediaMagic = Data([0x4D, 0x44, 0x41, 0x31]) // "MDA1"
 
     static let maxUdpPacketBytes: Int = 512
     static let maxHandshakeJsonBytes: Int = 16384
@@ -71,6 +73,15 @@ enum PeerMessageType: UInt8, Codable, CaseIterable, Equatable, Hashable, Sendabl
     case kvmInputBatch = 0x32
     case kvmKeyUpSweep = 0x33
     case kvmControlSync = 0x34
+
+    // Phase 5: Cross-Device Audio Mixer Control Plane (0x40..0x46)
+    case audioSessionHello = 0x40
+    case audioCatalogSync = 0x41
+    case audioMixerStateSync = 0x42
+    case audioTileMutation = 0x43
+    case audioGlobalVolumeStep = 0x44
+    case audioStreamSubscription = 0x45
+    case audioDiagnosticStats = 0x46
 }
 
 enum PeerWireError: Error, Equatable, CustomStringConvertible {
@@ -3131,6 +3142,201 @@ enum PeerDdcMatcher {
                 && (request.serialNumber == 0 || $0.serialNumber == 0 || $0.serialNumber == request.serialNumber)
         }
         return byPnp.count == 1 ? byPnp.first : nil
+    }
+}
+
+// MARK: - Phase 5: 跨设备音频混合器控制面 JSON 载荷（0x40..0x46）
+
+public struct AudioSessionHelloPacket: Codable, Equatable, Sendable {
+    public let v: Int
+    public let hostId: String
+    public let hostShortId: UInt32
+    public let udpMediaPort: UInt16
+    public let sessionKeyHex: String
+    public let capabilities: [String]
+    public let osVersion: String
+
+    public init(
+        v: Int = 1,
+        hostId: String,
+        hostShortId: UInt32,
+        udpMediaPort: UInt16 = 49530,
+        sessionKeyHex: String,
+        capabilities: [String] = ["pcm16_5ms", "dtx", "aec3"],
+        osVersion: String
+    ) {
+        self.v = v
+        self.hostId = hostId
+        self.hostShortId = hostShortId
+        self.udpMediaPort = udpMediaPort
+        self.sessionKeyHex = sessionKeyHex
+        self.capabilities = capabilities
+        self.osVersion = osVersion
+    }
+}
+
+public struct AudioCatalogSyncPacket: Codable, Equatable, Sendable {
+    public let hostId: String
+    public let catalogRev: UInt64
+    public let hasVirtualMicSink: Bool
+    public let virtualMicName: String
+    public let mics: [AudioEndpointDescriptor]
+    public let outputs: [AudioEndpointDescriptor]
+
+    public init(
+        hostId: String,
+        catalogRev: UInt64,
+        hasVirtualMicSink: Bool,
+        virtualMicName: String,
+        mics: [AudioEndpointDescriptor],
+        outputs: [AudioEndpointDescriptor]
+    ) {
+        self.hostId = hostId
+        self.catalogRev = catalogRev
+        self.hasVirtualMicSink = hasVirtualMicSink
+        self.virtualMicName = virtualMicName
+        self.mics = mics
+        self.outputs = outputs
+    }
+}
+
+public struct AudioMixerStateSyncPacket: Codable, Equatable, Sendable {
+    public let stateEpoch: UInt64
+    public let writerHostId: String
+    public let activeMicId: String?
+    public let activeMicSelectionStamp: EntityVersionStamp
+    public let micMuted: Bool
+    public let micVolume: Int
+    public let micStates: [String: VolumeMuteState]
+    public let micReceiverHostIds: [String]
+    public let micReceivers: [String: Bool]
+    public let micReceiverStamps: [String: EntityVersionStamp]
+    public let hostStates: [String: VolumeMuteState]
+    public let outputStates: [String: VolumeMuteState]
+
+    public init(
+        stateEpoch: UInt64,
+        writerHostId: String,
+        activeMicId: String?,
+        activeMicSelectionStamp: EntityVersionStamp = .zero,
+        micMuted: Bool,
+        micVolume: Int,
+        micStates: [String: VolumeMuteState] = [:],
+        micReceiverHostIds: [String] = [],
+        micReceivers: [String: Bool] = [:],
+        micReceiverStamps: [String: EntityVersionStamp] = [:],
+        hostStates: [String: VolumeMuteState] = [:],
+        outputStates: [String: VolumeMuteState] = [:]
+    ) {
+        self.stateEpoch = stateEpoch
+        self.writerHostId = writerHostId
+        self.activeMicId = activeMicId
+        self.activeMicSelectionStamp = activeMicSelectionStamp
+        self.micMuted = micMuted
+        self.micVolume = micVolume
+        self.micStates = micStates
+        self.micReceiverHostIds = micReceiverHostIds
+        self.micReceivers = micReceivers
+        self.micReceiverStamps = micReceiverStamps
+        self.hostStates = hostStates
+        self.outputStates = outputStates
+    }
+}
+
+public struct AudioTileMutationPacket: Codable, Equatable, Sendable {
+    public let entityKind: String   // "mic" | "host" | "output" | "micReceiver"
+    public let entityId: String
+    public let volume: Int
+    public let preMuteVolume: Int
+    public let muted: Bool
+    public let enabled: Bool?
+    public let lamportSeq: UInt64
+    public let writerHostId: String
+
+    public init(
+        entityKind: String,
+        entityId: String,
+        volume: Int,
+        preMuteVolume: Int,
+        muted: Bool,
+        enabled: Bool? = nil,
+        lamportSeq: UInt64,
+        writerHostId: String
+    ) {
+        self.entityKind = entityKind
+        self.entityId = entityId
+        self.volume = volume
+        self.preMuteVolume = preMuteVolume
+        self.muted = muted
+        self.enabled = enabled
+        self.lamportSeq = lamportSeq
+        self.writerHostId = writerHostId
+    }
+}
+
+public struct AudioGlobalVolumeStepPacket: Codable, Equatable, Sendable {
+    public let senderHostId: String
+    public let action: String       // "up" | "down" | "mute"
+    public let deltaPct: Int
+    public let eventId: UInt64
+
+    public init(
+        senderHostId: String,
+        action: String,
+        deltaPct: Int,
+        eventId: UInt64
+    ) {
+        self.senderHostId = senderHostId
+        self.action = action
+        self.deltaPct = deltaPct
+        self.eventId = eventId
+    }
+}
+
+public struct AudioStreamSubscriptionPacket: Codable, Equatable, Sendable {
+    public let subscriberHostId: String
+    public let wantSystemAudio: Bool
+    public let wantActiveMic: Bool
+    public let targetUdpPort: UInt16
+
+    public init(
+        subscriberHostId: String,
+        wantSystemAudio: Bool,
+        wantActiveMic: Bool,
+        targetUdpPort: UInt16 = 49530
+    ) {
+        self.subscriberHostId = subscriberHostId
+        self.wantSystemAudio = wantSystemAudio
+        self.wantActiveMic = wantActiveMic
+        self.targetUdpPort = targetUdpPort
+    }
+}
+
+public struct AudioDiagnosticStatsPacket: Codable, Equatable, Sendable {
+    public let hostId: String
+    public let jitterMs: Double
+    public let packetLossPermille: Int
+    public let asrcRatioPpm: Double
+    public let ringLevelMs: Double
+    public let aecDelayMs: Int
+    public let aecErleDb: Double
+
+    public init(
+        hostId: String,
+        jitterMs: Double,
+        packetLossPermille: Int,
+        asrcRatioPpm: Double,
+        ringLevelMs: Double,
+        aecDelayMs: Int,
+        aecErleDb: Double
+    ) {
+        self.hostId = hostId
+        self.jitterMs = jitterMs
+        self.packetLossPermille = packetLossPermille
+        self.asrcRatioPpm = asrcRatioPpm
+        self.ringLevelMs = ringLevelMs
+        self.aecDelayMs = aecDelayMs
+        self.aecErleDb = aecErleDb
     }
 }
 
