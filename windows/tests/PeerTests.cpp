@@ -2593,23 +2593,20 @@ namespace
         LocalSeamWarpEngine engine("win-local", { left, right, peerLocal }, cfg);
         EXPECT_EQ(engine.IntraHostSeams().size(), size_t(1));
 
-        // 4. Soft KVM ArmedLocal / CrossedToPeer 100% 静音让位且不污染状态
+        // 4. Soft KVM ArmedLocal / CrossedToPeer / ControlledByPeer 100% 静音让位并清空追踪基准（防止恢复后误跳）
         EXPECT_TRUE(IsSuppressedBySoftKvm(SoftKvm::KvmState::ArmedLocal));
         EXPECT_TRUE(IsSuppressedBySoftKvm(SoftKvm::KvmState::CrossedToPeer));
+        EXPECT_TRUE(IsSuppressedBySoftKvm(SoftKvm::KvmState::ControlledByPeer));
         EXPECT_TRUE(!IsSuppressedBySoftKvm(SoftKvm::KvmState::Locked));
         EXPECT_TRUE(!IsSuppressedBySoftKvm(SoftKvm::KvmState::BlockedNoPeerDisplay));
-        EXPECT_TRUE(!IsSuppressedBySoftKvm(SoftKvm::KvmState::ControlledByPeer));
 
         EXPECT_TRUE(!engine.ProcessCursorMove(Point2D{ 2550.0, 720.0 }, 1000, SoftKvm::KvmState::Locked).has_value());
-        LocalSeamWarpEngine const snapshotBefore = engine;
         EXPECT_TRUE(!engine.ProcessCursorMove(Point2D{ 2562.0, 720.0 }, 1010, SoftKvm::KvmState::ArmedLocal).has_value());
-        EXPECT_TRUE(engine == snapshotBefore);
         EXPECT_TRUE(!engine.ProcessCursorMove(Point2D{ 2562.0, 720.0 }, 1020, SoftKvm::KvmState::CrossedToPeer).has_value());
-        EXPECT_TRUE(engine == snapshotBefore);
         EXPECT_TRUE(!engine.ProcessCursorMove(Point2D{ 2562.0, 720.0 }, 1030, true).has_value());
-        EXPECT_TRUE(engine == snapshotBefore);
 
-        // 5. Soft KVM 恢复 Locked -> 正常跨接缝重映射
+        // 5. Soft KVM 恢复 Locked -> 首帧重新锚定不误跳，随后正常跨接缝重映射
+        EXPECT_TRUE(!engine.ProcessCursorMove(Point2D{ 2550.0, 720.0 }, 1035, SoftKvm::KvmState::Locked).has_value());
         auto firstWarp = engine.ProcessCursorMove(Point2D{ 2562.0, 720.0 }, 1040, SoftKvm::KvmState::Locked);
         EXPECT_TRUE(firstWarp.has_value());
         EXPECT_EQ(firstWarp->sourceDisplayKey, std::string("disp-27"));
@@ -2733,10 +2730,13 @@ namespace
         std::string const safeSample = "Windows 11 24H2 (10.0.26100.1742) HDMI/DP DDC/CI HDR/EDR";
         EXPECT_EQ(SanitizeDiagnosticText(safeSample, ctx), safeSample);
 
-        // 4. 方括号 IPv6、UNC 路径与中文个人耳机名脱敏
+        // 4. 方括号 IPv6、IPv4-mapped IPv6、尾句点 IPv4、Serial Number: XXX、UNC 路径与中文个人耳机名脱敏
         std::string const extra = SanitizeDiagnosticText(
-            "link=[fe80::1]:19527 unc=\\\\filesrv\\share\\secret.txt bt=\xE5\xBC\xA0\xE4\xB8\x89\xE7\x9A\x84 AirPods Max",
+            "link=[fe80::1]:19527 mapped=::ffff:192.168.1.5 dot=10.0.0.1. Serial Number: C02XK1ABCD12 unc=\\\\filesrv\\share\\secret.txt bt=\xE5\xBC\xA0\xE4\xB8\x89\xE7\x9A\x84 AirPods Max",
             ctx);
+        EXPECT_TRUE(extra.find("168.1.5") == std::string::npos);
+        EXPECT_TRUE(extra.find("10.0.0.1") == std::string::npos);
+        EXPECT_TRUE(extra.find("C02XK1ABCD12") == std::string::npos);
         EXPECT_TRUE(extra.find("fe80::1") == std::string::npos);
         EXPECT_TRUE(extra.find("filesrv") == std::string::npos);
         EXPECT_TRUE(extra.find("secret.txt") == std::string::npos);

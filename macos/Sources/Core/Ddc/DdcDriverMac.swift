@@ -817,7 +817,8 @@ enum DdcDriverMac {
             serialNumber: display.serialNumber,
             observedVcp60: observedInputCode,
             previouslyAnchoredCode: previouslyAnchoredCode,
-            transportFamily: display.transportFamily
+            transportFamily: display.transportFamily,
+            capabilitiesInputCodes: detectedInputCodes
         )
 
         let summary = DdcCapabilitiesSummary(

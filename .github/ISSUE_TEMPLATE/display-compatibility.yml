@@ -28,7 +28,7 @@ body:
     attributes:
       label: Display EDID Vendor & Model
       description: Enter the 3-letter EDID vendor code and monitor model name (do not include serial numbers).
-      placeholder: "e.g., DEL U2723QE / GSM 27GP950 / XMI G Pro 27U"
+      placeholder: "e.g., ABC Model-27U (3-letter EDID code + model)"
     validations:
       required: true
 

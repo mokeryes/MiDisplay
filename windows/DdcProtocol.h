@@ -1062,15 +1062,33 @@ namespace DdcProtocol
         return true;
     }
 
-    // 从 GetVCPFeatureAndVCPFeatureReply(0x60) 锚定本机当前驱动端口（16-bit 完整重载）
-    inline bool AnchorLocalInputCode(std::optional<uint16_t>& anchored, uint32_t vcp60RawValue) noexcept
+    // 从 GetVCPFeatureAndVCPFeatureReply(0x60) 锚定本机当前驱动端口（16-bit 完整重载 + Capabilities 优先对齐）
+    inline bool AnchorLocalInputCode(
+        std::optional<uint16_t>& anchored,
+        uint32_t vcp60RawValue,
+        std::vector<uint16_t> const& capabilitiesCodes16 = {}) noexcept
     {
         uint16_t raw16 = static_cast<uint16_t>(vcp60RawValue & 0xFFFFu);
         if (!IsValidInputPortValue(raw16))
         {
             return false;
         }
-        anchored = raw16;
+        uint16_t low8 = static_cast<uint16_t>(raw16 & 0xFFu);
+        if (!capabilitiesCodes16.empty())
+        {
+            if (std::find(capabilitiesCodes16.begin(), capabilitiesCodes16.end(), raw16) != capabilitiesCodes16.end())
+            {
+                anchored = raw16;
+                return true;
+            }
+            if (low8 != 0 && std::find(capabilitiesCodes16.begin(), capabilitiesCodes16.end(), low8) != capabilitiesCodes16.end())
+            {
+                anchored = low8;
+                return true;
+            }
+        }
+        // 部分显示器在 VCP 0x60 高字节附带非零状态/垃圾位（如 0x0F11），低字节为实际标准 MCCS 端口码
+        anchored = (raw16 > 0xFFu && low8 != 0 && low8 != 0xFFu) ? low8 : raw16;
         return true;
     }
 

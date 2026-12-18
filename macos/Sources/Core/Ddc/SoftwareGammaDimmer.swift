@@ -112,8 +112,10 @@ final class CoreGraphicsSoftwareGammaHardware: SoftwareGammaHardware {
             return CGDirectDisplayID(num.uint32Value) == displayId
         }
         guard let matched else { return 1.0 }
-        let value = Double(matched.maximumExtendedDynamicRangeColorComponentValue)
-        return value.isFinite ? max(1.0, value) : 1.0
+        let current = Double(matched.maximumExtendedDynamicRangeColorComponentValue)
+        let potential = Double(matched.maximumPotentialExtendedDynamicRangeColorComponentValue)
+        let best = max(current.isFinite ? current : 1.0, potential.isFinite ? potential : 1.0)
+        return max(1.0, best)
         #else
         return 1.0
         #endif

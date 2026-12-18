@@ -1116,16 +1116,25 @@ struct DdcLocalPortAnchor: Codable, Equatable, Sendable {
         serialNumber: UInt32,
         observedVcp60: UInt16?,
         previouslyAnchoredCode: UInt16?,
-        transportFamily: DisplayTransportFamily?
+        transportFamily: DisplayTransportFamily?,
+        capabilitiesInputCodes: [UInt16] = []
     ) -> DdcLocalPortAnchor {
         let key = String(format: "%04X:%04X:%08X", vendorId & 0xFFFF, modelId & 0xFFFF, serialNumber)
         let anchored: UInt16?
         if let observedVcp60, observedVcp60 != 0 {
-            // 部分显示器在 VCP 0x60 高字节附带标志位（如 0x010F），低字节为实际 MCCS 端口码
-            let normalized = (observedVcp60 > 0xFF && (observedVcp60 & 0xFF) != 0)
-                ? (observedVcp60 & 0xFF)
-                : observedVcp60
-            anchored = normalized
+            let low8 = observedVcp60 & 0xFF
+            if !capabilitiesInputCodes.isEmpty {
+                if capabilitiesInputCodes.contains(observedVcp60) {
+                    anchored = observedVcp60
+                } else if low8 != 0 && capabilitiesInputCodes.contains(low8) {
+                    anchored = low8
+                } else {
+                    anchored = (observedVcp60 > 0xFF && low8 != 0 && low8 != 0xFF) ? low8 : observedVcp60
+                }
+            } else {
+                // 部分显示器在 VCP 0x60 高字节附带标志位（如 0x010F），低字节为实际 MCCS 端口码
+                anchored = (observedVcp60 > 0xFF && low8 != 0 && low8 != 0xFF) ? low8 : observedVcp60
+            }
         } else {
             anchored = previouslyAnchoredCode
         }

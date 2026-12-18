@@ -255,7 +255,6 @@ namespace AlphaDimmingOverlay
     // 通过 DisplayConfigGetDeviceInfo(DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO) 检测目标屏是否开启 HDR
     inline bool QueryDisplayAdvancedColorEnabled(std::wstring const& gdiDeviceName) noexcept
     {
-#ifdef DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO
         if (gdiDeviceName.empty()) return false;
         try
         {
@@ -316,9 +315,6 @@ namespace AlphaDimmingOverlay
         catch (...)
         {
         }
-#else
-        (void)gdiDeviceName;
-#endif
         return false;
     }
 #else

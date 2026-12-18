@@ -282,12 +282,12 @@ struct LocalSeamWarpEngine: Equatable, Sendable {
 
     // MARK: - Soft KVM 绝对互斥门控
 
-    /// 当 Soft KVM 处于 `CrossedToPeer` 或 `ArmedLocal` 时，本地接缝重映射必须 100% 静音让位
+    /// 当 Soft KVM 处于 `CrossedToPeer`、`ArmedLocal` 或 `ControlledByPeer` 时，本地接缝重映射必须 100% 静音让位
     static func isSuppressed(by softKvmState: SoftKvmState) -> Bool {
         switch softKvmState {
-        case .armedLocal, .crossedToPeer:
+        case .armedLocal, .crossedToPeer, .controlledByPeer:
             return true
-        case .locked, .blockedNoPeerDisplay, .controlledByPeer:
+        case .locked, .blockedNoPeerDisplay:
             return false
         }
     }
@@ -668,12 +668,19 @@ struct LocalSeamWarpEngine: Equatable, Sendable {
         nowMs: Int64,
         isSuppressedBySoftKvm: Bool
     ) -> LocalSeamWarpResult? {
-        // 1. Soft KVM 绝对互斥门控：处于 ArmedLocal / CrossedToPeer 时零副作用静音让位
+        // 1. Soft KVM 绝对互斥门控：处于 ArmedLocal / CrossedToPeer / ControlledByPeer 时静音让位并清空追踪基准，
+        // 避免返回 Locked 时拿跨屏前旧坐标误触发接缝跳转
         if isSuppressedBySoftKvm {
+            lastPoint = nil
+            lastDisplayKey = nil
             return nil
         }
-        guard isEnabled,
-              currentPoint.x.isFinite,
+        guard isEnabled else {
+            lastPoint = nil
+            lastDisplayKey = nil
+            return nil
+        }
+        guard currentPoint.x.isFinite,
               currentPoint.y.isFinite else {
             return nil
         }
@@ -874,7 +881,8 @@ struct LocalSeamWarpEngine: Equatable, Sendable {
                 preferredX = min(Double(currentPoint.x), maxTargetX)
             }
             let clampedX = PeerLayoutEngine.clamp(preferredX, min: minTargetX, max: maxTargetX)
-            let clampedY = PeerLayoutEngine.clamp(mapped.targetCoord, min: target.boundsY, max: target.maxBoundsY)
+            let maxValidY = target.boundsH > 1.0 ? (target.maxBoundsY - 1.0) : target.maxBoundsY
+            let clampedY = PeerLayoutEngine.clamp(mapped.targetCoord, min: target.boundsY, max: maxValidY)
             guard clampedX.isFinite, clampedY.isFinite else { return nil }
             return (CGPoint(x: clampedX, y: clampedY), mapped.mappedMm)
 
@@ -913,7 +921,8 @@ struct LocalSeamWarpEngine: Equatable, Sendable {
             } else {
                 preferredY = min(Double(currentPoint.y), maxTargetY)
             }
-            let clampedX = PeerLayoutEngine.clamp(mapped.targetCoord, min: target.boundsX, max: target.maxBoundsX)
+            let maxValidX = target.boundsW > 1.0 ? (target.maxBoundsX - 1.0) : target.maxBoundsX
+            let clampedX = PeerLayoutEngine.clamp(mapped.targetCoord, min: target.boundsX, max: maxValidX)
             let clampedY = PeerLayoutEngine.clamp(preferredY, min: minTargetY, max: maxTargetY)
             guard clampedX.isFinite, clampedY.isFinite else { return nil }
             return (CGPoint(x: clampedX, y: clampedY), mapped.mappedMm)

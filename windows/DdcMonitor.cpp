@@ -161,8 +161,9 @@ namespace DdcMonitor
             }
         };
 
-        // 克隆/复制模式下 HMONITOR 可能关联多个 PHYSICAL_MONITOR：向全部有效句柄广播写入，
-        // 任意一个成功即视为写入成功，全部失败才触发上层句柄重解析重试。
+        // 克隆/复制模式下 HMONITOR 可能关联多个 PHYSICAL_MONITOR：
+        // 亮度(0x10)/对比度(0x12)/音量(0x62)/静音(0x8D) 向全部有效句柄广播写入（任一成功即成功），
+        // 切源(0x60/0xF4) 仅写入主句柄，避免复制模式下两台物理屏被同时误切源。
         bool BroadcastSetVcp(
             Dxva2Api const& api,
             PhysicalMonitorHandles const& handles,
@@ -172,6 +173,17 @@ namespace DdcMonitor
             if (!api.loaded || !api.setVcpFeature || handles.handles.empty())
             {
                 return false;
+            }
+            bool const shouldBroadcast =
+                (vcpCode == DdcProtocol::kVcpBrightness)
+                || (vcpCode == DdcProtocol::kVcpContrast)
+                || (vcpCode == DdcProtocol::kVcpSpeakerVolume)
+                || (vcpCode == DdcProtocol::kVcpAudioMute);
+            if (!shouldBroadcast)
+            {
+                HANDLE primary = handles.PrimaryHandle();
+                if (!primary) return false;
+                return api.setVcpFeature(primary, vcpCode, rawValue) != FALSE;
             }
             auto summary = DdcProtocol::BroadcastVcpWrite(
                 handles.handles,
@@ -419,7 +431,10 @@ namespace DdcMonitor
                     MC_VCP_CODE_TYPE codeType{};
                     if (api.getVcpFeature(hPhys, DdcProtocol::kVcpInputSource, &codeType, &curVal, &maxVal))
                     {
-                        if (DdcProtocol::AnchorLocalInputCode(result.anchoredLocalInputCode, curVal)
+                        if (DdcProtocol::AnchorLocalInputCode(
+                                result.anchoredLocalInputCode,
+                                curVal,
+                                result.capabilitiesInputCodes16)
                             && result.anchoredLocalInputCode.has_value())
                         {
                             result.anchoredLocalInputSpec =

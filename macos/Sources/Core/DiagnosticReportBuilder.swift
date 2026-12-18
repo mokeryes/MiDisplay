@@ -62,7 +62,7 @@ enum DiagnosticAudioOutputCategory: String, Codable, CaseIterable, Equatable, Se
 
         if combined.contains("bluetooth")
             || combined.contains("airpods")
-            || combined.contains("ble")
+            || combined.range(of: #"\bble\b"#, options: .regularExpression) != nil
             || combined.contains("headset")
             || combined.contains("earbuds")
             || combined.contains("beats")
@@ -299,10 +299,15 @@ enum DiagnosticReportBuilder {
             output = replaceCaseInsensitiveLiteral(in: output, target: user, replacement: redactedUserToken, minLength: 2)
         }
 
-        // 3. 剥离 IPv6（含带方括号端口与 %iface scope，如 fe80::1a2b:3c4d%en0、[fe80::1]:19527、2001:db8::1、::1）
+        // 3. 剥离 IPv4-mapped IPv6（如 ::ffff:192.168.1.5）与标准 IPv6（含带方括号端口与 %iface scope）
         output = replaceRegex(
             in: output,
-            pattern: #"\[(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?:%[A-Za-z0-9_.-]+)?\](?::\d{1,5})?"#,
+            pattern: #"\[(?:[0-9A-Fa-f]{0,4}:){2,7}(?:[0-9A-Fa-f]{0,4}|\d{1,3}(?:\.\d{1,3}){3})(?:%[A-Za-z0-9_.-]+)?\](?::\d{1,5})?"#,
+            replacement: redactedIpToken
+        )
+        output = replaceRegex(
+            in: output,
+            pattern: #"(?<![0-9A-Za-z:])(?:[0-9A-Fa-f]{0,4}:){2,6}\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(?:%[A-Za-z0-9_.-]+)?(?![0-9A-Za-z]|\.\d)"#,
             replacement: redactedIpToken
         )
         output = replaceRegex(
@@ -314,7 +319,7 @@ enum DiagnosticReportBuilder {
         // 4. 剥离 IPv4（严格校验每段 0..255，避免误伤 Windows 版本号如 10.0.26100.1742）
         output = redactIpv4Addresses(in: output)
 
-        // 5. 剥离序列号模式（显式 serial/S/N 字段与 EDID key 第三段 VVVV:PPPP:SSSSSSSS）
+        // 5. 剥离序列号模式（显式 serial / Serial Number / S/N 字段与 EDID key 第三段 VVVV:PPPP:SSSSSSSS）
         output = replaceRegex(
             in: output,
             pattern: #"\b([0-9A-Fa-f]{4}:[0-9A-Fa-f]{4}):[0-9A-Fa-f]{6,12}\b"#,
@@ -322,7 +327,7 @@ enum DiagnosticReportBuilder {
         )
         output = replaceRegex(
             in: output,
-            pattern: #"(?i)\b(?:edidSerialNumber|serialNumber|serial[\s_-]?no\.?|serial|s/n|sn)\s*[:=#]?\s*[A-Za-z0-9][A-Za-z0-9._-]{3,31}\b"#,
+            pattern: #"(?i)\b(?:edidSerialNumber|serialNumber|serial[\s_-]+number|serial[\s_-]?no\.?|serial|s/n|sn)\s*[:=#]?\s*[A-Za-z0-9][A-Za-z0-9._-]{3,31}\b"#,
             replacement: "serial=\(redactedSerialToken)"
         )
 
@@ -466,7 +471,7 @@ enum DiagnosticReportBuilder {
 
     private static func redactIpv4Addresses(in text: String) -> String {
         guard let regex = try? NSRegularExpression(
-            pattern: #"(?<![0-9A-Za-z.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?::\d{1,5})?(?![0-9A-Za-z.])"#,
+            pattern: #"(?<![0-9A-Za-z.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?::\d{1,5})?(?![0-9A-Za-z]|\.\d)"#,
             options: []
         ) else {
             return text

@@ -122,11 +122,13 @@ final class AlphaDimmingOverlayManager {
 
     private init() {}
 
-    /// 查询指定 `CGDirectDisplayID` 当前的 `NSScreen.maximumExtendedDynamicRangeColorComponentValue`（未命中屏幕返回 `1.0`）。
+    /// 查询指定 `CGDirectDisplayID` 当前及潜在的 EDR/HDR 系数（未命中屏幕返回 `1.0`）。
     static func maximumEdrComponentValue(for displayId: CGDirectDisplayID) -> Double {
         guard let screen = screen(for: displayId) else { return 1.0 }
-        let value = Double(screen.maximumExtendedDynamicRangeColorComponentValue)
-        return value.isFinite ? max(1.0, value) : 1.0
+        let current = Double(screen.maximumExtendedDynamicRangeColorComponentValue)
+        let potential = Double(screen.maximumPotentialExtendedDynamicRangeColorComponentValue)
+        let best = max(current.isFinite ? current : 1.0, potential.isFinite ? potential : 1.0)
+        return max(1.0, best)
     }
 
     static func screen(for displayId: CGDirectDisplayID) -> NSScreen? {

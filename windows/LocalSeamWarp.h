@@ -79,11 +79,12 @@ namespace LocalSeamWarp
         return std::isfinite(diff) ? diff : 0.0;
     }
 
-    // Soft KVM 绝对互斥门控：处于 ArmedLocal 或 CrossedToPeer 时必须 100% 静音让位
+    // Soft KVM 绝对互斥门控：处于 ArmedLocal / CrossedToPeer / ControlledByPeer 时必须 100% 静音让位
     inline bool IsSuppressedBySoftKvm(SoftKvm::KvmState state) noexcept
     {
         return state == SoftKvm::KvmState::ArmedLocal
-            || state == SoftKvm::KvmState::CrossedToPeer;
+            || state == SoftKvm::KvmState::CrossedToPeer
+            || state == SoftKvm::KvmState::ControlledByPeer;
     }
 
     struct LocalSeamDisplay
@@ -728,12 +729,20 @@ namespace LocalSeamWarp
             int64_t nowMs,
             bool isSuppressedBySoftKvm)
         {
-            // 1. Soft KVM 绝对互斥门控：静音让位且绝不修改坐标或污染内部状态
+            // 1. Soft KVM 绝对互斥门控：静音让位并清空追踪基准，防止恢复 Locked 后拿旧坐标误跳
             if (isSuppressedBySoftKvm)
             {
+                m_lastPoint.reset();
+                m_lastDisplayKey.reset();
                 return std::nullopt;
             }
-            if (!m_isEnabled || !currentPoint.IsFinite())
+            if (!m_isEnabled)
+            {
+                m_lastPoint.reset();
+                m_lastDisplayKey.reset();
+                return std::nullopt;
+            }
+            if (!currentPoint.IsFinite())
             {
                 return std::nullopt;
             }
@@ -957,7 +966,8 @@ namespace LocalSeamWarp
                     ? std::max(currentPoint.x, minTargetX)
                     : std::min(currentPoint.x, maxTargetX);
                 double const clampedX = Detail::Clamp(preferredX, minTargetX, maxTargetX);
-                double const clampedY = Detail::Clamp(mapped->targetCoord, target.boundsY, target.MaxBoundsY());
+                double const maxValidY = (target.boundsH > 1.0) ? (target.MaxBoundsY() - 1.0) : target.MaxBoundsY();
+                double const clampedY = Detail::Clamp(mapped->targetCoord, target.boundsY, maxValidY);
                 if (!std::isfinite(clampedX) || !std::isfinite(clampedY)) return std::nullopt;
                 return std::make_pair(Point2D{ clampedX, clampedY }, mapped->mappedMm);
             }
@@ -985,7 +995,8 @@ namespace LocalSeamWarp
                 double const preferredY = (targetEdge == PeerLayout::AdjacencyEdge::Top)
                     ? std::max(currentPoint.y, minTargetY)
                     : std::min(currentPoint.y, maxTargetY);
-                double const clampedX = Detail::Clamp(mapped->targetCoord, target.boundsX, target.MaxBoundsX());
+                double const maxValidX = (target.boundsW > 1.0) ? (target.MaxBoundsX() - 1.0) : target.MaxBoundsX();
+                double const clampedX = Detail::Clamp(mapped->targetCoord, target.boundsX, maxValidX);
                 double const clampedY = Detail::Clamp(preferredY, minTargetY, maxTargetY);
                 if (!std::isfinite(clampedX) || !std::isfinite(clampedY)) return std::nullopt;
                 return std::make_pair(Point2D{ clampedX, clampedY }, mapped->mappedMm);

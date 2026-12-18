@@ -351,23 +351,67 @@ namespace DiagnosticReport
                     }
                 }
 
-                // Unbracketed IPv6 token
+                // Unbracketed IPv6 token (including IPv4-mapped IPv6 like ::ffff:192.168.1.5)
                 bool const prevOk = (i == 0) || (!IsAsciiAlnum(input[i - 1]) && input[i - 1] != ':');
                 if (prevOk && (IsAsciiHex(input[i]) || input[i] == ':'))
                 {
                     size_t j = i;
                     while (j < input.size() && (IsAsciiHex(input[j]) || input[j] == ':')) ++j;
-                    std::string_view core(input.data() + i, j - i);
+                    // Check for IPv4-mapped IPv6 suffix (e.g. ::ffff:192.168.1.5)
+                    size_t ipv4End = j;
+                    bool isIpv4Mapped = false;
+                    if (j > i && j < input.size() && input[j] == '.')
+                    {
+                        // Backtrack to the last ':' before the first IPv4 octet
+                        size_t lastColon = j;
+                        while (lastColon > i && input[lastColon - 1] != ':') --lastColon;
+                        if (lastColon > i && input[lastColon - 1] == ':')
+                        {
+                            size_t p = lastColon;
+                            bool v4ok = true;
+                            for (int oct = 0; oct < 4; ++oct)
+                            {
+                                if (oct > 0)
+                                {
+                                    if (p >= input.size() || input[p] != '.') { v4ok = false; break; }
+                                    ++p;
+                                }
+                                size_t dStart = p;
+                                int val = 0;
+                                while (p < input.size() && IsAsciiDigit(input[p]))
+                                {
+                                    val = val * 10 + (input[p] - '0');
+                                    ++p;
+                                    if (p - dStart > 3) { v4ok = false; break; }
+                                }
+                                if (!v4ok || p == dStart || val > 255) { v4ok = false; break; }
+                            }
+                            if (v4ok)
+                            {
+                                std::string_view prefix(input.data() + i, lastColon - i);
+                                size_t colonCount = 0;
+                                for (char c : prefix) if (c == ':') ++colonCount;
+                                if (colonCount >= 2)
+                                {
+                                    isIpv4Mapped = true;
+                                    ipv4End = p;
+                                }
+                            }
+                        }
+                    }
+                    std::string_view core(input.data() + i, (isIpv4Mapped ? ipv4End : j) - i);
                     // Optional %scope
-                    size_t k = j;
+                    size_t k = isIpv4Mapped ? ipv4End : j;
                     if (k < input.size() && input[k] == '%')
                     {
                         size_t s = k + 1;
                         while (s < input.size() && (IsAsciiAlnum(input[s]) || input[s] == '_' || input[s] == '.' || input[s] == '-')) ++s;
                         if (s > k + 1) k = s;
                     }
-                    bool const nextOk = (k == input.size()) || (!IsAsciiAlnum(input[k]) && input[k] != ':');
-                    if (nextOk && IsValidIpv6Core(core))
+                    bool const nextOk = (k == input.size())
+                        || (!IsAsciiAlnum(input[k]) && input[k] != ':'
+                            && !(isIpv4Mapped && input[k] == '.' && k + 1 < input.size() && IsAsciiDigit(input[k + 1])));
+                    if (nextOk && (isIpv4Mapped || IsValidIpv6Core(core)))
                     {
                         out.append(kRedactedIpToken);
                         i = k;
@@ -442,7 +486,8 @@ namespace DiagnosticReport
                             }
                         }
                         bool const nextOk = (endPos == input.size())
-                            || (!IsAsciiAlnum(input[endPos]) && input[endPos] != '.');
+                            || (!IsAsciiAlnum(input[endPos])
+                                && !(input[endPos] == '.' && endPos + 1 < input.size() && IsAsciiDigit(input[endPos + 1])));
                         if (nextOk)
                         {
                             out.append(kRedactedIpToken);
@@ -497,9 +542,10 @@ namespace DiagnosticReport
                 ++i;
             }
 
-            // Pass 2: explicit serial key/value (edidSerialNumber / serialNumber / serial / s/n / sn)
-            static constexpr std::array<std::string_view, 7> kSerialKeys = {
-                "edidserialnumber", "serialnumber", "serial_no", "serial-no", "serial", "s/n", "sn"
+            // Pass 2: explicit serial key/value (edidSerialNumber / serialNumber / serial number / serial / s/n / sn)
+            static constexpr std::array<std::string_view, 11> kSerialKeys = {
+                "edidserialnumber", "serialnumber", "serial number", "serial_number", "serial-number",
+                "serial no", "serial_no", "serial-no", "serial", "s/n", "sn"
             };
             std::string const lower = ToLowerAscii(step1);
             std::string out;

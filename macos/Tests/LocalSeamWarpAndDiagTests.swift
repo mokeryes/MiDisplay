@@ -280,30 +280,28 @@ private func testSoftKvmAbsoluteSuppression() {
     // 1. 状态映射验证
     lswAssert(LocalSeamWarpEngine.isSuppressed(by: .armedLocal), "armedLocal must suppress local seam warp")
     lswAssert(LocalSeamWarpEngine.isSuppressed(by: .crossedToPeer(sessionId: 99)), "crossedToPeer must suppress local seam warp")
+    lswAssert(LocalSeamWarpEngine.isSuppressed(by: .controlledByPeer(sessionId: 99)), "controlledByPeer must suppress local seam warp")
     lswAssert(!LocalSeamWarpEngine.isSuppressed(by: .locked), "locked must NOT suppress local seam warp")
     lswAssert(!LocalSeamWarpEngine.isSuppressed(by: .blockedNoPeerDisplay), "blockedNoPeerDisplay must NOT suppress local seam warp")
-    lswAssert(!LocalSeamWarpEngine.isSuppressed(by: .controlledByPeer(sessionId: 99)), "controlledByPeer must NOT suppress local seam warp")
 
-    // 2. ArmedLocal 与 CrossedToPeer 期间 100% 静音让位且绝不污染引擎内部状态
+    // 2. ArmedLocal / CrossedToPeer / ControlledByPeer 期间 100% 静音让位并清空追踪基准（防止恢复后拿旧坐标误跳）
     var engine = LocalSeamWarpEngine(localHostId: "mac-local", displays: makeTestDisplaysTwoSideBySide())
     _ = engine.processCursorMove(to: CGPoint(x: 2550, y: 720), nowMs: 3000, softKvmState: .locked)
-    let snapshotBeforeSuppression = engine
 
     let armedResult = engine.processCursorMove(to: CGPoint(x: 2562, y: 720), nowMs: 3010, softKvmState: .armedLocal)
     lswAssert(armedResult == nil, "ArmedLocal must return nil")
-    lswAssert(engine == snapshotBeforeSuppression, "ArmedLocal must not mutate engine state")
 
     let crossedResult = engine.processCursorMove(to: CGPoint(x: 2562, y: 720), nowMs: 3020, softKvmState: .crossedToPeer(sessionId: 7))
     lswAssert(crossedResult == nil, "CrossedToPeer must return nil")
-    lswAssert(engine == snapshotBeforeSuppression, "CrossedToPeer must not mutate engine state")
 
     let boolSuppressedResult = engine.processCursorMove(to: CGPoint(x: 2562, y: 720), nowMs: 3030, isSuppressedBySoftKvm: true)
     lswAssert(boolSuppressedResult == nil, "isSuppressedBySoftKvm=true must return nil")
-    lswAssert(engine == snapshotBeforeSuppression, "isSuppressedBySoftKvm=true must not mutate engine state")
 
-    // 3. Soft KVM 回到 locked 后，恢复正常本地重映射
-    let resumed = engine.processCursorMove(to: CGPoint(x: 2562, y: 720), nowMs: 3040, softKvmState: .locked)
-    lswAssert(resumed != nil, "After Soft KVM returns to locked, local seam warp should resume cleanly")
+    // 3. Soft KVM 回到 locked 后，首帧重新锚定不误跳，随后正常跨越接缝重映射
+    let firstAfterResume = engine.processCursorMove(to: CGPoint(x: 2550, y: 720), nowMs: 3040, softKvmState: .locked)
+    lswAssert(firstAfterResume == nil, "First move after Soft KVM suppression must re-anchor cleanly without stale teleport")
+    let resumed = engine.processCursorMove(to: CGPoint(x: 2562, y: 720), nowMs: 3050, softKvmState: .locked)
+    lswAssert(resumed != nil, "After re-anchoring in locked state, local seam warp should resume cleanly")
 }
 
 private func testSanitizedDiagnosticReportBuilder() {
@@ -330,8 +328,12 @@ private func testSanitizedDiagnosticReportBuilder() {
         "Built-in speakers should classify as .builtIn"
     )
 
-    // 故意在自由文本中注入所有红线隐私字段，验证全部被剥离/掩码
-    let dirtyNote = "probe via 192.168.1.42:5555 & 10.0.0.8 & fe80::1a2b:3c4d:5e6f:7890%en0 host=Zhang-Studio.local user=zhangsan serial=CN0ABC987654 edid=61A9:27B3:DEADBEEF path=/Users/zhangsan/Library/Logs/midisplay.log win=C:\\Users\\zhangsan\\AppData\\log.txt audio=Zhang's AirPods Pro"
+    // 故意在自由文本中注入所有红线隐私字段（含 IPv4-mapped IPv6、Serial Number: XXX、尾句点 IPv4），验证全部被剥离/掩码
+    let dirtyNote = "probe via 192.168.1.42:5555 & 10.0.0.8. & ::ffff:192.168.1.5 & fe80::1a2b:3c4d:5e6f:7890%en0 host=Zhang-Studio.local user=zhangsan Serial Number: C02XK1ABCD12 serial=CN0ABC987654 edid=61A9:27B3:DEADBEEF path=/Users/zhangsan/Library/Logs/midisplay.log win=C:\\Users\\zhangsan\\AppData\\log.txt audio=Zhang's AirPods Pro"
+    let sanitizedNote = DiagnosticReportBuilder.sanitize(dirtyNote, context: context)
+    lswAssert(!sanitizedNote.contains("168.1.5"), "IPv4-mapped IPv6 must not leak trailing IPv4 octets")
+    lswAssert(!sanitizedNote.contains("10.0.0.8"), "Trailing-period IPv4 must be redacted")
+    lswAssert(!sanitizedNote.contains("C02XK1ABCD12"), "Serial Number: XXX must be redacted")
 
     let input = DiagnosticReportInput(
         appVersion: "1.4.0",
