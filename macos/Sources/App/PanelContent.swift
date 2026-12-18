@@ -102,8 +102,9 @@ struct PanelContent: View {
                 if let controller = state.controllers.first(where: { $0.id == smartId }) {
                     MonitorPanelBody(
                         controller: controller,
-                        showMultiMonitorSync: state.controllers.count >= 2,
-                        hasAnyOnlineMonitor: state.controllers.contains(where: \.online),
+                        showMultiMonitorSync: state.canSyncSwitchAllDisplays,
+                        hasAnyOnlineMonitor: state.controllers.contains(where: \.online)
+                            || state.externalControllers.contains(where: { $0.display.isActive && $0.backendKind == .ddc && $0.capabilities.supportsInputSwitch }),
                         showPictureControls: visibility.showPictureControls,
                         syncInputSwitch: $state.syncInputSwitchInPanel,
                         canRepairBleViaAdb: state.canRepairBluetoothAuthViaAdb(for: controller),
@@ -128,11 +129,31 @@ struct PanelContent: View {
                         controller: ext,
                         peerMatch: state.peerLink.peerMatch(forDisplayKey: ext.displayKey),
                         peerConnected: state.peerLink.isConnected,
-                        onSwitchInput: { code in
-                            state.switchExternalDisplayInput(ext, to: code)
+                        showMultiMonitorSync: state.canSyncSwitchAllDisplays,
+                        syncInputSwitch: $state.syncInputSwitchInPanel,
+                        onSwitchInputSpec: { spec in
+                            if state.syncInputSwitchInPanel && state.canSyncSwitchAllDisplays {
+                                state.syncSwitchAllDisplays(initiatedBy: ext, to: spec)
+                            } else {
+                                state.switchExternalDisplayInput(ext, to: spec)
+                            }
                         }
                     )
                     .id(ext.id)
+                } else {
+                    emptyStateCard
+                }
+
+            case .builtin(let displayId):
+                if let builtinDisplay = state.builtinNativeDisplays.first(where: { $0.id == displayId }) {
+                    BuiltinDisplayPanelBody(
+                        display: builtinDisplay,
+                        brightness: state.builtinBrightnessPercent(for: displayId),
+                        onSetBrightness: { pct in
+                            state.setBuiltinDisplayBrightness(pct, for: displayId)
+                        }
+                    )
+                    .id(displayId)
                 } else {
                     emptyStateCard
                 }
@@ -209,6 +230,8 @@ struct PanelContent: View {
                         } else {
                             state.refreshAll()
                         }
+                    case .builtin:
+                        state.refreshBuiltinDisplayBrightness()
                     case nil:
                         state.refreshAll()
                     }
@@ -231,6 +254,10 @@ struct PanelContent: View {
             if let ext = state.externalController(forDisplayId: displayId) {
                 return ext.displayName
             }
+        case .builtin(let displayId):
+            if let display = state.builtinNativeDisplays.first(where: { $0.id == displayId }) {
+                return display.name
+            }
         case nil:
             break
         }
@@ -249,6 +276,8 @@ struct PanelContent: View {
             if let ext = state.externalController(forDisplayId: displayId) {
                 return prefix + ext.statusSummary
             }
+        case .builtin:
+            return prefix + DisplayControlTier.builtinDisplayServices.badgeLabel
         case nil:
             break
         }
@@ -284,6 +313,10 @@ struct PanelContent: View {
                 let ext = state.externalController(forDisplayId: displayId)
                 isOnline = ext?.online ?? false
                 title = ext?.displayName ?? ""
+            case .builtin(let displayId):
+                let disp = state.builtinNativeDisplays.first(where: { $0.id == displayId })
+                isOnline = disp?.isActive ?? false
+                title = disp?.name ?? "内置屏幕"
             }
             return HStack(spacing: 5) {
                 Image(systemName: isOnline ? "circle.fill" : "circle.dashed")
@@ -881,11 +914,41 @@ struct PanelContent: View {
 
     private var quietFooter: some View {
         let p = palette
-        return HStack {
+        let canCalibrate = state.screenCalibration.canStartCalibration
+        return HStack(spacing: 8) {
             Text("MiDisplay")
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(p.titanium2)
+
             Spacer()
+
+            Button {
+                if canCalibrate {
+                    MenuBarController.shared?.closePanel()
+                    state.screenCalibration.startCalibrationFromLocal()
+                } else {
+                    state.openSettings(pane: .monitors)
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "rectangle.split.2x1")
+                        .font(.system(size: 10.5, weight: .semibold))
+                    Text("校准排列")
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+                .foregroundStyle(p.ink.opacity(0.90))
+                .padding(.horizontal, 9)
+                .frame(height: 24)
+                .background(p.tile, in: Capsule())
+                .overlay {
+                    Capsule().strokeBorder(p.hairline, lineWidth: 0.75)
+                }
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("校准排列")
+            .help(canCalibrate ? "直接唤起实屏物理排列校准" : "前往「显示器与排列」查看屏幕布局")
+
             Button("退出") {
                 NSApplication.shared.terminate(nil)
             }
@@ -1692,13 +1755,103 @@ private struct PictureCapsuleOptionButton: View {
     }
 }
 
+// MARK: - Tier 0 内置屏 / Apple 原生控光控制卡片组
+
+private struct BuiltinDisplayPanelBody: View {
+    let display: SystemDisplayInfo
+    let brightness: Int
+    let onSetBrightness: (Int) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
+
+    @State private var brightnessSlider: Double = 50
+    @State private var isDragging = false
+
+    private var palette: DS.Palette {
+        DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+    }
+
+    var body: some View {
+        let p = palette
+        AirCard {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 8) {
+                    Text("亮度")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(p.titanium)
+
+                    PanelStatusPill(
+                        text: DisplayControlTier.builtinDisplayServices.badgeLabel,
+                        isOnline: display.isActive
+                    )
+
+                    Spacer()
+
+                    HStack(alignment: .firstTextBaseline, spacing: 2) {
+                        Text("\(Int(brightnessSlider.rounded()))")
+                            .font(.system(size: 26, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(p.ink)
+                        Text("%")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(p.titanium)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Image(systemName: "sun.min.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(p.titanium2)
+                        .frame(width: 22)
+
+                    PrecisionSlider(
+                        value: $brightnessSlider,
+                        range: 0...100,
+                        isEnabled: display.isActive,
+                        onPreview: { val in
+                            onSetBrightness(Int(val.rounded()))
+                        }
+                    ) { editing in
+                        isDragging = editing
+                        if !editing {
+                            onSetBrightness(Int(brightnessSlider.rounded()))
+                        }
+                    }
+                    .accessibilityLabel("内置屏亮度")
+                    .accessibilityValue("\(Int(brightnessSlider.rounded()))%")
+                    .onAppear {
+                        brightnessSlider = Double(brightness)
+                    }
+                    .onChange(of: brightness) { updated in
+                        if !isDragging {
+                            brightnessSlider = Double(updated)
+                        }
+                    }
+
+                    Image(systemName: "sun.max.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(display.isActive ? p.ink : p.titanium2)
+                        .frame(width: 22)
+                }
+
+                Text("原生 DisplayServices 控光 · 键盘亮度键由 macOS 原生响应，避免双重步进")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(p.titanium)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
 // MARK: - DDC/CI 硬件控制与软件调光外接屏控制卡片组
 
 private struct ExternalDisplayPanelBody: View {
     @ObservedObject var controller: ExternalDisplayController
     var peerMatch: PeerMatchedDdcMonitor? = nil
     var peerConnected: Bool = false
-    var onSwitchInput: ((UInt16) -> Void)? = nil
+    var showMultiMonitorSync: Bool = false
+    @Binding var syncInputSwitch: Bool
+    var onSwitchInputSpec: ((DdcInputPortSpec) -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorContrast
@@ -1706,6 +1859,8 @@ private struct ExternalDisplayPanelBody: View {
 
     @State private var brightnessSlider: Double = 100
     @State private var brightnessDragging = false
+    @State private var contrastSlider: Double = 50
+    @State private var contrastDragging = false
     @State private var volumeSlider: Double = 50
     @State private var volumeDragging = false
 
@@ -1741,6 +1896,12 @@ private struct ExternalDisplayPanelBody: View {
         return "speaker.wave.2.fill"
     }
 
+    private var shouldShowAlphaOverlayQuickToggle: Bool {
+        controller.controlTier.isSoftwareDimming
+            || controller.recommendsSoftwareOverlayFallback
+            || !controller.alphaOverlayTriggerReasons.isEmpty
+    }
+
     var body: some View {
         let p = palette
         VStack(alignment: .leading, spacing: 12) {
@@ -1753,17 +1914,25 @@ private struct ExternalDisplayPanelBody: View {
                 }
             }
 
-            // DDC 模式且支持 VCP 0x60 切源时展示单向信号源切换卡片（软件调光模式下自动隐藏）
+            // DDC 模式且支持 VCP 0x60 切源时展示信号源切换卡片（软件调光模式下自动隐藏）
             if controller.backendKind == .ddc,
                controller.capabilities.supportsInputSwitch,
                !controller.inputOptions.isEmpty {
                 inputSourceCard(p)
             }
 
-            // 亮度（与可选 DDC 音量）卡片
+            // 亮度、可选硬件对比度（VCP 0x12）与可选 DDC 音量卡片
             AirCard {
                 VStack(spacing: 12) {
                     brightnessBlock(p)
+
+                    if controller.supportsContrast {
+                        Rectangle()
+                            .fill(p.hairline)
+                            .frame(height: 0.5)
+
+                        contrastBlock(p)
+                    }
 
                     if controller.backendKind == .ddc && controller.capabilities.supportsVolume {
                         Rectangle()
@@ -1777,8 +1946,17 @@ private struct ExternalDisplayPanelBody: View {
         }
         .onDisappear {
             brightnessDragging = false
+            contrastDragging = false
             volumeDragging = false
             controller.cancelActiveDrags()
+        }
+    }
+
+    private func triggerInputSwitch(_ spec: DdcInputPortSpec) {
+        if let onSwitchInputSpec {
+            onSwitchInputSpec(spec)
+        } else {
+            controller.switchInputSource(to: spec)
         }
     }
 
@@ -1799,16 +1977,15 @@ private struct ExternalDisplayPanelBody: View {
                         }
                     }
                     Spacer(minLength: 4)
+                    if showMultiMonitorSync {
+                        SyncInputCapsuleToggle(isOn: $syncInputSwitch)
+                    }
                     PanelStatusPill(text: controller.shortBadgeText, isOnline: controller.online)
                 }
 
                 if peerConnected, let match = peerMatch, let peerPort = match.peerAnchoredVcp60 {
                     Button {
-                        if let onSwitchInput {
-                            onSwitchInput(peerPort)
-                        } else {
-                            controller.switchInputSource(to: peerPort)
-                        }
+                        triggerInputSwitch(DdcInputPortSpec(value: peerPort))
                     } label: {
                         HStack(spacing: 8) {
                             Image(systemName: "arrow.left.arrow.right")
@@ -1834,20 +2011,18 @@ private struct ExternalDisplayPanelBody: View {
                     ForEach(rows) { row in
                         HStack(spacing: 8) {
                             ForEach(row.items) { option in
-                                let peerTag: String? = (peerConnected && peerMatch?.peerAnchoredVcp60 == option.code)
+                                let peerTag: String? = (peerConnected && option.vcpOpcode == DdcVcpCode.inputSource && peerMatch?.peerAnchoredVcp60 == option.code)
                                     ? peerMatch?.peerHostName
                                     : nil
+                                let isSelected = controller.currentInputSpec == option.spec
+                                    || (controller.currentInputSpec == nil && option.vcpOpcode == DdcVcpCode.inputSource && controller.currentInputCode == option.code)
                                 DdcInputTileButton(
                                     option: option,
-                                    isSelected: controller.currentInputCode == option.code,
+                                    isSelected: isSelected,
                                     compact: row.items.count >= 3,
                                     peerHostLabel: peerTag
                                 ) {
-                                    if let onSwitchInput {
-                                        onSwitchInput(option.code)
-                                    } else {
-                                        controller.switchInputSource(to: option.code)
-                                    }
+                                    triggerInputSwitch(option.spec)
                                 }
                             }
                             if rows.count > 1 && row.items.count < 2 {
@@ -1873,25 +2048,14 @@ private struct ExternalDisplayPanelBody: View {
     }
 
     private func brightnessBlock(_ p: DS.Palette) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let isHardwareTier = controller.controlTier == .hardwareDdc || controller.controlTier == .builtinDisplayServices
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 8) {
                 Text("亮度")
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(p.titanium)
 
-                if controller.backendKind == .softwareGamma {
-                    Text("软件调光")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(p.titanium)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2.5)
-                        .background(p.tile, in: Capsule())
-                        .overlay {
-                            Capsule().strokeBorder(p.hairline, lineWidth: 0.5)
-                        }
-                } else if !controller.capabilities.supportsInputSwitch {
-                    PanelStatusPill(text: controller.shortBadgeText, isOnline: controller.online)
-                }
+                PanelStatusPill(text: controller.shortBadgeText, isOnline: isHardwareTier && controller.online)
 
                 Spacer()
 
@@ -1937,6 +2101,92 @@ private struct ExternalDisplayPanelBody: View {
 
                 Image(systemName: "sun.max.fill")
                     .font(.system(size: 13))
+                    .foregroundStyle(controller.display.isActive ? p.ink : p.titanium2)
+                    .frame(width: 22)
+            }
+
+            if shouldShowAlphaOverlayQuickToggle {
+                HStack(alignment: .center, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(controller.isUsingAlphaOverlay ? "当前使用 Tier 4 软件遮罩" : "可切换 Tier 4 软件遮罩")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(p.ink)
+                        if !controller.alphaOverlayTriggerReasons.isEmpty {
+                            Text(controller.alphaOverlayTriggerReasons.map(\.summaryText).joined(separator: " · "))
+                                .font(.system(size: 11))
+                                .foregroundStyle(p.titanium)
+                                .lineLimit(1)
+                        }
+                    }
+
+                    Spacer(minLength: 6)
+
+                    Button(controller.isUsingAlphaOverlay ? "退出遮罩" : "切换遮罩") {
+                        controller.setForceAlphaOverlay(!controller.isUsingAlphaOverlay)
+                    }
+                    .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 24))
+                    .help(controller.isUsingAlphaOverlay ? "恢复硬件 DDC 或软件 Gamma 调光" : "启用点击穿透黑色 Alpha 遮罩调暗（适合 HDR 或硬件调光异常）")
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(p.tile, in: RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
+                        .strokeBorder(p.hairline, lineWidth: 0.5)
+                }
+            }
+        }
+    }
+
+    private func contrastBlock(_ p: DS.Palette) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("对比度")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(p.titanium)
+                Spacer()
+                HStack(alignment: .firstTextBaseline, spacing: 2) {
+                    Text("\(Int(contrastSlider.rounded()))")
+                        .font(.system(size: 22, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(p.ink)
+                    Text("%")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(p.titanium)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Image(systemName: "circle.lefthalf.filled")
+                    .font(.system(size: 12))
+                    .foregroundStyle(p.titanium2)
+                    .frame(width: 22)
+
+                PrecisionSlider(
+                    value: $contrastSlider,
+                    range: 0...100,
+                    isEnabled: controller.display.isActive,
+                    onPreview: { val in
+                        controller.previewContrast(Int(val.rounded()))
+                    }
+                ) { editing in
+                    contrastDragging = editing
+                    if editing {
+                        controller.beginContrastDrag()
+                    } else {
+                        controller.setContrast(Int(contrastSlider.rounded()))
+                    }
+                }
+                .accessibilityLabel("对比度")
+                .accessibilityValue("\(Int(contrastSlider.rounded()))%")
+                .onAppear {
+                    if !contrastDragging { contrastSlider = min(max(controller.contrast, 0), 100) }
+                }
+                .onChange(of: controller.contrast) { updated in
+                    if !contrastDragging { contrastSlider = min(max(updated, 0), 100) }
+                }
+
+                Image(systemName: "circle.righthalf.filled")
+                    .font(.system(size: 12))
                     .foregroundStyle(controller.display.isActive ? p.ink : p.titanium2)
                     .frame(width: 22)
             }

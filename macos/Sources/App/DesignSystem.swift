@@ -481,7 +481,6 @@ struct GlassSegmentedCapsule<SelectionValue: Hashable, OptionLabel: View>: View 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorContrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Namespace private var selectionNamespace
 
     init(
         selection: Binding<SelectionValue>,
@@ -498,14 +497,19 @@ struct GlassSegmentedCapsule<SelectionValue: Hashable, OptionLabel: View>: View 
     var body: some View {
         let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
         let inset: CGFloat = 3
-        HStack(spacing: 2) {
+        let spacing: CGFloat = 2
+        let selectedIndex = options.firstIndex(of: selection)
+        let slideAnimation: Animation? = reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.82)
+        let textAnimation: Animation? = reduceMotion ? nil : .easeInOut(duration: 0.18)
+
+        HStack(spacing: spacing) {
             ForEach(options, id: \.self) { option in
                 let isSelected = option == selection
                 Button {
                     if reduceMotion {
                         selection = option
                     } else {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                        withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) {
                             selection = option
                         }
                     }
@@ -517,18 +521,27 @@ struct GlassSegmentedCapsule<SelectionValue: Hashable, OptionLabel: View>: View 
                         .padding(.horizontal, 14)
                         .frame(maxWidth: .infinity)
                         .frame(height: height - inset * 2)
-                        .background {
-                            if isSelected {
-                                Capsule()
-                                    .fill(p.inkCapsuleFill)
-                                    .matchedGeometryEffect(id: "segment-selection", in: selectionNamespace)
-                            }
-                        }
                         .contentShape(Capsule())
+                        .animation(textAnimation, value: isSelected)
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
+        }
+        .background {
+            GeometryReader { proxy in
+                if let idx = selectedIndex, !options.isEmpty {
+                    let count = CGFloat(options.count)
+                    let segmentWidth = max(0, (proxy.size.width - spacing * (count - 1)) / count)
+                    let xOffset = CGFloat(idx) * (segmentWidth + spacing)
+                    Capsule()
+                        .fill(p.inkCapsuleFill)
+                        .frame(width: segmentWidth, height: proxy.size.height)
+                        .offset(x: xOffset)
+                        .animation(slideAnimation, value: idx)
+                }
+            }
+            .allowsHitTesting(false)
         }
         .padding(inset)
         .frame(height: height)

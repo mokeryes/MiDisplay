@@ -411,6 +411,27 @@ void App::ShowHud()
             m_state.hudIsPortrait,
             targetRect);
         break;
+    case HudMode::DisplayIdentifyAll:
+    {
+        int const count = std::min(m_state.physicalDisplayCount, TrayProtocol::MaxMonitors);
+        for (int i = 0; i < count; ++i)
+        {
+            auto const& slot = m_state.physicalDisplays[i];
+            wchar_t const* slotBadge = slot.isBuiltin
+                ? L"内置屏"
+                : (slot.boundMonitorName[0] != L'\0'
+                    ? slot.boundMonitorName
+                    : (slot.isPrimary ? L"主屏幕" : L"外接屏"));
+            m_hud->ShowDisplayIdentify(
+                i + 1,
+                slot.title[0] != L'\0' ? slot.title : L"显示器",
+                slot.subtitle,
+                slotBadge,
+                slot.isPortrait,
+                &slot.bounds);
+        }
+        break;
+    }
     }
 }
 

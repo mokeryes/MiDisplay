@@ -543,7 +543,7 @@ namespace SoftKvm
         std::wstring const schtasksExe = GetSchtasksExePath();
         std::wstring const cmdExe = GetCmdExePath();
         // 等待当前非提权进程退出释放 Local\MiDisplay.Tray.SingleInstance 互斥体（最多 ~15s），
-        // 再由提权 cmd 触发已注册的 "MiDisplayElevated" 计划任务拉起管理员实例，杜绝单实例互斥体竞态。
+        // 再通过 lpVerb="open" 触发已注册的 "MiDisplayElevated" 提权计划任务拉起管理员实例，免去多余 UAC 弹窗。
         std::wstring const waitAndRunParams =
             L"/D /C \"for /L %i in (1,1,15) do @(tasklist /FI \"PID eq " + pidStr
             + L"\" /NH 2>nul | find \" " + pidStr
@@ -553,7 +553,7 @@ namespace SoftKvm
         SHELLEXECUTEINFOW sei{};
         sei.cbSize = sizeof(sei);
         sei.fMask = SEE_MASK_FLAG_NO_UI;
-        sei.lpVerb = L"runas";
+        sei.lpVerb = L"open";
         sei.lpFile = cmdExe.c_str();
         sei.lpParameters = waitAndRunParams.c_str();
         sei.nShow = SW_HIDE;
@@ -616,6 +616,14 @@ namespace SoftKvm
                     Startup::SetEnabled(false);
                 }
                 return ok;
+            }
+
+            // 已注册提权计划任务时，直接走 lpVerb="open" 触发 schtasks /Run 拉起提权实例，免去多余 UAC 弹窗
+            if (IsElevatedStartupTaskInstalled())
+            {
+                DeleteFileW(xmlPath.c_str());
+                Startup::SetEnabled(false);
+                return RelaunchSelfElevatedIfTaskInstalled();
             }
 
             // 未提权态：合并为单次 UAC（同一提权 cmd.exe 先 /Create 再删除临时 XML，并等待本进程让位后 /Run），

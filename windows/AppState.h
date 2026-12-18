@@ -10,6 +10,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include "AlphaDimmingOverlay.h"
+#include "AudioOutputMonitor.h"
 #include "BleClient.h"
 #include "BleProtocol.h"
 #include "BrightnessScreenOff.h"
@@ -17,7 +19,9 @@
 #include "Config.h"
 #include "DdcMonitor.h"
 #include "DdcProtocol.h"
+#include "DiagnosticReportBuilder.h"
 #include "HotkeyConfig.h"
+#include "LocalSeamWarp.h"
 #include "OffHostDisconnect.h"
 #include "PeerLayout.h"
 #include "PeerLink.h"
@@ -30,6 +34,7 @@
 #include "TrayProtocol.h"
 #include "VolumeKeyPolicy.h"
 #include "VolumeSyncQueue.h"
+#include "WmiBuiltinBrightness.h"
 
 // 多显示器 + BLE/ADB 双通道主备状态协调器。
 // 约定：所有状态变更都发生在托盘线程；后台线程只使用传入的快照，结果通过消息队列回到托盘线程落状态。
@@ -61,9 +66,20 @@ public:
     double Backlight() const;
     bool Muted() const;
     bool CanCaptureVolumeKeys() const;
-    // 按音量键控制目标（含"鼠标所在屏幕"路由）判断是否应接管：鼠标停在笔记本内置屏 / 未绑定屏幕时返回 false，临时放行给系统
+    // 按音量键控制目标（含"鼠标所在屏幕"路由 + 智能音频输出路由）判断是否应接管
     bool CanCaptureVolumeKeysForTarget() const;
     bool VolumeTargetFollowsCursor() const;
+    // 供 WH_KEYBOARD_LL 低级钩子即时判定音量键归属（零堆分配、零 COM 阻塞）
+    struct VolumeHookEvalResult
+    {
+        AudioVolumeRoutingMode routingMode{ AudioVolumeRoutingMode::FollowActiveOutputDevice };
+        AudioOutputCategory activeAudioCategory{ AudioOutputCategory::Unknown };
+        bool cursorOnExternalMonitor{ false };
+        bool monitorSupportsVolume{ false };
+    };
+    VolumeHookEvalResult EvaluateVolumeCaptureAtPoint(POINT cursorPt) const noexcept;
+    void RefreshAudioOutputAsync();
+    void SetAudioRoutingMode(AudioVolumeRoutingMode mode);
     bool SelectedIsPortrait() const;
     std::wstring CurrentSourceName() const;
     std::wstring TrayTooltip() const;
@@ -107,9 +123,25 @@ public:
     void SetShowDisplayCard(bool show);
 
     void SwitchSource(int sourceId);
-    void SwitchDdcInput(uint8_t inputCode);
+    void SwitchDdcInput(DdcProtocol::DdcInputPortSpec spec);
+    void SwitchDdcInput(uint16_t inputCode) { SwitchDdcInput(DdcProtocol::DdcInputPortSpec::Standard(inputCode)); }
+    void SwitchAllDisplaysInput(int encodedParam);
     void ReprobeDdc(int monitorIndex = -1);
     void ReloadExternalDisplayPrefs();
+    void ReloadManualDisplaySizes();
+
+    // —— P1: Tier 0 内屏亮度 / Tier 4 Alpha 遮罩 / VCP 0x12 对比度 / 单屏物理软开关 / 接缝重映射 / 诊断报告 ——
+    void BeginContrastDrag();
+    void SetContrast(int target);
+    void SetBuiltinBrightness(int target);
+    void SetForceAlphaOverlay(bool enabled);
+    void ToggleDisplaySoftDisconnect(int index);
+    void SetLocalSeamWarpEnabled(bool enabled);
+    void SwitchToTrustedPeerSlot(int slotIndex);
+    void RemoveTrustedPeerSlot(int slotIndex);
+    std::string BuildDiagnosticReportMarkdown() const;
+    void CopyDiagnosticReportToClipboard();
+    void ExportDiagnosticReportToFile();
 
     void BeginVolumeDrag();
     void SetVolume(int target);
@@ -188,19 +220,32 @@ private:
         // 切源请求代次：仅最新一次切源的异步回调可更新 currentSource / 安排端口重对账
         uint64_t sourceSwitchGeneration{ 0 };
 
-        // —— 三级显示器后端（Smart / Ddc / SoftwareGamma）——
+        // —— 五级显示器能力模型（Tier 0 ~ Tier 4，兼容旧 DisplayBackendKind）——
         SystemDisplay::DisplayBackendKind backendKind{ SystemDisplay::DisplayBackendKind::Smart };
+        SystemDisplay::DisplayControlTier controlTier{ SystemDisplay::DisplayControlTier::Tier1Smart };
         bool isSyntheticExternal{ false }; // 非智能外接屏由系统物理拓扑自动合成，绝不写入 Smart Monitors 配置表
         DdcProtocol::ExternalDisplayPref extPref{};
         bool ddcProbed{ false };
         bool ddcProbing{ false };
         bool ddcHardwareSupported{ false };
+        bool hdrActive{ false };
+        bool gammaRampFailed{ false };
+        bool isDisplayLinkOrVirtual{ false };
+        bool forceAlphaOverlay{ false };
+        double manualDiagonalInches{ 0.0 };
         DdcProtocol::VcpFeatureCache ddcBrightness{};
+        DdcProtocol::VcpFeatureCache ddcContrast{};
         DdcProtocol::VcpFeatureCache ddcVolume{};
         DdcProtocol::AudioMuteState ddcMute{};
         bool ddcInputSupported{ false };
         std::vector<uint8_t> ddcCapInputCodes;
+        std::vector<uint16_t> ddcCapInputCodes16;
+        std::optional<DdcProtocol::DdcInputPortSpec> anchoredLocalInputSpec;
         std::vector<DdcProtocol::InputPortOption> ddcResolvedInputs;
+        uint64_t ddcVolumeDebounceToken{ 0 };
+        std::atomic<bool> ddcVolumeDebounceActive{ false };
+        std::atomic<int64_t> ddcVolumeDebounceDeadlineMs{ 0 };
+        uint64_t ddcContrastWriteToken{ 0 };
 
         // 物理屏幕绑定（由 ApplyDisplayMapping 一对一匹配填充）
         bool hasPhysicalDisplay{ false };
@@ -341,6 +386,18 @@ private:
     static bool CanEntryControlVolume(MonitorEntry const& entry) noexcept;
     static bool CanEntryCaptureVolumeKeys(MonitorEntry const& entry) noexcept;
     static TrayProtocol::DisplayBackend ToProtocolBackend(SystemDisplay::DisplayBackendKind kind) noexcept;
+    static TrayProtocol::DisplayControlTier ToProtocolTier(SystemDisplay::DisplayControlTier tier) noexcept;
+    static TrayProtocol::AudioOutputKind ToProtocolAudioKind(AudioOutputCategory cat) noexcept;
+    void RecomputeEntryControlTier(MonitorEntry& entry, SystemDisplay::DisplayInfo const* display = nullptr);
+    std::pair<double, double> EffectiveDisplaySizeMm(SystemDisplay::DisplayInfo const& display) const noexcept;
+    void RefreshBuiltinBrightnessAsync();
+    void RefreshVolumeHookCache();
+    void UpdateLocalSeamWarpTopology();
+    void SyncLocalSeamWarpMouseHook();
+    void StopLocalSeamWarpMouseHook();
+    void StartAudioOutputNotificationWatcher();
+    void StopAudioOutputNotificationWatcher();
+    void UpsertTrustedPeerHistory(std::string const& hostId, std::string const& hostName, std::string const& os, std::string const& lastIp);
 
     void RecomputeRouting(MonitorEntry& entry, std::optional<BleProtocol::TransportKind> failedPrimary = std::nullopt);
     void MarkPrimaryFailed(MonitorEntry& entry, BleProtocol::TransportKind kind);
@@ -547,8 +604,9 @@ private:
     PeerLink::StateSnapshot m_peerState{};
     std::optional<PeerProtocol::PeerHostTopology> m_peerTopology;
     std::string m_lastPublishedPeerTopologySig;
-    std::unordered_map<std::wstring, uint8_t> m_peerLearnedInputByDisplayKey;
+    std::unordered_map<std::wstring, uint16_t> m_peerLearnedInputByDisplayKey;
     std::wstring m_peerRelayStatus;
+    std::wstring m_diagnosticFeedback;
     uint64_t m_ddcRelayReqSeq{ 0 };
     bool m_wasPeerControlConnected{ false };
     uint64_t m_suppressOsLayoutCallbackUntilMs{ 0 };
@@ -588,5 +646,60 @@ private:
 
     bool m_draggingVolume{ false };
     bool m_draggingBacklight{ false };
+    bool m_draggingContrast{ false };
     VolumeStepAccelerator m_volumeAccelerator;
+
+    // —— P1: Tier 0 内屏 WMI / 智能音频路由 / 本地接缝重映射 / 单屏软断开 / 多信任设备槽 / M2 异步提权 ——
+    bool m_hasBuiltinDisplay{ false };
+    std::wstring m_builtinDisplayName;
+    std::wstring m_builtinDisplayKey;
+    std::wstring m_builtinGdiDeviceName;
+    bool m_builtinBrightnessSupported{ false };
+    int m_builtinBrightness{ 100 };
+    uint64_t m_builtinWriteToken{ 0 };
+    std::atomic<bool> m_builtinQueryInFlight{ false };
+
+    AudioVolumeRoutingMode m_audioRoutingMode{ AudioVolumeRoutingMode::FollowActiveOutputDevice };
+    AudioOutputEndpointInfo m_activeAudioOutput{};
+    std::atomic<bool> m_audioQueryInFlight{ false };
+
+    struct VolumeHookDisplaySlot
+    {
+        RECT bounds{};
+        bool isBuiltin{ false };
+        bool supportsVolumeCapture{ false };
+    };
+    mutable std::mutex m_volumeHookCacheMutex;
+    Hotkeys::ControlTargetMode m_hookTargetMode{ Hotkeys::ControlTargetMode::CursorScreen };
+    AudioVolumeRoutingMode m_hookRoutingMode{ AudioVolumeRoutingMode::FollowActiveOutputDevice };
+    AudioOutputCategory m_hookAudioCategory{ AudioOutputCategory::Unknown };
+    bool m_hookNonCursorSupportsVolume{ false };
+    std::vector<VolumeHookDisplaySlot> m_hookDisplaySlots;
+
+    // 音频默认设备变更监听线程（IMMNotificationClient）
+    std::thread m_audioWatcherThread;
+    std::atomic<DWORD> m_audioWatcherThreadId{ 0 };
+    std::atomic<bool> m_audioWatcherStopRequested{ false };
+
+    // 本地接缝重映射引擎与低开销鼠标钩子
+    mutable std::mutex m_localSeamWarpMutex;
+    LocalSeamWarp::LocalSeamWarpEngine m_localSeamWarp;
+    bool m_localSeamWarpEnabled{ false };
+    bool m_localSeamWarpRecommended{ false };
+    std::thread m_seamWarpMouseThread;
+    std::atomic<DWORD> m_seamWarpMouseThreadId{ 0 };
+    std::atomic<bool> m_seamWarpHookRunning{ false };
+    std::atomic<bool> m_seamWarpStopRequested{ false };
+
+    // 手动单屏物理软断开账本 & 手动对角线覆盖缓存
+    std::unordered_set<std::wstring> m_manualSoftDisconnectedKeys;
+    std::unordered_map<std::wstring, std::wstring> m_manualSoftDisconnectedNames;
+    std::unordered_map<std::wstring, double> m_manualDiagonalInchesByKey;
+    std::unordered_set<std::wstring> m_forceAlphaOverlayKeys;
+
+    // 多信任设备历史切换槽
+    std::vector<Config::TrustedPeerSlot> m_trustedPeerSlots;
+
+    // M2: 提权计划任务异步防重入标志
+    std::atomic<bool> m_elevatedTaskBusy{ false };
 };

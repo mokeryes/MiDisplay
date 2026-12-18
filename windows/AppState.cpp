@@ -8,12 +8,15 @@
 #include "LanScanner.h"
 #include "TransferCapsuleHud.h"
 #include "Util.h"
+#include "Version.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <cwchar>
+#include <fstream>
+#include <future>
 #include <iomanip>
 #include <mutex>
 #include <sstream>
@@ -374,19 +377,37 @@ AppState::AppState(Dispatch dispatch) : m_dispatch(std::move(dispatch))
 {
     m_hostId = Config::HostId();
     m_hotkeyConfig = Config::LoadHotkeys();
+    for (auto action : Hotkeys::kAllHotkeyActions)
+    {
+        if (Hotkeys::IsInputSwitchAction(action))
+        {
+            m_hotkeyConfig.ClearBinding(action);
+        }
+    }
     m_showPictureControls = Config::ShowPictureControlsInPanel();
     m_showDisplayCard = Config::ShowDisplayCardInPanel();
-    m_offHostAutoDisconnectEnabled = Config::OffHostAutoDisconnectEnabled();
+    // 异机分屏自动软断开拓扑改为默认静默开启，不因历史注册表值关闭
+    m_offHostAutoDisconnectEnabled = true;
+    m_audioRoutingMode = Config::GetAudioVolumeRoutingMode();
+    m_localSeamWarpEnabled = Config::LocalSeamWarpEnabled();
+    m_manualDiagonalInchesByKey = Config::LoadManualDiagonalInchesMap();
+    m_forceAlphaOverlayKeys = Config::LoadForceAlphaOverlaySet();
+    m_trustedPeerSlots = Config::LoadTrustedPeerSlots();
     m_calibrationOverlay = std::make_unique<Calibration::ScreenCalibrationOverlay>();
     m_displays = EnumerateSortedDisplays();
     RefreshInactiveAvailableDisplays();
     ReloadProfiles();
+    UpdateLocalSeamWarpTopology();
+    SyncLocalSeamWarpMouseHook();
+    RefreshVolumeHookCache();
     UpdateRuntimeDiagnosticSummary();
 }
 
 AppState::~AppState()
 {
     PrepareForShutdown();
+    StopLocalSeamWarpMouseHook();
+    StopAudioOutputNotificationWatcher();
     for (auto const& entry : m_monitors)
     {
         if (entry->adbVolumeQueue)
@@ -436,6 +457,122 @@ TrayProtocol::DisplayBackend AppState::ToProtocolBackend(SystemDisplay::DisplayB
     case SystemDisplay::DisplayBackendKind::None:
     default:
         return TrayProtocol::DisplayBackend::Smart;
+    }
+}
+
+TrayProtocol::DisplayControlTier AppState::ToProtocolTier(SystemDisplay::DisplayControlTier tier) noexcept
+{
+    switch (tier)
+    {
+    case SystemDisplay::DisplayControlTier::Tier0BuiltinWmi: return TrayProtocol::DisplayControlTier::Tier0BuiltinWmi;
+    case SystemDisplay::DisplayControlTier::Tier1Smart: return TrayProtocol::DisplayControlTier::Tier1Smart;
+    case SystemDisplay::DisplayControlTier::Tier2Ddc: return TrayProtocol::DisplayControlTier::Tier2Ddc;
+    case SystemDisplay::DisplayControlTier::Tier3SoftwareGamma: return TrayProtocol::DisplayControlTier::Tier3SoftwareGamma;
+    case SystemDisplay::DisplayControlTier::Tier4AlphaOverlay: return TrayProtocol::DisplayControlTier::Tier4AlphaOverlay;
+    default: return TrayProtocol::DisplayControlTier::Tier3SoftwareGamma;
+    }
+}
+
+TrayProtocol::AudioOutputKind AppState::ToProtocolAudioKind(AudioOutputCategory cat) noexcept
+{
+    switch (cat)
+    {
+    case AudioOutputCategory::Hdmi: return TrayProtocol::AudioOutputKind::Hdmi;
+    case AudioOutputCategory::DisplayPort: return TrayProtocol::AudioOutputKind::DisplayPort;
+    case AudioOutputCategory::Thunderbolt: return TrayProtocol::AudioOutputKind::Thunderbolt;
+    case AudioOutputCategory::Bluetooth: return TrayProtocol::AudioOutputKind::Bluetooth;
+    case AudioOutputCategory::Usb: return TrayProtocol::AudioOutputKind::Usb;
+    case AudioOutputCategory::BuiltIn: return TrayProtocol::AudioOutputKind::BuiltIn;
+    case AudioOutputCategory::Headphones: return TrayProtocol::AudioOutputKind::Headphones;
+    case AudioOutputCategory::Virtual: return TrayProtocol::AudioOutputKind::Virtual;
+    case AudioOutputCategory::Unknown:
+    default: return TrayProtocol::AudioOutputKind::Unknown;
+    }
+}
+
+std::pair<double, double> AppState::EffectiveDisplaySizeMm(SystemDisplay::DisplayInfo const& display) const noexcept
+{
+    auto it = m_manualDiagonalInchesByKey.find(display.stableKey);
+    if (it != m_manualDiagonalInchesByKey.end() && std::isfinite(it->second) && it->second >= 5.0 && it->second <= 200.0)
+    {
+        double wPx = (display.pixelWidth > 0) ? static_cast<double>(display.pixelWidth)
+            : static_cast<double>(std::max(1, display.bounds.Width()));
+        double hPx = (display.pixelHeight > 0) ? static_cast<double>(display.pixelHeight)
+            : static_cast<double>(std::max(1, display.bounds.Height()));
+        if (display.IsPortrait() && wPx > hPx) std::swap(wPx, hPx);
+        if (!display.IsPortrait() && hPx > wPx) std::swap(wPx, hPx);
+        double const ratio = (hPx > 0.0) ? (wPx / hPx) : (16.0 / 9.0);
+        double const diagMm = it->second * 25.4;
+        double const hMm = diagMm / std::hypot(ratio, 1.0);
+        double const wMm = hMm * ratio;
+        if (std::isfinite(wMm) && std::isfinite(hMm) && wMm > 10.0 && hMm > 10.0)
+        {
+            return { wMm, hMm };
+        }
+    }
+    return display.EffectiveOrientedSizeMm();
+}
+
+void AppState::RecomputeEntryControlTier(MonitorEntry& entry, SystemDisplay::DisplayInfo const* display)
+{
+    auto const prevTier = entry.controlTier;
+    if (!entry.isSyntheticExternal)
+    {
+        entry.controlTier = SystemDisplay::DisplayControlTier::Tier1Smart;
+        entry.backendKind = SystemDisplay::DisplayBackendKind::Smart;
+        entry.hdrActive = !entry.gdiDeviceName.empty()
+            && SystemDisplay::IsDisplayAdvancedColorEnabled(entry.gdiDeviceName);
+        return;
+    }
+
+    SystemDisplay::DisplayInfo const* disp = display ? display : FindCachedDisplay(entry.physicalDisplayKey);
+    entry.hdrActive = !entry.gdiDeviceName.empty()
+        && SystemDisplay::IsDisplayAdvancedColorEnabled(entry.gdiDeviceName);
+    entry.gammaRampFailed = !entry.gdiDeviceName.empty()
+        && SystemDisplay::GammaBlanker::Instance().LastWriteFailed(entry.gdiDeviceName);
+    entry.isDisplayLinkOrVirtual =
+        AlphaDimmingOverlay::AlphaDimmingPolicy::IsDisplayLinkOrVirtualAdapter(entry.systemName)
+        || AlphaDimmingOverlay::AlphaDimmingPolicy::IsDisplayLinkOrVirtualAdapter(entry.physicalDisplayKey);
+    entry.forceAlphaOverlay = m_forceAlphaOverlayKeys.contains(entry.physicalDisplayKey);
+    auto diagIt = m_manualDiagonalInchesByKey.find(entry.physicalDisplayKey);
+    entry.manualDiagonalInches = (diagIt != m_manualDiagonalInchesByKey.end()) ? diagIt->second : 0.0;
+
+    SystemDisplay::DisplayControlCapabilities caps{};
+    caps.wmiBrightnessAvailable = m_builtinBrightnessSupported;
+    caps.ddcSupported = entry.ddcHardwareSupported;
+    caps.forceSoftwareDimming = entry.extPref.forceSoftwareGamma;
+    caps.advancedColorEnabled = entry.hdrActive;
+    caps.gammaRampFailed = entry.gammaRampFailed;
+    caps.isDisplayLinkOrVirtual = entry.isDisplayLinkOrVirtual;
+    caps.forceAlphaOverlay = entry.forceAlphaOverlay;
+
+    if (disp != nullptr)
+    {
+        entry.controlTier = SystemDisplay::ClassifyDisplayControlTier(*disp, caps);
+    }
+    else
+    {
+        SystemDisplay::DisplayInfo synth{};
+        synth.stableKey = entry.physicalDisplayKey;
+        synth.gdiDeviceName = entry.gdiDeviceName;
+        synth.isBuiltin = false;
+        synth.isSmartMonitor = false;
+        entry.controlTier = SystemDisplay::ClassifyDisplayControlTier(synth, caps);
+    }
+    entry.backendKind = SystemDisplay::ToLegacyDisplayBackend(entry.controlTier);
+
+    if (!entry.gdiDeviceName.empty() && !entry.isScreenOff)
+    {
+        if (prevTier == SystemDisplay::DisplayControlTier::Tier4AlphaOverlay
+            && entry.controlTier != SystemDisplay::DisplayControlTier::Tier4AlphaOverlay)
+        {
+            AlphaDimmingOverlay::OverlayManager::Instance().Restore(entry.gdiDeviceName);
+        }
+        else if (prevTier != SystemDisplay::DisplayControlTier::Tier4AlphaOverlay
+            && entry.controlTier == SystemDisplay::DisplayControlTier::Tier4AlphaOverlay)
+        {
+            SystemDisplay::GammaBlanker::Instance().Restore(entry.gdiDeviceName);
+        }
     }
 }
 
@@ -789,24 +926,49 @@ TrayProtocol::Snapshot AppState::Snapshot() const
         slot.isPrimary = display.isPrimary;
         slot.isPortrait = display.IsPortrait();
         slot.isSmartMonitor = display.isSmartMonitor;
-        auto [owMm, ohMm] = display.EffectiveOrientedSizeMm();
+        auto [owMm, ohMm] = EffectiveDisplaySizeMm(display);
         slot.orientedWidthMm = owMm;
         slot.orientedHeightMm = ohMm;
-        if (display.IsConfigurableSmartMonitor())
+        if (auto diagIt = m_manualDiagonalInchesByKey.find(display.stableKey);
+            diagIt != m_manualDiagonalInchesByKey.end())
+        {
+            slot.manualDiagonalInches = diagIt->second;
+        }
+        slot.forceAlphaOverlay = m_forceAlphaOverlayKeys.contains(display.stableKey);
+        slot.isHdrActive = !display.gdiDeviceName.empty()
+            && SystemDisplay::IsDisplayAdvancedColorEnabled(display.gdiDeviceName);
+        slot.isSoftDisconnected = SystemDisplay::CcdSoftDisconnectManager::Instance().IsSoftDisconnected(display.stableKey);
+        if (display.isBuiltin)
+        {
+            SystemDisplay::DisplayControlCapabilities bcaps{};
+            bcaps.wmiBrightnessAvailable = m_builtinBrightnessSupported;
+            bcaps.advancedColorEnabled = slot.isHdrActive;
+            bcaps.forceAlphaOverlay = slot.forceAlphaOverlay;
+            slot.controlTier = ToProtocolTier(SystemDisplay::ClassifyDisplayControlTier(display, bcaps));
+            slot.backend = TrayProtocol::DisplayBackend::SoftwareGamma;
+        }
+        else if (display.IsConfigurableSmartMonitor())
         {
             slot.backend = TrayProtocol::DisplayBackend::Smart;
+            slot.controlTier = TrayProtocol::DisplayControlTier::Tier1Smart;
         }
         else if (display.IsExternalDisplay())
         {
             slot.backend = TrayProtocol::DisplayBackend::SoftwareGamma;
+            slot.controlTier = TrayProtocol::DisplayControlTier::Tier3SoftwareGamma;
             for (auto const& mon : m_monitors)
             {
                 if (mon->isSyntheticExternal && mon->physicalDisplayKey == display.stableKey)
                 {
                     slot.backend = ToProtocolBackend(mon->backendKind);
+                    slot.controlTier = ToProtocolTier(mon->controlTier);
                     slot.ddcProbed = mon->ddcProbed;
                     slot.ddcHardwareSupported = mon->ddcHardwareSupported;
                     slot.ddcVolumeSupported = mon->ddcVolume.supported;
+                    slot.ddcContrastSupported = mon->ddcContrast.supported;
+                    slot.ddcContrast = mon->ddcContrast.cachedPercent;
+                    slot.isHdrActive = mon->hdrActive;
+                    slot.forceAlphaOverlay = mon->forceAlphaOverlay;
                     slot.anchoredLocalInputCode = mon->extPref.anchoredLocalInputCode.value_or(0);
                     CopyWideTruncated(slot.boundMonitorName, std::size(slot.boundMonitorName), EntryName(*mon));
                     break;
@@ -846,8 +1008,15 @@ TrayProtocol::Snapshot AppState::Snapshot() const
         snap.monitors[i].supportedInputsMask = mon->supportedInputsMask;
         snap.monitors[i].isAutoSoftDisconnected = mon->isAutoSoftDisconnected;
         snap.monitors[i].backend = ToProtocolBackend(mon->backendKind);
+        snap.monitors[i].controlTier = ToProtocolTier(mon->controlTier);
+        snap.monitors[i].isBuiltin = false;
+        snap.monitors[i].isManualSoftDisconnected =
+            (!mon->physicalDisplayKey.empty() && m_manualSoftDisconnectedKeys.contains(mon->physicalDisplayKey))
+            || (!mon->pinnedDisplayKey.empty() && m_manualSoftDisconnectedKeys.contains(mon->pinnedDisplayKey));
         snap.monitors[i].supportsDdcVolume = (mon->backendKind == SystemDisplay::DisplayBackendKind::Ddc && mon->ddcVolume.supported);
         snap.monitors[i].supportsDdcInput = (mon->backendKind == SystemDisplay::DisplayBackendKind::Ddc && mon->ddcInputSupported);
+        snap.monitors[i].supportsDdcContrast = (mon->backendKind == SystemDisplay::DisplayBackendKind::Ddc && mon->ddcContrast.supported);
+        snap.monitors[i].forceAlphaOverlay = mon->forceAlphaOverlay;
         snap.monitors[i].captureVolumeKeys = (mon->backendKind == SystemDisplay::DisplayBackendKind::Smart)
             ? true
             : mon->extPref.captureVolumeKeys;
@@ -868,11 +1037,27 @@ TrayProtocol::Snapshot AppState::Snapshot() const
         snap.selectedIsPortrait = entry->isPortrait;
         snap.supportedInputsMask = entry->supportedInputsMask;
         snap.selectedBackend = ToProtocolBackend(entry->backendKind);
+        snap.selectedTier = ToProtocolTier(entry->controlTier);
         snap.selectedSupportsVolume = CanEntryControlVolume(*entry);
         snap.selectedSupportsInput = (entry->backendKind == SystemDisplay::DisplayBackendKind::Smart)
             || (entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc && entry->ddcInputSupported);
         snap.selectedDdcBlindWrite = (entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc
             && entry->ddcBrightness.writeOnlyBlindFallback);
+        snap.selectedSupportsContrast = (entry->controlTier == SystemDisplay::DisplayControlTier::Tier2Ddc
+            && entry->ddcContrast.supported);
+        snap.selectedContrast = entry->ddcContrast.cachedPercent;
+        snap.selectedForceAlphaOverlay = entry->forceAlphaOverlay;
+        snap.selectedAlphaOverlayActive = (!entry->gdiDeviceName.empty()
+            && AlphaDimmingOverlay::OverlayManager::Instance().IsActive(entry->gdiDeviceName));
+        snap.selectedHdrActive = entry->hdrActive;
+        std::wstring const effectiveKey = !entry->physicalDisplayKey.empty()
+            ? entry->physicalDisplayKey
+            : entry->pinnedDisplayKey;
+        snap.selectedSoftDisconnected = !effectiveKey.empty()
+            && (SystemDisplay::CcdSoftDisconnectManager::Instance().IsSoftDisconnected(effectiveKey)
+                || m_manualSoftDisconnectedKeys.contains(effectiveKey));
+        snap.selectedCanSoftDisconnect = !effectiveKey.empty()
+            && (snap.selectedSoftDisconnected || m_displays.size() >= 2);
         snap.selectedAnchoredInputCode = entry->extPref.anchoredLocalInputCode.value_or(0);
 
         if (entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc)
@@ -880,7 +1065,7 @@ TrayProtocol::Snapshot AppState::Snapshot() const
             snap.activeChannel = TrayProtocol::TransportChannel::Ddc;
             snap.standbyChannel = TrayProtocol::TransportChannel::None;
             auto peerIt = m_peerLearnedInputByDisplayKey.find(entry->physicalDisplayKey);
-            uint8_t peerAnchoredCode = (peerIt != m_peerLearnedInputByDisplayKey.end()) ? peerIt->second : 0;
+            uint16_t peerAnchoredCode = (peerIt != m_peerLearnedInputByDisplayKey.end()) ? peerIt->second : 0;
             snap.selectedHasPeerDdcMatch = (peerAnchoredCode != 0);
             snap.selectedPeerAnchoredInputCode = peerAnchoredCode;
 
@@ -890,11 +1075,17 @@ TrayProtocol::Snapshot AppState::Snapshot() const
             {
                 auto const& port = entry->ddcResolvedInputs[static_cast<size_t>(k)];
                 snap.ddcInputs[k].code = port.code;
+                snap.ddcInputs[k].vcpOpcode = port.vcpOpcode;
                 snap.ddcInputs[k].isCustom = port.isCustom;
                 snap.ddcInputs[k].isLocalAnchored = port.isLocalAnchored;
-                snap.ddcInputs[k].isPeerAnchored = (peerAnchoredCode != 0 && port.code == peerAnchoredCode);
+                snap.ddcInputs[k].isPeerAnchored = (peerAnchoredCode != 0 && port.vcpOpcode == DdcProtocol::kVcpInputSource && port.code == peerAnchoredCode);
                 CopyWideTruncated(snap.ddcInputs[k].label, std::size(snap.ddcInputs[k].label), port.label);
             }
+        }
+        else if (entry->controlTier == SystemDisplay::DisplayControlTier::Tier4AlphaOverlay)
+        {
+            snap.activeChannel = TrayProtocol::TransportChannel::AlphaOverlay;
+            snap.standbyChannel = TrayProtocol::TransportChannel::None;
         }
         else if (entry->backendKind == SystemDisplay::DisplayBackendKind::SoftwareGamma)
         {
@@ -1025,7 +1216,7 @@ TrayProtocol::Snapshot AppState::Snapshot() const
             dst.pixelHeight = d.pixelHeight;
             dst.isActive = d.isActive;
             dst.supportsDdcInput = d.supportsDdcInput;
-            dst.anchoredVcp60 = static_cast<uint8_t>(std::clamp(d.anchoredVcp60, 0, 255));
+            dst.anchoredVcp60 = static_cast<uint16_t>(std::clamp(d.anchoredVcp60, 0, 65535));
         }
         snap.peerRemoteDisplayCount = rCount;
     }
@@ -1171,6 +1362,39 @@ TrayProtocol::Snapshot AppState::Snapshot() const
     snap.screenCalibrationActive = m_calibrationActive;
     snap.screenCalibrationIsInitiator = IsScreenCalibrationInitiator();
 
+    // —— 填充 Tier 0 内屏、智能音频路由、本地接缝重映射、多信任设备槽与诊断反馈 POD 快照 ——
+    snap.hasBuiltinDisplay = m_hasBuiltinDisplay;
+    snap.builtinBrightnessSupported = m_builtinBrightnessSupported;
+    snap.builtinBrightness = std::clamp(m_builtinBrightness, 0, 100);
+    CopyWideTruncated(snap.builtinDisplayName, std::size(snap.builtinDisplayName), m_builtinDisplayName);
+
+    snap.audioRoutingMode = (m_audioRoutingMode == AudioVolumeRoutingMode::AlwaysControlCursorMonitor)
+        ? TrayProtocol::AudioRoutingMode::AlwaysControlCursorMonitor
+        : TrayProtocol::AudioRoutingMode::FollowActiveOutputDevice;
+    snap.audioOutputCategory = ToProtocolAudioKind(m_activeAudioOutput.category);
+    CopyWideTruncated(snap.audioOutputName, std::size(snap.audioOutputName), Util::Utf8ToWide(m_activeAudioOutput.friendlyName));
+
+    snap.localSeamWarpEnabled = m_localSeamWarpEnabled;
+    snap.localSeamWarpRecommended = m_localSeamWarpRecommended;
+
+    int tpCount = std::min(static_cast<int>(m_trustedPeerSlots.size()), TrayProtocol::MaxTrustedPeers);
+    snap.trustedPeerCount = tpCount;
+    std::string const activePeerId = m_peerConfig.trustedPeer.has_value()
+        ? m_peerConfig.trustedPeer->peerHostId
+        : std::string{};
+    for (int i = 0; i < tpCount; ++i)
+    {
+        auto const& src = m_trustedPeerSlots[static_cast<size_t>(i)];
+        auto& dst = snap.trustedPeers[i];
+        CopyAsciiTruncated(dst.hostId, std::size(dst.hostId), src.hostId);
+        CopyWideTruncated(dst.hostName, std::size(dst.hostName), Util::Utf8ToWide(src.hostName.empty() ? src.hostId : src.hostName));
+        CopyAsciiTruncated(dst.os, std::size(dst.os), src.os);
+        CopyAsciiTruncated(dst.lastIp, std::size(dst.lastIp), src.lastIp);
+        dst.isActive = (!activePeerId.empty() && src.hostId == activePeerId);
+        dst.isConnected = (dst.isActive && m_peerState.controlConnected);
+    }
+    CopyWideTruncated(snap.diagnosticFeedback, std::size(snap.diagnosticFeedback), m_diagnosticFeedback);
+
     return snap;
 }
 
@@ -1203,6 +1427,7 @@ void AppState::Post(std::function<void()> callback)
 
 void AppState::Notify()
 {
+    RefreshVolumeHookCache();
     for (auto const& handler : m_handlers)
     {
         handler();
@@ -1259,7 +1484,7 @@ void AppState::ReloadProfiles()
     m_syncInputSwitch = Config::SyncInputSwitch();
     m_showPictureControls = Config::ShowPictureControlsInPanel();
     m_showDisplayCard = Config::ShowDisplayCardInPanel();
-    m_offHostAutoDisconnectEnabled = Config::OffHostAutoDisconnectEnabled();
+    m_offHostAutoDisconnectEnabled = true;
     auto profiles = Config::LoadMonitors();
     auto selectedId = Config::SelectedMonitorId();
 
@@ -1368,11 +1593,23 @@ void AppState::EnsureDdcManager()
 void AppState::RefreshDdcResolvedInputs(MonitorEntry& entry) const
 {
     std::wstring edidHwId = SystemDisplay::SmartMonitorCatalog::ExtractEdidHardwareId(entry.physicalDisplayKey);
-    entry.ddcResolvedInputs = DdcProtocol::BuildResolvedInputPorts(
-        entry.ddcCapInputCodes,
+    std::vector<uint16_t> caps16 = entry.ddcCapInputCodes16;
+    if (caps16.empty() && !entry.ddcCapInputCodes.empty())
+    {
+        caps16.reserve(entry.ddcCapInputCodes.size());
+        for (uint8_t c : entry.ddcCapInputCodes) caps16.push_back(static_cast<uint16_t>(c));
+    }
+    std::optional<DdcProtocol::DdcInputPortSpec> anchoredSpec = entry.anchoredLocalInputSpec;
+    if (!anchoredSpec.has_value() && entry.extPref.anchoredLocalInputCode.has_value()
+        && DdcProtocol::IsValidInputPortValue(*entry.extPref.anchoredLocalInputCode))
+    {
+        anchoredSpec = DdcProtocol::DdcInputPortSpec::Standard(*entry.extPref.anchoredLocalInputCode);
+    }
+    entry.ddcResolvedInputs = DdcProtocol::BuildResolvedInputPorts16(
+        caps16,
         edidHwId,
         entry.extPref.customInputPorts,
-        entry.extPref.anchoredLocalInputCode);
+        anchoredSpec);
 }
 
 void AppState::ProbeDdcForEntry(std::shared_ptr<MonitorEntry> const& entry)
@@ -1403,12 +1640,19 @@ void AppState::ProbeDdcForEntry(std::shared_ptr<MonitorEntry> const& entry)
                 entry->ddcProbed = true;
                 entry->ddcHardwareSupported = res.ddcSupported;
                 entry->ddcBrightness = res.brightness;
+                entry->ddcContrast = res.contrast;
                 entry->ddcVolume = res.volume;
                 entry->ddcMute.supportsVcpMute = res.supportsVcpMute;
                 entry->ddcMute.muted = res.muted;
                 entry->ddcMute.volumePercent = res.volume.cachedPercent;
                 entry->ddcMute.restoreVolumePercent = std::max(1, res.volume.cachedPercent);
                 entry->ddcCapInputCodes = std::move(res.capabilitiesInputCodes);
+                entry->ddcCapInputCodes16 = std::move(res.capabilitiesInputCodes16);
+                if (entry->ddcCapInputCodes16.empty() && !entry->ddcCapInputCodes.empty())
+                {
+                    for (uint8_t c : entry->ddcCapInputCodes) entry->ddcCapInputCodes16.push_back(static_cast<uint16_t>(c));
+                }
+                entry->anchoredLocalInputSpec = res.anchoredLocalInputSpec;
                 entry->ddcInputSupported = res.supportsInputSwitch;
 
                 bool prefDirty = false;
@@ -1420,27 +1664,19 @@ void AppState::ProbeDdcForEntry(std::shared_ptr<MonitorEntry> const& entry)
                 }
 
                 auto prevBackend = entry->backendKind;
-                if (auto const* disp = self->FindCachedDisplay(entry->physicalDisplayKey))
-                {
-                    entry->backendKind = SystemDisplay::ClassifyDisplayBackend(
-                        *disp, entry->ddcHardwareSupported, entry->extPref.forceSoftwareGamma);
-                }
-                else
-                {
-                    entry->backendKind = (!entry->extPref.forceSoftwareGamma && entry->ddcHardwareSupported)
-                        ? SystemDisplay::DisplayBackendKind::Ddc
-                        : SystemDisplay::DisplayBackendKind::SoftwareGamma;
-                }
+                auto const* disp = self->FindCachedDisplay(entry->physicalDisplayKey);
+                self->RecomputeEntryControlTier(*entry, disp);
 
                 if (prevBackend == SystemDisplay::DisplayBackendKind::SoftwareGamma
                     && entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc
                     && !entry->isScreenOff && !entry->gdiDeviceName.empty())
                 {
-                    // 探测确认支持硬件 DDC 后，清理此前 SoftwareGamma 调光曲线
+                    // 探测确认支持硬件 DDC 后，清理此前 SoftwareGamma / Alpha 调光层
                     SystemDisplay::GammaBlanker::Instance().Restore(entry->gdiDeviceName);
+                    AlphaDimmingOverlay::OverlayManager::Instance().Restore(entry->gdiDeviceName);
                 }
 
-                if (entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc)
+                if (entry->controlTier == SystemDisplay::DisplayControlTier::Tier2Ddc)
                 {
                     entry->backlight = entry->ddcBrightness.cachedPercent;
                     entry->lastKnownBacklight = entry->ddcBrightness.cachedPercent;
@@ -1451,6 +1687,12 @@ void AppState::ProbeDdcForEntry(std::shared_ptr<MonitorEntry> const& entry)
                         entry->volumeMax = 100.0;
                         entry->muted = entry->ddcMute.muted;
                     }
+                }
+                else if (entry->controlTier == SystemDisplay::DisplayControlTier::Tier4AlphaOverlay)
+                {
+                    int currentAlphaB = AlphaDimmingOverlay::OverlayManager::Instance().CurrentBrightness(entry->gdiDeviceName);
+                    entry->backlight = currentAlphaB;
+                    entry->lastKnownBacklight = currentAlphaB;
                 }
                 else
                 {
@@ -1481,8 +1723,9 @@ void AppState::ProbeDdcForEntry(std::shared_ptr<MonitorEntry> const& entry)
 
                 MiDisplay::AppLogger::Shared().Info(
                     "DDC probe finished for " + probeLabel
-                        + ": backend=" + std::to_string(static_cast<int>(entry->backendKind))
+                        + ": tier=" + std::to_string(static_cast<int>(entry->controlTier))
                         + " ddc=" + (entry->ddcHardwareSupported ? "1" : "0")
+                        + " contrast=" + (entry->ddcContrast.supported ? "1" : "0")
                         + " vol=" + (entry->ddcVolume.supported ? "1" : "0")
                         + " inputs=" + std::to_string(entry->ddcResolvedInputs.size()),
                     MiDisplay::LogCategory::Topology);
@@ -1949,6 +2192,9 @@ void AppState::Refresh(bool fromTimer)
     if (!m_initialized)
     {
         m_initialized = true;
+        RefreshBuiltinBrightnessAsync();
+        RefreshAudioOutputAsync();
+        StartAudioOutputNotificationWatcher();
         for (auto const& entry : m_monitors)
         {
             StartEntry(entry);
@@ -2049,6 +2295,11 @@ void AppState::Refresh(bool fromTimer)
         }
     }
     ReconcileOffHostDisconnect();
+    if (m_hasBuiltinDisplay)
+    {
+        RefreshBuiltinBrightnessAsync();
+    }
+    RefreshAudioOutputAsync();
     if (!fromTimer)
     {
         UpdateRuntimeDiagnosticSummary();
@@ -2306,8 +2557,9 @@ void AppState::HandleSystemWake()
     Refresh(false);
 }
 
-void AppState::SwitchDdcInput(uint8_t inputCode)
+void AppState::SwitchDdcInput(DdcProtocol::DdcInputPortSpec spec)
 {
+    if (!spec.IsValid()) return;
     auto entry = ActiveEntryShared();
     if (!entry || entry->backendKind != SystemDisplay::DisplayBackendKind::Ddc
         || !entry->hasPhysicalDisplay || entry->gdiDeviceName.empty())
@@ -2327,9 +2579,9 @@ void AppState::SwitchDdcInput(uint8_t inputCode)
     uint64_t const switchGen = ++entry->sourceSwitchGeneration;
     auto weakSelf = weak_from_this();
     auto dispatch = m_dispatch;
-    m_ddcManager->SetInputSourceAsync(key, gdi, inputCode,
-        [weakSelf, dispatch, entry, pnpId, serialNum, inputCode, switchGen](bool ok, uint8_t, uint32_t) {
-            dispatch([weakSelf, entry, pnpId, serialNum, inputCode, switchGen, ok]() {
+    m_ddcManager->SetInputSourceSpecAsync(key, gdi, spec,
+        [weakSelf, dispatch, entry, pnpId, serialNum, spec, switchGen](bool ok, uint8_t, uint32_t) {
+            dispatch([weakSelf, entry, pnpId, serialNum, spec, switchGen, ok]() {
                 if (auto self = weakSelf.lock())
                 {
                     if (entry->sourceSwitchGeneration != switchGen) return;
@@ -2337,13 +2589,13 @@ void AppState::SwitchDdcInput(uint8_t inputCode)
                     {
                         self->MaybeNotifySoftKvmAfterSwitchAway(
                             *entry,
-                            static_cast<int>(inputCode),
+                            static_cast<int>(spec.value),
                             /*isDdcSwitch=*/true);
                     }
-                    else
+                    else if (spec.vcpOpcode == DdcProtocol::kVcpInputSource && spec.value <= 0xFFu)
                     {
                         // 本地 DXVA2 写入失败时，若对端协同通道在线则自动通过 DdcRelayRequest 中继切源
-                        self->SendDdcRelayToPeer(pnpId, serialNum, "", inputCode);
+                        self->SendDdcRelayToPeer(pnpId, serialNum, "", static_cast<uint8_t>(spec.value));
                     }
                 }
             });
@@ -2352,7 +2604,7 @@ void AppState::SwitchDdcInput(uint8_t inputCode)
     std::wstring portLabel;
     for (auto const& port : entry->ddcResolvedInputs)
     {
-        if (port.code == inputCode)
+        if (port.code == spec.value && port.vcpOpcode == spec.vcpOpcode)
         {
             portLabel = port.label;
             break;
@@ -2361,12 +2613,85 @@ void AppState::SwitchDdcInput(uint8_t inputCode)
     if (portLabel.empty())
     {
         std::wstring edid = SystemDisplay::SmartMonitorCatalog::ExtractEdidHardwareId(key);
-        portLabel = DdcProtocol::StandardMccsInputLabel(inputCode, edid);
+        portLabel = DdcProtocol::StandardMccsInputLabel(spec, edid);
     }
 
     std::optional<SystemDisplay::DisplayInfo> dispOpt;
     if (auto const* d = FindCachedDisplay(key)) dispOpt = *d;
     PublishInputSwitchHud(entry, EntryName(*entry) + L" → " + portLabel, L"单向切换", dispOpt);
+}
+
+void AppState::SwitchAllDisplaysInput(int encodedParam)
+{
+    uint8_t const opcode = TrayProtocol::DecodeDdcInputCommandOpcode(encodedParam);
+    uint16_t const code = TrayProtocol::DecodeDdcInputCommandCode(encodedParam);
+
+    // 将智能源 ID (29/23/24/30) 与标准 MCCS VCP 0x60 码 (0x0F/0x11/0x12/0x1B) 双向映射
+    std::optional<int> smartSourceId;
+    std::optional<DdcProtocol::DdcInputPortSpec> ddcSpec;
+    if (opcode == DdcProtocol::kVcpInputSource)
+    {
+        switch (code)
+        {
+        case 29: smartSourceId = 29; ddcSpec = DdcProtocol::DdcInputPortSpec::Standard(0x0Fu); break;
+        case 23: smartSourceId = 23; ddcSpec = DdcProtocol::DdcInputPortSpec::Standard(0x11u); break;
+        case 24: smartSourceId = 24; ddcSpec = DdcProtocol::DdcInputPortSpec::Standard(0x12u); break;
+        case 30: smartSourceId = 30; ddcSpec = DdcProtocol::DdcInputPortSpec::Standard(0x1Bu); break;
+        case 0x0Fu: smartSourceId = 29; ddcSpec = DdcProtocol::DdcInputPortSpec::Standard(0x0Fu); break;
+        case 0x11u: smartSourceId = 23; ddcSpec = DdcProtocol::DdcInputPortSpec::Standard(0x11u); break;
+        case 0x12u: smartSourceId = 24; ddcSpec = DdcProtocol::DdcInputPortSpec::Standard(0x12u); break;
+        case 0x1Bu: smartSourceId = 30; ddcSpec = DdcProtocol::DdcInputPortSpec::Standard(0x1Bu); break;
+        default:
+            if (DdcProtocol::IsValidInputPortValue(code))
+            {
+                ddcSpec = DdcProtocol::DdcInputPortSpec::Standard(code);
+            }
+            break;
+        }
+    }
+    else if (DdcProtocol::IsValidInputPortValue(code))
+    {
+        ddcSpec = DdcProtocol::DdcInputPortSpec::Proprietary(opcode, code);
+    }
+
+    int switchedCount = 0;
+    std::shared_ptr<MonitorEntry> firstEntry;
+    for (auto const& entry : m_monitors)
+    {
+        if (entry->backendKind == SystemDisplay::DisplayBackendKind::Smart)
+        {
+            if (smartSourceId.has_value()
+                && entry->selection.primary
+                && BleProtocol::IsSourceSupportedByMask(*smartSourceId, entry->supportedInputsMask))
+            {
+                SwitchSourceForEntry(entry, *smartSourceId);
+                if (!firstEntry) firstEntry = entry;
+                ++switchedCount;
+            }
+        }
+        else if (entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc
+            && entry->hasPhysicalDisplay && entry->ddcInputSupported && !entry->gdiDeviceName.empty()
+            && ddcSpec.has_value() && ddcSpec->IsValid())
+        {
+            ClearScreenOffForExternalWake(*entry);
+            EnsureDdcManager();
+            m_ddcManager->SetInputSourceSpecAsync(entry->physicalDisplayKey, entry->gdiDeviceName, *ddcSpec, {});
+            if (!firstEntry) firstEntry = entry;
+            ++switchedCount;
+        }
+    }
+
+    if (switchedCount > 0 && firstEntry)
+    {
+        std::wstring label = smartSourceId.has_value()
+            ? SourceName(*smartSourceId)
+            : (ddcSpec.has_value() ? DdcProtocol::StandardMccsInputLabel(*ddcSpec) : L"输入源");
+        PublishInputSwitchHud(
+            firstEntry,
+            L"全屏同步切源 → " + label + L" · " + std::to_wstring(switchedCount) + L" 块屏",
+            label,
+            std::nullopt);
+    }
 }
 
 void AppState::ReprobeDdc(int monitorIndex)
@@ -2395,6 +2720,8 @@ void AppState::ReprobeDdc(int monitorIndex)
 
 void AppState::ReloadExternalDisplayPrefs()
 {
+    m_forceAlphaOverlayKeys = Config::LoadForceAlphaOverlaySet();
+    m_manualDiagonalInchesByKey = Config::LoadManualDiagonalInchesMap();
     bool changed = false;
     for (auto const& entry : m_monitors)
     {
@@ -2403,29 +2730,27 @@ void AppState::ReloadExternalDisplayPrefs()
         auto updatedPref = Config::LoadExternalDisplayPref(entry->physicalDisplayKey, edid);
         entry->extPref = std::move(updatedPref);
 
-        auto prevBackend = entry->backendKind;
-        if (auto const* disp = FindCachedDisplay(entry->physicalDisplayKey))
-        {
-            entry->backendKind = SystemDisplay::ClassifyDisplayBackend(
-                *disp, entry->ddcHardwareSupported, entry->extPref.forceSoftwareGamma);
-        }
-        else
-        {
-            entry->backendKind = (!entry->extPref.forceSoftwareGamma && entry->ddcHardwareSupported)
-                ? SystemDisplay::DisplayBackendKind::Ddc
-                : SystemDisplay::DisplayBackendKind::SoftwareGamma;
-        }
+        auto prevTier = entry->controlTier;
+        RecomputeEntryControlTier(*entry);
 
-        if (prevBackend == SystemDisplay::DisplayBackendKind::SoftwareGamma
-            && entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc
+        if (prevTier != SystemDisplay::DisplayControlTier::Tier2Ddc
+            && entry->controlTier == SystemDisplay::DisplayControlTier::Tier2Ddc
             && !entry->isScreenOff && !entry->gdiDeviceName.empty())
         {
             SystemDisplay::GammaBlanker::Instance().Restore(entry->gdiDeviceName);
+            AlphaDimmingOverlay::OverlayManager::Instance().Restore(entry->gdiDeviceName);
             entry->backlight = entry->ddcBrightness.cachedPercent;
             entry->lastKnownBacklight = entry->ddcBrightness.cachedPercent;
         }
-        else if (prevBackend == SystemDisplay::DisplayBackendKind::Ddc
-            && entry->backendKind == SystemDisplay::DisplayBackendKind::SoftwareGamma
+        else if (entry->controlTier == SystemDisplay::DisplayControlTier::Tier4AlphaOverlay
+            && !entry->isScreenOff && !entry->gdiDeviceName.empty())
+        {
+            int curAlphaB = AlphaDimmingOverlay::OverlayManager::Instance().CurrentBrightness(entry->gdiDeviceName);
+            entry->backlight = curAlphaB;
+            entry->lastKnownBacklight = curAlphaB;
+        }
+        else if (prevTier == SystemDisplay::DisplayControlTier::Tier2Ddc
+            && entry->controlTier == SystemDisplay::DisplayControlTier::Tier3SoftwareGamma
             && !entry->isScreenOff && !entry->gdiDeviceName.empty())
         {
             int curGamma = SystemDisplay::GammaBlanker::Instance().CurrentBrightness(entry->gdiDeviceName);
@@ -2436,6 +2761,8 @@ void AppState::ReloadExternalDisplayPrefs()
         RefreshDdcResolvedInputs(*entry);
         changed = true;
     }
+    UpdateLocalSeamWarpTopology();
+    SyncLocalSeamWarpMouseHook();
     if (changed)
     {
         SendPeerTopologyIfConnected();
@@ -2796,21 +3123,68 @@ void AppState::ApplyVolumeForEntry(std::shared_ptr<MonitorEntry> const& entry, i
         entry->ddcVolume.cachedPercent = predicted;
         entry->extPref.cachedVolume = predicted;
 
-        EnsureDdcManager();
-        auto weakSelf = weak_from_this();
-        auto dispatch = m_dispatch;
-        uint64_t generation = entry->connectionGeneration;
-        m_ddcManager->SetVolumeAsync(entry->physicalDisplayKey, entry->gdiDeviceName,
-            predicted, entry->ddcVolume.maxValue,
-            [weakSelf, entry, generation, predicted, dispatch](bool ok, uint8_t, uint32_t) {
-                dispatch([weakSelf, entry, generation, predicted, ok] {
-                    auto self = weakSelf.lock();
-                    if (!self || entry->connectionGeneration != generation) return;
-                    if (ok) entry->ddcVolume.RecordWriteSuccess(predicted);
-                    else entry->ddcVolume.RecordWriteFailure();
-                });
-            });
-        Config::UpsertExternalDisplayPref(entry->extPref);
+        // 350ms 防抖合并：滑块拖动或按键连发期间即时更新内存态与 HUD，单合并工作线程收敛后执行一次 DDC 写入与注册表落盘
+        constexpr auto kDdcVolumeDebounce = std::chrono::milliseconds(350);
+        auto const effectiveDebounce = std::max(debounce, kDdcVolumeDebounce);
+        uint64_t const token = ++entry->ddcVolumeDebounceToken;
+        uint64_t const generation = entry->connectionGeneration;
+        int64_t const deadlineMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch() + effectiveDebounce).count();
+        entry->ddcVolumeDebounceDeadlineMs.store(deadlineMs, std::memory_order_release);
+
+        bool expectedScheduled = false;
+        if (entry->ddcVolumeDebounceActive.compare_exchange_strong(expectedScheduled, true, std::memory_order_acq_rel))
+        {
+            auto weakSelf = weak_from_this();
+            auto dispatch = m_dispatch;
+            try
+            {
+                std::thread([weakSelf, entry, generation, dispatch] {
+                    for (;;)
+                    {
+                        int64_t const targetMs = entry->ddcVolumeDebounceDeadlineMs.load(std::memory_order_acquire);
+                        int64_t const nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+                        if (nowMs >= targetMs) break;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(std::min<int64_t>(targetMs - nowMs, 50)));
+                    }
+                    entry->ddcVolumeDebounceActive.store(false, std::memory_order_release);
+                    dispatch([weakSelf, entry, generation] {
+                        auto self = weakSelf.lock();
+                        if (!self || entry->connectionGeneration != generation
+                            || !entry->hasPhysicalDisplay || entry->gdiDeviceName.empty())
+                        {
+                            return;
+                        }
+                        int const finalVol = std::clamp(entry->extPref.cachedVolume, 0, 100);
+                        self->EnsureDdcManager();
+                        auto weakInner = self->weak_from_this();
+                        auto innerDispatch = self->m_dispatch;
+                        self->m_ddcManager->SetVolumeAsync(entry->physicalDisplayKey, entry->gdiDeviceName,
+                            finalVol, entry->ddcVolume.maxValue,
+                            [weakInner, entry, generation, finalVol, innerDispatch](bool ok, uint8_t, uint32_t) {
+                                innerDispatch([weakInner, entry, generation, finalVol, ok] {
+                                    auto s = weakInner.lock();
+                                    if (!s || entry->connectionGeneration != generation) return;
+                                    if (ok) entry->ddcVolume.RecordWriteSuccess(finalVol);
+                                    else entry->ddcVolume.RecordWriteFailure();
+                                });
+                            });
+                        Config::UpsertExternalDisplayPref(entry->extPref);
+                    });
+                }).detach();
+            }
+            catch (...)
+            {
+                entry->ddcVolumeDebounceActive.store(false, std::memory_order_release);
+                EnsureDdcManager();
+                m_ddcManager->SetVolumeAsync(entry->physicalDisplayKey, entry->gdiDeviceName,
+                    predicted, entry->ddcVolume.maxValue, {});
+                Config::UpsertExternalDisplayPref(entry->extPref);
+            }
+        }
+        (void)token;
+
         Notify();
         return;
     }
@@ -3040,11 +3414,31 @@ void AppState::SetBacklightForEntry(
             }
         }
 
+        if (entry->controlTier == SystemDisplay::DisplayControlTier::Tier4AlphaOverlay)
+        {
+            if (!entry->isScreenOff)
+            {
+                AlphaDimmingOverlay::OverlayManager::Instance().SetBrightness(entry->gdiDeviceName, predicted);
+            }
+            entry->extPref.cachedBrightness = predicted;
+            Notify();
+            return;
+        }
+
         if (entry->backendKind == SystemDisplay::DisplayBackendKind::SoftwareGamma)
         {
             if (!entry->isScreenOff)
             {
-                SystemDisplay::GammaBlanker::Instance().SetBrightness(entry->gdiDeviceName, predicted);
+                bool const hdrNow = SystemDisplay::IsDisplayAdvancedColorEnabled(entry->gdiDeviceName);
+                bool const needAlpha = entry->forceAlphaOverlay || hdrNow;
+                if (needAlpha || !SystemDisplay::GammaBlanker::Instance().SetBrightness(entry->gdiDeviceName, predicted))
+                {
+                    entry->hdrActive = hdrNow;
+                    if (!needAlpha) entry->gammaRampFailed = true;
+                    entry->controlTier = SystemDisplay::DisplayControlTier::Tier4AlphaOverlay;
+                    SystemDisplay::GammaBlanker::Instance().Restore(entry->gdiDeviceName);
+                    AlphaDimmingOverlay::OverlayManager::Instance().SetBrightness(entry->gdiDeviceName, predicted);
+                }
             }
             entry->extPref.cachedBrightness = predicted;
             Notify();
@@ -3071,15 +3465,24 @@ void AppState::SetBacklightForEntry(
                     else
                     {
                         entry->ddcBrightness.RecordWriteFailure();
-                        // 若盲写模式连续失败 3 次，自动无感降级为 SoftwareGamma，保证亮度控制永不失效
+                        // 若盲写模式连续失败 3 次，自动无感降级为 Tier 3 SoftwareGamma（HDR 或 Gamma 失败时自动切至 Tier 4 Alpha 遮罩）
                         if (entry->ddcBrightness.consecutiveWriteFailures >= 3
                             && entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc)
                         {
                             entry->ddcHardwareSupported = false;
-                            entry->backendKind = SystemDisplay::DisplayBackendKind::SoftwareGamma;
+                            self->RecomputeEntryControlTier(*entry);
                             if (!entry->isScreenOff && !entry->gdiDeviceName.empty())
                             {
-                                SystemDisplay::GammaBlanker::Instance().SetBrightness(entry->gdiDeviceName, predicted);
+                                if (entry->controlTier == SystemDisplay::DisplayControlTier::Tier4AlphaOverlay)
+                                {
+                                    AlphaDimmingOverlay::OverlayManager::Instance().SetBrightness(entry->gdiDeviceName, predicted);
+                                }
+                                else if (!SystemDisplay::GammaBlanker::Instance().SetBrightness(entry->gdiDeviceName, predicted))
+                                {
+                                    entry->gammaRampFailed = true;
+                                    entry->controlTier = SystemDisplay::DisplayControlTier::Tier4AlphaOverlay;
+                                    AlphaDimmingOverlay::OverlayManager::Instance().SetBrightness(entry->gdiDeviceName, predicted);
+                                }
                             }
                             self->Notify();
                         }
@@ -3957,7 +4360,24 @@ bool AppState::ApplyDisplayMapping()
         MiDisplay::AppLogger::Shared().Info("Self-healed cross-bound display orientation mapping", MiDisplay::LogCategory::Topology);
     }
 
-    // 2. 对账非智能外接显示器（Tier 2 DDC/CI 与 Tier 3 SoftwareGamma）：
+    // 0. 追踪笔记本内置屏（Tier 0 WMI / LCD 调光）
+    m_hasBuiltinDisplay = false;
+    m_builtinDisplayName.clear();
+    m_builtinDisplayKey.clear();
+    m_builtinGdiDeviceName.clear();
+    for (auto const& display : m_displays)
+    {
+        if (display.isBuiltin)
+        {
+            m_hasBuiltinDisplay = true;
+            m_builtinDisplayName = display.friendlyName.empty() ? L"内置显示器" : display.friendlyName;
+            m_builtinDisplayKey = display.stableKey;
+            m_builtinGdiDeviceName = display.gdiDeviceName;
+            break;
+        }
+    }
+
+    // 2. 对账非智能外接显示器（Tier 2 DDC/CI、Tier 3 SoftwareGamma 与 Tier 4 Alpha 遮罩）：
     //    从系统物理屏幕拓扑自动合成独立控制条目，绝不写入 Smart Monitors 配置表，绝不污染 DisplayIdentityMapper。
     //    在存在未匹配智能显示器或刚完成 CCD 软重连的宽限期内，抑制无 EDID 的 GDI 兜底键（\\.\DISPLAYx）合成。
     bool hasUnmatchedConfiguredSmartMonitor = false;
@@ -3994,6 +4414,7 @@ bool AppState::ApplyDisplayMapping()
             if (!entry->gdiDeviceName.empty())
             {
                 SystemDisplay::GammaBlanker::Instance().Restore(entry->gdiDeviceName);
+                AlphaDimmingOverlay::OverlayManager::Instance().Restore(entry->gdiDeviceName);
             }
             it = m_monitors.erase(it);
             mappingChanged = true;
@@ -4063,14 +4484,20 @@ bool AppState::ApplyDisplayMapping()
         entry->isPortrait = display.IsPortrait();
         entry->screenIndex = static_cast<int>(i) + 1;
         entry->physicalTransportFamily = display.transportFamily;
+        RecomputeEntryControlTier(*entry, &display);
         RefreshDdcResolvedInputs(*entry);
 
         if (entry->isScreenOff && !previousGdi.empty() && previousGdi != entry->gdiDeviceName)
         {
             SystemDisplay::GammaBlanker::Instance().Restore(previousGdi);
+            AlphaDimmingOverlay::OverlayManager::Instance().Restore(previousGdi);
             if (!entry->gdiDeviceName.empty())
             {
-                SystemDisplay::GammaBlanker::Instance().Blank(entry->gdiDeviceName);
+                if (entry->controlTier == SystemDisplay::DisplayControlTier::Tier4AlphaOverlay
+                    || !SystemDisplay::GammaBlanker::Instance().Blank(entry->gdiDeviceName))
+                {
+                    AlphaDimmingOverlay::OverlayManager::Instance().Blank(entry->gdiDeviceName);
+                }
             }
         }
 
@@ -4119,10 +4546,23 @@ void AppState::RefreshPhysicalDisplays()
     if (displaysChanged)
     {
         ClearCalibrationDragTopologyCache();
+        for (auto const& d : m_displays)
+        {
+            if (!d.gdiDeviceName.empty())
+            {
+                AlphaDimmingOverlay::OverlayManager::Instance().UpdateMonitorBounds(d.gdiDeviceName);
+            }
+        }
     }
     bool const mappingChanged = ApplyDisplayMapping();
     if (displaysChanged || mappingChanged || !(m_displayMapping == previousMapping))
     {
+        UpdateLocalSeamWarpTopology();
+        SyncLocalSeamWarpMouseHook();
+        if (m_hasBuiltinDisplay)
+        {
+            RefreshBuiltinBrightnessAsync();
+        }
         MiDisplay::AppLogger::Shared().Info(
             originOnlyChange
                 ? ("Display origins shifted (origin-only fast path, DDC preserved): " + std::to_string(m_displays.size()) + " active display(s)")
@@ -4236,6 +4676,17 @@ void AppState::SwapDisplayBindings()
 
 void AppState::IdentifyMonitor(int index)
 {
+    auto identities = BuildIdentityEntries();
+    if (index == -1 && !m_displays.empty())
+    {
+        // 单次快照原子广播全屏识别指令，由 UI 进程同步遍历全部物理屏一次性弹出独立识别卡，彻底消除 35ms 覆盖竞态
+        HudPayload hud;
+        hud.mode = TrayProtocol::HudMode::DisplayIdentifyAll;
+        m_hud = std::move(hud);
+        PublishHud();
+        return;
+    }
+
     std::optional<SystemDisplay::DisplayInfo> display;
     if (index >= 100)
     {
@@ -4261,7 +4712,6 @@ void AppState::IdentifyMonitor(int index)
     }
     if (!display) return;
 
-    auto identities = BuildIdentityEntries();
     PublishDisplayIdentify(*display,
         SystemDisplay::DisplayIdentityMapper::ResolvedDisplayTitle(*display, identities, m_displayMapping),
         display->Subtitle());
@@ -4373,11 +4823,17 @@ AppState::RoutedTarget AppState::ResolveTargetMonitor(Hotkeys::ControlTargetConf
 bool AppState::CanCaptureVolumeKeysForTarget() const
 {
     auto route = ResolveTargetMonitor(m_hotkeyConfig.volumeTarget, false);
+    bool monitorSupportsVolume = false;
     for (auto const& entry : route.entries)
     {
-        if (CanEntryCaptureVolumeKeys(*entry)) return true;
+        if (CanEntryCaptureVolumeKeys(*entry))
+        {
+            monitorSupportsVolume = true;
+            break;
+        }
     }
-    return false;
+    bool const cursorOnExternal = !route.passThrough && !route.entries.empty();
+    return ShouldCaptureMonitorVolume(m_audioRoutingMode, m_activeAudioOutput, cursorOnExternal, monitorSupportsVolume);
 }
 
 bool AppState::VolumeTargetFollowsCursor() const
@@ -4394,7 +4850,15 @@ bool AppState::SelectedIsPortrait() const
 void AppState::ReloadHotkeyConfig()
 {
     m_hotkeyConfig = Config::LoadHotkeys();
+    for (auto action : Hotkeys::kAllHotkeyActions)
+    {
+        if (Hotkeys::IsInputSwitchAction(action))
+        {
+            m_hotkeyConfig.ClearBinding(action);
+        }
+    }
     m_brightnessAccelerator.Reset();
+    RefreshVolumeHookCache();
 }
 
 void AppState::SetShowPictureControls(bool show)
@@ -4551,82 +5015,10 @@ void AppState::PublishDisplayIdentify(
 
 // MARK: - 全局热键：切源与亮度 / 3 秒长按软熄屏
 
-void AppState::HandleInputHotkey(Hotkeys::HotkeyAction action)
+void AppState::HandleInputHotkey(Hotkeys::HotkeyAction /*action*/)
 {
-    auto sourceId = Hotkeys::HotkeyActionSourceId(action);
-    if (!sourceId) return;
-
-    auto route = ResolveTargetMonitor(m_hotkeyConfig.inputSwitchTarget, true);
-    // #25 「跟随鼠标所在屏幕」且鼠标停在笔记本内屏 / 普通非智能屏（无命中智能显示器）：按设置页文案回退到当前选中显示器
-    if (route.entries.empty() &&
-        m_hotkeyConfig.inputSwitchTarget.mode == Hotkeys::ControlTargetMode::CursorScreen)
-    {
-        if (auto selected = ActiveEntryShared())
-        {
-            route.entries.push_back(selected);
-        }
-    }
-    std::vector<std::shared_ptr<MonitorEntry>> targets;
-    for (auto const& entry : route.entries)
-    {
-        if (entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc)
-        {
-            if (entry->hasPhysicalDisplay && entry->ddcInputSupported)
-            {
-                targets.push_back(entry);
-            }
-            continue;
-        }
-        if (!entry->selection.primary) continue;
-        // 目标显示器不具备该输入端口（如无 USB-C 的机型收到 USB-C 热键）时跳过，避免切到幽灵端口黑屏
-        if (!BleProtocol::IsSourceSupportedByMask(*sourceId, entry->supportedInputsMask)) continue;
-        targets.push_back(entry);
-    }
-    if (targets.empty()) return;
-
-    auto mapSmartSourceToMccs = [](int srcId) -> std::optional<uint8_t> {
-        switch (srcId)
-        {
-        case 29: return uint8_t(0x0F); // DP 1
-        case 23: return uint8_t(0x11); // HDMI 1
-        case 24: return uint8_t(0x12); // HDMI 2
-        case 30: return uint8_t(0x1B); // USB-C
-        default: return std::nullopt;
-        }
-    };
-
-    for (auto const& entry : targets)
-    {
-        if (entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc)
-        {
-            if (auto code = mapSmartSourceToMccs(*sourceId))
-            {
-                EnsureDdcManager();
-                m_ddcManager->SetInputSourceAsync(entry->physicalDisplayKey, entry->gdiDeviceName, *code, {});
-            }
-        }
-        else
-        {
-            SwitchSourceForEntry(entry, *sourceId);
-        }
-    }
-
-    std::wstring sourceName = SourceName(*sourceId);
-    MiDisplay::AppLogger::Shared().Info(
-        "Hotkey input switch to source " + std::to_string(*sourceId) + " on " +
-            std::to_string(targets.size()) + " monitor(s)",
-        MiDisplay::LogCategory::Hotkey);
-
-    if (targets.size() == 1)
-    {
-        PublishInputSwitchHud(targets.front(), EntryName(*targets.front()) + L" → " + sourceName, sourceName, route.display);
-    }
-    else
-    {
-        PublishInputSwitchHud(targets.front(),
-            L"已切换至 " + sourceName + L" · " + std::to_wstring(targets.size()) + L" 台显示器",
-            sourceName, std::nullopt);
-    }
+    // 全局切源快捷键已取消，保留空实现以维持内部接口兼容
+    return;
 }
 
 void AppState::HandleBrightnessKeyDown(int direction, bool isRepeat)
@@ -4734,7 +5126,13 @@ void AppState::ApplyScreenOffAction(
         if (!liveGdi.empty())
         {
             entry->gdiDeviceName = liveGdi;
-            SystemDisplay::GammaBlanker::Instance().Blank(liveGdi);
+            bool const preferAlpha = (entry->controlTier == SystemDisplay::DisplayControlTier::Tier4AlphaOverlay)
+                || entry->forceAlphaOverlay
+                || SystemDisplay::IsDisplayAdvancedColorEnabled(liveGdi);
+            if (preferAlpha || !SystemDisplay::GammaBlanker::Instance().Blank(liveGdi))
+            {
+                AlphaDimmingOverlay::OverlayManager::Instance().Blank(liveGdi);
+            }
         }
         MiDisplay::AppLogger::Shared().Info("Soft screen-off entered", MiDisplay::LogCategory::DisplayPower);
         PublishHoldHud(entry, 0, 0.0, display);
@@ -5859,6 +6257,7 @@ void AppState::RestoreGamma(MonitorEntry const& entry)
     if (!entry.gdiDeviceName.empty())
     {
         SystemDisplay::GammaBlanker::Instance().Restore(entry.gdiDeviceName);
+        AlphaDimmingOverlay::OverlayManager::Instance().Restore(entry.gdiDeviceName);
     }
 }
 
@@ -5913,7 +6312,8 @@ uint64_t AppState::MonotonicNowMs() const noexcept
 
 void AppState::ReloadOffHostAutoDisconnectSetting()
 {
-    bool const enabled = Config::OffHostAutoDisconnectEnabled();
+    // 异机分屏自动软断开拓扑始终默认静默开启，不因历史注册表值关闭
+    bool const enabled = true;
     m_offHostAutoDisconnectEnabled = enabled;
 
     if (!enabled)
@@ -6081,6 +6481,12 @@ void AppState::ReconcileOffHostDisconnect()
     for (auto const& entry : m_monitors)
     {
         if (entry->isSyntheticExternal) continue;
+        // 尊重用户手动单屏软断开：避免自动异机对账覆盖手动关闭状态
+        if ((!entry->physicalDisplayKey.empty() && m_manualSoftDisconnectedKeys.contains(entry->physicalDisplayKey))
+            || (!entry->pinnedDisplayKey.empty() && m_manualSoftDisconnectedKeys.contains(entry->pinnedDisplayKey)))
+        {
+            continue;
+        }
         OffHostDisconnect::MonitorEvaluationInput in;
         in.monitorId = entry->profile.id;
         in.isOnline = entry->selection.IsOnline();
@@ -6539,9 +6945,15 @@ void AppState::PrepareForShutdown()
         m_calibrationOverlay->Stop();
     }
 
-    // 1. 无条件还原所有 Gamma 消隐与本会话临时软断开的显示拓扑，绝不把黑屏或断开残留留给用户
+    StopLocalSeamWarpMouseHook();
+    StopAudioOutputNotificationWatcher();
+
+    // 1. 无条件还原所有 Gamma 消隐、Tier 4 Alpha 遮罩与本会话临时软断开的显示拓扑，绝不把黑屏或断开残留留给用户
     SystemDisplay::GammaBlanker::Instance().RestoreAll();
+    AlphaDimmingOverlay::OverlayManager::Instance().RestoreAll();
     SystemDisplay::CcdSoftDisconnectManager::Instance().RestoreAll();
+    m_manualSoftDisconnectedKeys.clear();
+    m_manualSoftDisconnectedNames.clear();
     for (auto const& entry : m_monitors)
     {
         if (entry->isAutoSoftDisconnected)
@@ -6900,9 +7312,9 @@ PeerProtocol::PeerHostTopology AppState::BuildLocalPeerTopology() const
         double const monitorDpiScale = QueryDpiScaleForDisplayRect(disp.bounds);
         d.scaleFactor = std::max(ratioScale, monitorDpiScale);
         d.rotationDegrees = SystemDisplay::NormalizeRotation(disp.rotationDegrees);
-        if (disp.orientedWidthMm > 0.0 || disp.widthMm > 0.0)
+        auto [owMm, ohMm] = EffectiveDisplaySizeMm(disp);
+        if (owMm > 0.0 && ohMm > 0.0)
         {
-            auto [owMm, ohMm] = disp.EffectiveOrientedSizeMm();
             d.orientedWidthMm = owMm;
             d.orientedHeightMm = ohMm;
         }
@@ -7253,6 +7665,11 @@ void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
         MiDisplay::AppLogger::Shared().Info(
             "PeerLink connected to " + snap.peerHostName + " (" + snap.activePeerIp + ")",
             MiDisplay::LogCategory::Topology);
+        UpsertTrustedPeerHistory(
+            snap.peerHostId.empty() && m_peerConfig.trustedPeer ? m_peerConfig.trustedPeer->peerHostId : snap.peerHostId,
+            snap.peerHostName.empty() && m_peerConfig.trustedPeer ? m_peerConfig.trustedPeer->peerHostName : snap.peerHostName,
+            snap.peerOs.empty() && m_peerConfig.trustedPeer ? m_peerConfig.trustedPeer->peerOs : snap.peerOs,
+            LanScanner::FormatCompactDisplayAddress(snap.activePeerIp));
         SendPeerTopologyIfConnected();
         // 重连前先以当前真实本机拓扑清洗磁盘/内存里的陈旧布局，绝不把已软断开/拔出的幽灵屏推回对端
         SanitizeUnifiedLayoutAgainstLocalTopology();
@@ -7313,6 +7730,8 @@ void AppState::HandlePeerPairingSucceeded(PeerProtocol::TrustedPeerRecord const&
 {
     m_peerConfig.trustedPeer = peer;
     Config::SavePeerLinkConfig(m_peerConfig);
+    UpsertTrustedPeerHistory(peer.peerHostId, peer.peerHostName, peer.peerOs,
+        LanScanner::FormatCompactDisplayAddress(m_peerState.activePeerIp));
     m_peerRelayStatus.clear();
     if (m_softKvm)
     {
@@ -7591,10 +8010,10 @@ void AppState::ReconcilePeerDdcMatches()
     {
         auto const& ld = localTopo.displays[m.localIndex];
         auto const& pd = m_peerTopology->displays[m.peerIndex];
-        if (pd.anchoredVcp60 > 0 && pd.anchoredVcp60 < 255)
+        if (pd.anchoredVcp60 > 0 && DdcProtocol::IsValidInputPortValue(static_cast<uint16_t>(pd.anchoredVcp60)))
         {
             std::wstring keyW = Util::Utf8ToWide(ld.displayKey);
-            m_peerLearnedInputByDisplayKey[keyW] = static_cast<uint8_t>(pd.anchoredVcp60);
+            m_peerLearnedInputByDisplayKey[keyW] = static_cast<uint16_t>(pd.anchoredVcp60);
         }
     }
 }
@@ -8074,7 +8493,29 @@ void AppState::StartSoftKvm()
 {
     m_softKvmConfig = Config::LoadSoftKvmConfig();
     m_processElevated = SoftKvm::IsCurrentProcessElevated();
-    m_elevatedTaskInstalled = SoftKvm::IsElevatedStartupTaskInstalled();
+    {
+        auto weakSelf = weak_from_this();
+        auto dispatch = m_dispatch;
+        try
+        {
+            std::thread([weakSelf, dispatch] {
+                bool const installed = SoftKvm::IsElevatedStartupTaskInstalled();
+                dispatch([weakSelf, installed] {
+                    if (auto self = weakSelf.lock())
+                    {
+                        if (self->m_elevatedTaskInstalled != installed)
+                        {
+                            self->m_elevatedTaskInstalled = installed;
+                            self->Notify();
+                        }
+                    }
+                });
+            }).detach();
+        }
+        catch (...)
+        {
+        }
+    }
 
     if (!m_softKvm)
     {
@@ -8312,6 +8753,7 @@ void AppState::SyncSoftKvmContext()
         localTopo,
         m_peerTopology,
         m_peerConfig.unifiedLayout);
+    UpdateLocalSeamWarpTopology();
 }
 
 void AppState::MaybeNotifySoftKvmAfterSwitchAway(MonitorEntry const& entry, int sourceId, bool isDdcSwitch)
@@ -8523,10 +8965,36 @@ void AppState::HandleSoftKvmRoleSynced(SoftKvm::KvmRole role, std::string const&
 
 void AppState::SetElevatedStartupTaskEnabled(bool enabled)
 {
-    SoftKvm::SetElevatedStartupTaskEnabled(enabled);
-    m_processElevated = SoftKvm::IsCurrentProcessElevated();
-    m_elevatedTaskInstalled = SoftKvm::IsElevatedStartupTaskInstalled();
-    Notify();
+    // M2: 移出 UI / 托盘主线程，在后台线程异步执行 UAC / schtasks 并经回调回传状态，彻底消除界面卡顿
+    bool expected = false;
+    if (!m_elevatedTaskBusy.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
+    {
+        return;
+    }
+
+    auto weakSelf = weak_from_this();
+    auto dispatch = m_dispatch;
+    try
+    {
+        std::thread([weakSelf, dispatch, enabled] {
+            (void)SoftKvm::SetElevatedStartupTaskEnabled(enabled);
+            bool const elevated = SoftKvm::IsCurrentProcessElevated();
+            bool const installed = SoftKvm::IsElevatedStartupTaskInstalled();
+            dispatch([weakSelf, elevated, installed] {
+                if (auto self = weakSelf.lock())
+                {
+                    self->m_processElevated = elevated;
+                    self->m_elevatedTaskInstalled = installed;
+                    self->m_elevatedTaskBusy.store(false, std::memory_order_release);
+                    self->Notify();
+                }
+            });
+        }).detach();
+    }
+    catch (...)
+    {
+        m_elevatedTaskBusy.store(false, std::memory_order_release);
+    }
 }
 
 // =============================================================================
@@ -9418,6 +9886,1043 @@ void AppState::HandleCalibrationSeamDragEnd(std::string const& seamId, double fi
                 encoded.size(),
                 0);
         }
+    }
+    Notify();
+}
+
+// =============================================================================
+// P1: Tier 0 内屏 WMI / Tier 4 Alpha 遮罩 / 对比度 0x12 / 智能音频路由 /
+//     单屏软断开 / 本地接缝重映射 / 多信任设备槽 / 脱敏兼容诊断报告
+// =============================================================================
+
+namespace
+{
+    DiagnosticReport::AudioOutputCategory MapAudioCategoryForReport(AudioOutputCategory cat) noexcept
+    {
+        switch (cat)
+        {
+        case AudioOutputCategory::Hdmi:
+        case AudioOutputCategory::DisplayPort:
+        case AudioOutputCategory::Thunderbolt:
+            return DiagnosticReport::AudioOutputCategory::HdmiDp;
+        case AudioOutputCategory::Bluetooth:
+            return DiagnosticReport::AudioOutputCategory::Bluetooth;
+        case AudioOutputCategory::BuiltIn:
+            return DiagnosticReport::AudioOutputCategory::BuiltIn;
+        case AudioOutputCategory::Usb:
+            return DiagnosticReport::AudioOutputCategory::Usb;
+        case AudioOutputCategory::Headphones:
+            return DiagnosticReport::AudioOutputCategory::LineOut;
+        case AudioOutputCategory::Virtual:
+            return DiagnosticReport::AudioOutputCategory::Virtual;
+        case AudioOutputCategory::Unknown:
+        default:
+            return DiagnosticReport::AudioOutputCategory::Unknown;
+        }
+    }
+
+    DiagnosticReport::ControlTier MapControlTierForReport(SystemDisplay::DisplayControlTier tier) noexcept
+    {
+        switch (tier)
+        {
+        case SystemDisplay::DisplayControlTier::Tier0BuiltinWmi: return DiagnosticReport::ControlTier::Tier0;
+        case SystemDisplay::DisplayControlTier::Tier1Smart: return DiagnosticReport::ControlTier::Tier1;
+        case SystemDisplay::DisplayControlTier::Tier2Ddc: return DiagnosticReport::ControlTier::Tier2;
+        case SystemDisplay::DisplayControlTier::Tier3SoftwareGamma: return DiagnosticReport::ControlTier::Tier3;
+        case SystemDisplay::DisplayControlTier::Tier4AlphaOverlay: return DiagnosticReport::ControlTier::Tier4;
+        default: return DiagnosticReport::ControlTier::Tier4;
+        }
+    }
+
+    std::string QueryWindowsOsVersionUtf8()
+    {
+        using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        if (ntdll)
+        {
+            auto fn = reinterpret_cast<RtlGetVersionFn>(GetProcAddress(ntdll, "RtlGetVersion"));
+            if (fn)
+            {
+                OSVERSIONINFOW vi{};
+                vi.dwOSVersionInfoSize = sizeof(vi);
+                if (fn(&vi) == 0)
+                {
+                    return std::to_string(vi.dwMajorVersion) + "."
+                        + std::to_string(vi.dwMinorVersion) + "."
+                        + std::to_string(vi.dwBuildNumber);
+                }
+            }
+        }
+        return "10.0";
+    }
+
+    std::string QueryCurrentUserNameUtf8()
+    {
+        wchar_t buf[256]{};
+        DWORD len = static_cast<DWORD>(std::size(buf));
+        if (GetUserNameW(buf, &len) != FALSE && len > 1)
+        {
+            return Util::WideToUtf8(std::wstring(buf, len - 1));
+        }
+        return {};
+    }
+
+    // 轻量 COM 默认音频输出设备变更通知接收器（零阻塞触发异步刷新）
+    class AudioEndpointChangeClient final : public IMMNotificationClient
+    {
+    public:
+        explicit AudioEndpointChangeClient(std::function<void()> onDefaultChanged)
+            : m_onDefaultChanged(std::move(onDefaultChanged))
+        {
+        }
+
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override
+        {
+            if (!ppvObject) return E_POINTER;
+            if (riid == __uuidof(IUnknown) || riid == __uuidof(IMMNotificationClient))
+            {
+                *ppvObject = static_cast<IMMNotificationClient*>(this);
+                AddRef();
+                return S_OK;
+            }
+            *ppvObject = nullptr;
+            return E_NOINTERFACE;
+        }
+
+        ULONG STDMETHODCALLTYPE AddRef() override
+        {
+            return static_cast<ULONG>(m_refCount.fetch_add(1, std::memory_order_relaxed) + 1);
+        }
+
+        ULONG STDMETHODCALLTYPE Release() override
+        {
+            ULONG next = static_cast<ULONG>(m_refCount.fetch_sub(1, std::memory_order_acq_rel) - 1);
+            if (next == 0)
+            {
+                delete this;
+            }
+            return next;
+        }
+
+        HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override { return S_OK; }
+        HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return S_OK; }
+        HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override { return S_OK; }
+        HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
+
+        HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) override
+        {
+            if (flow == eRender && (role == eConsole || role == eMultimedia) && m_onDefaultChanged)
+            {
+                try { m_onDefaultChanged(); }
+                catch (...) {}
+            }
+            return S_OK;
+        }
+
+    private:
+        std::atomic<long> m_refCount{ 1 };
+        std::function<void()> m_onDefaultChanged;
+    };
+
+    thread_local AppState* g_seamWarpHookOwner = nullptr;
+    std::atomic<bool> g_seamWarpSelfInjecting{ false };
+}
+
+void AppState::BeginContrastDrag()
+{
+    m_draggingContrast = true;
+}
+
+void AppState::SetContrast(int target)
+{
+    m_draggingContrast = false;
+    auto entry = ActiveEntryShared();
+    if (!entry || entry->controlTier != SystemDisplay::DisplayControlTier::Tier2Ddc
+        || !entry->hasPhysicalDisplay || entry->gdiDeviceName.empty()
+        || !entry->ddcContrast.supported)
+    {
+        return;
+    }
+
+    int const clamped = std::clamp(target, 0, 100);
+    entry->ddcContrast.cachedPercent = clamped;
+    entry->ddcContrast.hasValue = true;
+
+    EnsureDdcManager();
+    auto weakSelf = weak_from_this();
+    auto dispatch = m_dispatch;
+    uint64_t const generation = entry->connectionGeneration;
+    m_ddcManager->SetContrastAsync(entry->physicalDisplayKey, entry->gdiDeviceName,
+        clamped, entry->ddcContrast.maxValue,
+        [weakSelf, entry, generation, clamped, dispatch](bool ok, uint8_t, uint32_t) {
+            dispatch([weakSelf, entry, generation, clamped, ok] {
+                auto self = weakSelf.lock();
+                if (!self || entry->connectionGeneration != generation) return;
+                if (ok) entry->ddcContrast.RecordWriteSuccess(clamped);
+                else entry->ddcContrast.RecordWriteFailure();
+            });
+        });
+    Notify();
+}
+
+void AppState::RefreshBuiltinBrightnessAsync()
+{
+    if (weak_from_this().expired())
+    {
+        return;
+    }
+    if (!m_hasBuiltinDisplay)
+    {
+        if (m_builtinBrightnessSupported)
+        {
+            m_builtinBrightnessSupported = false;
+            Notify();
+        }
+        return;
+    }
+    bool expected = false;
+    if (!m_builtinQueryInFlight.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
+    {
+        return;
+    }
+    auto weakSelf = weak_from_this();
+    auto dispatch = m_dispatch;
+    try
+    {
+        std::thread([weakSelf, dispatch] {
+            auto reading = WmiBuiltinBrightness::Controller::Instance().QueryBrightness();
+            dispatch([weakSelf, reading] {
+                if (auto self = weakSelf.lock())
+                {
+                    self->m_builtinQueryInFlight.store(false, std::memory_order_release);
+                    bool const supported = reading.has_value();
+                    int const pct = reading.has_value() ? std::clamp(reading->percent, 0, 100) : self->m_builtinBrightness;
+                    if (self->m_builtinBrightnessSupported != supported || self->m_builtinBrightness != pct)
+                    {
+                        self->m_builtinBrightnessSupported = supported;
+                        self->m_builtinBrightness = pct;
+                        self->Notify();
+                    }
+                }
+            });
+        }).detach();
+    }
+    catch (...)
+    {
+        m_builtinQueryInFlight.store(false, std::memory_order_release);
+    }
+}
+
+void AppState::SetBuiltinBrightness(int target)
+{
+    if (!m_hasBuiltinDisplay) return;
+    int const clamped = std::clamp(target, 0, 100);
+    m_builtinBrightness = clamped;
+    uint64_t const token = ++m_builtinWriteToken;
+    Notify();
+
+    auto weakSelf = weak_from_this();
+    auto dispatch = m_dispatch;
+    std::wstring const builtinGdi = m_builtinGdiDeviceName;
+    try
+    {
+        std::thread([weakSelf, dispatch, clamped, token, builtinGdi] {
+            WmiBuiltinBrightness::BuiltinBrightnessBackend used = WmiBuiltinBrightness::BuiltinBrightnessBackend::Unavailable;
+            bool const ok = WmiBuiltinBrightness::Controller::Instance().SetBrightnessPercent(clamped, &used);
+            dispatch([weakSelf, clamped, token, ok, used, builtinGdi] {
+                if (auto self = weakSelf.lock())
+                {
+                    if (self->m_builtinWriteToken != token) return;
+                    if (ok)
+                    {
+                        self->m_builtinBrightnessSupported = true;
+                        if (!builtinGdi.empty())
+                        {
+                            AlphaDimmingOverlay::OverlayManager::Instance().Restore(builtinGdi);
+                        }
+                    }
+                    else if (used == WmiBuiltinBrightness::BuiltinBrightnessBackend::Unavailable && !builtinGdi.empty())
+                    {
+                        // WMI 与 \\.\LCD 均不可用时优雅回退至 Tier 4 Alpha 遮罩调光
+                        self->m_builtinBrightnessSupported = false;
+                        AlphaDimmingOverlay::OverlayManager::Instance().SetBrightness(builtinGdi, clamped);
+                        self->Notify();
+                    }
+                }
+            });
+        }).detach();
+    }
+    catch (...)
+    {
+    }
+}
+
+void AppState::SetForceAlphaOverlay(bool enabled)
+{
+    auto entry = ActiveEntryShared();
+    if (!entry || entry->physicalDisplayKey.empty()) return;
+
+    Config::SetForceAlphaOverlay(entry->physicalDisplayKey, enabled);
+    if (enabled) m_forceAlphaOverlayKeys.insert(entry->physicalDisplayKey);
+    else m_forceAlphaOverlayKeys.erase(entry->physicalDisplayKey);
+
+    RecomputeEntryControlTier(*entry);
+    if (!entry->gdiDeviceName.empty() && !entry->isScreenOff)
+    {
+        int const curBrightness = std::clamp(static_cast<int>(std::lround(entry->backlight)), 0, 100);
+        if (entry->controlTier == SystemDisplay::DisplayControlTier::Tier4AlphaOverlay)
+        {
+            SystemDisplay::GammaBlanker::Instance().Restore(entry->gdiDeviceName);
+            AlphaDimmingOverlay::OverlayManager::Instance().SetBrightness(entry->gdiDeviceName, curBrightness);
+        }
+        else
+        {
+            AlphaDimmingOverlay::OverlayManager::Instance().Restore(entry->gdiDeviceName);
+        }
+    }
+    Notify();
+}
+
+void AppState::ToggleDisplaySoftDisconnect(int index)
+{
+    std::wstring targetKey;
+    std::wstring targetName;
+    if (index >= 100)
+    {
+        size_t const dIdx = static_cast<size_t>(index - 100);
+        if (dIdx < m_displays.size())
+        {
+            targetKey = m_displays[dIdx].stableKey;
+            targetName = m_displays[dIdx].friendlyName;
+        }
+    }
+    else
+    {
+        std::shared_ptr<MonitorEntry> entry;
+        if (index >= 0 && index < static_cast<int>(m_monitors.size()))
+        {
+            entry = m_monitors[static_cast<size_t>(index)];
+        }
+        else
+        {
+            entry = ActiveEntryShared();
+        }
+        if (entry)
+        {
+            targetKey = !entry->physicalDisplayKey.empty() ? entry->physicalDisplayKey : entry->pinnedDisplayKey;
+            targetName = EntryName(*entry);
+        }
+    }
+
+    if (targetKey.empty())
+    {
+        // 若用户点了已手动软断开的槽位但当前无物理 key，尝试恢复最后一条手动软断开屏
+        if (!m_manualSoftDisconnectedKeys.empty())
+        {
+            targetKey = *m_manualSoftDisconnectedKeys.begin();
+        }
+        else
+        {
+            return;
+        }
+    }
+
+    auto& ccd = SystemDisplay::CcdSoftDisconnectManager::Instance();
+    SystemDisplay::CcdOperationDiagnostics diag{};
+    if (ccd.IsSoftDisconnected(targetKey) || m_manualSoftDisconnectedKeys.contains(targetKey))
+    {
+        bool const ok = ccd.EnsureTargetActive(targetKey, &diag);
+        m_lastSoftReconnectAtMs = MonotonicNowMs();
+        if (ok || !ccd.IsSoftDisconnected(targetKey))
+        {
+            m_manualSoftDisconnectedKeys.erase(targetKey);
+            m_manualSoftDisconnectedNames.erase(targetKey);
+        }
+        MiDisplay::AppLogger::Shared().Info(
+            "Manual SoftReconnect " + ShortDisplayKeyUid(targetKey)
+                + " ok=" + (ok ? "1" : "0") + " branch=" + diag.branch,
+            MiDisplay::LogCategory::Topology);
+    }
+    else
+    {
+        if (m_displays.size() < 2)
+        {
+            MiDisplay::AppLogger::Shared().Warn(
+                "Manual SoftDisconnect blocked: at least 1 active display must remain",
+                MiDisplay::LogCategory::Topology);
+            return;
+        }
+        bool const ok = ccd.SoftDisconnect(targetKey, &diag);
+        if (ok)
+        {
+            m_manualSoftDisconnectedKeys.insert(targetKey);
+            m_manualSoftDisconnectedNames[targetKey] = targetName;
+        }
+        MiDisplay::AppLogger::Shared().Info(
+            "Manual SoftDisconnect " + ShortDisplayKeyUid(targetKey)
+                + " ok=" + (ok ? "1" : "0") + " branch=" + diag.branch,
+            MiDisplay::LogCategory::Topology);
+    }
+
+    RefreshPhysicalDisplays();
+    Notify();
+}
+
+void AppState::ReloadManualDisplaySizes()
+{
+    m_manualDiagonalInchesByKey = Config::LoadManualDiagonalInchesMap();
+    m_forceAlphaOverlayKeys = Config::LoadForceAlphaOverlaySet();
+
+    for (auto const& entry : m_monitors)
+    {
+        if (entry->isSyntheticExternal)
+        {
+            RecomputeEntryControlTier(*entry);
+        }
+    }
+
+    // 将更新后的手动物理尺寸同步到 UnifiedWorkspaceLayout 中对应的本机屏幕
+    bool layoutUpdated = false;
+    for (auto& ud : m_peerConfig.unifiedLayout.displays)
+    {
+        if (ud.hostId != m_peerConfig.localHostId) continue;
+        std::wstring keyW = Util::Utf8ToWide(ud.displayKey);
+        if (auto const* disp = FindCachedDisplay(keyW))
+        {
+            auto [owMm, ohMm] = EffectiveDisplaySizeMm(*disp);
+            if (std::fabs(ud.widthMm - owMm) > 0.5 || std::fabs(ud.heightMm - ohMm) > 0.5)
+            {
+                ud.widthMm = owMm;
+                ud.heightMm = ohMm;
+                layoutUpdated = true;
+            }
+        }
+    }
+    if (layoutUpdated)
+    {
+        m_peerConfig.unifiedLayout.updatedAtMs = CanonicalNowMs();
+        Config::SavePeerUnifiedLayout(m_peerConfig.unifiedLayout);
+        SendPeerLayoutIfConnected(false);
+    }
+
+    UpdateLocalSeamWarpTopology();
+    SyncLocalSeamWarpMouseHook();
+    SendPeerTopologyIfConnected();
+    Notify();
+}
+
+void AppState::RefreshVolumeHookCache()
+{
+    Hotkeys::ControlTargetMode const mode = m_hotkeyConfig.volumeTarget.mode;
+    AudioVolumeRoutingMode const routing = m_audioRoutingMode;
+    AudioOutputCategory const audioCat = m_activeAudioOutput.category;
+
+    bool nonCursorSupports = false;
+    if (mode != Hotkeys::ControlTargetMode::CursorScreen)
+    {
+        auto route = ResolveTargetMonitor(m_hotkeyConfig.volumeTarget, false);
+        for (auto const& entry : route.entries)
+        {
+            if (CanEntryCaptureVolumeKeys(*entry))
+            {
+                nonCursorSupports = true;
+                break;
+            }
+        }
+    }
+
+    std::vector<VolumeHookDisplaySlot> slots;
+    slots.reserve(m_displays.size());
+    for (auto const& disp : m_displays)
+    {
+        VolumeHookDisplaySlot slot{};
+        slot.bounds = ToRect(disp.bounds);
+        slot.isBuiltin = disp.isBuiltin;
+        slot.supportsVolumeCapture = false;
+        if (!disp.isBuiltin)
+        {
+            if (disp.IsConfigurableSmartMonitor())
+            {
+                auto it = m_displayMapping.monitorIdByDisplayKey.find(disp.stableKey);
+                if (it != m_displayMapping.monitorIdByDisplayKey.end())
+                {
+                    for (auto const& entry : m_monitors)
+                    {
+                        if (!entry->isSyntheticExternal && entry->profile.id == it->second)
+                        {
+                            slot.supportsVolumeCapture = CanEntryCaptureVolumeKeys(*entry);
+                            break;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                for (auto const& entry : m_monitors)
+                {
+                    if (entry->isSyntheticExternal && entry->physicalDisplayKey == disp.stableKey)
+                    {
+                        slot.supportsVolumeCapture = CanEntryCaptureVolumeKeys(*entry);
+                        break;
+                    }
+                }
+            }
+        }
+        slots.push_back(slot);
+    }
+
+    std::lock_guard<std::mutex> lock(m_volumeHookCacheMutex);
+    m_hookTargetMode = mode;
+    m_hookRoutingMode = routing;
+    m_hookAudioCategory = audioCat;
+    m_hookNonCursorSupportsVolume = nonCursorSupports;
+    m_hookDisplaySlots = std::move(slots);
+}
+
+AppState::VolumeHookEvalResult AppState::EvaluateVolumeCaptureAtPoint(POINT cursorPt) const noexcept
+{
+    VolumeHookEvalResult res{};
+    std::lock_guard<std::mutex> lock(m_volumeHookCacheMutex);
+    res.routingMode = m_hookRoutingMode;
+    res.activeAudioCategory = m_hookAudioCategory;
+
+    if (m_hookTargetMode != Hotkeys::ControlTargetMode::CursorScreen)
+    {
+        res.cursorOnExternalMonitor = true;
+        res.monitorSupportsVolume = m_hookNonCursorSupportsVolume;
+        return res;
+    }
+
+    for (auto const& slot : m_hookDisplaySlots)
+    {
+        if (cursorPt.x >= slot.bounds.left && cursorPt.x < slot.bounds.right
+            && cursorPt.y >= slot.bounds.top && cursorPt.y < slot.bounds.bottom)
+        {
+            res.cursorOnExternalMonitor = !slot.isBuiltin;
+            res.monitorSupportsVolume = !slot.isBuiltin && slot.supportsVolumeCapture;
+            return res;
+        }
+    }
+
+    // 拓扑为空或光标未命中任何已知矩形时保守放行给系统
+    res.cursorOnExternalMonitor = false;
+    res.monitorSupportsVolume = false;
+    return res;
+}
+
+void AppState::RefreshAudioOutputAsync()
+{
+    if (weak_from_this().expired())
+    {
+        return;
+    }
+    bool expected = false;
+    if (!m_audioQueryInFlight.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
+    {
+        return;
+    }
+    auto weakSelf = weak_from_this();
+    auto dispatch = m_dispatch;
+    try
+    {
+        std::thread([weakSelf, dispatch] {
+            AudioOutputEndpointInfo info = AudioOutputMonitor::QueryDefaultOutput();
+            dispatch([weakSelf, info = std::move(info)]() mutable {
+                if (auto self = weakSelf.lock())
+                {
+                    self->m_audioQueryInFlight.store(false, std::memory_order_release);
+                    bool const changed = (self->m_activeAudioOutput.category != info.category
+                        || self->m_activeAudioOutput.friendlyName != info.friendlyName);
+                    self->m_activeAudioOutput = std::move(info);
+                    self->RefreshVolumeHookCache();
+                    if (changed)
+                    {
+                        self->Notify();
+                    }
+                }
+            });
+        }).detach();
+    }
+    catch (...)
+    {
+        m_audioQueryInFlight.store(false, std::memory_order_release);
+    }
+}
+
+void AppState::SetAudioRoutingMode(AudioVolumeRoutingMode mode)
+{
+    m_audioRoutingMode = mode;
+    Config::SetAudioVolumeRoutingMode(mode);
+    RefreshVolumeHookCache();
+    Notify();
+}
+
+void AppState::StartAudioOutputNotificationWatcher()
+{
+    if (m_audioWatcherThread.joinable()) return;
+    auto weakSelf = weak_from_this();
+    if (weakSelf.expired()) return;
+    auto dispatch = m_dispatch;
+    m_audioWatcherStopRequested.store(false, std::memory_order_release);
+    std::promise<void> ready;
+    auto readyFuture = ready.get_future();
+    try
+    {
+        m_audioWatcherThread = std::thread([this, weakSelf, dispatch, ready = std::move(ready)]() mutable {
+            MSG msg{};
+            PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+            m_audioWatcherThreadId.store(GetCurrentThreadId(), std::memory_order_release);
+            ready.set_value();
+
+            HRESULT const hrInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            bool const shouldUninit = (hrInit == S_OK || hrInit == S_FALSE);
+            IMMDeviceEnumerator* enumerator = nullptr;
+            AudioEndpointChangeClient* client = nullptr;
+            bool registered = false;
+
+            if (!m_audioWatcherStopRequested.load(std::memory_order_acquire)
+                && (SUCCEEDED(hrInit) || hrInit == RPC_E_CHANGED_MODE))
+            {
+                HRESULT hr = CoCreateInstance(
+                    __uuidof(MMDeviceEnumerator),
+                    nullptr,
+                    CLSCTX_ALL,
+                    __uuidof(IMMDeviceEnumerator),
+                    reinterpret_cast<void**>(&enumerator));
+                if (SUCCEEDED(hr) && enumerator)
+                {
+                    client = new AudioEndpointChangeClient([weakSelf, dispatch]() {
+                        dispatch([weakSelf]() {
+                            if (auto self = weakSelf.lock())
+                            {
+                                self->RefreshAudioOutputAsync();
+                            }
+                        });
+                    });
+                    if (SUCCEEDED(enumerator->RegisterEndpointNotificationCallback(client)))
+                    {
+                        registered = true;
+                    }
+                }
+            }
+
+            if (!m_audioWatcherStopRequested.load(std::memory_order_acquire))
+            {
+                while (GetMessageW(&msg, nullptr, 0, 0) > 0)
+                {
+                    if (m_audioWatcherStopRequested.load(std::memory_order_acquire)) break;
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+
+            if (enumerator)
+            {
+                if (registered && client)
+                {
+                    enumerator->UnregisterEndpointNotificationCallback(client);
+                }
+                enumerator->Release();
+            }
+            if (client)
+            {
+                client->Release();
+            }
+            if (shouldUninit)
+            {
+                CoUninitialize();
+            }
+            m_audioWatcherThreadId.store(0, std::memory_order_release);
+        });
+        readyFuture.wait();
+    }
+    catch (...)
+    {
+    }
+}
+
+void AppState::StopAudioOutputNotificationWatcher()
+{
+    m_audioWatcherStopRequested.store(true, std::memory_order_release);
+    DWORD const tid = m_audioWatcherThreadId.load(std::memory_order_acquire);
+    if (tid != 0)
+    {
+        PostThreadMessageW(tid, WM_QUIT, 0, 0);
+    }
+    if (m_audioWatcherThread.joinable())
+    {
+        m_audioWatcherThread.join();
+    }
+}
+
+void AppState::UpdateLocalSeamWarpTopology()
+{
+    auto const localTopo = BuildLocalPeerTopology();
+    PeerProtocol::UnifiedWorkspaceLayout effectiveLayout = m_peerConfig.unifiedLayout;
+    if (effectiveLayout.IsEmpty() && !m_displays.empty())
+    {
+        effectiveLayout = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+            std::nullopt, localTopo, m_peerTopology, 0, true, &m_peerConfig.rememberedDisplayOrigins);
+    }
+
+    bool recommended = false;
+    {
+        std::lock_guard<std::mutex> lock(m_localSeamWarpMutex);
+        m_localSeamWarp.SetEnabled(m_localSeamWarpEnabled);
+        m_localSeamWarp.UpdateLayout(effectiveLayout, localTopo);
+        recommended = LocalSeamWarp::ShouldRecommendLocalSeamWarp(m_localSeamWarp.Displays(), localTopo.hostId);
+        if (!recommended)
+        {
+            recommended = LocalSeamWarp::ShouldRecommendLocalSeamWarp(localTopo.displays);
+        }
+    }
+    m_localSeamWarpRecommended = recommended;
+}
+
+void AppState::SetLocalSeamWarpEnabled(bool enabled)
+{
+    m_localSeamWarpEnabled = enabled;
+    Config::SetLocalSeamWarpEnabled(enabled);
+    {
+        std::lock_guard<std::mutex> lock(m_localSeamWarpMutex);
+        m_localSeamWarp.SetEnabled(enabled);
+        if (!enabled) m_localSeamWarp.ResetTracking();
+    }
+    UpdateLocalSeamWarpTopology();
+    SyncLocalSeamWarpMouseHook();
+    Notify();
+}
+
+void AppState::SyncLocalSeamWarpMouseHook()
+{
+    bool hasSeams = false;
+    {
+        std::lock_guard<std::mutex> lock(m_localSeamWarpMutex);
+        hasSeams = !m_localSeamWarp.IntraHostSeams().empty();
+    }
+    bool const shouldRun = m_localSeamWarpEnabled && hasSeams && !m_shutdownPrepared;
+    if (!shouldRun)
+    {
+        StopLocalSeamWarpMouseHook();
+        return;
+    }
+    if (m_seamWarpMouseThread.joinable()) return;
+
+    m_seamWarpStopRequested.store(false, std::memory_order_release);
+    std::promise<void> ready;
+    auto readyFuture = ready.get_future();
+    try
+    {
+        m_seamWarpHookRunning.store(true, std::memory_order_release);
+        m_seamWarpMouseThread = std::thread([this, ready = std::move(ready)]() mutable {
+            MSG msg{};
+            PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+            m_seamWarpMouseThreadId.store(GetCurrentThreadId(), std::memory_order_release);
+            g_seamWarpHookOwner = this;
+            ready.set_value();
+
+            auto hookProc = [](int code, WPARAM wParam, LPARAM lParam) -> LRESULT {
+                if (code == HC_ACTION && wParam == WM_MOUSEMOVE && g_seamWarpHookOwner != nullptr
+                    && !g_seamWarpSelfInjecting.load(std::memory_order_acquire))
+                {
+                    auto const* ms = reinterpret_cast<MSLLHOOKSTRUCT const*>(lParam);
+                    if (ms && (ms->flags & LLMHF_INJECTED) == 0
+                        && ms->dwExtraInfo != static_cast<ULONG_PTR>(SoftKvm::kSelfInjectedExtraInfo))
+                    {
+                        AppState* self = g_seamWarpHookOwner;
+                        if (!self->m_calibrationActiveAtomic.load(std::memory_order_acquire))
+                        {
+                            SoftKvm::KvmState const kvmState = self->m_softKvm
+                                ? self->m_softKvm->CurrentState()
+                                : SoftKvm::KvmState::Locked;
+                            std::optional<LocalSeamWarp::LocalSeamWarpResult> warped;
+                            {
+                                std::lock_guard<std::mutex> lock(self->m_localSeamWarpMutex);
+                                warped = self->m_localSeamWarp.ProcessCursorMove(
+                                    LocalSeamWarp::Point2D{ static_cast<double>(ms->pt.x), static_cast<double>(ms->pt.y) },
+                                    static_cast<int64_t>(GetTickCount64()),
+                                    kvmState);
+                            }
+                            if (warped.has_value())
+                            {
+                                double const dx = warped->warpedPoint.x - static_cast<double>(ms->pt.x);
+                                double const dy = warped->warpedPoint.y - static_cast<double>(ms->pt.y);
+                                if (std::hypot(dx, dy) >= 1.5)
+                                {
+                                    g_seamWarpSelfInjecting.store(true, std::memory_order_release);
+                                    ::SetCursorPos(
+                                        static_cast<int>(std::lround(warped->warpedPoint.x)),
+                                        static_cast<int>(std::lround(warped->warpedPoint.y)));
+                                    g_seamWarpSelfInjecting.store(false, std::memory_order_release);
+                                }
+                            }
+                        }
+                    }
+                }
+                return CallNextHookEx(nullptr, code, wParam, lParam);
+            };
+
+            if (!m_seamWarpStopRequested.load(std::memory_order_acquire))
+            {
+                HHOOK hook = SetWindowsHookExW(WH_MOUSE_LL, hookProc, GetModuleHandleW(nullptr), 0);
+                if (hook)
+                {
+                    while (!m_seamWarpStopRequested.load(std::memory_order_acquire)
+                        && GetMessageW(&msg, nullptr, 0, 0) > 0)
+                    {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    UnhookWindowsHookEx(hook);
+                }
+            }
+            g_seamWarpHookOwner = nullptr;
+            m_seamWarpHookRunning.store(false, std::memory_order_release);
+            m_seamWarpMouseThreadId.store(0, std::memory_order_release);
+        });
+        readyFuture.wait();
+    }
+    catch (...)
+    {
+        m_seamWarpHookRunning.store(false, std::memory_order_release);
+    }
+}
+
+void AppState::StopLocalSeamWarpMouseHook()
+{
+    m_seamWarpStopRequested.store(true, std::memory_order_release);
+    DWORD const tid = m_seamWarpMouseThreadId.load(std::memory_order_acquire);
+    if (tid != 0)
+    {
+        PostThreadMessageW(tid, WM_QUIT, 0, 0);
+    }
+    if (m_seamWarpMouseThread.joinable())
+    {
+        m_seamWarpMouseThread.join();
+    }
+}
+
+void AppState::UpsertTrustedPeerHistory(
+    std::string const& hostId,
+    std::string const& hostName,
+    std::string const& os,
+    std::string const& lastIp)
+{
+    if (hostId.empty()) return;
+    Config::TrustedPeerSlot slot{};
+    slot.hostId = hostId;
+    slot.hostName = hostName.empty() ? hostId : hostName;
+    slot.os = PeerProtocol::NormalizeOsTag(os);
+    slot.lastIp = lastIp;
+    Config::UpsertTrustedPeerSlot(slot);
+    m_trustedPeerSlots = Config::LoadTrustedPeerSlots();
+}
+
+void AppState::SwitchToTrustedPeerSlot(int slotIndex)
+{
+    if (slotIndex < 0 || slotIndex >= static_cast<int>(m_trustedPeerSlots.size())) return;
+    auto const slot = m_trustedPeerSlots[static_cast<size_t>(slotIndex)];
+    if (slot.hostId.empty()) return;
+
+    PeerProtocol::TrustedPeerRecord rec{};
+    rec.peerHostId = slot.hostId;
+    rec.peerHostName = slot.hostName.empty() ? slot.hostId : slot.hostName;
+    rec.peerOs = PeerProtocol::NormalizeOsTag(slot.os);
+    rec.pairedAtMs = CanonicalNowMs();
+
+    m_peerConfig.trustedPeer = rec;
+    Config::SavePeerLinkConfig(m_peerConfig);
+    if (m_peerLink)
+    {
+        m_peerLink->UpdateConfig(m_peerConfig);
+        if (!m_peerLink->ConnectToHost(slot.hostId) && !slot.lastIp.empty())
+        {
+            m_peerLink->ConnectToIp(slot.lastIp);
+        }
+    }
+    MiDisplay::AppLogger::Shared().Info(
+        "Switched trusted peer slot to " + rec.peerHostName + " (" + rec.peerHostId + ")",
+        MiDisplay::LogCategory::Topology);
+    Notify();
+}
+
+void AppState::RemoveTrustedPeerSlot(int slotIndex)
+{
+    if (slotIndex < 0 || slotIndex >= static_cast<int>(m_trustedPeerSlots.size())) return;
+    std::string const hostId = m_trustedPeerSlots[static_cast<size_t>(slotIndex)].hostId;
+    if (m_peerConfig.trustedPeer.has_value() && m_peerConfig.trustedPeer->peerHostId == hostId)
+    {
+        UnpairPeer();
+    }
+    Config::RemoveTrustedPeerSlot(hostId);
+    m_trustedPeerSlots = Config::LoadTrustedPeerSlots();
+    Notify();
+}
+
+std::string AppState::BuildDiagnosticReportMarkdown() const
+{
+    DiagnosticReport::ReportInput input{};
+    input.appVersion = MIDISPLAY_VERSION_STR;
+    input.osPlatform = "Windows";
+    input.osVersion = QueryWindowsOsVersionUtf8();
+    input.defaultAudioOutputCategory = MapAudioCategoryForReport(m_activeAudioOutput.category);
+    input.audioRoutingPolicy = (m_audioRoutingMode == AudioVolumeRoutingMode::AlwaysControlCursorMonitor)
+        ? "AlwaysControlCursorMonitor"
+        : "FollowActiveOutputDevice";
+    input.localSeamWarpEnabled = m_localSeamWarpEnabled;
+    input.localSeamWarpRecommended = m_localSeamWarpRecommended;
+
+    DiagnosticReport::SanitizationContext ctx{};
+    ctx.hostName = Config::LocalComputerNameUtf8();
+    ctx.userName = QueryCurrentUserNameUtf8();
+    if (!m_activeAudioOutput.friendlyName.empty())
+    {
+        ctx.rawAudioDeviceNames.push_back(m_activeAudioOutput.friendlyName);
+    }
+
+    for (auto const& disp : m_displays)
+    {
+        if (disp.edidSerialNumber != 0)
+        {
+            char serHex[16]{};
+            std::snprintf(serHex, sizeof(serHex), "%08X", disp.edidSerialNumber);
+            ctx.knownSerialNumbers.push_back(serHex);
+        }
+
+        DiagnosticReport::DisplayReportEntry d{};
+        d.edidVendorCode = DiagnosticReport::NormalizeEdidVendorCode(Util::WideToUtf8(disp.EdidHardwareId()));
+        d.modelName = Util::WideToUtf8(disp.friendlyName.empty() ? disp.gdiDeviceName : disp.friendlyName);
+        d.resolutionWidth = disp.pixelWidth > 0 ? disp.pixelWidth : disp.bounds.Width();
+        d.resolutionHeight = disp.pixelHeight > 0 ? disp.pixelHeight : disp.bounds.Height();
+        auto [owMm, ohMm] = EffectiveDisplaySizeMm(disp);
+        d.physicalWidthMm = owMm;
+        d.physicalHeightMm = ohMm;
+
+        bool const hdrActive = !disp.gdiDeviceName.empty()
+            && SystemDisplay::IsDisplayAdvancedColorEnabled(disp.gdiDeviceName);
+        d.hdrState = hdrActive ? DiagnosticReport::HdrState::HdrActive : DiagnosticReport::HdrState::Sdr;
+
+        if (disp.isBuiltin)
+        {
+            SystemDisplay::DisplayControlCapabilities caps{};
+            caps.wmiBrightnessAvailable = m_builtinBrightnessSupported;
+            caps.advancedColorEnabled = hdrActive;
+            caps.forceAlphaOverlay = m_forceAlphaOverlayKeys.contains(disp.stableKey);
+            d.controlTier = MapControlTierForReport(SystemDisplay::ClassifyDisplayControlTier(disp, caps));
+            d.capabilitiesNote = m_builtinBrightnessSupported ? "WMI/LCD Built-in" : "Fallback Dimming";
+        }
+        else if (disp.IsConfigurableSmartMonitor())
+        {
+            d.controlTier = DiagnosticReport::ControlTier::Tier1;
+            d.capabilitiesNote = "Smart BLE/ADB";
+        }
+        else
+        {
+            d.controlTier = DiagnosticReport::ControlTier::Tier3;
+            for (auto const& mon : m_monitors)
+            {
+                if (mon->isSyntheticExternal && mon->physicalDisplayKey == disp.stableKey)
+                {
+                    d.controlTier = MapControlTierForReport(mon->controlTier);
+                    if (mon->ddcBrightness.supported) d.supportedVcpCodes.push_back(DdcProtocol::kVcpBrightness);
+                    if (mon->ddcContrast.supported) d.supportedVcpCodes.push_back(DdcProtocol::kVcpContrast);
+                    if (mon->ddcInputSupported) d.supportedVcpCodes.push_back(DdcProtocol::kVcpInputSource);
+                    if (mon->ddcVolume.supported) d.supportedVcpCodes.push_back(DdcProtocol::kVcpSpeakerVolume);
+                    if (mon->ddcMute.supportsVcpMute) d.supportedVcpCodes.push_back(DdcProtocol::kVcpAudioMute);
+                    if (mon->ddcBrightness.writeOnlyBlindFallback) d.capabilitiesNote = "BlindWrite";
+                    else if (mon->forceAlphaOverlay) d.capabilitiesNote = "ForceAlpha";
+                    break;
+                }
+            }
+        }
+        input.displays.push_back(std::move(d));
+    }
+
+    return DiagnosticReport::BuildSanitizedReport(input, ctx).markdown;
+}
+
+void AppState::CopyDiagnosticReportToClipboard()
+{
+    std::string const md = BuildDiagnosticReportMarkdown();
+    std::wstring const wide = Util::Utf8ToWide(md);
+    bool copied = false;
+    if (OpenClipboard(nullptr) != FALSE)
+    {
+        EmptyClipboard();
+        size_t const bytes = (wide.size() + 1) * sizeof(wchar_t);
+        HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if (hMem)
+        {
+            void* dst = GlobalLock(hMem);
+            if (dst)
+            {
+                std::memcpy(dst, wide.c_str(), bytes);
+                GlobalUnlock(hMem);
+                if (SetClipboardData(CF_UNICODETEXT, hMem) != nullptr)
+                {
+                    copied = true;
+                }
+                else
+                {
+                    GlobalFree(hMem);
+                }
+            }
+            else
+            {
+                GlobalFree(hMem);
+            }
+        }
+        CloseClipboard();
+    }
+    m_diagnosticFeedback = copied
+        ? L"已复制脱敏诊断报告至剪贴板"
+        : L"写入剪贴板失败，请重试";
+    Notify();
+}
+
+void AppState::ExportDiagnosticReportToFile()
+{
+    std::string const md = BuildDiagnosticReportMarkdown();
+    std::wstring dir;
+    wchar_t profileBuf[MAX_PATH]{};
+    DWORD const n = GetEnvironmentVariableW(L"USERPROFILE", profileBuf, MAX_PATH);
+    if (n > 0 && n < MAX_PATH)
+    {
+        dir = std::wstring(profileBuf, n) + L"\\Downloads";
+    }
+    else
+    {
+        wchar_t tmpBuf[MAX_PATH]{};
+        DWORD const tn = GetTempPathW(MAX_PATH, tmpBuf);
+        if (tn > 0 && tn < MAX_PATH) dir = std::wstring(tmpBuf, tn);
+    }
+    if (!dir.empty() && dir.back() == L'\\') dir.pop_back();
+    std::wstring const outPath = dir + L"\\MiDisplay-Compatibility-Report.md";
+
+    bool written = false;
+    try
+    {
+        std::ofstream ofs(std::filesystem::path(outPath), std::ios::binary | std::ios::trunc);
+        if (ofs.is_open())
+        {
+            ofs.write(md.data(), static_cast<std::streamsize>(md.size()));
+            ofs.flush();
+            written = ofs.good();
+        }
+    }
+    catch (...)
+    {
+        written = false;
+    }
+
+    if (written)
+    {
+        m_diagnosticFeedback = L"已导出脱敏报告至下载目录";
+        ClipboardAndFileSync::OpenFolderAndSelectPath(outPath, dir);
+    }
+    else
+    {
+        m_diagnosticFeedback = L"导出诊断报告失败";
     }
     Notify();
 }

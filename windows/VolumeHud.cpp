@@ -5,6 +5,8 @@
 #include <cmath>
 #include <cstring>
 #include <cwchar>
+#include <memory>
+#include <unordered_map>
 
 #pragma comment(lib, "d2d1.lib")
 #pragma comment(lib, "dwrite.lib")
@@ -195,6 +197,220 @@ namespace
         }
         return layout;
     }
+
+    constexpr wchar_t kIdentifyCardClassName[] = L"MiDisplayIdentifyCardHud";
+
+    // 每块物理屏幕独立的屏幕识别卡窗口实例（支持多屏同时弹出独立识别卡，互不覆盖，独立超时淡出）
+    struct IdentifyCardInstance
+    {
+        HWND hwnd{ nullptr };
+        HDC memDc{ nullptr };
+        HBITMAP dib{ nullptr };
+        HGDIOBJ oldBmp{ nullptr };
+        void* dibBits{ nullptr };
+        int bmpWidth{ 0 };
+        int bmpHeight{ 0 };
+        POINT windowPos{ 0, 0 };
+        std::uint8_t currentAlpha{ 0 };
+        bool fadingOut{ false };
+
+        ~IdentifyCardInstance()
+        {
+            Destroy();
+        }
+
+        static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+        {
+            if (msg == WM_NCCREATE)
+            {
+                auto const* cs = reinterpret_cast<CREATESTRUCTW const*>(lp);
+                auto* self = static_cast<IdentifyCardInstance*>(cs->lpCreateParams);
+                if (self) self->hwnd = h;
+                SetWindowLongPtrW(h, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+                return DefWindowProcW(h, msg, wp, lp);
+            }
+            auto* self = reinterpret_cast<IdentifyCardInstance*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+            if (!self) return DefWindowProcW(h, msg, wp, lp);
+
+            if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+            if (msg == WM_NCHITTEST) return HTTRANSPARENT;
+            if (msg == WM_ERASEBKGND) return 1;
+            if (msg == WM_TIMER)
+            {
+                if (wp == kTimerHold)
+                {
+                    KillTimer(h, kTimerHold);
+                    self->fadingOut = true;
+                    SetTimer(h, kTimerFade, kFadeIntervalMs, nullptr);
+                    return 0;
+                }
+                if (wp == kTimerFade)
+                {
+                    int nextAlpha = static_cast<int>(self->currentAlpha) - kFadeStepAlpha;
+                    if (nextAlpha <= 0)
+                    {
+                        self->Hide();
+                    }
+                    else
+                    {
+                        self->UpdateAlpha(static_cast<std::uint8_t>(nextAlpha));
+                    }
+                    return 0;
+                }
+            }
+            return DefWindowProcW(h, msg, wp, lp);
+        }
+
+        bool EnsureWindow(bool previewMode)
+        {
+            if (hwnd != nullptr && IsWindow(hwnd) != FALSE) return true;
+            HINSTANCE inst = GetModuleHandleW(nullptr);
+            WNDCLASSEXW existing{};
+            existing.cbSize = sizeof(existing);
+            if (GetClassInfoExW(inst, kIdentifyCardClassName, &existing) == FALSE)
+            {
+                WNDCLASSEXW wc{};
+                wc.cbSize = sizeof(wc);
+                wc.lpfnWndProc = &IdentifyCardInstance::WndProc;
+                wc.hInstance = inst;
+                wc.lpszClassName = kIdentifyCardClassName;
+                if (RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+                {
+                    return false;
+                }
+            }
+            DWORD exStyle = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+            exStyle |= previewMode ? WS_EX_APPWINDOW : WS_EX_TOOLWINDOW;
+            hwnd = CreateWindowExW(
+                exStyle,
+                kIdentifyCardClassName,
+                L"MiDisplay Screen Identify",
+                WS_POPUP,
+                0, 0, 1, 1,
+                nullptr,
+                nullptr,
+                inst,
+                this);
+            return hwnd != nullptr;
+        }
+
+        bool EnsureBitmap(int w, int h)
+        {
+            if (w <= 0 || h <= 0) return false;
+            if (memDc != nullptr && dib != nullptr && bmpWidth == w && bmpHeight == h) return true;
+            ReleaseBitmap();
+            HDC screenDc = GetDC(nullptr);
+            memDc = CreateCompatibleDC(screenDc);
+            if (!memDc)
+            {
+                if (screenDc) ReleaseDC(nullptr, screenDc);
+                return false;
+            }
+            BITMAPINFO bmi{};
+            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bmi.bmiHeader.biWidth = w;
+            bmi.bmiHeader.biHeight = -h;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            dib = CreateDIBSection(screenDc, &bmi, DIB_RGB_COLORS, &dibBits, nullptr, 0);
+            if (screenDc) ReleaseDC(nullptr, screenDc);
+            if (!dib || !dibBits)
+            {
+                ReleaseBitmap();
+                return false;
+            }
+            oldBmp = SelectObject(memDc, dib);
+            bmpWidth = w;
+            bmpHeight = h;
+            return true;
+        }
+
+        void ReleaseBitmap()
+        {
+            if (memDc)
+            {
+                if (oldBmp)
+                {
+                    SelectObject(memDc, oldBmp);
+                    oldBmp = nullptr;
+                }
+                DeleteDC(memDc);
+                memDc = nullptr;
+            }
+            if (dib)
+            {
+                DeleteObject(dib);
+                dib = nullptr;
+            }
+            dibBits = nullptr;
+            bmpWidth = 0;
+            bmpHeight = 0;
+        }
+
+        void StopTimers()
+        {
+            if (hwnd)
+            {
+                KillTimer(hwnd, kTimerHold);
+                KillTimer(hwnd, kTimerFade);
+            }
+            fadingOut = false;
+        }
+
+        bool UpdateAlpha(std::uint8_t alpha)
+        {
+            if (!hwnd || !memDc || bmpWidth <= 0 || bmpHeight <= 0) return false;
+            HDC screenDc = GetDC(nullptr);
+            POINT srcOrigin{ 0, 0 };
+            SIZE wndSize{ bmpWidth, bmpHeight };
+            BLENDFUNCTION blend{};
+            blend.BlendOp = AC_SRC_OVER;
+            blend.SourceConstantAlpha = alpha;
+            blend.AlphaFormat = AC_SRC_ALPHA;
+            BOOL ok = UpdateLayeredWindow(
+                hwnd, screenDc, &windowPos, &wndSize, memDc, &srcOrigin, 0, &blend, ULW_ALPHA);
+            if (screenDc) ReleaseDC(nullptr, screenDc);
+            if (ok != FALSE) currentAlpha = alpha;
+            return ok != FALSE;
+        }
+
+        void Hide()
+        {
+            StopTimers();
+            currentAlpha = 0;
+            if (hwnd && IsWindow(hwnd) != FALSE)
+            {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+
+        void Destroy()
+        {
+            StopTimers();
+            if (hwnd)
+            {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                if (IsWindow(hwnd) != FALSE) DestroyWindow(hwnd);
+                hwnd = nullptr;
+            }
+            ReleaseBitmap();
+        }
+    };
+
+    std::unordered_map<VolumeHud const*, std::unordered_map<std::wstring, std::unique_ptr<IdentifyCardInstance>>>&
+    IdentifyCardPools()
+    {
+        static std::unordered_map<VolumeHud const*, std::unordered_map<std::wstring, std::unique_ptr<IdentifyCardInstance>>> s_pools;
+        return s_pools;
+    }
+
+    std::wstring BuildIdentifyPoolKey(int screenIndex, RECT const& bounds)
+    {
+        return std::to_wstring(bounds.left) + L"," + std::to_wstring(bounds.top)
+            + L"," + std::to_wstring(bounds.right) + L"," + std::to_wstring(bounds.bottom)
+            + L"#" + std::to_wstring(screenIndex);
+    }
 } // namespace
 
 VolumeHud::VolumeHud()
@@ -216,6 +432,7 @@ VolumeHud::VolumeHud()
 
 VolumeHud::~VolumeHud()
 {
+    IdentifyCardPools().erase(this);
     StopTimers();
     if (m_hwnd != nullptr)
     {
@@ -1503,6 +1720,11 @@ void VolumeHud::ShowDisplayIdentify(
     bool isPortrait,
     RECT const* targetMonitorRect)
 {
+    if (!EnsureGraphicsResources())
+    {
+        return;
+    }
+
     m_mode = Mode::DisplayIdentify;
     m_muted = false;
     m_identifyScreenIndex = screenIndex;
@@ -1517,7 +1739,135 @@ void VolumeHud::ShowDisplayIdentify(
         ? std::wstring(badgeText)
         : std::wstring{};
 
-    RenderAndPresent(kIdentifyWidthDip, kIdentifyHeightDip, true, targetMonitorRect, true, kDisplayIdentifyAutoHideMs);
+    bool const dark = !Ui::SystemUsesLightTheme();
+    m_palette = Ui::Palette(dark, Ui::SystemHighContrast());
+
+    bool const hasValidTarget = IsValidRect(targetMonitorRect);
+    HMONITOR monitor = nullptr;
+    if (hasValidTarget)
+    {
+        monitor = MonitorFromRect(targetMonitorRect, MONITOR_DEFAULTTONEAREST);
+    }
+    else
+    {
+        POINT cursor{};
+        if (GetCursorPos(&cursor) != FALSE)
+        {
+            monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        }
+        if (monitor == nullptr)
+        {
+            monitor = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
+        }
+    }
+
+    RECT bounds{ 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (hasValidTarget)
+    {
+        bounds = *targetMonitorRect;
+    }
+    else if (monitor != nullptr && GetMonitorInfoW(monitor, &info) != FALSE)
+    {
+        bounds = info.rcMonitor;
+    }
+
+    std::wstring const poolKey = BuildIdentifyPoolKey(screenIndex, bounds);
+    auto& pool = IdentifyCardPools()[this];
+    if (pool.size() > 16)
+    {
+        for (auto it = pool.begin(); it != pool.end(); )
+        {
+            if (it->first != poolKey && it->second && it->second->currentAlpha == 0 && !it->second->fadingOut)
+            {
+                it = pool.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+    }
+    auto& slotPtr = pool[poolKey];
+    if (!slotPtr)
+    {
+        slotPtr = std::make_unique<IdentifyCardInstance>();
+    }
+    IdentifyCardInstance& card = *slotPtr;
+    if (!card.EnsureWindow(m_preview))
+    {
+        return;
+    }
+
+    UINT const dpi = QueryMonitorDpi(monitor, card.hwnd);
+    double const scale = static_cast<double>(dpi > 0 ? dpi : 96U) / 96.0;
+    float const totalWidthDip = static_cast<float>(kIdentifyWidthDip) + kShadowInsetDip * 2.0f;
+    float const totalHeightDip = static_cast<float>(kIdentifyHeightDip) + kShadowInsetDip * 2.0f;
+    int const pixelW = std::max(1, static_cast<int>(std::lround(static_cast<double>(totalWidthDip) * scale)));
+    int const pixelH = std::max(1, static_cast<int>(std::lround(static_cast<double>(totalHeightDip) * scale)));
+
+    if (!card.EnsureBitmap(pixelW, pixelH))
+    {
+        return;
+    }
+
+    int const boundsW = bounds.right - bounds.left;
+    int const boundsH = bounds.bottom - bounds.top;
+    card.windowPos = POINT{
+        bounds.left + (boundsW - pixelW) / 2,
+        bounds.top + (boundsH - pixelH) / 2
+    };
+
+    std::memset(card.dibBits, 0, static_cast<size_t>(pixelW) * static_cast<size_t>(pixelH) * 4u);
+    RECT bindRect{ 0, 0, pixelW, pixelH };
+    if (FAILED(m_dcTarget->BindDC(card.memDc, &bindRect)))
+    {
+        return;
+    }
+
+    float const fDpi = static_cast<float>(dpi > 0 ? dpi : 96U);
+    m_dcTarget->SetDpi(fDpi, fDpi);
+    m_dcTarget->BeginDraw();
+    m_dcTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    DrawScene(
+        m_dcTarget.Get(),
+        totalWidthDip,
+        totalHeightDip,
+        static_cast<float>(kIdentifyWidthDip),
+        static_cast<float>(kIdentifyHeightDip));
+
+    if (m_dcTarget->EndDraw() == D2DERR_RECREATE_TARGET)
+    {
+        m_dcTarget.Reset();
+        if (EnsureGraphicsResources() && SUCCEEDED(m_dcTarget->BindDC(card.memDc, &bindRect)))
+        {
+            m_dcTarget->SetDpi(fDpi, fDpi);
+            m_dcTarget->BeginDraw();
+            m_dcTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+            DrawScene(
+                m_dcTarget.Get(),
+                totalWidthDip,
+                totalHeightDip,
+                static_cast<float>(kIdentifyWidthDip),
+                static_cast<float>(kIdentifyHeightDip));
+            m_dcTarget->EndDraw();
+        }
+    }
+
+    card.StopTimers();
+    card.UpdateAlpha(255);
+    SetWindowPos(
+        card.hwnd,
+        HWND_TOPMOST,
+        0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+
+    if (!m_preview)
+    {
+        int const holdMs = m_timedPreview ? std::max(kDisplayIdentifyAutoHideMs, 2400) : kDisplayIdentifyAutoHideMs;
+        SetTimer(card.hwnd, kTimerHold, static_cast<UINT>(holdMs), nullptr);
+    }
 }
 
 void VolumeHud::HideImmediately()
@@ -1527,5 +1877,12 @@ void VolumeHud::HideImmediately()
     if (m_hwnd != nullptr)
     {
         ShowWindow(m_hwnd, SW_HIDE);
+    }
+    if (auto it = IdentifyCardPools().find(this); it != IdentifyCardPools().end())
+    {
+        for (auto& [_, card] : it->second)
+        {
+            if (card) card->Hide();
+        }
     }
 }

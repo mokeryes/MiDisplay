@@ -128,22 +128,8 @@ try {
 if ($gitSha -notmatch '^[0-9A-Za-z._-]+$') {
     $gitSha = "unknown"
 }
-$gitShaDir = Join-Path $root "obj"
-if (-not (Test-Path -LiteralPath $gitShaDir)) {
-    New-Item -ItemType Directory -Path $gitShaDir -Force | Out-Null
-}
-$gitShaHeaderPath = Join-Path $gitShaDir "MiDisplayGitSha.h"
-$gitShaHeaderContent = "#pragma once`n#define MIDISPLAY_GIT_SHA `"$gitSha`"`n"
-$existingGitShaHeader = if (Test-Path -LiteralPath $gitShaHeaderPath) {
-    (Get-Content -LiteralPath $gitShaHeaderPath -Raw -Encoding UTF8) -replace "`r`n", "`n"
-} else {
-    $null
-}
-if ($existingGitShaHeader -ne $gitShaHeaderContent) {
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText($gitShaHeaderPath, $gitShaHeaderContent, $utf8NoBom)
-}
 
+# MiDisplayGitSha.h 统一由 MonitorSwitch.vcxproj 的 GenerateGitShaHeader Target (WriteOnlyWhenDifferent) 按需生成，避免重复写入
 Write-Host "MSBuild: $msbuild (git=$gitSha)"
 & $msbuild $project /restore /m /nologo "/p:Configuration=$Configuration" "/p:Platform=$Platform" "/p:MiDisplayGitSha=$gitSha" /v:minimal
 if ($LASTEXITCODE -ne 0) {

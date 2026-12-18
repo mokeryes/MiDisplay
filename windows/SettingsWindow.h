@@ -15,6 +15,7 @@
 
 #include "BleClient.h"
 #include "Config.h"
+#include "DdcProtocol.h"
 #include "HotkeyConfig.h"
 #include "LiquidGlass.h"
 #include "PeerLayout.h"
@@ -27,9 +28,10 @@
 #include "UiTheme.h"
 #include "Updater.h"
 
-// 1:1 对标 macOS SettingsView 的无边框双页签 Liquid Glass 设置中心（780×600 DIP）。
-// 页签 1「显示器」：物理屏幕拓扑 + 自动局域网扫 IP + 拖拽/点选胶囊绑定 + 无线 ADB / 蓝牙二阶段配对；
-// 页签 2「通用与快捷键」：开机自启 + 音量/亮度接管 + 6 路热键录制器 + 一键更新 + 脱敏诊断日志。
+// 1:1 对标 macOS SettingsView 的无边框三页签 Liquid Glass 设置中心（780×680 DIP）。
+// 页签 1「显示器与排列」：4A 融合式屏幕排列画布 + 物理屏幕拓扑 + 外接屏 5-Tier/校准/安全端口学习/脱敏报告 + 折叠小米无线添加；
+// 页签 2「多机协同」：附近设备/多信任快速切换 + 有线直连提速与防火墙一键放行 + 键鼠/剪贴板/文件拖拽控制；
+// 页签 3「通用与快捷键」：开机自启 + 按物理尺寸跨屏 + 智能音频输出路由 + 亮度热键录制 + 一键更新 + 诊断日志。
 class SettingsWindow
 {
 public:
@@ -116,13 +118,14 @@ private:
     void ConfigureWindowSize(bool center);
     void CenterOnScreen();
     void SwitchPane(Pane pane);
-    void RebuildTopContextButton();
 
-    // 页签 1：物理屏幕拓扑、配置同步与局域网扫描
+    // 页签 1：物理屏幕拓扑、4A 排列画布、配置同步与局域网扫描
     void ReloadMonitorsAndDisplays();
     void EnsureValidSelection();
     void StartLanScan();
     void RebuildMonitorsPane();
+    void RebuildMonitorsArrangeCard();
+    std::wstring BuildArrangeCanvasSignature() const;
     void RebuildSidebar();
     void RebuildMonitorDetail();
     void RebuildExternalMonitorDetail(SystemDisplay::DisplayInfo const& disp);
@@ -133,7 +136,6 @@ private:
         ScreenIpBinding::BindableProfile const* profilePtr,
         ScreenRuntimeState const& rt) const;
     std::wstring BuildSidebarSignature() const;
-    uint8_t ComputeUnionSupportedInputsMask() const;
 
     ScreenIpBinding::BindableProfile* FindSelectedProfile();
     ScreenIpBinding::BindableProfile const* FindSelectedProfile() const;
@@ -162,8 +164,9 @@ private:
     void RenderDiscoveredBleDevices(std::vector<BleProtocol::DiscoveredBleDevice> const& devices);
     void SaveManualBleConfigForCurrent();
 
-    // 页签 2：双机协同（零配对码附近设备 + 首次信任确认 + 全屏物理毫米画布 + 极简控制）
+    // 页签 2：多机协同（零配对码附近设备 + 多信任快速切换 + 防火墙一键放行 + 键鼠/剪贴板/文件控制）
     void RebuildSynergyPane();
+    void RunFirewallAllowAsync();
     void SyncCanvasDisplaysFromSnapshot();
     void RenderUnifiedCanvas();
     void UpdateUnifiedCanvasPositionsAndSeams();
@@ -211,9 +214,7 @@ private:
     winrt::Microsoft::UI::Xaml::Controls::Grid m_root{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Grid m_backdrop{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Grid m_dragRegion{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_headerTitle{ nullptr };
     LiquidGlass::SegmentedCapsule m_paneSegment{};
-    winrt::Microsoft::UI::Xaml::Controls::Grid m_contextActionHost{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Grid m_monitorsPaneHost{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::ScrollViewer m_synergyPaneHost{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_synergyStack{ nullptr };
@@ -235,7 +236,6 @@ private:
     bool m_lastStatusBadgeOnline{ false };
     bool m_lastStatusBadgeError{ false };
     bool m_statusBadgeInitialized{ false };
-    uint8_t m_lastRenderedHotkeyInputsMask{ BleProtocol::kDefaultSupportedInputsMask };
     std::vector<std::string> m_unassignedIps;
     std::unordered_set<std::string> m_explicitlyUnboundIps;
     std::unordered_map<std::wstring, ScreenRuntimeState> m_runtimeByKey;
@@ -247,6 +247,10 @@ private:
     bool m_lanScanning{ false };
     bool m_hasAutoScanned{ false };
 
+    winrt::Microsoft::UI::Xaml::Controls::Grid m_monitorsCanvasCardHost{ nullptr };
+    std::wstring m_lastArrangeCanvasSig;
+    bool m_xiaomiWirelessAddExpanded{ false };
+
     winrt::Microsoft::UI::Xaml::Controls::Grid m_sidebarCardHost{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_detailStack{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBox m_nameField{ nullptr };
@@ -256,10 +260,17 @@ private:
     LiquidGlass::InkToggle m_adbToggle{};
     LiquidGlass::InkToggle m_bleToggle{};
     LiquidGlass::InkToggle m_extForceGammaToggle{};
+    LiquidGlass::InkToggle m_extForceAlphaToggle{};
     LiquidGlass::InkToggle m_extCaptureVolumeToggle{};
+    winrt::Microsoft::UI::Xaml::Controls::TextBox m_manualDiagField{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_manualDiagStatusText{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBox m_ddcPortCodeField{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBox m_ddcPortLabelField{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_ddcPortErrorText{ nullptr };
+    bool m_portWizardExpanded{ false };
+    std::optional<DdcProtocol::DdcInputPortSpec> m_pendingConfirmPortSpec;
+    std::wstring m_pendingConfirmPortLabel;
+    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_diagFeedbackText{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Grid m_statusPillHost{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_bleScanStatusText{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_bleScanListPanel{ nullptr };
@@ -269,26 +280,22 @@ private:
     std::unique_ptr<BleManager> m_bleScanner;
     std::vector<BleProtocol::DiscoveredBleDevice> m_lastBleDevices;
 
-    // 页签 2 数据与控件
+    // 页签 3 数据与控件
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_generalStack{ nullptr };
     LiquidGlass::InkToggle m_startupToggle{};
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_startupErrorText{ nullptr };
     LiquidGlass::InkToggle m_volumeKeyToggle{};
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_volumeKeyErrorText{ nullptr };
-    LiquidGlass::InkToggle m_monitorOsdToggle{};
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_monitorOsdErrorText{ nullptr };
 
     Hotkeys::HotkeyConfig m_hotkeyConfig{};
     LiquidGlass::SegmentedCapsule m_mediaTargetSegment{};
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_mediaTargetDescText{ nullptr };
-    LiquidGlass::SegmentedCapsule m_inputTargetSegment{};
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_inputTargetDescText{ nullptr };
-    LiquidGlass::InkToggle m_offHostDisconnectToggle{};
+    LiquidGlass::SegmentedCapsule m_audioRoutingSegment{};
+    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_audioActiveOutputText{ nullptr };
+    LiquidGlass::InkToggle m_localSeamWarpToggle{};
     std::optional<Hotkeys::HotkeyAction> m_recordingAction;
     std::wstring m_recordingHint;
     HHOOK m_recordingHook{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_brightnessRecordHintText{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_inputRecordHintText{ nullptr };
 
     struct HotkeyRowWidgets
     {
@@ -317,6 +324,9 @@ private:
     // 双机协同控件与全屏画布交互状态 (Synergy v2)
     std::wstring m_lastSynergySig;
     bool m_manualIpExpanded{ false };
+    bool m_firewallAllowBusy{ false };
+    bool m_firewallAllowIsError{ false };
+    std::wstring m_firewallAllowStatus;
     winrt::Microsoft::UI::Xaml::Controls::TextBox m_peerManualIpField{ nullptr };
     LiquidGlass::InkToggle m_clipboardSyncToggle{};
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_defaultPasteDirText{ nullptr };

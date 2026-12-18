@@ -322,8 +322,76 @@ func runInputHotkeyTests() {
         )
     }
 
+    check("Carbon RegisterEventHotKey -9878 冲突与非 noErr 错误状态映射及跨信号源追踪") {
+        try ihExpectEqual(InputHotkeyRegistrationMapper.eventHotKeyExistsStatus, -9878)
+
+        let dpBinding = HotkeyBinding(
+            keyCode: UInt32(kVK_ANSI_1),
+            carbonModifiers: HotkeyBinding.controlMask | HotkeyBinding.optionMask
+        )
+        let hdmi1Binding = HotkeyBinding(
+            keyCode: UInt32(kVK_Space),
+            carbonModifiers: HotkeyBinding.commandMask
+        )
+        let hdmi2Binding = HotkeyBinding(
+            keyCode: UInt32(kVK_ANSI_2),
+            carbonModifiers: HotkeyBinding.controlMask | HotkeyBinding.optionMask
+        )
+
+        let okStatus = InputHotkeyRegistrationMapper.map(binding: dpBinding, osStatus: noErr)
+        try ihExpectEqual(okStatus, .registered(dpBinding))
+        try ihExpect(!okStatus.isConflict, "noErr 不应标记冲突")
+        try ihExpect(!okStatus.hasError, "noErr 不应标记错误")
+        try ihExpectEqual(okStatus.errorReason, nil)
+        try ihExpectEqual(okStatus.osStatus, noErr)
+
+        let conflictStatus = InputHotkeyRegistrationMapper.map(
+            binding: hdmi1Binding,
+            osStatus: OSStatus(eventHotKeyExistsErr)
+        )
+        try ihExpect(conflictStatus.isConflict, "-9878 必须识别为冲突")
+        try ihExpect(conflictStatus.hasError, "-9878 必须标记 hasError")
+        try ihExpectEqual(conflictStatus.osStatus, -9878)
+        let conflictReason = conflictStatus.errorReason ?? ""
+        try ihExpect(conflictReason.contains("⌘Space"), "冲突提示需包含具体组合键")
+        try ihExpect(conflictReason.contains("冲突"), "冲突提示需给出清晰中文冲突说明")
+        try ihExpect(conflictReason.contains("-9878"), "冲突提示需包含 -9878 状态码")
+
+        let otherFailure = InputHotkeyRegistrationMapper.map(
+            binding: hdmi2Binding,
+            osStatus: OSStatus(paramErr)
+        )
+        try ihExpect(!otherFailure.isConflict, "非 -9878 错误不应误标为 -9878 冲突")
+        try ihExpect(otherFailure.hasError, "非 noErr 必须标记 hasError")
+        try ihExpectEqual(otherFailure.osStatus, OSStatus(paramErr))
+        let failReason = otherFailure.errorReason ?? ""
+        try ihExpect(failReason.contains("\(paramErr)"), "其他失败提示需包含系统错误码")
+
+        var tracker = InputHotkeyConflictTracker()
+        try ihExpect(!tracker.hasAnyConflict, "初始追踪器不应含冲突")
+        try ihExpectEqual(tracker.status(for: .dp), .unregistered)
+
+        tracker.record(source: .dp, binding: dpBinding, osStatus: noErr)
+        tracker.record(source: .hdmi1, binding: hdmi1Binding, osStatus: -9878)
+        tracker.record(source: .hdmi2, binding: hdmi2Binding, osStatus: OSStatus(paramErr))
+
+        try ihExpect(tracker.hasAnyConflict, "存在冲突/失败项时 hasAnyConflict 应为 true")
+        try ihExpectEqual(tracker.conflicts.count, 2, "仅冲突与失败项计入 conflicts")
+        try ihExpectEqual(tracker.conflictMessage(for: .dp), nil)
+        try ihExpect(tracker.conflictMessage(for: .hdmi1)?.contains("-9878") == true, "应暴露 HDMI 1 的 -9878 冲突原因")
+        try ihExpect(tracker.conflictMessage(for: .hdmi2)?.contains("\(paramErr)") == true, "应暴露 HDMI 2 的注册失败原因")
+
+        tracker.remove(source: .hdmi1)
+        try ihExpectEqual(tracker.status(for: .hdmi1), .unregistered)
+        try ihExpectEqual(tracker.conflicts.count, 1)
+
+        tracker.reset()
+        try ihExpect(!tracker.hasAnyConflict, "reset 后冲突追踪器应清空")
+        try ihExpect(tracker.statuses.isEmpty, "reset 后状态表应为空")
+    }
+
     if failed > 0 {
-        fputs("❌ InputHotkeyTests: \(failed)/\(passed + failed) 项测试失败\n", stderr)
+        fputs("✗ InputHotkeyTests: \(failed)/\(passed + failed) 项测试失败\n", stderr)
         exit(1)
     }
 }
