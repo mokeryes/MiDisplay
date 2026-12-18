@@ -532,7 +532,12 @@ func runSoftKvmTests() {
             }
             return false
         })
-        try kvmExpect(reclaimEffects.contains(.notifyEmergencyReclaim(reason: "emergency_reclaim")))
+        try kvmExpect(reclaimEffects.contains(.notifyEmergencyReclaim(
+            reason: "emergency_reclaim",
+            initiatorHostId: nil,
+            initiatorOs: "macos",
+            cancelledItems: [KvmControlSyncPayload.cancelledCrossing]
+        )))
     }
 
     // 7. Leading-edge mouse coalescer & 120-unit scroll wheel accumulator
@@ -700,9 +705,13 @@ func runSoftKvmTests() {
         Config.setSoftKvmEnabled(false, in: defaults)
         Config.setSoftKvmSwapCmdCtrl(false, in: defaults)
         Config.setSoftKvmSwitchFocusFollow(true, in: defaults)
-        try kvmExpectEqual(Config.softKvmEnabled(in: defaults), false)
+        try kvmExpectEqual(Config.softKvmEnabled(in: defaults), true)
         try kvmExpectEqual(Config.softKvmSwapCmdCtrl(in: defaults), true)
         try kvmExpectEqual(Config.softKvmSwitchFocusFollow(in: defaults), true)
+        // 旧版 UserDefaults 若持久化了 false，读取时自动迁移回 true 并覆写持久化
+        defaults.set(false, forKey: Config.softKvmEnabledKey)
+        try kvmExpectEqual(Config.softKvmEnabled(in: defaults), true)
+        try kvmExpectEqual(defaults.bool(forKey: Config.softKvmEnabledKey), true)
     }
 
     // 10. Multi-screen UnifiedWorkspaceLayout Soft KVM seam resolution across built-in & external displays
@@ -2468,7 +2477,12 @@ func runSoftKvmTests() {
         try kvmExpectEqual(sm.isCrossingToggleActive, false)
         try kvmExpectEqual(sm.isCrossingArmedOnRemote, false)
         try kvmExpect(matchFx.contains(.releaseLocalInput(warpTo: nil)))
-        try kvmExpect(matchFx.contains(.notifyEmergencyReclaim(reason: "emergency_reclaim")))
+        try kvmExpect(matchFx.contains(.notifyEmergencyReclaim(
+            reason: "emergency_reclaim",
+            initiatorHostId: "WIN",
+            initiatorOs: "windows",
+            cancelledItems: [KvmControlSyncPayload.cancelledCrossing]
+        )))
 
         // 异常收回后，用户可显式再次按 Toggle 重新进入 .armedLocal
         _ = sm.toggleCrossingMode(context: ctx, cursor: CGPoint(x: 2550, y: 720), nowMs: 1170)
@@ -3995,7 +4009,12 @@ func runSoftKvmTests() {
         try kvmExpectEqual(smWithPoint.state, .locked)
         try kvmExpect(effectsWithPoint.contains(.updateOverlay(.hidden)))
         try kvmExpect(effectsWithPoint.contains(.releaseLocalInput(warpTo: newScreenCenter)))
-        try kvmExpect(effectsWithPoint.contains(.notifyEmergencyReclaim(reason: "emergency_reclaim")))
+        try kvmExpect(effectsWithPoint.contains(.notifyEmergencyReclaim(
+            reason: "emergency_reclaim",
+            initiatorHostId: "WIN",
+            initiatorOs: "windows",
+            cancelledItems: [KvmControlSyncPayload.cancelledCrossing]
+        )))
 
         // 2. 缺省 preferredReturnPoint（默认 nil）保持原有 .releaseLocalInput(warpTo: nil) 行为
         var smDefault = SoftKvmStateMachine()
@@ -4012,7 +4031,12 @@ func runSoftKvmTests() {
         try kvmExpectEqual(smDefault.state, .locked)
         try kvmExpect(effectsDefault.contains(.updateOverlay(.hidden)))
         try kvmExpect(effectsDefault.contains(.releaseLocalInput(warpTo: nil)))
-        try kvmExpect(effectsDefault.contains(.notifyEmergencyReclaim(reason: "emergency_reclaim")))
+        try kvmExpect(effectsDefault.contains(.notifyEmergencyReclaim(
+            reason: "emergency_reclaim",
+            initiatorHostId: "WIN",
+            initiatorOs: "windows",
+            cancelledItems: [KvmControlSyncPayload.cancelledCrossing]
+        )))
     }
 
     test("P0 Mac ↔ Mac 同构配对修饰键直通（HidKeyMap.applyPeerModifierMap + 收发双向不互换 Cmd/Opt）") {
@@ -4453,7 +4477,12 @@ func runSoftKvmTests() {
         try kvmExpectEqual(master.state, .locked)
         try kvmExpectEqual(master.isCrossingToggleActive, false)
         try kvmExpectEqual(master.isCrossingArmedOnRemote, false)
-        try kvmExpect(escFx.contains(.notifyEmergencyReclaim(reason: "emergency_reclaim")))
+        try kvmExpect(escFx.contains(.notifyEmergencyReclaim(
+            reason: "emergency_reclaim",
+            initiatorHostId: nil,
+            initiatorOs: "macos",
+            cancelledItems: [KvmControlSyncPayload.cancelledCrossing]
+        )))
 
         // 断线复位：双方彻底清空 isCrossingToggleActive / isRemoteCrossingActive / isCrossingArmedOnRemote / lastCrossingSyncEpochMs
         _ = master.toggleCrossingMode(context: masterCtx, cursor: CGPoint(x: 1200, y: 720), nowMs: 2000)
@@ -5925,6 +5954,371 @@ func runSoftKvmTests() {
         let decodedLegacy = try decoder.decode(KvmCrossEnterPayload.self, from: legacyJson)
         try kvmExpectEqual(decodedLegacy.sessionId, 42)
         try kvmExpectEqual(decodedLegacy.prevSessionId, nil)
+    }
+
+    // Wave 6: 默认常驻共享池 auto-pool、emergencyReclaimPausedAutoPool、方案 A 锁屏快捷键、3×Esc 扩展契约与全端显式通知
+    test("Wave 6: reconcileAutoPool 自动入池与 3×Esc 暂停/手动恢复/对端同步/断连重连解除门控") {
+        let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let macTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let winTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+        let ctx = SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: "MAC", peerHostName: "Win", localTopology: macTopo, peerTopology: winTopo)
+
+        var sm = SoftKvmStateMachine()
+        // 缺少 AX 权限、校准中或对端未连接时绝不自动入池
+        try kvmExpect(sm.reconcileAutoPool(context: ctx, nowMs: 100, isCalibrating: false, axTrusted: false).isEmpty)
+        try kvmExpectEqual(sm.state, .locked)
+        try kvmExpect(sm.reconcileAutoPool(context: ctx, nowMs: 110, isCalibrating: true, axTrusted: true).isEmpty)
+        try kvmExpectEqual(sm.state, .locked)
+        let offlineCtx = SoftKvmContext(isEnabled: true, isPeerConnected: false, localHostId: "MAC", localTopology: macTopo, peerTopology: winTopo)
+        try kvmExpect(sm.reconcileAutoPool(context: offlineCtx, nowMs: 120, isCalibrating: false, axTrusted: true).isEmpty)
+
+        // 满足全部客观条件 -> 自动进入 PooledOpen 并发送 v2 crossing_mode_sync(crossingActive: true)
+        let autoFx = sm.reconcileAutoPool(context: ctx, cursor: CGPoint(x: 1000, y: 720), nowMs: 200, isCalibrating: false, axTrusted: true)
+        try kvmExpectEqual(sm.state, .pooledLocalFocus)
+        try kvmExpectEqual(sm.ledger.poolMode, .pooledOpen)
+        try kvmExpectEqual(sm.emergencyReclaimPausedAutoPool, false)
+        try kvmExpect(autoFx.contains {
+            if case .sendControlSync(let p) = $0 {
+                return p.action == KvmControlSyncPayload.actionCrossingModeSync
+                    && p.crossingActive == true
+                    && p.cursorLockedOnPeer == false
+                    && p.kvmSymVer == 2
+                    && p.reason == "auto_pool"
+            }
+            return false
+        })
+
+        // 触发 3×Esc -> 置 emergencyReclaimPausedAutoPool = true，阻止自动重入
+        let escFx = sm.performEmergencyReclaim(nowMs: 300, reason: "emergency_reclaim", initiatorHostId: "MAC", initiatorOs: "macos")
+        try kvmExpectEqual(sm.state, .locked)
+        try kvmExpectEqual(sm.emergencyReclaimPausedAutoPool, true)
+        try kvmExpect(escFx.contains(.notifyEmergencyReclaim(
+            reason: "emergency_reclaim",
+            initiatorHostId: "MAC",
+            initiatorOs: "macos",
+            cancelledItems: [KvmControlSyncPayload.cancelledCrossing]
+        )))
+        try kvmExpect(sm.reconcileAutoPool(context: ctx, nowMs: 400, isCalibrating: false, axTrusted: true).isEmpty)
+        try kvmExpectEqual(sm.state, .locked)
+
+        // 恢复路径 1：用户手动 toggleCrossingMode 入池 -> 清暂停标志
+        _ = sm.toggleCrossingMode(context: ctx, cursor: CGPoint(x: 1000, y: 720), nowMs: 500)
+        try kvmExpectEqual(sm.state, .pooledLocalFocus)
+        try kvmExpectEqual(sm.emergencyReclaimPausedAutoPool, false)
+
+        // 恢复路径 2：再次 3×Esc 后收到对端 crossing_mode_sync(crossingActive: true) -> 清暂停标志
+        _ = sm.performEmergencyReclaim(nowMs: 600, reason: "emergency_reclaim", initiatorHostId: "MAC", initiatorOs: "macos")
+        try kvmExpectEqual(sm.emergencyReclaimPausedAutoPool, true)
+        _ = sm.handleIncomingControlSync(
+            KvmControlSyncPayload(
+                sessionId: 9,
+                action: KvmControlSyncPayload.actionCrossingModeSync,
+                targetDisplayKey: "",
+                crossingActive: true,
+                cursorLockedOnPeer: false,
+                reason: "toggle_on",
+                epochMs: 650,
+                kvmSymVer: 2,
+                writerHostId: "WIN",
+                initiatorHostId: "WIN",
+                activeFocusHostId: "WIN"
+            ),
+            context: ctx,
+            nowMs: 650
+        )
+        try kvmExpectEqual(sm.emergencyReclaimPausedAutoPool, false)
+        try kvmExpect(sm.state.isPooledRemoteFocus)
+
+        // 恢复路径 3：再次 3×Esc 后断连重连 -> 清暂停标志并允许再次自动入池
+        _ = sm.performEmergencyReclaim(nowMs: 700, reason: "emergency_reclaim", initiatorHostId: "MAC", initiatorOs: "macos")
+        try kvmExpectEqual(sm.emergencyReclaimPausedAutoPool, true)
+        _ = sm.handleDisconnectOrSystemInterrupt(reason: "peer_disconnected", nowMs: 750)
+        try kvmExpectEqual(sm.emergencyReclaimPausedAutoPool, false)
+        let rePooledFx = sm.reconcileAutoPool(context: ctx, nowMs: 800, isCalibrating: false, axTrusted: true)
+        try kvmExpect(!rePooledFx.isEmpty && sm.state == .pooledLocalFocus)
+
+        // 非 3×Esc 内部原因绝不置 emergencyReclaimPausedAutoPool
+        _ = sm.performEmergencyReclaim(nowMs: 850, reason: "calibration_start", initiatorHostId: "MAC", initiatorOs: "macos")
+        try kvmExpectEqual(sm.emergencyReclaimPausedAutoPool, false)
+        _ = sm.handleDisconnectOrSystemInterrupt(reason: "system_sleep", nowMs: 860)
+        try kvmExpectEqual(sm.emergencyReclaimPausedAutoPool, false)
+    }
+
+    test("Wave 6: 方案 A toggleCursorLock 在 PooledRemoteFocus 与 PooledLocalFocus 均保留焦点与 sessionId 且不弹回光标") {
+        let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let macTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let winTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+        let ctx = SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: "MAC", peerHostName: "Win", localTopology: macTopo, peerTopology: winTopo)
+
+        var sm = SoftKvmStateMachine()
+        // 1) PooledLocalFocus 锁定/解锁
+        _ = sm.reconcileAutoPool(context: ctx, cursor: CGPoint(x: 1200, y: 720), nowMs: 100)
+        let localSid = sm.activeSessionId
+        let localFocusId = sm.ledger.activeFocusHostId
+        let lockLocalFx = sm.toggleCursorLock(context: ctx, nowMs: 120)
+        try kvmExpectEqual(sm.state, .pooledLocalFocus)
+        try kvmExpectEqual(sm.ledger.poolMode, .pooledCursorLocked)
+        try kvmExpectEqual(sm.activeSessionId, localSid)
+        try kvmExpectEqual(sm.ledger.activeFocusHostId, localFocusId)
+        try kvmExpectEqual(sm.isEdgeGlowAllowed, false)
+        try kvmExpect(lockLocalFx.contains(.updateOverlay(.hidden)))
+        try kvmExpect(!lockLocalFx.contains { if case .releaseLocalInput = $0 { return true }; return false })
+
+        let unlockLocalFx = sm.toggleCursorLock(context: ctx, nowMs: 140)
+        try kvmExpectEqual(sm.ledger.poolMode, .pooledOpen)
+        try kvmExpectEqual(sm.isEdgeGlowAllowed, true)
+        try kvmExpect(unlockLocalFx.contains { if case .updateOverlay(.armedLocal) = $0 { return true }; return false })
+
+        // 2) PooledRemoteFocus 锁定/解锁（绝不发射 releaseLocalInput，焦点与 sid 原封不动）
+        _ = sm.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 10, dy: 0), context: ctx, nowMs: 200)
+        try kvmExpect(sm.state.isPooledRemoteFocus)
+        let remoteSid = sm.activeSessionId
+        let remoteFocusId = sm.ledger.activeFocusHostId
+        let prePark = sm.ledger.preParkCursorPoint
+
+        let lockRemoteFx = sm.toggleCursorLock(context: ctx, nowMs: 220)
+        try kvmExpectEqual(sm.state, .pooledRemoteFocus(sessionId: remoteSid!))
+        try kvmExpectEqual(sm.ledger.poolMode, .pooledCursorLocked)
+        try kvmExpectEqual(sm.activeSessionId, remoteSid)
+        try kvmExpectEqual(sm.ledger.activeFocusHostId, remoteFocusId)
+        try kvmExpectEqual(sm.ledger.preParkCursorPoint, prePark)
+        try kvmExpectEqual(sm.isEdgeGlowAllowed, false)
+        try kvmExpect(!lockRemoteFx.contains { if case .releaseLocalInput = $0 { return true }; return false })
+        try kvmExpect(lockRemoteFx.contains {
+            if case .sendControlSync(let p) = $0 {
+                return p.action == KvmControlSyncPayload.actionCrossingModeSync
+                    && p.crossingActive == true
+                    && p.cursorLockedOnPeer == true
+                    && p.activeFocusHostId == remoteFocusId
+                    && p.sessionId == remoteSid
+            }
+            return false
+        })
+
+        let unlockRemoteFx = sm.toggleCursorLock(context: ctx, nowMs: 240)
+        try kvmExpectEqual(sm.state, .pooledRemoteFocus(sessionId: remoteSid!))
+        try kvmExpectEqual(sm.ledger.poolMode, .pooledOpen)
+        try kvmExpectEqual(sm.isEdgeGlowAllowed, true)
+        try kvmExpect(!unlockRemoteFx.contains { if case .releaseLocalInput = $0 { return true }; return false })
+    }
+
+    test("Wave 6: 0x34 emergency_reclaim 扩展 JSON 编解码、旧包兼容、全端取消项合并及 PooledLocalFocus 不丢包") {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+
+        // 1) 新字段 initiatorOs + cancelledItems 往返一致
+        let payload = KvmControlSyncPayload(
+            sessionId: 77,
+            action: KvmControlSyncPayload.actionEmergencyReclaim,
+            targetDisplayKey: "",
+            reason: "emergency_reclaim",
+            epochMs: 99999,
+            kvmSymVer: 2,
+            writerHostId: "MAC00001",
+            initiatorHostId: "MAC00001",
+            initiatorOs: "macos",
+            cancelledItems: ["crossing", "cursor_lock", "held_inputs", "drag"]
+        )
+        let encoded = try encoder.encode(payload)
+        let jsonStr = String(data: encoded, encoding: .utf8) ?? ""
+        try kvmExpect(jsonStr.contains("\"initiatorOs\":\"macos\""))
+        try kvmExpect(jsonStr.contains("\"cancelledItems\":[\"crossing\",\"cursor_lock\",\"held_inputs\",\"drag\"]"))
+        let decoded = try decoder.decode(KvmControlSyncPayload.self, from: encoded)
+        try kvmExpectEqual(decoded, payload)
+
+        // 2) 旧包缺失 initiatorOs / cancelledItems 向后兼容
+        let legacyData = Data(#"{"sessionId":12,"action":"emergency_reclaim","targetDisplayKey":"","reason":"emergency_reclaim"}"#.utf8)
+        let legacy = try decoder.decode(KvmControlSyncPayload.self, from: legacyData)
+        try kvmExpectEqual(legacy.initiatorOs, nil)
+        try kvmExpectEqual(legacy.cancelledItems, nil)
+
+        // 3) 发起端与接收端通知文案格式校验（无 Emoji）
+        let selfCopy = KvmEmergencyReclaimFormatter.notificationCopy(
+            initiatorHostId: "MAC00001",
+            initiatorOs: "macos",
+            cancelledItems: ["drag", "crossing", "held_inputs", "cursor_lock"],
+            localHostId: "MAC00001",
+            localOs: "macos",
+            peerOs: "windows"
+        )
+        try kvmExpectEqual(selfCopy.title, "Mac（本机） 已触发 3×Esc 紧急收回")
+        try kvmExpectEqual(selfCopy.subtitle, "已取消：共享键鼠跨屏、当前屏幕锁定、按住的键鼠按键、跨设备拖拽；按快捷键可恢复跨屏")
+
+        let winCopy = KvmEmergencyReclaimFormatter.notificationCopy(
+            initiatorHostId: "WIN00001",
+            initiatorOs: "windows",
+            cancelledItems: ["crossing"],
+            localHostId: "MAC00001",
+            localOs: "macos",
+            peerOs: "windows"
+        )
+        try kvmExpectEqual(winCopy.title, "Windows 已触发 3×Esc 紧急收回")
+        try kvmExpectEqual(winCopy.subtitle, "已取消：共享键鼠跨屏；按快捷键可恢复跨屏")
+
+        let unknownEmptyCopy = KvmEmergencyReclaimFormatter.notificationCopy(
+            initiatorHostId: nil,
+            initiatorOs: nil,
+            cancelledItems: [],
+            localHostId: "MAC00001",
+            localOs: "macos",
+            peerOs: nil
+        )
+        try kvmExpectEqual(unknownEmptyCopy.title, "对端设备 已触发 3×Esc 紧急收回")
+        try kvmExpectEqual(unknownEmptyCopy.subtitle, "无进行中的跨屏状态，已保持独立控制")
+
+        // 4) PooledRemoteFocus + cursorLocked + held_inputs + drag 本地 3×Esc 完整发射
+        let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let macTopo = PeerHostTopology(hostId: "MAC00001", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let winTopo = PeerHostTopology(hostId: "WIN00001", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+        let macCtx = SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: "MAC00001", peerHostName: "Win", localTopology: macTopo, peerTopology: winTopo)
+
+        var initiator = SoftKvmStateMachine()
+        _ = initiator.reconcileAutoPool(context: macCtx, cursor: CGPoint(x: 2550, y: 720), nowMs: 100)
+        _ = initiator.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 10, dy: 0), context: macCtx, nowMs: 120)
+        _ = initiator.toggleCursorLock(context: macCtx, nowMs: 140)
+        let fullEscFx = initiator.performEmergencyReclaim(
+            nowMs: 160,
+            reason: "emergency_reclaim",
+            initiatorHostId: "MAC00001",
+            initiatorOs: "macos",
+            hasActiveDrag: true
+        )
+        try kvmExpect(fullEscFx.contains {
+            if case .sendControlSync(let p) = $0, p.action == KvmControlSyncPayload.actionEmergencyReclaim {
+                return p.initiatorHostId == "MAC00001"
+                    && p.initiatorOs == "macos"
+                    && p.cancelledItems == ["crossing", "cursor_lock", "drag"]
+            }
+            return false
+        })
+        try kvmExpect(fullEscFx.contains(.notifyEmergencyReclaim(
+            reason: "emergency_reclaim",
+            initiatorHostId: "MAC00001",
+            initiatorOs: "macos",
+            cancelledItems: ["crossing", "cursor_lock", "drag"]
+        )))
+
+        // 5) PooledLocalFocus(activeSessionId == nil) 收到对端带非零 sessionId 的 emergency_reclaim 绝不丢弃，且合并自身 held_inputs + drag！
+        var idleReceiver = SoftKvmStateMachine()
+        _ = idleReceiver.handleIncomingCrossEnter(
+            KvmCrossEnterPayload(
+                sessionId: 0,
+                fromHostId: "WIN00001",
+                targetDisplayKey: "mac-1",
+                entryX: 1200,
+                entryY: 720,
+                swapCmdCtrl: true,
+                tsMs: 210
+            ),
+            context: macCtx,
+            nowMs: 210
+        )
+        try kvmExpectEqual(idleReceiver.state, .pooledLocalFocus)
+        try kvmExpectEqual(idleReceiver.activeSessionId, nil)
+        idleReceiver.restoreHeldControlledMouseButton(KvmMouseButton.left.rawValue, atMs: 220)
+        let incomingWithSid = KvmControlSyncPayload(
+            sessionId: 88,
+            action: KvmControlSyncPayload.actionEmergencyReclaim,
+            targetDisplayKey: "",
+            reason: "emergency_reclaim",
+            epochMs: 250,
+            kvmSymVer: 2,
+            writerHostId: "WIN00001",
+            initiatorHostId: "WIN00001",
+            initiatorOs: "windows",
+            cancelledItems: ["crossing"]
+        )
+        let recvFx = idleReceiver.handleIncomingControlSync(
+            incomingWithSid,
+            context: macCtx,
+            nowMs: 250,
+            hasActiveDrag: true
+        )
+        try kvmExpectEqual(idleReceiver.state, .locked)
+        try kvmExpectEqual(idleReceiver.emergencyReclaimPausedAutoPool, true)
+        try kvmExpect(recvFx.contains(.notifyEmergencyReclaim(
+            reason: "emergency_reclaim",
+            initiatorHostId: "WIN00001",
+            initiatorOs: "windows",
+            cancelledItems: ["crossing", "held_inputs", "drag"]
+        )))
+
+        // 6) PooledLocalFocus(activeSessionId == 1 来自 auto_pool) 收到对端跨计数器显式 3×Esc (sid=88) 也不丢弃
+        var autoPooledReceiver = SoftKvmStateMachine()
+        _ = autoPooledReceiver.reconcileAutoPool(context: macCtx, nowMs: 260)
+        try kvmExpectEqual(autoPooledReceiver.state, .pooledLocalFocus)
+        try kvmExpect(autoPooledReceiver.activeSessionId != nil)
+        let raceRecvFx = autoPooledReceiver.handleIncomingControlSync(
+            incomingWithSid,
+            context: macCtx,
+            nowMs: 270
+        )
+        try kvmExpectEqual(autoPooledReceiver.state, .locked)
+        try kvmExpectEqual(autoPooledReceiver.emergencyReclaimPausedAutoPool, true)
+        try kvmExpect(raceRecvFx.contains(.notifyEmergencyReclaim(
+            reason: "emergency_reclaim",
+            initiatorHostId: "WIN00001",
+            initiatorOs: "windows",
+            cancelledItems: ["crossing"]
+        )))
+
+        // 7) 旧包缺失 cancelledItems 时，接收端基于当时真实状态（cursorLocked + held_inputs + drag）回退构建
+        var receiver = SoftKvmStateMachine()
+        _ = receiver.handleIncomingCrossEnter(
+            KvmCrossEnterPayload(
+                sessionId: 55,
+                fromHostId: "WIN00001",
+                targetDisplayKey: "mac-1",
+                entryX: 1200,
+                entryY: 720,
+                swapCmdCtrl: true,
+                tsMs: 290
+            ),
+            context: macCtx,
+            nowMs: 290
+        )
+        _ = receiver.handleIncomingInputBatch(
+            KvmInputBatch(sessionId: 55, flags: [], events: [.key(hidUsage: 0x04, isDown: true)]),
+            context: macCtx,
+            nowMs: 295
+        )
+        _ = receiver.handleIncomingControlSync(
+            KvmControlSyncPayload(
+                sessionId: 55,
+                action: KvmControlSyncPayload.actionCrossingModeSync,
+                targetDisplayKey: "",
+                crossingActive: true,
+                cursorLockedOnPeer: true,
+                reason: "cursor_lock",
+                epochMs: 300,
+                kvmSymVer: 2,
+                writerHostId: "WIN00001",
+                initiatorHostId: "WIN00001",
+                activeFocusHostId: "MAC00001"
+            ),
+            context: macCtx,
+            nowMs: 300
+        )
+        let legacyRecvFx = receiver.handleIncomingControlSync(
+            KvmControlSyncPayload(
+                sessionId: 55,
+                action: KvmControlSyncPayload.actionEmergencyReclaim,
+                targetDisplayKey: "",
+                reason: "emergency_reclaim"
+            ),
+            context: macCtx,
+            nowMs: 320,
+            hasActiveDrag: true
+        )
+        try kvmExpect(legacyRecvFx.contains(.notifyEmergencyReclaim(
+            reason: "emergency_reclaim",
+            initiatorHostId: "WIN00001",
+            initiatorOs: "windows",
+            cancelledItems: ["crossing", "cursor_lock", "held_inputs", "drag"]
+        )))
     }
 
     if failed > 0 {

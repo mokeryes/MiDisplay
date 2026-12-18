@@ -11,13 +11,15 @@ import Foundation
 final class SoftKvmController: ObservableObject {
     @Published var isEnabled: Bool {
         didSet {
-            guard isEnabled != oldValue else { return }
-            Config.softKvmEnabled = isEnabled
             if !isEnabled {
-                emergencyReleaseAndReset(reason: "user_disabled")
+                isEnabled = true
+                return
             }
+            guard isEnabled != oldValue else { return }
+            Config.softKvmEnabled = true
             reconcileEventTap()
-            AppLogger.shared.info("跨屏键鼠共享 (Soft KVM) 已\(isEnabled ? "开启" : "关闭")", category: .peer)
+            evaluateAutoPoolIfNeeded(trigger: "enabled")
+            AppLogger.shared.info("跨屏键鼠共享 (Soft KVM) 已开启", category: .peer)
         }
     }
 
@@ -127,6 +129,8 @@ final class SoftKvmController: ObservableObject {
         didSet {
             if isRecordingCustomTrigger && (currentState != .locked || hasActiveSessionOrReverseDragState) {
                 emergencyReleaseAndReset(reason: "recording_shortcut")
+            } else if !isRecordingCustomTrigger && oldValue {
+                evaluateAutoPoolIfNeeded(trigger: "shortcut_record_end")
             }
         }
     }
@@ -153,6 +157,13 @@ final class SoftKvmController: ObservableObject {
     private var lastRemoteFocusInboundBatchWarnMs: Int64 = 0
     private var canonicalWallEpochOffsetMs: Int64 = PeerLayoutEngine.currentEpochMs() - Int64((ProcessInfo.processInfo.systemUptime * 1000.0).rounded())
     private var lastStateMachineNowMs: Int64 = 0
+    private var autoPoolBackoffUntilMs: Int64 = 0
+    private var hasActiveCrossDeviceDrag: Bool {
+        deferredDragSM.hasActiveSession
+            || reverseInboundDragSM.isActive
+            || reverseInboundDragSM.hasPendingSession
+            || suspendedReverseSourceDragSM.isSuspended
+    }
     private var hasActiveSessionOrReverseDragState: Bool {
         stateMachine.state != .locked
             || stateMachine.isCrossingToggleActive
@@ -506,6 +517,7 @@ final class SoftKvmController: ObservableObject {
         refreshCachedDisplayRects()
         reconcileEventTap()
         startPermissionRefreshTimer()
+        evaluateAutoPoolIfNeeded(trigger: "init")
     }
 
     private func wireDragMonitorCallbacks() {
@@ -721,7 +733,7 @@ final class SoftKvmController: ObservableObject {
         executeToggleCrossingMode(cursor: cursor, nowMs: nowMs, fromEventTap: false)
     }
 
-    /// 供菜单栏锁屏胶囊与 `Shift + Toggle` 快捷键对称切换共享光标锁屏（`PooledOpen ↔ PooledCursorLocked`）。
+    /// 供菜单栏锁屏胶囊与跨屏主快捷键（方案 A）对称切换共享光标锁屏（`PooledOpen ↔ PooledCursorLocked`）。
     func toggleCursorLock() {
         guard !isCalibrationSessionActive, !isRecordingCustomTrigger, stateMachine.state.isPooled else { return }
         executeToggleCursorLock(nowMs: currentStateMachineNowMs(), fromEventTap: false)
@@ -784,59 +796,33 @@ final class SoftKvmController: ObservableObject {
         }
     }
 
-    /// 执行 Toggle 跨屏模式切换，并在 `.pooledRemoteFocus` 态下强制执行防远端卡键护栏（立即补发 `0x33 KvmKeyUpSweep`）。
+    /// 执行跨屏主快捷键（方案 A）：
+    /// - 已在池中（`PooledOpen` 或 `PooledCursorLocked`，无论本机或远端焦点）：直接切换锁屏（`PooledOpen ↔ PooledCursorLocked`），
+    ///   绝不释放焦点回物理鼠标机，也不恢复 `preParkCursorPt`；
+    /// - 未入池（`.locked` / `.blockedNoPeerDisplay`，例如 `3×Esc` 紧急收回后）：清除暂停标志并重新进入 `PooledOpen`。
     private func executeToggleCrossingMode(cursor: CGPoint, nowMs: Int64, fromEventTap: Bool) {
-        let wasCrossedSessionId = stateMachine.activeSessionId
-        let wasCrossed = stateMachine.state.isCrossedToPeer
-        let wasChannelOpen = stateMachine.isLocalCrossingChannelOpen
-
-        if wasCrossed {
-            forwardedRemoteKeyCodes.removeAll()
+        if stateMachine.state.isPooled {
+            executeToggleCursorLock(nowMs: nowMs, fromEventTap: fromEventTap)
+            if !isCalibrationSessionActive
+                && stateMachine.state.isPooledLocalFocus
+                && !isPeerLeaseHoldingLocalCursor
+                && !reverseInboundDragSM.shouldInterceptLocalLeftDrag {
+                let isArmedLocal = stateMachine.isLocalCrossingChannelOpen
+                dragMonitor.onTriggerArmedChanged(
+                    gestureId: mouseLeftPassedToLocalOs ? activeDragGestureId : nil,
+                    isLocalDragThresholdMet: localDragThresholdMet,
+                    isTriggerArmed: isArmedLocal
+                )
+            }
+            return
         }
 
-        var effects = stateMachine.toggleCrossingMode(
+        autoPoolBackoffUntilMs = 0
+        let effects = stateMachine.toggleCrossingMode(
             context: buildContext(),
             cursor: cursor,
             nowMs: nowMs
         )
-
-        // 防远端卡键护栏：离开 `.pooledRemoteFocus` 时确保立即下发 `0x33 KvmKeyUpSweep` 释放已转发修饰键
-        if wasCrossed, let sessionId = wasCrossedSessionId {
-            let alreadySweeps = effects.contains {
-                if case .sendKeyUpSweep = $0 { return true }
-                return false
-            }
-            if !alreadySweeps {
-                effects.insert(
-                    .sendKeyUpSweep(KvmKeyUpSweepPayload(sessionId: sessionId, reason: "toggle_hotkey_sweep")),
-                    at: 0
-                )
-            }
-        }
-
-        // 若 Toggle 刚关闭跨屏通道，安全中止在途跨机拖拽会话（Path B）
-        if wasChannelOpen && !stateMachine.isLocalCrossingChannelOpen {
-            if stateMachine.state.isCrossedToPeer && deferredDragSM.hasActiveSession {
-                let dragEffects = deferredDragSM.handleTriggerReleasedWhileCrossed()
-                mouseLeftPassedToLocalOs = false
-                localDragStartPoint = nil
-                localDragThresholdMet = false
-                stateMachine.resetLocalDragSeamHysteresis()
-                dragMonitor.cancelActiveGesture()
-                if !dragEffects.isEmpty {
-                    executeOutboundDragEffects(dragEffects, fromEventTap: fromEventTap)
-                }
-            }
-            if reverseInboundDragSM.isActive {
-                let revEffects = reverseInboundDragSM.handleTriggerReleased(
-                    physicalLeftDown: localHeldMouseButtons.contains(.left),
-                    localHostId: peerLink.localHostId
-                )
-                if !revEffects.isEmpty {
-                    executeReverseInboundDragEffects(revEffects, dropPoint: cursor, fromEventTap: fromEventTap)
-                }
-            }
-        }
 
         if !effects.isEmpty {
             applyEffects(effects, fromEventTap: fromEventTap)
@@ -857,10 +843,14 @@ final class SoftKvmController: ObservableObject {
 
     func refreshAccessibilityStatus() {
         let trusted = AXIsProcessTrusted()
+        let newlyTrusted = trusted && !isAccessibilityTrusted
         if trusted != isAccessibilityTrusted {
             isAccessibilityTrusted = trusted
         }
         reconcileEventTap()
+        if newlyTrusted {
+            evaluateAutoPoolIfNeeded(trigger: "ax_granted")
+        }
     }
 
     func requestAccessibilityPermission() {
@@ -957,6 +947,7 @@ final class SoftKvmController: ObservableObject {
         if wasActive {
             overlay.hideAll()
         }
+        evaluateAutoPoolIfNeeded(trigger: "calibration_end")
     }
 
     /// 蓝缝拖拽开始：独立平衡隐藏本机系统光标（避开高频 CGWarp 导致的 macOS 27 coupled stall 与 Sidecar 抖动）。
@@ -1123,10 +1114,15 @@ final class SoftKvmController: ObservableObject {
                     self.refreshCanonicalWallEpochOffset()
                     self.reconcileEventTap()
                     if newlyConnected {
+                        self.stateMachine.clearEmergencyReclaimPause()
+                        self.autoPoolBackoffUntilMs = 0
                         self.syncEffectivePollingHzAndBroadcastIfNeeded(forceBroadcast: false, fromEventTap: false)
                     }
+                    self.evaluateAutoPoolIfNeeded(trigger: newlyConnected ? "peer_connected" : "peer_status")
                 } else {
                     self.wasPeerConnected = false
+                    self.stateMachine.clearEmergencyReclaimPause()
+                    self.autoPoolBackoffUntilMs = 0
                     self.pollingController.reset()
                     self.remoteAuthoritativePollingHz = nil
                     self.lastBroadcastControllerPollingHz = 0
@@ -1150,13 +1146,18 @@ final class SoftKvmController: ObservableObject {
         peerTopologyCancellable = peerLink.$peerTopology.sink { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                _ = self.reconcileActiveSessionForTopologyChange(trigger: "peer_topology")
+                let exited = self.reconcileActiveSessionForTopologyChange(trigger: "peer_topology")
                 self.refreshCachedSeamsAndEdgeGlowIfNeeded()
+                if !exited {
+                    self.evaluateAutoPoolIfNeeded(trigger: "peer_topology")
+                }
             }
         }
         unifiedLayoutCancellable = peerLink.$unifiedLayout.sink { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.refreshCachedSeamsAndEdgeGlowIfNeeded()
+                guard let self else { return }
+                self.refreshCachedSeamsAndEdgeGlowIfNeeded()
+                self.evaluateAutoPoolIfNeeded(trigger: "unified_layout")
             }
         }
     }
@@ -1406,6 +1407,10 @@ final class SoftKvmController: ObservableObject {
             return
         }
 
+        if stateMachine.state == .locked {
+            evaluateAutoPoolIfNeeded(trigger: trigger)
+        }
+
         if case .crossedToPeer(let sessionId) = stateMachine.state {
             capturedAnchorCenter = clampToActiveLocalDisplays(capturedAnchorCenter)
             lastLocalCursorPoint = capturedAnchorCenter
@@ -1493,17 +1498,45 @@ final class SoftKvmController: ObservableObject {
         }
     }
 
+    private func evaluateAutoPoolIfNeeded(trigger: String) {
+        guard !isCalibrationSessionActive,
+              !isRecordingCustomTrigger,
+              effectiveEnabled,
+              peerLink.isConnected,
+              AXIsProcessTrusted(),
+              stateMachine.state == .locked,
+              !stateMachine.emergencyReclaimPausedAutoPool else {
+            return
+        }
+        let nowMs = currentStateMachineNowMs()
+        guard nowMs >= autoPoolBackoffUntilMs else { return }
+        let effects = stateMachine.reconcileAutoPool(
+            context: buildContext(),
+            cursor: currentCursorCGPoint(),
+            nowMs: nowMs,
+            isCalibrating: isCalibrationSessionActive,
+            axTrusted: true
+        )
+        guard !effects.isEmpty else { return }
+        AppLogger.shared.info("Soft KVM 自动入池(\(trigger))", category: .peer)
+        applyEffects(effects, fromEventTap: false)
+    }
+
     private func startPermissionRefreshTimer() {
         permissionPollTimer?.invalidate()
         permissionPollTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let trusted = AXIsProcessTrusted()
+                let newlyTrusted = trusted && !self.isAccessibilityTrusted
                 if trusted != self.isAccessibilityTrusted {
                     self.isAccessibilityTrusted = trusted
                     self.reconcileEventTap()
                 } else if trusted && self.desiredTapMode != self.currentTapMode {
                     self.reconcileEventTap()
+                }
+                if trusted {
+                    self.evaluateAutoPoolIfNeeded(trigger: newlyTrusted ? "ax_granted" : "timer_fallback")
                 }
             }
         }
@@ -1737,10 +1770,9 @@ final class SoftKvmController: ObservableObject {
             return Unmanaged.passUnretained(event)
         }
 
-        // 全对称顶层快捷键与紧急退出拦截（Locked / PooledLocalFocus / PooledRemoteFocus 双端完全对等）：
-        // 1. 任意合体态或反向拖拽挂起态 800ms 内连按 3×Esc -> 双端紧急释放退回 Locked；
-        // 2. 合体态下 Shift + Toggle（当 Toggle 本身不含 Shift 时）-> 切换 Cursor Lock（PooledOpen ↔ PooledCursorLocked）；
-        // 3. 任意态下 Toggle 快捷键 -> 开启/关闭对称合体跨屏。
+        // 全对称顶层快捷键与紧急退出拦截（方案 A：单快捷键锁屏，隐藏 3×Esc 紧急收回）：
+        // 1. 任意合体态或反向拖拽挂起态 800ms 内连按 3×Esc -> 双端紧急释放退回 Locked 并全端显式通知；
+        // 2. 池中主快捷键 -> 切换 Cursor Lock（PooledOpen ↔ PooledCursorLocked）；Locked 态下 -> 恢复入池。
         if !isCalibrationSessionActive {
             if type == .keyUp {
                 let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
@@ -1761,9 +1793,13 @@ final class SoftKvmController: ObservableObject {
                 // 任意合体态或挂起拖拽下 3×Esc 紧急释放
                 if keyCode == UInt16(kVK_Escape),
                    (stateMachine.state.isPooled || suspendedReverseSourceDragSM.isSuspended || reverseInboundDragSM.isActive) {
+                    let hadActiveDrag = hasActiveCrossDeviceDrag
                     let reclaimEffects = stateMachine.handleLocalEscapePress(
                         isRepeat: isRepeat,
-                        nowMs: currentStateMachineNowMs()
+                        nowMs: currentStateMachineNowMs(),
+                        initiatorHostId: localHostId,
+                        initiatorOs: "macos",
+                        hasActiveDrag: hadActiveDrag
                     )
                     if !reclaimEffects.isEmpty {
                         abortActiveOutboundDragIfNeeded(fromEventTap: true, synchronous: false)
@@ -1774,19 +1810,7 @@ final class SoftKvmController: ObservableObject {
                     }
                 }
 
-                // 合体态下 Shift + Toggle 锁屏快捷键（Toggle 本身不含 Shift 时自动派生）
-                if stateMachine.state.isPooled && matchesCursorLockHotkey(keyCode: keyCode, modifierFlags: event.flags) {
-                    if isRepeat {
-                        return nil
-                    }
-                    localModifierFlags = event.flags
-                    localHeldKeyCodes.insert(keyCode)
-                    suppressedToggleKeyCodes.insert(keyCode)
-                    executeToggleCursorLock(nowMs: currentStateMachineNowMs(), fromEventTap: true)
-                    return nil
-                }
-
-                // 对称 Toggle 跨屏快捷键（双端任意态均可开启或关闭）
+                // 单一主快捷键（方案 A：池中锁定/解锁当前屏；收回后重新入池）
                 if toggleHotkey.matches(keyCode: keyCode, modifierFlags: event.flags) {
                     if isRepeat {
                         return nil
@@ -2654,18 +2678,6 @@ final class SoftKvmController: ObservableObject {
         return lastStateMachineNowMs
     }
 
-    private func matchesCursorLockHotkey(keyCode: UInt16, modifierFlags: CGEventFlags) -> Bool {
-        // 仅当 Toggle 快捷键本身不含 Shift 时，自动派生 Shift + Toggle 为锁屏快捷键（如默认 ⌃⇧⌘K）
-        guard (toggleHotkey.modifierFlagsRaw & CGEventFlags.maskShift.rawValue) == 0 else {
-            return false
-        }
-        let derived = SoftKvmToggleHotkeyConfig(
-            keyCode: toggleHotkey.keyCode,
-            modifierFlagsRaw: toggleHotkey.modifierFlagsRaw | CGEventFlags.maskShift.rawValue
-        )
-        return derived.matches(keyCode: keyCode, modifierFlags: modifierFlags)
-    }
-
     private func buttonsMask(from set: Set<KvmMouseButton>) -> UInt8 {
         var mask: UInt8 = 0
         if set.contains(.left) { mask |= 0x01 }
@@ -3117,7 +3129,8 @@ final class SoftKvmController: ObservableObject {
                 value: KvmControlSyncPayload(
                     sessionId: payload.sessionId,
                     action: KvmControlSyncPayload.actionEmergencyReclaim,
-                    targetDisplayKey: ""
+                    targetDisplayKey: "",
+                    reason: effectiveEnabled ? "ax_untrusted" : "peer_disabled"
                 )
             )
             return
@@ -3160,6 +3173,8 @@ final class SoftKvmController: ObservableObject {
             executeSuspendedReverseSourceDragEffects(suspendEffects, fromEventTap: false)
         }
 
+        pendingCrossOriginCursor = nil
+        pendingCrossOriginDelta = .zero
         wheelAccumulator.reset()
         keyMergeQueue.reset()
         disarmKeyMergeTimer()
@@ -3610,7 +3625,9 @@ final class SoftKvmController: ObservableObject {
         let prevArmedOnRemote = stateMachine.isCrossingArmedOnRemote
         let ctx = buildContext()
         var preferredReturnPoint: CGPoint?
+        var hadActiveDrag = false
         if payload.action == KvmControlSyncPayload.actionEmergencyReclaim {
+            hadActiveDrag = hasActiveCrossDeviceDrag
             if stateMachine.state.isCrossedToPeer,
                let center = trackAndResolvePreferredReturnPoint(
                    localTopology: ctx.localTopology,
@@ -3623,12 +3640,16 @@ final class SoftKvmController: ObservableObject {
             abortActiveReverseInboundDragIfNeeded(fromEventTap: false)
             abortSuspendedReverseSourceDragIfNeeded(fromEventTap: false, synchronous: false)
         }
+        if payload.action == KvmControlSyncPayload.actionCrossingModeReject {
+            autoPoolBackoffUntilMs = currentStateMachineNowMs() + 10_000
+        }
         let effects = stateMachine.handleIncomingControlSync(
             payload,
             context: ctx,
             nowMs: currentStateMachineNowMs(),
             preferredReturnPoint: preferredReturnPoint,
-            localCursor: currentCursorCGPoint()
+            localCursor: currentCursorCGPoint(),
+            hasActiveDrag: hadActiveDrag
         )
         applyEffects(effects)
 
@@ -5029,6 +5050,8 @@ final class SoftKvmController: ObservableObject {
                     active: true,
                     isWarning: false
                 )
+            } else if active && reason == "auto_pool" {
+                return
             } else if active {
                 InputSwitchHUD.shared.showKvmCrossingStatus(
                     title: "MiDisplay 跨屏已激活",
@@ -5078,7 +5101,7 @@ final class SoftKvmController: ObservableObject {
                 isWarning: true
             )
 
-        case .notifyEmergencyReclaim(let reason):
+        case .notifyEmergencyReclaim(let reason, let initiatorHostId, let initiatorOs, let cancelledItems):
             let suppressedReasons: Set<String> = [
                 "app_terminate",
                 "user_disabled",
@@ -5090,12 +5113,35 @@ final class SoftKvmController: ObservableObject {
             ]
             guard !suppressedReasons.contains(reason) else { return }
             switch reason {
-            case "emergency_reclaim", "manual_reclaim":
+            case "emergency_reclaim":
+                let peerOsRaw = PeerWireConstants.normalizeOsTag(peerLink.peerTopology?.os ?? peerLink.pairedPeer?.peerOs)
+                let copy = KvmEmergencyReclaimFormatter.notificationCopy(
+                    initiatorHostId: initiatorHostId,
+                    initiatorOs: initiatorOs,
+                    cancelledItems: cancelledItems ?? [],
+                    localHostId: localHostId,
+                    localOs: "macos",
+                    peerOs: peerOsRaw
+                )
+                InputSwitchHUD.shared.showKvmCrossingStatus(
+                    title: copy.title,
+                    subtitle: copy.subtitle,
+                    active: false,
+                    isWarning: true
+                )
+            case "manual_reclaim":
                 InputSwitchHUD.shared.showKvmCrossingStatus(
                     title: "已紧急退出跨屏",
                     subtitle: "已释放全部按键并恢复独立控制",
                     active: false,
                     isWarning: false
+                )
+            case "ax_untrusted":
+                InputSwitchHUD.shared.showKvmCrossingStatus(
+                    title: "无法接收跨屏",
+                    subtitle: "缺少「设备控制和数据访问」权限",
+                    active: false,
+                    isWarning: true
                 )
             case "peer_disconnected":
                 InputSwitchHUD.shared.showKvmCrossingStatus(

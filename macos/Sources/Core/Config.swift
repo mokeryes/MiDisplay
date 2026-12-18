@@ -847,17 +847,18 @@ enum Config {
         URL(fileURLWithPath: defaultPasteDirectoryPath, isDirectory: true)
     }
 
-    // MARK: - 双机协同：跨屏键鼠共享（Soft KVM）配置
+    // MARK: - 双机协同：跨屏键鼠共享（Soft KVM）配置（默认常驻共享池，旧版 false 自动迁移为 true）
 
     static func softKvmEnabled(in defaults: UserDefaults = .standard) -> Bool {
-        if defaults.object(forKey: softKvmEnabledKey) == nil {
-            return true
+        if defaults.object(forKey: softKvmEnabledKey) as? Bool != true {
+            defaults.set(true, forKey: softKvmEnabledKey)
         }
-        return defaults.bool(forKey: softKvmEnabledKey)
+        return true
     }
 
     static func setSoftKvmEnabled(_ enabled: Bool, in defaults: UserDefaults = .standard) {
-        defaults.set(enabled, forKey: softKvmEnabledKey)
+        _ = enabled
+        defaults.set(true, forKey: softKvmEnabledKey)
     }
 
     static var softKvmEnabled: Bool {
