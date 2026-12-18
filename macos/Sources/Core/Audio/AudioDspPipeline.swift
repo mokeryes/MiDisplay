@@ -57,6 +57,22 @@ public final class LockFreeAudioRingBuffer {
         Double(availableToReadFrames) * 1000.0 / sampleRate
     }
 
+    /// 线程安全只读当前写入游标（单调递增），供控制面记录“槽位复用时刻的分界游标”，
+    /// 让 RT 消费线程仅排空该时刻之前的旧帧而不碰 `writeCursor`。
+    public var currentWriteCursor: UInt64 {
+        loadAcquire(writeCursor)
+    }
+
+    /// Consumer-only RT-safe 排空早于 `targetWriteCursor` 的旧帧（不修改 `writeCursor`，严守 SPSC 单写者不变式）。
+    public func advanceReadCursorAtLeast(to targetWriteCursor: UInt64) {
+        let r = readCursor.pointee
+        if Int64(bitPattern: targetWriteCursor &- r) > 0 {
+            let w = loadAcquire(writeCursor)
+            let clamped = Int64(bitPattern: targetWriteCursor &- w) > 0 ? w : targetWriteCursor
+            storeRelease(readCursor, value: clamped)
+        }
+    }
+
     public func reset() {
         storeRelease(readCursor, value: 0)
         storeRelease(writeCursor, value: 0)

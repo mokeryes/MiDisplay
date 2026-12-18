@@ -63,6 +63,41 @@ private struct MockCatalogReaderForCache: SystemAudioCatalogReading {
     func writeHardwareMute(deviceId: AudioDeviceID, muted: Bool) -> Bool { true }
 }
 
+private final class MutableMockCatalogReader: SystemAudioCatalogReading, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _endpoints: [LocalAudioEndpointSnapshot]
+    private var _defaultUid: String?
+
+    init(endpoints: [LocalAudioEndpointSnapshot], defaultUid: String?) {
+        self._endpoints = endpoints
+        self._defaultUid = defaultUid
+    }
+
+    func setDefaultUid(_ uid: String?) {
+        lock.lock()
+        _defaultUid = uid
+        lock.unlock()
+    }
+
+    func readAllEndpoints() -> [LocalAudioEndpointSnapshot] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _endpoints
+    }
+
+    func readDefaultOutputDeviceUid() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _defaultUid
+    }
+
+    func readEndpointVolumeAndMute(deviceId: AudioDeviceID) -> (volumePercent: Int, isMuted: Bool, supportsHardwareVolume: Bool) {
+        (100, false, false)
+    }
+    func writeHardwareVolume(deviceId: AudioDeviceID, volumePercent: Int) -> Bool { true }
+    func writeHardwareMute(deviceId: AudioDeviceID, muted: Bool) -> Bool { true }
+}
+
 func runAudioHalLifecycleAndLoggingTests() {
     print("AudioHalLifecycleAndLoggingTests:")
 
@@ -280,5 +315,332 @@ func runAudioHalLifecycleAndLoggingTests() {
         print("  ✓ SystemAudioOutputMonitor 零 HAL 缓存默认设备 UID 与后台异步目录刷新")
     }
 
-    print("✅ 全部 6 项 AudioHalLifecycleAndLoggingTests 单元测试通过")
+    // 7. [MAC-P0-1] Anti-embarrassment bypass gating & default-output switch catalog notification
+    do {
+        // Case A: activeLocalOutputs is empty AND transient degraded output exists -> MUST stay in ManagedMixerGraph (false)
+        halAssert(
+            !AudioBypassPolicy.shouldUseDirectHardwareBypass(
+                hasIncomingRemoteStreams: false,
+                hasRemoteSubscribersToLocalSystemAudio: false,
+                activeLocalOutputGlobalIds: [],
+                systemDefaultOutputGlobalId: "mac::builtin",
+                localHostSourceVolume: 100,
+                localHostSourceMuted: false,
+                defaultOutputSupportsHardwareMute: true,
+                hasTransientDegradedOutputs: true
+            ),
+            "Transient degraded outputs must block DirectHardwareBypass so ProcessTap stays active"
+        )
+
+        // Case B: activeLocalOutputs is empty AND default output lacks hardware mute (e.g. pureSoftwareDigital display) -> MUST stay false
+        halAssert(
+            !AudioBypassPolicy.shouldUseDirectHardwareBypass(
+                hasIncomingRemoteStreams: false,
+                hasRemoteSubscribersToLocalSystemAudio: false,
+                activeLocalOutputGlobalIds: [],
+                systemDefaultOutputGlobalId: "mac::hdmi-soft",
+                localHostSourceVolume: 100,
+                localHostSourceMuted: false,
+                defaultOutputSupportsHardwareMute: false,
+                hasTransientDegradedOutputs: false
+            ),
+            "Default output without hardware mute must block DirectHardwareBypass when all outputs are muted"
+        )
+
+        // Case C: activeLocalOutputs is empty, NO transient degraded outputs, default supports hardware mute -> bypass allowed (HW mute guards silence)
+        halAssert(
+            AudioBypassPolicy.shouldUseDirectHardwareBypass(
+                hasIncomingRemoteStreams: false,
+                hasRemoteSubscribersToLocalSystemAudio: false,
+                activeLocalOutputGlobalIds: [],
+                systemDefaultOutputGlobalId: "mac::builtin",
+                localHostSourceVolume: 100,
+                localHostSourceMuted: false,
+                defaultOutputSupportsHardwareMute: true,
+                hasTransientDegradedOutputs: false
+            ),
+            "Empty outputs with hardware-mutable default and no transient degraded outputs may bypass"
+        )
+
+        // Verify SystemAudioOutputMonitor.refreshCatalog triggers onCatalogChange when ONLY defaultOutputDeviceUid switches
+        let ep1 = LocalAudioEndpointSnapshot(
+            deviceId: 101, deviceUid: "uid-headphone", name: "AirPods Pro",
+            isInput: false, isOutput: true, transport: .bluetooth, supportsHardwareVolume: true
+        )
+        let ep2 = LocalAudioEndpointSnapshot(
+            deviceId: 102, deviceUid: "uid-speaker", name: "MacBook Pro Speakers",
+            isInput: false, isOutput: true, transport: .builtIn, supportsHardwareVolume: true
+        )
+        let mutableCatalog = MutableMockCatalogReader(endpoints: [ep1, ep2], defaultUid: "uid-headphone")
+        let monitor = SystemAudioOutputMonitor(
+            reader: MockOutputReaderForCache(defaultInfo: nil),
+            catalogReader: mutableCatalog,
+            attachCoreAudioCatalogListeners: false
+        )
+        let catalogNotifiedCount = LockedBox<Int>(0)
+        monitor.onCatalogChange = { _ in
+            catalogNotifiedCount.withLock { $0 += 1 }
+        }
+        // Unchanged endpoints & unchanged defaultUid -> no notification
+        _ = monitor.refreshCatalog(notifyIfChanged: true)
+        halAssert(catalogNotifiedCount.withLock { $0 == 0 }, "Unchanged catalog & defaultUid should not fire onCatalogChange")
+        // Switch ONLY defaultUid (same endpoints array) -> MUST fire onCatalogChange
+        mutableCatalog.setDefaultUid("uid-speaker")
+        _ = monitor.refreshCatalog(notifyIfChanged: true)
+        halAssert(catalogNotifiedCount.withLock { $0 == 1 }, "Default output UID change must fire onCatalogChange even when endpoint list is identical")
+        halAssert(monitor.cachedDefaultOutputDeviceUid == "uid-speaker", "cachedDefaultOutputDeviceUid must update to uid-speaker")
+        print("  ✓ [MAC-P0-1] 防外放旁路门控（瞬态降级/无硬件静音默认屏禁用旁路）与默认设备切换目录通知")
+    }
+
+    // 8. [MAC-P1-1] Topology signature zero-generation churn during volume stepping
+    do {
+        let executor = AudioHalLifecycleExecutor(label: "com.midisplay.test.topology-debounce")
+        let sinkStartEntered = DispatchSemaphore(value: 0)
+        let allowSinkFinish = DispatchSemaphore(value: 0)
+        let committed = LockedBox<Bool>(false)
+
+        let sinkA = AudioHalSinkTopologySpec(globalId: "mac::redmi", deviceId: 100, channelCount: 2, isLoudspeaker: true)
+        let sinkB = AudioHalSinkTopologySpec(globalId: "mac::airpods", deviceId: 200, channelCount: 2, isLoudspeaker: false)
+        let initialSig = AudioHalTopologySignature(
+            bypass: false,
+            wantProcessTap: true,
+            suppressNativeDirectOut: true,
+            targetSinks: [sinkB, sinkA],
+            wantLocalMicCapture: false,
+            localMicDeviceId: nil,
+            wantVirtualMicBridge: false,
+            virtualMicDeviceUid: nil
+        )
+
+        var lastDispatchedSig: AudioHalTopologySignature? = initialSig
+        let gen1 = executor.enqueueLatest { _, isCurrent in
+            sinkStartEntered.signal()
+            _ = allowSinkFinish.wait(timeout: .now() + 2.0)
+            if isCurrent() {
+                committed.withLock { $0 = true }
+            }
+        }
+        halAssert(sinkStartEntered.wait(timeout: .now() + 2.0) == .success, "In-flight HAL start should begin")
+
+        // Simulate 5 rapid volume key steps (different software gains & reversed sink input order -> identical hardware signature)
+        for _ in [40, 50, 60, 70, 80] {
+            let stepSig = AudioHalTopologySignature(
+                bypass: false,
+                wantProcessTap: true,
+                suppressNativeDirectOut: true,
+                targetSinks: [sinkA, sinkB],
+                wantLocalMicCapture: false,
+                localMicDeviceId: nil,
+                wantVirtualMicBridge: false,
+                virtualMicDeviceUid: nil
+            )
+            halAssert(stepSig == initialSig, "Topology signature must be order-independent and ignore software gain")
+            if stepSig != lastDispatchedSig {
+                lastDispatchedSig = stepSig
+                _ = executor.enqueueLatest { _, _ in }
+            }
+        }
+
+        halAssert(executor.currentGeneration == gen1, "Volume stepping must NOT advance HAL executor generation")
+        allowSinkFinish.signal()
+        halAssert(executor.waitUntilIdle(timeout: 2.0), "Executor should finish")
+        halAssert(committed.withLock { $0 }, "In-flight HAL sink start must commit uninterrupted by volume steps")
+
+        // A real topology change (e.g. removing sinkB) MUST produce a distinct signature and advance generation
+        let changedSig = AudioHalTopologySignature(
+            bypass: false,
+            wantProcessTap: true,
+            suppressNativeDirectOut: true,
+            targetSinks: [sinkA],
+            wantLocalMicCapture: false,
+            localMicDeviceId: nil,
+            wantVirtualMicBridge: false,
+            virtualMicDeviceUid: nil
+        )
+        halAssert(changedSig != initialSig, "Changing active sinks must change topology signature")
+        let gen2 = executor.enqueueLatest { _, _ in }
+        halAssert(gen2 == gen1 + 1, "Topology change must advance generation")
+        halAssert(executor.waitUntilIdle(timeout: 2.0), "Executor should drain")
+        print("  ✓ [MAC-P1-1] 拓扑签名零 generation 抖动：连续音量步进不中断在途 HAL 启动")
+    }
+
+    // 9. [MAC-P1-2] Two-stage backoff + minRemainingCooldown auto-retry recovery & wake reset
+    do {
+        let clock = MutableTestClock(start: 2000.0)
+        let backoff = AudioFailureBackoffTracker(baseDelay: 2.0, maxDelay: 32.0, nowProvider: { clock.now })
+        let sinkKey = "sink::redmi-dp"
+        let tapKey = "processTap"
+
+        // Stage 1: failure 1 (2s cooldown) -> remains transient (< 5), minRemainingCooldown reports 2.0s
+        let f1 = backoff.recordFailure(key: sinkKey, errorDescription: "0x73746F70 ('stop')")
+        halAssert(f1.failureCount == 1 && f1.failureCount < 5, "Failure 1 must stay in stage 1 transient degrade")
+        halAssert(abs((backoff.minRemainingCooldown(for: [tapKey, sinkKey]) ?? 0.0) - 2.0) < 1e-6, "minRemainingCooldown must be 2.0s")
+        halAssert(!backoff.hasExpiredDegradedEntry(for: [tapKey, sinkKey]), "Cooldown has not expired yet")
+
+        // Advance timer past 2.0s -> expired degraded entry detected -> retry succeeds on attempt 2!
+        clock.advance(by: 2.05)
+        halAssert(backoff.minRemainingCooldown(for: [tapKey, sinkKey]) == nil, "Expired entry must report nil remaining cooldown")
+        halAssert(backoff.hasExpiredDegradedEntry(for: [tapKey, sinkKey]), "Expired failure must signal coordinator to retry")
+        halAssert(backoff.canAttempt(key: sinkKey), "Retry must be allowed after timer expires")
+        halAssert(backoff.recordSuccess(key: sinkKey), "Attempt 2 success must clear transient degrade")
+        halAssert(!backoff.isDegraded(key: sinkKey), "Recovered sink must no longer be degraded")
+
+        // Stage 2: 5 consecutive failures reach persistent fallback threshold (>= 5)
+        var lastCount = 0
+        for i in 1...5 {
+            let outcome = backoff.recordFailure(key: sinkKey, errorDescription: "0x73746F70 ('stop')")
+            lastCount = outcome.failureCount
+            if i < 5 {
+                halAssert(outcome.failureCount < 5, "Attempts 1..4 stay transient")
+                clock.advance(by: outcome.cooldownSeconds + 0.05)
+            }
+        }
+        halAssert(lastCount == 5, "5th failure must reach persistent fallback threshold")
+        halAssert(!backoff.canAttempt(key: sinkKey), "Must be in 32s cooldown after 5th failure")
+
+        // Also record a shorter failure on tapKey (2s) to test minRemainingCooldown chooses smallest positive cooldown
+        _ = backoff.recordFailure(key: tapKey, errorDescription: "tap busy")
+        halAssert(abs((backoff.minRemainingCooldown(for: [sinkKey, tapKey]) ?? 0.0) - 2.0) < 1e-6, "minRemainingCooldown must select smallest positive cooldown (2.0s over 32.0s)")
+
+        // System wake / resetAll clears everything immediately
+        backoff.resetAll()
+        halAssert(backoff.canAttempt(key: sinkKey) && backoff.canAttempt(key: tapKey), "Wake resetAll must unlock immediate retry")
+        halAssert(backoff.minRemainingCooldown(for: [sinkKey, tapKey]) == nil, "No pending cooldown after resetAll")
+        print("  ✓ [MAC-P1-2] 两阶段退避、minRemainingCooldown 自动重协调恢复与第 5 次持久回退/唤醒重置")
+    }
+
+    // 10. [XPLAT-P0-1] 0x42 AudioMixerStateSync Lamport clock monotonic advance
+    do {
+        var localState = DistributedAudioMixerState()
+        var localLamportClock: UInt64 = 1
+
+        let remotePacket = AudioMixerStateSyncPacket(
+            stateEpoch: 1,
+            writerHostId: "win-host",
+            activeMicId: "win-host::mic1",
+            activeMicSelectionStamp: EntityVersionStamp(lamportSeq: 120, writerHostId: "win-host"),
+            micMuted: false,
+            micVolume: 75,
+            micStates: [
+                "win-host::mic1": VolumeMuteState(volume: 75, muted: false, stamp: EntityVersionStamp(lamportSeq: 120, writerHostId: "win-host"))
+            ],
+            micReceiverHostIds: ["win-host", "mac-host"],
+            micReceivers: ["win-host": true, "mac-host": true],
+            micReceiverStamps: ["mac-host": EntityVersionStamp(lamportSeq: 95, writerHostId: "win-host")],
+            hostStates: [
+                "win-host": VolumeMuteState(volume: 85, muted: false, stamp: EntityVersionStamp(lamportSeq: 80, writerHostId: "win-host"))
+            ],
+            outputStates: [
+                "win-host::spk1": VolumeMuteState(volume: 60, muted: false, stamp: EntityVersionStamp(lamportSeq: 145, writerHostId: "win-host"))
+            ]
+        )
+
+        halAssert(remotePacket.maxEntityLamportSeq == 145, "maxEntityLamportSeq must find highest lamportSeq across all entities (145)")
+        let merged = AudioMixerStateReducer.mergeRemoteStatePacket(local: &localState, packet: remotePacket)
+        halAssert(merged, "Remote 0x42 state should merge into empty local state")
+
+        // Verify stale stamp (e.g. if clock had only taken stateEpoch=1 -> next=2) would be rejected by LWW
+        let staleReject = AudioMixerStateReducer.selectActiveMic(
+            state: &localState,
+            globalId: "mac-host::mic2",
+            nowStamp: EntityVersionStamp(lamportSeq: 2, writerHostId: "mac-host")
+        )
+        halAssert(!staleReject.applied, "Stale lamportSeq=2 must be rejected when activeMicSelectionStamp is 120")
+
+        // Advance local clock monotonically using stateEpoch & maxEntityLamportSeq
+        localLamportClock = max(localLamportClock, remotePacket.stateEpoch, remotePacket.maxEntityLamportSeq)
+        halAssert(localLamportClock == 145, "localLamportClock must advance to 145")
+
+        localLamportClock &+= 1
+        let freshStamp = EntityVersionStamp(lamportSeq: localLamportClock, writerHostId: "mac-host")
+        halAssert(freshStamp.lamportSeq == 146 && freshStamp.lamportSeq > remotePacket.maxEntityLamportSeq, "Next stamp must strictly exceed remote max")
+
+        let applied = AudioMixerStateReducer.selectActiveMic(
+            state: &localState,
+            globalId: "mac-host::mic2",
+            nowStamp: freshStamp
+        )
+        halAssert(applied.applied && localState.activeMicGlobalId == "mac-host::mic2", "Mic switch after 0x42 clock sync must succeed")
+        print("  ✓ [XPLAT-P0-1] 0x42 全量同步 Lamport 时钟单调推进与切麦 LWW 生效")
+    }
+
+    // 11. [MAC-P2-2] Status-code-differentiated throttling, recovery prefix reset & RT slot atomic self-reset
+    do {
+        let clock = MutableTestClock(start: 3000.0)
+        let throttler = AudioLogThrottler(nowProvider: { clock.now })
+        let captured = LockedBox<[(AudioDiagnosticsLog.Level, String)]>([])
+
+        AudioDiagnosticsLog.setCustomSink({ level, msg in
+            captured.withLock { $0.append((level, msg)) }
+        }, throttler: throttler)
+        defer { AudioDiagnosticsLog.setCustomSink(nil) }
+
+        let componentKey = "sink::UID-HDMI"
+        let errNotAvail = CoreAudioDirectedRendererError.deviceNotAvailable
+        let errStop = CoreAudioDirectedRendererError.failedToStartAudioUnit(1937010544) // 0x73746F70 ('stop')
+        let tagNotAvail = AudioHalStatusFormatter.statusTag(for: errNotAvail)
+        let tagStop = AudioHalStatusFormatter.statusTag(for: errStop)
+        halAssert(tagNotAvail != tagStop, "Different error codes must produce distinct statusTags")
+        halAssert(tagStop == "0x73746F70 ('stop')", "OSStatus error tag must format hex + FourCC")
+
+        // t=3000: first deviceNotAvailable -> emitted (#1)
+        AudioDiagnosticsLog.throttledError(key: "fail::\(componentKey)::\(tagNotAvail)", minInterval: 15.0) { _ in
+            "err1 \(tagNotAvail)"
+        }
+        // t=3002: repeat deviceNotAvailable within 15s -> suppressed
+        clock.advance(by: 2.0)
+        AudioDiagnosticsLog.throttledError(key: "fail::\(componentKey)::\(tagNotAvail)", minInterval: 15.0) { _ in
+            "err1-repeat \(tagNotAvail)"
+        }
+        // t=3004: error code changes to 0x73746F70 ('stop') within 15s -> MUST emit immediately (#2)!
+        clock.advance(by: 2.0)
+        AudioDiagnosticsLog.throttledError(key: "fail::\(componentKey)::\(tagStop)", minInterval: 15.0) { _ in
+            "err2 \(tagStop)"
+        }
+        // t=3006: repeat 'stop' within 15s -> suppressed
+        clock.advance(by: 2.0)
+        AudioDiagnosticsLog.throttledError(key: "fail::\(componentKey)::\(tagStop)", minInterval: 15.0) { _ in
+            "err2-repeat \(tagStop)"
+        }
+
+        halAssert(captured.withLock { $0.count == 2 }, "Expected 2 logs (deviceNotAvailable + immediate 'stop' transition), got \(captured.withLock { $0.count })")
+
+        // Recovery clears all throttle buckets for componentKey via prefix reset -> next 'stop' at t=3008 MUST emit immediately (#3)!
+        AudioDiagnosticsLog.resetThrottle(prefix: "fail::\(componentKey)")
+        clock.advance(by: 2.0)
+        AudioDiagnosticsLog.throttledError(key: "fail::\(componentKey)::\(tagStop)", minInterval: 15.0) { suppressed in
+            "err3-after-recovery \(tagStop) suppressed=\(suppressed)"
+        }
+        let finalLogs = captured.withLock { $0 }
+        halAssert(finalLogs.count == 3, "First error after recovery throttle reset must emit immediately, got \(finalLogs.count)")
+        halAssert(finalLogs[2].1.contains("suppressed=0"), "Post-recovery error must have suppressed=0, got \(finalLogs[2].1)")
+
+        // Verify [MAC-P2-1] RT-safe atomic slot reuse self-reset drains stale frames while preserving new frames
+        let sink = CoreAudioDirectedOutputSink(deviceId: 999, deviceUid: "test-rt-slot", isLoudspeaker: false)
+        let (slotA, ringA) = try! sink.acquireSlot(forSourceId: "srcA", targetGain: 1.0, targetLevelMs: 10.0)
+        let staleSamples = [Float](repeating: 0.75, count: 64 * 2)
+        _ = ringA.write(interleavedSamples: staleSamples)
+        sink.releaseSlot(forSourceId: "srcA")
+
+        // Immediately reuse same slot with a new source & different targetLevelMs + targetGain
+        let (slotB, ringB) = try! sink.acquireSlot(forSourceId: "srcB", targetGain: 0.5, targetLevelMs: 14.0)
+        halAssert(slotA == slotB, "Released slot must be reused")
+        sink.setSourceTargetLevelMs(sourceId: "srcB", targetLevelMs: 16.0)
+        let freshSamples = [Float](repeating: 0.4, count: 64 * 2)
+        _ = ringB.write(interleavedSamples: freshSamples)
+
+        var outL = [Float](repeating: 0.0, count: 48)
+        var outR = [Float](repeating: 0.0, count: 48)
+        outL.withUnsafeMutableBufferPointer { bufL in
+            outR.withUnsafeMutableBufferPointer { bufR in
+                sink.renderFramesForTesting(left: bufL.baseAddress!, right: bufR.baseAddress!, frameCount: 48, outputChannels: 2)
+            }
+        }
+        // Expected output: ~0.4 * 0.5 = 0.2 (NOT stale 0.75 * 0.5 = 0.375)
+        let sampleMid = outL[24]
+        halAssert(abs(sampleMid - 0.2) < 0.05, "RT slot self-reset must drain stale srcA frames and render srcB at gain 0.5 (expected ~0.2, got \(sampleMid))")
+        print("  ✓ [MAC-P2-1/2] 错误码跳变穿透、恢复重置节流与 RT 槽位原子自重置排空旧帧")
+    }
+
+    print("✅ 全部 11 项 AudioHalLifecycleAndLoggingTests 单元测试通过")
 }
