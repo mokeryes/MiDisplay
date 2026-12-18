@@ -61,6 +61,9 @@ namespace MiDisplay::InputService
         static SoftKvm::InputServiceStatus QueryInputServiceStatus();
         static bool InstallOrUpdateInputService(std::wstring* outError = nullptr);
         static bool UninstallInputService(std::wstring* outError = nullptr);
+        static bool IsFirewallRulesAllowed();
+        static bool AllowFirewallRules(std::wstring* outError = nullptr);
+        static bool InstallInputServiceAndAllowFirewall(std::wstring* outError = nullptr, bool* outCancelled = nullptr);
 
     private:
         struct Impl;

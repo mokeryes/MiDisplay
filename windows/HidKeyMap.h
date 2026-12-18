@@ -341,7 +341,7 @@ namespace SoftKvm
         // 3. 当远端/虚拟键盘未填充 scanCode 时按 VK 回退匹配（优先匹配 extended 标志，再退回首个匹配）
         if (vk != 0)
         {
-            if (vk == 0x0Du && extended) return 0x0058u; // KeypadEnter
+            if (vk == 0x0Du && extended) return static_cast<uint16_t>(0x0058u); // KeypadEnter
             for (auto const& entry : kHidKeyTable)
             {
                 if (entry.vk == vk && entry.extended == extended)
