@@ -1,0 +1,921 @@
+#include "InputServiceProtocol.h"
+
+#include <array>
+#include <cstdint>
+#include <iostream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+using namespace MiDisplay::InputService;
+
+namespace
+{
+    int g_passed = 0;
+    int g_failed = 0;
+
+    void Fail(char const* expr, int line)
+    {
+        std::cerr << "  FAIL (line " << line << "): " << expr << "\n";
+        ++g_failed;
+    }
+
+#define EXPECT_TRUE(cond) do { if (!(cond)) { Fail(#cond, __LINE__); return; } } while (0)
+#define EXPECT_FALSE(cond) do { if ((cond)) { Fail("!(" #cond ")", __LINE__); return; } } while (0)
+#define EXPECT_EQ(a, b) do { if (!((a) == (b))) { Fail(#a " == " #b, __LINE__); return; } } while (0)
+
+    void RunTest(char const* name, void (*fn)())
+    {
+        int const before = g_failed;
+        fn();
+        if (g_failed == before)
+        {
+            ++g_passed;
+            std::cout << "  [PASS] " << name << "\n";
+        }
+        else
+        {
+            std::cout << "  [FAIL] " << name << "\n";
+        }
+    }
+
+    // 1. 常量与 SoftKvmProtocol 对齐核验
+    void TestConstantsAndEnums()
+    {
+        EXPECT_EQ(kFrameMagic, 0x5344494Du);
+        EXPECT_EQ(kProtocolVersion, 1u);
+        EXPECT_EQ(kFrameHeaderBytes, 20u);
+        EXPECT_EQ(kMaxPayloadBytes, 16u * 1024u);
+        EXPECT_EQ(kMaxInjectOpsPerBatch, 32u);
+        EXPECT_EQ(kMaxHookEventsPerBatch, 32u);
+        EXPECT_EQ(kMaxSeamRects, 16u);
+        EXPECT_EQ(kSelfInjectedExtraInfo, 0x4D494453ULL);
+        EXPECT_EQ(kEmergencyEscTapCount, 3u);
+        EXPECT_EQ(kEmergencyEscWindowMs, 800u);
+
+        EXPECT_EQ(kModCtrl, 0x01u);
+        EXPECT_EQ(kModAlt, 0x02u);
+        EXPECT_EQ(kModShift, 0x04u);
+        EXPECT_EQ(kModWin, 0x08u);
+
+        EXPECT_EQ(kCapInject, 1u << 0);
+        EXPECT_EQ(kCapHookRelay, 1u << 1);
+        EXPECT_EQ(kCapWinlogonDesktop, 1u << 2);
+        EXPECT_EQ(kCapUiAccess, 1u << 3);
+        EXPECT_EQ(kCapToggleHotkey, 1u << 4);
+
+        EXPECT_EQ(static_cast<uint16_t>(MessageType::Hello), 1u);
+        EXPECT_EQ(static_cast<uint16_t>(MessageType::DesktopChanged), 11u);
+        EXPECT_EQ(static_cast<uint8_t>(ClientRole::Bidirectional), 0u);
+        EXPECT_EQ(static_cast<uint8_t>(ClientRole::ControllerOnly), 2u);
+        EXPECT_EQ(static_cast<uint8_t>(DesktopKind::Unknown), 0u);
+        EXPECT_EQ(static_cast<uint8_t>(DesktopKind::Other), 4u);
+        EXPECT_EQ(static_cast<uint8_t>(CaptureMode::Idle), 0u);
+        EXPECT_EQ(static_cast<uint8_t>(CaptureMode::CalibrationActive), 3u);
+        EXPECT_EQ(static_cast<uint8_t>(InjectOpKind::MoveRelative), 1u);
+        EXPECT_EQ(static_cast<uint8_t>(InjectOpKind::KeyUpSweep), 6u);
+        EXPECT_EQ(static_cast<uint8_t>(HookEventKind::MouseMoveAbs), 1u);
+        EXPECT_EQ(static_cast<uint8_t>(HookEventKind::EmergencyEscTriggered), 8u);
+        EXPECT_EQ(static_cast<uint8_t>(ServiceUpdateState::NotInstalled), 0u);
+        EXPECT_EQ(static_cast<uint8_t>(ServiceUpdateState::IncompatibleUpdateRequired), 3u);
+    }
+
+    // 2. 帧头显式小端线格式与边界/异常校验
+    void TestFrameHeaderCodecAndBoundaries()
+    {
+        std::vector<uint8_t> const payload = { 0x11, 0x22, 0x33, 0x44, 0x55 };
+        std::vector<uint8_t> frame;
+        EXPECT_TRUE(EncodeFrame(MessageType::Ping, 0x12345678u, payload, frame, 0x00A5u));
+        EXPECT_EQ(frame.size(), kFrameHeaderBytes + payload.size());
+
+        // 验证 "MIDS" 小端魔数与显式字节序
+        EXPECT_EQ(frame[0], static_cast<uint8_t>('M'));
+        EXPECT_EQ(frame[1], static_cast<uint8_t>('I'));
+        EXPECT_EQ(frame[2], static_cast<uint8_t>('D'));
+        EXPECT_EQ(frame[3], static_cast<uint8_t>('S'));
+        EXPECT_EQ(ReadLe16(frame.data() + 4), kProtocolVersion);
+        EXPECT_EQ(ReadLe16(frame.data() + 6), static_cast<uint16_t>(MessageType::Ping));
+        EXPECT_EQ(ReadLe16(frame.data() + 8), 0x00A5u);
+        EXPECT_EQ(ReadLe16(frame.data() + 10), 0u);
+        EXPECT_EQ(ReadLe32(frame.data() + 12), 0x12345678u);
+        EXPECT_EQ(ReadLe32(frame.data() + 16), 5u);
+
+        FrameHeader hdr{};
+        std::span<const uint8_t> decodedPayload;
+        EXPECT_TRUE(DecodeFrame(frame, hdr, decodedPayload));
+        EXPECT_EQ(hdr.magic, kFrameMagic);
+        EXPECT_EQ(hdr.version, kProtocolVersion);
+        EXPECT_EQ(hdr.type, MessageType::Ping);
+        EXPECT_EQ(hdr.flags, 0x00A5u);
+        EXPECT_EQ(hdr.reserved, 0u);
+        EXPECT_EQ(hdr.seq, 0x12345678u);
+        EXPECT_EQ(hdr.payloadBytes, 5u);
+        EXPECT_EQ(decodedPayload.size(), 5u);
+        EXPECT_EQ(decodedPayload[0], 0x11u);
+        EXPECT_EQ(decodedPayload[4], 0x55u);
+
+        // 最大载荷边界允许，超 1 字节拒绝
+        std::vector<uint8_t> maxPayload(kMaxPayloadBytes, 0xABu);
+        EXPECT_TRUE(EncodeFrame(MessageType::InjectBatch, 1u, maxPayload, frame));
+        EXPECT_TRUE(DecodeFrame(frame, hdr, decodedPayload));
+        EXPECT_EQ(decodedPayload.size(), kMaxPayloadBytes);
+
+        std::vector<uint8_t> overPayload(kMaxPayloadBytes + 1u, 0xABu);
+        EXPECT_FALSE(EncodeFrame(MessageType::InjectBatch, 1u, overPayload, frame));
+
+        // 非法 MessageType 编码拒绝
+        EXPECT_FALSE(EncodeFrame(static_cast<MessageType>(0), 1u, payload, frame));
+        EXPECT_FALSE(EncodeFrame(static_cast<MessageType>(12), 1u, payload, frame));
+
+        // 截断帧头拒绝
+        EXPECT_TRUE(EncodeFrame(MessageType::Ping, 7u, payload, frame));
+        EXPECT_FALSE(DecodeFrameHeader(std::span<const uint8_t>(frame.data(), kFrameHeaderBytes - 1u), hdr));
+
+        // 截断帧体拒绝 & 多余尾部字节拒绝
+        EXPECT_FALSE(DecodeFrame(std::span<const uint8_t>(frame.data(), frame.size() - 1u), hdr, decodedPayload));
+        auto extraFrame = frame;
+        extraFrame.push_back(0x00);
+        EXPECT_FALSE(DecodeFrame(extraFrame, hdr, decodedPayload));
+
+        // 破坏 magic 拒绝
+        auto badMagic = frame;
+        badMagic[0] ^= 0xFFu;
+        EXPECT_FALSE(DecodeFrameHeader(badMagic, hdr));
+
+        // 非法版本拒绝（requireCurrentVersion = true）；version = 0 永远拒绝
+        auto badVerZero = frame;
+        WriteLe16(badVerZero.data() + 4, 0u);
+        EXPECT_FALSE(DecodeFrameHeader(badVerZero, hdr, true));
+        EXPECT_FALSE(DecodeFrameHeader(badVerZero, hdr, false));
+
+        auto futureVer = frame;
+        WriteLe16(futureVer.data() + 4, 2u);
+        EXPECT_FALSE(DecodeFrameHeader(futureVer, hdr, true));
+        EXPECT_TRUE(DecodeFrameHeader(futureVer, hdr, false));
+        EXPECT_EQ(hdr.version, 2u);
+
+        // 非法 MessageType 拒绝
+        auto badType = frame;
+        WriteLe16(badType.data() + 6, 99u);
+        EXPECT_FALSE(DecodeFrameHeader(badType, hdr));
+
+        // 帧头声明超大 payloadBytes 拒绝
+        auto hugeLen = frame;
+        WriteLe32(hugeLen.data() + 16, kMaxPayloadBytes + 1u);
+        EXPECT_FALSE(DecodeFrameHeader(hugeLen, hdr));
+    }
+
+    // 3. Hello / HelloAck / Ping / Pong / DesktopChanged / EmergencyUnlock / KeyUpSweep 编解码
+    void TestControlMessageCodecs()
+    {
+        // Hello
+        HelloPayload hello{};
+        hello.clientPid = 4242u;
+        CopyFixedString("1.9.0-beta.2", hello.clientVersion);
+        hello.role = ClientRole::Bidirectional;
+
+        std::vector<uint8_t> buf;
+        EXPECT_TRUE(EncodeHello(hello, buf));
+        HelloPayload helloOut{};
+        EXPECT_TRUE(DecodeHello(buf, helloOut));
+        EXPECT_EQ(helloOut, hello);
+        EXPECT_EQ(ReadFixedStringView(helloOut.clientVersion), std::string_view("1.9.0-beta.2"));
+
+        // Hello 非法 role / 截断 / 多余字节
+        auto badHello = buf;
+        badHello.back() = 9u;
+        EXPECT_FALSE(DecodeHello(badHello, helloOut));
+        EXPECT_FALSE(DecodeHello(std::span<const uint8_t>(buf.data(), buf.size() - 1u), helloOut));
+        auto extraHello = buf;
+        extraHello.push_back(0u);
+        EXPECT_FALSE(DecodeHello(extraHello, helloOut));
+        hello.role = static_cast<ClientRole>(7u);
+        EXPECT_FALSE(EncodeHello(hello, buf));
+
+        // HelloAck（包含完整 64 字符 SHA-256 哈希，无截断）
+        std::string_view const sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        HelloAckPayload ack{};
+        ack.protocolVersion = kProtocolVersion;
+        ack.helperPid = 8888u;
+        ack.uiAccessActive = true;
+        ack.currentDesktopKind = DesktopKind::Winlogon;
+        ack.desktopAttached = true;
+        CopyFixedString(sha, ack.serviceSha256);
+        ack.capabilityFlags = kCapInject | kCapHookRelay | kCapWinlogonDesktop | kCapUiAccess | kCapToggleHotkey;
+
+        EXPECT_TRUE(EncodeHelloAck(ack, buf));
+        HelloAckPayload ackOut{};
+        EXPECT_TRUE(DecodeHelloAck(buf, ackOut));
+        EXPECT_EQ(ackOut, ack);
+        EXPECT_EQ(ReadFixedStringView(ackOut.serviceSha256), sha);
+
+        // HelloAck 非法 bool / desktopKind / 截断
+        auto badAckBool = buf;
+        badAckBool[8] = 2u; // uiAccessActive
+        EXPECT_FALSE(DecodeHelloAck(badAckBool, ackOut));
+        auto badAckDesk = buf;
+        badAckDesk[9] = 99u; // currentDesktopKind
+        EXPECT_FALSE(DecodeHelloAck(badAckDesk, ackOut));
+        EXPECT_FALSE(DecodeHelloAck(std::span<const uint8_t>(buf.data(), buf.size() - 1u), ackOut));
+
+        // Ping / Pong
+        PingPayload ping{ 0x0000123456789ABCu };
+        EXPECT_TRUE(EncodePing(ping, buf));
+        PingPayload pingOut{};
+        EXPECT_TRUE(DecodePing(buf, pingOut));
+        EXPECT_EQ(pingOut, ping);
+        EXPECT_FALSE(DecodePing(std::span<const uint8_t>(buf.data(), 7u), pingOut));
+
+        PongPayload pong{ 0xFEDCBA9876543210ULL };
+        EXPECT_TRUE(EncodePong(pong, buf));
+        PongPayload pongOut{};
+        EXPECT_TRUE(DecodePong(buf, pongOut));
+        EXPECT_EQ(pongOut, pong);
+        buf.push_back(0u);
+        EXPECT_FALSE(DecodePong(buf, pongOut));
+
+        // RequestEmergencyUnlock / RequestKeyUpSweep（支持 4B sessionId 与空载荷兼容）
+        RequestEmergencyUnlockPayload unlock{ 77u };
+        EXPECT_TRUE(EncodeRequestEmergencyUnlock(unlock, buf));
+        RequestEmergencyUnlockPayload unlockOut{};
+        EXPECT_TRUE(DecodeRequestEmergencyUnlock(buf, unlockOut));
+        EXPECT_EQ(unlockOut, unlock);
+        EXPECT_TRUE(DecodeRequestEmergencyUnlock({}, unlockOut));
+        EXPECT_EQ(unlockOut.sessionId, 0u);
+        std::array<uint8_t, 2> badShort = { 1, 2 };
+        EXPECT_FALSE(DecodeRequestEmergencyUnlock(badShort, unlockOut));
+
+        RequestKeyUpSweepPayload sweep{ 99u };
+        EXPECT_TRUE(EncodeRequestKeyUpSweep(sweep, buf));
+        RequestKeyUpSweepPayload sweepOut{};
+        EXPECT_TRUE(DecodeRequestKeyUpSweep(buf, sweepOut));
+        EXPECT_EQ(sweepOut, sweep);
+        EXPECT_TRUE(DecodeRequestKeyUpSweep({}, sweepOut));
+        EXPECT_EQ(sweepOut.sessionId, 0u);
+        EXPECT_FALSE(DecodeRequestKeyUpSweep(badShort, sweepOut));
+
+        // DesktopChanged
+        DesktopChangedPayload dc{ DesktopKind::ScreenSaver, true, true };
+        EXPECT_TRUE(EncodeDesktopChanged(dc, buf));
+        DesktopChangedPayload dcOut{};
+        EXPECT_TRUE(DecodeDesktopChanged(buf, dcOut));
+        EXPECT_EQ(dcOut, dc);
+        auto badDc = buf;
+        badDc[0] = 5u;
+        EXPECT_FALSE(DecodeDesktopChanged(badDc, dcOut));
+        badDc = buf;
+        badDc[2] = 3u;
+        EXPECT_FALSE(DecodeDesktopChanged(badDc, dcOut));
+    }
+
+    // 4. InjectBatch / InjectAck / UpdateCapturePolicy / HookEventBatch 编解码与上限拒绝
+    void TestBatchAndPolicyCodecs()
+    {
+        std::vector<uint8_t> buf;
+
+        // InjectBatch：含负数坐标、最大批量 32
+        InjectBatchPayload batch{};
+        batch.sessionId = 1001u;
+        batch.requestCursorSample = true;
+        batch.opCount = kMaxInjectOpsPerBatch;
+        for (uint32_t i = 0; i < kMaxInjectOpsPerBatch; ++i)
+        {
+            batch.ops[i].kind = static_cast<InjectOpKind>((i % 6u) + 1u);
+            batch.ops[i].param1 = -static_cast<int32_t>(i * 10u + 1u);
+            batch.ops[i].param2 = static_cast<int32_t>(i * 20u);
+            batch.ops[i].param3 = -120;
+            batch.ops[i].flags = i;
+        }
+        EXPECT_TRUE(EncodeInjectBatch(batch, buf));
+        InjectBatchPayload batchOut{};
+        EXPECT_TRUE(DecodeInjectBatch(buf, batchOut));
+        EXPECT_EQ(batchOut, batch);
+
+        // 完整帧封装端到端往返
+        std::vector<uint8_t> frame;
+        EXPECT_TRUE(EncodeFrame(MessageType::InjectBatch, 42u, buf, frame));
+        FrameHeader hdr{};
+        std::span<const uint8_t> framePayload;
+        EXPECT_TRUE(DecodeFrame(frame, hdr, framePayload));
+        EXPECT_EQ(hdr.type, MessageType::InjectBatch);
+        EXPECT_EQ(hdr.seq, 42u);
+        InjectBatchPayload batchFromFrame{};
+        EXPECT_TRUE(DecodeInjectBatch(framePayload, batchFromFrame));
+        EXPECT_EQ(batchFromFrame, batch);
+
+        // opCount > kMaxInjectOpsPerBatch 拒绝（编码与解码）
+        InjectBatchPayload overBatch = batch;
+        overBatch.opCount = kMaxInjectOpsPerBatch + 1u;
+        EXPECT_FALSE(EncodeInjectBatch(overBatch, buf));
+
+        EXPECT_TRUE(EncodeInjectBatch(batch, buf));
+        auto badCountBuf = buf;
+        WriteLe32(badCountBuf.data() + 5, kMaxInjectOpsPerBatch + 1u);
+        EXPECT_FALSE(DecodeInjectBatch(badCountBuf, batchOut));
+
+        // 非法 InjectOpKind (0 / 7) 拒绝
+        auto badOpKindBuf = buf;
+        badOpKindBuf[9] = 0u;
+        EXPECT_FALSE(DecodeInjectBatch(badOpKindBuf, batchOut));
+        badOpKindBuf[9] = 7u;
+        EXPECT_FALSE(DecodeInjectBatch(badOpKindBuf, batchOut));
+
+        // 截断拒绝
+        EXPECT_FALSE(DecodeInjectBatch(std::span<const uint8_t>(buf.data(), buf.size() - 1u), batchOut));
+
+        // InjectAck（含负坐标）
+        InjectAckPayload iack{};
+        iack.seq = 42u;
+        iack.cursorX = -1920;
+        iack.cursorY = -1080;
+        iack.cursorOk = true;
+        iack.desktopKind = DesktopKind::Default;
+        iack.desktopAttached = true;
+        iack.sendOkCount = 31u;
+        iack.sendFailCount = 1u;
+        iack.maxSendUs = 1450u;
+        EXPECT_TRUE(EncodeInjectAck(iack, buf));
+        InjectAckPayload iackOut{};
+        EXPECT_TRUE(DecodeInjectAck(buf, iackOut));
+        EXPECT_EQ(iackOut, iack);
+        auto badIack = buf;
+        badIack[13] = 8u; // invalid DesktopKind
+        EXPECT_FALSE(DecodeInjectAck(badIack, iackOut));
+
+        // UpdateCapturePolicy（含最大 16 个 seamRects 与负坐标）
+        UpdateCapturePolicyPayload pol{};
+        pol.mode = CaptureMode::CrossedToPeer;
+        pol.hookRelayEnabled = true;
+        pol.toggleVk = 0x4Bu; // 'K'
+        pol.toggleModifiersMask = kModCtrl | kModAlt;
+        pol.clipEnabled = true;
+        pol.clipRect = RectI32{ -1920, -200, 3840, 2160 };
+        pol.seamRectCount = kMaxSeamRects;
+        for (uint32_t i = 0; i < kMaxSeamRects; ++i)
+        {
+            pol.seamRects[i] = RectI32{ -10 * static_cast<int32_t>(i), 0, 100, 1080 };
+        }
+        EXPECT_TRUE(EncodeUpdateCapturePolicy(pol, buf));
+        UpdateCapturePolicyPayload polOut{};
+        EXPECT_TRUE(DecodeUpdateCapturePolicy(buf, polOut));
+        EXPECT_EQ(polOut, pol);
+
+        // seamRectCount > kMaxSeamRects 拒绝
+        auto overPol = pol;
+        overPol.seamRectCount = kMaxSeamRects + 1u;
+        EXPECT_FALSE(EncodeUpdateCapturePolicy(overPol, buf));
+        EXPECT_TRUE(EncodeUpdateCapturePolicy(pol, buf));
+        auto badSeamBuf = buf;
+        WriteLe32(badSeamBuf.data() + 25, kMaxSeamRects + 1u);
+        EXPECT_FALSE(DecodeUpdateCapturePolicy(badSeamBuf, polOut));
+
+        // 非法 CaptureMode 拒绝
+        auto badModeBuf = buf;
+        badModeBuf[0] = 9u;
+        EXPECT_FALSE(DecodeUpdateCapturePolicy(badModeBuf, polOut));
+
+        // HookEventBatch（最大 32 条）
+        HookEventBatchPayload hb{};
+        hb.eventCount = kMaxHookEventsPerBatch;
+        for (uint32_t i = 0; i < kMaxHookEventsPerBatch; ++i)
+        {
+            hb.events[i].kind = static_cast<HookEventKind>((i % 8u) + 1u);
+            hb.events[i].x = -500 + static_cast<int32_t>(i);
+            hb.events[i].y = 1000 - static_cast<int32_t>(i);
+            hb.events[i].dx = -3;
+            hb.events[i].dy = 7;
+            hb.events[i].code = 0x41u + (i % 26u);
+            hb.events[i].flags = kHookKeyFlagExtended;
+            hb.events[i].timestampMs = 1700000000000ULL + i;
+        }
+        EXPECT_TRUE(EncodeHookEventBatch(hb, buf));
+        HookEventBatchPayload hbOut{};
+        EXPECT_TRUE(DecodeHookEventBatch(buf, hbOut));
+        EXPECT_EQ(hbOut, hb);
+
+        // eventCount > kMaxHookEventsPerBatch & 非法 HookEventKind 拒绝
+        auto overHb = hb;
+        overHb.eventCount = kMaxHookEventsPerBatch + 1u;
+        EXPECT_FALSE(EncodeHookEventBatch(overHb, buf));
+
+        EXPECT_TRUE(EncodeHookEventBatch(hb, buf));
+        auto badHbCount = buf;
+        WriteLe32(badHbCount.data(), kMaxHookEventsPerBatch + 1u);
+        EXPECT_FALSE(DecodeHookEventBatch(badHbCount, hbOut));
+
+        auto badHbKind = buf;
+        badHbKind[4] = 9u;
+        EXPECT_FALSE(DecodeHookEventBatch(badHbKind, hbOut));
+        EXPECT_FALSE(DecodeHookEventBatch(std::span<const uint8_t>(buf.data(), buf.size() - 5u), hbOut));
+    }
+
+    // 5. 受信任客户端路径规范化与安全攻击绕过测试
+    void TestTrustedClientPathSecurity()
+    {
+        std::string norm;
+
+        // 正常路径与前缀/斜杠/大小写规范化
+        EXPECT_TRUE(NormalizeTrustedClientPath(
+            R"(C:\Program Files\MiDisplay\MiDisplay.exe)", norm));
+        EXPECT_EQ(norm, R"(C:\Program Files\MiDisplay\MiDisplay.exe)");
+
+        EXPECT_TRUE(NormalizeTrustedClientPath(
+            R"(\\?\c:\Program Files\MiDisplay\MiDisplay.exe)", norm));
+        EXPECT_EQ(norm, R"(C:\Program Files\MiDisplay\MiDisplay.exe)");
+
+        EXPECT_TRUE(NormalizeTrustedClientPath(
+            "d:/Apps//MiDisplay///midisplay.EXE", norm));
+        EXPECT_EQ(norm, R"(D:\Apps\MiDisplay\midisplay.EXE)");
+
+        EXPECT_TRUE(NormalizeTrustedClientPath(R"(C:\MiDisplay.exe)", norm));
+        EXPECT_EQ(norm, R"(C:\MiDisplay.exe)");
+
+        // UTF-8 中文目录名允许
+        EXPECT_TRUE(NormalizeTrustedClientPath(
+            "C:\\\xE7\x94\xA8\xE6\x88\xB7\\MiDisplay\\MiDisplay.exe", norm));
+
+        // 匹配测试（忽略 ASCII 大小写、统一前缀与分隔符）
+        EXPECT_TRUE(NormalizeAndMatchTrustedClientPath(
+            R"(\\?\C:\Program Files\MiDisplay\MIDISPLAY.EXE)",
+            "c:/program files//midisplay/MiDisplay.exe"));
+        EXPECT_FALSE(NormalizeAndMatchTrustedClientPath(
+            R"(C:\Program Files\MiDisplay\MiDisplay.exe)",
+            R"(D:\Program Files\MiDisplay\MiDisplay.exe)"));
+        EXPECT_FALSE(NormalizeAndMatchTrustedClientPath(
+            R"(C:\Temp\MiDisplay.exe)",
+            R"(C:\Program Files\MiDisplay\MiDisplay.exe)"));
+
+        // 攻击与绕过样本全部必须拒绝
+        char const* const kRejectedPaths[] = {
+            "",
+            "MiDisplay.exe",
+            R"(.\MiDisplay.exe)",
+            R"(\Program Files\MiDisplay\MiDisplay.exe)",
+            R"(C:Program Files\MiDisplay\MiDisplay.exe)",
+            R"(C:\)",
+            R"(\\?\C:)",
+            R"(\\?\C:\)",
+            // 普通 UNC 与扩展 UNC
+            R"(\\attacker\share\MiDisplay.exe)",
+            "//attacker/share/MiDisplay.exe",
+            R"(\\?\UNC\attacker\share\MiDisplay.exe)",
+            R"(\\?\unc\attacker\share\MiDisplay.exe)",
+            // 设备命名空间与 Volume GUID
+            R"(\\.\C:\Program Files\MiDisplay\MiDisplay.exe)",
+            R"(\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\MiDisplay.exe)",
+            // 目录穿越 "." / ".."
+            R"(C:\Program Files\.\MiDisplay\MiDisplay.exe)",
+            R"(C:\Program Files\MiDisplay\..\Evil\MiDisplay.exe)",
+            R"(C:\Program Files\MiDisplay\..\MiDisplay\MiDisplay.exe)",
+            // Windows 尾随点与尾随空格绕过
+            R"(C:\Program Files\MiDisplay\MiDisplay.exe.)",
+            R"(C:\Program Files\MiDisplay\MiDisplay.exe )",
+            R"(C:\Program Files.\MiDisplay\MiDisplay.exe)",
+            R"(C:\Program Files \MiDisplay\MiDisplay.exe)",
+            R"(C:\Program Files\MiDisplay.\MiDisplay.exe)",
+            // NTFS ADS（备用数据流）
+            R"(C:\Program Files\MiDisplay\MiDisplay.exe:stream)",
+            R"(C:\Program Files\MiDisplay\MiDisplay.exe::$DATA)",
+            R"(C:\Program Files\MiDisplay:ads\MiDisplay.exe)",
+            // 尾随分隔符与非法文件名
+            R"(C:\Program Files\MiDisplay\MiDisplay.exe\)",
+            R"(C:\Program Files\MiDisplay\MiDisplay.exe/)",
+            R"(C:\Program Files\MiDisplay\NotMiDisplay.exe)",
+            R"(C:\Program Files\MiDisplay\MiDisplay.exe.bat)",
+            // 控制字符
+            "C:\\Program Files\\MiDisplay\n\\MiDisplay.exe",
+            "C:\\Program Files\\MiDisplay\t\\MiDisplay.exe",
+            "C:\\Program Files\\MiDisplay\r\\MiDisplay.exe",
+            "C:\\Program Files\\MiDisplay\x7F\\MiDisplay.exe",
+        };
+
+        for (char const* bad : kRejectedPaths)
+        {
+            EXPECT_FALSE(NormalizeTrustedClientPath(bad, norm));
+            EXPECT_TRUE(norm.empty());
+            // 即使两端完全相同，非法路径也必须匹配失败
+            EXPECT_FALSE(NormalizeAndMatchTrustedClientPath(bad, bad));
+        }
+
+        // 内嵌 NUL 字节拒绝
+        std::string embeddedNul = R"(C:\Program Files\MiDisplay\MiDisplay.exe)";
+        embeddedNul.push_back('\0');
+        embeddedNul += "extra";
+        EXPECT_FALSE(NormalizeTrustedClientPath(embeddedNul, norm));
+    }
+
+    // 6. 桌面名称分类器测试
+    void TestClassifyDesktopName()
+    {
+        EXPECT_EQ(ClassifyDesktopName(""), DesktopKind::Unknown);
+        EXPECT_EQ(ClassifyDesktopName("Default"), DesktopKind::Default);
+        EXPECT_EQ(ClassifyDesktopName("default"), DesktopKind::Default);
+        EXPECT_EQ(ClassifyDesktopName("DEFAULT"), DesktopKind::Default);
+        EXPECT_EQ(ClassifyDesktopName("Winlogon"), DesktopKind::Winlogon);
+        EXPECT_EQ(ClassifyDesktopName("winlogon"), DesktopKind::Winlogon);
+        EXPECT_EQ(ClassifyDesktopName("WINLOGON"), DesktopKind::Winlogon);
+        EXPECT_EQ(ClassifyDesktopName("Screen-saver"), DesktopKind::ScreenSaver);
+        EXPECT_EQ(ClassifyDesktopName("screen-saver"), DesktopKind::ScreenSaver);
+        EXPECT_EQ(ClassifyDesktopName("ScreenSaver"), DesktopKind::ScreenSaver);
+        EXPECT_EQ(ClassifyDesktopName("SCREENSAVER"), DesktopKind::ScreenSaver);
+        EXPECT_EQ(ClassifyDesktopName("Service-0x0-3e7$"), DesktopKind::Other);
+        EXPECT_EQ(ClassifyDesktopName("WinSta0\\Default"), DesktopKind::Other);
+    }
+
+    // 7. ControllerHookPolicyEngine：自注入豁免与四模式键鼠路由
+    void TestHookEngineSelfInjectedAndModes()
+    {
+        ControllerHookPolicyEngine engine;
+        UpdateCapturePolicyPayload pol{};
+        pol.mode = CaptureMode::CrossedToPeer;
+        pol.hookRelayEnabled = true;
+        pol.toggleVk = 0x4Bu; // 'K'
+        pol.toggleModifiersMask = kModCtrl | kModAlt;
+        pol.clipEnabled = true;
+        engine.ApplyPolicy(pol);
+
+        // 自注入鼠标与键盘事件：无条件放行且不发事件、不污染修饰键与 Esc 计数
+        RawMouseInput selfMouse{};
+        selfMouse.kind = HookEventKind::MouseMoveAbs;
+        selfMouse.x = 500;
+        selfMouse.y = 400;
+        selfMouse.extraInfo = kSelfInjectedExtraInfo;
+        auto dm = engine.OnMouse(selfMouse);
+        EXPECT_FALSE(dm.consume);
+        EXPECT_FALSE(dm.emitEvent);
+        EXPECT_FALSE(dm.requestLocalUnclip);
+
+        RawKeyInput selfMod{};
+        selfMod.vk = kVkLControl;
+        selfMod.isKeyDown = true;
+        selfMod.extraInfo = kSelfInjectedExtraInfo;
+        auto dk = engine.OnKey(selfMod);
+        EXPECT_FALSE(dk.consume);
+        EXPECT_FALSE(dk.emitEvent);
+        EXPECT_EQ(engine.ActiveModifiersMask(), 0u);
+
+        // CrossedToPeer：物理鼠标和键盘全部消费并生成事件
+        RawMouseInput physMouse{};
+        physMouse.kind = HookEventKind::MouseMoveRel;
+        physMouse.x = 120;
+        physMouse.y = 340;
+        physMouse.dx = 15;
+        physMouse.dy = -8;
+        physMouse.buttonOrWheel = 0u;
+        physMouse.flags = 0x10u;
+        physMouse.timestampMs = 5000u;
+        dm = engine.OnMouse(physMouse);
+        EXPECT_TRUE(dm.consume);
+        EXPECT_TRUE(dm.emitEvent);
+        EXPECT_FALSE(dm.requestLocalUnclip);
+        EXPECT_EQ(dm.event.kind, HookEventKind::MouseMoveRel);
+        EXPECT_EQ(dm.event.x, 120);
+        EXPECT_EQ(dm.event.y, 340);
+        EXPECT_EQ(dm.event.dx, 15);
+        EXPECT_EQ(dm.event.dy, -8);
+        EXPECT_EQ(dm.event.timestampMs, 5000u);
+
+        RawKeyInput physKey{};
+        physKey.vk = 0x41u; // 'A'
+        physKey.scanCode = 0x1Eu;
+        physKey.isKeyDown = true;
+        physKey.isExtended = true;
+        physKey.timestampMs = 5005u;
+        dk = engine.OnKey(physKey);
+        EXPECT_TRUE(dk.consume);
+        EXPECT_TRUE(dk.emitEvent);
+        EXPECT_EQ(dk.event.kind, HookEventKind::KeyDown);
+        EXPECT_EQ(dk.event.code, 0x41u);
+        EXPECT_EQ(dk.event.dx, 0x1E);
+        EXPECT_EQ(dk.event.flags, kHookKeyFlagExtended);
+        EXPECT_EQ(dk.event.timestampMs, 5005u);
+
+        physKey.isKeyDown = false;
+        physKey.isExtended = false;
+        dk = engine.OnKey(physKey);
+        EXPECT_TRUE(dk.consume);
+        EXPECT_TRUE(dk.emitEvent);
+        EXPECT_EQ(dk.event.kind, HookEventKind::KeyUp);
+        EXPECT_EQ(dk.event.flags, 0u);
+
+        // CrossingArmed：放行本地键鼠，鼠标发事件，键盘不发事件
+        pol.mode = CaptureMode::CrossingArmed;
+        pol.clipEnabled = false;
+        engine.ApplyPolicy(pol);
+        dm = engine.OnMouse(physMouse);
+        EXPECT_FALSE(dm.consume);
+        EXPECT_TRUE(dm.emitEvent);
+        dk = engine.OnKey(physKey);
+        EXPECT_FALSE(dk.consume);
+        EXPECT_FALSE(dk.emitEvent);
+
+        // CalibrationActive：放行本地键鼠，鼠标发事件，键盘不发事件
+        pol.mode = CaptureMode::CalibrationActive;
+        engine.ApplyPolicy(pol);
+        dm = engine.OnMouse(physMouse);
+        EXPECT_FALSE(dm.consume);
+        EXPECT_TRUE(dm.emitEvent);
+        dk = engine.OnKey(physKey);
+        EXPECT_FALSE(dk.consume);
+        EXPECT_FALSE(dk.emitEvent);
+
+        // Idle：全部放行，鼠标零事件，普通键盘零事件
+        pol.mode = CaptureMode::Idle;
+        engine.ApplyPolicy(pol);
+        dm = engine.OnMouse(physMouse);
+        EXPECT_FALSE(dm.consume);
+        EXPECT_FALSE(dm.emitEvent);
+        dk = engine.OnKey(physKey);
+        EXPECT_FALSE(dk.consume);
+        EXPECT_FALSE(dk.emitEvent);
+    }
+
+    // 8. ControllerHookPolicyEngine：3×Esc 800ms 窗口内外、连发过滤与状态复位
+    void TestHookEngineEmergencyEsc()
+    {
+        ControllerHookPolicyEngine engine;
+        UpdateCapturePolicyPayload pol{};
+        pol.mode = CaptureMode::CrossedToPeer;
+        pol.hookRelayEnabled = true;
+        pol.clipEnabled = true;
+        engine.ApplyPolicy(pol);
+
+        auto sendEsc = [&](bool down, uint64_t ts) {
+            RawKeyInput k{};
+            k.vk = kVkEscape;
+            k.scanCode = 0x01u;
+            k.isKeyDown = down;
+            k.timestampMs = ts;
+            return engine.OnKey(k);
+        };
+
+        // 按住 Esc 自动连发不应计为多次敲击
+        auto d = sendEsc(true, 1000u);
+        EXPECT_TRUE(d.consume);
+        EXPECT_EQ(d.event.kind, HookEventKind::KeyDown);
+        d = sendEsc(true, 1050u); // repeat
+        EXPECT_EQ(d.event.kind, HookEventKind::KeyDown);
+        d = sendEsc(true, 1100u); // repeat
+        EXPECT_EQ(d.event.kind, HookEventKind::KeyDown);
+        EXPECT_EQ(engine.Mode(), CaptureMode::CrossedToPeer);
+        sendEsc(false, 1120u);
+
+        // 第 2 次敲击在 1400ms，第 3 次敲击在 1801ms（1801 - 1000 = 801 > 800ms，不触发）
+        d = sendEsc(true, 1400u);
+        EXPECT_EQ(d.event.kind, HookEventKind::KeyDown);
+        sendEsc(false, 1420u);
+
+        d = sendEsc(true, 1801u);
+        EXPECT_EQ(d.event.kind, HookEventKind::KeyDown);
+        EXPECT_EQ(engine.Mode(), CaptureMode::CrossedToPeer);
+        sendEsc(false, 1820u);
+
+        // 第 4 次敲击在 2200ms（滑窗 [1400, 1801, 2200]，2200 - 1400 = 800ms <= 800ms -> 立即触发！）
+        d = sendEsc(true, 2200u);
+        EXPECT_TRUE(d.consume);
+        EXPECT_TRUE(d.emitEvent);
+        EXPECT_TRUE(d.requestLocalUnclip);
+        EXPECT_EQ(d.event.kind, HookEventKind::EmergencyEscTriggered);
+        EXPECT_EQ(d.event.code, kVkEscape);
+        EXPECT_EQ(d.event.timestampMs, 2200u);
+        EXPECT_EQ(engine.Mode(), CaptureMode::Idle);
+        EXPECT_FALSE(engine.ClipEnabled());
+        sendEsc(false, 2220u);
+
+        // Idle 下 3×Esc 不触发
+        EXPECT_FALSE(sendEsc(true, 3000u).emitEvent);
+        sendEsc(false, 3020u);
+        EXPECT_FALSE(sendEsc(true, 3100u).emitEvent);
+        sendEsc(false, 3120u);
+        d = sendEsc(true, 3200u);
+        EXPECT_FALSE(d.consume);
+        EXPECT_FALSE(d.emitEvent);
+        EXPECT_FALSE(d.requestLocalUnclip);
+        sendEsc(false, 3220u);
+
+        // 重新进入 CrossedToPeer，测试时间戳回退后仍能正常 3×Esc 触发
+        engine.ApplyPolicy(pol);
+        sendEsc(true, 5000u);
+        sendEsc(false, 5010u);
+        sendEsc(true, 5200u);
+        sendEsc(false, 5210u);
+        // 回退时间戳，计数重置为 1
+        d = sendEsc(true, 4000u);
+        EXPECT_EQ(d.event.kind, HookEventKind::KeyDown);
+        sendEsc(false, 4010u);
+        d = sendEsc(true, 4300u);
+        EXPECT_EQ(d.event.kind, HookEventKind::KeyDown);
+        sendEsc(false, 4310u);
+        d = sendEsc(true, 4700u);
+        EXPECT_TRUE(d.requestLocalUnclip);
+        EXPECT_EQ(d.event.kind, HookEventKind::EmergencyEscTriggered);
+    }
+
+    // 9. ControllerHookPolicyEngine：Toggle 热键、左右修饰键独立追踪、松键顺序、连发抑制与 ResetToIdle
+    void TestHookEngineToggleHotkeyAndModifiers()
+    {
+        ControllerHookPolicyEngine engine;
+        UpdateCapturePolicyPayload pol{};
+        pol.mode = CaptureMode::Idle;
+        pol.hookRelayEnabled = true;
+        pol.toggleVk = 0x4Bu; // 'K'
+        pol.toggleModifiersMask = kModCtrl | kModAlt;
+        engine.ApplyPolicy(pol);
+
+        auto sendKey = [&](uint16_t vk, bool down, uint64_t ts) {
+            RawKeyInput k{};
+            k.vk = vk;
+            k.isKeyDown = down;
+            k.timestampMs = ts;
+            return engine.OnKey(k);
+        };
+
+        // 左右修饰键独立追踪：同时按 LCtrl + RCtrl，松开 LCtrl 时 Ctrl 仍保持
+        sendKey(kVkLControl, true, 100u);
+        sendKey(kVkRControl, true, 105u);
+        EXPECT_EQ(engine.ActiveModifiersMask(), kModCtrl);
+        sendKey(kVkLControl, false, 110u);
+        EXPECT_EQ(engine.ActiveModifiersMask(), kModCtrl);
+
+        // 叠加 RAlt + 多按 LShift -> 不应匹配 Ctrl+Alt+K
+        sendKey(kVkRMenu, true, 115u);
+        sendKey(kVkLShift, true, 120u);
+        EXPECT_EQ(engine.ActiveModifiersMask(), kModCtrl | kModAlt | kModShift);
+        auto d = sendKey(0x4Bu, true, 125u);
+        EXPECT_FALSE(d.consume);
+        EXPECT_FALSE(d.emitEvent);
+        sendKey(0x4Bu, false, 130u);
+
+        // 松开 LShift 后，当前掩码 = RCtrl + RAlt == Ctrl|Alt -> 触发 Toggle！
+        sendKey(kVkLShift, false, 135u);
+        EXPECT_EQ(engine.ActiveModifiersMask(), kModCtrl | kModAlt);
+
+        d = sendKey(0x4Bu, true, 140u);
+        EXPECT_TRUE(d.consume);
+        EXPECT_TRUE(d.emitEvent);
+        EXPECT_EQ(d.event.kind, HookEventKind::ToggleHotkeyTriggered);
+        EXPECT_EQ(d.event.code, 0x4Bu);
+        EXPECT_EQ(d.event.flags, kModCtrl | kModAlt);
+        EXPECT_EQ(d.event.timestampMs, 140u);
+
+        // 按住 K 连发：必须吞掉但不重复触发 ToggleHotkeyTriggered
+        d = sendKey(0x4Bu, true, 170u);
+        EXPECT_TRUE(d.consume);
+        EXPECT_FALSE(d.emitEvent);
+
+        // 松键顺序 1：先松修饰键（RCtrl、RAlt），最后松 K -> K 抬起仍必须被消费并复位
+        sendKey(kVkRControl, false, 180u);
+        sendKey(kVkRMenu, false, 185u);
+        EXPECT_EQ(engine.ActiveModifiersMask(), 0u);
+        d = sendKey(0x4Bu, false, 190u);
+        EXPECT_TRUE(d.consume);
+        EXPECT_FALSE(d.emitEvent);
+
+        // 复位后单独按 K：放行
+        d = sendKey(0x4Bu, true, 200u);
+        EXPECT_FALSE(d.consume);
+        EXPECT_FALSE(d.emitEvent);
+        // 按住 K 期间再按 Ctrl+Alt 并触发 K 连发：不应误触 Toggle
+        sendKey(kVkLControl, true, 205u);
+        sendKey(kVkLMenu, true, 210u);
+        d = sendKey(0x4Bu, true, 220u);
+        EXPECT_FALSE(d.consume);
+        EXPECT_FALSE(d.emitEvent);
+        sendKey(0x4Bu, false, 225u);
+
+        // 松键顺序 2：Ctrl+Alt 已按住，再按 K 触发后期间收到 ApplyPolicy 切换模式，再先松 K 后松修饰键
+        d = sendKey(0x4Bu, true, 230u);
+        EXPECT_TRUE(d.consume);
+        EXPECT_TRUE(d.emitEvent);
+        EXPECT_EQ(d.event.kind, HookEventKind::ToggleHotkeyTriggered);
+
+        pol.mode = CaptureMode::CrossedToPeer;
+        pol.clipEnabled = true;
+        engine.ApplyPolicy(pol);
+        // 即使已切到 CrossedToPeer，K 的配对抬起仍应被 Toggle 吞掉且不转发 KeyUp 给对端
+        d = sendKey(0x4Bu, false, 240u);
+        EXPECT_TRUE(d.consume);
+        EXPECT_FALSE(d.emitEvent);
+
+        // 左右 Win 键独立追踪
+        sendKey(kVkLWin, true, 250u);
+        sendKey(kVkRWin, true, 255u);
+        sendKey(kVkLWin, false, 260u);
+        EXPECT_TRUE((engine.ActiveModifiersMask() & kModWin) != 0u);
+
+        // ResetToIdle 清状态、清 clipEnabled、清修饰键
+        engine.ResetToIdle();
+        EXPECT_EQ(engine.Mode(), CaptureMode::Idle);
+        EXPECT_FALSE(engine.ClipEnabled());
+        EXPECT_EQ(engine.ActiveModifiersMask(), 0u);
+
+        // toggleVk == 0 时禁用 Toggle 监听
+        pol.mode = CaptureMode::Idle;
+        pol.toggleVk = 0u;
+        pol.toggleModifiersMask = 0u;
+        engine.ApplyPolicy(pol);
+        d = sendKey(0x4Bu, true, 300u);
+        EXPECT_FALSE(d.consume);
+        EXPECT_FALSE(d.emitEvent);
+    }
+
+    // 10. DesktopSwitchPolicy 策略测试
+    void TestDesktopSwitchPolicy()
+    {
+        // 仅当 serviceConnected && desktopAttached 时抑制旧版安全桌面逃逸
+        EXPECT_FALSE(DesktopSwitchPolicy::ShouldAllowLegacySecureDesktopEscape(true, true, DesktopKind::Winlogon));
+        EXPECT_FALSE(DesktopSwitchPolicy::ShouldAllowLegacySecureDesktopEscape(true, true, DesktopKind::Default));
+        EXPECT_TRUE(DesktopSwitchPolicy::ShouldAllowLegacySecureDesktopEscape(true, false, DesktopKind::Winlogon));
+        EXPECT_TRUE(DesktopSwitchPolicy::ShouldAllowLegacySecureDesktopEscape(false, true, DesktopKind::Winlogon));
+        EXPECT_TRUE(DesktopSwitchPolicy::ShouldAllowLegacySecureDesktopEscape(false, false, DesktopKind::Unknown));
+
+        // EvaluateSessionLock
+        auto aIdle = DesktopSwitchPolicy::EvaluateSessionLock(false, false, true);
+        EXPECT_FALSE(aIdle.unlockAndAbortController);
+        EXPECT_FALSE(aIdle.abortDragAndCalibration);
+        EXPECT_FALSE(aIdle.sendKeyUpSweep);
+        EXPECT_FALSE(aIdle.abortControlledSession);
+
+        auto aController = DesktopSwitchPolicy::EvaluateSessionLock(true, false, true);
+        EXPECT_TRUE(aController.unlockAndAbortController);
+        EXPECT_FALSE(aController.abortDragAndCalibration);
+        EXPECT_FALSE(aController.sendKeyUpSweep);
+        EXPECT_FALSE(aController.abortControlledSession);
+
+        // 被控端 + 服务在线：允许 Mac 跨入锁屏解锁，不中止被控会话，但清拖拽/校准并做 KeyUpSweep
+        auto aControlledSvc = DesktopSwitchPolicy::EvaluateSessionLock(false, true, true);
+        EXPECT_FALSE(aControlledSvc.unlockAndAbortController);
+        EXPECT_TRUE(aControlledSvc.abortDragAndCalibration);
+        EXPECT_TRUE(aControlledSvc.sendKeyUpSweep);
+        EXPECT_FALSE(aControlledSvc.abortControlledSession);
+
+        // 被控端 + 服务离线：中止被控会话
+        auto aControlledNoSvc = DesktopSwitchPolicy::EvaluateSessionLock(false, true, false);
+        EXPECT_FALSE(aControlledNoSvc.unlockAndAbortController);
+        EXPECT_TRUE(aControlledNoSvc.abortDragAndCalibration);
+        EXPECT_TRUE(aControlledNoSvc.sendKeyUpSweep);
+        EXPECT_TRUE(aControlledNoSvc.abortControlledSession);
+    }
+
+    // 11. ServiceVersionPolicy 策略测试
+    void TestServiceVersionPolicy()
+    {
+        std::string_view const shaLower = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        std::string_view const shaUpper = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        std::string_view const shaOther = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        // 未安装优先返回 NotInstalled
+        EXPECT_EQ(
+            ServiceVersionPolicy::EvaluateServiceVersion(false, 0u, 1u, "", shaLower),
+            ServiceUpdateState::NotInstalled);
+        EXPECT_EQ(
+            ServiceVersionPolicy::EvaluateServiceVersion(false, 1u, 1u, shaLower, shaLower),
+            ServiceUpdateState::NotInstalled);
+
+        // 协议版本不兼容 -> IncompatibleUpdateRequired
+        EXPECT_EQ(
+            ServiceVersionPolicy::EvaluateServiceVersion(true, 0u, 1u, shaLower, shaLower),
+            ServiceUpdateState::IncompatibleUpdateRequired);
+        EXPECT_EQ(
+            ServiceVersionPolicy::EvaluateServiceVersion(true, 2u, 1u, shaLower, shaLower),
+            ServiceUpdateState::IncompatibleUpdateRequired);
+
+        // 协议兼容但哈希不同 -> CompatibleUpdateAvailable
+        EXPECT_EQ(
+            ServiceVersionPolicy::EvaluateServiceVersion(true, 1u, 1u, shaOther, shaLower),
+            ServiceUpdateState::CompatibleUpdateAvailable);
+        EXPECT_EQ(
+            ServiceVersionPolicy::EvaluateServiceVersion(true, 1u, 1u, "", shaLower),
+            ServiceUpdateState::CompatibleUpdateAvailable);
+
+        // 协议兼容且哈希一致（忽略大小写）或未提供内置哈希 -> UpToDate
+        EXPECT_EQ(
+            ServiceVersionPolicy::EvaluateServiceVersion(true, 1u, 1u, shaLower, shaLower),
+            ServiceUpdateState::UpToDate);
+        EXPECT_EQ(
+            ServiceVersionPolicy::EvaluateServiceVersion(true, 1u, 1u, shaUpper, shaLower),
+            ServiceUpdateState::UpToDate);
+        EXPECT_EQ(
+            ServiceVersionPolicy::EvaluateServiceVersion(true, 1u, 1u, shaLower, ""),
+            ServiceUpdateState::UpToDate);
+    }
+} // namespace
+
+int main()
+{
+    std::cout << "Running MiDisplay InputServiceProtocol tests...\n";
+    RunTest("ConstantsAndEnums", TestConstantsAndEnums);
+    RunTest("FrameHeaderCodecAndBoundaries", TestFrameHeaderCodecAndBoundaries);
+    RunTest("ControlMessageCodecs", TestControlMessageCodecs);
+    RunTest("BatchAndPolicyCodecs", TestBatchAndPolicyCodecs);
+    RunTest("TrustedClientPathSecurity", TestTrustedClientPathSecurity);
+    RunTest("ClassifyDesktopName", TestClassifyDesktopName);
+    RunTest("HookEngineSelfInjectedAndModes", TestHookEngineSelfInjectedAndModes);
+    RunTest("HookEngineEmergencyEsc", TestHookEngineEmergencyEsc);
+    RunTest("HookEngineToggleHotkeyAndModifiers", TestHookEngineToggleHotkeyAndModifiers);
+    RunTest("DesktopSwitchPolicy", TestDesktopSwitchPolicy);
+    RunTest("ServiceVersionPolicy", TestServiceVersionPolicy);
+
+    std::cout << "Summary: " << g_passed << " passed, " << g_failed << " failed.\n";
+    return g_failed == 0 ? 0 : 1;
+}
