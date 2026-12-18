@@ -29,7 +29,9 @@ if [[ -z "${SDKROOT:-}" && "$(xcode-select -p)" == /Library/Developer/CommandLin
   fi
 fi
 
+ROOT_DIR="$PWD"
 # 通用二进制（Apple Silicon + Intel）。只想快速出本机架构时可用 ARCHS=arm64 ./build.sh
+ARCHS="${ARCHS:-arm64 x86_64}" "${ROOT_DIR}/scripts/build-aec3-macos.sh"
 ARCHS=(${=ARCHS:-arm64 x86_64})
 CORE_SOURCES=("${(@f)$(find macos/Sources/Core -name '*.swift' | sort)}")
 APP_SOURCES=("${(@f)$(find macos/Sources/App -name '*.swift' | sort)}")
@@ -40,6 +42,10 @@ for arch in "${ARCHS[@]}"; do
   swiftc -O -swift-version 5 -parse-as-library \
     "${SDK_ARGS[@]}" \
     -target "${arch}-apple-macos13.0" \
+    -I "${ROOT_DIR}/third_party/webrtc_aec3/include" \
+    -L "${ROOT_DIR}/build/aec3" \
+    -lmidisplay_aec3_${arch} \
+    -lc++ \
     "${CORE_SOURCES[@]}" \
     "${APP_SOURCES[@]}" \
     -o "$SLICE_DIR/MiDisplay-$arch"
@@ -78,6 +84,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>NSBluetoothAlwaysUsageDescription</key><string>通过蓝牙连接 Redmi G Pro 27U 并控制显示器。</string>
     <key>NSLocalNetworkUsageDescription</key><string>通过局域网无线 ADB 连接并控制 Redmi G Pro 27U 显示器。</string>
     <key>NSAppleEventsUsageDescription</key><string>读取当前激活的访达窗口目录，以便将跨设备复制的文件直接粘贴到当前文件夹。</string>
+    <key>NSAudioCaptureUsageDescription</key><string>采集本机系统音频以便在跨设备音频混合器中流式播放至已配对电脑或发声设备。</string>
+    <key>NSMicrophoneUsageDescription</key><string>采集您选定的麦克风以便在跨设备音频混合器中共享至已配对电脑。</string>
 </dict>
 </plist>
 PLIST

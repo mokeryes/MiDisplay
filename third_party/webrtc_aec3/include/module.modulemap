@@ -1,0 +1,4 @@
+module MiDisplayAEC3 {
+    header "midisplay_aec3.h"
+    export *
+}
