@@ -19,8 +19,30 @@ struct PeerSettingsView: View {
         DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
     }
 
+    private var activePeerForFiltering: TrustedPeerRecord? {
+        peerLink.pairedPeer
+    }
+
+    private var visibleTrustedPeerSlots: [AppState.TrustedPeerSlot] {
+        guard let active = activePeerForFiltering else {
+            return state.trustedPeerSlots
+        }
+        let activeId = active.peerHostId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeName = active.peerHostName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return state.trustedPeerSlots.filter { slot in
+            if !activeId.isEmpty && slot.peerHostId == activeId {
+                return false
+            }
+            if activeId.isEmpty && !activeName.isEmpty && slot.peerHostName == activeName {
+                return false
+            }
+            return true
+        }
+    }
+
     var body: some View {
         let p = palette
+        let trustedSlots = visibleTrustedPeerSlots
         ScrollView(showsIndicators: false) {
             VStack(alignment: .leading, spacing: 14) {
                 if let pending = peerLink.pendingTrustRequest {
@@ -29,8 +51,8 @@ struct PeerSettingsView: View {
 
                 connectionCard(p)
 
-                if !state.trustedPeerSlots.isEmpty {
-                    trustedPeersQuickSwitchCard(p)
+                if !trustedSlots.isEmpty {
+                    trustedPeersQuickSwitchCard(p, slots: trustedSlots)
                 }
 
                 arrangementShortcutStrip(p)
@@ -233,6 +255,22 @@ struct PeerSettingsView: View {
                 state.disconnectActivePeerKeepingSlot()
             }
             .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 30))
+
+            Button {
+                state.forgetPeer(hostId: peer.peerHostId)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(p.titanium)
+                    .frame(width: 28, height: 28)
+                    .background(p.tile, in: Circle())
+                    .overlay {
+                        Circle().strokeBorder(p.hairline, lineWidth: 0.5)
+                    }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("取消信任并移除 \(peer.peerHostName)")
+            .help("断开并从已信任设备列表中移除")
         }
     }
 
@@ -398,18 +436,19 @@ struct PeerSettingsView: View {
 
     // MARK: - 1.5 多信任设备快速切换槽
 
-    private func trustedPeersQuickSwitchCard(_ p: DS.Palette) -> some View {
-        AirCard {
+    private func trustedPeersQuickSwitchCard(_ p: DS.Palette, slots: [AppState.TrustedPeerSlot]) -> some View {
+        let hasActivePeer = activePeerForFiltering != nil
+        return AirCard {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .center, spacing: 8) {
-                    Text("已信任设备")
+                    Text(hasActivePeer ? "其他已信任设备" : "已信任设备")
                         .font(.system(size: 14.5, weight: .semibold))
                         .foregroundStyle(p.ink)
-                    Text("\(state.trustedPeerSlots.count) 台")
+                    Text("\(slots.count) 台")
                         .font(.system(size: 12, weight: .medium).monospacedDigit())
                         .foregroundStyle(p.titanium)
                     Spacer(minLength: 6)
-                    if peerLink.pairedPeer != nil {
+                    if hasActivePeer {
                         Text("点击可一键切换对端")
                             .font(.system(size: 11.5))
                             .foregroundStyle(p.titanium2)
@@ -417,15 +456,13 @@ struct PeerSettingsView: View {
                 }
 
                 VStack(spacing: 8) {
-                    ForEach(state.trustedPeerSlots) { slot in
-                        let isActivePaired = peerLink.pairedPeer?.peerHostId == slot.peerHostId
-                        let isActiveConnected = isActivePaired && peerLink.isConnected
+                    ForEach(slots) { slot in
                         let discovered = peerLink.discoveredHosts.first(where: { $0.hostId == slot.peerHostId })
                         let hostOS: ConnectedHostOS = slot.peerOs.lowercased() == "windows" ? .win : .mac
                         let osLabel = hostOS == .win ? "Windows" : "macOS"
                         let endpointIP = discovered?.activeEndpoint.ip ?? slot.lastKnownIP
 
-                        AirInnerTile(radius: DS.innerTileRadius, padding: 10, isSelected: isActiveConnected) {
+                        AirInnerTile(radius: DS.innerTileRadius, padding: 10, isSelected: false) {
                             HStack(alignment: .center, spacing: 10) {
                                 ZStack {
                                     RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -448,17 +485,7 @@ struct PeerSettingsView: View {
 
                                         osCapsuleTag(p, title: osLabel)
 
-                                        if isActiveConnected {
-                                            HStack(spacing: 4) {
-                                                Circle().fill(p.jade).frame(width: 5.5, height: 5.5)
-                                                Text("当前已连")
-                                                    .font(.system(size: 11, weight: .semibold))
-                                                    .foregroundStyle(p.jade)
-                                            }
-                                            .padding(.horizontal, 7)
-                                            .padding(.vertical, 2)
-                                            .background(p.jadeWash, in: Capsule())
-                                        } else if discovered != nil {
+                                        if discovered != nil {
                                             Text("附近在线")
                                                 .font(.system(size: 11, weight: .medium))
                                                 .foregroundStyle(p.titanium)
@@ -479,29 +506,11 @@ struct PeerSettingsView: View {
 
                                 Spacer(minLength: 6)
 
-                                if isActiveConnected {
-                                    Button("断开") {
-                                        state.disconnectActivePeerKeepingSlot()
-                                    }
-                                    .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 26))
-                                } else if isActivePaired {
-                                    Button("重连") {
-                                        state.connectToTrustedPeerSlot(slot)
-                                    }
-                                    .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 26))
-                                    .disabled(peerLink.isConnecting)
-
-                                    Button("断开") {
-                                        state.disconnectActivePeerKeepingSlot()
-                                    }
-                                    .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 26))
-                                } else {
-                                    Button(peerLink.pairedPeer == nil ? "连接" : "切换") {
-                                        state.connectToTrustedPeerSlot(slot)
-                                    }
-                                    .buttonStyle(InkCapsuleButtonStyle(prominent: discovered != nil, height: 26))
-                                    .disabled(peerLink.isConnecting)
+                                Button(hasActivePeer ? "切换" : "连接") {
+                                    state.connectToTrustedPeerSlot(slot)
                                 }
+                                .buttonStyle(InkCapsuleButtonStyle(prominent: discovered != nil, height: 26))
+                                .disabled(peerLink.isConnecting)
 
                                 Button {
                                     state.removeTrustedPeerSlot(slot)

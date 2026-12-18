@@ -389,7 +389,7 @@ struct ExternalDisplaySettingsDetailView: View {
                                     .background(p.jadeWash, in: Capsule())
                             }
                         }
-                        Text("当前物理尺寸：\(widthMm) × \(heightMm) mm（用于排列比例与异构 PPI 接缝重映射）")
+                        Text("当前物理尺寸：\(widthMm) × \(heightMm) mm（用于排列比例与按物理尺寸跨屏）")
                             .font(.system(size: 11.5).monospacedDigit())
                             .foregroundStyle(p.titanium)
                             .lineLimit(1)
