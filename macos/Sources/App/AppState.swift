@@ -228,6 +228,10 @@ final class AppState: ObservableObject {
         set { softKvm.toggleHotkey = newValue }
     }
 
+    var kvmMousePollingHz: Int {
+        softKvm.effectiveMousePollingHz
+    }
+
     func toggleKvmCrossing() {
         softKvm.toggleCrossingModeFromUI()
     }

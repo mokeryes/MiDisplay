@@ -113,6 +113,13 @@ bool TrayIcon::Install(std::function<void()> onActivate, std::function<void(int)
 
 void TrayIcon::Remove()
 {
+    if (m_window != nullptr && m_kvmBlinkTimerActive)
+    {
+        KillTimer(m_window, kKvmBlinkTimerId);
+        m_kvmBlinkTimerActive = false;
+    }
+    m_kvmArrowBlinkOn = true;
+    DestroyKvmBlinkIcons();
     if (m_window != nullptr && m_installed)
     {
         NOTIFYICONDATAW data{};
@@ -212,6 +219,57 @@ void TrayIcon::UpdateTheme()
     m_darkTaskbar = light == 0;
 }
 
+void TrayIcon::DestroyKvmBlinkIcons()
+{
+    for (HICON& icon : m_kvmBlinkIcons)
+    {
+        if (icon != nullptr)
+        {
+            DestroyIcon(icon);
+            icon = nullptr;
+        }
+    }
+    m_kvmBlinkIconsSize = 0;
+}
+
+void TrayIcon::EnsureKvmBlinkIcons()
+{
+    int size = std::max(32, GetSystemMetrics(SM_CXSMICON) * 2);
+    size = std::min(size, 64);
+    if (m_kvmBlinkIcons[0] != nullptr
+        && m_kvmBlinkIcons[1] != nullptr
+        && m_kvmBlinkIconsDark == m_darkTaskbar
+        && m_kvmBlinkIconsSize == size)
+    {
+        return;
+    }
+    DestroyKvmBlinkIcons();
+    m_kvmBlinkIcons[0] = RenderIcon(/*kvmArrowVisible=*/false);
+    m_kvmBlinkIcons[1] = RenderIcon(/*kvmArrowVisible=*/true);
+    m_kvmBlinkIconsDark = m_darkTaskbar;
+    m_kvmBlinkIconsSize = size;
+}
+
+void TrayIcon::SyncKvmBlinkTimer()
+{
+    bool const shouldBlink = (m_window != nullptr && m_kvmCrossingActive && m_transferProgressPercent < 0);
+    if (shouldBlink)
+    {
+        if (!m_kvmBlinkTimerActive)
+        {
+            m_kvmArrowBlinkOn = true;
+            SetTimer(m_window, kKvmBlinkTimerId, kKvmBlinkIntervalMs, nullptr);
+            m_kvmBlinkTimerActive = true;
+        }
+    }
+    else if (m_kvmBlinkTimerActive)
+    {
+        KillTimer(m_window, kKvmBlinkTimerId);
+        m_kvmBlinkTimerActive = false;
+        m_kvmArrowBlinkOn = true;
+    }
+}
+
 void TrayIcon::UpdateIcon()
 {
     if (m_window == nullptr)
@@ -219,11 +277,24 @@ void TrayIcon::UpdateIcon()
         return;
     }
 
-    HICON icon = RenderIcon();
-    bool ownsIcon = icon != nullptr;
-    if (!ownsIcon)
+    SyncKvmBlinkTimer();
+    bool const useKvmBlinkCache = (m_kvmCrossingActive && m_transferProgressPercent < 0);
+    HICON icon = nullptr;
+    bool ownsIcon = false;
+    if (useKvmBlinkCache)
+    {
+        EnsureKvmBlinkIcons();
+        icon = m_kvmBlinkIcons[m_kvmArrowBlinkOn ? 1 : 0];
+    }
+    else
+    {
+        icon = RenderIcon(/*kvmArrowVisible=*/true);
+        ownsIcon = (icon != nullptr);
+    }
+    if (icon == nullptr)
     {
         icon = LoadIconW(nullptr, IDI_APPLICATION);
+        ownsIcon = false;
     }
 
     NOTIFYICONDATAW data{};
@@ -243,12 +314,12 @@ void TrayIcon::UpdateIcon()
 
     if (ownsIcon && icon != nullptr)
     {
-        // 系统只保存图标句柄的副本，本地句柄用完即销毁
+        // 系统只保存图标句柄的副本，非缓存临时句柄用完即销毁
         DestroyIcon(icon);
     }
 }
 
-HICON TrayIcon::RenderIcon() const
+HICON TrayIcon::RenderIcon(bool kvmArrowVisible) const
 {
     if (!EnsureGdiplus())
     {
@@ -334,25 +405,28 @@ HICON TrayIcon::RenderIcon() const
         }
         else if (m_kvmCrossingActive)
         {
-            // 跨屏激活态：与 macOS MenuBarIcon.swift 18×18 逻辑坐标系 100% 一致的单行单色双向箭头 ↔
+            // 跨屏激活态：外框常亮稳定，内屏居中高对比单行单色双向箭头 ↔ 按 700ms 闪烁帧显隐
             // 主轴 x: 4.5..13.5, y: 10.0；左右 45° 翼展 ±2.0；线宽 1.35（100% DPI 16px 锐利无粘连）
-            Gdiplus::Pen arrowPen(primary, 1.35f * k);
-            arrowPen.SetLineCap(Gdiplus::LineCapRound, Gdiplus::LineCapRound, Gdiplus::DashCapRound);
-            arrowPen.SetLineJoin(Gdiplus::LineJoinRound);
+            if (kvmArrowVisible)
+            {
+                Gdiplus::Pen arrowPen(primary, 1.35f * k);
+                arrowPen.SetLineCap(Gdiplus::LineCapRound, Gdiplus::LineCapRound, Gdiplus::DashCapRound);
+                arrowPen.SetLineJoin(Gdiplus::LineJoinRound);
 
-            float const shaftY = 10.0f;
-            float const leftX = 4.5f;
-            float const rightX = 13.5f;
-            float const wing = 2.0f;
+                float const shaftY = 10.0f;
+                float const leftX = 4.5f;
+                float const rightX = 13.5f;
+                float const wing = 2.0f;
 
-            // 主轴
-            graphics.DrawLine(&arrowPen, Pt(leftX, shaftY), Pt(rightX, shaftY));
-            // 左 45° 箭头翼
-            graphics.DrawLine(&arrowPen, Pt(leftX + wing, shaftY + wing), Pt(leftX, shaftY));
-            graphics.DrawLine(&arrowPen, Pt(leftX + wing, shaftY - wing), Pt(leftX, shaftY));
-            // 右 45° 箭头翼
-            graphics.DrawLine(&arrowPen, Pt(rightX - wing, shaftY + wing), Pt(rightX, shaftY));
-            graphics.DrawLine(&arrowPen, Pt(rightX - wing, shaftY - wing), Pt(rightX, shaftY));
+                // 主轴
+                graphics.DrawLine(&arrowPen, Pt(leftX, shaftY), Pt(rightX, shaftY));
+                // 左 45° 箭头翼
+                graphics.DrawLine(&arrowPen, Pt(leftX + wing, shaftY + wing), Pt(leftX, shaftY));
+                graphics.DrawLine(&arrowPen, Pt(leftX + wing, shaftY - wing), Pt(leftX, shaftY));
+                // 右 45° 箭头翼
+                graphics.DrawLine(&arrowPen, Pt(rightX - wing, shaftY + wing), Pt(rightX, shaftY));
+                graphics.DrawLine(&arrowPen, Pt(rightX - wing, shaftY - wing), Pt(rightX, shaftY));
+            }
         }
         else
         switch (m_state)
@@ -452,9 +526,33 @@ LRESULT TrayIcon::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         }
         return 0;
     }
-    if (message == WM_SETTINGCHANGE || message == WM_THEMECHANGED || message == WM_DWMCOLORIZATIONCOLORCHANGED)
+    if (message == WM_TIMER && wParam == kKvmBlinkTimerId)
+    {
+        if (m_installed && m_kvmCrossingActive && m_transferProgressPercent < 0)
+        {
+            m_kvmArrowBlinkOn = !m_kvmArrowBlinkOn;
+            EnsureKvmBlinkIcons();
+            if (HICON icon = m_kvmBlinkIcons[m_kvmArrowBlinkOn ? 1 : 0]; icon != nullptr)
+            {
+                NOTIFYICONDATAW data{};
+                data.cbSize = sizeof(data);
+                data.hWnd = m_window;
+                data.uID = kTrayIconId;
+                data.uFlags = NIF_ICON;
+                data.hIcon = icon;
+                Shell_NotifyIconW(NIM_MODIFY, &data);
+            }
+        }
+        else
+        {
+            SyncKvmBlinkTimer();
+        }
+        return 0;
+    }
+    if (message == WM_SETTINGCHANGE || message == WM_THEMECHANGED || message == WM_DWMCOLORIZATIONCOLORCHANGED || message == WM_DPICHANGED)
     {
         UpdateTheme();
+        DestroyKvmBlinkIcons();
         UpdateIcon();
         return 0;
     }

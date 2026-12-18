@@ -60,6 +60,7 @@ final class SoftKvmController: ObservableObject {
     @Published private(set) var currentState: SoftKvmState = .locked
     @Published private(set) var isCrossingActive: Bool = false
     @Published private(set) var isCursorLockedOnPeer: Bool = false
+    @Published private(set) var effectiveMousePollingHz: Int = KvmPollingRateTier.wifi250Hz.nominalHz
     @Published private(set) var isAccessibilityTrusted: Bool = AXIsProcessTrusted()
     @Published private(set) var isTapActive: Bool = false
     @Published private(set) var lastStatusNotice: String?
@@ -136,6 +137,8 @@ final class SoftKvmController: ObservableObject {
     private var preserveLocalDragOnNextRestore: Bool = false
     private var stateMachine = SoftKvmStateMachine()
     private var pollingController = KvmAdaptivePollingRateController()
+    private var remoteAuthoritativePollingHz: Int?
+    private var lastBroadcastControllerPollingHz: Int = 0
     private var mouseCoalescer = KvmMouseDeltaCoalescer(windowMs: SoftKvmWireConstants.mouseCoalesceWindowMs)
     private var wheelCoalescer = KvmWheelDeltaCoalescer(windowMs: SoftKvmWireConstants.wheelCoalesceWindowMs)
     private var wheelAccumulator = KvmScrollWheelAccumulator()
@@ -804,7 +807,10 @@ final class SoftKvmController: ObservableObject {
             category: .peer
         )
 
+        remoteAuthoritativePollingHz = nil
+        lastBroadcastControllerPollingHz = 0
         sendRoleSyncToPeer()
+        syncEffectivePollingHzAndBroadcastIfNeeded(forceBroadcast: effectiveRole == .controller, fromEventTap: false)
         reconcileEventTap()
     }
 
@@ -1070,11 +1076,15 @@ final class SoftKvmController: ObservableObject {
                     self.reconcileEventTap()
                     if newlyConnected {
                         self.sendRoleSyncToPeer()
+                        self.syncEffectivePollingHzAndBroadcastIfNeeded(forceBroadcast: true, fromEventTap: false)
                     }
                 } else {
                     self.wasPeerConnected = false
                     self.pollingController.reset()
+                    self.remoteAuthoritativePollingHz = nil
+                    self.lastBroadcastControllerPollingHz = 0
                     self.mouseCoalescer.setWindowMs(self.pollingController.activeWindowMs)
+                    self.syncEffectivePollingHzAndBroadcastIfNeeded(forceBroadcast: false, fromEventTap: false)
                     self.cachedActiveSeams = []
                     self.resetAndHideEdgeGlow(fromEventTap: false, immediateHide: true)
                     if self.hasActiveSessionOrReverseDragState {
@@ -2624,6 +2634,16 @@ final class SoftKvmController: ObservableObject {
         }
         if payload.action == KvmControlSyncPayload.actionRoleSync {
             handleIncomingRoleSync(payload)
+            remoteAuthoritativePollingHz = nil
+            lastBroadcastControllerPollingHz = 0
+            syncEffectivePollingHzAndBroadcastIfNeeded(forceBroadcast: effectiveRole == .controller, fromEventTap: false)
+            return
+        }
+        if let incomingHz = payload.pollingHz, Self.isValidPollingRateHz(incomingHz) {
+            remoteAuthoritativePollingHz = incomingHz
+            syncEffectivePollingHzAndBroadcastIfNeeded(forceBroadcast: false, fromEventTap: false)
+        }
+        if payload.action == KvmControlSyncPayload.actionPollingRateSync {
             return
         }
         // 被控端本机关闭了跨屏键鼠时，收到主控端开启同步立即回发 crossing_mode_reject(peer_disabled)
@@ -3223,10 +3243,13 @@ final class SoftKvmController: ObservableObject {
         var capturedCrossEnterPayload: KvmCrossEnterPayload?
 
         if enteredCrossed || exitedCrossed {
-            _ = pollingController.applyPendingOnSessionBoundary()
-            mouseCoalescer.setWindowMs(pollingController.activeWindowMs)
-            if pollingController.activeWindowMs == 0.0 && !wheelCoalescer.hasPending {
-                disarmCoalesceTimer()
+            if pollingController.applyPendingOnSessionBoundary() != nil {
+                applyActivePollingWindow(fromEventTap: fromEventTap)
+            } else {
+                mouseCoalescer.setWindowMs(pollingController.activeWindowMs)
+                if pollingController.activeWindowMs == 0.0 && !wheelCoalescer.hasPending {
+                    disarmCoalesceTimer()
+                }
             }
         }
 
@@ -3320,7 +3343,10 @@ final class SoftKvmController: ObservableObject {
                         crossingActive: payload.crossingActive,
                         cursorLockedOnPeer: payload.cursorLockedOnPeer,
                         reason: payload.reason,
-                        epochMs: monotonicWall
+                        epochMs: monotonicWall,
+                        pollingHz: (effectiveRole == .controller && payload.action == KvmControlSyncPayload.actionCrossingModeSync)
+                            ? pollingController.activeTier.nominalHz
+                            : payload.pollingHz
                     )
                 } else {
                     wirePayload = payload
@@ -4156,12 +4182,59 @@ final class SoftKvmController: ObservableObject {
         }
     }
 
+    private static func isValidPollingRateHz(_ hz: Int) -> Bool {
+        hz == 250 || hz == 500 || hz == 1000
+    }
+
+    private func syncEffectivePollingHzAndBroadcastIfNeeded(forceBroadcast: Bool, fromEventTap: Bool) {
+        let localHz = pollingController.activeTier.nominalHz
+        let isControlledSide = (effectiveRole == .controlled || stateMachine.state.isControlledByPeer)
+        let displayHz = (isControlledSide ? remoteAuthoritativePollingHz : nil) ?? localHz
+        let shouldBroadcast = (effectiveRole == .controller)
+            && peerLink.isConnected
+            && (forceBroadcast || localHz != lastBroadcastControllerPollingHz)
+
+        let applyUpdates = { [weak self] in
+            guard let self else { return }
+            if self.effectiveMousePollingHz != displayHz {
+                self.effectiveMousePollingHz = displayHz
+            }
+            if shouldBroadcast {
+                self.lastBroadcastControllerPollingHz = localHz
+                let wallNow = PeerLayoutEngine.currentEpochMs()
+                let monotonicWall = max(wallNow, self.lastOutboundCrossingEpochMs + 1)
+                self.lastOutboundCrossingEpochMs = monotonicWall
+                self.enqueueOutboundControlJSON(
+                    msgType: .kvmControlSync,
+                    value: KvmControlSyncPayload(
+                        sessionId: self.stateMachine.state.activeSessionId ?? 0,
+                        action: KvmControlSyncPayload.actionPollingRateSync,
+                        targetDisplayKey: "",
+                        epochMs: monotonicWall,
+                        pollingHz: localHz
+                    )
+                )
+            }
+        }
+
+        if fromEventTap {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    applyUpdates()
+                }
+            }
+        } else {
+            applyUpdates()
+        }
+    }
+
     private func applyActivePollingWindow(fromEventTap: Bool) {
         let windowMs = pollingController.activeWindowMs
         mouseCoalescer.setWindowMs(windowMs)
         if windowMs == 0.0 && !wheelCoalescer.hasPending {
             disarmCoalesceTimer()
         }
+        syncEffectivePollingHzAndBroadcastIfNeeded(forceBroadcast: false, fromEventTap: fromEventTap)
         let tierLabel = pollingController.activeTier.rawValue
         let reason = pollingController.lastTransitionReason
         let logMsg = String(format: "Soft KVM 回报率切档: tier=%@ (window=%.1fms, reason=%@)", tierLabel, windowMs, reason)

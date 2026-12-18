@@ -208,6 +208,7 @@ public:
     bool KvmCrossingActive() const noexcept;
     bool KvmCursorLockedOnPeer() const noexcept;
     bool KvmCanToggle() const noexcept;
+    int KvmPollingRateHz() const noexcept;
     std::wstring KvmPeerDisplayName() const;
     int ActiveTransferProgressPercent() const;
 

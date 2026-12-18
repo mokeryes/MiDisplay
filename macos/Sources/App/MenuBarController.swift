@@ -26,6 +26,10 @@ final class MenuBarController: NSObject, NSWindowDelegate {
     private var localClickMonitor: Any?
     private var screenParamsObserver: NSObjectProtocol?
     private var lastRenderedIconKey: IconRenderKey?
+    private var kvmBlinkTimer: Timer?
+    private var kvmArrowBlinkOn: Bool = true
+    private var cachedKvmBlinkImages: (on: NSImage, off: NSImage)?
+    private static let kvmBlinkInterval: TimeInterval = 0.7
     private var currentMaxPanelHeight: CGFloat = 760
     private var lastAutoClosedUptime: TimeInterval = 0
     /// 最近一次被自动关闭（点外部 / 失焦）的浮层形态：去抖只针对「同形态」重开，切换形态永不被去抖拦截
@@ -75,6 +79,8 @@ final class MenuBarController: NSObject, NSWindowDelegate {
     }
 
     deinit {
+        kvmBlinkTimer?.invalidate()
+        kvmBlinkTimer = nil
         if let screenParamsObserver {
             NotificationCenter.default.removeObserver(screenParamsObserver)
         }
@@ -158,13 +164,57 @@ final class MenuBarController: NSObject, NSWindowDelegate {
             tooltip: tooltip
         )
         guard force || key != lastRenderedIconKey else { return }
+        let wasBlinking = (kvmBlinkTimer != nil)
         lastRenderedIconKey = key
-        statusItem.button?.image = MenuBarIcon.image(
-            for: key.state,
-            transferProgress: transferProgress,
-            kvmCrossingActive: kvmCrossingActive
-        )
+        let shouldBlink = kvmCrossingActive && transferProgress == nil
+        if shouldBlink {
+            let frames = ensureCachedKvmBlinkImages()
+            if !wasBlinking {
+                kvmArrowBlinkOn = true
+                startKvmBlinkTimer()
+            }
+            statusItem.button?.image = kvmArrowBlinkOn ? frames.on : frames.off
+        } else {
+            stopKvmBlinkTimer()
+            statusItem.button?.image = MenuBarIcon.image(
+                for: key.state,
+                transferProgress: transferProgress,
+                kvmCrossingActive: false
+            )
+        }
         statusItem.button?.toolTip = tooltip
+    }
+
+    private func ensureCachedKvmBlinkImages() -> (on: NSImage, off: NSImage) {
+        if let cachedKvmBlinkImages {
+            return cachedKvmBlinkImages
+        }
+        let pair = (
+            on: MenuBarIcon.image(for: .online, transferProgress: nil, kvmCrossingActive: true, kvmArrowVisible: true),
+            off: MenuBarIcon.image(for: .online, transferProgress: nil, kvmCrossingActive: true, kvmArrowVisible: false)
+        )
+        cachedKvmBlinkImages = pair
+        return pair
+    }
+
+    private func startKvmBlinkTimer() {
+        stopKvmBlinkTimer()
+        let timer = Timer(timeInterval: Self.kvmBlinkInterval, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.kvmBlinkTimer != nil else { return }
+                let frames = self.ensureCachedKvmBlinkImages()
+                self.kvmArrowBlinkOn.toggle()
+                self.statusItem.button?.image = self.kvmArrowBlinkOn ? frames.on : frames.off
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        kvmBlinkTimer = timer
+    }
+
+    private func stopKvmBlinkTimer() {
+        kvmBlinkTimer?.invalidate()
+        kvmBlinkTimer = nil
+        kvmArrowBlinkOn = true
     }
 
     @objc private func handleStatusItemClick(_ sender: Any?) {

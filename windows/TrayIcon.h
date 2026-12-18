@@ -57,10 +57,20 @@ private:
     void ShowContextMenu();
     void UpdateIcon();
     void UpdateTheme();
-    HICON RenderIcon() const;
+    void SyncKvmBlinkTimer();
+    void EnsureKvmBlinkIcons();
+    void DestroyKvmBlinkIcons();
+    HICON RenderIcon(bool kvmArrowVisible = true) const;
 
     HWND m_window{ nullptr };
     HICON m_icon{ nullptr };
+    HICON m_kvmBlinkIcons[2]{ nullptr, nullptr };
+    bool m_kvmBlinkIconsDark{ false };
+    int m_kvmBlinkIconsSize{ 0 };
+    bool m_kvmArrowBlinkOn{ true };
+    bool m_kvmBlinkTimerActive{ false };
+    static constexpr UINT_PTR kKvmBlinkTimerId = 101;
+    static constexpr UINT kKvmBlinkIntervalMs = 700;
     TrayVisualState m_state{ TrayVisualState::NotConfigured };
     std::wstring m_tooltip{ L"MiDisplay" };
     bool m_installed{ false };

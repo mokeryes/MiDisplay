@@ -283,11 +283,12 @@ namespace SoftKvm
     inline constexpr std::string_view kControlActionRoleSync = "role_sync";
     inline constexpr std::string_view kControlActionCrossingModeSync = "crossing_mode_sync";
     inline constexpr std::string_view kControlActionCrossingModeReject = "crossing_mode_reject";
+    inline constexpr std::string_view kControlActionPollingRateSync = "polling_rate_sync";
 
     struct KvmControlSyncMessage
     {
         uint32_t sessionId{ 0 };
-        std::string action; // "emergency_reclaim" | "switch_focus_handoff" | "role_sync" | "crossing_mode_sync" | "crossing_mode_reject"
+        std::string action; // "emergency_reclaim" | "switch_focus_handoff" | "role_sync" | "crossing_mode_sync" | "crossing_mode_reject" | "polling_rate_sync"
         std::string targetDisplayKey;
         std::string controllerHostId; // 可选；role_sync 时携带当前主控端 hostId（空 = 对端离线时手动点了被控）
         int64_t roleUpdatedAtMs{ 0 }; // 可选；role_sync 时携带 LWW UTC 毫秒时间戳（0 = 从未手动选过）
@@ -295,6 +296,7 @@ namespace SoftKvm
         std::optional<bool> cursorLockedOnPeer;
         std::string reason;
         int64_t epochMs{ 0 };
+        int pollingHz{ 0 }; // 可选；主控端权威鼠标回报率（250 / 500 / 1000；0 = 未携带）
 
         bool operator==(KvmControlSyncMessage const&) const = default;
     };
@@ -337,6 +339,24 @@ namespace SoftKvm
         msg.reason = std::move(reason);
         msg.epochMs = epochMs;
         return msg;
+    }
+
+    inline KvmControlSyncMessage MakePollingRateSyncMessage(
+        uint32_t sessionId,
+        int pollingHz,
+        int64_t epochMs)
+    {
+        KvmControlSyncMessage msg{};
+        msg.sessionId = sessionId;
+        msg.action = std::string(kControlActionPollingRateSync);
+        msg.epochMs = epochMs;
+        msg.pollingHz = pollingHz;
+        return msg;
+    }
+
+    inline constexpr bool IsValidPollingRateHz(int hz) noexcept
+    {
+        return hz == 250 || hz == 500 || hz == 1000;
     }
 
     inline std::string SerializeKvmCrossEnter(KvmCrossEnterMessage const& msg)
@@ -439,9 +459,13 @@ namespace SoftKvm
         {
             obj["reason"] = msg.reason;
         }
-        if (msg.epochMs != 0 || isCrossingAction)
+        if (msg.epochMs != 0 || isCrossingAction || msg.action == kControlActionPollingRateSync)
         {
             obj["epochMs"] = msg.epochMs;
+        }
+        if (msg.pollingHz > 0)
+        {
+            obj["pollingHz"] = static_cast<int64_t>(msg.pollingHz);
         }
         return PeerProtocol::Json::Stringify(PeerProtocol::Json::Value(std::move(obj)));
     }
@@ -471,6 +495,10 @@ namespace SoftKvm
         if (auto const* p = root->Get("epochMs"))
         {
             msg.epochMs = p->AsInt64(0);
+        }
+        if (auto const* p = root->Get("pollingHz"))
+        {
+            msg.pollingHz = static_cast<int>(p->AsInt64(0));
         }
         if (msg.action.empty()) return std::nullopt;
         return msg;
@@ -970,6 +998,17 @@ namespace SoftKvm
         case PollingRateTier::Wifi250Hz:    return "250Hz";
         }
         return "250Hz";
+    }
+
+    inline constexpr int PollingRateTierNominalHz(PollingRateTier tier) noexcept
+    {
+        switch (tier)
+        {
+        case PollingRateTier::Direct1000Hz: return 1000;
+        case PollingRateTier::Wifi500Hz:    return 500;
+        case PollingRateTier::Wifi250Hz:    return 250;
+        }
+        return 250;
     }
 
     struct ControlRttStats

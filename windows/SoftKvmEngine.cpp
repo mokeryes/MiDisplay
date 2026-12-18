@@ -616,6 +616,9 @@ namespace SoftKvm
         int64_t lastOutboundCrossingEpochMs{ 0 };
         MouseDeltaCoalescer coalescer;
         AdaptivePollingRateController pollingController;
+        std::atomic<int> atomicEffectivePollingHz{ 250 };
+        int remoteAuthoritativePollingHz{ 0 };
+        int lastBroadcastControllerPollingHz{ 0 };
         WheelAccumulator wheelAcc{ 30, 1.0 };         // 连续触控板滚动：1/4 格 (30/120) 步进，兼顾平滑与低队列开销
         WheelAccumulator discreteWheelAcc{ 120, 1.0 }; // 离散物理鼠标滚轮：严格按 Windows 原生 WHEEL_DELTA(120) 标准刻度注入
         EmergencyEscDetector escDetector;
@@ -2237,6 +2240,7 @@ namespace SoftKvm
                 uint64_t const newWinUs = pollingController.ActiveWindowUs();
                 coalescer.SetWindowUs(newWinUs);
                 atomicCoalesceWindowUs.store(newWinUs, std::memory_order_release);
+                SyncEffectivePollingHzLocked(/*forceBroadcast=*/false, /*enqueueBroadcast=*/true);
                 QueueAsyncLogLocked(
                     MiDisplay::LogLevel::Info,
                     "[KVM-TEL] polling_tier=" + std::string(pollingController.ActiveTierLabel())
@@ -2399,6 +2403,46 @@ namespace SoftKvm
             PostSyncServicePolicy();
         }
 
+        int64_t NextOutboundCrossingEpochMsLocked() noexcept
+        {
+            int64_t const wallNow = WallClockNowMs();
+            int64_t const nextEpoch = (wallNow > lastOutboundCrossingEpochMs)
+                ? wallNow
+                : (lastOutboundCrossingEpochMs + 1);
+            lastOutboundCrossingEpochMs = nextEpoch;
+            return nextEpoch;
+        }
+
+        std::optional<std::string> SyncEffectivePollingHzLocked(
+            bool forceBroadcast = false,
+            bool enqueueBroadcast = true)
+        {
+            int const localHz = PollingRateTierNominalHz(pollingController.ActiveTier());
+            bool const isControlledSide = (config.role == KvmRole::Controlled || sm.State() == KvmState::ControlledByPeer);
+            int const displayHz = (isControlledSide && IsValidPollingRateHz(remoteAuthoritativePollingHz))
+                ? remoteAuthoritativePollingHz
+                : localHz;
+            atomicEffectivePollingHz.store(displayHz, std::memory_order_release);
+
+            if (config.role == KvmRole::Controller
+                && (forceBroadcast || localHz != lastBroadcastControllerPollingHz))
+            {
+                lastBroadcastControllerPollingHz = localHz;
+                auto msg = MakePollingRateSyncMessage(
+                    sm.ActiveSessionId(),
+                    localHz,
+                    NextOutboundCrossingEpochMsLocked());
+                std::string json = SerializeKvmControlSync(msg);
+                if (enqueueBroadcast)
+                {
+                    pendingControlJsonQueue.emplace_back(PeerProtocol::PeerMessageType::KvmControlSync, json);
+                    return std::nullopt;
+                }
+                return json;
+            }
+            return std::nullopt;
+        }
+
         void ExecuteEffectsLocked(StateMachineEffects const& fx, bool deferNetworkSend = false)
         {
             SyncStateAtomicsLocked();
@@ -2496,12 +2540,13 @@ namespace SoftKvm
                 if (msg.action == kControlActionCrossingModeSync
                     || msg.action == kControlActionCrossingModeReject)
                 {
-                    int64_t const wallNow = WallClockNowMs();
-                    int64_t const nextEpoch = (wallNow > lastOutboundCrossingEpochMs)
-                        ? wallNow
-                        : (lastOutboundCrossingEpochMs + 1);
-                    lastOutboundCrossingEpochMs = nextEpoch;
-                    msg.epochMs = nextEpoch;
+                    msg.epochMs = NextOutboundCrossingEpochMsLocked();
+                    if (config.role == KvmRole::Controller
+                        && msg.action == kControlActionCrossingModeSync
+                        && msg.pollingHz <= 0)
+                    {
+                        msg.pollingHz = PollingRateTierNominalHz(pollingController.ActiveTier());
+                    }
                 }
                 return msg;
             };
@@ -3719,6 +3764,7 @@ namespace SoftKvm
                                 uint64_t const newWinUs = pollingController.ActiveWindowUs();
                                 coalescer.SetWindowUs(newWinUs);
                                 atomicCoalesceWindowUs.store(newWinUs, std::memory_order_release);
+                                SyncEffectivePollingHzLocked(/*forceBroadcast=*/false, /*enqueueBroadcast=*/true);
                                 downLog = "[KVM-TEL] polling_tier=" + std::string(pollingController.ActiveTierLabel())
                                     + " reason=" + pollingController.LastTransitionReason()
                                     + " sendMs=" + std::to_string(sendMs);
@@ -5734,6 +5780,7 @@ namespace SoftKvm
                             uint64_t const newWinUs = self->pollingController.ActiveWindowUs();
                             self->coalescer.SetWindowUs(newWinUs);
                             self->atomicCoalesceWindowUs.store(newWinUs, std::memory_order_release);
+                            self->SyncEffectivePollingHzLocked(/*forceBroadcast=*/false, /*enqueueBroadcast=*/true);
                             self->QueueAsyncLogLocked(
                                 MiDisplay::LogLevel::Info,
                                 "[KVM-TEL] polling_tier=" + std::string(self->pollingController.ActiveTierLabel())
@@ -6197,6 +6244,9 @@ namespace SoftKvm
             if (roleChanged)
             {
                 ClearAllHeldAndDragInputsLocked();
+                remoteAuthoritativePollingHz = 0;
+                lastBroadcastControllerPollingHz = 0;
+                SyncEffectivePollingHzLocked(/*forceBroadcast=*/config.role == KvmRole::Controller, /*enqueueBroadcast=*/true);
             }
             atomicRole.store(static_cast<int>(config.role), std::memory_order_release);
             sm.Configure(config, localHostId);
@@ -6490,8 +6540,13 @@ namespace SoftKvm
             NormalizeToggleHotkey(m_impl->persistedConfig);
             m_impl->persistedConfig.swapCmdCtrl = true;
             m_impl->pollingController.Reset();
+            m_impl->remoteAuthoritativePollingHz = 0;
+            m_impl->lastBroadcastControllerPollingHz = 0;
             m_impl->coalescer.SetWindowUs(m_impl->pollingController.ActiveWindowUs());
             m_impl->atomicCoalesceWindowUs.store(m_impl->pollingController.ActiveWindowUs(), std::memory_order_release);
+            m_impl->atomicEffectivePollingHz.store(
+                PollingRateTierNominalHz(m_impl->pollingController.ActiveTier()),
+                std::memory_order_release);
             m_impl->atomicHasSlowSendStreak.store(false, std::memory_order_release);
             m_impl->calibrationActiveFlag = false;
             m_impl->calibrationRoleOverride.reset();
@@ -6728,14 +6783,22 @@ namespace SoftKvm
         if (!m_impl) return;
         std::function<bool(PeerProtocol::PeerMessageType, std::string_view)> sender;
         std::string json;
+        std::optional<std::string> pollSyncJson;
         {
             std::lock_guard lock(m_impl->stateMutex);
             sender = m_impl->callbacks.sendControlJson;
             json = SerializeKvmControlSync(m_impl->BuildPersistedRoleSyncMessageLocked());
+            m_impl->remoteAuthoritativePollingHz = 0;
+            m_impl->lastBroadcastControllerPollingHz = 0;
+            pollSyncJson = m_impl->SyncEffectivePollingHzLocked(/*forceBroadcast=*/true, /*enqueueBroadcast=*/false);
         }
         if (sender)
         {
             sender(PeerProtocol::PeerMessageType::KvmControlSync, json);
+            if (pollSyncJson.has_value())
+            {
+                sender(PeerProtocol::PeerMessageType::KvmControlSync, *pollSyncJson);
+            }
         }
     }
 
@@ -6763,12 +6826,19 @@ namespace SoftKvm
     {
         if (!m_impl) return;
         std::string changeLog;
+        std::function<bool(PeerProtocol::PeerMessageType, std::string_view)> sender;
+        std::optional<std::string> pollSyncJson;
         {
             std::lock_guard lock(m_impl->stateMutex);
             auto const decision = m_impl->pollingController.Evaluate(input);
             uint64_t const winUs = m_impl->pollingController.ActiveWindowUs();
             m_impl->coalescer.SetWindowUs(winUs);
             m_impl->atomicCoalesceWindowUs.store(winUs, std::memory_order_release);
+            pollSyncJson = m_impl->SyncEffectivePollingHzLocked(/*forceBroadcast=*/false, /*enqueueBroadcast=*/false);
+            if (pollSyncJson.has_value())
+            {
+                sender = m_impl->callbacks.sendControlJson;
+            }
             if (decision.activeChanged)
             {
                 changeLog = "[KVM-TEL] polling_tier=" + std::string(PollingRateTierLabel(decision.activeTier))
@@ -6781,6 +6851,10 @@ namespace SoftKvm
                     + " spikes=" + std::to_string(input.rttStats.spikeCount)
                     + "/" + std::to_string(input.rttStats.sampleCount);
             }
+        }
+        if (sender && pollSyncJson.has_value())
+        {
+            sender(PeerProtocol::PeerMessageType::KvmControlSync, *pollSyncJson);
         }
         if (!changeLog.empty())
         {
@@ -6853,6 +6927,12 @@ namespace SoftKvm
         return m_impl->atomicCursorLockedOnPeer.load(std::memory_order_acquire);
     }
 
+    int Engine::EffectivePollingRateHz() const noexcept
+    {
+        if (!m_impl) return 0;
+        return m_impl->atomicEffectivePollingHz.load(std::memory_order_acquire);
+    }
+
     bool Engine::IsPointHittingCrossDeviceSeam(double cursorX, double cursorY) const noexcept
     {
         if (!m_impl) return false;
@@ -6894,6 +6974,14 @@ namespace SoftKvm
             m_impl->RefreshSeamCacheLocked();
             if (!peerConnected)
             {
+                m_impl->remoteAuthoritativePollingHz = 0;
+                m_impl->lastBroadcastControllerPollingHz = 0;
+                m_impl->pollingController.Reset();
+                m_impl->coalescer.SetWindowUs(m_impl->pollingController.ActiveWindowUs());
+                m_impl->atomicCoalesceWindowUs.store(m_impl->pollingController.ActiveWindowUs(), std::memory_order_release);
+                m_impl->atomicEffectivePollingHz.store(
+                    PollingRateTierNominalHz(m_impl->pollingController.ActiveTier()),
+                    std::memory_order_release);
                 bool const hadReverse = m_impl->reverseSourceCoordinator.IsActive()
                     || m_impl->reverseInboundCoordinator.HasPendingOrActive();
                 m_impl->AbortSuspendedReverseSourceDragLocked("disconnect", /*deferNetworkSend=*/false);
@@ -6951,6 +7039,14 @@ namespace SoftKvm
             m_impl->RefreshSeamCacheLocked();
             if (!peerConnected)
             {
+                m_impl->remoteAuthoritativePollingHz = 0;
+                m_impl->lastBroadcastControllerPollingHz = 0;
+                m_impl->pollingController.Reset();
+                m_impl->coalescer.SetWindowUs(m_impl->pollingController.ActiveWindowUs());
+                m_impl->atomicCoalesceWindowUs.store(m_impl->pollingController.ActiveWindowUs(), std::memory_order_release);
+                m_impl->atomicEffectivePollingHz.store(
+                    PollingRateTierNominalHz(m_impl->pollingController.ActiveTier()),
+                    std::memory_order_release);
                 bool const hadReverse = m_impl->reverseSourceCoordinator.IsActive()
                     || m_impl->reverseInboundCoordinator.HasPendingOrActive();
                 m_impl->AbortSuspendedReverseSourceDragLocked("disconnect", /*deferNetworkSend=*/false);
@@ -7263,6 +7359,15 @@ namespace SoftKvm
                 std::string_view json(reinterpret_cast<char const*>(payload.data()), payload.size());
                 if (auto msg = ParseKvmControlSync(json))
                 {
+                    if (IsValidPollingRateHz(msg->pollingHz))
+                    {
+                        m_impl->remoteAuthoritativePollingHz = msg->pollingHz;
+                        m_impl->SyncEffectivePollingHzLocked(/*forceBroadcast=*/false, /*enqueueBroadcast=*/true);
+                    }
+                    if (msg->action == kControlActionPollingRateSync)
+                    {
+                        break;
+                    }
                     if (msg->action == kControlActionRoleSync)
                     {
                         // 0x34 role_sync：确定性 LWW 裁决（始终以持久化角色 persistedConfig 裁决，绝不被校准临时角色覆盖污染）
@@ -7753,6 +7858,7 @@ namespace SoftKvm
     void Engine::ReclaimCursorToController() {}
     bool Engine::IsCrossingActive() const noexcept { return false; }
     bool Engine::IsCursorLockedOnPeer() const noexcept { return false; }
+    int Engine::EffectivePollingRateHz() const noexcept { return 0; }
     bool Engine::IsPointHittingCrossDeviceSeam(double, double) const noexcept { return false; }
     void Engine::UpdateTopologyContext(bool, PeerProtocol::PeerHostTopology const&, std::optional<PeerProtocol::PeerHostTopology> const&, PeerProtocol::SharedPeerLayout const&) {}
     void Engine::UpdateUnifiedTopologyContext(bool, PeerProtocol::PeerHostTopology const&, std::optional<PeerProtocol::PeerHostTopology> const&, PeerProtocol::UnifiedWorkspaceLayout const&) {}
