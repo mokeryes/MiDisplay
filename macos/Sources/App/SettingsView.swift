@@ -11,16 +11,16 @@ enum SettingsPane: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .monitors: return "显示器"
-        case .synergy: return "双机协同"
+        case .monitors: return "显示器与排列"
+        case .synergy: return "多机协同"
         case .general: return "通用与快捷键"
         }
     }
 
     var windowTitle: String {
         switch self {
-        case .monitors: return "MiDisplay — 显示器设置"
-        case .synergy: return "MiDisplay — 双机协同"
+        case .monitors: return "MiDisplay — 显示器与排列"
+        case .synergy: return "MiDisplay — 多机协同"
         case .general: return "MiDisplay — 通用与快捷键"
         }
     }
@@ -32,7 +32,7 @@ final class SettingsPanelController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     private weak var boundState: AppState?
 
-    private static let windowSize = NSSize(width: 780, height: 590)
+    private static let windowSize = NSSize(width: 780, height: 640)
 
     func show(state: AppState) {
         boundState = state
@@ -210,7 +210,13 @@ struct SettingsView: View {
                 case .monitors:
                     monitorsPaneView
                 case .synergy:
-                    PeerSettingsView(state: state, peerLink: state.peerLink)
+                    PeerSettingsView(
+                        state: state,
+                        peerLink: state.peerLink,
+                        onOpenMonitorsArrangement: {
+                            activePaneBinding.wrappedValue = .monitors
+                        }
+                    )
                 case .general:
                     generalPaneView
                 }
@@ -221,7 +227,7 @@ struct SettingsView: View {
             }
         }
         .tint(palette.ink)
-        .frame(width: 780, height: 590)
+        .frame(width: 780, height: 640)
         .onAppear {
             onPaneChange(activePane)
             state.refreshVolumeKeyCapture()
@@ -255,13 +261,7 @@ struct SettingsView: View {
 
     private var topHeaderBar: some View {
         let p = palette
-        let headerTitle: String = {
-            switch activePane {
-            case .monitors: return "显示器设置"
-            case .synergy: return "双机协同"
-            case .general: return "通用与快捷键"
-            }
-        }()
+        let headerTitle = activePane.title
         return HStack(alignment: .center, spacing: 12) {
             Text(headerTitle)
                 .font(.system(size: 22, weight: .bold))
@@ -276,7 +276,7 @@ struct SettingsView: View {
             ) { pane in
                 pane.title
             }
-            .frame(width: 316)
+            .frame(width: 344)
 
             GlassControlGroup(spacing: 8) {
                 if activePane == .monitors {
@@ -339,43 +339,97 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - 页签 1：屏幕中心化显示器设置
+    // MARK: - 页签 1：显示器与排列（4A 融合画布 + 左栏屏幕列表 + 右栏详情）
 
     private var monitorsPaneView: some View {
-        HStack(alignment: .top, spacing: 14) {
-            screenSidebarCard
-                .frame(width: 272)
-                .padding(.bottom, 20)
+        ScrollView(showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 14) {
+                UnifiedArrangementCanvasCard(
+                    peerLink: state.peerLink,
+                    calibration: state.screenCalibration
+                )
 
-            ScrollView(showsIndicators: false) {
-                Group {
-                    if let display = selectedExternalDisplay {
-                        detailStack(for: display)
-                    } else if let ddcController = selectedDdcExternalController {
-                        ExternalDisplaySettingsDetailView(
-                            controller: ddcController,
-                            peerMatch: state.peerLink.peerMatch(forDisplayKey: ddcController.displayKey),
-                            peerConnected: state.peerLink.isConnected,
-                            onSwitchInput: { code in
-                                state.switchExternalDisplayInput(ddcController, to: code)
-                            },
-                            onPullBackViaPeer: { match in
-                                state.pullBackDdcMonitorFromPeer(match)
-                            }
-                        )
-                        .id(ddcController.id)
-                    } else if let offline = selectedOfflineController {
-                        offlineMonitorDetailStack(for: offline)
-                    } else {
-                        noExternalDisplayCard
+                localSeamWarpCard
+
+                HStack(alignment: .top, spacing: 14) {
+                    screenSidebarCard
+                        .frame(width: 272)
+
+                    Group {
+                        if let display = selectedExternalDisplay {
+                            detailStack(for: display)
+                        } else if let ddcController = selectedDdcExternalController {
+                            ExternalDisplaySettingsDetailView(
+                                controller: ddcController,
+                                peerMatch: state.peerLink.peerMatch(forDisplayKey: ddcController.displayKey),
+                                peerConnected: state.peerLink.isConnected,
+                                manualDiagonalInches: state.manualDiagonalInches(forDisplayKey: ddcController.displayKey),
+                                onUpdateManualDiagonalInches: { inches in
+                                    state.setManualDiagonalInches(inches, forDisplayKey: ddcController.displayKey)
+                                },
+                                onSwitchInput: { code in
+                                    state.switchExternalDisplayInput(ddcController, to: code)
+                                },
+                                onSwitchInputSpec: { spec in
+                                    state.switchExternalDisplayInput(ddcController, to: spec)
+                                },
+                                onPullBackViaPeer: { match in
+                                    state.pullBackDdcMonitorFromPeer(match)
+                                },
+                                onCopyDiagnosticReport: {
+                                    _ = state.copySanitizedCompatibilityReportToPasteboard()
+                                }
+                            )
+                            .id(ddcController.id)
+                        } else if let offline = selectedOfflineController {
+                            offlineMonitorDetailStack(for: offline)
+                        } else {
+                            noExternalDisplayCard
+                        }
                     }
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
                 }
-                .padding(.bottom, 20)
             }
-            .softTopScrollEdge()
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(.horizontal, 20)
+            .padding(.bottom, 22)
         }
-        .padding(.horizontal, 20)
+        .softTopScrollEdge()
+    }
+
+    private var localSeamWarpCard: some View {
+        let p = palette
+        return AirCard(padding: 12) {
+            HStack(alignment: .center, spacing: 12) {
+                AirIconWell(systemImage: "arrow.left.and.right", size: 30, iconSize: 13.5, radius: 9)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text("本地异构 PPI 接缝重映射")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(p.ink)
+
+                        if state.isLocalSeamWarpRecommended {
+                            Text("推荐开启 · PPI 差 > 5%")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(p.jade)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(p.jadeWash, in: Capsule())
+                        }
+                    }
+
+                    Text("跨不同尺寸或缩放比例的本机屏幕边界时，按物理毫米平滑映射光标高度；多机 Soft KVM 穿越时自动静默让位")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(p.titanium)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 10)
+
+                InkToggle(isOn: $state.localSeamWarpEnabled)
+                    .accessibilityLabel("本地异构 PPI 接缝重映射")
+            }
+        }
     }
 
     // MARK: - 左栏：「屏幕」列表 + 可拖拽 IP + 条件显示「待分配 IP」
@@ -417,31 +471,28 @@ struct SettingsView: View {
                 .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 26))
                 .help("在所有屏幕上浮现编号，并让当前选中的显示器背光脉冲闪烁")
 
-                ScrollView(showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(state.systemDisplays) { display in
-                            if display.isBuiltin || !display.isPhysical {
-                                readOnlyScreenRow(display: display, p: p)
-                            } else if !display.isSmartMonitor {
-                                ddcExternalScreenRow(display: display, p: p)
-                            } else {
-                                externalScreenRow(display: display, p: p)
-                            }
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(state.systemDisplays) { display in
+                        if display.isBuiltin || !display.isPhysical {
+                            readOnlyScreenRow(display: display, p: p)
+                        } else if !display.isSmartMonitor {
+                            ddcExternalScreenRow(display: display, p: p)
+                        } else {
+                            externalScreenRow(display: display, p: p)
                         }
+                    }
 
-                        if !offlineMonitors.isEmpty {
-                            Rectangle()
-                                .fill(p.hairline)
-                                .frame(height: 0.5)
-                                .padding(.vertical, 2)
+                    if !offlineMonitors.isEmpty {
+                        Rectangle()
+                            .fill(p.hairline)
+                            .frame(height: 0.5)
+                            .padding(.vertical, 2)
 
-                            ForEach(offlineMonitors) { controller in
-                                offlineMonitorRow(controller: controller, p: p)
-                            }
+                        ForEach(offlineMonitors) { controller in
+                            offlineMonitorRow(controller: controller, p: p)
                         }
                     }
                 }
-                .softTopScrollEdge()
 
                 if !hasSmartMonitor {
                     VStack(alignment: .leading, spacing: 8) {
@@ -585,7 +636,7 @@ struct SettingsView: View {
         let ext = state.externalController(forDisplayId: display.id)
         let title = ext?.displayName ?? display.name
         let badgeText = ext?.shortBadgeText ?? "软件调光"
-        let isDdc = ext?.backendKind == .ddc
+        let isHardwareActive = ext.map { $0.controlTier == .hardwareDdc || $0.controlTier == .builtinDisplayServices } ?? false
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
@@ -623,12 +674,12 @@ struct SettingsView: View {
                     }
 
                     HStack(spacing: 5) {
-                        Image(systemName: isDdc ? "circle.fill" : "circle.dashed")
+                        Image(systemName: isHardwareActive ? "circle.fill" : "circle.dashed")
                             .font(.system(size: 5.5, weight: .bold))
-                            .foregroundStyle(isDdc ? p.jade : p.titanium2)
+                            .foregroundStyle(isHardwareActive ? p.jade : p.titanium2)
                         Text(badgeText)
                             .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(isDdc ? p.jade : p.titanium)
+                            .foregroundStyle(isHardwareActive ? p.jade : p.titanium)
                             .lineLimit(1)
                     }
                 }
@@ -2529,6 +2580,26 @@ struct SettingsView: View {
                                 }
                             }
 
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("智能音频输出路由")
+                                        .font(.system(size: 13.5, weight: .medium))
+                                        .foregroundStyle(p.titanium)
+                                    Text(activeAudioOutputSummary)
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(p.titanium2)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .padding(.leading, 44)
+                                Spacer(minLength: 10)
+                                Picker("", selection: $state.audioVolumeRoutingMode) {
+                                    Text("跟随当前音频输出设备").tag(AudioVolumeRoutingMode.followActiveOutputDevice)
+                                    Text("始终控制光标所在显示器").tag(AudioVolumeRoutingMode.alwaysControlCursorMonitor)
+                                }
+                                .labelsHidden()
+                                .frame(width: 220)
+                            }
+
                             Rectangle()
                                 .fill(p.hairline)
                                 .frame(height: 0.5)
@@ -2616,6 +2687,30 @@ struct SettingsView: View {
             .padding(.bottom, 24)
         }
         .softTopScrollEdge()
+    }
+
+    private var activeAudioOutputSummary: String {
+        guard let output = state.activeAudioOutput else {
+            return "未检测到默认音频输出设备；跟随模式下蓝牙耳机或内置扬声器活跃时自动放行系统音量键"
+        }
+        let transportLabel: String = {
+            switch output.transport {
+            case .hdmi: return "HDMI 显示器音频"
+            case .displayPort: return "DisplayPort 显示器音频"
+            case .thunderbolt: return "Thunderbolt 显示器音频"
+            case .bluetooth: return "蓝牙音频"
+            case .usb: return "USB 音频设备"
+            case .builtIn: return "内置扬声器 / 耳机"
+            case .virtual: return "虚拟音频设备"
+            case .unknown: return "其他音频设备"
+            }
+        }()
+        if state.audioVolumeRoutingMode == .followActiveOutputDevice {
+            return output.isExternalDisplayAudio
+                ? "当前输出：\(transportLabel)（已自动接管外接显示器音量）"
+                : "当前输出：\(transportLabel)（自动放行 macOS 原生音量键）"
+        }
+        return "当前输出：\(transportLabel)（已强制控制光标所在显示器音量）"
     }
 
     private var brightnessTargetTagBinding: Binding<String> {
@@ -2751,6 +2846,7 @@ struct SettingsView: View {
                             HotkeyRecorderRow(
                                 source: source,
                                 binding: state.inputHotkeys[source],
+                                registrationStatus: state.inputHotkeyStatuses[source],
                                 isRecording: recordingSource == source,
                                 palette: p,
                                 reduceMotion: reduceMotion,
@@ -2776,6 +2872,14 @@ struct SettingsView: View {
                             .font(.system(size: 12))
                             .foregroundStyle(p.ember)
                             .fixedSize(horizontal: false, vertical: true)
+                    } else if state.inputHotkeyStatuses.values.contains(where: \.hasError) {
+                        Label(
+                            "部分快捷键已被系统或其他应用占用，请点击高亮项改绑其他组合键。",
+                            systemImage: "exclamationmark.triangle.fill"
+                        )
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(p.ember)
+                        .fixedSize(horizontal: false, vertical: true)
                     } else {
                         Text("点击右侧胶囊后按下带 ⌃、⌥ 或 ⌘ 的组合键（如 ⌃⌥1）即可保存，按 Esc 取消录制。")
                             .font(.system(size: 12))
@@ -2886,6 +2990,7 @@ struct SettingsView: View {
     private struct HotkeyRecorderRow: View {
         let source: InputSource
         let binding: HotkeyBinding?
+        let registrationStatus: InputHotkeyRegistrationStatus?
         let isRecording: Bool
         let palette: DS.Palette
         let reduceMotion: Bool
@@ -2895,61 +3000,91 @@ struct SettingsView: View {
         @State private var hoveringButton = false
         @State private var hoveringClear = false
 
+        private var conflictReason: String? {
+            guard !isRecording, let status = registrationStatus, status.hasError else {
+                return nil
+            }
+            return status.errorReason
+        }
+
         var body: some View {
             let p = palette
+            let hasConflict = conflictReason != nil
             AirInnerTile(radius: DS.innerTileRadius, padding: 8) {
-                HStack(spacing: 10) {
-                    AirIconWell(systemImage: source.symbolName)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 10) {
+                        AirIconWell(systemImage: source.symbolName)
 
-                    Text(source.displayName)
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(p.ink)
+                        Text(source.displayName)
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(p.ink)
 
-                    Spacer(minLength: 8)
-
-                    HStack(spacing: 6) {
-                        Button(action: onToggleRecord) {
-                            Text(buttonLabel)
-                                .font(buttonFont)
-                                .foregroundStyle(buttonTextColor(p))
-                                .padding(.horizontal, 12)
-                                .frame(minWidth: 112, minHeight: 28)
-                                .background {
-                                    Capsule()
-                                        .fill(buttonFill(p))
-                                }
-                                .overlay {
-                                    if !isRecording {
-                                        Capsule()
-                                            .strokeBorder(p.hairline, lineWidth: 0.75)
-                                    }
-                                }
-                                .contentShape(Capsule())
+                        if hasConflict {
+                            Text(registrationStatus?.isConflict == true ? "快捷键冲突" : "注册失败")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(p.ember)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(p.emberWash, in: Capsule())
                         }
-                        .buttonStyle(.plain)
-                        .onHover { hoveringButton = $0 }
-                        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hoveringButton)
-                        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isRecording)
-                        .accessibilityLabel("\(source.displayName) 切源快捷键")
-                        .accessibilityValue(isRecording ? "正在录制" : (binding?.displayString ?? "未绑定"))
 
-                        if binding != nil {
-                            Button(action: onClear) {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 10, weight: .bold))
-                                    .foregroundStyle(hoveringClear ? p.ink : p.titanium)
-                                    .frame(width: 24, height: 24)
-                                    .background(hoveringClear ? p.tileHover : p.surface, in: Circle())
-                                    .overlay {
-                                        Circle().strokeBorder(p.hairline, lineWidth: 0.5)
+                        Spacer(minLength: 8)
+
+                        HStack(spacing: 6) {
+                            Button(action: onToggleRecord) {
+                                Text(buttonLabel)
+                                    .font(buttonFont)
+                                    .foregroundStyle(buttonTextColor(p, hasConflict: hasConflict))
+                                    .padding(.horizontal, 12)
+                                    .frame(minWidth: 112, minHeight: 28)
+                                    .background {
+                                        Capsule()
+                                            .fill(buttonFill(p, hasConflict: hasConflict))
                                     }
-                                    .contentShape(Circle())
+                                    .overlay {
+                                        if !isRecording {
+                                            Capsule()
+                                                .strokeBorder(
+                                                    hasConflict ? p.ember.opacity(0.55) : p.hairline,
+                                                    lineWidth: hasConflict ? 1 : 0.75
+                                                )
+                                        }
+                                    }
+                                    .contentShape(Capsule())
                             }
                             .buttonStyle(.plain)
-                            .onHover { hoveringClear = $0 }
-                            .accessibilityLabel("清除 \(source.displayName) 快捷键")
-                            .help("清除 \(source.displayName) 快捷键")
+                            .onHover { hoveringButton = $0 }
+                            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hoveringButton)
+                            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isRecording)
+                            .accessibilityLabel("\(source.displayName) 切源快捷键")
+                            .accessibilityValue(isRecording ? "正在录制" : (binding?.displayString ?? "未绑定"))
+
+                            if binding != nil {
+                                Button(action: onClear) {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(hoveringClear ? p.ink : p.titanium)
+                                        .frame(width: 24, height: 24)
+                                        .background(hoveringClear ? p.tileHover : p.surface, in: Circle())
+                                        .overlay {
+                                            Circle().strokeBorder(p.hairline, lineWidth: 0.5)
+                                        }
+                                        .contentShape(Circle())
+                                }
+                                .buttonStyle(.plain)
+                                .onHover { hoveringClear = $0 }
+                                .accessibilityLabel("清除 \(source.displayName) 快捷键")
+                                .help("清除 \(source.displayName) 快捷键")
+                            }
                         }
+                    }
+
+                    if let conflictReason {
+                        Label(conflictReason, systemImage: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(p.ember)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.leading, 42)
                     }
                 }
             }
@@ -2972,16 +3107,22 @@ struct SettingsView: View {
             return .system(size: 12, weight: .medium)
         }
 
-        private func buttonFill(_ p: DS.Palette) -> Color {
+        private func buttonFill(_ p: DS.Palette, hasConflict: Bool) -> Color {
             if isRecording {
                 return p.inkCapsuleFill
+            }
+            if hasConflict {
+                return p.emberWash
             }
             return hoveringButton ? p.tileHover : p.surface
         }
 
-        private func buttonTextColor(_ p: DS.Palette) -> Color {
+        private func buttonTextColor(_ p: DS.Palette, hasConflict: Bool) -> Color {
             if isRecording {
                 return p.inkCapsuleText
+            }
+            if hasConflict {
+                return p.ember
             }
             return binding != nil ? p.ink : p.titanium
         }
@@ -2993,6 +3134,7 @@ struct SettingsView: View {
 
         @Environment(\.colorScheme) private var colorScheme
         @Environment(\.colorSchemeContrast) private var colorContrast
+        @State private var copiedCompatNotice = false
 
         private var palette: DS.Palette {
             DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
@@ -3176,6 +3318,7 @@ struct SettingsView: View {
 
         @Environment(\.colorScheme) private var colorScheme
         @Environment(\.colorSchemeContrast) private var colorContrast
+        @State private var copiedCompatNotice = false
 
         private var palette: DS.Palette {
             DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
@@ -3236,6 +3379,14 @@ struct SettingsView: View {
                         .padding(.leading, 44)
                     }
 
+                    if copiedCompatNotice {
+                        Label("已复制脱敏兼容报告至剪贴板（不含 IP / 序列号 / 用户名）", systemImage: "checkmark.circle.fill")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(p.jade)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.leading, 44)
+                    }
+
                     HStack(spacing: 8) {
                         Button("打开日志目录") {
                             state.openLogsInFinder()
@@ -3244,6 +3395,15 @@ struct SettingsView: View {
 
                         Button("导出诊断日志") {
                             state.exportDiagnosticLog()
+                        }
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
+
+                        Button("复制脱敏兼容报告") {
+                            _ = state.copySanitizedCompatibilityReportToPasteboard()
+                            copiedCompatNotice = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) {
+                                copiedCompatNotice = false
+                            }
                         }
                         .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
 

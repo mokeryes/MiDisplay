@@ -11,12 +11,27 @@ final class AppState: ObservableObject {
     enum PanelMonitorSelection: Hashable {
         case smart(UUID)
         case external(CGDirectDisplayID)
+        case builtin(CGDirectDisplayID)
     }
 
     enum MediaKeyTargetController {
         case smart(MonitorController, displayId: CGDirectDisplayID?)
         case external(ExternalDisplayController, displayId: CGDirectDisplayID)
     }
+
+    struct TrustedPeerSlot: Codable, Equatable, Identifiable {
+        let peerHostId: String
+        var peerHostName: String
+        var peerOs: String
+        var lastKnownIP: String?
+        var lastConnectedAtMs: Int64
+
+        var id: String { peerHostId }
+    }
+
+    private static let trustedPeerSlotsKey = "MiDisplay.trustedPeerSlots.v1"
+    private static let audioVolumeRoutingModeKey = "MiDisplay.audioVolumeRoutingMode.v1"
+    private static let localSeamWarpEnabledKey = "MiDisplay.localSeamWarpEnabled.v1"
 
     @Published var controllers: [MonitorController] = []
     @Published var externalControllers: [ExternalDisplayController] = []
@@ -134,6 +149,28 @@ final class AppState: ObservableObject {
     private var diagnosticNoticeClearWorkItem: DispatchWorkItem?
 
     @Published var inputHotkeys: [InputSource: HotkeyBinding]
+    @Published private(set) var inputHotkeyStatuses: [InputSource: InputHotkeyRegistrationStatus] = [:]
+    @Published private(set) var trustedPeerSlots: [TrustedPeerSlot] = []
+    @Published private(set) var builtinBrightnessByDisplayId: [CGDirectDisplayID: Int] = [:]
+    @Published private(set) var activeAudioOutput: AudioOutputDeviceInfo?
+    @Published var audioVolumeRoutingMode: AudioVolumeRoutingMode {
+        didSet {
+            guard audioVolumeRoutingMode != oldValue else { return }
+            UserDefaults.standard.set(audioVolumeRoutingMode.rawValue, forKey: Self.audioVolumeRoutingModeKey)
+            AppLogger.shared.info("智能音频输出路由策略已切换为: \(audioVolumeRoutingMode.rawValue)", category: .hotkey)
+        }
+    }
+    @Published var localSeamWarpEnabled: Bool {
+        didSet {
+            guard localSeamWarpEnabled != oldValue else { return }
+            UserDefaults.standard.set(localSeamWarpEnabled, forKey: Self.localSeamWarpEnabledKey)
+            localSeamWarpEngine.isEnabled = localSeamWarpEnabled
+            localSeamWarpEngine.resetTracking()
+            reconcileLocalSeamWarpMonitor()
+            AppLogger.shared.info("本地异构 PPI 接缝重映射已\(localSeamWarpEnabled ? "开启" : "关闭")", category: .peer)
+        }
+    }
+    @Published private(set) var isLocalSeamWarpRecommended: Bool = false
     @Published var inputHotkeyTarget: InputHotkeyTarget {
         didSet {
             guard inputHotkeyTarget != oldValue else { return }
@@ -188,12 +225,17 @@ final class AppState: ObservableObject {
     let softKvm: SoftKvmController
     let screenCalibration: ScreenCalibrationController
     private var peerLinkCancellable: AnyCancellable?
+    private var peerLayoutSeamCancellable: AnyCancellable?
     private var clipboardSyncCancellable: AnyCancellable?
     private var softKvmCancellable: AnyCancellable?
     private var screenCalibrationCancellable: AnyCancellable?
     private let inputHotkeyStore = InputHotkeyStore()
     private let globalHotkeyManager = GlobalHotkeyManager()
     private let volumeKeyInterceptor = VolumeKeyInterceptor()
+    private let audioOutputMonitor = SystemAudioOutputMonitor()
+    private var localSeamWarpEngine = LocalSeamWarpEngine(isEnabled: false)
+    private var localSeamGlobalMouseMonitor: Any?
+    private var localSeamLocalMouseMonitor: Any?
     private var localNetworkRecoveryGate = LocalNetworkAdbRecoveryGate()
     private var isOnboardingVisible = false
     private var isSettingsVisible = false
@@ -244,6 +286,13 @@ final class AppState: ObservableObject {
         self.inputHotkeys = hotkeyStore.allBindings()
         self.inputHotkeyTarget = hotkeyStore.inputHotkeyTarget
         self.syncInputSwitchInPanel = hotkeyStore.syncInputSwitchInPanel
+        let savedAudioMode = UserDefaults.standard.string(forKey: Self.audioVolumeRoutingModeKey)
+            .flatMap(AudioVolumeRoutingMode.init(rawValue:)) ?? .followActiveOutputDevice
+        self.audioVolumeRoutingMode = savedAudioMode
+        let savedSeamWarp = UserDefaults.standard.bool(forKey: Self.localSeamWarpEnabledKey)
+        self.localSeamWarpEnabled = savedSeamWarp
+        self.localSeamWarpEngine = LocalSeamWarpEngine(isEnabled: savedSeamWarp)
+        self.activeAudioOutput = audioOutputMonitor.currentOutput
         let initialAX = VolumeKeyInterceptor.isAccessibilityTrusted(prompt: false)
         self.accessibilityGranted = initialAX
         self.permissionSnapshot = SystemPermissionSnapshot(
@@ -258,6 +307,7 @@ final class AppState: ObservableObject {
         self.clipboardSync = ClipboardSyncController(peerLink: peerLinkController)
         self.softKvm = softKvmController
         self.screenCalibration = ScreenCalibrationController(peerLink: peerLinkController, softKvm: softKvmController)
+        self.trustedPeerSlots = Self.loadTrustedPeerSlots()
         Self.current = self
 
         // 上次崩溃或被强杀时若遗留了软关闭的屏幕，启动即恢复
@@ -265,6 +315,7 @@ final class AppState: ObservableObject {
 
         wireBleManager()
         wirePermissionManager()
+        wireAudioOutputMonitor()
         wireVolumeKeyInterceptor()
         wireGlobalHotkeys()
         wirePeerLink()
@@ -318,6 +369,7 @@ final class AppState: ObservableObject {
             controller.start()
         }
         peerLink.start()
+        syncTrustedPeerSlotsFromPeerLink()
         syncPeerLinkTopology()
 
         // 冷启动零弹窗被动快照（仅读取类属性与非提示状态，严禁触发三连系统权限弹窗）
@@ -338,8 +390,17 @@ final class AppState: ObservableObject {
         return controllers.first
     }
 
+    var builtinNativeDisplays: [SystemDisplayInfo] {
+        guard BuiltinDisplayServicesDriver.shared.isAvailable else { return [] }
+        return systemDisplays.filter {
+            $0.isBuiltin && $0.isActive && BuiltinDisplayServicesDriver.isBuiltinOrAppleNativeBrightnessDisplay($0)
+        }
+    }
+
     var allPanelSelections: [PanelMonitorSelection] {
-        controllers.map { .smart($0.id) } + externalControllers.map { .external($0.displayId) }
+        controllers.map { .smart($0.id) }
+            + externalControllers.map { .external($0.displayId) }
+            + builtinNativeDisplays.map { .builtin($0.id) }
     }
 
     var activePanelSelection: PanelMonitorSelection? {
@@ -349,6 +410,8 @@ final class AppState: ObservableObject {
                 return .smart(id)
             case .external(let displayId) where externalControllers.contains(where: { $0.displayId == displayId }):
                 return .external(displayId)
+            case .builtin(let displayId) where builtinNativeDisplays.contains(where: { $0.id == displayId }):
+                return .builtin(displayId)
             default:
                 break
             }
@@ -359,7 +422,61 @@ final class AppState: ObservableObject {
         if let ext = externalControllers.first {
             return .external(ext.displayId)
         }
+        if let builtin = builtinNativeDisplays.first {
+            return .builtin(builtin.id)
+        }
         return nil
+    }
+
+    func refreshBuiltinDisplayBrightness() {
+        guard BuiltinDisplayServicesDriver.shared.isAvailable else {
+            if !builtinBrightnessByDisplayId.isEmpty {
+                builtinBrightnessByDisplayId.removeAll()
+            }
+            return
+        }
+        var next: [CGDirectDisplayID: Int] = [:]
+        for display in builtinNativeDisplays {
+            if let pct = BuiltinDisplayServicesDriver.shared.readBrightnessPercent(for: display.id) {
+                next[display.id] = pct
+            } else if let cached = builtinBrightnessByDisplayId[display.id] {
+                next[display.id] = cached
+            }
+        }
+        if next != builtinBrightnessByDisplayId {
+            builtinBrightnessByDisplayId = next
+        }
+    }
+
+    func builtinBrightnessPercent(for displayId: CGDirectDisplayID) -> Int {
+        if let cached = builtinBrightnessByDisplayId[displayId] {
+            return cached
+        }
+        if let live = BuiltinDisplayServicesDriver.shared.readBrightnessPercent(for: displayId) {
+            builtinBrightnessByDisplayId[displayId] = live
+            return live
+        }
+        return 50
+    }
+
+    func setBuiltinDisplayBrightness(_ percent: Int, for displayId: CGDirectDisplayID) {
+        let clamped = min(max(percent, 0), 100)
+        if BuiltinDisplayServicesDriver.shared.writeBrightnessPercent(clamped, for: displayId) {
+            builtinBrightnessByDisplayId[displayId] = clamped
+        }
+    }
+
+    /// 参与「全屏同步切源」的可切源外接显示器数量（在线智能屏 + 支持 VCP 0x60 切源的 DDC 活跃外接屏）
+    var switchableDisplayCount: Int {
+        let smartCount = controllers.count
+        let ddcSwitchableCount = externalControllers.filter {
+            $0.display.isActive && $0.backendKind == .ddc && $0.capabilities.supportsInputSwitch
+        }.count
+        return smartCount + ddcSwitchableCount
+    }
+
+    var canSyncSwitchAllDisplays: Bool {
+        switchableDisplayCount >= 2
     }
 
     var selectedExternalController: ExternalDisplayController? {
@@ -448,99 +565,129 @@ final class AppState: ObservableObject {
     }
 
     func resolveUnifiedMediaKeyTarget(for policy: VolumeKeyTarget, isVolumeKey: Bool) -> MediaKeyTargetController? {
-        switch policy {
-        case .cursor:
-            guard let displayId = displayIdUnderMouse() else {
-                let hasActiveBuiltin = systemDisplays.contains(where: { $0.isBuiltin && $0.isActive })
-                if hasActiveBuiltin { return nil }
-                if let smart = fallbackOnlineController {
-                    return .smart(smart, displayId: hudDisplayId(for: smart, policy: policy))
-                }
-                if let ext = externalControllers.first(where: { isVolumeKey ? $0.canHandleVolumeKey : $0.canHandleBrightnessKey }) {
-                    return .external(ext, displayId: ext.displayId)
-                }
-                return nil
-            }
-            let bindings = controllers.map {
-                DisplayCursorResolver.MonitorBinding(
-                    monitorId: $0.id,
-                    linkedDisplayId: $0.profile.linkedDisplayId,
-                    isOnline: $0.online,
-                    displayName: $0.profile.displayName,
-                    linkedDisplayUUID: $0.profile.linkedDisplayUUID,
-                    manualDisplayOverride: $0.profile.manualDisplayOverride == true
-                )
-            }
-            switch DisplayCursorResolver.classifyScreen(
-                atDisplayId: displayId,
-                displays: systemDisplays,
-                monitors: bindings
-            ) {
-            case .builtin:
-                return nil
-            case .smartMonitor(let id):
-                guard let smart = controllers.first(where: { $0.id == id && $0.online }) else { return nil }
-                if isVolumeKey && !smart.canHandleVolumeKey { return nil }
-                return .smart(smart, displayId: displayId)
-            case .ordinaryExternal:
-                if let ext = externalController(forDisplayId: displayId) {
-                    if isVolumeKey {
-                        return ext.canHandleVolumeKey ? .external(ext, displayId: displayId) : nil
+        let target: MediaKeyTargetController? = {
+            switch policy {
+            case .cursor:
+                guard let displayId = displayIdUnderMouse() else {
+                    let hasActiveBuiltin = systemDisplays.contains(where: { $0.isBuiltin && $0.isActive })
+                    if hasActiveBuiltin { return nil }
+                    if let smart = fallbackOnlineController {
+                        return .smart(smart, displayId: hudDisplayId(for: smart, policy: policy))
                     }
-                    return ext.canHandleBrightnessKey ? .external(ext, displayId: displayId) : nil
-                }
-                if isVolumeKey { return nil }
-                guard let fallback = fallbackOnlineController else { return nil }
-                return .smart(fallback, displayId: hudDisplayId(for: fallback, policy: policy))
-            case .offlineOrUnboundSmartMonitor:
-                guard let fallback = fallbackOnlineController else { return nil }
-                if isVolumeKey && !fallback.canHandleVolumeKey { return nil }
-                return .smart(fallback, displayId: hudDisplayId(for: fallback, policy: policy))
-            case .unknown:
-                if CGDisplayIsBuiltin(displayId) != 0 {
+                    if let ext = externalControllers.first(where: { isVolumeKey ? $0.canHandleVolumeKey : $0.canHandleBrightnessKey }) {
+                        return .external(ext, displayId: ext.displayId)
+                    }
                     return nil
                 }
-                if let ext = externalController(forDisplayId: displayId) {
-                    if isVolumeKey {
-                        return ext.canHandleVolumeKey ? .external(ext, displayId: displayId) : nil
+                if !isVolumeKey {
+                    if let disp = systemDisplays.first(where: { $0.id == displayId }),
+                       BuiltinDisplayServicesDriver.shouldAvoidDoubleBrightnessStep(for: disp) {
+                        return nil
                     }
-                    return ext.canHandleBrightnessKey ? .external(ext, displayId: displayId) : nil
+                    if BuiltinDisplayServicesDriver.shouldAvoidDoubleBrightnessStep(for: displayId) {
+                        return nil
+                    }
                 }
-                guard let fallback = fallbackOnlineController else { return nil }
-                if isVolumeKey && !fallback.canHandleVolumeKey { return nil }
-                return .smart(fallback, displayId: hudDisplayId(for: fallback, policy: policy))
+                let bindings = controllers.map {
+                    DisplayCursorResolver.MonitorBinding(
+                        monitorId: $0.id,
+                        linkedDisplayId: $0.profile.linkedDisplayId,
+                        isOnline: $0.online,
+                        displayName: $0.profile.displayName,
+                        linkedDisplayUUID: $0.profile.linkedDisplayUUID,
+                        manualDisplayOverride: $0.profile.manualDisplayOverride == true
+                    )
+                }
+                switch DisplayCursorResolver.classifyScreen(
+                    atDisplayId: displayId,
+                    displays: systemDisplays,
+                    monitors: bindings
+                ) {
+                case .builtin:
+                    return nil
+                case .smartMonitor(let id):
+                    guard let smart = controllers.first(where: { $0.id == id && $0.online }) else { return nil }
+                    if isVolumeKey && !smart.canHandleVolumeKey { return nil }
+                    return .smart(smart, displayId: displayId)
+                case .ordinaryExternal:
+                    if let ext = externalController(forDisplayId: displayId) {
+                        if isVolumeKey {
+                            return ext.canHandleVolumeKey ? .external(ext, displayId: displayId) : nil
+                        }
+                        return ext.canHandleBrightnessKey ? .external(ext, displayId: displayId) : nil
+                    }
+                    if isVolumeKey { return nil }
+                    guard let fallback = fallbackOnlineController else { return nil }
+                    return .smart(fallback, displayId: hudDisplayId(for: fallback, policy: policy))
+                case .offlineOrUnboundSmartMonitor:
+                    guard let fallback = fallbackOnlineController else { return nil }
+                    if isVolumeKey && !fallback.canHandleVolumeKey { return nil }
+                    return .smart(fallback, displayId: hudDisplayId(for: fallback, policy: policy))
+                case .unknown:
+                    if CGDisplayIsBuiltin(displayId) != 0 {
+                        return nil
+                    }
+                    if let ext = externalController(forDisplayId: displayId) {
+                        if isVolumeKey {
+                            return ext.canHandleVolumeKey ? .external(ext, displayId: displayId) : nil
+                        }
+                        return ext.canHandleBrightnessKey ? .external(ext, displayId: displayId) : nil
+                    }
+                    guard let fallback = fallbackOnlineController else { return nil }
+                    if isVolumeKey && !fallback.canHandleVolumeKey { return nil }
+                    return .smart(fallback, displayId: hudDisplayId(for: fallback, policy: policy))
+                }
+            case .selected:
+                switch activePanelSelection {
+                case .smart(let id):
+                    guard let controller = controllers.first(where: { $0.id == id && $0.online }) else { return nil }
+                    if isVolumeKey && !controller.canHandleVolumeKey { return nil }
+                    return .smart(controller, displayId: hudDisplayId(for: controller, policy: policy))
+                case .external(let displayId):
+                    guard let ext = externalController(forDisplayId: displayId) else { return nil }
+                    if isVolumeKey {
+                        return ext.canHandleVolumeKey ? .external(ext, displayId: ext.displayId) : nil
+                    }
+                    if BuiltinDisplayServicesDriver.shouldAvoidDoubleBrightnessStep(for: ext.display) {
+                        return nil
+                    }
+                    return ext.canHandleBrightnessKey ? .external(ext, displayId: ext.displayId) : nil
+                case .builtin, nil:
+                    return nil
+                }
+            case .monitor(let id):
+                if let bound = controllers.first(where: { $0.id == id }) {
+                    guard bound.online else { return nil }
+                    if isVolumeKey && !bound.canHandleVolumeKey { return nil }
+                    return .smart(bound, displayId: hudDisplayId(for: bound, policy: policy))
+                }
+                if let ext = externalController(forId: id) {
+                    if isVolumeKey {
+                        return ext.canHandleVolumeKey ? .external(ext, displayId: ext.displayId) : nil
+                    }
+                    if BuiltinDisplayServicesDriver.shouldAvoidDoubleBrightnessStep(for: ext.display) {
+                        return nil
+                    }
+                    return ext.canHandleBrightnessKey ? .external(ext, displayId: ext.displayId) : nil
+                }
+                guard let selected = selectedController, selected.online else { return nil }
+                if isVolumeKey && !selected.canHandleVolumeKey { return nil }
+                return .smart(selected, displayId: hudDisplayId(for: selected, policy: policy))
             }
-        case .selected:
-            switch activePanelSelection {
-            case .smart(let id):
-                guard let controller = controllers.first(where: { $0.id == id && $0.online }) else { return nil }
-                if isVolumeKey && !controller.canHandleVolumeKey { return nil }
-                return .smart(controller, displayId: hudDisplayId(for: controller, policy: policy))
-            case .external(let displayId):
-                guard let ext = externalController(forDisplayId: displayId) else { return nil }
-                if isVolumeKey {
-                    return ext.canHandleVolumeKey ? .external(ext, displayId: ext.displayId) : nil
-                }
-                return ext.canHandleBrightnessKey ? .external(ext, displayId: ext.displayId) : nil
-            case nil:
+        }()
+
+        guard let target else { return nil }
+        if isVolumeKey {
+            let allowedByAudioPolicy = audioOutputMonitor.shouldCaptureExternalMonitorVolume(
+                mode: audioVolumeRoutingMode,
+                cursorOnExternalMonitor: true,
+                monitorSupportsVolume: true
+            )
+            if !allowedByAudioPolicy {
                 return nil
             }
-        case .monitor(let id):
-            if let bound = controllers.first(where: { $0.id == id }) {
-                guard bound.online else { return nil }
-                if isVolumeKey && !bound.canHandleVolumeKey { return nil }
-                return .smart(bound, displayId: hudDisplayId(for: bound, policy: policy))
-            }
-            if let ext = externalController(forId: id) {
-                if isVolumeKey {
-                    return ext.canHandleVolumeKey ? .external(ext, displayId: ext.displayId) : nil
-                }
-                return ext.canHandleBrightnessKey ? .external(ext, displayId: ext.displayId) : nil
-            }
-            guard let selected = selectedController, selected.online else { return nil }
-            if isVolumeKey && !selected.canHandleVolumeKey { return nil }
-            return .smart(selected, displayId: hudDisplayId(for: selected, policy: policy))
         }
+        return target
     }
 
     private func hudDisplayId(for controller: MonitorController, policy: VolumeKeyTarget) -> CGDirectDisplayID? {
@@ -682,6 +829,7 @@ final class AppState: ObservableObject {
 
     func refreshAll() {
         refreshSystemDisplays()
+        refreshBuiltinDisplayBrightness()
         for controller in controllers {
             controller.refresh()
         }
@@ -692,6 +840,7 @@ final class AppState: ObservableObject {
 
     /// 菜单栏面板打开时：立即打破 BLE 退避并对离线控制器发起非阻塞状态探测
     func onPanelOpened() {
+        refreshBuiltinDisplayBrightness()
         bleManager.reconnectAllIfNeeded()
         for controller in controllers where !controller.online {
             controller.probeIfOffline()
@@ -728,6 +877,8 @@ final class AppState: ObservableObject {
         evaluateHeadlessDisplayRecovery()
         syncLinkedDisplayIdentities()
         syncExternalDisplayControllers()
+        refreshBuiltinDisplayBrightness()
+        AlphaDimmingOverlayManager.shared.syncOverlayFrames()
         for controller in controllers {
             controller.reconcilePortHost()
         }
@@ -741,6 +892,11 @@ final class AppState: ObservableObject {
         peerLinkCancellable = peerLink.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
+        peerLayoutSeamCancellable = peerLink.$unifiedLayout
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.syncLocalSeamWarpLayout()
+            }
         clipboardSyncCancellable = clipboardSync.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
@@ -798,10 +954,98 @@ final class AppState: ObservableObject {
         }
         peerLink.onPeerTopologyOrLinkChanged = { [weak self] in
             guard let self else { return }
+            self.syncTrustedPeerSlotsFromPeerLink()
             for controller in self.controllers {
                 controller.reconcilePortHost()
             }
             self.evaluateOffHostDisconnect()
+        }
+    }
+
+    // MARK: - 多信任设备快速切换槽
+
+    private static func loadTrustedPeerSlots() -> [TrustedPeerSlot] {
+        guard let data = UserDefaults.standard.data(forKey: trustedPeerSlotsKey),
+              let decoded = try? JSONDecoder().decode([TrustedPeerSlot].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    private func persistTrustedPeerSlots() {
+        if trustedPeerSlots.isEmpty {
+            UserDefaults.standard.removeObject(forKey: Self.trustedPeerSlotsKey)
+            return
+        }
+        if let data = try? JSONEncoder().encode(trustedPeerSlots) {
+            UserDefaults.standard.set(data, forKey: Self.trustedPeerSlotsKey)
+        }
+    }
+
+    func syncTrustedPeerSlotsFromPeerLink() {
+        guard let paired = peerLink.pairedPeer else { return }
+        let liveIP = peerLink.linkDiagnostics.remoteIP
+            ?? peerLink.pairedDiscoveredHost?.activeEndpoint.ip
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        if let idx = trustedPeerSlots.firstIndex(where: { $0.peerHostId == paired.peerHostId }) {
+            var updated = trustedPeerSlots[idx]
+            updated.peerHostName = paired.peerHostName.isEmpty ? updated.peerHostName : paired.peerHostName
+            updated.peerOs = paired.peerOs
+            if let liveIP, !liveIP.isEmpty {
+                updated.lastKnownIP = liveIP
+            }
+            if peerLink.isConnected {
+                updated.lastConnectedAtMs = nowMs
+            }
+            if updated != trustedPeerSlots[idx] {
+                trustedPeerSlots[idx] = updated
+                persistTrustedPeerSlots()
+            }
+        } else {
+            let slot = TrustedPeerSlot(
+                peerHostId: paired.peerHostId,
+                peerHostName: paired.peerHostName.isEmpty ? "已信任设备" : paired.peerHostName,
+                peerOs: paired.peerOs,
+                lastKnownIP: liveIP,
+                lastConnectedAtMs: max(paired.pairedAtMs, nowMs)
+            )
+            trustedPeerSlots.insert(slot, at: 0)
+            persistTrustedPeerSlots()
+        }
+    }
+
+    func connectToTrustedPeerSlot(_ slot: TrustedPeerSlot) {
+        if let current = peerLink.pairedPeer, current.peerHostId == slot.peerHostId {
+            if !peerLink.isConnected {
+                peerLink.reconnectNow()
+            }
+            return
+        }
+        if peerLink.pairedPeer != nil {
+            syncTrustedPeerSlotsFromPeerLink()
+            peerLink.unpair()
+        }
+        if let discovered = peerLink.discoveredHosts.first(where: { $0.hostId == slot.peerHostId }) {
+            peerLink.connect(to: discovered)
+            return
+        }
+        if let ip = slot.lastKnownIP, !ip.isEmpty, LanScanner.isValidHostIP(ip) {
+            peerLink.connectToManualIP(ip)
+            return
+        }
+        peerLink.scanNow()
+    }
+
+    func disconnectActivePeerKeepingSlot() {
+        syncTrustedPeerSlotsFromPeerLink()
+        peerLink.unpair()
+    }
+
+    func removeTrustedPeerSlot(_ slot: TrustedPeerSlot) {
+        trustedPeerSlots.removeAll { $0.peerHostId == slot.peerHostId }
+        persistTrustedPeerSlots()
+        if peerLink.pairedPeer?.peerHostId == slot.peerHostId {
+            peerLink.unpair()
         }
     }
 
@@ -918,6 +1162,267 @@ final class AppState: ObservableObject {
             smartPortClaims: buildPeerSmartPortClaims(),
             fromOsDisplayChange: fromOsDisplayChange
         )
+        syncLocalSeamWarpLayout()
+    }
+
+    // MARK: - 智能音频输出路由（SystemAudioOutputMonitor）
+
+    private func wireAudioOutputMonitor() {
+        activeAudioOutput = audioOutputMonitor.currentOutput
+        audioOutputMonitor.onChange = { [weak self] info in
+            Task { @MainActor [weak self] in
+                self?.activeAudioOutput = info
+            }
+        }
+        audioOutputMonitor.start()
+    }
+
+    // MARK: - 本地异构 PPI 接缝重映射（LocalSeamWarpEngine）
+
+    func syncLocalSeamWarpLayout() {
+        localSeamWarpEngine.isEnabled = localSeamWarpEnabled
+        if let layout = peerLink.unifiedLayout, let localTopo = peerLink.localTopology {
+            localSeamWarpEngine.updateLayout(layout, localTopology: localTopo)
+            isLocalSeamWarpRecommended = LocalSeamWarpEngine.shouldRecommendLocalSeamWarp(
+                displays: layout.displays,
+                localHostId: localTopo.hostId,
+                threshold: LocalSeamWarpEngine.defaultPpiRecommendationThreshold
+            )
+        } else if let localTopo = peerLink.localTopology {
+            localSeamWarpEngine.updateDisplays([], localHostId: localTopo.hostId)
+            isLocalSeamWarpRecommended = LocalSeamWarpEngine.shouldRecommendLocalSeamWarp(
+                displays: localTopo.displays,
+                threshold: LocalSeamWarpEngine.defaultPpiRecommendationThreshold
+            )
+        } else {
+            localSeamWarpEngine.updateDisplays([], localHostId: peerLink.localHostId)
+            isLocalSeamWarpRecommended = false
+        }
+        reconcileLocalSeamWarpMonitor()
+    }
+
+    private func reconcileLocalSeamWarpMonitor() {
+        let shouldRun = localSeamWarpEnabled && !localSeamWarpEngine.intraHostSeams.isEmpty
+        if shouldRun {
+            startLocalSeamWarpMonitorIfNeeded()
+        } else {
+            stopLocalSeamWarpMonitor()
+            localSeamWarpEngine.resetTracking()
+        }
+    }
+
+    private func startLocalSeamWarpMonitorIfNeeded() {
+        let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+        if localSeamGlobalMouseMonitor == nil {
+            localSeamGlobalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleLocalSeamCursorMove()
+                }
+            }
+        }
+        if localSeamLocalMouseMonitor == nil {
+            localSeamLocalMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+                self?.handleLocalSeamCursorMove()
+                return event
+            }
+        }
+    }
+
+    private func stopLocalSeamWarpMonitor() {
+        if let monitor = localSeamGlobalMouseMonitor {
+            NSEvent.removeMonitor(monitor)
+            localSeamGlobalMouseMonitor = nil
+        }
+        if let monitor = localSeamLocalMouseMonitor {
+            NSEvent.removeMonitor(monitor)
+            localSeamLocalMouseMonitor = nil
+        }
+    }
+
+    private func handleLocalSeamCursorMove() {
+        guard localSeamWarpEnabled, !localSeamWarpEngine.intraHostSeams.isEmpty else { return }
+        let kvmState = softKvm.liveStateMachineState
+        if screenCalibration.isActive || LocalSeamWarpEngine.isSuppressed(by: kvmState) {
+            localSeamWarpEngine.resetTracking()
+            return
+        }
+        guard let cgPoint = CGEvent(source: nil)?.location else { return }
+        let nowMs = Int64(DispatchTime.now().uptimeNanoseconds / 1_000_000)
+        if let warp = localSeamWarpEngine.processCursorMove(to: cgPoint, nowMs: nowMs, softKvmState: kvmState) {
+            CGWarpMouseCursorPosition(warp.warpedPoint)
+        }
+    }
+
+    // MARK: - 手动对角线英寸物理尺寸校准
+
+    func manualDiagonalInches(forDisplayKey displayKey: String) -> Double? {
+        peerLink.identityStore.manualDiagonalInches[displayKey]
+    }
+
+    func setManualDiagonalInches(_ inches: Double?, forDisplayKey displayKey: String) {
+        let normalized: Double?
+        if let inches, inches.isFinite, inches >= 5.0, inches <= 120.0 {
+            normalized = (inches * 10.0).rounded() / 10.0
+        } else {
+            normalized = nil
+        }
+        peerLink.identityStore.setManualDiagonalInches(normalized, forDisplayKey: displayKey)
+        refreshSystemDisplays(fromOsDisplayChange: false)
+        objectWillChange.send()
+    }
+
+    private func applyManualDiagonalOverrides(to displays: [SystemDisplayInfo]) -> [SystemDisplayInfo] {
+        let overrides = peerLink.identityStore.manualDiagonalInches
+        guard !overrides.isEmpty else { return displays }
+        return displays.map { d in
+            guard let inches = overrides[d.stableSettingsKey],
+                  inches.isFinite, inches > 0 else {
+                return d
+            }
+            let refW: Double
+            let refH: Double
+            if d.width > 0 && d.height > 0 {
+                refW = Double(d.width)
+                refH = Double(d.height)
+            } else if d.bounds.width > 0 && d.bounds.height > 0 {
+                refW = Double(d.bounds.width)
+                refH = Double(d.bounds.height)
+            } else {
+                refW = 16.0
+                refH = 9.0
+            }
+            let diagonalMm = inches * 25.4
+            let aspect = max(refW, 1.0) / max(refH, 1.0)
+            let hMm = diagonalMm / sqrt(aspect * aspect + 1.0)
+            let wMm = hMm * aspect
+            return SystemDisplayInfo(
+                id: d.id,
+                name: d.name,
+                isBuiltin: d.isBuiltin,
+                isActive: d.isActive,
+                isOnline: d.isOnline,
+                isMain: d.isMain,
+                width: d.width,
+                height: d.height,
+                rotationDegrees: d.rotationDegrees,
+                refreshRateHz: d.refreshRateHz,
+                bounds: d.bounds,
+                isVirtual: d.isVirtual,
+                isAirPlay: d.isAirPlay,
+                vendorId: d.vendorId,
+                modelId: d.modelId,
+                serialNumber: d.serialNumber,
+                displayUUID: d.displayUUID,
+                transportFamily: d.transportFamily,
+                isConfirmedDpDownstream: d.isConfirmedDpDownstream,
+                widthMm: wMm,
+                heightMm: hMm
+            )
+        }
+    }
+
+    // MARK: - 脱敏兼容性诊断报告（DiagnosticReportBuilder）
+
+    func buildSanitizedCompatibilityReportMarkdown() -> String {
+        var displayEntries: [DiagnosticDisplayReportEntry] = []
+        var knownSerials: [String] = []
+        displayEntries.reserveCapacity(systemDisplays.count)
+
+        for display in systemDisplays {
+            if display.serialNumber != 0 {
+                knownSerials.append(String(format: "%08X", display.serialNumber))
+                knownSerials.append(String(display.serialNumber))
+            }
+            let vendorCode = DiagnosticReportBuilder.edidVendorCode(fromVendorId: display.vendorId)
+            let edrValue = AlphaDimmingOverlayManager.maximumEdrComponentValue(for: display.id)
+            let hdrState: DiagnosticHdrState = edrValue > AlphaDimmingPolicy.edrActiveThreshold ? .edrActive : .sdr
+
+            let tier: DiagnosticControlTier
+            var vcpCodes: [UInt8] = []
+            var noteParts: [String] = []
+            let modelName: String
+
+            if display.isBuiltin {
+                tier = .tier0
+                modelName = display.name
+            } else if display.isSmartMonitor {
+                tier = .tier1
+                modelName = display.name
+                noteParts.append("SmartMonitor")
+            } else if let ext = externalController(forDisplayId: display.id) {
+                switch ext.controlTier {
+                case .builtinDisplayServices: tier = .tier0
+                case .smartMonitor: tier = .tier1
+                case .hardwareDdc: tier = .tier2
+                case .softwareGamma: tier = .tier3
+                case .alphaOverlay: tier = .tier4
+                }
+                modelName = ext.capabilities.modelName ?? display.name
+                if ext.capabilities.supportsBrightness { vcpCodes.append(DdcVcpCode.luminance) }
+                if ext.capabilities.supportsContrast { vcpCodes.append(DdcVcpCode.contrast) }
+                if ext.capabilities.supportsInputSwitch { vcpCodes.append(DdcVcpCode.inputSource) }
+                if ext.capabilities.supportsVolume { vcpCodes.append(DdcVcpCode.audioVolume) }
+                if ext.capabilities.supportsMuteVcp { vcpCodes.append(DdcVcpCode.audioMute) }
+                if ext.capabilities.isBlindWriteBrightness {
+                    noteParts.append("BlindWriteBrightness")
+                }
+                if !ext.alphaOverlayTriggerReasons.isEmpty {
+                    noteParts.append("AlphaOverlay:" + ext.alphaOverlayTriggerReasons.map(\.rawValue).joined(separator: ","))
+                }
+            } else {
+                tier = DiagnosticControlTier.from(backendKind: nil, isBuiltin: display.isBuiltin)
+                modelName = display.name
+            }
+
+            displayEntries.append(DiagnosticDisplayReportEntry(
+                edidVendorCode: vendorCode,
+                modelName: modelName,
+                resolutionWidth: display.width,
+                resolutionHeight: display.height,
+                physicalWidthMm: display.orientedWidthMm,
+                physicalHeightMm: display.orientedHeightMm,
+                controlTier: tier,
+                supportedVcpCodes: vcpCodes,
+                hdrState: hdrState,
+                capabilitiesNote: noteParts.isEmpty ? nil : noteParts.joined(separator: "; ")
+            ))
+        }
+
+        let audioCategory = DiagnosticAudioOutputCategory.classify(
+            transportHint: activeAudioOutput?.transport.rawValue,
+            rawDeviceName: activeAudioOutput?.name
+        )
+        let audioPolicyText = audioVolumeRoutingMode == .followActiveOutputDevice
+            ? "FollowActiveOutputDevice"
+            : "AlwaysControlCursorMonitor"
+
+        var context = DiagnosticSanitizationContext.currentProcess
+        context.knownSerialNumbers = knownSerials
+        if let rawAudioName = activeAudioOutput?.name, !rawAudioName.isEmpty {
+            context.rawAudioDeviceNames = [rawAudioName]
+        }
+
+        let input = DiagnosticReportInput(
+            appVersion: currentAppVersion,
+            osPlatform: "macOS",
+            osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
+            displays: displayEntries,
+            defaultAudioOutputCategory: audioCategory,
+            audioRoutingPolicy: audioPolicyText,
+            localSeamWarpEnabled: localSeamWarpEnabled,
+            localSeamWarpRecommended: isLocalSeamWarpRecommended
+        )
+        return DiagnosticReportBuilder.buildReport(from: input, context: context).markdown
+    }
+
+    @discardableResult
+    func copySanitizedCompatibilityReportToPasteboard() -> String {
+        let markdown = buildSanitizedCompatibilityReportMarkdown()
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(markdown, forType: .string)
+        AppLogger.shared.info("已复制脱敏兼容性诊断报告至剪贴板", category: .app)
+        return markdown
     }
 
     private func handleIncomingDdcRelayRequest(_ request: DdcRelayRequest) -> DdcRelayAck {
@@ -951,11 +1456,25 @@ final class AppState: ObservableObject {
         )
     }
 
-    /// 切换非智能外接屏输入源：本机活跃 DDC 优先直写；若本机切离/休眠且对端在线匹配该屏，自动通过 Peer Link Control 接力切源。
+    /// 切换非智能外接屏输入源（`UInt16` 便捷重载，自动匹配自定义 16-bit / 0xF4 端口规格）。
     func switchExternalDisplayInput(_ controller: ExternalDisplayController, to code: UInt16) {
+        let spec: DdcInputPortSpec
+        if let match = controller.inputOptions.first(where: { $0.code == code && $0.vcpOpcode == DdcVcpCode.inputSource }) {
+            spec = match.spec
+        } else if let match = controller.inputOptions.first(where: { $0.code == code }) {
+            spec = match.spec
+        } else {
+            spec = DdcInputPortSpec(value: code)
+        }
+        switchExternalDisplayInput(controller, to: spec)
+    }
+
+    /// 切换非智能外接屏输入源（完整 `DdcInputPortSpec`，支持 16-bit 高位码与 LG `0xF4`）：
+    /// 本机活跃 DDC 优先直写；若本机切离/休眠且对端在线匹配该屏，自动通过 Peer Link Control 接力切源。
+    func switchExternalDisplayInput(_ controller: ExternalDisplayController, to spec: DdcInputPortSpec) {
         let peerMatch = peerLink.peerMatch(forDisplayKey: controller.displayKey)
-        if controller.display.isActive, controller.switchInputSource(to: code) {
-            if let peerMatch, peerMatch.peerAnchoredVcp60 == code {
+        if controller.display.isActive, controller.switchInputSource(to: spec) {
+            if let peerMatch, spec.isStandardInputVcp, peerMatch.peerAnchoredVcp60 == spec.value {
                 let leavesLocalZero = willSwitchingDisplaysLeaveLocalZeroActive([controller.display.id])
                 softKvm.notifyInputSourceSwitchedToPeer(
                     targetDisplayKey: peerMatch.peerDisplay.displayKey,
@@ -969,8 +1488,64 @@ final class AppState: ObservableObject {
                 pnpId: controller.display.pnpHardwareId,
                 serialNumber: controller.display.serialNumber,
                 targetDisplayKey: peerMatch.peerDisplay.displayKey,
-                targetInputCode: code,
+                targetInputCode: spec.value,
                 displayLabel: controller.displayName
+            )
+        }
+    }
+
+    /// 将标准 MCCS VCP 0x60 端口码映射为智能显示器 `InputSource`（用于全屏同步切源跨 Tier 联动）
+    private static func mappedSmartInputSource(for spec: DdcInputPortSpec) -> InputSource? {
+        guard spec.isStandardInputVcp else { return nil }
+        switch spec.value {
+        case 0x0F, 0x10: return .dp
+        case 0x11: return .hdmi1
+        case 0x12: return .hdmi2
+        case 0x1B, 0x19, 0x1A, 0xD0: return .usbc
+        default: return nil
+        }
+    }
+
+    private static func mappedStandardDdcCodes(for source: InputSource) -> [UInt16] {
+        switch source {
+        case .dp: return [0x0F, 0x10]
+        case .hdmi1: return [0x11]
+        case .hdmi2: return [0x12]
+        case .usbc: return [0x1B, 0x19, 0x1A, 0xD0]
+        }
+    }
+
+    /// 全屏同步切源（由非智能 DDC 外接屏发起）：联动切换所有其他活跃 DDC 屏与在线智能屏
+    func syncSwitchAllDisplays(initiatedBy controller: ExternalDisplayController, to spec: DdcInputPortSpec) {
+        switchExternalDisplayInput(controller, to: spec)
+        var switchedNames: [String] = [controller.displayName]
+
+        for other in externalControllers where other.id != controller.id {
+            guard other.display.isActive, other.backendKind == .ddc, other.capabilities.supportsInputSwitch else { continue }
+            if let exact = other.inputOptions.first(where: { $0.spec == spec }) {
+                switchExternalDisplayInput(other, to: exact.spec)
+                switchedNames.append(other.displayName)
+            } else if let byCode = other.inputOptions.first(where: { $0.code == spec.value }) {
+                switchExternalDisplayInput(other, to: byCode.spec)
+                switchedNames.append(other.displayName)
+            }
+        }
+
+        if let smartSource = Self.mappedSmartInputSource(for: spec) {
+            for smart in controllers where smart.online {
+                smart.switchSource(smartSource.sourceId)
+                switchedNames.append(resolvedMonitorName(for: smart))
+            }
+        }
+
+        if switchedNames.count >= 2 {
+            let label = controller.inputOptions.first(where: { $0.spec == spec })?.label ?? spec.displayCodeString
+            InputSwitchHUD.shared.show(
+                symbolName: "display.2",
+                title: "全屏同步切换至 \(label) · \(switchedNames.count) 台",
+                subtitle: switchedNames.joined(separator: " + "),
+                isOnline: true,
+                targetDisplayId: controller.displayId
             )
         }
     }
@@ -1014,7 +1589,8 @@ final class AppState: ObservableObject {
                 names[num.uint32Value] = screen.localizedName
             }
         }
-        systemDisplays = displayManager.listDisplays(screenNames: names)
+        let rawDisplays = displayManager.listDisplays(screenNames: names)
+        systemDisplays = applyManualDiagonalOverrides(to: rawDisplays)
         let summary = displayManager.diagnosticSnapshotSummary(displays: systemDisplays)
         if summary != lastDisplaySnapshotSummary {
             lastDisplaySnapshotSummary = summary
@@ -1371,11 +1947,13 @@ final class AppState: ObservableObject {
         return restored
     }
 
-    /// 退出前恢复所有由本应用关闭的屏幕与纯黑传输曲线（同步执行）
+    /// 退出前恢复所有由本应用关闭的屏幕、Tier 4 软件遮罩与纯黑传输曲线（同步执行）
     func restoreSystemDisplaysBeforeExit() {
-        AppLogger.shared.info("退出前恢复软关闭屏幕与纯黑传输曲线", category: .displayPower)
+        AppLogger.shared.info("退出前恢复软关闭屏幕、软件遮罩与纯黑传输曲线", category: .displayPower)
         offHostDisconnectWakeupWorkItem?.cancel()
         offHostDisconnectWakeupWorkItem = nil
+        stopLocalSeamWarpMonitor()
+        audioOutputMonitor.stop()
         for controller in controllers {
             controller.autoSoftDisconnectPin = nil
         }
@@ -1386,6 +1964,7 @@ final class AppState: ObservableObject {
         softKvm.stop()
         clipboardSync.stop()
         peerLink.stop()
+        AlphaDimmingOverlayManager.shared.restoreAll()
         SoftwareGammaDimmer.shared.restoreAll()
         DisplayBlankingTransfer.restoreAll()
         displayManager.restoreTrackedDisabled(allowUntrackedHeadlessBuiltinFallback: true)
@@ -3351,13 +3930,25 @@ final class AppState: ObservableObject {
                 forceIfLocalZeroDisplay: willSwitchingDisplaysLeaveLocalZeroActive(switchedToPeerDisplayIds)
             )
         }
+        if syncInputSwitchInPanel {
+            let candidateCodes = Self.mappedStandardDdcCodes(for: source)
+            for ext in externalControllers where ext.display.isActive && ext.backendKind == .ddc && ext.capabilities.supportsInputSwitch {
+                if let matched = ext.inputOptions.first(where: { $0.vcpOpcode == DdcVcpCode.inputSource && candidateCodes.contains($0.code) }) {
+                    switchExternalDisplayInput(ext, to: matched.spec)
+                }
+            }
+        }
     }
 
     private func wireGlobalHotkeys() {
         globalHotkeyManager.onTrigger = { [weak self] source in
             self?.handleGlobalInputHotkey(source)
         }
+        globalHotkeyManager.onRegistrationStatusesChanged = { [weak self] statuses in
+            self?.inputHotkeyStatuses = statuses
+        }
         globalHotkeyManager.apply(bindings: inputHotkeys)
+        inputHotkeyStatuses = globalHotkeyManager.registrationStatuses
     }
 
     private func handleGlobalInputHotkey(_ source: InputSource) {

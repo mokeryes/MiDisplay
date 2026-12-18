@@ -21,12 +21,18 @@ final class GlobalHotkeyManager {
     private static let hotKeySignature: OSType = 0x4D53_484B // 'MSHK'
 
     var onTrigger: ((InputSource) -> Void)?
+    var onRegistrationStatusesChanged: (([InputSource: InputHotkeyRegistrationStatus]) -> Void)?
 
     private var eventHandlerRef: EventHandlerRef?
     private var registeredRefs: [UInt32: EventHotKeyRef] = [:]
     private var idToSource: [UInt32: InputSource] = [:]
     private var currentBindings: [InputSource: HotkeyBinding] = [:]
+    private var conflictTracker = InputHotkeyConflictTracker()
     private(set) var isSuspended = false
+
+    var registrationStatuses: [InputSource: InputHotkeyRegistrationStatus] {
+        conflictTracker.statuses
+    }
 
     init() {
         installHandlerIfNeeded()
@@ -45,7 +51,18 @@ final class GlobalHotkeyManager {
 
     func apply(bindings: [InputSource: HotkeyBinding]) {
         currentBindings = bindings.filter { $0.value.isValid }
-        guard !isSuspended else { return }
+        guard !isSuspended else {
+            let validSources = Set(currentBindings.keys)
+            var changed = false
+            for source in Array(conflictTracker.statuses.keys) where !validSources.contains(source) {
+                conflictTracker.remove(source: source)
+                changed = true
+            }
+            if changed {
+                onRegistrationStatusesChanged?(conflictTracker.statuses)
+            }
+            return
+        }
         rebuildCarbonRegistrations()
     }
 
@@ -112,6 +129,7 @@ final class GlobalHotkeyManager {
     private func rebuildCarbonRegistrations() {
         installHandlerIfNeeded()
         unregisterAll()
+        conflictTracker.reset()
 
         for source in InputSource.allCases {
             guard let binding = currentBindings[source], binding.isValid else { continue }
@@ -125,11 +143,19 @@ final class GlobalHotkeyManager {
                 0,
                 &ref
             )
+            let effectiveStatus: OSStatus = (status == noErr && ref == nil) ? OSStatus(paramErr) : status
+            let mapped = conflictTracker.record(source: source, binding: binding, osStatus: effectiveStatus)
             if status == noErr, let ref {
                 registeredRefs[source.carbonHotKeyId] = ref
                 idToSource[source.carbonHotKeyId] = source
+            } else if let reason = mapped.errorReason {
+                AppLogger.shared.warning(
+                    "全局切源热键注册受阻 [\(source.displayName)]: \(reason)",
+                    category: .hotkey
+                )
             }
         }
+        onRegistrationStatusesChanged?(conflictTracker.statuses)
     }
 
     private func unregisterAll() {
