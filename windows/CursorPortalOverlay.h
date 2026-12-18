@@ -1,11 +1,12 @@
 #pragma once
 
-// MiDisplay Wave 4 Option 1 + Wave 3 跨设备文件拖拽 Direct2D 点击穿透视觉反馈（运行于托盘进程，零 IPC）：
-// 1. 120/160Hz 光标跟随 Smoked Obsidian Liquid Glass 光环（#111114 @ 86% + 1DIP #FFFFFF @ 18% 高光边 +
-//    冰川青 #5EEAD4 / #2AA89A 信号点 / 琥珀红 #D9480F 阻断提示点 + 单色 Direct2D 矢量 ⇄ 跨屏图标）
+// MiDisplay Wave 4 Toggle 模式 Direct2D 点击穿透视觉反馈（运行于托盘进程，零 IPC）：
+// 1. 窄带近边冰川青辉光（UpdateEdgeGlow）：仅在鼠标逼近活跃跨机重叠边（28→4 DIP smoothstep）时按需淡入，
+//    离区 ~140ms 平滑淡出至 0 后立即 SW_HIDE 零合成开销，彻底移除常态跟手药丸与常驻边缘条；
 // 2. 方案 #2/#4 跨设备拖拽武装浮标 ShowArmedDrag：Smoked Obsidian 胶囊 + 10 类 16×16 纯 Direct2D 几何矢量图标
-//    （Multi 附带等宽 ×N 角标，零蓝色、零 Emoji），锚定光标右上方并保证含 shadowPad 整矩形距光标热点 >= 12 DIP 净空
-// 3. 屏幕边界方案 C 多缝冰川青边轨（46 DIP 池化分层窗口，含 38 DIP 4-stop 内晕 + 5 DIP 主轨 + 1.5 DIP 冰白亮芯 + T 形端点止点；无刻度、无滑块、无赤陶边）
+//    （Multi 附带等宽 ×N 角标，零蓝色、零 Emoji），锚定光标右上方并保证含 shadowPad 整矩形距光标热点 >= 12 DIP 净空；
+// 3. 托盘进程内 Direct2D Smoked Obsidian Liquid Glass 悬浮胶囊通知（方案 N2）：单色 ↔ 矢量图标 + 主/副标题，
+//    定位在鼠标所在屏幕底部居中，1.5s 自动平滑淡出，连续触发原地刷新重置定时器不堆叠。
 // 所有窗口严格保持 WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW，
 // 严禁注册 IDropTarget，100% OLE 拖拽点击穿透。
 
@@ -16,6 +17,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #ifdef _WIN32
@@ -128,6 +130,16 @@ namespace SoftKvm
         return HaloRectPx{ x, y, x + w, y + h };
     }
 
+    struct EdgeGlowVisual
+    {
+        bool visible{ false };
+        float alpha{ 0.0f };
+        std::string seamId;
+        PortalEdgeSeam seam{};
+
+        bool operator==(EdgeGlowVisual const&) const = default;
+    };
+
     class CursorPortalOverlay
     {
     public:
@@ -139,6 +151,14 @@ namespace SoftKvm
 
         // 必须在所属 Win32 消息循环线程调用（如 SoftKvmEngine 专用钩子线程）
         void UpdateVisual(PortalVisualState const& visual, int cursorX, int cursorY);
+        void UpdateEdgeGlow(EdgeGlowVisual const& glow, bool immediateHide = false);
+        void HideEdgeGlowImmediately();
+        void ShowCrossingNotification(
+            std::wstring const& title,
+            std::wstring const& subtitle,
+            bool active,
+            bool isWarning = false);
+        void HideNotificationImmediately();
         void ShowArmedDrag(
             int cursorX,
             int cursorY,
@@ -174,10 +194,13 @@ namespace SoftKvm
             LayeredSurface surface{};
             PortalEdgeSeam renderedSeam{};
             double renderedScale{ 0.0 };
+            int renderedX{ 0 };
+            int renderedY{ 0 };
             bool hasRenderedSnapshot{ false };
         };
 
         static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
+        void HandleSurfaceTimer(HWND hwnd, UINT_PTR timerId);
 
         bool EnsureGraphicsResources();
         bool EnsureSurfaceWindow(LayeredSurface& surface, wchar_t const* className);
@@ -185,8 +208,13 @@ namespace SoftKvm
         void ReleaseSurfaceBitmap(LayeredSurface& surface);
         void DestroySurface(LayeredSurface& surface);
 
-        bool RenderHaloBitmap(PortalVisualMode mode, double scale);
         bool RenderDragBadgeBitmap(ClipboardSync::DragFileIconKind iconKind, int itemCount, double scale);
+        bool RenderNotificationBitmap(
+            std::wstring const& title,
+            std::wstring const& subtitle,
+            bool active,
+            bool isWarning,
+            double scale);
         void DrawDragFileVectorIcon(
             ID2D1RenderTarget* rt,
             ClipboardSync::DragFileIconKind iconKind,
@@ -201,7 +229,6 @@ namespace SoftKvm
             int& outY,
             int& outW,
             int& outH);
-        void SyncSeamSurfaces(PortalVisualState const& visual);
         void HideAllSeams();
         bool PresentSurface(LayeredSurface& surface, int x, int y, uint8_t alpha = 255, bool forceTopmost = false);
         void HideSurface(LayeredSurface& surface);
@@ -214,10 +241,21 @@ namespace SoftKvm
         Microsoft::WRL::ComPtr<IDWriteFactory> m_dwriteFactory;
 
         LayeredSurface m_halo{};
-        std::vector<SeamSurfaceSlot> m_seams;
+        SeamSurfaceSlot m_glowSeam{};
+        LayeredSurface m_toast{};
 
         PortalVisualState m_visual{};
-        PortalVisualMode m_renderedHaloMode{ PortalVisualMode::Hidden };
+        EdgeGlowVisual m_edgeGlow{};
+        uint8_t m_glowCurrentAlpha{ 0 };
+        uint8_t m_glowFadeStartAlpha{ 0 };
+        ULONGLONG m_glowFadeStartTickMs{ 0 };
+        bool m_glowFadingOut{ false };
+
+        int m_toastX{ 0 };
+        int m_toastY{ 0 };
+        ULONGLONG m_toastFadeStartTickMs{ 0 };
+        bool m_toastFadingOut{ false };
+
         bool m_dragBadgeActive{ false };
         bool m_renderedDragBadge{ false };
         ClipboardSync::DragFileIconKind m_renderedDragIcon{ ClipboardSync::DragFileIconKind::Generic };
@@ -227,6 +265,7 @@ namespace SoftKvm
         int m_lastHaloY{ 0 };
 #else
         PortalVisualState m_visual{};
+        EdgeGlowVisual m_edgeGlow{};
         bool m_dragBadgeActive{ false };
         ClipboardSync::DragFileIconKind m_dragIcon{ ClipboardSync::DragFileIconKind::Generic };
         int m_dragCount{ 0 };

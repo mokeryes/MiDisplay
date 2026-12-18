@@ -176,6 +176,7 @@ private:
     std::wstring BuildSynergySignature() const;
     void StartKvmTriggerRecording();
     void CancelKvmTriggerRecording();
+    void ResetKvmTriggerToDefault();
     void CommitKvmCustomTrigger(uint32_t modMask, uint32_t vk);
     void CommitKvmRole(SoftKvm::KvmRole role);
 
@@ -337,6 +338,7 @@ private:
     LiquidGlass::SegmentedCapsule m_kvmRoleSegment{};
     bool m_recordingKvmTrigger{ false };
     uint32_t m_kvmRecordingSeenMods{ 0 };
+    std::wstring m_kvmTriggerHint;
 
     winrt::Microsoft::UI::Xaml::Controls::Canvas m_synergyCanvas{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_canvasHeaderActions{ nullptr };

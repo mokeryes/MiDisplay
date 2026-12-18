@@ -5757,65 +5757,55 @@ LRESULT CALLBACK SettingsWindow::RecordingKeyboardHookProc(int code, WPARAM wPar
                     || vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU
                     || vk == VK_LWIN || vk == VK_RWIN);
 
-                // 分支 A：Soft KVM 自定义按住跨屏触发键录制（支持纯修饰键组合或修饰键+主键）
+                // 分支 A：Soft KVM 自定义 Toggle 跨屏快捷键录制（严格要求非修饰主键；支持 F1–F12 或 修饰键+主键；禁纯修饰键/裸 Esc）
                 if (self->m_recordingKvmTrigger)
                 {
+                    if (!isDown)
+                    {
+                        return CallNextHookEx(nullptr, code, wParam, lParam);
+                    }
                     auto isKeyDown = [](int key) noexcept { return (GetAsyncKeyState(key) & 0x8000) != 0; };
                     uint32_t kvmMods = 0;
                     if (isKeyDown(VK_CONTROL) || isKeyDown(VK_LCONTROL) || isKeyDown(VK_RCONTROL)
-                        || (isDown && (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL)))
+                        || vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL)
                     {
                         kvmMods |= SoftKvm::kTriggerModCtrl;
                     }
                     if ((kb->flags & LLKHF_ALTDOWN) != 0 || isKeyDown(VK_MENU) || isKeyDown(VK_LMENU) || isKeyDown(VK_RMENU)
-                        || (isDown && (vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU)))
+                        || vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU)
                     {
                         kvmMods |= SoftKvm::kTriggerModAlt;
                     }
                     if (isKeyDown(VK_SHIFT) || isKeyDown(VK_LSHIFT) || isKeyDown(VK_RSHIFT)
-                        || (isDown && (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT)))
+                        || vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT)
                     {
                         kvmMods |= SoftKvm::kTriggerModShift;
                     }
                     if (isKeyDown(VK_LWIN) || isKeyDown(VK_RWIN)
-                        || (isDown && (vk == VK_LWIN || vk == VK_RWIN)))
+                        || vk == VK_LWIN || vk == VK_RWIN)
                     {
                         kvmMods |= SoftKvm::kTriggerModWin;
                     }
 
-                    if (isDown)
+                    if (vk == VK_ESCAPE && kvmMods == 0)
                     {
-                        if (vk == VK_ESCAPE)
-                        {
-                            auto alive = self->m_alive;
-                            self->m_dispatcher.TryEnqueue([self, alive] {
-                                if (alive->load()) self->CancelKvmTriggerRecording();
-                            });
-                            return 1;
-                        }
-                        self->m_kvmRecordingSeenMods |= kvmMods;
-                        if (isModifier)
-                        {
-                            return CallNextHookEx(nullptr, code, wParam, lParam);
-                        }
-                        uint32_t commitMods = self->m_kvmRecordingSeenMods;
                         auto alive = self->m_alive;
-                        self->m_dispatcher.TryEnqueue([self, alive, commitMods, vk] {
-                            if (alive->load()) self->CommitKvmCustomTrigger(commitMods, vk);
+                        self->m_dispatcher.TryEnqueue([self, alive] {
+                            if (alive->load()) self->CancelKvmTriggerRecording();
                         });
                         return 1;
                     }
-                    else if (isModifier && self->m_kvmRecordingSeenMods != 0)
+                    if (isModifier || vk == VK_CAPITAL)
                     {
-                        uint32_t commitMods = self->m_kvmRecordingSeenMods;
-                        self->m_kvmRecordingSeenMods = 0;
-                        auto alive = self->m_alive;
-                        self->m_dispatcher.TryEnqueue([self, alive, commitMods] {
-                            if (alive->load()) self->CommitKvmCustomTrigger(commitMods, 0);
-                        });
+                        // 放行修饰键本身让系统更新按键状态，等待主键按下
                         return CallNextHookEx(nullptr, code, wParam, lParam);
                     }
-                    return CallNextHookEx(nullptr, code, wParam, lParam);
+
+                    auto alive = self->m_alive;
+                    self->m_dispatcher.TryEnqueue([self, alive, kvmMods, vk] {
+                        if (alive->load()) self->CommitKvmCustomTrigger(kvmMods, vk);
+                    });
+                    return 1;
                 }
 
                 // 分支 B：常规全局快捷键录制（仅响应 KeyDown）
@@ -5881,11 +5871,17 @@ void SettingsWindow::StartHotkeyRecording(Hotkeys::HotkeyAction action)
 
 void SettingsWindow::CancelHotkeyRecording()
 {
+    bool const wasRecordingKvm = m_recordingKvmTrigger;
     m_recordingKvmTrigger = false;
     m_kvmRecordingSeenMods = 0;
     UninstallRecordingKeyboardHook();
     if (!m_recordingAction.has_value())
     {
+        if (wasRecordingKvm)
+        {
+            if (OnSyncCommand) OnSyncCommand(TrayProtocol::Command::SetHotkeysSuspended, 0);
+            else if (OnCommand) OnCommand(TrayProtocol::Command::SetHotkeysSuspended, 0);
+        }
         return;
     }
     m_recordingAction.reset();
@@ -6688,14 +6684,14 @@ std::wstring SettingsWindow::BuildSynergySignature() const
         + L"|CB:" + (Config::ClipboardSyncEnabled() ? L"1:" : L"0:")
         + Config::DefaultPasteDirectory()
         + L"|KVM:" + (kvmCfg.enabled ? L"1:" : L"0:")
-        + std::to_wstring(static_cast<int>(kvmCfg.triggerPreset)) + L":"
-        + std::to_wstring(kvmCfg.customModMask) + L":"
-        + std::to_wstring(kvmCfg.customVk) + L":"
+        + std::to_wstring(kvmCfg.toggleModMask) + L":"
+        + std::to_wstring(kvmCfg.toggleVk) + L":"
         + (kvmCfg.swapCmdCtrl ? L"1:" : L"0:")
         + (kvmCfg.followFocusOnInputSwitch ? L"1:" : L"0:")
         + (kvmCfg.role == SoftKvm::KvmRole::Controller ? L"RC:" : L"RD:")
         + std::to_wstring(kvmCfg.roleUpdatedAtMs) + L":"
         + (m_recordingKvmTrigger ? L"R1:" : L"R0:")
+        + m_kvmTriggerHint + L":"
         + (m_snapshot.kvmProcessElevated ? L"E1:" : L"E0:")
         + (m_snapshot.kvmElevatedTaskInstalled ? L"T1" : L"T0")
         + L"|CAL:" + (m_snapshot.screenCalibrationActive ? L"1:" : L"0:")
@@ -7504,7 +7500,7 @@ void SettingsWindow::RebuildSynergyPane()
 
     ctrlCardBody.Children().Append(CreateHairline(m_palette, Thickness{ 0.0, 2.0, 0.0, 2.0 }));
 
-    // 穿越快捷键与按键映射（固定极简只读徽标：Windows 穿越快捷键 Ctrl + Alt，修饰键 Option → Win · Cmd → Alt）
+    // 穿越快捷键（Toggle 模式：可点击录制自定义组合 + 一键恢复默认 Ctrl + Alt + K；不增设回报率选项）
     auto makeStaticSpecRow = [&](wchar_t const* rowTitle, wchar_t const* specText) {
         Grid row;
         row.ColumnSpacing(12.0);
@@ -7543,11 +7539,128 @@ void SettingsWindow::RebuildSynergyPane()
     };
 
     {
-        auto triggerRow = makeStaticSpecRow(L"穿越快捷键", L"Ctrl + Alt");
+        StackPanel triggerBlock;
+        triggerBlock.Spacing(6.0);
+
+        Grid triggerRow;
+        triggerRow.ColumnSpacing(12.0);
+        ColumnDefinition tc0; tc0.Width(GridLength{ 1.0, GridUnitType::Star });
+        ColumnDefinition tc1; tc1.Width(GridLength{ 0.0, GridUnitType::Auto });
+        triggerRow.ColumnDefinitions().Append(tc0);
+        triggerRow.ColumnDefinitions().Append(tc1);
+
+        StackPanel titleCol;
+        titleCol.Spacing(2.0);
+        titleCol.VerticalAlignment(VerticalAlignment::Center);
+
+        TextBlock trigTitle;
+        trigTitle.Text(L"穿越快捷键");
+        trigTitle.FontSize(13.5);
+        trigTitle.FontWeight(FontWeights::Medium());
+        trigTitle.Foreground(Ui::Brush(m_palette.Ink));
+        titleCol.Children().Append(trigTitle);
+
+        TextBlock trigSub;
+        trigSub.Text(L"按一下开启或关闭跨屏，光标移至共享边缘即可穿梭");
+        trigSub.FontSize(11.5);
+        trigSub.Foreground(Ui::Brush(m_palette.Titanium));
+        titleCol.Children().Append(trigSub);
+
+        Grid::SetColumn(titleCol, 0);
+        triggerRow.Children().Append(titleCol);
+
+        StackPanel rightControls;
+        rightControls.Orientation(Orientation::Horizontal);
+        rightControls.Spacing(8.0);
+        rightControls.VerticalAlignment(VerticalAlignment::Center);
+
+        bool const isCustomShortcut = (kvmCfg.toggleModMask != SoftKvm::kDefaultToggleModMask)
+            || (kvmCfg.toggleVk != SoftKvm::kDefaultToggleVk);
+        std::wstring const shortcutLabel = m_recordingKvmTrigger
+            ? L"请按下组合键…"
+            : Util::Utf8ToWide(SoftKvm::FormatToggleHotkeyUtf8(kvmCfg));
+
+        Border recPill;
+        recPill.MinWidth(116.0);
+        recPill.Height(28.0);
+        recPill.Padding(Thickness{ 12.0, 0.0, 12.0, 0.0 });
+        recPill.CornerRadius(CornerRadiusHelper::FromUniformRadius(14.0));
+        recPill.Background(Ui::Brush(m_recordingKvmTrigger ? m_palette.InkCapsuleFill : m_palette.Tile));
+        recPill.BorderBrush(Ui::Brush(m_recordingKvmTrigger ? m_palette.InkCapsuleFill : m_palette.Hairline));
+        recPill.BorderThickness(ThicknessHelper::FromUniformLength(1.0));
+        recPill.VerticalAlignment(VerticalAlignment::Center);
+        ToolTipService::SetToolTip(recPill, box_value(L"点击录制自定义跨屏切换快捷键（按 Esc 取消）"));
+
+        TextBlock recText;
+        recText.Text(shortcutLabel);
+        recText.FontSize(12.5);
+        recText.FontWeight(FontWeights::Medium());
+        recText.Foreground(Ui::Brush(m_recordingKvmTrigger ? m_palette.InkCapsuleText : m_palette.Ink));
+        recText.HorizontalAlignment(HorizontalAlignment::Center);
+        recText.VerticalAlignment(VerticalAlignment::Center);
+        recText.IsHitTestVisible(false);
+        recPill.Child(recText);
+
+        recPill.Tapped([this](auto const&, TappedRoutedEventArgs const& args) {
+            args.Handled(true);
+            if (m_recordingKvmTrigger)
+            {
+                CancelKvmTriggerRecording();
+            }
+            else
+            {
+                StartKvmTriggerRecording();
+            }
+        });
+        rightControls.Children().Append(recPill);
+
+        if (isCustomShortcut && !m_recordingKvmTrigger)
+        {
+            Border resetPill;
+            resetPill.Height(28.0);
+            resetPill.Padding(Thickness{ 10.0, 0.0, 10.0, 0.0 });
+            resetPill.CornerRadius(CornerRadiusHelper::FromUniformRadius(14.0));
+            resetPill.Background(Ui::Brush(m_palette.Surface));
+            resetPill.BorderBrush(Ui::Brush(m_palette.Hairline));
+            resetPill.BorderThickness(ThicknessHelper::FromUniformLength(1.0));
+            resetPill.VerticalAlignment(VerticalAlignment::Center);
+            ToolTipService::SetToolTip(resetPill, box_value(L"恢复默认快捷键 Ctrl + Alt + K"));
+
+            TextBlock resetText;
+            resetText.Text(L"恢复默认");
+            resetText.FontSize(12.0);
+            resetText.FontWeight(FontWeights::Medium());
+            resetText.Foreground(Ui::Brush(m_palette.Titanium));
+            resetText.HorizontalAlignment(HorizontalAlignment::Center);
+            resetText.VerticalAlignment(VerticalAlignment::Center);
+            resetText.IsHitTestVisible(false);
+            resetPill.Child(resetText);
+
+            resetPill.Tapped([this](auto const&, TappedRoutedEventArgs const& args) {
+                args.Handled(true);
+                ResetKvmTriggerToDefault();
+            });
+            rightControls.Children().Append(resetPill);
+        }
+
+        Grid::SetColumn(rightControls, 1);
+        triggerRow.Children().Append(rightControls);
+        triggerBlock.Children().Append(triggerRow);
+
+        if (!m_kvmTriggerHint.empty())
+        {
+            TextBlock hintLbl;
+            hintLbl.Text(m_kvmTriggerHint);
+            hintLbl.FontSize(11.5);
+            hintLbl.Foreground(Ui::Brush(m_palette.Titanium));
+            hintLbl.TextWrapping(TextWrapping::Wrap);
+            triggerBlock.Children().Append(hintLbl);
+        }
+
         auto triggerHairline = CreateHairline(m_palette, Thickness{ 0.0, 2.0, 0.0, 2.0 });
-        controllerOnlyRows->push_back(triggerRow);
+        controllerOnlyRows->push_back(triggerBlock);
         controllerOnlyRows->push_back(triggerHairline);
-        ctrlCardBody.Children().Append(triggerRow);
+        ctrlCardBody.Children().Append(triggerBlock);
         ctrlCardBody.Children().Append(triggerHairline);
     }
     ctrlCardBody.Children().Append(makeStaticSpecRow(L"按键映射", L"Option → Win · Cmd → Alt"));
@@ -8228,8 +8341,11 @@ void SettingsWindow::CommitUnifiedCanvasApply()
 void SettingsWindow::StartKvmTriggerRecording()
 {
     CancelHotkeyRecording();
+    m_kvmTriggerHint.clear();
     m_recordingKvmTrigger = true;
     m_kvmRecordingSeenMods = 0;
+    if (OnSyncCommand) OnSyncCommand(TrayProtocol::Command::SetHotkeysSuspended, 1);
+    else if (OnCommand) OnCommand(TrayProtocol::Command::SetHotkeysSuspended, 1);
     InstallRecordingKeyboardHook();
     RebuildSynergyPane();
 }
@@ -8240,6 +8356,23 @@ void SettingsWindow::CancelKvmTriggerRecording()
     m_recordingKvmTrigger = false;
     m_kvmRecordingSeenMods = 0;
     UninstallRecordingKeyboardHook();
+    if (OnSyncCommand) OnSyncCommand(TrayProtocol::Command::SetHotkeysSuspended, 0);
+    else if (OnCommand) OnCommand(TrayProtocol::Command::SetHotkeysSuspended, 0);
+    RebuildSynergyPane();
+}
+
+void SettingsWindow::ResetKvmTriggerToDefault()
+{
+    if (m_recordingKvmTrigger)
+    {
+        CancelKvmTriggerRecording();
+    }
+    m_kvmTriggerHint.clear();
+    auto cfg = Config::LoadSoftKvmConfig();
+    cfg.toggleModMask = SoftKvm::kDefaultToggleModMask;
+    cfg.toggleVk = SoftKvm::kDefaultToggleVk;
+    Config::SaveSoftKvmConfig(cfg);
+    if (OnCommand) OnCommand(TrayProtocol::Command::ReloadSoftKvmConfig, 0);
     RebuildSynergyPane();
 }
 
@@ -8271,17 +8404,74 @@ void SettingsWindow::CommitKvmRole(SoftKvm::KvmRole role)
 
 void SettingsWindow::CommitKvmCustomTrigger(uint32_t modMask, uint32_t vk)
 {
+    bool const wasRecording = m_recordingKvmTrigger;
     m_recordingKvmTrigger = false;
     m_kvmRecordingSeenMods = 0;
     UninstallRecordingKeyboardHook();
-    if (modMask != 0 || vk != 0)
+    if (wasRecording)
     {
-        auto cfg = Config::LoadSoftKvmConfig();
-        cfg.triggerPreset = SoftKvm::TriggerPreset::Custom;
-        cfg.customModMask = modMask;
-        cfg.customVk = vk;
-        Config::SaveSoftKvmConfig(cfg);
-        if (OnCommand) OnCommand(TrayProtocol::Command::ReloadSoftKvmConfig, 0);
+        if (OnSyncCommand) OnSyncCommand(TrayProtocol::Command::SetHotkeysSuspended, 0);
+        else if (OnCommand) OnCommand(TrayProtocol::Command::SetHotkeysSuspended, 0);
     }
+
+    uint32_t const cleanMod = modMask & SoftKvm::kTriggerModMask;
+    uint16_t const cleanVk = (vk <= 0xFEu) ? static_cast<uint16_t>(vk) : 0u;
+    auto const err = SoftKvm::ValidateToggleHotkeyDetailed(cleanMod, cleanVk);
+    if (err != SoftKvm::ToggleHotkeyValidationError::None)
+    {
+        switch (err)
+        {
+        case SoftKvm::ToggleHotkeyValidationError::BareEscapeForbidden:
+            m_kvmTriggerHint = L"禁止单独使用 Esc（保留给 3 次 Esc 紧急收回）";
+            break;
+        case SoftKvm::ToggleHotkeyValidationError::MissingModifier:
+            m_kvmTriggerHint = L"普通按键须搭配至少一个修饰键（或单独使用 F1–F12）";
+            break;
+        case SoftKvm::ToggleHotkeyValidationError::ModifierOnlyKey:
+        case SoftKvm::ToggleHotkeyValidationError::EmptyKey:
+        default:
+            m_kvmTriggerHint = L"请按下包含主键的组合键（不支持纯修饰键）";
+            break;
+        }
+        RebuildSynergyPane();
+        return;
+    }
+
+    // 检查与本机切源 / 亮度全局快捷键冲突（注意 SoftKvm 与 Hotkeys 修饰键位掩码映射不同）
+    uint32_t hkMods = 0;
+    if (cleanMod & SoftKvm::kTriggerModCtrl) hkMods |= Hotkeys::kModControl;
+    if (cleanMod & SoftKvm::kTriggerModAlt) hkMods |= Hotkeys::kModAlt;
+    if (cleanMod & SoftKvm::kTriggerModShift) hkMods |= Hotkeys::kModShift;
+    if (cleanMod & SoftKvm::kTriggerModWin) hkMods |= Hotkeys::kModWin;
+
+    auto const hkCfg = Config::LoadHotkeys();
+    for (auto action : Hotkeys::kAllHotkeyActions)
+    {
+        if (auto binding = hkCfg.Binding(action); binding.has_value())
+        {
+            if (binding->vk == cleanVk && (binding->modifiers & Hotkeys::kAllowedModifiersMask) == hkMods)
+            {
+                m_kvmTriggerHint = L"与本机「" + std::wstring(Hotkeys::HotkeyActionDisplayNameW(action))
+                    + L"」快捷键冲突，请更换组合";
+                RebuildSynergyPane();
+                return;
+            }
+        }
+    }
+
+    // 检查与跨机文件粘贴快捷键 Ctrl + V 冲突
+    if (cleanMod == SoftKvm::kTriggerModCtrl && cleanVk == static_cast<uint16_t>('V'))
+    {
+        m_kvmTriggerHint = L"与跨机粘贴快捷键 Ctrl + V 冲突，请更换组合";
+        RebuildSynergyPane();
+        return;
+    }
+
+    m_kvmTriggerHint.clear();
+    auto cfg = Config::LoadSoftKvmConfig();
+    cfg.toggleModMask = cleanMod;
+    cfg.toggleVk = cleanVk;
+    Config::SaveSoftKvmConfig(cfg);
+    if (OnCommand) OnCommand(TrayProtocol::Command::ReloadSoftKvmConfig, 0);
     RebuildSynergyPane();
 }

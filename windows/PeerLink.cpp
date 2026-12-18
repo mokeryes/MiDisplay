@@ -571,8 +571,10 @@ namespace PeerLink
         std::shared_ptr<PendingTrustSlot> pendingTrust;
         uint64_t nextTrustId{ 1 };
 
-        // 权威网络时钟校准器
+        // 权威网络时钟校准器与 16 样本控制信道 RTT 统计器
         mutable PeerLayout::CanonicalClock canonicalClock;
+        ControlRttTracker controlRttTracker{ ControlRttTracker::kDefaultCapacity, ControlRttTracker::kDefaultSpikeThresholdMs };
+        TransportKind peerTransport{ TransportKind::Unknown };
 
         // 监听套接字
         SOCKET udpSock{ INVALID_SOCKET };
@@ -721,9 +723,16 @@ namespace PeerLink
                 snap.state = ConnectionState::Connected;
                 snap.activePeerIp = controlChannel->peerIp;
                 snap.activeIsLinkLocal = controlChannel->isLinkLocal;
+                snap.isLinkLocal = controlChannel->isLinkLocal;
                 snap.activeIsWired = controlChannel->isWired;
                 snap.activeLocalIp = controlChannel->localIp;
                 snap.activeLocalTransport = controlChannel->localTransport;
+                snap.peerTransport = peerTransport;
+                snap.rttSampleCount = controlRttTracker.SampleCount();
+                snap.rttLatestMs = controlRttTracker.LatestMs();
+                snap.rttMedianMs = controlRttTracker.MedianMs();
+                snap.rttMaxMs = controlRttTracker.MaxMs();
+                snap.rttSpikeCount = controlRttTracker.SpikeCount();
             }
             else
             {
@@ -782,6 +791,10 @@ namespace PeerLink
                 }
                 snap.discoveredHosts.push_back(std::move(dh));
             }
+            if (snap.controlConnected && snap.activeRttMs < 0 && snap.rttSampleCount > 0)
+            {
+                snap.activeRttMs = static_cast<int>(snap.rttLatestMs);
+            }
             std::sort(snap.discoveredHosts.begin(), snap.discoveredHosts.end(),
                 [](DiscoveredHost const& a, DiscoveredHost const& b) {
                     if (a.isLinkLocal != b.isLinkLocal) return a.isLinkLocal;
@@ -819,6 +832,11 @@ namespace PeerLink
                 if (expectedGen != 0 && slot->generation != expectedGen) return;
                 dropped = std::move(slot);
                 failedIp = dropped->peerIp;
+                if (!isBulk)
+                {
+                    controlRttTracker.Reset();
+                    peerTransport = TransportKind::Unknown;
+                }
                 if (!isBulk && config.IsPaired())
                 {
                     peerHostId = config.trustedPeer->peerHostId;
@@ -905,6 +923,8 @@ namespace PeerLink
                     dialingHostId.clear();
                     dialingIp.clear();
                     lastError.clear();
+                    controlRttTracker.Reset();
+                    peerTransport = TransportKind::Unknown;
                 }
                 auto& thr = isBulk ? bulkReadThread : ctrlReadThread;
                 oldThread = std::move(thr);
@@ -1102,9 +1122,22 @@ namespace PeerLink
                         {
                             if (pong->echoTsMs > 0 && pong->tsMs > 0)
                             {
-                                int64_t t3 = EpochNowMs();
-                                std::lock_guard<std::mutex> lock(mutex);
-                                canonicalClock.RecordSample(pong->echoTsMs, pong->tsMs, t3);
+                                int64_t const t3 = EpochNowMs();
+                                int64_t const sampleRttMs = (t3 >= pong->echoTsMs) ? (t3 - pong->echoTsMs) : 0;
+                                bool shouldNotify = false;
+                                {
+                                    std::lock_guard<std::mutex> lock(mutex);
+                                    canonicalClock.RecordSample(pong->echoTsMs, pong->tsMs, t3);
+                                    if (controlChannel && controlChannel->generation == ch->generation)
+                                    {
+                                        controlRttTracker.Record(sampleRttMs);
+                                        shouldNotify = true;
+                                    }
+                                }
+                                if (shouldNotify)
+                                {
+                                    NotifyStateChanged();
+                                }
                             }
                         }
                         continue;
@@ -2997,6 +3030,23 @@ namespace PeerLink
         }
     }
 
+    void Manager::SetPeerTransport(TransportKind transport)
+    {
+        bool changed = false;
+        {
+            std::lock_guard<std::mutex> lock(m_impl->mutex);
+            if (m_impl->peerTransport != transport)
+            {
+                m_impl->peerTransport = transport;
+                changed = true;
+            }
+        }
+        if (changed)
+        {
+            m_impl->NotifyStateChanged();
+        }
+    }
+
     StateSnapshot Manager::GetStateSnapshot() const
     {
         std::lock_guard<std::mutex> lock(m_impl->mutex);
@@ -3050,6 +3100,7 @@ namespace PeerLink
     void Manager::SetBulkStreamMetadata(uint16_t, bool, uint64_t) {}
     bool Manager::ShouldUseSmallBulkChunks() const { return false; }
     void Manager::SetPeerAdvertisedEndpoints(std::string const&, std::vector<PeerProtocol::PeerAdvertisedEndpoint> const&) {}
+    void Manager::SetPeerTransport(TransportKind transport) { m_impl->snapshot.peerTransport = transport; }
     StateSnapshot Manager::GetStateSnapshot() const { return m_impl->snapshot; }
 } // namespace PeerLink
 
