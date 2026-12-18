@@ -75,6 +75,7 @@ private struct DirectedOutputRenderContext {
     var aecRefRingBufferRef: Unmanaged<LockFreeAudioRingBuffer>
     var softLimiter: SoftKneeLimiter
     var renderedFrames: UInt64
+    var underrunCallbacks: UInt64
 }
 
 /// Core RT-safe DSP mixing kernel shared by `AURenderCallback` and offline unit tests.
@@ -100,6 +101,7 @@ private func renderDirectedOutputChunk(
     let mirrorToAec = (ctx.pointee.isLoudspeaker != 0) && (ctx.pointee.hasAecRefBuffer != 0)
 
     var offset = 0
+    var hadAnySlotUnderrun = false
     while offset < frameCount {
         let count = min(frameCount - offset, chunkCap)
         let stereoFloats = count * 2
@@ -146,12 +148,16 @@ private func renderDirectedOutputChunk(
                 }
             }
 
+            let underrunsBefore = asrc.underrunCount
             asrc.process(
                 from: ring,
                 into: slotBuf,
                 outputFrameCount: count,
                 freezeIntegrator: freeze
             )
+            if targetGain > 1e-6 && !freeze && asrc.underrunCount != underrunsBefore {
+                hadAnySlotUnderrun = true
+            }
             slotPtr.pointee.gainRamp.apply(to: slotBuf, frameCount: count, channels: 2)
 
             for i in 0..<stereoFloats {
@@ -190,6 +196,10 @@ private func renderDirectedOutputChunk(
 
         ctx.pointee.renderedFrames &+= UInt64(count)
         offset += count
+    }
+    if isActive && hadAnySlotUnderrun {
+        ctx.pointee.underrunCallbacks &+= 1
+        OSMemoryBarrier()
     }
 }
 
@@ -296,6 +306,11 @@ public final class CoreAudioDirectedOutputSink {
         return contextPtr.pointee.renderedFrames
     }
 
+    public var underrunCount: UInt64 {
+        OSMemoryBarrier()
+        return contextPtr.pointee.underrunCallbacks
+    }
+
     public var onDeviceInvalidated: ((String) -> Void)? {
         get {
             stateLock.lock()
@@ -400,7 +415,8 @@ public final class CoreAudioDirectedOutputSink {
             aecRefScratchMono: self.aecRefScratchPtr,
             aecRefRingBufferRef: Unmanaged.passUnretained(refBuf),
             softLimiter: SoftKneeLimiter(sampleRate: Self.sampleRate),
-            renderedFrames: 0
+            renderedFrames: 0,
+            underrunCallbacks: 0
         ))
     }
 

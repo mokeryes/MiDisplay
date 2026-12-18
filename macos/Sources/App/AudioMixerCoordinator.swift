@@ -263,6 +263,10 @@ final class AudioMixerCoordinator: ObservableObject {
     private var peerSessionKeyByHostId: [String: Data] = [:]
     private var peerSubscriptionByHostId: [String: AudioStreamSubscriptionPacket] = [:]
     private var lastSentSubscriptionToPeer: AudioStreamSubscriptionPacket?
+    private var lastLoggedRoutingSummary: String?
+    private var subscriptionLogDedup = AudioSubscriptionLogDeduplicator()
+    private var telemetryHeartbeatTimer: DispatchSourceTimer?
+    private var lastTelemetryHeartbeatSnapshot: AudioTelemetryHeartbeatSnapshot?
     private var diagTimer: Timer?
 
     private var localHostId: String {
@@ -322,6 +326,8 @@ final class AudioMixerCoordinator: ObservableObject {
     }
 
     deinit {
+        telemetryHeartbeatTimer?.setEventHandler {}
+        telemetryHeartbeatTimer?.cancel()
         backoffRetryTimer?.setEventHandler {}
         backoffRetryTimer?.cancel()
         postWakeRecheckWorkItem?.cancel()
@@ -356,6 +362,7 @@ final class AudioMixerCoordinator: ObservableObject {
     func start() {
         _ = halExecutor.reopen()
         installWakeObserversIfNeeded()
+        startTelemetryHeartbeatTimerIfNeeded()
         AudioDiagnosticsLog.info("coordinator start (hostId=\(localHostId))")
         refreshLocalCatalogAndState(
             broadcastToPeer: false,
@@ -373,6 +380,10 @@ final class AudioMixerCoordinator: ObservableObject {
         peerSessionGeneration &+= 1
         diagTimer?.invalidate()
         diagTimer = nil
+        cancelTelemetryHeartbeatTimer()
+        lastTelemetryHeartbeatSnapshot = nil
+        lastLoggedRoutingSummary = nil
+        subscriptionLogDedup.reset()
         cancelBackoffRetryTimer()
         removeWakeObservers()
         lastDispatchedTopologySignature = nil
@@ -1590,6 +1601,29 @@ final class AudioMixerCoordinator: ObservableObject {
             virtualMicDeviceUid: micPlan.virtualMicDeviceUid
         )
 
+        let activeHostCount = (localHostState.muted ? 0 : 1)
+            + (peerId.flatMap { (mixerState.hostSources[$0]?.muted ?? false) ? nil : 1 } ?? 0)
+        let activeOutputsText = healthyActiveLocalOutputs
+            .sorted { $0.platformUid < $1.platformUid }
+            .map { "\($0.platformUid)(\($0.gainMode.rawValue))" }
+            .joined(separator: ",")
+        let degradedOutputsText = activeLocalOutputs
+            .filter { degradedOutputGlobalIds.contains($0.globalId) }
+            .sorted { $0.platformUid < $1.platformUid }
+            .map(\.platformUid)
+            .joined(separator: ",")
+        let tapText = "\(topologySignature.wantProcessTap ? "on" : "off")(suppress=\(topologySignature.suppressNativeDirectOut))"
+        let micText: String = {
+            guard let activeMicId = mixerState.activeMicGlobalId else { return "none" }
+            return allEndpointsCatalog.first(where: { $0.globalId == activeMicId && $0.isInput })?.platformUid ?? activeMicId
+        }()
+        let vmicText = topologySignature.virtualMicDeviceUid ?? "none"
+        let routingSummary = "routing changed: mode=\(topologySignature.bypass ? "bypass" : "managed") activeHosts=\(activeHostCount) activeOutputs=[\(activeOutputsText)] degraded=[\(degradedOutputsText)] tap=\(tapText) mic=\(micText) vmic=\(vmicText)"
+        if routingSummary != lastLoggedRoutingSummary {
+            lastLoggedRoutingSummary = routingSummary
+            AudioDiagnosticsLog.info(routingSummary)
+        }
+
         var trackedBackoffKeys: [String] = []
         if !bypass && wantProcessTap {
             trackedBackoffKeys.append(Self.processTapBackoffKey)
@@ -2567,7 +2601,9 @@ final class AudioMixerCoordinator: ObservableObject {
                     capabilities: ["pcm16_5ms", "dtx", "aec3"],
                     osVersion: ProcessInfo.processInfo.operatingSystemVersionString
                 )
-                _ = self.peerLink?.sendAudioControlJSON(type: .audioSessionHello, value: hello)
+                if self.peerLink?.sendAudioControlJSON(type: .audioSessionHello, value: hello) == true {
+                    AudioDiagnosticsLog.info("ctrl tx 0x40 hello hostId=\(hello.hostId) shortId=\(hello.hostShortId) udpPort=\(hello.udpMediaPort)")
+                }
                 self.sendLocalCatalogSync()
                 self.broadcastFullMixerState()
                 self.startDiagTimerIfNeeded()
@@ -2604,6 +2640,7 @@ final class AudioMixerCoordinator: ObservableObject {
         peerSubscriptionByHostId.removeAll()
         remoteCatalogsByHostId.removeAll()
         lastSentSubscriptionToPeer = nil
+        subscriptionLogDedup.reset()
 
         let udp = udpEngine
         halExecutor.enqueueCleanup {
@@ -2665,6 +2702,7 @@ final class AudioMixerCoordinator: ObservableObject {
             peerUdpPortByHostId[hello.hostId] = hello.udpMediaPort
             peerShortIdByHostId[hello.hostId] = hello.hostShortId
             peerSessionKeyByHostId[hello.hostId] = keyData
+            AudioDiagnosticsLog.info("ctrl rx 0x40 hello hostId=\(hello.hostId) shortId=\(hello.hostShortId) udpPort=\(hello.udpMediaPort)")
             let session = AudioUdpPeerSession(
                 hostId: hello.hostId,
                 hostShortId: hello.hostShortId,
@@ -2690,7 +2728,14 @@ final class AudioMixerCoordinator: ObservableObject {
                 }
                 return
             }
+            let prevCatalog = remoteCatalogsByHostId[catalog.hostId]
+            let catalogListChanged = prevCatalog == nil
+                || prevCatalog?.outputs != catalog.outputs
+                || prevCatalog?.mics != catalog.mics
             remoteCatalogsByHostId[catalog.hostId] = catalog
+            if catalogListChanged {
+                AudioDiagnosticsLog.info("ctrl rx 0x41 catalog peer=\(catalog.hostId) outputs=\(catalog.outputs.count) mics=\(catalog.mics.count)")
+            }
             rebuildMergedCatalog()
             publishViewState()
             reconcileAudioPipeline()
@@ -2707,7 +2752,9 @@ final class AudioMixerCoordinator: ObservableObject {
                 return
             }
             // [XPLAT-P0-1] 按全量实体最大 lamportSeq 单调推进本地 Lamport 时钟
-            lamportClock = max(lamportClock, packet.stateEpoch, packet.maxEntityLamportSeq)
+            let maxLamport = packet.maxEntityLamportSeq
+            lamportClock = max(lamportClock, packet.stateEpoch, maxLamport)
+            AudioDiagnosticsLog.info("ctrl rx 0x42 stateSync peer=\(packet.writerHostId) epoch=\(packet.stateEpoch) maxLamport=\(maxLamport) clock=\(lamportClock)")
             let prevLocalMutedById = Dictionary(
                 uniqueKeysWithValues: localOutputs.map { ($0.globalId, mixerState.outputDevices[$0.globalId]?.muted ?? true) }
             )
@@ -2824,6 +2871,14 @@ final class AudioMixerCoordinator: ObservableObject {
                 return
             }
             peerSubscriptionByHostId[sub.subscriberHostId] = sub
+            if let logLine = subscriptionLogDedup.logMessageIfChanged(
+                direction: "rx",
+                peerId: sub.subscriberHostId,
+                wantSystemAudio: sub.wantSystemAudio,
+                wantActiveMic: sub.wantActiveMic
+            ) {
+                AudioDiagnosticsLog.info(logLine)
+            }
             syncUdpSubscribersFromCachedSubscriptions()
             reconcileAudioPipeline()
 
@@ -2899,7 +2954,15 @@ final class AudioMixerCoordinator: ObservableObject {
         )
         guard packet != lastSentSubscriptionToPeer else { return }
         lastSentSubscriptionToPeer = packet
-        _ = peerLink?.sendAudioControlJSON(type: .audioStreamSubscription, value: packet)
+        if peerLink?.sendAudioControlJSON(type: .audioStreamSubscription, value: packet) == true,
+           let logLine = subscriptionLogDedup.logMessageIfChanged(
+               direction: "tx",
+               peerId: peerId,
+               wantSystemAudio: packet.wantSystemAudio,
+               wantActiveMic: packet.wantActiveMic
+           ) {
+            AudioDiagnosticsLog.info(logLine)
+        }
     }
 
     // MARK: 50ms Trailing Coalesce Throttling
@@ -3007,6 +3070,54 @@ final class AudioMixerCoordinator: ObservableObject {
         }
         RunLoop.main.add(timer, forMode: .common)
         diagTimer = timer
+    }
+
+    // MARK: Active-Only 30s Telemetry Heartbeat Timer
+
+    private func startTelemetryHeartbeatTimerIfNeeded() {
+        guard telemetryHeartbeatTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.main)
+        timer.schedule(deadline: .now() + .seconds(30), repeating: .seconds(30), leeway: .seconds(2))
+        timer.setEventHandler { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.emitTelemetryHeartbeatIfActive()
+            }
+        }
+        telemetryHeartbeatTimer = timer
+        timer.resume()
+    }
+
+    private func cancelTelemetryHeartbeatTimer() {
+        telemetryHeartbeatTimer?.setEventHandler {}
+        telemetryHeartbeatTimer?.cancel()
+        telemetryHeartbeatTimer = nil
+    }
+
+    private func emitTelemetryHeartbeatIfActive() {
+        let udpSnap = udpEngine.telemetrySnapshot()
+        let tapSnap = processTapCapture.telemetrySnapshot
+        let totalSinkUnderruns = localOutputSinks.values.reduce(UInt64(0)) { $0 &+ $1.underrunCount }
+        let current = AudioTelemetryHeartbeatSnapshot(
+            mode: isDirectHardwareBypass ? "bypass" : "managed",
+            boundPort: udpSnap.boundPort,
+            activeSinkCount: localOutputSinks.count,
+            txPackets: udpSnap.txPackets,
+            rxPackets: udpSnap.rxPackets,
+            txDtxHeartbeats: udpSnap.txDtxHeartbeats,
+            rxAuthDrops: udpSnap.rxAuthDrops,
+            rxUnknownPeerDrops: udpSnap.rxUnknownPeerDrops,
+            plcFrames: udpSnap.plcFrames,
+            jitterMs: udpSnap.jitterMs,
+            captureCallbacks: tapSnap.capturedCallbacks,
+            captureNonZeroCallbacks: tapSnap.capturedNonZeroCallbacks,
+            sinkUnderruns: totalSinkUnderruns,
+            aecActive: aecCurrentlyActive
+        )
+        let previous = lastTelemetryHeartbeatSnapshot
+        lastTelemetryHeartbeatSnapshot = current
+        if let line = AudioTelemetryHeartbeatFormatter.format(current: current, previous: previous) {
+            AudioDiagnosticsLog.info(line)
+        }
     }
 
     // MARK: Anti-Embarrassment Hardware Guard, Backoff Timer & System Wake Recovery
