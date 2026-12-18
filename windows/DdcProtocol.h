@@ -21,9 +21,11 @@ namespace DdcProtocol
 {
     // MCCS VCP 功能码常量
     inline constexpr uint8_t kVcpBrightness = 0x10;
+    inline constexpr uint8_t kVcpContrast = 0x12;
     inline constexpr uint8_t kVcpInputSource = 0x60;
     inline constexpr uint8_t kVcpSpeakerVolume = 0x62;
     inline constexpr uint8_t kVcpAudioMute = 0x8D;
+    inline constexpr uint8_t kVcpLgInputSource = 0xF4;
 
     // MCCS 2.2 VCP 0x8D Audio Mute 语义值
     inline constexpr uint32_t kVcpMuteOn = 1;
@@ -73,6 +75,75 @@ namespace DdcProtocol
                 value = (value << 4) | static_cast<uint32_t>(digit);
             }
             return static_cast<uint8_t>(value & 0xFFu);
+        }
+
+        inline std::optional<uint16_t> ParseHexWordToken(std::string_view token) noexcept
+        {
+            if (token.size() >= 2 && token[0] == '0' && (token[1] == 'x' || token[1] == 'X'))
+            {
+                token.remove_prefix(2);
+            }
+            if (token.empty() || token.size() > 4) return std::nullopt;
+
+            uint32_t value = 0;
+            for (char ch : token)
+            {
+                int digit = HexDigitValue(ch);
+                if (digit < 0) return std::nullopt;
+                value = (value << 4) | static_cast<uint32_t>(digit);
+            }
+            if (value > 0xFFFFu) return std::nullopt;
+            return static_cast<uint16_t>(value);
+        }
+
+        inline std::string_view TrimAscii(std::string_view text) noexcept
+        {
+            size_t begin = 0;
+            size_t end = text.size();
+            while (begin < end && IsAsciiSpace(text[begin])) ++begin;
+            while (end > begin && IsAsciiSpace(text[end - 1])) --end;
+            return text.substr(begin, end - begin);
+        }
+
+        // 与 macOS DdcCustomInputPort.parseCode 100% 一致：
+        // - "0x"/"0X" 前缀 -> 十六进制（1..4 位，0..65535）
+        // - 不带前缀但包含 A-F/a-f -> 十六进制（1..4 位，兼容 "0f" / "1B" / "0F01"）
+        // - 纯十进制数字 -> 十进制（如 "27" -> 27 == 0x1B）
+        inline std::optional<uint16_t> ParseFlexibleU16Token(std::string_view raw) noexcept
+        {
+            std::string_view token = TrimAscii(raw);
+            if (token.empty()) return std::nullopt;
+
+            if (token.size() >= 2 && token[0] == '0' && (token[1] == 'x' || token[1] == 'X'))
+            {
+                return ParseHexWordToken(token);
+            }
+
+            bool hasHexLetter = false;
+            for (char ch : token)
+            {
+                if ((ch >= 'A' && ch <= 'F') || (ch >= 'a' && ch <= 'f'))
+                {
+                    hasHexLetter = true;
+                }
+                else if (ch < '0' || ch > '9')
+                {
+                    return std::nullopt;
+                }
+            }
+
+            if (hasHexLetter)
+            {
+                return ParseHexWordToken(token);
+            }
+
+            uint32_t decValue = 0;
+            for (char ch : token)
+            {
+                decValue = decValue * 10u + static_cast<uint32_t>(ch - '0');
+                if (decValue > 0xFFFFu) return std::nullopt;
+            }
+            return static_cast<uint16_t>(decValue);
         }
 
         inline std::wstring Utf8ToWideAsciiFallback(std::string_view utf8)
@@ -144,19 +215,51 @@ namespace DdcProtocol
             return out;
         }
 
-        inline std::string FormatHexByte(uint8_t code)
+        inline std::string FormatHexByte(uint16_t code)
         {
             static constexpr char kHex[] = "0123456789ABCDEF";
             std::string out = "0x";
+            if (code > 0xFFu)
+            {
+                out.push_back(kHex[(code >> 12) & 0x0Fu]);
+                out.push_back(kHex[(code >> 8) & 0x0Fu]);
+            }
             out.push_back(kHex[(code >> 4) & 0x0Fu]);
             out.push_back(kHex[code & 0x0Fu]);
             return out;
         }
 
-        inline std::wstring FormatHexByteWide(uint8_t code)
+        inline std::wstring FormatHexByteWide(uint16_t code)
         {
             static constexpr wchar_t kHex[] = L"0123456789ABCDEF";
             std::wstring out = L"0x";
+            if (code > 0xFFu)
+            {
+                out.push_back(kHex[(code >> 12) & 0x0Fu]);
+                out.push_back(kHex[(code >> 8) & 0x0Fu]);
+            }
+            out.push_back(kHex[(code >> 4) & 0x0Fu]);
+            out.push_back(kHex[code & 0x0Fu]);
+            return out;
+        }
+
+        inline std::string FormatHexWord(uint16_t code)
+        {
+            static constexpr char kHex[] = "0123456789ABCDEF";
+            std::string out = "0x";
+            out.push_back(kHex[(code >> 12) & 0x0Fu]);
+            out.push_back(kHex[(code >> 8) & 0x0Fu]);
+            out.push_back(kHex[(code >> 4) & 0x0Fu]);
+            out.push_back(kHex[code & 0x0Fu]);
+            return out;
+        }
+
+        inline std::wstring FormatHexWordWide(uint16_t code)
+        {
+            static constexpr wchar_t kHex[] = L"0123456789ABCDEF";
+            std::wstring out = L"0x";
+            out.push_back(kHex[(code >> 12) & 0x0Fu]);
+            out.push_back(kHex[(code >> 8) & 0x0Fu]);
             out.push_back(kHex[(code >> 4) & 0x0Fu]);
             out.push_back(kHex[code & 0x0Fu]);
             return out;
@@ -540,12 +643,18 @@ namespace DdcProtocol
     struct ParsedCapabilities
     {
         std::vector<uint8_t> supportedVcpCodes;
-        std::vector<uint8_t> inputSourceCodes; // 来自 vcp(... 60(0F 11 12) ...)
-        std::vector<uint8_t> muteValues;       // 来自 vcp(... 8D(01 02) ...)
+        std::vector<uint8_t> inputSourceCodes;     // 来自 vcp(... 60(0F 11 12) ...)（<= 0xFF 兼容列表）
+        std::vector<uint8_t> muteValues;           // 来自 vcp(... 8D(01 02) ...)
+        std::vector<uint16_t> inputSourceCodes16;  // 来自 vcp(... 60(...) ...)（完整 16-bit 列表）
 
         bool SupportsVcp(uint8_t code) const noexcept
         {
             return std::find(supportedVcpCodes.begin(), supportedVcpCodes.end(), code) != supportedVcpCodes.end();
+        }
+
+        bool SupportsContrast() const noexcept
+        {
+            return SupportsVcp(kVcpContrast);
         }
     };
 
@@ -576,7 +685,8 @@ namespace DdcProtocol
         if (vcpBodyStart == std::string_view::npos) return result;
 
         std::unordered_set<uint8_t> seenVcp;
-        std::unordered_set<uint8_t> seenInputs;
+        std::unordered_set<uint8_t> seenInputs8;
+        std::unordered_set<uint16_t> seenInputs16;
         std::unordered_set<uint8_t> seenMute;
 
         size_t pos = vcpBodyStart;
@@ -623,6 +733,53 @@ namespace DdcProtocol
             }
         };
 
+        auto parseInputSubList = [&]() {
+            // 调用前 caps[pos] == '('；支持 8-bit (0F) 与 16-bit (0F01) 输入码
+            ++pos;
+            int depth = 1;
+            while (pos < n && depth > 0)
+            {
+                skipSpaces();
+                if (pos >= n) break;
+                char c = caps[pos];
+                if (c == '(')
+                {
+                    ++depth;
+                    ++pos;
+                    continue;
+                }
+                if (c == ')')
+                {
+                    --depth;
+                    ++pos;
+                    continue;
+                }
+                size_t tokStart = pos;
+                while (pos < n && !Detail::IsAsciiSpace(caps[pos]) && caps[pos] != '(' && caps[pos] != ')')
+                {
+                    ++pos;
+                }
+                if (depth == 1)
+                {
+                    if (auto wordVal = Detail::ParseHexWordToken(caps.substr(tokStart, pos - tokStart)))
+                    {
+                        if (seenInputs16.insert(*wordVal).second)
+                        {
+                            result.inputSourceCodes16.push_back(*wordVal);
+                        }
+                        if (*wordVal <= 0xFFu)
+                        {
+                            uint8_t byteVal = static_cast<uint8_t>(*wordVal);
+                            if (seenInputs8.insert(byteVal).second)
+                            {
+                                result.inputSourceCodes.push_back(byteVal);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
         auto skipSubList = [&]() {
             ++pos;
             int depth = 1;
@@ -661,7 +818,7 @@ namespace DdcProtocol
             {
                 if (vcpCode.has_value() && *vcpCode == kVcpInputSource)
                 {
-                    parseSubList(result.inputSourceCodes, seenInputs);
+                    parseInputSubList();
                 }
                 else if (vcpCode.has_value() && *vcpCode == kVcpAudioMute)
                 {
@@ -682,22 +839,96 @@ namespace DdcProtocol
         return ParseCapabilities(caps).inputSourceCodes;
     }
 
-    // MARK: - 5. EDID 厂商端口预设目录 + 用户自定义端口 + 本机端口锚定
+    // MARK: - 5. 16-bit / 0xF4 专有切源二元组、EDID 厂商端口预设目录 + 用户自定义端口 + 本机端口锚定
+
+    inline constexpr bool IsValidInputPortValue(uint16_t value) noexcept
+    {
+        return value != 0x0000u && value != 0x00FFu && value != 0xFFFFu;
+    }
+
+    // 16-bit / 专有 VCP 切源二元组（支持标准 0x60、LG 0xF4 专有切源、0xD0 USB-C 及 Dell/ASUS 16-bit 高位码）
+    struct DdcInputPortSpec
+    {
+        uint8_t vcpOpcode{ kVcpInputSource };
+        uint16_t value{ 0 };
+
+        bool IsValid() const noexcept
+        {
+            return vcpOpcode != 0x00u && IsValidInputPortValue(value);
+        }
+
+        bool IsStandardInputSource() const noexcept
+        {
+            return vcpOpcode == kVcpInputSource;
+        }
+
+        uint32_t Key() const noexcept
+        {
+            return (static_cast<uint32_t>(vcpOpcode) << 16) | static_cast<uint32_t>(value);
+        }
+
+        std::string FormatCodeString() const
+        {
+            if (vcpOpcode == kVcpInputSource)
+            {
+                return Detail::FormatHexByte(value);
+            }
+            return Detail::FormatHexByte(vcpOpcode) + ":" + Detail::FormatHexByte(value);
+        }
+
+        std::wstring FormatCodeWide() const
+        {
+            if (vcpOpcode == kVcpInputSource)
+            {
+                return Detail::FormatHexByteWide(value);
+            }
+            return Detail::FormatHexByteWide(vcpOpcode) + L":" + Detail::FormatHexByteWide(value);
+        }
+
+        static constexpr DdcInputPortSpec Standard(uint16_t inputValue) noexcept
+        {
+            return DdcInputPortSpec{ kVcpInputSource, inputValue };
+        }
+
+        static constexpr DdcInputPortSpec Proprietary(uint8_t opcode, uint16_t inputValue) noexcept
+        {
+            return DdcInputPortSpec{ opcode, inputValue };
+        }
+
+        bool operator==(DdcInputPortSpec const&) const = default;
+    };
 
     struct CustomInputPort
     {
-        uint8_t code{ 0 };
+        uint16_t code{ 0 };
         std::string labelUtf8;
+        uint8_t vcpOpcode{ kVcpInputSource };
+
+        DdcInputPortSpec Spec() const noexcept
+        {
+            return DdcInputPortSpec{ vcpOpcode, code };
+        }
+
+        static CustomInputPort FromSpec(DdcInputPortSpec spec, std::string label)
+        {
+            return CustomInputPort{ spec.value, std::move(label), spec.vcpOpcode };
+        }
 
         bool operator==(CustomInputPort const&) const = default;
     };
 
     struct InputPortOption
     {
-        uint8_t code{ 0 };
+        uint16_t code{ 0 };
         std::wstring label;
         bool isCustom{ false };
         bool isLocalAnchored{ false };
+        uint8_t vcpOpcode{ kVcpInputSource };
+
+        DdcInputPortSpec Spec() const noexcept
+        {
+            return DdcInputPortSpec{ vcpOpcode, code };
+        }
 
         bool operator==(InputPortOption const&) const = default;
     };
@@ -717,35 +948,58 @@ namespace DdcProtocol
         return out;
     }
 
-    inline std::wstring StandardMccsInputLabel(uint8_t code, std::wstring_view vendorCode = {})
+    inline std::wstring StandardMccsInputLabel(uint16_t code, std::wstring_view vendorCode = {})
     {
         std::wstring vendor = ExtractEdidVendorCode(vendorCode);
         if (vendor == L"GSM" || vendor == L"LGD")
         {
-            if (code == 0xD0 || code == 0xD1) return L"USB-C";
+            if (code == 0xD0u || code == 0xD1u) return L"USB-C";
         }
         if (vendor == L"BNQ")
         {
-            if (code == 0x19) return L"USB-C";
+            if (code == 0x19u) return L"USB-C";
         }
 
         switch (code)
         {
-        case 0x01: return L"VGA 1";
-        case 0x02: return L"VGA 2";
-        case 0x03: return L"DVI 1";
-        case 0x04: return L"DVI 2";
-        case 0x0F: return L"DP 1";
-        case 0x10: return L"DP 2";
-        case 0x11: return L"HDMI 1";
-        case 0x12: return L"HDMI 2";
-        case 0x13: return L"HDMI 3";
-        case 0x14: return L"HDMI 4";
-        case 0x1B: return L"USB-C";
-        case 0x1C: return L"USB-C 2";
+        case 0x01u: return L"VGA 1";
+        case 0x02u: return L"VGA 2";
+        case 0x03u: return L"DVI 1";
+        case 0x04u: return L"DVI 2";
+        case 0x0Fu: return L"DP 1";
+        case 0x10u: return L"DP 2";
+        case 0x11u: return L"HDMI 1";
+        case 0x12u: return L"HDMI 2";
+        case 0x13u: return L"HDMI 3";
+        case 0x14u: return L"HDMI 4";
+        case 0x19u: return (vendor == L"GSM" || vendor == L"LGD") ? L"USB-C" : L"USB-C / DP";
+        case 0x1Au: return L"USB-C 2";
+        case 0x1Bu: return L"USB-C";
+        case 0x1Cu: return L"USB-C 2";
         default:
-            return L"\u8F93\u5165 " + Detail::FormatHexByteWide(code); // 输入 0xXX
+            return L"\u8F93\u5165 " + Detail::FormatHexByteWide(code); // 输入 0xXX / 0xXXXX
         }
+    }
+
+    inline std::wstring StandardMccsInputLabel(DdcInputPortSpec spec, std::wstring_view vendorCode = {})
+    {
+        if (spec.vcpOpcode == kVcpInputSource)
+        {
+            return StandardMccsInputLabel(spec.value, vendorCode);
+        }
+        if (spec.vcpOpcode == kVcpLgInputSource)
+        {
+            switch (spec.value)
+            {
+            case 0x0090u: return L"HDMI 1 (LG 0xF4)";
+            case 0x0091u: return L"HDMI 2 (LG 0xF4)";
+            case 0x00D0u: return L"DP 1 (LG 0xF4)";
+            case 0x00D1u: return L"DP 2 (LG 0xF4)";
+            case 0x00C0u: return L"USB-C (LG 0xF4)";
+            default: break;
+            }
+        }
+        return L"\u8F93\u5165 " + spec.FormatCodeWide();
     }
 
     // 按 EDID 厂商码提供常用默认输入端口目录（Dell, LG, ASUS, AOC, BenQ, Samsung, Xiaomi/Redmi 等）
@@ -753,50 +1007,50 @@ namespace DdcProtocol
     {
         std::wstring vendor = ExtractEdidVendorCode(edidHardwareId);
 
-        auto makePorts = [&](std::initializer_list<uint8_t> codes) {
+        auto makePorts = [&](std::initializer_list<uint16_t> codes) {
             std::vector<InputPortOption> ports;
             ports.reserve(codes.size());
-            for (uint8_t c : codes)
+            for (uint16_t c : codes)
             {
-                ports.push_back(InputPortOption{ c, StandardMccsInputLabel(c, vendor), false, false });
+                ports.push_back(InputPortOption{ c, StandardMccsInputLabel(c, vendor), false, false, kVcpInputSource });
             }
             return ports;
         };
 
         if (vendor == L"DEL") // Dell
         {
-            return makePorts({ 0x0F, 0x10, 0x11, 0x12, 0x1B });
+            return makePorts({ 0x0Fu, 0x10u, 0x11u, 0x12u, 0x1Bu });
         }
         if (vendor == L"GSM" || vendor == L"LGD") // LG
         {
-            return makePorts({ 0x0F, 0x10, 0x11, 0x12, 0x1B, 0xD0 });
+            return makePorts({ 0x0Fu, 0x10u, 0x11u, 0x12u, 0x1Bu, 0xD0u });
         }
         if (vendor == L"ACI" || vendor == L"AUS" || vendor == L"ANC") // ASUS
         {
-            return makePorts({ 0x0F, 0x10, 0x11, 0x12, 0x1B });
+            return makePorts({ 0x0Fu, 0x10u, 0x11u, 0x12u, 0x1Bu });
         }
         if (vendor == L"AOC") // AOC
         {
-            return makePorts({ 0x0F, 0x10, 0x11, 0x12 });
+            return makePorts({ 0x0Fu, 0x10u, 0x11u, 0x12u });
         }
         if (vendor == L"BNQ") // BenQ
         {
-            return makePorts({ 0x0F, 0x10, 0x11, 0x12, 0x1B });
+            return makePorts({ 0x0Fu, 0x10u, 0x11u, 0x12u, 0x1Bu });
         }
         if (vendor == L"SAM") // Samsung
         {
-            return makePorts({ 0x0F, 0x10, 0x11, 0x12, 0x1B });
+            return makePorts({ 0x0Fu, 0x10u, 0x11u, 0x12u, 0x1Bu });
         }
         if (vendor == L"XMI") // Xiaomi / Redmi
         {
-            return makePorts({ 0x0F, 0x10, 0x11, 0x12, 0x1B });
+            return makePorts({ 0x0Fu, 0x10u, 0x11u, 0x12u, 0x1Bu });
         }
 
         // 通用标准 MCCS 端口兜底
-        return makePorts({ 0x0F, 0x10, 0x11, 0x12, 0x1B });
+        return makePorts({ 0x0Fu, 0x10u, 0x11u, 0x12u, 0x1Bu });
     }
 
-    // 从 GetVCPFeatureAndVCPFeatureReply(0x60) 锚定本机当前驱动端口（为 Phase 2 Peer Link 做好双向切换锚点）
+    // 从 GetVCPFeatureAndVCPFeatureReply(0x60) 锚定本机当前驱动端口（旧版 8-bit 兼容重载）
     inline bool AnchorLocalInputCode(std::optional<uint8_t>& anchored, uint32_t vcp60RawValue) noexcept
     {
         uint8_t code = static_cast<uint8_t>(vcp60RawValue & 0xFFu);
@@ -808,25 +1062,56 @@ namespace DdcProtocol
         return true;
     }
 
-    // 合并顺序：Capabilities 60(...)（若空则回退 EDID 厂商预设） + 用户自定义端口覆写/追加 + 锚定本机端口标记
-    inline std::vector<InputPortOption> BuildResolvedInputPorts(
-        std::vector<uint8_t> const& capabilitiesCodes,
+    // 从 GetVCPFeatureAndVCPFeatureReply(0x60) 锚定本机当前驱动端口（16-bit 完整重载 + Capabilities 优先对齐）
+    inline bool AnchorLocalInputCode(
+        std::optional<uint16_t>& anchored,
+        uint32_t vcp60RawValue,
+        std::vector<uint16_t> const& capabilitiesCodes16 = {}) noexcept
+    {
+        uint16_t raw16 = static_cast<uint16_t>(vcp60RawValue & 0xFFFFu);
+        if (!IsValidInputPortValue(raw16))
+        {
+            return false;
+        }
+        uint16_t low8 = static_cast<uint16_t>(raw16 & 0xFFu);
+        if (!capabilitiesCodes16.empty())
+        {
+            if (std::find(capabilitiesCodes16.begin(), capabilitiesCodes16.end(), raw16) != capabilitiesCodes16.end())
+            {
+                anchored = raw16;
+                return true;
+            }
+            if (low8 != 0 && std::find(capabilitiesCodes16.begin(), capabilitiesCodes16.end(), low8) != capabilitiesCodes16.end())
+            {
+                anchored = low8;
+                return true;
+            }
+        }
+        // 部分显示器在 VCP 0x60 高字节附带非零状态/垃圾位（如 0x0F11），低字节为实际标准 MCCS 端口码
+        anchored = (raw16 > 0xFFu && low8 != 0 && low8 != 0xFFu) ? low8 : raw16;
+        return true;
+    }
+
+    // 合并顺序：Capabilities 60(...)（若空则回退 EDID 厂商预设） + 用户自定义端口覆写/追加 + 锚定本机端口标记（16-bit / 0xF4 完整版）
+    inline std::vector<InputPortOption> BuildResolvedInputPorts16(
+        std::vector<uint16_t> const& capabilitiesCodes16,
         std::wstring_view edidHardwareId,
         std::vector<CustomInputPort> const& customPorts,
-        std::optional<uint8_t> anchoredLocalInputCode)
+        std::optional<DdcInputPortSpec> anchoredLocalSpec)
     {
         std::wstring vendor = ExtractEdidVendorCode(edidHardwareId);
         std::vector<InputPortOption> result;
-        std::unordered_map<uint8_t, size_t> indexByCode;
+        std::unordered_map<uint32_t, size_t> indexBySpecKey;
 
-        if (!capabilitiesCodes.empty())
+        if (!capabilitiesCodes16.empty())
         {
-            for (uint8_t code : capabilitiesCodes)
+            for (uint16_t code : capabilitiesCodes16)
             {
-                if (code == 0x00u || code == 0xFFu) continue;
-                if (indexByCode.contains(code)) continue;
-                indexByCode[code] = result.size();
-                result.push_back(InputPortOption{ code, StandardMccsInputLabel(code, vendor), false, false });
+                if (!IsValidInputPortValue(code)) continue;
+                DdcInputPortSpec spec = DdcInputPortSpec::Standard(code);
+                if (indexBySpecKey.contains(spec.Key())) continue;
+                indexBySpecKey[spec.Key()] = result.size();
+                result.push_back(InputPortOption{ code, StandardMccsInputLabel(spec, vendor), false, false, spec.vcpOpcode });
             }
         }
         else
@@ -834,45 +1119,45 @@ namespace DdcProtocol
             result = VendorPresetInputPorts(edidHardwareId);
             for (size_t i = 0; i < result.size(); ++i)
             {
-                indexByCode[result[i].code] = i;
+                indexBySpecKey[result[i].Spec().Key()] = i;
             }
         }
 
         for (auto const& custom : customPorts)
         {
-            if (custom.code == 0x00u || custom.code == 0xFFu) continue;
+            DdcInputPortSpec spec = custom.Spec();
+            if (!spec.IsValid()) continue;
             std::wstring label = custom.labelUtf8.empty()
-                ? StandardMccsInputLabel(custom.code, vendor)
+                ? StandardMccsInputLabel(spec, vendor)
                 : Detail::Utf8ToWideAsciiFallback(custom.labelUtf8);
-            auto it = indexByCode.find(custom.code);
-            if (it != indexByCode.end())
+            auto it = indexBySpecKey.find(spec.Key());
+            if (it != indexBySpecKey.end())
             {
                 result[it->second].label = std::move(label);
                 result[it->second].isCustom = true;
             }
             else
             {
-                indexByCode[custom.code] = result.size();
-                result.push_back(InputPortOption{ custom.code, std::move(label), true, false });
+                indexBySpecKey[spec.Key()] = result.size();
+                result.push_back(InputPortOption{ custom.code, std::move(label), true, false, custom.vcpOpcode });
             }
         }
 
-        if (anchoredLocalInputCode.has_value()
-            && *anchoredLocalInputCode != 0x00u
-            && *anchoredLocalInputCode != 0xFFu)
+        if (anchoredLocalSpec.has_value() && anchoredLocalSpec->IsValid())
         {
-            auto it = indexByCode.find(*anchoredLocalInputCode);
-            if (it != indexByCode.end())
+            auto it = indexBySpecKey.find(anchoredLocalSpec->Key());
+            if (it != indexBySpecKey.end())
             {
                 result[it->second].isLocalAnchored = true;
             }
             else
             {
                 result.push_back(InputPortOption{
-                    *anchoredLocalInputCode,
-                    StandardMccsInputLabel(*anchoredLocalInputCode, vendor),
+                    anchoredLocalSpec->value,
+                    StandardMccsInputLabel(*anchoredLocalSpec, vendor),
                     false,
                     true,
+                    anchoredLocalSpec->vcpOpcode,
                 });
             }
         }
@@ -880,16 +1165,192 @@ namespace DdcProtocol
         return result;
     }
 
-    // 解析十六进制输入源码字符串（支持 "0x11", "11", "0F", "1B" 等）
-    inline std::optional<uint8_t> ParseInputCodeString(std::string_view raw) noexcept
+    // 合并顺序（兼容现有调用方：接收 vector<uint8_t> Capabilities 与 optional<uint16_t>/optional<uint8_t> 锚定码）
+    inline std::vector<InputPortOption> BuildResolvedInputPorts(
+        std::vector<uint8_t> const& capabilitiesCodes,
+        std::wstring_view edidHardwareId,
+        std::vector<CustomInputPort> const& customPorts,
+        std::optional<uint16_t> anchoredLocalInputCode)
     {
-        size_t begin = 0;
-        size_t end = raw.size();
-        while (begin < end && Detail::IsAsciiSpace(raw[begin])) ++begin;
-        while (end > begin && Detail::IsAsciiSpace(raw[end - 1])) --end;
-        auto parsed = Detail::ParseHexByteToken(raw.substr(begin, end - begin));
-        if (!parsed || *parsed == 0x00u || *parsed == 0xFFu) return std::nullopt;
+        std::vector<uint16_t> caps16;
+        caps16.reserve(capabilitiesCodes.size());
+        for (uint8_t c : capabilitiesCodes)
+        {
+            caps16.push_back(static_cast<uint16_t>(c));
+        }
+        std::optional<DdcInputPortSpec> anchoredSpec;
+        if (anchoredLocalInputCode.has_value() && IsValidInputPortValue(*anchoredLocalInputCode))
+        {
+            anchoredSpec = DdcInputPortSpec::Standard(*anchoredLocalInputCode);
+        }
+        return BuildResolvedInputPorts16(caps16, edidHardwareId, customPorts, anchoredSpec);
+    }
+
+    // 端口学习候选列表条目（供 Mission 2 UI 端口学习向导消费）
+    struct InputLearningCandidate
+    {
+        DdcInputPortSpec spec{};
+        std::wstring label;
+        bool fromCapabilities{ false };
+        bool isProprietary{ false };
+
+        bool operator==(InputLearningCandidate const&) const = default;
+    };
+
+    // 构建去重、保序的端口学习探测候选列表：
+    // 1. Capabilities 60(...) 声明的端口（含 16-bit）
+    // 2. 用户自定义端口（含 LG 0xF4 / 16-bit）
+    // 3. EDID 厂商预设（LG 自动追加 0xF4 专有切源候选与 0xD0 USB-C；BenQ 追加 0x19 USB-C）
+    // 4. 通用 MCCS 标准端口兜底
+    inline std::vector<InputLearningCandidate> BuildInputLearningCandidates(
+        std::wstring_view edidHardwareId,
+        std::vector<uint16_t> const& capabilitiesCodes16 = {},
+        std::vector<CustomInputPort> const& customPorts = {},
+        std::optional<DdcInputPortSpec> anchoredLocalSpec = std::nullopt,
+        bool excludeAnchoredLocal = false)
+    {
+        std::wstring vendor = ExtractEdidVendorCode(edidHardwareId);
+        std::vector<InputLearningCandidate> out;
+        std::unordered_set<uint32_t> seen;
+
+        auto append = [&](DdcInputPortSpec spec, std::wstring label, bool fromCaps, bool proprietary) {
+            if (!spec.IsValid()) return;
+            if (excludeAnchoredLocal && anchoredLocalSpec.has_value() && *anchoredLocalSpec == spec)
+            {
+                return;
+            }
+            if (!seen.insert(spec.Key()).second) return;
+            if (label.empty())
+            {
+                label = StandardMccsInputLabel(spec, vendor);
+            }
+            out.push_back(InputLearningCandidate{ spec, std::move(label), fromCaps, proprietary });
+        };
+
+        // 1. Capabilities 声明
+        for (uint16_t code : capabilitiesCodes16)
+        {
+            auto spec = DdcInputPortSpec::Standard(code);
+            append(spec, StandardMccsInputLabel(spec, vendor), true, code > 0xFFu);
+        }
+
+        // 2. 用户自定义端口
+        for (auto const& custom : customPorts)
+        {
+            auto spec = custom.Spec();
+            std::wstring lbl = custom.labelUtf8.empty()
+                ? StandardMccsInputLabel(spec, vendor)
+                : Detail::Utf8ToWideAsciiFallback(custom.labelUtf8);
+            bool proprietary = (spec.vcpOpcode != kVcpInputSource) || (spec.value > 0xFFu);
+            append(spec, std::move(lbl), false, proprietary);
+        }
+
+        // 3. EDID 厂商预设
+        for (auto const& preset : VendorPresetInputPorts(edidHardwareId))
+        {
+            auto spec = preset.Spec();
+            bool proprietary = (spec.vcpOpcode != kVcpInputSource) || (spec.value == 0xD0u) || (spec.value > 0xFFu);
+            append(spec, preset.label, false, proprietary);
+        }
+
+        if (vendor == L"GSM" || vendor == L"LGD")
+        {
+            // LG 部分 UltraFine / UltraGear 固件仅响应专有 VCP 0xF4 切源
+            static constexpr std::array<uint16_t, 5> kLgF4Values = {
+                0x0090u, 0x0091u, 0x00D0u, 0x00D1u, 0x00C0u,
+            };
+            for (uint16_t v : kLgF4Values)
+            {
+                auto spec = DdcInputPortSpec::Proprietary(kVcpLgInputSource, v);
+                append(spec, StandardMccsInputLabel(spec, vendor), false, true);
+            }
+        }
+        else if (vendor == L"BNQ")
+        {
+            auto spec = DdcInputPortSpec::Standard(0x19u);
+            append(spec, StandardMccsInputLabel(spec, vendor), false, false);
+        }
+
+        // 4. 通用 MCCS 端口兜底
+        static constexpr std::array<uint16_t, 7> kCommonStandardCodes = {
+            0x0Fu, 0x10u, 0x11u, 0x12u, 0x13u, 0x1Bu, 0x1Cu,
+        };
+        for (uint16_t code : kCommonStandardCodes)
+        {
+            auto spec = DdcInputPortSpec::Standard(code);
+            append(spec, StandardMccsInputLabel(spec, vendor), false, false);
+        }
+
+        return out;
+    }
+
+    // 统一自定义端口码文本解析器（与 macOS 100% 一致）：
+    // - "0x"/"0X" 前缀按十六进制解析（"0x1B" -> 27，"0x0F01" -> 0x0F01）
+    // - 含 A-F/a-f 字符按十六进制解析（"0f" -> 15，"1B" -> 27）
+    // - 纯数字按十进制解析（"27" -> 27 == 0x1B）
+    inline std::optional<uint16_t> ParseInputCodeString(std::string_view raw) noexcept
+    {
+        auto parsed = Detail::ParseFlexibleU16Token(raw);
+        if (!parsed || !IsValidInputPortValue(*parsed)) return std::nullopt;
         return parsed;
+    }
+
+    // 解析自定义切源二元组（支持标准单码如 "27" / "0x1B" / "0x0F01"，及 "opcode:value" 如 "0xF4:0x0090"）
+    inline std::optional<DdcInputPortSpec> ParseInputPortSpecString(std::string_view raw) noexcept
+    {
+        std::string_view trimmed = Detail::TrimAscii(raw);
+        if (trimmed.empty()) return std::nullopt;
+
+        size_t colon = trimmed.find(':');
+        if (colon == std::string_view::npos)
+        {
+            auto code = ParseInputCodeString(trimmed);
+            if (!code) return std::nullopt;
+            return DdcInputPortSpec::Standard(*code);
+        }
+
+        // 不允许多个冒号
+        if (trimmed.find(':', colon + 1) != std::string_view::npos)
+        {
+            return std::nullopt;
+        }
+
+        auto opcodeVal = Detail::ParseFlexibleU16Token(trimmed.substr(0, colon));
+        auto portVal = Detail::ParseFlexibleU16Token(trimmed.substr(colon + 1));
+        if (!opcodeVal || !portVal) return std::nullopt;
+        if (*opcodeVal == 0u || *opcodeVal > 0xFFu) return std::nullopt;
+        if (!IsValidInputPortValue(*portVal)) return std::nullopt;
+
+        return DdcInputPortSpec{
+            static_cast<uint8_t>(*opcodeVal),
+            *portVal,
+        };
+    }
+
+    // 克隆/复制模式下多物理句柄广播写入策略（纯 C++20 泛型实现，便于跨平台单测）：
+    // 向全部有效句柄逐一广播写入（不短路），任意一个成功即返回 true，全部失败才返回 false 供上层触发重解析重试。
+    struct BroadcastWriteSummary
+    {
+        size_t attempted{ 0 };
+        size_t succeeded{ 0 };
+
+        bool AnySucceeded() const noexcept { return succeeded > 0; }
+        bool AllFailed() const noexcept { return succeeded == 0; }
+    };
+
+    template <typename HandleRange, typename WriteFn>
+    inline BroadcastWriteSummary BroadcastVcpWrite(HandleRange const& handles, WriteFn&& writeFn)
+    {
+        BroadcastWriteSummary summary{};
+        for (auto const& handle : handles)
+        {
+            ++summary.attempted;
+            if (writeFn(handle))
+            {
+                ++summary.succeeded;
+            }
+        }
+        return summary;
     }
 
     // MARK: - 6. 每屏 50ms 写合并与节拍状态机 (VcpWriteCoalescer)
@@ -1025,10 +1486,13 @@ namespace DdcProtocol
         VcpFeatureCache volume{};
         bool supportsVcpMute{ false };
         bool muted{ false };
-        std::optional<uint8_t> anchoredLocalInputCode;
+        std::optional<uint16_t> anchoredLocalInputCode;
         std::string rawCapabilities;
         std::vector<uint8_t> capabilitiesInputCodes;
         bool supportsInputSwitch{ false };
+        VcpFeatureCache contrast{};
+        std::vector<uint16_t> capabilitiesInputCodes16;
+        std::optional<DdcInputPortSpec> anchoredLocalInputSpec;
     };
 
     struct ExternalDisplayPref
@@ -1039,7 +1503,7 @@ namespace DdcProtocol
         bool forceSoftwareGamma{ false };
         int cachedBrightness{ 100 };
         int cachedVolume{ 50 };
-        std::optional<uint8_t> anchoredLocalInputCode;
+        std::optional<uint16_t> anchoredLocalInputCode;
         std::vector<CustomInputPort> customInputPorts;
 
         bool operator==(ExternalDisplayPref const&) const = default;
@@ -1067,7 +1531,7 @@ namespace DdcProtocol
             out += ",\"anchoredLocalInputCode\":";
             if (p.anchoredLocalInputCode.has_value())
             {
-                out += std::to_string(static_cast<int>(*p.anchoredLocalInputCode));
+                out += std::to_string(static_cast<uint32_t>(*p.anchoredLocalInputCode));
             }
             else
             {
@@ -1077,10 +1541,16 @@ namespace DdcProtocol
             for (size_t k = 0; k < p.customInputPorts.size(); ++k)
             {
                 if (k > 0) out.push_back(',');
+                auto const& cp = p.customInputPorts[k];
                 out += "{\"code\":";
-                out += std::to_string(static_cast<int>(p.customInputPorts[k].code));
+                out += std::to_string(static_cast<uint32_t>(cp.code));
+                if (cp.vcpOpcode != kVcpInputSource)
+                {
+                    out += ",\"vcpOpcode\":";
+                    out += std::to_string(static_cast<uint32_t>(cp.vcpOpcode));
+                }
                 out += ",\"label\":\"";
-                out += Detail::EscapeJson(p.customInputPorts[k].labelUtf8);
+                out += Detail::EscapeJson(cp.labelUtf8);
                 out += "\"}";
             }
             out += "]}";
@@ -1153,9 +1623,9 @@ namespace DdcProtocol
                         {
                             auto val = cur.ParseInt();
                             if (!val) return std::nullopt;
-                            if (*val > 0 && *val < 255)
+                            if (*val > 0 && *val < 65535 && *val != 255)
                             {
-                                pref.anchoredLocalInputCode = static_cast<uint8_t>(*val);
+                                pref.anchoredLocalInputCode = static_cast<uint16_t>(*val);
                             }
                         }
                     }
@@ -1175,14 +1645,23 @@ namespace DdcProtocol
                                     {
                                         auto pk = cur.ParseString();
                                         if (!pk || !cur.Consume(':')) return std::nullopt;
-                                        if (*pk == "code")
+                                        if (*pk == "code" || *pk == "value")
                                         {
                                             auto cv = cur.ParseInt();
                                             if (!cv) return std::nullopt;
-                                            if (*cv > 0 && *cv < 255)
+                                            if (*cv > 0 && *cv < 65535 && *cv != 255)
                                             {
-                                                port.code = static_cast<uint8_t>(*cv);
+                                                port.code = static_cast<uint16_t>(*cv);
                                                 hasCode = true;
+                                            }
+                                        }
+                                        else if (*pk == "vcpOpcode")
+                                        {
+                                            auto ov = cur.ParseInt();
+                                            if (!ov) return std::nullopt;
+                                            if (*ov > 0 && *ov <= 255)
+                                            {
+                                                port.vcpOpcode = static_cast<uint8_t>(*ov);
                                             }
                                         }
                                         else if (*pk == "label")
@@ -1199,7 +1678,7 @@ namespace DdcProtocol
                                         if (!cur.Consume(',')) return std::nullopt;
                                     }
                                 }
-                                if (hasCode)
+                                if (hasCode && port.Spec().IsValid())
                                 {
                                     pref.customInputPorts.push_back(std::move(port));
                                 }

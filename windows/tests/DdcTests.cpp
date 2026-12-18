@@ -211,11 +211,110 @@ int main()
         }
         Expect(foundAnchored, "未在预设中的锚定端口应自动补入并标记");
 
-        // ParseInputCodeString
-        ExpectEqual(DdcProtocol::ParseInputCodeString(" 0x1B "), std::optional<uint8_t>(0x1B), "解析 0x1B");
-        ExpectEqual(DdcProtocol::ParseInputCodeString("0f"), std::optional<uint8_t>(0x0F), "解析 0f");
+        // ParseInputCodeString（与 macOS 统一：0x 前缀/含 A-F 按十六进制，纯数字按十进制）
+        ExpectEqual(DdcProtocol::ParseInputCodeString(" 0x1B "), std::optional<uint16_t>(0x1B), "解析 0x1B");
+        ExpectEqual(DdcProtocol::ParseInputCodeString("27"), std::optional<uint16_t>(27), "纯数字 27 按十进制解析等于 0x1B");
+        ExpectEqual(DdcProtocol::ParseInputCodeString("0f"), std::optional<uint16_t>(0x0F), "解析 0f");
+        ExpectEqual(DdcProtocol::ParseInputCodeString("0x0F01"), std::optional<uint16_t>(0x0F01), "解析 16-bit 0x0F01");
         Expect(!DdcProtocol::ParseInputCodeString("0x00").has_value(), "拒绝 0x00");
+        Expect(!DdcProtocol::ParseInputCodeString("0xFF").has_value(), "拒绝 0xFF");
+        Expect(!DdcProtocol::ParseInputCodeString("0xFFFF").has_value(), "拒绝 0xFFFF");
         Expect(!DdcProtocol::ParseInputCodeString("ZZ").has_value(), "拒绝非法十六进制");
+    });
+
+    check("16-bit / 0xF4 DdcInputPortSpec 解析、kVcpContrast=0x12 与端口学习候选构建", [] {
+        ExpectEqual(DdcProtocol::kVcpContrast, uint8_t(0x12), "VCP 对比度功能码应为 0x12");
+        ExpectEqual(DdcProtocol::kVcpLgInputSource, uint8_t(0xF4), "LG 专有切源功能码应为 0xF4");
+
+        // "27" 与 "0x1B" 解析完全一致
+        auto dec27 = DdcProtocol::ParseInputCodeString("27");
+        auto hex1b = DdcProtocol::ParseInputCodeString("0x1B");
+        Expect(dec27.has_value() && hex1b.has_value() && *dec27 == *hex1b && *dec27 == 27u,
+            "\"27\" 与 \"0x1B\" 必须一致解析为 27");
+
+        // 16-bit 高位码
+        auto dell16 = DdcProtocol::ParseInputPortSpecString("0x0F01");
+        Expect(dell16.has_value(), "0x0F01 应解析成功");
+        ExpectEqual(dell16->vcpOpcode, DdcProtocol::kVcpInputSource, "默认 opcode 为 0x60");
+        ExpectEqual(dell16->value, uint16_t(0x0F01), "16-bit value 应为 0x0F01");
+        ExpectEqual(dell16->FormatCodeString(), std::string("0x0F01"), "16-bit 格式化为 4 位十六进制");
+
+        // LG 0xF4 专有二元组
+        auto lgF4 = DdcProtocol::ParseInputPortSpecString(" 0xF4 : 0x0090 ");
+        Expect(lgF4.has_value(), "0xF4:0x0090 应解析成功");
+        ExpectEqual(lgF4->vcpOpcode, uint8_t(0xF4), "opcode 应为 0xF4");
+        ExpectEqual(lgF4->value, uint16_t(0x0090), "value 应为 0x0090");
+        ExpectEqual(lgF4->FormatCodeString(), std::string("0xF4:0x90"), "非 0x60 应输出 opcode:value");
+
+        auto lgF4Dec = DdcProtocol::ParseInputPortSpecString("244:144");
+        Expect(lgF4Dec.has_value() && *lgF4Dec == *lgF4, "十进制 244:144 应等价于 0xF4:0x0090");
+
+        // 非法输入拦截
+        Expect(!DdcProtocol::ParseInputPortSpecString("0x00:0x11").has_value(), "opcode=0 非法");
+        Expect(!DdcProtocol::ParseInputPortSpecString("0x100:0x11").has_value(), "opcode>0xFF 非法");
+        Expect(!DdcProtocol::ParseInputPortSpecString("0xF4:0x0000").has_value(), "value=0 非法");
+        Expect(!DdcProtocol::ParseInputPortSpecString("0xF4:0xFFFF").has_value(), "value=0xFFFF 非法");
+        Expect(!DdcProtocol::ParseInputPortSpecString("0xF4:0x90:0x01").has_value(), "多冒号非法");
+
+        // Capabilities 16-bit + 0x12 对比度解析
+        auto caps16 = DdcProtocol::ParseCapabilities("(prot(monitor)vcp(10 12 60(0F 0F01 1B)))");
+        Expect(caps16.SupportsContrast(), "应识别 VCP 0x12 对比度");
+        ExpectEqual(caps16.inputSourceCodes, std::vector<uint8_t>({ 0x0F, 0x1B }), "8-bit 兼容列表仅含 <=0xFF 码");
+        ExpectEqual(caps16.inputSourceCodes16, std::vector<uint16_t>({ 0x0F, 0x0F01, 0x1B }), "16-bit 列表保留完整 0x0F01");
+
+        // 0xF4 自定义口不与 0x60 同值口冲突
+        std::vector<DdcProtocol::CustomInputPort> mixedCustom = {
+            DdcProtocol::CustomInputPort::FromSpec(DdcProtocol::DdcInputPortSpec::Proprietary(0xF4, 0x0090), "LG HDMI 1"),
+            DdcProtocol::CustomInputPort::FromSpec(DdcProtocol::DdcInputPortSpec::Standard(0x0090), "Std 0x90"),
+        };
+        auto resolved16 = DdcProtocol::BuildResolvedInputPorts16(
+            { 0x0F, 0x0F01 }, L"GSM5B9F", mixedCustom, DdcProtocol::DdcInputPortSpec::Standard(0x0F01));
+        ExpectEqual(resolved16.size(), size_t(4), "2 个 Caps + 2 个不同 opcode 自定义口 = 4");
+        Expect(resolved16[1].code == 0x0F01 && resolved16[1].isLocalAnchored, "16-bit 0x0F01 应正确标记本机锚定");
+        Expect(resolved16[2].vcpOpcode == 0xF4 && resolved16[2].code == 0x0090, "保留 0xF4 专有端口");
+        Expect(resolved16[3].vcpOpcode == 0x60 && resolved16[3].code == 0x0090, "保留 0x60 同数值端口且不冲突");
+
+        // 端口学习候选列表：LG 自动含 0xF4 专有候选 + excludeAnchoredLocal 生效
+        auto lgCandidates = DdcProtocol::BuildInputLearningCandidates(
+            L"GSM5B9F",
+            { 0x0F, 0x11 },
+            mixedCustom,
+            DdcProtocol::DdcInputPortSpec::Standard(0x0F),
+            /*excludeAnchoredLocal=*/true);
+        bool hasLgF4Candidate = false;
+        bool hasAnchored0F = false;
+        for (auto const& c : lgCandidates)
+        {
+            if (c.spec == DdcProtocol::DdcInputPortSpec::Proprietary(0xF4, 0x0090) && c.isProprietary)
+            {
+                hasLgF4Candidate = true;
+            }
+            if (c.spec == DdcProtocol::DdcInputPortSpec::Standard(0x0F))
+            {
+                hasAnchored0F = true;
+            }
+        }
+        Expect(hasLgF4Candidate, "LG 学习候选列表应包含 0xF4 专有端口");
+        Expect(!hasAnchored0F, "excludeAnchoredLocal=true 应排除当前已锚定端口 0x0F");
+    });
+
+    check("克隆模式多句柄广播写入策略：全量广播不短路、任一成功即成功、全败才触发重解析", [] {
+        std::vector<int> handles = { 1, 2, 3 };
+        std::vector<int> visited;
+
+        // 第 1 个失败、第 2 个成功、第 3 个失败 -> 仍须访问全部 3 个句柄，且判定 AnySucceeded
+        auto partial = DdcProtocol::BroadcastVcpWrite(handles, [&](int h) {
+            visited.push_back(h);
+            return h == 2;
+        });
+        ExpectEqual(visited, std::vector<int>({ 1, 2, 3 }), "克隆模式必须向全部 PHYSICAL_MONITOR 广播而不短路");
+        ExpectEqual(partial.attempted, size_t(3), "尝试次数应为 3");
+        ExpectEqual(partial.succeeded, size_t(1), "成功次数应为 1");
+        Expect(partial.AnySucceeded() && !partial.AllFailed(), "任意一个成功即视为写入成功");
+
+        // 全部失败 -> AllFailed() 为 true，通知上层触发重解析重试
+        auto allFail = DdcProtocol::BroadcastVcpWrite(handles, [](int) { return false; });
+        Expect(!allFail.AnySucceeded() && allFail.AllFailed(), "全部失败应返回 AllFailed");
     });
 
     check("ExternalDisplayPref JSON 往返序列化与容错", [] {
@@ -245,6 +344,33 @@ int main()
         Expect(decoded.has_value(), "JSON 反序列化应成功");
         ExpectEqual(*decoded, input, "反序列化结果必须与原数据完全一致");
         Expect(!DdcProtocol::DeserializeExternalDisplayPrefsJson("{broken").has_value(), "损坏 JSON 应安全返回 nullopt");
+
+        // 旧版单字节 JSON（不含 vcpOpcode 字段）向后兼容反序列化，缺省 vcpOpcode=0x60
+        std::string const legacyJson =
+            "[{\"displayKey\":\"LEGACY_KEY\",\"edidHardwareId\":\"DEL421A\","
+            "\"captureVolumeKeys\":false,\"forceSoftwareGamma\":false,"
+            "\"cachedBrightness\":75,\"cachedVolume\":30,\"anchoredLocalInputCode\":17,"
+            "\"customInputPorts\":[{\"code\":27,\"label\":\"Old USB-C\"}]}]";
+        auto legacyDecoded = DdcProtocol::DeserializeExternalDisplayPrefsJson(legacyJson);
+        Expect(legacyDecoded.has_value() && legacyDecoded->size() == 1, "旧版单字节 JSON 必须 100% 兼容反序列化");
+        ExpectEqual((*legacyDecoded)[0].anchoredLocalInputCode, std::optional<uint16_t>(17), "旧版 anchoredLocalInputCode 兼容");
+        ExpectEqual((*legacyDecoded)[0].customInputPorts.size(), size_t(1), "旧版 customInputPorts 兼容");
+        ExpectEqual((*legacyDecoded)[0].customInputPorts[0].code, uint16_t(27), "旧版 code=27");
+        ExpectEqual((*legacyDecoded)[0].customInputPorts[0].vcpOpcode, DdcProtocol::kVcpInputSource, "缺省 vcpOpcode 必须为 0x60");
+
+        // 新版 16-bit + 0xF4 专有端口 JSON 往返
+        DdcProtocol::ExternalDisplayPref p3;
+        p3.displayKey = "LG_ULTRA";
+        p3.edidHardwareId = "GSM5B9F";
+        p3.anchoredLocalInputCode = 0x0F01;
+        p3.customInputPorts = {
+            DdcProtocol::CustomInputPort::FromSpec(DdcProtocol::DdcInputPortSpec::Proprietary(0xF4, 0x0090), "LG HDMI 1"),
+            DdcProtocol::CustomInputPort::FromSpec(DdcProtocol::DdcInputPortSpec::Standard(0x0F01), "Dell 16-bit"),
+        };
+        auto enc3 = DdcProtocol::SerializeExternalDisplayPrefsJson({ p3 });
+        Expect(enc3.find("\"vcpOpcode\":244") != std::string::npos, "非 0x60 端口应序列化 vcpOpcode");
+        auto dec3 = DdcProtocol::DeserializeExternalDisplayPrefsJson(enc3);
+        Expect(dec3.has_value() && dec3->size() == 1 && (*dec3)[0] == p3, "16-bit 与 0xF4 配置 JSON 必须无损往返");
     });
 
     // MARK: - 3. Coalescing Queue & 50ms Pacing State Machine

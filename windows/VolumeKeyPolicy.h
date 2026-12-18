@@ -1,5 +1,7 @@
 #pragma once
 
+#include "AudioOutputMonitor.h"
+
 #include <array>
 #include <cstddef>
 #include <optional>
@@ -35,6 +37,21 @@ public:
         if (held != Held::Captured) return {};
         if (!capture || (key == VolumeKey::Mute && repeat)) return { true, std::nullopt };
         return { true, VolumeKeyAction{ key, repeat } };
+    }
+
+    VolumeKeyDecision DecideWithAudioRouting(
+        VolumeKey key,
+        bool down,
+        bool modified,
+        bool captureEnabled,
+        AudioVolumeRoutingMode routingMode,
+        const AudioOutputEndpointInfo& activeOutput,
+        bool cursorOnExternalMonitor,
+        bool monitorSupportsVolume)
+    {
+        const bool effectiveCapture = captureEnabled &&
+            ShouldCaptureMonitorVolume(routingMode, activeOutput, cursorOnExternalMonitor, monitorSupportsVolume);
+        return Decide(key, down, modified, effectiveCapture);
     }
 private:
     enum class Held { None, Passed, Captured };

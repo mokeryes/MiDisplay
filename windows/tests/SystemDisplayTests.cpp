@@ -1,5 +1,7 @@
+#include "AlphaDimmingOverlay.h"
 #include "ScreenIpBinding.h"
 #include "SystemDisplay.h"
+#include "WmiBuiltinBrightness.h"
 
 #include <iostream>
 #include <sstream>
@@ -845,7 +847,252 @@ int main()
         ExpectEqual(diag.branch, std::string("unsupported_platform"), "非 Win32 EnsureTargetActive 分支应为 unsupported_platform");
         Expect(!diag.targetActiveAfter, "非 Win32 EnsureTargetActive targetActiveAfter 应为 false");
         ExpectEqual(diag.queryStatus, int32_t(0), "非 Win32 EnsureTargetActive queryStatus 应复位为 0");
+        Expect(!SystemDisplay::IsDisplayAdvancedColorEnabled(L"\\\\.\\DISPLAY1"), "非 Win32 HDR 查询安全返回 false");
+        Expect(!SystemDisplay::GammaBlanker::Instance().HasNonLinearBaseline(L"\\\\.\\DISPLAY1"), "非 Win32 HasNonLinearBaseline 安全返回 false");
+        Expect(!SystemDisplay::GammaBlanker::Instance().LastWriteFailed(L"\\\\.\\DISPLAY1"), "非 Win32 LastWriteFailed 安全返回 false");
 #endif
+    });
+
+    // MARK: - 5. 5-Tier Display Control, WmiBuiltinBrightness, Gamma Guard & AlphaDimmingOverlay
+
+    check("五级显示控制能力分层 (Tier 0 ~ Tier 4) 分类与旧版 DisplayBackendKind 映射", [] {
+        auto builtin = SystemDisplay::DisplayInfo::FromHardware(
+            L"\\\\?\\DISPLAY#AUO1234#4&1111&0&UID1#{e6f07b5f}", L"\\\\.\\DISPLAY0", L"Built-in",
+            true, true, 2560, 1600, 120, 0, { 0, 0, 2560, 1600 });
+        auto smart27u = SystemDisplay::DisplayInfo::FromHardware(
+            L"\\\\?\\DISPLAY#XMI27B3#5&2222&0&UID4352#{e6f07b5f}", L"\\\\.\\DISPLAY1", L"Redmi G Pro 27U",
+            false, false, 3840, 2160, 160, 0, { 2560, 0, 6400, 2160 });
+        auto dellExt = SystemDisplay::DisplayInfo::FromHardware(
+            L"\\\\?\\DISPLAY#DELA1B2#5&3333&0&UID256#{e6f07b5f}", L"\\\\.\\DISPLAY2", L"DELL U2723QE",
+            false, false, 3840, 2160, 60, 0, { 6400, 0, 10240, 2160 });
+
+        // Tier 0: 内置屏 + WMI 可用
+        SystemDisplay::DisplayControlCapabilities cBuiltin{};
+        cBuiltin.wmiBrightnessAvailable = true;
+        ExpectEqual(SystemDisplay::ClassifyDisplayControlTier(builtin, cBuiltin),
+            SystemDisplay::DisplayControlTier::Tier0BuiltinWmi, "内置屏默认走 Tier 0 WMI");
+        ExpectEqual(SystemDisplay::ToLegacyDisplayBackend(SystemDisplay::DisplayControlTier::Tier0BuiltinWmi),
+            SystemDisplay::DisplayBackendKind::None, "Tier 0 兼容映射为 None");
+
+        // Tier 1: 白名单智能屏始终为 Tier 1
+        SystemDisplay::DisplayControlCapabilities cSmart{};
+        cSmart.ddcSupported = true;
+        cSmart.advancedColorEnabled = true;
+        ExpectEqual(SystemDisplay::ClassifyDisplayControlTier(smart27u, cSmart),
+            SystemDisplay::DisplayControlTier::Tier1Smart, "白名单智能屏始终为 Tier 1 Smart");
+
+        // Tier 2: 支持 DDC 且非虚拟屏、未勾选强制软件调光
+        SystemDisplay::DisplayControlCapabilities cDdc{};
+        cDdc.ddcSupported = true;
+        ExpectEqual(SystemDisplay::ClassifyDisplayControlTier(dellExt, cDdc),
+            SystemDisplay::DisplayControlTier::Tier2Ddc, "支持 DDC 的外接屏为 Tier 2");
+
+        // Tier 3: 无 DDC 的 SDR 外接屏
+        SystemDisplay::DisplayControlCapabilities cGamma{};
+        cGamma.ddcSupported = false;
+        ExpectEqual(SystemDisplay::ClassifyDisplayControlTier(dellExt, cGamma),
+            SystemDisplay::DisplayControlTier::Tier3SoftwareGamma, "无 DDC 的 SDR 外接屏为 Tier 3 Gamma");
+
+        // Tier 4: HDR 开启 / Gamma 失败 / DisplayLink 虚拟屏
+        SystemDisplay::DisplayControlCapabilities cHdr{};
+        cHdr.ddcSupported = false;
+        cHdr.advancedColorEnabled = true;
+        ExpectEqual(SystemDisplay::ClassifyDisplayControlTier(dellExt, cHdr),
+            SystemDisplay::DisplayControlTier::Tier4AlphaOverlay, "HDR 外接屏必须降级为 Tier 4 Alpha Overlay");
+
+        SystemDisplay::DisplayControlCapabilities cGammaFail{};
+        cGammaFail.ddcSupported = false;
+        cGammaFail.gammaRampFailed = true;
+        ExpectEqual(SystemDisplay::ClassifyDisplayControlTier(dellExt, cGammaFail),
+            SystemDisplay::DisplayControlTier::Tier4AlphaOverlay, "Gamma 写入失败必须降级为 Tier 4");
+
+        SystemDisplay::DisplayControlCapabilities cDisplayLink{};
+        cDisplayLink.ddcSupported = true;
+        cDisplayLink.isDisplayLinkOrVirtual = true;
+        ExpectEqual(SystemDisplay::ClassifyDisplayControlTier(dellExt, cDisplayLink),
+            SystemDisplay::DisplayControlTier::Tier4AlphaOverlay, "DisplayLink/虚拟屏必须进入 Tier 4");
+    });
+
+    check("WmiBuiltinBrightness.h：离散亮度档位归一化/吸附与 WMI -> IOCTL 错误回退状态机", [] {
+        using namespace WmiBuiltinBrightness;
+
+        // 1. 连续 0..100 归一化与截断
+        ExpectEqual(NormalizeLevelToPercent(0), 0);
+        ExpectEqual(NormalizeLevelToPercent(55), 55);
+        ExpectEqual(NormalizeLevelToPercent(120), 100);
+        ExpectEqual(DenormalizePercentToLevel(-10), uint8_t(0));
+        ExpectEqual(DenormalizePercentToLevel(73), uint8_t(73));
+        ExpectEqual(DenormalizePercentToLevel(150), uint8_t(100));
+
+        // 2. 笔记本离散支持档位表归一化与最近档位吸附
+        std::vector<uint8_t> const laptopLevels = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100 };
+        ExpectEqual(NormalizeLevelToPercent(50, laptopLevels), 50, "离散表 50 -> 50%");
+        ExpectEqual(DenormalizePercentToLevel(44, laptopLevels), uint8_t(40), "44% 吸附到 40");
+        ExpectEqual(DenormalizePercentToLevel(46, laptopLevels), uint8_t(50), "46% 吸附到 50");
+
+        std::vector<uint8_t> const offsetLevels = { 20, 40, 60, 80, 100 };
+        ExpectEqual(NormalizeLevelToPercent(20, offsetLevels), 0, "最低支持档位 20 -> 0%");
+        ExpectEqual(NormalizeLevelToPercent(60, offsetLevels), 50, "中间档位 60 -> 50%");
+        ExpectEqual(DenormalizePercentToLevel(0, offsetLevels), uint8_t(20), "0% 吸附至最低支持档位 20");
+        ExpectEqual(DenormalizePercentToLevel(50, offsetLevels), uint8_t(60), "50% 吸附至 60");
+
+        // 3. WMI -> \\.\LCD IOCTL -> Unavailable 状态机
+        WmiBrightnessFallbackPolicy policy(/*wmiFailureThreshold=*/2, /*ioctlFailureThreshold=*/2);
+        Expect(policy.ActiveBackend() == BuiltinBrightnessBackend::Wmi, "初始后端应为 Wmi");
+
+        // WMI 成功保持在 Wmi
+        BuiltinBrightnessBackend used = BuiltinBrightnessBackend::Unavailable;
+        bool ok1 = policy.ExecuteWrite([] { return true; }, [] { return false; }, &used);
+        Expect(ok1 && used == BuiltinBrightnessBackend::Wmi, "WMI 成功直接使用 WMI");
+        Expect(policy.ActiveBackend() == BuiltinBrightnessBackend::Wmi, "WMI 成功后维持 Wmi 后端");
+
+        // 第 1 次 WMI 失败：立即回退 IOCTL 成功，累计 1 次失败（尚未达到阈值 2）
+        int wmiCalls = 0;
+        int ioctlCalls = 0;
+        bool ok2 = policy.ExecuteWrite(
+            [&] { ++wmiCalls; return false; },
+            [&] { ++ioctlCalls; return true; },
+            &used);
+        Expect(ok2 && used == BuiltinBrightnessBackend::LcdIoctl, "WMI 失败应立即回退 IOCTL");
+        ExpectEqual(wmiCalls, 1);
+        ExpectEqual(ioctlCalls, 1);
+        ExpectEqual(policy.ConsecutiveWmiFailures(), 1);
+
+        // 第 2 次 WMI 失败 + IOCTL 成功：达到阈值 2，正式切至 LcdIoctl 主通道
+        bool ok3 = policy.ExecuteWrite(
+            [&] { ++wmiCalls; return false; },
+            [&] { ++ioctlCalls; return true; },
+            &used);
+        Expect(ok3 && used == BuiltinBrightnessBackend::LcdIoctl, "第 2 次 WMI 失败仍由 IOCTL 兜底成功");
+        Expect(policy.ActiveBackend() == BuiltinBrightnessBackend::LcdIoctl, "连续 2 次 WMI 失败后切换为 LcdIoctl");
+
+        // 已切至 LcdIoctl 后，下次直接走 IOCTL 不再浪费 COM/WMI 调用
+        bool ok4 = policy.ExecuteWrite(
+            [&] { ++wmiCalls; return true; },
+            [&] { ++ioctlCalls; return true; },
+            &used);
+        Expect(ok4 && used == BuiltinBrightnessBackend::LcdIoctl, "切换至 LcdIoctl 后直接走 IOCTL 成功");
+        ExpectEqual(wmiCalls, 2, "切至 LcdIoctl 后不应再调用 WMI");
+        ExpectEqual(ioctlCalls, 3);
+
+        // 连续 2 次 IOCTL 也失败 -> 进入 Unavailable（通知高层降级至 Tier 3/4）
+        Expect(!policy.ExecuteWrite([] { return false; }, [] { return false; }, &used), "第 1 次 IOCTL 失败返回 false");
+        Expect(!policy.IsUnavailable(), "第 1 次 IOCTL 失败尚未不可用");
+        Expect(!policy.ExecuteWrite([] { return false; }, [] { return false; }, &used), "第 2 次 IOCTL 失败返回 false");
+        Expect(policy.IsUnavailable() && used == BuiltinBrightnessBackend::Unavailable, "双通道均连续失败应进入 Unavailable");
+
+        // Reset() 恢复初始 Wmi 状态
+        policy.Reset();
+        Expect(policy.ActiveBackend() == BuiltinBrightnessBackend::Wmi && !policy.IsUnavailable(), "Reset 应恢复 WMI 通道");
+    });
+
+    check("Tier 3 GammaBaselineAnalysis：线性/温和 ICC 保留与 Night Light / 全黑污染基线守卫", [] {
+        // 1. 标准线性单位 LUT
+        auto identity = SystemDisplay::BuildIdentityGammaRamp();
+        auto idAnalysis = SystemDisplay::AnalyzeGammaBaseline(identity);
+        Expect(idAnalysis.isValid && idAnalysis.isNearLinear && !idAnalysis.likelyNightLightOrColorTinted,
+            "标准线性 LUT 应判定有效且近线性");
+
+        // 2. 温和 ICC 校色 LUT（+120 R / -180 B）应完整保留
+        auto icc = identity;
+        for (size_t i = 1; i < 256; ++i)
+        {
+            icc[0][i] = static_cast<uint16_t>(std::min<uint32_t>(65535u, icc[0][i] + 120u));
+            icc[2][i] = static_cast<uint16_t>(icc[2][i] > 180u ? icc[2][i] - 180u : 0u);
+        }
+        SystemDisplay::GammaBaselineAnalysis iccAnalysis{};
+        auto safeIcc = SystemDisplay::SelectSafeGammaBaseline(icc, &iccAnalysis);
+        Expect(iccAnalysis.isValid && iccAnalysis.isNearLinear && !iccAnalysis.likelyNightLightOrColorTinted,
+            "温和 ICC 校色曲线不应误判为 Night Light");
+        Expect(safeIcc == icc, "温和 ICC 基线应原样保留");
+
+        // 3. Windows Night Light 暖色温 LUT（蓝通道高端压低至 38000）
+        auto nightLight = identity;
+        for (size_t i = 0; i < 256; ++i)
+        {
+            nightLight[2][i] = static_cast<uint16_t>((static_cast<uint32_t>(identity[2][i]) * 38000u) / 65535u);
+        }
+        SystemDisplay::GammaBaselineAnalysis nlAnalysis{};
+        auto safeNl = SystemDisplay::SelectSafeGammaBaseline(nightLight, &nlAnalysis);
+        Expect(nlAnalysis.isValid && !nlAnalysis.isNearLinear && nlAnalysis.likelyNightLightOrColorTinted,
+            "Night Light 暖色温曲线必须识别为偏离线性色温滤镜");
+        Expect(safeNl == identity, "Night Light 污染基线应回退至标准线性单位 LUT 避免叠乘色偏");
+
+        // 4. 异常全黑 LUT（如上次崩溃残留的熄屏状态）
+        SystemDisplay::GammaRampData blackRamp{};
+        SystemDisplay::GammaBaselineAnalysis blkAnalysis{};
+        auto safeBlk = SystemDisplay::SelectSafeGammaBaseline(blackRamp, &blkAnalysis);
+        Expect(!blkAnalysis.isValid, "全黑 LUT 必须判定无效");
+        Expect(safeBlk == identity, "全黑基线必须回退标准线性 LUT");
+    });
+
+    check("AlphaDimmingOverlay.h：Tier 4 触发判定、滑块上限 <=0.88 (<=224) 与软熄屏 1.0 (255)", [] {
+        using namespace AlphaDimmingOverlay;
+
+        // 1. 触发条件矩阵
+        AlphaDimmingTriggerContext normalSdr{};
+        Expect(!AlphaDimmingPolicy::ShouldEnableTier4(normalSdr), "普通 SDR 外接屏不启用 Tier 4");
+        Expect(AlphaDimmingPolicy::EvaluateTriggerReason(normalSdr) == AlphaDimmingTriggerReason::None, "SDR 触发原因为 None");
+
+        AlphaDimmingTriggerContext hdrCtx{};
+        hdrCtx.advancedColorEnabled = true;
+        Expect(AlphaDimmingPolicy::ShouldEnableTier4(hdrCtx), "HDR 开启必须触发 Tier 4");
+        Expect(AlphaDimmingPolicy::EvaluateTriggerReason(hdrCtx) == AlphaDimmingTriggerReason::HdrAdvancedColor, "HDR 触发原因为 HdrAdvancedColor");
+
+        AlphaDimmingTriggerContext gammaFailCtx{};
+        gammaFailCtx.gammaRampFailed = true;
+        Expect(AlphaDimmingPolicy::ShouldEnableTier4(gammaFailCtx), "SetDeviceGammaRamp 失败必须触发 Tier 4");
+        Expect(AlphaDimmingPolicy::EvaluateTriggerReason(gammaFailCtx) == AlphaDimmingTriggerReason::GammaRampFailed, "Gamma 失败触发原因为 GammaRampFailed");
+
+        AlphaDimmingTriggerContext dlCtx{};
+        dlCtx.isDisplayLinkOrVirtual = true;
+        Expect(AlphaDimmingPolicy::ShouldEnableTier4(dlCtx), "DisplayLink/虚拟屏必须触发 Tier 4");
+        Expect(AlphaDimmingPolicy::EvaluateTriggerReason(dlCtx) == AlphaDimmingTriggerReason::DisplayLinkOrVirtual, "虚拟屏触发原因为 DisplayLinkOrVirtual");
+
+        Expect(AlphaDimmingPolicy::IsDisplayLinkOrVirtualAdapter(L"DisplayLink USB Device"), "识别 DisplayLink");
+        Expect(AlphaDimmingPolicy::IsDisplayLinkOrVirtualAdapter(L"Parsec Virtual Display Adapter"), "识别 Parsec 虚拟屏");
+        Expect(!AlphaDimmingPolicy::IsDisplayLinkOrVirtualAdapter(L"NVIDIA GeForce RTX 4090"), "物理独立显卡不误判为虚拟屏");
+
+        // 2. 滑块调光上限严格 <= 0.88 且 alphaByte <= 224，100% 透明隐藏
+        ExpectEqual(AlphaDimmingPolicy::ComputeOverlayAlpha(100, false), 0.0, "100% 亮度遮罩透明");
+        ExpectEqual(AlphaDimmingPolicy::ComputeOverlayAlphaByte(100, false), uint8_t(0), "100% 亮度 alphaByte == 0");
+        Expect(!AlphaDimmingPolicy::ShouldShowOverlay(100, false), "100% 亮度无需显示遮罩");
+
+        double prevAlpha = 2.0;
+        for (int p = 0; p <= 100; ++p)
+        {
+            double const a = AlphaDimmingPolicy::ComputeOverlayAlpha(p, /*softBlanked=*/false);
+            uint8_t const b = AlphaDimmingPolicy::ComputeOverlayAlphaByte(p, /*softBlanked=*/false);
+            Expect(a >= 0.0 && a <= 0.88 + 1e-9, "滑块 alpha 必须严格 <= 0.88");
+            Expect(b <= 224u, "滑块 alphaByte 必须严格 <= 224");
+            Expect(a < prevAlpha, "滑块 alpha 随亮度升高必须严格单调递减");
+            prevAlpha = a;
+        }
+        Expect(AlphaDimmingPolicy::ComputeOverlayAlpha(0, false) <= 0.88 + 1e-9, "0% 滑块 alpha <= 0.88");
+        ExpectEqual(AlphaDimmingPolicy::ComputeOverlayAlphaByte(0, false), uint8_t(224), "0% 滑块 alphaByte == 224");
+        ExpectEqual(AlphaDimmingPolicy::ComputeOverlayAlphaByte(-50, false), uint8_t(224), "负百分比同样截断至 <= 224");
+
+        // 3. 长按软熄屏：严格 alpha == 1.0 且 alphaByte == 255
+        ExpectEqual(AlphaDimmingPolicy::ComputeOverlayAlpha(80, /*softBlanked=*/true), 1.0, "软熄屏 alpha == 1.0");
+        ExpectEqual(AlphaDimmingPolicy::ComputeOverlayAlphaByte(80, /*softBlanked=*/true), uint8_t(255), "软熄屏 alphaByte == 255");
+        ExpectEqual(AlphaDimmingPolicy::ComputeOverlayAlpha(100, /*softBlanked=*/true), 1.0, "100% 下软熄屏仍为 1.0");
+        ExpectEqual(AlphaDimmingPolicy::ComputeOverlayAlphaByte(100, /*softBlanked=*/true), uint8_t(255), "100% 下软熄屏仍为 255");
+        Expect(AlphaDimmingPolicy::ShouldShowOverlay(100, true), "软熄屏必须显示遮罩");
+
+        // 4. OverlayManager 非 Win32 每屏状态管理验证
+        OverlayManager mgr;
+        std::wstring const disp1 = L"\\\\.\\DISPLAY1";
+        Expect(mgr.SetBrightness(disp1, 0), "SetBrightness(0) 成功");
+        Expect(mgr.IsActive(disp1) && !mgr.IsBlanked(disp1), "滑块 0% 处于非熄屏调光态");
+        ExpectEqual(mgr.CurrentAlphaByte(disp1), uint8_t(224), "滑块 0% 严格限制 224");
+
+        Expect(mgr.Blank(disp1), "Blank() 成功");
+        Expect(mgr.IsActive(disp1) && mgr.IsBlanked(disp1), "软熄屏置 blanked=true");
+        ExpectEqual(mgr.CurrentAlphaByte(disp1), uint8_t(255), "软熄屏置 alphaByte=255");
+
+        Expect(mgr.SetBrightness(disp1, 100), "SetBrightness(100) 自动隐藏并恢复");
+        Expect(!mgr.IsActive(disp1) && !mgr.IsBlanked(disp1), "100% 恢复后遮罩清理");
+        ExpectEqual(mgr.CurrentAlphaByte(disp1), uint8_t(0));
     });
 
     std::cout << "\n结果: " << (total - failed) << "/" << total << " 通过\n";

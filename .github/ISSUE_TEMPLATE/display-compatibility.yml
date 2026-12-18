@@ -1,0 +1,86 @@
+name: Display Compatibility Report
+description: Report display detection, DDC/CI control tier, HDR/EDR, audio routing, or local seam warp compatibility issues with a sanitized diagnostic report.
+title: "[Compatibility]: "
+labels: ["compatibility", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please use the one-click copy diagnostic report feature inside MiDisplay before submitting.
+        The exported report automatically strips IP addresses, hostnames, usernames, display serial numbers, local file paths, and personal audio device names.
+
+  - type: dropdown
+    id: os_arch
+    attributes:
+      label: Operating System & Architecture
+      description: Select the platform and CPU architecture where the issue occurs.
+      options:
+        - macOS (arm64)
+        - macOS (x86_64)
+        - Windows 11 (x64)
+        - Windows 11 (arm64)
+        - Windows 10 (x64)
+    validations:
+      required: true
+
+  - type: input
+    id: display_model
+    attributes:
+      label: Display EDID Vendor & Model
+      description: Enter the 3-letter EDID vendor code and monitor model name (do not include serial numbers).
+      placeholder: "e.g., ABC Model-27U (3-letter EDID code + model)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: control_tier
+    attributes:
+      label: Detected Control Tier (Tier 0 - Tier 4)
+      description: Select the control tier shown in MiDisplay for this display.
+      options:
+        - Tier 0 - Built-in / Native OS
+        - Tier 1 - Smart Monitor (BLE / ADB)
+        - Tier 2 - DDC/CI Hardware Control
+        - Tier 3 - Software Dimming (Gamma LUT)
+        - Tier 4 - Unmanaged / Fallback
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostic_report
+    attributes:
+      label: Sanitized Diagnostic Report
+      description: Paste the Markdown report copied from MiDisplay. Verify that no IP addresses, hostnames, usernames, serial numbers, file paths, or personal audio device names are present.
+      placeholder: |
+        ### MiDisplay Sanitized Compatibility Report
+        - **App Version**: ...
+        - **OS**: ...
+        - **Default Audio Output Category**: `HDMI/DP` | `Bluetooth` | `BuiltIn`
+        - **Audio Routing Policy**: ...
+        - **Local Seam Warp**: `Enabled` | `Disabled`
+      render: markdown
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: symptoms
+    attributes:
+      label: Observed Issues
+      description: Select all symptoms that apply.
+      options:
+        - label: Display is not detected or misclassified into the wrong Control Tier
+        - label: DDC/CI brightness control fails, lags, or is read-only
+        - label: DDC/CI input source switching (VCP 0x60) does not work or port code is wrong
+        - label: Volume / mute control (VCP 0x62 / 0x8D) or audio routing policy misbehaves
+        - label: HDR / EDR state breaks dimming or color rendering
+        - label: Local Seam Warp pointer alignment or boundary hysteresis behaves unexpectedly
+        - label: Soft KVM boundary crossing conflicts with local display seams
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Steps to Reproduce & Additional Context
+      description: Describe your connection topology (direct cable, dock, adapter), expected behavior, and actual behavior.
+      placeholder: "Connection type (USB-C / DP / HDMI / dock), steps to reproduce, and observed behavior."
+    validations:
+      required: false

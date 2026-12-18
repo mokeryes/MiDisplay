@@ -1,7 +1,38 @@
 import CoreGraphics
 import Foundation
+#if canImport(AppKit)
+import AppKit
+#endif
 
 // MARK: - 软件 Gamma 调光表（纯数值模型 + 硬件抽象，可 100% 确定性单元测试）
+
+/// Tier 3 软件 Gamma 调光应用结果：用于判断是否应自动降级至 Tier 4 点击穿透黑色 Alpha 遮罩。
+enum SoftwareGammaApplyResult: Equatable, Sendable {
+    /// SDR 且 `CGSetDisplayTransferByTable` 写入成功
+    case applied
+    /// 目标为内置屏或无效 displayId（拒绝触碰）
+    case rejectedBuiltin
+    /// 检测到 EDR / HDR 活跃（`maximumExtendedDynamicRangeColorComponentValue > 1.0`），阻止 Gamma 破坏 HDR 色调并触发降级至 Tier 4
+    case blockedByEdrOrHdr(edrHeadroom: Double)
+    /// 捕获原厂基线 Gamma LUT 失败，应触发降级至 Tier 4
+    case captureFailed
+    /// `CGSetDisplayTransferByTable` 写入失败，应触发降级至 Tier 4
+    case writeFailed
+
+    var succeeded: Bool {
+        if case .applied = self { return true }
+        return false
+    }
+
+    var shouldFallbackToAlphaOverlay: Bool {
+        switch self {
+        case .blockedByEdrOrHdr, .captureFailed, .writeFailed:
+            return true
+        case .applied, .rejectedBuiltin:
+            return false
+        }
+    }
+}
 
 struct SoftwareGammaTable: Equatable, Sendable {
     let red: [Float]
@@ -51,10 +82,17 @@ struct SoftwareGammaTable: Equatable, Sendable {
 /// CoreGraphics Gamma 硬件访问抽象（测试时可注入内存桩，零真机副作用）
 protocol SoftwareGammaHardware: AnyObject {
     func isBuiltin(displayId: CGDirectDisplayID) -> Bool
+    func maximumEdrComponentValue(for displayId: CGDirectDisplayID) -> Double
     func captureTable(for displayId: CGDirectDisplayID) -> SoftwareGammaTable?
     @discardableResult
     func applyTable(_ table: SoftwareGammaTable, to displayId: CGDirectDisplayID) -> Bool
     func restoreColorSyncSettings()
+}
+
+extension SoftwareGammaHardware {
+    func maximumEdrComponentValue(for displayId: CGDirectDisplayID) -> Double {
+        1.0
+    }
 }
 
 final class CoreGraphicsSoftwareGammaHardware: SoftwareGammaHardware {
@@ -62,6 +100,25 @@ final class CoreGraphicsSoftwareGammaHardware: SoftwareGammaHardware {
 
     func isBuiltin(displayId: CGDirectDisplayID) -> Bool {
         displayId == 0 || DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsBuiltin(displayId))
+    }
+
+    func maximumEdrComponentValue(for displayId: CGDirectDisplayID) -> Double {
+        #if canImport(AppKit)
+        guard Thread.isMainThread else { return 1.0 }
+        let matched = NSScreen.screens.first { screen in
+            guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
+                return false
+            }
+            return CGDirectDisplayID(num.uint32Value) == displayId
+        }
+        guard let matched else { return 1.0 }
+        let current = Double(matched.maximumExtendedDynamicRangeColorComponentValue)
+        let potential = Double(matched.maximumPotentialExtendedDynamicRangeColorComponentValue)
+        let best = max(current.isFinite ? current : 1.0, potential.isFinite ? potential : 1.0)
+        return max(1.0, best)
+        #else
+        return 1.0
+        #endif
     }
 
     func captureTable(for displayId: CGDirectDisplayID) -> SoftwareGammaTable? {
@@ -148,11 +205,31 @@ final class SoftwareGammaDimmer {
     }
 
     /// 对指定非内置外接屏应用软件 Gamma 亮度（`0...100`，`0` 为纯黑软熄屏，`100` 为原始基线）
+    /// 仅在 SDR（`edrHeadroom <= 1.0`）且 `CGSetDisplayTransferByTable` 写入成功时返回 `true`。
     @discardableResult
     func setBrightness(_ brightness: Int, for displayId: CGDirectDisplayID) -> Bool {
+        setBrightnessWithResult(brightness, for: displayId).succeeded
+    }
+
+    /// 带详细守卫结果的 Tier 3 软件 Gamma 调光：
+    /// - 检测到 EDR/HDR（`> 1.0`）时立即还原已有 Gamma 修改并返回 `.blockedByEdrOrHdr`，供上层降级至 Tier 4；
+    /// - 捕获或 `CGSetDisplayTransferByTable` 写入失败时返回 `.captureFailed` / `.writeFailed`，供上层降级至 Tier 4。
+    func setBrightnessWithResult(
+        _ brightness: Int,
+        for displayId: CGDirectDisplayID,
+        edrHeadroom: Double? = nil
+    ) -> SoftwareGammaApplyResult {
         guard displayId != 0, !hardware.isBuiltin(displayId: displayId) else {
-            return false
+            return .rejectedBuiltin
         }
+
+        let effectiveEdr = edrHeadroom ?? hardware.maximumEdrComponentValue(for: displayId)
+        if effectiveEdr.isFinite && effectiveEdr > AlphaDimmingPolicy.edrActiveThreshold {
+            // 若该屏在进入 HDR 前曾被 Gamma 压暗，立即恢复原厂 LUT 避免色彩异常
+            _ = restore(displayId: displayId)
+            return .blockedByEdrOrHdr(edrHeadroom: effectiveEdr)
+        }
+
         let clamped = min(max(brightness, 0), 100)
 
         lock.lock()
@@ -161,7 +238,7 @@ final class SoftwareGammaDimmer {
 
         if baseline == nil {
             guard let captured = hardware.captureTable(for: displayId), captured.isValid else {
-                return false
+                return .captureFailed
             }
             lock.lock()
             if let existing = baselineTables[displayId] {
@@ -173,15 +250,32 @@ final class SoftwareGammaDimmer {
             lock.unlock()
         }
 
-        guard let baseline else { return false }
+        guard let baseline else { return .captureFailed }
         let scaledTable = baseline.scaled(brightness: clamped)
         let ok = hardware.applyTable(scaledTable, to: displayId)
         if ok {
             lock.lock()
             currentBrightnessByDisplay[displayId] = clamped
             lock.unlock()
+            return .applied
         }
-        return ok
+        return .writeFailed
+    }
+
+    /// 预检指定屏幕当前是否满足 Tier 3 SDR 软件 Gamma 启用条件（非内置、非 HDR/EDR、可捕获有效基线 LUT）
+    func canUseSoftwareGamma(for displayId: CGDirectDisplayID, edrHeadroom: Double? = nil) -> Bool {
+        guard displayId != 0, !hardware.isBuiltin(displayId: displayId) else {
+            return false
+        }
+        let effectiveEdr = edrHeadroom ?? hardware.maximumEdrComponentValue(for: displayId)
+        if effectiveEdr.isFinite && effectiveEdr > AlphaDimmingPolicy.edrActiveThreshold {
+            return false
+        }
+        lock.lock()
+        let hasBaseline = baselineTables[displayId] != nil
+        lock.unlock()
+        if hasBaseline { return true }
+        return hardware.captureTable(for: displayId)?.isValid == true
     }
 
     /// 恢复单台显示器的原始未修改 Gamma 表并释放缓存

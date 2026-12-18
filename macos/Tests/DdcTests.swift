@@ -87,6 +87,7 @@ private final class MockDdcTransport: DdcI2CTransport {
 
 private final class MockGammaHardware: SoftwareGammaHardware {
     var builtinIds: Set<CGDirectDisplayID> = [1]
+    var edrHeadroomByDisplay: [CGDirectDisplayID: Double] = [:]
     var tables: [CGDirectDisplayID: SoftwareGammaTable] = [:]
     var appliedHistory: [(displayId: CGDirectDisplayID, table: SoftwareGammaTable)] = []
     var restoreColorSyncCount = 0
@@ -94,6 +95,10 @@ private final class MockGammaHardware: SoftwareGammaHardware {
 
     func isBuiltin(displayId: CGDirectDisplayID) -> Bool {
         displayId == 0 || builtinIds.contains(displayId)
+    }
+
+    func maximumEdrComponentValue(for displayId: CGDirectDisplayID) -> Double {
+        edrHeadroomByDisplay[displayId] ?? 1.0
     }
 
     func captureTable(for displayId: CGDirectDisplayID) -> SoftwareGammaTable? {
@@ -698,6 +703,391 @@ func runDdcTests() {
 
         let reloaded = DdcSettingsStore(defaults: defaults).settings(for: display)
         try ddcExpectEqual(reloaded, settings)
+    }
+
+    // MARK: 5. Tier 0 DisplayServices, No-75-Blind-Write Probe, VCP 0x12 Contrast, Intel Bus Scan, Tier 3/4 Policy & 16-bit/0xF4 Spec
+
+    check("Tier 0 BuiltinDisplayServicesDriver：符号缺失回退、成功读写与防双重步进判定") {
+        // 1. 符号缺失 / 不可用时优雅回退且零崩溃
+        let missingTransport = ClosureDisplayServicesTransport(isAvailable: false, getter: nil, setter: nil)
+        let missingDriver = BuiltinDisplayServicesDriver(transport: missingTransport)
+        try ddcExpectEqual(missingDriver.isAvailable, false)
+        try ddcExpectEqual(missingDriver.readBrightness(for: 1), nil)
+        try ddcExpectEqual(missingDriver.readBrightnessPercent(for: 1), nil)
+        try ddcExpectEqual(missingDriver.writeBrightness(0.5, for: 1), false)
+        try ddcExpectEqual(missingDriver.writeBrightnessPercent(50, for: 1), false)
+
+        // 2. 动态绑定非零错误码优雅回退
+        let failingTransport = ClosureDisplayServicesTransport(
+            isAvailable: true,
+            getter: { _, _ in -536870212 },
+            setter: { _, _ in -536870212 }
+        )
+        let failingDriver = BuiltinDisplayServicesDriver(transport: failingTransport)
+        try ddcExpectEqual(failingDriver.readBrightness(for: 1), nil)
+        try ddcExpectEqual(failingDriver.writeBrightnessPercent(60, for: 1), false)
+
+        // 3. 正常读写与 0..1 / 0..100 边界钳位
+        var storedBrightness: [CGDirectDisplayID: Float] = [10: 0.64]
+        let okTransport = ClosureDisplayServicesTransport(
+            isAvailable: true,
+            getter: { id, outPtr in
+                guard let v = storedBrightness[id] else { return -1 }
+                outPtr.pointee = v
+                return 0
+            },
+            setter: { id, val in
+                storedBrightness[id] = val
+                return 0
+            }
+        )
+        let okDriver = BuiltinDisplayServicesDriver(transport: okTransport)
+        try ddcExpectEqual(okDriver.isAvailable, true)
+        try ddcExpectEqual(okDriver.readBrightnessPercent(for: 10), 64)
+        try ddcExpectEqual(okDriver.probeBrightnessControl(for: 10), 64)
+        try ddcExpectEqual(okDriver.writeBrightnessPercent(120, for: 10), true)
+        try ddcExpectEqual(okDriver.readBrightnessPercent(for: 10), 100)
+        try ddcExpectEqual(okDriver.writeBrightnessPercent(-5, for: 10), true)
+        try ddcExpectEqual(okDriver.readBrightnessPercent(for: 10), 0)
+        try ddcExpectEqual(okDriver.writeBrightnessPercent(42, for: 10), true)
+        try ddcExpectEqual(okDriver.readBrightnessPercent(for: 10), 42)
+        // 无效 displayId == 0 拒绝
+        try ddcExpectEqual(okDriver.readBrightness(for: 0), nil)
+        try ddcExpectEqual(okDriver.writeBrightnessPercent(50, for: 0), false)
+
+        // 4. 内屏与 Apple Studio Display / XDR 防双重步进判定
+        let builtin = SystemDisplayInfo(id: 1, name: "内置视网膜显示器", isBuiltin: true, isActive: true, isOnline: true, isMain: false, width: 3024, height: 1964, vendorId: 0x0610)
+        let studioDisplay = SystemDisplayInfo(id: 2, name: "Studio Display", isBuiltin: false, isActive: true, isOnline: true, isMain: true, width: 5120, height: 2880, vendorId: 0x0610, modelId: 0xAE2F)
+        let dellDisplay = SystemDisplayInfo(id: 3, name: "DELL U2723QE", isBuiltin: false, isActive: true, isOnline: true, isMain: false, width: 3840, height: 2160, vendorId: 0x10AC, modelId: 0x41F2)
+
+        try ddcExpectEqual(BuiltinDisplayServicesDriver.isBuiltinOrAppleNativeBrightnessDisplay(builtin), true)
+        try ddcExpectEqual(BuiltinDisplayServicesDriver.isBuiltinOrAppleNativeBrightnessDisplay(studioDisplay), true)
+        try ddcExpectEqual(BuiltinDisplayServicesDriver.isBuiltinOrAppleNativeBrightnessDisplay(dellDisplay), false)
+        try ddcExpectEqual(BuiltinDisplayServicesDriver.shouldAvoidDoubleBrightnessStep(for: builtin), true)
+        try ddcExpectEqual(BuiltinDisplayServicesDriver.shouldAvoidDoubleBrightnessStep(for: studioDisplay), true)
+        try ddcExpectEqual(BuiltinDisplayServicesDriver.shouldAvoidDoubleBrightnessStep(for: dellDisplay), false)
+    }
+
+    check("DdcDriverMac.probe 严禁盲写 SetVCP(0x10, 75)：仅 MCCS 含 10 时基于记忆值开放盲写，无 10 时拒绝盲写") {
+        let display = SystemDisplayInfo(
+            id: 50,
+            name: "Portable USB-C Monitor",
+            isBuiltin: false,
+            isActive: true,
+            isOnline: true,
+            isMain: false,
+            width: 2560,
+            height: 1600,
+            vendorId: 0x1E6D,
+            modelId: 0x5B11,
+            serialNumber: 0x00007777,
+            transportFamily: .dp
+        )
+
+        func runProbeWithCapabilities(_ capString: String?, rememberedBrightness: Int? = nil) -> (DdcProbeResult, [[UInt8]]) {
+            let transport = MockDdcTransport()
+            var lastCapOffset: UInt16?
+            transport.writeHandler = { _, _, data in
+                if data.count >= 4 && data[1] == DdcProtocolConstants.opcodeCapabilitiesRequest {
+                    lastCapOffset = (UInt16(data[2]) << 8) | UInt16(data[3])
+                } else {
+                    lastCapOffset = nil
+                }
+                return true
+            }
+            transport.readHandler = { _, _, _ in
+                if let off = lastCapOffset, let capString {
+                    let bytes = Array(capString.utf8)
+                    let start = Int(off)
+                    if start >= bytes.count {
+                        return makeCapabilitiesReplyFrame(offset: off, text: "")
+                    }
+                    let end = min(start + 24, bytes.count)
+                    let slice = String(decoding: bytes[start..<end], as: UTF8.self)
+                    return makeCapabilitiesReplyFrame(offset: off, text: slice)
+                }
+                // 所有 GetVCP 读取全部返回 nil（模拟只写屏或无 DDC 屏）
+                return nil
+            }
+            let queue = DdcSyncQueue(
+                transport: transport,
+                timing: DdcSyncTiming(minOperationInterval: 0.001, readSettleDelay: 0.001, readTimeout: 0.05, writeRetryCount: 1, readRetryCount: 1),
+                label: "test.ddc.noblind75",
+                callbackQueue: DispatchQueue(label: "test.ddc.noblind75.cb"),
+                sleep: { _ in }
+            )
+            let result = DdcDriverMac.probe(
+                display: display,
+                queue: queue,
+                rememberedBrightnessPercent: rememberedBrightness
+            )
+            transport.lock.lock()
+            let writes = transport.writes
+            transport.lock.unlock()
+            return (result, writes)
+        }
+
+        // Case A: GetVCP(0x10) 失败，但 MCCS Capabilities 明确包含 10 -> 开放基于记忆值的盲写，但严禁发送 SetVCP(0x10, 75)
+        let (with10Result, with10Writes) = runProbeWithCapabilities(
+            "(prot(monitor)model(LG-WO)vcp(10 12 60(0F 11 1B)))",
+            rememberedBrightness: 62
+        )
+        let setVcpPacketsA = with10Writes.filter { $0.count >= 2 && $0[1] == DdcProtocolConstants.opcodeSetVcp }
+        try ddcExpectEqual(setVcpPacketsA.count, 0, "probe 绝不允许发送任何 SetVCP（严禁盲写 75%）")
+        try ddcExpectEqual(with10Result.ddcBrightnessAvailable, true)
+        try ddcExpectEqual(with10Result.capabilities.supportsBrightness, true)
+        try ddcExpectEqual(with10Result.capabilities.isBrightnessReadable, false)
+        try ddcExpectEqual(with10Result.capabilities.isBlindWriteBrightness, true)
+        try ddcExpectEqual(with10Result.capabilities.recommendsSoftwareOverlayFallback, true)
+        try ddcExpectEqual(with10Result.initialBrightnessPercent, 62, "应使用记忆亮度值而非硬编码 75")
+        try ddcExpectEqual(with10Result.capabilities.supportsContrast, true)
+        try ddcExpectEqual(with10Result.capabilities.isBlindWriteContrast, true)
+
+        // Case B: GetVCP(0x10) 失败，且 MCCS Capabilities 不含 10 -> 拒绝开放盲写，且严禁发送 SetVCP
+        let (without10Result, without10Writes) = runProbeWithCapabilities(
+            "(prot(monitor)model(NoLum)vcp(04 60(0F 11)))"
+        )
+        let setVcpPacketsB = without10Writes.filter { $0.count >= 2 && $0[1] == DdcProtocolConstants.opcodeSetVcp }
+        try ddcExpectEqual(setVcpPacketsB.count, 0, "无 0x10 能力时也绝不允许发送 SetVCP")
+        try ddcExpectEqual(without10Result.ddcBrightnessAvailable, false)
+        try ddcExpectEqual(without10Result.capabilities.supportsBrightness, false)
+        try ddcExpectEqual(without10Result.capabilities.isBlindWriteBrightness, false)
+        try ddcExpectEqual(without10Result.capabilities.recommendsSoftwareOverlayFallback, true)
+
+        // Case C: GetVCP(0x10) 与 Capabilities 均失败 -> 拒绝开放盲写，且严禁发送 SetVCP
+        let (deadResult, deadWrites) = runProbeWithCapabilities(nil)
+        let setVcpPacketsC = deadWrites.filter { $0.count >= 2 && $0[1] == DdcProtocolConstants.opcodeSetVcp }
+        try ddcExpectEqual(setVcpPacketsC.count, 0)
+        try ddcExpectEqual(deadResult.ddcBrightnessAvailable, false)
+        try ddcExpectEqual(deadResult.capabilities.supportsBrightness, false)
+    }
+
+    check("VCP 0x12 硬件对比度包构造、探测与 DdcSyncQueue 读写 + Intel 多总线选择") {
+        // 1. VCP 0x12 帧构造与校验和
+        try ddcExpectEqual(DdcVcpCode.contrast, 0x12)
+        let getContrast = DdcPacket.buildGetVcp(code: DdcVcpCode.contrast)
+        try ddcExpectEqual(getContrast, [0x82, 0x01, 0x12, 0x6E ^ 0x51 ^ 0x82 ^ 0x01 ^ 0x12])
+        let setContrast = DdcPacket.buildSetVcp(code: DdcVcpCode.contrast, value: 0x0046) // 70
+        try ddcExpectEqual(setContrast, [0x84, 0x03, 0x12, 0x00, 0x46, 0x6E ^ 0x51 ^ 0x84 ^ 0x03 ^ 0x12 ^ 0x00 ^ 0x46])
+
+        // 2. 端到端探测 VCP 0x12 与通过 DdcSyncQueue 写入对比度（支持非 100 上限缩放）
+        let transport = MockDdcTransport()
+        var lastVcp: UInt8 = 0
+        var contrastRaw: UInt16 = 150 // max=200 -> 75%
+        transport.writeHandler = { _, _, data in
+            if data.count >= 3 && data[1] == DdcProtocolConstants.opcodeGetVcp {
+                lastVcp = data[2]
+            } else if data.count >= 5 && data[1] == DdcProtocolConstants.opcodeSetVcp && data[2] == DdcVcpCode.contrast {
+                contrastRaw = (UInt16(data[3]) << 8) | UInt16(data[4])
+            }
+            return true
+        }
+        transport.readHandler = { _, _, _ in
+            switch lastVcp {
+            case DdcVcpCode.luminance:
+                return makeGetVcpReplyFrame(vcpCode: 0x10, maxValue: 100, currentValue: 80)
+            case DdcVcpCode.contrast:
+                return makeGetVcpReplyFrame(vcpCode: 0x12, maxValue: 200, currentValue: contrastRaw)
+            default:
+                return makeGetVcpReplyFrame(vcpCode: lastVcp, resultCode: 0x01)
+            }
+        }
+        let queue = DdcSyncQueue(
+            transport: transport,
+            timing: DdcSyncTiming(minOperationInterval: 0.001, readSettleDelay: 0.001, readTimeout: 0.1, writeRetryCount: 1, readRetryCount: 1),
+            label: "test.ddc.contrast",
+            callbackQueue: DispatchQueue(label: "test.ddc.contrast.cb"),
+            sleep: { _ in }
+        )
+        let display = SystemDisplayInfo(id: 60, name: "DELL", isBuiltin: false, isActive: true, isOnline: true, isMain: false, width: 3840, height: 2160, vendorId: 0x10AC, modelId: 0x41F2)
+        let probe = DdcDriverMac.probe(display: display, queue: queue)
+        try ddcExpectEqual(probe.capabilities.supportsContrast, true)
+        try ddcExpectEqual(probe.capabilities.contrastMax, 200)
+        try ddcExpectEqual(probe.initialContrastPercent, 75)
+
+        let writeDone = DispatchSemaphore(value: 0)
+        var writeOutcome: DdcWriteOutcome?
+        queue.enqueueSetContrast(percent: 50) { outcome in
+            writeOutcome = outcome
+            writeDone.signal()
+        }
+        try ddcExpect(writeDone.wait(timeout: .now() + 1.0) == .success, "对比度写入应完成")
+        try ddcExpectEqual(writeOutcome, .succeeded(normalizedPercent: 50, isBlindWrite: false))
+        try ddcExpectEqual(contrastRaw, 100, "50% 对应 max=200 的原始值 100")
+        if case .reading(let afterRead) = queue.readContrastSync() {
+            try ddcExpectEqual(afterRead.normalizedPercent, 50)
+        } else {
+            throw DdcTestError(description: "读取更新后的对比度应成功")
+        }
+
+        // 3. Intel 多总线遍历选择器（跳过不可用 bus 0，优先命中返回有效 DDC 应答的 bus 2）
+        var probedBuses: [Int] = []
+        let picked = IntelI2CBusSelector.selectBus(busCount: 4) { bus in
+            probedBuses.append(bus)
+            switch bus {
+            case 0: return .unavailable
+            case 1: return .writeAckOnly
+            case 2: return .ddcReplyValid
+            default: return .unavailable
+            }
+        }
+        try ddcExpectEqual(picked, 2)
+        try ddcExpectEqual(probedBuses, [0, 1, 2])
+
+        // 仅 ACK 总线时退回首个 ACK 总线
+        let ackOnlyPicked = IntelI2CBusSelector.selectBus(busCount: 3) { bus in
+            bus == 1 ? .writeAckOnly : .unavailable
+        }
+        try ddcExpectEqual(ackOnlyPicked, 1)
+        try ddcExpectEqual(IntelI2CBusSelector.selectBus(busCount: 2) { _ in .unavailable }, nil)
+    }
+
+    check("Tier 3 SoftwareGamma 守卫与 Tier 4 AlphaDimmingPolicy：EDR/HDR > 1.0、Gamma 失败、滑块上限 <= 0.88 与软熄屏 1.0") {
+        // 1. AlphaDimmingPolicy 触发判定
+        try ddcExpectEqual(AlphaDimmingPolicy.shouldUseAlphaOverlay(), false)
+        try ddcExpectEqual(AlphaDimmingPolicy.shouldUseAlphaOverlay(maximumExtendedDynamicRangeColorComponentValue: 1.0), false)
+        try ddcExpectEqual(AlphaDimmingPolicy.shouldUseAlphaOverlay(maximumExtendedDynamicRangeColorComponentValue: 1.6), true)
+        try ddcExpectEqual(
+            AlphaDimmingPolicy.triggerReasons(maximumExtendedDynamicRangeColorComponentValue: 2.0),
+            [.edrOrHdrActive]
+        )
+        try ddcExpectEqual(AlphaDimmingPolicy.shouldUseAlphaOverlay(gammaWriteFailed: true), true)
+        try ddcExpectEqual(AlphaDimmingPolicy.shouldUseAlphaOverlay(isVirtualOrDisplayLink: true), true)
+        try ddcExpectEqual(AlphaDimmingPolicy.shouldUseAlphaOverlay(userForced: true), true)
+
+        // 2. 滑块调光映射严格 <= 0.88，绝不误拖全黑；长按软熄屏为 1.0
+        try ddcExpectEqual(AlphaDimmingPolicy.maxSliderAlpha, 0.88)
+        try ddcExpectEqual(AlphaDimmingPolicy.softOffAlpha, 1.0)
+        try ddcExpect(abs(AlphaDimmingPolicy.sliderAlpha(forNormalizedBrightness: 1.0) - 0.0) < 0.0001, "100% 亮度 alpha=0")
+        try ddcExpect(abs(AlphaDimmingPolicy.sliderAlpha(forNormalizedBrightness: 0.5) - 0.5) < 0.0001, "50% 亮度 alpha=0.5")
+        try ddcExpect(abs(AlphaDimmingPolicy.sliderAlpha(forNormalizedBrightness: 0.12) - 0.88) < 0.0001, "12% 亮度 alpha=0.88")
+        try ddcExpect(abs(AlphaDimmingPolicy.sliderAlpha(forNormalizedBrightness: 0.05) - 0.88) < 0.0001, "5% 亮度必须钳位在 0.88")
+        try ddcExpect(abs(AlphaDimmingPolicy.sliderAlpha(forNormalizedBrightness: 0.0) - 0.88) < 0.0001, "0% 滑块仍严格 <= 0.88")
+        try ddcExpect(abs(AlphaDimmingPolicy.sliderAlpha(forNormalizedBrightness: -0.5) - 0.88) < 0.0001, "负值仍严格 <= 0.88")
+        try ddcExpectEqual(AlphaDimmingPolicy.alpha(forPercent: 0, isSoftScreenOff: false), 0.88)
+        try ddcExpectEqual(AlphaDimmingPolicy.alpha(forPercent: 0, isSoftScreenOff: true), 1.0)
+
+        // 3. Tier 3 SoftwareGammaDimmer 守卫：HDR/EDR 阻塞并自动还原 LUT；写入失败返回 writeFailed 触发降级
+        let hw = MockGammaHardware()
+        let original = SoftwareGammaTable.identity(count: 5)
+        hw.tables[4] = original
+        let dimmer = SoftwareGammaDimmer(hardware: hw)
+
+        // SDR 写入成功
+        try ddcExpectEqual(dimmer.setBrightnessWithResult(60, for: 4, edrHeadroom: 1.0), .applied)
+        try ddcExpectEqual(dimmer.currentBrightness(for: 4), 60)
+
+        // 切入 EDR/HDR（> 1.0）立即拦截、还原原厂 LUT 并提示降级 Tier 4
+        let hdrRes = dimmer.setBrightnessWithResult(50, for: 4, edrHeadroom: 1.8)
+        try ddcExpectEqual(hdrRes, .blockedByEdrOrHdr(edrHeadroom: 1.8))
+        try ddcExpectEqual(hdrRes.shouldFallbackToAlphaOverlay, true)
+        try ddcExpectEqual(hw.tables[4], original, "拦截 EDR 后必须还原之前压暗的 Gamma 表")
+        try ddcExpectEqual(dimmer.canUseSoftwareGamma(for: 4, edrHeadroom: 1.8), false)
+
+        // CGSetDisplayTransferByTable 写入失败返回 writeFailed 并触发降级 Tier 4
+        hw.failApplyForIds.insert(4)
+        let writeFailRes = dimmer.setBrightnessWithResult(40, for: 4, edrHeadroom: 1.0)
+        try ddcExpectEqual(writeFailRes, .writeFailed)
+        try ddcExpectEqual(writeFailRes.shouldFallbackToAlphaOverlay, true)
+
+        // 4. 5 级 DisplayBackendClassifier.classifyTier 完整路由验证
+        let builtin = SystemDisplayInfo(id: 1, name: "Built-in", isBuiltin: true, isActive: true, isOnline: true, isMain: false, width: 3024, height: 1964, vendorId: 0x0610)
+        let studio = SystemDisplayInfo(id: 2, name: "Studio Display", isBuiltin: false, isActive: true, isOnline: true, isMain: false, width: 5120, height: 2880, vendorId: 0x0610, modelId: 0xAE2F)
+        let smart = SystemDisplayInfo(id: 3, name: "Redmi G Pro 27U", isBuiltin: false, isActive: true, isOnline: true, isMain: false, width: 3840, height: 2160, vendorId: 0x61A9, modelId: 0x27B3)
+        let generic = SystemDisplayInfo(id: 4, name: "DELL U2723QE", isBuiltin: false, isActive: true, isOnline: true, isMain: true, width: 3840, height: 2160, vendorId: 0x10AC, modelId: 0x41F2)
+        let displayLink = SystemDisplayInfo(id: 5, name: "DisplayLink USB Adapter", isBuiltin: false, isActive: true, isOnline: true, isMain: false, width: 1920, height: 1080, vendorId: 0x17E9, modelId: 0x0001)
+
+        try ddcExpectEqual(DisplayBackendClassifier.classifyTier(display: builtin, probeResult: nil), .builtinDisplayServices)
+        try ddcExpectEqual(DisplayBackendClassifier.classifyTier(display: studio, probeResult: nil, displayServicesAvailable: true), .builtinDisplayServices)
+        try ddcExpectEqual(DisplayBackendClassifier.classifyTier(display: smart, probeResult: nil), .smartMonitor)
+        try ddcExpectEqual(DisplayBackendClassifier.classifyTier(display: generic, probeResult: nil, maximumEdrComponentValue: 1.0), .softwareGamma)
+        try ddcExpectEqual(DisplayBackendClassifier.classifyTier(display: generic, probeResult: nil, maximumEdrComponentValue: 1.5), .alphaOverlay)
+        try ddcExpectEqual(DisplayBackendClassifier.classifyTier(display: generic, probeResult: nil, gammaWriteFailed: true), .alphaOverlay)
+        try ddcExpectEqual(DisplayBackendClassifier.classifyTier(display: generic, probeResult: nil, userForceAlphaOverlay: true), .alphaOverlay)
+        try ddcExpectEqual(DisplayBackendClassifier.classifyTier(display: displayLink, probeResult: nil), .alphaOverlay)
+        try ddcExpectEqual(DisplayBackendClassifier.shouldInterceptBrightnessKeys(tier: .builtinDisplayServices, display: studio), false)
+        try ddcExpectEqual(DisplayBackendClassifier.shouldInterceptBrightnessKeys(tier: .alphaOverlay, display: generic), true)
+    }
+
+    check("DdcInputPortSpec 16-bit / 0xF4 编码、旧配置兼容解码、统一端口解析器与端口学习候选") {
+        // 1. 统一端口文本解析器（与 Windows 端 100% 对齐）
+        try ddcExpectEqual(DdcInputPortSpec.parse("27"), DdcInputPortSpec(vcpOpcode: 0x60, value: 27))
+        try ddcExpectEqual(DdcInputPortSpec.parse("0x1B"), DdcInputPortSpec(vcpOpcode: 0x60, value: 27))
+        try ddcExpectEqual(DdcInputPortSpec.parse("0X1b"), DdcInputPortSpec(vcpOpcode: 0x60, value: 27))
+        try ddcExpectEqual(DdcInputPortSpec.parse("0x27"), DdcInputPortSpec(vcpOpcode: 0x60, value: 0x27)) // 39 != 27
+        try ddcExpectEqual(DdcInputPortSpec.parse("0x0F01"), DdcInputPortSpec(vcpOpcode: 0x60, value: 0x0F01))
+        try ddcExpectEqual(DdcInputPortSpec.parse("0xF4:0x90"), DdcInputPortSpec(vcpOpcode: 0xF4, value: 0x0090))
+        try ddcExpectEqual(DdcInputPortSpec.parse("0xF4:0x0090"), DdcInputPortSpec(vcpOpcode: 0xF4, value: 0x0090))
+        try ddcExpectEqual(DdcInputPortSpec.parse(" 244 : 144 "), DdcInputPortSpec(vcpOpcode: 0xF4, value: 0x0090))
+        try ddcExpectEqual(DdcInputPortSpec.parse("0x60:0x1B01"), DdcInputPortSpec(vcpOpcode: 0x60, value: 0x1B01))
+        try ddcExpectEqual(DdcInputPortSpec.parse(""), nil)
+        try ddcExpectEqual(DdcInputPortSpec.parse("0x"), nil)
+        try ddcExpectEqual(DdcInputPortSpec.parse("0xF4:"), nil)
+        try ddcExpectEqual(DdcInputPortSpec.parse(":0x90"), nil)
+        try ddcExpectEqual(DdcInputPortSpec.parse("0x100:0x90"), nil)
+        try ddcExpectEqual(DdcInputPortSpec.parse("0x00:0x90"), nil)
+        try ddcExpectEqual(DdcInputPortSpec.parse("0xF4:0x10:0x20"), nil)
+
+        // 2. 16-bit 高位码与 LG 0xF4 SetVCP 包构造 + DdcSyncQueue 实际写入验证
+        let spec16Bit = DdcInputPortSpec(vcpOpcode: 0x60, value: 0x0F01)
+        let pkt16Bit = DdcPacket.buildSetVcp(spec: spec16Bit)
+        let expected16Chk: UInt8 = 0x6E ^ 0x51 ^ 0x84 ^ 0x03 ^ 0x60 ^ 0x0F ^ 0x01
+        try ddcExpectEqual(pkt16Bit, [0x84, 0x03, 0x60, 0x0F, 0x01, expected16Chk])
+
+        let specLgF4 = DdcInputPortSpec(vcpOpcode: 0xF4, value: 0x0090)
+        let pktLgF4 = DdcPacket.buildSetVcp(spec: specLgF4)
+        let expectedF4Chk: UInt8 = 0x6E ^ 0x51 ^ 0x84 ^ 0x03 ^ 0xF4 ^ 0x00 ^ 0x90
+        try ddcExpectEqual(pktLgF4, [0x84, 0x03, 0xF4, 0x00, 0x90, expectedF4Chk])
+        try ddcExpectEqual(specLgF4.displayCodeString, "0xF4:0x90")
+
+        let transport = MockDdcTransport()
+        let queue = DdcSyncQueue(
+            transport: transport,
+            timing: DdcSyncTiming(minOperationInterval: 0.001, readSettleDelay: 0.001, readTimeout: 0.05, writeRetryCount: 1, readRetryCount: 1),
+            label: "test.ddc.specwrite",
+            callbackQueue: DispatchQueue(label: "test.ddc.specwrite.cb"),
+            sleep: { _ in }
+        )
+        _ = queue.writeInputPortSync(spec16Bit)
+        _ = queue.writeInputPortSync(specLgF4)
+        transport.lock.lock()
+        let sent = transport.writes
+        transport.lock.unlock()
+        try ddcExpectEqual(sent, [pkt16Bit, pktLgF4])
+
+        // 3. 旧配置兼容解码：单字节/整数 JSON -> DdcInputPortSpec；旧 DdcCustomInputPort / DdcDisplaySettings 缺字段无损解码
+        let legacyIntSpec = try JSONDecoder().decode(DdcInputPortSpec.self, from: Data("27".utf8))
+        try ddcExpectEqual(legacyIntSpec, DdcInputPortSpec(vcpOpcode: 0x60, value: 27))
+        let legacyStringSpec = try JSONDecoder().decode(DdcInputPortSpec.self, from: Data(#""0xF4:0x0090""#.utf8))
+        try ddcExpectEqual(legacyStringSpec, DdcInputPortSpec(vcpOpcode: 0xF4, value: 0x0090))
+        let encodedSpec = try JSONEncoder().encode(specLgF4)
+        let decodedSpec = try JSONDecoder().decode(DdcInputPortSpec.self, from: encodedSpec)
+        try ddcExpectEqual(decodedSpec, specLgF4)
+
+        let legacyCustomPortJson = #"{"code":27,"label":"MacBook USB-C"}"#
+        let decodedLegacyPort = try JSONDecoder().decode(DdcCustomInputPort.self, from: Data(legacyCustomPortJson.utf8))
+        try ddcExpectEqual(decodedLegacyPort.vcpOpcode, 0x60)
+        try ddcExpectEqual(decodedLegacyPort.code, 27)
+        try ddcExpectEqual(decodedLegacyPort.label, "MacBook USB-C")
+
+        let legacySettingsJson = """
+        {"displayKey":"UUID-1","edidDisplayKey":"10AC:41F2:00000001","customName":"旧主屏","forceSoftwareGamma":false,"captureVolumeKeys":true,"customInputPorts":[{"code":15,"label":"DP1"}],"hiddenPresetCodes":[]}
+        """
+        let decodedLegacySettings = try JSONDecoder().decode(DdcDisplaySettings.self, from: Data(legacySettingsJson.utf8))
+        try ddcExpectEqual(decodedLegacySettings.customName, "旧主屏")
+        try ddcExpectEqual(decodedLegacySettings.forceAlphaOverlay, false)
+        try ddcExpectEqual(decodedLegacySettings.lastRememberedBrightnessPercent, nil)
+        try ddcExpectEqual(decodedLegacySettings.customInputPorts.first?.vcpOpcode, 0x60)
+
+        // 4. 端口学习候选列表：自动过滤本机锚定口，LG 品牌包含 0xF4 专有候选
+        let lgCandidates = DdcInputPresetCatalog.learningCandidates(
+            vendorId: 0x1E6D, // LG
+            capabilityInputCodes: [0x0F, 0x11, 0x12],
+            anchoredLocalCode: 0x0F
+        )
+        try ddcExpect(!lgCandidates.contains(where: { $0.spec == DdcInputPortSpec(value: 0x0F) }), "必须过滤已锚定本机口 0x0F")
+        try ddcExpect(lgCandidates.contains(where: { $0.spec == DdcInputPortSpec(value: 0x11) }), "应包含 Capabilities 声明的 0x11")
+        try ddcExpect(lgCandidates.contains(where: { $0.spec == DdcInputPortSpec(vcpOpcode: 0xF4, value: 0x0090) }), "LG 品牌应提供 0xF4 专有切源候选")
     }
 
     if failed == 0 {

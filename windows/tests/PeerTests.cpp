@@ -1,4 +1,6 @@
+#include "DiagnosticReportBuilder.h"
 #include "LanScanner.h"
+#include "LocalSeamWarp.h"
 #include "PeerLayout.h"
 #include "PeerProtocol.h"
 #include "PortHostSync.h"
@@ -2481,6 +2483,265 @@ namespace
             EXPECT_TRUE(offlineDec.displayPortHosts.find(23) == offlineDec.displayPortHosts.end());
         }
     }
+
+    void TestLocalSeamWarpEngineAndHysteresisAndSoftKvmSuppression()
+    {
+        using namespace LocalSeamWarp;
+
+        // 1. 异构 PPI 推荐判定：> 5% 推荐 vs 恰好 5% 不推荐 vs 跨机不推荐
+        LocalSeamDisplay left{};
+        left.hostId = "win-local";
+        left.displayKey = "disp-27";
+        left.boundsX = 0.0;
+        left.boundsY = 0.0;
+        left.boundsW = 2560.0;
+        left.boundsH = 1440.0;
+        left.xMm = 0.0;
+        left.yMm = 0.0;
+        left.widthMm = 597.0;
+        left.heightMm = 336.0;
+        left.pixelWidth = 3840;
+        left.pixelHeight = 2160;
+        left.isActive = true;
+
+        LocalSeamDisplay right{};
+        right.hostId = "win-local";
+        right.displayKey = "disp-14";
+        right.boundsX = 2560.0;
+        right.boundsY = 200.0;
+        right.boundsW = 1512.0;
+        right.boundsH = 982.0;
+        right.xMm = 597.0;
+        right.yMm = 70.0;
+        right.widthMm = 302.0;
+        right.heightMm = 196.0;
+        right.pixelWidth = 3024;
+        right.pixelHeight = 1964;
+        right.isActive = true;
+
+        EXPECT_TRUE(ShouldRecommendLocalSeamWarp(std::vector<LocalSeamDisplay>{ left, right }, "win-local"));
+
+        // 恰好 5.0%（100 PPI vs 95 PPI）不推荐
+        PeerProtocol::UnifiedDisplayPlacement eqA{};
+        eqA.hostId = "win-local";
+        eqA.displayKey = "a";
+        eqA.widthMm = 254.0;
+        eqA.heightMm = 254.0;
+        eqA.logicalW = 1000.0;
+        eqA.logicalH = 1000.0;
+        eqA.xMm = 0.0;
+        eqA.yMm = 0.0;
+
+        PeerProtocol::UnifiedDisplayPlacement eqB = eqA;
+        eqB.displayKey = "b";
+        eqB.logicalW = 950.0;
+        eqB.logicalH = 950.0;
+        eqB.xMm = 254.0;
+        EXPECT_TRUE(!ShouldRecommendLocalSeamWarp(std::vector<PeerProtocol::UnifiedDisplayPlacement>{ eqA, eqB }, "win-local"));
+
+        // 5.2%（100 PPI vs 94.8 PPI）推荐
+        eqB.logicalW = 948.0;
+        eqB.logicalH = 948.0;
+        EXPECT_TRUE(ShouldRecommendLocalSeamWarp(std::vector<PeerProtocol::UnifiedDisplayPlacement>{ eqA, eqB }, "win-local"));
+
+        // 跨主机屏（即使 PPI 差 40%）绝不触发本机推荐
+        PeerProtocol::UnifiedDisplayPlacement peerDisp = eqA;
+        peerDisp.hostId = "mac-peer";
+        peerDisp.displayKey = "p1";
+        peerDisp.logicalW = 600.0;
+        peerDisp.logicalH = 600.0;
+        peerDisp.xMm = 254.0;
+        EXPECT_TRUE(!ShouldRecommendLocalSeamWarp(std::vector<PeerProtocol::UnifiedDisplayPlacement>{ eqA, peerDisp }));
+
+        // 2. 物理毫米线性映射精度、Clamp 边界与 NaN/Inf 安全兜底
+        auto mid = MapPhysicalMmToTarget(168.0, 200.0, 982.0, 70.0, 196.0);
+        EXPECT_TRUE(mid.has_value());
+        EXPECT_NEAR(*mid, 691.0, 1e-6);
+
+        auto low = MapPhysicalMmToTarget(10.0, 200.0, 982.0, 70.0, 196.0);
+        EXPECT_TRUE(low.has_value());
+        EXPECT_NEAR(*low, 200.0, 1e-6);
+
+        auto high = MapPhysicalMmToTarget(320.0, 200.0, 982.0, 70.0, 196.0);
+        EXPECT_TRUE(high.has_value());
+        EXPECT_NEAR(*high, 1182.0, 1e-6);
+
+        EXPECT_TRUE(!MapPhysicalMmToTarget(100.0, 0.0, 1000.0, 0.0, 0.0).has_value());
+        EXPECT_TRUE(!MapPhysicalMmToTarget(100.0, 0.0, 1000.0, 0.0, -50.0).has_value());
+        EXPECT_TRUE(!MapPhysicalMmToTarget(std::nan(""), 0.0, 1000.0, 0.0, 200.0).has_value());
+        EXPECT_TRUE(!MapPhysicalMmToTarget(INFINITY, 0.0, 1000.0, 0.0, 200.0).has_value());
+
+        // 3. 引擎只识别 intraHost 接缝，忽略混入的跨机屏
+        LocalSeamDisplay peerLocal{};
+        peerLocal.hostId = "mac-peer";
+        peerLocal.displayKey = "mac-1";
+        peerLocal.boundsX = 4072.0;
+        peerLocal.boundsY = 0.0;
+        peerLocal.boundsW = 1920.0;
+        peerLocal.boundsH = 1080.0;
+        peerLocal.xMm = 899.0;
+        peerLocal.yMm = 0.0;
+        peerLocal.widthMm = 527.0;
+        peerLocal.heightMm = 296.0;
+        peerLocal.isActive = true;
+
+        LocalSeamWarpConfig cfg{};
+        cfg.cooldownMs = 100;
+        cfg.hysteresisDistancePx = 12.0;
+        cfg.entryInsetPx = 1.0;
+
+        LocalSeamWarpEngine engine("win-local", { left, right, peerLocal }, cfg);
+        EXPECT_EQ(engine.IntraHostSeams().size(), size_t(1));
+
+        // 4. Soft KVM ArmedLocal / CrossedToPeer / ControlledByPeer 100% 静音让位并清空追踪基准（防止恢复后误跳）
+        EXPECT_TRUE(IsSuppressedBySoftKvm(SoftKvm::KvmState::ArmedLocal));
+        EXPECT_TRUE(IsSuppressedBySoftKvm(SoftKvm::KvmState::CrossedToPeer));
+        EXPECT_TRUE(IsSuppressedBySoftKvm(SoftKvm::KvmState::ControlledByPeer));
+        EXPECT_TRUE(!IsSuppressedBySoftKvm(SoftKvm::KvmState::Locked));
+        EXPECT_TRUE(!IsSuppressedBySoftKvm(SoftKvm::KvmState::BlockedNoPeerDisplay));
+
+        EXPECT_TRUE(!engine.ProcessCursorMove(Point2D{ 2550.0, 720.0 }, 1000, SoftKvm::KvmState::Locked).has_value());
+        EXPECT_TRUE(!engine.ProcessCursorMove(Point2D{ 2562.0, 720.0 }, 1010, SoftKvm::KvmState::ArmedLocal).has_value());
+        EXPECT_TRUE(!engine.ProcessCursorMove(Point2D{ 2562.0, 720.0 }, 1020, SoftKvm::KvmState::CrossedToPeer).has_value());
+        EXPECT_TRUE(!engine.ProcessCursorMove(Point2D{ 2562.0, 720.0 }, 1030, true).has_value());
+
+        // 5. Soft KVM 恢复 Locked -> 首帧重新锚定不误跳，随后正常跨接缝重映射
+        EXPECT_TRUE(!engine.ProcessCursorMove(Point2D{ 2550.0, 720.0 }, 1035, SoftKvm::KvmState::Locked).has_value());
+        auto firstWarp = engine.ProcessCursorMove(Point2D{ 2562.0, 720.0 }, 1040, SoftKvm::KvmState::Locked);
+        EXPECT_TRUE(firstWarp.has_value());
+        EXPECT_EQ(firstWarp->sourceDisplayKey, std::string("disp-27"));
+        EXPECT_EQ(firstWarp->targetDisplayKey, std::string("disp-14"));
+        EXPECT_NEAR(firstWarp->mappedPhysicalMm, 168.0, 1e-4);
+        EXPECT_NEAR(firstWarp->warpedPoint.y, 691.0, 1e-4);
+
+        // 6. 防回弹冷却窗 + 方向滞回：高频边界来回抖动 20 次零反弹
+        int jitterWarps = 0;
+        for (int step = 0; step < 20; ++step)
+        {
+            int64_t const ts = 1045 + step * 20;
+            double const x = (step % 2 == 0) ? 2558.0 : 2562.0;
+            if (engine.ProcessCursorMove(Point2D{ x, firstWarp->warpedPoint.y }, ts, SoftKvm::KvmState::Locked).has_value())
+            {
+                ++jitterWarps;
+            }
+        }
+        EXPECT_EQ(jitterWarps, 0);
+
+        // 深入目标屏 >= 12px 解除滞回后，在冷却窗外反向跨回 -> 触发对称反向重映射
+        EXPECT_TRUE(!engine.ProcessCursorMove(Point2D{ 2585.0, firstWarp->warpedPoint.y }, 1600, SoftKvm::KvmState::Locked).has_value());
+        EXPECT_TRUE(engine.ActiveLatch().has_value() && engine.ActiveLatch()->hasClearedHysteresis);
+
+        auto reverseWarp = engine.ProcessCursorMove(Point2D{ 2556.0, firstWarp->warpedPoint.y }, 1620, SoftKvm::KvmState::Locked);
+        EXPECT_TRUE(reverseWarp.has_value());
+        EXPECT_EQ(reverseWarp->sourceDisplayKey, std::string("disp-14"));
+        EXPECT_EQ(reverseWarp->targetDisplayKey, std::string("disp-27"));
+        EXPECT_NEAR(reverseWarp->warpedPoint.y, 720.0, 1e-3);
+    }
+
+    void TestSanitizedDiagnosticReportBuilder()
+    {
+        using namespace DiagnosticReport;
+
+        SanitizationContext ctx{};
+        ctx.hostName = "Zhang-PC.local";
+        ctx.userName = "zhangsan";
+        ctx.fullUserName = "Zhang San";
+        ctx.knownSerialNumbers = { "CN0ABC987654", "DEADBEEF01" };
+        ctx.rawAudioDeviceNames = { "Zhang's AirPods Pro" };
+
+        auto audioCat = ClassifyAudioOutput("Bluetooth", "Zhang's AirPods Pro");
+        EXPECT_EQ(audioCat, AudioOutputCategory::Bluetooth);
+        EXPECT_EQ(ClassifyAudioOutput("HDMI", "DELL U2723QE"), AudioOutputCategory::HdmiDp);
+        EXPECT_EQ(ClassifyAudioOutput("Built-in", "Internal Speakers"), AudioOutputCategory::BuiltIn);
+
+        DisplayReportEntry d1{};
+        d1.edidVendorCode = "DEL";
+        d1.modelName = "U2723QE S/N:CN0ABC987654";
+        d1.resolutionWidth = 3840;
+        d1.resolutionHeight = 2160;
+        d1.physicalWidthMm = 597.0;
+        d1.physicalHeightMm = 336.0;
+        d1.controlTier = ControlTier::Tier2;
+        d1.supportedVcpCodes = { 0x10, 0x12, 0x60, 0x62, 0x8D };
+        d1.hdrState = HdrState::HdrActive;
+        d1.capabilitiesNote = "ip=192.168.1.42:5555 alt=10.0.0.5 v6=fe80::1a2b:3c4d:5e6f:7890%en0 host=Zhang-PC.local user=zhangsan edid=61A9:27B3:DEADBEEF win=C:\\Users\\zhangsan\\AppData\\Local\\midisplay.log unix=/Users/zhangsan/midisplay.log bt=Zhang's AirPods Pro";
+
+        DisplayReportEntry d2{};
+        d2.edidVendorCode = "XMI27B3";
+        d2.modelName = "Redmi G Pro 27U";
+        d2.resolutionWidth = 3840;
+        d2.resolutionHeight = 2160;
+        d2.physicalWidthMm = 597.0;
+        d2.physicalHeightMm = 336.0;
+        d2.controlTier = ControlTier::Tier1;
+        d2.supportedVcpCodes = { 0x10, 0x60, 0x62 };
+        d2.hdrState = HdrState::Sdr;
+
+        ReportInput in{};
+        in.appVersion = "1.4.0";
+        in.osPlatform = "Windows";
+        in.osVersion = "Windows 11 24H2 (10.0.26100.1742)";
+        in.displays = { d1, d2 };
+        in.defaultAudioOutputCategory = audioCat;
+        in.audioRoutingPolicy = "FollowActiveDisplay (from Zhang's AirPods Pro)";
+        in.localSeamWarpEnabled = true;
+        in.localSeamWarpRecommended = true;
+
+        auto report = BuildSanitizedReport(in, ctx);
+        std::string const& md = report.markdown;
+        std::string const lowerMd = Detail::ToLowerAscii(md);
+
+        // 1. 完整性校验
+        EXPECT_TRUE(md.find("1.4.0") != std::string::npos);
+        EXPECT_TRUE(md.find("Windows 11 24H2 (10.0.26100.1742)") != std::string::npos);
+        EXPECT_TRUE(md.find("`DEL`") != std::string::npos);
+        EXPECT_TRUE(md.find("`XMI`") != std::string::npos);
+        EXPECT_TRUE(md.find("3840x2160") != std::string::npos);
+        EXPECT_TRUE(md.find("597x336 mm") != std::string::npos);
+        EXPECT_TRUE(md.find("Tier 1") != std::string::npos);
+        EXPECT_TRUE(md.find("Tier 2") != std::string::npos);
+        EXPECT_TRUE(md.find("0x10, 0x12, 0x60, 0x62, 0x8D") != std::string::npos);
+        EXPECT_TRUE(md.find("HDR Active") != std::string::npos);
+        EXPECT_TRUE(md.find("`Bluetooth`") != std::string::npos);
+        EXPECT_TRUE(md.find("FollowActiveDisplay") != std::string::npos);
+        EXPECT_TRUE(md.find("`Enabled`") != std::string::npos);
+
+        // 2. 隐私红线零泄露校验
+        char const* forbidden[] = {
+            "192.168.1.42",
+            "10.0.0.5",
+            "fe80::1a2b",
+            "zhang-pc",
+            "zhangsan",
+            "zhang san",
+            "cn0abc987654",
+            "deadbeef",
+            "c:\\users\\",
+            "/users/",
+            "midisplay.log",
+            "airpods"
+        };
+        for (char const* secret : forbidden)
+        {
+            EXPECT_TRUE(lowerMd.find(secret) == std::string::npos);
+        }
+
+        // 3. 合法非敏感字符串不被误伤
+        std::string const safeSample = "Windows 11 24H2 (10.0.26100.1742) HDMI/DP DDC/CI HDR/EDR";
+        EXPECT_EQ(SanitizeDiagnosticText(safeSample, ctx), safeSample);
+
+        // 4. 方括号 IPv6、IPv4-mapped IPv6、尾句点 IPv4、Serial Number: XXX、UNC 路径与中文个人耳机名脱敏
+        std::string const extra = SanitizeDiagnosticText(
+            "link=[fe80::1]:19527 mapped=::ffff:192.168.1.5 dot=10.0.0.1. Serial Number: C02XK1ABCD12 unc=\\\\filesrv\\share\\secret.txt bt=\xE5\xBC\xA0\xE4\xB8\x89\xE7\x9A\x84 AirPods Max",
+            ctx);
+        EXPECT_TRUE(extra.find("168.1.5") == std::string::npos);
+        EXPECT_TRUE(extra.find("10.0.0.1") == std::string::npos);
+        EXPECT_TRUE(extra.find("C02XK1ABCD12") == std::string::npos);
+        EXPECT_TRUE(extra.find("fe80::1") == std::string::npos);
+        EXPECT_TRUE(extra.find("filesrv") == std::string::npos);
+        EXPECT_TRUE(extra.find("secret.txt") == std::string::npos);
+        EXPECT_TRUE(extra.find("AirPods") == std::string::npos);
+    }
 } // namespace
 
 int main()
@@ -2512,6 +2773,8 @@ int main()
     RunTest("Unpair Preserves Local Calibration, Homogeneous Seams, HiDPI SafeMmExtent & 16-Display Capacity", TestUnpairPreservesLocalCalibrationHomogeneousSeamsAndHidpiFallback);
     RunTest("PeerSmartPortClaim Wire Contract, Sorting/Dedup, Legacy Compat & Synthetic PortHostId", TestPeerSmartPortClaimsContract);
     RunTest("PortHostAttributionEngine + PeerSmartPortClaim Synthetic Lease & Orphan DP Unplug Exemption", TestPortHostAttributionWithPeerSmartPortClaimsAndOrphanExempt);
+    RunTest("LocalSeamWarpEngine: Heterogeneous PPI >5%, Physical mm Mapping, Hysteresis & Soft KVM Suppression", TestLocalSeamWarpEngineAndHysteresisAndSoftKvmSuppression);
+    RunTest("Sanitized DiagnosticReportBuilder: Completeness & Zero Privacy Leak Redaction", TestSanitizedDiagnosticReportBuilder);
 
     std::cout << "\n结果: " << g_passed << "/" << (g_passed + g_failed) << " 通过\n";
     return g_failed == 0 ? 0 : 1;

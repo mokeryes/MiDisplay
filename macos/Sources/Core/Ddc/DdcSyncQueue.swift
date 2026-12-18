@@ -239,6 +239,27 @@ final class DdcSyncQueue: @unchecked Sendable {
         enqueueSetVcp(code: code, rawValue: raw, normalizedPercent: clamped, completion: completion)
     }
 
+    /// 异步入队信号源切换（完整支持标准 0x60、16-bit 高位码及 LG 0xF4 专有 VCP）
+    func enqueueSetInputPort(
+        _ spec: DdcInputPortSpec,
+        completion: ((DdcWriteOutcome) -> Void)? = nil
+    ) {
+        enqueueSetVcp(code: spec.vcpOpcode, rawValue: spec.value, normalizedPercent: nil, completion: completion)
+    }
+
+    /// 异步入队硬件对比度设置（VCP 0x12，自动按显示器上报的 maxValue 换算）
+    func enqueueSetContrast(
+        percent: Int,
+        completion: ((DdcWriteOutcome) -> Void)? = nil
+    ) {
+        enqueueSetNormalized(code: DdcVcpCode.contrast, percent: percent, completion: completion)
+    }
+
+    /// 异步入队硬件对比度读取（VCP 0x12）
+    func enqueueGetContrast(completion: @escaping (DdcReadOutcome) -> Void) {
+        enqueueGetVcp(code: DdcVcpCode.contrast, completion: completion)
+    }
+
     /// 异步入队 GetVCP（带 ≥50ms 限频、120ms 读超时与盲写缓存回退）
     func enqueueGetVcp(
         code: UInt8,
@@ -266,12 +287,22 @@ final class DdcSyncQueue: @unchecked Sendable {
         }
     }
 
-    /// 同步在串行 workerQueue 上执行 SetVCP（供盲写探测使用）
+    /// 同步在串行 workerQueue 上执行 SetVCP（供探测/测试调用）
     func writeVcpSync(code: UInt8, rawValue: UInt16, normalizedPercent: Int? = nil) -> DdcWriteOutcome {
         workerQueue.sync {
             guard !self.withLock({ self.isCancelled }) else { return .failed }
             return self.performSetVcp(code: code, rawValue: rawValue, normalizedPercent: normalizedPercent)
         }
+    }
+
+    /// 同步写入 `DdcInputPortSpec`（完整支持 16-bit 高位码与 LG 0xF4 专有切源）
+    func writeInputPortSync(_ spec: DdcInputPortSpec) -> DdcWriteOutcome {
+        writeVcpSync(code: spec.vcpOpcode, rawValue: spec.value, normalizedPercent: nil)
+    }
+
+    /// 同步读取硬件对比度（VCP 0x12）
+    func readContrastSync() -> DdcReadOutcome {
+        readVcpSync(code: DdcVcpCode.contrast)
     }
 
     /// 同步在串行 workerQueue 上拉取并重组完整 MCCS Capabilities 字符串（0xF3 -> 0xE3 多分片）
