@@ -397,6 +397,7 @@ namespace AudioMixer
             m_consecutiveLosses = 0;
             m_dtxSleeping = false;
             m_wakeFadeInRemaining = 0;
+            m_plcFrames = 0;
             for (auto& slot : m_slots)
             {
                 slot.occupied = false;
@@ -416,6 +417,7 @@ namespace AudioMixer
         double TargetLevelMs() const noexcept { return m_targetLevelMs; }
         double JitterMs() const noexcept { return m_jitterMs; }
         bool IsDtxSleeping() const noexcept { return m_dtxSleeping; }
+        uint64_t PlcFrames() const noexcept { return m_plcFrames; }
 
         int PacketLossPermille() const noexcept
         {
@@ -554,6 +556,7 @@ namespace AudioMixer
                     {
                         GeneratePlcFrame(m_plcScratch.data(), m_frameSamples, m_consecutiveLosses);
                         totalWritten += ring.WriteFrames(m_plcScratch.data(), m_frameSamples);
+                        ++m_plcFrames;
                     }
                     continue;
                 }
@@ -640,6 +643,7 @@ namespace AudioMixer
         uint32_t m_expectedSeq{ 0 };
         uint64_t m_receivedCount{ 0 };
         uint64_t m_lostCount{ 0 };
+        uint64_t m_plcFrames{ 0 };
         uint32_t m_consecutiveLosses{ 0 };
         bool m_dtxSleeping{ false };
         size_t m_wakeFadeInRemaining{ 0 };
@@ -985,6 +989,148 @@ namespace AudioMixer
         mutable std::mutex m_mutex;
         std::map<std::string, HwVolumeRequest> m_lastHardwareStateByUid;
         std::map<std::string, HwVolumeRequest> m_pendingHwWritesByUid;
+    };
+
+    // 统一 [Audio] 日志前缀标准化（若未以 "[Audio]" 开头则自动补上 "[Audio] "）
+    inline std::string NormalizeAudioLogMessage(std::string_view msg)
+    {
+        if (msg.size() >= 7u && msg.compare(0, 7u, "[Audio]") == 0)
+        {
+            return std::string(msg);
+        }
+        std::string out;
+        out.reserve(8u + msg.size());
+        out.append("[Audio] ");
+        out.append(msg);
+        return out;
+    }
+
+    // 轻量字符串变更去重辅助（用于路由拓扑变更与 0x45 订阅变更等 change-only 日志）
+    class AudioChangeDedupHelper
+    {
+    public:
+        bool ShouldEmit(std::string const& value)
+        {
+            if (m_hasLast && m_lastValue == value)
+            {
+                return false;
+            }
+            m_hasLast = true;
+            m_lastValue = value;
+            return true;
+        }
+
+        void Reset() noexcept
+        {
+            m_hasLast = false;
+            m_lastValue.clear();
+        }
+
+        bool HasLast() const noexcept { return m_hasLast; }
+        std::string const& LastValue() const noexcept { return m_lastValue; }
+
+    private:
+        bool m_hasLast{ false };
+        std::string m_lastValue;
+    };
+
+    // 活跃期 30s 运行态遥测快照与格式化器（空闲零噪音，纯 C++20 可单测）
+    struct AudioTelemetrySnapshot
+    {
+        bool isDirectBypass{ true };
+        int silenceLevel{ 0 };
+        uint16_t udpPort{ 0 };
+        uint32_t activeRenderSlots{ 0 };
+        uint64_t txPackets{ 0 };
+        uint64_t rxPackets{ 0 };
+        uint64_t txDtxHeartbeats{ 0 };
+        uint64_t rxAuthDrops{ 0 };
+        uint64_t rxUnknownPeerDrops{ 0 };
+        uint64_t plcFrames{ 0 };
+        double jitterMs{ 0.0 };
+        uint64_t loopbackCallbacks{ 0 };
+        uint64_t loopbackNonZeroCallbacks{ 0 };
+        uint64_t renderUnderruns{ 0 };
+        bool aecActive{ false };
+    };
+
+    class AudioTelemetryHeartbeatFormatter
+    {
+    public:
+        std::optional<std::string> FormatIfActive(AudioTelemetrySnapshot const& current)
+        {
+            auto const calcDelta = [](uint64_t cur, uint64_t prev) noexcept -> uint64_t {
+                return (cur >= prev) ? (cur - prev) : cur;
+            };
+
+            uint64_t const deltaTx = calcDelta(current.txPackets, m_last.txPackets);
+            uint64_t const deltaRx = calcDelta(current.rxPackets, m_last.rxPackets);
+            uint64_t const deltaDtx = calcDelta(current.txDtxHeartbeats, m_last.txDtxHeartbeats);
+            uint64_t const deltaAuthDrop = calcDelta(current.rxAuthDrops, m_last.rxAuthDrops);
+            uint64_t const deltaUnknownDrop = calcDelta(current.rxUnknownPeerDrops, m_last.rxUnknownPeerDrops);
+
+            m_last = current;
+
+            if (current.isDirectBypass
+                && current.activeRenderSlots == 0u
+                && deltaTx == 0u
+                && deltaRx == 0u
+                && deltaDtx == 0u
+                && deltaAuthDrop == 0u
+                && deltaUnknownDrop == 0u)
+            {
+                return std::nullopt;
+            }
+
+            char jitterBuf[32]{};
+            std::snprintf(jitterBuf, sizeof(jitterBuf), "%.2f", current.jitterMs);
+
+            std::string out;
+            out.reserve(256u);
+            out.append("[Audio] telemetry 30s: mode=");
+            out.append(current.isDirectBypass ? "bypass" : "managed");
+            out.append(" silenceLv=");
+            out.append(std::to_string(current.silenceLevel));
+            out.append(" port=");
+            out.append(std::to_string(current.udpPort));
+            out.append(" sinks=");
+            out.append(std::to_string(current.activeRenderSlots));
+            out.append(" txPkt=");
+            out.append(std::to_string(current.txPackets));
+            out.append("(+");
+            out.append(std::to_string(deltaTx));
+            out.append(") rxPkt=");
+            out.append(std::to_string(current.rxPackets));
+            out.append("(+");
+            out.append(std::to_string(deltaRx));
+            out.append(") dtx=");
+            out.append(std::to_string(current.txDtxHeartbeats));
+            out.append(" authDrop=");
+            out.append(std::to_string(current.rxAuthDrops));
+            out.append(" unknownDrop=");
+            out.append(std::to_string(current.rxUnknownPeerDrops));
+            out.append(" plc=");
+            out.append(std::to_string(current.plcFrames));
+            out.append(" jitterMs=");
+            out.append(jitterBuf);
+            out.append(" loopbackNonZero=");
+            out.append(std::to_string(current.loopbackNonZeroCallbacks));
+            out.push_back('/');
+            out.append(std::to_string(current.loopbackCallbacks));
+            out.append(" renderUnderrun=");
+            out.append(std::to_string(current.renderUnderruns));
+            out.append(" aec=");
+            out.append(current.aecActive ? "1" : "0");
+            return out;
+        }
+
+        void Reset() noexcept
+        {
+            m_last = AudioTelemetrySnapshot{};
+        }
+
+    private:
+        AudioTelemetrySnapshot m_last{};
     };
 
     // =========================================================================
