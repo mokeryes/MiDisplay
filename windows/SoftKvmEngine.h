@@ -36,6 +36,24 @@ namespace SoftKvm
     // 若 "MiDisplayElevated" 计划任务已安装且当前进程尚未提权，异步调度提权实例在当前进程优雅让位后接管运行。
     bool RelaunchSelfElevatedIfTaskInstalled() noexcept;
 
+    struct InputServiceStatus
+    {
+        bool installed = false;
+        bool running = false;
+        bool connected = false;
+        bool uiAccessActive = false;
+        uint8_t updateState = 0; // static_cast<uint8_t>(MiDisplay::InputService::ServiceUpdateState)
+        uint8_t desktopKind = 0; // static_cast<uint8_t>(MiDisplay::InputService::DesktopKind)
+        bool desktopAttached = false;
+        bool uipiBlockedHint = false;
+    };
+
+    bool IsInputServiceInstalled();
+    bool IsInputServiceRunning();
+    InputServiceStatus QueryInputServiceStatus();
+    bool InstallOrUpdateInputService(std::wstring* outError = nullptr);
+    bool UninstallInputService(std::wstring* outError = nullptr);
+
     struct EngineCallbacks
     {
         std::function<bool(PeerProtocol::PeerMessageType, uint8_t const*, size_t)> sendControlBinary;
@@ -69,6 +87,9 @@ namespace SoftKvm
             ClipboardSync::DragSessionSyncPayload const& /*drag*/,
             int /*dropX*/,
             int /*dropY*/)> onCommitReverseInboundDrag;
+
+        // 系统输入服务状态变更回调（无锁上下文）：AppState/SettingsWindow 据此刷新「运行中 · SYSTEM / 需更新 / 未启用」与 UIPI 提示
+        std::function<void(const InputServiceStatus&)> onInputServiceStatusChanged;
     };
 
     class Engine
@@ -154,6 +175,9 @@ namespace SoftKvm
             int itemCount);
 
         KvmState CurrentState() const noexcept;
+
+        InputServiceStatus GetInputServiceStatus() const;
+        void RefreshInputServiceConnection();
 
     private:
         struct Impl;
