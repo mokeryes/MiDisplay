@@ -1,6 +1,3 @@
-#include "PeerLink.h"
-#include "LanScanner.h"
-
 #ifdef _WIN32
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -10,6 +7,7 @@
 #define NOMINMAX
 #endif
 
+// 严格遵守 Winsock2 头文件顺序：winsock2.h 必须在 windows.h 及任何项目头文件之前
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
@@ -18,6 +16,13 @@
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "iphlpapi.lib")
+
+#endif // _WIN32
+
+#include "PeerLink.h"
+#include "LanScanner.h"
+
+#ifdef _WIN32
 
 #include <algorithm>
 #include <array>
@@ -309,6 +314,7 @@ namespace PeerLink
             std::string localIp;
             TransportKind transport{ TransportKind::Unknown };
             bool isLinkLocal{ false };
+            uint32_t scopeId{ 0 };
         };
 
         // 读取 socket 真实本机出站端点并判定介质：
@@ -340,6 +346,7 @@ namespace PeerLink
             else
             {
                 uint32_t scope = ep.scopeId != 0 ? ep.scopeId : fallbackScopeId;
+                out.scopeId = scope;
                 out.isLinkLocal = LanScanner::IsIPv6LinkLocal(ep.ip);
                 out.transport = ToTransportKind(LanScanner::ClassifyInterfaceByIfIndex(scope));
             }
@@ -733,6 +740,7 @@ namespace PeerLink
             {
                 snap.state = ConnectionState::Connected;
                 snap.activePeerIp = controlChannel->peerIp;
+                snap.activePeerScopeId = controlChannel->peerScopeId;
                 snap.activeIsLinkLocal = controlChannel->isLinkLocal;
                 snap.isLinkLocal = controlChannel->isLinkLocal;
                 snap.activeIsWired = controlChannel->isWired;
@@ -930,6 +938,10 @@ namespace PeerLink
 
             // 读取 socket 真实本机出站端点（AF_INET / AF_INET6），并探测其所在网卡介质（有线 / 无线）
             LocalEndpointProbe probe = ProbeChannelLocalEndpoint(sock, peerScopeId);
+            if (ch->peerScopeId == 0 && LanScanner::IsIPv6LinkLocal(peerIp) && probe.scopeId != 0)
+            {
+                ch->peerScopeId = probe.scopeId;
+            }
             ch->localIp = probe.localIp;
             ch->localTransport = probe.transport;
             bool const localIsLinkLocal = probe.isLinkLocal;

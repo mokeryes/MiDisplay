@@ -569,6 +569,7 @@ private:
     void ReconcilePeerDdcMatches();
 
     // —— Phase 5 跨设备音频混合器内部协调 ——
+    static std::string FormatPeerUdpTarget(PeerLink::StateSnapshot const& snap);
     AudioMixer::EntityVersionStamp NextAudioStamp();
     std::string LocalAudioHostId() const;
     std::string LocalAudioHostShortName() const;
@@ -576,7 +577,7 @@ private:
     void EnsureAudioMixerDefaults();
     void SyncAudioMixerRoutingAndHardware();
     void SendAudioSessionHandshakeToPeer();
-    void SendAudioCatalogSyncToPeer();
+    void SendAudioCatalogSyncToPeer(bool force = false);
     void SendAudioStateSyncToPeer();
     void SendAudioTileMutationToPeer(AudioMixer::AudioTileMutationPacket const& mut);
     void SendAudioStreamSubscriptionToPeer();
@@ -767,6 +768,7 @@ private:
     bool m_hasSentAudioSubscription{ false };
     bool m_lastSentWantSystemAudio{ false };
     bool m_lastSentWantActiveMic{ false };
+    std::string m_lastSentAudioCatalogSig;
     std::map<std::string, AudioMixer::CoalescedRoutingCoordinator::HwVolumeRequest> m_lastRequestedHwVolumeByUid;
     AudioMixer::AudioEventDedupWindow m_audioStepDedupWindow;
     mutable std::unordered_map<std::string, uint64_t> m_audioOutputSortRank;

@@ -1167,6 +1167,13 @@ namespace AudioMixer
         bool muted{ false };
     };
 
+    struct PeerSessionTargetInfo
+    {
+        std::string peerIp;
+        uint16_t peerUdpPort{ 0 };
+        uint16_t subscribedUdpPort{ 0 };
+    };
+
     class AudioMixerEngine
     {
     public:
@@ -1204,7 +1211,13 @@ namespace AudioMixer
             uint16_t peerUdpPort,
             std::array<uint8_t, kSessionKeyBytes> const& sessionKey16);
 
+        void UpdatePeerEndpoint(
+            std::string const& peerHostId,
+            std::string const& peerIp);
+
         void RemovePeerSession(std::string const& peerHostId);
+
+        std::optional<PeerSessionTargetInfo> GetPeerSessionTarget(std::string const& peerHostId) const;
 
         // 支持传入原始 platformUid 或完整 globalId ("<hostId>::<platformUid>")
         bool SetEndpointHardwareVolume(

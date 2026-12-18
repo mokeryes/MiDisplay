@@ -3,6 +3,7 @@
 // MiDisplay 跨设备三栏音频混合器 — 纯 C++20 跨平台领域模型、0x40..0x46 JSON 编解码与 MDA1 UDP 媒体帧。
 // 零 Win32 强依赖，可在 macOS clang++ -std=c++20 -Wall -Wextra -Werror 与 Windows MSVC /std:c++20 /W4 下零警告编译。
 
+#include "LanScanner.h"
 #include "PeerProtocol.h"
 
 #include <algorithm>
@@ -407,12 +408,117 @@ namespace AudioMixer
         size_t m_cursor{ 0u };
     };
 
+    // =========================================================================
+    // 3.5 RC-1 IPv6 Link-Local scope 格式化/校验与 RC-2 Windows 默认输出策略（纯 C++20 可单测）
+    // =========================================================================
+
+    inline std::string FormatScopedUdpTarget(std::string_view ip, uint32_t scopeId)
+    {
+        auto const split = LanScanner::SplitScopedIP(ip);
+        if (split.address.empty())
+        {
+            return {};
+        }
+        if (LanScanner::IsIPv6LinkLocal(split.address))
+        {
+            if (!split.scope.empty())
+            {
+                return split.address + "%" + split.scope;
+            }
+            if (scopeId != 0u)
+            {
+                return split.address + "%" + std::to_string(scopeId);
+            }
+            return split.address;
+        }
+        return split.address;
+    }
+
+    inline bool ValidateUdpTargetAddress(std::string_view ip) noexcept
+    {
+        if (ip.empty())
+        {
+            return false;
+        }
+        if (LanScanner::ParseIPv4(ip).has_value())
+        {
+            return true;
+        }
+        if (!LanScanner::IsValidIPv6Address(ip))
+        {
+            return false;
+        }
+        if (LanScanner::IsIPv6LinkLocal(ip))
+        {
+            size_t const pct = ip.find('%');
+            if (pct == std::string_view::npos)
+            {
+                return false;
+            }
+            std::string_view const scope = ip.substr(pct + 1u);
+            if (scope.empty())
+            {
+                return false;
+            }
+            bool allDigits = true;
+            uint64_t numericVal = 0u;
+            for (char ch : scope)
+            {
+                if (ch < '0' || ch > '9')
+                {
+                    allDigits = false;
+                    break;
+                }
+                numericVal = numericVal * 10u + static_cast<uint64_t>(ch - '0');
+            }
+            if (allDigits && numericVal == 0u)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    struct WindowsDefaultOutputRoutingDecision
+    {
+        bool defaultSlotUsesLocalLoopback{ false };
+        bool needDefaultRenderSlot{ false };
+        bool needLocalAecRefFromDefault{ false };
+        bool needLoopback{ false };
+        bool shouldSilenceDefault{ false };
+        bool armLoopbackProbe{ false };
+
+        bool operator==(WindowsDefaultOutputRoutingDecision const&) const = default;
+    };
+
+    inline WindowsDefaultOutputRoutingDecision ComputeWindowsDefaultOutputPolicy(
+        bool bypass,
+        bool defaultOutputActive,
+        bool hasOtherActiveLocalOutputs,
+        bool remoteSubscribesLocalSys,
+        bool hasActiveRemoteHosts,
+        bool localHostMuted,
+        bool wantAec,
+        bool defaultIsLoudspeaker) noexcept
+    {
+        WindowsDefaultOutputRoutingDecision d{};
+        d.defaultSlotUsesLocalLoopback = false;
+        d.needDefaultRenderSlot = !bypass && defaultOutputActive && hasActiveRemoteHosts;
+        d.needLocalAecRefFromDefault = wantAec && defaultOutputActive && defaultIsLoudspeaker && !hasActiveRemoteHosts;
+        d.needLoopback = !bypass && !localHostMuted
+            && (remoteSubscribesLocalSys || hasOtherActiveLocalOutputs || d.needLocalAecRefFromDefault);
+        d.shouldSilenceDefault = !defaultOutputActive || (localHostMuted && !hasActiveRemoteHosts);
+        d.armLoopbackProbe = d.shouldSilenceDefault && d.needLoopback;
+        return d;
+    }
+
     struct OnlineDisplaySpeakerTarget
     {
         std::string displayId;
         std::string friendlyName;
         bool supportsBleOrAdb{ false };
         bool supportsDdc{ false };
+        bool hasPhysicalDisplay{ true };
     };
 
     namespace CatalogMatchDetail
@@ -462,18 +568,29 @@ namespace AudioMixer
             return 0u;
         }
 
+        size_t physicalCount = 0u;
+        size_t singlePhysicalIdx = 0u;
         std::vector<std::string> lowerDisplayNames;
         lowerDisplayNames.reserve(onlineDisplays.size());
-        for (auto const& d : onlineDisplays)
+        for (size_t i = 0u; i < onlineDisplays.size(); ++i)
         {
-            lowerDisplayNames.push_back(CatalogMatchDetail::ToAsciiLower(d.friendlyName));
+            lowerDisplayNames.push_back(CatalogMatchDetail::ToAsciiLower(onlineDisplays[i].friendlyName));
+            if (onlineDisplays[i].hasPhysicalDisplay)
+            {
+                ++physicalCount;
+                singlePhysicalIdx = i;
+            }
+        }
+        if (physicalCount == 0u)
+        {
+            return 0u;
         }
 
         std::vector<bool> displayBound(onlineDisplays.size(), false);
         size_t boundCount = 0u;
 
         auto findMatchIndex = [&](std::string const& epLower) -> std::optional<size_t> {
-            // 1. 名称精确/包含匹配（优先 BLE/ADB 智能屏，优先尚未配对的显示器）
+            // 1. 名称精确/包含匹配（严格限定物理在位目标，优先 BLE/ADB 智能屏，优先尚未配对的显示器）
             for (int pass = 0; pass < 2; ++pass)
             {
                 bool const requireBle = (pass == 0);
@@ -482,6 +599,7 @@ namespace AudioMixer
                     bool const onlyUnused = (unusedPass == 0);
                     for (size_t i = 0u; i < onlineDisplays.size(); ++i)
                     {
+                        if (!onlineDisplays[i].hasPhysicalDisplay) continue;
                         if (requireBle && !onlineDisplays[i].supportsBleOrAdb) continue;
                         if (onlyUnused && displayBound[i]) continue;
                         std::string const& dn = lowerDisplayNames[i];
@@ -494,7 +612,7 @@ namespace AudioMixer
                 }
             }
 
-            // 2. Redmi / Xiaomi 关键字匹配优先绑定支持 BLE/ADB 的智能屏
+            // 2. Redmi / Xiaomi 关键字匹配优先绑定物理在位且支持 BLE/ADB 的智能屏
             if (CatalogMatchDetail::ContainsRedmiKeyword(epLower))
             {
                 for (int unusedPass = 0; unusedPass < 2; ++unusedPass)
@@ -502,6 +620,7 @@ namespace AudioMixer
                     bool const onlyUnused = (unusedPass == 0);
                     for (size_t i = 0u; i < onlineDisplays.size(); ++i)
                     {
+                        if (!onlineDisplays[i].hasPhysicalDisplay) continue;
                         if (onlyUnused && displayBound[i]) continue;
                         if (onlineDisplays[i].supportsBleOrAdb)
                         {
@@ -511,15 +630,20 @@ namespace AudioMixer
                 }
                 for (size_t i = 0u; i < onlineDisplays.size(); ++i)
                 {
+                    if (!onlineDisplays[i].hasPhysicalDisplay) continue;
                     if (!displayBound[i]) return i;
                 }
-                return size_t{ 0u };
+                for (size_t i = 0u; i < onlineDisplays.size(); ++i)
+                {
+                    if (onlineDisplays[i].hasPhysicalDisplay) return i;
+                }
+                return std::nullopt;
             }
 
-            // 3. 唯一在线外接屏兜底规则
-            if (onlineDisplays.size() == 1u)
+            // 3. 唯一物理在位外接屏兜底规则
+            if (physicalCount == 1u)
             {
-                return size_t{ 0u };
+                return singlePhysicalIdx;
             }
 
             return std::nullopt;
