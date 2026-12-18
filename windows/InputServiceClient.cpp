@@ -1,4 +1,5 @@
 #include "InputServiceClient.h"
+#include "FirewallHelper.h"
 
 #include <algorithm>
 #include <array>
@@ -376,19 +377,26 @@ namespace MiDisplay::InputService
         bool RunElevatedServiceCommand(
             std::wstring const& exePath,
             std::wstring const& params,
-            std::wstring* outError)
+            std::wstring* outError,
+            bool* outCancelled = nullptr)
         {
+            if (outCancelled) *outCancelled = false;
+
             SHELLEXECUTEINFOW sei{};
             sei.cbSize = sizeof(sei);
             sei.fMask = SEE_MASK_NOCLOSEPROCESS;
             sei.lpVerb = L"runas";
             sei.lpFile = exePath.c_str();
             sei.lpParameters = params.c_str();
-            sei.nShow = SW_HIDE;
+            sei.nShow = SW_SHOWNORMAL;
 
             if (ShellExecuteExW(&sei) == FALSE)
             {
                 DWORD const err = GetLastError();
+                if (err == ERROR_CANCELLED && outCancelled)
+                {
+                    *outCancelled = true;
+                }
                 if (outError)
                 {
                     if (err == ERROR_CANCELLED)
@@ -1794,6 +1802,67 @@ namespace MiDisplay::InputService
 
         return RunElevatedServiceCommand(serviceExe, L"--uninstall-service", outError);
     }
+
+    bool InputServiceClient::IsFirewallRulesAllowed()
+    {
+        return MiDisplay::Firewall::AreMiDisplayFirewallRulesAllowed();
+    }
+
+    bool InputServiceClient::AllowFirewallRules(std::wstring* outError)
+    {
+        if (outError) outError->clear();
+
+        std::wstring const serviceExe = GetBundledServiceExePath();
+        if (!Util::FileExists(serviceExe))
+        {
+            if (outError)
+            {
+                *outError = L"未找到随包服务程序 MiDisplayInputService.exe";
+            }
+            return false;
+        }
+
+        return RunElevatedServiceCommand(serviceExe, L"--allow-firewall", outError);
+    }
+
+    bool InputServiceClient::InstallInputServiceAndAllowFirewall(std::wstring* outError, bool* outCancelled)
+    {
+        if (outError) outError->clear();
+        if (outCancelled) *outCancelled = false;
+
+        std::wstring const serviceExe = GetBundledServiceExePath();
+        if (!Util::FileExists(serviceExe))
+        {
+            if (outError)
+            {
+                *outError = L"未找到随包服务程序 MiDisplayInputService.exe";
+            }
+            return false;
+        }
+
+        std::wstring const selfExe = GetCurrentProcessExePath();
+        if (selfExe.empty())
+        {
+            if (outError)
+            {
+                *outError = L"无法定位当前 MiDisplay.exe 路径";
+            }
+            return false;
+        }
+
+        std::string normalizedSelf;
+        if (!NormalizeTrustedClientPath(Util::WideToUtf8(selfExe), normalizedSelf))
+        {
+            if (outError)
+            {
+                *outError = L"当前程序路径不符合受信任本地可执行文件安全校验";
+            }
+            return false;
+        }
+
+        std::wstring const params = L"--install-service --allow-firewall --client-exe \"" + selfExe + L"\"";
+        return RunElevatedServiceCommand(serviceExe, params, outError, outCancelled);
+    }
 } // namespace MiDisplay::InputService
 
 #else
@@ -1820,6 +1889,13 @@ namespace MiDisplay::InputService
     SoftKvm::InputServiceStatus InputServiceClient::QueryInputServiceStatus() { return {}; }
     bool InputServiceClient::InstallOrUpdateInputService(std::wstring*) { return false; }
     bool InputServiceClient::UninstallInputService(std::wstring*) { return false; }
+    bool InputServiceClient::IsFirewallRulesAllowed() { return false; }
+    bool InputServiceClient::AllowFirewallRules(std::wstring*) { return false; }
+    bool InputServiceClient::InstallInputServiceAndAllowFirewall(std::wstring*, bool* outCancelled)
+    {
+        if (outCancelled) *outCancelled = false;
+        return false;
+    }
 } // namespace MiDisplay::InputService
 
 #endif
