@@ -1365,6 +1365,7 @@ TrayProtocol::Snapshot AppState::Snapshot() const
     snap.kvmState = m_softKvm ? static_cast<int>(m_softKvm->CurrentState()) : 0;
     snap.kvmProcessElevated = m_processElevated;
     snap.kvmElevatedTaskInstalled = m_elevatedTaskInstalled;
+    snap.kvmIsController = (m_softKvmConfig.role == SoftKvm::KvmRole::Controller);
     snap.kvmCrossingActive = KvmCrossingActive();
     snap.kvmCursorLockedOnPeer = KvmCursorLockedOnPeer();
     snap.kvmToggleModMask = m_softKvmConfig.toggleModMask;

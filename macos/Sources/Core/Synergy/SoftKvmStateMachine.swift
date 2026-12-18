@@ -4447,6 +4447,7 @@ struct SoftKvmStateMachine: Sendable {
             }
             let active = payload.crossingActive ?? false
             let lockedOnPeer = payload.cursorLockedOnPeer ?? false
+            let prevRemoteActive = isRemoteCrossingActive
             isRemoteCrossingActive = active
 
             var effects: [SoftKvmEffect] = []
@@ -4459,11 +4460,17 @@ struct SoftKvmStateMachine: Sendable {
                     effects.append(.updateOverlay(.hidden))
                 }
             }
-            effects.append(.notifyCrossingModeChanged(
-                active: active,
-                cursorLockedOnPeer: lockedOnPeer,
-                reason: payload.reason
-            ))
+            // 抑制 emergency_reclaim 紧随其后的重复无副标题 crossing_mode_sync 覆盖前一条 HUD 副标题
+            let suppressDuplicateReclaimHud =
+                (payload.reason == KvmControlSyncPayload.actionEmergencyReclaim && !active && !lockedOnPeer)
+                || (!active && !lockedOnPeer && !prevRemoteActive && payload.reason == nil)
+            if !suppressDuplicateReclaimHud {
+                effects.append(.notifyCrossingModeChanged(
+                    active: active,
+                    cursorLockedOnPeer: lockedOnPeer,
+                    reason: payload.reason
+                ))
+            }
             return effects
 
         case KvmControlSyncPayload.actionCrossingModeReject:

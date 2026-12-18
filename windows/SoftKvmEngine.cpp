@@ -898,6 +898,7 @@ namespace SoftKvm
         std::optional<KvmRole> calibrationRoleOverride;
         std::string localHostId;
         SoftKvmStateMachine sm;
+        int64_t lastOutboundCrossingEpochMs{ 0 };
         MouseDeltaCoalescer coalescer;
         AdaptivePollingRateController pollingController;
         WheelAccumulator wheelAcc{ 30, 1.0 };         // 连续触控板滚动：1/4 格 (30/120) 步进，兼顾平滑与低队列开销
@@ -2421,13 +2422,30 @@ namespace SoftKvm
             {
                 emitJson(PeerProtocol::PeerMessageType::KvmKeyUpSweep, SerializeKvmKeyUpSweep(*fx.sendKeyUpSweep));
             }
+            auto normalizeOutboundCrossingSync = [this](KvmControlSyncMessage msg) -> KvmControlSyncMessage {
+                if (msg.action == kControlActionCrossingModeSync
+                    || msg.action == kControlActionCrossingModeReject)
+                {
+                    int64_t const wallNow = WallClockNowMs();
+                    int64_t const nextEpoch = (wallNow > lastOutboundCrossingEpochMs)
+                        ? wallNow
+                        : (lastOutboundCrossingEpochMs + 1);
+                    lastOutboundCrossingEpochMs = nextEpoch;
+                    msg.epochMs = nextEpoch;
+                }
+                return msg;
+            };
             if (fx.sendControlSync)
             {
-                emitJson(PeerProtocol::PeerMessageType::KvmControlSync, SerializeKvmControlSync(*fx.sendControlSync));
+                emitJson(
+                    PeerProtocol::PeerMessageType::KvmControlSync,
+                    SerializeKvmControlSync(normalizeOutboundCrossingSync(*fx.sendControlSync)));
             }
             if (fx.sendCrossingModeSync)
             {
-                emitJson(PeerProtocol::PeerMessageType::KvmControlSync, SerializeKvmControlSync(*fx.sendCrossingModeSync));
+                emitJson(
+                    PeerProtocol::PeerMessageType::KvmControlSync,
+                    SerializeKvmControlSync(normalizeOutboundCrossingSync(*fx.sendCrossingModeSync)));
             }
             if (fx.sendRoleSync)
             {
@@ -5032,7 +5050,7 @@ namespace SoftKvm
 
             SoftKvmConfig eff = ComputeEffectiveConfigLocked();
             bool const roleChanged = (eff.role != config.role);
-            if (roleChanged && sm.State() != KvmState::Locked)
+            if (roleChanged && (sm.State() != KvmState::Locked || sm.HasResidualCrossingSyncState()))
             {
                 KvmState prev = sm.State();
                 AbortActiveCrossedDragLocked(/*deferNetworkSend=*/true);
@@ -5682,7 +5700,7 @@ namespace SoftKvm
                 m_impl->AbortSuspendedReverseSourceDragLocked("disconnect", /*deferNetworkSend=*/false);
                 m_impl->AbortReverseInboundDragLocked(/*deferNetworkSend=*/false);
                 if (prev == KvmState::CrossedToPeer || prev == KvmState::ControlledByPeer || prev == KvmState::ArmedLocal
-                    || m_impl->sm.IsCrossingToggleActive() || m_impl->sm.IsRemoteCrossingActive())
+                    || m_impl->sm.HasResidualCrossingSyncState())
                 {
                     m_impl->AbortActiveCrossedDragLocked(/*deferNetworkSend=*/false);
                     auto fx = m_impl->sm.OnAbortOrDisconnect("disconnect");
@@ -5739,7 +5757,7 @@ namespace SoftKvm
                 m_impl->AbortSuspendedReverseSourceDragLocked("disconnect", /*deferNetworkSend=*/false);
                 m_impl->AbortReverseInboundDragLocked(/*deferNetworkSend=*/false);
                 if (prev == KvmState::CrossedToPeer || prev == KvmState::ControlledByPeer || prev == KvmState::ArmedLocal
-                    || m_impl->sm.IsCrossingToggleActive() || m_impl->sm.IsRemoteCrossingActive())
+                    || m_impl->sm.HasResidualCrossingSyncState())
                 {
                     m_impl->AbortActiveCrossedDragLocked(/*deferNetworkSend=*/false);
                     auto fx = m_impl->sm.OnAbortOrDisconnect("disconnect");

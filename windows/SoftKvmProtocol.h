@@ -3165,6 +3165,14 @@ namespace SoftKvm
         bool CalibrationFreeCross() const noexcept { return m_calibrationFreeCross; }
         bool IsEffectiveCrossingOpen() const noexcept { return m_crossingToggleActive || m_calibrationFreeCross; }
         int64_t LastCrossingSyncEpochMs() const noexcept { return m_lastCrossingSyncEpochMs; }
+        bool HasResidualCrossingSyncState() const noexcept
+        {
+            return m_crossingToggleActive
+                || m_remoteCrossingActive
+                || IsCursorLockedOnPeer()
+                || m_hasAuthoritativeCrossingSync
+                || m_lastCrossingSyncEpochMs != 0;
+        }
         bool PeerSoftKvmEnabled() const noexcept { return m_peerSoftKvmEnabled; }
         void SetPeerSoftKvmEnabled(bool enabled) noexcept { m_peerSoftKvmEnabled = enabled; }
         EntryBounceGuard const& BounceGuard() const noexcept { return m_bounceGuard; }

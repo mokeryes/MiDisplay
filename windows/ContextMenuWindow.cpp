@@ -59,6 +59,20 @@ namespace
         TextBlock synergyTitle{ nullptr };
         FontIcon synergyChevron{ nullptr };
         bool synergyHovered{ false };
+
+        Grid kvmActionRow{ nullptr };
+        Border kvmToggleCapsule{ nullptr };
+        FontIcon kvmToggleIcon{ nullptr };
+        TextBlock kvmToggleLabel{ nullptr };
+        bool kvmToggleHovered{ false };
+        bool kvmTogglePressed{ false };
+        bool kvmCanToggle{ false };
+
+        Border kvmReclaimCapsule{ nullptr };
+        FontIcon kvmReclaimIcon{ nullptr };
+        TextBlock kvmReclaimLabel{ nullptr };
+        bool kvmReclaimHovered{ false };
+        bool kvmReclaimPressed{ false };
     };
 
     std::unordered_map<ContextMenuWindow const*, ContextMenuExtras>& ExtraWidgetsMap()
@@ -510,12 +524,7 @@ void ContextMenuWindow::BuildUi()
     extras.extraCard = LiquidGlass::CreateAirCard(extraRows, m_palette, innerCardRadius, 0.0);
     m_contentStack.Children().Append(extras.extraCard);
 
-    // 3. Level 2 · 快捷双玻璃胶囊按钮行（刷新 / 设置）
-    Grid actionRow;
-    actionRow.ColumnSpacing(8.0);
-    AddColumn(actionRow, GridUnitType::Star, 1.0);
-    AddColumn(actionRow, GridUnitType::Star, 1.0);
-
+    // 2.5 跨屏快捷胶囊行（主控端已配对时显示：开启/关闭跨屏 + 光标锁留对端时显示收回光标）
     auto buildActionCapsule = [&](
         Border& capsule,
         FontIcon& icon,
@@ -566,6 +575,55 @@ void ContextMenuWindow::BuildUi()
             },
             std::move(onClick));
     };
+
+    extras.kvmActionRow = Grid();
+    extras.kvmActionRow.ColumnSpacing(8.0);
+    AddColumn(extras.kvmActionRow, GridUnitType::Star, 1.0);
+    AddColumn(extras.kvmActionRow, GridUnitType::Auto, 1.0);
+    extras.kvmActionRow.Visibility(Visibility::Collapsed);
+
+    buildActionCapsule(
+        extras.kvmToggleCapsule,
+        extras.kvmToggleIcon,
+        extras.kvmToggleLabel,
+        extras.kvmToggleHovered,
+        extras.kvmTogglePressed,
+        L"\uE8AB",
+        L"开启跨屏",
+        [this] {
+            if (auto it = ExtraWidgetsMap().find(this); it == ExtraWidgetsMap().end() || !it->second.kvmCanToggle)
+            {
+                return;
+            }
+            HideMenu();
+            m_send(TrayProtocol::Command::ToggleKvmCrossing, 0);
+        });
+    Grid::SetColumn(extras.kvmToggleCapsule, 0);
+    extras.kvmActionRow.Children().Append(extras.kvmToggleCapsule);
+
+    buildActionCapsule(
+        extras.kvmReclaimCapsule,
+        extras.kvmReclaimIcon,
+        extras.kvmReclaimLabel,
+        extras.kvmReclaimHovered,
+        extras.kvmReclaimPressed,
+        L"\uE7A7",
+        L"收回光标",
+        [this] {
+            HideMenu();
+            m_send(TrayProtocol::Command::ReclaimKvmCursor, 0);
+        });
+    extras.kvmReclaimCapsule.Padding(Thickness{ 12.0, 0.0, 12.0, 0.0 });
+    extras.kvmReclaimCapsule.Visibility(Visibility::Collapsed);
+    Grid::SetColumn(extras.kvmReclaimCapsule, 1);
+    extras.kvmActionRow.Children().Append(extras.kvmReclaimCapsule);
+    m_contentStack.Children().Append(extras.kvmActionRow);
+
+    // 3. Level 2 · 快捷双玻璃胶囊按钮行（刷新 / 设置）
+    Grid actionRow;
+    actionRow.ColumnSpacing(8.0);
+    AddColumn(actionRow, GridUnitType::Star, 1.0);
+    AddColumn(actionRow, GridUnitType::Star, 1.0);
 
     buildActionCapsule(
         m_refreshCapsule,
@@ -790,6 +848,32 @@ void ContextMenuWindow::UpdateActionCapsulesVisual()
     }
     if (m_settingsIcon) m_settingsIcon.Foreground(fg);
     if (m_settingsLabel) m_settingsLabel.Foreground(fg);
+
+    if (auto it = ExtraWidgetsMap().find(this); it != ExtraWidgetsMap().end())
+    {
+        auto& extras = it->second;
+        if (extras.kvmToggleCapsule)
+        {
+            bool const active = m_state.kvmCrossingActive;
+            auto const bg = active
+                ? (extras.kvmToggleHovered ? Ui::WithAlpha(m_palette.InkCapsuleFill, 0.88) : m_palette.InkCapsuleFill)
+                : (extras.kvmToggleHovered && extras.kvmCanToggle ? m_palette.GlassHover : m_palette.GlassFill);
+            auto const textFg = Ui::Brush(active ? m_palette.InkCapsuleText : m_palette.Ink);
+            extras.kvmToggleCapsule.Background(Ui::Brush(bg));
+            extras.kvmToggleCapsule.BorderBrush(LiquidGlass::CreateGlassRimBrush(m_palette));
+            extras.kvmToggleCapsule.Opacity(!extras.kvmCanToggle ? 0.45 : (extras.kvmTogglePressed ? 0.80 : 1.0));
+            if (extras.kvmToggleIcon) extras.kvmToggleIcon.Foreground(textFg);
+            if (extras.kvmToggleLabel) extras.kvmToggleLabel.Foreground(textFg);
+        }
+        if (extras.kvmReclaimCapsule)
+        {
+            extras.kvmReclaimCapsule.Background(Ui::Brush(extras.kvmReclaimHovered ? m_palette.GlassHover : m_palette.GlassFill));
+            extras.kvmReclaimCapsule.BorderBrush(LiquidGlass::CreateGlassRimBrush(m_palette));
+            extras.kvmReclaimCapsule.Opacity(extras.kvmReclaimPressed ? 0.80 : 1.0);
+            if (extras.kvmReclaimIcon) extras.kvmReclaimIcon.Foreground(fg);
+            if (extras.kvmReclaimLabel) extras.kvmReclaimLabel.Foreground(fg);
+        }
+    }
 }
 
 void ContextMenuWindow::UpdateQuitButtonVisual()
@@ -878,9 +962,42 @@ void ContextMenuWindow::ApplyState()
                 extras.calibrationSubtitle.Text(L"");
             }
         }
+
+        bool const showKvmRow = m_state.kvmIsController && m_state.peerPaired;
+        extras.kvmCanToggle = showKvmRow && m_state.kvmEnabled && m_state.peerControlConnected;
+        if (!extras.kvmCanToggle)
+        {
+            extras.kvmToggleHovered = false;
+            extras.kvmTogglePressed = false;
+        }
+        if (extras.kvmActionRow)
+        {
+            extras.kvmActionRow.Visibility(showKvmRow ? Visibility::Visible : Visibility::Collapsed);
+        }
+        if (extras.kvmToggleCapsule)
+        {
+            extras.kvmToggleCapsule.IsHitTestVisible(extras.kvmCanToggle);
+            wchar_t const* toggleText = m_state.kvmCrossingActive ? L"关闭跨屏" : L"开启跨屏";
+            if (extras.kvmToggleLabel)
+            {
+                extras.kvmToggleLabel.Text(toggleText);
+            }
+            Automation::AutomationProperties::SetName(extras.kvmToggleCapsule, toggleText);
+        }
+        if (extras.kvmReclaimCapsule)
+        {
+            bool const showReclaim = showKvmRow && m_state.kvmCursorLockedOnPeer;
+            extras.kvmReclaimCapsule.Visibility(showReclaim ? Visibility::Visible : Visibility::Collapsed);
+            if (!showReclaim)
+            {
+                extras.kvmReclaimHovered = false;
+                extras.kvmReclaimPressed = false;
+            }
+        }
     }
 
     UpdateRowVisuals();
+    UpdateActionCapsulesVisual();
     if (IsVisible())
     {
         ResizeToFitContent();

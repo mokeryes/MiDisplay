@@ -99,8 +99,12 @@ final class SoftKvmController: ObservableObject {
 
     private var effectiveRole: SoftKvmRole { calibrationRoleOverride ?? role }
     private var effectiveEnabled: Bool { isEnabled || isCalibrationSessionActive }
+    private var lastOutboundCrossingEpochMs: Int64 = 0
     private var hasActiveSessionOrReverseDragState: Bool {
         stateMachine.state != .locked
+            || stateMachine.isCrossingToggleActive
+            || stateMachine.isRemoteCrossingActive
+            || stateMachine.lastCrossingSyncEpochMs > 0
             || suspendedReverseSourceDragSM.isSuspended
             || reverseInboundDragSM.isActive
             || reverseInboundDragSM.hasPendingSession
@@ -3300,7 +3304,28 @@ final class SoftKvmController: ObservableObject {
                 enqueueOutboundControlJSON(msgType: .kvmKeyUpSweep, value: payload)
 
             case .sendControlSync(let payload):
-                enqueueOutboundControlJSON(msgType: .kvmControlSync, value: payload)
+                let wirePayload: KvmControlSyncPayload
+                if payload.action == KvmControlSyncPayload.actionCrossingModeSync
+                    || payload.action == KvmControlSyncPayload.actionCrossingModeReject
+                {
+                    let wallNow = PeerLayoutEngine.currentEpochMs()
+                    let monotonicWall = max(wallNow, lastOutboundCrossingEpochMs + 1)
+                    lastOutboundCrossingEpochMs = monotonicWall
+                    wirePayload = KvmControlSyncPayload(
+                        sessionId: payload.sessionId,
+                        action: payload.action,
+                        targetDisplayKey: payload.targetDisplayKey,
+                        controllerHostId: payload.controllerHostId,
+                        roleUpdatedAtMs: payload.roleUpdatedAtMs,
+                        crossingActive: payload.crossingActive,
+                        cursorLockedOnPeer: payload.cursorLockedOnPeer,
+                        reason: payload.reason,
+                        epochMs: monotonicWall
+                    )
+                } else {
+                    wirePayload = payload
+                }
+                enqueueOutboundControlJSON(msgType: .kvmControlSync, value: wirePayload)
 
             case .executeLocalKeyUpSweep(let keys, let buttons):
                 executeLocalKeyUpSweep(keys: keys, buttons: buttons)

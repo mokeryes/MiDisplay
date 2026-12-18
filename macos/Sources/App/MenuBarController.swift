@@ -143,7 +143,9 @@ final class MenuBarController: NSObject, NSWindowDelegate {
         } else if kvmCursorLockedOnPeer {
             tooltip = "MiDisplay · 光标已锁定在 \(state.kvmLockedPeerName)"
         } else if kvmCrossingActive {
-            tooltip = "MiDisplay · 跨屏已激活（\(state.kvmToggleHotkey.displayString)）"
+            tooltip = state.softKvm.role == .controller
+                ? "MiDisplay · 跨屏已激活（\(state.kvmToggleHotkey.displayString)）"
+                : "MiDisplay · 跨屏已激活"
         } else {
             tooltip = "MiDisplay（左键打开控制面板，右键开关面板模块）"
         }

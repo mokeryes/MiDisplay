@@ -529,6 +529,7 @@ namespace TrayProtocol
         int kvmState{ 0 };              // 0=Locked, 1=ArmedLocal, 2=BlockedNoPeerDisplay, 3=CrossedToPeer, 4=ControlledByPeer
         bool kvmProcessElevated{ false };
         bool kvmElevatedTaskInstalled{ false };
+        bool kvmIsController{ true };
         bool kvmCrossingActive{ false };
         bool kvmCursorLockedOnPeer{ false };
         uint32_t kvmToggleModMask{ 0x03u };
