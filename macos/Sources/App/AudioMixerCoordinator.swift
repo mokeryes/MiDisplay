@@ -169,10 +169,46 @@ final class AudioMixerCoordinator: ObservableObject {
         let virtualMicDeviceUid: String?
     }
 
+    /// 仅在 `halExecutor.queue` 串行队列内读写的设备级活跃 Sink 注册表：
+    /// 新建并 `start()` 某 `AudioDeviceID` 前先停掉同设备遗留实例（含尚未回主线程 commit 的孤儿实例），
+    /// 彻底杜绝同一物理设备并发运行双 `AUHAL`。
+    private final class HalDeviceSinkRegistry: @unchecked Sendable {
+        private var activeHalSinksByDeviceId: [AudioDeviceID: CoreAudioDirectedOutputSink] = [:]
+
+        func stopAndRemoveIfPresent(deviceId: AudioDeviceID) {
+            if let old = activeHalSinksByDeviceId.removeValue(forKey: deviceId) {
+                AudioDiagnosticsLog.info("stopping prior HAL sink before restart deviceID=\(deviceId) uid=\(old.deviceUid)")
+                old.stop()
+            }
+        }
+
+        func register(_ sink: CoreAudioDirectedOutputSink) {
+            activeHalSinksByDeviceId[sink.deviceId] = sink
+        }
+
+        func stopAndRemove(_ sink: CoreAudioDirectedOutputSink) {
+            sink.stop()
+            if let existing = activeHalSinksByDeviceId[sink.deviceId], existing === sink {
+                activeHalSinksByDeviceId.removeValue(forKey: sink.deviceId)
+            }
+        }
+
+        func stopAndRemoveAll() {
+            let remaining = Array(activeHalSinksByDeviceId.values)
+            activeHalSinksByDeviceId.removeAll()
+            for sink in remaining {
+                sink.stop()
+            }
+        }
+    }
+
+    private static let persistentFallbackFailureThreshold: Int = 5
+
     private let halExecutor = AudioHalLifecycleExecutor(
         label: "com.midisplay.audio-hal-lifecycle",
         qos: .userInitiated
     )
+    private let halSinkRegistry = HalDeviceSinkRegistry()
     private let hardwareControlQueue = DispatchQueue(
         label: "com.midisplay.audio-hw-control",
         qos: .userInteractive
@@ -182,6 +218,13 @@ final class AudioMixerCoordinator: ObservableObject {
     private var knownOnlineLocalOutputUids: Set<String> = []
     private var knownOnlineLocalMicUids: Set<String> = []
     private var peerSessionGeneration: UInt64 = 0
+    private var lastDispatchedTopologySignature: AudioHalTopologySignature?
+    private var lastDispatchedGeneration: UInt64 = 0
+    private var halReconcileInFlightGeneration: UInt64?
+    private var lastTrackedBackoffKeys: [String] = []
+    private var backoffRetryTimer: DispatchSourceTimer?
+    private var wakeObservers: [NSObjectProtocol] = []
+    private var postWakeRecheckWorkItem: DispatchWorkItem?
 
     private var localOutputSinks: [String: CoreAudioDirectedOutputSink] = [:] // key: globalId
     private var sinkRemoteAttachments: [String: RemoteSinkRingAttachment] = [:] // key: output globalId
@@ -263,6 +306,12 @@ final class AudioMixerCoordinator: ObservableObject {
                 _ = udp.sendActiveMicFrame(mono480: buf)
             }
         }
+        self.micCaptureEngine.onDeviceInvalidated = { [weak self] deviceId in
+            AudioDiagnosticsLog.warn("micCapture device invalidated deviceID=\(deviceId); triggering async catalog refresh")
+            Task { @MainActor [weak self] in
+                self?.audioOutputMonitor.refreshCatalogAsync(notifyIfChanged: true)
+            }
+        }
 
         wireCallbacks()
         refreshLocalCatalogAndState(
@@ -273,9 +322,17 @@ final class AudioMixerCoordinator: ObservableObject {
     }
 
     deinit {
+        backoffRetryTimer?.setEventHandler {}
+        backoffRetryTimer?.cancel()
+        postWakeRecheckWorkItem?.cancel()
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        for token in wakeObservers {
+            workspaceCenter.removeObserver(token)
+        }
         pumpBox.stopFlag.pointee = 1
         OSMemoryBarrier()
         let sinksToStop = Array(localOutputSinks.values)
+        let registry = halSinkRegistry
         let tap = processTapCapture
         let mic = micCaptureEngine
         let vmic = virtualMicBridge
@@ -287,8 +344,9 @@ final class AudioMixerCoordinator: ObservableObject {
             mic.stop()
             vmic.stop()
             for sink in sinksToStop {
-                sink.stop()
+                registry.stopAndRemove(sink)
             }
+            registry.stopAndRemoveAll()
             udp.stop()
         }
     }
@@ -297,6 +355,7 @@ final class AudioMixerCoordinator: ObservableObject {
 
     func start() {
         _ = halExecutor.reopen()
+        installWakeObserversIfNeeded()
         AudioDiagnosticsLog.info("coordinator start (hostId=\(localHostId))")
         refreshLocalCatalogAndState(
             broadcastToPeer: false,
@@ -314,6 +373,12 @@ final class AudioMixerCoordinator: ObservableObject {
         peerSessionGeneration &+= 1
         diagTimer?.invalidate()
         diagTimer = nil
+        cancelBackoffRetryTimer()
+        removeWakeObservers()
+        lastDispatchedTopologySignature = nil
+        lastDispatchedGeneration = 0
+        halReconcileInFlightGeneration = nil
+        lastTrackedBackoffKeys.removeAll()
 
         for item in pendingThrottleWorkItems.values {
             item.cancel()
@@ -343,6 +408,7 @@ final class AudioMixerCoordinator: ObservableObject {
         pumpBox.lock.unlock()
         aecEngine.setEngaged(false)
 
+        let registry = halSinkRegistry
         let tap = processTapCapture
         let mic = micCaptureEngine
         let vmic = virtualMicBridge
@@ -353,8 +419,9 @@ final class AudioMixerCoordinator: ObservableObject {
             mic.stop()
             vmic.stop()
             for sink in sinksToStop {
-                sink.stop()
+                registry.stopAndRemove(sink)
             }
+            registry.stopAndRemoveAll()
             udp.stop()
         }
     }
@@ -605,10 +672,7 @@ final class AudioMixerCoordinator: ObservableObject {
            allEndpointsCatalog[idx].isSuspendedByDisconnect && !allEndpointsCatalog[idx].isOnline {
             return
         }
-        if let desc = allEndpointsCatalog.first(where: { $0.globalId == globalId && !$0.isInput }) {
-            _ = failureBackoff.reset(key: Self.sinkBackoffKey(desc.platformUid))
-            degradedOutputGlobalIds.remove(globalId)
-        }
+        let didResetBackoff = resetOutputBackoffIfNeeded(forGlobalId: globalId)
         let stamp = nextStamp()
         let updated = AudioMixerStateReducer.toggleMute(
             state: &mixerState,
@@ -618,12 +682,16 @@ final class AudioMixerCoordinator: ObservableObject {
         )
         applyOutputGainAndMute(globalId: globalId, state: updated)
         publishViewState()
-        reconcileAudioPipeline()
+        reconcileAudioPipeline(forceHalReconcile: didResetBackoff && !updated.muted)
         sendTileMutationImmediately(entityKind: "output", entityId: globalId, state: updated)
     }
 
     func previewOutputVolume(globalId: String, volume: Int) {
         beginOutputDrag()
+        var didResetBackoff = false
+        if volume > 0 {
+            didResetBackoff = resetOutputBackoffIfNeeded(forGlobalId: globalId)
+        }
         let stamp = nextStamp()
         let updated = AudioMixerStateReducer.setVolume(
             state: &mixerState,
@@ -633,14 +701,14 @@ final class AudioMixerCoordinator: ObservableObject {
             nowStamp: stamp
         )
         publishViewState()
+        if didResetBackoff && !updated.muted {
+            reconcileAudioPipeline(forceHalReconcile: true)
+        }
         scheduleThrottledOutputApply(globalId: globalId, state: updated)
     }
 
     func commitOutputVolume(globalId: String, volume: Int) {
-        if let desc = allEndpointsCatalog.first(where: { $0.globalId == globalId && !$0.isInput }), volume > 0 {
-            _ = failureBackoff.reset(key: Self.sinkBackoffKey(desc.platformUid))
-            degradedOutputGlobalIds.remove(globalId)
-        }
+        let didResetBackoff = volume > 0 ? resetOutputBackoffIfNeeded(forGlobalId: globalId) : false
         let stamp = nextStamp()
         let updated = AudioMixerStateReducer.setVolume(
             state: &mixerState,
@@ -651,7 +719,7 @@ final class AudioMixerCoordinator: ObservableObject {
         )
         endOutputDrag()
         applyOutputGainAndMute(globalId: globalId, state: updated)
-        reconcileAudioPipeline()
+        reconcileAudioPipeline(forceHalReconcile: didResetBackoff && !updated.muted)
         flushThrottledMutation(entityKind: "output", entityId: globalId, state: updated)
     }
 
@@ -694,14 +762,20 @@ final class AudioMixerCoordinator: ObservableObject {
         lastActiveOutputSet = result.lastActiveOutputSet
 
         // Apply to local hardware & digital outputs
+        var didResetBackoff = false
         for outId in result.updatedOutputIds {
             if let st = mixerState.outputDevices[outId] {
+                if !st.muted {
+                    if resetOutputBackoffIfNeeded(forGlobalId: outId) {
+                        didResetBackoff = true
+                    }
+                }
                 applyOutputGainAndMute(globalId: outId, state: st)
             }
         }
 
         publishViewState()
-        reconcileAudioPipeline()
+        reconcileAudioPipeline(forceHalReconcile: didResetBackoff)
 
         // Forward 0x44 to connected peer if peer is online
         if peerLink?.isConnected == true {
@@ -893,6 +967,8 @@ final class AudioMixerCoordinator: ObservableObject {
         for uid in newlyOnlineOutputUids {
             let key = Self.sinkBackoffKey(uid)
             if failureBackoff.reset(key: key) {
+                AudioDiagnosticsLog.resetThrottle(prefix: "fail::\(key)")
+                AudioDiagnosticsLog.resetThrottle(prefix: "backoff::\(key)")
                 AudioDiagnosticsLog.info("sink backoff cleared on hotplug reappearance uid=\(uid)")
             }
             let gid = AudioEndpointDescriptor.makeGlobalId(hostId: hostId, platformUid: uid)
@@ -903,7 +979,10 @@ final class AudioMixerCoordinator: ObservableObject {
         let currentOnlineMicUids = Set(builtMics.filter(\.isOnline).map(\.platformUid))
         let newlyOnlineMicUids = currentOnlineMicUids.subtracting(knownOnlineLocalMicUids)
         for uid in newlyOnlineMicUids {
-            if failureBackoff.reset(key: Self.micBackoffKey(uid)) {
+            let key = Self.micBackoffKey(uid)
+            if failureBackoff.reset(key: key) {
+                AudioDiagnosticsLog.resetThrottle(prefix: "fail::\(key)")
+                AudioDiagnosticsLog.resetThrottle(prefix: "backoff::\(key)")
                 AudioDiagnosticsLog.info("mic backoff cleared on hotplug reappearance uid=\(uid)")
             }
         }
@@ -924,14 +1003,36 @@ final class AudioMixerCoordinator: ObservableObject {
 
         rebuildMergedCatalog()
 
-        // Ensure an active mic is selected if available
-        if mixerState.activeMicGlobalId == nil, let firstMic = mics.first {
-            let stamp = nextStamp()
-            _ = AudioMixerStateReducer.selectActiveMic(
-                state: &mixerState,
-                globalId: firstMic.globalId,
-                nowStamp: stamp
-            )
+        // Ensure an active mic is selected; if active local mic was unplugged, auto-fallback to first online local mic
+        var activeMicAutoFallbacked = false
+        let onlineLocalMics = localMics.filter(\.isOnline)
+        let localPrefix = "\(hostId)::"
+        let activeMicNeedsSelection: Bool = {
+            guard let activeId = mixerState.activeMicGlobalId else { return true }
+            if activeId.hasPrefix(localPrefix) {
+                return !onlineLocalMics.contains(where: { $0.globalId == activeId })
+            }
+            return false
+        }()
+
+        if activeMicNeedsSelection {
+            let prevId = mixerState.activeMicGlobalId
+            if let fallbackMic = onlineLocalMics.first ?? allEndpointsCatalog.first(where: { $0.isInput && $0.isOnline }) {
+                let stamp = nextStamp()
+                _ = AudioMixerStateReducer.selectActiveMic(
+                    state: &mixerState,
+                    globalId: fallbackMic.globalId,
+                    nowStamp: stamp
+                )
+                if prevId != nil && prevId != fallbackMic.globalId {
+                    activeMicAutoFallbacked = true
+                    AudioDiagnosticsLog.info("active local mic offline (\(prevId ?? "nil")); auto-fallback -> \(fallbackMic.displayName) (\(fallbackMic.globalId))")
+                }
+            } else if let prevId, prevId.hasPrefix(localPrefix) {
+                mixerState.activeMicGlobalId = nil
+                activeMicAutoFallbacked = true
+                AudioDiagnosticsLog.warn("active local mic offline (\(prevId)) and no online mic available")
+            }
         }
 
         publishViewState()
@@ -939,6 +1040,9 @@ final class AudioMixerCoordinator: ObservableObject {
 
         if broadcastToPeer && peerLink?.isConnected == true {
             sendLocalCatalogSync()
+        }
+        if activeMicAutoFallbacked && peerLink?.isConnected == true {
+            broadcastFullMixerState()
         }
     }
 
@@ -1236,10 +1340,12 @@ final class AudioMixerCoordinator: ObservableObject {
         // 1. Immediately detach bound AUHAL sink off MainActor and stop asynchronously on HAL queue
         if let sink = localOutputSinks.removeValue(forKey: globalId) {
             detachRemoteRing(forOutputGlobalId: globalId, sink: sink)
+            let registry = halSinkRegistry
             halExecutor.enqueueCleanup {
-                sink.stop()
+                registry.stopAndRemove(sink)
             }
         }
+        degradedOutputGlobalIds.remove(globalId)
 
         // 2. Apply pure reducer disconnect guard (NEVER auto-unmutes builtInSpeaker)
         let stamp = nextStamp()
@@ -1257,21 +1363,9 @@ final class AudioMixerCoordinator: ObservableObject {
             localOutputs[idx].isSuspendedByDisconnect = result.suspendedByDisconnect
         }
 
-        // 3. If no other local outputs are active and OS fell back to an unmuted built-in speaker, mute it immediately (off MainActor)!
+        // 3. If no other local outputs are active, idempotently enforce hardware mute on all muted built-in speakers & default output!
         if result.shouldEngageLocalMuteGuard {
-            let defaultUid = audioOutputMonitor.cachedDefaultOutputDeviceUid
-            if let defaultUid,
-               let defaultEp = localEndpointsRaw.first(where: { $0.deviceUid == defaultUid && $0.isOutput }),
-               defaultEp.outputKind == .builtInSpeaker {
-                let builtInGlobalId = AudioEndpointDescriptor.makeGlobalId(hostId: localHostId, platformUid: defaultUid)
-                let builtInActive = mixerState.outputDevices[builtInGlobalId]?.muted == false
-                if !builtInActive {
-                    let monitor = audioOutputMonitor
-                    hardwareControlQueue.async {
-                        _ = monitor.setHardwareMute(deviceUid: defaultUid, muted: true)
-                    }
-                }
-            }
+            enforceMutedLocalSpeakersHardwareGuard(defaultUid: audioOutputMonitor.cachedDefaultOutputDeviceUid)
         }
 
         publishViewState()
@@ -1292,7 +1386,7 @@ final class AudioMixerCoordinator: ObservableObject {
 
     // MARK: Pipeline Reconciliation (DirectHardwareBypass / ManagedMixerGraph / AEC3 / Subscriptions)
 
-    private func reconcileAudioPipeline() {
+    private func reconcileAudioPipeline(forceHalReconcile: Bool = false) {
         syncUdpSubscribersFromCachedSubscriptions()
 
         let hostId = localHostId
@@ -1307,11 +1401,20 @@ final class AudioMixerCoordinator: ObservableObject {
                 && !desc.isSuspendedByDisconnect
                 && (mixerState.outputDevices[desc.globalId]?.muted == false)
         }
+        // 清理已离线或已被用户静音的陈旧瞬态降级标记，保证 degradedOutputGlobalIds 仅含仍需自动恢复的活跃输出
+        let activeLocalIdSet = Set(activeLocalOutputs.map(\.globalId))
+        degradedOutputGlobalIds = degradedOutputGlobalIds.intersection(activeLocalIdSet)
+
+        let healthyActiveLocalOutputs = activeLocalOutputs.filter { !degradedOutputGlobalIds.contains($0.globalId) }
+        let hasTransientDegradedOutputs = !degradedOutputGlobalIds.isEmpty
+        let defaultOutputSupportsHardwareMute = currentDefaultOutputSupportsHardwareMute(defaultUid: defaultUid)
+
         let activeAllOutputs = allEndpointsCatalog.filter { desc in
             !desc.isInput
                 && desc.isOnline
                 && !desc.isSuspendedByDisconnect
                 && (mixerState.outputDevices[desc.globalId]?.muted == false)
+                && !degradedOutputGlobalIds.contains(desc.globalId)
         }
         let remoteActiveLoudspeakers = activeAllOutputs.filter { desc in
             desc.hostId != hostId && desc.isLoudspeakerOutput
@@ -1343,21 +1446,30 @@ final class AudioMixerCoordinator: ObservableObject {
         let hasIncomingRemoteSystemAudio: Bool = {
             guard let peerId else { return false }
             let peerHostOn = mixerState.hostSources[peerId]?.muted == false
-            return peerHostOn && (!activeLocalOutputs.isEmpty || (shouldAec && isLocalActiveMic))
+            return peerHostOn && (!healthyActiveLocalOutputs.isEmpty || (shouldAec && isLocalActiveMic))
         }()
 
         let bypass = AudioBypassPolicy.shouldUseDirectHardwareBypass(
             hasIncomingRemoteStreams: hasIncomingRemoteSystemAudio,
             hasRemoteSubscribersToLocalSystemAudio: hasRemoteSubscribersToLocalSystemAudio,
-            activeLocalOutputGlobalIds: activeLocalOutputs.map(\.globalId),
+            activeLocalOutputGlobalIds: healthyActiveLocalOutputs.map(\.globalId),
             systemDefaultOutputGlobalId: defaultGlobalId,
             localHostSourceVolume: localHostState.volume,
-            localHostSourceMuted: localHostState.muted
+            localHostSourceMuted: localHostState.muted,
+            defaultOutputSupportsHardwareMute: defaultOutputSupportsHardwareMute,
+            hasTransientDegradedOutputs: hasTransientDegradedOutputs
         ) && !shouldAec
+
+        // 无健康激活本地输出时（含进入 DirectHardwareBypass 或瞬态降级期间），幂等补齐本地静音扬声器/默认输出硬件静音，严防社死外放
+        if healthyActiveLocalOutputs.isEmpty {
+            enforceMutedLocalSpeakersHardwareGuard(defaultUid: defaultUid)
+        }
 
         if isDirectHardwareBypass != bypass {
             isDirectHardwareBypass = bypass
-            AudioDiagnosticsLog.info("pipeline mode switched -> \(bypass ? "DirectHardwareBypass" : "ManagedMixerGraph") (activeLocalOutputs=\(activeLocalOutputs.count), aec=\(shouldAec))")
+            AudioDiagnosticsLog.info(
+                "pipeline mode switched -> \(bypass ? "DirectHardwareBypass" : "ManagedMixerGraph") (healthyLocalOutputs=\(healthyActiveLocalOutputs.count), degradedLocalOutputs=\(degradedOutputGlobalIds.count), defaultHwMute=\(defaultOutputSupportsHardwareMute), aec=\(shouldAec))"
+            )
             publishViewState()
         }
 
@@ -1375,8 +1487,12 @@ final class AudioMixerCoordinator: ObservableObject {
             sinkRemoteAttachments.removeAll()
             detachRemoteAecRefRing()
         } else {
-            let needLocalCapture = (!localHostState.muted && (hasRemoteSubscribersToLocalSystemAudio || !activeLocalOutputs.isEmpty))
+            let needSilenceSuppressionTap = healthyActiveLocalOutputs.isEmpty
+                && (hasTransientDegradedOutputs || !defaultOutputSupportsHardwareMute)
+            let needLocalCapture = (!localHostState.muted && (hasRemoteSubscribersToLocalSystemAudio || !healthyActiveLocalOutputs.isEmpty))
+                || (localHostState.muted && (!healthyActiveLocalOutputs.isEmpty || !defaultOutputSupportsHardwareMute))
                 || shouldAec
+                || needSilenceSuppressionTap
             wantProcessTap = needLocalCapture && systemCaptureCapability.isCaptureSupported
 
             let (removedSinks, toStartSpecs) = prepareLocalOutputSinksPlan(activeLocalOutputs: activeLocalOutputs)
@@ -1441,32 +1557,116 @@ final class AudioMixerCoordinator: ObservableObject {
         // 1. Always stop removed sinks & drained pump thread off MainActor first (FIFO ahead of starts)
         if !sinksToStop.isEmpty || pumpThreadToDrain != nil {
             let stopBatch = sinksToStop
+            let registry = halSinkRegistry
             let drainBox = UncheckedSendableThreadBox(thread: pumpThreadToDrain)
             halExecutor.enqueueCleanup {
                 Self.drainAudioPumpThread(drainBox.thread)
                 for sink in stopBatch {
-                    sink.stop()
+                    registry.stopAndRemove(sink)
                 }
             }
         }
 
-        // 2. Dispatch latest HAL start/reconfig/stop plan off MainActor with generation guard & backoff
-        let plan = AudioHalReconcilePlan(
-            localHostId: hostId,
+        // 2. Build hardware topology signature (excluding software volume/gain) & tracked backoff keys
+        let targetSinkTopologySpecs: [AudioHalSinkTopologySpec] = bypass ? [] : activeLocalOutputs.compactMap { desc in
+            guard let ep = localEndpointsRaw.first(where: { $0.deviceUid == desc.platformUid && $0.isOutput }) else {
+                return nil
+            }
+            return AudioHalSinkTopologySpec(
+                globalId: desc.globalId,
+                deviceId: ep.deviceId,
+                channelCount: max(1, min(2, ep.outputChannelCount)),
+                isLoudspeaker: desc.isLoudspeakerOutput
+            )
+        }
+        let topologySignature = AudioHalTopologySignature(
             bypass: bypass,
             wantProcessTap: wantProcessTap,
             suppressNativeDirectOut: true,
-            desiredSinks: desiredSinksToStart,
+            targetSinks: targetSinkTopologySpecs,
             wantLocalMicCapture: micPlan.wantLocalMicCapture,
             localMicDeviceId: micPlan.localMicDeviceId,
-            localMicDeviceUid: micPlan.localMicDeviceUid,
             wantVirtualMicBridge: micPlan.wantVirtualMicBridge,
             virtualMicDeviceUid: micPlan.virtualMicDeviceUid
         )
-        scheduleAsyncHalReconcile(plan)
+
+        var trackedBackoffKeys: [String] = []
+        if !bypass && wantProcessTap {
+            trackedBackoffKeys.append(Self.processTapBackoffKey)
+        }
+        if !bypass {
+            for desc in activeLocalOutputs {
+                trackedBackoffKeys.append(Self.sinkBackoffKey(desc.platformUid))
+            }
+        }
+        if micPlan.wantLocalMicCapture, let micUid = micPlan.localMicDeviceUid {
+            trackedBackoffKeys.append(Self.micBackoffKey(micUid))
+        }
+        if micPlan.wantVirtualMicBridge, let vmicUid = micPlan.virtualMicDeviceUid {
+            trackedBackoffKeys.append(Self.virtualMicBackoffKey(vmicUid))
+        }
+        lastTrackedBackoffKeys = trackedBackoffKeys
+
+        // 3. Topology signature debounce: skip halExecutor.enqueueLatest if hardware topology is unchanged,
+        // no backoff cooldown has expired for retry, and all required active components are already ready or in-flight.
+        let halInFlight = (halReconcileInFlightGeneration != nil)
+            && (halReconcileInFlightGeneration == lastDispatchedGeneration)
+            && halExecutor.isCurrent(lastDispatchedGeneration)
+        let signatureUnchanged = (lastDispatchedTopologySignature == topologySignature)
+            && halExecutor.isCurrent(lastDispatchedGeneration)
+        let hasExpiredBackoff = failureBackoff.hasExpiredDegradedEntry(for: trackedBackoffKeys)
+        let hasUnstartedAttemptableComponent: Bool = {
+            if halInFlight { return false }
+            if !bypass && wantProcessTap && !processTapCapture.isRunning
+                && failureBackoff.canAttempt(key: Self.processTapBackoffKey) {
+                return true
+            }
+            if !bypass && !desiredSinksToStart.isEmpty {
+                return true
+            }
+            if micPlan.wantLocalMicCapture,
+               let micDevId = micPlan.localMicDeviceId,
+               let micUid = micPlan.localMicDeviceUid,
+               (!micCaptureEngine.isRunning || micCaptureEngine.currentDeviceId != micDevId),
+               failureBackoff.canAttempt(key: Self.micBackoffKey(micUid)) {
+                return true
+            }
+            if micPlan.wantVirtualMicBridge,
+               let vmicUid = micPlan.virtualMicDeviceUid,
+               !virtualMicBridge.isRunning,
+               failureBackoff.canAttempt(key: Self.virtualMicBackoffKey(vmicUid)) {
+                return true
+            }
+            return false
+        }()
+
+        let shouldDispatchHal = forceHalReconcile
+            || !signatureUnchanged
+            || !sinksToStop.isEmpty
+            || pumpThreadToDrain != nil
+            || hasExpiredBackoff
+            || hasUnstartedAttemptableComponent
+
+        if shouldDispatchHal {
+            let plan = AudioHalReconcilePlan(
+                localHostId: hostId,
+                bypass: bypass,
+                wantProcessTap: wantProcessTap,
+                suppressNativeDirectOut: true,
+                desiredSinks: desiredSinksToStart,
+                wantLocalMicCapture: micPlan.wantLocalMicCapture,
+                localMicDeviceId: micPlan.localMicDeviceId,
+                localMicDeviceUid: micPlan.localMicDeviceUid,
+                wantVirtualMicBridge: micPlan.wantVirtualMicBridge,
+                virtualMicDeviceUid: micPlan.virtualMicDeviceUid
+            )
+            scheduleAsyncHalReconcile(plan, signature: topologySignature)
+        }
+
+        scheduleBackoffRetryTimerIfNeeded(for: trackedBackoffKeys)
 
         sendStreamSubscriptionIfNeeded(
-            activeLocalOutputs: activeLocalOutputs,
+            activeLocalOutputs: healthyActiveLocalOutputs,
             shouldEnableAecForCurrentTopology: shouldAec,
             isLocalActiveMic: isLocalActiveMic
         )
@@ -1500,15 +1700,26 @@ final class AudioMixerCoordinator: ObservableObject {
         pumpBox.lock.unlock()
     }
 
-    private func scheduleAsyncHalReconcile(_ plan: AudioHalReconcilePlan) {
+    private func scheduleAsyncHalReconcile(
+        _ plan: AudioHalReconcilePlan,
+        signature: AudioHalTopologySignature
+    ) {
         let tap = processTapCapture
         let mic = micCaptureEngine
         let vmic = virtualMicBridge
         let backoff = failureBackoff
+        let executor = halExecutor
+        let registry = halSinkRegistry
 
-        _ = halExecutor.enqueueLatest(onSkippedStale: { staleGen in
+        let dispatchedGen = halExecutor.enqueueLatest(onSkippedStale: { staleGen in
             AudioDiagnosticsLog.info("skipped stale HAL reconcile gen=\(staleGen)")
         }) { [weak self] gen, isCurrent in
+            defer {
+                Task { @MainActor [weak self] in
+                    self?.markHalReconcileCompleted(generation: gen)
+                }
+            }
+
             // --- A. ProcessTap Capture ---
             if plan.bypass || !plan.wantProcessTap {
                 if tap.isRunning {
@@ -1535,6 +1746,8 @@ final class AudioMixerCoordinator: ObservableObject {
                             tap.stop()
                             return
                         }
+                        AudioDiagnosticsLog.resetThrottle(prefix: "fail::\(tapKey)")
+                        AudioDiagnosticsLog.resetThrottle(prefix: "backoff::\(tapKey)")
                         if backoff.recordSuccess(key: tapKey) {
                             AudioDiagnosticsLog.info("processTap recovered from previous failure gen=\(gen)")
                         }
@@ -1542,13 +1755,17 @@ final class AudioMixerCoordinator: ObservableObject {
                         tap.stop()
                         let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
                         let errText = AudioHalStatusFormatter.describeError(error)
+                        let statusTag = AudioHalStatusFormatter.statusTag(for: error)
                         let outcome = backoff.recordFailure(key: tapKey, errorDescription: errText)
-                        AudioDiagnosticsLog.throttledError(key: "fail::\(tapKey)") { suppressed in
+                        AudioDiagnosticsLog.throttledError(key: "fail::\(tapKey)::\(statusTag)") { suppressed in
                             let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
                             return String(
                                 format: "processTap start/reconfig failed gen=%llu elapsed=%dms failures=%d cooldown=%.1fs err=%@%@",
                                 gen, ms, outcome.failureCount, outcome.cooldownSeconds, errText, suffix
                             )
+                        }
+                        Task { @MainActor [weak self] in
+                            self?.handleNonSinkHalFailure()
                         }
                     }
                 }
@@ -1573,6 +1790,9 @@ final class AudioMixerCoordinator: ObservableObject {
                     continue
                 }
 
+                // 设备级单实例串行化：同 deviceId 若存在未提交/旧实例，先在 halExecutor 内同步停流并移除，绝不双 AUHAL 并发
+                registry.stopAndRemoveIfPresent(deviceId: spec.deviceId)
+
                 let sink = CoreAudioDirectedOutputSink(
                     deviceId: spec.deviceId,
                     deviceUid: spec.deviceUid,
@@ -1596,23 +1816,34 @@ final class AudioMixerCoordinator: ObservableObject {
 
                     guard isCurrent() else {
                         AudioDiagnosticsLog.info("discarding stale sink start gen=\(gen) deviceID=\(spec.deviceId) uid=\(spec.deviceUid)")
-                        sink.stop()
+                        registry.stopAndRemove(sink)
                         break
                     }
 
+                    registry.register(sink)
+                    AudioDiagnosticsLog.resetThrottle(prefix: "fail::\(sinkKey)")
+                    AudioDiagnosticsLog.resetThrottle(prefix: "backoff::\(sinkKey)")
                     if backoff.recordSuccess(key: sinkKey) {
                         AudioDiagnosticsLog.info("sink recovered deviceID=\(spec.deviceId) uid=\(spec.deviceUid) name=\(spec.displayName)")
                     }
 
-                    Task { @MainActor [weak self] in
-                        self?.commitStartedLocalOutputSink(sink, spec: spec, generation: gen)
+                    // 若回主线程时 self 已释放，立刻转交后台 halExecutor 停流析构，绝不在 @MainActor 析构触发 controlQueue.sync
+                    Task { @MainActor [weak self, executor, registry] in
+                        guard let self else {
+                            executor.enqueueCleanup {
+                                registry.stopAndRemove(sink)
+                            }
+                            return
+                        }
+                        self.commitStartedLocalOutputSink(sink, spec: spec, generation: gen)
                     }
                 } catch {
-                    sink.stop()
+                    registry.stopAndRemove(sink)
                     let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
                     let errText = AudioHalStatusFormatter.describeError(error)
+                    let statusTag = AudioHalStatusFormatter.statusTag(for: error)
                     let outcome = backoff.recordFailure(key: sinkKey, errorDescription: errText)
-                    AudioDiagnosticsLog.throttledError(key: "fail::\(sinkKey)") { suppressed in
+                    AudioDiagnosticsLog.throttledError(key: "fail::\(sinkKey)::\(statusTag)") { suppressed in
                         let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
                         return String(
                             format: "sink start failed -> fallback degrade gen=%llu deviceID=%u uid=%@ name=%@ elapsed=%dms failures=%d cooldown=%.1fs err=%@%@",
@@ -1649,6 +1880,8 @@ final class AudioMixerCoordinator: ObservableObject {
                                 mic.stop()
                                 return
                             }
+                            AudioDiagnosticsLog.resetThrottle(prefix: "fail::\(micKey)")
+                            AudioDiagnosticsLog.resetThrottle(prefix: "backoff::\(micKey)")
                             if backoff.recordSuccess(key: micKey) {
                                 AudioDiagnosticsLog.info("micCapture recovered deviceID=\(micDevId) uid=\(micUid)")
                             }
@@ -1656,13 +1889,17 @@ final class AudioMixerCoordinator: ObservableObject {
                             mic.stop()
                             let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
                             let errText = AudioHalStatusFormatter.describeError(error)
+                            let statusTag = AudioHalStatusFormatter.statusTag(for: error)
                             let outcome = backoff.recordFailure(key: micKey, errorDescription: errText)
-                            AudioDiagnosticsLog.throttledError(key: "fail::\(micKey)") { suppressed in
+                            AudioDiagnosticsLog.throttledError(key: "fail::\(micKey)::\(statusTag)") { suppressed in
                                 let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
                                 return String(
                                     format: "micCapture start failed gen=%llu deviceID=%u uid=%@ elapsed=%dms failures=%d cooldown=%.1fs err=%@%@",
                                     gen, micDevId, micUid, ms, outcome.failureCount, outcome.cooldownSeconds, errText, suffix
                                 )
+                            }
+                            Task { @MainActor [weak self] in
+                                self?.handleNonSinkHalFailure()
                             }
                         }
                     }
@@ -1692,6 +1929,8 @@ final class AudioMixerCoordinator: ObservableObject {
                                 vmic.stop()
                                 return
                             }
+                            AudioDiagnosticsLog.resetThrottle(prefix: "fail::\(vmicKey)")
+                            AudioDiagnosticsLog.resetThrottle(prefix: "backoff::\(vmicKey)")
                             if backoff.recordSuccess(key: vmicKey) {
                                 AudioDiagnosticsLog.info("virtualMicBridge recovered uid=\(vmicUid)")
                             }
@@ -1699,19 +1938,37 @@ final class AudioMixerCoordinator: ObservableObject {
                             vmic.stop()
                             let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
                             let errText = AudioHalStatusFormatter.describeError(error)
+                            let statusTag = AudioHalStatusFormatter.statusTag(for: error)
                             let outcome = backoff.recordFailure(key: vmicKey, errorDescription: errText)
-                            AudioDiagnosticsLog.throttledError(key: "fail::\(vmicKey)") { suppressed in
+                            AudioDiagnosticsLog.throttledError(key: "fail::\(vmicKey)::\(statusTag)") { suppressed in
                                 let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
                                 return String(
                                     format: "virtualMicBridge start failed gen=%llu uid=%@ elapsed=%dms failures=%d cooldown=%.1fs err=%@%@",
                                     gen, vmicUid, ms, outcome.failureCount, outcome.cooldownSeconds, errText, suffix
                                 )
                             }
+                            Task { @MainActor [weak self] in
+                                self?.handleNonSinkHalFailure()
+                            }
                         }
                     }
                 }
             }
         }
+
+        lastDispatchedTopologySignature = signature
+        lastDispatchedGeneration = dispatchedGen
+        halReconcileInFlightGeneration = dispatchedGen
+    }
+
+    private func markHalReconcileCompleted(generation: UInt64) {
+        if halReconcileInFlightGeneration == generation {
+            halReconcileInFlightGeneration = nil
+        }
+    }
+
+    private func handleNonSinkHalFailure() {
+        scheduleBackoffRetryTimerIfNeeded(for: lastTrackedBackoffKeys)
     }
 
     private func commitStartedLocalOutputSink(
@@ -1732,17 +1989,26 @@ final class AudioMixerCoordinator: ObservableObject {
 
         guard stillWanted else {
             AudioDiagnosticsLog.info("discarding obsolete sink commit on MainActor gen=\(generation) deviceID=\(spec.deviceId) uid=\(spec.deviceUid)")
+            let registry = halSinkRegistry
             halExecutor.enqueueCleanup {
-                sink.stop()
+                registry.stopAndRemove(sink)
             }
             return
         }
 
-        degradedOutputGlobalIds.remove(spec.globalId)
+        let wasDegraded = (degradedOutputGlobalIds.remove(spec.globalId) != nil)
         localOutputSinks[spec.globalId] = sink
         mountFanoutSlotsForActiveSinks()
         applyDigitalGainsToLocalSinks()
         syncPumpBoxSnapshot()
+
+        if wasDegraded {
+            AudioDiagnosticsLog.info("transient degraded output auto-recovered globalId=\(spec.globalId) deviceID=\(spec.deviceId) uid=\(spec.deviceUid)")
+            publishViewState()
+            reconcileAudioPipeline()
+        } else {
+            scheduleBackoffRetryTimerIfNeeded(for: lastTrackedBackoffKeys)
+        }
     }
 
     private func handleFailedLocalOutputSinkStart(
@@ -1750,42 +2016,61 @@ final class AudioMixerCoordinator: ObservableObject {
         outcome: AudioFailureBackoffOutcome,
         errorDescription: String
     ) {
-        // Clean up any stale attachment & degrade failing output to muted fallback (preserving preMuteVolume, never unmuting builtInSpeaker)
+        // Clean up any stale attachment off MainActor
         if let existing = localOutputSinks.removeValue(forKey: spec.globalId) {
             detachRemoteRing(forOutputGlobalId: spec.globalId, sink: existing)
+            let registry = halSinkRegistry
             halExecutor.enqueueCleanup {
-                existing.stop()
+                registry.stopAndRemove(existing)
             }
         } else {
             detachRemoteRing(forOutputGlobalId: spec.globalId, sink: nil)
         }
 
-        degradedOutputGlobalIds.insert(spec.globalId)
+        if outcome.failureCount < Self.persistentFallbackFailureThreshold {
+            // 阶段 1（failureCount < 5，冷却 2s/4s/8s/16s 覆盖 30s 显示器 DP/HDMI 唤醒窗口）：
+            // 不修改 mixerState.outputDevices[id].muted，仅标记瞬态降级、加固防社死静音、暂停无效 0x45 订阅并由定时器自动重试。
+            degradedOutputGlobalIds.insert(spec.globalId)
+            enforceMutedLocalSpeakersHardwareGuard(defaultUid: audioOutputMonitor.cachedDefaultOutputDeviceUid)
 
-        var degradedMuted = false
-        if var st = mixerState.outputDevices[spec.globalId], !st.muted {
-            if st.volume > 0 {
-                st.preMuteVolume = st.volume
-            }
-            st.muted = true
-            st.stamp = nextStamp()
-            mixerState.outputDevices[spec.globalId] = st
-            degradedMuted = true
-            sendTileMutationImmediately(entityKind: "output", entityId: spec.globalId, state: st)
-        }
-
-        AudioDiagnosticsLog.warn(
-            String(
-                format: "output degraded fallback globalId=%@ deviceID=%u uid=%@ name=%@ mutedFallback=%@ failures=%d cooldown=%.1fs err=%@",
-                spec.globalId, spec.deviceId, spec.deviceUid, spec.displayName,
-                degradedMuted ? "true" : "false", outcome.failureCount, outcome.cooldownSeconds, errorDescription
+            AudioDiagnosticsLog.warn(
+                String(
+                    format: "output transient degrade (stage 1) globalId=%@ deviceID=%u uid=%@ name=%@ failures=%d/%d nextRetry=%.1fs err=%@",
+                    spec.globalId, spec.deviceId, spec.deviceUid, spec.displayName,
+                    outcome.failureCount, Self.persistentFallbackFailureThreshold, outcome.cooldownSeconds, errorDescription
+                )
             )
-        )
 
-        syncPumpBoxSnapshot()
-        publishViewState()
-        if degradedMuted {
-            // Re-evaluate bypass / subscriptions now that this unready endpoint has degraded to muted
+            syncPumpBoxSnapshot()
+            publishViewState()
+            reconcileAudioPipeline()
+        } else {
+            // 阶段 2（failureCount >= 5，持续硬件故障）：
+            // 落盘静音回退（保留 preMuteVolume），广播 0x43，停止后台轮询直至唤醒/热插拔/用户手动操作。
+            degradedOutputGlobalIds.remove(spec.globalId)
+            var degradedMuted = false
+            if var st = mixerState.outputDevices[spec.globalId], !st.muted {
+                if st.volume > 0 {
+                    st.preMuteVolume = st.volume
+                }
+                st.muted = true
+                st.stamp = nextStamp()
+                mixerState.outputDevices[spec.globalId] = st
+                degradedMuted = true
+                sendTileMutationImmediately(entityKind: "output", entityId: spec.globalId, state: st)
+            }
+            enforceMutedLocalSpeakersHardwareGuard(defaultUid: audioOutputMonitor.cachedDefaultOutputDeviceUid)
+
+            AudioDiagnosticsLog.warn(
+                String(
+                    format: "output persistent fallback muted (stage 2) globalId=%@ deviceID=%u uid=%@ name=%@ mutedFallback=%@ failures=%d err=%@",
+                    spec.globalId, spec.deviceId, spec.deviceUid, spec.displayName,
+                    degradedMuted ? "true" : "false", outcome.failureCount, errorDescription
+                )
+            )
+
+            syncPumpBoxSnapshot()
+            publishViewState()
             reconcileAudioPipeline()
         }
     }
@@ -1883,7 +2168,14 @@ final class AudioMixerCoordinator: ObservableObject {
 
         for (globalId, sink) in localOutputSinks {
             if sink.ringBuffer(forSourceId: localHostId) == nil {
-                _ = try? sink.acquireSlot(forSourceId: localHostId, targetGain: 1.0, targetLevelMs: 10.0)
+                do {
+                    _ = try sink.acquireSlot(forSourceId: localHostId, targetGain: 1.0, targetLevelMs: 10.0)
+                } catch {
+                    AudioDiagnosticsLog.throttledWarn(key: "sink::acquireSlot::\(globalId)::local") { suppressed in
+                        let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
+                        return "mountFanoutSlots acquireSlot(local) failed globalId=\(globalId) deviceID=\(sink.deviceId) err=\(AudioHalStatusFormatter.describeError(error))\(suffix)"
+                    }
+                }
             }
 
             if let peerId, let peerShortId {
@@ -1909,13 +2201,19 @@ final class AudioMixerCoordinator: ObservableObject {
                         gainMode: desc.gainMode
                     ).digitalStreamMultiplier
                 }()
-                if let (_, ring) = try? sink.acquireSlot(forSourceId: peerId, targetGain: initialPeerGain, targetLevelMs: 10.0) {
+                do {
+                    let (_, ring) = try sink.acquireSlot(forSourceId: peerId, targetGain: initialPeerGain, targetLevelMs: 10.0)
                     udpEngine.addReceiveRingBuffer(ring, for: targetKey)
                     sinkRemoteAttachments[globalId] = RemoteSinkRingAttachment(
                         peerId: peerId,
                         key: targetKey,
                         ring: ring
                     )
+                } catch {
+                    AudioDiagnosticsLog.throttledWarn(key: "sink::acquireSlot::\(globalId)::peer::\(peerId)") { suppressed in
+                        let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
+                        return "mountFanoutSlots acquireSlot(peer) failed globalId=\(globalId) peerId=\(peerId) deviceID=\(sink.deviceId) err=\(AudioHalStatusFormatter.describeError(error))\(suffix)"
+                    }
                 }
             } else {
                 detachRemoteRing(forOutputGlobalId: globalId, sink: sink)
@@ -2235,14 +2533,16 @@ final class AudioMixerCoordinator: ObservableObject {
             let resolvedPort: UInt16
             do {
                 resolvedPort = try udp.start()
+                AudioDiagnosticsLog.resetThrottle(prefix: "fail::\(udpKey)")
                 if backoff.recordSuccess(key: udpKey) {
                     AudioDiagnosticsLog.info("udpEngine recovered port=\(resolvedPort)")
                 }
             } catch {
                 let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
                 let errText = AudioHalStatusFormatter.describeError(error)
+                let statusTag = AudioHalStatusFormatter.statusTag(for: error)
                 let outcome = backoff.recordFailure(key: udpKey, errorDescription: errText)
-                AudioDiagnosticsLog.throttledError(key: "fail::\(udpKey)") { suppressed in
+                AudioDiagnosticsLog.throttledError(key: "fail::\(udpKey)::\(statusTag)") { suppressed in
                     let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
                     return String(
                         format: "udpEngine start failed elapsed=%dms failures=%d cooldown=%.1fs err=%@%@",
@@ -2344,9 +2644,22 @@ final class AudioMixerCoordinator: ObservableObject {
         let decoder = JSONDecoder()
         switch type {
         case .audioSessionHello:
-            guard let hello = try? decoder.decode(AudioSessionHelloPacket.self, from: payload),
-                  let keyData = Self.dataFromHex(hello.sessionKeyHex),
+            let hello: AudioSessionHelloPacket
+            do {
+                hello = try decoder.decode(AudioSessionHelloPacket.self, from: payload)
+            } catch {
+                AudioDiagnosticsLog.throttledWarn(key: "ctrl::decode::0x40") { suppressed in
+                    let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
+                    return "control 0x40 audioSessionHello decode failed bytes=\(payload.count) err=\(AudioHalStatusFormatter.describeError(error))\(suffix)"
+                }
+                return
+            }
+            guard let keyData = Self.dataFromHex(hello.sessionKeyHex),
                   keyData.count == AudioMediaWireCodec.sessionKeyByteCount else {
+                AudioDiagnosticsLog.throttledWarn(key: "ctrl::invalidKey::0x40") { suppressed in
+                    let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
+                    return "control 0x40 audioSessionHello invalid sessionKeyHex hostId=\(hello.hostId) len=\(hello.sessionKeyHex.count)\(suffix)"
+                }
                 return
             }
             peerUdpPortByHostId[hello.hostId] = hello.udpMediaPort
@@ -2367,7 +2680,14 @@ final class AudioMixerCoordinator: ObservableObject {
             reconcileAudioPipeline()
 
         case .audioCatalogSync:
-            guard let catalog = try? decoder.decode(AudioCatalogSyncPacket.self, from: payload) else {
+            let catalog: AudioCatalogSyncPacket
+            do {
+                catalog = try decoder.decode(AudioCatalogSyncPacket.self, from: payload)
+            } catch {
+                AudioDiagnosticsLog.throttledWarn(key: "ctrl::decode::0x41") { suppressed in
+                    let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
+                    return "control 0x41 audioCatalogSync decode failed bytes=\(payload.count) err=\(AudioHalStatusFormatter.describeError(error))\(suffix)"
+                }
                 return
             }
             remoteCatalogsByHostId[catalog.hostId] = catalog
@@ -2376,40 +2696,92 @@ final class AudioMixerCoordinator: ObservableObject {
             reconcileAudioPipeline()
 
         case .audioMixerStateSync:
-            guard let packet = try? decoder.decode(AudioMixerStateSyncPacket.self, from: payload) else {
+            let packet: AudioMixerStateSyncPacket
+            do {
+                packet = try decoder.decode(AudioMixerStateSyncPacket.self, from: payload)
+            } catch {
+                AudioDiagnosticsLog.throttledWarn(key: "ctrl::decode::0x42") { suppressed in
+                    let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
+                    return "control 0x42 audioMixerStateSync decode failed bytes=\(payload.count) err=\(AudioHalStatusFormatter.describeError(error))\(suffix)"
+                }
                 return
             }
-            lamportClock = max(lamportClock, packet.stateEpoch)
+            // [XPLAT-P0-1] 按全量实体最大 lamportSeq 单调推进本地 Lamport 时钟
+            lamportClock = max(lamportClock, packet.stateEpoch, packet.maxEntityLamportSeq)
+            let prevLocalMutedById = Dictionary(
+                uniqueKeysWithValues: localOutputs.map { ($0.globalId, mixerState.outputDevices[$0.globalId]?.muted ?? true) }
+            )
             let changed = AudioMixerStateReducer.mergeRemoteStatePacket(local: &mixerState, packet: packet)
             if changed {
+                var didResetBackoff = false
                 for out in localOutputs {
                     if let st = mixerState.outputDevices[out.globalId] {
+                        let wasMuted = prevLocalMutedById[out.globalId] ?? true
+                        if !st.muted && (wasMuted || degradedOutputGlobalIds.contains(out.globalId)) {
+                            if resetOutputBackoffIfNeeded(forGlobalId: out.globalId) {
+                                didResetBackoff = true
+                            }
+                        }
                         applyOutputGainAndMute(globalId: out.globalId, state: st)
                     }
                 }
                 publishViewState()
-                reconcileAudioPipeline()
+                reconcileAudioPipeline(forceHalReconcile: didResetBackoff)
             }
 
         case .audioTileMutation:
-            guard let mutation = try? decoder.decode(AudioTileMutationPacket.self, from: payload) else {
+            let mutation: AudioTileMutationPacket
+            do {
+                mutation = try decoder.decode(AudioTileMutationPacket.self, from: payload)
+            } catch {
+                AudioDiagnosticsLog.throttledWarn(key: "ctrl::decode::0x43") { suppressed in
+                    let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
+                    return "control 0x43 audioTileMutation decode failed bytes=\(payload.count) err=\(AudioHalStatusFormatter.describeError(error))\(suffix)"
+                }
                 return
             }
             lamportClock = max(lamportClock, mutation.lamportSeq)
             let applied = AudioMixerStateReducer.applyRemoteMutation(state: &mixerState, mutation: mutation)
             if applied {
+                var didResetBackoff = false
                 if mutation.entityKind == "output", let st = mixerState.outputDevices[mutation.entityId] {
+                    if !st.muted {
+                        didResetBackoff = resetOutputBackoffIfNeeded(forGlobalId: mutation.entityId)
+                    }
                     applyOutputGainAndMute(globalId: mutation.entityId, state: st)
+                } else if mutation.entityKind == "mic", !mutation.muted,
+                          let desc = allEndpointsCatalog.first(where: { $0.globalId == mutation.entityId && $0.isInput }) {
+                    let micKey = Self.micBackoffKey(desc.platformUid)
+                    if failureBackoff.reset(key: micKey) {
+                        AudioDiagnosticsLog.resetThrottle(prefix: "fail::\(micKey)")
+                        AudioDiagnosticsLog.resetThrottle(prefix: "backoff::\(micKey)")
+                        didResetBackoff = true
+                    }
                 }
                 publishViewState()
-                reconcileAudioPipeline()
+                reconcileAudioPipeline(forceHalReconcile: didResetBackoff)
             }
 
         case .audioGlobalVolumeStep:
-            guard let step = try? decoder.decode(AudioGlobalVolumeStepPacket.self, from: payload),
-                  step.senderHostId != localHostId,
-                  !seenRemoteVolumeEvents.contains(step.eventId),
-                  let action = GlobalVolumeAction(rawValue: step.action) else {
+            let step: AudioGlobalVolumeStepPacket
+            do {
+                step = try decoder.decode(AudioGlobalVolumeStepPacket.self, from: payload)
+            } catch {
+                AudioDiagnosticsLog.throttledWarn(key: "ctrl::decode::0x44") { suppressed in
+                    let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
+                    return "control 0x44 audioGlobalVolumeStep decode failed bytes=\(payload.count) err=\(AudioHalStatusFormatter.describeError(error))\(suffix)"
+                }
+                return
+            }
+            guard step.senderHostId != localHostId,
+                  !seenRemoteVolumeEvents.contains(step.eventId) else {
+                return
+            }
+            guard let action = GlobalVolumeAction(rawValue: step.action) else {
+                AudioDiagnosticsLog.throttledWarn(key: "ctrl::invalidAction::0x44") { suppressed in
+                    let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
+                    return "control 0x44 audioGlobalVolumeStep unknown action=\(step.action)\(suffix)"
+                }
                 return
             }
             seenRemoteVolumeEvents.insert(step.eventId)
@@ -2428,16 +2800,27 @@ final class AudioMixerCoordinator: ObservableObject {
                 nowStamp: stamp
             )
             lastActiveOutputSet = result.lastActiveOutputSet
+            var didResetBackoff = false
             for outId in result.updatedOutputIds {
                 if let st = mixerState.outputDevices[outId] {
+                    if !st.muted, resetOutputBackoffIfNeeded(forGlobalId: outId) {
+                        didResetBackoff = true
+                    }
                     applyOutputGainAndMute(globalId: outId, state: st)
                 }
             }
             publishViewState()
-            reconcileAudioPipeline()
+            reconcileAudioPipeline(forceHalReconcile: didResetBackoff)
 
         case .audioStreamSubscription:
-            guard let sub = try? decoder.decode(AudioStreamSubscriptionPacket.self, from: payload) else {
+            let sub: AudioStreamSubscriptionPacket
+            do {
+                sub = try decoder.decode(AudioStreamSubscriptionPacket.self, from: payload)
+            } catch {
+                AudioDiagnosticsLog.throttledWarn(key: "ctrl::decode::0x45") { suppressed in
+                    let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
+                    return "control 0x45 audioStreamSubscription decode failed bytes=\(payload.count) err=\(AudioHalStatusFormatter.describeError(error))\(suffix)"
+                }
                 return
             }
             peerSubscriptionByHostId[sub.subscriberHostId] = sub
@@ -2624,6 +3007,158 @@ final class AudioMixerCoordinator: ObservableObject {
         }
         RunLoop.main.add(timer, forMode: .common)
         diagTimer = timer
+    }
+
+    // MARK: Anti-Embarrassment Hardware Guard, Backoff Timer & System Wake Recovery
+
+    private func currentDefaultOutputSupportsHardwareMute(defaultUid: String?) -> Bool {
+        guard let defaultUid else { return false }
+        if let desc = localOutputs.first(where: { $0.platformUid == defaultUid }) {
+            switch desc.gainMode {
+            case .osEndpointHardware:
+                return true
+            case .smartMonitorBleAdb, .ddcHardwareVcp62:
+                if let ep = localEndpointsRaw.first(where: { $0.deviceUid == defaultUid && $0.isOutput }) {
+                    return ep.supportsHardwareVolume
+                }
+                return false
+            case .pureSoftwareDigital:
+                return false
+            }
+        }
+        if let ep = localEndpointsRaw.first(where: { $0.deviceUid == defaultUid && $0.isOutput }) {
+            return ep.supportsHardwareVolume
+        }
+        return false
+    }
+
+    private func enforceMutedLocalSpeakersHardwareGuard(defaultUid: String?) {
+        let hostId = localHostId
+        var uidsToMute: [String] = []
+        var seenUids: Set<String> = []
+
+        for desc in localOutputs where desc.isOnline && desc.gainMode == .osEndpointHardware {
+            let isMutedOrDegraded = (mixerState.outputDevices[desc.globalId]?.muted ?? true)
+                || degradedOutputGlobalIds.contains(desc.globalId)
+            guard isMutedOrDegraded else { continue }
+
+            let isBuiltInSpeaker = (desc.kind == .builtInSpeaker)
+            let isCurrentDefault = (defaultUid != nil && desc.platformUid == defaultUid)
+            if (isBuiltInSpeaker || isCurrentDefault) && seenUids.insert(desc.platformUid).inserted {
+                uidsToMute.append(desc.platformUid)
+            }
+        }
+
+        if let defaultUid,
+           seenUids.insert(defaultUid).inserted,
+           localEndpointsRaw.contains(where: { $0.deviceUid == defaultUid && $0.isOutput && $0.supportsHardwareVolume }) {
+            let gid = AudioEndpointDescriptor.makeGlobalId(hostId: hostId, platformUid: defaultUid)
+            let isActiveAndHealthy = (mixerState.outputDevices[gid]?.muted == false)
+                && !degradedOutputGlobalIds.contains(gid)
+            if !isActiveAndHealthy {
+                uidsToMute.append(defaultUid)
+            }
+        }
+
+        guard !uidsToMute.isEmpty else { return }
+        let monitor = audioOutputMonitor
+        hardwareControlQueue.async {
+            for uid in uidsToMute {
+                _ = monitor.setHardwareMute(deviceUid: uid, muted: true)
+            }
+        }
+    }
+
+    @discardableResult
+    private func resetOutputBackoffIfNeeded(forGlobalId globalId: String) -> Bool {
+        var didReset = (degradedOutputGlobalIds.remove(globalId) != nil)
+        if let desc = allEndpointsCatalog.first(where: { $0.globalId == globalId && !$0.isInput }) {
+            let key = Self.sinkBackoffKey(desc.platformUid)
+            if failureBackoff.reset(key: key) {
+                AudioDiagnosticsLog.resetThrottle(prefix: "fail::\(key)")
+                AudioDiagnosticsLog.resetThrottle(prefix: "backoff::\(key)")
+                didReset = true
+            }
+        }
+        return didReset
+    }
+
+    private func cancelBackoffRetryTimer() {
+        backoffRetryTimer?.setEventHandler {}
+        backoffRetryTimer?.cancel()
+        backoffRetryTimer = nil
+    }
+
+    private func scheduleBackoffRetryTimerIfNeeded(for keys: [String]) {
+        guard let minCooldown = failureBackoff.minRemainingCooldown(for: keys) else {
+            cancelBackoffRetryTimer()
+            return
+        }
+        cancelBackoffRetryTimer()
+        let delayMs = max(50, Int(((minCooldown + 0.05) * 1000.0).rounded()))
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.main)
+        timer.schedule(deadline: .now() + .milliseconds(delayMs), repeating: .never, leeway: .milliseconds(25))
+        timer.setEventHandler { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.cancelBackoffRetryTimer()
+                self.reconcileAudioPipeline(forceHalReconcile: true)
+            }
+        }
+        backoffRetryTimer = timer
+        timer.resume()
+    }
+
+    private func installWakeObserversIfNeeded() {
+        guard wakeObservers.isEmpty else { return }
+        let center = NSWorkspace.shared.notificationCenter
+        let names: [Notification.Name] = [
+            NSWorkspace.didWakeNotification,
+            NSWorkspace.screensDidWakeNotification,
+        ]
+        for name in names {
+            let token = center.addObserver(forName: name, object: nil, queue: nil) { [weak self] note in
+                let eventName = note.name.rawValue
+                Task { @MainActor [weak self] in
+                    self?.handleSystemOrScreenWake(reason: eventName)
+                }
+            }
+            wakeObservers.append(token)
+        }
+    }
+
+    private func removeWakeObservers() {
+        let center = NSWorkspace.shared.notificationCenter
+        for token in wakeObservers {
+            center.removeObserver(token)
+        }
+        wakeObservers.removeAll()
+        postWakeRecheckWorkItem?.cancel()
+        postWakeRecheckWorkItem = nil
+    }
+
+    private func handleSystemOrScreenWake(reason: String) {
+        AudioDiagnosticsLog.info("system/screen wake detected (\(reason)); clearing audio backoff and re-reconciling")
+        failureBackoff.resetAll()
+        degradedOutputGlobalIds.removeAll()
+        AudioDiagnosticsLog.resetThrottle(prefix: "fail::")
+        AudioDiagnosticsLog.resetThrottle(prefix: "backoff::")
+        cancelBackoffRetryTimer()
+        lastDispatchedTopologySignature = nil
+
+        audioOutputMonitor.refreshCatalogAsync(notifyIfChanged: true)
+        reconcileAudioPipeline(forceHalReconcile: true)
+
+        postWakeRecheckWorkItem?.cancel()
+        let recheck = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.audioOutputMonitor.refreshCatalogAsync(notifyIfChanged: true)
+                self.reconcileAudioPipeline(forceHalReconcile: true)
+            }
+        }
+        postWakeRecheckWorkItem = recheck
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: recheck)
     }
 
     // MARK: Helpers

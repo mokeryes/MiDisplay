@@ -43,6 +43,14 @@ public enum AudioHalStatusFormatter {
         return String(describing: error)
     }
 
+    /// 提取用于错误日志节流区分的稳定错误码/原因标签：优先返回格式化 `OSStatus`，否则返回稳定错误描述。
+    public static func statusTag(for error: Error) -> String {
+        if let statusErr = error as? AudioOSStatusError, let status = statusErr.audioOSStatus {
+            return formatOSStatus(status)
+        }
+        return String(describing: error)
+    }
+
     public static func elapsedMs(since startNanos: UInt64, nowNanos: UInt64 = DispatchTime.now().uptimeNanoseconds) -> Int {
         guard nowNanos >= startNanos else { return 0 }
         return Int((nowNanos - startNanos) / 1_000_000)
@@ -100,6 +108,12 @@ public final class AudioLogThrottler: @unchecked Sendable {
         lock.unlock()
     }
 
+    public func reset(prefix: String) {
+        lock.lock()
+        buckets = buckets.filter { !$0.key.hasPrefix(prefix) }
+        lock.unlock()
+    }
+
     public func resetAll() {
         lock.lock()
         buckets.removeAll()
@@ -138,6 +152,13 @@ public enum AudioDiagnosticsLog {
         let t = defaultThrottler
         lock.unlock()
         t.reset(key: key)
+    }
+
+    public static func resetThrottle(prefix: String) {
+        lock.lock()
+        let t = defaultThrottler
+        lock.unlock()
+        t.reset(prefix: prefix)
     }
 
     public static func info(_ message: @autoclosure () -> String) {
@@ -252,6 +273,39 @@ public final class AudioFailureBackoffTracker: @unchecked Sendable {
         return max(0.0, entry.nextAllowedTime - now)
     }
 
+    /// 返回给定组件 key 集合中最小的正剩余冷却时间（秒），供自动重试定时器精确调度；若均无冷却中项则返回 `nil`。
+    public func minRemainingCooldown(for keys: [String], now: TimeInterval? = nil) -> TimeInterval? {
+        let current = now ?? nowProvider()
+        lock.lock()
+        defer { lock.unlock() }
+        var minRem: TimeInterval?
+        for key in keys {
+            guard let entry = entries[key] else { continue }
+            let rem = entry.nextAllowedTime - current
+            if rem > 0.0 {
+                if let existing = minRem {
+                    if rem < existing { minRem = rem }
+                } else {
+                    minRem = rem
+                }
+            }
+        }
+        return minRem
+    }
+
+    /// 返回给定组件 key 集合中是否存在“此前失败过且冷却已到期、待重试”的条目。
+    public func hasExpiredDegradedEntry(for keys: [String], now: TimeInterval? = nil) -> Bool {
+        let current = now ?? nowProvider()
+        lock.lock()
+        defer { lock.unlock() }
+        for key in keys {
+            if let entry = entries[key], current >= entry.nextAllowedTime {
+                return true
+            }
+        }
+        return false
+    }
+
     public func failureCount(key: String) -> Int {
         lock.lock()
         defer { lock.unlock() }
@@ -301,6 +355,17 @@ public final class AudioFailureBackoffTracker: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return entries.removeValue(forKey: key) != nil
+    }
+
+    @discardableResult
+    public func reset(prefix: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        let matching = entries.keys.filter { $0.hasPrefix(prefix) }
+        for key in matching {
+            entries.removeValue(forKey: key)
+        }
+        return matching.count
     }
 
     public func resetAll() {
@@ -428,5 +493,63 @@ public final class AudioHalLifecycleExecutor: @unchecked Sendable {
             sem.signal()
         }
         return sem.wait(timeout: .now() + timeout) == .success
+    }
+}
+
+// MARK: - Hardware Topology Signature (Debounce Pure Gain Changes / Zero Generation Churn)
+
+/// 单个目标定向输出 Sink 的硬件拓扑规格（不含纯软件音量/增益数值）。
+public struct AudioHalSinkTopologySpec: Equatable, Hashable, Sendable {
+    public let globalId: String
+    public let deviceId: AudioDeviceID
+    public let channelCount: Int
+    public let isLoudspeaker: Bool
+
+    public init(
+        globalId: String,
+        deviceId: AudioDeviceID,
+        channelCount: Int,
+        isLoudspeaker: Bool
+    ) {
+        self.globalId = globalId
+        self.deviceId = deviceId
+        self.channelCount = channelCount
+        self.isLoudspeaker = isLoudspeaker
+    }
+}
+
+/// CoreAudio HAL 硬件拓扑签名（不含纯软件音量/增益数值）：
+/// 只要签名不变且无退避到期项，`AudioMixerCoordinator` 仅做无锁增益与 UDP 订阅更新，不推进 `halExecutor` generation。
+public struct AudioHalTopologySignature: Equatable, Hashable, Sendable {
+    public let bypass: Bool
+    public let wantProcessTap: Bool
+    public let suppressNativeDirectOut: Bool
+    public let targetSinks: [AudioHalSinkTopologySpec]
+    public let wantLocalMicCapture: Bool
+    public let localMicDeviceId: AudioDeviceID?
+    public let wantVirtualMicBridge: Bool
+    public let virtualMicDeviceUid: String?
+
+    public init(
+        bypass: Bool,
+        wantProcessTap: Bool,
+        suppressNativeDirectOut: Bool,
+        targetSinks: [AudioHalSinkTopologySpec],
+        wantLocalMicCapture: Bool,
+        localMicDeviceId: AudioDeviceID?,
+        wantVirtualMicBridge: Bool,
+        virtualMicDeviceUid: String?
+    ) {
+        self.bypass = bypass
+        self.wantProcessTap = wantProcessTap
+        self.suppressNativeDirectOut = suppressNativeDirectOut
+        self.targetSinks = targetSinks.sorted {
+            if $0.globalId != $1.globalId { return $0.globalId < $1.globalId }
+            return $0.deviceId < $1.deviceId
+        }
+        self.wantLocalMicCapture = wantLocalMicCapture
+        self.localMicDeviceId = localMicDeviceId
+        self.wantVirtualMicBridge = wantVirtualMicBridge
+        self.virtualMicDeviceUid = virtualMicDeviceUid
     }
 }

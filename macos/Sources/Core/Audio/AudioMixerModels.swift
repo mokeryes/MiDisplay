@@ -769,7 +769,9 @@ public enum AudioBypassPolicy {
         activeLocalOutputGlobalIds: [String],
         systemDefaultOutputGlobalId: String?,
         localHostSourceVolume: Int,
-        localHostSourceMuted: Bool
+        localHostSourceMuted: Bool,
+        defaultOutputSupportsHardwareMute: Bool = true,
+        hasTransientDegradedOutputs: Bool = false
     ) -> Bool {
         guard !hasIncomingRemoteStreams && !hasRemoteSubscribersToLocalSystemAudio else {
             return false
@@ -778,10 +780,36 @@ public enum AudioBypassPolicy {
             return false
         }
         if activeLocalOutputGlobalIds.isEmpty {
+            if hasTransientDegradedOutputs || (!localHostSourceMuted && !defaultOutputSupportsHardwareMute) {
+                return false
+            }
             return true
         }
         return activeLocalOutputGlobalIds.count == 1
             && activeLocalOutputGlobalIds[0] == systemDefaultOutputGlobalId
+    }
+}
+
+// MARK: - 0x42 State Sync Lamport Sequence Helper (XPLAT-P0-1)
+
+extension AudioMixerStateSyncPacket {
+    /// 返回 `0x42 AudioMixerStateSync` 中全部实体版本戳的最大 `lamportSeq`，
+    /// 用于接收端单调推进本地 Lamport 时钟，防止重连后新操作被对端 LWW 判定为旧版本丢弃。
+    public var maxEntityLamportSeq: UInt64 {
+        var maxSeq = activeMicSelectionStamp.lamportSeq
+        for state in micStates.values where state.stamp.lamportSeq > maxSeq {
+            maxSeq = state.stamp.lamportSeq
+        }
+        for stamp in micReceiverStamps.values where stamp.lamportSeq > maxSeq {
+            maxSeq = stamp.lamportSeq
+        }
+        for state in hostStates.values where state.stamp.lamportSeq > maxSeq {
+            maxSeq = state.stamp.lamportSeq
+        }
+        for state in outputStates.values where state.stamp.lamportSeq > maxSeq {
+            maxSeq = state.stamp.lamportSeq
+        }
+        return maxSeq
     }
 }
 

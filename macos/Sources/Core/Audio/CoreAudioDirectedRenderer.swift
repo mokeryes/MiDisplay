@@ -51,7 +51,11 @@ public enum CoreAudioDirectedRendererError: AudioOSStatusError, Equatable, Custo
 private struct DirectedRenderSlot {
     var enabled: Int32
     var targetGainBits: UInt32
+    var targetLevelMsBits: UInt32
     var freezeAsrc: Int32
+    var resetEpoch: UInt32
+    var appliedResetEpoch: UInt32
+    var drainToWriteCursor: UInt64
     var ringBufferRef: Unmanaged<LockFreeAudioRingBuffer>
     var asrcRef: Unmanaged<PiAsrcResampler>
     var gainRamp: LinearGainRamp
@@ -119,13 +123,29 @@ private func renderDirectedOutputChunk(
             guard slotPtr.pointee.enabled != 0 else { continue }
 
             let targetGain = Float(bitPattern: slotPtr.pointee.targetGainBits)
+            let targetLevelMs = Double(Float(bitPattern: slotPtr.pointee.targetLevelMsBits))
+            let clampedLevelMs = max(2.0, targetLevelMs.isFinite ? targetLevelMs : 10.0)
             let freeze = slotPtr.pointee.freezeAsrc != 0
-            if abs(slotPtr.pointee.gainRamp.targetGain - targetGain) > 1e-6 {
-                slotPtr.pointee.gainRamp.setTarget(targetGain)
-            }
-
             let ring = slotPtr.pointee.ringBufferRef.takeUnretainedValue()
             let asrc = slotPtr.pointee.asrcRef.takeUnretainedValue()
+
+            let desiredResetEpoch = slotPtr.pointee.resetEpoch
+            if desiredResetEpoch != slotPtr.pointee.appliedResetEpoch {
+                let drainTarget = slotPtr.pointee.drainToWriteCursor
+                slotPtr.pointee.appliedResetEpoch = desiredResetEpoch
+                ring.advanceReadCursorAtLeast(to: drainTarget)
+                asrc.targetLevelMs = clampedLevelMs
+                asrc.reset()
+                slotPtr.pointee.gainRamp.setImmediate(targetGain)
+            } else {
+                if abs(asrc.targetLevelMs - clampedLevelMs) > 1e-4 {
+                    asrc.targetLevelMs = clampedLevelMs
+                }
+                if abs(slotPtr.pointee.gainRamp.targetGain - targetGain) > 1e-6 {
+                    slotPtr.pointee.gainRamp.setTarget(targetGain)
+                }
+            }
+
             asrc.process(
                 from: ring,
                 into: slotBuf,
@@ -345,7 +365,11 @@ public final class CoreAudioDirectedOutputSink {
             self.slotsPtr.advanced(by: i).initialize(to: DirectedRenderSlot(
                 enabled: 0,
                 targetGainBits: Float(1.0).bitPattern,
+                targetLevelMsBits: Float(10.0).bitPattern,
                 freezeAsrc: 0,
+                resetEpoch: 0,
+                appliedResetEpoch: 0,
+                drainToWriteCursor: 0,
                 ringBufferRef: Unmanaged.passUnretained(rings[i]),
                 asrcRef: Unmanaged.passUnretained(resamplers[i]),
                 gainRamp: LinearGainRamp(initialGain: 0.0)
@@ -412,7 +436,7 @@ public final class CoreAudioDirectedOutputSink {
         defer { stateLock.unlock() }
 
         if let existing = sourceIdToSlot[sourceId] {
-            slotResamplers[existing].targetLevelMs = max(2.0, targetLevelMs)
+            slotsPtr[existing].targetLevelMsBits = Float(max(2.0, targetLevelMs)).bitPattern
             slotsPtr[existing].targetGainBits = max(0.0, targetGain).bitPattern
             OSMemoryBarrier()
             slotsPtr[existing].enabled = 1
@@ -426,12 +450,13 @@ public final class CoreAudioDirectedOutputSink {
         }
 
         sourceIdToSlot[sourceId] = freeSlot
-        slotRingBuffers[freeSlot].reset()
-        slotResamplers[freeSlot].targetLevelMs = max(2.0, targetLevelMs)
-        slotResamplers[freeSlot].reset()
-        slotsPtr[freeSlot].gainRamp.setImmediate(max(0.0, targetGain))
+        // 仅通过原子/单写者槽位字段提交目标参数与重置代数，由 RT 渲染线程在切片开头安全完成排空与重置，消除跨线程数据竞争。
+        slotsPtr[freeSlot].drainToWriteCursor = slotRingBuffers[freeSlot].currentWriteCursor
+        slotsPtr[freeSlot].targetLevelMsBits = Float(max(2.0, targetLevelMs)).bitPattern
         slotsPtr[freeSlot].targetGainBits = max(0.0, targetGain).bitPattern
         slotsPtr[freeSlot].freezeAsrc = 0
+        OSMemoryBarrier()
+        slotsPtr[freeSlot].resetEpoch &+= 1
         OSMemoryBarrier()
         slotsPtr[freeSlot].enabled = 1
         OSMemoryBarrier()
@@ -465,7 +490,8 @@ public final class CoreAudioDirectedOutputSink {
         let slot = sourceIdToSlot[sourceId]
         stateLock.unlock()
         guard let slot else { return }
-        slotResamplers[slot].targetLevelMs = max(2.0, targetLevelMs)
+        slotsPtr[slot].targetLevelMsBits = Float(max(2.0, targetLevelMs)).bitPattern
+        OSMemoryBarrier()
     }
 
     public func releaseSlot(forSourceId sourceId: String) {

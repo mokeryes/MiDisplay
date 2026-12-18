@@ -1139,7 +1139,18 @@ public final class AudioUdpMediaEngine {
         guard let peer else {
             lock.lock()
             droppedUnknownPeer &+= 1
+            let count = droppedUnknownPeer
             lock.unlock()
+            AudioDiagnosticsLog.throttledWarn(
+                key: "udp::drop::unknownPeer::\(quickHeader.sourceHostShortId)",
+                minInterval: 15.0
+            ) { suppressed in
+                let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
+                return String(
+                    format: "udpEngine dropped datagram from unknown peer shortId=0x%08X totalUnknownDrops=%llu%@",
+                    quickHeader.sourceHostShortId, count, suffix
+                )
+            }
             return
         }
 
@@ -1152,7 +1163,18 @@ public final class AudioUdpMediaEngine {
         } catch {
             lock.lock()
             droppedAuthFailures &+= 1
+            let count = droppedAuthFailures
             lock.unlock()
+            AudioDiagnosticsLog.throttledWarn(
+                key: "udp::drop::authFailure::\(peer.hostId)",
+                minInterval: 15.0
+            ) { suppressed in
+                let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
+                return String(
+                    format: "udpEngine dropped datagram auth/HMAC failed hostId=%@ shortId=0x%08X totalAuthDrops=%llu err=%@%@",
+                    peer.hostId, quickHeader.sourceHostShortId, count, AudioHalStatusFormatter.describeError(error), suffix
+                )
+            }
             return
         }
 
