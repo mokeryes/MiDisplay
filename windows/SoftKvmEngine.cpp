@@ -861,6 +861,7 @@ namespace SoftKvm
         POINT lockAnchorPt{ 0, 0 };
         ParkSnapFilter parkSnapFilter{};
         uint64_t lastParkSpikeLogMs{ 0 };
+        uint64_t lastParkFilteredLogMs{ 0 };
         bool hasPreParkCursorPt{ false };
         POINT preParkCursorPt{ 0, 0 };
         uint64_t lastSentBatchMs{ 0 };
@@ -1663,7 +1664,10 @@ namespace SoftKvm
             int32_t dy,
             bool wasAwaiting,
             bool nowAwaiting,
-            uint64_t nowMs)
+            uint64_t nowMs,
+            char const* kind = "abs",
+            int32_t rawDx = 0,
+            int32_t rawDy = 0)
         {
             int64_t const maxAbs = (std::max)(
                 std::llabs(static_cast<int64_t>(dx)),
@@ -1677,10 +1681,45 @@ namespace SoftKvm
             QueueAsyncLogLocked(
                 MiDisplay::LogLevel::Warn,
                 std::string("[KVM-PARK-SPIKE] src=") + src
+                + " kind=" + (kind ? kind : "abs")
                 + " pt=(" + std::to_string(pt.x) + "," + std::to_string(pt.y) + ")"
                 + " anchor=(" + std::to_string(anchor.x) + "," + std::to_string(anchor.y) + ")"
+                + " raw=(" + std::to_string(rawDx) + "," + std::to_string(rawDy) + ")"
                 + " d=(" + std::to_string(dx) + "," + std::to_string(dy) + ")"
                 + " awaiting=" + (wasAwaiting ? "1" : "0") + "->" + (nowAwaiting ? "1" : "0"));
+        }
+
+        void MaybeLogParkFilteredLocked(
+            char const* src,
+            char const* kind,
+            POINT pt,
+            POINT anchor,
+            int32_t rawDx,
+            int32_t rawDy,
+            int32_t filteredDx,
+            int32_t filteredDy,
+            bool awaitingBefore,
+            bool awaitingAfter,
+            uint64_t nowMs)
+        {
+            int64_t const diffX = std::llabs(static_cast<int64_t>(rawDx) - static_cast<int64_t>(filteredDx));
+            int64_t const diffY = std::llabs(static_cast<int64_t>(rawDy) - static_cast<int64_t>(filteredDy));
+            if ((std::max)(diffX, diffY) < 64) return;
+            if (lastParkFilteredLogMs != 0 && nowMs >= lastParkFilteredLogMs && (nowMs - lastParkFilteredLogMs) < 200ULL)
+            {
+                return;
+            }
+            lastParkFilteredLogMs = nowMs;
+            QueueAsyncLogLocked(
+                MiDisplay::LogLevel::Info,
+                std::string("[KVM-PARK-FILTERED] src=") + src
+                + " kind=" + (kind ? kind : "rel")
+                + " pt=(" + std::to_string(pt.x) + "," + std::to_string(pt.y) + ")"
+                + " anchor=(" + std::to_string(anchor.x) + "," + std::to_string(anchor.y) + ")"
+                + " raw=(" + std::to_string(rawDx) + "," + std::to_string(rawDy) + ")"
+                + " filtered=(" + std::to_string(filteredDx) + "," + std::to_string(filteredDy) + ")"
+                + " awaitingBefore=" + (awaitingBefore ? "1" : "0")
+                + " awaitingAfter=" + (awaitingAfter ? "1" : "0"));
         }
 
         static bool HasStateMachineEffects(StateMachineEffects const& fx, bool stateChanged) noexcept
@@ -4436,7 +4475,11 @@ namespace SoftKvm
         // 崩溃安全 4x4 隐形停泊盾窗 CursorParkingShieldHwnd（SYMMETRIC_KVM_SPEC §3.3.1）：
         // 进入 PooledRemoteFocus 时保存 preParkCursorPt，将 4x4 分层盾窗(Alpha=1, 无 WS_EX_TRANSPARENT, WM_SETCURSOR->nullptr)
         // 移至当前显示器工作区右上安全角并用 0x4D494453ULL 标记 SendInput 停泊 + 1x1 ClipCursor；退出时隐藏盾窗、解锁并按需恢复坐标。
-        void ApplyCursorLockOnWorkerThread(bool lock, bool parkAtSafeCorner = false, bool restorePrePark = false) noexcept
+        void ApplyCursorLockOnWorkerThread(
+            bool lock,
+            bool parkAtSafeCorner = false,
+            bool restorePrePark = false,
+            POINT const* initialHookPt = nullptr) noexcept
         {
             (void)parkAtSafeCorner;
             if (lock)
@@ -4468,9 +4511,12 @@ namespace SoftKvm
                     hasPreParkCursorPt = true;
                 }
 
-                POINT const parkPt = ComputeSafeParkCornerForPoint(cur);
+                POINT const parkBasisPt = hasCur ? cur : (initialHookPt != nullptr ? *initialHookPt : cur);
+                POINT const parkPt = ComputeSafeParkCornerForPoint(parkBasisPt);
                 lockAnchorPt = parkPt;
-                parkSnapFilter.Arm(hasCur, static_cast<int32_t>(cur.x), static_cast<int32_t>(cur.y));
+                bool const hasInitPt = (initialHookPt != nullptr) || hasCur;
+                POINT const initPt = (initialHookPt != nullptr) ? *initialHookPt : cur;
+                parkSnapFilter.Arm(hasInitPt, static_cast<int32_t>(initPt.x), static_cast<int32_t>(initPt.y));
 
                 if (cursorShieldHwnd != nullptr)
                 {
@@ -6099,7 +6145,7 @@ namespace SoftKvm
                                         }
                                         else
                                         {
-                                            ApplyCursorLockOnWorkerThread(true);
+                                            ApplyCursorLockOnWorkerThread(true, false, false, &pt);
                                         }
                                         policyMayHaveChanged = true;
                                     }
@@ -6134,31 +6180,49 @@ namespace SoftKvm
                         {
                             if (!localCursorLocked)
                             {
-                                ApplyCursorLockOnWorkerThread(true, dragCoordinator.IsCrossedDragActive());
+                                ApplyCursorLockOnWorkerThread(true, dragCoordinator.IsCrossedDragActive(), false, &pt);
                                 policyMayHaveChanged = true;
                             }
-                            int32_t dx = ev.dx;
-                            int32_t dy = ev.dy;
-                            if (ev.kind == HookEventKind::MouseMoveAbs && dx == 0 && dy == 0)
+                            // 彻底丢弃 InputHelper 基于 GetCursorPos() 计算的不可靠 ev.dx/ev.dy；
+                            // 无论是 MouseMoveAbs 还是 MouseMoveRel，统一交由 parkSnapFilter 基于 pt 与 lockAnchorPt 计算安全增量。
+                            int32_t const rawDx = ev.dx;
+                            int32_t const rawDy = ev.dy;
+                            char const* const kindStr = (ev.kind == HookEventKind::MouseMoveRel) ? "rel" : "abs";
+                            bool const wasAwaitingPark = parkSnapFilter.awaitingParkSnap;
+                            auto const delta = parkSnapFilter.ComputeDelta(
+                                static_cast<int32_t>(pt.x),
+                                static_cast<int32_t>(pt.y),
+                                static_cast<int32_t>(lockAnchorPt.x),
+                                static_cast<int32_t>(lockAnchorPt.y));
+                            int32_t const dx = delta.first;
+                            int32_t const dy = delta.second;
+                            if (ev.kind == HookEventKind::MouseMoveRel)
                             {
-                                bool const wasAwaitingPark = parkSnapFilter.awaitingParkSnap;
-                                auto const delta = parkSnapFilter.ComputeDelta(
-                                    static_cast<int32_t>(pt.x),
-                                    static_cast<int32_t>(pt.y),
-                                    static_cast<int32_t>(lockAnchorPt.x),
-                                    static_cast<int32_t>(lockAnchorPt.y));
-                                dx = delta.first;
-                                dy = delta.second;
-                                MaybeLogParkSpikeLocked(
+                                MaybeLogParkFilteredLocked(
                                     "input_service",
+                                    kindStr,
                                     pt,
                                     lockAnchorPt,
+                                    rawDx,
+                                    rawDy,
                                     dx,
                                     dy,
                                     wasAwaitingPark,
                                     parkSnapFilter.awaitingParkSnap,
                                     nowMs);
                             }
+                            MaybeLogParkSpikeLocked(
+                                "input_service",
+                                pt,
+                                lockAnchorPt,
+                                dx,
+                                dy,
+                                wasAwaitingPark,
+                                parkSnapFilter.awaitingParkSnap,
+                                nowMs,
+                                kindStr,
+                                rawDx,
+                                rawDy);
                             if (dx != 0 || dy != 0)
                             {
                                 auto const clk = CurrentClockSync();
@@ -7824,6 +7888,7 @@ namespace SoftKvm
             m_impl->localCursorLocked = false;
             m_impl->parkSnapFilter.Reset();
             m_impl->lastParkSpikeLogMs = 0;
+            m_impl->lastParkFilteredLogMs = 0;
             m_impl->hasPreParkCursorPt = false;
             m_impl->pendingPooledClockRateNotify = false;
             m_impl->atomicPooledClockRate.store(false, std::memory_order_release);
