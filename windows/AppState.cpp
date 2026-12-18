@@ -1374,6 +1374,13 @@ TrayProtocol::Snapshot AppState::Snapshot() const
     {
         CopyWideTruncated(snap.kvmLockedPeerName, std::size(snap.kvmLockedPeerName), KvmPeerDisplayName());
     }
+    snap.kvmInputServiceInstalled = m_inputServiceStatus.installed;
+    snap.kvmInputServiceRunning = m_inputServiceStatus.running;
+    snap.kvmInputServiceConnected = m_inputServiceStatus.connected;
+    snap.kvmInputServiceUiAccess = m_inputServiceStatus.uiAccessActive;
+    snap.kvmInputServiceUpdateState = m_inputServiceStatus.updateState;
+    snap.kvmInputServiceBusy = m_inputServiceBusy;
+    snap.kvmUipiBlockedHint = m_inputServiceStatus.uipiBlockedHint;
 
     // —— 填充实屏校准会话 POD 快照 ——
     snap.screenCalibrationActive = m_calibrationActive;
@@ -8523,12 +8530,33 @@ void AppState::StartSoftKvm()
         {
             std::thread([weakSelf, dispatch] {
                 bool const installed = SoftKvm::IsElevatedStartupTaskInstalled();
-                dispatch([weakSelf, installed] {
+                SoftKvm::InputServiceStatus const svcStatus = SoftKvm::QueryInputServiceStatus();
+                dispatch([weakSelf, installed, svcStatus] {
                     if (auto self = weakSelf.lock())
                     {
+                        bool changed = false;
                         if (self->m_elevatedTaskInstalled != installed)
                         {
                             self->m_elevatedTaskInstalled = installed;
+                            changed = true;
+                        }
+                        if (!self->m_inputServiceStatus.connected)
+                        {
+                            self->m_inputServiceStatus = svcStatus;
+                            changed = true;
+                        }
+                        else
+                        {
+                            self->m_inputServiceStatus.installed = svcStatus.installed;
+                            self->m_inputServiceStatus.running = svcStatus.running;
+                            if (self->m_inputServiceStatus.updateState == 0)
+                            {
+                                self->m_inputServiceStatus.updateState = svcStatus.updateState;
+                            }
+                            changed = true;
+                        }
+                        if (changed)
+                        {
                             self->Notify();
                         }
                     }
@@ -8568,6 +8596,18 @@ void AppState::StartSoftKvm()
             dispatch([weakSelf]() {
                 if (auto self = weakSelf.lock())
                 {
+                    self->Notify();
+                }
+            });
+        }
+    };
+    cbs.onInputServiceStatusChanged = [weakSelf, dispatch](SoftKvm::InputServiceStatus const& status) {
+        if (dispatch)
+        {
+            dispatch([weakSelf, status]() {
+                if (auto self = weakSelf.lock())
+                {
+                    self->m_inputServiceStatus = status;
                     self->Notify();
                 }
             });
@@ -9153,6 +9193,112 @@ void AppState::SetElevatedStartupTaskEnabled(bool enabled)
     catch (...)
     {
         m_elevatedTaskBusy.store(false, std::memory_order_release);
+    }
+}
+
+void AppState::SetInputServiceEnabled(bool enabled)
+{
+    if (m_inputServiceBusy)
+    {
+        return;
+    }
+    m_inputServiceBusy = true;
+    Notify();
+
+    auto weakSelf = weak_from_this();
+    auto dispatch = m_dispatch;
+    try
+    {
+        std::thread([weakSelf, dispatch, enabled] {
+            std::wstring err;
+            bool const ok = enabled
+                ? SoftKvm::InstallOrUpdateInputService(&err)
+                : SoftKvm::UninstallInputService(&err);
+            if (!ok && !err.empty())
+            {
+                MiDisplay::AppLogger::Shared().Warn(
+                    (enabled ? "启用系统输入服务失败: " : "关闭系统输入服务失败: ") + Util::WideToUtf8(err),
+                    MiDisplay::LogCategory::Input);
+            }
+            SoftKvm::InputServiceStatus const queried = SoftKvm::QueryInputServiceStatus();
+            if (dispatch)
+            {
+                dispatch([weakSelf, queried] {
+                    if (auto self = weakSelf.lock())
+                    {
+                        if (self->m_softKvm)
+                        {
+                            self->m_softKvm->RefreshInputServiceConnection();
+                            auto engineStatus = self->m_softKvm->GetInputServiceStatus();
+                            self->m_inputServiceStatus = engineStatus.connected ? engineStatus : queried;
+                        }
+                        else
+                        {
+                            self->m_inputServiceStatus = queried;
+                        }
+                        self->m_inputServiceBusy = false;
+                        self->Notify();
+                    }
+                });
+            }
+        }).detach();
+    }
+    catch (...)
+    {
+        m_inputServiceBusy = false;
+        Notify();
+    }
+}
+
+void AppState::UpdateInputService()
+{
+    if (m_inputServiceBusy)
+    {
+        return;
+    }
+    m_inputServiceBusy = true;
+    Notify();
+
+    auto weakSelf = weak_from_this();
+    auto dispatch = m_dispatch;
+    try
+    {
+        std::thread([weakSelf, dispatch] {
+            std::wstring err;
+            bool const ok = SoftKvm::InstallOrUpdateInputService(&err);
+            if (!ok && !err.empty())
+            {
+                MiDisplay::AppLogger::Shared().Warn(
+                    "更新系统输入服务失败: " + Util::WideToUtf8(err),
+                    MiDisplay::LogCategory::Input);
+            }
+            SoftKvm::InputServiceStatus const queried = SoftKvm::QueryInputServiceStatus();
+            if (dispatch)
+            {
+                dispatch([weakSelf, queried] {
+                    if (auto self = weakSelf.lock())
+                    {
+                        if (self->m_softKvm)
+                        {
+                            self->m_softKvm->RefreshInputServiceConnection();
+                            auto engineStatus = self->m_softKvm->GetInputServiceStatus();
+                            self->m_inputServiceStatus = engineStatus.connected ? engineStatus : queried;
+                        }
+                        else
+                        {
+                            self->m_inputServiceStatus = queried;
+                        }
+                        self->m_inputServiceBusy = false;
+                        self->Notify();
+                    }
+                });
+            }
+        }).detach();
+    }
+    catch (...)
+    {
+        m_inputServiceBusy = false;
+        Notify();
     }
 }
 

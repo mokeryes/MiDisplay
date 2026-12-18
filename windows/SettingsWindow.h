@@ -334,7 +334,7 @@ private:
     LiquidGlass::InkToggle m_kvmEnabledToggle{};
     LiquidGlass::InkToggle m_kvmSwapCmdCtrlToggle{};
     LiquidGlass::InkToggle m_kvmFollowSwitchToggle{};
-    LiquidGlass::InkToggle m_kvmElevatedTaskToggle{};
+    LiquidGlass::InkToggle m_kvmInputServiceToggle{};
     LiquidGlass::SegmentedCapsule m_kvmRoleSegment{};
     bool m_recordingKvmTrigger{ false };
     uint32_t m_kvmRecordingSeenMods{ 0 };

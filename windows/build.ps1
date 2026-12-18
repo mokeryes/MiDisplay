@@ -14,6 +14,7 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = Split-Path -Parent $root
 $project = Join-Path $root "MonitorSwitch.vcxproj"
+$serviceProject = Join-Path $root "service\MiDisplayInputService.vcxproj"
 
 $versionFile = Join-Path $repoRoot "VERSION.txt"
 if (-not (Test-Path -LiteralPath $versionFile)) {
@@ -101,15 +102,16 @@ if (-not $msbuild -or -not (Test-Path $msbuild)) {
 
 $outDir = Join-Path $root "build\$Configuration"
 
-# 编译前自动释放本构建目录下的 MiDisplay.exe 与后台驻留 adb.exe 文件锁，无需手动退出托盘或开任务管理器杀 adb
+# 编译前自动释放本构建目录下的 MiDisplay.exe / MiDisplayInputService.exe 与后台驻留 adb.exe 文件锁（仅限本构建目录，绝不误杀 Program Files 下的已安装服务）
 if (Test-Path -LiteralPath $outDir) {
     $resolvedOutDir = (Resolve-Path -LiteralPath $outDir).Path
+    $resolvedOutDirPrefix = $resolvedOutDir.TrimEnd('\') + '\'
     $localAdb = Join-Path $resolvedOutDir "adb.exe"
-    $runningLocalProcs = @(Get-Process -Name "MiDisplay", "adb" -ErrorAction SilentlyContinue | Where-Object {
-        $_.Path -and $_.Path.StartsWith($resolvedOutDir, [System.StringComparison]::OrdinalIgnoreCase)
+    $runningLocalProcs = @(Get-Process -Name "MiDisplay", "MiDisplayInputService", "adb" -ErrorAction SilentlyContinue | Where-Object {
+        $_.Path -and $_.Path.StartsWith($resolvedOutDirPrefix, [System.StringComparison]::OrdinalIgnoreCase)
     })
     if ($runningLocalProcs.Count -gt 0) {
-        Write-Host "检测到构建目录内有正在运行的 MiDisplay / adb 进程，正在自动释放文件锁..."
+        Write-Host "检测到构建目录内有正在运行的 MiDisplay / MiDisplayInputService / adb 进程，正在自动释放文件锁..."
         if (Test-Path -LiteralPath $localAdb) {
             try { & $localAdb kill-server *> $null } catch {}
         }
@@ -139,6 +141,17 @@ if ($LASTEXITCODE -ne 0) {
 $exe = Join-Path $outDir "MiDisplay.exe"
 if (-not (Test-Path $exe)) {
     throw "未生成 $exe"
+}
+
+Write-Host "MSBuild (InputService): $serviceProject"
+& $msbuild $serviceProject /m /nologo "/p:Configuration=$Configuration" "/p:Platform=$Platform" /v:minimal
+if ($LASTEXITCODE -ne 0) {
+    throw "MiDisplayInputService 构建失败，退出码 $LASTEXITCODE"
+}
+
+$serviceExe = Join-Path $outDir "MiDisplayInputService.exe"
+if (-not (Test-Path -LiteralPath $serviceExe)) {
+    throw "未生成 $serviceExe"
 }
 
 & (Join-Path $root "scripts\fetch-bundled-tools.ps1") -TargetDir $outDir

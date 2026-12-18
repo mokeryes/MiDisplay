@@ -630,6 +630,8 @@ namespace
             case Command::ReloadManualDisplaySizes: state->ReloadManualDisplaySizes(); break;
             case Command::ToggleKvmCrossing: state->ToggleKvmCrossing(); break;
             case Command::ReclaimKvmCursor: state->ReclaimKvmCursor(); break;
+            case Command::SetInputServiceEnabled: state->SetInputServiceEnabled(value != 0); break;
+            case Command::UpdateInputService: state->UpdateInputService(); break;
             case Command::Exit: PostQuitMessage(0); break;
             }
             return 1;
