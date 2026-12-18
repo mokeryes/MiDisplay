@@ -282,12 +282,20 @@ struct LocalSeamWarpEngine: Equatable, Sendable {
 
     // MARK: - Soft KVM 绝对互斥门控
 
-    /// 当 Soft KVM 处于 `CrossedToPeer`、`ArmedLocal` 或 `ControlledByPeer` 时，本地接缝重映射必须 100% 静音让位
-    static func isSuppressed(by softKvmState: SoftKvmState) -> Bool {
-        switch softKvmState {
-        case .armedLocal, .crossedToPeer, .controlledByPeer:
+    /// 当 Soft KVM 处于 `CrossedToPeer` 或 `ControlledByPeer` 时，本地接缝重映射必须 100% 静音让位；
+    /// Toggle 模式下 `.armedLocal` 属于常态开闸待命，不再静音本机多屏异构 PPI 接缝重映射，
+    /// 仅当命中跨机共享边（`isHittingCrossDeviceSeam == true`）时让位给跨屏穿越。
+    static func isSuppressed(
+        by softKvmState: SoftKvmState,
+        isHittingCrossDeviceSeam: Bool = false
+    ) -> Bool {
+        if isHittingCrossDeviceSeam {
             return true
-        case .locked, .blockedNoPeerDisplay:
+        }
+        switch softKvmState {
+        case .crossedToPeer, .controlledByPeer:
+            return true
+        case .locked, .blockedNoPeerDisplay, .armedLocal:
             return false
         }
     }
@@ -651,12 +659,16 @@ struct LocalSeamWarpEngine: Equatable, Sendable {
     mutating func processCursorMove(
         to currentPoint: CGPoint,
         nowMs: Int64,
-        softKvmState: SoftKvmState
+        softKvmState: SoftKvmState,
+        isHittingCrossDeviceSeam: Bool = false
     ) -> LocalSeamWarpResult? {
         processCursorMove(
             to: currentPoint,
             nowMs: nowMs,
-            isSuppressedBySoftKvm: Self.isSuppressed(by: softKvmState)
+            isSuppressedBySoftKvm: Self.isSuppressed(
+                by: softKvmState,
+                isHittingCrossDeviceSeam: isHittingCrossDeviceSeam
+            )
         )
     }
 
@@ -668,8 +680,8 @@ struct LocalSeamWarpEngine: Equatable, Sendable {
         nowMs: Int64,
         isSuppressedBySoftKvm: Bool
     ) -> LocalSeamWarpResult? {
-        // 1. Soft KVM 绝对互斥门控：处于 ArmedLocal / CrossedToPeer / ControlledByPeer 时静音让位并清空追踪基准，
-        // 避免返回 Locked 时拿跨屏前旧坐标误触发接缝跳转
+        // 1. Soft KVM 互斥门控：处于 CrossedToPeer / ControlledByPeer 或命中跨机共享边时静音让位并清空追踪基准，
+        // 避免返回 Locked/ArmedLocal 时拿跨屏前旧坐标误触发接缝跳转
         if isSuppressedBySoftKvm {
             lastPoint = nil
             lastDisplayKey = nil
