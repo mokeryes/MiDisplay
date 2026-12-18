@@ -277,35 +277,6 @@ struct SettingsView: View {
                 pane.title
             }
             .frame(width: 344)
-
-            if activePane == .monitors {
-                GlassControlGroup(spacing: 8) {
-                    GlassCircleButton(
-                        systemImage: "arrow.clockwise",
-                        label: state.isScanningLan ? "正在扫描局域网设备" : "刷新屏幕与扫描 IP",
-                        size: 36,
-                        isActive: state.isScanningLan
-                    ) {
-                        guard !state.isScanningLan else { return }
-                        reconcileDiscoveredIpsIntoDrafts()
-                        state.refreshSystemDisplays()
-                        state.refreshAdbDevices()
-                        state.scanLanForAdbMonitors()
-                    }
-                }
-            } else if activePane == .synergy {
-                GlassControlGroup(spacing: 8) {
-                    GlassCircleButton(
-                        systemImage: "arrow.clockwise",
-                        label: "扫描附近设备",
-                        size: 36,
-                        isActive: state.peerLink.isScanning
-                    ) {
-                        state.refreshSystemDisplays()
-                        state.peerLink.scanNow()
-                    }
-                }
-            }
         }
         .padding(.top, 28)
         .padding(.bottom, 12)

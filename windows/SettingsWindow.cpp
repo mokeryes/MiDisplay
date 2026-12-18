@@ -675,10 +675,6 @@ void SettingsWindow::BuildUi()
     });
     topRightControls.Children().Append(m_paneSegment.Root());
 
-    m_contextActionHost = Grid();
-    m_contextActionHost.VerticalAlignment(VerticalAlignment::Center);
-    topRightControls.Children().Append(m_contextActionHost);
-
     Grid::SetColumn(topRightControls, 1);
     topHeaderBar.Children().Append(topRightControls);
 
@@ -773,7 +769,6 @@ void SettingsWindow::BuildUi()
     m_window.Content(m_root);
     m_window.SetTitleBar(m_dragRegion);
 
-    RebuildTopContextButton();
     RebuildSynergyPane();
     RebuildGeneralPane();
 }
@@ -820,7 +815,6 @@ void SettingsWindow::ApplyTheme()
         m_headerTitle.Foreground(Ui::Brush(m_palette.Ink));
     }
     m_paneSegment.ApplyPalette(m_palette);
-    RebuildTopContextButton();
     m_lastArrangeCanvasSig.clear();
     RebuildMonitorsPane();
     m_lastSynergySig.clear();
@@ -952,29 +946,6 @@ void SettingsWindow::SwitchPane(Pane pane)
     {
         SyncGeneralControlsFromConfig();
         RefreshLogSizeLabel();
-    }
-    RebuildTopContextButton();
-}
-
-void SettingsWindow::RebuildTopContextButton()
-{
-    if (!m_contextActionHost) return;
-    m_contextActionHost.Children().Clear();
-
-    if (m_activePane == Pane::Monitors)
-    {
-        auto btn = LiquidGlass::CreateGlassCircleButton(
-            L"\uE72C",
-            m_lanScanning ? L"正在扫描局域网 IP…" : L"刷新屏幕拓扑并扫描局域网 IP",
-            m_palette,
-            [this] {
-                if (m_lanScanning) return;
-                ReloadMonitorsAndDisplays();
-                StartLanScan();
-            },
-            36.0,
-            m_lanScanning);
-        m_contextActionHost.Children().Append(btn);
     }
 }
 
@@ -1358,7 +1329,6 @@ void SettingsWindow::StartLanScan()
         return;
     }
     m_lanScanning = true;
-    RebuildTopContextButton();
     RebuildSidebar();
 
     auto alive = m_alive;
@@ -1421,8 +1391,7 @@ void SettingsWindow::StartLanScan()
             }
 
             EnsureValidSelection();
-            RebuildTopContextButton();
-            RebuildMonitorsPane();
+                    RebuildMonitorsPane();
 
             // 对新自动填入外接屏的 IP 后台做一次静默连接验证
             if (profilesChanged)
@@ -6123,7 +6092,6 @@ void SettingsWindow::StartCheckForUpdates()
 
     m_updateStage = UpdateStage::Checking;
     m_updateErrorMessage.clear();
-    RebuildTopContextButton();
     RebuildUpdateStatusSection();
 
     auto alive = m_alive;
@@ -6152,8 +6120,7 @@ void SettingsWindow::StartCheckForUpdates()
                 m_updateStage = UpdateStage::UpToDate;
             }
 
-            RebuildTopContextButton();
-            RebuildUpdateStatusSection();
+                    RebuildUpdateStatusSection();
         });
     }).detach();
 }

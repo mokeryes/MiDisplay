@@ -118,7 +118,6 @@ private:
     void ConfigureWindowSize(bool center);
     void CenterOnScreen();
     void SwitchPane(Pane pane);
-    void RebuildTopContextButton();
 
     // 页签 1：物理屏幕拓扑、4A 排列画布、配置同步与局域网扫描
     void ReloadMonitorsAndDisplays();
@@ -217,7 +216,6 @@ private:
     winrt::Microsoft::UI::Xaml::Controls::Grid m_dragRegion{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_headerTitle{ nullptr };
     LiquidGlass::SegmentedCapsule m_paneSegment{};
-    winrt::Microsoft::UI::Xaml::Controls::Grid m_contextActionHost{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Grid m_monitorsPaneHost{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::ScrollViewer m_synergyPaneHost{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_synergyStack{ nullptr };

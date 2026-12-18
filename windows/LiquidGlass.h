@@ -3,6 +3,7 @@
 #include "UiTheme.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <functional>
 #include <memory>
@@ -619,9 +620,30 @@ namespace LiquidGlass
             m_state->root.Padding(UniformThickness(kTrackInset));
             m_state->root.BorderThickness(UniformThickness(1.0));
 
+            double pillHeight = std::max(20.0, m_state->height - kTrackInset * 2.0 - 2.0);
+            m_state->indicator = winrt::Microsoft::UI::Xaml::Controls::Border();
+            m_state->indicator.Height(pillHeight);
+            m_state->indicator.CornerRadius(UniformRadius(pillHeight * 0.5));
+            m_state->indicator.HorizontalAlignment(winrt::Microsoft::UI::Xaml::HorizontalAlignment::Left);
+            m_state->indicator.VerticalAlignment(winrt::Microsoft::UI::Xaml::VerticalAlignment::Center);
+            m_state->indicator.IsHitTestVisible(false);
+            m_state->indicator.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
+
             m_state->grid = winrt::Microsoft::UI::Xaml::Controls::Grid();
             m_state->grid.ColumnSpacing(2.0);
-            m_state->root.Child(m_state->grid);
+
+            std::weak_ptr<State> weakState = m_state;
+            m_state->grid.SizeChanged([weakState](auto const&, auto const&) {
+                if (auto s = weakState.lock())
+                {
+                    UpdateIndicator(*s, false);
+                }
+            });
+
+            m_state->hostGrid = winrt::Microsoft::UI::Xaml::Controls::Grid();
+            m_state->hostGrid.Children().Append(m_state->indicator);
+            m_state->hostGrid.Children().Append(m_state->grid);
+            m_state->root.Child(m_state->hostGrid);
 
             ApplyPalette(palette);
         }
@@ -778,6 +800,7 @@ namespace LiquidGlass
                         {
                             s->selectedIndex = i;
                             RefreshSlotVisuals(*s);
+                            UpdateIndicator(*s, true);
                             callback = s->onSelectionChanged;
                             shouldNotify = static_cast<bool>(callback);
                         }
@@ -803,7 +826,9 @@ namespace LiquidGlass
                 m_state->grid.Children().Append(pill);
             }
 
+            m_state->hasLaidOut = false;
             RefreshSlotVisuals(*m_state);
+            UpdateIndicator(*m_state, false);
         }
 
         void SetLabels(std::vector<std::wstring> const& labels, int selectedIndex = 0)
@@ -827,6 +852,7 @@ namespace LiquidGlass
             bool changed = (clamped != m_state->selectedIndex);
             m_state->selectedIndex = clamped;
             RefreshSlotVisuals(*m_state);
+            UpdateIndicator(*m_state, changed);
             if (notify && changed && m_state->onSelectionChanged)
             {
                 m_state->onSelectionChanged(clamped);
@@ -847,6 +873,10 @@ namespace LiquidGlass
             m_state->palette = palette;
             m_state->root.Background(Ui::Brush(palette.GlassFill));
             m_state->root.BorderBrush(CreateGlassRimBrush(palette));
+            if (m_state->indicator)
+            {
+                m_state->indicator.Background(Ui::Brush(palette.InkCapsuleFill));
+            }
             RefreshSlotVisuals(*m_state);
         }
 
@@ -875,13 +905,69 @@ namespace LiquidGlass
             UiPalette palette{};
             double height{ 38.0 };
             bool equalWidth{ true };
+            bool hasLaidOut{ false };
             int selectedIndex{ -1 };
             std::vector<Item> items;
             std::vector<Slot> slots;
             winrt::Microsoft::UI::Xaml::Controls::Border root{ nullptr };
+            winrt::Microsoft::UI::Xaml::Controls::Grid hostGrid{ nullptr };
+            winrt::Microsoft::UI::Xaml::Controls::Border indicator{ nullptr };
             winrt::Microsoft::UI::Xaml::Controls::Grid grid{ nullptr };
             std::function<void(int)> onSelectionChanged;
         };
+
+        static void UpdateIndicator(State& s, bool animate)
+        {
+            using namespace winrt::Microsoft::UI::Xaml;
+
+            if (!s.indicator || !s.grid)
+            {
+                return;
+            }
+            int count = static_cast<int>(s.slots.size());
+            if (count <= 0 || s.selectedIndex < 0 || s.selectedIndex >= count)
+            {
+                s.indicator.Visibility(Visibility::Collapsed);
+                return;
+            }
+
+            double targetWidth = 0.0;
+            double targetX = 0.0;
+            auto const& slot = s.slots[static_cast<size_t>(s.selectedIndex)];
+            double slotW = slot.pill ? slot.pill.ActualWidth() : 0.0;
+            if (slotW > 0.5)
+            {
+                targetWidth = slotW;
+                targetX = static_cast<double>(slot.pill.ActualOffset().x);
+            }
+            else if (s.equalWidth && s.grid.ActualWidth() > 0.5)
+            {
+                double spacing = 2.0;
+                targetWidth = std::max(0.0, (s.grid.ActualWidth() - spacing * (count - 1)) / static_cast<double>(count));
+                targetX = static_cast<double>(s.selectedIndex) * (targetWidth + spacing);
+            }
+            else
+            {
+                return;
+            }
+
+            if (animate && s.hasLaidOut)
+            {
+                Vector3Transition trans;
+                trans.Duration(std::chrono::milliseconds(220));
+                trans.Components(Vector3TransitionComponents::X);
+                s.indicator.TranslationTransition(trans);
+            }
+            else
+            {
+                s.indicator.TranslationTransition(nullptr);
+            }
+
+            s.indicator.Width(targetWidth);
+            s.indicator.Translation({ static_cast<float>(targetX), 0.0f, 0.0f });
+            s.indicator.Visibility(Visibility::Visible);
+            s.hasLaidOut = true;
+        }
 
         static void RefreshSlotVisuals(State const& s)
         {
@@ -899,7 +985,7 @@ namespace LiquidGlass
 
                 if (selected)
                 {
-                    slot.pill.Background(Ui::Brush(p.InkCapsuleFill));
+                    slot.pill.Background(Ui::Brush(transparent));
                     slot.label.Foreground(Ui::Brush(p.InkCapsuleText));
                     slot.label.FontWeight(FontWeights::SemiBold());
                 }
