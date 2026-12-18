@@ -292,6 +292,8 @@ final class AppState: ObservableObject {
     private var isEvaluatingOffHostDisconnect = false
     private var hasPendingOffHostReevaluation = false
     private var lastPeerVisibleOwnershipSignature: String?
+    private var lastAudioSmartDisplaysSignature: String = ""
+    private var lastAudioExternalDisplaysSignature: String = ""
 
     init() {
         // 首次从旧版 com.wuhan.monitorswitch 升级至 com.midisplay.app 时无损迁入全部已有配置与快捷键
@@ -574,6 +576,7 @@ final class AppState: ObservableObject {
                 created.onStateChange = { [weak self] in
                     self?.objectWillChange.send()
                     self?.syncPeerLinkTopology()
+                    self?.refreshAudioDisplaysBindingIfChanged()
                 }
                 created.startProbe(force: false)
                 nextControllers.append(created)
@@ -923,7 +926,24 @@ final class AppState: ObservableObject {
             controller.reconcilePortHost()
         }
         evaluateOffHostDisconnect()
+        refreshAudioDisplaysBindingIfChanged(force: true)
         syncPeerLinkTopology(fromOsDisplayChange: fromOsDisplayChange)
+    }
+
+    private func refreshAudioDisplaysBindingIfChanged(force: Bool = false) {
+        let smartSig = controllers.map { ctrl -> String in
+            let linked = ctrl.resolveLinkedDisplayId?().map(String.init) ?? "none"
+            return "\(ctrl.id.uuidString)|\(linked)|\(ctrl.isAutoSoftDisconnected)|\(ctrl.online)|\(ctrl.hasKnownVolume)|\(ctrl.profile.displayName)"
+        }.joined(separator: ";")
+        let extSig = externalControllers.map { ext -> String in
+            return "\(ext.id.uuidString)|\(ext.displayKey)|\(ext.display.isActive)|\(ext.display.isOnline)|\(ext.online)|\(ext.backendKind.rawValue)|\(ext.capabilities.supportsVolume)|\(ext.displayName)"
+        }.joined(separator: ";")
+        guard force || smartSig != lastAudioSmartDisplaysSignature || extSig != lastAudioExternalDisplaysSignature else {
+            return
+        }
+        lastAudioSmartDisplaysSignature = smartSig
+        lastAudioExternalDisplaysSignature = extSig
+        audioMixer.refreshDisplaysBinding()
     }
 
     // MARK: - 双机 Peer Link 拓扑同步与双向 DDC 切源中继
@@ -2507,9 +2527,11 @@ final class AppState: ObservableObject {
         let controller = MonitorController(profile: profile, bleManager: bleManager)
         controller.onStateChange = { [weak self] in
             self?.objectWillChange.send()
+            self?.refreshAudioDisplaysBindingIfChanged()
         }
         controller.onOwnershipStateChange = { [weak self] in
             self?.evaluateOffHostDisconnect()
+            self?.refreshAudioDisplaysBindingIfChanged()
         }
         // 只信任"当前真实映射"：陈旧的 profile.linkedDisplayId（如已指向普通 2K 屏）绝不用于亮度键 / 软熄屏 / HUD 路由
         controller.resolveLinkedDisplayId = { [weak self, weak controller] in

@@ -1515,3 +1515,163 @@ public final class SystemAudioOutputMonitor: @unchecked Sendable {
         )
     }
 }
+
+// MARK: - Strict Physical Display Audio Controller Matcher (RC-3)
+
+public struct SmartDisplayAudioCandidate: Equatable, Sendable {
+    public let id: UUID
+    public let displayName: String
+    public let linkedDisplayId: UInt32?
+    public let linkedDisplayName: String?
+    public let linkedVendorId: UInt32
+    public let linkedModelId: UInt32
+    public let isAutoSoftDisconnected: Bool
+    public let online: Bool
+    public let hasKnownVolume: Bool
+
+    public init(
+        id: UUID,
+        displayName: String,
+        linkedDisplayId: UInt32?,
+        linkedDisplayName: String? = nil,
+        linkedVendorId: UInt32 = 0,
+        linkedModelId: UInt32 = 0,
+        isAutoSoftDisconnected: Bool = false,
+        online: Bool,
+        hasKnownVolume: Bool = true
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.linkedDisplayId = linkedDisplayId
+        self.linkedDisplayName = linkedDisplayName
+        self.linkedVendorId = linkedVendorId
+        self.linkedModelId = linkedModelId
+        self.isAutoSoftDisconnected = isAutoSoftDisconnected
+        self.online = online
+        self.hasKnownVolume = hasKnownVolume
+    }
+}
+
+public struct ExternalDisplayAudioCandidate: Equatable, Sendable {
+    public let displayKey: String
+    public let displayName: String
+    public let systemDisplayName: String?
+    public let vendorId: UInt32
+    public let modelId: UInt32
+    public let isPhysicallyPresent: Bool
+    public let online: Bool
+
+    public init(
+        displayKey: String,
+        displayName: String,
+        systemDisplayName: String? = nil,
+        vendorId: UInt32 = 0,
+        modelId: UInt32 = 0,
+        isPhysicallyPresent: Bool = true,
+        online: Bool = true
+    ) {
+        self.displayKey = displayKey
+        self.displayName = displayName
+        self.systemDisplayName = systemDisplayName
+        self.vendorId = vendorId
+        self.modelId = modelId
+        self.isPhysicallyPresent = isPhysicallyPresent
+        self.online = online
+    }
+}
+
+public enum DisplayAudioControllerMatcher {
+    private static let redmiKeywords = ["redmi", "g pro", "27u", "xiaomi", "mi monitor", "xmi"]
+
+    public static func edidMatchesDeviceUid(vendorId: UInt32, modelId: UInt32, deviceUid: String) -> Bool {
+        guard vendorId != 0, modelId != 0 else { return false }
+        let uidUpper = deviceUid.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !uidUpper.isEmpty else { return false }
+        let vendorHex = String(format: "%04X", vendorId & 0xFFFF)
+        let modelBeHex = String(format: "%04X", modelId & 0xFFFF)
+        let swappedModel = ((modelId & 0xFF) << 8) | ((modelId >> 8) & 0xFF)
+        let modelLeHex = String(format: "%04X", swappedModel & 0xFFFF)
+        let prefixLe = vendorHex + modelLeHex
+        let prefixBe = vendorHex + modelBeHex
+        return uidUpper.hasPrefix(prefixLe) || uidUpper.hasPrefix(prefixBe)
+            || uidUpper.contains(prefixLe) || uidUpper.contains(prefixBe)
+    }
+
+    private static func namesMatch(_ audioName: String, _ candidateName: String?) -> Bool {
+        guard let candidateName else { return false }
+        let a = audioName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let b = candidateName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !a.isEmpty, !b.isEmpty else { return false }
+        return a == b || a.contains(b) || b.contains(a)
+    }
+
+    public static func matchSmartDisplay(
+        for endpoint: LocalAudioEndpointSnapshot,
+        candidates allCandidates: [SmartDisplayAudioCandidate],
+        excluding usedIds: Set<UUID> = []
+    ) -> SmartDisplayAudioCandidate? {
+        // Hard filter: strictly physically attached to this Mac, not auto-soft-disconnected, not already bound
+        let candidates = allCandidates.filter {
+            !usedIds.contains($0.id) && $0.linkedDisplayId != nil && !$0.isAutoSoftDisconnected
+        }
+        guard !candidates.isEmpty else { return nil }
+
+        // 1. EDID vendor/model match against CoreAudio deviceUid or linked system display name
+        let edidOrSysNameMatches = candidates.filter { cand in
+            edidMatchesDeviceUid(vendorId: cand.linkedVendorId, modelId: cand.linkedModelId, deviceUid: endpoint.deviceUid)
+                || namesMatch(endpoint.name, cand.linkedDisplayName)
+        }
+        if let best = edidOrSysNameMatches.first(where: \.online) ?? edidOrSysNameMatches.first {
+            return best
+        }
+
+        // 2. Profile displayName exact/contains match (prefer online)
+        let profileNameMatches = candidates.filter { namesMatch(endpoint.name, $0.displayName) }
+        if let best = profileNameMatches.first(where: \.online) ?? profileNameMatches.first {
+            return best
+        }
+
+        // 3. Redmi/Xiaomi keyword match (prefer online)
+        let lower = endpoint.name.lowercased()
+        if redmiKeywords.contains(where: { lower.contains($0) }) {
+            return candidates.first(where: \.online) ?? candidates.first
+        }
+
+        // 4. Unique physically attached smart monitor fallback for external display audio endpoints
+        if candidates.count == 1 && (endpoint.outputKind == .displaySpeaker || endpoint.transport.isExternalDisplayAudio) {
+            return candidates[0]
+        }
+
+        return nil
+    }
+
+    public static func matchExternalDisplay(
+        for endpoint: LocalAudioEndpointSnapshot,
+        candidates allCandidates: [ExternalDisplayAudioCandidate],
+        excluding usedKeys: Set<String> = []
+    ) -> ExternalDisplayAudioCandidate? {
+        let candidates = allCandidates.filter {
+            !usedKeys.contains($0.displayKey) && $0.isPhysicallyPresent
+        }
+        guard !candidates.isEmpty else { return nil }
+
+        let edidOrSysMatches = candidates.filter { cand in
+            edidMatchesDeviceUid(vendorId: cand.vendorId, modelId: cand.modelId, deviceUid: endpoint.deviceUid)
+                || namesMatch(endpoint.name, cand.systemDisplayName)
+        }
+        if let best = edidOrSysMatches.first(where: \.online) ?? edidOrSysMatches.first {
+            return best
+        }
+
+        let nameMatches = candidates.filter { namesMatch(endpoint.name, $0.displayName) }
+        if let best = nameMatches.first(where: \.online) ?? nameMatches.first {
+            return best
+        }
+
+        if candidates.count == 1 && (endpoint.outputKind == .displaySpeaker || endpoint.transport.isExternalDisplayAudio) {
+            return candidates[0]
+        }
+
+        return nil
+    }
+}

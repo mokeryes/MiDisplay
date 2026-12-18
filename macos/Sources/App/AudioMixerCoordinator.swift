@@ -262,7 +262,15 @@ final class AudioMixerCoordinator: ObservableObject {
     private var peerShortIdByHostId: [String: UInt32] = [:]
     private var peerSessionKeyByHostId: [String: Data] = [:]
     private var peerSubscriptionByHostId: [String: AudioStreamSubscriptionPacket] = [:]
+    private struct LocalCatalogSyncSnapshot: Equatable {
+        let hasVirtualMicSink: Bool
+        let virtualMicName: String
+        let mics: [AudioEndpointDescriptor]
+        let outputs: [AudioEndpointDescriptor]
+    }
+
     private var lastSentSubscriptionToPeer: AudioStreamSubscriptionPacket?
+    private var lastSentLocalCatalogSnapshot: LocalCatalogSyncSnapshot?
     private var lastLoggedRoutingSummary: String?
     private var subscriptionLogDedup = AudioSubscriptionLogDeduplicator()
     private var telemetryHeartbeatTimer: DispatchSourceTimer?
@@ -506,6 +514,10 @@ final class AudioMixerCoordinator: ObservableObject {
             } else {
                 self?.handlePeerDisconnected()
             }
+        }
+
+        peerLink?.onAudioPeerEndpointChanged = { [weak self] in
+            self?.handlePeerEndpointChanged()
         }
     }
 
@@ -871,6 +883,9 @@ final class AudioMixerCoordinator: ObservableObject {
 
         let smartControllers = smartControllersProvider()
         let externalControllers = externalControllersProvider()
+        let prevOutputGainModes = Dictionary(uniqueKeysWithValues: localOutputs.map { ($0.globalId, $0.gainMode) })
+        var usedSmartControllerIds = Set<UUID>()
+        var usedExternalDisplayKeys = Set<String>()
 
         var builtMics: [AudioEndpointDescriptor] = []
         var builtOutputs: [AudioEndpointDescriptor] = []
@@ -886,13 +901,25 @@ final class AudioMixerCoordinator: ObservableObject {
                 var resolvedName = baseOut.displayName
 
                 if baseOut.kind == .displaySpeaker {
-                    if let smartMatch = matchSmartMonitorController(for: ep.name, controllers: smartControllers) {
-                        resolvedGainMode = .smartMonitorBleAdb
+                    if let smartMatch = matchSmartMonitorController(
+                        for: ep,
+                        controllers: smartControllers,
+                        excluding: usedSmartControllerIds
+                    ) {
+                        usedSmartControllerIds.insert(smartMatch.id)
+                        resolvedGainMode = (smartMatch.online && smartMatch.hasKnownVolume)
+                            ? .smartMonitorBleAdb
+                            : .pureSoftwareDigital
                         resolvedLinkedKey = smartMatch.id.uuidString
                         if !smartMatch.profile.displayName.isEmpty {
                             resolvedName = smartMatch.profile.displayName
                         }
-                    } else if let extMatch = matchExternalDisplayController(for: ep.name, controllers: externalControllers) {
+                    } else if let extMatch = matchExternalDisplayController(
+                        for: ep,
+                        controllers: externalControllers,
+                        excluding: usedExternalDisplayKeys
+                    ) {
+                        usedExternalDisplayKeys.insert(extMatch.displayKey)
                         if extMatch.backendKind == .ddc && extMatch.capabilities.supportsVolume {
                             resolvedGainMode = .ddcHardwareVcp62
                             resolvedLinkedKey = extMatch.displayKey
@@ -923,7 +950,8 @@ final class AudioMixerCoordinator: ObservableObject {
                 )
                 builtOutputs.append(descriptor)
 
-                // Seed initial output volume/mute state if unseen
+                // Seed initial output volume/mute state if unseen, or sync hardware volume when upgrading
+                // from .pureSoftwareDigital -> .smartMonitorBleAdb before any user mutation (stamp == .zero).
                 if mixerState.outputDevices[descriptor.globalId] == nil {
                     let initialVol: Int
                     let initialMuted: Bool
@@ -957,6 +985,19 @@ final class AudioMixerCoordinator: ObservableObject {
                         volume: initialVol,
                         preMuteVolume: initialVol > 0 ? initialVol : AudioMixerStateReducer.outputDefaultVolume,
                         muted: initialMuted,
+                        stamp: .zero
+                    )
+                } else if prevOutputGainModes[descriptor.globalId] == .pureSoftwareDigital,
+                          resolvedGainMode == .smartMonitorBleAdb,
+                          let existing = mixerState.outputDevices[descriptor.globalId],
+                          existing.stamp == .zero,
+                          let smart = smartControllers.first(where: { $0.id.uuidString == resolvedLinkedKey }) {
+                    let maxV = max(smart.volumeMax, 1)
+                    let hwVol = max(0, min(100, Int((smart.volume / maxV * 100.0).rounded())))
+                    mixerState.outputDevices[descriptor.globalId] = VolumeMuteState(
+                        volume: hwVol,
+                        preMuteVolume: hwVol > 0 ? hwVol : existing.preMuteVolume,
+                        muted: existing.muted,
                         stamp: .zero
                     )
                 }
@@ -1095,38 +1136,61 @@ final class AudioMixerCoordinator: ObservableObject {
     }
 
     private func matchSmartMonitorController(
-        for audioDeviceName: String,
-        controllers: [MonitorController]
+        for endpoint: LocalAudioEndpointSnapshot,
+        controllers: [MonitorController],
+        excluding usedIds: Set<UUID>
     ) -> MonitorController? {
-        let lower = audioDeviceName.lowercased()
-        let redmiKeywords = ["redmi", "g pro", "27u", "xiaomi", "mi monitor", "xmi"]
-        if let exact = controllers.first(where: { ctrl in
-            let n = ctrl.profile.displayName.lowercased()
-            return !n.isEmpty && (lower.contains(n) || n.contains(lower))
-        }) {
-            return exact
+        let candidates: [SmartDisplayAudioCandidate] = controllers.map { ctrl in
+            let linkedDid = ctrl.resolveLinkedDisplayId?()
+            let linkedInfo = ctrl.resolveLinkedSmartDisplay?()
+            let vendorId = linkedInfo?.vendorId ?? (linkedDid.map { CGDisplayVendorNumber($0) } ?? 0)
+            let modelId = linkedInfo?.modelId ?? (linkedDid.map { CGDisplayModelNumber($0) } ?? 0)
+            return SmartDisplayAudioCandidate(
+                id: ctrl.id,
+                displayName: ctrl.profile.displayName,
+                linkedDisplayId: linkedDid,
+                linkedDisplayName: linkedInfo?.name,
+                linkedVendorId: vendorId,
+                linkedModelId: modelId,
+                isAutoSoftDisconnected: ctrl.isAutoSoftDisconnected,
+                online: ctrl.online,
+                hasKnownVolume: ctrl.hasKnownVolume
+            )
         }
-        if redmiKeywords.contains(where: { lower.contains($0) }) {
-            return controllers.first(where: \.online) ?? controllers.first
+        guard let matched = DisplayAudioControllerMatcher.matchSmartDisplay(
+            for: endpoint,
+            candidates: candidates,
+            excluding: usedIds
+        ) else {
+            return nil
         }
-        return nil
+        return controllers.first(where: { $0.id == matched.id })
     }
 
     private func matchExternalDisplayController(
-        for audioDeviceName: String,
-        controllers: [ExternalDisplayController]
+        for endpoint: LocalAudioEndpointSnapshot,
+        controllers: [ExternalDisplayController],
+        excluding usedKeys: Set<String>
     ) -> ExternalDisplayController? {
-        let lower = audioDeviceName.lowercased()
-        if let exact = controllers.first(where: { ext in
-            let n = ext.displayName.lowercased()
-            return !n.isEmpty && (lower.contains(n) || n.contains(lower))
-        }) {
-            return exact
+        let candidates: [ExternalDisplayAudioCandidate] = controllers.map { ext in
+            ExternalDisplayAudioCandidate(
+                displayKey: ext.displayKey,
+                displayName: ext.displayName,
+                systemDisplayName: ext.display.name,
+                vendorId: ext.display.vendorId,
+                modelId: ext.display.modelId,
+                isPhysicallyPresent: ext.display.isActive || ext.display.isOnline,
+                online: ext.online
+            )
         }
-        if controllers.count == 1 {
-            return controllers.first
+        guard let matched = DisplayAudioControllerMatcher.matchExternalDisplay(
+            for: endpoint,
+            candidates: candidates,
+            excluding: usedKeys
+        ) else {
+            return nil
         }
-        return nil
+        return controllers.first(where: { $0.displayKey == matched.displayKey })
     }
 
     // MARK: Publish View State (Stable Sorting + Drag Lock)
@@ -1272,12 +1336,18 @@ final class AudioMixerCoordinator: ObservableObject {
         case .smartMonitorBleAdb:
             if let key = desc.linkedDisplayKey,
                let ctrl = smartControllersProvider().first(where: { $0.id.uuidString == key }) {
-                if state.muted != ctrl.isMuted {
-                    ctrl.toggleMute(showHUD: false)
-                }
-                if !state.muted, let hwTarget = split.hardwareTargetPercent {
-                    let scaled = Int((Double(hwTarget) / 100.0 * max(ctrl.volumeMax, 1)).rounded())
-                    ctrl.setVolume(scaled)
+                if state.muted {
+                    if !ctrl.isMuted {
+                        ctrl.toggleMute(showHUD: false)
+                    }
+                } else if let hwTarget = split.hardwareTargetPercent {
+                    let scaled = Int((Double(hwTarget) / 100.0 * Double(max(ctrl.volumeMax, 1))).rounded())
+                    if scaled > 0 {
+                        // Android BLE VOLUME 内置 ADJUST_UNMUTE，避免先调翻转式 toggleMute 产生静音状态竞态
+                        ctrl.setVolume(scaled)
+                    } else if ctrl.isMuted {
+                        ctrl.toggleMute(showHUD: false)
+                    }
                 }
             }
 
@@ -1340,6 +1410,7 @@ final class AudioMixerCoordinator: ObservableObject {
         )
         mixerState.outputDevices[globalId] = updated
         publishViewState()
+        reconcileAudioPipeline()
         sendTileMutationImmediately(entityKind: "output", entityId: globalId, state: updated)
     }
 
@@ -2038,6 +2109,9 @@ final class AudioMixerCoordinator: ObservableObject {
 
         if wasDegraded {
             AudioDiagnosticsLog.info("transient degraded output auto-recovered globalId=\(spec.globalId) deviceID=\(spec.deviceId) uid=\(spec.deviceUid)")
+            if let st = mixerState.outputDevices[spec.globalId], !st.muted {
+                applyOutputGainAndMute(globalId: spec.globalId, state: st)
+            }
             publishViewState()
             reconcileAudioPipeline()
         } else {
@@ -2604,7 +2678,8 @@ final class AudioMixerCoordinator: ObservableObject {
                 if self.peerLink?.sendAudioControlJSON(type: .audioSessionHello, value: hello) == true {
                     AudioDiagnosticsLog.info("ctrl tx 0x40 hello hostId=\(hello.hostId) shortId=\(hello.hostShortId) udpPort=\(hello.udpMediaPort)")
                 }
-                self.sendLocalCatalogSync()
+                self.lastSentLocalCatalogSnapshot = nil
+                self.sendLocalCatalogSync(force: true)
                 self.broadcastFullMixerState()
                 self.startDiagTimerIfNeeded()
                 self.publishViewState()
@@ -2640,6 +2715,7 @@ final class AudioMixerCoordinator: ObservableObject {
         peerSubscriptionByHostId.removeAll()
         remoteCatalogsByHostId.removeAll()
         lastSentSubscriptionToPeer = nil
+        lastSentLocalCatalogSnapshot = nil
         subscriptionLogDedup.reset()
 
         let udp = udpEngine
@@ -2652,8 +2728,35 @@ final class AudioMixerCoordinator: ObservableObject {
         reconcileAudioPipeline()
     }
 
+    private func handlePeerEndpointChanged() {
+        guard peerLink?.isConnected == true else { return }
+        let isWired = peerLink?.isWiredLink ?? true
+        for (hostId, shortId) in peerShortIdByHostId {
+            guard let sessionKey = peerSessionKeyByHostId[hostId] else { continue }
+            let session = AudioUdpPeerSession(
+                hostId: hostId,
+                hostShortId: shortId,
+                sessionKey: sessionKey,
+                isWiredLink: isWired
+            )
+            do {
+                try udpEngine.registerPeerSession(session)
+            } catch {
+                AudioDiagnosticsLog.throttledWarn(key: "udp::reregisterPeer::\(hostId)") { suppressed in
+                    let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
+                    return "udpEngine refresh peer session failed hostId=\(hostId) err=\(AudioHalStatusFormatter.describeError(error))\(suffix)"
+                }
+            }
+        }
+        syncUdpSubscribersFromCachedSubscriptions()
+        reconcileAudioPipeline()
+        AudioDiagnosticsLog.info(
+            "peer audio endpoint refreshed target=\(peerLink?.connectedPeerUdpTarget ?? "nil") wired=\(isWired)"
+        )
+    }
+
     private func syncUdpSubscribersFromCachedSubscriptions() {
-        guard let ip = peerLink?.connectedPeerIp, !ip.isEmpty else { return }
+        guard let ip = peerLink?.connectedPeerUdpTarget, !ip.isEmpty else { return }
         for (hostId, sub) in peerSubscriptionByHostId {
             let port = sub.targetUdpPort > 0
                 ? sub.targetUdpPort
@@ -2890,15 +2993,25 @@ final class AudioMixerCoordinator: ObservableObject {
         }
     }
 
-    private func sendLocalCatalogSync() {
-        catalogRevision &+= 1
-        let packet = AudioCatalogSyncPacket(
-            hostId: localHostId,
-            catalogRev: catalogRevision,
+    private func sendLocalCatalogSync(force: Bool = false) {
+        let snapshot = LocalCatalogSyncSnapshot(
             hasVirtualMicSink: virtualMicStatus.isAvailable,
             virtualMicName: virtualMicStatus.deviceName,
             mics: localMics,
             outputs: localOutputs
+        )
+        if !force && snapshot == lastSentLocalCatalogSnapshot {
+            return
+        }
+        lastSentLocalCatalogSnapshot = snapshot
+        catalogRevision &+= 1
+        let packet = AudioCatalogSyncPacket(
+            hostId: localHostId,
+            catalogRev: catalogRevision,
+            hasVirtualMicSink: snapshot.hasVirtualMicSink,
+            virtualMicName: snapshot.virtualMicName,
+            mics: snapshot.mics,
+            outputs: snapshot.outputs
         )
         _ = peerLink?.sendAudioControlJSON(type: .audioCatalogSync, value: packet)
     }
