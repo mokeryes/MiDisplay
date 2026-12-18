@@ -18,6 +18,18 @@ final class AppState: ObservableObject {
         case external(ExternalDisplayController, displayId: CGDirectDisplayID)
     }
 
+    struct TrustedPeerSlot: Codable, Equatable, Identifiable {
+        let peerHostId: String
+        var peerHostName: String
+        var peerOs: String
+        var lastKnownIP: String?
+        var lastConnectedAtMs: Int64
+
+        var id: String { peerHostId }
+    }
+
+    private static let trustedPeerSlotsKey = "MiDisplay.trustedPeerSlots.v1"
+
     @Published var controllers: [MonitorController] = []
     @Published var externalControllers: [ExternalDisplayController] = []
     @Published var selectedPanelMonitor: PanelMonitorSelection?
@@ -134,6 +146,8 @@ final class AppState: ObservableObject {
     private var diagnosticNoticeClearWorkItem: DispatchWorkItem?
 
     @Published var inputHotkeys: [InputSource: HotkeyBinding]
+    @Published private(set) var inputHotkeyStatuses: [InputSource: InputHotkeyRegistrationStatus] = [:]
+    @Published private(set) var trustedPeerSlots: [TrustedPeerSlot] = []
     @Published var inputHotkeyTarget: InputHotkeyTarget {
         didSet {
             guard inputHotkeyTarget != oldValue else { return }
@@ -258,6 +272,7 @@ final class AppState: ObservableObject {
         self.clipboardSync = ClipboardSyncController(peerLink: peerLinkController)
         self.softKvm = softKvmController
         self.screenCalibration = ScreenCalibrationController(peerLink: peerLinkController, softKvm: softKvmController)
+        self.trustedPeerSlots = Self.loadTrustedPeerSlots()
         Self.current = self
 
         // 上次崩溃或被强杀时若遗留了软关闭的屏幕，启动即恢复
@@ -318,6 +333,7 @@ final class AppState: ObservableObject {
             controller.start()
         }
         peerLink.start()
+        syncTrustedPeerSlotsFromPeerLink()
         syncPeerLinkTopology()
 
         // 冷启动零弹窗被动快照（仅读取类属性与非提示状态，严禁触发三连系统权限弹窗）
@@ -798,10 +814,98 @@ final class AppState: ObservableObject {
         }
         peerLink.onPeerTopologyOrLinkChanged = { [weak self] in
             guard let self else { return }
+            self.syncTrustedPeerSlotsFromPeerLink()
             for controller in self.controllers {
                 controller.reconcilePortHost()
             }
             self.evaluateOffHostDisconnect()
+        }
+    }
+
+    // MARK: - 多信任设备快速切换槽
+
+    private static func loadTrustedPeerSlots() -> [TrustedPeerSlot] {
+        guard let data = UserDefaults.standard.data(forKey: trustedPeerSlotsKey),
+              let decoded = try? JSONDecoder().decode([TrustedPeerSlot].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    private func persistTrustedPeerSlots() {
+        if trustedPeerSlots.isEmpty {
+            UserDefaults.standard.removeObject(forKey: Self.trustedPeerSlotsKey)
+            return
+        }
+        if let data = try? JSONEncoder().encode(trustedPeerSlots) {
+            UserDefaults.standard.set(data, forKey: Self.trustedPeerSlotsKey)
+        }
+    }
+
+    func syncTrustedPeerSlotsFromPeerLink() {
+        guard let paired = peerLink.pairedPeer else { return }
+        let liveIP = peerLink.linkDiagnostics.remoteIP
+            ?? peerLink.pairedDiscoveredHost?.activeEndpoint.ip
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        if let idx = trustedPeerSlots.firstIndex(where: { $0.peerHostId == paired.peerHostId }) {
+            var updated = trustedPeerSlots[idx]
+            updated.peerHostName = paired.peerHostName.isEmpty ? updated.peerHostName : paired.peerHostName
+            updated.peerOs = paired.peerOs
+            if let liveIP, !liveIP.isEmpty {
+                updated.lastKnownIP = liveIP
+            }
+            if peerLink.isConnected {
+                updated.lastConnectedAtMs = nowMs
+            }
+            if updated != trustedPeerSlots[idx] {
+                trustedPeerSlots[idx] = updated
+                persistTrustedPeerSlots()
+            }
+        } else {
+            let slot = TrustedPeerSlot(
+                peerHostId: paired.peerHostId,
+                peerHostName: paired.peerHostName.isEmpty ? "已信任设备" : paired.peerHostName,
+                peerOs: paired.peerOs,
+                lastKnownIP: liveIP,
+                lastConnectedAtMs: max(paired.pairedAtMs, nowMs)
+            )
+            trustedPeerSlots.insert(slot, at: 0)
+            persistTrustedPeerSlots()
+        }
+    }
+
+    func connectToTrustedPeerSlot(_ slot: TrustedPeerSlot) {
+        if let current = peerLink.pairedPeer, current.peerHostId == slot.peerHostId {
+            if !peerLink.isConnected {
+                peerLink.reconnectNow()
+            }
+            return
+        }
+        if peerLink.pairedPeer != nil {
+            syncTrustedPeerSlotsFromPeerLink()
+            peerLink.unpair()
+        }
+        if let discovered = peerLink.discoveredHosts.first(where: { $0.hostId == slot.peerHostId }) {
+            peerLink.connect(to: discovered)
+            return
+        }
+        if let ip = slot.lastKnownIP, !ip.isEmpty, LanScanner.isValidHostIP(ip) {
+            peerLink.connectToManualIP(ip)
+            return
+        }
+        peerLink.scanNow()
+    }
+
+    func disconnectActivePeerKeepingSlot() {
+        syncTrustedPeerSlotsFromPeerLink()
+        peerLink.unpair()
+    }
+
+    func removeTrustedPeerSlot(_ slot: TrustedPeerSlot) {
+        trustedPeerSlots.removeAll { $0.peerHostId == slot.peerHostId }
+        persistTrustedPeerSlots()
+        if peerLink.pairedPeer?.peerHostId == slot.peerHostId {
+            peerLink.unpair()
         }
     }
 
@@ -3357,7 +3461,11 @@ final class AppState: ObservableObject {
         globalHotkeyManager.onTrigger = { [weak self] source in
             self?.handleGlobalInputHotkey(source)
         }
+        globalHotkeyManager.onRegistrationStatusesChanged = { [weak self] statuses in
+            self?.inputHotkeyStatuses = statuses
+        }
         globalHotkeyManager.apply(bindings: inputHotkeys)
+        inputHotkeyStatuses = globalHotkeyManager.registrationStatuses
     }
 
     private func handleGlobalInputHotkey(_ source: InputSource) {

@@ -2,11 +2,12 @@ import AppKit
 import Carbon.HIToolbox
 import SwiftUI
 
-/// 「双机协同」设置面板（Apple 极简风 + 严格遵循 DESIGN.md 单色 Liquid Glass 规范：
+/// 「多机协同」设置面板（Apple 极简风 + 严格遵循 DESIGN.md 单色 Liquid Glass 规范：
 /// 墨黑 `#111114` / 钛灰 `#63636A` / 浅气背景 `#F3F4F6` / 翡翠绿 `#1A9E6F` ≤ 2% / 零蓝色 / 零 Emoji）。
 struct PeerSettingsView: View {
     @ObservedObject var state: AppState
     @ObservedObject var peerLink: PeerLinkController
+    var onOpenMonitorsArrangement: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorContrast
@@ -27,7 +28,13 @@ struct PeerSettingsView: View {
                 }
 
                 connectionCard(p)
-                UnifiedArrangementCanvasCard(peerLink: peerLink, calibration: state.screenCalibration)
+
+                if !state.trustedPeerSlots.isEmpty {
+                    trustedPeersQuickSwitchCard(p)
+                }
+
+                arrangementShortcutStrip(p)
+
                 SynergyControlsCard(
                     softKvm: state.softKvm,
                     clipboardSync: state.clipboardSync,
@@ -43,6 +50,7 @@ struct PeerSettingsView: View {
         }
         .softTopScrollEdge()
         .onAppear {
+            state.syncTrustedPeerSlotsFromPeerLink()
             state.syncPeerLinkTopology()
             state.softKvm.refreshAccessibilityStatus()
             peerLink.refreshLinkDiagnostics()
@@ -222,7 +230,7 @@ struct PeerSettingsView: View {
             }
 
             Button("断开") {
-                peerLink.unpair()
+                state.disconnectActivePeerKeepingSlot()
             }
             .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 30))
         }
@@ -386,6 +394,160 @@ struct PeerSettingsView: View {
             .overlay {
                 Capsule().strokeBorder(p.hairline, lineWidth: 0.5)
             }
+    }
+
+    // MARK: - 1.5 多信任设备快速切换槽
+
+    private func trustedPeersQuickSwitchCard(_ p: DS.Palette) -> some View {
+        AirCard {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 8) {
+                    Text("已信任设备")
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundStyle(p.ink)
+                    Text("\(state.trustedPeerSlots.count) 台")
+                        .font(.system(size: 12, weight: .medium).monospacedDigit())
+                        .foregroundStyle(p.titanium)
+                    Spacer(minLength: 6)
+                    if peerLink.pairedPeer != nil {
+                        Text("点击可一键切换对端")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(p.titanium2)
+                    }
+                }
+
+                VStack(spacing: 8) {
+                    ForEach(state.trustedPeerSlots) { slot in
+                        let isActivePaired = peerLink.pairedPeer?.peerHostId == slot.peerHostId
+                        let isActiveConnected = isActivePaired && peerLink.isConnected
+                        let discovered = peerLink.discoveredHosts.first(where: { $0.hostId == slot.peerHostId })
+                        let hostOS: ConnectedHostOS = slot.peerOs.lowercased() == "windows" ? .win : .mac
+                        let osLabel = hostOS == .win ? "Windows" : "macOS"
+                        let endpointIP = discovered?.activeEndpoint.ip ?? slot.lastKnownIP
+
+                        AirInnerTile(radius: DS.innerTileRadius, padding: 10, isSelected: isActiveConnected) {
+                            HStack(alignment: .center, spacing: 10) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .fill(p.surface)
+                                        .overlay {
+                                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                                .strokeBorder(p.hairline, lineWidth: 0.5)
+                                        }
+                                    HostOSLogo(os: hostOS, style: .well(width: 20), tint: p.ink.opacity(0.88))
+                                }
+                                .frame(width: 32, height: 32)
+                                .accessibilityHidden(true)
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(slot.peerHostName)
+                                            .font(.system(size: 13.5, weight: .semibold))
+                                            .foregroundStyle(p.ink)
+                                            .lineLimit(1)
+
+                                        osCapsuleTag(p, title: osLabel)
+
+                                        if isActiveConnected {
+                                            HStack(spacing: 4) {
+                                                Circle().fill(p.jade).frame(width: 5.5, height: 5.5)
+                                                Text("当前已连")
+                                                    .font(.system(size: 11, weight: .semibold))
+                                                    .foregroundStyle(p.jade)
+                                            }
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 2)
+                                            .background(p.jadeWash, in: Capsule())
+                                        } else if discovered != nil {
+                                            Text("附近在线")
+                                                .font(.system(size: 11, weight: .medium))
+                                                .foregroundStyle(p.titanium)
+                                                .padding(.horizontal, 7)
+                                                .padding(.vertical, 2)
+                                                .background(p.surface, in: Capsule())
+                                        }
+                                    }
+
+                                    if let endpointIP, !endpointIP.isEmpty {
+                                        Text(LanScanner.formatCompactDisplayIP(endpointIP))
+                                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                            .foregroundStyle(p.titanium)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                }
+
+                                Spacer(minLength: 6)
+
+                                if isActiveConnected {
+                                    Button("断开") {
+                                        state.disconnectActivePeerKeepingSlot()
+                                    }
+                                    .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 26))
+                                } else if isActivePaired {
+                                    Button("重连") {
+                                        state.connectToTrustedPeerSlot(slot)
+                                    }
+                                    .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 26))
+                                    .disabled(peerLink.isConnecting)
+
+                                    Button("断开") {
+                                        state.disconnectActivePeerKeepingSlot()
+                                    }
+                                    .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 26))
+                                } else {
+                                    Button(peerLink.pairedPeer == nil ? "连接" : "切换") {
+                                        state.connectToTrustedPeerSlot(slot)
+                                    }
+                                    .buttonStyle(InkCapsuleButtonStyle(prominent: discovered != nil, height: 26))
+                                    .disabled(peerLink.isConnecting)
+                                }
+
+                                Button {
+                                    state.removeTrustedPeerSlot(slot)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(p.titanium)
+                                        .frame(width: 24, height: 24)
+                                        .background(p.surface, in: Circle())
+                                        .overlay {
+                                            Circle().strokeBorder(p.hairline, lineWidth: 0.5)
+                                        }
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("移除已信任设备 \(slot.peerHostName)")
+                                .help("从已信任设备列表中移除")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func arrangementShortcutStrip(_ p: DS.Palette) -> some View {
+        AirCard(padding: 12) {
+            HStack(alignment: .center, spacing: 10) {
+                AirIconWell(systemImage: "rectangle.split.2x1", size: 30, iconSize: 13.5, radius: 9)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("屏幕排列与物理校准")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(p.ink)
+                    Text("多屏等比画布与实屏标尺校准统一位于「显示器与排列」页签")
+                        .font(.system(size: 12))
+                        .foregroundStyle(p.titanium)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                if let onOpenMonitorsArrangement {
+                    Button("前往排列") {
+                        onOpenMonitorsArrangement()
+                    }
+                    .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
+                }
+            }
+        }
     }
 
     // MARK: - 4. 共享物理显示器快速切换（极简单行）
@@ -1038,8 +1200,8 @@ private struct SynergyControlsCard: View {
 
                 rowDivider(p)
 
-                // Row 4: 剪贴板与文件共享
-                controlRow(p, icon: "doc.on.clipboard", title: "剪贴板与文件共享") {
+                // Row 4: 剪贴板共用与跨机文件拖拽
+                controlRow(p, icon: "doc.on.clipboard", title: "剪贴板共用与文件拖拽") {
                     InkToggle(isOn: clipEnabledBinding, useJadeWhenOn: true)
                 }
 
