@@ -71,7 +71,7 @@ Copy-Item -LiteralPath (Join-Path $repoRoot 'LICENSE') -Destination $stageDir
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.md') -Destination (Join-Path $stageDir 'README-Windows.md')
 
 foreach ($required in @(
-    'MiDisplay.exe', 'Microsoft.ui.xaml.dll', 'Microsoft.UI.Xaml.Controls.pri',
+    'MiDisplay.exe', 'MiDisplayInputService.exe', 'Microsoft.ui.xaml.dll', 'Microsoft.UI.Xaml.Controls.pri',
     'adb.exe', 'AdbWinApi.dll', 'AdbWinUsbApi.dll',
     'MtkDirectTool.jar', 'VolDirectTool.jar', 'HpdDirectTool.jar',
     'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'

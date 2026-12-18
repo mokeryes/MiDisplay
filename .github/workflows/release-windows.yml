@@ -168,6 +168,14 @@ jobs:
           & './windows/build/tests/volume/VolumeTests.exe'
           if ($LASTEXITCODE -ne 0) { throw 'Volume tests failed.' }
 
+      - name: Test input service protocol, path validation, and hook policy
+        shell: pwsh
+        run: |
+          msbuild windows/tests/InputServiceTests.vcxproj /m /nologo /p:Configuration=Release /p:Platform=x64 /v:minimal
+          if ($LASTEXITCODE -ne 0) { throw 'InputService tests failed to build.' }
+          & './windows/build/tests/input_service/InputServiceTests.exe'
+          if ($LASTEXITCODE -ne 0) { throw 'InputService tests failed.' }
+
       - name: Package installer and portable ZIP
         shell: pwsh
         env:
@@ -190,6 +198,7 @@ jobs:
               [void]$entries.Add($entry.FullName.Replace('\', '/'))
             }
             foreach ($required in @(
+              'MiDisplayInputService.exe',
               'adb.exe', 'AdbWinApi.dll', 'AdbWinUsbApi.dll',
               'MtkDirectTool.jar', 'VolDirectTool.jar', 'HpdDirectTool.jar',
               'MiDisplayBLE.apk'

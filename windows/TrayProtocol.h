@@ -125,6 +125,8 @@ namespace TrayProtocol
         ReloadManualDisplaySizes,   // 设置页修改手动对角线英寸或 Tier 4 遮罩偏好后重载
         ToggleKvmCrossing,          // 托盘一键开关 Soft KVM Toggle 跨屏通道
         ReclaimKvmCursor,           // 托盘一键强制收回锁定在被控端的光标至主控端
+        SetInputServiceEnabled,     // value: 0/1（系统输入服务：设备管理器 / PIN / UAC，热插拔生效）
+        UpdateInputService,         // 一键更新已安装的系统输入服务
         Exit
     };
 
@@ -535,6 +537,15 @@ namespace TrayProtocol
         uint32_t kvmToggleModMask{ 0x03u };
         uint16_t kvmToggleVk{ 0x4Bu };
         wchar_t kvmLockedPeerName[64]{};
+
+        // —— 系统输入服务（设备管理器 / PIN / UAC）状态快照（严格 POD）——
+        bool kvmInputServiceInstalled{ false };
+        bool kvmInputServiceRunning{ false };
+        bool kvmInputServiceConnected{ false };
+        bool kvmInputServiceUiAccess{ false };
+        uint8_t kvmInputServiceUpdateState{ 0 }; // 0=NotInstalled, 1=UpToDate, 2=CompatibleUpdateAvailable, 3=IncompatibleUpdateRequired
+        bool kvmInputServiceBusy{ false };
+        bool kvmUipiBlockedHint{ false };
 
         // —— 方案 #1 实屏红/蓝光晕校准会话状态（严格 POD）——
         bool screenCalibrationActive{ false };
