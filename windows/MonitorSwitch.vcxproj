@@ -145,6 +145,8 @@
     <ClInclude Include="GlobalHotkeys.h" />
     <ClInclude Include="HidKeyMap.h" />
     <ClInclude Include="HotkeyConfig.h" />
+    <ClInclude Include="InputServiceClient.h" />
+    <ClInclude Include="InputServiceProtocol.h" />
     <ClInclude Include="LanScanner.h" />
     <ClInclude Include="LocalSeamWarp.h" />
     <ClInclude Include="Log.h" />
@@ -208,6 +210,9 @@
     </ClCompile>
     <ClCompile Include="Device.cpp" />
     <ClCompile Include="GlobalHotkeys.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="InputServiceClient.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="PeerCrypto.cpp">

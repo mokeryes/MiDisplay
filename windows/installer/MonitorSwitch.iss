@@ -181,6 +181,21 @@ begin
   end;
 end;
 
+procedure UninstallInputServiceIfPresent;
+var
+  ServiceExe: String;
+  ResultCode: Integer;
+begin
+  if not RegKeyExists(HKLM, 'SOFTWARE\MiDisplay\InputService') then
+    Exit;
+  ServiceExe := ExpandConstant('{commonpf}\MiDisplayService\MiDisplayInputService.exe');
+  if not FileExists(ServiceExe) then
+    Exit;
+  { Best-effort silent uninstall; never block app uninstall if UAC is cancelled or service removal fails. }
+  ShellExec('runas', ServiceExe, '--uninstall-service', ExpandConstant('{tmp}'),
+    SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   StartupCommand: String;
@@ -188,6 +203,7 @@ begin
   if CurUninstallStep = usUninstall then
   begin
     GracefulCloseRunningMiDisplay;
+    UninstallInputServiceIfPresent;
     { Only remove the entry belonging to this installation, preserving portable copies. }
     if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run',
          'MiDisplay', StartupCommand) and

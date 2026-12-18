@@ -6694,6 +6694,14 @@ std::wstring SettingsWindow::BuildSynergySignature() const
         + m_kvmTriggerHint + L":"
         + (m_snapshot.kvmProcessElevated ? L"E1:" : L"E0:")
         + (m_snapshot.kvmElevatedTaskInstalled ? L"T1" : L"T0")
+        + L"|SVC:"
+        + (m_snapshot.kvmInputServiceInstalled ? L"I1:" : L"I0:")
+        + (m_snapshot.kvmInputServiceRunning ? L"R1:" : L"R0:")
+        + (m_snapshot.kvmInputServiceConnected ? L"C1:" : L"C0:")
+        + (m_snapshot.kvmInputServiceUiAccess ? L"U1:" : L"U0:")
+        + std::to_wstring(m_snapshot.kvmInputServiceUpdateState) + L":"
+        + (m_snapshot.kvmInputServiceBusy ? L"B1:" : L"B0:")
+        + (m_snapshot.kvmUipiBlockedHint ? L"H1" : L"H0")
         + L"|CAL:" + (m_snapshot.screenCalibrationActive ? L"1:" : L"0:")
         + (m_snapshot.screenCalibrationIsInitiator ? L"1" : L"0");
     return sig;
@@ -7695,43 +7703,123 @@ void SettingsWindow::RebuildSynergyPane()
 
     ctrlCardBody.Children().Append(CreateHairline(m_palette, Thickness{ 0.0, 2.0, 0.0, 2.0 }));
 
-    // 管理员窗口控制（极简单行）
+    // 系统输入服务（设备管理器 / PIN / UAC）
     {
-        Grid elevRow;
-        elevRow.ColumnSpacing(10.0);
-        ColumnDefinition ec0; ec0.Width(GridLength{ 1.0, GridUnitType::Star });
-        ColumnDefinition ec1; ec1.Width(GridLength{ 0.0, GridUnitType::Auto });
-        ColumnDefinition ec2; ec2.Width(GridLength{ 0.0, GridUnitType::Auto });
-        elevRow.ColumnDefinitions().Append(ec0);
-        elevRow.ColumnDefinitions().Append(ec1);
-        elevRow.ColumnDefinitions().Append(ec2);
+        StackPanel svcBlock;
+        svcBlock.Spacing(4.0);
 
-        TextBlock elevTitle;
-        elevTitle.Text(L"管理员窗口控制");
-        elevTitle.FontSize(13.5);
-        elevTitle.FontWeight(FontWeights::Medium());
-        elevTitle.Foreground(Ui::Brush(m_palette.Ink));
-        elevTitle.VerticalAlignment(VerticalAlignment::Center);
-        Grid::SetColumn(elevTitle, 0);
-        elevRow.Children().Append(elevTitle);
+        Grid svcRow;
+        svcRow.ColumnSpacing(8.0);
+        ColumnDefinition sc0; sc0.Width(GridLength{ 1.0, GridUnitType::Star });
+        ColumnDefinition sc1; sc1.Width(GridLength{ 0.0, GridUnitType::Auto });
+        ColumnDefinition sc2; sc2.Width(GridLength{ 0.0, GridUnitType::Auto });
+        svcRow.ColumnDefinitions().Append(sc0);
+        svcRow.ColumnDefinitions().Append(sc1);
+        svcRow.ColumnDefinitions().Append(sc2);
 
-        bool isElevated = m_snapshot.kvmProcessElevated || SoftKvm::IsCurrentProcessElevated();
-        if (isElevated)
+        TextBlock svcTitle;
+        svcTitle.Text(L"系统输入服务（设备管理器 / PIN / UAC）");
+        svcTitle.FontSize(13.5);
+        svcTitle.FontWeight(FontWeights::Medium());
+        svcTitle.Foreground(Ui::Brush(m_palette.Ink));
+        svcTitle.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(svcTitle, 0);
+        svcRow.Children().Append(svcTitle);
+
+        StackPanel svcStatusGroup;
+        svcStatusGroup.Orientation(Orientation::Horizontal);
+        svcStatusGroup.Spacing(8.0);
+        svcStatusGroup.VerticalAlignment(VerticalAlignment::Center);
+
+        bool const svcBusy = m_snapshot.kvmInputServiceBusy;
+        bool const svcInstalled = m_snapshot.kvmInputServiceInstalled;
+        bool const svcRunning = m_snapshot.kvmInputServiceRunning;
+        bool const svcConnected = m_snapshot.kvmInputServiceConnected;
+        uint8_t const svcUpdateState = m_snapshot.kvmInputServiceUpdateState;
+        bool const needsUpdate = (svcUpdateState == 2u || svcUpdateState == 3u);
+
+        if (svcBusy)
         {
-            auto badge = LiquidGlass::CreateStatusPill(L"已提权", true, m_palette, false);
-            badge.VerticalAlignment(VerticalAlignment::Center);
-            Grid::SetColumn(badge, 1);
-            elevRow.Children().Append(badge);
+            svcStatusGroup.Children().Append(
+                LiquidGlass::CreateStatusPill(L"处理中…", false, m_palette, false));
+        }
+        else if (svcConnected && svcRunning)
+        {
+            if (needsUpdate)
+            {
+                svcStatusGroup.Children().Append(
+                    LiquidGlass::CreateStatusPill(L"需更新", false, m_palette, svcUpdateState == 3u));
+                auto updateBtn = LiquidGlass::CreateInkCapsuleButton(
+                    L"更新服务",
+                    m_palette,
+                    [this] {
+                        if (OnCommand) OnCommand(TrayProtocol::Command::UpdateInputService, 0);
+                    },
+                    /*prominent=*/false,
+                    /*height=*/26.0);
+                svcStatusGroup.Children().Append(updateBtn);
+            }
+            else
+            {
+                svcStatusGroup.Children().Append(
+                    LiquidGlass::CreateStatusPill(L"运行中 · SYSTEM", true, m_palette, false));
+            }
+        }
+        else if (svcInstalled)
+        {
+            svcStatusGroup.Children().Append(
+                LiquidGlass::CreateStatusPill(L"已安装 · 待连接", false, m_palette, false));
+            if (needsUpdate)
+            {
+                auto updateBtn = LiquidGlass::CreateInkCapsuleButton(
+                    L"更新服务",
+                    m_palette,
+                    [this] {
+                        if (OnCommand) OnCommand(TrayProtocol::Command::UpdateInputService, 0);
+                    },
+                    /*prominent=*/false,
+                    /*height=*/26.0);
+                svcStatusGroup.Children().Append(updateBtn);
+            }
+        }
+        else
+        {
+            svcStatusGroup.Children().Append(
+                LiquidGlass::CreateStatusPill(L"未启用", false, m_palette, false));
         }
 
-        m_kvmElevatedTaskToggle = LiquidGlass::InkToggle(m_palette, m_snapshot.kvmElevatedTaskInstalled, false);
-        m_kvmElevatedTaskToggle.SetAccessibleName(L"管理员窗口控制");
-        m_kvmElevatedTaskToggle.OnToggled([this](bool on) {
-            if (OnCommand) OnCommand(TrayProtocol::Command::SetElevatedStartupTask, on ? 1 : 0);
+        Grid::SetColumn(svcStatusGroup, 1);
+        svcRow.Children().Append(svcStatusGroup);
+
+        m_kvmInputServiceToggle = LiquidGlass::InkToggle(m_palette, svcInstalled, false);
+        m_kvmInputServiceToggle.SetAccessibleName(L"系统输入服务（设备管理器 / PIN / UAC）");
+        m_kvmInputServiceToggle.SetEnabled(!svcBusy);
+        m_kvmInputServiceToggle.OnToggled([this](bool on) {
+            if (m_snapshot.kvmInputServiceBusy) return;
+            if (OnCommand) OnCommand(TrayProtocol::Command::SetInputServiceEnabled, on ? 1 : 0);
         });
-        Grid::SetColumn(m_kvmElevatedTaskToggle.Root(), 2);
-        elevRow.Children().Append(m_kvmElevatedTaskToggle.Root());
-        ctrlCardBody.Children().Append(elevRow);
+        Grid::SetColumn(m_kvmInputServiceToggle.Root(), 2);
+        svcRow.Children().Append(m_kvmInputServiceToggle.Root());
+        svcBlock.Children().Append(svcRow);
+
+        TextBlock svcDesc;
+        svcDesc.Text(L"支持高权窗口、Windows Hello PIN、UAC 与锁屏跨屏控制，主程序保持普通权限；开启或关闭即时生效，无需重启。");
+        svcDesc.FontSize(11.5);
+        svcDesc.Foreground(Ui::Brush(m_palette.Titanium));
+        svcDesc.TextWrapping(TextWrapping::Wrap);
+        svcBlock.Children().Append(svcDesc);
+
+        if (!svcInstalled && m_snapshot.kvmUipiBlockedHint)
+        {
+            TextBlock uipiHint;
+            uipiHint.Text(L"检测到高权窗口拦截，可开启此服务以恢复跨屏控制。");
+            uipiHint.FontSize(11.5);
+            uipiHint.Foreground(Ui::Brush(m_palette.AmberText));
+            uipiHint.TextWrapping(TextWrapping::Wrap);
+            svcBlock.Children().Append(uipiHint);
+        }
+
+        ctrlCardBody.Children().Append(svcBlock);
     }
 
     ctrlCardBody.Children().Append(CreateHairline(m_palette, Thickness{ 0.0, 2.0, 0.0, 2.0 }));

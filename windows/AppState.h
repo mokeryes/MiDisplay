@@ -200,6 +200,8 @@ public:
     void ReloadSoftKvmConfig();
     void HandleSoftKvmRoleSynced(SoftKvm::KvmRole role, std::string const& controllerHostId, int64_t roleUpdatedAtMs);
     void SetElevatedStartupTaskEnabled(bool enabled);
+    void SetInputServiceEnabled(bool enabled);
+    void UpdateInputService();
     void ToggleKvmCrossing();
     void ReclaimKvmCursor();
     bool KvmCrossingActive() const noexcept;
@@ -710,4 +712,8 @@ private:
 
     // M2: 提权计划任务异步防重入标志
     std::atomic<bool> m_elevatedTaskBusy{ false };
+
+    // 系统输入服务（设备管理器 / PIN / UAC）状态与异步操作防重入标志
+    SoftKvm::InputServiceStatus m_inputServiceStatus{};
+    bool m_inputServiceBusy{ false };
 };
