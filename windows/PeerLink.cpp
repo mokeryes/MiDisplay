@@ -576,6 +576,17 @@ namespace PeerLink
         ControlRttTracker controlRttTracker{ ControlRttTracker::kDefaultCapacity, ControlRttTracker::kDefaultSpikeThresholdMs };
         TransportKind peerTransport{ TransportKind::Unknown };
 
+        // Symmetric KVM v2 微秒级 0x35 乒乓时钟同步器与高频调度状态
+        mutable std::mutex clockSyncMutex;
+        PeerProtocol::PeerClockSync clockSync;
+        std::atomic<bool> peerSupportsSymmetricV2{ false };
+        std::atomic<bool> clockSyncHighRate{ false };
+        std::mutex clockSyncWakeMutex;
+        std::condition_variable clockSyncWakeCv;
+        int clockSyncBurstRemaining{ 0 };
+        bool clockSyncWakeImmediate{ false };
+        std::thread clockSyncThread;
+
         // 监听套接字
         SOCKET udpSock{ INVALID_SOCKET };
         SOCKET ctrlListenSock{ INVALID_SOCKET };
@@ -738,6 +749,14 @@ namespace PeerLink
             {
                 snap.state = connecting ? ConnectionState::Connecting : ConnectionState::Disconnected;
             }
+            snap.peerSupportsSymmetricV2 = peerSupportsSymmetricV2.load(std::memory_order_acquire);
+            {
+                std::lock_guard<std::mutex> clkLock(clockSyncMutex);
+                snap.clockSynchronized = clockSync.IsSynchronized();
+                snap.clockMinRttUs = clockSync.MinRttUs();
+                snap.clockEpsilonUs = clockSync.EpsilonUs();
+                snap.clockPeerMinusLocalOffsetUs = clockSync.PeerMinusLocalOffsetUs();
+            }
 
             if (pendingTrust && !pendingTrust->decided)
             {
@@ -836,6 +855,17 @@ namespace PeerLink
                 {
                     controlRttTracker.Reset();
                     peerTransport = TransportKind::Unknown;
+                    peerSupportsSymmetricV2.store(false, std::memory_order_release);
+                    {
+                        std::lock_guard<std::mutex> clkLock(clockSyncMutex);
+                        clockSync.Reset();
+                    }
+                    {
+                        std::lock_guard<std::mutex> wakeLock(clockSyncWakeMutex);
+                        clockSyncBurstRemaining = 0;
+                        clockSyncWakeImmediate = false;
+                    }
+                    clockSyncWakeCv.notify_all();
                 }
                 if (!isBulk && config.IsPaired())
                 {
@@ -925,6 +955,17 @@ namespace PeerLink
                     lastError.clear();
                     controlRttTracker.Reset();
                     peerTransport = TransportKind::Unknown;
+                    peerSupportsSymmetricV2.store(false, std::memory_order_release);
+                    {
+                        std::lock_guard<std::mutex> clkLock(clockSyncMutex);
+                        clockSync.Reset();
+                    }
+                    {
+                        std::lock_guard<std::mutex> wakeLock(clockSyncWakeMutex);
+                        clockSyncBurstRemaining = 0;
+                        clockSyncWakeImmediate = true;
+                    }
+                    clockSyncWakeCv.notify_all();
                 }
                 auto& thr = isBulk ? bulkReadThread : ctrlReadThread;
                 oldThread = std::move(thr);
@@ -1102,29 +1143,127 @@ namespace PeerLink
                     auto const& hdr = frame.header;
                     auto const& payload = frame.payload;
 
+                    if (!isBulk && hdr.msgType == PeerProtocol::PeerMessageType::KvmClockSync)
+                    {
+                        // 0x35 KvmClockSync 在 CtrlReadLoop 线程原地微秒采样回包，绝不切主线程
+                        int64_t const recvMonoUs = PeerProtocol::MonotonicNowUs();
+                        if (auto pkt = PeerProtocol::DecodeKvmClockSync(payload))
+                        {
+                            if (pkt->IsPing())
+                            {
+                                PeerProtocol::KvmClockSyncPacket pong{};
+                                pong.kind = PeerProtocol::kKvmClockSyncKindPong;
+                                pong.t1MonoUs = pkt->t1MonoUs;
+                                pong.t2MonoUs = recvMonoUs;
+                                pong.t3MonoUs = PeerProtocol::MonotonicNowUs();
+                                auto rawPong = PeerProtocol::EncodeKvmClockSync(pong);
+                                SendFrameOnChannel(
+                                    ch,
+                                    PeerProtocol::PeerMessageType::KvmClockSync,
+                                    rawPong.data(),
+                                    rawPong.size(),
+                                    0);
+                                if (!peerSupportsSymmetricV2.exchange(true, std::memory_order_acq_rel))
+                                {
+                                    TriggerClockSyncBurstInternal(8);
+                                    NotifyStateChanged();
+                                }
+                            }
+                            else if (pkt->IsPong())
+                            {
+                                bool const becameV2 = !peerSupportsSymmetricV2.exchange(true, std::memory_order_acq_rel);
+                                bool shouldNotify = becameV2;
+                                {
+                                    std::lock_guard<std::mutex> clkLock(clockSyncMutex);
+                                    bool const wasSynced = clockSync.IsSynchronized();
+                                    int64_t const prevMinRtt = clockSync.MinRttUs();
+                                    if (clockSync.RecordPong(pkt->t1MonoUs, pkt->t2MonoUs, pkt->t3MonoUs, recvMonoUs))
+                                    {
+                                        if (!wasSynced || std::llabs(clockSync.MinRttUs() - prevMinRtt) >= 100LL)
+                                        {
+                                            shouldNotify = true;
+                                        }
+                                    }
+                                }
+                                if (becameV2)
+                                {
+                                    TriggerClockSyncBurstInternal(8);
+                                }
+                                if (shouldNotify)
+                                {
+                                    NotifyStateChanged();
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if (!isBulk && hdr.msgType == PeerProtocol::PeerMessageType::HeartbeatPing)
                     {
+                        int64_t const t2MonoUs = PeerProtocol::MonotonicNowUs();
                         std::string pingJson(reinterpret_cast<char const*>(payload.data()), payload.size());
-                        auto t1 = PeerProtocol::ParseHeartbeatTsMs(pingJson).value_or(0);
-                        std::string reply = PeerProtocol::SerializeHeartbeatPong(EpochNowMs(), t1);
+                        auto ping = PeerProtocol::ParseHeartbeatPing(pingJson);
+                        int64_t const t1 = ping ? ping->tsMs : PeerProtocol::ParseHeartbeatTsMs(pingJson).value_or(0);
+                        std::optional<int64_t> t1MonoOpt;
+                        std::optional<int64_t> t2MonoOpt;
+                        std::optional<int64_t> t3MonoOpt;
+                        if (ping && ping->t1MonoUs.has_value())
+                        {
+                            t1MonoOpt = *ping->t1MonoUs;
+                            t2MonoOpt = t2MonoUs;
+                            t3MonoOpt = PeerProtocol::MonotonicNowUs();
+                        }
+                        std::string reply = PeerProtocol::SerializeHeartbeatPong(
+                            EpochNowMs(),
+                            t1,
+                            PeerProtocol::kKvmSymmetricProtocolVersion,
+                            t1MonoOpt,
+                            t2MonoOpt,
+                            t3MonoOpt);
                         SendFrameOnChannel(
                             ch,
                             PeerProtocol::PeerMessageType::HeartbeatPong,
                             reinterpret_cast<uint8_t const*>(reply.data()),
                             reply.size(),
                             0);
+                        if (ping && ping->kvmSymVer.has_value()
+                            && *ping->kvmSymVer >= PeerProtocol::kKvmSymmetricProtocolVersion)
+                        {
+                            if (!peerSupportsSymmetricV2.exchange(true, std::memory_order_acq_rel))
+                            {
+                                TriggerClockSyncBurstInternal(8);
+                                NotifyStateChanged();
+                            }
+                        }
                         continue;
                     }
                     if (!isBulk && hdr.msgType == PeerProtocol::PeerMessageType::HeartbeatPong)
                     {
+                        int64_t const t4MonoUs = PeerProtocol::MonotonicNowUs();
                         std::string pongJson(reinterpret_cast<char const*>(payload.data()), payload.size());
                         if (auto pong = PeerProtocol::ParseHeartbeatPong(pongJson))
                         {
+                            bool becameV2 = false;
+                            if (pong->kvmSymVer.has_value()
+                                && *pong->kvmSymVer >= PeerProtocol::kKvmSymmetricProtocolVersion)
+                            {
+                                becameV2 = !peerSupportsSymmetricV2.exchange(true, std::memory_order_acq_rel);
+                                if (becameV2)
+                                {
+                                    TriggerClockSyncBurstInternal(8);
+                                }
+                            }
+                            if (pong->t1MonoUs.has_value()
+                                && pong->t2MonoUs.has_value()
+                                && pong->t3MonoUs.has_value())
+                            {
+                                std::lock_guard<std::mutex> clkLock(clockSyncMutex);
+                                (void)clockSync.RecordPong(*pong->t1MonoUs, *pong->t2MonoUs, *pong->t3MonoUs, t4MonoUs);
+                            }
+                            bool shouldNotify = becameV2;
                             if (pong->echoTsMs > 0 && pong->tsMs > 0)
                             {
                                 int64_t const t3 = EpochNowMs();
                                 int64_t const sampleRttMs = (t3 >= pong->echoTsMs) ? (t3 - pong->echoTsMs) : 0;
-                                bool shouldNotify = false;
                                 {
                                     std::lock_guard<std::mutex> lock(mutex);
                                     canonicalClock.RecordSample(pong->echoTsMs, pong->tsMs, t3);
@@ -1134,10 +1273,10 @@ namespace PeerLink
                                         shouldNotify = true;
                                     }
                                 }
-                                if (shouldNotify)
-                                {
-                                    NotifyStateChanged();
-                                }
+                            }
+                            if (shouldNotify)
+                            {
+                                NotifyStateChanged();
                             }
                         }
                         continue;
@@ -2489,7 +2628,10 @@ namespace PeerLink
                 if (ctrlCopy && (nowMs - lastHeartbeatSentMs) >= PeerProtocol::kHeartbeatIntervalMs)
                 {
                     lastHeartbeatSentMs = nowMs;
-                    std::string hb = PeerProtocol::SerializeHeartbeat(EpochNowMs());
+                    std::string hb = PeerProtocol::SerializeHeartbeat(
+                        EpochNowMs(),
+                        PeerProtocol::kKvmSymmetricProtocolVersion,
+                        PeerProtocol::MonotonicNowUs());
                     if (!SendFrameOnChannel(
                             ctrlCopy,
                             PeerProtocol::PeerMessageType::HeartbeatPing,
@@ -2549,6 +2691,148 @@ namespace PeerLink
                 {
                     PerformBulkHandshakeLike(bulkDialTargetIp, bulkDialTargetPort);
                 }
+            }
+        }
+
+        void TriggerClockSyncBurstInternal(int count)
+        {
+            if (count <= 0)
+            {
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> wakeLock(clockSyncWakeMutex);
+                if (count > clockSyncBurstRemaining)
+                {
+                    clockSyncBurstRemaining = count;
+                }
+                clockSyncWakeImmediate = true;
+            }
+            clockSyncWakeCv.notify_all();
+        }
+
+        // 0x35 微秒级乒乓时钟同步调度线程：连接建立后即刻发一次 v2 心跳探测，
+        // 协商成功后按 8×25ms 快速收敛、合体态 250ms、独立态 2000ms 发送 0x35 Ping。
+        void ClockSyncLoop()
+        {
+            uint64_t lastProbedGen = 0;
+            uint64_t lastPingSentMs = 0;
+
+            while (running.load(std::memory_order_acquire))
+            {
+                std::shared_ptr<ActiveChannel> ctrlCopy;
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    ctrlCopy = controlChannel;
+                }
+
+                if (!ctrlCopy || ctrlCopy->sock == INVALID_SOCKET)
+                {
+                    lastProbedGen = 0;
+                    lastPingSentMs = 0;
+                    std::unique_lock<std::mutex> wakeLock(clockSyncWakeMutex);
+                    clockSyncWakeImmediate = false;
+                    clockSyncWakeCv.wait_for(wakeLock, std::chrono::milliseconds(500), [this] {
+                        return !running.load(std::memory_order_acquire) || clockSyncWakeImmediate;
+                    });
+                    continue;
+                }
+
+                // 新控制通道建立后立刻发一次附带 kvmSymVer=2 的心跳以毫秒级完成 v2 协商
+                if (ctrlCopy->generation != lastProbedGen)
+                {
+                    lastProbedGen = ctrlCopy->generation;
+                    lastPingSentMs = 0;
+                    std::string hb = PeerProtocol::SerializeHeartbeat(
+                        EpochNowMs(),
+                        PeerProtocol::kKvmSymmetricProtocolVersion,
+                        PeerProtocol::MonotonicNowUs());
+                    (void)SendFrameOnChannel(
+                        ctrlCopy,
+                        PeerProtocol::PeerMessageType::HeartbeatPing,
+                        reinterpret_cast<uint8_t const*>(hb.data()),
+                        hb.size(),
+                        0);
+                }
+
+                if (!peerSupportsSymmetricV2.load(std::memory_order_acquire))
+                {
+                    std::unique_lock<std::mutex> wakeLock(clockSyncWakeMutex);
+                    clockSyncWakeImmediate = false;
+                    clockSyncWakeCv.wait_for(wakeLock, std::chrono::milliseconds(250), [this] {
+                        return !running.load(std::memory_order_acquire)
+                            || clockSyncWakeImmediate
+                            || peerSupportsSymmetricV2.load(std::memory_order_acquire);
+                    });
+                    continue;
+                }
+
+                bool immediateRequested = false;
+                int burstPending = 0;
+                {
+                    std::lock_guard<std::mutex> wakeLock(clockSyncWakeMutex);
+                    burstPending = clockSyncBurstRemaining;
+                    immediateRequested = clockSyncWakeImmediate;
+                    clockSyncWakeImmediate = false;
+                }
+
+                uint64_t const intervalMs = (burstPending > 0)
+                    ? 25ULL
+                    : (clockSyncHighRate.load(std::memory_order_acquire) ? 250ULL : 2000ULL);
+                uint64_t const nowMs = SteadyNowMs();
+                bool const due = immediateRequested
+                    || lastPingSentMs == 0
+                    || (nowMs >= lastPingSentMs && (nowMs - lastPingSentMs) >= intervalMs);
+
+                if (due)
+                {
+                    PeerProtocol::KvmClockSyncPacket ping{};
+                    ping.kind = PeerProtocol::kKvmClockSyncKindPing;
+                    ping.t1MonoUs = PeerProtocol::MonotonicNowUs();
+                    auto rawPing = PeerProtocol::EncodeKvmClockSync(ping);
+                    if (SendFrameOnChannel(
+                            ctrlCopy,
+                            PeerProtocol::PeerMessageType::KvmClockSync,
+                            rawPing.data(),
+                            rawPing.size(),
+                            0))
+                    {
+                        lastPingSentMs = SteadyNowMs();
+                        if (burstPending > 0)
+                        {
+                            std::lock_guard<std::mutex> wakeLock(clockSyncWakeMutex);
+                            if (clockSyncBurstRemaining > 0)
+                            {
+                                --clockSyncBurstRemaining;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        continue;
+                    }
+                }
+
+                uint64_t nextIntervalMs = 2000ULL;
+                {
+                    std::lock_guard<std::mutex> wakeLock(clockSyncWakeMutex);
+                    if (clockSyncBurstRemaining > 0)
+                    {
+                        nextIntervalMs = 25ULL;
+                    }
+                    else
+                    {
+                        nextIntervalMs = clockSyncHighRate.load(std::memory_order_acquire) ? 250ULL : 2000ULL;
+                    }
+                }
+                uint64_t const afterSendMs = SteadyNowMs();
+                uint64_t const elapsedMs = (afterSendMs >= lastPingSentMs) ? (afterSendMs - lastPingSentMs) : 0ULL;
+                uint64_t const sleepMs = (elapsedMs < nextIntervalMs) ? (nextIntervalMs - elapsedMs) : 1ULL;
+
+                std::unique_lock<std::mutex> wakeLock(clockSyncWakeMutex);
+                clockSyncWakeCv.wait_for(wakeLock, std::chrono::milliseconds(sleepMs), [this] {
+                    return !running.load(std::memory_order_acquire) || clockSyncWakeImmediate;
+                });
             }
         }
     };
@@ -2660,6 +2944,7 @@ namespace PeerLink
         }
         m_impl->bulkSendThread = std::thread([this] { m_impl->BulkSendLoop(); });
         m_impl->supervisorThread = std::thread([this] { m_impl->SupervisorLoop(); });
+        m_impl->clockSyncThread = std::thread([this] { m_impl->ClockSyncLoop(); });
         m_impl->NotifyStateChanged();
         return true;
     }
@@ -2668,6 +2953,7 @@ namespace PeerLink
     {
         if (!m_impl) return;
         m_impl->running.store(false, std::memory_order_release);
+        m_impl->clockSyncWakeCv.notify_all();
         m_impl->bulkScheduler.Shutdown();
 
         {
@@ -2701,6 +2987,7 @@ namespace PeerLink
         joinSafe(m_impl->bulkAcceptThread);
         joinSafe(m_impl->bulkSendThread);
         joinSafe(m_impl->supervisorThread);
+        joinSafe(m_impl->clockSyncThread);
         joinSafe(m_impl->wiredUpgradeThread);
         joinSafe(m_impl->ctrlReadThread);
         joinSafe(m_impl->bulkReadThread);
@@ -3047,6 +3334,51 @@ namespace PeerLink
         }
     }
 
+    PeerProtocol::PeerClockSync Manager::ClockSyncSnapshot() const
+    {
+        if (!m_impl)
+        {
+            return {};
+        }
+        std::lock_guard<std::mutex> clkLock(m_impl->clockSyncMutex);
+        return m_impl->clockSync;
+    }
+
+    bool Manager::PeerSupportsSymmetricV2() const noexcept
+    {
+        return m_impl && m_impl->peerSupportsSymmetricV2.load(std::memory_order_acquire);
+    }
+
+    void Manager::TriggerClockSyncWarmupBurst(int count)
+    {
+        if (!m_impl || count <= 0)
+        {
+            return;
+        }
+        m_impl->TriggerClockSyncBurstInternal(count);
+    }
+
+    void Manager::SetClockSyncHighRate(bool pooledActive) noexcept
+    {
+        if (!m_impl)
+        {
+            return;
+        }
+        bool const prev = m_impl->clockSyncHighRate.exchange(pooledActive, std::memory_order_acq_rel);
+        if (prev != pooledActive)
+        {
+            {
+                std::lock_guard<std::mutex> wakeLock(m_impl->clockSyncWakeMutex);
+                if (pooledActive && m_impl->clockSyncBurstRemaining < 8)
+                {
+                    m_impl->clockSyncBurstRemaining = 8;
+                }
+                m_impl->clockSyncWakeImmediate = true;
+            }
+            m_impl->clockSyncWakeCv.notify_all();
+        }
+    }
+
     StateSnapshot Manager::GetStateSnapshot() const
     {
         std::lock_guard<std::mutex> lock(m_impl->mutex);
@@ -3064,6 +3396,8 @@ namespace PeerLink
     {
         StateSnapshot snapshot{};
         mutable PeerLayout::CanonicalClock clock;
+        PeerProtocol::PeerClockSync clockSync;
+        bool clockHighRate{ false };
     };
 
     Manager::Manager() : m_impl(std::make_unique<Impl>()) {}
@@ -3101,6 +3435,10 @@ namespace PeerLink
     bool Manager::ShouldUseSmallBulkChunks() const { return false; }
     void Manager::SetPeerAdvertisedEndpoints(std::string const&, std::vector<PeerProtocol::PeerAdvertisedEndpoint> const&) {}
     void Manager::SetPeerTransport(TransportKind transport) { m_impl->snapshot.peerTransport = transport; }
+    PeerProtocol::PeerClockSync Manager::ClockSyncSnapshot() const { return m_impl->clockSync; }
+    bool Manager::PeerSupportsSymmetricV2() const noexcept { return m_impl->snapshot.peerSupportsSymmetricV2; }
+    void Manager::TriggerClockSyncWarmupBurst(int) {}
+    void Manager::SetClockSyncHighRate(bool pooledActive) noexcept { m_impl->clockHighRate = pooledActive; }
     StateSnapshot Manager::GetStateSnapshot() const { return m_impl->snapshot; }
 } // namespace PeerLink
 
