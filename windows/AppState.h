@@ -569,6 +569,7 @@ private:
     void ReconcilePeerDdcMatches();
 
     // —— Phase 5 跨设备音频混合器内部协调 ——
+    static std::string FormatPeerUdpTarget(PeerLink::StateSnapshot const& snap);
     AudioMixer::EntityVersionStamp NextAudioStamp();
     std::string LocalAudioHostId() const;
     std::string LocalAudioHostShortName() const;
@@ -576,7 +577,7 @@ private:
     void EnsureAudioMixerDefaults();
     void SyncAudioMixerRoutingAndHardware();
     void SendAudioSessionHandshakeToPeer();
-    void SendAudioCatalogSyncToPeer();
+    void SendAudioCatalogSyncToPeer(bool force = false);
     void SendAudioStateSyncToPeer();
     void SendAudioTileMutationToPeer(AudioMixer::AudioTileMutationPacket const& mut);
     void SendAudioStreamSubscriptionToPeer();
@@ -584,6 +585,7 @@ private:
     void HandleAudioOutputDisconnected(std::string const& endpointGlobalId, bool isPersonalHeadphone);
     void HandleAudioOutputDegradedFallback(std::string const& endpointGlobalId);
     void HandleAudioHardwareVolumeChanged(std::string const& endpointGlobalId, int volume0To100, bool muted);
+    void HandleAudioMicHardwareVolumeChanged(std::string const& endpointGlobalId, int volume0To100, bool muted);
     void PublishAudioMixerVolumeHud(std::wstring const& overrideHeadline = {});
     bool SendDdcRelayToPeer(std::string const& pnpId, uint32_t serialNumber, std::string const& targetDisplayKey, uint8_t targetInputCode);
     struct RelayPullBackCandidate
@@ -767,6 +769,7 @@ private:
     bool m_hasSentAudioSubscription{ false };
     bool m_lastSentWantSystemAudio{ false };
     bool m_lastSentWantActiveMic{ false };
+    std::string m_lastSentAudioCatalogSig;
     std::map<std::string, AudioMixer::CoalescedRoutingCoordinator::HwVolumeRequest> m_lastRequestedHwVolumeByUid;
     AudioMixer::AudioEventDedupWindow m_audioStepDedupWindow;
     mutable std::unordered_map<std::string, uint64_t> m_audioOutputSortRank;

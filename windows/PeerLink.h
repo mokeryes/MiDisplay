@@ -143,6 +143,7 @@ namespace PeerLink
         bool isScanning{ false };
         int activeRttMs{ -1 };
         std::string activePeerIp;
+        uint32_t activePeerScopeId{ 0 };
         // 控制通道 socket 的真实本机出站 IP 与网卡介质（getsockname + GetAdaptersAddresses）
         std::string activeLocalIp;
         TransportKind activeLocalTransport{ TransportKind::Unknown };
