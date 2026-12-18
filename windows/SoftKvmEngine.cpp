@@ -18,13 +18,10 @@
 
 #ifdef _WIN32
 #include "AppLogger.h"
-#include "Startup.h"
 #include "Util.h"
 #include "WinDragSessionMonitor.h"
 #include <windows.h>
-#include <shellapi.h>
 #include <wtsapi32.h>
-#pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "wtsapi32.lib")
 
 namespace SoftKvm
@@ -223,120 +220,6 @@ namespace SoftKvm
             using namespace std::chrono;
             return static_cast<int64_t>(
                 duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count());
-        }
-
-        std::wstring GetSchtasksExePath() noexcept
-        {
-            wchar_t sysDir[MAX_PATH]{};
-            UINT n = GetSystemDirectoryW(sysDir, MAX_PATH);
-            return (n > 0 && n < MAX_PATH)
-                ? (std::wstring(sysDir, n) + L"\\schtasks.exe")
-                : L"schtasks.exe";
-        }
-
-        std::wstring GetCmdExePath() noexcept
-        {
-            wchar_t sysDir[MAX_PATH]{};
-            UINT n = GetSystemDirectoryW(sysDir, MAX_PATH);
-            return (n > 0 && n < MAX_PATH)
-                ? (std::wstring(sysDir, n) + L"\\cmd.exe")
-                : L"cmd.exe";
-        }
-
-        bool RunSchtasksHidden(std::wstring const& args, DWORD* outExitCode = nullptr) noexcept
-        {
-            std::wstring const exe = GetSchtasksExePath();
-            std::wstring cmdLine = L"\"" + exe + L"\" " + args;
-
-            STARTUPINFOW si{};
-            si.cb = sizeof(si);
-            si.dwFlags = STARTF_USESHOWWINDOW;
-            si.wShowWindow = SW_HIDE;
-            PROCESS_INFORMATION pi{};
-            if (CreateProcessW(
-                    exe.c_str(),
-                    cmdLine.data(),
-                    nullptr,
-                    nullptr,
-                    FALSE,
-                    CREATE_NO_WINDOW,
-                    nullptr,
-                    nullptr,
-                    &si,
-                    &pi) == FALSE)
-            {
-                return false;
-            }
-            WaitForSingleObject(pi.hProcess, 8000);
-            DWORD exitCode = 1;
-            GetExitCodeProcess(pi.hProcess, &exitCode);
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-            if (outExitCode) *outExitCode = exitCode;
-            return exitCode == 0;
-        }
-
-        bool RunSchtasksElevated(std::wstring const& args, DWORD* outExitCode = nullptr) noexcept
-        {
-            std::wstring const exe = GetSchtasksExePath();
-            SHELLEXECUTEINFOW sei{};
-            sei.cbSize = sizeof(sei);
-            sei.fMask = SEE_MASK_NOCLOSEPROCESS;
-            sei.lpVerb = L"runas";
-            sei.lpFile = exe.c_str();
-            sei.lpParameters = args.c_str();
-            sei.nShow = SW_HIDE;
-            if (ShellExecuteExW(&sei) == FALSE)
-            {
-                return false;
-            }
-            DWORD exitCode = 1;
-            if (sei.hProcess != nullptr)
-            {
-                DWORD const waitRes = WaitForSingleObject(sei.hProcess, 30000);
-                if (waitRes == WAIT_OBJECT_0)
-                {
-                    GetExitCodeProcess(sei.hProcess, &exitCode);
-                }
-                CloseHandle(sei.hProcess);
-            }
-            if (outExitCode) *outExitCode = exitCode;
-            return exitCode == 0;
-        }
-
-        bool WriteUtf16LeFileWithBom(std::wstring const& path, std::wstring const& content) noexcept
-        {
-            HANDLE hFile = CreateFileW(
-                path.c_str(),
-                GENERIC_WRITE,
-                0,
-                nullptr,
-                CREATE_ALWAYS,
-                FILE_ATTRIBUTE_TEMPORARY,
-                nullptr);
-            if (hFile == INVALID_HANDLE_VALUE)
-            {
-                return false;
-            }
-            uint16_t const bom = 0xFEFFu;
-            DWORD written = 0;
-            BOOL ok = WriteFile(hFile, &bom, sizeof(bom), &written, nullptr);
-            if (ok != FALSE && written == sizeof(bom))
-            {
-                if (!content.empty())
-                {
-                    DWORD const bytes = static_cast<DWORD>(content.size() * sizeof(wchar_t));
-                    written = 0;
-                    ok = WriteFile(hFile, content.data(), bytes, &written, nullptr);
-                    ok = (ok != FALSE && written == bytes) ? TRUE : FALSE;
-                }
-            }
-            else
-            {
-                ok = FALSE;
-            }
-            CloseHandle(hFile);
-            return ok != FALSE;
         }
 
         void NoteSendInputResult(UINT sent, char const* kind) noexcept
@@ -636,19 +519,6 @@ namespace SoftKvm
             CloseHandle(proc);
             return elevatedFg && !IsCurrentProcessElevated();
         }
-        void PostGracefulTrayQuit() noexcept
-        {
-            HWND trayHwnd = FindWindowW(L"MiDisplayTrayWindow", nullptr);
-            DWORD trayTid = trayHwnd ? GetWindowThreadProcessId(trayHwnd, nullptr) : 0;
-            if (trayTid != 0)
-            {
-                PostThreadMessageW(trayTid, WM_QUIT, 0, 0);
-            }
-            else
-            {
-                PostQuitMessage(0);
-            }
-        }
     } // namespace
 
     bool IsCurrentProcessElevated() noexcept
@@ -667,220 +537,17 @@ namespace SoftKvm
 
     bool IsElevatedStartupTaskInstalled() noexcept
     {
-        std::wstring args = Util::Utf8ToWide(BuildQueryElevatedTaskArgsUtf8());
-        DWORD exitCode = 1;
-        return RunSchtasksHidden(args, &exitCode) && exitCode == 0;
+        return false;
     }
 
     bool RelaunchSelfElevatedIfTaskInstalled() noexcept
     {
-        if (IsCurrentProcessElevated())
-        {
-            return true;
-        }
-        if (!IsElevatedStartupTaskInstalled())
-        {
-            return false;
-        }
-
-        DWORD const pid = GetCurrentProcessId();
-        std::wstring const pidStr = std::to_wstring(pid);
-        std::wstring const schtasksExe = GetSchtasksExePath();
-        std::wstring const cmdExe = GetCmdExePath();
-        // 等待当前非提权进程退出释放 Local\MiDisplay.Tray.SingleInstance 互斥体（最多 ~15s），
-        // 再通过 lpVerb="open" 触发已注册的 "MiDisplayElevated" 提权计划任务拉起管理员实例，免去多余 UAC 弹窗。
-        std::wstring const waitAndRunParams =
-            L"/D /C \"for /L %i in (1,1,15) do @(tasklist /FI \"PID eq " + pidStr
-            + L"\" /NH 2>nul | find \" " + pidStr
-            + L" \" >nul && (ping -n 2 127.0.0.1 >nul) || (\"" + schtasksExe
-            + L"\" /Run /TN \"MiDisplayElevated\" & exit /B 0))\"";
-
-        SHELLEXECUTEINFOW sei{};
-        sei.cbSize = sizeof(sei);
-        sei.fMask = SEE_MASK_FLAG_NO_UI;
-        sei.lpVerb = L"open";
-        sei.lpFile = cmdExe.c_str();
-        sei.lpParameters = waitAndRunParams.c_str();
-        sei.nShow = SW_HIDE;
-        if (ShellExecuteExW(&sei) == FALSE)
-        {
-            return false;
-        }
-
-        MiDisplay::AppLogger::Shared().Info(
-            "[KVM] 已调度管理员计划任务接管实例，当前非提权进程准备优雅让位",
-            MiDisplay::LogCategory::Input);
-
-        PostGracefulTrayQuit();
-        return true;
+        return false;
     }
 
-    bool SetElevatedStartupTaskEnabled(bool enabled) noexcept
+    bool SetElevatedStartupTaskEnabled(bool) noexcept
     {
-        if (enabled)
-        {
-            wchar_t exePath[MAX_PATH]{};
-            DWORD len = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-            if (len == 0 || len >= MAX_PATH) return false;
-            std::string const exeUtf8 = Util::WideToUtf8(std::wstring(exePath, len));
-            auto xmlUtf8 = BuildElevatedTaskXmlUtf8(exeUtf8);
-            if (!xmlUtf8) return false;
-
-            wchar_t tempDir[MAX_PATH]{};
-            DWORD tempLen = GetTempPathW(MAX_PATH, tempDir);
-            if (tempLen == 0 || tempLen > MAX_PATH - 14) return false;
-            wchar_t tempXmlPath[MAX_PATH]{};
-            if (GetTempFileNameW(tempDir, L"MDT", 0, tempXmlPath) == 0)
-            {
-                return false;
-            }
-            std::wstring const xmlPath(tempXmlPath);
-
-            std::wstring const xmlWide = Util::Utf8ToWide(*xmlUtf8);
-            if (!WriteUtf16LeFileWithBom(xmlPath, xmlWide))
-            {
-                DeleteFileW(xmlPath.c_str());
-                return false;
-            }
-
-            auto argsUtf8 = BuildCreateElevatedTaskFromXmlArgsUtf8(Util::WideToUtf8(xmlPath));
-            if (!argsUtf8)
-            {
-                DeleteFileW(xmlPath.c_str());
-                return false;
-            }
-            std::wstring const argsW = Util::Utf8ToWide(*argsUtf8);
-            bool const alreadyElevated = IsCurrentProcessElevated();
-            if (alreadyElevated)
-            {
-                bool const ok = RunSchtasksHidden(argsW);
-                DeleteFileW(xmlPath.c_str());
-                if (ok)
-                {
-                    // 避免与 HKCU Run 项在登录时重复拉起两份实例
-                    Startup::SetEnabled(false);
-                }
-                return ok;
-            }
-
-            // 已注册提权计划任务时，直接走 lpVerb="open" 触发 schtasks /Run 拉起提权实例，免去多余 UAC 弹窗
-            if (IsElevatedStartupTaskInstalled())
-            {
-                DeleteFileW(xmlPath.c_str());
-                Startup::SetEnabled(false);
-                return RelaunchSelfElevatedIfTaskInstalled();
-            }
-
-            // 未提权态：合并为单次 UAC（同一提权 cmd.exe 先 /Create 再删除临时 XML，并等待本进程让位后 /Run），
-            // 既避免双次 UAC 弹窗，又确保标准用户不会因无提权 /Run HighestAvailable 任务遇到 ACCESS_DENIED。
-            if (xmlPath.find(L'%') == std::wstring::npos)
-            {
-                std::wstring const pidStr = std::to_wstring(GetCurrentProcessId());
-                std::wstring const schtasksExe = GetSchtasksExePath();
-                std::wstring const cmdExe = GetCmdExePath();
-                std::wstring const createAndWaitRunParams =
-                    L"/D /C \"\"" + schtasksExe + L"\" " + argsW
-                    + L" && (del /F /Q \"" + xmlPath + L"\" >nul 2>nul"
-                    + L" & for /L %i in (1,1,15) do @(tasklist /FI \"PID eq " + pidStr
-                    + L"\" /NH 2>nul | find \" " + pidStr
-                    + L" \" >nul && (ping -n 2 127.0.0.1 >nul) || (\"" + schtasksExe
-                    + L"\" /Run /TN \"MiDisplayElevated\" & exit /B 0)))\"";
-
-                SHELLEXECUTEINFOW sei{};
-                sei.cbSize = sizeof(sei);
-                sei.fMask = SEE_MASK_NOCLOSEPROCESS;
-                sei.lpVerb = L"runas";
-                sei.lpFile = cmdExe.c_str();
-                sei.lpParameters = createAndWaitRunParams.c_str();
-                sei.nShow = SW_HIDE;
-                if (ShellExecuteExW(&sei) == FALSE)
-                {
-                    DeleteFileW(xmlPath.c_str());
-                    return false;
-                }
-
-                bool createConfirmed = false;
-                bool alreadyExitedOk = false;
-                if (sei.hProcess != nullptr)
-                {
-                    uint64_t const pollStartMs = MonotonicNowMs();
-                    for (;;)
-                    {
-                        DWORD const waitRes = WaitForSingleObject(sei.hProcess, 50);
-                        if (waitRes == WAIT_OBJECT_0)
-                        {
-                            DWORD exitCode = 1;
-                            GetExitCodeProcess(sei.hProcess, &exitCode);
-                            alreadyExitedOk = (exitCode == 0);
-                            createConfirmed = alreadyExitedOk;
-                            break;
-                        }
-                        if (GetFileAttributesW(xmlPath.c_str()) == INVALID_FILE_ATTRIBUTES)
-                        {
-                            // && del 已执行，证明 schtasks /Create 已成功且提权助手已进入等待本进程让位循环
-                            createConfirmed = true;
-                            break;
-                        }
-                        uint64_t const elapsedMs = MonotonicNowMs() - pollStartMs;
-                        if (elapsedMs >= 3000 && IsElevatedStartupTaskInstalled())
-                        {
-                            createConfirmed = true;
-                            break;
-                        }
-                        if (elapsedMs >= 15000)
-                        {
-                            break;
-                        }
-                    }
-                    CloseHandle(sei.hProcess);
-                }
-
-                DeleteFileW(xmlPath.c_str());
-                if (!createConfirmed)
-                {
-                    return false;
-                }
-
-                Startup::SetEnabled(false);
-                if (!alreadyExitedOk)
-                {
-                    MiDisplay::AppLogger::Shared().Info(
-                        "[KVM] 已通过单次 UAC 注册并调度管理员计划任务接管实例，当前非提权进程准备优雅让位",
-                        MiDisplay::LogCategory::Input);
-                    PostGracefulTrayQuit();
-                }
-                return true;
-            }
-
-            // 路径含 % 字符的极少数环境兜底：保持两段式提权路径
-            bool const ok = RunSchtasksElevated(argsW);
-            DeleteFileW(xmlPath.c_str());
-            if (ok)
-            {
-                Startup::SetEnabled(false);
-                RelaunchSelfElevatedIfTaskInstalled();
-            }
-            return ok;
-        }
-        else
-        {
-            if (!IsElevatedStartupTaskInstalled())
-            {
-                return true;
-            }
-            std::wstring const args = Util::Utf8ToWide(BuildDeleteElevatedTaskArgsUtf8());
-            DWORD exitCode = 0;
-            if (IsCurrentProcessElevated())
-            {
-                RunSchtasksHidden(args, &exitCode);
-            }
-            else
-            {
-                RunSchtasksElevated(args, &exitCode);
-            }
-            // 若任务本来不存在也视作关闭成功
-            return !IsElevatedStartupTaskInstalled();
-        }
+        return false;
     }
 
     bool IsInputServiceInstalled()
@@ -906,6 +573,21 @@ namespace SoftKvm
     bool UninstallInputService(std::wstring* outError)
     {
         return MiDisplay::InputService::InputServiceClient::UninstallInputService(outError);
+    }
+
+    bool IsFirewallRulesAllowed()
+    {
+        return MiDisplay::InputService::InputServiceClient::IsFirewallRulesAllowed();
+    }
+
+    bool AllowFirewallRules(std::wstring* outError)
+    {
+        return MiDisplay::InputService::InputServiceClient::AllowFirewallRules(outError);
+    }
+
+    bool InstallInputServiceAndAllowFirewall(std::wstring* outError, bool* outCancelled)
+    {
+        return MiDisplay::InputService::InputServiceClient::InstallInputServiceAndAllowFirewall(outError, outCancelled);
     }
 
     void Engine::EmergencyUnlockCursorAtomic() noexcept
@@ -8044,6 +7726,13 @@ namespace SoftKvm
     InputServiceStatus QueryInputServiceStatus() { return {}; }
     bool InstallOrUpdateInputService(std::wstring*) { return false; }
     bool UninstallInputService(std::wstring*) { return false; }
+    bool IsFirewallRulesAllowed() { return false; }
+    bool AllowFirewallRules(std::wstring*) { return false; }
+    bool InstallInputServiceAndAllowFirewall(std::wstring*, bool* outCancelled)
+    {
+        if (outCancelled) *outCancelled = false;
+        return false;
+    }
     void Engine::EmergencyUnlockCursorAtomic() noexcept {}
 
     struct Engine::Impl

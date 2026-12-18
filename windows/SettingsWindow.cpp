@@ -676,6 +676,10 @@ void SettingsWindow::BuildUi()
     m_monitorsCanvasCardHost.HorizontalAlignment(HorizontalAlignment::Stretch);
     monitorsBodyStack.Children().Append(m_monitorsCanvasCardHost);
 
+    m_localSeamWarpCardHost = Grid();
+    m_localSeamWarpCardHost.HorizontalAlignment(HorizontalAlignment::Stretch);
+    monitorsBodyStack.Children().Append(m_localSeamWarpCardHost);
+
     Grid splitGrid;
     splitGrid.ColumnSpacing(16.0);
     ColumnDefinition mCol0; mCol0.Width(GridLength{ kSidebarWidthDip, GridUnitType::Pixel });
@@ -749,6 +753,7 @@ void SettingsWindow::BuildUi()
     m_window.Content(m_root);
     m_window.SetTitleBar(m_dragRegion);
 
+    RebuildLocalSeamWarpCard();
     RebuildSynergyPane();
     RebuildGeneralPane();
 }
@@ -1129,6 +1134,11 @@ void SettingsWindow::ApplySnapshot(TrayProtocol::Snapshot const& state)
         if (!m_canvasDragging && BuildArrangeCanvasSignature() != m_lastArrangeCanvasSig)
         {
             RebuildMonitorsArrangeCard();
+        }
+        if (m_localSeamWarpRecBadge)
+        {
+            m_localSeamWarpRecBadge.Visibility(
+                m_snapshot.localSeamWarpRecommended ? Visibility::Visible : Visibility::Collapsed);
         }
         if (m_diagFeedbackText && m_snapshot.diagnosticFeedback[0] != L'\0')
         {
@@ -1975,8 +1985,91 @@ void SettingsWindow::RebuildMonitorsArrangeCard()
 void SettingsWindow::RebuildMonitorsPane()
 {
     RebuildMonitorsArrangeCard();
+    RebuildLocalSeamWarpCard();
     RebuildSidebar();
     RebuildMonitorDetail();
+}
+
+void SettingsWindow::RebuildLocalSeamWarpCard()
+{
+    if (!m_localSeamWarpCardHost) return;
+    m_localSeamWarpCardHost.Children().Clear();
+
+    auto const& p = m_palette;
+
+    Grid row;
+    row.ColumnSpacing(12.0);
+    ColumnDefinition c0; c0.Width(GridLength{ 0.0, GridUnitType::Auto });
+    ColumnDefinition c1; c1.Width(GridLength{ 1.0, GridUnitType::Star });
+    ColumnDefinition c2; c2.Width(GridLength{ 0.0, GridUnitType::Auto });
+    row.ColumnDefinitions().Append(c0);
+    row.ColumnDefinitions().Append(c1);
+    row.ColumnDefinitions().Append(c2);
+
+    auto iconWell = LiquidGlass::CreateAirIconWell(L"\uE962", p, 30.0, 13.5, 9.0);
+    iconWell.VerticalAlignment(VerticalAlignment::Center);
+    Grid::SetColumn(iconWell, 0);
+    row.Children().Append(iconWell);
+
+    StackPanel textCol;
+    textCol.Spacing(2.0);
+    textCol.VerticalAlignment(VerticalAlignment::Center);
+
+    StackPanel titleRow;
+    titleRow.Orientation(Orientation::Horizontal);
+    titleRow.Spacing(8.0);
+    titleRow.VerticalAlignment(VerticalAlignment::Center);
+
+    TextBlock titleTb;
+    titleTb.Text(L"按物理尺寸跨屏");
+    titleTb.FontSize(13.5);
+    titleTb.FontWeight(FontWeights::SemiBold());
+    titleTb.Foreground(Ui::Brush(p.Ink));
+    titleTb.VerticalAlignment(VerticalAlignment::Center);
+    titleRow.Children().Append(titleTb);
+
+    m_localSeamWarpRecBadge = Border();
+    m_localSeamWarpRecBadge.CornerRadius(LiquidGlass::UniformRadius(10.0));
+    m_localSeamWarpRecBadge.Padding(Thickness{ 7.0, 2.0, 7.0, 2.0 });
+    m_localSeamWarpRecBadge.Background(Ui::Brush(p.JadeWash));
+    m_localSeamWarpRecBadge.VerticalAlignment(VerticalAlignment::Center);
+    m_localSeamWarpRecBadge.Visibility(
+        m_snapshot.localSeamWarpRecommended ? Visibility::Visible : Visibility::Collapsed);
+
+    TextBlock recText;
+    recText.Text(L"推荐开启 \u00B7 PPI 差 > 5%");
+    recText.FontSize(11.0);
+    recText.FontWeight(FontWeights::SemiBold());
+    recText.Foreground(Ui::Brush(p.Jade));
+    m_localSeamWarpRecBadge.Child(recText);
+    titleRow.Children().Append(m_localSeamWarpRecBadge);
+
+    textCol.Children().Append(titleRow);
+
+    TextBlock subTb;
+    subTb.Text(L"异构分辨率与尺寸拼接时按真实毫米对齐光标轨迹");
+    subTb.FontSize(11.5);
+    subTb.Foreground(Ui::Brush(p.Titanium));
+    subTb.MaxLines(1);
+    subTb.TextTrimming(TextTrimming::CharacterEllipsis);
+    textCol.Children().Append(subTb);
+
+    Grid::SetColumn(textCol, 1);
+    row.Children().Append(textCol);
+
+    m_localSeamWarpToggle = LiquidGlass::InkToggle(p, Config::LocalSeamWarpEnabled(), false);
+    m_localSeamWarpToggle.SetAccessibleName(L"按物理尺寸跨屏");
+    m_localSeamWarpToggle.OnToggled([this](bool on) {
+        Config::SetLocalSeamWarpEnabled(on);
+        if (OnCommand) OnCommand(TrayProtocol::Command::SetLocalSeamWarpEnabled, on ? 1 : 0);
+    });
+    auto toggleRoot = m_localSeamWarpToggle.Root();
+    toggleRoot.VerticalAlignment(VerticalAlignment::Center);
+    Grid::SetColumn(toggleRoot, 2);
+    row.Children().Append(toggleRoot);
+
+    m_localSeamWarpCardHost.Children().Append(
+        LiquidGlass::CreateAirCard(row, p, Ui::kCardRadius, 12.0));
 }
 
 void SettingsWindow::RebuildSidebar()
@@ -5333,22 +5426,6 @@ void SettingsWindow::RebuildGeneralPane()
         m_startupErrorText.Visibility(Visibility::Collapsed);
         card1.Children().Append(m_startupErrorText);
 
-        card1.Children().Append(CreateHairline(p, Thickness{ 44.0, 8.0, 0.0, 8.0 }));
-
-        // 按物理尺寸跨屏（局部接缝重映射，单行无冗余说明小字）
-        m_localSeamWarpToggle = LiquidGlass::InkToggle(p, Config::LocalSeamWarpEnabled(), false);
-        m_localSeamWarpToggle.SetAccessibleName(L"按物理尺寸跨屏");
-        m_localSeamWarpToggle.OnToggled([this](bool on) {
-            Config::SetLocalSeamWarpEnabled(on);
-            if (OnCommand) OnCommand(TrayProtocol::Command::SetLocalSeamWarpEnabled, on ? 1 : 0);
-        });
-
-        card1.Children().Append(makeSectionRow(
-            L"\uE962",
-            L"按物理尺寸跨屏",
-            L"",
-            m_localSeamWarpToggle.Root()));
-
         m_generalStack.Children().Append(LiquidGlass::CreateAirCard(card1, p));
     }
 
@@ -5642,7 +5719,10 @@ void SettingsWindow::SyncGeneralControlsFromConfig()
     m_hotkeyConfig = Config::LoadHotkeys();
     m_mediaTargetSegment.SetSelectedIndex(MediaTargetModeToSegmentIndex(m_hotkeyConfig.volumeTarget.mode), false);
 
-    m_localSeamWarpToggle.SetIsOn(Config::LocalSeamWarpEnabled(), false);
+    if (m_localSeamWarpToggle.Root())
+    {
+        m_localSeamWarpToggle.SetIsOn(Config::LocalSeamWarpEnabled(), false);
+    }
     auto routeMode = Config::GetAudioVolumeRoutingMode();
     m_audioRoutingSegment.SetSelectedIndex(
         routeMode == AudioVolumeRoutingMode::AlwaysControlCursorMonitor ? 1 : 0, false);
@@ -6662,7 +6742,9 @@ std::wstring SettingsWindow::BuildSynergySignature() const
     }
     sig += (m_manualIpExpanded ? L"MI1|" : L"MI0|");
     sig += (m_snapshot.peerIsWired ? L"W1|" : L"W0|");
-    sig += (m_firewallAllowBusy ? L"FW1:" : L"FW0:") + m_firewallAllowStatus + L"|";
+    sig += (m_snapshot.peerRttMs >= 20 ? L"RTTW1|" : L"RTTW0|");
+    sig += (m_snapshot.kvmFirewallAllowed ? L"FWA1:" : L"FWA0:");
+    sig += (m_snapshot.kvmFirewallBusy ? L"FWB1|" : L"FWB0|");
     sig += std::to_wstring(m_snapshot.peerDiscoveredCount) + L"|";
     for (int i = 0; i < std::clamp(m_snapshot.peerDiscoveredCount, 0, TrayProtocol::MaxPeerDiscoveredHosts); ++i)
     {
@@ -7279,131 +7361,144 @@ void SettingsWindow::RebuildSynergyPane()
     m_synergyStack.Children().Append(LiquidGlass::CreateAirCard(connCardBody, m_palette));
 
     // ------------------------------------------------------------------------
-    // 卡片 2：网络加速、Windows 防火墙一键放行与屏幕排列快捷入口
+    // 卡片 2：屏幕排列与防火墙协同端口（Apple 极简风）
     // ------------------------------------------------------------------------
     {
         StackPanel netCardBody;
         netCardBody.Spacing(10.0);
 
-        // 2.1 屏幕排列快捷入口（4A 画布已常驻在「显示器与排列」页签顶部）
+        // 2.1 屏幕排列与物理校准（单行快捷入口）
         Grid arrangeLinkRow;
-        arrangeLinkRow.ColumnSpacing(12.0);
-        ColumnDefinition al0; al0.Width(GridLength{ 1.0, GridUnitType::Star });
-        ColumnDefinition al1; al1.Width(GridLength{ 0.0, GridUnitType::Auto });
+        arrangeLinkRow.ColumnSpacing(10.0);
+        ColumnDefinition al0; al0.Width(GridLength{ 0.0, GridUnitType::Auto });
+        ColumnDefinition al1; al1.Width(GridLength{ 1.0, GridUnitType::Star });
+        ColumnDefinition al2; al2.Width(GridLength{ 0.0, GridUnitType::Auto });
         arrangeLinkRow.ColumnDefinitions().Append(al0);
         arrangeLinkRow.ColumnDefinitions().Append(al1);
+        arrangeLinkRow.ColumnDefinitions().Append(al2);
 
-        StackPanel arrangeLinkText;
-        arrangeLinkText.Spacing(2.0);
-        arrangeLinkText.VerticalAlignment(VerticalAlignment::Center);
+        auto arrangeIcon = LiquidGlass::CreateAirIconWell(L"\uE7F4", m_palette, 28.0, 13.0, 8.0);
+        arrangeIcon.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(arrangeIcon, 0);
+        arrangeLinkRow.Children().Append(arrangeIcon);
+
         TextBlock alTitle;
-        alTitle.Text(L"多屏物理毫米排列与实屏校准");
+        alTitle.Text(L"屏幕排列与物理校准");
         alTitle.FontSize(13.5);
-        alTitle.FontWeight(FontWeights::SemiBold());
+        alTitle.FontWeight(FontWeights::Medium());
         alTitle.Foreground(Ui::Brush(m_palette.Ink));
-        arrangeLinkText.Children().Append(alTitle);
-        TextBlock alSub;
-        alSub.Text(L"本机与对端显示器的统一毫米排列画布已置顶在「显示器与排列」页签");
-        alSub.FontSize(11.5);
-        alSub.Foreground(Ui::Brush(m_palette.Titanium));
-        arrangeLinkText.Children().Append(alSub);
-        Grid::SetColumn(arrangeLinkText, 0);
-        arrangeLinkRow.Children().Append(arrangeLinkText);
+        alTitle.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(alTitle, 1);
+        arrangeLinkRow.Children().Append(alTitle);
 
         auto goArrangeBtn = LiquidGlass::CreateInkCapsuleButton(
-            L"前往屏幕排列画布",
+            L"前往排列",
             m_palette,
             [this] { SwitchPane(Pane::Monitors); },
             false,
             28.0);
         goArrangeBtn.VerticalAlignment(VerticalAlignment::Center);
-        Grid::SetColumn(goArrangeBtn, 1);
+        Grid::SetColumn(goArrangeBtn, 2);
         arrangeLinkRow.Children().Append(goArrangeBtn);
         netCardBody.Children().Append(arrangeLinkRow);
 
-        netCardBody.Children().Append(CreateHairline(m_palette, Thickness{ 0.0, 2.0, 0.0, 2.0 }));
-
-        // 2.2 有线直连提速提示
+        // 2.2 链路诊断异常告警（仅在实际存在混合介质或无线高延迟异常时紧凑展示 1 行）
+        if (m_snapshot.peerControlConnected)
         {
-            bool wiredConnected = m_snapshot.peerControlConnected && m_snapshot.peerIsWired;
-            StackPanel wiredBox;
-            wiredBox.Spacing(3.0);
-            TextBlock wiredTitle;
-            wiredTitle.Text(wiredConnected
-                ? L"有线直连高速通道已启用"
-                : L"有线直连提速建议（网线 / USB-C 网卡）");
-            wiredTitle.FontSize(13.0);
-            wiredTitle.FontWeight(FontWeights::SemiBold());
-            wiredTitle.Foreground(Ui::Brush(wiredConnected ? m_palette.Jade : m_palette.Ink));
-            wiredBox.Children().Append(wiredTitle);
+            bool const mixedTransport =
+                (m_snapshot.peerLocalTransport == TrayProtocol::PeerTransportKind::Wired &&
+                 m_snapshot.peerRemoteTransport == TrayProtocol::PeerTransportKind::Wifi) ||
+                (m_snapshot.peerLocalTransport == TrayProtocol::PeerTransportKind::Wifi &&
+                 m_snapshot.peerRemoteTransport == TrayProtocol::PeerTransportKind::Wired);
+            bool const highLatency = (m_snapshot.peerRttMs >= 20);
+            if (mixedTransport || highLatency)
+            {
+                StackPanel warnRow;
+                warnRow.Orientation(Orientation::Horizontal);
+                warnRow.Spacing(8.0);
+                warnRow.VerticalAlignment(VerticalAlignment::Center);
 
-            TextBlock wiredDesc;
-            wiredDesc.Text(wiredConnected
-                ? L"当前正通过有线链路直连对端主机，跨屏键鼠延迟与大文件拖拽吞吐已达最佳状态。"
-                : L"使用网线或 USB-C 网卡直连两台电脑可自动启用链路本地（Link-Local）高速通道，大幅降低键鼠延迟并提速大文件传输。");
-            wiredDesc.FontSize(11.5);
-            wiredDesc.Foreground(Ui::Brush(m_palette.Titanium));
-            wiredDesc.TextWrapping(TextWrapping::Wrap);
-            wiredBox.Children().Append(wiredDesc);
+                FontIcon warnIcon;
+                warnIcon.FontFamily(LiquidGlass::IconFontFamily());
+                warnIcon.Glyph(L"\uE7BA");
+                warnIcon.FontSize(12.5);
+                warnIcon.Foreground(Ui::Brush(m_palette.Ember));
+                warnIcon.VerticalAlignment(VerticalAlignment::Center);
+                warnRow.Children().Append(warnIcon);
 
-            netCardBody.Children().Append(LiquidGlass::CreateAirInnerTile(
-                wiredBox, m_palette, Ui::kInnerTileRadius, 10.0, false, false));
+                std::wstring warnMsg = highLatency
+                    ? (L"当前链路延迟较高（" + std::to_wstring(m_snapshot.peerRttMs) + L" ms），建议双端有线直连")
+                    : L"当前为有线/无线混合链路，双端有线直连可降低延迟";
+                TextBlock warnTxt;
+                warnTxt.Text(hstring(warnMsg));
+                warnTxt.FontSize(12.0);
+                warnTxt.FontWeight(FontWeights::Medium());
+                warnTxt.Foreground(Ui::Brush(m_palette.Ink));
+                warnTxt.MaxLines(1);
+                warnTxt.TextTrimming(TextTrimming::CharacterEllipsis);
+                warnTxt.VerticalAlignment(VerticalAlignment::Center);
+                warnRow.Children().Append(warnTxt);
+
+                netCardBody.Children().Append(LiquidGlass::CreateAirInnerTile(
+                    warnRow, m_palette, Ui::kInnerTileRadius, 8.0, false, false));
+            }
         }
 
         netCardBody.Children().Append(CreateHairline(m_palette, Thickness{ 0.0, 2.0, 0.0, 2.0 }));
 
-        // 2.3 Windows 防火墙 netsh 一键放行（单次 UAC 异步后台提权，零卡顿）
+        // 2.3 防火墙协同端口（单行状态胶囊 / 一键放行）
         Grid fwRow;
-        fwRow.ColumnSpacing(12.0);
-        ColumnDefinition fc0; fc0.Width(GridLength{ 1.0, GridUnitType::Star });
-        ColumnDefinition fc1; fc1.Width(GridLength{ 0.0, GridUnitType::Auto });
+        fwRow.ColumnSpacing(10.0);
+        ColumnDefinition fc0; fc0.Width(GridLength{ 0.0, GridUnitType::Auto });
+        ColumnDefinition fc1; fc1.Width(GridLength{ 1.0, GridUnitType::Star });
+        ColumnDefinition fc2; fc2.Width(GridLength{ 0.0, GridUnitType::Auto });
         fwRow.ColumnDefinitions().Append(fc0);
         fwRow.ColumnDefinitions().Append(fc1);
+        fwRow.ColumnDefinitions().Append(fc2);
 
-        StackPanel fwText;
-        fwText.Spacing(2.0);
-        fwText.VerticalAlignment(VerticalAlignment::Center);
+        auto fwIcon = LiquidGlass::CreateAirIconWell(L"\uE83D", m_palette, 28.0, 13.0, 8.0);
+        fwIcon.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(fwIcon, 0);
+        fwRow.Children().Append(fwIcon);
+
         TextBlock fwTitle;
-        fwTitle.Text(L"Windows 防火墙协同端口放行");
+        fwTitle.Text(L"防火墙协同端口");
         fwTitle.FontSize(13.5);
         fwTitle.FontWeight(FontWeights::Medium());
         fwTitle.Foreground(Ui::Brush(m_palette.Ink));
-        fwText.Children().Append(fwTitle);
+        fwTitle.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(fwTitle, 1);
+        fwRow.Children().Append(fwTitle);
 
-        TextBlock fwSub;
-        fwSub.Text(L"无法发现附近设备或连接超时时，单次 UAC 放行 UDP 49527 与 TCP 49528–49529 入站规则");
-        fwSub.FontSize(11.5);
-        fwSub.Foreground(Ui::Brush(m_palette.Titanium));
-        fwSub.TextWrapping(TextWrapping::Wrap);
-        fwText.Children().Append(fwSub);
-        Grid::SetColumn(fwText, 0);
-        fwRow.Children().Append(fwText);
-
-        auto fwBtn = LiquidGlass::CreateInkCapsuleButton(
-            m_firewallAllowBusy ? L"放行中…" : L"一键放行防火墙",
-            m_palette,
-            m_firewallAllowBusy ? std::function<void()>{} : std::function<void()>{ [this] { RunFirewallAllowAsync(); } },
-            false,
-            30.0);
-        if (m_firewallAllowBusy)
+        if (m_snapshot.kvmFirewallBusy)
         {
-            fwBtn.Opacity(0.55);
-            fwBtn.IsHitTestVisible(false);
+            auto busyPill = LiquidGlass::CreateStatusPill(L"处理中…", false, m_palette, false);
+            busyPill.VerticalAlignment(VerticalAlignment::Center);
+            Grid::SetColumn(busyPill, 2);
+            fwRow.Children().Append(busyPill);
         }
-        fwBtn.VerticalAlignment(VerticalAlignment::Center);
-        Grid::SetColumn(fwBtn, 1);
-        fwRow.Children().Append(fwBtn);
+        else if (m_snapshot.kvmFirewallAllowed)
+        {
+            auto okPill = LiquidGlass::CreateStatusPill(L"已放行", true, m_palette, false);
+            okPill.VerticalAlignment(VerticalAlignment::Center);
+            Grid::SetColumn(okPill, 2);
+            fwRow.Children().Append(okPill);
+        }
+        else
+        {
+            auto fwBtn = LiquidGlass::CreateInkCapsuleButton(
+                L"一键放行",
+                m_palette,
+                [this] {
+                    if (OnCommand) OnCommand(TrayProtocol::Command::AllowFirewallRules, 0);
+                },
+                false,
+                28.0);
+            fwBtn.VerticalAlignment(VerticalAlignment::Center);
+            Grid::SetColumn(fwBtn, 2);
+            fwRow.Children().Append(fwBtn);
+        }
         netCardBody.Children().Append(fwRow);
-
-        if (!m_firewallAllowStatus.empty())
-        {
-            TextBlock fwStatusTxt;
-            fwStatusTxt.Text(hstring(m_firewallAllowStatus));
-            fwStatusTxt.FontSize(11.5);
-            fwStatusTxt.Foreground(Ui::Brush(m_firewallAllowIsError ? m_palette.Ember : m_palette.Jade));
-            fwStatusTxt.TextWrapping(TextWrapping::Wrap);
-            netCardBody.Children().Append(fwStatusTxt);
-        }
 
         m_synergyStack.Children().Append(LiquidGlass::CreateAirCard(netCardBody, m_palette));
     }
@@ -7414,15 +7509,6 @@ void SettingsWindow::RebuildSynergyPane()
     auto kvmCfg = Config::LoadSoftKvmConfig();
     StackPanel ctrlCardBody;
     ctrlCardBody.Spacing(12.0);
-
-    {
-        TextBlock ctrlHeader;
-        ctrlHeader.Text(L"键鼠共用 · 剪贴板共用 · 文件拖拽");
-        ctrlHeader.FontSize(14.0);
-        ctrlHeader.FontWeight(FontWeights::SemiBold());
-        ctrlHeader.Foreground(Ui::Brush(m_palette.Ink));
-        ctrlCardBody.Children().Append(ctrlHeader);
-    }
 
     auto makeSimpleToggleRow = [&](std::wstring const& title,
                                    LiquidGlass::InkToggle& toggleSlot,
@@ -7569,7 +7655,7 @@ void SettingsWindow::RebuildSynergyPane()
         titleCol.Children().Append(trigTitle);
 
         TextBlock trigSub;
-        trigSub.Text(L"按一下开启或关闭跨屏，光标移至共享边缘即可穿梭");
+        trigSub.Text(L"按一次切换跨屏通道开关");
         trigSub.FontSize(11.5);
         trigSub.Foreground(Ui::Brush(m_palette.Titanium));
         titleCol.Children().Append(trigSub);
@@ -7703,27 +7789,34 @@ void SettingsWindow::RebuildSynergyPane()
 
     ctrlCardBody.Children().Append(CreateHairline(m_palette, Thickness{ 0.0, 2.0, 0.0, 2.0 }));
 
-    // 系统输入服务（设备管理器 / PIN / UAC）
+    // 系统输入服务（单行 Apple 极简风）
     {
         StackPanel svcBlock;
         svcBlock.Spacing(4.0);
 
         Grid svcRow;
-        svcRow.ColumnSpacing(8.0);
-        ColumnDefinition sc0; sc0.Width(GridLength{ 1.0, GridUnitType::Star });
-        ColumnDefinition sc1; sc1.Width(GridLength{ 0.0, GridUnitType::Auto });
+        svcRow.ColumnSpacing(10.0);
+        ColumnDefinition sc0; sc0.Width(GridLength{ 0.0, GridUnitType::Auto });
+        ColumnDefinition sc1; sc1.Width(GridLength{ 1.0, GridUnitType::Star });
         ColumnDefinition sc2; sc2.Width(GridLength{ 0.0, GridUnitType::Auto });
+        ColumnDefinition sc3; sc3.Width(GridLength{ 0.0, GridUnitType::Auto });
         svcRow.ColumnDefinitions().Append(sc0);
         svcRow.ColumnDefinitions().Append(sc1);
         svcRow.ColumnDefinitions().Append(sc2);
+        svcRow.ColumnDefinitions().Append(sc3);
+
+        auto svcIcon = LiquidGlass::CreateAirIconWell(L"\uE72E", m_palette, 28.0, 13.0, 8.0);
+        svcIcon.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(svcIcon, 0);
+        svcRow.Children().Append(svcIcon);
 
         TextBlock svcTitle;
-        svcTitle.Text(L"系统输入服务（设备管理器 / PIN / UAC）");
+        svcTitle.Text(L"系统输入服务");
         svcTitle.FontSize(13.5);
         svcTitle.FontWeight(FontWeights::Medium());
         svcTitle.Foreground(Ui::Brush(m_palette.Ink));
         svcTitle.VerticalAlignment(VerticalAlignment::Center);
-        Grid::SetColumn(svcTitle, 0);
+        Grid::SetColumn(svcTitle, 1);
         svcRow.Children().Append(svcTitle);
 
         StackPanel svcStatusGroup;
@@ -7762,13 +7855,13 @@ void SettingsWindow::RebuildSynergyPane()
             else
             {
                 svcStatusGroup.Children().Append(
-                    LiquidGlass::CreateStatusPill(L"运行中 · SYSTEM", true, m_palette, false));
+                    LiquidGlass::CreateStatusPill(L"运行中", true, m_palette, false));
             }
         }
         else if (svcInstalled)
         {
             svcStatusGroup.Children().Append(
-                LiquidGlass::CreateStatusPill(L"已安装 · 待连接", false, m_palette, false));
+                LiquidGlass::CreateStatusPill(needsUpdate ? L"需更新" : L"已安装", false, m_palette, svcUpdateState == 3u));
             if (needsUpdate)
             {
                 auto updateBtn = LiquidGlass::CreateInkCapsuleButton(
@@ -7788,34 +7881,29 @@ void SettingsWindow::RebuildSynergyPane()
                 LiquidGlass::CreateStatusPill(L"未启用", false, m_palette, false));
         }
 
-        Grid::SetColumn(svcStatusGroup, 1);
+        Grid::SetColumn(svcStatusGroup, 2);
         svcRow.Children().Append(svcStatusGroup);
 
         m_kvmInputServiceToggle = LiquidGlass::InkToggle(m_palette, svcInstalled, false);
-        m_kvmInputServiceToggle.SetAccessibleName(L"系统输入服务（设备管理器 / PIN / UAC）");
+        m_kvmInputServiceToggle.SetAccessibleName(L"系统输入服务");
         m_kvmInputServiceToggle.SetEnabled(!svcBusy);
         m_kvmInputServiceToggle.OnToggled([this](bool on) {
             if (m_snapshot.kvmInputServiceBusy) return;
             if (OnCommand) OnCommand(TrayProtocol::Command::SetInputServiceEnabled, on ? 1 : 0);
         });
-        Grid::SetColumn(m_kvmInputServiceToggle.Root(), 2);
+        Grid::SetColumn(m_kvmInputServiceToggle.Root(), 3);
         svcRow.Children().Append(m_kvmInputServiceToggle.Root());
         svcBlock.Children().Append(svcRow);
-
-        TextBlock svcDesc;
-        svcDesc.Text(L"支持高权窗口、Windows Hello PIN、UAC 与锁屏跨屏控制，主程序保持普通权限；开启或关闭即时生效，无需重启。");
-        svcDesc.FontSize(11.5);
-        svcDesc.Foreground(Ui::Brush(m_palette.Titanium));
-        svcDesc.TextWrapping(TextWrapping::Wrap);
-        svcBlock.Children().Append(svcDesc);
 
         if (!svcInstalled && m_snapshot.kvmUipiBlockedHint)
         {
             TextBlock uipiHint;
-            uipiHint.Text(L"检测到高权窗口拦截，可开启此服务以恢复跨屏控制。");
+            uipiHint.Text(L"检测到高权窗口拦截，开启即可跨屏控制");
             uipiHint.FontSize(11.5);
             uipiHint.Foreground(Ui::Brush(m_palette.AmberText));
-            uipiHint.TextWrapping(TextWrapping::Wrap);
+            uipiHint.MaxLines(1);
+            uipiHint.TextTrimming(TextTrimming::CharacterEllipsis);
+            uipiHint.Margin(Thickness{ 38.0, 0.0, 0.0, 0.0 });
             svcBlock.Children().Append(uipiHint);
         }
 
@@ -7889,83 +7977,6 @@ void SettingsWindow::RebuildSynergyPane()
     }
 
     m_synergyStack.Children().Append(LiquidGlass::CreateAirCard(ctrlCardBody, m_palette));
-}
-
-void SettingsWindow::RunFirewallAllowAsync()
-{
-    if (m_firewallAllowBusy) return;
-    m_firewallAllowBusy = true;
-    m_firewallAllowIsError = false;
-    m_firewallAllowStatus = L"正在请求管理员权限并写入防火墙入站规则…";
-    m_lastSynergySig.clear();
-    RebuildSynergyPane();
-
-    auto alive = m_alive;
-    auto dispatcher = m_dispatcher;
-    std::thread([this, alive, dispatcher] {
-        bool ok = false;
-        std::wstring msg;
-
-        SHELLEXECUTEINFOW sei{};
-        sei.cbSize = sizeof(sei);
-        sei.fMask = SEE_MASK_NOCLOSEPROCESS;
-        sei.lpVerb = L"runas";
-        sei.lpFile = L"cmd.exe";
-        sei.lpParameters =
-            L"/D /C netsh advfirewall firewall delete rule name=\"MiDisplay Synergy UDP 49527\" >nul 2>&1"
-            L" & netsh advfirewall firewall delete rule name=\"MiDisplay Synergy TCP 49528-49529\" >nul 2>&1"
-            L" & netsh advfirewall firewall add rule name=\"MiDisplay Synergy UDP 49527\" dir=in action=allow protocol=UDP localport=49527 profile=private,domain,public"
-            L" & netsh advfirewall firewall add rule name=\"MiDisplay Synergy TCP 49528-49529\" dir=in action=allow protocol=TCP localport=49528-49529 profile=private,domain,public";
-        sei.nShow = SW_HIDE;
-
-        if (!ShellExecuteExW(&sei))
-        {
-            DWORD err = GetLastError();
-            msg = (err == ERROR_CANCELLED)
-                ? L"已取消 UAC 授权，未修改 Windows 防火墙规则。"
-                : (L"无法启动管理员权限命令行（错误码 " + std::to_wstring(err) + L"）。");
-        }
-        else if (sei.hProcess)
-        {
-            DWORD waitRes = WaitForSingleObject(sei.hProcess, 15000);
-            DWORD exitCode = 1;
-            if (waitRes == WAIT_OBJECT_0 && GetExitCodeProcess(sei.hProcess, &exitCode) && exitCode == 0)
-            {
-                ok = true;
-                msg = L"✓ 已放行 MiDisplay 协同端口（UDP 49527 / TCP 49528–49529），正在重新扫描附近设备…";
-            }
-            else if (waitRes == WAIT_TIMEOUT)
-            {
-                msg = L"防火墙规则写入超时，请稍后重试。";
-            }
-            else
-            {
-                msg = L"netsh 返回失败（退出码 " + std::to_wstring(exitCode) + L"），请确认 Windows Defender 防火墙服务运行正常。";
-            }
-            CloseHandle(sei.hProcess);
-        }
-        else
-        {
-            ok = true;
-            msg = L"✓ 已提交防火墙放行请求。";
-        }
-
-        if (dispatcher)
-        {
-            dispatcher.TryEnqueue([this, alive, ok, msg = std::move(msg)] {
-                if (!alive->load()) return;
-                m_firewallAllowBusy = false;
-                m_firewallAllowIsError = !ok;
-                m_firewallAllowStatus = msg;
-                m_lastSynergySig.clear();
-                RebuildSynergyPane();
-                if (ok && OnCommand)
-                {
-                    OnCommand(TrayProtocol::Command::PeerScanNow, 0);
-                }
-            });
-        }
-    }).detach();
 }
 
 void SettingsWindow::RenderUnifiedCanvas()

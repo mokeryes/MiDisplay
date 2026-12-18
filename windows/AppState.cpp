@@ -1381,6 +1381,8 @@ TrayProtocol::Snapshot AppState::Snapshot() const
     snap.kvmInputServiceUpdateState = m_inputServiceStatus.updateState;
     snap.kvmInputServiceBusy = m_inputServiceBusy;
     snap.kvmUipiBlockedHint = m_inputServiceStatus.uipiBlockedHint;
+    snap.kvmFirewallAllowed = m_firewallAllowed;
+    snap.kvmFirewallBusy = m_firewallBusy;
 
     // —— 填充实屏校准会话 POD 快照 ——
     snap.screenCalibrationActive = m_calibrationActive;
@@ -8531,13 +8533,19 @@ void AppState::StartSoftKvm()
             std::thread([weakSelf, dispatch] {
                 bool const installed = SoftKvm::IsElevatedStartupTaskInstalled();
                 SoftKvm::InputServiceStatus const svcStatus = SoftKvm::QueryInputServiceStatus();
-                dispatch([weakSelf, installed, svcStatus] {
+                bool const fwAllowed = SoftKvm::IsFirewallRulesAllowed();
+                dispatch([weakSelf, installed, svcStatus, fwAllowed] {
                     if (auto self = weakSelf.lock())
                     {
                         bool changed = false;
                         if (self->m_elevatedTaskInstalled != installed)
                         {
                             self->m_elevatedTaskInstalled = installed;
+                            changed = true;
+                        }
+                        if (self->m_firewallAllowed != fwAllowed)
+                        {
+                            self->m_firewallAllowed = fwAllowed;
                             changed = true;
                         }
                         if (!self->m_inputServiceStatus.connected)
@@ -8799,6 +8807,7 @@ void AppState::StartSoftKvm()
     m_softKvm->Start(m_softKvmConfig, m_peerConfig.localHostId, std::move(cbs));
     SyncSoftKvmContext();
     Notify();
+    MaybePromptFirstRunSystemAuth();
 }
 
 void AppState::SyncSoftKvmContext()
@@ -9221,9 +9230,10 @@ void AppState::SetInputServiceEnabled(bool enabled)
                     MiDisplay::LogCategory::Input);
             }
             SoftKvm::InputServiceStatus const queried = SoftKvm::QueryInputServiceStatus();
+            bool const fwAllowed = SoftKvm::IsFirewallRulesAllowed();
             if (dispatch)
             {
-                dispatch([weakSelf, queried] {
+                dispatch([weakSelf, queried, fwAllowed] {
                     if (auto self = weakSelf.lock())
                     {
                         if (self->m_softKvm)
@@ -9236,6 +9246,7 @@ void AppState::SetInputServiceEnabled(bool enabled)
                         {
                             self->m_inputServiceStatus = queried;
                         }
+                        self->m_firewallAllowed = fwAllowed;
                         self->m_inputServiceBusy = false;
                         self->Notify();
                     }
@@ -9273,9 +9284,10 @@ void AppState::UpdateInputService()
                     MiDisplay::LogCategory::Input);
             }
             SoftKvm::InputServiceStatus const queried = SoftKvm::QueryInputServiceStatus();
+            bool const fwAllowed = SoftKvm::IsFirewallRulesAllowed();
             if (dispatch)
             {
-                dispatch([weakSelf, queried] {
+                dispatch([weakSelf, queried, fwAllowed] {
                     if (auto self = weakSelf.lock())
                     {
                         if (self->m_softKvm)
@@ -9288,6 +9300,7 @@ void AppState::UpdateInputService()
                         {
                             self->m_inputServiceStatus = queried;
                         }
+                        self->m_firewallAllowed = fwAllowed;
                         self->m_inputServiceBusy = false;
                         self->Notify();
                     }
@@ -9298,6 +9311,160 @@ void AppState::UpdateInputService()
     catch (...)
     {
         m_inputServiceBusy = false;
+        Notify();
+    }
+}
+
+void AppState::AllowFirewallRules()
+{
+    if (m_firewallBusy)
+    {
+        return;
+    }
+    m_firewallBusy = true;
+    Notify();
+
+    auto weakSelf = weak_from_this();
+    auto dispatch = m_dispatch;
+    try
+    {
+        std::thread([weakSelf, dispatch] {
+            std::wstring err;
+            bool const ok = SoftKvm::AllowFirewallRules(&err);
+            if (!ok && !err.empty())
+            {
+                MiDisplay::AppLogger::Shared().Warn(
+                    "放行防火墙协同端口失败: " + Util::WideToUtf8(err),
+                    MiDisplay::LogCategory::Input);
+            }
+            bool const fwAllowed = SoftKvm::IsFirewallRulesAllowed();
+            if (dispatch)
+            {
+                dispatch([weakSelf, fwAllowed, ok] {
+                    if (auto self = weakSelf.lock())
+                    {
+                        self->m_firewallAllowed = fwAllowed;
+                        self->m_firewallBusy = false;
+                        self->Notify();
+                        if (ok && fwAllowed)
+                        {
+                            self->ScanPeersNow();
+                        }
+                    }
+                });
+            }
+        }).detach();
+    }
+    catch (...)
+    {
+        m_firewallBusy = false;
+        Notify();
+    }
+}
+
+void AppState::MaybePromptFirstRunSystemAuth()
+{
+    auto isTruthyEnvVar = [](wchar_t const* name) -> bool {
+        wchar_t buf[64]{};
+        DWORD len = ::GetEnvironmentVariableW(name, buf, static_cast<DWORD>(std::size(buf)));
+        if (len == 0)
+        {
+            return false;
+        }
+        if (len >= std::size(buf))
+        {
+            return true;
+        }
+        std::wstring val(buf, len);
+        while (!val.empty() && (val.front() == L' ' || val.front() == L'\t')) val.erase(val.begin());
+        while (!val.empty() && (val.back() == L' ' || val.back() == L'\t')) val.pop_back();
+        if (val.empty() || val == L"0")
+        {
+            return false;
+        }
+        std::wstring lower = val;
+        for (auto& ch : lower)
+        {
+            if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+        }
+        return lower != L"false";
+    };
+
+    // CI / 自动化冒烟测试守卫：任意环境变量命中即跳过 UAC 弹窗
+    if (isTruthyEnvVar(L"MIDISPLAY_SKIP_FIRST_RUN_UAC") ||
+        isTruthyEnvVar(L"GITHUB_ACTIONS") ||
+        isTruthyEnvVar(L"CI"))
+    {
+        return;
+    }
+
+    if (Config::FirstRunSystemAuthPrompted())
+    {
+        return;
+    }
+
+    // 立刻先落盘，防止用户拒绝 UAC 后下次启动死循环弹窗
+    Config::SetFirstRunSystemAuthPrompted(true);
+
+    if ((m_inputServiceStatus.installed && m_inputServiceStatus.running) && m_firewallAllowed)
+    {
+        return;
+    }
+
+    m_inputServiceBusy = true;
+    m_firewallBusy = true;
+    Notify();
+
+    auto weakSelf = weak_from_this();
+    auto dispatch = m_dispatch;
+    try
+    {
+        std::thread([weakSelf, dispatch] {
+            SoftKvm::InputServiceStatus const preSvc = SoftKvm::QueryInputServiceStatus();
+            bool const preFw = SoftKvm::IsFirewallRulesAllowed();
+            bool ok = true;
+            bool cancelled = false;
+            std::wstring err;
+            if (!(preSvc.installed && preSvc.running) || !preFw)
+            {
+                ok = SoftKvm::InstallInputServiceAndAllowFirewall(&err, &cancelled);
+                if (!ok && !cancelled && !err.empty())
+                {
+                    MiDisplay::AppLogger::Shared().Warn(
+                        "首次启动合并系统授权失败: " + Util::WideToUtf8(err),
+                        MiDisplay::LogCategory::Input);
+                }
+            }
+            SoftKvm::InputServiceStatus const queried = SoftKvm::QueryInputServiceStatus();
+            bool const fwAllowed = SoftKvm::IsFirewallRulesAllowed();
+            if (dispatch)
+            {
+                dispatch([weakSelf, ok, cancelled, queried, fwAllowed] {
+                    if (auto self = weakSelf.lock())
+                    {
+                        if (!cancelled && ok && self->m_softKvm)
+                        {
+                            self->m_softKvm->RefreshInputServiceConnection();
+                            auto engineStatus = self->m_softKvm->GetInputServiceStatus();
+                            self->m_inputServiceStatus = engineStatus.connected ? engineStatus : queried;
+                        }
+                        else
+                        {
+                            self->m_inputServiceStatus = queried;
+                        }
+                        self->m_firewallAllowed = fwAllowed;
+                        self->m_inputServiceBusy = false;
+                        self->m_firewallBusy = false;
+                        self->Notify();
+                    }
+                });
+            }
+        }).detach();
+    }
+    catch (...)
+    {
+        m_inputServiceBusy = false;
+        m_firewallBusy = false;
         Notify();
     }
 }

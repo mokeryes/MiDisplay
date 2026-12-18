@@ -632,6 +632,7 @@ namespace
             case Command::ReclaimKvmCursor: state->ReclaimKvmCursor(); break;
             case Command::SetInputServiceEnabled: state->SetInputServiceEnabled(value != 0); break;
             case Command::UpdateInputService: state->UpdateInputService(); break;
+            case Command::AllowFirewallRules: state->AllowFirewallRules(); break;
             case Command::Exit: PostQuitMessage(0); break;
             }
             return 1;

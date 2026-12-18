@@ -4,7 +4,7 @@
 // - 专用低延迟输入/钩子线程（WH_KEYBOARD_LL + WH_MOUSE_LL + CursorPortalOverlay 窄带辉光/Liquid Glass 胶囊 + 动态回报率合并 + 100ms 保活 + 1500ms 看门狗）
 // - 自注入回环免疫：所有 SendInput 严格标记 dwExtraInfo = 0x4D494453 ("MIDS")，低级钩子无条件忽略
 // - ClipCursor 锚定锁与退出/崩溃/锁屏/休眠零残余解锁保障（EmergencyUnlockCursorAtomic）
-// - 管理员窗口操控增强（TokenElevation 查询 + schtasks.exe "MiDisplayElevated" ONLOGON /RL HIGHEST 免 UAC 计划任务）
+// - 管理员窗口操控增强（TokenElevation 查询 + 系统输入服务 MiDisplayInputService 与原生 COM 防火墙规则查询/放行）
 
 #include "ClipboardSyncProtocol.h"
 #include "CursorPortalOverlay.h"
@@ -26,14 +26,9 @@ namespace SoftKvm
     // 查询当前进程是否以管理员权限（TokenElevation）运行
     bool IsCurrentProcessElevated() noexcept;
 
-    // 查询 "MiDisplayElevated" 计划任务是否已安装（CREATE_NO_WINDOW 执行 schtasks.exe /Query）
+    // 历史提权计划任务兼容无操作桩（已由 MiDisplayInputService 系统输入服务取代，统一返回 false）
     bool IsElevatedStartupTaskInstalled() noexcept;
-
-    // 开启/关闭 "MiDisplayElevated" (ONLOGON /RL HIGHEST 电池友好 XML) 计划任务；
-    // 未提权时自动经 ShellExecuteExW("runas") 弹 UAC 注册，并与 HKCU Run 自启协调避免重复拉起。
     bool SetElevatedStartupTaskEnabled(bool enabled) noexcept;
-
-    // 若 "MiDisplayElevated" 计划任务已安装且当前进程尚未提权，异步调度提权实例在当前进程优雅让位后接管运行。
     bool RelaunchSelfElevatedIfTaskInstalled() noexcept;
 
     struct InputServiceStatus
@@ -53,6 +48,9 @@ namespace SoftKvm
     InputServiceStatus QueryInputServiceStatus();
     bool InstallOrUpdateInputService(std::wstring* outError = nullptr);
     bool UninstallInputService(std::wstring* outError = nullptr);
+    bool IsFirewallRulesAllowed();
+    bool AllowFirewallRules(std::wstring* outError = nullptr);
+    bool InstallInputServiceAndAllowFirewall(std::wstring* outError = nullptr, bool* outCancelled = nullptr);
 
     struct EngineCallbacks
     {
