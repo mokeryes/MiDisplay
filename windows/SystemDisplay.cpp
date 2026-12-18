@@ -1,4 +1,5 @@
 #include "SystemDisplay.h"
+#include "AlphaDimmingOverlay.h"
 
 #ifdef _WIN32
 
@@ -1466,6 +1467,8 @@ namespace SystemDisplay
         struct SavedGammaState
         {
             GammaRampData original{};
+            GammaRampData workingBaseline{};
+            GammaBaselineAnalysis baselineAnalysis{};
             bool blanked{ false };
             int brightnessPercent{ 100 };
         };
@@ -1484,6 +1487,7 @@ namespace SystemDisplay
 
         std::mutex g_gammaMutex;
         std::unordered_map<std::wstring, SavedGammaState> g_savedRamps;
+        std::unordered_set<std::wstring> g_gammaFailedDevices;
 
         // 调用方须持有 g_gammaMutex
         void SyncEmergencyGammaSlotsUnlocked() noexcept
@@ -1662,6 +1666,11 @@ namespace SystemDisplay
         return DisplayAtPoint(pt.x, pt.y);
     }
 
+    bool IsDisplayAdvancedColorEnabled(std::wstring const& gdiDeviceName) noexcept
+    {
+        return AlphaDimmingOverlay::QueryDisplayAdvancedColorEnabled(gdiDeviceName);
+    }
+
     GammaBlanker& GammaBlanker::Instance() noexcept
     {
         static GammaBlanker instance;
@@ -1703,9 +1712,21 @@ namespace SystemDisplay
     {
         if (gdiDeviceName.empty()) return false;
 
+        // Tier 3 守卫：仅在 SDR 下允许启用 Gamma LUT；HDR 开启时立即返回 false 交由高层降级至 Tier 4 Alpha 遮罩
+        if (IsDisplayAdvancedColorEnabled(gdiDeviceName))
+        {
+            std::lock_guard<std::mutex> lock(g_gammaMutex);
+            g_gammaFailedDevices.insert(gdiDeviceName);
+            return false;
+        }
+
         std::lock_guard<std::mutex> lock(g_gammaMutex);
         HDC dc = ::CreateDCW(L"DISPLAY", gdiDeviceName.c_str(), nullptr, nullptr);
-        if (!dc) return false;
+        if (!dc)
+        {
+            g_gammaFailedDevices.insert(gdiDeviceName);
+            return false;
+        }
 
         auto it = g_savedRamps.find(gdiDeviceName);
         bool const alreadySaved = (it != g_savedRamps.end());
@@ -1713,20 +1734,29 @@ namespace SystemDisplay
         if (!alreadySaved)
         {
             static_assert(sizeof(GammaRampData) == sizeof(WORD) * 3 * 256);
-            if (!::GetDeviceGammaRamp(dc, newState.original.data()))
+            GammaRampData captured{};
+            if (!::GetDeviceGammaRamp(dc, captured.data()))
             {
                 ::DeleteDC(dc);
+                g_gammaFailedDevices.insert(gdiDeviceName);
                 return false;
             }
+            newState.workingBaseline = SelectSafeGammaBaseline(captured, &newState.baselineAnalysis);
+            newState.original = newState.baselineAnalysis.isValid ? captured : BuildIdentityGammaRamp();
         }
 
         GammaRampData zeroRamp = ScaleGammaRamp(
-            alreadySaved ? it->second.original : newState.original, 0, /*blanked=*/true);
+            alreadySaved ? it->second.workingBaseline : newState.workingBaseline, 0, /*blanked=*/true);
         BOOL ok = ::SetDeviceGammaRamp(dc, zeroRamp.data());
         ::DeleteDC(dc);
 
-        if (!ok) return false;
+        if (!ok)
+        {
+            g_gammaFailedDevices.insert(gdiDeviceName);
+            return false;
+        }
 
+        g_gammaFailedDevices.erase(gdiDeviceName);
         if (!alreadySaved)
         {
             newState.blanked = true;
@@ -1746,6 +1776,13 @@ namespace SystemDisplay
         if (gdiDeviceName.empty()) return false;
         int const clamped = std::clamp(brightnessPercent, 0, 100);
 
+        if (clamped < 100 && IsDisplayAdvancedColorEnabled(gdiDeviceName))
+        {
+            std::lock_guard<std::mutex> lock(g_gammaMutex);
+            g_gammaFailedDevices.insert(gdiDeviceName);
+            return false;
+        }
+
         std::lock_guard<std::mutex> lock(g_gammaMutex);
         auto it = g_savedRamps.find(gdiDeviceName);
 
@@ -1756,13 +1793,22 @@ namespace SystemDisplay
         }
 
         HDC dc = ::CreateDCW(L"DISPLAY", gdiDeviceName.c_str(), nullptr, nullptr);
-        if (!dc) return false;
+        if (!dc)
+        {
+            g_gammaFailedDevices.insert(gdiDeviceName);
+            return false;
+        }
 
         if (clamped >= 100 && it != g_savedRamps.end())
         {
             BOOL ok = ::SetDeviceGammaRamp(dc, it->second.original.data());
             ::DeleteDC(dc);
-            if (!ok) return false;
+            if (!ok)
+            {
+                g_gammaFailedDevices.insert(gdiDeviceName);
+                return false;
+            }
+            g_gammaFailedDevices.erase(gdiDeviceName);
             g_savedRamps.erase(it);
             SyncEmergencyGammaSlotsUnlocked();
             return true;
@@ -1772,20 +1818,29 @@ namespace SystemDisplay
         SavedGammaState newState{};
         if (!alreadySaved)
         {
-            if (!::GetDeviceGammaRamp(dc, newState.original.data()))
+            GammaRampData captured{};
+            if (!::GetDeviceGammaRamp(dc, captured.data()))
             {
                 ::DeleteDC(dc);
+                g_gammaFailedDevices.insert(gdiDeviceName);
                 return false;
             }
+            newState.workingBaseline = SelectSafeGammaBaseline(captured, &newState.baselineAnalysis);
+            newState.original = newState.baselineAnalysis.isValid ? captured : BuildIdentityGammaRamp();
         }
 
-        GammaRampData const& baseline = alreadySaved ? it->second.original : newState.original;
+        GammaRampData const& baseline = alreadySaved ? it->second.workingBaseline : newState.workingBaseline;
         GammaRampData targetRamp = ScaleGammaRamp(baseline, clamped, /*blanked=*/false);
         BOOL ok = ::SetDeviceGammaRamp(dc, targetRamp.data());
         ::DeleteDC(dc);
 
-        if (!ok) return false;
+        if (!ok)
+        {
+            g_gammaFailedDevices.insert(gdiDeviceName);
+            return false;
+        }
 
+        g_gammaFailedDevices.erase(gdiDeviceName);
         if (!alreadySaved)
         {
             newState.blanked = false;
@@ -1862,6 +1917,19 @@ namespace SystemDisplay
     {
         std::lock_guard<std::mutex> lock(g_gammaMutex);
         return g_savedRamps.find(gdiDeviceName) != g_savedRamps.end();
+    }
+
+    bool GammaBlanker::HasNonLinearBaseline(std::wstring const& gdiDeviceName) const
+    {
+        std::lock_guard<std::mutex> lock(g_gammaMutex);
+        auto it = g_savedRamps.find(gdiDeviceName);
+        return it != g_savedRamps.end() && !it->second.baselineAnalysis.isNearLinear;
+    }
+
+    bool GammaBlanker::LastWriteFailed(std::wstring const& gdiDeviceName) const
+    {
+        std::lock_guard<std::mutex> lock(g_gammaMutex);
+        return g_gammaFailedDevices.contains(gdiDeviceName);
     }
 
     CcdSoftDisconnectManager& CcdSoftDisconnectManager::Instance() noexcept
@@ -2413,6 +2481,11 @@ namespace SystemDisplay
         return false;
     }
 
+    bool IsDisplayAdvancedColorEnabled(std::wstring const& /*gdiDeviceName*/) noexcept
+    {
+        return false;
+    }
+
     GammaBlanker& GammaBlanker::Instance() noexcept
     {
         static GammaBlanker instance;
@@ -2460,6 +2533,16 @@ namespace SystemDisplay
     }
 
     bool GammaBlanker::IsModified(std::wstring const& /*gdiDeviceName*/) const
+    {
+        return false;
+    }
+
+    bool GammaBlanker::HasNonLinearBaseline(std::wstring const& /*gdiDeviceName*/) const
+    {
+        return false;
+    }
+
+    bool GammaBlanker::LastWriteFailed(std::wstring const& /*gdiDeviceName*/) const
     {
         return false;
     }

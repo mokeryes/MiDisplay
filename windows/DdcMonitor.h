@@ -58,6 +58,13 @@ namespace DdcMonitor
             uint32_t maxValue,
             WriteCallback onComplete = {});
 
+        void SetContrastAsync(
+            std::wstring const& displayKey,
+            std::wstring const& gdiDeviceName,
+            int percent,
+            uint32_t maxValue,
+            WriteCallback onComplete = {});
+
         void SetVolumeAsync(
             std::wstring const& displayKey,
             std::wstring const& gdiDeviceName,
@@ -71,10 +78,18 @@ namespace DdcMonitor
             bool muted,
             WriteCallback onComplete = {});
 
+        // 16-bit VCP 0x60 切源接口（100% 兼容旧 uint8_t 调用方，同时支持 Dell/ASUS 16-bit 高位端口码）
         void SetInputSourceAsync(
             std::wstring const& displayKey,
             std::wstring const& gdiDeviceName,
-            uint8_t inputCode,
+            uint16_t inputCode,
+            WriteCallback onComplete = {});
+
+        // 16-bit / 专有 VCP 切源二元组接口（支持标准 0x60、LG 0xF4 专有切源及 16-bit 高位码）
+        void SetInputSourceSpecAsync(
+            std::wstring const& displayKey,
+            std::wstring const& gdiDeviceName,
+            DdcProtocol::DdcInputPortSpec spec,
             WriteCallback onComplete = {});
 
         // 退出兜底同步唤醒（仅用于软熄屏显示器退出恢复亮度，快速单次调用）

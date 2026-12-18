@@ -116,10 +116,10 @@ namespace SystemDisplay
         Dp = 2,
     };
 
-    // 三级显示器控制后端分级：
+    // 三级显示器控制后端分级（保留 100% 向后兼容）：
     // - None: 笔记本内置屏幕（始终放行给系统，绝不劫持）
     // - Smart: 白名单智能显示器（如 XMI27B3，沿用 BLE + ADB 双通道）
-    // - Ddc: 通用外接显示器，支持 DDC/CI 硬件控制（VCP 0x10/0x62/0x8D/0x60）
+    // - Ddc: 通用外接显示器，支持 DDC/CI 硬件控制（VCP 0x10/0x12/0x62/0x8D/0x60/0xF4）
     // - SoftwareGamma: 通用外接显示器降级至 GDI Gamma LUT 软件调光（0..100）
     enum class DisplayBackendKind : int
     {
@@ -127,6 +127,32 @@ namespace SystemDisplay
         Smart = 1,
         Ddc = 2,
         SoftwareGamma = 3,
+    };
+
+    // 五级显示控制能力分层（Tier 0 ~ Tier 4，与 macOS 统一能力总线对齐）：
+    // - Tier0BuiltinWmi: 笔记本内置屏 WMI (WmiMonitorBrightnessMethods) + \\.\LCD IOCTL 回退
+    // - Tier1Smart: 白名单智能显示器（BLE + ADB）
+    // - Tier2Ddc: 通用外接显示器硬件 DDC/CI（含克隆模式全句柄广播、0x12 对比度、16-bit/0xF4 切源）
+    // - Tier3SoftwareGamma: 仅限 SDR 且 SetDeviceGammaRamp 可用的 GDI Gamma LUT 软件调光
+    // - Tier4AlphaOverlay: HDR / Gamma 失败 / DisplayLink 或虚拟屏兜底的点击穿透黑色 Alpha 遮罩调光
+    enum class DisplayControlTier : int
+    {
+        Tier0BuiltinWmi = 0,
+        Tier1Smart = 1,
+        Tier2Ddc = 2,
+        Tier3SoftwareGamma = 3,
+        Tier4AlphaOverlay = 4,
+    };
+
+    struct DisplayControlCapabilities
+    {
+        bool wmiBrightnessAvailable{ true };  // 笔记本内屏默认优先走 Tier 0 WMI/IOCTL
+        bool ddcSupported{ false };           // 外接屏是否支持硬件 DDC/CI
+        bool forceSoftwareDimming{ false };   // 用户强制走软件调光
+        bool advancedColorEnabled{ false };   // 目标屏是否开启 HDR
+        bool gammaRampFailed{ false };        // SetDeviceGammaRamp 是否返回 FALSE
+        bool isDisplayLinkOrVirtual{ false }; // 是否为 DisplayLink / 虚拟驱动屏
+        bool forceAlphaOverlay{ false };      // 显式强制 Tier 4
     };
 
     // 智能显示器 EDID 白名单目录（仅白名单内的智能显示器允许配置/接管/消隐，普通外接屏一律只读隔离）
@@ -1120,6 +1146,63 @@ namespace SystemDisplay
         return DisplayBackendKind::SoftwareGamma;
     }
 
+    // 五级显示控制能力分层判定（Tier 0 ~ Tier 4）
+    inline DisplayControlTier ClassifyDisplayControlTier(
+        DisplayInfo const& display,
+        DisplayControlCapabilities const& caps) noexcept
+    {
+        bool const needAlphaOverlay = caps.forceAlphaOverlay
+            || caps.advancedColorEnabled
+            || caps.gammaRampFailed
+            || caps.isDisplayLinkOrVirtual;
+
+        if (display.isBuiltin)
+        {
+            if (!caps.forceSoftwareDimming && !caps.forceAlphaOverlay && caps.wmiBrightnessAvailable)
+            {
+                return DisplayControlTier::Tier0BuiltinWmi;
+            }
+            return needAlphaOverlay
+                ? DisplayControlTier::Tier4AlphaOverlay
+                : DisplayControlTier::Tier3SoftwareGamma;
+        }
+
+        if (display.IsConfigurableSmartMonitor())
+        {
+            return DisplayControlTier::Tier1Smart;
+        }
+
+        if (!caps.forceSoftwareDimming
+            && !caps.forceAlphaOverlay
+            && !caps.isDisplayLinkOrVirtual
+            && caps.ddcSupported)
+        {
+            return DisplayControlTier::Tier2Ddc;
+        }
+
+        return needAlphaOverlay
+            ? DisplayControlTier::Tier4AlphaOverlay
+            : DisplayControlTier::Tier3SoftwareGamma;
+    }
+
+    // 将五级能力模型向下兼容映射至既有 DisplayBackendKind
+    inline constexpr DisplayBackendKind ToLegacyDisplayBackend(DisplayControlTier tier) noexcept
+    {
+        switch (tier)
+        {
+        case DisplayControlTier::Tier0BuiltinWmi:
+            return DisplayBackendKind::None;
+        case DisplayControlTier::Tier1Smart:
+            return DisplayBackendKind::Smart;
+        case DisplayControlTier::Tier2Ddc:
+            return DisplayBackendKind::Ddc;
+        case DisplayControlTier::Tier3SoftwareGamma:
+        case DisplayControlTier::Tier4AlphaOverlay:
+        default:
+            return DisplayBackendKind::SoftwareGamma;
+        }
+    }
+
     // 判断 stableKey 是否属于无 EDID PnP 路径的 GDI 设备名兜底键（例如 CCD 软重连/唤醒窗口期瞬态返回的 \\.\DISPLAYx）。
     inline bool IsGdiFallbackDisplayKey(
         std::wstring_view stableKey,
@@ -1225,6 +1308,83 @@ namespace SystemDisplay
         return scaled;
     }
 
+    // Tier 3 Gamma LUT 基线诊断（检测异常黑屏基线、线性偏离与 Windows Night Light 暖色温滤镜污染）
+    struct GammaBaselineAnalysis
+    {
+        bool isValid{ false };
+        bool isNearLinear{ false };
+        bool likelyNightLightOrColorTinted{ false };
+        uint16_t maxDeviationFromIdentity{ 0 };
+        int32_t redMinusBlueEndpointDelta{ 0 };
+
+        bool operator==(GammaBaselineAnalysis const&) const = default;
+    };
+
+    inline GammaBaselineAnalysis AnalyzeGammaBaseline(GammaRampData const& ramp) noexcept
+    {
+        GammaBaselineAnalysis out{};
+        uint16_t const maxEnd = std::max({ ramp[0][255], ramp[1][255], ramp[2][255] });
+        if (maxEnd < 8192u)
+        {
+            // 全黑或极端压暗的异常基线（例如上次崩溃残留的熄屏 LUT），绝不可作为安全基线
+            out.isValid = false;
+            out.isNearLinear = false;
+            out.maxDeviationFromIdentity = static_cast<uint16_t>(65535u - maxEnd);
+            out.redMinusBlueEndpointDelta =
+                static_cast<int32_t>(ramp[0][255]) - static_cast<int32_t>(ramp[2][255]);
+            return out;
+        }
+
+        out.isValid = true;
+        uint32_t maxDev = 0;
+        for (size_t c = 0; c < 3; ++c)
+        {
+            for (size_t i = 0; i < 256; ++i)
+            {
+                uint32_t const identityVal = static_cast<uint32_t>(i * 257u);
+                uint32_t const actualVal = static_cast<uint32_t>(ramp[c][i]);
+                uint32_t const dev = (actualVal >= identityVal)
+                    ? (actualVal - identityVal)
+                    : (identityVal - actualVal);
+                if (dev > maxDev) maxDev = dev;
+            }
+        }
+
+        out.maxDeviationFromIdentity = static_cast<uint16_t>(std::min<uint32_t>(maxDev, 65535u));
+        out.redMinusBlueEndpointDelta =
+            static_cast<int32_t>(ramp[0][255]) - static_cast<int32_t>(ramp[2][255]);
+
+        // 常规温和 ICC 校色偏离通常在 2048 以内；Windows Night Light 会显著压低蓝通道（R[255] - B[255] >= 4096）
+        constexpr uint32_t kNearLinearThreshold = 2048u;
+        constexpr int32_t kNightLightEndpointDeltaThreshold = 4096;
+        constexpr uint32_t kHeavyNonLinearDeviationThreshold = 6144u;
+
+        out.isNearLinear = (maxDev <= kNearLinearThreshold);
+        out.likelyNightLightOrColorTinted =
+            (out.redMinusBlueEndpointDelta >= kNightLightEndpointDeltaThreshold)
+            || (maxDev >= kHeavyNonLinearDeviationThreshold);
+        return out;
+    }
+
+    // 根据首次捕获的 Gamma LUT 选择供 SoftwareGamma 缩放的安全基线：
+    // - 无效/全黑基线或检测到 Night Light 显著色温偏移时回退线性单位 LUT，避免叠乘污染；
+    // - 线性或温和 ICC 校色曲线则原样保留。
+    inline GammaRampData SelectSafeGammaBaseline(
+        GammaRampData const& captured,
+        GammaBaselineAnalysis* outAnalysis = nullptr) noexcept
+    {
+        GammaBaselineAnalysis const analysis = AnalyzeGammaBaseline(captured);
+        if (outAnalysis) *outAnalysis = analysis;
+        if (!analysis.isValid || analysis.likelyNightLightOrColorTinted)
+        {
+            return BuildIdentityGammaRamp();
+        }
+        return captured;
+    }
+
+    // 检测指定屏幕是否处于 HDR（Advanced Color）模式（Win32 查询 DisplayConfigGetDeviceInfo）
+    bool IsDisplayAdvancedColorEnabled(std::wstring const& gdiDeviceName) noexcept;
+
     // 平台实现接口（Windows 使用 QueryDisplayConfig + EnumDisplayMonitors，非 Windows 提供安全空桩）
     std::vector<DisplayInfo> EnumerateActiveDisplays();
     std::optional<DisplayInfo> DisplayAtPoint(int screenX, int screenY);
@@ -1291,6 +1451,8 @@ namespace SystemDisplay
         void RestoreAll();
         bool IsBlanked(std::wstring const& gdiDeviceName) const;
         bool IsModified(std::wstring const& gdiDeviceName) const;
+        bool HasNonLinearBaseline(std::wstring const& gdiDeviceName) const;
+        bool LastWriteFailed(std::wstring const& gdiDeviceName) const;
 
         // 便捷别名
         bool BlankDisplay(std::wstring const& gdiDeviceName) { return Blank(gdiDeviceName); }
