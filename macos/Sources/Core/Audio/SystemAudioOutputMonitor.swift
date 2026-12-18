@@ -1,10 +1,12 @@
+import AudioToolbox
 import CoreAudio
+import Darwin
 import Foundation
 
 /// 系统默认音频输出设备的传输通道分类。
 /// 仅显示器传输通道（HDMI / DisplayPort / Thunderbolt）属于外接显示器音频，
 /// 其余（蓝牙/耳机/USB 声卡/内置扬声器/虚拟设备/未知）均视为非显示器音频。
-enum AudioOutputTransportCategory: String, Codable, Equatable, Sendable {
+public enum AudioOutputTransportCategory: String, Codable, Equatable, Sendable {
     case hdmi
     case displayPort
     case thunderbolt
@@ -14,7 +16,7 @@ enum AudioOutputTransportCategory: String, Codable, Equatable, Sendable {
     case virtual
     case unknown
 
-    var isExternalDisplayAudio: Bool {
+    public var isExternalDisplayAudio: Bool {
         switch self {
         case .hdmi, .displayPort, .thunderbolt:
             return true
@@ -25,18 +27,24 @@ enum AudioOutputTransportCategory: String, Codable, Equatable, Sendable {
 }
 
 /// 当前系统默认音频输出设备的只读快照信息。
-struct AudioOutputDeviceInfo: Equatable, Sendable {
-    let deviceId: UInt32
-    let name: String
-    let transport: AudioOutputTransportCategory
+public struct AudioOutputDeviceInfo: Equatable, Sendable {
+    public let deviceId: UInt32
+    public let name: String
+    public let transport: AudioOutputTransportCategory
 
-    var isExternalDisplayAudio: Bool {
+    public init(deviceId: UInt32, name: String, transport: AudioOutputTransportCategory) {
+        self.deviceId = deviceId
+        self.name = name
+        self.transport = transport
+    }
+
+    public var isExternalDisplayAudio: Bool {
         transport.isExternalDisplayAudio
     }
 }
 
 /// 外接显示器音量键路由策略模式。
-enum AudioVolumeRoutingMode: String, Codable, Equatable, Sendable {
+public enum AudioVolumeRoutingMode: String, Codable, Equatable, Sendable {
     /// 默认策略：仅当系统默认音频输出为外接显示器音频（HDMI/DP/Thunderbolt）时接管音量键。
     case followActiveOutputDevice
     /// 强制策略：忽略当前默认音频输出设备，只要光标在外接屏且支持音量控制即接管。
@@ -44,8 +52,8 @@ enum AudioVolumeRoutingMode: String, Codable, Equatable, Sendable {
 }
 
 /// 纯函数智能音频路由策略与 CoreAudio 传输类型映射（零硬件依赖，便于单测）。
-struct AudioRoutingPolicy {
-    static func shouldCaptureExternalMonitorVolume(
+public struct AudioRoutingPolicy {
+    public static func shouldCaptureExternalMonitorVolume(
         mode: AudioVolumeRoutingMode,
         activeOutput: AudioOutputDeviceInfo?,
         cursorOnExternalMonitor: Bool,
@@ -63,7 +71,7 @@ struct AudioRoutingPolicy {
         }
     }
 
-    static func classifyTransportType(_ rawTransport: UInt32) -> AudioOutputTransportCategory {
+    public static func classifyTransportType(_ rawTransport: UInt32) -> AudioOutputTransportCategory {
         switch rawTransport {
         case kAudioDeviceTransportTypeHDMI:
             return .hdmi
@@ -87,14 +95,357 @@ struct AudioRoutingPolicy {
     }
 }
 
+// MARK: - Full Audio Endpoint Snapshot & Precise Headphone Classifier (§4.4)
+
+/// 全量本地 CoreAudio 音频端点快照（输入/输出、传输方式、数据源、硬件音量与虚拟设备标识）。
+public struct LocalAudioEndpointSnapshot: Equatable, Sendable {
+    public let deviceId: AudioDeviceID
+    public let deviceUid: String
+    public let name: String
+    public let isInput: Bool
+    public let isOutput: Bool
+    public let transport: AudioOutputTransportCategory
+    public let dataSourceCode: UInt32?
+    public let inputChannelCount: Int
+    public let outputChannelCount: Int
+    public let channelCount: Int
+    public let nominalSampleRate: Double
+    public let supportsHardwareVolume: Bool
+    public let volumePercent: Int
+    public let isMuted: Bool
+    public let isVirtualLoopback: Bool
+    public let isPrivateAggregate: Bool
+
+    public init(
+        deviceId: AudioDeviceID,
+        deviceUid: String,
+        name: String,
+        isInput: Bool,
+        isOutput: Bool,
+        transport: AudioOutputTransportCategory,
+        dataSourceCode: UInt32? = nil,
+        inputChannelCount: Int? = nil,
+        outputChannelCount: Int? = nil,
+        channelCount: Int = 2,
+        nominalSampleRate: Double = 48_000.0,
+        supportsHardwareVolume: Bool = false,
+        volumePercent: Int = 100,
+        isMuted: Bool = false,
+        isVirtualLoopback: Bool? = nil,
+        isPrivateAggregate: Bool? = nil
+    ) {
+        self.deviceId = deviceId
+        self.deviceUid = deviceUid
+        self.name = name
+        self.isInput = isInput
+        self.isOutput = isOutput
+        self.transport = transport
+        self.dataSourceCode = dataSourceCode
+        self.inputChannelCount = inputChannelCount ?? (isInput ? max(1, channelCount) : 0)
+        self.outputChannelCount = outputChannelCount ?? (isOutput ? max(1, channelCount) : 0)
+        self.channelCount = channelCount
+        self.nominalSampleRate = nominalSampleRate
+        self.supportsHardwareVolume = supportsHardwareVolume
+        self.volumePercent = max(0, min(100, volumePercent))
+        self.isMuted = isMuted
+        self.isVirtualLoopback = isVirtualLoopback
+            ?? AudioEndpointClassifier.isVirtualLoopbackDevice(name: name, deviceUid: deviceUid, transport: transport)
+        self.isPrivateAggregate = isPrivateAggregate
+            ?? AudioEndpointClassifier.isPrivateAggregateDevice(name: name, deviceUid: deviceUid)
+    }
+
+    public var isFilteredFromStandardCatalog: Bool {
+        isVirtualLoopback || isPrivateAggregate
+    }
+
+    public var inputKind: AudioEndpointKind? {
+        guard isInput, !isFilteredFromStandardCatalog else { return nil }
+        return AudioEndpointClassifier.classifyEndpointKind(
+            name: name,
+            transport: transport,
+            isInput: true,
+            dataSourceCode: dataSourceCode
+        )
+    }
+
+    public var outputKind: AudioEndpointKind? {
+        guard isOutput, !isFilteredFromStandardCatalog else { return nil }
+        return AudioEndpointClassifier.classifyEndpointKind(
+            name: name,
+            transport: transport,
+            isInput: false,
+            dataSourceCode: dataSourceCode
+        )
+    }
+
+    public var isPersonalHeadphoneOutput: Bool {
+        outputKind?.isPersonalHeadphoneOutput ?? false
+    }
+
+    public var recommendedOutputGainMode: OutputGainControlMode {
+        if supportsHardwareVolume {
+            return .osEndpointHardware
+        }
+        return .pureSoftwareDigital
+    }
+
+    public func toEndpointDescriptors(
+        hostId: String,
+        hostShortName: String,
+        linkedDisplayKey: String? = nil
+    ) -> (mic: AudioEndpointDescriptor?, output: AudioEndpointDescriptor?) {
+        guard !isFilteredFromStandardCatalog else { return (nil, nil) }
+
+        let micDesc: AudioEndpointDescriptor? = inputKind.map { kind in
+            AudioEndpointDescriptor(
+                hostId: hostId,
+                hostShortName: hostShortName,
+                platformUid: deviceUid,
+                displayName: name,
+                isInput: true,
+                kind: kind,
+                gainMode: .pureSoftwareDigital,
+                linkedDisplayKey: nil,
+                isOnline: true,
+                isSuspendedByDisconnect: false
+            )
+        }
+
+        let outDesc: AudioEndpointDescriptor? = outputKind.map { kind in
+            AudioEndpointDescriptor(
+                hostId: hostId,
+                hostShortName: hostShortName,
+                platformUid: deviceUid,
+                displayName: name,
+                isInput: false,
+                kind: kind,
+                gainMode: recommendedOutputGainMode,
+                linkedDisplayKey: kind == .displaySpeaker ? linkedDisplayKey : nil,
+                isOnline: true,
+                isSuspendedByDisconnect: false
+            )
+        }
+
+        return (micDesc, outDesc)
+    }
+}
+
+/// 精确耳机/扬声器/麦克风分类器与虚拟环回设备识别器（§4.4，纯函数零硬件依赖）。
+public enum AudioEndpointClassifier {
+    /// CoreAudio 3.5mm 有线耳机孔数据源 FourCC `'hdpn'` (`0x6864706E`)。
+    public static let headphoneDataSourceCode: UInt32 = 0x6864_706E
+
+    private static let bluetoothHeadphoneKeywords: [String] = [
+        "airpods",
+        "headphones",
+        "headphone",
+        "headset",
+        "buds",
+        "beats",
+        "wh-",
+        "wf-",
+        "earpods",
+    ]
+
+    private static let usbHeadphoneKeywords: [String] = [
+        "headset",
+        "headphone",
+    ]
+
+    private static let virtualLoopbackKeywords: [String] = [
+        "blackhole",
+        "vb-cable",
+        "vbcable",
+        "vb-audio",
+        "cable input",
+        "cable output",
+        "existentialaudio",
+        "soundflower",
+        "midisplay virtual mic",
+    ]
+
+    private static let privateAggregateKeywords: [String] = [
+        "com.midisplay.tap.aggregate",
+        "midisplay system audio tap",
+        "midisplay tap aggregate",
+    ]
+
+    /// 按 §4.4 规则精确分类音频端点类型。
+    public static func classifyEndpointKind(
+        name: String,
+        transport: AudioOutputTransportCategory,
+        isInput: Bool,
+        dataSourceCode: UInt32? = nil
+    ) -> AudioEndpointKind {
+        let lower = name.lowercased()
+
+        // 1. 蓝牙耳机/耳麦（AirPods / Headphones / Headset / Buds / Beats / WH- / WF- / EarPods）
+        if transport == .bluetooth,
+           bluetoothHeadphoneKeywords.contains(where: { lower.contains($0) }) {
+            return isInput ? .headsetMic : .headphones
+        }
+
+        // 2. 内置声卡 3.5mm 耳机孔（dataSource == 'hdpn' / 0x6864706E）
+        if transport == .builtIn, dataSourceCode == headphoneDataSourceCode {
+            return isInput ? .headsetMic : .headphones
+        }
+
+        // 3. USB 头戴式耳机/耳麦
+        if transport == .usb,
+           usbHeadphoneKeywords.contains(where: { lower.contains($0) }) {
+            return isInput ? .headsetMic : .headphones
+        }
+
+        // 4. HDMI / DisplayPort / Thunderbolt 显示器扬声器
+        if !isInput, transport.isExternalDisplayAudio {
+            return .displaySpeaker
+        }
+
+        // 5. 内置声卡扬声器 / 内置麦克风
+        if transport == .builtIn {
+            return isInput ? .builtInMic : .builtInSpeaker
+        }
+
+        // 6. 其余 USB / 外置声卡 / 蓝牙音箱 / 未知外置设备
+        return isInput ? .externalMic : .externalSpeaker
+    }
+
+    /// 识别 BlackHole / VB-Cable 等虚拟环回桥接设备（供虚拟麦桥接器与 macOS 13 降级采集使用，不污染普通发声/麦克风清单）。
+    public static func isVirtualLoopbackDevice(
+        name: String,
+        deviceUid: String,
+        transport: AudioOutputTransportCategory
+    ) -> Bool {
+        let combined = "\(name.lowercased()) \(deviceUid.lowercased())"
+        if virtualLoopbackKeywords.contains(where: { combined.contains($0) }) {
+            return true
+        }
+        return transport == .virtual && combined.contains("loopback")
+    }
+
+    /// 识别 MiDisplay 自身创建的私有 ProcessTap 聚合设备。
+    public static func isPrivateAggregateDevice(name: String, deviceUid: String) -> Bool {
+        let combined = "\(name.lowercased()) \(deviceUid.lowercased())"
+        return privateAggregateKeywords.contains(where: { combined.contains($0) })
+    }
+}
+
+// MARK: - 250ms Self-Write Echo Suppression Guard (§3.3)
+
+/// 主动写硬件音量/静音后的 250ms 回声抑制令牌。
+/// 窗口内收到差值 <= 2% 的系统音量回调判定为自身回显忽略；窗口外或差值 > 2% 作为外部硬件操作（如 AirPods 耳机柄）上报。
+public final class SelfWriteEchoGuard: @unchecked Sendable {
+    public static let defaultWindowMs: Int64 = 250
+    public static let defaultTolerancePercent: Int = 2
+
+    private struct Token {
+        let targetVolumePercent: Int?
+        let targetMuted: Bool?
+        let expireAtMs: Int64
+    }
+
+    public let windowMs: Int64
+    public let tolerancePercent: Int
+
+    private let lock = NSLock()
+    private var tokensByDeviceUid: [String: Token] = [:]
+
+    public init(
+        windowMs: Int64 = SelfWriteEchoGuard.defaultWindowMs,
+        tolerancePercent: Int = SelfWriteEchoGuard.defaultTolerancePercent
+    ) {
+        self.windowMs = max(1, windowMs)
+        self.tolerancePercent = max(0, tolerancePercent)
+    }
+
+    public static func currentMonotonicMs() -> Int64 {
+        Int64(DispatchTime.now().uptimeNanoseconds / 1_000_000)
+    }
+
+    public func recordSelfWrite(
+        deviceUid: String,
+        targetVolumePercent: Int?,
+        targetMuted: Bool? = nil,
+        nowMs: Int64? = nil
+    ) {
+        let now = nowMs ?? Self.currentMonotonicMs()
+        let clampedVol = targetVolumePercent.map { max(0, min(100, $0)) }
+        lock.lock()
+        let existing = tokensByDeviceUid[deviceUid]
+        let mergedVol = clampedVol ?? (existing.flatMap { now <= $0.expireAtMs ? $0.targetVolumePercent : nil })
+        let mergedMute = targetMuted ?? (existing.flatMap { now <= $0.expireAtMs ? $0.targetMuted : nil })
+        tokensByDeviceUid[deviceUid] = Token(
+            targetVolumePercent: mergedVol,
+            targetMuted: mergedMute,
+            expireAtMs: now &+ windowMs
+        )
+        lock.unlock()
+    }
+
+    /// 返回 `true` 表示当前硬件通知属于自身回显应被抑制；返回 `false` 表示应作为外部物理操作上报。
+    public func shouldSuppressNotification(
+        deviceUid: String,
+        observedVolumePercent: Int,
+        observedMuted: Bool? = nil,
+        nowMs: Int64? = nil
+    ) -> Bool {
+        let now = nowMs ?? Self.currentMonotonicMs()
+        lock.lock()
+        defer { lock.unlock() }
+
+        pruneExpiredLocked(nowMs: now)
+        guard let token = tokensByDeviceUid[deviceUid], now <= token.expireAtMs else {
+            return false
+        }
+
+        if let expectedMute = token.targetMuted, let observedMuted, expectedMute != observedMuted {
+            return false
+        }
+
+        if let expectedVol = token.targetVolumePercent {
+            let diff = abs(max(0, min(100, observedVolumePercent)) - expectedVol)
+            return diff <= tolerancePercent
+        }
+
+        return token.targetMuted != nil
+    }
+
+    public func clear(deviceUid: String? = nil) {
+        lock.lock()
+        if let uid = deviceUid {
+            tokensByDeviceUid.removeValue(forKey: uid)
+        } else {
+            tokensByDeviceUid.removeAll()
+        }
+        lock.unlock()
+    }
+
+    private func pruneExpiredLocked(nowMs: Int64) {
+        tokensByDeviceUid = tokensByDeviceUid.filter { nowMs <= $0.value.expireAtMs }
+    }
+}
+
+// MARK: - Injectable Protocols & CoreAudio Readers
+
 /// 可注入的默认音频输出读取协议，便于单元测试替换 CoreAudio 硬件调用。
-protocol SystemAudioOutputReading: Sendable {
+public protocol SystemAudioOutputReading: Sendable {
     func readDefaultOutputDevice() -> AudioOutputDeviceInfo?
 }
 
+/// 可注入的全量端点目录与硬件音量读写协议，便于无硬件单元测试。
+public protocol SystemAudioCatalogReading: Sendable {
+    func readAllEndpoints() -> [LocalAudioEndpointSnapshot]
+    func readDefaultOutputDeviceUid() -> String?
+    func readEndpointVolumeAndMute(deviceId: AudioDeviceID) -> (volumePercent: Int, isMuted: Bool, supportsHardwareVolume: Bool)
+    func writeHardwareVolume(deviceId: AudioDeviceID, volumePercent: Int) -> Bool
+    func writeHardwareMute(deviceId: AudioDeviceID, muted: Bool) -> Bool
+}
+
 /// 基于 CoreAudio 的默认音频输出读取器。
-struct CoreAudioOutputDeviceReader: SystemAudioOutputReading {
-    func readDefaultOutputDevice() -> AudioOutputDeviceInfo? {
+public struct CoreAudioOutputDeviceReader: SystemAudioOutputReading {
+    public init() {}
+
+    public func readDefaultOutputDevice() -> AudioOutputDeviceInfo? {
         var deviceId = AudioDeviceID(kAudioObjectUnknown)
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
         var defaultOutputAddress = AudioObjectPropertyAddress(
@@ -115,12 +466,12 @@ struct CoreAudioOutputDeviceReader: SystemAudioOutputReading {
             return nil
         }
 
-        let transport = readTransportCategory(for: deviceId)
-        let name = readDeviceName(for: deviceId)
+        let transport = Self.readTransportCategory(for: deviceId)
+        let name = Self.readDeviceName(for: deviceId)
         return AudioOutputDeviceInfo(deviceId: deviceId, name: name, transport: transport)
     }
 
-    private func readTransportCategory(for deviceId: AudioDeviceID) -> AudioOutputTransportCategory {
+    static func readTransportCategory(for deviceId: AudioDeviceID) -> AudioOutputTransportCategory {
         var rawTransport: UInt32 = kAudioDeviceTransportTypeUnknown
         var size = UInt32(MemoryLayout<UInt32>.size)
         var transportAddress = AudioObjectPropertyAddress(
@@ -143,47 +494,426 @@ struct CoreAudioOutputDeviceReader: SystemAudioOutputReading {
         return AudioRoutingPolicy.classifyTransportType(rawTransport)
     }
 
-    private func readDeviceName(for deviceId: AudioDeviceID) -> String {
-        var nameRef: Unmanaged<CFString>?
+    static func readDeviceName(for deviceId: AudioDeviceID) -> String {
+        readCFStringProperty(deviceId: deviceId, selector: kAudioObjectPropertyName) ?? ""
+    }
+
+    static func readDeviceUid(for deviceId: AudioDeviceID) -> String {
+        readCFStringProperty(deviceId: deviceId, selector: kAudioDevicePropertyDeviceUID) ?? "device-\(deviceId)"
+    }
+
+    private static func readCFStringProperty(
+        deviceId: AudioDeviceID,
+        selector: AudioObjectPropertySelector
+    ) -> String? {
+        var valueRef: Unmanaged<CFString>?
         var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-        var nameAddress = AudioObjectPropertyAddress(
-            mSelector: kAudioObjectPropertyName,
+        var address = AudioObjectPropertyAddress(
+            mSelector: selector,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
 
         let status = AudioObjectGetPropertyData(
             deviceId,
-            &nameAddress,
+            &address,
             0,
             nil,
             &size,
-            &nameRef
+            &valueRef
         )
-        guard status == noErr, let cfName = nameRef?.takeRetainedValue() else {
-            return ""
+        guard status == noErr, let cfStr = valueRef?.takeRetainedValue() else {
+            return nil
         }
-        return cfName as String
+        return cfStr as String
     }
 }
 
-/// 监听 macOS 默认音频输出设备切换的轻量级监视器。
-final class SystemAudioOutputMonitor {
+/// 基于 CoreAudio 的全量设备枚举与硬件音量/静音读写控制器。
+public struct CoreAudioEndpointCatalogReader: SystemAudioCatalogReading {
+    public init() {}
+
+    public func readAllEndpoints() -> [LocalAudioEndpointSnapshot] {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            0,
+            nil,
+            &dataSize
+        ) == noErr, dataSize > 0 else {
+            return []
+        }
+
+        let count = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
+        var deviceIds = Array(repeating: AudioDeviceID(kAudioObjectUnknown), count: count)
+        guard AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            0,
+            nil,
+            &dataSize,
+            &deviceIds
+        ) == noErr else {
+            return []
+        }
+
+        var results: [LocalAudioEndpointSnapshot] = []
+        results.reserveCapacity(deviceIds.count)
+
+        for deviceId in deviceIds where deviceId != AudioDeviceID(kAudioObjectUnknown) {
+            let inputChannels = Self.readChannelCount(deviceId: deviceId, scope: kAudioObjectPropertyScopeInput)
+            let outputChannels = Self.readChannelCount(deviceId: deviceId, scope: kAudioObjectPropertyScopeOutput)
+            let isInput = inputChannels > 0
+            let isOutput = outputChannels > 0
+            guard isInput || isOutput else { continue }
+
+            let name = CoreAudioOutputDeviceReader.readDeviceName(for: deviceId)
+            let uid = CoreAudioOutputDeviceReader.readDeviceUid(for: deviceId)
+            let transport = CoreAudioOutputDeviceReader.readTransportCategory(for: deviceId)
+            let dataSource = Self.readDataSourceCode(
+                deviceId: deviceId,
+                scope: isOutput ? kAudioObjectPropertyScopeOutput : kAudioObjectPropertyScopeInput
+            )
+            let sampleRate = Self.readNominalSampleRate(deviceId: deviceId)
+            let (vol, muted, supportsHwVol) = isOutput
+                ? readEndpointVolumeAndMute(deviceId: deviceId)
+                : (100, false, false)
+
+            results.append(LocalAudioEndpointSnapshot(
+                deviceId: deviceId,
+                deviceUid: uid,
+                name: name,
+                isInput: isInput,
+                isOutput: isOutput,
+                transport: transport,
+                dataSourceCode: dataSource,
+                inputChannelCount: inputChannels,
+                outputChannelCount: outputChannels,
+                channelCount: isOutput ? outputChannels : inputChannels,
+                nominalSampleRate: sampleRate,
+                supportsHardwareVolume: supportsHwVol,
+                volumePercent: vol,
+                isMuted: muted
+            ))
+        }
+
+        return results
+    }
+
+    public func readDefaultOutputDeviceUid() -> String? {
+        var deviceId = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            0,
+            nil,
+            &size,
+            &deviceId
+        )
+        guard status == noErr, deviceId != AudioDeviceID(kAudioObjectUnknown) else {
+            return nil
+        }
+        return CoreAudioOutputDeviceReader.readDeviceUid(for: deviceId)
+    }
+
+    public func readEndpointVolumeAndMute(
+        deviceId: AudioDeviceID
+    ) -> (volumePercent: Int, isMuted: Bool, supportsHardwareVolume: Bool) {
+        let muted = Self.readHardwareMute(deviceId: deviceId) ?? false
+        if let scalar = Self.readVirtualMainVolume(deviceId: deviceId) {
+            let pct = Int((max(0.0, min(1.0, scalar)) * 100.0).rounded())
+            let writable = Self.isVirtualMainVolumeSettable(deviceId: deviceId)
+                || Self.isScalarVolumeSettable(deviceId: deviceId)
+            return (pct, muted, writable)
+        }
+        if let scalar = Self.readScalarVolume(deviceId: deviceId) {
+            let pct = Int((max(0.0, min(1.0, scalar)) * 100.0).rounded())
+            let writable = Self.isScalarVolumeSettable(deviceId: deviceId)
+            return (pct, muted, writable)
+        }
+        return (100, muted, false)
+    }
+
+    public func writeHardwareVolume(deviceId: AudioDeviceID, volumePercent: Int) -> Bool {
+        var scalar = Float32(max(0, min(100, volumePercent))) / 100.0
+        let size = UInt32(MemoryLayout<Float32>.size)
+
+        var virtualAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if AudioObjectHasProperty(deviceId, &virtualAddr) {
+            var settable: DarwinBoolean = false
+            if AudioObjectIsPropertySettable(deviceId, &virtualAddr, &settable) == noErr, settable.boolValue {
+                if AudioObjectSetPropertyData(deviceId, &virtualAddr, 0, nil, size, &scalar) == noErr {
+                    return true
+                }
+            }
+        }
+
+        // Fallback: kAudioDevicePropertyVolumeScalar on main element or L/R channels (1, 2)
+        var mainAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyVolumeScalar,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if AudioObjectHasProperty(deviceId, &mainAddr) {
+            var settable: DarwinBoolean = false
+            if AudioObjectIsPropertySettable(deviceId, &mainAddr, &settable) == noErr, settable.boolValue {
+                if AudioObjectSetPropertyData(deviceId, &mainAddr, 0, nil, size, &scalar) == noErr {
+                    return true
+                }
+            }
+        }
+
+        var wroteAnyChannel = false
+        for channel: UInt32 in [1, 2] {
+            var chAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyVolumeScalar,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: channel
+            )
+            if AudioObjectHasProperty(deviceId, &chAddr) {
+                var settable: DarwinBoolean = false
+                if AudioObjectIsPropertySettable(deviceId, &chAddr, &settable) == noErr, settable.boolValue {
+                    if AudioObjectSetPropertyData(deviceId, &chAddr, 0, nil, size, &scalar) == noErr {
+                        wroteAnyChannel = true
+                    }
+                }
+            }
+        }
+        return wroteAnyChannel
+    }
+
+    public func writeHardwareMute(deviceId: AudioDeviceID, muted: Bool) -> Bool {
+        var value: UInt32 = muted ? 1 : 0
+        let size = UInt32(MemoryLayout<UInt32>.size)
+
+        var mainAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if AudioObjectHasProperty(deviceId, &mainAddr) {
+            var settable: DarwinBoolean = false
+            if AudioObjectIsPropertySettable(deviceId, &mainAddr, &settable) == noErr, settable.boolValue {
+                if AudioObjectSetPropertyData(deviceId, &mainAddr, 0, nil, size, &value) == noErr {
+                    return true
+                }
+            }
+        }
+
+        var wroteAny = false
+        for channel: UInt32 in [1, 2] {
+            var chAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyMute,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: channel
+            )
+            if AudioObjectHasProperty(deviceId, &chAddr) {
+                var settable: DarwinBoolean = false
+                if AudioObjectIsPropertySettable(deviceId, &chAddr, &settable) == noErr, settable.boolValue {
+                    if AudioObjectSetPropertyData(deviceId, &chAddr, 0, nil, size, &value) == noErr {
+                        wroteAny = true
+                    }
+                }
+            }
+        }
+        return wroteAny
+    }
+
+    // MARK: CoreAudio Property Helpers
+
+    static func readChannelCount(deviceId: AudioDeviceID, scope: AudioObjectPropertyScope) -> Int {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamConfiguration,
+            mScope: scope,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(deviceId, &address, 0, nil, &dataSize) == noErr,
+              dataSize > 0 else {
+            return 0
+        }
+
+        let rawPtr = UnsafeMutableRawPointer.allocate(
+            byteCount: Int(dataSize),
+            alignment: MemoryLayout<AudioBufferList>.alignment
+        )
+        defer { rawPtr.deallocate() }
+
+        guard AudioObjectGetPropertyData(deviceId, &address, 0, nil, &dataSize, rawPtr) == noErr else {
+            return 0
+        }
+
+        let ablPtr = rawPtr.assumingMemoryBound(to: AudioBufferList.self)
+        let buffers = UnsafeMutableAudioBufferListPointer(ablPtr)
+        var totalChannels = 0
+        for buf in buffers {
+            totalChannels += Int(buf.mNumberChannels)
+        }
+        return totalChannels
+    }
+
+    static func readDataSourceCode(deviceId: AudioDeviceID, scope: AudioObjectPropertyScope) -> UInt32? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDataSource,
+            mScope: scope,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectHasProperty(deviceId, &address) else { return nil }
+        var sourceCode: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(deviceId, &address, 0, nil, &size, &sourceCode) == noErr else {
+            return nil
+        }
+        return sourceCode
+    }
+
+    static func readNominalSampleRate(deviceId: AudioDeviceID) -> Double {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var rate: Float64 = 48_000.0
+        var size = UInt32(MemoryLayout<Float64>.size)
+        guard AudioObjectGetPropertyData(deviceId, &address, 0, nil, &size, &rate) == noErr,
+              rate > 0 else {
+            return 48_000.0
+        }
+        return Double(rate)
+    }
+
+    private static func readVirtualMainVolume(deviceId: AudioDeviceID) -> Float32? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectHasProperty(deviceId, &address) else { return nil }
+        var scalar: Float32 = 1.0
+        var size = UInt32(MemoryLayout<Float32>.size)
+        guard AudioObjectGetPropertyData(deviceId, &address, 0, nil, &size, &scalar) == noErr else {
+            return nil
+        }
+        return scalar
+    }
+
+    private static func isVirtualMainVolumeSettable(deviceId: AudioDeviceID) -> Bool {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectHasProperty(deviceId, &address) else { return false }
+        var settable: DarwinBoolean = false
+        return AudioObjectIsPropertySettable(deviceId, &address, &settable) == noErr && settable.boolValue
+    }
+
+    private static func readScalarVolume(deviceId: AudioDeviceID) -> Float32? {
+        for element: UInt32 in [kAudioObjectPropertyElementMain, 1, 2] {
+            var address = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyVolumeScalar,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: element
+            )
+            guard AudioObjectHasProperty(deviceId, &address) else { continue }
+            var scalar: Float32 = 1.0
+            var size = UInt32(MemoryLayout<Float32>.size)
+            if AudioObjectGetPropertyData(deviceId, &address, 0, nil, &size, &scalar) == noErr {
+                return scalar
+            }
+        }
+        return nil
+    }
+
+    private static func isScalarVolumeSettable(deviceId: AudioDeviceID) -> Bool {
+        for element: UInt32 in [kAudioObjectPropertyElementMain, 1, 2] {
+            var address = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyVolumeScalar,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: element
+            )
+            guard AudioObjectHasProperty(deviceId, &address) else { continue }
+            var settable: DarwinBoolean = false
+            if AudioObjectIsPropertySettable(deviceId, &address, &settable) == noErr && settable.boolValue {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func readHardwareMute(deviceId: AudioDeviceID) -> Bool? {
+        for element: UInt32 in [kAudioObjectPropertyElementMain, 1] {
+            var address = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyMute,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: element
+            )
+            guard AudioObjectHasProperty(deviceId, &address) else { continue }
+            var value: UInt32 = 0
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            if AudioObjectGetPropertyData(deviceId, &address, 0, nil, &size, &value) == noErr {
+                return value != 0
+            }
+        }
+        return nil
+    }
+}
+
+// MARK: - SystemAudioOutputMonitor (Backward-Compatible + Full Catalog & Bidirectional HW Sync)
+
+/// 监听 macOS 默认音频输出切换、全量设备热插拔、硬件音量双向同步与耳机断连防社死保护。
+public final class SystemAudioOutputMonitor {
+    private struct DeviceListenerRegistration {
+        let deviceId: AudioDeviceID
+        let deviceUid: String
+        let addresses: [AudioObjectPropertyAddress]
+        let block: AudioObjectPropertyListenerBlock
+    }
+
     private let reader: SystemAudioOutputReading
+    private let catalogReader: SystemAudioCatalogReading
+    private let attachCoreAudioCatalogListeners: Bool
     private let queue: DispatchQueue
     private let lock = NSLock()
 
+    public let echoGuard: SelfWriteEchoGuard
+
     private var _currentOutput: AudioOutputDeviceInfo?
     private var _onChange: ((AudioOutputDeviceInfo?) -> Void)?
-    private var listenerBlock: AudioObjectPropertyListenerBlock?
 
-    var currentOutput: AudioOutputDeviceInfo? {
+    private var _allEndpoints: [LocalAudioEndpointSnapshot] = []
+    private var _onCatalogChange: (([LocalAudioEndpointSnapshot]) -> Void)?
+    private var _onExternalHardwareVolumeChange: ((String, Int, Bool) -> Void)?
+    private var _onPersonalHeadphoneDisconnected: ((LocalAudioEndpointSnapshot) -> Void)?
+
+    private var defaultOutputListenerBlock: AudioObjectPropertyListenerBlock?
+    private var devicesListListenerBlock: AudioObjectPropertyListenerBlock?
+    private var devicePropertyListeners: [AudioDeviceID: DeviceListenerRegistration] = [:]
+    private var isStarted: Bool = false
+
+    public var currentOutput: AudioOutputDeviceInfo? {
         lock.lock()
         defer { lock.unlock() }
         return _currentOutput
     }
 
-    var onChange: ((AudioOutputDeviceInfo?) -> Void)? {
+    public var onChange: ((AudioOutputDeviceInfo?) -> Void)? {
         get {
             lock.lock()
             defer { lock.unlock() }
@@ -196,13 +926,104 @@ final class SystemAudioOutputMonitor {
         }
     }
 
-    init(
+    /// 过滤掉虚拟环回设备与自身私有聚合设备后的常规发声/麦克风端点列表。
+    public var endpoints: [LocalAudioEndpointSnapshot] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _allEndpoints.filter { !$0.isFilteredFromStandardCatalog }
+    }
+
+    /// 探测到的虚拟环回设备（BlackHole / VB-Cable 等），供虚拟麦桥接与 macOS 13 降级采集使用。
+    public var virtualLoopbackEndpoints: [LocalAudioEndpointSnapshot] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _allEndpoints.filter { $0.isVirtualLoopback && !$0.isPrivateAggregate }
+    }
+
+    public var onCatalogChange: (([LocalAudioEndpointSnapshot]) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onCatalogChange
+        }
+        set {
+            lock.lock()
+            _onCatalogChange = newValue
+            lock.unlock()
+        }
+    }
+
+    /// 收到非自身回显的外部硬件音量/静音操作（如 AirPods 耳机柄、USB 旋钮、系统音量条）时触发。
+    public var onExternalHardwareVolumeChange: ((_ deviceUid: String, _ volumePercent: Int, _ isMuted: Bool) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onExternalHardwareVolumeChange
+        }
+        set {
+            lock.lock()
+            _onExternalHardwareVolumeChange = newValue
+            lock.unlock()
+        }
+    }
+
+    /// 检测到个人耳机设备（AirPods/蓝牙耳机/3.5mm `'hdpn'`/USB 耳机）断连或拔出时立即回调触发防社死保护。
+    public var onPersonalHeadphoneDisconnected: ((LocalAudioEndpointSnapshot) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onPersonalHeadphoneDisconnected
+        }
+        set {
+            lock.lock()
+            _onPersonalHeadphoneDisconnected = newValue
+            lock.unlock()
+        }
+    }
+
+    public static func classifyEndpointKind(
+        name: String,
+        transport: AudioOutputTransportCategory,
+        isInput: Bool,
+        dataSourceCode: UInt32? = nil
+    ) -> AudioEndpointKind {
+        AudioEndpointClassifier.classifyEndpointKind(
+            name: name,
+            transport: transport,
+            isInput: isInput,
+            dataSourceCode: dataSourceCode
+        )
+    }
+
+    public init(
         reader: SystemAudioOutputReading = CoreAudioOutputDeviceReader(),
         queue: DispatchQueue = DispatchQueue(label: "com.midisplay.audio-output-monitor", qos: .utility)
     ) {
         self.reader = reader
+        self.catalogReader = CoreAudioEndpointCatalogReader()
+        self.attachCoreAudioCatalogListeners = (reader is CoreAudioOutputDeviceReader)
+        self.echoGuard = SelfWriteEchoGuard()
         self.queue = queue
         self._currentOutput = reader.readDefaultOutputDevice()
+        if self.attachCoreAudioCatalogListeners {
+            self._allEndpoints = self.catalogReader.readAllEndpoints()
+        }
+    }
+
+    public init(
+        reader: SystemAudioOutputReading,
+        catalogReader: SystemAudioCatalogReading,
+        echoGuard: SelfWriteEchoGuard = SelfWriteEchoGuard(),
+        attachCoreAudioCatalogListeners: Bool = false,
+        queue: DispatchQueue = DispatchQueue(label: "com.midisplay.audio-output-monitor", qos: .utility)
+    ) {
+        self.reader = reader
+        self.catalogReader = catalogReader
+        self.echoGuard = echoGuard
+        self.attachCoreAudioCatalogListeners = attachCoreAudioCatalogListeners
+        self.queue = queue
+        self._currentOutput = reader.readDefaultOutputDevice()
+        self._allEndpoints = catalogReader.readAllEndpoints()
     }
 
     deinit {
@@ -210,7 +1031,7 @@ final class SystemAudioOutputMonitor {
     }
 
     @discardableResult
-    func refresh(notifyIfChanged: Bool = false) -> AudioOutputDeviceInfo? {
+    public func refresh(notifyIfChanged: Bool = false) -> AudioOutputDeviceInfo? {
         let latest = reader.readDefaultOutputDevice()
         let callback: ((AudioOutputDeviceInfo?) -> Void)?
         let didChange: Bool
@@ -225,50 +1046,217 @@ final class SystemAudioOutputMonitor {
         return latest
     }
 
-    func start() {
+    /// 刷新全量设备目录，检测耳机断连/3.5mm 拔出事件并按需同步更新逐设备 CoreAudio 监听。
+    @discardableResult
+    public func refreshCatalog(notifyIfChanged: Bool = true) -> [LocalAudioEndpointSnapshot] {
+        let latestRaw = catalogReader.readAllEndpoints().filter { !$0.isPrivateAggregate }
+
+        let previousRaw: [LocalAudioEndpointSnapshot]
+        let catalogCallback: (([LocalAudioEndpointSnapshot]) -> Void)?
+        let disconnectCallback: ((LocalAudioEndpointSnapshot) -> Void)?
+        let shouldSyncListeners: Bool
+
         lock.lock()
-        if listenerBlock != nil {
+        previousRaw = _allEndpoints
+        let didChange = (previousRaw != latestRaw)
+        _allEndpoints = latestRaw
+        catalogCallback = (notifyIfChanged && didChange) ? _onCatalogChange : nil
+        disconnectCallback = notifyIfChanged ? _onPersonalHeadphoneDisconnected : nil
+        shouldSyncListeners = isStarted && attachCoreAudioCatalogListeners
+        lock.unlock()
+
+        if shouldSyncListeners {
+            reconcilePerDeviceListeners(for: latestRaw)
+        }
+
+        // 检测个人耳机离线或 3.5mm 耳机孔拔出（原为 isPersonalHeadphoneOutput，现消失或 dataSource 切离 'hdpn'）
+        if let disconnectCallback {
+            let latestByUid = Dictionary(uniqueKeysWithValues: latestRaw.map { ($0.deviceUid, $0) })
+            for prev in previousRaw where prev.isPersonalHeadphoneOutput {
+                if let current = latestByUid[prev.deviceUid] {
+                    if !current.isPersonalHeadphoneOutput {
+                        disconnectCallback(prev)
+                    }
+                } else {
+                    disconnectCallback(prev)
+                }
+            }
+        }
+
+        let standardCatalog = latestRaw.filter { !$0.isFilteredFromStandardCatalog }
+        catalogCallback?(standardCatalog)
+        return standardCatalog
+    }
+
+    /// 主动写入指定输出设备的硬件音量，并预先注册 250ms `SelfWriteEchoGuard` 回声抑制令牌。
+    @discardableResult
+    public func setHardwareVolume(
+        deviceUid: String,
+        volumePercent: Int,
+        nowMs: Int64? = nil
+    ) -> Bool {
+        let clamped = max(0, min(100, volumePercent))
+        guard let endpoint = endpointSnapshot(forUid: deviceUid), endpoint.isOutput else {
+            return false
+        }
+        echoGuard.recordSelfWrite(deviceUid: deviceUid, targetVolumePercent: clamped, nowMs: nowMs)
+        return catalogReader.writeHardwareVolume(deviceId: endpoint.deviceId, volumePercent: clamped)
+    }
+
+    /// 主动写入指定输出设备的硬件静音位，并预先注册 250ms `SelfWriteEchoGuard` 回声抑制令牌。
+    @discardableResult
+    public func setHardwareMute(
+        deviceUid: String,
+        muted: Bool,
+        nowMs: Int64? = nil
+    ) -> Bool {
+        guard let endpoint = endpointSnapshot(forUid: deviceUid), endpoint.isOutput else {
+            return false
+        }
+        echoGuard.recordSelfWrite(deviceUid: deviceUid, targetVolumePercent: nil, targetMuted: muted, nowMs: nowMs)
+        return catalogReader.writeHardwareMute(deviceId: endpoint.deviceId, muted: muted)
+    }
+
+    /// 处理单台输出设备上报的硬件音量/静音变更；返回 `true` 表示判定为外部物理操作并已分发回调，`false` 表示自身回显已抑制。
+    @discardableResult
+    public func handleObservedHardwareVolumeChange(
+        deviceUid: String,
+        observedVolumePercent: Int,
+        observedMuted: Bool,
+        nowMs: Int64? = nil
+    ) -> Bool {
+        let clampedVol = max(0, min(100, observedVolumePercent))
+        if echoGuard.shouldSuppressNotification(
+            deviceUid: deviceUid,
+            observedVolumePercent: clampedVol,
+            observedMuted: observedMuted,
+            nowMs: nowMs
+        ) {
+            return false
+        }
+
+        let callback: ((String, Int, Bool) -> Void)?
+        lock.lock()
+        if let idx = _allEndpoints.firstIndex(where: { $0.deviceUid == deviceUid }) {
+            let old = _allEndpoints[idx]
+            _allEndpoints[idx] = LocalAudioEndpointSnapshot(
+                deviceId: old.deviceId,
+                deviceUid: old.deviceUid,
+                name: old.name,
+                isInput: old.isInput,
+                isOutput: old.isOutput,
+                transport: old.transport,
+                dataSourceCode: old.dataSourceCode,
+                inputChannelCount: old.inputChannelCount,
+                outputChannelCount: old.outputChannelCount,
+                channelCount: old.channelCount,
+                nominalSampleRate: old.nominalSampleRate,
+                supportsHardwareVolume: old.supportsHardwareVolume,
+                volumePercent: clampedVol,
+                isMuted: observedMuted,
+                isVirtualLoopback: old.isVirtualLoopback,
+                isPrivateAggregate: old.isPrivateAggregate
+            )
+        }
+        callback = _onExternalHardwareVolumeChange
+        lock.unlock()
+
+        callback?(deviceUid, clampedVol, observedMuted)
+        return true
+    }
+
+    public func endpointSnapshot(forUid deviceUid: String) -> LocalAudioEndpointSnapshot? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _allEndpoints.first(where: { $0.deviceUid == deviceUid })
+    }
+
+    public func start() {
+        lock.lock()
+        if isStarted {
             lock.unlock()
             return
         }
+        isStarted = true
 
-        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+        let defaultBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             self?.refresh(notifyIfChanged: true)
+            if self?.attachCoreAudioCatalogListeners == true {
+                _ = self?.refreshCatalog(notifyIfChanged: true)
+            }
         }
-        var address = Self.defaultOutputPropertyAddress()
-        let status = AudioObjectAddPropertyListenerBlock(
+        var defaultAddr = Self.defaultOutputPropertyAddress()
+        if AudioObjectAddPropertyListenerBlock(
             AudioObjectID(kAudioObjectSystemObject),
-            &address,
+            &defaultAddr,
             queue,
-            block
-        )
-        if status == noErr {
-            listenerBlock = block
+            defaultBlock
+        ) == noErr {
+            defaultOutputListenerBlock = defaultBlock
+        }
+
+        if attachCoreAudioCatalogListeners {
+            let devicesBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                _ = self?.refreshCatalog(notifyIfChanged: true)
+            }
+            var devicesAddr = Self.devicesListPropertyAddress()
+            if AudioObjectAddPropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &devicesAddr,
+                queue,
+                devicesBlock
+            ) == noErr {
+                devicesListListenerBlock = devicesBlock
+            }
         }
         lock.unlock()
 
         _ = refresh(notifyIfChanged: false)
+        if attachCoreAudioCatalogListeners {
+            _ = refreshCatalog(notifyIfChanged: false)
+        }
     }
 
-    func stop() {
+    public func stop() {
         lock.lock()
-        guard let block = listenerBlock else {
-            lock.unlock()
-            return
-        }
-        listenerBlock = nil
+        let defaultBlock = defaultOutputListenerBlock
+        let devicesBlock = devicesListListenerBlock
+        let perDevice = Array(devicePropertyListeners.values)
+        defaultOutputListenerBlock = nil
+        devicesListListenerBlock = nil
+        devicePropertyListeners.removeAll()
+        isStarted = false
         lock.unlock()
 
-        var address = Self.defaultOutputPropertyAddress()
-        _ = AudioObjectRemovePropertyListenerBlock(
-            AudioObjectID(kAudioObjectSystemObject),
-            &address,
-            queue,
-            block
-        )
+        if let defaultBlock {
+            var defaultAddr = Self.defaultOutputPropertyAddress()
+            _ = AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &defaultAddr,
+                queue,
+                defaultBlock
+            )
+        }
+
+        if let devicesBlock {
+            var devicesAddr = Self.devicesListPropertyAddress()
+            _ = AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &devicesAddr,
+                queue,
+                devicesBlock
+            )
+        }
+
+        for reg in perDevice {
+            for addr in reg.addresses {
+                var copy = addr
+                _ = AudioObjectRemovePropertyListenerBlock(reg.deviceId, &copy, queue, reg.block)
+            }
+        }
     }
 
-    func shouldCaptureExternalMonitorVolume(
+    public func shouldCaptureExternalMonitorVolume(
         mode: AudioVolumeRoutingMode,
         cursorOnExternalMonitor: Bool,
         monitorSupportsVolume: Bool
@@ -281,9 +1269,127 @@ final class SystemAudioOutputMonitor {
         )
     }
 
+    // MARK: Private CoreAudio Listener Management
+
+    private func reconcilePerDeviceListeners(for endpoints: [LocalAudioEndpointSnapshot]) {
+        let activeOutputs = endpoints.filter { $0.isOutput && !$0.isFilteredFromStandardCatalog }
+        let activeIds = Set(activeOutputs.map(\.deviceId))
+
+        var toRemove: [DeviceListenerRegistration] = []
+        var toAdd: [LocalAudioEndpointSnapshot] = []
+
+        lock.lock()
+        for (devId, reg) in devicePropertyListeners where !activeIds.contains(devId) {
+            toRemove.append(reg)
+            devicePropertyListeners.removeValue(forKey: devId)
+        }
+        for ep in activeOutputs where devicePropertyListeners[ep.deviceId] == nil {
+            toAdd.append(ep)
+        }
+        lock.unlock()
+
+        for reg in toRemove {
+            for addr in reg.addresses {
+                var copy = addr
+                _ = AudioObjectRemovePropertyListenerBlock(reg.deviceId, &copy, queue, reg.block)
+            }
+        }
+
+        for ep in toAdd {
+            let devId = ep.deviceId
+            let devUid = ep.deviceUid
+            let candidateAddresses: [AudioObjectPropertyAddress] = [
+                AudioObjectPropertyAddress(
+                    mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+                    mScope: kAudioDevicePropertyScopeOutput,
+                    mElement: kAudioObjectPropertyElementMain
+                ),
+                AudioObjectPropertyAddress(
+                    mSelector: kAudioDevicePropertyVolumeScalar,
+                    mScope: kAudioDevicePropertyScopeOutput,
+                    mElement: kAudioObjectPropertyElementMain
+                ),
+                AudioObjectPropertyAddress(
+                    mSelector: kAudioDevicePropertyMute,
+                    mScope: kAudioDevicePropertyScopeOutput,
+                    mElement: kAudioObjectPropertyElementMain
+                ),
+                AudioObjectPropertyAddress(
+                    mSelector: kAudioDevicePropertyDataSource,
+                    mScope: kAudioDevicePropertyScopeOutput,
+                    mElement: kAudioObjectPropertyElementMain
+                ),
+            ]
+
+            let block: AudioObjectPropertyListenerBlock = { [weak self] numAddresses, addressesPtr in
+                guard let self else { return }
+                var sawDataSourceChange = false
+                var sawVolumeOrMuteChange = false
+                for i in 0..<Int(numAddresses) {
+                    let sel = addressesPtr[i].mSelector
+                    if sel == kAudioDevicePropertyDataSource {
+                        sawDataSourceChange = true
+                    } else if sel == kAudioHardwareServiceDeviceProperty_VirtualMainVolume
+                        || sel == kAudioDevicePropertyVolumeScalar
+                        || sel == kAudioDevicePropertyMute {
+                        sawVolumeOrMuteChange = true
+                    }
+                }
+                if sawDataSourceChange {
+                    _ = self.refreshCatalog(notifyIfChanged: true)
+                }
+                if sawVolumeOrMuteChange {
+                    let (vol, muted, _) = self.catalogReader.readEndpointVolumeAndMute(deviceId: devId)
+                    _ = self.handleObservedHardwareVolumeChange(
+                        deviceUid: devUid,
+                        observedVolumePercent: vol,
+                        observedMuted: muted
+                    )
+                }
+            }
+
+            var registeredAddresses: [AudioObjectPropertyAddress] = []
+            for addr in candidateAddresses {
+                var copy = addr
+                if AudioObjectHasProperty(devId, &copy),
+                   AudioObjectAddPropertyListenerBlock(devId, &copy, queue, block) == noErr {
+                    registeredAddresses.append(copy)
+                }
+            }
+
+            if !registeredAddresses.isEmpty {
+                let reg = DeviceListenerRegistration(
+                    deviceId: devId,
+                    deviceUid: devUid,
+                    addresses: registeredAddresses,
+                    block: block
+                )
+                lock.lock()
+                if isStarted {
+                    devicePropertyListeners[devId] = reg
+                    lock.unlock()
+                } else {
+                    lock.unlock()
+                    for addr in registeredAddresses {
+                        var copy = addr
+                        _ = AudioObjectRemovePropertyListenerBlock(devId, &copy, queue, block)
+                    }
+                }
+            }
+        }
+    }
+
     private static func defaultOutputPropertyAddress() -> AudioObjectPropertyAddress {
         AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+    }
+
+    private static func devicesListPropertyAddress() -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )

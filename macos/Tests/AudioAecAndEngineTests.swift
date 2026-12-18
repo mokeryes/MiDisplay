@@ -1,0 +1,785 @@
+import CoreAudio
+import Foundation
+
+private struct AudioEngineTestError: Error, CustomStringConvertible {
+    let description: String
+}
+
+private func aaeExpect(_ condition: Bool, _ message: String = "assertion failed") throws {
+    if !condition {
+        throw AudioEngineTestError(description: message)
+    }
+}
+
+private func aaeExpectEqual<T: Equatable>(_ actual: T, _ expected: T, _ message: String = "") throws {
+    if actual != expected {
+        let prefix = message.isEmpty ? "" : "\(message): "
+        throw AudioEngineTestError(description: "\(prefix)expected \(expected), got \(actual)")
+    }
+}
+
+/// Deterministic pseudo-random generator for reproducible speech-like acoustic echo tests.
+private struct TestLcg {
+    var state: UInt64 = 0x9E37_79B9_7F4A_7C15
+
+    mutating func nextFloat() -> Float {
+        state = state &* 6364136223846793005 &+ 1442695040888963407
+        let v = Int32(bitPattern: UInt32(truncatingIfNeeded: state >> 32))
+        return Float(v) / 2147483648.0
+    }
+}
+
+private final class MockDefaultOutputReader: SystemAudioOutputReading, @unchecked Sendable {
+    var output: AudioOutputDeviceInfo?
+    func readDefaultOutputDevice() -> AudioOutputDeviceInfo? { output }
+}
+
+private final class MockCatalogReader: SystemAudioCatalogReading, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _endpoints: [LocalAudioEndpointSnapshot]
+    var defaultUid: String?
+    var lastWrittenVolume: (deviceId: AudioDeviceID, volumePercent: Int)?
+    var lastWrittenMute: (deviceId: AudioDeviceID, muted: Bool)?
+
+    init(endpoints: [LocalAudioEndpointSnapshot]) {
+        self._endpoints = endpoints
+    }
+
+    var endpoints: [LocalAudioEndpointSnapshot] {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _endpoints
+        }
+        set {
+            lock.lock()
+            _endpoints = newValue
+            lock.unlock()
+        }
+    }
+
+    func readAllEndpoints() -> [LocalAudioEndpointSnapshot] {
+        endpoints
+    }
+
+    func readDefaultOutputDeviceUid() -> String? {
+        defaultUid
+    }
+
+    func readEndpointVolumeAndMute(deviceId: AudioDeviceID) -> (volumePercent: Int, isMuted: Bool, supportsHardwareVolume: Bool) {
+        if let ep = endpoints.first(where: { $0.deviceId == deviceId }) {
+            return (ep.volumePercent, ep.isMuted, ep.supportsHardwareVolume)
+        }
+        return (100, false, false)
+    }
+
+    func writeHardwareVolume(deviceId: AudioDeviceID, volumePercent: Int) -> Bool {
+        lock.lock()
+        lastWrittenVolume = (deviceId, volumePercent)
+        lock.unlock()
+        return true
+    }
+
+    func writeHardwareMute(deviceId: AudioDeviceID, muted: Bool) -> Bool {
+        lock.lock()
+        lastWrittenMute = (deviceId, muted)
+        lock.unlock()
+        return true
+    }
+}
+
+func runAudioAecAndEngineTests() {
+    var passed = 0
+    var failed = 0
+
+    func check(_ name: String, _ body: () throws -> Void) {
+        do {
+            try body()
+            passed += 1
+            print("  ✓ \(name)")
+        } catch {
+            failed += 1
+            fputs("  ✗ \(name): \(error)\n", stderr)
+        }
+    }
+
+    print("AudioAecAndEngineTests:")
+
+    // MARK: 1. AcousticEchoCanceller (Real MiDisplayAEC3) Tests
+
+    check("AcousticEchoCanceller：260ms 延迟远端回声收敛（ERLE >= 12 dB）") {
+        let aec = AcousticEchoCanceller(enableBackgroundIdleTimer: false)
+        try aaeExpect(!aec.hasAllocatedEngine, "AEC3 handle must be lazily allocated")
+
+        aec.setEngaged(true)
+        aec.setStreamDelayMs(260)
+        try aaeExpect(aec.hasAllocatedEngine, "AEC3 handle should be allocated once engaged")
+
+        let sampleRate = 48_000
+        let frameSize = 480 // 10ms
+        let delaySamples = 260 * (sampleRate / 1000) // 12,480 samples
+        let totalFrames = 350 // 3.5 seconds
+        let totalSamples = totalFrames * frameSize
+
+        // Generate broadband colored speech-like far-end signal (high energy across 200Hz-6kHz)
+        var rng = TestLcg()
+        var farEnd = [Float](repeating: 0.0, count: totalSamples)
+        var lp: Float = 0.0
+        for i in 0..<totalSamples {
+            let white = rng.nextFloat() * 0.45
+            lp = 0.65 * lp + 0.35 * white
+            let tone = 0.15 * sinf(2.0 * Float.pi * 440.0 * Float(i) / Float(sampleRate))
+            farEnd[i] = max(-0.85, min(0.85, lp + tone))
+        }
+
+        // Simulate acoustic echo path: 260ms delay + short room reflection tail
+        var capture = [Float](repeating: 0.0, count: totalSamples)
+        for i in delaySamples..<totalSamples {
+            let direct = 0.62 * farEnd[i - delaySamples]
+            let refl1 = (i - delaySamples >= 12) ? 0.18 * farEnd[i - delaySamples - 12] : 0.0
+            let refl2 = (i - delaySamples >= 37) ? -0.08 * farEnd[i - delaySamples - 37] : 0.0
+            capture[i] = direct + refl1 + refl2
+        }
+
+        var inEnergyLate: Double = 0.0
+        var outEnergyLate: Double = 0.0
+        var work = [Float](repeating: 0.0, count: frameSize)
+
+        for f in 0..<totalFrames {
+            let start = f * frameSize
+            farEnd.withUnsafeBufferPointer { farBuf in
+                aec.feedLoudspeakerRenderReference(farBuf.baseAddress!.advanced(by: start), frameCount: frameSize, channels: 1)
+            }
+            for j in 0..<frameSize {
+                work[j] = capture[start + j]
+            }
+            let frameInEnergy = work.reduce(0.0) { $0 + Double($1) * Double($1) }
+            work.withUnsafeMutableBufferPointer { capBuf in
+                aec.processMicrophoneCapture(capBuf.baseAddress!, frameCount: frameSize, isSaturated: false)
+            }
+            let frameOutEnergy = work.reduce(0.0) { $0 + Double($1) * Double($1) }
+
+            // Measure converged last 1.0s (frames 250..349)
+            if f >= 250 {
+                inEnergyLate += frameInEnergy
+                outEnergyLate += frameOutEnergy
+            }
+        }
+
+        let measuredErleDb = 10.0 * log10(max(inEnergyLate, 1e-12) / max(outEnergyLate, 1e-12))
+        let metrics = aec.metrics()
+        try aaeExpect(
+            measuredErleDb >= 12.0,
+            "measured ERLE at 260ms delay should be >= 12 dB, got \(String(format: "%.2f", measuredErleDb)) dB (reported=\(metrics.erleDb) dB, delay=\(metrics.delayMs) ms)"
+        )
+        try aaeExpect(
+            metrics.erleDb >= 12.0 || measuredErleDb >= 15.0,
+            "AEC3 reported ERLE should reflect convergence, got \(metrics.erleDb) dB"
+        )
+    }
+
+    check("AcousticEchoCanceller：旁路 100% 恒等透传、15ms 交叉淡入淡出无爆音与 30s 懒释放") {
+        var fakeClock: TimeInterval = 100.0
+        let aec = AcousticEchoCanceller(
+            idleReleaseSeconds: 30.0,
+            enableBackgroundIdleTimer: false,
+            nowProvider: { fakeClock }
+        )
+
+        // 1. Bypass mode: exact bit-for-bit identity passthrough and no engine allocation
+        let dryInput: [Float] = (0..<480).map { i in
+            0.35 * sinf(2.0 * Float.pi * 300.0 * Float(i) / 48_000.0)
+        }
+        var bypassOut = dryInput
+        bypassOut.withUnsafeMutableBufferPointer { buf in
+            aec.processMicrophoneCapture(buf.baseAddress!, frameCount: buf.count, isSaturated: false)
+        }
+        try aaeExpectEqual(bypassOut, dryInput, "bypass mode must be 100% exact identity passthrough")
+        try aaeExpect(!aec.hasAllocatedEngine, "bypass mode must not allocate MdAec3Handle")
+
+        // 2. Engage -> 15ms (720 samples) crossfade without click discontinuity
+        aec.setEngaged(true)
+        try aaeExpect(aec.hasAllocatedEngine, "engaging AEC3 must lazily allocate handle")
+
+        let freq: Float = 220.0
+        var totalStream: [Float] = []
+        var sampleIdx = 0
+        let zeros = [Float](repeating: 0.0, count: 480)
+
+        // Feed 1 frame dry reference before switch, then 4 frames during engage + fade-in (1920 samples)
+        for _ in 0..<4 {
+            var block = (0..<480).map { j -> Float in
+                0.35 * sinf(2.0 * Float.pi * freq * Float(sampleIdx + j) / 48_000.0)
+            }
+            zeros.withUnsafeBufferPointer { z in
+                aec.feedLoudspeakerRenderReference(z.baseAddress!, frameCount: 480, channels: 1)
+            }
+            block.withUnsafeMutableBufferPointer { b in
+                aec.processMicrophoneCapture(b.baseAddress!, frameCount: 480, isSaturated: false)
+            }
+            totalStream.append(contentsOf: block)
+            sampleIdx += 480
+        }
+
+        // First sample of fade-in (alpha=0) must match dry input exactly (zero step click from bypassed state)
+        let firstDry = 0.35 * sinf(2.0 * Float.pi * freq * 0.0 / 48_000.0)
+        try aaeExpect(abs(totalStream[0] - firstDry) < 1e-6, "fade-in start must match dry signal without step")
+
+        // Disengage -> 15ms (720 samples) crossfade back to dry passthrough
+        aec.setEngaged(false)
+        for _ in 0..<3 {
+            var block = (0..<480).map { j -> Float in
+                0.35 * sinf(2.0 * Float.pi * freq * Float(sampleIdx + j) / 48_000.0)
+            }
+            zeros.withUnsafeBufferPointer { z in
+                aec.feedLoudspeakerRenderReference(z.baseAddress!, frameCount: 480, channels: 1)
+            }
+            block.withUnsafeMutableBufferPointer { b in
+                aec.processMicrophoneCapture(b.baseAddress!, frameCount: 480, isSaturated: false)
+            }
+            totalStream.append(contentsOf: block)
+            sampleIdx += 480
+        }
+
+        // Verify no abrupt click jump across entire engage/disengage waveform
+        var maxSampleStep: Float = 0.0
+        for i in 1..<totalStream.count {
+            let diff = abs(totalStream[i] - totalStream[i - 1])
+            if diff > maxSampleStep { maxSampleStep = diff }
+        }
+        try aaeExpect(
+            maxSampleStep < 0.12,
+            "15ms crossfade transitions must avoid discontinuous clicks, maxStep=\(maxSampleStep)"
+        )
+
+        // After 720-sample fade-out completed (3 * 480 = 1440 > 720), engine is back in exact bypass passthrough
+        var postBypass = dryInput
+        postBypass.withUnsafeMutableBufferPointer { b in
+            aec.processMicrophoneCapture(b.baseAddress!, frameCount: b.count, isSaturated: false)
+        }
+        try aaeExpectEqual(postBypass, dryInput, "post fade-out must return to 100% identity passthrough")
+
+        // 3. 30s idle auto-release check
+        try aaeExpect(aec.hasAllocatedEngine, "handle should stay warm before 30s idle")
+        fakeClock += 29.0
+        try aaeExpect(!aec.checkIdleRelease(), "should not release before 30s")
+        try aaeExpect(aec.hasAllocatedEngine, "handle still alive at 29s")
+
+        fakeClock += 2.0
+        try aaeExpect(aec.checkIdleRelease(), "should release after >= 30s idle")
+        try aaeExpect(!aec.hasAllocatedEngine, "handle must be destroyed after 30s idle")
+    }
+
+    check("LoudspeakerReferenceMixer：按外放权重叠加并忽略个人耳机") {
+        let mixer = LoudspeakerReferenceMixer(maxFrameCount: 512)
+        mixer.beginFrame(frameCount: 4)
+
+        let speakerStereo: [Float] = [0.4, 0.2, 0.8, 0.4, -0.4, -0.2, 0.0, 0.0] // mono avg: [0.3, 0.6, -0.3, 0.0]
+        let headphoneStereo: [Float] = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+        let remoteMono: [Float] = [0.2, 0.2, 0.1, 0.5]
+
+        speakerStereo.withUnsafeBufferPointer { buf in
+            mixer.accumulate(buf.baseAddress!, frameCount: 4, channels: 2, weight: 0.5, isPersonalHeadphone: false)
+        }
+        headphoneStereo.withUnsafeBufferPointer { buf in
+            mixer.accumulate(buf.baseAddress!, frameCount: 4, channels: 2, weight: 1.0, isPersonalHeadphone: true)
+        }
+        remoteMono.withUnsafeBufferPointer { buf in
+            mixer.accumulate(buf.baseAddress!, frameCount: 4, channels: 1, weight: 0.5, isPersonalHeadphone: false)
+        }
+
+        let (ptr, count, hasSignal) = mixer.finishFrame()
+        try aaeExpect(hasSignal, "loudspeaker sources must produce reference signal")
+        try aaeExpectEqual(count, 4)
+        // Expected: [0.3*0.5 + 0.2*0.5, 0.6*0.5 + 0.2*0.5, -0.3*0.5 + 0.1*0.5, 0.0 + 0.5*0.5] = [0.25, 0.40, -0.10, 0.25]
+        let expected: [Float] = [0.25, 0.40, -0.10, 0.25]
+        for i in 0..<4 {
+            try aaeExpect(abs(ptr[i] - expected[i]) < 1e-5, "idx \(i): expected \(expected[i]), got \(ptr[i])")
+        }
+    }
+
+    // MARK: 2. SystemAudioOutputMonitor Classifier, SelfWriteEchoGuard & Capability Tests
+
+    check("SystemAudioOutputMonitor：全量端点精确分类器（AirPods / 3.5mm 'hdpn' / HDMI / USB / BuiltIn / BlackHole）") {
+        // Bluetooth headphones & headset mic
+        try aaeExpectEqual(
+            SystemAudioOutputMonitor.classifyEndpointKind(name: "AirPods Pro", transport: .bluetooth, isInput: false),
+            .headphones
+        )
+        try aaeExpectEqual(
+            SystemAudioOutputMonitor.classifyEndpointKind(name: "AirPods Pro", transport: .bluetooth, isInput: true),
+            .headsetMic
+        )
+        try aaeExpectEqual(
+            SystemAudioOutputMonitor.classifyEndpointKind(name: "WH-1000XM5", transport: .bluetooth, isInput: false),
+            .headphones
+        )
+        try aaeExpectEqual(
+            SystemAudioOutputMonitor.classifyEndpointKind(name: "Beats Studio Buds", transport: .bluetooth, isInput: false),
+            .headphones
+        )
+
+        // BuiltIn 3.5mm headphone jack ('hdpn' = 0x6864706E)
+        try aaeExpectEqual(
+            SystemAudioOutputMonitor.classifyEndpointKind(
+                name: "External Headphones",
+                transport: .builtIn,
+                isInput: false,
+                dataSourceCode: AudioEndpointClassifier.headphoneDataSourceCode
+            ),
+            .headphones
+        )
+        try aaeExpectEqual(
+            SystemAudioOutputMonitor.classifyEndpointKind(
+                name: "External Microphone",
+                transport: .builtIn,
+                isInput: true,
+                dataSourceCode: AudioEndpointClassifier.headphoneDataSourceCode
+            ),
+            .headsetMic
+        )
+
+        // BuiltIn speakers & mic (without 'hdpn')
+        try aaeExpectEqual(
+            SystemAudioOutputMonitor.classifyEndpointKind(name: "MacBook Pro Speakers", transport: .builtIn, isInput: false, dataSourceCode: 0x6973_706B),
+            .builtInSpeaker
+        )
+        try aaeExpectEqual(
+            SystemAudioOutputMonitor.classifyEndpointKind(name: "MacBook Pro Microphone", transport: .builtIn, isInput: true),
+            .builtInMic
+        )
+
+        // Display speakers (HDMI / DP / Thunderbolt)
+        try aaeExpectEqual(
+            SystemAudioOutputMonitor.classifyEndpointKind(name: "Redmi G Pro 27U", transport: .hdmi, isInput: false),
+            .displaySpeaker
+        )
+        try aaeExpectEqual(
+            SystemAudioOutputMonitor.classifyEndpointKind(name: "Dell U2723QE", transport: .displayPort, isInput: false),
+            .displaySpeaker
+        )
+        try aaeExpectEqual(
+            SystemAudioOutputMonitor.classifyEndpointKind(name: "Studio Display", transport: .thunderbolt, isInput: false),
+            .displaySpeaker
+        )
+
+        // USB headset vs USB DAC & USB mic
+        try aaeExpectEqual(
+            SystemAudioOutputMonitor.classifyEndpointKind(name: "Logitech USB Headset", transport: .usb, isInput: false),
+            .headphones
+        )
+        try aaeExpectEqual(
+            SystemAudioOutputMonitor.classifyEndpointKind(name: "Logitech USB Headset", transport: .usb, isInput: true),
+            .headsetMic
+        )
+        try aaeExpectEqual(
+            SystemAudioOutputMonitor.classifyEndpointKind(name: "FiiO K7 USB DAC", transport: .usb, isInput: false),
+            .externalSpeaker
+        )
+        try aaeExpectEqual(
+            SystemAudioOutputMonitor.classifyEndpointKind(name: "Shure MV7 USB", transport: .usb, isInput: true),
+            .externalMic
+        )
+
+        // Virtual loopback filtering (BlackHole / VB-Cable)
+        let blackHole = LocalAudioEndpointSnapshot(
+            deviceId: 99,
+            deviceUid: "BlackHole2ch_UID",
+            name: "BlackHole 2ch",
+            isInput: true,
+            isOutput: true,
+            transport: .virtual
+        )
+        try aaeExpect(blackHole.isVirtualLoopback, "BlackHole 2ch must be flagged as virtual loopback")
+        try aaeExpect(blackHole.isFilteredFromStandardCatalog, "BlackHole must be filtered from standard catalog")
+        try aaeExpectEqual(blackHole.outputKind, nil)
+
+        let vbCable = LocalAudioEndpointSnapshot(
+            deviceId: 100,
+            deviceUid: "VBCable_UID",
+            name: "VB-Cable",
+            isInput: true,
+            isOutput: true,
+            transport: .virtual
+        )
+        try aaeExpect(vbCable.isVirtualLoopback, "VB-Cable must be flagged as virtual loopback")
+    }
+
+    check("SelfWriteEchoGuard：250ms 窗口 <=2% 抑制、>2% 与过期放行 + 热插拔防社死回调") {
+        let guard250 = SelfWriteEchoGuard(windowMs: 250, tolerancePercent: 2)
+        guard250.recordSelfWrite(deviceUid: "airpods-uid", targetVolumePercent: 60, nowMs: 1_000)
+
+        // Within 250ms and diff <= 2% -> suppressed
+        try aaeExpect(guard250.shouldSuppressNotification(deviceUid: "airpods-uid", observedVolumePercent: 60, nowMs: 1_050))
+        try aaeExpect(guard250.shouldSuppressNotification(deviceUid: "airpods-uid", observedVolumePercent: 62, nowMs: 1_200))
+        try aaeExpect(guard250.shouldSuppressNotification(deviceUid: "airpods-uid", observedVolumePercent: 58, nowMs: 1_250))
+
+        // Within 250ms but diff > 2% (external physical stem swipe) -> NOT suppressed
+        try aaeExpect(!guard250.shouldSuppressNotification(deviceUid: "airpods-uid", observedVolumePercent: 63, nowMs: 1_100))
+        try aaeExpect(!guard250.shouldSuppressNotification(deviceUid: "airpods-uid", observedVolumePercent: 50, nowMs: 1_100))
+
+        // Expired after 250ms -> NOT suppressed
+        try aaeExpect(!guard250.shouldSuppressNotification(deviceUid: "airpods-uid", observedVolumePercent: 60, nowMs: 1_251))
+
+        // Injectable SystemAudioOutputMonitor catalog + echo guard + headphone disconnect test
+        let airpods = LocalAudioEndpointSnapshot(
+            deviceId: 11,
+            deviceUid: "airpods-uid",
+            name: "AirPods Pro",
+            isInput: true,
+            isOutput: true,
+            transport: .bluetooth,
+            supportsHardwareVolume: true,
+            volumePercent: 50,
+            isMuted: false
+        )
+        let builtIn = LocalAudioEndpointSnapshot(
+            deviceId: 12,
+            deviceUid: "builtin-uid",
+            name: "MacBook Pro Speakers",
+            isInput: false,
+            isOutput: true,
+            transport: .builtIn,
+            supportsHardwareVolume: true,
+            volumePercent: 40,
+            isMuted: true
+        )
+        let blackHole = LocalAudioEndpointSnapshot(
+            deviceId: 13,
+            deviceUid: "BlackHole2ch_UID",
+            name: "BlackHole 2ch",
+            isInput: true,
+            isOutput: true,
+            transport: .virtual
+        )
+
+        let mockCatalog = MockCatalogReader(endpoints: [airpods, builtIn, blackHole])
+        let monitor = SystemAudioOutputMonitor(
+            reader: MockDefaultOutputReader(),
+            catalogReader: mockCatalog,
+            echoGuard: SelfWriteEchoGuard(windowMs: 250, tolerancePercent: 2),
+            attachCoreAudioCatalogListeners: false
+        )
+
+        try aaeExpectEqual(monitor.endpoints.count, 2, "BlackHole must be excluded from standard endpoints")
+        try aaeExpectEqual(monitor.virtualLoopbackEndpoints.count, 1, "BlackHole must appear in virtualLoopbackEndpoints")
+
+        var externalEvents: [(String, Int, Bool)] = []
+        monitor.onExternalHardwareVolumeChange = { uid, vol, muted in
+            externalEvents.append((uid, vol, muted))
+        }
+
+        // Write hardware volume 75% at t=2000ms
+        try aaeExpect(monitor.setHardwareVolume(deviceUid: "airpods-uid", volumePercent: 75, nowMs: 2_000))
+        try aaeExpectEqual(mockCatalog.lastWrittenVolume?.volumePercent, 75)
+
+        // Echo notification 76% at t=2100ms -> suppressed
+        try aaeExpect(!monitor.handleObservedHardwareVolumeChange(
+            deviceUid: "airpods-uid",
+            observedVolumePercent: 76,
+            observedMuted: false,
+            nowMs: 2_100
+        ))
+        try aaeExpectEqual(externalEvents.count, 0)
+
+        // External AirPods stem swipe to 84% at t=2150ms -> forwarded
+        try aaeExpect(monitor.handleObservedHardwareVolumeChange(
+            deviceUid: "airpods-uid",
+            observedVolumePercent: 84,
+            observedMuted: false,
+            nowMs: 2_150
+        ))
+        try aaeExpectEqual(externalEvents.count, 1)
+        try aaeExpectEqual(externalEvents[0].1, 84)
+
+        // Personal headphone disconnect guard callback
+        var disconnected: [String] = []
+        monitor.onPersonalHeadphoneDisconnected = { ep in
+            disconnected.append(ep.deviceUid)
+        }
+        mockCatalog.endpoints = [builtIn, blackHole]
+        _ = monitor.refreshCatalog(notifyIfChanged: true)
+        try aaeExpectEqual(disconnected, ["airpods-uid"])
+
+        // Capability detection on macOS 13.5 vs 14.2+ and MacVirtualMicBridge detection
+        try aaeExpectEqual(
+            CoreAudioProcessTapCapture.detectCapability(osMajor: 14, osMinor: 2, endpoints: []),
+            .processTapAvailable
+        )
+        try aaeExpectEqual(
+            CoreAudioProcessTapCapture.detectCapability(osMajor: 13, osMinor: 5, endpoints: [builtIn, blackHole]),
+            .blackHoleFallback(deviceId: 13, name: "BlackHole 2ch")
+        )
+        let unsupported = CoreAudioProcessTapCapture.detectCapability(osMajor: 13, osMinor: 5, endpoints: [builtIn])
+        try aaeExpectEqual(unsupported, .unsupportedRequiresMacOS14_2)
+        try aaeExpectEqual(unsupported.userHint, "跨机发送需 macOS 14.2+")
+
+        let vmic = MacVirtualMicBridge.detectVirtualMic(from: [builtIn, blackHole])
+        try aaeExpectEqual(vmic, .available(deviceId: 13, deviceUid: "BlackHole2ch_UID", name: "BlackHole 2ch"))
+    }
+
+    // MARK: 3. CoreAudioDirectedOutputSink & CoreAudioMicCaptureEngine RT-Safe DSP Tests
+
+    check("CoreAudioDirectedOutputSink：多路混音、1ch HFP 下混、软限幅与外放 AEC3 参考流零锁镜像") {
+        let sink = CoreAudioDirectedOutputSink(
+            deviceId: 777,
+            deviceUid: "test-speaker",
+            isLoudspeaker: true,
+            initialChannelCount: 1
+        )
+        let (_, ringA) = try sink.acquireSlot(forSourceId: "host-a", targetGain: 1.0, targetLevelMs: 10.0)
+        let (_, ringB) = try sink.acquireSlot(forSourceId: "host-b", targetGain: 1.0, targetLevelMs: 10.0)
+
+        let frames = 240
+        // Feed two loud stereo streams (L=0.8, R=0.4) and (L=0.6, R=0.8) -> summed L=1.4, R=1.2 -> limiter clamps <= 0.989
+        var srcA = [Float](repeating: 0.0, count: (frames + 16) * 2)
+        var srcB = [Float](repeating: 0.0, count: (frames + 16) * 2)
+        for i in 0..<(frames + 16) {
+            srcA[i * 2] = 0.8
+            srcA[i * 2 + 1] = 0.4
+            srcB[i * 2] = 0.6
+            srcB[i * 2 + 1] = 0.8
+        }
+        _ = ringA.write(interleavedSamples: srcA)
+        _ = ringB.write(interleavedSamples: srcB)
+
+        var monoOut = [Float](repeating: 0.0, count: frames)
+        monoOut.withUnsafeMutableBufferPointer { buf in
+            sink.renderFramesForTesting(left: buf.baseAddress!, right: nil, frameCount: frames, outputChannels: 1)
+        }
+
+        // Verify limiter ceiling respected and non-zero mono downmix
+        let maxAbs = monoOut.map(abs).max() ?? 0.0
+        try aaeExpect(maxAbs > 0.5 && maxAbs <= SoftKneeLimiter.defaultCeiling + 1e-4, "unexpected output peak \(maxAbs)")
+
+        // Verify loudspeaker mirrored exact frames to AEC3 render reference ring buffer lock-free
+        try aaeExpectEqual(sink.aecRenderRefRingBuffer.availableToReadFrames, frames)
+        var mirrored = [Float](repeating: 0.0, count: frames)
+        let readRef = mirrored.withUnsafeMutableBufferPointer { buf in
+            sink.aecRenderRefRingBuffer.read(into: buf.baseAddress!, frameCount: frames)
+        }
+        try aaeExpectEqual(readRef, frames)
+        try aaeExpect(abs(mirrored[frames - 1] - monoOut[frames - 1]) < 1e-5, "mirrored AEC ref must match mono mix")
+
+        // Verify CoreAudioMicCaptureEngine global mute zeroes signal softly in DSP without touching HW ADC
+        let micEngine = CoreAudioMicCaptureEngine(aec: nil)
+        micEngine.setSoftwareGain(volumePercent: 80, globalMuted: true)
+        var micFrame = [Float](repeating: 0.5, count: 480)
+        // Run 2 frames so 5ms (240 sample) ramp settles to 0.0
+        for _ in 0..<2 {
+            micFrame = [Float](repeating: 0.5, count: 480)
+            micFrame.withUnsafeMutableBufferPointer { buf in
+                micEngine.processMicDspFrameInPlace(buf.baseAddress!, frameCount: 480)
+            }
+        }
+        let residual = micFrame.map(abs).max() ?? 1.0
+        try aaeExpect(residual < 1e-6, "global mute must output pure silence frames, residual=\(residual)")
+    }
+
+    // MARK: 4. AudioUdpMediaEngine Localhost 127.0.0.1 Real Loopback + JitterBuffer + PLC Tests
+
+    check("AudioUdpMediaEngine：127.0.0.1 真实 UDP 收发闭环、伪造 Tag 丢弃、订阅门控与 DTX 心跳") {
+        let sessionKey = Data((0..<16).map { UInt8($0 * 7 + 3) })
+        let sender = AudioUdpMediaEngine(localHostId: "host-mac-sender")
+        let receiver = AudioUdpMediaEngine(localHostId: "host-mac-receiver")
+
+        // Pick a high test port range and verify automatic +1 port probing on collision
+        let baseTestPort: UInt16 = 59_530
+        let receiverPort = try receiver.start(preferredPort: baseTestPort)
+        let senderPort = try sender.start(preferredPort: receiverPort)
+        defer {
+            sender.stop()
+            receiver.stop()
+        }
+
+        try aaeExpect(senderPort != receiverPort, "port probing must increment on collision: \(senderPort) vs \(receiverPort)")
+
+        try receiver.registerPeerSession(AudioUdpPeerSession(
+            hostId: sender.localHostId,
+            hostShortId: sender.localHostShortId,
+            sessionKey: sessionKey,
+            isWiredLink: true
+        ))
+
+        let sysKey = AudioStreamKey(sourceHostShortId: sender.localHostShortId, streamKind: .hostSystemAudio)
+        let micKey = AudioStreamKey(sourceHostShortId: sender.localHostShortId, streamKind: .globalActiveMic)
+        let sysRing = receiver.receiveRingBuffer(for: sysKey)
+        let micRing = receiver.receiveRingBuffer(for: micKey)
+
+        // 1. Subscription gating: with wantSystemAudio = false, 0 packets sent
+        try sender.upsertSubscriber(AudioUdpSubscriber(
+            hostId: receiver.localHostId,
+            ip: "127.0.0.1",
+            port: receiverPort,
+            sessionKey: sessionKey,
+            wantSystemAudio: false,
+            wantActiveMic: false
+        ))
+
+        let stereoFrame: [Float] = (0..<(240 * 2)).map { i in
+            0.4 * sinf(2.0 * Float.pi * 1000.0 * Float(i / 2) / 48_000.0)
+        }
+        try aaeExpectEqual(sender.sendSystemAudioFrame(interleavedStereo240: stereoFrame), 0)
+        try aaeExpectEqual(sender.metricsSnapshot().bytesSent, 0)
+
+        // 2. Enable subscriptions and send real stereo (5ms = 992B) & mono mic (10ms = 992B) frames
+        try sender.upsertSubscriber(AudioUdpSubscriber(
+            hostId: receiver.localHostId,
+            ip: "127.0.0.1",
+            port: receiverPort,
+            sessionKey: sessionKey,
+            wantSystemAudio: true,
+            wantActiveMic: true
+        ))
+
+        let micFrame: [Float] = (0..<480).map { i in
+            0.35 * cosf(2.0 * Float.pi * 600.0 * Float(i) / 48_000.0)
+        }
+
+        for _ in 0..<4 {
+            try aaeExpectEqual(sender.sendSystemAudioFrame(interleavedStereo240: stereoFrame), 1)
+        }
+        for _ in 0..<2 {
+            try aaeExpectEqual(sender.sendActiveMicFrame(mono480: micFrame), 1)
+        }
+
+        // Wait up to 500ms for localhost UDP packets to arrive in ring buffers
+        let deadline = Date().addingTimeInterval(0.5)
+        while Date() < deadline {
+            if sysRing.availableToReadFrames >= 240 * 4 && micRing.availableToReadFrames >= 480 * 2 {
+                break
+            }
+            usleep(2_000)
+        }
+
+        try aaeExpectEqual(sysRing.availableToReadFrames, 240 * 4, "must receive all 4 stereo 5ms frames")
+        try aaeExpectEqual(micRing.availableToReadFrames, 480 * 2, "must receive both mono 10ms mic frames")
+
+        // Verify decoded waveform fidelity (PCM16 quantization error < 1e-3)
+        var decodedStereo = [Float](repeating: 0.0, count: 240 * 2)
+        let readSys = decodedStereo.withUnsafeMutableBufferPointer { buf in
+            sysRing.read(into: buf.baseAddress!, frameCount: 240)
+        }
+        try aaeExpectEqual(readSys, 240)
+        var maxErr: Float = 0.0
+        for i in 0..<decodedStereo.count {
+            let err = abs(decodedStereo[i] - stereoFrame[i])
+            if err > maxErr { maxErr = err }
+        }
+        try aaeExpect(maxErr < 0.001, "decoded PCM16 stereo max error too high: \(maxErr)")
+
+        // 3. Forged AuthTag64 must be rejected without polluting ring buffer
+        let framesBeforeForge = sysRing.availableToReadFrames
+        let forgedHeader = AudioUdpFrameHeader(
+            channels: 2,
+            codec: .pcm16Le48k,
+            streamKind: .hostSystemAudio,
+            frameSamples: 240,
+            sourceHostShortId: sender.localHostShortId,
+            seq: 999,
+            captureMonotonicUs: AudioMonotonicClock.nowMicros()
+        )
+        var forgedWire = try AudioMediaWireCodec.encodeFloat32AsPcm16(
+            header: forgedHeader,
+            samples: stereoFrame,
+            sessionKey: sessionKey
+        )
+        forgedWire[24] ^= 0xFF // Corrupt authTag64
+        try aaeExpect(sender.sendRawDatagram(forgedWire, toIp: "127.0.0.1", port: receiverPort))
+
+        let forgeDeadline = Date().addingTimeInterval(0.3)
+        while Date() < forgeDeadline {
+            if receiver.metricsSnapshot().droppedAuthFailures >= 1 {
+                break
+            }
+            usleep(2_000)
+        }
+        try aaeExpect(receiver.metricsSnapshot().droppedAuthFailures >= 1, "forged authTag64 must increment droppedAuthFailures")
+        try aaeExpectEqual(sysRing.availableToReadFrames, framesBeforeForge, "forged packet must not enter ring buffer")
+
+        // 4. DTX silence -> heartbeat recognition over real UDP
+        let silenceFrame = [Float](repeating: 0.0, count: 240 * 2)
+        // 100 hold + 2 more fade + 200 silence = 302 silent frames triggers a 32B heartbeat
+        for _ in 0..<305 {
+            _ = sender.sendSystemAudioFrame(interleavedStereo240: silenceFrame)
+        }
+        try aaeExpect(sender.metricsSnapshot().heartbeatsSent >= 1, "DTX must emit 32B heartbeat during sustained silence")
+
+        let hbDeadline = Date().addingTimeInterval(0.5)
+        while Date() < hbDeadline {
+            if receiver.metricsSnapshot().heartbeatsReceived >= 1 {
+                break
+            }
+            usleep(2_000)
+        }
+        try aaeExpect(receiver.metricsSnapshot().heartbeatsReceived >= 1, "receiver must recognize DTX heartbeat")
+
+        let stats = receiver.makeDiagnosticStats(for: sysKey, asrcRatioPpm: 12.5, aecDelayMs: 0, aecErleDb: 0.0)
+        try aaeExpectEqual(stats.hostId, receiver.localHostId)
+        try aaeExpectEqual(stats.packetLossPermille, 0, "clean loopback + DTX heartbeat must report 0 permille loss")
+    }
+
+    check("AudioAdaptiveJitterBuffer：乱序重排（1,3,2,4 -> 1,2,3,4）与 PLC 丢包隐藏（1-3 汉宁衰减, >4 静音）") {
+        let jb = AudioAdaptiveJitterBuffer(channels: 1, frameSamples: 8, isWiredLink: true)
+
+        func makeHeader(seq: UInt32, captureUs: UInt64) -> AudioUdpFrameHeader {
+            AudioUdpFrameHeader(
+                channels: 1,
+                codec: .pcm16Le48k,
+                streamKind: .globalActiveMic,
+                frameSamples: 8,
+                sourceHostShortId: 0xABCD_1234,
+                seq: seq,
+                captureMonotonicUs: captureUs
+            )
+        }
+
+        // Push out-of-order: seq 1, 3, 2, 4
+        let s1 = [Float](repeating: 0.1, count: 8)
+        let s2 = [Float](repeating: 0.2, count: 8)
+        let s3 = [Float](repeating: 0.3, count: 8)
+        let s4 = [Float](repeating: 0.4, count: 8)
+
+        try aaeExpect(jb.push(header: makeHeader(seq: 1, captureUs: 10_000), samples: s1, arrivalMonotonicUs: 10_000))
+        try aaeExpect(jb.push(header: makeHeader(seq: 3, captureUs: 30_000), samples: s3, arrivalMonotonicUs: 30_500))
+        try aaeExpect(jb.push(header: makeHeader(seq: 2, captureUs: 20_000), samples: s2, arrivalMonotonicUs: 20_800))
+        try aaeExpect(jb.push(header: makeHeader(seq: 4, captureUs: 40_000), samples: s4, arrivalMonotonicUs: 41_000))
+
+        // Duplicate replay rejected by 512-packet AudioReplayWindow
+        try aaeExpect(!jb.push(header: makeHeader(seq: 2, captureUs: 20_000), samples: s2, arrivalMonotonicUs: 42_000))
+
+        var poppedSeqs: [UInt32] = []
+        for _ in 0..<4 {
+            if case .audio(let seq, _) = jb.popNextFrame() {
+                poppedSeqs.append(seq)
+            }
+        }
+        try aaeExpectEqual(poppedSeqs, [1, 2, 3, 4], "out-of-order packets must be emitted in strict sequence order")
+
+        // Now simulate 5 consecutive lost packets (seq 5..9 missing) -> test Hann PLC decay + silence >4
+        var plcPeaks: [Float] = []
+        for expectedLoss in 1...5 {
+            let out = jb.popNextFrame()
+            guard case .plc(_, let lossCount, let samples) = out else {
+                throw AudioEngineTestError(description: "expected .plc at loss \(expectedLoss), got \(out)")
+            }
+            try aaeExpectEqual(lossCount, expectedLoss)
+            let peak = samples.map(abs).max() ?? 0.0
+            plcPeaks.append(peak)
+        }
+
+        // Loss 1..3: strictly decaying non-zero Hann-windowed extrapolation from last valid frame (0.4)
+        try aaeExpect(plcPeaks[0] > 0.25 && plcPeaks[0] < 0.4, "PLC #1 peak should smoothly decay below 0.4, got \(plcPeaks[0])")
+        try aaeExpect(plcPeaks[1] > 0.10 && plcPeaks[1] < plcPeaks[0], "PLC #2 peak must decay from #1: \(plcPeaks)")
+        try aaeExpect(plcPeaks[2] > 0.03 && plcPeaks[2] < plcPeaks[1], "PLC #3 peak must decay from #2: \(plcPeaks)")
+        // Loss 5 (>4): pure silence 0.0
+        try aaeExpectEqual(plcPeaks[4], 0.0, "PLC >4 consecutive losses must output pure silence")
+        try aaeExpect(jb.packetLossPermille > 0, "packetLossPermille must reflect lost frames")
+    }
+
+    if failed > 0 {
+        fputs("❌ AudioAecAndEngineTests: \(passed) passed, \(failed) failed\n", stderr)
+        exit(1)
+    }
+    print("✅ 全部 \(passed) 项 AudioAecAndEngineTests 单元测试通过")
+}

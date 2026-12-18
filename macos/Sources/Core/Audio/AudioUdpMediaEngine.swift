@@ -1,0 +1,1357 @@
+import Darwin
+import Foundation
+
+// MARK: - UDP Media Engine Types & Errors (§6.2 - §6.3)
+
+public enum AudioUdpMediaError: Error, Equatable, CustomStringConvertible, Sendable {
+    case socketCreateFailed(Int32)
+    case bindFailedAllPorts(basePort: UInt16, attempts: Int, lastErrno: Int32)
+    case invalidSessionKey(Int)
+    case invalidAddress(String)
+    case notStarted
+
+    public var description: String {
+        switch self {
+        case .socketCreateFailed(let err):
+            return "UDP socket creation failed: errno=\(err)"
+        case .bindFailedAllPorts(let basePort, let attempts, let err):
+            return "failed to bind UDP ports \(basePort)..<\(Int(basePort) + attempts): errno=\(err)"
+        case .invalidSessionKey(let count):
+            return "invalid 128-bit session key byte count: \(count)"
+        case .invalidAddress(let ip):
+            return "invalid peer IP address: \(ip)"
+        case .notStarted:
+            return "AudioUdpMediaEngine is not started"
+        }
+    }
+}
+
+public struct AudioStreamKey: Hashable, Equatable, Sendable {
+    public let sourceHostShortId: UInt32
+    public let streamKind: AudioStreamKind
+
+    public init(sourceHostShortId: UInt32, streamKind: AudioStreamKind) {
+        self.sourceHostShortId = sourceHostShortId
+        self.streamKind = streamKind
+    }
+}
+
+public struct AudioUdpSubscriber: Equatable, Sendable {
+    public let hostId: String
+    public let ip: String
+    public let port: UInt16
+    public let sessionKey: Data
+    public var wantSystemAudio: Bool
+    public var wantActiveMic: Bool
+
+    public init(
+        hostId: String,
+        ip: String,
+        port: UInt16,
+        sessionKey: Data,
+        wantSystemAudio: Bool,
+        wantActiveMic: Bool
+    ) {
+        self.hostId = hostId
+        self.ip = ip
+        self.port = port
+        self.sessionKey = sessionKey
+        self.wantSystemAudio = wantSystemAudio
+        self.wantActiveMic = wantActiveMic
+    }
+}
+
+public struct AudioUdpPeerSession: Equatable, Sendable {
+    public let hostId: String
+    public let hostShortId: UInt32
+    public let sessionKey: Data
+    public let isWiredLink: Bool
+
+    public init(
+        hostId: String,
+        hostShortId: UInt32,
+        sessionKey: Data,
+        isWiredLink: Bool = true
+    ) {
+        self.hostId = hostId
+        self.hostShortId = hostShortId
+        self.sessionKey = sessionKey
+        self.isWiredLink = isWiredLink
+    }
+}
+
+public struct AudioUdpEngineMetrics: Equatable, Sendable {
+    public let packetsSent: UInt64
+    public let bytesSent: UInt64
+    public let heartbeatsSent: UInt64
+    public let packetsReceived: UInt64
+    public let heartbeatsReceived: UInt64
+    public let droppedInvalidMagic: UInt64
+    public let droppedUnknownPeer: UInt64
+    public let droppedAuthFailures: UInt64
+    public let droppedReplays: UInt64
+}
+
+// MARK: - Monotonic Microsecond Clock Helper
+
+public enum AudioMonotonicClock {
+    private static let timebase: mach_timebase_info_data_t = {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        if info.denom == 0 {
+            info.numer = 1
+            info.denom = 1
+        }
+        return info
+    }()
+
+    public static func nowMicros() -> UInt64 {
+        let ticks = mach_continuous_time()
+        let nanos = (ticks / UInt64(timebase.denom)) &* UInt64(timebase.numer)
+            &+ ((ticks % UInt64(timebase.denom)) &* UInt64(timebase.numer)) / UInt64(timebase.denom)
+        return nanos / 1_000
+    }
+}
+
+// MARK: - Adaptive Jitter Buffer, Out-of-Order Reorderer, PLC & RFC 3550 Telemetry (§6.2)
+
+/// 自适应抖动缓冲 + 乱序重排 + 丢包隐藏（PLC）+ RFC 3550 抖动与丢包千分比遥测。
+/// - 有线链路（$J < 1.5\text{ ms}$）：目标水位 `10 ms`；
+/// - 优质 Wi-Fi（$1.5 \le J < 6\text{ ms}$）：目标水位 `20–25 ms`；
+/// - 拥塞 Wi-Fi（$J \ge 6\text{ ms}$）：动态爬升至 `35–60 ms`；
+/// - 丢包隐藏（PLC）：连续丢包 1–3 包执行上一帧尾部汉宁窗衰减外推，>4 包平滑切静音。
+public final class AudioAdaptiveJitterBuffer {
+    public enum PopOutput: Equatable, Sendable {
+        case audio(seq: UInt32, samples: [Float])
+        case plc(seq: UInt32, consecutiveLoss: Int, samples: [Float])
+        case dtxSilence(samples: [Float])
+        case empty
+    }
+
+    private struct BufferedPacket {
+        let seq: UInt32
+        let isDtxHeartbeat: Bool
+        let samples: [Float]
+    }
+
+    public static let maxReorderSlots: Int = 64
+    public static let dtxWakeupFadeInFrames: Int = 96 // 2ms @ 48 kHz
+
+    public let channels: Int
+    public let frameSamples: Int
+    public var isWiredLink: Bool
+
+    public private(set) var targetLevelMs: Double
+    public private(set) var jitterMs: Double = 0.0
+    public private(set) var inDtxSilence: Bool = false
+    public private(set) var lastHeartbeatUs: UInt64 = 0
+    public private(set) var totalReceivedAudioPackets: UInt64 = 0
+    public private(set) var totalLostAudioPackets: UInt64 = 0
+    public private(set) var totalHeartbeatsReceived: UInt64 = 0
+    public private(set) var consecutiveLostPackets: Int = 0
+
+    private var replayWindow = AudioReplayWindow()
+    private var reorderQueue: [UInt32: BufferedPacket] = [:]
+    private var nextExpectedSeq: UInt32?
+    private var lastValidFrame: [Float]
+    private var needWakeupFadeIn: Bool = false
+
+    // RFC 3550 interarrival jitter state
+    private var lastArrivalUs: UInt64?
+    private var lastSenderCaptureUs: UInt64?
+
+    public var packetLossPermille: Int {
+        let total = totalReceivedAudioPackets + totalLostAudioPackets
+        guard total > 0 else { return 0 }
+        let ratio = (Double(totalLostAudioPackets) * 1000.0) / Double(total)
+        return max(0, min(1000, Int(ratio.rounded())))
+    }
+
+    public var bufferedPacketCount: Int {
+        reorderQueue.count
+    }
+
+    public var reorderHoldDepth: Int {
+        if isWiredLink && jitterMs < 1.5 {
+            return 2
+        } else if jitterMs < 6.0 {
+            return 4
+        } else {
+            return 6
+        }
+    }
+
+    public init(
+        channels: Int,
+        frameSamples: Int,
+        isWiredLink: Bool = true
+    ) {
+        self.channels = max(1, min(2, channels))
+        self.frameSamples = max(1, frameSamples)
+        self.isWiredLink = isWiredLink
+        self.targetLevelMs = isWiredLink ? 10.0 : 22.0
+        self.lastValidFrame = Array(repeating: 0.0, count: self.frameSamples * self.channels)
+    }
+
+    public func reset() {
+        replayWindow.reset()
+        reorderQueue.removeAll()
+        nextExpectedSeq = nil
+        jitterMs = 0.0
+        inDtxSilence = false
+        needWakeupFadeIn = false
+        lastHeartbeatUs = 0
+        totalReceivedAudioPackets = 0
+        totalLostAudioPackets = 0
+        totalHeartbeatsReceived = 0
+        consecutiveLostPackets = 0
+        lastArrivalUs = nil
+        lastSenderCaptureUs = nil
+        targetLevelMs = isWiredLink ? 10.0 : 22.0
+        for i in 0..<lastValidFrame.count {
+            lastValidFrame[i] = 0.0
+        }
+    }
+
+    /// 入队一帧已通过 `authTag64` 校验的媒体包，执行 512 包防重放、RFC 3550 抖动估算与乱序槽插入。
+    /// 返回 `false` 表示该包为重放/过旧包已丢弃。
+    @discardableResult
+    public func push(
+        header: AudioUdpFrameHeader,
+        samples: [Float],
+        arrivalMonotonicUs: UInt64 = AudioMonotonicClock.nowMicros()
+    ) -> Bool {
+        guard replayWindow.accept(seq: header.seq) else {
+            return false
+        }
+
+        // Update RFC 3550 interarrival jitter for non-heartbeat audio packets
+        if !header.isDtxHeartbeat {
+            updateRfc3550Jitter(
+                arrivalUs: arrivalMonotonicUs,
+                captureUs: header.captureMonotonicUs
+            )
+            updateAdaptiveTargetLevel()
+            totalReceivedAudioPackets &+= 1
+        } else {
+            totalHeartbeatsReceived &+= 1
+            lastHeartbeatUs = arrivalMonotonicUs
+        }
+
+        if nextExpectedSeq == nil {
+            nextExpectedSeq = header.seq
+        }
+
+        // Reject packets already consumed by playout cursor
+        if let expected = nextExpectedSeq {
+            let delta = Int32(bitPattern: header.seq &- expected)
+            if delta < 0 {
+                return true // Accepted by replay window, but arrived too late for playout
+            }
+            if delta > Int32(Self.maxReorderSlots) {
+                // Large discontinuity / sender restart -> resync cursor cleanly
+                reorderQueue.removeAll()
+                nextExpectedSeq = header.seq
+            }
+        }
+
+        reorderQueue[header.seq] = BufferedPacket(
+            seq: header.seq,
+            isDtxHeartbeat: header.isDtxHeartbeat,
+            samples: samples
+        )
+
+        // Bound reorder map size defensively
+        if reorderQueue.count > Self.maxReorderSlots, let expected = nextExpectedSeq {
+            reorderQueue = reorderQueue.filter { seq, _ in
+                let d = Int32(bitPattern: seq &- expected)
+                return d >= 0 && d < Int32(Self.maxReorderSlots)
+            }
+        }
+        return true
+    }
+
+    /// 弹出当前应当播放的下一有序帧（若发生丢包则执行 PLC 汉宁窗外推或平滑静音）。
+    public func popNextFrame() -> PopOutput {
+        guard let expected = nextExpectedSeq else {
+            return .empty
+        }
+
+        if let pkt = reorderQueue.removeValue(forKey: expected) {
+            nextExpectedSeq = expected &+ 1
+            if pkt.isDtxHeartbeat {
+                inDtxSilence = true
+                needWakeupFadeIn = true
+                consecutiveLostPackets = 0
+                return .dtxSilence(samples: Array(repeating: 0.0, count: frameSamples * channels))
+            }
+
+            consecutiveLostPackets = 0
+            inDtxSilence = false
+            var outSamples = pkt.samples
+            if outSamples.count != frameSamples * channels {
+                outSamples = normalizedFrame(outSamples)
+            }
+            if needWakeupFadeIn {
+                applyWakeupFadeIn(&outSamples)
+                needWakeupFadeIn = false
+            }
+            lastValidFrame = outSamples
+            return .audio(seq: pkt.seq, samples: outSamples)
+        }
+
+        if inDtxSilence {
+            // In DTX silence, waiting for next wakeup packet or heartbeat without recording packet loss
+            if let earliestFuture = earliestBufferedSeq(after: expected) {
+                // Sender resumed after DTX silence (e.g., heartbeat seq skipped or new burst arrived)
+                nextExpectedSeq = earliestFuture
+                return popNextFrame()
+            }
+            return .dtxSilence(samples: Array(repeating: 0.0, count: frameSamples * channels))
+        }
+
+        // Expected packet is missing -> perform PLC
+        nextExpectedSeq = expected &+ 1
+        consecutiveLostPackets += 1
+        totalLostAudioPackets &+= 1
+        let concealed = generatePlcFrame(consecutiveLoss: consecutiveLostPackets)
+        return .plc(seq: expected, consecutiveLoss: consecutiveLostPackets, samples: concealed)
+    }
+
+    /// 在实时接收循环中冲刷已就绪的连续有序帧（乱序窗口未满时保留等待重排，超深时自动触发 PLC 推进）。
+    public func drainReadyFrames() -> [PopOutput] {
+        guard var expected = nextExpectedSeq else { return [] }
+        var outputs: [PopOutput] = []
+
+        while true {
+            if reorderQueue[expected] != nil {
+                outputs.append(popNextFrame())
+                guard let next = nextExpectedSeq else { break }
+                expected = next
+                continue
+            }
+
+            // If we have buffered future packets far enough ahead (>= reorderHoldDepth),
+            // declare the missing packet(s) lost and conceal via PLC so playout never stalls.
+            if let highestFuture = highestBufferedSeq(after: expected) {
+                let span = Int(Int32(bitPattern: highestFuture &- expected))
+                if span >= reorderHoldDepth {
+                    outputs.append(popNextFrame())
+                    guard let next = nextExpectedSeq else { break }
+                    expected = next
+                    continue
+                }
+            }
+            break
+        }
+        return outputs
+    }
+
+    // MARK: Private RFC 3550 & PLC Algorithms
+
+    private func updateRfc3550Jitter(arrivalUs: UInt64, captureUs: UInt64) {
+        if let prevArrival = lastArrivalUs, let prevCapture = lastSenderCaptureUs {
+            let arrivalDiffMs = Double(Int64(bitPattern: arrivalUs &- prevArrival)) / 1000.0
+            let captureDiffMs = Double(Int64(bitPattern: captureUs &- prevCapture)) / 1000.0
+            let transitDiff = abs(arrivalDiffMs - captureDiffMs)
+            // Ignore pathological jump > 500ms (e.g. wakeup after long DTX pause)
+            if transitDiff < 500.0 {
+                jitterMs += (transitDiff - jitterMs) / 16.0
+            }
+        }
+        lastArrivalUs = arrivalUs
+        lastSenderCaptureUs = captureUs
+    }
+
+    private func updateAdaptiveTargetLevel() {
+        let desired: Double
+        if isWiredLink && jitterMs < 1.5 {
+            desired = 10.0
+        } else if jitterMs < 6.0 {
+            let t = max(0.0, min(1.0, (jitterMs - 1.5) / 4.5))
+            desired = 20.0 + t * 5.0 // 20..25ms
+        } else {
+            desired = min(60.0, 35.0 + (jitterMs - 6.0) * 2.5) // 35..60ms
+        }
+
+        // Fast climb on congestion, gentle decay on calm periods
+        if desired > targetLevelMs {
+            targetLevelMs = 0.7 * targetLevelMs + 0.3 * desired
+        } else {
+            targetLevelMs = 0.96 * targetLevelMs + 0.04 * desired
+        }
+    }
+
+    /// 丢包隐藏（PLC）：
+    /// - 1..3 包连续丢包：使用上一有效帧做汉宁窗半周期平滑衰减外推；
+    /// - 4 包：极低尾音过渡归零；
+    /// - >4 包：纯净 0.0 静音。
+    private func generatePlcFrame(consecutiveLoss: Int) -> [Float] {
+        let totalSamples = frameSamples * channels
+        if consecutiveLoss > 4 {
+            return Array(repeating: 0.0, count: totalSamples)
+        }
+        if consecutiveLoss == 4 {
+            // Smooth final fade from residual to exact silence
+            var out = Array(repeating: Float(0.0), count: totalSamples)
+            let residualScale: Float = 0.12
+            for f in 0..<frameSamples {
+                let progress = Double(f + 1) / Double(frameSamples)
+                let hann = Float(0.5 * (1.0 + cos(Double.pi * progress))) * residualScale
+                let base = f * channels
+                for c in 0..<channels {
+                    out[base + c] = lastValidFrame[base + c] * hann
+                }
+            }
+            return out
+        }
+
+        // Consecutive loss 1..3: Hann-windowed damped extrapolation
+        var out = Array(repeating: Float(0.0), count: totalSamples)
+        let startScale: Float
+        let endScale: Float
+        switch consecutiveLoss {
+        case 1:
+            startScale = 0.85
+            endScale = 0.55
+        case 2:
+            startScale = 0.55
+            endScale = 0.28
+        default: // 3
+            startScale = 0.28
+            endScale = 0.12
+        }
+
+        for f in 0..<frameSamples {
+            let progress = Double(f) / Double(max(1, frameSamples - 1))
+            let hannBlend = Float(0.5 * (1.0 + cos(Double.pi * progress))) // 1 -> 0
+            let gain = endScale + (startScale - endScale) * hannBlend
+            let base = f * channels
+            for c in 0..<channels {
+                out[base + c] = lastValidFrame[base + c] * gain
+            }
+        }
+        return out
+    }
+
+    private func applyWakeupFadeIn(_ samples: inout [Float]) {
+        let fadeFrames = min(Self.dtxWakeupFadeInFrames, samples.count / channels)
+        guard fadeFrames > 0 else { return }
+        for f in 0..<fadeFrames {
+            let progress = Double(f + 1) / Double(fadeFrames)
+            let gain = Float(0.5 * (1.0 - cos(Double.pi * progress)))
+            let base = f * channels
+            for c in 0..<channels {
+                samples[base + c] *= gain
+            }
+        }
+    }
+
+    private func normalizedFrame(_ samples: [Float]) -> [Float] {
+        let expectedCount = frameSamples * channels
+        if samples.count == expectedCount { return samples }
+        var out = Array(repeating: Float(0.0), count: expectedCount)
+        let copyCount = min(expectedCount, samples.count)
+        for i in 0..<copyCount {
+            out[i] = samples[i]
+        }
+        return out
+    }
+
+    private func earliestBufferedSeq(after base: UInt32) -> UInt32? {
+        var best: UInt32?
+        var bestDelta: Int32 = Int32.max
+        for seq in reorderQueue.keys {
+            let d = Int32(bitPattern: seq &- base)
+            if d >= 0 && d < bestDelta {
+                bestDelta = d
+                best = seq
+            }
+        }
+        return best
+    }
+
+    private func highestBufferedSeq(after base: UInt32) -> UInt32? {
+        var best: UInt32?
+        var bestDelta: Int32 = -1
+        for seq in reorderQueue.keys {
+            let d = Int32(bitPattern: seq &- base)
+            if d >= 0 && d > bestDelta {
+                bestDelta = d
+                best = seq
+            }
+        }
+        return best
+    }
+}
+
+// MARK: - AudioUdpMediaEngine (Dual-Stack UDP 49530 + DTX + Subscription Gating + Receive Pipeline)
+
+/// 独立跨机音频媒体面 UDP 引擎（§6.2–§6.3）：
+/// - 双栈 POSIX UDP Socket（默认 `49530`，冲突自动顺延最多 16 个端口，`NET_SERVICE_TYPE_VO` + `IPTOS_LOWDELAY`）；
+/// - 发送端按需订阅门控（无订阅者 0 字节发送）、立体声 5ms（240 样本 = 992B < 1280B MTU）/ 麦克风 10ms（480 样本 = 992B）、DTX 静音停发与 1000ms 32B 心跳；
+/// - 接收端 `.userInteractive` 高优先级接收循环：校验 `MDA1` + 常量时间 `authTag64` + 512 包防重放 + 自适应抖动缓冲与 PLC → 写入每流 `LockFreeAudioRingBuffer`。
+public final class AudioUdpMediaEngine {
+    public static let defaultPort: UInt16 = PeerWireConstants.udpAudioMediaPort // 49530
+    public static let maxPortProbeAttempts: Int = 16
+    public static let systemAudioFrameSamples: Int = 240  // 5ms @ 48 kHz, 2ch => 992B
+    public static let micAudioFrameSamples: Int = 480     // 10ms @ 48 kHz, 1ch => 992B
+    public static let maxDatagramBytes: Int = 2048
+
+    private final class ReceiveStreamState {
+        let key: AudioStreamKey
+        let jitterBuffer: AudioAdaptiveJitterBuffer
+        var ringBuffer: LockFreeAudioRingBuffer
+
+        init(key: AudioStreamKey, isWiredLink: Bool, ringBuffer: LockFreeAudioRingBuffer) {
+            self.key = key
+            let channels = (key.streamKind == .hostSystemAudio) ? 2 : 1
+            let frameSamples = (key.streamKind == .hostSystemAudio)
+                ? AudioUdpMediaEngine.systemAudioFrameSamples
+                : AudioUdpMediaEngine.micAudioFrameSamples
+            self.jitterBuffer = AudioAdaptiveJitterBuffer(
+                channels: channels,
+                frameSamples: frameSamples,
+                isWiredLink: isWiredLink
+            )
+            self.ringBuffer = ringBuffer
+        }
+    }
+
+    public let localHostId: String
+    public let localHostShortId: UInt32
+
+    private let lock = NSLock()
+    private var socketFd: Int32 = -1
+    private var isDualStackIPv6: Bool = false
+    private var _boundPort: UInt16 = 0
+    private var _isRunning: Bool = false
+
+    private var receiveThread: Thread?
+    private let stopFlag: UnsafeMutablePointer<Int32>
+
+    // Sender state
+    private var subscribers: [String: AudioUdpSubscriber] = [:]
+    private var systemAudioSeq: UInt32 = 0
+    private var micAudioSeq: UInt32 = 0
+    private var systemDtx = AudioDtxDetector(
+        silenceHoldFrames: 100,       // 500ms @ 5ms/frame
+        fadeOutFrames: 3,
+        heartbeatIntervalFrames: 200  // 1000ms @ 5ms/frame
+    )
+    private var micDtx = AudioDtxDetector(
+        silenceHoldFrames: 50,        // 500ms @ 10ms/frame
+        fadeOutFrames: 3,
+        heartbeatIntervalFrames: 100  // 1000ms @ 10ms/frame
+    )
+
+    // Receiver state
+    private var peersByShortId: [UInt32: AudioUdpPeerSession] = [:]
+    private var receiveStreams: [AudioStreamKey: ReceiveStreamState] = [:]
+
+    // Telemetry counters
+    private var packetsSent: UInt64 = 0
+    private var bytesSent: UInt64 = 0
+    private var heartbeatsSent: UInt64 = 0
+    private var packetsReceived: UInt64 = 0
+    private var heartbeatsReceived: UInt64 = 0
+    private var droppedInvalidMagic: UInt64 = 0
+    private var droppedUnknownPeer: UInt64 = 0
+    private var droppedAuthFailures: UInt64 = 0
+    private var droppedReplays: UInt64 = 0
+
+    // Optional observer callbacks (off RT audio callback thread)
+    private var _onHeartbeatReceived: ((AudioStreamKey, UInt32) -> Void)?
+    private var _onFrameDecoded: ((AudioStreamKey, UInt32, Int) -> Void)?
+
+    public var boundPort: UInt16 {
+        lock.lock()
+        defer { lock.unlock() }
+        return _boundPort
+    }
+
+    public var isRunning: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isRunning
+    }
+
+    public var onHeartbeatReceived: ((AudioStreamKey, UInt32) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onHeartbeatReceived
+        }
+        set {
+            lock.lock()
+            _onHeartbeatReceived = newValue
+            lock.unlock()
+        }
+    }
+
+    public var onFrameDecoded: ((AudioStreamKey, UInt32, Int) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onFrameDecoded
+        }
+        set {
+            lock.lock()
+            _onFrameDecoded = newValue
+            lock.unlock()
+        }
+    }
+
+    public init(localHostId: String, localHostShortId: UInt32? = nil) {
+        self.localHostId = localHostId
+        self.localHostShortId = localHostShortId ?? AudioHostShortId.derive(from: localHostId)
+        self.stopFlag = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
+        self.stopFlag.initialize(to: 0)
+    }
+
+    deinit {
+        stop()
+        stopFlag.deinitialize(count: 1)
+        stopFlag.deallocate()
+    }
+
+    // MARK: Socket Lifecycle
+
+    /// 绑定双栈 UDP Socket（优先 `preferredPort`，若被占自动顺延最多 16 个端口）并启动高优先级接收线程。
+    @discardableResult
+    public func start(preferredPort: UInt16 = AudioUdpMediaEngine.defaultPort) throws -> UInt16 {
+        lock.lock()
+        if _isRunning {
+            let port = _boundPort
+            lock.unlock()
+            return port
+        }
+        lock.unlock()
+
+        let (fd, actualPort, dualStack) = try bindDualStackUdpSocket(
+            preferredPort: preferredPort,
+            maxAttempts: Self.maxPortProbeAttempts
+        )
+
+        lock.lock()
+        socketFd = fd
+        _boundPort = actualPort
+        isDualStackIPv6 = dualStack
+        _isRunning = true
+        stopFlag.pointee = 0
+        OSMemoryBarrier()
+
+        let thread = Thread { [weak self] in
+            self?.receiveLoop(fd: fd)
+        }
+        thread.name = "com.midisplay.audio-udp-rx.\(actualPort)"
+        thread.qualityOfService = .userInteractive
+        receiveThread = thread
+        lock.unlock()
+
+        thread.start()
+        return actualPort
+    }
+
+    public func stop() {
+        lock.lock()
+        guard _isRunning || socketFd >= 0 else {
+            lock.unlock()
+            return
+        }
+        _isRunning = false
+        stopFlag.pointee = 1
+        OSMemoryBarrier()
+        let fd = socketFd
+        socketFd = -1
+        _boundPort = 0
+        let thread = receiveThread
+        receiveThread = nil
+        lock.unlock()
+
+        if fd >= 0 {
+            Darwin.shutdown(fd, SHUT_RDWR)
+            Darwin.close(fd)
+        }
+
+        if let thread {
+            let deadline = Date().addingTimeInterval(0.3)
+            while !thread.isFinished && Date() < deadline {
+                usleep(2_000)
+            }
+        }
+    }
+
+    // MARK: Peer & Subscription Management
+
+    public func upsertSubscriber(_ subscriber: AudioUdpSubscriber) throws {
+        guard subscriber.sessionKey.count == AudioMediaWireCodec.sessionKeyByteCount else {
+            throw AudioUdpMediaError.invalidSessionKey(subscriber.sessionKey.count)
+        }
+        lock.lock()
+        subscribers[subscriber.hostId] = subscriber
+        lock.unlock()
+    }
+
+    public func removeSubscriber(hostId: String) {
+        lock.lock()
+        subscribers.removeValue(forKey: hostId)
+        lock.unlock()
+    }
+
+    public func registerPeerSession(_ session: AudioUdpPeerSession) throws {
+        guard session.sessionKey.count == AudioMediaWireCodec.sessionKeyByteCount else {
+            throw AudioUdpMediaError.invalidSessionKey(session.sessionKey.count)
+        }
+        lock.lock()
+        peersByShortId[session.hostShortId] = session
+        for (key, state) in receiveStreams where key.sourceHostShortId == session.hostShortId {
+            state.jitterBuffer.isWiredLink = session.isWiredLink
+        }
+        lock.unlock()
+    }
+
+    public func unregisterPeerSession(hostShortId: UInt32) {
+        lock.lock()
+        peersByShortId.removeValue(forKey: hostShortId)
+        receiveStreams = receiveStreams.filter { $0.key.sourceHostShortId != hostShortId }
+        lock.unlock()
+    }
+
+    /// 绑定或获取某远端音频流的无锁接收环形缓冲区（可直接绑定至 `CoreAudioDirectedOutputSink` 的音源槽）。
+    @discardableResult
+    public func attachReceiveRingBuffer(
+        _ ringBuffer: LockFreeAudioRingBuffer,
+        for key: AudioStreamKey
+    ) -> LockFreeAudioRingBuffer {
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = receiveStreams[key] {
+            existing.ringBuffer = ringBuffer
+            return ringBuffer
+        }
+        let wired = peersByShortId[key.sourceHostShortId]?.isWiredLink ?? true
+        let state = ReceiveStreamState(key: key, isWiredLink: wired, ringBuffer: ringBuffer)
+        receiveStreams[key] = state
+        return ringBuffer
+    }
+
+    public func receiveRingBuffer(for key: AudioStreamKey) -> LockFreeAudioRingBuffer {
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = receiveStreams[key] {
+            return existing.ringBuffer
+        }
+        let channels = (key.streamKind == .hostSystemAudio) ? 2 : 1
+        let ring = LockFreeAudioRingBuffer(requestedFrameCapacity: 8192, channels: channels, sampleRate: 48_000.0)
+        let wired = peersByShortId[key.sourceHostShortId]?.isWiredLink ?? true
+        receiveStreams[key] = ReceiveStreamState(key: key, isWiredLink: wired, ringBuffer: ring)
+        return ring
+    }
+
+    public func resetDtxDetectors() {
+        lock.lock()
+        systemDtx.reset()
+        micDtx.reset()
+        lock.unlock()
+    }
+
+    // MARK: Sender Path (Subscription-Gated + MTU-Safe 992B Frames + DTX)
+
+    /// 发送 5ms（240 样本）立体声系统音源帧。若当前无任何订阅者开启 `wantSystemAudio`，直接返回 0（0 字节发送）。
+    @discardableResult
+    public func sendSystemAudioFrame(
+        interleavedStereo240: [Float],
+        captureMonotonicUs: UInt64 = AudioMonotonicClock.nowMicros()
+    ) -> Int {
+        guard interleavedStereo240.count == Self.systemAudioFrameSamples * 2 else {
+            return 0
+        }
+        return sendFrameInternal(
+            streamKind: .hostSystemAudio,
+            channels: 2,
+            frameSamples: Self.systemAudioFrameSamples,
+            samples: interleavedStereo240,
+            captureMonotonicUs: captureMonotonicUs
+        )
+    }
+
+    /// 发送 10ms（480 样本）单声道麦克风帧。若当前无任何订阅者开启 `wantActiveMic`，直接返回 0（0 字节发送）。
+    @discardableResult
+    public func sendActiveMicFrame(
+        mono480: [Float],
+        captureMonotonicUs: UInt64 = AudioMonotonicClock.nowMicros()
+    ) -> Int {
+        guard mono480.count == Self.micAudioFrameSamples else {
+            return 0
+        }
+        return sendFrameInternal(
+            streamKind: .globalActiveMic,
+            channels: 1,
+            frameSamples: Self.micAudioFrameSamples,
+            samples: mono480,
+            captureMonotonicUs: captureMonotonicUs
+        )
+    }
+
+    /// 向指定目标发送原始 UDP 数据报（仅用于测试或自定义探测）。
+    @discardableResult
+    public func sendRawDatagram(_ data: Data, toIp ip: String, port: UInt16) -> Bool {
+        lock.lock()
+        let fd = socketFd
+        let dualStack = isDualStackIPv6
+        lock.unlock()
+        guard fd >= 0 else { return false }
+        return sendBytes(fd: fd, dualStackIPv6: dualStack, data: data, ip: ip, port: port)
+    }
+
+    private func sendFrameInternal(
+        streamKind: AudioStreamKind,
+        channels: UInt8,
+        frameSamples: Int,
+        samples: [Float],
+        captureMonotonicUs: UInt64
+    ) -> Int {
+        let fd: Int32
+        let dualStack: Bool
+        let targets: [AudioUdpSubscriber]
+        let action: AudioDtxAction
+        let seq: UInt32
+
+        lock.lock()
+        fd = socketFd
+        dualStack = isDualStackIPv6
+        guard _isRunning, fd >= 0 else {
+            lock.unlock()
+            return 0
+        }
+
+        targets = subscribers.values.filter { sub in
+            switch streamKind {
+            case .hostSystemAudio: return sub.wantSystemAudio
+            case .globalActiveMic: return sub.wantActiveMic
+            }
+        }
+        // Strict on-demand subscription gating: 0 bytes sent when no active subscriber
+        guard !targets.isEmpty else {
+            lock.unlock()
+            return 0
+        }
+
+        if streamKind == .hostSystemAudio {
+            action = systemDtx.processFrame(samples: samples)
+        } else {
+            action = micDtx.processFrame(samples: samples)
+        }
+
+        if action == .suppress {
+            lock.unlock()
+            return 0
+        }
+
+        if streamKind == .hostSystemAudio {
+            systemAudioSeq &+= 1
+            seq = systemAudioSeq
+        } else {
+            micAudioSeq &+= 1
+            seq = micAudioSeq
+        }
+        lock.unlock()
+
+        var payloadSamples = samples
+        var isHeartbeat = false
+        switch action {
+        case .sendAudio:
+            break
+        case .sendFadeOut(let idx, let total):
+            AudioDtxDetector.applyCosineFadeOut(
+                samples: &payloadSamples,
+                channels: Int(channels),
+                frameIndex: idx,
+                totalFadeFrames: total
+            )
+        case .sendHeartbeat:
+            isHeartbeat = true
+        case .suppress:
+            return 0
+        }
+
+        let header = AudioUdpFrameHeader(
+            version: AudioUdpFrameHeader.currentVersion,
+            isDtxHeartbeat: isHeartbeat,
+            isEncrypted: false,
+            channels: channels,
+            codec: .pcm16Le48k,
+            streamKind: streamKind,
+            frameSamples: UInt16(frameSamples),
+            sourceHostShortId: localHostShortId,
+            seq: seq,
+            captureMonotonicUs: captureMonotonicUs
+        )
+
+        var sentDatagrams = 0
+        var sentBytesTotal: UInt64 = 0
+        for sub in targets {
+            let datagram: Data
+            do {
+                if isHeartbeat {
+                    datagram = try AudioMediaWireCodec.encode(
+                        header: header,
+                        payload: Data(),
+                        sessionKey: sub.sessionKey
+                    )
+                } else {
+                    datagram = try AudioMediaWireCodec.encodeFloat32AsPcm16(
+                        header: header,
+                        samples: payloadSamples,
+                        sessionKey: sub.sessionKey
+                    )
+                }
+            } catch {
+                continue
+            }
+
+            if sendBytes(fd: fd, dualStackIPv6: dualStack, data: datagram, ip: sub.ip, port: sub.port) {
+                sentDatagrams += 1
+                sentBytesTotal &+= UInt64(datagram.count)
+            }
+        }
+
+        if sentDatagrams > 0 {
+            lock.lock()
+            packetsSent &+= UInt64(sentDatagrams)
+            bytesSent &+= sentBytesTotal
+            if isHeartbeat {
+                heartbeatsSent &+= UInt64(sentDatagrams)
+            }
+            lock.unlock()
+        }
+        return sentDatagrams
+    }
+
+    // MARK: Telemetry & Diagnostics (§6.1 0x46)
+
+    public func metricsSnapshot() -> AudioUdpEngineMetrics {
+        lock.lock()
+        defer { lock.unlock() }
+        return AudioUdpEngineMetrics(
+            packetsSent: packetsSent,
+            bytesSent: bytesSent,
+            heartbeatsSent: heartbeatsSent,
+            packetsReceived: packetsReceived,
+            heartbeatsReceived: heartbeatsReceived,
+            droppedInvalidMagic: droppedInvalidMagic,
+            droppedUnknownPeer: droppedUnknownPeer,
+            droppedAuthFailures: droppedAuthFailures,
+            droppedReplays: droppedReplays
+        )
+    }
+
+    public func makeDiagnosticStats(
+        for key: AudioStreamKey? = nil,
+        asrcRatioPpm: Double = 0.0,
+        aecDelayMs: Int = 0,
+        aecErleDb: Double = 0.0
+    ) -> AudioDiagnosticStatsPacket {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let targetStream: ReceiveStreamState?
+        if let key {
+            targetStream = receiveStreams[key]
+        } else {
+            targetStream = receiveStreams.values.first
+        }
+
+        return AudioDiagnosticStatsPacket(
+            hostId: localHostId,
+            jitterMs: targetStream?.jitterBuffer.jitterMs ?? 0.0,
+            packetLossPermille: targetStream?.jitterBuffer.packetLossPermille ?? 0,
+            asrcRatioPpm: asrcRatioPpm,
+            ringLevelMs: targetStream?.ringBuffer.levelMs ?? 0.0,
+            aecDelayMs: aecDelayMs,
+            aecErleDb: aecErleDb
+        )
+    }
+
+    // MARK: High-Priority Receive Loop
+
+    private func receiveLoop(fd: Int32) {
+        var recvBuf = [UInt8](repeating: 0, count: Self.maxDatagramBytes)
+        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+
+        while true {
+            OSMemoryBarrier()
+            if stopFlag.pointee != 0 {
+                break
+            }
+
+            pfd.revents = 0
+            let pollRc = Darwin.poll(&pfd, 1, 15)
+            if pollRc <= 0 {
+                if pollRc < 0 && errno != EINTR {
+                    break
+                }
+                continue
+            }
+            if (pfd.revents & Int16(POLLNVAL | POLLERR | POLLHUP)) != 0 {
+                break
+            }
+            guard (pfd.revents & Int16(POLLIN)) != 0 else { continue }
+
+            while true {
+                OSMemoryBarrier()
+                if stopFlag.pointee != 0 {
+                    return
+                }
+                var srcAddr = sockaddr_storage()
+                var addrLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+                let bytesRead = recvBuf.withUnsafeMutableBytes { rawBuf -> ssize_t in
+                    guard let base = rawBuf.baseAddress else { return -1 }
+                    return withUnsafeMutablePointer(to: &srcAddr) { saPtr in
+                        saPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { rebound in
+                            Darwin.recvfrom(fd, base, rawBuf.count, 0, rebound, &addrLen)
+                        }
+                    }
+                }
+                if bytesRead <= 0 {
+                    break
+                }
+
+                let datagram = Data(recvBuf[0..<Int(bytesRead)])
+                handleIncomingDatagram(datagram, arrivalUs: AudioMonotonicClock.nowMicros())
+            }
+        }
+    }
+
+    private func handleIncomingDatagram(_ datagram: Data, arrivalUs: UInt64) {
+        guard datagram.count >= AudioUdpFrameHeader.byteCount else {
+            lock.lock()
+            droppedInvalidMagic &+= 1
+            lock.unlock()
+            return
+        }
+
+        // Fast magic check before full decode/HMAC
+        guard datagram[0] == AudioUdpFrameHeader.magicBytes[0],
+              datagram[1] == AudioUdpFrameHeader.magicBytes[1],
+              datagram[2] == AudioUdpFrameHeader.magicBytes[2],
+              datagram[3] == AudioUdpFrameHeader.magicBytes[3] else {
+            lock.lock()
+            droppedInvalidMagic &+= 1
+            lock.unlock()
+            return
+        }
+
+        let quickHeader: AudioUdpFrameHeader
+        do {
+            quickHeader = try AudioUdpFrameHeader.decode32(datagram)
+        } catch {
+            lock.lock()
+            droppedInvalidMagic &+= 1
+            lock.unlock()
+            return
+        }
+
+        lock.lock()
+        let peer = peersByShortId[quickHeader.sourceHostShortId]
+        lock.unlock()
+
+        guard let peer else {
+            lock.lock()
+            droppedUnknownPeer &+= 1
+            lock.unlock()
+            return
+        }
+
+        let verifiedHeader: AudioUdpFrameHeader
+        let payload: Data
+        do {
+            let decoded = try AudioMediaWireCodec.decode(datagram, sessionKey: peer.sessionKey)
+            verifiedHeader = decoded.header
+            payload = decoded.payload
+        } catch {
+            lock.lock()
+            droppedAuthFailures &+= 1
+            lock.unlock()
+            return
+        }
+
+        let floatSamples: [Float]
+        if verifiedHeader.isDtxHeartbeat {
+            floatSamples = []
+        } else {
+            do {
+                floatSamples = try AudioMediaWireCodec.decodeFloat32Samples(from: payload)
+            } catch {
+                lock.lock()
+                droppedInvalidMagic &+= 1
+                lock.unlock()
+                return
+            }
+        }
+
+        let key = AudioStreamKey(
+            sourceHostShortId: verifiedHeader.sourceHostShortId,
+            streamKind: verifiedHeader.streamKind
+        )
+
+        var readyFrames: [AudioAdaptiveJitterBuffer.PopOutput] = []
+        var targetRing: LockFreeAudioRingBuffer?
+        var heartbeatCb: ((AudioStreamKey, UInt32) -> Void)?
+        var decodedCb: ((AudioStreamKey, UInt32, Int) -> Void)?
+
+        lock.lock()
+        let streamState: ReceiveStreamState
+        if let existing = receiveStreams[key] {
+            streamState = existing
+        } else {
+            let ch = (key.streamKind == .hostSystemAudio) ? 2 : 1
+            let ring = LockFreeAudioRingBuffer(requestedFrameCapacity: 8192, channels: ch, sampleRate: 48_000.0)
+            streamState = ReceiveStreamState(key: key, isWiredLink: peer.isWiredLink, ringBuffer: ring)
+            receiveStreams[key] = streamState
+        }
+
+        let accepted = streamState.jitterBuffer.push(
+            header: verifiedHeader,
+            samples: floatSamples,
+            arrivalMonotonicUs: arrivalUs
+        )
+        if !accepted {
+            droppedReplays &+= 1
+            lock.unlock()
+            return
+        }
+
+        packetsReceived &+= 1
+        if verifiedHeader.isDtxHeartbeat {
+            heartbeatsReceived &+= 1
+        }
+
+        readyFrames = streamState.jitterBuffer.drainReadyFrames()
+        targetRing = streamState.ringBuffer
+        heartbeatCb = _onHeartbeatReceived
+        decodedCb = _onFrameDecoded
+        lock.unlock()
+
+        if let targetRing {
+            for item in readyFrames {
+                switch item {
+                case .audio(let seq, let samples):
+                    _ = targetRing.write(interleavedSamples: samples)
+                    decodedCb?(key, seq, samples.count / targetRing.channels)
+                case .plc(let seq, _, let samples):
+                    _ = targetRing.write(interleavedSamples: samples)
+                    decodedCb?(key, seq, samples.count / targetRing.channels)
+                case .dtxSilence:
+                    heartbeatCb?(key, verifiedHeader.seq)
+                case .empty:
+                    break
+                }
+            }
+        }
+    }
+
+    // MARK: POSIX Dual-Stack Socket Helpers
+
+    private func bindDualStackUdpSocket(
+        preferredPort: UInt16,
+        maxAttempts: Int
+    ) throws -> (fd: Int32, port: UInt16, dualStackIPv6: Bool) {
+        let attempts = max(1, maxAttempts)
+        var lastErrno: Int32 = EADDRINUSE
+
+        for offset in 0..<attempts {
+            let portInt = Int(preferredPort) + offset
+            guard portInt <= Int(UInt16.max) else { break }
+            let candidatePort = UInt16(portInt)
+
+            // Prefer dual-stack IPv6 (IPV6_V6ONLY = 0) so one socket serves both IPv4 & IPv6
+            if let fd6 = tryBindSingleSocket(port: candidatePort, ipv6DualStack: true, lastErrno: &lastErrno) {
+                return (fd6, candidatePort, true)
+            }
+            if lastErrno != EADDRINUSE {
+                // Fallback to IPv4-only if IPv6 stack is unavailable
+                if let fd4 = tryBindSingleSocket(port: candidatePort, ipv6DualStack: false, lastErrno: &lastErrno) {
+                    return (fd4, candidatePort, false)
+                }
+            }
+        }
+
+        throw AudioUdpMediaError.bindFailedAllPorts(
+            basePort: preferredPort,
+            attempts: attempts,
+            lastErrno: lastErrno
+        )
+    }
+
+    private func tryBindSingleSocket(
+        port: UInt16,
+        ipv6DualStack: Bool,
+        lastErrno: inout Int32
+    ) -> Int32? {
+        let family = ipv6DualStack ? AF_INET6 : AF_INET
+        let fd = Darwin.socket(family, SOCK_DGRAM, 0)
+        guard fd >= 0 else {
+            lastErrno = errno
+            return nil
+        }
+
+        var one: Int32 = 1
+        var zero: Int32 = 0
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+
+        var bufSize: Int32 = 256 * 1024
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
+
+        // Low-latency voice QoS (§6.2)
+        var serviceType: Int32 = NET_SERVICE_TYPE_VO
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &serviceType, socklen_t(MemoryLayout<Int32>.size))
+
+        var tos: Int32 = IPTOS_LOWDELAY
+        if ipv6DualStack {
+            _ = Darwin.setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, socklen_t(MemoryLayout<Int32>.size))
+            _ = Darwin.setsockopt(fd, IPPROTO_IPV6, IPV6_TCLASS, &tos, socklen_t(MemoryLayout<Int32>.size))
+            _ = Darwin.setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, socklen_t(MemoryLayout<Int32>.size))
+        } else {
+            _ = Darwin.setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, socklen_t(MemoryLayout<Int32>.size))
+        }
+
+        let flags = Darwin.fcntl(fd, F_GETFL, 0)
+        if flags >= 0 {
+            _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        }
+
+        let bindRc: Int32
+        if ipv6DualStack {
+            var addr6 = sockaddr_in6()
+            addr6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            addr6.sin6_family = sa_family_t(AF_INET6)
+            addr6.sin6_port = port.bigEndian
+            addr6.sin6_addr = in6addr_any
+            bindRc = withUnsafePointer(to: &addr6) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                    Darwin.bind(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                }
+            }
+        } else {
+            var addr4 = sockaddr_in()
+            addr4.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr4.sin_family = sa_family_t(AF_INET)
+            addr4.sin_port = port.bigEndian
+            addr4.sin_addr = in_addr(s_addr: INADDR_ANY.bigEndian)
+            bindRc = withUnsafePointer(to: &addr4) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                    Darwin.bind(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+
+        if bindRc != 0 {
+            lastErrno = errno
+            Darwin.close(fd)
+            return nil
+        }
+        return fd
+    }
+
+    private func sendBytes(
+        fd: Int32,
+        dualStackIPv6: Bool,
+        data: Data,
+        ip: String,
+        port: UInt16
+    ) -> Bool {
+        // Parse optional IPv6 zone suffix (e.g., "fe80::1%en0")
+        let trimmed = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = trimmed.split(separator: "%", maxSplits: 1, omittingEmptySubsequences: false)
+        let bareIp = String(parts[0])
+        let scopeName = parts.count > 1 ? String(parts[1]) : nil
+
+        // Try IPv4 first
+        var ipv4Addr = in_addr()
+        let isV4 = bareIp.withCString { cstr in
+            Darwin.inet_pton(AF_INET, cstr, &ipv4Addr) == 1
+        }
+
+        if isV4 {
+            if dualStackIPv6 {
+                // Convert IPv4 a.b.c.d -> IPv4-mapped IPv6 ::ffff:a.b.c.d
+                var addr6 = sockaddr_in6()
+                addr6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+                addr6.sin6_family = sa_family_t(AF_INET6)
+                addr6.sin6_port = port.bigEndian
+
+                var mapped = in6_addr()
+                let v4Net = ipv4Addr.s_addr
+                withUnsafeMutableBytes(of: &mapped) { dst in
+                    dst[10] = 0xFF
+                    dst[11] = 0xFF
+                    withUnsafeBytes(of: v4Net) { src in
+                        dst[12] = src[0]
+                        dst[13] = src[1]
+                        dst[14] = src[2]
+                        dst[15] = src[3]
+                    }
+                }
+                addr6.sin6_addr = mapped
+
+                return data.withUnsafeBytes { rawBuf in
+                    guard let base = rawBuf.baseAddress else { return false }
+                    return withUnsafePointer(to: &addr6) { ptr in
+                        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                            Darwin.sendto(fd, base, rawBuf.count, 0, saPtr, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                        }
+                    } == rawBuf.count
+                }
+            } else {
+                var addr4 = sockaddr_in()
+                addr4.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                addr4.sin_family = sa_family_t(AF_INET)
+                addr4.sin_port = port.bigEndian
+                addr4.sin_addr = ipv4Addr
+
+                return data.withUnsafeBytes { rawBuf in
+                    guard let base = rawBuf.baseAddress else { return false }
+                    return withUnsafePointer(to: &addr4) { ptr in
+                        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                            Darwin.sendto(fd, base, rawBuf.count, 0, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                        }
+                    } == rawBuf.count
+                }
+            }
+        }
+
+        // IPv6 destination
+        guard dualStackIPv6 else { return false }
+        var ipv6Addr = in6_addr()
+        let isV6 = bareIp.withCString { cstr in
+            Darwin.inet_pton(AF_INET6, cstr, &ipv6Addr) == 1
+        }
+        guard isV6 else { return false }
+
+        var addr6 = sockaddr_in6()
+        addr6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        addr6.sin6_family = sa_family_t(AF_INET6)
+        addr6.sin6_port = port.bigEndian
+        addr6.sin6_addr = ipv6Addr
+        if let scopeName, !scopeName.isEmpty {
+            if let numeric = UInt32(scopeName) {
+                addr6.sin6_scope_id = numeric
+            } else {
+                addr6.sin6_scope_id = Darwin.if_nametoindex(scopeName)
+            }
+        }
+
+        return data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return false }
+            return withUnsafePointer(to: &addr6) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                    Darwin.sendto(fd, base, rawBuf.count, 0, saPtr, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                }
+            } == rawBuf.count
+        }
+    }
+}
