@@ -1075,6 +1075,136 @@ namespace
         EXPECT_EQ(*singleOut[0].linkedDisplayKey, "MON-ONLY-1");
         EXPECT_EQ(singleOut[0].gainMode, AudioMixer::OutputGainControlMode::PureSoftwareDigital);
     }
+
+    // 19. 活跃期 30s 运行态遥测心跳（空闲静默零噪音、活跃输出准确增量与累计指标、复位重算）
+    void TestTelemetryHeartbeatIdleSilentAndActiveDeltas()
+    {
+        AudioMixer::AudioTelemetryHeartbeatFormatter formatter;
+
+        // 空闲直通且零流量/零丢包 -> 必须返回 std::nullopt
+        AudioMixer::AudioTelemetrySnapshot idle{};
+        idle.isDirectBypass = true;
+        idle.silenceLevel = 0;
+        idle.udpPort = 49530u;
+        idle.activeRenderSlots = 0u;
+        EXPECT_TRUE(!formatter.FormatIfActive(idle).has_value());
+
+        // 活跃受管态：验证累计值与首次增量
+        AudioMixer::AudioTelemetrySnapshot active1{};
+        active1.isDirectBypass = false;
+        active1.silenceLevel = 1;
+        active1.udpPort = 49530u;
+        active1.activeRenderSlots = 2u;
+        active1.txPackets = 120u;
+        active1.rxPackets = 95u;
+        active1.txDtxHeartbeats = 5u;
+        active1.rxAuthDrops = 3u;
+        active1.rxUnknownPeerDrops = 1u;
+        active1.plcFrames = 4u;
+        active1.jitterMs = 2.75;
+        active1.loopbackCallbacks = 500u;
+        active1.loopbackNonZeroCallbacks = 320u;
+        active1.renderUnderruns = 2u;
+        active1.aecActive = true;
+
+        auto const line1 = formatter.FormatIfActive(active1);
+        EXPECT_TRUE(line1.has_value());
+        EXPECT_TRUE(line1->find("[Audio] telemetry 30s:") == 0u);
+        EXPECT_TRUE(line1->find("mode=managed") != std::string::npos);
+        EXPECT_TRUE(line1->find("silenceLv=1") != std::string::npos);
+        EXPECT_TRUE(line1->find("port=49530") != std::string::npos);
+        EXPECT_TRUE(line1->find("sinks=2") != std::string::npos);
+        EXPECT_TRUE(line1->find("txPkt=120(+120)") != std::string::npos);
+        EXPECT_TRUE(line1->find("rxPkt=95(+95)") != std::string::npos);
+        EXPECT_TRUE(line1->find("dtx=5") != std::string::npos);
+        EXPECT_TRUE(line1->find("authDrop=3") != std::string::npos);
+        EXPECT_TRUE(line1->find("unknownDrop=1") != std::string::npos);
+        EXPECT_TRUE(line1->find("plc=4") != std::string::npos);
+        EXPECT_TRUE(line1->find("jitterMs=2.75") != std::string::npos);
+        EXPECT_TRUE(line1->find("loopbackNonZero=320/500") != std::string::npos);
+        EXPECT_TRUE(line1->find("renderUnderrun=2") != std::string::npos);
+        EXPECT_TRUE(line1->find("aec=1") != std::string::npos);
+
+        // 第二次活跃快照：增量必须精确差分
+        AudioMixer::AudioTelemetrySnapshot active2 = active1;
+        active2.txPackets = 200u;
+        active2.rxPackets = 150u;
+        active2.txDtxHeartbeats = 8u;
+        active2.rxAuthDrops = 4u;
+        active2.plcFrames = 6u;
+        active2.loopbackCallbacks = 900u;
+        active2.loopbackNonZeroCallbacks = 610u;
+        active2.renderUnderruns = 3u;
+        active2.aecActive = false;
+
+        auto const line2 = formatter.FormatIfActive(active2);
+        EXPECT_TRUE(line2.has_value());
+        EXPECT_TRUE(line2->find("txPkt=200(+80)") != std::string::npos);
+        EXPECT_TRUE(line2->find("rxPkt=150(+55)") != std::string::npos);
+        EXPECT_TRUE(line2->find("dtx=8") != std::string::npos);
+        EXPECT_TRUE(line2->find("authDrop=4") != std::string::npos);
+        EXPECT_TRUE(line2->find("plc=6") != std::string::npos);
+        EXPECT_TRUE(line2->find("loopbackNonZero=610/900") != std::string::npos);
+        EXPECT_TRUE(line2->find("renderUnderrun=3") != std::string::npos);
+        EXPECT_TRUE(line2->find("aec=0") != std::string::npos);
+
+        // 切回直通空闲且无新增包/丢包 -> 立即回到零噪音
+        AudioMixer::AudioTelemetrySnapshot backToIdle = active2;
+        backToIdle.isDirectBypass = true;
+        backToIdle.activeRenderSlots = 0u;
+        EXPECT_TRUE(!formatter.FormatIfActive(backToIdle).has_value());
+
+        // 空闲期间出现新鉴权丢包 -> 不可吞掉，必须上报
+        AudioMixer::AudioTelemetrySnapshot idleWithDrop = backToIdle;
+        idleWithDrop.rxAuthDrops = 5u;
+        auto const lineDrop = formatter.FormatIfActive(idleWithDrop);
+        EXPECT_TRUE(lineDrop.has_value());
+        EXPECT_TRUE(lineDrop->find("mode=bypass") != std::string::npos);
+        EXPECT_TRUE(lineDrop->find("authDrop=5") != std::string::npos);
+
+        // 复位后从零基准重算增量
+        formatter.Reset();
+        AudioMixer::AudioTelemetrySnapshot afterReset{};
+        afterReset.isDirectBypass = false;
+        afterReset.activeRenderSlots = 1u;
+        afterReset.txPackets = 12u;
+        afterReset.rxPackets = 7u;
+        auto const lineReset = formatter.FormatIfActive(afterReset);
+        EXPECT_TRUE(lineReset.has_value());
+        EXPECT_TRUE(lineReset->find("txPkt=12(+12)") != std::string::npos);
+        EXPECT_TRUE(lineReset->find("rxPkt=7(+7)") != std::string::npos);
+    }
+
+    // 20. [Audio] 日志前缀标准化（不重复拼装）与路由/0x45 变更去重辅助
+    void TestAudioPrefixAndChangeDedupHelper()
+    {
+        EXPECT_EQ(AudioMixer::NormalizeAudioLogMessage("udpEngine start ok port=49530 dualStack=1"),
+            "[Audio] udpEngine start ok port=49530 dualStack=1");
+        EXPECT_EQ(AudioMixer::NormalizeAudioLogMessage("[Audio] already prefixed"),
+            "[Audio] already prefixed");
+        EXPECT_EQ(AudioMixer::NormalizeAudioLogMessage("[Audio]compact"),
+            "[Audio]compact");
+        EXPECT_EQ(AudioMixer::NormalizeAudioLogMessage(""),
+            "[Audio] ");
+
+        AudioMixer::AudioChangeDedupHelper routingDedup;
+        EXPECT_TRUE(!routingDedup.HasLast());
+        EXPECT_TRUE(routingDedup.ShouldEmit("routing changed: mode=bypass silenceLv=0 loopback=0 renderSlots=[] mic=none vmic=none peers=0"));
+        EXPECT_TRUE(routingDedup.HasLast());
+        EXPECT_TRUE(!routingDedup.ShouldEmit("routing changed: mode=bypass silenceLv=0 loopback=0 renderSlots=[] mic=none vmic=none peers=0"));
+        EXPECT_TRUE(routingDedup.ShouldEmit("routing changed: mode=managed silenceLv=1 loopback=1 renderSlots=[spk1] mic=mic1 vmic=none peers=1"));
+        EXPECT_TRUE(!routingDedup.ShouldEmit("routing changed: mode=managed silenceLv=1 loopback=1 renderSlots=[spk1] mic=mic1 vmic=none peers=1"));
+        routingDedup.Reset();
+        EXPECT_TRUE(!routingDedup.HasLast());
+        EXPECT_TRUE(routingDedup.ShouldEmit("routing changed: mode=managed silenceLv=1 loopback=1 renderSlots=[spk1] mic=mic1 vmic=none peers=1"));
+
+        AudioMixer::AudioChangeDedupHelper subDedup;
+        EXPECT_TRUE(subDedup.ShouldEmit("peer=mac wantSys=1 wantMic=0"));
+        EXPECT_TRUE(!subDedup.ShouldEmit("peer=mac wantSys=1 wantMic=0"));
+        EXPECT_TRUE(subDedup.ShouldEmit("peer=mac wantSys=1 wantMic=1"));
+        subDedup.Reset();
+        EXPECT_TRUE(subDedup.ShouldEmit("peer=mac wantSys=1 wantMic=1"));
+    }
 } // namespace
 
 int main()
@@ -1098,6 +1228,8 @@ int main()
     RunTest("AsyncGenerationCoalescerAndDirtyHwVolume", TestAsyncGenerationCoalescerAndDirtyHwVolume);
     RunTest("LamportClockSyncOnFullStatePacketAndStepDedup", TestLamportClockSyncOnFullStatePacketAndStepDedup);
     RunTest("InPlaceDisplaySpeakerCatalogBinding", TestInPlaceDisplaySpeakerCatalogBinding);
+    RunTest("TelemetryHeartbeatIdleSilentAndActiveDeltas", TestTelemetryHeartbeatIdleSilentAndActiveDeltas);
+    RunTest("AudioPrefixAndChangeDedupHelper", TestAudioPrefixAndChangeDedupHelper);
 
     std::cout << "Summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;

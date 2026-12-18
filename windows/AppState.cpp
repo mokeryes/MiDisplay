@@ -11873,6 +11873,12 @@ void AppState::StartAudioMixer()
     if (m_audioEngine->Start(LocalAudioHostId(), LocalAudioHostShortName(), std::move(cbs)))
     {
         m_localAudioCatalog = m_audioEngine->GetLocalCatalog();
+        {
+            std::ostringstream oss;
+            oss << "[Audio] StartAudioMixer ok hostId=" << LocalAudioHostId()
+                << " udpPort=" << m_audioEngine->GetBoundUdpPort();
+            MiDisplay::AppLogger::Shared().Info(oss.str(), MiDisplay::LogCategory::App);
+        }
         EnsureAudioMixerDefaults();
         if (m_peerState.controlConnected)
         {
@@ -11881,6 +11887,12 @@ void AppState::StartAudioMixer()
         }
         SyncAudioMixerRoutingAndHardware();
         Notify();
+    }
+    else
+    {
+        std::ostringstream oss;
+        oss << "[Audio] StartAudioMixer failed hostId=" << LocalAudioHostId();
+        MiDisplay::AppLogger::Shared().Warn(oss.str(), MiDisplay::LogCategory::App);
     }
 }
 
@@ -12359,6 +12371,13 @@ void AppState::SendAudioSessionHandshakeToPeer()
     m_peerLink->SendControlJson(
         PeerProtocol::PeerMessageType::AudioSessionHello,
         AudioMixer::SerializeAudioSessionHello(hello));
+    {
+        std::ostringstream oss;
+        oss << "[Audio] ctrl tx 0x40 hello hostId=" << hello.hostId
+            << " shortId=0x" << std::hex << std::uppercase << std::setw(8) << std::setfill('0') << hello.hostShortId
+            << std::dec << " udpPort=" << hello.udpMediaPort;
+        MiDisplay::AppLogger::Shared().Info(oss.str(), MiDisplay::LogCategory::App);
+    }
 
     // 发完 0x40 时重置 0x45 订阅去重缓存，确保新会话必发一次 0x45
     m_hasSentAudioSubscription = false;
@@ -12530,6 +12549,14 @@ void AppState::SendAudioStreamSubscriptionToPeer()
     m_peerLink->SendControlJson(
         PeerProtocol::PeerMessageType::AudioStreamSubscription,
         AudioMixer::SerializeAudioStreamSubscription(sub));
+    {
+        std::ostringstream oss;
+        oss << "[Audio] ctrl tx 0x45 sub peer=" << m_peerState.peerHostId
+            << " wantSys=" << (sub.wantSystemAudio ? 1 : 0)
+            << " wantMic=" << (sub.wantActiveMic ? 1 : 0)
+            << " udpPort=" << sub.targetUdpPort;
+        MiDisplay::AppLogger::Shared().Info(oss.str(), MiDisplay::LogCategory::App);
+    }
 }
 
 void AppState::HandlePeerAudioControlMessage(PeerProtocol::PeerMessageType msgType, std::string_view json)
@@ -12539,27 +12566,76 @@ void AppState::HandlePeerAudioControlMessage(PeerProtocol::PeerMessageType msgTy
     case PeerProtocol::PeerMessageType::AudioSessionHello:
         if (auto pkt = AudioMixer::ParseAudioSessionHello(json))
         {
+            uint32_t const resolvedShortId = pkt->hostShortId != 0u
+                ? pkt->hostShortId
+                : AudioMixer::DeriveHostShortId(pkt->hostId);
+            {
+                std::ostringstream oss;
+                oss << "[Audio] ctrl rx 0x40 hello hostId=" << pkt->hostId
+                    << " shortId=0x" << std::hex << std::uppercase << std::setw(8) << std::setfill('0') << resolvedShortId
+                    << std::dec << " udpPort=" << pkt->udpMediaPort;
+                MiDisplay::AppLogger::Shared().Info(oss.str(), MiDisplay::LogCategory::App);
+            }
             std::array<uint8_t, AudioMixer::kSessionKeyBytes> key16{};
-            if (m_audioEngine && HexToBytes16(pkt->sessionKeyHex, key16))
+            if (!m_audioEngine)
+            {
+                std::ostringstream oss;
+                oss << "[Audio] ctrl key warn msg=0x40 hostId=" << pkt->hostId << " reason=engine_unavailable";
+                MiDisplay::AppLogger::Shared().Warn(oss.str(), MiDisplay::LogCategory::App);
+            }
+            else if (HexToBytes16(pkt->sessionKeyHex, key16))
             {
                 m_audioEngine->ConfigurePeerSession(
                     pkt->hostId,
-                    pkt->hostShortId != 0 ? pkt->hostShortId : AudioMixer::DeriveHostShortId(pkt->hostId),
+                    resolvedShortId,
                     m_peerState.activePeerIp,
                     pkt->udpMediaPort,
                     key16);
                 SyncAudioMixerRoutingAndHardware();
             }
+            else
+            {
+                std::ostringstream oss;
+                oss << "[Audio] ctrl key warn msg=0x40 hostId=" << pkt->hostId << " reason=invalid_session_key";
+                MiDisplay::AppLogger::Shared().Warn(oss.str(), MiDisplay::LogCategory::App);
+            }
+        }
+        else
+        {
+            std::ostringstream oss;
+            oss << "[Audio] ctrl decode warn msg=0x40 len=" << json.size();
+            MiDisplay::AppLogger::Shared().Warn(oss.str(), MiDisplay::LogCategory::App);
         }
         break;
 
     case PeerProtocol::PeerMessageType::AudioCatalogSync:
         if (auto pkt = AudioMixer::ParseAudioCatalogSync(json))
         {
+            auto prevIt = m_remoteAudioCatalogs.find(pkt->hostId);
+            bool const countChanged = (prevIt == m_remoteAudioCatalogs.end())
+                || (prevIt->second.mics.size() != pkt->mics.size())
+                || (prevIt->second.outputs.size() != pkt->outputs.size())
+                || (prevIt->second.hasVirtualMicSink != pkt->hasVirtualMicSink);
+            if (countChanged)
+            {
+                std::ostringstream oss;
+                oss << "[Audio] ctrl rx 0x41 catalog hostId=" << pkt->hostId
+                    << " rev=" << pkt->catalogRev
+                    << " mics=" << pkt->mics.size()
+                    << " outputs=" << pkt->outputs.size()
+                    << " hasVmic=" << (pkt->hasVirtualMicSink ? 1 : 0);
+                MiDisplay::AppLogger::Shared().Info(oss.str(), MiDisplay::LogCategory::App);
+            }
             m_remoteAudioCatalogs[pkt->hostId] = std::move(*pkt);
             EnsureAudioMixerDefaults();
             SyncAudioMixerRoutingAndHardware();
             Notify();
+        }
+        else
+        {
+            std::ostringstream oss;
+            oss << "[Audio] ctrl decode warn msg=0x41 len=" << json.size();
+            MiDisplay::AppLogger::Shared().Warn(oss.str(), MiDisplay::LogCategory::App);
         }
         break;
 
@@ -12575,14 +12651,29 @@ void AppState::HandlePeerAudioControlMessage(PeerProtocol::PeerMessageType msgTy
             remote.hostSources = pkt->hostStates;
             remote.outputDevices = pkt->outputStates;
             if (pkt->stateEpoch > m_audioStateEpoch) m_audioStateEpoch = pkt->stateEpoch;
+            uint64_t const maxLamport = AudioMixer::MaxEntityLamportSeq(*pkt);
             m_audioLamportClock = std::max({
                 m_audioLamportClock,
                 pkt->stateEpoch,
-                AudioMixer::MaxEntityLamportSeq(*pkt)
+                maxLamport
             });
+            {
+                std::ostringstream oss;
+                oss << "[Audio] ctrl rx 0x42 sync from=" << pkt->writerHostId
+                    << " epoch=" << pkt->stateEpoch
+                    << " maxLamport=" << maxLamport
+                    << " clock=" << m_audioLamportClock;
+                MiDisplay::AppLogger::Shared().Info(oss.str(), MiDisplay::LogCategory::App);
+            }
             AudioMixer::StateReducer::MergeRemoteState(m_audioState, remote);
             SyncAudioMixerRoutingAndHardware();
             Notify();
+        }
+        else
+        {
+            std::ostringstream oss;
+            oss << "[Audio] ctrl decode warn msg=0x42 len=" << json.size();
+            MiDisplay::AppLogger::Shared().Warn(oss.str(), MiDisplay::LogCategory::App);
         }
         break;
 
@@ -12595,6 +12686,12 @@ void AppState::HandlePeerAudioControlMessage(PeerProtocol::PeerMessageType msgTy
                 SyncAudioMixerRoutingAndHardware();
                 Notify();
             }
+        }
+        else
+        {
+            std::ostringstream oss;
+            oss << "[Audio] ctrl decode warn msg=0x43 len=" << json.size();
+            MiDisplay::AppLogger::Shared().Warn(oss.str(), MiDisplay::LogCategory::App);
         }
         break;
 
@@ -12611,13 +12708,38 @@ void AppState::HandlePeerAudioControlMessage(PeerProtocol::PeerMessageType msgTy
             SyncAudioMixerRoutingAndHardware();
             Notify();
         }
+        else
+        {
+            std::ostringstream oss;
+            oss << "[Audio] ctrl decode warn msg=0x44 len=" << json.size();
+            MiDisplay::AppLogger::Shared().Warn(oss.str(), MiDisplay::LogCategory::App);
+        }
         break;
 
     case PeerProtocol::PeerMessageType::AudioStreamSubscription:
         if (auto pkt = AudioMixer::ParseAudioStreamSubscription(json))
         {
+            auto prevIt = m_remoteAudioSubscriptions.find(pkt->subscriberHostId);
+            bool const subChanged = (prevIt == m_remoteAudioSubscriptions.end())
+                || (prevIt->second.wantSystemAudio != pkt->wantSystemAudio)
+                || (prevIt->second.wantActiveMic != pkt->wantActiveMic);
+            if (subChanged)
+            {
+                std::ostringstream oss;
+                oss << "[Audio] ctrl rx 0x45 sub peer=" << pkt->subscriberHostId
+                    << " wantSys=" << (pkt->wantSystemAudio ? 1 : 0)
+                    << " wantMic=" << (pkt->wantActiveMic ? 1 : 0)
+                    << " udpPort=" << pkt->targetUdpPort;
+                MiDisplay::AppLogger::Shared().Info(oss.str(), MiDisplay::LogCategory::App);
+            }
             m_remoteAudioSubscriptions[pkt->subscriberHostId] = *pkt;
             SyncAudioMixerRoutingAndHardware();
+        }
+        else
+        {
+            std::ostringstream oss;
+            oss << "[Audio] ctrl decode warn msg=0x45 len=" << json.size();
+            MiDisplay::AppLogger::Shared().Warn(oss.str(), MiDisplay::LogCategory::App);
         }
         break;
 
@@ -12643,8 +12765,21 @@ void AppState::HandleAudioOutputDisconnected(std::string const& endpointGlobalId
 
     if (res.shouldEngageLocalMuteGuard && m_audioEngine)
     {
+        std::ostringstream oss;
+        oss << "[Audio] output disconnected endpoint=" << endpointGlobalId
+            << " headphone=" << (res.wasPersonalHeadphone ? 1 : 0)
+            << " antiEmbarrassmentGuard=1 remainingActive=" << res.remainingActiveOutputsOnHost;
+        MiDisplay::AppLogger::Shared().Warn(oss.str(), MiDisplay::LogCategory::App);
         m_audioEngine->EngageAntiEmbarrassmentMuteGuard();
         PublishAudioMixerVolumeHud(L"耳机已断开 · 已自动静音防外放");
+    }
+    else
+    {
+        std::ostringstream oss;
+        oss << "[Audio] output disconnected endpoint=" << endpointGlobalId
+            << " headphone=" << (res.wasPersonalHeadphone ? 1 : 0)
+            << " antiEmbarrassmentGuard=0 remainingActive=" << res.remainingActiveOutputsOnHost;
+        MiDisplay::AppLogger::Shared().Info(oss.str(), MiDisplay::LogCategory::App);
     }
 
     SyncAudioMixerRoutingAndHardware();
@@ -12655,6 +12790,12 @@ void AppState::HandleAudioOutputDisconnected(std::string const& endpointGlobalId
 void AppState::HandleAudioOutputDegradedFallback(std::string const& endpointGlobalId)
 {
     if (endpointGlobalId.empty()) return;
+    {
+        std::ostringstream oss;
+        oss << "[Audio] output degraded fallback muted endpoint=" << endpointGlobalId
+            << " reason=backoff_exhausted_5x";
+        MiDisplay::AppLogger::Shared().Warn(oss.str(), MiDisplay::LogCategory::App);
+    }
     auto const stamp = NextAudioStamp();
     auto& st = m_audioState.outputDevices[endpointGlobalId];
     if (st.volume > 0)
