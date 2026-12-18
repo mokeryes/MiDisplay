@@ -135,6 +135,7 @@ namespace SoftKvm
         bool IsCursorLockedOnScreen() const noexcept;
         std::string ActiveFocusHostId() const;
         std::string ActiveLeaseOwnerHostId() const;
+        bool IsPeerHoldingMouseLease() const noexcept;
         int EffectivePollingRateHz() const noexcept;
         bool IsPointHittingCrossDeviceSeam(double cursorX, double cursorY) const noexcept;
         void UpdateTopologyContext(

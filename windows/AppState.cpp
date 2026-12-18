@@ -11114,6 +11114,8 @@ void AppState::SyncLocalSeamWarpMouseHook()
                             SoftKvm::KvmState const kvmState = self->m_softKvm
                                 ? self->m_softKvm->CurrentState()
                                 : SoftKvm::KvmState::Locked;
+                            bool const peerHoldsMouseLease = self->m_softKvm
+                                && self->m_softKvm->IsPeerHoldingMouseLease();
                             bool const hittingCrossSeam = self->m_softKvm
                                 && self->m_softKvm->IsPointHittingCrossDeviceSeam(
                                     static_cast<double>(ms->pt.x),
@@ -11125,7 +11127,7 @@ void AppState::SyncLocalSeamWarpMouseHook()
                                     LocalSeamWarp::Point2D{ static_cast<double>(ms->pt.x), static_cast<double>(ms->pt.y) },
                                     static_cast<int64_t>(GetTickCount64()),
                                     kvmState,
-                                    hittingCrossSeam);
+                                    hittingCrossSeam || peerHoldsMouseLease);
                             }
                             if (warped.has_value())
                             {

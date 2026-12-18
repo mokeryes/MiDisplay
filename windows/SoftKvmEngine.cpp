@@ -2737,7 +2737,7 @@ namespace SoftKvm
             if (!IsLocalFocusReceivableState(cur))
             {
                 watchdogSecureDesktopDetector.Reset();
-                keyMergeQueue.ClearQueuedOnly();
+                keyMergeQueue.Reset();
                 // 退出本地接收态瞬间立即清理所有尚未注入的旧会话排队位移/按键，仅保留 sessionId == 0 的粘键释放
                 PurgeStaleInjectOps(0);
             }
@@ -8044,6 +8044,12 @@ namespace SoftKvm
         return holder.value_or(std::string{});
     }
 
+    bool Engine::IsPeerHoldingMouseLease() const noexcept
+    {
+        if (!m_impl) return false;
+        return m_impl->atomicPeerHoldsMouseLease.load(std::memory_order_acquire);
+    }
+
     int Engine::EffectivePollingRateHz() const noexcept
     {
         if (!m_impl) return 0;
@@ -9096,6 +9102,7 @@ namespace SoftKvm
     bool Engine::IsCursorLockedOnPeer() const noexcept { return false; }
     std::string Engine::ActiveFocusHostId() const { return {}; }
     std::string Engine::ActiveLeaseOwnerHostId() const { return {}; }
+    bool Engine::IsPeerHoldingMouseLease() const noexcept { return false; }
     int Engine::EffectivePollingRateHz() const noexcept { return 0; }
     bool Engine::IsPointHittingCrossDeviceSeam(double, double) const noexcept { return false; }
     void Engine::UpdateTopologyContext(bool, PeerProtocol::PeerHostTopology const&, std::optional<PeerProtocol::PeerHostTopology> const&, PeerProtocol::SharedPeerLayout const&) {}

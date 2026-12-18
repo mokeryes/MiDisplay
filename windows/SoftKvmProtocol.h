@@ -3029,7 +3029,13 @@ namespace SoftKvm
             int64_t epsilonUs) noexcept
         {
             size_t const idx = static_cast<size_t>(source);
-            if (m_hasLastUnifiedTs[idx] && unifiedTsUs < m_lastUnifiedTs[idx])
+            constexpr int64_t kLargeNegativeClockJumpUs = 1'000'000LL;
+            if (m_hasLastUnifiedTs[idx] && unifiedTsUs + kLargeNegativeClockJumpUs < m_lastUnifiedTs[idx])
+            {
+                m_lastUnifiedTs[idx] = unifiedTsUs;
+                m_hasMaxWatermark[idx] = false;
+            }
+            else if (m_hasLastUnifiedTs[idx] && unifiedTsUs < m_lastUnifiedTs[idx])
             {
                 unifiedTsUs = m_lastUnifiedTs[idx];
             }
@@ -3060,8 +3066,14 @@ namespace SoftKvm
             EnqueueResult result{};
             size_t const idx = static_cast<size_t>(source);
 
-            // 同源时间戳单调非减钳位（保证 §2.3.2 严格全序与同源保序不变量）
-            if (m_hasLastUnifiedTs[idx] && unifiedTsUs < m_lastUnifiedTs[idx])
+            // 同源时间戳单调非减钳位（首轮 0x35 负偏移收敛回退 > 1s 时自动重锚，防止高水位锁死）
+            constexpr int64_t kLargeNegativeClockJumpUs = 1'000'000LL;
+            if (m_hasLastUnifiedTs[idx] && unifiedTsUs + kLargeNegativeClockJumpUs < m_lastUnifiedTs[idx])
+            {
+                m_lastUnifiedTs[idx] = unifiedTsUs;
+                m_hasMaxWatermark[idx] = false;
+            }
+            else if (m_hasLastUnifiedTs[idx] && unifiedTsUs < m_lastUnifiedTs[idx])
             {
                 unifiedTsUs = m_lastUnifiedTs[idx];
             }

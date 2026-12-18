@@ -784,12 +784,23 @@ public struct UnifiedKeyMergeQueue: Sendable, Equatable {
         _ tsUs: Int64,
         for source: PerSourceKeyTracker.KeySource
     ) -> Int64 {
+        let largeNegativeJumpThresholdUs: Int64 = 1_000_000
         switch source {
         case .local:
+            if let prev = lastUnifiedTsLocal, tsUs + largeNegativeJumpThresholdUs < prev {
+                lastUnifiedTsLocal = tsUs
+                latestWatermarkLocal = nil
+                return tsUs
+            }
             let clamped = lastUnifiedTsLocal.map { max($0, tsUs) } ?? tsUs
             lastUnifiedTsLocal = clamped
             return clamped
         case .remote:
+            if let prev = lastUnifiedTsRemote, tsUs + largeNegativeJumpThresholdUs < prev {
+                lastUnifiedTsRemote = tsUs
+                latestWatermarkRemote = nil
+                return tsUs
+            }
             let clamped = lastUnifiedTsRemote.map { max($0, tsUs) } ?? tsUs
             lastUnifiedTsRemote = clamped
             return clamped

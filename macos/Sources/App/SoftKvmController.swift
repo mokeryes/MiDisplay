@@ -4045,6 +4045,7 @@ final class SoftKvmController: ObservableObject {
                 motionLease.reset()
                 keyMergeQueue.reset()
                 disarmKeyMergeTimer()
+                lastOutboundUnifiedTsUs = 0
                 physicalLeftHeldInRemoteSession = false
                 isLocalCursorDissociatedForPeerLease = false
                 pendingMouseCoalesceUnifiedTsUs = nil
@@ -4515,6 +4516,7 @@ final class SoftKvmController: ObservableObject {
             }
         }
         motionLease.reset()
+        lastOutboundUnifiedTsUs = 0
         nativePassthroughDownSet.removeAll()
         physicalLeftHeldInRemoteSession = false
         let effects = stateMachine.handleDisconnectOrSystemInterrupt(reason: reason, nowMs: currentStateMachineNowMs())
@@ -5392,6 +5394,10 @@ final class SoftKvmController: ObservableObject {
             var clampedTsList: [Int64] = []
             clampedTsList.reserveCapacity(timedEvents.count)
             for item in timedEvents {
+                // 若首轮 0x35 校准收敛产生大负偏移（回退 > 1s），重锚出站时标高水位避免被未校准高值锁死
+                if lastOutboundUnifiedTsUs > 0 && item.unifiedTsUs + 1_000_000 < lastOutboundUnifiedTsUs {
+                    lastOutboundUnifiedTsUs = item.unifiedTsUs
+                }
                 let ts = max(lastOutboundUnifiedTsUs, item.unifiedTsUs)
                 lastOutboundUnifiedTsUs = ts
                 clampedTsList.append(ts)
@@ -5400,7 +5406,11 @@ final class SoftKvmController: ObservableObject {
             if let first = clampedTsList.first {
                 baseTs = first
             } else {
-                let nowTs = max(lastOutboundUnifiedTsUs, localMonoToUnifiedUs(nowMonoUs))
+                let rawNowTs = localMonoToUnifiedUs(nowMonoUs)
+                if lastOutboundUnifiedTsUs > 0 && rawNowTs + 1_000_000 < lastOutboundUnifiedTsUs {
+                    lastOutboundUnifiedTsUs = rawNowTs
+                }
+                let nowTs = max(lastOutboundUnifiedTsUs, rawNowTs)
                 lastOutboundUnifiedTsUs = nowTs
                 baseTs = nowTs
             }

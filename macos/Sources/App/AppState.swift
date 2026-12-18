@@ -1268,7 +1268,9 @@ final class AppState: ObservableObject {
         let kvmState = softKvm.liveStateMachineState
         guard let cgPoint = CGEvent(source: nil)?.location else { return }
         let hittingCrossSeam = softKvm.isCursorHittingCrossDeviceSeam(cgPoint)
-        if screenCalibration.isActive || LocalSeamWarpEngine.isSuppressed(by: kvmState, isHittingCrossDeviceSeam: hittingCrossSeam) {
+        if screenCalibration.isActive
+            || softKvm.isPeerLeaseHoldingLocalCursor
+            || LocalSeamWarpEngine.isSuppressed(by: kvmState, isHittingCrossDeviceSeam: hittingCrossSeam) {
             localSeamWarpEngine.resetTracking()
             return
         }
