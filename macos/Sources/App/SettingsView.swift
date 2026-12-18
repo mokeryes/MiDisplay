@@ -349,6 +349,8 @@ struct SettingsView: View {
                     calibration: state.screenCalibration
                 )
 
+                localSeamWarpCard
+
                 HStack(alignment: .top, spacing: 14) {
                     screenSidebarCard
                         .frame(width: 272)
@@ -361,11 +363,21 @@ struct SettingsView: View {
                                 controller: ddcController,
                                 peerMatch: state.peerLink.peerMatch(forDisplayKey: ddcController.displayKey),
                                 peerConnected: state.peerLink.isConnected,
+                                manualDiagonalInches: state.manualDiagonalInches(forDisplayKey: ddcController.displayKey),
+                                onUpdateManualDiagonalInches: { inches in
+                                    state.setManualDiagonalInches(inches, forDisplayKey: ddcController.displayKey)
+                                },
                                 onSwitchInput: { code in
                                     state.switchExternalDisplayInput(ddcController, to: code)
                                 },
+                                onSwitchInputSpec: { spec in
+                                    state.switchExternalDisplayInput(ddcController, to: spec)
+                                },
                                 onPullBackViaPeer: { match in
                                     state.pullBackDdcMonitorFromPeer(match)
+                                },
+                                onCopyDiagnosticReport: {
+                                    _ = state.copySanitizedCompatibilityReportToPasteboard()
                                 }
                             )
                             .id(ddcController.id)
@@ -382,6 +394,42 @@ struct SettingsView: View {
             .padding(.bottom, 22)
         }
         .softTopScrollEdge()
+    }
+
+    private var localSeamWarpCard: some View {
+        let p = palette
+        return AirCard(padding: 12) {
+            HStack(alignment: .center, spacing: 12) {
+                AirIconWell(systemImage: "arrow.left.and.right", size: 30, iconSize: 13.5, radius: 9)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text("本地异构 PPI 接缝重映射")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(p.ink)
+
+                        if state.isLocalSeamWarpRecommended {
+                            Text("推荐开启 · PPI 差 > 5%")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(p.jade)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(p.jadeWash, in: Capsule())
+                        }
+                    }
+
+                    Text("跨不同尺寸或缩放比例的本机屏幕边界时，按物理毫米平滑映射光标高度；多机 Soft KVM 穿越时自动静默让位")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(p.titanium)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 10)
+
+                InkToggle(isOn: $state.localSeamWarpEnabled)
+                    .accessibilityLabel("本地异构 PPI 接缝重映射")
+            }
+        }
     }
 
     // MARK: - 左栏：「屏幕」列表 + 可拖拽 IP + 条件显示「待分配 IP」
@@ -588,7 +636,7 @@ struct SettingsView: View {
         let ext = state.externalController(forDisplayId: display.id)
         let title = ext?.displayName ?? display.name
         let badgeText = ext?.shortBadgeText ?? "软件调光"
-        let isDdc = ext?.backendKind == .ddc
+        let isHardwareActive = ext.map { $0.controlTier == .hardwareDdc || $0.controlTier == .builtinDisplayServices } ?? false
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
@@ -626,12 +674,12 @@ struct SettingsView: View {
                     }
 
                     HStack(spacing: 5) {
-                        Image(systemName: isDdc ? "circle.fill" : "circle.dashed")
+                        Image(systemName: isHardwareActive ? "circle.fill" : "circle.dashed")
                             .font(.system(size: 5.5, weight: .bold))
-                            .foregroundStyle(isDdc ? p.jade : p.titanium2)
+                            .foregroundStyle(isHardwareActive ? p.jade : p.titanium2)
                         Text(badgeText)
                             .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(isDdc ? p.jade : p.titanium)
+                            .foregroundStyle(isHardwareActive ? p.jade : p.titanium)
                             .lineLimit(1)
                     }
                 }
@@ -2532,6 +2580,26 @@ struct SettingsView: View {
                                 }
                             }
 
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("智能音频输出路由")
+                                        .font(.system(size: 13.5, weight: .medium))
+                                        .foregroundStyle(p.titanium)
+                                    Text(activeAudioOutputSummary)
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(p.titanium2)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .padding(.leading, 44)
+                                Spacer(minLength: 10)
+                                Picker("", selection: $state.audioVolumeRoutingMode) {
+                                    Text("跟随当前音频输出设备").tag(AudioVolumeRoutingMode.followActiveOutputDevice)
+                                    Text("始终控制光标所在显示器").tag(AudioVolumeRoutingMode.alwaysControlCursorMonitor)
+                                }
+                                .labelsHidden()
+                                .frame(width: 220)
+                            }
+
                             Rectangle()
                                 .fill(p.hairline)
                                 .frame(height: 0.5)
@@ -2619,6 +2687,30 @@ struct SettingsView: View {
             .padding(.bottom, 24)
         }
         .softTopScrollEdge()
+    }
+
+    private var activeAudioOutputSummary: String {
+        guard let output = state.activeAudioOutput else {
+            return "未检测到默认音频输出设备；跟随模式下蓝牙耳机或内置扬声器活跃时自动放行系统音量键"
+        }
+        let transportLabel: String = {
+            switch output.transport {
+            case .hdmi: return "HDMI 显示器音频"
+            case .displayPort: return "DisplayPort 显示器音频"
+            case .thunderbolt: return "Thunderbolt 显示器音频"
+            case .bluetooth: return "蓝牙音频"
+            case .usb: return "USB 音频设备"
+            case .builtIn: return "内置扬声器 / 耳机"
+            case .virtual: return "虚拟音频设备"
+            case .unknown: return "其他音频设备"
+            }
+        }()
+        if state.audioVolumeRoutingMode == .followActiveOutputDevice {
+            return output.isExternalDisplayAudio
+                ? "当前输出：\(transportLabel)（已自动接管外接显示器音量）"
+                : "当前输出：\(transportLabel)（自动放行 macOS 原生音量键）"
+        }
+        return "当前输出：\(transportLabel)（已强制控制光标所在显示器音量）"
     }
 
     private var brightnessTargetTagBinding: Binding<String> {
@@ -3042,6 +3134,7 @@ struct SettingsView: View {
 
         @Environment(\.colorScheme) private var colorScheme
         @Environment(\.colorSchemeContrast) private var colorContrast
+        @State private var copiedCompatNotice = false
 
         private var palette: DS.Palette {
             DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
@@ -3225,6 +3318,7 @@ struct SettingsView: View {
 
         @Environment(\.colorScheme) private var colorScheme
         @Environment(\.colorSchemeContrast) private var colorContrast
+        @State private var copiedCompatNotice = false
 
         private var palette: DS.Palette {
             DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
@@ -3285,6 +3379,14 @@ struct SettingsView: View {
                         .padding(.leading, 44)
                     }
 
+                    if copiedCompatNotice {
+                        Label("已复制脱敏兼容报告至剪贴板（不含 IP / 序列号 / 用户名）", systemImage: "checkmark.circle.fill")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(p.jade)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.leading, 44)
+                    }
+
                     HStack(spacing: 8) {
                         Button("打开日志目录") {
                             state.openLogsInFinder()
@@ -3293,6 +3395,15 @@ struct SettingsView: View {
 
                         Button("导出诊断日志") {
                             state.exportDiagnosticLog()
+                        }
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
+
+                        Button("复制脱敏兼容报告") {
+                            _ = state.copySanitizedCompatibilityReportToPasteboard()
+                            copiedCompatNotice = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) {
+                                copiedCompatNotice = false
+                            }
                         }
                         .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
 
