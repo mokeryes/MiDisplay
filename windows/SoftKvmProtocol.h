@@ -351,6 +351,7 @@ namespace SoftKvm
         std::optional<int64_t> unifiedTsUs;
         std::optional<std::string> leaseOwnerHostId;
         std::optional<uint8_t> heldButtonsMask;
+        std::optional<uint32_t> prevSessionId;
 
         bool operator==(KvmCrossEnterMessage const&) const = default;
     };
@@ -504,6 +505,7 @@ namespace SoftKvm
         if (msg.unifiedTsUs.has_value()) obj["unifiedTsUs"] = *msg.unifiedTsUs;
         if (msg.leaseOwnerHostId.has_value()) obj["leaseOwnerHostId"] = *msg.leaseOwnerHostId;
         if (msg.heldButtonsMask.has_value()) obj["heldButtonsMask"] = static_cast<int64_t>(*msg.heldButtonsMask);
+        if (msg.prevSessionId.has_value() && *msg.prevSessionId != 0u) obj["prevSessionId"] = static_cast<int64_t>(*msg.prevSessionId);
         return PeerProtocol::Json::Stringify(PeerProtocol::Json::Value(std::move(obj)));
     }
 
@@ -524,6 +526,14 @@ namespace SoftKvm
         if (auto const* p = root->Get("heldButtonsMask"); p && p->IsNumber())
         {
             msg.heldButtonsMask = static_cast<uint8_t>(std::clamp<int64_t>(p->AsInt64(0), 0, 255));
+        }
+        if (auto const* p = root->Get("prevSessionId"); p && p->IsNumber())
+        {
+            int64_t const prevSid = p->AsInt64(0);
+            if (prevSid > 0)
+            {
+                msg.prevSessionId = static_cast<uint32_t>(prevSid);
+            }
         }
         if (msg.sessionId == 0) return std::nullopt;
         return msg;
@@ -1795,6 +1805,15 @@ namespace SoftKvm
     public:
         void Enqueue(PendingInjectOp const& op)
         {
+            if (op.kind == PendingInjectKind::WarpAbsolute && !m_ops.empty())
+            {
+                // 新绝对定位（含入站落点 Warp 或最新停泊/恢复 Warp）取代队列中尚未消费的旧停泊 WarpAbsolute (sessionId == 0)，
+                // 严格保留所有 sessionId == 0 的安全释放操作（MouseButton LeftUp / KeyHid Up 等）。
+                auto it = std::remove_if(m_ops.begin(), m_ops.end(), [](PendingInjectOp const& prev) {
+                    return prev.kind == PendingInjectKind::WarpAbsolute && prev.sessionId == 0;
+                });
+                m_ops.erase(it, m_ops.end());
+            }
             if (op.kind == PendingInjectKind::MouseMoveRelative)
             {
                 ++m_enqueuedMoveOps;
@@ -1914,11 +1933,17 @@ namespace SoftKvm
             return summary;
         }
 
-        // 退出或切换受控会话时调用：立即清除旧会话残留移动/按键包，仅保留无条件粘键释放（sessionId == 0）
+        // 退出或切换受控会话时调用：立即清除旧会话残留移动/按键包；
+        // 切入新会话（activeControlledSessionId != 0）时同时清除残留未消费的停泊 WarpAbsolute (sessionId == 0)，
+        // 严格保留所有无条件粘键/左键释放操作（MouseButton / KeyHid 且 sessionId == 0）。
         void PurgeStaleSessionOps(uint32_t activeControlledSessionId)
         {
             auto it = std::remove_if(m_ops.begin(), m_ops.end(), [activeControlledSessionId](PendingInjectOp const& op) {
-                return op.sessionId != 0 && op.sessionId != activeControlledSessionId;
+                if (op.sessionId != 0)
+                {
+                    return op.sessionId != activeControlledSessionId;
+                }
+                return activeControlledSessionId != 0 && op.kind == PendingInjectKind::WarpAbsolute;
             });
             m_ops.erase(it, m_ops.end());
             if (m_ops.empty())
@@ -4313,11 +4338,14 @@ namespace SoftKvm
         std::optional<bool> hideAndParkLocalCursor;
         std::optional<std::string> inheritedLeaseOwnerHostId;
         std::optional<uint8_t> inheritedHeldButtonsMask;
+        bool glareRejectedRemoteEnter{ false };
     };
 
     class SoftKvmStateMachine
     {
     public:
+        static constexpr int64_t kGlareWindowUs = 25'000LL;
+        static constexpr uint64_t kGlareLocalMaxWindowMs = 25ULL;
         void Configure(
             SoftKvmConfig const& config,
             std::string localHostId,
@@ -4490,7 +4518,7 @@ namespace SoftKvm
             m_lastRemoteRealInputMs = 0;
             m_lastOutboundSessionEndMs = 0;
             m_hasOutboundSessionEnd = false;
-            m_pendingOutboundCrossUnifiedTsUs.reset();
+            ResetPendingOutboundCross();
             ClearLastEntryAnchor();
             m_pendingSwitchHandoff.Reset();
             m_bounceGuard.Reset();
@@ -4648,7 +4676,7 @@ namespace SoftKvm
                 m_lastCrossingSyncEpochMs = nextEpoch;
                 m_lastRemoteActivityMs = 0;
                 m_lastRemoteRealInputMs = 0;
-                m_pendingOutboundCrossUnifiedTsUs.reset();
+                ResetPendingOutboundCross();
                 ClearLastEntryAnchor();
                 m_pendingSwitchHandoff.Reset();
                 m_bounceGuard.Reset();
@@ -4732,7 +4760,7 @@ namespace SoftKvm
             m_lastCrossingSyncEpochMs = nextEpoch;
             m_lastRemoteActivityMs = 0;
             m_lastRemoteRealInputMs = 0;
-            m_pendingOutboundCrossUnifiedTsUs.reset();
+            ResetPendingOutboundCross();
             ResetLocalDragSeamHysteresis();
             ResetLastCursor();
 
@@ -4877,7 +4905,7 @@ namespace SoftKvm
                     m_crossingToggleActive = false;
                     m_remoteCrossingActive = false;
                     m_crossingArmedOnRemote = false;
-                    m_pendingOutboundCrossUnifiedTsUs.reset();
+                    ResetPendingOutboundCross();
                     m_bounceGuard.Reset();
                     ResetLocalDragSeamHysteresis();
                     ResetLastCursor();
@@ -4928,6 +4956,7 @@ namespace SoftKvm
                         continue;
                     }
                     auto [entryX, entryY] = MapLocalCrossingToPeerEntry(geom, hit->crossX, hit->crossY);
+                    uint32_t const prevSid = (m_state == KvmState::PooledLocalFocus) ? m_activeSessionId : 0u;
                     m_activeSessionId = NextSessionId();
                     m_ledger.sessionId = m_activeSessionId;
                     if (m_ledger.poolMode == PoolMode::Locked)
@@ -4940,8 +4969,8 @@ namespace SoftKvm
                     }
                     m_state = KvmState::PooledRemoteFocus;
                     m_crossingArmedOnRemote = IsEffectiveCrossingOpen();
-                    int64_t const crossUnifiedTsUs = unifiedTsUs.value_or(wallClockMs * 1000LL);
-                    m_pendingOutboundCrossUnifiedTsUs = crossUnifiedTsUs;
+                    m_pendingOutboundCrossUnifiedTsUs = unifiedTsUs;
+                    m_pendingOutboundCrossLocalMs = effectiveNowMs;
                     m_pendingSwitchHandoff.Reset();
                     m_bounceGuard.Reset();
                     ResetLocalDragSeamHysteresis();
@@ -4955,12 +4984,16 @@ namespace SoftKvm
                     enter.entryY = entryY;
                     enter.swapCmdCtrl = EffectiveOutboundSwapCmdCtrl();
                     enter.tsMs = wallClockMs;
-                    enter.unifiedTsUs = crossUnifiedTsUs;
+                    enter.unifiedTsUs = unifiedTsUs;
                     if (!leaseOwnerHostId.empty())
                     {
                         enter.leaseOwnerHostId = std::string(leaseOwnerHostId);
                     }
                     enter.heldButtonsMask = heldButtonsMask;
+                    if (prevSid != 0u)
+                    {
+                        enter.prevSessionId = prevSid;
+                    }
 
                     fx.runLocalKeyUpSweep = true;
                     fx.sendCrossEnter = std::move(enter);
@@ -5066,13 +5099,14 @@ namespace SoftKvm
             return fx;
         }
 
-        // 收到对端 0x30 KvmCrossEnter（§1.4 去主从对称接收 + 同毫秒 Glare 碰撞 Mac 优先收敛）
+        // 收到对端 0x30 KvmCrossEnter（§1.4 去主从对称接收 + <=25ms 有界同毫秒 Glare 碰撞 Mac 优先收敛）
         StateMachineEffects OnRemoteCrossEnter(
             KvmCrossEnterMessage const& msg,
             uint64_t nowMs,
             int64_t epsilonUs = PeerProtocol::PeerClockSync::kBootstrapEpsilonUs)
         {
             StateMachineEffects fx{};
+            AdvanceSessionWatermark(msg.sessionId);
             if (!m_config.enabled)
             {
                 RecordOutboundSessionEnd(nowMs);
@@ -5080,16 +5114,38 @@ namespace SoftKvm
                 return fx;
             }
 
-            // 双端极端延迟下同时发出 0x30（Glare 碰撞）：
-            // 本机刚跨出进入 PooledRemoteFocus（m_pendingOutboundCrossUnifiedTsUs 有效且对端 sessionId <= 本机 sessionId）
-            // 使用 UnifiedEventPrecedence（ε 内 Mac 优先，同构小 hostId 优先）确定性裁决：
-            // - 若本机先跨出：维持 PooledRemoteFocus（忽略对端竞败 0x30）；
-            // - 若对端先跨出：撤回本机跨出，显形本机光标落入 PooledLocalFocus（绝不双隐光标死锁！）。
-            if (m_state == KvmState::PooledRemoteFocus
-                && m_pendingOutboundCrossUnifiedTsUs.has_value()
-                && msg.sessionId <= m_activeSessionId)
+            // 本机待决跨出 Glare 窗口过期清理（> 25ms 或单调时钟未前进时失效）
+            if (m_pendingOutboundCrossLocalMs.has_value()
+                && (nowMs < *m_pendingOutboundCrossLocalMs
+                    || (nowMs - *m_pendingOutboundCrossLocalMs) > kGlareLocalMaxWindowMs))
             {
-                int64_t const remoteTsUs = msg.unifiedTsUs.value_or(msg.tsMs * 1000LL);
+                ResetPendingOutboundCross();
+            }
+
+            // 因果返程豁免：对端携带的 prevSessionId 等于本机当前刚跨出的 activeSessionId，
+            // 表明对端已接收本机 0x30 并基于该会话跨回，绝非并发 Glare 碰撞，直接放行接收。
+            bool const isCausalReturn = (msg.prevSessionId.value_or(0u) != 0u)
+                && (msg.prevSessionId.value_or(0u) == m_activeSessionId);
+            if (isCausalReturn)
+            {
+                ResetPendingOutboundCross();
+            }
+
+            // 双端极端延迟下同时发出 0x30（Glare 碰撞）：
+            // 严禁按 sessionId 大小或墙钟回退做非对称门控！
+            // 仅当本机仍在 <=25ms 有界跨出窗内、双侧均携带真实同步 unifiedTsUs 且差值 <=25ms 时执行对称裁决：
+            // - 若本机跨出胜出：维持 PooledRemoteFocus 并标记 glareRejectedRemoteEnter 供诊断日志输出；
+            // - 其余一切情况（正常返程、>25ms、因果返程、缺失 unifiedTsUs 或对端胜出）：撤回本机跨出并显形光标落入 PooledLocalFocus！
+            if (!isCausalReturn
+                && m_state == KvmState::PooledRemoteFocus
+                && m_pendingOutboundCrossLocalMs.has_value()
+                && nowMs >= *m_pendingOutboundCrossLocalMs
+                && (nowMs - *m_pendingOutboundCrossLocalMs) <= kGlareLocalMaxWindowMs
+                && m_pendingOutboundCrossUnifiedTsUs.has_value()
+                && msg.unifiedTsUs.has_value()
+                && std::llabs(*msg.unifiedTsUs - *m_pendingOutboundCrossUnifiedTsUs) <= kGlareWindowUs)
+            {
+                int64_t const remoteTsUs = *msg.unifiedTsUs;
                 int64_t const localTsUs = *m_pendingOutboundCrossUnifiedTsUs;
                 std::string const remoteHost = !msg.fromHostId.empty() ? msg.fromHostId : PeerHostId();
                 auto const cmp = UnifiedEventPrecedence::Compare(
@@ -5099,7 +5155,8 @@ namespace SoftKvm
                 if (cmp == UnifiedEventPrecedence::Order::After)
                 {
                     // 本机跨出胜出：维持 PooledRemoteFocus
-                    m_pendingOutboundCrossUnifiedTsUs.reset();
+                    ResetPendingOutboundCross();
+                    fx.glareRejectedRemoteEnter = true;
                     return fx;
                 }
                 // 对端跨出胜出：继续落入下方接收分支，撤回本机跨出并显形光标
@@ -5113,7 +5170,6 @@ namespace SoftKvm
             }
             fx.runLocalKeyUpSweep = true;
 
-            m_sessionCounter = (std::max)(m_sessionCounter, msg.sessionId);
             m_activeSessionId = msg.sessionId;
             m_ledger.sessionId = msg.sessionId;
             if (m_ledger.poolMode == PoolMode::Locked)
@@ -5133,7 +5189,7 @@ namespace SoftKvm
             m_remoteSwapCmdCtrl = msg.swapCmdCtrl;
             m_lastRemoteActivityMs = nowMs;
             m_lastRemoteRealInputMs = nowMs;
-            m_pendingOutboundCrossUnifiedTsUs.reset();
+            ResetPendingOutboundCross();
             m_pendingSwitchHandoff.Reset();
             m_bounceGuard.Reset();
             ResetLocalDragSeamHysteresis();
@@ -5176,6 +5232,7 @@ namespace SoftKvm
         StateMachineEffects OnRemoteCrossLeave(KvmCrossLeaveMessage const& msg, uint64_t nowMs = 0)
         {
             StateMachineEffects fx{};
+            AdvanceSessionWatermark(msg.sessionId);
             if (m_state == KvmState::PooledRemoteFocus)
             {
                 if (msg.sessionId != 0 && m_activeSessionId != 0 && msg.sessionId != m_activeSessionId)
@@ -5195,7 +5252,7 @@ namespace SoftKvm
                     returnY = clampedY;
                 }
 
-                m_pendingOutboundCrossUnifiedTsUs.reset();
+                ResetPendingOutboundCross();
                 m_crossingArmedOnRemote = IsEffectiveCrossingOpen();
                 fx.setLocalCursorLocked = false;
                 fx.hideAndParkLocalCursor = false;
@@ -5302,6 +5359,7 @@ namespace SoftKvm
         StateMachineEffects OnRemoteInputBatch(KvmInputBatch const& batch, uint64_t nowMs)
         {
             StateMachineEffects fx{};
+            AdvanceSessionWatermark(batch.sessionId);
             if (m_state != KvmState::PooledLocalFocus && m_state != KvmState::ControlledByPeer)
             {
                 if (m_state != KvmState::PooledRemoteFocus && CanEmitOrphanReclaim(nowMs))
@@ -5352,9 +5410,10 @@ namespace SoftKvm
         }
 
         // 收到对端 0x33 KvmKeyUpSweep
-        StateMachineEffects OnRemoteKeyUpSweep(KvmKeyUpSweepMessage const& /*msg*/)
+        StateMachineEffects OnRemoteKeyUpSweep(KvmKeyUpSweepMessage const& msg)
         {
             StateMachineEffects fx{};
+            AdvanceSessionWatermark(msg.sessionId);
             fx.runLocalKeyUpSweep = true;
             return fx;
         }
@@ -5363,6 +5422,7 @@ namespace SoftKvm
         StateMachineEffects OnRemoteControlSync(KvmControlSyncMessage const& msg, uint64_t nowMs)
         {
             StateMachineEffects fx{};
+            AdvanceSessionWatermark(msg.sessionId);
 
             // 旧版 role_sync 静默忽略（§1.2 & §5.3.1）
             if (msg.action == kControlActionRoleSync)
@@ -5426,11 +5486,6 @@ namespace SoftKvm
                 m_ledger.poolWriterHostId = remoteWriter;
                 m_ledger.poolWriterOs = remoteWriterOs;
 
-                if (msg.sessionId != 0)
-                {
-                    m_sessionCounter = (std::max)(m_sessionCounter, msg.sessionId);
-                }
-
                 // 分支 A：Toggle OFF -> 双端同步退回 Locked
                 if (!nextActive && (isSymV2 || !lockedOnScreen))
                 {
@@ -5449,7 +5504,7 @@ namespace SoftKvm
                     m_crossingArmedOnRemote = false;
                     m_lastRemoteActivityMs = 0;
                     m_lastRemoteRealInputMs = 0;
-                    m_pendingOutboundCrossUnifiedTsUs.reset();
+                    ResetPendingOutboundCross();
                     ClearLastEntryAnchor();
                     m_pendingSwitchHandoff.Reset();
                     m_bounceGuard.Reset();
@@ -5547,7 +5602,7 @@ namespace SoftKvm
                 m_crossingToggleActive = true;
                 m_remoteCrossingActive = (nextMode == PoolMode::PooledOpen);
                 m_crossingArmedOnRemote = IsEffectiveCrossingOpen();
-                m_pendingOutboundCrossUnifiedTsUs.reset();
+                ResetPendingOutboundCross();
                 if (msg.leaseOwnerHostId.has_value())
                 {
                     fx.inheritedLeaseOwnerHostId = msg.leaseOwnerHostId;
@@ -5627,7 +5682,7 @@ namespace SoftKvm
                 m_crossingToggleActive = false;
                 m_remoteCrossingActive = false;
                 m_crossingArmedOnRemote = false;
-                m_pendingOutboundCrossUnifiedTsUs.reset();
+                ResetPendingOutboundCross();
                 if (!m_calibrationFreeCross)
                 {
                     m_state = KvmState::Locked;
@@ -5692,7 +5747,7 @@ namespace SoftKvm
                 m_crossingArmedOnRemote = false;
                 m_lastRemoteActivityMs = 0;
                 m_lastRemoteRealInputMs = 0;
-                m_pendingOutboundCrossUnifiedTsUs.reset();
+                ResetPendingOutboundCross();
                 ClearLastEntryAnchor();
                 m_bounceGuard.Reset();
                 ResetLocalDragSeamHysteresis();
@@ -5719,7 +5774,7 @@ namespace SoftKvm
                     m_crossingToggleActive = true;
                     m_remoteCrossingActive = true;
                     m_crossingArmedOnRemote = true;
-                    m_pendingOutboundCrossUnifiedTsUs.reset();
+                    ResetPendingOutboundCross();
                     m_pendingSwitchHandoff.Reset();
                     m_bounceGuard.Reset();
                     ResetLocalDragSeamHysteresis();
@@ -5809,7 +5864,7 @@ namespace SoftKvm
             m_lastCrossingSyncEpochMs = nextEpoch;
             m_lastRemoteActivityMs = 0;
             m_lastRemoteRealInputMs = 0;
-            m_pendingOutboundCrossUnifiedTsUs.reset();
+            ResetPendingOutboundCross();
             ClearLastEntryAnchor();
             m_pendingSwitchHandoff.Reset();
             m_bounceGuard.Reset();
@@ -5917,7 +5972,7 @@ namespace SoftKvm
             m_crossingArmedOnRemote = false;
             m_lastRemoteActivityMs = 0;
             m_lastRemoteRealInputMs = 0;
-            m_pendingOutboundCrossUnifiedTsUs.reset();
+            ResetPendingOutboundCross();
             ClearLastEntryAnchor();
             m_bounceGuard.Reset();
             ResetLocalDragSeamHysteresis();
@@ -5958,7 +6013,7 @@ namespace SoftKvm
             m_lastCrossingSyncEpochMs = 0;
             m_lastRemoteActivityMs = 0;
             m_lastRemoteRealInputMs = 0;
-            m_pendingOutboundCrossUnifiedTsUs.reset();
+            ResetPendingOutboundCross();
             ClearLastEntryAnchor();
             m_pendingSwitchHandoff.Reset();
             m_bounceGuard.Reset();
@@ -5995,7 +6050,7 @@ namespace SoftKvm
                 m_crossingArmedOnRemote = false;
                 m_lastRemoteActivityMs = 0;
                 m_lastRemoteRealInputMs = 0;
-                m_pendingOutboundCrossUnifiedTsUs.reset();
+                ResetPendingOutboundCross();
                 ClearLastEntryAnchor();
                 m_bounceGuard.Reset();
                 ResetLocalDragSeamHysteresis();
@@ -6034,7 +6089,7 @@ namespace SoftKvm
                 m_crossingArmedOnRemote = false;
                 m_lastRemoteActivityMs = 0;
                 m_lastRemoteRealInputMs = 0;
-                m_pendingOutboundCrossUnifiedTsUs.reset();
+                ResetPendingOutboundCross();
                 ClearLastEntryAnchor();
                 m_bounceGuard.Reset();
                 ResetLocalDragSeamHysteresis();
@@ -6068,7 +6123,7 @@ namespace SoftKvm
                 m_crossingToggleActive = false;
                 m_remoteCrossingActive = false;
                 m_crossingArmedOnRemote = false;
-                m_pendingOutboundCrossUnifiedTsUs.reset();
+                ResetPendingOutboundCross();
                 m_bounceGuard.Reset();
                 ResetLocalDragSeamHysteresis();
                 ResetLastCursor();
@@ -6111,7 +6166,7 @@ namespace SoftKvm
                 m_crossingToggleActive = false;
                 m_remoteCrossingActive = false;
                 m_crossingArmedOnRemote = false;
-                m_pendingOutboundCrossUnifiedTsUs.reset();
+                ResetPendingOutboundCross();
                 m_bounceGuard.Reset();
                 ResetLocalDragSeamHysteresis();
                 ResetLastCursor();
@@ -6237,7 +6292,7 @@ namespace SoftKvm
             m_crossingToggleActive = true;
             m_remoteCrossingActive = true;
             m_crossingArmedOnRemote = true;
-            m_pendingOutboundCrossUnifiedTsUs.reset();
+            ResetPendingOutboundCross();
             m_bounceGuard.Reset();
             ResetLocalDragSeamHysteresis();
             ResetLastCursor();
@@ -6672,6 +6727,19 @@ namespace SoftKvm
         uint64_t m_lastOutboundSessionEndMs{ 0 };
         bool m_hasOutboundSessionEnd{ false };
         std::optional<int64_t> m_pendingOutboundCrossUnifiedTsUs;
+        std::optional<uint64_t> m_pendingOutboundCrossLocalMs;
+        void ResetPendingOutboundCross() noexcept
+        {
+            m_pendingOutboundCrossUnifiedTsUs.reset();
+            m_pendingOutboundCrossLocalMs.reset();
+        }
+        void AdvanceSessionWatermark(uint32_t sid) noexcept
+        {
+            if (sid != 0u)
+            {
+                m_sessionCounter = (std::max)(m_sessionCounter, sid);
+            }
+        }
         void ClearLastEntryAnchor() noexcept
         {
             m_hasLastEntryAnchor = false;
