@@ -92,6 +92,37 @@ public struct AudioUdpEngineMetrics: Equatable, Sendable {
     public let droppedReplays: UInt64
 }
 
+public struct AudioUdpTelemetrySnapshot: Equatable, Sendable {
+    public let boundPort: UInt16
+    public let txPackets: UInt64
+    public let rxPackets: UInt64
+    public let txDtxHeartbeats: UInt64
+    public let rxAuthDrops: UInt64
+    public let rxUnknownPeerDrops: UInt64
+    public let plcFrames: UInt64
+    public let jitterMs: Double
+
+    public init(
+        boundPort: UInt16,
+        txPackets: UInt64,
+        rxPackets: UInt64,
+        txDtxHeartbeats: UInt64,
+        rxAuthDrops: UInt64,
+        rxUnknownPeerDrops: UInt64,
+        plcFrames: UInt64,
+        jitterMs: Double
+    ) {
+        self.boundPort = boundPort
+        self.txPackets = txPackets
+        self.rxPackets = rxPackets
+        self.txDtxHeartbeats = txDtxHeartbeats
+        self.rxAuthDrops = rxAuthDrops
+        self.rxUnknownPeerDrops = rxUnknownPeerDrops
+        self.plcFrames = plcFrames
+        self.jitterMs = jitterMs
+    }
+}
+
 // MARK: - Monotonic Microsecond Clock Helper
 
 public enum AudioMonotonicClock {
@@ -566,6 +597,9 @@ public final class AudioUdpMediaEngine {
     private var droppedUnknownPeer: UInt64 = 0
     private var droppedAuthFailures: UInt64 = 0
     private var droppedReplays: UInt64 = 0
+    private var plcFrames: UInt64 = 0
+    private var firstTxLogged: Bool = false
+    private var firstRxLogged: Bool = false
 
     // Optional observer callbacks (off RT audio callback thread)
     private var _onHeartbeatReceived: ((AudioStreamKey, UInt32) -> Void)?
@@ -655,6 +689,8 @@ public final class AudioUdpMediaEngine {
         _boundPort = actualPort
         isDualStackIPv6 = dualStack
         _isRunning = true
+        firstTxLogged = false
+        firstRxLogged = false
         stopFlag.pointee = 0
         OSMemoryBarrier()
 
@@ -966,6 +1002,7 @@ public final class AudioUdpMediaEngine {
 
         var sentDatagrams = 0
         var sentBytesTotal: UInt64 = 0
+        var firstTxPeerId: String?
         for sub in targets {
             let datagram: Data
             do {
@@ -989,17 +1026,29 @@ public final class AudioUdpMediaEngine {
             if sendBytes(fd: fd, dualStackIPv6: dualStack, data: datagram, ip: sub.ip, port: sub.port) {
                 sentDatagrams += 1
                 sentBytesTotal &+= UInt64(datagram.count)
+                if firstTxPeerId == nil {
+                    firstTxPeerId = sub.hostId
+                }
             }
         }
 
         if sentDatagrams > 0 {
+            var shouldLogFirstTx = false
             lock.lock()
             packetsSent &+= UInt64(sentDatagrams)
             bytesSent &+= sentBytesTotal
             if isHeartbeat {
                 heartbeatsSent &+= UInt64(sentDatagrams)
+            } else if !firstTxLogged {
+                firstTxLogged = true
+                shouldLogFirstTx = true
             }
             lock.unlock()
+            if shouldLogFirstTx {
+                AudioDiagnosticsLog.info(
+                    "udp first TX peer=\(firstTxPeerId ?? "unknown") stream=\(streamKind) seq=\(seq) frames=\(frameSamples)"
+                )
+            }
         }
         return sentDatagrams
     }
@@ -1019,6 +1068,22 @@ public final class AudioUdpMediaEngine {
             droppedUnknownPeer: droppedUnknownPeer,
             droppedAuthFailures: droppedAuthFailures,
             droppedReplays: droppedReplays
+        )
+    }
+
+    public func telemetrySnapshot() -> AudioUdpTelemetrySnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        let maxJitterMs = receiveStreams.values.map { $0.jitterBuffer.jitterMs }.max() ?? 0.0
+        return AudioUdpTelemetrySnapshot(
+            boundPort: _boundPort,
+            txPackets: packetsSent,
+            rxPackets: packetsReceived,
+            txDtxHeartbeats: heartbeatsSent,
+            rxAuthDrops: droppedAuthFailures,
+            rxUnknownPeerDrops: droppedUnknownPeer,
+            plcFrames: plcFrames,
+            jitterMs: maxJitterMs
         )
     }
 
@@ -1223,12 +1288,21 @@ public final class AudioUdpMediaEngine {
             return
         }
 
+        var shouldLogFirstRx = false
         packetsReceived &+= 1
         if verifiedHeader.isDtxHeartbeat {
             heartbeatsReceived &+= 1
+        } else if !firstRxLogged {
+            firstRxLogged = true
+            shouldLogFirstRx = true
         }
 
         readyFrames = streamState.jitterBuffer.drainReadyFrames()
+        for item in readyFrames {
+            if case .plc = item {
+                plcFrames &+= 1
+            }
+        }
         targetRings = Array(streamState.attachedRings.values)
         streamChannels = max(1, streamState.jitterBuffer.channels)
         heartbeatCb = _onHeartbeatReceived
@@ -1252,6 +1326,12 @@ public final class AudioUdpMediaEngine {
             case .empty:
                 break
             }
+        }
+
+        if shouldLogFirstRx {
+            AudioDiagnosticsLog.info(
+                "udp first RX peer=\(peer.hostId) stream=\(verifiedHeader.streamKind) seq=\(verifiedHeader.seq) frames=\(verifiedHeader.frameSamples)"
+            )
         }
     }
 

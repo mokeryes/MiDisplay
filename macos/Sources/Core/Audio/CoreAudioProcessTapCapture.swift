@@ -74,6 +74,25 @@ public enum CoreAudioProcessTapError: AudioOSStatusError, Equatable, CustomStrin
 
 // MARK: - RT-Safe IOProc Shared Context (Zero Locks, Zero Allocations, Zero ObjC)
 
+public struct ProcessTapTelemetrySnapshot: Equatable, Sendable {
+    public let capturedFrames: UInt64
+    public let droppedFrames: UInt64
+    public let capturedCallbacks: UInt64
+    public let capturedNonZeroCallbacks: UInt64
+
+    public init(
+        capturedFrames: UInt64,
+        droppedFrames: UInt64,
+        capturedCallbacks: UInt64,
+        capturedNonZeroCallbacks: UInt64
+    ) {
+        self.capturedFrames = capturedFrames
+        self.droppedFrames = droppedFrames
+        self.capturedCallbacks = capturedCallbacks
+        self.capturedNonZeroCallbacks = capturedNonZeroCallbacks
+    }
+}
+
 private struct ProcessTapIoContext {
     var active: Int32
     var ringBufferRef: Unmanaged<LockFreeAudioRingBuffer>
@@ -81,6 +100,22 @@ private struct ProcessTapIoContext {
     var scratchCapacityFrames: Int
     var capturedFrames: UInt64
     var droppedFrames: UInt64
+    var capturedCallbacks: UInt64
+    var capturedNonZeroCallbacks: UInt64
+}
+
+@inline(__always)
+private func bufferHasNonZeroSample(_ samples: UnsafePointer<Float>, count: Int) -> Bool {
+    guard count > 0 else { return false }
+    let stride = max(1, count / 64)
+    var idx = 0
+    while idx < count {
+        if fabsf(samples[idx]) > 1e-6 {
+            return true
+        }
+        idx += stride
+    }
+    return false
 }
 
 /// Strictly RT-safe C-compatible CoreAudio IOProc callback.
@@ -126,6 +161,10 @@ private func processTapAudioDeviceIOProc(
         let totalFrames = Int(firstBuf.mDataByteSize) / (bytesPerSample * firstCh)
         guard totalFrames > 0 else { return noErr }
         let src = firstDataRaw.assumingMemoryBound(to: Float.self)
+        ctx.pointee.capturedCallbacks &+= 1
+        if bufferHasNonZeroSample(src, count: totalFrames * firstCh) {
+            ctx.pointee.capturedNonZeroCallbacks &+= 1
+        }
 
         if firstCh == 2 {
             let written = ring.write(from: src, frameCount: totalFrames)
@@ -150,6 +189,7 @@ private func processTapAudioDeviceIOProc(
                 offset += chunk
             }
         }
+        OSMemoryBarrier()
         return noErr
     }
 
@@ -164,6 +204,10 @@ private func processTapAudioDeviceIOProc(
 
         let srcL = firstDataRaw.assumingMemoryBound(to: Float.self)
         let srcR = rightRaw.assumingMemoryBound(to: Float.self)
+        ctx.pointee.capturedCallbacks &+= 1
+        if bufferHasNonZeroSample(srcL, count: totalFrames) || bufferHasNonZeroSample(srcR, count: totalFrames) {
+            ctx.pointee.capturedNonZeroCallbacks &+= 1
+        }
 
         var offset = 0
         while offset < totalFrames {
@@ -179,6 +223,7 @@ private func processTapAudioDeviceIOProc(
             }
             offset += chunk
         }
+        OSMemoryBarrier()
         return noErr
     }
 
@@ -186,6 +231,10 @@ private func processTapAudioDeviceIOProc(
     let totalFrames = Int(firstBuf.mDataByteSize) / bytesPerSample
     guard totalFrames > 0 else { return noErr }
     let srcMono = firstDataRaw.assumingMemoryBound(to: Float.self)
+    ctx.pointee.capturedCallbacks &+= 1
+    if bufferHasNonZeroSample(srcMono, count: totalFrames) {
+        ctx.pointee.capturedNonZeroCallbacks &+= 1
+    }
     var offset = 0
     while offset < totalFrames {
         let chunk = min(totalFrames - offset, maxScratchFrames)
@@ -201,6 +250,7 @@ private func processTapAudioDeviceIOProc(
         }
         offset += chunk
     }
+    OSMemoryBarrier()
     return noErr
 }
 
@@ -261,6 +311,16 @@ public final class CoreAudioProcessTapCapture {
         return ioContextPtr.pointee.droppedFrames
     }
 
+    public var telemetrySnapshot: ProcessTapTelemetrySnapshot {
+        OSMemoryBarrier()
+        return ProcessTapTelemetrySnapshot(
+            capturedFrames: ioContextPtr.pointee.capturedFrames,
+            droppedFrames: ioContextPtr.pointee.droppedFrames,
+            capturedCallbacks: ioContextPtr.pointee.capturedCallbacks,
+            capturedNonZeroCallbacks: ioContextPtr.pointee.capturedNonZeroCallbacks
+        )
+    }
+
     public init(ringCapacityFrames: Int = CoreAudioProcessTapCapture.defaultRingCapacityFrames) {
         self.ringBuffer = LockFreeAudioRingBuffer(
             requestedFrameCapacity: ringCapacityFrames,
@@ -277,7 +337,9 @@ public final class CoreAudioProcessTapCapture {
             scratchInterleaved: scratchPtr,
             scratchCapacityFrames: scratchCapacityFrames,
             capturedFrames: 0,
-            droppedFrames: 0
+            droppedFrames: 0,
+            capturedCallbacks: 0,
+            capturedNonZeroCallbacks: 0
         ))
     }
 
@@ -386,6 +448,8 @@ public final class CoreAudioProcessTapCapture {
         ringBuffer.reset()
         ioContextPtr.pointee.capturedFrames = 0
         ioContextPtr.pointee.droppedFrames = 0
+        ioContextPtr.pointee.capturedCallbacks = 0
+        ioContextPtr.pointee.capturedNonZeroCallbacks = 0
 
         if #available(macOS 14.2, *) {
             do {

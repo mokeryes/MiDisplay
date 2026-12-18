@@ -553,3 +553,136 @@ public struct AudioHalTopologySignature: Equatable, Hashable, Sendable {
         self.virtualMicDeviceUid = virtualMicDeviceUid
     }
 }
+
+// MARK: - Telemetry Heartbeat Formatter & Control-Plane Subscription Log Dedup
+
+/// 活跃期 30s 周期音频遥测快照（只读数据载体，用于生成单行 `[Audio] telemetry 30s:` 日志）。
+public struct AudioTelemetryHeartbeatSnapshot: Equatable, Sendable {
+    public let mode: String
+    public let boundPort: UInt16
+    public let activeSinkCount: Int
+    public let txPackets: UInt64
+    public let rxPackets: UInt64
+    public let txDtxHeartbeats: UInt64
+    public let rxAuthDrops: UInt64
+    public let rxUnknownPeerDrops: UInt64
+    public let plcFrames: UInt64
+    public let jitterMs: Double
+    public let captureCallbacks: UInt64
+    public let captureNonZeroCallbacks: UInt64
+    public let sinkUnderruns: UInt64
+    public let aecActive: Bool
+
+    public var isBypass: Bool {
+        mode.lowercased() == "bypass"
+    }
+
+    public init(
+        mode: String,
+        boundPort: UInt16,
+        activeSinkCount: Int,
+        txPackets: UInt64,
+        rxPackets: UInt64,
+        txDtxHeartbeats: UInt64,
+        rxAuthDrops: UInt64,
+        rxUnknownPeerDrops: UInt64,
+        plcFrames: UInt64,
+        jitterMs: Double,
+        captureCallbacks: UInt64,
+        captureNonZeroCallbacks: UInt64,
+        sinkUnderruns: UInt64,
+        aecActive: Bool
+    ) {
+        self.mode = mode
+        self.boundPort = boundPort
+        self.activeSinkCount = activeSinkCount
+        self.txPackets = txPackets
+        self.rxPackets = rxPackets
+        self.txDtxHeartbeats = txDtxHeartbeats
+        self.rxAuthDrops = rxAuthDrops
+        self.rxUnknownPeerDrops = rxUnknownPeerDrops
+        self.plcFrames = plcFrames
+        self.jitterMs = jitterMs
+        self.captureCallbacks = captureCallbacks
+        self.captureNonZeroCallbacks = captureNonZeroCallbacks
+        self.sinkUnderruns = sinkUnderruns
+        self.aecActive = aecActive
+    }
+}
+
+/// 纯逻辑 30s 遥测心跳格式化器：空闲期（bypass 且无任何活跃 Sink 或收发/丢包增量）返回 `nil` 保证零噪音。
+public enum AudioTelemetryHeartbeatFormatter {
+    public static func format(
+        current: AudioTelemetryHeartbeatSnapshot,
+        previous: AudioTelemetryHeartbeatSnapshot?
+    ) -> String? {
+        let deltaTx = counterDelta(current.txPackets, previous?.txPackets)
+        let deltaRx = counterDelta(current.rxPackets, previous?.rxPackets)
+        let deltaDtx = counterDelta(current.txDtxHeartbeats, previous?.txDtxHeartbeats)
+        let deltaAuthDrop = counterDelta(current.rxAuthDrops, previous?.rxAuthDrops)
+        let deltaUnknownDrop = counterDelta(current.rxUnknownPeerDrops, previous?.rxUnknownPeerDrops)
+
+        let isActive = current.activeSinkCount > 0
+            || deltaTx > 0
+            || deltaRx > 0
+            || deltaDtx > 0
+            || deltaAuthDrop > 0
+            || deltaUnknownDrop > 0
+            || !current.isBypass
+        guard isActive else { return nil }
+
+        let jitterText = String(format: "%.2f", current.jitterMs.isFinite ? current.jitterMs : 0.0)
+        return "telemetry 30s: mode=\(current.mode) port=\(current.boundPort) sinks=\(current.activeSinkCount) txPkt=\(current.txPackets)(+\(deltaTx)) rxPkt=\(current.rxPackets)(+\(deltaRx)) dtx=\(current.txDtxHeartbeats) authDrop=\(current.rxAuthDrops) unknownDrop=\(current.rxUnknownPeerDrops) plc=\(current.plcFrames) jitterMs=\(jitterText) capNonZero=\(current.captureNonZeroCallbacks)/\(current.captureCallbacks) sinkUnderrun=\(current.sinkUnderruns) aec=\(current.aecActive)"
+    }
+
+    private static func counterDelta(_ current: UInt64, _ previous: UInt64?) -> UInt64 {
+        guard let previous, current >= previous else { return current }
+        return current - previous
+    }
+}
+
+public struct AudioSubscriptionLogKey: Equatable, Hashable, Sendable {
+    public let peerId: String
+    public let wantSystemAudio: Bool
+    public let wantActiveMic: Bool
+
+    public init(peerId: String, wantSystemAudio: Bool, wantActiveMic: Bool) {
+        self.peerId = peerId
+        self.wantSystemAudio = wantSystemAudio
+        self.wantActiveMic = wantActiveMic
+    }
+}
+
+/// 控制面 `0x45` 订阅变更去重辅助：仅当 `(peerId, wantSystemAudio, wantActiveMic)` 相对上次发送/接收变化时输出日志文本。
+public struct AudioSubscriptionLogDeduplicator: Sendable {
+    private var lastTxByPeer: [String: AudioSubscriptionLogKey] = [:]
+    private var lastRxByPeer: [String: AudioSubscriptionLogKey] = [:]
+
+    public init() {}
+
+    public mutating func logMessageIfChanged(
+        direction: String,
+        peerId: String,
+        wantSystemAudio: Bool,
+        wantActiveMic: Bool
+    ) -> String? {
+        let key = AudioSubscriptionLogKey(
+            peerId: peerId,
+            wantSystemAudio: wantSystemAudio,
+            wantActiveMic: wantActiveMic
+        )
+        if direction == "tx" {
+            guard lastTxByPeer[peerId] != key else { return nil }
+            lastTxByPeer[peerId] = key
+        } else {
+            guard lastRxByPeer[peerId] != key else { return nil }
+            lastRxByPeer[peerId] = key
+        }
+        return "ctrl \(direction) 0x45 sub peer=\(peerId) wantSys=\(wantSystemAudio) wantMic=\(wantActiveMic)"
+    }
+
+    public mutating func reset() {
+        lastTxByPeer.removeAll()
+        lastRxByPeer.removeAll()
+    }
+}

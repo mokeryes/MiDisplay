@@ -642,5 +642,274 @@ func runAudioHalLifecycleAndLoggingTests() {
         print("  ✓ [MAC-P2-1/2] 错误码跳变穿透、恢复重置节流与 RT 槽位原子自重置排空旧帧")
     }
 
-    print("✅ 全部 11 项 AudioHalLifecycleAndLoggingTests 单元测试通过")
+    // 12. Telemetry heartbeat stays silent when idle and formats deltas when active
+    testTelemetryHeartbeatSilentWhenIdleAndLogsDeltasWhenActive()
+
+    // 13. UDP first-packet TX/RX milestone fires once per start() cycle + 0x45 subscription change dedup
+    testFirstPacketMilestoneAndSubscriptionChangeDedup()
+
+    print("✅ 全部 13 项 AudioHalLifecycleAndLoggingTests 单元测试通过")
+}
+
+private func testTelemetryHeartbeatSilentWhenIdleAndLogsDeltasWhenActive() {
+    let idleStart = AudioTelemetryHeartbeatSnapshot(
+        mode: "bypass",
+        boundPort: 49530,
+        activeSinkCount: 0,
+        txPackets: 0,
+        rxPackets: 0,
+        txDtxHeartbeats: 0,
+        rxAuthDrops: 0,
+        rxUnknownPeerDrops: 0,
+        plcFrames: 0,
+        jitterMs: 0.0,
+        captureCallbacks: 0,
+        captureNonZeroCallbacks: 0,
+        sinkUnderruns: 0,
+        aecActive: false
+    )
+    halAssert(
+        AudioTelemetryHeartbeatFormatter.format(current: idleStart, previous: nil) == nil,
+        "Idle bypass snapshot with zero traffic must return nil"
+    )
+
+    let idlePrev = AudioTelemetryHeartbeatSnapshot(
+        mode: "managed",
+        boundPort: 49530,
+        activeSinkCount: 1,
+        txPackets: 100,
+        rxPackets: 50,
+        txDtxHeartbeats: 4,
+        rxAuthDrops: 1,
+        rxUnknownPeerDrops: 1,
+        plcFrames: 2,
+        jitterMs: 0.8,
+        captureCallbacks: 80,
+        captureNonZeroCallbacks: 60,
+        sinkUnderruns: 3,
+        aecActive: true
+    )
+    let returnedToIdle = AudioTelemetryHeartbeatSnapshot(
+        mode: "bypass",
+        boundPort: 49530,
+        activeSinkCount: 0,
+        txPackets: 100,
+        rxPackets: 50,
+        txDtxHeartbeats: 4,
+        rxAuthDrops: 1,
+        rxUnknownPeerDrops: 1,
+        plcFrames: 2,
+        jitterMs: 0.0,
+        captureCallbacks: 80,
+        captureNonZeroCallbacks: 60,
+        sinkUnderruns: 3,
+        aecActive: false
+    )
+    halAssert(
+        AudioTelemetryHeartbeatFormatter.format(current: returnedToIdle, previous: idlePrev) == nil,
+        "Bypass snapshot with zero deltas must remain silent even when cumulative counters are non-zero"
+    )
+
+    let activeNow = AudioTelemetryHeartbeatSnapshot(
+        mode: "managed",
+        boundPort: 49530,
+        activeSinkCount: 2,
+        txPackets: 110,
+        rxPackets: 65,
+        txDtxHeartbeats: 5,
+        rxAuthDrops: 3,
+        rxUnknownPeerDrops: 2,
+        plcFrames: 4,
+        jitterMs: 1.25,
+        captureCallbacks: 100,
+        captureNonZeroCallbacks: 80,
+        sinkUnderruns: 7,
+        aecActive: true
+    )
+    let line = AudioTelemetryHeartbeatFormatter.format(current: activeNow, previous: idlePrev)
+    halAssert(line != nil, "Active snapshot must emit a telemetry heartbeat line")
+    if let line {
+        halAssert(line.contains("telemetry 30s:"), "Missing prefix: \(line)")
+        halAssert(line.contains("mode=managed port=49530 sinks=2"), "Missing mode/port/sinks: \(line)")
+        halAssert(line.contains("txPkt=110(+10)"), "Incorrect txPkt delta: \(line)")
+        halAssert(line.contains("rxPkt=65(+15)"), "Incorrect rxPkt delta: \(line)")
+        halAssert(line.contains("dtx=5 authDrop=3 unknownDrop=2 plc=4 jitterMs=1.25"), "Incorrect drop/plc/jitter fields: \(line)")
+        halAssert(line.contains("capNonZero=80/100 sinkUnderrun=7 aec=true"), "Incorrect cap/underrun/aec fields: \(line)")
+    }
+
+    // Even in bypass mode, new auth drops must surface immediately in heartbeat
+    let bypassWithDrop = AudioTelemetryHeartbeatSnapshot(
+        mode: "bypass",
+        boundPort: 49530,
+        activeSinkCount: 0,
+        txPackets: 100,
+        rxPackets: 50,
+        txDtxHeartbeats: 4,
+        rxAuthDrops: 2,
+        rxUnknownPeerDrops: 1,
+        plcFrames: 2,
+        jitterMs: 0.0,
+        captureCallbacks: 80,
+        captureNonZeroCallbacks: 60,
+        sinkUnderruns: 3,
+        aecActive: false
+    )
+    halAssert(
+        AudioTelemetryHeartbeatFormatter.format(current: bypassWithDrop, previous: idlePrev) != nil,
+        "Bypass snapshot with new rxAuthDrops delta must emit heartbeat"
+    )
+
+    // Verify RT-safe read-only snapshots on ProcessTapCapture and DirectedOutputSink
+    let tap = CoreAudioProcessTapCapture()
+    halAssert(
+        tap.telemetrySnapshot == ProcessTapTelemetrySnapshot(
+            capturedFrames: 0,
+            droppedFrames: 0,
+            capturedCallbacks: 0,
+            capturedNonZeroCallbacks: 0
+        ),
+        "Fresh ProcessTapCapture telemetrySnapshot must be zeroed"
+    )
+
+    let sink = CoreAudioDirectedOutputSink(deviceId: 998, deviceUid: "test-underrun-sink", isLoudspeaker: false)
+    halAssert(sink.underrunCount == 0, "Fresh sink underrunCount must be 0")
+    _ = try! sink.acquireSlot(forSourceId: "muted-src", targetGain: 0.0, targetLevelMs: 10.0)
+    var outL = [Float](repeating: 0.0, count: 48)
+    var outR = [Float](repeating: 0.0, count: 48)
+    outL.withUnsafeMutableBufferPointer { bufL in
+        outR.withUnsafeMutableBufferPointer { bufR in
+            sink.renderFramesForTesting(left: bufL.baseAddress!, right: bufR.baseAddress!, frameCount: 48, outputChannels: 2)
+        }
+    }
+    halAssert(sink.underrunCount == 0, "Muted slot (targetGain=0) must not count underrun callbacks")
+    sink.updateSourceGain(sourceId: "muted-src", targetGain: 0.8)
+    outL.withUnsafeMutableBufferPointer { bufL in
+        outR.withUnsafeMutableBufferPointer { bufR in
+            sink.renderFramesForTesting(left: bufL.baseAddress!, right: bufR.baseAddress!, frameCount: 48, outputChannels: 2)
+        }
+    }
+    halAssert(sink.underrunCount == 1, "Active unmuted slot with empty ring must increment underrunCount to 1, got \(sink.underrunCount)")
+
+    print("  ✓ 活跃期 30s 遥测心跳（空闲零日志、增量格式化）与采集/欠载只读快照")
+}
+
+private func testFirstPacketMilestoneAndSubscriptionChangeDedup() {
+    let captured = LockedBox<[(AudioDiagnosticsLog.Level, String)]>([])
+    AudioDiagnosticsLog.setCustomSink { level, msg in
+        captured.withLock { $0.append((level, msg)) }
+    }
+    defer { AudioDiagnosticsLog.setCustomSink(nil) }
+
+    let sessionKey = Data((0..<16).map { UInt8($0 * 11 + 5) })
+    let sender = AudioUdpMediaEngine(localHostId: "host-obs-tx", localHostShortId: 0x0A0B_0C0D)
+    let receiver = AudioUdpMediaEngine(localHostId: "host-obs-rx", localHostShortId: 0x1A1B_1C1D)
+    defer {
+        sender.stop()
+        receiver.stop()
+    }
+
+    let rxPort = try! receiver.start(preferredPort: 59_730)
+    _ = try! sender.start(preferredPort: rxPort)
+    try! receiver.registerPeerSession(AudioUdpPeerSession(
+        hostId: sender.localHostId,
+        hostShortId: sender.localHostShortId,
+        sessionKey: sessionKey,
+        isWiredLink: true
+    ))
+    try! sender.upsertSubscriber(AudioUdpSubscriber(
+        hostId: receiver.localHostId,
+        ip: "127.0.0.1",
+        port: rxPort,
+        sessionKey: sessionKey,
+        wantSystemAudio: true,
+        wantActiveMic: false
+    ))
+
+    let stereoFrame: [Float] = (0..<(AudioUdpMediaEngine.systemAudioFrameSamples * 2)).map { i in
+        0.25 * sinf(2.0 * Float.pi * 440.0 * Float(i / 2) / 48_000.0)
+    }
+    halAssert(sender.sendSystemAudioFrame(interleavedStereo240: stereoFrame) == 1, "First audio frame must send")
+    halAssert(sender.sendSystemAudioFrame(interleavedStereo240: stereoFrame) == 1, "Second audio frame must send")
+
+    let deadline1 = Date().addingTimeInterval(2.0)
+    while Date() < deadline1 {
+        let rxCount = receiver.telemetrySnapshot().rxPackets
+        let firstRxCount = captured.withLock { logs in
+            logs.filter { $0.1.contains("udp first RX ") }.count
+        }
+        if rxCount >= 2 && firstRxCount >= 1 { break }
+        usleep(5_000)
+    }
+
+    let cycle1Tx = captured.withLock { logs in logs.filter { $0.1.contains("udp first TX ") } }
+    let cycle1Rx = captured.withLock { logs in logs.filter { $0.1.contains("udp first RX ") } }
+    halAssert(cycle1Tx.count == 1, "Expected exactly 1 first-TX milestone in cycle 1, got \(cycle1Tx.count)")
+    halAssert(cycle1Rx.count == 1, "Expected exactly 1 first-RX milestone in cycle 1, got \(cycle1Rx.count)")
+    halAssert(
+        cycle1Tx[0].1.contains("peer=host-obs-rx") && cycle1Tx[0].1.contains("stream=hostSystemAudio") && cycle1Tx[0].1.contains("frames=240"),
+        "Unexpected first-TX milestone format: \(cycle1Tx[0].1)"
+    )
+    halAssert(
+        cycle1Rx[0].1.contains("peer=host-obs-tx") && cycle1Rx[0].1.contains("stream=hostSystemAudio") && cycle1Rx[0].1.contains("frames=240"),
+        "Unexpected first-RX milestone format: \(cycle1Rx[0].1)"
+    )
+    let txSnap1 = sender.telemetrySnapshot()
+    let rxSnap1 = receiver.telemetrySnapshot()
+    halAssert(txSnap1.txPackets == 2, "Expected txPackets=2, got \(txSnap1.txPackets)")
+    halAssert(rxSnap1.rxPackets == 2, "Expected rxPackets=2, got \(rxSnap1.rxPackets)")
+
+    // Restart both engines and confirm first-TX / first-RX milestones reset and emit once more
+    sender.stop()
+    receiver.stop()
+    captured.withLock { $0.removeAll() }
+
+    let rxPort2 = try! receiver.start(preferredPort: 59_730)
+    _ = try! sender.start(preferredPort: rxPort2)
+    if rxPort2 != rxPort {
+        try! sender.upsertSubscriber(AudioUdpSubscriber(
+            hostId: receiver.localHostId,
+            ip: "127.0.0.1",
+            port: rxPort2,
+            sessionKey: sessionKey,
+            wantSystemAudio: true,
+            wantActiveMic: false
+        ))
+    }
+    halAssert(sender.sendSystemAudioFrame(interleavedStereo240: stereoFrame) == 1, "Post-restart frame must send")
+    halAssert(sender.sendSystemAudioFrame(interleavedStereo240: stereoFrame) == 1, "Second post-restart frame must send")
+
+    let deadline2 = Date().addingTimeInterval(2.0)
+    while Date() < deadline2 {
+        let rxCount = receiver.telemetrySnapshot().rxPackets
+        let firstRxCount = captured.withLock { logs in
+            logs.filter { $0.1.contains("udp first RX ") }.count
+        }
+        if rxCount >= 4 && firstRxCount >= 1 { break }
+        usleep(5_000)
+    }
+
+    let cycle2Tx = captured.withLock { logs in logs.filter { $0.1.contains("udp first TX ") } }
+    let cycle2Rx = captured.withLock { logs in logs.filter { $0.1.contains("udp first RX ") } }
+    halAssert(cycle2Tx.count == 1, "Restarted sender must emit first-TX milestone exactly once, got \(cycle2Tx.count)")
+    halAssert(cycle2Rx.count == 1, "Restarted receiver must emit first-RX milestone exactly once, got \(cycle2Rx.count)")
+
+    // Verify 0x45 subscription change deduplication helper
+    var dedup = AudioSubscriptionLogDeduplicator()
+    let tx1 = dedup.logMessageIfChanged(direction: "tx", peerId: "win-1", wantSystemAudio: false, wantActiveMic: false)
+    halAssert(tx1 == "ctrl tx 0x45 sub peer=win-1 wantSys=false wantMic=false", "First tx should emit: \(String(describing: tx1))")
+    halAssert(dedup.logMessageIfChanged(direction: "tx", peerId: "win-1", wantSystemAudio: false, wantActiveMic: false) == nil, "Unchanged tx must dedup")
+    let tx2 = dedup.logMessageIfChanged(direction: "tx", peerId: "win-1", wantSystemAudio: true, wantActiveMic: false)
+    halAssert(tx2 == "ctrl tx 0x45 sub peer=win-1 wantSys=true wantMic=false", "Changed tx wantSys must emit: \(String(describing: tx2))")
+    halAssert(dedup.logMessageIfChanged(direction: "tx", peerId: "win-1", wantSystemAudio: true, wantActiveMic: false) == nil, "Repeated tx must dedup")
+
+    let rx1 = dedup.logMessageIfChanged(direction: "rx", peerId: "win-1", wantSystemAudio: true, wantActiveMic: false)
+    halAssert(rx1 == "ctrl rx 0x45 sub peer=win-1 wantSys=true wantMic=false", "First rx is independent of tx: \(String(describing: rx1))")
+    halAssert(dedup.logMessageIfChanged(direction: "rx", peerId: "win-1", wantSystemAudio: true, wantActiveMic: false) == nil, "Unchanged rx must dedup")
+    let rx2 = dedup.logMessageIfChanged(direction: "rx", peerId: "win-1", wantSystemAudio: true, wantActiveMic: true)
+    halAssert(rx2 == "ctrl rx 0x45 sub peer=win-1 wantSys=true wantMic=true", "Changed rx wantMic must emit: \(String(describing: rx2))")
+
+    dedup.reset()
+    halAssert(dedup.logMessageIfChanged(direction: "tx", peerId: "win-1", wantSystemAudio: true, wantActiveMic: false) != nil, "After reset, tx must emit again")
+
+    print("  ✓ UDP 首包里程碑（单次触发 + start() 重启重置）与 0x45 订阅变更去重")
 }
