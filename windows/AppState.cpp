@@ -771,6 +771,14 @@ std::wstring AppState::TrayTooltip() const
             return L"MiDisplay · 已暂停 " + std::to_wstring(pausedCount) + L" 项传输（点击面板继续）";
         }
     }
+    if (KvmCursorLockedOnPeer())
+    {
+        return L"MiDisplay · 光标已锁定在 " + KvmPeerDisplayName();
+    }
+    if (KvmCrossingActive())
+    {
+        return L"MiDisplay · 跨屏已激活";
+    }
     auto const* entry = ActiveEntry();
     if (!entry || !IsEntryConfigured(*entry))
     {
@@ -1357,6 +1365,14 @@ TrayProtocol::Snapshot AppState::Snapshot() const
     snap.kvmState = m_softKvm ? static_cast<int>(m_softKvm->CurrentState()) : 0;
     snap.kvmProcessElevated = m_processElevated;
     snap.kvmElevatedTaskInstalled = m_elevatedTaskInstalled;
+    snap.kvmCrossingActive = KvmCrossingActive();
+    snap.kvmCursorLockedOnPeer = KvmCursorLockedOnPeer();
+    snap.kvmToggleModMask = m_softKvmConfig.toggleModMask;
+    snap.kvmToggleVk = m_softKvmConfig.toggleVk;
+    if (snap.kvmCursorLockedOnPeer)
+    {
+        CopyWideTruncated(snap.kvmLockedPeerName, std::size(snap.kvmLockedPeerName), KvmPeerDisplayName());
+    }
 
     // —— 填充实屏校准会话 POD 快照 ——
     snap.screenCalibrationActive = m_calibrationActive;
@@ -7655,12 +7671,14 @@ void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
         {
             std::string peerHostId = snap.peerHostId;
             std::string peerOs = snap.peerOs;
+            std::string peerName = snap.peerHostName;
             if (m_peerConfig.trustedPeer.has_value())
             {
                 if (peerHostId.empty()) peerHostId = m_peerConfig.trustedPeer->peerHostId;
                 if (peerOs.empty()) peerOs = m_peerConfig.trustedPeer->peerOs;
+                if (peerName.empty()) peerName = m_peerConfig.trustedPeer->peerHostName;
             }
-            m_softKvm->SetKnownPeerInfo(peerHostId, peerOs);
+            m_softKvm->SetKnownPeerInfo(peerHostId, peerOs, peerName);
         }
         MiDisplay::AppLogger::Shared().Info(
             "PeerLink connected to " + snap.peerHostName + " (" + snap.activePeerIp + ")",
@@ -7735,7 +7753,7 @@ void AppState::HandlePeerPairingSucceeded(PeerProtocol::TrustedPeerRecord const&
     m_peerRelayStatus.clear();
     if (m_softKvm)
     {
-        m_softKvm->SetKnownPeerInfo(peer.peerHostId, peer.peerOs);
+        m_softKvm->SetKnownPeerInfo(peer.peerHostId, peer.peerOs, peer.peerHostName);
     }
     MiDisplay::AppLogger::Shared().Info(
         "PeerLink trusted " + peer.peerHostName + " (" + peer.peerOs + ")",
@@ -7813,10 +7831,14 @@ void AppState::HandlePeerControlMessage(
     {
         if (auto topo = PeerProtocol::ParsePeerHostTopology(json))
         {
-            // 对端带内通告的物理网卡端点：交给 PeerLink 做 Windows -> 对端 有线主动出站升轨（空列表也需同步以清除陈旧端点）
+            // 对端带内通告的物理网卡端点与连接介质：交给 PeerLink 做有线升轨与快照暴露
             if (m_peerLink)
             {
                 m_peerLink->SetPeerAdvertisedEndpoints(topo->hostId, topo->advertisedEndpoints);
+                PeerLink::TransportKind peerKind = PeerLink::TransportKind::Unknown;
+                if (topo->localTransport == "wired") peerKind = PeerLink::TransportKind::Wired;
+                else if (topo->localTransport == "wifi") peerKind = PeerLink::TransportKind::Wifi;
+                m_peerLink->SetPeerTransport(peerKind);
             }
             m_peerTopology = std::move(*topo);
             ReconcilePeerDdcMatches();
@@ -8550,6 +8572,17 @@ void AppState::StartSoftKvm()
             });
         }
     };
+    cbs.onCrossingModeChanged = [weakSelf, dispatch](bool /*crossingActive*/, bool /*cursorLockedOnPeer*/) {
+        if (dispatch)
+        {
+            dispatch([weakSelf]() {
+                if (auto self = weakSelf.lock())
+                {
+                    self->Notify();
+                }
+            });
+        }
+    };
     // 对端 0x34 role_sync 经 LWW 裁决改变本机角色：回到 UI 线程持久化并刷新快照（设置页 BuildSynergySignature 随之刷新）
     cbs.onRoleSynced = [weakSelf, dispatch](SoftKvm::KvmRole role, std::string const& controllerHostId, int64_t roleUpdatedAtMs) {
         if (dispatch)
@@ -8734,18 +8767,21 @@ void AppState::SyncSoftKvmContext()
     {
         std::string peerHostId = m_peerTopology.has_value() ? m_peerTopology->hostId : std::string{};
         std::string peerOs = m_peerTopology.has_value() ? m_peerTopology->os : std::string{};
+        std::string peerName = m_peerTopology.has_value() ? m_peerTopology->hostName : std::string{};
         if (peerHostId.empty()) peerHostId = m_peerState.peerHostId;
         if (peerOs.empty()) peerOs = m_peerState.peerOs;
+        if (peerName.empty()) peerName = m_peerState.peerHostName;
         if (m_peerConfig.trustedPeer.has_value())
         {
             if (peerHostId.empty()) peerHostId = m_peerConfig.trustedPeer->peerHostId;
             if (peerOs.empty()) peerOs = m_peerConfig.trustedPeer->peerOs;
+            if (peerName.empty()) peerName = m_peerConfig.trustedPeer->peerHostName;
         }
-        m_softKvm->SetKnownPeerInfo(peerHostId, peerOs);
+        m_softKvm->SetKnownPeerInfo(peerHostId, peerOs, peerName);
     }
     else
     {
-        m_softKvm->SetKnownPeerInfo("", "");
+        m_softKvm->SetKnownPeerInfo("", "", "");
     }
     auto localTopo = BuildLocalPeerTopology();
     m_softKvm->UpdateUnifiedTopologyContext(
@@ -8753,7 +8789,129 @@ void AppState::SyncSoftKvmContext()
         localTopo,
         m_peerTopology,
         m_peerConfig.unifiedLayout);
+    SyncSoftKvmPollingQuality();
     UpdateLocalSeamWarpTopology();
+}
+
+void AppState::SyncSoftKvmPollingQuality()
+{
+    if (!m_softKvm) return;
+    SoftKvm::LinkPollingInput input{};
+    input.nowMs = static_cast<int64_t>(MonotonicNowMs());
+    if (m_peerState.controlConnected)
+    {
+        input.localWired = m_peerState.activeIsWired
+            || (m_peerState.activeLocalTransport == PeerLink::TransportKind::Wired);
+
+        PeerLink::TransportKind peerKind = m_peerState.peerTransport;
+        if (m_peerTopology.has_value())
+        {
+            if (m_peerTopology->localTransport == "wired") peerKind = PeerLink::TransportKind::Wired;
+            else if (m_peerTopology->localTransport == "wifi") peerKind = PeerLink::TransportKind::Wifi;
+        }
+        input.peerWired = (peerKind == PeerLink::TransportKind::Wired);
+        input.peerUnknown = (peerKind == PeerLink::TransportKind::Unknown);
+        input.isLinkLocal = m_peerState.activeIsLinkLocal
+            || m_peerState.isLinkLocal
+            || (m_peerTopology.has_value() && m_peerTopology->localLinkLocal);
+
+        input.rttStats.sampleCount = m_peerState.rttSampleCount;
+        input.rttStats.latestMs = m_peerState.rttLatestMs;
+        input.rttStats.medianMs = m_peerState.rttMedianMs;
+        input.rttStats.maxMs = m_peerState.rttMaxMs;
+        input.rttStats.spikeCount = m_peerState.rttSpikeCount;
+    }
+    else
+    {
+        input.peerUnknown = true;
+    }
+    m_softKvm->UpdateLinkPollingQuality(input);
+}
+
+void AppState::ToggleKvmCrossing()
+{
+    if (!m_softKvm) return;
+    m_softKvm->ToggleCrossingMode();
+    Notify();
+}
+
+void AppState::ReclaimKvmCursor()
+{
+    if (!m_softKvm) return;
+    m_softKvm->ReclaimCursorToController();
+    Notify();
+}
+
+bool AppState::KvmCrossingActive() const noexcept
+{
+    return m_softKvm && m_softKvm->IsCrossingActive();
+}
+
+bool AppState::KvmCursorLockedOnPeer() const noexcept
+{
+    return m_softKvm && m_softKvm->IsCursorLockedOnPeer();
+}
+
+bool AppState::KvmCanToggle() const noexcept
+{
+    return m_softKvm && m_softKvmConfig.enabled
+        && m_softKvmConfig.role == SoftKvm::KvmRole::Controller;
+}
+
+std::wstring AppState::KvmPeerDisplayName() const
+{
+    std::string name;
+    if (m_peerTopology.has_value() && !m_peerTopology->hostName.empty())
+    {
+        name = m_peerTopology->hostName;
+    }
+    else if (!m_peerState.peerHostName.empty())
+    {
+        name = m_peerState.peerHostName;
+    }
+    else if (m_peerConfig.trustedPeer.has_value() && !m_peerConfig.trustedPeer->peerHostName.empty())
+    {
+        name = m_peerConfig.trustedPeer->peerHostName;
+    }
+    return name.empty() ? std::wstring(L"对端设备") : Util::Utf8ToWide(name);
+}
+
+int AppState::ActiveTransferProgressPercent() const
+{
+    if (!m_clipSync) return -1;
+    auto transfers = m_clipSync->GetTransferSnapshots();
+    int runningCount = 0;
+    uint64_t runningBytesDone = 0;
+    uint64_t runningTotalBytes = 0;
+    int runningPercentSum = 0;
+    int runningKnownCount = 0;
+    for (auto const& t : transfers)
+    {
+        if (t.phase == ClipboardSync::TransferPhase::Running)
+        {
+            ++runningCount;
+            if (t.manifestFinal)
+            {
+                ++runningKnownCount;
+                runningPercentSum += std::clamp(t.percent, 0, 100);
+                if (t.totalBytes > 0)
+                {
+                    runningBytesDone += std::min(t.bytesDone, t.totalBytes);
+                    runningTotalBytes += t.totalBytes;
+                }
+            }
+        }
+    }
+    if (runningCount <= 0) return -1;
+    if (runningTotalBytes > 0)
+    {
+        return std::clamp(static_cast<int>((runningBytesDone * 100ULL) / runningTotalBytes), 0, 100);
+    }
+    if (runningKnownCount > 0)
+    {
+        return std::clamp(runningPercentSum / runningKnownCount, 0, 100);
+    }
+    return 0;
 }
 
 void AppState::MaybeNotifySoftKvmAfterSwitchAway(MonitorEntry const& entry, int sourceId, bool isDdcSwitch)
@@ -10635,13 +10793,18 @@ void AppState::SyncLocalSeamWarpMouseHook()
                             SoftKvm::KvmState const kvmState = self->m_softKvm
                                 ? self->m_softKvm->CurrentState()
                                 : SoftKvm::KvmState::Locked;
+                            bool const hittingCrossSeam = self->m_softKvm
+                                && self->m_softKvm->IsPointHittingCrossDeviceSeam(
+                                    static_cast<double>(ms->pt.x),
+                                    static_cast<double>(ms->pt.y));
                             std::optional<LocalSeamWarp::LocalSeamWarpResult> warped;
                             {
                                 std::lock_guard<std::mutex> lock(self->m_localSeamWarpMutex);
                                 warped = self->m_localSeamWarp.ProcessCursorMove(
                                     LocalSeamWarp::Point2D{ static_cast<double>(ms->pt.x), static_cast<double>(ms->pt.y) },
                                     static_cast<int64_t>(GetTickCount64()),
-                                    kvmState);
+                                    kvmState,
+                                    hittingCrossSeam);
                             }
                             if (warped.has_value())
                             {

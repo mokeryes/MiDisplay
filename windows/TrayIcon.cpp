@@ -144,6 +144,39 @@ void TrayIcon::SetVisualState(TrayVisualState state, std::wstring const& tooltip
     UpdateIcon();
 }
 
+void TrayIcon::SetKvmCrossingActive(bool active)
+{
+    if (m_kvmCrossingActive == active) return;
+    m_kvmCrossingActive = active;
+    if (m_window != nullptr)
+    {
+        UpdateIcon();
+    }
+}
+
+void TrayIcon::SetTransferProgressPercent(int percent)
+{
+    int const normalized = (percent < 0) ? -1 : std::clamp(percent, 0, 100);
+    if (m_transferProgressPercent == normalized) return;
+    m_transferProgressPercent = normalized;
+    if (m_window != nullptr)
+    {
+        UpdateIcon();
+    }
+}
+
+void TrayIcon::SetKvmMenuState(
+    bool canToggle,
+    bool crossingActive,
+    bool cursorLockedOnPeer,
+    std::wstring const& lockedPeerName)
+{
+    m_kvmCanToggle = canToggle;
+    m_kvmCursorLockedOnPeer = cursorLockedOnPeer;
+    m_kvmLockedPeerName = lockedPeerName;
+    SetKvmCrossingActive(crossingActive);
+}
+
 void TrayIcon::SetContextMenuHandler(std::function<void()> onContextMenu)
 {
     m_onContextMenu = std::move(onContextMenu);
@@ -240,10 +273,12 @@ HICON TrayIcon::RenderIcon() const
         graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
         graphics.Clear(Gdiplus::Color(0, 0, 0, 0));
 
-        // 纯单色：深色任务栏高对比纯白，浅色任务栏深墨；仅用透明度层级区分状态，严禁彩色 / 渐变
+        // 纯单色：深色任务栏高对比纯白 #FFFFFF，浅色任务栏深墨 #1A1A1E；仅用透明度层级区分状态，严禁彩色 / 渐变
+        // 渲染优先级：1. 文件传输进度条 > 2. 跨屏激活 (m_kvmCrossingActive) > 3. 常规显示状态
         BYTE tone = m_darkTaskbar ? 0xFF : 0x1A;
         BYTE toneBlue = m_darkTaskbar ? 0xFF : 0x1E;
-        bool isActiveState = (m_state == TrayVisualState::Online);
+        bool const hasTransferProgress = (m_transferProgressPercent >= 0);
+        bool const isActiveState = hasTransferProgress || m_kvmCrossingActive || (m_state == TrayVisualState::Online);
         Gdiplus::Color primary(255, tone, tone, toneBlue);
         Gdiplus::Color muted(140, tone, tone, toneBlue); // 约 0.55 透明度
         Gdiplus::Color frameColor = isActiveState ? primary : muted;
@@ -278,7 +313,48 @@ HICON TrayIcon::RenderIcon() const
             graphics.DrawLine(&framePen, Pt(centerX - baseHalfWidth, baseY), Pt(centerX + baseHalfWidth, baseY));
         }
 
-        // 2. 屏幕内部克制的单色符号
+        // 2. 屏幕内部克制的单色符号（1. 传输进度条 > 2. 跨屏激活 ↔ > 3. 常规显示状态）
+        if (hasTransferProgress)
+        {
+            // 传输进度条：同色系低透明轨道 + 全不透明进度条
+            float const trackX = bx + 2.5f;
+            float const trackW = bw - 5.0f;
+            float const trackH = 2.4f;
+            float const trackY = midY - trackH * 0.5f;
+            Gdiplus::SolidBrush trackBrush(Gdiplus::Color(80, tone, tone, toneBlue));
+            Gdiplus::GraphicsPath trackPath;
+            AddRoundedRect(trackPath, Rc(trackX, trackY, trackW, trackH), 1.0f * k);
+            graphics.FillPath(&trackBrush, &trackPath);
+
+            float const frac = static_cast<float>(std::clamp(m_transferProgressPercent, 0, 100)) / 100.0f;
+            float const fillW = std::max(trackH, trackW * frac);
+            Gdiplus::GraphicsPath fillPath;
+            AddRoundedRect(fillPath, Rc(trackX, trackY, fillW, trackH), 1.0f * k);
+            graphics.FillPath(&primaryBrush, &fillPath);
+        }
+        else if (m_kvmCrossingActive)
+        {
+            // 跨屏激活态：与 macOS MenuBarIcon.swift 18×18 逻辑坐标系 100% 一致的单行单色双向箭头 ↔
+            // 主轴 x: 4.5..13.5, y: 10.0；左右 45° 翼展 ±2.0；线宽 1.35（100% DPI 16px 锐利无粘连）
+            Gdiplus::Pen arrowPen(primary, 1.35f * k);
+            arrowPen.SetLineCap(Gdiplus::LineCapRound, Gdiplus::LineCapRound, Gdiplus::DashCapRound);
+            arrowPen.SetLineJoin(Gdiplus::LineJoinRound);
+
+            float const shaftY = 10.0f;
+            float const leftX = 4.5f;
+            float const rightX = 13.5f;
+            float const wing = 2.0f;
+
+            // 主轴
+            graphics.DrawLine(&arrowPen, Pt(leftX, shaftY), Pt(rightX, shaftY));
+            // 左 45° 箭头翼
+            graphics.DrawLine(&arrowPen, Pt(leftX + wing, shaftY + wing), Pt(leftX, shaftY));
+            graphics.DrawLine(&arrowPen, Pt(leftX + wing, shaftY - wing), Pt(leftX, shaftY));
+            // 右 45° 箭头翼
+            graphics.DrawLine(&arrowPen, Pt(rightX - wing, shaftY + wing), Pt(rightX, shaftY));
+            graphics.DrawLine(&arrowPen, Pt(rightX - wing, shaftY - wing), Pt(rightX, shaftY));
+        }
+        else
         switch (m_state)
         {
         case TrayVisualState::Online:
@@ -441,6 +517,16 @@ void TrayIcon::ShowContextMenu()
     }
     AppendMenuW(menu, MF_STRING, 1, L"打开面板");
     AppendMenuW(menu, MF_STRING, 2, L"刷新");
+    if (m_kvmCanToggle)
+    {
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, 5, m_kvmCrossingActive ? L"关闭跨屏键鼠" : L"开启跨屏键鼠");
+        if (m_kvmCursorLockedOnPeer)
+        {
+            AppendMenuW(menu, MF_STRING, 6, L"收回光标至主控端");
+        }
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 3, L"设置…");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 4, L"退出");

@@ -1,7 +1,7 @@
 #pragma once
 
-// MiDisplay Wave 4 Win32 Soft KVM 运行时引擎：
-// - 专用低延迟输入/钩子线程（WH_KEYBOARD_LL + WH_MOUSE_LL + CursorPortalOverlay + 2.5ms 合并 + 150ms 保活 + 450ms 看门狗）
+// MiDisplay Wave 4 Win32 Soft KVM 运行时引擎（纯 Toggle 跨屏模式 + 三档自适应回报率 + 1000Hz 无锁快路径）：
+// - 专用低延迟输入/钩子线程（WH_KEYBOARD_LL + WH_MOUSE_LL + CursorPortalOverlay 窄带辉光/Liquid Glass 胶囊 + 动态回报率合并 + 100ms 保活 + 1500ms 看门狗）
 // - 自注入回环免疫：所有 SendInput 严格标记 dwExtraInfo = 0x4D494453 ("MIDS")，低级钩子无条件忽略
 // - ClipCursor 锚定锁与退出/崩溃/锁屏/休眠零残余解锁保障（EmergencyUnlockCursorAtomic）
 // - 管理员窗口操控增强（TokenElevation 查询 + schtasks.exe "MiDisplayElevated" ONLOGON /RL HIGHEST 免 UAC 计划任务）
@@ -41,6 +41,8 @@ namespace SoftKvm
         std::function<bool(PeerProtocol::PeerMessageType, uint8_t const*, size_t)> sendControlBinary;
         std::function<bool(PeerProtocol::PeerMessageType, std::string_view)> sendControlJson;
         std::function<void(KvmState)> onStateChanged;
+        // Toggle 跨屏激活态或光标锁定被控端状态变化回调（无锁上下文）：AppState/TrayHost 据此更新托盘 ↔ 图标、Tooltip 与菜单
+        std::function<void(bool /*crossingActive*/, bool /*cursorLockedOnPeer*/)> onCrossingModeChanged;
         // 对端 0x34 role_sync 经 LWW 裁决改变本机角色后回调（无锁上下文）：AppState 据此持久化配置并刷新设置页
         std::function<void(KvmRole, std::string const&, int64_t)> onRoleSynced;
 
@@ -96,8 +98,16 @@ namespace SoftKvm
         // 立即向对端发送一次 0x34 role_sync（连接建立对账 / 用户手动切换角色后调用）
         void SendRoleSyncToPeer();
 
-        // 连接/握手建立时兜底同步已知对端身份与 OS（用于拓扑首包到达前同构修饰键直通判定）
-        void SetKnownPeerInfo(std::string_view peerHostId, std::string_view peerOs);
+        // 连接/握手建立时兜底同步已知对端身份、OS 与可读主机名（用于修饰键直通判定与 Liquid Glass 通知胶囊文案）
+        void SetKnownPeerInfo(std::string_view peerHostId, std::string_view peerOs, std::string_view peerName = {});
+        // 同步链路质量快照（PeerLink 16 样本 RTT / 本端与对端介质 / Link-Local）至全自动三档回报率控制器
+        void UpdateLinkPollingQuality(LinkPollingInput const& input);
+        // 托盘菜单/快捷键触发 Toggle 跨屏开关或强制收回光标至主控端
+        void ToggleCrossingMode();
+        void ReclaimCursorToController();
+        bool IsCrossingActive() const noexcept;
+        bool IsCursorLockedOnPeer() const noexcept;
+        bool IsPointHittingCrossDeviceSeam(double cursorX, double cursorY) const noexcept;
         void UpdateTopologyContext(
             bool peerConnected,
             PeerProtocol::PeerHostTopology const& localTopology,

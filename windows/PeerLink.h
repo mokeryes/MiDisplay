@@ -11,6 +11,7 @@
 #include "PeerLayout.h"
 #include "PeerProtocol.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -35,6 +36,76 @@ namespace PeerLink
         Unknown = 0,
         Wired = 1,
         Wifi = 2,
+    };
+
+    // 控制信道 RTT 滑窗统计器（16 样本，>= 25ms 尖峰计数；与 macOS PeerRttTracker 100% 对称）
+    class ControlRttTracker
+    {
+    public:
+        static constexpr size_t kDefaultCapacity = 16;
+        static constexpr int64_t kDefaultSpikeThresholdMs = 25;
+        static constexpr int64_t kMaxClampedRttMs = 5000;
+
+        explicit ControlRttTracker(
+            size_t capacity = kDefaultCapacity,
+            int64_t spikeThresholdMs = kDefaultSpikeThresholdMs) noexcept
+            : m_capacity(capacity > 0 ? capacity : 1)
+            , m_spikeThresholdMs(spikeThresholdMs > 0 ? spikeThresholdMs : 1)
+        {
+        }
+
+        void Record(int64_t rttMs)
+        {
+            int64_t const clamped = std::clamp<int64_t>(rttMs, 0, kMaxClampedRttMs);
+            m_samplesMs.push_back(clamped);
+            if (m_samplesMs.size() > m_capacity)
+            {
+                m_samplesMs.erase(
+                    m_samplesMs.begin(),
+                    m_samplesMs.begin() + static_cast<std::ptrdiff_t>(m_samplesMs.size() - m_capacity));
+            }
+        }
+
+        void Reset() noexcept
+        {
+            m_samplesMs.clear();
+        }
+
+        size_t SampleCount() const noexcept { return m_samplesMs.size(); }
+        int64_t LatestMs() const noexcept { return m_samplesMs.empty() ? 0 : m_samplesMs.back(); }
+
+        int64_t MedianMs() const
+        {
+            if (m_samplesMs.empty()) return 0;
+            std::vector<int64_t> sorted = m_samplesMs;
+            std::sort(sorted.begin(), sorted.end());
+            return sorted[sorted.size() / 2];
+        }
+
+        int64_t MaxMs() const noexcept
+        {
+            int64_t peak = 0;
+            for (int64_t v : m_samplesMs)
+            {
+                if (v > peak) peak = v;
+            }
+            return peak;
+        }
+
+        size_t SpikeCount() const noexcept
+        {
+            size_t spikes = 0;
+            for (int64_t v : m_samplesMs)
+            {
+                if (v >= m_spikeThresholdMs) ++spikes;
+            }
+            return spikes;
+        }
+
+    private:
+        size_t m_capacity{ kDefaultCapacity };
+        int64_t m_spikeThresholdMs{ kDefaultSpikeThresholdMs };
+        std::vector<int64_t> m_samplesMs;
     };
 
     struct DiscoveredHost
@@ -75,6 +146,14 @@ namespace PeerLink
         // 控制通道 socket 的真实本机出站 IP 与网卡介质（getsockname + GetAdaptersAddresses）
         std::string activeLocalIp;
         TransportKind activeLocalTransport{ TransportKind::Unknown };
+        // 对端上报的连接介质与 Link-Local 标记，以及 16 样本控制信道 RTT 抖动统计
+        TransportKind peerTransport{ TransportKind::Unknown };
+        bool isLinkLocal{ false };
+        size_t rttSampleCount{ 0 };
+        int64_t rttLatestMs{ 0 };
+        int64_t rttMedianMs{ 0 };
+        int64_t rttMaxMs{ 0 };
+        size_t rttSpikeCount{ 0 };
         std::string localHostId;
         std::string localHostName;
         std::string peerHostId;
@@ -172,6 +251,9 @@ namespace PeerLink
         void SetPeerAdvertisedEndpoints(
             std::string const& hostId,
             std::vector<PeerProtocol::PeerAdvertisedEndpoint> const& endpoints);
+
+        // 记录对端通过 TopologyHello 上报的连接介质（供 StateSnapshot 暴露给 SoftKvmEngine 自适应回报率控制器）
+        void SetPeerTransport(TransportKind transport);
 
         StateSnapshot GetStateSnapshot() const;
 
