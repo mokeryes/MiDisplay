@@ -2,7 +2,7 @@
 
 // MiDisplay Windows 防火墙入站规则非提权只读查询工具：
 // - 使用原生 COM INetFwPolicy2 / INetFwRules / INetFwRule 只读探测，无需管理员权限或外部子进程
-// - 校验 UDP 49527（局域网发现）与 TCP 49528-49529（控制与数据传输）入站放行规则均已启用
+// - 校验 UDP 49527（局域网发现）、UDP 49530（跨设备音频媒体流）与 TCP 49528-49529（控制与数据传输）入站放行规则均已启用
 // - 优先按规范名称 O(1) 精确查找，未命中时回退枚举全部入站规则以兼容旧版或自定义规则名称
 
 #include <cstdint>
@@ -23,8 +23,10 @@
 namespace MiDisplay::Firewall
 {
     inline constexpr wchar_t kDiscoveryRuleName[] = L"MiDisplay Discovery (UDP 49527)";
+    inline constexpr wchar_t kAudioRuleName[] = L"MiDisplay Audio (UDP 49530)";
     inline constexpr wchar_t kSynergyRuleName[] = L"MiDisplay Synergy (TCP 49528-49529)";
     inline constexpr uint16_t kDiscoveryUdpPort = 49527u;
+    inline constexpr uint16_t kAudioMediaUdpPort = 49530u;
     inline constexpr uint16_t kSynergyTcpControlPort = 49528u;
     inline constexpr uint16_t kSynergyTcpBulkPort = 49529u;
 
@@ -115,6 +117,52 @@ namespace MiDisplay::Firewall
                 pos = comma + 1u;
             }
             return false;
+        }
+
+        struct RuleMatchState
+        {
+            bool udpDiscoveryAllowed{ false };
+            bool udpAudioMediaAllowed{ false };
+            bool tcpControlAllowed{ false };
+            bool tcpBulkAllowed{ false };
+
+            bool AllSatisfied() const noexcept
+            {
+                return udpDiscoveryAllowed
+                    && udpAudioMediaAllowed
+                    && tcpControlAllowed
+                    && tcpBulkAllowed;
+            }
+        };
+
+        inline void EvaluatePortSpecAgainstMiDisplayPorts(
+            bool isUdp,
+            bool isTcp,
+            std::wstring_view portSpec,
+            RuleMatchState& state) noexcept
+        {
+            if (isUdp)
+            {
+                if (!state.udpDiscoveryAllowed && PortSpecContainsPort(portSpec, kDiscoveryUdpPort))
+                {
+                    state.udpDiscoveryAllowed = true;
+                }
+                if (!state.udpAudioMediaAllowed && PortSpecContainsPort(portSpec, kAudioMediaUdpPort))
+                {
+                    state.udpAudioMediaAllowed = true;
+                }
+            }
+            else if (isTcp)
+            {
+                if (!state.tcpControlAllowed && PortSpecContainsPort(portSpec, kSynergyTcpControlPort))
+                {
+                    state.tcpControlAllowed = true;
+                }
+                if (!state.tcpBulkAllowed && PortSpecContainsPort(portSpec, kSynergyTcpBulkPort))
+                {
+                    state.tcpBulkAllowed = true;
+                }
+            }
         }
 
 #ifdef _WIN32
@@ -213,18 +261,6 @@ namespace MiDisplay::Firewall
             }
         };
 
-        struct RuleMatchState
-        {
-            bool udpDiscoveryAllowed{ false };
-            bool tcpControlAllowed{ false };
-            bool tcpBulkAllowed{ false };
-
-            bool AllSatisfied() const noexcept
-            {
-                return udpDiscoveryAllowed && tcpControlAllowed && tcpBulkAllowed;
-            }
-        };
-
         inline bool IsRuleEnabledInboundAllow(INetFwRule* rule) noexcept
         {
             if (rule == nullptr)
@@ -276,24 +312,7 @@ namespace MiDisplay::Firewall
             }
 
             std::wstring_view const portSpec = localPorts.View();
-            if (isUdp)
-            {
-                if (!state.udpDiscoveryAllowed && PortSpecContainsPort(portSpec, kDiscoveryUdpPort))
-                {
-                    state.udpDiscoveryAllowed = true;
-                }
-            }
-            else if (isTcp)
-            {
-                if (!state.tcpControlAllowed && PortSpecContainsPort(portSpec, kSynergyTcpControlPort))
-                {
-                    state.tcpControlAllowed = true;
-                }
-                if (!state.tcpBulkAllowed && PortSpecContainsPort(portSpec, kSynergyTcpBulkPort))
-                {
-                    state.tcpBulkAllowed = true;
-                }
-            }
+            EvaluatePortSpecAgainstMiDisplayPorts(isUdp, isTcp, portSpec, state);
         }
 
         inline void CheckNamedRule(INetFwRules* rules, wchar_t const* ruleName, RuleMatchState& state) noexcept
@@ -350,6 +369,7 @@ namespace MiDisplay::Firewall
 
             // 1. 快路径：直接按规范规则名 O(1) 探测
             detail::CheckNamedRule(rules.ptr, kDiscoveryRuleName, state);
+            detail::CheckNamedRule(rules.ptr, kAudioRuleName, state);
             detail::CheckNamedRule(rules.ptr, kSynergyRuleName, state);
             if (state.AllSatisfied())
             {

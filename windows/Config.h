@@ -178,6 +178,10 @@ namespace Config
         inline constexpr wchar_t kManualDiagMapVal[] = L"ManualDiagonalInchesMap";
         inline constexpr wchar_t kForceAlphaSetVal[] = L"ForceAlphaOverlayKeys";
         inline constexpr wchar_t kTrustedPeerSlotsVal[] = L"TrustedPeerSlots";
+        inline constexpr wchar_t kAudioExpandedColumnVal[] = L"AudioExpandedColumn";
+        inline constexpr wchar_t kShowAudioMixerInPanelVal[] = L"ShowAudioMixerInPanel";
+        inline constexpr wchar_t kAutoSpeakerAecVal[] = L"AutoSpeakerAec";
+        inline constexpr wchar_t kAudioMuteRecoveryVal[] = L"AudioMuteRecovery";
 
         inline std::optional<uint32_t> ReadDword(wchar_t const* valueName) noexcept
         {
@@ -532,5 +536,147 @@ namespace Config
             slots.end());
         if (slots.size() == prevSize) return true;
         return SaveTrustedPeerSlots(slots);
+    }
+
+    // =========================================================================
+    // Phase 5 跨设备音频混合器持久化（跨平台可单测，共享 HKCU\Software\Wuhan\MiDisplay）
+    // =========================================================================
+
+    struct AudioMuteRecoveryRecord
+    {
+        std::wstring endpointId;
+        bool originalMuted{ false };
+
+        bool operator==(AudioMuteRecoveryRecord const&) const = default;
+    };
+
+    inline std::wstring EncodeAudioMuteRecovery(std::wstring const& endpointId, bool originalMuted)
+    {
+        std::wstring cleanId = DetailP1::SanitizeField(endpointId);
+        // 去除首尾空白，避免空端点写入脏恢复记录
+        while (!cleanId.empty() && cleanId.front() == L' ') cleanId.erase(cleanId.begin());
+        while (!cleanId.empty() && cleanId.back() == L' ') cleanId.pop_back();
+        if (cleanId.empty())
+        {
+            return {};
+        }
+        cleanId.push_back(L'\t');
+        cleanId.push_back(originalMuted ? L'1' : L'0');
+        return cleanId;
+    }
+
+    inline std::optional<AudioMuteRecoveryRecord> ParseAudioMuteRecovery(std::wstring_view raw)
+    {
+        size_t const tab = raw.find(L'\t');
+        if (tab == std::wstring_view::npos || tab == 0u || tab + 1u >= raw.size())
+        {
+            return std::nullopt;
+        }
+        // 拒绝多余分隔符
+        if (raw.find(L'\t', tab + 1u) != std::wstring_view::npos)
+        {
+            return std::nullopt;
+        }
+
+        std::wstring_view const idPart = raw.substr(0u, tab);
+        std::wstring_view const flagPart = raw.substr(tab + 1u);
+        if (flagPart != L"0" && flagPart != L"1")
+        {
+            return std::nullopt;
+        }
+
+        bool hasNonSpace = false;
+        for (wchar_t ch : idPart)
+        {
+            if (ch == L'\r' || ch == L'\n')
+            {
+                return std::nullopt;
+            }
+            if (ch != L' ')
+            {
+                hasNonSpace = true;
+            }
+        }
+        if (!hasNonSpace)
+        {
+            return std::nullopt;
+        }
+
+        AudioMuteRecoveryRecord rec{};
+        rec.endpointId.assign(idPart);
+        rec.originalMuted = (flagPart == L"1");
+        return rec;
+    }
+
+    // 音频混合器三栏展开列（-1=none, 0=mic, 1=hosts, 2=outputs，默认 0）
+    inline int GetAudioExpandedColumn() noexcept
+    {
+        auto raw = DetailP1::ReadDword(DetailP1::kAudioExpandedColumnVal);
+        if (!raw.has_value())
+        {
+            return 0;
+        }
+        int const col = static_cast<int>(static_cast<int32_t>(*raw));
+        if (col < -1 || col > 2)
+        {
+            return 0;
+        }
+        return col;
+    }
+
+    inline bool SetAudioExpandedColumn(int column) noexcept
+    {
+        int const clamped = std::clamp(column, -1, 2);
+        return DetailP1::WriteDword(
+            DetailP1::kAudioExpandedColumnVal,
+            static_cast<uint32_t>(static_cast<int32_t>(clamped)));
+    }
+
+    // 面板是否显示三栏音频混合器卡片（默认 true）
+    inline bool ShowAudioMixerInPanel() noexcept
+    {
+        return DetailP1::ReadDword(DetailP1::kShowAudioMixerInPanelVal).value_or(1u) != 0u;
+    }
+
+    inline bool SetShowAudioMixerInPanel(bool show) noexcept
+    {
+        return DetailP1::WriteDword(DetailP1::kShowAudioMixerInPanelVal, show ? 1u : 0u);
+    }
+
+    // 外放时自动消除麦克风回声（WebRTC AEC3，默认 true）
+    inline bool AutoSpeakerAecEnabled() noexcept
+    {
+        return DetailP1::ReadDword(DetailP1::kAutoSpeakerAecVal).value_or(1u) != 0u;
+    }
+
+    inline bool SetAutoSpeakerAecEnabled(bool enabled) noexcept
+    {
+        return DetailP1::WriteDword(DetailP1::kAutoSpeakerAecVal, enabled ? 1u : 0u);
+    }
+
+    // 第一级本机闭嘴崩溃恢复记录（"<endpointId>\t<0|1>"）
+    inline std::optional<AudioMuteRecoveryRecord> GetAudioMuteRecovery()
+    {
+        auto raw = DetailP1::ReadWide(DetailP1::kAudioMuteRecoveryVal);
+        if (!raw.has_value())
+        {
+            return std::nullopt;
+        }
+        return ParseAudioMuteRecovery(*raw);
+    }
+
+    inline bool SetAudioMuteRecovery(std::wstring const& endpointId, bool originalMuted)
+    {
+        std::wstring encoded = EncodeAudioMuteRecovery(endpointId, originalMuted);
+        if (encoded.empty())
+        {
+            return false;
+        }
+        return DetailP1::WriteWide(DetailP1::kAudioMuteRecoveryVal, encoded);
+    }
+
+    inline bool ClearAudioMuteRecovery()
+    {
+        return DetailP1::WriteWide(DetailP1::kAudioMuteRecoveryVal, L"");
     }
 }

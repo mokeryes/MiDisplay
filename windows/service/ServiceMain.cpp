@@ -43,6 +43,10 @@ namespace
     constexpr wchar_t kFirewallRuleDiscoveryDesc[] =
         L"Allow MiDisplay LAN and direct-link peer discovery on UDP port 49527.";
     constexpr wchar_t kFirewallRuleDiscoveryPorts[] = L"49527";
+    constexpr wchar_t kFirewallRuleAudioName[] = L"MiDisplay Audio (UDP 49530)";
+    constexpr wchar_t kFirewallRuleAudioDesc[] =
+        L"Allow MiDisplay low-latency cross-device audio media streaming on UDP port 49530.";
+    constexpr wchar_t kFirewallRuleAudioPorts[] = L"49530";
     constexpr wchar_t kFirewallRuleSynergyName[] = L"MiDisplay Synergy (TCP 49528-49529)";
     constexpr wchar_t kFirewallRuleSynergyDesc[] =
         L"Allow MiDisplay Soft KVM control and transfer channels on TCP ports 49528-49529.";
@@ -416,13 +420,19 @@ namespace
             kFirewallRuleDiscoveryDesc,
             NET_FW_IP_PROTOCOL_UDP,
             kFirewallRuleDiscoveryPorts);
+        bool const okAudio = UpsertFirewallInboundRule(
+            rules.Get(),
+            kFirewallRuleAudioName,
+            kFirewallRuleAudioDesc,
+            NET_FW_IP_PROTOCOL_UDP,
+            kFirewallRuleAudioPorts);
         bool const okSynergy = UpsertFirewallInboundRule(
             rules.Get(),
             kFirewallRuleSynergyName,
             kFirewallRuleSynergyDesc,
             NET_FW_IP_PROTOCOL_TCP,
             kFirewallRuleSynergyPorts);
-        return okDiscovery && okSynergy;
+        return okDiscovery && okAudio && okSynergy;
     }
 
     bool RemoveFirewallRules() noexcept
@@ -454,6 +464,7 @@ namespace
 
         bool ok = true;
         ok = RemoveFirewallRuleByName(rules.Get(), kFirewallRuleDiscoveryName) && ok;
+        ok = RemoveFirewallRuleByName(rules.Get(), kFirewallRuleAudioName) && ok;
         ok = RemoveFirewallRuleByName(rules.Get(), kFirewallRuleSynergyName) && ok;
         for (wchar_t const* legacyName : kLegacyFirewallRuleNames)
         {

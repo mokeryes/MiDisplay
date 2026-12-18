@@ -1,5 +1,8 @@
+#include "../AudioMixerEngine.h"
 #include "../BleProtocol.h"
+#include "../Config.h"
 #include "../Device.h"
+#include "../FirewallHelper.h"
 #include "../PortHostSync.h"
 
 #include <cstdint>
@@ -1082,6 +1085,130 @@ namespace
             t.Check(discovered.find(0x333333333333ULL) != discovered.end(), "Fresh entry kept");
         });
     }
+
+    void TestAudioMixerConfigFirewallAndEngineHelpers(TestRunner& t)
+    {
+        t.Case("Config 音频混合器持久化默认值与 AudioMuteRecovery 编码/解析边界", [&] {
+            // 非 Win32 宿主机默认配置回退语义
+            t.Check(Config::GetAudioExpandedColumn() == 0, "Default AudioExpandedColumn is 0 (mic)");
+            t.Check(Config::ShowAudioMixerInPanel(), "Default ShowAudioMixerInPanel is true");
+            t.Check(Config::AutoSpeakerAecEnabled(), "Default AutoSpeakerAecEnabled is true");
+
+            std::wstring const epId = L"{0.0.0.00000000}.{8f14e45f-1234-5678-9abc-def012345678}";
+            std::wstring const encFalse = Config::EncodeAudioMuteRecovery(epId, false);
+            t.Check(encFalse == epId + L"\t0", "Encode unmuted recovery record");
+            auto decFalse = Config::ParseAudioMuteRecovery(encFalse);
+            t.Check(decFalse.has_value() && decFalse->endpointId == epId && !decFalse->originalMuted,
+                "Parse unmuted recovery record");
+
+            std::wstring const encTrue = Config::EncodeAudioMuteRecovery(epId, true);
+            t.Check(encTrue == epId + L"\t1", "Encode muted recovery record");
+            auto decTrue = Config::ParseAudioMuteRecovery(encTrue);
+            t.Check(decTrue.has_value() && decTrue->endpointId == epId && decTrue->originalMuted,
+                "Parse muted recovery record");
+
+            // 控制字符清理与非法恢复串拒绝
+            t.Check(Config::EncodeAudioMuteRecovery(L"   ", false).empty(), "Reject whitespace-only endpointId");
+            std::wstring const encSanitized = Config::EncodeAudioMuteRecovery(L"ep\t1\n2", true);
+            auto decSanitized = Config::ParseAudioMuteRecovery(encSanitized);
+            t.Check(decSanitized.has_value() && decSanitized->endpointId == L"ep 1 2" && decSanitized->originalMuted,
+                "Sanitize tab/newline inside endpointId");
+
+            t.Check(!Config::ParseAudioMuteRecovery(L"").has_value(), "Reject empty recovery string");
+            t.Check(!Config::ParseAudioMuteRecovery(L"\t0").has_value(), "Reject missing endpointId");
+            t.Check(!Config::ParseAudioMuteRecovery(L"ep\t2").has_value(), "Reject invalid mute flag 2");
+            t.Check(!Config::ParseAudioMuteRecovery(L"ep\t0\textra").has_value(), "Reject extra tab column");
+            t.Check(!Config::ParseAudioMuteRecovery(L"ep").has_value(), "Reject missing tab separator");
+        });
+
+        t.Case("FirewallHelper UDP 49530 音频端口匹配（独立规则/合写规则/拒绝 * 通配符）", [&] {
+            using namespace MiDisplay::Firewall;
+
+            t.Check(kAudioMediaUdpPort == 49530u, "kAudioMediaUdpPort is 49530");
+            t.Check(std::wstring_view(kAudioRuleName) == L"MiDisplay Audio (UDP 49530)", "kAudioRuleName matches spec");
+
+            t.Check(detail::PortSpecContainsPort(L"49530", kAudioMediaUdpPort), "Match single port 49530");
+            t.Check(detail::PortSpecContainsPort(L"49527,49530", kAudioMediaUdpPort), "Match comma-separated 49527,49530");
+            t.Check(detail::PortSpecContainsPort(L"49527, 49530", kDiscoveryUdpPort), "Match 49527 in spaced list");
+            t.Check(detail::PortSpecContainsPort(L"49527-49530", kAudioMediaUdpPort), "Match range 49527-49530");
+            t.Check(!detail::PortSpecContainsPort(L"*", kAudioMediaUdpPort), "Reject wildcard *");
+            t.Check(!detail::PortSpecContainsPort(L"49527", kAudioMediaUdpPort), "Do not confuse 49527 with 49530");
+
+            // RuleMatchState::AllSatisfied 必须要求 49527 + 49530 + 49528 + 49529 全部放行
+            detail::RuleMatchState st{};
+            detail::EvaluatePortSpecAgainstMiDisplayPorts(true, false, L"49527", st);
+            detail::EvaluatePortSpecAgainstMiDisplayPorts(false, true, L"49528-49529", st);
+            t.Check(!st.AllSatisfied(), "Missing UDP 49530 must not satisfy AllSatisfied");
+
+            detail::EvaluatePortSpecAgainstMiDisplayPorts(true, false, L"49530", st);
+            t.Check(st.AllSatisfied(), "Adding UDP 49530 satisfies AllSatisfied");
+
+            // 单条 UDP "49527,49530" 规则同时满足发现与音频
+            detail::RuleMatchState combined{};
+            detail::EvaluatePortSpecAgainstMiDisplayPorts(true, false, L"49527,49530", combined);
+            detail::EvaluatePortSpecAgainstMiDisplayPorts(false, true, L"49528,49529", combined);
+            t.Check(combined.AllSatisfied(), "Combined UDP 49527,49530 satisfies both UDP requirements");
+        });
+
+        t.Case("AudioMixerEngine 纯逻辑：SelfWriteEchoGuard、虚拟声卡白名单、探针与抖动缓冲", [&] {
+            using namespace AudioMixer;
+
+            // 1. 250ms SelfWriteEchoGuard（±2% 抑制自身回显，窗口外或外部物理旋钮放行）
+            SelfWriteEchoGuard guard;
+            guard.RecordWrite("ep-1", 60, false, 1000u);
+            t.Check(guard.ShouldSuppressCallback("ep-1", 61, false, 1100u), "Suppress within 250ms and <=2% diff");
+            t.Check(!guard.ShouldSuppressCallback("ep-1", 70, false, 1100u), "Allow external knob jump >2%");
+            t.Check(!guard.ShouldSuppressCallback("ep-1", 60, true, 1100u), "Allow mute state mismatch");
+            t.Check(!guard.ShouldSuppressCallback("ep-1", 60, false, 1300u), "Allow after 250ms window expires");
+
+            // 2. 虚拟声卡优先级白名单与端点分类（防社死耳机识别）
+            t.Check(MatchVirtualMicRenderPriority("CABLE Input (VB-Audio Virtual Cable)") == 1, "VB-Cable highest priority");
+            t.Check(MatchVirtualMicRenderPriority("VoiceMeeter Aux Input (VB-Audio)") == 2, "VoiceMeeter Aux priority 2");
+            t.Check(MatchVirtualMicRenderPriority("Line 1 (Virtual Audio Cable)") == 4, "VAC Line 1 matched");
+            t.Check(IsVirtualAudioEndpointName("CABLE Input (VB-Audio Virtual Cable)"), "Filter virtual sink from physical list");
+            t.Check(!IsVirtualAudioEndpointName("AirPods Pro"), "Do not filter AirPods Pro");
+
+            t.Check(ClassifyWindowsAudioEndpoint(kAudioFormFactorHeadphones, false, "AirPods Pro") == AudioEndpointKind::Headphones,
+                "Headphones classified as personal headphone");
+            t.Check(ClassifyWindowsAudioEndpoint(kAudioFormFactorHeadset, true, "AirPods Pro Hands-Free") == AudioEndpointKind::HeadsetMic,
+                "Headset input classified as HeadsetMic");
+            t.Check(ClassifyWindowsAudioEndpoint(kAudioFormFactorDigitalAudioDisplayDevice, false, "Redmi 27U (NVIDIA High Definition Audio)") == AudioEndpointKind::DisplaySpeaker,
+                "HDMI/DP display classified as DisplaySpeaker");
+
+            // 3. 60ms LoopbackMuteSurvivabilityProbe
+            LoopbackMuteSurvivabilityProbe probe;
+            probe.Begin(1000u, 0.2f);
+            t.Check(probe.ObserveSample(1020u, 0.0f) == LoopbackMuteSurvivabilityProbe::Verdict::Pending, "Pending at 20ms");
+            t.Check(probe.ObserveSample(1065u, 0.0f) == LoopbackMuteSurvivabilityProbe::Verdict::KilledByDriver,
+                "Detect driver-coupled mute after 60ms silence");
+
+            probe.Begin(2000u, 0.2f);
+            t.Check(probe.ObserveSample(2015u, 0.05f) == LoopbackMuteSurvivabilityProbe::Verdict::Survived,
+                "Detect surviving loopback immediately");
+
+            // 4. AdaptiveJitterBuffer：乱序重排 + 防重放 + PLC + 目标水位
+            AdaptiveJitterBuffer jb(2u, 240u);
+            jb.Reset(true);
+            t.Check(jb.TargetLevelMs() == 10.0, "Wired initial target level is 10ms");
+
+            SpscAudioRingBuffer ring(2048u, 2u, 48000.0);
+            std::vector<float> tone(240u * 2u, 0.25f);
+            auto pcm = FloatToPcm16Le(tone.data(), tone.size());
+
+            AudioUdpFrameHeader h1{};
+            h1.seq = 1u; h1.frameSamples = 240u; h1.channels = 2u; h1.captureMonotonicUs = 10000u;
+            AudioUdpFrameHeader h3 = h1;
+            h3.seq = 3u; h3.captureMonotonicUs = 20000u;
+
+            t.Check(jb.PushPacket(h1, pcm.data(), pcm.size(), 12000u), "Accept seq 1");
+            t.Check(!jb.PushPacket(h1, pcm.data(), pcm.size(), 12100u), "Reject replay seq 1");
+            t.Check(jb.PushPacket(h3, pcm.data(), pcm.size(), 22000u), "Accept seq 3 with gap at seq 2");
+
+            size_t const written = jb.DrainToRing(ring);
+            t.Check(written == 720u, "Drain seq 1 + PLC seq 2 + seq 3 = 720 frames");
+            t.Check(jb.PacketLossPermille() > 0, "Packet loss recorded for missing seq 2");
+        });
+    }
 }
 
 int RunBleAndConfigTests(bool verbose = true)
@@ -1095,6 +1222,7 @@ int RunBleAndConfigTests(bool verbose = true)
     TestTransportRouterAndConfig(runner);
     TestPortHostProtocolAndAttribution(runner);
     TestBleDiscoveryFreshnessAndSelection(runner);
+    TestAudioMixerConfigFirewallAndEngineHelpers(runner);
     return runner.passed;
 }
 
