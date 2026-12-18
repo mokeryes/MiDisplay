@@ -161,6 +161,27 @@ namespace DdcMonitor
             }
         };
 
+        // 克隆/复制模式下 HMONITOR 可能关联多个 PHYSICAL_MONITOR：向全部有效句柄广播写入，
+        // 任意一个成功即视为写入成功，全部失败才触发上层句柄重解析重试。
+        bool BroadcastSetVcp(
+            Dxva2Api const& api,
+            PhysicalMonitorHandles const& handles,
+            uint8_t vcpCode,
+            uint32_t rawValue) noexcept
+        {
+            if (!api.loaded || !api.setVcpFeature || handles.handles.empty())
+            {
+                return false;
+            }
+            auto summary = DdcProtocol::BroadcastVcpWrite(
+                handles.handles,
+                [&](PHYSICAL_MONITOR const& pm) noexcept -> bool {
+                    if (!pm.hPhysicalMonitor) return false;
+                    return api.setVcpFeature(pm.hPhysicalMonitor, vcpCode, rawValue) != FALSE;
+                });
+            return summary.AnySucceeded();
+        }
+
         bool ResolveHandlesForGdi(std::wstring const& gdiDeviceName, PhysicalMonitorHandles& out)
         {
             auto const& api = GetDxva2();
@@ -313,6 +334,7 @@ namespace DdcMonitor
                             result.rawCapabilities = capBuf;
                             parsedCaps = DdcProtocol::ParseCapabilities(capBuf);
                             result.capabilitiesInputCodes = parsedCaps.inputSourceCodes;
+                            result.capabilitiesInputCodes16 = parsedCaps.inputSourceCodes16;
                         }
                     }
                 }
@@ -336,6 +358,23 @@ namespace DdcMonitor
                         {
                             result.ddcSupported = true;
                         }
+                    }
+                }
+
+                // 2b. 探测 VCP 0x12 硬件对比度
+                {
+                    DWORD curVal = 0;
+                    DWORD maxVal = 0;
+                    MC_VCP_CODE_TYPE codeType{};
+                    if (api.getVcpFeature(hPhys, DdcProtocol::kVcpContrast, &codeType, &curVal, &maxVal)
+                        && maxVal > 0)
+                    {
+                        result.contrast.RecordReadSuccess(curVal, maxVal);
+                    }
+                    else
+                    {
+                        bool declared = parsedCaps.SupportsVcp(DdcProtocol::kVcpContrast);
+                        result.contrast.RecordReadFailure(declared);
                     }
                 }
 
@@ -380,11 +419,17 @@ namespace DdcMonitor
                     MC_VCP_CODE_TYPE codeType{};
                     if (api.getVcpFeature(hPhys, DdcProtocol::kVcpInputSource, &codeType, &curVal, &maxVal))
                     {
-                        DdcProtocol::AnchorLocalInputCode(result.anchoredLocalInputCode, curVal);
+                        if (DdcProtocol::AnchorLocalInputCode(result.anchoredLocalInputCode, curVal)
+                            && result.anchoredLocalInputCode.has_value())
+                        {
+                            result.anchoredLocalInputSpec =
+                                DdcProtocol::DdcInputPortSpec::Standard(*result.anchoredLocalInputCode);
+                        }
                         result.supportsInputSwitch = true;
                     }
                     else if (parsedCaps.SupportsVcp(DdcProtocol::kVcpInputSource)
                         || !result.capabilitiesInputCodes.empty()
+                        || !result.capabilitiesInputCodes16.empty()
                         || result.ddcSupported)
                     {
                         // DDC 可用但 0x60 不可读（写专属固件）：仍允许单向切源
@@ -486,19 +531,14 @@ namespace DdcMonitor
                         auto const& api = GetDxva2();
                         if (api.loaded && ResolveHandlesForGdi(gdiNameForWrite, handles))
                         {
-                            HANDLE hPhys = handles.PrimaryHandle();
-                            if (hPhys)
+                            ok = BroadcastSetVcp(api, handles, writeToRun->vcpCode, writeToRun->rawValue);
+                            if (!ok)
                             {
-                                ok = (api.setVcpFeature(hPhys, writeToRun->vcpCode, writeToRun->rawValue) != FALSE);
-                                if (!ok)
+                                // 全部句柄均写入失败（可能因热插拔/驱动重置失效）：销毁后重解析一次再广播
+                                handles.Release();
+                                if (ResolveHandlesForGdi(gdiNameForWrite, handles))
                                 {
-                                    // 句柄可能因热插拔/驱动重置失效：销毁后重试解析一次
-                                    handles.Release();
-                                    if (ResolveHandlesForGdi(gdiNameForWrite, handles) && handles.PrimaryHandle())
-                                    {
-                                        ok = (api.setVcpFeature(handles.PrimaryHandle(),
-                                            writeToRun->vcpCode, writeToRun->rawValue) != FALSE);
-                                    }
+                                    ok = BroadcastSetVcp(api, handles, writeToRun->vcpCode, writeToRun->rawValue);
                                 }
                             }
                         }
@@ -604,6 +644,17 @@ namespace DdcMonitor
         WriteVcpAsync(displayKey, gdiDeviceName, DdcProtocol::kVcpBrightness, raw, std::move(onComplete));
     }
 
+    void Manager::SetContrastAsync(
+        std::wstring const& displayKey,
+        std::wstring const& gdiDeviceName,
+        int percent,
+        uint32_t maxValue,
+        WriteCallback onComplete)
+    {
+        uint32_t raw = DdcProtocol::DenormalizePercentToVcp(percent, maxValue > 0 ? maxValue : 100u);
+        WriteVcpAsync(displayKey, gdiDeviceName, DdcProtocol::kVcpContrast, raw, std::move(onComplete));
+    }
+
     void Manager::SetVolumeAsync(
         std::wstring const& displayKey,
         std::wstring const& gdiDeviceName,
@@ -628,10 +679,37 @@ namespace DdcMonitor
     void Manager::SetInputSourceAsync(
         std::wstring const& displayKey,
         std::wstring const& gdiDeviceName,
-        uint8_t inputCode,
+        uint16_t inputCode,
         WriteCallback onComplete)
     {
-        WriteVcpAsync(displayKey, gdiDeviceName, DdcProtocol::kVcpInputSource, inputCode, std::move(onComplete));
+        WriteVcpAsync(
+            displayKey,
+            gdiDeviceName,
+            DdcProtocol::kVcpInputSource,
+            static_cast<uint32_t>(inputCode),
+            std::move(onComplete));
+    }
+
+    void Manager::SetInputSourceSpecAsync(
+        std::wstring const& displayKey,
+        std::wstring const& gdiDeviceName,
+        DdcProtocol::DdcInputPortSpec spec,
+        WriteCallback onComplete)
+    {
+        if (!spec.IsValid())
+        {
+            if (onComplete)
+            {
+                onComplete(false, spec.vcpOpcode, static_cast<uint32_t>(spec.value));
+            }
+            return;
+        }
+        WriteVcpAsync(
+            displayKey,
+            gdiDeviceName,
+            spec.vcpOpcode,
+            static_cast<uint32_t>(spec.value),
+            std::move(onComplete));
     }
 
     bool Manager::SetBrightnessSyncForShutdown(
@@ -644,12 +722,12 @@ namespace DdcMonitor
             auto const& api = GetDxva2();
             if (!api.loaded || gdiDeviceName.empty()) return false;
             PhysicalMonitorHandles handles;
-            if (!ResolveHandlesForGdi(gdiDeviceName, handles) || !handles.PrimaryHandle())
+            if (!ResolveHandlesForGdi(gdiDeviceName, handles) || handles.handles.empty())
             {
                 return false;
             }
             uint32_t raw = DdcProtocol::DenormalizePercentToVcp(percent, maxValue > 0 ? maxValue : 100u);
-            return api.setVcpFeature(handles.PrimaryHandle(), DdcProtocol::kVcpBrightness, raw) != FALSE;
+            return BroadcastSetVcp(api, handles, DdcProtocol::kVcpBrightness, raw);
         }
         catch (...)
         {
@@ -747,6 +825,17 @@ namespace DdcMonitor
         WriteVcpAsync(displayKey, gdiDeviceName, DdcProtocol::kVcpBrightness, raw, std::move(onComplete));
     }
 
+    void Manager::SetContrastAsync(
+        std::wstring const& displayKey,
+        std::wstring const& gdiDeviceName,
+        int percent,
+        uint32_t maxValue,
+        WriteCallback onComplete)
+    {
+        uint32_t raw = DdcProtocol::DenormalizePercentToVcp(percent, maxValue > 0 ? maxValue : 100u);
+        WriteVcpAsync(displayKey, gdiDeviceName, DdcProtocol::kVcpContrast, raw, std::move(onComplete));
+    }
+
     void Manager::SetVolumeAsync(
         std::wstring const& displayKey,
         std::wstring const& gdiDeviceName,
@@ -771,10 +860,37 @@ namespace DdcMonitor
     void Manager::SetInputSourceAsync(
         std::wstring const& displayKey,
         std::wstring const& gdiDeviceName,
-        uint8_t inputCode,
+        uint16_t inputCode,
         WriteCallback onComplete)
     {
-        WriteVcpAsync(displayKey, gdiDeviceName, DdcProtocol::kVcpInputSource, inputCode, std::move(onComplete));
+        WriteVcpAsync(
+            displayKey,
+            gdiDeviceName,
+            DdcProtocol::kVcpInputSource,
+            static_cast<uint32_t>(inputCode),
+            std::move(onComplete));
+    }
+
+    void Manager::SetInputSourceSpecAsync(
+        std::wstring const& displayKey,
+        std::wstring const& gdiDeviceName,
+        DdcProtocol::DdcInputPortSpec spec,
+        WriteCallback onComplete)
+    {
+        if (!spec.IsValid())
+        {
+            if (onComplete)
+            {
+                onComplete(false, spec.vcpOpcode, static_cast<uint32_t>(spec.value));
+            }
+            return;
+        }
+        WriteVcpAsync(
+            displayKey,
+            gdiDeviceName,
+            spec.vcpOpcode,
+            static_cast<uint32_t>(spec.value),
+            std::move(onComplete));
     }
 
     bool Manager::SetBrightnessSyncForShutdown(
