@@ -423,7 +423,7 @@ namespace AudioMixer
             VolumeMuteState st{};
             if (!v || !v->IsObject()) return st;
             if (auto const* vol = v->Get("volume")) st.volume = std::clamp(static_cast<int>(vol->AsInt64(50)), 0, 100);
-            if (auto const* pre = v->Get("preMuteVolume")) st.preMuteVolume = std::clamp(static_cast<int>(pre->AsInt64(50)), 1, 100);
+            if (auto const* pre = v->Get("preMuteVolume")) st.preMuteVolume = std::clamp(static_cast<int>(pre->AsInt64(50)), 0, 100);
             if (auto const* m = v->Get("muted")) st.muted = m->AsBool(false);
             st.stamp = DecodeStamp(v->Get("stamp"));
             return st;
@@ -698,7 +698,7 @@ namespace AudioMixer
         if (auto const* f = root->Get("entityId")) pkt.entityId = f->AsString();
         if (pkt.entityKind.empty() || pkt.entityId.empty()) return std::nullopt;
         if (auto const* f = root->Get("volume")) pkt.volume = std::clamp(static_cast<int>(f->AsInt64(0)), 0, 100);
-        if (auto const* f = root->Get("preMuteVolume")) pkt.preMuteVolume = std::clamp(static_cast<int>(f->AsInt64(50)), 1, 100);
+        if (auto const* f = root->Get("preMuteVolume")) pkt.preMuteVolume = std::clamp(static_cast<int>(f->AsInt64(50)), 0, 100);
         if (auto const* f = root->Get("muted")) pkt.muted = f->AsBool(false);
         if (auto const* f = root->Get("enabled"); f && f->IsBool()) pkt.enabled = f->AsBool(false);
         if (auto const* f = root->Get("lamportSeq")) pkt.lamportSeq = static_cast<uint64_t>(std::max<int64_t>(0, f->AsInt64(0)));
@@ -991,7 +991,7 @@ namespace AudioMixer
             {
                 VolumeMuteState st{};
                 st.volume = std::clamp(mut.volume, 0, 100);
-                st.preMuteVolume = std::clamp(mut.preMuteVolume, 1, 100);
+                st.preMuteVolume = std::clamp(mut.preMuteVolume, 0, 100);
                 st.muted = mut.muted;
                 st.stamp = rStamp;
                 (*targetMap)[mut.entityId] = std::move(st);

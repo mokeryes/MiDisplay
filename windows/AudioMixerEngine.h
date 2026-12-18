@@ -670,6 +670,12 @@ namespace AudioMixer
         std::function<void(AudioDiagnosticStatsPacket const&)> onDiagnosticsUpdated;
     };
 
+    struct LocalEndpointOsState
+    {
+        int volume0To100{ 50 };
+        bool muted{ false };
+    };
+
     class AudioMixerEngine
     {
     public:
@@ -685,6 +691,9 @@ namespace AudioMixer
             EngineCallbacks callbacks);
 
         void Stop();
+
+        // 设置本端在 0x40 AudioSessionHello 中通告的 128-bit 会话密钥（用于出站 MDA1 帧签名）
+        void SetLocalSessionKey(std::array<uint8_t, kSessionKeyBytes> const& sessionKey16);
 
         void ApplyDesiredRouting(
             DistributedAudioMixerState const& state,
@@ -712,6 +721,8 @@ namespace AudioMixer
         void EngageAntiEmbarrassmentMuteGuard();
 
         AudioCatalogSyncPacket GetLocalCatalog() const;
+        std::string GetDefaultRenderPlatformUid() const;
+        std::optional<LocalEndpointOsState> GetLocalOutputOsState(std::string const& endpointUid) const;
         AudioDiagnosticStatsPacket GetDiagnostics() const;
         uint16_t GetBoundUdpPort() const noexcept;
         bool IsAecCurrentlyActive() const noexcept;

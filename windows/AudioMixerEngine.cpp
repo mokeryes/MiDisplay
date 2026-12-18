@@ -3,10 +3,6 @@
 // - Windows: MSVC /std:c++20 /W4 零警告（MonitorSwitch.vcxproj 中 PrecompiledHeader=NotUsing）
 // - macOS/POSIX 宿主机: clang++ -std=c++20 -Wall -Wextra 零警告编译（#ifdef _WIN32 条件隔离 Win32 API）
 
-#include "AudioMixerEngine.h"
-#include "Config.h"
-#include "midisplay_aec3.h"
-
 #ifdef _WIN32
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -16,9 +12,10 @@
 #define NOMINMAX
 #endif
 
-// 严格遵守 Winsock2 头文件顺序：winsock2.h 必须在 windows.h 之前
+// 严格遵守 Winsock2 头文件顺序：winsock2.h 必须在 windows.h 及任何项目头文件之前
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <ws2ipdef.h>
 #include <windows.h>
 #include <objbase.h>
 #include <mmreg.h>
@@ -28,8 +25,6 @@
 #include <endpointvolume.h>
 #include <avrt.h>
 #include <functiondiscoverykeys_devpkey.h>
-
-#include "AppLogger.h"
 
 #ifdef _MSC_VER
 #pragma comment(lib, "ws2_32.lib")
@@ -47,6 +42,14 @@
 #endif
 
 #endif // _WIN32
+
+#include "AudioMixerEngine.h"
+#include "Config.h"
+#include "midisplay_aec3.h"
+
+#ifdef _WIN32
+#include "AppLogger.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -787,6 +790,11 @@ namespace AudioMixer
         std::string virtualSilentSinkPlatformUid;
         std::map<std::string, AudioEndpointDescriptor> localOutputsByUid;
         std::map<std::string, AudioEndpointDescriptor> localMicsByUid;
+        std::map<std::string, LocalEndpointOsState> localOutputOsStatesByUid;
+
+        // 本端在 0x40 中通告的 128-bit UDP 媒体签名密钥（由出站发送线程使用）
+        std::array<uint8_t, kSessionKeyBytes> localSessionKey{};
+        bool hasLocalSessionKey{ false };
 
         // 最新分布式路由状态与对端会话
         DistributedAudioMixerState desiredState{};
@@ -819,6 +827,7 @@ namespace AudioMixer
         std::atomic<bool> activeMicMuted{ false };
         std::atomic<int> aecRefOwnerSlot{ -1 }; // >=0 表示本地某扬声器渲染槽负责写入 AEC 参考流；-2 表示跨机外放参考
         std::atomic<uint32_t> aecRefRemoteHostShortId{ 0 };
+        std::atomic<float> aecRefRemoteGain{ 1.0f };
 
         // 诊断原子量
         std::atomic<double> diagJitterMs{ 0.0 };
@@ -1021,6 +1030,10 @@ namespace AudioMixer
 
         void ReleaseIdleRingsIfPossible()
         {
+            if (!micThread.joinable())
+            {
+                aecProcessor.DestroyHandle();
+            }
             bool anyRender = false;
             for (size_t i = 0; i < kMaxActiveRenderers; ++i)
             {
@@ -1030,13 +1043,13 @@ namespace AudioMixer
                     break;
                 }
             }
-            if (!anyRender && !loopbackThread.joinable() && !micThread.joinable() && !virtualMicThread.joinable())
+            if (!anyRender && !loopbackThread.joinable() && !micThread.joinable() && !virtualMicThread.joinable()
+                && !udpSendThread.joinable() && !udpRecvThread.joinable())
             {
                 outboundSysAudioRing.reset();
                 outboundMicAudioRing.reset();
                 localVirtualMicRing.reset();
                 aecRenderRefRing.reset();
-                aecProcessor.DestroyHandle();
             }
         }
     };
@@ -1457,6 +1470,7 @@ namespace AudioMixer
         std::vector<AudioEndpointDescriptor> outputs;
         std::map<std::string, AudioEndpointDescriptor> outByUid;
         std::map<std::string, AudioEndpointDescriptor> micByUid;
+        std::map<std::string, LocalEndpointOsState> osStatesByUid;
 
         int bestVirtualMicPrio = 999;
         std::string bestVirtualMicUid;
@@ -1550,6 +1564,29 @@ namespace AudioMixer
                 }
                 else
                 {
+                    LocalEndpointOsState osState{};
+                    ComPtr<IAudioEndpointVolume> epVol;
+                    if (SUCCEEDED(dev->Activate(
+                            __uuidof(IAudioEndpointVolume),
+                            CLSCTX_ALL,
+                            nullptr,
+                            reinterpret_cast<void**>(epVol.Put())))
+                        && epVol)
+                    {
+                        float scalar = 0.5f;
+                        if (SUCCEEDED(epVol->GetMasterVolumeLevelScalar(&scalar)))
+                        {
+                            osState.volume0To100 = std::clamp(
+                                static_cast<int>(std::lround(static_cast<double>(scalar) * 100.0)),
+                                0, 100);
+                        }
+                        BOOL isMuted = FALSE;
+                        if (SUCCEEDED(epVol->GetMute(&isMuted)))
+                        {
+                            osState.muted = (isMuted != FALSE);
+                        }
+                    }
+                    osStatesByUid[uid] = osState;
                     outByUid[uid] = desc;
                     outputs.push_back(std::move(desc));
                 }
@@ -1583,6 +1620,7 @@ namespace AudioMixer
             virtualSilentSinkPlatformUid = bestSilentSinkUid;
             localOutputsByUid = std::move(outByUid);
             localMicsByUid = std::move(micByUid);
+            localOutputOsStatesByUid = std::move(osStatesByUid);
 
             updatedCatalog = localCatalog;
             cb = callbacks.onLocalCatalogChanged;
@@ -2304,7 +2342,7 @@ namespace AudioMixer
 
                     // 若为非耳机外放且被指派为 AEC3 Render Reference 源，零锁写入单声道参考环
                     if (slot.isLoudspeaker.load(std::memory_order_relaxed)
-                        && aecRefOwnerSlot.load(std::memory_order_relaxed) == static_cast<int>(slotIndex)
+                        && aecRefOwnerSlot.load(std::memory_order_acquire) == static_cast<int>(slotIndex)
                         && aecWanted.load(std::memory_order_relaxed)
                         && aecRenderRefRing)
                     {
@@ -2652,8 +2690,10 @@ namespace AudioMixer
         {
             DWORD v6Only = 0u;
             ::setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<char const*>(&v6Only), sizeof(v6Only));
+#ifdef IPV6_TCLASS
             int tclass = 0xB8; // DSCP EF 46
             ::setsockopt(s, IPPROTO_IPV6, IPV6_TCLASS, reinterpret_cast<char const*>(&tclass), sizeof(tclass));
+#endif
         }
         int tos = 0xB8; // DSCP EF 46 低延迟语音优先级
         ::setsockopt(s, IPPROTO_IP, IP_TOS, reinterpret_cast<char const*>(&tos), sizeof(tos));
@@ -2743,15 +2783,19 @@ namespace AudioMixer
 
         uint64_t cachedVersion = UINT64_MAX;
         std::vector<PeerSessionEntry> localPeers;
+        std::array<uint8_t, kSessionKeyBytes> localKeySnap{};
+        bool hasLocalKeySnap = false;
         uint32_t myShortId = 1u;
         {
             std::lock_guard<std::mutex> lock(stateMutex);
             myShortId = localHostShortId;
+            localKeySnap = localSessionKey;
+            hasLocalKeySnap = hasLocalSessionKey;
         }
 
         while (!udpStop.load(std::memory_order_acquire) && running.load(std::memory_order_acquire))
         {
-            // 仅在会话版本号变更时同步对端列表快照，稳态零锁
+            // 仅在会话版本号变更时同步对端列表与本端签名密钥快照，稳态零锁
             uint64_t const ver = peerSessionsVersion.load(std::memory_order_acquire);
             if (ver != cachedVersion)
             {
@@ -2763,6 +2807,8 @@ namespace AudioMixer
                     (void)id;
                     localPeers.push_back(entry);
                 }
+                localKeySnap = localSessionKey;
+                hasLocalKeySnap = hasLocalSessionKey;
                 cachedVersion = ver;
             }
 
@@ -2798,18 +2844,24 @@ namespace AudioMixer
                             FloatToPcm16LeInPlace(sysFloat.data(), sysFloat.size(), sysPcm16.data());
                         }
 
-                        for (auto const& peer : localPeers)
+                        if (hasLocalKeySnap && udpSocket != INVALID_SOCKET)
                         {
-                            if (!peer.wantSystemAudio || peer.resolvedAddrLen <= 0) continue;
-                            size_t const wireLen = EncodeUdpFrameStack(
-                                hdr,
-                                hdr.isDtxHeartbeat ? nullptr : sysPcm16.data(),
-                                payloadBytes,
-                                peer.sessionKey,
-                                wireBuf.data(),
-                                wireBuf.size());
-                            if (wireLen > 0u && udpSocket != INVALID_SOCKET)
+                            // 统一线级契约：发送方始终使用本端在 0x40 中通告的 localSessionKey 签名出站 MDA1 帧
+                            size_t wireLen = 0u;
+                            for (auto const& peer : localPeers)
                             {
+                                if (!peer.wantSystemAudio || peer.resolvedAddrLen <= 0) continue;
+                                if (wireLen == 0u)
+                                {
+                                    wireLen = EncodeUdpFrameStack(
+                                        hdr,
+                                        hdr.isDtxHeartbeat ? nullptr : sysPcm16.data(),
+                                        payloadBytes,
+                                        localKeySnap,
+                                        wireBuf.data(),
+                                        wireBuf.size());
+                                    if (wireLen == 0u) break;
+                                }
                                 ::sendto(
                                     udpSocket,
                                     reinterpret_cast<char const*>(wireBuf.data()),
@@ -2853,18 +2905,24 @@ namespace AudioMixer
                             FloatToPcm16LeInPlace(micFloat.data(), micFloat.size(), micPcm16.data());
                         }
 
-                        for (auto const& peer : localPeers)
+                        if (hasLocalKeySnap && udpSocket != INVALID_SOCKET)
                         {
-                            if (!peer.wantActiveMic || peer.resolvedAddrLen <= 0) continue;
-                            size_t const wireLen = EncodeUdpFrameStack(
-                                hdr,
-                                hdr.isDtxHeartbeat ? nullptr : micPcm16.data(),
-                                payloadBytes,
-                                peer.sessionKey,
-                                wireBuf.data(),
-                                wireBuf.size());
-                            if (wireLen > 0u && udpSocket != INVALID_SOCKET)
+                            // 统一线级契约：发送方始终使用本端在 0x40 中通告的 localSessionKey 签名出站 MDA1 帧
+                            size_t wireLen = 0u;
+                            for (auto const& peer : localPeers)
                             {
+                                if (!peer.wantActiveMic || peer.resolvedAddrLen <= 0) continue;
+                                if (wireLen == 0u)
+                                {
+                                    wireLen = EncodeUdpFrameStack(
+                                        hdr,
+                                        hdr.isDtxHeartbeat ? nullptr : micPcm16.data(),
+                                        payloadBytes,
+                                        localKeySnap,
+                                        wireBuf.data(),
+                                        wireBuf.size());
+                                    if (wireLen == 0u) break;
+                                }
                                 ::sendto(
                                     udpSocket,
                                     reinterpret_cast<char const*>(wireBuf.data()),
@@ -3044,15 +3102,16 @@ namespace AudioMixer
                     if (got == 0u) break;
                     FanOutAudioToRenderSlots(srcShortId, fanoutScratch.data(), got);
 
-                    // 跨机同桌外放参考流重构（§5.2）：当本机无本地外放但对端开启外放时喂入 AEC3
-                    if (aecRefOwnerSlot.load(std::memory_order_relaxed) == -2
+                    // 跨机同桌外放参考流重构（§5.2）：当本机无本地外放但对端开启外放时按远端外放增益喂入 AEC3
+                    if (aecRefOwnerSlot.load(std::memory_order_acquire) == -2
                         && aecRefRemoteHostShortId.load(std::memory_order_relaxed) == srcShortId
                         && aecWanted.load(std::memory_order_relaxed)
                         && aecRenderRefRing)
                     {
+                        float const refGain = aecRefRemoteGain.load(std::memory_order_relaxed);
                         for (size_t i = 0; i < got; ++i)
                         {
-                            remoteAecMono[i] = 0.5f * (fanoutScratch[i * 2u] + fanoutScratch[i * 2u + 1u]);
+                            remoteAecMono[i] = 0.5f * (fanoutScratch[i * 2u] + fanoutScratch[i * 2u + 1u]) * refGain;
                         }
                         (void)aecRenderRefRing->WriteFrames(remoteAecMono.data(), got);
                     }
@@ -3149,15 +3208,20 @@ namespace AudioMixer
 
         bool hasInboundRemoteAudio = false;
         std::vector<std::pair<std::string, uint32_t>> activeRemoteHosts;
+        std::vector<std::pair<std::string, uint32_t>> unmutedRemoteHosts;
         for (auto const& [pid, shortId] : peerShortIds)
         {
             auto hIt = stateCopy.hostSources.find(pid);
             bool const muted = (hIt != stateCopy.hostSources.end() && hIt->second.muted);
             int const vol = (hIt != stateCopy.hostSources.end()) ? hIt->second.volume : 100;
-            if (!muted && vol > 0 && !activeLocalOutputs.empty())
+            if (!muted && vol > 0)
             {
-                hasInboundRemoteAudio = true;
-                activeRemoteHosts.emplace_back(pid, shortId);
+                unmutedRemoteHosts.emplace_back(pid, shortId);
+                if (!activeLocalOutputs.empty())
+                {
+                    hasInboundRemoteAudio = true;
+                    activeRemoteHosts.emplace_back(pid, shortId);
+                }
             }
         }
 
@@ -3248,7 +3312,8 @@ namespace AudioMixer
             StopLoopbackWorker();
         }
 
-        // 对账定向渲染槽
+        // 对账定向渲染槽与 AEC3 Render Reference 归属（含跨机无本地外放场景）
+        int designatedAecSlot = -1;
         if (!needManagedRenderers)
         {
             StopAllRenderSlots();
@@ -3275,7 +3340,6 @@ namespace AudioMixer
             }
 
             // 为每个激活本地发声设备创建或刷新增益矩阵（严格防双重衰减）
-            int designatedAecSlot = -1;
             for (auto const& outDesc : activeLocalOutputs)
             {
                 size_t slotIdx = kMaxActiveRenderers;
@@ -3363,21 +3427,50 @@ namespace AudioMixer
                     });
                 }
             }
+        }
 
-            if (designatedAecSlot >= 0)
+        if (designatedAecSlot >= 0)
+        {
+            aecRefRemoteGain.store(1.0f, std::memory_order_relaxed);
+            aecRefRemoteHostShortId.store(0u, std::memory_order_relaxed);
+            aecRefOwnerSlot.store(designatedAecSlot, std::memory_order_release);
+        }
+        else if (wantAec && needMicCapture && !unmutedRemoteHosts.empty())
+        {
+            // 跨机外放参考流（§5.2）：当 activeLocalOutputs 为空（或本机仅佩戴耳机）但远端开启外放且本机正在采集主麦，
+            // 允许 UdpRecvLoopWin32 按远端外放增益将远端系统音混入 aecRenderRefRing 喂给 md_aec3_analyze_render
+            auto const& [refPeerId, refShortId] = unmutedRemoteHosts.front();
+            float remoteHostRatio = 1.0f;
+            if (auto hIt = stateCopy.hostSources.find(refPeerId); hIt != stateCopy.hostSources.end())
             {
-                aecRefOwnerSlot.store(designatedAecSlot, std::memory_order_release);
-                aecRefRemoteHostShortId.store(0u, std::memory_order_relaxed);
+                remoteHostRatio = hIt->second.muted
+                    ? 0.0f
+                    : (static_cast<float>(std::clamp(hIt->second.volume, 0, 100)) / 100.0f);
             }
-            else if (wantAec && !activeRemoteHosts.empty())
+            float remoteSpeakerRatio = 0.0f;
+            for (auto const& d : allCatalog)
             {
-                aecRefOwnerSlot.store(-2, std::memory_order_release);
-                aecRefRemoteHostShortId.store(activeRemoteHosts.front().second, std::memory_order_relaxed);
+                if (d.isInput || d.hostId == myHostId || !d.isOnline || d.isSuspendedByDisconnect) continue;
+                if (!IsLoudspeakerOutput(d.kind)) continue;
+                auto oIt = stateCopy.outputDevices.find(d.globalId);
+                if (oIt != stateCopy.outputDevices.end() && !oIt->second.muted)
+                {
+                    float const r = static_cast<float>(std::clamp(oIt->second.volume, 0, 100)) / 100.0f;
+                    if (r > remoteSpeakerRatio) remoteSpeakerRatio = r;
+                }
             }
-            else
-            {
-                aecRefOwnerSlot.store(-1, std::memory_order_release);
-            }
+            if (remoteSpeakerRatio <= 0.0f) remoteSpeakerRatio = 1.0f;
+            float const refGain = std::clamp(remoteHostRatio * remoteSpeakerRatio, 0.0f, 1.0f);
+
+            aecRefRemoteGain.store(refGain, std::memory_order_relaxed);
+            aecRefRemoteHostShortId.store(refShortId, std::memory_order_relaxed);
+            aecRefOwnerSlot.store(-2, std::memory_order_release);
+        }
+        else
+        {
+            aecRefOwnerSlot.store(-1, std::memory_order_release);
+            aecRefRemoteHostShortId.store(0u, std::memory_order_relaxed);
+            aecRefRemoteGain.store(0.0f, std::memory_order_relaxed);
         }
 
         // 3. 物理麦克风采集线程对账
@@ -3653,6 +3746,15 @@ namespace AudioMixer
         m_impl->directHardwareBypass.store(true, std::memory_order_release);
     }
 
+    void AudioMixerEngine::SetLocalSessionKey(std::array<uint8_t, kSessionKeyBytes> const& sessionKey16)
+    {
+        if (!m_impl) return;
+        std::lock_guard<std::mutex> lock(m_impl->stateMutex);
+        m_impl->localSessionKey = sessionKey16;
+        m_impl->hasLocalSessionKey = true;
+        m_impl->peerSessionsVersion.fetch_add(1u, std::memory_order_release);
+    }
+
     void AudioMixerEngine::ApplyDesiredRouting(
         DistributedAudioMixerState const& state,
         std::vector<AudioEndpointDescriptor> const& peerEndpoints,
@@ -3778,6 +3880,26 @@ namespace AudioMixer
         if (!m_impl) return {};
         std::lock_guard<std::mutex> lock(m_impl->stateMutex);
         return m_impl->localCatalog;
+    }
+
+    std::string AudioMixerEngine::GetDefaultRenderPlatformUid() const
+    {
+        if (!m_impl) return {};
+        std::lock_guard<std::mutex> lock(m_impl->stateMutex);
+        return m_impl->defaultRenderPlatformUid;
+    }
+
+    std::optional<LocalEndpointOsState> AudioMixerEngine::GetLocalOutputOsState(std::string const& endpointUid) const
+    {
+        if (!m_impl || endpointUid.empty()) return std::nullopt;
+        std::lock_guard<std::mutex> lock(m_impl->stateMutex);
+        std::string const platformUid = StripHostPrefix(endpointUid, m_impl->localHostId);
+        auto it = m_impl->localOutputOsStatesByUid.find(platformUid);
+        if (it == m_impl->localOutputOsStatesByUid.end())
+        {
+            return std::nullopt;
+        }
+        return it->second;
     }
 
     AudioDiagnosticStatsPacket AudioMixerEngine::GetDiagnostics() const

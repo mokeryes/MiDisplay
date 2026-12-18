@@ -674,6 +674,129 @@ namespace
         }
         EXPECT_TRUE(maxAbs > 0.891f);
     }
+
+    // 12. preMuteVolume == 0 往返与解除静音安全恢复默认音量（70% / 60% / 40%）
+    void TestPreMuteVolumeZeroRoundTripAndSafeRestore()
+    {
+        // 0x42 AudioMixerStateSync 往返必须保留 preMuteVolume == 0（不再误钳位为 1）
+        AudioMixer::AudioMixerStateSyncPacket sync{};
+        sync.stateEpoch = 21;
+        sync.writerHostId = "win-host";
+        sync.micStates["win-host::mic1"] = { 0, 0, true, { 1, "win-host" } };
+        sync.hostStates["win-host"] = { 0, 0, true, { 2, "win-host" } };
+        sync.outputStates["win-host::spk1"] = { 0, 0, true, { 3, "win-host" } };
+
+        auto parsedSync = AudioMixer::ParseAudioMixerStateSync(AudioMixer::SerializeAudioMixerStateSync(sync));
+        EXPECT_TRUE(parsedSync.has_value());
+        EXPECT_EQ(parsedSync->micStates["win-host::mic1"].preMuteVolume, 0);
+        EXPECT_EQ(parsedSync->hostStates["win-host"].preMuteVolume, 0);
+        EXPECT_EQ(parsedSync->outputStates["win-host::spk1"].preMuteVolume, 0);
+
+        // 0x43 AudioTileMutation 往返 + StateReducer::ApplyTileMutation 保留 preMuteVolume == 0
+        AudioMixer::AudioTileMutationPacket mut{};
+        mut.entityKind = "output";
+        mut.entityId = "win-host::spk2";
+        mut.volume = 0;
+        mut.preMuteVolume = 0;
+        mut.muted = true;
+        mut.lamportSeq = 4;
+        mut.writerHostId = "win-host";
+
+        auto parsedMut = AudioMixer::ParseAudioTileMutation(AudioMixer::SerializeAudioTileMutation(mut));
+        EXPECT_TRUE(parsedMut.has_value());
+        EXPECT_EQ(parsedMut->preMuteVolume, 0);
+
+        AudioMixer::DistributedAudioMixerState st{};
+        st.micStates = parsedSync->micStates;
+        st.hostSources = parsedSync->hostStates;
+        st.outputDevices = parsedSync->outputStates;
+        EXPECT_TRUE(AudioMixer::StateReducer::ApplyTileMutation(st, *parsedMut));
+        EXPECT_EQ(st.outputDevices["win-host::spk2"].preMuteVolume, 0);
+
+        // 解除静音时因 preMuteVolume == 0，按角色安全回退至 70% / 60% / 40%
+        AudioMixer::StateReducer::ToggleMicMute(st, "win-host::mic1", { 5, "win-host" });
+        EXPECT_TRUE(!st.micStates["win-host::mic1"].muted);
+        EXPECT_EQ(st.micStates["win-host::mic1"].volume, AudioMixer::kDefaultMicRestoreVolume);
+
+        AudioMixer::StateReducer::ToggleHostMute(st, "win-host", { 6, "win-host" });
+        EXPECT_TRUE(!st.hostSources["win-host"].muted);
+        EXPECT_EQ(st.hostSources["win-host"].volume, AudioMixer::kDefaultHostRestoreVolume);
+
+        AudioMixer::StateReducer::ToggleOutputMute(st, "win-host::spk1", { 7, "win-host" });
+        EXPECT_TRUE(!st.outputDevices["win-host::spk1"].muted);
+        EXPECT_EQ(st.outputDevices["win-host::spk1"].volume, AudioMixer::kDefaultOutputRestoreVolume);
+
+        // 统一音量静音键恢复 lastActiveOutputSet 中 preMuteVolume == 0 的设备也安全回退 40%
+        AudioMixer::AudioEndpointDescriptor spk2{};
+        spk2.globalId = "win-host::spk2";
+        spk2.hostId = "win-host";
+        spk2.isInput = false;
+        spk2.kind = AudioMixer::AudioEndpointKind::BuiltInSpeaker;
+        spk2.isOnline = true;
+        st.outputDevices["win-host::spk1"].muted = true;
+        st.lastActiveOutputSet = { "win-host::spk2" };
+        int const restored = AudioMixer::StateReducer::ApplyGlobalVolumeStep(
+            st, { spk2 }, "mute", 0, { 8, "win-host" });
+        EXPECT_EQ(restored, 1);
+        EXPECT_TRUE(!st.outputDevices["win-host::spk2"].muted);
+        EXPECT_EQ(st.outputDevices["win-host::spk2"].volume, AudioMixer::kDefaultOutputRestoreVolume);
+    }
+
+    // 13. 非对称会话密钥（发送用 localKey、接收用对端 0x40 通告的 peerKey）MDA1 双向编解码互验
+    void TestAsymmetricSessionKeyUdpFraming()
+    {
+        auto winLocalKeyOpt = PeerProtocol::HexToFixedBytes<AudioMixer::kSessionKeyBytes>("11223344556677889900aabbccddeeff");
+        auto macLocalKeyOpt = PeerProtocol::HexToFixedBytes<AudioMixer::kSessionKeyBytes>("ffeeddccbbaa00998877665544332211");
+        EXPECT_TRUE(winLocalKeyOpt.has_value());
+        EXPECT_TRUE(macLocalKeyOpt.has_value());
+        auto const& winLocalKey = *winLocalKeyOpt;
+        auto const& macLocalKey = *macLocalKeyOpt;
+        EXPECT_TRUE(winLocalKey != macLocalKey);
+
+        // 模拟 0x40 握手：Win -> Mac 告知 winLocalKey，Mac -> Win 告知 macLocalKey
+        uint32_t const winShortId = AudioMixer::DeriveHostShortId("win-host-uuid");
+        uint32_t const macShortId = AudioMixer::DeriveHostShortId("mac-host-uuid");
+        auto const& macKnownPeerKeyForWin = winLocalKey;
+        auto const& winKnownPeerKeyForMac = macLocalKey;
+
+        int16_t const pcmSamples[8] = { 100, -200, 300, -400, 500, -600, 700, -800 };
+        auto const payload = AudioMixer::Int16ToPcm16Le(pcmSamples, 8);
+
+        // 方向 1：Win 使用 winLocalKey 签名出站系统音帧；Mac 使用 macKnownPeerKeyForWin 验签成功，用 macLocalKey 验签必须拒绝
+        AudioMixer::AudioUdpFrameHeader winHdr{};
+        winHdr.channels = 2;
+        winHdr.streamKind = AudioMixer::AudioStreamKind::HostSystemAudio;
+        winHdr.frameSamples = 4;
+        winHdr.sourceHostShortId = winShortId;
+        winHdr.seq = 17;
+        winHdr.captureMonotonicUs = 123456789ull;
+        auto const winWire = AudioMixer::EncodeUdpFrame(winHdr, payload.data(), payload.size(), winLocalKey);
+
+        AudioMixer::AudioUdpFrameHeader decHdr{};
+        std::vector<uint8_t> decPayload;
+        EXPECT_TRUE(AudioMixer::DecodeUdpFrame(winWire.data(), winWire.size(), macKnownPeerKeyForWin, decHdr, decPayload));
+        EXPECT_EQ(decHdr.sourceHostShortId, winShortId);
+        EXPECT_EQ(decHdr.seq, 17u);
+        EXPECT_EQ(decPayload, payload);
+        EXPECT_TRUE(!AudioMixer::DecodeUdpFrame(winWire.data(), winWire.size(), macLocalKey, decHdr, decPayload));
+
+        // 方向 2：Mac 使用 macLocalKey 签名出站主麦帧；Win 使用 winKnownPeerKeyForMac 验签成功，用 winLocalKey 验签必须拒绝
+        AudioMixer::AudioUdpFrameHeader macHdr{};
+        macHdr.channels = 1;
+        macHdr.streamKind = AudioMixer::AudioStreamKind::GlobalActiveMic;
+        macHdr.frameSamples = 8;
+        macHdr.sourceHostShortId = macShortId;
+        macHdr.seq = 29;
+        macHdr.captureMonotonicUs = 987654321ull;
+        auto const macWire = AudioMixer::EncodeUdpFrame(macHdr, payload.data(), payload.size(), macLocalKey);
+
+        EXPECT_TRUE(AudioMixer::DecodeUdpFrame(macWire.data(), macWire.size(), winKnownPeerKeyForMac, decHdr, decPayload));
+        EXPECT_EQ(decHdr.sourceHostShortId, macShortId);
+        EXPECT_EQ(decHdr.streamKind, AudioMixer::AudioStreamKind::GlobalActiveMic);
+        EXPECT_EQ(decHdr.seq, 29u);
+        EXPECT_EQ(decPayload, payload);
+        EXPECT_TRUE(!AudioMixer::DecodeUdpFrame(macWire.data(), macWire.size(), winLocalKey, decHdr, decPayload));
+    }
 } // namespace
 
 int main()
@@ -690,6 +813,8 @@ int main()
     RunTest("SpscRingBuffer", TestSpscRingBuffer);
     RunTest("PiAsrcConvergence600s", TestPiAsrcConvergence600s);
     RunTest("GainRampAndSoftLimiter", TestGainRampAndSoftLimiter);
+    RunTest("PreMuteVolumeZeroRoundTripAndSafeRestore", TestPreMuteVolumeZeroRoundTripAndSafeRestore);
+    RunTest("AsymmetricSessionKeyUdpFraming", TestAsymmetricSessionKeyUdpFraming);
 
     std::cout << "Summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;

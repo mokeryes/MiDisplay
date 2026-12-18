@@ -763,6 +763,7 @@ private:
     bool m_showAudioMixerInPanel{ true };
     bool m_autoSpeakerAecEnabled{ true };
     int m_audioExpandedColumn{ 0 };
+    bool m_hasSentAudioSubscription{ false };
     bool m_lastSentWantSystemAudio{ false };
     bool m_lastSentWantActiveMic{ false };
     mutable std::unordered_map<std::string, uint64_t> m_audioOutputSortRank;

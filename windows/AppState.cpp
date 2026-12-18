@@ -3275,7 +3275,8 @@ void AppState::HandleVolumeKey(VolumeKeyAction action)
             auto const step = m_volumeAccelerator.Next(direction, action.repeat, now);
             if (!step) return;
             actionStr = (direction > 0) ? "up" : "down";
-            deltaPct = *step;
+            // VolumeStepAccelerator::Next 返回 {1, 2, 5}，乘 2 对齐 0..100% 音频步进 {2, 4, 10}%
+            deltaPct = (*step) * 2;
         }
 
         AudioMixer::StateReducer::ApplyGlobalVolumeStep(
@@ -7962,6 +7963,7 @@ void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
         }
         m_remoteAudioCatalogs.clear();
         m_remoteAudioSubscriptions.clear();
+        m_hasSentAudioSubscription = false;
         m_lastSentWantSystemAudio = false;
         m_lastSentWantActiveMic = false;
         SyncAudioMixerRoutingAndHardware();
@@ -11725,7 +11727,17 @@ std::string AppState::LocalAudioHostShortName() const
 {
     std::string name = Config::LocalComputerNameUtf8();
     if (name.empty()) return "Windows";
-    if (name.size() > 16) name.resize(16);
+    if (name.size() > 16)
+    {
+        size_t cut = 16;
+        // 按 UTF-8 码点边界安全截断，避免中文计算机名在多字节续字节中间截断导致乱码
+        while (cut > 0 && (static_cast<unsigned char>(name[cut]) & 0xC0u) == 0x80u)
+        {
+            --cut;
+        }
+        name.resize(cut);
+        if (name.empty()) return "Windows";
+    }
     return name;
 }
 
@@ -11817,15 +11829,17 @@ void AppState::StartAudioMixer()
         });
     };
 
+    m_audioEngine->SetLocalSessionKey(m_localAudioSessionKey);
     if (m_audioEngine->Start(LocalAudioHostId(), LocalAudioHostShortName(), std::move(cbs)))
     {
         m_localAudioCatalog = m_audioEngine->GetLocalCatalog();
         EnsureAudioMixerDefaults();
-        SyncAudioMixerRoutingAndHardware();
         if (m_peerState.controlConnected)
         {
+            // 确保 0x40 AudioSessionHello 严格先于 SyncAudioMixerRoutingAndHardware（0x45）发送
             SendAudioSessionHandshakeToPeer();
         }
+        SyncAudioMixerRoutingAndHardware();
         Notify();
     }
 }
@@ -11932,8 +11946,39 @@ void AppState::EnsureAudioMixerDefaults()
         }
     }
 
-    // 为所有在线发声设备补全初始音量状态（默认第 1 台开启，其余默认静音等待多选点亮）
+    // 为所有在线发声设备补全初始音量状态：优先匹配真实系统默认渲染端点并继承其真实 OS 音量与静音态
+    std::string const defaultRenderUid = m_audioEngine
+        ? m_audioEngine->GetDefaultRenderPlatformUid()
+        : std::string{};
+
+    auto resolveInitialOsState = [&](AudioMixer::AudioEndpointDescriptor const& d)
+        -> std::optional<AudioMixer::LocalEndpointOsState> {
+        if (d.hostId != localHostId) return std::nullopt;
+        if (m_audioEngine)
+        {
+            if (auto st = m_audioEngine->GetLocalOutputOsState(d.platformUid))
+            {
+                return st;
+            }
+        }
+        if (d.linkedDisplayKey.has_value())
+        {
+            for (auto const& entry : m_monitors)
+            {
+                if (entry && entry->profile.id == *d.linkedDisplayKey)
+                {
+                    AudioMixer::LocalEndpointOsState st{};
+                    st.volume0To100 = std::clamp(static_cast<int>(std::lround(entry->volume)), 0, 100);
+                    st.muted = entry->muted;
+                    return st;
+                }
+            }
+        }
+        return std::nullopt;
+    };
+
     bool anyActiveOutput = false;
+    bool defaultEndpointMatched = false;
     for (auto const& d : catalog)
     {
         if (d.isInput || !d.isOnline || d.isSuspendedByDisconnect) continue;
@@ -11941,18 +11986,40 @@ void AppState::EnsureAudioMixerDefaults()
         if (it != m_audioState.outputDevices.end() && !it->second.muted)
         {
             anyActiveOutput = true;
-            break;
+        }
+        if (d.hostId == localHostId && !defaultRenderUid.empty() && d.platformUid == defaultRenderUid)
+        {
+            defaultEndpointMatched = true;
+            if (it == m_audioState.outputDevices.end())
+            {
+                auto const osState = resolveInitialOsState(d);
+                int const initVol = osState ? std::clamp(osState->volume0To100, 0, 100) : 50;
+                bool const initMuted = osState ? osState->muted : false;
+                int const initPreMute = (initVol > 0) ? initVol : 0;
+                m_audioState.outputDevices[d.globalId] = AudioMixer::VolumeMuteState{
+                    initVol, initPreMute, initMuted, NextAudioStamp()
+                };
+                if (!initMuted) anyActiveOutput = true;
+            }
         }
     }
+
     for (auto const& d : catalog)
     {
         if (d.isInput || !d.isOnline) continue;
         if (m_audioState.outputDevices.find(d.globalId) == m_audioState.outputDevices.end())
         {
-            bool const shouldUnmute = !anyActiveOutput && (d.hostId == localHostId);
-            if (shouldUnmute) anyActiveOutput = true;
+            auto const osState = resolveInitialOsState(d);
+            int const initVol = osState ? std::clamp(osState->volume0To100, 0, 100) : 50;
+            int const initPreMute = (initVol > 0) ? initVol : 0;
+            bool initMuted = true;
+            if (!anyActiveOutput && !defaultEndpointMatched && (d.hostId == localHostId))
+            {
+                initMuted = osState ? osState->muted : false;
+                if (!initMuted) anyActiveOutput = true;
+            }
             m_audioState.outputDevices[d.globalId] = AudioMixer::VolumeMuteState{
-                50, 50, !shouldUnmute, NextAudioStamp()
+                initVol, initPreMute, initMuted, NextAudioStamp()
             };
         }
     }
@@ -11978,9 +12045,27 @@ void AppState::SyncAudioMixerRoutingAndHardware()
         if (d.hostId != localHostId)
         {
             remoteEndpoints.push_back(d);
-            continue;
         }
-        if (d.isInput || !d.isOnline) continue;
+    }
+
+    // 先由引擎执行路由对账与三级本机闭嘴决策（确保 EvaluateThreeLevelSilenceWin32 读到真实的静音前 origMuted，
+    // 绝不被 AppState 抢先 SetMute(TRUE) 污染 AudioMuteRecovery 或在降级二级/三级后再次掐断 ProcessLoopback）
+    bool const isWired = (m_peerState.activeLocalTransport == PeerLink::TransportKind::Wired
+        || m_peerState.activeIsLinkLocal);
+    m_audioEngine->ApplyDesiredRouting(
+        m_audioState,
+        remoteEndpoints,
+        m_remoteAudioSubscriptions,
+        m_autoSpeakerAecEnabled,
+        isWired);
+
+    std::string const defaultRenderUid = m_audioEngine->GetDefaultRenderPlatformUid();
+    bool const managedLoopback = !m_audioEngine->IsDirectHardwareBypass()
+        || (m_audioEngine->CurrentSilenceLevel() != AudioMixer::LocalSilenceLevel::None);
+
+    for (auto const& d : catalog)
+    {
+        if (d.hostId != localHostId || d.isInput || !d.isOnline) continue;
 
         auto stIt = m_audioState.outputDevices.find(d.globalId);
         int const outVol = (stIt != m_audioState.outputDevices.end()) ? stIt->second.volume : 50;
@@ -12012,18 +12097,23 @@ void AppState::SyncAudioMixerRoutingAndHardware()
         }
         else if (d.gainMode == AudioMixer::OutputGainControlMode::OsEndpointHardware)
         {
-            m_audioEngine->SetEndpointHardwareVolume(d.globalId, split.hardwareTargetPercent, split.hardwareMuted);
+            bool const isDefaultRender = (!defaultRenderUid.empty() && d.platformUid == defaultRenderUid);
+            if (split.hardwareMuted)
+            {
+                // 仅在纯离线直通旁路且针对系统默认输出时写入 OS 静音：
+                // 1) ProcessLoopback 受管态下的默认输出静音交由 EvaluateThreeLevelSilenceWin32 独占管理；
+                // 2) 未被选中的非默认空闲输出端点不主动刷写系统 SetMute(TRUE)。
+                if (isDefaultRender && !managedLoopback)
+                {
+                    m_audioEngine->SetEndpointHardwareVolume(d.globalId, split.hardwareTargetPercent, true);
+                }
+            }
+            else
+            {
+                m_audioEngine->SetEndpointHardwareVolume(d.globalId, split.hardwareTargetPercent, false);
+            }
         }
     }
-
-    bool const isWired = (m_peerState.activeLocalTransport == PeerLink::TransportKind::Wired
-        || m_peerState.activeIsLinkLocal);
-    m_audioEngine->ApplyDesiredRouting(
-        m_audioState,
-        remoteEndpoints,
-        m_remoteAudioSubscriptions,
-        m_autoSpeakerAecEnabled,
-        isWired);
 
     SendAudioStreamSubscriptionToPeer();
 }
@@ -12221,7 +12311,11 @@ void AppState::SetAudioExpandedColumn(int column)
 void AppState::SendAudioSessionHandshakeToPeer()
 {
     if (!m_peerLink || !m_peerState.controlConnected) return;
-    if (!m_audioEngine) StartAudioMixer();
+    if (!m_audioEngine || !m_audioEngine->IsRunning())
+    {
+        StartAudioMixer();
+        return;
+    }
 
     AudioMixer::AudioSessionHelloPacket hello{};
     hello.v = 1;
@@ -12234,6 +12328,11 @@ void AppState::SendAudioSessionHandshakeToPeer()
     m_peerLink->SendControlJson(
         PeerProtocol::PeerMessageType::AudioSessionHello,
         AudioMixer::SerializeAudioSessionHello(hello));
+
+    // 发完 0x40 时重置 0x45 订阅去重缓存，确保新会话必发一次 0x45
+    m_hasSentAudioSubscription = false;
+    m_lastSentWantSystemAudio = false;
+    m_lastSentWantActiveMic = false;
 
     SendAudioCatalogSyncToPeer();
     SendAudioStateSyncToPeer();
@@ -12306,7 +12405,7 @@ void AppState::SendAudioStreamSubscriptionToPeer()
     std::string const localHostId = LocalAudioHostId();
     auto const catalog = BuildCombinedAudioCatalog();
 
-    // 1. 是否需要拉取对端系统音源：本机有任意开启发声设备（或本机主麦开启 AEC3 需参考流），且对端音源未静音
+    // 1. 是否需要拉取对端系统音源：本机有任意开启发声设备，或跨机外放场景（麦在本机且开启 AEC3 需远端参考流），且对端音源未静音
     bool localHasActiveOutput = false;
     for (auto const& d : catalog)
     {
@@ -12323,7 +12422,48 @@ void AppState::SendAudioStreamSubscriptionToPeer()
     {
         peerSourceUnmuted = (!it->second.muted && it->second.volume > 0);
     }
-    bool const wantSysAudio = localHasActiveOutput && peerSourceUnmuted;
+
+    bool activeMicOnLocal = false;
+    bool activeMicMuted = false;
+    if (m_audioState.activeMicGlobalId.has_value() && !m_audioState.activeMicGlobalId->empty())
+    {
+        for (auto const& d : catalog)
+        {
+            if (d.isInput && d.globalId == *m_audioState.activeMicGlobalId && d.hostId == localHostId && d.isOnline)
+            {
+                activeMicOnLocal = true;
+                break;
+            }
+        }
+        if (auto it = m_audioState.micStates.find(*m_audioState.activeMicGlobalId); it != m_audioState.micStates.end())
+        {
+            activeMicMuted = it->second.muted || it->second.volume <= 0;
+        }
+    }
+    bool anyPeerWantsMic = false;
+    for (auto const& [pid, sub] : m_remoteAudioSubscriptions)
+    {
+        (void)pid;
+        if (sub.wantActiveMic)
+        {
+            anyPeerWantsMic = true;
+            break;
+        }
+    }
+    bool const localReceivesMic = m_audioState.micReceivers.contains(localHostId)
+        ? m_audioState.micReceivers[localHostId]
+        : true;
+    bool const captureLocalMic = activeMicOnLocal
+        && !activeMicMuted
+        && (anyPeerWantsMic || (localReceivesMic && m_localAudioCatalog.hasVirtualMicSink));
+    bool const aecEnabled = AudioMixer::StateReducer::ShouldActivateAec3(
+        m_audioState.activeMicGlobalId,
+        activeMicMuted,
+        catalog,
+        m_audioState.outputDevices,
+        m_autoSpeakerAecEnabled);
+
+    bool const wantSysAudio = (localHasActiveOutput || (aecEnabled && captureLocalMic)) && peerSourceUnmuted;
 
     // 2. 是否需要拉取对端激活麦克风：当前唯一主麦归属对端、未闭麦，且本机勾选了接收收音
     bool wantActiveMic = false;
@@ -12338,21 +12478,16 @@ void AppState::SendAudioStreamSubscriptionToPeer()
                 break;
             }
         }
-        bool micMuted = false;
-        if (auto it = m_audioState.micStates.find(*m_audioState.activeMicGlobalId); it != m_audioState.micStates.end())
-        {
-            micMuted = it->second.muted || it->second.volume <= 0;
-        }
-        bool const localReceives = m_audioState.micReceivers.contains(localHostId)
-            ? m_audioState.micReceivers[localHostId]
-            : true;
-        wantActiveMic = micOnPeer && !micMuted && localReceives;
+        wantActiveMic = micOnPeer && !activeMicMuted && localReceivesMic;
     }
 
-    if (wantSysAudio == m_lastSentWantSystemAudio && wantActiveMic == m_lastSentWantActiveMic)
+    if (m_hasSentAudioSubscription
+        && wantSysAudio == m_lastSentWantSystemAudio
+        && wantActiveMic == m_lastSentWantActiveMic)
     {
         return;
     }
+    m_hasSentAudioSubscription = true;
     m_lastSentWantSystemAudio = wantSysAudio;
     m_lastSentWantActiveMic = wantActiveMic;
 
@@ -12382,6 +12517,7 @@ void AppState::HandlePeerAudioControlMessage(PeerProtocol::PeerMessageType msgTy
                     m_peerState.activePeerIp,
                     pkt->udpMediaPort,
                     key16);
+                SyncAudioMixerRoutingAndHardware();
             }
         }
         break;
