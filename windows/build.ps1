@@ -131,6 +131,19 @@ if ($gitSha -notmatch '^[0-9A-Za-z._-]+$') {
     $gitSha = "unknown"
 }
 
+# 过滤 LIB / LIBPATH 中不存在的目录（例如缺失的 atlmfc\lib\x64），根治 Roslyn XAML warning CS1668
+foreach ($envName in @('LIB', 'LIBPATH')) {
+    $rawVal = [Environment]::GetEnvironmentVariable($envName, 'Process')
+    if (-not [string]::IsNullOrWhiteSpace($rawVal)) {
+        $existingDirs = @(
+            $rawVal -split ';' |
+            ForEach-Object { $_.Trim() } |
+            Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) }
+        )
+        [Environment]::SetEnvironmentVariable($envName, ($existingDirs -join ';'), 'Process')
+    }
+}
+
 # MiDisplayGitSha.h 统一由 MonitorSwitch.vcxproj 的 GenerateGitShaHeader Target (WriteOnlyWhenDifferent) 按需生成，避免重复写入
 Write-Host "MSBuild: $msbuild (git=$gitSha)"
 & $msbuild $project /restore /m /nologo "/p:Configuration=$Configuration" "/p:Platform=$Platform" "/p:MiDisplayGitSha=$gitSha" /v:minimal

@@ -202,6 +202,7 @@ public:
     void SetElevatedStartupTaskEnabled(bool enabled);
     void SetInputServiceEnabled(bool enabled);
     void UpdateInputService();
+    void AllowFirewallRules();
     void ToggleKvmCrossing();
     void ReclaimKvmCursor();
     bool KvmCrossingActive() const noexcept;
@@ -526,6 +527,7 @@ private:
         bool forcePersist = false);
     void SyncSoftKvmContext();
     void SyncSoftKvmPollingQuality();
+    void MaybePromptFirstRunSystemAuth();
     void MaybeNotifySoftKvmAfterSwitchAway(MonitorEntry const& entry, int sourceId, bool isDdcSwitch = false);
 
     // 方案 #1 实屏校准内部协调
@@ -713,7 +715,9 @@ private:
     // M2: 提权计划任务异步防重入标志
     std::atomic<bool> m_elevatedTaskBusy{ false };
 
-    // 系统输入服务（设备管理器 / PIN / UAC）状态与异步操作防重入标志
+    // 系统输入服务（设备管理器 / PIN / UAC）与防火墙协同端口状态及异步防重入标志
     SoftKvm::InputServiceStatus m_inputServiceStatus{};
     bool m_inputServiceBusy{ false };
+    bool m_firewallAllowed{ false };
+    bool m_firewallBusy{ false };
 };

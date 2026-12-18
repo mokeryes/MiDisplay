@@ -149,6 +149,10 @@ namespace Config
     SoftKvm::SoftKvmConfig LoadSoftKvmConfig();
     bool SaveSoftKvmConfig(SoftKvm::SoftKvmConfig const& config);
 
+    // 首次启动系统授权提示标记（注册表 FirstRunSystemAuthPrompted REG_DWORD，默认 false）
+    bool FirstRunSystemAuthPrompted();
+    bool SetFirstRunSystemAuthPrompted(bool prompted);
+
     // 允许输入裸 IP，自动补 :5555；非法输入返回 nullopt
     std::optional<std::wstring> Normalize(std::wstring const& raw);
 
