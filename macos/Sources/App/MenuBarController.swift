@@ -736,11 +736,12 @@ private struct ContextPopoverContent: View {
     }
 
     private var totalModuleCount: Int {
-        hasSmartControllers ? 3 : 2
+        hasSmartControllers ? 4 : 3
     }
 
     private var enabledCount: Int {
         (hasSmartControllers && state.showPictureControlsInPanel ? 1 : 0)
+            + (state.showAudioMixerInPanel ? 1 : 0)
             + (state.showDisplayPowerInPanel ? 1 : 0)
             + ((state.showTopologyRebuildControl && state.showTopologyRebuildInPanel) ? 1 : 0)
     }
@@ -782,6 +783,18 @@ private struct ContextPopoverContent: View {
                         }
                         rowDivider(p)
                     }
+                    ContextModuleRow(
+                        icon: "waveform",
+                        title: "音频混合器",
+                        hint: nil,
+                        hintIsEmber: false,
+                        hintHelp: nil,
+                        isOn: state.showAudioMixerInPanel,
+                        isDisabled: false
+                    ) {
+                        state.showAudioMixerInPanel.toggle()
+                    }
+                    rowDivider(p)
                     ContextModuleRow(
                         icon: "rectangle.on.rectangle",
                         title: "屏幕开关",

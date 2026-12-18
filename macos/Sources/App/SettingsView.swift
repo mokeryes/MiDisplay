@@ -2473,53 +2473,17 @@ struct SettingsView: View {
 
                             HStack(spacing: 12) {
                                 AirIconWell(systemImage: "speaker.wave.2")
-                                Text("接管键盘音量键（静音 / 音量 ±）")
-                                    .font(.system(size: 14, weight: .medium))
-                                    .foregroundStyle(p.ink)
-                                Spacer(minLength: 12)
-                                InkToggle(isOn: $state.captureVolumeKeys)
-                            }
-
-                            if !state.controllers.isEmpty || !state.externalControllers.isEmpty {
-                                HStack(spacing: 12) {
-                                    Text("音量键控制目标")
-                                        .font(.system(size: 13.5, weight: .medium))
-                                        .foregroundStyle(p.titanium)
-                                        .padding(.leading, 44)
-                                    Spacer()
-                                    Picker("", selection: volumeTargetTagBinding) {
-                                        Text("跟随鼠标所在屏幕").tag("cursor")
-                                        Text("跟随面板当前选中").tag("selected")
-                                        ForEach(state.controllers) { controller in
-                                            Text("固定：\(state.resolvedMonitorName(for: controller))").tag("monitor:\(controller.id.uuidString)")
-                                        }
-                                        ForEach(state.externalControllers) { ext in
-                                            Text("固定：\(ext.displayName)").tag("monitor:\(ext.id.uuidString)")
-                                        }
-                                    }
-                                    .labelsHidden()
-                                    .frame(width: 220)
-                                }
-                            }
-
-                            HStack(spacing: 12) {
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text("智能音频输出路由")
-                                        .font(.system(size: 13.5, weight: .medium))
-                                        .foregroundStyle(p.titanium)
-                                    Text(activeAudioOutputSummary)
+                                    Text("接管键盘音量键（静音 / 音量 ±）")
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundStyle(p.ink)
+                                    Text("统一调节音频混合器第 3 栏开启的发声设备；按住 Option 键可透传系统原生音量")
                                         .font(.system(size: 11.5))
                                         .foregroundStyle(p.titanium2)
                                         .fixedSize(horizontal: false, vertical: true)
                                 }
-                                .padding(.leading, 44)
-                                Spacer(minLength: 10)
-                                Picker("", selection: $state.audioVolumeRoutingMode) {
-                                    Text("跟随当前音频输出设备").tag(AudioVolumeRoutingMode.followActiveOutputDevice)
-                                    Text("始终控制光标所在显示器").tag(AudioVolumeRoutingMode.alwaysControlCursorMonitor)
-                                }
-                                .labelsHidden()
-                                .frame(width: 220)
+                                Spacer(minLength: 12)
+                                InkToggle(isOn: $state.captureVolumeKeys)
                             }
 
                             if state.wantsMediaKeyTap {
@@ -2528,6 +2492,80 @@ struct SettingsView: View {
                                     .frame(height: 0.5)
                                     .padding(.leading, 44)
                                 permissionStatusView(p, isProminent: accessibilityIsProminent)
+                            }
+                        }
+                    }
+                }
+
+                // 分组 2.5：音频混合器
+                VStack(alignment: .leading, spacing: 10) {
+                    AirSectionHeader(title: "音频混合器", size: 17)
+                        .padding(.horizontal, 4)
+
+                    AirCard {
+                        VStack(spacing: 12) {
+                            HStack(spacing: 12) {
+                                AirIconWell(systemImage: "waveform")
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("外放时自动消除麦克风回声")
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundStyle(p.ink)
+                                    Text(state.audioMixer.aecCurrentlyActive
+                                         ? "WebRTC AEC3 回声消除运行中（外放扬声器已开启）"
+                                         : "仅在开启非耳机外放扬声器与麦克风时自动介入，纯耳机零算力旁路")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(p.titanium2)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Spacer(minLength: 12)
+                                InkToggle(isOn: Binding(
+                                    get: { state.audioMixer.autoSpeakerAec },
+                                    set: { state.audioMixer.autoSpeakerAec = $0 }
+                                ))
+                            }
+
+                            Rectangle()
+                                .fill(p.hairline)
+                                .frame(height: 0.5)
+                                .padding(.leading, 44)
+
+                            HStack(spacing: 12) {
+                                AirIconWell(systemImage: "mic.badge.plus")
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("虚拟麦克风桥接（BlackHole 2ch）")
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundStyle(p.ink)
+                                    if state.audioMixer.virtualMicStatus.isAvailable {
+                                        HStack(spacing: 5) {
+                                            Circle()
+                                                .fill(p.jade)
+                                                .frame(width: 6, height: 6)
+                                            Text("已就绪：\(state.audioMixer.virtualMicStatus.deviceName)")
+                                                .font(.system(size: 11.5, weight: .medium))
+                                                .foregroundStyle(p.jadeText)
+                                        }
+                                    } else {
+                                        Text("未检测到免费虚拟声卡；如需让本机会议软件接收跨机麦克风，可安装 BlackHole 2ch")
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(p.titanium2)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                                Spacer(minLength: 10)
+                                HStack(spacing: 6) {
+                                    if !state.audioMixer.virtualMicStatus.isAvailable {
+                                        Button("免费下载") {
+                                            if let url = URL(string: "https://existential.audio/blackhole/") {
+                                                NSWorkspace.shared.open(url)
+                                            }
+                                        }
+                                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
+                                    }
+                                    Button("重新扫描") {
+                                        state.audioMixer.rescanVirtualMic()
+                                    }
+                                    .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
+                                }
                             }
                         }
                     }
@@ -2558,30 +2596,6 @@ struct SettingsView: View {
         .softTopScrollEdge()
     }
 
-    private var activeAudioOutputSummary: String {
-        guard let output = state.activeAudioOutput else {
-            return "未检测到默认音频输出设备；跟随模式下蓝牙耳机或内置扬声器活跃时自动放行系统音量键"
-        }
-        let transportLabel: String = {
-            switch output.transport {
-            case .hdmi: return "HDMI 显示器音频"
-            case .displayPort: return "DisplayPort 显示器音频"
-            case .thunderbolt: return "Thunderbolt 显示器音频"
-            case .bluetooth: return "蓝牙音频"
-            case .usb: return "USB 音频设备"
-            case .builtIn: return "内置扬声器 / 耳机"
-            case .virtual: return "虚拟音频设备"
-            case .unknown: return "其他音频设备"
-            }
-        }()
-        if state.audioVolumeRoutingMode == .followActiveOutputDevice {
-            return output.isExternalDisplayAudio
-                ? "当前输出：\(transportLabel)（已自动接管外接显示器音量）"
-                : "当前输出：\(transportLabel)（自动放行 macOS 原生音量键）"
-        }
-        return "当前输出：\(transportLabel)（已强制控制光标所在显示器音量）"
-    }
-
     private var brightnessTargetTagBinding: Binding<String> {
         Binding<String>(
             get: {
@@ -2599,28 +2613,6 @@ struct SettingsView: View {
                 } else if tag.hasPrefix("monitor:"),
                           let uuid = UUID(uuidString: String(tag.dropFirst("monitor:".count))) {
                     state.brightnessKeyTarget = .monitor(uuid)
-                }
-            }
-        )
-    }
-
-    private var volumeTargetTagBinding: Binding<String> {
-        Binding<String>(
-            get: {
-                switch state.volumeKeyTarget {
-                case .cursor: return "cursor"
-                case .selected: return "selected"
-                case .monitor(let id): return "monitor:\(id.uuidString)"
-                }
-            },
-            set: { tag in
-                if tag == "cursor" {
-                    state.volumeKeyTarget = .cursor
-                } else if tag == "selected" {
-                    state.volumeKeyTarget = .selected
-                } else if tag.hasPrefix("monitor:"),
-                          let uuid = UUID(uuidString: String(tag.dropFirst("monitor:".count))) {
-                    state.volumeKeyTarget = .monitor(uuid)
                 }
             }
         )

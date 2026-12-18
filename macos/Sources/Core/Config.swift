@@ -484,6 +484,9 @@ enum Config {
     static let showPictureControlsInPanelKey = "MiDisplay.panel.showPictureControls"
     static let showDisplayPowerInPanelKey = "MiDisplay.panel.showDisplayPower"
     static let showTopologyRebuildInPanelKey = "MiDisplay.panel.showTopologyRebuild"
+    static let showAudioMixerInPanelKey = "MiDisplay.showAudioMixerInPanel"
+    static let autoSpeakerAecKey = "MiDisplay.audio.autoSpeakerAec"
+    static let audioExpandedColumnKey = "MiDisplay.audioMixer.expandedCol"
     static let offHostAutoDisconnectEnabledKey = "MiDisplay.offHostAutoDisconnect.enabled"
     static let debugLoggingEnabledKey = "MiDisplay.diagnostics.debugLoggingEnabled"
     static let clipboardSyncEnabledKey = "MiDisplay.synergy.clipboardSyncEnabled"
@@ -764,6 +767,69 @@ enum Config {
     static var showTopologyRebuildInPanel: Bool {
         get { showTopologyRebuildInPanel() }
         set { setShowTopologyRebuildInPanel(newValue) }
+    }
+
+    static func showAudioMixerInPanel(in defaults: UserDefaults = .standard) -> Bool {
+        if defaults.object(forKey: showAudioMixerInPanelKey) == nil {
+            return true
+        }
+        return defaults.bool(forKey: showAudioMixerInPanelKey)
+    }
+
+    static func setShowAudioMixerInPanel(_ show: Bool, in defaults: UserDefaults = .standard) {
+        defaults.set(show, forKey: showAudioMixerInPanelKey)
+    }
+
+    /// 默认显示菜单栏面板中的「音频混合器」三栏手风琴卡片（右键菜单栏图标可开关）
+    static var showAudioMixerInPanel: Bool {
+        get { showAudioMixerInPanel() }
+        set { setShowAudioMixerInPanel(newValue) }
+    }
+
+    static func autoSpeakerAec(in defaults: UserDefaults = .standard) -> Bool {
+        if defaults.object(forKey: autoSpeakerAecKey) == nil {
+            return true
+        }
+        return defaults.bool(forKey: autoSpeakerAecKey)
+    }
+
+    static func setAutoSpeakerAec(_ enabled: Bool, in defaults: UserDefaults = .standard) {
+        defaults.set(enabled, forKey: autoSpeakerAecKey)
+    }
+
+    /// 外放时自动消除麦克风回声（WebRTC AEC3，默认开启）
+    static var autoSpeakerAec: Bool {
+        get { autoSpeakerAec() }
+        set { setAutoSpeakerAec(newValue) }
+    }
+
+    static func audioExpandedColumn(in defaults: UserDefaults = .standard) -> String {
+        guard let raw = defaults.string(forKey: audioExpandedColumnKey) else {
+            return "mic"
+        }
+        switch raw {
+        case "", "mic", "hosts", "outputs":
+            return raw
+        default:
+            return "mic"
+        }
+    }
+
+    static func setAudioExpandedColumn(_ col: String, in defaults: UserDefaults = .standard) {
+        let normalized: String
+        switch col {
+        case "", "mic", "hosts", "outputs":
+            normalized = col
+        default:
+            normalized = "mic"
+        }
+        defaults.set(normalized, forKey: audioExpandedColumnKey)
+    }
+
+    /// 三栏手风琴当前展开栏（"" / "mic" / "hosts" / "outputs"，默认 "mic"）
+    static var audioExpandedColumn: String {
+        get { audioExpandedColumn() }
+        set { setAudioExpandedColumn(newValue) }
     }
 
     static func offHostAutoDisconnectEnabled(in defaults: UserDefaults = .standard) -> Bool {

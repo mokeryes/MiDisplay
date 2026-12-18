@@ -106,6 +106,7 @@ struct PanelContent: View {
                         hasAnyOnlineMonitor: state.controllers.contains(where: \.online)
                             || state.externalControllers.contains(where: { $0.display.isActive && $0.backendKind == .ddc && $0.capabilities.supportsInputSwitch }),
                         showPictureControls: visibility.showPictureControls,
+                        hideVolumeControl: visibility.showAudioMixer,
                         syncInputSwitch: $state.syncInputSwitchInPanel,
                         canRepairBleViaAdb: state.canRepairBluetoothAuthViaAdb(for: controller),
                         bleRepairState: state.bleRepairStates[controller.id],
@@ -130,6 +131,7 @@ struct PanelContent: View {
                         peerMatch: state.peerLink.peerMatch(forDisplayKey: ext.displayKey),
                         peerConnected: state.peerLink.isConnected,
                         showMultiMonitorSync: state.canSyncSwitchAllDisplays,
+                        hideVolumeControl: visibility.showAudioMixer,
                         syncInputSwitch: $state.syncInputSwitchInPanel,
                         onSwitchInputSpec: { spec in
                             if state.syncInputSwitchInPanel && state.canSyncSwitchAllDisplays {
@@ -176,6 +178,10 @@ struct PanelContent: View {
                     .foregroundStyle(state.peerLink.lastRelayNoticeIsError ? palette.ember : palette.jade)
                     .fixedSize(horizontal: false, vertical: true)
                 }
+            }
+
+            if visibility.showAudioMixer {
+                AudioMixerDeckView(coordinator: state.audioMixer)
             }
 
             if visibility.showDisplayPowerSection {
@@ -1033,6 +1039,7 @@ private struct MonitorPanelBody: View {
     let showMultiMonitorSync: Bool
     let hasAnyOnlineMonitor: Bool
     let showPictureControls: Bool
+    let hideVolumeControl: Bool
     @Binding var syncInputSwitch: Bool
     let canRepairBleViaAdb: Bool
     let bleRepairState: AppState.BleRepairState?
@@ -1197,76 +1204,78 @@ private struct MonitorPanelBody: View {
                         }
                     }
 
-                    Rectangle()
-                        .fill(p.hairline)
-                        .frame(height: 0.5)
+                    if !hideVolumeControl {
+                        Rectangle()
+                            .fill(p.hairline)
+                            .frame(height: 0.5)
 
-                    // 音量块
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(alignment: .firstTextBaseline) {
-                            Text("音量")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(p.titanium)
-                            Spacer()
-                            if controller.online && controller.isMuted {
-                                Text("静音")
-                                    .font(.system(size: 15, weight: .semibold))
+                        // 音量块
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(alignment: .firstTextBaseline) {
+                                Text("音量")
+                                    .font(.system(size: 13, weight: .medium))
                                     .foregroundStyle(p.titanium)
-                            } else {
-                                Text(controller.online ? "\(Int(sliderValue.rounded()))" : "—")
-                                    .font(.system(size: 26, weight: .semibold).monospacedDigit())
-                                    .foregroundStyle(controller.online ? p.ink : p.titanium2)
-                            }
-                        }
-
-                        HStack(spacing: 8) {
-                            Button {
-                                controller.toggleMute()
-                            } label: {
-                                Image(systemName: volumeIcon)
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundStyle(controller.isMuted ? p.titanium2 : p.ink)
-                                    .frame(width: 28, height: 28)
-                                    .background(p.tile, in: Circle())
-                                    .contentShape(Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(!controller.online)
-                            .accessibilityLabel(controller.isMuted ? "取消静音" : "静音")
-                            .help(controller.isMuted ? "取消静音" : "静音")
-
-                            PrecisionSlider(
-                                value: $sliderValue,
-                                range: 0...max(controller.volumeMax, 1),
-                                isEnabled: controller.online,
-                                onPreview: { val in
-                                    controller.previewVolume(Int(val.rounded()))
-                                }
-                            ) { editing in
-                                dragging = editing
-                                if editing {
-                                    controller.beginVolumeDrag()
+                                Spacer()
+                                if controller.online && controller.isMuted {
+                                    Text("静音")
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundStyle(p.titanium)
                                 } else {
-                                    controller.setVolume(Int(sliderValue.rounded()))
+                                    Text(controller.online ? "\(Int(sliderValue.rounded()))" : "—")
+                                        .font(.system(size: 26, weight: .semibold).monospacedDigit())
+                                        .foregroundStyle(controller.online ? p.ink : p.titanium2)
                                 }
                             }
-                            .accessibilityLabel("音量")
-                            .accessibilityValue("\(Int(sliderValue.rounded()))，最大 \(Int(controller.volumeMax))")
-                            .onAppear {
-                                if !dragging { sliderValue = max(0, controller.volume) }
-                            }
-                            .onChange(of: controller.volume) { polled in
-                                if !dragging { sliderValue = max(0, polled) }
-                            }
-                            .onChange(of: controller.volumeRollbackRevision) { _ in
-                                dragging = false
-                                sliderValue = max(0, controller.volume)
-                            }
 
-                            Image(systemName: "speaker.wave.3.fill")
-                                .font(.system(size: 12))
-                                .foregroundStyle(controller.online && !controller.isMuted ? p.ink : p.titanium2)
-                                .frame(width: 22)
+                            HStack(spacing: 8) {
+                                Button {
+                                    controller.toggleMute()
+                                } label: {
+                                    Image(systemName: volumeIcon)
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .foregroundStyle(controller.isMuted ? p.titanium2 : p.ink)
+                                        .frame(width: 28, height: 28)
+                                        .background(p.tile, in: Circle())
+                                        .contentShape(Circle())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(!controller.online)
+                                .accessibilityLabel(controller.isMuted ? "取消静音" : "静音")
+                                .help(controller.isMuted ? "取消静音" : "静音")
+
+                                PrecisionSlider(
+                                    value: $sliderValue,
+                                    range: 0...max(controller.volumeMax, 1),
+                                    isEnabled: controller.online,
+                                    onPreview: { val in
+                                        controller.previewVolume(Int(val.rounded()))
+                                    }
+                                ) { editing in
+                                    dragging = editing
+                                    if editing {
+                                        controller.beginVolumeDrag()
+                                    } else {
+                                        controller.setVolume(Int(sliderValue.rounded()))
+                                    }
+                                }
+                                .accessibilityLabel("音量")
+                                .accessibilityValue("\(Int(sliderValue.rounded()))，最大 \(Int(controller.volumeMax))")
+                                .onAppear {
+                                    if !dragging { sliderValue = max(0, controller.volume) }
+                                }
+                                .onChange(of: controller.volume) { polled in
+                                    if !dragging { sliderValue = max(0, polled) }
+                                }
+                                .onChange(of: controller.volumeRollbackRevision) { _ in
+                                    dragging = false
+                                    sliderValue = max(0, controller.volume)
+                                }
+
+                                Image(systemName: "speaker.wave.3.fill")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(controller.online && !controller.isMuted ? p.ink : p.titanium2)
+                                    .frame(width: 22)
+                            }
                         }
                     }
                 }
@@ -1850,6 +1859,7 @@ private struct ExternalDisplayPanelBody: View {
     var peerMatch: PeerMatchedDdcMonitor? = nil
     var peerConnected: Bool = false
     var showMultiMonitorSync: Bool = false
+    var hideVolumeControl: Bool = false
     @Binding var syncInputSwitch: Bool
     var onSwitchInputSpec: ((DdcInputPortSpec) -> Void)? = nil
 
@@ -1934,7 +1944,7 @@ private struct ExternalDisplayPanelBody: View {
                         contrastBlock(p)
                     }
 
-                    if controller.backendKind == .ddc && controller.capabilities.supportsVolume {
+                    if !hideVolumeControl && controller.backendKind == .ddc && controller.capabilities.supportsVolume {
                         Rectangle()
                             .fill(p.hairline)
                             .frame(height: 0.5)

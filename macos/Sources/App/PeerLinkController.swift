@@ -45,6 +45,10 @@ final class PeerLinkController: ObservableObject {
     var onPeerTopologyOrLinkChanged: (() -> Void)?
     /// 控制链路诊断快照变化时回调（供 `SoftKvmController` 更新全自动三档回报率输入）
     var onLinkDiagnosticsUpdated: ((PeerLinkDiagnosticReport) -> Void)?
+    /// 收到对端音频混合器控制面消息（0x40..0x46）时回调
+    var onIncomingAudioControlMessage: ((PeerMessageType, Data) -> Void)?
+    /// 对端连接就绪或断开时通知音频混合器协调器
+    var onAudioPeerLinkStateChanged: ((Bool) -> Void)?
 
     let identityStore: PeerIdentityStore
     let connection: PeerConnectionEngine
@@ -162,6 +166,47 @@ final class PeerLinkController: ObservableObject {
     var isConnected: Bool {
         if case .connected = linkStatus { return true }
         return false
+    }
+
+    var connectedPeerHostId: String? {
+        guard isConnected else { return nil }
+        return peerTopology?.hostId ?? pairedPeer?.peerHostId
+    }
+
+    var connectedPeerHostName: String? {
+        guard isConnected else { return nil }
+        if let name = peerTopology?.hostName, !name.isEmpty { return name }
+        if let name = pairedPeer?.peerHostName, !name.isEmpty { return name }
+        return nil
+    }
+
+    var connectedPeerOs: String? {
+        guard isConnected else { return nil }
+        if let os = peerTopology?.os, !os.isEmpty { return os }
+        if let os = pairedPeer?.peerOs, !os.isEmpty { return os }
+        return nil
+    }
+
+    var connectedPeerIp: String? {
+        guard isConnected else { return nil }
+        return connection.activeControlRemoteIP ?? lastConnectedRemoteIP
+    }
+
+    var isWiredLink: Bool {
+        guard isConnected else { return false }
+        return linkDiagnostics.transport == .wired
+    }
+
+    @discardableResult
+    func sendAudioControlMessage(type: PeerMessageType, payload: Data) -> Bool {
+        guard isConnected else { return false }
+        return connection.sendControl(msgType: type, payload: payload)
+    }
+
+    @discardableResult
+    func sendAudioControlJSON<T: Encodable>(type: PeerMessageType, value: T) -> Bool {
+        guard isConnected else { return false }
+        return connection.sendControlJSON(msgType: type, value: value)
     }
 
     var isBulkConnected: Bool {
@@ -991,6 +1036,23 @@ final class PeerLinkController: ObservableObject {
                 self?.onIncomingCalibrationCursorSync?(decoded)
             }
         }
+
+        let audioControlTypes: [PeerMessageType] = [
+            .audioSessionHello,
+            .audioCatalogSync,
+            .audioMixerStateSync,
+            .audioTileMutation,
+            .audioGlobalVolumeStep,
+            .audioStreamSubscription,
+            .audioDiagnosticStats,
+        ]
+        for audioMsgType in audioControlTypes {
+            connection.registerControlHandler(for: audioMsgType) { [weak self] _, payload in
+                Task { @MainActor [weak self] in
+                    self?.onIncomingAudioControlMessage?(audioMsgType, payload)
+                }
+            }
+        }
     }
 
     private func handlePendingTrustRequestChanged(_ request: PendingTrustRequest?) {
@@ -1063,6 +1125,7 @@ final class PeerLinkController: ObservableObject {
         }
         if isConnected != wasConnected {
             onPeerTopologyOrLinkChanged?()
+            onAudioPeerLinkStateChanged?(isConnected)
         }
     }
 

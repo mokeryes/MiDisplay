@@ -41,7 +41,6 @@ struct ExternalDisplaySettingsDetailView: View {
         VStack(alignment: .leading, spacing: 14) {
             overviewAndBackendCard(p)
             physicalDiagonalCalibrationCard(p)
-            keyboardAudioCard(p)
             if controller.backendKind == .ddc {
                 inputSourceEditorCard(p)
             }
@@ -463,29 +462,7 @@ struct ExternalDisplaySettingsDetailView: View {
         onUpdateManualDiagonalInches?(parsed)
     }
 
-    // MARK: - 2. 音频与键盘音量键接管开关（按屏独立控制）
-
-    private func keyboardAudioCard(_ p: DS.Palette) -> some View {
-        let supportsHardwareAudio = controller.backendKind == .ddc && controller.capabilities.supportsVolume
-        return AirCard {
-            HStack(alignment: .center, spacing: 12) {
-                AirIconWell(systemImage: "speaker.wave.2")
-                Text("接管键盘音量键")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(p.ink)
-                Spacer(minLength: 10)
-                InkToggle(
-                    isOn: Binding(
-                        get: { controller.settings.captureVolumeKeys },
-                        set: { controller.setCaptureVolumeKeys($0) }
-                    ),
-                    isDisabled: !supportsHardwareAudio
-                )
-            }
-        }
-    }
-
-    // MARK: - 3. 信号源（VCP 0x60 / 16-bit / 0xF4）端口列表与安全学习向导
+    // MARK: - 2. 信号源（VCP 0x60 / 16-bit / 0xF4）端口列表与安全学习向导
 
     private func inputSourceEditorCard(_ p: DS.Palette) -> some View {
         let options = controller.inputOptions
