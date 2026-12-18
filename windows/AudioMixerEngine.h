@@ -15,12 +15,15 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -646,6 +649,345 @@ namespace AudioMixer
     };
 
     // =========================================================================
+    // 4.5 跨平台纯 C++20 退避、日志节流、HRESULT 格式化与世代/脏写合并器
+    // =========================================================================
+
+    inline std::string FormatAudioHResult(uint32_t hr)
+    {
+        char hexBuf[16]{};
+        std::snprintf(hexBuf, sizeof(hexBuf), "0x%08X", hr);
+        std::string out(hexBuf);
+
+        char const* name = nullptr;
+        switch (hr)
+        {
+        case 0x00000000u: name = "S_OK"; break;
+        case 0x00000102u: name = "WAIT_TIMEOUT"; break;
+        case 0x80004004u: name = "E_ABORT"; break;
+        case 0x80004005u: name = "E_FAIL"; break;
+        case 0x80070005u: name = "E_ACCESSDENIED"; break;
+        case 0x8007000Eu: name = "E_OUTOFMEMORY"; break;
+        case 0x80070057u: name = "E_INVALIDARG"; break;
+        case 0x80070490u: name = "E_NOTFOUND"; break;
+        case 0x800706BAu: name = "RPC_S_SERVER_UNAVAILABLE"; break;
+        case 0x80010106u: name = "RPC_E_CHANGED_MODE"; break;
+        case 0x8001010Eu: name = "RPC_E_WRONG_THREAD"; break;
+        case 0x88890001u: name = "AUDCLNT_E_NOT_INITIALIZED"; break;
+        case 0x88890004u: name = "AUDCLNT_E_DEVICE_INVALIDATED"; break;
+        case 0x88890008u: name = "AUDCLNT_E_UNSUPPORTED_FORMAT"; break;
+        case 0x8889000Au: name = "AUDCLNT_E_DEVICE_IN_USE"; break;
+        case 0x8889000Fu: name = "AUDCLNT_E_ENDPOINT_CREATE_FAILED"; break;
+        case 0x88890017u: name = "AUDCLNT_E_SERVICE_NOT_RUNNING"; break;
+        case 0x88890026u: name = "AUDCLNT_E_RESOURCES_INVALIDATED"; break;
+        default: break;
+        }
+        if (name != nullptr)
+        {
+            out.append(" (");
+            out.append(name);
+            out.push_back(')');
+        }
+        return out;
+    }
+
+    // 指数退避追踪器：2s -> 4s -> 8s -> 16s -> 32s 上限
+    class AudioFailureBackoffTracker
+    {
+    public:
+        static constexpr uint64_t kBaseCooldownMs = 2000u;
+        static constexpr uint64_t kMaxCooldownMs = 32000u;
+
+        struct FailureOutcome
+        {
+            int failureCount{ 0 };
+            uint64_t cooldownMs{ 0 };
+            uint64_t nextAllowedMs{ 0 };
+        };
+
+        bool CanAttempt(std::string const& key, uint64_t nowMs) const
+        {
+            auto it = m_entries.find(key);
+            if (it == m_entries.end())
+            {
+                return true;
+            }
+            return nowMs >= it->second.nextAllowedMs;
+        }
+
+        FailureOutcome RecordFailure(std::string const& key, uint64_t nowMs)
+        {
+            auto& entry = m_entries[key];
+            ++entry.failureCount;
+            uint32_t const shift = static_cast<uint32_t>(std::min(entry.failureCount - 1, 4));
+            uint64_t const cooldown = std::min<uint64_t>(kMaxCooldownMs, kBaseCooldownMs << shift);
+            entry.nextAllowedMs = nowMs + cooldown;
+            return FailureOutcome{ entry.failureCount, cooldown, entry.nextAllowedMs };
+        }
+
+        void RecordSuccess(std::string const& key)
+        {
+            m_entries.erase(key);
+        }
+
+        void Reset(std::string const& key)
+        {
+            m_entries.erase(key);
+        }
+
+        void ResetAll()
+        {
+            m_entries.clear();
+        }
+
+        int FailureCount(std::string const& key) const
+        {
+            auto it = m_entries.find(key);
+            return (it == m_entries.end()) ? 0 : it->second.failureCount;
+        }
+
+        std::optional<uint64_t> MinRemainingCooldownMs(
+            std::vector<std::string> const& keys,
+            uint64_t nowMs) const
+        {
+            std::optional<uint64_t> best;
+            for (auto const& key : keys)
+            {
+                auto it = m_entries.find(key);
+                if (it == m_entries.end() || nowMs >= it->second.nextAllowedMs)
+                {
+                    continue;
+                }
+                uint64_t const rem = it->second.nextAllowedMs - nowMs;
+                if (!best.has_value() || rem < *best)
+                {
+                    best = rem;
+                }
+            }
+            return best;
+        }
+
+        std::optional<uint64_t> MinRemainingCooldownMs(uint64_t nowMs) const
+        {
+            std::optional<uint64_t> best;
+            for (auto const& [key, entry] : m_entries)
+            {
+                (void)key;
+                if (nowMs >= entry.nextAllowedMs)
+                {
+                    continue;
+                }
+                uint64_t const rem = entry.nextAllowedMs - nowMs;
+                if (!best.has_value() || rem < *best)
+                {
+                    best = rem;
+                }
+            }
+            return best;
+        }
+
+    private:
+        struct Entry
+        {
+            int failureCount{ 0 };
+            uint64_t nextAllowedMs{ 0 };
+        };
+
+        std::map<std::string, Entry> m_entries;
+    };
+
+    // [Audio] 日志节流器：15s 窗口，区分 (key, statusTag)，同错折叠并汇报 suppressed=N，错误码跳变或恢复重置后立即放行
+    class AudioLogThrottler
+    {
+    public:
+        static constexpr uint64_t kDefaultWindowMs = 15000u;
+
+        struct Decision
+        {
+            bool shouldEmit{ false };
+            uint64_t suppressedCount{ 0 };
+        };
+
+        explicit AudioLogThrottler(uint64_t windowMs = kDefaultWindowMs) noexcept
+            : m_windowMs(windowMs)
+        {
+        }
+
+        Decision ShouldLog(std::string const& key, std::string const& statusTag, uint64_t nowMs)
+        {
+            auto it = m_buckets.find(key);
+            if (it == m_buckets.end())
+            {
+                m_buckets.emplace(key, Bucket{ statusTag, nowMs, 0u });
+                return Decision{ true, 0u };
+            }
+
+            Bucket& bucket = it->second;
+            if (bucket.statusTag != statusTag)
+            {
+                uint64_t const prevSuppressed = bucket.suppressedCount;
+                bucket.statusTag = statusTag;
+                bucket.lastEmitMs = nowMs;
+                bucket.suppressedCount = 0u;
+                return Decision{ true, prevSuppressed };
+            }
+
+            if (nowMs >= bucket.lastEmitMs && (nowMs - bucket.lastEmitMs) < m_windowMs)
+            {
+                ++bucket.suppressedCount;
+                return Decision{ false, 0u };
+            }
+
+            uint64_t const suppressed = bucket.suppressedCount;
+            bucket.lastEmitMs = nowMs;
+            bucket.suppressedCount = 0u;
+            return Decision{ true, suppressed };
+        }
+
+        void ResetKey(std::string const& key)
+        {
+            m_buckets.erase(key);
+        }
+
+        void ResetAll()
+        {
+            m_buckets.clear();
+        }
+
+    private:
+        struct Bucket
+        {
+            std::string statusTag;
+            uint64_t lastEmitMs{ 0 };
+            uint64_t suppressedCount{ 0 };
+        };
+
+        uint64_t m_windowMs{ kDefaultWindowMs };
+        std::map<std::string, Bucket> m_buckets;
+    };
+
+    // 异步路由世代合并 + 硬件音量脏写过滤辅助（线程安全，纯 C++20 可单测）
+    class CoalescedRoutingCoordinator
+    {
+    public:
+        struct HwVolumeRequest
+        {
+            int volume0To100{ 50 };
+            bool muted{ false };
+
+            bool operator==(HwVolumeRequest const&) const = default;
+        };
+
+        uint64_t SubmitRoutingUpdate() noexcept
+        {
+            uint64_t const gen = m_latestGeneration.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+            m_reconcilePending.store(true, std::memory_order_release);
+            return gen;
+        }
+
+        std::optional<uint64_t> ConsumePendingGeneration() noexcept
+        {
+            if (!m_reconcilePending.exchange(false, std::memory_order_acq_rel))
+            {
+                return std::nullopt;
+            }
+            return m_latestGeneration.load(std::memory_order_acquire);
+        }
+
+        bool IsGenerationCurrent(uint64_t generation) const noexcept
+        {
+            return m_latestGeneration.load(std::memory_order_acquire) == generation;
+        }
+
+        uint64_t LatestGeneration() const noexcept
+        {
+            return m_latestGeneration.load(std::memory_order_acquire);
+        }
+
+        void ResetGenerations() noexcept
+        {
+            m_latestGeneration.store(0u, std::memory_order_release);
+            m_reconcilePending.store(false, std::memory_order_release);
+        }
+
+        // 仅当目标 (volume, muted) 相对上次已知硬件状态发生变化时才入队待写；连续更新同端点以最新值覆盖合并
+        bool EnqueueHardwareVolumeIfDirty(
+            std::string const& platformUid,
+            int volume0To100,
+            bool muted)
+        {
+            if (platformUid.empty()) return false;
+            HwVolumeRequest const req{ std::clamp(volume0To100, 0, 100), muted };
+            std::lock_guard<std::mutex> lock(m_mutex);
+            auto it = m_lastHardwareStateByUid.find(platformUid);
+            if (it != m_lastHardwareStateByUid.end() && it->second == req)
+            {
+                return false;
+            }
+            m_lastHardwareStateByUid[platformUid] = req;
+            m_pendingHwWritesByUid[platformUid] = req;
+            return true;
+        }
+
+        // 无条件入队合并（用于直接写入路径，最新值覆盖旧值）
+        void EnqueueHardwareVolume(
+            std::string const& platformUid,
+            int volume0To100,
+            bool muted)
+        {
+            if (platformUid.empty()) return;
+            HwVolumeRequest const req{ std::clamp(volume0To100, 0, 100), muted };
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_lastHardwareStateByUid[platformUid] = req;
+            m_pendingHwWritesByUid[platformUid] = req;
+        }
+
+        void SeedObservedHardwareState(
+            std::string const& platformUid,
+            int volume0To100,
+            bool muted)
+        {
+            if (platformUid.empty()) return;
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_lastHardwareStateByUid[platformUid] = HwVolumeRequest{ std::clamp(volume0To100, 0, 100), muted };
+        }
+
+        void InvalidateEndpoint(std::string const& platformUid)
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_lastHardwareStateByUid.erase(platformUid);
+            m_pendingHwWritesByUid.erase(platformUid);
+        }
+
+        void ClearAllHardwareStates()
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_lastHardwareStateByUid.clear();
+            m_pendingHwWritesByUid.clear();
+        }
+
+        std::map<std::string, HwVolumeRequest> TakePendingHardwareWrites()
+        {
+            std::map<std::string, HwVolumeRequest> out;
+            std::lock_guard<std::mutex> lock(m_mutex);
+            out.swap(m_pendingHwWritesByUid);
+            return out;
+        }
+
+        bool HasPendingHardwareWrites() const
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            return !m_pendingHwWritesByUid.empty();
+        }
+
+    private:
+        std::atomic<uint64_t> m_latestGeneration{ 0u };
+        std::atomic<bool> m_reconcilePending{ false };
+        mutable std::mutex m_mutex;
+        std::map<std::string, HwVolumeRequest> m_lastHardwareStateByUid;
+        std::map<std::string, HwVolumeRequest> m_pendingHwWritesByUid;
+    };
+
+    // =========================================================================
     // 5. AudioMixerEngine 回调契约与对外协调器接口（供 Wave 3 AppState 对接）
     // =========================================================================
 
@@ -665,6 +1007,9 @@ namespace AudioMixer
 
         // 防社死默认扬声器紧急静音保护触发（如 DirectHardwareBypass 下拔掉耳机瞬间系统回退到内置扬声器）
         std::function<void(std::string const& fallbackEndpointGlobalId, bool muted)> onAntiEmbarrassmentMuteGuardTriggered;
+
+        // 渲染端点连续失败 >= 5 次触发持久静音降级回退（通知 AppState 安全回退静音并同步对端，绝不解静音默认扬声器）
+        std::function<void(std::string const& endpointGlobalId)> onOutputEndpointDegradedFallback;
 
         // 周期诊断遥测（活跃流期间每 5000ms 上报一次）
         std::function<void(AudioDiagnosticStatsPacket const&)> onDiagnosticsUpdated;
@@ -700,7 +1045,11 @@ namespace AudioMixer
             std::vector<AudioEndpointDescriptor> const& peerEndpoints,
             std::map<std::string, AudioStreamSubscriptionPacket> const& subscriptions,
             bool autoSpeakerAecEnabled,
-            bool isWiredLink);
+            bool isWiredLink,
+            std::vector<AudioEndpointDescriptor> const& localOutputBindings = {});
+
+        // 系统睡眠唤醒通知：清空指数退避计数并异步触发目录重枚举与重协调
+        void NotifySystemWake();
 
         void ConfigurePeerSession(
             std::string const& peerHostId,
@@ -736,5 +1085,6 @@ namespace AudioMixer
     private:
         struct Impl;
         std::unique_ptr<Impl> m_impl;
+        bool m_leakImplOnShutdownTimeout{ false };
     };
 } // namespace AudioMixer

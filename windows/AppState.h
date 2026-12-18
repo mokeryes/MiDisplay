@@ -582,6 +582,7 @@ private:
     void SendAudioStreamSubscriptionToPeer();
     void HandlePeerAudioControlMessage(PeerProtocol::PeerMessageType msgType, std::string_view json);
     void HandleAudioOutputDisconnected(std::string const& endpointGlobalId, bool isPersonalHeadphone);
+    void HandleAudioOutputDegradedFallback(std::string const& endpointGlobalId);
     void HandleAudioHardwareVolumeChanged(std::string const& endpointGlobalId, int volume0To100, bool muted);
     void PublishAudioMixerVolumeHud(std::wstring const& overrideHeadline = {});
     bool SendDdcRelayToPeer(std::string const& pnpId, uint32_t serialNumber, std::string const& targetDisplayKey, uint8_t targetInputCode);
@@ -766,5 +767,7 @@ private:
     bool m_hasSentAudioSubscription{ false };
     bool m_lastSentWantSystemAudio{ false };
     bool m_lastSentWantActiveMic{ false };
+    std::map<std::string, AudioMixer::CoalescedRoutingCoordinator::HwVolumeRequest> m_lastRequestedHwVolumeByUid;
+    AudioMixer::AudioEventDedupWindow m_audioStepDedupWindow;
     mutable std::unordered_map<std::string, uint64_t> m_audioOutputSortRank;
 };

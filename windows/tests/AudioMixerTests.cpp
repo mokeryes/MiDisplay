@@ -1,4 +1,5 @@
 #include "AudioDspPipeline.h"
+#include "AudioMixerEngine.h"
 #include "AudioMixerProtocol.h"
 #include "PeerProtocol.h"
 #include "TrayProtocol.h"
@@ -8,6 +9,7 @@
 #include <cstring>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -797,6 +799,282 @@ namespace
         EXPECT_EQ(decPayload, payload);
         EXPECT_TRUE(!AudioMixer::DecodeUdpFrame(macWire.data(), macWire.size(), winLocalKey, decHdr, decPayload));
     }
+
+    // 14. 指数退避（2s->4s->8s->16s->32s 上限）、MinRemainingCooldownMs 定时唤醒与热拔插/唤醒重置
+    void TestExponentialBackoffAndWakeReset()
+    {
+        AudioMixer::AudioFailureBackoffTracker tracker;
+        std::string const keyA = "render::hdmi-1";
+        std::string const keyB = "loopback";
+        uint64_t t = 10000u;
+
+        EXPECT_TRUE(tracker.CanAttempt(keyA, t));
+
+        uint64_t const expectedCooldowns[6] = { 2000u, 4000u, 8000u, 16000u, 32000u, 32000u };
+        for (int i = 0; i < 6; ++i)
+        {
+            auto const out = tracker.RecordFailure(keyA, t);
+            EXPECT_EQ(out.failureCount, i + 1);
+            EXPECT_EQ(out.cooldownMs, expectedCooldowns[i]);
+            EXPECT_EQ(out.nextAllowedMs, t + expectedCooldowns[i]);
+            EXPECT_TRUE(!tracker.CanAttempt(keyA, t + expectedCooldowns[i] - 1u));
+            EXPECT_TRUE(tracker.CanAttempt(keyA, t + expectedCooldowns[i]));
+            t += expectedCooldowns[i];
+        }
+
+        // 多键最小剩余冷却时间计算
+        tracker.ResetAll();
+        (void)tracker.RecordFailure(keyA, 1000u); // nextAllowed = 3000 (rem 2000)
+        (void)tracker.RecordFailure(keyB, 1500u); // nextAllowed = 3500 (rem 2500)
+        (void)tracker.RecordFailure(keyA, 1500u); // nextAllowed = 5500 (rem 4000)
+        auto const minRem = tracker.MinRemainingCooldownMs({ keyA, keyB }, 2000u);
+        EXPECT_TRUE(minRem.has_value());
+        EXPECT_EQ(*minRem, 1500u); // keyB 3500 - 2000 = 1500
+
+        // 单键热拔插重置
+        tracker.Reset(keyB);
+        EXPECT_TRUE(tracker.CanAttempt(keyB, 2000u));
+        EXPECT_EQ(tracker.FailureCount(keyB), 0);
+        auto const minRemAfterReset = tracker.MinRemainingCooldownMs({ keyA, keyB }, 2000u);
+        EXPECT_TRUE(minRemAfterReset.has_value());
+        EXPECT_EQ(*minRemAfterReset, 3500u);
+
+        // 系统唤醒全量重置
+        tracker.ResetAll();
+        EXPECT_TRUE(tracker.CanAttempt(keyA, 2000u));
+        EXPECT_EQ(tracker.FailureCount(keyA), 0);
+        EXPECT_TRUE(!tracker.MinRemainingCooldownMs({ keyA, keyB }, 2000u).has_value());
+    }
+
+    // 15. HRESULT 格式化与 15s 日志节流器（首错放行、重复折叠、错误码跳变穿透、恢复重置）
+    void TestAudioHResultFormatterAndLogThrottler()
+    {
+        EXPECT_EQ(AudioMixer::FormatAudioHResult(0x88890004u), "0x88890004 (AUDCLNT_E_DEVICE_INVALIDATED)");
+        EXPECT_EQ(AudioMixer::FormatAudioHResult(0x8889000Fu), "0x8889000F (AUDCLNT_E_ENDPOINT_CREATE_FAILED)");
+        EXPECT_EQ(AudioMixer::FormatAudioHResult(0x88890008u), "0x88890008 (AUDCLNT_E_UNSUPPORTED_FORMAT)");
+        EXPECT_EQ(AudioMixer::FormatAudioHResult(0x8889000Au), "0x8889000A (AUDCLNT_E_DEVICE_IN_USE)");
+        EXPECT_EQ(AudioMixer::FormatAudioHResult(0x80070005u), "0x80070005 (E_ACCESSDENIED)");
+        EXPECT_EQ(AudioMixer::FormatAudioHResult(0x80070490u), "0x80070490 (E_NOTFOUND)");
+        EXPECT_EQ(AudioMixer::FormatAudioHResult(0x00000102u), "0x00000102 (WAIT_TIMEOUT)");
+        EXPECT_EQ(AudioMixer::FormatAudioHResult(0x1234ABCDu), "0x1234ABCD");
+
+        AudioMixer::AudioLogThrottler throttler(15000u);
+        std::string const key = "render::hdmi-1";
+        std::string const errA = AudioMixer::FormatAudioHResult(0x8889000Fu);
+        std::string const errB = AudioMixer::FormatAudioHResult(0x88890004u);
+
+        // 首次放行
+        auto d1 = throttler.ShouldLog(key, errA, 1000u);
+        EXPECT_TRUE(d1.shouldEmit);
+        EXPECT_EQ(d1.suppressedCount, 0u);
+
+        // 15s 窗口内同错误码折叠计数
+        auto d2 = throttler.ShouldLog(key, errA, 5000u);
+        EXPECT_TRUE(!d2.shouldEmit);
+        auto d3 = throttler.ShouldLog(key, errA, 15999u);
+        EXPECT_TRUE(!d3.shouldEmit);
+
+        // 窗口到期放行并附带 suppressed=2
+        auto d4 = throttler.ShouldLog(key, errA, 16000u);
+        EXPECT_TRUE(d4.shouldEmit);
+        EXPECT_EQ(d4.suppressedCount, 2u);
+
+        // 窗口内错误码跳变立即穿透放行
+        auto d5 = throttler.ShouldLog(key, errA, 17000u);
+        EXPECT_TRUE(!d5.shouldEmit);
+        auto d6 = throttler.ShouldLog(key, errB, 17500u);
+        EXPECT_TRUE(d6.shouldEmit);
+        EXPECT_EQ(d6.suppressedCount, 1u);
+
+        // 恢复后 ResetKey，下一次即使在同一秒内发生同错误码也立即放行
+        throttler.ResetKey(key);
+        auto d7 = throttler.ShouldLog(key, errB, 17600u);
+        EXPECT_TRUE(d7.shouldEmit);
+        EXPECT_EQ(d7.suppressedCount, 0u);
+    }
+
+    // 16. 高频并发路由世代合并（最新代胜出、旧代短路）与脏硬件音量过滤零冗余写
+    void TestAsyncGenerationCoalescerAndDirtyHwVolume()
+    {
+        AudioMixer::CoalescedRoutingCoordinator coord;
+
+        // 多线程并发提交 4 x 250 = 1000 次路由更新
+        std::vector<std::thread> producers;
+        for (int t = 0; t < 4; ++t)
+        {
+            producers.emplace_back([&coord]() {
+                for (int i = 0; i < 250; ++i)
+                {
+                    (void)coord.SubmitRoutingUpdate();
+                }
+            });
+        }
+        for (auto& th : producers) th.join();
+
+        EXPECT_EQ(coord.LatestGeneration(), 1000u);
+        auto const consumed = coord.ConsumePendingGeneration();
+        EXPECT_TRUE(consumed.has_value());
+        EXPECT_EQ(*consumed, 1000u);
+        EXPECT_TRUE(coord.IsGenerationCurrent(1000u));
+        EXPECT_TRUE(!coord.IsGenerationCurrent(999u));
+        EXPECT_TRUE(!coord.ConsumePendingGeneration().has_value());
+
+        // 在途处理 gen=1000 时来了新一代 gen=1001 -> 旧代短路
+        uint64_t const nextGen = coord.SubmitRoutingUpdate();
+        EXPECT_EQ(nextGen, 1001u);
+        EXPECT_TRUE(!coord.IsGenerationCurrent(1000u));
+        EXPECT_TRUE(coord.IsGenerationCurrent(1001u));
+
+        // 硬件音量脏检查与合并：同值零冗余写，高频改动仅保留最新值
+        coord.SeedObservedHardwareState("uid-spk", 40, false);
+        EXPECT_TRUE(!coord.EnqueueHardwareVolumeIfDirty("uid-spk", 40, false));
+        EXPECT_TRUE(!coord.HasPendingHardwareWrites());
+
+        EXPECT_TRUE(coord.EnqueueHardwareVolumeIfDirty("uid-spk", 55, false));
+        EXPECT_TRUE(coord.EnqueueHardwareVolumeIfDirty("uid-spk", 62, false));
+        EXPECT_TRUE(!coord.EnqueueHardwareVolumeIfDirty("uid-spk", 62, false));
+        EXPECT_TRUE(coord.EnqueueHardwareVolumeIfDirty("uid-hp", 30, true));
+
+        auto const writes = coord.TakePendingHardwareWrites();
+        EXPECT_EQ(writes.size(), 2u);
+        EXPECT_EQ(writes.at("uid-spk").volume0To100, 62);
+        EXPECT_EQ(writes.at("uid-spk").muted, false);
+        EXPECT_EQ(writes.at("uid-hp").volume0To100, 30);
+        EXPECT_EQ(writes.at("uid-hp").muted, true);
+        EXPECT_TRUE(!coord.HasPendingHardwareWrites());
+
+        // 非 Win32 引擎路径基础生命周期 + NotifySystemWake 冒烟验证
+        AudioMixer::AudioMixerEngine engine;
+        EXPECT_TRUE(engine.Start("win-test", "Windows", {}));
+        engine.NotifySystemWake();
+        EXPECT_TRUE(engine.SetEndpointHardwareVolume("win-test::uid-spk", 65, false));
+        engine.EngageAntiEmbarrassmentMuteGuard();
+        engine.Stop();
+        EXPECT_TRUE(!engine.IsRunning());
+    }
+
+    // 17. 0x42 全量同步实体最大 lamportSeq 时钟推进 + 0x44 本机回环与滑窗去重
+    void TestLamportClockSyncOnFullStatePacketAndStepDedup()
+    {
+        AudioMixer::AudioMixerStateSyncPacket pkt{};
+        pkt.stateEpoch = 2; // stateEpoch 远小于实体 lamportSeq
+        pkt.writerHostId = "mac-host";
+        pkt.activeMicId = "mac-host::mic1";
+        pkt.activeMicSelectionStamp = { 15, "mac-host" };
+        pkt.micStates["mac-host::mic1"] = { 80, 80, false, { 42, "mac-host" } };
+        pkt.micReceiverStamps["win-host"] = { 18, "mac-host" };
+        pkt.hostStates["mac-host"] = { 100, 100, false, { 120, "mac-host" } };
+        pkt.outputStates["mac-host::airpods"] = { 35, 35, false, { 95, "mac-host" } };
+
+        EXPECT_EQ(AudioMixer::MaxEntityLamportSeq(pkt), 120u);
+
+        // 模拟本地接收 0x42 后推进 Lamport 时钟：新产出的 stamp 必须严格 > 120
+        uint64_t localClock = 1u;
+        localClock = std::max({ localClock, pkt.stateEpoch, AudioMixer::MaxEntityLamportSeq(pkt) });
+        EXPECT_EQ(localClock, 120u);
+        AudioMixer::EntityVersionStamp const nextStamp{ ++localClock, "win-host" };
+        EXPECT_EQ(nextStamp.lamportSeq, 121u);
+        EXPECT_TRUE(nextStamp > pkt.hostStates["mac-host"].stamp);
+
+        // 0x44 本机回环拒绝 + eventId 64 滑窗去重
+        AudioMixer::AudioEventDedupWindow dedup;
+        AudioMixer::AudioGlobalVolumeStepPacket selfStep{ "win-host", "up", 4, 1001u };
+        EXPECT_TRUE(!AudioMixer::ShouldAcceptGlobalVolumeStep(selfStep, "win-host", dedup));
+
+        AudioMixer::AudioGlobalVolumeStepPacket peerStep{ "mac-host", "up", 4, 1001u };
+        EXPECT_TRUE(AudioMixer::ShouldAcceptGlobalVolumeStep(peerStep, "win-host", dedup));
+        // 同 eventId 重复报文必须丢弃
+        EXPECT_TRUE(!AudioMixer::ShouldAcceptGlobalVolumeStep(peerStep, "win-host", dedup));
+
+        // 推进 64 个新 eventId 后，旧 eventId 滑出窗口可再次接收；窗口内最新仍去重
+        for (uint64_t eid = 2000u; eid < 2064u; ++eid)
+        {
+            AudioMixer::AudioGlobalVolumeStepPacket s{ "mac-host", "down", 4, eid };
+            EXPECT_TRUE(AudioMixer::ShouldAcceptGlobalVolumeStep(s, "win-host", dedup));
+        }
+        AudioMixer::AudioGlobalVolumeStepPacket recentDup{ "mac-host", "down", 4, 2063u };
+        EXPECT_TRUE(!AudioMixer::ShouldAcceptGlobalVolumeStep(recentDup, "win-host", dedup));
+        EXPECT_TRUE(AudioMixer::ShouldAcceptGlobalVolumeStep(peerStep, "win-host", dedup));
+    }
+
+    // 18. 外接屏原地匹配（消除 "display:<id>" 幽灵双卡片，保留真实 WASAPI platformUid 与 linkedDisplayKey）
+    void TestInPlaceDisplaySpeakerCatalogBinding()
+    {
+        AudioMixer::AudioEndpointDescriptor builtIn{};
+        builtIn.globalId = "win::wasapi-realtek-01";
+        builtIn.hostId = "win";
+        builtIn.platformUid = "wasapi-realtek-01";
+        builtIn.displayName = "Speakers (Realtek Audio)";
+        builtIn.kind = AudioMixer::AudioEndpointKind::BuiltInSpeaker;
+        builtIn.gainMode = AudioMixer::OutputGainControlMode::OsEndpointHardware;
+
+        AudioMixer::AudioEndpointDescriptor hdmiDisp{};
+        hdmiDisp.globalId = "win::wasapi-hdmi-27u";
+        hdmiDisp.hostId = "win";
+        hdmiDisp.platformUid = "wasapi-hdmi-27u";
+        hdmiDisp.displayName = "Redmi 27U (NVIDIA High Definition Audio)";
+        hdmiDisp.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+        hdmiDisp.gainMode = AudioMixer::OutputGainControlMode::OsEndpointHardware;
+
+        AudioMixer::AudioEndpointDescriptor ddcDisp{};
+        ddcDisp.globalId = "win::wasapi-dp-dell";
+        ddcDisp.hostId = "win";
+        ddcDisp.platformUid = "wasapi-dp-dell";
+        ddcDisp.displayName = "DELL U2723QE (AMD High Definition Audio)";
+        ddcDisp.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+        ddcDisp.gainMode = AudioMixer::OutputGainControlMode::OsEndpointHardware;
+
+        std::vector<AudioMixer::AudioEndpointDescriptor> outputs = { builtIn, hdmiDisp, ddcDisp };
+        std::vector<AudioMixer::OnlineDisplaySpeakerTarget> displays = {
+            { "XMI27B3-1234", "Redmi G Pro 27U", true, false },
+            { "DELA1B2-5678", "DELL U2723QE", false, true }
+        };
+
+        size_t const bound = AudioMixer::BindDisplaySpeakersInPlace(outputs, displays);
+        EXPECT_EQ(bound, 2u);
+        // 绝不增加任何 "display:<id>" 幽灵卡片
+        EXPECT_EQ(outputs.size(), 3u);
+
+        // 内置扬声器保持不变
+        EXPECT_EQ(outputs[0].platformUid, "wasapi-realtek-01");
+        EXPECT_TRUE(!outputs[0].linkedDisplayKey.has_value());
+        EXPECT_EQ(outputs[0].gainMode, AudioMixer::OutputGainControlMode::OsEndpointHardware);
+
+        // Redmi 智能屏原地配对：保留真实 WASAPI platformUid 与 globalId，升级为 BLE/ADB + 非空 linkedDisplayKey
+        EXPECT_EQ(outputs[1].platformUid, "wasapi-hdmi-27u");
+        EXPECT_EQ(outputs[1].globalId, "win::wasapi-hdmi-27u");
+        EXPECT_TRUE(outputs[1].linkedDisplayKey.has_value());
+        EXPECT_EQ(*outputs[1].linkedDisplayKey, "XMI27B3-1234");
+        EXPECT_EQ(outputs[1].gainMode, AudioMixer::OutputGainControlMode::SmartMonitorBleAdb);
+        EXPECT_EQ(outputs[1].displayName, "Redmi G Pro 27U");
+
+        // DDC 显示器原地配对：升级为 DDC VCP 0x62 + 非空 linkedDisplayKey
+        EXPECT_EQ(outputs[2].platformUid, "wasapi-dp-dell");
+        EXPECT_EQ(outputs[2].globalId, "win::wasapi-dp-dell");
+        EXPECT_TRUE(outputs[2].linkedDisplayKey.has_value());
+        EXPECT_EQ(*outputs[2].linkedDisplayKey, "DELA1B2-5678");
+        EXPECT_EQ(outputs[2].gainMode, AudioMixer::OutputGainControlMode::DdcHardwareVcp62);
+
+        // 唯一在线外接屏兜底规则：即使 WASAPI 名称只显示通用驱动名也能原地绑定
+        AudioMixer::AudioEndpointDescriptor genericDp{};
+        genericDp.globalId = "win::wasapi-generic-dp";
+        genericDp.hostId = "win";
+        genericDp.platformUid = "wasapi-generic-dp";
+        genericDp.displayName = "NVIDIA High Definition Audio";
+        genericDp.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+        genericDp.gainMode = AudioMixer::OutputGainControlMode::OsEndpointHardware;
+
+        std::vector<AudioMixer::AudioEndpointDescriptor> singleOut = { genericDp };
+        std::vector<AudioMixer::OnlineDisplaySpeakerTarget> singleDisp = {
+            { "MON-ONLY-1", "Studio Monitor", false, false }
+        };
+        EXPECT_EQ(AudioMixer::BindDisplaySpeakersInPlace(singleOut, singleDisp), 1u);
+        EXPECT_EQ(singleOut.size(), 1u);
+        EXPECT_EQ(singleOut[0].platformUid, "wasapi-generic-dp");
+        EXPECT_TRUE(singleOut[0].linkedDisplayKey.has_value());
+        EXPECT_EQ(*singleOut[0].linkedDisplayKey, "MON-ONLY-1");
+        EXPECT_EQ(singleOut[0].gainMode, AudioMixer::OutputGainControlMode::PureSoftwareDigital);
+    }
 } // namespace
 
 int main()
@@ -815,6 +1093,11 @@ int main()
     RunTest("GainRampAndSoftLimiter", TestGainRampAndSoftLimiter);
     RunTest("PreMuteVolumeZeroRoundTripAndSafeRestore", TestPreMuteVolumeZeroRoundTripAndSafeRestore);
     RunTest("AsymmetricSessionKeyUdpFraming", TestAsymmetricSessionKeyUdpFraming);
+    RunTest("ExponentialBackoffAndWakeReset", TestExponentialBackoffAndWakeReset);
+    RunTest("AudioHResultFormatterAndLogThrottler", TestAudioHResultFormatterAndLogThrottler);
+    RunTest("AsyncGenerationCoalescerAndDirtyHwVolume", TestAsyncGenerationCoalescerAndDirtyHwVolume);
+    RunTest("LamportClockSyncOnFullStatePacketAndStepDedup", TestLamportClockSyncOnFullStatePacketAndStepDedup);
+    RunTest("InPlaceDisplaySpeakerCatalogBinding", TestInPlaceDisplaySpeakerCatalogBinding);
 
     std::cout << "Summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;
