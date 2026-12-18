@@ -5460,6 +5460,816 @@ namespace
         EXPECT_TRUE(SoftKvm::ShouldRouteIncomingDragToReverseInbound(SoftKvm::KvmState::PooledLocalFocus, true, 1500, 1000));
         EXPECT_TRUE(!SoftKvm::ShouldRouteIncomingDragToReverseInbound(SoftKvm::KvmState::PooledLocalFocus, true, 1501, 1000));
     }
+
+    // 65. P0 回归：Win 跨出至 Mac 后顺序返程（+460ms/+920ms/+104,000ms 及 Mac/Win 双鼠路径）绝不被 Glare 误丢
+    void TestP0SequentialReturnAfterWinOutboundCrossNeverGlareDropped()
+    {
+        PeerProtocol::PeerDisplayDescriptor macDisp{};
+        macDisp.displayKey = "mac-1"; macDisp.isActive = true;
+        macDisp.boundsX = 0; macDisp.boundsY = 0; macDisp.boundsW = 2560; macDisp.boundsH = 1440;
+        macDisp.orientedWidthMm = 597.0; macDisp.orientedHeightMm = 336.0;
+
+        PeerProtocol::PeerDisplayDescriptor winDisp{};
+        winDisp.displayKey = "win-1"; winDisp.isActive = true;
+        winDisp.boundsX = 0; winDisp.boundsY = 0; winDisp.boundsW = 1920; winDisp.boundsH = 1080;
+        winDisp.orientedWidthMm = 597.0; winDisp.orientedHeightMm = 336.0;
+
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-uuid"; macTopo.os = "macos"; macTopo.activeDisplayCount = 1; macTopo.displays = { macDisp };
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-uuid"; winTopo.os = "windows"; winTopo.activeDisplayCount = 1; winTopo.displays = { winDisp };
+
+        auto layout = PeerLayout::MakeDefaultLayout("mac-uuid", macDisp, "win-uuid", winDisp, 1000);
+
+        SoftKvm::SoftKvmStateMachine winSm;
+        SoftKvm::SoftKvmConfig cfg{};
+        cfg.enabled = true;
+        winSm.Configure(cfg, "win-uuid", "windows");
+        winSm.UpdateContext(true, winTopo, macTopo, layout);
+
+        // 路径 A：Mac 鼠路径（0x34(#2) -> 0x30(#3) -> Win->Mac 0x30(#4) -> +460ms/+920ms/+104,000ms Mac->Win 0x30(#4/#5)）
+        auto sync2 = SoftKvm::MakeCrossingModeSyncMessage(
+            2u, true, false, 10'000, "toggle_on",
+            PeerProtocol::kKvmSymmetricProtocolVersion,
+            "mac-uuid", "mac-uuid", "mac-uuid");
+        (void)winSm.OnRemoteControlSync(sync2, 10'000);
+        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::PooledRemoteFocus);
+        EXPECT_EQ(winSm.ActiveSessionId(), 2u);
+
+        SoftKvm::KvmCrossEnterMessage macEnter3{};
+        macEnter3.sessionId = 3u;
+        macEnter3.fromHostId = "mac-uuid";
+        macEnter3.targetDisplayKey = "win-1";
+        macEnter3.entryX = 6.0;
+        macEnter3.entryY = 540.0;
+        macEnter3.tsMs = 10'100;
+        macEnter3.unifiedTsUs = 10'100'000LL;
+        auto fx3 = winSm.OnRemoteCrossEnter(macEnter3, 10'100, 300LL);
+        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::PooledLocalFocus);
+        EXPECT_EQ(winSm.ActiveSessionId(), 3u);
+        EXPECT_TRUE(!fx3.glareRejectedRemoteEnter);
+
+        // 依次模拟 3 轮：+460ms 收到同号 #4、+920ms 收到 #5、+104,000ms 收到较低历史号 #5
+        uint64_t const delaysMs[3] = { 460ULL, 920ULL, 104'000ULL };
+        uint32_t const peerReturnSids[3] = { 4u, 5u, 5u };
+        uint64_t nowMs = 10'500ULL;
+        for (int round = 0; round < 3; ++round)
+        {
+            // 先内移解除防反弹，再推左缝跨回 Mac
+            (void)winSm.OnLocalCursorAt(40.0, 540.0, 20, 0, static_cast<int64_t>(nowMs), nowMs);
+            nowMs += 50ULL;
+            int64_t const outUnifiedUs = static_cast<int64_t>(nowMs) * 1000LL;
+            uint32_t const sidBeforeCross = winSm.ActiveSessionId();
+            auto winOut = winSm.OnLocalCursorAt(0.0, 540.0, -10, 0, static_cast<int64_t>(nowMs), nowMs, false, outUnifiedUs, "mac-uuid", 0u);
+            EXPECT_EQ(winSm.State(), SoftKvm::KvmState::PooledRemoteFocus);
+            EXPECT_TRUE(winOut.sendCrossEnter.has_value());
+            EXPECT_TRUE(winOut.sendCrossEnter->prevSessionId.has_value());
+            EXPECT_EQ(*winOut.sendCrossEnter->prevSessionId, sidBeforeCross);
+
+            nowMs += delaysMs[round];
+            SoftKvm::KvmCrossEnterMessage macBack{};
+            macBack.sessionId = peerReturnSids[round];
+            macBack.fromHostId = "mac-uuid";
+            macBack.targetDisplayKey = "win-1";
+            macBack.entryX = 6.0;
+            macBack.entryY = 540.0;
+            macBack.tsMs = static_cast<int64_t>(nowMs);
+            macBack.unifiedTsUs = static_cast<int64_t>(nowMs) * 1000LL;
+
+            auto retFx = winSm.OnRemoteCrossEnter(macBack, nowMs, 300LL);
+            EXPECT_TRUE(!retFx.glareRejectedRemoteEnter);
+            EXPECT_EQ(winSm.State(), SoftKvm::KvmState::PooledLocalFocus);
+            EXPECT_TRUE(retFx.hideAndParkLocalCursor.has_value() && !(*retFx.hideAndParkLocalCursor));
+            EXPECT_TRUE(retFx.setLocalCursorLocked.has_value() && !(*retFx.setLocalCursorLocked));
+            EXPECT_TRUE(retFx.warpLocalCursor.has_value());
+        }
+
+        // 路径 B：Win 鼠路径（0x34(#8) -> Win->Mac 0x30(#9) -> >25ms 后 Mac->Win 0x30(#8/#10)）
+        winSm.Reset();
+        auto sync8 = SoftKvm::MakeCrossingModeSyncMessage(
+            8u, true, false, 200'000, "toggle_on",
+            PeerProtocol::kKvmSymmetricProtocolVersion,
+            "win-uuid", "win-uuid", "win-uuid");
+        (void)winSm.OnRemoteControlSync(sync8, 200'000);
+        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::PooledLocalFocus);
+        EXPECT_EQ(winSm.ActiveSessionId(), 8u);
+
+        uint32_t const winPathReturnSids[2] = { 8u, 10u };
+        uint64_t const winPathDelaysMs[2] = { 30ULL, 500ULL };
+        uint64_t tWin = 200'200ULL;
+        for (int i = 0; i < 2; ++i)
+        {
+            (void)winSm.OnLocalCursorAt(40.0, 540.0, 20, 0, static_cast<int64_t>(tWin), tWin);
+            tWin += 40ULL;
+            auto winOut = winSm.OnLocalCursorAt(0.0, 540.0, -10, 0, static_cast<int64_t>(tWin), tWin, false, static_cast<int64_t>(tWin) * 1000LL, "win-uuid", 0u);
+            EXPECT_EQ(winSm.State(), SoftKvm::KvmState::PooledRemoteFocus);
+            EXPECT_TRUE(winOut.sendCrossEnter.has_value());
+            if (i == 0)
+            {
+                EXPECT_EQ(winOut.sendCrossEnter->sessionId, 9u);
+            }
+
+            tWin += winPathDelaysMs[i]; // 均 > 25ms
+            SoftKvm::KvmCrossEnterMessage macBack{};
+            macBack.sessionId = winPathReturnSids[i];
+            macBack.fromHostId = "mac-uuid";
+            macBack.targetDisplayKey = "win-1";
+            macBack.entryX = 6.0;
+            macBack.entryY = 540.0;
+            macBack.tsMs = static_cast<int64_t>(tWin);
+            macBack.unifiedTsUs = static_cast<int64_t>(tWin) * 1000LL;
+
+            auto retFx = winSm.OnRemoteCrossEnter(macBack, tWin, 300LL);
+            EXPECT_TRUE(!retFx.glareRejectedRemoteEnter);
+            EXPECT_EQ(winSm.State(), SoftKvm::KvmState::PooledLocalFocus);
+            EXPECT_TRUE(retFx.hideAndParkLocalCursor.has_value() && !(*retFx.hideAndParkLocalCursor));
+            EXPECT_TRUE(retFx.warpLocalCursor.has_value());
+        }
+    }
+
+    // 66. P0 回归：Glare 异时钟域安全（缺 unifiedTsUs + 快墙钟不误丢）、S_Mac<S_Win 真碰撞对称收敛、双缝<25ms 因果返程豁免及 prevSessionId JSON 编解码
+    void TestP0GlareClockDomainSafetyAndAsymmetricSidConvergence()
+    {
+        PeerProtocol::PeerDisplayDescriptor macDisp{};
+        macDisp.displayKey = "mac-1"; macDisp.isActive = true;
+        macDisp.boundsX = 0; macDisp.boundsY = 0; macDisp.boundsW = 2560; macDisp.boundsH = 1440;
+        macDisp.orientedWidthMm = 597.0; macDisp.orientedHeightMm = 336.0;
+
+        PeerProtocol::PeerDisplayDescriptor winDisp{};
+        winDisp.displayKey = "win-1"; winDisp.isActive = true;
+        winDisp.boundsX = 0; winDisp.boundsY = 0; winDisp.boundsW = 1920; winDisp.boundsH = 1080;
+        winDisp.orientedWidthMm = 597.0; winDisp.orientedHeightMm = 336.0;
+
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-uuid"; macTopo.os = "macos"; macTopo.activeDisplayCount = 1; macTopo.displays = { macDisp };
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-uuid"; winTopo.os = "windows"; winTopo.activeDisplayCount = 1; winTopo.displays = { winDisp };
+
+        auto layout = PeerLayout::MakeDefaultLayout("mac-uuid", macDisp, "win-uuid", winDisp, 1000);
+
+        SoftKvm::SoftKvmStateMachine macSm;
+        SoftKvm::SoftKvmStateMachine winSm;
+        SoftKvm::SoftKvmConfig cfg{};
+        cfg.enabled = true;
+        macSm.Configure(cfg, "mac-uuid", "macos");
+        winSm.Configure(cfg, "win-uuid", "windows");
+        macSm.UpdateContext(true, macTopo, winTopo, layout);
+        winSm.UpdateContext(true, winTopo, macTopo, layout);
+
+        // 1) 缺 unifiedTsUs 且对端墙钟快 +2000ms：严禁回退 wallClockMs * 1000 导致误丢包！
+        (void)winSm.ToggleCrossingMode(10'000);
+        auto winOutNoUnified = winSm.OnLocalCursorAt(0.0, 540.0, -10, 0, 10'050, 10'050, false, std::nullopt, "win-uuid", 0u);
+        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::PooledRemoteFocus);
+        EXPECT_TRUE(winOutNoUnified.sendCrossEnter.has_value());
+        EXPECT_TRUE(!winOutNoUnified.sendCrossEnter->unifiedTsUs.has_value());
+
+        SoftKvm::KvmCrossEnterMessage fastWallPeer{};
+        fastWallPeer.sessionId = 1u;
+        fastWallPeer.fromHostId = "mac-uuid";
+        fastWallPeer.targetDisplayKey = "win-1";
+        fastWallPeer.entryX = 6.0;
+        fastWallPeer.entryY = 540.0;
+        fastWallPeer.tsMs = 12'050; // 对端墙钟快 +2000ms
+        fastWallPeer.unifiedTsUs = std::nullopt;
+        auto fxNoUnified = winSm.OnRemoteCrossEnter(fastWallPeer, 10'055, 300LL);
+        EXPECT_TRUE(!fxNoUnified.glareRejectedRemoteEnter);
+        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::PooledLocalFocus);
+        EXPECT_TRUE(fxNoUnified.hideAndParkLocalCursor.has_value() && !(*fxNoUnified.hideAndParkLocalCursor));
+        EXPECT_TRUE(fxNoUnified.warpLocalCursor.has_value());
+
+        // 单侧缺失 unifiedTsUs（本机有 unifiedTsUs、旧端缺失）同样绝不误杀
+        (void)winSm.OnLocalCursorAt(40.0, 540.0, 20, 0, 10'100, 10'100);
+        auto winOutWithUnified = winSm.OnLocalCursorAt(0.0, 540.0, -10, 0, 10'120, 10'120, false, 10'120'000LL, "win-uuid", 0u);
+        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::PooledRemoteFocus);
+        EXPECT_TRUE(winOutWithUnified.sendCrossEnter.has_value() && winOutWithUnified.sendCrossEnter->unifiedTsUs.has_value());
+        auto fxOneSideMissing = winSm.OnRemoteCrossEnter(fastWallPeer, 10'125, 300LL);
+        EXPECT_TRUE(!fxOneSideMissing.glareRejectedRemoteEnter);
+        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::PooledLocalFocus);
+
+        // 2) 历史偏移 S_Mac = 5 < S_Win = 6 真同毫秒 Glare（Δt = 100us <= ε = 300us）双端 100% 对称收敛！
+        macSm.Reset();
+        winSm.Reset();
+        // 同步基线至 sid=4，且 Win 经 LWW 淘汰的旧 epoch 0x34(sid=5) 推进高水位至 5（验证 AdvanceSessionWatermark 在早退前生效）
+        auto baseMacSync = SoftKvm::MakeCrossingModeSyncMessage(
+            4u, true, false, 20'000, "toggle_on",
+            PeerProtocol::kKvmSymmetricProtocolVersion,
+            "mac-uuid", "mac-uuid", "mac-uuid");
+        auto baseWinSync = SoftKvm::MakeCrossingModeSyncMessage(
+            4u, true, false, 20'000, "toggle_on",
+            PeerProtocol::kKvmSymmetricProtocolVersion,
+            "win-uuid", "win-uuid", "win-uuid");
+        (void)macSm.OnRemoteControlSync(baseMacSync, 20'000);
+        (void)winSm.OnRemoteControlSync(baseWinSync, 20'000);
+        EXPECT_EQ(macSm.State(), SoftKvm::KvmState::PooledLocalFocus);
+        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::PooledLocalFocus);
+        // 用更旧 epochMs=19'000 但更高 sessionId=5 触发 Win 的 LWW 早退，验证高水位仍推进至 5
+        auto staleLwwWatermark = SoftKvm::MakeCrossingModeSyncMessage(
+            5u, true, false, 19'000, "stale_lww",
+            PeerProtocol::kKvmSymmetricProtocolVersion,
+            "mac-uuid", "mac-uuid", "mac-uuid");
+        (void)winSm.OnRemoteControlSync(staleLwwWatermark, 20'001);
+        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::PooledLocalFocus);
+        EXPECT_EQ(winSm.ActiveSessionId(), 4u);
+
+        // 双端同时推缝：Mac 产出 S_Mac = 5 (t = 20'100'100us)，Win 产出 S_Win = 6 (t = 20'100'000us)
+        auto macCross5 = macSm.OnLocalCursorAt(2559.0, 720.0, 10, 0, 20'100, 20'100, false, 20'100'100LL, "mac-uuid", 0u);
+        auto winCross6 = winSm.OnLocalCursorAt(0.0, 540.0, -10, 0, 20'100, 20'100, false, 20'100'000LL, "win-uuid", 0u);
+        EXPECT_TRUE(macCross5.sendCrossEnter.has_value() && winCross6.sendCrossEnter.has_value());
+        EXPECT_EQ(macCross5.sendCrossEnter->sessionId, 5u);
+        EXPECT_EQ(winCross6.sendCrossEnter->sessionId, 6u);
+        EXPECT_EQ(macCross5.sendCrossEnter->prevSessionId.value_or(0u), 4u);
+        EXPECT_EQ(winCross6.sendCrossEnter->prevSessionId.value_or(0u), 4u);
+
+        // 互收对方 0x30（Δt = 100us <= ε = 300us -> Mac 优先：Mac 保持 PooledRemoteFocus 且标记 glareRejectedRemoteEnter，Win 撤回进 PooledLocalFocus！）
+        auto macGlareFx = macSm.OnRemoteCrossEnter(*winCross6.sendCrossEnter, 20'105, 300LL);
+        auto winGlareFx = winSm.OnRemoteCrossEnter(*macCross5.sendCrossEnter, 20'105, 300LL);
+        EXPECT_EQ(macSm.State(), SoftKvm::KvmState::PooledRemoteFocus);
+        EXPECT_TRUE(macGlareFx.glareRejectedRemoteEnter);
+        EXPECT_TRUE(!macGlareFx.warpLocalCursor.has_value());
+        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::PooledLocalFocus);
+        EXPECT_TRUE(!winGlareFx.glareRejectedRemoteEnter);
+        EXPECT_TRUE(winGlareFx.warpLocalCursor.has_value());
+        EXPECT_TRUE(winGlareFx.hideAndParkLocalCursor.has_value() && !(*winGlareFx.hideAndParkLocalCursor));
+
+        // 3) 双缝 < 25ms 因果快返（prevSessionId == activeSessionId）：即使时间差 <= 25ms 且本机时标更早也绝不被 Glare 误杀
+        (void)winSm.OnLocalCursorAt(40.0, 540.0, 20, 0, 30'000, 30'000);
+        auto winFastOut = winSm.OnLocalCursorAt(0.0, 540.0, -10, 0, 30'050, 30'050, false, 30'050'000LL, "win-uuid", 0u);
+        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::PooledRemoteFocus);
+        EXPECT_TRUE(winFastOut.sendCrossEnter.has_value());
+        uint32_t const outSid = winFastOut.sendCrossEnter->sessionId;
+
+        SoftKvm::KvmCrossEnterMessage macCausalReturn{};
+        macCausalReturn.sessionId = outSid + 1u;
+        macCausalReturn.prevSessionId = outSid; // 因果链明确指向刚跨出的会话
+        macCausalReturn.fromHostId = "mac-uuid";
+        macCausalReturn.targetDisplayKey = "win-1";
+        macCausalReturn.entryX = 6.0;
+        macCausalReturn.entryY = 540.0;
+        macCausalReturn.tsMs = 30'058;
+        macCausalReturn.unifiedTsUs = 30'058'000LL; // 晚于 Win 8ms（<= 25ms，若无因果豁免会被 Win 胜出误杀）
+
+        auto causalFx = winSm.OnRemoteCrossEnter(macCausalReturn, 30'060, 300LL);
+        EXPECT_TRUE(!causalFx.glareRejectedRemoteEnter);
+        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::PooledLocalFocus);
+        EXPECT_EQ(winSm.ActiveSessionId(), outSid + 1u);
+        EXPECT_TRUE(causalFx.hideAndParkLocalCursor.has_value() && !(*causalFx.hideAndParkLocalCursor));
+        EXPECT_TRUE(causalFx.warpLocalCursor.has_value());
+
+        // 4) KvmCrossEnterMessage JSON 编解码兼容（带 prevSessionId 往返一致，缺省或 0 不写入键）
+        SoftKvm::KvmCrossEnterMessage withPrev{};
+        withPrev.sessionId = 15u;
+        withPrev.fromHostId = "win-uuid";
+        withPrev.targetDisplayKey = "mac-1";
+        withPrev.entryX = 2554.0;
+        withPrev.entryY = 720.0;
+        withPrev.tsMs = 40'000;
+        withPrev.unifiedTsUs = 40'000'123LL;
+        withPrev.prevSessionId = 14u;
+        std::string const jsonWithPrev = SoftKvm::SerializeKvmCrossEnter(withPrev);
+        EXPECT_TRUE(jsonWithPrev.find("\"prevSessionId\"") != std::string::npos);
+        auto parsedWithPrev = SoftKvm::ParseKvmCrossEnter(jsonWithPrev);
+        EXPECT_TRUE(parsedWithPrev.has_value());
+        EXPECT_EQ(*parsedWithPrev, withPrev);
+        EXPECT_EQ(parsedWithPrev->prevSessionId.value_or(0u), 14u);
+
+        SoftKvm::KvmCrossEnterMessage withoutPrev = withPrev;
+        withoutPrev.prevSessionId.reset();
+        std::string const jsonWithoutPrev = SoftKvm::SerializeKvmCrossEnter(withoutPrev);
+        EXPECT_TRUE(jsonWithoutPrev.find("prevSessionId") == std::string::npos);
+        auto parsedWithoutPrev = SoftKvm::ParseKvmCrossEnter(jsonWithoutPrev);
+        EXPECT_TRUE(parsedWithoutPrev.has_value());
+        EXPECT_TRUE(!parsedWithoutPrev->prevSessionId.has_value());
+
+        SoftKvm::KvmCrossEnterMessage zeroPrev = withPrev;
+        zeroPrev.prevSessionId = 0u;
+        std::string const jsonZeroPrev = SoftKvm::SerializeKvmCrossEnter(zeroPrev);
+        EXPECT_TRUE(jsonZeroPrev.find("prevSessionId") == std::string::npos);
+    }
+
+    // 67. P0 回归（用户决策 #2 反例断言）：PooledRemoteFocus 超过 500ms 收到非空物理 0x32 绝不自动 emergency_reclaim 或静默切态
+    void TestP0PooledRemoteFocusDoesNotAutoReclaimOnOrphanInput()
+    {
+        PeerProtocol::PeerDisplayDescriptor macDisp{};
+        macDisp.displayKey = "mac-1"; macDisp.isActive = true;
+        macDisp.boundsX = 0; macDisp.boundsY = 0; macDisp.boundsW = 2560; macDisp.boundsH = 1440;
+        macDisp.orientedWidthMm = 597.0; macDisp.orientedHeightMm = 336.0;
+
+        PeerProtocol::PeerDisplayDescriptor winDisp{};
+        winDisp.displayKey = "win-1"; winDisp.isActive = true;
+        winDisp.boundsX = 0; winDisp.boundsY = 0; winDisp.boundsW = 1920; winDisp.boundsH = 1080;
+        winDisp.orientedWidthMm = 597.0; winDisp.orientedHeightMm = 336.0;
+
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-uuid"; macTopo.os = "macos"; macTopo.activeDisplayCount = 1; macTopo.displays = { macDisp };
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-uuid"; winTopo.os = "windows"; winTopo.activeDisplayCount = 1; winTopo.displays = { winDisp };
+
+        auto layout = PeerLayout::MakeDefaultLayout("mac-uuid", macDisp, "win-uuid", winDisp, 1000);
+
+        SoftKvm::SoftKvmStateMachine winSm;
+        SoftKvm::SoftKvmConfig cfg{};
+        cfg.enabled = true;
+        winSm.Configure(cfg, "win-uuid", "windows");
+        winSm.UpdateContext(true, winTopo, macTopo, layout);
+
+        (void)winSm.ToggleCrossingMode(1000);
+        auto outFx = winSm.OnLocalCursorAt(0.0, 540.0, -10, 0, 1100, 1100, false, 1'100'000LL, "win-uuid", 0u);
+        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::PooledRemoteFocus);
+        EXPECT_TRUE(outFx.sendCrossEnter.has_value());
+        uint32_t const activeSid = winSm.ActiveSessionId();
+
+        // 超过 500ms 后收到非空物理 0x32 移动帧（模拟真实协议失步现场）
+        SoftKvm::KvmInputBatch orphanBatch{};
+        orphanBatch.sessionId = 99u;
+        orphanBatch.events.push_back(SoftKvm::KvmInputRecord::MakeMouseMove(18, -9));
+
+        auto fx = winSm.OnRemoteInputBatch(orphanBatch, 1800ULL);
+        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::PooledRemoteFocus);
+        EXPECT_EQ(winSm.ActiveSessionId(), activeSid);
+        EXPECT_TRUE(!fx.sendControlSync.has_value());
+        EXPECT_TRUE(!fx.setLocalCursorLocked.has_value());
+        EXPECT_TRUE(!fx.hideAndParkLocalCursor.has_value());
+        EXPECT_TRUE(!fx.warpLocalCursor.has_value());
+    }
+
+    // 68. P1 回归：RemoteInjectQueue 入队新 WarpAbsolute / PurgeStaleSessionOps 清理旧停泊 sid==0 WarpAbsolute，严格保留安全释放操作
+    void TestP1PurgeZeroSidWarpPreservesSafeReleaseOps()
+    {
+        // 场景 A：Enqueue 新会话 WarpAbsolute 时清掉未消费的 sid==0 停泊 Warp，保留 sid==0 的 LeftUp / KeyUp
+        SoftKvm::RemoteInjectQueue q;
+        q.Enqueue({ SoftKvm::PendingInjectKind::WarpAbsolute, false, false, 0, 0, 2158, 1 });
+        q.Enqueue({ SoftKvm::PendingInjectKind::MouseButton, false, false, static_cast<uint16_t>(SoftKvm::MouseButtonCode::Left), 0, 0, 0 });
+        q.Enqueue({ SoftKvm::PendingInjectKind::KeyHid, false, false, 0x00E3u, 0, 0, 0 });
+        q.Enqueue({ SoftKvm::PendingInjectKind::WarpAbsolute, false, false, 0, 12, 6, 540 });
+
+        auto opsA = q.DrainAll();
+        EXPECT_EQ(opsA.size(), 3u);
+        EXPECT_EQ(opsA[0].kind, SoftKvm::PendingInjectKind::MouseButton);
+        EXPECT_EQ(opsA[0].sessionId, 0u);
+        EXPECT_TRUE(!opsA[0].down);
+        EXPECT_EQ(opsA[1].kind, SoftKvm::PendingInjectKind::KeyHid);
+        EXPECT_EQ(opsA[1].sessionId, 0u);
+        EXPECT_EQ(opsA[2].kind, SoftKvm::PendingInjectKind::WarpAbsolute);
+        EXPECT_EQ(opsA[2].sessionId, 12u);
+        EXPECT_EQ(opsA[2].x, 6);
+        EXPECT_EQ(opsA[2].y, 540);
+
+        // 场景 B：切入新受控会话（activeControlledSessionId != 0）调用 PurgeStaleSessionOps，清理旧会话包与残留 sid==0 停泊 Warp，保留 LeftUp / KeyUp
+        q.Enqueue({ SoftKvm::PendingInjectKind::MouseMoveRelative, false, false, 0, 11, 15, -5 });
+        q.Enqueue({ SoftKvm::PendingInjectKind::WarpAbsolute, false, false, 0, 0, 2158, 1 });
+        q.Enqueue({ SoftKvm::PendingInjectKind::MouseButton, false, false, static_cast<uint16_t>(SoftKvm::MouseButtonCode::Left), 0, 0, 0 });
+        q.Enqueue({ SoftKvm::PendingInjectKind::KeyHid, false, false, 0x0004u, 0, 0, 0 });
+        q.PurgeStaleSessionOps(12u);
+
+        auto opsB = q.DrainAll();
+        EXPECT_EQ(opsB.size(), 2u);
+        EXPECT_EQ(opsB[0].kind, SoftKvm::PendingInjectKind::MouseButton);
+        EXPECT_EQ(opsB[0].sessionId, 0u);
+        EXPECT_EQ(opsB[1].kind, SoftKvm::PendingInjectKind::KeyHid);
+        EXPECT_EQ(opsB[1].sessionId, 0u);
+
+        // 场景 C：退出受控态调用 PurgeStaleSessionOps(0) 时不误删刚入队的反向源端拖拽停泊 Warp (sid==0) 与安全释放操作
+        q.Enqueue({ SoftKvm::PendingInjectKind::MouseMoveRelative, false, false, 0, 12, 20, 0 });
+        q.Enqueue({ SoftKvm::PendingInjectKind::WarpAbsolute, false, false, 0, 0, 2158, 1 });
+        q.Enqueue({ SoftKvm::PendingInjectKind::MouseButton, false, false, static_cast<uint16_t>(SoftKvm::MouseButtonCode::Left), 0, 0, 0 });
+        q.PurgeStaleSessionOps(0u);
+
+        auto opsC = q.DrainAll();
+        EXPECT_EQ(opsC.size(), 2u);
+        EXPECT_EQ(opsC[0].kind, SoftKvm::PendingInjectKind::WarpAbsolute);
+        EXPECT_EQ(opsC[0].sessionId, 0u);
+        EXPECT_EQ(opsC[1].kind, SoftKvm::PendingInjectKind::MouseButton);
+        EXPECT_EQ(opsC[1].sessionId, 0u);
+    }
+
+    // 69. ParkSnapFilter：防止异步 parkWarp 未生效前用 ms.pt - lockAnchorPt 注入 +1499px 大跳变
+    void TestParkSnapFilterAsyncWarpAndReset()
+    {
+        SoftKvm::ParkSnapFilter filter;
+        // 停泊目标 (2158, 1)，arm 时光标仍在接缝边 (2159, 1500)
+        filter.Arm(true, 2159, 1500);
+        EXPECT_TRUE(filter.awaitingParkSnap);
+
+        auto d0 = filter.ComputeDelta(2159, 1500, 2158, 1);
+        EXPECT_EQ(d0.first, 0);
+        EXPECT_EQ(d0.second, 0);
+        EXPECT_TRUE(filter.awaitingParkSnap);
+
+        auto d1 = filter.ComputeDelta(2159, 1503, 2158, 1);
+        EXPECT_EQ(d1.first, 0);
+        EXPECT_EQ(d1.second, 3);
+        EXPECT_TRUE(filter.awaitingParkSnap);
+
+        // 抵达停泊点 (2158, 1) (<= 32px) 后自动退出 awaitingParkSnap 并恢复锚点差值
+        auto dSnap = filter.ComputeDelta(2158, 1, 2158, 1);
+        EXPECT_EQ(dSnap.first, 0);
+        EXPECT_EQ(dSnap.second, 0);
+        EXPECT_TRUE(!filter.awaitingParkSnap);
+
+        auto dAfter = filter.ComputeDelta(2161, 3, 2158, 1);
+        EXPECT_EQ(dAfter.first, 3);
+        EXPECT_EQ(dAfter.second, 2);
+
+        // 边界 <= 32px 也会退出 awaitingParkSnap
+        filter.Arm(true, 2159, 1500);
+        auto dBoundary = filter.ComputeDelta(2190, 33, 2158, 1, 32);
+        EXPECT_EQ(dBoundary.first, 32);
+        EXPECT_EQ(dBoundary.second, 32);
+        EXPECT_TRUE(!filter.awaitingParkSnap);
+
+        // Arm(false, 0, 0)：首帧仅记录位置输出 (0, 0)，绝不注入跳变
+        filter.Arm(false, 0, 0);
+        auto dFirst = filter.ComputeDelta(2159, 1500, 2158, 1);
+        EXPECT_EQ(dFirst.first, 0);
+        EXPECT_EQ(dFirst.second, 0);
+        EXPECT_TRUE(filter.awaitingParkSnap);
+        auto dSecond = filter.ComputeDelta(2162, 1501, 2158, 1);
+        EXPECT_EQ(dSecond.first, 3);
+        EXPECT_EQ(dSecond.second, 1);
+
+        filter.Reset();
+        EXPECT_TRUE(!filter.awaitingParkSnap);
+        EXPECT_TRUE(!filter.hasLastHookPt);
+        EXPECT_EQ(filter.lastHookX, 0);
+        EXPECT_EQ(filter.lastHookY, 0);
+    }
+
+    // 69b. ParkSnapFilter 回归：InputService MouseMoveRel 伪大位移拦截与停泊后陈旧坐标重入保护
+    void TestParkSnapFilterRearmAndMouseMoveRelGuard()
+    {
+        SoftKvm::ParkSnapFilter filter;
+        // 模拟停泊目标 (2158, 1)，旧版 InputService 未重启时仍携带伪 raw=(0, +1819) 的 MouseMoveRel 事件
+        MiDisplay::InputService::HookEvent relEv{};
+        relEv.kind = MiDisplay::InputService::HookEventKind::MouseMoveRel;
+        relEv.x = 2156;
+        relEv.y = 1820;
+        relEv.dx = 0;
+        relEv.dy = 1819;
+
+        // 场景 A：awaitingParkSnap == true 时忽略伪 raw，仅按 pt 计算增量
+        filter.Arm(true, 2156, 1820);
+        auto d0 = filter.ComputeDelta(relEv.x, relEv.y, 2158, 1);
+        EXPECT_EQ(d0.first, 0);
+        EXPECT_EQ(d0.second, 0);
+        EXPECT_TRUE(filter.awaitingParkSnap);
+        int64_t const filterDiff0 = (std::max)(
+            std::llabs(static_cast<int64_t>(relEv.dx) - static_cast<int64_t>(d0.first)),
+            std::llabs(static_cast<int64_t>(relEv.dy) - static_cast<int64_t>(d0.second)));
+        EXPECT_TRUE(filterDiff0 >= 64);
+
+        relEv.y = 1824;
+        relEv.dx = -2;
+        relEv.dy = 1823;
+        auto d1 = filter.ComputeDelta(relEv.x, relEv.y, 2158, 1);
+        EXPECT_EQ(d1.first, 0);
+        EXPECT_EQ(d1.second, 4);
+        EXPECT_TRUE(filter.awaitingParkSnap);
+
+        // 抵达停泊角 (2158, 1) 后退出 awaitingParkSnap
+        auto dParked = filter.ComputeDelta(2158, 1, 2158, 1);
+        EXPECT_EQ(dParked.first, 0);
+        EXPECT_EQ(dParked.second, 0);
+        EXPECT_TRUE(!filter.awaitingParkSnap);
+
+        // 场景 B：awaitingParkSnap == false 后突然收到停泊前陈旧坐标 (> rearmDist=128)
+        // 严禁直接输出 (-2, +1819)，必须自动重入 awaitingParkSnap 并输出 (0, 0)
+        auto dStale = filter.ComputeDelta(2156, 1820, 2158, 1);
+        EXPECT_EQ(dStale.first, 0);
+        EXPECT_EQ(dStale.second, 0);
+        EXPECT_TRUE(filter.awaitingParkSnap);
+        EXPECT_TRUE(filter.hasLastHookPt);
+        EXPECT_EQ(filter.lastHookX, 2156);
+        EXPECT_EQ(filter.lastHookY, 1820);
+
+        // 停留在该区域微移按相对增量平滑跟踪，回到停泊角后再次退出 awaitingParkSnap
+        auto dStaleMove = filter.ComputeDelta(2156, 1824, 2158, 1);
+        EXPECT_EQ(dStaleMove.first, 0);
+        EXPECT_EQ(dStaleMove.second, 4);
+        EXPECT_TRUE(filter.awaitingParkSnap);
+
+        auto dReParked = filter.ComputeDelta(2158, 1, 2158, 1);
+        EXPECT_EQ(dReParked.first, 0);
+        EXPECT_EQ(dReParked.second, 0);
+        EXPECT_TRUE(!filter.awaitingParkSnap);
+
+        // 场景 C：rearmDist 边界（== 128 不重入，== 129 触发重入）与 int32 极值防溢出
+        auto dAtRearm = filter.ComputeDelta(2158, 129, 2158, 1, 32, 128);
+        EXPECT_EQ(dAtRearm.first, 0);
+        EXPECT_EQ(dAtRearm.second, 128);
+        EXPECT_TRUE(!filter.awaitingParkSnap);
+
+        auto dOverRearm = filter.ComputeDelta(2158, 130, 2158, 1, 32, 128);
+        EXPECT_EQ(dOverRearm.first, 0);
+        EXPECT_EQ(dOverRearm.second, 0);
+        EXPECT_TRUE(filter.awaitingParkSnap);
+
+        filter.Reset();
+        auto dCustomRearm = filter.ComputeDelta(2158, 66, 2158, 1, 32, 64);
+        EXPECT_EQ(dCustomRearm.first, 0);
+        EXPECT_EQ(dCustomRearm.second, 0);
+        EXPECT_TRUE(filter.awaitingParkSnap);
+
+        filter.Reset();
+        auto dExtreme = filter.ComputeDelta(INT32_MIN, INT32_MAX, INT32_MAX, INT32_MIN);
+        EXPECT_EQ(dExtreme.first, 0);
+        EXPECT_EQ(dExtreme.second, 0);
+        EXPECT_TRUE(filter.awaitingParkSnap);
+        EXPECT_EQ(filter.lastHookX, INT32_MIN);
+        EXPECT_EQ(filter.lastHookY, INT32_MAX);
+
+        // 场景 D：Arm(false, 0, 0) 后首帧即使为伪大位移 MouseMoveRel 也输出 (0, 0)
+        filter.Arm(false, 0, 0);
+        auto dNoInit0 = filter.ComputeDelta(2156, 1820, 2158, 1);
+        EXPECT_EQ(dNoInit0.first, 0);
+        EXPECT_EQ(dNoInit0.second, 0);
+        EXPECT_TRUE(filter.awaitingParkSnap);
+        auto dNoInit1 = filter.ComputeDelta(2159, 1821, 2158, 1);
+        EXPECT_EQ(dNoInit1.first, 3);
+        EXPECT_EQ(dNoInit1.second, 1);
+    }
+
+    // 70. ReconcileAutoPool：默认常驻共享池、双端同时上线 LWW 无震荡、3xEsc 暂停与多路径恢复
+    void TestReconcileAutoPoolAndEmergencyReclaimPauseResume()
+    {
+        PeerProtocol::PeerDisplayDescriptor macDisp{};
+        macDisp.displayKey = "mac-1"; macDisp.isActive = true;
+        macDisp.boundsX = 0; macDisp.boundsY = 0; macDisp.boundsW = 2560; macDisp.boundsH = 1440;
+        macDisp.orientedWidthMm = 597.0; macDisp.orientedHeightMm = 336.0;
+
+        PeerProtocol::PeerDisplayDescriptor winDisp{};
+        winDisp.displayKey = "win-1"; winDisp.isActive = true;
+        winDisp.boundsX = 0; winDisp.boundsY = 0; winDisp.boundsW = 1920; winDisp.boundsH = 1080;
+        winDisp.orientedWidthMm = 597.0; winDisp.orientedHeightMm = 336.0;
+
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-uuid"; macTopo.os = "macos"; macTopo.activeDisplayCount = 1; macTopo.displays = { macDisp };
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-uuid"; winTopo.os = "windows"; winTopo.activeDisplayCount = 1; winTopo.displays = { winDisp };
+        auto layout = PeerLayout::MakeDefaultLayout("mac-uuid", macDisp, "win-uuid", winDisp, 1000);
+
+        SoftKvm::SoftKvmConfig cfg{};
+        cfg.enabled = true;
+        SoftKvm::SoftKvmStateMachine winSm;
+        SoftKvm::SoftKvmStateMachine macSm;
+        winSm.Configure(cfg, "win-uuid", "windows");
+        macSm.Configure(cfg, "mac-uuid", "macos");
+        winSm.UpdateContext(true, winTopo, macTopo, layout);
+        macSm.UpdateContext(true, macTopo, winTopo, layout);
+
+        // 双端同时上线调用 ReconcileAutoPool(2000) -> 确定性收敛到 activeFocus = mac-uuid
+        auto winAuto = winSm.ReconcileAutoPool(2000);
+        auto macAuto = macSm.ReconcileAutoPool(2000);
+        EXPECT_TRUE(winSm.IsPooled() && winAuto.sendControlSync.has_value());
+        EXPECT_TRUE(macSm.IsPooled() && macAuto.sendControlSync.has_value());
+        winSm.OnRemoteControlSync(*macAuto.sendControlSync, 2001ULL);
+        macSm.OnRemoteControlSync(*winAuto.sendControlSync, 2001ULL);
+        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::PooledRemoteFocus);
+        EXPECT_EQ(macSm.State(), SoftKvm::KvmState::PooledLocalFocus);
+        EXPECT_EQ(winSm.ActiveFocusHostId(), std::string("mac-uuid"));
+        EXPECT_EQ(macSm.ActiveFocusHostId(), std::string("mac-uuid"));
+
+        // 3xEsc 紧急收回 -> 暂停自动入池
+        auto reclaimFx = winSm.OnEmergencyReclaim(2100);
+        EXPECT_TRUE(winSm.EmergencyReclaimPausedAutoPool());
+        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::Locked);
+        auto blocked = winSm.ReconcileAutoPool(2150);
+        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_TRUE(!blocked.sendControlSync.has_value());
+        EXPECT_TRUE(reclaimFx.sendControlSync.has_value());
+
+        // 对端接收 emergency_reclaim 后同样暂停自动入池
+        macSm.OnRemoteControlSync(*reclaimFx.sendControlSync, 2110ULL);
+        EXPECT_TRUE(macSm.EmergencyReclaimPausedAutoPool());
+        EXPECT_EQ(macSm.State(), SoftKvm::KvmState::Locked);
+
+        // 路径 1：用户手动 ToggleCrossingMode 重入 -> 清除暂停
+        auto manualResume = winSm.ToggleCrossingMode(2200);
+        EXPECT_TRUE(!winSm.EmergencyReclaimPausedAutoPool());
+        EXPECT_EQ(winSm.CurrentPoolMode(), SoftKvm::PoolMode::PooledOpen);
+        EXPECT_TRUE(manualResume.sendControlSync.has_value());
+
+        // 路径 2：对端收到 crossing_mode_sync(crossingActive: true) -> 清除暂停
+        macSm.OnRemoteControlSync(*manualResume.sendControlSync, 2210ULL);
+        EXPECT_TRUE(!macSm.EmergencyReclaimPausedAutoPool());
+        EXPECT_TRUE(macSm.IsPooled());
+
+        // 路径 3：再次 3xEsc 后断连重连 -> 清除暂停并允许 ReconcileAutoPool 重入
+        winSm.OnEmergencyReclaim(2300);
+        EXPECT_TRUE(winSm.EmergencyReclaimPausedAutoPool());
+        winSm.UpdateContext(false, winTopo, std::nullopt, layout);
+        winSm.UpdateContext(true, winTopo, macTopo, layout);
+        EXPECT_TRUE(!winSm.EmergencyReclaimPausedAutoPool());
+        auto afterReconnect = winSm.ReconcileAutoPool(2400);
+        EXPECT_EQ(winSm.CurrentPoolMode(), SoftKvm::PoolMode::PooledOpen);
+        EXPECT_TRUE(afterReconnect.sendControlSync.has_value());
+
+        // 内部原因不置暂停标志且静默
+        auto internalFx = winSm.OnEmergencyReclaim(2500, "calibration_end", false, false);
+        EXPECT_TRUE(!winSm.EmergencyReclaimPausedAutoPool());
+        EXPECT_TRUE(!internalFx.notifyCrossing.has_value());
+    }
+
+    // 71. 方案 A 单一快捷键：PooledLocalFocus 与 PooledRemoteFocus 下 ToggleCursorLock 均保持焦点与会话不变
+    void TestOptionACursorLockHotkeyPreservesFocusAndSession()
+    {
+        PeerProtocol::PeerDisplayDescriptor macDisp{};
+        macDisp.displayKey = "mac-1"; macDisp.isActive = true;
+        macDisp.boundsX = 0; macDisp.boundsY = 0; macDisp.boundsW = 2560; macDisp.boundsH = 1440;
+        macDisp.orientedWidthMm = 597.0; macDisp.orientedHeightMm = 336.0;
+
+        PeerProtocol::PeerDisplayDescriptor winDisp{};
+        winDisp.displayKey = "win-1"; winDisp.isActive = true;
+        winDisp.boundsX = 0; winDisp.boundsY = 0; winDisp.boundsW = 1920; winDisp.boundsH = 1080;
+        winDisp.orientedWidthMm = 597.0; winDisp.orientedHeightMm = 336.0;
+
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-uuid"; macTopo.os = "macos"; macTopo.activeDisplayCount = 1; macTopo.displays = { macDisp };
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-uuid"; winTopo.os = "windows"; winTopo.activeDisplayCount = 1; winTopo.displays = { winDisp };
+        auto layout = PeerLayout::MakeDefaultLayout("mac-uuid", macDisp, "win-uuid", winDisp, 1000);
+
+        SoftKvm::SoftKvmConfig cfg{};
+        cfg.enabled = true;
+        SoftKvm::SoftKvmStateMachine winSm;
+        winSm.Configure(cfg, "win-uuid", "windows");
+        winSm.UpdateContext(true, winTopo, macTopo, layout);
+
+        // PooledLocalFocus 下锁定/解锁
+        (void)winSm.ReconcileAutoPool(1000);
+        uint32_t const localSid = winSm.ActiveSessionId();
+        auto lockLocal = winSm.ToggleCursorLock(1050);
+        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::PooledLocalFocus);
+        EXPECT_EQ(winSm.CurrentPoolMode(), SoftKvm::PoolMode::PooledCursorLocked);
+        EXPECT_EQ(winSm.ActiveFocusHostId(), std::string("win-uuid"));
+        EXPECT_EQ(winSm.ActiveSessionId(), localSid);
+        EXPECT_TRUE(!lockLocal.setLocalCursorLocked.has_value());
+        EXPECT_TRUE(!lockLocal.hideAndParkLocalCursor.has_value());
+        EXPECT_TRUE(lockLocal.sendControlSync.has_value());
+        EXPECT_TRUE(lockLocal.sendControlSync->crossingActive.value_or(false));
+        EXPECT_TRUE(lockLocal.sendControlSync->cursorLockedOnPeer.value_or(false));
+        EXPECT_TRUE(!winSm.EvaluateEdgeGlow(1.0, 540.0).visible);
+
+        auto unlockLocal = winSm.ToggleCursorLock(1100);
+        EXPECT_EQ(winSm.CurrentPoolMode(), SoftKvm::PoolMode::PooledOpen);
+        EXPECT_EQ(winSm.ActiveFocusHostId(), std::string("win-uuid"));
+        EXPECT_EQ(winSm.ActiveSessionId(), localSid);
+        EXPECT_TRUE(unlockLocal.sendControlSync.has_value());
+        EXPECT_TRUE(!unlockLocal.sendControlSync->cursorLockedOnPeer.value_or(true));
+        EXPECT_TRUE(winSm.EvaluateEdgeGlow(1.0, 540.0).visible);
+
+        // PooledRemoteFocus 下锁定/解锁：绝不退回焦点或发出解锁停泊副作用
+        auto crossFx = winSm.OnLocalCursorAt(0.0, 540.0, -10, 0, 1200, 1200);
+        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::PooledRemoteFocus);
+        EXPECT_TRUE(crossFx.sendCrossEnter.has_value());
+        uint32_t const remoteSid = winSm.ActiveSessionId();
+        auto lockRemote = winSm.ToggleCursorLock(1250);
+        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::PooledRemoteFocus);
+        EXPECT_EQ(winSm.CurrentPoolMode(), SoftKvm::PoolMode::PooledCursorLocked);
+        EXPECT_EQ(winSm.ActiveFocusHostId(), std::string("mac-uuid"));
+        EXPECT_EQ(winSm.ActiveSessionId(), remoteSid);
+        EXPECT_TRUE(!lockRemote.setLocalCursorLocked.has_value());
+        EXPECT_TRUE(!lockRemote.hideAndParkLocalCursor.has_value());
+        EXPECT_TRUE(lockRemote.sendControlSync.has_value());
+        EXPECT_TRUE(lockRemote.sendControlSync->cursorLockedOnPeer.value_or(false));
+
+        auto unlockRemote = winSm.ToggleCursorLock(1300);
+        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::PooledRemoteFocus);
+        EXPECT_EQ(winSm.CurrentPoolMode(), SoftKvm::PoolMode::PooledOpen);
+        EXPECT_EQ(winSm.ActiveFocusHostId(), std::string("mac-uuid"));
+        EXPECT_EQ(winSm.ActiveSessionId(), remoteSid);
+        EXPECT_TRUE(!unlockRemote.setLocalCursorLocked.has_value());
+        EXPECT_TRUE(!unlockRemote.hideAndParkLocalCursor.has_value());
+        EXPECT_TRUE(unlockRemote.sendControlSync.has_value());
+        EXPECT_TRUE(!unlockRemote.sendControlSync->cursorLockedOnPeer.value_or(true));
+    }
+
+    // 72. 0x34 emergency_reclaim 扩展 JSON（initiatorOs / cancelledItems）round-trip、空数组保留与旧包兼容
+    void TestEmergencyReclaimWireCodecAndLegacyCompat()
+    {
+        auto msg = SoftKvm::MakeEmergencyReclaimMessage(
+            42u,
+            "emergency_reclaim",
+            1700000000123LL,
+            2,
+            "win-uuid",
+            "win-uuid",
+            "windows",
+            std::vector<std::string>{ "crossing", "cursor_lock", "held_inputs", "drag" });
+        std::string const json = SoftKvm::SerializeKvmControlSync(msg);
+        auto parsed = SoftKvm::ParseKvmControlSync(json);
+        EXPECT_TRUE(parsed.has_value());
+        EXPECT_EQ(*parsed, msg);
+        EXPECT_TRUE(parsed->initiatorOs.has_value());
+        EXPECT_EQ(*parsed->initiatorOs, std::string("windows"));
+        EXPECT_TRUE(parsed->cancelledItems.has_value());
+        EXPECT_EQ(parsed->cancelledItems->size(), 4u);
+
+        // 显式空数组不得误解析为 std::nullopt
+        auto emptyMsg = SoftKvm::MakeEmergencyReclaimMessage(
+            0u, "emergency_reclaim", 1700000000500LL, 2, "win-uuid", "win-uuid", "windows", std::vector<std::string>{});
+        std::string const emptyJson = SoftKvm::SerializeKvmControlSync(emptyMsg);
+        EXPECT_TRUE(emptyJson.find("\"cancelledItems\":[]") != std::string::npos);
+        auto parsedEmpty = SoftKvm::ParseKvmControlSync(emptyJson);
+        EXPECT_TRUE(parsedEmpty.has_value());
+        EXPECT_TRUE(parsedEmpty->cancelledItems.has_value());
+        EXPECT_TRUE(parsedEmpty->cancelledItems->empty());
+
+        // 缺失新字段的旧包保持 std::nullopt
+        auto legacy = SoftKvm::ParseKvmControlSync("{\"sessionId\":9,\"action\":\"emergency_reclaim\",\"targetDisplayKey\":\"\"}");
+        EXPECT_TRUE(legacy.has_value());
+        EXPECT_TRUE(!legacy->initiatorOs.has_value());
+        EXPECT_TRUE(!legacy->cancelledItems.has_value());
+    }
+
+    // 73. PooledLocalFocus(sid==0) 接收带非零 sid 的 emergency_reclaim，合并去重 cancelledItems 并发全端通知
+    void TestPooledLocalFocusZeroSidReceivesEmergencyReclaimAndMergesItems()
+    {
+        PeerProtocol::PeerDisplayDescriptor macDisp{};
+        macDisp.displayKey = "mac-1"; macDisp.isActive = true;
+        macDisp.boundsX = 0; macDisp.boundsY = 0; macDisp.boundsW = 2560; macDisp.boundsH = 1440;
+        macDisp.orientedWidthMm = 597.0; macDisp.orientedHeightMm = 336.0;
+
+        PeerProtocol::PeerDisplayDescriptor winDisp{};
+        winDisp.displayKey = "win-1"; winDisp.isActive = true;
+        winDisp.boundsX = 0; winDisp.boundsY = 0; winDisp.boundsW = 1920; winDisp.boundsH = 1080;
+        winDisp.orientedWidthMm = 597.0; winDisp.orientedHeightMm = 336.0;
+
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-uuid"; macTopo.os = "macos"; macTopo.activeDisplayCount = 1; macTopo.displays = { macDisp };
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-uuid"; winTopo.os = "windows"; winTopo.activeDisplayCount = 1; winTopo.displays = { winDisp };
+        auto layout = PeerLayout::MakeDefaultLayout("mac-uuid", macDisp, "win-uuid", winDisp, 1000);
+
+        SoftKvm::SoftKvmConfig cfg{};
+        cfg.enabled = true;
+        SoftKvm::SoftKvmStateMachine winSm;
+        winSm.Configure(cfg, "win-uuid", "windows");
+        winSm.UpdateContext(true, winTopo, macTopo, layout);
+
+        // 进入 PooledLocalFocus 但模拟 activeSessionId == 0
+        auto syncIn = SoftKvm::MakeCrossingModeSyncMessage(
+            0u, true, true, 2000LL, "toggle_on", 2, "mac-uuid", "mac-uuid", "win-uuid");
+        winSm.OnRemoteControlSync(syncIn, 2000ULL);
+        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::PooledLocalFocus);
+        EXPECT_EQ(winSm.ActiveSessionId(), 0u);
+        EXPECT_EQ(winSm.CurrentPoolMode(), SoftKvm::PoolMode::PooledCursorLocked);
+
+        // 接收对端来自 PooledRemoteFocus(sid=42) 的 emergency_reclaim，必须不丢弃并合并本地 held_inputs / drag / cursor_lock
+        auto remoteReclaim = SoftKvm::MakeEmergencyReclaimMessage(
+            42u, "emergency_reclaim", 2050LL, 2, "mac-uuid", "mac-uuid", "macos",
+            std::vector<std::string>{ "crossing" });
+        EXPECT_TRUE(winSm.ShouldAcceptEmergencyReclaim(remoteReclaim));
+        auto rxFx = winSm.OnRemoteControlSync(remoteReclaim, 2050ULL, /*localHeldInputs=*/true, /*localActiveDrag=*/true);
+        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_TRUE(winSm.EmergencyReclaimPausedAutoPool());
+        EXPECT_TRUE(rxFx.notifyCrossing.has_value());
+        EXPECT_EQ(rxFx.notifyCrossing->initiatorHostId.value_or(""), std::string("mac-uuid"));
+        EXPECT_EQ(rxFx.notifyCrossing->initiatorOs.value_or(""), std::string("macos"));
+        std::vector<std::string> const expectedMerged = { "crossing", "cursor_lock", "held_inputs", "drag" };
+        EXPECT_TRUE(rxFx.notifyCrossing->cancelledItems.has_value());
+        EXPECT_EQ(*rxFx.notifyCrossing->cancelledItems, expectedMerged);
+
+        // 旧包缺少 cancelledItems -> 按接收端当时真实状态回退
+        (void)winSm.ReconcileAutoPool(2100);
+        winSm.ToggleCrossingMode(2100);
+        winSm.ToggleCursorLock(2110);
+        auto legacyReclaim = SoftKvm::MakeEmergencyReclaimMessage(winSm.ActiveSessionId());
+        auto legacyFx = winSm.OnRemoteControlSync(legacyReclaim, 2120ULL, /*localHeldInputs=*/true, /*localActiveDrag=*/false);
+        EXPECT_TRUE(legacyFx.notifyCrossing.has_value());
+        EXPECT_TRUE(legacyFx.notifyCrossing->cancelledItems.has_value());
+        std::vector<std::string> const expectedFallback = { "crossing", "cursor_lock", "held_inputs" };
+        EXPECT_EQ(*legacyFx.notifyCrossing->cancelledItems, expectedFallback);
+
+        // 发起端本机在 PooledRemoteFocus 触发 -> 同时产出本机通知与线包
+        winSm.ToggleCrossingMode(2200);
+        (void)winSm.OnLocalCursorAt(0.0, 540.0, -10, 0, 2210, 2210);
+        auto localFx = winSm.OnEmergencyReclaim(2220, "emergency_reclaim", /*hasHeldInputs=*/true, /*hasActiveDrag=*/false);
+        std::vector<std::string> const expectedLocal = { "crossing", "held_inputs" };
+        EXPECT_TRUE(localFx.sendControlSync.has_value());
+        EXPECT_EQ(localFx.sendControlSync->initiatorHostId.value_or(""), std::string("win-uuid"));
+        EXPECT_EQ(localFx.sendControlSync->initiatorOs.value_or(""), std::string("windows"));
+        EXPECT_TRUE(localFx.sendControlSync->cancelledItems.has_value());
+        EXPECT_EQ(*localFx.sendControlSync->cancelledItems, expectedLocal);
+        EXPECT_TRUE(localFx.notifyCrossing.has_value());
+        EXPECT_TRUE(localFx.notifyCrossing->cancelledItems.has_value());
+        EXPECT_EQ(*localFx.notifyCrossing->cancelledItems, expectedLocal);
+
+        // 空闲态 3xEsc -> 空数组 cancelledItems 仍正常产生本机通知与线包
+        auto idleFx = winSm.OnEmergencyReclaim(2300);
+        EXPECT_TRUE(idleFx.sendControlSync.has_value());
+        EXPECT_TRUE(idleFx.sendControlSync->cancelledItems.has_value());
+        EXPECT_TRUE(idleFx.sendControlSync->cancelledItems->empty());
+        EXPECT_TRUE(idleFx.notifyCrossing.has_value());
+        EXPECT_TRUE(idleFx.notifyCrossing->cancelledItems.has_value());
+        EXPECT_TRUE(idleFx.notifyCrossing->cancelledItems->empty());
+
+        // 内部原因消息 -> 静默且不暂停自动入池
+        winSm.ToggleCrossingMode(2400);
+        auto appTermMsg = SoftKvm::MakeEmergencyReclaimMessage(winSm.ActiveSessionId(), "app_terminate");
+        auto appTermFx = winSm.OnRemoteControlSync(appTermMsg, 2410ULL, true, true);
+        EXPECT_TRUE(!appTermFx.notifyCrossing.has_value());
+        EXPECT_TRUE(!winSm.EmergencyReclaimPausedAutoPool());
+    }
 } // namespace
 
 int main()
@@ -5529,6 +6339,16 @@ int main()
     RunTest("Symmetric v2: MotionLeaseArbiter 0ms acquire, RTT preemption, 150ms mutex & drag hold", TestSymmetricV2MotionLeaseArbiterPreemptionAndDragHold);
     RunTest("Symmetric v2: UnifiedKeyMergeQueue 500ms fast-path/co-active & PerSourceKeyTracker OR-Gate", TestSymmetricV2KeyMergeQueueAndPerSourceKeyTracker);
     RunTest("Symmetric v2: Pooled LWW tie, 0x30 Glare convergence, calibration & 2x2 0x2B drag routing", TestSymmetricV2PooledLwwGlareAndFourQuadrantDragRouting);
+    RunTest("P0: Sequential return after Win outbound cross never glare-dropped (Mac & Win mouse paths)", TestP0SequentialReturnAfterWinOutboundCrossNeverGlareDropped);
+    RunTest("P0: Glare clock-domain safety, S_Mac<S_Win symmetric convergence, causal return & prevSessionId JSON", TestP0GlareClockDomainSafetyAndAsymmetricSidConvergence);
+    RunTest("P0: PooledRemoteFocus does not auto-reclaim on orphan 0x32 input (Decision #2)", TestP0PooledRemoteFocusDoesNotAutoReclaimOnOrphanInput);
+    RunTest("P1: Purge/enqueue clears stale sid==0 WarpAbsolute while preserving safe release ops", TestP1PurgeZeroSidWarpPreservesSafeReleaseOps);
+    RunTest("win-kvm-v3: ParkSnapFilter prevents async parkWarp spike & resets cleanly", TestParkSnapFilterAsyncWarpAndReset);
+    RunTest("win-rel-park-fix: ParkSnapFilter guards MouseMoveRel & rearms on stale frames", TestParkSnapFilterRearmAndMouseMoveRelGuard);
+    RunTest("win-kvm-v3: ReconcileAutoPool LWW convergence, 3xEsc pause & resume paths", TestReconcileAutoPoolAndEmergencyReclaimPauseResume);
+    RunTest("win-kvm-v3: Option A cursor-lock hotkey preserves activeFocusHostId & sessionId", TestOptionACursorLockHotkeyPreservesFocusAndSession);
+    RunTest("win-kvm-v3: 0x34 emergency_reclaim initiatorOs/cancelledItems codec & legacy compat", TestEmergencyReclaimWireCodecAndLegacyCompat);
+    RunTest("win-kvm-v3: PooledLocalFocus(sid==0) emergency_reclaim accept, merge & notify", TestPooledLocalFocusZeroSidReceivesEmergencyReclaimAndMergesItems);
 
     std::cout << "SoftKvmTests summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;

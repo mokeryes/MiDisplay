@@ -68,6 +68,7 @@ struct KvmCrossEnterPayload: Codable, Equatable, Sendable {
     let unifiedTsUs: Int64?
     let leaseOwnerHostId: String?
     let heldButtonsMask: UInt8?
+    var prevSessionId: UInt32?
 
     init(
         sessionId: UInt32,
@@ -79,7 +80,8 @@ struct KvmCrossEnterPayload: Codable, Equatable, Sendable {
         tsMs: Int64,
         unifiedTsUs: Int64? = nil,
         leaseOwnerHostId: String? = nil,
-        heldButtonsMask: UInt8? = nil
+        heldButtonsMask: UInt8? = nil,
+        prevSessionId: UInt32? = nil
     ) {
         self.sessionId = sessionId
         self.fromHostId = fromHostId
@@ -91,6 +93,7 @@ struct KvmCrossEnterPayload: Codable, Equatable, Sendable {
         self.unifiedTsUs = unifiedTsUs
         self.leaseOwnerHostId = leaseOwnerHostId
         self.heldButtonsMask = heldButtonsMask
+        self.prevSessionId = (prevSessionId == 0) ? nil : prevSessionId
     }
 }
 
@@ -282,6 +285,8 @@ struct KvmControlSyncPayload: Codable, Equatable, Sendable {
     let activeFocusHostId: String?
     let leaseOwnerHostId: String?
     let leaseStartUnifiedTsUs: Int64?
+    let initiatorOs: String?
+    let cancelledItems: [String]?
 
     static let actionEmergencyReclaim = "emergency_reclaim"
     static let actionSwitchFocusHandoff = "switch_focus_handoff"
@@ -290,6 +295,11 @@ struct KvmControlSyncPayload: Codable, Equatable, Sendable {
     static let actionCrossingModeReject = "crossing_mode_reject"
     static let actionPollingRateSync = "polling_rate_sync"
     static let actionMotionLeaseSync = "motion_lease_sync"
+
+    static let cancelledCrossing = "crossing"
+    static let cancelledCursorLock = "cursor_lock"
+    static let cancelledHeldInputs = "held_inputs"
+    static let cancelledDrag = "drag"
 
     init(
         sessionId: UInt32,
@@ -307,7 +317,9 @@ struct KvmControlSyncPayload: Codable, Equatable, Sendable {
         initiatorHostId: String? = nil,
         activeFocusHostId: String? = nil,
         leaseOwnerHostId: String? = nil,
-        leaseStartUnifiedTsUs: Int64? = nil
+        leaseStartUnifiedTsUs: Int64? = nil,
+        initiatorOs: String? = nil,
+        cancelledItems: [String]? = nil
     ) {
         self.sessionId = sessionId
         self.action = action
@@ -325,6 +337,8 @@ struct KvmControlSyncPayload: Codable, Equatable, Sendable {
         self.activeFocusHostId = activeFocusHostId
         self.leaseOwnerHostId = leaseOwnerHostId
         self.leaseStartUnifiedTsUs = leaseStartUnifiedTsUs
+        self.initiatorOs = initiatorOs
+        self.cancelledItems = cancelledItems
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -344,6 +358,8 @@ struct KvmControlSyncPayload: Codable, Equatable, Sendable {
         case activeFocusHostId
         case leaseOwnerHostId
         case leaseStartUnifiedTsUs
+        case initiatorOs
+        case cancelledItems
     }
 
     init(from decoder: Decoder) throws {
@@ -364,6 +380,8 @@ struct KvmControlSyncPayload: Codable, Equatable, Sendable {
         self.activeFocusHostId = try c.decodeIfPresent(String.self, forKey: .activeFocusHostId)
         self.leaseOwnerHostId = try c.decodeIfPresent(String.self, forKey: .leaseOwnerHostId)
         self.leaseStartUnifiedTsUs = try c.decodeIfPresent(Int64.self, forKey: .leaseStartUnifiedTsUs)
+        self.initiatorOs = try c.decodeIfPresent(String.self, forKey: .initiatorOs)
+        self.cancelledItems = try c.decodeIfPresent([String].self, forKey: .cancelledItems)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -384,6 +402,95 @@ struct KvmControlSyncPayload: Codable, Equatable, Sendable {
         try c.encodeIfPresent(activeFocusHostId, forKey: .activeFocusHostId)
         try c.encodeIfPresent(leaseOwnerHostId, forKey: .leaseOwnerHostId)
         try c.encodeIfPresent(leaseStartUnifiedTsUs, forKey: .leaseStartUnifiedTsUs)
+        try c.encodeIfPresent(initiatorOs, forKey: .initiatorOs)
+        try c.encodeIfPresent(cancelledItems, forKey: .cancelledItems)
+    }
+}
+
+enum KvmEmergencyReclaimFormatter {
+    static let canonicalOrder: [String] = [
+        KvmControlSyncPayload.cancelledCrossing,
+        KvmControlSyncPayload.cancelledCursorLock,
+        KvmControlSyncPayload.cancelledHeldInputs,
+        KvmControlSyncPayload.cancelledDrag,
+    ]
+
+    static func buildCancelledItems(
+        crossing: Bool,
+        cursorLocked: Bool,
+        heldInputs: Bool,
+        drag: Bool
+    ) -> [String] {
+        var out: [String] = []
+        if crossing { out.append(KvmControlSyncPayload.cancelledCrossing) }
+        if cursorLocked { out.append(KvmControlSyncPayload.cancelledCursorLock) }
+        if heldInputs { out.append(KvmControlSyncPayload.cancelledHeldInputs) }
+        if drag { out.append(KvmControlSyncPayload.cancelledDrag) }
+        return out
+    }
+
+    static func mergeCancelledItems(remote: [String]?, local: [String]) -> [String] {
+        let union = Set(remote ?? []).union(local)
+        return canonicalOrder.filter { union.contains($0) }
+    }
+
+    static func localizedItemLabel(_ item: String) -> String? {
+        switch item {
+        case KvmControlSyncPayload.cancelledCrossing: return "共享键鼠跨屏"
+        case KvmControlSyncPayload.cancelledCursorLock: return "当前屏幕锁定"
+        case KvmControlSyncPayload.cancelledHeldInputs: return "按住的键鼠按键"
+        case KvmControlSyncPayload.cancelledDrag: return "跨设备拖拽"
+        default: return nil
+        }
+    }
+
+    static func initiatorLabel(
+        initiatorHostId: String?,
+        initiatorOs: String?,
+        localHostId: String,
+        localOs: String = "macos",
+        peerOs: String?
+    ) -> String {
+        let trimmedHost = initiatorHostId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let isLocalInitiator = !trimmedHost.isEmpty
+            && !localHostId.isEmpty
+            && trimmedHost.lowercased() == localHostId.lowercased()
+        let normalizedOs = PeerWireConstants.normalizeOsTag(initiatorOs)
+            ?? (isLocalInitiator ? PeerWireConstants.normalizeOsTag(localOs) : PeerWireConstants.normalizeOsTag(peerOs))
+        if isLocalInitiator {
+            if normalizedOs == "windows" { return "Windows（本机）" }
+            if normalizedOs == "macos" { return "Mac（本机）" }
+            return "本机"
+        }
+        if normalizedOs == "windows" { return "Windows" }
+        if normalizedOs == "macos" { return "Mac" }
+        return "对端设备"
+    }
+
+    static func notificationCopy(
+        initiatorHostId: String?,
+        initiatorOs: String?,
+        cancelledItems: [String],
+        localHostId: String,
+        localOs: String = "macos",
+        peerOs: String?
+    ) -> (title: String, subtitle: String) {
+        let label = initiatorLabel(
+            initiatorHostId: initiatorHostId,
+            initiatorOs: initiatorOs,
+            localHostId: localHostId,
+            localOs: localOs,
+            peerOs: peerOs
+        )
+        let title = "\(label) 已触发 3×Esc 紧急收回"
+        let itemSet = Set(cancelledItems)
+        let labels = canonicalOrder
+            .filter { itemSet.contains($0) }
+            .compactMap { localizedItemLabel($0) }
+        let subtitle = labels.isEmpty
+            ? "无进行中的跨屏状态，已保持独立控制"
+            : "已取消：\(labels.joined(separator: "、"))；按快捷键可恢复跨屏"
+        return (title, subtitle)
     }
 }
 
@@ -3493,7 +3600,12 @@ enum SoftKvmEffect: Equatable, Sendable {
     case executeLocalKeyUpSweep(keys: [UInt16], buttons: [UInt16])
     case notifyCrossingModeChanged(active: Bool, cursorLockedOnPeer: Bool, reason: String?)
     case notifyToggleRejected(SoftKvmToggleRejectReason)
-    case notifyEmergencyReclaim(reason: String)
+    case notifyEmergencyReclaim(
+        reason: String,
+        initiatorHostId: String? = nil,
+        initiatorOs: String? = nil,
+        cancelledItems: [String]? = nil
+    )
 }
 
 struct PendingSwitchFocusHandoff: Equatable, Sendable {
@@ -3564,6 +3676,8 @@ struct SoftKvmStateMachine: Sendable {
     private(set) var isCalibrationFreeCrossActive: Bool = false
     /// 当前是否允许通过共享边穿越/返回
     private(set) var isCrossingArmedOnRemote: Bool = false
+    /// 是否因用户触发 `3×Esc` 紧急收回而暂停自动入池（仅 `reason == "emergency_reclaim"` 时置 true）
+    private(set) var emergencyReclaimPausedAutoPool: Bool = false
     /// 最近一次 `0x34 crossing_mode_sync` 的单调时间戳，防乱序旧包覆盖
     private(set) var lastCrossingSyncEpochMs: Int64 = 0
     /// 当前跨入落点防反弹门控（仅保护刚跨入的同屏同边）
@@ -3581,6 +3695,8 @@ struct SoftKvmStateMachine: Sendable {
     private(set) var lastControlledReturnReadyAtMs: Int64 = 0
     /// 远端会话下最近一次收到远端实质输入事件（非空 keepalive）的时间戳
     private(set) var lastControlledRealInputMs: Int64 = 0
+    /// 本机最近一次主动跨出发出 `0x30 KvmCrossEnter` 的单调毫秒时间戳（用于对称有界 Glare 窗）
+    private(set) var lastOutboundCrossLocalMs: Int64 = 0
     /// 最近一次主动结束会话或发送孤儿自愈帧的时间戳（防在途尾包抖动）
     private(set) var lastOutboundSessionEndMs: Int64?
     /// 最近一次收到对端 `0x34 emergency_reclaim` 的时间戳，用于 `.locked` 免按键校准模式 600ms 拒收退避防风暴
@@ -3838,7 +3954,7 @@ struct SoftKvmStateMachine: Sendable {
                 ledger.activeFocusHostId = ""
                 ledger.initiatorHostId = ""
                 ledger.sessionId = 0
-                ledger.lastOutboundCrossUnifiedTsUs = 0
+                clearOutboundCrossGlareToken()
                 ledger.preParkCursorPoint = nil
                 isCrossingToggleActive = false
                 isRemoteCrossingActive = false
@@ -3886,12 +4002,13 @@ struct SoftKvmStateMachine: Sendable {
             ledger.initiatorHostId = context.localHostId
             ledger.activeFocusHostId = context.localHostId
             ledger.sessionId = sid
-            ledger.lastOutboundCrossUnifiedTsUs = 0
+            clearOutboundCrossGlareToken()
             ledger.preParkCursorPoint = nil
 
             isCrossingToggleActive = true
             isRemoteCrossingActive = true
             isCrossingArmedOnRemote = false
+            emergencyReclaimPausedAutoPool = false
             lastCrossingSyncEpochMs = epochMs
             lastKnownPeerIsHomogeneousOs = context.isHomogeneousOsPeer
             remoteSessionWatchdogArmed = false
@@ -3932,7 +4049,7 @@ struct SoftKvmStateMachine: Sendable {
             ledger.initiatorHostId = ""
             ledger.activeFocusHostId = ""
             ledger.sessionId = 0
-            ledger.lastOutboundCrossUnifiedTsUs = 0
+            clearOutboundCrossGlareToken()
             ledger.preParkCursorPoint = nil
 
             state = .locked
@@ -3973,6 +4090,82 @@ struct SoftKvmStateMachine: Sendable {
             fx.append(.notifyCrossingModeChanged(active: false, cursorLockedOnPeer: false, reason: "toggle_off"))
             return fx
         }
+    }
+
+    mutating func clearEmergencyReclaimPause() {
+        emergencyReclaimPausedAutoPool = false
+    }
+
+    /// 默认常驻共享池自动入池对账：仅在 `.locked`、未因 `3×Esc` 暂停、非校准、已获 AX 权限且拓扑/重叠边就绪时进入 `PooledOpen`。
+    mutating func reconcileAutoPool(
+        context: SoftKvmContext,
+        cursor: CGPoint = .zero,
+        nowMs: Int64,
+        isCalibrating: Bool = false,
+        axTrusted: Bool = true
+    ) -> [SoftKvmEffect] {
+        guard state == .locked,
+              !emergencyReclaimPausedAutoPool,
+              !isCalibrating,
+              axTrusted,
+              context.isEnabled,
+              context.isPeerConnected,
+              context.isPeerSoftKvmEnabled else {
+            return []
+        }
+        if SoftKvmTopologyGate.evaluate(
+            isPeerConnected: context.isPeerConnected,
+            peerTopology: context.peerTopology,
+            portHostAllSharedDisplaysOnLocal: context.portHostAllSharedDisplaysOnLocal,
+            peerIndependentActiveDisplayCount: context.peerIndependentActiveDisplayCount
+        ) != nil {
+            return []
+        }
+        let seams = Self.resolveActiveSeams(context: context)
+        guard !seams.isEmpty else {
+            return []
+        }
+
+        let sid = allocateSessionId()
+        let epochMs = nextMonotonicEpochMs(nowMs)
+        ledger.poolEpochMs = epochMs
+        ledger.poolWriterHostId = context.localHostId
+        ledger.poolWriterOs = context.localOs
+        ledger.poolMode = .pooledOpen
+        ledger.initiatorHostId = context.localHostId
+        ledger.activeFocusHostId = context.localHostId
+        ledger.sessionId = sid
+        clearOutboundCrossGlareToken()
+        ledger.preParkCursorPoint = nil
+
+        isCrossingToggleActive = true
+        isRemoteCrossingActive = true
+        isCrossingArmedOnRemote = false
+        lastCrossingSyncEpochMs = epochMs
+        lastKnownPeerIsHomogeneousOs = context.isHomogeneousOsPeer
+        remoteSessionWatchdogArmed = false
+        state = .pooledLocalFocus
+        prevCursorPoint = cursor
+        entryBounceGuard = nil
+        resetLocalDragSeamHysteresis()
+
+        return [
+            .updateOverlay(.armedLocal(seams: seams, peerHostName: context.peerHostName)),
+            .sendControlSync(KvmControlSyncPayload(
+                sessionId: sid,
+                action: KvmControlSyncPayload.actionCrossingModeSync,
+                targetDisplayKey: "",
+                crossingActive: true,
+                cursorLockedOnPeer: false,
+                reason: "auto_pool",
+                epochMs: epochMs,
+                kvmSymVer: 2,
+                writerHostId: context.localHostId,
+                initiatorHostId: context.localHostId,
+                activeFocusHostId: context.localHostId
+            )),
+            .notifyCrossingModeChanged(active: true, cursorLockedOnPeer: false, reason: "auto_pool"),
+        ]
     }
 
     /// 对称光标锁定切换（`PooledOpen ↔ PooledCursorLocked`，SYMMETRIC_KVM_SPEC §1.4 & §6.2.1）：
@@ -4074,6 +4267,7 @@ struct SoftKvmStateMachine: Sendable {
                 resetLocalDragSeamHysteresis()
                 if state != .locked && ledger.poolMode == .locked {
                     state = .locked
+                    clearOutboundCrossGlareToken()
                     return [.updateOverlay(.hidden)]
                 }
                 return []
@@ -4090,6 +4284,7 @@ struct SoftKvmStateMachine: Sendable {
                 resetLocalDragSeamHysteresis()
                 if state != .locked {
                     state = .locked
+                    clearOutboundCrossGlareToken()
                     return [.updateOverlay(.hidden)]
                 }
                 return []
@@ -4102,6 +4297,7 @@ struct SoftKvmStateMachine: Sendable {
                 resetLocalDragSeamHysteresis()
                 if state != .locked {
                     state = .locked
+                    clearOutboundCrossGlareToken()
                     return [.updateOverlay(.hidden)]
                 }
                 return []
@@ -4188,6 +4384,7 @@ struct SoftKvmStateMachine: Sendable {
                 state = .locked
                 ledger.poolMode = .locked
                 ledger.activeFocusHostId = ""
+                clearOutboundCrossGlareToken()
                 prevCursorPoint = nil
                 entryBounceGuard = nil
                 resetLocalDragSeamHysteresis()
@@ -4257,6 +4454,7 @@ struct SoftKvmStateMachine: Sendable {
             ledger.poolMode = .locked
             ledger.activeFocusHostId = ""
             ledger.sessionId = 0
+            clearOutboundCrossGlareToken()
             isCrossingToggleActive = false
             isRemoteCrossingActive = false
             isCrossingArmedOnRemote = false
@@ -4295,6 +4493,7 @@ struct SoftKvmStateMachine: Sendable {
             ledger.poolMode = .locked
             ledger.activeFocusHostId = ""
             ledger.sessionId = 0
+            clearOutboundCrossGlareToken()
             isCrossingToggleActive = false
             isRemoteCrossingActive = false
             isCrossingArmedOnRemote = false
@@ -4405,30 +4604,57 @@ struct SoftKvmStateMachine: Sendable {
         prevCursorPoint = point
     }
 
-    mutating func handleLocalEscapePress(isRepeat: Bool, nowMs: Int64) -> [SoftKvmEffect] {
+    mutating func handleLocalEscapePress(
+        isRepeat: Bool,
+        nowMs: Int64,
+        initiatorHostId: String? = nil,
+        initiatorOs: String = "macos",
+        hasActiveDrag: Bool = false
+    ) -> [SoftKvmEffect] {
         guard tripleEscape.recordEscapeDown(atMs: nowMs, isRepeat: isRepeat) else {
             return []
         }
-        return performEmergencyReclaim(nowMs: nowMs, reason: "emergency_reclaim")
+        return performEmergencyReclaim(
+            nowMs: nowMs,
+            reason: "emergency_reclaim",
+            initiatorHostId: initiatorHostId,
+            initiatorOs: initiatorOs,
+            hasActiveDrag: hasActiveDrag
+        )
     }
 
     mutating func performEmergencyReclaim(
         nowMs: Int64? = nil,
-        reason: String = "emergency_reclaim"
+        reason: String = "emergency_reclaim",
+        initiatorHostId: String? = nil,
+        initiatorOs: String = "macos",
+        hasActiveDrag: Bool = false
     ) -> [SoftKvmEffect] {
         let previousSession = activeSessionId ?? 0
         let wasRemoteFocus = state.isPooledRemoteFocus
         let wasLocalFocus = state.isPooledLocalFocus
+        let wasPooled = state.isPooled || isCrossingToggleActive || isRemoteCrossingActive || ledger.poolMode != .locked
+        let wasCursorLocked = isCursorLockedOnPeer
         let epochMs = nowMs.map { nextMonotonicEpochMs($0) }
 
         let swept = controlledSweepTracker.drainSweep()
+        let hadHeldInputs = !swept.keys.isEmpty || !swept.buttons.isEmpty
+        let isUserTripleEsc = (reason == KvmControlSyncPayload.actionEmergencyReclaim)
+        let effectiveInitiatorHostId = initiatorHostId ?? ""
+        let effectiveInitiatorOs = PeerWireConstants.normalizeOsTag(initiatorOs) ?? "macos"
+        let cancelledItems = KvmEmergencyReclaimFormatter.buildCancelledItems(
+            crossing: wasPooled,
+            cursorLocked: wasCursorLocked,
+            heldInputs: hadHeldInputs,
+            drag: hasActiveDrag
+        )
 
         state = .locked
         ledger.poolMode = .locked
         ledger.activeFocusHostId = ""
         ledger.initiatorHostId = ""
         ledger.sessionId = 0
-        ledger.lastOutboundCrossUnifiedTsUs = 0
+        clearOutboundCrossGlareToken()
         ledger.preParkCursorPoint = nil
         if let epochMs {
             ledger.poolEpochMs = epochMs
@@ -4439,6 +4665,9 @@ struct SoftKvmStateMachine: Sendable {
         isRemoteCrossingActive = false
         isCrossingArmedOnRemote = false
         remoteSessionWatchdogArmed = false
+        if isUserTripleEsc {
+            emergencyReclaimPausedAutoPool = true
+        }
         entryBounceGuard = nil
         resetLocalDragSeamHysteresis()
         prevCursorPoint = nil
@@ -4448,73 +4677,50 @@ struct SoftKvmStateMachine: Sendable {
         tripleEscape.reset()
 
         var effects: [SoftKvmEffect] = [.updateOverlay(.hidden)]
-        if !swept.keys.isEmpty || !swept.buttons.isEmpty {
+        if hadHeldInputs {
             effects.append(.executeLocalKeyUpSweep(keys: swept.keys, buttons: swept.buttons))
         }
-        if wasRemoteFocus {
-            effects.append(.releaseLocalInput(warpTo: nil))
+        effects.append(.releaseLocalInput(warpTo: nil))
+        if (wasRemoteFocus || wasLocalFocus), previousSession != 0 {
             effects.append(.sendKeyUpSweep(KvmKeyUpSweepPayload(sessionId: previousSession, reason: reason)))
+        }
+        if wasRemoteFocus || wasLocalFocus || isUserTripleEsc {
             effects.append(.sendControlSync(KvmControlSyncPayload(
                 sessionId: previousSession,
                 action: KvmControlSyncPayload.actionEmergencyReclaim,
                 targetDisplayKey: "",
                 reason: reason,
                 epochMs: epochMs ?? nowMs,
-                kvmSymVer: 2
-            )))
-            effects.append(.sendControlSync(KvmControlSyncPayload(
-                sessionId: previousSession,
-                action: KvmControlSyncPayload.actionCrossingModeSync,
-                targetDisplayKey: "",
-                crossingActive: false,
-                cursorLockedOnPeer: false,
-                reason: reason,
-                epochMs: epochMs ?? nowMs,
                 kvmSymVer: 2,
-                initiatorHostId: "",
-                activeFocusHostId: ""
-            )))
-        } else if wasLocalFocus {
-            effects.append(.releaseLocalInput(warpTo: nil))
-            if previousSession != 0 {
-                effects.append(.sendKeyUpSweep(KvmKeyUpSweepPayload(sessionId: previousSession, reason: reason)))
-            }
-            effects.append(.sendControlSync(KvmControlSyncPayload(
-                sessionId: previousSession,
-                action: KvmControlSyncPayload.actionEmergencyReclaim,
-                targetDisplayKey: "",
-                reason: reason,
-                epochMs: epochMs ?? nowMs,
-                kvmSymVer: 2
-            )))
-            effects.append(.sendControlSync(KvmControlSyncPayload(
-                sessionId: previousSession,
-                action: KvmControlSyncPayload.actionCrossingModeSync,
-                targetDisplayKey: "",
-                crossingActive: false,
-                cursorLockedOnPeer: false,
-                reason: reason,
-                epochMs: epochMs ?? nowMs,
-                kvmSymVer: 2,
-                initiatorHostId: "",
-                activeFocusHostId: ""
-            )))
-        } else {
-            effects.append(.releaseLocalInput(warpTo: nil))
-            effects.append(.sendControlSync(KvmControlSyncPayload(
-                sessionId: 0,
-                action: KvmControlSyncPayload.actionCrossingModeSync,
-                targetDisplayKey: "",
-                crossingActive: false,
-                cursorLockedOnPeer: false,
-                reason: reason,
-                epochMs: epochMs ?? nowMs,
-                kvmSymVer: 2,
-                initiatorHostId: "",
-                activeFocusHostId: ""
+                writerHostId: effectiveInitiatorHostId.isEmpty ? nil : effectiveInitiatorHostId,
+                initiatorHostId: effectiveInitiatorHostId.isEmpty ? nil : effectiveInitiatorHostId,
+                initiatorOs: isUserTripleEsc ? effectiveInitiatorOs : nil,
+                cancelledItems: isUserTripleEsc ? cancelledItems : nil
             )))
         }
-        effects.append(.notifyEmergencyReclaim(reason: reason))
+        effects.append(.sendControlSync(KvmControlSyncPayload(
+            sessionId: (wasRemoteFocus || wasLocalFocus) ? previousSession : 0,
+            action: KvmControlSyncPayload.actionCrossingModeSync,
+            targetDisplayKey: "",
+            crossingActive: false,
+            cursorLockedOnPeer: false,
+            reason: reason,
+            epochMs: epochMs ?? nowMs,
+            kvmSymVer: 2,
+            writerHostId: effectiveInitiatorHostId.isEmpty ? nil : effectiveInitiatorHostId,
+            initiatorHostId: "",
+            activeFocusHostId: ""
+        )))
+        if isUserTripleEsc {
+            effects.append(.notifyEmergencyReclaim(
+                reason: reason,
+                initiatorHostId: effectiveInitiatorHostId.isEmpty ? nil : effectiveInitiatorHostId,
+                initiatorOs: effectiveInitiatorOs,
+                cancelledItems: cancelledItems
+            ))
+        } else {
+            effects.append(.notifyEmergencyReclaim(reason: reason))
+        }
         return effects
     }
 
@@ -4526,6 +4732,7 @@ struct SoftKvmStateMachine: Sendable {
         nowMs: Int64,
         epsilonUs: Int64 = PeerClockSync.bootstrapEpsilonUs
     ) -> [SoftKvmEffect] {
+        advanceSessionWatermark(payload.sessionId)
         guard context.isEnabled else {
             lastOutboundSessionEndMs = nowMs
             return [
@@ -4537,15 +4744,37 @@ struct SoftKvmStateMachine: Sendable {
             ]
         }
 
-        // 双端极端延迟下同时发出 0x30 KvmCrossEnter（Glare 碰撞）确定性裁决（SYMMETRIC_KVM_SPEC §1.4）：
-        // 仅当本机当前也在 PooledRemoteFocus 且刚刚发过 0x30（时间差落在并发 Glare 窗内，小于 28ms 防反弹驻留）时触发比较；
-        // 先发生者（ε 内 Mac 优先）的跨屏有效，后发方撤回自身跨屏并进入 PooledLocalFocus，彻底杜绝双端同隐光标。
+        // 双端极端延迟下同时发出 0x30 KvmCrossEnter（Glare 碰撞）对称有界裁决（SYMMETRIC_KVM_SPEC §1.4）：
+        // 1) 本机单调时间差超过 25ms（严格小于 28ms 防反弹硬驻留）时先过期清零 Glare 令牌；
+        // 2) 若对端携带 prevSessionId 命中本机当前 activeSessionId（因果快返），清零令牌并直接放行；
+        // 3) 仅在有界单调窗（<=25ms）且统一微秒时间差 <=25_000us 内执行 UnifiedEventPrecedence 裁决；
+        // 4) 本机优先胜出时立即单次配对消费 Glare 令牌，绝不误杀后续合法返程包。
+        let glareWindowUs: Int64 = 25_000
+        let glareLocalMaxWindowMs: Int64 = 25
+        if lastOutboundCrossLocalMs > 0,
+           nowMs >= lastOutboundCrossLocalMs,
+           (nowMs - lastOutboundCrossLocalMs) > glareLocalMaxWindowMs {
+            clearOutboundCrossGlareToken()
+        }
+
+        let isCausalReturn = (payload.prevSessionId ?? 0) != 0 && payload.prevSessionId == activeSessionId
+        if isCausalReturn {
+            clearOutboundCrossGlareToken()
+        }
+
+        let withinLocalGlareWindow = lastOutboundCrossLocalMs > 0
+            && nowMs >= lastOutboundCrossLocalMs
+            && (nowMs - lastOutboundCrossLocalMs) <= glareLocalMaxWindowMs
+
         if state.isPooledRemoteFocus,
+           !isCausalReturn,
+           withinLocalGlareWindow,
            let peerUnifiedTs = payload.unifiedTsUs,
            ledger.lastOutboundCrossUnifiedTsUs > 0 {
-            let glareWindowUs = max(max(0, epsilonUs) * 2, 25_000)
-            let diff = peerUnifiedTs - ledger.lastOutboundCrossUnifiedTsUs
-            if abs(diff) <= glareWindowUs {
+            let diffUs = (peerUnifiedTs >= ledger.lastOutboundCrossUnifiedTsUs)
+                ? UInt64(bitPattern: peerUnifiedTs &- ledger.lastOutboundCrossUnifiedTsUs)
+                : UInt64(bitPattern: ledger.lastOutboundCrossUnifiedTsUs &- peerUnifiedTs)
+            if diffUs <= UInt64(glareWindowUs) {
                 let peerOs = context.effectivePeerOs ?? "windows"
                 let peerHostId = !payload.fromHostId.isEmpty ? payload.fromHostId : (context.peerTopology?.hostId ?? "")
                 let order = UnifiedEventPrecedence.compare(
@@ -4554,7 +4783,8 @@ struct SoftKvmStateMachine: Sendable {
                     epsilonUs: epsilonUs
                 )
                 if order == .orderedDescending {
-                    // 本机发出的 0x30 严格优先：本机维持 PooledRemoteFocus，忽略对端败选 0x30
+                    // 本机发出的 0x30 严格优先：单次配对消费 Glare 令牌，本机维持 PooledRemoteFocus，忽略对端败选 0x30
+                    clearOutboundCrossGlareToken()
                     return []
                 }
             }
@@ -4587,7 +4817,7 @@ struct SoftKvmStateMachine: Sendable {
         }
         ledger.sessionId = payload.sessionId
         ledger.activeFocusHostId = context.localHostId
-        ledger.lastOutboundCrossUnifiedTsUs = 0
+        clearOutboundCrossGlareToken()
         ledger.preParkCursorPoint = nil
 
         state = .pooledLocalFocus
@@ -4649,6 +4879,7 @@ struct SoftKvmStateMachine: Sendable {
         context: SoftKvmContext,
         nowMs: Int64
     ) -> [SoftKvmEffect] {
+        advanceSessionWatermark(payload.sessionId)
         guard case .crossedToPeer(let currentSession) = state,
               payload.sessionId == currentSession || payload.sessionId == 0 else {
             return []
@@ -4686,7 +4917,7 @@ struct SoftKvmStateMachine: Sendable {
         if canAutoArm {
             state = .pooledLocalFocus
             ledger.activeFocusHostId = context.localHostId
-            ledger.lastOutboundCrossUnifiedTsUs = 0
+            clearOutboundCrossGlareToken()
             ledger.preParkCursorPoint = nil
             remoteSessionWatchdogArmed = false
             prevCursorPoint = clampedReturnPoint
@@ -4715,7 +4946,7 @@ struct SoftKvmStateMachine: Sendable {
         ledger.poolMode = .locked
         ledger.activeFocusHostId = ""
         ledger.sessionId = 0
-        ledger.lastOutboundCrossUnifiedTsUs = 0
+        clearOutboundCrossGlareToken()
         ledger.preParkCursorPoint = nil
         remoteSessionWatchdogArmed = false
         prevCursorPoint = nil
@@ -4731,6 +4962,7 @@ struct SoftKvmStateMachine: Sendable {
         context: SoftKvmContext,
         nowMs: Int64
     ) -> (eventsToInject: [KvmInputEvent], effects: [SoftKvmEffect]) {
+        advanceSessionWatermark(batch.sessionId)
         guard context.isEnabled else {
             return ([], [])
         }
@@ -4938,7 +5170,7 @@ struct SoftKvmStateMachine: Sendable {
     }
 
     mutating func handleIncomingKeyUpSweep(_ payload: KvmKeyUpSweepPayload) -> [SoftKvmEffect] {
-        _ = payload
+        advanceSessionWatermark(payload.sessionId)
         let swept = controlledSweepTracker.drainSweep()
         guard !swept.keys.isEmpty || !swept.buttons.isEmpty else { return [] }
         return [.executeLocalKeyUpSweep(keys: swept.keys, buttons: swept.buttons)]
@@ -4949,8 +5181,10 @@ struct SoftKvmStateMachine: Sendable {
         context: SoftKvmContext,
         nowMs: Int64,
         preferredReturnPoint: CGPoint? = nil,
-        localCursor: CGPoint? = nil
+        localCursor: CGPoint? = nil,
+        hasActiveDrag: Bool = false
     ) -> [SoftKvmEffect] {
+        advanceSessionWatermark(payload.sessionId)
         switch payload.action {
         case KvmControlSyncPayload.actionRoleSync:
             // v2 彻底废弃主从角色：收到旧版 role_sync 静默忽略保兼容
@@ -5016,7 +5250,7 @@ struct SoftKvmStateMachine: Sendable {
                 ledger.initiatorHostId = ""
                 ledger.activeFocusHostId = ""
                 ledger.sessionId = 0
-                ledger.lastOutboundCrossUnifiedTsUs = 0
+                clearOutboundCrossGlareToken()
                 ledger.preParkCursorPoint = nil
 
                 isCrossingToggleActive = false
@@ -5085,11 +5319,15 @@ struct SoftKvmStateMachine: Sendable {
                 isCrossingToggleActive = (targetMode == .pooledOpen)
                 isRemoteCrossingActive = (targetMode == .pooledOpen)
                 isCrossingArmedOnRemote = (targetMode == .pooledOpen)
+                if active {
+                    emergencyReclaimPausedAutoPool = false
+                }
                 lastKnownPeerIsHomogeneousOs = context.isHomogeneousOsPeer
 
                 var effects: [SoftKvmEffect] = []
                 if focusIsLocal {
                     let restorePt = preferredReturnPoint ?? ledger.preParkCursorPoint
+                    clearOutboundCrossGlareToken()
                     ledger.preParkCursorPoint = nil
                     state = .pooledLocalFocus
                     if wasRemoteFocus {
@@ -5121,7 +5359,7 @@ struct SoftKvmStateMachine: Sendable {
 
                     let swept = controlledSweepTracker.drainSweep()
                     ledger.preParkCursorPoint = parkAnchor
-                    ledger.lastOutboundCrossUnifiedTsUs = 0
+                    clearOutboundCrossGlareToken()
                     state = .pooledRemoteFocus(sessionId: sid)
                     remoteSessionWatchdogArmed = false
                     prevCursorPoint = nil
@@ -5148,6 +5386,9 @@ struct SoftKvmStateMachine: Sendable {
 
             // 场景 3：向后兼容旧版 v1 crossing_mode_sync（无 kvmSymVer 与 activeFocusHostId）
             isRemoteCrossingActive = active
+            if active {
+                emergencyReclaimPausedAutoPool = false
+            }
             if state.isPooledLocalFocus {
                 ledger.poolMode = lockedOnPeer ? .pooledCursorLocked : (active ? .pooledOpen : .locked)
                 isCrossingArmedOnRemote = active && !lockedOnPeer
@@ -5187,6 +5428,7 @@ struct SoftKvmStateMachine: Sendable {
                 ledger.activeFocusHostId = ""
                 ledger.initiatorHostId = ""
                 ledger.sessionId = 0
+                clearOutboundCrossGlareToken()
                 ledger.preParkCursorPoint = nil
                 prevCursorPoint = nil
                 entryBounceGuard = nil
@@ -5201,34 +5443,54 @@ struct SoftKvmStateMachine: Sendable {
             return effects
 
         case KvmControlSyncPayload.actionEmergencyReclaim:
-            if payload.sessionId != 0 && payload.sessionId != activeSessionId {
+            let isExplicitUserTripleEsc = (payload.reason == KvmControlSyncPayload.actionEmergencyReclaim)
+                && (payload.initiatorHostId != nil || payload.initiatorOs != nil)
+            if payload.sessionId != 0,
+               let curSid = activeSessionId,
+               curSid != 0,
+               payload.sessionId != curSid,
+               !(state.isPooledLocalFocus && isExplicitUserTripleEsc) {
                 return []
             }
             let wasRemoteFocus = state.isPooledRemoteFocus
-            let wasLocalFocus = state.isPooledLocalFocus
+            let wasPooled = state.isPooled || isCrossingToggleActive || isRemoteCrossingActive || ledger.poolMode != .locked
+            let wasCursorLocked = isCursorLockedOnPeer
             let reason = payload.reason ?? "emergency_reclaim"
+            let isUserTripleEsc = (reason == KvmControlSyncPayload.actionEmergencyReclaim)
 
             var effects: [SoftKvmEffect] = [.updateOverlay(.hidden)]
             if wasRemoteFocus {
                 effects.append(.releaseLocalInput(warpTo: preferredReturnPoint))
             }
-            if wasLocalFocus {
-                let swept = controlledSweepTracker.drainSweep()
-                if !swept.keys.isEmpty || !swept.buttons.isEmpty {
-                    effects.append(.executeLocalKeyUpSweep(keys: swept.keys, buttons: swept.buttons))
-                }
+            let swept = controlledSweepTracker.drainSweep()
+            let hadHeldInputs = !swept.keys.isEmpty || !swept.buttons.isEmpty
+            if hadHeldInputs {
+                effects.append(.executeLocalKeyUpSweep(keys: swept.keys, buttons: swept.buttons))
             }
+            let localCancelled = KvmEmergencyReclaimFormatter.buildCancelledItems(
+                crossing: wasPooled,
+                cursorLocked: wasCursorLocked,
+                heldInputs: hadHeldInputs,
+                drag: hasActiveDrag
+            )
+            let mergedCancelled = KvmEmergencyReclaimFormatter.mergeCancelledItems(
+                remote: payload.cancelledItems,
+                local: localCancelled
+            )
             state = .locked
             ledger.poolMode = .locked
             ledger.activeFocusHostId = ""
             ledger.initiatorHostId = ""
             ledger.sessionId = 0
-            ledger.lastOutboundCrossUnifiedTsUs = 0
+            clearOutboundCrossGlareToken()
             ledger.preParkCursorPoint = nil
             isCrossingToggleActive = false
             isRemoteCrossingActive = false
             isCrossingArmedOnRemote = false
             remoteSessionWatchdogArmed = false
+            if isUserTripleEsc {
+                emergencyReclaimPausedAutoPool = true
+            }
             lastEmergencyReclaimAtMs = nowMs
             entryBounceGuard = nil
             resetLocalDragSeamHysteresis()
@@ -5249,7 +5511,20 @@ struct SoftKvmStateMachine: Sendable {
                     activeFocusHostId: ""
                 )))
             }
-            effects.append(.notifyEmergencyReclaim(reason: reason))
+            if isUserTripleEsc {
+                let effectiveInitiatorHostId = payload.initiatorHostId
+                    ?? payload.writerHostId
+                    ?? context.peerTopology?.hostId
+                let effectiveInitiatorOs = payload.initiatorOs ?? context.effectivePeerOs
+                effects.append(.notifyEmergencyReclaim(
+                    reason: reason,
+                    initiatorHostId: effectiveInitiatorHostId,
+                    initiatorOs: effectiveInitiatorOs,
+                    cancelledItems: mergedCancelled
+                ))
+            } else {
+                effects.append(.notifyEmergencyReclaim(reason: reason))
+            }
             return effects
 
         case KvmControlSyncPayload.actionSwitchFocusHandoff:
@@ -5290,7 +5565,7 @@ struct SoftKvmStateMachine: Sendable {
             ledger.activeFocusHostId = ""
             ledger.initiatorHostId = ""
             ledger.sessionId = 0
-            ledger.lastOutboundCrossUnifiedTsUs = 0
+            clearOutboundCrossGlareToken()
             ledger.preParkCursorPoint = nil
             ledger.poolEpochMs = epochMs
             lastCrossingSyncEpochMs = epochMs
@@ -5345,7 +5620,7 @@ struct SoftKvmStateMachine: Sendable {
                 ledger.activeFocusHostId = ""
                 ledger.initiatorHostId = ""
                 ledger.sessionId = 0
-                ledger.lastOutboundCrossUnifiedTsUs = 0
+                clearOutboundCrossGlareToken()
                 ledger.preParkCursorPoint = nil
                 ledger.poolEpochMs = epochMs
                 lastCrossingSyncEpochMs = epochMs
@@ -5392,6 +5667,7 @@ struct SoftKvmStateMachine: Sendable {
                     ledger.activeFocusHostId = ""
                     ledger.initiatorHostId = ""
                     ledger.sessionId = 0
+                    clearOutboundCrossGlareToken()
                     ledger.poolEpochMs = epochMs
                     lastCrossingSyncEpochMs = epochMs
                     isCrossingToggleActive = false
@@ -5432,6 +5708,7 @@ struct SoftKvmStateMachine: Sendable {
                     ledger.activeFocusHostId = ""
                     ledger.initiatorHostId = ""
                     ledger.sessionId = 0
+                    clearOutboundCrossGlareToken()
                     ledger.poolEpochMs = epochMs
                     lastCrossingSyncEpochMs = epochMs
                     isCrossingToggleActive = false
@@ -5500,6 +5777,7 @@ struct SoftKvmStateMachine: Sendable {
                 ledger.activeFocusHostId = ""
                 ledger.initiatorHostId = ""
                 ledger.sessionId = 0
+                clearOutboundCrossGlareToken()
                 isCrossingToggleActive = false
                 isRemoteCrossingActive = false
                 isCrossingArmedOnRemote = false
@@ -5529,6 +5807,7 @@ struct SoftKvmStateMachine: Sendable {
                 ledger.activeFocusHostId = ""
                 ledger.initiatorHostId = ""
                 ledger.sessionId = 0
+                clearOutboundCrossGlareToken()
                 ledger.poolEpochMs = epochMs
                 lastCrossingSyncEpochMs = epochMs
                 isCrossingToggleActive = false
@@ -5572,10 +5851,14 @@ struct SoftKvmStateMachine: Sendable {
 
         state = .locked
         ledger.reset()
+        clearOutboundCrossGlareToken()
         isCrossingToggleActive = false
         isRemoteCrossingActive = false
         isCrossingArmedOnRemote = false
         remoteSessionWatchdogArmed = false
+        if reason == "peer_disconnected" || reason == "link_closed" {
+            emergencyReclaimPausedAutoPool = false
+        }
         lastCrossingSyncEpochMs = 0
         lastKnownPeerIsHomogeneousOs = false
         entryBounceGuard = nil
@@ -5724,6 +6007,19 @@ struct SoftKvmStateMachine: Sendable {
 
     // MARK: - 内部辅助
 
+    private mutating func advanceSessionWatermark(_ remoteSid: UInt32) {
+        guard remoteSid > 0 else { return }
+        let candidate = (remoteSid == UInt32.max) ? UInt32.max : (remoteSid + 1)
+        if candidate > nextSessionId {
+            nextSessionId = candidate
+        }
+    }
+
+    private mutating func clearOutboundCrossGlareToken() {
+        ledger.lastOutboundCrossUnifiedTsUs = 0
+        lastOutboundCrossLocalMs = 0
+    }
+
     private mutating func allocateSessionId() -> UInt32 {
         let sid = nextSessionId
         nextSessionId = (nextSessionId == UInt32.max) ? 1 : (nextSessionId &+ 1)
@@ -5745,6 +6041,7 @@ struct SoftKvmStateMachine: Sendable {
         heldButtonsMask: UInt8? = nil,
         preserveLeftButtonInSweep: Bool = false
     ) -> [SoftKvmEffect] {
+        let prevSid: UInt32 = state.isPooledLocalFocus ? (activeSessionId ?? 0) : 0
         let sessionId = allocateSessionId()
 
         let swept = controlledSweepTracker.drainSweep()
@@ -5758,7 +6055,8 @@ struct SoftKvmStateMachine: Sendable {
         if ledger.poolMode == .locked && isCrossingToggleActive {
             ledger.poolMode = .pooledOpen
         }
-        ledger.lastOutboundCrossUnifiedTsUs = unifiedTsUs ?? (nowMs * 1_000)
+        ledger.lastOutboundCrossUnifiedTsUs = unifiedTsUs ?? 0
+        lastOutboundCrossLocalMs = nowMs > 0 ? nowMs : 0
         ledger.preParkCursorPoint = localAnchorCenter
 
         isCrossingArmedOnRemote = isLocalCrossingChannelOpen || context.isCalibrationFreeCrossActive
@@ -5781,7 +6079,8 @@ struct SoftKvmStateMachine: Sendable {
             tsMs: nowMs,
             unifiedTsUs: unifiedTsUs,
             leaseOwnerHostId: leaseOwnerHostId,
-            heldButtonsMask: heldButtonsMask
+            heldButtonsMask: heldButtonsMask,
+            prevSessionId: prevSid != 0 ? prevSid : nil
         )
         let initialKeepalive = makeBatch(
             sessionId: sessionId,
