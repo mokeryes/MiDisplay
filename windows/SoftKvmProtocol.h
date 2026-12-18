@@ -4843,7 +4843,8 @@ namespace SoftKvm
             {
                 if (!IsEffectiveCrossingOpen())
                 {
-                    // PooledCursorLocked 态冻结接缝穿越与边缘辉光
+                    // PooledCursorLocked 态冻结接缝穿越与边缘辉光（但持续更新防反弹空间清除状态）
+                    ObserveBounceGuard(prevPt, cursorX, cursorY, pushDx, pushDy, effectiveNowMs);
                     ResetLocalDragSeamHysteresis();
                     SetVisual(fx, MakeHiddenVisual());
                     m_hasLastCursor = true;

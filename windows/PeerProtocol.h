@@ -2821,7 +2821,7 @@ namespace PeerProtocol
 
             int const locOs = normOs(localOs);
             int const prOs = peerOs.has_value() ? normOs(*peerOs) : 0;
-            if (peerOs.has_value() && locOs != prOs)
+            if (locOs != 0 && prOs != 0 && locOs != prOs)
             {
                 if (locOs == 1) return true;  // 异构配对：Mac 固定为权威基准轴
                 if (prOs == 1) return false;
@@ -2851,19 +2851,6 @@ namespace PeerProtocol
                 return localMonoUs;
             }
             return localMonoUs + m_peerMinusLocalOffsetUs;
-        }
-
-        int64_t LocalToUnifiedUs(
-            int64_t localMonoUs,
-            std::string_view localOs,
-            std::string_view peerOs,
-            std::string_view localHostId,
-            std::string_view peerHostId) const noexcept
-        {
-            std::optional<std::string_view> peerOsOpt = peerOs.empty()
-                ? std::nullopt
-                : std::optional<std::string_view>(peerOs);
-            return LocalToUnifiedUs(localMonoUs, localOs, peerOsOpt, localHostId, peerHostId);
         }
 
         int64_t PeerRawToUnifiedUs(
