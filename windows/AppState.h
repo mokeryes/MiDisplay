@@ -195,15 +195,15 @@ public:
     void CancelFileTransfer(uint32_t slotId = 0);
     void DismissTransferCapsule(uint32_t slotId = 0);
 
-    // —— 跨屏键鼠共享 (Soft KVM Toggle) ——
+    // —— 跨屏键鼠共享 (Soft KVM Symmetric v2) ——
     void StartSoftKvm();
     void ReloadSoftKvmConfig();
-    void HandleSoftKvmRoleSynced(SoftKvm::KvmRole role, std::string const& controllerHostId, int64_t roleUpdatedAtMs);
     void SetElevatedStartupTaskEnabled(bool enabled);
     void SetInputServiceEnabled(bool enabled);
     void UpdateInputService();
     void AllowFirewallRules();
     void ToggleKvmCrossing();
+    void ToggleKvmCursorLock();
     void ReclaimKvmCursor();
     bool KvmCrossingActive() const noexcept;
     bool KvmCursorLockedOnPeer() const noexcept;
