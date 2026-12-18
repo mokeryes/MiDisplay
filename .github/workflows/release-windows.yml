@@ -216,6 +216,7 @@ jobs:
         shell: pwsh
         env:
           PACKAGE_VERSION: ${{ steps.version.outputs.value }}
+          MIDISPLAY_SKIP_FIRST_RUN_UAC: "1"
         run: ./windows/tests/InstallerSmoke.ps1 -SetupPath "$pwd/windows/dist/MiDisplay-$env:PACKAGE_VERSION-Windows-x64-Setup.exe"
 
       - name: Upload packages

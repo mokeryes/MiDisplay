@@ -127,6 +127,7 @@ namespace TrayProtocol
         ReclaimKvmCursor,           // 托盘一键强制收回锁定在被控端的光标至主控端
         SetInputServiceEnabled,     // value: 0/1（系统输入服务：设备管理器 / PIN / UAC，热插拔生效）
         UpdateInputService,         // 一键更新已安装的系统输入服务
+        AllowFirewallRules,         // 一键放行 Windows 防火墙协同端口（UDP 49527 / TCP 49528-49529）
         Exit
     };
 
@@ -546,6 +547,8 @@ namespace TrayProtocol
         uint8_t kvmInputServiceUpdateState{ 0 }; // 0=NotInstalled, 1=UpToDate, 2=CompatibleUpdateAvailable, 3=IncompatibleUpdateRequired
         bool kvmInputServiceBusy{ false };
         bool kvmUipiBlockedHint{ false };
+        bool kvmFirewallAllowed{ false };
+        bool kvmFirewallBusy{ false };
 
         // —— 方案 #1 实屏红/蓝光晕校准会话状态（严格 POD）——
         bool screenCalibrationActive{ false };

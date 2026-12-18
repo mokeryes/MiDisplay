@@ -31,6 +31,7 @@ namespace
     constexpr wchar_t kClipboardSyncEnabledValue[] = L"ClipboardSyncEnabled";
     constexpr wchar_t kDefaultPasteDirectoryValue[] = L"DefaultPasteDirectory";
     constexpr wchar_t kSoftKvmJsonValue[] = L"SoftKvmJson";
+    constexpr wchar_t kFirstRunSystemAuthPromptedValue[] = L"FirstRunSystemAuthPrompted";
 
     std::optional<std::wstring> ReadRegistryStringFrom(wchar_t const* subKey, wchar_t const* valueName)
     {
@@ -923,4 +924,15 @@ bool Config::SaveSoftKvmConfig(SoftKvm::SoftKvmConfig const& config)
     normalized.swapCmdCtrl = true;
     auto encoded = SoftKvm::SerializeSoftKvmConfigJson(normalized);
     return WriteRegistryString(kSoftKvmJsonValue, Util::Utf8ToWide(encoded));
+}
+
+bool Config::FirstRunSystemAuthPrompted()
+{
+    EnsureLegacyRegistryMigrated();
+    return ReadRegistryDwordFrom(kRegistryPath, kFirstRunSystemAuthPromptedValue).value_or(0) != 0;
+}
+
+bool Config::SetFirstRunSystemAuthPrompted(bool prompted)
+{
+    return WriteRegistryDword(kFirstRunSystemAuthPromptedValue, prompted ? 1 : 0);
 }

@@ -142,6 +142,7 @@
     <ClInclude Include="DdcProtocol.h" />
     <ClInclude Include="Device.h" />
     <ClInclude Include="DiagnosticReportBuilder.h" />
+    <ClInclude Include="FirewallHelper.h" />
     <ClInclude Include="GlobalHotkeys.h" />
     <ClInclude Include="HidKeyMap.h" />
     <ClInclude Include="HotkeyConfig.h" />

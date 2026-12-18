@@ -191,9 +191,9 @@ begin
   ServiceExe := ExpandConstant('{commonpf}\MiDisplayService\MiDisplayInputService.exe');
   if not FileExists(ServiceExe) then
     Exit;
-  { Best-effort silent uninstall; never block app uninstall if UAC is cancelled or service removal fails. }
+  { Best-effort uninstall; GUI subsystem has no console window, avoid SW_HIDE heuristic on runas. }
   ShellExec('runas', ServiceExe, '--uninstall-service', ExpandConstant('{tmp}'),
-    SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    SW_SHOWNORMAL, ewWaitUntilTerminated, ResultCode);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

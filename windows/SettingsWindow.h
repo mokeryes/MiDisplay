@@ -125,6 +125,7 @@ private:
     void StartLanScan();
     void RebuildMonitorsPane();
     void RebuildMonitorsArrangeCard();
+    void RebuildLocalSeamWarpCard();
     std::wstring BuildArrangeCanvasSignature() const;
     void RebuildSidebar();
     void RebuildMonitorDetail();
@@ -166,7 +167,6 @@ private:
 
     // 页签 2：多机协同（零配对码附近设备 + 多信任快速切换 + 防火墙一键放行 + 键鼠/剪贴板/文件控制）
     void RebuildSynergyPane();
-    void RunFirewallAllowAsync();
     void SyncCanvasDisplaysFromSnapshot();
     void RenderUnifiedCanvas();
     void UpdateUnifiedCanvasPositionsAndSeams();
@@ -249,6 +249,8 @@ private:
     bool m_hasAutoScanned{ false };
 
     winrt::Microsoft::UI::Xaml::Controls::Grid m_monitorsCanvasCardHost{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::Grid m_localSeamWarpCardHost{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::Border m_localSeamWarpRecBadge{ nullptr };
     std::wstring m_lastArrangeCanvasSig;
     bool m_xiaomiWirelessAddExpanded{ false };
 
@@ -325,9 +327,6 @@ private:
     // 双机协同控件与全屏画布交互状态 (Synergy v2)
     std::wstring m_lastSynergySig;
     bool m_manualIpExpanded{ false };
-    bool m_firewallAllowBusy{ false };
-    bool m_firewallAllowIsError{ false };
-    std::wstring m_firewallAllowStatus;
     winrt::Microsoft::UI::Xaml::Controls::TextBox m_peerManualIpField{ nullptr };
     LiquidGlass::InkToggle m_clipboardSyncToggle{};
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_defaultPasteDirText{ nullptr };
