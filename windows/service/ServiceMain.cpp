@@ -4,9 +4,12 @@
 #include <aclapi.h>
 #include <knownfolders.h>
 #include <objbase.h>
+#include <oleauto.h>
+#include <netfw.h>
 #include <sddl.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <taskschd.h>
 #include <wtsapi32.h>
 
 #include <algorithm>
@@ -24,11 +27,30 @@ namespace
 
     constexpr wchar_t kInstallDirName[] = L"MiDisplayService";
     constexpr wchar_t kInstalledExeName[] = L"MiDisplayInputService.exe";
+    constexpr std::array<wchar_t const*, 3> kRuntimeDllNames = {
+        L"vcruntime140.dll",
+        L"vcruntime140_1.dll",
+        L"msvcp140.dll",
+    };
     constexpr wchar_t kProtectedDirSddl[] = L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)";
     constexpr wchar_t kProtectedFileSddl[] = L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;BU)";
     constexpr wchar_t kProtectedEventSddl[] = L"D:P(A;;GA;;;SY)(A;;GA;;;BA)";
     constexpr wchar_t kServiceDescription[] =
         L"Provides elevated UIAccess and secure-desktop input injection and hook relay for MiDisplay Soft KVM.";
+
+    constexpr wchar_t kFirewallGrouping[] = L"MiDisplay";
+    constexpr wchar_t kFirewallRuleDiscoveryName[] = L"MiDisplay Discovery (UDP 49527)";
+    constexpr wchar_t kFirewallRuleDiscoveryDesc[] =
+        L"Allow MiDisplay LAN and direct-link peer discovery on UDP port 49527.";
+    constexpr wchar_t kFirewallRuleDiscoveryPorts[] = L"49527";
+    constexpr wchar_t kFirewallRuleSynergyName[] = L"MiDisplay Synergy (TCP 49528-49529)";
+    constexpr wchar_t kFirewallRuleSynergyDesc[] =
+        L"Allow MiDisplay Soft KVM control and transfer channels on TCP ports 49528-49529.";
+    constexpr wchar_t kFirewallRuleSynergyPorts[] = L"49528-49529";
+    constexpr std::array<wchar_t const*, 2> kLegacyFirewallRuleNames = {
+        L"MiDisplay Synergy UDP 49527",
+        L"MiDisplay Synergy TCP 49528-49529",
+    };
 
     constexpr DWORD kServiceStopWaitMs = 10000u;
     constexpr DWORD kServiceStartWaitMs = 10000u;
@@ -169,34 +191,356 @@ namespace
         return ok;
     }
 
-    void DeleteLegacyScheduledTaskSilent()
+    class ScopedComInit
     {
-        wchar_t sysDir[MAX_PATH]{};
-        UINT const n = GetSystemDirectoryW(sysDir, static_cast<UINT>(std::size(sysDir)));
-        std::wstring schtasksExe = (n > 0u && n < std::size(sysDir))
-            ? (std::wstring(sysDir, n) + L"\\schtasks.exe")
-            : L"schtasks.exe";
-
-        std::wstring cmdLine = L"\"" + schtasksExe + L"\" /Delete /TN \"MiDisplayElevated\" /F";
-        STARTUPINFOW si{};
-        si.cb = sizeof(si);
-        PROCESS_INFORMATION pi{};
-        if (CreateProcessW(
-                schtasksExe.c_str(),
-                cmdLine.data(),
-                nullptr,
-                nullptr,
-                FALSE,
-                CREATE_NO_WINDOW,
-                nullptr,
-                nullptr,
-                &si,
-                &pi) != FALSE)
+    public:
+        ScopedComInit() noexcept
         {
-            WaitForSingleObject(pi.hProcess, 5000u);
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
+            HRESULT const hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            if (hr == S_OK || hr == S_FALSE)
+            {
+                ok_ = true;
+                shouldUninit_ = true;
+            }
+            else if (hr == RPC_E_CHANGED_MODE)
+            {
+                ok_ = true;
+                shouldUninit_ = false;
+            }
         }
+
+        ~ScopedComInit() noexcept
+        {
+            if (shouldUninit_)
+            {
+                CoUninitialize();
+            }
+        }
+
+        ScopedComInit(ScopedComInit const&) = delete;
+        ScopedComInit& operator=(ScopedComInit const&) = delete;
+
+        bool Ok() const noexcept { return ok_; }
+
+    private:
+        bool ok_{ false };
+        bool shouldUninit_{ false };
+    };
+
+    class ScopedBstr
+    {
+    public:
+        explicit ScopedBstr(wchar_t const* text) noexcept
+            : value_(text != nullptr ? SysAllocString(text) : nullptr)
+        {
+        }
+
+        ~ScopedBstr() noexcept
+        {
+            if (value_ != nullptr)
+            {
+                SysFreeString(value_);
+                value_ = nullptr;
+            }
+        }
+
+        ScopedBstr(ScopedBstr const&) = delete;
+        ScopedBstr& operator=(ScopedBstr const&) = delete;
+
+        BSTR Get() const noexcept { return value_; }
+        explicit operator bool() const noexcept { return value_ != nullptr; }
+
+    private:
+        BSTR value_{ nullptr };
+    };
+
+    template <typename T>
+    class ScopedComPtr
+    {
+    public:
+        ScopedComPtr() noexcept = default;
+        ~ScopedComPtr() noexcept { Reset(); }
+
+        ScopedComPtr(ScopedComPtr const&) = delete;
+        ScopedComPtr& operator=(ScopedComPtr const&) = delete;
+
+        void Reset() noexcept
+        {
+            if (ptr_ != nullptr)
+            {
+                ptr_->Release();
+                ptr_ = nullptr;
+            }
+        }
+
+        T** Put() noexcept
+        {
+            Reset();
+            return &ptr_;
+        }
+
+        T* Get() const noexcept { return ptr_; }
+        T* operator->() const noexcept { return ptr_; }
+        explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+    private:
+        T* ptr_{ nullptr };
+    };
+
+    bool RemoveFirewallRuleByName(INetFwRules* pRules, wchar_t const* ruleName) noexcept
+    {
+        if (pRules == nullptr || ruleName == nullptr || *ruleName == L'\0')
+        {
+            return false;
+        }
+        ScopedBstr const bstrName(ruleName);
+        if (!bstrName)
+        {
+            return false;
+        }
+
+        // 先通过 Item() 探测规则是否存在再调用 Remove()，既清理可能重复项又避免不存在时循环
+        for (int attempt = 0; attempt < 16; ++attempt)
+        {
+            ScopedComPtr<INetFwRule> existing;
+            HRESULT const findHr = pRules->Item(bstrName.Get(), existing.Put());
+            if (FAILED(findHr) || !existing)
+            {
+                return true;
+            }
+            existing.Reset();
+            HRESULT const removeHr = pRules->Remove(bstrName.Get());
+            if (FAILED(removeHr))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool UpsertFirewallInboundRule(
+        INetFwRules* pRules,
+        wchar_t const* ruleName,
+        wchar_t const* description,
+        NET_FW_IP_PROTOCOL protocol,
+        wchar_t const* localPorts) noexcept
+    {
+        if (pRules == nullptr || ruleName == nullptr || localPorts == nullptr)
+        {
+            return false;
+        }
+
+        // 先移除同名旧规则，保证幂等更新且不遗留旧配置字段
+        (void)RemoveFirewallRuleByName(pRules, ruleName);
+
+        ScopedComPtr<INetFwRule> rule;
+        HRESULT hr = CoCreateInstance(
+            CLSID_NetFwRule,
+            nullptr,
+            CLSCTX_INPROC_SERVER,
+            IID_INetFwRule,
+            reinterpret_cast<void**>(rule.Put()));
+        if (FAILED(hr) || !rule)
+        {
+            return false;
+        }
+
+        ScopedBstr const bstrName(ruleName);
+        ScopedBstr const bstrDesc(description != nullptr ? description : L"");
+        ScopedBstr const bstrGroup(kFirewallGrouping);
+        ScopedBstr const bstrPorts(localPorts);
+        if (!bstrName || !bstrDesc || !bstrGroup || !bstrPorts)
+        {
+            return false;
+        }
+
+        // Windows Firewall COM 规定必须先设置 Protocol 再设置 LocalPorts
+        hr = rule->put_Name(bstrName.Get());
+        if (FAILED(hr)) return false;
+        hr = rule->put_Description(bstrDesc.Get());
+        if (FAILED(hr)) return false;
+        hr = rule->put_Grouping(bstrGroup.Get());
+        if (FAILED(hr)) return false;
+        hr = rule->put_Protocol(static_cast<LONG>(protocol));
+        if (FAILED(hr)) return false;
+        hr = rule->put_LocalPorts(bstrPorts.Get());
+        if (FAILED(hr)) return false;
+        hr = rule->put_Direction(NET_FW_RULE_DIR_IN);
+        if (FAILED(hr)) return false;
+        hr = rule->put_Action(NET_FW_ACTION_ALLOW);
+        if (FAILED(hr)) return false;
+        hr = rule->put_Profiles(static_cast<long>(NET_FW_PROFILE2_ALL));
+        if (FAILED(hr)) return false;
+        hr = rule->put_Enabled(VARIANT_TRUE);
+        if (FAILED(hr)) return false;
+
+        hr = pRules->Add(rule.Get());
+        return SUCCEEDED(hr);
+    }
+
+    bool AllowFirewallRules() noexcept
+    {
+        ScopedComInit com;
+        if (!com.Ok())
+        {
+            return false;
+        }
+
+        ScopedComPtr<INetFwPolicy2> policy;
+        HRESULT hr = CoCreateInstance(
+            CLSID_NetFwPolicy2,
+            nullptr,
+            CLSCTX_INPROC_SERVER,
+            IID_INetFwPolicy2,
+            reinterpret_cast<void**>(policy.Put()));
+        if (FAILED(hr) || !policy)
+        {
+            return false;
+        }
+
+        ScopedComPtr<INetFwRules> rules;
+        hr = policy->get_Rules(rules.Put());
+        if (FAILED(hr) || !rules)
+        {
+            return false;
+        }
+
+        for (wchar_t const* legacyName : kLegacyFirewallRuleNames)
+        {
+            (void)RemoveFirewallRuleByName(rules.Get(), legacyName);
+        }
+
+        bool const okDiscovery = UpsertFirewallInboundRule(
+            rules.Get(),
+            kFirewallRuleDiscoveryName,
+            kFirewallRuleDiscoveryDesc,
+            NET_FW_IP_PROTOCOL_UDP,
+            kFirewallRuleDiscoveryPorts);
+        bool const okSynergy = UpsertFirewallInboundRule(
+            rules.Get(),
+            kFirewallRuleSynergyName,
+            kFirewallRuleSynergyDesc,
+            NET_FW_IP_PROTOCOL_TCP,
+            kFirewallRuleSynergyPorts);
+        return okDiscovery && okSynergy;
+    }
+
+    bool RemoveFirewallRules() noexcept
+    {
+        ScopedComInit com;
+        if (!com.Ok())
+        {
+            return false;
+        }
+
+        ScopedComPtr<INetFwPolicy2> policy;
+        HRESULT hr = CoCreateInstance(
+            CLSID_NetFwPolicy2,
+            nullptr,
+            CLSCTX_INPROC_SERVER,
+            IID_INetFwPolicy2,
+            reinterpret_cast<void**>(policy.Put()));
+        if (FAILED(hr) || !policy)
+        {
+            return false;
+        }
+
+        ScopedComPtr<INetFwRules> rules;
+        hr = policy->get_Rules(rules.Put());
+        if (FAILED(hr) || !rules)
+        {
+            return false;
+        }
+
+        bool ok = true;
+        ok = RemoveFirewallRuleByName(rules.Get(), kFirewallRuleDiscoveryName) && ok;
+        ok = RemoveFirewallRuleByName(rules.Get(), kFirewallRuleSynergyName) && ok;
+        for (wchar_t const* legacyName : kLegacyFirewallRuleNames)
+        {
+            (void)RemoveFirewallRuleByName(rules.Get(), legacyName);
+        }
+        return ok;
+    }
+
+    void DeleteLegacyScheduledTaskSilent() noexcept
+    {
+        ScopedComInit com;
+        if (!com.Ok())
+        {
+            return;
+        }
+
+        ScopedComPtr<ITaskService> taskService;
+        HRESULT hr = CoCreateInstance(
+            CLSID_TaskScheduler,
+            nullptr,
+            CLSCTX_INPROC_SERVER,
+            IID_ITaskService,
+            reinterpret_cast<void**>(taskService.Put()));
+        if (FAILED(hr) || !taskService)
+        {
+            return;
+        }
+
+        VARIANT emptyVar{};
+        VariantInit(&emptyVar);
+        hr = taskService->Connect(emptyVar, emptyVar, emptyVar, emptyVar);
+        if (FAILED(hr))
+        {
+            return;
+        }
+
+        ScopedBstr const rootPath(L"\\");
+        ScopedComPtr<ITaskFolder> rootFolder;
+        if (!rootPath
+            || FAILED(taskService->GetFolder(rootPath.Get(), rootFolder.Put()))
+            || !rootFolder)
+        {
+            return;
+        }
+
+        ScopedBstr const taskName(L"MiDisplayElevated");
+        if (taskName)
+        {
+            // 原生 COM 静默删除遗留计划任务，任务不存在时忽略错误
+            (void)rootFolder->DeleteTask(taskName.Get(), 0);
+        }
+    }
+
+    bool AtomicCopyFileWithProtectedSddl(std::wstring const& srcPath, std::wstring const& dstPath)
+    {
+        std::wstring const tmpPath = dstPath + L".tmp";
+        DeleteFileW(tmpPath.c_str());
+        if (CopyFileW(srcPath.c_str(), tmpPath.c_str(), FALSE) == FALSE)
+        {
+            return false;
+        }
+        if (!ApplyProtectedSddlToPath(tmpPath, kProtectedFileSddl))
+        {
+            DeleteFileW(tmpPath.c_str());
+            return false;
+        }
+
+        bool moved = false;
+        for (int attempt = 0; attempt < 20; ++attempt)
+        {
+            if (MoveFileExW(
+                    tmpPath.c_str(),
+                    dstPath.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE)
+            {
+                moved = true;
+                break;
+            }
+            Sleep(150u);
+        }
+        if (!moved)
+        {
+            DeleteFileW(tmpPath.c_str());
+            return false;
+        }
+
+        return ApplyProtectedSddlToPath(dstPath, kProtectedFileSddl);
     }
 
     bool EnableTokenPrivilege(HANDLE hToken, wchar_t const* privilegeName) noexcept
@@ -434,6 +778,30 @@ namespace
             return 12;
         }
 
+        // 5b. 若源可执行文件同目录存在 MSVC /MD 运行库 DLL，一并原子复制至受保护服务目录
+        std::wstring const selfDir = GetDirectoryPart(selfExe);
+        if (!selfDir.empty() && !EqualsIgnoreCaseWide(selfDir, installDir))
+        {
+            for (wchar_t const* dllName : kRuntimeDllNames)
+            {
+                std::wstring const srcDll = selfDir + L"\\" + dllName;
+                DWORD const srcAttrs = GetFileAttributesW(srcDll.c_str());
+                if (srcAttrs == INVALID_FILE_ATTRIBUTES
+                    || (srcAttrs & FILE_ATTRIBUTE_DIRECTORY) != 0u
+                    || (srcAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u)
+                {
+                    continue;
+                }
+                std::wstring const dstDll = installDir + L"\\" + dllName;
+                if (!AtomicCopyFileWithProtectedSddl(srcDll, dstDll))
+                {
+                    if (hExisting != nullptr) CloseServiceHandle(hExisting);
+                    CloseServiceHandle(hScm);
+                    return 19;
+                }
+            }
+        }
+
         // 6. 使用 BCrypt 计算已安装二进制的 64 字符小写十六进制 SHA-256
         std::string sha256Hex;
         if (!ComputeFileSha256Hex(installedExe, sha256Hex) || sha256Hex.size() != kSha256HexBytes)
@@ -580,41 +948,55 @@ namespace
         // 2. 删除注册表项 HKLM\SOFTWARE\MiDisplay\InputService
         RegDeleteTreeW(HKEY_LOCAL_MACHINE, kRegistrySubKey);
 
-        // 3. 删除安装文件与目录（若正从安装目录自身执行，标记重启删除兜底）
+        // 3. 删除安装文件、同目录运行库 DLL 与目录（若正从安装目录自身执行或文件被占用，标记重启删除兜底）
         std::wstring installDir;
         std::wstring installedExe;
         if (GetInstallPaths(installDir, installedExe))
         {
-            std::wstring const tmpExe = installedExe + L".tmp";
-            DeleteFileW(tmpExe.c_str());
+            std::wstring const selfExe = GetSelfExecutablePath();
+            std::wstring const selfDir = GetDirectoryPart(selfExe);
+            bool const runningFromInstallDir = !selfDir.empty() && EqualsIgnoreCaseWide(selfDir, installDir);
 
-            bool exeDeleted = false;
-            if (GetFileAttributesW(installedExe.c_str()) == INVALID_FILE_ATTRIBUTES)
-            {
-                exeDeleted = true;
-            }
-            else if (EqualsIgnoreCaseWide(GetSelfExecutablePath(), installedExe))
-            {
-                // 若卸载进程自身正是 Program Files 内的已安装副本，Windows 不允许运行中自删，直接交由重启清理避免 2.25s 空等
-                exeDeleted = false;
-            }
-            else
-            {
-                for (int attempt = 0; attempt < 15; ++attempt)
+            auto deleteOrScheduleReboot = [](std::wstring const& filePath, bool skipImmediateRetry) -> bool {
+                std::wstring const tmpPath = filePath + L".tmp";
+                DeleteFileW(tmpPath.c_str());
+
+                if (GetFileAttributesW(filePath.c_str()) == INVALID_FILE_ATTRIBUTES)
                 {
-                    if (DeleteFileW(installedExe.c_str()) != FALSE
-                        || GetLastError() == ERROR_FILE_NOT_FOUND)
+                    return true;
+                }
+                if (!skipImmediateRetry)
+                {
+                    for (int attempt = 0; attempt < 15; ++attempt)
                     {
-                        exeDeleted = true;
-                        break;
+                        if (DeleteFileW(filePath.c_str()) != FALSE
+                            || GetLastError() == ERROR_FILE_NOT_FOUND)
+                        {
+                            return true;
+                        }
+                        Sleep(150u);
                     }
-                    Sleep(150u);
+                }
+                MoveFileExW(filePath.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+                return false;
+            };
+
+            // 若卸载进程自身正是 Program Files 内的已安装副本，Windows 不允许运行中自删，直接交由重启清理避免空等
+            bool allDeleted = deleteOrScheduleReboot(
+                installedExe,
+                EqualsIgnoreCaseWide(selfExe, installedExe));
+
+            for (wchar_t const* dllName : kRuntimeDllNames)
+            {
+                std::wstring const dllPath = installDir + L"\\" + dllName;
+                if (!deleteOrScheduleReboot(dllPath, runningFromInstallDir))
+                {
+                    allDeleted = false;
                 }
             }
 
-            if (!exeDeleted)
+            if (!allDeleted)
             {
-                MoveFileExW(installedExe.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
                 MoveFileExW(installDir.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
             }
             else if (GetFileAttributesW(installDir.c_str()) != INVALID_FILE_ATTRIBUTES)
@@ -630,7 +1012,8 @@ namespace
             }
         }
 
-        // 4. 顺手静默清理遗留 MiDisplayElevated 计划任务
+        // 4. 顺手静默清理防火墙放行规则与遗留 MiDisplayElevated 计划任务
+        (void)RemoveFirewallRules();
         DeleteLegacyScheduledTaskSilent();
         return 0;
     }
@@ -1049,16 +1432,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
         return 2;
     }
 
-    enum class RunMode
-    {
-        None,
-        Service,
-        InstallService,
-        UninstallService,
-        Helper,
-    };
-
-    RunMode mode = RunMode::None;
+    bool flagService = false;
+    bool flagInstallService = false;
+    bool flagUninstallService = false;
+    bool flagHelper = false;
+    bool flagAllowFirewall = false;
+    bool flagRemoveFirewall = false;
     std::wstring clientExePath;
     bool hasSessionArg = false;
     uint32_t sessionId = 0u;
@@ -1069,19 +1448,27 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
         std::wstring_view const arg(argv[i]);
         if (arg == L"--service")
         {
-            mode = RunMode::Service;
+            flagService = true;
         }
         else if (arg == L"--install-service")
         {
-            mode = RunMode::InstallService;
+            flagInstallService = true;
         }
         else if (arg == L"--uninstall-service")
         {
-            mode = RunMode::UninstallService;
+            flagUninstallService = true;
         }
         else if (arg == L"--helper")
         {
-            mode = RunMode::Helper;
+            flagHelper = true;
+        }
+        else if (arg == L"--allow-firewall")
+        {
+            flagAllowFirewall = true;
+        }
+        else if (arg == L"--remove-firewall")
+        {
+            flagRemoveFirewall = true;
         }
         else if (arg == L"--client-exe" && (i + 1) < argc)
         {
@@ -1108,18 +1495,41 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
 
     LocalFree(argv);
 
-    switch (mode)
+    if (flagService)
     {
-    case RunMode::Service:
         return RunScmService();
+    }
 
-    case RunMode::InstallService:
-        return RunInstallService(clientExePath);
+    if (flagInstallService)
+    {
+        int const installRc = RunInstallService(clientExePath);
+        if (installRc != 0)
+        {
+            return installRc;
+        }
+        if (flagAllowFirewall)
+        {
+            (void)AllowFirewallRules();
+        }
+        return 0;
+    }
 
-    case RunMode::UninstallService:
+    if (flagUninstallService)
+    {
         return RunUninstallService();
+    }
 
-    case RunMode::Helper:
+    if (flagAllowFirewall)
+    {
+        return AllowFirewallRules() ? 0 : 20;
+    }
+
+    if (flagRemoveFirewall)
+    {
+        return RemoveFirewallRules() ? 0 : 21;
+    }
+
+    if (flagHelper)
     {
         if (!hasSessionArg)
         {
@@ -1137,8 +1547,5 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
         return runtime.Run();
     }
 
-    case RunMode::None:
-    default:
-        return 2;
-    }
+    return 2;
 }

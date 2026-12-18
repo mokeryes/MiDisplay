@@ -40,6 +40,10 @@ namespace MiDisplay::InputService
     // 固定容量 SPSC 无锁环形队列（生产者 = HookThread，消费者 = PipeIoThread）。
     // 队列接近满时优先丢弃鼠标移动事件，为按键 / 按钮 / Toggle / 3xEsc 保留 64 槽位；
     // 彻底零锁、零阻塞、零动态分配。
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 4324)
+#endif
     class HookEventRingBuffer
     {
     public:
@@ -102,11 +106,18 @@ namespace MiDisplay::InputService
         alignas(64) std::atomic<uint64_t> dropped_{ 0u };
         std::array<HookEvent, kCapacity> buffer_{};
     };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
     // Session-N SYSTEM + TokenUIAccess=1 无界面三线程助手运行时：
     // 1. PipeIoThread：异步 OVERLAPPED Named Pipe 服务 + 进程/会话/白名单路径鉴权 + 断连自愈
     // 2. InjectThread (THREAD_PRIORITY_HIGHEST)：严格零窗口零钩子，安全 SetThreadDesktop + 批量 SendInput + 同桌面 GetCursorPos
-    // 3. DesktopWatcher + 动态重建 HookThread (THREAD_PRIORITY_TIME_CRITICAL)：40ms 桌面切换探测 + 零阻塞无锁低级钩子中继
+    // 3. DesktopWatcher + 动态重建 HookThread (THREAD_PRIORITY_TIME_CRITICAL)：客户端连接后按需桌面切换探测 + 零阻塞无锁低级钩子中继
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 4324)
+#endif
     class InputHelperRuntime
     {
     public:
@@ -240,4 +251,7 @@ namespace MiDisplay::InputService
         std::thread injectThread_;
         std::thread desktopWatcherThread_;
     };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 } // namespace MiDisplay::InputService

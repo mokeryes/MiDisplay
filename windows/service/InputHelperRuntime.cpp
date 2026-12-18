@@ -49,7 +49,11 @@ namespace MiDisplay::InputService
             HDESK hDesk = OpenInputDesktop(
                 0,
                 FALSE,
-                DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_SWITCHDESKTOP | GENERIC_ALL);
+                DESKTOP_READOBJECTS
+                    | DESKTOP_WRITEOBJECTS
+                    | DESKTOP_HOOKCONTROL
+                    | DESKTOP_JOURNALPLAYBACK
+                    | DESKTOP_SWITCHDESKTOP);
             if (hDesk == nullptr)
             {
                 hDesk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS);
@@ -515,11 +519,9 @@ namespace MiDisplay::InputService
             }
         }
 
-        std::string initDeskName;
-        DesktopKind initDeskKind = DesktopKind::Unknown;
-        bool const initDeskOk = ProbeInputDesktopName(initDeskName, initDeskKind);
-        currentDesktopKind_.store(static_cast<uint8_t>(initDeskKind), std::memory_order_release);
-        currentDesktopAttached_.store(initDeskOk, std::memory_order_release);
+        // 空闲阶段严禁预先探测输入桌面或轮询 Winlogon；待已鉴权客户端连入后再按需探测
+        currentDesktopKind_.store(static_cast<uint8_t>(DesktopKind::Unknown), std::memory_order_release);
+        currentDesktopAttached_.store(false, std::memory_order_release);
 
         hInternalStopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         hInjectWorkEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -931,6 +933,15 @@ namespace MiDisplay::InputService
                 return false;
             }
 
+            if (!currentDesktopAttached_.load(std::memory_order_acquire))
+            {
+                std::string deskName;
+                DesktopKind deskKind = DesktopKind::Unknown;
+                bool const deskOk = ProbeInputDesktopName(deskName, deskKind);
+                currentDesktopKind_.store(static_cast<uint8_t>(deskKind), std::memory_order_release);
+                currentDesktopAttached_.store(deskOk, std::memory_order_release);
+            }
+
             HelloAckPayload ack{};
             ack.protocolVersion = kProtocolVersion;
             ack.helperPid = GetCurrentProcessId();
@@ -1080,6 +1091,7 @@ namespace MiDisplay::InputService
     void InputHelperRuntime::OnClientDisconnected()
     {
         clientConnected_.store(false, std::memory_order_release);
+        currentDesktopAttached_.store(false, std::memory_order_release);
 
         // 1. 立即将共享捕获策略复位为 Idle（关闭钩子与光标锁定）
         {
@@ -1258,6 +1270,7 @@ namespace MiDisplay::InputService
 
                 clientConnected_.store(true, std::memory_order_release);
                 emergencyUnlockPending_.store(false, std::memory_order_release);
+                SetEvent(hHookControlEvent_);
 
                 OVERLAPPED ovRead{};
                 ovRead.hEvent = hReadEvent;
@@ -1897,13 +1910,36 @@ namespace MiDisplay::InputService
             }
         }
 
-        // 退出收尾：确保无残余按键卡住或光标锁定
-        AttachInjectThreadToCurrentInputDesktop(hAttachedDesk, attachedDeskName, attachedKind, isAttached);
-        ClipCursor(nullptr);
-        uint32_t okCnt = 0;
-        uint32_t failCnt = 0;
-        uint32_t maxUs = 0;
-        ExecuteKeyUpSweep(pressedHidKeys, pressedMouseButtons, okCnt, failCnt, maxUs);
+        // 退出收尾：仅在曾附着桌面或存在未释放按键时执行清理，空闲启停零桌面调用
+        bool anyPressed = false;
+        for (bool const pressed : pressedHidKeys)
+        {
+            if (pressed)
+            {
+                anyPressed = true;
+                break;
+            }
+        }
+        if (!anyPressed)
+        {
+            for (bool const pressed : pressedMouseButtons)
+            {
+                if (pressed)
+                {
+                    anyPressed = true;
+                    break;
+                }
+            }
+        }
+        if (isAttached || anyPressed)
+        {
+            AttachInjectThreadToCurrentInputDesktop(hAttachedDesk, attachedDeskName, attachedKind, isAttached);
+            ClipCursor(nullptr);
+            uint32_t okCnt = 0;
+            uint32_t failCnt = 0;
+            uint32_t maxUs = 0;
+            ExecuteKeyUpSweep(pressedHidKeys, pressedMouseButtons, okCnt, failCnt, maxUs);
+        }
 
         if (hOriginalDesk != nullptr)
         {
@@ -1986,6 +2022,36 @@ namespace MiDisplay::InputService
 
         while (!stopRequested_.load(std::memory_order_acquire))
         {
+            if (!clientConnected_.load(std::memory_order_acquire))
+            {
+                if (hookThread_.joinable())
+                {
+                    StopHookThreadLocked();
+                }
+                hasBaseline = false;
+                lastDeskName.clear();
+                lastDeskKind = DesktopKind::Unknown;
+                lastDeskAttached = false;
+                lastSessionLocked = false;
+
+                if (stopRequested_.load(std::memory_order_acquire))
+                {
+                    break;
+                }
+                if (clientConnected_.load(std::memory_order_acquire))
+                {
+                    continue;
+                }
+
+                // 无已鉴权客户端时深度休眠，严禁空闲轮询 OpenInputDesktop / Winlogon
+                DWORD const idleWr = WaitForMultipleObjects(2u, waitHandles, FALSE, INFINITE);
+                if (idleWr == WAIT_OBJECT_0)
+                {
+                    break;
+                }
+                continue;
+            }
+
             std::string deskName;
             DesktopKind deskKind = DesktopKind::Unknown;
             bool const deskAccessible = ProbeInputDesktopName(deskName, deskKind);
