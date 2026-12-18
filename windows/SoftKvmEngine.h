@@ -126,6 +126,7 @@ namespace SoftKvm
         void ReclaimCursorToController();
         bool IsCrossingActive() const noexcept;
         bool IsCursorLockedOnPeer() const noexcept;
+        int EffectivePollingRateHz() const noexcept;
         bool IsPointHittingCrossDeviceSeam(double cursorX, double cursorY) const noexcept;
         void UpdateTopologyContext(
             bool peerConnected,

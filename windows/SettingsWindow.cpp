@@ -6776,6 +6776,7 @@ std::wstring SettingsWindow::BuildSynergySignature() const
         + m_kvmTriggerHint + L":"
         + (m_snapshot.kvmProcessElevated ? L"E1:" : L"E0:")
         + (m_snapshot.kvmElevatedTaskInstalled ? L"T1" : L"T0")
+        + L":HZ" + std::to_wstring(m_snapshot.kvmPollingRateHz)
         + L"|SVC:"
         + (m_snapshot.kvmInputServiceInstalled ? L"I1:" : L"I0:")
         + (m_snapshot.kvmInputServiceRunning ? L"R1:" : L"R0:")
@@ -6975,13 +6976,22 @@ void SettingsWindow::RebuildSynergyPane()
                 m_snapshot.peerRemoteTransport,
                 m_snapshot.peerIsLinkLocal || m_snapshot.peerRemoteIsLinkLocal);
             std::wstring mediumLine = label.text;
+            std::wstring mediumTooltip = label.text;
+            if (m_snapshot.kvmPollingRateHz > 0)
+            {
+                std::wstring const hzStr = std::to_wstring(m_snapshot.kvmPollingRateHz);
+                mediumLine += L" \u00B7 " + hzStr + L" Hz";
+                mediumTooltip += L" \u00B7 鼠标回报率 " + hzStr + L" Hz";
+            }
             if (!remoteIpW.empty())
             {
                 mediumLine += L" \u00B7 对端 " + remoteIpW;
+                mediumTooltip += L" \u00B7 对端 " + remoteIpW;
             }
             if (!localIpW.empty())
             {
                 mediumLine += L" \u00B7 本机 " + localIpW;
+                mediumTooltip += L" \u00B7 本机 " + localIpW;
             }
 
             StackPanel mediumRow;
@@ -7006,7 +7016,7 @@ void SettingsWindow::RebuildSynergyPane()
             mediumTxt.MaxWidth(440.0);
             mediumTxt.TextTrimming(TextTrimming::CharacterEllipsis);
             LiquidGlass::SetTabularDigits(mediumTxt);
-            ToolTipService::SetToolTip(mediumTxt, box_value(hstring(mediumLine)));
+            ToolTipService::SetToolTip(mediumTxt, box_value(hstring(mediumTooltip)));
             mediumRow.Children().Append(mediumTxt);
             infoStack.Children().Append(mediumRow);
         }

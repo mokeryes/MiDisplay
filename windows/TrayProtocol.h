@@ -535,6 +535,7 @@ namespace TrayProtocol
         bool kvmIsController{ true };
         bool kvmCrossingActive{ false };
         bool kvmCursorLockedOnPeer{ false };
+        int kvmPollingRateHz{ 0 };
         uint32_t kvmToggleModMask{ 0x03u };
         uint16_t kvmToggleVk{ 0x4Bu };
         wchar_t kvmLockedPeerName[64]{};

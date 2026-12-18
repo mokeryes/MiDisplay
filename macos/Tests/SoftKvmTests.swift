@@ -4489,7 +4489,8 @@ func runSoftKvmTests() {
             crossingActive: false,
             cursorLockedOnPeer: true,
             reason: "toggle_off",
-            epochMs: 1_765_757_123_456
+            epochMs: 1_765_757_123_456,
+            pollingHz: 500
         )
         let data = try JSONEncoder().encode(payload)
         let dict = try JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -4498,8 +4499,23 @@ func runSoftKvmTests() {
         try kvmExpectEqual(dict?["cursorLockedOnPeer"] as? Bool, true)
         try kvmExpectEqual(dict?["reason"] as? String, "toggle_off")
         try kvmExpectEqual((dict?["epochMs"] as? NSNumber)?.int64Value, 1_765_757_123_456)
+        try kvmExpectEqual((dict?["pollingHz"] as? NSNumber)?.intValue, 500)
         try kvmExpectEqual(try JSONDecoder().decode(KvmControlSyncPayload.self, from: data), payload)
         try kvmExpectEqual(KvmControlSyncPayload.actionCrossingModeReject, "crossing_mode_reject")
+        try kvmExpectEqual(KvmControlSyncPayload.actionPollingRateSync, "polling_rate_sync")
+
+        // 1b. polling_rate_sync 专用负载编解码
+        let pollSync = KvmControlSyncPayload(
+            sessionId: 0,
+            action: KvmControlSyncPayload.actionPollingRateSync,
+            targetDisplayKey: "",
+            epochMs: 1_765_757_123_999,
+            pollingHz: 1000
+        )
+        let pollSyncData = try JSONEncoder().encode(pollSync)
+        let decodedPollSync = try JSONDecoder().decode(KvmControlSyncPayload.self, from: pollSyncData)
+        try kvmExpectEqual(decodedPollSync, pollSync)
+        try kvmExpectEqual(decodedPollSync.pollingHz, 1000)
 
         // 2. 向后兼容：旧版 JSON 缺省所有新可选字段必须正常解码不崩
         let legacyJson = #"{"sessionId":9,"action":"emergency_reclaim","targetDisplayKey":""}"#.data(using: .utf8)!
@@ -4510,6 +4526,7 @@ func runSoftKvmTests() {
         try kvmExpectEqual(decodedLegacy.cursorLockedOnPeer, nil)
         try kvmExpectEqual(decodedLegacy.reason, nil)
         try kvmExpectEqual(decodedLegacy.epochMs, nil)
+        try kvmExpectEqual(decodedLegacy.pollingHz, nil)
 
         // 3. 被控端乱序旧包（epochMs < lastCrossingSyncEpochMs）必须静默丢弃
         let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)

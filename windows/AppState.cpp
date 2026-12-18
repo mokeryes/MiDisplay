@@ -1368,6 +1368,7 @@ TrayProtocol::Snapshot AppState::Snapshot() const
     snap.kvmIsController = (m_softKvmConfig.role == SoftKvm::KvmRole::Controller);
     snap.kvmCrossingActive = KvmCrossingActive();
     snap.kvmCursorLockedOnPeer = KvmCursorLockedOnPeer();
+    snap.kvmPollingRateHz = snap.peerControlConnected ? KvmPollingRateHz() : 0;
     snap.kvmToggleModMask = m_softKvmConfig.toggleModMask;
     snap.kvmToggleVk = m_softKvmConfig.toggleVk;
     if (snap.kvmCursorLockedOnPeer)
@@ -8906,6 +8907,11 @@ bool AppState::KvmCanToggle() const noexcept
 {
     return m_softKvm && m_softKvmConfig.enabled
         && m_softKvmConfig.role == SoftKvm::KvmRole::Controller;
+}
+
+int AppState::KvmPollingRateHz() const noexcept
+{
+    return m_softKvm ? m_softKvm->EffectivePollingRateHz() : 0;
 }
 
 std::wstring AppState::KvmPeerDisplayName() const

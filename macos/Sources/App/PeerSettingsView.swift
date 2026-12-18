@@ -194,8 +194,10 @@ struct PeerSettingsView: View {
                 }
 
                 if peerLink.isConnected, let metaLine = diag.connectionMetadataLine {
+                    let pollingHz = state.kvmMousePollingHz
                     let fullTooltip: String = {
                         var parts = [diag.displayTransportLabel]
+                        if pollingHz > 0 { parts.append("鼠标回报率 \(pollingHz) Hz") }
                         if let r = diag.remoteIP, !r.isEmpty { parts.append("对端 \(r)") }
                         if let l = diag.localIP, !l.isEmpty { parts.append("本机 \(l)") }
                         return parts.joined(separator: " · ")
@@ -217,6 +219,9 @@ struct PeerSettingsView: View {
 
                         let ipSummary: String = {
                             var segs: [String] = []
+                            if pollingHz > 0 {
+                                segs.append("\(pollingHz) Hz")
+                            }
                             if let r = diag.remoteIP, !r.isEmpty {
                                 segs.append("对端 \(LanScanner.formatCompactDisplayIP(r))")
                             }

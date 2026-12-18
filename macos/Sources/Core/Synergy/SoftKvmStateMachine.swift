@@ -217,7 +217,7 @@ enum SoftKvmRoleSyncResolver {
 
 struct KvmControlSyncPayload: Codable, Equatable, Sendable {
     let sessionId: UInt32
-    let action: String // "emergency_reclaim" | "switch_focus_handoff" | "role_sync" | "crossing_mode_sync" | "crossing_mode_reject"
+    let action: String // "emergency_reclaim" | "switch_focus_handoff" | "role_sync" | "crossing_mode_sync" | "crossing_mode_reject" | "polling_rate_sync"
     let targetDisplayKey: String
     let controllerHostId: String?
     let roleUpdatedAtMs: Int64?
@@ -225,12 +225,14 @@ struct KvmControlSyncPayload: Codable, Equatable, Sendable {
     let cursorLockedOnPeer: Bool?
     let reason: String?
     let epochMs: Int64?
+    let pollingHz: Int?
 
     static let actionEmergencyReclaim = "emergency_reclaim"
     static let actionSwitchFocusHandoff = "switch_focus_handoff"
     static let actionRoleSync = "role_sync"
     static let actionCrossingModeSync = "crossing_mode_sync"
     static let actionCrossingModeReject = "crossing_mode_reject"
+    static let actionPollingRateSync = "polling_rate_sync"
 
     init(
         sessionId: UInt32,
@@ -241,7 +243,8 @@ struct KvmControlSyncPayload: Codable, Equatable, Sendable {
         crossingActive: Bool? = nil,
         cursorLockedOnPeer: Bool? = nil,
         reason: String? = nil,
-        epochMs: Int64? = nil
+        epochMs: Int64? = nil,
+        pollingHz: Int? = nil
     ) {
         self.sessionId = sessionId
         self.action = action
@@ -252,6 +255,7 @@ struct KvmControlSyncPayload: Codable, Equatable, Sendable {
         self.cursorLockedOnPeer = cursorLockedOnPeer
         self.reason = reason
         self.epochMs = epochMs
+        self.pollingHz = pollingHz
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -264,6 +268,7 @@ struct KvmControlSyncPayload: Codable, Equatable, Sendable {
         case cursorLockedOnPeer
         case reason
         case epochMs
+        case pollingHz
     }
 
     init(from decoder: Decoder) throws {
@@ -277,6 +282,7 @@ struct KvmControlSyncPayload: Codable, Equatable, Sendable {
         self.cursorLockedOnPeer = try c.decodeIfPresent(Bool.self, forKey: .cursorLockedOnPeer)
         self.reason = try c.decodeIfPresent(String.self, forKey: .reason)
         self.epochMs = try c.decodeIfPresent(Int64.self, forKey: .epochMs)
+        self.pollingHz = try c.decodeIfPresent(Int.self, forKey: .pollingHz)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -290,6 +296,7 @@ struct KvmControlSyncPayload: Codable, Equatable, Sendable {
         try c.encodeIfPresent(cursorLockedOnPeer, forKey: .cursorLockedOnPeer)
         try c.encodeIfPresent(reason, forKey: .reason)
         try c.encodeIfPresent(epochMs, forKey: .epochMs)
+        try c.encodeIfPresent(pollingHz, forKey: .pollingHz)
     }
 }
 

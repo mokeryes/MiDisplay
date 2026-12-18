@@ -20,7 +20,8 @@ enum MenuBarIcon {
         for state: MenuBarVisualState,
         isPortrait _: Bool = false,
         transferProgress: Double? = nil,
-        kvmCrossingActive: Bool = false
+        kvmCrossingActive: Bool = false,
+        kvmArrowVisible: Bool = true
     ) -> NSImage {
         let size = NSSize(width: 18, height: 18)
         let image = NSImage(size: size, flipped: false) { _ in
@@ -75,29 +76,31 @@ enum MenuBarIcon {
                 ctx.addPath(fillPath)
                 ctx.fillPath()
             } else if kvmCrossingActive {
-                // 跨屏激活态：内屏居中高对比单行单色双向箭头 ↔（对齐 0.5pt 像素网格）
-                let midY: CGFloat = 10.0
-                let leftX: CGFloat = 4.5
-                let rightX: CGFloat = 13.5
-                let wing: CGFloat = 2.0
+                // 跨屏激活态：外框常亮稳定，内屏居中高对比单行单色双向箭头 ↔ 按闪烁帧显隐（对齐 0.5pt 像素网格）
+                if kvmArrowVisible {
+                    let midY: CGFloat = 10.0
+                    let leftX: CGFloat = 4.5
+                    let rightX: CGFloat = 13.5
+                    let wing: CGFloat = 2.0
 
-                ctx.setStrokeColor(primaryColor)
-                ctx.setLineWidth(1.35)
-                ctx.setLineCap(.round)
-                ctx.setLineJoin(.round)
+                    ctx.setStrokeColor(primaryColor)
+                    ctx.setLineWidth(1.35)
+                    ctx.setLineCap(.round)
+                    ctx.setLineJoin(.round)
 
-                // 主轴
-                ctx.move(to: CGPoint(x: leftX, y: midY))
-                ctx.addLine(to: CGPoint(x: rightX, y: midY))
-                // 左侧 45° 翼展
-                ctx.move(to: CGPoint(x: leftX + wing, y: midY + wing))
-                ctx.addLine(to: CGPoint(x: leftX, y: midY))
-                ctx.addLine(to: CGPoint(x: leftX + wing, y: midY - wing))
-                // 右侧 45° 翼展
-                ctx.move(to: CGPoint(x: rightX - wing, y: midY + wing))
-                ctx.addLine(to: CGPoint(x: rightX, y: midY))
-                ctx.addLine(to: CGPoint(x: rightX - wing, y: midY - wing))
-                ctx.strokePath()
+                    // 主轴
+                    ctx.move(to: CGPoint(x: leftX, y: midY))
+                    ctx.addLine(to: CGPoint(x: rightX, y: midY))
+                    // 左侧 45° 翼展
+                    ctx.move(to: CGPoint(x: leftX + wing, y: midY + wing))
+                    ctx.addLine(to: CGPoint(x: leftX, y: midY))
+                    ctx.addLine(to: CGPoint(x: leftX + wing, y: midY - wing))
+                    // 右侧 45° 翼展
+                    ctx.move(to: CGPoint(x: rightX - wing, y: midY + wing))
+                    ctx.addLine(to: CGPoint(x: rightX, y: midY))
+                    ctx.addLine(to: CGPoint(x: rightX - wing, y: midY - wing))
+                    ctx.strokePath()
+                }
             } else {
                 switch state {
             case .online:

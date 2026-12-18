@@ -3859,16 +3859,28 @@ namespace
     // 50. 纯 Toggle 状态机完整 7 条转移（含被控端光标锁定、再次 Toggle 解锁推回、3xEsc 收回、断线复位）与 0x34 协议对称/乱序过滤
     void TestToggleStateMachineSevenTransitionsAndControlSyncCodec()
     {
-        // (1) 0x34 crossing_mode_sync / crossing_mode_reject 字节级 JSON 键名与向后兼容
+        // (1) 0x34 crossing_mode_sync / crossing_mode_reject / polling_rate_sync 字节级 JSON 键名与向后兼容
         auto syncMsg = SoftKvm::MakeCrossingModeSyncMessage(42, false, true, 1765757009123LL, "toggle_lock_on_peer");
+        syncMsg.pollingHz = 500;
         std::string syncJson = SoftKvm::SerializeKvmControlSync(syncMsg);
         EXPECT_TRUE(syncJson.find("\"action\":\"crossing_mode_sync\"") != std::string::npos);
         EXPECT_TRUE(syncJson.find("\"crossingActive\":false") != std::string::npos);
         EXPECT_TRUE(syncJson.find("\"cursorLockedOnPeer\":true") != std::string::npos);
         EXPECT_TRUE(syncJson.find("\"reason\":\"toggle_lock_on_peer\"") != std::string::npos);
         EXPECT_TRUE(syncJson.find("\"epochMs\":1765757009123") != std::string::npos);
+        EXPECT_TRUE(syncJson.find("\"pollingHz\":500") != std::string::npos);
         auto parsedSync = SoftKvm::ParseKvmControlSync(syncJson);
         EXPECT_TRUE(parsedSync.has_value() && *parsedSync == syncMsg);
+
+        auto pollSyncMsg = SoftKvm::MakePollingRateSyncMessage(0, 1000, 1765757009400LL);
+        std::string pollSyncJson = SoftKvm::SerializeKvmControlSync(pollSyncMsg);
+        EXPECT_TRUE(pollSyncJson.find("\"action\":\"polling_rate_sync\"") != std::string::npos);
+        EXPECT_TRUE(pollSyncJson.find("\"pollingHz\":1000") != std::string::npos);
+        auto parsedPollSync = SoftKvm::ParseKvmControlSync(pollSyncJson);
+        EXPECT_TRUE(parsedPollSync.has_value() && *parsedPollSync == pollSyncMsg);
+        EXPECT_EQ(SoftKvm::PollingRateTierNominalHz(SoftKvm::PollingRateTier::Direct1000Hz), 1000);
+        EXPECT_EQ(SoftKvm::PollingRateTierNominalHz(SoftKvm::PollingRateTier::Wifi500Hz), 500);
+        EXPECT_EQ(SoftKvm::PollingRateTierNominalHz(SoftKvm::PollingRateTier::Wifi250Hz), 250);
 
         auto rejectMsg = SoftKvm::MakeCrossingModeRejectMessage(0, "peer_disabled", 1765757009500LL);
         auto parsedReject = SoftKvm::ParseKvmControlSync(SoftKvm::SerializeKvmControlSync(rejectMsg));
@@ -3881,6 +3893,7 @@ namespace
         EXPECT_TRUE(!legacySync->cursorLockedOnPeer.has_value());
         EXPECT_TRUE(legacySync->reason.empty());
         EXPECT_EQ(legacySync->epochMs, 0);
+        EXPECT_EQ(legacySync->pollingHz, 0);
 
         // (2) 前置校验全部 4 种拒绝枚举
         DualHostTestFixture f;
