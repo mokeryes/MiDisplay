@@ -2401,15 +2401,32 @@ namespace MiDisplay::InputService
         {
         case WM_MOUSEMOVE:
         {
-            POINT curPt{};
-            if (GetCursorPos(&curPt) != FALSE)
+            // 不再调用 GetCursorPos() 计算增量，避免异步 parkWarp / ClipCursor 竞态产生伪大位移
+            if (hookPolicyEngine_.Mode() == CaptureMode::CrossedToPeer)
             {
-                in.dx = static_cast<int32_t>(ms.pt.x - curPt.x);
-                in.dy = static_cast<int32_t>(ms.pt.y - curPt.y);
+                auto const& pol = hookPolicyEngine_.Policy();
+                if (hookClipActive_
+                    && pol.clipEnabled
+                    && static_cast<int64_t>(pol.clipRect.right) == static_cast<int64_t>(pol.clipRect.left) + 1
+                    && static_cast<int64_t>(pol.clipRect.bottom) == static_cast<int64_t>(pol.clipRect.top) + 1)
+                {
+                    in.dx = static_cast<int32_t>(static_cast<int64_t>(ms.pt.x) - static_cast<int64_t>(pol.clipRect.left));
+                    in.dy = static_cast<int32_t>(static_cast<int64_t>(ms.pt.y) - static_cast<int64_t>(pol.clipRect.top));
+                    in.kind = HookEventKind::MouseMoveRel;
+                }
+                else
+                {
+                    in.dx = 0;
+                    in.dy = 0;
+                    in.kind = HookEventKind::MouseMoveAbs;
+                }
             }
-            in.kind = (hookPolicyEngine_.Mode() == CaptureMode::CrossedToPeer)
-                ? HookEventKind::MouseMoveRel
-                : HookEventKind::MouseMoveAbs;
+            else
+            {
+                in.dx = 0;
+                in.dy = 0;
+                in.kind = HookEventKind::MouseMoveAbs;
+            }
             break;
         }
         case WM_LBUTTONDOWN:

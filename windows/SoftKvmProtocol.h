@@ -486,13 +486,15 @@ namespace SoftKvm
         std::pair<int32_t, int32_t> ComputeDelta(
             int32_t ptX, int32_t ptY,
             int32_t anchorX, int32_t anchorY,
-            int32_t maxSnapDist = 32) noexcept
+            int32_t maxSnapDist = 32,
+            int32_t rearmDist = 128) noexcept
         {
+            int64_t const distX = std::llabs(static_cast<int64_t>(ptX) - static_cast<int64_t>(anchorX));
+            int64_t const distY = std::llabs(static_cast<int64_t>(ptY) - static_cast<int64_t>(anchorY));
+            int64_t const maxDist = (std::max)(distX, distY);
             if (awaitingParkSnap)
             {
-                int64_t const distX = std::llabs(static_cast<int64_t>(ptX) - static_cast<int64_t>(anchorX));
-                int64_t const distY = std::llabs(static_cast<int64_t>(ptY) - static_cast<int64_t>(anchorY));
-                if ((std::max)(distX, distY) > static_cast<int64_t>(maxSnapDist))
+                if (maxDist > static_cast<int64_t>(maxSnapDist))
                 {
                     int32_t dx = 0;
                     int32_t dy = 0;
@@ -506,6 +508,15 @@ namespace SoftKvm
                     hasLastHookPt = true;
                     return { dx, dy };
                 }
+            }
+            else if (maxDist > static_cast<int64_t>(rearmDist))
+            {
+                // 停泊后收到陈旧晚到帧或 ClipCursor 短暂失效导致远距离跳跃：重入守卫并丢弃瞬移帧
+                awaitingParkSnap = true;
+                hasLastHookPt = true;
+                lastHookX = ptX;
+                lastHookY = ptY;
+                return { 0, 0 };
             }
             Reset();
             return {

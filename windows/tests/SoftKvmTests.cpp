@@ -5894,6 +5894,100 @@ namespace
         EXPECT_EQ(filter.lastHookY, 0);
     }
 
+    // 69b. ParkSnapFilter 回归：InputService MouseMoveRel 伪大位移拦截与停泊后陈旧坐标重入保护
+    void TestParkSnapFilterRearmAndMouseMoveRelGuard()
+    {
+        SoftKvm::ParkSnapFilter filter;
+        // 模拟停泊目标 (2158, 1)，旧版 InputService 未重启时仍携带伪 raw=(0, +1819) 的 MouseMoveRel 事件
+        MiDisplay::InputService::HookEvent relEv{};
+        relEv.kind = MiDisplay::InputService::HookEventKind::MouseMoveRel;
+        relEv.x = 2156;
+        relEv.y = 1820;
+        relEv.dx = 0;
+        relEv.dy = 1819;
+
+        // 场景 A：awaitingParkSnap == true 时忽略伪 raw，仅按 pt 计算增量
+        filter.Arm(true, 2156, 1820);
+        auto d0 = filter.ComputeDelta(relEv.x, relEv.y, 2158, 1);
+        EXPECT_EQ(d0.first, 0);
+        EXPECT_EQ(d0.second, 0);
+        EXPECT_TRUE(filter.awaitingParkSnap);
+        int64_t const filterDiff0 = (std::max)(
+            std::llabs(static_cast<int64_t>(relEv.dx) - static_cast<int64_t>(d0.first)),
+            std::llabs(static_cast<int64_t>(relEv.dy) - static_cast<int64_t>(d0.second)));
+        EXPECT_TRUE(filterDiff0 >= 64);
+
+        relEv.y = 1824;
+        relEv.dx = -2;
+        relEv.dy = 1823;
+        auto d1 = filter.ComputeDelta(relEv.x, relEv.y, 2158, 1);
+        EXPECT_EQ(d1.first, 0);
+        EXPECT_EQ(d1.second, 4);
+        EXPECT_TRUE(filter.awaitingParkSnap);
+
+        // 抵达停泊角 (2158, 1) 后退出 awaitingParkSnap
+        auto dParked = filter.ComputeDelta(2158, 1, 2158, 1);
+        EXPECT_EQ(dParked.first, 0);
+        EXPECT_EQ(dParked.second, 0);
+        EXPECT_TRUE(!filter.awaitingParkSnap);
+
+        // 场景 B：awaitingParkSnap == false 后突然收到停泊前陈旧坐标 (> rearmDist=128)
+        // 严禁直接输出 (-2, +1819)，必须自动重入 awaitingParkSnap 并输出 (0, 0)
+        auto dStale = filter.ComputeDelta(2156, 1820, 2158, 1);
+        EXPECT_EQ(dStale.first, 0);
+        EXPECT_EQ(dStale.second, 0);
+        EXPECT_TRUE(filter.awaitingParkSnap);
+        EXPECT_TRUE(filter.hasLastHookPt);
+        EXPECT_EQ(filter.lastHookX, 2156);
+        EXPECT_EQ(filter.lastHookY, 1820);
+
+        // 停留在该区域微移按相对增量平滑跟踪，回到停泊角后再次退出 awaitingParkSnap
+        auto dStaleMove = filter.ComputeDelta(2156, 1824, 2158, 1);
+        EXPECT_EQ(dStaleMove.first, 0);
+        EXPECT_EQ(dStaleMove.second, 4);
+        EXPECT_TRUE(filter.awaitingParkSnap);
+
+        auto dReParked = filter.ComputeDelta(2158, 1, 2158, 1);
+        EXPECT_EQ(dReParked.first, 0);
+        EXPECT_EQ(dReParked.second, 0);
+        EXPECT_TRUE(!filter.awaitingParkSnap);
+
+        // 场景 C：rearmDist 边界（== 128 不重入，== 129 触发重入）与 int32 极值防溢出
+        auto dAtRearm = filter.ComputeDelta(2158, 129, 2158, 1, 32, 128);
+        EXPECT_EQ(dAtRearm.first, 0);
+        EXPECT_EQ(dAtRearm.second, 128);
+        EXPECT_TRUE(!filter.awaitingParkSnap);
+
+        auto dOverRearm = filter.ComputeDelta(2158, 130, 2158, 1, 32, 128);
+        EXPECT_EQ(dOverRearm.first, 0);
+        EXPECT_EQ(dOverRearm.second, 0);
+        EXPECT_TRUE(filter.awaitingParkSnap);
+
+        filter.Reset();
+        auto dCustomRearm = filter.ComputeDelta(2158, 66, 2158, 1, 32, 64);
+        EXPECT_EQ(dCustomRearm.first, 0);
+        EXPECT_EQ(dCustomRearm.second, 0);
+        EXPECT_TRUE(filter.awaitingParkSnap);
+
+        filter.Reset();
+        auto dExtreme = filter.ComputeDelta(INT32_MIN, INT32_MAX, INT32_MAX, INT32_MIN);
+        EXPECT_EQ(dExtreme.first, 0);
+        EXPECT_EQ(dExtreme.second, 0);
+        EXPECT_TRUE(filter.awaitingParkSnap);
+        EXPECT_EQ(filter.lastHookX, INT32_MIN);
+        EXPECT_EQ(filter.lastHookY, INT32_MAX);
+
+        // 场景 D：Arm(false, 0, 0) 后首帧即使为伪大位移 MouseMoveRel 也输出 (0, 0)
+        filter.Arm(false, 0, 0);
+        auto dNoInit0 = filter.ComputeDelta(2156, 1820, 2158, 1);
+        EXPECT_EQ(dNoInit0.first, 0);
+        EXPECT_EQ(dNoInit0.second, 0);
+        EXPECT_TRUE(filter.awaitingParkSnap);
+        auto dNoInit1 = filter.ComputeDelta(2159, 1821, 2158, 1);
+        EXPECT_EQ(dNoInit1.first, 3);
+        EXPECT_EQ(dNoInit1.second, 1);
+    }
+
     // 70. ReconcileAutoPool：默认常驻共享池、双端同时上线 LWW 无震荡、3xEsc 暂停与多路径恢复
     void TestReconcileAutoPoolAndEmergencyReclaimPauseResume()
     {
@@ -6250,6 +6344,7 @@ int main()
     RunTest("P0: PooledRemoteFocus does not auto-reclaim on orphan 0x32 input (Decision #2)", TestP0PooledRemoteFocusDoesNotAutoReclaimOnOrphanInput);
     RunTest("P1: Purge/enqueue clears stale sid==0 WarpAbsolute while preserving safe release ops", TestP1PurgeZeroSidWarpPreservesSafeReleaseOps);
     RunTest("win-kvm-v3: ParkSnapFilter prevents async parkWarp spike & resets cleanly", TestParkSnapFilterAsyncWarpAndReset);
+    RunTest("win-rel-park-fix: ParkSnapFilter guards MouseMoveRel & rearms on stale frames", TestParkSnapFilterRearmAndMouseMoveRelGuard);
     RunTest("win-kvm-v3: ReconcileAutoPool LWW convergence, 3xEsc pause & resume paths", TestReconcileAutoPoolAndEmergencyReclaimPauseResume);
     RunTest("win-kvm-v3: Option A cursor-lock hotkey preserves activeFocusHostId & sessionId", TestOptionACursorLockHotkeyPreservesFocusAndSession);
     RunTest("win-kvm-v3: 0x34 emergency_reclaim initiatorOs/cancelledItems codec & legacy compat", TestEmergencyReclaimWireCodecAndLegacyCompat);
