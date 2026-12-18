@@ -86,6 +86,53 @@ namespace AudioMixer
             || kind == AudioEndpointKind::DisplaySpeaker;
     }
 
+    // 统一收音接收开关默认值：缺失键一律返回 true，避免多处默认值分裂导致虚拟麦未启动
+    inline bool ResolveMicReceiveEnabled(
+        std::map<std::string, bool> const& micReceivers,
+        std::string const& hostId)
+    {
+        auto const it = micReceivers.find(hostId);
+        return (it != micReceivers.end()) ? it->second : true;
+    }
+
+    // 固定物理归属分组排序：发声设备种类固定优先级（完全不依赖 muted/volume/isActive）
+    inline constexpr int OutputKindSortRank(AudioEndpointKind kind) noexcept
+    {
+        switch (kind)
+        {
+        case AudioEndpointKind::BuiltInSpeaker:  return 0;
+        case AudioEndpointKind::Headphones:      return 1;
+        case AudioEndpointKind::DisplaySpeaker:  return 2;
+        case AudioEndpointKind::ExternalSpeaker: return 3;
+        case AudioEndpointKind::BuiltInMic:
+        case AudioEndpointKind::HeadsetMic:
+        case AudioEndpointKind::ExternalMic:
+            return 4;
+        }
+        return 5;
+    }
+
+    inline int CompareAsciiCaseInsensitive(std::string_view a, std::string_view b) noexcept
+    {
+        size_t const n = (std::min)(a.size(), b.size());
+        for (size_t i = 0; i < n; ++i)
+        {
+            unsigned char ca = static_cast<unsigned char>(a[i]);
+            unsigned char cb = static_cast<unsigned char>(b[i]);
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+            if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
+            if (ca != cb)
+            {
+                return (ca < cb) ? -1 : 1;
+            }
+        }
+        if (a.size() != b.size())
+        {
+            return (a.size() < b.size()) ? -1 : 1;
+        }
+        return 0;
+    }
+
     enum class OutputGainControlMode : int
     {
         OsEndpointHardware = 0,
@@ -170,6 +217,69 @@ namespace AudioMixer
 
         bool operator==(AudioEndpointDescriptor const&) const = default;
     };
+
+    // 按物理连接归属主机固定分组与稳定排序（完全不依赖 muted / volume / isActive）
+    // - 主机分组：本机（hostId == localHostId）排第 0 组；对端主机按 hostShortName（ASCII 忽略大小写）-> hostId 升序
+    // - 发声设备组内：OutputKindSortRank(kind) -> displayName（ASCII 忽略大小写）-> platformUid -> globalId
+    // - 麦克风组内：displayName（ASCII 忽略大小写）-> platformUid -> globalId
+    inline bool CompareEndpointsByHostAndKind(
+        AudioEndpointDescriptor const& a,
+        AudioEndpointDescriptor const& b,
+        std::string_view localHostId) noexcept
+    {
+        bool const aLocal = (!localHostId.empty() && a.hostId == localHostId);
+        bool const bLocal = (!localHostId.empty() && b.hostId == localHostId);
+        if (aLocal != bLocal)
+        {
+            return aLocal;
+        }
+        if (!aLocal && a.hostId != b.hostId)
+        {
+            int const hostNameCmp = CompareAsciiCaseInsensitive(a.hostShortName, b.hostShortName);
+            if (hostNameCmp != 0)
+            {
+                return hostNameCmp < 0;
+            }
+            return a.hostId < b.hostId;
+        }
+
+        if (!a.isInput && !b.isInput)
+        {
+            int const rankA = OutputKindSortRank(a.kind);
+            int const rankB = OutputKindSortRank(b.kind);
+            if (rankA != rankB)
+            {
+                return rankA < rankB;
+            }
+        }
+        else if (a.isInput != b.isInput)
+        {
+            return a.isInput;
+        }
+
+        int const nameCmp = CompareAsciiCaseInsensitive(a.displayName, b.displayName);
+        if (nameCmp != 0)
+        {
+            return nameCmp < 0;
+        }
+        if (a.platformUid != b.platformUid)
+        {
+            return a.platformUid < b.platformUid;
+        }
+        return a.globalId < b.globalId;
+    }
+
+    inline void SortEndpointsByPhysicalHostStable(
+        std::vector<AudioEndpointDescriptor>& endpoints,
+        std::string_view localHostId)
+    {
+        std::stable_sort(
+            endpoints.begin(),
+            endpoints.end(),
+            [localHostId](AudioEndpointDescriptor const& a, AudioEndpointDescriptor const& b) noexcept {
+                return CompareEndpointsByHostAndKind(a, b, localHostId);
+            });
+    }
 
     struct EntityVersionStamp
     {
@@ -1324,18 +1434,31 @@ namespace AudioMixer
             mergeMap(local.hostSources, remote.hostSources);
             mergeMap(local.outputDevices, remote.outputDevices);
 
-            for (auto const& [hostId, rEnabled] : remote.micReceivers)
+            for (auto const& [hostId, rStamp] : remote.micReceiverStamps)
             {
-                EntityVersionStamp rStamp{};
-                if (auto stIt = remote.micReceiverStamps.find(hostId); stIt != remote.micReceiverStamps.end())
+                auto const rValIt = remote.micReceivers.find(hostId);
+                if (rValIt == remote.micReceivers.end())
                 {
-                    rStamp = stIt->second;
+                    continue;
                 }
-                auto lStIt = local.micReceiverStamps.find(hostId);
+                auto const lStIt = local.micReceiverStamps.find(hostId);
                 if (lStIt == local.micReceiverStamps.end() || lStIt->second < rStamp)
                 {
-                    local.micReceivers[hostId] = rEnabled;
+                    local.micReceivers[hostId] = rValIt->second;
                     local.micReceiverStamps[hostId] = rStamp;
+                }
+            }
+
+            // 对远端 micReceivers 存在但缺失 stamp 的主机，若本地尚未记录该主机则兜底接纳远端值
+            for (auto const& [hostId, rEnabled] : remote.micReceivers)
+            {
+                if (remote.micReceiverStamps.find(hostId) != remote.micReceiverStamps.end())
+                {
+                    continue;
+                }
+                if (local.micReceivers.find(hostId) == local.micReceivers.end())
+                {
+                    local.micReceivers[hostId] = rEnabled;
                 }
             }
         }

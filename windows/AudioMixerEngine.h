@@ -1052,6 +1052,9 @@ namespace AudioMixer
         uint64_t loopbackNonZeroCallbacks{ 0 };
         uint64_t renderUnderruns{ 0 };
         bool aecActive{ false };
+        uint64_t txMicPackets{ 0 };
+        uint64_t rxMicPackets{ 0 };
+        uint64_t virtualMicNonZeroFrames{ 0 };
     };
 
     class AudioTelemetryHeartbeatFormatter
@@ -1068,6 +1071,9 @@ namespace AudioMixer
             uint64_t const deltaDtx = calcDelta(current.txDtxHeartbeats, m_last.txDtxHeartbeats);
             uint64_t const deltaAuthDrop = calcDelta(current.rxAuthDrops, m_last.rxAuthDrops);
             uint64_t const deltaUnknownDrop = calcDelta(current.rxUnknownPeerDrops, m_last.rxUnknownPeerDrops);
+            uint64_t const deltaTxMic = calcDelta(current.txMicPackets, m_last.txMicPackets);
+            uint64_t const deltaRxMic = calcDelta(current.rxMicPackets, m_last.rxMicPackets);
+            uint64_t const deltaVmicNonZero = calcDelta(current.virtualMicNonZeroFrames, m_last.virtualMicNonZeroFrames);
 
             m_last = current;
 
@@ -1077,7 +1083,10 @@ namespace AudioMixer
                 && deltaRx == 0u
                 && deltaDtx == 0u
                 && deltaAuthDrop == 0u
-                && deltaUnknownDrop == 0u)
+                && deltaUnknownDrop == 0u
+                && deltaTxMic == 0u
+                && deltaRxMic == 0u
+                && deltaVmicNonZero == 0u)
             {
                 return std::nullopt;
             }
@@ -1086,7 +1095,7 @@ namespace AudioMixer
             std::snprintf(jitterBuf, sizeof(jitterBuf), "%.2f", current.jitterMs);
 
             std::string out;
-            out.reserve(256u);
+            out.reserve(320u);
             out.append("[Audio] telemetry 30s: mode=");
             out.append(current.isDirectBypass ? "bypass" : "managed");
             out.append(" silenceLv=");
@@ -1121,6 +1130,12 @@ namespace AudioMixer
             out.append(std::to_string(current.renderUnderruns));
             out.append(" aec=");
             out.append(current.aecActive ? "1" : "0");
+            out.append(" micTx=");
+            out.append(std::to_string(current.txMicPackets));
+            out.append(" micRx=");
+            out.append(std::to_string(current.rxMicPackets));
+            out.append(" vmicNonZero=");
+            out.append(std::to_string(current.virtualMicNonZeroFrames));
             return out;
         }
 
