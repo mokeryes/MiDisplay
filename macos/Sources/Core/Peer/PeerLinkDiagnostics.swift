@@ -173,6 +173,10 @@ struct PeerLinkDiagnosticReport: Equatable, Sendable {
     let rttSummary: String
     public let rttStats: PeerRttStats
     let advisory: PeerLinkAdvisory
+    let peerSupportsSymmetricV2: Bool
+    let clockSyncSynchronized: Bool
+    let clockSyncMinRttUs: Int64?
+    let clockSyncEpsilonUs: Int64?
 
     init(
         transport: PeerTransportKind,
@@ -185,7 +189,11 @@ struct PeerLinkDiagnosticReport: Equatable, Sendable {
         wifi: PeerWifiSnapshot?,
         rttSummary: String,
         rttStats: PeerRttStats = .empty,
-        advisory: PeerLinkAdvisory
+        advisory: PeerLinkAdvisory,
+        peerSupportsSymmetricV2: Bool = false,
+        clockSyncSynchronized: Bool = false,
+        clockSyncMinRttUs: Int64? = nil,
+        clockSyncEpsilonUs: Int64? = nil
     ) {
         self.transport = transport
         self.activeInterfaceName = activeInterfaceName
@@ -198,6 +206,10 @@ struct PeerLinkDiagnosticReport: Equatable, Sendable {
         self.rttSummary = rttSummary
         self.rttStats = rttStats
         self.advisory = advisory
+        self.peerSupportsSymmetricV2 = peerSupportsSymmetricV2
+        self.clockSyncSynchronized = clockSyncSynchronized
+        self.clockSyncMinRttUs = clockSyncMinRttUs
+        self.clockSyncEpsilonUs = clockSyncEpsilonUs
     }
 
     static let empty = PeerLinkDiagnosticReport(
@@ -248,7 +260,7 @@ struct PeerLinkDiagnosticReport: Equatable, Sendable {
         return segments.joined(separator: " · ")
     }
 
-    func formattedSummary(statusLabel: String, roleLabel: String) -> String {
+    func formattedSummary(statusLabel: String, kvmStateLabel: String = "symmetric") -> String {
         let transportDesc: String
         switch transport {
         case .wifi:
@@ -266,7 +278,14 @@ struct PeerLinkDiagnosticReport: Equatable, Sendable {
                 transportDesc = "unknown"
             }
         }
-        return "status=\(statusLabel), role=\(roleLabel), transport=\(transportDesc), rtt=\(rttSummary), advisory=\(advisory.diagnosticTag)"
+        let clockDesc: String
+        if clockSyncSynchronized, let minRtt = clockSyncMinRttUs, let eps = clockSyncEpsilonUs {
+            clockDesc = "minRtt=\(minRtt)us/eps=\(eps)us"
+        } else {
+            let eps = clockSyncEpsilonUs ?? PeerClockSync.bootstrapEpsilonUs
+            clockDesc = "unsynced(eps=\(eps)us)"
+        }
+        return "status=\(statusLabel), kvm=\(kvmStateLabel), symV2=\(peerSupportsSymmetricV2), clock=\(clockDesc), transport=\(transportDesc), rtt=\(rttSummary), advisory=\(advisory.diagnosticTag)"
     }
 }
 

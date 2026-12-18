@@ -524,7 +524,7 @@ void ContextMenuWindow::BuildUi()
     extras.extraCard = LiquidGlass::CreateAirCard(extraRows, m_palette, innerCardRadius, 0.0);
     m_contentStack.Children().Append(extras.extraCard);
 
-    // 2.5 跨屏快捷胶囊行（主控端已配对时显示：开启/关闭跨屏 + 光标锁留对端时显示收回光标）
+    // 2.5 跨屏快捷胶囊行（双端对等：已配对即常驻开启/关闭跨屏，合体激活时并列显示锁定当前屏/解锁跨屏边）
     auto buildActionCapsule = [&](
         Border& capsule,
         FontIcon& icon,
@@ -607,11 +607,11 @@ void ContextMenuWindow::BuildUi()
         extras.kvmReclaimLabel,
         extras.kvmReclaimHovered,
         extras.kvmReclaimPressed,
-        L"\uE7A7",
-        L"收回光标",
+        L"\uE72E",
+        L"锁定当前屏",
         [this] {
             HideMenu();
-            m_send(TrayProtocol::Command::ReclaimKvmCursor, 0);
+            m_send(TrayProtocol::Command::ToggleSoftKvmCursorLock, 0);
         });
     extras.kvmReclaimCapsule.Padding(Thickness{ 12.0, 0.0, 12.0, 0.0 });
     extras.kvmReclaimCapsule.Visibility(Visibility::Collapsed);
@@ -963,7 +963,7 @@ void ContextMenuWindow::ApplyState()
             }
         }
 
-        bool const showKvmRow = m_state.kvmIsController && m_state.peerPaired;
+        bool const showKvmRow = m_state.peerPaired;
         extras.kvmCanToggle = showKvmRow && m_state.kvmEnabled && m_state.peerControlConnected;
         if (!extras.kvmCanToggle)
         {
@@ -986,9 +986,20 @@ void ContextMenuWindow::ApplyState()
         }
         if (extras.kvmReclaimCapsule)
         {
-            bool const showReclaim = showKvmRow && m_state.kvmCursorLockedOnPeer;
-            extras.kvmReclaimCapsule.Visibility(showReclaim ? Visibility::Visible : Visibility::Collapsed);
-            if (!showReclaim)
+            bool const showCursorLock = showKvmRow && m_state.kvmCrossingActive;
+            extras.kvmReclaimCapsule.Visibility(showCursorLock ? Visibility::Visible : Visibility::Collapsed);
+            wchar_t const* lockText = m_state.kvmCursorLockedOnPeer ? L"解锁跨屏边" : L"锁定当前屏";
+            wchar_t const* lockGlyph = m_state.kvmCursorLockedOnPeer ? L"\uE785" : L"\uE72E";
+            if (extras.kvmReclaimLabel)
+            {
+                extras.kvmReclaimLabel.Text(lockText);
+            }
+            if (extras.kvmReclaimIcon)
+            {
+                extras.kvmReclaimIcon.Glyph(hstring(lockGlyph));
+            }
+            Automation::AutomationProperties::SetName(extras.kvmReclaimCapsule, lockText);
+            if (!showCursorLock)
             {
                 extras.kvmReclaimHovered = false;
                 extras.kvmReclaimPressed = false;
