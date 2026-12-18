@@ -913,6 +913,8 @@ SoftKvm::SoftKvmConfig Config::LoadSoftKvmConfig()
     }
     // 校验并归一化自定义 Toggle 快捷键（历史 Hold-to-Cross 老配置或非法组合自动迁移为默认 Ctrl + Alt + K）
     SoftKvm::NormalizeToggleHotkey(cfg);
+    // 默认常驻共享池：迁移旧注册表中保存的 enabled=false，避免移除开关后被永久锁死在关闭态
+    cfg.enabled = true;
     cfg.swapCmdCtrl = true;
     // Symmetric KVM v2: 旧 role / controllerHostId / roleUpdatedAtMs 字段仅向后兼容忽略，不再作为运行时主从判定依据
     cfg.controllerHostId.clear();
@@ -924,6 +926,7 @@ bool Config::SaveSoftKvmConfig(SoftKvm::SoftKvmConfig const& config)
 {
     SoftKvm::SoftKvmConfig normalized = config;
     SoftKvm::NormalizeToggleHotkey(normalized);
+    normalized.enabled = true;
     normalized.swapCmdCtrl = true;
     normalized.controllerHostId.clear();
     normalized.roleUpdatedAtMs = 0;

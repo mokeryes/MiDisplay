@@ -7547,21 +7547,6 @@ void SettingsWindow::RebuildSynergyPane()
         return row;
     };
 
-    // 跨屏键鼠开关
-    ctrlCardBody.Children().Append(makeSimpleToggleRow(
-        L"跨屏键鼠",
-        m_kvmEnabledToggle,
-        kvmCfg.enabled,
-        [this](bool on) {
-            auto cfg = Config::LoadSoftKvmConfig();
-            cfg.enabled = on;
-            Config::SaveSoftKvmConfig(cfg);
-            if (OnCommand) OnCommand(TrayProtocol::Command::ReloadSoftKvmConfig, 0);
-            m_lastSynergySig = BuildSynergySignature();
-        }));
-
-    ctrlCardBody.Children().Append(CreateHairline(m_palette, Thickness{ 0.0, 2.0, 0.0, 2.0 }));
-
     // 穿越快捷键（Symmetric KVM v2 对等常驻：可点击录制自定义组合 + 一键恢复默认 Ctrl + Alt + K）
     auto makeStaticSpecRow = [&](wchar_t const* rowTitle, wchar_t const* specText) {
         Grid row;
@@ -7616,14 +7601,14 @@ void SettingsWindow::RebuildSynergyPane()
         titleCol.VerticalAlignment(VerticalAlignment::Center);
 
         TextBlock trigTitle;
-        trigTitle.Text(L"穿越快捷键");
+        trigTitle.Text(L"光标锁定快捷键");
         trigTitle.FontSize(13.5);
         trigTitle.FontWeight(FontWeights::Medium());
         trigTitle.Foreground(Ui::Brush(m_palette.Ink));
         titleCol.Children().Append(trigTitle);
 
         TextBlock trigSub;
-        trigSub.Text(L"按一次切换跨屏通道开关");
+        trigSub.Text(L"锁定当前屏幕或解锁跨屏；紧急收回后可按此恢复");
         trigSub.FontSize(11.5);
         trigSub.Foreground(Ui::Brush(m_palette.Titanium));
         titleCol.Children().Append(trigSub);
@@ -7651,7 +7636,7 @@ void SettingsWindow::RebuildSynergyPane()
         recPill.BorderBrush(Ui::Brush(m_recordingKvmTrigger ? m_palette.InkCapsuleFill : m_palette.Hairline));
         recPill.BorderThickness(ThicknessHelper::FromUniformLength(1.0));
         recPill.VerticalAlignment(VerticalAlignment::Center);
-        ToolTipService::SetToolTip(recPill, box_value(L"点击录制自定义跨屏切换快捷键（按 Esc 取消）"));
+        ToolTipService::SetToolTip(recPill, box_value(L"点击录制自定义跨屏锁定快捷键（按 Esc 取消）"));
 
         TextBlock recText;
         recText.Text(shortcutLabel);
