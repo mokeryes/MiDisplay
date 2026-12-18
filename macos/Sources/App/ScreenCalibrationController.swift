@@ -212,7 +212,8 @@ final class ScreenCalibrationController: ObservableObject {
             peerConnected: peerHasActiveDisplays,
             currentState: softKvm.currentState,
             isKvmEnabled: softKvm.isEnabled,
-            persistentRole: softKvm.role
+            activeLeaseOwnerHostId: softKvm.activeLeaseOwnerHostId,
+            activeFocusHostId: softKvm.activeFocusHostId
         )
 
         calibrationId = nextLocalCalibrationId
@@ -249,7 +250,7 @@ final class ScreenCalibrationController: ObservableObject {
         resetInactivityTimer()
 
         AppLogger.shared.info(
-            "实屏校准已启动 (id=#\(calibrationId), dualHost=\(startedWithConnectedPeer), directAppKit=\(usesDirectAppKitCapture), driver=\(activeDriverHostId == localHostId ? "local" : "peer"), localRoleBefore=\(softKvm.role.rawValue))",
+            "实屏校准已启动 (id=#\(calibrationId), dualHost=\(startedWithConnectedPeer), directAppKit=\(usesDirectAppKitCapture), driver=\(activeDriverHostId == localHostId ? "local" : "peer"), kvmStateBefore=\(softKvm.currentState.logLabel))",
             category: .peer
         )
     }
@@ -719,7 +720,8 @@ final class ScreenCalibrationController: ObservableObject {
         lastCommittedLayout = layout
 
         if applyToSystem || localOriginsChanged {
-            let cursorBefore = softKvm.currentState.isControlledByPeer
+            let isRemoteDrivingCursor = softKvm.isPeerLeaseHoldingLocalCursor || softKvm.currentState.isControlledByPeer
+            let cursorBefore = isRemoteDrivingCursor
                 ? softKvm.currentInjectedCursorPos
                 : currentCursorCGPoint()
             let changes = peerLink.applyUnifiedLayoutToLocalSystem(
@@ -735,7 +737,7 @@ final class ScreenCalibrationController: ObservableObject {
                     compensateCursorAfterOriginChange(
                         cursorBefore: cursorBefore,
                         changes: changes,
-                        isRemoteInjected: softKvm.currentState.isControlledByPeer
+                        isRemoteInjected: isRemoteDrivingCursor
                     )
                 }
             }

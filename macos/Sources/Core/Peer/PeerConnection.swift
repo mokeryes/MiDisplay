@@ -862,6 +862,8 @@ final class PeerChannelSession {
     private var bulkScheduler: PeerBulkScheduler?
 
     var onFrame: ((PeerFrameHeader, Data) -> Void)?
+    /// Control 通道在读线程原地解出 `0x35 KvmClockSync` 后的零抖动微秒回调（不切主线程）
+    var onClockSyncReceived: ((PeerKvmClockSyncPacket, Int64) -> Void)?
     var onDisconnected: ((String?) -> Void)?
 
     init(
@@ -1093,13 +1095,40 @@ final class PeerChannelSession {
         thread.start()
     }
 
+    /// Control 通道读线程原地处理 `0x35 KvmClockSync`：
+    /// - 收到 Ping (kind=0)：立即在当前读线程采样 `t2` / `t3` 并直接写回 Pong (kind=1)，确保 `(t3 - t2) < 20μs`；
+    /// - 收到 Pong (kind=1)：立即以 `t4 = recvMonoUs` 通知引擎更新 `PeerClockSync` 16 槽最低 RTT 滤波器。
+    private func handleIncomingControlFrameOnReadThread(_ frame: PeerPlaintextWireFrame) {
+        if channel == .control && frame.header.msgType == PeerMessageType.kvmClockSync.rawValue {
+            let recvMonoUs = PeerClockSync.monotonicNowUs()
+            if let pkt = try? PeerKvmClockSyncPacket.decode(frame.payload) {
+                if pkt.kind == PeerKvmClockSyncPacket.kindPing {
+                    let sendMonoUs = PeerClockSync.monotonicNowUs()
+                    let pongPayload = PeerKvmClockSyncPacket.pong(
+                        t1MonoUs: pkt.t1MonoUs,
+                        t2MonoUs: recvMonoUs,
+                        t3MonoUs: sendMonoUs
+                    ).encode()
+                    _ = writeRawFrameDirect(
+                        rawMsgType: PeerMessageType.kvmClockSync.rawValue,
+                        flags: 0,
+                        streamId: 0,
+                        payload: pongPayload
+                    )
+                }
+                onClockSyncReceived?(pkt, recvMonoUs)
+            }
+        }
+        onFrame?(frame.header, frame.payload)
+    }
+
     private func runReadLoop(initialBytes: Data) {
         var streamDecoder = PeerPlaintextFrameStreamDecoder()
         if !initialBytes.isEmpty {
             do {
                 let frames = try streamDecoder.append(initialBytes)
                 for frame in frames {
-                    onFrame?(frame.header, frame.payload)
+                    handleIncomingControlFrameOnReadThread(frame)
                 }
             } catch {
                 close(notifyReason: "initial_frame_decode_failed: \(error)")
@@ -1130,7 +1159,7 @@ final class PeerChannelSession {
                 do {
                     let frames = try streamDecoder.append(Data(buffer[0..<n]))
                     for frame in frames {
-                        onFrame?(frame.header, frame.payload)
+                        handleIncomingControlFrameOnReadThread(frame)
                     }
                 } catch {
                     close(notifyReason: "frame_decode_failed: \(error)")
@@ -1246,6 +1275,15 @@ final class PeerConnectionEngine {
     private var heartbeatTimer: DispatchSourceTimer?
     private let heartbeatQueue = DispatchQueue(label: "com.midisplay.peer.heartbeat", qos: .utility)
 
+    /// Soft KVM v2 微秒乒乓时钟同步状态（0x35 KvmClockSync + 心跳能力协商 kvmSymVer >= 2）
+    private let clockSyncLock = NSLock()
+    private var _clockSync = PeerClockSync()
+    private var _peerSupportsSymmetricV2: Bool = false
+    private var _clockSyncHighRateActive: Bool = false
+    private var _clockSyncBurstRemaining: Int = 0
+    private var clockSyncTimer: DispatchSourceTimer?
+    private let clockSyncQueue = DispatchQueue(label: "com.midisplay.peer.clocksync", qos: .userInteractive)
+
     /// 正在主动发起的外拨记录（用于双方同时点“连接”时的双向互拨自动信任）
     private var activeOutboundDialHostIds = Set<String>()
     private var activeOutboundDialIPs = Set<String>()
@@ -1266,6 +1304,7 @@ final class PeerConnectionEngine {
     var onPeerUnpaired: (() -> Void)?
     var onClockSample: ((Int64, Int64, Int64, String) -> Void)? // (t1, t2, t3, peerHostId)
     var onControlRttSample: ((Int) -> Void)? // 单调时钟测得的 Control 往返延迟（ms）
+    var onClockSyncUpdated: ((PeerClockSync, Bool) -> Void)? // (clockSyncSnapshot, peerSupportsSymmetricV2)
 
     init(
         identityStore: PeerIdentityStore,
@@ -1349,6 +1388,55 @@ final class PeerConnectionEngine {
         guard let ctrl, !ctrl.isClosed else { return false }
         if lastAct <= 0 { return true }
         return (PeerLayoutEngine.currentEpochMs() - lastAct) <= 5500
+    }
+
+    var clockSyncSnapshot: PeerClockSync {
+        clockSyncLock.lock()
+        defer { clockSyncLock.unlock() }
+        return _clockSync
+    }
+
+    var peerSupportsSymmetricV2: Bool {
+        clockSyncLock.lock()
+        defer { clockSyncLock.unlock() }
+        return _peerSupportsSymmetricV2
+    }
+
+    /// 触发 `8 × 25ms` 快速收敛突发采样（建连协商 `kvmSymVer >= 2` 或切入合体态时调用）。
+    func triggerClockSyncWarmupBurst() {
+        clockSyncQueue.async { [weak self] in
+            guard let self else { return }
+            self.clockSyncLock.lock()
+            let supported = self._peerSupportsSymmetricV2
+            if supported {
+                self._clockSyncBurstRemaining = 8
+            }
+            self.clockSyncLock.unlock()
+            guard supported, self.isControlConnected else { return }
+            self.rescheduleClockSyncTimerLockedOnQueue(delayMs: 0)
+        }
+    }
+
+    /// 切换时钟同步稳态巡航频率：合体激活态 `250ms` 周期（并触发 `8 × 25ms` 快速收敛），独立 `Locked` 态 `2000ms` 周期。
+    func setClockSyncHighRate(_ pooledActive: Bool) {
+        clockSyncQueue.async { [weak self] in
+            guard let self else { return }
+            self.clockSyncLock.lock()
+            let wasHighRate = self._clockSyncHighRateActive
+            self._clockSyncHighRateActive = pooledActive
+            let supported = self._peerSupportsSymmetricV2
+            if pooledActive && !wasHighRate && supported {
+                self._clockSyncBurstRemaining = 8
+            }
+            self.clockSyncLock.unlock()
+            guard supported, self.isControlConnected else { return }
+            if pooledActive && !wasHighRate {
+                self.rescheduleClockSyncTimerLockedOnQueue(delayMs: 0)
+            } else {
+                let nextMs = pooledActive ? 250 : 2000
+                self.rescheduleClockSyncTimerLockedOnQueue(delayMs: nextMs)
+            }
+        }
     }
 
     var currentPendingTrustRequest: PendingTrustRequest? {
@@ -1441,6 +1529,7 @@ final class PeerConnectionEngine {
             heartbeatTimer?.cancel()
             heartbeatTimer = nil
         }
+        stopClockSyncTimerAndReset()
 
         if cFd >= 0 {
             _ = Darwin.shutdown(cFd, SHUT_RDWR)
@@ -1466,6 +1555,7 @@ final class PeerConnectionEngine {
 
         ctrl?.close()
         bulk?.close()
+        stopClockSyncTimerAndReset()
         resolveBulkWaiters(false)
         notifyStatusChanged()
     }
@@ -2233,6 +2323,11 @@ final class PeerConnectionEngine {
                 payload: payload
             )
         }
+        if session.channel == .control {
+            session.onClockSyncReceived = { [weak self] pkt, recvMonoUs in
+                self?.handleIncomingClockSyncOnReadThread(pkt, recvMonoUs: recvMonoUs)
+            }
+        }
         session.onDisconnected = { [weak self] reason in
             self?.handleSessionDisconnected(session: session, reason: reason)
         }
@@ -2250,9 +2345,17 @@ final class PeerConnectionEngine {
         }
         stateLock.unlock()
 
+        if session.channel == .control {
+            resetClockSyncForNewSession()
+        }
+
         oldSession?.onDisconnected = nil
         oldSession?.close()
         session.startReading()
+        if session.channel == .control {
+            // 建连后立即发一帧携带 kvmSymVer=2 的心跳以在首个 RTT 内完成 v2 能力协商并启动 8×25ms 突发采样
+            sendInitialV2Heartbeat(on: session)
+        }
         if session.channel == .bulk {
             resolveBulkWaiters(true)
         }
@@ -2286,6 +2389,7 @@ final class PeerConnectionEngine {
         notifyStatusChanged()
 
         if wasActiveControl {
+            stopClockSyncTimerAndReset()
             resolveBulkWaiters(false)
             onControlDisconnected?(session.remoteIP, reason)
         }
@@ -2314,33 +2418,58 @@ final class PeerConnectionEngine {
             stateLock.unlock()
 
             if header.msgType == PeerMessageType.heartbeatPing.rawValue {
+                let t2MonoUs = PeerClockSync.monotonicNowUs()
                 if let ping = try? JSONDecoder().decode(PeerHeartbeatPacket.self, from: payload) {
+                    if (ping.kvmSymVer ?? 0) >= 2 {
+                        markPeerSupportsSymmetricV2()
+                    }
+                    let t3MonoUs = PeerClockSync.monotonicNowUs()
                     _ = sendControlJSON(
                         msgType: .heartbeatPong,
-                        value: PeerHeartbeatPacket(tsMs: PeerLayoutEngine.currentEpochMs(), echoTsMs: ping.tsMs)
+                        value: PeerHeartbeatPacket(
+                            tsMs: PeerLayoutEngine.currentEpochMs(),
+                            echoTsMs: ping.tsMs,
+                            kvmSymVer: 2,
+                            t1MonoUs: ping.t1MonoUs,
+                            t2MonoUs: ping.t1MonoUs != nil ? t2MonoUs : nil,
+                            t3MonoUs: ping.t1MonoUs != nil ? t3MonoUs : nil
+                        )
                     )
                 } else {
                     _ = sendControlJSON(
                         msgType: .heartbeatPong,
-                        value: PeerHeartbeatPacket(tsMs: PeerLayoutEngine.currentEpochMs())
+                        value: PeerHeartbeatPacket(
+                            tsMs: PeerLayoutEngine.currentEpochMs(),
+                            kvmSymVer: 2
+                        )
                     )
                 }
             } else if header.msgType == PeerMessageType.heartbeatPong.rawValue {
-                if let pong = try? JSONDecoder().decode(PeerHeartbeatPacket.self, from: payload),
-                   let echoTs = pong.echoTsMs {
-                    onClockSample?(echoTs, pong.tsMs, nowMs, peerHostId)
-                    var measuredRttMs: Int?
-                    stateLock.lock()
-                    if echoTs == lastPingTsMs && lastPingSentUptime > 0 {
-                        let elapsedMs = (ProcessInfo.processInfo.systemUptime - lastPingSentUptime) * 1000.0
-                        if elapsedMs >= 0 && elapsedMs <= 5000 {
-                            measuredRttMs = Int(elapsedMs.rounded())
-                        }
-                        lastPingSentUptime = 0
+                let t4MonoUs = PeerClockSync.monotonicNowUs()
+                if let pong = try? JSONDecoder().decode(PeerHeartbeatPacket.self, from: payload) {
+                    if (pong.kvmSymVer ?? 0) >= 2 {
+                        markPeerSupportsSymmetricV2()
                     }
-                    stateLock.unlock()
-                    if let measuredRttMs {
-                        onControlRttSample?(measuredRttMs)
+                    if let t1Us = pong.t1MonoUs,
+                       let t2Us = pong.t2MonoUs,
+                       let t3Us = pong.t3MonoUs {
+                        recordClockSyncPongSample(t1: t1Us, t2: t2Us, t3: t3Us, t4: t4MonoUs)
+                    }
+                    if let echoTs = pong.echoTsMs {
+                        onClockSample?(echoTs, pong.tsMs, nowMs, peerHostId)
+                        var measuredRttMs: Int?
+                        stateLock.lock()
+                        if echoTs == lastPingTsMs && lastPingSentUptime > 0 {
+                            let elapsedMs = (ProcessInfo.processInfo.systemUptime - lastPingSentUptime) * 1000.0
+                            if elapsedMs >= 0 && elapsedMs <= 5000 {
+                                measuredRttMs = Int(elapsedMs.rounded())
+                            }
+                            lastPingSentUptime = 0
+                        }
+                        stateLock.unlock()
+                        if let measuredRttMs {
+                            onControlRttSample?(measuredRttMs)
+                        }
                     }
                 }
             } else if header.msgType == PeerMessageType.peerUnpairNotify.rawValue {
@@ -2398,8 +2527,161 @@ final class PeerConnectionEngine {
         lastPingTsMs = nowMs
         lastPingSentUptime = ProcessInfo.processInfo.systemUptime
         stateLock.unlock()
-        _ = ctrl.sendJSON(msgType: .heartbeatPing, value: PeerHeartbeatPacket(tsMs: nowMs))
+        _ = ctrl.sendJSON(
+            msgType: .heartbeatPing,
+            value: PeerHeartbeatPacket(
+                tsMs: nowMs,
+                kvmSymVer: 2,
+                t1MonoUs: PeerClockSync.monotonicNowUs()
+            )
+        )
         maybeRedialBulkIfNeeded(forceImmediate: false)
+    }
+
+    // MARK: - 0x35 KvmClockSync 微秒乒乓同步调度
+
+    private func sendInitialV2Heartbeat(on session: PeerChannelSession) {
+        let nowMs = PeerLayoutEngine.currentEpochMs()
+        stateLock.lock()
+        lastPingTsMs = nowMs
+        lastPingSentUptime = ProcessInfo.processInfo.systemUptime
+        stateLock.unlock()
+        _ = session.sendJSON(
+            msgType: .heartbeatPing,
+            value: PeerHeartbeatPacket(
+                tsMs: nowMs,
+                kvmSymVer: 2,
+                t1MonoUs: PeerClockSync.monotonicNowUs()
+            )
+        )
+    }
+
+    private func handleIncomingClockSyncOnReadThread(_ pkt: PeerKvmClockSyncPacket, recvMonoUs: Int64) {
+        markPeerSupportsSymmetricV2()
+        if pkt.kind == PeerKvmClockSyncPacket.kindPong {
+            recordClockSyncPongSample(
+                t1: pkt.t1MonoUs,
+                t2: pkt.t2MonoUs,
+                t3: pkt.t3MonoUs,
+                t4: recvMonoUs
+            )
+        }
+    }
+
+    private func markPeerSupportsSymmetricV2() {
+        var becameSupported = false
+        var snapshot: PeerClockSync?
+        clockSyncLock.lock()
+        if !_peerSupportsSymmetricV2 {
+            _peerSupportsSymmetricV2 = true
+            becameSupported = true
+            snapshot = _clockSync
+        }
+        clockSyncLock.unlock()
+
+        if becameSupported {
+            if let snapshot {
+                onClockSyncUpdated?(snapshot, true)
+            }
+            triggerClockSyncWarmupBurst()
+        }
+    }
+
+    private func recordClockSyncPongSample(t1: Int64, t2: Int64, t3: Int64, t4: Int64) {
+        var updatedSnapshot: PeerClockSync?
+        var supported = false
+        clockSyncLock.lock()
+        if _clockSync.recordPong(t1MonoUs: t1, t2MonoUs: t2, t3MonoUs: t3, t4MonoUs: t4) {
+            updatedSnapshot = _clockSync
+            supported = _peerSupportsSymmetricV2
+        }
+        clockSyncLock.unlock()
+
+        if let updatedSnapshot {
+            onClockSyncUpdated?(updatedSnapshot, supported)
+        }
+    }
+
+    private func resetClockSyncForNewSession() {
+        var snapshot: PeerClockSync
+        clockSyncLock.lock()
+        _clockSync.reset()
+        _peerSupportsSymmetricV2 = false
+        _clockSyncBurstRemaining = 0
+        snapshot = _clockSync
+        clockSyncLock.unlock()
+        clockSyncQueue.async { [weak self] in
+            self?.clockSyncTimer?.cancel()
+            self?.clockSyncTimer = nil
+        }
+        onClockSyncUpdated?(snapshot, false)
+    }
+
+    private func stopClockSyncTimerAndReset() {
+        var snapshot: PeerClockSync
+        clockSyncLock.lock()
+        _clockSync.reset()
+        _peerSupportsSymmetricV2 = false
+        _clockSyncHighRateActive = false
+        _clockSyncBurstRemaining = 0
+        snapshot = _clockSync
+        clockSyncLock.unlock()
+        clockSyncQueue.async { [weak self] in
+            self?.clockSyncTimer?.cancel()
+            self?.clockSyncTimer = nil
+        }
+        onClockSyncUpdated?(snapshot, false)
+    }
+
+    /// 必须在 `clockSyncQueue` 上调用
+    private func rescheduleClockSyncTimerLockedOnQueue(delayMs: Int) {
+        clockSyncTimer?.cancel()
+        clockSyncTimer = nil
+        let timer = DispatchSource.makeTimerSource(queue: clockSyncQueue)
+        timer.schedule(
+            deadline: .now() + .milliseconds(max(0, delayMs)),
+            repeating: .never,
+            leeway: .milliseconds(2)
+        )
+        timer.setEventHandler { [weak self] in
+            self?.tickClockSyncOnQueue()
+        }
+        timer.resume()
+        clockSyncTimer = timer
+    }
+
+    /// 必须在 `clockSyncQueue` 上调用
+    private func tickClockSyncOnQueue() {
+        stateLock.lock()
+        let ctrl = controlSession
+        stateLock.unlock()
+        guard let ctrl, !ctrl.isClosed else {
+            clockSyncTimer?.cancel()
+            clockSyncTimer = nil
+            return
+        }
+
+        clockSyncLock.lock()
+        let supported = _peerSupportsSymmetricV2
+        let highRate = _clockSyncHighRateActive
+        var nextDelayMs: Int
+        if _clockSyncBurstRemaining > 0 {
+            _clockSyncBurstRemaining -= 1
+            nextDelayMs = _clockSyncBurstRemaining > 0 ? 25 : (highRate ? 250 : 2000)
+        } else {
+            nextDelayMs = highRate ? 250 : 2000
+        }
+        clockSyncLock.unlock()
+
+        guard supported else {
+            clockSyncTimer?.cancel()
+            clockSyncTimer = nil
+            return
+        }
+
+        let pingPayload = PeerKvmClockSyncPacket.ping(t1MonoUs: PeerClockSync.monotonicNowUs()).encode()
+        _ = ctrl.send(msgType: .kvmClockSync, payload: pingPayload)
+        rescheduleClockSyncTimerLockedOnQueue(delayMs: nextDelayMs)
     }
 
     private func notifyStatusChanged() {

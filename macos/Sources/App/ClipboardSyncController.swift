@@ -74,6 +74,8 @@ final class ClipboardSyncController: ObservableObject {
     var onInboundDragOverlayChanged: (@MainActor (CursorPortalOverlayController.DragOverlayState) -> Void)?
     var currentDropCursorProvider: (@MainActor () -> CGPoint)?
     var kvmStateProvider: (@MainActor () -> SoftKvmState)?
+    var kvmActiveSessionIdProvider: (@MainActor () -> UInt32?)?
+    var isReverseInboundDragEligibleProvider: (@MainActor () -> Bool)?
     var onReverseDragSyncReceived: (@MainActor (DragSessionSyncPayload) -> Void)?
 
     let engine: ClipboardSyncEngine
@@ -239,11 +241,16 @@ final class ClipboardSyncController: ObservableObject {
             guard !payload.dragId.isEmpty, !payload.token.isEmpty, !payload.items.isEmpty else {
                 return
             }
-            if case .controlledByPeer(let currentSessionId) = kvmState {
-                // B2：正向入站校验当前受控会话 ID，阻断过期或跨会话幽灵浮标
-                if payload.kvmSessionId != 0 && payload.kvmSessionId != currentSessionId {
+            let isReverseEligible = isReverseInboundDragEligibleProvider?() ?? false
+            if isReverseEligible {
+                // 本机物理左键正从远端焦点会话将对端文件拖回本机 -> 路由至 ReverseInboundDrag 互斥处理
+                onReverseDragSyncReceived?(payload)
+            } else if kvmState.isPooledLocalFocus {
+                // v2 对称正向入站（PooledLocalFocus / 兼容旧 ControlledByPeer）：校验活跃会话 ID，阻断过期幽灵浮标
+                let activeSessionId = kvmActiveSessionIdProvider?() ?? kvmState.activeSessionId ?? 0
+                if payload.kvmSessionId != 0 && activeSessionId != 0 && payload.kvmSessionId != activeSessionId {
                     AppLogger.shared.warning(
-                        "忽略会话不匹配的跨设备文件拖拽入站: dragId=\(payload.dragId), payloadSession=#\(payload.kvmSessionId), activeSession=#\(currentSessionId)",
+                        "忽略会话不匹配的跨设备文件拖拽入站: dragId=\(payload.dragId), payloadSession=#\(payload.kvmSessionId), activeSession=#\(activeSessionId)",
                         category: .peer
                     )
                     return
@@ -256,7 +263,7 @@ final class ClipboardSyncController: ObservableObject {
                     category: .peer
                 )
             } else {
-                // 非 ControlledByPeer 态：转交 SoftKvmController 判定是否为反向拖入（CrossedToPeer 暂存或 500ms 迟到窗口），其余状态严禁点亮幽灵浮标
+                // 非 PooledLocalFocus 态（如 PooledRemoteFocus 暂存或 500ms 迟到窗口）：转交 SoftKvmController 判定，其余状态严禁点亮幽灵浮标
                 onReverseDragSyncReceived?(payload)
             }
 
@@ -296,10 +303,12 @@ final class ClipboardSyncController: ObservableObject {
                 return
             }
             if let kvmState = kvmStateProvider?(),
-               case .controlledByPeer(let currentSessionId) = kvmState,
+               kvmState.isPooledLocalFocus,
+               let currentSessionId = kvmActiveSessionIdProvider?() ?? kvmState.activeSessionId,
+               currentSessionId != 0,
                currentSessionId != payload.kvmSessionId {
                 AppLogger.shared.warning(
-                    "忽略过期受控会话的跨设备拖拽投放提交: dragId=\(payload.dragId), payloadSession=#\(payload.kvmSessionId), activeSession=#\(currentSessionId)",
+                    "忽略过期活跃会话的跨设备拖拽投放提交: dragId=\(payload.dragId), payloadSession=#\(payload.kvmSessionId), activeSession=#\(currentSessionId)",
                     category: .peer
                 )
                 return
