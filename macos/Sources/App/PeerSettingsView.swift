@@ -1190,10 +1190,8 @@ private struct SynergyControlsCard: View {
                 if softKvm.role == .controller {
                     rowDivider(p)
 
-                    // Row 3: 穿越快捷键（固定 Control + Command，仅主控显示）
-                    controlRow(p, icon: "command", title: "穿越快捷键") {
-                        staticSpecBadge(p, text: "⌃ + ⌘")
-                    }
+                    // Row 3: 穿越快捷键（Toggle 模式可点击录制自定义 + 一键恢复默认 ⌃ + ⌘ + K，仅主控显示）
+                    KvmToggleHotkeyControlRow(softKvm: softKvm)
                 }
 
                 rowDivider(p)
@@ -1276,5 +1274,215 @@ private struct SynergyControlsCard: View {
             .fill(p.hairline)
             .frame(height: 0.5)
             .padding(.leading, 42)
+    }
+}
+
+// MARK: - Toggle 穿越快捷键可点击录制控件（默认 ⌃ + ⌘ + K + 一键恢复默认 + 合法性与冲突内联单色提示）
+
+private struct KvmToggleHotkeyControlRow: View {
+    @ObservedObject var softKvm: SoftKvmController
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
+
+    @State private var isRecording = false
+    @State private var validationHint: String?
+    @State private var keyMonitor: Any?
+
+    private var palette: DS.Palette {
+        DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+    }
+
+    var body: some View {
+        let p = palette
+        let isDefault = (softKvm.toggleHotkey == .defaultToggle)
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 12) {
+                AirIconWell(systemImage: "command", size: 30, iconSize: 13.5, radius: 9)
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text("穿越快捷键")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(p.ink)
+                    Text("按一次切换跨屏通道开关")
+                        .font(.system(size: 11.5, weight: .regular))
+                        .foregroundStyle(p.titanium2)
+                }
+                Spacer(minLength: 10)
+
+                HStack(spacing: 6) {
+                    Button {
+                        if isRecording {
+                            stopRecording(clearHint: true)
+                        } else {
+                            startRecording()
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            if isRecording {
+                                Circle()
+                                    .fill(p.ink)
+                                    .frame(width: 5.5, height: 5.5)
+                            }
+                            Text(isRecording ? "请按下快捷键…" : softKvm.toggleHotkey.displayString)
+                                .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(isRecording ? p.ink : p.ink)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5.5)
+                        .background(isRecording ? p.surface : p.tile, in: Capsule())
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(isRecording ? p.ink.opacity(0.65) : p.hairline, lineWidth: isRecording ? 1.2 : 0.75)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .help(isRecording ? "点击取消录制" : "点击录制自定义跨屏切换快捷键")
+
+                    if isRecording {
+                        Button("取消") {
+                            stopRecording(clearHint: true)
+                        }
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 26))
+                    } else if !isDefault {
+                        Button {
+                            softKvm.toggleHotkey = .defaultToggle
+                            validationHint = nil
+                        } label: {
+                            Image(systemName: "arrow.counterclockwise")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(p.titanium)
+                                .frame(width: 26, height: 26)
+                                .background(p.tile, in: Circle())
+                                .overlay {
+                                    Circle().strokeBorder(p.hairline, lineWidth: 0.75)
+                                }
+                        }
+                        .buttonStyle(.plain)
+                        .help("恢复默认（\(SoftKvmToggleHotkeyConfig.defaultToggle.displayString)）")
+                        .accessibilityLabel("恢复默认穿越快捷键")
+                    }
+                }
+            }
+            .padding(.vertical, 9)
+
+            if let hint = validationHint, !hint.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.circle")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(p.ember)
+                    Text(hint)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(p.titanium)
+                        .lineLimit(2)
+                }
+                .padding(.leading, 42)
+                .padding(.bottom, 8)
+            }
+        }
+        .onDisappear {
+            stopRecording(clearHint: false)
+        }
+    }
+
+    private func startRecording() {
+        stopRecording(clearHint: false)
+        validationHint = nil
+        isRecording = true
+        softKvm.isRecordingCustomTrigger = true
+
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { event in
+            guard isRecording else { return event }
+            if event.type == .flagsChanged {
+                return nil
+            }
+            handleRecordedKeyDown(event)
+            return nil
+        }
+    }
+
+    private func stopRecording(clearHint: Bool) {
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyMonitor = nil
+        }
+        if isRecording {
+            isRecording = false
+            softKvm.isRecordingCustomTrigger = false
+        }
+        if clearHint {
+            validationHint = nil
+        }
+    }
+
+    private func handleRecordedKeyDown(_ event: NSEvent) {
+        let keyCode = event.keyCode
+        let cgFlags = Self.cgEventFlags(from: event.modifierFlags)
+        let validation = SoftKvmToggleHotkeyConfig.validate(
+            keyCode: keyCode,
+            modifierFlagsRaw: cgFlags.rawValue
+        )
+        guard validation.isValid else {
+            validationHint = validation.errorMessage ?? "无效快捷键组合"
+            return
+        }
+
+        let candidate = SoftKvmToggleHotkeyConfig(
+            keyCode: keyCode,
+            modifierFlagsRaw: cgFlags.rawValue
+        )
+        if let conflictMessage = Self.detectConflict(for: candidate) {
+            validationHint = conflictMessage
+            return
+        }
+
+        softKvm.toggleHotkey = candidate
+        validationHint = nil
+        stopRecording(clearHint: false)
+    }
+
+    private static func cgEventFlags(from flags: NSEvent.ModifierFlags) -> CGEventFlags {
+        let relevant = flags.intersection(.deviceIndependentFlagsMask)
+        var out: CGEventFlags = []
+        if relevant.contains(.control) { out.insert(.maskControl) }
+        if relevant.contains(.option) { out.insert(.maskAlternate) }
+        if relevant.contains(.shift) { out.insert(.maskShift) }
+        if relevant.contains(.command) { out.insert(.maskCommand) }
+        return out
+    }
+
+    private static func detectConflict(for candidate: SoftKvmToggleHotkeyConfig) -> String? {
+        let mods = CGEventFlags(rawValue: candidate.modifierFlagsRaw)
+        let onlyCmd = (mods == .maskCommand)
+        let reservedCmdKeyCodes: Set<UInt16> = [
+            UInt16(kVK_ANSI_Q),
+            UInt16(kVK_ANSI_W),
+            UInt16(kVK_ANSI_H),
+            UInt16(kVK_ANSI_M),
+            UInt16(kVK_Tab),
+            UInt16(kVK_Space),
+        ]
+        if onlyCmd && reservedCmdKeyCodes.contains(candidate.keyCode) {
+            return "与系统常用快捷键 \(candidate.displayString) 冲突，请更换组合"
+        }
+
+        let carbonMods = carbonModifiers(from: mods)
+        let inputBindings = InputHotkeyStore().allBindings()
+        for (source, binding) in inputBindings {
+            if binding.keyCode == UInt32(candidate.keyCode) && binding.carbonModifiers == carbonMods {
+                return "与切源快捷键（\(source.displayName)）冲突，请更换组合"
+            }
+        }
+        return nil
+    }
+
+    private static func carbonModifiers(from flags: CGEventFlags) -> UInt32 {
+        var mask: UInt32 = 0
+        if flags.contains(.maskControl) { mask |= HotkeyBinding.controlMask }
+        if flags.contains(.maskAlternate) { mask |= HotkeyBinding.optionMask }
+        if flags.contains(.maskShift) { mask |= HotkeyBinding.shiftMask }
+        if flags.contains(.maskCommand) { mask |= HotkeyBinding.commandMask }
+        return mask
     }
 }

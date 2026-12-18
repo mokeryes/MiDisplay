@@ -8,6 +8,10 @@ private final class CalibrationClickThroughPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
+
     init(contentRect: NSRect) {
         super.init(
             contentRect: contentRect,
@@ -15,12 +19,15 @@ private final class CalibrationClickThroughPanel: NSPanel {
             backing: .buffered,
             defer: false
         )
-        level = .screenSaver
+        isFloatingPanel = true
+        level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
         ignoresMouseEvents = true
         hidesOnDeactivate = false
+        canHide = false
+        worksWhenModal = true
         isReleasedWhenClosed = false
         animationBehavior = .none
         collectionBehavior = [
@@ -36,6 +43,10 @@ private final class CalibrationInteractivePillPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
+
     init(contentRect: NSRect) {
         super.init(
             contentRect: contentRect,
@@ -43,12 +54,15 @@ private final class CalibrationInteractivePillPanel: NSPanel {
             backing: .buffered,
             defer: false
         )
-        level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 1)
+        isFloatingPanel = true
+        level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 2)
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
         ignoresMouseEvents = false
         hidesOnDeactivate = false
+        canHide = false
+        worksWhenModal = true
         isReleasedWhenClosed = false
         animationBehavior = .none
         collectionBehavior = [
@@ -108,6 +122,18 @@ private final class CalibrationEdgeStripView: NSView {
     override var isOpaque: Bool { false }
     override var isFlipped: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { directCaptureEnabled }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.isOpaque = false
+        layer?.backgroundColor = NSColor.clear.cgColor
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -954,6 +980,9 @@ private final class CalibrationGuideLineView: NSView {
     init(frame: NSRect, isHorizontal: Bool) {
         self.isHorizontal = isHorizontal
         super.init(frame: frame)
+        wantsLayer = true
+        layer?.isOpaque = false
+        layer?.backgroundColor = NSColor.clear.cgColor
     }
 
     @available(*, unavailable)
@@ -1019,6 +1048,18 @@ private final class CalibrationDragReadoutView: NSView {
     }
 
     override var isOpaque: Bool { false }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.isOpaque = false
+        layer?.backgroundColor = NSColor.clear.cgColor
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
 
     private static let obsidianFill = NSColor(srgbRed: 19.0 / 255.0, green: 21.0 / 255.0, blue: 24.0 / 255.0, alpha: 0.92)
     private static let tealBorder = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.58)
@@ -1133,6 +1174,18 @@ private final class CalibrationDonePillView: NSView {
 
     override var isOpaque: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.isOpaque = false
+        layer?.backgroundColor = NSColor.clear.cgColor
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
 
     private static let hintText = "可跨接缝 · 拖动滑块对齐"
     private static let doneText = "完成"
@@ -1439,6 +1492,7 @@ final class ScreenCalibrationOverlayController {
     private var lastReadoutOrigin: NSPoint?
 
     private var cachedMainDisplayHeight: CGFloat = 1080
+    private var screenParametersObserver: NSObjectProtocol?
     private var isVisible = false
     private var showDonePill = false
     private var directCaptureEnabled = false
@@ -1446,10 +1500,46 @@ final class ScreenCalibrationOverlayController {
     private var hasHorizontalBlueSeam = false
     private var currentLocalHostId: String = ""
     private var currentLocalDisplays: [PeerDisplayDescriptor] = []
+    private var currentLayout: UnifiedWorkspaceLayout?
     private var currentPlacementsByKey: [String: UnifiedDisplayPlacement] = [:]
     private var currentResolution: WorkspaceSeamResolution = WorkspaceSeamResolution(seams: [], borders: [])
     private var hoveredSeamId: String?
     private var draggingSeamId: String?
+
+    init() {
+        refreshMainDisplayHeight()
+        screenParametersObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleScreenParametersChanged()
+            }
+        }
+    }
+
+    deinit {
+        if let obs = screenParametersObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    private func handleScreenParametersChanged() {
+        refreshMainDisplayHeight()
+        guard isVisible, let layout = currentLayout else { return }
+        render(
+            localHostId: currentLocalHostId,
+            localDisplays: currentLocalDisplays,
+            layout: layout,
+            resolution: currentResolution,
+            showDonePill: showDonePill,
+            preferredInitiatorScreenPoint: nil,
+            hoveredSeamId: hoveredSeamId,
+            draggingSeamId: draggingSeamId,
+            directCaptureEnabled: directCaptureEnabled
+        )
+    }
 
     /// 发起端顶部「完成」轻浮层在 CG 全局屏幕坐标系中的矩形（供 `SoftKvmController` 优先放行点击事件）
     private(set) var donePillCGFrame: CGRect?
@@ -1486,6 +1576,7 @@ final class ScreenCalibrationOverlayController {
         self.directCaptureEnabled = directCaptureEnabled
         self.currentLocalHostId = localHostId
         self.currentLocalDisplays = localDisplays.filter(\.isActive)
+        self.currentLayout = layout
         self.currentResolution = resolution
         self.hoveredSeamId = hoveredSeamId
         self.draggingSeamId = draggingSeamId
@@ -1515,8 +1606,9 @@ final class ScreenCalibrationOverlayController {
                 let cgRect = edgeStripCGRect(for: disp, edge: edge)
                 let cocoaRect = cgRectToCocoa(cgRect)
 
-                if !framesNearlyEqual(entry.panel.frame, cocoaRect) {
-                    entry.panel.setFrame(cocoaRect, display: false)
+                let frameChanged = !framesNearlyEqual(entry.panel.frame, cocoaRect)
+                if frameChanged {
+                    entry.panel.setFrame(cocoaRect, display: true)
                     entry.view.frame = NSRect(origin: .zero, size: cocoaRect.size)
                 }
 
@@ -1575,9 +1667,11 @@ final class ScreenCalibrationOverlayController {
                 entry.panel.ignoresMouseEvents = !panelInteractive
                 entry.panel.acceptsMouseMovedEvents = panelInteractive
 
-                if !entry.panel.isVisible {
-                    entry.panel.orderFrontRegardless()
+                if frameChanged || !entry.panel.isVisible {
+                    entry.view.needsDisplay = true
+                    entry.panel.displayIfNeeded()
                 }
+                entry.panel.orderFrontRegardless()
             }
         }
 
@@ -1679,9 +1773,10 @@ final class ScreenCalibrationOverlayController {
                 if pool.lastHorizontalSize != targetSize {
                     pool.lastHorizontalSize = targetSize
                     let rect = NSRect(origin: cocoaOrigin, size: targetSize)
-                    pool.horizontalPanel.setFrame(rect, display: false)
+                    pool.horizontalPanel.setFrame(rect, display: true)
                     pool.horizontalView.frame = NSRect(origin: .zero, size: targetSize)
                     pool.horizontalView.needsDisplay = true
+                    pool.horizontalPanel.displayIfNeeded()
                     pool.lastHorizontalOrigin = cocoaOrigin
                 } else if pool.lastHorizontalOrigin != cocoaOrigin {
                     pool.lastHorizontalOrigin = cocoaOrigin
@@ -1690,8 +1785,10 @@ final class ScreenCalibrationOverlayController {
 
                 pool.horizontalView.isEmphasized = dragging
                 if !pool.horizontalPanel.isVisible {
-                    pool.horizontalPanel.orderFrontRegardless()
+                    pool.horizontalView.needsDisplay = true
+                    pool.horizontalPanel.displayIfNeeded()
                 }
+                pool.horizontalPanel.orderFrontRegardless()
             } else if pool.horizontalPanel.isVisible {
                 pool.horizontalPanel.orderOut(nil)
                 pool.lastHorizontalOrigin = nil
@@ -1710,9 +1807,10 @@ final class ScreenCalibrationOverlayController {
                 if pool.lastVerticalSize != targetSize {
                     pool.lastVerticalSize = targetSize
                     let rect = NSRect(origin: cocoaOrigin, size: targetSize)
-                    pool.verticalPanel.setFrame(rect, display: false)
+                    pool.verticalPanel.setFrame(rect, display: true)
                     pool.verticalView.frame = NSRect(origin: .zero, size: targetSize)
                     pool.verticalView.needsDisplay = true
+                    pool.verticalPanel.displayIfNeeded()
                     pool.lastVerticalOrigin = cocoaOrigin
                 } else if pool.lastVerticalOrigin != cocoaOrigin {
                     pool.lastVerticalOrigin = cocoaOrigin
@@ -1721,8 +1819,10 @@ final class ScreenCalibrationOverlayController {
 
                 pool.verticalView.isEmphasized = dragging
                 if !pool.verticalPanel.isVisible {
-                    pool.verticalPanel.orderFrontRegardless()
+                    pool.verticalView.needsDisplay = true
+                    pool.verticalPanel.displayIfNeeded()
                 }
+                pool.verticalPanel.orderFrontRegardless()
             } else if pool.verticalPanel.isVisible {
                 pool.verticalPanel.orderOut(nil)
                 pool.lastVerticalOrigin = nil
@@ -1747,7 +1847,7 @@ final class ScreenCalibrationOverlayController {
         if dragReadoutPanel == nil {
             let view = CalibrationDragReadoutView(frame: NSRect(x: 0, y: 0, width: 84, height: 42))
             let panel = CalibrationClickThroughPanel(contentRect: view.frame)
-            panel.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 1)
+            panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 2)
             panel.contentView = view
             dragReadoutPanel = panel
             dragReadoutView = view
@@ -1755,8 +1855,9 @@ final class ScreenCalibrationOverlayController {
         guard let panel = dragReadoutPanel, let view = dragReadoutView else { return }
         view.text = formatted
         let size = view.preferredSize()
-        if panel.frame.size != size {
-            panel.setContentSize(size)
+        let sizeChanged = panel.frame.size != size
+        if sizeChanged {
+            panel.setFrame(NSRect(origin: panel.frame.origin, size: size), display: true)
             view.frame = NSRect(origin: .zero, size: size)
         }
 
@@ -1790,11 +1891,11 @@ final class ScreenCalibrationOverlayController {
         let nextOrigin = NSPoint(x: originX.rounded(), y: originY.rounded())
         if lastReadoutOrigin != nextOrigin {
             lastReadoutOrigin = nextOrigin
-            panel.setFrameOrigin(nextOrigin)
+            panel.setFrame(NSRect(origin: nextOrigin, size: size), display: true)
         }
-        if !panel.isVisible {
-            panel.orderFrontRegardless()
-        }
+        view.needsDisplay = true
+        panel.displayIfNeeded()
+        panel.orderFrontRegardless()
     }
 
     func hideDragReadout() {
@@ -1878,12 +1979,13 @@ final class ScreenCalibrationOverlayController {
             let targetFrame = NSRect(origin: NSPoint(x: originX, y: originY), size: size)
             if !framesNearlyEqual(panel.frame, targetFrame) {
                 panel.setFrame(targetFrame, display: true)
+                view.frame = NSRect(origin: .zero, size: targetFrame.size)
             }
         }
 
-        if !panel.isVisible {
-            panel.orderFrontRegardless()
-        }
+        view.needsDisplay = true
+        panel.displayIfNeeded()
+        panel.orderFrontRegardless()
         // 暴露精确可点区域（去掉透明阴影边距）的 CG 坐标供 SoftKvmController 钩子放行
         let visualCocoaRect = panel.frame.insetBy(dx: 8.0, dy: 8.0)
         donePillCGFrame = cocoaRectToCG(visualCocoaRect)
