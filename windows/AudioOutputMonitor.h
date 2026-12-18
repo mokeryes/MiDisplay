@@ -14,6 +14,9 @@
 #include <combaseapi.h>
 #include <mmdeviceapi.h>
 #include <propidl.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "ole32.lib")
+#endif
 #endif
 
 // Windows EndpointFormFactor 数值常量（与 <mmdeviceapi.h> 保持一致，供跨平台纯逻辑与单测复用）

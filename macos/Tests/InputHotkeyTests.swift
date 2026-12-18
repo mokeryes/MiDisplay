@@ -391,7 +391,7 @@ func runInputHotkeyTests() {
     }
 
     if failed > 0 {
-        fputs("❌ InputHotkeyTests: \(failed)/\(passed + failed) 项测试失败\n", stderr)
+        fputs("✗ InputHotkeyTests: \(failed)/\(passed + failed) 项测试失败\n", stderr)
         exit(1)
     }
 }

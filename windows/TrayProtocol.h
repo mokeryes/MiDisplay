@@ -63,6 +63,7 @@ namespace TrayProtocol
         HoldToScreenOff = 2,
         InputSwitch = 3,
         DisplayIdentify = 4,
+        DisplayIdentifyAll = 5,
     };
 
     enum class Command : UINT

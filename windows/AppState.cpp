@@ -16,6 +16,7 @@
 #include <cstring>
 #include <cwchar>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <mutex>
 #include <sstream>
@@ -388,9 +389,6 @@ AppState::AppState(Dispatch dispatch) : m_dispatch(std::move(dispatch))
     m_displays = EnumerateSortedDisplays();
     RefreshInactiveAvailableDisplays();
     ReloadProfiles();
-    RefreshBuiltinBrightnessAsync();
-    RefreshAudioOutputAsync();
-    StartAudioOutputNotificationWatcher();
     UpdateLocalSeamWarpTopology();
     SyncLocalSeamWarpMouseHook();
     RefreshVolumeHookCache();
@@ -2186,6 +2184,9 @@ void AppState::Refresh(bool fromTimer)
     if (!m_initialized)
     {
         m_initialized = true;
+        RefreshBuiltinBrightnessAsync();
+        RefreshAudioOutputAsync();
+        StartAudioOutputNotificationWatcher();
         for (auto const& entry : m_monitors)
         {
             StartEntry(entry);
@@ -3114,51 +3115,67 @@ void AppState::ApplyVolumeForEntry(std::shared_ptr<MonitorEntry> const& entry, i
         entry->ddcVolume.cachedPercent = predicted;
         entry->extPref.cachedVolume = predicted;
 
-        // 350ms 防抖合并：滑块拖动或按键连发期间即时更新内存态与 HUD，防抖收敛后再执行 DDC 写入与注册表落盘
+        // 350ms 防抖合并：滑块拖动或按键连发期间即时更新内存态与 HUD，单合并工作线程收敛后执行一次 DDC 写入与注册表落盘
         constexpr auto kDdcVolumeDebounce = std::chrono::milliseconds(350);
         auto const effectiveDebounce = std::max(debounce, kDdcVolumeDebounce);
         uint64_t const token = ++entry->ddcVolumeDebounceToken;
         uint64_t const generation = entry->connectionGeneration;
-        auto weakSelf = weak_from_this();
-        auto dispatch = m_dispatch;
+        int64_t const deadlineMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch() + effectiveDebounce).count();
+        entry->ddcVolumeDebounceDeadlineMs.store(deadlineMs, std::memory_order_release);
 
-        try
+        bool expectedScheduled = false;
+        if (entry->ddcVolumeDebounceActive.compare_exchange_strong(expectedScheduled, true, std::memory_order_acq_rel))
         {
-            std::thread([weakSelf, entry, token, generation, effectiveDebounce, dispatch] {
-                std::this_thread::sleep_for(effectiveDebounce);
-                dispatch([weakSelf, entry, token, generation] {
-                    auto self = weakSelf.lock();
-                    if (!self || entry->connectionGeneration != generation
-                        || entry->ddcVolumeDebounceToken != token
-                        || !entry->hasPhysicalDisplay || entry->gdiDeviceName.empty())
+            auto weakSelf = weak_from_this();
+            auto dispatch = m_dispatch;
+            try
+            {
+                std::thread([weakSelf, entry, generation, dispatch] {
+                    for (;;)
                     {
-                        return;
+                        int64_t const targetMs = entry->ddcVolumeDebounceDeadlineMs.load(std::memory_order_acquire);
+                        int64_t const nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+                        if (nowMs >= targetMs) break;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(std::min<int64_t>(targetMs - nowMs, 50)));
                     }
-                    int const finalVol = std::clamp(entry->extPref.cachedVolume, 0, 100);
-                    self->EnsureDdcManager();
-                    auto weakInner = self->weak_from_this();
-                    auto innerDispatch = self->m_dispatch;
-                    self->m_ddcManager->SetVolumeAsync(entry->physicalDisplayKey, entry->gdiDeviceName,
-                        finalVol, entry->ddcVolume.maxValue,
-                        [weakInner, entry, generation, finalVol, innerDispatch](bool ok, uint8_t, uint32_t) {
-                            innerDispatch([weakInner, entry, generation, finalVol, ok] {
-                                auto s = weakInner.lock();
-                                if (!s || entry->connectionGeneration != generation) return;
-                                if (ok) entry->ddcVolume.RecordWriteSuccess(finalVol);
-                                else entry->ddcVolume.RecordWriteFailure();
+                    entry->ddcVolumeDebounceActive.store(false, std::memory_order_release);
+                    dispatch([weakSelf, entry, generation] {
+                        auto self = weakSelf.lock();
+                        if (!self || entry->connectionGeneration != generation
+                            || !entry->hasPhysicalDisplay || entry->gdiDeviceName.empty())
+                        {
+                            return;
+                        }
+                        int const finalVol = std::clamp(entry->extPref.cachedVolume, 0, 100);
+                        self->EnsureDdcManager();
+                        auto weakInner = self->weak_from_this();
+                        auto innerDispatch = self->m_dispatch;
+                        self->m_ddcManager->SetVolumeAsync(entry->physicalDisplayKey, entry->gdiDeviceName,
+                            finalVol, entry->ddcVolume.maxValue,
+                            [weakInner, entry, generation, finalVol, innerDispatch](bool ok, uint8_t, uint32_t) {
+                                innerDispatch([weakInner, entry, generation, finalVol, ok] {
+                                    auto s = weakInner.lock();
+                                    if (!s || entry->connectionGeneration != generation) return;
+                                    if (ok) entry->ddcVolume.RecordWriteSuccess(finalVol);
+                                    else entry->ddcVolume.RecordWriteFailure();
+                                });
                             });
-                        });
-                    Config::UpsertExternalDisplayPref(entry->extPref);
-                });
-            }).detach();
+                        Config::UpsertExternalDisplayPref(entry->extPref);
+                    });
+                }).detach();
+            }
+            catch (...)
+            {
+                entry->ddcVolumeDebounceActive.store(false, std::memory_order_release);
+                EnsureDdcManager();
+                m_ddcManager->SetVolumeAsync(entry->physicalDisplayKey, entry->gdiDeviceName,
+                    predicted, entry->ddcVolume.maxValue, {});
+                Config::UpsertExternalDisplayPref(entry->extPref);
+            }
         }
-        catch (...)
-        {
-            EnsureDdcManager();
-            m_ddcManager->SetVolumeAsync(entry->physicalDisplayKey, entry->gdiDeviceName,
-                predicted, entry->ddcVolume.maxValue, {});
-            Config::UpsertExternalDisplayPref(entry->extPref);
-        }
+        (void)token;
 
         Notify();
         return;
@@ -4654,38 +4671,11 @@ void AppState::IdentifyMonitor(int index)
     auto identities = BuildIdentityEntries();
     if (index == -1 && !m_displays.empty())
     {
-        // 多屏同时弹出独立识别卡：按物理屏逐一错峰 25ms 下发，VolumeHud 为每块屏维护独立浮标窗口互不覆盖
-        auto weakSelf = weak_from_this();
-        auto dispatch = m_dispatch;
-        for (size_t i = 0; i < m_displays.size(); ++i)
-        {
-            auto disp = m_displays[i];
-            std::wstring headline = SystemDisplay::DisplayIdentityMapper::ResolvedDisplayTitle(disp, identities, m_displayMapping);
-            std::wstring subtitle = disp.Subtitle();
-            if (i == 0)
-            {
-                PublishDisplayIdentify(disp, headline, subtitle);
-            }
-            else
-            {
-                try
-                {
-                    std::thread([weakSelf, dispatch, disp, headline, subtitle, delayMs = static_cast<int>(i) * 35] {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
-                        dispatch([weakSelf, disp, headline, subtitle] {
-                            if (auto self = weakSelf.lock())
-                            {
-                                self->PublishDisplayIdentify(disp, headline, subtitle);
-                            }
-                        });
-                    }).detach();
-                }
-                catch (...)
-                {
-                    PublishDisplayIdentify(disp, headline, subtitle);
-                }
-            }
-        }
+        // 单次快照原子广播全屏识别指令，由 UI 进程同步遍历全部物理屏一次性弹出独立识别卡，彻底消除 35ms 覆盖竞态
+        HudPayload hud;
+        hud.mode = TrayProtocol::HudMode::DisplayIdentifyAll;
+        m_hud = std::move(hud);
+        PublishHud();
         return;
     }
 
@@ -10133,6 +10123,10 @@ void AppState::SetContrast(int target)
 
 void AppState::RefreshBuiltinBrightnessAsync()
 {
+    if (weak_from_this().expired())
+    {
+        return;
+    }
     if (!m_hasBuiltinDisplay)
     {
         if (m_builtinBrightnessSupported)
@@ -10474,6 +10468,10 @@ AppState::VolumeHookEvalResult AppState::EvaluateVolumeCaptureAtPoint(POINT curs
 
 void AppState::RefreshAudioOutputAsync()
 {
+    if (weak_from_this().expired())
+    {
+        return;
+    }
     bool expected = false;
     if (!m_audioQueryInFlight.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
     {
@@ -10519,13 +10517,18 @@ void AppState::StartAudioOutputNotificationWatcher()
 {
     if (m_audioWatcherThread.joinable()) return;
     auto weakSelf = weak_from_this();
+    if (weakSelf.expired()) return;
     auto dispatch = m_dispatch;
+    m_audioWatcherStopRequested.store(false, std::memory_order_release);
+    std::promise<void> ready;
+    auto readyFuture = ready.get_future();
     try
     {
-        m_audioWatcherThread = std::thread([this, weakSelf, dispatch] {
-            m_audioWatcherThreadId.store(GetCurrentThreadId(), std::memory_order_release);
+        m_audioWatcherThread = std::thread([this, weakSelf, dispatch, ready = std::move(ready)]() mutable {
             MSG msg{};
             PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+            m_audioWatcherThreadId.store(GetCurrentThreadId(), std::memory_order_release);
+            ready.set_value();
 
             HRESULT const hrInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
             bool const shouldUninit = (hrInit == S_OK || hrInit == S_FALSE);
@@ -10533,7 +10536,8 @@ void AppState::StartAudioOutputNotificationWatcher()
             AudioEndpointChangeClient* client = nullptr;
             bool registered = false;
 
-            if (SUCCEEDED(hrInit) || hrInit == RPC_E_CHANGED_MODE)
+            if (!m_audioWatcherStopRequested.load(std::memory_order_acquire)
+                && (SUCCEEDED(hrInit) || hrInit == RPC_E_CHANGED_MODE))
             {
                 HRESULT hr = CoCreateInstance(
                     __uuidof(MMDeviceEnumerator),
@@ -10558,10 +10562,14 @@ void AppState::StartAudioOutputNotificationWatcher()
                 }
             }
 
-            while (GetMessageW(&msg, nullptr, 0, 0) > 0)
+            if (!m_audioWatcherStopRequested.load(std::memory_order_acquire))
             {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+                while (GetMessageW(&msg, nullptr, 0, 0) > 0)
+                {
+                    if (m_audioWatcherStopRequested.load(std::memory_order_acquire)) break;
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
             }
 
             if (enumerator)
@@ -10582,6 +10590,7 @@ void AppState::StartAudioOutputNotificationWatcher()
             }
             m_audioWatcherThreadId.store(0, std::memory_order_release);
         });
+        readyFuture.wait();
     }
     catch (...)
     {
@@ -10590,6 +10599,7 @@ void AppState::StartAudioOutputNotificationWatcher()
 
 void AppState::StopAudioOutputNotificationWatcher()
 {
+    m_audioWatcherStopRequested.store(true, std::memory_order_release);
     DWORD const tid = m_audioWatcherThreadId.load(std::memory_order_acquire);
     if (tid != 0)
     {
@@ -10654,14 +10664,18 @@ void AppState::SyncLocalSeamWarpMouseHook()
     }
     if (m_seamWarpMouseThread.joinable()) return;
 
+    m_seamWarpStopRequested.store(false, std::memory_order_release);
+    std::promise<void> ready;
+    auto readyFuture = ready.get_future();
     try
     {
         m_seamWarpHookRunning.store(true, std::memory_order_release);
-        m_seamWarpMouseThread = std::thread([this] {
-            m_seamWarpMouseThreadId.store(GetCurrentThreadId(), std::memory_order_release);
+        m_seamWarpMouseThread = std::thread([this, ready = std::move(ready)]() mutable {
             MSG msg{};
             PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+            m_seamWarpMouseThreadId.store(GetCurrentThreadId(), std::memory_order_release);
             g_seamWarpHookOwner = this;
+            ready.set_value();
 
             auto hookProc = [](int code, WPARAM wParam, LPARAM lParam) -> LRESULT {
                 if (code == HC_ACTION && wParam == WM_MOUSEMOVE && g_seamWarpHookOwner != nullptr
@@ -10704,20 +10718,25 @@ void AppState::SyncLocalSeamWarpMouseHook()
                 return CallNextHookEx(nullptr, code, wParam, lParam);
             };
 
-            HHOOK hook = SetWindowsHookExW(WH_MOUSE_LL, hookProc, GetModuleHandleW(nullptr), 0);
-            if (hook)
+            if (!m_seamWarpStopRequested.load(std::memory_order_acquire))
             {
-                while (GetMessageW(&msg, nullptr, 0, 0) > 0)
+                HHOOK hook = SetWindowsHookExW(WH_MOUSE_LL, hookProc, GetModuleHandleW(nullptr), 0);
+                if (hook)
                 {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+                    while (!m_seamWarpStopRequested.load(std::memory_order_acquire)
+                        && GetMessageW(&msg, nullptr, 0, 0) > 0)
+                    {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    UnhookWindowsHookEx(hook);
                 }
-                UnhookWindowsHookEx(hook);
             }
             g_seamWarpHookOwner = nullptr;
             m_seamWarpHookRunning.store(false, std::memory_order_release);
             m_seamWarpMouseThreadId.store(0, std::memory_order_release);
         });
+        readyFuture.wait();
     }
     catch (...)
     {
@@ -10727,6 +10746,7 @@ void AppState::SyncLocalSeamWarpMouseHook()
 
 void AppState::StopLocalSeamWarpMouseHook()
 {
+    m_seamWarpStopRequested.store(true, std::memory_order_release);
     DWORD const tid = m_seamWarpMouseThreadId.load(std::memory_order_acquire);
     if (tid != 0)
     {

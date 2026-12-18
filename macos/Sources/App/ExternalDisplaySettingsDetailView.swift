@@ -455,8 +455,8 @@ struct ExternalDisplaySettingsDetailView: View {
             onUpdateManualDiagonalInches?(nil)
             return
         }
-        guard let parsed = Double(trimmed), parsed.isFinite, parsed >= 5.0, parsed <= 120.0 else {
-            diagonalInputError = "请输入 5.0 ~ 120.0 之间的有效对角线英寸值（如 27 或 31.5）"
+        guard let parsed = Double(trimmed), parsed.isFinite, parsed >= 5.0, parsed <= 200.0 else {
+            diagonalInputError = "请输入 5.0 ~ 200.0 之间的有效对角线英寸值（如 27 或 31.5）"
             return
         }
         diagonalInputError = nil

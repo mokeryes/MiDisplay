@@ -28,6 +28,10 @@
 #include <objbase.h>
 #include <oleauto.h>
 #include <wbemidl.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "oleaut32.lib")
+#endif
 #include <winioctl.h>
 #endif
 

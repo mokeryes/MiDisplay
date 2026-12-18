@@ -1775,6 +1775,20 @@ void VolumeHud::ShowDisplayIdentify(
 
     std::wstring const poolKey = BuildIdentifyPoolKey(screenIndex, bounds);
     auto& pool = IdentifyCardPools()[this];
+    if (pool.size() > 16)
+    {
+        for (auto it = pool.begin(); it != pool.end(); )
+        {
+            if (it->first != poolKey && it->second && it->second->currentAlpha == 0 && !it->second->fadingOut)
+            {
+                it = pool.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+    }
     auto& slotPtr = pool[poolKey];
     if (!slotPtr)
     {

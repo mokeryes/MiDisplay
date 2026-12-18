@@ -1261,7 +1261,7 @@ final class AppState: ObservableObject {
 
     func setManualDiagonalInches(_ inches: Double?, forDisplayKey displayKey: String) {
         let normalized: Double?
-        if let inches, inches.isFinite, inches >= 5.0, inches <= 120.0 {
+        if let inches, inches.isFinite, inches >= 5.0, inches <= 200.0 {
             normalized = (inches * 10.0).rounded() / 10.0
         } else {
             normalized = nil

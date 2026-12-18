@@ -243,6 +243,8 @@ private:
         std::optional<DdcProtocol::DdcInputPortSpec> anchoredLocalInputSpec;
         std::vector<DdcProtocol::InputPortOption> ddcResolvedInputs;
         uint64_t ddcVolumeDebounceToken{ 0 };
+        std::atomic<bool> ddcVolumeDebounceActive{ false };
+        std::atomic<int64_t> ddcVolumeDebounceDeadlineMs{ 0 };
         uint64_t ddcContrastWriteToken{ 0 };
 
         // 物理屏幕绑定（由 ApplyDisplayMapping 一对一匹配填充）
@@ -677,6 +679,7 @@ private:
     // 音频默认设备变更监听线程（IMMNotificationClient）
     std::thread m_audioWatcherThread;
     std::atomic<DWORD> m_audioWatcherThreadId{ 0 };
+    std::atomic<bool> m_audioWatcherStopRequested{ false };
 
     // 本地接缝重映射引擎与低开销鼠标钩子
     mutable std::mutex m_localSeamWarpMutex;
@@ -686,6 +689,7 @@ private:
     std::thread m_seamWarpMouseThread;
     std::atomic<DWORD> m_seamWarpMouseThreadId{ 0 };
     std::atomic<bool> m_seamWarpHookRunning{ false };
+    std::atomic<bool> m_seamWarpStopRequested{ false };
 
     // 手动单屏物理软断开账本 & 手动对角线覆盖缓存
     std::unordered_set<std::wstring> m_manualSoftDisconnectedKeys;
