@@ -53,6 +53,7 @@ private struct DirectedRenderSlot {
     var targetGainBits: UInt32
     var targetLevelMsBits: UInt32
     var freezeAsrc: Int32
+    var dtxSleeping: Int32
     var resetEpoch: UInt32
     var appliedResetEpoch: UInt32
     var drainToWriteCursor: UInt64
@@ -128,6 +129,7 @@ private func renderDirectedOutputChunk(
             let targetLevelMs = Double(Float(bitPattern: slotPtr.pointee.targetLevelMsBits))
             let clampedLevelMs = max(2.0, targetLevelMs.isFinite ? targetLevelMs : 10.0)
             let freeze = slotPtr.pointee.freezeAsrc != 0
+            let dtxSleeping = slotPtr.pointee.dtxSleeping != 0
             let ring = slotPtr.pointee.ringBufferRef.takeUnretainedValue()
             let asrc = slotPtr.pointee.asrcRef.takeUnretainedValue()
 
@@ -148,6 +150,10 @@ private func renderDirectedOutputChunk(
                 }
             }
 
+            if dtxSleeping && ring.availableToReadFrames == 0 {
+                continue
+            }
+
             let underrunsBefore = asrc.underrunCount
             asrc.process(
                 from: ring,
@@ -155,7 +161,7 @@ private func renderDirectedOutputChunk(
                 outputFrameCount: count,
                 freezeIntegrator: freeze
             )
-            if targetGain > 1e-6 && !freeze && asrc.underrunCount != underrunsBefore {
+            if targetGain > 1e-6 && !freeze && !dtxSleeping && asrc.isPrimed && asrc.underrunCount != underrunsBefore {
                 hadAnySlotUnderrun = true
             }
             slotPtr.pointee.gainRamp.apply(to: slotBuf, frameCount: count, channels: 2)
@@ -382,6 +388,7 @@ public final class CoreAudioDirectedOutputSink {
                 targetGainBits: Float(1.0).bitPattern,
                 targetLevelMsBits: Float(10.0).bitPattern,
                 freezeAsrc: 0,
+                dtxSleeping: 0,
                 resetEpoch: 0,
                 appliedResetEpoch: 0,
                 drainToWriteCursor: 0,
@@ -454,6 +461,8 @@ public final class CoreAudioDirectedOutputSink {
         if let existing = sourceIdToSlot[sourceId] {
             slotsPtr[existing].targetLevelMsBits = Float(max(2.0, targetLevelMs)).bitPattern
             slotsPtr[existing].targetGainBits = max(0.0, targetGain).bitPattern
+            slotsPtr[existing].dtxSleeping = 0
+            slotsPtr[existing].freezeAsrc = 0
             OSMemoryBarrier()
             slotsPtr[existing].enabled = 1
             OSMemoryBarrier()
@@ -471,6 +480,7 @@ public final class CoreAudioDirectedOutputSink {
         slotsPtr[freeSlot].targetLevelMsBits = Float(max(2.0, targetLevelMs)).bitPattern
         slotsPtr[freeSlot].targetGainBits = max(0.0, targetGain).bitPattern
         slotsPtr[freeSlot].freezeAsrc = 0
+        slotsPtr[freeSlot].dtxSleeping = 0
         OSMemoryBarrier()
         slotsPtr[freeSlot].resetEpoch &+= 1
         OSMemoryBarrier()
@@ -501,6 +511,19 @@ public final class CoreAudioDirectedOutputSink {
         OSMemoryBarrier()
     }
 
+    /// 线程安全更新某音源的 DTX 静音休眠状态（同步冻结/恢复 ASRC 积分器，零 RT 锁）。
+    public func setSourceDtxSleeping(sourceId: String, sleeping: Bool) {
+        stateLock.lock()
+        let slot = sourceIdToSlot[sourceId]
+        stateLock.unlock()
+        guard let slot else { return }
+
+        let flag: Int32 = sleeping ? 1 : 0
+        slotsPtr[slot].dtxSleeping = flag
+        slotsPtr[slot].freezeAsrc = flag
+        OSMemoryBarrier()
+    }
+
     public func setSourceTargetLevelMs(sourceId: String, targetLevelMs: Double) {
         stateLock.lock()
         let slot = sourceIdToSlot[sourceId]
@@ -517,6 +540,8 @@ public final class CoreAudioDirectedOutputSink {
         guard let slot else { return }
 
         slotsPtr[slot].enabled = 0
+        slotsPtr[slot].dtxSleeping = 0
+        slotsPtr[slot].freezeAsrc = 0
         slotsPtr[slot].targetGainBits = Float(0.0).bitPattern
         OSMemoryBarrier()
     }

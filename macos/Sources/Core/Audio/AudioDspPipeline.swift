@@ -202,6 +202,7 @@ public final class PiAsrcResampler {
     public private(set) var currentRatio: Double = 1.0
     public var ratioPpm: Double { (currentRatio - 1.0) * 1_000_000.0 }
     public private(set) var underrunCount: UInt64 = 0
+    public var isPrimed: Bool { primed }
 
     private var emaInitialized: Bool = false
     private var integralError: Double = 0.0
@@ -311,13 +312,8 @@ public final class PiAsrcResampler {
                 }
                 primed = true
             } else {
-                underrunCount &+= 1
+                // Active-gated underrun & PI freeze: never count underrun or drift PI before first frame arrives.
                 dst.update(repeating: 0.0, count: outputFrameCount * channels)
-                _ = updateControl(
-                    observedLevelMs: ringBuffer.levelMs,
-                    dtSeconds: dt,
-                    freezeIntegrator: freezeIntegrator
-                )
                 return
             }
         }
@@ -354,7 +350,7 @@ public final class PiAsrcResampler {
             }
         }
 
-        if hadUnderrun {
+        if hadUnderrun && !freezeIntegrator {
             underrunCount &+= 1
         }
 

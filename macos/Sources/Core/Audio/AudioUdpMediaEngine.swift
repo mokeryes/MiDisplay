@@ -90,6 +90,31 @@ public struct AudioUdpEngineMetrics: Equatable, Sendable {
     public let droppedUnknownPeer: UInt64
     public let droppedAuthFailures: UInt64
     public let droppedReplays: UInt64
+    public let txSendErrors: UInt64
+
+    public init(
+        packetsSent: UInt64,
+        bytesSent: UInt64,
+        heartbeatsSent: UInt64,
+        packetsReceived: UInt64,
+        heartbeatsReceived: UInt64,
+        droppedInvalidMagic: UInt64,
+        droppedUnknownPeer: UInt64,
+        droppedAuthFailures: UInt64,
+        droppedReplays: UInt64,
+        txSendErrors: UInt64 = 0
+    ) {
+        self.packetsSent = packetsSent
+        self.bytesSent = bytesSent
+        self.heartbeatsSent = heartbeatsSent
+        self.packetsReceived = packetsReceived
+        self.heartbeatsReceived = heartbeatsReceived
+        self.droppedInvalidMagic = droppedInvalidMagic
+        self.droppedUnknownPeer = droppedUnknownPeer
+        self.droppedAuthFailures = droppedAuthFailures
+        self.droppedReplays = droppedReplays
+        self.txSendErrors = txSendErrors
+    }
 }
 
 public struct AudioUdpTelemetrySnapshot: Equatable, Sendable {
@@ -598,12 +623,19 @@ public final class AudioUdpMediaEngine {
     private var droppedAuthFailures: UInt64 = 0
     private var droppedReplays: UInt64 = 0
     private var plcFrames: UInt64 = 0
+    private var _txSendErrors: UInt64 = 0
     private var firstTxLogged: Bool = false
     private var firstRxLogged: Bool = false
 
     // Optional observer callbacks (off RT audio callback thread)
     private var _onHeartbeatReceived: ((AudioStreamKey, UInt32) -> Void)?
     private var _onFrameDecoded: ((AudioStreamKey, UInt32, Int) -> Void)?
+
+    public var txSendErrors: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return _txSendErrors
+    }
 
     public var boundPort: UInt16 {
         lock.lock()
@@ -1067,7 +1099,8 @@ public final class AudioUdpMediaEngine {
             droppedInvalidMagic: droppedInvalidMagic,
             droppedUnknownPeer: droppedUnknownPeer,
             droppedAuthFailures: droppedAuthFailures,
-            droppedReplays: droppedReplays
+            droppedReplays: droppedReplays,
+            txSendErrors: _txSendErrors
         )
     }
 
@@ -1440,6 +1473,14 @@ public final class AudioUdpMediaEngine {
         return fd
     }
 
+    private func recordTxSendError() -> UInt64 {
+        lock.lock()
+        _txSendErrors &+= 1
+        let total = _txSendErrors
+        lock.unlock()
+        return total
+    }
+
     private func sendBytes(
         fd: Int32,
         dualStackIPv6: Bool,
@@ -1481,13 +1522,12 @@ public final class AudioUdpMediaEngine {
                 }
                 addr6.sin6_addr = mapped
 
-                return data.withUnsafeBytes { rawBuf in
-                    guard let base = rawBuf.baseAddress else { return false }
-                    return withUnsafePointer(to: &addr6) { ptr in
+                return sendDatagramWithDiagnostics(fd: fd, data: data, ip: trimmed, port: port) { base, count in
+                    withUnsafePointer(to: &addr6) { ptr in
                         ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
-                            Darwin.sendto(fd, base, rawBuf.count, 0, saPtr, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                            Darwin.sendto(fd, base, count, 0, saPtr, socklen_t(MemoryLayout<sockaddr_in6>.size))
                         }
-                    } == rawBuf.count
+                    }
                 }
             } else {
                 var addr4 = sockaddr_in()
@@ -1496,24 +1536,43 @@ public final class AudioUdpMediaEngine {
                 addr4.sin_port = port.bigEndian
                 addr4.sin_addr = ipv4Addr
 
-                return data.withUnsafeBytes { rawBuf in
-                    guard let base = rawBuf.baseAddress else { return false }
-                    return withUnsafePointer(to: &addr4) { ptr in
+                return sendDatagramWithDiagnostics(fd: fd, data: data, ip: trimmed, port: port) { base, count in
+                    withUnsafePointer(to: &addr4) { ptr in
                         ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
-                            Darwin.sendto(fd, base, rawBuf.count, 0, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                            Darwin.sendto(fd, base, count, 0, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
                         }
-                    } == rawBuf.count
+                    }
                 }
             }
         }
 
         // IPv6 destination
-        guard dualStackIPv6 else { return false }
+        guard dualStackIPv6 else {
+            let totalErrors = recordTxSendError()
+            AudioDiagnosticsLog.throttledWarn(
+                key: "udp::tx::ipv6Unsupported",
+                minInterval: 15.0
+            ) { suppressed in
+                let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
+                return "udp sendto rejected IPv6 target on IPv4-only socket ip=\(trimmed) port=\(port) totalTxErrors=\(totalErrors)\(suffix)"
+            }
+            return false
+        }
         var ipv6Addr = in6_addr()
         let isV6 = bareIp.withCString { cstr in
             Darwin.inet_pton(AF_INET6, cstr, &ipv6Addr) == 1
         }
-        guard isV6 else { return false }
+        guard isV6 else {
+            let totalErrors = recordTxSendError()
+            AudioDiagnosticsLog.throttledWarn(
+                key: "udp::tx::invalidAddress",
+                minInterval: 15.0
+            ) { suppressed in
+                let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
+                return "udp sendto rejected invalid target ip=\(trimmed) port=\(port) totalTxErrors=\(totalErrors)\(suffix)"
+            }
+            return false
+        }
 
         var addr6 = sockaddr_in6()
         addr6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
@@ -1524,17 +1583,70 @@ public final class AudioUdpMediaEngine {
             if let numeric = UInt32(scopeName) {
                 addr6.sin6_scope_id = numeric
             } else {
-                addr6.sin6_scope_id = Darwin.if_nametoindex(scopeName)
+                let resolvedIndex = Darwin.if_nametoindex(scopeName)
+                if resolvedIndex == 0 {
+                    let totalErrors = recordTxSendError()
+                    AudioDiagnosticsLog.throttledWarn(
+                        key: "udp::tx::invalidScope::\(scopeName)",
+                        minInterval: 15.0
+                    ) { suppressed in
+                        let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
+                        return "udp sendto failed: unknown IPv6 scope interface '\(scopeName)' ip=\(trimmed) port=\(port) totalTxErrors=\(totalErrors)\(suffix)"
+                    }
+                    return false
+                }
+                addr6.sin6_scope_id = resolvedIndex
             }
         }
 
-        return data.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.baseAddress else { return false }
-            return withUnsafePointer(to: &addr6) { ptr in
+        // Strict fe80::/10 Link-Local scope guard: never call sendto with sin6_scope_id == 0
+        let isLinkLocalV6 = (addr6.sin6_addr.__u6_addr.__u6_addr8.0 == 0xFE)
+            && ((addr6.sin6_addr.__u6_addr.__u6_addr8.1 & 0xC0) == 0x80)
+        if isLinkLocalV6 && addr6.sin6_scope_id == 0 {
+            let totalErrors = recordTxSendError()
+            AudioDiagnosticsLog.throttledWarn(
+                key: "udp::tx::missingScope",
+                minInterval: 15.0
+            ) { suppressed in
+                let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
+                return "udp sendto rejected IPv6 link-local target without scope_id ip=\(trimmed) port=\(port) totalTxErrors=\(totalErrors)\(suffix)"
+            }
+            return false
+        }
+
+        return sendDatagramWithDiagnostics(fd: fd, data: data, ip: trimmed, port: port) { base, count in
+            withUnsafePointer(to: &addr6) { ptr in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
-                    Darwin.sendto(fd, base, rawBuf.count, 0, saPtr, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                    Darwin.sendto(fd, base, count, 0, saPtr, socklen_t(MemoryLayout<sockaddr_in6>.size))
                 }
-            } == rawBuf.count
+            }
+        }
+    }
+
+    private func sendDatagramWithDiagnostics(
+        fd: Int32,
+        data: Data,
+        ip: String,
+        port: UInt16,
+        sendAction: (UnsafeRawPointer, Int) -> ssize_t
+    ) -> Bool {
+        data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return false }
+            let sent = sendAction(base, rawBuf.count)
+            if sent < 0 {
+                let err = errno
+                let totalErrors = recordTxSendError()
+                let errDesc = String(cString: strerror(err))
+                AudioDiagnosticsLog.throttledWarn(
+                    key: "udp::tx::sendto::\(err)",
+                    minInterval: 15.0
+                ) { suppressed in
+                    let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
+                    return "udp sendto failed ip=\(ip) port=\(port) errno=\(err)(\(errDesc)) totalTxErrors=\(totalErrors)\(suffix)"
+                }
+                return false
+            }
+            return sent == rawBuf.count
         }
     }
 }

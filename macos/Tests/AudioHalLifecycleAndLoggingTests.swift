@@ -648,7 +648,19 @@ func runAudioHalLifecycleAndLoggingTests() {
     // 13. UDP first-packet TX/RX milestone fires once per start() cycle + 0x45 subscription change dedup
     testFirstPacketMilestoneAndSubscriptionChangeDedup()
 
-    print("✅ 全部 13 项 AudioHalLifecycleAndLoggingTests 单元测试通过")
+    // 14. [RC-1] IPv6 Link-Local UDP target requires scope_id and logs throttled error
+    testIPv6LinkLocalUdpTargetRequiresScopeAndLogsError()
+
+    // 15. [RC-3] Smart display audio matching enforces strict physical attachment to this Mac
+    testSmartDisplayMatchingStrictPhysicalAttachment()
+
+    // 16. [RC-4] Input hardware mute VolumeScalar=0 fallback & input/output echoGuard isolation
+    testInputHardwareMuteFallbackAndEchoIsolation()
+
+    // 17. [P2 + H11] Active-gated underrun & DTX silence ASRC freeze
+    testActiveGatedUnderrunAndDtxSilence()
+
+    print("✅ 全部 17 项 AudioHalLifecycleAndLoggingTests 单元测试通过")
 }
 
 private func testTelemetryHeartbeatSilentWhenIdleAndLogsDeltasWhenActive() {
@@ -773,7 +785,7 @@ private func testTelemetryHeartbeatSilentWhenIdleAndLogsDeltasWhenActive() {
 
     let sink = CoreAudioDirectedOutputSink(deviceId: 998, deviceUid: "test-underrun-sink", isLoudspeaker: false)
     halAssert(sink.underrunCount == 0, "Fresh sink underrunCount must be 0")
-    _ = try! sink.acquireSlot(forSourceId: "muted-src", targetGain: 0.0, targetLevelMs: 10.0)
+    let (_, slotRing) = try! sink.acquireSlot(forSourceId: "muted-src", targetGain: 0.0, targetLevelMs: 10.0)
     var outL = [Float](repeating: 0.0, count: 48)
     var outR = [Float](repeating: 0.0, count: 48)
     outL.withUnsafeMutableBufferPointer { bufL in
@@ -783,12 +795,23 @@ private func testTelemetryHeartbeatSilentWhenIdleAndLogsDeltasWhenActive() {
     }
     halAssert(sink.underrunCount == 0, "Muted slot (targetGain=0) must not count underrun callbacks")
     sink.updateSourceGain(sourceId: "muted-src", targetGain: 0.8)
+    // Active-gated underrun: unprimed empty ring must NOT count underrun before first audio frame arrives
     outL.withUnsafeMutableBufferPointer { bufL in
         outR.withUnsafeMutableBufferPointer { bufR in
             sink.renderFramesForTesting(left: bufL.baseAddress!, right: bufR.baseAddress!, frameCount: 48, outputChannels: 2)
         }
     }
-    halAssert(sink.underrunCount == 1, "Active unmuted slot with empty ring must increment underrunCount to 1, got \(sink.underrunCount)")
+    halAssert(sink.underrunCount == 0, "Unprimed active slot with empty ring must remain 0, got \(sink.underrunCount)")
+    // Prime with 51 frames (3 frames cubic-Hermite priming + 48 frames rendered) -> 0 underruns,
+    // then pull one empty callback -> genuine mid-stream underrun == 1
+    _ = slotRing.write(interleavedSamples: [Float](repeating: 0.25, count: 51 * 2))
+    outL.withUnsafeMutableBufferPointer { bufL in
+        outR.withUnsafeMutableBufferPointer { bufR in
+            sink.renderFramesForTesting(left: bufL.baseAddress!, right: bufR.baseAddress!, frameCount: 48, outputChannels: 2)
+            sink.renderFramesForTesting(left: bufL.baseAddress!, right: bufR.baseAddress!, frameCount: 48, outputChannels: 2)
+        }
+    }
+    halAssert(sink.underrunCount == 1, "Primed active slot encountering genuine mid-stream empty ring must increment underrunCount to 1, got \(sink.underrunCount)")
 
     print("  ✓ 活跃期 30s 遥测心跳（空闲零日志、增量格式化）与采集/欠载只读快照")
 }
@@ -912,4 +935,506 @@ private func testFirstPacketMilestoneAndSubscriptionChangeDedup() {
     halAssert(dedup.logMessageIfChanged(direction: "tx", peerId: "win-1", wantSystemAudio: true, wantActiveMic: false) != nil, "After reset, tx must emit again")
 
     print("  ✓ UDP 首包里程碑（单次触发 + start() 重启重置）与 0x45 订阅变更去重")
+}
+
+// MARK: - Wave 9 Deterministic Unit Tests (RC-1 / RC-3 / RC-4 / P2)
+
+private func testIPv6LinkLocalUdpTargetRequiresScopeAndLogsError() {
+    let captured = LockedBox<[(AudioDiagnosticsLog.Level, String)]>([])
+    AudioDiagnosticsLog.resetThrottle(prefix: "udp::tx::")
+    AudioDiagnosticsLog.setCustomSink { level, msg in
+        captured.withLock { $0.append((level, msg)) }
+    }
+    defer {
+        AudioDiagnosticsLog.setCustomSink(nil)
+        AudioDiagnosticsLog.resetThrottle(prefix: "udp::tx::")
+    }
+
+    let sessionKey = Data((0..<16).map { UInt8($0 * 7 + 3) })
+    let sender = AudioUdpMediaEngine(localHostId: "host-v6-tx", localHostShortId: 0x2233_4455)
+    let receiver = AudioUdpMediaEngine(localHostId: "host-v6-rx", localHostShortId: 0x6677_8899)
+    defer {
+        sender.stop()
+        receiver.stop()
+    }
+
+    let rxPort = try! receiver.start(preferredPort: 59_760)
+    _ = try! sender.start(preferredPort: rxPort)
+    try! receiver.registerPeerSession(AudioUdpPeerSession(
+        hostId: sender.localHostId,
+        hostShortId: sender.localHostShortId,
+        sessionKey: sessionKey,
+        isWiredLink: true
+    ))
+
+    let stereoFrame: [Float] = (0..<(AudioUdpMediaEngine.systemAudioFrameSamples * 2)).map { i in
+        0.3 * sinf(2.0 * Float.pi * 440.0 * Float(i / 2) / 48_000.0)
+    }
+
+    // 1. Bare fe80:: without %scope must be rejected and increment txSendErrors + log throttled warning
+    try! sender.upsertSubscriber(AudioUdpSubscriber(
+        hostId: receiver.localHostId,
+        ip: "fe80::55db:c740:12e1:bf15",
+        port: rxPort,
+        sessionKey: sessionKey,
+        wantSystemAudio: true,
+        wantActiveMic: false
+    ))
+    let sentNoScope = sender.sendSystemAudioFrame(interleavedStereo240: stereoFrame)
+    halAssert(sentNoScope == 0, "Bare fe80:: without scope_id must be rejected, got sent=\(sentNoScope)")
+    halAssert(sender.txSendErrors == 1, "txSendErrors must increment to 1 for missing scope, got \(sender.txSendErrors)")
+    halAssert(sender.metricsSnapshot().txSendErrors == 1, "metricsSnapshot().txSendErrors must match 1")
+    let hasMissingScopeWarn = captured.withLock { logs in
+        logs.contains { $0.0 == .warning && $0.1.contains("without scope_id") }
+    }
+    halAssert(hasMissingScopeWarn, "Expected throttled warn for missing IPv6 link-local scope_id")
+
+    // 2. Non-existent interface scope name must also be rejected and increment txSendErrors
+    try! sender.upsertSubscriber(AudioUdpSubscriber(
+        hostId: receiver.localHostId,
+        ip: "fe80::55db:c740:12e1:bf15%nonexistent_iface_w9",
+        port: rxPort,
+        sessionKey: sessionKey,
+        wantSystemAudio: true,
+        wantActiveMic: false
+    ))
+    let sentBadScope = sender.sendSystemAudioFrame(interleavedStereo240: stereoFrame)
+    halAssert(sentBadScope == 0, "Unknown scope interface must be rejected, got sent=\(sentBadScope)")
+    halAssert(sender.txSendErrors == 2, "txSendErrors must increment to 2 for unknown scope, got \(sender.txSendErrors)")
+    let hasInvalidScopeWarn = captured.withLock { logs in
+        logs.contains { $0.0 == .warning && $0.1.contains("unknown IPv6 scope interface") }
+    }
+    halAssert(hasInvalidScopeWarn, "Expected throttled warn for unknown IPv6 scope interface")
+
+    // 3. Valid scoped IPv6 loopback (fe80::1%lo0) or IPv4 loopback must succeed and deliver cleanly
+    let lo0Index = Darwin.if_nametoindex("lo0")
+    if lo0Index != 0 {
+        try! sender.upsertSubscriber(AudioUdpSubscriber(
+            hostId: receiver.localHostId,
+            ip: "fe80::1%lo0",
+            port: rxPort,
+            sessionKey: sessionKey,
+            wantSystemAudio: true,
+            wantActiveMic: false
+        ))
+        let sentScoped = sender.sendSystemAudioFrame(interleavedStereo240: stereoFrame)
+        halAssert(sentScoped == 1, "Scoped fe80::1%lo0 must send cleanly, got \(sentScoped)")
+        halAssert(sender.txSendErrors == 2, "Scoped fe80::1%lo0 must not increment txSendErrors")
+    }
+
+    try! sender.upsertSubscriber(AudioUdpSubscriber(
+        hostId: receiver.localHostId,
+        ip: "127.0.0.1",
+        port: rxPort,
+        sessionKey: sessionKey,
+        wantSystemAudio: true,
+        wantActiveMic: false
+    ))
+    let sentV4 = sender.sendSystemAudioFrame(interleavedStereo240: stereoFrame)
+    halAssert(sentV4 == 1, "IPv4 loopback target must send cleanly, got \(sentV4)")
+
+    let deadline = Date().addingTimeInterval(2.0)
+    while Date() < deadline {
+        if receiver.telemetrySnapshot().rxPackets >= 1 { break }
+        usleep(5_000)
+    }
+    halAssert(receiver.telemetrySnapshot().rxPackets >= 1, "Receiver must decode loopback UDP audio frame")
+
+    print("  ✓ [RC-1] IPv6 Link-Local 缺失 scope 强制拒发、错误计数/节流告警与合法目标收发闭环")
+}
+
+private func testSmartDisplayMatchingStrictPhysicalAttachment() {
+    let portraitId = UUID()
+    let landscapeId = UUID()
+
+    let hdmiEndpoint = LocalAudioEndpointSnapshot(
+        deviceId: 101,
+        deviceUid: "61A9B327-0000-0000-2D23-0103803C2278",
+        name: "Mi Monitor",
+        isInput: false,
+        isOutput: true,
+        transport: .hdmi,
+        outputChannelCount: 2,
+        supportsHardwareVolume: false
+    )
+
+    // Case 1: Dual Redmi 27U — [1] 竖屏 unplugged+online (on Windows), [2] 横屏 linkedDisplay=2+online (on Mac)
+    let offHostPortrait = SmartDisplayAudioCandidate(
+        id: portraitId,
+        displayName: "竖屏",
+        linkedDisplayId: nil,
+        linkedDisplayName: nil,
+        linkedVendorId: 0x61A9,
+        linkedModelId: 0x27B3,
+        isAutoSoftDisconnected: false,
+        online: true,
+        hasKnownVolume: true
+    )
+    let localLandscape = SmartDisplayAudioCandidate(
+        id: landscapeId,
+        displayName: "横屏",
+        linkedDisplayId: 2,
+        linkedDisplayName: "Mi Monitor",
+        linkedVendorId: 0x61A9,
+        linkedModelId: 0x27B3,
+        isAutoSoftDisconnected: false,
+        online: true,
+        hasKnownVolume: true
+    )
+
+    let matched = DisplayAudioControllerMatcher.matchSmartDisplay(
+        for: hdmiEndpoint,
+        candidates: [offHostPortrait, localLandscape]
+    )
+    halAssert(matched?.id == landscapeId, "Must strictly bind physically attached [2] 横屏, got \(String(describing: matched?.displayName))")
+
+    // Case 2: Excluding already-bound [2] 横屏 must return nil (never fall back to unplugged [1] 竖屏)
+    let secondMatch = DisplayAudioControllerMatcher.matchSmartDisplay(
+        for: hdmiEndpoint,
+        candidates: [offHostPortrait, localLandscape],
+        excluding: [landscapeId]
+    )
+    halAssert(secondMatch == nil, "Must not fall back to unplugged [1] 竖屏 when [2] is already bound")
+
+    // Case 3: Both unplugged -> must return nil
+    let unpluggedLandscape = SmartDisplayAudioCandidate(
+        id: landscapeId,
+        displayName: "横屏",
+        linkedDisplayId: nil,
+        linkedVendorId: 0x61A9,
+        linkedModelId: 0x27B3,
+        isAutoSoftDisconnected: false,
+        online: true,
+        hasKnownVolume: true
+    )
+    let noneMatched = DisplayAudioControllerMatcher.matchSmartDisplay(
+        for: hdmiEndpoint,
+        candidates: [offHostPortrait, unpluggedLandscape]
+    )
+    halAssert(noneMatched == nil, "When all smart monitors are unplugged, matchSmartDisplay must return nil")
+
+    // Case 4: Auto-soft-disconnected monitor must be excluded
+    let softDisconnectedLandscape = SmartDisplayAudioCandidate(
+        id: landscapeId,
+        displayName: "横屏",
+        linkedDisplayId: 2,
+        linkedDisplayName: "Mi Monitor",
+        linkedVendorId: 0x61A9,
+        linkedModelId: 0x27B3,
+        isAutoSoftDisconnected: true,
+        online: true,
+        hasKnownVolume: true
+    )
+    let softDiscMatch = DisplayAudioControllerMatcher.matchSmartDisplay(
+        for: hdmiEndpoint,
+        candidates: [offHostPortrait, softDisconnectedLandscape]
+    )
+    halAssert(softDiscMatch == nil, "Auto-soft-disconnected smart monitor must not be matched")
+
+    print("  ✓ [RC-3] 双同型号智能屏严格物理归属过滤与 EDID 匹配（严禁回退他机/软断屏）")
+}
+
+private final class MockInputHardwareCatalogReader: SystemAudioCatalogReading, @unchecked Sendable {
+    private let lock = NSLock()
+    private var endpoints: [LocalAudioEndpointSnapshot]
+    private var _writtenInputVolumes: [(AudioDeviceID, Int)] = []
+    private var _writtenInputMutes: [(AudioDeviceID, Bool)] = []
+    private var _writtenDefaultInputIds: [AudioDeviceID] = []
+    private var _writtenOutputVolumes: [(AudioDeviceID, Int)] = []
+    private let allowNativeInputMute: Bool
+
+    init(endpoints: [LocalAudioEndpointSnapshot], allowNativeInputMute: Bool = false) {
+        self.endpoints = endpoints
+        self.allowNativeInputMute = allowNativeInputMute
+    }
+
+    var writtenInputVolumes: [(AudioDeviceID, Int)] {
+        lock.lock(); defer { lock.unlock() }
+        return _writtenInputVolumes
+    }
+
+    var writtenInputMutes: [(AudioDeviceID, Bool)] {
+        lock.lock(); defer { lock.unlock() }
+        return _writtenInputMutes
+    }
+
+    var writtenDefaultInputIds: [AudioDeviceID] {
+        lock.lock(); defer { lock.unlock() }
+        return _writtenDefaultInputIds
+    }
+
+    func readAllEndpoints() -> [LocalAudioEndpointSnapshot] {
+        lock.lock(); defer { lock.unlock() }
+        return endpoints
+    }
+
+    func readDefaultOutputDeviceUid() -> String? {
+        endpoints.first(where: \.isOutput)?.deviceUid
+    }
+
+    func readEndpointVolumeAndMute(deviceId: AudioDeviceID) -> (volumePercent: Int, isMuted: Bool, supportsHardwareVolume: Bool) {
+        (80, false, true)
+    }
+
+    func writeHardwareVolume(deviceId: AudioDeviceID, volumePercent: Int) -> Bool {
+        lock.lock()
+        _writtenOutputVolumes.append((deviceId, volumePercent))
+        lock.unlock()
+        return true
+    }
+
+    func writeHardwareMute(deviceId: AudioDeviceID, muted: Bool) -> Bool {
+        true
+    }
+
+    func readInputEndpointVolumeAndMute(deviceId: AudioDeviceID) -> (volumePercent: Int, isMuted: Bool, supportsHardwareVolume: Bool, supportsHardwareMute: Bool) {
+        (75, false, true, allowNativeInputMute)
+    }
+
+    func writeHardwareInputVolume(deviceId: AudioDeviceID, volumePercent: Int) -> Bool {
+        lock.lock()
+        _writtenInputVolumes.append((deviceId, volumePercent))
+        lock.unlock()
+        return true
+    }
+
+    func writeHardwareInputMute(deviceId: AudioDeviceID, muted: Bool) -> Bool {
+        lock.lock()
+        _writtenInputMutes.append((deviceId, muted))
+        lock.unlock()
+        return allowNativeInputMute
+    }
+
+    func writeDefaultInputDevice(deviceId: AudioDeviceID) -> Bool {
+        lock.lock()
+        _writtenDefaultInputIds.append(deviceId)
+        lock.unlock()
+        return true
+    }
+}
+
+private func testInputHardwareMuteFallbackAndEchoIsolation() {
+    let builtInMic = LocalAudioEndpointSnapshot(
+        deviceId: 501,
+        deviceUid: "BuiltInMicrophoneDevice",
+        name: "MacBook Pro Microphone",
+        isInput: true,
+        isOutput: false,
+        transport: .builtIn,
+        inputChannelCount: 1,
+        outputChannelCount: 0,
+        channelCount: 1,
+        supportsHardwareInputVolume: true,
+        supportsHardwareInputMute: false,
+        inputVolumePercent: 78,
+        isInputMuted: false
+    )
+    let btHeadset = LocalAudioEndpointSnapshot(
+        deviceId: 502,
+        deviceUid: "BT-AirPods-Shared-UID",
+        name: "AirPods Pro",
+        isInput: true,
+        isOutput: true,
+        transport: .bluetooth,
+        inputChannelCount: 1,
+        outputChannelCount: 2,
+        channelCount: 2,
+        supportsHardwareVolume: true,
+        volumePercent: 60,
+        isMuted: false,
+        supportsHardwareInputVolume: true,
+        supportsHardwareInputMute: false,
+        inputVolumePercent: 80,
+        isInputMuted: false
+    )
+
+    let catalogReader = MockInputHardwareCatalogReader(
+        endpoints: [builtInMic, btHeadset],
+        allowNativeInputMute: false
+    )
+    let outputReader = MockOutputReaderForCache(
+        defaultInfo: AudioOutputDeviceInfo(deviceId: 502, name: "AirPods Pro", transport: .bluetooth)
+    )
+    let monitor = SystemAudioOutputMonitor(
+        reader: outputReader,
+        catalogReader: catalogReader,
+        attachCoreAudioCatalogListeners: false
+    )
+
+    let externalInputEvents = LockedBox<[(String, Int, Bool)]>([])
+    let externalOutputEvents = LockedBox<[(String, Int, Bool)]>([])
+    monitor.onExternalHardwareInputVolumeChange = { uid, vol, muted in
+        externalInputEvents.withLock { $0.append((uid, vol, muted)) }
+    }
+    monitor.onExternalHardwareVolumeChange = { uid, vol, muted in
+        externalOutputEvents.withLock { $0.append((uid, vol, muted)) }
+    }
+
+    // 1. Default input switch calls writeDefaultInputDevice
+    halAssert(monitor.setDefaultInputDevice(deviceUid: builtInMic.deviceUid), "setDefaultInputDevice must succeed")
+    halAssert(catalogReader.writtenDefaultInputIds == [501], "Expected default input write to deviceId 501")
+
+    // 2. Built-in mic without kAudioDevicePropertyMute: mute falls back to VolumeScalar=0
+    halAssert(
+        monitor.setHardwareInputMute(deviceUid: builtInMic.deviceUid, muted: true, restoreVolumePercent: 78, nowMs: 1_000),
+        "Fallback input mute must succeed via VolumeScalar=0"
+    )
+    halAssert(catalogReader.writtenInputVolumes.last?.0 == 501 && catalogReader.writtenInputVolumes.last?.1 == 0,
+              "Fallback mute must write input volume 0")
+
+    // Self-write echo within 250ms must be suppressed
+    let suppressedImmediate = !monitor.handleObservedHardwareInputVolumeChange(
+        deviceUid: builtInMic.deviceUid,
+        observedVolumePercent: 0,
+        observedMuted: false,
+        nowMs: 1_080
+    )
+    halAssert(suppressedImmediate, "Echo notification (vol=0, muted=false) within 250ms must be suppressed")
+
+    // Delayed (vol=0, muted=false) while still in simulated mute must NOT clobber user micVolume
+    let suppressedDelayed = !monitor.handleObservedHardwareInputVolumeChange(
+        deviceUid: builtInMic.deviceUid,
+        observedVolumePercent: 0,
+        observedMuted: false,
+        nowMs: 1_500
+    )
+    halAssert(suppressedDelayed, "Delayed (vol=0, muted=false) during simulated mute must stay suppressed")
+
+    // 3. Unmute restores VolumeScalar=78 and suppresses its own echo within 250ms
+    halAssert(
+        monitor.setHardwareInputMute(deviceUid: builtInMic.deviceUid, muted: false, restoreVolumePercent: 78, nowMs: 2_000),
+        "Fallback input unmute must succeed by restoring VolumeScalar=78"
+    )
+    halAssert(catalogReader.writtenInputVolumes.last?.0 == 501 && catalogReader.writtenInputVolumes.last?.1 == 78,
+              "Fallback unmute must restore input volume 78")
+    let suppressedRestore = !monitor.handleObservedHardwareInputVolumeChange(
+        deviceUid: builtInMic.deviceUid,
+        observedVolumePercent: 78,
+        observedMuted: false,
+        nowMs: 2_050
+    )
+    halAssert(suppressedRestore, "Restore echo (vol=78, muted=false) within 250ms must be suppressed")
+
+    // Genuine external input change after window expires must fire callback
+    let reportedExternal = monitor.handleObservedHardwareInputVolumeChange(
+        deviceUid: builtInMic.deviceUid,
+        observedVolumePercent: 64,
+        observedMuted: false,
+        nowMs: 2_400
+    )
+    halAssert(reportedExternal, "External input volume change after 250ms must be reported")
+    halAssert(externalInputEvents.withLock { $0.count == 1 && $0[0].1 == 64 }, "Expected external input event vol=64")
+
+    // 4. Same-UID output echoGuard vs inputEchoGuard strict isolation (Bluetooth headset)
+    halAssert(monitor.setHardwareVolume(deviceUid: btHeadset.deviceUid, volumePercent: 65, nowMs: 3_000),
+              "Output hardware volume write must succeed")
+    // Output echo is suppressed
+    halAssert(
+        !monitor.handleObservedHardwareVolumeChange(deviceUid: btHeadset.deviceUid, observedVolumePercent: 65, observedMuted: false, nowMs: 3_040),
+        "Output echo on shared UID must be suppressed by echoGuard"
+    )
+    // Input external event at exact same timestamp & volume on same UID must NOT be suppressed by output echoGuard!
+    halAssert(
+        monitor.handleObservedHardwareInputVolumeChange(deviceUid: btHeadset.deviceUid, observedVolumePercent: 65, observedMuted: false, nowMs: 3_040),
+        "Input notification on same UID must NOT be suppressed by output echoGuard"
+    )
+    // Conversely, input self-write must NOT suppress output external notification on same UID
+    halAssert(monitor.setHardwareInputVolume(deviceUid: btHeadset.deviceUid, volumePercent: 50, nowMs: 4_000),
+              "Input hardware volume write must succeed")
+    halAssert(
+        !monitor.handleObservedHardwareInputVolumeChange(deviceUid: btHeadset.deviceUid, observedVolumePercent: 50, observedMuted: false, nowMs: 4_040),
+        "Input echo on shared UID must be suppressed by inputEchoGuard"
+    )
+    halAssert(
+        monitor.handleObservedHardwareVolumeChange(deviceUid: btHeadset.deviceUid, observedVolumePercent: 50, observedMuted: false, nowMs: 4_040),
+        "Output notification on same UID must NOT be suppressed by inputEchoGuard"
+    )
+    halAssert(externalOutputEvents.withLock { $0.count == 1 && $0[0].1 == 50 }, "Expected external output event vol=50")
+
+    print("  ✓ [RC-4] 无 Mute 内置麦 VolumeScalar=0 静音/恢复兜底与同 UID 输入/输出 EchoGuard 严格隔离")
+}
+
+private func testActiveGatedUnderrunAndDtxSilence() {
+    // Part A: PiAsrcResampler active-gated underrun & PI freeze before prime
+    let ring = LockFreeAudioRingBuffer(requestedFrameCapacity: 2048, channels: 2, sampleRate: 48_000.0)
+    let asrc = PiAsrcResampler(channels: 2, sampleRate: 48_000.0, targetLevelMs: 10.0)
+    var outStereo = [Float](repeating: 0.0, count: 48 * 2)
+
+    for _ in 0..<100 {
+        outStereo.withUnsafeMutableBufferPointer { buf in
+            asrc.process(from: ring, into: buf.baseAddress!, outputFrameCount: 48, freezeIntegrator: false)
+        }
+    }
+    halAssert(!asrc.isPrimed, "Unfed ASRC must remain isPrimed == false")
+    halAssert(asrc.underrunCount == 0, "Unprimed empty ring must produce 0 underruns, got \(asrc.underrunCount)")
+    halAssert(asrc.currentRatio == 1.0, "Unprimed empty ring must keep PI ratio frozen at 1.0, got \(asrc.currentRatio)")
+
+    // Feed 51 frames (3 cubic-Hermite prime + 48 rendered) and consume -> primed, 0 underruns
+    _ = ring.write(interleavedSamples: [Float](repeating: 0.3, count: 51 * 2))
+    outStereo.withUnsafeMutableBufferPointer { buf in
+        asrc.process(from: ring, into: buf.baseAddress!, outputFrameCount: 48, freezeIntegrator: false)
+    }
+    halAssert(asrc.isPrimed, "ASRC must be primed after receiving first audio frame")
+    halAssert(asrc.underrunCount == 0, "Normal consumption must have 0 underruns, got \(asrc.underrunCount)")
+
+    // Pull on now-empty ring with freezeIntegrator=false -> genuine mid-stream underrun == 1
+    outStereo.withUnsafeMutableBufferPointer { buf in
+        asrc.process(from: ring, into: buf.baseAddress!, outputFrameCount: 48, freezeIntegrator: false)
+    }
+    halAssert(asrc.underrunCount == 1, "Genuine mid-stream empty ring must count 1 underrun, got \(asrc.underrunCount)")
+
+    // Pull with freezeIntegrator=true (DTX) -> underrunCount must NOT increase
+    outStereo.withUnsafeMutableBufferPointer { buf in
+        asrc.process(from: ring, into: buf.baseAddress!, outputFrameCount: 48, freezeIntegrator: true)
+    }
+    halAssert(asrc.underrunCount == 1, "DTX freezeIntegrator=true must not increment underrunCount, got \(asrc.underrunCount)")
+
+    // Part B: CoreAudioDirectedOutputSink active-gated underrun & DTX sleep/wakeup
+    let sink = CoreAudioDirectedOutputSink(deviceId: 997, deviceUid: "test-dtx-sink", isLoudspeaker: false)
+    let (_, sinkRing) = try! sink.acquireSlot(forSourceId: "peer-win", targetGain: 0.9, targetLevelMs: 10.0)
+    var outL = [Float](repeating: 0.0, count: 48)
+    var outR = [Float](repeating: 0.0, count: 48)
+
+    // Unprimed empty slot -> 0 underruns over 20 callbacks
+    for _ in 0..<20 {
+        outL.withUnsafeMutableBufferPointer { bufL in
+            outR.withUnsafeMutableBufferPointer { bufR in
+                sink.renderFramesForTesting(left: bufL.baseAddress!, right: bufR.baseAddress!, frameCount: 48, outputChannels: 2)
+            }
+        }
+    }
+    halAssert(sink.underrunCount == 0, "Unprimed sink slot must have 0 underruns, got \(sink.underrunCount)")
+
+    // Feed 51 frames (3 prime + 48 rendered) -> render 48 frames (primed, 0 underruns) -> render 48 empty (genuine underrun == 1)
+    _ = sinkRing.write(interleavedSamples: [Float](repeating: 0.5, count: 51 * 2))
+    outL.withUnsafeMutableBufferPointer { bufL in
+        outR.withUnsafeMutableBufferPointer { bufR in
+            sink.renderFramesForTesting(left: bufL.baseAddress!, right: bufR.baseAddress!, frameCount: 48, outputChannels: 2)
+            sink.renderFramesForTesting(left: bufL.baseAddress!, right: bufR.baseAddress!, frameCount: 48, outputChannels: 2)
+        }
+    }
+    halAssert(sink.underrunCount == 1, "Genuine mid-stream underrun on primed sink must equal 1, got \(sink.underrunCount)")
+
+    // DTX sleeping with empty ring -> 50 callbacks must produce 0 additional underruns
+    sink.setSourceDtxSleeping(sourceId: "peer-win", sleeping: true)
+    for _ in 0..<50 {
+        outL.withUnsafeMutableBufferPointer { bufL in
+            outR.withUnsafeMutableBufferPointer { bufR in
+                sink.renderFramesForTesting(left: bufL.baseAddress!, right: bufR.baseAddress!, frameCount: 48, outputChannels: 2)
+            }
+        }
+    }
+    halAssert(sink.underrunCount == 1, "DTX sleeping slot with empty ring must keep underrunCount at 1, got \(sink.underrunCount)")
+
+    // Wake up: write frame FIRST then clear dtxSleeping -> zero wakeup underrun
+    _ = sinkRing.write(interleavedSamples: [Float](repeating: 0.4, count: 48 * 2))
+    sink.setSourceDtxSleeping(sourceId: "peer-win", sleeping: false)
+    outL.withUnsafeMutableBufferPointer { bufL in
+        outR.withUnsafeMutableBufferPointer { bufR in
+            sink.renderFramesForTesting(left: bufL.baseAddress!, right: bufR.baseAddress!, frameCount: 48, outputChannels: 2)
+        }
+    }
+    halAssert(sink.underrunCount == 1, "DTX wakeup after frame written must produce 0 wakeup underruns, got \(sink.underrunCount)")
+
+    print("  ✓ [P2 + H11] 活跃门控欠载（未 primed=0 / PI 冻结 1.0 / 真断流=1 / DTX 休眠与唤醒=0）")
 }
