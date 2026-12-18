@@ -1,3 +1,4 @@
+import CoreAudio
 import CoreGraphics
 import Foundation
 
@@ -326,6 +327,184 @@ func runWave1MediaKeysTests() {
         dedup.reset()
         try w1cExpectEqual(
             dedup.shouldAcceptHIDEvent(keyCode: VolumeKeyEvent.keyBrightnessUp, state: .down, at: 30.025),
+            true
+        )
+    }
+
+    check("AudioRoutingPolicy：CoreAudio 传输类型分类覆盖与 isExternalDisplayAudio 判定") {
+        try w1cExpectEqual(AudioRoutingPolicy.classifyTransportType(kAudioDeviceTransportTypeHDMI), .hdmi)
+        try w1cExpectEqual(AudioRoutingPolicy.classifyTransportType(kAudioDeviceTransportTypeDisplayPort), .displayPort)
+        try w1cExpectEqual(AudioRoutingPolicy.classifyTransportType(kAudioDeviceTransportTypeThunderbolt), .thunderbolt)
+        try w1cExpectEqual(AudioRoutingPolicy.classifyTransportType(kAudioDeviceTransportTypeBluetooth), .bluetooth)
+        try w1cExpectEqual(AudioRoutingPolicy.classifyTransportType(kAudioDeviceTransportTypeBluetoothLE), .bluetooth)
+        try w1cExpectEqual(AudioRoutingPolicy.classifyTransportType(kAudioDeviceTransportTypeUSB), .usb)
+        try w1cExpectEqual(AudioRoutingPolicy.classifyTransportType(kAudioDeviceTransportTypeBuiltIn), .builtIn)
+        try w1cExpectEqual(AudioRoutingPolicy.classifyTransportType(kAudioDeviceTransportTypeVirtual), .virtual)
+        try w1cExpectEqual(AudioRoutingPolicy.classifyTransportType(kAudioDeviceTransportTypeAggregate), .virtual)
+        try w1cExpectEqual(AudioRoutingPolicy.classifyTransportType(kAudioDeviceTransportTypeUnknown), .unknown)
+
+        try w1cExpectEqual(AudioOutputTransportCategory.hdmi.isExternalDisplayAudio, true)
+        try w1cExpectEqual(AudioOutputTransportCategory.displayPort.isExternalDisplayAudio, true)
+        try w1cExpectEqual(AudioOutputTransportCategory.thunderbolt.isExternalDisplayAudio, true)
+        try w1cExpectEqual(AudioOutputTransportCategory.bluetooth.isExternalDisplayAudio, false)
+        try w1cExpectEqual(AudioOutputTransportCategory.usb.isExternalDisplayAudio, false)
+        try w1cExpectEqual(AudioOutputTransportCategory.builtIn.isExternalDisplayAudio, false)
+        try w1cExpectEqual(AudioOutputTransportCategory.virtual.isExternalDisplayAudio, false)
+        try w1cExpectEqual(AudioOutputTransportCategory.unknown.isExternalDisplayAudio, false)
+    }
+
+    check("AudioRoutingPolicy：followActiveOutputDevice 与 alwaysControlCursorMonitor 路由决策") {
+        let nonDisplayOutputs: [AudioOutputDeviceInfo?] = [
+            AudioOutputDeviceInfo(deviceId: 10, name: "AirPods Pro", transport: .bluetooth),
+            AudioOutputDeviceInfo(deviceId: 11, name: "USB-C DAC", transport: .usb),
+            AudioOutputDeviceInfo(deviceId: 12, name: "MacBook Pro Speakers", transport: .builtIn),
+            AudioOutputDeviceInfo(deviceId: 13, name: "BlackHole 2ch", transport: .virtual),
+            AudioOutputDeviceInfo(deviceId: 14, name: "Unknown Device", transport: .unknown),
+            nil,
+        ]
+
+        // 默认模式 followActiveOutputDevice：所有非显示器音频输出均 100% 放行给系统
+        for output in nonDisplayOutputs {
+            try w1cExpectEqual(
+                AudioRoutingPolicy.shouldCaptureExternalMonitorVolume(
+                    mode: .followActiveOutputDevice,
+                    activeOutput: output,
+                    cursorOnExternalMonitor: true,
+                    monitorSupportsVolume: true
+                ),
+                false,
+                "非显示器音频 \(output?.name ?? "nil") 在默认模式下必须放行"
+            )
+        }
+
+        // 默认模式 followActiveOutputDevice：HDMI / DP / Thunderbolt 且光标在外接屏且支持音量 -> 接管
+        let displayOutputs = [
+            AudioOutputDeviceInfo(deviceId: 20, name: "Redmi G Pro 27U (HDMI)", transport: .hdmi),
+            AudioOutputDeviceInfo(deviceId: 21, name: "Redmi G Pro 27U (DP)", transport: .displayPort),
+            AudioOutputDeviceInfo(deviceId: 22, name: "Studio Display (TB)", transport: .thunderbolt),
+        ]
+        for output in displayOutputs {
+            try w1cExpectEqual(
+                AudioRoutingPolicy.shouldCaptureExternalMonitorVolume(
+                    mode: .followActiveOutputDevice,
+                    activeOutput: output,
+                    cursorOnExternalMonitor: true,
+                    monitorSupportsVolume: true
+                ),
+                true,
+                "显示器音频 \(output.name) 在满足条件时应接管"
+            )
+            // 光标不在外接屏或显示器不支持音量控制 -> 放行
+            try w1cExpectEqual(
+                AudioRoutingPolicy.shouldCaptureExternalMonitorVolume(
+                    mode: .followActiveOutputDevice,
+                    activeOutput: output,
+                    cursorOnExternalMonitor: false,
+                    monitorSupportsVolume: true
+                ),
+                false
+            )
+            try w1cExpectEqual(
+                AudioRoutingPolicy.shouldCaptureExternalMonitorVolume(
+                    mode: .followActiveOutputDevice,
+                    activeOutput: output,
+                    cursorOnExternalMonitor: true,
+                    monitorSupportsVolume: false
+                ),
+                false
+            )
+        }
+
+        // alwaysControlCursorMonitor 模式：即使当前是蓝牙耳机/内置扬声器/nil，只要光标在外接屏且支持音量 -> 接管
+        for output in nonDisplayOutputs {
+            try w1cExpectEqual(
+                AudioRoutingPolicy.shouldCaptureExternalMonitorVolume(
+                    mode: .alwaysControlCursorMonitor,
+                    activeOutput: output,
+                    cursorOnExternalMonitor: true,
+                    monitorSupportsVolume: true
+                ),
+                true,
+                "alwaysControlCursorMonitor 下 \(output?.name ?? "nil") 应强制接管"
+            )
+            try w1cExpectEqual(
+                AudioRoutingPolicy.shouldCaptureExternalMonitorVolume(
+                    mode: .alwaysControlCursorMonitor,
+                    activeOutput: output,
+                    cursorOnExternalMonitor: false,
+                    monitorSupportsVolume: true
+                ),
+                false
+            )
+            try w1cExpectEqual(
+                AudioRoutingPolicy.shouldCaptureExternalMonitorVolume(
+                    mode: .alwaysControlCursorMonitor,
+                    activeOutput: output,
+                    cursorOnExternalMonitor: true,
+                    monitorSupportsVolume: false
+                ),
+                false
+            )
+        }
+    }
+
+    check("SystemAudioOutputMonitor：可注入读取器刷新、变更回调与路由联动") {
+        final class MockAudioOutputReader: SystemAudioOutputReading, @unchecked Sendable {
+            private let lock = NSLock()
+            private var device: AudioOutputDeviceInfo?
+
+            init(_ initial: AudioOutputDeviceInfo?) {
+                self.device = initial
+            }
+
+            func setDevice(_ next: AudioOutputDeviceInfo?) {
+                lock.lock()
+                device = next
+                lock.unlock()
+            }
+
+            func readDefaultOutputDevice() -> AudioOutputDeviceInfo? {
+                lock.lock()
+                defer { lock.unlock() }
+                return device
+            }
+        }
+
+        let airpods = AudioOutputDeviceInfo(deviceId: 101, name: "AirPods Pro", transport: .bluetooth)
+        let hdmiMonitor = AudioOutputDeviceInfo(deviceId: 102, name: "Redmi G Pro 27U", transport: .hdmi)
+
+        let reader = MockAudioOutputReader(airpods)
+        let monitor = SystemAudioOutputMonitor(reader: reader)
+
+        var changes: [AudioOutputDeviceInfo?] = []
+        monitor.onChange = { changes.append($0) }
+
+        try w1cExpectEqual(monitor.currentOutput, airpods)
+        try w1cExpectEqual(
+            monitor.shouldCaptureExternalMonitorVolume(
+                mode: .followActiveOutputDevice,
+                cursorOnExternalMonitor: true,
+                monitorSupportsVolume: true
+            ),
+            false
+        )
+
+        // 设备未变时不触发 onChange
+        _ = monitor.refresh(notifyIfChanged: true)
+        try w1cExpectEqual(changes.count, 0)
+
+        // 切换到外接显示器 HDMI 音频后触发 onChange 并转为接管
+        reader.setDevice(hdmiMonitor)
+        _ = monitor.refresh(notifyIfChanged: true)
+        try w1cExpectEqual(changes.count, 1)
+        try w1cExpectEqual(changes.first ?? nil, hdmiMonitor)
+        try w1cExpectEqual(monitor.currentOutput, hdmiMonitor)
+        try w1cExpectEqual(
+            monitor.shouldCaptureExternalMonitorVolume(
+                mode: .followActiveOutputDevice,
+                cursorOnExternalMonitor: true,
+                monitorSupportsVolume: true
+            ),
             true
         )
     }

@@ -1,3 +1,4 @@
+#include "../AudioOutputMonitor.h"
 #include "../BrightnessScreenOff.h"
 #include "../GlobalHotkeys.h"
 #include "../HotkeyConfig.h"
@@ -420,6 +421,159 @@ namespace
         Require(a4 == ScreenOffAction::SetBacklight(1, true), "Third repeat accelerates to 12% and clamps at 1%");
         Require(sm.ClampedAtMinimum() && !sm.IsHoldingForScreenOff(), "Clamped at 1% without entering countdown");
     }
+
+    void TestWindowsAudioEndpointClassification()
+    {
+        // 显示器数字音频（HDMI / DisplayPort / Thunderbolt）
+        Require(ClassifyWindowsEndpoint(kAudioFormFactorDigitalAudioDisplayDevice, "redmi g pro 27u (nvidia high definition audio)") ==
+                AudioOutputCategory::Hdmi,
+            "DigitalAudioDisplayDevice defaults to Hdmi");
+        Require(ClassifyWindowsEndpoint(kAudioFormFactorDigitalAudioDisplayDevice, "dell u2723qe displayport (intel display audio)") ==
+                AudioOutputCategory::DisplayPort,
+            "DisplayPort keyword maps to DisplayPort");
+        Require(ClassifyWindowsEndpoint(kAudioFormFactorDigitalAudioDisplayDevice, "lg ultrafine thunderbolt audio") ==
+                AudioOutputCategory::Thunderbolt,
+            "Thunderbolt keyword maps to Thunderbolt");
+
+        // 蓝牙 / AirPods / 耳机 / USB 声卡 / 内置扬声器 / 虚拟设备 / 未知
+        Require(ClassifyWindowsEndpoint(kAudioFormFactorHeadset, "airpods pro hands-free ag audio") ==
+                AudioOutputCategory::Bluetooth,
+            "AirPods headset maps to Bluetooth");
+        Require(ClassifyWindowsEndpoint(kAudioFormFactorHeadphones, "sony wh-1000xm5 bluetooth stereo") ==
+                AudioOutputCategory::Bluetooth,
+            "Bluetooth headphones map to Bluetooth");
+        Require(ClassifyWindowsEndpoint(kAudioFormFactorHeadphones, "headphones (realtek(r) audio)") ==
+                AudioOutputCategory::Headphones,
+            "Wired headphones map to Headphones");
+        Require(ClassifyWindowsEndpoint(kAudioFormFactorSpeakers, "speakers (usb audio device)") ==
+                AudioOutputCategory::Usb,
+            "USB audio device maps to Usb");
+        Require(ClassifyWindowsEndpoint(kAudioFormFactorSpeakers, "speakers (realtek high definition audio)") ==
+                AudioOutputCategory::BuiltIn,
+            "Realtek speakers map to BuiltIn");
+        Require(ClassifyWindowsEndpoint(kAudioFormFactorLineLevel, "line out (realtek audio)") ==
+                AudioOutputCategory::BuiltIn,
+            "LineLevel 3.5mm maps to BuiltIn");
+        Require(ClassifyWindowsEndpoint(kAudioFormFactorSpeakers, "cable input (vb-audio virtual cable)") ==
+                AudioOutputCategory::Virtual,
+            "VB-Audio virtual cable maps to Virtual");
+        Require(ClassifyWindowsEndpoint(kAudioFormFactorUnknown, "") ==
+                AudioOutputCategory::Unknown,
+            "Empty unknown form factor maps to Unknown");
+
+        // isExternalDisplayAudio 校验
+        Require(AudioOutputEndpointInfo{ AudioOutputCategory::Hdmi, "HDMI" }.isExternalDisplayAudio(), "Hdmi is display audio");
+        Require(AudioOutputEndpointInfo{ AudioOutputCategory::DisplayPort, "DP" }.isExternalDisplayAudio(), "DP is display audio");
+        Require(AudioOutputEndpointInfo{ AudioOutputCategory::Thunderbolt, "TB" }.isExternalDisplayAudio(), "TB is display audio");
+        Require(!AudioOutputEndpointInfo{ AudioOutputCategory::Bluetooth, "AirPods" }.isExternalDisplayAudio(), "Bluetooth is not display audio");
+        Require(!AudioOutputEndpointInfo{ AudioOutputCategory::Usb, "USB DAC" }.isExternalDisplayAudio(), "USB is not display audio");
+        Require(!AudioOutputEndpointInfo{ AudioOutputCategory::BuiltIn, "Speakers" }.isExternalDisplayAudio(), "BuiltIn is not display audio");
+        Require(!AudioOutputEndpointInfo{ AudioOutputCategory::Headphones, "Headphones" }.isExternalDisplayAudio(), "Headphones is not display audio");
+        Require(!AudioOutputEndpointInfo{ AudioOutputCategory::Virtual, "Virtual" }.isExternalDisplayAudio(), "Virtual is not display audio");
+        Require(!AudioOutputEndpointInfo{ AudioOutputCategory::Unknown, "" }.isExternalDisplayAudio(), "Unknown is not display audio");
+    }
+
+    void TestSmartAudioRoutingAndVolumeKeyPolicy()
+    {
+        const AudioOutputEndpointInfo bluetooth{ AudioOutputCategory::Bluetooth, "AirPods Pro" };
+        const AudioOutputEndpointInfo usbDac{ AudioOutputCategory::Usb, "USB DAC" };
+        const AudioOutputEndpointInfo builtIn{ AudioOutputCategory::BuiltIn, "Realtek Speakers" };
+        const AudioOutputEndpointInfo headphones{ AudioOutputCategory::Headphones, "3.5mm Headphones" };
+        const AudioOutputEndpointInfo virtualAudio{ AudioOutputCategory::Virtual, "VB-Audio Virtual" };
+        const AudioOutputEndpointInfo unknown{ AudioOutputCategory::Unknown, "" };
+        const AudioOutputEndpointInfo hdmi{ AudioOutputCategory::Hdmi, "Redmi G Pro 27U" };
+        const AudioOutputEndpointInfo dp{ AudioOutputCategory::DisplayPort, "Redmi G Pro 27U DP" };
+        const AudioOutputEndpointInfo tb{ AudioOutputCategory::Thunderbolt, "Thunderbolt Display" };
+
+        // 默认 FollowActiveOutputDevice：非显示器音频 100% 放行
+        for (const auto* ep : { &bluetooth, &usbDac, &builtIn, &headphones, &virtualAudio, &unknown })
+        {
+            Require(!ShouldCaptureMonitorVolume(AudioVolumeRoutingMode::FollowActiveOutputDevice, *ep, true, true),
+                "FollowActiveOutputDevice must pass through non-display audio");
+        }
+
+        // 默认 FollowActiveOutputDevice：HDMI / DP / Thunderbolt + 光标在外接屏 + 支持音量 -> 接管
+        for (const auto* ep : { &hdmi, &dp, &tb })
+        {
+            Require(ShouldCaptureMonitorVolume(AudioVolumeRoutingMode::FollowActiveOutputDevice, *ep, true, true),
+                "FollowActiveOutputDevice must capture external display audio");
+            Require(!ShouldCaptureMonitorVolume(AudioVolumeRoutingMode::FollowActiveOutputDevice, *ep, false, true),
+                "Must not capture when cursor is not on external monitor");
+            Require(!ShouldCaptureMonitorVolume(AudioVolumeRoutingMode::FollowActiveOutputDevice, *ep, true, false),
+                "Must not capture when monitor does not support volume");
+        }
+
+        // AlwaysControlCursorMonitor：即使当前是耳机/内置扬声器，只要光标在外接屏且支持音量 -> 接管
+        for (const auto* ep : { &bluetooth, &builtIn, &headphones, &unknown })
+        {
+            Require(ShouldCaptureMonitorVolume(AudioVolumeRoutingMode::AlwaysControlCursorMonitor, *ep, true, true),
+                "AlwaysControlCursorMonitor must capture regardless of output category");
+            Require(!ShouldCaptureMonitorVolume(AudioVolumeRoutingMode::AlwaysControlCursorMonitor, *ep, false, true),
+                "AlwaysControlCursorMonitor still requires cursor on external monitor");
+            Require(!ShouldCaptureMonitorVolume(AudioVolumeRoutingMode::AlwaysControlCursorMonitor, *ep, true, false),
+                "AlwaysControlCursorMonitor still requires monitor volume support");
+        }
+
+        // VolumeKeyPolicy::DecideWithAudioRouting 端到端放行/消费与配对 key-up 验证
+        VolumeKeyPolicy policy;
+
+        // 1. 蓝牙耳机 + 默认模式 -> 放行（consume == false, action == nullopt）
+        auto btDown = policy.DecideWithAudioRouting(
+            VolumeKey::Up, true, false, true,
+            AudioVolumeRoutingMode::FollowActiveOutputDevice, bluetooth, true, true);
+        Require(!btDown.consume && !btDown.action.has_value(), "Bluetooth down must pass through");
+        auto btUp = policy.DecideWithAudioRouting(
+            VolumeKey::Up, false, false, true,
+            AudioVolumeRoutingMode::FollowActiveOutputDevice, bluetooth, true, true);
+        Require(!btUp.consume && !btUp.action.has_value(), "Bluetooth up must pass through");
+
+        // 2. HDMI 显示器音频 + 默认模式 -> 消费并产生 VolumeKey::Up 动作，且配对吞掉 key-up
+        auto hdmiDown = policy.DecideWithAudioRouting(
+            VolumeKey::Up, true, false, true,
+            AudioVolumeRoutingMode::FollowActiveOutputDevice, hdmi, true, true);
+        Require(hdmiDown.consume && hdmiDown.action.has_value() &&
+                hdmiDown.action->key == VolumeKey::Up && !hdmiDown.action->repeat,
+            "HDMI down must be captured");
+        auto hdmiUp = policy.DecideWithAudioRouting(
+            VolumeKey::Up, false, false, true,
+            AudioVolumeRoutingMode::FollowActiveOutputDevice, bluetooth, true, true);
+        Require(hdmiUp.consume && !hdmiUp.action.has_value(),
+            "Paired key-up must still be consumed even if output changed mid-hold");
+
+        // 3. AlwaysControlCursorMonitor + 蓝牙耳机 -> 消费并产生 Mute 动作（长按 repeat 抑制重复静音）
+        auto forceMuteDown = policy.DecideWithAudioRouting(
+            VolumeKey::Mute, true, false, true,
+            AudioVolumeRoutingMode::AlwaysControlCursorMonitor, bluetooth, true, true);
+        Require(forceMuteDown.consume && forceMuteDown.action.has_value() &&
+                forceMuteDown.action->key == VolumeKey::Mute,
+            "AlwaysControlCursorMonitor mute down must be captured");
+        auto forceMuteRepeat = policy.DecideWithAudioRouting(
+            VolumeKey::Mute, true, false, true,
+            AudioVolumeRoutingMode::AlwaysControlCursorMonitor, bluetooth, true, true);
+        Require(forceMuteRepeat.consume && !forceMuteRepeat.action.has_value(),
+            "Mute repeat must be consumed without firing duplicate action");
+        auto forceMuteUp = policy.DecideWithAudioRouting(
+            VolumeKey::Mute, false, false, true,
+            AudioVolumeRoutingMode::AlwaysControlCursorMonitor, bluetooth, true, true);
+        Require(forceMuteUp.consume && !forceMuteUp.action.has_value(), "Mute up must be consumed");
+
+        // 4. 总开关 captureEnabled == false 或存在修饰键 -> 放行
+        auto disabledDown = policy.DecideWithAudioRouting(
+            VolumeKey::Down, true, false, false,
+            AudioVolumeRoutingMode::AlwaysControlCursorMonitor, hdmi, true, true);
+        Require(!disabledDown.consume && !disabledDown.action.has_value(), "Disabled capture must pass through");
+        policy.DecideWithAudioRouting(
+            VolumeKey::Down, false, false, false,
+            AudioVolumeRoutingMode::AlwaysControlCursorMonitor, hdmi, true, true);
+
+        auto modifiedDown = policy.DecideWithAudioRouting(
+            VolumeKey::Down, true, true, true,
+            AudioVolumeRoutingMode::FollowActiveOutputDevice, hdmi, true, true);
+        Require(!modifiedDown.consume && !modifiedDown.action.has_value(), "Modified key must pass through");
+        policy.DecideWithAudioRouting(
+            VolumeKey::Down, false, true, true,
+            AudioVolumeRoutingMode::FollowActiveOutputDevice, hdmi, true, true);
+    }
 } // namespace
 
 int main()
@@ -434,7 +588,9 @@ int main()
         TestBrightness3sHoldCountdownAndEarlyCancel();
         TestScreenOffTriggerWakeAndExternalSync();
         TestAcceleratorAndStateMachineIntegration();
-        std::cout << "Hotkey config, GlobalHotkeys lifecycle, and 3s hold screen-off state machine tests passed.\n";
+        TestWindowsAudioEndpointClassification();
+        TestSmartAudioRoutingAndVolumeKeyPolicy();
+        std::cout << "Hotkey config, GlobalHotkeys lifecycle, 3s hold screen-off, and smart audio routing tests passed.\n";
         return 0;
     }
     catch (std::exception const& ex)
