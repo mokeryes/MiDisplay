@@ -328,27 +328,47 @@ struct AudioMixerDeckView: View {
     private func staticTwoColumnHostGrid(_ p: DS.Palette) -> some View {
         let hostList = coordinator.hosts
         let rowCount = (hostList.count + 1) / 2
+        let activeMicHostId = coordinator.mics.first(where: { $0.globalId == coordinator.activeMicGlobalId })?.hostId
+        let anyCheckedNeedsVirtualMic = hostList.contains { host in
+            host.receivesActiveMic
+                && !host.hasVirtualMicSink
+                && (activeMicHostId != nil && activeMicHostId != host.hostId)
+        }
 
-        VStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: 6) {
             ForEach(0..<rowCount, id: \.self) { rowIdx in
                 let leftIdx = rowIdx * 2
                 let rightIdx = leftIdx + 1
                 HStack(spacing: 6) {
-                    hostReceiverGridTile(p, host: hostList[leftIdx])
+                    hostReceiverGridTile(p, host: hostList[leftIdx], activeMicHostId: activeMicHostId)
                     if rightIdx < hostList.count {
-                        hostReceiverGridTile(p, host: hostList[rightIdx])
+                        hostReceiverGridTile(p, host: hostList[rightIdx], activeMicHostId: activeMicHostId)
                     } else {
                         Color.clear
                             .frame(maxWidth: .infinity)
                     }
                 }
             }
+
+            if anyCheckedNeedsVirtualMic {
+                Text("跨机收音需在接收端安装 BlackHole / VB-Cable")
+                    .font(.system(size: 10, weight: .regular))
+                    .foregroundStyle(p.titanium)
+                    .lineLimit(2)
+                    .padding(.horizontal, 2)
+                    .padding(.top, 1)
+            }
         }
     }
 
-    private func hostReceiverGridTile(_ p: DS.Palette, host: AudioMixerHostRow) -> some View {
+    private func hostReceiverGridTile(
+        _ p: DS.Palette,
+        host: AudioMixerHostRow,
+        activeMicHostId: String?
+    ) -> some View {
         let isOn = host.receivesActiveMic
         let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        let needsVirtualMic = !host.hasVirtualMicSink && (activeMicHostId != nil && activeMicHostId != host.hostId)
         let statusText: String = {
             if isOn {
                 return coordinator.micMuted ? "主麦已闭" : "接收收音"
@@ -381,10 +401,10 @@ struct AudioMixerDeckView: View {
                         .font(.system(size: 10, weight: .regular))
                         .foregroundStyle(isOn ? p.inkCapsuleText.opacity(0.78) : p.titanium)
                         .lineLimit(1)
-                    if !host.isLocal && !host.hasVirtualMicSink {
+                    if needsVirtualMic {
                         Text("需虚拟麦")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(isOn ? p.inkCapsuleText.opacity(0.85) : p.amberText)
+                            .font(.system(size: 10, weight: .regular))
+                            .foregroundStyle(isOn ? p.inkCapsuleText.opacity(0.75) : p.titanium)
                             .lineLimit(1)
                     }
                 }
