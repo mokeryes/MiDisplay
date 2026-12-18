@@ -119,6 +119,9 @@ struct SettingsView: View {
     let onPaneChange: (SettingsPane) -> Void
 
     @AppStorage("MonitorSwitch.lastSettingsPane") private var savedPaneRaw = SettingsPane.monitors.rawValue
+    @State private var currentPane: SettingsPane = SettingsPane(
+        rawValue: UserDefaults.standard.string(forKey: "MonitorSwitch.lastSettingsPane") ?? ""
+    ) ?? .monitors
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorContrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -152,13 +155,14 @@ struct SettingsView: View {
     }
 
     private var activePane: SettingsPane {
-        SettingsPane(rawValue: savedPaneRaw) ?? .monitors
+        currentPane
     }
 
     private var activePaneBinding: Binding<SettingsPane> {
         Binding(
-            get: { activePane },
+            get: { currentPane },
             set: { pane in
+                currentPane = pane
                 savedPaneRaw = pane.rawValue
                 onPaneChange(pane)
             }
@@ -205,7 +209,7 @@ struct SettingsView: View {
         ZStack {
             AirBackdrop(showAmbientGlow: false, ignoresSafeArea: true)
 
-            Group {
+            ZStack {
                 switch activePane {
                 case .monitors:
                     monitorsPaneView
