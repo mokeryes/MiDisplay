@@ -489,6 +489,8 @@ enum Config {
     static let clipboardSyncEnabledKey = "MiDisplay.synergy.clipboardSyncEnabled"
     static let defaultPasteDirectoryKey = "MiDisplay.synergy.defaultPasteDirectory"
     static let softKvmEnabledKey = "MiDisplay.synergy.softKvmEnabled"
+    static let softKvmToggleHotkeyKey = "MiDisplay.synergy.softKvmToggleHotkey"
+    /// 旧版 Hold-to-Cross 配置键（仅用于首次升级自动迁移为 Toggle 默认快捷键 `⌃ + ⌘ + K`）
     static let softKvmTriggerConfigKey = "MiDisplay.synergy.softKvmTriggerConfig"
     static let softKvmSwapCmdCtrlKey = "MiDisplay.synergy.softKvmSwapCmdCtrl"
     static let softKvmSwitchFocusFollowKey = "MiDisplay.synergy.softKvmSwitchFocusFollow"
@@ -862,22 +864,36 @@ enum Config {
         set { setSoftKvmEnabled(newValue) }
     }
 
-    static func softKvmTriggerConfig(in defaults: UserDefaults = .standard) -> HoldToCrossTriggerConfig {
-        _ = defaults
-        // Mac 端穿越快捷键固定为 Control + Command (⌃ + ⌘)
-        return .controlCommandPreset
+    /// 读取 Toggle 跨屏模式自定义快捷键（默认 `⌃ + ⌘ + K`）；
+    /// 若命中旧版 `HoldToCrossTriggerConfig` JSON 或缺失/非法数据，自动平滑迁移为 `.defaultToggle`。
+    static func softKvmToggleHotkey(in defaults: UserDefaults = .standard) -> SoftKvmToggleHotkeyConfig {
+        if let data = defaults.data(forKey: softKvmToggleHotkeyKey) {
+            let decoded = SoftKvmToggleHotkeyConfig.decodeOrMigrate(from: data)
+            if decoded.isValid {
+                return decoded
+            }
+        }
+        if let legacyData = defaults.data(forKey: softKvmTriggerConfigKey) {
+            let migrated = SoftKvmToggleHotkeyConfig.decodeOrMigrate(from: legacyData)
+            setSoftKvmToggleHotkey(migrated, in: defaults)
+            return migrated
+        }
+        return .defaultToggle
     }
 
-    static func setSoftKvmTriggerConfig(_ config: HoldToCrossTriggerConfig, in defaults: UserDefaults = .standard) {
-        _ = config
-        if let data = try? JSONEncoder().encode(HoldToCrossTriggerConfig.controlCommandPreset) {
-            defaults.set(data, forKey: softKvmTriggerConfigKey)
+    static func setSoftKvmToggleHotkey(
+        _ hotkey: SoftKvmToggleHotkeyConfig,
+        in defaults: UserDefaults = .standard
+    ) {
+        let toSave = hotkey.isValid ? hotkey : .defaultToggle
+        if let data = try? JSONEncoder().encode(toSave) {
+            defaults.set(data, forKey: softKvmToggleHotkeyKey)
         }
     }
 
-    static var softKvmTriggerConfig: HoldToCrossTriggerConfig {
-        get { .controlCommandPreset }
-        set { setSoftKvmTriggerConfig(newValue) }
+    static var softKvmToggleHotkey: SoftKvmToggleHotkeyConfig {
+        get { softKvmToggleHotkey() }
+        set { setSoftKvmToggleHotkey(newValue) }
     }
 
     static func softKvmSwapCmdCtrl(in defaults: UserDefaults = .standard) -> Bool {

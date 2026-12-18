@@ -19,6 +19,8 @@ enum PeerTransportKind: String, Equatable, Sendable {
     }
 }
 
+typealias PeerTransportType = PeerTransportKind
+
 enum PeerWifiChannelBand: String, Equatable, Sendable {
     case band2GHz = "2.4GHz"
     case band5GHz = "5GHz"
@@ -45,6 +47,30 @@ struct PeerWifiSnapshot: Equatable, Sendable {
         let tx = txRateMbps.map { String(format: " tx=%.0fMbps", $0) } ?? ""
         let awdl = awdlUpAndRunning ? "up" : "down"
         return "\(iface) ch=\(ch)/\(channelBand.rawValue)\(width)\(rssi)\(tx) awdl0=\(awdl)"
+    }
+}
+
+public struct PeerRttStats: Equatable, Sendable {
+    public let sampleCount: Int
+    public let latestMs: Int
+    public let medianMs: Int
+    public let maxMs: Int
+    public let spikeCount: Int
+
+    public static let empty = PeerRttStats()
+
+    public init(
+        sampleCount: Int = 0,
+        latestMs: Int = 0,
+        medianMs: Int = 0,
+        maxMs: Int = 0,
+        spikeCount: Int = 0
+    ) {
+        self.sampleCount = max(0, sampleCount)
+        self.latestMs = max(0, latestMs)
+        self.medianMs = max(0, medianMs)
+        self.maxMs = max(0, maxMs)
+        self.spikeCount = max(0, spikeCount)
     }
 }
 
@@ -86,6 +112,16 @@ struct PeerRttTracker: Equatable, Sendable {
 
     var spikeCount: Int {
         samplesMs.reduce(0) { $0 + ($1 >= spikeThresholdMs ? 1 : 0) }
+    }
+
+    var stats: PeerRttStats {
+        PeerRttStats(
+            sampleCount: samplesMs.count,
+            latestMs: latestMs ?? 0,
+            medianMs: medianMs ?? 0,
+            maxMs: maxMs ?? 0,
+            spikeCount: spikeCount
+        )
     }
 
     var diagnosticSummary: String {
@@ -135,6 +171,7 @@ struct PeerLinkDiagnosticReport: Equatable, Sendable {
     let peerLinkLocal: Bool
     let wifi: PeerWifiSnapshot?
     let rttSummary: String
+    public let rttStats: PeerRttStats
     let advisory: PeerLinkAdvisory
 
     init(
@@ -147,6 +184,7 @@ struct PeerLinkDiagnosticReport: Equatable, Sendable {
         peerLinkLocal: Bool = false,
         wifi: PeerWifiSnapshot?,
         rttSummary: String,
+        rttStats: PeerRttStats = .empty,
         advisory: PeerLinkAdvisory
     ) {
         self.transport = transport
@@ -158,6 +196,7 @@ struct PeerLinkDiagnosticReport: Equatable, Sendable {
         self.peerLinkLocal = peerLinkLocal
         self.wifi = wifi
         self.rttSummary = rttSummary
+        self.rttStats = rttStats
         self.advisory = advisory
     }
 
@@ -171,6 +210,7 @@ struct PeerLinkDiagnosticReport: Equatable, Sendable {
         peerLinkLocal: false,
         wifi: nil,
         rttSummary: "n/a",
+        rttStats: .empty,
         advisory: .none
     )
 
