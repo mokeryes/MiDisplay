@@ -3,6 +3,38 @@
 //! M1 Multi-node transport runtime, NIC selector, and Sans-IO `TransportIo` abstraction
 //! (Phase 0 skeleton).
 
+pub mod drr;
+pub mod error;
+pub mod framer;
+pub mod loopback;
+pub mod mdh2;
+pub mod mdp1;
+pub mod media;
+pub mod mio_transport;
+pub mod nic;
+
+pub use drr::{BulkFrame, BulkPriority, DrrScheduler};
+pub use error::{NetError, NetResult};
+pub use framer::{
+    encode_plain_v2_frame, seal_early_frame, seal_mdf3_frame, FramerStage, HandshakeFrame,
+    PlainFrame, RawMdf3Frame, TcpStreamFramer,
+};
+pub use loopback::{LoopbackNetwork, LoopbackTransport};
+pub use mdh2::{
+    encode_mdh2_frame, negotiate_as_initiator, negotiate_as_responder, split_mdh2_frame,
+    ClientHello, HandshakePolicy, Negotiated, PeerVersionMemory, ProtoVersion, ServerHello,
+};
+pub use mdp1::{
+    decode_mdc1_verified, decode_mdp1, demux_discovery, encode_beacon, encode_mdc1, mdc1_tag64,
+    BeaconPacket, DiscoveryDatagram, Mdp1Packet, RttProbePacket,
+};
+pub use media::{
+    demux_media, peek_mda2_route_key, Mda2RouteKey, MediaDatagram, MediaKind, MediaRoute,
+    MediaRouter,
+};
+pub use mio_transport::{MioTransport, TransportIoExt};
+pub use nic::{HeartbeatStatus, HeartbeatTracker, NicSelector};
+
 use midisplay_clock::ClockSnapshot;
 use midisplay_crypto::CipherSuiteId;
 use midisplay_proto::{CapabilityFlags, HostId, HostShortId};
@@ -70,10 +102,20 @@ pub struct PeerHint {
 /// Sans-IO network event yielded by `TransportIo::poll`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IoEvent {
-    TcpAccepted { listener: ListenerId, conn: ConnId, peer: SocketAddr },
-    TcpReadable { conn: ConnId },
-    TcpClosed { conn: ConnId },
-    UdpReadable { socket: UdpId },
+    TcpAccepted {
+        listener: ListenerId,
+        conn: ConnId,
+        peer: SocketAddr,
+    },
+    TcpReadable {
+        conn: ConnId,
+    },
+    TcpClosed {
+        conn: ConnId,
+    },
+    UdpReadable {
+        socket: UdpId,
+    },
 }
 
 /// Sans-IO transport abstraction (production: `mio`+`socket2`, sim: in-memory switch).
@@ -83,7 +125,8 @@ pub trait TransportIo: Send {
     fn tcp_connect(&mut self, to: SocketAddr, via: NicId) -> io::Result<ConnId>;
     fn udp_bind(&mut self, port: u16, via: Option<NicId>) -> io::Result<UdpId>;
     fn send_tcp(&mut self, c: ConnId, frame: &[u8]) -> io::Result<usize>;
-    fn send_udp(&mut self, u: UdpId, to: SocketAddr, dgram: &[u8], dscp: Dscp) -> io::Result<usize>;
+    fn send_udp(&mut self, u: UdpId, to: SocketAddr, dgram: &[u8], dscp: Dscp)
+        -> io::Result<usize>;
     fn poll(&mut self, timeout: Duration, out: &mut Vec<IoEvent>) -> io::Result<()>;
 }
 
