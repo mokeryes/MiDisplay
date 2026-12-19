@@ -17,3 +17,6 @@ bundled-aec3 = []
 midisplay-clock.workspace = true
 midisplay-proto.workspace = true
 serde.workspace = true
+
+[build-dependencies]
+cc.workspace = true

@@ -8,6 +8,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+bundled-aec3 = ["midisplay-audio/bundled-aec3"]
+
 [dependencies]
 arc-swap.workspace = true
 midisplay-audio.workspace = true

@@ -12,6 +12,10 @@ workspace = true
 name = "midisplay_core"
 crate-type = ["staticlib", "rlib"]
 
+[features]
+default = []
+bundled-aec3 = ["midisplay-runtime/bundled-aec3"]
+
 [dependencies]
 midisplay-clock.workspace = true
 midisplay-proto.workspace = true

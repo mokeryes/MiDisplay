@@ -646,6 +646,8 @@ public final class AudioUdpMediaEngine {
     // Optional observer callbacks (off RT audio callback thread)
     private var _onHeartbeatReceived: ((AudioStreamKey, UInt32) -> Void)?
     private var _onFrameDecoded: ((AudioStreamKey, UInt32, Int) -> Void)?
+    private var _onVerifiedDatagramReceived: ((_ datagram: Data, _ sourceHostShortId: UInt32, _ streamKind: AudioStreamKind, _ arrivalMonotonicUs: Int64) -> Void)?
+    private var _onRawMda2DatagramReceived: ((_ datagram: Data, _ sourceHostShortId: UInt32, _ arrivalMonotonicUs: Int64) -> Void)?
 
     public var txSendErrors: UInt64 {
         lock.lock()
@@ -687,6 +689,34 @@ public final class AudioUdpMediaEngine {
         set {
             lock.lock()
             _onFrameDecoded = newValue
+            lock.unlock()
+        }
+    }
+
+    /// 非 RT 回调：已通过 HMAC 校验的 legacy `MDA1` 数据报（供 Rust `ingestRemotePacket` 消费）。
+    public var onVerifiedDatagramReceived: ((_ datagram: Data, _ sourceHostShortId: UInt32, _ streamKind: AudioStreamKind, _ arrivalMonotonicUs: Int64) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onVerifiedDatagramReceived
+        }
+        set {
+            lock.lock()
+            _onVerifiedDatagramReceived = newValue
+            lock.unlock()
+        }
+    }
+
+    /// 非 RT 回调：接收到的 `MDA2` 同步音频数据报（供 Rust `ingestRemotePacket` 消费）。
+    public var onRawMda2DatagramReceived: ((_ datagram: Data, _ sourceHostShortId: UInt32, _ arrivalMonotonicUs: Int64) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onRawMda2DatagramReceived
+        }
+        set {
+            lock.lock()
+            _onRawMda2DatagramReceived = newValue
             lock.unlock()
         }
     }
@@ -964,6 +994,40 @@ public final class AudioUdpMediaEngine {
         lock.unlock()
         guard fd >= 0 else { return false }
         return sendBytes(fd: fd, dualStackIPv6: dualStack, data: data, ip: ip, port: port)
+    }
+
+    /// 向当前订阅了系统音频的远端节点发送 `MDA2` 数据报（零订阅时 0 字节发送）。
+    @discardableResult
+    public func sendSystemMda2Datagrams(_ datagrams: [Data]) -> Int {
+        guard !datagrams.isEmpty else { return 0 }
+        lock.lock()
+        let fd = socketFd
+        let dualStack = isDualStackIPv6
+        guard _isRunning, fd >= 0 else {
+            lock.unlock()
+            return 0
+        }
+        let targets = subscribers.values.filter(\.wantSystemAudio)
+        lock.unlock()
+        guard !targets.isEmpty else { return 0 }
+
+        var sentCount = 0
+        var sentBytesTotal: UInt64 = 0
+        for datagram in datagrams where datagram.count >= 40 {
+            for sub in targets {
+                if sendBytes(fd: fd, dualStackIPv6: dualStack, data: datagram, ip: sub.ip, port: sub.port) {
+                    sentCount += 1
+                    sentBytesTotal &+= UInt64(datagram.count)
+                }
+            }
+        }
+        if sentCount > 0 {
+            lock.lock()
+            packetsSent &+= UInt64(sentCount)
+            bytesSent &+= sentBytesTotal
+            lock.unlock()
+        }
+        return sentCount
     }
 
     private func sendFrameInternal(
@@ -1244,7 +1308,33 @@ public final class AudioUdpMediaEngine {
             return
         }
 
-        // Fast magic check before full decode/HMAC
+        // Fast magic check before full decode/HMAC: support MDA2 pass-through to Rust engine
+        if datagram.count >= 40,
+           datagram[0] == 0x4D,
+           datagram[1] == 0x44,
+           datagram[2] == 0x41,
+           datagram[3] == 0x32 {
+            let sourceShortId = (UInt32(datagram[8]) << 24)
+                | (UInt32(datagram[9]) << 16)
+                | (UInt32(datagram[10]) << 8)
+                | UInt32(datagram[11])
+            lock.lock()
+            let knownPeer = peersByShortId[sourceShortId]
+            let mda2Cb = _onRawMda2DatagramReceived
+            if knownPeer != nil && mda2Cb != nil {
+                packetsReceived &+= 1
+            } else if knownPeer == nil {
+                droppedUnknownPeer &+= 1
+            } else {
+                droppedInvalidMagic &+= 1
+            }
+            lock.unlock()
+            if knownPeer != nil, let mda2Cb {
+                mda2Cb(datagram, sourceShortId, Int64(arrivalUs))
+            }
+            return
+        }
+
         guard datagram[0] == AudioUdpFrameHeader.magicBytes[0],
               datagram[1] == AudioUdpFrameHeader.magicBytes[1],
               datagram[2] == AudioUdpFrameHeader.magicBytes[2],
@@ -1335,8 +1425,10 @@ public final class AudioUdpMediaEngine {
         var streamChannels = 1
         var heartbeatCb: ((AudioStreamKey, UInt32) -> Void)?
         var decodedCb: ((AudioStreamKey, UInt32, Int) -> Void)?
+        var verifiedDatagramCb: ((Data, UInt32, AudioStreamKind, Int64) -> Void)?
 
         lock.lock()
+        verifiedDatagramCb = _onVerifiedDatagramReceived
         let streamState: ReceiveStreamState
         if let existing = receiveStreams[key] {
             streamState = existing
@@ -1389,6 +1481,8 @@ public final class AudioUdpMediaEngine {
         heartbeatCb = _onHeartbeatReceived
         decodedCb = _onFrameDecoded
         lock.unlock()
+
+        verifiedDatagramCb?(datagram, verifiedHeader.sourceHostShortId, verifiedHeader.streamKind, Int64(arrivalUs))
 
         for item in readyFrames {
             switch item {
