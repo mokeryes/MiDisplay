@@ -638,6 +638,7 @@ namespace AudioMixer
         bool needLoopback{ false };
         bool shouldSilenceDefault{ false };
         bool armLoopbackProbe{ false };
+        bool shouldSuppressNonSelfDefaultSessions{ false };
 
         bool operator==(WindowsDefaultOutputRoutingDecision const&) const = default;
     };
@@ -667,7 +668,72 @@ namespace AudioMixer
         d.shouldSilenceDefault = !defaultOutputHasActiveRemote
             && (!defaultOutputRoutedLocal || localHostMuted);
         d.armLoopbackProbe = d.shouldSilenceDefault && d.needLoopback;
+        d.shouldSuppressNonSelfDefaultSessions = !bypass
+            && defaultOutputHasActiveRemote
+            && (!defaultOutputRoutedLocal || localHostMuted)
+            && !d.needLoopback;
         return d;
+    }
+
+    // 折叠态经典主音量条多输出等比联动算法（与 macOS 100% 对称，纯 C++20 可单测）：
+    // 以拖拽起始（或当前）各活跃输出音量为基准，按 targetMasterVolume 与均值之差同步平移并夹紧至 [0, 100]，零漂移。
+    inline std::vector<int> ComputeProportionalMasterTargets(
+        std::vector<int> const& baselineVolumes,
+        int targetMasterVolume)
+    {
+        std::vector<int> out;
+        out.reserve(baselineVolumes.size());
+        if (baselineVolumes.empty())
+        {
+            return out;
+        }
+        int const clampedTarget = std::clamp(targetMasterVolume, 0, 100);
+        double sum = 0.0;
+        for (int v : baselineVolumes)
+        {
+            sum += static_cast<double>(std::clamp(v, 0, 100));
+        }
+        double const avg = sum / static_cast<double>(baselineVolumes.size());
+        double const delta = static_cast<double>(clampedTarget) - avg;
+        for (int v : baselineVolumes)
+        {
+            double const shifted = static_cast<double>(std::clamp(v, 0, 100)) + delta;
+            out.push_back(std::clamp(static_cast<int>(std::lround(shifted)), 0, 100));
+        }
+        return out;
+    }
+
+    // 监听转盘真实圆周极角数学辅助（双端 100% 对称：280° 映射 0..100%，2.8°/1%，过 ±180° 连续解缠绕，端点即时夹紧无死区）
+    inline constexpr double kRotaryDialSpanDeg = 280.0;
+    inline constexpr double kRotaryDialDegPerPercent = kRotaryDialSpanDeg / 100.0;
+
+    inline double UnwrapAngleDeltaDeg(double curAngleDeg, double lastAngleDeg) noexcept
+    {
+        if (!std::isfinite(curAngleDeg) || !std::isfinite(lastAngleDeg))
+        {
+            return 0.0;
+        }
+        double dAngle = curAngleDeg - lastAngleDeg;
+        while (dAngle > 180.0)
+        {
+            dAngle -= 360.0;
+        }
+        while (dAngle <= -180.0)
+        {
+            dAngle += 360.0;
+        }
+        return dAngle;
+    }
+
+    inline double ComputeRotaryDialDeltaVolume(double currentExactVol, double deltaAngleDeg) noexcept
+    {
+        double const baseVol = std::isfinite(currentExactVol) ? std::clamp(currentExactVol, 0.0, 100.0) : 0.0;
+        if (!std::isfinite(deltaAngleDeg))
+        {
+            return baseVol;
+        }
+        double const unwrapped = UnwrapAngleDeltaDeg(deltaAngleDeg, 0.0);
+        return std::clamp(baseVol + unwrapped / kRotaryDialDegPerPercent, 0.0, 100.0);
     }
 
     // RC-4: 物理麦克风 OS 硬件静音策略与防双重衰减软件增益（纯 C++20 可单测）

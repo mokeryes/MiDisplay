@@ -148,6 +148,7 @@ namespace TrayProtocol
         SetAudioRouterViewMode,     // value: 0=Tape, 1=Matrix, 2=Dial
         SetAudioMicExpanded,        // value: 0/1（托盘音频路由底部麦克风模块展开态）
         RescanVirtualMic,           // 重新检测本机虚拟麦克风驱动
+        SetAudioRouterExpanded,     // value: 0/1（托盘音频路由折叠/展开态，默认 false 折叠）
         Exit
     };
 
@@ -308,6 +309,9 @@ namespace TrayProtocol
         SetOutputHostRoute = 10,
         DisconnectAllOutputRoutes = 11,
         SelectFocusedOutput = 12,
+        SetMasterOutputVolume = 13,
+        ToggleMasterOutputMute = 14,
+        BeginMasterOutputDrag = 15,
     };
 
     struct AudioMixerCommandPayload
@@ -660,6 +664,7 @@ namespace TrayProtocol
         bool aecCurrentlyActive{ false };
         int audioExpandedColumn{ 0 };
         AudioRouterViewMode audioViewMode{ AudioRouterViewMode::Tape };
+        bool audioRouterExpanded{ false };
         bool audioMicExpanded{ true };
         char audioFocusedOutputId[128]{};
         char localVirtualMicName[64]{};
@@ -689,4 +694,5 @@ namespace TrayProtocol
     static_assert(static_cast<UINT>(Command::SetAudioRouterViewMode) < static_cast<UINT>(Command::Exit));
     static_assert(static_cast<UINT>(Command::SetAudioMicExpanded) < static_cast<UINT>(Command::Exit));
     static_assert(static_cast<UINT>(Command::RescanVirtualMic) < static_cast<UINT>(Command::Exit));
+    static_assert(static_cast<UINT>(Command::SetAudioRouterExpanded) < static_cast<UINT>(Command::Exit));
 }

@@ -132,6 +132,7 @@ public:
     void ToggleAllAudioHosts();
     void SetAudioExpandedColumn(int column);
     void SetAudioRouterViewMode(int mode);
+    void SetAudioRouterExpanded(bool expanded);
     void SetAudioMicExpanded(bool expanded);
     void RescanVirtualMic();
 
@@ -269,6 +270,7 @@ private:
         uint64_t ddcVolumeDebounceToken{ 0 };
         std::atomic<bool> ddcVolumeDebounceActive{ false };
         std::atomic<int64_t> ddcVolumeDebounceDeadlineMs{ 0 };
+        int64_t ddcLastVolumeWriteMs{ 0 };
         uint64_t ddcContrastWriteToken{ 0 };
 
         // 物理屏幕绑定（由 ApplyDisplayMapping 一对一匹配填充）
@@ -771,8 +773,10 @@ private:
     bool m_autoSpeakerAecEnabled{ true };
     int m_audioExpandedColumn{ 0 };
     TrayProtocol::AudioRouterViewMode m_audioViewMode{ TrayProtocol::AudioRouterViewMode::Tape };
+    bool m_audioRouterExpanded{ false };
     bool m_audioMicExpanded{ true };
     std::string m_audioFocusedOutputId;
+    std::map<std::string, int> m_masterDragStartVolumes;
     bool m_hasSentAudioSubscription{ false };
     bool m_lastSentWantSystemAudio{ false };
     bool m_lastSentWantActiveMic{ false };

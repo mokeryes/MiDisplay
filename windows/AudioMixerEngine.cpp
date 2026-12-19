@@ -373,6 +373,65 @@ namespace AudioMixer
             0x00000001u, 0x0000u, 0x0010u, { 0x80u, 0x00u, 0x00u, 0xaau, 0x00u, 0x38u, 0x9bu, 0x71u }
         };
 
+        // MiDisplay 默认输出非本进程音频会话临时静音专用事件上下文 GUID
+        inline constexpr GUID kMiDisplaySessionMuteEventContext = {
+            0x7a4e91c3u, 0x5b28u, 0x4d6fu, { 0x91u, 0x3au, 0xc8u, 0x0du, 0x42u, 0x19u, 0xe7u, 0x54u }
+        };
+
+        class ScopedCoTaskMemWStr
+        {
+        public:
+            ScopedCoTaskMemWStr() noexcept = default;
+            ~ScopedCoTaskMemWStr() noexcept { Reset(); }
+
+            ScopedCoTaskMemWStr(ScopedCoTaskMemWStr const&) = delete;
+            ScopedCoTaskMemWStr& operator=(ScopedCoTaskMemWStr const&) = delete;
+
+            LPWSTR* Put() noexcept
+            {
+                Reset();
+                return &m_ptr;
+            }
+            LPWSTR Get() const noexcept { return m_ptr; }
+            explicit operator bool() const noexcept { return m_ptr != nullptr; }
+
+            void Reset() noexcept
+            {
+                if (m_ptr != nullptr)
+                {
+                    ::CoTaskMemFree(m_ptr);
+                    m_ptr = nullptr;
+                }
+            }
+
+        private:
+            LPWSTR m_ptr{ nullptr };
+        };
+
+        std::wstring NormalizeRecoveryFieldW(std::wstring raw)
+        {
+            std::wstring s = Config::DetailP1::SanitizeField(std::move(raw));
+            while (!s.empty() && s.front() == L' ') s.erase(s.begin());
+            while (!s.empty() && s.back() == L' ') s.pop_back();
+            return s;
+        }
+
+        std::wstring ExtractSessionIdWin32(IAudioSessionControl2* ctrl2)
+        {
+            if (!ctrl2) return {};
+            ScopedCoTaskMemWStr rawId;
+            if (SUCCEEDED(ctrl2->GetSessionIdentifier(rawId.Put())) && rawId && rawId.Get()[0] != L'\0')
+            {
+                return NormalizeRecoveryFieldW(std::wstring(rawId.Get()));
+            }
+            ScopedCoTaskMemWStr rawInstId;
+            if (SUCCEEDED(ctrl2->GetSessionInstanceIdentifier(rawInstId.Put())) && rawInstId && rawInstId.Get()[0] != L'\0')
+            {
+                return NormalizeRecoveryFieldW(std::wstring(rawInstId.Get()));
+            }
+            return {};
+        }
+
         class ScopedCoTaskMemWaveFormat
         {
         public:
@@ -1163,8 +1222,19 @@ namespace AudioMixer
         // COM 监听器（严格仅由常驻 MTA ControlMonitorLoopWin32 创建/注销/释放，杜绝跨套间调用）
         struct DeviceNotifyBridge;
         struct EndpointVolBridge;
+        struct SessionNotificationBridge;
         ComPtr<IMMDeviceEnumerator> monitorEnumerator;
         DeviceNotifyBridge* notifyClient{ nullptr };
+
+        // 默认输出端非本进程音频会话临时抑制状态（严格仅在常驻 MTA ControlMonitorLoopWin32 访问）
+        std::atomic<bool> sessionSuppressRescanPending{ false };
+        bool sessionSuppressActive{ false };
+        std::string suppressedSessionEndpointUid;
+        ComPtr<IAudioSessionManager2> sessionNotifyManager;
+        SessionNotificationBridge* sessionNotifyBridge{ nullptr };
+        std::string sessionNotifyEndpointUid;
+        std::vector<Config::AudioSessionMuteRecoveryEntry> suppressedSessions;
+        std::vector<Config::AudioSessionMuteRecoveryEntry> pendingRestoreSessions;
 
         struct MonitoredEndpointVol
         {
@@ -1187,6 +1257,14 @@ namespace AudioMixer
         void AttachEndpointVolumeCallbacksWin32(IMMDeviceEnumerator* enumerator);
         void DetachAllEndpointVolumeCallbacksWin32();
         void PerformCrashRecoveryMuteRestoreWin32();
+        void PersistSessionMuteRecoveryWin32();
+        bool AttachSessionNotificationBridgeWin32(IMMDeviceEnumerator* enumerator, std::string const& endpointUid);
+        void DetachSessionNotificationBridgeWin32();
+        void PerformCrashRecoverySessionMuteRestoreWin32();
+        void ScanAndSuppressDefaultSessionsWin32();
+        void ProcessPendingSessionRestoresWin32();
+        void RestoreSuppressedDefaultSessionsWin32(bool isShutdownOrEndpointSwitch);
+        void EvaluateDefaultSessionSuppressionWin32(bool shouldSuppress);
         bool OpenUdpSocketWin32();
         void CloseUdpSocketWin32();
         void CleanupWsaWin32();
@@ -1707,6 +1785,67 @@ namespace AudioMixer
         AudioMixerEngine::Impl* m_owner{ nullptr };
     };
 
+    // 默认输出端新音频会话到达通知桥接（回调内严禁同步调 COM，仅设原子标志并脉冲 controlWakeEvent）
+    struct AudioMixerEngine::Impl::SessionNotificationBridge final : public IAudioSessionNotification
+    {
+        explicit SessionNotificationBridge(AudioMixerEngine::Impl* owner) noexcept
+            : m_owner(owner)
+        {
+        }
+
+        void Detach() noexcept
+        {
+            m_detached.store(true, std::memory_order_release);
+        }
+
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override
+        {
+            if (!ppvObject) return E_POINTER;
+            if (riid == __uuidof(IUnknown) || riid == __uuidof(IAudioSessionNotification))
+            {
+                *ppvObject = static_cast<IAudioSessionNotification*>(this);
+                AddRef();
+                return S_OK;
+            }
+            *ppvObject = nullptr;
+            return E_NOINTERFACE;
+        }
+
+        ULONG STDMETHODCALLTYPE AddRef() override
+        {
+            return m_refCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        }
+
+        ULONG STDMETHODCALLTYPE Release() override
+        {
+            ULONG const left = m_refCount.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
+            if (left == 0u)
+            {
+                delete this;
+            }
+            return left;
+        }
+
+        HRESULT STDMETHODCALLTYPE OnSessionCreated(IAudioSessionControl* NewSession) override
+        {
+            (void)NewSession;
+            if (m_detached.load(std::memory_order_acquire)
+                || !m_owner
+                || !m_owner->running.load(std::memory_order_acquire))
+            {
+                return S_OK;
+            }
+            m_owner->sessionSuppressRescanPending.store(true, std::memory_order_release);
+            m_owner->SignalControlWakeWin32();
+            return S_OK;
+        }
+
+    private:
+        std::atomic<ULONG> m_refCount{ 1u };
+        std::atomic<bool> m_detached{ false };
+        AudioMixerEngine::Impl* m_owner{ nullptr };
+    };
+
     // =========================================================================
     // Win32 设备枚举、崩溃恢复与双向硬件音量同步
     // =========================================================================
@@ -1743,6 +1882,711 @@ namespace AudioMixer
             }
         }
         (void)Config::ClearAudioMuteRecovery();
+    }
+
+    void AudioMixerEngine::Impl::PersistSessionMuteRecoveryWin32()
+    {
+        if (suppressedSessions.empty() && pendingRestoreSessions.empty())
+        {
+            (void)Config::ClearAudioSessionMuteRecovery();
+            return;
+        }
+        std::vector<Config::AudioSessionMuteRecoveryEntry> combined;
+        combined.reserve(suppressedSessions.size() + pendingRestoreSessions.size());
+        combined.insert(combined.end(), suppressedSessions.begin(), suppressedSessions.end());
+        combined.insert(combined.end(), pendingRestoreSessions.begin(), pendingRestoreSessions.end());
+        (void)Config::SetAudioSessionMuteRecovery(combined);
+    }
+
+    void AudioMixerEngine::Impl::DetachSessionNotificationBridgeWin32()
+    {
+        if (sessionNotifyBridge != nullptr)
+        {
+            sessionNotifyBridge->Detach();
+            if (sessionNotifyManager)
+            {
+                (void)sessionNotifyManager->UnregisterSessionNotification(sessionNotifyBridge);
+            }
+            sessionNotifyBridge->Release();
+            sessionNotifyBridge = nullptr;
+        }
+        sessionNotifyManager.Reset();
+        sessionNotifyEndpointUid.clear();
+    }
+
+    bool AudioMixerEngine::Impl::AttachSessionNotificationBridgeWin32(
+        IMMDeviceEnumerator* enumerator,
+        std::string const& endpointUid)
+    {
+        if (endpointUid.empty())
+        {
+            return false;
+        }
+        if (sessionNotifyBridge != nullptr && sessionNotifyManager && sessionNotifyEndpointUid == endpointUid)
+        {
+            return true;
+        }
+
+        DetachSessionNotificationBridgeWin32();
+        if (!enumerator)
+        {
+            return false;
+        }
+
+        std::wstring const wUid = Utf8ToWide(endpointUid);
+        ComPtr<IMMDevice> dev;
+        if (FAILED(enumerator->GetDevice(wUid.c_str(), dev.Put())) || !dev)
+        {
+            return false;
+        }
+
+        ComPtr<IAudioSessionManager2> mgr;
+        if (FAILED(dev->Activate(
+                __uuidof(IAudioSessionManager2),
+                CLSCTX_ALL,
+                nullptr,
+                reinterpret_cast<void**>(mgr.Put())))
+            || !mgr)
+        {
+            return false;
+        }
+
+        auto* bridge = new SessionNotificationBridge(this);
+        if (FAILED(mgr->RegisterSessionNotification(bridge)))
+        {
+            bridge->Release();
+            return false;
+        }
+
+        // 微软 WASAPI 文档强制要求：注册通知后必须立即调用一次 GetSessionEnumerator 才会激活 OnSessionCreated 推送
+        ComPtr<IAudioSessionEnumerator> primeEnum;
+        (void)mgr->GetSessionEnumerator(primeEnum.Put());
+
+        sessionNotifyManager = std::move(mgr);
+        sessionNotifyBridge = bridge;
+        sessionNotifyEndpointUid = endpointUid;
+        return true;
+    }
+
+    void AudioMixerEngine::Impl::PerformCrashRecoverySessionMuteRestoreWin32()
+    {
+        auto entries = Config::GetAudioSessionMuteRecovery();
+        if (entries.empty())
+        {
+            return;
+        }
+
+        ScopedComInit com;
+        if (!com.Ok()) return;
+
+        ComPtr<IMMDeviceEnumerator> enumerator;
+        HRESULT const hr = ::CoCreateInstance(
+            __uuidof(MMDeviceEnumerator),
+            nullptr,
+            CLSCTX_ALL,
+            __uuidof(IMMDeviceEnumerator),
+            reinterpret_cast<void**>(enumerator.Put()));
+        if (FAILED(hr) || !enumerator)
+        {
+            return;
+        }
+
+        std::map<std::wstring, std::vector<std::wstring>> sessionsByEndpoint;
+        for (auto const& e : entries)
+        {
+            std::wstring ep = NormalizeRecoveryFieldW(e.endpointId);
+            std::wstring sid = NormalizeRecoveryFieldW(e.sessionId);
+            if (!ep.empty() && !sid.empty())
+            {
+                sessionsByEndpoint[std::move(ep)].push_back(std::move(sid));
+            }
+        }
+
+        size_t restoredCount = 0u;
+        std::vector<Config::AudioSessionMuteRecoveryEntry> remaining;
+        for (auto const& [epIdW, targetSids] : sessionsByEndpoint)
+        {
+            std::vector<bool> matched(targetSids.size(), false);
+            ComPtr<IMMDevice> dev;
+            if (SUCCEEDED(enumerator->GetDevice(epIdW.c_str(), dev.Put())) && dev)
+            {
+                ComPtr<IAudioSessionManager2> mgr;
+                if (SUCCEEDED(dev->Activate(
+                        __uuidof(IAudioSessionManager2),
+                        CLSCTX_ALL,
+                        nullptr,
+                        reinterpret_cast<void**>(mgr.Put())))
+                    && mgr)
+                {
+                    ComPtr<IAudioSessionEnumerator> sessEnum;
+                    if (SUCCEEDED(mgr->GetSessionEnumerator(sessEnum.Put())) && sessEnum)
+                    {
+                        int count = 0;
+                        if (SUCCEEDED(sessEnum->GetCount(&count)) && count > 0)
+                        {
+                            for (int i = 0; i < count; ++i)
+                            {
+                                ComPtr<IAudioSessionControl> ctrl;
+                                if (FAILED(sessEnum->GetSession(i, ctrl.Put())) || !ctrl) continue;
+                                ComPtr<IAudioSessionControl2> ctrl2;
+                                if (FAILED(ctrl->QueryInterface(
+                                        __uuidof(IAudioSessionControl2),
+                                        reinterpret_cast<void**>(ctrl2.Put())))
+                                    || !ctrl2)
+                                {
+                                    continue;
+                                }
+                                std::wstring const sid = ExtractSessionIdWin32(ctrl2.Get());
+                                if (sid.empty()) continue;
+
+                                bool anyHit = false;
+                                for (size_t idx = 0u; idx < targetSids.size(); ++idx)
+                                {
+                                    if (targetSids[idx] == sid)
+                                    {
+                                        anyHit = true;
+                                        break;
+                                    }
+                                }
+                                if (!anyHit) continue;
+
+                                ComPtr<ISimpleAudioVolume> simpleVol;
+                                if (SUCCEEDED(ctrl->QueryInterface(
+                                        __uuidof(ISimpleAudioVolume),
+                                        reinterpret_cast<void**>(simpleVol.Put())))
+                                    && simpleVol)
+                                {
+                                    if (SUCCEEDED(simpleVol->SetMute(FALSE, &kMiDisplaySessionMuteEventContext)))
+                                    {
+                                        for (size_t idx = 0u; idx < targetSids.size(); ++idx)
+                                        {
+                                            if (targetSids[idx] == sid)
+                                            {
+                                                matched[idx] = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (size_t idx = 0u; idx < targetSids.size(); ++idx)
+            {
+                if (matched[idx])
+                {
+                    ++restoredCount;
+                }
+                else
+                {
+                    Config::AudioSessionMuteRecoveryEntry rec{ epIdW, targetSids[idx] };
+                    if (std::find(remaining.begin(), remaining.end(), rec) == remaining.end())
+                    {
+                        remaining.push_back(std::move(rec));
+                    }
+                }
+            }
+        }
+
+        for (auto& rec : remaining)
+        {
+            if (std::find(pendingRestoreSessions.begin(), pendingRestoreSessions.end(), rec)
+                == pendingRestoreSessions.end())
+            {
+                pendingRestoreSessions.push_back(std::move(rec));
+            }
+        }
+        PersistSessionMuteRecoveryWin32();
+
+        LogAudioInfo("[Audio] crash-recovery session mute restore: restored="
+            + std::to_string(restoredCount)
+            + " pending=" + std::to_string(pendingRestoreSessions.size()));
+
+        if (!pendingRestoreSessions.empty())
+        {
+            ComPtr<IMMDevice> defDev;
+            if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, defDev.Put())) && defDev)
+            {
+                ScopedCoTaskMemWStr rawDefId;
+                if (SUCCEEDED(defDev->GetId(rawDefId.Put())) && rawDefId)
+                {
+                    (void)AttachSessionNotificationBridgeWin32(enumerator.Get(), WideToUtf8(rawDefId.Get()));
+                }
+            }
+        }
+    }
+
+    void AudioMixerEngine::Impl::ScanAndSuppressDefaultSessionsWin32()
+    {
+        if (!sessionSuppressActive || suppressedSessionEndpointUid.empty())
+        {
+            return;
+        }
+
+        ScopedComInit com;
+        if (!com.Ok()) return;
+
+        ComPtr<IMMDeviceEnumerator> enumerator;
+        if (FAILED(::CoCreateInstance(
+                __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(enumerator.Put())))
+            || !enumerator)
+        {
+            return;
+        }
+
+        (void)AttachSessionNotificationBridgeWin32(enumerator.Get(), suppressedSessionEndpointUid);
+
+        ComPtr<IAudioSessionEnumerator> sessEnum;
+        if (sessionNotifyManager && sessionNotifyEndpointUid == suppressedSessionEndpointUid)
+        {
+            (void)sessionNotifyManager->GetSessionEnumerator(sessEnum.Put());
+        }
+        if (!sessEnum)
+        {
+            std::wstring const wUid = Utf8ToWide(suppressedSessionEndpointUid);
+            ComPtr<IMMDevice> dev;
+            ComPtr<IAudioSessionManager2> mgr;
+            if (SUCCEEDED(enumerator->GetDevice(wUid.c_str(), dev.Put())) && dev
+                && SUCCEEDED(dev->Activate(
+                    __uuidof(IAudioSessionManager2),
+                    CLSCTX_ALL,
+                    nullptr,
+                    reinterpret_cast<void**>(mgr.Put())))
+                && mgr)
+            {
+                (void)mgr->GetSessionEnumerator(sessEnum.Put());
+            }
+        }
+        if (!sessEnum)
+        {
+            return;
+        }
+
+        int count = 0;
+        if (FAILED(sessEnum->GetCount(&count)) || count <= 0)
+        {
+            return;
+        }
+
+        DWORD const selfPid = ::GetCurrentProcessId();
+        std::wstring const epIdW = NormalizeRecoveryFieldW(Utf8ToWide(suppressedSessionEndpointUid));
+        if (epIdW.empty())
+        {
+            return;
+        }
+
+        size_t newlySuppressed = 0u;
+        size_t reEnforced = 0u;
+        for (int i = 0; i < count; ++i)
+        {
+            ComPtr<IAudioSessionControl> ctrl;
+            if (FAILED(sessEnum->GetSession(i, ctrl.Put())) || !ctrl) continue;
+
+            AudioSessionState sessState = AudioSessionStateInactive;
+            if (SUCCEEDED(ctrl->GetState(&sessState)) && sessState == AudioSessionStateExpired)
+            {
+                continue;
+            }
+
+            ComPtr<IAudioSessionControl2> ctrl2;
+            if (FAILED(ctrl->QueryInterface(
+                    __uuidof(IAudioSessionControl2),
+                    reinterpret_cast<void**>(ctrl2.Put())))
+                || !ctrl2)
+            {
+                continue;
+            }
+
+            DWORD pid = 0u;
+            if (SUCCEEDED(ctrl2->GetProcessId(&pid)) && pid == selfPid)
+            {
+                // 永不静音 MiDisplay 自身渲染流
+                continue;
+            }
+
+            std::wstring const sid = ExtractSessionIdWin32(ctrl2.Get());
+            if (sid.empty())
+            {
+                continue;
+            }
+
+            ComPtr<ISimpleAudioVolume> simpleVol;
+            if (FAILED(ctrl->QueryInterface(
+                    __uuidof(ISimpleAudioVolume),
+                    reinterpret_cast<void**>(simpleVol.Put())))
+                || !simpleVol)
+            {
+                continue;
+            }
+
+            Config::AudioSessionMuteRecoveryEntry const entry{ epIdW, sid };
+            bool const alreadySuppressed = std::find(
+                suppressedSessions.begin(), suppressedSessions.end(), entry) != suppressedSessions.end();
+            if (alreadySuppressed)
+            {
+                BOOL curMuted = FALSE;
+                if (SUCCEEDED(simpleVol->GetMute(&curMuted)) && curMuted == FALSE)
+                {
+                    if (SUCCEEDED(simpleVol->SetMute(TRUE, &kMiDisplaySessionMuteEventContext)))
+                    {
+                        ++reEnforced;
+                    }
+                }
+                continue;
+            }
+
+            // 若该会话原属 pendingRestoreSessions（历史由本引擎静音），无缝接管入 suppressedSessions 保持静音
+            auto pendIt = std::find(pendingRestoreSessions.begin(), pendingRestoreSessions.end(), entry);
+            if (pendIt != pendingRestoreSessions.end())
+            {
+                pendingRestoreSessions.erase(pendIt);
+                suppressedSessions.push_back(entry);
+                PersistSessionMuteRecoveryWin32();
+                (void)simpleVol->SetMute(TRUE, &kMiDisplaySessionMuteEventContext);
+                ++newlySuppressed;
+                continue;
+            }
+
+            BOOL origMuted = FALSE;
+            if (FAILED(simpleVol->GetMute(&origMuted)))
+            {
+                continue;
+            }
+            if (origMuted != FALSE)
+            {
+                // 用户原本已手动静音该应用会话：严禁修改或记录，避免退出时误解静音
+                continue;
+            }
+
+            // WAL 先落盘再静音，崩溃重启 100% 自愈
+            suppressedSessions.push_back(entry);
+            PersistSessionMuteRecoveryWin32();
+            HRESULT const hrMute = simpleVol->SetMute(TRUE, &kMiDisplaySessionMuteEventContext);
+            if (SUCCEEDED(hrMute))
+            {
+                ++newlySuppressed;
+            }
+            else
+            {
+                auto it = std::find(suppressedSessions.begin(), suppressedSessions.end(), entry);
+                if (it != suppressedSessions.end())
+                {
+                    suppressedSessions.erase(it);
+                    PersistSessionMuteRecoveryWin32();
+                }
+                LogAudioWarn("[Audio] failed to suppress default audio session hr="
+                    + FormatAudioHResult(static_cast<uint32_t>(hrMute)));
+            }
+        }
+
+        if (newlySuppressed > 0u || reEnforced > 0u)
+        {
+            LogAudioInfo("[Audio] default-output non-self session suppression: newlyMuted="
+                + std::to_string(newlySuppressed)
+                + " reEnforced=" + std::to_string(reEnforced)
+                + " tracked=" + std::to_string(suppressedSessions.size()));
+        }
+    }
+
+    void AudioMixerEngine::Impl::ProcessPendingSessionRestoresWin32()
+    {
+        if (pendingRestoreSessions.empty())
+        {
+            return;
+        }
+
+        ScopedComInit com;
+        if (!com.Ok()) return;
+
+        ComPtr<IMMDeviceEnumerator> enumerator;
+        if (FAILED(::CoCreateInstance(
+                __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(enumerator.Put())))
+            || !enumerator)
+        {
+            return;
+        }
+
+        std::wstring const activeSuppressedEpW = sessionSuppressActive
+            ? NormalizeRecoveryFieldW(Utf8ToWide(suppressedSessionEndpointUid))
+            : std::wstring{};
+
+        std::map<std::wstring, std::vector<std::wstring>> byEndpoint;
+        for (auto const& e : pendingRestoreSessions)
+        {
+            if (!activeSuppressedEpW.empty() && e.endpointId == activeSuppressedEpW)
+            {
+                // 当前正在抑制该端点，不在此处解静音（交由 ScanAndSuppressDefaultSessionsWin32 接管）
+                continue;
+            }
+            byEndpoint[e.endpointId].push_back(e.sessionId);
+        }
+
+        if (byEndpoint.empty())
+        {
+            return;
+        }
+
+        std::vector<Config::AudioSessionMuteRecoveryEntry> restored;
+        for (auto const& [epIdW, targetSids] : byEndpoint)
+        {
+            ComPtr<IMMDevice> dev;
+            if (FAILED(enumerator->GetDevice(epIdW.c_str(), dev.Put())) || !dev) continue;
+            ComPtr<IAudioSessionManager2> mgr;
+            if (FAILED(dev->Activate(
+                    __uuidof(IAudioSessionManager2),
+                    CLSCTX_ALL,
+                    nullptr,
+                    reinterpret_cast<void**>(mgr.Put())))
+                || !mgr)
+            {
+                continue;
+            }
+            ComPtr<IAudioSessionEnumerator> sessEnum;
+            if (FAILED(mgr->GetSessionEnumerator(sessEnum.Put())) || !sessEnum) continue;
+
+            int count = 0;
+            if (FAILED(sessEnum->GetCount(&count)) || count <= 0) continue;
+
+            for (int i = 0; i < count; ++i)
+            {
+                ComPtr<IAudioSessionControl> ctrl;
+                if (FAILED(sessEnum->GetSession(i, ctrl.Put())) || !ctrl) continue;
+                ComPtr<IAudioSessionControl2> ctrl2;
+                if (FAILED(ctrl->QueryInterface(
+                        __uuidof(IAudioSessionControl2),
+                        reinterpret_cast<void**>(ctrl2.Put())))
+                    || !ctrl2)
+                {
+                    continue;
+                }
+                std::wstring const sid = ExtractSessionIdWin32(ctrl2.Get());
+                if (sid.empty()) continue;
+                if (std::find(targetSids.begin(), targetSids.end(), sid) == targetSids.end()) continue;
+
+                ComPtr<ISimpleAudioVolume> simpleVol;
+                if (SUCCEEDED(ctrl->QueryInterface(
+                        __uuidof(ISimpleAudioVolume),
+                        reinterpret_cast<void**>(simpleVol.Put())))
+                    && simpleVol)
+                {
+                    if (SUCCEEDED(simpleVol->SetMute(FALSE, &kMiDisplaySessionMuteEventContext)))
+                    {
+                        Config::AudioSessionMuteRecoveryEntry rec{ epIdW, sid };
+                        if (std::find(restored.begin(), restored.end(), rec) == restored.end())
+                        {
+                            restored.push_back(std::move(rec));
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!restored.empty())
+        {
+            pendingRestoreSessions.erase(
+                std::remove_if(
+                    pendingRestoreSessions.begin(),
+                    pendingRestoreSessions.end(),
+                    [&](Config::AudioSessionMuteRecoveryEntry const& e) {
+                        return std::find(restored.begin(), restored.end(), e) != restored.end();
+                    }),
+                pendingRestoreSessions.end());
+            PersistSessionMuteRecoveryWin32();
+            LogAudioInfo("[Audio] restored reopened pending audio sessions: count="
+                + std::to_string(restored.size())
+                + " remaining=" + std::to_string(pendingRestoreSessions.size()));
+        }
+
+        if (pendingRestoreSessions.empty() && !sessionSuppressActive)
+        {
+            DetachSessionNotificationBridgeWin32();
+        }
+    }
+
+    void AudioMixerEngine::Impl::RestoreSuppressedDefaultSessionsWin32(bool isShutdownOrEndpointSwitch)
+    {
+        if (!sessionSuppressActive
+            && suppressedSessions.empty()
+            && suppressedSessionEndpointUid.empty()
+            && (!isShutdownOrEndpointSwitch || (pendingRestoreSessions.empty() && sessionNotifyBridge == nullptr)))
+        {
+            return;
+        }
+
+        ScopedComInit com;
+        ComPtr<IMMDeviceEnumerator> enumerator;
+        if (com.Ok())
+        {
+            (void)::CoCreateInstance(
+                __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(enumerator.Put()));
+        }
+
+        size_t restoredCount = 0u;
+        size_t movedToPendingCount = 0u;
+
+        if (!suppressedSessions.empty())
+        {
+            std::map<std::wstring, std::vector<std::wstring>> byEndpoint;
+            for (auto const& e : suppressedSessions)
+            {
+                byEndpoint[e.endpointId].push_back(e.sessionId);
+            }
+
+            for (auto const& [epIdW, targetSids] : byEndpoint)
+            {
+                std::vector<bool> matched(targetSids.size(), false);
+                if (enumerator)
+                {
+                    ComPtr<IMMDevice> dev;
+                    if (SUCCEEDED(enumerator->GetDevice(epIdW.c_str(), dev.Put())) && dev)
+                    {
+                        ComPtr<IAudioSessionManager2> mgr;
+                        if (SUCCEEDED(dev->Activate(
+                                __uuidof(IAudioSessionManager2),
+                                CLSCTX_ALL,
+                                nullptr,
+                                reinterpret_cast<void**>(mgr.Put())))
+                            && mgr)
+                        {
+                            ComPtr<IAudioSessionEnumerator> sessEnum;
+                            if (SUCCEEDED(mgr->GetSessionEnumerator(sessEnum.Put())) && sessEnum)
+                            {
+                                int count = 0;
+                                if (SUCCEEDED(sessEnum->GetCount(&count)) && count > 0)
+                                {
+                                    for (int i = 0; i < count; ++i)
+                                    {
+                                        ComPtr<IAudioSessionControl> ctrl;
+                                        if (FAILED(sessEnum->GetSession(i, ctrl.Put())) || !ctrl) continue;
+                                        ComPtr<IAudioSessionControl2> ctrl2;
+                                        if (FAILED(ctrl->QueryInterface(
+                                                __uuidof(IAudioSessionControl2),
+                                                reinterpret_cast<void**>(ctrl2.Put())))
+                                            || !ctrl2)
+                                        {
+                                            continue;
+                                        }
+                                        std::wstring const sid = ExtractSessionIdWin32(ctrl2.Get());
+                                        if (sid.empty()) continue;
+
+                                        bool anyHit = false;
+                                        for (size_t idx = 0u; idx < targetSids.size(); ++idx)
+                                        {
+                                            if (targetSids[idx] == sid)
+                                            {
+                                                anyHit = true;
+                                                break;
+                                            }
+                                        }
+                                        if (!anyHit) continue;
+
+                                        ComPtr<ISimpleAudioVolume> simpleVol;
+                                        if (SUCCEEDED(ctrl->QueryInterface(
+                                                __uuidof(ISimpleAudioVolume),
+                                                reinterpret_cast<void**>(simpleVol.Put())))
+                                            && simpleVol)
+                                        {
+                                            if (SUCCEEDED(simpleVol->SetMute(FALSE, &kMiDisplaySessionMuteEventContext)))
+                                            {
+                                                for (size_t idx = 0u; idx < targetSids.size(); ++idx)
+                                                {
+                                                    if (targetSids[idx] == sid)
+                                                    {
+                                                        matched[idx] = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for (size_t idx = 0u; idx < targetSids.size(); ++idx)
+                {
+                    if (matched[idx])
+                    {
+                        ++restoredCount;
+                    }
+                    else
+                    {
+                        // 抑制期间已关闭的应用：转入 pendingRestoreSessions 等待下次打开自动恢复
+                        Config::AudioSessionMuteRecoveryEntry rec{ epIdW, targetSids[idx] };
+                        if (std::find(pendingRestoreSessions.begin(), pendingRestoreSessions.end(), rec)
+                            == pendingRestoreSessions.end())
+                        {
+                            pendingRestoreSessions.push_back(std::move(rec));
+                            ++movedToPendingCount;
+                        }
+                    }
+                }
+            }
+        }
+
+        suppressedSessions.clear();
+        suppressedSessionEndpointUid.clear();
+        sessionSuppressActive = false;
+
+        if (isShutdownOrEndpointSwitch && !pendingRestoreSessions.empty())
+        {
+            ProcessPendingSessionRestoresWin32();
+        }
+
+        PersistSessionMuteRecoveryWin32();
+
+        if (isShutdownOrEndpointSwitch || pendingRestoreSessions.empty())
+        {
+            DetachSessionNotificationBridgeWin32();
+        }
+
+        if (restoredCount > 0u || movedToPendingCount > 0u)
+        {
+            LogAudioInfo("[Audio] restored suppressed default audio sessions: restored="
+                + std::to_string(restoredCount)
+                + " pending=" + std::to_string(pendingRestoreSessions.size()));
+        }
+    }
+
+    void AudioMixerEngine::Impl::EvaluateDefaultSessionSuppressionWin32(bool shouldSuppress)
+    {
+        if (!shouldSuppress)
+        {
+            if (sessionSuppressActive || !suppressedSessions.empty() || !suppressedSessionEndpointUid.empty())
+            {
+                RestoreSuppressedDefaultSessionsWin32(false);
+            }
+            return;
+        }
+
+        std::string defUid;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            defUid = defaultRenderPlatformUid;
+        }
+        if (defUid.empty())
+        {
+            if (sessionSuppressActive || !suppressedSessions.empty())
+            {
+                RestoreSuppressedDefaultSessionsWin32(false);
+            }
+            return;
+        }
+
+        if (!suppressedSessionEndpointUid.empty() && suppressedSessionEndpointUid != defUid)
+        {
+            RestoreSuppressedDefaultSessionsWin32(true);
+        }
+
+        sessionSuppressActive = true;
+        suppressedSessionEndpointUid = defUid;
+        ScanAndSuppressDefaultSessionsWin32();
     }
 
     void AudioMixerEngine::Impl::DetachAllEndpointVolumeCallbacksWin32()
@@ -2285,6 +3129,7 @@ namespace AudioMixer
         level1ProbeVerifiedUid.clear();
         needsVirtualSinkHint.store(false, std::memory_order_release);
         silenceLevel.store(static_cast<int>(LocalSilenceLevel::None), std::memory_order_release);
+        RestoreSuppressedDefaultSessionsWin32(true);
     }
 
     void AudioMixerEngine::Impl::ReleaseLocalSilenceForActiveDefaultWin32(int desiredOutVol)
@@ -4977,13 +5822,14 @@ namespace AudioMixer
                 0, 100)
             : desiredDefaultOutVol;
 
+        bool const localHostEffectivelySilent = localHostMuted || (localHostVol <= 0);
         auto const defaultPolicy = ComputeWindowsDefaultOutputPolicy(
             bypass,
             defaultOutputRoutedLocal,
             defaultOutputHasActiveRemote,
             otherLocalOutputsNeedLoopback,
             remoteSubscribesLocalSys,
-            localHostMuted,
+            localHostEffectivelySilent,
             wantAec,
             IsLoudspeakerOutput(defRenderKindCopy));
 
@@ -5403,11 +6249,12 @@ namespace AudioMixer
             StopVirtualMicWorker();
         }
 
-        // 5. 系统默认渲染端点唯一权威静音状态机（覆盖关闭默认扬声器与单机静音本机音源）
+        // 5. 系统默认渲染端点唯一权威静音状态机 + 非本进程音频会话临时抑制状态机
         EvaluateThreeLevelSilenceWin32(
             defaultPolicy.shouldSilenceDefault,
             defaultPolicy.armLoopbackProbe,
             effectiveDefaultHwVol);
+        EvaluateDefaultSessionSuppressionWin32(defaultPolicy.shouldSuppressNonSelfDefaultSessions);
 
         // 5.5 路由拓扑变更 1 行摘要（change-only）
         {
@@ -5460,8 +6307,9 @@ namespace AudioMixer
         }
 
         // 首轮异步冷启动流程（全在常驻 MTA 控制线程内完成，零阻塞 Tray 线程）：
-        // 1. 检查并恢复上次崩溃残留的系统默认扬声器静音
+        // 1. 检查并恢复上次崩溃残留的系统默认扬声器静音与非本进程会话静音
         PerformCrashRecoveryMuteRestoreWin32();
+        PerformCrashRecoverySessionMuteRestoreWin32();
 
         // 2. 在本 MTA 套间内创建 MMDeviceEnumerator 并注册热插拔监听器
         if (SUCCEEDED(::CoCreateInstance(
@@ -5488,6 +6336,7 @@ namespace AudioMixer
 
         uint64_t lastDiagEmitMs = SteadyNowMs();
         uint64_t lastTelemetryEmitMs = lastDiagEmitMs;
+        uint64_t lastSessionSuppressSweepMs = lastDiagEmitMs;
         uint64_t lastReportedAuthDrops = 0u;
         uint64_t lastReportedUnknownPeerDrops = 0u;
         uint64_t lastReportedTxSendErrors = 0u;
@@ -5574,6 +6423,9 @@ namespace AudioMixer
                 RefreshLocalCatalogWin32(true);
             }
 
+            // 5.5 先消费合并后的硬件音量写请求，确保拖动滑块时 <2ms 即时生效，不排在重对账后面
+            DrainPendingHardwareVolumesWin32();
+
             // 6. 检查退避冷却是否到期并消费最新路由世代对账
             uint64_t const nowMs = SteadyNowMs();
             bool backoffDue = false;
@@ -5591,8 +6443,41 @@ namespace AudioMixer
                 ReconcileWorkersWin32(pendingGen.value_or(routingCoordinator.LatestGeneration()));
             }
 
-            // 7. 消费合并后的硬件音量写请求（同套间 MTA 内安全执行 COM）
+            // 7. 对账后再次消费期间新到达的硬件音量写请求（同套间 MTA 内安全执行 COM）
             DrainPendingHardwareVolumesWin32();
+
+            // 7.5 消费新会话到达通知或 1500ms 轻扫兜底（抑制新打开的非本进程应用 / 恢复重新打开的历史会话）
+            {
+                bool const sessionRescan = sessionSuppressRescanPending.exchange(false, std::memory_order_acq_rel);
+                bool const sessionSweepDue = (nowMs >= lastSessionSuppressSweepMs)
+                    && ((nowMs - lastSessionSuppressSweepMs) >= 1500u);
+                if ((sessionSuppressActive || !pendingRestoreSessions.empty())
+                    && (sessionRescan || catalogRefreshed || sessionSweepDue))
+                {
+                    std::lock_guard<std::mutex> lifecycleLock(workerLifecycleMutex);
+                    if (sessionSuppressActive)
+                    {
+                        ScanAndSuppressDefaultSessionsWin32();
+                    }
+                    if (!pendingRestoreSessions.empty())
+                    {
+                        ProcessPendingSessionRestoresWin32();
+                        if (!pendingRestoreSessions.empty() && !sessionSuppressActive && sessionNotifyBridge == nullptr)
+                        {
+                            std::string defUidCopy;
+                            {
+                                std::lock_guard<std::mutex> lock(stateMutex);
+                                defUidCopy = defaultRenderPlatformUid;
+                            }
+                            if (!defUidCopy.empty() && monitorEnumerator)
+                            {
+                                (void)AttachSessionNotificationBridgeWin32(monitorEnumerator.Get(), defUidCopy);
+                            }
+                        }
+                    }
+                    lastSessionSuppressSweepMs = nowMs;
+                }
+            }
 
             // 8. 推进 60ms 第一级静音探针
             {
@@ -5909,6 +6794,7 @@ namespace AudioMixer
         m_impl->virtualMicStopEvent.Reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
         m_impl->udpStopEvent.Reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
         m_impl->catalogRefreshPending.store(false, std::memory_order_relaxed);
+        m_impl->sessionSuppressRescanPending.store(false, std::memory_order_relaxed);
 
         // 2. 启动双栈 UDP 49530 媒体 Socket 与收发线程
         if (m_impl->OpenUdpSocketWin32())
