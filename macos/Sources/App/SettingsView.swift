@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 enum SettingsPane: String, CaseIterable, Identifiable {
     case monitors
     case synergy
+    case audio
     case general
 
     var id: String { rawValue }
@@ -13,6 +14,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         switch self {
         case .monitors: return "显示器与排列"
         case .synergy: return "多机协同"
+        case .audio: return "音频输入输出"
         case .general: return "通用与快捷键"
         }
     }
@@ -21,6 +23,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         switch self {
         case .monitors: return "MiDisplay — 显示器与排列"
         case .synergy: return "MiDisplay — 多机协同"
+        case .audio: return "MiDisplay — 音频输入输出"
         case .general: return "MiDisplay — 通用与快捷键"
         }
     }
@@ -39,7 +42,11 @@ final class SettingsPanelController: NSObject, NSWindowDelegate {
         let view = SettingsView(state: state) { [weak self] pane in
             self?.window?.title = pane.windowTitle
         }
+        let initialPane = SettingsPane(
+            rawValue: UserDefaults.standard.string(forKey: "MonitorSwitch.lastSettingsPane") ?? ""
+        ) ?? .monitors
         if let window {
+            window.title = initialPane.windowTitle
             window.setContentSize(Self.windowSize)
             window.contentView = NSHostingView(rootView: view)
             window.makeKeyAndOrderFront(nil)
@@ -52,7 +59,7 @@ final class SettingsPanelController: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        newWindow.title = SettingsPane.monitors.windowTitle
+        newWindow.title = initialPane.windowTitle
         newWindow.titlebarAppearsTransparent = true
         newWindow.titleVisibility = .hidden
         newWindow.isMovableByWindowBackground = true
@@ -221,6 +228,8 @@ struct SettingsView: View {
                             activePaneBinding.wrappedValue = .monitors
                         }
                     )
+                case .audio:
+                    AudioSettingsPaneView(state: state)
                 case .general:
                     generalPaneView
                 }
@@ -233,6 +242,9 @@ struct SettingsView: View {
         .tint(palette.ink)
         .frame(width: 780, height: 640)
         .onAppear {
+            if let persisted = SettingsPane(rawValue: savedPaneRaw), persisted != currentPane {
+                currentPane = persisted
+            }
             onPaneChange(activePane)
             state.refreshVolumeKeyCapture()
             state.refreshSystemDisplays()
@@ -244,6 +256,12 @@ struct SettingsView: View {
                 if state.lanDiscoveredAddresses.isEmpty {
                     state.scanLanForAdbMonitors()
                 }
+            }
+        }
+        .onChange(of: savedPaneRaw) { newRaw in
+            if let pane = SettingsPane(rawValue: newRaw), pane != currentPane {
+                currentPane = pane
+                onPaneChange(pane)
             }
         }
         .onChange(of: state.systemDisplays) { _ in
@@ -275,7 +293,7 @@ struct SettingsView: View {
             ) { pane in
                 pane.title
             }
-            .frame(width: 360)
+            .frame(width: 496)
 
             Spacer(minLength: 0)
         }
@@ -2325,7 +2343,7 @@ struct SettingsView: View {
 
     private var generalPaneView: some View {
         let p = palette
-        let needsAccessibility = state.wantsMediaKeyTap && !state.volumeTapActive
+        let needsAccessibility = state.captureBrightnessKeys && !state.volumeTapActive
         let needsLoginApproval = state.launchAtLoginStatus.requiresApproval
         let hasUpdateAvailable: Bool = {
             if case .available = state.updateState { return true }
@@ -2428,9 +2446,9 @@ struct SettingsView: View {
                     }
                 }
 
-                // 分组 2：快捷键与音量
+                // 分组 2：亮度快捷键
                 VStack(alignment: .leading, spacing: 10) {
-                    AirSectionHeader(title: "快捷键与音量", size: 17)
+                    AirSectionHeader(title: "亮度快捷键", size: 17)
                         .padding(.horizontal, 4)
 
                     AirCard {
@@ -2466,106 +2484,12 @@ struct SettingsView: View {
                                 }
                             }
 
-                            Rectangle()
-                                .fill(p.hairline)
-                                .frame(height: 0.5)
-                                .padding(.leading, 44)
-
-                            HStack(spacing: 12) {
-                                AirIconWell(systemImage: "speaker.wave.2")
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("接管键盘音量键（静音 / 音量 ±）")
-                                        .font(.system(size: 14, weight: .medium))
-                                        .foregroundStyle(p.ink)
-                                    Text("统一调节音频混合器第 3 栏开启的发声设备；按住 Option 键可透传系统原生音量")
-                                        .font(.system(size: 11.5))
-                                        .foregroundStyle(p.titanium2)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                                Spacer(minLength: 12)
-                                InkToggle(isOn: $state.captureVolumeKeys)
-                            }
-
-                            if state.wantsMediaKeyTap {
+                            if state.captureBrightnessKeys {
                                 Rectangle()
                                     .fill(p.hairline)
                                     .frame(height: 0.5)
                                     .padding(.leading, 44)
                                 permissionStatusView(p, isProminent: accessibilityIsProminent)
-                            }
-                        }
-                    }
-                }
-
-                // 分组 2.5：音频混合器
-                VStack(alignment: .leading, spacing: 10) {
-                    AirSectionHeader(title: "音频混合器", size: 17)
-                        .padding(.horizontal, 4)
-
-                    AirCard {
-                        VStack(spacing: 12) {
-                            HStack(spacing: 12) {
-                                AirIconWell(systemImage: "waveform")
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("外放时自动消除麦克风回声")
-                                        .font(.system(size: 14, weight: .medium))
-                                        .foregroundStyle(p.ink)
-                                    Text(state.audioMixer.aecCurrentlyActive
-                                         ? "WebRTC AEC3 回声消除运行中（外放扬声器已开启）"
-                                         : "仅在开启非耳机外放扬声器与麦克风时自动介入，纯耳机零算力旁路")
-                                        .font(.system(size: 11.5))
-                                        .foregroundStyle(p.titanium2)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                                Spacer(minLength: 12)
-                                InkToggle(isOn: Binding(
-                                    get: { state.audioMixer.autoSpeakerAec },
-                                    set: { state.audioMixer.autoSpeakerAec = $0 }
-                                ))
-                            }
-
-                            Rectangle()
-                                .fill(p.hairline)
-                                .frame(height: 0.5)
-                                .padding(.leading, 44)
-
-                            HStack(spacing: 12) {
-                                AirIconWell(systemImage: "mic.badge.plus")
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("虚拟麦克风桥接（BlackHole 2ch）")
-                                        .font(.system(size: 14, weight: .medium))
-                                        .foregroundStyle(p.ink)
-                                    if state.audioMixer.virtualMicStatus.isAvailable {
-                                        HStack(spacing: 5) {
-                                            Circle()
-                                                .fill(p.jade)
-                                                .frame(width: 6, height: 6)
-                                            Text("已就绪：\(state.audioMixer.virtualMicStatus.deviceName)")
-                                                .font(.system(size: 11.5, weight: .medium))
-                                                .foregroundStyle(p.jadeText)
-                                        }
-                                    } else {
-                                        Text("未检测到免费虚拟声卡；如需让本机会议软件接收跨机麦克风，可安装 BlackHole 2ch")
-                                            .font(.system(size: 11.5))
-                                            .foregroundStyle(p.titanium2)
-                                            .fixedSize(horizontal: false, vertical: true)
-                                    }
-                                }
-                                Spacer(minLength: 10)
-                                HStack(spacing: 6) {
-                                    if !state.audioMixer.virtualMicStatus.isAvailable {
-                                        Button("免费下载") {
-                                            if let url = URL(string: "https://existential.audio/blackhole/") {
-                                                NSWorkspace.shared.open(url)
-                                            }
-                                        }
-                                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
-                                    }
-                                    Button("重新扫描") {
-                                        state.audioMixer.rescanVirtualMic()
-                                    }
-                                    .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
-                                }
                             }
                         }
                     }

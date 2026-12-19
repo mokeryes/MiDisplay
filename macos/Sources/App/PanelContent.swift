@@ -181,7 +181,10 @@ struct PanelContent: View {
             }
 
             if visibility.showAudioMixer {
-                AudioMixerDeckView(coordinator: state.audioMixer)
+                AudioMixerDeckView(
+                    coordinator: state.audioMixer,
+                    onOpenAudioSettings: { state.openSettings(pane: .audio) }
+                )
             }
 
             if visibility.showDisplayPowerSection {
