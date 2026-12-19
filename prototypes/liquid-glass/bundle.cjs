@@ -1,0 +1,8 @@
+const fs=require('fs')
+process.chdir(__dirname)
+let read=f=>fs.readFileSync(f,'utf8')
+let code=['icons.js','art.js','app.js'].map(read).join('\n')
+if(/<\/script/i.test(code))throw Error('Invalid script tag')
+let html=read('index.html').replace(/<script defer.*?<\/script>/g,'').replace(/<link rel="stylesheet" href="([\w-]+\.css)">/g,(_,file)=>'<style>\n'+read(file)+'\n</style>').replace('</body>',()=>'<script>\n'+code+'\n</script>\n</body>')
+fs.writeFileSync('MiDisplay-Liquid-Glass.html',html)
+console.log(Buffer.byteLength(html))
