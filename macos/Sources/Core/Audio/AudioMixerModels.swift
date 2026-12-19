@@ -2,6 +2,14 @@ import Foundation
 
 // MARK: - Cross-Device Audio Mixer Domain Models (Pure Core, Zero AppKit/SwiftUI)
 
+public enum AudioRouterViewMode: String, Codable, Equatable, CaseIterable, Identifiable, Sendable {
+    case tape    // 场景磁带（默认）
+    case matrix  // 触点矩阵
+    case dial    // 监听转盘
+
+    public var id: String { rawValue }
+}
+
 public enum AudioEndpointKind: String, Codable, Equatable, Hashable, CaseIterable, Sendable {
     case builtInMic
     case headsetMic          // AirPods / Bluetooth headset mic / wired headset mic
@@ -132,11 +140,25 @@ public struct VolumeMuteState: Codable, Equatable, Sendable {
 public struct DistributedAudioMixerState: Codable, Equatable, Sendable {
     public var activeMicGlobalId: String?
     public var activeMicSelectionStamp: EntityVersionStamp
-    public var micStates: [String: VolumeMuteState]        // key: mic globalId
-    public var micReceivers: [String: Bool]                // key: hostId -> receives active mic
+    public var micStates: [String: VolumeMuteState]            // key: mic globalId
+    public var micReceivers: [String: Bool]                    // key: hostId -> receives active mic
     public var micReceiverStamps: [String: EntityVersionStamp]
-    public var hostSources: [String: VolumeMuteState]      // key: hostId
-    public var outputDevices: [String: VolumeMuteState]    // key: output globalId
+    public var hostSources: [String: VolumeMuteState]          // key: hostId
+    public var outputDevices: [String: VolumeMuteState]        // key: output globalId
+    public var outputRoutes: [String: [String]]                // key: output globalId -> sorted unique hostIds
+    public var outputRouteStamps: [String: EntityVersionStamp] // key: output globalId -> Per-Output LWW stamp
+
+    private enum CodingKeys: String, CodingKey {
+        case activeMicGlobalId
+        case activeMicSelectionStamp
+        case micStates
+        case micReceivers
+        case micReceiverStamps
+        case hostSources
+        case outputDevices
+        case outputRoutes
+        case outputRouteStamps
+    }
 
     public init(
         activeMicGlobalId: String? = nil,
@@ -145,7 +167,9 @@ public struct DistributedAudioMixerState: Codable, Equatable, Sendable {
         micReceivers: [String: Bool] = [:],
         micReceiverStamps: [String: EntityVersionStamp] = [:],
         hostSources: [String: VolumeMuteState] = [:],
-        outputDevices: [String: VolumeMuteState] = [:]
+        outputDevices: [String: VolumeMuteState] = [:],
+        outputRoutes: [String: [String]] = [:],
+        outputRouteStamps: [String: EntityVersionStamp] = [:]
     ) {
         self.activeMicGlobalId = activeMicGlobalId
         self.activeMicSelectionStamp = activeMicSelectionStamp
@@ -154,6 +178,32 @@ public struct DistributedAudioMixerState: Codable, Equatable, Sendable {
         self.micReceiverStamps = micReceiverStamps
         self.hostSources = hostSources
         self.outputDevices = outputDevices
+        var normalizedRoutes: [String: [String]] = [:]
+        normalizedRoutes.reserveCapacity(outputRoutes.count)
+        for (outId, hostIds) in outputRoutes {
+            normalizedRoutes[outId] = AudioMixerStateReducer.normalizeRoutedHostIds(hostIds)
+        }
+        self.outputRoutes = normalizedRoutes
+        self.outputRouteStamps = outputRouteStamps
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.activeMicGlobalId = try c.decodeIfPresent(String.self, forKey: .activeMicGlobalId)
+        self.activeMicSelectionStamp = try c.decodeIfPresent(EntityVersionStamp.self, forKey: .activeMicSelectionStamp) ?? .zero
+        self.micStates = try c.decodeIfPresent([String: VolumeMuteState].self, forKey: .micStates) ?? [:]
+        self.micReceivers = try c.decodeIfPresent([String: Bool].self, forKey: .micReceivers) ?? [:]
+        self.micReceiverStamps = try c.decodeIfPresent([String: EntityVersionStamp].self, forKey: .micReceiverStamps) ?? [:]
+        self.hostSources = try c.decodeIfPresent([String: VolumeMuteState].self, forKey: .hostSources) ?? [:]
+        self.outputDevices = try c.decodeIfPresent([String: VolumeMuteState].self, forKey: .outputDevices) ?? [:]
+        let rawRoutes = try c.decodeIfPresent([String: [String]].self, forKey: .outputRoutes) ?? [:]
+        var normalizedRoutes: [String: [String]] = [:]
+        normalizedRoutes.reserveCapacity(rawRoutes.count)
+        for (outId, hostIds) in rawRoutes {
+            normalizedRoutes[outId] = AudioMixerStateReducer.normalizeRoutedHostIds(hostIds)
+        }
+        self.outputRoutes = normalizedRoutes
+        self.outputRouteStamps = try c.decodeIfPresent([String: EntityVersionStamp].self, forKey: .outputRouteStamps) ?? [:]
     }
 }
 
@@ -420,6 +470,147 @@ public enum AudioMixerStateReducer {
         return true
     }
 
+    /// 规范化单输出设备的接入主机 ID 列表：去空白、去重、按 UTF-8 / ASCII 字典序升序排列。
+    public static func normalizeRoutedHostIds(_ hostIds: [String]) -> [String] {
+        var seen = Set<String>()
+        var normalized: [String] = []
+        normalized.reserveCapacity(hostIds.count)
+        for raw in hostIds {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if seen.insert(trimmed).inserted {
+                normalized.append(trimmed)
+            }
+        }
+        normalized.sort { $0.utf8.lexicographicallyPrecedes($1.utf8) }
+        return normalized
+    }
+
+    /// 切换指定输出设备与指定主机音源的连线状态，返回规范化后的已接入主机列表。
+    @discardableResult
+    public static func toggleOutputHostRoute(
+        state: inout DistributedAudioMixerState,
+        outputGlobalId: String,
+        hostId: String,
+        nowStamp: EntityVersionStamp
+    ) -> [String] {
+        let trimmedHost = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let current = normalizeRoutedHostIds(state.outputRoutes[outputGlobalId] ?? [])
+        guard !trimmedHost.isEmpty else {
+            return current
+        }
+        let isConnected = current.contains(trimmedHost)
+        return setOutputHostRoute(
+            state: &state,
+            outputGlobalId: outputGlobalId,
+            hostId: trimmedHost,
+            connected: !isConnected,
+            nowStamp: nowStamp
+        )
+    }
+
+    /// 显式设定指定输出设备与指定主机音源的接通/断开状态，返回规范化后的已接入主机列表。
+    @discardableResult
+    public static func setOutputHostRoute(
+        state: inout DistributedAudioMixerState,
+        outputGlobalId: String,
+        hostId: String,
+        connected: Bool,
+        nowStamp: EntityVersionStamp
+    ) -> [String] {
+        let trimmedHost = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
+        var next = normalizeRoutedHostIds(state.outputRoutes[outputGlobalId] ?? [])
+        guard !trimmedHost.isEmpty else {
+            return next
+        }
+        if connected {
+            next.append(trimmedHost)
+            next = normalizeRoutedHostIds(next)
+        } else {
+            next.removeAll { $0 == trimmedHost }
+        }
+        state.outputRoutes[outputGlobalId] = next
+        state.outputRouteStamps[outputGlobalId] = nowStamp
+        return next
+    }
+
+    /// 断开指定输出设备的全部主机连线（置空 `[]` 并推进该输出的 LWW 版本戳）。
+    public static func disconnectAllOutputRoutes(
+        state: inout DistributedAudioMixerState,
+        outputGlobalId: String,
+        nowStamp: EntityVersionStamp
+    ) {
+        state.outputRoutes[outputGlobalId] = []
+        state.outputRouteStamps[outputGlobalId] = nowStamp
+    }
+
+    /// 解析指定输出设备当前生效的已接入在线主机集合（`outputRoutes[outputGlobalId] ∩ onlineHostIds`，按 ASCII 升序）。
+    public static func resolveEffectiveRoutedHosts<S: Sequence>(
+        state: DistributedAudioMixerState,
+        outputGlobalId: String,
+        onlineHostIds: S
+    ) -> [String] where S.Element == String {
+        guard let routed = state.outputRoutes[outputGlobalId], !routed.isEmpty else {
+            return []
+        }
+        let onlineSet = Set(onlineHostIds)
+        return normalizeRoutedHostIds(routed.filter { onlineSet.contains($0) })
+    }
+
+    /// 计算指定输出设备对指定在线主机的级联有效输出百分比（未接通或任一端静音时为 0）。
+    public static func effectiveOutputVolume<S: Sequence>(
+        state: DistributedAudioMixerState,
+        outputGlobalId: String,
+        hostId: String,
+        onlineHostIds: S
+    ) -> Int where S.Element == String {
+        let effectiveHosts = resolveEffectiveRoutedHosts(
+            state: state,
+            outputGlobalId: outputGlobalId,
+            onlineHostIds: onlineHostIds
+        )
+        guard effectiveHosts.contains(hostId) else { return 0 }
+        guard let outState = state.outputDevices[outputGlobalId], !outState.muted, outState.volume > 0 else {
+            return 0
+        }
+        let hostState = state.hostSources[hostId]
+        let hostMuted = hostState?.muted ?? false
+        let hostVol = max(0, min(100, hostState?.volume ?? 100))
+        guard !hostMuted, hostVol > 0 else { return 0 }
+        return Int((Double(hostVol) * Double(max(0, min(100, outState.volume))) / 100.0).rounded())
+    }
+
+    /// 判定指定输出设备是否存在真实可闻声学输出：
+    /// `!outState.muted && outState.volume > 0 && ∃ h ∈ R(O): !hostState(h).muted && hostState(h).volume > 0`。
+    public static func isOutputLive<S: Sequence>(
+        state: DistributedAudioMixerState,
+        outputGlobalId: String,
+        onlineHostIds: S
+    ) -> Bool where S.Element == String {
+        guard let outState = state.outputDevices[outputGlobalId], !outState.muted, outState.volume > 0 else {
+            return false
+        }
+        let effectiveHosts = resolveEffectiveRoutedHosts(
+            state: state,
+            outputGlobalId: outputGlobalId,
+            onlineHostIds: onlineHostIds
+        )
+        return effectiveHosts.contains { hostId in
+            let hostState = state.hostSources[hostId]
+            let hostMuted = hostState?.muted ?? false
+            let hostVol = hostState?.volume ?? 100
+            return !hostMuted && hostVol > 0
+        }
+    }
+
+    @discardableResult
+    public static func applyMutation(
+        state: inout DistributedAudioMixerState,
+        mutation: AudioTileMutationPacket
+    ) -> Bool {
+        applyRemoteMutation(state: &state, mutation: mutation)
+    }
+
     @discardableResult
     public static func applyRemoteMutation(
         state: inout DistributedAudioMixerState,
@@ -430,7 +621,7 @@ public enum AudioMixerStateReducer {
             writerHostId: mutation.writerHostId
         )
         switch mutation.entityKind {
-        case "mic":
+        case AudioTileMutationPacket.EntityKind.mic.rawValue:
             let localStamp = state.micStates[mutation.entityId]?.stamp ?? .zero
             guard state.micStates[mutation.entityId] == nil || incomingStamp > localStamp else {
                 return false
@@ -443,7 +634,7 @@ public enum AudioMixerStateReducer {
             )
             return true
 
-        case "host":
+        case AudioTileMutationPacket.EntityKind.host.rawValue:
             let localStamp = state.hostSources[mutation.entityId]?.stamp ?? .zero
             guard state.hostSources[mutation.entityId] == nil || incomingStamp > localStamp else {
                 return false
@@ -456,7 +647,7 @@ public enum AudioMixerStateReducer {
             )
             return true
 
-        case "output":
+        case AudioTileMutationPacket.EntityKind.output.rawValue:
             let localStamp = state.outputDevices[mutation.entityId]?.stamp ?? .zero
             guard state.outputDevices[mutation.entityId] == nil || incomingStamp > localStamp else {
                 return false
@@ -469,13 +660,22 @@ public enum AudioMixerStateReducer {
             )
             return true
 
-        case "micReceiver":
+        case AudioTileMutationPacket.EntityKind.micReceiver.rawValue:
             let localStamp = state.micReceiverStamps[mutation.entityId] ?? .zero
             guard state.micReceiverStamps[mutation.entityId] == nil || incomingStamp > localStamp else {
                 return false
             }
             state.micReceivers[mutation.entityId] = mutation.enabled ?? !mutation.muted
             state.micReceiverStamps[mutation.entityId] = incomingStamp
+            return true
+
+        case AudioTileMutationPacket.EntityKind.outputRoute.rawValue:
+            let localStamp = state.outputRouteStamps[mutation.entityId] ?? .zero
+            guard state.outputRouteStamps[mutation.entityId] == nil || incomingStamp > localStamp else {
+                return false
+            }
+            state.outputRoutes[mutation.entityId] = normalizeRoutedHostIds(mutation.routedHostIds ?? [])
+            state.outputRouteStamps[mutation.entityId] = incomingStamp
             return true
 
         default:
@@ -555,7 +755,39 @@ public enum AudioMixerStateReducer {
             }
         }
 
+        // Per-Output LWW 路由表合并
+        for (outId, remoteStamp) in remote.outputRouteStamps {
+            let remoteHosts = normalizeRoutedHostIds(remote.outputRoutes[outId] ?? [])
+            if let localStamp = local.outputRouteStamps[outId] {
+                if remoteStamp > localStamp {
+                    local.outputRoutes[outId] = remoteHosts
+                    local.outputRouteStamps[outId] = remoteStamp
+                    changed = true
+                }
+            } else {
+                local.outputRoutes[outId] = remoteHosts
+                local.outputRouteStamps[outId] = remoteStamp
+                changed = true
+            }
+        }
+
+        // 兜底合并远端缺失 stamp 的 outputRoutes 条目（仅当本地尚无路由和戳时接纳）
+        for (outId, remoteHosts) in remote.outputRoutes where remote.outputRouteStamps[outId] == nil {
+            if local.outputRoutes[outId] == nil && local.outputRouteStamps[outId] == nil {
+                local.outputRoutes[outId] = normalizeRoutedHostIds(remoteHosts)
+                changed = true
+            }
+        }
+
         return changed
+    }
+
+    @discardableResult
+    public static func mergeFullState(
+        local: inout DistributedAudioMixerState,
+        packet: AudioMixerStateSyncPacket
+    ) -> Bool {
+        mergeRemoteStatePacket(local: &local, packet: packet)
     }
 
     @discardableResult
@@ -563,6 +795,31 @@ public enum AudioMixerStateReducer {
         local: inout DistributedAudioMixerState,
         packet: AudioMixerStateSyncPacket
     ) -> Bool {
+        let resolvedRoutes: [String: [String]]
+        let resolvedRouteStamps: [String: EntityVersionStamp]
+        if packet.hasExplicitOutputRoutes {
+            resolvedRoutes = packet.outputRoutes
+            resolvedRouteStamps = packet.outputRouteStamps
+        } else {
+            // 向后兼容旧版节点：0x42 缺失 outputRoutes 与 outputRouteStamps 时合成路由
+            var unmutedHostIds = normalizeRoutedHostIds(
+                packet.hostStates.filter { !$0.value.muted }.map(\.key)
+            )
+            if unmutedHostIds.isEmpty {
+                unmutedHostIds = normalizeRoutedHostIds([packet.writerHostId])
+            }
+            var synthRoutes: [String: [String]] = [:]
+            var synthStamps: [String: EntityVersionStamp] = [:]
+            synthRoutes.reserveCapacity(packet.outputStates.count)
+            synthStamps.reserveCapacity(packet.outputStates.count)
+            for (outId, outSt) in packet.outputStates {
+                synthRoutes[outId] = outSt.muted ? [] : unmutedHostIds
+                synthStamps[outId] = outSt.stamp
+            }
+            resolvedRoutes = synthRoutes
+            resolvedRouteStamps = synthStamps
+        }
+
         var remote = DistributedAudioMixerState(
             activeMicGlobalId: packet.activeMicId,
             activeMicSelectionStamp: packet.activeMicSelectionStamp,
@@ -570,7 +827,9 @@ public enum AudioMixerStateReducer {
             micReceivers: packet.micReceivers,
             micReceiverStamps: packet.micReceiverStamps,
             hostSources: packet.hostStates,
-            outputDevices: packet.outputStates
+            outputDevices: packet.outputStates,
+            outputRoutes: resolvedRoutes,
+            outputRouteStamps: resolvedRouteStamps
         )
         if let activeId = packet.activeMicId, remote.micStates[activeId] == nil {
             remote.micStates[activeId] = VolumeMuteState(
@@ -589,12 +848,27 @@ public enum AudioMixerStateReducer {
         deltaPct: Int,
         activeOutputIds: [String],
         lastActiveOutputSet: [String],
-        nowStamp: EntityVersionStamp
+        nowStamp: EntityVersionStamp,
+        onlineHostIds: Set<String>? = nil
     ) -> GlobalVolumeStepResult {
+        let filteredActiveIds: [String]
+        let filteredLastActiveSet: [String]
+        if let onlineHostIds {
+            filteredActiveIds = activeOutputIds.filter {
+                !resolveEffectiveRoutedHosts(state: state, outputGlobalId: $0, onlineHostIds: onlineHostIds).isEmpty
+            }
+            filteredLastActiveSet = lastActiveOutputSet.filter {
+                !resolveEffectiveRoutedHosts(state: state, outputGlobalId: $0, onlineHostIds: onlineHostIds).isEmpty
+            }
+        } else {
+            filteredActiveIds = activeOutputIds
+            filteredLastActiveSet = lastActiveOutputSet
+        }
+
         switch action {
         case .mute:
-            if !activeOutputIds.isEmpty {
-                for id in activeOutputIds {
+            if !filteredActiveIds.isEmpty {
+                for id in filteredActiveIds {
                     var current = state.outputDevices[id] ?? VolumeMuteState(
                         volume: outputDefaultVolume,
                         preMuteVolume: outputDefaultVolume,
@@ -611,14 +885,14 @@ public enum AudioMixerStateReducer {
                     state.outputDevices[id] = current
                 }
                 return GlobalVolumeStepResult(
-                    updatedOutputIds: activeOutputIds,
-                    lastActiveOutputSet: activeOutputIds,
+                    updatedOutputIds: filteredActiveIds,
+                    lastActiveOutputSet: filteredActiveIds,
                     averagePercent: 0,
                     allMuted: true
                 )
-            } else if !lastActiveOutputSet.isEmpty {
+            } else if !filteredLastActiveSet.isEmpty {
                 var sum = 0
-                for id in lastActiveOutputSet {
+                for id in filteredLastActiveSet {
                     var current = state.outputDevices[id] ?? VolumeMuteState(
                         volume: outputDefaultVolume,
                         preMuteVolume: outputDefaultVolume,
@@ -635,10 +909,10 @@ public enum AudioMixerStateReducer {
                     state.outputDevices[id] = current
                     sum += current.volume
                 }
-                let avg = Int((Double(sum) / Double(lastActiveOutputSet.count)).rounded())
+                let avg = Int((Double(sum) / Double(filteredLastActiveSet.count)).rounded())
                 return GlobalVolumeStepResult(
-                    updatedOutputIds: lastActiveOutputSet,
-                    lastActiveOutputSet: lastActiveOutputSet,
+                    updatedOutputIds: filteredLastActiveSet,
+                    lastActiveOutputSet: filteredLastActiveSet,
                     averagePercent: avg,
                     allMuted: false
                 )
@@ -653,11 +927,11 @@ public enum AudioMixerStateReducer {
 
         case .up, .down:
             let signedDelta = (action == .up) ? abs(deltaPct) : -abs(deltaPct)
-            let targets = activeOutputIds
+            let targets = filteredActiveIds
             guard !targets.isEmpty else {
                 return GlobalVolumeStepResult(
                     updatedOutputIds: [],
-                    lastActiveOutputSet: lastActiveOutputSet,
+                    lastActiveOutputSet: filteredLastActiveSet,
                     averagePercent: 0,
                     allMuted: true
                 )
@@ -690,7 +964,7 @@ public enum AudioMixerStateReducer {
             let avg = Int((Double(sum) / Double(targets.count)).rounded())
             return GlobalVolumeStepResult(
                 updatedOutputIds: targets,
-                lastActiveOutputSet: lastActiveOutputSet,
+                lastActiveOutputSet: filteredLastActiveSet,
                 averagePercent: avg,
                 allMuted: !anyUnmuted
             )
@@ -702,7 +976,8 @@ public enum AudioMixerStateReducer {
         catalog: inout [AudioEndpointDescriptor],
         globalId: String,
         localHostId: String,
-        nowStamp: EntityVersionStamp
+        nowStamp: EntityVersionStamp,
+        onlineHostIds: Set<String>? = nil
     ) -> EndpointDisconnectGuardResult {
         var wasHeadphone = false
         var suspended = false
@@ -716,7 +991,8 @@ public enum AudioMixerStateReducer {
             }
         }
 
-        // Force disconnected output to muted=true. NEVER auto-unmute builtInSpeaker or other outputs.
+        // Force disconnected output to muted=true while preserving preMuteVolume and outputRoutes[globalId].
+        // NEVER auto-unmute builtInSpeaker or transfer routes to other outputs.
         var devState = state.outputDevices[globalId] ?? VolumeMuteState(
             volume: outputDefaultVolume,
             preMuteVolume: outputDefaultVolume,
@@ -732,11 +1008,21 @@ public enum AudioMixerStateReducer {
 
         let remainingActiveLocal = catalog
             .filter { desc in
-                !desc.isInput
-                    && desc.hostId == localHostId
-                    && desc.isOnline
-                    && !desc.isSuspendedByDisconnect
-                    && (state.outputDevices[desc.globalId]?.muted == false)
+                guard !desc.isInput,
+                      desc.hostId == localHostId,
+                      desc.isOnline,
+                      !desc.isSuspendedByDisconnect,
+                      state.outputDevices[desc.globalId]?.muted == false else {
+                    return false
+                }
+                if let onlineHostIds {
+                    return !resolveEffectiveRoutedHosts(
+                        state: state,
+                        outputGlobalId: desc.globalId,
+                        onlineHostIds: onlineHostIds
+                    ).isEmpty
+                }
+                return true
             }
             .map(\.globalId)
 
@@ -779,6 +1065,57 @@ public enum AudioMixerStateReducer {
 // MARK: - AEC3 Zero-Config Activation Policy (§5.3)
 
 public enum AudioAecDecision {
+    /// Per-Output Routing 感知版 AEC3 启停判定（严格对齐 Mockup `isAecRunning()` 与跨端契约 §2.2）：
+    /// 仅当自动回声消除开启、当前主麦在线且未静音且音量 > 0、至少 1 台在线主机接收主麦，
+    /// 且存在至少 1 台在线未挂起非耳机外放扬声器满足 `!out.muted && out.volume > 0`
+    /// 并且至少 1 台已接入该扬声器的在线主机满足 `!host.muted && host.volume > 0` 时返回 `true`。
+    public static func shouldActivateAec3<S: Sequence>(
+        state: DistributedAudioMixerState,
+        catalog: [AudioEndpointDescriptor],
+        onlineHostIds: S,
+        autoSpeakerAecEnabled: Bool,
+        degradedOutputGlobalIds: Set<String> = []
+    ) -> Bool where S.Element == String {
+        guard autoSpeakerAecEnabled else { return false }
+        let onlineSet = Set(onlineHostIds)
+        guard !onlineSet.isEmpty else { return false }
+
+        guard let activeMicId = state.activeMicGlobalId, !activeMicId.isEmpty else { return false }
+        guard let micDesc = catalog.first(where: { $0.globalId == activeMicId && $0.isInput }),
+              micDesc.isOnline,
+              onlineSet.contains(micDesc.hostId) else {
+            return false
+        }
+        let micState = state.micStates[activeMicId]
+        let micMuted = micState?.muted ?? false
+        let micVol = micState?.volume ?? AudioMixerStateReducer.micDefaultVolume
+        guard !micMuted && micVol > 0 else { return false }
+
+        let anyOnlineHostReceivesMic = onlineSet.contains { hostId in
+            AudioMixerStateReducer.resolveMicReceiveEnabled(
+                micReceivers: state.micReceivers,
+                hostId: hostId
+            )
+        }
+        guard anyOnlineHostReceivesMic else { return false }
+
+        return catalog.contains { desc in
+            guard !desc.isInput,
+                  desc.isOnline,
+                  !desc.isSuspendedByDisconnect,
+                  !desc.isPersonalHeadphoneOutput,
+                  !degradedOutputGlobalIds.contains(desc.globalId),
+                  onlineSet.contains(desc.hostId) else {
+                return false
+            }
+            return AudioMixerStateReducer.isOutputLive(
+                state: state,
+                outputGlobalId: desc.globalId,
+                onlineHostIds: onlineSet
+            )
+        }
+    }
+
     public static func shouldActivateAec3(
         activeMicId: String?,
         micMuted: Bool,
@@ -803,8 +1140,14 @@ public enum AudioBypassPolicy {
         localHostSourceVolume: Int,
         localHostSourceMuted: Bool,
         defaultOutputSupportsHardwareMute: Bool = true,
-        hasTransientDegradedOutputs: Bool = false
+        hasTransientDegradedOutputs: Bool = false,
+        localHostId: String? = nil,
+        defaultOutputEffectiveRoutedHosts: [String]? = nil,
+        shouldActivateAec3: Bool = false
     ) -> Bool {
+        guard !shouldActivateAec3 else {
+            return false
+        }
         guard !hasIncomingRemoteStreams && !hasRemoteSubscribersToLocalSystemAudio else {
             return false
         }
@@ -815,17 +1158,29 @@ public enum AudioBypassPolicy {
             if hasTransientDegradedOutputs || (!localHostSourceMuted && !defaultOutputSupportsHardwareMute) {
                 return false
             }
+            if let defaultRouted = defaultOutputEffectiveRoutedHosts,
+               let localId = localHostId,
+               !defaultRouted.isEmpty && defaultRouted != [localId] {
+                return false
+            }
             return true
         }
-        return activeLocalOutputGlobalIds.count == 1
-            && activeLocalOutputGlobalIds[0] == systemDefaultOutputGlobalId
+        guard activeLocalOutputGlobalIds.count == 1,
+              activeLocalOutputGlobalIds[0] == systemDefaultOutputGlobalId else {
+            return false
+        }
+        if let defaultRouted = defaultOutputEffectiveRoutedHosts,
+           let localId = localHostId {
+            return defaultRouted == [localId]
+        }
+        return true
     }
 }
 
 // MARK: - 0x42 State Sync Lamport Sequence Helper (XPLAT-P0-1)
 
 extension AudioMixerStateSyncPacket {
-    /// 返回 `0x42 AudioMixerStateSync` 中全部实体版本戳的最大 `lamportSeq`，
+    /// 返回 `0x42 AudioMixerStateSync` 中全部实体版本戳的最大 `lamportSeq`（含 `outputRouteStamps`），
     /// 用于接收端单调推进本地 Lamport 时钟，防止重连后新操作被对端 LWW 判定为旧版本丢弃。
     public var maxEntityLamportSeq: UInt64 {
         var maxSeq = activeMicSelectionStamp.lamportSeq
@@ -840,6 +1195,9 @@ extension AudioMixerStateSyncPacket {
         }
         for state in outputStates.values where state.stamp.lamportSeq > maxSeq {
             maxSeq = state.stamp.lamportSeq
+        }
+        for stamp in outputRouteStamps.values where stamp.lamportSeq > maxSeq {
+            maxSeq = stamp.lamportSeq
         }
         return maxSeq
     }
