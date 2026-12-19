@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cwchar>
 #include <limits>
 #include <commctrl.h>
 #include <microsoft.ui.xaml.window.h>
@@ -26,6 +27,7 @@ using namespace winrt::Microsoft::UI::Xaml::Controls;
 using namespace winrt::Microsoft::UI::Xaml::Input;
 using namespace winrt::Microsoft::UI::Xaml::Media;
 using winrt::Windows::UI::Text::FontWeights;
+using XamlEllipse = winrt::Microsoft::UI::Xaml::Shapes::Ellipse;
 
 namespace
 {
@@ -195,16 +197,14 @@ namespace
         bool softDisconnectHovered{ false };
         bool softDisconnectPressed{ false };
 
-        // 物理屏幕卡片头部：[校准排列] 快捷胶囊 + 全部识别按钮
+        // 物理屏幕卡片头部：[校准排列] 快捷胶囊 + 全部识别按钮（纯图标胶囊 + Hover 悬浮提示）
         Border calibratePill{ nullptr };
         FontIcon calibrateIcon{ nullptr };
-        TextBlock calibrateText{ nullptr };
         bool calibrateHovered{ false };
         bool calibratePressed{ false };
 
         Border identifyAllPill{ nullptr };
         FontIcon identifyAllIcon{ nullptr };
-        TextBlock identifyAllText{ nullptr };
         bool identifyAllHovered{ false };
         bool identifyAllPressed{ false };
 
@@ -338,15 +338,14 @@ void MainWindow::BuildUi()
     // 1. 顶部悬浮 Header
     m_contentStack.Children().Append(BuildTopHeaderBar());
 
-    // 2. 多显示器分段玻璃胶囊（>= 2 台时显示）
-    m_monitorSwitcher = LiquidGlass::SegmentedCapsule(m_palette, 38.0, true);
-    m_monitorSwitcher.Root().Visibility(Visibility::Collapsed);
-    m_monitorSwitcher.OnSelectionChanged([this](int index) {
-        m_volumeDragging = false;
-        m_backlightDragging = false;
-        m_send(TrayProtocol::Command::SelectMonitor, index);
-    });
-    m_contentStack.Children().Append(m_monitorSwitcher.Root());
+    // 2. 多显示器分段玻璃胶囊（>= 2 台时显示；>= 3 台时纯图标 + 在线绿/灰点 + 完整名悬浮）
+    m_monitorSwitcherHost = Border();
+    m_monitorSwitcherHost.Height(38.0);
+    m_monitorSwitcherHost.CornerRadius(LiquidGlass::UniformRadius(19.0));
+    m_monitorSwitcherHost.Padding(LiquidGlass::UniformThickness(3.0));
+    m_monitorSwitcherHost.BorderThickness(LiquidGlass::UniformThickness(1.0));
+    m_monitorSwitcherHost.Visibility(Visibility::Collapsed);
+    m_contentStack.Children().Append(m_monitorSwitcherHost);
 
     // 3. 跨机文件粘贴 / 实时传输常驻卡、未配置空态引导卡 & 蓝牙修复/告警横幅
     m_transferBannerHost = Border();
@@ -512,7 +511,9 @@ void MainWindow::BuildUi()
         });
     if (m_audioMixerDeck)
     {
-        m_audioMixerDeck->OnOpenAudioSettings = [this]() {
+        auto alive = m_alive;
+        m_audioMixerDeck->OnOpenAudioSettings = [this, alive]() {
+            if (!*alive) return;
             HidePanel();
             if (OnOpenAudioSettings)
             {
@@ -521,6 +522,14 @@ void MainWindow::BuildUi()
             else if (OnOpenSettings)
             {
                 OnOpenSettings();
+            }
+        };
+        m_audioMixerDeck->OnLayoutChanged = [this, alive]() {
+            if (!*alive) return;
+            ResizeToFitContent();
+            if (m_appWindow && m_appWindow.IsVisible())
+            {
+                PositionPanel();
             }
         };
     }
@@ -755,38 +764,26 @@ UIElement MainWindow::BuildSourceCard()
     rightHead.Spacing(6.0);
     rightHead.VerticalAlignment(VerticalAlignment::Center);
 
-    // 多屏同步胶囊开关（>= 2 台时显示）
+    // 多屏同步纯图标胶囊开关（>= 2 台时显示，完整说明放悬浮提示）
     m_syncToggleBorder = Border();
-    m_syncToggleBorder.Height(24.0);
-    m_syncToggleBorder.CornerRadius(LiquidGlass::UniformRadius(12.0));
-    m_syncToggleBorder.Padding(Thickness{ 8.5, 0.0, 8.5, 0.0 });
+    m_syncToggleBorder.Width(30.0);
+    m_syncToggleBorder.Height(26.0);
+    m_syncToggleBorder.CornerRadius(LiquidGlass::UniformRadius(13.0));
     m_syncToggleBorder.BorderThickness(LiquidGlass::UniformThickness(1.0));
     m_syncToggleBorder.VerticalAlignment(VerticalAlignment::Center);
     m_syncToggleBorder.Visibility(Visibility::Collapsed);
 
-    StackPanel syncInner;
-    syncInner.Orientation(Orientation::Horizontal);
-    syncInner.Spacing(4.0);
-    syncInner.VerticalAlignment(VerticalAlignment::Center);
-    syncInner.IsHitTestVisible(false);
-
     m_syncToggleIcon = FontIcon();
     m_syncToggleIcon.FontFamily(LiquidGlass::IconFontFamily());
-    m_syncToggleIcon.Glyph(L"\uE71B");
-    m_syncToggleIcon.FontSize(10.5);
+    m_syncToggleIcon.Glyph(L"\uE7F4");
+    m_syncToggleIcon.FontSize(13.0);
+    m_syncToggleIcon.HorizontalAlignment(HorizontalAlignment::Center);
     m_syncToggleIcon.VerticalAlignment(VerticalAlignment::Center);
-    syncInner.Children().Append(m_syncToggleIcon);
+    m_syncToggleIcon.IsHitTestVisible(false);
 
-    m_syncToggleText = TextBlock();
-    m_syncToggleText.Text(L"多屏同步");
-    m_syncToggleText.FontSize(11.5);
-    m_syncToggleText.VerticalAlignment(VerticalAlignment::Center);
-    syncInner.Children().Append(m_syncToggleText);
-
-    m_syncToggleBorder.Child(syncInner);
-    Automation::AutomationProperties::SetName(m_syncToggleBorder, L"多屏同步切源");
-    ToolTipService::SetToolTip(m_syncToggleBorder,
-        box_value(L"开启后，点击信号源将同时切换所有在线显示器"));
+    m_syncToggleBorder.Child(m_syncToggleIcon);
+    Automation::AutomationProperties::SetName(m_syncToggleBorder, L"多屏同步切换信号源");
+    ToolTipService::SetToolTip(m_syncToggleBorder, box_value(L"多屏同步切换信号源"));
 
     BindInteractiveBorder(
         m_syncToggleBorder,
@@ -1152,7 +1149,7 @@ UIElement MainWindow::BuildSlidersCard()
             int maxVol = std::max(1, m_state.maximum);
             int target = std::clamp(static_cast<int>(std::lround(value)), 0, maxVol);
             ULONGLONG now = GetTickCount64();
-            if (target != m_lastVolumeSentValue && (now - m_lastVolumeSendTick) >= 80ULL)
+            if (target != m_lastVolumeSentValue && (m_lastVolumeSendTick == 0ULL || (now - m_lastVolumeSendTick) >= 50ULL))
             {
                 m_lastVolumeSendTick = now;
                 m_lastVolumeSentValue = target;
@@ -1662,39 +1659,27 @@ UIElement MainWindow::BuildDisplayCard()
     Grid::SetColumn(leftHead, 0);
     header.Children().Append(leftHead);
 
-    // 「⇄ 互换对应」胶囊按钮
+    // 「⇄ 互换对应」纯图标胶囊按钮（\uE8AB + Hover 悬浮提示）
     m_swapButtonBorder = Border();
-    m_swapButtonBorder.Height(24.0);
-    m_swapButtonBorder.CornerRadius(LiquidGlass::UniformRadius(12.0));
-    m_swapButtonBorder.Padding(Thickness{ 10.0, 0.0, 10.0, 0.0 });
+    m_swapButtonBorder.Width(28.0);
+    m_swapButtonBorder.Height(26.0);
+    m_swapButtonBorder.CornerRadius(LiquidGlass::UniformRadius(13.0));
     m_swapButtonBorder.BorderThickness(LiquidGlass::UniformThickness(1.0));
     m_swapButtonBorder.VerticalAlignment(VerticalAlignment::Center);
     m_swapButtonBorder.Visibility(Visibility::Collapsed);
 
-    StackPanel swapInner;
-    swapInner.Orientation(Orientation::Horizontal);
-    swapInner.Spacing(4.0);
-    swapInner.VerticalAlignment(VerticalAlignment::Center);
-    swapInner.IsHitTestVisible(false);
-
     m_swapButtonIcon = FontIcon();
     m_swapButtonIcon.FontFamily(LiquidGlass::IconFontFamily());
     m_swapButtonIcon.Glyph(L"\uE8AB");
-    m_swapButtonIcon.FontSize(11.0);
+    m_swapButtonIcon.FontSize(12.5);
+    m_swapButtonIcon.HorizontalAlignment(HorizontalAlignment::Center);
     m_swapButtonIcon.VerticalAlignment(VerticalAlignment::Center);
-    swapInner.Children().Append(m_swapButtonIcon);
+    m_swapButtonIcon.IsHitTestVisible(false);
 
-    m_swapButtonText = TextBlock();
-    m_swapButtonText.Text(L"互换对应");
-    m_swapButtonText.FontSize(11.5);
-    m_swapButtonText.FontWeight(FontWeights::SemiBold());
-    m_swapButtonText.VerticalAlignment(VerticalAlignment::Center);
-    swapInner.Children().Append(m_swapButtonText);
-
-    m_swapButtonBorder.Child(swapInner);
+    m_swapButtonBorder.Child(m_swapButtonIcon);
     Automation::AutomationProperties::SetName(m_swapButtonBorder, L"互换两台显示器屏幕对应关系");
     ToolTipService::SetToolTip(m_swapButtonBorder,
-        box_value(L"两台显示器对应反了？点击一键互换物理屏幕对应关系"));
+        box_value(L"互换两台显示器屏幕对应关系"));
 
     BindInteractiveBorder(
         m_swapButtonBorder,
@@ -1714,38 +1699,26 @@ UIElement MainWindow::BuildDisplayCard()
     displayHeaderActions.Spacing(6.0);
     displayHeaderActions.VerticalAlignment(VerticalAlignment::Center);
 
-    // 「[校准排列]」快捷胶囊 + 多屏识别按钮
+    // 识别全部屏幕 + 校准多屏物理排列（纯图标胶囊 + Hover 悬浮提示）
     {
         auto& p1 = P1ExtrasMap()[this];
 
         p1.identifyAllPill = Border();
-        p1.identifyAllPill.Height(24.0);
-        p1.identifyAllPill.CornerRadius(LiquidGlass::UniformRadius(12.0));
-        p1.identifyAllPill.Padding(Thickness{ 8.0, 0.0, 8.0, 0.0 });
+        p1.identifyAllPill.Width(28.0);
+        p1.identifyAllPill.Height(26.0);
+        p1.identifyAllPill.CornerRadius(LiquidGlass::UniformRadius(13.0));
         p1.identifyAllPill.BorderThickness(LiquidGlass::UniformThickness(1.0));
         p1.identifyAllPill.VerticalAlignment(VerticalAlignment::Center);
 
-        StackPanel idInner;
-        idInner.Orientation(Orientation::Horizontal);
-        idInner.Spacing(4.0);
-        idInner.VerticalAlignment(VerticalAlignment::Center);
-        idInner.IsHitTestVisible(false);
-
         p1.identifyAllIcon = FontIcon();
         p1.identifyAllIcon.FontFamily(LiquidGlass::IconFontFamily());
-        p1.identifyAllIcon.Glyph(L"\uE7F4");
-        p1.identifyAllIcon.FontSize(10.5);
+        p1.identifyAllIcon.Glyph(L"\uE946");
+        p1.identifyAllIcon.FontSize(12.5);
+        p1.identifyAllIcon.HorizontalAlignment(HorizontalAlignment::Center);
         p1.identifyAllIcon.VerticalAlignment(VerticalAlignment::Center);
-        idInner.Children().Append(p1.identifyAllIcon);
+        p1.identifyAllIcon.IsHitTestVisible(false);
 
-        p1.identifyAllText = TextBlock();
-        p1.identifyAllText.Text(L"识别");
-        p1.identifyAllText.FontSize(11.0);
-        p1.identifyAllText.FontWeight(FontWeights::SemiBold());
-        p1.identifyAllText.VerticalAlignment(VerticalAlignment::Center);
-        idInner.Children().Append(p1.identifyAllText);
-
-        p1.identifyAllPill.Child(idInner);
+        p1.identifyAllPill.Child(p1.identifyAllIcon);
         Automation::AutomationProperties::SetName(p1.identifyAllPill, L"识别全部屏幕");
         ToolTipService::SetToolTip(p1.identifyAllPill, box_value(L"在全部物理屏幕同时弹出独立识别卡"));
         BindInteractiveBorder(
@@ -1766,35 +1739,23 @@ UIElement MainWindow::BuildDisplayCard()
         displayHeaderActions.Children().Append(p1.identifyAllPill);
 
         p1.calibratePill = Border();
-        p1.calibratePill.Height(24.0);
-        p1.calibratePill.CornerRadius(LiquidGlass::UniformRadius(12.0));
-        p1.calibratePill.Padding(Thickness{ 9.0, 0.0, 9.0, 0.0 });
+        p1.calibratePill.Width(28.0);
+        p1.calibratePill.Height(26.0);
+        p1.calibratePill.CornerRadius(LiquidGlass::UniformRadius(13.0));
         p1.calibratePill.BorderThickness(LiquidGlass::UniformThickness(1.0));
         p1.calibratePill.VerticalAlignment(VerticalAlignment::Center);
 
-        StackPanel calInner;
-        calInner.Orientation(Orientation::Horizontal);
-        calInner.Spacing(4.0);
-        calInner.VerticalAlignment(VerticalAlignment::Center);
-        calInner.IsHitTestVisible(false);
-
         p1.calibrateIcon = FontIcon();
         p1.calibrateIcon.FontFamily(LiquidGlass::IconFontFamily());
-        p1.calibrateIcon.Glyph(L"\uE740");
-        p1.calibrateIcon.FontSize(10.5);
+        p1.calibrateIcon.Glyph(L"\uE7F4");
+        p1.calibrateIcon.FontSize(12.5);
+        p1.calibrateIcon.HorizontalAlignment(HorizontalAlignment::Center);
         p1.calibrateIcon.VerticalAlignment(VerticalAlignment::Center);
-        calInner.Children().Append(p1.calibrateIcon);
+        p1.calibrateIcon.IsHitTestVisible(false);
 
-        p1.calibrateText = TextBlock();
-        p1.calibrateText.Text(L"校准排列");
-        p1.calibrateText.FontSize(11.0);
-        p1.calibrateText.FontWeight(FontWeights::SemiBold());
-        p1.calibrateText.VerticalAlignment(VerticalAlignment::Center);
-        calInner.Children().Append(p1.calibrateText);
-
-        p1.calibratePill.Child(calInner);
-        Automation::AutomationProperties::SetName(p1.calibratePill, L"校准排列");
-        ToolTipService::SetToolTip(p1.calibratePill, box_value(L"多屏实屏标尺校准，或在设置中调整屏幕排列"));
+        p1.calibratePill.Child(p1.calibrateIcon);
+        Automation::AutomationProperties::SetName(p1.calibratePill, L"校准多屏物理排列");
+        ToolTipService::SetToolTip(p1.calibratePill, box_value(L"校准多屏物理排列"));
         BindInteractiveBorder(
             p1.calibratePill,
             m_alive,
@@ -1851,17 +1812,20 @@ UIElement MainWindow::BuildQuietFooter()
     footer.Children().Append(m_footerBrandText);
 
     m_exitButtonBorder = Border();
-    m_exitButtonBorder.Background(Ui::Brush(Ui::Rgba(0, 0, 0, 0)));
-    m_exitButtonBorder.CornerRadius(LiquidGlass::UniformRadius(10.0));
-    m_exitButtonBorder.Padding(Thickness{ 8.0, 4.0, 8.0, 4.0 });
+    m_exitButtonBorder.Width(30.0);
+    m_exitButtonBorder.Height(26.0);
+    m_exitButtonBorder.CornerRadius(LiquidGlass::UniformRadius(13.0));
+    m_exitButtonBorder.BorderThickness(LiquidGlass::UniformThickness(1.0));
     m_exitButtonBorder.VerticalAlignment(VerticalAlignment::Center);
 
-    m_exitButtonText = TextBlock();
-    m_exitButtonText.Text(L"退出");
-    m_exitButtonText.FontSize(12.0);
-    m_exitButtonText.FontWeight(FontWeights::Medium());
-    m_exitButtonText.IsHitTestVisible(false);
-    m_exitButtonBorder.Child(m_exitButtonText);
+    m_exitButtonIcon = FontIcon();
+    m_exitButtonIcon.FontFamily(LiquidGlass::IconFontFamily());
+    m_exitButtonIcon.Glyph(L"\uE7E8");
+    m_exitButtonIcon.FontSize(12.5);
+    m_exitButtonIcon.HorizontalAlignment(HorizontalAlignment::Center);
+    m_exitButtonIcon.VerticalAlignment(VerticalAlignment::Center);
+    m_exitButtonIcon.IsHitTestVisible(false);
+    m_exitButtonBorder.Child(m_exitButtonIcon);
 
     Automation::AutomationProperties::SetName(m_exitButtonBorder, L"退出 MiDisplay");
     ToolTipService::SetToolTip(m_exitButtonBorder, box_value(L"退出 MiDisplay"));
@@ -1921,8 +1885,8 @@ void MainWindow::ApplyPalette()
     if (m_titleText) m_titleText.Foreground(Ui::Brush(m_palette.Ink));
     RebuildHeaderButtons();
 
-    // SegmentedCapsule
-    m_monitorSwitcher.ApplyPalette(m_palette);
+    // 多屏分段玻璃胶囊
+    UpdateMonitorSwitcher(true);
 
     // 空态引导卡
     LiquidGlass::ApplyAirCardPalette(m_emptyCard, m_palette);
@@ -2207,9 +2171,11 @@ void MainWindow::ApplyState()
                 p1.softDisconnectText.Text(softDisc ? L"恢复此屏输出" : L"软断开此屏");
             }
         }
-        if (p1.calibrateText)
+        if (p1.calibratePill)
         {
-            p1.calibrateText.Text(m_state.screenCalibrationActive ? L"结束校准" : L"校准排列");
+            ToolTipService::SetToolTip(
+                p1.calibratePill,
+                box_value(m_state.screenCalibrationActive ? L"结束多屏物理排列校准" : L"校准多屏物理排列"));
         }
     }
 
@@ -2386,58 +2352,148 @@ void MainWindow::UpdateHeader()
 
 void MainWindow::UpdateMonitorSwitcher(bool force)
 {
-    auto root = m_monitorSwitcher.Root();
-    if (!root)
+    if (!m_monitorSwitcherHost)
     {
         return;
     }
 
-    int count = std::clamp(m_state.monitorCount, 0, TrayProtocol::MaxMonitors);
+    int const count = std::clamp(m_state.monitorCount, 0, TrayProtocol::MaxMonitors);
     if (count < 2)
     {
-        root.Visibility(Visibility::Collapsed);
+        m_monitorSwitcherHost.Visibility(Visibility::Collapsed);
         if (!m_lastMonitorSig.empty())
         {
             m_lastMonitorSig.clear();
+            m_lastMonitorSelected = -1;
+            m_monitorSwitcherHost.Child(nullptr);
         }
         return;
     }
 
-    root.Visibility(Visibility::Visible);
-    int selectedIdx = std::clamp(m_state.selectedMonitor, 0, count - 1);
+    m_monitorSwitcherHost.Visibility(Visibility::Visible);
+    int const selectedIdx = std::clamp(m_state.selectedMonitor, 0, count - 1);
+    int const physCount = std::clamp(m_state.physicalDisplayCount, 0, TrayProtocol::MaxMonitors);
 
     std::vector<MonitorSignatureItem> sig;
     sig.reserve(static_cast<size_t>(count));
     for (int i = 0; i < count; ++i)
     {
-        std::wstring name(m_state.monitors[i].name);
+        auto const& mon = m_state.monitors[i];
+        std::wstring name(mon.name);
         if (name.empty())
         {
             name = L"显示器 " + std::to_wstring(i + 1);
         }
-        sig.push_back(MonitorSignatureItem{ std::move(name), m_state.monitors[i].online });
+        bool isPortrait = false;
+        if (mon.stableKey[0] != L'\0')
+        {
+            for (int p = 0; p < physCount; ++p)
+            {
+                if (std::wcscmp(m_state.physicalDisplays[p].stableKey, mon.stableKey) == 0)
+                {
+                    isPortrait = m_state.physicalDisplays[p].isPortrait;
+                    break;
+                }
+            }
+        }
+        sig.push_back(MonitorSignatureItem{ std::move(name), mon.online, mon.isBuiltin, isPortrait });
     }
 
-    if (force || sig != m_lastMonitorSig)
+    if (!force && sig == m_lastMonitorSig && selectedIdx == m_lastMonitorSelected && m_dark == m_lastMonitorDark)
     {
-        m_lastMonitorSig = sig;
-        std::vector<LiquidGlass::SegmentedCapsule::Item> items;
-        items.reserve(sig.size());
-        for (auto const& s : sig)
+        return;
+    }
+    m_lastMonitorSig = sig;
+    m_lastMonitorSelected = selectedIdx;
+    m_lastMonitorDark = m_dark;
+
+    m_monitorSwitcherHost.Background(Ui::Brush(m_palette.GlassFill));
+    m_monitorSwitcherHost.BorderBrush(LiquidGlass::CreateGlassRimBrush(m_palette));
+
+    Grid grid;
+    grid.ColumnSpacing(2.0);
+    bool const iconOnly = (count >= 3);
+    auto const hoverWash = Ui::WithAlpha(m_palette.Ink, m_palette.IsDark ? 0.08 : 0.05);
+    auto const transparent = Ui::Rgba(0, 0, 0, 0);
+
+    for (int i = 0; i < count; ++i)
+    {
+        AddColumn(grid, GridUnitType::Star, 1.0);
+        auto const& item = sig[static_cast<size_t>(i)];
+        bool const selected = (i == selectedIdx);
+
+        Border pill;
+        pill.Height(30.0);
+        pill.CornerRadius(LiquidGlass::UniformRadius(15.0));
+        pill.Padding(Thickness{ iconOnly ? 6.0 : 10.0, 0.0, iconOnly ? 6.0 : 10.0, 0.0 });
+        pill.HorizontalAlignment(HorizontalAlignment::Stretch);
+        pill.VerticalAlignment(VerticalAlignment::Center);
+        pill.Background(Ui::Brush(selected ? m_palette.InkCapsuleFill : transparent));
+
+        StackPanel inner;
+        inner.Orientation(Orientation::Horizontal);
+        inner.Spacing(5.0);
+        inner.HorizontalAlignment(HorizontalAlignment::Center);
+        inner.VerticalAlignment(VerticalAlignment::Center);
+        inner.IsHitTestVisible(false);
+
+        XamlEllipse dot;
+        dot.Width(6.0);
+        dot.Height(6.0);
+        dot.Fill(Ui::Brush(item.online ? m_palette.Jade : m_palette.Titanium2));
+        dot.VerticalAlignment(VerticalAlignment::Center);
+        inner.Children().Append(dot);
+
+        UiPalette iconPal = m_palette;
+        iconPal.Ink = selected ? m_palette.InkCapsuleText : m_palette.Titanium;
+        inner.Children().Append(LiquidGlass::CreateMonitorOrientationIcon(
+            item.isBuiltin, item.isPortrait, selected, iconPal, 18.0));
+
+        if (!iconOnly)
         {
-            items.push_back(LiquidGlass::SegmentedCapsule::Item{
-                s.name,
-                true,
-                s.online,
-                s.name + (s.online ? L"（在线）" : L"（离线）")
-            });
+            TextBlock text;
+            text.Text(hstring(item.name));
+            text.FontSize(12.5);
+            text.FontWeight(selected ? FontWeights::SemiBold() : FontWeights::Medium());
+            text.Foreground(Ui::Brush(selected ? m_palette.InkCapsuleText : m_palette.Titanium));
+            text.TextTrimming(TextTrimming::CharacterEllipsis);
+            text.MaxLines(1);
+            text.VerticalAlignment(VerticalAlignment::Center);
+            inner.Children().Append(text);
         }
-        m_monitorSwitcher.SetItems(std::move(items), selectedIdx);
+
+        pill.Child(inner);
+
+        std::wstring tip = item.name + (item.online ? L"（在线）" : L"（离线）");
+        Automation::AutomationProperties::SetName(pill, hstring(tip));
+        ToolTipService::SetToolTip(pill, box_value(hstring(tip)));
+
+        if (!selected)
+        {
+            auto weakPill = winrt::make_weak(pill);
+            BindInteractiveBorder(
+                pill,
+                m_alive,
+                nullptr,
+                [weakPill, hoverWash, transparent](bool hovered, bool pressed) {
+                    if (auto strong = weakPill.get())
+                    {
+                        strong.Background(Ui::Brush(hovered ? hoverWash : transparent));
+                        strong.Opacity(pressed ? 0.80 : 1.0);
+                    }
+                },
+                [this, i]() {
+                    m_volumeDragging = false;
+                    m_backlightDragging = false;
+                    m_send(TrayProtocol::Command::SelectMonitor, i);
+                });
+        }
+
+        Grid::SetColumn(pill, i);
+        grid.Children().Append(pill);
     }
-    else if (m_monitorSwitcher.SelectedIndex() != selectedIdx)
-    {
-        m_monitorSwitcher.SetSelectedIndex(selectedIdx, false);
-    }
+
+    m_monitorSwitcherHost.Child(grid);
 }
 
 void MainWindow::RebuildTransferBannerIfNeeded(bool force)
@@ -3145,7 +3201,7 @@ void MainWindow::RebuildBleBannerIfNeeded(bool force)
 
 void MainWindow::UpdateSyncToggleVisual()
 {
-    if (!m_syncToggleBorder || !m_syncToggleIcon || !m_syncToggleText)
+    if (!m_syncToggleBorder || !m_syncToggleIcon)
     {
         return;
     }
@@ -3156,21 +3212,18 @@ void MainWindow::UpdateSyncToggleVisual()
         m_syncToggleBorder.Background(Ui::Brush(m_palette.InkCapsuleFill));
         m_syncToggleBorder.BorderBrush(Ui::Brush(Ui::Rgba(0, 0, 0, 0)));
         m_syncToggleBorder.Opacity(m_syncTogglePressed ? 0.80 : (m_syncToggleHovered ? 0.94 : 1.0));
-        auto fg = Ui::Brush(m_palette.InkCapsuleText);
-        m_syncToggleIcon.Foreground(fg);
-        m_syncToggleText.Foreground(fg);
-        m_syncToggleText.FontWeight(FontWeights::SemiBold());
+        m_syncToggleIcon.Foreground(Ui::Brush(m_palette.InkCapsuleText));
     }
     else
     {
         m_syncToggleBorder.Background(Ui::Brush(m_syncToggleHovered ? m_palette.TileHover : m_palette.Tile));
         m_syncToggleBorder.BorderBrush(Ui::Brush(m_palette.Hairline));
         m_syncToggleBorder.Opacity(m_syncTogglePressed ? 0.82 : 1.0);
-        auto fg = Ui::Brush(m_palette.Titanium);
-        m_syncToggleIcon.Foreground(fg);
-        m_syncToggleText.Foreground(fg);
-        m_syncToggleText.FontWeight(FontWeights::Medium());
+        m_syncToggleIcon.Foreground(Ui::Brush(m_palette.Titanium));
     }
+    ToolTipService::SetToolTip(
+        m_syncToggleBorder,
+        box_value(active ? L"多屏同步切换信号源（已开启）" : L"多屏同步切换信号源（未开启）"));
 }
 
 void MainWindow::UpdateStatusPillIfNeeded(bool force)
@@ -3180,19 +3233,69 @@ void MainWindow::UpdateStatusPillIfNeeded(bool force)
         return;
     }
     std::wstring badge = FormatShortChannelBadge();
+    auto const channel = m_state.activeChannel;
     if (!force && m_statusPillInitialized &&
         badge == m_lastStatusPillText &&
+        channel == m_lastStatusPillChannel &&
         m_state.online == m_lastStatusPillOnline &&
         m_dark == m_lastStatusPillDark)
     {
         return;
     }
     m_lastStatusPillText = badge;
+    m_lastStatusPillChannel = channel;
     m_lastStatusPillOnline = m_state.online;
     m_lastStatusPillDark = m_dark;
     m_statusPillInitialized = true;
 
-    m_statusPillHost.Child(LiquidGlass::CreateStatusPill(badge, m_state.online, m_palette, false));
+    wchar_t const* transportGlyph = L"\uE7F4";
+    switch (channel)
+    {
+    case TrayProtocol::TransportChannel::Bluetooth: transportGlyph = L"\uE702"; break;
+    case TrayProtocol::TransportChannel::Adb: transportGlyph = L"\uE88E"; break;
+    case TrayProtocol::TransportChannel::Ddc: transportGlyph = L"\uE7F4"; break;
+    case TrayProtocol::TransportChannel::AlphaOverlay: transportGlyph = L"\uE708"; break;
+    case TrayProtocol::TransportChannel::BuiltinWmi: transportGlyph = L"\uE7F8"; break;
+    case TrayProtocol::TransportChannel::SoftwareGamma: transportGlyph = L"\uE706"; break;
+    case TrayProtocol::TransportChannel::None:
+    default:
+        transportGlyph = (m_state.selectedBackend == TrayProtocol::DisplayBackend::Smart) ? L"\uE702" : L"\uE7F4";
+        break;
+    }
+
+    Border pill;
+    pill.Height(26.0);
+    pill.CornerRadius(LiquidGlass::UniformRadius(13.0));
+    pill.Padding(Thickness{ 8.0, 0.0, 8.0, 0.0 });
+    pill.Background(Ui::Brush(m_state.online ? m_palette.JadeWash : m_palette.Tile));
+    pill.VerticalAlignment(VerticalAlignment::Center);
+
+    StackPanel row;
+    row.Orientation(Orientation::Horizontal);
+    row.Spacing(5.0);
+    row.VerticalAlignment(VerticalAlignment::Center);
+    row.IsHitTestVisible(false);
+
+    FontIcon icon;
+    icon.FontFamily(LiquidGlass::IconFontFamily());
+    icon.Glyph(hstring(transportGlyph));
+    icon.FontSize(12.5);
+    icon.Foreground(Ui::Brush(m_state.online ? m_palette.JadeText : m_palette.Titanium));
+    icon.VerticalAlignment(VerticalAlignment::Center);
+    row.Children().Append(icon);
+
+    XamlEllipse dot;
+    dot.Width(6.0);
+    dot.Height(6.0);
+    dot.Fill(Ui::Brush(m_state.online ? m_palette.Jade : m_palette.Titanium2));
+    dot.VerticalAlignment(VerticalAlignment::Center);
+    row.Children().Append(dot);
+
+    pill.Child(row);
+    std::wstring tip = L"连接状态：" + badge;
+    Automation::AutomationProperties::SetName(pill, hstring(tip));
+    ToolTipService::SetToolTip(pill, box_value(hstring(tip)));
+    m_statusPillHost.Child(pill);
 }
 
 void MainWindow::UpdateSourceTiles()
@@ -3920,30 +4023,42 @@ void MainWindow::RebuildDisplayListIfNeeded(bool force)
         if (!item.isBuiltin && (count >= 2 || physSlot.isSoftDisconnected))
         {
             Border sdBtn;
-            sdBtn.CornerRadius(LiquidGlass::UniformRadius(10.0));
-            sdBtn.Padding(Thickness{ 7.0, 3.0, 7.0, 3.0 });
+            sdBtn.Width(28.0);
+            sdBtn.Height(26.0);
+            sdBtn.CornerRadius(LiquidGlass::UniformRadius(13.0));
             sdBtn.Background(Ui::Brush(physSlot.isSoftDisconnected ? m_palette.InkCapsuleFill : m_palette.Tile));
             sdBtn.BorderThickness(LiquidGlass::UniformThickness(1.0));
             sdBtn.BorderBrush(Ui::Brush(physSlot.isSoftDisconnected ? m_palette.InkCapsuleFill : m_palette.Hairline));
             sdBtn.VerticalAlignment(VerticalAlignment::Center);
 
-            TextBlock sdTxt;
-            sdTxt.Text(physSlot.isSoftDisconnected ? L"恢复" : L"断开");
-            sdTxt.FontSize(10.5);
-            sdTxt.FontWeight(FontWeights::SemiBold());
-            sdTxt.Foreground(Ui::Brush(physSlot.isSoftDisconnected ? m_palette.InkCapsuleText : m_palette.Titanium));
-            sdBtn.Child(sdTxt);
-            ToolTipService::SetToolTip(sdBtn, box_value(physSlot.isSoftDisconnected ? L"恢复此屏幕 CCD 输出" : L"临时软断开此屏幕（保留布局）"));
+            FontIcon sdIcon;
+            sdIcon.FontFamily(LiquidGlass::IconFontFamily());
+            sdIcon.Glyph(L"\uE7E8");
+            sdIcon.FontSize(12.0);
+            sdIcon.Foreground(Ui::Brush(physSlot.isSoftDisconnected ? m_palette.InkCapsuleText : m_palette.Titanium));
+            sdIcon.HorizontalAlignment(HorizontalAlignment::Center);
+            sdIcon.VerticalAlignment(VerticalAlignment::Center);
+            sdIcon.IsHitTestVisible(false);
+            sdBtn.Child(sdIcon);
 
-            auto sdCopy = sdBtn;
+            std::wstring sdTip = physSlot.isSoftDisconnected
+                ? L"恢复此屏幕 CCD 输出"
+                : L"临时软断开此屏幕（保留布局）";
+            Automation::AutomationProperties::SetName(sdBtn, hstring(sdTip));
+            ToolTipService::SetToolTip(sdBtn, box_value(hstring(sdTip)));
+
+            auto weakSd = winrt::make_weak(sdBtn);
             bool isDisc = physSlot.isSoftDisconnected;
             BindInteractiveBorder(
                 sdBtn,
                 m_alive,
                 nullptr,
-                [this, sdCopy, isDisc](bool hovered, bool pressed) {
-                    if (!isDisc) sdCopy.Background(Ui::Brush(hovered ? m_palette.TileHover : m_palette.Tile));
-                    sdCopy.Opacity(pressed ? 0.75 : 1.0);
+                [this, weakSd, isDisc](bool hovered, bool pressed) {
+                    if (auto sdCopy = weakSd.get())
+                    {
+                        if (!isDisc) sdCopy.Background(Ui::Brush(hovered ? m_palette.TileHover : m_palette.Tile));
+                        sdCopy.Opacity(pressed ? 0.75 : 1.0);
+                    }
                 },
                 [this, idx] {
                     m_send(TrayProtocol::Command::ToggleDisplaySoftDisconnect, 100 + idx);
@@ -3971,7 +4086,6 @@ void MainWindow::UpdateSwapButtonVisual()
             p1.identifyAllPill.Opacity(p1.identifyAllPressed ? 0.80 : 1.0);
         }
         if (p1.identifyAllIcon) p1.identifyAllIcon.Foreground(Ui::Brush(m_palette.Ink));
-        if (p1.identifyAllText) p1.identifyAllText.Foreground(Ui::Brush(m_palette.Ink));
 
         bool const calActive = m_state.screenCalibrationActive;
         if (p1.calibratePill)
@@ -3982,29 +4096,30 @@ void MainWindow::UpdateSwapButtonVisual()
             p1.calibratePill.BorderBrush(Ui::Brush(calActive ? m_palette.InkCapsuleFill : m_palette.Hairline));
             p1.calibratePill.Opacity(p1.calibratePressed ? 0.80 : 1.0);
         }
-        auto calFg = Ui::Brush(calActive ? m_palette.InkCapsuleText : m_palette.Ink);
-        if (p1.calibrateIcon) p1.calibrateIcon.Foreground(calFg);
-        if (p1.calibrateText) p1.calibrateText.Foreground(calFg);
+        if (p1.calibrateIcon)
+        {
+            p1.calibrateIcon.Foreground(Ui::Brush(calActive ? m_palette.InkCapsuleText : m_palette.Ink));
+        }
     }
-    if (!m_swapButtonBorder || !m_swapButtonIcon || !m_swapButtonText)
+    if (!m_swapButtonBorder || !m_swapButtonIcon)
     {
         return;
     }
     m_swapButtonBorder.Background(Ui::Brush(m_swapHovered ? m_palette.TileHover : m_palette.Tile));
     m_swapButtonBorder.BorderBrush(Ui::Brush(m_palette.Hairline));
     m_swapButtonBorder.Opacity(m_swapPressed ? 0.80 : 1.0);
-    auto fg = Ui::Brush(m_palette.Ink);
-    m_swapButtonIcon.Foreground(fg);
-    m_swapButtonText.Foreground(fg);
+    m_swapButtonIcon.Foreground(Ui::Brush(m_palette.Ink));
 }
 
 void MainWindow::UpdateExitButtonVisual()
 {
-    if (!m_exitButtonBorder || !m_exitButtonText)
+    if (!m_exitButtonBorder || !m_exitButtonIcon)
     {
         return;
     }
-    m_exitButtonText.Foreground(Ui::Brush(m_exitHovered ? m_palette.Ember : m_palette.Titanium));
+    m_exitButtonBorder.Background(Ui::Brush(m_exitHovered ? m_palette.EmberWash : m_palette.Tile));
+    m_exitButtonBorder.BorderBrush(Ui::Brush(m_exitHovered ? Ui::WithAlpha(m_palette.Ember, 0.35) : m_palette.Hairline));
+    m_exitButtonIcon.Foreground(Ui::Brush(m_exitHovered ? m_palette.Ember : m_palette.Titanium));
     m_exitButtonBorder.Opacity(m_exitPressed ? 0.72 : 1.0);
 }
 
