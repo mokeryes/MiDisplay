@@ -5,6 +5,7 @@ pub mod aec3;
 pub mod asrc;
 pub mod calibrator;
 pub mod codec;
+pub mod opus_ffi;
 pub mod playout;
 pub mod ring;
 pub mod sync_fsm;
@@ -18,15 +19,26 @@ pub use calibrator::{
     RelativeCalibrationResult,
 };
 pub use codec::{
-    decode_mda1_pcm16_packet, decode_mda2_pcm16_packet, decode_pcm16le_to_f32,
-    encode_mda1_pcm16_packet, encode_mda2_pcm16_packet, encode_pcm16le_f32, flush_denormal,
-    flush_denormals_in_place, mda2_nonce_96, CodecError, DtxAction, DtxDetector, DtxState,
-    Mda1FrameHeader, Pcm16LeCodec, VerFlagsCodec, CODEC_ID_PCM16LE, MIC_AUDIO_CHANNELS,
-    MIC_AUDIO_FRAME_SAMPLES, MIC_AUDIO_PCM16_BYTES, SAMPLE_RATE_HZ,
-    STREAM_KIND_GLOBAL_ACTIVE_MIC, STREAM_KIND_HOST_SYSTEM_AUDIO, SYNC_FLAG_CHIRP_CAL_PROBE,
-    SYNC_FLAG_EPOCH_MARKER, SYNC_FLAG_MODE_GROUP, SYNC_FLAG_REDUNDANT_PREV,
-    SYNC_FLAG_STEP_CROSSFADE, SYNC_FLAG_SYNC_VALID, SYS_AUDIO_CHANNELS, SYS_AUDIO_FRAME_SAMPLES,
-    SYS_AUDIO_PCM16_BYTES,
+    decode_mda1_pcm16_packet, decode_mda2_opus_payload, decode_mda2_pcm16_packet,
+    decode_pcm16le_to_f32, encode_mda1_pcm16_packet, encode_mda2_opus_packet,
+    encode_mda2_pcm16_packet, encode_pcm16le_f32, flush_denormal, flush_denormals_in_place,
+    mda2_nonce_96, ActiveAudioCodec, AdaptiveAudioRx, AdaptiveAudioTx, AdaptiveCodecSelector,
+    CodecError, DecodedAudioFrame, DecodedAudioFrames, DecodedMda2OpusPayload, DtxAction,
+    DtxDetector, DtxState,
+    EncodedAudioPacket, EncodedAudioPackets, Mda1FrameHeader, OpusCeltCodec, Pcm16LeCodec,
+    VerFlagsCodec, CODEC_ID_OPUS, CODEC_ID_PCM16LE, MDA2_MAX_PACKET_BYTES,
+    MDA2_OPUS_MAX_PACKET_BYTES, MIC_AUDIO_CHANNELS, MIC_AUDIO_FRAME_SAMPLES,
+    MIC_AUDIO_PCM16_BYTES, OPUS_SWITCH_DOWN_HOLD_US, OPUS_SWITCH_DOWN_JITTER_US,
+    OPUS_SWITCH_DOWN_LOSS_PCT, OPUS_SWITCH_UP_HOLD_US, OPUS_SWITCH_UP_JITTER_US,
+    OPUS_SWITCH_UP_LOSS_PCT, SAMPLE_RATE_HZ, STREAM_KIND_GLOBAL_ACTIVE_MIC,
+    STREAM_KIND_HOST_SYSTEM_AUDIO, SYNC_FLAG_CHIRP_CAL_PROBE, SYNC_FLAG_EPOCH_MARKER,
+    SYNC_FLAG_MODE_GROUP, SYNC_FLAG_REDUNDANT_PREV, SYNC_FLAG_STEP_CROSSFADE,
+    SYNC_FLAG_SYNC_VALID, SYS_AUDIO_CHANNELS, SYS_AUDIO_FRAME_SAMPLES, SYS_AUDIO_PCM16_BYTES,
+};
+pub use opus_ffi::{
+    opus_decoder_state_size, opus_encoder_state_size, OpusCeltDecoder, OpusCeltEncoder, OpusError,
+    OPUS_ALGO_DELAY_US, OPUS_DEFAULT_BITRATE_BPS, OPUS_FRAME_SAMPLES_5MS, OPUS_LOOKAHEAD_SAMPLES,
+    OPUS_MAX_BITRATE_BPS, OPUS_MAX_FRAME_BYTES, OPUS_MIN_BITRATE_BPS, OPUS_SAMPLE_RATE_HZ,
 };
 pub use playout::{
     compute_bus_digital_gain, compute_effective_gain, EmergencyMuteDecision, EnqueueOutcome,

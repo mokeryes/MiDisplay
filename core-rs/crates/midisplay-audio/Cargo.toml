@@ -12,6 +12,8 @@ workspace = true
 default = []
 # Phase 1+ opt-in bundled C++17 WebRTC AEC3 compilation (off in Phase 0).
 bundled-aec3 = []
+# Phase 1.5 opt-in bundled pure C99 libopus 5 ms CELT static compilation.
+bundled-opus = []
 
 [dependencies]
 midisplay-clock.workspace = true
