@@ -436,9 +436,13 @@ MdStatus md_audio_update_endpoint_latency(MdCoreRuntime *handle,
 /**
  * Lock-free RT audio push for system loopback capture (`0` on null/overrun).
  *
+ * RT-safe: no locks, no heap allocation, no syscalls. The pushed frames are stamped with the
+ * *unified* capture time (`ClockReader::local_to_unified_us(host_mono_us)`).
+ *
  * # Safety
  * `ring` must come from `md_audio_register_local_endpoint` on a live runtime, and
- * `interleaved_lr` must contain at least `frames * channels` readable `f32` elements.
+ * `interleaved_lr` must contain at least `frames * channels` readable `f32` elements. Only one
+ * thread may push to a given ring at a time (single producer).
  */
 uint32_t md_audio_push_sys_capture_f32(const MdAudioCaptureRing *ring,
                                        const float *interleaved_lr,
@@ -457,7 +461,15 @@ uint32_t md_audio_push_mic_capture_f32(const MdAudioCaptureRing *ring,
                                        int64_t host_mono_us);
 
 /**
- * Lock-free RT audio render mixer (Phase 0 outputs clean zero silence with zero allocations).
+ * Lock-free RT audio render mixer.
+ *
+ * Drives the real lock-free `RtRenderState` of `endpoint_slot` (`LocalSyncDelayLine` + remote
+ * `MDA2` jitter buffers + `PiAsrcV2Resampler` + `SyncPlayoutFsm` budget + `LinearGainRamp` +
+ * `SoftKneeLimiter` + Log-Chirp injection). No locks, no heap allocation, no syscalls, no log
+ * callbacks. Outputs clean silence (`0.0f`) while no audio is available or when the slot is
+ * unknown / re-entered concurrently; `frames_written` always equals `frames`.
+ *
+ * `dac_output_mono_us` is the host monotonic time at which the first frame leaves the DAC.
  *
  * # Safety
  * `ctx` must come from `md_audio_register_local_endpoint` on a live runtime, and
@@ -525,6 +537,180 @@ void md_core_free_slice(MdByteSlice slice);
  * must be valid for `intent.payload_len` bytes when `payload_len > 0`.
  */
 MdStatus md_core_dispatch_intent(MdCoreRuntime *handle, const MdIntent *intent);
+
+/**
+ * Sets the user acoustic calibration offset `L_cal` (clamped to +/-250 ms) of an endpoint.
+ *
+ * # Safety
+ * `handle` must be a live `MdCoreRuntime` handle if non-null.
+ */
+MdStatus md_audio_set_endpoint_user_offset_us(MdCoreRuntime *handle,
+                                              uint32_t endpoint_slot,
+                                              int32_t user_offset_us);
+
+/**
+ * Sets the cascaded route gain `EffectiveGain(H -> O) = !muted(H) * !muted(O) * Vol(H) * Vol(O)`
+ * for audio originating from `source_host_short_id` on output `endpoint_slot`.
+ *
+ * When `hw_vol_controlled != 0` the output volume is applied by hardware (OS endpoint / BLE /
+ * ADB / DDC) so the digital bus applies the host volume only (no squared attenuation).
+ *
+ * # Safety
+ * `handle` must be a live `MdCoreRuntime` handle if non-null.
+ */
+MdStatus md_audio_set_route_gain(MdCoreRuntime *handle,
+                                 uint32_t source_host_short_id,
+                                 uint32_t endpoint_slot,
+                                 uint8_t host_vol_pct,
+                                 uint8_t host_muted,
+                                 uint8_t out_vol_pct,
+                                 uint8_t out_muted,
+                                 uint8_t hw_vol_controlled);
+
+/**
+ * Configures the sync playout group (active output count, worst remote budget in microseconds,
+ * Wi-Fi flag) and recomputes `D_group`, `sync_group_active` and the audio snapshot section.
+ *
+ * # Safety
+ * `handle` must be a live `MdCoreRuntime` handle if non-null.
+ */
+MdStatus md_audio_set_sync_group(MdCoreRuntime *handle,
+                                 uint32_t active_output_count,
+                                 uint32_t max_remote_budget_us,
+                                 uint8_t is_wifi);
+
+/**
+ * Pump-thread service (NOT real-time): drains the capture ring of `source_slot`, feeds the local
+ * synchronous render ring of `local_render_slot` (delaying the local speaker by `D_group` so it
+ * lines up with remote/Bluetooth outputs) and writes whole plaintext `MDA2` datagrams back to
+ * back into `out_mda2_buf` (each `40 + frame_samples * channels * 2` bytes; seal them with the
+ * media AEAD before sending). `*out_mda2_len` receives the number of bytes written.
+ *
+ * A `local_render_slot >= MD_MAX_AUDIO_ENDPOINTS` (for example `0xFFFFFFFF`) disables the local
+ * feed. `out_mda2_buf` may be NULL only when `out_mda2_cap == 0`.
+ *
+ * # Safety
+ * `handle` must be live; `out_mda2_buf` must be writable for `out_mda2_cap` bytes and
+ * `out_mda2_len` must be writable.
+ */
+MdStatus md_audio_pump_local_capture(MdCoreRuntime *handle,
+                                     uint32_t source_slot,
+                                     uint32_t local_render_slot,
+                                     uint8_t *out_mda2_buf,
+                                     size_t out_mda2_cap,
+                                     size_t *out_mda2_len);
+
+/**
+ * Net-thread service (NOT real-time): decodes one already authenticated/decrypted `MDA2` (or
+ * legacy `MDA1`) datagram, routes it by `(SourceHostShortId, StreamKind)` to a mixer source slot
+ * of `render_slot`, advances the sync-group controller and pushes the decoded stereo frames with
+ * their unified timestamp anchor into the endpoint's lock-free remote ring.
+ *
+ * # Safety
+ * `handle` must be live and `packet_ptr` must be readable for `packet_len` bytes.
+ */
+MdStatus md_audio_ingest_remote_packet(MdCoreRuntime *handle,
+                                       uint32_t render_slot,
+                                       const uint8_t *packet_ptr,
+                                       size_t packet_len,
+                                       int64_t now_mono_us);
+
+/**
+ * Arms a 20 ms Log-Chirp probe on output endpoint `render_slot` and starts a calibration run.
+ *
+ * # Safety
+ * `handle` must be a live `MdCoreRuntime` handle if non-null.
+ */
+MdStatus md_audio_start_chirp_calibration(MdCoreRuntime *handle, uint32_t render_slot);
+
+/**
+ * Feeds mono microphone samples for the running calibration; `capture_mono_us` is the host
+ * monotonic capture time of the first sample.
+ *
+ * # Safety
+ * `handle` must be live and `samples_mono_f32` readable for `frames` floats.
+ */
+MdStatus md_audio_feed_calibration_capture(MdCoreRuntime *handle,
+                                           const float *samples_mono_f32,
+                                           uint32_t frames,
+                                           int64_t capture_mono_us);
+
+/**
+ * Polls the calibration run. Returns `1` when finished (`*out_delay_us` = measured acoustic
+ * delay from DAC output to microphone capture, `*out_snr_db` = GCC-PHAT peak SNR), `0` while in
+ * progress and `-1` on error / failure (no session, low SNR, invalid handle).
+ *
+ * # Safety
+ * `handle` must be live; non-null out pointers must be writable.
+ */
+int32_t md_audio_poll_calibration_result(MdCoreRuntime *handle,
+                                         int32_t *out_delay_us,
+                                         float *out_snr_db);
+
+/**
+ * Reads the unified clock: current unified time and its uncertainty bound (microseconds).
+ *
+ * # Safety
+ * `handle` must be live; `out_unified_us` / `out_uncertainty_us` must be writable (may be NULL
+ * to skip).
+ */
+MdStatus md_clock_now_unified_us(MdCoreRuntime *handle,
+                                 int64_t *out_unified_us,
+                                 uint32_t *out_uncertainty_us);
+
+/**
+ * Feeds one completed 4-timestamp clock probe (`t1..t4`, local/peer monotonic microseconds).
+ *
+ * # Safety
+ * `handle` must be a live `MdCoreRuntime` handle if non-null.
+ */
+MdStatus md_clock_feed_probe(MdCoreRuntime *handle,
+                             int64_t t1_us,
+                             int64_t t2_us,
+                             int64_t t3_us,
+                             int64_t t4_us,
+                             int64_t now_mono_us);
+
+/**
+ * Encodes a 37-byte `MDC1` clock probe: `"MDC1" || kind(1) t1(8) t2(8) t3(8) || Tag64(8)` where
+ * `Tag64 = HMAC-SHA256(hmac_key, "MDC1" || body || src_short || dst_short)[0..8]`.
+ *
+ * `seq` is the 32-bit destination peer `HostShortId` bound into the tag (the datagram itself has
+ * no sequence field); the source short id is the local host's. The probe is a `PING` when
+ * `t2_us == 0 && t3_us == 0`, otherwise a `PONG`.
+ *
+ * # Safety
+ * `handle` must be live; `hmac_key_ptr` readable for `hmac_key_len` bytes; `out_buf_37` writable
+ * for 37 bytes.
+ */
+MdStatus md_clock_encode_mdc1_probe(MdCoreRuntime *handle,
+                                    uint32_t seq,
+                                    int64_t t1_us,
+                                    int64_t t2_us,
+                                    int64_t t3_us,
+                                    const uint8_t *hmac_key_ptr,
+                                    size_t hmac_key_len,
+                                    uint8_t *out_buf_37);
+
+/**
+ * Computes the legacy v2 `MDA1` `AuthTag64 = HMAC-SHA256(key, hdr[0..24] || payload)[0..8]`.
+ *
+ * # Safety
+ * `key_ptr` readable for `key_len`, `hdr24_ptr` readable for 24 bytes, `payload_ptr` readable
+ * for `payload_len` (may be NULL if 0), `out_tag8` writable for 8 bytes.
+ */
+MdStatus md_crypto_compute_mda1_tag64(const uint8_t *key_ptr,
+                                      size_t key_len,
+                                      const uint8_t *hdr24_ptr,
+                                      const uint8_t *payload_ptr,
+                                      size_t payload_len,
+                                      uint8_t *out_tag8);
+
+/**
+ * Returns `1` when the library was built with the statically bundled WebRTC AEC3
+ * (`bundled-aec3` feature, `md_aec3_*` symbols present), otherwise `0`.
+ */
+uint8_t md_audio_bundled_aec3_enabled(void);
 
 #ifdef __cplusplus
 }  // extern "C"

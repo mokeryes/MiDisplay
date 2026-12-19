@@ -3,9 +3,23 @@
 //! L3 Core Runtime: CQRS snapshot publishing (`ArcSwap`), JSON Snapshot Schema v1,
 //! intent dispatching, Phase 5 AI Agent auth gate, and zero-port Phase 0 lifecycle.
 
+pub mod audio_ctl;
+pub mod audio_rt;
+
 use arc_swap::ArcSwap;
-pub use midisplay_audio::{MdSpscAudioRing, TimestampedRingAnchor};
-use midisplay_audio::{AudioEndpointInfo, OwnedSpscAudioRing};
+pub use audio_ctl::{
+    compute_mda1_tag64, CalibrationPoll, EndpointRegistration, IngestReport, PumpReport,
+    RemoteNetStats, LOCAL_CAPTURE_LATENCY_US, MDC1_FRAME_LEN,
+};
+pub use audio_rt::{
+    pack_remote_tag, pack_sync_epoch_flags, unpack_remote_tag, unpack_sync_epoch_flags, ChunkMeta,
+    PcmChunkSink, PcmChunkSource, RtEndpointAtomics, RtParams, RtRenderOutcome, RtRenderState,
+    RT_SOURCE_SLOTS,
+};
+use midisplay_audio::AudioEndpointInfo;
+pub use midisplay_audio::{
+    Aec3Config, Aec3Processor, MdSpscAudioRing, OwnedSpscAudioRing, TimestampedRingAnchor,
+};
 use midisplay_clock::{
     ClockConfig, ClockReader, ClockSnapshot, MonotonicClockSource, NodeClockDescriptor,
     ProbeSample, UnifiedClockEngine,
@@ -31,6 +45,20 @@ pub const CORE_ABI_VERSION: u32 = 0x0001_0000;
 
 /// Maximum concurrent registered audio endpoint slots.
 pub const MAX_AUDIO_ENDPOINTS: u32 = 16;
+
+/// `true` when the crate was built with the statically bundled WebRTC AEC3 (`bundled-aec3`).
+#[inline]
+pub const fn bundled_aec3_enabled() -> bool {
+    cfg!(feature = "bundled-aec3")
+}
+
+/// Forces a reference to `Aec3Processor` so that static-library consumers keep the
+/// `md_aec3_*` symbols (the linker would otherwise garbage-collect them). Returns `true` if an
+/// AEC3 instance could be constructed (always `true` for the no-op placeholder).
+#[inline(never)]
+pub fn aec3_link_anchor() -> bool {
+    Aec3Processor::new_lazy(Aec3Config::default()).is_ok()
+}
 
 /// Control-plane runtime errors mapped to `MdStatus` at the FFI boundary.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -195,9 +223,20 @@ pub struct CoreStateSnapshot {
     pub shutdown: bool,
 }
 
+/// One registered local audio endpoint with all heap-stable, pre-allocated RT resources.
 struct RegisteredEndpoint {
     info: AudioEndpointInfo,
-    _ring: OwnedSpscAudioRing,
+    is_input: bool,
+    /// Host capture/push ring (`MdAudioCaptureRing`), producer = host RT capture thread.
+    capture_ring: OwnedSpscAudioRing,
+    /// Output endpoints only: local synchronous loopback ring (producer = pump thread,
+    /// consumer = RT render callback).
+    local_ring: Option<OwnedSpscAudioRing>,
+    /// Output endpoints only: decoded remote `MDA2`/`MDA1` ring (producer = net/ingest thread,
+    /// consumer = RT render callback).
+    remote_ring: Option<OwnedSpscAudioRing>,
+    atomics: Arc<RtEndpointAtomics>,
+    net_stats: RemoteNetStats,
 }
 
 struct RuntimeInner {
@@ -210,12 +249,15 @@ struct RuntimeInner {
     default_cipher_suite: CipherSuiteId,
     #[allow(dead_code)]
     layout: Option<UnifiedWorkspaceLayout>,
+    audio: audio_ctl::AudioControlState,
 }
 
 /// Main L3 Core Runtime (Phase 0: zero background sockets/threads, lock-free snapshot reads).
 pub struct CoreRuntime {
     snapshot_store: ArcSwap<CoreStateSnapshot>,
     clock_reader: ClockReader,
+    clock_source: Arc<dyn MonotonicClockSource>,
+    local_short_id: HostShortId,
     inner: Mutex<RuntimeInner>,
 }
 
@@ -238,11 +280,15 @@ impl CoreRuntime {
             boot_stability_class: 1,
         };
         let (clock_engine, clock_reader) =
-            UnifiedClockEngine::new(ClockConfig::default(), clock_source, me);
+            UnifiedClockEngine::new(ClockConfig::default(), Arc::clone(&clock_source), me);
         let initial_clock = clock_engine.snapshot();
+        let local_short_id = config.host_id.short_id();
 
         // Phase 0-4 strictly clears Phase 5/6 reserved capability bits when advertised.
-        let advertised_caps = config.capability_flags.without_phase_5_6_reserved().to_wire();
+        let advertised_caps = config
+            .capability_flags
+            .without_phase_5_6_reserved()
+            .to_wire();
 
         let initial_state = CoreStateSnapshot {
             schema_version: SNAPSHOT_SCHEMA_VERSION,
@@ -292,11 +338,14 @@ impl CoreRuntime {
             endpoints: BTreeMap::new(),
             default_cipher_suite: CipherSuiteId::ChaCha20Poly1305,
             layout: None,
+            audio: audio_ctl::AudioControlState::new(),
         };
 
         Ok(Self {
             snapshot_store,
             clock_reader,
+            clock_source,
+            local_short_id,
             inner: Mutex::new(inner),
         })
     }
@@ -327,6 +376,9 @@ impl CoreRuntime {
     }
 
     /// Registers a local audio endpoint slot and allocates its cache-line-aligned SPSC ring.
+    ///
+    /// Backward-compatible Phase 0 wrapper around
+    /// [`register_local_audio_endpoint_ex`](Self::register_local_audio_endpoint_ex).
     pub fn register_local_audio_endpoint(
         &self,
         endpoint_slot: u32,
@@ -336,8 +388,37 @@ impl CoreRuntime {
         initial_hw_latency_us: u32,
         global_id: String,
     ) -> Result<(*const MdSpscAudioRing, u64), RuntimeError> {
+        let reg = self.register_local_audio_endpoint_ex(
+            endpoint_slot,
+            is_input,
+            sample_rate_hz,
+            channels,
+            initial_hw_latency_us,
+            global_id,
+        )?;
+        Ok((reg.capture_ring, reg.generation))
+    }
+
+    /// Registers (or idempotently re-registers) a local audio endpoint and pre-allocates every
+    /// RT resource: the host capture ring, plus (for output endpoints) the local synchronous
+    /// loopback ring, the decoded remote ring and the lock-free [`RtEndpointAtomics`] block.
+    ///
+    /// Re-registering an existing slot with identical `is_input`/`sample_rate_hz`/`channels`
+    /// keeps the existing rings (their raw pointers stay valid for RT threads); mismatching
+    /// parameters are rejected with `InvalidArg`.
+    pub fn register_local_audio_endpoint_ex(
+        &self,
+        endpoint_slot: u32,
+        is_input: bool,
+        sample_rate_hz: u32,
+        channels: u16,
+        initial_hw_latency_us: u32,
+        global_id: String,
+    ) -> Result<EndpointRegistration, RuntimeError> {
         if endpoint_slot >= MAX_AUDIO_ENDPOINTS {
-            return Err(RuntimeError::InvalidArg("endpoint_slot out of range".into()));
+            return Err(RuntimeError::InvalidArg(
+                "endpoint_slot out of range".into(),
+            ));
         }
         if sample_rate_hz == 0 || (channels != 1 && channels != 2) {
             return Err(RuntimeError::InvalidArg(
@@ -353,8 +434,42 @@ impl CoreRuntime {
             return Err(RuntimeError::NotInitialized);
         }
 
-        let ring = OwnedSpscAudioRing::new(1024, u32::from(channels), sample_rate_hz, 64);
-        let ring_ptr = ring.header_ptr();
+        if let Some(existing) = guard.endpoints.get_mut(&endpoint_slot) {
+            if existing.is_input != is_input
+                || existing.info.sample_rate_hz != sample_rate_hz
+                || existing.info.channels != channels
+            {
+                return Err(RuntimeError::InvalidArg(
+                    "endpoint_slot already registered with different parameters".into(),
+                ));
+            }
+            existing.info.global_id = global_id;
+            existing.info.hw_latency_us = initial_hw_latency_us;
+            existing
+                .atomics
+                .hw_latency_us
+                .store(initial_hw_latency_us, std::sync::atomic::Ordering::Release);
+            let reg = Self::registration_of(existing, false);
+            Self::sync_endpoints_and_publish(&self.snapshot_store, &mut guard);
+            return Ok(EndpointRegistration {
+                generation: guard.state.generation,
+                ..reg
+            });
+        }
+
+        let capture_ring = OwnedSpscAudioRing::new(4096, u32::from(channels), sample_rate_hz, 256);
+        let (local_ring, remote_ring) = if is_input {
+            (None, None)
+        } else {
+            (
+                Some(OwnedSpscAudioRing::new(16_384, 2, sample_rate_hz, 256)),
+                Some(OwnedSpscAudioRing::new(8_192, 2, sample_rate_hz, 256)),
+            )
+        };
+        let atomics = Arc::new(RtEndpointAtomics::new(
+            self.local_short_id.get(),
+            initial_hw_latency_us,
+        ));
         let info = AudioEndpointInfo {
             endpoint_slot,
             global_id,
@@ -365,11 +480,52 @@ impl CoreRuntime {
             gain_percent: 100,
             muted: false,
         };
+        let ep = RegisteredEndpoint {
+            info,
+            is_input,
+            capture_ring,
+            local_ring,
+            remote_ring,
+            atomics,
+            net_stats: RemoteNetStats::default(),
+        };
+        let reg = Self::registration_of(&ep, true);
+        guard.endpoints.insert(endpoint_slot, ep);
+        Self::sync_endpoints_and_publish(&self.snapshot_store, &mut guard);
+        Ok(EndpointRegistration {
+            generation: guard.state.generation,
+            ..reg
+        })
+    }
+
+    fn registration_of(ep: &RegisteredEndpoint, newly_created: bool) -> EndpointRegistration {
+        EndpointRegistration {
+            endpoint_slot: ep.info.endpoint_slot,
+            is_input: ep.is_input,
+            sample_rate_hz: ep.info.sample_rate_hz,
+            channels: ep.info.channels,
+            capture_ring: ep.capture_ring.header_ptr(),
+            local_ring: ep.local_ring.as_ref().map(OwnedSpscAudioRing::header_ptr),
+            remote_ring: ep.remote_ring.as_ref().map(OwnedSpscAudioRing::header_ptr),
+            atomics: Arc::clone(&ep.atomics),
+            newly_created,
+            generation: 0,
+        }
+    }
+
+    /// Looks up the (stable) RT resources of an already registered endpoint.
+    pub fn endpoint_registration(&self, endpoint_slot: u32) -> Option<EndpointRegistration> {
+        let guard = self.inner.lock().ok()?;
         guard
             .endpoints
-            .insert(endpoint_slot, RegisteredEndpoint { info, _ring: ring });
-        Self::sync_endpoints_and_publish(&self.snapshot_store, &mut guard);
-        Ok((ring_ptr, guard.state.generation))
+            .get(&endpoint_slot)
+            .map(|ep| Self::registration_of(ep, false))
+    }
+
+    /// Local host short id (`SourceHostShortId` of locally produced audio).
+    #[inline]
+    pub fn local_host_short_id(&self) -> HostShortId {
+        self.local_short_id
     }
 
     /// Updates reported hardware latency for a registered audio endpoint.
@@ -389,6 +545,9 @@ impl CoreRuntime {
             return Err(RuntimeError::InvalidArg("unknown endpoint_slot".into()));
         };
         ep.info.hw_latency_us = hw_latency_us;
+        ep.atomics
+            .hw_latency_us
+            .store(hw_latency_us, std::sync::atomic::Ordering::Release);
         Self::sync_endpoints_and_publish(&self.snapshot_store, &mut guard);
         Ok(guard.state.generation)
     }
@@ -405,9 +564,8 @@ impl CoreRuntime {
         }
 
         let origin = intent.origin();
-        let current_auth =
-            AgentAuthLevel::from_u8(guard.state.active_agent_session.auth_level)
-                .unwrap_or(AgentAuthLevel::Off);
+        let current_auth = AgentAuthLevel::from_u8(guard.state.active_agent_session.auth_level)
+            .unwrap_or(AgentAuthLevel::Off);
 
         // Zero-trust AI Agent Gate:
         if origin == MdIntentOrigin::AiAgent {
@@ -477,6 +635,9 @@ impl CoreRuntime {
                 let gain = intent.int_arg1.clamp(0, 100) as u8;
                 if let Some(ep) = guard.endpoints.get_mut(&slot) {
                     ep.info.gain_percent = gain;
+                    ep.atomics
+                        .out_vol_pct
+                        .store(gain, std::sync::atomic::Ordering::Relaxed);
                 }
                 guard.state.audio.endpoints =
                     guard.endpoints.values().map(|e| e.info.clone()).collect();
@@ -487,6 +648,9 @@ impl CoreRuntime {
                 let muted = intent.int_arg1 != 0;
                 if let Some(ep) = guard.endpoints.get_mut(&slot) {
                     ep.info.muted = muted;
+                    ep.atomics
+                        .muted
+                        .store(u8::from(muted), std::sync::atomic::Ordering::Release);
                 }
                 guard.state.audio.endpoints =
                     guard.endpoints.values().map(|e| e.info.clone()).collect();
@@ -514,8 +678,7 @@ impl CoreRuntime {
                 }
             }
             MdIntentKind::KvmSetPollingRate => {
-                let raw = u16::try_from(intent.int_arg0.clamp(0, u16::MAX as i64))
-                    .unwrap_or(1000);
+                let raw = u16::try_from(intent.int_arg0.clamp(0, u16::MAX as i64)).unwrap_or(1000);
                 guard.state.kvm.polling_rate_hz = normalize_polling_rate_hz(raw);
             }
             MdIntentKind::ClipboardSetEnabled => {
@@ -595,10 +758,7 @@ impl CoreRuntime {
         Ok(guard.state.generation)
     }
 
-    fn sync_endpoints_and_publish(
-        store: &ArcSwap<CoreStateSnapshot>,
-        inner: &mut RuntimeInner,
-    ) {
+    fn sync_endpoints_and_publish(store: &ArcSwap<CoreStateSnapshot>, inner: &mut RuntimeInner) {
         inner.state.audio.endpoints = inner.endpoints.values().map(|e| e.info.clone()).collect();
         Self::publish(store, inner);
     }

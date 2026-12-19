@@ -47,3 +47,27 @@ This document records the three frozen Phase 0 ABI closures enforced by `core-rs
 - Panic firewall (`ffi_guard!`): every `extern "C"` function executes inside `std::panic::catch_unwind(AssertUnwindSafe(...))` with `panic = "unwind"` in `[profile.release]`. Any caught panic logs via `on_log` and returns `MD_ERR_INTERNAL_PANIC` (or `MD_HOOK_PASS_THROUGH` / zero-frame silence on RT data-plane hot paths).
 - Ownership: caller never frees `MdByteSlice` with C `free()`; always pass back to `md_core_free_slice` (empty slice is a safe no-op).
 - MSRV note: Workspace declares `rust-version = "1.81"` as the floor; verified on local `rustc 1.94.0` with `rust-toolchain.toml` tracking `channel = "stable"`.
+
+## 4. Phase 1 Additive Exports (ABI-compatible; `MD_CORE_ABI_VERSION` stays `0x00010000`)
+
+All Phase 0 symbols and POD sizes are unchanged; Phase 1 only **adds** functions (every one wrapped in `ffi_guard!`):
+
+| Symbol | Thread contract |
+| --- | --- |
+| `md_audio_push_sys_capture_f32` / `md_audio_push_mic_capture_f32` | **RT** (host capture thread, single producer per ring). Anchors carry the real unified capture time via `ClockReader`. |
+| `md_audio_render_mix_f32` | **RT** (DAC callback). Drives the lock-free `RtRenderState`; silence while no audio. |
+| `md_audio_register_local_endpoint` | Control. Idempotent per slot (stable ring/context pointers); mismatching re-registration is `MD_ERR_INVALID_ARG`. |
+| `md_audio_set_endpoint_user_offset_us`, `md_audio_set_route_gain`, `md_audio_set_sync_group` | Control. Pure atomics towards RT. |
+| `md_audio_pump_local_capture` | Pump thread (non-RT). Emits plaintext `MDA2` datagrams (seal with `MediaAead` before sending) and feeds the local synchronous render ring. `local_render_slot >= MD_MAX_AUDIO_ENDPOINTS` disables the local feed. |
+| `md_audio_ingest_remote_packet` | Net thread (non-RT). Expects an already authenticated/decrypted `MDA2` / `MDA1` datagram. |
+| `md_audio_start_chirp_calibration`, `md_audio_feed_calibration_capture`, `md_audio_poll_calibration_result` | Control. Poll returns `1` done / `0` in progress / `-1` error. |
+| `md_clock_now_unified_us`, `md_clock_feed_probe`, `md_clock_encode_mdc1_probe` | Any thread. `seq` of the MDC1 encoder is the destination peer `HostShortId` bound into the `Tag64` (the datagram has no sequence field). |
+| `md_crypto_compute_mda1_tag64` | Any thread. |
+| `md_audio_bundled_aec3_enabled` | Any thread; also anchors `Aec3Processor` so `md_aec3_*` survive static-library linking. |
+
+### RT iron rules (audited surface)
+
+`md_audio_push_*` and `md_audio_render_mix_f32` perform no `Mutex`/`RwLock`, no heap allocation, no syscalls and no log callbacks.
+The only `unsafe` shared state is `rt::RtEndpointSlot` (`UnsafeCell` + `ready` publication flag + `busy` CAS re-entrancy flag);
+re-entrant or concurrent render calls on the same slot output silence instead of aliasing `&mut`.
+Known one-time cost: the first `ClockReader::snapshot()` on a thread registers that thread's `arc-swap` debt node (a small allocation, lock-free).
