@@ -1,0 +1,26 @@
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "BSD-2-Clause",
+    "CC0-1.0",
+    "Unicode-DFS-2016",
+    "ISC",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+deny = [
+    { name = "openssl" },
+    { name = "openssl-sys" },
+    { name = "native-tls" },
+    { name = "ring" },
+    { name = "aws-lc-sys" },
+    { name = "aws-lc-rs" },
+    { name = "tokio" },
+    { name = "async-std" },
+    { name = "audiopus_sys" },
+    { name = "opus-sys" },
+]
