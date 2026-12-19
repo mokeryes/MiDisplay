@@ -10,10 +10,29 @@ final class MainWindowController: NSObject, NSWindowDelegate {
 
     func show(state: AppState) {
         boundState = state
-        let root = PanelWindowShell(state: state)
+        let p3Adapter: UITransitionAdapter? = {
+            guard let adapter = MenuBarController.shared?.transition, adapter.isNewShellEnabled else {
+                return nil
+            }
+            return adapter
+        }()
+
+        let rootView: AnyView
+        if let adapter = p3Adapter {
+            adapter.onQuickPanelOpened()
+            rootView = AnyView(UIP3StandaloneWindowShell(state: state, adapter: adapter))
+        } else {
+            rootView = AnyView(PanelWindowShell(state: state))
+        }
 
         if let window {
-            window.contentView = NSHostingView(rootView: root)
+            if let adapter = p3Adapter {
+                let targetName: NSAppearance.Name = (adapter.themeRuntime.resolvedMode == .dark) ? .darkAqua : .aqua
+                window.appearance = NSAppearance(named: targetName)
+            } else {
+                window.appearance = nil
+            }
+            window.contentView = NSHostingView(rootView: rootView)
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             state.onPanelOpened()
@@ -31,7 +50,11 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         newWindow.titlebarAppearsTransparent = true
         newWindow.titleVisibility = .hidden
         newWindow.isMovableByWindowBackground = true
-        newWindow.contentView = NSHostingView(rootView: root)
+        if let adapter = p3Adapter {
+            let targetName: NSAppearance.Name = (adapter.themeRuntime.resolvedMode == .dark) ? .darkAqua : .aqua
+            newWindow.appearance = NSAppearance(named: targetName)
+        }
+        newWindow.contentView = NSHostingView(rootView: rootView)
         newWindow.isReleasedWhenClosed = false
         newWindow.delegate = self
         newWindow.center()
@@ -42,8 +65,32 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        if let adapter = MenuBarController.shared?.transition, adapter.isNewShellEnabled {
+            adapter.cancelActiveBrightnessDrag(reason: .cancelled)
+        }
         boundState?.onPanelClosed()
         boundState?.applyDockPolicy()
+    }
+}
+
+private struct UIP3StandaloneWindowShell: View {
+    @ObservedObject var state: AppState
+    @ObservedObject var adapter: UITransitionAdapter
+
+    var body: some View {
+        ZStack {
+            UIThemeAirBackdrop()
+            ScrollView(showsIndicators: false) {
+                UIP3QuickPanelView(
+                    state: state,
+                    adapter: adapter,
+                    isStandaloneWindow: true,
+                    onDismiss: nil
+                )
+            }
+            .uiThemeSoftTopScrollEdge()
+        }
+        .environment(\.uiTheme, adapter.themeRuntime.renderContext)
     }
 }
 

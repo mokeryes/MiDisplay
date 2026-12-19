@@ -169,15 +169,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func openSettingsCommand() {
-        AppState.current?.openSettings()
+        if let adapter = menuBarController?.transition, adapter.isNewShellEnabled {
+            _ = adapter.openControlCenter(explicitRoute: nil, fromQuickPanel: false)
+        } else {
+            AppState.current?.openSettings()
+        }
     }
 
     @objc private func refreshAllCommand() {
-        AppState.current?.refreshAll()
+        if let adapter = menuBarController?.transition, adapter.isNewShellEnabled {
+            _ = adapter.send(.refresh)
+        } else {
+            AppState.current?.refreshAll()
+        }
     }
 
     @objc private func openMainWindowCommand() {
-        AppState.current?.openMainWindowOrOnboarding()
+        if let adapter = menuBarController?.transition, adapter.isNewShellEnabled, let state = appState {
+            menuBarController?.closePanel()
+            MainWindowController.shared.show(state: state)
+        } else {
+            AppState.current?.openMainWindowOrOnboarding()
+        }
     }
 }
 
