@@ -1335,6 +1335,170 @@ func runAudioMixerStateAndGainTests() {
         try amsExpectEqual(Config.audioFocusedOutputId(in: defaults), "mac::airpods")
     }
 
+    check("Wave 13: Config.audioRouterExpanded 默认折叠与持久化读写") {
+        let suiteName = "com.midisplay.test.audioRouterExpanded.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            throw AudioMixerStateTestError(description: "failed to create isolated UserDefaults suite")
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        try amsExpectEqual(Config.audioRouterExpandedKey, "MiDisplay.audioRouter.expanded")
+        try amsExpectEqual(Config.audioRouterExpanded(in: defaults), false, "default must be collapsed (false)")
+
+        Config.setAudioRouterExpanded(true, in: defaults)
+        try amsExpectEqual(Config.audioRouterExpanded(in: defaults), true)
+
+        Config.setAudioRouterExpanded(false, in: defaults)
+        try amsExpectEqual(Config.audioRouterExpanded(in: defaults), false)
+    }
+
+    check("Wave 13: AudioRotaryKnobMath 极角、解缠绕、端点夹紧与中心半径保护") {
+        try amsExpectEqual(AudioRotaryKnobMath.sweepDegrees, 280.0)
+        try amsExpectEqual(AudioRotaryKnobMath.minCenterRadiusPt, 8.0)
+
+        // 屏幕坐标 Y 向下：3点=0°, 6点=+90°, 12点=-90°, 9点=±180°
+        let cx = 100.0
+        let cy = 100.0
+        try amsExpectNear(AudioRotaryKnobMath.polarAngleDegrees(x: 140, y: 100, centerX: cx, centerY: cy), 0.0, tolerance: 1e-9)
+        try amsExpectNear(AudioRotaryKnobMath.polarAngleDegrees(x: 100, y: 140, centerX: cx, centerY: cy), 90.0, tolerance: 1e-9)
+        try amsExpectNear(AudioRotaryKnobMath.polarAngleDegrees(x: 100, y: 60, centerX: cx, centerY: cy), -90.0, tolerance: 1e-9)
+        try amsExpectNear(abs(AudioRotaryKnobMath.polarAngleDegrees(x: 60, y: 100, centerX: cx, centerY: cy)), 180.0, tolerance: 1e-9)
+
+        // 顺时针 / 逆时针常规增量
+        try amsExpectNear(AudioRotaryKnobMath.unwrapAngleDeltaDegrees(from: 10.0, to: 35.0), 25.0, tolerance: 1e-9)
+        try amsExpectNear(AudioRotaryKnobMath.unwrapAngleDeltaDegrees(from: 35.0, to: 10.0), -25.0, tolerance: 1e-9)
+
+        // 跨 ±180°（9 点钟）边界解缠绕绝不跳变
+        try amsExpectNear(AudioRotaryKnobMath.unwrapAngleDeltaDegrees(from: 170.0, to: -170.0), 20.0, tolerance: 1e-9)
+        try amsExpectNear(AudioRotaryKnobMath.unwrapAngleDeltaDegrees(from: -170.0, to: 170.0), -20.0, tolerance: 1e-9)
+        try amsExpectNear(AudioRotaryKnobMath.unwrapAngleDeltaDegrees(from: 179.5, to: -179.5), 1.0, tolerance: 1e-9)
+        try amsExpectNear(AudioRotaryKnobMath.unwrapAngleDeltaDegrees(from: -179.5, to: 179.5), -1.0, tolerance: 1e-9)
+
+        // 规范化区间为 (-180, +180]
+        try amsExpectNear(AudioRotaryKnobMath.unwrapAngleDeltaDegrees(from: 0.0, to: 180.0), 180.0, tolerance: 1e-9)
+        try amsExpectNear(AudioRotaryKnobMath.unwrapAngleDeltaDegrees(from: 0.0, to: -180.0), 180.0, tolerance: 1e-9)
+        try amsExpectNear(AudioRotaryKnobMath.unwrapAngleDeltaDegrees(from: -350.0, to: 10.0), 0.0, tolerance: 1e-9)
+        try amsExpectEqual(AudioRotaryKnobMath.unwrapAngleDeltaDegrees(from: 0.0, to: .nan), 0.0)
+        try amsExpectEqual(AudioRotaryKnobMath.unwrapAngleDeltaDegrees(from: 0.0, to: .infinity), 0.0)
+
+        // 280° -> 100% 映射（2.8° = 1%）
+        try amsExpectNear(AudioRotaryKnobMath.applyAngularDelta(currentExactVolume: 50.0, deltaDegrees: 2.8), 51.0, tolerance: 1e-9)
+        try amsExpectNear(AudioRotaryKnobMath.applyAngularDelta(currentExactVolume: 50.0, deltaDegrees: -2.8), 49.0, tolerance: 1e-9)
+        try amsExpectNear(AudioRotaryKnobMath.applyAngularDelta(currentExactVolume: 0.0, deltaDegrees: 280.0), 100.0, tolerance: 1e-9)
+
+        // 0/100 端点硬夹紧且反向转动零死区
+        let clampedHigh = AudioRotaryKnobMath.applyAngularDelta(currentExactVolume: 95.0, deltaDegrees: 140.0)
+        try amsExpectNear(clampedHigh, 100.0, tolerance: 1e-9)
+        let reverseFromHigh = AudioRotaryKnobMath.applyAngularDelta(currentExactVolume: clampedHigh, deltaDegrees: -2.8)
+        try amsExpectNear(reverseFromHigh, 99.0, tolerance: 1e-9, "reversing from 100 must respond immediately without dead zone")
+
+        let clampedLow = AudioRotaryKnobMath.applyAngularDelta(currentExactVolume: 5.0, deltaDegrees: -140.0)
+        try amsExpectNear(clampedLow, 0.0, tolerance: 1e-9)
+        let reverseFromLow = AudioRotaryKnobMath.applyAngularDelta(currentExactVolume: clampedLow, deltaDegrees: 2.8)
+        try amsExpectNear(reverseFromLow, 1.0, tolerance: 1e-9, "reversing from 0 must respond immediately without dead zone")
+
+        // 中心半径保护边界（< 8pt 忽略，>= 8pt 生效）
+        try amsExpectEqual(hypot(3.0, 4.0) < AudioRotaryKnobMath.minCenterRadiusPt, true)
+        try amsExpectEqual(hypot(8.0, 0.0) < AudioRotaryKnobMath.minCenterRadiusPt, false)
+    }
+
+    check("Wave 13: AudioCollapsedMasterVolumeMath 单/多输出汇总、静音恢复、回退与无漂移等比联动") {
+        // 1. 单输出（未静音 / 已静音）
+        try amsExpectEqual(
+            AudioCollapsedMasterVolumeMath.summarize(
+                routedOnlineOutputs: [(volume: 63, muted: false)],
+                fallbackOutput: (volume: 15, muted: true)
+            ),
+            .init(volume: 63, muted: false, activeOutputCount: 1, hasActiveOutputs: true)
+        )
+        try amsExpectEqual(
+            AudioCollapsedMasterVolumeMath.summarize(
+                routedOnlineOutputs: [(volume: 42, muted: true)],
+                fallbackOutput: nil
+            ),
+            .init(volume: 42, muted: true, activeOutputCount: 1, hasActiveOutputs: true)
+        )
+
+        // 2. 多输出：部分静音时仅平均未静音项且 muted=false；全部静音时平均全部项且 muted=true
+        try amsExpectEqual(
+            AudioCollapsedMasterVolumeMath.summarize(
+                routedOnlineOutputs: [(volume: 20, muted: false), (volume: 51, muted: false), (volume: 100, muted: true)],
+                fallbackOutput: nil
+            ),
+            .init(volume: 36, muted: false, activeOutputCount: 3, hasActiveOutputs: true)
+        )
+        try amsExpectEqual(
+            AudioCollapsedMasterVolumeMath.summarize(
+                routedOnlineOutputs: [(volume: 20, muted: true), (volume: 61, muted: true)],
+                fallbackOutput: nil
+            ),
+            .init(volume: 41, muted: true, activeOutputCount: 2, hasActiveOutputs: true)
+        )
+
+        // 3. 无活跃路由输出时回退 fallbackOutput，无 fallback 时为 (0, true)
+        try amsExpectEqual(
+            AudioCollapsedMasterVolumeMath.summarize(
+                routedOnlineOutputs: [],
+                fallbackOutput: (volume: 120, muted: false)
+            ),
+            .init(volume: 100, muted: false, activeOutputCount: 0, hasActiveOutputs: false)
+        )
+        try amsExpectEqual(
+            AudioCollapsedMasterVolumeMath.summarize(
+                routedOnlineOutputs: [],
+                fallbackOutput: (volume: 35, muted: true)
+            ),
+            .init(volume: 35, muted: true, activeOutputCount: 0, hasActiveOutputs: false)
+        )
+        try amsExpectEqual(
+            AudioCollapsedMasterVolumeMath.summarize(
+                routedOnlineOutputs: [],
+                fallbackOutput: nil
+            ),
+            .init(volume: 0, muted: true, activeOutputCount: 0, hasActiveOutputs: false)
+        )
+
+        // 4. proportionalTargets：空 / 单项 / 多项等比平移 / 越界夹紧后拖回原点零漂移
+        try amsExpectEqual(
+            AudioCollapsedMasterVolumeMath.proportionalTargets(startVolumes: [:], targetAverage: 50),
+            [:]
+        )
+        try amsExpectEqual(
+            AudioCollapsedMasterVolumeMath.proportionalTargets(startVolumes: ["a": 30], targetAverage: 120),
+            ["a": 100]
+        )
+        try amsExpectEqual(
+            AudioCollapsedMasterVolumeMath.proportionalTargets(startVolumes: ["a": 30], targetAverage: -10),
+            ["a": 0]
+        )
+
+        let starts = ["a": 20, "b": 60]
+        try amsExpectEqual(
+            AudioCollapsedMasterVolumeMath.proportionalTargets(startVolumes: starts, targetAverage: 55),
+            ["a": 35, "b": 75]
+        )
+        // 拖至高位触发 b 夹紧 100，再拖回起始均值 40 仍精确还原 ["a": 20, "b": 60]
+        try amsExpectEqual(
+            AudioCollapsedMasterVolumeMath.proportionalTargets(startVolumes: starts, targetAverage: 90),
+            ["a": 70, "b": 100]
+        )
+        try amsExpectEqual(
+            AudioCollapsedMasterVolumeMath.proportionalTargets(startVolumes: starts, targetAverage: 40),
+            starts,
+            "returning to start average must restore exact per-output volumes without drift"
+        )
+
+        // 浮点起始均值 20.5：拖到 21 (delta +0.5) 与 20 (delta -0.5) 四舍五入一致
+        try amsExpectEqual(
+            AudioCollapsedMasterVolumeMath.proportionalTargets(startVolumes: ["a": 20, "b": 21], targetAverage: 21),
+            ["a": 21, "b": 22]
+        )
+        try amsExpectEqual(
+            AudioCollapsedMasterVolumeMath.proportionalTargets(startVolumes: ["a": 20, "b": 21], targetAverage: 20),
+            ["a": 20, "b": 21]
+        )
+    }
+
     if failed > 0 {
         fputs("❌ AudioMixerStateAndGainTests: \(failed)/\(passed + failed) 项测试失败\n", stderr)
         exit(1)

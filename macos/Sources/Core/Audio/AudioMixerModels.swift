@@ -1224,6 +1224,116 @@ public enum LiquidScrubMath {
     }
 }
 
+// MARK: - Circular Rotary Knob Polar Math (Zero UI Dependency)
+
+public enum AudioRotaryKnobMath {
+    public static let sweepDegrees: Double = 280.0
+    public static let minCenterRadiusPt: Double = 8.0
+
+    public static func polarAngleDegrees(x: Double, y: Double, centerX: Double, centerY: Double) -> Double {
+        atan2(y - centerY, x - centerX) * 180.0 / .pi
+    }
+
+    public static func unwrapAngleDeltaDegrees(from prevDeg: Double, to curDeg: Double) -> Double {
+        var delta = curDeg - prevDeg
+        guard delta.isFinite else { return 0.0 }
+        while delta > 180.0 { delta -= 360.0 }
+        while delta <= -180.0 { delta += 360.0 }
+        return delta
+    }
+
+    public static func applyAngularDelta(currentExactVolume: Double, deltaDegrees: Double) -> Double {
+        min(100.0, max(0.0, currentExactVolume + deltaDegrees / (sweepDegrees / 100.0)))
+    }
+}
+
+// MARK: - Collapsed Master Volume Summary & Proportional Linkage (Cross-Platform Symmetric)
+
+public enum AudioCollapsedMasterVolumeMath {
+    public struct MasterVolumeSummary: Equatable, Sendable {
+        public let volume: Int
+        public let muted: Bool
+        public let activeOutputCount: Int
+        public let hasActiveOutputs: Bool
+
+        public init(volume: Int, muted: Bool, activeOutputCount: Int, hasActiveOutputs: Bool) {
+            self.volume = volume
+            self.muted = muted
+            self.activeOutputCount = activeOutputCount
+            self.hasActiveOutputs = hasActiveOutputs
+        }
+    }
+
+    public static func summarize(
+        routedOnlineOutputs: [(volume: Int, muted: Bool)],
+        fallbackOutput: (volume: Int, muted: Bool)?
+    ) -> MasterVolumeSummary {
+        if !routedOnlineOutputs.isEmpty {
+            let unmuted = routedOnlineOutputs.filter { !$0.muted }
+            if !unmuted.isEmpty {
+                let sum = unmuted.reduce(0.0) { $0 + Double(clampVolume($1.volume)) }
+                let avg = Int((sum / Double(unmuted.count)).rounded())
+                return MasterVolumeSummary(
+                    volume: avg,
+                    muted: false,
+                    activeOutputCount: routedOnlineOutputs.count,
+                    hasActiveOutputs: true
+                )
+            }
+            let sum = routedOnlineOutputs.reduce(0.0) { $0 + Double(clampVolume($1.volume)) }
+            let avg = Int((sum / Double(routedOnlineOutputs.count)).rounded())
+            return MasterVolumeSummary(
+                volume: avg,
+                muted: true,
+                activeOutputCount: routedOnlineOutputs.count,
+                hasActiveOutputs: true
+            )
+        }
+
+        if let fallbackOutput {
+            return MasterVolumeSummary(
+                volume: clampVolume(fallbackOutput.volume),
+                muted: fallbackOutput.muted,
+                activeOutputCount: 0,
+                hasActiveOutputs: false
+            )
+        }
+
+        return MasterVolumeSummary(
+            volume: 0,
+            muted: true,
+            activeOutputCount: 0,
+            hasActiveOutputs: false
+        )
+    }
+
+    public static func proportionalTargets(
+        startVolumes: [String: Int],
+        targetAverage: Int
+    ) -> [String: Int] {
+        guard !startVolumes.isEmpty else { return [:] }
+        let clampedTarget = clampVolume(targetAverage)
+        if startVolumes.count == 1, let onlyKey = startVolumes.keys.first {
+            return [onlyKey: clampedTarget]
+        }
+
+        let clampedStarts = startVolumes.mapValues(clampVolume)
+        let startAvg = clampedStarts.values.reduce(0.0) { $0 + Double($1) } / Double(clampedStarts.count)
+        let delta = Double(clampedTarget) - startAvg
+
+        var result: [String: Int] = [:]
+        result.reserveCapacity(clampedStarts.count)
+        for (id, startVol) in clampedStarts {
+            result[id] = clampVolume(Int((Double(startVol) + delta).rounded()))
+        }
+        return result
+    }
+
+    private static func clampVolume(_ value: Int) -> Int {
+        max(0, min(100, value))
+    }
+}
+
 // MARK: - Stable Physical-Host Grouping & Ordering (Independent of Mute / Volume / Active State)
 
 public enum AudioEndpointStableOrdering {

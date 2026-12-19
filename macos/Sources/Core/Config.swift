@@ -487,6 +487,7 @@ enum Config {
     static let showAudioMixerInPanelKey = "MiDisplay.showAudioMixerInPanel"
     static let autoSpeakerAecKey = "MiDisplay.audio.autoSpeakerAec"
     static let audioExpandedColumnKey = "MiDisplay.audioMixer.expandedCol"
+    static let audioRouterExpandedKey = "MiDisplay.audioRouter.expanded"
     static let audioRouterViewModeKey = "MiDisplay.audioRouter.viewMode"
     static let audioMicExpandedKey = "MiDisplay.audioRouter.micExpanded"
     static let audioFocusedOutputIdKey = "MiDisplay.audioRouter.focusedOutputId"
@@ -834,6 +835,20 @@ enum Config {
     static var audioExpandedColumn: String {
         get { audioExpandedColumn() }
         set { setAudioExpandedColumn(newValue) }
+    }
+
+    static func audioRouterExpanded(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: audioRouterExpandedKey)
+    }
+
+    static func setAudioRouterExpanded(_ expanded: Bool, in defaults: UserDefaults = .standard) {
+        defaults.set(expanded, forKey: audioRouterExpandedKey)
+    }
+
+    /// 托盘音频路由区展开态（默认 `false`，即折叠为经典音量条形态）
+    static var audioRouterExpanded: Bool {
+        get { audioRouterExpanded() }
+        set { setAudioRouterExpanded(newValue) }
     }
 
     static func audioRouterViewMode(in defaults: UserDefaults = .standard) -> AudioRouterViewMode {
