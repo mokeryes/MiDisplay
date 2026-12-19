@@ -246,13 +246,13 @@ namespace AudioRouterThumbnails
         brandTb.Text(L"MiDisplay");
         brandTb.Width(96.0);
         brandTb.TextAlignment(TextAlignment::Right);
-        brandTb.FontSize(11.5);
+        brandTb.FontSize(12.0);
         brandTb.FontWeight(FontWeights::SemiBold());
         brandTb.CharacterSpacing(80);
         brandTb.Foreground(Ui::Brush(Ui::Rgb(0x63, 0x63, 0x6A)));
         brandTb.IsHitTestVisible(false);
         Canvas::SetLeft(brandTb, 182.0);
-        Canvas::SetTop(brandTb, 22.5);
+        Canvas::SetTop(brandTb, 22.0);
         canvas.Children().Append(brandTb);
 
         // 中窗深色胶囊槽
