@@ -31,6 +31,15 @@
 
 namespace AudioMixer
 {
+#ifndef MIDISPLAY_AUDIO_ENGINE_BACKEND_DEFINED
+#define MIDISPLAY_AUDIO_ENGINE_BACKEND_DEFINED
+    enum class AudioEngineBackend : uint8_t
+    {
+        Legacy = 0,
+        RustSyncV3 = 1,
+    };
+#endif
+
     // =========================================================================
     // 1. 三级本机闭嘴状态与纯逻辑分类器（跨平台可单测）
     // =========================================================================
@@ -1262,6 +1271,13 @@ namespace AudioMixer
         bool IsRunning() const noexcept;
         bool IsDirectHardwareBypass() const noexcept;
         LocalSilenceLevel CurrentSilenceLevel() const noexcept;
+
+        // Phase 1 Rust Core (M7 零回声同步音频) 后端切换、声学偏移与 Log-Chirp 标定接口
+        void SetAudioEngineBackend(AudioEngineBackend backend);
+        AudioEngineBackend GetAudioEngineBackend() const noexcept;
+        bool SetEndpointUserAcousticOffsetMs(std::string const& endpointId, double offsetMs);
+        bool StartAcousticChirpCalibration(std::string const& endpointId);
+        int PollAcousticChirpCalibration(double& outDelayMs, float& outSnrDb);
 
     private:
         struct Impl;

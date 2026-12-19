@@ -2,10 +2,12 @@
 #include "AudioMixerEngine.h"
 #include "AudioMixerProtocol.h"
 #include "PeerProtocol.h"
+#include "RustAudioSyncBridge.h"
 #include "TrayProtocol.h"
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <string>
@@ -2091,6 +2093,167 @@ namespace
             L"{0.0.0.00000000}.{ep}|\\Device\\HarddiskVolume3\\FakeMiDisplay.exe%b{00000000-0000-0000-0000-000000000000}"));
         EXPECT_TRUE(!AudioMixer::IsOwnMiDisplaySessionIdentifier(L""));
     }
+
+    // 34. RustAudioSyncBridge 后端枚举、环境变量覆盖、RT POD 上下文与 QPC 溢出安全换算
+    void TestRustAudioSyncBridgeBackendAndRtContext()
+    {
+        EXPECT_EQ(static_cast<uint8_t>(AudioMixer::AudioEngineBackend::Legacy), 0u);
+        EXPECT_EQ(static_cast<uint8_t>(AudioMixer::AudioEngineBackend::RustSyncV3), 1u);
+        EXPECT_EQ(std::string(AudioMixer::AudioEngineBackendName(AudioMixer::AudioEngineBackend::Legacy)), "legacy");
+        EXPECT_EQ(std::string(AudioMixer::AudioEngineBackendName(AudioMixer::AudioEngineBackend::RustSyncV3)), "rust_sync_v3");
+
+        EXPECT_EQ(AudioMixer::ParseAudioEngineBackendValue("legacy"), AudioMixer::AudioEngineBackend::Legacy);
+        EXPECT_EQ(AudioMixer::ParseAudioEngineBackendValue(" LEGACY \n"), AudioMixer::AudioEngineBackend::Legacy);
+        EXPECT_EQ(AudioMixer::ParseAudioEngineBackendValue("v2"), AudioMixer::AudioEngineBackend::Legacy);
+        EXPECT_EQ(AudioMixer::ParseAudioEngineBackendValue("0"), AudioMixer::AudioEngineBackend::Legacy);
+        EXPECT_EQ(AudioMixer::ParseAudioEngineBackendValue("rust"), AudioMixer::AudioEngineBackend::RustSyncV3);
+        EXPECT_EQ(AudioMixer::ParseAudioEngineBackendValue("RUST_SYNC_V3"), AudioMixer::AudioEngineBackend::RustSyncV3);
+        EXPECT_EQ(AudioMixer::ParseAudioEngineBackendValue("v3"), AudioMixer::AudioEngineBackend::RustSyncV3);
+        EXPECT_EQ(AudioMixer::ParseAudioEngineBackendValue("1"), AudioMixer::AudioEngineBackend::RustSyncV3);
+        EXPECT_EQ(AudioMixer::ParseAudioEngineBackendValue("", AudioMixer::AudioEngineBackend::RustSyncV3),
+            AudioMixer::AudioEngineBackend::RustSyncV3);
+        EXPECT_EQ(AudioMixer::ParseAudioEngineBackendValue("unknown", AudioMixer::AudioEngineBackend::Legacy),
+            AudioMixer::AudioEngineBackend::Legacy);
+
+#ifndef _WIN32
+        char const* prevEnv = std::getenv("MIDISPLAY_AUDIO_BACKEND");
+        std::string const savedEnv = prevEnv ? std::string(prevEnv) : std::string{};
+        bool const hadEnv = (prevEnv != nullptr);
+
+        ::unsetenv("MIDISPLAY_AUDIO_BACKEND");
+        EXPECT_EQ(AudioMixer::ResolveAudioEngineBackendFromEnv(), AudioMixer::AudioEngineBackend::RustSyncV3);
+        ::setenv("MIDISPLAY_AUDIO_BACKEND", "legacy", 1);
+        EXPECT_EQ(AudioMixer::ResolveAudioEngineBackendFromEnv(), AudioMixer::AudioEngineBackend::Legacy);
+        ::setenv("MIDISPLAY_AUDIO_BACKEND", "rust", 1);
+        EXPECT_EQ(AudioMixer::ResolveAudioEngineBackendFromEnv(), AudioMixer::AudioEngineBackend::RustSyncV3);
+
+        if (hadEnv)
+        {
+            ::setenv("MIDISPLAY_AUDIO_BACKEND", savedEnv.c_str(), 1);
+        }
+        else
+        {
+            ::unsetenv("MIDISPLAY_AUDIO_BACKEND");
+        }
+#endif
+
+        // RT 无锁上下文默认字段与原子延迟更新
+        AudioMixer::RustRtCaptureContext capCtx{};
+        EXPECT_TRUE(capCtx.ring == nullptr);
+        EXPECT_EQ(capCtx.hwLatencyUs.load(), 0u);
+        EXPECT_TRUE(capCtx.hwLatencyUs.is_lock_free());
+        capCtx.hwLatencyUs.store(12500u, std::memory_order_relaxed);
+        EXPECT_EQ(capCtx.hwLatencyUs.load(std::memory_order_relaxed), 12500u);
+
+        AudioMixer::RustRtRenderContext renCtx{};
+        EXPECT_TRUE(renCtx.ctx == nullptr);
+        EXPECT_EQ(renCtx.endpointSlot, 0u);
+        EXPECT_EQ(renCtx.hwLatencyUs.load(), 0u);
+        EXPECT_TRUE(renCtx.hwLatencyUs.is_lock_free());
+        renCtx.endpointSlot = 2u;
+        renCtx.hwLatencyUs.store(14200u, std::memory_order_relaxed);
+        EXPECT_EQ(renCtx.endpointSlot, 2u);
+        EXPECT_EQ(renCtx.hwLatencyUs.load(std::memory_order_relaxed), 14200u);
+
+        // QPC 溢出安全换算 + 单调时钟非递减
+        EXPECT_EQ(AudioMixer::QpcTicksToMonoUs(10000000LL, 10000000LL), 1000000LL);
+        EXPECT_EQ(AudioMixer::QpcTicksToMonoUs(1234567890123456LL, 10000000LL), 123456789012345LL);
+        EXPECT_EQ(AudioMixer::QpcTicksToMonoUs(3579545LL, 3579545LL), 1000000LL);
+        EXPECT_EQ(AudioMixer::QpcTicksToMonoUs(100LL, 0LL), 0LL);
+        EXPECT_EQ(AudioMixer::QpcTicksToMonoUs(100LL, -1LL), 0LL);
+
+        int64_t const t1 = AudioMixer::NowHostMonoUs();
+        int64_t const t2 = AudioMixer::NowHostMonoUs();
+        EXPECT_TRUE(t2 >= t1);
+    }
+
+    // 35. MDA1 Tag64 与 Rust core-rs md_crypto_compute_mda1_tag64 契约一致（hdr[0..24] || payload）
+    void TestMda1Tag64InteroperabilityContract()
+    {
+        auto keyOpt = PeerProtocol::HexToFixedBytes<AudioMixer::kSessionKeyBytes>("00112233445566778899aabbccddeeff");
+        EXPECT_TRUE(keyOpt.has_value());
+        auto const& key = *keyOpt;
+
+        AudioMixer::AudioUdpFrameHeader hdr{};
+        hdr.version = 1u;
+        hdr.isDtxHeartbeat = false;
+        hdr.isEncrypted = false;
+        hdr.channels = 2u;
+        hdr.codec = AudioMixer::AudioCodecKind::Pcm16Le48k;
+        hdr.streamKind = AudioMixer::AudioStreamKind::HostSystemAudio;
+        hdr.frameSamples = 240u;
+        hdr.sourceHostShortId = AudioMixer::DeriveHostShortId("3f2b8c1e-5a7d-4e90-9b3c-6d1f0a2e4b58");
+        EXPECT_TRUE(hdr.sourceHostShortId != 0u);
+        hdr.seq = 123u;
+        hdr.captureMonotonicUs = 9876543210ULL;
+
+        std::vector<float> pcm(240u * 2u, 0.35f);
+        auto payload = AudioMixer::FloatToPcm16Le(pcm.data(), pcm.size());
+        auto wire = AudioMixer::EncodeUdpFrame(hdr, payload.data(), payload.size(), key);
+        EXPECT_EQ(wire.size(), AudioMixer::kUdpHeaderBytes + payload.size());
+
+        // 验证线级 Tag64 严格等于 HMAC-SHA256(key, wire[0..24] || payload)[0..8]
+        std::vector<uint8_t> macInput;
+        macInput.reserve(24u + payload.size());
+        macInput.insert(macInput.end(), wire.begin(), wire.begin() + 24);
+        macInput.insert(macInput.end(), payload.begin(), payload.end());
+        auto const digest = PeerProtocol::HmacSha256(key.data(), key.size(), macInput.data(), macInput.size());
+        EXPECT_EQ(std::memcmp(wire.data() + 24, digest.data(), 8u), 0);
+
+        // DTX 心跳帧（0 字节 payload）同理满足 HMAC-SHA256(key, wire[0..24])[0..8]
+        hdr.isDtxHeartbeat = true;
+        auto wireDtx = AudioMixer::EncodeUdpFrame(hdr, nullptr, 0u, key);
+        EXPECT_EQ(wireDtx.size(), AudioMixer::kUdpHeaderBytes);
+        auto const dtxDigest = PeerProtocol::HmacSha256(key.data(), key.size(), wireDtx.data(), 24u);
+        EXPECT_EQ(std::memcmp(wireDtx.data() + 24, dtxDigest.data(), 8u), 0);
+
+        // 直接通过 Rust Core FFI 校验 MDA1 Tag64 与 EncodeUdpFrame 逐字节一致
+        std::array<uint8_t, 8> rustTag{};
+        EXPECT_EQ(AudioMixer::RustAudioSyncBridge::ComputeLegacyMda1Tag64(
+            key.data(), key.size(), wire.data(), payload.data(), payload.size(), rustTag.data()), MD_OK);
+        EXPECT_EQ(std::memcmp(rustTag.data(), wire.data() + 24, 8u), 0);
+
+        std::array<uint8_t, 8> rustDtxTag{};
+        EXPECT_EQ(AudioMixer::RustAudioSyncBridge::ComputeLegacyMda1Tag64(
+            key.data(), key.size(), wireDtx.data(), nullptr, 0u, rustDtxTag.data()), MD_OK);
+        EXPECT_EQ(std::memcmp(rustDtxTag.data(), wireDtx.data() + 24, 8u), 0);
+    }
+
+    // 36. AudioMixerEngine 新增后端切换、声学偏移与 Chirp 标定公有接口闭环测试
+    void TestAudioMixerEngineRustBackendAndCalibrationApi()
+    {
+        AudioMixer::AudioMixerEngine engine;
+        EXPECT_EQ(engine.GetAudioEngineBackend(), AudioMixer::AudioEngineBackend::RustSyncV3);
+
+        engine.SetAudioEngineBackend(AudioMixer::AudioEngineBackend::Legacy);
+        EXPECT_EQ(engine.GetAudioEngineBackend(), AudioMixer::AudioEngineBackend::Legacy);
+
+        engine.SetAudioEngineBackend(AudioMixer::AudioEngineBackend::RustSyncV3);
+        EXPECT_EQ(engine.GetAudioEngineBackend(), AudioMixer::AudioEngineBackend::RustSyncV3);
+
+        std::string const hostUuid = "8b2f1a24-6c5b-4b4e-9a3d-6e9d1c0b7a51";
+        EXPECT_TRUE(engine.Start(hostUuid, "WinTest", AudioMixer::EngineCallbacks{}));
+        EXPECT_TRUE(engine.IsRunning());
+
+        // 用户声学偏移支持传 globalId 与 platformUid
+        EXPECT_TRUE(engine.SetEndpointUserAcousticOffsetMs(hostUuid + "::spk-01", 12.5));
+        EXPECT_TRUE(engine.SetEndpointUserAcousticOffsetMs("spk-01", -300.0)); // 自动夹紧至 [-250, 250]
+        EXPECT_TRUE(!engine.SetEndpointUserAcousticOffsetMs("", 5.0));
+
+        // 标定启动与轮询（启动前 -1，启动后 0 进行中）
+        double delayMs = 0.0;
+        float snrDb = 0.0f;
+        EXPECT_EQ(engine.PollAcousticChirpCalibration(delayMs, snrDb), -1);
+        EXPECT_TRUE(engine.StartAcousticChirpCalibration(hostUuid + "::spk-01"));
+        EXPECT_EQ(engine.PollAcousticChirpCalibration(delayMs, snrDb), 0);
+
+        // Legacy 模式下拒绝启动 Rust Chirp 标定
+        engine.SetAudioEngineBackend(AudioMixer::AudioEngineBackend::Legacy);
+        EXPECT_TRUE(!engine.StartAcousticChirpCalibration(hostUuid + "::spk-01"));
+
+        engine.Stop();
+        EXPECT_TRUE(!engine.IsRunning());
+    }
 } // namespace
 
 int main()
@@ -2129,6 +2292,9 @@ int main()
     RunTest("PerOutputAec3GatingAndUnroutedVolumeKeyImmunity", TestPerOutputAec3GatingAndUnroutedVolumeKeyImmunity);
     RunTest("ProportionalMasterTargetsAndDialMath", TestProportionalMasterTargetsAndDialMath);
     RunTest("OwnMiDisplaySessionIdentifierGuard", TestOwnMiDisplaySessionIdentifierGuard);
+    RunTest("RustAudioSyncBridgeBackendAndRtContext", TestRustAudioSyncBridgeBackendAndRtContext);
+    RunTest("Mda1Tag64InteroperabilityContract", TestMda1Tag64InteroperabilityContract);
+    RunTest("AudioMixerEngineRustBackendAndCalibrationApi", TestAudioMixerEngineRustBackendAndCalibrationApi);
 
     std::cout << "Summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;
