@@ -1,6 +1,35 @@
 #![forbid(unsafe_code)]
 
-//! Phase 0 pure-Rust cryptography placeholders for Phase 1 Noise XX/IK & AEAD.
+//! Pure-Rust cryptography and trust primitives for the MiDisplay v3 protocol (M1).
+//!
+//! Modules:
+//! - [`noise`]: `Noise_XX` / `Noise_IK` (25519 / ChaChaPoly / SHA256) handshake state machine.
+//! - [`aead`]: `MDF3` (TCP) and `MDA2` (UDP) AEAD data-plane sessions.
+//! - [`legacy`]: v2 `MDA1` / `MDC1` HMAC-SHA256-64 authentication.
+//! - [`identity`]: Ed25519 identity, X25519 static key binding and P-256 v2 cross-signature.
+//! - [`ticket`]: session tickets, single-use redemption and `EARLY` (0-RTT) key derivation.
+//! - [`ncd`]: 24-byte `NCD1` node capability descriptor.
+
+pub mod aead;
+pub mod error;
+pub mod identity;
+pub mod legacy;
+pub mod ncd;
+pub mod noise;
+pub mod ticket;
+
+pub use aead::{AeadSession, Mdf3Frame, MediaAead};
+pub use error::{CryptoError, Result};
+pub use identity::{Ed25519Identity, P256LegacyIdentity, X25519StaticKey};
+pub use ncd::NodeCapabilityDescriptor;
+pub use noise::{
+    compute_handshake_prologue, NoiseHandshake, NoiseOutcome, NoisePattern, NoiseSettings,
+};
+pub use ticket::{
+    derive_early_key, is_msg_type_allowed_in_early, TicketContents, TicketReplayCache, TicketSealer,
+};
+
+use zeroize::Zeroize;
 
 /// Noise handshake role (Initiator vs Responder).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -28,8 +57,9 @@ pub enum KeyDirection {
     ResponderToInitiator = 0x02,
 }
 
-/// Placeholder directional session key slot for Phase 1 AEAD sessions.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Directional session key slot for AEAD sessions (key bytes are zeroized on drop and redacted
+/// from `Debug` output).
+#[derive(Clone, PartialEq, Eq)]
 pub struct SessionKeySlot {
     pub suite: CipherSuiteId,
     pub direction: KeyDirection,
@@ -65,6 +95,24 @@ impl SessionKeySlot {
     }
 }
 
+impl core::fmt::Debug for SessionKeySlot {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SessionKeySlot")
+            .field("suite", &self.suite)
+            .field("direction", &self.direction)
+            .field("epoch", &self.epoch)
+            .field("key_bytes", &"<redacted>")
+            .field("next_counter", &self.next_counter)
+            .finish()
+    }
+}
+
+impl Drop for SessionKeySlot {
+    fn drop(&mut self) {
+        self.key_bytes.zeroize();
+    }
+}
+
 /// 512-packet sliding anti-replay bitmap window (RFC 6479 style).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReplayWindow512 {
@@ -82,6 +130,22 @@ impl ReplayWindow512 {
             top: 0,
             bits: [0; 8],
         }
+    }
+
+    /// Returns whether `seq` would be accepted by [`Self::check_and_set`], without mutating the
+    /// window. Used to pre-filter packets *before* AEAD verification; the window must only be
+    /// advanced (via `check_and_set`) after authentication succeeded.
+    pub fn would_accept(&self, seq: u64) -> bool {
+        if !self.initialized || seq > self.top {
+            return true;
+        }
+        let offset = self.top - seq;
+        if offset >= Self::WINDOW_SIZE {
+            return false;
+        }
+        let word = (offset / 64) as usize;
+        let bit = (offset % 64) as u32;
+        (self.bits[word] & (1u64 << bit)) == 0
     }
 
     /// Checks whether `seq` is fresh and records it if accepted.
