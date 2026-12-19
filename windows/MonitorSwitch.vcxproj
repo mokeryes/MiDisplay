@@ -168,6 +168,7 @@
     <ClInclude Include="PeerLink.h" />
     <ClInclude Include="PeerProtocol.h" />
     <ClInclude Include="PortHostSync.h" />
+    <ClInclude Include="RustAudioSyncBridge.h" />
     <ClInclude Include="ScreenCalibrationOverlay.h" />
     <ClInclude Include="ScreenIpBinding.h" />
     <ClInclude Include="SoftKvmEngine.h" />
@@ -210,9 +211,6 @@
     </ClCompile>
     <ClCompile Include="AppState.cpp" />
     <ClCompile Include="AudioMixerEngine.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-    </ClCompile>
-    <ClCompile Include="..\third_party\webrtc_aec3\src\midisplay_aec3.cc">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="BleClient.cpp" />

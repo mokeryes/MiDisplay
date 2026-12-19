@@ -43,12 +43,12 @@ if (-not $cargo) {
     throw "cargo executable not found in PATH. Install the Rust toolchain with target $Target."
 }
 
-Write-Host "Building Rust core staticlib (target=$Target, CRT=/MD)..."
+Write-Host "Building Rust core staticlib (target=$Target, features=bundled-aec3, CRT=/MD)..."
 Push-Location -LiteralPath $coreDir
 try {
-    & $cargo.Source build -p midisplay-ffi-c --release --target $Target
+    & $cargo.Source build -p midisplay-ffi-c --release --features bundled-aec3 --target $Target
     if ($LASTEXITCODE -ne 0) {
-        throw "cargo build -p midisplay-ffi-c --release --target $Target failed with exit code $LASTEXITCODE."
+        throw "cargo build -p midisplay-ffi-c --release --features bundled-aec3 --target $Target failed with exit code $LASTEXITCODE."
     }
 }
 finally {
