@@ -37,6 +37,47 @@ public enum AudioEngineBackend: String, Equatable, Hashable, Sendable {
     }
 }
 
+// MARK: - Audio Opus Fallback Switch
+
+/// 自适应 5 ms CELT Opus 弱网回退开关配置：
+/// - 持久化 `UserDefaults` 键：`"AudioOpusFallbackEnabled"`（默认 `true`）；
+/// - 支持环境变量 `MIDISPLAY_AUDIO_OPUS_FALLBACK=0|false|off|1|true|on` 覆盖。
+public enum AudioOpusFallbackConfig {
+    public static let userDefaultsKey = "AudioOpusFallbackEnabled"
+    public static let environmentVariableName = "MIDISPLAY_AUDIO_OPUS_FALLBACK"
+
+    public static func resolve(
+        defaults: UserDefaults = .standard,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        if let raw = environment[environmentVariableName]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+           !raw.isEmpty {
+            switch raw {
+            case "0", "false", "off":
+                return false
+            case "1", "true", "on":
+                return true
+            default:
+                break
+            }
+        }
+        if let stored = defaults.object(forKey: userDefaultsKey) as? Bool {
+            return stored
+        }
+        return true
+    }
+
+    public static func isEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        resolve(defaults: defaults)
+    }
+
+    public static func setEnabled(_ enabled: Bool, in defaults: UserDefaults = .standard) {
+        defaults.set(enabled, forKey: userDefaultsKey)
+    }
+}
+
 // MARK: - Pure-C RT-Safe Bridge Contexts (Zero Locks, Zero Allocations, Zero ObjC/ARC)
 
 /// 读取当前进程 `mach_timebase_info`（非 RT 路径调用一次，结果按值写入 RT 结构体）。
@@ -492,6 +533,7 @@ public final class RustAudioSyncRuntime: @unchecked Sendable {
     public static let micCaptureSlot: UInt32 = 1
     public static let firstOutputRenderSlot: UInt32 = 2
     public static let mdc1ProbeByteLength: Int = 37
+    public static let capAudioCodecOpus: UInt64 = 1 << 8
 
     public static var isBundledAec3Enabled: Bool {
         md_audio_bundled_aec3_enabled() != 0
@@ -499,6 +541,14 @@ public final class RustAudioSyncRuntime: @unchecked Sendable {
 
     public var isBundledAec3Enabled: Bool {
         Self.isBundledAec3Enabled
+    }
+
+    public static var isBundledOpusEnabled: Bool {
+        md_audio_bundled_opus_enabled() != 0
+    }
+
+    public var isBundledOpusEnabled: Bool {
+        Self.isBundledOpusEnabled
     }
 
     /// 规范化后的 36 字符小写 UUID 主机 ID（与 Rust `HostId::parse` 契约一致）。
@@ -561,7 +611,8 @@ public final class RustAudioSyncRuntime: @unchecked Sendable {
         mediaUdpPort: UInt16 = 49530,
         agentAuthLevel: UInt8 = 0,
         nowMonoUsOverride: MdHostMonoUsOverrideFn? = nil,
-        callbackUserData: UnsafeMutableRawPointer? = nil
+        callbackUserData: UnsafeMutableRawPointer? = nil,
+        opusFallbackEnabled: Bool? = nil
     ) throws {
         let canonical = Self.canonicalizeHostId(hostId)
         self.hostId = canonical
@@ -614,6 +665,18 @@ public final class RustAudioSyncRuntime: @unchecked Sendable {
 
         guard status == Int32(MD_OK.rawValue), let validHandle = outHandle else {
             throw RustAudioSyncError.createFailed(status)
+        }
+        let effectiveOpusFallback = opusFallbackEnabled ?? AudioOpusFallbackConfig.resolve()
+        if !effectiveOpusFallback {
+            let fallbackStatus = md_audio_set_opus_fallback_enabled(validHandle, 0)
+            guard fallbackStatus == Int32(MD_OK.rawValue) else {
+                _ = md_core_shutdown(validHandle)
+                md_core_destroy(validHandle)
+                throw RustAudioSyncError.ffiError(
+                    operation: "md_audio_set_opus_fallback_enabled",
+                    status: fallbackStatus
+                )
+            }
         }
         self.handle = validHandle
     }
@@ -852,6 +915,112 @@ public final class RustAudioSyncRuntime: @unchecked Sendable {
                 localRenderSlot: localRenderSlot,
                 outMda2Buffer: buf
             )
+        }
+    }
+
+    /// 批量泵线程服务（非 RT）：排空 `sourceSlot` 采集环、同步喂入 `localRenderSlot` 延迟环，
+    /// 并按 `out_packet_lens[0..<packetCount]` 精准切分返回所有 `PCM16LE` 与变长 `Opus` `MDA2` 数据报。
+    public func pumpLocalCapturePackets(
+        sourceSlot: UInt32,
+        localRenderSlot: UInt32 = RustAudioSyncRuntime.disabledLocalRenderSlot,
+        maxBytes: Int = 16_384,
+        maxPackets: Int = 32
+    ) throws -> [Data] {
+        guard maxBytes >= 0, maxPackets >= 0 else {
+            throw RustAudioSyncError.invalidArgument("maxBytes and maxPackets must be non-negative")
+        }
+        return try withLiveHandle { h in
+            var outBuf = [UInt8](repeating: 0, count: maxBytes)
+            var packetLens = [UInt16](repeating: 0, count: maxPackets)
+            var packetCount: Int = 0
+            var totalBytes: Int = 0
+            let status: Int32 = outBuf.withUnsafeMutableBufferPointer { bufPtr in
+                packetLens.withUnsafeMutableBufferPointer { lensPtr in
+                    md_audio_pump_local_capture_packets(
+                        h,
+                        sourceSlot,
+                        localRenderSlot,
+                        maxBytes == 0 ? nil : bufPtr.baseAddress,
+                        maxBytes,
+                        maxPackets == 0 ? nil : lensPtr.baseAddress,
+                        maxPackets,
+                        &packetCount,
+                        &totalBytes
+                    )
+                }
+            }
+            guard status == Int32(MD_OK.rawValue) else {
+                throw RustAudioSyncError.ffiError(
+                    operation: "md_audio_pump_local_capture_packets",
+                    status: status
+                )
+            }
+            guard packetCount > 0 else {
+                return []
+            }
+            let safeCount = min(packetCount, maxPackets)
+            let safeTotal = min(totalBytes, maxBytes)
+            var packets: [Data] = []
+            packets.reserveCapacity(safeCount)
+            var offset = 0
+            try outBuf.withUnsafeBufferPointer { bufPtr in
+                guard let base = bufPtr.baseAddress else { return }
+                for i in 0..<safeCount {
+                    let pktLen = Int(packetLens[i])
+                    guard pktLen > 0, offset + pktLen <= safeTotal else {
+                        throw RustAudioSyncError.ffiError(
+                            operation: "md_audio_pump_local_capture_packets(invalid_packet_len)",
+                            status: Int32(MD_ERR_PROTO.rawValue)
+                        )
+                    }
+                    packets.append(Data(bytes: base.advanced(by: offset), count: pktLen))
+                    offset += pktLen
+                }
+            }
+            return packets
+        }
+    }
+
+    /// 启用或禁用自适应 5 ms CELT Opus 弱网回退，并同步更新快照中的 `CAP_AUDIO_CODEC_OPUS` (Bit 8)。
+    public func setOpusFallbackEnabled(_ enabled: Bool) throws {
+        try withLiveHandle { h in
+            let status = md_audio_set_opus_fallback_enabled(h, enabled ? 1 : 0)
+            guard status == Int32(MD_OK.rawValue) else {
+                throw RustAudioSyncError.ffiError(
+                    operation: "md_audio_set_opus_fallback_enabled",
+                    status: status
+                )
+            }
+        }
+    }
+
+    /// 上报对端音频网络遥测（丢包率千分比与抖动微秒），返回当前生效的 codecId（`0=PCM16LE`, `1=Opus`）。
+    @discardableResult
+    public func reportPeerNetFeedback(
+        sourceSlot: UInt32,
+        peerCapOpus: Bool,
+        lossPermille: UInt32,
+        jitterUs: UInt32,
+        nowMonoUs: Int64
+    ) throws -> UInt8 {
+        try withLiveHandle { h in
+            var activeCodec: UInt8 = 0
+            let status = md_audio_report_peer_net_feedback(
+                h,
+                sourceSlot,
+                peerCapOpus ? 1 : 0,
+                lossPermille,
+                jitterUs,
+                nowMonoUs,
+                &activeCodec
+            )
+            guard status == Int32(MD_OK.rawValue) else {
+                throw RustAudioSyncError.ffiError(
+                    operation: "md_audio_report_peer_net_feedback",
+                    status: status
+                )
+            }
+            return activeCodec
         }
     }
 
@@ -1150,7 +1319,25 @@ public final class RustAudioSyncRuntime: @unchecked Sendable {
         }
     }
 
+    /// 读取 UTF-8 JSON 快照（`sinceGen != 0 && sinceGen == currentGen` 时返回 `nil`）。
+    public func readSnapshotJson(sinceGen: UInt64 = 0) throws -> String? {
+        try withLiveHandle { h in
+            var slice = MdByteSlice(ptr: nil, len: 0, cap: 0)
+            let status = md_core_read_snapshot_json(h, sinceGen, &slice)
+            guard status == Int32(MD_OK.rawValue) else {
+                throw RustAudioSyncError.ffiError(operation: "md_core_read_snapshot_json", status: status)
+            }
+            defer { md_core_free_slice(slice) }
+            guard let ptr = slice.ptr, slice.len > 0 else {
+                return nil
+            }
+            let bytes = UnsafeBufferPointer(start: ptr, count: slice.len)
+            return String(decoding: bytes, as: UTF8.self)
+        }
+    }
+
     /// 按 40B 头 + PCM16LE 载荷长度切分 `pumpLocalCapture` 连续输出的多个 `MDA2` 数据报。
+    /// 当 `codecId == 1`（变长 Opus 5ms CELT）时，将 `base[offset..<limit]` 作为单帧数据报提取并结束循环，兼容既有单包模式。
     public static func splitMda2Datagrams(from buffer: UnsafeBufferPointer<UInt8>, length: Int) -> [Data] {
         guard let base = buffer.baseAddress, length > 0 else { return [] }
         let limit = min(length, buffer.count)
@@ -1165,6 +1352,11 @@ public final class RustAudioSyncRuntime: @unchecked Sendable {
                 break
             }
             let vfc = base[offset + 4]
+            let codecId = vfc & 0x03
+            if codecId == 1 {
+                packets.append(Data(bytes: base.advanced(by: offset), count: limit - offset))
+                break
+            }
             let isDtx = ((vfc >> 5) & 0x01) != 0
             let channels = Int((vfc >> 2) & 0x03)
             let frameSamples = (Int(base[offset + 6]) << 8) | Int(base[offset + 7])
