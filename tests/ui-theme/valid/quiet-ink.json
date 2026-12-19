@@ -1,0 +1,58 @@
+{
+  "schemaVersion": 1,
+  "id": "quiet-ink",
+  "version": "1.0.0",
+  "minAppVersion": "2.8.0",
+  "name": {
+    "zh-CN": "静墨",
+    "en": "Quiet Ink"
+  },
+  "base": "liquid-glass",
+  "tokens": {
+    "common": {
+      "type.number": {
+        "family": "system",
+        "size": 28,
+        "weight": 600,
+        "tabular": true
+      },
+      "motion.transition": 160
+    },
+    "light": {
+      "color.secondary": "#595960"
+    },
+    "dark": {
+      "color.secondary": "#B5B5BC"
+    }
+  },
+  "recipes": {
+    "choice": {
+      "slots": {
+        "gap": "$space.inline"
+      },
+      "states": {
+        "hover": {
+          "fill": "$color.hover"
+        }
+      }
+    }
+  },
+  "components": {
+    "Display-04": {
+      "slots": {
+        "gap": "$space.row"
+      },
+      "states": {
+        "selected": {
+          "fill": "$color.selected",
+          "text": "$color.onSelected"
+        }
+      }
+    },
+    "Base-06": {
+      "slots": {
+        "valueFont": "$type.number"
+      }
+    }
+  }
+}

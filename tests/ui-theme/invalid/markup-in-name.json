@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "markup-in-name",
+  "version": "1.0.0",
+  "minAppVersion": "2.8.0",
+  "name": {
+    "zh-CN": "负例测试",
+    "en": "<b>Bad</b>"
+  },
+  "base": "liquid-glass",
+  "tokens": {
+    "common": {},
+    "light": {},
+    "dark": {}
+  }
+}

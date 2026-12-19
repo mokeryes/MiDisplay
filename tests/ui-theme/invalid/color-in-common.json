@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "color-in-common",
+  "version": "1.0.0",
+  "minAppVersion": "2.8.0",
+  "name": {
+    "zh-CN": "负例测试",
+    "en": "Invalid Case"
+  },
+  "base": "liquid-glass",
+  "tokens": {
+    "common": {
+      "color.ink": "#111114"
+    },
+    "light": {},
+    "dark": {}
+  }
+}

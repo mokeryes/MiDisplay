@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "unauthorized-signal-color",
+  "version": "1.0.0",
+  "minAppVersion": "2.8.0",
+  "name": {
+    "zh-CN": "负例测试",
+    "en": "Invalid Case"
+  },
+  "base": "liquid-glass",
+  "tokens": {
+    "common": {},
+    "light": {},
+    "dark": {}
+  },
+  "components": {
+    "Base-02": {
+      "slots": {
+        "text": "$color.positive"
+      }
+    }
+  }
+}

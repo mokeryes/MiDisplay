@@ -1,0 +1,364 @@
+{
+  "schemaVersion": 1,
+  "description": "Shared cross-platform expected resolution snapshots for Swift and C++20 theme engines.",
+  "colorFormat": "uppercase-srgb-rrggbbaa",
+  "scenarios": {
+    "quiet-ink": {
+      "light": {
+        "theme": "quiet-ink",
+        "mode": "light",
+        "environment": {
+          "highContrast": false,
+          "reduceTransparency": false,
+          "reduceMotion": false,
+          "supportsGlass": true
+        },
+        "tokens": {
+          "color.secondary": "#595960FF",
+          "motion.transition": 160,
+          "motion.transition.saved": 160,
+          "type.number.size": 28
+        },
+        "components": {
+          "Display-04": {
+            "normal": {
+              "gap": 12,
+              "fill": "#FFFFFFE6",
+              "text": "#111114FF"
+            },
+            "hover": {
+              "gap": 12,
+              "fill": "#ECEEF2FF",
+              "text": "#111114FF"
+            },
+            "selected": {
+              "gap": 12,
+              "fill": "#111114EB",
+              "text": "#FFFFFFFF"
+            },
+            "selected+hover": {
+              "states": ["selected", "hover"],
+              "gap": 12,
+              "fill": "#111114EB",
+              "text": "#FFFFFFFF"
+            }
+          },
+          "Base-05": {
+            "normal": {
+              "gap": 8
+            }
+          },
+          "Base-06": {
+            "normal": {
+              "valueFont.size": 28,
+              "valueFont.weight": 600,
+              "valueFont.tabular": true
+            }
+          }
+        }
+      },
+      "dark": {
+        "theme": "quiet-ink",
+        "mode": "dark",
+        "environment": {
+          "highContrast": false,
+          "reduceTransparency": false,
+          "reduceMotion": false,
+          "supportsGlass": true
+        },
+        "tokens": {
+          "color.secondary": "#B5B5BCFF",
+          "motion.transition": 160,
+          "motion.transition.saved": 160,
+          "type.number.size": 28
+        },
+        "components": {
+          "Display-04": {
+            "normal": {
+              "gap": 12,
+              "fill": "#1C1D22EB",
+              "text": "#F4F4F7FF"
+            },
+            "hover": {
+              "gap": 12,
+              "fill": "#2E3039FF",
+              "text": "#F4F4F7FF"
+            },
+            "selected": {
+              "gap": 12,
+              "fill": "#F4F4F7F2",
+              "text": "#111114FF"
+            },
+            "selected+hover": {
+              "states": ["selected", "hover"],
+              "gap": 12,
+              "fill": "#F4F4F7F2",
+              "text": "#111114FF"
+            }
+          },
+          "Base-05": {
+            "normal": {
+              "gap": 8
+            }
+          },
+          "Base-06": {
+            "normal": {
+              "valueFont.size": 28
+            }
+          }
+        }
+      },
+      "reduceMotion": {
+        "theme": "quiet-ink",
+        "mode": "light",
+        "environment": {
+          "highContrast": false,
+          "reduceTransparency": false,
+          "reduceMotion": true,
+          "supportsGlass": true
+        },
+        "tokens": {
+          "motion.feedback": 0,
+          "motion.transition": 0,
+          "motion.transition.saved": 160
+        }
+      },
+      "disabledStateMasking": {
+        "theme": "quiet-ink",
+        "mode": "light",
+        "environment": {
+          "highContrast": false,
+          "reduceTransparency": false,
+          "reduceMotion": false,
+          "supportsGlass": true
+        },
+        "component": "Display-04",
+        "inputStates": ["hover", "pressed", "dragging", "disabled"],
+        "excludedStates": ["hover", "pressed", "dragging"],
+        "expected": {
+          "fill": "#FFFFFFE6",
+          "text": "#111114FF",
+          "gap": 12
+        }
+      }
+    },
+    "hybrid-neumorphism": {
+      "light": {
+        "theme": "hybrid-neumorphism",
+        "mode": "light",
+        "environment": {
+          "highContrast": false,
+          "reduceTransparency": false,
+          "reduceMotion": false,
+          "supportsGlass": true
+        },
+        "tokens": {
+          "material.content": "solid",
+          "material.floating": "solid",
+          "material.primary": "solid",
+          "radius.card": 18,
+          "radius.hero": 22,
+          "radius.well": 10,
+          "space.card": 18,
+          "stroke.thin": 1,
+          "stroke.focus": 2,
+          "color.surface": "#F7F9FCFF",
+          "color.canvas": "#EDF1F6FF",
+          "color.tile": "#E1E6EDFF",
+          "color.ink": "#273345FF",
+          "color.glassFallback": "#EDF1F6FF"
+        },
+        "components": {
+          "Base-11": {
+            "normal": {
+              "track": "#E1E6EDFF",
+              "indicator": "#273345FF"
+            }
+          }
+        }
+      },
+      "dark": {
+        "theme": "hybrid-neumorphism",
+        "mode": "dark",
+        "environment": {
+          "highContrast": false,
+          "reduceTransparency": false,
+          "reduceMotion": false,
+          "supportsGlass": true
+        },
+        "tokens": {
+          "material.content": "solid",
+          "material.floating": "solid",
+          "material.primary": "solid",
+          "radius.card": 18,
+          "color.surface": "#2D323AFF",
+          "color.canvas": "#252931FF",
+          "color.tile": "#20242BFF",
+          "color.ink": "#F1F4F7FF",
+          "color.glassFallback": "#252931FF"
+        },
+        "components": {
+          "Base-11": {
+            "normal": {
+              "track": "#20242BFF",
+              "indicator": "#F1F4F7FF"
+            }
+          }
+        }
+      },
+      "highContrast": {
+        "theme": "hybrid-neumorphism",
+        "mode": "light",
+        "environment": {
+          "highContrast": true,
+          "reduceTransparency": false,
+          "reduceMotion": false,
+          "supportsGlass": true
+        },
+        "tokens": {
+          "material.floating": "solid",
+          "material.primary": "solid",
+          "color.surface": "#F7F9FCFF"
+        },
+        "constraints": {
+          "stroke.thin.min": 1.0,
+          "stroke.focus.min": 2.5
+        }
+      },
+      "reduceTransparency": {
+        "theme": "hybrid-neumorphism",
+        "mode": "light",
+        "environment": {
+          "highContrast": false,
+          "reduceTransparency": true,
+          "reduceMotion": false,
+          "supportsGlass": true
+        },
+        "tokens": {
+          "material.floating": "solid",
+          "material.primary": "solid",
+          "color.glassFallback": "#EDF1F6FF"
+        },
+        "constraints": {
+          "color.glassFallback.opaque": true
+        }
+      }
+    },
+    "liquid-glass": {
+      "light": {
+        "theme": "liquid-glass",
+        "mode": "light",
+        "environment": {
+          "highContrast": false,
+          "reduceTransparency": false,
+          "reduceMotion": false,
+          "supportsGlass": true
+        },
+        "tokens": {
+          "material.content": "solid",
+          "material.floating": "glass",
+          "material.primary": "inkGlass",
+          "radius.card": 26,
+          "stroke.thin": 0.5,
+          "stroke.focus": 2,
+          "color.canvas": "#F3F4F6FF",
+          "color.surface": "#FFFFFFE6",
+          "color.ink": "#111114FF",
+          "color.glassFallback": "#FFFFFFC2"
+        }
+      },
+      "dark": {
+        "theme": "liquid-glass",
+        "mode": "dark",
+        "environment": {
+          "highContrast": false,
+          "reduceTransparency": false,
+          "reduceMotion": false,
+          "supportsGlass": true
+        },
+        "tokens": {
+          "material.content": "solid",
+          "material.floating": "glass",
+          "material.primary": "inkGlass",
+          "radius.card": 26,
+          "stroke.thin": 0.5,
+          "stroke.focus": 2,
+          "color.canvas": "#111215FF",
+          "color.surface": "#1C1D22EB",
+          "color.ink": "#F4F4F7FF",
+          "color.glassFallback": "#23252CD6"
+        }
+      },
+      "reduceTransparency": {
+        "theme": "liquid-glass",
+        "mode": "light",
+        "environment": {
+          "highContrast": false,
+          "reduceTransparency": true,
+          "reduceMotion": false,
+          "supportsGlass": true
+        },
+        "tokens": {
+          "material.content": "solid",
+          "material.floating": "solid",
+          "material.primary": "solid",
+          "color.glassFallback": "#FFFFFFFF"
+        },
+        "darkFallback": {
+          "color.glassFallback": "#23252CFF"
+        },
+        "constraints": {
+          "color.glassFallback.opaque": true
+        }
+      },
+      "supportsGlassFalse": {
+        "theme": "liquid-glass",
+        "mode": "light",
+        "environment": {
+          "highContrast": false,
+          "reduceTransparency": false,
+          "reduceMotion": false,
+          "supportsGlass": false
+        },
+        "tokens": {
+          "material.content": "solid",
+          "material.floating": "solid",
+          "material.primary": "solid",
+          "color.glassFallback": "#FFFFFFC2"
+        }
+      },
+      "highContrast": {
+        "theme": "liquid-glass",
+        "mode": "light",
+        "environment": {
+          "highContrast": true,
+          "reduceTransparency": false,
+          "reduceMotion": false,
+          "supportsGlass": true
+        },
+        "constraints": {
+          "stroke.thin.min": 1.0,
+          "stroke.focus.min": 2.5
+        }
+      }
+    },
+    "zero-values": {
+      "light": {
+        "theme": "zero-values",
+        "mode": "light",
+        "environment": {
+          "highContrast": false,
+          "reduceTransparency": false,
+          "reduceMotion": false,
+          "supportsGlass": true
+        },
+        "tokens": {
+          "space.inline": 0,
+          "radius.well": 0,
+          "motion.feedback": 0,
+          "motion.transition": 0
+        }
+      }
+    }
+  }
+}
