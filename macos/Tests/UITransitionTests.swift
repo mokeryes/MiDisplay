@@ -472,5 +472,142 @@ func runUITransitionTests() {
     }
 
     precondition(defaults.integer(forKey: "legacy") == 42)
+
+    // P3 Policy: MIDISPLAY_UI_NEW=1 umbrella, default batches=3, explicit mask override, legacy rescue, candidate isolation, previewOverride
+    do {
+        let newDefault = T.Policy(["MIDISPLAY_UI_NEW": "1"])
+        precondition(newDefault.enabled)
+        precondition(newDefault.batches == 3, "MIDISPLAY_UI_NEW=1 must default batches to 3 (M0 + M1)")
+        precondition(!newDefault.candidate, "candidate must remain strictly gated by MIDISPLAY_UI_THEME=1")
+        precondition(newDefault.previewOverride == nil)
+        precondition(newDefault.permits(.home, installed: 3))
+        precondition(newDefault.permits(.theme, installed: 3))
+        precondition(newDefault.permits(.display, installed: 3))
+        precondition(!newDefault.permits(.layout, installed: 255))
+        precondition(!newDefault.permits(.display, installed: 1))
+
+        let newWithExplicitBatch = T.Policy(["MIDISPLAY_UI_NEW": "1", "MIDISPLAY_UI_BATCHES": "1"])
+        precondition(newWithExplicitBatch.enabled && newWithExplicitBatch.batches == 1)
+        precondition(newWithExplicitBatch.permits(.home, installed: 255))
+        precondition(!newWithExplicitBatch.permits(.display, installed: 255))
+
+        let newWithInvalidBatch = T.Policy(["MIDISPLAY_UI_NEW": "1", "MIDISPLAY_UI_BATCHES": "256"])
+        precondition(newWithInvalidBatch.enabled && newWithInvalidBatch.batches == 0)
+        let newWithBadChars = T.Policy(["MIDISPLAY_UI_NEW": "1", "MIDISPLAY_UI_BATCHES": "3a"])
+        precondition(newWithBadChars.enabled && newWithBadChars.batches == 0)
+
+        let newWithThemeFlag = T.Policy(["MIDISPLAY_UI_NEW": "1", "MIDISPLAY_UI_THEME": "1"])
+        precondition(newWithThemeFlag.enabled && newWithThemeFlag.candidate)
+
+        let newWithLegacyZero = T.Policy(["MIDISPLAY_UI_NEW": "1", "MIDISPLAY_LEGACY_UI": "0"])
+        precondition(newWithLegacyZero.enabled && newWithLegacyZero.batches == 3)
+
+        let newBlockedByLegacy = T.Policy([
+            "MIDISPLAY_UI_NEW": "1",
+            "MIDISPLAY_UI_P1": "1",
+            "MIDISPLAY_UI_BATCHES": "255",
+            "MIDISPLAY_UI_THEME": "1",
+            "MIDISPLAY_UI_THEME_ID": "hybrid-neumorphism",
+            "MIDISPLAY_UI_APPEARANCE": "dark",
+            "MIDISPLAY_LEGACY_UI": "1"
+        ])
+        precondition(!newBlockedByLegacy.enabled)
+        precondition(newBlockedByLegacy.batches == 0)
+        precondition(!newBlockedByLegacy.candidate)
+        precondition(newBlockedByLegacy.previewOverride == nil)
+
+        let newWithPreview = T.Policy([
+            "MIDISPLAY_UI_NEW": "1",
+            "MIDISPLAY_UI_THEME_ID": "hybrid-neumorphism",
+            "MIDISPLAY_UI_APPEARANCE": "dark"
+        ])
+        precondition(newWithPreview.previewOverride?.themeId == "hybrid-neumorphism")
+        precondition(newWithPreview.previewOverride?.appearance == .dark)
+
+        let newWithUnknownTheme = T.Policy([
+            "MIDISPLAY_UI_NEW": "1",
+            "MIDISPLAY_UI_THEME_ID": "non-existent",
+            "MIDISPLAY_UI_APPEARANCE": "midnight"
+        ])
+        precondition(newWithUnknownTheme.previewOverride == nil)
+
+        // P1 without MIDISPLAY_UI_NEW retains exact batches=0 default
+        let p1Only = T.Policy(["MIDISPLAY_UI_P1": "1"])
+        precondition(p1Only.enabled && p1Only.batches == 0 && !p1Only.candidate)
+    }
+
+    // N3: minimumBrightness & normalizeScreenBrightness contract
+    do {
+        precondition(T.minimumBrightness(for: "builtin:LCD") == 0)
+        precondition(T.minimumBrightness(for: "external:HDMI-1") == 1)
+        precondition(T.minimumBrightness(for: "smart:1234") == 1)
+        precondition(T.minimumBrightness(for: "") == 1)
+
+        // Offline always returns nil (even when sleeping or raw value present)
+        precondition(T.normalizeScreenBrightness(id: "builtin:LCD", online: false, sleeping: false, rawBrightness: 50, hasKnownReading: true) == nil)
+        precondition(T.normalizeScreenBrightness(id: "external:A", online: false, sleeping: true, rawBrightness: 0, hasKnownReading: true) == nil)
+
+        // Online + sleeping returns 0 regardless of raw reading
+        precondition(T.normalizeScreenBrightness(id: "external:A", online: true, sleeping: true, rawBrightness: nil, hasKnownReading: false) == 0)
+        precondition(T.normalizeScreenBrightness(id: "external:A", online: true, sleeping: true, rawBrightness: 45, hasKnownReading: true) == 0)
+        precondition(T.normalizeScreenBrightness(id: "builtin:LCD", online: true, sleeping: true, rawBrightness: 20, hasKnownReading: true) == 0)
+
+        // Unknown reading never renders default 0 as 0%
+        precondition(T.normalizeScreenBrightness(id: "builtin:LCD", online: true, sleeping: false, rawBrightness: 0, hasKnownReading: false) == nil)
+        precondition(T.normalizeScreenBrightness(id: "external:A", online: true, sleeping: false, rawBrightness: 0, hasKnownReading: false) == nil)
+        precondition(T.normalizeScreenBrightness(id: "external:A", online: true, sleeping: false, rawBrightness: nil, hasKnownReading: true) == nil)
+
+        // Builtin allows 0...100; rejects out-of-range
+        precondition(T.normalizeScreenBrightness(id: "builtin:LCD", online: true, sleeping: false, rawBrightness: 0, hasKnownReading: true) == 0)
+        precondition(T.normalizeScreenBrightness(id: "builtin:LCD", online: true, sleeping: false, rawBrightness: 100, hasKnownReading: true) == 100)
+        precondition(T.normalizeScreenBrightness(id: "builtin:LCD", online: true, sleeping: false, rawBrightness: -1, hasKnownReading: true) == nil)
+        precondition(T.normalizeScreenBrightness(id: "builtin:LCD", online: true, sleeping: false, rawBrightness: 101, hasKnownReading: true) == nil)
+
+        // Non-builtin rejects 0 while !sleeping; allows 1...100
+        precondition(T.normalizeScreenBrightness(id: "external:A", online: true, sleeping: false, rawBrightness: 0, hasKnownReading: true) == nil)
+        precondition(T.normalizeScreenBrightness(id: "smart:S1", online: true, sleeping: false, rawBrightness: 0, hasKnownReading: true) == nil)
+        precondition(T.normalizeScreenBrightness(id: "external:A", online: true, sleeping: false, rawBrightness: 1, hasKnownReading: true) == 1)
+        precondition(T.normalizeScreenBrightness(id: "external:A", online: true, sleeping: false, rawBrightness: 100, hasKnownReading: true) == 100)
+        precondition(T.normalizeScreenBrightness(id: "external:A", online: true, sleeping: false, rawBrightness: 101, hasKnownReading: true) == nil)
+    }
+
+    // Store.dispatch(.selectScreen) validation (empty / duplicate / missing / sink failure / valid)
+    do {
+        let selStore = T.Store(session: 21)
+        var selectedLog: [String] = []
+        var allowSelectSink = true
+        let selSink: (T.Action) -> Bool = { action in
+            if case .selectScreen(let id) = action {
+                selectedLog.append(id)
+                return allowSelectSink
+            }
+            return false
+        }
+        let s = T.Summary(
+            screens: [
+                T.Screen(id: "", name: "Empty", online: true, brightness: 50),
+                T.Screen(id: "dup", name: "Dup1", online: true, brightness: 50),
+                T.Screen(id: "dup", name: "Dup2", online: true, brightness: 60),
+                T.Screen(id: "external:A", name: "Desk", online: true, brightness: 55),
+                T.Screen(id: "external:OFF", name: "Off", online: false, brightness: nil)
+            ],
+            selected: "external:A"
+        )
+        precondition(selStore.receive(s, session: 21, sequence: 1))
+        precondition(selStore.dispatch(selStore.request(.selectScreen("")), to: selSink) == .unavailable)
+        precondition(selStore.dispatch(selStore.request(.selectScreen("dup")), to: selSink) == .unavailable)
+        precondition(selStore.dispatch(selStore.request(.selectScreen("missing")), to: selSink) == .unavailable)
+        precondition(selectedLog.isEmpty)
+
+        precondition(selStore.dispatch(selStore.request(.selectScreen("external:OFF")), to: selSink) == .accepted)
+        precondition(selectedLog == ["external:OFF"])
+        // Accepted command must not mutate summary directly before receive()
+        precondition(selStore.summary.selected == "external:A")
+
+        allowSelectSink = false
+        precondition(selStore.dispatch(selStore.request(.selectScreen("external:A")), to: selSink) == .unavailable)
+        precondition(selectedLog == ["external:OFF", "external:A"])
+    }
+
     print("UITransition Swift tests passed")
 }
