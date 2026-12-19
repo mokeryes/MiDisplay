@@ -8,6 +8,11 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+bundled-aec3 = ["midisplay-audio/bundled-aec3"]
+bundled-opus = ["midisplay-audio/bundled-opus"]
+
 [dependencies]
 midisplay-audio.workspace = true
 midisplay-clock.workspace = true
