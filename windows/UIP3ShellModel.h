@@ -617,6 +617,53 @@ namespace UIP3Shell
             return FindNavCatalogItem(page) != nullptr;
         }
 
+        // P4a migration gate: Batches 0..2 (Home, Theme, Display, Layout) are migrated when
+        // permitted by policy and installed; Batches 3..7 stay on legacy panes.
+        static bool IsMigrated(
+            UITransition::Page page,
+            UITransition::Policy const& policy,
+            unsigned installed) noexcept
+        {
+            auto const idx = static_cast<size_t>(page);
+            if (idx >= UITransition::Batches.size()) return false;
+            if (UITransition::Batches[idx] > 2u) return false;
+            return policy.Permits(page, installed);
+        }
+
+        static bool IsMigratedInP3(
+            UITransition::Page page,
+            UITransition::Policy const& policy,
+            unsigned installed) noexcept
+        {
+            return IsMigrated(page, policy, installed);
+        }
+
+        static constexpr UITransition::Pane LegacyFallbackPane(UITransition::Page page) noexcept
+        {
+            return UITransition::Legacy(page);
+        }
+
+        // L09: Jump from Peer / Synergy context to Layout while preserving source for Return-to-Source.
+        UITransition::Route OpenLayoutFromPeer(
+            UITransition::Summary const& summary,
+            std::wstring peerHostId = {},
+            std::wstring layoutDisplayObject = {})
+        {
+            UITransition::Route sourceRoute{UITransition::Page::Peer};
+            if (!peerHostId.empty())
+            {
+                sourceRoute.object = std::move(peerHostId);
+            }
+            else if (currentRoute_.page == UITransition::Page::Peer)
+            {
+                sourceRoute = currentRoute_;
+            }
+            return OpenExplicit(
+                UITransition::Route{UITransition::Page::Layout, std::move(layoutDisplayObject)},
+                summary,
+                ReturnSource{std::move(sourceRoute), L"peer-synergy"});
+        }
+
         // First normal open lands on Home; subsequent normal opens restore last remembered valid page.
         UITransition::Route OpenNormal(UITransition::Summary const& summary)
         {
