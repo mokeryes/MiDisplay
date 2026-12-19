@@ -448,6 +448,7 @@ public protocol SystemAudioOutputReading: Sendable {
 public protocol SystemAudioCatalogReading: Sendable {
     func readAllEndpoints() -> [LocalAudioEndpointSnapshot]
     func readDefaultOutputDeviceUid() -> String?
+    func readDefaultInputDeviceUid() -> String?
     func readEndpointVolumeAndMute(deviceId: AudioDeviceID) -> (volumePercent: Int, isMuted: Bool, supportsHardwareVolume: Bool)
     func writeHardwareVolume(deviceId: AudioDeviceID, volumePercent: Int) -> Bool
     func writeHardwareMute(deviceId: AudioDeviceID, muted: Bool) -> Bool
@@ -458,6 +459,10 @@ public protocol SystemAudioCatalogReading: Sendable {
 }
 
 public extension SystemAudioCatalogReading {
+    func readDefaultInputDeviceUid() -> String? {
+        nil
+    }
+
     func readInputEndpointVolumeAndMute(
         deviceId: AudioDeviceID
     ) -> (volumePercent: Int, isMuted: Bool, supportsHardwareVolume: Bool, supportsHardwareMute: Bool) {
@@ -654,6 +659,28 @@ public struct CoreAudioEndpointCatalogReader: SystemAudioCatalogReading {
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            0,
+            nil,
+            &size,
+            &deviceId
+        )
+        guard status == noErr, deviceId != AudioDeviceID(kAudioObjectUnknown) else {
+            return nil
+        }
+        return CoreAudioOutputDeviceReader.readDeviceUid(for: deviceId)
+    }
+
+    public func readDefaultInputDeviceUid() -> String? {
+        var deviceId = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
@@ -1496,6 +1523,12 @@ public final class SystemAudioOutputMonitor: @unchecked Sendable {
             inputEchoGuard.recordSelfWrite(deviceUid: deviceUid, targetVolumePercent: clampedRestore, targetMuted: false, nowMs: nowMs)
             return catalogReader.writeHardwareInputVolume(deviceId: endpoint.deviceId, volumePercent: clampedRestore)
         }
+    }
+
+    /// 读取当前 macOS 系统默认输入设备 UID（`kAudioHardwarePropertyDefaultInputDevice`）。
+    /// 请在后台队列调用（如 `hardwareControlQueue`），避免在 `@MainActor` 同步触碰 CoreAudio HAL。
+    public func readDefaultInputDeviceUid() -> String? {
+        catalogReader.readDefaultInputDeviceUid()
     }
 
     /// 切换 macOS 系统默认输入设备（`kAudioHardwarePropertyDefaultInputDevice`，公开稳定 CoreAudio API）。

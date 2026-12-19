@@ -1023,6 +1023,8 @@ public final class CoreAudioMicCaptureEngine {
 
     private var audioUnit: AudioComponentInstance?
     private var activeDeviceId: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
+    private var listenerDeviceId: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
+    private var captureSampleRate: Double = CoreAudioMicCaptureEngine.sampleRate
     private var deviceListenerBlock: AudioObjectPropertyListenerBlock?
     private var registeredListenerAddresses: [AudioObjectPropertyAddress] = []
 
@@ -1039,6 +1041,8 @@ public final class CoreAudioMicCaptureEngine {
     private var _onDeviceInvalidated: ((AudioDeviceID) -> Void)?
     private var _isRunning: Bool = false
     private var _currentDeviceId: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
+    private var _micNonZeroFrames: UInt64 = 0
+    private var _micTotalFrames: UInt64 = 0
 
     public var isRunning: Bool {
         stateLock.lock()
@@ -1050,6 +1054,13 @@ public final class CoreAudioMicCaptureEngine {
         stateLock.lock()
         defer { stateLock.unlock() }
         return _currentDeviceId
+    }
+
+    /// 锁安全只读麦克风采集帧统计（RMS > 1e-6 记为非零帧），供 30s 遥测心跳诊断使用。
+    public func micCaptureFrameStats() -> (nonZeroFrames: UInt64, totalFrames: UInt64) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return (_micNonZeroFrames, _micTotalFrames)
     }
 
     public var aec: AcousticEchoCanceller? {
@@ -1295,32 +1306,25 @@ public final class CoreAudioMicCaptureEngine {
                 UInt32(MemoryLayout<UInt32>.size)
             )
 
-            // Output side of Bus 1 -> 48kHz / 1ch / Float32 interleaved (AUHAL handles HW rate conversion)
-            var clientFormat = AudioStreamBasicDescription(
-                mSampleRate: Self.sampleRate,
-                mFormatID: kAudioFormatLinearPCM,
-                mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
-                mBytesPerPacket: 4,
-                mFramesPerPacket: 1,
-                mBytesPerFrame: 4,
-                mChannelsPerFrame: 1,
-                mBitsPerChannel: 32,
-                mReserved: 0
-            )
-            let fmtStatus = AudioUnitSetProperty(
+            // Query Bus 1 Input native hardware StreamFormat for non-48kHz / multi-channel fallback
+            var hwFormat = AudioStreamBasicDescription()
+            var hwFormatSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+            let hwFmtStatus = AudioUnitGetProperty(
                 unit,
                 kAudioUnitProperty_StreamFormat,
-                kAudioUnitScope_Output,
+                kAudioUnitScope_Input,
                 1,
-                &clientFormat,
-                UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+                &hwFormat,
+                &hwFormatSize
             )
-            guard fmtStatus == noErr else {
-                throw CoreAudioDirectedRendererError.failedToConfigureAudioUnit("StreamFormat(Output/1)", fmtStatus)
-            }
+            let hwRate: Double = (hwFmtStatus == noErr && hwFormat.mSampleRate > 0)
+                ? hwFormat.mSampleRate
+                : CoreAudioEndpointCatalogReader.readNominalSampleRate(deviceId: deviceId)
+            let hwCh: Int = (hwFmtStatus == noErr && hwFormat.mChannelsPerFrame > 0)
+                ? Int(hwFormat.mChannelsPerFrame)
+                : max(1, CoreAudioEndpointCatalogReader.readChannelCount(deviceId: deviceId, scope: kAudioObjectPropertyScopeInput))
 
             ioContextPtr.pointee.audioUnit = unit
-            ioContextPtr.pointee.captureChannels = 1
 
             var cbStruct = AURenderCallbackStruct(
                 inputProc: micCaptureInputCallback,
@@ -1338,11 +1342,73 @@ public final class CoreAudioMicCaptureEngine {
                 throw CoreAudioDirectedRendererError.failedToConfigureAudioUnit("SetInputCallback", cbStatus)
             }
 
-            let initStatus = AudioUnitInitialize(unit)
-            guard initStatus == noErr else {
-                throw CoreAudioDirectedRendererError.failedToInitializeAudioUnit(initStatus)
+            // Prefer 48kHz 1ch Float32; fall back to hwRate + 1ch or hwRate + min(2, max(1, hwCh)) on format/init rejection
+            var formatCandidates: [(rate: Double, ch: Int)] = [(Self.sampleRate, 1)]
+            if hwRate > 0 && abs(hwRate - Self.sampleRate) > 1.0 {
+                formatCandidates.append((hwRate, 1))
+            }
+            let fallbackCh = min(2, max(1, hwCh))
+            if fallbackCh > 1 {
+                let fallbackRate = hwRate > 0 ? hwRate : Self.sampleRate
+                if !formatCandidates.contains(where: { abs($0.rate - fallbackRate) <= 1.0 && $0.ch == fallbackCh }) {
+                    formatCandidates.append((fallbackRate, fallbackCh))
+                }
             }
 
+            var chosenRate = Self.sampleRate
+            var chosenCh = 1
+            var initialized = false
+            var lastError: Error = CoreAudioDirectedRendererError.failedToInitializeAudioUnit(-1)
+
+            for candidate in formatCandidates {
+                let chU32 = UInt32(candidate.ch)
+                let bytesPerFrame = UInt32(MemoryLayout<Float>.size) * chU32
+                var clientFormat = AudioStreamBasicDescription(
+                    mSampleRate: candidate.rate,
+                    mFormatID: kAudioFormatLinearPCM,
+                    mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+                    mBytesPerPacket: bytesPerFrame,
+                    mFramesPerPacket: 1,
+                    mBytesPerFrame: bytesPerFrame,
+                    mChannelsPerFrame: chU32,
+                    mBitsPerChannel: 32,
+                    mReserved: 0
+                )
+                let fmtStatus = AudioUnitSetProperty(
+                    unit,
+                    kAudioUnitProperty_StreamFormat,
+                    kAudioUnitScope_Output,
+                    1,
+                    &clientFormat,
+                    UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+                )
+                guard fmtStatus == noErr else {
+                    lastError = CoreAudioDirectedRendererError.failedToConfigureAudioUnit(
+                        "StreamFormat(Output/1,\(Int(candidate.rate.rounded()))Hz,\(candidate.ch)ch)",
+                        fmtStatus
+                    )
+                    continue
+                }
+
+                ioContextPtr.pointee.captureChannels = Int32(candidate.ch)
+                OSMemoryBarrier()
+
+                let initStatus = AudioUnitInitialize(unit)
+                if initStatus == noErr {
+                    chosenRate = candidate.rate
+                    chosenCh = candidate.ch
+                    initialized = true
+                    break
+                } else {
+                    lastError = CoreAudioDirectedRendererError.failedToInitializeAudioUnit(initStatus)
+                }
+            }
+
+            guard initialized else {
+                throw lastError
+            }
+
+            captureSampleRate = chosenRate
             ioContextPtr.pointee.active = 1
             OSMemoryBarrier()
 
@@ -1357,7 +1423,7 @@ public final class CoreAudioMicCaptureEngine {
             audioUnit = unit
             activeDeviceId = deviceId
             installMicDeviceListenersLocked(deviceId: deviceId)
-            startDspConsumerThreadLocked()
+            startDspConsumerThreadLocked(captureSampleRate: chosenRate)
 
             stateLock.lock()
             _isRunning = true
@@ -1365,7 +1431,9 @@ public final class CoreAudioMicCaptureEngine {
             stateLock.unlock()
 
             let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
-            AudioDiagnosticsLog.info("micCapture start ok deviceID=\(deviceId) uid=\(resolvedUid) elapsed=\(ms)ms")
+            AudioDiagnosticsLog.info(
+                "micCapture start ok deviceID=\(deviceId) uid=\(resolvedUid) hwRate=\(Int(hwRate.rounded())) capRate=\(Int(chosenRate.rounded())) ch=\(chosenCh) elapsed=\(ms)ms"
+            )
         } catch {
             ioContextPtr.pointee.active = 0
             ioContextPtr.pointee.audioUnit = nil
@@ -1406,19 +1474,31 @@ public final class CoreAudioMicCaptureEngine {
         }
     }
 
-    private func startDspConsumerThreadLocked() {
+    private func startDspConsumerThreadLocked(captureSampleRate: Double) {
         stopDspConsumerThreadLocked()
         dspRunningFlag.pointee = 1
         OSMemoryBarrier()
+
+        let effectiveCapRate = captureSampleRate > 0 ? captureSampleRate : Self.sampleRate
+        let needsResample = abs(effectiveCapRate - Self.sampleRate) > 1.0
+        let resampleStep = effectiveCapRate / Self.sampleRate
 
         let thread = Thread { [weak self] in
             guard let self else { return }
             let frameBuf = UnsafeMutablePointer<Float>.allocate(capacity: Self.dspFrameSamples)
             frameBuf.initialize(repeating: 0.0, count: Self.dspFrameSamples)
+            let resampleInCapacity = 4096
+            let resampleInBuf = UnsafeMutablePointer<Float>.allocate(capacity: resampleInCapacity)
+            resampleInBuf.initialize(repeating: 0.0, count: resampleInCapacity)
             defer {
                 frameBuf.deinitialize(count: Self.dspFrameSamples)
                 frameBuf.deallocate()
+                resampleInBuf.deinitialize(count: resampleInCapacity)
+                resampleInBuf.deallocate()
             }
+
+            var bufferedCount = 0
+            var readPos: Double = 0.0
 
             while true {
                 OSMemoryBarrier()
@@ -1426,15 +1506,69 @@ public final class CoreAudioMicCaptureEngine {
                     break
                 }
 
-                if self.rawCaptureRingBuffer.availableToReadFrames >= Self.dspFrameSamples {
-                    let read = self.rawCaptureRingBuffer.read(into: frameBuf, frameCount: Self.dspFrameSamples)
-                    if read == Self.dspFrameSamples {
-                        self.processMicDspFrameInPlace(frameBuf, frameCount: Self.dspFrameSamples)
-                        self.stateLock.lock()
-                        let handler = self._onProcessedMicFrame
-                        self.stateLock.unlock()
-                        handler?(UnsafePointer(frameBuf), Self.dspFrameSamples)
+                var haveFrame = false
+                if !needsResample {
+                    if self.rawCaptureRingBuffer.availableToReadFrames >= Self.dspFrameSamples {
+                        let read = self.rawCaptureRingBuffer.read(into: frameBuf, frameCount: Self.dspFrameSamples)
+                        haveFrame = (read == Self.dspFrameSamples)
                     }
+                } else {
+                    let avail = self.rawCaptureRingBuffer.availableToReadFrames
+                    let space = resampleInCapacity - bufferedCount
+                    let toRead = min(avail, space)
+                    if toRead > 0 {
+                        let got = self.rawCaptureRingBuffer.read(
+                            into: resampleInBuf.advanced(by: bufferedCount),
+                            frameCount: toRead
+                        )
+                        bufferedCount += got
+                    }
+
+                    let needed = max(
+                        Int(readPos + Double(Self.dspFrameSamples - 1) * resampleStep) + 2,
+                        Int(readPos + Double(Self.dspFrameSamples) * resampleStep)
+                    )
+                    if needed <= resampleInCapacity && bufferedCount >= needed {
+                        var pos = readPos
+                        for i in 0..<Self.dspFrameSamples {
+                            let idx = Int(pos)
+                            let frac = Float(pos - Double(idx))
+                            let s0 = resampleInBuf[idx]
+                            let s1 = resampleInBuf[idx + 1]
+                            frameBuf[i] = s0 + (s1 - s0) * frac
+                            pos += resampleStep
+                        }
+                        let consumed = Int(pos)
+                        let remaining = bufferedCount - consumed
+                        if remaining > 0 {
+                            Darwin.memmove(
+                                resampleInBuf,
+                                resampleInBuf.advanced(by: consumed),
+                                remaining * MemoryLayout<Float>.size
+                            )
+                        }
+                        bufferedCount = remaining
+                        readPos = pos - Double(consumed)
+                        haveFrame = true
+                    }
+                }
+
+                if haveFrame {
+                    self.processMicDspFrameInPlace(frameBuf, frameCount: Self.dspFrameSamples)
+                    var sumSq: Double = 0.0
+                    for i in 0..<Self.dspFrameSamples {
+                        let s = Double(frameBuf[i])
+                        sumSq += s * s
+                    }
+                    let isNonZero = sqrt(sumSq / Double(Self.dspFrameSamples)) > 1e-6
+                    self.stateLock.lock()
+                    self._micTotalFrames &+= 1
+                    if isNonZero {
+                        self._micNonZeroFrames &+= 1
+                    }
+                    let handler = self._onProcessedMicFrame
+                    self.stateLock.unlock()
+                    handler?(UnsafePointer(frameBuf), Self.dspFrameSamples)
                 } else {
                     // Sleep 2ms between polls to stay well below 10ms frame cadence with minimal CPU
                     usleep(2_000)
@@ -1476,6 +1610,7 @@ public final class CoreAudioMicCaptureEngine {
 
         let block: AudioObjectPropertyListenerBlock = { [weak self] numAddresses, addressesPtr in
             guard let self else { return }
+            guard self.audioUnit != nil, self.activeDeviceId == deviceId else { return }
             for i in 0..<Int(numAddresses) {
                 let sel = addressesPtr[i].mSelector
                 if sel == kAudioDevicePropertyDeviceIsAlive {
@@ -1514,22 +1649,31 @@ public final class CoreAudioMicCaptureEngine {
                 installed.append(copy)
             }
         }
-        deviceListenerBlock = block
-        registeredListenerAddresses = installed
+        if !installed.isEmpty {
+            deviceListenerBlock = block
+            registeredListenerAddresses = installed
+            listenerDeviceId = deviceId
+        } else {
+            deviceListenerBlock = nil
+            registeredListenerAddresses.removeAll()
+            listenerDeviceId = AudioDeviceID(kAudioObjectUnknown)
+        }
     }
 
     private func removeMicDeviceListenersLocked() {
-        guard let block = deviceListenerBlock, activeDeviceId != AudioDeviceID(kAudioObjectUnknown) else {
+        guard let block = deviceListenerBlock, listenerDeviceId != AudioDeviceID(kAudioObjectUnknown) else {
             deviceListenerBlock = nil
             registeredListenerAddresses.removeAll()
+            listenerDeviceId = AudioDeviceID(kAudioObjectUnknown)
             return
         }
         for addr in registeredListenerAddresses {
             var copy = addr
-            _ = AudioObjectRemovePropertyListenerBlock(activeDeviceId, &copy, controlQueue, block)
+            _ = AudioObjectRemovePropertyListenerBlock(listenerDeviceId, &copy, controlQueue, block)
         }
         deviceListenerBlock = nil
         registeredListenerAddresses.removeAll()
+        listenerDeviceId = AudioDeviceID(kAudioObjectUnknown)
     }
 }
 

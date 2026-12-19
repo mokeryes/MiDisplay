@@ -594,6 +594,177 @@ func runAudioMixerStateAndGainTests() {
         try amsExpectEqual(try decoder.decode(AudioDiagnosticStatsPacket.self, from: encoder.encode(stats)), stats)
     }
 
+    check("Wave 10: micReceivers 默认值统一与 mergeRemoteState 无 stamp 兜底合并") {
+        // 1. 缺失 hostId 一律默认返回 true
+        try amsExpectEqual(
+            AudioMixerStateReducer.resolveMicReceiveEnabled(micReceivers: [:], hostId: "mac-host"),
+            true,
+            "missing localHostId must default to true"
+        )
+        try amsExpectEqual(
+            AudioMixerStateReducer.resolveMicReceiveEnabled(micReceivers: ["mac-host": false], hostId: "mac-host"),
+            false
+        )
+        try amsExpectEqual(
+            AudioMixerStateReducer.resolveMicReceiveEnabled(micReceivers: ["mac-host": false], hostId: "win-host"),
+            true,
+            "missing remoteHostId must also default to true"
+        )
+
+        // 2. mergeRemoteState 无 stamp 远端接收状态兜底合并（仅本地 nil 时接纳，不覆盖本地已有值）
+        var local = DistributedAudioMixerState()
+        local.micReceivers["mac-host"] = true
+        local.micReceiverStamps["mac-host"] = EntityVersionStamp(lamportSeq: 1, writerHostId: "mac-host")
+
+        var remote = DistributedAudioMixerState()
+        remote.micReceivers["win-host"] = false // 无 stamp
+        remote.micReceivers["mac-host"] = false // 无 stamp，本地已有值不应被覆盖
+
+        let changed = AudioMixerStateReducer.mergeRemoteState(local: &local, remote: remote)
+        try amsExpectEqual(changed, true, "missing local key must accept unstamped remote micReceiver")
+        try amsExpectEqual(local.micReceivers["win-host"], false, "win-host unstamped value must be adopted")
+        try amsExpectEqual(local.micReceivers["mac-host"], true, "existing local mac-host must NOT be overwritten by unstamped remote")
+
+        // 3. 后续带 stamp 的远端更新应正常通过 LWW 覆盖无 stamp 的本地兜底值
+        var remoteStamped = DistributedAudioMixerState()
+        remoteStamped.micReceivers["win-host"] = true
+        remoteStamped.micReceiverStamps["win-host"] = EntityVersionStamp(lamportSeq: 5, writerHostId: "win-host")
+        let changedStamped = AudioMixerStateReducer.mergeRemoteState(local: &local, remote: remoteStamped)
+        try amsExpectEqual(changedStamped, true)
+        try amsExpectEqual(local.micReceivers["win-host"], true)
+        try amsExpectEqual(local.micReceiverStamps["win-host"]?.lamportSeq, 5)
+    }
+
+    check("Wave 10: shouldSilenceLocalMicHardware 全场景 32 组合真值表") {
+        var evaluated = 0
+        for micMuted in [false, true] {
+            for localReceives in [false, true] {
+                for remoteWants in [false, true] {
+                    for peerConnected in [false, true] {
+                        for peerReceives in [false, true] {
+                            evaluated += 1
+                            let actual = AudioMixerStateReducer.shouldSilenceLocalMicHardware(
+                                micMuted: micMuted,
+                                localReceivesMic: localReceives,
+                                anyRemoteWantsActiveMic: remoteWants,
+                                peerConnected: peerConnected,
+                                peerReceivesMic: peerReceives
+                            )
+                            let expected: Bool
+                            if micMuted {
+                                expected = true
+                            } else if localReceives || remoteWants || (peerConnected && peerReceives) {
+                                expected = false
+                            } else {
+                                expected = true
+                            }
+                            try amsExpectEqual(
+                                actual,
+                                expected,
+                                "muted=\(micMuted), local=\(localReceives), remoteWants=\(remoteWants), conn=\(peerConnected), peerRecv=\(peerReceives)"
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        try amsExpectEqual(evaluated, 32)
+
+        // 重点关键场景显式断言
+        // 本机关闭但对端已连且开启收音（0x45 尚未到达瞬间）-> 绝不静音硬件麦
+        try amsExpectEqual(
+            AudioMixerStateReducer.shouldSilenceLocalMicHardware(
+                micMuted: false,
+                localReceivesMic: false,
+                anyRemoteWantsActiveMic: false,
+                peerConnected: true,
+                peerReceivesMic: true
+            ),
+            false
+        )
+        // 闭麦必静音（即使双端都开收音且有 0x45）
+        try amsExpectEqual(
+            AudioMixerStateReducer.shouldSilenceLocalMicHardware(
+                micMuted: true,
+                localReceivesMic: true,
+                anyRemoteWantsActiveMic: true,
+                peerConnected: true,
+                peerReceivesMic: true
+            ),
+            true
+        )
+        // 断连且本机不收音且无远端订阅 -> 静音
+        try amsExpectEqual(
+            AudioMixerStateReducer.shouldSilenceLocalMicHardware(
+                micMuted: false,
+                localReceivesMic: false,
+                anyRemoteWantsActiveMic: false,
+                peerConnected: false,
+                peerReceivesMic: true
+            ),
+            true
+        )
+    }
+
+    check("Wave 10: AudioEndpointStableOrdering 固定物理主机分组与排序不变性") {
+        let localHost = "mac-host"
+        let remoteHostA = "win-host-a"
+        let remoteHostB = "win-host-b"
+
+        let outputs: [AudioEndpointDescriptor] = [
+            AudioEndpointDescriptor(hostId: remoteHostB, hostShortName: "Z-PC", platformUid: "z-spk", displayName: "Built-In", isInput: false, kind: .builtInSpeaker),
+            AudioEndpointDescriptor(hostId: remoteHostA, hostShortName: "MPC", platformUid: "w-ext", displayName: "USB DAC", isInput: false, kind: .externalSpeaker),
+            AudioEndpointDescriptor(hostId: remoteHostA, hostShortName: "MPC", platformUid: "w-disp", displayName: "Redmi 27U", isInput: false, kind: .displaySpeaker),
+            AudioEndpointDescriptor(hostId: localHost, hostShortName: "MacBook", platformUid: "m-ext", displayName: "Audio Interface", isInput: false, kind: .externalSpeaker),
+            AudioEndpointDescriptor(hostId: localHost, hostShortName: "MacBook", platformUid: "m-disp-b", displayName: "Studio Display", isInput: false, kind: .displaySpeaker),
+            AudioEndpointDescriptor(hostId: localHost, hostShortName: "MacBook", platformUid: "m-disp-a", displayName: "Redmi 27U", isInput: false, kind: .displaySpeaker),
+            AudioEndpointDescriptor(hostId: localHost, hostShortName: "MacBook", platformUid: "m-hp", displayName: "AirPods Pro", isInput: false, kind: .headphones),
+            AudioEndpointDescriptor(hostId: localHost, hostShortName: "MacBook", platformUid: "m-spk", displayName: "MacBook Pro Speakers", isInput: false, kind: .builtInSpeaker),
+        ]
+
+        let sortedOutputs = AudioEndpointStableOrdering.sortOutputs(outputs, localHostId: localHost)
+        let expectedOutputIds = [
+            "\(localHost)::m-spk",    // local builtInSpeaker (0)
+            "\(localHost)::m-hp",     // local headphones (1)
+            "\(localHost)::m-disp-a", // local displaySpeaker (2) - Redmi 27U
+            "\(localHost)::m-disp-b", // local displaySpeaker (2) - Studio Display
+            "\(localHost)::m-ext",    // local externalSpeaker (3)
+            "\(remoteHostA)::w-disp", // MPC displaySpeaker (2)
+            "\(remoteHostA)::w-ext",  // MPC externalSpeaker (3)
+            "\(remoteHostB)::z-spk",  // Z-PC builtInSpeaker (0)
+        ]
+        try amsExpectEqual(sortedOutputs.map(\.globalId), expectedOutputIds, "local outputs must precede remote outputs and sort by kindSortRank -> displayName -> platformUid")
+
+        // 模拟翻转任意设备的 muted / volume 状态后，输出数组索引顺序 100% 不变
+        var state = DistributedAudioMixerState()
+        for out in sortedOutputs {
+            state.outputDevices[out.globalId] = VolumeMuteState(volume: 50, muted: true)
+        }
+        _ = AudioMixerStateReducer.toggleMute(state: &state, category: .output, entityId: "\(remoteHostB)::z-spk", nowStamp: .init(lamportSeq: 1, writerHostId: localHost))
+        _ = AudioMixerStateReducer.setVolume(state: &state, category: .output, entityId: "\(localHost)::m-ext", volume: 95, nowStamp: .init(lamportSeq: 2, writerHostId: localHost))
+        let resortedOutputs = AudioEndpointStableOrdering.sortOutputs(outputs.reversed(), localHostId: localHost)
+        try amsExpectEqual(resortedOutputs.map(\.globalId), expectedOutputIds, "toggling mute/volume must NEVER change output order")
+
+        // 麦克风固定分组与排序不变性（选中不同主麦后数组索引顺序 100% 不变）
+        let mics: [AudioEndpointDescriptor] = [
+            AudioEndpointDescriptor(hostId: remoteHostA, hostShortName: "MPC", platformUid: "w-mic-2", displayName: "Yeti Mic", isInput: true, kind: .externalMic),
+            AudioEndpointDescriptor(hostId: remoteHostA, hostShortName: "MPC", platformUid: "w-mic-1", displayName: "AirPods Mic", isInput: true, kind: .headsetMic),
+            AudioEndpointDescriptor(hostId: localHost, hostShortName: "MacBook", platformUid: "m-mic-b", displayName: "MacBook Pro Mic", isInput: true, kind: .builtInMic),
+            AudioEndpointDescriptor(hostId: localHost, hostShortName: "MacBook", platformUid: "m-mic-a", displayName: "AirPods Pro", isInput: true, kind: .headsetMic),
+        ]
+        let expectedMicIds = [
+            "\(localHost)::m-mic-a",
+            "\(localHost)::m-mic-b",
+            "\(remoteHostA)::w-mic-1",
+            "\(remoteHostA)::w-mic-2",
+        ]
+        let sortedMics1 = AudioEndpointStableOrdering.sortMics(mics, localHostId: localHost)
+        try amsExpectEqual(sortedMics1.map(\.globalId), expectedMicIds)
+        _ = AudioMixerStateReducer.selectActiveMic(state: &state, globalId: "\(remoteHostA)::w-mic-2", nowStamp: .init(lamportSeq: 3, writerHostId: localHost))
+        let sortedMics2 = AudioEndpointStableOrdering.sortMics(mics.reversed(), localHostId: localHost)
+        try amsExpectEqual(sortedMics2.map(\.globalId), expectedMicIds, "selecting active mic must NEVER change mic list order")
+    }
+
     if failed > 0 {
         fputs("❌ AudioMixerStateAndGainTests: \(failed)/\(passed + failed) 项测试失败\n", stderr)
         exit(1)

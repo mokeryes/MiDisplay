@@ -1,9 +1,25 @@
-import AppKit
 import SwiftUI
 
 // MARK: - 3-Column Accordion Audio Mixer Deck View (§2.1–§2.4, DESIGN.md Monochrome Liquid Glass)
 
 struct AudioMixerDeckView: View {
+    private struct OutputHostGroup: Identifiable {
+        let hostId: String
+        let hostShortName: String
+        let isLocal: Bool
+        let items: [AudioMixerOutputRow]
+
+        var id: String { hostId }
+    }
+
+    private struct MicHostGroup: Identifiable {
+        let hostId: String
+        let hostShortName: String
+        let isLocal: Bool
+        let items: [AudioEndpointDescriptor]
+
+        var id: String { hostId }
+    }
     @ObservedObject var coordinator: AudioMixerCoordinator
 
     @AppStorage(Config.audioExpandedColumnKey) private var expandedCol: String = "mic"
@@ -148,9 +164,79 @@ struct AudioMixerDeckView: View {
         .clipShape(shape)
     }
 
+    private var groupedOutputs: [OutputHostGroup] {
+        var groups: [OutputHostGroup] = []
+        var indexByHost: [String: Int] = [:]
+        for output in coordinator.outputs {
+            let hid = output.descriptor.hostId
+            if let idx = indexByHost[hid] {
+                let existing = groups[idx]
+                groups[idx] = OutputHostGroup(
+                    hostId: existing.hostId,
+                    hostShortName: existing.hostShortName,
+                    isLocal: existing.isLocal,
+                    items: existing.items + [output]
+                )
+            } else {
+                indexByHost[hid] = groups.count
+                groups.append(OutputHostGroup(
+                    hostId: hid,
+                    hostShortName: output.hostShortName,
+                    isLocal: output.isLocal,
+                    items: [output]
+                ))
+            }
+        }
+        return groups
+    }
+
+    private var groupedMics: [MicHostGroup] {
+        let localHostId = coordinator.hosts.first(where: \.isLocal)?.hostId
+        var groups: [MicHostGroup] = []
+        var indexByHost: [String: Int] = [:]
+        for mic in coordinator.mics {
+            let hid = mic.hostId
+            if let idx = indexByHost[hid] {
+                let existing = groups[idx]
+                groups[idx] = MicHostGroup(
+                    hostId: existing.hostId,
+                    hostShortName: existing.hostShortName,
+                    isLocal: existing.isLocal,
+                    items: existing.items + [mic]
+                )
+            } else {
+                indexByHost[hid] = groups.count
+                let isLocal = coordinator.hosts.first(where: { $0.hostId == hid })?.isLocal ?? (hid == localHostId)
+                groups.append(MicHostGroup(
+                    hostId: hid,
+                    hostShortName: mic.hostShortName,
+                    isLocal: isLocal,
+                    items: [mic]
+                ))
+            }
+        }
+        return groups
+    }
+
+    private func hostGroupHeader(_ p: DS.Palette, isLocal: Bool, hostShortName: String, trailingText: String) -> some View {
+        HStack(spacing: 4) {
+            Text("\(isLocal ? "本机" : "对端") · \(hostShortName)")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(p.titanium)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 4)
+            Text(trailingText)
+                .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                .foregroundStyle(p.titanium)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 2)
+    }
+
     private func micExpandedView(_ p: DS.Palette) -> some View {
         let activeMic = coordinator.mics.first(where: { $0.globalId == coordinator.activeMicGlobalId }) ?? coordinator.mics.first
-        let otherMics = coordinator.mics.filter { $0.globalId != activeMic?.globalId }
+        let micGroups = groupedMics
         let recvCount = coordinator.hosts.filter(\.receivesActiveMic).count
         let revealed = coordinator.micRevealed && activeMic != nil
 
@@ -253,7 +339,7 @@ struct AudioMixerDeckView: View {
                     .allowsHitTesting(revealed)
                     .animation(springAnimation, value: revealed)
 
-                    // Top Layer: Slide-Aside Other Mics Curtain (Persistent node)
+                    // Top Layer: Slide-Aside Fixed-Order Mics Curtain (Persistent node, never removes active mic)
                     VStack(spacing: 6) {
                         if revealed {
                             Button {
@@ -262,12 +348,12 @@ struct AudioMixerDeckView: View {
                                 }
                             } label: {
                                 HStack(spacing: 4) {
-                                    Text(otherMics.isEmpty ? "当前仅 1 个可用麦克风" : "其他 \(otherMics.count) 个麦克风")
+                                    Text(coordinator.mics.isEmpty ? "暂无可用麦克风" : "共 \(coordinator.mics.count) 个麦克风")
                                         .font(.system(size: 11, weight: .semibold))
                                         .foregroundStyle(p.titanium)
                                         .lineLimit(1)
                                     Spacer(minLength: 2)
-                                    if !otherMics.isEmpty {
+                                    if !coordinator.mics.isEmpty {
                                         Image(systemName: "chevron.up")
                                             .font(.system(size: 10, weight: .semibold))
                                             .foregroundStyle(p.titanium)
@@ -285,22 +371,34 @@ struct AudioMixerDeckView: View {
                                 )
                             }
                             .buttonStyle(.plain)
-                            .disabled(otherMics.isEmpty)
+                            .disabled(coordinator.mics.isEmpty)
                         }
 
                         ScrollView(.vertical, showsIndicators: false) {
-                            VStack(spacing: 6) {
-                                let listMics = revealed ? otherMics : coordinator.mics
-                                if listMics.isEmpty {
+                            VStack(alignment: .leading, spacing: 0) {
+                                if micGroups.isEmpty {
                                     Text("未检测到可用麦克风")
                                         .font(.system(size: 11, weight: .medium))
                                         .foregroundStyle(p.titanium)
                                         .frame(maxWidth: .infinity)
                                         .padding(.vertical, 16)
                                 } else {
-                                    ForEach(listMics) { mic in
-                                        let isCurrent = (mic.globalId == activeMic?.globalId)
-                                        micPickerRow(p, mic: mic, isCurrent: isCurrent)
+                                    ForEach(Array(micGroups.enumerated()), id: \.element.id) { groupIdx, group in
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            hostGroupHeader(
+                                                p,
+                                                isLocal: group.isLocal,
+                                                hostShortName: group.hostShortName,
+                                                trailingText: "\(group.items.count)"
+                                            )
+                                            VStack(spacing: 6) {
+                                                ForEach(group.items) { mic in
+                                                    let isCurrent = (mic.globalId == activeMic?.globalId)
+                                                    micPickerRow(p, mic: mic, isCurrent: isCurrent)
+                                                }
+                                            }
+                                        }
+                                        .padding(.top, groupIdx == 0 ? 0 : 8)
                                     }
                                 }
                             }
@@ -457,9 +555,9 @@ struct AudioMixerDeckView: View {
 
                     Spacer(minLength: 4)
 
-                    Text(isCurrent ? "\(coordinator.micVolume)%" : "选择")
+                    Text(isCurrent ? (coordinator.micMuted ? "闭麦" : "\(coordinator.micVolume)%") : "选择")
                         .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(p.titanium)
+                        .foregroundStyle(isCurrent && coordinator.micMuted ? p.emberText : p.titanium)
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
@@ -614,46 +712,63 @@ struct AudioMixerDeckView: View {
                     .padding(.bottom, 8)
 
                     ScrollView(.vertical, showsIndicators: false) {
-                        VStack(spacing: 6) {
-                            if coordinator.outputs.isEmpty {
+                        let outputGroups = groupedOutputs
+                        VStack(alignment: .leading, spacing: 0) {
+                            if outputGroups.isEmpty {
                                 Text("未检测到可用发声设备")
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(p.titanium)
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 20)
                             } else {
-                                ForEach(coordinator.outputs) { output in
-                                    let kindIcon: String? = {
-                                        switch output.kind {
-                                        case .headphones: return "headphones"
-                                        case .displaySpeaker: return "display"
-                                        default: return nil
+                                ForEach(Array(outputGroups.enumerated()), id: \.element.id) { groupIdx, group in
+                                    let activeInGroup = group.items.filter {
+                                        !$0.muted && $0.isOnline && !$0.isSuspendedByDisconnect
+                                    }.count
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        hostGroupHeader(
+                                            p,
+                                            isLocal: group.isLocal,
+                                            hostShortName: group.hostShortName,
+                                            trailingText: "已开 \(activeInGroup)/\(group.items.count)"
+                                        )
+                                        VStack(spacing: 6) {
+                                            ForEach(group.items) { output in
+                                                let kindIcon: String? = {
+                                                    switch output.kind {
+                                                    case .headphones: return "headphones"
+                                                    case .displaySpeaker: return "display"
+                                                    default: return nil
+                                                    }
+                                                }()
+                                                let subtitle = output.isSuspendedByDisconnect ? "已断连挂起" : output.hostShortName
+                                                LiquidScrubTile(
+                                                    title: output.displayName,
+                                                    subtitle: subtitle,
+                                                    volume: output.volume,
+                                                    muted: output.muted || output.isSuspendedByDisconnect,
+                                                    mutedLabel: "静音",
+                                                    leadingDotColor: nil,
+                                                    leadingIconName: kindIcon,
+                                                    isPinnedActive: false,
+                                                    isDisabled: output.isSuspendedByDisconnect && !output.isOnline,
+                                                    onTapToggleMute: {
+                                                        coordinator.toggleOutputMute(globalId: output.globalId)
+                                                    },
+                                                    onDragBegin: {
+                                                        coordinator.beginOutputDrag()
+                                                    },
+                                                    onPreviewVolume: { vol in
+                                                        coordinator.previewOutputVolume(globalId: output.globalId, volume: vol)
+                                                    },
+                                                    onCommitVolume: { vol in
+                                                        coordinator.commitOutputVolume(globalId: output.globalId, volume: vol)
+                                                    }
+                                                )
+                                            }
                                         }
-                                    }()
-                                    let subtitle = output.isSuspendedByDisconnect ? "已断连挂起" : output.hostShortName
-                                    LiquidScrubTile(
-                                        title: output.displayName,
-                                        subtitle: subtitle,
-                                        volume: output.volume,
-                                        muted: output.muted || output.isSuspendedByDisconnect,
-                                        mutedLabel: "静音",
-                                        leadingDotColor: nil,
-                                        leadingIconName: kindIcon,
-                                        isPinnedActive: false,
-                                        isDisabled: output.isSuspendedByDisconnect && !output.isOnline,
-                                        onTapToggleMute: {
-                                            coordinator.toggleOutputMute(globalId: output.globalId)
-                                        },
-                                        onDragBegin: {
-                                            coordinator.beginOutputDrag()
-                                        },
-                                        onPreviewVolume: { vol in
-                                            coordinator.previewOutputVolume(globalId: output.globalId, volume: vol)
-                                        },
-                                        onCommitVolume: { vol in
-                                            coordinator.commitOutputVolume(globalId: output.globalId, volume: vol)
-                                        }
-                                    )
+                                    }
+                                    .padding(.top, groupIdx == 0 ? 0 : 8)
                                 }
                             }
                         }
@@ -773,7 +888,6 @@ private struct LiquidScrubTile: View {
 
     @State private var isDragging = false
     @State private var dragStartVolume: Int?
-    @State private var wheelCommitWorkItem: DispatchWorkItem?
 
     private var palette: DS.Palette {
         DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
@@ -864,14 +978,6 @@ private struct LiquidScrubTile: View {
             .opacity(muted ? 0.68 : 1.0)
             .scaleEffect(isDragging ? 0.992 : 1.0)
             .contentShape(shape)
-            .background(
-                AudioTileScrollWheelBridge(
-                    isEnabled: !isDisabled,
-                    isDragging: isDragging
-                ) { deltaStep in
-                    handleScrollWheelStep(deltaStep)
-                }
-            )
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
@@ -920,125 +1026,5 @@ private struct LiquidScrubTile: View {
             )
         }
         .frame(height: 46)
-    }
-
-    private func handleScrollWheelStep(_ step: Int) {
-        guard !isDisabled, step != 0 else { return }
-        let base = muted ? 0 : volume
-        let next = max(0, min(100, base + step * 2))
-        onPreviewVolume(next)
-
-        wheelCommitWorkItem?.cancel()
-        let work = DispatchWorkItem {
-            onCommitVolume(next)
-        }
-        wheelCommitWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(160), execute: work)
-    }
-}
-
-// MARK: - Hover Scroll Wheel Bridge (±2% per notch, never intercepts SwiftUI DragGesture)
-
-private struct AudioTileScrollWheelBridge: NSViewRepresentable {
-    let isEnabled: Bool
-    let isDragging: Bool
-    let onStep: (Int) -> Void
-
-    func makeNSView(context: Context) -> AudioTileScrollWheelNSView {
-        let view = AudioTileScrollWheelNSView()
-        view.isInteractionEnabled = isEnabled
-        view.isDragging = isDragging
-        view.onStep = onStep
-        return view
-    }
-
-    func updateNSView(_ nsView: AudioTileScrollWheelNSView, context: Context) {
-        nsView.isInteractionEnabled = isEnabled
-        nsView.isDragging = isDragging
-        nsView.onStep = onStep
-    }
-
-    static func dismantleNSView(_ nsView: AudioTileScrollWheelNSView, coordinator: ()) {
-        nsView.tearDownMonitor()
-    }
-}
-
-private final class AudioTileScrollWheelNSView: NSView {
-    var isInteractionEnabled = false
-    var isDragging = false
-    var onStep: ((Int) -> Void)?
-
-    private var scrollMonitor: Any?
-    private var preciseAccumulator: CGFloat = 0
-
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        nil
-    }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        if window != nil {
-            installMonitorIfNeeded()
-        } else {
-            tearDownMonitor()
-        }
-    }
-
-    override func viewWillMove(toWindow newWindow: NSWindow?) {
-        if newWindow == nil {
-            tearDownMonitor()
-        }
-        super.viewWillMove(toWindow: newWindow)
-    }
-
-    deinit {
-        tearDownMonitor()
-    }
-
-    private func installMonitorIfNeeded() {
-        guard scrollMonitor == nil else { return }
-        scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
-            guard let self, self.handleScroll(event) else { return event }
-            return nil
-        }
-    }
-
-    func tearDownMonitor() {
-        if let monitor = scrollMonitor {
-            NSEvent.removeMonitor(monitor)
-            scrollMonitor = nil
-        }
-    }
-
-    private func handleScroll(_ event: NSEvent) -> Bool {
-        guard isInteractionEnabled, !isDragging,
-              let win = window, event.window === win,
-              !isHiddenOrHasHiddenAncestor else {
-            return false
-        }
-        let localPoint = convert(event.locationInWindow, from: nil)
-        guard bounds.contains(localPoint) else { return false }
-
-        // Only consume horizontal or Shift-modified or vertical fine-scrub when clearly over the tile
-        let delta = abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY)
-            ? event.scrollingDeltaX
-            : event.scrollingDeltaY
-        guard delta != 0 else { return false }
-
-        if event.hasPreciseScrollingDeltas {
-            preciseAccumulator += delta
-            let threshold: CGFloat = 14.0
-            if abs(preciseAccumulator) >= threshold {
-                let steps = Int((preciseAccumulator / threshold).rounded(.towardZero))
-                preciseAccumulator -= CGFloat(steps) * threshold
-                if steps != 0 {
-                    onStep?(steps > 0 ? 1 : -1)
-                }
-            }
-            return true
-        } else {
-            onStep?(delta > 0 ? 1 : -1)
-            return true
-        }
     }
 }
