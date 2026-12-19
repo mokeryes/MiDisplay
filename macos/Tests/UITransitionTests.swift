@@ -377,6 +377,56 @@ func runUITransitionTests() {
         var stepsBack = 0
         while directRouter.step(forward: false) { stepsBack += 1 }
         precondition(stepsBack == 64 && directRouter.current == home)
+
+        // P1-4: Router.canGoBack(in:) / canGoForward(in:) / peekStep under D09 skip-duplicate degradation
+        var queryRouter = T.Router()
+        let emptySummary = T.Summary(screens: [], selected: nil)
+        let withASummary = T.Summary(screens: [first], selected: "A")
+        precondition(!queryRouter.canGoBack(in: emptySummary))
+        precondition(!queryRouter.canGoForward(in: emptySummary))
+
+        // Back skipping degraded duplicate to home; and back to degraded non-duplicate from keys
+        queryRouter.open(displayA)
+        queryRouter.open(keys)
+        precondition(queryRouter.canGoBack(in: withASummary))
+        precondition(queryRouter.peekStep(forward: false, resolve: { $0.resolving(in: withASummary) }) == displayA)
+        // Unplug A while on keys: display(A) degrades to display(nil) != keys, so canGoBack is true and peekStep preserves raw display(A)
+        precondition(queryRouter.canGoBack(in: emptySummary))
+        precondition(queryRouter.peekStep(forward: false, resolve: { $0.resolving(in: emptySummary) }) == displayA)
+        precondition(!queryRouter.canGoForward(in: emptySummary))
+
+        // Forward with degraded duplicate only vs degraded duplicate + non-duplicate behind it
+        var fwdRouter = T.Router()
+        fwdRouter.open(displayNil)
+        fwdRouter.open(displayA)
+        precondition(fwdRouter.step(forward: false, resolve: { $0.resolving(in: withASummary) }))
+        precondition(fwdRouter.current == displayNil)
+        precondition(fwdRouter.canGoForward(in: withASummary))
+        precondition(fwdRouter.peekStep(forward: true, resolve: { $0.resolving(in: withASummary) }) == displayA)
+        // Unplug A: future=[display(A)] resolves to display(nil) == current -> canGoForward must be false (without mutating future)
+        precondition(!fwdRouter.canGoForward(in: emptySummary))
+        // Plug A back in: future is intact -> canGoForward becomes true again
+        precondition(fwdRouter.canGoForward(in: withASummary))
+
+        // Forward skips degraded display(A) and sees keys behind it
+        precondition(fwdRouter.step(forward: true, resolve: { $0.resolving(in: withASummary) }))
+        fwdRouter.open(keys)
+        precondition(fwdRouter.step(forward: false, resolve: { $0.resolving(in: withASummary) })) // current = display(A), future = [keys]
+        precondition(fwdRouter.step(forward: false, resolve: { $0.resolving(in: withASummary) })) // current = display(nil), future = [keys, display(A)]
+        precondition(fwdRouter.current == displayNil)
+        precondition(fwdRouter.canGoForward(in: emptySummary))
+        precondition(fwdRouter.peekStep(forward: true, resolve: { $0.resolving(in: emptySummary) }) == keys)
+
+        // All-degraded past (home evicted by 64 display(Si) entries): canGoBack flips false on unplug and true on replug
+        var allDegradedRouter = T.Router()
+        for i in 0..<64 {
+            allDegradedRouter.open(T.Route(page: .display, object: "S\(i)", anchor: "brightness"))
+        }
+        allDegradedRouter.open(displayNil)
+        let withS63Summary = T.Summary(screens: [screens64[63]], selected: nil)
+        precondition(!allDegradedRouter.canGoBack(in: emptySummary), "all-degraded past matching current must report canGoBack == false")
+        precondition(allDegradedRouter.canGoBack(in: withS63Summary), "replugging S63 must restore canGoBack == true without prior mutation")
+        precondition(allDegradedRouter.peekStep(forward: false, resolve: { $0.resolving(in: withS63Summary) }) == T.Route(page: .display, object: "S63", anchor: "brightness"))
     }
 
     let name = "MiDisplayTests." + UUID().uuidString

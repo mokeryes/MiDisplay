@@ -12,6 +12,132 @@ struct UIP3PanelContentHeightKey: PreferenceKey {
     }
 }
 
+private struct UIP3QuickPanelHeaderHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 {
+            value = next
+        }
+    }
+}
+
+private struct UIP3QuickPanelBodyHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 {
+            value = next
+        }
+    }
+}
+
+private struct UIP3QuickPanelFooterHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 {
+            value = next
+        }
+    }
+}
+
+/// Observes the enclosing scroll view / window viewport height in standalone window mode so the
+/// pinned header + 3-tab bar and footer stay anchored inside the visible viewport while only the
+/// middle tab body scrolls.
+private struct UIP3StandaloneViewportObserver: NSViewRepresentable {
+    let onHeightChange: (CGFloat) -> Void
+
+    @MainActor
+    final class Coordinator: NSObject {
+        let onHeightChange: (CGFloat) -> Void
+        private weak var observedView: NSView?
+        private var frameObserver: NSObjectProtocol?
+        private var lastReported: CGFloat = 0
+
+        init(onHeightChange: @escaping (CGFloat) -> Void) {
+            self.onHeightChange = onHeightChange
+        }
+
+        deinit {
+            if let frameObserver {
+                NotificationCenter.default.removeObserver(frameObserver)
+            }
+        }
+
+        func attach(to view: NSView) {
+            let targetView: NSView? = view.enclosingScrollView ?? view.window?.contentView
+            guard let targetView else { return }
+            if observedView !== targetView {
+                if let frameObserver {
+                    NotificationCenter.default.removeObserver(frameObserver)
+                }
+                observedView = targetView
+                targetView.postsFrameChangedNotifications = true
+                frameObserver = NotificationCenter.default.addObserver(
+                    forName: NSView.frameDidChangeNotification,
+                    object: targetView,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.reportCurrentHeight()
+                    }
+                }
+            }
+            reportCurrentHeight()
+        }
+
+        func reportCurrentHeight() {
+            guard let targetView = observedView else { return }
+            let height: CGFloat
+            if let scrollView = targetView as? NSScrollView {
+                let insets = scrollView.contentInsets
+                height = max(240, floor(scrollView.bounds.height - insets.top - insets.bottom))
+            } else {
+                height = max(240, floor(targetView.bounds.height))
+            }
+            guard height > 0, abs(height - lastReported) >= 1 else { return }
+            lastReported = height
+            DispatchQueue.main.async { [onHeightChange] in
+                onHeightChange(height)
+            }
+        }
+    }
+
+    final class ProbeView: NSView {
+        weak var coordinator: Coordinator?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            MainActor.assumeIsolated {
+                coordinator?.attach(to: self)
+            }
+        }
+
+        override func viewDidMoveToSuperview() {
+            super.viewDidMoveToSuperview()
+            MainActor.assumeIsolated {
+                coordinator?.attach(to: self)
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onHeightChange: onHeightChange)
+    }
+
+    func makeNSView(context: Context) -> ProbeView {
+        let view = ProbeView(frame: .zero)
+        view.coordinator = context.coordinator
+        return view
+    }
+
+    func updateNSView(_ nsView: ProbeView, context: Context) {
+        nsView.coordinator = context.coordinator
+        context.coordinator.attach(to: nsView)
+    }
+}
+
 /// P3 Native Quick Panel (Shell-02, Shell-03, Display-01, Display-02, Base-06, E06, E07, E09, E10, T13).
 ///
 /// Rendered inside both the menu bar popover (`isStandaloneWindow == false`) and the standalone
@@ -21,8 +147,13 @@ struct UIP3QuickPanelView: View {
     @ObservedObject var adapter: UITransitionAdapter
     var isStandaloneWindow: Bool = false
     var onDismiss: (() -> Void)? = nil
+    var maxHeight: CGFloat? = nil
 
     @Environment(\.uiTheme) private var theme
+    @State private var measuredHeaderHeight: CGFloat = 0
+    @State private var measuredBodyHeight: CGFloat = 0
+    @State private var measuredFooterHeight: CGFloat = 0
+    @State private var standaloneViewportHeight: CGFloat = 0
 
     static let popupWidth: CGFloat = 376
 
@@ -77,12 +208,135 @@ struct UIP3QuickPanelView: View {
         return "多显示器与协同控制"
     }
 
+    private var chromeHeight: CGFloat {
+        measuredHeaderHeight + measuredFooterHeight + (theme.palette.spaceRow * 2)
+    }
+
+    private var reportedNaturalHeight: CGFloat {
+        guard measuredHeaderHeight > 0, measuredBodyHeight > 0, measuredFooterHeight > 0 else {
+            return 0
+        }
+        return chromeHeight + measuredBodyHeight
+    }
+
+    private var effectiveMaxHeight: CGFloat? {
+        if isStandaloneWindow {
+            return standaloneViewportHeight > 0 ? standaloneViewportHeight : nil
+        }
+        return maxHeight
+    }
+
+    private func availableBodyHeight(for limit: CGFloat) -> CGFloat {
+        let chrome = (measuredHeaderHeight > 0 && measuredFooterHeight > 0) ? chromeHeight : 180
+        return max(80, limit - chrome)
+    }
+
     var body: some View {
         let p = theme.palette
-        VStack(alignment: .leading, spacing: p.spaceRow) {
-            topHeaderBar(palette: p)
-            tabBar(palette: p)
+        let topPadding = isStandaloneWindow ? p.spacePage : p.spaceCard
 
+        VStack(alignment: .leading, spacing: p.spaceRow) {
+            // 1. Pinned Top: Header + fixed 3-Tab Bar (ALWAYS visible, never scrolled off)
+            VStack(alignment: .leading, spacing: p.spaceRow) {
+                topHeaderBar(palette: p)
+                tabBar(palette: p)
+            }
+            .padding(.horizontal, p.spaceCard)
+            .padding(.top, topPadding)
+            .fixedSize(horizontal: false, vertical: true)
+            .layoutPriority(1)
+            .background {
+                GeometryReader { proxy in
+                    Color.clear.preference(key: UIP3QuickPanelHeaderHeightKey.self, value: proxy.size.height)
+                }
+            }
+
+            // 2. Scrollable Middle: ONLY the active tab body content
+            middleScrollableBody(palette: p)
+
+            // 3. Pinned Bottom: Footer (Calibration + explicit Quit, ALWAYS visible & reachable)
+            footerBar(palette: p)
+                .padding(.horizontal, p.spaceCard)
+                .padding(.bottom, p.spaceCard)
+                .fixedSize(horizontal: false, vertical: true)
+                .layoutPriority(1)
+                .background {
+                    GeometryReader { proxy in
+                        Color.clear.preference(key: UIP3QuickPanelFooterHeightKey.self, value: proxy.size.height)
+                    }
+                }
+        }
+        .frame(width: isStandaloneWindow ? nil : Self.popupWidth, alignment: .topLeading)
+        .frame(
+            height: (isStandaloneWindow && standaloneViewportHeight > 0) ? standaloneViewportHeight : nil,
+            alignment: .top
+        )
+        .background {
+            if isStandaloneWindow {
+                UIP3StandaloneViewportObserver { height in
+                    if abs(standaloneViewportHeight - height) >= 1 {
+                        standaloneViewportHeight = height
+                    }
+                }
+            }
+        }
+        .onPreferenceChange(UIP3QuickPanelHeaderHeightKey.self) { height in
+            if height > 0, abs(measuredHeaderHeight - height) >= 0.5 {
+                measuredHeaderHeight = height
+            }
+        }
+        .onPreferenceChange(UIP3QuickPanelBodyHeightKey.self) { height in
+            if height > 0, abs(measuredBodyHeight - height) >= 0.5 {
+                measuredBodyHeight = height
+            }
+        }
+        .onPreferenceChange(UIP3QuickPanelFooterHeightKey.self) { height in
+            if height > 0, abs(measuredFooterHeight - height) >= 0.5 {
+                measuredFooterHeight = height
+            }
+        }
+        .preference(key: UIP3PanelContentHeightKey.self, value: reportedNaturalHeight)
+    }
+
+    @ViewBuilder
+    private func middleScrollableBody(palette p: UIThemePaletteBridge) -> some View {
+        if !isStandaloneWindow && maxHeight == nil {
+            // Off-screen natural height measurement (MenuBarController.measureContentHeight)
+            activeTabBody(palette: p)
+        } else {
+            let limit = effectiveMaxHeight
+            let availHeight = limit.map { availableBodyHeight(for: $0) }
+            let needsScroll: Bool = {
+                guard let availHeight else { return true }
+                return measuredBodyHeight > availHeight + 1
+            }()
+
+            ScrollView(.vertical, showsIndicators: true) {
+                activeTabBody(palette: p)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .background {
+                        GeometryReader { proxy in
+                            Color.clear.preference(key: UIP3QuickPanelBodyHeightKey.self, value: proxy.size.height)
+                        }
+                    }
+            }
+            .scrollDisabled(!needsScroll)
+            .uiThemeSoftTopScrollEdge()
+            .frame(
+                height: (!isStandaloneWindow && measuredBodyHeight > 0 && availHeight != nil)
+                    ? min(measuredBodyHeight, availHeight!)
+                    : nil
+            )
+            .frame(
+                maxWidth: .infinity,
+                maxHeight: isStandaloneWindow ? .infinity : availHeight,
+                alignment: .top
+            )
+        }
+    }
+
+    private func activeTabBody(palette p: UIThemePaletteBridge) -> some View {
+        VStack(alignment: .leading, spacing: p.spaceRow) {
             switch adapter.shellSession.activeTab {
             case .screen:
                 screenTabContent(palette: p)
@@ -91,13 +345,10 @@ struct UIP3QuickPanelView: View {
             case .audio:
                 audioTabContent(palette: p)
             }
-
-            footerBar(palette: p)
         }
         .padding(.horizontal, p.spaceCard)
-        .padding(.top, isStandaloneWindow ? p.spacePage : p.spaceCard)
-        .padding(.bottom, p.spaceCard)
-        .frame(width: isStandaloneWindow ? nil : Self.popupWidth, alignment: .topLeading)
+        .padding(.vertical, 2)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
     }
 
     // MARK: - Shell-03 Top Header

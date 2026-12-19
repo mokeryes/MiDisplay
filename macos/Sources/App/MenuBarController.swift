@@ -434,7 +434,8 @@ final class MenuBarController: NSObject, NSWindowDelegate {
                     isShortcutRecording: false,
                     hasActiveDragOrConfirm: adapter.brightnessFlow.dragLock != nil,
                     isQuickPanelOrMenuOpen: self.isPanelVisible,
-                    isControlCenterOpen: UIP3ControlCenterWindowController.shared.isVisible
+                    isControlCenterOpen: UIP3ControlCenterWindowController.shared.isVisible,
+                    platform: .macOS
                 )
                 switch target {
                 case .activeDragOrConfirm:
@@ -1213,32 +1214,18 @@ private struct UIP3MenuBarPanelShellBody: View {
     let onContentSizeChange: (CGSize) -> Void
 
     @Environment(\.uiTheme) private var theme
-    @State private var measuredHeight: CGFloat = 0
-
-    private var needsScroll: Bool {
-        measuredHeight > maxHeight + 1
-    }
 
     var body: some View {
         let p = theme.palette
         let shape = RoundedRectangle(cornerRadius: p.radiusCard, style: .continuous)
 
-        ScrollView(showsIndicators: false) {
-            UIP3QuickPanelView(
-                state: state,
-                adapter: adapter,
-                isStandaloneWindow: false,
-                onDismiss: onDismiss
-            )
-            .fixedSize(horizontal: false, vertical: true)
-            .background {
-                GeometryReader { proxy in
-                    Color.clear.preference(key: UIP3PanelContentHeightKey.self, value: proxy.size.height)
-                }
-            }
-        }
-        .scrollDisabled(!needsScroll)
-        .uiThemeSoftTopScrollEdge()
+        UIP3QuickPanelView(
+            state: state,
+            adapter: adapter,
+            isStandaloneWindow: false,
+            onDismiss: onDismiss,
+            maxHeight: maxHeight
+        )
         .frame(width: width)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background {
@@ -1257,7 +1244,6 @@ private struct UIP3MenuBarPanelShellBody: View {
         }
         .onPreferenceChange(UIP3PanelContentHeightKey.self) { height in
             guard height > 0 else { return }
-            measuredHeight = height
             onContentSizeChange(CGSize(width: width, height: height))
         }
     }

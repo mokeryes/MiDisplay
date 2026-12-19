@@ -637,15 +637,40 @@ enum UIP3Shell {
         ]
 
         /// Read-only dev/test preview override parser. Never writes MiDisplay.UI.ThemeRecord.
+        /// Matches Windows `ResolvePreviewOverride`: explicit `MIDISPLAY_UI_THEME_ID` takes precedence;
+        /// otherwise `policy.candidate == true` (`MIDISPLAY_UI_THEME=1`) previews `hybrid-neumorphism` in-memory.
         static func resolvePreviewOverride(
             env: [String: String],
             policy: UITransition.Policy
         ) -> (themeId: String?, appearance: UITheme.AppearanceMode?) {
-            guard let parsed = UITransition.ThemePreviewOverride.parse(env, enabled: policy.enabled) else {
-                return (nil, nil)
+            guard policy.enabled else { return (nil, nil) }
+            let parsed = UITransition.ThemePreviewOverride.parse(env, enabled: policy.enabled)
+            let themeId: String?
+            if let explicitThemeId = parsed?.themeId {
+                themeId = explicitThemeId
+            } else if policy.candidate {
+                themeId = UITheme.BuiltinThemes.hybridNeumorphismID
+            } else {
+                themeId = nil
             }
-            let appearance = parsed.appearance.map { UITheme.AppearanceMode(transitionAppearance: $0) }
-            return (parsed.themeId, appearance)
+            let appearance = parsed?.appearance.map { UITheme.AppearanceMode(transitionAppearance: $0) }
+            return (themeId, appearance)
+        }
+
+        static func resolvePreviewOverride(
+            policy: UITransition.Policy
+        ) -> (themeId: String?, appearance: UITheme.AppearanceMode?) {
+            guard policy.enabled else { return (nil, nil) }
+            let themeId: String?
+            if let explicitThemeId = policy.previewOverride?.themeId {
+                themeId = explicitThemeId
+            } else if policy.candidate {
+                themeId = UITheme.BuiltinThemes.hybridNeumorphismID
+            } else {
+                themeId = nil
+            }
+            let appearance = policy.previewOverride?.appearance.map { UITheme.AppearanceMode(transitionAppearance: $0) }
+            return (themeId, appearance)
         }
 
         static func make(
@@ -846,6 +871,11 @@ enum UIP3Shell {
 
     // MARK: - Single-Esc Priority Resolver (INTERACTION.md §3.2)
 
+    enum EscPlatform: Equatable {
+        case macOS
+        case windows
+    }
+
     enum EscTarget: Equatable {
         case calibration
         case systemDialog
@@ -857,20 +887,23 @@ enum UIP3Shell {
     }
 
     enum EscPriorityResolver {
+        typealias EscPlatform = UIP3Shell.EscPlatform
+
         static func resolve(
             isCalibrationActive: Bool = false,
             isSystemDialogOrMenuOpen: Bool = false,
             isShortcutRecording: Bool = false,
             hasActiveDragOrConfirm: Bool = false,
             isQuickPanelOrMenuOpen: Bool = false,
-            isControlCenterOpen: Bool = false
+            isControlCenterOpen: Bool = false,
+            platform: EscPlatform = .macOS
         ) -> EscTarget {
             if isCalibrationActive { return .calibration }
             if isSystemDialogOrMenuOpen { return .systemDialog }
             if isShortcutRecording { return .shortcutRecorder }
             if hasActiveDragOrConfirm { return .activeDragOrConfirm }
             if isQuickPanelOrMenuOpen { return .quickPanelOrMenu }
-            if isControlCenterOpen { return .controlCenter }
+            if isControlCenterOpen && platform == .windows { return .controlCenter }
             return .none
         }
     }
