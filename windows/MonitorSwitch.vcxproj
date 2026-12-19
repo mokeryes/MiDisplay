@@ -172,7 +172,10 @@
     <ClInclude Include="TrayIcon.h" />
     <ClInclude Include="TrayProtocol.h" />
     <ClInclude Include="UITransition.h" />
+    <ClInclude Include="UIThemeEngine.h" />
     <ClInclude Include="UIThemeRecord.h" />
+    <ClInclude Include="UIThemeWinAdapter.h" />
+    <ClInclude Include="UIBaseComponents.h" />
     <ClInclude Include="UiTheme.h" />
     <ClInclude Include="Updater.h" />
     <ClInclude Include="Util.h" />
@@ -289,7 +292,9 @@
   <Target Name="CopyDeviceAssets" AfterTargets="Build">
     <ItemGroup>
       <DeviceJarFiles Include="$(ProjectDir)..\Assets\*.jar;$(ProjectDir)Assets\*.apk" />
+      <ThemeManifestFiles Include="$(ProjectDir)..\themes\**\theme.json" />
     </ItemGroup>
     <Copy SourceFiles="@(DeviceJarFiles)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(ThemeManifestFiles)" DestinationFiles="@(ThemeManifestFiles-&gt;'$(OutDir)themes\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" Condition="'@(ThemeManifestFiles)' != ''" />
   </Target>
 </Project>
