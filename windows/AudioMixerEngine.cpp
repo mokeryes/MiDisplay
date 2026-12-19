@@ -1190,8 +1190,46 @@ namespace AudioMixer
         std::atomic<bool> rustMicCaptureReady{ false };
         std::atomic<uint32_t> rustPrimaryLocalRenderSlot{ RustAudioSyncBridge::kInvalidEndpointSlot };
         std::atomic<uint32_t> rustSecondaryLocalRenderMask{ 0u };
+        struct ChirpCalTimestampRing
+        {
+            static constexpr size_t kCap = 64u;
+            std::array<int64_t, kCap> ts{};
+            std::atomic<size_t> writeIdx{ 0u };
+            std::atomic<size_t> readIdx{ 0u };
+
+            void Reset() noexcept
+            {
+                writeIdx.store(0u, std::memory_order_relaxed);
+                readIdx.store(0u, std::memory_order_release);
+            }
+
+            void Push(int64_t firstSampleMonoUs) noexcept
+            {
+                size_t const w = writeIdx.load(std::memory_order_relaxed);
+                size_t const r = readIdx.load(std::memory_order_acquire);
+                if ((w - r) < kCap)
+                {
+                    ts[w & (kCap - 1u)] = firstSampleMonoUs;
+                    writeIdx.store(w + 1u, std::memory_order_release);
+                }
+            }
+
+            bool Pop(int64_t& outFirstSampleMonoUs) noexcept
+            {
+                size_t const r = readIdx.load(std::memory_order_relaxed);
+                size_t const w = writeIdx.load(std::memory_order_acquire);
+                if (r == w)
+                {
+                    return false;
+                }
+                outFirstSampleMonoUs = ts[r & (kCap - 1u)];
+                readIdx.store(r + 1u, std::memory_order_release);
+                return true;
+            }
+        };
+
         std::atomic<bool> chirpCalibrationActive{ false };
-        std::atomic<int64_t> chirpCalCaptureMonoUs{ 0 };
+        ChirpCalTimestampRing chirpCalTsRing{};
         std::unique_ptr<SpscAudioRingBuffer> chirpCalCaptureRing;
         uint32_t lastReportedSysCaptureLatencyUs{ 0u };
         std::map<std::string, double> endpointUserOffsetMsByUid;
@@ -4665,11 +4703,28 @@ namespace AudioMixer
                 + " elapsed=" + std::to_string(elapsedMs) + "ms");
         }
 
+        // 探测物理麦克风硬件输入延迟（用于 Log-Chirp 标定扣除输入管线延迟）
+        int64_t micInputLatencyUs = 0;
+        {
+            REFERENCE_TIME streamLatHns = 0;
+            if (SUCCEEDED(audioClient->GetStreamLatency(&streamLatHns)) && streamLatHns > 0)
+            {
+                micInputLatencyUs += static_cast<int64_t>(streamLatHns / 10);
+            }
+            REFERENCE_TIME defPeriodHns = 0;
+            REFERENCE_TIME minPeriodHns = 0;
+            if (SUCCEEDED(audioClient->GetDevicePeriod(&defPeriodHns, &minPeriodHns)) && defPeriodHns > 0)
+            {
+                micInputLatencyUs += static_cast<int64_t>(defPeriodHns / 10);
+            }
+        }
+
         // RT 固定栈缓冲：拼装 10ms = 480 单声道样本块喂入 WebRTC AEC3
         std::array<float, kAecFrameSamples> blockBuf{};
         std::array<float, kAecFrameSamples> renderRefBuf{};
         std::array<float, kAecFrameSamples> zeroBlock{};
         size_t blockFill = 0u;
+        int64_t currentBlockStartMonoUs = 0;
         LinearGainRamp micGainRamp(activeMicMuted.load(std::memory_order_relaxed) ? 0.0f : activeMicGain.load(std::memory_order_relaxed), kAecFrameSamples);
         SoftKneeLimiter micLimiter(static_cast<double>(kDefaultSampleRateHz));
         HANDLE const loopWaits[2] = { micStopEvent.Get(), capEvent.Get() };
@@ -4706,7 +4761,8 @@ namespace AudioMixer
                 BYTE* pData = nullptr;
                 UINT32 numFrames = 0;
                 DWORD flags = 0;
-                hr = captureClient->GetBuffer(&pData, &numFrames, &flags, nullptr, nullptr);
+                UINT64 qpcPos100ns = 0;
+                hr = captureClient->GetBuffer(&pData, &numFrames, &flags, nullptr, &qpcPos100ns);
                 if (FAILED(hr))
                 {
                     exitGuard.SetHr(hr);
@@ -4714,12 +4770,24 @@ namespace AudioMixer
                     break;
                 }
 
+                // WASAPI pu64QPCPosition 为 100ns QPC 单位，代表本包首样本被硬件采集的时刻（与 NowHostMonoUs 同源）
+                int64_t const packetFirstSampleMonoUs = (qpcPos100ns > 0u)
+                    ? (static_cast<int64_t>(qpcPos100ns / 10u) - micInputLatencyUs)
+                    : (NowHostMonoUs()
+                        - static_cast<int64_t>((static_cast<uint64_t>(numFrames) * 1'000'000ull) / kDefaultSampleRateHz)
+                        - micInputLatencyUs);
+
                 bool const isSilent = ((flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0u) || (pData == nullptr);
                 float const* src = reinterpret_cast<float const*>(pData);
 
                 UINT32 consumed = 0u;
                 while (consumed < numFrames)
                 {
+                    if (blockFill == 0u)
+                    {
+                        currentBlockStartMonoUs = packetFirstSampleMonoUs
+                            + static_cast<int64_t>((static_cast<uint64_t>(consumed) * 1'000'000ull) / kDefaultSampleRateHz);
+                    }
                     size_t const need = kAecFrameSamples - blockFill;
                     size_t const take = std::min<size_t>(need, static_cast<size_t>(numFrames - consumed));
                     if (isSilent)
@@ -4737,11 +4805,13 @@ namespace AudioMixer
                     {
                         blockFill = 0u;
 
-                        // 0. 若正在进行声学 Log-Chirp 标定，在 AEC3 之前无锁截取原始单声道麦样（避免 AEC3 消除 Chirp！）
+                        // 0. 若正在进行声学 Log-Chirp 标定，在 AEC3 之前无锁截取原始单声道麦样与精确首样本时间戳（避免 AEC3 消除 Chirp！）
                         if (chirpCalibrationActive.load(std::memory_order_acquire) && chirpCalCaptureRing)
                         {
-                            chirpCalCaptureMonoUs.store(NowHostMonoUs(), std::memory_order_relaxed);
-                            (void)chirpCalCaptureRing->WriteFrames(blockBuf.data(), kAecFrameSamples);
+                            if (chirpCalCaptureRing->WriteFrames(blockBuf.data(), kAecFrameSamples) == kAecFrameSamples)
+                            {
+                                chirpCalTsRing.Push(currentBlockStartMonoUs);
+                            }
                         }
 
                         // 1. 按需懒加载 WebRTC AEC3（纯耳机态 0 CPU 旁路，外放态自动 15ms 交叉淡入淡出）
@@ -5494,20 +5564,21 @@ namespace AudioMixer
 
                 if (chirpCalibrationActive.load(std::memory_order_acquire)
                     && chirpCalCaptureRing
-                    && chirpCalCaptureRing->AvailableFrames() > 0u)
+                    && chirpCalCaptureRing->AvailableFrames() >= kDefaultFrameSamples10ms)
                 {
                     size_t const gotCal = chirpCalCaptureRing->ReadFrames(calMonoBuf.data(), kDefaultFrameSamples10ms);
-                    if (gotCal > 0u)
+                    if (gotCal == kDefaultFrameSamples10ms)
                     {
                         didWork = true;
-                        int64_t const capMonoUs = chirpCalCaptureMonoUs.load(std::memory_order_relaxed);
+                        int64_t capMonoUs = 0;
+                        bool const hasTs = chirpCalTsRing.Pop(capMonoUs);
                         std::lock_guard<std::mutex> bridgeLock(rustBridgeMutex);
                         if (rustBridge.IsValid())
                         {
                             (void)rustBridge.FeedCalibrationCapture(
                                 calMonoBuf.data(),
                                 static_cast<uint32_t>(gotCal),
-                                (capMonoUs > 0) ? capMonoUs : NowHostMonoUs());
+                                (hasTs && capMonoUs > 0) ? capMonoUs : NowHostMonoUs());
                         }
                     }
                 }
@@ -7703,7 +7774,7 @@ namespace AudioMixer
         m_impl->rustPrimaryLocalRenderSlot.store(RustAudioSyncBridge::kInvalidEndpointSlot, std::memory_order_relaxed);
         m_impl->rustSecondaryLocalRenderMask.store(0u, std::memory_order_relaxed);
         m_impl->chirpCalibrationActive.store(false, std::memory_order_relaxed);
-        m_impl->chirpCalCaptureMonoUs.store(0, std::memory_order_relaxed);
+        m_impl->chirpCalTsRing.Reset();
         m_impl->lastReportedSysCaptureLatencyUs = 0u;
         m_impl->running.store(true, std::memory_order_release);
 
@@ -8509,6 +8580,11 @@ namespace AudioMixer
             }
         }
 
+        if (m_impl->chirpCalCaptureRing)
+        {
+            m_impl->chirpCalCaptureRing->Reset();
+        }
+        m_impl->chirpCalTsRing.Reset();
         m_impl->chirpCalibrationActive.store(true, std::memory_order_release);
         (void)m_impl->routingCoordinator.SubmitRoutingUpdate();
 #ifdef _WIN32

@@ -1059,6 +1059,9 @@ private struct MicCaptureIoContext {
     var monoScratch: UnsafeMutablePointer<Float>
     var ringBufferRef: Unmanaged<LockFreeAudioRingBuffer>
     var rustCaptureBox: UnsafeMutablePointer<RustRtCaptureBox>
+    var captureSampleRateHz: Double
+    var inputHwLatencyUs: Int64
+    var latestBlockEndMonoUs: Int64
     var capturedFrames: UInt64
     var droppedFrames: UInt64
     var renderErrorCount: UInt64
@@ -1105,6 +1108,15 @@ private func micCaptureInputCallback(
     let ring = ctx.pointee.ringBufferRef.takeUnretainedValue()
     let rustBox = ctx.pointee.rustCaptureBox
 
+    let firstSampleMonoUs: Int64 = {
+        let hostUs = rustRtHostTimeToMonotonicMicros(
+            hostTime: inTimeStamp.pointee.mHostTime,
+            numer: rustBox.pointee.timebaseNumer,
+            denom: rustBox.pointee.timebaseDenom
+        )
+        return hostUs &- ctx.pointee.inputHwLatencyUs
+    }()
+
     let written: Int
     if ch == 1 {
         if rustBox.pointee.enabled != 0 {
@@ -1128,6 +1140,12 @@ private func micCaptureInputCallback(
         written = ring.write(from: mono, frameCount: frameCount)
     }
 
+    if written > 0 {
+        let rate = ctx.pointee.captureSampleRateHz > 1.0 ? ctx.pointee.captureSampleRateHz : 48_000.0
+        let blockDurUs = Int64((Double(written) * 1_000_000.0 / rate).rounded())
+        ctx.pointee.latestBlockEndMonoUs = firstSampleMonoUs &+ blockDurUs
+        OSMemoryBarrier()
+    }
     ctx.pointee.capturedFrames &+= UInt64(written)
     if written < frameCount {
         ctx.pointee.droppedFrames &+= UInt64(frameCount - written)
@@ -1344,6 +1362,9 @@ public final class CoreAudioMicCaptureEngine {
             monoScratch: self.monoScratch,
             ringBufferRef: Unmanaged.passUnretained(self.rawCaptureRingBuffer),
             rustCaptureBox: self.rustCaptureBoxPtr,
+            captureSampleRateHz: Self.sampleRate,
+            inputHwLatencyUs: 0,
+            latestBlockEndMonoUs: 0,
             capturedFrames: 0,
             droppedFrames: 0,
             renderErrorCount: 0,
@@ -1792,6 +1813,11 @@ public final class CoreAudioMicCaptureEngine {
         OSMemoryBarrier()
 
         let effectiveCapRate = captureSampleRate > 0 ? captureSampleRate : Self.sampleRate
+        let inputProbe = CoreAudioLatencyProbe.probe(deviceId: deviceId, isInput: true)
+        ioContextPtr.pointee.captureSampleRateHz = effectiveCapRate
+        ioContextPtr.pointee.inputHwLatencyUs = Int64(inputProbe.totalLatencyUs)
+        ioContextPtr.pointee.latestBlockEndMonoUs = 0
+        OSMemoryBarrier()
         let needsResample = abs(effectiveCapRate - Self.sampleRate) > 1.0
         let resampleStep = effectiveCapRate / Self.sampleRate
 
@@ -1903,7 +1929,21 @@ public final class CoreAudioMicCaptureEngine {
                     let calibHandler = self._onRaw48kMicFrameForCalibration
                     self.stateLock.unlock()
                     if let calibHandler {
-                        calibHandler(UnsafePointer(frameBuf), Self.dspFrameSamples, RustAudioSyncRuntime.currentMonoMicros())
+                        OSMemoryBarrier()
+                        let latestEndUs = self.ioContextPtr.pointee.latestBlockEndMonoUs
+                        let blockFirstSampleMonoUs: Int64
+                        if latestEndUs > 0 {
+                            // 精确扣除：当前尚留在 rawRing 与 resampleInBuf 中尚未消费的样本 + 本次 10ms 帧对应的原始采集样本数
+                            let remInRing = Double(self.rawCaptureRingBuffer.availableToReadFrames)
+                            let remInResample = needsResample ? max(0.0, Double(bufferedCount) - readPos) : 0.0
+                            let thisFrameRawSamples = Double(Self.dspFrameSamples) * (needsResample ? resampleStep : 1.0)
+                            let lagUs = Int64(((remInRing + remInResample + thisFrameRawSamples) * 1_000_000.0 / effectiveCapRate).rounded())
+                            blockFirstSampleMonoUs = latestEndUs &- lagUs
+                        } else {
+                            let fallbackFrameUs = Int64(Self.dspFrameSamples) * 1_000_000 / Int64(Self.sampleRate)
+                            blockFirstSampleMonoUs = RustAudioSyncRuntime.currentMonoMicros() &- fallbackFrameUs &- self.ioContextPtr.pointee.inputHwLatencyUs
+                        }
+                        calibHandler(UnsafePointer(frameBuf), Self.dspFrameSamples, blockFirstSampleMonoUs)
                     }
 
                     self.processMicDspFrameInPlace(frameBuf, frameCount: Self.dspFrameSamples)

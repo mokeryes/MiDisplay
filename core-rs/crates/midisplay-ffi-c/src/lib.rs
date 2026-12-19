@@ -503,7 +503,7 @@ pub unsafe extern "C" fn md_audio_render_mix_f32(
     frames: u32,
     dac_output_mono_us: i64,
 ) -> MdRenderResult {
-    ffi_guard!(None, MdRenderResult::default(), {
+    match catch_unwind(AssertUnwindSafe(|| {
         if ctx.is_null() || out_interleaved_lr.is_null() || frames == 0 {
             return MdRenderResult::default();
         }
@@ -541,7 +541,23 @@ pub unsafe extern "C" fn md_audio_render_mix_f32(
                 }
             }
         }
-    })
+    })) {
+        Ok(res) => res,
+        Err(_) => {
+            if !out_interleaved_lr.is_null() && frames > 0 {
+                // SAFETY: Panic fallback zeroes the caller's writable output buffer so the DAC
+                // never receives half-written samples after a caught panic.
+                unsafe {
+                    core::ptr::write_bytes(
+                        out_interleaved_lr,
+                        0,
+                        (frames as usize).saturating_mul(2),
+                    );
+                }
+            }
+            MdRenderResult::default()
+        }
+    }
 }
 
 /// 1000 Hz KVM hot-path local HID hook (Phase 0 always passes through with zero allocations).

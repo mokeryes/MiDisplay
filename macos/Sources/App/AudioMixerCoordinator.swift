@@ -615,6 +615,8 @@ final class AudioMixerCoordinator: ObservableObject {
         let mic = micCaptureEngine
         let vmic = virtualMicBridge
         let udp = udpEngine
+        let rustRt = rustRuntime
+        let stopHostId = localHostId
         _ = halExecutor.shutdownAsync {
             Self.drainAudioPumpThread(threadBox.thread)
             tap.stop()
@@ -623,6 +625,8 @@ final class AudioMixerCoordinator: ObservableObject {
             for sink in sinksToStop {
                 sink.detachRustRenderContext()
                 registry.stopAndRemove(sink)
+                let gId = AudioEndpointDescriptor.makeGlobalId(hostId: stopHostId, platformUid: sink.deviceUid)
+                rustRt?.releaseOutputEndpointSlot(globalId: gId)
             }
             registry.stopAndRemoveAll()
             udp.stop()
@@ -2229,8 +2233,11 @@ final class AudioMixerCoordinator: ObservableObject {
         if let sink = localOutputSinks.removeValue(forKey: globalId) {
             detachRemoteRing(forOutputGlobalId: globalId, sink: sink)
             let registry = halSinkRegistry
+            let rustRt = rustRuntime
             halExecutor.enqueueCleanup {
+                sink.detachRustRenderContext()
                 registry.stopAndRemove(sink)
+                rustRt?.releaseOutputEndpointSlot(globalId: globalId)
             }
         }
         degradedOutputGlobalIds.remove(globalId)
@@ -2509,11 +2516,16 @@ final class AudioMixerCoordinator: ObservableObject {
         if !sinksToStop.isEmpty || pumpThreadToDrain != nil {
             let stopBatch = sinksToStop
             let registry = halSinkRegistry
+            let rustRt = rustRuntime
+            let stopHostId = hostId
             let drainBox = UncheckedSendableThreadBox(thread: pumpThreadToDrain)
             halExecutor.enqueueCleanup {
                 Self.drainAudioPumpThread(drainBox.thread)
                 for sink in stopBatch {
+                    sink.detachRustRenderContext()
                     registry.stopAndRemove(sink)
+                    let gId = AudioEndpointDescriptor.makeGlobalId(hostId: stopHostId, platformUid: sink.deviceUid)
+                    rustRt?.releaseOutputEndpointSlot(globalId: gId)
                 }
             }
         }

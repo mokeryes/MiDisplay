@@ -578,6 +578,32 @@ func runRustAudioSyncTests() {
         }
     }
 
+    check("Rust 输出槽位回收支持超过 14 个不同设备轮换且硬件时间戳换算稳定") {
+        let rt = try RustAudioSyncRuntime(
+            hostId: "3f2b8c1e-5a7d-4e90-9b3c-6d1f0a2e4b58",
+            hostName: "SlotRecycleTest"
+        )
+        defer { rt.shutdown() }
+
+        for i in 0..<24 {
+            let gid = "3f2b8c1e-5a7d-4e90-9b3c-6d1f0a2e4b58::ep-\(i)"
+            let handles = try rt.ensureOutputEndpointSlot(globalId: gid, initialHwLatencyUs: 8_000)
+            try rustSyncExpect(handles.endpointSlot >= RustAudioSyncRuntime.firstOutputRenderSlot, "slot >= 2")
+            try rustSyncExpect(handles.endpointSlot < RustAudioSyncRuntime.maxAudioEndpoints, "slot < 16")
+            rt.releaseOutputEndpointSlot(globalId: gid)
+            try rustSyncExpect(rt.outputSlot(forGlobalId: gid) == nil, "released slot removed")
+        }
+
+        let tb = rustRtQueryMachTimebase()
+        let nowCont = rustRtNowMonotonicMicros(numer: tb.numer, denom: tb.denom)
+        let convNow = rustRtHostTimeToMonotonicMicros(
+            hostTime: mach_absolute_time(),
+            numer: tb.numer,
+            denom: tb.denom
+        )
+        try rustSyncExpect(abs(convNow - nowCont) < 5_000, "hostTime->monotonic delta < 5ms")
+    }
+
     if failed == 0 {
         print("✅ 全部 \(total) 项 RustAudioSync 集成测试通过")
     } else {

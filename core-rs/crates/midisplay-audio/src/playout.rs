@@ -1005,9 +1005,11 @@ impl SyncJitterPlayoutBuffer {
         } = self;
 
         // If 80 ms step crossfade is active, snapshot decaying old tail before blending.
-        let mut old_tail_buf = [0.0f32; DEFAULT_MIXER_MAX_BLOCK_FRAMES * 2];
-        let apply_step_xf = step_crossfade.is_active() && out_interleaved.len() <= old_tail_buf.len();
+        // Avoid allocating/zeroing a 16 KiB stack buffer on the 99.9% steady-state path!
+        let apply_step_xf =
+            step_crossfade.is_active() && out_interleaved.len() <= DEFAULT_MIXER_MAX_BLOCK_FRAMES * 2;
         if apply_step_xf {
+            let mut old_tail_buf = [0.0f32; DEFAULT_MIXER_MAX_BLOCK_FRAMES * 2];
             for f in 0..out_frames {
                 let frame = if *plc_history_valid == 0 || *plc_decay_gain < 1e-5 {
                     [0.0, 0.0]
@@ -1028,62 +1030,59 @@ impl SyncJitterPlayoutBuffer {
                     old_tail_buf[f * ch + 1] = frame[1];
                 }
             }
-        }
 
-        let (_, _, resamp_under) = resampler.process_pull(out_interleaved, ratio, || {
-            while *count > 0 {
-                let head_idx = order[0];
-                let pkt = &pool[head_idx];
-                if *head_frame_offset < pkt.frames {
-                    let base = *head_frame_offset * *buf_ch;
-                    let l = pkt.samples[base];
-                    let r = if *buf_ch == 2 {
-                        pkt.samples[base + 1]
-                    } else {
-                        0.0
-                    };
-                    *head_frame_offset += 1;
-                    if *head_frame_offset >= pkt.frames {
-                        pool[head_idx].occupied = false;
-                        for i in 1..*count {
-                            order[i - 1] = order[i];
+            let (_, _, resamp_under) = resampler.process_pull(out_interleaved, ratio, || {
+                while *count > 0 {
+                    let head_idx = order[0];
+                    let pkt = &pool[head_idx];
+                    if *head_frame_offset < pkt.frames {
+                        let base = *head_frame_offset * *buf_ch;
+                        let l = pkt.samples[base];
+                        let r = if *buf_ch == 2 {
+                            pkt.samples[base + 1]
+                        } else {
+                            0.0
+                        };
+                        *head_frame_offset += 1;
+                        if *head_frame_offset >= pkt.frames {
+                            pool[head_idx].occupied = false;
+                            for i in 1..*count {
+                                order[i - 1] = order[i];
+                            }
+                            *count -= 1;
+                            *head_frame_offset = 0;
                         }
-                        *count -= 1;
-                        *head_frame_offset = 0;
+                        let pos = *plc_history_valid % PLC_MEMORY_FRAMES;
+                        plc_history[pos] = [l, r];
+                        *plc_history_valid = plc_history_valid.saturating_add(1);
+                        *plc_decay_gain = 1.0;
+                        return Some([l, r]);
                     }
-                    let pos = *plc_history_valid % PLC_MEMORY_FRAMES;
-                    plc_history[pos] = [l, r];
-                    *plc_history_valid = plc_history_valid.saturating_add(1);
-                    *plc_decay_gain = 1.0;
-                    return Some([l, r]);
+                    pool[head_idx].occupied = false;
+                    for i in 1..*count {
+                        order[i - 1] = order[i];
+                    }
+                    *count -= 1;
+                    *head_frame_offset = 0;
                 }
-                pool[head_idx].occupied = false;
-                for i in 1..*count {
-                    order[i - 1] = order[i];
+                underrun = true;
+                stats.plc_frames_generated = stats.plc_frames_generated.saturating_add(1);
+                if *plc_history_valid == 0 || *plc_decay_gain < 1e-5 {
+                    return Some([0.0, 0.0]);
                 }
-                *count -= 1;
-                *head_frame_offset = 0;
-            }
-            // Pool genuinely ran dry -> seamless PLC concealment.
-            underrun = true;
-            stats.plc_frames_generated = stats.plc_frames_generated.saturating_add(1);
-            if *plc_history_valid == 0 || *plc_decay_gain < 1e-5 {
-                return Some([0.0, 0.0]);
-            }
-            let avail = (*plc_history_valid).min(PLC_MEMORY_FRAMES);
-            let idx = *plc_read_cursor % avail;
-            *plc_read_cursor = plc_read_cursor.wrapping_add(1);
-            let base = plc_history[idx];
-            let out = [
-                flush_denormal(base[0] * *plc_decay_gain),
-                flush_denormal(base[1] * *plc_decay_gain),
-            ];
-            *plc_decay_gain = flush_denormal(*plc_decay_gain * 0.994);
-            Some(out)
-        });
-        underrun |= resamp_under;
+                let avail = (*plc_history_valid).min(PLC_MEMORY_FRAMES);
+                let idx = *plc_read_cursor % avail;
+                *plc_read_cursor = plc_read_cursor.wrapping_add(1);
+                let base = plc_history[idx];
+                let out = [
+                    flush_denormal(base[0] * *plc_decay_gain),
+                    flush_denormal(base[1] * *plc_decay_gain),
+                ];
+                *plc_decay_gain = flush_denormal(*plc_decay_gain * 0.994);
+                Some(out)
+            });
+            underrun |= resamp_under;
 
-        if apply_step_xf {
             let mut blended = [0.0f32; DEFAULT_MIXER_MAX_BLOCK_FRAMES * 2];
             let n = out_interleaved.len();
             step_crossfade.process_interleaved(
@@ -1093,6 +1092,59 @@ impl SyncJitterPlayoutBuffer {
                 ch,
             );
             out_interleaved.copy_from_slice(&blended[..n]);
+        } else {
+            let (_, _, resamp_under) = resampler.process_pull(out_interleaved, ratio, || {
+                while *count > 0 {
+                    let head_idx = order[0];
+                    let pkt = &pool[head_idx];
+                    if *head_frame_offset < pkt.frames {
+                        let base = *head_frame_offset * *buf_ch;
+                        let l = pkt.samples[base];
+                        let r = if *buf_ch == 2 {
+                            pkt.samples[base + 1]
+                        } else {
+                            0.0
+                        };
+                        *head_frame_offset += 1;
+                        if *head_frame_offset >= pkt.frames {
+                            pool[head_idx].occupied = false;
+                            for i in 1..*count {
+                                order[i - 1] = order[i];
+                            }
+                            *count -= 1;
+                            *head_frame_offset = 0;
+                        }
+                        let pos = *plc_history_valid % PLC_MEMORY_FRAMES;
+                        plc_history[pos] = [l, r];
+                        *plc_history_valid = plc_history_valid.saturating_add(1);
+                        *plc_decay_gain = 1.0;
+                        return Some([l, r]);
+                    }
+                    pool[head_idx].occupied = false;
+                    for i in 1..*count {
+                        order[i - 1] = order[i];
+                    }
+                    *count -= 1;
+                    *head_frame_offset = 0;
+                }
+                // Pool genuinely ran dry -> seamless PLC concealment.
+                underrun = true;
+                stats.plc_frames_generated = stats.plc_frames_generated.saturating_add(1);
+                if *plc_history_valid == 0 || *plc_decay_gain < 1e-5 {
+                    return Some([0.0, 0.0]);
+                }
+                let avail = (*plc_history_valid).min(PLC_MEMORY_FRAMES);
+                let idx = *plc_read_cursor % avail;
+                *plc_read_cursor = plc_read_cursor.wrapping_add(1);
+                let base = plc_history[idx];
+                let out = [
+                    flush_denormal(base[0] * *plc_decay_gain),
+                    flush_denormal(base[1] * *plc_decay_gain),
+                ];
+                *plc_decay_gain = flush_denormal(*plc_decay_gain * 0.994);
+                Some(out)
+            });
+            underrun |= resamp_under;
         }
 
         // Advance virtual consumed PTS strictly by real output audio duration (Zero-Ratchet!).

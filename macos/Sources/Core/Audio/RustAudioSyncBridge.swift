@@ -60,6 +60,32 @@ public func rustRtNowMonotonicMicros(numer: UInt32, denom: UInt32) -> Int64 {
     return us > UInt64(Int64.max) ? Int64.max : Int64(us)
 }
 
+/// 将 CoreAudio `AudioTimeStamp.mHostTime`（`mach_absolute_time` 域）转换为与
+/// `rustRtNowMonotonicMicros` 严格同源的 `mach_continuous_time` 微秒时间戳（零锁零分配，抗睡眠偏移）。
+@inline(__always)
+public func rustRtHostTimeToMonotonicMicros(
+    hostTime: UInt64,
+    numer: UInt32,
+    denom: UInt32
+) -> Int64 {
+    let nowContUs = rustRtNowMonotonicMicros(numer: numer, denom: denom)
+    guard hostTime != 0 else { return nowContUs }
+    let absNow = mach_absolute_time()
+    let n = UInt64(numer == 0 ? 1 : numer)
+    let d = UInt64(denom == 0 ? 1 : denom)
+    if hostTime >= absNow {
+        let diffTicks = hostTime &- absNow
+        let diffNanos = (diffTicks / d) &* n &+ ((diffTicks % d) &* n) / d
+        let diffUs = Int64(min(diffNanos / 1_000, UInt64(Int64.max)))
+        return nowContUs &+ diffUs
+    } else {
+        let diffTicks = absNow &- hostTime
+        let diffNanos = (diffTicks / d) &* n &+ ((diffTicks % d) &* n) / d
+        let diffUs = Int64(min(diffNanos / 1_000, UInt64(Int64.max)))
+        return nowContUs &- diffUs
+    }
+}
+
 /// 纯 C 内存布局实时采集桥接盒（无任何 Swift 引用类型、无 ARC retain/release、无锁）。
 /// 仅供 CoreAudio IOProc / AUHAL Input 回调直接读取并调用 `md_audio_push_*_capture_f32`。
 public struct RustRtCaptureBox {
@@ -685,7 +711,8 @@ public final class RustAudioSyncRuntime: @unchecked Sendable {
         }
     }
 
-    /// 为本地输出端点分配或复用稳定的槽位号（`2 ..< MD_MAX_AUDIO_ENDPOINTS`）并注册到 Rust 运行时。
+    /// 为本地输出端点原子分配或复用槽位号（`2 ..< MD_MAX_AUDIO_ENDPOINTS`）并注册到 Rust 运行时。
+    /// 选槽与 FFI 注册在单次锁内完成，杜绝并发启动 TOCTOU；停用 Sink 后应调用 `releaseOutputEndpointSlot` 归还槽位。
     @discardableResult
     public func ensureOutputEndpointSlot(
         globalId: String,
@@ -693,26 +720,60 @@ public final class RustAudioSyncRuntime: @unchecked Sendable {
         channels: UInt16 = 2,
         initialHwLatencyUs: UInt32
     ) throws -> RustRegisteredEndpointHandles {
-        let assignedSlot: UInt32 = try withLiveHandle { _ in
+        return try withLiveHandle { h in
+            let assignedSlot: UInt32
             if let existing = outputSlotsByGlobalId[globalId] {
-                return existing
-            }
-            let used = Set(outputSlotsByGlobalId.values)
-            for candidate in Self.firstOutputRenderSlot..<Self.maxAudioEndpoints {
-                if !used.contains(candidate) {
-                    return candidate
+                assignedSlot = existing
+            } else {
+                let used = Set(outputSlotsByGlobalId.values)
+                guard let freeSlot = (Self.firstOutputRenderSlot..<Self.maxAudioEndpoints)
+                    .first(where: { !used.contains($0) }) else {
+                    throw RustAudioSyncError.invalidArgument("all Rust output endpoint slots exhausted")
                 }
+                assignedSlot = freeSlot
             }
-            throw RustAudioSyncError.invalidArgument("all Rust output endpoint slots exhausted")
+
+            var ring: OpaquePointer?
+            var ctx: OpaquePointer?
+            let status: Int32 = globalId.withCString { cId in
+                md_audio_register_local_endpoint(
+                    h,
+                    assignedSlot,
+                    0,
+                    sampleRate,
+                    channels,
+                    initialHwLatencyUs,
+                    cId,
+                    &ring,
+                    &ctx
+                )
+            }
+            guard status == Int32(MD_OK.rawValue) else {
+                throw RustAudioSyncError.ffiError(operation: "md_audio_register_local_endpoint", status: status)
+            }
+            guard let ring, let ctx else {
+                throw RustAudioSyncError.ffiError(operation: "md_audio_register_local_endpoint(null_out)", status: status)
+            }
+            let handles = RustRegisteredEndpointHandles(
+                endpointSlot: assignedSlot,
+                isInput: false,
+                captureRing: ring,
+                renderContext: ctx
+            )
+            registeredHandlesBySlot[assignedSlot] = handles
+            outputSlotsByGlobalId[globalId] = assignedSlot
+            return handles
         }
-        return try registerLocalEndpoint(
-            slot: assignedSlot,
-            isInput: false,
-            sampleRate: sampleRate,
-            channels: channels,
-            initialHwLatencyUs: initialHwLatencyUs,
-            globalId: globalId
-        )
+    }
+
+    /// 停用并解绑本地输出 Sink 后回收其 Rust 渲染槽位，避免累计热插拔超过 14 个设备后槽位耗尽。
+    /// 必须在对应 AUHAL Sink 已 `detachRustRenderContext()` 且停止后再调用。
+    public func releaseOutputEndpointSlot(globalId: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let slot = outputSlotsByGlobalId.removeValue(forKey: globalId) {
+            registeredHandlesBySlot.removeValue(forKey: slot)
+        }
     }
 
     public func outputSlot(forGlobalId globalId: String) -> UInt32? {
