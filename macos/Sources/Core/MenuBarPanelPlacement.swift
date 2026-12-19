@@ -7,6 +7,21 @@ struct MenuBarPanelVisibility: Equatable {
     let showDisplayPowerSection: Bool
     let showTopologyInDisplayPowerCard: Bool
     let showStandaloneTopologyCard: Bool
+    let showAudioMixer: Bool
+
+    init(
+        showPictureControls: Bool,
+        showDisplayPowerSection: Bool,
+        showTopologyInDisplayPowerCard: Bool,
+        showStandaloneTopologyCard: Bool,
+        showAudioMixer: Bool = true
+    ) {
+        self.showPictureControls = showPictureControls
+        self.showDisplayPowerSection = showDisplayPowerSection
+        self.showTopologyInDisplayPowerCard = showTopologyInDisplayPowerCard
+        self.showStandaloneTopologyCard = showStandaloneTopologyCard
+        self.showAudioMixer = showAudioMixer
+    }
 
     static func resolve(
         showPictureControlsPref: Bool,
@@ -14,7 +29,8 @@ struct MenuBarPanelVisibility: Equatable {
         showTopologyRebuildPref: Bool,
         hasSystemDisplays: Bool,
         supportsTopologyRebuild: Bool,
-        isTopologyRebuildBusy: Bool
+        isTopologyRebuildBusy: Bool,
+        showAudioMixerPref: Bool = true
     ) -> MenuBarPanelVisibility {
         // 屏幕开关：完全尊重用户的显隐开关；即便曾通过本应用软关闭屏幕，也有退出自动恢复与拔线防全黑自愈兜底，不再锁死面板模块
         let showDisplayPower = hasSystemDisplays && showDisplayPowerPref
@@ -25,7 +41,8 @@ struct MenuBarPanelVisibility: Equatable {
             showPictureControls: showPictureControlsPref,
             showDisplayPowerSection: showDisplayPower,
             showTopologyInDisplayPowerCard: showDisplayPower && showTopology,
-            showStandaloneTopologyCard: !showDisplayPower && showTopology
+            showStandaloneTopologyCard: !showDisplayPower && showTopology,
+            showAudioMixer: showAudioMixerPref
         )
     }
 }

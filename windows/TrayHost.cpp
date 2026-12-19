@@ -263,6 +263,7 @@ namespace
                 }
             };
             state->StartPeerLink();
+            state->StartAudioMixer();
             state->StartClipboardAndFileSync(tray.Window());
             state->StartSoftKvm();
             Config::DebugLoggingEnabled(); // 同步诊断日志开关到 AppLogger
@@ -307,19 +308,19 @@ namespace
                 child.close();
             }
 
-            // 2. 卸载全局热键与低级键盘钩子，并还原全部 Gamma 消隐与软熄屏背光
+            // 2. 立即挂载 1.5s 退出看门狗：保障后续热键卸载、音频停流与析构阶段均受防僵尸兜底保护
+            std::thread([] {
+                Sleep(1500);
+                TerminateProcess(GetCurrentProcess(), 0);
+            }).detach();
+
+            // 3. 卸载全局热键与低级键盘钩子，并执行退出恢复（优先还原光标与屏幕，再有界停音频）
             hotkeys.Stop();
             keys.Stop();
             if (state)
             {
                 state->PrepareForShutdown();
             }
-
-            // 3. 兜底防僵尸保护：若底层蓝牙驱动或第三方线程在析构阶段阻塞超过 1.5s，强制结束进程绝不残留任务管理器
-            std::thread([] {
-                Sleep(1500);
-                TerminateProcess(GetCurrentProcess(), 0);
-            }).detach();
             state.reset();
             return 0;
         }
@@ -525,6 +526,15 @@ namespace
                     }
                     return TRUE;
                 }
+                if (cds->dwData == AudioMixerCommandId && cds->cbData == sizeof(AudioMixerCommandPayload))
+                {
+                    AudioMixerCommandPayload payload{};
+                    std::memcpy(&payload, cds->lpData, sizeof(payload));
+                    payload.targetId[std::size(payload.targetId) - 1] = '\0';
+                    payload.secondaryId[std::size(payload.secondaryId) - 1] = '\0';
+                    host.state->HandleAudioMixerCommand(payload);
+                    return TRUE;
+                }
                 return FALSE;
             }
             if (msg >= UINT(Command::Refresh) && msg <= UINT(Command::Exit))
@@ -634,6 +644,14 @@ namespace
             case Command::UpdateInputService: state->UpdateInputService(); break;
             case Command::AllowFirewallRules: state->AllowFirewallRules(); break;
             case Command::ToggleSoftKvmCursorLock: state->ToggleKvmCursorLock(); break;
+            case Command::SetShowAudioMixer: state->SetShowAudioMixerInPanel(value != 0); break;
+            case Command::SetAutoSpeakerAec: state->SetAutoSpeakerAec(value != 0); break;
+            case Command::ToggleAllAudioHosts: state->ToggleAllAudioHosts(); break;
+            case Command::SetAudioExpandedColumn: state->SetAudioExpandedColumn(value); break;
+            case Command::SetAudioRouterViewMode: state->SetAudioRouterViewMode(value); break;
+            case Command::SetAudioMicExpanded: state->SetAudioMicExpanded(value != 0); break;
+            case Command::RescanVirtualMic: state->RescanVirtualMic(); break;
+            case Command::SetAudioRouterExpanded: state->SetAudioRouterExpanded(value != 0); break;
             case Command::Exit: PostQuitMessage(0); break;
             }
             return 1;
@@ -864,4 +882,43 @@ int RunTray()
     int result = TrayHost().Run();
     CloseHandle(instance);
     return result;
+}
+
+bool SendAudioMixerCommand(HWND trayHwnd, TrayProtocol::AudioMixerCommandPayload const& payload)
+{
+    HWND targetTray = trayHwnd;
+    if (!targetTray || !IsWindow(targetTray))
+    {
+        targetTray = FindWindowW(kTrayWindowClass, nullptr);
+    }
+    if (!targetTray) return false;
+
+    HWND endpoint = nullptr;
+    DWORD const selfPid = GetCurrentProcessId();
+    HWND iter = nullptr;
+    while ((iter = FindWindowExW(HWND_MESSAGE, iter, L"MiDisplayUiMessages", nullptr)) != nullptr)
+    {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(iter, &pid);
+        if (pid == selfPid)
+        {
+            endpoint = iter;
+            break;
+        }
+    }
+    if (!endpoint) return false;
+
+    COPYDATASTRUCT cds{};
+    cds.dwData = TrayProtocol::AudioMixerCommandId;
+    cds.cbData = static_cast<DWORD>(sizeof(payload));
+    cds.lpData = const_cast<TrayProtocol::AudioMixerCommandPayload*>(&payload);
+    DWORD_PTR result{};
+    return SendMessageTimeoutW(
+        targetTray,
+        WM_COPYDATA,
+        reinterpret_cast<WPARAM>(endpoint),
+        reinterpret_cast<LPARAM>(&cds),
+        SMTO_ABORTIFHUNG,
+        1000,
+        &result) != FALSE && result != 0;
 }

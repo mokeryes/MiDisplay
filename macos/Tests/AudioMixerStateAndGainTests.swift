@@ -1,0 +1,1507 @@
+import Foundation
+
+private struct AudioMixerStateTestError: Error, CustomStringConvertible {
+    let description: String
+}
+
+private func amsExpect(_ condition: Bool, _ message: String) throws {
+    if !condition {
+        throw AudioMixerStateTestError(description: message)
+    }
+}
+
+private func amsExpectEqual<T: Equatable>(_ actual: T, _ expected: T, _ message: String = "") throws {
+    if actual != expected {
+        let prefix = message.isEmpty ? "" : "\(message): "
+        throw AudioMixerStateTestError(description: "\(prefix)expected \(expected), got \(actual)")
+    }
+}
+
+private func amsExpectNear(_ actual: Double, _ expected: Double, tolerance: Double, _ message: String = "") throws {
+    if abs(actual - expected) > tolerance {
+        let prefix = message.isEmpty ? "" : "\(message): "
+        throw AudioMixerStateTestError(description: "\(prefix)expected \(expected) ± \(tolerance), got \(actual)")
+    }
+}
+
+func runAudioMixerStateAndGainTests() {
+    var passed = 0
+    var failed = 0
+
+    func check(_ name: String, _ body: () throws -> Void) {
+        do {
+            try body()
+            passed += 1
+            print("  ✓ \(name)")
+        } catch {
+            failed += 1
+            fputs("  ✗ \(name): \(error)\n", stderr)
+        }
+    }
+
+    print("AudioMixerStateAndGainTests:")
+
+    check("乘法级联与硬件/数字增益防双重衰减 (§8.3 #1)") {
+        // Win=80%, AirPods=20%, osEndpointHardware => acoustic 16%, hw=20%, digital=0.80f (NOT 0.16f!)
+        let hw = AudioCascadeGainCalculator.compute(
+            hostVolume: 80,
+            hostMuted: false,
+            outputVolume: 20,
+            outputMuted: false,
+            gainMode: .osEndpointHardware
+        )
+        try amsExpectNear(hw.effectiveAcousticPercent, 16.0, tolerance: 1e-6)
+        try amsExpectNear(Double(hw.effectiveAcousticGain), 0.16, tolerance: 1e-5)
+        try amsExpectEqual(hw.hardwareTargetPercent, 20)
+        try amsExpectNear(Double(hw.digitalStreamMultiplier), 0.80, tolerance: 1e-5, "hardware mode must NOT square-attenuate")
+
+        // smartMonitorBleAdb and ddcHardwareVcp62 follow the same anti-double-attenuation invariant
+        for mode in [OutputGainControlMode.smartMonitorBleAdb, .ddcHardwareVcp62] {
+            let r = AudioCascadeGainCalculator.compute(
+                hostVolume: 60,
+                hostMuted: false,
+                outputVolume: 50,
+                outputMuted: false,
+                gainMode: mode
+            )
+            try amsExpectNear(r.effectiveAcousticPercent, 30.0, tolerance: 1e-6)
+            try amsExpectEqual(r.hardwareTargetPercent, 50)
+            try amsExpectNear(Double(r.digitalStreamMultiplier), 0.60, tolerance: 1e-5)
+        }
+
+        // pureSoftwareDigital => hardwareTargetPercent=nil, digitalStreamMultiplier=0.16f
+        let sw = AudioCascadeGainCalculator.compute(
+            hostVolume: 80,
+            hostMuted: false,
+            outputVolume: 20,
+            outputMuted: false,
+            gainMode: .pureSoftwareDigital
+        )
+        try amsExpectNear(sw.effectiveAcousticPercent, 16.0, tolerance: 1e-6)
+        try amsExpectEqual(sw.hardwareTargetPercent, nil)
+        try amsExpectNear(Double(sw.digitalStreamMultiplier), 0.16, tolerance: 1e-5)
+
+        // Output muted => hardwareTargetPercent=0, digital=0, acoustic=0
+        let outMuted = AudioCascadeGainCalculator.compute(
+            hostVolume: 80,
+            hostMuted: false,
+            outputVolume: 50,
+            outputMuted: true,
+            gainMode: .osEndpointHardware
+        )
+        try amsExpectEqual(outMuted.hardwareTargetPercent, 0)
+        try amsExpectNear(Double(outMuted.digitalStreamMultiplier), 0.0, tolerance: 1e-6)
+        try amsExpectNear(outMuted.effectiveAcousticPercent, 0.0, tolerance: 1e-6)
+
+        // Host muted => hardwareTargetPercent keeps outputVolume, digital=0, acoustic=0
+        let hostMuted = AudioCascadeGainCalculator.compute(
+            hostVolume: 80,
+            hostMuted: true,
+            outputVolume: 50,
+            outputMuted: false,
+            gainMode: .osEndpointHardware
+        )
+        try amsExpectEqual(hostMuted.hardwareTargetPercent, 50)
+        try amsExpectNear(Double(hostMuted.digitalStreamMultiplier), 0.0, tolerance: 1e-6)
+        try amsExpectNear(hostMuted.effectiveAcousticPercent, 0.0, tolerance: 1e-6)
+    }
+
+    check("零滑轨水位手势算法：<5pt 单击与 >=5pt 横拖映射 (§8.3 #2)") {
+        try amsExpectEqual(LiquidScrubMath.dragThreshold, 5.0)
+        try amsExpectEqual(LiquidScrubMath.isDragGesture(dx: 4.2), false)
+        try amsExpectEqual(LiquidScrubMath.isDragGesture(dx: -4.99), false)
+        try amsExpectEqual(LiquidScrubMath.isDragGesture(dx: 5.0), true)
+        try amsExpectEqual(LiquidScrubMath.isDragGesture(dx: -5.0), true)
+
+        // tileWidth = 180 => span = max(100, 0.85 * 180) = 153.0
+        try amsExpectNear(LiquidScrubMath.effectiveSpan(tileWidth: 180.0), 153.0, tolerance: 1e-6)
+        // small tileWidth = 80 => span = max(100, 68) = 100.0
+        try amsExpectNear(LiquidScrubMath.effectiveSpan(tileWidth: 80.0), 100.0, tolerance: 1e-6)
+
+        // startVolume=30, dx=42, tileWidth=180 => 30 + (42/153)*100 = 57.45 => 57
+        try amsExpectEqual(LiquidScrubMath.computeTargetVolume(startVolume: 30, dx: 42.0, tileWidth: 180.0), 57)
+        // clamping to [0, 100]
+        try amsExpectEqual(LiquidScrubMath.computeTargetVolume(startVolume: 90, dx: 100.0, tileWidth: 180.0), 100)
+        try amsExpectEqual(LiquidScrubMath.computeTargetVolume(startVolume: 10, dx: -100.0, tileWidth: 180.0), 0)
+    }
+
+    check("单选互斥麦克风、0% 回弹 70% 与三栏安全恢复默认音量 (§8.3 #2)") {
+        var state = DistributedAudioMixerState()
+        let micA = "mac::BuiltInMic"
+        let micB = "win::UsbMic"
+        state.micStates[micB] = VolumeMuteState(volume: 0, preMuteVolume: 0, muted: true, stamp: .init(lamportSeq: 1, writerHostId: "win"))
+
+        let res1 = AudioMixerStateReducer.selectActiveMic(
+            state: &state,
+            globalId: micA,
+            nowStamp: .init(lamportSeq: 2, writerHostId: "mac")
+        )
+        try amsExpectEqual(res1.applied, true)
+        try amsExpectEqual(res1.micRevealed, true)
+        try amsExpectEqual(state.activeMicGlobalId, micA)
+        try amsExpectEqual(state.micStates[micA]?.volume, 70)
+        try amsExpectEqual(state.micStates[micA]?.muted, false)
+
+        // Switch to micB whose volume was 0 => auto bounce-back to 70% and unmuted
+        let res2 = AudioMixerStateReducer.selectActiveMic(
+            state: &state,
+            globalId: micB,
+            nowStamp: .init(lamportSeq: 3, writerHostId: "mac")
+        )
+        try amsExpectEqual(res2.applied, true)
+        try amsExpectEqual(res2.previousMicGlobalId, micA)
+        try amsExpectEqual(res2.micRevealed, true)
+        try amsExpectEqual(res2.restoredDefaultVolume, true)
+        try amsExpectEqual(state.activeMicGlobalId, micB)
+        try amsExpectEqual(state.micStates[micB]?.volume, 70)
+        try amsExpectEqual(state.micStates[micB]?.muted, false)
+
+        // Safe default recovery volumes when unmuting from volume=0, preMuteVolume=0
+        state.micStates["m0"] = VolumeMuteState(volume: 0, preMuteVolume: 0, muted: true)
+        state.hostSources["h0"] = VolumeMuteState(volume: 0, preMuteVolume: 0, muted: true)
+        state.outputDevices["o0"] = VolumeMuteState(volume: 0, preMuteVolume: 0, muted: true)
+
+        let unmutedMic = AudioMixerStateReducer.toggleMute(state: &state, category: .mic, entityId: "m0", nowStamp: .init(lamportSeq: 4, writerHostId: "mac"))
+        let unmutedHost = AudioMixerStateReducer.toggleMute(state: &state, category: .host, entityId: "h0", nowStamp: .init(lamportSeq: 5, writerHostId: "mac"))
+        let unmutedOut = AudioMixerStateReducer.toggleMute(state: &state, category: .output, entityId: "o0", nowStamp: .init(lamportSeq: 6, writerHostId: "mac"))
+        try amsExpectEqual(unmutedMic.volume, 70)
+        try amsExpectEqual(unmutedHost.volume, 60)
+        try amsExpectEqual(unmutedOut.volume, 40)
+
+        // preMuteVolume takes priority over default when set
+        state.outputDevices["o1"] = VolumeMuteState(volume: 0, preMuteVolume: 25, muted: true)
+        let restored = AudioMixerStateReducer.toggleMute(state: &state, category: .output, entityId: "o1", nowStamp: .init(lamportSeq: 7, writerHostId: "mac"))
+        try amsExpectEqual(restored.volume, 25)
+        try amsExpectEqual(restored.muted, false)
+    }
+
+    check("Per-Entity LWW 并发乱序幂等合并 (§8.3 #3)") {
+        let m1 = AudioTileMutationPacket(
+            entityKind: "host",
+            entityId: "mac-uuid",
+            volume: 65,
+            preMuteVolume: 65,
+            muted: false,
+            lamportSeq: 10,
+            writerHostId: "mac-uuid"
+        )
+        let m2 = AudioTileMutationPacket(
+            entityKind: "output",
+            entityId: "win-uuid::dac",
+            volume: 35,
+            preMuteVolume: 35,
+            muted: false,
+            lamportSeq: 10,
+            writerHostId: "win-uuid"
+        )
+        // Same entity conflict at identical lamportSeq=12: lexicographic tie-break ("win-uuid" > "mac-uuid")
+        let m3a = AudioTileMutationPacket(
+            entityKind: "output",
+            entityId: "mac-uuid::airpods",
+            volume: 40,
+            preMuteVolume: 40,
+            muted: false,
+            lamportSeq: 12,
+            writerHostId: "mac-uuid"
+        )
+        let m3b = AudioTileMutationPacket(
+            entityKind: "output",
+            entityId: "mac-uuid::airpods",
+            volume: 55,
+            preMuteVolume: 55,
+            muted: false,
+            lamportSeq: 12,
+            writerHostId: "win-uuid"
+        )
+        let mStale = AudioTileMutationPacket(
+            entityKind: "output",
+            entityId: "mac-uuid::airpods",
+            volume: 99,
+            preMuteVolume: 99,
+            muted: false,
+            lamportSeq: 11,
+            writerHostId: "zzz-uuid"
+        )
+
+        var nodeA = DistributedAudioMixerState()
+        for m in [m1, m2, m3a, m3b, mStale] {
+            _ = AudioMixerStateReducer.applyRemoteMutation(state: &nodeA, mutation: m)
+        }
+
+        var nodeB = DistributedAudioMixerState()
+        for m in [mStale, m3b, m2, m3a, m1, m3b] {
+            _ = AudioMixerStateReducer.applyRemoteMutation(state: &nodeB, mutation: m)
+        }
+
+        try amsExpectEqual(nodeA, nodeB, "out-of-order and duplicate mutations must converge identically")
+        try amsExpectEqual(nodeA.hostSources["mac-uuid"]?.volume, 65)
+        try amsExpectEqual(nodeA.outputDevices["win-uuid::dac"]?.volume, 35)
+        try amsExpectEqual(nodeA.outputDevices["mac-uuid::airpods"]?.volume, 55, "win-uuid > mac-uuid tie-breaker must win")
+
+        // Full state merge idempotence
+        var merged = nodeA
+        let changedAgain = AudioMixerStateReducer.mergeRemoteState(local: &merged, remote: nodeB)
+        try amsExpectEqual(changedAgain, false, "merging identical state must be a no-op")
+    }
+
+    check("防社死耳机断连状态机：绝不自动点亮内置扬声器 (§8.3 #4)") {
+        let localHost = "mac-host"
+        let airpodsId = AudioEndpointDescriptor.makeGlobalId(hostId: localHost, platformUid: "AirPodsPro")
+        let speakerId = AudioEndpointDescriptor.makeGlobalId(hostId: localHost, platformUid: "BuiltInSpeaker")
+        let deskDacId = AudioEndpointDescriptor.makeGlobalId(hostId: localHost, platformUid: "UsbDac")
+
+        var catalog = [
+            AudioEndpointDescriptor(
+                hostId: localHost,
+                hostShortName: "MacBook",
+                platformUid: "AirPodsPro",
+                displayName: "AirPods Pro",
+                isInput: false,
+                kind: .headphones
+            ),
+            AudioEndpointDescriptor(
+                hostId: localHost,
+                hostShortName: "MacBook",
+                platformUid: "BuiltInSpeaker",
+                displayName: "MacBook Speakers",
+                isInput: false,
+                kind: .builtInSpeaker
+            ),
+            AudioEndpointDescriptor(
+                hostId: localHost,
+                hostShortName: "MacBook",
+                platformUid: "UsbDac",
+                displayName: "Desktop DAC",
+                isInput: false,
+                kind: .externalSpeaker
+            )
+        ]
+
+        var state = DistributedAudioMixerState()
+        state.outputDevices[airpodsId] = VolumeMuteState(volume: 45, preMuteVolume: 45, muted: false)
+        state.outputDevices[speakerId] = VolumeMuteState(volume: 50, preMuteVolume: 50, muted: true)
+        state.outputDevices[deskDacId] = VolumeMuteState(volume: 60, preMuteVolume: 60, muted: true)
+
+        let guardRes = AudioMixerStateReducer.handleEndpointDisconnected(
+            state: &state,
+            catalog: &catalog,
+            globalId: airpodsId,
+            localHostId: localHost,
+            nowStamp: .init(lamportSeq: 20, writerHostId: localHost)
+        )
+
+        try amsExpectEqual(guardRes.wasPersonalHeadphone, true)
+        try amsExpectEqual(guardRes.suspendedByDisconnect, true)
+        try amsExpectEqual(guardRes.shouldEngageLocalMuteGuard, true, "0 active local outputs remaining must engage mute guard")
+        try amsExpectEqual(guardRes.remainingActiveLocalOutputIds, [])
+        try amsExpectEqual(state.outputDevices[airpodsId]?.muted, true)
+        try amsExpectEqual(state.outputDevices[speakerId]?.muted, true, "builtInSpeaker MUST stay muted")
+        try amsExpectEqual(catalog[0].isOnline, false)
+        try amsExpectEqual(catalog[0].isSuspendedByDisconnect, true)
+
+        // When another local output (UsbDac) is still active, shouldEngageLocalMuteGuard == false
+        catalog[0].isOnline = true
+        catalog[0].isSuspendedByDisconnect = false
+        state.outputDevices[airpodsId]?.muted = false
+        state.outputDevices[deskDacId]?.muted = false
+
+        let guardRes2 = AudioMixerStateReducer.handleEndpointDisconnected(
+            state: &state,
+            catalog: &catalog,
+            globalId: airpodsId,
+            localHostId: localHost,
+            nowStamp: .init(lamportSeq: 21, writerHostId: localHost)
+        )
+        try amsExpectEqual(guardRes2.shouldEngageLocalMuteGuard, false)
+        try amsExpectEqual(guardRes2.remainingActiveLocalOutputIds, [deskDacId])
+        try amsExpectEqual(state.outputDevices[speakerId]?.muted, true)
+    }
+
+    check("AEC3 智能启停决策 24 组合完整真值表 (§8.3 #7)") {
+        let airpods = AudioEndpointDescriptor(
+            hostId: "mac",
+            hostShortName: "Mac",
+            platformUid: "airpods",
+            displayName: "AirPods Pro",
+            isInput: false,
+            kind: .headphones
+        )
+        let redmi = AudioEndpointDescriptor(
+            hostId: "win",
+            hostShortName: "Win",
+            platformUid: "redmi27u",
+            displayName: "Redmi 27U",
+            isInput: false,
+            kind: .displaySpeaker,
+            gainMode: .smartMonitorBleAdb
+        )
+        let macSpeaker = AudioEndpointDescriptor(
+            hostId: "mac",
+            hostShortName: "Mac",
+            platformUid: "speaker",
+            displayName: "MacBook Speakers",
+            isInput: false,
+            kind: .builtInSpeaker
+        )
+
+        let micCases: [(label: String, micId: String?, micMuted: Bool, isLive: Bool)] = [
+            ("无麦", nil, false, false),
+            ("闭麦", "mac::mic", true, false),
+            ("开麦", "mac::mic", false, true)
+        ]
+        let outputCases: [(label: String, outputs: [AudioEndpointDescriptor], hasLoudspeaker: Bool)] = [
+            ("无输出", [], false),
+            ("仅 AirPods", [airpods], false),
+            ("AirPods + Redmi 27U", [airpods, redmi], true),
+            ("仅 Mac 扬声器", [macSpeaker], true)
+        ]
+        let settingCases: [Bool] = [true, false]
+
+        var evaluated = 0
+        var activeCount = 0
+        for mic in micCases {
+            for out in outputCases {
+                for enabled in settingCases {
+                    evaluated += 1
+                    let expected = mic.isLive && out.hasLoudspeaker && enabled
+                    let actual = AudioAecDecision.shouldActivateAec3(
+                        activeMicId: mic.micId,
+                        micMuted: mic.micMuted,
+                        activeOutputs: out.outputs,
+                        autoSpeakerAecEnabled: enabled
+                    )
+                    if actual { activeCount += 1 }
+                    try amsExpectEqual(
+                        actual,
+                        expected,
+                        "combo(\(mic.label), \(out.label), setting=\(enabled))"
+                    )
+                }
+            }
+        }
+        try amsExpectEqual(evaluated, 24)
+        try amsExpectEqual(activeCount, 2)
+    }
+
+    check("统一音量键步进与静音群组快照恢复 (§3.3)") {
+        var state = DistributedAudioMixerState()
+        state.hostSources["mac"] = VolumeMuteState(volume: 60, muted: false)
+        state.hostSources["win"] = VolumeMuteState(volume: 80, muted: false)
+        state.outputDevices["o1"] = VolumeMuteState(volume: 20, preMuteVolume: 20, muted: false)
+        state.outputDevices["o2"] = VolumeMuteState(volume: 40, preMuteVolume: 40, muted: false)
+        state.outputDevices["o3"] = VolumeMuteState(volume: 50, preMuteVolume: 50, muted: true)
+
+        // Step up +10 on active outputs [o1, o2]; o3 stays untouched, hostSources unchanged
+        let up = AudioMixerStateReducer.applyGlobalVolumeStep(
+            state: &state,
+            action: .up,
+            deltaPct: 10,
+            activeOutputIds: ["o1", "o2"],
+            lastActiveOutputSet: [],
+            nowStamp: .init(lamportSeq: 1, writerHostId: "mac")
+        )
+        try amsExpectEqual(state.outputDevices["o1"]?.volume, 30)
+        try amsExpectEqual(state.outputDevices["o2"]?.volume, 50)
+        try amsExpectEqual(state.outputDevices["o3"]?.volume, 50)
+        try amsExpectEqual(state.outputDevices["o3"]?.muted, true)
+        try amsExpectEqual(state.hostSources["mac"]?.volume, 60)
+        try amsExpectEqual(state.hostSources["win"]?.volume, 80)
+        try amsExpectEqual(up.averagePercent, 40)
+
+        // Mute group captures snapshot ["o1", "o2"]
+        let muted = AudioMixerStateReducer.applyGlobalVolumeStep(
+            state: &state,
+            action: .mute,
+            deltaPct: 0,
+            activeOutputIds: ["o1", "o2"],
+            lastActiveOutputSet: [],
+            nowStamp: .init(lamportSeq: 2, writerHostId: "mac")
+        )
+        try amsExpectEqual(muted.allMuted, true)
+        try amsExpectEqual(muted.lastActiveOutputSet, ["o1", "o2"])
+        try amsExpectEqual(state.outputDevices["o1"]?.muted, true)
+        try amsExpectEqual(state.outputDevices["o2"]?.muted, true)
+
+        // Second mute press restores exact snapshot ["o1", "o2"] while o3 remains muted
+        let unmuted = AudioMixerStateReducer.applyGlobalVolumeStep(
+            state: &state,
+            action: .mute,
+            deltaPct: 0,
+            activeOutputIds: [],
+            lastActiveOutputSet: muted.lastActiveOutputSet,
+            nowStamp: .init(lamportSeq: 3, writerHostId: "mac")
+        )
+        try amsExpectEqual(unmuted.allMuted, false)
+        try amsExpectEqual(unmuted.updatedOutputIds, ["o1", "o2"])
+        try amsExpectEqual(state.outputDevices["o1"]?.muted, false)
+        try amsExpectEqual(state.outputDevices["o2"]?.muted, false)
+        try amsExpectEqual(state.outputDevices["o3"]?.muted, true)
+    }
+
+    check("DirectHardwareBypass 策略与 FNV-1a 主机短 ID 派生") {
+        // Pure local single default output at 100% => bypass ON
+        try amsExpectEqual(
+            AudioBypassPolicy.shouldUseDirectHardwareBypass(
+                hasIncomingRemoteStreams: false,
+                hasRemoteSubscribersToLocalSystemAudio: false,
+                activeLocalOutputGlobalIds: ["mac::default"],
+                systemDefaultOutputGlobalId: "mac::default",
+                localHostSourceVolume: 100,
+                localHostSourceMuted: false
+            ),
+            true
+        )
+        // Lowering local host source volume < 100% => ManagedMixerGraph
+        try amsExpectEqual(
+            AudioBypassPolicy.shouldUseDirectHardwareBypass(
+                hasIncomingRemoteStreams: false,
+                hasRemoteSubscribersToLocalSystemAudio: false,
+                activeLocalOutputGlobalIds: ["mac::default"],
+                systemDefaultOutputGlobalId: "mac::default",
+                localHostSourceVolume: 85,
+                localHostSourceMuted: false
+            ),
+            false
+        )
+        // Two active outputs => ManagedMixerGraph
+        try amsExpectEqual(
+            AudioBypassPolicy.shouldUseDirectHardwareBypass(
+                hasIncomingRemoteStreams: false,
+                hasRemoteSubscribersToLocalSystemAudio: false,
+                activeLocalOutputGlobalIds: ["mac::default", "mac::redmi"],
+                systemDefaultOutputGlobalId: "mac::default",
+                localHostSourceVolume: 100,
+                localHostSourceMuted: false
+            ),
+            false
+        )
+        // Remote subscriber => ManagedMixerGraph
+        try amsExpectEqual(
+            AudioBypassPolicy.shouldUseDirectHardwareBypass(
+                hasIncomingRemoteStreams: false,
+                hasRemoteSubscribersToLocalSystemAudio: true,
+                activeLocalOutputGlobalIds: ["mac::default"],
+                systemDefaultOutputGlobalId: "mac::default",
+                localHostSourceVolume: 100,
+                localHostSourceMuted: false
+            ),
+            false
+        )
+
+        // FNV-1a 32-bit known test vector: "" -> 0x811c9dc5 (2166136261), "foobar" -> 0xbf9cf968
+        try amsExpectEqual(AudioHostShortId.derive(from: ""), 0x811C_9DC5)
+        try amsExpectEqual(AudioHostShortId.derive(from: "foobar"), 0xBF9C_F968)
+        try amsExpect(AudioHostShortId.derive(from: "8f14e45f-ceea-467f-a817-1234567890ab") != 0, "shortId must be non-zero")
+    }
+
+    check("PeerProtocol 0x40..0x46 常量、枚举与控制面 JSON 编解码闭环") {
+        try amsExpectEqual(PeerWireConstants.udpAudioMediaPort, 49530)
+        try amsExpectEqual(PeerWireConstants.audioMediaMagic, Data([0x4D, 0x44, 0x41, 0x31]))
+        try amsExpectEqual(PeerMessageType.audioSessionHello.rawValue, 0x40)
+        try amsExpectEqual(PeerMessageType.audioCatalogSync.rawValue, 0x41)
+        try amsExpectEqual(PeerMessageType.audioMixerStateSync.rawValue, 0x42)
+        try amsExpectEqual(PeerMessageType.audioTileMutation.rawValue, 0x43)
+        try amsExpectEqual(PeerMessageType.audioGlobalVolumeStep.rawValue, 0x44)
+        try amsExpectEqual(PeerMessageType.audioStreamSubscription.rawValue, 0x45)
+        try amsExpectEqual(PeerMessageType.audioDiagnosticStats.rawValue, 0x46)
+
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+
+        let hello = AudioSessionHelloPacket(
+            v: 1,
+            hostId: "mac-uuid",
+            hostShortId: 0x12345678,
+            udpMediaPort: 49530,
+            sessionKeyHex: "00112233445566778899aabbccddeeff",
+            capabilities: ["pcm16_5ms", "dtx", "aec3"],
+            osVersion: "macOS 15.4"
+        )
+        try amsExpectEqual(try decoder.decode(AudioSessionHelloPacket.self, from: encoder.encode(hello)), hello)
+
+        let catalog = AudioCatalogSyncPacket(
+            hostId: "mac-uuid",
+            catalogRev: 7,
+            hasVirtualMicSink: true,
+            virtualMicName: "BlackHole 2ch",
+            mics: [
+                AudioEndpointDescriptor(
+                    hostId: "mac-uuid",
+                    hostShortName: "MacBook",
+                    platformUid: "BuiltInMic",
+                    displayName: "MacBook Mic",
+                    isInput: true,
+                    kind: .builtInMic
+                )
+            ],
+            outputs: [
+                AudioEndpointDescriptor(
+                    hostId: "mac-uuid",
+                    hostShortName: "MacBook",
+                    platformUid: "AirPods",
+                    displayName: "AirPods Pro",
+                    isInput: false,
+                    kind: .headphones,
+                    gainMode: .osEndpointHardware
+                )
+            ]
+        )
+        try amsExpectEqual(try decoder.decode(AudioCatalogSyncPacket.self, from: encoder.encode(catalog)), catalog)
+
+        let sync = AudioMixerStateSyncPacket(
+            stateEpoch: 3,
+            writerHostId: "mac-uuid",
+            activeMicId: "mac-uuid::BuiltInMic",
+            activeMicSelectionStamp: .init(lamportSeq: 5, writerHostId: "mac-uuid"),
+            micMuted: false,
+            micVolume: 75,
+            micStates: ["mac-uuid::BuiltInMic": VolumeMuteState(volume: 75, preMuteVolume: 75, muted: false, stamp: .init(lamportSeq: 5, writerHostId: "mac-uuid"))],
+            micReceiverHostIds: ["win-uuid"],
+            micReceivers: ["win-uuid": true],
+            micReceiverStamps: ["win-uuid": .init(lamportSeq: 6, writerHostId: "mac-uuid")],
+            hostStates: ["mac-uuid": VolumeMuteState(volume: 100, muted: false)],
+            outputStates: ["mac-uuid::AirPods": VolumeMuteState(volume: 20, muted: false)]
+        )
+        try amsExpectEqual(try decoder.decode(AudioMixerStateSyncPacket.self, from: encoder.encode(sync)), sync)
+
+        let mutation = AudioTileMutationPacket(
+            entityKind: "micReceiver",
+            entityId: "win-uuid",
+            volume: 0,
+            preMuteVolume: 0,
+            muted: false,
+            enabled: true,
+            lamportSeq: 9,
+            writerHostId: "mac-uuid"
+        )
+        try amsExpectEqual(try decoder.decode(AudioTileMutationPacket.self, from: encoder.encode(mutation)), mutation)
+
+        let step = AudioGlobalVolumeStepPacket(senderHostId: "win-uuid", action: "up", deltaPct: 4, eventId: 42)
+        try amsExpectEqual(try decoder.decode(AudioGlobalVolumeStepPacket.self, from: encoder.encode(step)), step)
+
+        let sub = AudioStreamSubscriptionPacket(subscriberHostId: "mac-uuid", wantSystemAudio: true, wantActiveMic: false, targetUdpPort: 49530)
+        try amsExpectEqual(try decoder.decode(AudioStreamSubscriptionPacket.self, from: encoder.encode(sub)), sub)
+
+        let stats = AudioDiagnosticStatsPacket(
+            hostId: "mac-uuid",
+            jitterMs: 1.2,
+            packetLossPermille: 0,
+            asrcRatioPpm: 18.5,
+            ringLevelMs: 10.1,
+            aecDelayMs: 42,
+            aecErleDb: 28.4
+        )
+        try amsExpectEqual(try decoder.decode(AudioDiagnosticStatsPacket.self, from: encoder.encode(stats)), stats)
+    }
+
+    check("Wave 10: micReceivers 默认值统一与 mergeRemoteState 无 stamp 兜底合并") {
+        // 1. 缺失 hostId 一律默认返回 true
+        try amsExpectEqual(
+            AudioMixerStateReducer.resolveMicReceiveEnabled(micReceivers: [:], hostId: "mac-host"),
+            true,
+            "missing localHostId must default to true"
+        )
+        try amsExpectEqual(
+            AudioMixerStateReducer.resolveMicReceiveEnabled(micReceivers: ["mac-host": false], hostId: "mac-host"),
+            false
+        )
+        try amsExpectEqual(
+            AudioMixerStateReducer.resolveMicReceiveEnabled(micReceivers: ["mac-host": false], hostId: "win-host"),
+            true,
+            "missing remoteHostId must also default to true"
+        )
+
+        // 2. mergeRemoteState 无 stamp 远端接收状态兜底合并（仅本地 nil 时接纳，不覆盖本地已有值）
+        var local = DistributedAudioMixerState()
+        local.micReceivers["mac-host"] = true
+        local.micReceiverStamps["mac-host"] = EntityVersionStamp(lamportSeq: 1, writerHostId: "mac-host")
+
+        var remote = DistributedAudioMixerState()
+        remote.micReceivers["win-host"] = false // 无 stamp
+        remote.micReceivers["mac-host"] = false // 无 stamp，本地已有值不应被覆盖
+
+        let changed = AudioMixerStateReducer.mergeRemoteState(local: &local, remote: remote)
+        try amsExpectEqual(changed, true, "missing local key must accept unstamped remote micReceiver")
+        try amsExpectEqual(local.micReceivers["win-host"], false, "win-host unstamped value must be adopted")
+        try amsExpectEqual(local.micReceivers["mac-host"], true, "existing local mac-host must NOT be overwritten by unstamped remote")
+
+        // 3. 后续带 stamp 的远端更新应正常通过 LWW 覆盖无 stamp 的本地兜底值
+        var remoteStamped = DistributedAudioMixerState()
+        remoteStamped.micReceivers["win-host"] = true
+        remoteStamped.micReceiverStamps["win-host"] = EntityVersionStamp(lamportSeq: 5, writerHostId: "win-host")
+        let changedStamped = AudioMixerStateReducer.mergeRemoteState(local: &local, remote: remoteStamped)
+        try amsExpectEqual(changedStamped, true)
+        try amsExpectEqual(local.micReceivers["win-host"], true)
+        try amsExpectEqual(local.micReceiverStamps["win-host"]?.lamportSeq, 5)
+    }
+
+    check("Wave 10: shouldSilenceLocalMicHardware 全场景 32 组合真值表") {
+        var evaluated = 0
+        for micMuted in [false, true] {
+            for localReceives in [false, true] {
+                for remoteWants in [false, true] {
+                    for peerConnected in [false, true] {
+                        for peerReceives in [false, true] {
+                            evaluated += 1
+                            let actual = AudioMixerStateReducer.shouldSilenceLocalMicHardware(
+                                micMuted: micMuted,
+                                localReceivesMic: localReceives,
+                                anyRemoteWantsActiveMic: remoteWants,
+                                peerConnected: peerConnected,
+                                peerReceivesMic: peerReceives
+                            )
+                            let expected: Bool
+                            if micMuted {
+                                expected = true
+                            } else if localReceives || remoteWants || (peerConnected && peerReceives) {
+                                expected = false
+                            } else {
+                                expected = true
+                            }
+                            try amsExpectEqual(
+                                actual,
+                                expected,
+                                "muted=\(micMuted), local=\(localReceives), remoteWants=\(remoteWants), conn=\(peerConnected), peerRecv=\(peerReceives)"
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        try amsExpectEqual(evaluated, 32)
+
+        // 重点关键场景显式断言
+        // 本机关闭但对端已连且开启收音（0x45 尚未到达瞬间）-> 绝不静音硬件麦
+        try amsExpectEqual(
+            AudioMixerStateReducer.shouldSilenceLocalMicHardware(
+                micMuted: false,
+                localReceivesMic: false,
+                anyRemoteWantsActiveMic: false,
+                peerConnected: true,
+                peerReceivesMic: true
+            ),
+            false
+        )
+        // 闭麦必静音（即使双端都开收音且有 0x45）
+        try amsExpectEqual(
+            AudioMixerStateReducer.shouldSilenceLocalMicHardware(
+                micMuted: true,
+                localReceivesMic: true,
+                anyRemoteWantsActiveMic: true,
+                peerConnected: true,
+                peerReceivesMic: true
+            ),
+            true
+        )
+        // 断连且本机不收音且无远端订阅 -> 静音
+        try amsExpectEqual(
+            AudioMixerStateReducer.shouldSilenceLocalMicHardware(
+                micMuted: false,
+                localReceivesMic: false,
+                anyRemoteWantsActiveMic: false,
+                peerConnected: false,
+                peerReceivesMic: true
+            ),
+            true
+        )
+    }
+
+    check("Wave 10: AudioEndpointStableOrdering 固定物理主机分组与排序不变性") {
+        let localHost = "mac-host"
+        let remoteHostA = "win-host-a"
+        let remoteHostB = "win-host-b"
+
+        let outputs: [AudioEndpointDescriptor] = [
+            AudioEndpointDescriptor(hostId: remoteHostB, hostShortName: "Z-PC", platformUid: "z-spk", displayName: "Built-In", isInput: false, kind: .builtInSpeaker),
+            AudioEndpointDescriptor(hostId: remoteHostA, hostShortName: "MPC", platformUid: "w-ext", displayName: "USB DAC", isInput: false, kind: .externalSpeaker),
+            AudioEndpointDescriptor(hostId: remoteHostA, hostShortName: "MPC", platformUid: "w-disp", displayName: "Redmi 27U", isInput: false, kind: .displaySpeaker),
+            AudioEndpointDescriptor(hostId: localHost, hostShortName: "MacBook", platformUid: "m-ext", displayName: "Audio Interface", isInput: false, kind: .externalSpeaker),
+            AudioEndpointDescriptor(hostId: localHost, hostShortName: "MacBook", platformUid: "m-disp-b", displayName: "Studio Display", isInput: false, kind: .displaySpeaker),
+            AudioEndpointDescriptor(hostId: localHost, hostShortName: "MacBook", platformUid: "m-disp-a", displayName: "Redmi 27U", isInput: false, kind: .displaySpeaker),
+            AudioEndpointDescriptor(hostId: localHost, hostShortName: "MacBook", platformUid: "m-hp", displayName: "AirPods Pro", isInput: false, kind: .headphones),
+            AudioEndpointDescriptor(hostId: localHost, hostShortName: "MacBook", platformUid: "m-spk", displayName: "MacBook Pro Speakers", isInput: false, kind: .builtInSpeaker),
+        ]
+
+        let sortedOutputs = AudioEndpointStableOrdering.sortOutputs(outputs, localHostId: localHost)
+        let expectedOutputIds = [
+            "\(localHost)::m-spk",    // local builtInSpeaker (0)
+            "\(localHost)::m-hp",     // local headphones (1)
+            "\(localHost)::m-disp-a", // local displaySpeaker (2) - Redmi 27U
+            "\(localHost)::m-disp-b", // local displaySpeaker (2) - Studio Display
+            "\(localHost)::m-ext",    // local externalSpeaker (3)
+            "\(remoteHostA)::w-disp", // MPC displaySpeaker (2)
+            "\(remoteHostA)::w-ext",  // MPC externalSpeaker (3)
+            "\(remoteHostB)::z-spk",  // Z-PC builtInSpeaker (0)
+        ]
+        try amsExpectEqual(sortedOutputs.map(\.globalId), expectedOutputIds, "local outputs must precede remote outputs and sort by kindSortRank -> displayName -> platformUid")
+
+        // 模拟翻转任意设备的 muted / volume 状态后，输出数组索引顺序 100% 不变
+        var state = DistributedAudioMixerState()
+        for out in sortedOutputs {
+            state.outputDevices[out.globalId] = VolumeMuteState(volume: 50, muted: true)
+        }
+        _ = AudioMixerStateReducer.toggleMute(state: &state, category: .output, entityId: "\(remoteHostB)::z-spk", nowStamp: .init(lamportSeq: 1, writerHostId: localHost))
+        _ = AudioMixerStateReducer.setVolume(state: &state, category: .output, entityId: "\(localHost)::m-ext", volume: 95, nowStamp: .init(lamportSeq: 2, writerHostId: localHost))
+        let resortedOutputs = AudioEndpointStableOrdering.sortOutputs(outputs.reversed(), localHostId: localHost)
+        try amsExpectEqual(resortedOutputs.map(\.globalId), expectedOutputIds, "toggling mute/volume must NEVER change output order")
+
+        // 麦克风固定分组与排序不变性（选中不同主麦后数组索引顺序 100% 不变）
+        let mics: [AudioEndpointDescriptor] = [
+            AudioEndpointDescriptor(hostId: remoteHostA, hostShortName: "MPC", platformUid: "w-mic-2", displayName: "Yeti Mic", isInput: true, kind: .externalMic),
+            AudioEndpointDescriptor(hostId: remoteHostA, hostShortName: "MPC", platformUid: "w-mic-1", displayName: "AirPods Mic", isInput: true, kind: .headsetMic),
+            AudioEndpointDescriptor(hostId: localHost, hostShortName: "MacBook", platformUid: "m-mic-b", displayName: "MacBook Pro Mic", isInput: true, kind: .builtInMic),
+            AudioEndpointDescriptor(hostId: localHost, hostShortName: "MacBook", platformUid: "m-mic-a", displayName: "AirPods Pro", isInput: true, kind: .headsetMic),
+        ]
+        let expectedMicIds = [
+            "\(localHost)::m-mic-a",
+            "\(localHost)::m-mic-b",
+            "\(remoteHostA)::w-mic-1",
+            "\(remoteHostA)::w-mic-2",
+        ]
+        let sortedMics1 = AudioEndpointStableOrdering.sortMics(mics, localHostId: localHost)
+        try amsExpectEqual(sortedMics1.map(\.globalId), expectedMicIds)
+        _ = AudioMixerStateReducer.selectActiveMic(state: &state, globalId: "\(remoteHostA)::w-mic-2", nowStamp: .init(lamportSeq: 3, writerHostId: localHost))
+        let sortedMics2 = AudioEndpointStableOrdering.sortMics(mics.reversed(), localHostId: localHost)
+        try amsExpectEqual(sortedMics2.map(\.globalId), expectedMicIds, "selecting active mic must NEVER change mic list order")
+    }
+
+    check("Wave 11: Per-Output Routing 纯状态机、规范化排序与 LWW 并发乱序收敛") {
+        // 1. normalizeRoutedHostIds 去空白、去重、ASCII 升序
+        try amsExpectEqual(
+            AudioMixerStateReducer.normalizeRoutedHostIds([" win ", "mac", "", "  ", "win", "alpha", "mac"]),
+            ["alpha", "mac", "win"]
+        )
+
+        // 2. toggle / set / disconnectAll / resolveEffectiveRoutedHosts（离线主机过滤不删持久路由）
+        var state = DistributedAudioMixerState()
+        let outA = "mac::airpods"
+        let outB = "mac::speaker"
+
+        let r1 = AudioMixerStateReducer.toggleOutputHostRoute(
+            state: &state,
+            outputGlobalId: outA,
+            hostId: "win",
+            nowStamp: .init(lamportSeq: 1, writerHostId: "mac")
+        )
+        try amsExpectEqual(r1, ["win"])
+
+        let r2 = AudioMixerStateReducer.setOutputHostRoute(
+            state: &state,
+            outputGlobalId: outA,
+            hostId: "mac",
+            connected: true,
+            nowStamp: .init(lamportSeq: 2, writerHostId: "mac")
+        )
+        try amsExpectEqual(r2, ["mac", "win"])
+
+        // 对端离线时，resolveEffectiveRoutedHosts 仅返回在线交集，但 state.outputRoutes 原值保留
+        try amsExpectEqual(
+            AudioMixerStateReducer.resolveEffectiveRoutedHosts(
+                state: state,
+                outputGlobalId: outA,
+                onlineHostIds: ["mac"]
+            ),
+            ["mac"]
+        )
+        try amsExpectEqual(state.outputRoutes[outA], ["mac", "win"], "offline peer must stay preserved in outputRoutes")
+
+        // 对端重连后无感恢复
+        try amsExpectEqual(
+            AudioMixerStateReducer.resolveEffectiveRoutedHosts(
+                state: state,
+                outputGlobalId: outA,
+                onlineHostIds: ["mac", "win"]
+            ),
+            ["mac", "win"]
+        )
+
+        // toggle 断开单主机
+        let r3 = AudioMixerStateReducer.toggleOutputHostRoute(
+            state: &state,
+            outputGlobalId: outA,
+            hostId: "mac",
+            nowStamp: .init(lamportSeq: 3, writerHostId: "mac")
+        )
+        try amsExpectEqual(r3, ["win"])
+
+        // disconnectAllOutputRoutes 置空并推进版本戳
+        AudioMixerStateReducer.disconnectAllOutputRoutes(
+            state: &state,
+            outputGlobalId: outA,
+            nowStamp: .init(lamportSeq: 4, writerHostId: "mac")
+        )
+        try amsExpectEqual(state.outputRoutes[outA], [])
+        try amsExpectEqual(state.outputRouteStamps[outA], .init(lamportSeq: 4, writerHostId: "mac"))
+
+        // 3. Per-Output LWW 并发乱序收敛（含同 lamportSeq 的 writerHostId 字典序仲裁）
+        let mutA1 = AudioTileMutationPacket.outputRoute(
+            outputGlobalId: outA,
+            routedHostIds: ["mac"],
+            lamportSeq: 10,
+            writerHostId: "mac"
+        )
+        let mutA2 = AudioTileMutationPacket.outputRoute(
+            outputGlobalId: outA,
+            routedHostIds: ["win", "mac"],
+            lamportSeq: 10,
+            writerHostId: "win" // "win" > "mac" tie-break wins
+        )
+        let mutAStale = AudioTileMutationPacket.outputRoute(
+            outputGlobalId: outA,
+            routedHostIds: [],
+            lamportSeq: 9,
+            writerHostId: "zzz"
+        )
+        let mutB = AudioTileMutationPacket.outputRoute(
+            outputGlobalId: outB,
+            routedHostIds: ["win"],
+            lamportSeq: 7,
+            writerHostId: "win"
+        )
+
+        var node1 = DistributedAudioMixerState()
+        for m in [mutA1, mutB, mutA2, mutAStale] {
+            _ = AudioMixerStateReducer.applyMutation(state: &node1, mutation: m)
+        }
+        var node2 = DistributedAudioMixerState()
+        for m in [mutAStale, mutA2, mutA1, mutB, mutA2] {
+            _ = AudioMixerStateReducer.applyMutation(state: &node2, mutation: m)
+        }
+        try amsExpectEqual(node1, node2, "Per-Output LWW mutations must converge identically regardless of arrival order")
+        try amsExpectEqual(node1.outputRoutes[outA], ["mac", "win"])
+        try amsExpectEqual(node1.outputRoutes[outB], ["win"])
+        try amsExpectEqual(node1.outputRouteStamps[outA], .init(lamportSeq: 10, writerHostId: "win"))
+    }
+
+    check("Wave 11: 0x42/0x43 往返、maxEntityLamportSeq 含 outputRouteStamps 与旧版向后兼容合成路由") {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+
+        // 1. 0x43 outputRoute 往返（非空规范化 + 空数组保留）
+        let routeMut = AudioTileMutationPacket.outputRoute(
+            outputGlobalId: "mac::airpods",
+            routedHostIds: [" win ", "mac", "win"],
+            lamportSeq: 33,
+            writerHostId: "mac"
+        )
+        try amsExpectEqual(routeMut.entityKind, "outputRoute")
+        try amsExpectEqual(routeMut.parsedEntityKind, .outputRoute)
+        try amsExpectEqual(routeMut.routedHostIds, ["mac", "win"])
+        try amsExpectEqual(routeMut.muted, false)
+        try amsExpectEqual(routeMut.enabled, true)
+        let decodedRouteMut = try decoder.decode(AudioTileMutationPacket.self, from: encoder.encode(routeMut))
+        try amsExpectEqual(decodedRouteMut, routeMut)
+
+        let emptyRouteMut = AudioTileMutationPacket.outputRoute(
+            outputGlobalId: "mac::airpods",
+            routedHostIds: [],
+            lamportSeq: 34,
+            writerHostId: "mac"
+        )
+        try amsExpectEqual(emptyRouteMut.muted, true)
+        try amsExpectEqual(emptyRouteMut.enabled, false)
+        let decodedEmptyRouteMut = try decoder.decode(AudioTileMutationPacket.self, from: encoder.encode(emptyRouteMut))
+        try amsExpectEqual(decodedEmptyRouteMut.routedHostIds, [])
+
+        // 2. 0x42 新格式往返 + maxEntityLamportSeq 扫描 outputRouteStamps
+        let syncV2 = AudioMixerStateSyncPacket(
+            stateEpoch: 4,
+            writerHostId: "mac",
+            activeMicId: "mac::mic",
+            activeMicSelectionStamp: .init(lamportSeq: 12, writerHostId: "mac"),
+            micMuted: false,
+            micVolume: 70,
+            micStates: ["mac::mic": VolumeMuteState(volume: 70, muted: false, stamp: .init(lamportSeq: 12, writerHostId: "mac"))],
+            micReceiverHostIds: ["mac", "win"],
+            micReceivers: ["mac": true, "win": true],
+            micReceiverStamps: ["mac": .init(lamportSeq: 15, writerHostId: "mac")],
+            hostStates: ["mac": VolumeMuteState(volume: 100, muted: false, stamp: .init(lamportSeq: 20, writerHostId: "mac"))],
+            outputStates: ["mac::airpods": VolumeMuteState(volume: 50, muted: false, stamp: .init(lamportSeq: 25, writerHostId: "mac"))],
+            outputRoutes: ["mac::airpods": ["win", "mac"], "mac::speaker": []],
+            outputRouteStamps: [
+                "mac::airpods": .init(lamportSeq: 188, writerHostId: "win"),
+                "mac::speaker": .zero
+            ]
+        )
+        try amsExpectEqual(syncV2.maxEntityLamportSeq, 188, "maxEntityLamportSeq must include outputRouteStamps")
+        let syncV2Data = try encoder.encode(syncV2)
+        let decodedV2 = try decoder.decode(AudioMixerStateSyncPacket.self, from: syncV2Data)
+        try amsExpectEqual(decodedV2, syncV2)
+        try amsExpectEqual(decodedV2.hasExplicitOutputRoutes, true)
+        try amsExpectEqual(decodedV2.outputRoutes["mac::airpods"], ["mac", "win"])
+        try amsExpectEqual(decodedV2.outputRoutes["mac::speaker"], [])
+
+        // 3. 显式空 outputRoutes ({}) 仍应置 hasExplicitOutputRoutes == true（不合成旧版路由）
+        let explicitEmptyJson = """
+        {
+          "stateEpoch": 2,
+          "writerHostId": "win",
+          "activeMicId": null,
+          "activeMicSelectionStamp": {"lamportSeq": 1, "writerHostId": "win"},
+          "micMuted": true,
+          "micVolume": 70,
+          "micStates": {},
+          "micReceiverHostIds": [],
+          "micReceivers": {},
+          "micReceiverStamps": {},
+          "hostStates": {"win": {"volume": 100, "preMuteVolume": 100, "muted": false, "stamp": {"lamportSeq": 2, "writerHostId": "win"}}},
+          "outputStates": {"win::spk": {"volume": 60, "preMuteVolume": 60, "muted": false, "stamp": {"lamportSeq": 5, "writerHostId": "win"}}},
+          "outputRoutes": {},
+          "outputRouteStamps": {}
+        }
+        """.data(using: .utf8)!
+        let decodedExplicitEmpty = try decoder.decode(AudioMixerStateSyncPacket.self, from: explicitEmptyJson)
+        try amsExpectEqual(decodedExplicitEmpty.hasExplicitOutputRoutes, true)
+        var stateForEmpty = DistributedAudioMixerState()
+        _ = AudioMixerStateReducer.mergeFullState(local: &stateForEmpty, packet: decodedExplicitEmpty)
+        try amsExpectEqual(stateForEmpty.outputRoutes["win::spk"], nil, "explicit empty outputRoutes must NOT synthesize legacy routes")
+
+        // 4. 旧版 0x42 JSON（缺失 outputRoutes 与 outputRouteStamps）-> hasExplicitOutputRoutes == false 并合成兼容路由
+        let legacyJson = """
+        {
+          "stateEpoch": 5,
+          "writerHostId": "win",
+          "activeMicId": "win::mic",
+          "activeMicSelectionStamp": {"lamportSeq": 3, "writerHostId": "win"},
+          "micMuted": false,
+          "micVolume": 75,
+          "micStates": {},
+          "micReceiverHostIds": ["win"],
+          "micReceivers": {"win": true},
+          "micReceiverStamps": {},
+          "hostStates": {
+            "win": {"volume": 100, "preMuteVolume": 100, "muted": false, "stamp": {"lamportSeq": 4, "writerHostId": "win"}},
+            "mac": {"volume": 80, "preMuteVolume": 80, "muted": false, "stamp": {"lamportSeq": 4, "writerHostId": "win"}},
+            "mutedHost": {"volume": 50, "preMuteVolume": 50, "muted": true, "stamp": {"lamportSeq": 4, "writerHostId": "win"}}
+          },
+          "outputStates": {
+            "win::spk": {"volume": 60, "preMuteVolume": 60, "muted": false, "stamp": {"lamportSeq": 10, "writerHostId": "win"}},
+            "win::hp": {"volume": 40, "preMuteVolume": 40, "muted": true, "stamp": {"lamportSeq": 11, "writerHostId": "win"}}
+          }
+        }
+        """.data(using: .utf8)!
+        let legacyPacket = try decoder.decode(AudioMixerStateSyncPacket.self, from: legacyJson)
+        try amsExpectEqual(legacyPacket.hasExplicitOutputRoutes, false)
+
+        var localState = DistributedAudioMixerState()
+        // 预先写入更新的本地路由戳（seq=20），验证旧版合成路由不会覆盖更新的本地戳
+        localState.outputRoutes["win::hp"] = ["mac"]
+        localState.outputRouteStamps["win::hp"] = .init(lamportSeq: 20, writerHostId: "mac")
+
+        _ = AudioMixerStateReducer.mergeFullState(local: &localState, packet: legacyPacket)
+        try amsExpectEqual(localState.outputRoutes["win::spk"], ["mac", "win"], "unmuted legacy output should synthesize unmutedHostIds")
+        try amsExpectEqual(localState.outputRouteStamps["win::spk"], .init(lamportSeq: 10, writerHostId: "win"))
+        try amsExpectEqual(localState.outputRoutes["win::hp"], ["mac"], "newer local route stamp (20) must NOT be overwritten by older legacy outSt.stamp (11)")
+
+        // 全主机静音时的旧版回退：[writerHostId]
+        let legacyAllMutedHostsJson = """
+        {
+          "stateEpoch": 6,
+          "writerHostId": "win",
+          "activeMicId": null,
+          "activeMicSelectionStamp": {"lamportSeq": 1, "writerHostId": "win"},
+          "micMuted": true,
+          "micVolume": 70,
+          "micStates": {},
+          "micReceiverHostIds": [],
+          "micReceivers": {},
+          "micReceiverStamps": {},
+          "hostStates": {
+            "win": {"volume": 0, "preMuteVolume": 80, "muted": true, "stamp": {"lamportSeq": 2, "writerHostId": "win"}}
+          },
+          "outputStates": {
+            "win::spk": {"volume": 60, "preMuteVolume": 60, "muted": false, "stamp": {"lamportSeq": 12, "writerHostId": "win"}}
+          }
+        }
+        """.data(using: .utf8)!
+        let legacyFallbackPkt = try decoder.decode(AudioMixerStateSyncPacket.self, from: legacyAllMutedHostsJson)
+        var fallbackState = DistributedAudioMixerState()
+        _ = AudioMixerStateReducer.mergeFullState(local: &fallbackState, packet: legacyFallbackPkt)
+        try amsExpectEqual(fallbackState.outputRoutes["win::spk"], ["win"], "when all hosts muted, legacy synthesis must fall back to [writerHostId]")
+    }
+
+    check("Wave 11: 默认输出 4 组合 DirectHardwareBypass 完整真值表") {
+        let localId = "mac"
+        let remoteId = "win"
+        let defOut = "mac::default"
+        let otherOut = "mac::airpods"
+
+        // 1. {Local} 且 100% 未静音、无其他输出、无跨机订阅、无 AEC -> bypass = true
+        try amsExpectEqual(
+            AudioBypassPolicy.shouldUseDirectHardwareBypass(
+                hasIncomingRemoteStreams: false,
+                hasRemoteSubscribersToLocalSystemAudio: false,
+                activeLocalOutputGlobalIds: [defOut],
+                systemDefaultOutputGlobalId: defOut,
+                localHostSourceVolume: 100,
+                localHostSourceMuted: false,
+                localHostId: localId,
+                defaultOutputEffectiveRoutedHosts: [localId],
+                shouldActivateAec3: false
+            ),
+            true
+        )
+
+        // 1b. {Local} 但开启 AEC3 -> bypass = false
+        try amsExpectEqual(
+            AudioBypassPolicy.shouldUseDirectHardwareBypass(
+                hasIncomingRemoteStreams: false,
+                hasRemoteSubscribersToLocalSystemAudio: false,
+                activeLocalOutputGlobalIds: [defOut],
+                systemDefaultOutputGlobalId: defOut,
+                localHostSourceVolume: 100,
+                localHostSourceMuted: false,
+                localHostId: localId,
+                defaultOutputEffectiveRoutedHosts: [localId],
+                shouldActivateAec3: true
+            ),
+            false
+        )
+
+        // 2. {Remote} -> 即使远端暂时静音(hasIncomingRemoteStreams=false)也必须 bypass = false（强制 ProcessTap 阻断本机漏音）
+        try amsExpectEqual(
+            AudioBypassPolicy.shouldUseDirectHardwareBypass(
+                hasIncomingRemoteStreams: false,
+                hasRemoteSubscribersToLocalSystemAudio: false,
+                activeLocalOutputGlobalIds: [defOut],
+                systemDefaultOutputGlobalId: defOut,
+                localHostSourceVolume: 100,
+                localHostSourceMuted: false,
+                localHostId: localId,
+                defaultOutputEffectiveRoutedHosts: [remoteId],
+                shouldActivateAec3: false
+            ),
+            false,
+            "O_def={Remote} MUST disable bypass to suppress native Mac direct output"
+        )
+
+        // 3. {Local, Remote} -> bypass = false
+        try amsExpectEqual(
+            AudioBypassPolicy.shouldUseDirectHardwareBypass(
+                hasIncomingRemoteStreams: true,
+                hasRemoteSubscribersToLocalSystemAudio: false,
+                activeLocalOutputGlobalIds: [defOut],
+                systemDefaultOutputGlobalId: defOut,
+                localHostSourceVolume: 100,
+                localHostSourceMuted: false,
+                localHostId: localId,
+                defaultOutputEffectiveRoutedHosts: [localId, remoteId],
+                shouldActivateAec3: false
+            ),
+            false
+        )
+
+        // 4a. {} 且无其他活跃输出，默认设备支持硬件静音 -> bypass = true（靠硬件静音守护静默）
+        try amsExpectEqual(
+            AudioBypassPolicy.shouldUseDirectHardwareBypass(
+                hasIncomingRemoteStreams: false,
+                hasRemoteSubscribersToLocalSystemAudio: false,
+                activeLocalOutputGlobalIds: [],
+                systemDefaultOutputGlobalId: defOut,
+                localHostSourceVolume: 100,
+                localHostSourceMuted: false,
+                defaultOutputSupportsHardwareMute: true,
+                hasTransientDegradedOutputs: false,
+                localHostId: localId,
+                defaultOutputEffectiveRoutedHosts: [],
+                shouldActivateAec3: false
+            ),
+            true
+        )
+
+        // 4b. {} 且默认设备不支持硬件静音（如纯软件 HDMI）-> bypass = false（ProcessTap 静默直出）
+        try amsExpectEqual(
+            AudioBypassPolicy.shouldUseDirectHardwareBypass(
+                hasIncomingRemoteStreams: false,
+                hasRemoteSubscribersToLocalSystemAudio: false,
+                activeLocalOutputGlobalIds: [],
+                systemDefaultOutputGlobalId: defOut,
+                localHostSourceVolume: 100,
+                localHostSourceMuted: false,
+                defaultOutputSupportsHardwareMute: false,
+                hasTransientDegradedOutputs: false,
+                localHostId: localId,
+                defaultOutputEffectiveRoutedHosts: [],
+                shouldActivateAec3: false
+            ),
+            false
+        )
+
+        // 4c. {} 但另一台输出 active -> bypass = false
+        try amsExpectEqual(
+            AudioBypassPolicy.shouldUseDirectHardwareBypass(
+                hasIncomingRemoteStreams: false,
+                hasRemoteSubscribersToLocalSystemAudio: false,
+                activeLocalOutputGlobalIds: [otherOut],
+                systemDefaultOutputGlobalId: defOut,
+                localHostSourceVolume: 100,
+                localHostSourceMuted: false,
+                localHostId: localId,
+                defaultOutputEffectiveRoutedHosts: [],
+                shouldActivateAec3: false
+            ),
+            false
+        )
+    }
+
+    check("Wave 11: AEC3 路由感知新触发条件（对齐 Mockup isAecRunning）") {
+        let macMic = AudioEndpointDescriptor(hostId: "mac", hostShortName: "Mac", platformUid: "mic", displayName: "Mac Mic", isInput: true, kind: .builtInMic)
+        let macSpk = AudioEndpointDescriptor(hostId: "mac", hostShortName: "Mac", platformUid: "spk", displayName: "Mac Speakers", isInput: false, kind: .builtInSpeaker)
+        let macHp = AudioEndpointDescriptor(hostId: "mac", hostShortName: "Mac", platformUid: "hp", displayName: "AirPods", isInput: false, kind: .headphones)
+        let catalog = [macMic, macSpk, macHp]
+
+        func makeBaseState() -> DistributedAudioMixerState {
+            var s = DistributedAudioMixerState()
+            s.activeMicGlobalId = macMic.globalId
+            s.micStates[macMic.globalId] = VolumeMuteState(volume: 70, muted: false)
+            s.micReceivers["mac"] = true
+            s.hostSources["mac"] = VolumeMuteState(volume: 80, muted: false)
+            s.hostSources["win"] = VolumeMuteState(volume: 60, muted: false)
+            s.outputDevices[macSpk.globalId] = VolumeMuteState(volume: 50, muted: false)
+            s.outputDevices[macHp.globalId] = VolumeMuteState(volume: 50, muted: false)
+            s.outputRoutes[macSpk.globalId] = ["mac"]
+            s.outputRoutes[macHp.globalId] = []
+            return s
+        }
+
+        // 基线：外放扬声器已连未静音主机 + 主麦在线可闻 + 有在线接收者 + autoAec=true -> true
+        let base = makeBaseState()
+        try amsExpectEqual(
+            AudioAecDecision.shouldActivateAec3(state: base, catalog: catalog, onlineHostIds: ["mac", "win"], autoSpeakerAecEnabled: true),
+            true
+        )
+
+        // 1. autoSpeakerAecEnabled=false -> false
+        try amsExpectEqual(
+            AudioAecDecision.shouldActivateAec3(state: base, catalog: catalog, onlineHostIds: ["mac", "win"], autoSpeakerAecEnabled: false),
+            false
+        )
+
+        // 2. 外放扬声器无任何接入主机（即使 !muted && vol > 0）-> false
+        var noRoute = makeBaseState()
+        noRoute.outputRoutes[macSpk.globalId] = []
+        try amsExpectEqual(
+            AudioAecDecision.shouldActivateAec3(state: noRoute, catalog: catalog, onlineHostIds: ["mac", "win"], autoSpeakerAecEnabled: true),
+            false,
+            "unrouted loudspeaker must NOT trigger AEC3"
+        )
+
+        // 3. 外放扬声器仅接入已静音主机（或 hostVol=0）-> false
+        var hostMuted = makeBaseState()
+        hostMuted.hostSources["mac"] = VolumeMuteState(volume: 80, muted: true)
+        try amsExpectEqual(
+            AudioAecDecision.shouldActivateAec3(state: hostMuted, catalog: catalog, onlineHostIds: ["mac", "win"], autoSpeakerAecEnabled: true),
+            false,
+            "loudspeaker routed only to muted host must NOT trigger AEC3"
+        )
+        var hostZero = makeBaseState()
+        hostZero.hostSources["mac"] = VolumeMuteState(volume: 0, muted: false)
+        try amsExpectEqual(
+            AudioAecDecision.shouldActivateAec3(state: hostZero, catalog: catalog, onlineHostIds: ["mac", "win"], autoSpeakerAecEnabled: true),
+            false,
+            "loudspeaker routed only to 0%-volume host must NOT trigger AEC3"
+        )
+
+        // 4. 外放扬声器仅接入离线主机（不在 onlineHostIds）-> false
+        var offlineHostRoute = makeBaseState()
+        offlineHostRoute.outputRoutes[macSpk.globalId] = ["win"]
+        try amsExpectEqual(
+            AudioAecDecision.shouldActivateAec3(state: offlineHostRoute, catalog: catalog, onlineHostIds: ["mac"], autoSpeakerAecEnabled: true),
+            false,
+            "loudspeaker routed only to offline host must NOT trigger AEC3"
+        )
+
+        // 5. 仅个人耳机有活输出 -> false
+        var hpOnly = makeBaseState()
+        hpOnly.outputRoutes[macSpk.globalId] = []
+        hpOnly.outputRoutes[macHp.globalId] = ["mac", "win"]
+        try amsExpectEqual(
+            AudioAecDecision.shouldActivateAec3(state: hpOnly, catalog: catalog, onlineHostIds: ["mac", "win"], autoSpeakerAecEnabled: true),
+            false
+        )
+
+        // 6. 无人接收主麦 -> false
+        var noMicRecv = makeBaseState()
+        noMicRecv.micReceivers["mac"] = false
+        noMicRecv.micReceivers["win"] = false
+        try amsExpectEqual(
+            AudioAecDecision.shouldActivateAec3(state: noMicRecv, catalog: catalog, onlineHostIds: ["mac", "win"], autoSpeakerAecEnabled: true),
+            false
+        )
+
+        // 7. 扬声器音量=0 或 muted -> false
+        var spkZero = makeBaseState()
+        spkZero.outputDevices[macSpk.globalId] = VolumeMuteState(volume: 0, muted: false)
+        try amsExpectEqual(
+            AudioAecDecision.shouldActivateAec3(state: spkZero, catalog: catalog, onlineHostIds: ["mac", "win"], autoSpeakerAecEnabled: true),
+            false
+        )
+    }
+
+    check("Wave 11: 未连接设备音量键免疫 & 耳机断连保留 outputRoutes 不切扬声器") {
+        let localHost = "mac"
+        let onlineHosts: Set<String> = ["mac", "win"]
+        let airpodsId = AudioEndpointDescriptor.makeGlobalId(hostId: localHost, platformUid: "AirPods")
+        let speakerId = AudioEndpointDescriptor.makeGlobalId(hostId: localHost, platformUid: "BuiltInSpeaker")
+
+        var state = DistributedAudioMixerState()
+        // 非默认内置扬声器不再强制静音（muted == false），但 outputRoutes == []（未连接）
+        state.outputDevices[airpodsId] = VolumeMuteState(volume: 40, preMuteVolume: 40, muted: false)
+        state.outputDevices[speakerId] = VolumeMuteState(volume: 55, preMuteVolume: 55, muted: false)
+        state.outputRoutes[airpodsId] = ["mac", "win"]
+        state.outputRoutes[speakerId] = []
+
+        // 1. 即使调用方误把未连接 speakerId 传入 activeOutputIds，applyGlobalVolumeStep 必须严格免疫
+        let up = AudioMixerStateReducer.applyGlobalVolumeStep(
+            state: &state,
+            action: .up,
+            deltaPct: 10,
+            activeOutputIds: [airpodsId, speakerId],
+            lastActiveOutputSet: [],
+            nowStamp: .init(lamportSeq: 1, writerHostId: localHost),
+            onlineHostIds: onlineHosts
+        )
+        try amsExpectEqual(up.updatedOutputIds, [airpodsId])
+        try amsExpectEqual(state.outputDevices[airpodsId]?.volume, 50)
+        try amsExpectEqual(state.outputDevices[speakerId]?.volume, 55, "unconnected output volume must stay untouched")
+        try amsExpectEqual(state.outputDevices[speakerId]?.muted, false, "unconnected output mute state must stay untouched")
+
+        // Mute 键同样免疫未连接设备
+        let muteStep = AudioMixerStateReducer.applyGlobalVolumeStep(
+            state: &state,
+            action: .mute,
+            deltaPct: 0,
+            activeOutputIds: [airpodsId, speakerId],
+            lastActiveOutputSet: [],
+            nowStamp: .init(lamportSeq: 2, writerHostId: localHost),
+            onlineHostIds: onlineHosts
+        )
+        try amsExpectEqual(muteStep.updatedOutputIds, [airpodsId])
+        try amsExpectEqual(state.outputDevices[airpodsId]?.muted, true)
+        try amsExpectEqual(state.outputDevices[speakerId]?.muted, false)
+
+        // 恢复耳机未静音以测试耳机断连防社死
+        state.outputDevices[airpodsId]?.muted = false
+        var catalog = [
+            AudioEndpointDescriptor(hostId: localHost, hostShortName: "Mac", platformUid: "AirPods", displayName: "AirPods Pro", isInput: false, kind: .headphones),
+            AudioEndpointDescriptor(hostId: localHost, hostShortName: "Mac", platformUid: "BuiltInSpeaker", displayName: "MacBook Speakers", isInput: false, kind: .builtInSpeaker)
+        ]
+
+        let disconnectRes = AudioMixerStateReducer.handleEndpointDisconnected(
+            state: &state,
+            catalog: &catalog,
+            globalId: airpodsId,
+            localHostId: localHost,
+            nowStamp: .init(lamportSeq: 3, writerHostId: localHost),
+            onlineHostIds: onlineHosts
+        )
+        try amsExpectEqual(disconnectRes.wasPersonalHeadphone, true)
+        try amsExpectEqual(disconnectRes.suspendedByDisconnect, true)
+        try amsExpectEqual(disconnectRes.shouldEngageLocalMuteGuard, true, "unrouted builtInSpeaker must NOT count as remaining active output")
+        try amsExpectEqual(disconnectRes.remainingActiveLocalOutputIds, [])
+        try amsExpectEqual(state.outputRoutes[airpodsId], ["mac", "win"], "disconnected headphone must preserve its outputRoutes")
+        try amsExpectEqual(state.outputRoutes[speakerId], [], "builtInSpeaker must NOT receive headphone routes on disconnect")
+    }
+
+    check("Wave 11: Config 新键持久化读写与非法值回退") {
+        let suiteName = "com.midisplay.test.audioRouterConfig.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            throw AudioMixerStateTestError(description: "failed to create isolated UserDefaults suite")
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // 默认值校验
+        try amsExpectEqual(Config.audioRouterViewMode(in: defaults), .tape)
+        try amsExpectEqual(Config.audioMicExpanded(in: defaults), true)
+        try amsExpectEqual(Config.audioFocusedOutputId(in: defaults), "")
+
+        // 合法值读写
+        Config.setAudioRouterViewMode(.matrix, in: defaults)
+        try amsExpectEqual(Config.audioRouterViewMode(in: defaults), .matrix)
+        Config.setAudioRouterViewMode(.dial, in: defaults)
+        try amsExpectEqual(Config.audioRouterViewMode(in: defaults), .dial)
+
+        // 非法字符串回退 .tape
+        defaults.set("invalid_legacy_accordion", forKey: Config.audioRouterViewModeKey)
+        try amsExpectEqual(Config.audioRouterViewMode(in: defaults), .tape)
+
+        // micExpanded & focusedOutputId 读写
+        Config.setAudioMicExpanded(false, in: defaults)
+        try amsExpectEqual(Config.audioMicExpanded(in: defaults), false)
+        Config.setAudioMicExpanded(true, in: defaults)
+        try amsExpectEqual(Config.audioMicExpanded(in: defaults), true)
+
+        Config.setAudioFocusedOutputId("mac::airpods", in: defaults)
+        try amsExpectEqual(Config.audioFocusedOutputId(in: defaults), "mac::airpods")
+    }
+
+    check("Wave 13: Config.audioRouterExpanded 默认折叠与持久化读写") {
+        let suiteName = "com.midisplay.test.audioRouterExpanded.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            throw AudioMixerStateTestError(description: "failed to create isolated UserDefaults suite")
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        try amsExpectEqual(Config.audioRouterExpandedKey, "MiDisplay.audioRouter.expanded")
+        try amsExpectEqual(Config.audioRouterExpanded(in: defaults), false, "default must be collapsed (false)")
+
+        Config.setAudioRouterExpanded(true, in: defaults)
+        try amsExpectEqual(Config.audioRouterExpanded(in: defaults), true)
+
+        Config.setAudioRouterExpanded(false, in: defaults)
+        try amsExpectEqual(Config.audioRouterExpanded(in: defaults), false)
+    }
+
+    check("Wave 13: AudioRotaryKnobMath 极角、解缠绕、端点夹紧与中心半径保护") {
+        try amsExpectEqual(AudioRotaryKnobMath.sweepDegrees, 280.0)
+        try amsExpectEqual(AudioRotaryKnobMath.minCenterRadiusPt, 8.0)
+
+        // 屏幕坐标 Y 向下：3点=0°, 6点=+90°, 12点=-90°, 9点=±180°
+        let cx = 100.0
+        let cy = 100.0
+        try amsExpectNear(AudioRotaryKnobMath.polarAngleDegrees(x: 140, y: 100, centerX: cx, centerY: cy), 0.0, tolerance: 1e-9)
+        try amsExpectNear(AudioRotaryKnobMath.polarAngleDegrees(x: 100, y: 140, centerX: cx, centerY: cy), 90.0, tolerance: 1e-9)
+        try amsExpectNear(AudioRotaryKnobMath.polarAngleDegrees(x: 100, y: 60, centerX: cx, centerY: cy), -90.0, tolerance: 1e-9)
+        try amsExpectNear(abs(AudioRotaryKnobMath.polarAngleDegrees(x: 60, y: 100, centerX: cx, centerY: cy)), 180.0, tolerance: 1e-9)
+
+        // 顺时针 / 逆时针常规增量
+        try amsExpectNear(AudioRotaryKnobMath.unwrapAngleDeltaDegrees(from: 10.0, to: 35.0), 25.0, tolerance: 1e-9)
+        try amsExpectNear(AudioRotaryKnobMath.unwrapAngleDeltaDegrees(from: 35.0, to: 10.0), -25.0, tolerance: 1e-9)
+
+        // 跨 ±180°（9 点钟）边界解缠绕绝不跳变
+        try amsExpectNear(AudioRotaryKnobMath.unwrapAngleDeltaDegrees(from: 170.0, to: -170.0), 20.0, tolerance: 1e-9)
+        try amsExpectNear(AudioRotaryKnobMath.unwrapAngleDeltaDegrees(from: -170.0, to: 170.0), -20.0, tolerance: 1e-9)
+        try amsExpectNear(AudioRotaryKnobMath.unwrapAngleDeltaDegrees(from: 179.5, to: -179.5), 1.0, tolerance: 1e-9)
+        try amsExpectNear(AudioRotaryKnobMath.unwrapAngleDeltaDegrees(from: -179.5, to: 179.5), -1.0, tolerance: 1e-9)
+
+        // 规范化区间为 (-180, +180]
+        try amsExpectNear(AudioRotaryKnobMath.unwrapAngleDeltaDegrees(from: 0.0, to: 180.0), 180.0, tolerance: 1e-9)
+        try amsExpectNear(AudioRotaryKnobMath.unwrapAngleDeltaDegrees(from: 0.0, to: -180.0), 180.0, tolerance: 1e-9)
+        try amsExpectNear(AudioRotaryKnobMath.unwrapAngleDeltaDegrees(from: -350.0, to: 10.0), 0.0, tolerance: 1e-9)
+        try amsExpectEqual(AudioRotaryKnobMath.unwrapAngleDeltaDegrees(from: 0.0, to: .nan), 0.0)
+        try amsExpectEqual(AudioRotaryKnobMath.unwrapAngleDeltaDegrees(from: 0.0, to: .infinity), 0.0)
+
+        // 280° -> 100% 映射（2.8° = 1%）
+        try amsExpectNear(AudioRotaryKnobMath.applyAngularDelta(currentExactVolume: 50.0, deltaDegrees: 2.8), 51.0, tolerance: 1e-9)
+        try amsExpectNear(AudioRotaryKnobMath.applyAngularDelta(currentExactVolume: 50.0, deltaDegrees: -2.8), 49.0, tolerance: 1e-9)
+        try amsExpectNear(AudioRotaryKnobMath.applyAngularDelta(currentExactVolume: 0.0, deltaDegrees: 280.0), 100.0, tolerance: 1e-9)
+
+        // 0/100 端点硬夹紧且反向转动零死区
+        let clampedHigh = AudioRotaryKnobMath.applyAngularDelta(currentExactVolume: 95.0, deltaDegrees: 140.0)
+        try amsExpectNear(clampedHigh, 100.0, tolerance: 1e-9)
+        let reverseFromHigh = AudioRotaryKnobMath.applyAngularDelta(currentExactVolume: clampedHigh, deltaDegrees: -2.8)
+        try amsExpectNear(reverseFromHigh, 99.0, tolerance: 1e-9, "reversing from 100 must respond immediately without dead zone")
+
+        let clampedLow = AudioRotaryKnobMath.applyAngularDelta(currentExactVolume: 5.0, deltaDegrees: -140.0)
+        try amsExpectNear(clampedLow, 0.0, tolerance: 1e-9)
+        let reverseFromLow = AudioRotaryKnobMath.applyAngularDelta(currentExactVolume: clampedLow, deltaDegrees: 2.8)
+        try amsExpectNear(reverseFromLow, 1.0, tolerance: 1e-9, "reversing from 0 must respond immediately without dead zone")
+
+        // 中心半径保护边界（< 8pt 忽略，>= 8pt 生效）
+        try amsExpectEqual(hypot(3.0, 4.0) < AudioRotaryKnobMath.minCenterRadiusPt, true)
+        try amsExpectEqual(hypot(8.0, 0.0) < AudioRotaryKnobMath.minCenterRadiusPt, false)
+    }
+
+    check("Wave 13: AudioCollapsedMasterVolumeMath 单/多输出汇总、静音恢复、回退与无漂移等比联动") {
+        // 1. 单输出（未静音 / 已静音）
+        try amsExpectEqual(
+            AudioCollapsedMasterVolumeMath.summarize(
+                routedOnlineOutputs: [(volume: 63, muted: false)],
+                fallbackOutput: (volume: 15, muted: true)
+            ),
+            .init(volume: 63, muted: false, activeOutputCount: 1, hasActiveOutputs: true)
+        )
+        try amsExpectEqual(
+            AudioCollapsedMasterVolumeMath.summarize(
+                routedOnlineOutputs: [(volume: 42, muted: true)],
+                fallbackOutput: nil
+            ),
+            .init(volume: 42, muted: true, activeOutputCount: 1, hasActiveOutputs: true)
+        )
+
+        // 2. 多输出：部分静音时仅平均未静音项且 muted=false；全部静音时平均全部项且 muted=true
+        try amsExpectEqual(
+            AudioCollapsedMasterVolumeMath.summarize(
+                routedOnlineOutputs: [(volume: 20, muted: false), (volume: 51, muted: false), (volume: 100, muted: true)],
+                fallbackOutput: nil
+            ),
+            .init(volume: 36, muted: false, activeOutputCount: 3, hasActiveOutputs: true)
+        )
+        try amsExpectEqual(
+            AudioCollapsedMasterVolumeMath.summarize(
+                routedOnlineOutputs: [(volume: 20, muted: true), (volume: 61, muted: true)],
+                fallbackOutput: nil
+            ),
+            .init(volume: 41, muted: true, activeOutputCount: 2, hasActiveOutputs: true)
+        )
+
+        // 3. 无活跃路由输出时回退 fallbackOutput，无 fallback 时为 (0, true)
+        try amsExpectEqual(
+            AudioCollapsedMasterVolumeMath.summarize(
+                routedOnlineOutputs: [],
+                fallbackOutput: (volume: 120, muted: false)
+            ),
+            .init(volume: 100, muted: false, activeOutputCount: 0, hasActiveOutputs: false)
+        )
+        try amsExpectEqual(
+            AudioCollapsedMasterVolumeMath.summarize(
+                routedOnlineOutputs: [],
+                fallbackOutput: (volume: 35, muted: true)
+            ),
+            .init(volume: 35, muted: true, activeOutputCount: 0, hasActiveOutputs: false)
+        )
+        try amsExpectEqual(
+            AudioCollapsedMasterVolumeMath.summarize(
+                routedOnlineOutputs: [],
+                fallbackOutput: nil
+            ),
+            .init(volume: 0, muted: true, activeOutputCount: 0, hasActiveOutputs: false)
+        )
+
+        // 4. proportionalTargets：空 / 单项 / 多项等比平移 / 越界夹紧后拖回原点零漂移
+        try amsExpectEqual(
+            AudioCollapsedMasterVolumeMath.proportionalTargets(startVolumes: [:], targetAverage: 50),
+            [:]
+        )
+        try amsExpectEqual(
+            AudioCollapsedMasterVolumeMath.proportionalTargets(startVolumes: ["a": 30], targetAverage: 120),
+            ["a": 100]
+        )
+        try amsExpectEqual(
+            AudioCollapsedMasterVolumeMath.proportionalTargets(startVolumes: ["a": 30], targetAverage: -10),
+            ["a": 0]
+        )
+
+        let starts = ["a": 20, "b": 60]
+        try amsExpectEqual(
+            AudioCollapsedMasterVolumeMath.proportionalTargets(startVolumes: starts, targetAverage: 55),
+            ["a": 35, "b": 75]
+        )
+        // 拖至高位触发 b 夹紧 100，再拖回起始均值 40 仍精确还原 ["a": 20, "b": 60]
+        try amsExpectEqual(
+            AudioCollapsedMasterVolumeMath.proportionalTargets(startVolumes: starts, targetAverage: 90),
+            ["a": 70, "b": 100]
+        )
+        try amsExpectEqual(
+            AudioCollapsedMasterVolumeMath.proportionalTargets(startVolumes: starts, targetAverage: 40),
+            starts,
+            "returning to start average must restore exact per-output volumes without drift"
+        )
+
+        // 浮点起始均值 20.5：拖到 21 (delta +0.5) 与 20 (delta -0.5) 四舍五入一致
+        try amsExpectEqual(
+            AudioCollapsedMasterVolumeMath.proportionalTargets(startVolumes: ["a": 20, "b": 21], targetAverage: 21),
+            ["a": 21, "b": 22]
+        )
+        try amsExpectEqual(
+            AudioCollapsedMasterVolumeMath.proportionalTargets(startVolumes: ["a": 20, "b": 21], targetAverage: 20),
+            ["a": 20, "b": 21]
+        )
+    }
+
+    if failed > 0 {
+        fputs("❌ AudioMixerStateAndGainTests: \(failed)/\(passed + failed) 项测试失败\n", stderr)
+        exit(1)
+    }
+    print("✅ 全部 \(passed) 项 AudioMixerStateAndGainTests 单元测试通过")
+}

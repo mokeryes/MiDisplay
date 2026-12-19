@@ -17,6 +17,7 @@
 
 #include "Adb.h"
 #include "AppLogger.h"
+#include "AudioRouterThumbnails.h"
 #include "BleProtocol.h"
 #include "ClipboardAndFileSync.h"
 #include "LanScanner.h"
@@ -41,7 +42,7 @@ using winrt::Windows::UI::Text::FontWeights;
 
 namespace
 {
-    // 严格隔离 wingdi.h 的 Rectangle / Ellipse 宏与全局函数，严禁 using namespace Shapes！
+    // 严格隔离 wingdi.h 的 Rectangle / Ellipse 宏与全局函数，统一使用显式类型别名
     using XamlEllipse = winrt::Microsoft::UI::Xaml::Shapes::Ellipse;
     using XamlRectangle = winrt::Microsoft::UI::Xaml::Shapes::Rectangle;
 
@@ -58,23 +59,6 @@ namespace
     constexpr double kWindowHeightDip = 680.0;
     constexpr double kTitleBarHeightDip = 32.0;
     constexpr double kSidebarWidthDip = 268.0;
-
-    std::wstring DescribeAudioOutputKind(TrayProtocol::AudioOutputKind kind)
-    {
-        switch (kind)
-        {
-        case TrayProtocol::AudioOutputKind::Hdmi:        return L"HDMI 显示器音频";
-        case TrayProtocol::AudioOutputKind::DisplayPort: return L"DisplayPort 显示器音频";
-        case TrayProtocol::AudioOutputKind::Thunderbolt: return L"Thunderbolt / USB-C 音频";
-        case TrayProtocol::AudioOutputKind::Bluetooth:   return L"蓝牙音频设备";
-        case TrayProtocol::AudioOutputKind::Usb:         return L"USB 音频设备";
-        case TrayProtocol::AudioOutputKind::BuiltIn:     return L"本机内置扬声器";
-        case TrayProtocol::AudioOutputKind::Headphones:  return L"有线耳机 / 音频口";
-        case TrayProtocol::AudioOutputKind::Virtual:     return L"虚拟音频设备";
-        case TrayProtocol::AudioOutputKind::Unknown:
-        default:                                         return L"系统默认音频输出";
-        }
-    }
 
     FontFamily MonospaceFontFamily()
     {
@@ -647,13 +631,14 @@ void SettingsWindow::BuildUi()
     topHeaderBar.Padding(Thickness{ 20.0, 4.0, 20.0, 12.0 });
 
     m_paneSegment = LiquidGlass::SegmentedCapsule(m_palette, 36.0, true);
-    m_paneSegment.Root().Width(366.0);
+    m_paneSegment.Root().Width(496.0);
     m_paneSegment.Root().HorizontalAlignment(HorizontalAlignment::Center);
     m_paneSegment.Root().VerticalAlignment(VerticalAlignment::Center);
-    m_paneSegment.SetLabels({ L"显示器与排列", L"多机协同", L"通用与快捷键" }, 0);
+    m_paneSegment.SetLabels({ L"显示器与排列", L"多机协同", L"音频输入输出", L"通用与快捷键" }, 0);
     m_paneSegment.OnSelectionChanged([this](int idx) {
         if (idx == 0) SwitchPane(Pane::Monitors);
         else if (idx == 1) SwitchPane(Pane::Synergy);
+        else if (idx == 2) SwitchPane(Pane::Audio);
         else SwitchPane(Pane::General);
     });
     topHeaderBar.Children().Append(m_paneSegment.Root());
@@ -720,7 +705,21 @@ void SettingsWindow::BuildUi()
     Grid::SetRow(m_synergyPaneHost, 2);
     m_root.Children().Append(m_synergyPaneHost);
 
-    // 页签 3：通用与快捷键滚动宿主
+    // 页签 3：音频输入输出滚动宿主
+    m_audioPaneHost = ScrollViewer();
+    m_audioPaneHost.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
+    m_audioPaneHost.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);
+    m_audioPaneHost.Visibility(Visibility::Collapsed);
+
+    m_audioStack = StackPanel();
+    m_audioStack.Spacing(16.0);
+    m_audioStack.Padding(Thickness{ 24.0, 4.0, 24.0, 28.0 });
+    m_audioPaneHost.Content(m_audioStack);
+
+    Grid::SetRow(m_audioPaneHost, 2);
+    m_root.Children().Append(m_audioPaneHost);
+
+    // 页签 4：通用与快捷键滚动宿主
     m_generalPaneHost = ScrollViewer();
     m_generalPaneHost.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
     m_generalPaneHost.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);
@@ -755,6 +754,7 @@ void SettingsWindow::BuildUi()
 
     RebuildLocalSeamWarpCard();
     RebuildSynergyPane();
+    RebuildAudioPane();
     RebuildGeneralPane();
 }
 
@@ -800,6 +800,7 @@ void SettingsWindow::ApplyTheme()
     RebuildMonitorsPane();
     m_lastSynergySig.clear();
     RebuildSynergyPane();
+    RebuildAudioPane();
     RebuildGeneralPane();
 }
 
@@ -874,10 +875,15 @@ void SettingsWindow::SwitchPane(Pane pane)
         winTitle = L"MiDisplay — 多机协同";
         segIdx = 1;
     }
+    else if (pane == Pane::Audio)
+    {
+        winTitle = L"MiDisplay — 音频输入输出";
+        segIdx = 2;
+    }
     else if (pane == Pane::General)
     {
         winTitle = L"MiDisplay — 通用与快捷键";
-        segIdx = 2;
+        segIdx = 3;
     }
     if (m_window)
     {
@@ -895,6 +901,10 @@ void SettingsWindow::SwitchPane(Pane pane)
     if (m_synergyPaneHost)
     {
         m_synergyPaneHost.Visibility(pane == Pane::Synergy ? Visibility::Visible : Visibility::Collapsed);
+    }
+    if (m_audioPaneHost)
+    {
+        m_audioPaneHost.Visibility(pane == Pane::Audio ? Visibility::Visible : Visibility::Collapsed);
     }
     if (m_generalPaneHost)
     {
@@ -916,6 +926,10 @@ void SettingsWindow::SwitchPane(Pane pane)
             OnCommand(TrayProtocol::Command::PeerScanNow, 0);
         }
     }
+    else if (pane == Pane::Audio)
+    {
+        SyncAudioControlsFromSnapshot();
+    }
     else if (pane == Pane::General)
     {
         SyncGeneralControlsFromConfig();
@@ -929,6 +943,7 @@ void SettingsWindow::Show()
     if (wasHidden)
     {
         ReloadMonitorsAndDisplays();
+        SyncAudioControlsFromSnapshot();
         SyncGeneralControlsFromConfig();
         RefreshLogSizeLabel();
         if (m_activePane == Pane::Synergy && BuildSynergySignature() != m_lastSynergySig)
@@ -947,6 +962,7 @@ void SettingsWindow::Show()
         {
             RebuildSynergyPane();
         }
+        SyncAudioControlsFromSnapshot();
         SyncGeneralControlsFromConfig();
         RefreshLogSizeLabel();
     }
@@ -990,6 +1006,12 @@ void SettingsWindow::Show()
 void SettingsWindow::ShowOnSynergyPane()
 {
     SwitchPane(Pane::Synergy);
+    Show();
+}
+
+void SettingsWindow::ShowOnAudioPane()
+{
+    SwitchPane(Pane::Audio);
     Show();
 }
 
@@ -1159,17 +1181,9 @@ void SettingsWindow::ApplySnapshot(TrayProtocol::Snapshot const& state)
             }
         }
     }
-    else if (IsVisible() && m_activePane == Pane::General && !m_recordingAction.has_value())
+    else if (IsVisible() && m_activePane == Pane::Audio)
     {
-        if (m_audioActiveOutputText)
-        {
-            std::wstring outLine = L"当前默认输出：" + DescribeAudioOutputKind(m_snapshot.audioOutputCategory);
-            if (m_snapshot.audioOutputName[0] != L'\0')
-            {
-                outLine += L" · " + std::wstring(m_snapshot.audioOutputName);
-            }
-            m_audioActiveOutputText.Text(hstring(outLine));
-        }
+        SyncAudioControlsFromSnapshot();
     }
 }
 
@@ -3937,35 +3951,7 @@ void SettingsWindow::RebuildExternalMonitorDetail(SystemDisplay::DisplayInfo con
 
         card.Children().Append(CreateHairline(p, Thickness{ 0.0, 2.0, 0.0, 2.0 }));
 
-        // 开关 3：接管键盘音量键
-        Grid volRow;
-        volRow.ColumnSpacing(12.0);
-        ColumnDefinition vc0; vc0.Width(GridLength{ 1.0, GridUnitType::Star });
-        ColumnDefinition vc1; vc1.Width(GridLength{ 0.0, GridUnitType::Auto });
-        volRow.ColumnDefinitions().Append(vc0);
-        volRow.ColumnDefinitions().Append(vc1);
-
-        TextBlock volTitle;
-        volTitle.Text(L"接管键盘音量键");
-        volTitle.FontSize(13.5);
-        volTitle.FontWeight(FontWeights::Medium());
-        volTitle.Foreground(Ui::Brush(p.Ink));
-        volTitle.VerticalAlignment(VerticalAlignment::Center);
-        Grid::SetColumn(volTitle, 0);
-        volRow.Children().Append(volTitle);
-
-        m_extCaptureVolumeToggle = LiquidGlass::InkToggle(p, pref.captureVolumeKeys, false);
-        m_extCaptureVolumeToggle.SetAccessibleName(L"接管键盘音量键");
-        m_extCaptureVolumeToggle.OnToggled([this, keyCopy, edidHwId](bool on) {
-            auto updated = Config::LoadExternalDisplayPref(keyCopy, edidHwId);
-            updated.captureVolumeKeys = on;
-            Config::UpsertExternalDisplayPref(updated);
-            if (OnCommand) OnCommand(TrayProtocol::Command::ReloadExternalDisplayPrefs, 0);
-        });
-        Grid::SetColumn(m_extCaptureVolumeToggle.Root(), 1);
-        volRow.Children().Append(m_extCaptureVolumeToggle.Root());
-        card.Children().Append(volRow);
-
+        // 退役外接屏逐屏「接管键盘音量键」开关：由三栏音频混合器第 3 栏统一管理
         card.Children().Append(CreateHairline(p, Thickness{ 0.0, 2.0, 0.0, 2.0 }));
 
         // 手动对角线英寸校准（修正 EDID 物理尺寸缺失或缩放偏差，影响排列画布与接缝重映射）
@@ -5228,7 +5214,481 @@ void SettingsWindow::SaveManualBleConfigForCurrent()
 }
 
 // ============================================================================
-// 页签 2：通用与快捷键（4 张独立 AirCard，即时生效）
+// 页签 3：音频输入输出（方案 A，极简 Apple 风格）
+// ============================================================================
+
+void SettingsWindow::RebuildAudioPane()
+{
+    if (!m_audioStack) return;
+    m_audioStack.Children().Clear();
+    m_audioSchemeCards = { nullptr, nullptr, nullptr };
+    m_audioSchemeChecks = { nullptr, nullptr, nullptr };
+    m_audioAecSubHost = nullptr;
+    m_audioVmicSubHost = nullptr;
+    m_audioVmicGetBtn = nullptr;
+
+    auto const& p = m_palette;
+    auto const surfaceSolid = p.IsDark ? Ui::Rgb(0x20, 0x21, 0x27) : Ui::Rgb(0xFF, 0xFF, 0xFF);
+
+    auto makeSectionTitle = [&](std::wstring const& title, double topMargin) {
+        TextBlock hdr;
+        hdr.Text(hstring(title));
+        hdr.FontSize(17.0);
+        hdr.FontWeight(FontWeights::Bold());
+        hdr.Foreground(Ui::Brush(p.Ink));
+        hdr.Margin(Thickness{ 4.0, topMargin, 0.0, -6.0 });
+        return hdr;
+    };
+
+    auto makeAudioRow = [&](wchar_t const* glyph, std::wstring const& title, UIElement const& subElement, FrameworkElement const& rightControl) {
+        Grid row;
+        row.ColumnSpacing(12.0);
+        row.MinHeight(36.0);
+        ColumnDefinition c0; c0.Width(GridLength{ 0.0, GridUnitType::Auto });
+        ColumnDefinition c1; c1.Width(GridLength{ 1.0, GridUnitType::Star });
+        ColumnDefinition c2; c2.Width(GridLength{ 0.0, GridUnitType::Auto });
+        row.ColumnDefinitions().Append(c0);
+        row.ColumnDefinitions().Append(c1);
+        row.ColumnDefinitions().Append(c2);
+
+        auto well = LiquidGlass::CreateAirIconWell(glyph, p);
+        well.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(well, 0);
+        row.Children().Append(well);
+
+        StackPanel textCol;
+        textCol.Spacing(2.0);
+        textCol.VerticalAlignment(VerticalAlignment::Center);
+
+        TextBlock titleTb;
+        titleTb.Text(hstring(title));
+        titleTb.FontSize(14.0);
+        titleTb.FontWeight(FontWeights::SemiBold());
+        titleTb.Foreground(Ui::Brush(p.Ink));
+        textCol.Children().Append(titleTb);
+
+        if (subElement)
+        {
+            textCol.Children().Append(subElement);
+        }
+
+        Grid::SetColumn(textCol, 1);
+        row.Children().Append(textCol);
+
+        rightControl.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(rightControl, 2);
+        row.Children().Append(rightControl);
+        return row;
+    };
+
+    // ------------------------------------------------------------------------
+    // 分组 1：托盘视图（3 套可视化方案卡片 + 托盘显示开关）
+    // ------------------------------------------------------------------------
+    m_audioStack.Children().Append(makeSectionTitle(L"托盘视图", 0.0));
+    {
+        StackPanel card1;
+        card1.Spacing(0.0);
+
+        struct SchemeMeta
+        {
+            TrayProtocol::AudioRouterViewMode mode;
+            wchar_t const* name;
+            wchar_t const* desc;
+        };
+        static constexpr std::array<SchemeMeta, 3> kSchemes = {{
+            { TrayProtocol::AudioRouterViewMode::Tape, L"场景磁带", L"翻面连线，直观调音" },
+            { TrayProtocol::AudioRouterViewMode::Matrix, L"触点矩阵", L"交点直连，全局一览" },
+            { TrayProtocol::AudioRouterViewMode::Dial, L"监听转盘", L"单台聚焦，旋钮微调" },
+        }};
+
+        Grid schemeGrid;
+        schemeGrid.ColumnSpacing(12.0);
+        for (size_t i = 0; i < kSchemes.size(); ++i)
+        {
+            ColumnDefinition col;
+            col.Width(GridLength{ 1.0, GridUnitType::Star });
+            schemeGrid.ColumnDefinitions().Append(col);
+
+            auto const& meta = kSchemes[i];
+            int const modeVal = static_cast<int>(meta.mode);
+
+            Border card;
+            card.CornerRadius(LiquidGlass::UniformRadius(16.0));
+            card.Padding(Thickness{ 11.0, 11.0, 11.0, 11.0 });
+            card.BorderThickness(LiquidGlass::UniformThickness(1.5));
+            card.Background(Ui::Brush(p.Tile));
+            card.BorderBrush(Ui::Brush(Ui::Rgba(0, 0, 0, 0)));
+            Automation::AutomationProperties::SetName(card, hstring(meta.name));
+
+            StackPanel cardBody;
+            cardBody.Orientation(Orientation::Vertical);
+            cardBody.Spacing(10.0);
+            cardBody.IsHitTestVisible(false);
+
+            Border previewBox;
+            previewBox.Height(112.0);
+            previewBox.CornerRadius(LiquidGlass::UniformRadius(11.0));
+            previewBox.Background(Ui::Brush(p.AirBase));
+            previewBox.BorderThickness(LiquidGlass::UniformThickness(0.75));
+            previewBox.BorderBrush(Ui::Brush(p.Hairline));
+            previewBox.Padding(Thickness{ 8.0, 8.0, 8.0, 8.0 });
+
+            Grid previewGrid;
+            previewGrid.Children().Append(AudioRouterThumbnails::BuildSchemeThumbnail(meta.mode, p));
+
+            Border checkBadge;
+            checkBadge.Width(20.0);
+            checkBadge.Height(20.0);
+            checkBadge.CornerRadius(LiquidGlass::UniformRadius(10.0));
+            checkBadge.Background(Ui::Brush(p.InkCapsuleFill));
+            checkBadge.HorizontalAlignment(HorizontalAlignment::Right);
+            checkBadge.VerticalAlignment(VerticalAlignment::Top);
+            checkBadge.Visibility(Visibility::Collapsed);
+
+            FontIcon checkIcon;
+            checkIcon.FontFamily(LiquidGlass::IconFontFamily());
+            checkIcon.Glyph(L"\uE73E");
+            checkIcon.FontSize(10.5);
+            checkIcon.Foreground(Ui::Brush(p.InkCapsuleText));
+            checkIcon.HorizontalAlignment(HorizontalAlignment::Center);
+            checkIcon.VerticalAlignment(VerticalAlignment::Center);
+            checkBadge.Child(checkIcon);
+            previewGrid.Children().Append(checkBadge);
+
+            previewBox.Child(previewGrid);
+            cardBody.Children().Append(previewBox);
+
+            StackPanel metaBox;
+            metaBox.Spacing(2.0);
+            metaBox.Padding(Thickness{ 2.0, 0.0, 2.0, 0.0 });
+
+            TextBlock nameTb;
+            nameTb.Text(hstring(meta.name));
+            nameTb.FontSize(14.0);
+            nameTb.FontWeight(FontWeights::SemiBold());
+            nameTb.Foreground(Ui::Brush(p.Ink));
+            metaBox.Children().Append(nameTb);
+
+            TextBlock descTb;
+            descTb.Text(hstring(meta.desc));
+            descTb.FontSize(12.0);
+            descTb.Foreground(Ui::Brush(p.Titanium));
+            descTb.TextWrapping(TextWrapping::Wrap);
+            metaBox.Children().Append(descTb);
+
+            cardBody.Children().Append(metaBox);
+            card.Child(cardBody);
+
+            auto pressed = std::make_shared<bool>(false);
+            auto weakCard = winrt::make_weak(card);
+            auto alive = m_alive;
+            auto const normalBg = p.Tile;
+            auto const hoverBg = p.TileHover;
+
+            card.PointerEntered([this, alive, weakCard, modeVal, hoverBg](auto const&, auto const&) {
+                if (!alive->load()) return;
+                if (static_cast<int>(m_selectedAudioViewMode) == modeVal) return;
+                if (auto strong = weakCard.get()) strong.Background(Ui::Brush(hoverBg));
+            });
+            card.PointerExited([this, alive, weakCard, modeVal, normalBg, surfaceSolid](auto const&, auto const&) {
+                if (!alive->load()) return;
+                if (auto strong = weakCard.get())
+                {
+                    bool const selected = (static_cast<int>(m_selectedAudioViewMode) == modeVal);
+                    strong.Background(Ui::Brush(selected ? surfaceSolid : normalBg));
+                }
+            });
+            card.PointerPressed([alive, pressed, weakCard](auto const&, PointerRoutedEventArgs const& args) {
+                if (!alive->load()) return;
+                auto strong = weakCard.get();
+                if (!strong || !LiquidGlass::Detail::IsPrimaryPointerPress(args, strong)) return;
+                *pressed = true;
+                strong.CapturePointer(args.Pointer());
+                args.Handled(true);
+            });
+            card.PointerReleased([this, alive, pressed, weakCard, modeVal](auto const&, PointerRoutedEventArgs const& args) {
+                if (!alive->load() || !*pressed) return;
+                *pressed = false;
+                auto strong = weakCard.get();
+                if (!strong) return;
+                strong.ReleasePointerCapture(args.Pointer());
+                bool const inside = LiquidGlass::Detail::IsPointerInside(args, strong);
+                args.Handled(true);
+                if (inside)
+                {
+                    m_selectedAudioViewMode = static_cast<TrayProtocol::AudioRouterViewMode>(modeVal);
+                    m_snapshot.audioViewMode = m_selectedAudioViewMode;
+                    Config::SetAudioRouterViewMode(modeVal);
+                    if (OnCommand) OnCommand(TrayProtocol::Command::SetAudioRouterViewMode, modeVal);
+                    SyncAudioControlsFromSnapshot();
+                }
+            });
+            auto cancelCard = [alive, pressed](auto const&, auto const&) {
+                if (!alive->load()) return;
+                *pressed = false;
+            };
+            card.PointerCanceled(cancelCard);
+            card.PointerCaptureLost(cancelCard);
+
+            m_audioSchemeCards[i] = card;
+            m_audioSchemeChecks[i] = checkBadge;
+            Grid::SetColumn(card, static_cast<int>(i));
+            schemeGrid.Children().Append(card);
+        }
+        card1.Children().Append(schemeGrid);
+
+        card1.Children().Append(CreateHairline(p, Thickness{ 0.0, 12.0, 0.0, 12.0 }));
+
+        m_showAudioInTrayToggle = LiquidGlass::InkToggle(p, Config::ShowAudioMixerInPanel(), false);
+        m_showAudioInTrayToggle.SetAccessibleName(L"在托盘显示音频路由");
+        m_showAudioInTrayToggle.OnToggled([this](bool on) {
+            m_snapshot.showAudioMixerInPanel = on;
+            Config::SetShowAudioMixerInPanel(on);
+            if (OnCommand) OnCommand(TrayProtocol::Command::SetShowAudioMixer, on ? 1 : 0);
+        });
+
+        TextBlock showSub;
+        showSub.Text(L"关闭后恢复显示器音量滑块");
+        showSub.FontSize(12.0);
+        showSub.Foreground(Ui::Brush(p.Titanium));
+        showSub.TextWrapping(TextWrapping::Wrap);
+
+        card1.Children().Append(makeAudioRow(
+            L"\uE9E9",
+            L"在托盘显示音频路由",
+            showSub,
+            m_showAudioInTrayToggle.Root()));
+
+        m_audioStack.Children().Append(LiquidGlass::CreateAirCard(card1, p, Ui::kCardRadius, 16.0));
+    }
+
+    // ------------------------------------------------------------------------
+    // 分组 2：音频与输入（自动回声消除 + 虚拟麦克风 + 接管键盘音量键）
+    // ------------------------------------------------------------------------
+    m_audioStack.Children().Append(makeSectionTitle(L"音频与输入", 4.0));
+    {
+        StackPanel card2;
+        card2.Spacing(0.0);
+
+        // 2.1 自动回声消除
+        m_audioAecSubHost = StackPanel();
+        m_audioAecSubHost.Orientation(Orientation::Horizontal);
+        m_audioAecSubHost.Spacing(6.0);
+
+        m_autoSpeakerAecToggle = LiquidGlass::InkToggle(p, Config::AutoSpeakerAecEnabled(), false);
+        m_autoSpeakerAecToggle.SetAccessibleName(L"自动回声消除");
+        m_autoSpeakerAecToggle.OnToggled([this](bool on) {
+            m_snapshot.autoSpeakerAecEnabled = on;
+            Config::SetAutoSpeakerAecEnabled(on);
+            if (OnCommand) OnCommand(TrayProtocol::Command::SetAutoSpeakerAec, on ? 1 : 0);
+        });
+
+        card2.Children().Append(makeAudioRow(
+            L"\uE995",
+            L"自动回声消除",
+            m_audioAecSubHost,
+            m_autoSpeakerAecToggle.Root()));
+
+        card2.Children().Append(CreateHairline(p, Thickness{ 44.0, 12.0, 0.0, 12.0 }));
+
+        // 2.2 虚拟麦克风
+        m_audioVmicSubHost = StackPanel();
+        m_audioVmicSubHost.Orientation(Orientation::Horizontal);
+        m_audioVmicSubHost.Spacing(6.0);
+
+        StackPanel vmicActions;
+        vmicActions.Orientation(Orientation::Horizontal);
+        vmicActions.Spacing(7.0);
+
+        m_audioVmicGetBtn = LiquidGlass::CreateInkCapsuleButton(
+            L"获取",
+            p,
+            []() {
+                ShellExecuteW(nullptr, L"open", L"https://vb-audio.com/Cable/", nullptr, nullptr, SW_SHOWNORMAL);
+            },
+            false,
+            28.0);
+        vmicActions.Children().Append(m_audioVmicGetBtn);
+
+        auto rescanBtn = LiquidGlass::CreateInkCapsuleButton(
+            L"重新检测",
+            p,
+            [this]() {
+                if (OnCommand) OnCommand(TrayProtocol::Command::RescanVirtualMic, 0);
+            },
+            false,
+            28.0);
+        vmicActions.Children().Append(rescanBtn);
+
+        card2.Children().Append(makeAudioRow(
+            L"\uE720",
+            L"虚拟麦克风",
+            m_audioVmicSubHost,
+            vmicActions));
+
+        card2.Children().Append(CreateHairline(p, Thickness{ 44.0, 12.0, 0.0, 12.0 }));
+
+        // 2.3 接管键盘音量键（迁入自原通用页签）
+        m_volumeKeyToggle = LiquidGlass::InkToggle(p, Config::EffectiveCaptureVolumeKeys(), false);
+        m_volumeKeyToggle.SetAccessibleName(L"接管键盘音量键");
+        m_volumeKeyToggle.OnToggled([this](bool on) {
+            bool applied = !OnCaptureChanged || OnCaptureChanged(on);
+            if (applied && Config::SetCaptureVolumeKeys(on))
+            {
+                if (m_volumeKeyErrorText) m_volumeKeyErrorText.Visibility(Visibility::Collapsed);
+            }
+            else
+            {
+                if (applied && OnCaptureChanged) OnCaptureChanged(!on);
+                m_volumeKeyToggle.SetIsOn(!on, false);
+                if (m_volumeKeyErrorText)
+                {
+                    m_volumeKeyErrorText.Text(L"无法启用或保存音量键接管，请稍后重试。");
+                    m_volumeKeyErrorText.Visibility(Visibility::Visible);
+                }
+            }
+        });
+
+        TextBlock volKeySub;
+        volKeySub.Text(L"统一调节已接入音源的输出设备");
+        volKeySub.FontSize(12.0);
+        volKeySub.Foreground(Ui::Brush(p.Titanium));
+        volKeySub.TextWrapping(TextWrapping::Wrap);
+
+        card2.Children().Append(makeAudioRow(
+            L"\uE767",
+            L"接管键盘音量键",
+            volKeySub,
+            m_volumeKeyToggle.Root()));
+
+        m_volumeKeyErrorText = TextBlock();
+        m_volumeKeyErrorText.FontSize(12.0);
+        m_volumeKeyErrorText.Foreground(Ui::Brush(p.Ember));
+        m_volumeKeyErrorText.TextWrapping(TextWrapping::Wrap);
+        m_volumeKeyErrorText.Margin(Thickness{ 44.0, 4.0, 0.0, 0.0 });
+        m_volumeKeyErrorText.Visibility(Visibility::Collapsed);
+        card2.Children().Append(m_volumeKeyErrorText);
+
+        m_audioStack.Children().Append(LiquidGlass::CreateAirCard(card2, p, Ui::kCardRadius, 16.0));
+    }
+
+    SyncAudioControlsFromSnapshot();
+}
+
+void SettingsWindow::SyncAudioControlsFromSnapshot()
+{
+    auto const& p = m_palette;
+    auto const surfaceSolid = p.IsDark ? Ui::Rgb(0x20, 0x21, 0x27) : Ui::Rgb(0xFF, 0xFF, 0xFF);
+
+    TrayProtocol::AudioRouterViewMode const viewMode = m_hasSnapshot
+        ? m_snapshot.audioViewMode
+        : static_cast<TrayProtocol::AudioRouterViewMode>(Config::GetAudioRouterViewMode());
+    m_selectedAudioViewMode = viewMode;
+    int const activeIdx = std::clamp(static_cast<int>(viewMode), 0, 2);
+
+    for (size_t i = 0; i < m_audioSchemeCards.size(); ++i)
+    {
+        bool const selected = (static_cast<int>(i) == activeIdx);
+        if (m_audioSchemeCards[i])
+        {
+            m_audioSchemeCards[i].Background(Ui::Brush(selected ? surfaceSolid : p.Tile));
+            m_audioSchemeCards[i].BorderBrush(Ui::Brush(selected ? p.Ink : Ui::Rgba(0, 0, 0, 0)));
+        }
+        if (m_audioSchemeChecks[i])
+        {
+            m_audioSchemeChecks[i].Visibility(selected ? Visibility::Visible : Visibility::Collapsed);
+        }
+    }
+
+    if (m_showAudioInTrayToggle.Root())
+    {
+        bool const showInTray = m_hasSnapshot ? m_snapshot.showAudioMixerInPanel : Config::ShowAudioMixerInPanel();
+        m_showAudioInTrayToggle.SetIsOn(showInTray, false);
+    }
+
+    if (m_autoSpeakerAecToggle.Root())
+    {
+        bool const aecOn = m_hasSnapshot ? m_snapshot.autoSpeakerAecEnabled : Config::AutoSpeakerAecEnabled();
+        m_autoSpeakerAecToggle.SetIsOn(aecOn, false);
+    }
+
+    if (m_audioAecSubHost)
+    {
+        m_audioAecSubHost.Children().Clear();
+        bool const aecLive = m_hasSnapshot && m_snapshot.aecCurrentlyActive;
+        if (aecLive)
+        {
+            XamlEllipse dot;
+            dot.Width(6.0);
+            dot.Height(6.0);
+            dot.Fill(Ui::Brush(p.Jade));
+            dot.VerticalAlignment(VerticalAlignment::Center);
+            m_audioAecSubHost.Children().Append(dot);
+
+            TextBlock tb;
+            tb.Text(L"运行中");
+            tb.FontSize(12.0);
+            tb.FontWeight(FontWeights::Medium());
+            tb.Foreground(Ui::Brush(p.JadeText));
+            m_audioAecSubHost.Children().Append(tb);
+        }
+        else
+        {
+            TextBlock tb;
+            tb.Text(L"外放扬声器时自动开启");
+            tb.FontSize(12.0);
+            tb.Foreground(Ui::Brush(p.Titanium));
+            tb.TextWrapping(TextWrapping::Wrap);
+            m_audioAecSubHost.Children().Append(tb);
+        }
+    }
+
+    bool const hasVmicName = m_hasSnapshot && (m_snapshot.localVirtualMicName[0] != '\0');
+    if (m_audioVmicSubHost)
+    {
+        m_audioVmicSubHost.Children().Clear();
+        if (hasVmicName)
+        {
+            XamlEllipse dot;
+            dot.Width(6.0);
+            dot.Height(6.0);
+            dot.Fill(Ui::Brush(p.Jade));
+            dot.VerticalAlignment(VerticalAlignment::Center);
+            m_audioVmicSubHost.Children().Append(dot);
+
+            TextBlock tb;
+            tb.Text(hstring(Util::Utf8ToWide(m_snapshot.localVirtualMicName) + L" 已就绪"));
+            tb.FontSize(12.0);
+            tb.FontWeight(FontWeights::Medium());
+            tb.Foreground(Ui::Brush(p.JadeText));
+            m_audioVmicSubHost.Children().Append(tb);
+        }
+        else
+        {
+            TextBlock tb;
+            tb.Text(L"未检测到驱动");
+            tb.FontSize(12.0);
+            tb.Foreground(Ui::Brush(p.Titanium));
+            m_audioVmicSubHost.Children().Append(tb);
+        }
+    }
+    if (m_audioVmicGetBtn)
+    {
+        m_audioVmicGetBtn.Visibility(hasVmicName ? Visibility::Collapsed : Visibility::Visible);
+    }
+
+    if (m_volumeKeyToggle.Root())
+    {
+        m_volumeKeyToggle.SetIsOn(Config::EffectiveCaptureVolumeKeys(), false);
+    }
+    if (m_volumeKeyErrorText)
+    {
+        m_volumeKeyErrorText.Visibility(Visibility::Collapsed);
+    }
+}
+
+// ============================================================================
+// 页签 4：通用与快捷键（3 张独立 AirCard，即时生效）
 // ============================================================================
 
 void SettingsWindow::RebuildGeneralPane()
@@ -5430,102 +5890,19 @@ void SettingsWindow::RebuildGeneralPane()
     }
 
     // ========================================================================
-    // 分组 2：快捷键与音量
+    // 分组 2：亮度快捷键
     // ========================================================================
-    m_generalStack.Children().Append(makeGroupHeader(L"快捷键与音量"));
+    m_generalStack.Children().Append(makeGroupHeader(L"亮度快捷键"));
     {
         StackPanel card2;
         card2.Spacing(4.0);
 
-        // 2.1 接管键盘音量键
-        m_volumeKeyToggle = LiquidGlass::InkToggle(p, Config::EffectiveCaptureVolumeKeys(), false);
-        m_volumeKeyToggle.SetAccessibleName(L"接管键盘音量键");
-        m_volumeKeyToggle.OnToggled([this](bool on) {
-            bool applied = !OnCaptureChanged || OnCaptureChanged(on);
-            if (applied && Config::SetCaptureVolumeKeys(on))
-            {
-                if (m_volumeKeyErrorText) m_volumeKeyErrorText.Visibility(Visibility::Collapsed);
-            }
-            else
-            {
-                if (applied && OnCaptureChanged) OnCaptureChanged(!on);
-                m_volumeKeyToggle.SetIsOn(!on, false);
-                if (m_volumeKeyErrorText)
-                {
-                    m_volumeKeyErrorText.Text(L"无法启用或保存音量键接管，请稍后重试。");
-                    m_volumeKeyErrorText.Visibility(Visibility::Visible);
-                }
-            }
-        });
-
-        card2.Children().Append(makeSectionRow(
-            L"\uE767",
-            L"接管键盘音量键",
-            L"",
-            m_volumeKeyToggle.Root()));
-
-        m_volumeKeyErrorText = TextBlock();
-        m_volumeKeyErrorText.FontSize(12.0);
-        m_volumeKeyErrorText.Foreground(Ui::Brush(p.Ember));
-        m_volumeKeyErrorText.TextWrapping(TextWrapping::Wrap);
-        m_volumeKeyErrorText.Margin(Thickness{ 44.0, 2.0, 0.0, 0.0 });
-        m_volumeKeyErrorText.Visibility(Visibility::Collapsed);
-        card2.Children().Append(m_volumeKeyErrorText);
-
-        card2.Children().Append(CreateHairline(p, Thickness{ 44.0, 10.0, 0.0, 10.0 }));
-
-        // 2.2 智能音频输出路由（保留实时默认输出状态，去掉冗余长说明）
-        {
-            StackPanel audioRouteBlock;
-            audioRouteBlock.Spacing(6.0);
-            audioRouteBlock.Margin(Thickness{ 44.0, 0.0, 0.0, 0.0 });
-
-            TextBlock audioRouteTitle;
-            audioRouteTitle.Text(L"智能音频输出路由");
-            audioRouteTitle.FontSize(13.5);
-            audioRouteTitle.FontWeight(FontWeights::Medium());
-            audioRouteTitle.Foreground(Ui::Brush(p.Ink));
-            audioRouteBlock.Children().Append(audioRouteTitle);
-
-            auto curRouteMode = Config::GetAudioVolumeRoutingMode();
-            m_audioRoutingSegment = LiquidGlass::SegmentedCapsule(p, 32.0, true);
-            m_audioRoutingSegment.SetLabels(
-                { L"跟随当前音频输出", L"始终控制光标所在屏" },
-                curRouteMode == AudioVolumeRoutingMode::AlwaysControlCursorMonitor ? 1 : 0);
-            m_audioRoutingSegment.OnSelectionChanged([this](int idx) {
-                auto mode = (idx == 1)
-                    ? AudioVolumeRoutingMode::AlwaysControlCursorMonitor
-                    : AudioVolumeRoutingMode::FollowActiveOutputDevice;
-                Config::SetAudioVolumeRoutingMode(mode);
-                if (OnCommand) OnCommand(TrayProtocol::Command::SetAudioRoutingMode, idx == 1 ? 1 : 0);
-            });
-            audioRouteBlock.Children().Append(m_audioRoutingSegment.Root());
-
-            std::wstring outLine = L"当前默认输出：" + DescribeAudioOutputKind(m_snapshot.audioOutputCategory);
-            if (m_snapshot.audioOutputName[0] != L'\0')
-            {
-                outLine += L" · " + std::wstring(m_snapshot.audioOutputName);
-            }
-            m_audioActiveOutputText = TextBlock();
-            m_audioActiveOutputText.Text(hstring(outLine));
-            m_audioActiveOutputText.FontSize(11.5);
-            m_audioActiveOutputText.FontWeight(FontWeights::Medium());
-            m_audioActiveOutputText.Foreground(Ui::Brush(p.Titanium2));
-            m_audioActiveOutputText.TextWrapping(TextWrapping::Wrap);
-            audioRouteBlock.Children().Append(m_audioActiveOutputText);
-
-            card2.Children().Append(audioRouteBlock);
-        }
-
-        card2.Children().Append(CreateHairline(p, Thickness{ 44.0, 10.0, 0.0, 10.0 }));
-
-        // 2.3 音量与亮度控制目标（单色分段胶囊）
+        // 2.1 亮度控制目标（单色分段胶囊）
         StackPanel mediaTargetBlock;
         mediaTargetBlock.Spacing(8.0);
-        mediaTargetBlock.Margin(Thickness{ 44.0, 0.0, 0.0, 0.0 });
 
         TextBlock mediaTargetTitle;
-        mediaTargetTitle.Text(L"音量与亮度控制目标");
+        mediaTargetTitle.Text(L"亮度控制目标");
         mediaTargetTitle.FontSize(13.5);
         mediaTargetTitle.FontWeight(FontWeights::Medium());
         mediaTargetTitle.Foreground(Ui::Brush(p.Ink));
@@ -5534,11 +5911,11 @@ void SettingsWindow::RebuildGeneralPane()
         m_mediaTargetSegment = LiquidGlass::SegmentedCapsule(p, 34.0, true);
         m_mediaTargetSegment.SetLabels(
             { L"跟随鼠标所在屏幕", L"跟随面板当前选中", L"全部同步" },
-            MediaTargetModeToSegmentIndex(m_hotkeyConfig.volumeTarget.mode));
+            MediaTargetModeToSegmentIndex(m_hotkeyConfig.brightnessTarget.mode));
         m_mediaTargetSegment.OnSelectionChanged([this](int idx) {
             auto mode = SegmentIndexToMediaTargetMode(idx);
-            m_hotkeyConfig.volumeTarget.mode = mode;
             m_hotkeyConfig.brightnessTarget.mode = mode;
+            m_hotkeyConfig.volumeTarget.mode = mode;
             Config::SaveHotkeys(m_hotkeyConfig);
             if (OnCommand) OnCommand(TrayProtocol::Command::ReloadHotkeys, 0);
         });
@@ -5548,7 +5925,7 @@ void SettingsWindow::RebuildGeneralPane()
 
         card2.Children().Append(CreateHairline(p, Thickness{ 0.0, 12.0, 0.0, 10.0 }));
 
-        // 2.4 亮度快捷键录制（亮度增加 / 亮度减少）
+        // 2.2 亮度快捷键录制（亮度增加 / 亮度减少）
         StackPanel brightRows;
         brightRows.Spacing(8.0);
         brightRows.Children().Append(makeHotkeyRecorderRow(Hotkeys::HotkeyAction::BrightnessUp, L"\uE706", L"亮度增加"));
@@ -5709,31 +6086,12 @@ void SettingsWindow::SyncGeneralControlsFromConfig()
         }
     }
 
-    bool captureOn = Config::EffectiveCaptureVolumeKeys();
-    m_volumeKeyToggle.SetIsOn(captureOn, false);
-    if (m_volumeKeyErrorText)
-    {
-        m_volumeKeyErrorText.Visibility(Visibility::Collapsed);
-    }
-
     m_hotkeyConfig = Config::LoadHotkeys();
-    m_mediaTargetSegment.SetSelectedIndex(MediaTargetModeToSegmentIndex(m_hotkeyConfig.volumeTarget.mode), false);
+    m_mediaTargetSegment.SetSelectedIndex(MediaTargetModeToSegmentIndex(m_hotkeyConfig.brightnessTarget.mode), false);
 
     if (m_localSeamWarpToggle.Root())
     {
         m_localSeamWarpToggle.SetIsOn(Config::LocalSeamWarpEnabled(), false);
-    }
-    auto routeMode = Config::GetAudioVolumeRoutingMode();
-    m_audioRoutingSegment.SetSelectedIndex(
-        routeMode == AudioVolumeRoutingMode::AlwaysControlCursorMonitor ? 1 : 0, false);
-    if (m_audioActiveOutputText)
-    {
-        std::wstring outLine = L"当前默认输出：" + DescribeAudioOutputKind(m_snapshot.audioOutputCategory);
-        if (m_snapshot.audioOutputName[0] != L'\0')
-        {
-            outLine += L" · " + std::wstring(m_snapshot.audioOutputName);
-        }
-        m_audioActiveOutputText.Text(hstring(outLine));
     }
     m_debugLogToggle.SetIsOn(Config::DebugLoggingEnabled(), false);
     RefreshHotkeyRecorderVisuals();

@@ -70,7 +70,7 @@
     <ClCompile>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
-      <AdditionalIncludeDirectories>$(ProjectDir);$(GeneratedFilesDir);$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir);$(ProjectDir)..\third_party\webrtc_aec3\include;$(GeneratedFilesDir);$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <AdditionalOptions>/utf-8 /permissive- %(AdditionalOptions)</AdditionalOptions>
       <LanguageStandard>stdcpp20</LanguageStandard>
       <ConformanceMode>true</ConformanceMode>
@@ -83,7 +83,7 @@
       <SubSystem>Windows</SubSystem>
       <DelayLoadDLLs>dbghelp.dll;d2d1.dll;dwrite.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>windowsapp.lib;d2d1.lib;dwrite.lib;gdi32.lib;gdiplus.lib;dwmapi.lib;shell32.lib;shlwapi.lib;advapi32.lib;user32.lib;comctl32.lib;bcrypt.lib;ws2_32.lib;iphlpapi.lib;ole32.lib;oleaut32.lib;uuid.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>windowsapp.lib;d2d1.lib;dwrite.lib;gdi32.lib;gdiplus.lib;dwmapi.lib;shell32.lib;shlwapi.lib;advapi32.lib;user32.lib;comctl32.lib;bcrypt.lib;ws2_32.lib;iphlpapi.lib;ole32.lib;oleaut32.lib;uuid.lib;mmdevapi.lib;avrt.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <Manifest>
       <AdditionalManifestFiles>app.manifest</AdditionalManifestFiles>
@@ -129,7 +129,13 @@
     <ClInclude Include="AlphaDimmingOverlay.h" />
     <ClInclude Include="AppLogger.h" />
     <ClInclude Include="AppState.h" />
+    <ClInclude Include="AudioDspPipeline.h" />
+    <ClInclude Include="AudioMixerDeckControl.h" />
+    <ClInclude Include="AudioMixerEngine.h" />
+    <ClInclude Include="AudioMixerProtocol.h" />
     <ClInclude Include="AudioOutputMonitor.h" />
+    <ClInclude Include="AudioRouterThumbnails.h" />
+    <ClInclude Include="..\third_party\webrtc_aec3\include\midisplay_aec3.h" />
     <ClInclude Include="BleClient.h" />
     <ClInclude Include="BleProtocol.h" />
     <ClInclude Include="BrightnessScreenOff.h" />
@@ -181,6 +187,7 @@
     <ClCompile Include="TrayHost.cpp" />
     <ClCompile Include="App.cpp" />
     <ClCompile Include="ContextMenuWindow.cpp" />
+    <ClCompile Include="AudioMixerDeckControl.cpp" />
     <ClCompile Include="MainWindow.cpp" />
     <ClCompile Include="SettingsWindow.cpp" />
     <ClCompile Include="VolumeHud.cpp" />
@@ -197,6 +204,12 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="AppState.cpp" />
+    <ClCompile Include="AudioMixerEngine.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\third_party\webrtc_aec3\src\midisplay_aec3.cc">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="BleClient.cpp" />
     <ClCompile Include="ClipboardAndFileSync.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>

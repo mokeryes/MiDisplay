@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 enum SettingsPane: String, CaseIterable, Identifiable {
     case monitors
     case synergy
+    case audio
     case general
 
     var id: String { rawValue }
@@ -13,6 +14,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         switch self {
         case .monitors: return "显示器与排列"
         case .synergy: return "多机协同"
+        case .audio: return "音频输入输出"
         case .general: return "通用与快捷键"
         }
     }
@@ -21,6 +23,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         switch self {
         case .monitors: return "MiDisplay — 显示器与排列"
         case .synergy: return "MiDisplay — 多机协同"
+        case .audio: return "MiDisplay — 音频输入输出"
         case .general: return "MiDisplay — 通用与快捷键"
         }
     }
@@ -39,7 +42,11 @@ final class SettingsPanelController: NSObject, NSWindowDelegate {
         let view = SettingsView(state: state) { [weak self] pane in
             self?.window?.title = pane.windowTitle
         }
+        let initialPane = SettingsPane(
+            rawValue: UserDefaults.standard.string(forKey: "MonitorSwitch.lastSettingsPane") ?? ""
+        ) ?? .monitors
         if let window {
+            window.title = initialPane.windowTitle
             window.setContentSize(Self.windowSize)
             window.contentView = NSHostingView(rootView: view)
             window.makeKeyAndOrderFront(nil)
@@ -52,7 +59,7 @@ final class SettingsPanelController: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        newWindow.title = SettingsPane.monitors.windowTitle
+        newWindow.title = initialPane.windowTitle
         newWindow.titlebarAppearsTransparent = true
         newWindow.titleVisibility = .hidden
         newWindow.isMovableByWindowBackground = true
@@ -221,6 +228,8 @@ struct SettingsView: View {
                             activePaneBinding.wrappedValue = .monitors
                         }
                     )
+                case .audio:
+                    AudioSettingsPaneView(state: state)
                 case .general:
                     generalPaneView
                 }
@@ -233,6 +242,9 @@ struct SettingsView: View {
         .tint(palette.ink)
         .frame(width: 780, height: 640)
         .onAppear {
+            if let persisted = SettingsPane(rawValue: savedPaneRaw), persisted != currentPane {
+                currentPane = persisted
+            }
             onPaneChange(activePane)
             state.refreshVolumeKeyCapture()
             state.refreshSystemDisplays()
@@ -244,6 +256,12 @@ struct SettingsView: View {
                 if state.lanDiscoveredAddresses.isEmpty {
                     state.scanLanForAdbMonitors()
                 }
+            }
+        }
+        .onChange(of: savedPaneRaw) { newRaw in
+            if let pane = SettingsPane(rawValue: newRaw), pane != currentPane {
+                currentPane = pane
+                onPaneChange(pane)
             }
         }
         .onChange(of: state.systemDisplays) { _ in
@@ -275,7 +293,7 @@ struct SettingsView: View {
             ) { pane in
                 pane.title
             }
-            .frame(width: 360)
+            .frame(width: 496)
 
             Spacer(minLength: 0)
         }
@@ -2325,7 +2343,7 @@ struct SettingsView: View {
 
     private var generalPaneView: some View {
         let p = palette
-        let needsAccessibility = state.wantsMediaKeyTap && !state.volumeTapActive
+        let needsAccessibility = state.captureBrightnessKeys && !state.volumeTapActive
         let needsLoginApproval = state.launchAtLoginStatus.requiresApproval
         let hasUpdateAvailable: Bool = {
             if case .available = state.updateState { return true }
@@ -2428,9 +2446,9 @@ struct SettingsView: View {
                     }
                 }
 
-                // 分组 2：快捷键与音量
+                // 分组 2：亮度快捷键
                 VStack(alignment: .leading, spacing: 10) {
-                    AirSectionHeader(title: "快捷键与音量", size: 17)
+                    AirSectionHeader(title: "亮度快捷键", size: 17)
                         .padding(.horizontal, 4)
 
                     AirCard {
@@ -2466,63 +2484,7 @@ struct SettingsView: View {
                                 }
                             }
 
-                            Rectangle()
-                                .fill(p.hairline)
-                                .frame(height: 0.5)
-                                .padding(.leading, 44)
-
-                            HStack(spacing: 12) {
-                                AirIconWell(systemImage: "speaker.wave.2")
-                                Text("接管键盘音量键（静音 / 音量 ±）")
-                                    .font(.system(size: 14, weight: .medium))
-                                    .foregroundStyle(p.ink)
-                                Spacer(minLength: 12)
-                                InkToggle(isOn: $state.captureVolumeKeys)
-                            }
-
-                            if !state.controllers.isEmpty || !state.externalControllers.isEmpty {
-                                HStack(spacing: 12) {
-                                    Text("音量键控制目标")
-                                        .font(.system(size: 13.5, weight: .medium))
-                                        .foregroundStyle(p.titanium)
-                                        .padding(.leading, 44)
-                                    Spacer()
-                                    Picker("", selection: volumeTargetTagBinding) {
-                                        Text("跟随鼠标所在屏幕").tag("cursor")
-                                        Text("跟随面板当前选中").tag("selected")
-                                        ForEach(state.controllers) { controller in
-                                            Text("固定：\(state.resolvedMonitorName(for: controller))").tag("monitor:\(controller.id.uuidString)")
-                                        }
-                                        ForEach(state.externalControllers) { ext in
-                                            Text("固定：\(ext.displayName)").tag("monitor:\(ext.id.uuidString)")
-                                        }
-                                    }
-                                    .labelsHidden()
-                                    .frame(width: 220)
-                                }
-                            }
-
-                            HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("智能音频输出路由")
-                                        .font(.system(size: 13.5, weight: .medium))
-                                        .foregroundStyle(p.titanium)
-                                    Text(activeAudioOutputSummary)
-                                        .font(.system(size: 11.5))
-                                        .foregroundStyle(p.titanium2)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                                .padding(.leading, 44)
-                                Spacer(minLength: 10)
-                                Picker("", selection: $state.audioVolumeRoutingMode) {
-                                    Text("跟随当前音频输出设备").tag(AudioVolumeRoutingMode.followActiveOutputDevice)
-                                    Text("始终控制光标所在显示器").tag(AudioVolumeRoutingMode.alwaysControlCursorMonitor)
-                                }
-                                .labelsHidden()
-                                .frame(width: 220)
-                            }
-
-                            if state.wantsMediaKeyTap {
+                            if state.captureBrightnessKeys {
                                 Rectangle()
                                     .fill(p.hairline)
                                     .frame(height: 0.5)
@@ -2558,30 +2520,6 @@ struct SettingsView: View {
         .softTopScrollEdge()
     }
 
-    private var activeAudioOutputSummary: String {
-        guard let output = state.activeAudioOutput else {
-            return "未检测到默认音频输出设备；跟随模式下蓝牙耳机或内置扬声器活跃时自动放行系统音量键"
-        }
-        let transportLabel: String = {
-            switch output.transport {
-            case .hdmi: return "HDMI 显示器音频"
-            case .displayPort: return "DisplayPort 显示器音频"
-            case .thunderbolt: return "Thunderbolt 显示器音频"
-            case .bluetooth: return "蓝牙音频"
-            case .usb: return "USB 音频设备"
-            case .builtIn: return "内置扬声器 / 耳机"
-            case .virtual: return "虚拟音频设备"
-            case .unknown: return "其他音频设备"
-            }
-        }()
-        if state.audioVolumeRoutingMode == .followActiveOutputDevice {
-            return output.isExternalDisplayAudio
-                ? "当前输出：\(transportLabel)（已自动接管外接显示器音量）"
-                : "当前输出：\(transportLabel)（自动放行 macOS 原生音量键）"
-        }
-        return "当前输出：\(transportLabel)（已强制控制光标所在显示器音量）"
-    }
-
     private var brightnessTargetTagBinding: Binding<String> {
         Binding<String>(
             get: {
@@ -2599,28 +2537,6 @@ struct SettingsView: View {
                 } else if tag.hasPrefix("monitor:"),
                           let uuid = UUID(uuidString: String(tag.dropFirst("monitor:".count))) {
                     state.brightnessKeyTarget = .monitor(uuid)
-                }
-            }
-        )
-    }
-
-    private var volumeTargetTagBinding: Binding<String> {
-        Binding<String>(
-            get: {
-                switch state.volumeKeyTarget {
-                case .cursor: return "cursor"
-                case .selected: return "selected"
-                case .monitor(let id): return "monitor:\(id.uuidString)"
-                }
-            },
-            set: { tag in
-                if tag == "cursor" {
-                    state.volumeKeyTarget = .cursor
-                } else if tag == "selected" {
-                    state.volumeKeyTarget = .selected
-                } else if tag.hasPrefix("monitor:"),
-                          let uuid = UUID(uuidString: String(tag.dropFirst("monitor:".count))) {
-                    state.volumeKeyTarget = .monitor(uuid)
                 }
             }
         )

@@ -45,6 +45,13 @@ namespace
     struct ContextMenuExtras
     {
         Border extraCard{ nullptr };
+        Border audioDivider{ nullptr };
+        Border audioRow{ nullptr };
+        Border audioIconHost{ nullptr };
+        TextBlock audioRowTitle{ nullptr };
+        LiquidGlass::InkToggle audioToggle{};
+        bool audioRowHovered{ false };
+
         Border calibrationRow{ nullptr };
         Border calibrationIconHost{ nullptr };
         TextBlock calibrationTitle{ nullptr };
@@ -391,7 +398,7 @@ void ContextMenuWindow::BuildUi()
         L"物理屏幕对应",
         m_state.showDisplayCard,
         0.0,
-        innerCardRadius - 1.0,
+        0.0,
         [this] {
             bool next = !m_displayToggle.IsOn();
             m_displayToggle.SetIsOn(next, false);
@@ -400,11 +407,37 @@ void ContextMenuWindow::BuildUi()
         });
     moduleRows.Children().Append(m_displayRow);
 
+    auto& extras = ExtraWidgetsMap()[this];
+    extras.audioDivider = Border();
+    extras.audioDivider.Height(1.0);
+    extras.audioDivider.Margin(Thickness{ 52.0, 0.0, 12.0, 0.0 });
+    extras.audioDivider.HorizontalAlignment(HorizontalAlignment::Stretch);
+    moduleRows.Children().Append(extras.audioDivider);
+
+    buildModuleRow(
+        extras.audioRow,
+        extras.audioIconHost,
+        extras.audioRowTitle,
+        extras.audioToggle,
+        extras.audioRowHovered,
+        L"音频路由",
+        m_state.showAudioMixerInPanel,
+        0.0,
+        innerCardRadius - 1.0,
+        [this] {
+            auto it = ExtraWidgetsMap().find(this);
+            if (it == ExtraWidgetsMap().end()) return;
+            bool next = !it->second.audioToggle.IsOn();
+            it->second.audioToggle.SetIsOn(next, false);
+            UpdateEnabledCountText(m_pictureToggle.IsOn(), m_displayToggle.IsOn());
+            m_send(TrayProtocol::Command::SetShowAudioMixer, next ? 1 : 0);
+        });
+    moduleRows.Children().Append(extras.audioRow);
+
     m_moduleCard = LiquidGlass::CreateAirCard(moduleRows, m_palette, innerCardRadius, 0.0);
     m_contentStack.Children().Append(m_moduleCard);
 
     // 2b. Level 1 · 实屏标尺校准与多机协同入口 AirCard
-    auto& extras = ExtraWidgetsMap()[this];
     StackPanel extraRows;
     extraRows.Spacing(0.0);
 
@@ -774,6 +807,13 @@ void ContextMenuWindow::ApplyPalette()
     if (auto it = ExtraWidgetsMap().find(this); it != ExtraWidgetsMap().end())
     {
         auto& extras = it->second;
+        if (extras.audioDivider) extras.audioDivider.Background(Ui::Brush(m_palette.Hairline));
+        if (extras.audioIconHost)
+        {
+            extras.audioIconHost.Child(LiquidGlass::CreateAirIconWell(L"\uE767", m_palette, 30.0, 13.5, 8.0));
+        }
+        if (extras.audioRowTitle) extras.audioRowTitle.Foreground(Ui::Brush(m_palette.Ink));
+        extras.audioToggle.ApplyPalette(m_palette);
         LiquidGlass::ApplyAirCardPalette(extras.extraCard, m_palette);
         if (extras.calibrationIconHost)
         {
@@ -814,6 +854,10 @@ void ContextMenuWindow::UpdateRowVisuals()
     if (auto it = ExtraWidgetsMap().find(this); it != ExtraWidgetsMap().end())
     {
         auto const& extras = it->second;
+        if (extras.audioRow)
+        {
+            extras.audioRow.Background(Ui::Brush(extras.audioRowHovered ? hoverBg : transparent));
+        }
         if (extras.calibrationRow)
         {
             extras.calibrationRow.Background(Ui::Brush(
@@ -891,16 +935,21 @@ void ContextMenuWindow::UpdateEnabledCountText(bool pictureOn, bool displayOn)
     {
         return;
     }
+    bool audioOn = m_state.showAudioMixerInPanel;
+    if (auto it = ExtraWidgetsMap().find(this); it != ExtraWidgetsMap().end() && it->second.audioToggle.Root())
+    {
+        audioOn = it->second.audioToggle.IsOn();
+    }
     bool const hasSmart = HasConfiguredSmartMonitor(m_state);
     if (hasSmart)
     {
-        int count = (pictureOn ? 1 : 0) + (displayOn ? 1 : 0);
-        m_enabledCountText.Text(hstring(std::to_wstring(count) + L" / 2"));
+        int count = (pictureOn ? 1 : 0) + (displayOn ? 1 : 0) + (audioOn ? 1 : 0);
+        m_enabledCountText.Text(hstring(std::to_wstring(count) + L" / 3"));
     }
     else
     {
-        int count = displayOn ? 1 : 0;
-        m_enabledCountText.Text(hstring(std::to_wstring(count) + L" / 1"));
+        int count = (displayOn ? 1 : 0) + (audioOn ? 1 : 0);
+        m_enabledCountText.Text(hstring(std::to_wstring(count) + L" / 2"));
     }
 }
 
@@ -919,12 +968,16 @@ void ContextMenuWindow::ApplyState()
     if (m_displayRow)
     {
         m_displayRow.CornerRadius(hasSmart
-            ? CornerRadius{ 0.0, 0.0, innerCardRadius - 1.0, innerCardRadius - 1.0 }
-            : LiquidGlass::UniformRadius(innerCardRadius - 1.0));
+            ? CornerRadius{ 0.0, 0.0, 0.0, 0.0 }
+            : CornerRadius{ innerCardRadius - 1.0, innerCardRadius - 1.0, 0.0, 0.0 });
     }
 
     m_pictureToggle.SetIsOn(m_state.showPictureControls, false);
     m_displayToggle.SetIsOn(m_state.showDisplayCard, false);
+    if (auto it = ExtraWidgetsMap().find(this); it != ExtraWidgetsMap().end())
+    {
+        it->second.audioToggle.SetIsOn(m_state.showAudioMixerInPanel, false);
+    }
     UpdateEnabledCountText(m_state.showPictureControls, m_state.showDisplayCard);
 
     if (auto it = ExtraWidgetsMap().find(this); it != ExtraWidgetsMap().end())

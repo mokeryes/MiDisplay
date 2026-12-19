@@ -143,7 +143,13 @@ final class MonitorController: ObservableObject, Identifiable {
     private var pendingPreviewBacklight: Int?
     private var backlightPreviewTimer: DispatchWorkItem?
 
-    private var lastKnownVolume = -1
+    private var lastKnownVolume = -1 {
+        didSet {
+            if (oldValue < 0) != (lastKnownVolume < 0) {
+                onStateChange?()
+            }
+        }
+    }
     private var volumeHoldUntil = Date.distantPast
     private(set) var isDraggingVolume = false
     private var lastVolumePreviewSentAt: TimeInterval = 0
@@ -188,6 +194,10 @@ final class MonitorController: ObservableObject, Identifiable {
 
     var isBacklightBusy: Bool {
         isDraggingBacklight || backlightDebounceItem != nil || backlightWriteInFlightCount > 0
+    }
+
+    var hasKnownVolume: Bool {
+        lastKnownVolume >= 0
     }
 
     var canHandleVolumeKey: Bool {

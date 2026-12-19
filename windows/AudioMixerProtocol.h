@@ -1,0 +1,2557 @@
+#pragma once
+
+// MiDisplay 跨设备三栏音频混合器 — 纯 C++20 跨平台领域模型、0x40..0x46 JSON 编解码与 MDA1 UDP 媒体帧。
+// 零 Win32 强依赖，可在 macOS clang++ -std=c++20 -Wall -Wextra -Werror 与 Windows MSVC /std:c++20 /W4 下零警告编译。
+
+#include "LanScanner.h"
+#include "PeerProtocol.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace AudioMixer
+{
+    // =========================================================================
+    // 1. 常量与领域枚举（与 macOS AudioMixerModels.swift 100% 镜像）
+    // =========================================================================
+
+    inline constexpr size_t kUdpHeaderBytes = 32;
+    inline constexpr size_t kSessionKeyBytes = 16;
+    inline constexpr size_t kMaxUnfragmentedUdpBytes = 1280;
+    inline constexpr uint8_t kAudioMediaVersion = 1;
+    inline constexpr uint32_t kDefaultSampleRateHz = 48000;
+    inline constexpr uint16_t kDefaultFrameSamples5ms = 240;
+    inline constexpr uint16_t kDefaultFrameSamples10ms = 480;
+
+    inline constexpr int kDefaultMicRestoreVolume = 70;
+    inline constexpr int kDefaultHostRestoreVolume = 60;
+    inline constexpr int kDefaultOutputRestoreVolume = 40;
+
+    enum class AudioEndpointKind : int
+    {
+        BuiltInMic = 0,
+        HeadsetMic = 1,
+        ExternalMic = 2,
+        BuiltInSpeaker = 3,
+        Headphones = 4,
+        ExternalSpeaker = 5,
+        DisplaySpeaker = 6,
+    };
+
+    inline constexpr std::string_view ToString(AudioEndpointKind kind) noexcept
+    {
+        switch (kind)
+        {
+        case AudioEndpointKind::BuiltInMic: return "builtInMic";
+        case AudioEndpointKind::HeadsetMic: return "headsetMic";
+        case AudioEndpointKind::ExternalMic: return "externalMic";
+        case AudioEndpointKind::BuiltInSpeaker: return "builtInSpeaker";
+        case AudioEndpointKind::Headphones: return "headphones";
+        case AudioEndpointKind::ExternalSpeaker: return "externalSpeaker";
+        case AudioEndpointKind::DisplaySpeaker: return "displaySpeaker";
+        }
+        return "builtInSpeaker";
+    }
+
+    inline std::optional<AudioEndpointKind> ParseAudioEndpointKind(std::string_view s) noexcept
+    {
+        if (s == "builtInMic") return AudioEndpointKind::BuiltInMic;
+        if (s == "headsetMic") return AudioEndpointKind::HeadsetMic;
+        if (s == "externalMic") return AudioEndpointKind::ExternalMic;
+        if (s == "builtInSpeaker") return AudioEndpointKind::BuiltInSpeaker;
+        if (s == "headphones") return AudioEndpointKind::Headphones;
+        if (s == "externalSpeaker") return AudioEndpointKind::ExternalSpeaker;
+        if (s == "displaySpeaker") return AudioEndpointKind::DisplaySpeaker;
+        return std::nullopt;
+    }
+
+    inline constexpr bool IsPersonalHeadphoneOutput(AudioEndpointKind kind) noexcept
+    {
+        return kind == AudioEndpointKind::Headphones;
+    }
+
+    inline constexpr bool IsLoudspeakerOutput(AudioEndpointKind kind) noexcept
+    {
+        return kind == AudioEndpointKind::BuiltInSpeaker
+            || kind == AudioEndpointKind::ExternalSpeaker
+            || kind == AudioEndpointKind::DisplaySpeaker;
+    }
+
+    // 统一收音接收开关默认值：缺失键一律返回 true，避免多处默认值分裂导致虚拟麦未启动
+    inline bool ResolveMicReceiveEnabled(
+        std::map<std::string, bool> const& micReceivers,
+        std::string const& hostId)
+    {
+        auto const it = micReceivers.find(hostId);
+        return (it != micReceivers.end()) ? it->second : true;
+    }
+
+    // 固定物理归属分组排序：发声设备种类固定优先级（完全不依赖 muted/volume/isActive）
+    inline constexpr int OutputKindSortRank(AudioEndpointKind kind) noexcept
+    {
+        switch (kind)
+        {
+        case AudioEndpointKind::BuiltInSpeaker:  return 0;
+        case AudioEndpointKind::Headphones:      return 1;
+        case AudioEndpointKind::DisplaySpeaker:  return 2;
+        case AudioEndpointKind::ExternalSpeaker: return 3;
+        case AudioEndpointKind::BuiltInMic:
+        case AudioEndpointKind::HeadsetMic:
+        case AudioEndpointKind::ExternalMic:
+            return 4;
+        }
+        return 5;
+    }
+
+    inline int CompareAsciiCaseInsensitive(std::string_view a, std::string_view b) noexcept
+    {
+        size_t const n = (std::min)(a.size(), b.size());
+        for (size_t i = 0; i < n; ++i)
+        {
+            unsigned char ca = static_cast<unsigned char>(a[i]);
+            unsigned char cb = static_cast<unsigned char>(b[i]);
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+            if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
+            if (ca != cb)
+            {
+                return (ca < cb) ? -1 : 1;
+            }
+        }
+        if (a.size() != b.size())
+        {
+            return (a.size() < b.size()) ? -1 : 1;
+        }
+        return 0;
+    }
+
+    enum class OutputGainControlMode : int
+    {
+        OsEndpointHardware = 0,
+        SmartMonitorBleAdb = 1,
+        DdcHardwareVcp62 = 2,
+        PureSoftwareDigital = 3,
+    };
+
+    inline constexpr std::string_view ToString(OutputGainControlMode mode) noexcept
+    {
+        switch (mode)
+        {
+        case OutputGainControlMode::OsEndpointHardware: return "osEndpointHardware";
+        case OutputGainControlMode::SmartMonitorBleAdb: return "smartMonitorBleAdb";
+        case OutputGainControlMode::DdcHardwareVcp62: return "ddcHardwareVcp62";
+        case OutputGainControlMode::PureSoftwareDigital: return "pureSoftwareDigital";
+        }
+        return "osEndpointHardware";
+    }
+
+    inline std::optional<OutputGainControlMode> ParseOutputGainControlMode(std::string_view s) noexcept
+    {
+        if (s == "osEndpointHardware") return OutputGainControlMode::OsEndpointHardware;
+        if (s == "smartMonitorBleAdb") return OutputGainControlMode::SmartMonitorBleAdb;
+        if (s == "ddcHardwareVcp62") return OutputGainControlMode::DdcHardwareVcp62;
+        if (s == "pureSoftwareDigital") return OutputGainControlMode::PureSoftwareDigital;
+        return std::nullopt;
+    }
+
+    enum class AudioStreamKind : uint8_t
+    {
+        HostSystemAudio = 0x01,
+        GlobalActiveMic = 0x02,
+    };
+
+    enum class AudioCodecKind : uint8_t
+    {
+        Pcm16Le48k = 0,
+        Opus48k = 1,
+        Pcm24Reserved = 2,
+    };
+
+    // =========================================================================
+    // 2. 核心领域结构体
+    // =========================================================================
+
+    inline std::string MakeDeviceGlobalId(std::string_view hostId, std::string_view platformUid)
+    {
+        std::string out;
+        out.reserve(hostId.size() + 2 + platformUid.size());
+        out.append(hostId);
+        out.append("::");
+        out.append(platformUid);
+        return out;
+    }
+
+    // FNV-1a 32-bit 非零短主机 ID（0 时回退为 1）
+    inline constexpr uint32_t DeriveHostShortId(std::string_view hostId) noexcept
+    {
+        uint32_t hash = 2166136261u;
+        for (char c : hostId)
+        {
+            hash ^= static_cast<uint8_t>(c);
+            hash *= 16777619u;
+        }
+        return hash == 0u ? 1u : hash;
+    }
+
+    struct AudioEndpointDescriptor
+    {
+        std::string globalId;
+        std::string hostId;
+        std::string hostShortName;
+        std::string platformUid;
+        std::string displayName;
+        bool isInput{ false };
+        AudioEndpointKind kind{ AudioEndpointKind::BuiltInSpeaker };
+        OutputGainControlMode gainMode{ OutputGainControlMode::OsEndpointHardware };
+        std::optional<std::string> linkedDisplayKey;
+        bool isOnline{ true };
+        bool isSuspendedByDisconnect{ false };
+
+        bool operator==(AudioEndpointDescriptor const&) const = default;
+    };
+
+    // 按物理连接归属主机固定分组与稳定排序（完全不依赖 muted / volume / isActive）
+    // - 主机分组：本机（hostId == localHostId）排第 0 组；对端主机按 hostShortName（ASCII 忽略大小写）-> hostId 升序
+    // - 发声设备组内：OutputKindSortRank(kind) -> displayName（ASCII 忽略大小写）-> platformUid -> globalId
+    // - 麦克风组内：displayName（ASCII 忽略大小写）-> platformUid -> globalId
+    inline bool CompareEndpointsByHostAndKind(
+        AudioEndpointDescriptor const& a,
+        AudioEndpointDescriptor const& b,
+        std::string_view localHostId) noexcept
+    {
+        bool const aLocal = (!localHostId.empty() && a.hostId == localHostId);
+        bool const bLocal = (!localHostId.empty() && b.hostId == localHostId);
+        if (aLocal != bLocal)
+        {
+            return aLocal;
+        }
+        if (!aLocal && a.hostId != b.hostId)
+        {
+            int const hostNameCmp = CompareAsciiCaseInsensitive(a.hostShortName, b.hostShortName);
+            if (hostNameCmp != 0)
+            {
+                return hostNameCmp < 0;
+            }
+            return a.hostId < b.hostId;
+        }
+
+        if (!a.isInput && !b.isInput)
+        {
+            int const rankA = OutputKindSortRank(a.kind);
+            int const rankB = OutputKindSortRank(b.kind);
+            if (rankA != rankB)
+            {
+                return rankA < rankB;
+            }
+        }
+        else if (a.isInput != b.isInput)
+        {
+            return a.isInput;
+        }
+
+        int const nameCmp = CompareAsciiCaseInsensitive(a.displayName, b.displayName);
+        if (nameCmp != 0)
+        {
+            return nameCmp < 0;
+        }
+        if (a.platformUid != b.platformUid)
+        {
+            return a.platformUid < b.platformUid;
+        }
+        return a.globalId < b.globalId;
+    }
+
+    inline void SortEndpointsByPhysicalHostStable(
+        std::vector<AudioEndpointDescriptor>& endpoints,
+        std::string_view localHostId)
+    {
+        std::stable_sort(
+            endpoints.begin(),
+            endpoints.end(),
+            [localHostId](AudioEndpointDescriptor const& a, AudioEndpointDescriptor const& b) noexcept {
+                return CompareEndpointsByHostAndKind(a, b, localHostId);
+            });
+    }
+
+    struct EntityVersionStamp
+    {
+        uint64_t lamportSeq{ 0 };
+        std::string writerHostId;
+
+        bool operator==(EntityVersionStamp const&) const = default;
+
+        bool operator<(EntityVersionStamp const& rhs) const noexcept
+        {
+            if (lamportSeq != rhs.lamportSeq)
+            {
+                return lamportSeq < rhs.lamportSeq;
+            }
+            return writerHostId < rhs.writerHostId;
+        }
+
+        bool operator>(EntityVersionStamp const& rhs) const noexcept { return rhs < *this; }
+        bool operator<=(EntityVersionStamp const& rhs) const noexcept { return !(rhs < *this); }
+        bool operator>=(EntityVersionStamp const& rhs) const noexcept { return !(*this < rhs); }
+    };
+
+    struct VolumeMuteState
+    {
+        int volume{ 50 };
+        int preMuteVolume{ 50 };
+        bool muted{ false };
+        EntityVersionStamp stamp{};
+
+        bool operator==(VolumeMuteState const&) const = default;
+    };
+
+    struct DistributedAudioMixerState
+    {
+        std::optional<std::string> activeMicGlobalId;
+        EntityVersionStamp activeMicSelectionStamp{};
+        std::map<std::string, VolumeMuteState> micStates;
+        std::map<std::string, bool> micReceivers;
+        std::map<std::string, EntityVersionStamp> micReceiverStamps;
+        std::map<std::string, VolumeMuteState> hostSources;
+        std::map<std::string, VolumeMuteState> outputDevices;
+        std::map<std::string, std::vector<std::string>> outputRoutes;
+        std::map<std::string, EntityVersionStamp> outputRouteStamps;
+        std::vector<std::string> lastActiveOutputSet;
+
+        bool operator==(DistributedAudioMixerState const&) const = default;
+    };
+
+    // 规范化单台输出设备接入的主机 ID 列表：去首尾空白、过滤空串、去重、ASCII 升序
+    inline std::vector<std::string> NormalizeRoutedHostIds(std::vector<std::string> const& rawHostIds)
+    {
+        std::vector<std::string> out;
+        out.reserve(rawHostIds.size());
+        for (auto const& raw : rawHostIds)
+        {
+            size_t start = 0u;
+            size_t end = raw.size();
+            while (start < end
+                && (raw[start] == ' ' || raw[start] == '\t' || raw[start] == '\r'
+                    || raw[start] == '\n' || raw[start] == '\v' || raw[start] == '\f'))
+            {
+                ++start;
+            }
+            while (end > start
+                && (raw[end - 1u] == ' ' || raw[end - 1u] == '\t' || raw[end - 1u] == '\r'
+                    || raw[end - 1u] == '\n' || raw[end - 1u] == '\v' || raw[end - 1u] == '\f'))
+            {
+                --end;
+            }
+            if (start < end)
+            {
+                out.emplace_back(raw.data() + start, end - start);
+            }
+        }
+        std::sort(out.begin(), out.end());
+        out.erase(std::unique(out.begin(), out.end()), out.end());
+        return out;
+    }
+
+    // =========================================================================
+    // 3. 乘法级联防双重衰减拆分算子、液态手势数学与状态机
+    // =========================================================================
+
+    struct CascadeGainSplit
+    {
+        float digitalStreamMultiplier{ 0.0f };
+        int hardwareTargetPercent{ 100 };
+        bool hardwareMuted{ false };
+        float effectiveAcousticPercent{ 0.0f };
+    };
+
+    inline CascadeGainSplit ComputeCascadeGainSplit(
+        int hostVol,
+        bool hostMuted,
+        int outputVol,
+        bool outputMuted,
+        OutputGainControlMode gainMode) noexcept
+    {
+        int const clampedHost = std::clamp(hostVol, 0, 100);
+        int const clampedOut = std::clamp(outputVol, 0, 100);
+        float const hostRatio = hostMuted ? 0.0f : static_cast<float>(clampedHost) / 100.0f;
+        float const outRatio = outputMuted ? 0.0f : static_cast<float>(clampedOut) / 100.0f;
+
+        CascadeGainSplit res{};
+        res.effectiveAcousticPercent = hostRatio * outRatio * 100.0f;
+        res.hardwareMuted = outputMuted;
+
+        if (gainMode == OutputGainControlMode::PureSoftwareDigital)
+        {
+            res.hardwareTargetPercent = 100;
+            res.digitalStreamMultiplier = hostRatio * outRatio;
+        }
+        else
+        {
+            res.hardwareTargetPercent = clampedOut;
+            res.digitalStreamMultiplier = outputMuted ? 0.0f : hostRatio;
+        }
+        return res;
+    }
+
+    struct LiquidScrubMath
+    {
+        static constexpr double kDragThresholdPt = 5.0;
+
+        struct ScrubSample
+        {
+            bool isDragging{ false };
+            int nextVolume{ 0 };
+            bool muted{ false };
+        };
+
+        static ScrubSample ComputeMove(
+            double deltaX,
+            double tileWidth,
+            int startVolume,
+            bool wasDragging) noexcept
+        {
+            int const clampedStart = std::clamp(startVolume, 0, 100);
+            bool const dragging = wasDragging || (std::fabs(deltaX) >= kDragThresholdPt);
+            if (!dragging)
+            {
+                return ScrubSample{ false, clampedStart, clampedStart <= 0 };
+            }
+            double const span = std::max(100.0, 0.85 * tileWidth);
+            double const raw = static_cast<double>(clampedStart) + (deltaX / span) * 100.0;
+            int const nextVol = std::clamp(static_cast<int>(std::llround(raw)), 0, 100);
+            return ScrubSample{ true, nextVol, nextVol == 0 };
+        }
+
+        static constexpr bool IsTapOnPointerUp(bool wasDragging) noexcept
+        {
+            return !wasDragging;
+        }
+    };
+
+    // =========================================================================
+    // 4. 0x40..0x46 控制面 JSON 报文结构与编解码
+    // =========================================================================
+
+    struct AudioSessionHelloPacket
+    {
+        int v{ 1 };
+        std::string hostId;
+        uint32_t hostShortId{ 0 };
+        uint16_t udpMediaPort{ PeerProtocol::kUdpAudioMediaPort };
+        std::string sessionKeyHex;
+        std::vector<std::string> capabilities;
+        std::string osVersion;
+
+        bool operator==(AudioSessionHelloPacket const&) const = default;
+    };
+
+    struct AudioCatalogSyncPacket
+    {
+        std::string hostId;
+        uint64_t catalogRev{ 0 };
+        bool hasVirtualMicSink{ false };
+        std::string virtualMicName;
+        std::vector<AudioEndpointDescriptor> mics;
+        std::vector<AudioEndpointDescriptor> outputs;
+
+        bool operator==(AudioCatalogSyncPacket const&) const = default;
+    };
+
+    struct AudioMixerStateSyncPacket
+    {
+        uint64_t stateEpoch{ 0 };
+        std::string writerHostId;
+        std::optional<std::string> activeMicId;
+        EntityVersionStamp activeMicSelectionStamp{};
+        bool micMuted{ false };
+        int micVolume{ kDefaultMicRestoreVolume };
+        std::map<std::string, VolumeMuteState> micStates;
+        std::vector<std::string> micReceiverHostIds;
+        std::map<std::string, bool> micReceivers;
+        std::map<std::string, EntityVersionStamp> micReceiverStamps;
+        std::map<std::string, VolumeMuteState> hostStates;
+        std::map<std::string, VolumeMuteState> outputStates;
+        std::map<std::string, std::vector<std::string>> outputRoutes;
+        std::map<std::string, EntityVersionStamp> outputRouteStamps;
+        bool hasExplicitOutputRoutes{ false };
+
+        bool operator==(AudioMixerStateSyncPacket const&) const = default;
+    };
+
+    // 计算 0x42 全量状态同步包中所有实体版本戳的最大 lamportSeq（修复 XPLAT-P0-1，含 outputRouteStamps）
+    inline uint64_t MaxEntityLamportSeq(AudioMixerStateSyncPacket const& packet) noexcept
+    {
+        uint64_t maxSeq = packet.activeMicSelectionStamp.lamportSeq;
+        for (auto const& [id, st] : packet.micStates)
+        {
+            (void)id;
+            if (st.stamp.lamportSeq > maxSeq) maxSeq = st.stamp.lamportSeq;
+        }
+        for (auto const& [id, stamp] : packet.micReceiverStamps)
+        {
+            (void)id;
+            if (stamp.lamportSeq > maxSeq) maxSeq = stamp.lamportSeq;
+        }
+        for (auto const& [id, st] : packet.hostStates)
+        {
+            (void)id;
+            if (st.stamp.lamportSeq > maxSeq) maxSeq = st.stamp.lamportSeq;
+        }
+        for (auto const& [id, st] : packet.outputStates)
+        {
+            (void)id;
+            if (st.stamp.lamportSeq > maxSeq) maxSeq = st.stamp.lamportSeq;
+        }
+        for (auto const& [id, stamp] : packet.outputRouteStamps)
+        {
+            (void)id;
+            if (stamp.lamportSeq > maxSeq) maxSeq = stamp.lamportSeq;
+        }
+        return maxSeq;
+    }
+
+    // 0x44 AudioGlobalVolumeStep 跨平台滑窗去重器（保留最近 64 个非零 eventId）
+    class AudioEventDedupWindow
+    {
+    public:
+        static constexpr size_t kCapacity = 64u;
+
+        void Reset() noexcept
+        {
+            m_ring.fill(0u);
+            m_count = 0u;
+            m_cursor = 0u;
+        }
+
+        // 返回 true 表示未见过该 eventId 并已登记；false 表示重复事件应丢弃
+        bool Accept(uint64_t eventId) noexcept
+        {
+            if (eventId == 0u)
+            {
+                return true;
+            }
+            for (size_t i = 0u; i < m_count; ++i)
+            {
+                if (m_ring[i] == eventId)
+                {
+                    return false;
+                }
+            }
+            m_ring[m_cursor] = eventId;
+            m_cursor = (m_cursor + 1u) % kCapacity;
+            if (m_count < kCapacity)
+            {
+                ++m_count;
+            }
+            return true;
+        }
+
+    private:
+        std::array<uint64_t, kCapacity> m_ring{};
+        size_t m_count{ 0u };
+        size_t m_cursor{ 0u };
+    };
+
+    // =========================================================================
+    // 3.5 RC-1 IPv6 Link-Local scope 格式化/校验与 RC-2 Windows 默认输出策略（纯 C++20 可单测）
+    // =========================================================================
+
+    inline std::string FormatScopedUdpTarget(std::string_view ip, uint32_t scopeId)
+    {
+        auto const split = LanScanner::SplitScopedIP(ip);
+        if (split.address.empty())
+        {
+            return {};
+        }
+        if (LanScanner::IsIPv6LinkLocal(split.address))
+        {
+            if (!split.scope.empty())
+            {
+                return split.address + "%" + split.scope;
+            }
+            if (scopeId != 0u)
+            {
+                return split.address + "%" + std::to_string(scopeId);
+            }
+            return split.address;
+        }
+        return split.address;
+    }
+
+    inline bool ValidateUdpTargetAddress(std::string_view ip) noexcept
+    {
+        if (ip.empty())
+        {
+            return false;
+        }
+        if (LanScanner::ParseIPv4(ip).has_value())
+        {
+            return true;
+        }
+        if (!LanScanner::IsValidIPv6Address(ip))
+        {
+            return false;
+        }
+        if (LanScanner::IsIPv6LinkLocal(ip))
+        {
+            size_t const pct = ip.find('%');
+            if (pct == std::string_view::npos)
+            {
+                return false;
+            }
+            std::string_view const scope = ip.substr(pct + 1u);
+            if (scope.empty())
+            {
+                return false;
+            }
+            bool allDigits = true;
+            uint64_t numericVal = 0u;
+            for (char ch : scope)
+            {
+                if (ch < '0' || ch > '9')
+                {
+                    allDigits = false;
+                    break;
+                }
+                numericVal = numericVal * 10u + static_cast<uint64_t>(ch - '0');
+            }
+            if (allDigits && numericVal == 0u)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    struct WindowsDefaultOutputRoutingDecision
+    {
+        bool defaultSlotUsesLocalLoopback{ false };
+        bool needDefaultRenderSlot{ false };
+        bool needLocalAecRefFromDefault{ false };
+        bool needLoopback{ false };
+        bool shouldSilenceDefault{ false };
+        bool armLoopbackProbe{ false };
+        bool shouldSuppressNonSelfDefaultSessions{ false };
+
+        bool operator==(WindowsDefaultOutputRoutingDecision const&) const = default;
+    };
+
+    inline WindowsDefaultOutputRoutingDecision ComputeWindowsDefaultOutputPolicy(
+        bool bypass,
+        bool defaultOutputRoutedLocal,
+        bool defaultOutputHasActiveRemote,
+        bool otherLocalOutputsNeedLoopback,
+        bool remoteSubscribesLocalSys,
+        bool localHostMuted,
+        bool wantAec,
+        bool defaultIsLoudspeaker) noexcept
+    {
+        WindowsDefaultOutputRoutingDecision d{};
+        d.defaultSlotUsesLocalLoopback = false;
+        d.needDefaultRenderSlot = !bypass && defaultOutputHasActiveRemote;
+        d.needLocalAecRefFromDefault = wantAec
+            && defaultOutputRoutedLocal
+            && !localHostMuted
+            && defaultIsLoudspeaker
+            && !defaultOutputHasActiveRemote;
+        d.needLoopback = !bypass && !localHostMuted
+            && (remoteSubscribesLocalSys
+                || otherLocalOutputsNeedLoopback
+                || (wantAec && defaultOutputRoutedLocal && defaultIsLoudspeaker));
+        d.shouldSilenceDefault = !defaultOutputHasActiveRemote
+            && (!defaultOutputRoutedLocal || localHostMuted);
+        d.armLoopbackProbe = d.shouldSilenceDefault && d.needLoopback;
+        d.shouldSuppressNonSelfDefaultSessions = !bypass
+            && defaultOutputHasActiveRemote
+            && (!defaultOutputRoutedLocal || localHostMuted)
+            && !d.needLoopback;
+        return d;
+    }
+
+    // 折叠态经典主音量条多输出等比联动算法（与 macOS 100% 对称，纯 C++20 可单测）：
+    // 以拖拽起始（或当前）各活跃输出音量为基准，按 targetMasterVolume 与均值之差同步平移并夹紧至 [0, 100]，零漂移。
+    inline std::vector<int> ComputeProportionalMasterTargets(
+        std::vector<int> const& baselineVolumes,
+        int targetMasterVolume)
+    {
+        std::vector<int> out;
+        out.reserve(baselineVolumes.size());
+        if (baselineVolumes.empty())
+        {
+            return out;
+        }
+        int const clampedTarget = std::clamp(targetMasterVolume, 0, 100);
+        double sum = 0.0;
+        for (int v : baselineVolumes)
+        {
+            sum += static_cast<double>(std::clamp(v, 0, 100));
+        }
+        double const avg = sum / static_cast<double>(baselineVolumes.size());
+        double const delta = static_cast<double>(clampedTarget) - avg;
+        for (int v : baselineVolumes)
+        {
+            double const shifted = static_cast<double>(std::clamp(v, 0, 100)) + delta;
+            out.push_back(std::clamp(static_cast<int>(std::lround(shifted)), 0, 100));
+        }
+        return out;
+    }
+
+    // 监听转盘真实圆周极角数学辅助（双端 100% 对称：280° 映射 0..100%，2.8°/1%，过 ±180° 连续解缠绕，端点即时夹紧无死区）
+    inline constexpr double kRotaryDialSpanDeg = 280.0;
+    inline constexpr double kRotaryDialDegPerPercent = kRotaryDialSpanDeg / 100.0;
+
+    inline double UnwrapAngleDeltaDeg(double curAngleDeg, double lastAngleDeg) noexcept
+    {
+        if (!std::isfinite(curAngleDeg) || !std::isfinite(lastAngleDeg))
+        {
+            return 0.0;
+        }
+        double dAngle = curAngleDeg - lastAngleDeg;
+        while (dAngle > 180.0)
+        {
+            dAngle -= 360.0;
+        }
+        while (dAngle <= -180.0)
+        {
+            dAngle += 360.0;
+        }
+        return dAngle;
+    }
+
+    inline double ComputeRotaryDialDeltaVolume(double currentExactVol, double deltaAngleDeg) noexcept
+    {
+        double const baseVol = std::isfinite(currentExactVol) ? std::clamp(currentExactVol, 0.0, 100.0) : 0.0;
+        if (!std::isfinite(deltaAngleDeg))
+        {
+            return baseVol;
+        }
+        double const unwrapped = UnwrapAngleDeltaDeg(deltaAngleDeg, 0.0);
+        return std::clamp(baseVol + unwrapped / kRotaryDialDegPerPercent, 0.0, 100.0);
+    }
+
+    // MiDisplay 渲染音频会话专用 GUID（与默认空会话隔离，严防多进程同 exe 误静音）
+    inline constexpr wchar_t kMiDisplayRenderAudioSessionGuidLowerW[] = L"9b3a1e44-7f2c-4e18-b862-6d4e5f9a21c0";
+
+    // 判断 WASAPI SessionIdentifier / SessionInstanceIdentifier 是否属于 MiDisplay 自身渲染会话或同可执行文件子进程（如 --ui）
+    inline bool IsOwnMiDisplaySessionIdentifier(
+        std::wstring_view sessionId,
+        std::wstring_view selfExeBasename = L"MiDisplay.exe") noexcept
+    {
+        if (sessionId.empty())
+        {
+            return false;
+        }
+        auto toLowerAsciiW = [](std::wstring_view input) {
+            std::wstring out;
+            out.reserve(input.size());
+            for (wchar_t ch : input)
+            {
+                if (ch >= L'A' && ch <= L'Z')
+                {
+                    out.push_back(static_cast<wchar_t>(ch - L'A' + L'a'));
+                }
+                else
+                {
+                    out.push_back(ch);
+                }
+            }
+            return out;
+        };
+
+        std::wstring const sidLower = toLowerAsciiW(sessionId);
+        if (sidLower.find(kMiDisplayRenderAudioSessionGuidLowerW) != std::wstring::npos)
+        {
+            return true;
+        }
+
+        auto matchesExeBasename = [&](std::wstring_view exeName) -> bool {
+            if (exeName.empty()) return false;
+            std::wstring const exeLower = toLowerAsciiW(exeName);
+            size_t pos = 0u;
+            while ((pos = sidLower.find(exeLower, pos)) != std::wstring::npos)
+            {
+                bool const leftOk = (pos == 0u) || (sidLower[pos - 1u] == L'\\') || (sidLower[pos - 1u] == L'/') || (sidLower[pos - 1u] == L'|');
+                size_t const endPos = pos + exeLower.size();
+                bool const rightOk = (endPos == sidLower.size()) || (sidLower[endPos] == L'%') || (sidLower[endPos] == L'|');
+                if (leftOk && rightOk)
+                {
+                    return true;
+                }
+                pos += exeLower.size();
+            }
+            return false;
+        };
+
+        if (matchesExeBasename(selfExeBasename))
+        {
+            return true;
+        }
+        return matchesExeBasename(L"midisplay.exe") || matchesExeBasename(L"monitorswitch.exe");
+    }
+
+    // RC-4: 物理麦克风 OS 硬件静音策略与防双重衰减软件增益（纯 C++20 可单测）
+    inline constexpr bool ComputeMicHardwareMutePolicy(
+        bool micMuted,
+        bool localReceivesMic,
+        bool remoteWantsActiveMic) noexcept
+    {
+        return micMuted || (!localReceivesMic && !remoteWantsActiveMic);
+    }
+
+    inline constexpr float ComputeMicSoftwareCaptureGain(
+        int micVolume0To100,
+        bool micMuted,
+        bool hardwareInputVolumeApplied) noexcept
+    {
+        if (micMuted)
+        {
+            return 0.0f;
+        }
+        if (hardwareInputVolumeApplied)
+        {
+            return 1.0f;
+        }
+        int const clamped = (micVolume0To100 < 0) ? 0 : ((micVolume0To100 > 100) ? 100 : micVolume0To100);
+        return static_cast<float>(clamped) / 100.0f;
+    }
+
+    struct OnlineDisplaySpeakerTarget
+    {
+        std::string displayId;
+        std::string friendlyName;
+        bool supportsBleOrAdb{ false };
+        bool supportsDdc{ false };
+        bool hasPhysicalDisplay{ true };
+    };
+
+    namespace CatalogMatchDetail
+    {
+        inline std::string ToAsciiLower(std::string_view input)
+        {
+            std::string out;
+            out.reserve(input.size());
+            for (unsigned char ch : input)
+            {
+                if (ch >= 'A' && ch <= 'Z')
+                {
+                    out.push_back(static_cast<char>(ch - 'A' + 'a'));
+                }
+                else
+                {
+                    out.push_back(static_cast<char>(ch));
+                }
+            }
+            return out;
+        }
+
+        inline bool ContainsRedmiKeyword(std::string_view lowerName) noexcept
+        {
+            static constexpr std::array<std::string_view, 6> kKeywords = {
+                "redmi", "g pro", "27u", "xiaomi", "mi monitor", "xmi"
+            };
+            for (std::string_view kw : kKeywords)
+            {
+                if (lowerName.find(kw) != std::string_view::npos)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+    } // namespace CatalogMatchDetail
+
+    // 原地将真实本地 WASAPI .DisplaySpeaker 端点与在线外接屏配对（对齐 macOS AudioMixerCoordinator）：
+    // 更新 linkedDisplayKey、gainMode（BLE/ADB > DDC VCP 0x62 > 纯软件）与友好名，绝不额外合成 "display:<id>" 幽灵端点。
+    inline size_t BindDisplaySpeakersInPlace(
+        std::vector<AudioEndpointDescriptor>& localOutputs,
+        std::vector<OnlineDisplaySpeakerTarget> const& onlineDisplays)
+    {
+        if (localOutputs.empty() || onlineDisplays.empty())
+        {
+            return 0u;
+        }
+
+        size_t physicalCount = 0u;
+        size_t singlePhysicalIdx = 0u;
+        std::vector<std::string> lowerDisplayNames;
+        lowerDisplayNames.reserve(onlineDisplays.size());
+        for (size_t i = 0u; i < onlineDisplays.size(); ++i)
+        {
+            lowerDisplayNames.push_back(CatalogMatchDetail::ToAsciiLower(onlineDisplays[i].friendlyName));
+            if (onlineDisplays[i].hasPhysicalDisplay)
+            {
+                ++physicalCount;
+                singlePhysicalIdx = i;
+            }
+        }
+        if (physicalCount == 0u)
+        {
+            return 0u;
+        }
+
+        std::vector<bool> displayBound(onlineDisplays.size(), false);
+        size_t boundCount = 0u;
+
+        auto findMatchIndex = [&](std::string const& epLower) -> std::optional<size_t> {
+            // 1. 名称精确/包含匹配（严格限定物理在位目标，优先 BLE/ADB 智能屏，优先尚未配对的显示器）
+            for (int pass = 0; pass < 2; ++pass)
+            {
+                bool const requireBle = (pass == 0);
+                for (int unusedPass = 0; unusedPass < 2; ++unusedPass)
+                {
+                    bool const onlyUnused = (unusedPass == 0);
+                    for (size_t i = 0u; i < onlineDisplays.size(); ++i)
+                    {
+                        if (!onlineDisplays[i].hasPhysicalDisplay) continue;
+                        if (requireBle && !onlineDisplays[i].supportsBleOrAdb) continue;
+                        if (onlyUnused && displayBound[i]) continue;
+                        std::string const& dn = lowerDisplayNames[i];
+                        if (!dn.empty() && !epLower.empty()
+                            && (epLower.find(dn) != std::string::npos || dn.find(epLower) != std::string::npos))
+                        {
+                            return i;
+                        }
+                    }
+                }
+            }
+
+            // 2. Redmi / Xiaomi 关键字匹配优先绑定物理在位且支持 BLE/ADB 的智能屏
+            if (CatalogMatchDetail::ContainsRedmiKeyword(epLower))
+            {
+                for (int unusedPass = 0; unusedPass < 2; ++unusedPass)
+                {
+                    bool const onlyUnused = (unusedPass == 0);
+                    for (size_t i = 0u; i < onlineDisplays.size(); ++i)
+                    {
+                        if (!onlineDisplays[i].hasPhysicalDisplay) continue;
+                        if (onlyUnused && displayBound[i]) continue;
+                        if (onlineDisplays[i].supportsBleOrAdb)
+                        {
+                            return i;
+                        }
+                    }
+                }
+                for (size_t i = 0u; i < onlineDisplays.size(); ++i)
+                {
+                    if (!onlineDisplays[i].hasPhysicalDisplay) continue;
+                    if (!displayBound[i]) return i;
+                }
+                for (size_t i = 0u; i < onlineDisplays.size(); ++i)
+                {
+                    if (onlineDisplays[i].hasPhysicalDisplay) return i;
+                }
+                return std::nullopt;
+            }
+
+            // 3. 唯一物理在位外接屏兜底规则
+            if (physicalCount == 1u)
+            {
+                return singlePhysicalIdx;
+            }
+
+            return std::nullopt;
+        };
+
+        for (auto& ep : localOutputs)
+        {
+            if (ep.isInput || ep.kind != AudioEndpointKind::DisplaySpeaker)
+            {
+                continue;
+            }
+            std::string const epLower = CatalogMatchDetail::ToAsciiLower(ep.displayName);
+            auto const matchIdx = findMatchIndex(epLower);
+            if (!matchIdx.has_value())
+            {
+                continue;
+            }
+
+            auto const& target = onlineDisplays[*matchIdx];
+            displayBound[*matchIdx] = true;
+            ep.linkedDisplayKey = target.displayId;
+            if (target.supportsBleOrAdb)
+            {
+                ep.gainMode = OutputGainControlMode::SmartMonitorBleAdb;
+            }
+            else if (target.supportsDdc)
+            {
+                ep.gainMode = OutputGainControlMode::DdcHardwareVcp62;
+            }
+            else
+            {
+                ep.gainMode = OutputGainControlMode::PureSoftwareDigital;
+            }
+            if (!target.friendlyName.empty())
+            {
+                ep.displayName = target.friendlyName;
+            }
+            ++boundCount;
+        }
+        return boundCount;
+    }
+
+    struct AudioTileMutationPacket
+    {
+        std::string entityKind; // "mic" | "host" | "output" | "micReceiver" | "activeMic" | "outputRoute"
+        std::string entityId;
+        int volume{ 0 };
+        int preMuteVolume{ 50 };
+        bool muted{ false };
+        std::optional<bool> enabled;
+        std::optional<std::vector<std::string>> routedHostIds;
+        uint64_t lamportSeq{ 0 };
+        std::string writerHostId;
+
+        bool operator==(AudioTileMutationPacket const&) const = default;
+    };
+
+    struct AudioGlobalVolumeStepPacket
+    {
+        std::string senderHostId;
+        std::string action; // "up" | "down" | "mute"
+        int deltaPct{ 0 };
+        uint64_t eventId{ 0 };
+
+        bool operator==(AudioGlobalVolumeStepPacket const&) const = default;
+    };
+
+    // 校验 0x44 全局音量步进包：拦截本机回环并按 eventId 滑窗去重
+    inline bool ShouldAcceptGlobalVolumeStep(
+        AudioGlobalVolumeStepPacket const& packet,
+        std::string_view localHostId,
+        AudioEventDedupWindow& dedupWindow) noexcept
+    {
+        if (!localHostId.empty() && packet.senderHostId == localHostId)
+        {
+            return false;
+        }
+        return dedupWindow.Accept(packet.eventId);
+    }
+
+    struct AudioStreamSubscriptionPacket
+    {
+        std::string subscriberHostId;
+        bool wantSystemAudio{ false };
+        bool wantActiveMic{ false };
+        uint16_t targetUdpPort{ PeerProtocol::kUdpAudioMediaPort };
+
+        bool operator==(AudioStreamSubscriptionPacket const&) const = default;
+    };
+
+    struct AudioDiagnosticStatsPacket
+    {
+        std::string hostId;
+        double jitterMs{ 0.0 };
+        int packetLossPermille{ 0 };
+        double asrcRatioPpm{ 0.0 };
+        double ringLevelMs{ 0.0 };
+        int aecDelayMs{ 0 };
+        double aecErleDb{ 0.0 };
+
+        bool operator==(AudioDiagnosticStatsPacket const&) const = default;
+    };
+
+    namespace JsonDetail
+    {
+        using PeerProtocol::Json::Array;
+        using PeerProtocol::Json::Object;
+        using PeerProtocol::Json::Value;
+
+        inline Value EncodeStamp(EntityVersionStamp const& s)
+        {
+            Object obj;
+            obj["lamportSeq"] = Value(s.lamportSeq);
+            obj["writerHostId"] = Value(s.writerHostId);
+            return Value(std::move(obj));
+        }
+
+        inline EntityVersionStamp DecodeStamp(Value const* v)
+        {
+            EntityVersionStamp s{};
+            if (!v || !v->IsObject()) return s;
+            if (auto const* seq = v->Get("lamportSeq")) s.lamportSeq = static_cast<uint64_t>(std::max<int64_t>(0, seq->AsInt64(0)));
+            if (auto const* w = v->Get("writerHostId")) s.writerHostId = w->AsString();
+            return s;
+        }
+
+        inline Value EncodeVolumeMuteState(VolumeMuteState const& st)
+        {
+            Object obj;
+            obj["volume"] = Value(st.volume);
+            obj["preMuteVolume"] = Value(st.preMuteVolume);
+            obj["muted"] = Value(st.muted);
+            obj["stamp"] = EncodeStamp(st.stamp);
+            return Value(std::move(obj));
+        }
+
+        inline VolumeMuteState DecodeVolumeMuteState(Value const* v)
+        {
+            VolumeMuteState st{};
+            if (!v || !v->IsObject()) return st;
+            if (auto const* vol = v->Get("volume")) st.volume = std::clamp(static_cast<int>(vol->AsInt64(50)), 0, 100);
+            if (auto const* pre = v->Get("preMuteVolume")) st.preMuteVolume = std::clamp(static_cast<int>(pre->AsInt64(50)), 0, 100);
+            if (auto const* m = v->Get("muted")) st.muted = m->AsBool(false);
+            st.stamp = DecodeStamp(v->Get("stamp"));
+            return st;
+        }
+
+        inline Value EncodeEndpoint(AudioEndpointDescriptor const& d)
+        {
+            Object obj;
+            obj["globalId"] = Value(d.globalId);
+            obj["hostId"] = Value(d.hostId);
+            obj["hostShortName"] = Value(d.hostShortName);
+            obj["platformUid"] = Value(d.platformUid);
+            obj["displayName"] = Value(d.displayName);
+            obj["isInput"] = Value(d.isInput);
+            obj["kind"] = Value(std::string(ToString(d.kind)));
+            obj["gainMode"] = Value(std::string(ToString(d.gainMode)));
+            if (d.linkedDisplayKey.has_value())
+            {
+                obj["linkedDisplayKey"] = Value(*d.linkedDisplayKey);
+            }
+            else
+            {
+                obj["linkedDisplayKey"] = Value(nullptr);
+            }
+            obj["isOnline"] = Value(d.isOnline);
+            obj["isSuspendedByDisconnect"] = Value(d.isSuspendedByDisconnect);
+            return Value(std::move(obj));
+        }
+
+        inline std::optional<AudioEndpointDescriptor> DecodeEndpoint(Value const* v)
+        {
+            if (!v || !v->IsObject()) return std::nullopt;
+            AudioEndpointDescriptor d{};
+            if (auto const* f = v->Get("globalId")) d.globalId = f->AsString();
+            if (auto const* f = v->Get("hostId")) d.hostId = f->AsString();
+            if (auto const* f = v->Get("hostShortName")) d.hostShortName = f->AsString();
+            if (auto const* f = v->Get("platformUid")) d.platformUid = f->AsString();
+            if (auto const* f = v->Get("displayName")) d.displayName = f->AsString();
+            if (auto const* f = v->Get("isInput")) d.isInput = f->AsBool(false);
+            if (auto const* f = v->Get("kind"))
+            {
+                if (auto parsed = ParseAudioEndpointKind(f->AsString()))
+                {
+                    d.kind = *parsed;
+                }
+            }
+            if (auto const* f = v->Get("gainMode"))
+            {
+                if (auto parsed = ParseOutputGainControlMode(f->AsString()))
+                {
+                    d.gainMode = *parsed;
+                }
+            }
+            if (auto const* f = v->Get("linkedDisplayKey"); f && f->IsString())
+            {
+                d.linkedDisplayKey = f->AsString();
+            }
+            if (auto const* f = v->Get("isOnline")) d.isOnline = f->AsBool(true);
+            if (auto const* f = v->Get("isSuspendedByDisconnect")) d.isSuspendedByDisconnect = f->AsBool(false);
+            if (d.globalId.empty() && !d.hostId.empty() && !d.platformUid.empty())
+            {
+                d.globalId = MakeDeviceGlobalId(d.hostId, d.platformUid);
+            }
+            return d;
+        }
+    } // namespace JsonDetail
+
+    // 0x40 AudioSessionHello
+    inline std::string SerializeAudioSessionHello(AudioSessionHelloPacket const& pkt)
+    {
+        using namespace PeerProtocol::Json;
+        Object obj;
+        obj["v"] = Value(pkt.v);
+        obj["hostId"] = Value(pkt.hostId);
+        obj["hostShortId"] = Value(static_cast<uint64_t>(pkt.hostShortId));
+        obj["udpMediaPort"] = Value(static_cast<int>(pkt.udpMediaPort));
+        obj["sessionKeyHex"] = Value(pkt.sessionKeyHex);
+        Array caps;
+        caps.reserve(pkt.capabilities.size());
+        for (auto const& c : pkt.capabilities) caps.push_back(Value(c));
+        obj["capabilities"] = Value(std::move(caps));
+        obj["osVersion"] = Value(pkt.osVersion);
+        return Stringify(Value(std::move(obj)));
+    }
+
+    inline std::optional<AudioSessionHelloPacket> ParseAudioSessionHello(std::string_view json)
+    {
+        auto root = PeerProtocol::Json::Parse(json);
+        if (!root || !root->IsObject()) return std::nullopt;
+        AudioSessionHelloPacket pkt{};
+        if (auto const* f = root->Get("v")) pkt.v = static_cast<int>(f->AsInt64(1));
+        if (auto const* f = root->Get("hostId")) pkt.hostId = f->AsString();
+        if (pkt.hostId.empty()) return std::nullopt;
+        if (auto const* f = root->Get("hostShortId")) pkt.hostShortId = static_cast<uint32_t>(f->AsInt64(0));
+        if (auto const* f = root->Get("udpMediaPort")) pkt.udpMediaPort = static_cast<uint16_t>(std::clamp<int64_t>(f->AsInt64(PeerProtocol::kUdpAudioMediaPort), 1, 65535));
+        if (auto const* f = root->Get("sessionKeyHex")) pkt.sessionKeyHex = f->AsString();
+        if (auto const* f = root->Get("capabilities"); f && f->IsArray())
+        {
+            for (auto const& item : *f->AsArray())
+            {
+                if (item.IsString()) pkt.capabilities.push_back(item.AsString());
+            }
+        }
+        if (auto const* f = root->Get("osVersion")) pkt.osVersion = f->AsString();
+        return pkt;
+    }
+
+    // 0x41 AudioCatalogSync
+    inline std::string SerializeAudioCatalogSync(AudioCatalogSyncPacket const& pkt)
+    {
+        using namespace PeerProtocol::Json;
+        Object obj;
+        obj["hostId"] = Value(pkt.hostId);
+        obj["catalogRev"] = Value(pkt.catalogRev);
+        obj["hasVirtualMicSink"] = Value(pkt.hasVirtualMicSink);
+        obj["virtualMicName"] = Value(pkt.virtualMicName);
+        Array mics;
+        mics.reserve(pkt.mics.size());
+        for (auto const& m : pkt.mics) mics.push_back(JsonDetail::EncodeEndpoint(m));
+        obj["mics"] = Value(std::move(mics));
+        Array outputs;
+        outputs.reserve(pkt.outputs.size());
+        for (auto const& o : pkt.outputs) outputs.push_back(JsonDetail::EncodeEndpoint(o));
+        obj["outputs"] = Value(std::move(outputs));
+        return Stringify(Value(std::move(obj)));
+    }
+
+    inline std::optional<AudioCatalogSyncPacket> ParseAudioCatalogSync(std::string_view json)
+    {
+        auto root = PeerProtocol::Json::Parse(json);
+        if (!root || !root->IsObject()) return std::nullopt;
+        AudioCatalogSyncPacket pkt{};
+        if (auto const* f = root->Get("hostId")) pkt.hostId = f->AsString();
+        if (pkt.hostId.empty()) return std::nullopt;
+        if (auto const* f = root->Get("catalogRev")) pkt.catalogRev = static_cast<uint64_t>(std::max<int64_t>(0, f->AsInt64(0)));
+        if (auto const* f = root->Get("hasVirtualMicSink")) pkt.hasVirtualMicSink = f->AsBool(false);
+        if (auto const* f = root->Get("virtualMicName")) pkt.virtualMicName = f->AsString();
+        if (auto const* f = root->Get("mics"); f && f->IsArray())
+        {
+            for (auto const& item : *f->AsArray())
+            {
+                if (auto d = JsonDetail::DecodeEndpoint(&item)) pkt.mics.push_back(std::move(*d));
+            }
+        }
+        if (auto const* f = root->Get("outputs"); f && f->IsArray())
+        {
+            for (auto const& item : *f->AsArray())
+            {
+                if (auto d = JsonDetail::DecodeEndpoint(&item)) pkt.outputs.push_back(std::move(*d));
+            }
+        }
+        return pkt;
+    }
+
+    // 0x42 AudioMixerStateSync
+    inline std::string SerializeAudioMixerStateSync(AudioMixerStateSyncPacket const& pkt)
+    {
+        using namespace PeerProtocol::Json;
+        Object obj;
+        obj["stateEpoch"] = Value(pkt.stateEpoch);
+        obj["writerHostId"] = Value(pkt.writerHostId);
+        if (pkt.activeMicId.has_value())
+        {
+            obj["activeMicId"] = Value(*pkt.activeMicId);
+        }
+        else
+        {
+            obj["activeMicId"] = Value(nullptr);
+        }
+        obj["activeMicSelectionStamp"] = JsonDetail::EncodeStamp(pkt.activeMicSelectionStamp);
+        obj["micMuted"] = Value(pkt.micMuted);
+        obj["micVolume"] = Value(pkt.micVolume);
+
+        Object micStatesObj;
+        for (auto const& [k, v] : pkt.micStates) micStatesObj[k] = JsonDetail::EncodeVolumeMuteState(v);
+        obj["micStates"] = Value(std::move(micStatesObj));
+
+        Array recvIds;
+        recvIds.reserve(pkt.micReceiverHostIds.size());
+        for (auto const& id : pkt.micReceiverHostIds) recvIds.push_back(Value(id));
+        obj["micReceiverHostIds"] = Value(std::move(recvIds));
+
+        Object recvObj;
+        for (auto const& [k, v] : pkt.micReceivers) recvObj[k] = Value(v);
+        obj["micReceivers"] = Value(std::move(recvObj));
+
+        Object recvStampsObj;
+        for (auto const& [k, v] : pkt.micReceiverStamps) recvStampsObj[k] = JsonDetail::EncodeStamp(v);
+        obj["micReceiverStamps"] = Value(std::move(recvStampsObj));
+
+        Object hostStatesObj;
+        for (auto const& [k, v] : pkt.hostStates) hostStatesObj[k] = JsonDetail::EncodeVolumeMuteState(v);
+        obj["hostStates"] = Value(std::move(hostStatesObj));
+
+        Object outStatesObj;
+        for (auto const& [k, v] : pkt.outputStates) outStatesObj[k] = JsonDetail::EncodeVolumeMuteState(v);
+        obj["outputStates"] = Value(std::move(outStatesObj));
+
+        Object outRoutesObj;
+        for (auto const& [k, hosts] : pkt.outputRoutes)
+        {
+            auto const normalized = NormalizeRoutedHostIds(hosts);
+            Array arr;
+            arr.reserve(normalized.size());
+            for (auto const& h : normalized) arr.push_back(Value(h));
+            outRoutesObj[k] = Value(std::move(arr));
+        }
+        obj["outputRoutes"] = Value(std::move(outRoutesObj));
+
+        Object outRouteStampsObj;
+        for (auto const& [k, stamp] : pkt.outputRouteStamps)
+        {
+            outRouteStampsObj[k] = JsonDetail::EncodeStamp(stamp);
+        }
+        obj["outputRouteStamps"] = Value(std::move(outRouteStampsObj));
+
+        return Stringify(Value(std::move(obj)));
+    }
+
+    inline std::optional<AudioMixerStateSyncPacket> ParseAudioMixerStateSync(std::string_view json)
+    {
+        auto root = PeerProtocol::Json::Parse(json);
+        if (!root || !root->IsObject()) return std::nullopt;
+        AudioMixerStateSyncPacket pkt{};
+        if (auto const* f = root->Get("stateEpoch")) pkt.stateEpoch = static_cast<uint64_t>(std::max<int64_t>(0, f->AsInt64(0)));
+        if (auto const* f = root->Get("writerHostId")) pkt.writerHostId = f->AsString();
+        if (auto const* f = root->Get("activeMicId"); f && f->IsString()) pkt.activeMicId = f->AsString();
+        pkt.activeMicSelectionStamp = JsonDetail::DecodeStamp(root->Get("activeMicSelectionStamp"));
+        if (auto const* f = root->Get("micMuted")) pkt.micMuted = f->AsBool(false);
+        if (auto const* f = root->Get("micVolume")) pkt.micVolume = std::clamp(static_cast<int>(f->AsInt64(kDefaultMicRestoreVolume)), 0, 100);
+        if (auto const* f = root->Get("micStates"); f && f->IsObject())
+        {
+            for (auto const& [k, v] : *f->AsObject()) pkt.micStates[k] = JsonDetail::DecodeVolumeMuteState(&v);
+        }
+        if (auto const* f = root->Get("micReceiverHostIds"); f && f->IsArray())
+        {
+            for (auto const& item : *f->AsArray())
+            {
+                if (item.IsString()) pkt.micReceiverHostIds.push_back(item.AsString());
+            }
+        }
+        if (auto const* f = root->Get("micReceivers"); f && f->IsObject())
+        {
+            for (auto const& [k, v] : *f->AsObject()) pkt.micReceivers[k] = v.AsBool(false);
+        }
+        if (auto const* f = root->Get("micReceiverStamps"); f && f->IsObject())
+        {
+            for (auto const& [k, v] : *f->AsObject()) pkt.micReceiverStamps[k] = JsonDetail::DecodeStamp(&v);
+        }
+        if (auto const* f = root->Get("hostStates"); f && f->IsObject())
+        {
+            for (auto const& [k, v] : *f->AsObject()) pkt.hostStates[k] = JsonDetail::DecodeVolumeMuteState(&v);
+        }
+        if (auto const* f = root->Get("outputStates"); f && f->IsObject())
+        {
+            for (auto const& [k, v] : *f->AsObject()) pkt.outputStates[k] = JsonDetail::DecodeVolumeMuteState(&v);
+        }
+        bool hasExplicitRoutes = false;
+        if (auto const* f = root->Get("outputRoutes"); f && f->IsObject())
+        {
+            hasExplicitRoutes = true;
+            for (auto const& [k, v] : *f->AsObject())
+            {
+                std::vector<std::string> rawHosts;
+                if (v.IsArray())
+                {
+                    for (auto const& item : *v.AsArray())
+                    {
+                        if (item.IsString()) rawHosts.push_back(item.AsString());
+                    }
+                }
+                pkt.outputRoutes[k] = NormalizeRoutedHostIds(rawHosts);
+            }
+        }
+        if (auto const* f = root->Get("outputRouteStamps"); f && f->IsObject())
+        {
+            hasExplicitRoutes = true;
+            for (auto const& [k, v] : *f->AsObject())
+            {
+                pkt.outputRouteStamps[k] = JsonDetail::DecodeStamp(&v);
+            }
+        }
+        pkt.hasExplicitOutputRoutes = hasExplicitRoutes;
+        return pkt;
+    }
+
+    // 0x43 AudioTileMutation
+    inline std::string SerializeAudioTileMutation(AudioTileMutationPacket const& pkt)
+    {
+        using namespace PeerProtocol::Json;
+        Object obj;
+        obj["entityKind"] = Value(pkt.entityKind);
+        obj["entityId"] = Value(pkt.entityId);
+        obj["volume"] = Value(pkt.volume);
+        obj["preMuteVolume"] = Value(pkt.preMuteVolume);
+        obj["muted"] = Value(pkt.muted);
+        if (pkt.enabled.has_value())
+        {
+            obj["enabled"] = Value(*pkt.enabled);
+        }
+        else
+        {
+            obj["enabled"] = Value(nullptr);
+        }
+        if (pkt.routedHostIds.has_value())
+        {
+            auto const normalized = NormalizeRoutedHostIds(*pkt.routedHostIds);
+            Array arr;
+            arr.reserve(normalized.size());
+            for (auto const& h : normalized) arr.push_back(Value(h));
+            obj["routedHostIds"] = Value(std::move(arr));
+        }
+        obj["lamportSeq"] = Value(pkt.lamportSeq);
+        obj["writerHostId"] = Value(pkt.writerHostId);
+        return Stringify(Value(std::move(obj)));
+    }
+
+    inline std::optional<AudioTileMutationPacket> ParseAudioTileMutation(std::string_view json)
+    {
+        auto root = PeerProtocol::Json::Parse(json);
+        if (!root || !root->IsObject()) return std::nullopt;
+        AudioTileMutationPacket pkt{};
+        if (auto const* f = root->Get("entityKind")) pkt.entityKind = f->AsString();
+        if (auto const* f = root->Get("entityId")) pkt.entityId = f->AsString();
+        if (pkt.entityKind.empty() || pkt.entityId.empty()) return std::nullopt;
+        if (auto const* f = root->Get("volume")) pkt.volume = std::clamp(static_cast<int>(f->AsInt64(0)), 0, 100);
+        if (auto const* f = root->Get("preMuteVolume")) pkt.preMuteVolume = std::clamp(static_cast<int>(f->AsInt64(50)), 0, 100);
+        if (auto const* f = root->Get("muted")) pkt.muted = f->AsBool(false);
+        if (auto const* f = root->Get("enabled"); f && f->IsBool()) pkt.enabled = f->AsBool(false);
+        if (auto const* f = root->Get("routedHostIds"); f && f->IsArray())
+        {
+            std::vector<std::string> rawHosts;
+            for (auto const& item : *f->AsArray())
+            {
+                if (item.IsString()) rawHosts.push_back(item.AsString());
+            }
+            pkt.routedHostIds = NormalizeRoutedHostIds(rawHosts);
+        }
+        if (auto const* f = root->Get("lamportSeq")) pkt.lamportSeq = static_cast<uint64_t>(std::max<int64_t>(0, f->AsInt64(0)));
+        if (auto const* f = root->Get("writerHostId")) pkt.writerHostId = f->AsString();
+        return pkt;
+    }
+
+    // 0x44 AudioGlobalVolumeStep
+    inline std::string SerializeAudioGlobalVolumeStep(AudioGlobalVolumeStepPacket const& pkt)
+    {
+        using namespace PeerProtocol::Json;
+        Object obj;
+        obj["senderHostId"] = Value(pkt.senderHostId);
+        obj["action"] = Value(pkt.action);
+        obj["deltaPct"] = Value(pkt.deltaPct);
+        obj["eventId"] = Value(pkt.eventId);
+        return Stringify(Value(std::move(obj)));
+    }
+
+    inline std::optional<AudioGlobalVolumeStepPacket> ParseAudioGlobalVolumeStep(std::string_view json)
+    {
+        auto root = PeerProtocol::Json::Parse(json);
+        if (!root || !root->IsObject()) return std::nullopt;
+        AudioGlobalVolumeStepPacket pkt{};
+        if (auto const* f = root->Get("senderHostId")) pkt.senderHostId = f->AsString();
+        if (auto const* f = root->Get("action")) pkt.action = f->AsString();
+        if (pkt.senderHostId.empty() || pkt.action.empty()) return std::nullopt;
+        if (auto const* f = root->Get("deltaPct")) pkt.deltaPct = static_cast<int>(f->AsInt64(0));
+        if (auto const* f = root->Get("eventId")) pkt.eventId = static_cast<uint64_t>(std::max<int64_t>(0, f->AsInt64(0)));
+        return pkt;
+    }
+
+    // 0x45 AudioStreamSubscription
+    inline std::string SerializeAudioStreamSubscription(AudioStreamSubscriptionPacket const& pkt)
+    {
+        using namespace PeerProtocol::Json;
+        Object obj;
+        obj["subscriberHostId"] = Value(pkt.subscriberHostId);
+        obj["wantSystemAudio"] = Value(pkt.wantSystemAudio);
+        obj["wantActiveMic"] = Value(pkt.wantActiveMic);
+        obj["targetUdpPort"] = Value(static_cast<int>(pkt.targetUdpPort));
+        return Stringify(Value(std::move(obj)));
+    }
+
+    inline std::optional<AudioStreamSubscriptionPacket> ParseAudioStreamSubscription(std::string_view json)
+    {
+        auto root = PeerProtocol::Json::Parse(json);
+        if (!root || !root->IsObject()) return std::nullopt;
+        AudioStreamSubscriptionPacket pkt{};
+        if (auto const* f = root->Get("subscriberHostId")) pkt.subscriberHostId = f->AsString();
+        if (pkt.subscriberHostId.empty()) return std::nullopt;
+        if (auto const* f = root->Get("wantSystemAudio")) pkt.wantSystemAudio = f->AsBool(false);
+        if (auto const* f = root->Get("wantActiveMic")) pkt.wantActiveMic = f->AsBool(false);
+        if (auto const* f = root->Get("targetUdpPort")) pkt.targetUdpPort = static_cast<uint16_t>(std::clamp<int64_t>(f->AsInt64(PeerProtocol::kUdpAudioMediaPort), 1, 65535));
+        return pkt;
+    }
+
+    // 0x46 AudioDiagnosticStats
+    inline std::string SerializeAudioDiagnosticStats(AudioDiagnosticStatsPacket const& pkt)
+    {
+        using namespace PeerProtocol::Json;
+        Object obj;
+        obj["hostId"] = Value(pkt.hostId);
+        obj["jitterMs"] = Value(pkt.jitterMs);
+        obj["packetLossPermille"] = Value(pkt.packetLossPermille);
+        obj["asrcRatioPpm"] = Value(pkt.asrcRatioPpm);
+        obj["ringLevelMs"] = Value(pkt.ringLevelMs);
+        obj["aecDelayMs"] = Value(pkt.aecDelayMs);
+        obj["aecErleDb"] = Value(pkt.aecErleDb);
+        return Stringify(Value(std::move(obj)));
+    }
+
+    inline std::optional<AudioDiagnosticStatsPacket> ParseAudioDiagnosticStats(std::string_view json)
+    {
+        auto root = PeerProtocol::Json::Parse(json);
+        if (!root || !root->IsObject()) return std::nullopt;
+        AudioDiagnosticStatsPacket pkt{};
+        if (auto const* f = root->Get("hostId")) pkt.hostId = f->AsString();
+        if (pkt.hostId.empty()) return std::nullopt;
+        if (auto const* f = root->Get("jitterMs")) pkt.jitterMs = f->AsDouble(0.0);
+        if (auto const* f = root->Get("packetLossPermille")) pkt.packetLossPermille = static_cast<int>(f->AsInt64(0));
+        if (auto const* f = root->Get("asrcRatioPpm")) pkt.asrcRatioPpm = f->AsDouble(0.0);
+        if (auto const* f = root->Get("ringLevelMs")) pkt.ringLevelMs = f->AsDouble(0.0);
+        if (auto const* f = root->Get("aecDelayMs")) pkt.aecDelayMs = static_cast<int>(f->AsInt64(0));
+        if (auto const* f = root->Get("aecErleDb")) pkt.aecErleDb = f->AsDouble(0.0);
+        return pkt;
+    }
+
+    // =========================================================================
+    // 5. 分布式状态机与决策函数（StateReducer）
+    // =========================================================================
+
+    struct DisconnectGuardResult
+    {
+        bool wasPersonalHeadphone{ false };
+        bool shouldEngageLocalMuteGuard{ false };
+        int remainingActiveOutputsOnHost{ 0 };
+    };
+
+    class StateReducer
+    {
+    public:
+        // 单选互斥换麦：选中新麦、原音量为 0 时自动恢复 70% 并取消闭麦，返回 micRevealed = true
+        static bool SelectActiveMic(
+            DistributedAudioMixerState& state,
+            std::string const& micGlobalId,
+            EntityVersionStamp const& stamp)
+        {
+            state.activeMicGlobalId = micGlobalId;
+            state.activeMicSelectionStamp = stamp;
+
+            auto& ms = state.micStates[micGlobalId];
+            if (ms.volume <= 0)
+            {
+                ms.volume = kDefaultMicRestoreVolume;
+                ms.preMuteVolume = kDefaultMicRestoreVolume;
+            }
+            else if (ms.preMuteVolume <= 0)
+            {
+                ms.preMuteVolume = ms.volume;
+            }
+            ms.muted = false;
+            ms.stamp = stamp;
+            return true;
+        }
+
+        static void ToggleMute(
+            VolumeMuteState& entry,
+            int defaultRestoreVolume,
+            EntityVersionStamp const& stamp)
+        {
+            if (!entry.muted)
+            {
+                if (entry.volume > 0)
+                {
+                    entry.preMuteVolume = entry.volume;
+                }
+                entry.muted = true;
+            }
+            else
+            {
+                entry.muted = false;
+                if (entry.volume <= 0)
+                {
+                    entry.volume = (entry.preMuteVolume > 0) ? entry.preMuteVolume : defaultRestoreVolume;
+                }
+            }
+            entry.stamp = stamp;
+        }
+
+        static void SetVolume(
+            VolumeMuteState& entry,
+            int volume,
+            EntityVersionStamp const& stamp)
+        {
+            int const clamped = std::clamp(volume, 0, 100);
+            entry.volume = clamped;
+            if (clamped > 0)
+            {
+                entry.preMuteVolume = clamped;
+                entry.muted = false;
+            }
+            else
+            {
+                entry.muted = true;
+            }
+            entry.stamp = stamp;
+        }
+
+        static void ToggleMicMute(
+            DistributedAudioMixerState& state,
+            std::string const& micGlobalId,
+            EntityVersionStamp const& stamp)
+        {
+            auto it = state.micStates.find(micGlobalId);
+            if (it == state.micStates.end())
+            {
+                VolumeMuteState init{ kDefaultMicRestoreVolume, kDefaultMicRestoreVolume, false, stamp };
+                it = state.micStates.emplace(micGlobalId, init).first;
+            }
+            ToggleMute(it->second, kDefaultMicRestoreVolume, stamp);
+        }
+
+        static void ToggleHostMute(
+            DistributedAudioMixerState& state,
+            std::string const& hostId,
+            EntityVersionStamp const& stamp)
+        {
+            auto it = state.hostSources.find(hostId);
+            if (it == state.hostSources.end())
+            {
+                VolumeMuteState init{ kDefaultHostRestoreVolume, kDefaultHostRestoreVolume, false, stamp };
+                it = state.hostSources.emplace(hostId, init).first;
+            }
+            ToggleMute(it->second, kDefaultHostRestoreVolume, stamp);
+        }
+
+        static void ToggleOutputMute(
+            DistributedAudioMixerState& state,
+            std::string const& outputGlobalId,
+            EntityVersionStamp const& stamp)
+        {
+            auto it = state.outputDevices.find(outputGlobalId);
+            if (it == state.outputDevices.end())
+            {
+                VolumeMuteState init{ kDefaultOutputRestoreVolume, kDefaultOutputRestoreVolume, false, stamp };
+                it = state.outputDevices.emplace(outputGlobalId, init).first;
+            }
+            ToggleMute(it->second, kDefaultOutputRestoreVolume, stamp);
+        }
+
+        static std::vector<std::string> NormalizeRoutedHostIds(std::vector<std::string> const& rawHostIds)
+        {
+            return ::AudioMixer::NormalizeRoutedHostIds(rawHostIds);
+        }
+
+        static std::vector<std::string> ToggleOutputHostRoute(
+            DistributedAudioMixerState& state,
+            std::string const& outputGlobalId,
+            std::string const& hostId,
+            EntityVersionStamp const& stamp)
+        {
+            auto const cleanHostVec = NormalizeRoutedHostIds({ hostId });
+            if (outputGlobalId.empty() || cleanHostVec.empty())
+            {
+                auto it = state.outputRoutes.find(outputGlobalId);
+                return (it != state.outputRoutes.end()) ? NormalizeRoutedHostIds(it->second) : std::vector<std::string>{};
+            }
+            std::string const& cleanHost = cleanHostVec[0];
+            auto current = NormalizeRoutedHostIds(state.outputRoutes[outputGlobalId]);
+            auto pos = std::find(current.begin(), current.end(), cleanHost);
+            if (pos != current.end())
+            {
+                current.erase(pos);
+            }
+            else
+            {
+                current.push_back(cleanHost);
+                current = NormalizeRoutedHostIds(current);
+            }
+            state.outputRoutes[outputGlobalId] = current;
+            state.outputRouteStamps[outputGlobalId] = stamp;
+            return current;
+        }
+
+        static std::vector<std::string> SetOutputHostRoute(
+            DistributedAudioMixerState& state,
+            std::string const& outputGlobalId,
+            std::string const& hostId,
+            bool connected,
+            EntityVersionStamp const& stamp)
+        {
+            auto const cleanHostVec = NormalizeRoutedHostIds({ hostId });
+            if (outputGlobalId.empty() || cleanHostVec.empty())
+            {
+                auto it = state.outputRoutes.find(outputGlobalId);
+                return (it != state.outputRoutes.end()) ? NormalizeRoutedHostIds(it->second) : std::vector<std::string>{};
+            }
+            std::string const& cleanHost = cleanHostVec[0];
+            auto current = NormalizeRoutedHostIds(state.outputRoutes[outputGlobalId]);
+            auto pos = std::find(current.begin(), current.end(), cleanHost);
+            if (connected)
+            {
+                if (pos == current.end())
+                {
+                    current.push_back(cleanHost);
+                    current = NormalizeRoutedHostIds(current);
+                }
+            }
+            else if (pos != current.end())
+            {
+                current.erase(pos);
+            }
+            state.outputRoutes[outputGlobalId] = current;
+            state.outputRouteStamps[outputGlobalId] = stamp;
+            return current;
+        }
+
+        static void DisconnectAllOutputRoutes(
+            DistributedAudioMixerState& state,
+            std::string const& outputGlobalId,
+            EntityVersionStamp const& stamp)
+        {
+            if (outputGlobalId.empty())
+            {
+                return;
+            }
+            state.outputRoutes[outputGlobalId].clear();
+            state.outputRouteStamps[outputGlobalId] = stamp;
+        }
+
+        static std::vector<std::string> ResolveEffectiveRoutedHosts(
+            DistributedAudioMixerState const& state,
+            std::string const& outputGlobalId,
+            std::vector<std::string> const& onlineHostIds)
+        {
+            auto const it = state.outputRoutes.find(outputGlobalId);
+            if (it == state.outputRoutes.end() || it->second.empty() || onlineHostIds.empty())
+            {
+                return {};
+            }
+            auto const normalizedRoutes = NormalizeRoutedHostIds(it->second);
+            auto const normalizedOnline = NormalizeRoutedHostIds(onlineHostIds);
+            std::vector<std::string> out;
+            out.reserve((std::min)(normalizedRoutes.size(), normalizedOnline.size()));
+            for (auto const& hid : normalizedRoutes)
+            {
+                if (std::binary_search(normalizedOnline.begin(), normalizedOnline.end(), hid))
+                {
+                    out.push_back(hid);
+                }
+            }
+            return out;
+        }
+
+        // Per-Entity LWW 并发合并（严格按 (lamportSeq, writerHostId) 字典序破平局，幂等且可交换）
+        static void MergeRemoteState(
+            DistributedAudioMixerState& local,
+            DistributedAudioMixerState const& remote)
+        {
+            if (local.activeMicSelectionStamp < remote.activeMicSelectionStamp)
+            {
+                local.activeMicGlobalId = remote.activeMicGlobalId;
+                local.activeMicSelectionStamp = remote.activeMicSelectionStamp;
+            }
+
+            auto mergeMap = [](std::map<std::string, VolumeMuteState>& dst,
+                               std::map<std::string, VolumeMuteState> const& src) {
+                for (auto const& [id, rVal] : src)
+                {
+                    auto it = dst.find(id);
+                    if (it == dst.end() || it->second.stamp < rVal.stamp)
+                    {
+                        dst[id] = rVal;
+                    }
+                }
+            };
+
+            mergeMap(local.micStates, remote.micStates);
+            mergeMap(local.hostSources, remote.hostSources);
+            mergeMap(local.outputDevices, remote.outputDevices);
+
+            for (auto const& [hostId, rStamp] : remote.micReceiverStamps)
+            {
+                auto const rValIt = remote.micReceivers.find(hostId);
+                if (rValIt == remote.micReceivers.end())
+                {
+                    continue;
+                }
+                auto const lStIt = local.micReceiverStamps.find(hostId);
+                if (lStIt == local.micReceiverStamps.end() || lStIt->second < rStamp)
+                {
+                    local.micReceivers[hostId] = rValIt->second;
+                    local.micReceiverStamps[hostId] = rStamp;
+                }
+            }
+
+            // 对远端 micReceivers 存在但缺失 stamp 的主机，若本地尚未记录该主机则兜底接纳远端值
+            for (auto const& [hostId, rEnabled] : remote.micReceivers)
+            {
+                if (remote.micReceiverStamps.find(hostId) != remote.micReceiverStamps.end())
+                {
+                    continue;
+                }
+                if (local.micReceivers.find(hostId) == local.micReceivers.end())
+                {
+                    local.micReceivers[hostId] = rEnabled;
+                }
+            }
+
+            // Per-Output LWW 路由合并
+            for (auto const& [outId, rStamp] : remote.outputRouteStamps)
+            {
+                auto const lStIt = local.outputRouteStamps.find(outId);
+                if (lStIt == local.outputRouteStamps.end() || lStIt->second < rStamp)
+                {
+                    auto const rValIt = remote.outputRoutes.find(outId);
+                    local.outputRoutes[outId] = (rValIt != remote.outputRoutes.end())
+                        ? NormalizeRoutedHostIds(rValIt->second)
+                        : std::vector<std::string>{};
+                    local.outputRouteStamps[outId] = rStamp;
+                }
+            }
+            for (auto const& [outId, rHosts] : remote.outputRoutes)
+            {
+                if (remote.outputRouteStamps.find(outId) != remote.outputRouteStamps.end())
+                {
+                    continue;
+                }
+                if (local.outputRoutes.find(outId) == local.outputRoutes.end()
+                    && local.outputRouteStamps.find(outId) == local.outputRouteStamps.end())
+                {
+                    local.outputRoutes[outId] = NormalizeRoutedHostIds(rHosts);
+                    local.outputRouteStamps[outId] = EntityVersionStamp{};
+                }
+            }
+        }
+
+        // 0x42 全量状态同步合并（支持 Per-Output LWW 及旧版节点无 outputRoutes 兼容合成路由）
+        static void MergeFullState(
+            DistributedAudioMixerState& local,
+            AudioMixerStateSyncPacket const& packet)
+        {
+            DistributedAudioMixerState remote{};
+            remote.activeMicGlobalId = packet.activeMicId;
+            remote.activeMicSelectionStamp = packet.activeMicSelectionStamp;
+            remote.micStates = packet.micStates;
+            remote.micReceivers = packet.micReceivers;
+            remote.micReceiverStamps = packet.micReceiverStamps;
+            remote.hostSources = packet.hostStates;
+            remote.outputDevices = packet.outputStates;
+
+            if (packet.hasExplicitOutputRoutes)
+            {
+                for (auto const& [outId, hosts] : packet.outputRoutes)
+                {
+                    remote.outputRoutes[outId] = NormalizeRoutedHostIds(hosts);
+                }
+                remote.outputRouteStamps = packet.outputRouteStamps;
+            }
+            else
+            {
+                // 旧版节点向后兼容：缺失 outputRoutes 与 outputRouteStamps 时合成兼容路由
+                std::vector<std::string> rawUnmutedHosts;
+                for (auto const& [hid, hSt] : packet.hostStates)
+                {
+                    if (!hSt.muted)
+                    {
+                        rawUnmutedHosts.push_back(hid);
+                    }
+                }
+                auto unmutedHostIds = NormalizeRoutedHostIds(rawUnmutedHosts);
+                if (unmutedHostIds.empty() && !packet.writerHostId.empty())
+                {
+                    unmutedHostIds = NormalizeRoutedHostIds({ packet.writerHostId });
+                }
+
+                for (auto const& [outId, outSt] : packet.outputStates)
+                {
+                    remote.outputRoutes[outId] = outSt.muted ? std::vector<std::string>{} : unmutedHostIds;
+                    remote.outputRouteStamps[outId] = outSt.stamp;
+                }
+            }
+
+            MergeRemoteState(local, remote);
+        }
+
+        static bool ApplyTileMutation(
+            DistributedAudioMixerState& local,
+            AudioTileMutationPacket const& mut)
+        {
+            EntityVersionStamp const rStamp{ mut.lamportSeq, mut.writerHostId };
+            if (mut.entityKind == "activeMic")
+            {
+                if (local.activeMicSelectionStamp < rStamp)
+                {
+                    local.activeMicGlobalId = mut.entityId;
+                    local.activeMicSelectionStamp = rStamp;
+                    return true;
+                }
+                return false;
+            }
+            if (mut.entityKind == "micReceiver")
+            {
+                auto it = local.micReceiverStamps.find(mut.entityId);
+                if (it == local.micReceiverStamps.end() || it->second < rStamp)
+                {
+                    local.micReceivers[mut.entityId] = mut.enabled.value_or(!mut.muted);
+                    local.micReceiverStamps[mut.entityId] = rStamp;
+                    return true;
+                }
+                return false;
+            }
+            if (mut.entityKind == "outputRoute")
+            {
+                auto it = local.outputRouteStamps.find(mut.entityId);
+                if (it == local.outputRouteStamps.end() || it->second < rStamp)
+                {
+                    local.outputRoutes[mut.entityId] = mut.routedHostIds.has_value()
+                        ? NormalizeRoutedHostIds(*mut.routedHostIds)
+                        : std::vector<std::string>{};
+                    local.outputRouteStamps[mut.entityId] = rStamp;
+                    return true;
+                }
+                return false;
+            }
+
+            std::map<std::string, VolumeMuteState>* targetMap = nullptr;
+            if (mut.entityKind == "mic") targetMap = &local.micStates;
+            else if (mut.entityKind == "host") targetMap = &local.hostSources;
+            else if (mut.entityKind == "output") targetMap = &local.outputDevices;
+            if (!targetMap) return false;
+
+            auto it = targetMap->find(mut.entityId);
+            if (it == targetMap->end() || it->second.stamp < rStamp)
+            {
+                VolumeMuteState st{};
+                st.volume = std::clamp(mut.volume, 0, 100);
+                st.preMuteVolume = std::clamp(mut.preMuteVolume, 0, 100);
+                st.muted = mut.muted;
+                st.stamp = rStamp;
+                (*targetMap)[mut.entityId] = std::move(st);
+                return true;
+            }
+            return false;
+        }
+
+        static bool ApplyMutation(
+            DistributedAudioMixerState& local,
+            AudioTileMutationPacket const& mut)
+        {
+            return ApplyTileMutation(local, mut);
+        }
+
+        // 防社死耳机断连硬保护：强制 muted + suspended（保留 preMuteVolume 与 outputRoutes 不清空），严禁自动点亮内置扬声器
+        static DisconnectGuardResult HandleOutputDisconnected(
+            DistributedAudioMixerState& state,
+            std::vector<AudioEndpointDescriptor>& catalog,
+            std::string const& disconnectedOutputGlobalId,
+            EntityVersionStamp const& stamp,
+            std::vector<std::string> const& onlineHostIds = {})
+        {
+            DisconnectGuardResult res{};
+            std::string ownerHostId;
+
+            for (auto& desc : catalog)
+            {
+                if (desc.globalId == disconnectedOutputGlobalId && !desc.isInput)
+                {
+                    ownerHostId = desc.hostId;
+                    desc.isOnline = false;
+                    if (IsPersonalHeadphoneOutput(desc.kind))
+                    {
+                        res.wasPersonalHeadphone = true;
+                        desc.isSuspendedByDisconnect = true;
+                    }
+                    break;
+                }
+            }
+
+            if (res.wasPersonalHeadphone)
+            {
+                auto& outState = state.outputDevices[disconnectedOutputGlobalId];
+                if (outState.volume > 0)
+                {
+                    outState.preMuteVolume = outState.volume;
+                }
+                outState.muted = true;
+                outState.stamp = stamp;
+
+                int activeOnHost = 0;
+                for (auto const& desc : catalog)
+                {
+                    if (desc.isInput || desc.hostId != ownerHostId || !desc.isOnline || desc.isSuspendedByDisconnect)
+                    {
+                        continue;
+                    }
+                    auto it = state.outputDevices.find(desc.globalId);
+                    if (it == state.outputDevices.end() || it->second.muted)
+                    {
+                        continue;
+                    }
+                    if (!onlineHostIds.empty())
+                    {
+                        if (ResolveEffectiveRoutedHosts(state, desc.globalId, onlineHostIds).empty())
+                        {
+                            continue;
+                        }
+                    }
+                    else if (!state.outputRoutes.empty())
+                    {
+                        auto rIt = state.outputRoutes.find(desc.globalId);
+                        if (rIt == state.outputRoutes.end() || NormalizeRoutedHostIds(rIt->second).empty())
+                        {
+                            continue;
+                        }
+                    }
+                    ++activeOnHost;
+                }
+                res.remainingActiveOutputsOnHost = activeOnHost;
+                res.shouldEngageLocalMuteGuard = (activeOnHost == 0);
+            }
+
+            return res;
+        }
+
+        // AEC3 智能启停判定（点对点独立路由版：要求外放非耳机扬声器存在至少 1 台已接入在线主机且 !hostMuted && hostVol > 0）
+        static bool ShouldActivateAec3(
+            DistributedAudioMixerState const& state,
+            std::vector<AudioEndpointDescriptor> const& catalog,
+            std::vector<std::string> const& onlineHostIds,
+            bool autoSpeakerAecEnabled)
+        {
+            if (!autoSpeakerAecEnabled
+                || !state.activeMicGlobalId.has_value()
+                || state.activeMicGlobalId->empty()
+                || onlineHostIds.empty())
+            {
+                return false;
+            }
+
+            // 1. 激活主麦必须在线且未静音且音量 > 0
+            bool activeMicOnline = false;
+            for (auto const& desc : catalog)
+            {
+                if (desc.isInput && desc.isOnline && desc.globalId == *state.activeMicGlobalId)
+                {
+                    activeMicOnline = true;
+                    break;
+                }
+            }
+            if (!activeMicOnline)
+            {
+                return false;
+            }
+            if (auto mIt = state.micStates.find(*state.activeMicGlobalId); mIt != state.micStates.end())
+            {
+                if (mIt->second.muted || mIt->second.volume <= 0)
+                {
+                    return false;
+                }
+            }
+
+            // 2. 至少 1 台在线主机接收麦克风
+            auto const normalizedOnline = NormalizeRoutedHostIds(onlineHostIds);
+            bool anyHostReceivesMic = false;
+            for (auto const& hid : normalizedOnline)
+            {
+                if (ResolveMicReceiveEnabled(state.micReceivers, hid))
+                {
+                    anyHostReceivesMic = true;
+                    break;
+                }
+            }
+            if (!anyHostReceivesMic)
+            {
+                return false;
+            }
+
+            // 3. 至少 1 台在线未挂起非耳机外放扬声器具备有效发声路由
+            for (auto const& desc : catalog)
+            {
+                if (desc.isInput || !desc.isOnline || desc.isSuspendedByDisconnect)
+                {
+                    continue;
+                }
+                if (IsPersonalHeadphoneOutput(desc.kind))
+                {
+                    continue;
+                }
+                auto outIt = state.outputDevices.find(desc.globalId);
+                if (outIt == state.outputDevices.end() || outIt->second.muted || outIt->second.volume <= 0)
+                {
+                    continue;
+                }
+                auto const routedHosts = ResolveEffectiveRoutedHosts(state, desc.globalId, normalizedOnline);
+                for (auto const& hid : routedHosts)
+                {
+                    auto hIt = state.hostSources.find(hid);
+                    bool const hostMuted = (hIt != state.hostSources.end()) && hIt->second.muted;
+                    int const hostVol = (hIt != state.hostSources.end()) ? hIt->second.volume : 100;
+                    if (!hostMuted && hostVol > 0)
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        // 单机离线 / 本机单路满幅直通快径判定（§3.3.3）
+        static bool ShouldUseDirectHardwareBypass(
+            bool hasInboundRemoteStream,
+            bool hasRemoteSubscriberToLocal,
+            std::vector<std::string> const& activeLocalOutputGlobalIds,
+            std::string_view systemDefaultOutputGlobalId,
+            int localHostVolume,
+            bool localHostMuted) noexcept
+        {
+            if (hasInboundRemoteStream || hasRemoteSubscriberToLocal)
+            {
+                return false;
+            }
+            if (localHostMuted || localHostVolume != 100)
+            {
+                return false;
+            }
+            if (activeLocalOutputGlobalIds.empty())
+            {
+                return true;
+            }
+            return activeLocalOutputGlobalIds.size() == 1
+                && activeLocalOutputGlobalIds[0] == systemDefaultOutputGlobalId;
+        }
+
+        // 全设备统一音量键步进与静音群组恢复（仅作用于 effectiveRoutedHosts 非空的在线未挂起输出设备）
+        static int ApplyGlobalVolumeStep(
+            DistributedAudioMixerState& state,
+            std::vector<AudioEndpointDescriptor> const& catalog,
+            std::vector<std::string> const& onlineHostIds,
+            std::string_view action,
+            int deltaPct,
+            EntityVersionStamp const& stamp)
+        {
+            auto const normalizedOnline = NormalizeRoutedHostIds(onlineHostIds);
+            std::vector<std::string> activeIds;
+            for (auto const& desc : catalog)
+            {
+                if (desc.isInput || !desc.isOnline || desc.isSuspendedByDisconnect) continue;
+                if (ResolveEffectiveRoutedHosts(state, desc.globalId, normalizedOnline).empty()) continue;
+                auto it = state.outputDevices.find(desc.globalId);
+                if (it != state.outputDevices.end() && !it->second.muted)
+                {
+                    activeIds.push_back(desc.globalId);
+                }
+            }
+
+            if (action == "mute")
+            {
+                if (!activeIds.empty())
+                {
+                    state.lastActiveOutputSet = activeIds;
+                    for (auto const& id : activeIds)
+                    {
+                        auto& st = state.outputDevices[id];
+                        if (st.volume > 0) st.preMuteVolume = st.volume;
+                        st.muted = true;
+                        st.stamp = stamp;
+                    }
+                    return static_cast<int>(activeIds.size());
+                }
+                int restored = 0;
+                for (auto const& id : state.lastActiveOutputSet)
+                {
+                    bool online = false;
+                    for (auto const& desc : catalog)
+                    {
+                        if (desc.globalId == id && !desc.isInput && desc.isOnline && !desc.isSuspendedByDisconnect)
+                        {
+                            online = true;
+                            break;
+                        }
+                    }
+                    if (!online) continue;
+                    if (ResolveEffectiveRoutedHosts(state, id, normalizedOnline).empty()) continue;
+                    auto& st = state.outputDevices[id];
+                    st.muted = false;
+                    if (st.volume <= 0)
+                    {
+                        st.volume = (st.preMuteVolume > 0) ? st.preMuteVolume : kDefaultOutputRestoreVolume;
+                    }
+                    st.stamp = stamp;
+                    ++restored;
+                }
+                return restored;
+            }
+
+            int signedDelta = deltaPct;
+            if (action == "down" && signedDelta > 0) signedDelta = -signedDelta;
+            if (action == "up" && signedDelta < 0) signedDelta = -signedDelta;
+
+            for (auto const& id : activeIds)
+            {
+                auto& st = state.outputDevices[id];
+                int nextVol = std::clamp(st.volume + signedDelta, 0, 100);
+                st.volume = nextVol;
+                if (nextVol > 0)
+                {
+                    st.preMuteVolume = nextVol;
+                }
+                st.stamp = stamp;
+            }
+            return static_cast<int>(activeIds.size());
+        }
+    };
+
+    // =========================================================================
+    // 6. MDA1 32B 媒体帧编解码（Big-Endian）、PCM16LE 转换、防重放与 DTX
+    // =========================================================================
+
+    inline constexpr uint64_t ReadBe64(uint8_t const* p) noexcept
+    {
+        uint64_t v = 0;
+        for (int i = 0; i < 8; ++i)
+        {
+            v = (v << 8) | static_cast<uint64_t>(p[i]);
+        }
+        return v;
+    }
+
+    struct AudioUdpFrameHeader
+    {
+        uint8_t version{ kAudioMediaVersion };
+        bool isDtxHeartbeat{ false };
+        bool isEncrypted{ false };
+        uint8_t channels{ 2 };
+        AudioCodecKind codec{ AudioCodecKind::Pcm16Le48k };
+        AudioStreamKind streamKind{ AudioStreamKind::HostSystemAudio };
+        uint16_t frameSamples{ kDefaultFrameSamples5ms };
+        uint32_t sourceHostShortId{ 0 };
+        uint32_t seq{ 0 };
+        uint64_t captureMonotonicUs{ 0 };
+        uint64_t authTag64{ 0 };
+
+        bool operator==(AudioUdpFrameHeader const&) const = default;
+    };
+
+    inline uint8_t PackVersionFlags(AudioUdpFrameHeader const& hdr) noexcept
+    {
+        return static_cast<uint8_t>(
+            ((static_cast<uint32_t>(hdr.version) & 0x03u) << 6)
+            | ((hdr.isDtxHeartbeat ? 1u : 0u) << 5)
+            | ((hdr.isEncrypted ? 1u : 0u) << 4)
+            | ((static_cast<uint32_t>(hdr.channels) & 0x03u) << 2)
+            | (static_cast<uint32_t>(hdr.codec) & 0x03u));
+    }
+
+    inline std::vector<uint8_t> EncodeUdpFrame(
+        AudioUdpFrameHeader const& hdr,
+        uint8_t const* payload,
+        size_t payloadLen,
+        std::array<uint8_t, kSessionKeyBytes> const& sessionKey)
+    {
+        std::vector<uint8_t> frame(kUdpHeaderBytes + payloadLen);
+        std::memcpy(frame.data() + 0, PeerProtocol::kAudioMediaMagic.data(), 4);
+        frame[4] = PackVersionFlags(hdr);
+        frame[5] = static_cast<uint8_t>(hdr.streamKind);
+        PeerProtocol::WriteBe16(frame.data() + 6, hdr.frameSamples);
+        PeerProtocol::WriteBe32(frame.data() + 8, hdr.sourceHostShortId);
+        PeerProtocol::WriteBe32(frame.data() + 12, hdr.seq);
+        PeerProtocol::WriteBe64(frame.data() + 16, hdr.captureMonotonicUs);
+
+        if (payloadLen > 0 && payload != nullptr)
+        {
+            std::memcpy(frame.data() + kUdpHeaderBytes, payload, payloadLen);
+        }
+
+        // HMAC-SHA256(sessionKey, Header[0..23] || Payload) 取前 8 字节作为 authTag64
+        std::vector<uint8_t> macInput;
+        macInput.reserve(24 + payloadLen);
+        macInput.insert(macInput.end(), frame.data(), frame.data() + 24);
+        if (payloadLen > 0 && payload != nullptr)
+        {
+            macInput.insert(macInput.end(), payload, payload + payloadLen);
+        }
+        auto digest = PeerProtocol::HmacSha256(
+            sessionKey.data(), sessionKey.size(),
+            macInput.data(), macInput.size());
+        std::memcpy(frame.data() + 24, digest.data(), 8);
+        return frame;
+    }
+
+    inline bool DecodeUdpFrame(
+        uint8_t const* data,
+        size_t len,
+        std::array<uint8_t, kSessionKeyBytes> const& sessionKey,
+        AudioUdpFrameHeader& outHdr,
+        std::vector<uint8_t>& outPayload)
+    {
+        if (!data || len < kUdpHeaderBytes)
+        {
+            return false;
+        }
+        if (std::memcmp(data, PeerProtocol::kAudioMediaMagic.data(), 4) != 0)
+        {
+            return false;
+        }
+
+        uint8_t const vf = data[4];
+        uint8_t const ver = static_cast<uint8_t>((vf >> 6) & 0x03u);
+        uint8_t const ch = static_cast<uint8_t>((vf >> 2) & 0x03u);
+        if (ver != kAudioMediaVersion || (ch != 1u && ch != 2u))
+        {
+            return false;
+        }
+
+        size_t const payloadLen = len - kUdpHeaderBytes;
+        std::vector<uint8_t> macInput;
+        macInput.reserve(24 + payloadLen);
+        macInput.insert(macInput.end(), data, data + 24);
+        if (payloadLen > 0)
+        {
+            macInput.insert(macInput.end(), data + kUdpHeaderBytes, data + len);
+        }
+        auto expected = PeerProtocol::HmacSha256(
+            sessionKey.data(), sessionKey.size(),
+            macInput.data(), macInput.size());
+        if (!PeerProtocol::ConstantTimeEqual(data + 24, expected.data(), 8))
+        {
+            return false;
+        }
+
+        outHdr.version = ver;
+        outHdr.isDtxHeartbeat = ((vf >> 5) & 0x01u) != 0u;
+        outHdr.isEncrypted = ((vf >> 4) & 0x01u) != 0u;
+        outHdr.channels = ch;
+        outHdr.codec = static_cast<AudioCodecKind>(vf & 0x03u);
+        outHdr.streamKind = static_cast<AudioStreamKind>(data[5]);
+        outHdr.frameSamples = PeerProtocol::ReadBe16(data + 6);
+        outHdr.sourceHostShortId = PeerProtocol::ReadBe32(data + 8);
+        outHdr.seq = PeerProtocol::ReadBe32(data + 12);
+        outHdr.captureMonotonicUs = ReadBe64(data + 16);
+        outHdr.authTag64 = ReadBe64(data + 24);
+
+        outPayload.assign(data + kUdpHeaderBytes, data + len);
+        return true;
+    }
+
+    inline std::vector<uint8_t> FloatToPcm16Le(float const* samples, size_t count)
+    {
+        std::vector<uint8_t> bytes(count * 2);
+        for (size_t i = 0; i < count; ++i)
+        {
+            float const clamped = std::clamp(samples[i], -1.0f, 1.0f);
+            float const scaled = (clamped >= 0.0f) ? (clamped * 32767.0f) : (clamped * 32768.0f);
+            int const rounded = std::clamp(static_cast<int>(std::lround(scaled)), -32768, 32767);
+            uint16_t const u = static_cast<uint16_t>(static_cast<int16_t>(rounded));
+            bytes[i * 2 + 0] = static_cast<uint8_t>(u & 0xFFu);
+            bytes[i * 2 + 1] = static_cast<uint8_t>((u >> 8) & 0xFFu);
+        }
+        return bytes;
+    }
+
+    inline std::vector<uint8_t> Int16ToPcm16Le(int16_t const* samples, size_t count)
+    {
+        std::vector<uint8_t> bytes(count * 2);
+        for (size_t i = 0; i < count; ++i)
+        {
+            uint16_t const u = static_cast<uint16_t>(samples[i]);
+            bytes[i * 2 + 0] = static_cast<uint8_t>(u & 0xFFu);
+            bytes[i * 2 + 1] = static_cast<uint8_t>((u >> 8) & 0xFFu);
+        }
+        return bytes;
+    }
+
+    inline void Pcm16LeToFloat(uint8_t const* bytes, size_t byteCount, float* outSamples) noexcept
+    {
+        size_t const count = byteCount / 2;
+        for (size_t i = 0; i < count; ++i)
+        {
+            uint16_t const u = static_cast<uint16_t>(bytes[i * 2 + 0])
+                | (static_cast<uint16_t>(bytes[i * 2 + 1]) << 8);
+            int16_t const s = static_cast<int16_t>(u);
+            outSamples[i] = (s < 0) ? (static_cast<float>(s) / 32768.0f) : (static_cast<float>(s) / 32767.0f);
+        }
+    }
+
+    // 512 包滑动防重放窗口
+    class ReplayWindow
+    {
+    public:
+        static constexpr uint32_t kWindowSize = 512;
+
+        void Reset() noexcept
+        {
+            m_initialized = false;
+            m_maxSeq = 0;
+            m_bitmap.fill(0);
+        }
+
+        // 返回 true 表示合法新包并已登记；false 表示重放包或过期包
+        bool Accept(uint32_t seq) noexcept
+        {
+            if (!m_initialized)
+            {
+                m_initialized = true;
+                m_maxSeq = seq;
+                m_bitmap.fill(0);
+                SetBit(0);
+                return true;
+            }
+
+            int32_t const diff = static_cast<int32_t>(seq - m_maxSeq);
+            if (diff > 0)
+            {
+                uint32_t const shift = static_cast<uint32_t>(diff);
+                ShiftLeft(shift);
+                m_maxSeq = seq;
+                SetBit(0);
+                return true;
+            }
+
+            uint32_t const age = static_cast<uint32_t>(-diff);
+            if (age >= kWindowSize)
+            {
+                return false;
+            }
+            if (TestBit(age))
+            {
+                return false;
+            }
+            SetBit(age);
+            return true;
+        }
+
+        uint32_t MaxSeq() const noexcept { return m_maxSeq; }
+
+    private:
+        void SetBit(uint32_t offset) noexcept
+        {
+            m_bitmap[offset >> 6] |= (uint64_t{ 1 } << (offset & 63u));
+        }
+
+        bool TestBit(uint32_t offset) const noexcept
+        {
+            return (m_bitmap[offset >> 6] & (uint64_t{ 1 } << (offset & 63u))) != 0u;
+        }
+
+        void ShiftLeft(uint32_t shift) noexcept
+        {
+            if (shift >= kWindowSize)
+            {
+                m_bitmap.fill(0);
+                return;
+            }
+            uint32_t const wordShift = shift >> 6;
+            uint32_t const bitShift = shift & 63u;
+            for (int i = 7; i >= 0; --i)
+            {
+                uint64_t val = 0;
+                int const src = i - static_cast<int>(wordShift);
+                if (src >= 0)
+                {
+                    val = m_bitmap[static_cast<size_t>(src)] << bitShift;
+                    if (bitShift > 0 && src - 1 >= 0)
+                    {
+                        val |= m_bitmap[static_cast<size_t>(src - 1)] >> (64u - bitShift);
+                    }
+                }
+                m_bitmap[static_cast<size_t>(i)] = val;
+            }
+        }
+
+        bool m_initialized{ false };
+        uint32_t m_maxSeq{ 0 };
+        std::array<uint64_t, 8> m_bitmap{};
+    };
+
+    // DTX 连续静音停发检测器（-65 dBFS 连续 100 帧 -> 3 帧余弦淡出 -> 休眠，每 200 帧发 32B 心跳）
+    enum class DtxAction : uint8_t
+    {
+        SendAudio = 0,
+        SendHeartbeat = 1,
+        Suppress = 2,
+    };
+
+    class DtxDetector
+    {
+    public:
+        static constexpr float kSilenceThresholdLinear = 0.0005623413f; // 10^(-65/20)
+        static constexpr uint32_t kSilenceHangoverFrames = 100;         // 500 ms @ 5ms
+        static constexpr uint32_t kFadeOutFrames = 3;
+        static constexpr uint32_t kHeartbeatIntervalFrames = 200;       // 1000 ms @ 5ms
+
+        void Reset() noexcept
+        {
+            m_silentFrames = 0;
+            m_sleepFrames = 0;
+            m_sleeping = false;
+        }
+
+        bool IsSleeping() const noexcept { return m_sleeping; }
+
+        DtxAction ProcessFrame(float* interleavedSamples, size_t sampleCount) noexcept
+        {
+            float peak = 0.0f;
+            for (size_t i = 0; i < sampleCount; ++i)
+            {
+                float const a = std::fabs(interleavedSamples[i]);
+                if (a > peak) peak = a;
+            }
+
+            if (peak > kSilenceThresholdLinear)
+            {
+                m_silentFrames = 0;
+                m_sleepFrames = 0;
+                m_sleeping = false;
+                return DtxAction::SendAudio;
+            }
+
+            ++m_silentFrames;
+            if (m_silentFrames <= kSilenceHangoverFrames)
+            {
+                return DtxAction::SendAudio;
+            }
+
+            uint32_t const fadeIdx = m_silentFrames - kSilenceHangoverFrames;
+            if (fadeIdx <= kFadeOutFrames)
+            {
+                // 3 帧平滑余弦淡出至 0
+                constexpr double kPi = 3.14159265358979323846;
+                double const totalSamples = static_cast<double>(kFadeOutFrames * std::max<size_t>(1, sampleCount));
+                double const baseOffset = static_cast<double>((fadeIdx - 1) * sampleCount);
+                for (size_t i = 0; i < sampleCount; ++i)
+                {
+                    double const t = (baseOffset + static_cast<double>(i + 1)) / totalSamples;
+                    float const gain = static_cast<float>(0.5 * (1.0 + std::cos(kPi * std::clamp(t, 0.0, 1.0))));
+                    interleavedSamples[i] *= gain;
+                }
+                if (fadeIdx == kFadeOutFrames)
+                {
+                    m_sleeping = true;
+                    m_sleepFrames = 0;
+                }
+                return DtxAction::SendAudio;
+            }
+
+            m_sleeping = true;
+            ++m_sleepFrames;
+            if (m_sleepFrames >= kHeartbeatIntervalFrames)
+            {
+                m_sleepFrames = 0;
+                return DtxAction::SendHeartbeat;
+            }
+            return DtxAction::Suppress;
+        }
+
+    private:
+        uint32_t m_silentFrames{ 0 };
+        uint32_t m_sleepFrames{ 0 };
+        bool m_sleeping{ false };
+    };
+} // namespace AudioMixer

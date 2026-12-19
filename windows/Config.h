@@ -178,6 +178,15 @@ namespace Config
         inline constexpr wchar_t kManualDiagMapVal[] = L"ManualDiagonalInchesMap";
         inline constexpr wchar_t kForceAlphaSetVal[] = L"ForceAlphaOverlayKeys";
         inline constexpr wchar_t kTrustedPeerSlotsVal[] = L"TrustedPeerSlots";
+        inline constexpr wchar_t kAudioExpandedColumnVal[] = L"AudioExpandedColumn";
+        inline constexpr wchar_t kAudioRouterViewModeVal[] = L"AudioRouterViewMode";
+        inline constexpr wchar_t kAudioRouterExpandedVal[] = L"AudioRouterExpanded";
+        inline constexpr wchar_t kAudioMicExpandedVal[] = L"AudioMicExpanded";
+        inline constexpr wchar_t kAudioFocusedOutputIdVal[] = L"AudioFocusedOutputId";
+        inline constexpr wchar_t kShowAudioMixerInPanelVal[] = L"ShowAudioMixerInPanel";
+        inline constexpr wchar_t kAutoSpeakerAecVal[] = L"AutoSpeakerAec";
+        inline constexpr wchar_t kAudioMuteRecoveryVal[] = L"AudioMuteRecovery";
+        inline constexpr wchar_t kAudioSessionMuteRecoveryVal[] = L"AudioSessionMuteRecovery";
 
         inline std::optional<uint32_t> ReadDword(wchar_t const* valueName) noexcept
         {
@@ -532,5 +541,378 @@ namespace Config
             slots.end());
         if (slots.size() == prevSize) return true;
         return SaveTrustedPeerSlots(slots);
+    }
+
+    // =========================================================================
+    // Phase 5 跨设备音频混合器持久化（跨平台可单测，共享 HKCU\Software\Wuhan\MiDisplay）
+    // =========================================================================
+
+    struct AudioMuteRecoveryRecord
+    {
+        std::wstring endpointId;
+        bool originalMuted{ false };
+
+        bool operator==(AudioMuteRecoveryRecord const&) const = default;
+    };
+
+    inline std::wstring EncodeAudioMuteRecovery(std::wstring const& endpointId, bool originalMuted)
+    {
+        std::wstring cleanId = DetailP1::SanitizeField(endpointId);
+        // 去除首尾空白，避免空端点写入脏恢复记录
+        while (!cleanId.empty() && cleanId.front() == L' ') cleanId.erase(cleanId.begin());
+        while (!cleanId.empty() && cleanId.back() == L' ') cleanId.pop_back();
+        if (cleanId.empty())
+        {
+            return {};
+        }
+        cleanId.push_back(L'\t');
+        cleanId.push_back(originalMuted ? L'1' : L'0');
+        return cleanId;
+    }
+
+    inline std::optional<AudioMuteRecoveryRecord> ParseAudioMuteRecovery(std::wstring_view raw)
+    {
+        size_t const tab = raw.find(L'\t');
+        if (tab == std::wstring_view::npos || tab == 0u || tab + 1u >= raw.size())
+        {
+            return std::nullopt;
+        }
+        // 拒绝多余分隔符
+        if (raw.find(L'\t', tab + 1u) != std::wstring_view::npos)
+        {
+            return std::nullopt;
+        }
+
+        std::wstring_view const idPart = raw.substr(0u, tab);
+        std::wstring_view const flagPart = raw.substr(tab + 1u);
+        if (flagPart != L"0" && flagPart != L"1")
+        {
+            return std::nullopt;
+        }
+
+        bool hasNonSpace = false;
+        for (wchar_t ch : idPart)
+        {
+            if (ch == L'\r' || ch == L'\n')
+            {
+                return std::nullopt;
+            }
+            if (ch != L' ')
+            {
+                hasNonSpace = true;
+            }
+        }
+        if (!hasNonSpace)
+        {
+            return std::nullopt;
+        }
+
+        AudioMuteRecoveryRecord rec{};
+        rec.endpointId.assign(idPart);
+        rec.originalMuted = (flagPart == L"1");
+        return rec;
+    }
+
+    struct AudioSessionMuteRecoveryEntry
+    {
+        std::wstring endpointId;
+        std::wstring sessionId;
+
+        bool operator==(AudioSessionMuteRecoveryEntry const&) const = default;
+    };
+
+    inline constexpr size_t kMaxAudioSessionMuteRecoveryEntries = 64u;
+
+    inline std::wstring EncodeAudioSessionMuteRecovery(
+        std::vector<AudioSessionMuteRecoveryEntry> const& entries)
+    {
+        auto cleanField = [](std::wstring raw) -> std::wstring {
+            std::wstring s = DetailP1::SanitizeField(std::move(raw));
+            while (!s.empty() && s.front() == L' ') s.erase(s.begin());
+            while (!s.empty() && s.back() == L' ') s.pop_back();
+            return s;
+        };
+
+        std::vector<AudioSessionMuteRecoveryEntry> deduped;
+        deduped.reserve(std::min<size_t>(entries.size(), kMaxAudioSessionMuteRecoveryEntries));
+        for (auto const& e : entries)
+        {
+            if (deduped.size() >= kMaxAudioSessionMuteRecoveryEntries)
+            {
+                break;
+            }
+            std::wstring cleanEp = cleanField(e.endpointId);
+            std::wstring cleanSess = cleanField(e.sessionId);
+            if (cleanEp.empty() || cleanSess.empty())
+            {
+                continue;
+            }
+            AudioSessionMuteRecoveryEntry normalized{ std::move(cleanEp), std::move(cleanSess) };
+            if (std::find(deduped.begin(), deduped.end(), normalized) == deduped.end())
+            {
+                deduped.push_back(std::move(normalized));
+            }
+        }
+
+        std::wstring out;
+        for (size_t i = 0; i < deduped.size(); ++i)
+        {
+            if (i > 0u) out.push_back(L'\n');
+            out += deduped[i].endpointId;
+            out.push_back(L'\t');
+            out += deduped[i].sessionId;
+        }
+        return out;
+    }
+
+    inline std::vector<AudioSessionMuteRecoveryEntry> ParseAudioSessionMuteRecovery(std::wstring_view raw)
+    {
+        std::vector<AudioSessionMuteRecoveryEntry> out;
+        size_t pos = 0u;
+        while (pos < raw.size() && out.size() < kMaxAudioSessionMuteRecoveryEntries)
+        {
+            size_t const nl = raw.find(L'\n', pos);
+            std::wstring_view line = (nl == std::wstring_view::npos)
+                ? raw.substr(pos)
+                : raw.substr(pos, nl - pos);
+            pos = (nl == std::wstring_view::npos) ? raw.size() : (nl + 1u);
+            if (line.empty())
+            {
+                continue;
+            }
+
+            size_t const tab = line.find(L'\t');
+            if (tab == std::wstring_view::npos || tab == 0u || tab + 1u >= line.size())
+            {
+                continue;
+            }
+            if (line.find(L'\t', tab + 1u) != std::wstring_view::npos)
+            {
+                continue;
+            }
+
+            std::wstring_view const epPart = line.substr(0u, tab);
+            std::wstring_view const sessPart = line.substr(tab + 1u);
+
+            auto validatePart = [](std::wstring_view part) noexcept -> bool {
+                bool hasNonSpace = false;
+                for (wchar_t ch : part)
+                {
+                    if (ch == L'\r' || ch == L'\n')
+                    {
+                        return false;
+                    }
+                    if (ch != L' ')
+                    {
+                        hasNonSpace = true;
+                    }
+                }
+                return hasNonSpace;
+            };
+
+            if (!validatePart(epPart) || !validatePart(sessPart))
+            {
+                continue;
+            }
+
+            AudioSessionMuteRecoveryEntry entry{};
+            entry.endpointId.assign(epPart);
+            entry.sessionId.assign(sessPart);
+            if (std::find(out.begin(), out.end(), entry) == out.end())
+            {
+                out.push_back(std::move(entry));
+            }
+        }
+        return out;
+    }
+
+    // 音频混合器三栏展开列（-1=none, 0=mic, 1=hosts, 2=outputs，默认 0）
+    inline int GetAudioExpandedColumn() noexcept
+    {
+        auto raw = DetailP1::ReadDword(DetailP1::kAudioExpandedColumnVal);
+        if (!raw.has_value())
+        {
+            return 0;
+        }
+        int const col = static_cast<int>(static_cast<int32_t>(*raw));
+        if (col < -1 || col > 2)
+        {
+            return 0;
+        }
+        return col;
+    }
+
+    inline bool SetAudioExpandedColumn(int column) noexcept
+    {
+        int const clamped = std::clamp(column, -1, 2);
+        return DetailP1::WriteDword(
+            DetailP1::kAudioExpandedColumnVal,
+            static_cast<uint32_t>(static_cast<int32_t>(clamped)));
+    }
+
+    // 跨机音频路由视图模式合法值规范化（0=Tape, 1=Matrix, 2=Dial，非法值回退 0=Tape）
+    inline constexpr int ClampAudioRouterViewMode(int rawMode) noexcept
+    {
+        return (rawMode >= 0 && rawMode <= 2) ? rawMode : 0;
+    }
+
+    inline std::string SanitizeAudioFocusedOutputId(std::string_view rawId)
+    {
+        size_t start = 0u;
+        size_t end = rawId.size();
+        while (start < end
+            && (rawId[start] == ' ' || rawId[start] == '\t' || rawId[start] == '\r' || rawId[start] == '\n'))
+        {
+            ++start;
+        }
+        while (end > start
+            && (rawId[end - 1u] == ' ' || rawId[end - 1u] == '\t' || rawId[end - 1u] == '\r' || rawId[end - 1u] == '\n'))
+        {
+            --end;
+        }
+        std::string out;
+        out.reserve(end - start);
+        for (size_t i = start; i < end; ++i)
+        {
+            char const ch = rawId[i];
+            if (ch == '\r' || ch == '\n' || ch == '\t' || ch == '\0')
+            {
+                continue;
+            }
+            out.push_back(ch);
+            if (out.size() >= 127u)
+            {
+                break;
+            }
+        }
+        return out;
+    }
+
+    // 音频路由托盘视图模式（0=Tape, 1=Matrix, 2=Dial，默认 0=Tape）
+    inline int GetAudioRouterViewMode() noexcept
+    {
+        auto raw = DetailP1::ReadDword(DetailP1::kAudioRouterViewModeVal);
+        if (!raw.has_value())
+        {
+            return 0;
+        }
+        return ClampAudioRouterViewMode(static_cast<int>(static_cast<int32_t>(*raw)));
+    }
+
+    inline bool SetAudioRouterViewMode(int mode) noexcept
+    {
+        int const normalized = ClampAudioRouterViewMode(mode);
+        return DetailP1::WriteDword(
+            DetailP1::kAudioRouterViewModeVal,
+            static_cast<uint32_t>(normalized));
+    }
+
+    // 托盘音频路由折叠/展开态（默认 false = 折叠，仅展示经典主音量条与麦/喇叭设备点阵）
+    inline bool GetAudioRouterExpanded() noexcept
+    {
+        return DetailP1::ReadDword(DetailP1::kAudioRouterExpandedVal).value_or(0u) != 0u;
+    }
+
+    inline bool SetAudioRouterExpanded(bool expanded) noexcept
+    {
+        return DetailP1::WriteDword(DetailP1::kAudioRouterExpandedVal, expanded ? 1u : 0u);
+    }
+
+    // 托盘音频路由底部麦克风模块展开态（默认 true）
+    inline bool GetAudioMicExpanded() noexcept
+    {
+        return DetailP1::ReadDword(DetailP1::kAudioMicExpandedVal).value_or(1u) != 0u;
+    }
+
+    inline bool SetAudioMicExpanded(bool expanded) noexcept
+    {
+        return DetailP1::WriteDword(DetailP1::kAudioMicExpandedVal, expanded ? 1u : 0u);
+    }
+
+    // 音频路由当前聚焦的输出设备 globalId（默认 ""）
+    inline std::string GetAudioFocusedOutputId()
+    {
+        auto raw = DetailP1::ReadWide(DetailP1::kAudioFocusedOutputIdVal);
+        if (!raw.has_value())
+        {
+            return {};
+        }
+        return SanitizeAudioFocusedOutputId(DetailP1::WideToUtf8Inline(*raw));
+    }
+
+    inline bool SetAudioFocusedOutputId(std::string const& outputGlobalId)
+    {
+        std::string const clean = SanitizeAudioFocusedOutputId(outputGlobalId);
+        return DetailP1::WriteWide(DetailP1::kAudioFocusedOutputIdVal, DetailP1::Utf8ToWideInline(clean));
+    }
+
+    // 面板是否显示三栏音频混合器卡片（默认 true）
+    inline bool ShowAudioMixerInPanel() noexcept
+    {
+        return DetailP1::ReadDword(DetailP1::kShowAudioMixerInPanelVal).value_or(1u) != 0u;
+    }
+
+    inline bool SetShowAudioMixerInPanel(bool show) noexcept
+    {
+        return DetailP1::WriteDword(DetailP1::kShowAudioMixerInPanelVal, show ? 1u : 0u);
+    }
+
+    // 外放时自动消除麦克风回声（WebRTC AEC3，默认 true）
+    inline bool AutoSpeakerAecEnabled() noexcept
+    {
+        return DetailP1::ReadDword(DetailP1::kAutoSpeakerAecVal).value_or(1u) != 0u;
+    }
+
+    inline bool SetAutoSpeakerAecEnabled(bool enabled) noexcept
+    {
+        return DetailP1::WriteDword(DetailP1::kAutoSpeakerAecVal, enabled ? 1u : 0u);
+    }
+
+    // 第一级本机闭嘴崩溃恢复记录（"<endpointId>\t<0|1>"）
+    inline std::optional<AudioMuteRecoveryRecord> GetAudioMuteRecovery()
+    {
+        auto raw = DetailP1::ReadWide(DetailP1::kAudioMuteRecoveryVal);
+        if (!raw.has_value())
+        {
+            return std::nullopt;
+        }
+        return ParseAudioMuteRecovery(*raw);
+    }
+
+    inline bool SetAudioMuteRecovery(std::wstring const& endpointId, bool originalMuted)
+    {
+        std::wstring encoded = EncodeAudioMuteRecovery(endpointId, originalMuted);
+        if (encoded.empty())
+        {
+            return false;
+        }
+        return DetailP1::WriteWide(DetailP1::kAudioMuteRecoveryVal, encoded);
+    }
+
+    inline bool ClearAudioMuteRecovery()
+    {
+        return DetailP1::WriteWide(DetailP1::kAudioMuteRecoveryVal, L"");
+    }
+
+    // 默认输出端非本进程音频会话临时静音崩溃恢复表（换行分隔 "<endpointId>\t<sessionId>"，最多 64 条）
+    inline std::vector<AudioSessionMuteRecoveryEntry> GetAudioSessionMuteRecovery()
+    {
+        auto raw = DetailP1::ReadWide(DetailP1::kAudioSessionMuteRecoveryVal);
+        if (!raw.has_value())
+        {
+            return {};
+        }
+        return ParseAudioSessionMuteRecovery(*raw);
+    }
+
+    inline bool SetAudioSessionMuteRecovery(std::vector<AudioSessionMuteRecoveryEntry> const& entries)
+    {
+        std::wstring const encoded = EncodeAudioSessionMuteRecovery(entries);
+        return DetailP1::WriteWide(DetailP1::kAudioSessionMuteRecoveryVal, encoded);
+    }
+
+    inline bool ClearAudioSessionMuteRecovery()
+    {
+        return DetailP1::WriteWide(DetailP1::kAudioSessionMuteRecoveryVal, L"");
     }
 }

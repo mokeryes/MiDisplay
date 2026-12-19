@@ -1195,7 +1195,7 @@ namespace LiquidGlass
                 bool changed = false;
                 {
                     auto s = weakState.lock();
-                    if (!s || !s->enabled || s->dragging)
+                    if (!s || !s->enabled || !s->wheelEnabled || s->dragging)
                     {
                         return;
                     }
@@ -1282,6 +1282,15 @@ namespace LiquidGlass
             UpdateLayout(*m_state);
         }
 
+        void SetWheelEnabled(bool enabled)
+        {
+            if (!m_state)
+            {
+                return;
+            }
+            m_state->wheelEnabled = enabled;
+        }
+
         bool IsEnabled() const
         {
             return m_state && m_state->enabled;
@@ -1349,6 +1358,7 @@ namespace LiquidGlass
             double value{ 0.0 };
             double trackWidth{ 0.0 };
             bool enabled{ true };
+            bool wheelEnabled{ true };
             bool dragging{ false };
             winrt::Microsoft::UI::Xaml::Controls::Grid root{ nullptr };
             winrt::Microsoft::UI::Xaml::Controls::Border trackBg{ nullptr };

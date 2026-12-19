@@ -26,6 +26,7 @@ namespace TrayProtocol
     constexpr ULONG_PTR SnapshotId = 1;
     constexpr ULONG_PTR PeerConnectIpId = 2;
     constexpr ULONG_PTR PeerApplyLayoutId = 3;
+    inline constexpr ULONG_PTR AudioMixerCommandId = 4;
     constexpr int MaxMonitors = 8;
     constexpr int MaxDdcInputs = 8;
     constexpr int MaxPeerDiscoveredHosts = 6;
@@ -33,6 +34,9 @@ namespace TrayProtocol
     constexpr int MaxUnifiedDisplays = 16;
     constexpr int MaxTransferSlots = 8;
     constexpr int MaxTrustedPeers = 6;
+    inline constexpr int MaxAudioMics = 12;
+    inline constexpr int MaxAudioHosts = 6;
+    inline constexpr int MaxAudioOutputs = 16;
 
     // 编解码自定义 DDC 切源命令参数：(uint32_t(vcpOpcode) << 16) | code；高 8 位为 0 时默认 0x60
     inline constexpr int EncodeDdcInputCommandParam(uint8_t vcpOpcode, uint16_t code) noexcept
@@ -53,7 +57,15 @@ namespace TrayProtocol
         return static_cast<uint16_t>(static_cast<uint32_t>(param) & 0xFFFFu);
     }
 
-    enum class View { TogglePanel, Panel, ContextMenu, Settings, SettingsSynergy, Hud, PreviewHud };
+    enum class View { TogglePanel, Panel, ContextMenu, Settings, SettingsSynergy, SettingsAudio, Hud, PreviewHud };
+
+    // 托盘跨机音频路由视图模式（与 macOS AudioRouterViewMode 一一对应）
+    enum class AudioRouterViewMode : int
+    {
+        Tape = 0,
+        Matrix = 1,
+        Dial = 2,
+    };
 
     // HUD 多模态载荷类型（音量 / 亮度 / 3 秒长按软熄屏倒计时 / 热键切源 / 屏幕识别）
     enum class HudMode : int
@@ -127,8 +139,16 @@ namespace TrayProtocol
         ReclaimKvmCursor,           // 兼容旧指令（对等模式下转发为安全回退）
         SetInputServiceEnabled,     // value: 0/1（系统输入服务：设备管理器 / PIN / UAC，热插拔生效）
         UpdateInputService,         // 一键更新已安装的系统输入服务
-        AllowFirewallRules,         // 一键放行 Windows 防火墙协同端口（UDP 49527 / TCP 49528-49529）
+        AllowFirewallRules,         // 一键放行 Windows 防火墙协同端口（UDP 49527 / TCP 49528-49529 / UDP 49530）
         ToggleSoftKvmCursorLock,    // 托盘一键切换共享光标锁定当前焦点屏幕（PooledOpen <-> PooledCursorLocked）
+        SetShowAudioMixer,          // value: 0/1（面板「音频混合器」三栏卡片模块显隐）
+        SetAutoSpeakerAec,          // value: 0/1（外放时自动消除麦克风回声开关）
+        ToggleAllAudioHosts,        // 一键全开/全关第 2 栏所有在线电脑音源
+        SetAudioExpandedColumn,     // value: -1=none, 0=mic, 1=hosts, 2=outputs
+        SetAudioRouterViewMode,     // value: 0=Tape, 1=Matrix, 2=Dial
+        SetAudioMicExpanded,        // value: 0/1（托盘音频路由底部麦克风模块展开态）
+        RescanVirtualMic,           // 重新检测本机虚拟麦克风驱动
+        SetAudioRouterExpanded,     // value: 0/1（托盘音频路由折叠/展开态，默认 false 折叠）
         Exit
     };
 
@@ -272,6 +292,78 @@ namespace TrayProtocol
         bool applyToSystem{ true };
         int displayCount{ 0 };
         UnifiedDisplayItem displays[MaxUnifiedDisplays]{};
+    };
+
+    // UI -> Tray WM_COPYDATA 载荷：音频混合器按 globalId / hostId 寻址操作 (dwData = AudioMixerCommandId)
+    enum class AudioUiOp : int
+    {
+        SelectActiveMic = 1,
+        ToggleMicMute = 2,
+        SetMicVolume = 3,
+        ToggleMicReceiver = 4,
+        ToggleHostMute = 5,
+        SetHostVolume = 6,
+        ToggleOutputMute = 7,
+        SetOutputVolume = 8,
+        ToggleOutputHostRoute = 9,
+        SetOutputHostRoute = 10,
+        DisconnectAllOutputRoutes = 11,
+        SelectFocusedOutput = 12,
+        SetMasterOutputVolume = 13,
+        ToggleMasterOutputMute = 14,
+        BeginMasterOutputDrag = 15,
+    };
+
+    struct AudioMixerCommandPayload
+    {
+        AudioUiOp op{ AudioUiOp::SelectActiveMic };
+        int value{ 0 };
+        bool isPreview{ false };
+        char targetId[128]{};
+        char secondaryId[48]{};
+    };
+
+    struct AudioMicSlot
+    {
+        char globalId[128]{};
+        char hostId[48]{};
+        char name[64]{};
+        char hostShortName[32]{};
+        int kind{ 0 };          // AudioEndpointKind
+        int volume{ 70 };       // 0..100
+        bool isActive{ false }; // 全局唯一激活收音主麦
+        bool muted{ false };
+        bool online{ false };
+    };
+
+    struct AudioHostSlot
+    {
+        char hostId[48]{};
+        char name[64]{};
+        char shortName[32]{};
+        char osLabel[16]{}; // "macOS" | "Win 11"
+        int volume{ 100 };  // 0..100
+        bool muted{ false };
+        bool receivesActiveMic{ false };
+        bool hasVirtualMicSink{ false };
+        bool isLocal{ false };
+        bool online{ false };
+    };
+
+    struct AudioOutputSlot
+    {
+        char globalId[128]{};
+        char hostId[48]{};
+        char name[64]{};
+        char hostShortName[32]{};
+        int kind{ 0 };      // AudioEndpointKind
+        int gainMode{ 0 };  // OutputGainControlMode
+        int volume{ 50 };   // 0..100
+        bool muted{ false };
+        bool online{ false };
+        bool suspendedByDisconnect{ false };
+        uint32_t routedHostsMask{ 0 };
+        bool isDefaultSystemOutput{ false };
     };
 
     struct PeerDisplayItem
@@ -565,12 +657,42 @@ namespace TrayProtocol
         int trustedPeerCount{ 0 };
         TrustedPeerSlotItem trustedPeers[MaxTrustedPeers]{};
         wchar_t diagnosticFeedback[96]{};
+
+        // —— Phase 5 跨设备三栏音频混合器状态快照（严格 POD）——
+        bool showAudioMixerInPanel{ true };
+        bool autoSpeakerAecEnabled{ true };
+        bool aecCurrentlyActive{ false };
+        int audioExpandedColumn{ 0 };
+        AudioRouterViewMode audioViewMode{ AudioRouterViewMode::Tape };
+        bool audioRouterExpanded{ false };
+        bool audioMicExpanded{ true };
+        char audioFocusedOutputId[128]{};
+        char localVirtualMicName[64]{};
+        int audioMicCount{ 0 };
+        int audioHostCount{ 0 };
+        int audioOutputCount{ 0 };
+        AudioMicSlot audioMics[MaxAudioMics]{};
+        AudioHostSlot audioHosts[MaxAudioHosts]{};
+        AudioOutputSlot audioOutputs[MaxAudioOutputs]{};
     };
 
     static_assert(std::is_trivially_copyable_v<TransferSlotItem>);
     static_assert(std::is_trivially_copyable_v<TrustedPeerSlotItem>);
     static_assert(std::is_trivially_copyable_v<DdcInputItem>);
+    static_assert(std::is_trivially_copyable_v<AudioMicSlot>);
+    static_assert(std::is_trivially_copyable_v<AudioHostSlot>);
+    static_assert(std::is_trivially_copyable_v<AudioOutputSlot>);
+    static_assert(std::is_trivially_copyable_v<AudioMixerCommandPayload>);
     static_assert(std::is_trivially_copyable_v<Snapshot>);
     static_assert(std::is_trivially_copyable_v<PeerConnectIpPayload>);
     static_assert(std::is_trivially_copyable_v<PeerApplyLayoutPayload>);
+    static_assert(std::is_standard_layout_v<AudioMicSlot>);
+    static_assert(std::is_standard_layout_v<AudioHostSlot>);
+    static_assert(std::is_standard_layout_v<AudioOutputSlot>);
+    static_assert(std::is_standard_layout_v<AudioMixerCommandPayload>);
+    static_assert(std::is_standard_layout_v<Snapshot>);
+    static_assert(static_cast<UINT>(Command::SetAudioRouterViewMode) < static_cast<UINT>(Command::Exit));
+    static_assert(static_cast<UINT>(Command::SetAudioMicExpanded) < static_cast<UINT>(Command::Exit));
+    static_assert(static_cast<UINT>(Command::RescanVirtualMic) < static_cast<UINT>(Command::Exit));
+    static_assert(static_cast<UINT>(Command::SetAudioRouterExpanded) < static_cast<UINT>(Command::Exit));
 }

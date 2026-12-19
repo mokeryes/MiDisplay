@@ -1,0 +1,2135 @@
+#include "AudioDspPipeline.h"
+#include "AudioMixerEngine.h"
+#include "AudioMixerProtocol.h"
+#include "PeerProtocol.h"
+#include "TrayProtocol.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <thread>
+#include <type_traits>
+#include <vector>
+
+namespace
+{
+    int g_passed = 0;
+    int g_failed = 0;
+
+    void Fail(char const* expr, int line)
+    {
+        std::cerr << "  FAIL (line " << line << "): " << expr << "\n";
+        ++g_failed;
+    }
+
+#define EXPECT_TRUE(cond) do { if (!(cond)) { Fail(#cond, __LINE__); return; } } while (0)
+#define EXPECT_EQ(a, b) do { if (!((a) == (b))) { Fail(#a " == " #b, __LINE__); return; } } while (0)
+#define EXPECT_NEAR(a, b, eps) do { if (std::fabs(static_cast<double>(a) - static_cast<double>(b)) > (eps)) { Fail(#a " ~= " #b, __LINE__); return; } } while (0)
+
+    void RunTest(char const* name, void (*fn)())
+    {
+        int const beforeFail = g_failed;
+        fn();
+        if (g_failed == beforeFail)
+        {
+            ++g_passed;
+            std::cout << "  ✓ " << name << "\n";
+        }
+        else
+        {
+            std::cout << "  ✗ " << name << "\n";
+        }
+    }
+
+    // 1. 双端共享 Golden Hex Vector 1 (48B 数据帧) & Vector 2 (32B DTX 心跳帧) + MTU 边界
+    void TestGoldenHexVectorsAndMtu()
+    {
+        auto keyOpt = PeerProtocol::HexToFixedBytes<AudioMixer::kSessionKeyBytes>("00112233445566778899aabbccddeeff");
+        EXPECT_TRUE(keyOpt.has_value());
+        auto const& key = *keyOpt;
+
+        // Vector 1: 48B 数据帧
+        AudioMixer::AudioUdpFrameHeader h1{};
+        h1.version = 1;
+        h1.isDtxHeartbeat = false;
+        h1.isEncrypted = false;
+        h1.channels = 2;
+        h1.codec = AudioMixer::AudioCodecKind::Pcm16Le48k;
+        h1.streamKind = AudioMixer::AudioStreamKind::HostSystemAudio;
+        h1.frameSamples = 4;
+        h1.sourceHostShortId = 0x12345678u;
+        h1.seq = 42u;
+        h1.captureMonotonicUs = 0x0000018E1A2B3C4Dull;
+
+        EXPECT_EQ(AudioMixer::PackVersionFlags(h1), 0x48u);
+
+        int16_t const pcm1[8] = { 0, 32767, -32768, 12345, -12345, 1000, -1000, 42 };
+        auto payload1 = AudioMixer::Int16ToPcm16Le(pcm1, 8);
+        auto wire1 = AudioMixer::EncodeUdpFrame(h1, payload1.data(), payload1.size(), key);
+        EXPECT_EQ(wire1.size(), 48u);
+
+        std::string const expectedHex1 =
+            "4d44413148010004123456780000002a0000018e1a2b3c4dfd074225df6fd9da"
+            "0000ff7f00803930c7cfe80318fc2a00";
+        EXPECT_EQ(PeerProtocol::BytesToHex(wire1.data(), wire1.size()), expectedHex1);
+
+        AudioMixer::AudioUdpFrameHeader decH1{};
+        std::vector<uint8_t> decP1;
+        EXPECT_TRUE(AudioMixer::DecodeUdpFrame(wire1.data(), wire1.size(), key, decH1, decP1));
+        EXPECT_EQ(decH1.version, 1u);
+        EXPECT_EQ(decH1.isDtxHeartbeat, false);
+        EXPECT_EQ(decH1.isEncrypted, false);
+        EXPECT_EQ(decH1.channels, 2u);
+        EXPECT_EQ(decH1.codec, AudioMixer::AudioCodecKind::Pcm16Le48k);
+        EXPECT_EQ(decH1.streamKind, AudioMixer::AudioStreamKind::HostSystemAudio);
+        EXPECT_EQ(decH1.frameSamples, 4u);
+        EXPECT_EQ(decH1.sourceHostShortId, 0x12345678u);
+        EXPECT_EQ(decH1.seq, 42u);
+        EXPECT_EQ(decH1.captureMonotonicUs, 0x0000018E1A2B3C4Dull);
+        EXPECT_EQ(decH1.authTag64, 0xfd074225df6fd9daull);
+        EXPECT_EQ(decP1, payload1);
+
+        // 篡改载荷任一字节必须拒绝
+        auto tampered = wire1;
+        tampered.back() ^= 0x01u;
+        EXPECT_TRUE(!AudioMixer::DecodeUdpFrame(tampered.data(), tampered.size(), key, decH1, decP1));
+
+        // Vector 2: 32B DTX 心跳帧
+        AudioMixer::AudioUdpFrameHeader h2{};
+        h2.version = 1;
+        h2.isDtxHeartbeat = true;
+        h2.isEncrypted = false;
+        h2.channels = 1;
+        h2.codec = AudioMixer::AudioCodecKind::Pcm16Le48k;
+        h2.streamKind = AudioMixer::AudioStreamKind::GlobalActiveMic;
+        h2.frameSamples = 480;
+        h2.sourceHostShortId = 0x89ABCDEFu;
+        h2.seq = 1001u;
+        h2.captureMonotonicUs = 0x0000000005F5E100ull;
+
+        EXPECT_EQ(AudioMixer::PackVersionFlags(h2), 0x64u);
+
+        auto wire2 = AudioMixer::EncodeUdpFrame(h2, nullptr, 0, key);
+        EXPECT_EQ(wire2.size(), 32u);
+
+        std::string const expectedHex2 =
+            "4d444131640201e089abcdef000003e90000000005f5e1008cd3a202b275d38e";
+        EXPECT_EQ(PeerProtocol::BytesToHex(wire2.data(), wire2.size()), expectedHex2);
+
+        AudioMixer::AudioUdpFrameHeader decH2{};
+        std::vector<uint8_t> decP2;
+        EXPECT_TRUE(AudioMixer::DecodeUdpFrame(wire2.data(), wire2.size(), key, decH2, decP2));
+        EXPECT_EQ(decH2.isDtxHeartbeat, true);
+        EXPECT_EQ(decH2.channels, 1u);
+        EXPECT_EQ(decH2.streamKind, AudioMixer::AudioStreamKind::GlobalActiveMic);
+        EXPECT_EQ(decH2.frameSamples, 480u);
+        EXPECT_EQ(decH2.sourceHostShortId, 0x89ABCDEFu);
+        EXPECT_EQ(decH2.seq, 1001u);
+        EXPECT_EQ(decH2.captureMonotonicUs, 0x0000000005F5E100ull);
+        EXPECT_EQ(decH2.authTag64, 0x8cd3a202b275d38eull);
+        EXPECT_TRUE(decP2.empty());
+
+        // 5ms 立体声包总长 = 32 + 240*2*2 = 992B < 1280B（免 IP 分片）
+        std::vector<float> stereo5ms(240 * 2, 0.25f);
+        auto stereoPayload = AudioMixer::FloatToPcm16Le(stereo5ms.data(), stereo5ms.size());
+        AudioMixer::AudioUdpFrameHeader h5ms{};
+        h5ms.channels = 2;
+        h5ms.frameSamples = 240;
+        auto wire5ms = AudioMixer::EncodeUdpFrame(h5ms, stereoPayload.data(), stereoPayload.size(), key);
+        EXPECT_EQ(wire5ms.size(), 992u);
+        EXPECT_TRUE(wire5ms.size() < AudioMixer::kMaxUnfragmentedUdpBytes);
+    }
+
+    // 2. 0x40..0x46 枚举值与全量 JSON 往返
+    void TestControlPlaneJsonRoundTrip()
+    {
+        EXPECT_EQ(PeerProtocol::kUdpAudioMediaPort, 49530u);
+        EXPECT_EQ(static_cast<uint8_t>(PeerProtocol::PeerMessageType::AudioSessionHello), 0x40u);
+        EXPECT_EQ(static_cast<uint8_t>(PeerProtocol::PeerMessageType::AudioCatalogSync), 0x41u);
+        EXPECT_EQ(static_cast<uint8_t>(PeerProtocol::PeerMessageType::AudioMixerStateSync), 0x42u);
+        EXPECT_EQ(static_cast<uint8_t>(PeerProtocol::PeerMessageType::AudioTileMutation), 0x43u);
+        EXPECT_EQ(static_cast<uint8_t>(PeerProtocol::PeerMessageType::AudioGlobalVolumeStep), 0x44u);
+        EXPECT_EQ(static_cast<uint8_t>(PeerProtocol::PeerMessageType::AudioStreamSubscription), 0x45u);
+        EXPECT_EQ(static_cast<uint8_t>(PeerProtocol::PeerMessageType::AudioDiagnosticStats), 0x46u);
+
+        // 0x40 AudioSessionHello
+        AudioMixer::AudioSessionHelloPacket hello{};
+        hello.v = 1;
+        hello.hostId = "550e8400-e29b-41d4-a716-446655440000";
+        hello.hostShortId = AudioMixer::DeriveHostShortId(hello.hostId);
+        EXPECT_TRUE(hello.hostShortId != 0u);
+        hello.udpMediaPort = 49530;
+        hello.sessionKeyHex = "00112233445566778899aabbccddeeff";
+        hello.capabilities = { "pcm16_5ms", "dtx", "aec3" };
+        hello.osVersion = "Windows 11 24H2";
+        auto helloParsed = AudioMixer::ParseAudioSessionHello(AudioMixer::SerializeAudioSessionHello(hello));
+        EXPECT_TRUE(helloParsed.has_value());
+        EXPECT_EQ(*helloParsed, hello);
+
+        // 0x41 AudioCatalogSync
+        AudioMixer::AudioCatalogSyncPacket cat{};
+        cat.hostId = hello.hostId;
+        cat.catalogRev = 7;
+        cat.hasVirtualMicSink = true;
+        cat.virtualMicName = "CABLE Input (VB-Audio Virtual Cable)";
+        AudioMixer::AudioEndpointDescriptor mic{};
+        mic.globalId = AudioMixer::MakeDeviceGlobalId(cat.hostId, "mic-usb-01");
+        mic.hostId = cat.hostId;
+        mic.hostShortName = "Windows";
+        mic.platformUid = "mic-usb-01";
+        mic.displayName = "USB Condenser Mic";
+        mic.isInput = true;
+        mic.kind = AudioMixer::AudioEndpointKind::ExternalMic;
+        mic.gainMode = AudioMixer::OutputGainControlMode::OsEndpointHardware;
+        cat.mics.push_back(mic);
+
+        AudioMixer::AudioEndpointDescriptor spk{};
+        spk.globalId = AudioMixer::MakeDeviceGlobalId(cat.hostId, "disp-27u");
+        spk.hostId = cat.hostId;
+        spk.hostShortName = "Windows";
+        spk.platformUid = "disp-27u";
+        spk.displayName = "Redmi 27U";
+        spk.isInput = false;
+        spk.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+        spk.gainMode = AudioMixer::OutputGainControlMode::SmartMonitorBleAdb;
+        spk.linkedDisplayKey = "XMI27B3-1234";
+        cat.outputs.push_back(spk);
+
+        auto catParsed = AudioMixer::ParseAudioCatalogSync(AudioMixer::SerializeAudioCatalogSync(cat));
+        EXPECT_TRUE(catParsed.has_value());
+        EXPECT_EQ(*catParsed, cat);
+
+        // 0x42 AudioMixerStateSync
+        AudioMixer::AudioMixerStateSyncPacket sync{};
+        sync.stateEpoch = 19;
+        sync.writerHostId = hello.hostId;
+        sync.activeMicId = mic.globalId;
+        sync.activeMicSelectionStamp = { 5, hello.hostId };
+        sync.micMuted = false;
+        sync.micVolume = 78;
+        sync.micStates[mic.globalId] = { 78, 78, false, { 5, hello.hostId } };
+        sync.micReceiverHostIds = { hello.hostId, "mac-host-01" };
+        sync.micReceivers[hello.hostId] = true;
+        sync.micReceivers["mac-host-01"] = true;
+        sync.micReceiverStamps[hello.hostId] = { 6, hello.hostId };
+        sync.micReceiverStamps["mac-host-01"] = { 6, hello.hostId };
+        sync.hostStates[hello.hostId] = { 80, 80, false, { 7, hello.hostId } };
+        sync.outputStates[spk.globalId] = { 35, 35, false, { 8, hello.hostId } };
+        sync.outputRoutes[spk.globalId] = { hello.hostId, "mac-host-01" };
+        sync.outputRouteStamps[spk.globalId] = { 11, hello.hostId };
+        sync.hasExplicitOutputRoutes = true;
+        auto syncParsed = AudioMixer::ParseAudioMixerStateSync(AudioMixer::SerializeAudioMixerStateSync(sync));
+        EXPECT_TRUE(syncParsed.has_value());
+        EXPECT_TRUE(syncParsed->hasExplicitOutputRoutes);
+        EXPECT_EQ(*syncParsed, sync);
+
+        // 0x43 AudioTileMutation (output + outputRoute)
+        AudioMixer::AudioTileMutationPacket mut{};
+        mut.entityKind = "output";
+        mut.entityId = spk.globalId;
+        mut.volume = 42;
+        mut.preMuteVolume = 42;
+        mut.muted = false;
+        mut.enabled = true;
+        mut.lamportSeq = 9;
+        mut.writerHostId = hello.hostId;
+        auto mutParsed = AudioMixer::ParseAudioTileMutation(AudioMixer::SerializeAudioTileMutation(mut));
+        EXPECT_TRUE(mutParsed.has_value());
+        EXPECT_EQ(*mutParsed, mut);
+
+        AudioMixer::AudioTileMutationPacket routeMut{};
+        routeMut.entityKind = "outputRoute";
+        routeMut.entityId = spk.globalId;
+        routeMut.volume = 0;
+        routeMut.preMuteVolume = 0;
+        routeMut.muted = false;
+        routeMut.enabled = true;
+        routeMut.routedHostIds = std::vector<std::string>{ "mac-host-01", hello.hostId };
+        routeMut.lamportSeq = 12;
+        routeMut.writerHostId = hello.hostId;
+        auto routeMutParsed = AudioMixer::ParseAudioTileMutation(AudioMixer::SerializeAudioTileMutation(routeMut));
+        EXPECT_TRUE(routeMutParsed.has_value());
+        EXPECT_TRUE(routeMutParsed->routedHostIds.has_value());
+        EXPECT_EQ(*routeMutParsed->routedHostIds, AudioMixer::NormalizeRoutedHostIds(*routeMut.routedHostIds));
+
+        // 0x44 AudioGlobalVolumeStep
+        AudioMixer::AudioGlobalVolumeStepPacket step{};
+        step.senderHostId = hello.hostId;
+        step.action = "up";
+        step.deltaPct = 4;
+        step.eventId = 1001;
+        auto stepParsed = AudioMixer::ParseAudioGlobalVolumeStep(AudioMixer::SerializeAudioGlobalVolumeStep(step));
+        EXPECT_TRUE(stepParsed.has_value());
+        EXPECT_EQ(*stepParsed, step);
+
+        // 0x45 AudioStreamSubscription
+        AudioMixer::AudioStreamSubscriptionPacket sub{};
+        sub.subscriberHostId = "mac-host-01";
+        sub.wantSystemAudio = true;
+        sub.wantActiveMic = false;
+        sub.targetUdpPort = 49530;
+        auto subParsed = AudioMixer::ParseAudioStreamSubscription(AudioMixer::SerializeAudioStreamSubscription(sub));
+        EXPECT_TRUE(subParsed.has_value());
+        EXPECT_EQ(*subParsed, sub);
+
+        // 0x46 AudioDiagnosticStats
+        AudioMixer::AudioDiagnosticStatsPacket diag{};
+        diag.hostId = hello.hostId;
+        diag.jitterMs = 1.25;
+        diag.packetLossPermille = 3;
+        diag.asrcRatioPpm = -48.5;
+        diag.ringLevelMs = 10.2;
+        diag.aecDelayMs = 64;
+        diag.aecErleDb = 28.5;
+        auto diagParsed = AudioMixer::ParseAudioDiagnosticStats(AudioMixer::SerializeAudioDiagnosticStats(diag));
+        EXPECT_TRUE(diagParsed.has_value());
+        EXPECT_EQ(diagParsed->hostId, diag.hostId);
+        EXPECT_NEAR(diagParsed->jitterMs, diag.jitterMs, 1e-3);
+        EXPECT_EQ(diagParsed->packetLossPermille, diag.packetLossPermille);
+        EXPECT_NEAR(diagParsed->asrcRatioPpm, diag.asrcRatioPpm, 1e-3);
+        EXPECT_NEAR(diagParsed->ringLevelMs, diag.ringLevelMs, 1e-3);
+        EXPECT_EQ(diagParsed->aecDelayMs, diag.aecDelayMs);
+        EXPECT_NEAR(diagParsed->aecErleDb, diag.aecErleDb, 1e-3);
+    }
+
+    // 3. TrayProtocol POD 静态断言与 Command::Exit 边界校验
+    void TestTrayProtocolPodAndCommandBounds()
+    {
+        static_assert(std::is_trivially_copyable_v<TrayProtocol::Snapshot>);
+        static_assert(std::is_trivially_copyable_v<TrayProtocol::AudioMixerCommandPayload>);
+        static_assert(std::is_trivially_copyable_v<TrayProtocol::AudioMicSlot>);
+        static_assert(std::is_trivially_copyable_v<TrayProtocol::AudioHostSlot>);
+        static_assert(std::is_trivially_copyable_v<TrayProtocol::AudioOutputSlot>);
+        static_assert(std::is_standard_layout_v<TrayProtocol::Snapshot>);
+        static_assert(std::is_standard_layout_v<TrayProtocol::AudioMixerCommandPayload>);
+        static_assert(std::is_standard_layout_v<TrayProtocol::AudioMicSlot>);
+        static_assert(std::is_standard_layout_v<TrayProtocol::AudioHostSlot>);
+        static_assert(std::is_standard_layout_v<TrayProtocol::AudioOutputSlot>);
+
+        EXPECT_EQ(TrayProtocol::AudioMixerCommandId, static_cast<ULONG_PTR>(4));
+        EXPECT_EQ(TrayProtocol::MaxAudioMics, 12);
+        EXPECT_EQ(TrayProtocol::MaxAudioHosts, 6);
+        EXPECT_EQ(TrayProtocol::MaxAudioOutputs, 16);
+
+        // View::SettingsAudio 严格位于 SettingsSynergy 后、Hud 前
+        EXPECT_TRUE(static_cast<int>(TrayProtocol::View::SettingsAudio) > static_cast<int>(TrayProtocol::View::SettingsSynergy));
+        EXPECT_TRUE(static_cast<int>(TrayProtocol::View::SettingsAudio) < static_cast<int>(TrayProtocol::View::Hud));
+
+        EXPECT_EQ(static_cast<int>(TrayProtocol::AudioRouterViewMode::Tape), 0);
+        EXPECT_EQ(static_cast<int>(TrayProtocol::AudioRouterViewMode::Matrix), 1);
+        EXPECT_EQ(static_cast<int>(TrayProtocol::AudioRouterViewMode::Dial), 2);
+
+        EXPECT_EQ(static_cast<int>(TrayProtocol::AudioUiOp::ToggleOutputHostRoute), 9);
+        EXPECT_EQ(static_cast<int>(TrayProtocol::AudioUiOp::SetOutputHostRoute), 10);
+        EXPECT_EQ(static_cast<int>(TrayProtocol::AudioUiOp::DisconnectAllOutputRoutes), 11);
+        EXPECT_EQ(static_cast<int>(TrayProtocol::AudioUiOp::SelectFocusedOutput), 12);
+        EXPECT_EQ(static_cast<int>(TrayProtocol::AudioUiOp::SetMasterOutputVolume), 13);
+        EXPECT_EQ(static_cast<int>(TrayProtocol::AudioUiOp::ToggleMasterOutputMute), 14);
+        EXPECT_EQ(static_cast<int>(TrayProtocol::AudioUiOp::BeginMasterOutputDrag), 15);
+
+        // 所有新增命令严格位于 Refresh..Exit 区间且 < Exit
+        auto const checkInRange = [](TrayProtocol::Command cmd) {
+            return static_cast<UINT>(cmd) >= static_cast<UINT>(TrayProtocol::Command::Refresh)
+                && static_cast<UINT>(cmd) < static_cast<UINT>(TrayProtocol::Command::Exit);
+        };
+        EXPECT_TRUE(checkInRange(TrayProtocol::Command::SetShowAudioMixer));
+        EXPECT_TRUE(checkInRange(TrayProtocol::Command::SetAutoSpeakerAec));
+        EXPECT_TRUE(checkInRange(TrayProtocol::Command::ToggleAllAudioHosts));
+        EXPECT_TRUE(checkInRange(TrayProtocol::Command::SetAudioExpandedColumn));
+        EXPECT_TRUE(checkInRange(TrayProtocol::Command::SetAudioRouterViewMode));
+        EXPECT_TRUE(checkInRange(TrayProtocol::Command::SetAudioMicExpanded));
+        EXPECT_TRUE(checkInRange(TrayProtocol::Command::RescanVirtualMic));
+        EXPECT_TRUE(checkInRange(TrayProtocol::Command::SetAudioRouterExpanded));
+
+        TrayProtocol::AudioMixerCommandPayload cmdPayload{};
+        EXPECT_EQ(sizeof(cmdPayload.secondaryId), 48u);
+        EXPECT_EQ(cmdPayload.secondaryId[0], '\0');
+
+        TrayProtocol::AudioOutputSlot outSlot{};
+        EXPECT_EQ(outSlot.routedHostsMask, 0u);
+        EXPECT_TRUE(!outSlot.isDefaultSystemOutput);
+
+        TrayProtocol::Snapshot snap{};
+        EXPECT_TRUE(snap.showAudioMixerInPanel);
+        EXPECT_TRUE(snap.autoSpeakerAecEnabled);
+        EXPECT_TRUE(!snap.aecCurrentlyActive);
+        EXPECT_EQ(snap.audioExpandedColumn, 0);
+        EXPECT_EQ(snap.audioViewMode, TrayProtocol::AudioRouterViewMode::Tape);
+        EXPECT_TRUE(!snap.audioRouterExpanded);
+        EXPECT_TRUE(snap.audioMicExpanded);
+        EXPECT_EQ(snap.audioFocusedOutputId[0], '\0');
+        EXPECT_EQ(snap.localVirtualMicName[0], '\0');
+        EXPECT_EQ(snap.audioMicCount, 0);
+        EXPECT_EQ(snap.audioHostCount, 0);
+        EXPECT_EQ(snap.audioOutputCount, 0);
+    }
+
+    // 4. 乘法级联与防双重衰减拆分算子
+    void TestCascadeGainAntiDoubleAttenuation()
+    {
+        // OS 硬件端点：Vol(Win)=80%, Vol(AirPods)=20% -> 声学 16%，数字乘子 0.80f，硬件目标 20%
+        auto hw = AudioMixer::ComputeCascadeGainSplit(
+            80, false, 20, false, AudioMixer::OutputGainControlMode::OsEndpointHardware);
+        EXPECT_NEAR(hw.effectiveAcousticPercent, 16.0f, 1e-4);
+        EXPECT_EQ(hw.hardwareTargetPercent, 20);
+        EXPECT_NEAR(hw.digitalStreamMultiplier, 0.80f, 1e-5);
+        EXPECT_TRUE(!hw.hardwareMuted);
+
+        // BLE/ADB 与 DDC 0x62 同理防双重衰减
+        auto ble = AudioMixer::ComputeCascadeGainSplit(
+            60, false, 20, false, AudioMixer::OutputGainControlMode::SmartMonitorBleAdb);
+        EXPECT_NEAR(ble.effectiveAcousticPercent, 12.0f, 1e-4);
+        EXPECT_EQ(ble.hardwareTargetPercent, 20);
+        EXPECT_NEAR(ble.digitalStreamMultiplier, 0.60f, 1e-5);
+
+        auto ddc = AudioMixer::ComputeCascadeGainSplit(
+            50, false, 40, false, AudioMixer::OutputGainControlMode::DdcHardwareVcp62);
+        EXPECT_NEAR(ddc.effectiveAcousticPercent, 20.0f, 1e-4);
+        EXPECT_EQ(ddc.hardwareTargetPercent, 40);
+        EXPECT_NEAR(ddc.digitalStreamMultiplier, 0.50f, 1e-5);
+
+        // 纯软件数字输出：乘积全部落在软件侧
+        auto sw = AudioMixer::ComputeCascadeGainSplit(
+            80, false, 20, false, AudioMixer::OutputGainControlMode::PureSoftwareDigital);
+        EXPECT_NEAR(sw.effectiveAcousticPercent, 16.0f, 1e-4);
+        EXPECT_EQ(sw.hardwareTargetPercent, 100);
+        EXPECT_NEAR(sw.digitalStreamMultiplier, 0.16f, 1e-5);
+
+        // 静音态输出数字乘子归零
+        auto mutedOut = AudioMixer::ComputeCascadeGainSplit(
+            80, false, 20, true, AudioMixer::OutputGainControlMode::OsEndpointHardware);
+        EXPECT_NEAR(mutedOut.effectiveAcousticPercent, 0.0f, 1e-5);
+        EXPECT_NEAR(mutedOut.digitalStreamMultiplier, 0.0f, 1e-5);
+        EXPECT_TRUE(mutedOut.hardwareMuted);
+    }
+
+    // 5. 零滑轨手势、单选互斥换麦、Per-Entity LWW 合并与统一音量键
+    void TestScrubGestureLwwAndStateReducer()
+    {
+        // |dx| = 4.2 < 5 -> 单击而非拖动
+        auto tapSample = AudioMixer::LiquidScrubMath::ComputeMove(4.2, 180.0, 50, false);
+        EXPECT_TRUE(!tapSample.isDragging);
+        EXPECT_TRUE(AudioMixer::LiquidScrubMath::IsTapOnPointerUp(tapSample.isDragging));
+        EXPECT_EQ(tapSample.nextVolume, 50);
+
+        // |dx| = 42 >= 5 -> 拖动，S = max(100, 0.85*180) = 153 -> round(50 + 42/153*100) = 77
+        auto dragSample = AudioMixer::LiquidScrubMath::ComputeMove(42.0, 180.0, 50, false);
+        EXPECT_TRUE(dragSample.isDragging);
+        EXPECT_EQ(dragSample.nextVolume, 77);
+        EXPECT_TRUE(!dragSample.muted);
+
+        // 单选互斥换麦：0% 自动恢复 70%
+        AudioMixer::DistributedAudioMixerState st{};
+        st.micStates["mac::mic1"] = { 0, 0, true, { 1, "mac" } };
+        bool const revealed = AudioMixer::StateReducer::SelectActiveMic(st, "mac::mic1", { 2, "mac" });
+        EXPECT_TRUE(revealed);
+        EXPECT_EQ(*st.activeMicGlobalId, "mac::mic1");
+        EXPECT_EQ(st.micStates["mac::mic1"].volume, 70);
+        EXPECT_TRUE(!st.micStates["mac::mic1"].muted);
+
+        // Per-Entity LWW 合并（并发互不覆盖 + 字典序破平局）
+        AudioMixer::DistributedAudioMixerState macSt{};
+        macSt.hostSources["mac"] = { 65, 65, false, { 10, "mac" } };
+        macSt.outputDevices["mac::airpods"] = { 30, 30, false, { 10, "mac" } };
+
+        AudioMixer::DistributedAudioMixerState winSt{};
+        winSt.hostSources["win"] = { 85, 85, false, { 10, "win" } };
+        winSt.outputDevices["mac::airpods"] = { 45, 45, false, { 10, "win" } }; // 同 seq=10，"win" > "mac" 胜出
+
+        auto mergedA = macSt;
+        AudioMixer::StateReducer::MergeRemoteState(mergedA, winSt);
+        auto mergedB = winSt;
+        AudioMixer::StateReducer::MergeRemoteState(mergedB, macSt);
+        EXPECT_EQ(mergedA, mergedB);
+        EXPECT_EQ(mergedA.hostSources["mac"].volume, 65);
+        EXPECT_EQ(mergedA.hostSources["win"].volume, 85);
+        EXPECT_EQ(mergedA.outputDevices["mac::airpods"].volume, 45);
+        EXPECT_EQ(mergedA.outputDevices["mac::airpods"].stamp.writerHostId, "win");
+
+        // 幂等性
+        auto mergedAgain = mergedA;
+        AudioMixer::StateReducer::MergeRemoteState(mergedAgain, winSt);
+        EXPECT_EQ(mergedAgain, mergedA);
+
+        // DirectHardwareBypass 判定
+        EXPECT_TRUE(AudioMixer::StateReducer::ShouldUseDirectHardwareBypass(
+            false, false, { "win::def" }, "win::def", 100, false));
+        EXPECT_TRUE(!AudioMixer::StateReducer::ShouldUseDirectHardwareBypass(
+            true, false, { "win::def" }, "win::def", 100, false));
+        EXPECT_TRUE(!AudioMixer::StateReducer::ShouldUseDirectHardwareBypass(
+            false, false, { "win::def", "win::spk2" }, "win::def", 100, false));
+        EXPECT_TRUE(!AudioMixer::StateReducer::ShouldUseDirectHardwareBypass(
+            false, false, { "win::def" }, "win::def", 80, false));
+    }
+
+    // 6. 防社死耳机断连硬保护状态机
+    void TestHeadphoneDisconnectAntiEmbarrassment()
+    {
+        std::vector<AudioMixer::AudioEndpointDescriptor> catalog;
+        AudioMixer::AudioEndpointDescriptor airpods{};
+        airpods.globalId = "mac::airpods";
+        airpods.hostId = "mac";
+        airpods.kind = AudioMixer::AudioEndpointKind::Headphones;
+        airpods.isOnline = true;
+        catalog.push_back(airpods);
+
+        AudioMixer::AudioEndpointDescriptor builtIn{};
+        builtIn.globalId = "mac::builtin";
+        builtIn.hostId = "mac";
+        builtIn.kind = AudioMixer::AudioEndpointKind::BuiltInSpeaker;
+        builtIn.isOnline = true;
+        catalog.push_back(builtIn);
+
+        AudioMixer::DistributedAudioMixerState st{};
+        st.outputDevices["mac::airpods"] = { 40, 40, false, { 1, "mac" } };
+        st.outputDevices["mac::builtin"] = { 50, 50, false, { 1, "mac" } };
+        st.outputRoutes["mac::airpods"] = { "mac", "win" };
+        st.outputRouteStamps["mac::airpods"] = { 1, "mac" };
+        st.outputRoutes["mac::builtin"] = {};
+        st.outputRouteStamps["mac::builtin"] = { 0, "" };
+
+        auto guard = AudioMixer::StateReducer::HandleOutputDisconnected(
+            st, catalog, "mac::airpods", { 2, "mac" }, { "mac", "win" });
+        EXPECT_TRUE(guard.wasPersonalHeadphone);
+        EXPECT_TRUE(guard.shouldEngageLocalMuteGuard);
+        EXPECT_EQ(guard.remainingActiveOutputsOnHost, 0);
+        EXPECT_TRUE(!catalog[0].isOnline);
+        EXPECT_TRUE(catalog[0].isSuspendedByDisconnect);
+        EXPECT_TRUE(st.outputDevices["mac::airpods"].muted);
+        EXPECT_EQ(st.outputDevices["mac::airpods"].preMuteVolume, 40);
+        // 耳机断连保留原有路由不清空，且严禁将耳机路由转移到内置扬声器
+        EXPECT_EQ(st.outputRoutes["mac::airpods"], (std::vector<std::string>{ "mac", "win" }));
+        EXPECT_TRUE(st.outputRoutes["mac::builtin"].empty());
+    }
+
+    // 7. AEC3 24 组合真值表（{无麦, 闭麦, 开麦} × {无输出, 仅AirPods, AirPods+27U, 仅扬声器} × {开, 关}）
+    void TestAec3TruthTable24Combinations()
+    {
+        AudioMixer::AudioEndpointDescriptor mic{};
+        mic.globalId = "mac::mic";
+        mic.hostId = "mac";
+        mic.isInput = true;
+        mic.kind = AudioMixer::AudioEndpointKind::BuiltInMic;
+        mic.isOnline = true;
+
+        AudioMixer::AudioEndpointDescriptor hp{};
+        hp.globalId = "mac::airpods";
+        hp.hostId = "mac";
+        hp.kind = AudioMixer::AudioEndpointKind::Headphones;
+        hp.isOnline = true;
+
+        AudioMixer::AudioEndpointDescriptor disp{};
+        disp.globalId = "win::27u";
+        disp.hostId = "win";
+        disp.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+        disp.isOnline = true;
+
+        AudioMixer::AudioEndpointDescriptor spk{};
+        spk.globalId = "mac::builtin";
+        spk.hostId = "mac";
+        spk.kind = AudioMixer::AudioEndpointKind::BuiltInSpeaker;
+        spk.isOnline = true;
+
+        std::vector<AudioMixer::AudioEndpointDescriptor> const catalog = { mic, hp, disp, spk };
+        std::vector<std::string> const onlineHosts = { "mac", "win" };
+
+        int tested = 0;
+        for (int micCase = 0; micCase < 3; ++micCase)
+        {
+            std::optional<std::string> activeMic = (micCase == 0) ? std::nullopt : std::optional<std::string>("mac::mic");
+            bool const micMuted = (micCase == 1);
+            bool const micCapturing = (micCase == 2);
+
+            for (int outCase = 0; outCase < 4; ++outCase)
+            {
+                AudioMixer::DistributedAudioMixerState st{};
+                st.activeMicGlobalId = activeMic;
+                st.micStates["mac::mic"] = { 70, 70, micMuted, { 1, "mac" } };
+                st.micReceivers["mac"] = true;
+                st.hostSources["mac"] = { 100, 100, false, { 1, "mac" } };
+                st.hostSources["win"] = { 100, 100, false, { 1, "win" } };
+                st.outputDevices[hp.globalId] = { 40, 40, true, {} };
+                st.outputDevices[disp.globalId] = { 40, 40, true, {} };
+                st.outputDevices[spk.globalId] = { 40, 40, true, {} };
+
+                bool hasLoudspeaker = false;
+                if (outCase == 1)
+                {
+                    st.outputDevices[hp.globalId].muted = false;
+                    st.outputRoutes[hp.globalId] = { "mac" };
+                }
+                else if (outCase == 2)
+                {
+                    st.outputDevices[hp.globalId].muted = false;
+                    st.outputRoutes[hp.globalId] = { "mac" };
+                    st.outputDevices[disp.globalId].muted = false;
+                    st.outputRoutes[disp.globalId] = { "win" };
+                    hasLoudspeaker = true;
+                }
+                else if (outCase == 3)
+                {
+                    st.outputDevices[spk.globalId].muted = false;
+                    st.outputRoutes[spk.globalId] = { "mac" };
+                    hasLoudspeaker = true;
+                }
+
+                for (int settingOn = 0; settingOn < 2; ++settingOn)
+                {
+                    bool const expected = micCapturing && hasLoudspeaker && (settingOn == 1);
+                    bool const actual = AudioMixer::StateReducer::ShouldActivateAec3(
+                        st, catalog, onlineHosts, settingOn == 1);
+                    EXPECT_EQ(actual, expected);
+                    ++tested;
+                }
+            }
+        }
+        EXPECT_EQ(tested, 24);
+    }
+
+    // 8. ReplayWindow 512 滑动防重放与 DtxDetector 静音停发/心跳状态机
+    void TestReplayWindowAndDtx()
+    {
+        AudioMixer::ReplayWindow rw;
+        EXPECT_TRUE(rw.Accept(100));
+        EXPECT_TRUE(!rw.Accept(100)); // 重复包拒绝
+        EXPECT_TRUE(rw.Accept(105));
+        EXPECT_TRUE(rw.Accept(102)); // 乱序合法包接受
+        EXPECT_TRUE(!rw.Accept(102));
+        EXPECT_TRUE(rw.Accept(700));
+        EXPECT_TRUE(!rw.Accept(101)); // 超过 512 窗口的过期包拒绝
+
+        AudioMixer::DtxDetector dtx;
+        std::vector<float> buf(480, 0.0f);
+        // 连续 100 帧静音 -> SendAudio
+        for (int i = 0; i < 100; ++i)
+        {
+            std::fill(buf.begin(), buf.end(), 0.0001f);
+            EXPECT_EQ(dtx.ProcessFrame(buf.data(), buf.size()), AudioMixer::DtxAction::SendAudio);
+        }
+        // 第 101..103 帧 -> 3 帧余弦淡出
+        for (int i = 0; i < 3; ++i)
+        {
+            std::fill(buf.begin(), buf.end(), 0.0001f);
+            EXPECT_EQ(dtx.ProcessFrame(buf.data(), buf.size()), AudioMixer::DtxAction::SendAudio);
+        }
+        EXPECT_TRUE(dtx.IsSleeping());
+        // 休眠后前 199 帧 Suppress，第 200 帧 SendHeartbeat
+        for (int i = 0; i < 199; ++i)
+        {
+            std::fill(buf.begin(), buf.end(), 0.0f);
+            EXPECT_EQ(dtx.ProcessFrame(buf.data(), buf.size()), AudioMixer::DtxAction::Suppress);
+        }
+        std::fill(buf.begin(), buf.end(), 0.0f);
+        EXPECT_EQ(dtx.ProcessFrame(buf.data(), buf.size()), AudioMixer::DtxAction::SendHeartbeat);
+
+        // 有声突发立刻唤醒
+        std::fill(buf.begin(), buf.end(), 0.1f);
+        EXPECT_EQ(dtx.ProcessFrame(buf.data(), buf.size()), AudioMixer::DtxAction::SendAudio);
+        EXPECT_TRUE(!dtx.IsSleeping());
+    }
+
+    // 9. SPSC RingBuffer 无锁读写回绕与水位精度
+    void TestSpscRingBuffer()
+    {
+        AudioMixer::SpscAudioRingBuffer ring(512, 2, 48000.0);
+        EXPECT_EQ(ring.CapacityFrames(), 512u);
+        EXPECT_EQ(ring.AvailableFrames(), 0u);
+
+        std::vector<float> in(300 * 2);
+        for (size_t i = 0; i < in.size(); ++i) in[i] = static_cast<float>(i) * 0.001f;
+
+        EXPECT_EQ(ring.WriteFrames(in.data(), 300), 300u);
+        EXPECT_NEAR(ring.LevelMs(), 300.0 * 1000.0 / 48000.0, 1e-4);
+
+        std::vector<float> out(300 * 2, 0.0f);
+        EXPECT_EQ(ring.ReadFrames(out.data(), 150), 150u);
+        EXPECT_EQ(ring.AvailableFrames(), 150u);
+
+        // 再次写入触发环形缓冲区跨越末尾回绕
+        EXPECT_EQ(ring.WriteFrames(in.data(), 350), 350u);
+        EXPECT_EQ(ring.AvailableFrames(), 500u);
+
+        std::vector<float> verify(500 * 2, 0.0f);
+        EXPECT_EQ(ring.ReadFrames(verify.data(), 500), 500u);
+        EXPECT_EQ(ring.AvailableFrames(), 0u);
+        EXPECT_NEAR(verify[0], in[150 * 2], 1e-6);
+        EXPECT_NEAR(verify[150 * 2], in[0], 1e-6);
+    }
+
+    // 10. PI-ASRC ±100 ppm 600 秒收敛误差 < 1.5ms 且零欠载/零溢出
+    void TestPiAsrcConvergence600s()
+    {
+        constexpr double kSr = 48000.0;
+        constexpr size_t kOutFramesPerTick = 240; // 5 ms
+        constexpr double kTargetMs = 15.0;
+        constexpr int kTotalTicks = 120000;       // 600 s
+
+        for (double ppm : { 100.0, -100.0 })
+        {
+            AudioMixer::SpscAudioRingBuffer ring(4096, 2, kSr);
+            AudioMixer::PiAsrcResampler asrc(2, kSr, kTargetMs);
+
+            // 预填充目标水位 15 ms (720 帧)
+            size_t const prefill = static_cast<size_t>(kTargetMs * kSr / 1000.0);
+            std::vector<float> initBuf(prefill * 2, 0.0f);
+            ring.WriteFrames(initBuf.data(), prefill);
+
+            double producerAccum = 0.0;
+            double const inFramesPerTick = static_cast<double>(kOutFramesPerTick) * (1.0 + ppm * 1.0e-6);
+            double phaseSin = 0.0;
+            double const omega = 2.0 * 3.14159265358979323846 * 1000.0 / kSr;
+
+            std::vector<float> prodBuf(300 * 2);
+            std::vector<float> outBuf(kOutFramesPerTick * 2);
+            uint64_t overflowCount = 0;
+
+            for (int tick = 0; tick < kTotalTicks; ++tick)
+            {
+                producerAccum += inFramesPerTick;
+                size_t const toProduce = static_cast<size_t>(std::floor(producerAccum));
+                producerAccum -= static_cast<double>(toProduce);
+
+                for (size_t i = 0; i < toProduce; ++i)
+                {
+                    float const s = 0.5f * static_cast<float>(std::sin(phaseSin));
+                    phaseSin += omega;
+                    prodBuf[i * 2 + 0] = s;
+                    prodBuf[i * 2 + 1] = s;
+                }
+                size_t const written = ring.WriteFrames(prodBuf.data(), toProduce);
+                if (written < toProduce) ++overflowCount;
+
+                asrc.ProcessFromRing(ring, outBuf.data(), kOutFramesPerTick, true);
+            }
+
+            EXPECT_EQ(overflowCount, 0u);
+            EXPECT_EQ(asrc.UnderrunCount(), 0u);
+            EXPECT_NEAR(ring.LevelMs(), kTargetMs, 1.5);
+            EXPECT_NEAR(asrc.CurrentRatioPpm(), ppm, 15.0);
+        }
+    }
+
+    // 11. LinearGainRamp 5ms 斜坡与 SoftKneeLimiter 防削波及 <=0.891 恒等透传
+    void TestGainRampAndSoftLimiter()
+    {
+        AudioMixer::LinearGainRamp ramp(0.0f, 240);
+        ramp.SetTarget(1.0f, 240);
+        std::vector<float> ones(240 * 2, 1.0f);
+        ramp.ProcessInPlace(ones.data(), 240, 2);
+        EXPECT_NEAR(ones[0], 1.0f / 240.0f, 1e-4);
+        EXPECT_NEAR(ones[119 * 2], 0.5f, 1e-2);
+        EXPECT_NEAR(ones[239 * 2], 1.0f, 1e-5);
+        EXPECT_TRUE(!ramp.IsRamping());
+
+        AudioMixer::SoftKneeLimiter limiter(48000.0);
+        // <= 0.891 恒等透传
+        std::vector<float> quiet(240 * 2);
+        for (size_t i = 0; i < quiet.size(); ++i)
+        {
+            quiet[i] = 0.80f * static_cast<float>(std::sin(static_cast<double>(i) * 0.1));
+        }
+        auto quietCopy = quiet;
+        limiter.ProcessInPlace(quiet.data(), 240, 2);
+        for (size_t i = 0; i < quiet.size(); ++i)
+        {
+            EXPECT_NEAR(quiet[i], quietCopy[i], 1e-7);
+        }
+
+        // 两路满幅 1.0f 同相正弦叠加（峰值 2.0f）-> 严格限制在 [-0.989f, +0.989f]
+        limiter.Reset();
+        std::vector<float> hot(480 * 2);
+        for (size_t i = 0; i < 480; ++i)
+        {
+            float const s = 2.0f * static_cast<float>(std::sin(2.0 * 3.14159265358979323846 * 440.0 * static_cast<double>(i) / 48000.0));
+            hot[i * 2 + 0] = s;
+            hot[i * 2 + 1] = -s;
+        }
+        limiter.ProcessInPlace(hot.data(), 480, 2);
+        float maxAbs = 0.0f;
+        for (float v : hot)
+        {
+            EXPECT_TRUE(std::isfinite(v));
+            float const a = std::fabs(v);
+            if (a > maxAbs) maxAbs = a;
+            EXPECT_TRUE(a <= AudioMixer::SoftKneeLimiter::kCeiling + 1e-6f);
+        }
+        EXPECT_TRUE(maxAbs > 0.891f);
+    }
+
+    // 12. preMuteVolume == 0 往返与解除静音安全恢复默认音量（70% / 60% / 40%）
+    void TestPreMuteVolumeZeroRoundTripAndSafeRestore()
+    {
+        // 0x42 AudioMixerStateSync 往返必须保留 preMuteVolume == 0（不再误钳位为 1）
+        AudioMixer::AudioMixerStateSyncPacket sync{};
+        sync.stateEpoch = 21;
+        sync.writerHostId = "win-host";
+        sync.micStates["win-host::mic1"] = { 0, 0, true, { 1, "win-host" } };
+        sync.hostStates["win-host"] = { 0, 0, true, { 2, "win-host" } };
+        sync.outputStates["win-host::spk1"] = { 0, 0, true, { 3, "win-host" } };
+
+        auto parsedSync = AudioMixer::ParseAudioMixerStateSync(AudioMixer::SerializeAudioMixerStateSync(sync));
+        EXPECT_TRUE(parsedSync.has_value());
+        EXPECT_EQ(parsedSync->micStates["win-host::mic1"].preMuteVolume, 0);
+        EXPECT_EQ(parsedSync->hostStates["win-host"].preMuteVolume, 0);
+        EXPECT_EQ(parsedSync->outputStates["win-host::spk1"].preMuteVolume, 0);
+
+        // 0x43 AudioTileMutation 往返 + StateReducer::ApplyTileMutation 保留 preMuteVolume == 0
+        AudioMixer::AudioTileMutationPacket mut{};
+        mut.entityKind = "output";
+        mut.entityId = "win-host::spk2";
+        mut.volume = 0;
+        mut.preMuteVolume = 0;
+        mut.muted = true;
+        mut.lamportSeq = 4;
+        mut.writerHostId = "win-host";
+
+        auto parsedMut = AudioMixer::ParseAudioTileMutation(AudioMixer::SerializeAudioTileMutation(mut));
+        EXPECT_TRUE(parsedMut.has_value());
+        EXPECT_EQ(parsedMut->preMuteVolume, 0);
+
+        AudioMixer::DistributedAudioMixerState st{};
+        st.micStates = parsedSync->micStates;
+        st.hostSources = parsedSync->hostStates;
+        st.outputDevices = parsedSync->outputStates;
+        EXPECT_TRUE(AudioMixer::StateReducer::ApplyTileMutation(st, *parsedMut));
+        EXPECT_EQ(st.outputDevices["win-host::spk2"].preMuteVolume, 0);
+
+        // 解除静音时因 preMuteVolume == 0，按角色安全回退至 70% / 60% / 40%
+        AudioMixer::StateReducer::ToggleMicMute(st, "win-host::mic1", { 5, "win-host" });
+        EXPECT_TRUE(!st.micStates["win-host::mic1"].muted);
+        EXPECT_EQ(st.micStates["win-host::mic1"].volume, AudioMixer::kDefaultMicRestoreVolume);
+
+        AudioMixer::StateReducer::ToggleHostMute(st, "win-host", { 6, "win-host" });
+        EXPECT_TRUE(!st.hostSources["win-host"].muted);
+        EXPECT_EQ(st.hostSources["win-host"].volume, AudioMixer::kDefaultHostRestoreVolume);
+
+        AudioMixer::StateReducer::ToggleOutputMute(st, "win-host::spk1", { 7, "win-host" });
+        EXPECT_TRUE(!st.outputDevices["win-host::spk1"].muted);
+        EXPECT_EQ(st.outputDevices["win-host::spk1"].volume, AudioMixer::kDefaultOutputRestoreVolume);
+
+        // 统一音量静音键恢复 lastActiveOutputSet 中 preMuteVolume == 0 的设备也安全回退 40%
+        AudioMixer::AudioEndpointDescriptor spk2{};
+        spk2.globalId = "win-host::spk2";
+        spk2.hostId = "win-host";
+        spk2.isInput = false;
+        spk2.kind = AudioMixer::AudioEndpointKind::BuiltInSpeaker;
+        spk2.isOnline = true;
+        st.outputDevices["win-host::spk1"].muted = true;
+        st.outputRoutes["win-host::spk2"] = { "win-host" };
+        st.lastActiveOutputSet = { "win-host::spk2" };
+        int const restored = AudioMixer::StateReducer::ApplyGlobalVolumeStep(
+            st, { spk2 }, { "win-host" }, "mute", 0, { 8, "win-host" });
+        EXPECT_EQ(restored, 1);
+        EXPECT_TRUE(!st.outputDevices["win-host::spk2"].muted);
+        EXPECT_EQ(st.outputDevices["win-host::spk2"].volume, AudioMixer::kDefaultOutputRestoreVolume);
+    }
+
+    // 13. 非对称会话密钥（发送用 localKey、接收用对端 0x40 通告的 peerKey）MDA1 双向编解码互验
+    void TestAsymmetricSessionKeyUdpFraming()
+    {
+        auto winLocalKeyOpt = PeerProtocol::HexToFixedBytes<AudioMixer::kSessionKeyBytes>("11223344556677889900aabbccddeeff");
+        auto macLocalKeyOpt = PeerProtocol::HexToFixedBytes<AudioMixer::kSessionKeyBytes>("ffeeddccbbaa00998877665544332211");
+        EXPECT_TRUE(winLocalKeyOpt.has_value());
+        EXPECT_TRUE(macLocalKeyOpt.has_value());
+        auto const& winLocalKey = *winLocalKeyOpt;
+        auto const& macLocalKey = *macLocalKeyOpt;
+        EXPECT_TRUE(winLocalKey != macLocalKey);
+
+        // 模拟 0x40 握手：Win -> Mac 告知 winLocalKey，Mac -> Win 告知 macLocalKey
+        uint32_t const winShortId = AudioMixer::DeriveHostShortId("win-host-uuid");
+        uint32_t const macShortId = AudioMixer::DeriveHostShortId("mac-host-uuid");
+        auto const& macKnownPeerKeyForWin = winLocalKey;
+        auto const& winKnownPeerKeyForMac = macLocalKey;
+
+        int16_t const pcmSamples[8] = { 100, -200, 300, -400, 500, -600, 700, -800 };
+        auto const payload = AudioMixer::Int16ToPcm16Le(pcmSamples, 8);
+
+        // 方向 1：Win 使用 winLocalKey 签名出站系统音帧；Mac 使用 macKnownPeerKeyForWin 验签成功，用 macLocalKey 验签必须拒绝
+        AudioMixer::AudioUdpFrameHeader winHdr{};
+        winHdr.channels = 2;
+        winHdr.streamKind = AudioMixer::AudioStreamKind::HostSystemAudio;
+        winHdr.frameSamples = 4;
+        winHdr.sourceHostShortId = winShortId;
+        winHdr.seq = 17;
+        winHdr.captureMonotonicUs = 123456789ull;
+        auto const winWire = AudioMixer::EncodeUdpFrame(winHdr, payload.data(), payload.size(), winLocalKey);
+
+        AudioMixer::AudioUdpFrameHeader decHdr{};
+        std::vector<uint8_t> decPayload;
+        EXPECT_TRUE(AudioMixer::DecodeUdpFrame(winWire.data(), winWire.size(), macKnownPeerKeyForWin, decHdr, decPayload));
+        EXPECT_EQ(decHdr.sourceHostShortId, winShortId);
+        EXPECT_EQ(decHdr.seq, 17u);
+        EXPECT_EQ(decPayload, payload);
+        EXPECT_TRUE(!AudioMixer::DecodeUdpFrame(winWire.data(), winWire.size(), macLocalKey, decHdr, decPayload));
+
+        // 方向 2：Mac 使用 macLocalKey 签名出站主麦帧；Win 使用 winKnownPeerKeyForMac 验签成功，用 winLocalKey 验签必须拒绝
+        AudioMixer::AudioUdpFrameHeader macHdr{};
+        macHdr.channels = 1;
+        macHdr.streamKind = AudioMixer::AudioStreamKind::GlobalActiveMic;
+        macHdr.frameSamples = 8;
+        macHdr.sourceHostShortId = macShortId;
+        macHdr.seq = 29;
+        macHdr.captureMonotonicUs = 987654321ull;
+        auto const macWire = AudioMixer::EncodeUdpFrame(macHdr, payload.data(), payload.size(), macLocalKey);
+
+        EXPECT_TRUE(AudioMixer::DecodeUdpFrame(macWire.data(), macWire.size(), winKnownPeerKeyForMac, decHdr, decPayload));
+        EXPECT_EQ(decHdr.sourceHostShortId, macShortId);
+        EXPECT_EQ(decHdr.streamKind, AudioMixer::AudioStreamKind::GlobalActiveMic);
+        EXPECT_EQ(decHdr.seq, 29u);
+        EXPECT_EQ(decPayload, payload);
+        EXPECT_TRUE(!AudioMixer::DecodeUdpFrame(macWire.data(), macWire.size(), winLocalKey, decHdr, decPayload));
+    }
+
+    // 14. 指数退避（2s->4s->8s->16s->32s 上限）、MinRemainingCooldownMs 定时唤醒与热拔插/唤醒重置
+    void TestExponentialBackoffAndWakeReset()
+    {
+        AudioMixer::AudioFailureBackoffTracker tracker;
+        std::string const keyA = "render::hdmi-1";
+        std::string const keyB = "loopback";
+        uint64_t t = 10000u;
+
+        EXPECT_TRUE(tracker.CanAttempt(keyA, t));
+
+        uint64_t const expectedCooldowns[6] = { 2000u, 4000u, 8000u, 16000u, 32000u, 32000u };
+        for (int i = 0; i < 6; ++i)
+        {
+            auto const out = tracker.RecordFailure(keyA, t);
+            EXPECT_EQ(out.failureCount, i + 1);
+            EXPECT_EQ(out.cooldownMs, expectedCooldowns[i]);
+            EXPECT_EQ(out.nextAllowedMs, t + expectedCooldowns[i]);
+            EXPECT_TRUE(!tracker.CanAttempt(keyA, t + expectedCooldowns[i] - 1u));
+            EXPECT_TRUE(tracker.CanAttempt(keyA, t + expectedCooldowns[i]));
+            t += expectedCooldowns[i];
+        }
+
+        // 多键最小剩余冷却时间计算
+        tracker.ResetAll();
+        (void)tracker.RecordFailure(keyA, 1000u); // nextAllowed = 3000 (rem 2000)
+        (void)tracker.RecordFailure(keyB, 1500u); // nextAllowed = 3500 (rem 2500)
+        (void)tracker.RecordFailure(keyA, 1500u); // nextAllowed = 5500 (rem 4000)
+        auto const minRem = tracker.MinRemainingCooldownMs({ keyA, keyB }, 2000u);
+        EXPECT_TRUE(minRem.has_value());
+        EXPECT_EQ(*minRem, 1500u); // keyB 3500 - 2000 = 1500
+
+        // 单键热拔插重置
+        tracker.Reset(keyB);
+        EXPECT_TRUE(tracker.CanAttempt(keyB, 2000u));
+        EXPECT_EQ(tracker.FailureCount(keyB), 0);
+        auto const minRemAfterReset = tracker.MinRemainingCooldownMs({ keyA, keyB }, 2000u);
+        EXPECT_TRUE(minRemAfterReset.has_value());
+        EXPECT_EQ(*minRemAfterReset, 3500u);
+
+        // 系统唤醒全量重置
+        tracker.ResetAll();
+        EXPECT_TRUE(tracker.CanAttempt(keyA, 2000u));
+        EXPECT_EQ(tracker.FailureCount(keyA), 0);
+        EXPECT_TRUE(!tracker.MinRemainingCooldownMs({ keyA, keyB }, 2000u).has_value());
+    }
+
+    // 15. HRESULT 格式化与 15s 日志节流器（首错放行、重复折叠、错误码跳变穿透、恢复重置）
+    void TestAudioHResultFormatterAndLogThrottler()
+    {
+        EXPECT_EQ(AudioMixer::FormatAudioHResult(0x88890004u), "0x88890004 (AUDCLNT_E_DEVICE_INVALIDATED)");
+        EXPECT_EQ(AudioMixer::FormatAudioHResult(0x8889000Fu), "0x8889000F (AUDCLNT_E_ENDPOINT_CREATE_FAILED)");
+        EXPECT_EQ(AudioMixer::FormatAudioHResult(0x88890008u), "0x88890008 (AUDCLNT_E_UNSUPPORTED_FORMAT)");
+        EXPECT_EQ(AudioMixer::FormatAudioHResult(0x8889000Au), "0x8889000A (AUDCLNT_E_DEVICE_IN_USE)");
+        EXPECT_EQ(AudioMixer::FormatAudioHResult(0x80070005u), "0x80070005 (E_ACCESSDENIED)");
+        EXPECT_EQ(AudioMixer::FormatAudioHResult(0x80070490u), "0x80070490 (E_NOTFOUND)");
+        EXPECT_EQ(AudioMixer::FormatAudioHResult(0x00000102u), "0x00000102 (WAIT_TIMEOUT)");
+        EXPECT_EQ(AudioMixer::FormatAudioHResult(0x1234ABCDu), "0x1234ABCD");
+
+        AudioMixer::AudioLogThrottler throttler(15000u);
+        std::string const key = "render::hdmi-1";
+        std::string const errA = AudioMixer::FormatAudioHResult(0x8889000Fu);
+        std::string const errB = AudioMixer::FormatAudioHResult(0x88890004u);
+
+        // 首次放行
+        auto d1 = throttler.ShouldLog(key, errA, 1000u);
+        EXPECT_TRUE(d1.shouldEmit);
+        EXPECT_EQ(d1.suppressedCount, 0u);
+
+        // 15s 窗口内同错误码折叠计数
+        auto d2 = throttler.ShouldLog(key, errA, 5000u);
+        EXPECT_TRUE(!d2.shouldEmit);
+        auto d3 = throttler.ShouldLog(key, errA, 15999u);
+        EXPECT_TRUE(!d3.shouldEmit);
+
+        // 窗口到期放行并附带 suppressed=2
+        auto d4 = throttler.ShouldLog(key, errA, 16000u);
+        EXPECT_TRUE(d4.shouldEmit);
+        EXPECT_EQ(d4.suppressedCount, 2u);
+
+        // 窗口内错误码跳变立即穿透放行
+        auto d5 = throttler.ShouldLog(key, errA, 17000u);
+        EXPECT_TRUE(!d5.shouldEmit);
+        auto d6 = throttler.ShouldLog(key, errB, 17500u);
+        EXPECT_TRUE(d6.shouldEmit);
+        EXPECT_EQ(d6.suppressedCount, 1u);
+
+        // 恢复后 ResetKey，下一次即使在同一秒内发生同错误码也立即放行
+        throttler.ResetKey(key);
+        auto d7 = throttler.ShouldLog(key, errB, 17600u);
+        EXPECT_TRUE(d7.shouldEmit);
+        EXPECT_EQ(d7.suppressedCount, 0u);
+    }
+
+    // 16. 高频并发路由世代合并（最新代胜出、旧代短路）与脏硬件音量过滤零冗余写
+    void TestAsyncGenerationCoalescerAndDirtyHwVolume()
+    {
+        AudioMixer::CoalescedRoutingCoordinator coord;
+
+        // 多线程并发提交 4 x 250 = 1000 次路由更新
+        std::vector<std::thread> producers;
+        for (int t = 0; t < 4; ++t)
+        {
+            producers.emplace_back([&coord]() {
+                for (int i = 0; i < 250; ++i)
+                {
+                    (void)coord.SubmitRoutingUpdate();
+                }
+            });
+        }
+        for (auto& th : producers) th.join();
+
+        EXPECT_EQ(coord.LatestGeneration(), 1000u);
+        auto const consumed = coord.ConsumePendingGeneration();
+        EXPECT_TRUE(consumed.has_value());
+        EXPECT_EQ(*consumed, 1000u);
+        EXPECT_TRUE(coord.IsGenerationCurrent(1000u));
+        EXPECT_TRUE(!coord.IsGenerationCurrent(999u));
+        EXPECT_TRUE(!coord.ConsumePendingGeneration().has_value());
+
+        // 在途处理 gen=1000 时来了新一代 gen=1001 -> 旧代短路
+        uint64_t const nextGen = coord.SubmitRoutingUpdate();
+        EXPECT_EQ(nextGen, 1001u);
+        EXPECT_TRUE(!coord.IsGenerationCurrent(1000u));
+        EXPECT_TRUE(coord.IsGenerationCurrent(1001u));
+
+        // 硬件音量脏检查与合并：同值零冗余写，高频改动仅保留最新值
+        coord.SeedObservedHardwareState("uid-spk", 40, false);
+        EXPECT_TRUE(!coord.EnqueueHardwareVolumeIfDirty("uid-spk", 40, false));
+        EXPECT_TRUE(!coord.HasPendingHardwareWrites());
+
+        EXPECT_TRUE(coord.EnqueueHardwareVolumeIfDirty("uid-spk", 55, false));
+        EXPECT_TRUE(coord.EnqueueHardwareVolumeIfDirty("uid-spk", 62, false));
+        EXPECT_TRUE(!coord.EnqueueHardwareVolumeIfDirty("uid-spk", 62, false));
+        EXPECT_TRUE(coord.EnqueueHardwareVolumeIfDirty("uid-hp", 30, true));
+
+        auto const writes = coord.TakePendingHardwareWrites();
+        EXPECT_EQ(writes.size(), 2u);
+        EXPECT_EQ(writes.at("uid-spk").volume0To100, 62);
+        EXPECT_EQ(writes.at("uid-spk").muted, false);
+        EXPECT_EQ(writes.at("uid-hp").volume0To100, 30);
+        EXPECT_EQ(writes.at("uid-hp").muted, true);
+        EXPECT_TRUE(!coord.HasPendingHardwareWrites());
+
+        // 非 Win32 引擎路径基础生命周期 + NotifySystemWake + TriggerCatalogRefresh 冒烟验证
+        AudioMixer::AudioMixerEngine engine;
+        EXPECT_TRUE(engine.Start("win-test", "Windows", {}));
+        engine.NotifySystemWake();
+        engine.TriggerCatalogRefresh();
+        EXPECT_TRUE(engine.SetEndpointHardwareVolume("win-test::uid-spk", 65, false));
+        engine.EngageAntiEmbarrassmentMuteGuard();
+        engine.Stop();
+        EXPECT_TRUE(!engine.IsRunning());
+    }
+
+    // 17. 0x42 全量同步实体最大 lamportSeq 时钟推进 + 0x44 本机回环与滑窗去重
+    void TestLamportClockSyncOnFullStatePacketAndStepDedup()
+    {
+        AudioMixer::AudioMixerStateSyncPacket pkt{};
+        pkt.stateEpoch = 2; // stateEpoch 远小于实体 lamportSeq
+        pkt.writerHostId = "mac-host";
+        pkt.activeMicId = "mac-host::mic1";
+        pkt.activeMicSelectionStamp = { 15, "mac-host" };
+        pkt.micStates["mac-host::mic1"] = { 80, 80, false, { 42, "mac-host" } };
+        pkt.micReceiverStamps["win-host"] = { 18, "mac-host" };
+        pkt.hostStates["mac-host"] = { 100, 100, false, { 120, "mac-host" } };
+        pkt.outputStates["mac-host::airpods"] = { 35, 35, false, { 95, "mac-host" } };
+        pkt.outputRouteStamps["mac-host::airpods"] = { 155, "mac-host" };
+
+        EXPECT_EQ(AudioMixer::MaxEntityLamportSeq(pkt), 155u);
+
+        // 模拟本地接收 0x42 后推进 Lamport 时钟：新产出的 stamp 必须严格 > 155
+        uint64_t localClock = 1u;
+        localClock = std::max({ localClock, pkt.stateEpoch, AudioMixer::MaxEntityLamportSeq(pkt) });
+        EXPECT_EQ(localClock, 155u);
+        AudioMixer::EntityVersionStamp const nextStamp{ ++localClock, "win-host" };
+        EXPECT_EQ(nextStamp.lamportSeq, 156u);
+        EXPECT_TRUE(nextStamp > pkt.outputRouteStamps["mac-host::airpods"]);
+
+        // 0x44 本机回环拒绝 + eventId 64 滑窗去重
+        AudioMixer::AudioEventDedupWindow dedup;
+        AudioMixer::AudioGlobalVolumeStepPacket selfStep{ "win-host", "up", 4, 1001u };
+        EXPECT_TRUE(!AudioMixer::ShouldAcceptGlobalVolumeStep(selfStep, "win-host", dedup));
+
+        AudioMixer::AudioGlobalVolumeStepPacket peerStep{ "mac-host", "up", 4, 1001u };
+        EXPECT_TRUE(AudioMixer::ShouldAcceptGlobalVolumeStep(peerStep, "win-host", dedup));
+        // 同 eventId 重复报文必须丢弃
+        EXPECT_TRUE(!AudioMixer::ShouldAcceptGlobalVolumeStep(peerStep, "win-host", dedup));
+
+        // 推进 64 个新 eventId 后，旧 eventId 滑出窗口可再次接收；窗口内最新仍去重
+        for (uint64_t eid = 2000u; eid < 2064u; ++eid)
+        {
+            AudioMixer::AudioGlobalVolumeStepPacket s{ "mac-host", "down", 4, eid };
+            EXPECT_TRUE(AudioMixer::ShouldAcceptGlobalVolumeStep(s, "win-host", dedup));
+        }
+        AudioMixer::AudioGlobalVolumeStepPacket recentDup{ "mac-host", "down", 4, 2063u };
+        EXPECT_TRUE(!AudioMixer::ShouldAcceptGlobalVolumeStep(recentDup, "win-host", dedup));
+        EXPECT_TRUE(AudioMixer::ShouldAcceptGlobalVolumeStep(peerStep, "win-host", dedup));
+    }
+
+    // 18. 外接屏原地匹配（消除 "display:<id>" 幽灵双卡片，保留真实 WASAPI platformUid 与 linkedDisplayKey）
+    void TestInPlaceDisplaySpeakerCatalogBinding()
+    {
+        AudioMixer::AudioEndpointDescriptor builtIn{};
+        builtIn.globalId = "win::wasapi-realtek-01";
+        builtIn.hostId = "win";
+        builtIn.platformUid = "wasapi-realtek-01";
+        builtIn.displayName = "Speakers (Realtek Audio)";
+        builtIn.kind = AudioMixer::AudioEndpointKind::BuiltInSpeaker;
+        builtIn.gainMode = AudioMixer::OutputGainControlMode::OsEndpointHardware;
+
+        AudioMixer::AudioEndpointDescriptor hdmiDisp{};
+        hdmiDisp.globalId = "win::wasapi-hdmi-27u";
+        hdmiDisp.hostId = "win";
+        hdmiDisp.platformUid = "wasapi-hdmi-27u";
+        hdmiDisp.displayName = "Redmi 27U (NVIDIA High Definition Audio)";
+        hdmiDisp.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+        hdmiDisp.gainMode = AudioMixer::OutputGainControlMode::OsEndpointHardware;
+
+        AudioMixer::AudioEndpointDescriptor ddcDisp{};
+        ddcDisp.globalId = "win::wasapi-dp-dell";
+        ddcDisp.hostId = "win";
+        ddcDisp.platformUid = "wasapi-dp-dell";
+        ddcDisp.displayName = "DELL U2723QE (AMD High Definition Audio)";
+        ddcDisp.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+        ddcDisp.gainMode = AudioMixer::OutputGainControlMode::OsEndpointHardware;
+
+        std::vector<AudioMixer::AudioEndpointDescriptor> outputs = { builtIn, hdmiDisp, ddcDisp };
+        std::vector<AudioMixer::OnlineDisplaySpeakerTarget> displays = {
+            { "XMI27B3-1234", "Redmi G Pro 27U", true, false },
+            { "DELA1B2-5678", "DELL U2723QE", false, true }
+        };
+
+        size_t const bound = AudioMixer::BindDisplaySpeakersInPlace(outputs, displays);
+        EXPECT_EQ(bound, 2u);
+        // 绝不增加任何 "display:<id>" 幽灵卡片
+        EXPECT_EQ(outputs.size(), 3u);
+
+        // 内置扬声器保持不变
+        EXPECT_EQ(outputs[0].platformUid, "wasapi-realtek-01");
+        EXPECT_TRUE(!outputs[0].linkedDisplayKey.has_value());
+        EXPECT_EQ(outputs[0].gainMode, AudioMixer::OutputGainControlMode::OsEndpointHardware);
+
+        // Redmi 智能屏原地配对：保留真实 WASAPI platformUid 与 globalId，升级为 BLE/ADB + 非空 linkedDisplayKey
+        EXPECT_EQ(outputs[1].platformUid, "wasapi-hdmi-27u");
+        EXPECT_EQ(outputs[1].globalId, "win::wasapi-hdmi-27u");
+        EXPECT_TRUE(outputs[1].linkedDisplayKey.has_value());
+        EXPECT_EQ(*outputs[1].linkedDisplayKey, "XMI27B3-1234");
+        EXPECT_EQ(outputs[1].gainMode, AudioMixer::OutputGainControlMode::SmartMonitorBleAdb);
+        EXPECT_EQ(outputs[1].displayName, "Redmi G Pro 27U");
+
+        // DDC 显示器原地配对：升级为 DDC VCP 0x62 + 非空 linkedDisplayKey
+        EXPECT_EQ(outputs[2].platformUid, "wasapi-dp-dell");
+        EXPECT_EQ(outputs[2].globalId, "win::wasapi-dp-dell");
+        EXPECT_TRUE(outputs[2].linkedDisplayKey.has_value());
+        EXPECT_EQ(*outputs[2].linkedDisplayKey, "DELA1B2-5678");
+        EXPECT_EQ(outputs[2].gainMode, AudioMixer::OutputGainControlMode::DdcHardwareVcp62);
+
+        // 唯一在线外接屏兜底规则：即使 WASAPI 名称只显示通用驱动名也能原地绑定
+        AudioMixer::AudioEndpointDescriptor genericDp{};
+        genericDp.globalId = "win::wasapi-generic-dp";
+        genericDp.hostId = "win";
+        genericDp.platformUid = "wasapi-generic-dp";
+        genericDp.displayName = "NVIDIA High Definition Audio";
+        genericDp.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+        genericDp.gainMode = AudioMixer::OutputGainControlMode::OsEndpointHardware;
+
+        std::vector<AudioMixer::AudioEndpointDescriptor> singleOut = { genericDp };
+        std::vector<AudioMixer::OnlineDisplaySpeakerTarget> singleDisp = {
+            { "MON-ONLY-1", "Studio Monitor", false, false }
+        };
+        EXPECT_EQ(AudioMixer::BindDisplaySpeakersInPlace(singleOut, singleDisp), 1u);
+        EXPECT_EQ(singleOut.size(), 1u);
+        EXPECT_EQ(singleOut[0].platformUid, "wasapi-generic-dp");
+        EXPECT_TRUE(singleOut[0].linkedDisplayKey.has_value());
+        EXPECT_EQ(*singleOut[0].linkedDisplayKey, "MON-ONLY-1");
+        EXPECT_EQ(singleOut[0].gainMode, AudioMixer::OutputGainControlMode::PureSoftwareDigital);
+    }
+
+    // 19. 活跃期 30s 运行态遥测心跳（空闲静默零噪音、活跃输出准确增量与累计指标、复位重算）
+    void TestTelemetryHeartbeatIdleSilentAndActiveDeltas()
+    {
+        AudioMixer::AudioTelemetryHeartbeatFormatter formatter;
+
+        // 空闲直通且零流量/零丢包 -> 必须返回 std::nullopt
+        AudioMixer::AudioTelemetrySnapshot idle{};
+        idle.isDirectBypass = true;
+        idle.silenceLevel = 0;
+        idle.udpPort = 49530u;
+        idle.activeRenderSlots = 0u;
+        EXPECT_TRUE(!formatter.FormatIfActive(idle).has_value());
+
+        // 活跃受管态：验证累计值与首次增量
+        AudioMixer::AudioTelemetrySnapshot active1{};
+        active1.isDirectBypass = false;
+        active1.silenceLevel = 1;
+        active1.udpPort = 49530u;
+        active1.activeRenderSlots = 2u;
+        active1.txPackets = 120u;
+        active1.rxPackets = 95u;
+        active1.txDtxHeartbeats = 5u;
+        active1.rxAuthDrops = 3u;
+        active1.rxUnknownPeerDrops = 1u;
+        active1.plcFrames = 4u;
+        active1.jitterMs = 2.75;
+        active1.loopbackCallbacks = 500u;
+        active1.loopbackNonZeroCallbacks = 320u;
+        active1.renderUnderruns = 2u;
+        active1.aecActive = true;
+
+        auto const line1 = formatter.FormatIfActive(active1);
+        EXPECT_TRUE(line1.has_value());
+        EXPECT_TRUE(line1->find("[Audio] telemetry 30s:") == 0u);
+        EXPECT_TRUE(line1->find("mode=managed") != std::string::npos);
+        EXPECT_TRUE(line1->find("silenceLv=1") != std::string::npos);
+        EXPECT_TRUE(line1->find("port=49530") != std::string::npos);
+        EXPECT_TRUE(line1->find("sinks=2") != std::string::npos);
+        EXPECT_TRUE(line1->find("txPkt=120(+120)") != std::string::npos);
+        EXPECT_TRUE(line1->find("rxPkt=95(+95)") != std::string::npos);
+        EXPECT_TRUE(line1->find("dtx=5") != std::string::npos);
+        EXPECT_TRUE(line1->find("authDrop=3") != std::string::npos);
+        EXPECT_TRUE(line1->find("unknownDrop=1") != std::string::npos);
+        EXPECT_TRUE(line1->find("plc=4") != std::string::npos);
+        EXPECT_TRUE(line1->find("jitterMs=2.75") != std::string::npos);
+        EXPECT_TRUE(line1->find("loopbackNonZero=320/500") != std::string::npos);
+        EXPECT_TRUE(line1->find("renderUnderrun=2") != std::string::npos);
+        EXPECT_TRUE(line1->find("aec=1") != std::string::npos);
+
+        // 第二次活跃快照：增量必须精确差分
+        AudioMixer::AudioTelemetrySnapshot active2 = active1;
+        active2.txPackets = 200u;
+        active2.rxPackets = 150u;
+        active2.txDtxHeartbeats = 8u;
+        active2.rxAuthDrops = 4u;
+        active2.plcFrames = 6u;
+        active2.loopbackCallbacks = 900u;
+        active2.loopbackNonZeroCallbacks = 610u;
+        active2.renderUnderruns = 3u;
+        active2.aecActive = false;
+
+        auto const line2 = formatter.FormatIfActive(active2);
+        EXPECT_TRUE(line2.has_value());
+        EXPECT_TRUE(line2->find("txPkt=200(+80)") != std::string::npos);
+        EXPECT_TRUE(line2->find("rxPkt=150(+55)") != std::string::npos);
+        EXPECT_TRUE(line2->find("dtx=8") != std::string::npos);
+        EXPECT_TRUE(line2->find("authDrop=4") != std::string::npos);
+        EXPECT_TRUE(line2->find("plc=6") != std::string::npos);
+        EXPECT_TRUE(line2->find("loopbackNonZero=610/900") != std::string::npos);
+        EXPECT_TRUE(line2->find("renderUnderrun=3") != std::string::npos);
+        EXPECT_TRUE(line2->find("aec=0") != std::string::npos);
+
+        // 切回直通空闲且无新增包/丢包 -> 立即回到零噪音
+        AudioMixer::AudioTelemetrySnapshot backToIdle = active2;
+        backToIdle.isDirectBypass = true;
+        backToIdle.activeRenderSlots = 0u;
+        EXPECT_TRUE(!formatter.FormatIfActive(backToIdle).has_value());
+
+        // 空闲期间出现新鉴权丢包 -> 不可吞掉，必须上报
+        AudioMixer::AudioTelemetrySnapshot idleWithDrop = backToIdle;
+        idleWithDrop.rxAuthDrops = 5u;
+        auto const lineDrop = formatter.FormatIfActive(idleWithDrop);
+        EXPECT_TRUE(lineDrop.has_value());
+        EXPECT_TRUE(lineDrop->find("mode=bypass") != std::string::npos);
+        EXPECT_TRUE(lineDrop->find("authDrop=5") != std::string::npos);
+
+        // 复位后从零基准重算增量
+        formatter.Reset();
+        AudioMixer::AudioTelemetrySnapshot afterReset{};
+        afterReset.isDirectBypass = false;
+        afterReset.activeRenderSlots = 1u;
+        afterReset.txPackets = 12u;
+        afterReset.rxPackets = 7u;
+        auto const lineReset = formatter.FormatIfActive(afterReset);
+        EXPECT_TRUE(lineReset.has_value());
+        EXPECT_TRUE(lineReset->find("txPkt=12(+12)") != std::string::npos);
+        EXPECT_TRUE(lineReset->find("rxPkt=7(+7)") != std::string::npos);
+    }
+
+    // 20. [Audio] 日志前缀标准化（不重复拼装）与路由/0x45 变更去重辅助
+    void TestAudioPrefixAndChangeDedupHelper()
+    {
+        EXPECT_EQ(AudioMixer::NormalizeAudioLogMessage("udpEngine start ok port=49530 dualStack=1"),
+            "[Audio] udpEngine start ok port=49530 dualStack=1");
+        EXPECT_EQ(AudioMixer::NormalizeAudioLogMessage("[Audio] already prefixed"),
+            "[Audio] already prefixed");
+        EXPECT_EQ(AudioMixer::NormalizeAudioLogMessage("[Audio]compact"),
+            "[Audio]compact");
+        EXPECT_EQ(AudioMixer::NormalizeAudioLogMessage(""),
+            "[Audio] ");
+
+        AudioMixer::AudioChangeDedupHelper routingDedup;
+        EXPECT_TRUE(!routingDedup.HasLast());
+        EXPECT_TRUE(routingDedup.ShouldEmit("routing changed: mode=bypass silenceLv=0 loopback=0 renderSlots=[] mic=none vmic=none peers=0"));
+        EXPECT_TRUE(routingDedup.HasLast());
+        EXPECT_TRUE(!routingDedup.ShouldEmit("routing changed: mode=bypass silenceLv=0 loopback=0 renderSlots=[] mic=none vmic=none peers=0"));
+        EXPECT_TRUE(routingDedup.ShouldEmit("routing changed: mode=managed silenceLv=1 loopback=1 renderSlots=[spk1] mic=mic1 vmic=none peers=1"));
+        EXPECT_TRUE(!routingDedup.ShouldEmit("routing changed: mode=managed silenceLv=1 loopback=1 renderSlots=[spk1] mic=mic1 vmic=none peers=1"));
+        routingDedup.Reset();
+        EXPECT_TRUE(!routingDedup.HasLast());
+        EXPECT_TRUE(routingDedup.ShouldEmit("routing changed: mode=managed silenceLv=1 loopback=1 renderSlots=[spk1] mic=mic1 vmic=none peers=1"));
+
+        AudioMixer::AudioChangeDedupHelper subDedup;
+        EXPECT_TRUE(subDedup.ShouldEmit("peer=mac wantSys=1 wantMic=0"));
+        EXPECT_TRUE(!subDedup.ShouldEmit("peer=mac wantSys=1 wantMic=0"));
+        EXPECT_TRUE(subDedup.ShouldEmit("peer=mac wantSys=1 wantMic=1"));
+        subDedup.Reset();
+        EXPECT_TRUE(subDedup.ShouldEmit("peer=mac wantSys=1 wantMic=1"));
+    }
+
+    // 21. RC-1 + H1/H2/H3：IPv6 Link-Local scope 格式化/强校验、切网热更新与订阅端口保留
+    void TestIpv6LinkLocalScopeFormattingAndValidation()
+    {
+        // 无 scope 的 fe80:: 必须被强拒绝（防止从错误网卡发往黑洞）
+        EXPECT_TRUE(!AudioMixer::ValidateUdpTargetAddress(""));
+        EXPECT_TRUE(!AudioMixer::ValidateUdpTargetAddress("fe80::cd7:3884:9aec:e673"));
+        EXPECT_TRUE(!AudioMixer::ValidateUdpTargetAddress("FE80::1"));
+        EXPECT_TRUE(!AudioMixer::ValidateUdpTargetAddress("fe80::cd7:3884:9aec:e673%0"));
+        EXPECT_TRUE(!AudioMixer::ValidateUdpTargetAddress("fe80::cd7:3884:9aec:e673%"));
+
+        // 带有效 scope 的 IPv6 Link-Local、全局 IPv6 与 IPv4 必须通过
+        EXPECT_TRUE(AudioMixer::ValidateUdpTargetAddress("fe80::cd7:3884:9aec:e673%12"));
+        EXPECT_TRUE(AudioMixer::ValidateUdpTargetAddress("fe80::55db:c740:12e1:bf15%en8"));
+        EXPECT_TRUE(AudioMixer::ValidateUdpTargetAddress("2001:db8::1"));
+        EXPECT_TRUE(AudioMixer::ValidateUdpTargetAddress("192.168.3.64"));
+        EXPECT_TRUE(AudioMixer::ValidateUdpTargetAddress("169.254.12.34"));
+
+        // FormatScopedUdpTarget 仅对缺 scope 的 fe80:: 追加 %scopeId，IPv4 与已有 scope 原样保持
+        EXPECT_EQ(AudioMixer::FormatScopedUdpTarget("fe80::cd7:3884:9aec:e673", 12u),
+            "fe80::cd7:3884:9aec:e673%12");
+        EXPECT_EQ(AudioMixer::FormatScopedUdpTarget("fe80::cd7:3884:9aec:e673%7", 12u),
+            "fe80::cd7:3884:9aec:e673%7");
+        EXPECT_EQ(AudioMixer::FormatScopedUdpTarget("fe80::cd7:3884:9aec:e673", 0u),
+            "fe80::cd7:3884:9aec:e673");
+        EXPECT_EQ(AudioMixer::FormatScopedUdpTarget("192.168.3.64", 12u),
+            "192.168.3.64");
+
+        // H3 + H1：0x45 订阅先于 0x40 到达，随后 ConfigurePeerSession 与 UpdatePeerEndpoint 切网均保留 subscribedUdpPort
+        AudioMixer::AudioMixerEngine engine;
+        AudioMixer::DistributedAudioMixerState st{};
+        std::map<std::string, AudioMixer::AudioStreamSubscriptionPacket> subs;
+        AudioMixer::AudioStreamSubscriptionPacket sub{};
+        sub.subscriberHostId = "mac-peer";
+        sub.wantSystemAudio = true;
+        sub.wantActiveMic = false;
+        sub.targetUdpPort = 49535u;
+        subs["mac-peer"] = sub;
+        engine.ApplyDesiredRouting(st, {}, subs, true, true);
+
+        std::array<uint8_t, AudioMixer::kSessionKeyBytes> key{};
+        key.fill(0x5Au);
+        engine.ConfigurePeerSession("mac-peer", 0x12345678u, "192.168.3.64", 49530u, key);
+        auto target1 = engine.GetPeerSessionTarget("mac-peer");
+        EXPECT_TRUE(target1.has_value());
+        EXPECT_EQ(target1->peerIp, "192.168.3.64");
+        EXPECT_EQ(target1->peerUdpPort, 49530u);
+        EXPECT_EQ(target1->subscribedUdpPort, 49535u);
+
+        // 无缝切到有线 IPv6 Link-Local：仅更新 peerIp，保留已订阅端口 49535
+        engine.UpdatePeerEndpoint("mac-peer", "fe80::cd7:3884:9aec:e673%12");
+        auto target2 = engine.GetPeerSessionTarget("mac-peer");
+        EXPECT_TRUE(target2.has_value());
+        EXPECT_EQ(target2->peerIp, "fe80::cd7:3884:9aec:e673%12");
+        EXPECT_EQ(target2->subscribedUdpPort, 49535u);
+    }
+
+    // 22. RC-2 + v2.0 4 组合零回声真值表（{Local} / {Remote} / {Local,Remote} / {} × 静音/Loopback/AEC）
+    void TestWindowsDefaultOutputRoutingAndSilenceTruthTable()
+    {
+        auto eval = [](
+            bool bypass,
+            bool defRoutedLocal,
+            bool defHasActiveRemote,
+            bool otherNeedLoopback,
+            bool remoteSub,
+            bool localMuted,
+            bool wantAec = false,
+            bool defLoudspeaker = true) {
+            return AudioMixer::ComputeWindowsDefaultOutputPolicy(
+                bypass, defRoutedLocal, defHasActiveRemote, otherNeedLoopback, remoteSub, localMuted, wantAec, defLoudspeaker);
+        };
+
+        // 组合 1: {Local}，bypass=true，无其他消费者 -> 全关零开销
+        {
+            auto d = eval(true, true, false, false, false, false);
+            EXPECT_TRUE(!d.defaultSlotUsesLocalLoopback);
+            EXPECT_TRUE(!d.needDefaultRenderSlot);
+            EXPECT_TRUE(!d.needLocalAecRefFromDefault);
+            EXPECT_TRUE(!d.needLoopback);
+            EXPECT_TRUE(!d.shouldSilenceDefault);
+            EXPECT_TRUE(!d.armLoopbackProbe);
+            EXPECT_TRUE(!d.shouldSuppressNonSelfDefaultSessions);
+
+            // bypass=true 即使传了 defHasActiveRemote=true 也严禁抑制
+            auto dBypassRemote = eval(true, false, true, false, false, false);
+            EXPECT_TRUE(!dBypassRemote.shouldSuppressNonSelfDefaultSessions);
+        }
+        // 组合 1b: {Local}，托管态（如 localVol < 100%），无远端订阅、无其他输出 -> 零回声不建默认槽
+        {
+            auto d = eval(false, true, false, false, false, false);
+            EXPECT_TRUE(!d.defaultSlotUsesLocalLoopback);
+            EXPECT_TRUE(!d.needDefaultRenderSlot);
+            EXPECT_TRUE(!d.needLoopback);
+            EXPECT_TRUE(!d.shouldSilenceDefault);
+            EXPECT_TRUE(!d.armLoopbackProbe);
+            EXPECT_TRUE(!d.shouldSuppressNonSelfDefaultSessions);
+        }
+        // 组合 1c: {Local} + localHostMuted=true -> 权威静音默认输出且不启 Loopback，不启用会话级抑制
+        {
+            auto d = eval(false, true, false, false, false, true);
+            EXPECT_TRUE(!d.needDefaultRenderSlot);
+            EXPECT_TRUE(!d.needLocalAecRefFromDefault);
+            EXPECT_TRUE(!d.needLoopback);
+            EXPECT_TRUE(d.shouldSilenceDefault);
+            EXPECT_TRUE(!d.armLoopbackProbe);
+            EXPECT_TRUE(!d.shouldSuppressNonSelfDefaultSessions);
+        }
+        // 组合 1d: {Local} + remoteSub=1 -> Loopback 推 UDP，不建默认槽
+        {
+            auto d = eval(false, true, false, false, true, false);
+            EXPECT_TRUE(!d.needDefaultRenderSlot);
+            EXPECT_TRUE(d.needLoopback);
+            EXPECT_TRUE(!d.shouldSilenceDefault);
+            EXPECT_TRUE(!d.armLoopbackProbe);
+            EXPECT_TRUE(!d.shouldSuppressNonSelfDefaultSessions);
+        }
+        // 组合 1e: {Local} + otherLocalOutputsNeedLoopback=1 -> 默认 0ms 直出，Loopback 喂给其他非默认输出
+        {
+            auto d = eval(false, true, false, true, false, false);
+            EXPECT_TRUE(!d.needDefaultRenderSlot);
+            EXPECT_TRUE(d.needLoopback);
+            EXPECT_TRUE(!d.shouldSilenceDefault);
+            EXPECT_TRUE(!d.shouldSuppressNonSelfDefaultSessions);
+        }
+        // 组合 1f: {Local} + wantAec=1 + 外放扬声器 -> 开启 Loopback 镜像喂 AEC3 参考
+        {
+            auto dAec = eval(false, true, false, false, false, false, true, true);
+            EXPECT_TRUE(dAec.needLocalAecRefFromDefault);
+            EXPECT_TRUE(dAec.needLoopback);
+            EXPECT_TRUE(!dAec.needDefaultRenderSlot);
+            EXPECT_TRUE(!dAec.shouldSilenceDefault);
+            EXPECT_TRUE(!dAec.shouldSuppressNonSelfDefaultSessions);
+
+            // 若默认设备是耳机，则不需要 AEC 参考与 Loopback
+            auto dHp = eval(false, true, false, false, false, false, true, false);
+            EXPECT_TRUE(!dHp.needLocalAecRefFromDefault);
+            EXPECT_TRUE(!dHp.needLoopback);
+            EXPECT_TRUE(!dHp.shouldSuppressNonSelfDefaultSessions);
+        }
+        // 组合 2: {Remote}（仅接入远端主机，未接入本机）-> 建默认槽播远端、永久禁用 sources[0]、不静音默认硬件；
+        // 当 !needLoopback 时必须启用非本进程会话抑制，彻底消除本机串音！
+        {
+            auto d = eval(false, false, true, false, false, false, true, true);
+            EXPECT_TRUE(!d.defaultSlotUsesLocalLoopback);
+            EXPECT_TRUE(d.needDefaultRenderSlot);
+            EXPECT_TRUE(!d.needLocalAecRefFromDefault);
+            EXPECT_TRUE(!d.needLoopback);
+            EXPECT_TRUE(!d.shouldSilenceDefault);
+            EXPECT_TRUE(!d.armLoopbackProbe);
+            EXPECT_TRUE(d.shouldSuppressNonSelfDefaultSessions);
+
+            // 若此时其他本地输出也需要本机 Loopback（交叉路由），needLoopback=true -> 严禁静音非本进程会话，否则切断本机 Loopback！
+            auto dWithOther = eval(false, false, true, true, false, false);
+            EXPECT_TRUE(!dWithOther.defaultSlotUsesLocalLoopback);
+            EXPECT_TRUE(dWithOther.needDefaultRenderSlot);
+            EXPECT_TRUE(dWithOther.needLoopback);
+            EXPECT_TRUE(!dWithOther.shouldSilenceDefault);
+            EXPECT_TRUE(!dWithOther.shouldSuppressNonSelfDefaultSessions);
+
+            // 若远端订阅了本机系统音（交叉路由），needLoopback=true -> 同样必为 false
+            auto dWithRemoteSub = eval(false, false, true, false, true, false);
+            EXPECT_TRUE(dWithRemoteSub.needLoopback);
+            EXPECT_TRUE(!dWithRemoteSub.shouldSuppressNonSelfDefaultSessions);
+
+            // 但若本机音源也静音/0%（localMuted=true），则 needLoopback=false -> 即使有交叉订阅也安全启用会话抑制
+            auto dWithRemoteSubLocalMuted = eval(false, false, true, false, true, true);
+            EXPECT_TRUE(!dWithRemoteSubLocalMuted.needLoopback);
+            EXPECT_TRUE(dWithRemoteSubLocalMuted.shouldSuppressNonSelfDefaultSessions);
+        }
+        // 组合 3: {Local, Remote}（同时接入本机与远端）-> 本机 0ms 原生直出 + 默认槽仅混远端（sources[0]=false）
+        {
+            auto d = eval(false, true, true, false, false, false);
+            EXPECT_TRUE(!d.defaultSlotUsesLocalLoopback);
+            EXPECT_TRUE(d.needDefaultRenderSlot);
+            EXPECT_TRUE(!d.needLocalAecRefFromDefault);
+            EXPECT_TRUE(!d.needLoopback);
+            EXPECT_TRUE(!d.shouldSilenceDefault);
+            EXPECT_TRUE(!d.shouldSuppressNonSelfDefaultSessions);
+
+            // {Local, Remote} + localMuted=true（或本机音量拉到 0%）-> 不建 Loopback 且必启用非本进程会话抑制！
+            auto dLocalMuted = eval(false, true, true, false, false, true);
+            EXPECT_TRUE(dLocalMuted.needDefaultRenderSlot);
+            EXPECT_TRUE(!dLocalMuted.needLoopback);
+            EXPECT_TRUE(!dLocalMuted.shouldSilenceDefault);
+            EXPECT_TRUE(dLocalMuted.shouldSuppressNonSelfDefaultSessions);
+
+            // {Local, Remote} + wantAec + 外放扬声器 -> 需 Loopback 辅助 AEC 参考，默认槽仍保持 sources[0]=false，不抑制会话
+            auto dAec = eval(false, true, true, false, false, false, true, true);
+            EXPECT_TRUE(!dAec.defaultSlotUsesLocalLoopback);
+            EXPECT_TRUE(dAec.needDefaultRenderSlot);
+            EXPECT_TRUE(!dAec.needLocalAecRefFromDefault);
+            EXPECT_TRUE(dAec.needLoopback);
+            EXPECT_TRUE(!dAec.shouldSilenceDefault);
+            EXPECT_TRUE(!dAec.shouldSuppressNonSelfDefaultSessions);
+        }
+        // 组合 4: {} 或默认输出已静音（无本机也无远端）-> 无论 bypass=true/false 必权威静音默认输出，且无需会话级抑制
+        {
+            auto dBypass = eval(true, false, false, false, false, false);
+            EXPECT_TRUE(!dBypass.needDefaultRenderSlot);
+            EXPECT_TRUE(!dBypass.needLoopback);
+            EXPECT_TRUE(dBypass.shouldSilenceDefault);
+            EXPECT_TRUE(!dBypass.armLoopbackProbe);
+            EXPECT_TRUE(!dBypass.shouldSuppressNonSelfDefaultSessions);
+
+            auto dManaged = eval(false, false, false, false, false, false);
+            EXPECT_TRUE(!dManaged.needDefaultRenderSlot);
+            EXPECT_TRUE(!dManaged.needLoopback);
+            EXPECT_TRUE(dManaged.shouldSilenceDefault);
+            EXPECT_TRUE(!dManaged.armLoopbackProbe);
+            EXPECT_TRUE(!dManaged.shouldSuppressNonSelfDefaultSessions);
+
+            // {} 但其他本地输出需要本机 Loopback -> 静音默认 + 启动 60ms 探针
+            auto dOther = eval(false, false, false, true, false, false);
+            EXPECT_TRUE(!dOther.needDefaultRenderSlot);
+            EXPECT_TRUE(dOther.needLoopback);
+            EXPECT_TRUE(dOther.shouldSilenceDefault);
+            EXPECT_TRUE(dOther.armLoopbackProbe);
+            EXPECT_TRUE(!dOther.shouldSuppressNonSelfDefaultSessions);
+
+            // {} 但远端订阅本机系统音 -> 静音默认 + 启动 60ms 探针
+            auto dRemoteSub = eval(false, false, false, false, true, false);
+            EXPECT_TRUE(!dRemoteSub.needDefaultRenderSlot);
+            EXPECT_TRUE(dRemoteSub.needLoopback);
+            EXPECT_TRUE(dRemoteSub.shouldSilenceDefault);
+            EXPECT_TRUE(dRemoteSub.armLoopbackProbe);
+            EXPECT_TRUE(!dRemoteSub.shouldSuppressNonSelfDefaultSessions);
+        }
+    }
+
+    // 23. RC-3：外接显示器绑定严格拒绝非本机物理直连的未插线屏
+    void TestBindDisplaySpeakersRejectsOffHostUnplugged()
+    {
+        // 场景 A：两台同型号 Redmi 27U 均 BLE 在线，[1] 竖屏接在对端（hasPhysicalDisplay=false），[2] 横屏接在本机（true）
+        std::vector<AudioMixer::AudioEndpointDescriptor> outputs;
+        AudioMixer::AudioEndpointDescriptor hdmi{};
+        hdmi.globalId = "win::hdmi-1";
+        hdmi.hostId = "win";
+        hdmi.platformUid = "hdmi-1";
+        hdmi.displayName = "Mi Monitor (NVIDIA High Definition Audio)";
+        hdmi.isInput = false;
+        hdmi.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+        hdmi.gainMode = AudioMixer::OutputGainControlMode::OsEndpointHardware;
+        outputs.push_back(hdmi);
+
+        std::vector<AudioMixer::OnlineDisplaySpeakerTarget> displays = {
+            AudioMixer::OnlineDisplaySpeakerTarget{ "mon-1", "竖屏", true, false, false },
+            AudioMixer::OnlineDisplaySpeakerTarget{ "mon-2", "横屏", true, false, true },
+        };
+        EXPECT_EQ(AudioMixer::BindDisplaySpeakersInPlace(outputs, displays), 1u);
+        EXPECT_TRUE(outputs[0].linkedDisplayKey.has_value());
+        EXPECT_EQ(*outputs[0].linkedDisplayKey, "mon-2");
+        EXPECT_EQ(outputs[0].displayName, "横屏");
+        EXPECT_EQ(outputs[0].gainMode, AudioMixer::OutputGainControlMode::SmartMonitorBleAdb);
+
+        // 场景 B：全部目标均为 hasPhysicalDisplay=false -> 返回 0，绝不误绑他机显示器
+        std::vector<AudioMixer::AudioEndpointDescriptor> outputs2 = { hdmi };
+        std::vector<AudioMixer::OnlineDisplaySpeakerTarget> allUnplugged = {
+            AudioMixer::OnlineDisplaySpeakerTarget{ "mon-1", "竖屏", true, false, false },
+            AudioMixer::OnlineDisplaySpeakerTarget{ "mon-2", "横屏", true, false, false },
+        };
+        EXPECT_EQ(AudioMixer::BindDisplaySpeakersInPlace(outputs2, allUnplugged), 0u);
+        EXPECT_TRUE(!outputs2[0].linkedDisplayKey.has_value());
+        EXPECT_EQ(outputs2[0].gainMode, AudioMixer::OutputGainControlMode::OsEndpointHardware);
+    }
+
+    // 24. P2 + H11：活跃门控 ASRC 欠载按块计数与未 primed/DTX 零欠载
+    void TestActiveGatedAsrcUnderrunAndBlockCounting()
+    {
+        AudioMixer::SpscAudioRingBuffer ring(4096u, 2u, 48000.0);
+        AudioMixer::PiAsrcResampler asrc(2u, 48000.0, 15.0);
+        std::vector<float> out(480u * 2u, 1.0f);
+
+        // 未 primed 空环拉取 1000 次：UnderrunCount 必须为 0、保持未 primed、ratio == 1.0、输出纯静音
+        for (int i = 0; i < 1000; ++i)
+        {
+            asrc.ProcessFromRing(ring, out.data(), 480u, true);
+        }
+        EXPECT_EQ(asrc.UnderrunCount(), 0u);
+        EXPECT_TRUE(!asrc.IsPrimed());
+        EXPECT_NEAR(asrc.CurrentRatio(), 1.0, 1e-12);
+        EXPECT_NEAR(out[0], 0.0f, 1e-6);
+        EXPECT_NEAR(out.back(), 0.0f, 1e-6);
+
+        // 喂入 480 帧有效音频并完整消费 1 块：完成 primed 且零欠载
+        std::vector<float> in(480u * 2u, 0.25f);
+        EXPECT_EQ(ring.WriteFrames(in.data(), 480u), 480u);
+        asrc.ProcessFromRing(ring, out.data(), 480u, true);
+        EXPECT_TRUE(asrc.IsPrimed());
+        EXPECT_EQ(asrc.UnderrunCount(), 0u);
+
+        // 消费完后继续从空环拉取 3 个 480 帧块（updatePiControl=true）：精确计 3 次而非 1440 次
+        for (int i = 0; i < 3; ++i)
+        {
+            asrc.ProcessFromRing(ring, out.data(), 480u, true);
+        }
+        EXPECT_EQ(asrc.UnderrunCount(), 3u);
+
+        // DTX 休眠期（updatePiControl=false）继续拉取 10 块：不递增欠载计数
+        for (int i = 0; i < 10; ++i)
+        {
+            asrc.ProcessFromRing(ring, out.data(), 480u, false);
+        }
+        EXPECT_EQ(asrc.UnderrunCount(), 3u);
+    }
+
+    // 25. RC-4：麦克风 OS 硬件静音策略（4 组真值）与防双重衰减软件增益
+    void TestMicHardwareMutePolicyAndAntiDoubleAttenuation()
+    {
+        // 全局闭麦（micMuted=true）下无论本机/远端是否收音，OS 物理麦一律静音
+        EXPECT_TRUE(AudioMixer::ComputeMicHardwareMutePolicy(true, true, true));
+        EXPECT_TRUE(AudioMixer::ComputeMicHardwareMutePolicy(true, true, false));
+        EXPECT_TRUE(AudioMixer::ComputeMicHardwareMutePolicy(true, false, true));
+        EXPECT_TRUE(AudioMixer::ComputeMicHardwareMutePolicy(true, false, false));
+
+        // 未闭麦（micMuted=false）：仅当本机与远端均不收音时静音；!local && remote 必须保持非静音以维持跨机采集
+        EXPECT_TRUE(!AudioMixer::ComputeMicHardwareMutePolicy(false, true, true));
+        EXPECT_TRUE(!AudioMixer::ComputeMicHardwareMutePolicy(false, true, false));
+        EXPECT_TRUE(!AudioMixer::ComputeMicHardwareMutePolicy(false, false, true));
+        EXPECT_TRUE(AudioMixer::ComputeMicHardwareMutePolicy(false, false, false));
+
+        // 防双重衰减：硬件输入音量生效时软件采集增益保持 1.0f（静音为 0.0f），硬件不可用时回退软件增益
+        EXPECT_NEAR(AudioMixer::ComputeMicSoftwareCaptureGain(40, false, true), 1.0f, 1e-6);
+        EXPECT_NEAR(AudioMixer::ComputeMicSoftwareCaptureGain(80, true, true), 0.0f, 1e-6);
+        EXPECT_NEAR(AudioMixer::ComputeMicSoftwareCaptureGain(40, false, false), 0.4f, 1e-6);
+        EXPECT_NEAR(AudioMixer::ComputeMicSoftwareCaptureGain(40, true, false), 0.0f, 1e-6);
+    }
+
+    // 26. W1：ResolveMicReceiveEnabled 统一默认值 + MergeRemoteState 无 stamp 首次同步兜底与严格 LWW
+    void TestMicReceiveDefaultAndMergeFallbackLww()
+    {
+        std::map<std::string, bool> emptyMap;
+        EXPECT_TRUE(AudioMixer::ResolveMicReceiveEnabled(emptyMap, "win-host"));
+        EXPECT_TRUE(AudioMixer::ResolveMicReceiveEnabled(emptyMap, "mac-host"));
+
+        std::map<std::string, bool> explicitMap{
+            { "win-host", false },
+            { "mac-host", true },
+        };
+        EXPECT_TRUE(!AudioMixer::ResolveMicReceiveEnabled(explicitMap, "win-host"));
+        EXPECT_TRUE(AudioMixer::ResolveMicReceiveEnabled(explicitMap, "mac-host"));
+        EXPECT_TRUE(AudioMixer::ResolveMicReceiveEnabled(explicitMap, "other-host"));
+
+        // 1) 远端携带 micReceivers 但缺失 micReceiverStamps：本地尚未包含该 hostId 时兜底接纳远端值
+        AudioMixer::DistributedAudioMixerState local{};
+        local.micReceivers["mac-host"] = true;
+        local.micReceiverStamps["mac-host"] = { 3, "mac-host" };
+
+        AudioMixer::DistributedAudioMixerState remoteNoStamp{};
+        remoteNoStamp.micReceivers["win-host"] = false;
+        remoteNoStamp.micReceivers["mac-host"] = false; // 缺失 stamp，绝不可覆盖本地已有值
+        AudioMixer::StateReducer::MergeRemoteState(local, remoteNoStamp);
+        EXPECT_TRUE(local.micReceivers.contains("win-host"));
+        EXPECT_TRUE(!local.micReceivers["win-host"]);
+        EXPECT_TRUE(local.micReceivers["mac-host"]); // 本地已有值受保护不被无 stamp 远端覆写
+
+        // 2) 后续带 stamp 的更新到达：严格 LWW 接管
+        AudioMixer::DistributedAudioMixerState remoteStamped{};
+        remoteStamped.micReceivers["win-host"] = true;
+        remoteStamped.micReceiverStamps["win-host"] = { 1, "win-host" };
+        remoteStamped.micReceivers["mac-host"] = false;
+        remoteStamped.micReceiverStamps["mac-host"] = { 2, "win-host" }; // seq 2 < local seq 3 -> 不可覆盖
+        AudioMixer::StateReducer::MergeRemoteState(local, remoteStamped);
+        EXPECT_TRUE(local.micReceivers["win-host"]);
+        EXPECT_EQ(local.micReceiverStamps["win-host"].lamportSeq, 1u);
+        EXPECT_TRUE(local.micReceivers["mac-host"]);
+        EXPECT_EQ(local.micReceiverStamps["mac-host"].lamportSeq, 3u);
+
+        // 3) 更高 stamp（或同 seq 字典序更大 writerHostId）严格胜出
+        AudioMixer::DistributedAudioMixerState remoteHigher{};
+        remoteHigher.micReceivers["mac-host"] = false;
+        remoteHigher.micReceiverStamps["mac-host"] = { 3, "win-host" }; // "win-host" > "mac-host"
+        AudioMixer::StateReducer::MergeRemoteState(local, remoteHigher);
+        EXPECT_TRUE(!local.micReceivers["mac-host"]);
+        EXPECT_EQ(local.micReceiverStamps["mac-host"].writerHostId, "win-host");
+    }
+
+    // 27. 任务 2：物理连接归属固定分组与排序不变性（发声设备 + 麦克风均不随开关/音量/激活态跳动）
+    void TestPhysicalHostGroupingAndStableSortInvariance()
+    {
+        auto makeDesc = [](
+            std::string hostId,
+            std::string hostShort,
+            std::string uid,
+            std::string name,
+            bool isInput,
+            AudioMixer::AudioEndpointKind kind) {
+            AudioMixer::AudioEndpointDescriptor d{};
+            d.globalId = AudioMixer::MakeDeviceGlobalId(hostId, uid);
+            d.hostId = std::move(hostId);
+            d.hostShortName = std::move(hostShort);
+            d.platformUid = std::move(uid);
+            d.displayName = std::move(name);
+            d.isInput = isInput;
+            d.kind = kind;
+            d.isOnline = true;
+            return d;
+        };
+
+        std::string const localHost = "win-local";
+        std::vector<AudioMixer::AudioEndpointDescriptor> outputs = {
+            makeDesc("peer-z", "ZetaMac", "spk-1", "Built-in", false, AudioMixer::AudioEndpointKind::BuiltInSpeaker),
+            makeDesc("peer-a", "alphaMac", "ext-1", "USB DAC", false, AudioMixer::AudioEndpointKind::ExternalSpeaker),
+            makeDesc("peer-a", "alphaMac", "disp-1", "Redmi 27U", false, AudioMixer::AudioEndpointKind::DisplaySpeaker),
+            makeDesc("peer-a", "alphaMac", "hp-1", "AirPods Pro", false, AudioMixer::AudioEndpointKind::Headphones),
+            makeDesc("peer-a", "alphaMac", "spk-1", "MacBook Pro Speakers", false, AudioMixer::AudioEndpointKind::BuiltInSpeaker),
+            makeDesc(localHost, "Windows", "ext-1", "Edifier USB", false, AudioMixer::AudioEndpointKind::ExternalSpeaker),
+            makeDesc(localHost, "Windows", "disp-b", "Beta Monitor", false, AudioMixer::AudioEndpointKind::DisplaySpeaker),
+            makeDesc(localHost, "Windows", "disp-a", "alpha Monitor", false, AudioMixer::AudioEndpointKind::DisplaySpeaker),
+            makeDesc(localHost, "Windows", "hp-2", "Sony WH", false, AudioMixer::AudioEndpointKind::Headphones),
+            makeDesc(localHost, "Windows", "hp-1", "airpods", false, AudioMixer::AudioEndpointKind::Headphones),
+            makeDesc(localHost, "Windows", "spk-1", "Realtek Speaker", false, AudioMixer::AudioEndpointKind::BuiltInSpeaker),
+        };
+
+        AudioMixer::SortEndpointsByPhysicalHostStable(outputs, localHost);
+
+        std::vector<std::string> const expectedOutOrder = {
+            "win-local::spk-1",  // 本机 BuiltInSpeaker (0)
+            "win-local::hp-1",   // 本机 Headphones (1) - "airpods" < "Sony WH" (ASCII 忽略大小写)
+            "win-local::hp-2",   // 本机 Headphones (1)
+            "win-local::disp-a", // 本机 DisplaySpeaker (2) - "alpha Monitor" < "Beta Monitor"
+            "win-local::disp-b", // 本机 DisplaySpeaker (2)
+            "win-local::ext-1",  // 本机 ExternalSpeaker (3)
+            "peer-a::spk-1",     // 对端 alphaMac（"alphaMac" < "ZetaMac"）BuiltInSpeaker
+            "peer-a::hp-1",      // 对端 alphaMac Headphones
+            "peer-a::disp-1",    // 对端 alphaMac DisplaySpeaker
+            "peer-a::ext-1",     // 对端 alphaMac ExternalSpeaker
+            "peer-z::spk-1",     // 对端 ZetaMac BuiltInSpeaker
+        };
+        EXPECT_EQ(outputs.size(), expectedOutOrder.size());
+        for (size_t i = 0; i < expectedOutOrder.size(); ++i)
+        {
+            EXPECT_EQ(outputs[i].globalId, expectedOutOrder[i]);
+        }
+
+        // 模拟业务状态翻转（muted/volume 变化、激活态切换、断连挂起）后再排序，顺序 100% 不变
+        AudioMixer::DistributedAudioMixerState state{};
+        state.outputDevices["peer-z::spk-1"] = { 100, 100, false, { 1, "win-local" } };
+        state.outputDevices["win-local::spk-1"] = { 0, 50, true, { 2, "win-local" } };
+        outputs[0].isSuspendedByDisconnect = true;
+        std::vector<AudioMixer::AudioEndpointDescriptor> reversed = outputs;
+        std::reverse(reversed.begin(), reversed.end());
+        AudioMixer::SortEndpointsByPhysicalHostStable(reversed, localHost);
+        for (size_t i = 0; i < expectedOutOrder.size(); ++i)
+        {
+            EXPECT_EQ(reversed[i].globalId, expectedOutOrder[i]);
+        }
+
+        // 麦克风分组与组内固定序（不按 kind 跳动，仅按 displayName 忽略大小写 -> platformUid）
+        std::vector<AudioMixer::AudioEndpointDescriptor> mics = {
+            makeDesc("peer-a", "MacBook", "m2", "MacBook Pro Mic", true, AudioMixer::AudioEndpointKind::BuiltInMic),
+            makeDesc("peer-a", "MacBook", "m1", "airpods mic", true, AudioMixer::AudioEndpointKind::HeadsetMic),
+            makeDesc(localHost, "Windows", "uid-b", "Same Name", true, AudioMixer::AudioEndpointKind::ExternalMic),
+            makeDesc(localHost, "Windows", "uid-a", "same name", true, AudioMixer::AudioEndpointKind::BuiltInMic),
+            makeDesc(localHost, "Windows", "uid-c", "Blue Yeti", true, AudioMixer::AudioEndpointKind::ExternalMic),
+        };
+        AudioMixer::SortEndpointsByPhysicalHostStable(mics, localHost);
+        std::vector<std::string> const expectedMicOrder = {
+            "win-local::uid-c", // 本机 "Blue Yeti"
+            "win-local::uid-a", // 本机 "same name" + uid-a < uid-b
+            "win-local::uid-b", // 本机 "Same Name" + uid-b
+            "peer-a::m1",       // 对端 "airpods mic"
+            "peer-a::m2",       // 对端 "MacBook Pro Mic"
+        };
+        EXPECT_EQ(mics.size(), expectedMicOrder.size());
+        for (size_t i = 0; i < expectedMicOrder.size(); ++i)
+        {
+            EXPECT_EQ(mics[i].globalId, expectedMicOrder[i]);
+        }
+
+        // 更换 activeMicGlobalId 后顺序 100% 不变
+        AudioMixer::StateReducer::SelectActiveMic(state, "peer-a::m2", { 3, localHost });
+        std::vector<AudioMixer::AudioEndpointDescriptor> micsAgain = mics;
+        std::reverse(micsAgain.begin(), micsAgain.end());
+        AudioMixer::SortEndpointsByPhysicalHostStable(micsAgain, localHost);
+        for (size_t i = 0; i < expectedMicOrder.size(); ++i)
+        {
+            EXPECT_EQ(micsAgain[i].globalId, expectedMicOrder[i]);
+        }
+    }
+
+    // 28. W3：30s 遥测追加 micTx / micRx / vmicNonZero 且直通期仅传麦也触发遥测
+    void TestTelemetryIncludesMicAndVirtualMicCounters()
+    {
+        AudioMixer::AudioTelemetryHeartbeatFormatter formatter;
+        AudioMixer::AudioTelemetrySnapshot bypassMicOnly{};
+        bypassMicOnly.isDirectBypass = true;
+        bypassMicOnly.activeRenderSlots = 0u;
+        bypassMicOnly.txMicPackets = 12u;
+        bypassMicOnly.rxMicPackets = 34u;
+        bypassMicOnly.virtualMicNonZeroFrames = 4800u;
+
+        auto const line = formatter.FormatIfActive(bypassMicOnly);
+        EXPECT_TRUE(line.has_value());
+        EXPECT_TRUE(line->find("micTx=12") != std::string::npos);
+        EXPECT_TRUE(line->find("micRx=34") != std::string::npos);
+        EXPECT_TRUE(line->find("vmicNonZero=4800") != std::string::npos);
+
+        // 无新增增量时立即恢复空闲零噪音
+        EXPECT_TRUE(!formatter.FormatIfActive(bypassMicOnly).has_value());
+    }
+
+    // 29. Per-Output LWW 并发乱序收敛、规范化、Toggle/Set/DisconnectAll 与离线主机过滤
+    void TestPerOutputRoutingLwwAndStateOperations()
+    {
+        // NormalizeRoutedHostIds：去空白、过滤空串、去重、ASCII 升序
+        auto const norm = AudioMixer::StateReducer::NormalizeRoutedHostIds({
+            " win ", "", "   ", "mac", "win", "\talpha\n", "mac"
+        });
+        EXPECT_EQ(norm, (std::vector<std::string>{ "alpha", "mac", "win" }));
+
+        AudioMixer::DistributedAudioMixerState st{};
+        auto r1 = AudioMixer::StateReducer::ToggleOutputHostRoute(st, "win::spk", " win ", { 1, "win" });
+        EXPECT_EQ(r1, (std::vector<std::string>{ "win" }));
+        EXPECT_EQ(st.outputRouteStamps["win::spk"], (AudioMixer::EntityVersionStamp{ 1, "win" }));
+
+        auto r2 = AudioMixer::StateReducer::ToggleOutputHostRoute(st, "win::spk", "mac", { 2, "win" });
+        EXPECT_EQ(r2, (std::vector<std::string>{ "mac", "win" }));
+
+        // 再次 Toggle 移除 "win"
+        auto r3 = AudioMixer::StateReducer::ToggleOutputHostRoute(st, "win::spk", "win", { 3, "win" });
+        EXPECT_EQ(r3, (std::vector<std::string>{ "mac" }));
+
+        // SetOutputHostRoute 幂等接通与断开
+        auto r4 = AudioMixer::StateReducer::SetOutputHostRoute(st, "win::spk", "win", true, { 4, "win" });
+        EXPECT_EQ(r4, (std::vector<std::string>{ "mac", "win" }));
+        auto r5 = AudioMixer::StateReducer::SetOutputHostRoute(st, "win::spk", "mac", false, { 5, "win" });
+        EXPECT_EQ(r5, (std::vector<std::string>{ "win" }));
+
+        // ResolveEffectiveRoutedHosts：仅取在线交集，对端离线不破坏性删除持久化路由，上线后无感恢复
+        AudioMixer::StateReducer::SetOutputHostRoute(st, "win::spk", "mac", true, { 6, "win" });
+        EXPECT_EQ(
+            AudioMixer::StateReducer::ResolveEffectiveRoutedHosts(st, "win::spk", { "win" }),
+            (std::vector<std::string>{ "win" }));
+        EXPECT_EQ(
+            AudioMixer::StateReducer::ResolveEffectiveRoutedHosts(st, "win::spk", { "win", "mac" }),
+            (std::vector<std::string>{ "mac", "win" }));
+        EXPECT_EQ(st.outputRoutes["win::spk"], (std::vector<std::string>{ "mac", "win" }));
+
+        // DisconnectAllOutputRoutes
+        AudioMixer::StateReducer::DisconnectAllOutputRoutes(st, "win::spk", { 7, "win" });
+        EXPECT_TRUE(st.outputRoutes["win::spk"].empty());
+        EXPECT_EQ(st.outputRouteStamps["win::spk"].lamportSeq, 7u);
+
+        // 并发乱序 Per-Output LWW 收敛：不同输出互不干扰，同输出同 seq 字典序大 writerHostId 胜出
+        AudioMixer::DistributedAudioMixerState nodeMac{};
+        AudioMixer::StateReducer::SetOutputHostRoute(nodeMac, "mac::hp", "mac", true, { 10, "mac" });
+        AudioMixer::StateReducer::SetOutputHostRoute(nodeMac, "win::27u", "mac", true, { 10, "mac" });
+
+        AudioMixer::DistributedAudioMixerState nodeWin{};
+        AudioMixer::StateReducer::SetOutputHostRoute(nodeWin, "win::spk", "win", true, { 10, "win" });
+        AudioMixer::StateReducer::SetOutputHostRoute(nodeWin, "win::27u", "win", true, { 10, "win" });
+
+        auto m1 = nodeMac;
+        AudioMixer::StateReducer::MergeRemoteState(m1, nodeWin);
+        auto m2 = nodeWin;
+        AudioMixer::StateReducer::MergeRemoteState(m2, nodeMac);
+        EXPECT_EQ(m1, m2);
+        EXPECT_EQ(m1.outputRoutes["mac::hp"], (std::vector<std::string>{ "mac" }));
+        EXPECT_EQ(m1.outputRoutes["win::spk"], (std::vector<std::string>{ "win" }));
+        EXPECT_EQ(m1.outputRoutes["win::27u"], (std::vector<std::string>{ "win" }));
+        EXPECT_EQ(m1.outputRouteStamps["win::27u"].writerHostId, "win");
+
+        // 0x43 ApplyMutation("outputRoute") 乱序：旧 seq 必须被拒绝，空列表 [] 可清空路由
+        AudioMixer::AudioTileMutationPacket staleMut{};
+        staleMut.entityKind = "outputRoute";
+        staleMut.entityId = "win::27u";
+        staleMut.routedHostIds = std::vector<std::string>{ "mac" };
+        staleMut.lamportSeq = 9;
+        staleMut.writerHostId = "zz-host";
+        EXPECT_TRUE(!AudioMixer::StateReducer::ApplyMutation(m1, staleMut));
+        EXPECT_EQ(m1.outputRoutes["win::27u"], (std::vector<std::string>{ "win" }));
+
+        AudioMixer::AudioTileMutationPacket clearMut{};
+        clearMut.entityKind = "outputRoute";
+        clearMut.entityId = "win::27u";
+        clearMut.routedHostIds = std::vector<std::string>{};
+        clearMut.muted = true;
+        clearMut.enabled = false;
+        clearMut.lamportSeq = 11;
+        clearMut.writerHostId = "mac";
+        auto clearParsed = AudioMixer::ParseAudioTileMutation(AudioMixer::SerializeAudioTileMutation(clearMut));
+        EXPECT_TRUE(clearParsed.has_value());
+        EXPECT_TRUE(clearParsed->routedHostIds.has_value());
+        EXPECT_TRUE(clearParsed->routedHostIds->empty());
+        EXPECT_TRUE(AudioMixer::StateReducer::ApplyMutation(m1, *clearParsed));
+        EXPECT_TRUE(m1.outputRoutes["win::27u"].empty());
+        EXPECT_EQ(m1.outputRouteStamps["win::27u"].lamportSeq, 11u);
+    }
+
+    // 30. 0x42 旧版无 outputRoutes 向后兼容合成路由 + 显式空 outputRoutes 不误合成
+    void TestLegacyStateSyncCompatAndExplicitEmptyRoutes()
+    {
+        // 旧版 0x42 JSON：缺失 "outputRoutes" 与 "outputRouteStamps"
+        std::string const legacyJson =
+            R"({"stateEpoch":4,"writerHostId":"mac","activeMicId":null,)"
+            R"("activeMicSelectionStamp":{"lamportSeq":0,"writerHostId":""},)"
+            R"("micMuted":false,"micVolume":70,"micStates":{},"micReceiverHostIds":[],)"
+            R"("micReceivers":{},"micReceiverStamps":{},)"
+            R"("hostStates":{"mac":{"volume":100,"preMuteVolume":100,"muted":false,"stamp":{"lamportSeq":2,"writerHostId":"mac"}},)"
+            R"("win":{"volume":80,"preMuteVolume":80,"muted":true,"stamp":{"lamportSeq":2,"writerHostId":"mac"}}},)"
+            R"("outputStates":{"mac::spk":{"volume":60,"preMuteVolume":60,"muted":false,"stamp":{"lamportSeq":5,"writerHostId":"mac"}},)"
+            R"("mac::hp":{"volume":40,"preMuteVolume":40,"muted":true,"stamp":{"lamportSeq":5,"writerHostId":"mac"}}}})";
+
+        auto legacyPkt = AudioMixer::ParseAudioMixerStateSync(legacyJson);
+        EXPECT_TRUE(legacyPkt.has_value());
+        EXPECT_TRUE(!legacyPkt->hasExplicitOutputRoutes);
+
+        AudioMixer::DistributedAudioMixerState local{};
+        // 预先写入一条更高版本的本地路由：旧版兼容合成绝不可覆写更高戳
+        local.outputRoutes["mac::hp"] = { "win" };
+        local.outputRouteStamps["mac::hp"] = { 9, "win" };
+
+        AudioMixer::StateReducer::MergeFullState(local, *legacyPkt);
+        // 未静音输出合成所有未静音主机（仅 "mac"）
+        EXPECT_EQ(local.outputRoutes["mac::spk"], (std::vector<std::string>{ "mac" }));
+        EXPECT_EQ(local.outputRouteStamps["mac::spk"], (AudioMixer::EntityVersionStamp{ 5, "mac" }));
+        // 本地更高版本路由受 LWW 保护不被旧版覆盖
+        EXPECT_EQ(local.outputRoutes["mac::hp"], (std::vector<std::string>{ "win" }));
+        EXPECT_EQ(local.outputRouteStamps["mac::hp"].lamportSeq, 9u);
+
+        // 所有主机均静音时，旧版未静音输出回退到 [writerHostId]
+        auto allMutedLegacy = *legacyPkt;
+        allMutedLegacy.hostStates["mac"].muted = true;
+        AudioMixer::DistributedAudioMixerState fresh{};
+        AudioMixer::StateReducer::MergeFullState(fresh, allMutedLegacy);
+        EXPECT_EQ(fresh.outputRoutes["mac::spk"], (std::vector<std::string>{ "mac" }));
+        EXPECT_TRUE(fresh.outputRoutes["mac::hp"].empty());
+
+        // 显式携带空 "outputRoutes":{} 的新版 0x42：hasExplicitOutputRoutes == true，绝不触发旧版合成
+        std::string const v2EmptyRoutesJson =
+            R"({"stateEpoch":6,"writerHostId":"mac","activeMicId":null,)"
+            R"("activeMicSelectionStamp":{"lamportSeq":0,"writerHostId":""},)"
+            R"("micMuted":false,"micVolume":70,"micStates":{},"micReceiverHostIds":[],)"
+            R"("micReceivers":{},"micReceiverStamps":{},)"
+            R"("hostStates":{"mac":{"volume":100,"preMuteVolume":100,"muted":false,"stamp":{"lamportSeq":6,"writerHostId":"mac"}}},)"
+            R"("outputStates":{"mac::spk":{"volume":60,"preMuteVolume":60,"muted":false,"stamp":{"lamportSeq":6,"writerHostId":"mac"}}},)"
+            R"("outputRoutes":{},"outputRouteStamps":{}})";
+        auto v2Pkt = AudioMixer::ParseAudioMixerStateSync(v2EmptyRoutesJson);
+        EXPECT_TRUE(v2Pkt.has_value());
+        EXPECT_TRUE(v2Pkt->hasExplicitOutputRoutes);
+        AudioMixer::DistributedAudioMixerState v2Local{};
+        AudioMixer::StateReducer::MergeFullState(v2Local, *v2Pkt);
+        EXPECT_TRUE(v2Local.outputRoutes.find("mac::spk") == v2Local.outputRoutes.end());
+    }
+
+    // 31. 新版 ShouldActivateAec3 路由门控 + 未连接设备音量键免疫
+    void TestPerOutputAec3GatingAndUnroutedVolumeKeyImmunity()
+    {
+        AudioMixer::AudioEndpointDescriptor mic{};
+        mic.globalId = "win::mic";
+        mic.hostId = "win";
+        mic.isInput = true;
+        mic.kind = AudioMixer::AudioEndpointKind::ExternalMic;
+        mic.isOnline = true;
+
+        AudioMixer::AudioEndpointDescriptor spkRouted{};
+        spkRouted.globalId = "win::spk";
+        spkRouted.hostId = "win";
+        spkRouted.isInput = false;
+        spkRouted.kind = AudioMixer::AudioEndpointKind::BuiltInSpeaker;
+        spkRouted.isOnline = true;
+
+        AudioMixer::AudioEndpointDescriptor spkUnrouted{};
+        spkUnrouted.globalId = "win::27u";
+        spkUnrouted.hostId = "win";
+        spkUnrouted.isInput = false;
+        spkUnrouted.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+        spkUnrouted.isOnline = true;
+
+        std::vector<AudioMixer::AudioEndpointDescriptor> const catalog = { mic, spkRouted, spkUnrouted };
+        std::vector<std::string> const onlineHosts = { "mac", "win" };
+
+        AudioMixer::DistributedAudioMixerState st{};
+        st.activeMicGlobalId = "win::mic";
+        st.micStates["win::mic"] = { 80, 80, false, { 1, "win" } };
+        st.micReceivers["win"] = true;
+        st.micReceivers["mac"] = false;
+        st.hostSources["win"] = { 100, 100, false, { 1, "win" } };
+        st.hostSources["mac"] = { 80, 80, false, { 1, "mac" } };
+        st.outputDevices["win::spk"] = { 50, 50, false, { 1, "win" } };
+        st.outputDevices["win::27u"] = { 60, 60, false, { 1, "win" } };
+
+        // 1) 扬声器均未接入任何主机 -> AEC3 必须关闭
+        EXPECT_TRUE(!AudioMixer::StateReducer::ShouldActivateAec3(st, catalog, onlineHosts, true));
+
+        // 2) 接入了 "mac"，但 "mac" 主机处于静音 -> AEC3 仍关闭
+        st.outputRoutes["win::spk"] = { "mac" };
+        st.hostSources["mac"].muted = true;
+        EXPECT_TRUE(!AudioMixer::StateReducer::ShouldActivateAec3(st, catalog, onlineHosts, true));
+
+        // 3) "mac" 解除静音但音量为 0 -> AEC3 仍关闭
+        st.hostSources["mac"].muted = false;
+        st.hostSources["mac"].volume = 0;
+        EXPECT_TRUE(!AudioMixer::StateReducer::ShouldActivateAec3(st, catalog, onlineHosts, true));
+
+        // 4) "mac" 恢复音量 80% -> AEC3 立即激活
+        st.hostSources["mac"].volume = 80;
+        EXPECT_TRUE(AudioMixer::StateReducer::ShouldActivateAec3(st, catalog, onlineHosts, true));
+
+        // 5) "mac" 离线（不在 onlineHosts 中）-> 有效路由为空 -> AEC3 关闭
+        EXPECT_TRUE(!AudioMixer::StateReducer::ShouldActivateAec3(st, catalog, { "win" }, true));
+
+        // 6) 所有在线主机均关闭收音（micReceivers 全 false）-> AEC3 关闭
+        st.micReceivers["win"] = false;
+        EXPECT_TRUE(!AudioMixer::StateReducer::ShouldActivateAec3(st, catalog, onlineHosts, true));
+        st.micReceivers["win"] = true;
+
+        // 7) 音量键免疫：win::spk 已路由 [mac]，win::27u 未路由 []
+        int const steppedUp = AudioMixer::StateReducer::ApplyGlobalVolumeStep(
+            st, catalog, onlineHosts, "up", 10, { 10, "win" });
+        EXPECT_EQ(steppedUp, 1);
+        EXPECT_EQ(st.outputDevices["win::spk"].volume, 60);
+        EXPECT_EQ(st.outputDevices["win::27u"].volume, 60); // 未连接设备纹丝不动！
+
+        int const mutedCnt = AudioMixer::StateReducer::ApplyGlobalVolumeStep(
+            st, catalog, onlineHosts, "mute", 0, { 11, "win" });
+        EXPECT_EQ(mutedCnt, 1);
+        EXPECT_TRUE(st.outputDevices["win::spk"].muted);
+        EXPECT_TRUE(!st.outputDevices["win::27u"].muted); // 未连接设备绝不被误静音！
+
+        // 若随后断开 win::spk 的路由，再按静音键恢复时不会误恢复已断开设备
+        st.outputRoutes["win::spk"].clear();
+        int const restoredNone = AudioMixer::StateReducer::ApplyGlobalVolumeStep(
+            st, catalog, onlineHosts, "mute", 0, { 12, "win" });
+        EXPECT_EQ(restoredNone, 0);
+        EXPECT_TRUE(st.outputDevices["win::spk"].muted);
+    }
+
+    // 32. 折叠态多输出等比主音量联动（零漂移 + 边界夹紧）与圆形旋钮极角解缠绕数学
+    void TestProportionalMasterTargetsAndDialMath()
+    {
+        // 1. ComputeProportionalMasterTargets
+        EXPECT_TRUE(AudioMixer::ComputeProportionalMasterTargets({}, 50).empty());
+        EXPECT_EQ(AudioMixer::ComputeProportionalMasterTargets({ 30 }, 75), (std::vector<int>{ 75 }));
+        EXPECT_EQ(AudioMixer::ComputeProportionalMasterTargets({ 20, 60 }, 50), (std::vector<int>{ 30, 70 }));
+
+        // 基于起始快照 [20, 60]（均值 40）先后拖到上限 90（+50 -> [70, 100]）、下限 10（-30 -> [0, 30]）、再回 40 -> 精准还原 [20, 60] 零漂移
+        std::vector<int> const startSnap = { 20, 60 };
+        EXPECT_EQ(AudioMixer::ComputeProportionalMasterTargets(startSnap, 90), (std::vector<int>{ 70, 100 }));
+        EXPECT_EQ(AudioMixer::ComputeProportionalMasterTargets(startSnap, 10), (std::vector<int>{ 0, 30 }));
+        EXPECT_EQ(AudioMixer::ComputeProportionalMasterTargets(startSnap, 40), (std::vector<int>{ 20, 60 }));
+
+        // 越界目标值自动夹紧至 [0, 100]
+        EXPECT_EQ(AudioMixer::ComputeProportionalMasterTargets({ 10, 90 }, 150), (std::vector<int>{ 60, 100 }));
+        EXPECT_EQ(AudioMixer::ComputeProportionalMasterTargets({ 10, 90 }, -20), (std::vector<int>{ 0, 40 }));
+
+        // 2. UnwrapAngleDeltaDeg（顺时针增 / 逆时针减 / 跨 ±180° 死区无缝连续）
+        EXPECT_NEAR(AudioMixer::UnwrapAngleDeltaDeg(20.0, 10.0), 10.0, 1e-9);
+        EXPECT_NEAR(AudioMixer::UnwrapAngleDeltaDeg(10.0, 20.0), -10.0, 1e-9);
+        // 顺时针跨过 +180° -> -180°：175° -> -175° 应为 +10°
+        EXPECT_NEAR(AudioMixer::UnwrapAngleDeltaDeg(-175.0, 175.0), 10.0, 1e-9);
+        // 逆时针跨过 -180° -> +180°：-175° -> +175° 应为 -10°
+        EXPECT_NEAR(AudioMixer::UnwrapAngleDeltaDeg(175.0, -175.0), -10.0, 1e-9);
+        // 非有限数保护
+        EXPECT_NEAR(AudioMixer::UnwrapAngleDeltaDeg(std::nan(""), 10.0), 0.0, 1e-9);
+
+        // 3. ComputeRotaryDialDeltaVolume（280° / 100 = 2.8° 每百分比 + 即时夹紧反转无死区）
+        EXPECT_NEAR(AudioMixer::ComputeRotaryDialDeltaVolume(50.0, 2.8), 51.0, 1e-9);
+        EXPECT_NEAR(AudioMixer::ComputeRotaryDialDeltaVolume(50.0, -28.0), 40.0, 1e-9);
+        // 直接传入未解缠绕的跨 ±180° 差值（-350° -> +10°）
+        EXPECT_NEAR(AudioMixer::ComputeRotaryDialDeltaVolume(50.0, -350.0), 50.0 + 10.0 / 2.8, 1e-9);
+        EXPECT_NEAR(AudioMixer::ComputeRotaryDialDeltaVolume(50.0, 350.0), 50.0 - 10.0 / 2.8, 1e-9);
+
+        // 顶到 100% 后继续顺时针仍保持 100.0，立即逆时针 -2.8° 立刻落到 99.0（零死区）
+        double vHigh = AudioMixer::ComputeRotaryDialDeltaVolume(95.0, 56.0);
+        EXPECT_NEAR(vHigh, 100.0, 1e-9);
+        vHigh = AudioMixer::ComputeRotaryDialDeltaVolume(vHigh, 28.0);
+        EXPECT_NEAR(vHigh, 100.0, 1e-9);
+        vHigh = AudioMixer::ComputeRotaryDialDeltaVolume(vHigh, -2.8);
+        EXPECT_NEAR(vHigh, 99.0, 1e-9);
+
+        // 顶到 0% 后继续逆时针仍保持 0.0，立即顺时针 +2.8° 立刻升到 1.0（零死区）
+        double vLow = AudioMixer::ComputeRotaryDialDeltaVolume(5.0, -56.0);
+        EXPECT_NEAR(vLow, 0.0, 1e-9);
+        vLow = AudioMixer::ComputeRotaryDialDeltaVolume(vLow, -28.0);
+        EXPECT_NEAR(vLow, 0.0, 1e-9);
+        vLow = AudioMixer::ComputeRotaryDialDeltaVolume(vLow, 2.8);
+        EXPECT_NEAR(vLow, 1.0, 1e-9);
+    }
+
+    void TestOwnMiDisplaySessionIdentifierGuard()
+    {
+        // 1. 专用渲染 GUID 命中（大小写无关）
+        EXPECT_TRUE(AudioMixer::IsOwnMiDisplaySessionIdentifier(
+            L"{0.0.0.00000000}.{ep}|\\Device\\HarddiskVolume3\\App\\Custom.exe%b{9B3A1E44-7F2C-4E18-B862-6D4E5F9A21C0}"));
+        // 2. 同 exe 子进程（如 MiDisplay.exe --ui）默认会话命中，严防误静音共享默认会话
+        EXPECT_TRUE(AudioMixer::IsOwnMiDisplaySessionIdentifier(
+            L"{0.0.0.00000000}.{ep}|\\Device\\HarddiskVolume3\\MiDisplay\\MiDisplay.exe%b{00000000-0000-0000-0000-000000000000}|1%b12345"));
+        // 3. 兼容旧名 MonitorSwitch.exe
+        EXPECT_TRUE(AudioMixer::IsOwnMiDisplaySessionIdentifier(
+            L"{0.0.0.00000000}.{ep}|\\Device\\HarddiskVolume3\\MonitorSwitch.exe%b{00000000-0000-0000-0000-000000000000}"));
+        // 4. 第三方应用与系统提示音绝不误放行
+        EXPECT_TRUE(!AudioMixer::IsOwnMiDisplaySessionIdentifier(
+            L"{0.0.0.00000000}.{ep}|\\Device\\HarddiskVolume3\\Google\\Chrome\\chrome.exe%b{00000000-0000-0000-0000-000000000000}"));
+        EXPECT_TRUE(!AudioMixer::IsOwnMiDisplaySessionIdentifier(
+            L"{0.0.0.00000000}.{ep}|#%b{A9EF3FD9-4240-455E-A4D5-F2B3301887B2}"));
+        // 5. 防止子串误判（如 FakeMiDisplay.exe）
+        EXPECT_TRUE(!AudioMixer::IsOwnMiDisplaySessionIdentifier(
+            L"{0.0.0.00000000}.{ep}|\\Device\\HarddiskVolume3\\FakeMiDisplay.exe%b{00000000-0000-0000-0000-000000000000}"));
+        EXPECT_TRUE(!AudioMixer::IsOwnMiDisplaySessionIdentifier(L""));
+    }
+} // namespace
+
+int main()
+{
+    std::cout << "Running MiDisplay Windows C++20 AudioMixerTests...\n";
+    RunTest("GoldenHexVectorsAndMtu", TestGoldenHexVectorsAndMtu);
+    RunTest("ControlPlaneJsonRoundTrip", TestControlPlaneJsonRoundTrip);
+    RunTest("TrayProtocolPodAndCommandBounds", TestTrayProtocolPodAndCommandBounds);
+    RunTest("CascadeGainAntiDoubleAttenuation", TestCascadeGainAntiDoubleAttenuation);
+    RunTest("ScrubGestureLwwAndStateReducer", TestScrubGestureLwwAndStateReducer);
+    RunTest("HeadphoneDisconnectAntiEmbarrassment", TestHeadphoneDisconnectAntiEmbarrassment);
+    RunTest("Aec3TruthTable24Combinations", TestAec3TruthTable24Combinations);
+    RunTest("ReplayWindowAndDtx", TestReplayWindowAndDtx);
+    RunTest("SpscRingBuffer", TestSpscRingBuffer);
+    RunTest("PiAsrcConvergence600s", TestPiAsrcConvergence600s);
+    RunTest("GainRampAndSoftLimiter", TestGainRampAndSoftLimiter);
+    RunTest("PreMuteVolumeZeroRoundTripAndSafeRestore", TestPreMuteVolumeZeroRoundTripAndSafeRestore);
+    RunTest("AsymmetricSessionKeyUdpFraming", TestAsymmetricSessionKeyUdpFraming);
+    RunTest("ExponentialBackoffAndWakeReset", TestExponentialBackoffAndWakeReset);
+    RunTest("AudioHResultFormatterAndLogThrottler", TestAudioHResultFormatterAndLogThrottler);
+    RunTest("AsyncGenerationCoalescerAndDirtyHwVolume", TestAsyncGenerationCoalescerAndDirtyHwVolume);
+    RunTest("LamportClockSyncOnFullStatePacketAndStepDedup", TestLamportClockSyncOnFullStatePacketAndStepDedup);
+    RunTest("InPlaceDisplaySpeakerCatalogBinding", TestInPlaceDisplaySpeakerCatalogBinding);
+    RunTest("TelemetryHeartbeatIdleSilentAndActiveDeltas", TestTelemetryHeartbeatIdleSilentAndActiveDeltas);
+    RunTest("AudioPrefixAndChangeDedupHelper", TestAudioPrefixAndChangeDedupHelper);
+    RunTest("Ipv6LinkLocalScopeFormattingAndValidation", TestIpv6LinkLocalScopeFormattingAndValidation);
+    RunTest("WindowsDefaultOutputRoutingAndSilenceTruthTable", TestWindowsDefaultOutputRoutingAndSilenceTruthTable);
+    RunTest("BindDisplaySpeakersRejectsOffHostUnplugged", TestBindDisplaySpeakersRejectsOffHostUnplugged);
+    RunTest("ActiveGatedAsrcUnderrunAndBlockCounting", TestActiveGatedAsrcUnderrunAndBlockCounting);
+    RunTest("MicHardwareMutePolicyAndAntiDoubleAttenuation", TestMicHardwareMutePolicyAndAntiDoubleAttenuation);
+    RunTest("MicReceiveDefaultAndMergeFallbackLww", TestMicReceiveDefaultAndMergeFallbackLww);
+    RunTest("PhysicalHostGroupingAndStableSortInvariance", TestPhysicalHostGroupingAndStableSortInvariance);
+    RunTest("TelemetryIncludesMicAndVirtualMicCounters", TestTelemetryIncludesMicAndVirtualMicCounters);
+    RunTest("PerOutputRoutingLwwAndStateOperations", TestPerOutputRoutingLwwAndStateOperations);
+    RunTest("LegacyStateSyncCompatAndExplicitEmptyRoutes", TestLegacyStateSyncCompatAndExplicitEmptyRoutes);
+    RunTest("PerOutputAec3GatingAndUnroutedVolumeKeyImmunity", TestPerOutputAec3GatingAndUnroutedVolumeKeyImmunity);
+    RunTest("ProportionalMasterTargetsAndDialMath", TestProportionalMasterTargetsAndDialMath);
+    RunTest("OwnMiDisplaySessionIdentifierGuard", TestOwnMiDisplaySessionIdentifierGuard);
+
+    std::cout << "Summary: " << g_passed << " passed, " << g_failed << " failed.\n";
+    return (g_failed == 0) ? 0 : 1;
+}

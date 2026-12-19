@@ -1,3 +1,4 @@
+#include "FirewallHelper.h"
 #include "InputServiceProtocol.h"
 
 #include <array>
@@ -1014,7 +1015,31 @@ namespace
         }
     }
 
-    // 13. Symmetric KVM v2 (§3.3.2 & §8.3.7): PeerLease 吞噬物理鼠/第三方宏鼠 + MIDS 零锁放行 + 残留 SetCursorPos 防自抢占 + 线格式长度不变
+    // 13. 防火墙协同与音频端口规则常量与端口匹配验证（UDP 49527 + UDP 49530 + TCP 49528-49529）
+    void TestFirewallAudioRuleConstantsAndMatching()
+    {
+        namespace Fw = MiDisplay::Firewall;
+        EXPECT_EQ(Fw::kDiscoveryUdpPort, 49527u);
+        EXPECT_EQ(Fw::kAudioMediaUdpPort, 49530u);
+        EXPECT_EQ(Fw::kSynergyTcpControlPort, 49528u);
+        EXPECT_EQ(Fw::kSynergyTcpBulkPort, 49529u);
+        EXPECT_EQ(std::wstring_view(Fw::kDiscoveryRuleName), std::wstring_view(L"MiDisplay Discovery (UDP 49527)"));
+        EXPECT_EQ(std::wstring_view(Fw::kAudioRuleName), std::wstring_view(L"MiDisplay Audio (UDP 49530)"));
+        EXPECT_EQ(std::wstring_view(Fw::kSynergyRuleName), std::wstring_view(L"MiDisplay Synergy (TCP 49528-49529)"));
+
+        EXPECT_TRUE(Fw::detail::PortSpecContainsPort(L"49530", Fw::kAudioMediaUdpPort));
+        EXPECT_TRUE(Fw::detail::PortSpecContainsPort(L"49527,49530", Fw::kAudioMediaUdpPort));
+        EXPECT_FALSE(Fw::detail::PortSpecContainsPort(L"*", Fw::kAudioMediaUdpPort));
+
+        Fw::detail::RuleMatchState st{};
+        Fw::detail::EvaluatePortSpecAgainstMiDisplayPorts(true, false, L"49527", st);
+        Fw::detail::EvaluatePortSpecAgainstMiDisplayPorts(false, true, L"49528-49529", st);
+        EXPECT_FALSE(st.AllSatisfied());
+        Fw::detail::EvaluatePortSpecAgainstMiDisplayPorts(true, false, L"49530", st);
+        EXPECT_TRUE(st.AllSatisfied());
+    }
+
+    // 14. Symmetric KVM v2 (§3.3.2 & §8.3.7): PeerLease 吞噬物理鼠/第三方宏鼠 + MIDS 零锁放行 + 残留 SetCursorPos 防自抢占 + 线格式长度不变
     void TestSymmetricV2PeerLeaseMouseSwallowAndResidualSetCursorPos()
     {
         // 验证策略位常量值与线格式长度严格不变（29 + 16*M 与 33B HookEvent）
@@ -1245,6 +1270,7 @@ int main()
     RunTest("DesktopSwitchPolicy", TestDesktopSwitchPolicy);
     RunTest("ServiceVersionPolicy", TestServiceVersionPolicy);
     RunTest("HookEngineCrossBoundaryPairingAndControlledEsc", TestHookEngineCrossBoundaryPairingAndControlledEsc);
+    RunTest("FirewallAudioRuleConstantsAndMatching", TestFirewallAudioRuleConstantsAndMatching);
     RunTest("SymmetricV2PeerLeaseMouseSwallowAndResidualSetCursorPos", TestSymmetricV2PeerLeaseMouseSwallowAndResidualSetCursorPos);
     RunTest("SymmetricV2DualKeyboardMergeZeroDoubleZeroDrop", TestSymmetricV2DualKeyboardMergeZeroDoubleZeroDrop);
 

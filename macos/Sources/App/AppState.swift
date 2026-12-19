@@ -126,6 +126,13 @@ final class AppState: ObservableObject {
         }
     }
 
+    @Published var showAudioMixerInPanel: Bool {
+        didSet {
+            guard showAudioMixerInPanel != oldValue else { return }
+            Config.showAudioMixerInPanel = showAudioMixerInPanel
+        }
+    }
+
     /// 异机分屏自动软断开拓扑：始终默认静默开启（不再暴露 UI 开关）
     private let offHostAutoDisconnectEnabled = true
 
@@ -210,6 +217,7 @@ final class AppState: ObservableObject {
     let clipboardSync: ClipboardSyncController
     let softKvm: SoftKvmController
     let screenCalibration: ScreenCalibrationController
+    let audioMixer: AudioMixerCoordinator
 
     var kvmCrossingActive: Bool {
         softKvm.isCrossingActive
@@ -252,6 +260,7 @@ final class AppState: ObservableObject {
     private var clipboardSyncCancellable: AnyCancellable?
     private var softKvmCancellable: AnyCancellable?
     private var screenCalibrationCancellable: AnyCancellable?
+    private var audioMixerCancellable: AnyCancellable?
     private let inputHotkeyStore = InputHotkeyStore()
     private let volumeKeyInterceptor = VolumeKeyInterceptor()
     private let audioOutputMonitor = SystemAudioOutputMonitor()
@@ -283,6 +292,8 @@ final class AppState: ObservableObject {
     private var isEvaluatingOffHostDisconnect = false
     private var hasPendingOffHostReevaluation = false
     private var lastPeerVisibleOwnershipSignature: String?
+    private var lastAudioSmartDisplaysSignature: String = ""
+    private var lastAudioExternalDisplaysSignature: String = ""
 
     init() {
         // 首次从旧版 com.wuhan.monitorswitch 升级至 com.midisplay.app 时无损迁入全部已有配置与快捷键
@@ -299,6 +310,7 @@ final class AppState: ObservableObject {
         self.showPictureControlsInPanel = Config.showPictureControlsInPanel
         self.showDisplayPowerInPanel = Config.showDisplayPowerInPanel
         self.showTopologyRebuildInPanel = Config.showTopologyRebuildInPanel
+        self.showAudioMixerInPanel = Config.showAudioMixerInPanel
         let initialDebugLogging = Config.debugLoggingEnabled
         self.debugLoggingEnabled = initialDebugLogging
         AppLogger.shared.isDebugEnabled = initialDebugLogging
@@ -325,8 +337,23 @@ final class AppState: ObservableObject {
         self.clipboardSync = ClipboardSyncController(peerLink: peerLinkController)
         self.softKvm = softKvmController
         self.screenCalibration = ScreenCalibrationController(peerLink: peerLinkController, softKvm: softKvmController)
+        let audioMixerCoordinator = AudioMixerCoordinator(
+            peerLink: peerLinkController,
+            audioOutputMonitor: audioOutputMonitor
+        )
+        self.audioMixer = audioMixerCoordinator
         self.trustedPeerSlots = Self.loadTrustedPeerSlots()
         Self.current = self
+
+        audioMixerCoordinator.smartControllersProvider = { [weak self] in
+            self?.controllers ?? []
+        }
+        audioMixerCoordinator.externalControllersProvider = { [weak self] in
+            self?.externalControllers ?? []
+        }
+        self.audioMixerCancellable = audioMixerCoordinator.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
 
         // 上次崩溃或被强杀时若遗留了软关闭的屏幕，启动即恢复
         displayManager.restoreTrackedDisabled()
@@ -386,6 +413,7 @@ final class AppState: ObservableObject {
             controller.start()
         }
         peerLink.start()
+        audioMixer.start()
         syncTrustedPeerSlotsFromPeerLink()
         syncPeerLinkTopology()
 
@@ -548,6 +576,7 @@ final class AppState: ObservableObject {
                 created.onStateChange = { [weak self] in
                     self?.objectWillChange.send()
                     self?.syncPeerLinkTopology()
+                    self?.refreshAudioDisplaysBindingIfChanged()
                 }
                 created.startProbe(force: false)
                 nextControllers.append(created)
@@ -897,7 +926,24 @@ final class AppState: ObservableObject {
             controller.reconcilePortHost()
         }
         evaluateOffHostDisconnect()
+        refreshAudioDisplaysBindingIfChanged(force: true)
         syncPeerLinkTopology(fromOsDisplayChange: fromOsDisplayChange)
+    }
+
+    private func refreshAudioDisplaysBindingIfChanged(force: Bool = false) {
+        let smartSig = controllers.map { ctrl -> String in
+            let linked = ctrl.resolveLinkedDisplayId?().map(String.init) ?? "none"
+            return "\(ctrl.id.uuidString)|\(linked)|\(ctrl.isAutoSoftDisconnected)|\(ctrl.online)|\(ctrl.hasKnownVolume)|\(ctrl.profile.displayName)"
+        }.joined(separator: ";")
+        let extSig = externalControllers.map { ext -> String in
+            return "\(ext.id.uuidString)|\(ext.displayKey)|\(ext.display.isActive)|\(ext.display.isOnline)|\(ext.online)|\(ext.backendKind.rawValue)|\(ext.capabilities.supportsVolume)|\(ext.displayName)"
+        }.joined(separator: ";")
+        guard force || smartSig != lastAudioSmartDisplaysSignature || extSig != lastAudioExternalDisplaysSignature else {
+            return
+        }
+        lastAudioSmartDisplaysSignature = smartSig
+        lastAudioExternalDisplaysSignature = extSig
+        audioMixer.refreshDisplaysBinding()
     }
 
     // MARK: - 双机 Peer Link 拓扑同步与双向 DDC 切源中继
@@ -1985,6 +2031,7 @@ final class AppState: ObservableObject {
         offHostDisconnectWakeupWorkItem?.cancel()
         offHostDisconnectWakeupWorkItem = nil
         stopLocalSeamWarpMonitor()
+        audioMixer.stop()
         audioOutputMonitor.stop()
         for controller in controllers {
             controller.autoSoftDisconnectPin = nil
@@ -2059,7 +2106,8 @@ final class AppState: ObservableObject {
             showTopologyRebuildPref: showTopologyRebuildInPanel,
             hasSystemDisplays: !systemDisplays.isEmpty,
             supportsTopologyRebuild: showTopologyRebuildControl,
-            isTopologyRebuildBusy: isTopologyRebuildBusy
+            isTopologyRebuildBusy: isTopologyRebuildBusy,
+            showAudioMixerPref: showAudioMixerInPanel
         )
     }
 
@@ -2479,9 +2527,11 @@ final class AppState: ObservableObject {
         let controller = MonitorController(profile: profile, bleManager: bleManager)
         controller.onStateChange = { [weak self] in
             self?.objectWillChange.send()
+            self?.refreshAudioDisplaysBindingIfChanged()
         }
         controller.onOwnershipStateChange = { [weak self] in
             self?.evaluateOffHostDisconnect()
+            self?.refreshAudioDisplaysBindingIfChanged()
         }
         // 只信任"当前真实映射"：陈旧的 profile.linkedDisplayId（如已指向普通 2K 屏）绝不用于亮度键 / 软熄屏 / HUD 路由
         controller.resolveLinkedDisplayId = { [weak self, weak controller] in
@@ -3602,7 +3652,7 @@ final class AppState: ObservableObject {
                 guard let self, self.captureVolumeKeys else {
                     return false
                 }
-                return self.resolveUnifiedMediaKeyTarget(for: self.volumeKeyTarget, isVolumeKey: true) != nil
+                return true
             }
         }
         volumeKeyInterceptor.shouldCaptureBrightness = { [weak self] in
@@ -3616,14 +3666,7 @@ final class AppState: ObservableObject {
                 guard let self else { return }
                 switch action {
                 case .volumeUp, .volumeDown, .mute:
-                    switch self.resolveUnifiedMediaKeyTarget(for: self.volumeKeyTarget, isVolumeKey: true) {
-                    case .smart(let controller, let hudDisplay):
-                        controller.handleVolumeKeyAction(action, displayId: hudDisplay)
-                    case .external(let ext, let hudDisplay):
-                        ext.handleVolumeKeyAction(action, displayId: hudDisplay)
-                    case nil:
-                        break
-                    }
+                    self.audioMixer.handleGlobalVolumeKey(action: action, displayId: nil)
                 case .brightnessUp(let isRepeat):
                     switch self.resolveUnifiedMediaKeyTarget(for: self.brightnessKeyTarget, isVolumeKey: false) {
                     case .smart(let controller, let hudDisplay):
@@ -3797,6 +3840,7 @@ final class AppState: ObservableObject {
                 $0.cancelBrightnessHoldCountdownIfNeeded()
                 $0.resetVolumeAccelerator()
             }
+            audioMixer.resetVolumeAccelerator()
             return
         }
 

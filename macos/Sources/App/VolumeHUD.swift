@@ -13,6 +13,8 @@ enum HUDMode: Equatable {
 private final class VolumeHUDModel: ObservableObject {
     @Published var mode: HUDMode = .volume
     @Published var monitorName: String = "Redmi G Pro 27U"
+    @Published var headerIconName: String = "display"
+    @Published var showPercentSuffix: Bool = false
     @Published var value: Int = 0
     @Published var maxValue: Int = 100
     @Published var isMuted: Bool = false
@@ -82,7 +84,7 @@ private struct VolumeHUDView: View {
                             .lineLimit(1)
                     } else {
                         HStack(spacing: 5) {
-                            Image(systemName: "display")
+                            Image(systemName: model.headerIconName)
                                 .font(.system(size: 10.5, weight: .semibold))
                             Text(model.monitorName)
                                 .font(.system(size: 12, weight: .medium))
@@ -141,7 +143,7 @@ private struct VolumeHUDView: View {
                     .font(.system(size: 24, weight: .semibold).monospacedDigit())
                     .tracking(-0.5)
                     .foregroundStyle(p.ink)
-                if model.mode == .brightness {
+                if model.mode == .brightness || model.showPercentSuffix {
                     Text("%")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(p.titanium)
@@ -170,10 +172,30 @@ final class VolumeHUDController {
     ) {
         model.mode = .volume
         model.monitorName = monitorName
+        model.headerIconName = "display"
+        model.showPercentSuffix = false
         model.value = volume
         model.maxValue = max(maxVolume, 1)
         model.isMuted = isMuted
         present(targetDisplayId: targetDisplayId)
+    }
+
+    func showAudioMixer(
+        title: String,
+        volume: Int,
+        isMuted: Bool,
+        headerIconName: String = "speaker.wave.2",
+        autoHideDelay: TimeInterval = 1.15,
+        targetDisplayId: CGDirectDisplayID? = nil
+    ) {
+        model.mode = .volume
+        model.monitorName = title
+        model.headerIconName = headerIconName
+        model.showPercentSuffix = true
+        model.value = max(0, min(100, volume))
+        model.maxValue = 100
+        model.isMuted = isMuted
+        present(targetDisplayId: targetDisplayId, autoHide: true, autoHideDelay: autoHideDelay)
     }
 
     func showBrightness(
@@ -183,6 +205,8 @@ final class VolumeHUDController {
     ) {
         model.mode = .brightness
         model.monitorName = monitorName
+        model.headerIconName = "display"
+        model.showPercentSuffix = true
         model.value = min(max(brightness, 1), 100)
         model.maxValue = 100
         model.isMuted = false
@@ -210,7 +234,11 @@ final class VolumeHUDController {
         panel?.orderOut(nil)
     }
 
-    private func present(targetDisplayId: CGDirectDisplayID?, autoHide: Bool = true) {
+    private func present(
+        targetDisplayId: CGDirectDisplayID?,
+        autoHide: Bool = true,
+        autoHideDelay: TimeInterval = 1.15
+    ) {
         let panel = ensurePanel()
         position(panel, targetDisplayId: targetDisplayId)
 
@@ -232,7 +260,7 @@ final class VolumeHUDController {
             self?.fadeOut(expectedGeneration: currentGen)
         }
         hideWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.15, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + autoHideDelay, execute: item)
     }
 
     private func ensurePanel() -> HUDPanel {

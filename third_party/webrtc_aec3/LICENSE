@@ -1,0 +1,22 @@
+BSD 3-Clause License
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 2026 MiDisplay Contributors. All rights reserved.
+
+This directory contains a clean-room, zero-dependency C++17 acoustic echo
+cancellation static core (MiDisplayAEC3) distributed under the BSD 3-Clause
+License:
+
+1. Source redistributions must keep this copyright notice, this condition list,
+   and the disclaimer below.
+2. Binary redistributions must reproduce this copyright notice, this condition
+   list, and the disclaimer below in accompanying documentation or materials.
+3. Neither the name of the copyright holders nor the names of its contributors
+   may be used to endorse or promote products derived from this software without
+   specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO MERCHANTABILITY, FITNESS FOR A PARTICULAR
+PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
+BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY ARISING FROM THE USE OF
+THIS SOFTWARE.

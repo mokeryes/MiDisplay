@@ -167,6 +167,7 @@ void App::EnsurePanel()
     });
     m_panel->SetTrayRectProvider([this](RECT& rect) { return TrayIcon::GetIconRect(m_tray, rect); });
     m_panel->OnOpenSettings = [this] { Show(View::Settings); };
+    m_panel->OnOpenAudioSettings = [this] { Show(View::SettingsAudio); };
     m_panel->OnExit = [this] { RequestExit(); };
     Log::Line(L"panel created");
 }
@@ -461,6 +462,7 @@ void App::Show(View view)
 
     case View::Settings:
     case View::SettingsSynergy:
+    case View::SettingsAudio:
         if (m_panel && m_panel->IsVisible()) m_panel->HidePanel();
         if (m_contextMenu && m_contextMenu->IsVisible()) m_contextMenu->HideMenu();
         EnsureSettings();
@@ -468,6 +470,10 @@ void App::Show(View view)
         if (view == View::SettingsSynergy)
         {
             m_settings->ShowOnSynergyPane();
+        }
+        else if (view == View::SettingsAudio)
+        {
+            m_settings->ShowOnAudioPane();
         }
         else
         {

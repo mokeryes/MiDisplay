@@ -8,9 +8,11 @@ enum PeerWireConstants {
     static let udpDiscoveryPort: UInt16 = 49527
     static let controlPort: UInt16 = 49528
     static let bulkPort: UInt16 = 49529
+    static let udpAudioMediaPort: UInt16 = 49530
 
     static let udpMagic = Data([0x4D, 0x44, 0x50, 0x31])       // "MDP1"
     static let handshakeMagic = Data([0x4D, 0x44, 0x48, 0x32]) // "MDH2"
+    static let audioMediaMagic = Data([0x4D, 0x44, 0x41, 0x31]) // "MDA1"
 
     static let maxUdpPacketBytes: Int = 512
     static let maxHandshakeJsonBytes: Int = 16384
@@ -72,6 +74,15 @@ enum PeerMessageType: UInt8, Codable, CaseIterable, Equatable, Hashable, Sendabl
     case kvmKeyUpSweep = 0x33
     case kvmControlSync = 0x34
     case kvmClockSync = 0x35
+
+    // Phase 5: Cross-Device Audio Mixer Control Plane (0x40..0x46)
+    case audioSessionHello = 0x40
+    case audioCatalogSync = 0x41
+    case audioMixerStateSync = 0x42
+    case audioTileMutation = 0x43
+    case audioGlobalVolumeStep = 0x44
+    case audioStreamSubscription = 0x45
+    case audioDiagnosticStats = 0x46
 }
 
 enum PeerWireError: Error, Equatable, CustomStringConvertible {
@@ -3199,6 +3210,354 @@ enum PeerDdcMatcher {
                 && (request.serialNumber == 0 || $0.serialNumber == 0 || $0.serialNumber == request.serialNumber)
         }
         return byPnp.count == 1 ? byPnp.first : nil
+    }
+}
+
+// MARK: - Phase 5: 跨设备音频混合器控制面 JSON 载荷（0x40..0x46）
+
+public struct AudioSessionHelloPacket: Codable, Equatable, Sendable {
+    public let v: Int
+    public let hostId: String
+    public let hostShortId: UInt32
+    public let udpMediaPort: UInt16
+    public let sessionKeyHex: String
+    public let capabilities: [String]
+    public let osVersion: String
+
+    public init(
+        v: Int = 1,
+        hostId: String,
+        hostShortId: UInt32,
+        udpMediaPort: UInt16 = 49530,
+        sessionKeyHex: String,
+        capabilities: [String] = ["pcm16_5ms", "dtx", "aec3"],
+        osVersion: String
+    ) {
+        self.v = v
+        self.hostId = hostId
+        self.hostShortId = hostShortId
+        self.udpMediaPort = udpMediaPort
+        self.sessionKeyHex = sessionKeyHex
+        self.capabilities = capabilities
+        self.osVersion = osVersion
+    }
+}
+
+public struct AudioCatalogSyncPacket: Codable, Equatable, Sendable {
+    public let hostId: String
+    public let catalogRev: UInt64
+    public let hasVirtualMicSink: Bool
+    public let virtualMicName: String
+    public let mics: [AudioEndpointDescriptor]
+    public let outputs: [AudioEndpointDescriptor]
+
+    public init(
+        hostId: String,
+        catalogRev: UInt64,
+        hasVirtualMicSink: Bool,
+        virtualMicName: String,
+        mics: [AudioEndpointDescriptor],
+        outputs: [AudioEndpointDescriptor]
+    ) {
+        self.hostId = hostId
+        self.catalogRev = catalogRev
+        self.hasVirtualMicSink = hasVirtualMicSink
+        self.virtualMicName = virtualMicName
+        self.mics = mics
+        self.outputs = outputs
+    }
+}
+
+public struct AudioMixerStateSyncPacket: Codable, Equatable, Sendable {
+    public let stateEpoch: UInt64
+    public let writerHostId: String
+    public let activeMicId: String?
+    public let activeMicSelectionStamp: EntityVersionStamp
+    public let micMuted: Bool
+    public let micVolume: Int
+    public let micStates: [String: VolumeMuteState]
+    public let micReceiverHostIds: [String]
+    public let micReceivers: [String: Bool]
+    public let micReceiverStamps: [String: EntityVersionStamp]
+    public let hostStates: [String: VolumeMuteState]
+    public let outputStates: [String: VolumeMuteState]
+    public let outputRoutes: [String: [String]]
+    public let outputRouteStamps: [String: EntityVersionStamp]
+    /// 内存元标记（不序列化）：仅当解码 JSON 包含 `"outputRoutes"` 或 `"outputRouteStamps"` 键时为 `true`，
+    /// 缺失时为 `false` 以触发旧版节点路由合成兼容。
+    public let hasExplicitOutputRoutes: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case stateEpoch
+        case writerHostId
+        case activeMicId
+        case activeMicSelectionStamp
+        case micMuted
+        case micVolume
+        case micStates
+        case micReceiverHostIds
+        case micReceivers
+        case micReceiverStamps
+        case hostStates
+        case outputStates
+        case outputRoutes
+        case outputRouteStamps
+    }
+
+    public init(
+        stateEpoch: UInt64,
+        writerHostId: String,
+        activeMicId: String?,
+        activeMicSelectionStamp: EntityVersionStamp = .zero,
+        micMuted: Bool,
+        micVolume: Int,
+        micStates: [String: VolumeMuteState] = [:],
+        micReceiverHostIds: [String] = [],
+        micReceivers: [String: Bool] = [:],
+        micReceiverStamps: [String: EntityVersionStamp] = [:],
+        hostStates: [String: VolumeMuteState] = [:],
+        outputStates: [String: VolumeMuteState] = [:],
+        outputRoutes: [String: [String]] = [:],
+        outputRouteStamps: [String: EntityVersionStamp] = [:],
+        hasExplicitOutputRoutes: Bool = true
+    ) {
+        self.stateEpoch = stateEpoch
+        self.writerHostId = writerHostId
+        self.activeMicId = activeMicId
+        self.activeMicSelectionStamp = activeMicSelectionStamp
+        self.micMuted = micMuted
+        self.micVolume = micVolume
+        self.micStates = micStates
+        self.micReceiverHostIds = micReceiverHostIds
+        self.micReceivers = micReceivers
+        self.micReceiverStamps = micReceiverStamps
+        self.hostStates = hostStates
+        self.outputStates = outputStates
+        var normalizedRoutes: [String: [String]] = [:]
+        normalizedRoutes.reserveCapacity(outputRoutes.count)
+        for (outId, hosts) in outputRoutes {
+            normalizedRoutes[outId] = AudioMixerStateReducer.normalizeRoutedHostIds(hosts)
+        }
+        self.outputRoutes = normalizedRoutes
+        self.outputRouteStamps = outputRouteStamps
+        self.hasExplicitOutputRoutes = hasExplicitOutputRoutes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.stateEpoch = try c.decode(UInt64.self, forKey: .stateEpoch)
+        self.writerHostId = try c.decode(String.self, forKey: .writerHostId)
+        self.activeMicId = try c.decodeIfPresent(String.self, forKey: .activeMicId)
+        self.activeMicSelectionStamp = try c.decodeIfPresent(EntityVersionStamp.self, forKey: .activeMicSelectionStamp) ?? .zero
+        self.micMuted = try c.decode(Bool.self, forKey: .micMuted)
+        self.micVolume = try c.decode(Int.self, forKey: .micVolume)
+        self.micStates = try c.decodeIfPresent([String: VolumeMuteState].self, forKey: .micStates) ?? [:]
+        self.micReceiverHostIds = try c.decodeIfPresent([String].self, forKey: .micReceiverHostIds) ?? []
+        self.micReceivers = try c.decodeIfPresent([String: Bool].self, forKey: .micReceivers) ?? [:]
+        self.micReceiverStamps = try c.decodeIfPresent([String: EntityVersionStamp].self, forKey: .micReceiverStamps) ?? [:]
+        self.hostStates = try c.decodeIfPresent([String: VolumeMuteState].self, forKey: .hostStates) ?? [:]
+        self.outputStates = try c.decodeIfPresent([String: VolumeMuteState].self, forKey: .outputStates) ?? [:]
+
+        let hasRoutesKey = c.contains(.outputRoutes)
+        let hasStampsKey = c.contains(.outputRouteStamps)
+        self.hasExplicitOutputRoutes = hasRoutesKey || hasStampsKey
+
+        let rawRoutes = try c.decodeIfPresent([String: [String]].self, forKey: .outputRoutes) ?? [:]
+        var normalizedRoutes: [String: [String]] = [:]
+        normalizedRoutes.reserveCapacity(rawRoutes.count)
+        for (outId, hosts) in rawRoutes {
+            normalizedRoutes[outId] = AudioMixerStateReducer.normalizeRoutedHostIds(hosts)
+        }
+        self.outputRoutes = normalizedRoutes
+        self.outputRouteStamps = try c.decodeIfPresent([String: EntityVersionStamp].self, forKey: .outputRouteStamps) ?? [:]
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(stateEpoch, forKey: .stateEpoch)
+        try c.encode(writerHostId, forKey: .writerHostId)
+        try c.encodeIfPresent(activeMicId, forKey: .activeMicId)
+        try c.encode(activeMicSelectionStamp, forKey: .activeMicSelectionStamp)
+        try c.encode(micMuted, forKey: .micMuted)
+        try c.encode(micVolume, forKey: .micVolume)
+        try c.encode(micStates, forKey: .micStates)
+        try c.encode(micReceiverHostIds, forKey: .micReceiverHostIds)
+        try c.encode(micReceivers, forKey: .micReceivers)
+        try c.encode(micReceiverStamps, forKey: .micReceiverStamps)
+        try c.encode(hostStates, forKey: .hostStates)
+        try c.encode(outputStates, forKey: .outputStates)
+        try c.encode(outputRoutes, forKey: .outputRoutes)
+        try c.encode(outputRouteStamps, forKey: .outputRouteStamps)
+    }
+}
+
+public struct AudioTileMutationPacket: Codable, Equatable, Sendable {
+    public enum EntityKind: String, Codable, Equatable, Sendable {
+        case mic
+        case host
+        case output
+        case micReceiver
+        case outputRoute
+    }
+
+    public let entityKind: String   // "mic" | "host" | "output" | "micReceiver" | "outputRoute"
+    public let entityId: String
+    public let volume: Int
+    public let preMuteVolume: Int
+    public let muted: Bool
+    public let enabled: Bool?
+    public let routedHostIds: [String]?
+    public let lamportSeq: UInt64
+    public let writerHostId: String
+
+    public var parsedEntityKind: EntityKind? {
+        EntityKind(rawValue: entityKind)
+    }
+
+    public init(
+        entityKind: String,
+        entityId: String,
+        volume: Int,
+        preMuteVolume: Int,
+        muted: Bool,
+        enabled: Bool? = nil,
+        routedHostIds: [String]? = nil,
+        lamportSeq: UInt64,
+        writerHostId: String
+    ) {
+        self.entityKind = entityKind
+        self.entityId = entityId
+        self.volume = volume
+        self.preMuteVolume = preMuteVolume
+        self.muted = muted
+        self.enabled = enabled
+        self.routedHostIds = routedHostIds.map { AudioMixerStateReducer.normalizeRoutedHostIds($0) }
+        self.lamportSeq = lamportSeq
+        self.writerHostId = writerHostId
+    }
+
+    public init(
+        entityKind: EntityKind,
+        entityId: String,
+        volume: Int = 0,
+        preMuteVolume: Int = 0,
+        muted: Bool = false,
+        enabled: Bool? = nil,
+        routedHostIds: [String]? = nil,
+        lamportSeq: UInt64,
+        writerHostId: String
+    ) {
+        self.init(
+            entityKind: entityKind.rawValue,
+            entityId: entityId,
+            volume: volume,
+            preMuteVolume: preMuteVolume,
+            muted: muted,
+            enabled: enabled,
+            routedHostIds: routedHostIds,
+            lamportSeq: lamportSeq,
+            writerHostId: writerHostId
+        )
+    }
+
+    public static func outputRoute(
+        outputGlobalId: String,
+        routedHostIds: [String],
+        lamportSeq: UInt64,
+        writerHostId: String
+    ) -> AudioTileMutationPacket {
+        let normalized = AudioMixerStateReducer.normalizeRoutedHostIds(routedHostIds)
+        return AudioTileMutationPacket(
+            entityKind: .outputRoute,
+            entityId: outputGlobalId,
+            volume: 0,
+            preMuteVolume: 0,
+            muted: normalized.isEmpty,
+            enabled: !normalized.isEmpty,
+            routedHostIds: normalized,
+            lamportSeq: lamportSeq,
+            writerHostId: writerHostId
+        )
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.entityKind = try c.decode(String.self, forKey: .entityKind)
+        self.entityId = try c.decode(String.self, forKey: .entityId)
+        self.volume = try c.decodeIfPresent(Int.self, forKey: .volume) ?? 0
+        self.preMuteVolume = try c.decodeIfPresent(Int.self, forKey: .preMuteVolume) ?? 0
+        self.muted = try c.decodeIfPresent(Bool.self, forKey: .muted) ?? false
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled)
+        self.routedHostIds = (try c.decodeIfPresent([String].self, forKey: .routedHostIds))
+            .map { AudioMixerStateReducer.normalizeRoutedHostIds($0) }
+        self.lamportSeq = try c.decode(UInt64.self, forKey: .lamportSeq)
+        self.writerHostId = try c.decode(String.self, forKey: .writerHostId)
+    }
+}
+
+public struct AudioGlobalVolumeStepPacket: Codable, Equatable, Sendable {
+    public let senderHostId: String
+    public let action: String       // "up" | "down" | "mute"
+    public let deltaPct: Int
+    public let eventId: UInt64
+
+    public init(
+        senderHostId: String,
+        action: String,
+        deltaPct: Int,
+        eventId: UInt64
+    ) {
+        self.senderHostId = senderHostId
+        self.action = action
+        self.deltaPct = deltaPct
+        self.eventId = eventId
+    }
+}
+
+public struct AudioStreamSubscriptionPacket: Codable, Equatable, Sendable {
+    public let subscriberHostId: String
+    public let wantSystemAudio: Bool
+    public let wantActiveMic: Bool
+    public let targetUdpPort: UInt16
+
+    public init(
+        subscriberHostId: String,
+        wantSystemAudio: Bool,
+        wantActiveMic: Bool,
+        targetUdpPort: UInt16 = 49530
+    ) {
+        self.subscriberHostId = subscriberHostId
+        self.wantSystemAudio = wantSystemAudio
+        self.wantActiveMic = wantActiveMic
+        self.targetUdpPort = targetUdpPort
+    }
+}
+
+public struct AudioDiagnosticStatsPacket: Codable, Equatable, Sendable {
+    public let hostId: String
+    public let jitterMs: Double
+    public let packetLossPermille: Int
+    public let asrcRatioPpm: Double
+    public let ringLevelMs: Double
+    public let aecDelayMs: Int
+    public let aecErleDb: Double
+
+    public init(
+        hostId: String,
+        jitterMs: Double,
+        packetLossPermille: Int,
+        asrcRatioPpm: Double,
+        ringLevelMs: Double,
+        aecDelayMs: Int,
+        aecErleDb: Double
+    ) {
+        self.hostId = hostId
+        self.jitterMs = jitterMs
+        self.packetLossPermille = packetLossPermille
+        self.asrcRatioPpm = asrcRatioPpm
+        self.ringLevelMs = ringLevelMs
+        self.aecDelayMs = aecDelayMs
+        self.aecErleDb = aecErleDb
     }
 }
 

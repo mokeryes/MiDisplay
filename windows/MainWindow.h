@@ -13,6 +13,7 @@
 #include <winrt/Microsoft.UI.Xaml.Media.h>
 #include <winrt/Microsoft.UI.Xaml.Shapes.h>
 
+#include "AudioMixerDeckControl.h"
 #include "LiquidGlass.h"
 #include "PanelPlacement.h"
 #include "TrayProtocol.h"
@@ -40,6 +41,7 @@ public:
     void SetTrayRectProvider(std::function<bool(RECT&)> provider) { m_trayRectProvider = std::move(provider); }
 
     std::function<void()> OnOpenSettings;
+    std::function<void()> OnOpenAudioSettings;
     std::function<void()> OnExit;
 
 private:
@@ -75,6 +77,8 @@ private:
     {
         std::wstring name;
         bool online{ false };
+        bool isBuiltin{ false };
+        bool isPortrait{ false };
         bool operator==(MonitorSignatureItem const&) const = default;
     };
 
@@ -162,9 +166,11 @@ private:
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_titleText{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_headerButtonsHost{ nullptr };
 
-    // 2. 多显示器分段玻璃胶囊
-    LiquidGlass::SegmentedCapsule m_monitorSwitcher;
+    // 2. 多显示器分段玻璃胶囊（图标优先 + Hover 完整名悬浮）
+    winrt::Microsoft::UI::Xaml::Controls::Border m_monitorSwitcherHost{ nullptr };
     std::vector<MonitorSignatureItem> m_lastMonitorSig;
+    int m_lastMonitorSelected{ -1 };
+    bool m_lastMonitorDark{ false };
 
     // 3. 空态引导卡 & 蓝牙修复/告警横幅
     winrt::Microsoft::UI::Xaml::Controls::Border m_emptyCard{ nullptr };
@@ -185,11 +191,11 @@ private:
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_currentSourceText{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Border m_syncToggleBorder{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::FontIcon m_syncToggleIcon{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_syncToggleText{ nullptr };
     bool m_syncToggleHovered{ false };
     bool m_syncTogglePressed{ false };
     winrt::Microsoft::UI::Xaml::Controls::Border m_statusPillHost{ nullptr };
     std::wstring m_lastStatusPillText;
+    TrayProtocol::TransportChannel m_lastStatusPillChannel{ TrayProtocol::TransportChannel::None };
     bool m_lastStatusPillOnline{ false };
     bool m_lastStatusPillDark{ false };
     bool m_statusPillInitialized{ false };
@@ -238,13 +244,15 @@ private:
     std::vector<OptionPill> m_dimmingPills;
     bool m_expandPictureControls{ false };
 
+    // 6.5 跨设备三栏音频混合器卡片
+    std::unique_ptr<AudioMixerDeckControl> m_audioMixerDeck;
+
     // 7. 物理屏幕卡片
     winrt::Microsoft::UI::Xaml::Controls::Border m_displayCard{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_displayTitleText{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_displayCountText{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Border m_swapButtonBorder{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::FontIcon m_swapButtonIcon{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_swapButtonText{ nullptr };
     bool m_swapHovered{ false };
     bool m_swapPressed{ false };
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_displayListPanel{ nullptr };
@@ -254,7 +262,7 @@ private:
     // 8. 极简底栏
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_footerBrandText{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Border m_exitButtonBorder{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_exitButtonText{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::FontIcon m_exitButtonIcon{ nullptr };
     bool m_exitHovered{ false };
     bool m_exitPressed{ false };
 

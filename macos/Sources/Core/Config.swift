@@ -484,6 +484,13 @@ enum Config {
     static let showPictureControlsInPanelKey = "MiDisplay.panel.showPictureControls"
     static let showDisplayPowerInPanelKey = "MiDisplay.panel.showDisplayPower"
     static let showTopologyRebuildInPanelKey = "MiDisplay.panel.showTopologyRebuild"
+    static let showAudioMixerInPanelKey = "MiDisplay.showAudioMixerInPanel"
+    static let autoSpeakerAecKey = "MiDisplay.audio.autoSpeakerAec"
+    static let audioExpandedColumnKey = "MiDisplay.audioMixer.expandedCol"
+    static let audioRouterExpandedKey = "MiDisplay.audioRouter.expanded"
+    static let audioRouterViewModeKey = "MiDisplay.audioRouter.viewMode"
+    static let audioMicExpandedKey = "MiDisplay.audioRouter.micExpanded"
+    static let audioFocusedOutputIdKey = "MiDisplay.audioRouter.focusedOutputId"
     static let offHostAutoDisconnectEnabledKey = "MiDisplay.offHostAutoDisconnect.enabled"
     static let debugLoggingEnabledKey = "MiDisplay.diagnostics.debugLoggingEnabled"
     static let clipboardSyncEnabledKey = "MiDisplay.synergy.clipboardSyncEnabled"
@@ -765,6 +772,132 @@ enum Config {
     static var showTopologyRebuildInPanel: Bool {
         get { showTopologyRebuildInPanel() }
         set { setShowTopologyRebuildInPanel(newValue) }
+    }
+
+    static func showAudioMixerInPanel(in defaults: UserDefaults = .standard) -> Bool {
+        if defaults.object(forKey: showAudioMixerInPanelKey) == nil {
+            return true
+        }
+        return defaults.bool(forKey: showAudioMixerInPanelKey)
+    }
+
+    static func setShowAudioMixerInPanel(_ show: Bool, in defaults: UserDefaults = .standard) {
+        defaults.set(show, forKey: showAudioMixerInPanelKey)
+    }
+
+    /// 默认显示菜单栏面板中的「音频混合器」三栏手风琴卡片（右键菜单栏图标可开关）
+    static var showAudioMixerInPanel: Bool {
+        get { showAudioMixerInPanel() }
+        set { setShowAudioMixerInPanel(newValue) }
+    }
+
+    static func autoSpeakerAec(in defaults: UserDefaults = .standard) -> Bool {
+        if defaults.object(forKey: autoSpeakerAecKey) == nil {
+            return true
+        }
+        return defaults.bool(forKey: autoSpeakerAecKey)
+    }
+
+    static func setAutoSpeakerAec(_ enabled: Bool, in defaults: UserDefaults = .standard) {
+        defaults.set(enabled, forKey: autoSpeakerAecKey)
+    }
+
+    /// 外放时自动消除麦克风回声（WebRTC AEC3，默认开启）
+    static var autoSpeakerAec: Bool {
+        get { autoSpeakerAec() }
+        set { setAutoSpeakerAec(newValue) }
+    }
+
+    static func audioExpandedColumn(in defaults: UserDefaults = .standard) -> String {
+        guard let raw = defaults.string(forKey: audioExpandedColumnKey) else {
+            return "mic"
+        }
+        switch raw {
+        case "", "mic", "hosts", "outputs":
+            return raw
+        default:
+            return "mic"
+        }
+    }
+
+    static func setAudioExpandedColumn(_ col: String, in defaults: UserDefaults = .standard) {
+        let normalized: String
+        switch col {
+        case "", "mic", "hosts", "outputs":
+            normalized = col
+        default:
+            normalized = "mic"
+        }
+        defaults.set(normalized, forKey: audioExpandedColumnKey)
+    }
+
+    /// 三栏手风琴当前展开栏（"" / "mic" / "hosts" / "outputs"，默认 "mic"）
+    static var audioExpandedColumn: String {
+        get { audioExpandedColumn() }
+        set { setAudioExpandedColumn(newValue) }
+    }
+
+    static func audioRouterExpanded(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: audioRouterExpandedKey)
+    }
+
+    static func setAudioRouterExpanded(_ expanded: Bool, in defaults: UserDefaults = .standard) {
+        defaults.set(expanded, forKey: audioRouterExpandedKey)
+    }
+
+    /// 托盘音频路由区展开态（默认 `false`，即折叠为经典音量条形态）
+    static var audioRouterExpanded: Bool {
+        get { audioRouterExpanded() }
+        set { setAudioRouterExpanded(newValue) }
+    }
+
+    static func audioRouterViewMode(in defaults: UserDefaults = .standard) -> AudioRouterViewMode {
+        guard let raw = defaults.string(forKey: audioRouterViewModeKey),
+              let mode = AudioRouterViewMode(rawValue: raw) else {
+            return .tape
+        }
+        return mode
+    }
+
+    static func setAudioRouterViewMode(_ mode: AudioRouterViewMode, in defaults: UserDefaults = .standard) {
+        defaults.set(mode.rawValue, forKey: audioRouterViewModeKey)
+    }
+
+    /// 托盘音频路由视图模式（`.tape` / `.matrix` / `.dial`，默认 `.tape`，非法值回退 `.tape`）
+    static var audioRouterViewMode: AudioRouterViewMode {
+        get { audioRouterViewMode() }
+        set { setAudioRouterViewMode(newValue) }
+    }
+
+    static func audioMicExpanded(in defaults: UserDefaults = .standard) -> Bool {
+        if defaults.object(forKey: audioMicExpandedKey) == nil {
+            return true
+        }
+        return defaults.bool(forKey: audioMicExpandedKey)
+    }
+
+    static func setAudioMicExpanded(_ expanded: Bool, in defaults: UserDefaults = .standard) {
+        defaults.set(expanded, forKey: audioMicExpandedKey)
+    }
+
+    /// 托盘音频路由底部「音频输入」展开态（默认 `true`）
+    static var audioMicExpanded: Bool {
+        get { audioMicExpanded() }
+        set { setAudioMicExpanded(newValue) }
+    }
+
+    static func audioFocusedOutputId(in defaults: UserDefaults = .standard) -> String {
+        defaults.string(forKey: audioFocusedOutputIdKey) ?? ""
+    }
+
+    static func setAudioFocusedOutputId(_ outputId: String, in defaults: UserDefaults = .standard) {
+        defaults.set(outputId, forKey: audioFocusedOutputIdKey)
+    }
+
+    /// 监听转盘视图当前聚焦输出设备 globalId（默认 `""`）
+    static var audioFocusedOutputId: String {
+        get { audioFocusedOutputId() }
+        set { setAudioFocusedOutputId(newValue) }
     }
 
     static func offHostAutoDisconnectEnabled(in defaults: UserDefaults = .standard) -> Bool {

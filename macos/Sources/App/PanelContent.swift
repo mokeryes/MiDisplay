@@ -106,6 +106,7 @@ struct PanelContent: View {
                         hasAnyOnlineMonitor: state.controllers.contains(where: \.online)
                             || state.externalControllers.contains(where: { $0.display.isActive && $0.backendKind == .ddc && $0.capabilities.supportsInputSwitch }),
                         showPictureControls: visibility.showPictureControls,
+                        hideVolumeControl: visibility.showAudioMixer,
                         syncInputSwitch: $state.syncInputSwitchInPanel,
                         canRepairBleViaAdb: state.canRepairBluetoothAuthViaAdb(for: controller),
                         bleRepairState: state.bleRepairStates[controller.id],
@@ -130,6 +131,7 @@ struct PanelContent: View {
                         peerMatch: state.peerLink.peerMatch(forDisplayKey: ext.displayKey),
                         peerConnected: state.peerLink.isConnected,
                         showMultiMonitorSync: state.canSyncSwitchAllDisplays,
+                        hideVolumeControl: visibility.showAudioMixer,
                         syncInputSwitch: $state.syncInputSwitchInPanel,
                         onSwitchInputSpec: { spec in
                             if state.syncInputSwitchInPanel && state.canSyncSwitchAllDisplays {
@@ -176,6 +178,13 @@ struct PanelContent: View {
                     .foregroundStyle(state.peerLink.lastRelayNoticeIsError ? palette.ember : palette.jade)
                     .fixedSize(horizontal: false, vertical: true)
                 }
+            }
+
+            if visibility.showAudioMixer {
+                AudioMixerDeckView(
+                    coordinator: state.audioMixer,
+                    onOpenAudioSettings: { state.openSettings(pane: .audio) }
+                )
             }
 
             if visibility.showDisplayPowerSection {
@@ -296,6 +305,7 @@ struct PanelContent: View {
     private func monitorSwitcher(selections: [AppState.PanelMonitorSelection]) -> some View {
         let p = palette
         let fallback = selections.first ?? .smart(UUID())
+        let iconOnly = selections.count >= 3
 
         return GlassSegmentedCapsule(
             selection: monitorSelectionBinding(fallback: fallback),
@@ -303,28 +313,42 @@ struct PanelContent: View {
             height: 38
         ) { item in
             let isOnline: Bool
+            let isBuiltin: Bool
             let title: String
             switch item {
             case .smart(let id):
                 let c = state.controllers.first(where: { $0.id == id })
                 isOnline = c?.online ?? false
-                title = c.map { state.resolvedMonitorName(for: $0) } ?? ""
+                isBuiltin = false
+                title = c.map { state.resolvedMonitorName(for: $0) } ?? "显示器"
             case .external(let displayId):
                 let ext = state.externalController(forDisplayId: displayId)
                 isOnline = ext?.online ?? false
-                title = ext?.displayName ?? ""
+                isBuiltin = false
+                title = ext?.displayName ?? "外接屏"
             case .builtin(let displayId):
                 let disp = state.builtinNativeDisplays.first(where: { $0.id == displayId })
                 isOnline = disp?.isActive ?? false
+                isBuiltin = true
                 title = disp?.name ?? "内置屏幕"
             }
             return HStack(spacing: 5) {
                 Image(systemName: isOnline ? "circle.fill" : "circle.dashed")
                     .font(.system(size: 6, weight: .bold))
                     .foregroundStyle(isOnline ? p.jade : p.titanium2)
-                Text(title)
-                    .truncationMode(.middle)
+                MonitorOrientationIcon(
+                    isBuiltin: isBuiltin,
+                    isActive: isOnline,
+                    size: iconOnly ? 15 : 14
+                )
+                if !iconOnly {
+                    Text(title)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
             }
+            .help("\(title)（\(isOnline ? "在线" : "离线")）")
+            .accessibilityLabel("\(title)，\(isOnline ? "在线" : "离线")")
         }
     }
 
@@ -356,11 +380,10 @@ struct PanelContent: View {
                             Button {
                                 state.swapMonitorDisplayBindings()
                             } label: {
-                                Label("互换对应", systemImage: "arrow.left.arrow.right")
+                                Image(systemName: "arrow.left.arrow.right")
                                     .font(.system(size: 12, weight: .semibold))
                                     .foregroundStyle(p.ink.opacity(0.90))
-                                    .padding(.horizontal, 10)
-                                    .frame(height: 24)
+                                    .frame(width: 28, height: 24)
                                     .background(p.tile, in: Capsule())
                                     .overlay {
                                         Capsule().strokeBorder(p.hairline, lineWidth: 0.75)
@@ -369,13 +392,25 @@ struct PanelContent: View {
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("互换两台显示器屏幕对应关系")
-                            .help("两台显示器亮度跟随反了？点击一键互换屏幕对应关系")
+                            .help("互换两台显示器屏幕对应关系")
                         }
                         if state.hasDisabledSystemDisplay && state.displayPowerSupported {
-                            Button("全部开启") {
+                            Button {
                                 state.enableAllSystemDisplays()
+                            } label: {
+                                Image(systemName: "power")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(p.ink.opacity(0.90))
+                                    .frame(width: 28, height: 24)
+                                    .background(p.tile, in: Capsule())
+                                    .overlay {
+                                        Capsule().strokeBorder(p.hairline, lineWidth: 0.75)
+                                    }
+                                    .contentShape(Capsule())
                             }
-                            .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 24))
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("全部开启")
+                            .help("开启全部显示器")
                         }
                     }
                 }
@@ -525,14 +560,35 @@ struct PanelContent: View {
 
                 Spacer(minLength: 6)
 
-                Button(isBusy ? "重建中…" : "重建显示拓扑") {
+                Button {
                     state.rebuildDisplayTopology()
+                } label: {
+                    Group {
+                        if isBusy {
+                            ProgressView()
+                                .controlSize(.small)
+                                .scaleEffect(0.72)
+                        } else {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(hasMissingExternalDisplay ? p.inkCapsuleText : p.ink.opacity(0.90))
+                        }
+                    }
+                    .frame(width: 32, height: 26)
+                    .background(
+                        Capsule().fill(hasMissingExternalDisplay ? p.inkCapsuleFill : p.tile)
+                    )
+                    .overlay {
+                        if !hasMissingExternalDisplay {
+                            Capsule().strokeBorder(p.hairline, lineWidth: 0.75)
+                        }
+                    }
+                    .contentShape(Capsule())
                 }
-                .buttonStyle(InkCapsuleButtonStyle(prominent: hasMissingExternalDisplay, height: 26))
+                .buttonStyle(.plain)
                 .disabled(isBusy)
-                .fixedSize()
                 .accessibilityLabel("重建显示拓扑")
-                .help("手动释放带宽锁并重新握手唤醒未识别的外接显示器")
+                .help("重建显示拓扑 · 重新握手唤醒未识别的外接显示器")
             }
 
             if case .failed(let reason) = phase, !isBusy {
@@ -882,7 +938,11 @@ struct PanelContent: View {
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(p.ink)
                     Spacer()
-                    PanelStatusPill(text: state.peerLink.connectionStatusText, isOnline: true)
+                    PanelStatusPill(
+                        icon: "link",
+                        tooltip: state.peerLink.connectionStatusText,
+                        isOnline: true
+                    )
                 }
 
                 VStack(spacing: 8) {
@@ -930,34 +990,35 @@ struct PanelContent: View {
                     state.openSettings(pane: .monitors)
                 }
             } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "rectangle.split.2x1")
-                        .font(.system(size: 10.5, weight: .semibold))
-                    Text("校准排列")
-                        .font(.system(size: 11.5, weight: .semibold))
-                }
-                .foregroundStyle(p.ink.opacity(0.90))
-                .padding(.horizontal, 9)
-                .frame(height: 24)
-                .background(p.tile, in: Capsule())
-                .overlay {
-                    Capsule().strokeBorder(p.hairline, lineWidth: 0.75)
-                }
-                .contentShape(Capsule())
+                Image(systemName: "rectangle.split.2x1")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(p.ink.opacity(0.90))
+                    .frame(width: 28, height: 24)
+                    .background(p.tile, in: Capsule())
+                    .overlay {
+                        Capsule().strokeBorder(p.hairline, lineWidth: 0.75)
+                    }
+                    .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("校准排列")
-            .help(canCalibrate ? "直接唤起实屏物理排列校准" : "前往「显示器与排列」查看屏幕布局")
+            .help(canCalibrate ? "校准多屏物理排列" : "前往「显示器与排列」查看屏幕布局")
 
-            Button("退出") {
+            Button {
                 NSApplication.shared.terminate(nil)
+            } label: {
+                Image(systemName: "power")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(p.titanium)
+                    .frame(width: 28, height: 24)
+                    .background(p.tile, in: Capsule())
+                    .overlay {
+                        Capsule().strokeBorder(p.hairline, lineWidth: 0.75)
+                    }
+                    .contentShape(Capsule())
             }
             .buttonStyle(.plain)
-            .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(p.titanium)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .contentShape(Capsule())
+            .accessibilityLabel("退出 MiDisplay")
             .help("退出 MiDisplay（⌘Q）")
         }
         .padding(.horizontal, 4)
@@ -1033,6 +1094,7 @@ private struct MonitorPanelBody: View {
     let showMultiMonitorSync: Bool
     let hasAnyOnlineMonitor: Bool
     let showPictureControls: Bool
+    let hideVolumeControl: Bool
     @Binding var syncInputSwitch: Bool
     let canRepairBleViaAdb: Bool
     let bleRepairState: AppState.BleRepairState?
@@ -1106,7 +1168,11 @@ private struct MonitorPanelBody: View {
                         if showMultiMonitorSync {
                             SyncInputCapsuleToggle(isOn: $syncInputSwitch)
                         }
-                        PanelStatusPill(text: shortStatusBadge, isOnline: controller.online)
+                        PanelStatusPill(
+                            icon: transportStatusIcon,
+                            tooltip: shortStatusBadge,
+                            isOnline: controller.online
+                        )
                     }
 
                     // 静态排布（非 Lazy）：3 接口时单行 3 列等宽，其余 2 列分组，确保菜单栏弹窗离屏测高确定性准确
@@ -1197,76 +1263,78 @@ private struct MonitorPanelBody: View {
                         }
                     }
 
-                    Rectangle()
-                        .fill(p.hairline)
-                        .frame(height: 0.5)
+                    if !hideVolumeControl {
+                        Rectangle()
+                            .fill(p.hairline)
+                            .frame(height: 0.5)
 
-                    // 音量块
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(alignment: .firstTextBaseline) {
-                            Text("音量")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(p.titanium)
-                            Spacer()
-                            if controller.online && controller.isMuted {
-                                Text("静音")
-                                    .font(.system(size: 15, weight: .semibold))
+                        // 音量块
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(alignment: .firstTextBaseline) {
+                                Text("音量")
+                                    .font(.system(size: 13, weight: .medium))
                                     .foregroundStyle(p.titanium)
-                            } else {
-                                Text(controller.online ? "\(Int(sliderValue.rounded()))" : "—")
-                                    .font(.system(size: 26, weight: .semibold).monospacedDigit())
-                                    .foregroundStyle(controller.online ? p.ink : p.titanium2)
-                            }
-                        }
-
-                        HStack(spacing: 8) {
-                            Button {
-                                controller.toggleMute()
-                            } label: {
-                                Image(systemName: volumeIcon)
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundStyle(controller.isMuted ? p.titanium2 : p.ink)
-                                    .frame(width: 28, height: 28)
-                                    .background(p.tile, in: Circle())
-                                    .contentShape(Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(!controller.online)
-                            .accessibilityLabel(controller.isMuted ? "取消静音" : "静音")
-                            .help(controller.isMuted ? "取消静音" : "静音")
-
-                            PrecisionSlider(
-                                value: $sliderValue,
-                                range: 0...max(controller.volumeMax, 1),
-                                isEnabled: controller.online,
-                                onPreview: { val in
-                                    controller.previewVolume(Int(val.rounded()))
-                                }
-                            ) { editing in
-                                dragging = editing
-                                if editing {
-                                    controller.beginVolumeDrag()
+                                Spacer()
+                                if controller.online && controller.isMuted {
+                                    Text("静音")
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundStyle(p.titanium)
                                 } else {
-                                    controller.setVolume(Int(sliderValue.rounded()))
+                                    Text(controller.online ? "\(Int(sliderValue.rounded()))" : "—")
+                                        .font(.system(size: 26, weight: .semibold).monospacedDigit())
+                                        .foregroundStyle(controller.online ? p.ink : p.titanium2)
                                 }
                             }
-                            .accessibilityLabel("音量")
-                            .accessibilityValue("\(Int(sliderValue.rounded()))，最大 \(Int(controller.volumeMax))")
-                            .onAppear {
-                                if !dragging { sliderValue = max(0, controller.volume) }
-                            }
-                            .onChange(of: controller.volume) { polled in
-                                if !dragging { sliderValue = max(0, polled) }
-                            }
-                            .onChange(of: controller.volumeRollbackRevision) { _ in
-                                dragging = false
-                                sliderValue = max(0, controller.volume)
-                            }
 
-                            Image(systemName: "speaker.wave.3.fill")
-                                .font(.system(size: 12))
-                                .foregroundStyle(controller.online && !controller.isMuted ? p.ink : p.titanium2)
-                                .frame(width: 22)
+                            HStack(spacing: 8) {
+                                Button {
+                                    controller.toggleMute()
+                                } label: {
+                                    Image(systemName: volumeIcon)
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .foregroundStyle(controller.isMuted ? p.titanium2 : p.ink)
+                                        .frame(width: 28, height: 28)
+                                        .background(p.tile, in: Circle())
+                                        .contentShape(Circle())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(!controller.online)
+                                .accessibilityLabel(controller.isMuted ? "取消静音" : "静音")
+                                .help(controller.isMuted ? "取消静音" : "静音")
+
+                                PrecisionSlider(
+                                    value: $sliderValue,
+                                    range: 0...max(controller.volumeMax, 1),
+                                    isEnabled: controller.online,
+                                    onPreview: { val in
+                                        controller.previewVolume(Int(val.rounded()))
+                                    }
+                                ) { editing in
+                                    dragging = editing
+                                    if editing {
+                                        controller.beginVolumeDrag()
+                                    } else {
+                                        controller.setVolume(Int(sliderValue.rounded()))
+                                    }
+                                }
+                                .accessibilityLabel("音量")
+                                .accessibilityValue("\(Int(sliderValue.rounded()))，最大 \(Int(controller.volumeMax))")
+                                .onAppear {
+                                    if !dragging { sliderValue = max(0, controller.volume) }
+                                }
+                                .onChange(of: controller.volume) { polled in
+                                    if !dragging { sliderValue = max(0, polled) }
+                                }
+                                .onChange(of: controller.volumeRollbackRevision) { _ in
+                                    dragging = false
+                                    sliderValue = max(0, controller.volume)
+                                }
+
+                                Image(systemName: "speaker.wave.3.fill")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(controller.online && !controller.isMuted ? p.ink : p.titanium2)
+                                    .frame(width: 22)
+                            }
                         }
                     }
                 }
@@ -1432,6 +1500,14 @@ private struct MonitorPanelBody: View {
         return ms.isEmpty ? "\(active.displayName)在线" : "\(active.displayName) \(ms)"
     }
 
+    private var transportStatusIcon: String {
+        guard let active = controller.activeTransport else { return "bolt.slash" }
+        switch active {
+        case .bluetooth: return "antenna.radiowaves.left.and.right"
+        case .adb: return "cable.connector"
+        }
+    }
+
     private func localNetworkBanner(_ p: DS.Palette) -> some View {
         AirCard(padding: 12) {
             VStack(alignment: .leading, spacing: 8) {
@@ -1505,9 +1581,10 @@ private struct MonitorPanelBody: View {
     }
 }
 
-/// 在线状态胶囊（Jade 仅用于在线信号；字号 ≥ 12 pt 以满足中文最小字号）
+/// 在线状态胶囊（图标优先 + 在线绿/灰点 + Hover 悬浮完整连接状态与延迟）
 private struct PanelStatusPill: View {
-    let text: String
+    let icon: String
+    let tooltip: String
     let isOnline: Bool
 
     @Environment(\.colorScheme) private var colorScheme
@@ -1516,21 +1593,22 @@ private struct PanelStatusPill: View {
     var body: some View {
         let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
         HStack(spacing: 5) {
-            Image(systemName: isOnline ? "circle.fill" : "circle.dashed")
-                .font(.system(size: 6.5, weight: .bold))
-                .foregroundStyle(isOnline ? p.jade : p.titanium2)
-            Text(text)
-                .font(.system(size: 12, weight: .semibold).monospacedDigit())
+            Image(systemName: icon)
+                .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(isOnline ? p.jade : p.titanium)
-                .lineLimit(1)
+            Image(systemName: isOnline ? "circle.fill" : "circle.dashed")
+                .font(.system(size: 6, weight: .bold))
+                .foregroundStyle(isOnline ? p.jade : p.titanium2)
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 4)
+        .padding(.horizontal, 8)
+        .frame(height: 24)
         .background {
             Capsule()
                 .fill(isOnline ? p.jadeWash : p.tile)
         }
         .fixedSize()
+        .help(tooltip)
+        .accessibilityLabel(tooltip)
     }
 }
 
@@ -1547,27 +1625,21 @@ private struct SyncInputCapsuleToggle: View {
         Button {
             isOn.toggle()
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "link")
-                    .font(.system(size: 9.5, weight: .bold))
-                Text("多屏同步")
-                    .font(.system(size: 12, weight: isOn ? .semibold : .medium))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(isOn ? p.inkCapsuleText : p.titanium)
-            .padding(.horizontal, 8.5)
-            .padding(.vertical, 4)
-            .background {
-                Capsule()
-                    .fill(isOn ? p.inkCapsuleFill : (hovering ? p.tileHover : p.tile))
-            }
-            .overlay {
-                if !isOn {
+            Image(systemName: "rectangle.on.rectangle")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(isOn ? p.inkCapsuleText : p.titanium)
+                .frame(width: 30, height: 24)
+                .background {
                     Capsule()
-                        .strokeBorder(p.hairline, lineWidth: 0.75)
+                        .fill(isOn ? p.inkCapsuleFill : (hovering ? p.tileHover : p.tile))
                 }
-            }
-            .contentShape(Capsule())
+                .overlay {
+                    if !isOn {
+                        Capsule()
+                            .strokeBorder(p.hairline, lineWidth: 0.75)
+                    }
+                }
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .fixedSize()
@@ -1576,8 +1648,21 @@ private struct SyncInputCapsuleToggle: View {
         .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
         .accessibilityLabel("多屏同步切源")
         .accessibilityValue(isOn ? "已开启" : "已关闭")
-        .help(isOn ? "已开启多屏同步：点击信号源将同时切换所有在线显示器" : "开启后，点击信号源将同时切换所有在线显示器")
+        .help(isOn ? "多屏同步切换信号源（已开启 · 点击同步切换所有在线显示器）" : "多屏同步切换信号源（开启后一键同步切换所有在线显示器）")
     }
+}
+
+private func concisePortCode(for rawName: String, isUsbC: Bool = false) -> String {
+    let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+    let upper = trimmed.uppercased()
+    if isUsbC || upper.contains("TYPE-C") || upper.contains("USB-C") || upper == "USBC" {
+        return "C"
+    }
+    if upper.hasPrefix("DISPLAYPORT") {
+        let suffix = trimmed.dropFirst("DisplayPort".count).trimmingCharacters(in: .whitespaces)
+        return suffix.isEmpty ? "DP" : "DP \(suffix)"
+    }
+    return trimmed
 }
 
 private extension ConnectedHostOS {
@@ -1616,22 +1701,22 @@ private struct SourceTileButton: View {
 
     var body: some View {
         let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+        let isUsbC = item.id == 30 || item.name.uppercased().contains("USB") || item.name.uppercased().contains("TYPE-C")
+        let portCode = concisePortCode(for: item.name, isUsbC: isUsbC)
         Button(action: action) {
-            HStack(spacing: compact ? 5 : 8) {
-                if !compact {
-                    Image(systemName: item.id == 30 ? "cable.connector" : "display")
-                        .font(.system(size: 13, weight: .medium))
-                        .frame(width: 18)
-                }
-                Text(item.name)
-                    .font(.system(size: 13, weight: selected ? .semibold : .medium))
+            HStack(spacing: compact ? 5 : 7) {
+                Image(systemName: isUsbC ? "cable.connector" : "display")
+                    .font(.system(size: compact ? 12 : 13, weight: .medium))
+                    .frame(width: compact ? 14 : 16)
+                Text(portCode)
+                    .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
                 Spacer(minLength: 0)
                 if let hostOS {
                     HostOSLogo(
                         os: hostOS,
-                        style: compact ? .micro : .badge,
+                        style: .micro,
                         tint: selected
                             ? p.inkCapsuleText.opacity(0.96)
                             : (isEnabled ? p.ink.opacity(0.86) : p.titanium2)
@@ -1655,7 +1740,7 @@ private struct SourceTileButton: View {
                     ? p.inkCapsuleText
                     : (isEnabled ? p.ink : p.titanium2)
             )
-            .padding(.horizontal, compact ? 10 : 12)
+            .padding(.horizontal, compact ? 9 : 11)
             .frame(maxWidth: .infinity)
             .frame(height: 40)
             .background {
@@ -1782,7 +1867,8 @@ private struct BuiltinDisplayPanelBody: View {
                         .foregroundStyle(p.titanium)
 
                     PanelStatusPill(
-                        text: DisplayControlTier.builtinDisplayServices.badgeLabel,
+                        icon: "laptopcomputer",
+                        tooltip: DisplayControlTier.builtinDisplayServices.badgeLabel,
                         isOnline: display.isActive
                     )
 
@@ -1850,6 +1936,7 @@ private struct ExternalDisplayPanelBody: View {
     var peerMatch: PeerMatchedDdcMonitor? = nil
     var peerConnected: Bool = false
     var showMultiMonitorSync: Bool = false
+    var hideVolumeControl: Bool = false
     @Binding var syncInputSwitch: Bool
     var onSwitchInputSpec: ((DdcInputPortSpec) -> Void)? = nil
 
@@ -1934,7 +2021,7 @@ private struct ExternalDisplayPanelBody: View {
                         contrastBlock(p)
                     }
 
-                    if controller.backendKind == .ddc && controller.capabilities.supportsVolume {
+                    if !hideVolumeControl && controller.backendKind == .ddc && controller.capabilities.supportsVolume {
                         Rectangle()
                             .fill(p.hairline)
                             .frame(height: 0.5)
@@ -1960,6 +2047,20 @@ private struct ExternalDisplayPanelBody: View {
         }
     }
 
+    private var tierStatusIcon: String {
+        switch controller.controlTier {
+        case .builtinDisplayServices: return "laptopcomputer"
+        case .smartMonitor: return "antenna.radiowaves.left.and.right"
+        case .hardwareDdc: return "display"
+        case .softwareGamma: return "sun.max"
+        case .alphaOverlay: return "circle.lefthalf.filled"
+        }
+    }
+
+    private var tierStatusTooltip: String {
+        "\(controller.shortBadgeText) · \(controller.statusSummary)"
+    }
+
     private func inputSourceCard(_ p: DS.Palette) -> some View {
         let rows = inputRows
         return AirCard {
@@ -1970,17 +2071,22 @@ private struct ExternalDisplayPanelBody: View {
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(p.ink)
                         if let anchored = controller.anchoredInputLabel {
-                            Text("当前 · \(anchored)")
+                            Text(concisePortCode(for: anchored))
                                 .font(.system(size: 12.5, weight: .medium))
                                 .foregroundStyle(p.titanium)
                                 .lineLimit(1)
+                                .help("当前信号源：\(anchored)")
                         }
                     }
                     Spacer(minLength: 4)
                     if showMultiMonitorSync {
                         SyncInputCapsuleToggle(isOn: $syncInputSwitch)
                     }
-                    PanelStatusPill(text: controller.shortBadgeText, isOnline: controller.online)
+                    PanelStatusPill(
+                        icon: tierStatusIcon,
+                        tooltip: tierStatusTooltip,
+                        isOnline: controller.online
+                    )
                 }
 
                 if peerConnected, let match = peerMatch, let peerPort = match.peerAnchoredVcp60 {
@@ -2055,7 +2161,11 @@ private struct ExternalDisplayPanelBody: View {
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(p.titanium)
 
-                PanelStatusPill(text: controller.shortBadgeText, isOnline: isHardwareTier && controller.online)
+                PanelStatusPill(
+                    icon: tierStatusIcon,
+                    tooltip: tierStatusTooltip,
+                    isOnline: isHardwareTier && controller.online
+                )
 
                 Spacer()
 
@@ -2273,25 +2383,33 @@ private struct DdcInputTileButton: View {
 
     var body: some View {
         let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+        let isUsbC = option.label.uppercased().contains("USB") || option.label.uppercased().contains("TYPE-C")
+        let portCode = concisePortCode(for: option.label, isUsbC: isUsbC)
         Button(action: action) {
             HStack(spacing: compact ? 5 : 7) {
-                if !compact {
-                    Image(systemName: option.label.uppercased().contains("USB") ? "cable.connector" : "display")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .frame(width: 16)
-                }
-                Text(peerHostLabel != nil && !compact ? "\(option.label) · \(peerHostLabel!)" : option.label)
-                    .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                Image(systemName: isUsbC ? "cable.connector" : "display")
+                    .font(.system(size: compact ? 11.5 : 12.5, weight: .medium))
+                    .frame(width: compact ? 14 : 16)
+                Text(portCode)
+                    .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
                     .lineLimit(1)
                     .minimumScaleFactor(0.82)
                 Spacer(minLength: 0)
+                if peerHostLabel != nil {
+                    HostOSLogo(
+                        os: .win,
+                        style: .micro,
+                        tint: isSelected ? p.inkCapsuleText.opacity(0.95) : p.ink.opacity(0.84)
+                    )
+                    .accessibilityHidden(true)
+                }
                 if option.isAnchoredLocal {
                     Image(systemName: "checkmark")
                         .font(.system(size: 10.5, weight: .bold))
                 }
             }
             .foregroundStyle(isSelected ? p.inkCapsuleText : p.ink)
-            .padding(.horizontal, compact ? 10 : 12)
+            .padding(.horizontal, compact ? 9 : 11)
             .frame(maxWidth: .infinity)
             .frame(height: 38)
             .background {
@@ -2312,6 +2430,9 @@ private struct DdcInputTileButton: View {
         .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
         .accessibilityLabel("信号源 \(option.label)（\(option.hexCodeString)）")
         .accessibilityValue(option.isAnchoredLocal ? "本机当前输入口" : "")
-        .help("切换至 \(option.label)（VCP 0x60 = \(option.hexCodeString)）")
+        .help(
+            peerHostLabel.map { "切换至 \(option.label)（已连接 \($0) · VCP 0x60 = \(option.hexCodeString)）" }
+                ?? "切换至 \(option.label)（VCP 0x60 = \(option.hexCodeString)）"
+        )
     }
 }

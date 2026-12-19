@@ -1,5 +1,8 @@
+#include "../AudioMixerEngine.h"
 #include "../BleProtocol.h"
+#include "../Config.h"
 #include "../Device.h"
+#include "../FirewallHelper.h"
 #include "../PortHostSync.h"
 
 #include <cstdint>
@@ -1082,6 +1085,202 @@ namespace
             t.Check(discovered.find(0x333333333333ULL) != discovered.end(), "Fresh entry kept");
         });
     }
+
+    void TestAudioMixerConfigFirewallAndEngineHelpers(TestRunner& t)
+    {
+        t.Case("Config 音频混合器持久化默认值与 AudioMuteRecovery 编码/解析边界", [&] {
+#ifndef _WIN32
+            // 非 Win32 宿主机默认配置回退语义（避免 Windows 本机已有 HKCU 注册表配置干扰单测）
+            t.Check(Config::GetAudioExpandedColumn() == 0, "Default AudioExpandedColumn is 0 (mic)");
+            t.Check(Config::GetAudioRouterViewMode() == 0, "Default AudioRouterViewMode is 0 (Tape)");
+            t.Check(!Config::GetAudioRouterExpanded(), "Default AudioRouterExpanded is false (collapsed)");
+            t.Check(Config::GetAudioMicExpanded(), "Default AudioMicExpanded is true");
+            t.Check(Config::GetAudioFocusedOutputId().empty(), "Default AudioFocusedOutputId is empty");
+            t.Check(Config::ShowAudioMixerInPanel(), "Default ShowAudioMixerInPanel is true");
+            t.Check(Config::AutoSpeakerAecEnabled(), "Default AutoSpeakerAecEnabled is true");
+#endif
+
+            // AudioRouterViewMode 合法值校验与非法值钳位回 0 (Tape)
+            t.Check(Config::ClampAudioRouterViewMode(0) == 0, "Clamp viewMode 0 (Tape)");
+            t.Check(Config::ClampAudioRouterViewMode(1) == 1, "Clamp viewMode 1 (Matrix)");
+            t.Check(Config::ClampAudioRouterViewMode(2) == 2, "Clamp viewMode 2 (Dial)");
+            t.Check(Config::ClampAudioRouterViewMode(-1) == 0, "Invalid -1 falls back to 0 (Tape)");
+            t.Check(Config::ClampAudioRouterViewMode(3) == 0, "Invalid 3 falls back to 0 (Tape)");
+            t.Check(Config::ClampAudioRouterViewMode(999) == 0, "Invalid 999 falls back to 0 (Tape)");
+
+            // AudioFocusedOutputId 空白/控制字符清理与 127B 截断
+            t.Check(Config::SanitizeAudioFocusedOutputId("  win::spk-1 \r\n") == "win::spk-1",
+                "Trim whitespace around focused output ID");
+            t.Check(Config::SanitizeAudioFocusedOutputId("win::\tspk\n2") == "win::spk2",
+                "Strip control chars inside focused output ID");
+            t.Check(Config::SanitizeAudioFocusedOutputId("   \t  ").empty(),
+                "Whitespace-only focused output ID becomes empty");
+            t.Check(Config::SanitizeAudioFocusedOutputId(std::string(200u, 'a')).size() == 127u,
+                "Clamp oversized focused output ID to 127 chars");
+
+            std::wstring const epId = L"{0.0.0.00000000}.{8f14e45f-1234-5678-9abc-def012345678}";
+            std::wstring const encFalse = Config::EncodeAudioMuteRecovery(epId, false);
+            t.Check(encFalse == epId + L"\t0", "Encode unmuted recovery record");
+            auto decFalse = Config::ParseAudioMuteRecovery(encFalse);
+            t.Check(decFalse.has_value() && decFalse->endpointId == epId && !decFalse->originalMuted,
+                "Parse unmuted recovery record");
+
+            std::wstring const encTrue = Config::EncodeAudioMuteRecovery(epId, true);
+            t.Check(encTrue == epId + L"\t1", "Encode muted recovery record");
+            auto decTrue = Config::ParseAudioMuteRecovery(encTrue);
+            t.Check(decTrue.has_value() && decTrue->endpointId == epId && decTrue->originalMuted,
+                "Parse muted recovery record");
+
+            // 控制字符清理与非法恢复串拒绝
+            t.Check(Config::EncodeAudioMuteRecovery(L"   ", false).empty(), "Reject whitespace-only endpointId");
+            std::wstring const encSanitized = Config::EncodeAudioMuteRecovery(L"ep\t1\n2", true);
+            auto decSanitized = Config::ParseAudioMuteRecovery(encSanitized);
+            t.Check(decSanitized.has_value() && decSanitized->endpointId == L"ep 1 2" && decSanitized->originalMuted,
+                "Sanitize tab/newline inside endpointId");
+
+            t.Check(!Config::ParseAudioMuteRecovery(L"").has_value(), "Reject empty recovery string");
+            t.Check(!Config::ParseAudioMuteRecovery(L"\t0").has_value(), "Reject missing endpointId");
+            t.Check(!Config::ParseAudioMuteRecovery(L"ep\t2").has_value(), "Reject invalid mute flag 2");
+            t.Check(!Config::ParseAudioMuteRecovery(L"ep\t0\textra").has_value(), "Reject extra tab column");
+            t.Check(!Config::ParseAudioMuteRecovery(L"ep").has_value(), "Reject missing tab separator");
+
+            // AudioSessionMuteRecovery 多行、去重、64 条上限、制表符清洗与非法行拒绝
+            std::vector<Config::AudioSessionMuteRecoveryEntry> const sessEntries = {
+                { L"ep-1", L"sess-a" },
+                { L"ep-2", L"sess-b" },
+                { L"ep-1", L"sess-a" },          // 重复项去重
+                { L"   ", L"sess-empty-ep" },    // 空端点忽略
+                { L"ep-empty-sess", L"\t\r\n" }, // 空会话忽略
+                { L"ep\t3\n", L"sess\tc\r" },    // 制表符/换行清洗为空格并修剪首尾空白
+            };
+            std::wstring const encodedSess = Config::EncodeAudioSessionMuteRecovery(sessEntries);
+            auto const parsedSess = Config::ParseAudioSessionMuteRecovery(encodedSess);
+            t.Check(parsedSess.size() == 3u, "Session recovery encodes/parses 3 unique sanitized entries");
+            t.Check(parsedSess[0] == (Config::AudioSessionMuteRecoveryEntry{ L"ep-1", L"sess-a" }), "Entry 0 exact match");
+            t.Check(parsedSess[1] == (Config::AudioSessionMuteRecoveryEntry{ L"ep-2", L"sess-b" }), "Entry 1 exact match");
+            t.Check(parsedSess[2] == (Config::AudioSessionMuteRecoveryEntry{ L"ep 3", L"sess c" }), "Entry 2 sanitized match");
+
+            // 64 条上限验证（输入 70 条独立记录 -> 截断为 64 条）
+            std::vector<Config::AudioSessionMuteRecoveryEntry> manyEntries;
+            for (int i = 0; i < 70; ++i)
+            {
+                manyEntries.push_back({ L"ep-cap", L"sess-" + std::to_wstring(i) });
+            }
+            std::wstring const encodedCap = Config::EncodeAudioSessionMuteRecovery(manyEntries);
+            auto const parsedCap = Config::ParseAudioSessionMuteRecovery(encodedCap);
+            t.Check(parsedCap.size() == Config::kMaxAudioSessionMuteRecoveryEntries && parsedCap.size() == 64u,
+                "Session recovery enforces 64-entry cap");
+            t.Check(parsedCap.front().sessionId == L"sess-0" && parsedCap.back().sessionId == L"sess-63",
+                "Session recovery preserves first 64 entries in order");
+
+            // 非法/空行拒绝与解析去重
+            std::wstring const dirtyRaw =
+                L"\n"
+                L"ep-ok\tsess-1\n"
+                L"missing-tab\n"
+                L"\tno-endpoint\n"
+                L"no-session\t\n"
+                L"   \tspace-ep\n"
+                L"space-sess\t   \n"
+                L"ep-extra\tsess-x\textra-col\n"
+                L"ep-cr\rbad\tsess-cr\n"
+                L"ep-ok\tsess-1\n"
+                L"ep-ok2\tsess-2\n";
+            auto const parsedDirty = Config::ParseAudioSessionMuteRecovery(dirtyRaw);
+            t.Check(parsedDirty.size() == 2u, "Dirty session recovery skips invalid/duplicate lines");
+            t.Check(parsedDirty[0] == (Config::AudioSessionMuteRecoveryEntry{ L"ep-ok", L"sess-1" }), "Dirty valid entry 0");
+            t.Check(parsedDirty[1] == (Config::AudioSessionMuteRecoveryEntry{ L"ep-ok2", L"sess-2" }), "Dirty valid entry 1");
+            t.Check(Config::ParseAudioSessionMuteRecovery(L"").empty(), "Empty session recovery parses to empty");
+        });
+
+        t.Case("FirewallHelper UDP 49530 音频端口匹配（独立规则/合写规则/拒绝 * 通配符）", [&] {
+            using namespace MiDisplay::Firewall;
+
+            t.Check(kAudioMediaUdpPort == 49530u, "kAudioMediaUdpPort is 49530");
+            t.Check(std::wstring_view(kAudioRuleName) == L"MiDisplay Audio (UDP 49530)", "kAudioRuleName matches spec");
+
+            t.Check(detail::PortSpecContainsPort(L"49530", kAudioMediaUdpPort), "Match single port 49530");
+            t.Check(detail::PortSpecContainsPort(L"49527,49530", kAudioMediaUdpPort), "Match comma-separated 49527,49530");
+            t.Check(detail::PortSpecContainsPort(L"49527, 49530", kDiscoveryUdpPort), "Match 49527 in spaced list");
+            t.Check(detail::PortSpecContainsPort(L"49527-49530", kAudioMediaUdpPort), "Match range 49527-49530");
+            t.Check(!detail::PortSpecContainsPort(L"*", kAudioMediaUdpPort), "Reject wildcard *");
+            t.Check(!detail::PortSpecContainsPort(L"49527", kAudioMediaUdpPort), "Do not confuse 49527 with 49530");
+
+            // RuleMatchState::AllSatisfied 必须要求 49527 + 49530 + 49528 + 49529 全部放行
+            detail::RuleMatchState st{};
+            detail::EvaluatePortSpecAgainstMiDisplayPorts(true, false, L"49527", st);
+            detail::EvaluatePortSpecAgainstMiDisplayPorts(false, true, L"49528-49529", st);
+            t.Check(!st.AllSatisfied(), "Missing UDP 49530 must not satisfy AllSatisfied");
+
+            detail::EvaluatePortSpecAgainstMiDisplayPorts(true, false, L"49530", st);
+            t.Check(st.AllSatisfied(), "Adding UDP 49530 satisfies AllSatisfied");
+
+            // 单条 UDP "49527,49530" 规则同时满足发现与音频
+            detail::RuleMatchState combined{};
+            detail::EvaluatePortSpecAgainstMiDisplayPorts(true, false, L"49527,49530", combined);
+            detail::EvaluatePortSpecAgainstMiDisplayPorts(false, true, L"49528,49529", combined);
+            t.Check(combined.AllSatisfied(), "Combined UDP 49527,49530 satisfies both UDP requirements");
+        });
+
+        t.Case("AudioMixerEngine 纯逻辑：SelfWriteEchoGuard、虚拟声卡白名单、探针与抖动缓冲", [&] {
+            using namespace AudioMixer;
+
+            // 1. 250ms SelfWriteEchoGuard（±2% 抑制自身回显，窗口外或外部物理旋钮放行）
+            SelfWriteEchoGuard guard;
+            guard.RecordWrite("ep-1", 60, false, 1000u);
+            t.Check(guard.ShouldSuppressCallback("ep-1", 61, false, 1100u), "Suppress within 250ms and <=2% diff");
+            t.Check(!guard.ShouldSuppressCallback("ep-1", 70, false, 1100u), "Allow external knob jump >2%");
+            t.Check(!guard.ShouldSuppressCallback("ep-1", 60, true, 1100u), "Allow mute state mismatch");
+            t.Check(!guard.ShouldSuppressCallback("ep-1", 60, false, 1300u), "Allow after 250ms window expires");
+
+            // 2. 虚拟声卡优先级白名单与端点分类（防社死耳机识别）
+            t.Check(MatchVirtualMicRenderPriority("CABLE Input (VB-Audio Virtual Cable)") == 1, "VB-Cable highest priority");
+            t.Check(MatchVirtualMicRenderPriority("VoiceMeeter Aux Input (VB-Audio)") == 2, "VoiceMeeter Aux priority 2");
+            t.Check(MatchVirtualMicRenderPriority("Line 1 (Virtual Audio Cable)") == 4, "VAC Line 1 matched");
+            t.Check(IsVirtualAudioEndpointName("CABLE Input (VB-Audio Virtual Cable)"), "Filter virtual sink from physical list");
+            t.Check(!IsVirtualAudioEndpointName("AirPods Pro"), "Do not filter AirPods Pro");
+
+            t.Check(ClassifyWindowsAudioEndpoint(kAudioFormFactorHeadphones, false, "AirPods Pro") == AudioEndpointKind::Headphones,
+                "Headphones classified as personal headphone");
+            t.Check(ClassifyWindowsAudioEndpoint(kAudioFormFactorHeadset, true, "AirPods Pro Hands-Free") == AudioEndpointKind::HeadsetMic,
+                "Headset input classified as HeadsetMic");
+            t.Check(ClassifyWindowsAudioEndpoint(kAudioFormFactorDigitalAudioDisplayDevice, false, "Redmi 27U (NVIDIA High Definition Audio)") == AudioEndpointKind::DisplaySpeaker,
+                "HDMI/DP display classified as DisplaySpeaker");
+
+            // 3. 60ms LoopbackMuteSurvivabilityProbe
+            LoopbackMuteSurvivabilityProbe probe;
+            probe.Begin(1000u, 0.2f);
+            t.Check(probe.ObserveSample(1020u, 0.0f) == LoopbackMuteSurvivabilityProbe::Verdict::Pending, "Pending at 20ms");
+            t.Check(probe.ObserveSample(1065u, 0.0f) == LoopbackMuteSurvivabilityProbe::Verdict::KilledByDriver,
+                "Detect driver-coupled mute after 60ms silence");
+
+            probe.Begin(2000u, 0.2f);
+            t.Check(probe.ObserveSample(2015u, 0.05f) == LoopbackMuteSurvivabilityProbe::Verdict::Survived,
+                "Detect surviving loopback immediately");
+
+            // 4. AdaptiveJitterBuffer：乱序重排 + 防重放 + PLC + 目标水位
+            AdaptiveJitterBuffer jb(2u, 240u);
+            jb.Reset(true);
+            t.Check(jb.TargetLevelMs() == 10.0, "Wired initial target level is 10ms");
+
+            SpscAudioRingBuffer ring(2048u, 2u, 48000.0);
+            std::vector<float> tone(240u * 2u, 0.25f);
+            auto pcm = FloatToPcm16Le(tone.data(), tone.size());
+
+            AudioUdpFrameHeader h1{};
+            h1.seq = 1u; h1.frameSamples = 240u; h1.channels = 2u; h1.captureMonotonicUs = 10000u;
+            AudioUdpFrameHeader h3 = h1;
+            h3.seq = 3u; h3.captureMonotonicUs = 20000u;
+
+            t.Check(jb.PushPacket(h1, pcm.data(), pcm.size(), 12000u), "Accept seq 1");
+            t.Check(!jb.PushPacket(h1, pcm.data(), pcm.size(), 12100u), "Reject replay seq 1");
+            t.Check(jb.PushPacket(h3, pcm.data(), pcm.size(), 22000u), "Accept seq 3 with gap at seq 2");
+
+            size_t const written = jb.DrainToRing(ring);
+            t.Check(written == 720u, "Drain seq 1 + PLC seq 2 + seq 3 = 720 frames");
+            t.Check(jb.PacketLossPermille() > 0, "Packet loss recorded for missing seq 2");
+        });
+    }
 }
 
 int RunBleAndConfigTests(bool verbose = true)
@@ -1095,6 +1294,7 @@ int RunBleAndConfigTests(bool verbose = true)
     TestTransportRouterAndConfig(runner);
     TestPortHostProtocolAndAttribution(runner);
     TestBleDiscoveryFreshnessAndSelection(runner);
+    TestAudioMixerConfigFirewallAndEngineHelpers(runner);
     return runner.passed;
 }
 

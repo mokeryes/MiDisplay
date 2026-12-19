@@ -45,10 +45,12 @@ namespace PeerProtocol
     inline constexpr uint16_t kUdpDiscoveryPort = 49527;
     inline constexpr uint16_t kTcpControlPort = 49528;
     inline constexpr uint16_t kTcpBulkPort = 49529;
+    inline constexpr uint16_t kUdpAudioMediaPort = 49530;
     inline constexpr int kProtocolVersion = 2;
 
-    inline constexpr std::array<uint8_t, 4> kUdpMagic = { 'M', 'D', 'P', '1' };       // 0x4D 0x44 0x50 0x31
-    inline constexpr std::array<uint8_t, 4> kHandshakeMagic = { 'M', 'D', 'H', '2' }; // 0x4D 0x44 0x48 0x32
+    inline constexpr std::array<uint8_t, 4> kUdpMagic = { 'M', 'D', 'P', '1' };        // 0x4D 0x44 0x50 0x31
+    inline constexpr std::array<uint8_t, 4> kHandshakeMagic = { 'M', 'D', 'H', '2' };  // 0x4D 0x44 0x48 0x32
+    inline constexpr std::array<uint8_t, 4> kAudioMediaMagic = { 'M', 'D', 'A', '1' }; // 0x4D 0x44 0x41 0x31
 
     inline constexpr size_t kMaxUdpJsonBytes = 512;
     inline constexpr size_t kMaxUdpPacketBytes = 4 + kMaxUdpJsonBytes;
@@ -117,6 +119,15 @@ namespace PeerProtocol
         KvmKeyUpSweep = 0x33,
         KvmControlSync = 0x34,
         KvmClockSync = 0x35,
+
+        // Phase 5: 跨设备三栏音频混合器控制面
+        AudioSessionHello = 0x40,
+        AudioCatalogSync = 0x41,
+        AudioMixerStateSync = 0x42,
+        AudioTileMutation = 0x43,
+        AudioGlobalVolumeStep = 0x44,
+        AudioStreamSubscription = 0x45,
+        AudioDiagnosticStats = 0x46,
     };
 
     enum class FrameDirection : uint8_t

@@ -45,6 +45,12 @@ final class PeerLinkController: ObservableObject {
     var onPeerTopologyOrLinkChanged: (() -> Void)?
     /// 控制链路诊断快照变化时回调（供 `SoftKvmController` 更新全自动三档回报率输入）
     var onLinkDiagnosticsUpdated: ((PeerLinkDiagnosticReport) -> Void)?
+    /// 收到对端音频混合器控制面消息（0x40..0x46）时回调
+    var onIncomingAudioControlMessage: ((PeerMessageType, Data) -> Void)?
+    /// 对端连接就绪或断开时通知音频混合器协调器
+    var onAudioPeerLinkStateChanged: ((Bool) -> Void)?
+    /// 对端 UDP 目标地址（含 IPv6 Link-Local `%iface`）或链路介质（wired/wifi）变化时通知音频混合器热更新
+    var onAudioPeerEndpointChanged: (() -> Void)?
 
     let identityStore: PeerIdentityStore
     let connection: PeerConnectionEngine
@@ -71,6 +77,7 @@ final class PeerLinkController: ObservableObject {
     private var lastUpgradeDialAttemptAt: Date = .distantPast
     private var lastConnectedRemoteIP: String?
     private var lastConnectedLocalInterface: String?
+    private var lastConnectedDialTarget: String?
     private var peerReportedTransport: PeerTransportKind = .unknown
     private var peerReportedLinkLocal: Bool = false
     private var lastSentTransportKey: String?
@@ -163,6 +170,68 @@ final class PeerLinkController: ObservableObject {
     var isConnected: Bool {
         if case .connected = linkStatus { return true }
         return false
+    }
+
+    var connectedPeerHostId: String? {
+        guard isConnected else { return nil }
+        return peerTopology?.hostId ?? pairedPeer?.peerHostId
+    }
+
+    var connectedPeerHostName: String? {
+        guard isConnected else { return nil }
+        if let name = peerTopology?.hostName, !name.isEmpty { return name }
+        if let name = pairedPeer?.peerHostName, !name.isEmpty { return name }
+        return nil
+    }
+
+    var connectedPeerOs: String? {
+        guard isConnected else { return nil }
+        if let os = peerTopology?.os, !os.isEmpty { return os }
+        if let os = pairedPeer?.peerOs, !os.isEmpty { return os }
+        return nil
+    }
+
+    var connectedPeerIp: String? {
+        guard isConnected else { return nil }
+        return connection.activeControlRemoteIP ?? lastConnectedRemoteIP
+    }
+
+    /// 供音频媒体面 UDP 49530 发送使用的对端地址：保留 IPv6 Link-Local `%iface` scope 后缀，避免 Darwin `sendto` 因 `sin6_scope_id == 0` 失败
+    var connectedPeerUdpTarget: String? {
+        guard isConnected else { return nil }
+        if let dial = connection.activeControlDialTarget, !dial.isEmpty {
+            return dial
+        }
+        if let cachedDial = lastConnectedDialTarget, !cachedDial.isEmpty {
+            return cachedDial
+        }
+        guard let bare = connection.activeControlRemoteIP ?? lastConnectedRemoteIP, !bare.isEmpty else {
+            return nil
+        }
+        if !bare.contains("%"),
+           LanScanner.isIPv6LinkLocal(bare),
+           let iface = connection.activeControlLocalInterface ?? lastConnectedLocalInterface,
+           !iface.isEmpty {
+            return "\(bare)%\(iface)"
+        }
+        return bare
+    }
+
+    var isWiredLink: Bool {
+        guard isConnected else { return false }
+        return linkDiagnostics.transport == .wired
+    }
+
+    @discardableResult
+    func sendAudioControlMessage(type: PeerMessageType, payload: Data) -> Bool {
+        guard isConnected else { return false }
+        return connection.sendControl(msgType: type, payload: payload)
+    }
+
+    @discardableResult
+    func sendAudioControlJSON<T: Encodable>(type: PeerMessageType, value: T) -> Bool {
+        guard isConnected else { return false }
+        return connection.sendControlJSON(msgType: type, value: value)
     }
 
     var isBulkConnected: Bool {
@@ -1021,6 +1090,23 @@ final class PeerLinkController: ObservableObject {
                 self?.onIncomingCalibrationCursorSync?(decoded)
             }
         }
+
+        let audioControlTypes: [PeerMessageType] = [
+            .audioSessionHello,
+            .audioCatalogSync,
+            .audioMixerStateSync,
+            .audioTileMutation,
+            .audioGlobalVolumeStep,
+            .audioStreamSubscription,
+            .audioDiagnosticStats,
+        ]
+        for audioMsgType in audioControlTypes {
+            connection.registerControlHandler(for: audioMsgType) { [weak self] _, payload in
+                Task { @MainActor [weak self] in
+                    self?.onIncomingAudioControlMessage?(audioMsgType, payload)
+                }
+            }
+        }
     }
 
     private func handlePendingTrustRequestChanged(_ request: PendingTrustRequest?) {
@@ -1049,10 +1135,12 @@ final class PeerLinkController: ObservableObject {
 
         let currentRemoteIP = connection.activeControlRemoteIP
         let currentLocalIface = connection.activeControlLocalInterface
+        let currentDialTarget = connection.activeControlDialTarget
 
         if isConnected && !wasConnected {
             lastConnectedRemoteIP = currentRemoteIP
             lastConnectedLocalInterface = currentLocalIface
+            lastConnectedDialTarget = currentDialTarget
             peerReportedTransport = .unknown
             peerReportedLinkLocal = false
             lastSentTransportKey = nil
@@ -1066,10 +1154,13 @@ final class PeerLinkController: ObservableObject {
             refreshLinkDiagnostics()
             startLinkDiagTimer()
         } else if isConnected && wasConnected {
-            // 无缝链路切换（如 Wi-Fi 升轨到有线直连）时立即刷新诊断并补发最新 localTransport
-            if currentRemoteIP != lastConnectedRemoteIP || currentLocalIface != lastConnectedLocalInterface {
+            // 无缝链路切换（如 Wi-Fi 升轨到有线直连）时立即刷新诊断、补发最新 localTransport 并热更新音频 UDP 目标
+            if currentRemoteIP != lastConnectedRemoteIP
+                || currentLocalIface != lastConnectedLocalInterface
+                || currentDialTarget != lastConnectedDialTarget {
                 lastConnectedRemoteIP = currentRemoteIP
                 lastConnectedLocalInterface = currentLocalIface
+                lastConnectedDialTarget = currentDialTarget
                 peerReportedTransport = .unknown
                 peerReportedLinkLocal = false
                 lastSentTransportKey = nil
@@ -1078,10 +1169,12 @@ final class PeerLinkController: ObservableObject {
                 recomputeLinkDiagnostics()
                 sendLocalTopologyWithCurrentTransport()
                 refreshLinkDiagnostics()
+                onAudioPeerEndpointChanged?()
             }
         } else if !isConnected {
             lastConnectedRemoteIP = nil
             lastConnectedLocalInterface = nil
+            lastConnectedDialTarget = nil
             peerReportedTransport = .unknown
             peerReportedLinkLocal = false
             lastSentTransportKey = nil
@@ -1093,6 +1186,7 @@ final class PeerLinkController: ObservableObject {
         }
         if isConnected != wasConnected {
             onPeerTopologyOrLinkChanged?()
+            onAudioPeerLinkStateChanged?(isConnected)
         }
     }
 
@@ -1195,9 +1289,14 @@ final class PeerLinkController: ObservableObject {
             clockSyncMinRttUs: clockSnap.isSynchronized ? clockSnap.minRttUs : nil,
             clockSyncEpsilonUs: clockSnap.epsilonUs
         )
+        let previousTransport = linkDiagnostics.transport
         if report != linkDiagnostics {
             linkDiagnostics = report
             onLinkDiagnosticsUpdated?(report)
+            if isConnected && report.transport != previousTransport
+                && (previousTransport == .wired || report.transport == .wired) {
+                onAudioPeerEndpointChanged?()
+            }
         }
 
         // 若本机自身传输介质或 Link-Local 状态在建连后发生真实变化，补发一次 TopologyHello 同步给对端（避免循环）
