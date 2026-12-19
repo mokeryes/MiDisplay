@@ -6,22 +6,31 @@
 #![allow(unsafe_code)]
 
 pub mod os_clock;
+pub mod rt;
 pub mod types;
 
 use core::ffi::{c_char, CStr};
-use midisplay_clock::MonotonicClockSource;
+use midisplay_clock::{ClockReader, MonotonicClockSource};
 use midisplay_proto::{
     AgentAuthLevel, CapabilityFlags, HostId, MdIntentKind as ProtoIntentKind, PORT_BULK_TCP,
     PORT_CONTROL_TCP, PORT_DISCOVERY_UDP, PORT_MEDIA_UDP,
 };
 use midisplay_runtime::{
-    CoreRuntime, CoreRuntimeConfig, MdSpscAudioRing, RuntimeError, RuntimeIntent,
-    TimestampedRingAnchor,
+    CalibrationPoll, CoreRuntime, CoreRuntimeConfig, MdSpscAudioRing, PcmChunkSink,
+    RtEndpointAtomics, RtRenderState, RuntimeError, RuntimeIntent, TimestampedRingAnchor,
+    MAX_AUDIO_ENDPOINTS,
 };
 use os_clock::{HostOverrideClock, OsMonotonicClock};
+use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+
+/// Forces the linker to keep `midisplay_audio::Aec3Processor` (and thereby the `md_aec3_*`
+/// C++ symbols when `bundled-aec3` is enabled) inside the static library.
+#[used]
+static AEC3_LINK_ANCHOR: fn() -> bool = midisplay_runtime::aec3_link_anchor;
 
 pub use types::*;
 
@@ -30,16 +39,27 @@ pub struct MdCoreRuntime {
     runtime: CoreRuntime,
     callbacks: MdCoreCallbacks,
     render_ctx: Box<MdAudioRenderContext>,
+    /// Stable (boxed) capture-ring handles, one per registered endpoint slot.
+    capture_rings: Mutex<BTreeMap<u32, Box<MdAudioCaptureRing>>>,
 }
 
 /// Opaque handle to a lock-free audio capture ring.
 pub struct MdAudioCaptureRing {
-    _private: [u8; 0],
+    ring: *const MdSpscAudioRing,
+    clock: ClockReader,
+    atomics: Arc<RtEndpointAtomics>,
 }
+
+// SAFETY: The handle is immutable after creation; `ring` addresses a heap SPSC ring owned by
+// the `CoreRuntime` that also owns this handle, and the producer-side discipline (single host
+// capture thread) is part of the documented C contract.
+unsafe impl Send for MdAudioCaptureRing {}
+// SAFETY: See `Send` above; all shared state is atomics or the lock-free `ClockReader`.
+unsafe impl Sync for MdAudioCaptureRing {}
 
 /// Opaque handle to a lock-free RT audio render context.
 pub struct MdAudioRenderContext {
-    _reserved: u64,
+    slots: rt::RtRenderSlots,
 }
 
 macro_rules! ffi_guard {
@@ -226,7 +246,10 @@ pub unsafe extern "C" fn md_core_create(
         let boxed = Box::new(MdCoreRuntime {
             runtime,
             callbacks: cbs,
-            render_ctx: Box::new(MdAudioRenderContext { _reserved: 0 }),
+            render_ctx: Box::new(MdAudioRenderContext {
+                slots: rt::RtRenderSlots::new(),
+            }),
+            capture_rings: Mutex::new(BTreeMap::new()),
         });
         let raw = Box::into_raw(boxed);
 
@@ -307,7 +330,7 @@ pub unsafe extern "C" fn md_audio_register_local_endpoint(
             Ok(None) => format!("slot-{endpoint_slot}"),
             Err(status) => return status,
         };
-        let (ring_ptr, new_gen) = match core.runtime.register_local_audio_endpoint(
+        let reg = match core.runtime.register_local_audio_endpoint_ex(
             endpoint_slot,
             is_input != 0,
             sample_rate_hz,
@@ -315,13 +338,52 @@ pub unsafe extern "C" fn md_audio_register_local_endpoint(
             initial_hw_latency_us,
             global_id,
         ) {
-            Ok(pair) => pair,
+            Ok(reg) => reg,
             Err(e) => return map_runtime_error(&e),
         };
+        let new_gen = reg.generation;
+
+        // Stable capture-ring handle (carries the `ClockReader` for real unified anchors).
+        let capture_ptr: *const MdAudioCaptureRing = {
+            let Ok(mut rings) = core.capture_rings.lock() else {
+                return MdStatus::MdErrInternalPanic;
+            };
+            let boxed = rings.entry(endpoint_slot).or_insert_with(|| {
+                Box::new(MdAudioCaptureRing {
+                    ring: reg.capture_ring,
+                    clock: core.runtime.clock_reader().clone(),
+                    atomics: Arc::clone(&reg.atomics),
+                })
+            });
+            &**boxed as *const MdAudioCaptureRing
+        };
+
+        // Output endpoints get a pre-allocated lock-free RT render slot (installed once).
+        if let (Some(local), Some(remote), Some(slot)) = (
+            reg.local_ring,
+            reg.remote_ring,
+            core.render_ctx.slots.get(endpoint_slot),
+        ) {
+            if !slot.is_ready() {
+                let chirp = core.runtime.chirp_reference();
+                // SAFETY: `local`/`remote` point to heap rings owned by `core.runtime`, which
+                // outlives the render context stored in the same `MdCoreRuntime`.
+                let (local_c, remote_c) =
+                    unsafe { (rt::RingConsumer::new(local), rt::RingConsumer::new(remote)) };
+                let _ = slot.install(rt::RtSlotData {
+                    state: RtRenderState::new(sample_rate_hz, &chirp),
+                    atomics: Arc::clone(&reg.atomics),
+                    local: local_c,
+                    remote: remote_c,
+                    clock: core.runtime.clock_reader().clone(),
+                });
+            }
+        }
+
         if !out_capture_ring.is_null() {
             // SAFETY: Caller supplied a valid output pointer for the opaque capture ring handle.
             unsafe {
-                *out_capture_ring = ring_ptr.cast::<MdAudioCaptureRing>();
+                *out_capture_ring = capture_ptr;
             }
         }
         if !out_render_ctx.is_null() {
@@ -366,9 +428,13 @@ pub unsafe extern "C" fn md_audio_update_endpoint_latency(
 
 /// Lock-free RT audio push for system loopback capture (`0` on null/overrun).
 ///
+/// RT-safe: no locks, no heap allocation, no syscalls. The pushed frames are stamped with the
+/// *unified* capture time (`ClockReader::local_to_unified_us(host_mono_us)`).
+///
 /// # Safety
 /// `ring` must come from `md_audio_register_local_endpoint` on a live runtime, and
-/// `interleaved_lr` must contain at least `frames * channels` readable `f32` elements.
+/// `interleaved_lr` must contain at least `frames * channels` readable `f32` elements. Only one
+/// thread may push to a given ring at a time (single producer).
 #[no_mangle]
 pub unsafe extern "C" fn md_audio_push_sys_capture_f32(
     ring: *const MdAudioCaptureRing,
@@ -380,19 +446,24 @@ pub unsafe extern "C" fn md_audio_push_sys_capture_f32(
         if ring.is_null() || interleaved_lr.is_null() || frames == 0 {
             return 0;
         }
-        // SAFETY: `ring` was produced by `md_audio_register_local_endpoint` from a live
-        // `MdSpscAudioRing`, and `interleaved_lr` contains `frames * channels` floats.
-        unsafe {
-            let spsc = &*ring.cast::<MdSpscAudioRing>();
-            let anchor = TimestampedRingAnchor {
-                frame_cursor: 0,
-                unified_capture_ts_us: host_mono_us,
-                group_playout_delay_us: 0,
-                sync_epoch_and_flags: 0,
-                local_ingest_mono_us: host_mono_us,
-            };
-            spsc.push_interleaved_with_anchor(interleaved_lr, frames, anchor)
-        }
+        // SAFETY: `ring` was produced by `md_audio_register_local_endpoint` and stays valid
+        // until the owning runtime is destroyed.
+        let handle = unsafe { &*ring };
+        let unified_us = handle.clock.local_to_unified_us(host_mono_us).0;
+        let anchor = TimestampedRingAnchor {
+            frame_cursor: 0,
+            unified_capture_ts_us: unified_us,
+            group_playout_delay_us: handle
+                .atomics
+                .group_playout_delay_us
+                .load(Ordering::Relaxed),
+            sync_epoch_and_flags: 0,
+            local_ingest_mono_us: host_mono_us,
+        };
+        // SAFETY: `handle.ring` points to the heap SPSC ring owned by the live runtime, and the
+        // caller guarantees `interleaved_lr` holds `frames * channels` floats and that this is
+        // the single producer thread.
+        unsafe { (*handle.ring).push_interleaved_with_anchor(interleaved_lr, frames, anchor) }
     })
 }
 
@@ -411,7 +482,15 @@ pub unsafe extern "C" fn md_audio_push_mic_capture_f32(
     unsafe { md_audio_push_sys_capture_f32(ring, interleaved_lr, frames, host_mono_us) }
 }
 
-/// Lock-free RT audio render mixer (Phase 0 outputs clean zero silence with zero allocations).
+/// Lock-free RT audio render mixer.
+///
+/// Drives the real lock-free `RtRenderState` of `endpoint_slot` (`LocalSyncDelayLine` + remote
+/// `MDA2` jitter buffers + `PiAsrcV2Resampler` + `SyncPlayoutFsm` budget + `LinearGainRamp` +
+/// `SoftKneeLimiter` + Log-Chirp injection). No locks, no heap allocation, no syscalls, no log
+/// callbacks. Outputs clean silence (`0.0f`) while no audio is available or when the slot is
+/// unknown / re-entered concurrently; `frames_written` always equals `frames`.
+///
+/// `dac_output_mono_us` is the host monotonic time at which the first frame leaves the DAC.
 ///
 /// # Safety
 /// `ctx` must come from `md_audio_register_local_endpoint` on a live runtime, and
@@ -424,22 +503,43 @@ pub unsafe extern "C" fn md_audio_render_mix_f32(
     frames: u32,
     dac_output_mono_us: i64,
 ) -> MdRenderResult {
-    let _ = (endpoint_slot, dac_output_mono_us);
     ffi_guard!(None, MdRenderResult::default(), {
         if ctx.is_null() || out_interleaved_lr.is_null() || frames == 0 {
             return MdRenderResult::default();
         }
-        let sample_count = (frames as usize).saturating_mul(2);
+        let n = frames as usize;
         // SAFETY: Caller supplies a writable output buffer of at least `frames * 2` floats.
-        unsafe {
-            core::ptr::write_bytes(out_interleaved_lr, 0, sample_count);
-        }
-        MdRenderResult {
-            frames_written: frames,
-            sync_error_us: 0,
-            sync_mode_active: 0,
-            underrun_occurred: 0,
-            _reserved: 0,
+        let out = unsafe { core::slice::from_raw_parts_mut(out_interleaved_lr, n * 2) };
+        // SAFETY: `ctx` was produced by `md_audio_register_local_endpoint` and is kept alive by
+        // the owning runtime.
+        let ctx = unsafe { &*ctx };
+        let outcome = ctx.slots.get(endpoint_slot).and_then(|slot| {
+            slot.try_enter_rt(|d| {
+                d.state.drain_local(&mut d.local);
+                d.state.drain_remote(&mut d.remote);
+                let clock = d.clock.snapshot();
+                d.state
+                    .render(&mut *out, n, &clock, dac_output_mono_us, &d.atomics)
+            })
+        });
+        match outcome {
+            Some(o) => MdRenderResult {
+                frames_written: o.frames_written,
+                sync_error_us: o.sync_error_us,
+                sync_mode_active: u8::from(o.sync_mode_active),
+                underrun_occurred: u8::from(o.underrun),
+                _reserved: 0,
+            },
+            None => {
+                out.fill(0.0);
+                MdRenderResult {
+                    frames_written: frames,
+                    sync_error_us: 0,
+                    sync_mode_active: 0,
+                    underrun_occurred: 0,
+                    _reserved: 0,
+                }
+            }
         }
     })
 }
@@ -536,7 +636,10 @@ pub unsafe extern "C" fn md_core_read_snapshot_pod(
                 target_display_key: [0; 64],
             },
         };
-        copy_str_to_c_buf(&snap.kvm.active_focus_host_id, &mut pod.active_focus_host_id);
+        copy_str_to_c_buf(
+            &snap.kvm.active_focus_host_id,
+            &mut pod.active_focus_host_id,
+        );
         copy_str_to_c_buf(
             &snap.active_agent_session.agent_name,
             &mut pod.active_agent_session.agent_name,
@@ -666,6 +769,509 @@ pub unsafe extern "C" fn md_core_dispatch_intent(
             Err(e) => map_runtime_error(&e),
         }
     })
+}
+
+/// Looks up a live runtime handle, returning `None` for null.
+///
+/// # Safety
+/// A non-null `handle` must be a live handle returned by `md_core_create`.
+unsafe fn core_ref<'a>(handle: *mut MdCoreRuntime) -> Option<&'a MdCoreRuntime> {
+    if handle.is_null() {
+        None
+    } else {
+        // SAFETY: Caller guarantees the non-null handle is live.
+        Some(unsafe { &*handle })
+    }
+}
+
+/// Fires `on_snapshot_changed` if the snapshot generation moved since `gen_before`.
+fn notify_if_changed(core: &MdCoreRuntime, gen_before: u64) {
+    let now_gen = core.runtime.snapshot().generation;
+    if now_gen != gen_before {
+        notify_snapshot(&core.callbacks, now_gen);
+    }
+}
+
+fn status_gen(core: &MdCoreRuntime, r: Result<u64, RuntimeError>) -> MdStatus {
+    match r {
+        Ok(new_gen) => {
+            notify_snapshot(&core.callbacks, new_gen);
+            MdStatus::MdOk
+        }
+        Err(e) => map_runtime_error(&e),
+    }
+}
+
+/// Sets the user acoustic calibration offset `L_cal` (clamped to +/-250 ms) of an endpoint.
+///
+/// # Safety
+/// `handle` must be a live `MdCoreRuntime` handle if non-null.
+#[no_mangle]
+pub unsafe extern "C" fn md_audio_set_endpoint_user_offset_us(
+    handle: *mut MdCoreRuntime,
+    endpoint_slot: u32,
+    user_offset_us: i32,
+) -> MdStatus {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        status_gen(
+            core,
+            core.runtime
+                .set_endpoint_user_offset_us(endpoint_slot, user_offset_us),
+        )
+    })
+}
+
+/// Sets the cascaded route gain `EffectiveGain(H -> O) = !muted(H) * !muted(O) * Vol(H) * Vol(O)`
+/// for audio originating from `source_host_short_id` on output `endpoint_slot`.
+///
+/// When `hw_vol_controlled != 0` the output volume is applied by hardware (OS endpoint / BLE /
+/// ADB / DDC) so the digital bus applies the host volume only (no squared attenuation).
+///
+/// # Safety
+/// `handle` must be a live `MdCoreRuntime` handle if non-null.
+#[no_mangle]
+pub unsafe extern "C" fn md_audio_set_route_gain(
+    handle: *mut MdCoreRuntime,
+    source_host_short_id: u32,
+    endpoint_slot: u32,
+    host_vol_pct: u8,
+    host_muted: u8,
+    out_vol_pct: u8,
+    out_muted: u8,
+    hw_vol_controlled: u8,
+) -> MdStatus {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        status_gen(
+            core,
+            core.runtime.set_route_gain(
+                source_host_short_id,
+                endpoint_slot,
+                host_vol_pct,
+                host_muted != 0,
+                out_vol_pct,
+                out_muted != 0,
+                hw_vol_controlled != 0,
+            ),
+        )
+    })
+}
+
+/// Configures the sync playout group (active output count, worst remote budget in microseconds,
+/// Wi-Fi flag) and recomputes `D_group`, `sync_group_active` and the audio snapshot section.
+///
+/// # Safety
+/// `handle` must be a live `MdCoreRuntime` handle if non-null.
+#[no_mangle]
+pub unsafe extern "C" fn md_audio_set_sync_group(
+    handle: *mut MdCoreRuntime,
+    active_output_count: u32,
+    max_remote_budget_us: u32,
+    is_wifi: u8,
+) -> MdStatus {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        status_gen(
+            core,
+            core.runtime
+                .set_sync_group(active_output_count, max_remote_budget_us, is_wifi != 0),
+        )
+    })
+}
+
+/// Pump-thread service (NOT real-time): drains the capture ring of `source_slot`, feeds the local
+/// synchronous render ring of `local_render_slot` (delaying the local speaker by `D_group` so it
+/// lines up with remote/Bluetooth outputs) and writes whole plaintext `MDA2` datagrams back to
+/// back into `out_mda2_buf` (each `40 + frame_samples * channels * 2` bytes; seal them with the
+/// media AEAD before sending). `*out_mda2_len` receives the number of bytes written.
+///
+/// A `local_render_slot >= MD_MAX_AUDIO_ENDPOINTS` (for example `0xFFFFFFFF`) disables the local
+/// feed. `out_mda2_buf` may be NULL only when `out_mda2_cap == 0`.
+///
+/// # Safety
+/// `handle` must be live; `out_mda2_buf` must be writable for `out_mda2_cap` bytes and
+/// `out_mda2_len` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn md_audio_pump_local_capture(
+    handle: *mut MdCoreRuntime,
+    source_slot: u32,
+    local_render_slot: u32,
+    out_mda2_buf: *mut u8,
+    out_mda2_cap: usize,
+    out_mda2_len: *mut usize,
+) -> MdStatus {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    if out_mda2_len.is_null() || (out_mda2_cap > 0 && out_mda2_buf.is_null()) {
+        return MdStatus::MdErrInvalidArg;
+    }
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        // SAFETY: `out_mda2_len` was validated non-null.
+        unsafe {
+            *out_mda2_len = 0;
+        }
+        let Some(src_reg) = core.runtime.endpoint_registration(source_slot) else {
+            return MdStatus::MdErrInvalidArg;
+        };
+        let local_slot = if local_render_slot < MAX_AUDIO_ENDPOINTS {
+            match core.runtime.endpoint_registration(local_render_slot) {
+                Some(r) => Some((local_render_slot, r)),
+                None => return MdStatus::MdErrInvalidArg,
+            }
+        } else {
+            None
+        };
+        // SAFETY: Ring pointers come from the live runtime (stable heap addresses); the runtime
+        // mutex held inside `pump_local_capture` serialises the single pump consumer/producer.
+        let mut src = unsafe { rt::RingConsumer::new(src_reg.capture_ring) };
+        // SAFETY: Same as above for the local ring producer side.
+        let mut local_sink = local_slot
+            .as_ref()
+            .and_then(|(_, r)| r.local_ring)
+            .map(|p| unsafe { rt::RingProducer::new(p) });
+        let sink: Option<&mut dyn PcmChunkSink> =
+            local_sink.as_mut().map(|s| s as &mut dyn PcmChunkSink);
+        let out: &mut [u8] = if out_mda2_cap == 0 {
+            &mut []
+        } else {
+            // SAFETY: Caller guarantees `out_mda2_buf` is writable for `out_mda2_cap` bytes.
+            unsafe { core::slice::from_raw_parts_mut(out_mda2_buf, out_mda2_cap) }
+        };
+        let gen_before = core.runtime.snapshot().generation;
+        let result = core.runtime.pump_local_capture(
+            source_slot,
+            local_slot.as_ref().map(|(s, _)| *s),
+            &mut src,
+            sink,
+            out,
+        );
+        notify_if_changed(core, gen_before);
+        match result {
+            Ok(report) => {
+                // SAFETY: `out_mda2_len` was validated non-null.
+                unsafe {
+                    *out_mda2_len = report.bytes_written;
+                }
+                MdStatus::MdOk
+            }
+            Err(e) => map_runtime_error(&e),
+        }
+    })
+}
+
+/// Net-thread service (NOT real-time): decodes one already authenticated/decrypted `MDA2` (or
+/// legacy `MDA1`) datagram, routes it by `(SourceHostShortId, StreamKind)` to a mixer source slot
+/// of `render_slot`, advances the sync-group controller and pushes the decoded stereo frames with
+/// their unified timestamp anchor into the endpoint's lock-free remote ring.
+///
+/// # Safety
+/// `handle` must be live and `packet_ptr` must be readable for `packet_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn md_audio_ingest_remote_packet(
+    handle: *mut MdCoreRuntime,
+    render_slot: u32,
+    packet_ptr: *const u8,
+    packet_len: usize,
+    now_mono_us: i64,
+) -> MdStatus {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    if packet_ptr.is_null() || packet_len == 0 {
+        return MdStatus::MdErrInvalidArg;
+    }
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        let Some(reg) = core.runtime.endpoint_registration(render_slot) else {
+            return MdStatus::MdErrInvalidArg;
+        };
+        let Some(remote) = reg.remote_ring else {
+            return MdStatus::MdErrInvalidArg;
+        };
+        // SAFETY: `remote` is a heap ring owned by the live runtime; the runtime mutex held in
+        // `ingest_remote_audio_packet` serialises the single producer.
+        let mut sink = unsafe { rt::RingProducer::new(remote) };
+        // SAFETY: Caller guarantees `packet_ptr` is readable for `packet_len` bytes.
+        let packet = unsafe { core::slice::from_raw_parts(packet_ptr, packet_len) };
+        let gen_before = core.runtime.snapshot().generation;
+        let result =
+            core.runtime
+                .ingest_remote_audio_packet(render_slot, packet, now_mono_us, &mut sink);
+        notify_if_changed(core, gen_before);
+        match result {
+            Ok(_) => MdStatus::MdOk,
+            Err(e) => map_runtime_error(&e),
+        }
+    })
+}
+
+/// Arms a 20 ms Log-Chirp probe on output endpoint `render_slot` and starts a calibration run.
+///
+/// # Safety
+/// `handle` must be a live `MdCoreRuntime` handle if non-null.
+#[no_mangle]
+pub unsafe extern "C" fn md_audio_start_chirp_calibration(
+    handle: *mut MdCoreRuntime,
+    render_slot: u32,
+) -> MdStatus {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        match core.runtime.start_chirp_calibration(render_slot) {
+            Ok(()) => MdStatus::MdOk,
+            Err(e) => map_runtime_error(&e),
+        }
+    })
+}
+
+/// Feeds mono microphone samples for the running calibration; `capture_mono_us` is the host
+/// monotonic capture time of the first sample.
+///
+/// # Safety
+/// `handle` must be live and `samples_mono_f32` readable for `frames` floats.
+#[no_mangle]
+pub unsafe extern "C" fn md_audio_feed_calibration_capture(
+    handle: *mut MdCoreRuntime,
+    samples_mono_f32: *const f32,
+    frames: u32,
+    capture_mono_us: i64,
+) -> MdStatus {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    if frames > 0 && samples_mono_f32.is_null() {
+        return MdStatus::MdErrInvalidArg;
+    }
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        let samples: &[f32] = if frames == 0 {
+            &[]
+        } else {
+            // SAFETY: Caller guarantees `samples_mono_f32` holds `frames` readable floats.
+            unsafe { core::slice::from_raw_parts(samples_mono_f32, frames as usize) }
+        };
+        match core
+            .runtime
+            .feed_calibration_capture(samples, capture_mono_us)
+        {
+            Ok(()) => MdStatus::MdOk,
+            Err(e) => map_runtime_error(&e),
+        }
+    })
+}
+
+/// Polls the calibration run. Returns `1` when finished (`*out_delay_us` = measured acoustic
+/// delay from DAC output to microphone capture, `*out_snr_db` = GCC-PHAT peak SNR), `0` while in
+/// progress and `-1` on error / failure (no session, low SNR, invalid handle).
+///
+/// # Safety
+/// `handle` must be live; non-null out pointers must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn md_audio_poll_calibration_result(
+    handle: *mut MdCoreRuntime,
+    out_delay_us: *mut i32,
+    out_snr_db: *mut f32,
+) -> i32 {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return -1;
+    };
+    ffi_guard!(Some(&core.callbacks), -1, {
+        match core.runtime.poll_calibration_result() {
+            CalibrationPoll::InProgress => 0,
+            CalibrationPoll::Failed => -1,
+            CalibrationPoll::Done { delay_us, snr_db } => {
+                if !out_delay_us.is_null() {
+                    // SAFETY: Non-null out pointer is writable per the contract.
+                    unsafe {
+                        *out_delay_us = delay_us;
+                    }
+                }
+                if !out_snr_db.is_null() {
+                    // SAFETY: Non-null out pointer is writable per the contract.
+                    unsafe {
+                        *out_snr_db = snr_db;
+                    }
+                }
+                1
+            }
+        }
+    })
+}
+
+/// Reads the unified clock: current unified time and its uncertainty bound (microseconds).
+///
+/// # Safety
+/// `handle` must be live; `out_unified_us` / `out_uncertainty_us` must be writable (may be NULL
+/// to skip).
+#[no_mangle]
+pub unsafe extern "C" fn md_clock_now_unified_us(
+    handle: *mut MdCoreRuntime,
+    out_unified_us: *mut i64,
+    out_uncertainty_us: *mut u32,
+) -> MdStatus {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        if !out_unified_us.is_null() {
+            // SAFETY: Non-null out pointer is writable per the contract.
+            unsafe {
+                *out_unified_us = core.runtime.now_unified_us();
+            }
+        }
+        if !out_uncertainty_us.is_null() {
+            // SAFETY: Non-null out pointer is writable per the contract.
+            unsafe {
+                *out_uncertainty_us = core.runtime.clock_uncertainty_us();
+            }
+        }
+        MdStatus::MdOk
+    })
+}
+
+/// Feeds one completed 4-timestamp clock probe (`t1..t4`, local/peer monotonic microseconds).
+///
+/// # Safety
+/// `handle` must be a live `MdCoreRuntime` handle if non-null.
+#[no_mangle]
+pub unsafe extern "C" fn md_clock_feed_probe(
+    handle: *mut MdCoreRuntime,
+    t1_us: i64,
+    t2_us: i64,
+    t3_us: i64,
+    t4_us: i64,
+    now_mono_us: i64,
+) -> MdStatus {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        status_gen(
+            core,
+            core.runtime
+                .feed_clock_probe_sample(t1_us, t2_us, t3_us, t4_us, now_mono_us),
+        )
+    })
+}
+
+/// Encodes a 37-byte `MDC1` clock probe: `"MDC1" || kind(1) t1(8) t2(8) t3(8) || Tag64(8)` where
+/// `Tag64 = HMAC-SHA256(hmac_key, "MDC1" || body || src_short || dst_short)[0..8]`.
+///
+/// `seq` is the 32-bit destination peer `HostShortId` bound into the tag (the datagram itself has
+/// no sequence field); the source short id is the local host's. The probe is a `PING` when
+/// `t2_us == 0 && t3_us == 0`, otherwise a `PONG`.
+///
+/// # Safety
+/// `handle` must be live; `hmac_key_ptr` readable for `hmac_key_len` bytes; `out_buf_37` writable
+/// for 37 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn md_clock_encode_mdc1_probe(
+    handle: *mut MdCoreRuntime,
+    seq: u32,
+    t1_us: i64,
+    t2_us: i64,
+    t3_us: i64,
+    hmac_key_ptr: *const u8,
+    hmac_key_len: usize,
+    out_buf_37: *mut u8,
+) -> MdStatus {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    if out_buf_37.is_null() || (hmac_key_len > 0 && hmac_key_ptr.is_null()) {
+        return MdStatus::MdErrInvalidArg;
+    }
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        let key: &[u8] = if hmac_key_len == 0 {
+            &[]
+        } else {
+            // SAFETY: Caller guarantees `hmac_key_ptr` is readable for `hmac_key_len` bytes.
+            unsafe { core::slice::from_raw_parts(hmac_key_ptr, hmac_key_len) }
+        };
+        let frame = core
+            .runtime
+            .encode_mdc1_probe(seq, t1_us, t2_us, t3_us, key);
+        // SAFETY: Caller guarantees `out_buf_37` is writable for 37 bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(frame.as_ptr(), out_buf_37, frame.len());
+        }
+        MdStatus::MdOk
+    })
+}
+
+/// Computes the legacy v2 `MDA1` `AuthTag64 = HMAC-SHA256(key, hdr[0..24] || payload)[0..8]`.
+///
+/// # Safety
+/// `key_ptr` readable for `key_len`, `hdr24_ptr` readable for 24 bytes, `payload_ptr` readable
+/// for `payload_len` (may be NULL if 0), `out_tag8` writable for 8 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn md_crypto_compute_mda1_tag64(
+    key_ptr: *const u8,
+    key_len: usize,
+    hdr24_ptr: *const u8,
+    payload_ptr: *const u8,
+    payload_len: usize,
+    out_tag8: *mut u8,
+) -> MdStatus {
+    if hdr24_ptr.is_null()
+        || out_tag8.is_null()
+        || (key_len > 0 && key_ptr.is_null())
+        || (payload_len > 0 && payload_ptr.is_null())
+    {
+        return MdStatus::MdErrInvalidArg;
+    }
+    ffi_guard!(None, MdStatus::MdErrInternalPanic, {
+        let key: &[u8] = if key_len == 0 {
+            &[]
+        } else {
+            // SAFETY: Caller guarantees `key_ptr` is readable for `key_len` bytes.
+            unsafe { core::slice::from_raw_parts(key_ptr, key_len) }
+        };
+        let payload: &[u8] = if payload_len == 0 {
+            &[]
+        } else {
+            // SAFETY: Caller guarantees `payload_ptr` is readable for `payload_len` bytes.
+            unsafe { core::slice::from_raw_parts(payload_ptr, payload_len) }
+        };
+        let mut hdr = [0u8; 24];
+        // SAFETY: Caller guarantees `hdr24_ptr` is readable for 24 bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(hdr24_ptr, hdr.as_mut_ptr(), 24);
+        }
+        let tag = midisplay_runtime::compute_mda1_tag64(key, &hdr, payload);
+        // SAFETY: Caller guarantees `out_tag8` is writable for 8 bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(tag.as_ptr(), out_tag8, 8);
+        }
+        MdStatus::MdOk
+    })
+}
+
+/// Returns `1` when the library was built with the statically bundled WebRTC AEC3
+/// (`bundled-aec3` feature, `md_aec3_*` symbols present), otherwise `0`.
+#[no_mangle]
+pub extern "C" fn md_audio_bundled_aec3_enabled() -> u8 {
+    // Keep the AEC3 anchor referenced so the linker retains `md_aec3_*` in the static library.
+    core::hint::black_box(&AEC3_LINK_ANCHOR);
+    u8::from(midisplay_runtime::bundled_aec3_enabled())
 }
 
 #[cfg(test)]
