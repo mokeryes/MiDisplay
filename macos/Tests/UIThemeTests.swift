@@ -1,9 +1,10 @@
 import Foundation
 
-private func uiThemeRepoRoot() -> URL? {
+private func requireUIThemeRepoRoot() -> URL {
     let fm = FileManager.default
+    let marker = "tests/ui-theme/components-registry.tsv"
     let cwd = URL(fileURLWithPath: fm.currentDirectoryPath)
-    if fm.fileExists(atPath: cwd.appendingPathComponent("DESIGN.md").path) {
+    if fm.fileExists(atPath: cwd.appendingPathComponent(marker).path) {
         return cwd
     }
     let filePath = #filePath
@@ -12,11 +13,232 @@ private func uiThemeRepoRoot() -> URL? {
             .deletingLastPathComponent() // macos/Tests
             .deletingLastPathComponent() // macos
             .deletingLastPathComponent() // repo root
-        if fm.fileExists(atPath: root.appendingPathComponent("DESIGN.md").path) {
+        if fm.fileExists(atPath: root.appendingPathComponent(marker).path) {
             return root
         }
     }
-    return nil
+    preconditionFailure("Unable to locate repo root containing \(marker) (cwd=\(cwd.path), file=\(filePath))")
+}
+
+private func parseStrictJSON(_ data: Data, context: String) -> UITheme.StrictJSONValue {
+    switch UITheme.StrictJSONParser.parse(data) {
+    case .success(let value):
+        return value
+    case .failure(let err):
+        preconditionFailure("Failed to parse JSON (\(context)): \(err)")
+    }
+}
+
+private func jsonObjectMap(_ value: UITheme.StrictJSONValue, context: String) -> [String: UITheme.StrictJSONValue] {
+    guard case .object(let pairs) = value else {
+        preconditionFailure("Expected JSON object at \(context)")
+    }
+    var map: [String: UITheme.StrictJSONValue] = [:]
+    map.reserveCapacity(pairs.count)
+    for (k, v) in pairs {
+        map[k] = v
+    }
+    return map
+}
+
+private func jsonStringValue(_ value: UITheme.StrictJSONValue, context: String) -> String {
+    guard case .string(let s) = value else {
+        preconditionFailure("Expected JSON string at \(context)")
+    }
+    return s
+}
+
+private func jsonBoolValue(_ value: UITheme.StrictJSONValue, context: String) -> Bool {
+    guard case .bool(let b) = value else {
+        preconditionFailure("Expected JSON bool at \(context)")
+    }
+    return b
+}
+
+private func jsonDoubleValue(_ value: UITheme.StrictJSONValue, context: String) -> Double {
+    guard case .number(_, let d, _, _) = value else {
+        preconditionFailure("Expected JSON number at \(context)")
+    }
+    return d
+}
+
+private func jsonIntValue(_ value: UITheme.StrictJSONValue, context: String) -> Int {
+    guard case .number(_, _, let isInt, let iv) = value, isInt, let i = iv else {
+        preconditionFailure("Expected JSON integer at \(context)")
+    }
+    return i
+}
+
+private func jsonStringArray(_ value: UITheme.StrictJSONValue, context: String) -> [String] {
+    guard case .array(let items) = value else {
+        preconditionFailure("Expected JSON array at \(context)")
+    }
+    return items.enumerated().map { idx, item in
+        jsonStringValue(item, context: "\(context)[\(idx)]")
+    }
+}
+
+private func assertNear(_ lhs: Double, _ rhs: Double, _ context: String, eps: Double = 1e-9) {
+    precondition(abs(lhs - rhs) <= eps, "Numeric mismatch (\(context)): expected \(rhs), got \(lhs)")
+}
+
+private func assertSnapshotToken(
+    _ snap: UITheme.ThemeSnapshot,
+    key: String,
+    expected: UITheme.StrictJSONValue,
+    context: String
+) {
+    let ctx = "\(context).tokens.\(key)"
+    if key.hasPrefix("color.") {
+        guard let colorKey = UITheme.ColorTokenKey(rawValue: key) else {
+            preconditionFailure("Unknown color token key in snapshot fixture: \(ctx)")
+        }
+        let expectedHex = jsonStringValue(expected, context: ctx)
+        precondition(snap.palette[colorKey].hexRGBA == expectedHex,
+                     "Color mismatch (\(ctx)): expected \(expectedHex), got \(snap.palette[colorKey].hexRGBA)")
+        return
+    }
+    if key == "motion.feedback" {
+        let exp = jsonIntValue(expected, context: ctx)
+        precondition(snap.common.motionFeedback == exp, "Mismatch (\(ctx)): expected \(exp), got \(snap.common.motionFeedback)")
+        return
+    }
+    if key == "motion.transition" {
+        let exp = jsonIntValue(expected, context: ctx)
+        precondition(snap.common.motionTransition == exp, "Mismatch (\(ctx)): expected \(exp), got \(snap.common.motionTransition)")
+        return
+    }
+    if key == "motion.feedback.saved" {
+        let exp = jsonIntValue(expected, context: ctx)
+        precondition(snap.savedMotionFeedback == exp, "Mismatch (\(ctx)): expected \(exp), got \(snap.savedMotionFeedback)")
+        return
+    }
+    if key == "motion.transition.saved" {
+        let exp = jsonIntValue(expected, context: ctx)
+        precondition(snap.savedMotionTransition == exp, "Mismatch (\(ctx)): expected \(exp), got \(snap.savedMotionTransition)")
+        return
+    }
+    if key.hasPrefix("type.") {
+        let parts = key.split(separator: ".").map(String.init)
+        guard parts.count == 3 else {
+            preconditionFailure("Malformed type token assertion key: \(ctx)")
+        }
+        let fontKey = "$\(parts[0]).\(parts[1])"
+        guard let spec = snap.font(for: fontKey) else {
+            preconditionFailure("Unknown font token \(fontKey) at \(ctx)")
+        }
+        switch parts[2] {
+        case "family":
+            let exp = jsonStringValue(expected, context: ctx)
+            precondition(spec.family.rawValue == exp, "Mismatch (\(ctx)): expected \(exp), got \(spec.family.rawValue)")
+        case "size":
+            assertNear(spec.size, jsonDoubleValue(expected, context: ctx), ctx)
+        case "weight":
+            let exp = jsonIntValue(expected, context: ctx)
+            precondition(spec.weight == exp, "Mismatch (\(ctx)): expected \(exp), got \(spec.weight)")
+        case "tabular":
+            let exp = jsonBoolValue(expected, context: ctx)
+            precondition(spec.tabular == exp, "Mismatch (\(ctx)): expected \(exp), got \(spec.tabular)")
+        default:
+            preconditionFailure("Unknown type field '\(parts[2])' at \(ctx)")
+        }
+        return
+    }
+    if key.hasPrefix("material.") {
+        guard let actual = snap.material(for: "$\(key)") else {
+            preconditionFailure("Unknown material token at \(ctx)")
+        }
+        let exp = jsonStringValue(expected, context: ctx)
+        precondition(actual.rawValue == exp, "Mismatch (\(ctx)): expected \(exp), got \(actual.rawValue)")
+        return
+    }
+    if key.hasPrefix("radius.") || key.hasPrefix("space.") || key.hasPrefix("stroke.") {
+        guard let actual = snap.metric(for: "$\(key)") else {
+            preconditionFailure("Unknown metric token at \(ctx)")
+        }
+        assertNear(actual, jsonDoubleValue(expected, context: ctx), ctx)
+        return
+    }
+    if key == "icon.family" {
+        let exp = jsonStringValue(expected, context: ctx)
+        precondition(snap.common.iconFamily.rawValue == exp, "Mismatch (\(ctx)): expected \(exp), got \(snap.common.iconFamily.rawValue)")
+        return
+    }
+    preconditionFailure("Unhandled snapshot token assertion key: \(ctx)")
+}
+
+private func assertComponentSlotValue(
+    _ resolved: UITheme.ResolvedComponentSlots,
+    key: String,
+    expected: UITheme.StrictJSONValue,
+    context: String
+) {
+    let ctx = "\(context).\(key)"
+    switch key {
+    case "fill":
+        let exp = jsonStringValue(expected, context: ctx)
+        precondition(resolved.fill?.hexRGBA == exp, "Mismatch (\(ctx)): expected \(exp), got \(resolved.fill?.hexRGBA ?? "<nil>")")
+    case "text":
+        let exp = jsonStringValue(expected, context: ctx)
+        precondition(resolved.text?.hexRGBA == exp, "Mismatch (\(ctx)): expected \(exp), got \(resolved.text?.hexRGBA ?? "<nil>")")
+    case "detail":
+        let exp = jsonStringValue(expected, context: ctx)
+        precondition(resolved.detail?.hexRGBA == exp, "Mismatch (\(ctx)): expected \(exp), got \(resolved.detail?.hexRGBA ?? "<nil>")")
+    case "line":
+        let exp = jsonStringValue(expected, context: ctx)
+        precondition(resolved.line?.hexRGBA == exp, "Mismatch (\(ctx)): expected \(exp), got \(resolved.line?.hexRGBA ?? "<nil>")")
+    case "track":
+        let exp = jsonStringValue(expected, context: ctx)
+        precondition(resolved.track?.hexRGBA == exp, "Mismatch (\(ctx)): expected \(exp), got \(resolved.track?.hexRGBA ?? "<nil>")")
+    case "indicator":
+        let exp = jsonStringValue(expected, context: ctx)
+        precondition(resolved.indicator?.hexRGBA == exp, "Mismatch (\(ctx)): expected \(exp), got \(resolved.indicator?.hexRGBA ?? "<nil>")")
+    case "mark":
+        let exp = jsonStringValue(expected, context: ctx)
+        precondition(resolved.mark?.hexRGBA == exp, "Mismatch (\(ctx)): expected \(exp), got \(resolved.mark?.hexRGBA ?? "<nil>")")
+    case "gap":
+        guard let actual = resolved.gap else { preconditionFailure("Nil gap at \(ctx)") }
+        assertNear(actual, jsonDoubleValue(expected, context: ctx), ctx)
+    case "radius":
+        guard let actual = resolved.radius else { preconditionFailure("Nil radius at \(ctx)") }
+        assertNear(actual, jsonDoubleValue(expected, context: ctx), ctx)
+    case "stroke":
+        guard let actual = resolved.stroke else { preconditionFailure("Nil stroke at \(ctx)") }
+        assertNear(actual, jsonDoubleValue(expected, context: ctx), ctx)
+    case "material":
+        let exp = jsonStringValue(expected, context: ctx)
+        precondition(resolved.material?.rawValue == exp, "Mismatch (\(ctx)): expected \(exp), got \(resolved.material?.rawValue ?? "<nil>")")
+    case "icons":
+        let exp = jsonStringValue(expected, context: ctx)
+        precondition(resolved.icons?.rawValue == exp, "Mismatch (\(ctx)): expected \(exp), got \(resolved.icons?.rawValue ?? "<nil>")")
+    case "duration":
+        let exp = jsonIntValue(expected, context: ctx)
+        precondition(resolved.duration == exp, "Mismatch (\(ctx)): expected \(exp), got \(String(describing: resolved.duration))")
+    default:
+        if key.hasPrefix("valueFont.") || key.hasPrefix("labelFont.") {
+            let parts = key.split(separator: ".").map(String.init)
+            guard parts.count == 2 else { preconditionFailure("Malformed font slot key \(ctx)") }
+            let specOpt = parts[0] == "valueFont" ? resolved.valueFont : resolved.labelFont
+            guard let spec = specOpt else { preconditionFailure("Nil \(parts[0]) at \(ctx)") }
+            switch parts[1] {
+            case "family":
+                let exp = jsonStringValue(expected, context: ctx)
+                precondition(spec.family.rawValue == exp, "Mismatch (\(ctx)): expected \(exp), got \(spec.family.rawValue)")
+            case "size":
+                assertNear(spec.size, jsonDoubleValue(expected, context: ctx), ctx)
+            case "weight":
+                let exp = jsonIntValue(expected, context: ctx)
+                precondition(spec.weight == exp, "Mismatch (\(ctx)): expected \(exp), got \(spec.weight)")
+            case "tabular":
+                let exp = jsonBoolValue(expected, context: ctx)
+                precondition(spec.tabular == exp, "Mismatch (\(ctx)): expected \(exp), got \(spec.tabular)")
+            default:
+                preconditionFailure("Unknown font slot field '\(parts[1])' at \(ctx)")
+            }
+        } else {
+            preconditionFailure("Unhandled component slot assertion key: \(ctx)")
+        }
+    }
 }
 
 private func expectThemeError(
@@ -152,6 +374,25 @@ func runUIThemeTests() {
         precondition(T.concentricRadius(outer: 26, inset: 14) == 12)
         precondition(T.concentricRadius(outer: 10, inset: 14) == 0)
         precondition(T.concentricRadius(outer: 0, inset: 5) == 0)
+
+        // Cross-platform RGBA hex <-> ARGB32 exact conversion parity
+        let argbVectors: [(String, String, UInt32, UInt32)] = [
+            ("#FFFFFFE6", "#FFFFFFE6", 0xE6FFFFFF, 0xFFFFFF),
+            ("#111114EB", "#111114EB", 0xEB111114, 0x111114),
+            ("#1A9E6FFF", "#1A9E6FFF", 0xFF1A9E6F, 0x1A9E6F),
+            ("#D9480FFF", "#D9480FFF", 0xFFD9480F, 0xD9480F),
+            ("#0000005C", "#0000005C", 0x5C000000, 0x000000),
+            ("#1a9e6fff", "#1A9E6FFF", 0xFF1A9E6F, 0x1A9E6F),
+            ("#0000005c", "#0000005C", 0x5C000000, 0x000000),
+        ]
+        for (input, expectedHex, expectedARGB, expectedRGB24) in argbVectors {
+            guard let col = T.ColorValue(hex: input) else {
+                preconditionFailure("Failed to parse hex color \(input)")
+            }
+            precondition(col.hexRGBA == expectedHex, "hexRGBA mismatch for \(input): got \(col.hexRGBA)")
+            precondition(col.argb32 == expectedARGB, "argb32 mismatch for \(input): expected \(String(format: "0x%08X", expectedARGB)), got \(String(format: "0x%08X", col.argb32))")
+            precondition(col.rgb24 == expectedRGB24, "rgb24 mismatch for \(input)")
+        }
     }
 
     // MARK: - 3. Resolution: liquid-glass, hybrid-neumorphism, quiet-ink, source-space, zero-values
@@ -849,6 +1090,44 @@ func runUIThemeTests() {
         _ = prefCoord.apply(themeId: "hybrid-neumorphism", appearance: .dark)
         let savedRecord = prefs.read()
         precondition(savedRecord?.active.themeId == "hybrid-neumorphism" && savedRecord?.active.appearance == .dark)
+
+        // Isolated UserDefaults zero-write guarantee: preview switching, appearance toggles, corrupt candidate rejection
+        let zeroSuite = "MiDisplayUIThemeZeroWrite." + UUID().uuidString
+        let zeroDefaults = UserDefaults(suiteName: zeroSuite)!
+        defer { zeroDefaults.removePersistentDomain(forName: zeroSuite) }
+        let zeroPrefs = UITransition.Preferences(defaults: zeroDefaults)
+        var zeroPersistWrites = 0
+        let basePersist = T.Coordinator.makePreferencesPersistHandler(preferences: zeroPrefs)
+        let zeroCoord = T.Coordinator(
+            catalog: .defaultBuiltin(),
+            environment: T.Environment(systemMode: .light),
+            persistHandler: { rec in
+                zeroPersistWrites += 1
+                return basePersist(rec)
+            }
+        )
+        precondition(zeroCoord.startPreview(themeId: "hybrid-neumorphism", mode: .light) != nil)
+        precondition(zeroCoord.setPreviewMode(.dark)?.resolvedMode == .dark)
+        precondition(zeroCoord.setPreviewMode(.light)?.resolvedMode == .light)
+        zeroCoord.updateEnvironment(T.Environment(systemMode: .dark))
+        precondition(zeroCoord.active.resolvedMode == .dark)
+        zeroCoord.updateEnvironment(T.Environment(systemMode: .light))
+        precondition(zeroCoord.active.resolvedMode == .light)
+        if case .failed = zeroCoord.apply(candidateJSON: Data("{not-json".utf8)) {} else {
+            preconditionFailure("Expected corrupt JSON failure in zero-write test")
+        }
+        if case .failed = zeroCoord.apply(candidateJSON: Data("{\"schemaVersion\":99}".utf8)) {} else {
+            preconditionFailure("Expected bad schema failure in zero-write test")
+        }
+        if case .failure = zeroCoord.beginRequest(candidateJSON: Data("{\"id\":\"Bad\"}".utf8)) {} else {
+            preconditionFailure("Expected bad beginRequest failure in zero-write test")
+        }
+        zeroCoord.closePreview()
+        precondition(zeroPersistWrites == 0, "Expected 0 persistence writes, got \(zeroPersistWrites)")
+        precondition(zeroPrefs.read() == nil, "UserDefaults must contain no theme record after preview/env/corrupt ops")
+        precondition(zeroDefaults.object(forKey: UITransition.Preferences.key) == nil)
+        precondition((zeroDefaults.persistentDomain(forName: zeroSuite) ?? [:]).isEmpty)
+        precondition(zeroCoord.active.themeId == "liquid-glass")
     }
 
     // MARK: - 6. D14 Forward-Looking Slots & PreviewLaunchMode
@@ -973,48 +1252,320 @@ func runUIThemeTests() {
         precondition(button.activateViaKeyboard() == true && clicks == 2)
     }
 
-    // MARK: - 8. Optional Workspace Theme & Fixture Verification (When Present)
+    // MARK: - 8. Mandatory Shared Cross-Platform Fixture Parity Gates
 
-    if let root = uiThemeRepoRoot() {
+    do {
+        let root = requireUIThemeRepoRoot()
         let fm = FileManager.default
-        let themesDir = root.appendingPathComponent("themes")
-        if fm.fileExists(atPath: themesDir.path) {
-            let catalog = T.Catalog.defaultBuiltin()
-            let (loaded, errors) = catalog.loadDirectory(at: themesDir, appVersion: T.SemVer(2, 8, 0))
-            precondition(errors.isEmpty, "Workspace themes/ validation errors: \(errors)")
-            for def in loaded {
-                let snapLight = T.Resolver.resolve(definition: def, appearance: .light)
-                let snapDark = T.Resolver.resolve(definition: def, appearance: .dark)
-                for key in T.ColorTokenKey.allCases {
-                    precondition(!snapLight.palette[key].isBannedDesignBlue)
-                    precondition(!snapDark.palette[key].isBannedDesignBlue)
-                }
-            }
-        }
         let uiThemeFixturesDir = root.appendingPathComponent("tests/ui-theme")
-        if fm.fileExists(atPath: uiThemeFixturesDir.path) {
-            let validDir = uiThemeFixturesDir.appendingPathComponent("valid")
-            if let files = try? fm.contentsOfDirectory(at: validDir, includingPropertiesForKeys: nil) {
-                for url in files where url.pathExtension == "json" && url.lastPathComponent != "expected-snapshots.json" {
-                    let data = try! Data(contentsOf: url)
-                    let isBuiltinRef = (url.lastPathComponent == "liquid-glass.json")
-                    let res = T.Validator.validate(data: data, allowBuiltinID: isBuiltinRef, appVersion: T.SemVer(2, 8, 0))
-                    if case .failure(let err) = res {
-                        preconditionFailure("Valid fixture \(url.lastPathComponent) failed: \(err)")
-                    }
+        let validDir = uiThemeFixturesDir.appendingPathComponent("valid")
+        let invalidDir = uiThemeFixturesDir.appendingPathComponent("invalid")
+
+        // 8a. 63-component registry TSV full row-by-row parity
+        let regURL = uiThemeFixturesDir.appendingPathComponent("components-registry.tsv")
+        precondition(fm.fileExists(atPath: regURL.path), "Missing \(regURL.path)")
+        let regContent = try! String(contentsOf: regURL, encoding: .utf8)
+        let regLines = regContent
+            .split(whereSeparator: { $0 == "\n" || $0 == "\r" })
+            .map(String.init)
+        precondition(regLines.count == 64, "Expected header + 63 rows in components-registry.tsv, got \(regLines.count)")
+        precondition(regLines[0] == "component_id\tgroup\topen_slots", "Unexpected TSV header: \(regLines[0])")
+
+        var seenComponents = Set<T.ComponentID>()
+        for (idx, line) in regLines.dropFirst().enumerated() {
+            let cols = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+            precondition(cols.count == 3, "Row \(idx + 2) expected 3 columns, got \(cols.count)")
+            guard let compID = T.ComponentID(rawValue: cols[0]) else {
+                preconditionFailure("Row \(idx + 2) unknown component_id '\(cols[0])'")
+            }
+            precondition(seenComponents.insert(compID).inserted, "Duplicate component_id '\(cols[0])' in registry TSV")
+            guard let group = T.StyleGroup(rawValue: cols[1]) else {
+                preconditionFailure("Row \(idx + 2) unknown group '\(cols[1])'")
+            }
+            precondition(
+                T.Registry.styleGroup(for: compID) == group,
+                "Group mismatch for \(compID.rawValue): tsv=\(group.rawValue), engine=\(T.Registry.styleGroup(for: compID).rawValue)"
+            )
+            let slotTokens = cols[2].split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+            var tsvSlots = Set<T.Slot>()
+            for tok in slotTokens {
+                guard let slot = T.Slot(rawValue: tok) else {
+                    preconditionFailure("Row \(idx + 2) unknown slot '\(tok)' for \(compID.rawValue)")
+                }
+                precondition(tsvSlots.insert(slot).inserted, "Duplicate slot '\(tok)' for \(compID.rawValue)")
+            }
+            let engineSlots = T.Registry.openSlots(for: compID)
+            precondition(
+                tsvSlots == engineSlots,
+                "open_slots mismatch for \(compID.rawValue): tsv=\(tsvSlots.map(\.rawValue).sorted()), engine=\(engineSlots.map(\.rawValue).sorted())"
+            )
+        }
+        precondition(seenComponents.count == 63, "Registry TSV must cover all 63 components")
+
+        // 8b. Built-in compile-time themes vs themes/*.json 100% numeric equivalence across 5 environments
+        let themesDir = root.appendingPathComponent("themes")
+        precondition(fm.fileExists(atPath: themesDir.path), "Missing \(themesDir.path)")
+        let catalog = T.Catalog.defaultBuiltin()
+        let (loadedThemes, themeErrors) = catalog.loadDirectory(at: themesDir, appVersion: T.SemVer(2, 8, 0))
+        precondition(themeErrors.isEmpty, "Workspace themes/ validation errors: \(themeErrors)")
+        for def in loadedThemes {
+            let snapLight = T.Resolver.resolve(definition: def, appearance: .light)
+            let snapDark = T.Resolver.resolve(definition: def, appearance: .dark)
+            for key in T.ColorTokenKey.allCases {
+                precondition(!snapLight.palette[key].isBannedDesignBlue)
+                precondition(!snapDark.palette[key].isBannedDesignBlue)
+            }
+        }
+
+        let parityEnvs: [(String, T.Environment)] = [
+            ("light", T.Environment(systemMode: .light)),
+            ("dark", T.Environment(systemMode: .dark)),
+            ("highContrast", T.Environment(systemMode: .light, highContrast: true)),
+            ("reduceTransparency", T.Environment(systemMode: .light, reduceTransparency: true)),
+            ("reduceMotion", T.Environment(systemMode: .light, reduceMotion: true)),
+        ]
+        let keyComponents: [T.ComponentID] = [
+            .base01, .base02, .base04, .base05, .base06, .base11, .display04, .shell02, .audio09
+        ]
+        let builtinParityPairs: [(String, Bool, T.ThemeDefinition)] = [
+            ("liquid-glass", true, T.BuiltinThemes.liquidGlass),
+            ("hybrid-neumorphism", false, T.BuiltinThemes.hybridNeumorphism),
+        ]
+        for (themeID, allowBuiltin, builtinDef) in builtinParityPairs {
+            let manifestURL = themesDir.appendingPathComponent(themeID).appendingPathComponent("theme.json")
+            precondition(fm.fileExists(atPath: manifestURL.path), "Missing \(manifestURL.path)")
+            let data = try! Data(contentsOf: manifestURL)
+            let diskDef: T.ThemeDefinition
+            switch T.Validator.validate(data: data, expectedDirectoryID: themeID, allowBuiltinID: allowBuiltin, appVersion: T.SemVer(2, 8, 0)) {
+            case .success(let def): diskDef = def
+            case .failure(let err): preconditionFailure("Failed to validate \(manifestURL.path): \(err)")
+            }
+            for (envName, env) in parityEnvs {
+                let diskSnap = T.Resolver.resolve(definition: diskDef, appearance: .system, environment: env)
+                let builtinSnap = T.Resolver.resolve(definition: builtinDef, appearance: .system, environment: env)
+                for key in T.ColorTokenKey.allCases {
+                    precondition(
+                        diskSnap.palette[key] == builtinSnap.palette[key],
+                        "Color parity mismatch \(themeID) [\(envName)] \(key.rawValue): disk=\(diskSnap.palette[key].hexRGBA), builtin=\(builtinSnap.palette[key].hexRGBA)"
+                    )
+                }
+                precondition(diskSnap.common == builtinSnap.common, "Common tokens mismatch \(themeID) [\(envName)]")
+                precondition(diskSnap.savedMotionFeedback == builtinSnap.savedMotionFeedback)
+                precondition(diskSnap.savedMotionTransition == builtinSnap.savedMotionTransition)
+                for comp in keyComponents {
+                    precondition(
+                        diskSnap.resolvedSlots(for: comp) == builtinSnap.resolvedSlots(for: comp),
+                        "Component slot parity mismatch \(themeID) [\(envName)] \(comp.rawValue)"
+                    )
                 }
             }
-            let invalidDir = uiThemeFixturesDir.appendingPathComponent("invalid")
-            if let files = try? fm.contentsOfDirectory(at: invalidDir, includingPropertiesForKeys: nil) {
-                for url in files where url.pathExtension == "json" {
-                    let data = try! Data(contentsOf: url)
-                    let res = T.Validator.validate(data: data, allowBuiltinID: false, appVersion: T.SemVer(2, 8, 0))
-                    if case .success(let def) = res {
-                        preconditionFailure("Invalid fixture \(url.lastPathComponent) unexpectedly succeeded as \(def.id)")
+        }
+
+        // 8c. All 5 valid fixtures explicitly present and valid
+        let requiredValidFixtures = ["liquid-glass", "hybrid-neumorphism", "quiet-ink", "source-space", "zero-values"]
+        var validDefs: [String: T.ThemeDefinition] = [:]
+        for name in requiredValidFixtures {
+            let url = validDir.appendingPathComponent("\(name).json")
+            precondition(fm.fileExists(atPath: url.path), "Missing valid fixture \(url.path)")
+            let data = try! Data(contentsOf: url)
+            let isBuiltinRef = (name == "liquid-glass")
+            switch T.Validator.validate(data: data, allowBuiltinID: isBuiltinRef, appVersion: T.SemVer(2, 8, 0)) {
+            case .success(let def): validDefs[name] = def
+            case .failure(let err): preconditionFailure("Valid fixture \(name).json failed: \(err)")
+            }
+        }
+
+        // 8d. Data-driven expected-snapshots.json verification
+        let expectedURL = validDir.appendingPathComponent("expected-snapshots.json")
+        precondition(fm.fileExists(atPath: expectedURL.path), "Missing \(expectedURL.path)")
+        let expectedRoot = jsonObjectMap(parseStrictJSON(try! Data(contentsOf: expectedURL), context: "expected-snapshots.json"), context: "expected-snapshots")
+        precondition(jsonIntValue(expectedRoot["schemaVersion"]!, context: "expected-snapshots.schemaVersion") == 1)
+        precondition(jsonStringValue(expectedRoot["colorFormat"]!, context: "expected-snapshots.colorFormat") == "uppercase-srgb-rrggbbaa")
+        let scenarioGroups = jsonObjectMap(expectedRoot["scenarios"]!, context: "expected-snapshots.scenarios")
+        precondition(!scenarioGroups.isEmpty)
+
+        var scenarioCount = 0
+        for groupName in scenarioGroups.keys.sorted() {
+            let scenarios = jsonObjectMap(scenarioGroups[groupName]!, context: "scenarios.\(groupName)")
+            for scenarioName in scenarios.keys.sorted() {
+                scenarioCount += 1
+                let ctx = "scenarios.\(groupName).\(scenarioName)"
+                let sc = jsonObjectMap(scenarios[scenarioName]!, context: ctx)
+                let allowedScenarioKeys: Set<String> = [
+                    "theme", "mode", "environment", "tokens", "components",
+                    "component", "inputStates", "excludedStates", "expected",
+                    "constraints", "darkFallback"
+                ]
+                for k in sc.keys {
+                    precondition(allowedScenarioKeys.contains(k), "Unhandled scenario key '\(k)' at \(ctx)")
+                }
+
+                let themeName = jsonStringValue(sc["theme"]!, context: "\(ctx).theme")
+                guard let def = validDefs[themeName] else {
+                    preconditionFailure("Scenario \(ctx) references missing valid fixture '\(themeName)'")
+                }
+                let modeStr = jsonStringValue(sc["mode"]!, context: "\(ctx).mode")
+                guard let resolvedMode = T.ResolvedMode(rawValue: modeStr) else {
+                    preconditionFailure("Invalid mode '\(modeStr)' at \(ctx)")
+                }
+                let appearance: T.AppearanceMode = (resolvedMode == .light) ? .light : .dark
+                let envMap = jsonObjectMap(sc["environment"]!, context: "\(ctx).environment")
+                let env = T.Environment(
+                    systemMode: resolvedMode,
+                    highContrast: jsonBoolValue(envMap["highContrast"]!, context: "\(ctx).environment.highContrast"),
+                    reduceTransparency: jsonBoolValue(envMap["reduceTransparency"]!, context: "\(ctx).environment.reduceTransparency"),
+                    reduceMotion: jsonBoolValue(envMap["reduceMotion"]!, context: "\(ctx).environment.reduceMotion"),
+                    supportsGlass: jsonBoolValue(envMap["supportsGlass"]!, context: "\(ctx).environment.supportsGlass")
+                )
+                let snap = T.Resolver.resolve(definition: def, appearance: appearance, environment: env)
+                precondition(snap.resolvedMode == resolvedMode)
+
+                if let tokensVal = sc["tokens"] {
+                    let tokens = jsonObjectMap(tokensVal, context: "\(ctx).tokens")
+                    for key in tokens.keys.sorted() {
+                        assertSnapshotToken(snap, key: key, expected: tokens[key]!, context: ctx)
+                    }
+                }
+
+                if let compsVal = sc["components"] {
+                    let comps = jsonObjectMap(compsVal, context: "\(ctx).components")
+                    for compName in comps.keys.sorted() {
+                        guard let compID = T.ComponentID(rawValue: compName) else {
+                            preconditionFailure("Unknown component '\(compName)' at \(ctx).components")
+                        }
+                        let stateCases = jsonObjectMap(comps[compName]!, context: "\(ctx).components.\(compName)")
+                        for caseName in stateCases.keys.sorted() {
+                            let caseCtx = "\(ctx).components.\(compName).\(caseName)"
+                            let caseMap = jsonObjectMap(stateCases[caseName]!, context: caseCtx)
+                            var stateSet = Set<T.ControlState>()
+                            if let statesVal = caseMap["states"] {
+                                for s in jsonStringArray(statesVal, context: "\(caseCtx).states") {
+                                    guard let st = T.ControlState(rawValue: s) else {
+                                        preconditionFailure("Unknown control state '\(s)' at \(caseCtx)")
+                                    }
+                                    stateSet.insert(st)
+                                }
+                            } else if caseName != "normal" {
+                                for s in caseName.split(separator: "+").map(String.init) {
+                                    guard let st = T.ControlState(rawValue: s) else {
+                                        preconditionFailure("Unknown control state '\(s)' in key '\(caseName)' at \(caseCtx)")
+                                    }
+                                    stateSet.insert(st)
+                                }
+                            }
+                            let resolved = snap.resolvedSlots(for: compID, activeStates: stateSet)
+                            for key in caseMap.keys.sorted() where key != "states" {
+                                assertComponentSlotValue(resolved, key: key, expected: caseMap[key]!, context: caseCtx)
+                            }
+                        }
+                    }
+                }
+
+                if let singleCompVal = sc["component"] {
+                    let compName = jsonStringValue(singleCompVal, context: "\(ctx).component")
+                    guard let compID = T.ComponentID(rawValue: compName) else {
+                        preconditionFailure("Unknown component '\(compName)' at \(ctx)")
+                    }
+                    let inputStateNames = jsonStringArray(sc["inputStates"]!, context: "\(ctx).inputStates")
+                    let excludedStateNames = jsonStringArray(sc["excludedStates"]!, context: "\(ctx).excludedStates")
+                    var inputStates = Set<T.ControlState>()
+                    for s in inputStateNames {
+                        guard let st = T.ControlState(rawValue: s) else {
+                            preconditionFailure("Unknown inputState '\(s)' at \(ctx)")
+                        }
+                        inputStates.insert(st)
+                    }
+                    let resolved = snap.resolvedSlots(for: compID, activeStates: inputStates)
+                    for ex in excludedStateNames {
+                        guard let st = T.ControlState(rawValue: ex) else {
+                            preconditionFailure("Unknown excludedState '\(ex)' at \(ctx)")
+                        }
+                        precondition(!resolved.effectiveStates.contains(st), "State '\(ex)' must be masked out at \(ctx)")
+                    }
+                    if inputStates.contains(.disabled) {
+                        precondition(resolved.effectiveStates.contains(.disabled), "disabled must remain active at \(ctx)")
+                    }
+                    let expectedSlots = jsonObjectMap(sc["expected"]!, context: "\(ctx).expected")
+                    for key in expectedSlots.keys.sorted() {
+                        assertComponentSlotValue(resolved, key: key, expected: expectedSlots[key]!, context: "\(ctx).expected")
+                    }
+                }
+
+                if let constraintsVal = sc["constraints"] {
+                    let constraints = jsonObjectMap(constraintsVal, context: "\(ctx).constraints")
+                    for key in constraints.keys.sorted() {
+                        let cCtx = "\(ctx).constraints.\(key)"
+                        switch key {
+                        case "stroke.thin.min":
+                            let minVal = jsonDoubleValue(constraints[key]!, context: cCtx)
+                            precondition(snap.common.strokeThin >= minVal, "Expected stroke.thin >= \(minVal), got \(snap.common.strokeThin)")
+                        case "stroke.focus.min":
+                            let minVal = jsonDoubleValue(constraints[key]!, context: cCtx)
+                            precondition(snap.common.strokeFocus >= minVal, "Expected stroke.focus >= \(minVal), got \(snap.common.strokeFocus)")
+                        case "color.glassFallback.opaque":
+                            let requireOpaque = jsonBoolValue(constraints[key]!, context: cCtx)
+                            if requireOpaque {
+                                precondition(snap.palette.glassFallback.a == 0xFF, "Expected opaque glassFallback at \(cCtx), got \(snap.palette.glassFallback.hexRGBA)")
+                            }
+                        default:
+                            preconditionFailure("Unhandled constraint key '\(key)' at \(ctx)")
+                        }
+                    }
+                }
+
+                if let darkFallbackVal = sc["darkFallback"] {
+                    var darkEnv = env
+                    darkEnv.systemMode = .dark
+                    let darkSnap = T.Resolver.resolve(definition: def, appearance: .dark, environment: darkEnv)
+                    let dfTokens = jsonObjectMap(darkFallbackVal, context: "\(ctx).darkFallback")
+                    for key in dfTokens.keys.sorted() {
+                        assertSnapshotToken(darkSnap, key: key, expected: dfTokens[key]!, context: "\(ctx).darkFallback")
                     }
                 }
             }
         }
+        precondition(scenarioCount == 14, "Expected 14 snapshot scenarios across 4 themes, got \(scenarioCount)")
+
+        // 8e. invalid/manifest.tsv full 27-row exact field path assertions (+ zero orphan fixtures)
+        let manifestURL = invalidDir.appendingPathComponent("manifest.tsv")
+        precondition(fm.fileExists(atPath: manifestURL.path), "Missing \(manifestURL.path)")
+        let manifestContent = try! String(contentsOf: manifestURL, encoding: .utf8)
+        let manifestLines = manifestContent
+            .split(whereSeparator: { $0 == "\n" || $0 == "\r" })
+            .map(String.init)
+        precondition(manifestLines.count == 28, "Expected header + 27 rows in invalid/manifest.tsv, got \(manifestLines.count)")
+        precondition(manifestLines[0] == "file\texpected_path\texpected_category", "Unexpected invalid manifest header: \(manifestLines[0])")
+
+        var listedInvalidFiles = Set<String>()
+        for (idx, line) in manifestLines.dropFirst().enumerated() {
+            let cols = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+            precondition(cols.count == 3, "invalid/manifest.tsv row \(idx + 2) expected 3 columns")
+            let filename = cols[0]
+            let expectedPath = cols[1]
+            precondition(listedInvalidFiles.insert(filename).inserted, "Duplicate manifest entry '\(filename)'")
+            let fileURL = invalidDir.appendingPathComponent(filename)
+            precondition(fm.fileExists(atPath: fileURL.path), "Missing invalid fixture \(fileURL.path)")
+            let data = try! Data(contentsOf: fileURL)
+            switch T.Validator.validate(data: data, allowBuiltinID: false, appVersion: T.SemVer(2, 8, 0)) {
+            case .success(let def):
+                preconditionFailure("Invalid fixture \(filename) unexpectedly succeeded as \(def.id)")
+            case .failure(let err):
+                precondition(
+                    err.path == expectedPath,
+                    "Path mismatch for invalid/\(filename): expected '\(expectedPath)', got '\(err.path)' (cat=\(err.category.rawValue), msg=\(err.message))"
+                )
+            }
+        }
+        precondition(listedInvalidFiles.count == 27)
+        let diskInvalidJSONs = Set(
+            (try! fm.contentsOfDirectory(at: invalidDir, includingPropertiesForKeys: nil))
+                .filter { $0.pathExtension == "json" }
+                .map(\.lastPathComponent)
+        )
+        precondition(
+            diskInvalidJSONs == listedInvalidFiles,
+            "Mismatch between invalid/*.json on disk and manifest.tsv: diskOnly=\(diskInvalidJSONs.subtracting(listedInvalidFiles)), manifestOnly=\(listedInvalidFiles.subtracting(diskInvalidJSONs))"
+        )
     }
 
     print("UITheme Swift tests passed")
