@@ -200,6 +200,9 @@ final class MonitorController: ObservableObject, Identifiable {
         lastKnownVolume >= 0
     }
 
+    var hasKnownBacklight: Bool { lastKnownBacklight >= 0 }
+    var knownBacklight: Int? { lastKnownBacklight >= 0 ? Int(backlight.rounded()) : nil }
+
     var canHandleVolumeKey: Bool {
         guard let active = activeTransport else { return false }
         return active == .adb || lastKnownVolume >= 0
