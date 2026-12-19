@@ -245,7 +245,7 @@ pub(crate) struct AudioControlState {
     pub last_fsm: Option<SyncFsmOutput>,
     pub opus_fallback_enabled: bool,
     pumps: BTreeMap<u32, PumpAssembler>,
-    rx_pipelines: BTreeMap<(u32, u8), AdaptiveAudioRx>,
+    rx_pipelines: BTreeMap<(u32, u32, u8), AdaptiveAudioRx>,
     rx_scratch: DecodedAudioFrames,
     calib: CalibrationSession,
     calibrator: AcousticCalibrator,
@@ -1117,7 +1117,7 @@ impl CoreRuntime {
                 }
 
                 let inner = &mut *guard;
-                let rx_key = (hdr.source_host_short_id, hdr.stream_kind);
+                let rx_key = (render_slot, hdr.source_host_short_id, hdr.stream_kind);
                 let rx = match inner.audio.rx_pipelines.entry(rx_key) {
                     Entry::Occupied(e) => e.into_mut(),
                     Entry::Vacant(e) => {

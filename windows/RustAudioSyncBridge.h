@@ -598,6 +598,71 @@ namespace AudioMixer
             return md_audio_ingest_remote_packet(m_handle, renderSlot, packetPtr, packetLen, nowMonoUs);
         }
 
+        /// Splits concatenated `MDA2` datagrams emitted by `PumpLocalCapture` (supporting both
+        /// fixed-length `PCM16LE` and single-datagram variable-length `Opus` `codec_id == 1`,
+        /// matching macOS `RustAudioSyncRuntime.splitMda2Datagrams`).
+        template <typename Callback>
+        static size_t ForEachMda2Datagram(
+            const uint8_t* buffer,
+            size_t length,
+            Callback&& onPacket)
+        {
+            if (buffer == nullptr || length < 40u)
+            {
+                return 0u;
+            }
+            size_t count = 0u;
+            size_t offset = 0u;
+            while (offset + 40u <= length)
+            {
+                if (buffer[offset] != 0x4Du || buffer[offset + 1u] != 0x44u
+                    || buffer[offset + 2u] != 0x41u || buffer[offset + 3u] != 0x32u)
+                {
+                    break;
+                }
+                uint8_t const vfc = buffer[offset + 4u];
+                bool const isDtx = ((vfc >> 5u) & 0x01u) != 0u;
+                size_t const channels = static_cast<size_t>((vfc >> 2u) & 0x03u);
+                uint8_t const codecId = vfc & 0x03u;
+                if (codecId == 1u)
+                {
+                    size_t const packetLen = isDtx ? 40u : (length - offset);
+                    if (offset + packetLen > length)
+                    {
+                        break;
+                    }
+                    onPacket(buffer + offset, packetLen);
+                    offset += packetLen;
+                    ++count;
+                    if (!isDtx)
+                    {
+                        break;
+                    }
+                }
+                else if (codecId == 0u)
+                {
+                    size_t const frameSamples = (static_cast<size_t>(buffer[offset + 6u]) << 8u)
+                        | static_cast<size_t>(buffer[offset + 7u]);
+                    size_t const payloadLen = isDtx
+                        ? 0u
+                        : (frameSamples * (channels > 0u ? channels : 1u) * 2u);
+                    size_t const packetLen = 40u + payloadLen;
+                    if (offset + packetLen > length)
+                    {
+                        break;
+                    }
+                    onPacket(buffer + offset, packetLen);
+                    offset += packetLen;
+                    ++count;
+                }
+                else
+                {
+                    break;
+                }
+            }
+            return count;
+        }
+
         MdStatus StartChirpCalibration(uint32_t renderSlot) noexcept
         {
             if (m_handle == nullptr)

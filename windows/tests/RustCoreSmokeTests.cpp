@@ -845,6 +845,15 @@ namespace
         }
         Require(offset == totalBytes, "Sum of packet lengths must equal outTotalBytes");
 
+        // Verify ForEachMda2Datagram handles a variable-length single Opus datagram cleanly (P2-3).
+        size_t parsedOpusLen = 0u;
+        size_t const parsedOpusCount = RustAudioSyncBridge::ForEachMda2Datagram(
+            opusPackets[0].data(),
+            opusPackets[0].size(),
+            [&](const uint8_t* /*p*/, size_t len) { parsedOpusLen = len; });
+        Require(parsedOpusCount == 1u && parsedOpusLen == opusPackets[0].size(),
+            "ForEachMda2Datagram must extract variable-length Opus datagram verbatim");
+
         // Drop packet #2 deliberately and ingest #0, #1, #3, #4 into bridgeB.
         for (size_t i = 0; i < opusPackets.size(); ++i)
         {

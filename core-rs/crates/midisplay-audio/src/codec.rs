@@ -1739,18 +1739,31 @@ impl AdaptiveAudioRx {
     ) -> Result<(), CodecError> {
         let (hdr, sample_count) = decode_mda2_pcm16_packet(packet, &mut out.frames[0].samples)?;
         if sample_count == 0 {
-            // DTX empty heartbeat.
+            // DTX empty heartbeat: clear boundary memory (and advance seq if leaving Opus)
+            // without blocking a Phase 1 PCM16LE peer that reuses the same seq on wake-up.
+            if self.last_codec == Some(ActiveAudioCodec::OpusCelt5ms) {
+                self.last_decoded_seq = Some(hdr.seq_num);
+            }
+            self.has_last_emitted = false;
             return Ok(());
         }
 
+        let gap = self
+            .last_decoded_seq
+            .map(|last| hdr.seq_num.wrapping_sub(last) as i32)
+            .unwrap_or(1);
+
         let ch = usize::from(self.channels);
         let frames = sample_count / ch;
-        if self.last_codec == Some(ActiveAudioCodec::OpusCelt5ms)
+        if gap == 1
+            && self.last_codec == Some(ActiveAudioCodec::OpusCelt5ms)
             && self.has_last_emitted
             && frames >= 4
         {
             // 4-point cubic backward extrapolation + C2 quintic Hermite offset & slope decay
             // eliminates both C0 amplitude step and C1 slope kink across Opus -> PCM16LE (< -70 dBFS).
+            // Strictly gated on `gap == 1` so a dropped 120-frame bridge packet never extrapolates
+            // across a multi-millisecond discontinuity.
             let ramp = TRANSITION_BLEND_FRAMES.min(frames);
             for c in 0..ch {
                 let s0 = out.frames[0].samples[c];
@@ -1796,7 +1809,13 @@ impl AdaptiveAudioRx {
     ) -> Result<(), CodecError> {
         let (hdr, cur_opus, prev_opus) = decode_mda2_opus_payload(packet)?;
         if cur_opus.is_empty() {
-            // DTX empty heartbeat.
+            // DTX empty heartbeat: reset decoder state, advance sequence watermark, and clear
+            // boundary memory so wake-up frames do not spuriously trigger PLC or stale recovery.
+            if let Some(dec) = self.opus_decoder.as_mut() {
+                dec.reset();
+            }
+            self.last_decoded_seq = Some(hdr.seq_num);
+            self.has_last_emitted = false;
             return Ok(());
         }
 
@@ -1816,10 +1835,52 @@ impl AdaptiveAudioRx {
                     .unwrap_or(1);
 
                 dec.reset();
-                if gap == 2 {
-                    // The very first transition packet was lost, and `prev_opus` IS that packet.
+                if gap <= 1 {
+                    // Standard `PCM16LE -> Opus` transition: warm up MDCT overlap with `prev_opus`
+                    // (discarded), decode `cur_opus`, and emit the non-overlapping second half
+                    // `[120..240]` with C2 quintic Hermite boundary offset & slope compensation.
                     if let Some(prev) = prev_opus {
-                        dec.decode_5ms(prev, &mut self.scratch_pcm)?;
+                        let _ = dec.decode_5ms(prev, &mut self.scratch_pcm);
+                    }
+                    dec.decode_5ms(cur_opus, &mut self.scratch_pcm)?;
+                    out.frames[0].samples[..half_samples]
+                        .copy_from_slice(&self.scratch_pcm[half_samples..full_samples]);
+
+                    if self.has_last_emitted {
+                        let ramp = TRANSITION_BLEND_FRAMES.min(OPUS_LOOKAHEAD_SAMPLES);
+                        for c in 0..ch {
+                            let opus_m1 = self.scratch_pcm[(OPUS_LOOKAHEAD_SAMPLES - 1) * ch + c];
+                            let opus_m2 = self.scratch_pcm[(OPUS_LOOKAHEAD_SAMPLES - 2) * ch + c];
+                            let e1 = self.last_emitted_sample[c] - opus_m1;
+                            let e2 = self.prev_emitted_sample[c] - opus_m2;
+                            let slope = e1 - e2;
+                            Self::apply_boundary_hermite_decay(
+                                &mut out.frames[0].samples,
+                                ch,
+                                c,
+                                e1,
+                                slope,
+                                ramp,
+                            );
+                        }
+                    }
+
+                    out.frames[0].sample_count = half_samples;
+                    out.frames[0].frame_samples = OPUS_LOOKAHEAD_SAMPLES as u16;
+                    out.frames[0].channels = self.channels;
+                    out.frames[0].codec = ActiveAudioCodec::OpusCelt5ms;
+                    out.frames[0].seq_num = hdr.seq_num;
+                    out.frames[0].unified_capture_ts_us = hdr
+                        .unified_capture_ts_us
+                        .saturating_add(i64::from(OPUS_ALGO_DELAY_US));
+                    out.frames[0].recovered_from_redundant = false;
+                    out.frames[0].is_plc = false;
+                    out.count = 1;
+                } else if gap == 2 {
+                    // The very first transition packet was lost, and `prev_opus` IS that packet.
+                    let prev_ok = prev_opus
+                        .is_some_and(|prev| dec.decode_5ms(prev, &mut self.scratch_pcm).is_ok());
+                    if prev_ok {
                         out.frames[0].samples[..half_samples]
                             .copy_from_slice(&self.scratch_pcm[half_samples..full_samples]);
                         if self.has_last_emitted {
@@ -1865,6 +1926,7 @@ impl AdaptiveAudioRx {
                         out.frames[1].is_plc = false;
                         out.count = 2;
                     } else {
+                        dec.reset();
                         let written = dec.decode_5ms(cur_opus, &mut out.frames[0].samples)?;
                         out.frames[0].sample_count = written;
                         out.frames[0].frame_samples = OPUS_FRAME_SAMPLES_5MS as u16;
@@ -1877,46 +1939,46 @@ impl AdaptiveAudioRx {
                         out.count = 1;
                     }
                 } else {
-                    // Standard `PCM16LE -> Opus` transition: warm up MDCT overlap with `prev_opus`
-                    // (discarded), decode `cur_opus`, and emit the non-overlapping second half
-                    // `[120..240]` with raised-cosine boundary offset compensation.
-                    if let Some(prev) = prev_opus {
-                        dec.decode_5ms(prev, &mut self.scratch_pcm)?;
-                    }
-                    dec.decode_5ms(cur_opus, &mut self.scratch_pcm)?;
-                    out.frames[0].samples[..half_samples]
-                        .copy_from_slice(&self.scratch_pcm[half_samples..full_samples]);
+                    // Burst loss (`gap >= 3`) across the `PCM16LE -> Opus` switch: both `prev_opus`
+                    // (when present) and `cur_opus` are already full 240-frame non-overlapping
+                    // Opus frames. Do not apply stale Hermite smoothing from the old PCM tail.
+                    if let Some(prev_written) = prev_opus
+                        .and_then(|prev| dec.decode_5ms(prev, &mut out.frames[0].samples).ok())
+                    {
+                        out.frames[0].sample_count = prev_written;
+                        out.frames[0].frame_samples = OPUS_FRAME_SAMPLES_5MS as u16;
+                        out.frames[0].channels = self.channels;
+                        out.frames[0].codec = ActiveAudioCodec::OpusCelt5ms;
+                        out.frames[0].seq_num = hdr.seq_num.wrapping_sub(1);
+                        out.frames[0].unified_capture_ts_us = hdr
+                            .unified_capture_ts_us
+                            .saturating_sub(FRAME_DURATION_5MS_US);
+                        out.frames[0].recovered_from_redundant = true;
+                        out.frames[0].is_plc = false;
 
-                    if self.has_last_emitted {
-                        let ramp = TRANSITION_BLEND_FRAMES.min(OPUS_LOOKAHEAD_SAMPLES);
-                        for c in 0..ch {
-                            let opus_m1 = self.scratch_pcm[(OPUS_LOOKAHEAD_SAMPLES - 1) * ch + c];
-                            let opus_m2 = self.scratch_pcm[(OPUS_LOOKAHEAD_SAMPLES - 2) * ch + c];
-                            let e1 = self.last_emitted_sample[c] - opus_m1;
-                            let e2 = self.prev_emitted_sample[c] - opus_m2;
-                            let slope = e1 - e2;
-                            Self::apply_boundary_hermite_decay(
-                                &mut out.frames[0].samples,
-                                ch,
-                                c,
-                                e1,
-                                slope,
-                                ramp,
-                            );
-                        }
+                        let written = dec.decode_5ms(cur_opus, &mut out.frames[1].samples)?;
+                        out.frames[1].sample_count = written;
+                        out.frames[1].frame_samples = OPUS_FRAME_SAMPLES_5MS as u16;
+                        out.frames[1].channels = self.channels;
+                        out.frames[1].codec = ActiveAudioCodec::OpusCelt5ms;
+                        out.frames[1].seq_num = hdr.seq_num;
+                        out.frames[1].unified_capture_ts_us = hdr.unified_capture_ts_us;
+                        out.frames[1].recovered_from_redundant = false;
+                        out.frames[1].is_plc = false;
+                        out.count = 2;
+                    } else {
+                        dec.reset();
+                        let written = dec.decode_5ms(cur_opus, &mut out.frames[0].samples)?;
+                        out.frames[0].sample_count = written;
+                        out.frames[0].frame_samples = OPUS_FRAME_SAMPLES_5MS as u16;
+                        out.frames[0].channels = self.channels;
+                        out.frames[0].codec = ActiveAudioCodec::OpusCelt5ms;
+                        out.frames[0].seq_num = hdr.seq_num;
+                        out.frames[0].unified_capture_ts_us = hdr.unified_capture_ts_us;
+                        out.frames[0].recovered_from_redundant = false;
+                        out.frames[0].is_plc = false;
+                        out.count = 1;
                     }
-
-                    out.frames[0].sample_count = half_samples;
-                    out.frames[0].frame_samples = OPUS_LOOKAHEAD_SAMPLES as u16;
-                    out.frames[0].channels = self.channels;
-                    out.frames[0].codec = ActiveAudioCodec::OpusCelt5ms;
-                    out.frames[0].seq_num = hdr.seq_num;
-                    out.frames[0].unified_capture_ts_us = hdr
-                        .unified_capture_ts_us
-                        .saturating_add(i64::from(OPUS_ALGO_DELAY_US));
-                    out.frames[0].recovered_from_redundant = false;
-                    out.frames[0].is_plc = false;
-                    out.count = 1;
                 }
             }
             None => {
@@ -1951,9 +2013,11 @@ impl AdaptiveAudioRx {
                     out.count = 1;
                 } else if gap == 2 {
                     // Single packet lost: recover seamlessly via `REDUNDANT_PREV` when present,
-                    // keeping MDCT overlap state 100% continuous.
-                    if let Some(prev) = prev_opus {
-                        let prev_written = dec.decode_5ms(prev, &mut out.frames[0].samples)?;
+                    // keeping MDCT overlap state 100% continuous. If `prev_opus` is corrupted,
+                    // fall back to native PLC so `cur_opus` is still decoded cleanly.
+                    if let Some(prev_written) = prev_opus
+                        .and_then(|prev| dec.decode_5ms(prev, &mut out.frames[0].samples).ok())
+                    {
                         out.frames[0].sample_count = prev_written;
                         out.frames[0].frame_samples = OPUS_FRAME_SAMPLES_5MS as u16;
                         out.frames[0].channels = self.channels;
@@ -1990,10 +2054,15 @@ impl AdaptiveAudioRx {
                     out.count = 2;
                 } else {
                     // Burst loss (`gap >= 3`): run 1 PLC frame to advance decoder overlap cleanly,
-                    // then recover `seq - 1` from `REDUNDANT_PREV` (if present) and decode `seq`.
-                    if let Some(prev) = prev_opus {
+                    // then recover `seq - 1` from `REDUNDANT_PREV` (falling back to PLC if `prev`
+                    // fails to decode) and decode `seq`.
+                    let recovered = if let Some(prev) = prev_opus {
                         let _ = dec.decode_plc_5ms(&mut self.scratch_pcm)?;
-                        let prev_written = dec.decode_5ms(prev, &mut out.frames[0].samples)?;
+                        dec.decode_5ms(prev, &mut out.frames[0].samples).ok()
+                    } else {
+                        None
+                    };
+                    if let Some(prev_written) = recovered {
                         out.frames[0].sample_count = prev_written;
                         out.frames[0].frame_samples = OPUS_FRAME_SAMPLES_5MS as u16;
                         out.frames[0].channels = self.channels;
@@ -2082,7 +2151,7 @@ impl AdaptiveAudioRx {
             let h = u * u * u * (1.0 + 3.0 * t + 6.0 * t * t);
             let corr = (delta_val + step * delta_slope) * h;
             let idx = f * channels + ch_idx;
-            interleaved[idx] = flush_denormal(interleaved[idx] + corr);
+            interleaved[idx] = flush_denormal((interleaved[idx] + corr).clamp(-1.0, 1.0));
         }
     }
 }

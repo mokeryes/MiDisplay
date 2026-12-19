@@ -624,3 +624,136 @@ fn adaptive_rx_handles_burst_loss_gracefully() {
     }
     assert!(saw_recovered_after_burst);
 }
+
+#[cfg(feature = "bundled-opus")]
+#[test]
+fn l4_regression_opus_to_pcm_dropped_bridge_no_hermite_spike() {
+    // P1-2a: When switching Opus -> PCM16LE, dropping the 120-frame bridge packet creates
+    // `gap == 2`; RX must NOT extrapolate across the 2.5 ms gap with Hermite slope decay.
+    let mut tx = AdaptiveAudioTx::new(2, OPUS_DEFAULT_BITRATE_BPS).unwrap();
+    let mut rx = AdaptiveAudioRx::new(2).unwrap();
+    let input = generate_sine_interleaved(4_000.0, 0.5, 2, 0, 12 * OPUS_FRAME_SAMPLES_5MS);
+
+    for f in 0..12usize {
+        let start = f * OPUS_FRAME_SAMPLES_5MS * 2;
+        let frame = &input[start..start + OPUS_FRAME_SAMPLES_5MS * 2];
+        let target = if f < 8 {
+            ActiveAudioCodec::OpusCelt5ms
+        } else {
+            ActiveAudioCodec::Pcm16Le
+        };
+        let hdr = make_base_mda2_header(2, target.codec_id(), false, SYNC_FLAG_SYNC_VALID, 0, f as i64 * 5_000);
+        let pkts = tx.encode_frame(&hdr, target, frame).unwrap();
+        if f == 8 {
+            // Switch-back emits [120-frame bridge, 240-frame current]; drop the bridge!
+            assert_eq!(pkts.len(), 2);
+            let dec = rx.decode_packet(pkts.as_slice()[1].as_slice()).unwrap();
+            assert_eq!(dec.len(), 1);
+            let peak = dec.as_slice()[0]
+                .pcm()
+                .iter()
+                .map(|s| s.abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                peak <= 0.52,
+                "dropped Opus->PCM bridge produced Hermite spike: peak={peak:.4}"
+            );
+        } else {
+            for p in pkts.iter() {
+                let _ = rx.decode_packet(p.as_slice()).unwrap();
+            }
+        }
+    }
+}
+
+#[cfg(feature = "bundled-opus")]
+#[test]
+fn l4_regression_pcm_to_opus_dropped_first_two_packets_recovers_full_frames() {
+    // P1-2b: When switching PCM16LE -> Opus and dropping the first 2 Opus packets (`gap == 3`),
+    // RX must recover full 240-frame `prev_opus` + full 240-frame `cur_opus` without stale Hermite.
+    let mut tx = AdaptiveAudioTx::new(2, OPUS_DEFAULT_BITRATE_BPS).unwrap();
+    let mut rx = AdaptiveAudioRx::new(2).unwrap();
+    let input = generate_sine_interleaved(1_000.0, 0.5, 2, 0, 12 * OPUS_FRAME_SAMPLES_5MS);
+
+    for f in 0..12usize {
+        let start = f * OPUS_FRAME_SAMPLES_5MS * 2;
+        let frame = &input[start..start + OPUS_FRAME_SAMPLES_5MS * 2];
+        let target = if f < 4 {
+            ActiveAudioCodec::Pcm16Le
+        } else {
+            ActiveAudioCodec::OpusCelt5ms
+        };
+        let hdr = make_base_mda2_header(2, target.codec_id(), false, SYNC_FLAG_SYNC_VALID, 0, f as i64 * 5_000);
+        let pkts = tx.encode_frame(&hdr, target, frame).unwrap();
+        if f == 4 || f == 5 {
+            // Drop first 2 Opus packets right at the PCM16LE -> Opus boundary (`gap == 3` at f == 6).
+            continue;
+        }
+        let dec = rx.decode_packet(pkts.as_slice()[0].as_slice()).unwrap();
+        if f == 6 {
+            assert_eq!(dec.len(), 2, "expected recovered prev_opus + cur_opus");
+            assert!(dec.as_slice()[0].recovered_from_redundant);
+            assert_eq!(dec.as_slice()[0].frame_samples, OPUS_FRAME_SAMPLES_5MS as u16);
+            assert_eq!(dec.as_slice()[1].frame_samples, OPUS_FRAME_SAMPLES_5MS as u16);
+            assert_eq!(
+                dec.as_slice()[1].unified_capture_ts_us - dec.as_slice()[0].unified_capture_ts_us,
+                5_000
+            );
+            for df in dec.iter() {
+                let peak = df.pcm().iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+                assert!(peak <= 0.65, "unexpected boundary spike peak={peak:.4}");
+            }
+        }
+    }
+}
+
+#[cfg(feature = "bundled-opus")]
+#[test]
+fn l4_regression_dtx_advances_seq_and_corrupt_prev_falls_back_to_plc() {
+    // P2-1: DTX heartbeats advance `last_decoded_seq` so wake-up frame is not misclassified as loss.
+    let mut rx = AdaptiveAudioRx::new(2).unwrap();
+    let mut tx = AdaptiveAudioTx::new(2, OPUS_DEFAULT_BITRATE_BPS).unwrap();
+    let input = generate_sine_interleaved(440.0, 0.4, 2, 0, 8 * OPUS_FRAME_SAMPLES_5MS);
+
+    let f0 = &input[..OPUS_FRAME_SAMPLES_5MS * 2];
+    let hdr0 = make_base_mda2_header(2, CODEC_ID_OPUS, false, SYNC_FLAG_SYNC_VALID, 0, 0);
+    let pkts0 = tx.encode_frame(&hdr0, ActiveAudioCodec::OpusCelt5ms, f0).unwrap();
+    let dec0 = rx.decode_packet(pkts0.as_slice()[0].as_slice()).unwrap();
+    assert_eq!(dec0.len(), 1);
+    assert_eq!(rx.last_decoded_seq(), Some(0));
+
+    // Send a DTX heartbeat with seq=1.
+    let dtx_hdr = make_base_mda2_header(2, CODEC_ID_OPUS, true, SYNC_FLAG_SYNC_VALID, 1, 5_000);
+    let mut dtx_buf = [0u8; 64];
+    let dtx_len = encode_mda2_opus_packet(&dtx_hdr, &[], None, &mut dtx_buf).unwrap();
+    let dtx_dec = rx.decode_packet(&dtx_buf[..dtx_len]).unwrap();
+    assert!(dtx_dec.is_empty());
+    assert_eq!(rx.last_decoded_seq(), Some(1));
+
+    // Wake-up packet with seq=2 must produce exactly 1 frame (not spurious loss recovery).
+    tx.set_next_seq(2);
+    let f2 = &input[2 * OPUS_FRAME_SAMPLES_5MS * 2..3 * OPUS_FRAME_SAMPLES_5MS * 2];
+    let hdr2 = make_base_mda2_header(2, CODEC_ID_OPUS, false, SYNC_FLAG_SYNC_VALID, 2, 10_000);
+    let pkts2 = tx.encode_frame(&hdr2, ActiveAudioCodec::OpusCelt5ms, f2).unwrap();
+    let dec2 = rx.decode_packet(pkts2.as_slice()[0].as_slice()).unwrap();
+    assert_eq!(dec2.len(), 1);
+    assert!(!dec2.as_slice()[0].is_plc);
+    assert!(!dec2.as_slice()[0].recovered_from_redundant);
+
+    // P2-2: Corrupted `prev_opus` on `gap == 2` must fall back to PLC and still decode `cur_opus`.
+    tx.set_next_seq(4);
+    let f4 = &input[4 * OPUS_FRAME_SAMPLES_5MS * 2..5 * OPUS_FRAME_SAMPLES_5MS * 2];
+    let hdr4 = make_base_mda2_header(2, CODEC_ID_OPUS, false, SYNC_FLAG_SYNC_VALID, 4, 20_000);
+    let pkts4 = tx.encode_frame(&hdr4, ActiveAudioCodec::OpusCelt5ms, f4).unwrap();
+    let (h4, cur4, _prev4) = decode_mda2_opus_payload(pkts4.as_slice()[0].as_slice()).unwrap();
+    let corrupt_prev = [0x00u8, 0xFF, 0xAA]; // invalid TOC byte -> fails Opus decode
+    let mut bad_prev_pkt = [0u8; 512];
+    let bad_len = encode_mda2_opus_packet(&h4, cur4, Some(&corrupt_prev), &mut bad_prev_pkt).unwrap();
+    let dec4 = rx.decode_packet(&bad_prev_pkt[..bad_len]).unwrap();
+    assert_eq!(dec4.len(), 2);
+    assert!(dec4.as_slice()[0].is_plc);
+    assert!(!dec4.as_slice()[0].recovered_from_redundant);
+    assert!(!dec4.as_slice()[1].is_plc);
+    assert_eq!(dec4.as_slice()[1].seq_num, 4);
+    assert_eq!(rx.last_decoded_seq(), Some(4));
+}

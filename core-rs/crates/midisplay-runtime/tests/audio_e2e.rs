@@ -1044,3 +1044,86 @@ fn opus_adaptive_e2e_switch_up_redundant_recovery_and_switch_down() {
     assert_eq!(ir_bridge.frames, 120);
     assert_eq!(ir_cur.frames, 240);
 }
+
+#[test]
+fn l4_regression_multi_output_render_slot_fanout_does_not_dedup_second_slot() {
+    // P1-1: Fanning out the same remote MDA2 packet (PCM16LE or Opus) to multiple local
+    // output render slots must decode and push frames independently for every slot.
+    let t0 = 60_000_000i64;
+    let clock = Arc::new(VClock(AtomicI64::new(t0)));
+    let rt_a = make_rt(HOST_A, &clock);
+    let rt_b = make_rt(HOST_B, &clock);
+
+    rt_a.register_local_audio_endpoint_ex(0, true, 48_000, 2, 0, "a::cap".into())
+        .unwrap();
+    rt_b.register_local_audio_endpoint_ex(0, false, 48_000, 2, 10_000, "b::spk0".into())
+        .unwrap();
+    rt_b.register_local_audio_endpoint_ex(1, false, 48_000, 2, 20_000, "b::spk1".into())
+        .unwrap();
+
+    let mut cap_ring = MockRing::new(2);
+    let mut ring_slot0 = MockRing::new(2);
+    let mut ring_slot1 = MockRing::new(2);
+
+    let pcm = vec![0.25f32; 240 * 2];
+    assert!(cap_ring.push_chunk(
+        &pcm,
+        240,
+        TimestampedRingAnchor {
+            unified_capture_ts_us: t0,
+            ..Default::default()
+        }
+    ));
+
+    let mut buf = vec![0u8; 2048];
+    let mut lens = [0u16; 4];
+    let rep = rt_a
+        .pump_local_capture_packets(0, None, &mut cap_ring, None, &mut buf, &mut lens)
+        .unwrap();
+    assert_eq!(rep.packets, 1);
+    let pkt = &buf[..usize::from(lens[0])];
+
+    let r0 = rt_b
+        .ingest_remote_audio_packet(0, pkt, t0 + 2_000, &mut ring_slot0)
+        .unwrap();
+    let r1 = rt_b
+        .ingest_remote_audio_packet(1, pkt, t0 + 2_000, &mut ring_slot1)
+        .unwrap();
+    assert_eq!(r0.frames, 240, "render_slot 0 must receive full PCM16LE frame");
+    assert_eq!(r1.frames, 240, "render_slot 1 must NOT be suppressed as duplicate");
+    assert_eq!(ring_slot0.q.len(), 1);
+    assert_eq!(ring_slot1.q.len(), 1);
+
+    #[cfg(feature = "bundled-opus")]
+    {
+        use midisplay_runtime::ActiveAudioCodec;
+        // Also verify fan-out in Opus 5ms CELT mode.
+        let _ = rt_a.report_peer_audio_net_feedback(0, true, 4.0, 15_000, t0 + 1_000_000);
+        let codec = rt_a
+            .report_peer_audio_net_feedback(0, true, 4.0, 15_000, t0 + 4_100_000)
+            .unwrap();
+        assert_eq!(codec, ActiveAudioCodec::OpusCelt5ms);
+
+        assert!(cap_ring.push_chunk(
+            &pcm,
+            240,
+            TimestampedRingAnchor {
+                unified_capture_ts_us: t0 + 5_000,
+                ..Default::default()
+            }
+        ));
+        let op_rep = rt_a
+            .pump_local_capture_packets(0, None, &mut cap_ring, None, &mut buf, &mut lens)
+            .unwrap();
+        assert_eq!(op_rep.packets, 1);
+        let op_pkt = &buf[..usize::from(lens[0])];
+        let o0 = rt_b
+            .ingest_remote_audio_packet(0, op_pkt, t0 + 7_000, &mut ring_slot0)
+            .unwrap();
+        let o1 = rt_b
+            .ingest_remote_audio_packet(1, op_pkt, t0 + 7_000, &mut ring_slot1)
+            .unwrap();
+        assert!(o0.frames > 0, "render_slot 0 must receive Opus frame");
+        assert!(o1.frames > 0, "render_slot 1 must receive Opus frame independently");
+    }
+}
