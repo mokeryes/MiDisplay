@@ -7,7 +7,8 @@ param(
     [ValidateSet("Debug", "Release")]
     [string]$Configuration = "Release",
     [ValidateSet("x64")]
-    [string]$Platform = "x64"
+    [string]$Platform = "x64",
+    [switch]$SkipRustCore
 )
 
 $ErrorActionPreference = "Stop"
@@ -142,6 +143,17 @@ foreach ($envName in @('LIB', 'LIBPATH')) {
         )
         [Environment]::SetEnvironmentVariable($envName, ($existingDirs -join ';'), 'Process')
     }
+}
+
+if (-not $SkipRustCore) {
+    $global:LASTEXITCODE = 0
+    & (Join-Path $PSScriptRoot "..\scripts\build-rust-core-windows.ps1")
+    if ($LASTEXITCODE -ne 0) {
+        throw "Rust core 构建失败，退出码 $LASTEXITCODE"
+    }
+}
+else {
+    Write-Host "跳过 Rust core 构建（-SkipRustCore）"
 }
 
 # MiDisplayGitSha.h 统一由 MonitorSwitch.vcxproj 的 GenerateGitShaHeader Target (WriteOnlyWhenDifferent) 按需生成，避免重复写入

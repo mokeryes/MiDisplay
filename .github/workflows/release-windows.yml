@@ -6,6 +6,8 @@ on:
     tags: ['v*', 'windows-v*']
     paths:
       - 'windows/**'
+      - 'core-rs/**'
+      - 'scripts/build-rust-core-windows.ps1'
       - 'third_party/**'
       - 'android/**'
       - 'Assets/**'
@@ -15,6 +17,8 @@ on:
   pull_request:
     paths:
       - 'windows/**'
+      - 'core-rs/**'
+      - 'scripts/build-rust-core-windows.ps1'
       - 'third_party/**'
       - 'android/**'
       - 'Assets/**'
@@ -132,6 +136,16 @@ jobs:
             throw 'Missing windows/Assets/MiDisplayBLE.apk after artifact download.'
           }
 
+      - name: Set up Rust toolchain (MSVC x64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core-rs -> target
+
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@v2
 
@@ -177,6 +191,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'InputService tests failed to build.' }
           & './windows/build/tests/input_service/InputServiceTests.exe'
           if ($LASTEXITCODE -ne 0) { throw 'InputService tests failed.' }
+
+      - name: Test Rust core C ABI lifecycle and snapshot smoke tests
+        shell: pwsh
+        run: |
+          msbuild windows/tests/RustCoreSmokeTests.vcxproj /m /nologo /p:Configuration=Release /p:Platform=x64 /v:minimal
+          if ($LASTEXITCODE -ne 0) { throw 'RustCoreSmokeTests failed to build.' }
+          & './windows/build/tests/rust_core_smoke/Release/RustCoreSmokeTests.exe'
+          if ($LASTEXITCODE -ne 0) { throw 'RustCoreSmokeTests failed.' }
 
       - name: Package installer and portable ZIP
         shell: pwsh
