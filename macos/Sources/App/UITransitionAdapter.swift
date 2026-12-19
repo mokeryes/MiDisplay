@@ -10,7 +10,15 @@ final class UITransitionAdapter {
     let store = UITransition.Store(session: UInt64.random(in: 1...UInt64.max))
     let preferences = UITransition.Preferences(defaults: .standard)
     let startupRecord: UITransition.Record?
-    private var displaySubscriptions: [ObjectIdentifier: AnyCancellable] = [:]
+    private enum ControllerKey: Hashable {
+        case smart(UUID)
+        case external(UUID)
+    }
+    private struct DisplaySubscription {
+        weak var controller: AnyObject?
+        let cancellable: AnyCancellable
+    }
+    private var displaySubscriptions: [ControllerKey: DisplaySubscription] = [:]
     private var sequence: UInt64 = 0
     private var subscription: AnyCancellable?
 
@@ -28,19 +36,23 @@ final class UITransitionAdapter {
 
     func synchronize() {
         // Nested publications are not guaranteed to propagate through AppState.
-        var active: [ObjectIdentifier: AnyCancellable] = [:]
-        func watch(_ controller: AnyObject, _ changes: ObservableObjectPublisher) {
-            let key = ObjectIdentifier(controller)
-            active[key] = displaySubscriptions[key] ?? changes
+        var active: [ControllerKey: DisplaySubscription] = [:]
+        func watch(key: ControllerKey, controller: AnyObject, changes: ObservableObjectPublisher) {
+            if let existing = displaySubscriptions[key], existing.controller === controller {
+                active[key] = existing
+                return
+            }
+            let cancellable = changes
                 .throttle(for: .milliseconds(16), scheduler: DispatchQueue.main, latest: true)
                 .sink { [weak self] _ in
                     Task { @MainActor [weak self] in self?.synchronize() }
                 }
+            active[key] = DisplaySubscription(controller: controller, cancellable: cancellable)
         }
         var summary = UITransition.Summary()
         let selection = state.activePanelSelection
         for monitor in state.controllers {
-            watch(monitor, monitor.objectWillChange)
+            watch(key: .smart(monitor.id), controller: monitor, changes: monitor.objectWillChange)
             let id = "smart:" + monitor.id.uuidString
             let value = monitor.backlight
             summary.screens.append(.init(id: id, name: monitor.profile.displayName,
@@ -49,10 +61,10 @@ final class UITransitionAdapter {
             if case .smart(let key)? = selection, key == monitor.id { summary.selected = id }
         }
         for monitor in state.externalControllers {
-            watch(monitor, monitor.objectWillChange)
+            watch(key: .external(monitor.id), controller: monitor, changes: monitor.objectWillChange)
             let id = monitor.displayKey.isEmpty ? "" : "external:" + monitor.displayKey
             let value = monitor.brightness
-            let online = monitor.display.isActive && monitor.display.isOnline
+            let online = monitor.online
             summary.screens.append(.init(id: id, name: monitor.displayName, online: online,
                 brightness: online && (0...100).contains(value) ? Int(value.rounded()) : nil,
                 sleeping: monitor.isScreenOff))

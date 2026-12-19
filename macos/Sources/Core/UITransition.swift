@@ -52,26 +52,48 @@ enum UITransition {
         let page: Page
         var object: String? = nil
         var anchor: String? = nil
+
+        func resolving(in summary: Summary) -> Route {
+            if let id = object, [.display, .layout].contains(page), summary.target(id) == nil {
+                return Route(page: page)
+            }
+            return self
+        }
     }
     struct Router {
+        static let maxHistory = 64
         private(set) var current = Route(page: .home)
         private var past: [Route] = []
         private var future: [Route] = []
         mutating func clearMissingTarget() { current = Route(page: current.page) }
         mutating func open(_ destination: Route) {
             guard destination != current else { return }
-            if past.count == 64 { past.removeFirst() }
+            if past.count == Self.maxHistory { past.removeFirst() }
             past.append(current)
             current = destination
             future.removeAll()
         }
-        mutating func step(forward: Bool) {
-            if forward, let next = future.popLast() {
-                past.append(current)
-                current = next
-            } else if !forward, let last = past.popLast() {
-                future.append(current)
-                current = last
+        @discardableResult
+        mutating func step(forward: Bool, resolve: (Route) -> Route = { $0 }) -> Bool {
+            if forward {
+                while let candidate = future.popLast() {
+                    let resolved = resolve(candidate)
+                    guard resolved != current else { continue }
+                    if past.count == Self.maxHistory { past.removeFirst() }
+                    past.append(current)
+                    current = resolved
+                    return true
+                }
+                return false
+            } else {
+                while let candidate = past.popLast() {
+                    let resolved = resolve(candidate)
+                    guard resolved != current else { continue }
+                    future.append(current)
+                    current = resolved
+                    return true
+                }
+                return false
             }
         }
     }
@@ -135,13 +157,19 @@ enum UITransition {
         private var received: UInt64 = 0
         private var issued: UInt64 = 0
         private var consumed: UInt64 = 0
-        private var listeners: [String: (Summary) -> Void] = [:]
+        private var nextToken: UInt64 = 0
+        private var listeners: [String: (token: UInt64, callback: (Summary) -> Void)] = [:]
 
         init(session: UInt64) { self.session = session }
 
         // One subscription per presentation, including across repeated openings.
         func observe(_ key: String, _ listener: ((Summary) -> Void)?) {
-            listeners[key] = listener
+            if let listener {
+                nextToken += 1
+                listeners[key] = (token: nextToken, callback: listener)
+            } else {
+                listeners.removeValue(forKey: key)
+            }
         }
 
         @discardableResult
@@ -152,9 +180,13 @@ enum UITransition {
             summary = value
             revision += 1
             let version = revision
-            for key in Array(listeners.keys) {
+            let snapshot = listeners
+                .map { (key: $0.key, token: $0.value.token) }
+                .sorted { $0.token < $1.token }
+            for item in snapshot {
                 guard revision == version else { break }
-                listeners[key]?(value)
+                guard let entry = listeners[item.key], entry.token == item.token else { continue }
+                entry.callback(value)
             }
             return true
         }
@@ -171,10 +203,24 @@ enum UITransition {
             consumed = request.sequence
             var next = router
             switch request.action {
-            case .open(let route): next.open(route)
-            case .back: next.step(forward: false)
-            case .forward: next.step(forward: true)
-            case .refresh: return sink(.refresh) ? .accepted : .unavailable
+            case .open(let rawRoute):
+                let target = rawRoute.resolving(in: summary)
+                next.open(target)
+                guard sink(.open(target)) else { return .unavailable }
+                router = next
+                return .accepted
+            case .back:
+                guard next.step(forward: false, resolve: { $0.resolving(in: summary) }),
+                      sink(.open(next.current)) else { return .unavailable }
+                router = next
+                return .accepted
+            case .forward:
+                guard next.step(forward: true, resolve: { $0.resolving(in: summary) }),
+                      sink(.open(next.current)) else { return .unavailable }
+                router = next
+                return .accepted
+            case .refresh:
+                return sink(.refresh) ? .accepted : .unavailable
             case .brightness(let id, let value):
                 guard request.revision == revision else { return .stale }
                 let minimum = id.hasPrefix("builtin:") ? 0 : 1
@@ -183,12 +229,6 @@ enum UITransition {
                       screen.brightness != nil else { return .unavailable }
                 return sink(request.action) ? .accepted : .unavailable
             }
-            if next.current == router.current && request.action != .open(next.current) { return .unavailable }
-            if let id = next.current.object, [.display, .layout].contains(next.current.page),
-               summary.target(id) == nil { next.clearMissingTarget() }
-            guard sink(.open(next.current)) else { return .unavailable }
-            router = next
-            return .accepted
         }
     }
 
