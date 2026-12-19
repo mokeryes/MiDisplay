@@ -1,0 +1,607 @@
+import AppKit
+import SwiftUI
+
+/// Shared preference key reporting the natural content height of P3 popover shells.
+struct UIP3PanelContentHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 {
+            value = next
+        }
+    }
+}
+
+/// P3 Native Quick Panel (Shell-02, Shell-03, Display-01, Display-02, Base-06, E06, E07, E09, E10, T13).
+///
+/// Rendered inside both the menu bar popover (`isStandaloneWindow == false`) and the standalone
+/// Dock main window (`isStandaloneWindow == true`) when `UITransitionAdapter.isNewShellEnabled` is true.
+struct UIP3QuickPanelView: View {
+    @ObservedObject var state: AppState
+    @ObservedObject var adapter: UITransitionAdapter
+    var isStandaloneWindow: Bool = false
+    var onDismiss: (() -> Void)? = nil
+
+    @Environment(\.uiTheme) private var theme
+
+    static let popupWidth: CGFloat = 376
+
+    private var summary: UITransition.Summary {
+        adapter.summary
+    }
+
+    private var validScreens: [UITransition.Screen] {
+        summary.screens.filter { !$0.id.isEmpty && summary.target($0.id) != nil }
+    }
+
+    private var selectedScreen: UITransition.Screen? {
+        if let selectedId = summary.selected, let match = summary.target(selectedId) {
+            return match
+        }
+        return validScreens.first
+    }
+
+    private var emptyGuidance: UIP3Shell.EmptyDisplayGuidance {
+        let hasConfigured = !state.controllers.isEmpty || !state.externalControllers.isEmpty || !validScreens.isEmpty
+        let hasOnlineExternal = validScreens.contains { !$0.id.hasPrefix("builtin:") && $0.online }
+        let hasOnlineBuiltin = validScreens.contains { $0.id.hasPrefix("builtin:") && $0.online }
+        let offlineReason: UIP3Shell.OfflineReason = {
+            if state.hasTrackedDisabledSystemDisplay || validScreens.contains(where: \.sleeping) {
+                return .softOff
+            }
+            return .unknown
+        }()
+        return UIP3Shell.EmptyDisplayGuidance.resolve(
+            hasConfiguredDisplays: hasConfigured,
+            hasOnlineExternal: hasOnlineExternal,
+            hasOnlineBuiltin: hasOnlineBuiltin,
+            offlineReason: offlineReason
+        )
+    }
+
+    private var headerTitle: String {
+        selectedScreen?.name ?? "MiDisplay"
+    }
+
+    private var headerSubtitle: String {
+        let count = validScreens.count
+        let prefix = count >= 2 ? "\(count) 台显示器 · " : ""
+        if let selected = selectedScreen {
+            let status: String = {
+                if !selected.online { return "离线" }
+                if selected.sleeping { return "休眠中" }
+                return adapter.screenTransportLabel(for: selected.id)
+            }()
+            return prefix + status
+        }
+        return "多显示器与协同控制"
+    }
+
+    var body: some View {
+        let p = theme.palette
+        VStack(alignment: .leading, spacing: p.spaceRow) {
+            topHeaderBar(palette: p)
+            tabBar(palette: p)
+
+            switch adapter.shellSession.activeTab {
+            case .screen:
+                screenTabContent(palette: p)
+            case .synergy:
+                synergyTabContent(palette: p)
+            case .audio:
+                audioTabContent(palette: p)
+            }
+
+            footerBar(palette: p)
+        }
+        .padding(.horizontal, p.spaceCard)
+        .padding(.top, isStandaloneWindow ? p.spacePage : p.spaceCard)
+        .padding(.bottom, p.spaceCard)
+        .frame(width: isStandaloneWindow ? nil : Self.popupWidth, alignment: .topLeading)
+    }
+
+    // MARK: - Shell-03 Top Header
+
+    private func topHeaderBar(palette p: UIThemePaletteBridge) -> some View {
+        HStack(alignment: .center, spacing: p.spaceInline) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(headerSubtitle)
+                    .font(p.captionFont)
+                    .foregroundStyle(p.secondary)
+                    .lineLimit(1)
+                Text(headerTitle)
+                    .font(p.titleFont)
+                    .foregroundStyle(p.ink)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isHeader)
+
+            Spacer(minLength: p.spaceInline)
+
+            HStack(spacing: p.spaceInline) {
+                UIBaseActionButton(
+                    title: "刷新",
+                    systemImage: "arrow.clockwise",
+                    variant: .standard,
+                    usesFloatingMaterial: true,
+                    compact: true,
+                    accessibilityHintText: "刷新所有显示器状态并保持当前选中屏幕"
+                ) {
+                    _ = adapter.send(.refresh)
+                }
+
+                UIBaseActionButton(
+                    title: "控制中心",
+                    systemImage: "slider.horizontal.3",
+                    variant: .standard,
+                    usesFloatingMaterial: true,
+                    compact: true,
+                    accessibilityHintText: "在独立窗口打开控制中心"
+                ) {
+                    onDismiss?()
+                    _ = adapter.openControlCenter(explicitRoute: nil, fromQuickPanel: true)
+                }
+            }
+        }
+    }
+
+    // MARK: - Shell-03 Fixed 3-Tab Navigation (Always Visible)
+
+    private func tabBar(palette p: UIThemePaletteBridge) -> some View {
+        let items = UIP3Shell.QuickTab.allCases.map { tab in
+            UIBaseOptionItem(id: tab, title: tab.title, systemImage: tab.symbolName)
+        }
+        return UIBaseOptionGroup(
+            items: items,
+            mode: .single(
+                selected: adapter.shellSession.activeTab,
+                onSelect: { tab in
+                    adapter.selectQuickTab(tab)
+                }
+            ),
+            usesFloatingMaterial: true,
+            height: 34
+        )
+        .accessibilityLabel("快捷面板分区")
+    }
+
+    // MARK: - 屏幕 Tab (Display-01, Display-02, Base-06, E06, E07)
+
+    @ViewBuilder
+    private func screenTabContent(palette p: UIThemePaletteBridge) -> some View {
+        if let dragNotice = adapter.activeDragNotice {
+            UIBaseInlineNotice(
+                kind: .recoverable,
+                title: "亮度调节已安全中止",
+                reason: dragNotice,
+                primaryActionTitle: "刷新状态",
+                onPrimaryAction: {
+                    adapter.dismissActiveDragNotice()
+                    _ = adapter.send(.refresh)
+                },
+                onDismiss: {
+                    adapter.dismissActiveDragNotice()
+                }
+            )
+        }
+
+        switch emptyGuidance {
+        case .hasExternal, .builtinOnly:
+            if let selected = selectedScreen {
+                displaySelectorGroup(selected: selected, palette: p)
+                brightnessControlGroup(selected: selected, palette: p)
+                moduleVisibilitySummaryHint(palette: p)
+            }
+            if case .builtinOnly = emptyGuidance {
+                UIBaseInlineNotice(
+                    kind: .empty,
+                    title: "当前仅检测到内置屏幕",
+                    reason: "可直接调节内置屏幕亮度；如需添加智能屏或外接显示器，请前往显示器配置。",
+                    primaryActionTitle: "配置显示器",
+                    onPrimaryAction: {
+                        onDismiss?()
+                        _ = adapter.navigate(
+                            to: UITransition.Route(page: .layout),
+                            fromQuickPanel: true
+                        )
+                    }
+                )
+            }
+
+        case .allOffline(let reason):
+            let reasonText: String = {
+                switch reason {
+                case .softOff:
+                    return "已配置的显示器当前处于关闭或休眠状态，可立即刷新或恢复屏幕。"
+                case .brightnessZero:
+                    return "显示器当前背光关闭，可尝试刷新或唤醒屏幕。"
+                case .remoteOccupied:
+                    return "显示器当前处于对端主机通道，请刷新状态或打开显示器配置。"
+                case .unknown:
+                    return "当前所有已配置显示器均离线，请检查供电、线缆或蓝牙连接后重试。"
+                }
+            }()
+            UIBaseInlineNotice(
+                kind: .offline,
+                title: "显示器当前离线",
+                reason: reasonText,
+                primaryActionTitle: state.hasTrackedDisabledSystemDisplay ? "恢复屏幕" : "刷新状态",
+                onPrimaryAction: {
+                    if state.hasTrackedDisabledSystemDisplay {
+                        state.enableAllSystemDisplays()
+                    } else {
+                        _ = adapter.send(.refresh)
+                    }
+                },
+                secondaryActionTitle: "配置显示器",
+                onSecondaryAction: {
+                    onDismiss?()
+                    _ = adapter.navigate(
+                        to: UITransition.Route(page: .display),
+                        fromQuickPanel: true
+                    )
+                }
+            )
+            if let selected = selectedScreen {
+                displaySelectorGroup(selected: selected, palette: p)
+            }
+
+        case .unconfigured:
+            UIBaseInlineNotice(
+                kind: .empty,
+                title: "尚未配置显示器",
+                reason: "可先刷新探测本机与外接显示器，或进入显示器配置向导完成配对。",
+                primaryActionTitle: "刷新探测",
+                onPrimaryAction: {
+                    _ = adapter.send(.refresh)
+                },
+                secondaryActionTitle: "配置显示器",
+                onSecondaryAction: {
+                    onDismiss?()
+                    _ = adapter.navigate(
+                        to: UITransition.Route(page: .layout),
+                        fromQuickPanel: true
+                    )
+                }
+            )
+        }
+    }
+
+    // MARK: - Display-01 Screen Selector (Strictly Keyed by Stable ID)
+
+    private func displaySelectorGroup(
+        selected: UITransition.Screen,
+        palette p: UIThemePaletteBridge
+    ) -> some View {
+        UIBaseGroup(
+            title: "显示器选择",
+            subtitle: "\(validScreens.count) 台可用对象"
+        ) {
+            UIBaseActionButton(
+                title: "详情",
+                systemImage: "arrow.up.right",
+                variant: .outlined,
+                compact: true,
+                accessibilityHintText: "在控制中心打开 \(selected.name) 的显示器详情"
+            ) {
+                onDismiss?()
+                _ = adapter.navigate(
+                    to: UITransition.Route(
+                        page: .display,
+                        object: selected.id,
+                        anchor: "brightness"
+                    ),
+                    fromQuickPanel: true
+                )
+            }
+        } content: {
+            VStack(alignment: .leading, spacing: p.spaceInline) {
+                ForEach(validScreens, id: \.id) { screen in
+                    displaySelectorRow(screen: screen, isSelected: screen.id == selected.id, palette: p)
+                }
+            }
+        }
+    }
+
+    private func displaySelectorRow(
+        screen: UITransition.Screen,
+        isSelected: Bool,
+        palette p: UIThemePaletteBridge
+    ) -> some View {
+        let statusLabel: String = {
+            if !screen.online { return "离线" }
+            if screen.sleeping { return "休眠" }
+            return "在线"
+        }()
+        let statusDotColor: Color = {
+            if !screen.online { return p.error }
+            if screen.sleeping { return p.warning }
+            return p.positive
+        }()
+        let transport = adapter.screenTransportLabel(for: screen.id)
+        let innerRadius = max(8, p.concentricRadius(outer: p.radiusCard, inset: p.spaceCard))
+
+        return Button {
+            guard screen.id != summary.selected else { return }
+            _ = adapter.send(.selectScreen(screen.id))
+        } label: {
+            HStack(spacing: p.spaceInline) {
+                Circle()
+                    .fill(statusDotColor)
+                    .frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(screen.name)
+                        .font(p.snapshot.common.typeBody.swiftUIFont(
+                            sizeOverride: 13.5,
+                            weightOverride: isSelected ? .semibold : .medium
+                        ))
+                        .foregroundStyle(isSelected ? p.onSelected : p.ink)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    Text("\(statusLabel) · \(transport)")
+                        .font(p.captionFont)
+                        .foregroundStyle(isSelected ? p.onSelected.opacity(0.82) : p.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: p.spaceInline)
+
+                if isSelected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(p.onSelected)
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.horizontal, p.spaceRow)
+            .padding(.vertical, p.spaceInline)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background {
+                RoundedRectangle(cornerRadius: innerRadius, style: .continuous)
+                    .fill(isSelected ? p.selected : p.tile)
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: innerRadius, style: .continuous)
+                    .strokeBorder(
+                        isSelected ? p.selected : p.effectiveContourColor,
+                        lineWidth: p.effectiveContourWidth
+                    )
+            }
+            .contentShape(RoundedRectangle(cornerRadius: innerRadius, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(screen.name)，\(statusLabel)，\(transport)")
+        .accessibilityValue(isSelected ? "已选中" : "未选中")
+        .accessibilityHint("点按切换当前调节的显示器")
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+    }
+
+    // MARK: - Display-02 Brightness Control (Base-06 + §4.2 Hotplug Identity Lock)
+
+    private func brightnessControlGroup(
+        selected: UITransition.Screen,
+        palette p: UIThemePaletteBridge
+    ) -> some View {
+        let isBuiltin = selected.id.hasPrefix("builtin:")
+        let reading = adapter.brightnessFlow.reading(for: selected, isBuiltin: isBuiltin)
+        let sliderRange = adapter.brightnessFlow.sliderRange(for: selected.id)
+        let isSliderDisabled = !selected.online || selected.sleeping
+
+        return UIBaseGroup(
+            title: "亮度调节",
+            subtitle: isBuiltin ? "内置屏支持 0%–100%" : "外接屏支持 1%–100%"
+        ) {
+            VStack(alignment: .leading, spacing: p.spaceRow) {
+                UIBaseRangeSlider(
+                    label: "\(selected.name)，亮度",
+                    reading: reading,
+                    range: sliderRange,
+                    step: 1,
+                    unit: "%",
+                    isDisabled: isSliderDisabled,
+                    scrollWheelEnabled: true,
+                    showStepButtons: true,
+                    onBegin: { _ in
+                        adapter.beginBrightnessDrag(targetId: selected.id)
+                    },
+                    onPreview: { val in
+                        adapter.previewBrightness(val)
+                    },
+                    onCommit: { val, reason in
+                        adapter.commitBrightness(
+                            val,
+                            reason: reason,
+                            fallbackTargetId: selected.id
+                        )
+                    }
+                )
+                .id(selected.id)
+
+                if !selected.online {
+                    UIBaseInlineNotice(
+                        kind: .offline,
+                        title: "设备离线",
+                        reason: "「\(selected.name)」当前离线，亮度调节已禁用。",
+                        primaryActionTitle: "刷新",
+                        onPrimaryAction: {
+                            _ = adapter.send(.refresh)
+                        }
+                    )
+                } else if selected.sleeping {
+                    UIBaseInlineNotice(
+                        kind: .recoverable,
+                        title: "屏幕已休眠",
+                        reason: "「\(selected.name)」当前处于休眠/软熄屏状态，唤醒后可继续调节亮度。",
+                        primaryActionTitle: adapter.canWakeSleepingScreen(selected.id) ? "唤醒至 10%" : nil,
+                        onPrimaryAction: adapter.canWakeSleepingScreen(selected.id) ? {
+                            adapter.wakeSleepingScreen(selected.id)
+                        } : nil
+                    )
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func moduleVisibilitySummaryHint(palette p: UIThemePaletteBridge) -> some View {
+        let hiddenModules: [String] = {
+            var list: [String] = []
+            if !state.controllers.isEmpty && !state.showPictureControlsInPanel { list.append("画面与控光") }
+            if !state.showDisplayPowerInPanel { list.append("屏幕开关") }
+            if state.showTopologyRebuildControl && !state.showTopologyRebuildInPanel { list.append("显示拓扑") }
+            return list
+        }()
+
+        if !hiddenModules.isEmpty {
+            HStack(spacing: p.spaceInline) {
+                Image(systemName: "eye.slash")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(p.secondary)
+                Text("已隐藏扩展模块：\(hiddenModules.joined(separator: "、"))（右键状态栏或外观页可重新显示）")
+                    .font(p.captionFont)
+                    .foregroundStyle(p.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, p.spaceInline)
+        }
+    }
+
+    // MARK: - 协同 Tab (P3 Shell Read-Only Summary)
+
+    private func synergyTabContent(palette p: UIThemePaletteBridge) -> some View {
+        let peerConnected = summary.connected
+        let peerName = state.peerLink.pairedPeer?.peerHostName ?? "未配对设备"
+        let kvmStateText: String = {
+            if state.kvmCursorLockedOnPeer {
+                return "光标已锁定"
+            }
+            if state.kvmCrossingActive {
+                return "跨屏已激活"
+            }
+            return peerConnected ? "待命" : "未连接"
+        }()
+
+        return UIBaseGroup(
+            title: "多机协同状态",
+            subtitle: "只读摘要 · 完整操作在控制中心"
+        ) {
+            VStack(alignment: .leading, spacing: p.spaceRow) {
+                HStack(spacing: p.spaceInline) {
+                    UIBaseStatusReadout(
+                        title: "协同连接",
+                        valueText: peerConnected ? "已连接" : "未连接",
+                        status: peerConnected ? .positive : .normal,
+                        reason: peerName,
+                        prominentNumber: false
+                    )
+                    UIBaseStatusReadout(
+                        title: "键鼠跨屏",
+                        valueText: kvmStateText,
+                        status: state.kvmCrossingActive ? .positive : .normal,
+                        reason: "传输队列 \(summary.transfers) 项",
+                        prominentNumber: false
+                    )
+                }
+
+                UIBaseActionButton(
+                    title: "在控制中心打开多机协同",
+                    systemImage: "rectangle.connected.to.line.below",
+                    variant: .prominent,
+                    compact: false,
+                    accessibilityHintText: "前往控制中心的多机协同页面"
+                ) {
+                    onDismiss?()
+                    _ = adapter.navigate(
+                        to: UITransition.Route(page: .peer),
+                        fromQuickPanel: true
+                    )
+                }
+            }
+        }
+    }
+
+    // MARK: - 音频 Tab (P3 Shell Read-Only Summary)
+
+    private func audioTabContent(palette p: UIThemePaletteBridge) -> some View {
+        let outputCount = summary.outputs
+        let activeOutputName = state.activeAudioOutput?.name
+            ?? state.audioMixer.outputs.first(where: \.isDefaultSystemOutput)?.displayName
+            ?? "系统默认输出"
+
+        return UIBaseGroup(
+            title: "音频路由摘要",
+            subtitle: state.showAudioMixerInPanel ? "只读摘要 · 完整混音在控制中心" : "已在面板隐藏音频混音模块"
+        ) {
+            VStack(alignment: .leading, spacing: p.spaceRow) {
+                UIBaseStatusReadout(
+                    title: "可用音频输出",
+                    valueText: "\(outputCount)",
+                    unit: "台",
+                    status: outputCount > 0 ? .positive : .unknown,
+                    reason: activeOutputName,
+                    prominentNumber: true
+                )
+
+                UIBaseActionButton(
+                    title: "在控制中心打开音频路由",
+                    systemImage: "waveform",
+                    variant: .prominent,
+                    compact: false,
+                    accessibilityHintText: "前往控制中心的音频路由页面"
+                ) {
+                    onDismiss?()
+                    _ = adapter.navigate(
+                        to: UITransition.Route(page: .audio),
+                        fromQuickPanel: true
+                    )
+                }
+            }
+        }
+    }
+
+    // MARK: - Explicit Reachable Footer (E09, E10)
+
+    private func footerBar(palette p: UIThemePaletteBridge) -> some View {
+        let canCalibrate = state.screenCalibration.canStartCalibration
+        return VStack(alignment: .leading, spacing: p.spaceInline) {
+            if state.hasTrackedDisabledSystemDisplay {
+                Text("退出 MiDisplay 时将自动恢复由本应用软关闭的屏幕")
+                    .font(p.captionFont)
+                    .foregroundStyle(p.secondary)
+            }
+
+            HStack(spacing: p.spaceInline) {
+                UIBaseActionButton(
+                    title: "实屏校准",
+                    systemImage: "ruler",
+                    variant: .standard,
+                    isDisabled: !canCalibrate,
+                    compact: true,
+                    accessibilityHintText: "启动实屏标尺校准"
+                ) {
+                    onDismiss?()
+                    state.screenCalibration.startCalibrationFromLocal()
+                }
+
+                Spacer(minLength: p.spaceInline)
+
+                UIBaseActionButton(
+                    title: "退出 MiDisplay",
+                    systemImage: "power",
+                    variant: .destructive,
+                    compact: true,
+                    accessibilityHintText: "安全退出 MiDisplay 并自动恢复软关闭屏幕"
+                ) {
+                    onDismiss?()
+                    NSApp.terminate(nil)
+                }
+            }
+        }
+        .padding(.top, 2)
+    }
+}
