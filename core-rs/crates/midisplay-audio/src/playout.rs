@@ -914,6 +914,26 @@ impl SyncJitterPlayoutBuffer {
         let instant_err_ms = if is_sync_mode {
             let err_us = dac_output_mono_us.saturating_sub(target_local_dac_us);
             self.last_phase_error_us = err_us.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+            // Missing-packet gap hold: if the head packet's acoustic deadline is still more
+            // than one full callback duration in the future (e.g. 1..N packets dropped on
+            // Wi-Fi while a later packet is already queued), DO NOT pull the future packet
+            // early! Hold it in the queue, emit smooth PLC for this missing slot, and advance
+            // `consumed_pts_us` so the future packet plays at its exact target acoustic time.
+            if target_local_dac_us > dac_output_mono_us.saturating_add(cb_duration_us) {
+                for f in 0..out_frames {
+                    let plc = self.next_plc_frame();
+                    out_interleaved[f * ch] = plc[0];
+                    if ch == 2 {
+                        out_interleaved[f * ch + 1] = plc[1];
+                    }
+                }
+                let next_pts = self
+                    .consumed_pts_us
+                    .unwrap_or(head_pts_us)
+                    .saturating_add(cb_duration_us);
+                self.consumed_pts_us = Some(next_pts);
+                return true;
+            }
             (err_us as f64) * 1e-3
         } else {
             let err_frames = (self.buffered_frames() as f64) - (self.solo_target_frames as f64);

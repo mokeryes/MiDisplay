@@ -44,9 +44,18 @@ fn make_desc(uuid: &str, tier: u8) -> NodeClockDescriptor {
 
 fn fill_chaos_audio_block(packet_idx: u64, out_stereo: &mut [f32; STEREO_LEN]) {
     let start_sample = packet_idx * (FRAME_SAMPLES as u64);
+    let is_marker = packet_idx >= 20 && (packet_idx % 20 == 0);
     for f in 0..FRAME_SAMPLES {
-        let t = ((start_sample + f as u64) as f64) / (SAMPLE_RATE_HZ as f64);
-        let s = (0.35 * (TAU * 440.0 * t).sin()) as f32;
+        let s_idx = start_sample + f as u64;
+        let t = (s_idx as f64) / (SAMPLE_RATE_HZ as f64);
+        // Non-periodic multi-tone + periodic broadband marker so cross-correlation has
+        // an unambiguous lag peak across ±31 ms without 440 Hz cycle-slip aliasing.
+        let mut val = 0.22 * (TAU * 440.0 * t).sin() + 0.10 * (TAU * 733.0 * t).sin();
+        if is_marker && f < 48 {
+            let win = 0.5 * (1.0 - (TAU * (f as f64) / 48.0).cos());
+            val += 0.50 * win * (TAU * 2_400.0 * (f as f64) / (SAMPLE_RATE_HZ as f64)).sin();
+        }
+        let s = val as f32;
         out_stereo[f * 2] = s;
         out_stereo[f * 2 + 1] = s;
     }
