@@ -266,6 +266,14 @@ LRESULT CALLBACK App::MessageProc(HWND hwnd, UINT message, WPARAM w, LPARAM l)
 {
     auto self = reinterpret_cast<App*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (!self) return DefWindowProcW(hwnd, message, w, l);
+    if (message == WM_NCDESTROY)
+    {
+        self->m_transition.reset();
+        self->m_policy = {};
+        if (self->m_endpoint == hwnd) self->m_endpoint = nullptr;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        return DefWindowProcW(hwnd, message, w, l);
+    }
     if (message == WM_COPYDATA)
     {
         auto data = reinterpret_cast<COPYDATASTRUCT const*>(l);
