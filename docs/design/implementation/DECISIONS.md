@@ -12,5 +12,11 @@
 | D06 | 独立记录只读启动，保护旧配置 | 损坏和未来版本留存原值。P1 不提交候选主题 |
 | D07 | P1 先交接已有试点 | 刷新和明确设置目标可复用原方法。普通设置仍保留上次分区。亮度只用假接收器 |
 | D08 | 保留两套主题的设计资料 | Liquid Glass 与 Hybrid Neumorphism 共用行为。视觉约束仍遵循根 DESIGN.md 和实施计划第 1 节 |
+| D09 | 导航历史退化跳重与原子提交（Q1 / N4） | `Router.step` / `Store::Dispatch` 在副本上循环 pop 跳过退化重合项，全部重合时返回 `unavailable` 且保留原历史；仅在 `sink` 成功后原子提交，并双端统一 `maxHistory = 64`。提交 `ba5640d`、`c32db9b`，L4 审校通过，Mac 单测与 C++20 辅助复核通过 |
+| D10 | 观察者回调替换采用单调递增 `token` 快照（Q2） | 双端维护单调递增 `nextToken` / `nextToken_`；派发前按 `token` 升序快照 `(key, token)`，执行前校验 `revision == version` 与 live `entry.token == item.token`，确保同轮被替换的旧闭包绝不执行，新闭包于下一轮生效。提交 `ba5640d`、`c32db9b`，L4 审校通过 |
+| D11 | 控制器身份键弱引用与窗口销毁显式清理（Q4） | macOS 适配器改用 `ControllerKey`（`.smart(UUID)` / `.external(UUID)`）配合 `weak var controller: AnyObject?` 与 `===` 校验，消除指针 ABA 与同 UUID 重建丢订阅；Windows 于 `App::MessageProc` 的 `WM_NCDESTROY` 分支重置 `m_transition`、清空 `m_policy`、置空匹配 `m_endpoint` 并清零 `GWLP_USERDATA`。提交 `ba5640d`、`c32db9b`；实机热插拔与跨进程重连仍待实机补测 |
+| D12 | `"previous": null` 解码与跨端记录长度边界（Q5） | Windows `UIThemeRecord.h` 先经 `GetNamedValue(L"previous")` 校验 `JsonValueType::Null` 与 `Object`，再调 `GetNamedObject`（规避 `<windows.h>` `GetObject` 宏冲突）。记录跨端单位现状：macOS 按 UTF-8 `4096` 字节、Windows 按 UTF-16 `4096` 码元上限校验；双端单测均覆盖 4096 通过 / 4097 拒绝且不覆写原值/旧键。提交 `ba5640d`、`c32db9b` |
+| D13 | P1 协议冻结红线与 N1 / N3 / N5 分期排期 | 本阶段严禁改动 `windows/TrayProtocol.h` 与旧业务默认值。**N1**（`SystemDisplay.cpp:1381` 写入 82–105+ UTF-16 字符路径被 `stableKey[96]` 截断后在 `UITransition.h:146,166` 退化为空身份）与 **N3**（`MonitorController.swift:48` 与 `TrayProtocol.h:454` 默认 `backlight = 0` 与非内置写入下限 `1` 的契约差异）登记排入 **P3**；**N5**（`TrayHost.cpp:841-848` 启用 `MIDISPLAY_UI_P1=1` 时托盘侧调用 `RoInitialize` + `JsonObject::Parse`）列入 Windows 实机 `TrayMemory.ps1`（`< 15 MiB` 私有工作集）必测回归项 |
+| D14 | 前瞻对齐未来 Rust 共享内核 `core-rs` 的 P2/P4 UI 状态插槽（N6） | 当前 P1 `Summary` 冻结单对端 `connected: Bool` 与 `outputs: Int` 以保持最小改动面。明确登记在 **P2/P4** 随 `core-rs` 演进预留扩展插槽：① 多节点 `peers: [PeerSummary]`（$N \ge 2$）；② M7 零回声同步音频每输出延迟微调（ms）、蓝牙校准与 Solo↔Sync 状态徽章；③ 远期 Phase 5 `active_agent_session` 状态插槽。注：仓库当前尚未合入 `docs/RUST_CORE_SPEC.md`，待对应规范落地后同步引用 |
 
-新增决策需记录任务号、问题、可复现实例、兼容性影响、采用方案、确认人及验证结果。遇到业务语义、协议布局或 UI 范围变化时先登记并交回评审，继续其余独立任务。
+新增决策需记录任务号、问题、可复现实例、兼容性影响、采用方案、确认人及验证结果。遇到业务语义、协议布局或 UI 范围变化时先登记并交回当前主责团队评审与用户确认，继续其余独立任务。
