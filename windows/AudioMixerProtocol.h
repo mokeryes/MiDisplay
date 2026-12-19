@@ -736,6 +736,66 @@ namespace AudioMixer
         return std::clamp(baseVol + unwrapped / kRotaryDialDegPerPercent, 0.0, 100.0);
     }
 
+    // MiDisplay 渲染音频会话专用 GUID（与默认空会话隔离，严防多进程同 exe 误静音）
+    inline constexpr wchar_t kMiDisplayRenderAudioSessionGuidLowerW[] = L"9b3a1e44-7f2c-4e18-b862-6d4e5f9a21c0";
+
+    // 判断 WASAPI SessionIdentifier / SessionInstanceIdentifier 是否属于 MiDisplay 自身渲染会话或同可执行文件子进程（如 --ui）
+    inline bool IsOwnMiDisplaySessionIdentifier(
+        std::wstring_view sessionId,
+        std::wstring_view selfExeBasename = L"MiDisplay.exe") noexcept
+    {
+        if (sessionId.empty())
+        {
+            return false;
+        }
+        auto toLowerAsciiW = [](std::wstring_view input) {
+            std::wstring out;
+            out.reserve(input.size());
+            for (wchar_t ch : input)
+            {
+                if (ch >= L'A' && ch <= L'Z')
+                {
+                    out.push_back(static_cast<wchar_t>(ch - L'A' + L'a'));
+                }
+                else
+                {
+                    out.push_back(ch);
+                }
+            }
+            return out;
+        };
+
+        std::wstring const sidLower = toLowerAsciiW(sessionId);
+        if (sidLower.find(kMiDisplayRenderAudioSessionGuidLowerW) != std::wstring::npos)
+        {
+            return true;
+        }
+
+        auto matchesExeBasename = [&](std::wstring_view exeName) -> bool {
+            if (exeName.empty()) return false;
+            std::wstring const exeLower = toLowerAsciiW(exeName);
+            size_t pos = 0u;
+            while ((pos = sidLower.find(exeLower, pos)) != std::wstring::npos)
+            {
+                bool const leftOk = (pos == 0u) || (sidLower[pos - 1u] == L'\\') || (sidLower[pos - 1u] == L'/') || (sidLower[pos - 1u] == L'|');
+                size_t const endPos = pos + exeLower.size();
+                bool const rightOk = (endPos == sidLower.size()) || (sidLower[endPos] == L'%') || (sidLower[endPos] == L'|');
+                if (leftOk && rightOk)
+                {
+                    return true;
+                }
+                pos += exeLower.size();
+            }
+            return false;
+        };
+
+        if (matchesExeBasename(selfExeBasename))
+        {
+            return true;
+        }
+        return matchesExeBasename(L"midisplay.exe") || matchesExeBasename(L"monitorswitch.exe");
+    }
+
     // RC-4: 物理麦克风 OS 硬件静音策略与防双重衰减软件增益（纯 C++20 可单测）
     inline constexpr bool ComputeMicHardwareMutePolicy(
         bool micMuted,

@@ -378,6 +378,24 @@ namespace AudioMixer
             0x7a4e91c3u, 0x5b28u, 0x4d6fu, { 0x91u, 0x3au, 0xc8u, 0x0du, 0x42u, 0x19u, 0xe7u, 0x54u }
         };
 
+        // MiDisplay 定向渲染流专用 WASAPI AudioSessionGuid（隔离 --ui 子进程与历史默认会话，杜绝自静音）
+        inline constexpr GUID kMiDisplayRenderAudioSessionGuid = {
+            0x9b3a1e44u, 0x7f2cu, 0x4e18u, { 0xb8u, 0x62u, 0x6du, 0x4eu, 0x5fu, 0x9au, 0x21u, 0xc0u }
+        };
+
+        std::wstring GetCurrentExecutableBasenameW()
+        {
+            wchar_t pathBuf[MAX_PATH * 2]{};
+            DWORD const len = ::GetModuleFileNameW(nullptr, pathBuf, static_cast<DWORD>(std::size(pathBuf) - 1u));
+            if (len == 0u || len >= std::size(pathBuf) - 1u)
+            {
+                return L"MiDisplay.exe";
+            }
+            std::wstring_view const full(pathBuf, len);
+            size_t const slash = full.find_last_of(L"\\/");
+            return std::wstring((slash == std::wstring_view::npos) ? full : full.substr(slash + 1u));
+        }
+
         class ScopedCoTaskMemWStr
         {
         public:
@@ -1973,11 +1991,8 @@ namespace AudioMixer
 
     void AudioMixerEngine::Impl::PerformCrashRecoverySessionMuteRestoreWin32()
     {
+        std::lock_guard<std::recursive_mutex> sessLock(sessionSuppressMutex);
         auto entries = Config::GetAudioSessionMuteRecovery();
-        if (entries.empty())
-        {
-            return;
-        }
 
         ScopedComInit com;
         if (!com.Ok()) return;
@@ -1990,6 +2005,75 @@ namespace AudioMixer
             __uuidof(IMMDeviceEnumerator),
             reinterpret_cast<void**>(enumerator.Put()));
         if (FAILED(hr) || !enumerator)
+        {
+            return;
+        }
+
+        // 先自愈当前默认端点上任何误被静音的 MiDisplay 自身会话（包含旧版默认会话与专属渲染会话）
+        std::wstring const selfExeBaseW = GetCurrentExecutableBasenameW();
+        {
+            ComPtr<IMMDevice> defDev;
+            if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, defDev.Put())) && defDev)
+            {
+                ComPtr<IAudioSessionManager2> mgr;
+                if (SUCCEEDED(defDev->Activate(
+                        __uuidof(IAudioSessionManager2),
+                        CLSCTX_ALL,
+                        nullptr,
+                        reinterpret_cast<void**>(mgr.Put())))
+                    && mgr)
+                {
+                    ComPtr<IAudioSessionEnumerator> sessEnum;
+                    if (SUCCEEDED(mgr->GetSessionEnumerator(sessEnum.Put())) && sessEnum)
+                    {
+                        int count = 0;
+                        if (SUCCEEDED(sessEnum->GetCount(&count)) && count > 0)
+                        {
+                            DWORD const selfPid = ::GetCurrentProcessId();
+                            for (int i = 0; i < count; ++i)
+                            {
+                                ComPtr<IAudioSessionControl> ctrl;
+                                if (FAILED(sessEnum->GetSession(i, ctrl.Put())) || !ctrl) continue;
+                                ComPtr<IAudioSessionControl2> ctrl2;
+                                if (FAILED(ctrl->QueryInterface(
+                                        __uuidof(IAudioSessionControl2),
+                                        reinterpret_cast<void**>(ctrl2.Put())))
+                                    || !ctrl2)
+                                {
+                                    continue;
+                                }
+                                DWORD pid = 0u;
+                                GUID groupGuid{};
+                                std::wstring const sid = ExtractSessionIdWin32(ctrl2.Get());
+                                bool const isOwn =
+                                    (SUCCEEDED(ctrl2->GetProcessId(&pid)) && pid == selfPid)
+                                    || (SUCCEEDED(ctrl->GetGroupingParam(&groupGuid))
+                                        && ::IsEqualGUID(groupGuid, kMiDisplayRenderAudioSessionGuid))
+                                    || IsOwnMiDisplaySessionIdentifier(sid, selfExeBaseW);
+                                if (!isOwn) continue;
+
+                                ComPtr<ISimpleAudioVolume> simpleVol;
+                                if (SUCCEEDED(ctrl->QueryInterface(
+                                        __uuidof(ISimpleAudioVolume),
+                                        reinterpret_cast<void**>(simpleVol.Put())))
+                                    && simpleVol)
+                                {
+                                    BOOL curMuted = FALSE;
+                                    if (SUCCEEDED(simpleVol->GetMute(&curMuted)) && curMuted != FALSE)
+                                    {
+                                        (void)simpleVol->SetMute(FALSE, nullptr);
+                                        (void)simpleVol->SetMasterVolume(1.0f, nullptr);
+                                        LogAudioInfo("[Audio] startup self-healed muted MiDisplay audio session.");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (entries.empty())
         {
             return;
         }
@@ -2181,6 +2265,7 @@ namespace AudioMixer
         }
 
         DWORD const selfPid = ::GetCurrentProcessId();
+        std::wstring const selfExeBaseW = GetCurrentExecutableBasenameW();
         std::wstring const epIdW = NormalizeRecoveryFieldW(Utf8ToWide(suppressedSessionEndpointUid));
         if (epIdW.empty())
         {
@@ -2189,6 +2274,7 @@ namespace AudioMixer
 
         size_t newlySuppressed = 0u;
         size_t reEnforced = 0u;
+        size_t selfSkipped = 0u;
         for (int i = 0; i < count; ++i)
         {
             ComPtr<IAudioSessionControl> ctrl;
@@ -2209,14 +2295,35 @@ namespace AudioMixer
                 continue;
             }
 
+            std::wstring const sid = ExtractSessionIdWin32(ctrl2.Get());
             DWORD pid = 0u;
-            if (SUCCEEDED(ctrl2->GetProcessId(&pid)) && pid == selfPid)
+            GUID groupGuid{};
+            bool const isOwnSession =
+                (SUCCEEDED(ctrl2->GetProcessId(&pid)) && pid == selfPid)
+                || (SUCCEEDED(ctrl->GetGroupingParam(&groupGuid))
+                    && ::IsEqualGUID(groupGuid, kMiDisplayRenderAudioSessionGuid))
+                || IsOwnMiDisplaySessionIdentifier(sid, selfExeBaseW);
+            if (isOwnSession)
             {
-                // 永不静音 MiDisplay 自身渲染流
+                // 永不静音 MiDisplay 自身渲染流（含 --ui 子进程与专属渲染 GUID），如被外部/旧版误静音则立即自愈
+                ++selfSkipped;
+                ComPtr<ISimpleAudioVolume> ownVol;
+                if (SUCCEEDED(ctrl->QueryInterface(
+                        __uuidof(ISimpleAudioVolume),
+                        reinterpret_cast<void**>(ownVol.Put())))
+                    && ownVol)
+                {
+                    BOOL ownMuted = FALSE;
+                    if (SUCCEEDED(ownVol->GetMute(&ownMuted)) && ownMuted != FALSE)
+                    {
+                        (void)ownVol->SetMute(FALSE, nullptr);
+                        (void)ownVol->SetMasterVolume(1.0f, nullptr);
+                        LogAudioInfo("[Audio] self-healed muted MiDisplay render session during default suppression.");
+                    }
+                }
                 continue;
             }
 
-            std::wstring const sid = ExtractSessionIdWin32(ctrl2.Get());
             if (sid.empty())
             {
                 continue;
@@ -2307,6 +2414,7 @@ namespace AudioMixer
             LogAudioInfo("[Audio] default-output non-self session suppression: newlyMuted="
                 + std::to_string(newlySuppressed)
                 + " reEnforced=" + std::to_string(reEnforced)
+                + " selfSkipped=" + std::to_string(selfSkipped)
                 + " tracked=" + std::to_string(suppressedSessions.size()));
         }
     }
@@ -3784,7 +3892,7 @@ namespace AudioMixer
                 bufferDurationHns,
                 0,
                 &wf.Format,
-                nullptr);
+                &kMiDisplayRenderAudioSessionGuid);
             if (FAILED(hr))
             {
                 if ((hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_RESOURCES_INVALIDATED)
@@ -3799,6 +3907,19 @@ namespace AudioMixer
                 }
                 exitGuard.SetHr(hr);
                 break;
+            }
+
+            // 强制确保 MiDisplay 自身渲染会话未静音且满幅 1.0，杜绝系统音量合成器残留静音导致无声
+            {
+                ComPtr<ISimpleAudioVolume> sessionVol;
+                if (SUCCEEDED(audioClient->GetService(
+                        __uuidof(ISimpleAudioVolume),
+                        reinterpret_cast<void**>(sessionVol.Put())))
+                    && sessionVol)
+                {
+                    (void)sessionVol->SetMute(FALSE, nullptr);
+                    (void)sessionVol->SetMasterVolume(1.0f, nullptr);
+                }
             }
 
             UINT32 bufferFrames = 0;
@@ -6453,9 +6574,6 @@ namespace AudioMixer
                 RefreshLocalCatalogWin32(true);
             }
 
-            // 5.5 先消费合并后的硬件音量写请求，确保拖动滑块时 <2ms 即时生效，不排在重对账后面
-            DrainPendingHardwareVolumesWin32();
-
             // 6. 检查退避冷却是否到期并消费最新路由世代对账
             uint64_t const nowMs = SteadyNowMs();
             bool backoffDue = false;
@@ -6468,13 +6586,18 @@ namespace AudioMixer
                 }
             }
             auto const pendingGen = routingCoordinator.ConsumePendingGeneration();
-            if (pendingGen.has_value() || catalogRefreshed || anyReaped || backoffDue)
+            bool const needReconcile = pendingGen.has_value() || catalogRefreshed || anyReaped || backoffDue;
+            if (!needReconcile)
+            {
+                // 纯音量拖拽无拓扑/静音态切换：优先 <2ms 直接冲刷硬件音量，绝不排在重对账后；
+                // 若存在路由切换（如从一级静音切到 Mac 播音），必须先由 ReconcileWorkersWin32 解除一级静音后再写音量，防止未静音写请求被丢弃！
+                DrainPendingHardwareVolumesWin32();
+            }
+            else
             {
                 ReconcileWorkersWin32(pendingGen.value_or(routingCoordinator.LatestGeneration()));
+                DrainPendingHardwareVolumesWin32();
             }
-
-            // 7. 对账后再次消费期间新到达的硬件音量写请求（同套间 MTA 内安全执行 COM）
-            DrainPendingHardwareVolumesWin32();
 
             // 7.5 消费新会话到达通知或 1500ms 轻扫兜底（抑制新打开的非本进程应用 / 恢复重新打开的历史会话）
             {

@@ -2069,6 +2069,28 @@ namespace
         vLow = AudioMixer::ComputeRotaryDialDeltaVolume(vLow, 2.8);
         EXPECT_NEAR(vLow, 1.0, 1e-9);
     }
+
+    void TestOwnMiDisplaySessionIdentifierGuard()
+    {
+        // 1. 专用渲染 GUID 命中（大小写无关）
+        EXPECT_TRUE(AudioMixer::IsOwnMiDisplaySessionIdentifier(
+            L"{0.0.0.00000000}.{ep}|\\Device\\HarddiskVolume3\\App\\Custom.exe%b{9B3A1E44-7F2C-4E18-B862-6D4E5F9A21C0}"));
+        // 2. 同 exe 子进程（如 MiDisplay.exe --ui）默认会话命中，严防误静音共享默认会话
+        EXPECT_TRUE(AudioMixer::IsOwnMiDisplaySessionIdentifier(
+            L"{0.0.0.00000000}.{ep}|\\Device\\HarddiskVolume3\\MiDisplay\\MiDisplay.exe%b{00000000-0000-0000-0000-000000000000}|1%b12345"));
+        // 3. 兼容旧名 MonitorSwitch.exe
+        EXPECT_TRUE(AudioMixer::IsOwnMiDisplaySessionIdentifier(
+            L"{0.0.0.00000000}.{ep}|\\Device\\HarddiskVolume3\\MonitorSwitch.exe%b{00000000-0000-0000-0000-000000000000}"));
+        // 4. 第三方应用与系统提示音绝不误放行
+        EXPECT_TRUE(!AudioMixer::IsOwnMiDisplaySessionIdentifier(
+            L"{0.0.0.00000000}.{ep}|\\Device\\HarddiskVolume3\\Google\\Chrome\\chrome.exe%b{00000000-0000-0000-0000-000000000000}"));
+        EXPECT_TRUE(!AudioMixer::IsOwnMiDisplaySessionIdentifier(
+            L"{0.0.0.00000000}.{ep}|#%b{A9EF3FD9-4240-455E-A4D5-F2B3301887B2}"));
+        // 5. 防止子串误判（如 FakeMiDisplay.exe）
+        EXPECT_TRUE(!AudioMixer::IsOwnMiDisplaySessionIdentifier(
+            L"{0.0.0.00000000}.{ep}|\\Device\\HarddiskVolume3\\FakeMiDisplay.exe%b{00000000-0000-0000-0000-000000000000}"));
+        EXPECT_TRUE(!AudioMixer::IsOwnMiDisplaySessionIdentifier(L""));
+    }
 } // namespace
 
 int main()
@@ -2106,6 +2128,7 @@ int main()
     RunTest("LegacyStateSyncCompatAndExplicitEmptyRoutes", TestLegacyStateSyncCompatAndExplicitEmptyRoutes);
     RunTest("PerOutputAec3GatingAndUnroutedVolumeKeyImmunity", TestPerOutputAec3GatingAndUnroutedVolumeKeyImmunity);
     RunTest("ProportionalMasterTargetsAndDialMath", TestProportionalMasterTargetsAndDialMath);
+    RunTest("OwnMiDisplaySessionIdentifierGuard", TestOwnMiDisplaySessionIdentifierGuard);
 
     std::cout << "Summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;
