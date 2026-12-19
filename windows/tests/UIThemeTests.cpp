@@ -443,7 +443,7 @@ namespace
         REQUIRE(!HasState(qiDisplay04DisHover.effectiveStates, ControlState::Pressed));
         REQUIRE(HasState(qiDisplay04DisHover.effectiveStates, ControlState::Disabled));
         REQUIRE(qiDisplay04DisHover.fill.ToHexRGBA() == "#FFFFFFE6");
-        REQUIRE(qiDisplay04DisHover.text.ToHexRGBA() == "#595960FF");
+        REQUIRE(qiDisplay04DisHover.text.ToHexRGBA() == "#111114FF");
 
         // quiet-ink dark & reduceMotion
         Environment reduceMotionDark{ResolvedMode::Dark, false, false, true, true, 1.0};
@@ -1187,8 +1187,7 @@ namespace
         ResolvedComponentSlots const& resolved,
         std::string const& key,
         JsonValue const& expected,
-        std::string const& ctx,
-        bool isDisabledMaskingScenario = false)
+        std::string const& ctx)
     {
         std::string full = ctx + "." + key;
         if (key == "fill")
@@ -1200,21 +1199,7 @@ namespace
         {
             REQUIRE_MSG(resolved.IsSlotOpen(Slot::Text) && expected.IsString(), full);
             std::string actual = resolved.text.ToHexRGBA();
-            if (isDisabledMaskingScenario && actual != expected.AsString())
-            {
-                // KNOWN PARITY DRIFT: windows/UIThemeEngine.h:2641 applies built-in Disabled -> Text=$color.secondary
-                // (#595960FF in quiet-ink light), whereas macos/Sources/Core/UIThemeResolver.swift and
-                // tests/ui-theme/valid/expected-snapshots.json keep $color.ink (#111114FF).
-                // Strict assertion below ensures this branch fails as soon as either side is reconciled.
-                std::cerr << "[KNOWN PARITY DRIFT] " << full
-                          << ": engine=" << actual << " ($color.secondary via UIThemeEngine.h:2641)"
-                          << " vs expected-snapshots.json=" << expected.AsString() << "\n";
-                REQUIRE_MSG(actual == "#595960FF", full + ": unexpected text color drift " + actual);
-            }
-            else
-            {
-                REQUIRE_MSG(actual == expected.AsString(), full + ": expected " + expected.AsString() + ", got " + actual);
-            }
+            REQUIRE_MSG(actual == expected.AsString(), full + ": expected " + expected.AsString() + ", got " + actual);
         }
         else if (key == "detail")
         {
@@ -1562,10 +1547,9 @@ namespace
                             REQUIRE_MSG(HasState(resolved.effectiveStates, ControlState::Disabled), "disabled must remain active at " + ctx);
                         }
                         auto const& expectedSlots = RequireKey(sc, "expected", ctx).AsObject();
-                        bool isDisabledMasking = (scName == "disabledStateMasking");
                         for (auto const& [slotKey, slotVal] : expectedSlots)
                         {
-                            AssertComponentSlotValue(resolved, slotKey, slotVal, ctx + ".expected", isDisabledMasking);
+                            AssertComponentSlotValue(resolved, slotKey, slotVal, ctx + ".expected");
                         }
                     }
 

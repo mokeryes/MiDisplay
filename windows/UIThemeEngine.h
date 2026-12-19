@@ -2638,10 +2638,9 @@ namespace UITheme
                     setIfOpen(Slot::Mark, "$color.error");
                     break;
                 case ControlState::Disabled:
-                    setIfOpen(Slot::Text, "$color.secondary");
-                    setIfOpen(Slot::Detail, "$color.secondary");
-                    setIfOpen(Slot::Indicator, "$color.secondary");
-                    setIfOpen(Slot::Mark, "$color.secondary");
+                    // Disabled masks interactive states (Hover/Pressed/Dragging) above and
+                    // preserves base static colors unless explicitly overridden by the theme
+                    // (100% parity with Swift UIThemeResolver.swift & expected-snapshots.json).
                     break;
                 }
 
