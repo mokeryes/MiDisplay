@@ -131,6 +131,9 @@ public:
     void SetAutoSpeakerAec(bool enabled);
     void ToggleAllAudioHosts();
     void SetAudioExpandedColumn(int column);
+    void SetAudioRouterViewMode(int mode);
+    void SetAudioMicExpanded(bool expanded);
+    void RescanVirtualMic();
 
     void SwitchSource(int sourceId);
     void SwitchDdcInput(DdcProtocol::DdcInputPortSpec spec);
@@ -573,6 +576,7 @@ private:
     AudioMixer::EntityVersionStamp NextAudioStamp();
     std::string LocalAudioHostId() const;
     std::string LocalAudioHostShortName() const;
+    std::vector<std::string> OnlineAudioHostIds() const;
     std::vector<AudioMixer::AudioEndpointDescriptor> BuildCombinedAudioCatalog() const;
     void EnsureAudioMixerDefaults();
     void SyncAudioMixerRoutingAndHardware();
@@ -766,6 +770,9 @@ private:
     bool m_showAudioMixerInPanel{ true };
     bool m_autoSpeakerAecEnabled{ true };
     int m_audioExpandedColumn{ 0 };
+    TrayProtocol::AudioRouterViewMode m_audioViewMode{ TrayProtocol::AudioRouterViewMode::Tape };
+    bool m_audioMicExpanded{ true };
+    std::string m_audioFocusedOutputId;
     bool m_hasSentAudioSubscription{ false };
     bool m_lastSentWantSystemAudio{ false };
     bool m_lastSentWantActiveMic{ false };

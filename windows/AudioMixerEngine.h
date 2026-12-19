@@ -1222,6 +1222,9 @@ namespace AudioMixer
         // 系统睡眠唤醒通知：清空指数退避计数并异步触发目录重枚举与重协调
         void NotifySystemWake();
 
+        // 零阻塞手动重扫本地物理与虚拟音频端点（如用户安装 VB-Cable 后点击「重新检测」）
+        void TriggerCatalogRefresh();
+
         void ConfigurePeerSession(
             std::string const& peerHostId,
             uint32_t peerHostShortId,

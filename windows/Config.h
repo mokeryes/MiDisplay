@@ -179,6 +179,9 @@ namespace Config
         inline constexpr wchar_t kForceAlphaSetVal[] = L"ForceAlphaOverlayKeys";
         inline constexpr wchar_t kTrustedPeerSlotsVal[] = L"TrustedPeerSlots";
         inline constexpr wchar_t kAudioExpandedColumnVal[] = L"AudioExpandedColumn";
+        inline constexpr wchar_t kAudioRouterViewModeVal[] = L"AudioRouterViewMode";
+        inline constexpr wchar_t kAudioMicExpandedVal[] = L"AudioMicExpanded";
+        inline constexpr wchar_t kAudioFocusedOutputIdVal[] = L"AudioFocusedOutputId";
         inline constexpr wchar_t kShowAudioMixerInPanelVal[] = L"ShowAudioMixerInPanel";
         inline constexpr wchar_t kAutoSpeakerAecVal[] = L"AutoSpeakerAec";
         inline constexpr wchar_t kAudioMuteRecoveryVal[] = L"AudioMuteRecovery";
@@ -630,6 +633,91 @@ namespace Config
         return DetailP1::WriteDword(
             DetailP1::kAudioExpandedColumnVal,
             static_cast<uint32_t>(static_cast<int32_t>(clamped)));
+    }
+
+    // 跨机音频路由视图模式合法值规范化（0=Tape, 1=Matrix, 2=Dial，非法值回退 0=Tape）
+    inline constexpr int ClampAudioRouterViewMode(int rawMode) noexcept
+    {
+        return (rawMode >= 0 && rawMode <= 2) ? rawMode : 0;
+    }
+
+    inline std::string SanitizeAudioFocusedOutputId(std::string_view rawId)
+    {
+        size_t start = 0u;
+        size_t end = rawId.size();
+        while (start < end
+            && (rawId[start] == ' ' || rawId[start] == '\t' || rawId[start] == '\r' || rawId[start] == '\n'))
+        {
+            ++start;
+        }
+        while (end > start
+            && (rawId[end - 1u] == ' ' || rawId[end - 1u] == '\t' || rawId[end - 1u] == '\r' || rawId[end - 1u] == '\n'))
+        {
+            --end;
+        }
+        std::string out;
+        out.reserve(end - start);
+        for (size_t i = start; i < end; ++i)
+        {
+            char const ch = rawId[i];
+            if (ch == '\r' || ch == '\n' || ch == '\t' || ch == '\0')
+            {
+                continue;
+            }
+            out.push_back(ch);
+            if (out.size() >= 127u)
+            {
+                break;
+            }
+        }
+        return out;
+    }
+
+    // 音频路由托盘视图模式（0=Tape, 1=Matrix, 2=Dial，默认 0=Tape）
+    inline int GetAudioRouterViewMode() noexcept
+    {
+        auto raw = DetailP1::ReadDword(DetailP1::kAudioRouterViewModeVal);
+        if (!raw.has_value())
+        {
+            return 0;
+        }
+        return ClampAudioRouterViewMode(static_cast<int>(static_cast<int32_t>(*raw)));
+    }
+
+    inline bool SetAudioRouterViewMode(int mode) noexcept
+    {
+        int const normalized = ClampAudioRouterViewMode(mode);
+        return DetailP1::WriteDword(
+            DetailP1::kAudioRouterViewModeVal,
+            static_cast<uint32_t>(normalized));
+    }
+
+    // 托盘音频路由底部麦克风模块展开态（默认 true）
+    inline bool GetAudioMicExpanded() noexcept
+    {
+        return DetailP1::ReadDword(DetailP1::kAudioMicExpandedVal).value_or(1u) != 0u;
+    }
+
+    inline bool SetAudioMicExpanded(bool expanded) noexcept
+    {
+        return DetailP1::WriteDword(DetailP1::kAudioMicExpandedVal, expanded ? 1u : 0u);
+    }
+
+    // 音频路由当前聚焦的输出设备 globalId（默认 ""）
+    inline std::string GetAudioFocusedOutputId()
+    {
+        auto raw = DetailP1::ReadWide(DetailP1::kAudioFocusedOutputIdVal);
+        if (!raw.has_value())
+        {
+            return {};
+        }
+        return SanitizeAudioFocusedOutputId(DetailP1::WideToUtf8Inline(*raw));
+    }
+
+    inline bool SetAudioFocusedOutputId(std::string const& outputGlobalId)
+    {
+        std::string const clean = SanitizeAudioFocusedOutputId(outputGlobalId);
+        return DetailP1::WriteWide(DetailP1::kAudioFocusedOutputIdVal, DetailP1::Utf8ToWideInline(clean));
     }
 
     // 面板是否显示三栏音频混合器卡片（默认 true）

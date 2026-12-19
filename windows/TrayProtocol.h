@@ -57,7 +57,15 @@ namespace TrayProtocol
         return static_cast<uint16_t>(static_cast<uint32_t>(param) & 0xFFFFu);
     }
 
-    enum class View { TogglePanel, Panel, ContextMenu, Settings, SettingsSynergy, Hud, PreviewHud };
+    enum class View { TogglePanel, Panel, ContextMenu, Settings, SettingsSynergy, SettingsAudio, Hud, PreviewHud };
+
+    // 托盘跨机音频路由视图模式（与 macOS AudioRouterViewMode 一一对应）
+    enum class AudioRouterViewMode : int
+    {
+        Tape = 0,
+        Matrix = 1,
+        Dial = 2,
+    };
 
     // HUD 多模态载荷类型（音量 / 亮度 / 3 秒长按软熄屏倒计时 / 热键切源 / 屏幕识别）
     enum class HudMode : int
@@ -137,6 +145,9 @@ namespace TrayProtocol
         SetAutoSpeakerAec,          // value: 0/1（外放时自动消除麦克风回声开关）
         ToggleAllAudioHosts,        // 一键全开/全关第 2 栏所有在线电脑音源
         SetAudioExpandedColumn,     // value: -1=none, 0=mic, 1=hosts, 2=outputs
+        SetAudioRouterViewMode,     // value: 0=Tape, 1=Matrix, 2=Dial
+        SetAudioMicExpanded,        // value: 0/1（托盘音频路由底部麦克风模块展开态）
+        RescanVirtualMic,           // 重新检测本机虚拟麦克风驱动
         Exit
     };
 
@@ -293,6 +304,10 @@ namespace TrayProtocol
         SetHostVolume = 6,
         ToggleOutputMute = 7,
         SetOutputVolume = 8,
+        ToggleOutputHostRoute = 9,
+        SetOutputHostRoute = 10,
+        DisconnectAllOutputRoutes = 11,
+        SelectFocusedOutput = 12,
     };
 
     struct AudioMixerCommandPayload
@@ -301,6 +316,7 @@ namespace TrayProtocol
         int value{ 0 };
         bool isPreview{ false };
         char targetId[128]{};
+        char secondaryId[48]{};
     };
 
     struct AudioMicSlot
@@ -342,6 +358,8 @@ namespace TrayProtocol
         bool muted{ false };
         bool online{ false };
         bool suspendedByDisconnect{ false };
+        uint32_t routedHostsMask{ 0 };
+        bool isDefaultSystemOutput{ false };
     };
 
     struct PeerDisplayItem
@@ -641,6 +659,10 @@ namespace TrayProtocol
         bool autoSpeakerAecEnabled{ true };
         bool aecCurrentlyActive{ false };
         int audioExpandedColumn{ 0 };
+        AudioRouterViewMode audioViewMode{ AudioRouterViewMode::Tape };
+        bool audioMicExpanded{ true };
+        char audioFocusedOutputId[128]{};
+        char localVirtualMicName[64]{};
         int audioMicCount{ 0 };
         int audioHostCount{ 0 };
         int audioOutputCount{ 0 };
@@ -659,4 +681,12 @@ namespace TrayProtocol
     static_assert(std::is_trivially_copyable_v<Snapshot>);
     static_assert(std::is_trivially_copyable_v<PeerConnectIpPayload>);
     static_assert(std::is_trivially_copyable_v<PeerApplyLayoutPayload>);
+    static_assert(std::is_standard_layout_v<AudioMicSlot>);
+    static_assert(std::is_standard_layout_v<AudioHostSlot>);
+    static_assert(std::is_standard_layout_v<AudioOutputSlot>);
+    static_assert(std::is_standard_layout_v<AudioMixerCommandPayload>);
+    static_assert(std::is_standard_layout_v<Snapshot>);
+    static_assert(static_cast<UINT>(Command::SetAudioRouterViewMode) < static_cast<UINT>(Command::Exit));
+    static_assert(static_cast<UINT>(Command::SetAudioMicExpanded) < static_cast<UINT>(Command::Exit));
+    static_assert(static_cast<UINT>(Command::RescanVirtualMic) < static_cast<UINT>(Command::Exit));
 }
