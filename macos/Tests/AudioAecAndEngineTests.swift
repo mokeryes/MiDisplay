@@ -984,6 +984,186 @@ func runAudioAecAndEngineTests() {
         try aaeExpectEqual(ring2.availableToReadFrames, 240, "remaining ring2 must continue receiving frames")
     }
 
+    check("Wave 11: 多 Sink 离线点对点独立混音 DSP（sinkA=440Hz / sinkB=1000Hz / sinkC=双机混音 零串音与级联增益准确）") {
+        let sampleRate: Double = 48_000.0
+        let chunkFrames = 240 // 5ms
+        let prefillFrames = 480 // 10ms target level so PI-ASRC stays locked at ~1.0x
+        let warmupChunks = 3 // 15ms (settles 5ms LinearGainRamp cleanly)
+        let measureChunks = 10 // 50ms = 2400 frames (440Hz=22 cycles, 1000Hz=50 exact integer cycles)
+        let totalChunks = warmupChunks + measureChunks
+        let totalInputFrames = prefillFrames + (totalChunks + 2) * chunkFrames
+
+        let ampMac: Float = 0.40
+        let ampWin: Float = 0.35
+
+        // Generate 440Hz (hostMac) & 1000Hz (hostWin) stereo interleaved PCM streams
+        var macStream = [Float](repeating: 0.0, count: totalInputFrames * 2)
+        var winStream = [Float](repeating: 0.0, count: totalInputFrames * 2)
+        for i in 0..<totalInputFrames {
+            let t = Double(i) / sampleRate
+            let sMac = ampMac * Float(sin(2.0 * Double.pi * 440.0 * t))
+            let sWin = ampWin * Float(sin(2.0 * Double.pi * 1000.0 * t))
+            macStream[i * 2] = sMac
+            macStream[i * 2 + 1] = sMac
+            winStream[i * 2] = sWin
+            winStream[i * 2 + 1] = sWin
+        }
+
+        // Cascade gains using AudioCascadeGainCalculator (pureSoftwareDigital so digital multiplier carries full product)
+        // sinkA: only hostMac (host=50%, out=100% -> 0.50)
+        // sinkB: only hostWin (host=80%, out=100% -> 0.80)
+        // sinkC: hostMac (host=50%, out=80% -> 0.40) + hostWin (host=75%, out=80% -> 0.60)
+        let gainA_Mac = AudioCascadeGainCalculator.compute(
+            hostVolume: 50, hostMuted: false, outputVolume: 100, outputMuted: false, gainMode: .pureSoftwareDigital
+        ).digitalStreamMultiplier // 0.50
+        let gainB_Win = AudioCascadeGainCalculator.compute(
+            hostVolume: 80, hostMuted: false, outputVolume: 100, outputMuted: false, gainMode: .pureSoftwareDigital
+        ).digitalStreamMultiplier // 0.80
+        let gainC_Mac = AudioCascadeGainCalculator.compute(
+            hostVolume: 50, hostMuted: false, outputVolume: 80, outputMuted: false, gainMode: .pureSoftwareDigital
+        ).digitalStreamMultiplier // 0.40
+        let gainC_Win = AudioCascadeGainCalculator.compute(
+            hostVolume: 75, hostMuted: false, outputVolume: 80, outputMuted: false, gainMode: .pureSoftwareDigital
+        ).digitalStreamMultiplier // 0.60
+
+        let sinkA = CoreAudioDirectedOutputSink(deviceId: 901, deviceUid: "sink-a", isLoudspeaker: false, initialChannelCount: 2)
+        let sinkB = CoreAudioDirectedOutputSink(deviceId: 902, deviceUid: "sink-b", isLoudspeaker: false, initialChannelCount: 2)
+        let sinkC = CoreAudioDirectedOutputSink(deviceId: 903, deviceUid: "sink-c", isLoudspeaker: false, initialChannelCount: 2)
+
+        let (_, ringA_Mac) = try sinkA.acquireSlot(forSourceId: "host-mac", targetGain: gainA_Mac, targetLevelMs: 10.0)
+        let (_, ringB_Win) = try sinkB.acquireSlot(forSourceId: "host-win", targetGain: gainB_Win, targetLevelMs: 10.0)
+        let (_, ringC_Mac) = try sinkC.acquireSlot(forSourceId: "host-mac", targetGain: gainC_Mac, targetLevelMs: 10.0)
+        let (_, ringC_Win) = try sinkC.acquireSlot(forSourceId: "host-win", targetGain: gainC_Win, targetLevelMs: 10.0)
+
+        // Verify strict per-sink slot isolation
+        try aaeExpect(sinkA.ringBuffer(forSourceId: "host-win") == nil, "sinkA must NOT mount host-win")
+        try aaeExpect(sinkB.ringBuffer(forSourceId: "host-mac") == nil, "sinkB must NOT mount host-mac")
+
+        func writeSlice(_ src: [Float], startFrame: Int, frameCount: Int, into ring: LockFreeAudioRingBuffer) {
+            let startIdx = startFrame * 2
+            let endIdx = (startFrame + frameCount) * 2
+            _ = ring.write(interleavedSamples: Array(src[startIdx..<endIdx]))
+        }
+
+        // Prefill 10ms into each active ring
+        writeSlice(macStream, startFrame: 0, frameCount: prefillFrames, into: ringA_Mac)
+        writeSlice(winStream, startFrame: 0, frameCount: prefillFrames, into: ringB_Win)
+        writeSlice(macStream, startFrame: 0, frameCount: prefillFrames, into: ringC_Mac)
+        writeSlice(winStream, startFrame: 0, frameCount: prefillFrames, into: ringC_Win)
+
+        var outA: [Float] = []
+        var outB: [Float] = []
+        var outC: [Float] = []
+        outA.reserveCapacity(measureChunks * chunkFrames)
+        outB.reserveCapacity(measureChunks * chunkFrames)
+        outC.reserveCapacity(measureChunks * chunkFrames)
+
+        var leftBuf = [Float](repeating: 0.0, count: chunkFrames)
+        var rightBuf = [Float](repeating: 0.0, count: chunkFrames)
+
+        var cursor = prefillFrames
+        for chunkIdx in 0..<totalChunks {
+            writeSlice(macStream, startFrame: cursor, frameCount: chunkFrames, into: ringA_Mac)
+            writeSlice(winStream, startFrame: cursor, frameCount: chunkFrames, into: ringB_Win)
+            writeSlice(macStream, startFrame: cursor, frameCount: chunkFrames, into: ringC_Mac)
+            writeSlice(winStream, startFrame: cursor, frameCount: chunkFrames, into: ringC_Win)
+            cursor += chunkFrames
+
+            func renderOne(_ sink: CoreAudioDirectedOutputSink) -> [Float] {
+                leftBuf.withUnsafeMutableBufferPointer { lPtr in
+                    rightBuf.withUnsafeMutableBufferPointer { rPtr in
+                        sink.renderFramesForTesting(
+                            left: lPtr.baseAddress!,
+                            right: rPtr.baseAddress!,
+                            frameCount: chunkFrames,
+                            outputChannels: 2
+                        )
+                    }
+                }
+                return leftBuf
+            }
+
+            let blockA = renderOne(sinkA)
+            let blockB = renderOne(sinkB)
+            let blockC = renderOne(sinkC)
+
+            if chunkIdx >= warmupChunks {
+                outA.append(contentsOf: blockA)
+                outB.append(contentsOf: blockB)
+                outC.append(contentsOf: blockC)
+            }
+        }
+
+        // Single-frequency DFT amplitude estimator: A(f) = (2/N) * |sum x[n] * e^{-j 2 pi f n / Fs}|
+        func toneAmplitude(_ signal: [Float], freqHz: Double) -> Double {
+            let n = signal.count
+            var re = 0.0
+            var im = 0.0
+            let omega = 2.0 * Double.pi * freqHz / sampleRate
+            for i in 0..<n {
+                let x = Double(signal[i])
+                let phase = omega * Double(i)
+                re += x * cos(phase)
+                im -= x * sin(phase)
+            }
+            return (2.0 / Double(n)) * hypot(re, im)
+        }
+
+        let a440 = toneAmplitude(outA, freqHz: 440.0)
+        let a1000 = toneAmplitude(outA, freqHz: 1000.0)
+        let b440 = toneAmplitude(outB, freqHz: 440.0)
+        let b1000 = toneAmplitude(outB, freqHz: 1000.0)
+        let c440 = toneAmplitude(outC, freqHz: 440.0)
+        let c1000 = toneAmplitude(outC, freqHz: 1000.0)
+
+        let expectedA440 = Double(gainA_Mac * ampMac) // 0.20
+        let expectedB1000 = Double(gainB_Win * ampWin) // 0.28
+        let expectedC440 = Double(gainC_Mac * ampMac) // 0.16
+        let expectedC1000 = Double(gainC_Win * ampWin) // 0.21
+
+        try aaeExpect(abs(a440 - expectedA440) < 0.015, "sinkA 440Hz amplitude expected \(expectedA440), got \(a440)")
+        try aaeExpect(a1000 < 0.002, "sinkA must have ZERO 1000Hz crosstalk, got \(a1000)")
+
+        try aaeExpect(abs(b1000 - expectedB1000) < 0.015, "sinkB 1000Hz amplitude expected \(expectedB1000), got \(b1000)")
+        try aaeExpect(b440 < 0.002, "sinkB must have ZERO 440Hz crosstalk, got \(b440)")
+
+        try aaeExpect(abs(c440 - expectedC440) < 0.015, "sinkC 440Hz amplitude expected \(expectedC440), got \(c440)")
+        try aaeExpect(abs(c1000 - expectedC1000) < 0.015, "sinkC 1000Hz amplitude expected \(expectedC1000), got \(c1000)")
+
+        // Dynamic route disconnect: release host-mac from sinkC -> 440Hz vanishes while 1000Hz continues cleanly
+        sinkC.releaseSlot(forSourceId: "host-mac")
+        try aaeExpect(sinkC.ringBuffer(forSourceId: "host-mac") == nil, "released host-mac slot must return nil")
+
+        var outCAfterRelease: [Float] = []
+        outCAfterRelease.reserveCapacity(measureChunks * chunkFrames)
+        let releaseTotalFrames = (measureChunks + 2) * chunkFrames
+        var extraWin = [Float](repeating: 0.0, count: releaseTotalFrames * 2)
+        for i in 0..<releaseTotalFrames {
+            let t = Double(cursor + i) / sampleRate
+            let sWin = ampWin * Float(sin(2.0 * Double.pi * 1000.0 * t))
+            extraWin[i * 2] = sWin
+            extraWin[i * 2 + 1] = sWin
+        }
+        for k in 0..<measureChunks {
+            writeSlice(extraWin, startFrame: k * chunkFrames, frameCount: chunkFrames, into: ringC_Win)
+            leftBuf.withUnsafeMutableBufferPointer { lPtr in
+                rightBuf.withUnsafeMutableBufferPointer { rPtr in
+                    sinkC.renderFramesForTesting(
+                        left: lPtr.baseAddress!,
+                        right: rPtr.baseAddress!,
+                        frameCount: chunkFrames,
+                        outputChannels: 2
+                    )
+                }
+            }
+            outCAfterRelease.append(contentsOf: leftBuf)
+        }
+        let cPost440 = toneAmplitude(outCAfterRelease, freqHz: 440.0)
+        let cPost1000 = toneAmplitude(outCAfterRelease, freqHz: 1000.0)
+        try aaeExpect(cPost440 < 0.002, "sinkC after releasing host-mac must have ZERO 440Hz energy, got \(cPost440)")
+        try aaeExpect(abs(cPost1000 - expectedC1000) < 0.015, "sinkC after releasing host-mac must keep 1000Hz at \(expectedC1000), got \(cPost1000)")
+    }
+
     if failed > 0 {
         fputs("❌ AudioAecAndEngineTests: \(passed) passed, \(failed) failed\n", stderr)
         exit(1)
