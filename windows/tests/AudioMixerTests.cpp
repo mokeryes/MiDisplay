@@ -325,6 +325,9 @@ namespace
         EXPECT_EQ(static_cast<int>(TrayProtocol::AudioUiOp::SetOutputHostRoute), 10);
         EXPECT_EQ(static_cast<int>(TrayProtocol::AudioUiOp::DisconnectAllOutputRoutes), 11);
         EXPECT_EQ(static_cast<int>(TrayProtocol::AudioUiOp::SelectFocusedOutput), 12);
+        EXPECT_EQ(static_cast<int>(TrayProtocol::AudioUiOp::SetMasterOutputVolume), 13);
+        EXPECT_EQ(static_cast<int>(TrayProtocol::AudioUiOp::ToggleMasterOutputMute), 14);
+        EXPECT_EQ(static_cast<int>(TrayProtocol::AudioUiOp::BeginMasterOutputDrag), 15);
 
         // 所有新增命令严格位于 Refresh..Exit 区间且 < Exit
         auto const checkInRange = [](TrayProtocol::Command cmd) {
@@ -338,6 +341,7 @@ namespace
         EXPECT_TRUE(checkInRange(TrayProtocol::Command::SetAudioRouterViewMode));
         EXPECT_TRUE(checkInRange(TrayProtocol::Command::SetAudioMicExpanded));
         EXPECT_TRUE(checkInRange(TrayProtocol::Command::RescanVirtualMic));
+        EXPECT_TRUE(checkInRange(TrayProtocol::Command::SetAudioRouterExpanded));
 
         TrayProtocol::AudioMixerCommandPayload cmdPayload{};
         EXPECT_EQ(sizeof(cmdPayload.secondaryId), 48u);
@@ -353,6 +357,7 @@ namespace
         EXPECT_TRUE(!snap.aecCurrentlyActive);
         EXPECT_EQ(snap.audioExpandedColumn, 0);
         EXPECT_EQ(snap.audioViewMode, TrayProtocol::AudioRouterViewMode::Tape);
+        EXPECT_TRUE(!snap.audioRouterExpanded);
         EXPECT_TRUE(snap.audioMicExpanded);
         EXPECT_EQ(snap.audioFocusedOutputId[0], '\0');
         EXPECT_EQ(snap.localVirtualMicName[0], '\0');
@@ -1366,6 +1371,11 @@ namespace
             EXPECT_TRUE(!d.needLoopback);
             EXPECT_TRUE(!d.shouldSilenceDefault);
             EXPECT_TRUE(!d.armLoopbackProbe);
+            EXPECT_TRUE(!d.shouldSuppressNonSelfDefaultSessions);
+
+            // bypass=true 即使传了 defHasActiveRemote=true 也严禁抑制
+            auto dBypassRemote = eval(true, false, true, false, false, false);
+            EXPECT_TRUE(!dBypassRemote.shouldSuppressNonSelfDefaultSessions);
         }
         // 组合 1b: {Local}，托管态（如 localVol < 100%），无远端订阅、无其他输出 -> 零回声不建默认槽
         {
@@ -1375,8 +1385,9 @@ namespace
             EXPECT_TRUE(!d.needLoopback);
             EXPECT_TRUE(!d.shouldSilenceDefault);
             EXPECT_TRUE(!d.armLoopbackProbe);
+            EXPECT_TRUE(!d.shouldSuppressNonSelfDefaultSessions);
         }
-        // 组合 1c: {Local} + localHostMuted=true -> 权威静音默认输出且不启 Loopback
+        // 组合 1c: {Local} + localHostMuted=true -> 权威静音默认输出且不启 Loopback，不启用会话级抑制
         {
             auto d = eval(false, true, false, false, false, true);
             EXPECT_TRUE(!d.needDefaultRenderSlot);
@@ -1384,6 +1395,7 @@ namespace
             EXPECT_TRUE(!d.needLoopback);
             EXPECT_TRUE(d.shouldSilenceDefault);
             EXPECT_TRUE(!d.armLoopbackProbe);
+            EXPECT_TRUE(!d.shouldSuppressNonSelfDefaultSessions);
         }
         // 组合 1d: {Local} + remoteSub=1 -> Loopback 推 UDP，不建默认槽
         {
@@ -1392,6 +1404,7 @@ namespace
             EXPECT_TRUE(d.needLoopback);
             EXPECT_TRUE(!d.shouldSilenceDefault);
             EXPECT_TRUE(!d.armLoopbackProbe);
+            EXPECT_TRUE(!d.shouldSuppressNonSelfDefaultSessions);
         }
         // 组合 1e: {Local} + otherLocalOutputsNeedLoopback=1 -> 默认 0ms 直出，Loopback 喂给其他非默认输出
         {
@@ -1399,6 +1412,7 @@ namespace
             EXPECT_TRUE(!d.needDefaultRenderSlot);
             EXPECT_TRUE(d.needLoopback);
             EXPECT_TRUE(!d.shouldSilenceDefault);
+            EXPECT_TRUE(!d.shouldSuppressNonSelfDefaultSessions);
         }
         // 组合 1f: {Local} + wantAec=1 + 外放扬声器 -> 开启 Loopback 镜像喂 AEC3 参考
         {
@@ -1407,13 +1421,16 @@ namespace
             EXPECT_TRUE(dAec.needLoopback);
             EXPECT_TRUE(!dAec.needDefaultRenderSlot);
             EXPECT_TRUE(!dAec.shouldSilenceDefault);
+            EXPECT_TRUE(!dAec.shouldSuppressNonSelfDefaultSessions);
 
             // 若默认设备是耳机，则不需要 AEC 参考与 Loopback
             auto dHp = eval(false, true, false, false, false, false, true, false);
             EXPECT_TRUE(!dHp.needLocalAecRefFromDefault);
             EXPECT_TRUE(!dHp.needLoopback);
+            EXPECT_TRUE(!dHp.shouldSuppressNonSelfDefaultSessions);
         }
-        // 组合 2: {Remote}（仅接入远端主机，未接入本机）-> 建默认槽播远端、永久禁用 sources[0]、不静音默认硬件
+        // 组合 2: {Remote}（仅接入远端主机，未接入本机）-> 建默认槽播远端、永久禁用 sources[0]、不静音默认硬件；
+        // 当 !needLoopback 时必须启用非本进程会话抑制，彻底消除本机串音！
         {
             auto d = eval(false, false, true, false, false, false, true, true);
             EXPECT_TRUE(!d.defaultSlotUsesLocalLoopback);
@@ -1422,13 +1439,25 @@ namespace
             EXPECT_TRUE(!d.needLoopback);
             EXPECT_TRUE(!d.shouldSilenceDefault);
             EXPECT_TRUE(!d.armLoopbackProbe);
+            EXPECT_TRUE(d.shouldSuppressNonSelfDefaultSessions);
 
-            // 若此时其他本地输出也需要本机 Loopback，则同步拉起 Loopback，但默认槽仍禁用 sources[0]
+            // 若此时其他本地输出也需要本机 Loopback（交叉路由），needLoopback=true -> 严禁静音非本进程会话，否则切断本机 Loopback！
             auto dWithOther = eval(false, false, true, true, false, false);
             EXPECT_TRUE(!dWithOther.defaultSlotUsesLocalLoopback);
             EXPECT_TRUE(dWithOther.needDefaultRenderSlot);
             EXPECT_TRUE(dWithOther.needLoopback);
             EXPECT_TRUE(!dWithOther.shouldSilenceDefault);
+            EXPECT_TRUE(!dWithOther.shouldSuppressNonSelfDefaultSessions);
+
+            // 若远端订阅了本机系统音（交叉路由），needLoopback=true -> 同样必为 false
+            auto dWithRemoteSub = eval(false, false, true, false, true, false);
+            EXPECT_TRUE(dWithRemoteSub.needLoopback);
+            EXPECT_TRUE(!dWithRemoteSub.shouldSuppressNonSelfDefaultSessions);
+
+            // 但若本机音源也静音/0%（localMuted=true），则 needLoopback=false -> 即使有交叉订阅也安全启用会话抑制
+            auto dWithRemoteSubLocalMuted = eval(false, false, true, false, true, true);
+            EXPECT_TRUE(!dWithRemoteSubLocalMuted.needLoopback);
+            EXPECT_TRUE(dWithRemoteSubLocalMuted.shouldSuppressNonSelfDefaultSessions);
         }
         // 组合 3: {Local, Remote}（同时接入本机与远端）-> 本机 0ms 原生直出 + 默认槽仅混远端（sources[0]=false）
         {
@@ -1438,28 +1467,39 @@ namespace
             EXPECT_TRUE(!d.needLocalAecRefFromDefault);
             EXPECT_TRUE(!d.needLoopback);
             EXPECT_TRUE(!d.shouldSilenceDefault);
+            EXPECT_TRUE(!d.shouldSuppressNonSelfDefaultSessions);
 
-            // {Local, Remote} + wantAec + 外放扬声器 -> 需 Loopback 辅助 AEC 参考，默认槽仍保持 sources[0]=false
+            // {Local, Remote} + localMuted=true（或本机音量拉到 0%）-> 不建 Loopback 且必启用非本进程会话抑制！
+            auto dLocalMuted = eval(false, true, true, false, false, true);
+            EXPECT_TRUE(dLocalMuted.needDefaultRenderSlot);
+            EXPECT_TRUE(!dLocalMuted.needLoopback);
+            EXPECT_TRUE(!dLocalMuted.shouldSilenceDefault);
+            EXPECT_TRUE(dLocalMuted.shouldSuppressNonSelfDefaultSessions);
+
+            // {Local, Remote} + wantAec + 外放扬声器 -> 需 Loopback 辅助 AEC 参考，默认槽仍保持 sources[0]=false，不抑制会话
             auto dAec = eval(false, true, true, false, false, false, true, true);
             EXPECT_TRUE(!dAec.defaultSlotUsesLocalLoopback);
             EXPECT_TRUE(dAec.needDefaultRenderSlot);
             EXPECT_TRUE(!dAec.needLocalAecRefFromDefault);
             EXPECT_TRUE(dAec.needLoopback);
             EXPECT_TRUE(!dAec.shouldSilenceDefault);
+            EXPECT_TRUE(!dAec.shouldSuppressNonSelfDefaultSessions);
         }
-        // 组合 4: {} 或默认输出已静音（无本机也无远端）-> 无论 bypass=true/false 必权威静音默认输出
+        // 组合 4: {} 或默认输出已静音（无本机也无远端）-> 无论 bypass=true/false 必权威静音默认输出，且无需会话级抑制
         {
             auto dBypass = eval(true, false, false, false, false, false);
             EXPECT_TRUE(!dBypass.needDefaultRenderSlot);
             EXPECT_TRUE(!dBypass.needLoopback);
             EXPECT_TRUE(dBypass.shouldSilenceDefault);
             EXPECT_TRUE(!dBypass.armLoopbackProbe);
+            EXPECT_TRUE(!dBypass.shouldSuppressNonSelfDefaultSessions);
 
             auto dManaged = eval(false, false, false, false, false, false);
             EXPECT_TRUE(!dManaged.needDefaultRenderSlot);
             EXPECT_TRUE(!dManaged.needLoopback);
             EXPECT_TRUE(dManaged.shouldSilenceDefault);
             EXPECT_TRUE(!dManaged.armLoopbackProbe);
+            EXPECT_TRUE(!dManaged.shouldSuppressNonSelfDefaultSessions);
 
             // {} 但其他本地输出需要本机 Loopback -> 静音默认 + 启动 60ms 探针
             auto dOther = eval(false, false, false, true, false, false);
@@ -1467,6 +1507,7 @@ namespace
             EXPECT_TRUE(dOther.needLoopback);
             EXPECT_TRUE(dOther.shouldSilenceDefault);
             EXPECT_TRUE(dOther.armLoopbackProbe);
+            EXPECT_TRUE(!dOther.shouldSuppressNonSelfDefaultSessions);
 
             // {} 但远端订阅本机系统音 -> 静音默认 + 启动 60ms 探针
             auto dRemoteSub = eval(false, false, false, false, true, false);
@@ -1474,6 +1515,7 @@ namespace
             EXPECT_TRUE(dRemoteSub.needLoopback);
             EXPECT_TRUE(dRemoteSub.shouldSilenceDefault);
             EXPECT_TRUE(dRemoteSub.armLoopbackProbe);
+            EXPECT_TRUE(!dRemoteSub.shouldSuppressNonSelfDefaultSessions);
         }
     }
 
@@ -1975,6 +2017,58 @@ namespace
         EXPECT_EQ(restoredNone, 0);
         EXPECT_TRUE(st.outputDevices["win::spk"].muted);
     }
+
+    // 32. 折叠态多输出等比主音量联动（零漂移 + 边界夹紧）与圆形旋钮极角解缠绕数学
+    void TestProportionalMasterTargetsAndDialMath()
+    {
+        // 1. ComputeProportionalMasterTargets
+        EXPECT_TRUE(AudioMixer::ComputeProportionalMasterTargets({}, 50).empty());
+        EXPECT_EQ(AudioMixer::ComputeProportionalMasterTargets({ 30 }, 75), (std::vector<int>{ 75 }));
+        EXPECT_EQ(AudioMixer::ComputeProportionalMasterTargets({ 20, 60 }, 50), (std::vector<int>{ 30, 70 }));
+
+        // 基于起始快照 [20, 60]（均值 40）先后拖到上限 90（+50 -> [70, 100]）、下限 10（-30 -> [0, 30]）、再回 40 -> 精准还原 [20, 60] 零漂移
+        std::vector<int> const startSnap = { 20, 60 };
+        EXPECT_EQ(AudioMixer::ComputeProportionalMasterTargets(startSnap, 90), (std::vector<int>{ 70, 100 }));
+        EXPECT_EQ(AudioMixer::ComputeProportionalMasterTargets(startSnap, 10), (std::vector<int>{ 0, 30 }));
+        EXPECT_EQ(AudioMixer::ComputeProportionalMasterTargets(startSnap, 40), (std::vector<int>{ 20, 60 }));
+
+        // 越界目标值自动夹紧至 [0, 100]
+        EXPECT_EQ(AudioMixer::ComputeProportionalMasterTargets({ 10, 90 }, 150), (std::vector<int>{ 60, 100 }));
+        EXPECT_EQ(AudioMixer::ComputeProportionalMasterTargets({ 10, 90 }, -20), (std::vector<int>{ 0, 40 }));
+
+        // 2. UnwrapAngleDeltaDeg（顺时针增 / 逆时针减 / 跨 ±180° 死区无缝连续）
+        EXPECT_NEAR(AudioMixer::UnwrapAngleDeltaDeg(20.0, 10.0), 10.0, 1e-9);
+        EXPECT_NEAR(AudioMixer::UnwrapAngleDeltaDeg(10.0, 20.0), -10.0, 1e-9);
+        // 顺时针跨过 +180° -> -180°：175° -> -175° 应为 +10°
+        EXPECT_NEAR(AudioMixer::UnwrapAngleDeltaDeg(-175.0, 175.0), 10.0, 1e-9);
+        // 逆时针跨过 -180° -> +180°：-175° -> +175° 应为 -10°
+        EXPECT_NEAR(AudioMixer::UnwrapAngleDeltaDeg(175.0, -175.0), -10.0, 1e-9);
+        // 非有限数保护
+        EXPECT_NEAR(AudioMixer::UnwrapAngleDeltaDeg(std::nan(""), 10.0), 0.0, 1e-9);
+
+        // 3. ComputeRotaryDialDeltaVolume（280° / 100 = 2.8° 每百分比 + 即时夹紧反转无死区）
+        EXPECT_NEAR(AudioMixer::ComputeRotaryDialDeltaVolume(50.0, 2.8), 51.0, 1e-9);
+        EXPECT_NEAR(AudioMixer::ComputeRotaryDialDeltaVolume(50.0, -28.0), 40.0, 1e-9);
+        // 直接传入未解缠绕的跨 ±180° 差值（-350° -> +10°）
+        EXPECT_NEAR(AudioMixer::ComputeRotaryDialDeltaVolume(50.0, -350.0), 50.0 + 10.0 / 2.8, 1e-9);
+        EXPECT_NEAR(AudioMixer::ComputeRotaryDialDeltaVolume(50.0, 350.0), 50.0 - 10.0 / 2.8, 1e-9);
+
+        // 顶到 100% 后继续顺时针仍保持 100.0，立即逆时针 -2.8° 立刻落到 99.0（零死区）
+        double vHigh = AudioMixer::ComputeRotaryDialDeltaVolume(95.0, 56.0);
+        EXPECT_NEAR(vHigh, 100.0, 1e-9);
+        vHigh = AudioMixer::ComputeRotaryDialDeltaVolume(vHigh, 28.0);
+        EXPECT_NEAR(vHigh, 100.0, 1e-9);
+        vHigh = AudioMixer::ComputeRotaryDialDeltaVolume(vHigh, -2.8);
+        EXPECT_NEAR(vHigh, 99.0, 1e-9);
+
+        // 顶到 0% 后继续逆时针仍保持 0.0，立即顺时针 +2.8° 立刻升到 1.0（零死区）
+        double vLow = AudioMixer::ComputeRotaryDialDeltaVolume(5.0, -56.0);
+        EXPECT_NEAR(vLow, 0.0, 1e-9);
+        vLow = AudioMixer::ComputeRotaryDialDeltaVolume(vLow, -28.0);
+        EXPECT_NEAR(vLow, 0.0, 1e-9);
+        vLow = AudioMixer::ComputeRotaryDialDeltaVolume(vLow, 2.8);
+        EXPECT_NEAR(vLow, 1.0, 1e-9);
+    }
 } // namespace
 
 int main()
@@ -2011,6 +2105,7 @@ int main()
     RunTest("PerOutputRoutingLwwAndStateOperations", TestPerOutputRoutingLwwAndStateOperations);
     RunTest("LegacyStateSyncCompatAndExplicitEmptyRoutes", TestLegacyStateSyncCompatAndExplicitEmptyRoutes);
     RunTest("PerOutputAec3GatingAndUnroutedVolumeKeyImmunity", TestPerOutputAec3GatingAndUnroutedVolumeKeyImmunity);
+    RunTest("ProportionalMasterTargetsAndDialMath", TestProportionalMasterTargetsAndDialMath);
 
     std::cout << "Summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;

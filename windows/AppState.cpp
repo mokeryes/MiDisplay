@@ -390,6 +390,7 @@ AppState::AppState(Dispatch dispatch) : m_dispatch(std::move(dispatch))
     m_autoSpeakerAecEnabled = Config::AutoSpeakerAecEnabled();
     m_audioExpandedColumn = Config::GetAudioExpandedColumn();
     m_audioViewMode = static_cast<TrayProtocol::AudioRouterViewMode>(Config::GetAudioRouterViewMode());
+    m_audioRouterExpanded = Config::GetAudioRouterExpanded();
     m_audioMicExpanded = Config::GetAudioMicExpanded();
     m_audioFocusedOutputId = Config::GetAudioFocusedOutputId();
     // 异机分屏自动软断开拓扑改为默认静默开启，不因历史注册表值关闭
@@ -1442,6 +1443,7 @@ TrayProtocol::Snapshot AppState::Snapshot() const
     snap.aecCurrentlyActive = m_audioEngine ? m_audioEngine->IsAecCurrentlyActive() : false;
     snap.audioExpandedColumn = std::clamp(m_audioExpandedColumn, -1, 2);
     snap.audioViewMode = m_audioViewMode;
+    snap.audioRouterExpanded = m_audioRouterExpanded;
     snap.audioMicExpanded = m_audioMicExpanded;
     CopyAsciiTruncated(snap.audioFocusedOutputId, std::size(snap.audioFocusedOutputId), m_audioFocusedOutputId);
     CopyAsciiTruncated(snap.localVirtualMicName, std::size(snap.localVirtualMicName), m_localAudioCatalog.virtualMicName);
@@ -1606,6 +1608,7 @@ void AppState::CancelDrags()
     }
     m_draggingVolume = false;
     m_draggingBacklight = false;
+    m_masterDragStartVolumes.clear();
 }
 
 void AppState::AddChangeHandler(std::function<void()> handler)
@@ -1687,6 +1690,7 @@ void AppState::ReloadProfiles()
     m_autoSpeakerAecEnabled = Config::AutoSpeakerAecEnabled();
     m_audioExpandedColumn = Config::GetAudioExpandedColumn();
     m_audioViewMode = static_cast<TrayProtocol::AudioRouterViewMode>(Config::GetAudioRouterViewMode());
+    m_audioRouterExpanded = Config::GetAudioRouterExpanded();
     m_audioMicExpanded = Config::GetAudioMicExpanded();
     m_audioFocusedOutputId = Config::GetAudioFocusedOutputId();
     m_offHostAutoDisconnectEnabled = true;
@@ -3405,13 +3409,44 @@ void AppState::ApplyVolumeForEntry(std::shared_ptr<MonitorEntry> const& entry, i
         entry->ddcVolume.cachedPercent = predicted;
         entry->extPref.cachedVolume = predicted;
 
-        // 350ms 防抖合并：滑块拖动或按键连发期间即时更新内存态与 HUD，单合并工作线程收敛后执行一次 DDC 写入与注册表落盘
-        constexpr auto kDdcVolumeDebounce = std::chrono::milliseconds(350);
-        auto const effectiveDebounce = std::max(debounce, kDdcVolumeDebounce);
-        uint64_t const token = ++entry->ddcVolumeDebounceToken;
+        // 交互拖拽（debounce <= 100ms）：领先+节流快路径（距上次下发满 90ms 或首次立即异步写入 DDC）+ 120ms 尾次对齐写盘；
+        // 键盘快捷键连发（debounce > 100ms）：保持 350ms 合并行为避免高频阻塞 DDC 总线。
+        int64_t const nowSteadyMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        bool const interactiveDrag = (debounce.count() <= 100);
         uint64_t const generation = entry->connectionGeneration;
-        int64_t const deadlineMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch() + effectiveDebounce).count();
+
+        auto dispatchDdcWrite = [this, entry, generation](int volToWrite, bool persistPref) {
+            EnsureDdcManager();
+            auto weakInner = weak_from_this();
+            auto innerDispatch = m_dispatch;
+            m_ddcManager->SetVolumeAsync(entry->physicalDisplayKey, entry->gdiDeviceName,
+                volToWrite, entry->ddcVolume.maxValue,
+                [weakInner, entry, generation, volToWrite, innerDispatch](bool ok, uint8_t, uint32_t) {
+                    innerDispatch([weakInner, entry, generation, volToWrite, ok] {
+                        auto s = weakInner.lock();
+                        if (!s || entry->connectionGeneration != generation) return;
+                        if (ok) entry->ddcVolume.RecordWriteSuccess(volToWrite);
+                        else entry->ddcVolume.RecordWriteFailure();
+                    });
+                });
+            if (persistPref)
+            {
+                Config::UpsertExternalDisplayPref(entry->extPref);
+            }
+        };
+
+        if (interactiveDrag && (entry->ddcLastVolumeWriteMs == 0 || (nowSteadyMs - entry->ddcLastVolumeWriteMs) >= 90))
+        {
+            entry->ddcLastVolumeWriteMs = nowSteadyMs;
+            dispatchDdcWrite(predicted, false);
+        }
+
+        auto const effectiveDebounce = interactiveDrag
+            ? std::chrono::milliseconds(120)
+            : std::max(debounce, std::chrono::milliseconds(350));
+        uint64_t const token = ++entry->ddcVolumeDebounceToken;
+        int64_t const deadlineMs = nowSteadyMs + effectiveDebounce.count();
         entry->ddcVolumeDebounceDeadlineMs.store(deadlineMs, std::memory_order_release);
 
         bool expectedScheduled = false;
@@ -3428,7 +3463,7 @@ void AppState::ApplyVolumeForEntry(std::shared_ptr<MonitorEntry> const& entry, i
                         int64_t const nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now().time_since_epoch()).count();
                         if (nowMs >= targetMs) break;
-                        std::this_thread::sleep_for(std::chrono::milliseconds(std::min<int64_t>(targetMs - nowMs, 50)));
+                        std::this_thread::sleep_for(std::chrono::milliseconds(std::min<int64_t>(targetMs - nowMs, 30)));
                     }
                     entry->ddcVolumeDebounceActive.store(false, std::memory_order_release);
                     dispatch([weakSelf, entry, generation] {
@@ -3439,6 +3474,8 @@ void AppState::ApplyVolumeForEntry(std::shared_ptr<MonitorEntry> const& entry, i
                             return;
                         }
                         int const finalVol = std::clamp(entry->extPref.cachedVolume, 0, 100);
+                        entry->ddcLastVolumeWriteMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
                         self->EnsureDdcManager();
                         auto weakInner = self->weak_from_this();
                         auto innerDispatch = self->m_dispatch;
@@ -3459,10 +3496,8 @@ void AppState::ApplyVolumeForEntry(std::shared_ptr<MonitorEntry> const& entry, i
             catch (...)
             {
                 entry->ddcVolumeDebounceActive.store(false, std::memory_order_release);
-                EnsureDdcManager();
-                m_ddcManager->SetVolumeAsync(entry->physicalDisplayKey, entry->gdiDeviceName,
-                    predicted, entry->ddcVolume.maxValue, {});
-                Config::UpsertExternalDisplayPref(entry->extPref);
+                entry->ddcLastVolumeWriteMs = nowSteadyMs;
+                dispatchDdcWrite(predicted, true);
             }
         }
         (void)token;
@@ -12327,10 +12362,17 @@ void AppState::SyncAudioMixerRoutingAndHardware()
                         }
                         else if (scaled > 0)
                         {
-                            // 利用 Android BLE VOLUME 自动解静音，避免与 ToggleMute 翻转竞争
+                            // 利用 Android BLE VOLUME 自动解静音，避免与 ToggleMute 翻转竞争；
+                            // BLE 原生具备 bleVolumeInFlight + pendingBleVolume 单飞最新值合并，传 0ms 立即下发，
+                            // ADB 传 30ms 短合并，彻底消除拖动期间被 60ms 尾防抖无限取消的问题。
                             if (entry->muted || static_cast<int>(std::lround(entry->volume)) != scaled)
                             {
-                                ApplyVolumeForEntry(entry, scaled, std::chrono::milliseconds(60));
+                                bool const primaryIsBle = entry->selection.primary.has_value()
+                                    && (*entry->selection.primary == BleProtocol::TransportKind::Bluetooth);
+                                auto const smartDebounce = primaryIsBle
+                                    ? std::chrono::milliseconds(0)
+                                    : std::chrono::milliseconds(30);
+                                ApplyVolumeForEntry(entry, scaled, smartDebounce);
                             }
                         }
                         else if (entry->muted)
@@ -12346,7 +12388,8 @@ void AppState::SyncAudioMixerRoutingAndHardware()
                         }
                         if (!split.hardwareMuted && static_cast<int>(std::lround(entry->volume)) != hwTargetPercent)
                         {
-                            ApplyVolumeForEntry(entry, hwTargetPercent, std::chrono::milliseconds(60));
+                            // 50ms 命中 DDC 90ms 领先+节流快路径，拖动期间持续即时生效
+                            ApplyVolumeForEntry(entry, hwTargetPercent, std::chrono::milliseconds(50));
                         }
                     }
                     break;
@@ -12361,7 +12404,8 @@ void AppState::SyncAudioMixerRoutingAndHardware()
                 // 默认输出仅接入本机时按级联音量 round(localVol * outVol / 100) 写入硬件音量。
                 bool const defaultRoutedLocal = !outMuted && routesLocal;
                 bool const defaultHasActiveRemote = !outMuted && hasActiveRemoteOnOut;
-                bool const engineSilencesDefault = !defaultHasActiveRemote && (!defaultRoutedLocal || localHostMuted);
+                bool const localHostEffectivelySilent = localHostMuted || (localHostVol <= 0);
+                bool const engineSilencesDefault = !defaultHasActiveRemote && (!defaultRoutedLocal || localHostEffectivelySilent);
                 if (engineSilencesDefault)
                 {
                     m_lastRequestedHwVolumeByUid.erase(d.platformUid);
@@ -12424,6 +12468,75 @@ void AppState::HandleAudioMixerCommand(TrayProtocol::AudioMixerCommandPayload co
         m_audioFocusedOutputId = Config::SanitizeAudioFocusedOutputId(targetId);
         Config::SetAudioFocusedOutputId(m_audioFocusedOutputId);
         Notify();
+        return;
+    }
+
+    auto collectMasterTargets = [&]() -> std::pair<std::vector<std::string>, std::string> {
+        auto const combinedCatalog = BuildCombinedAudioCatalog();
+        auto const onlineHostIds = OnlineAudioHostIds();
+        std::string const localHostId = LocalAudioHostId();
+        std::string const defaultRenderUid = m_audioEngine
+            ? m_audioEngine->GetDefaultRenderPlatformUid()
+            : std::string{};
+
+        std::vector<AudioMixer::AudioEndpointDescriptor> onlineOutputs;
+        onlineOutputs.reserve(combinedCatalog.size());
+        for (auto const& d : combinedCatalog)
+        {
+            if (d.isInput || !d.isOnline || d.isSuspendedByDisconnect) continue;
+            onlineOutputs.push_back(d);
+        }
+        AudioMixer::SortEndpointsByPhysicalHostStable(onlineOutputs, localHostId);
+
+        std::vector<std::string> routedOutputs;
+        std::string focusedValidId;
+        std::string defaultLocalId;
+        for (auto const& d : onlineOutputs)
+        {
+            auto const routed = AudioMixer::StateReducer::ResolveEffectiveRoutedHosts(
+                m_audioState, d.globalId, onlineHostIds);
+            if (!routed.empty())
+            {
+                routedOutputs.push_back(d.globalId);
+            }
+            if (!m_audioFocusedOutputId.empty() && d.globalId == m_audioFocusedOutputId)
+            {
+                focusedValidId = d.globalId;
+            }
+            if (defaultLocalId.empty() && d.hostId == localHostId && !defaultRenderUid.empty() && d.platformUid == defaultRenderUid)
+            {
+                defaultLocalId = d.globalId;
+            }
+        }
+
+        std::string fallbackId = !focusedValidId.empty()
+            ? focusedValidId
+            : (!defaultLocalId.empty()
+                ? defaultLocalId
+                : (onlineOutputs.empty() ? std::string{} : onlineOutputs.front().globalId));
+        return { std::move(routedOutputs), std::move(fallbackId) };
+    };
+
+    auto currentOutputVolume = [&](std::string const& gid) -> int {
+        auto it = m_audioState.outputDevices.find(gid);
+        return (it != m_audioState.outputDevices.end()) ? std::clamp(it->second.volume, 0, 100) : 50;
+    };
+
+    if (payload.op == TrayProtocol::AudioUiOp::BeginMasterOutputDrag)
+    {
+        auto const [routedOutputs, fallbackId] = collectMasterTargets();
+        m_masterDragStartVolumes.clear();
+        if (!routedOutputs.empty())
+        {
+            for (auto const& gid : routedOutputs)
+            {
+                m_masterDragStartVolumes[gid] = currentOutputVolume(gid);
+            }
+        }
+        else if (!fallbackId.empty())
+        {
+            m_masterDragStartVolumes[fallbackId] = currentOutputVolume(fallbackId);
+        }
         return;
     }
 
@@ -12575,7 +12688,143 @@ void AppState::HandleAudioMixerCommand(TrayProtocol::AudioMixerCommandPayload co
         }
         break;
     case TrayProtocol::AudioUiOp::SelectFocusedOutput:
+    case TrayProtocol::AudioUiOp::BeginMasterOutputDrag:
         break;
+    case TrayProtocol::AudioUiOp::SetMasterOutputVolume:
+    {
+        int const targetVol = std::clamp(payload.value, 0, 100);
+        auto const [routedOutputs, fallbackId] = collectMasterTargets();
+        if (routedOutputs.size() == 1u)
+        {
+            std::string const& gid = routedOutputs[0];
+            auto& st = m_audioState.outputDevices[gid];
+            st.volume = targetVol;
+            if (targetVol > 0) st.preMuteVolume = targetVol;
+            st.muted = false;
+            st.stamp = stamp;
+            mut.entityKind = "output";
+            mut.entityId = gid;
+            mut.volume = st.volume;
+            mut.preMuteVolume = st.preMuteVolume;
+            mut.muted = st.muted;
+            sendTileMut = true;
+        }
+        else if (routedOutputs.size() > 1u)
+        {
+            bool hasFullSnapshot = !m_masterDragStartVolumes.empty();
+            if (hasFullSnapshot)
+            {
+                for (auto const& gid : routedOutputs)
+                {
+                    if (m_masterDragStartVolumes.find(gid) == m_masterDragStartVolumes.end())
+                    {
+                        hasFullSnapshot = false;
+                        break;
+                    }
+                }
+            }
+            std::vector<int> baselines;
+            baselines.reserve(routedOutputs.size());
+            for (auto const& gid : routedOutputs)
+            {
+                baselines.push_back(hasFullSnapshot ? m_masterDragStartVolumes[gid] : currentOutputVolume(gid));
+            }
+            auto const nextVols = AudioMixer::ComputeProportionalMasterTargets(baselines, targetVol);
+            for (size_t i = 0u; i < routedOutputs.size() && i < nextVols.size(); ++i)
+            {
+                auto& st = m_audioState.outputDevices[routedOutputs[i]];
+                int const v = std::clamp(nextVols[i], 0, 100);
+                st.volume = v;
+                if (v > 0) st.preMuteVolume = v;
+                st.muted = false;
+                st.stamp = stamp;
+            }
+            sendFullSync = true;
+        }
+        else if (!fallbackId.empty())
+        {
+            auto& st = m_audioState.outputDevices[fallbackId];
+            st.volume = targetVol;
+            if (targetVol > 0) st.preMuteVolume = targetVol;
+            st.muted = false;
+            st.stamp = stamp;
+            mut.entityKind = "output";
+            mut.entityId = fallbackId;
+            mut.volume = st.volume;
+            mut.preMuteVolume = st.preMuteVolume;
+            mut.muted = st.muted;
+            sendTileMut = true;
+        }
+        if (!payload.isPreview)
+        {
+            m_masterDragStartVolumes.clear();
+        }
+        break;
+    }
+    case TrayProtocol::AudioUiOp::ToggleMasterOutputMute:
+    {
+        m_masterDragStartVolumes.clear();
+        auto const [routedOutputs, fallbackId] = collectMasterTargets();
+        if (!routedOutputs.empty())
+        {
+            bool anyUnmuted = false;
+            for (auto const& gid : routedOutputs)
+            {
+                auto it = m_audioState.outputDevices.find(gid);
+                bool const isMuted = (it != m_audioState.outputDevices.end()) && it->second.muted;
+                if (!isMuted)
+                {
+                    anyUnmuted = true;
+                    break;
+                }
+            }
+            bool const targetMute = anyUnmuted;
+            for (auto const& gid : routedOutputs)
+            {
+                auto& st = m_audioState.outputDevices[gid];
+                if (targetMute)
+                {
+                    if (st.volume > 0) st.preMuteVolume = st.volume;
+                    st.muted = true;
+                }
+                else
+                {
+                    st.muted = false;
+                    if (st.volume <= 0)
+                    {
+                        st.volume = (st.preMuteVolume > 0) ? st.preMuteVolume : AudioMixer::kDefaultOutputRestoreVolume;
+                    }
+                }
+                st.stamp = stamp;
+            }
+            if (routedOutputs.size() == 1u)
+            {
+                auto const& st = m_audioState.outputDevices[routedOutputs[0]];
+                mut.entityKind = "output";
+                mut.entityId = routedOutputs[0];
+                mut.volume = st.volume;
+                mut.preMuteVolume = st.preMuteVolume;
+                mut.muted = st.muted;
+                sendTileMut = true;
+            }
+            else
+            {
+                sendFullSync = true;
+            }
+        }
+        else if (!fallbackId.empty())
+        {
+            AudioMixer::StateReducer::ToggleOutputMute(m_audioState, fallbackId, stamp);
+            auto const& st = m_audioState.outputDevices[fallbackId];
+            mut.entityKind = "output";
+            mut.entityId = fallbackId;
+            mut.volume = st.volume;
+            mut.preMuteVolume = st.preMuteVolume;
+            mut.muted = st.muted;
+            sendTileMut = true;
+        }
+        break;
+    }
     }
 
     SyncAudioMixerRoutingAndHardware();
@@ -12663,6 +12912,13 @@ void AppState::SetAudioRouterViewMode(int mode)
     int const normalized = Config::ClampAudioRouterViewMode(mode);
     m_audioViewMode = static_cast<TrayProtocol::AudioRouterViewMode>(normalized);
     Config::SetAudioRouterViewMode(normalized);
+    Notify();
+}
+
+void AppState::SetAudioRouterExpanded(bool expanded)
+{
+    m_audioRouterExpanded = expanded;
+    Config::SetAudioRouterExpanded(expanded);
     Notify();
 }
 

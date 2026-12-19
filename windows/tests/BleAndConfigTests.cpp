@@ -1092,6 +1092,7 @@ namespace
             // 非 Win32 宿主机默认配置回退语义
             t.Check(Config::GetAudioExpandedColumn() == 0, "Default AudioExpandedColumn is 0 (mic)");
             t.Check(Config::GetAudioRouterViewMode() == 0, "Default AudioRouterViewMode is 0 (Tape)");
+            t.Check(!Config::GetAudioRouterExpanded(), "Default AudioRouterExpanded is false (collapsed)");
             t.Check(Config::GetAudioMicExpanded(), "Default AudioMicExpanded is true");
             t.Check(Config::GetAudioFocusedOutputId().empty(), "Default AudioFocusedOutputId is empty");
             t.Check(Config::ShowAudioMixerInPanel(), "Default ShowAudioMixerInPanel is true");
@@ -1140,6 +1141,54 @@ namespace
             t.Check(!Config::ParseAudioMuteRecovery(L"ep\t2").has_value(), "Reject invalid mute flag 2");
             t.Check(!Config::ParseAudioMuteRecovery(L"ep\t0\textra").has_value(), "Reject extra tab column");
             t.Check(!Config::ParseAudioMuteRecovery(L"ep").has_value(), "Reject missing tab separator");
+
+            // AudioSessionMuteRecovery 多行、去重、64 条上限、制表符清洗与非法行拒绝
+            std::vector<Config::AudioSessionMuteRecoveryEntry> const sessEntries = {
+                { L"ep-1", L"sess-a" },
+                { L"ep-2", L"sess-b" },
+                { L"ep-1", L"sess-a" },          // 重复项去重
+                { L"   ", L"sess-empty-ep" },    // 空端点忽略
+                { L"ep-empty-sess", L"\t\r\n" }, // 空会话忽略
+                { L"ep\t3\n", L"sess\tc\r" },    // 制表符/换行清洗为空格并修剪首尾空白
+            };
+            std::wstring const encodedSess = Config::EncodeAudioSessionMuteRecovery(sessEntries);
+            auto const parsedSess = Config::ParseAudioSessionMuteRecovery(encodedSess);
+            t.Check(parsedSess.size() == 3u, "Session recovery encodes/parses 3 unique sanitized entries");
+            t.Check(parsedSess[0] == (Config::AudioSessionMuteRecoveryEntry{ L"ep-1", L"sess-a" }), "Entry 0 exact match");
+            t.Check(parsedSess[1] == (Config::AudioSessionMuteRecoveryEntry{ L"ep-2", L"sess-b" }), "Entry 1 exact match");
+            t.Check(parsedSess[2] == (Config::AudioSessionMuteRecoveryEntry{ L"ep 3", L"sess c" }), "Entry 2 sanitized match");
+
+            // 64 条上限验证（输入 70 条独立记录 -> 截断为 64 条）
+            std::vector<Config::AudioSessionMuteRecoveryEntry> manyEntries;
+            for (int i = 0; i < 70; ++i)
+            {
+                manyEntries.push_back({ L"ep-cap", L"sess-" + std::to_wstring(i) });
+            }
+            std::wstring const encodedCap = Config::EncodeAudioSessionMuteRecovery(manyEntries);
+            auto const parsedCap = Config::ParseAudioSessionMuteRecovery(encodedCap);
+            t.Check(parsedCap.size() == Config::kMaxAudioSessionMuteRecoveryEntries && parsedCap.size() == 64u,
+                "Session recovery enforces 64-entry cap");
+            t.Check(parsedCap.front().sessionId == L"sess-0" && parsedCap.back().sessionId == L"sess-63",
+                "Session recovery preserves first 64 entries in order");
+
+            // 非法/空行拒绝与解析去重
+            std::wstring const dirtyRaw =
+                L"\n"
+                L"ep-ok\tsess-1\n"
+                L"missing-tab\n"
+                L"\tno-endpoint\n"
+                L"no-session\t\n"
+                L"   \tspace-ep\n"
+                L"space-sess\t   \n"
+                L"ep-extra\tsess-x\textra-col\n"
+                L"ep-cr\rbad\tsess-cr\n"
+                L"ep-ok\tsess-1\n"
+                L"ep-ok2\tsess-2\n";
+            auto const parsedDirty = Config::ParseAudioSessionMuteRecovery(dirtyRaw);
+            t.Check(parsedDirty.size() == 2u, "Dirty session recovery skips invalid/duplicate lines");
+            t.Check(parsedDirty[0] == (Config::AudioSessionMuteRecoveryEntry{ L"ep-ok", L"sess-1" }), "Dirty valid entry 0");
+            t.Check(parsedDirty[1] == (Config::AudioSessionMuteRecoveryEntry{ L"ep-ok2", L"sess-2" }), "Dirty valid entry 1");
+            t.Check(Config::ParseAudioSessionMuteRecovery(L"").empty(), "Empty session recovery parses to empty");
         });
 
         t.Case("FirewallHelper UDP 49530 音频端口匹配（独立规则/合写规则/拒绝 * 通配符）", [&] {

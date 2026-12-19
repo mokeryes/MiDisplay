@@ -651,6 +651,7 @@ namespace
             case Command::SetAudioRouterViewMode: state->SetAudioRouterViewMode(value); break;
             case Command::SetAudioMicExpanded: state->SetAudioMicExpanded(value != 0); break;
             case Command::RescanVirtualMic: state->RescanVirtualMic(); break;
+            case Command::SetAudioRouterExpanded: state->SetAudioRouterExpanded(value != 0); break;
             case Command::Exit: PostQuitMessage(0); break;
             }
             return 1;
