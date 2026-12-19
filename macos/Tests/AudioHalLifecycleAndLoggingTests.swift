@@ -662,8 +662,9 @@ func runAudioHalLifecycleAndLoggingTests() {
 
     // 18. [Wave 10] Independent per-stream first-TX/RX mic logs, txMicPackets/rxMicPackets & telemetry formatting
     testWave10IndependentMicUdpTelemetryAndDefaultInputRead()
+    testBluetoothHfpMicFormatPriorityAndLinearResampling()
 
-    print("✅ 全部 18 项 AudioHalLifecycleAndLoggingTests 单元测试通过")
+    print("✅ 全部 19 项 AudioHalLifecycleAndLoggingTests 单元测试通过")
 }
 
 private func testTelemetryHeartbeatSilentWhenIdleAndLogsDeltasWhenActive() {
@@ -1586,4 +1587,71 @@ private func testWave10IndependentMicUdpTelemetryAndDefaultInputRead() {
     halAssert(mon.endpointSnapshot(forUid: "BlackHole64ch_UID")?.isVirtualLoopback == true, "BlackHole 64ch must be recognized as virtual loopback")
 
     print("  ✓ [Wave 10] 独立麦克风首包 TX/RX 日志、micTx/micRx/micNonZero 遥测与虚拟麦默认输入探测")
+}
+
+private func testBluetoothHfpMicFormatPriorityAndLinearResampling() {
+    // 1. Sony WH-1000XM6 HFP (16kHz, 1ch) MUST prefer 16000Hz first (TN2091: input-only AUHAL cannot SRC)
+    let sonyCandidates = CoreAudioMicCaptureEngine.preferredFormatCandidates(hwRate: 16_000, hwChannels: 1)
+    halAssert(sonyCandidates.count == 2, "Expected 2 candidates for 16kHz 1ch, got \(sonyCandidates.count)")
+    halAssert(abs(sonyCandidates[0].rate - 16_000) < 0.1 && sonyCandidates[0].ch == 1, "16kHz HFP must try 16kHz 1ch first")
+    halAssert(abs(sonyCandidates[1].rate - 48_000) < 0.1 && sonyCandidates[1].ch == 1, "16kHz HFP fallback must be 48kHz 1ch")
+
+    // 2. AirPods Pro HFP (24kHz, 1ch) MUST prefer 24000Hz first
+    let airpodsCandidates = CoreAudioMicCaptureEngine.preferredFormatCandidates(hwRate: 24_000, hwChannels: 1)
+    halAssert(airpodsCandidates.count == 2, "Expected 2 candidates for 24kHz 1ch, got \(airpodsCandidates.count)")
+    halAssert(abs(airpodsCandidates[0].rate - 24_000) < 0.1 && airpodsCandidates[0].ch == 1, "24kHz HFP must try 24kHz 1ch first")
+
+    // 3. Standard 48kHz 2ch mic prefers (48kHz, 1ch) then (48kHz, 2ch), no duplicate 48kHz entry
+    let usbCandidates = CoreAudioMicCaptureEngine.preferredFormatCandidates(hwRate: 48_000, hwChannels: 2)
+    halAssert(usbCandidates.count == 2, "Expected 2 candidates for 48kHz 2ch, got \(usbCandidates.count)")
+    halAssert(abs(usbCandidates[0].rate - 48_000) < 0.1 && usbCandidates[0].ch == 1, "48kHz 2ch must try (48kHz, 1ch) first")
+    halAssert(abs(usbCandidates[1].rate - 48_000) < 0.1 && usbCandidates[1].ch == 2, "48kHz 2ch must fall back to (48kHz, 2ch)")
+
+    // 4. Unknown hwRate falls back to 48kHz 1ch
+    let unknownCandidates = CoreAudioMicCaptureEngine.preferredFormatCandidates(hwRate: 0, hwChannels: 0)
+    halAssert(unknownCandidates.count == 1 && abs(unknownCandidates[0].rate - 48_000) < 0.1 && unknownCandidates[0].ch == 1, "Unknown rate must fall back to 48kHz 1ch")
+
+    // 5. Continuous linear upsampling verification for 16kHz -> 48kHz (3x) and 24kHz -> 48kHz (2x)
+    for srcRate in [16_000.0, 24_000.0] {
+        let step = srcRate / 48_000.0
+        let totalInputSamples = Int(srcRate * 0.12) // 120ms of 400Hz sine
+        let inCap = 4096
+        let inBuf = UnsafeMutablePointer<Float>.allocate(capacity: inCap)
+        let outBuf = UnsafeMutablePointer<Float>.allocate(capacity: CoreAudioMicCaptureEngine.dspFrameSamples)
+        defer {
+            inBuf.deallocate()
+            outBuf.deallocate()
+        }
+        for i in 0..<totalInputSamples {
+            inBuf[i] = 0.5 * sinf(2.0 * Float.pi * 400.0 * Float(i) / Float(srcRate))
+        }
+        var bufferedCount = totalInputSamples
+        var readPos: Double = 0.0
+        var producedFrames = 0
+        var maxSampleError: Float = 0.0
+        var globalOutIdx = 0
+
+        while CoreAudioMicCaptureEngine.resampleLinearFrame(
+            inputBuffer: inBuf,
+            capacity: inCap,
+            bufferedCount: &bufferedCount,
+            readPos: &readPos,
+            step: step,
+            into: outBuf,
+            outputFrameCount: CoreAudioMicCaptureEngine.dspFrameSamples
+        ) {
+            producedFrames += 1
+            for j in 0..<CoreAudioMicCaptureEngine.dspFrameSamples {
+                let s = outBuf[j]
+                halAssert(s.isFinite, "Resampled sample must be finite")
+                let expected = 0.5 * sinf(2.0 * Float.pi * 400.0 * Float(globalOutIdx) / 48_000.0)
+                maxSampleError = max(maxSampleError, abs(s - expected))
+                globalOutIdx += 1
+            }
+        }
+        halAssert(producedFrames >= 10, "Expected >= 10 continuous 10ms frames for \(Int(srcRate))Hz, got \(producedFrames)")
+        halAssert(maxSampleError < 0.015, "Upsampled 400Hz sine error too large for \(Int(srcRate))Hz: \(maxSampleError)")
+    }
+
+    print("  ✓ [Bluetooth HFP] hwRate 优先匹配 (16kHz/24kHz TN2091) 与 16kHz/24kHz->48kHz 连续线性升采样")
 }

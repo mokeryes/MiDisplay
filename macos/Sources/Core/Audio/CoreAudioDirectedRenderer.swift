@@ -934,11 +934,14 @@ private struct MicCaptureIoContext {
     var audioUnit: AudioComponentInstance?
     var captureChannels: Int32
     var maxFramesPerSlice: Int
+    var rawRenderBuffer: UnsafeMutablePointer<Float>
     var inputBufferListPtr: UnsafeMutablePointer<AudioBufferList>
     var monoScratch: UnsafeMutablePointer<Float>
     var ringBufferRef: Unmanaged<LockFreeAudioRingBuffer>
     var capturedFrames: UInt64
     var droppedFrames: UInt64
+    var renderErrorCount: UInt64
+    var lastRenderStatus: OSStatus
 }
 
 /// Strictly RT-safe C-compatible AUHAL Bus 1 Input callback.
@@ -968,9 +971,12 @@ private func micCaptureInputCallback(
     ablPtr.pointee.mNumberBuffers = 1
     ablPtr.pointee.mBuffers.mNumberChannels = UInt32(ch)
     ablPtr.pointee.mBuffers.mDataByteSize = byteCount
+    ablPtr.pointee.mBuffers.mData = UnsafeMutableRawPointer(ctx.pointee.rawRenderBuffer)
 
     let status = AudioUnitRender(unit, ioActionFlags, inTimeStamp, 1, inNumberFrames, ablPtr)
     guard status == noErr, let dataRaw = ablPtr.pointee.mBuffers.mData else {
+        ctx.pointee.lastRenderStatus = status
+        ctx.pointee.renderErrorCount &+= 1
         return status
     }
 
@@ -1023,6 +1029,7 @@ public final class CoreAudioMicCaptureEngine {
 
     private var audioUnit: AudioComponentInstance?
     private var activeDeviceId: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
+    private var activeDeviceUid: String = ""
     private var listenerDeviceId: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
     private var captureSampleRate: Double = CoreAudioMicCaptureEngine.sampleRate
     private var deviceListenerBlock: AudioObjectPropertyListenerBlock?
@@ -1132,11 +1139,14 @@ public final class CoreAudioMicCaptureEngine {
             audioUnit: nil,
             captureChannels: 1,
             maxFramesPerSlice: Self.maxFramesPerSlice,
+            rawRenderBuffer: self.rawRenderBuffer,
             inputBufferListPtr: self.inputBufferListPtr,
             monoScratch: self.monoScratch,
             ringBufferRef: Unmanaged.passUnretained(self.rawCaptureRingBuffer),
             capturedFrames: 0,
-            droppedFrames: 0
+            droppedFrames: 0,
+            renderErrorCount: 0,
+            lastRenderStatus: noErr
         ))
 
         self.dspRunningFlag = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
@@ -1224,6 +1234,66 @@ public final class CoreAudioMicCaptureEngine {
         softLimiter.process(buffer: monoBuffer, frameCount: frameCount, channels: 1)
     }
 
+    /// 按 Apple CoreAudio TN2091 规范构建 AUHAL Bus 1 Output 候选格式：
+    /// Input-Only AUHAL 在 Bus 1 不做内部采样率转换——即使 `AudioUnitSetProperty`/`AudioUnitInitialize` 返回 `noErr`，
+    /// 一旦 `capRate != hwRate`（例如蓝牙 HFP 16kHz / 24kHz），运行时每次 `AudioUnitRender` 都会失败导致 0 帧输出。
+    /// 因此有有效硬件采样率时必须优先匹配 `hwRate`（48kHz 物理麦直接命中零重采样，16/24/44.1kHz 由 DSP 线程线性升采样至 48kHz）。
+    public static func preferredFormatCandidates(hwRate: Double, hwChannels: Int) -> [(rate: Double, ch: Int)] {
+        guard hwRate > 0 else {
+            return [(Self.sampleRate, 1)]
+        }
+        var candidates: [(rate: Double, ch: Int)] = [(hwRate, 1)]
+        let fallbackCh = min(2, max(1, hwChannels))
+        if fallbackCh > 1 {
+            candidates.append((hwRate, fallbackCh))
+        }
+        if abs(hwRate - Self.sampleRate) > 1.0 {
+            candidates.append((Self.sampleRate, 1))
+        }
+        return candidates
+    }
+
+    /// 零堆分配单声道线性重采样（供非 48kHz 麦克风如蓝牙 HFP 16kHz / 24kHz 连续产出 48kHz 480-sample 帧，且便于确定性单测）。
+    public static func resampleLinearFrame(
+        inputBuffer: UnsafeMutablePointer<Float>,
+        capacity: Int,
+        bufferedCount: inout Int,
+        readPos: inout Double,
+        step: Double,
+        into output: UnsafeMutablePointer<Float>,
+        outputFrameCount: Int
+    ) -> Bool {
+        guard outputFrameCount > 0, step > 0 else { return false }
+        let needed = max(
+            Int(readPos + Double(outputFrameCount - 1) * step) + 2,
+            Int(readPos + Double(outputFrameCount) * step)
+        )
+        guard needed <= capacity, bufferedCount >= needed else {
+            return false
+        }
+        var pos = readPos
+        for i in 0..<outputFrameCount {
+            let idx = Int(pos)
+            let frac = Float(pos - Double(idx))
+            let s0 = inputBuffer[idx]
+            let s1 = inputBuffer[idx + 1]
+            output[i] = s0 + (s1 - s0) * frac
+            pos += step
+        }
+        let consumed = Int(pos)
+        let remaining = bufferedCount - consumed
+        if remaining > 0 {
+            Darwin.memmove(
+                inputBuffer,
+                inputBuffer.advanced(by: consumed),
+                remaining * MemoryLayout<Float>.size
+            )
+        }
+        bufferedCount = remaining
+        readPos = pos - Double(consumed)
+        return true
+    }
+
     // MARK: Private AUHAL Input Setup & High-Priority DSP Consumer Thread
 
     private func startLocked(deviceId: AudioDeviceID, deviceUid: String = "") throws {
@@ -1232,6 +1302,10 @@ public final class CoreAudioMicCaptureEngine {
         stopLocked()
         rawCaptureRingBuffer.reset()
         softLimiter.reset()
+        ioContextPtr.pointee.capturedFrames = 0
+        ioContextPtr.pointee.droppedFrames = 0
+        ioContextPtr.pointee.renderErrorCount = 0
+        ioContextPtr.pointee.lastRenderStatus = noErr
 
         var desc = AudioComponentDescription(
             componentType: kAudioUnitType_Output,
@@ -1342,18 +1416,8 @@ public final class CoreAudioMicCaptureEngine {
                 throw CoreAudioDirectedRendererError.failedToConfigureAudioUnit("SetInputCallback", cbStatus)
             }
 
-            // Prefer 48kHz 1ch Float32; fall back to hwRate + 1ch or hwRate + min(2, max(1, hwCh)) on format/init rejection
-            var formatCandidates: [(rate: Double, ch: Int)] = [(Self.sampleRate, 1)]
-            if hwRate > 0 && abs(hwRate - Self.sampleRate) > 1.0 {
-                formatCandidates.append((hwRate, 1))
-            }
-            let fallbackCh = min(2, max(1, hwCh))
-            if fallbackCh > 1 {
-                let fallbackRate = hwRate > 0 ? hwRate : Self.sampleRate
-                if !formatCandidates.contains(where: { abs($0.rate - fallbackRate) <= 1.0 && $0.ch == fallbackCh }) {
-                    formatCandidates.append((fallbackRate, fallbackCh))
-                }
-            }
+            // 严格匹配硬件原生采样率优先（TN2091）：蓝牙 HFP 16/24kHz 必须用 hwRate 打开 AUHAL 再由 DSP 线程升采样至 48kHz
+            let formatCandidates = Self.preferredFormatCandidates(hwRate: hwRate, hwChannels: hwCh)
 
             var chosenRate = Self.sampleRate
             var chosenCh = 1
@@ -1422,8 +1486,9 @@ public final class CoreAudioMicCaptureEngine {
 
             audioUnit = unit
             activeDeviceId = deviceId
+            activeDeviceUid = resolvedUid
             installMicDeviceListenersLocked(deviceId: deviceId)
-            startDspConsumerThreadLocked(captureSampleRate: chosenRate)
+            startDspConsumerThreadLocked(captureSampleRate: chosenRate, deviceId: deviceId, deviceUid: resolvedUid)
 
             stateLock.lock()
             _isRunning = true
@@ -1462,6 +1527,7 @@ public final class CoreAudioMicCaptureEngine {
         }
         ioContextPtr.pointee.audioUnit = nil
         activeDeviceId = AudioDeviceID(kAudioObjectUnknown)
+        activeDeviceUid = ""
 
         stateLock.lock()
         _isRunning = false
@@ -1474,7 +1540,11 @@ public final class CoreAudioMicCaptureEngine {
         }
     }
 
-    private func startDspConsumerThreadLocked(captureSampleRate: Double) {
+    private func startDspConsumerThreadLocked(
+        captureSampleRate: Double,
+        deviceId: AudioDeviceID,
+        deviceUid: String
+    ) {
         stopDspConsumerThreadLocked()
         dspRunningFlag.pointee = 1
         OSMemoryBarrier()
@@ -1499,11 +1569,22 @@ public final class CoreAudioMicCaptureEngine {
 
             var bufferedCount = 0
             var readPos: Double = 0.0
+            var lastObservedRenderErrors: UInt64 = 0
 
             while true {
                 OSMemoryBarrier()
                 if self.dspRunningFlag.pointee == 0 {
                     break
+                }
+
+                let curRenderErrors = self.ioContextPtr.pointee.renderErrorCount
+                if curRenderErrors != lastObservedRenderErrors {
+                    lastObservedRenderErrors = curRenderErrors
+                    let errStatus = self.ioContextPtr.pointee.lastRenderStatus
+                    AudioDiagnosticsLog.throttledWarn(key: "micCapture::renderErr::\(deviceId)") { suppressed in
+                        let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
+                        return "micCapture AudioUnitRender failed deviceID=\(deviceId) uid=\(deviceUid) capRate=\(Int(effectiveCapRate.rounded())) errors=\(curRenderErrors) status=\(AudioHalStatusFormatter.formatOSStatus(errStatus))\(suffix)"
+                    }
                 }
 
                 var haveFrame = false
@@ -1524,33 +1605,15 @@ public final class CoreAudioMicCaptureEngine {
                         bufferedCount += got
                     }
 
-                    let needed = max(
-                        Int(readPos + Double(Self.dspFrameSamples - 1) * resampleStep) + 2,
-                        Int(readPos + Double(Self.dspFrameSamples) * resampleStep)
+                    haveFrame = Self.resampleLinearFrame(
+                        inputBuffer: resampleInBuf,
+                        capacity: resampleInCapacity,
+                        bufferedCount: &bufferedCount,
+                        readPos: &readPos,
+                        step: resampleStep,
+                        into: frameBuf,
+                        outputFrameCount: Self.dspFrameSamples
                     )
-                    if needed <= resampleInCapacity && bufferedCount >= needed {
-                        var pos = readPos
-                        for i in 0..<Self.dspFrameSamples {
-                            let idx = Int(pos)
-                            let frac = Float(pos - Double(idx))
-                            let s0 = resampleInBuf[idx]
-                            let s1 = resampleInBuf[idx + 1]
-                            frameBuf[i] = s0 + (s1 - s0) * frac
-                            pos += resampleStep
-                        }
-                        let consumed = Int(pos)
-                        let remaining = bufferedCount - consumed
-                        if remaining > 0 {
-                            Darwin.memmove(
-                                resampleInBuf,
-                                resampleInBuf.advanced(by: consumed),
-                                remaining * MemoryLayout<Float>.size
-                            )
-                        }
-                        bufferedCount = remaining
-                        readPos = pos - Double(consumed)
-                        haveFrame = true
-                    }
                 }
 
                 if haveFrame {
@@ -1629,12 +1692,13 @@ public final class CoreAudioMicCaptureEngine {
                 } else if sel == kAudioDevicePropertyNominalSampleRate {
                     // Hot-reconfigure Input AUHAL on sample rate change (e.g., Bluetooth HFP 16/24 kHz)
                     let dev = self.activeDeviceId
+                    let uid = self.activeDeviceUid
                     if dev != AudioDeviceID(kAudioObjectUnknown) {
-                        AudioDiagnosticsLog.info("micCapture reconfig triggered by sampleRate change deviceID=\(dev)")
+                        AudioDiagnosticsLog.info("micCapture reconfig triggered by sampleRate change deviceID=\(dev) uid=\(uid)")
                         do {
-                            try self.startLocked(deviceId: dev)
+                            try self.startLocked(deviceId: dev, deviceUid: uid)
                         } catch {
-                            AudioDiagnosticsLog.error("micCapture reconfig failed deviceID=\(dev) err=\(AudioHalStatusFormatter.describeError(error))")
+                            AudioDiagnosticsLog.error("micCapture reconfig failed deviceID=\(dev) uid=\(uid) err=\(AudioHalStatusFormatter.describeError(error))")
                         }
                     }
                 }
