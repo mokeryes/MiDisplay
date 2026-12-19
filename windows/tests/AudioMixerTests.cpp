@@ -1486,6 +1486,180 @@ namespace
         EXPECT_NEAR(AudioMixer::ComputeMicSoftwareCaptureGain(40, false, false), 0.4f, 1e-6);
         EXPECT_NEAR(AudioMixer::ComputeMicSoftwareCaptureGain(40, true, false), 0.0f, 1e-6);
     }
+
+    // 26. W1：ResolveMicReceiveEnabled 统一默认值 + MergeRemoteState 无 stamp 首次同步兜底与严格 LWW
+    void TestMicReceiveDefaultAndMergeFallbackLww()
+    {
+        std::map<std::string, bool> emptyMap;
+        EXPECT_TRUE(AudioMixer::ResolveMicReceiveEnabled(emptyMap, "win-host"));
+        EXPECT_TRUE(AudioMixer::ResolveMicReceiveEnabled(emptyMap, "mac-host"));
+
+        std::map<std::string, bool> explicitMap{
+            { "win-host", false },
+            { "mac-host", true },
+        };
+        EXPECT_TRUE(!AudioMixer::ResolveMicReceiveEnabled(explicitMap, "win-host"));
+        EXPECT_TRUE(AudioMixer::ResolveMicReceiveEnabled(explicitMap, "mac-host"));
+        EXPECT_TRUE(AudioMixer::ResolveMicReceiveEnabled(explicitMap, "other-host"));
+
+        // 1) 远端携带 micReceivers 但缺失 micReceiverStamps：本地尚未包含该 hostId 时兜底接纳远端值
+        AudioMixer::DistributedAudioMixerState local{};
+        local.micReceivers["mac-host"] = true;
+        local.micReceiverStamps["mac-host"] = { 3, "mac-host" };
+
+        AudioMixer::DistributedAudioMixerState remoteNoStamp{};
+        remoteNoStamp.micReceivers["win-host"] = false;
+        remoteNoStamp.micReceivers["mac-host"] = false; // 缺失 stamp，绝不可覆盖本地已有值
+        AudioMixer::StateReducer::MergeRemoteState(local, remoteNoStamp);
+        EXPECT_TRUE(local.micReceivers.contains("win-host"));
+        EXPECT_TRUE(!local.micReceivers["win-host"]);
+        EXPECT_TRUE(local.micReceivers["mac-host"]); // 本地已有值受保护不被无 stamp 远端覆写
+
+        // 2) 后续带 stamp 的更新到达：严格 LWW 接管
+        AudioMixer::DistributedAudioMixerState remoteStamped{};
+        remoteStamped.micReceivers["win-host"] = true;
+        remoteStamped.micReceiverStamps["win-host"] = { 1, "win-host" };
+        remoteStamped.micReceivers["mac-host"] = false;
+        remoteStamped.micReceiverStamps["mac-host"] = { 2, "win-host" }; // seq 2 < local seq 3 -> 不可覆盖
+        AudioMixer::StateReducer::MergeRemoteState(local, remoteStamped);
+        EXPECT_TRUE(local.micReceivers["win-host"]);
+        EXPECT_EQ(local.micReceiverStamps["win-host"].lamportSeq, 1u);
+        EXPECT_TRUE(local.micReceivers["mac-host"]);
+        EXPECT_EQ(local.micReceiverStamps["mac-host"].lamportSeq, 3u);
+
+        // 3) 更高 stamp（或同 seq 字典序更大 writerHostId）严格胜出
+        AudioMixer::DistributedAudioMixerState remoteHigher{};
+        remoteHigher.micReceivers["mac-host"] = false;
+        remoteHigher.micReceiverStamps["mac-host"] = { 3, "win-host" }; // "win-host" > "mac-host"
+        AudioMixer::StateReducer::MergeRemoteState(local, remoteHigher);
+        EXPECT_TRUE(!local.micReceivers["mac-host"]);
+        EXPECT_EQ(local.micReceiverStamps["mac-host"].writerHostId, "win-host");
+    }
+
+    // 27. 任务 2：物理连接归属固定分组与排序不变性（发声设备 + 麦克风均不随开关/音量/激活态跳动）
+    void TestPhysicalHostGroupingAndStableSortInvariance()
+    {
+        auto makeDesc = [](
+            std::string hostId,
+            std::string hostShort,
+            std::string uid,
+            std::string name,
+            bool isInput,
+            AudioMixer::AudioEndpointKind kind) {
+            AudioMixer::AudioEndpointDescriptor d{};
+            d.globalId = AudioMixer::MakeDeviceGlobalId(hostId, uid);
+            d.hostId = std::move(hostId);
+            d.hostShortName = std::move(hostShort);
+            d.platformUid = std::move(uid);
+            d.displayName = std::move(name);
+            d.isInput = isInput;
+            d.kind = kind;
+            d.isOnline = true;
+            return d;
+        };
+
+        std::string const localHost = "win-local";
+        std::vector<AudioMixer::AudioEndpointDescriptor> outputs = {
+            makeDesc("peer-z", "ZetaMac", "spk-1", "Built-in", false, AudioMixer::AudioEndpointKind::BuiltInSpeaker),
+            makeDesc("peer-a", "alphaMac", "ext-1", "USB DAC", false, AudioMixer::AudioEndpointKind::ExternalSpeaker),
+            makeDesc("peer-a", "alphaMac", "disp-1", "Redmi 27U", false, AudioMixer::AudioEndpointKind::DisplaySpeaker),
+            makeDesc("peer-a", "alphaMac", "hp-1", "AirPods Pro", false, AudioMixer::AudioEndpointKind::Headphones),
+            makeDesc("peer-a", "alphaMac", "spk-1", "MacBook Pro Speakers", false, AudioMixer::AudioEndpointKind::BuiltInSpeaker),
+            makeDesc(localHost, "Windows", "ext-1", "Edifier USB", false, AudioMixer::AudioEndpointKind::ExternalSpeaker),
+            makeDesc(localHost, "Windows", "disp-b", "Beta Monitor", false, AudioMixer::AudioEndpointKind::DisplaySpeaker),
+            makeDesc(localHost, "Windows", "disp-a", "alpha Monitor", false, AudioMixer::AudioEndpointKind::DisplaySpeaker),
+            makeDesc(localHost, "Windows", "hp-2", "Sony WH", false, AudioMixer::AudioEndpointKind::Headphones),
+            makeDesc(localHost, "Windows", "hp-1", "airpods", false, AudioMixer::AudioEndpointKind::Headphones),
+            makeDesc(localHost, "Windows", "spk-1", "Realtek Speaker", false, AudioMixer::AudioEndpointKind::BuiltInSpeaker),
+        };
+
+        AudioMixer::SortEndpointsByPhysicalHostStable(outputs, localHost);
+
+        std::vector<std::string> const expectedOutOrder = {
+            "win-local::spk-1",  // 本机 BuiltInSpeaker (0)
+            "win-local::hp-1",   // 本机 Headphones (1) - "airpods" < "Sony WH" (ASCII 忽略大小写)
+            "win-local::hp-2",   // 本机 Headphones (1)
+            "win-local::disp-a", // 本机 DisplaySpeaker (2) - "alpha Monitor" < "Beta Monitor"
+            "win-local::disp-b", // 本机 DisplaySpeaker (2)
+            "win-local::ext-1",  // 本机 ExternalSpeaker (3)
+            "peer-a::spk-1",     // 对端 alphaMac（"alphaMac" < "ZetaMac"）BuiltInSpeaker
+            "peer-a::hp-1",      // 对端 alphaMac Headphones
+            "peer-a::disp-1",    // 对端 alphaMac DisplaySpeaker
+            "peer-a::ext-1",     // 对端 alphaMac ExternalSpeaker
+            "peer-z::spk-1",     // 对端 ZetaMac BuiltInSpeaker
+        };
+        EXPECT_EQ(outputs.size(), expectedOutOrder.size());
+        for (size_t i = 0; i < expectedOutOrder.size(); ++i)
+        {
+            EXPECT_EQ(outputs[i].globalId, expectedOutOrder[i]);
+        }
+
+        // 模拟业务状态翻转（muted/volume 变化、激活态切换、断连挂起）后再排序，顺序 100% 不变
+        AudioMixer::DistributedAudioMixerState state{};
+        state.outputDevices["peer-z::spk-1"] = { 100, 100, false, { 1, "win-local" } };
+        state.outputDevices["win-local::spk-1"] = { 0, 50, true, { 2, "win-local" } };
+        outputs[0].isSuspendedByDisconnect = true;
+        std::vector<AudioMixer::AudioEndpointDescriptor> reversed = outputs;
+        std::reverse(reversed.begin(), reversed.end());
+        AudioMixer::SortEndpointsByPhysicalHostStable(reversed, localHost);
+        for (size_t i = 0; i < expectedOutOrder.size(); ++i)
+        {
+            EXPECT_EQ(reversed[i].globalId, expectedOutOrder[i]);
+        }
+
+        // 麦克风分组与组内固定序（不按 kind 跳动，仅按 displayName 忽略大小写 -> platformUid）
+        std::vector<AudioMixer::AudioEndpointDescriptor> mics = {
+            makeDesc("peer-a", "MacBook", "m2", "MacBook Pro Mic", true, AudioMixer::AudioEndpointKind::BuiltInMic),
+            makeDesc("peer-a", "MacBook", "m1", "airpods mic", true, AudioMixer::AudioEndpointKind::HeadsetMic),
+            makeDesc(localHost, "Windows", "uid-b", "Same Name", true, AudioMixer::AudioEndpointKind::ExternalMic),
+            makeDesc(localHost, "Windows", "uid-a", "same name", true, AudioMixer::AudioEndpointKind::BuiltInMic),
+            makeDesc(localHost, "Windows", "uid-c", "Blue Yeti", true, AudioMixer::AudioEndpointKind::ExternalMic),
+        };
+        AudioMixer::SortEndpointsByPhysicalHostStable(mics, localHost);
+        std::vector<std::string> const expectedMicOrder = {
+            "win-local::uid-c", // 本机 "Blue Yeti"
+            "win-local::uid-a", // 本机 "same name" + uid-a < uid-b
+            "win-local::uid-b", // 本机 "Same Name" + uid-b
+            "peer-a::m1",       // 对端 "airpods mic"
+            "peer-a::m2",       // 对端 "MacBook Pro Mic"
+        };
+        EXPECT_EQ(mics.size(), expectedMicOrder.size());
+        for (size_t i = 0; i < expectedMicOrder.size(); ++i)
+        {
+            EXPECT_EQ(mics[i].globalId, expectedMicOrder[i]);
+        }
+
+        // 更换 activeMicGlobalId 后顺序 100% 不变
+        AudioMixer::StateReducer::SelectActiveMic(state, "peer-a::m2", { 3, localHost });
+        std::vector<AudioMixer::AudioEndpointDescriptor> micsAgain = mics;
+        std::reverse(micsAgain.begin(), micsAgain.end());
+        AudioMixer::SortEndpointsByPhysicalHostStable(micsAgain, localHost);
+        for (size_t i = 0; i < expectedMicOrder.size(); ++i)
+        {
+            EXPECT_EQ(micsAgain[i].globalId, expectedMicOrder[i]);
+        }
+    }
+
+    // 28. W3：30s 遥测追加 micTx / micRx / vmicNonZero 且直通期仅传麦也触发遥测
+    void TestTelemetryIncludesMicAndVirtualMicCounters()
+    {
+        AudioMixer::AudioTelemetryHeartbeatFormatter formatter;
+        AudioMixer::AudioTelemetrySnapshot bypassMicOnly{};
+        bypassMicOnly.isDirectBypass = true;
+        bypassMicOnly.activeRenderSlots = 0u;
+        bypassMicOnly.txMicPackets = 12u;
+        bypassMicOnly.rxMicPackets = 34u;
+        bypassMicOnly.virtualMicNonZeroFrames = 4800u;
+
+        auto const line = formatter.FormatIfActive(bypassMicOnly);
+        EXPECT_TRUE(line.has_value());
+        EXPECT_TRUE(line->find("micTx=12") != std::string::npos);
+        EXPECT_TRUE(line->find("micRx=34") != std::string::npos);
+        EXPECT_TRUE(line->find("vmicNonZero=4800") != std::string::npos);
+
+        // 无新增增量时立即恢复空闲零噪音
+        EXPECT_TRUE(!formatter.FormatIfActive(bypassMicOnly).has_value());
+    }
 } // namespace
 
 int main()
@@ -1516,6 +1690,9 @@ int main()
     RunTest("BindDisplaySpeakersRejectsOffHostUnplugged", TestBindDisplaySpeakersRejectsOffHostUnplugged);
     RunTest("ActiveGatedAsrcUnderrunAndBlockCounting", TestActiveGatedAsrcUnderrunAndBlockCounting);
     RunTest("MicHardwareMutePolicyAndAntiDoubleAttenuation", TestMicHardwareMutePolicyAndAntiDoubleAttenuation);
+    RunTest("MicReceiveDefaultAndMergeFallbackLww", TestMicReceiveDefaultAndMergeFallbackLww);
+    RunTest("PhysicalHostGroupingAndStableSortInvariance", TestPhysicalHostGroupingAndStableSortInvariance);
+    RunTest("TelemetryIncludesMicAndVirtualMicCounters", TestTelemetryIncludesMicAndVirtualMicCounters);
 
     std::cout << "Summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;

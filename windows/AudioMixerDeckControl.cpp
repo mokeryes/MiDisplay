@@ -150,6 +150,45 @@ namespace
         target.PointerCanceled(cancel);
         target.PointerCaptureLost(cancel);
     }
+
+    std::string FindLocalAudioHostId(TrayProtocol::Snapshot const& snap)
+    {
+        int const hostCount = std::clamp(snap.audioHostCount, 0, TrayProtocol::MaxAudioHosts);
+        for (int i = 0; i < hostCount; ++i)
+        {
+            if (snap.audioHosts[i].isLocal && snap.audioHosts[i].hostId[0] != '\0')
+            {
+                return std::string(snap.audioHosts[i].hostId);
+            }
+        }
+        return {};
+    }
+
+    TextBlock CreatePhysicalHostGroupHeader(
+        std::string const& hostId,
+        std::wstring const& hostShortName,
+        std::string const& localHostId,
+        bool isFirstGroup,
+        UiPalette const& palette)
+    {
+        bool const isLocal = (!localHostId.empty() && hostId == localHostId);
+        std::wstring label = isLocal ? L"本机" : L"对端";
+        if (!hostShortName.empty())
+        {
+            label += L" · ";
+            label += hostShortName;
+        }
+
+        TextBlock header;
+        header.Text(hstring(label));
+        header.FontSize(10.5);
+        header.FontWeight(FontWeights::SemiBold());
+        header.MaxLines(1);
+        header.TextTrimming(TextTrimming::CharacterEllipsis);
+        header.Foreground(Ui::Brush(palette.Titanium));
+        header.Margin(Thickness{ 2.0, isFirstGroup ? 0.0 : 8.0, 2.0, 0.0 });
+        return header;
+    }
 } // namespace
 
 AudioMixerDeckControl::AudioMixerDeckControl(
@@ -1303,17 +1342,22 @@ void AudioMixerDeckControl::RefreshMicColumn()
 {
     int const micCount = std::clamp(m_snapshot.audioMicCount, 0, TrayProtocol::MaxAudioMics);
     int const hostCount = std::clamp(m_snapshot.audioHostCount, 0, TrayProtocol::MaxAudioHosts);
+    std::string const localHostId = FindLocalAudioHostId(m_snapshot);
 
     // 构造签名避免冗余重建
     std::string sig;
     sig.reserve(512);
     sig += m_micRevealed ? "R1|" : "R0|";
+    sig += localHostId;
+    sig += '|';
     for (int i = 0; i < micCount; ++i)
     {
         auto const& m = m_snapshot.audioMics[i];
         sig += m.globalId;
         sig += '@';
         sig += m.hostId;
+        sig += '/';
+        sig += m.hostShortName;
         sig += ':';
         sig += std::to_string(m.volume);
         sig += m.isActive ? 'A' : 'a';
@@ -1507,13 +1551,13 @@ void AudioMixerDeckControl::RefreshMicColumn()
         }
     }
 
-    // 3. 上层滑动帘幕把手文案 + 全网麦克风列表
+    // 3. 上层滑动帘幕把手文案 + 按物理连接归属分组的全网麦克风固定列表
     if (m_curtainHandleText)
     {
         if (micCount > 1)
         {
             m_curtainHandleText.Text(hstring(
-                L"其他 " + std::to_wstring(micCount - 1) + L" 个麦克风 ▴"));
+                L"共 " + std::to_wstring(micCount) + L" 个麦克风 ▴"));
         }
         else
         {
@@ -1524,9 +1568,23 @@ void AudioMixerDeckControl::RefreshMicColumn()
     if (m_curtainMicsList)
     {
         m_curtainMicsList.Children().Clear();
+        std::string lastHostId;
+        bool hasGroup = false;
         for (int i = 0; i < micCount; ++i)
         {
             auto const& m = m_snapshot.audioMics[i];
+            std::string const curHostId(m.hostId);
+            if (!hasGroup || curHostId != lastHostId)
+            {
+                m_curtainMicsList.Children().Append(CreatePhysicalHostGroupHeader(
+                    curHostId,
+                    Utf8ToWideLocal(m.hostShortName),
+                    localHostId,
+                    !hasGroup,
+                    m_palette));
+                lastHostId = curHostId;
+                hasGroup = true;
+            }
             Border item;
             item.CornerRadius(LiquidGlass::UniformRadius(10.0));
             item.Padding(Thickness{ 10.0, 8.0, 10.0, 8.0 });
@@ -1676,10 +1734,13 @@ void AudioMixerDeckControl::RefreshHostsColumn()
 void AudioMixerDeckControl::RefreshOutputsColumn()
 {
     int const outCount = std::clamp(m_snapshot.audioOutputCount, 0, TrayProtocol::MaxAudioOutputs);
+    std::string const localHostId = FindLocalAudioHostId(m_snapshot);
 
     int activeCount = 0;
     std::string sig;
     sig.reserve(512);
+    sig += localHostId;
+    sig += '|';
     for (int i = 0; i < outCount; ++i)
     {
         auto const& o = m_snapshot.audioOutputs[i];
@@ -1688,6 +1749,10 @@ void AudioMixerDeckControl::RefreshOutputsColumn()
             ++activeCount;
         }
         sig += o.globalId;
+        sig += '@';
+        sig += o.hostId;
+        sig += '/';
+        sig += o.hostShortName;
         sig += ':';
         sig += std::to_string(o.volume);
         sig += o.muted ? 'M' : 'm';
@@ -1719,11 +1784,26 @@ void AudioMixerDeckControl::RefreshOutputsColumn()
         return;
     }
 
+    std::string lastHostId;
+    bool hasGroup = false;
     for (int i = 0; i < outCount; ++i)
     {
         auto const& o = m_snapshot.audioOutputs[i];
-        std::wstring title = Utf8ToWideLocal(o.name);
+        std::string const curHostId(o.hostId);
         std::wstring hostW = Utf8ToWideLocal(o.hostShortName);
+        if (!hasGroup || curHostId != lastHostId)
+        {
+            m_outputsList.Children().Append(CreatePhysicalHostGroupHeader(
+                curHostId,
+                hostW,
+                localHostId,
+                !hasGroup,
+                m_palette));
+            lastHostId = curHostId;
+            hasGroup = true;
+        }
+
+        std::wstring title = Utf8ToWideLocal(o.name);
         std::wstring subtitle = o.suspendedByDisconnect
             ? L"已断连挂起"
             : (!o.online ? L"离线" : hostW);
@@ -2061,22 +2141,6 @@ Border AudioMixerDeckControl::CreateLiquidScrubTile(
         finishGesture(false, nullptr);
     });
 
-    // 滚轮 ±2% 精调
-    tile.PointerWheelChanged([this, alive = m_alive, gst, weakTile, updateVisual, targetId, setVolumeOp](
-                                 auto const&, PointerRoutedEventArgs const& args) {
-        if (!*alive) return;
-        auto strong = weakTile.get();
-        if (!strong) return;
-        int const wheelDelta = args.GetCurrentPoint(strong).Properties().MouseWheelDelta();
-        if (wheelDelta == 0) return;
-        int const step = (wheelDelta > 0) ? 2 : -2;
-        int const nextVol = std::clamp(gst->currentVolume + step, 0, 100);
-        gst->currentVolume = nextVol;
-        gst->currentMuted = (nextVol == 0);
-        updateVisual(nextVol, nextVol == 0);
-        EmitAudioCommand(setVolumeOp, targetId, nextVol, /*isPreview=*/false);
-        args.Handled(true);
-    });
-
+    // 禁用磁贴滚轮调音量：滚轮事件自然交给外层 ScrollViewer 滚动设备列表，杜绝误触任何设备音量
     return tile;
 }

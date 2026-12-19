@@ -1442,11 +1442,20 @@ TrayProtocol::Snapshot AppState::Snapshot() const
     auto const combinedCatalog = BuildCombinedAudioCatalog();
     std::string const localHostId = LocalAudioHostId();
 
-    // 1. 麦克风列表
-    int micIdx = 0;
+    // 1. 麦克风列表（按物理连接归属主机固定分组与排序，切麦永不跳动）
+    std::vector<AudioMixer::AudioEndpointDescriptor> mics;
+    mics.reserve(combinedCatalog.size());
     for (auto const& d : combinedCatalog)
     {
-        if (!d.isInput || !d.isOnline || micIdx >= TrayProtocol::MaxAudioMics) continue;
+        if (!d.isInput || !d.isOnline) continue;
+        mics.push_back(d);
+    }
+    AudioMixer::SortEndpointsByPhysicalHostStable(mics, localHostId);
+
+    int micIdx = 0;
+    for (auto const& d : mics)
+    {
+        if (micIdx >= TrayProtocol::MaxAudioMics) break;
         auto& slot = snap.audioMics[micIdx++];
         CopyAsciiTruncated(slot.globalId, std::size(slot.globalId), d.globalId);
         CopyAsciiTruncated(slot.hostId, std::size(slot.hostId), d.hostId);
@@ -1491,14 +1500,7 @@ TrayProtocol::Snapshot AppState::Snapshot() const
             slot.volume = 100;
             slot.muted = false;
         }
-        if (auto it = m_audioState.micReceivers.find(hid); it != m_audioState.micReceivers.end())
-        {
-            slot.receivesActiveMic = it->second;
-        }
-        else
-        {
-            slot.receivesActiveMic = isLocal;
-        }
+        slot.receivesActiveMic = AudioMixer::ResolveMicReceiveEnabled(m_audioState.micReceivers, hid);
     };
 
     std::string const localName = Config::LocalComputerNameUtf8();
@@ -1531,36 +1533,16 @@ TrayProtocol::Snapshot AppState::Snapshot() const
     }
     snap.audioHostCount = hostIdx;
 
-    // 3. 发声设备列表（稳定排序：开启置顶 -> 本机 -> 对端 -> 稳定序）
+    // 3. 发声设备列表（按物理连接归属主机固定分组与固定设备序，彻底取消开启置顶避免点击跳动）
     std::vector<AudioMixer::AudioEndpointDescriptor> outputs;
     outputs.reserve(combinedCatalog.size());
     for (auto const& d : combinedCatalog)
     {
         if (d.isInput) continue;
         if (!d.isOnline && !d.isSuspendedByDisconnect) continue;
-        if (m_audioOutputSortRank.find(d.globalId) == m_audioOutputSortRank.end())
-        {
-            m_audioOutputSortRank[d.globalId] = m_audioOutputSortRank.size() + 1;
-        }
         outputs.push_back(d);
     }
-    std::stable_sort(outputs.begin(), outputs.end(), [&](auto const& a, auto const& b) {
-        auto isActiveOut = [&](AudioMixer::AudioEndpointDescriptor const& d) {
-            if (!d.isOnline || d.isSuspendedByDisconnect) return false;
-            auto it = m_audioState.outputDevices.find(d.globalId);
-            return it != m_audioState.outputDevices.end() && !it->second.muted;
-        };
-        bool const aActive = isActiveOut(a);
-        bool const bActive = isActiveOut(b);
-        if (aActive != bActive) return aActive > bActive;
-        bool const aLocal = (a.hostId == localHostId);
-        bool const bLocal = (b.hostId == localHostId);
-        if (aLocal != bLocal) return aLocal > bLocal;
-        auto const ra = m_audioOutputSortRank[a.globalId];
-        auto const rb = m_audioOutputSortRank[b.globalId];
-        if (ra != rb) return ra < rb;
-        return a.displayName < b.displayName;
-    });
+    AudioMixer::SortEndpointsByPhysicalHostStable(outputs, localHostId);
 
     int outIdx = 0;
     for (auto const& d : outputs)
@@ -12024,6 +12006,9 @@ void AppState::EnsureAudioMixerDefaults()
     if (m_audioState.micReceivers.find(localHostId) == m_audioState.micReceivers.end())
     {
         m_audioState.micReceivers[localHostId] = true;
+    }
+    if (m_audioState.micReceiverStamps.find(localHostId) == m_audioState.micReceiverStamps.end())
+    {
         m_audioState.micReceiverStamps[localHostId] = NextAudioStamp();
     }
 
@@ -12322,9 +12307,7 @@ void AppState::SyncAudioMixerRoutingAndHardware()
                 micVol = std::clamp(mIt->second.volume, 0, 100);
                 micMuted = mIt->second.muted;
             }
-            bool const localReceivesMic = m_audioState.micReceivers.contains(localHostId)
-                ? m_audioState.micReceivers[localHostId]
-                : true;
+            bool const localReceivesMic = AudioMixer::ResolveMicReceiveEnabled(m_audioState.micReceivers, localHostId);
             bool anyPeerWantsActiveMic = false;
             for (auto const& [pid, sub] : m_remoteAudioSubscriptions)
             {
@@ -12393,9 +12376,7 @@ void AppState::HandleAudioMixerCommand(TrayProtocol::AudioMixerCommandPayload co
     case TrayProtocol::AudioUiOp::ToggleMicReceiver:
         if (!targetId.empty())
         {
-            bool const prev = m_audioState.micReceivers.contains(targetId)
-                ? m_audioState.micReceivers[targetId]
-                : (targetId == LocalAudioHostId());
+            bool const prev = AudioMixer::ResolveMicReceiveEnabled(m_audioState.micReceivers, targetId);
             m_audioState.micReceivers[targetId] = !prev;
             m_audioState.micReceiverStamps[targetId] = stamp;
             sendFullSync = true;
@@ -12718,9 +12699,7 @@ void AppState::SendAudioStreamSubscriptionToPeer()
             break;
         }
     }
-    bool const localReceivesMic = m_audioState.micReceivers.contains(localHostId)
-        ? m_audioState.micReceivers[localHostId]
-        : true;
+    bool const localReceivesMic = AudioMixer::ResolveMicReceiveEnabled(m_audioState.micReceivers, localHostId);
     bool const captureLocalMic = activeMicOnLocal
         && !activeMicMuted
         && (anyPeerWantsMic || (localReceivesMic && m_localAudioCatalog.hasVirtualMicSink));
