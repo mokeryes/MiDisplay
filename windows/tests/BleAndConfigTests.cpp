@@ -1089,7 +1089,8 @@ namespace
     void TestAudioMixerConfigFirewallAndEngineHelpers(TestRunner& t)
     {
         t.Case("Config 音频混合器持久化默认值与 AudioMuteRecovery 编码/解析边界", [&] {
-            // 非 Win32 宿主机默认配置回退语义
+#ifndef _WIN32
+            // 非 Win32 宿主机默认配置回退语义（避免 Windows 本机已有 HKCU 注册表配置干扰单测）
             t.Check(Config::GetAudioExpandedColumn() == 0, "Default AudioExpandedColumn is 0 (mic)");
             t.Check(Config::GetAudioRouterViewMode() == 0, "Default AudioRouterViewMode is 0 (Tape)");
             t.Check(!Config::GetAudioRouterExpanded(), "Default AudioRouterExpanded is false (collapsed)");
@@ -1097,6 +1098,7 @@ namespace
             t.Check(Config::GetAudioFocusedOutputId().empty(), "Default AudioFocusedOutputId is empty");
             t.Check(Config::ShowAudioMixerInPanel(), "Default ShowAudioMixerInPanel is true");
             t.Check(Config::AutoSpeakerAecEnabled(), "Default AutoSpeakerAecEnabled is true");
+#endif
 
             // AudioRouterViewMode 合法值校验与非法值钳位回 0 (Tape)
             t.Check(Config::ClampAudioRouterViewMode(0) == 0, "Clamp viewMode 0 (Tape)");

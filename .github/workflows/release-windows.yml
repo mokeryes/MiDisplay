@@ -6,6 +6,7 @@ on:
     tags: ['v*', 'windows-v*']
     paths:
       - 'windows/**'
+      - 'third_party/**'
       - 'android/**'
       - 'Assets/**'
       - '.github/workflows/release-windows.yml'
@@ -14,6 +15,7 @@ on:
   pull_request:
     paths:
       - 'windows/**'
+      - 'third_party/**'
       - 'android/**'
       - 'Assets/**'
       - '.github/workflows/release-windows.yml'
