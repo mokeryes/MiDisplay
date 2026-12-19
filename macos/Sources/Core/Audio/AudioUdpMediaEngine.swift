@@ -91,6 +91,8 @@ public struct AudioUdpEngineMetrics: Equatable, Sendable {
     public let droppedAuthFailures: UInt64
     public let droppedReplays: UInt64
     public let txSendErrors: UInt64
+    public let txMicPackets: UInt64
+    public let rxMicPackets: UInt64
 
     public init(
         packetsSent: UInt64,
@@ -102,7 +104,9 @@ public struct AudioUdpEngineMetrics: Equatable, Sendable {
         droppedUnknownPeer: UInt64,
         droppedAuthFailures: UInt64,
         droppedReplays: UInt64,
-        txSendErrors: UInt64 = 0
+        txSendErrors: UInt64 = 0,
+        txMicPackets: UInt64 = 0,
+        rxMicPackets: UInt64 = 0
     ) {
         self.packetsSent = packetsSent
         self.bytesSent = bytesSent
@@ -114,6 +118,8 @@ public struct AudioUdpEngineMetrics: Equatable, Sendable {
         self.droppedAuthFailures = droppedAuthFailures
         self.droppedReplays = droppedReplays
         self.txSendErrors = txSendErrors
+        self.txMicPackets = txMicPackets
+        self.rxMicPackets = rxMicPackets
     }
 }
 
@@ -121,6 +127,8 @@ public struct AudioUdpTelemetrySnapshot: Equatable, Sendable {
     public let boundPort: UInt16
     public let txPackets: UInt64
     public let rxPackets: UInt64
+    public let txMicPackets: UInt64
+    public let rxMicPackets: UInt64
     public let txDtxHeartbeats: UInt64
     public let rxAuthDrops: UInt64
     public let rxUnknownPeerDrops: UInt64
@@ -135,11 +143,15 @@ public struct AudioUdpTelemetrySnapshot: Equatable, Sendable {
         rxAuthDrops: UInt64,
         rxUnknownPeerDrops: UInt64,
         plcFrames: UInt64,
-        jitterMs: Double
+        jitterMs: Double,
+        txMicPackets: UInt64 = 0,
+        rxMicPackets: UInt64 = 0
     ) {
         self.boundPort = boundPort
         self.txPackets = txPackets
         self.rxPackets = rxPackets
+        self.txMicPackets = txMicPackets
+        self.rxMicPackets = rxMicPackets
         self.txDtxHeartbeats = txDtxHeartbeats
         self.rxAuthDrops = rxAuthDrops
         self.rxUnknownPeerDrops = rxUnknownPeerDrops
@@ -618,14 +630,18 @@ public final class AudioUdpMediaEngine {
     private var heartbeatsSent: UInt64 = 0
     private var packetsReceived: UInt64 = 0
     private var heartbeatsReceived: UInt64 = 0
+    private var txMicPackets: UInt64 = 0
+    private var rxMicPackets: UInt64 = 0
     private var droppedInvalidMagic: UInt64 = 0
     private var droppedUnknownPeer: UInt64 = 0
     private var droppedAuthFailures: UInt64 = 0
     private var droppedReplays: UInt64 = 0
     private var plcFrames: UInt64 = 0
     private var _txSendErrors: UInt64 = 0
-    private var firstTxLogged: Bool = false
-    private var firstRxLogged: Bool = false
+    private var firstSysTxLogged: Bool = false
+    private var firstMicTxLogged: Bool = false
+    private var firstSysRxLogged: Bool = false
+    private var firstMicRxLogged: Bool = false
 
     // Optional observer callbacks (off RT audio callback thread)
     private var _onHeartbeatReceived: ((AudioStreamKey, UInt32) -> Void)?
@@ -721,8 +737,10 @@ public final class AudioUdpMediaEngine {
         _boundPort = actualPort
         isDualStackIPv6 = dualStack
         _isRunning = true
-        firstTxLogged = false
-        firstRxLogged = false
+        firstSysTxLogged = false
+        firstMicTxLogged = false
+        firstSysRxLogged = false
+        firstMicRxLogged = false
         stopFlag.pointee = 0
         OSMemoryBarrier()
 
@@ -1069,11 +1087,24 @@ public final class AudioUdpMediaEngine {
             lock.lock()
             packetsSent &+= UInt64(sentDatagrams)
             bytesSent &+= sentBytesTotal
+            if streamKind == .globalActiveMic {
+                txMicPackets &+= UInt64(sentDatagrams)
+            }
             if isHeartbeat {
                 heartbeatsSent &+= UInt64(sentDatagrams)
-            } else if !firstTxLogged {
-                firstTxLogged = true
-                shouldLogFirstTx = true
+            } else {
+                switch streamKind {
+                case .hostSystemAudio:
+                    if !firstSysTxLogged {
+                        firstSysTxLogged = true
+                        shouldLogFirstTx = true
+                    }
+                case .globalActiveMic:
+                    if !firstMicTxLogged {
+                        firstMicTxLogged = true
+                        shouldLogFirstTx = true
+                    }
+                }
             }
             lock.unlock()
             if shouldLogFirstTx {
@@ -1100,7 +1131,9 @@ public final class AudioUdpMediaEngine {
             droppedUnknownPeer: droppedUnknownPeer,
             droppedAuthFailures: droppedAuthFailures,
             droppedReplays: droppedReplays,
-            txSendErrors: _txSendErrors
+            txSendErrors: _txSendErrors,
+            txMicPackets: txMicPackets,
+            rxMicPackets: rxMicPackets
         )
     }
 
@@ -1116,7 +1149,9 @@ public final class AudioUdpMediaEngine {
             rxAuthDrops: droppedAuthFailures,
             rxUnknownPeerDrops: droppedUnknownPeer,
             plcFrames: plcFrames,
-            jitterMs: maxJitterMs
+            jitterMs: maxJitterMs,
+            txMicPackets: txMicPackets,
+            rxMicPackets: rxMicPackets
         )
     }
 
@@ -1323,11 +1358,24 @@ public final class AudioUdpMediaEngine {
 
         var shouldLogFirstRx = false
         packetsReceived &+= 1
+        if verifiedHeader.streamKind == .globalActiveMic {
+            rxMicPackets &+= 1
+        }
         if verifiedHeader.isDtxHeartbeat {
             heartbeatsReceived &+= 1
-        } else if !firstRxLogged {
-            firstRxLogged = true
-            shouldLogFirstRx = true
+        } else {
+            switch verifiedHeader.streamKind {
+            case .hostSystemAudio:
+                if !firstSysRxLogged {
+                    firstSysRxLogged = true
+                    shouldLogFirstRx = true
+                }
+            case .globalActiveMic:
+                if !firstMicRxLogged {
+                    firstMicRxLogged = true
+                    shouldLogFirstRx = true
+                }
+            }
         }
 
         readyFrames = streamState.jitterBuffer.drainReadyFrames()

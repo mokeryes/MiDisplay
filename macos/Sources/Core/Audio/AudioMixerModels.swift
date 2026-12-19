@@ -396,6 +396,30 @@ public enum AudioMixerStateReducer {
         return true
     }
 
+    /// 统一解析指定主机是否接收全局麦克风：缺失一律默认 `true`，避免各调用点 `?? false` / `?? true` 语义分裂。
+    public static func resolveMicReceiveEnabled(
+        micReceivers: [String: Bool],
+        hostId: String
+    ) -> Bool {
+        micReceivers[hostId] ?? true
+    }
+
+    /// 判定是否应对本机物理麦克风施加硬件静音：
+    /// - 全局闭麦必静音；
+    /// - 本机收音、对端已有 `0x45(wantMic=true)` 订阅，或对端已连接且处于收音状态（防 `0x45` 尚未到达瞬间的竞态硬静音）均不静音。
+    public static func shouldSilenceLocalMicHardware(
+        micMuted: Bool,
+        localReceivesMic: Bool,
+        anyRemoteWantsActiveMic: Bool,
+        peerConnected: Bool,
+        peerReceivesMic: Bool
+    ) -> Bool {
+        if micMuted { return true }
+        if localReceivesMic || anyRemoteWantsActiveMic { return false }
+        if peerConnected && peerReceivesMic { return false }
+        return true
+    }
+
     @discardableResult
     public static func applyRemoteMutation(
         state: inout DistributedAudioMixerState,
@@ -495,6 +519,14 @@ public enum AudioMixerStateReducer {
             } else {
                 local.micReceivers[key] = remoteEnabled
                 local.micReceiverStamps[key] = remoteStamp
+                changed = true
+            }
+        }
+
+        // 兜底合并远端缺失 stamp 的 micReceivers 条目（仅当本地尚无该 hostId 记录时接纳，与 Windows 对称）
+        for (key, remoteEnabled) in remote.micReceivers where remote.micReceiverStamps[key] == nil {
+            if local.micReceivers[key] == nil {
+                local.micReceivers[key] = remoteEnabled
                 changed = true
             }
         }
@@ -831,6 +863,115 @@ public enum LiquidScrubMath {
         let span = effectiveSpan(tileWidth: tileWidth)
         let raw = Double(clampedStart) + (dx / span) * 100.0
         return max(0, min(100, Int(raw.rounded())))
+    }
+}
+
+// MARK: - Stable Physical-Host Grouping & Ordering (Independent of Mute / Volume / Active State)
+
+public enum AudioEndpointStableOrdering {
+    /// 发声设备类型固定排序权重：builtInSpeaker(0) -> headphones(1) -> displaySpeaker(2) -> externalSpeaker(3) -> other(4+)。
+    public static func kindSortRank(_ kind: AudioEndpointKind) -> Int {
+        switch kind {
+        case .builtInSpeaker:
+            return 0
+        case .headphones:
+            return 1
+        case .displaySpeaker:
+            return 2
+        case .externalSpeaker:
+            return 3
+        case .builtInMic, .headsetMic, .externalMic:
+            return 4
+        }
+    }
+
+    /// 主机分组优先级：本机（`localHostId`）排第 0 组；其他主机按 `hostShortName`（不区分大小写）-> `hostId` 升序。
+    public static func compareHost(
+        lhsHostId: String,
+        lhsHostShortName: String,
+        rhsHostId: String,
+        rhsHostShortName: String,
+        localHostId: String
+    ) -> ComparisonResult {
+        if lhsHostId == rhsHostId { return .orderedSame }
+        if lhsHostId == localHostId { return .orderedAscending }
+        if rhsHostId == localHostId { return .orderedDescending }
+        let nameCmp = lhsHostShortName.localizedCaseInsensitiveCompare(rhsHostShortName)
+        if nameCmp != .orderedSame { return nameCmp }
+        if lhsHostId < rhsHostId { return .orderedAscending }
+        if lhsHostId > rhsHostId { return .orderedDescending }
+        return .orderedSame
+    }
+
+    /// 发声设备固定排序（绝不依赖 muted / volume / isActive 等用户切换状态）。
+    public static func isOutputOrderedBefore(
+        _ lhs: AudioEndpointDescriptor,
+        _ rhs: AudioEndpointDescriptor,
+        localHostId: String
+    ) -> Bool {
+        let hostCmp = compareHost(
+            lhsHostId: lhs.hostId,
+            lhsHostShortName: lhs.hostShortName,
+            rhsHostId: rhs.hostId,
+            rhsHostShortName: rhs.hostShortName,
+            localHostId: localHostId
+        )
+        if hostCmp != .orderedSame {
+            return hostCmp == .orderedAscending
+        }
+        let lhsRank = kindSortRank(lhs.kind)
+        let rhsRank = kindSortRank(rhs.kind)
+        if lhsRank != rhsRank {
+            return lhsRank < rhsRank
+        }
+        let nameCmp = lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName)
+        if nameCmp != .orderedSame {
+            return nameCmp == .orderedAscending
+        }
+        if lhs.platformUid != rhs.platformUid {
+            return lhs.platformUid < rhs.platformUid
+        }
+        return lhs.globalId < rhs.globalId
+    }
+
+    /// 麦克风固定排序（绝不依赖当前选中主麦 / muted / volume 状态）。
+    public static func isMicOrderedBefore(
+        _ lhs: AudioEndpointDescriptor,
+        _ rhs: AudioEndpointDescriptor,
+        localHostId: String
+    ) -> Bool {
+        let hostCmp = compareHost(
+            lhsHostId: lhs.hostId,
+            lhsHostShortName: lhs.hostShortName,
+            rhsHostId: rhs.hostId,
+            rhsHostShortName: rhs.hostShortName,
+            localHostId: localHostId
+        )
+        if hostCmp != .orderedSame {
+            return hostCmp == .orderedAscending
+        }
+        let nameCmp = lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName)
+        if nameCmp != .orderedSame {
+            return nameCmp == .orderedAscending
+        }
+        if lhs.platformUid != rhs.platformUid {
+            return lhs.platformUid < rhs.platformUid
+        }
+        return lhs.globalId < rhs.globalId
+    }
+
+    public static func sortOutputs(
+        _ outputs: [AudioEndpointDescriptor],
+        localHostId: String
+    ) -> [AudioEndpointDescriptor] {
+        outputs.sorted { isOutputOrderedBefore($0, $1, localHostId: localHostId) }
+    }
+
+    public static func sortMics(
+        _ mics: [AudioEndpointDescriptor],
+        localHostId: String
+    ) -> [AudioEndpointDescriptor] {
+        mics.sorted { isMicOrderedBefore($0, $1, localHostId: localHostId) }
     }
 }
 

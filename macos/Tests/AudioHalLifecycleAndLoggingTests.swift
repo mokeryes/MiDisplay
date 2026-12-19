@@ -660,7 +660,10 @@ func runAudioHalLifecycleAndLoggingTests() {
     // 17. [P2 + H11] Active-gated underrun & DTX silence ASRC freeze
     testActiveGatedUnderrunAndDtxSilence()
 
-    print("✅ 全部 17 项 AudioHalLifecycleAndLoggingTests 单元测试通过")
+    // 18. [Wave 10] Independent per-stream first-TX/RX mic logs, txMicPackets/rxMicPackets & telemetry formatting
+    testWave10IndependentMicUdpTelemetryAndDefaultInputRead()
+
+    print("✅ 全部 18 项 AudioHalLifecycleAndLoggingTests 单元测试通过")
 }
 
 private func testTelemetryHeartbeatSilentWhenIdleAndLogsDeltasWhenActive() {
@@ -1437,4 +1440,150 @@ private func testActiveGatedUnderrunAndDtxSilence() {
     halAssert(sink.underrunCount == 1, "DTX wakeup after frame written must produce 0 wakeup underruns, got \(sink.underrunCount)")
 
     print("  ✓ [P2 + H11] 活跃门控欠载（未 primed=0 / PI 冻结 1.0 / 真断流=1 / DTX 休眠与唤醒=0）")
+}
+
+private final class MockDefaultInputCatalogReader: SystemAudioCatalogReading, @unchecked Sendable {
+    let endpoints: [LocalAudioEndpointSnapshot]
+    let defaultInputUid: String?
+    init(endpoints: [LocalAudioEndpointSnapshot], defaultInputUid: String?) {
+        self.endpoints = endpoints
+        self.defaultInputUid = defaultInputUid
+    }
+    func readAllEndpoints() -> [LocalAudioEndpointSnapshot] { endpoints }
+    func readDefaultOutputDeviceUid() -> String? { nil }
+    func readDefaultInputDeviceUid() -> String? { defaultInputUid }
+    func readEndpointVolumeAndMute(deviceId: AudioDeviceID) -> (volumePercent: Int, isMuted: Bool, supportsHardwareVolume: Bool) {
+        (100, false, false)
+    }
+    func writeHardwareVolume(deviceId: AudioDeviceID, volumePercent: Int) -> Bool { true }
+    func writeHardwareMute(deviceId: AudioDeviceID, muted: Bool) -> Bool { true }
+}
+
+private func testWave10IndependentMicUdpTelemetryAndDefaultInputRead() {
+    let captured = LockedBox<[(AudioDiagnosticsLog.Level, String)]>([])
+    AudioDiagnosticsLog.setCustomSink { level, msg in
+        captured.withLock { $0.append((level, msg)) }
+    }
+    defer { AudioDiagnosticsLog.setCustomSink(nil) }
+
+    let sessionKey = Data((0..<16).map { UInt8($0 * 13 + 7) })
+    let sender = AudioUdpMediaEngine(localHostId: "host-w10-tx", localHostShortId: 0x3A3B_3C3D)
+    let receiver = AudioUdpMediaEngine(localHostId: "host-w10-rx", localHostShortId: 0x4A4B_4C4D)
+    defer {
+        sender.stop()
+        receiver.stop()
+    }
+
+    let rxPort = try! receiver.start(preferredPort: 59_790)
+    _ = try! sender.start(preferredPort: rxPort)
+    try! receiver.registerPeerSession(AudioUdpPeerSession(
+        hostId: sender.localHostId,
+        hostShortId: sender.localHostShortId,
+        sessionKey: sessionKey,
+        isWiredLink: true
+    ))
+    try! sender.upsertSubscriber(AudioUdpSubscriber(
+        hostId: receiver.localHostId,
+        ip: "127.0.0.1",
+        port: rxPort,
+        sessionKey: sessionKey,
+        wantSystemAudio: true,
+        wantActiveMic: true
+    ))
+
+    // 1. Send hostSystemAudio first -> logs first TX/RX for hostSystemAudio, txMicPackets/rxMicPackets remain 0
+    let stereoFrame: [Float] = (0..<(AudioUdpMediaEngine.systemAudioFrameSamples * 2)).map { i in
+        0.25 * sinf(2.0 * Float.pi * 440.0 * Float(i / 2) / 48_000.0)
+    }
+    halAssert(sender.sendSystemAudioFrame(interleavedStereo240: stereoFrame) == 1, "System audio frame must send")
+    let sysDeadline = Date().addingTimeInterval(2.0)
+    while Date() < sysDeadline {
+        if receiver.telemetrySnapshot().rxPackets >= 1 { break }
+        usleep(5_000)
+    }
+    halAssert(sender.telemetrySnapshot().txMicPackets == 0, "System audio must not increment txMicPackets")
+    halAssert(receiver.telemetrySnapshot().rxMicPackets == 0, "System audio must not increment rxMicPackets")
+
+    // 2. Now send globalActiveMic frames -> MUST independently emit first TX/RX for globalActiveMic AND count txMicPackets/rxMicPackets
+    let micFrame: [Float] = (0..<AudioUdpMediaEngine.micAudioFrameSamples).map { i in
+        0.30 * sinf(2.0 * Float.pi * 300.0 * Float(i) / 48_000.0)
+    }
+    halAssert(sender.sendActiveMicFrame(mono480: micFrame) == 1, "First mic frame must send")
+    halAssert(sender.sendActiveMicFrame(mono480: micFrame) == 1, "Second mic frame must send")
+
+    let micDeadline = Date().addingTimeInterval(2.0)
+    while Date() < micDeadline {
+        let rxSnap = receiver.telemetrySnapshot()
+        let micFirstRxCount = captured.withLock { logs in
+            logs.filter { $0.1.contains("udp first RX ") && $0.1.contains("stream=globalActiveMic") }.count
+        }
+        if rxSnap.rxMicPackets >= 2 && micFirstRxCount >= 1 { break }
+        usleep(5_000)
+    }
+
+    let txSnap = sender.telemetrySnapshot()
+    let rxSnap = receiver.telemetrySnapshot()
+    halAssert(txSnap.txPackets == 3 && txSnap.txMicPackets == 2, "Expected txPackets=3 txMicPackets=2, got \(txSnap.txPackets)/\(txSnap.txMicPackets)")
+    halAssert(rxSnap.rxPackets == 3 && rxSnap.rxMicPackets == 2, "Expected rxPackets=3 rxMicPackets=2, got \(rxSnap.rxPackets)/\(rxSnap.rxMicPackets)")
+    halAssert(sender.metricsSnapshot().txMicPackets == 2 && receiver.metricsSnapshot().rxMicPackets == 2, "metricsSnapshot mic counters must match")
+
+    let sysTxLogs = captured.withLock { logs in logs.filter { $0.1.contains("udp first TX ") && $0.1.contains("stream=hostSystemAudio") } }
+    let micTxLogs = captured.withLock { logs in logs.filter { $0.1.contains("udp first TX ") && $0.1.contains("stream=globalActiveMic") } }
+    let sysRxLogs = captured.withLock { logs in logs.filter { $0.1.contains("udp first RX ") && $0.1.contains("stream=hostSystemAudio") } }
+    let micRxLogs = captured.withLock { logs in logs.filter { $0.1.contains("udp first RX ") && $0.1.contains("stream=globalActiveMic") } }
+    halAssert(sysTxLogs.count == 1 && sysRxLogs.count == 1, "Expected 1 first TX/RX for hostSystemAudio")
+    halAssert(micTxLogs.count == 1 && micRxLogs.count == 1, "Expected 1 independent first TX/RX for globalActiveMic after hostSystemAudio")
+
+    // 3. Telemetry 30s heartbeat includes micTx / micRx / micNonZero fields
+    let hb = AudioTelemetryHeartbeatSnapshot(
+        mode: "bypass",
+        boundPort: 49530,
+        activeSinkCount: 0,
+        txPackets: 2,
+        rxPackets: 2,
+        txDtxHeartbeats: 0,
+        rxAuthDrops: 0,
+        rxUnknownPeerDrops: 0,
+        plcFrames: 0,
+        jitterMs: 0.4,
+        captureCallbacks: 0,
+        captureNonZeroCallbacks: 0,
+        sinkUnderruns: 0,
+        aecActive: false,
+        txMicPackets: 2,
+        rxMicPackets: 2,
+        micNonZeroFrames: 18,
+        micTotalFrames: 20
+    )
+    let hbLine = AudioTelemetryHeartbeatFormatter.format(current: hb, previous: nil)
+    halAssert(hbLine != nil, "Heartbeat must emit when mic traffic is active")
+    if let hbLine {
+        halAssert(hbLine.contains("micTx=2 micRx=2 micNonZero=18/20"), "Heartbeat missing mic telemetry: \(hbLine)")
+    }
+
+    // 4. CoreAudioMicCaptureEngine starts with zeroed micCaptureFrameStats
+    let micEngine = CoreAudioMicCaptureEngine(aec: nil)
+    let initStats = micEngine.micCaptureFrameStats()
+    halAssert(initStats.nonZeroFrames == 0 && initStats.totalFrames == 0, "Fresh micCaptureFrameStats must be (0, 0)")
+
+    // 5. SystemAudioOutputMonitor.readDefaultInputDeviceUid identifies BlackHole virtual mic
+    let blackHole = LocalAudioEndpointSnapshot(
+        deviceId: 701,
+        deviceUid: "BlackHole64ch_UID",
+        name: "BlackHole 64ch",
+        isInput: true,
+        isOutput: true,
+        transport: .virtual,
+        inputChannelCount: 64,
+        outputChannelCount: 64
+    )
+    let mon = SystemAudioOutputMonitor(
+        reader: MockOutputReaderForCache(defaultInfo: nil),
+        catalogReader: MockDefaultInputCatalogReader(endpoints: [blackHole], defaultInputUid: "BlackHole64ch_UID"),
+        attachCoreAudioCatalogListeners: false
+    )
+    halAssert(mon.readDefaultInputDeviceUid() == "BlackHole64ch_UID", "readDefaultInputDeviceUid must forward catalogReader value")
+    halAssert(mon.endpointSnapshot(forUid: "BlackHole64ch_UID")?.isVirtualLoopback == true, "BlackHole 64ch must be recognized as virtual loopback")
+
+    print("  ✓ [Wave 10] 独立麦克风首包 TX/RX 日志、micTx/micRx/micNonZero 遥测与虚拟麦默认输入探测")
 }
