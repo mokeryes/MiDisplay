@@ -523,23 +523,32 @@ func runUITransitionTests() {
 
     precondition(defaults.integer(forKey: "legacy") == 42)
 
-    // P3 Policy: MIDISPLAY_UI_NEW=1 umbrella, default batches=3, explicit mask override, legacy rescue, candidate isolation, previewOverride
+    // P4a Policy: MIDISPLAY_UI_NEW=1 umbrella, default batches=7 (M0+M1+M2), explicit mask override, legacy rescue, candidate isolation, previewOverride
     do {
         let newDefault = T.Policy(["MIDISPLAY_UI_NEW": "1"])
         precondition(newDefault.enabled)
-        precondition(newDefault.batches == 3, "MIDISPLAY_UI_NEW=1 must default batches to 3 (M0 + M1)")
+        precondition(newDefault.batches == 7, "MIDISPLAY_UI_NEW=1 must default batches to 7 (M0 + M1 + M2)")
         precondition(!newDefault.candidate, "candidate must remain strictly gated by MIDISPLAY_UI_THEME=1")
         precondition(newDefault.previewOverride == nil)
-        precondition(newDefault.permits(.home, installed: 3))
-        precondition(newDefault.permits(.theme, installed: 3))
-        precondition(newDefault.permits(.display, installed: 3))
-        precondition(!newDefault.permits(.layout, installed: 255))
+        precondition(newDefault.permits(.home, installed: 7))
+        precondition(newDefault.permits(.theme, installed: 7))
+        precondition(newDefault.permits(.display, installed: 7))
+        precondition(newDefault.permits(.layout, installed: 7))
+        precondition(!newDefault.permits(.layout, installed: 3))
+        precondition(!newDefault.permits(.peer, installed: 255))
         precondition(!newDefault.permits(.display, installed: 1))
+
+        let newDisableM2 = T.Policy(["MIDISPLAY_UI_NEW": "1", "MIDISPLAY_UI_BATCHES": "3"])
+        precondition(newDisableM2.enabled && newDisableM2.batches == 3)
+        precondition(newDisableM2.permits(.home, installed: 255))
+        precondition(newDisableM2.permits(.display, installed: 255))
+        precondition(!newDisableM2.permits(.layout, installed: 255))
 
         let newWithExplicitBatch = T.Policy(["MIDISPLAY_UI_NEW": "1", "MIDISPLAY_UI_BATCHES": "1"])
         precondition(newWithExplicitBatch.enabled && newWithExplicitBatch.batches == 1)
         precondition(newWithExplicitBatch.permits(.home, installed: 255))
         precondition(!newWithExplicitBatch.permits(.display, installed: 255))
+        precondition(!newWithExplicitBatch.permits(.layout, installed: 255))
 
         let newWithInvalidBatch = T.Policy(["MIDISPLAY_UI_NEW": "1", "MIDISPLAY_UI_BATCHES": "256"])
         precondition(newWithInvalidBatch.enabled && newWithInvalidBatch.batches == 0)
@@ -550,7 +559,7 @@ func runUITransitionTests() {
         precondition(newWithThemeFlag.enabled && newWithThemeFlag.candidate)
 
         let newWithLegacyZero = T.Policy(["MIDISPLAY_UI_NEW": "1", "MIDISPLAY_LEGACY_UI": "0"])
-        precondition(newWithLegacyZero.enabled && newWithLegacyZero.batches == 3)
+        precondition(newWithLegacyZero.enabled && newWithLegacyZero.batches == 7)
 
         let newBlockedByLegacy = T.Policy([
             "MIDISPLAY_UI_NEW": "1",
