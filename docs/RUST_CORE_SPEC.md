@@ -1,6 +1,6 @@
 # MiDisplay 多平台共享 Rust 核心（`core-rs`）架构与分阶段迁移执行规格书（`RUST_CORE_SPEC`）
 
-- **文档状态**：已拍板立项规格书（`core-rs` 跨平台内核演进与 Phase 0–5 多 Wave 并行编码唯一权威输入）
+- **文档状态**：已获用户正式验收批准（Approved · `core-rs` 跨平台内核演进与 Phase 0–6 多 Wave 并行编码唯一权威输入）
 - **目标平台**：macOS 13.0+（`arm64 + x86_64`） · Windows 10 1809+ & 11（现网 `x64`，Phase 4 前新增 `arm64` 平台配置） · Linux（Wayland + PipeWire，X11 兜底） · HarmonyOS NEXT & OpenHarmony（`aarch64-unknown-linux-ohos` / `x86_64-unknown-linux-ohos`）
 - **核心架构范式**：全联动能力收口 Rust 内核（Single Source of Truth）+ 平台原生薄壳（UI 与单机 I/O 胶水） · Sans-IO / Trait 反转 · $N \ge 2$ 无主从多节点 · 64-bit 能力协商 · 双通道 FFI（热路径无锁 Ring / 冷路径不可变 Snapshot + Intent） · 统一微秒时钟轴
 - **设计语言与工程基线**：根目录 [`DESIGN.md`](../DESIGN.md)（iOS 26 Liquid Glass 单色极简体系）与 [`AGENTS.md`](../AGENTS.md)
@@ -291,7 +291,7 @@ crate-type = ["staticlib"]
 | `midisplay-crypto` | Noise `XX` / `IK`、AEAD 会话、`HKDF` 派生、512 包防重放窗口、`Ed25519` 信任签名、0-RTT Ticket | `AeadSession`、`NoiseInitiator` / `NoiseResponder`、`ReplayWindow512`、`TicketSealer` | `#![forbid(unsafe_code)]` | 2,800 |
 | `midisplay-clock` | M2：`UnifiedClockEngine`、参考节点选举、Epoch 移交、最小 RTT 凸包 + WLS/Kalman、`ClockSnapshot` | `MonotonicClockSource`、`ClockReader`、`ClockEffect`（4.4） | `#![forbid(unsafe_code)]` | 2,600 |
 | `midisplay-net` | M1：节点表、Mesh/Star 连接管理、四端口收发、3 级网卡选路器、重连与 Ticket 快恢、DRR 调度、Slab 帧池 | `TransportIo`、`NicSelector`、`FramePool`、`PeerSession` | `#![forbid(unsafe_code)]`（套接字 `unsafe` 全在 `socket2`/`mio` 内；DSCP 经壳层 `SocketQosHook` 回调） | 7,500 |
-| `midisplay-audio` | M7：$D_{\text{group}}$、`LocalSyncDelayLine`、`PiAsrcV2`、无锁混音、$M \times N$ Lamport 路由、`Aec3Processor`、PCM16LE / Opus | `PcmCodec`、`LatencyReport`、`MdSpscAudioRing`（`#[repr(C, align(64))]`） | **允许受审计局部 `unsafe`**：仅 `ring.rs`（SPSC `UnsafeCell`）与 `aec3_ffi.rs`（C FFI）；其余模块 `forbid` | 11,000 |
+| `midisplay-audio` | M7：$D_{\text{group}}$、`LocalSyncDelayLine`、`PiAsrcV2`、无锁混音、$M \times N$ Lamport 路由、`Aec3Processor`、`PCM16LE`（Phase 1）及 `Opus 5ms CELT`（Phase 1.5 `bundled-opus`） | `PcmCodec`、`LatencyReport`、`MdSpscAudioRing`（`#[repr(C, align(64))]`） | **允许受审计局部 `unsafe`**：仅 `ring.rs`（SPSC `UnsafeCell`）、`aec3_ffi.rs` 与 Phase 1.5 `opus_ffi.rs`（随仓静态 C FFI）；其余模块 `forbid` | 11,000 |
 | `midisplay-display-sync` | M3 `UnifiedWorkspaceLayout` 求解、接缝与 28 pt / 4 pt smoothstep 辉光、光学标尺校准（`0x14/0x15`）、M4 DDC 中继（`0x12/0x13`）、`PortHostSync`、`OffHostDisconnectPolicy` | `DdcExecutor`（壳层实现）、`PortLeaseBackend`、`SeamGeometry` | `#![forbid(unsafe_code)]` | 5,000 |
 | `midisplay-synergy` | M5 `PooledLedger` / `MotionLeaseArbiter` / `UnifiedKeyMergeQueue` / `PerSourceKeyTracker` / 自适应回报率 / `3×Esc`；M6 剪贴板 FSM + 多流文件引擎 + 路径净化 | `InputSink`、`FileIo`、`ClipboardBackend`、`HidUsage` | `#![forbid(unsafe_code)]` | 14,500 |
 | `midisplay-runtime` | 组合 M1–M7 的 actor 事件循环（≤ 3 后台线程 / 空闲 Rust 堆 `<= 1.8 MiB`）、`ArcSwap<CoreStateSnapshot>`、`CoreIntent` 分发、Phase 5 Agent 闸门与哈希链审计 | `ShellCallbacks`、`CoreStateSnapshot`、`CoreIntent` | `#![forbid(unsafe_code)]` | 4,500 |
@@ -335,7 +335,7 @@ pub trait InputSink { fn inject(&mut self, batch: &[InjectEvent]) -> Result<(), 
 | `socket2` `0.5` + `mio` `1` | 套接字选项（`IP_TOS` / `IPV6_TCLASS` / `TCP_NODELAY` / 绑定网卡）+ 事件循环 | MIT/Apache-2.0 / MIT | ~110 KiB | ✔ / ✔（Windows 用 AFD，需 `ntdll.lib`） | 通过；**主运行时选型的核心决策**，见下方「为何不用 Tokio」 |
 | `arc-swap` `1` | Snapshot 无锁发布与读取 | MIT/Apache-2.0 | ~12 KiB | ✔ / ✔ | 通过 |
 | `bitflags` `2` | `CapabilityFlags` 等位图 | MIT/Apache-2.0 | ~0 KiB（宏） | ✔ / ✔ | 通过 |
-| `cc` `1`（build-dep） | 按 feature `bundled-aec3` 编译随仓 `third_party/webrtc_aec3/src/midisplay_aec3.cc` | MIT/Apache-2.0 | 构建期 | ✔ / ✔ | 通过；MSVC 下传 `/MD /std:c++17 /EHs-c- /D_HAS_EXCEPTIONS=0 /GR-`（随 `-crt-static` 关闭对齐 `MonitorSwitch.vcxproj` `/MD`） |
+| `cc` `1`（build-dep） | Phase 1 按 `bundled-aec3` 编译随仓 `third_party/webrtc_aec3/src/midisplay_aec3.cc`；**Phase 1.5** 按 `bundled-opus` 编译随仓裁剪版静态 C `libopus`（5 ms CELT，Phase 1 零 Opus 依赖） | MIT/Apache-2.0（`libopus` 为 BSD-3-Clause） | 构建期（Phase 1.5 `bundled-opus` 静态体积约 `~110 KiB`） | ✔ / ✔ | 通过；MSVC 下传 `/MD`（对齐 `MonitorSwitch.vcxproj`），`midisplay_aec3.cc` 用 `/std:c++17 /EHs-c- /D_HAS_EXCEPTIONS=0 /GR-`，`libopus` 纯 C99 零外部依赖 |
 | `p256` `0.13`（`ecdsa` 特性） | **仅迁移期**：验证现网 P-256 身份对 Ed25519 的交叉签名（3.1） | Apache-2.0 OR MIT | ~60 KiB | ✔ / ✔ | 通过；Phase 3 全网升级完成后经 Feature `legacy-p256` 整体移除 |
 | `zeroize` + `getrandom` `0.2` | 密钥擦除、系统随机源 | MIT/Apache-2.0 | ~10 KiB | ✔ / ✔ | 通过；`getrandom` 走 `BCryptGenRandom`（Windows）/ `getentropy`（Apple）/ `getrandom(2)` syscall（Linux/OHOS） |
 
@@ -346,14 +346,15 @@ pub trait InputSink { fn inject(&mut self, batch: &[InjectEvent]) -> Result<(), 
 3. **依赖面**：`mio` 仅引入 `libc` / `windows-sys`；Tokio 全特性引入 `parking_lot`、`signal-hook-registry` 等数十个 crate，增大 Defender 启发式扫描面与 OHOS 适配风险。
 4. **线程预算**：空闲时后台线程 `≤ 3`：`net-io`（`mio::Poll` + 定时轮）、`runtime-actor`（Intent 与状态机）、`bulk-worker`（仅文件传输期间按需拉起，空闲退出）；音频回调线程属壳层，不计入。
 
-`deny.toml` 强制策略（节选）：
+`deny.toml` 强制策略（节选；显式封禁外部动态/系统 `opus-sys` / `audiopus_sys` 绑定以防止引入外置 `opus.dll`/`libopus.dylib`，Phase 1 保持零 Opus 依赖，Phase 1.5 仅允许随仓静态 C `libopus` 经 `cc` 编译）：
 
 ```toml
 [licenses]
 allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "BSD-2-Clause", "CC0-1.0", "Unicode-DFS-2016", "ISC"]
 [bans]
 deny = [{ name = "openssl" }, { name = "openssl-sys" }, { name = "native-tls" }, { name = "ring" },
-        { name = "aws-lc-sys" }, { name = "aws-lc-rs" }, { name = "tokio" }, { name = "async-std" }]
+        { name = "aws-lc-sys" }, { name = "aws-lc-rs" }, { name = "tokio" }, { name = "async-std" },
+        { name = "audiopus_sys" }, { name = "opus-sys" }]
 ```
 
 ### 2.4 Crate 依赖方向有向无环图（DAG）与防循环编译期守卫
@@ -465,7 +466,7 @@ pub struct TrustedPeerRecordV3 {
 | `5` | `CAP_AUDIO_DIRECTED_RENDER` | M7 | 可渲染到指定非默认端点并上报精确硬件延迟 |
 | `6` | `CAP_MIC_CAPTURE_AEC` | M7 | 可采集麦克风并集成 AEC3 |
 | `7` | `CAP_VIRTUAL_MIC_INJECT` | M7 | 具备可用虚拟麦桥（BlackHole / VB-Cable / PipeWire virtual source） |
-| `8` | `CAP_AUDIO_CODEC_OPUS` | M7 | 支持 48 kHz 5 ms 低延迟 Opus（PCM16LE 为必选） |
+| `8` | `CAP_AUDIO_CODEC_OPUS` | M7 (Phase 1.5) | 支持 48 kHz 5 ms 低延迟 CELT Opus（`PCM16LE` 为必选；Phase 1 恒发 `0`，Phase 1.5 启用 `bundled-opus` 后置 `1`） |
 | `9` | `CAP_CLIPBOARD_TEXT_IMAGE` | M6 | 文本与 PNG 剪贴板同步 |
 | `10` | `CAP_FILE_PULL_STREAM` | M6 | 索引式能力令牌拉取文件传输（`BLAKE3` + `LZ4`） |
 | `11` | `CAP_CROSS_SCREEN_DRAG` | M6 | 四象限跨屏拖拽会话交接 |
@@ -473,13 +474,14 @@ pub struct TrustedPeerRecordV3 {
 | `13` | `CAP_DDC_CI_RELAY` | M4 | 可代远端执行本机 DDC/CI VCP（`0x60/0x62/0x8D`，`0x12/0x13`） |
 | `14` | `CAP_SMART_MONITOR_LEASE` | M4 | 参与红米 BLE/ADB `PortHostSync` 与 `OffHostDisconnectPolicy` |
 | `15` | `CAP_SYNC_PLAYOUT_V3` | M2/M7 | 支持统一时钟 PTS 的 `MDA2` 同步多设备播放 |
-| `16..31` | — | — | 保留（未来非 AI 能力），收到未知位**必须忽略**且原样回传，不得拒绝握手 |
+| `16` | `CAP_WINDOW_TELEPORT_RESERVED` | Phase 6 | *（保留）* 窗口跨端拖拽投送（Window Teleport，复用 `UDP 49530` `"MDV1"` 低延迟窗口帧流；Phase 0–5 恒发 `0`） |
+| `17..31` | — | — | 保留（未来非 AI 能力），收到未知位**必须忽略**且原样回传，不得拒绝握手 |
 | `32` | `CAP_SCREEN_CAPTURE` | Phase 5 | *（保留）* 按需截屏 / 低 FPS 帧 |
 | `33` | `CAP_UI_TREE` | Phase 5 | *（保留）* Accessibility / UIA / AT-SPI / ArkUI 控件树 |
 | `34` | `CAP_AGENT_CONTROL` | Phase 5 | *（保留）* 本机用户策略允许远端 `ActorKind::AiAgent` 操作（受 `AgentAuthLevel` 约束） |
 | `35` | `CAP_VIRTUAL_DISPLAY` | Phase 5 | *（保留）* 可将 Agent 会话绑定到后台独立虚拟屏 |
 
-Phase 0–4 期间所有平台对 Bit `32..35` **恒发 `0`**（即使平台理论上具备能力），保证 AI Agent 插槽零行为影响。
+Phase 0–4 期间所有平台对 Bit `16` 与 Bit `32..35` **恒发 `0`**（即使平台理论上具备能力），保证远期预留插槽零行为影响。
 
 #### 3.2.2 `NodeCapabilityDescriptor`（`NCD1`，24 字节大端定长，Noise 载荷内交换）
 
@@ -503,7 +505,7 @@ Phase 0–4 期间所有平台对 Bit `32..35` **恒发 `0`**（即使平台理�
 | 5 定向渲染 | ● | ● | ● | ● | ● | ● | ○ | ○ | ○ |
 | 6 麦克风 + AEC | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | 7 虚拟麦 | ○ | ○ | ● | × | ● | ● | × | × | × |
-| 8 Opus | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| 8 Opus (Phase 1.5+) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | 9 剪贴板 | ● | ● | ● | ● | ○ | ● | ● | ● | ● |
 | 10 文件流 | ● | ● | ● | ● | ● | ● | ● | ○ | ○ |
 | 11 跨屏拖拽 | ● | ● | ● | ● | ○ | ● | ○ | × | × |
@@ -511,6 +513,7 @@ Phase 0–4 期间所有平台对 Bit `32..35` **恒发 `0`**（即使平台理�
 | 13 DDC 中继 | ● | ● | ● | ● | ○ | ○ | × | × | × |
 | 14 显示器租约 | ● | ● | ● | ● | ○ | ○ | × | × | × |
 | 15 同步播放 v3 | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| 16 Phase 6 窗口投送 | 恒 `0` | 恒 `0` | 恒 `0` | 恒 `0` | 恒 `0` | 恒 `0` | 恒 `0` | 恒 `0` | 恒 `0` |
 | 32..35 Phase 5 | 恒 `0` | 恒 `0` | 恒 `0` | 恒 `0` | 恒 `0` | 恒 `0` | 恒 `0` | 恒 `0` | 恒 `0` |
 
 #### 3.2.4 优雅降级规则
@@ -536,7 +539,7 @@ Phase 0–4 期间所有平台对 Bit `32..35` **恒发 `0`**（即使平台理�
 | `49527` | UDP | `MDP1` 发现 beacon + RTT 探针；v3 增 `MDC1` 时钟探针（4.3） | 广播/单播；探针与媒体同类标记以测得**同队列**延迟 | `EF (46)` |
 | `49528` | TCP | 控制信令（心跳 `0x01/0x02`、拓扑、KVM `0x30..0x35`、混音 `0x40..0x46`） | `TCP_NODELAY`、`SO_KEEPALIVE` | `AF41 (34)` |
 | `49529` | TCP | 大吞吐文件流，3 级 `P0 > P1 > P2` DRR 调度 | 4 MiB `SO_SNDBUF/RCVBUF`；拥塞控制沿用 OS（Windows CUBIC；Linux 可经 `TCP_CONGESTION` 选 BBR） | `P0 AF41` / `P1 CS0` / `P2 CS1` |
-| `49530` | UDP | 实时音频 `MDA1`/`MDA2`、超低延迟媒体（单端口复用，按 `SourceHostShortId` + `StreamKind` 分流） | 单套接字复用；`SO_RCVBUF 1 MiB` | `EF (46)` |
+| `49530` | UDP | 单端口多协议实时数据面：按首 4B 魔数分流实时音频 `MDA1`/`MDA2`（再按 `SourceHostShortId` + `StreamKind` 解复用）、1000 Hz 鼠标微帧 `MDK1` 及远期 Phase 6 窗口投送流 `MDV1` | 单套接字复用；`SO_RCVBUF 1 MiB` | `EF (46)` |
 
 `49529` 的 DRR 调度：`P0`（交互态：拖拽进行中、即时粘贴）> `P1`（前台用户传输）> `P2`（后台预取）；类间严格优先 + 低优先级最低保底带宽 5%（防饿死），类内多流 DRR（quantum：`P0` 256 KiB / `P1` 128 KiB / `P2` 64 KiB）。**Windows 的 DSCP**：`IP_TOS` 经 `setsockopt` 在现代 Windows 上被系统忽略，须经 qWAVE（`QOSAddSocketToFlow`，系统 DLL）；内核保持 `forbid(unsafe_code)`，由壳层经 `SocketQosHook(raw_socket, dscp)` 回调在套接字创建时施加。
 
@@ -1469,11 +1472,11 @@ fn main() {
   - M7 规定：所有非耳机外放（`isLoudspeakerOutput == true`）的混音参考流，无论音源来自本机还是远端，**统一经由与物理扬声器相同的 `T_acoustic(n)` 声学呈现时刻对齐后再以单声道 10 ms（480 样本）步长喂入 `md_aec3_analyze_render`**，并将本机麦克风采集延迟 $L_{\text{mic\_cap}}$ 与参考渲染余量之和精确写入 `md_aec3_set_stream_delay_ms`，使 AEC3 `RenderDelayBuffer` 始终锁定在最优线性收敛窗内（ERLE $\ge 18\text{ dB}$）。
   - **内存预算铁律**：严格保留懒初始化与 **30 秒空闲自动销毁**策略（`idle_release_secs = 30.0`，无激活麦克风或无非耳机外放持续 30 s 即调用 `md_aec3_destroy` 释放约 **`1.4 MiB`** 频域状态内存），严守 Windows 托盘 `< 15 MiB` 驻留红线。
 
-#### 5.7.3 双编码自适应切换（PCM16LE 默认 + Opus 5ms 抗丢包回退）与 `MDA2` 40B 线协议
+#### 5.7.3 双编码分阶段演进（Phase 1 无损 `PCM16LE` + Phase 1.5 静态 C `libopus` 5ms CELT）与 `MDA2` 40B 线协议
 
-1. **双编码策略**：
-   - **默认无损低延迟档（`Codec = 0: PCM16LE 48kHz`）**：用于有线直连、千兆 LAN 及优质 5GHz Wi-Fi（丢包 `< 2%` 且抖动 `< 12 ms`）。每包封装 **5 ms = 240 立体声帧 = `960 B` 载荷** + `40 B` `MDA2` 帧头 = **`1000 B < 1280 B`（IPv6 最小安全 MTU，0 IP 分片）**；**编码算法延迟严格 `0 ms`**，单路带宽 `1.60 Mbps`（含协议头）。
-   - **抗抖动/跨子网回退档（`Codec = 1: Opus 48kHz 5ms`）**：当双端在 M1 能力位图中均置位 `CAP_AUDIO_CODEC_OPUS`（Bit 8），且接收端反馈连续 3 秒丢包率 `> 2%` 或 RFC 3550 抖动 `> 12 ms` 时，音源端在帧边界无缝切换至 `OPUS_APPLICATION_RESTRICTED_LOWDELAY` 5 ms CELT 帧（`64–96 kbps`，单帧 `~100–120 B`）。由于 Opus 5 ms 帧运行于纯 CELT 模式（SILK LBRR 带内 FEC 仅支持 `>= 10 ms` 帧），M7 采用**包级前帧冗余（Packet-Level Redundancy）**：置位 `SyncFlags.REDUNDANT_PREV (0x04)` 并在同一 UDP 载荷末尾附带上一帧的紧凑 Opus 包（`[u16 cur_len][cur_opus][prev_opus]`，总载荷仅 `~200–260 B`，带宽仍较 PCM16LE 下降 `> 73%` 且可 **100% 比特级无损恢复任意单包丢失**；编码算法延迟仅 `2.5 ms`，自动计入 $L_{\text{cap}, m}$ 保持声学零偏移）。网络恢复稳定 `15 s`（丢包 `< 0.5%` 且抖动 `< 6 ms`）后无感切回无损 `PCM16LE`。
+1. **分阶段双编码策略（已固化架构决策）**：
+   - **Phase 1 首发明确范围 — 纯无损低延迟档（`Codec = 0: PCM16LE 48kHz`，零 Opus 依赖）**：Phase 1 聚焦根治多设备回声，**不引入任何 Opus 库依赖**（`CAP_AUDIO_CODEC_OPUS` 置 `0`）。用于有线直连、千兆 LAN 及常规 5GHz Wi-Fi：每包封装 **5 ms = 240 立体声帧 = `960 B` 载荷** + `40 B` `MDA2` 帧头 = **`1000 B < 1280 B`（IPv6 最小安全 MTU，0 IP 分片）**；**编码算法延迟严格 `0 ms`**，单路带宽 `1.60 Mbps`（含协议头）。
+   - **Phase 1.5 增强排期 — 静态 C `libopus` 抗抖动/跨子网回退档（`Codec = 1: Opus 48kHz 5ms CELT`）**：明确排入 **Phase 1.5**，通过 `crates/midisplay-audio/build.rs`（Cargo feature `bundled-opus`）使用 `cc` 编译随仓裁剪版静态 C `libopus`（BSD-3-Clause，仅保留 CELT 定点/浮点核，裁除未使用的 SILK 编码器，零外部动态库，100% 兼容 MSVC `/MD` 与 `aarch64-unknown-linux-ohos`）。当双端均开启 `CAP_AUDIO_CODEC_OPUS`（Bit 8），且接收端反馈连续 3 秒丢包率 `> 2%` 或 RFC 3550 抖动 `> 12 ms` 时，音源端在帧边界无缝切换至 `OPUS_APPLICATION_RESTRICTED_LOWDELAY` 5 ms CELT 帧（`64–96 kbps`，单帧 `~100–120 B`）。由于 Opus 5 ms 帧运行于纯 CELT 模式（SILK LBRR 带内 FEC 仅支持 `>= 10 ms` 帧），M7 采用**包级前帧冗余（Packet-Level Redundancy）**：置位 `SyncFlags.REDUNDANT_PREV (0x04)` 并在同一 UDP 载荷末尾附带上一帧的紧凑 Opus 包（`[u16 cur_len][cur_opus][prev_opus]`，总载荷仅 `~200–260 B`，带宽仍较 PCM16LE 下降 `> 73%` 且可 **100% 比特级无损恢复任意单包丢失**；编码算法延迟仅 `2.5 ms`，自动计入 $L_{\text{cap}, m}$ 保持声学零偏移）。网络恢复稳定 `15 s`（丢包 `< 0.5%` 且抖动 `< 6 ms`）后无感切回无损 `PCM16LE`。
 
 2. **`MDA2` 40-Byte Big-Endian 线协议契约**：
    - `MDA2` 的字节级位域布局、方向独立密钥 `media_key_{dir}`、96-bit 唯一 Nonce 构造与 `SyncFlags` 完整标志位表以 **本文 §3.4.3 冻结定义为唯一权威**（不在此处重复定义两套表）。与 `v2` 旧对端通信时（对端未宣告 `CAP_SYNC_PLAYOUT_V3`），自动回退现网 32 B `MDA1`（`HMAC-SHA256-64` 认证）。
@@ -1662,7 +1665,7 @@ $$\mathcal{K}(e) = \bigl(\text{actor\_tier}(e),\ \tilde{t}_{\text{unified}}(e),\
 #### 6.3.3 自适应回报率、安全逃生与四端 USB HID Page `0x07` 键码矩阵
 
 - **自适应回报率控制器（Adaptive Polling Rate Coalescer）**：
-  - **有线直连（Tier 0/1，RTT `< 2 ms`、零丢包）**：启用 **`1000 Hz`（`0 µs` 合并窗）**直通模式（控制与按键状态走 `TCP 49528` `TCP_NODELAY`；纯相对鼠标移动增量可复用单端口 `UDP 49530` 发送带 `"MDK1"` 4B 魔数 + `MDF3` 同源 AEAD 认证的微帧，接收端按首 4 字节魔数 `"MDA1"|"MDA2"|"MDK1"` 零开销分流，按键与点击仍走可靠 TCP `0x32` 保因果零丢键），满足 120Hz/160Hz/240Hz 高刷电竞屏丝滑跟手；
+  - **有线直连（Tier 0/1，RTT `< 2 ms`、零丢包）**：启用 **`1000 Hz`（`0 µs` 合并窗）**直通模式（控制与按键状态走 `TCP 49528` `TCP_NODELAY`；纯相对鼠标移动增量可复用单端口 `UDP 49530` 发送带 `"MDK1"` 4B 魔数 + `MDF3` 同源 AEAD 认证的微帧，接收端按首 4 字节魔数 `"MDA1"|"MDA2"|"MDK1"|"MDV1"` 零开销分流，按键与点击仍走可靠 TCP `0x32` 保因果零丢键），满足 120Hz/160Hz/240Hz 高刷电竞屏丝滑跟手；
   - **Wi-Fi / 抖动链路（Tier 2）**：依据 M1 实时链路诊断（P95 RTT 与突发抖动）无感动态降档至 **`500 Hz`（`2 ms` 合并）** 或 **`250 Hz`（`4 ms` 合并，对齐现网基准）**，滚轮独立采用 `16 ms`（~60Hz）平滑聚合与单帧 `<= 3` 离散刻度限幅；链路恢复稳定 3 秒后自动无感升档回 `1000 Hz`。
 - **全局安全控制与自注入回环免疫**：
   - 光标锁定快捷键：macOS 默认 `⌃+⇧+⌘+K` / Windows & Linux 默认 `Ctrl+Alt+Shift+K`（在 `PooledOpen ↔ PooledCursorLocked` 间瞬时切换，兼顾 FPS 游戏与单屏专注工作）；
@@ -2146,7 +2149,7 @@ Linux 薄壳直接静态链接 `libmidisplay_core.a`（`x86_64-unknown-linux-gnu
 |---|---|---|
 | `SIM-01` | **3 节点晶振漂移收敛**：节点 A(`0 ppm`)、B(`+85 ppm`)、C(`-95 ppm`) 连续模拟 30 分钟，中途令 Reference Leader 掉线 | 时钟对齐误差 P99 `< 350 µs`；Leader 切换瞬间相位跳变 `= 0 µs`（零阶跃平滑交接） |
 | `SIM-02` | **多端同播声学零回声对齐**：本机 `10 ms` + 有线远端 `25 ms` + 蓝牙 `180 ms` 同时播放 1kHz 脉冲导频，中途动态增删接收端 | 同播稳态波形到达物理声学时间差 **`<= ±1.2 ms`**（有线）/ **`<= ±2.0 ms`**（含蓝牙）；Solo↔Multi 切换无削波爆音（相邻样本跳变 `< -60 dBFS`） |
-| `SIM-03` | **`awdl0` 45 ms 周期尖峰与 5% 突发丢包**：Wi-Fi 链路每 1000 ms 冻结 45 ms，持续播放立体声并触发 PI-ASRC | 音频零永久失步，欠载率 `< 0.1%`，欠载自动微淡出；Opus 自适应切档后吞吐下降 `>= 75%` |
+| `SIM-03` | **`awdl0` 45 ms 周期尖峰与 5% 突发丢包**：Wi-Fi 链路每 1000 ms 冻结 45 ms，持续播放立体声并触发 PI-ASRC | Phase 1：音频零永久失步，欠载率 `< 0.1%`，欠载自动微淡出；Phase 1.5（`bundled-opus`）：Opus 5ms CELT + `REDUNDANT_PREV` 自适应切档后吞吐下降 `>= 73%` 且单包丢包 100% 恢复 |
 | `SIM-04` | **3 节点 Symmetric KVM 双鼠竞态 + 双键盘共活跃**：两鼠标在 RTT 眩光期内同时起手 + 拖拽冻结 + 双键盘同 1ms 敲击 500 键 | 任意节点最终焦点与按键序列 100% 比特级一致；拖拽期间非持锁鼠吞并率 `100%`；断连 `1500 ms` 后零粘滞残留键 |
 | `SIM-05` | **千兆多流 DRR 公平性与断点续传**：同时传输 1 个 `2 GB` 不可压缩视频 + 500 个源码小文件 + 剪贴板 PNG，中途断网 2 秒 | 剪贴板 PNG `P0` 完成延迟 `< 120 ms`；`lz4_flex` 正确跳过视频并压缩源码 `> 2.5x`；快恢后续传重传字节 `= 0`；BLAKE3 校验 100% 通过 |
 | `SIM-06` | **跨系统恶意路径与并发覆写攻击**：注入 `../evil`、`C:\Windows\foo`、`CON.txt`、NUL 字节及 4 并发同名文件落盘 | 全部非法路径 100% 拒收；4 并发同名文件产出 `a.txt` + `a (1)..(3).txt`，零覆写、零目录逃逸 |
@@ -2155,9 +2158,9 @@ Linux 薄壳直接静态链接 `libmidisplay_core.a`（`x86_64-unknown-linux-gnu
 
 ---
 
-### 8.2 分阶段渐进迁移路线图（Phase 0 ~ Phase 5，严禁大爆炸停产）
+### 8.2 分阶段渐进迁移路线图（Phase 0 ~ Phase 6，严禁大爆炸停产）
 
-为确保 macOS 与 Windows 双端在任何提交点都可独立发版、且与正在进行的 UI 重构零阻塞，迁移严格分为 **Phase 0 → Phase 4** 五个实施阶段与 **Phase 5** 远期预留扩展阶段，每个阶段均拆解为严格写集互斥（$W_i \cap W_j = \emptyset$）的 Herdr Wave，并受持久化特性开关（Feature Flag）保护实现**秒级灰度回退**（注：跨平台共享工程文件如 `windows/MonitorSwitch.vcxproj` 在同一 Wave 内严格仅分配给唯一 Windows Worker 独占修改，绝不跨 Worker 撞车）。
+为确保 macOS 与 Windows 双端在任何提交点都可独立发版、且与正在进行的 UI 重构零阻塞，迁移严格分为 **Phase 0 → Phase 1 → Phase 1.5 → Phase 2 → Phase 3 → Phase 4** 实施阶段及 **Phase 5 / Phase 6** 远期预留扩展阶段，每个阶段均拆解为严格写集互斥（$W_i \cap W_j = \emptyset$）的 Herdr Wave，并受持久化特性开关（Feature Flag）保护实现**秒级灰度回退**（注：跨平台共享工程文件如 `windows/MonitorSwitch.vcxproj` 在同一 Wave 内严格仅分配给唯一 Windows Worker 独占修改，绝不跨 Worker 撞车）。
 
 #### Phase 0：Workspace 全量骨架、C ABI 冒烟与双端构建签名闭环（约 1 周）
 
@@ -2171,19 +2174,30 @@ Linux 薄壳直接静态链接 `libmidisplay_core.a`（`x86_64-unknown-linux-gnu
 | W2 | `p0-macos-build-sign` | `L2-W` | `scripts/build-rust-core-macos.sh`, `build.sh`, `test.sh`, `macos/Tests/RustCoreSmokeTests.swift` | `./test.sh && ./build.sh && codesign --verify --deep --strict build/MiDisplay.app && codesign -dr - build/MiDisplay.app 2>&1 \| tail -n 50` |
 | W2 | `p0-windows-msvc-ci` | `L2-W` | `windows/MonitorSwitch.vcxproj`, `windows/build.ps1`, `.github/workflows/release-windows.yml`, `windows/tests/RustCoreSmokeTests.cpp` | `(cd core-rs && cargo check -p midisplay-ffi-c --target x86_64-pc-windows-msvc) 2>&1 \| tail -n 50` |
 
-#### Phase 1：M1 最小加密会话 + M2 统一时钟 + **M7 零回声同步音频引擎优先上线**（约 2.5 周）
+#### Phase 1：M1 最小加密会话 + M2 统一时钟 + **M7 零回声同步音频引擎（无损 `PCM16LE`）优先上线**（约 2.5 周）
 
-- **目标**：直击用户最痛的「多设备同播回声」痛点！在 Phase 0 已冻结 `midisplay-clock` Trait 桩之上并行交付 `midisplay-crypto` + `midisplay-clock` 完整实现及 `midisplay-audio`（`MDA2` PTS 同步播放、`LocalSyncDelayLine`、三区 `PiAsrcV2`、`bundled-aec3` 统一封装、Opus 包级冗余编码），在 W3 原子开启 `bundled-aec3` 并在双端切入薄音频适配器。
-- **阶段量化门槛**：`SIM-01..03` 全绿；双端同播声学偏差 `<= ±2.0 ms`（有线 `<= ±1.2 ms`）；RT 回调 `0` 分配/`0` 锁；Windows 驻留 `< 13.0 MiB`。
+- **目标**：直击用户最痛的「多设备同播回声」痛点！在 Phase 0 已冻结 `midisplay-clock` Trait 桩之上并行交付 `midisplay-crypto` + `midisplay-clock` 完整实现及 `midisplay-audio`（`MDA2` PTS 同步播放、无损 `PCM16LE` 5ms 帧、`LocalSyncDelayLine`、三区 `PiAsrcV2`、`bundled-aec3` 统一封装；**本阶段严格不引入 Opus 依赖**，快速收敛上线），在 W3 原子开启 `bundled-aec3` 并在双端切入薄音频适配器。
+- **阶段量化门槛**：`SIM-01..03`（PCM16LE 基线）全绿；双端同播声学偏差 `<= ±2.0 ms`（有线 `<= ±1.2 ms`）；RT 回调 `0` 分配/`0` 锁；Windows 驻留 `< 13.0 MiB`。
 - **灰度与回退策略**：持久化开关 `AudioEngineBackend = Legacy | RustSyncV3`（测试期默认 `RustSyncV3`，设置页诊断菜单保留一键切回 `Legacy` 开关并持久化；对 `v2` 旧客户端自动回退 `MDA1` 协议保证跨版本互通）。
 
 | Wave | Worker Slug | 模型层级 | 严格互斥独占写集 $W_i$ | 强制最小验证命令 |
 |---|---|---|---|---|
 | W1 | `p1-crypto-clock` | `L3-W` | `core-rs/crates/midisplay-crypto/**`, `core-rs/crates/midisplay-clock/**` | `(cd core-rs && cargo test -p midisplay-crypto -p midisplay-clock) 2>&1 \| tail -n 50` |
-| W1 | `p1-audio-dsp-sync` | `L3-W` | `core-rs/crates/midisplay-audio/**`（基于 P0 W1 已冻结的 `midisplay-clock` 接口桩独立单测） | `(cd core-rs && cargo test -p midisplay-audio --features bundled-aec3) 2>&1 \| tail -n 50` |
+| W1 | `p1-audio-dsp-sync` | `L3-W` | `core-rs/crates/midisplay-audio/**`（仅 `PCM16LE` + `bundled-aec3`，不含 Opus） | `(cd core-rs && cargo test -p midisplay-audio --features bundled-aec3) 2>&1 \| tail -n 50` |
 | W2 | `p1-net-runtime-sim` | `L3-W` | `core-rs/crates/midisplay-net/**`, `core-rs/crates/midisplay-runtime/**`, `core-rs/crates/midisplay-ffi-c/**`, `core-rs/crates/midisplay-sim/**` | `(cd core-rs && cargo test -p midisplay-sim -- sim_01 sim_02 sim_03) 2>&1 \| tail -n 50` |
 | W3 | `p1-macos-audio-adapter` | `L2-W` | `scripts/build-rust-core-macos.sh`, `build.sh`, `test.sh`, `macos/Sources/Core/Audio/{RustAudioBridge,CoreAudioDirectedRenderer,AudioUdpMediaEngine,AudioDspPipeline,AcousticEchoCanceller}.swift`, `macos/Sources/App/AudioMixerCoordinator.swift`, `macos/Tests/RustAudioBridgeTests.swift` | `./test.sh && ./build.sh 2>&1 \| tail -n 50` |
 | W3 | `p1-win-audio-adapter` | `L2-W` | `windows/build.ps1`, `windows/MonitorSwitch.vcxproj`（移除重复 `midisplay_aec3.cc` ClCompile）, `windows/RustAudioBridge.h`, `windows/{AudioDspPipeline.h,AudioMixerProtocol.h}`, `windows/AudioMixerEngine.{h,cpp}`, `windows/tests/AudioSyncTests.cpp` | `pwsh -File windows/build.ps1 && pwsh -File windows/tests/TrayMemory.ps1 -Executable windows/build/Release/MiDisplay.exe 2>&1 \| tail -n 50` |
+
+#### Phase 1.5：弱网 Wi-Fi 抗丢包增强 — 随仓静态 C `libopus` 5 ms CELT 自适应编码（约 1 周）
+
+- **目标**：在 Phase 1 `PCM16LE + Sync Playout` 稳定上线后，引入随仓裁剪版 BSD-3-Clause 静态 C `libopus`（仅 CELT 5 ms 核，经 `midisplay-audio/build.rs` `cc` 在 `bundled-opus` feature 下静态编译，零外置动态库），置位 `CAP_AUDIO_CODEC_OPUS`（Bit 8）并激活 `REDUNDANT_PREV` 包级前帧冗余，彻底攻克高干扰跨房间 Wi-Fi 丢包场景。
+- **阶段量化门槛**：四端目标（`apple-darwin`、`windows-msvc` `/MD`、`linux-gnu`、`aarch64-unknown-linux-ohos`）100% 静态编过；二进制单架构增量 `<= 120 KiB`；`SIM-03` 5% 丢包下吞吐下降 `>= 73%` 且单包丢失 100% 恢复。
+- **灰度与回退策略**：开关 `AudioOpusFallbackEnabled = true/false`（关闭或对端未置 Bit 8 时无感锁定 Phase 1 `PCM16LE` 路径）。
+
+| Wave | Worker Slug | 模型层级 | 严格互斥独占写集 $W_i$ | 强制最小验证命令 |
+|---|---|---|---|---|
+| W1 | `p1_5-bundled-libopus` | `L3-W` | `third_party/libopus/**`, `core-rs/crates/midisplay-audio/**`, `core-rs/crates/midisplay-sim/tests/sim_03_opus.rs` | `(cd core-rs && cargo test -p midisplay-audio -p midisplay-sim --features "bundled-aec3,bundled-opus" -- sim_03) 2>&1 \| tail -n 50` |
+| W2 | `p1_5-dual-host-enable` | `L2-W` | `scripts/build-rust-core-macos.sh`, `windows/build.ps1`（默认追加 `bundled-opus` feature） | `./test.sh && ./build.sh && codesign --verify --deep --strict build/MiDisplay.app 2>&1 \| tail -n 50` |
 
 #### Phase 2：M6 剪贴板防回环与千兆/雷电级多流文件引擎替换（约 1.5 周）
 
@@ -2233,6 +2247,11 @@ Linux 薄壳直接静态链接 `libmidisplay_core.a`（`x86_64-unknown-linux-gnu
 | W1 | `p5-mcp-bridge` | `L3-W` | `core-rs/Cargo.toml`, `core-rs/crates/midisplay-mcp/**`, `core-rs/crates/midisplay-runtime/src/agent_ipc.rs` | `(cd core-rs && cargo test -p midisplay-mcp -p midisplay-sim -- sim_08) 2>&1 \| tail -n 50` |
 | W2 | `p5-agent-shell-overlay` | `L2-W` | `macos/Sources/App/CursorPortalOverlay.swift`, `windows/CursorPortalOverlay.{h,cpp}`（接入 `active_agent_session` 单色提示与截屏/UIA 回调） | `./test.sh && pwsh -File windows/build.ps1 2>&1 \| tail -n 50` |
 
+#### Phase 6（远期预留扩展，当前未排期）：窗口跨端拖拽投送（Window Teleport）
+
+- **目标**：复用已冻结的 `CapabilityFlags` Bit 16（`CAP_WINDOW_TELEPORT_RESERVED`）、单端口 `UDP 49530` `"MDV1"` 低延迟分片帧协议、M3 接缝拖拽手势与 M5 焦点/输入反向代理，实现将本机单个活跃应用窗口直接拖拽跨过屏幕接缝投送至对端桌面独立代理窗口渲染交互（详述见 §9.5）。
+- **灰度与回退策略**：默认关闭（Bit 16 = `0`），不新增任何防火墙端口，对 Phase 0–5 零侵入。
+
 ---
 
 ### 8.3 全链路量化验收指标红线（Quantitative SLA Matrix）
@@ -2251,22 +2270,22 @@ Linux 薄壳直接静态链接 `libmidisplay_core.a`（`x86_64-unknown-linux-gnu
 
 ---
 
-### 8.4 核心架构决策记录（ADR-01 ~ ADR-08）与工程风险缓解矩阵
+### 8.4 核心架构决策记录（ADR-01 ~ ADR-08，全部已获用户正式批准 Approved）与工程风险缓解矩阵
 
-| ADR 编号 | 核心架构决策 | 备选方案与否决原因 | 关键工程风险与缓解策略 |
-|---|---|---|---|
-| **ADR-01** | 静态库（`libmidisplay_core.a` / `midisplay_core.lib`）内嵌主可执行文件，零外置 `.dylib`/`.dll` | 动态库分发（破坏 macOS `$0` 单包无嵌套库签名简洁性，增加 Windows Defender 侧载误报风险） | 风险：增量链接耗时略增；缓解：统一采用 `lto = "thin"` + `codegen-units = 1`（对齐 §2.1）兼顾优化与编译速度 |
-| **ADR-02** | 100% 纯 Rust 密码学栈（`x25519-dalek` / `chacha20poly1305` / `blake3`），严禁 OpenSSL 与 `ring` | `openssl-sys` / `ring`（交叉编译 `aarch64-unknown-linux-ohos` 与 MSVC `/MD` 工具链摩擦极高） | 风险：纯 Rust 吞吐担忧；缓解：`chacha20poly1305` + `blake3` 均支持 NEON/AVX2 SIMD（OHOS 走 `pure`），吞吐超 `1.5 GB/s` |
-| **ADR-03** | Windows 保持动态 CRT `/MD`（`MultiThreadedDLL`），严禁 Rust `+crt-static` | 强制全工程切 `/MT`（与 WinUI 3 `Microsoft.WindowsAppSDK.WinUI` 自包含组件冲突） | 风险：测试工程 CRT 不一致；缓解：所有链接 `midisplay_core.lib` 的 `.vcxproj` 统一校验 `/MD` |
-| **ADR-04** | `core-rs` 严禁链接进特权 `MiDisplayInputService.exe`，保持命名管道隔离 | 将 KVM 引擎下沉进 `LocalSystem` 服务（急剧扩大特权进程网络攻击面并触发杀软拦截） | 风险：管道 IPC 增加 ~80 µs；缓解：维持现有 20B LE `"MIDS"` 批帧协议，1000Hz 下开销 `< 0.1 ms` |
-| **ADR-05** | 保留现有 4 端口（UDP 49527 / TCP 49528-49529 / 单端口复用 UDP 49530）并走 `MDH2`→`MDF3` 平滑协商 | 一步切换至全新 QUIC 单端口（破坏现网防火墙规则，失去与旧版本双端灰度兼容能力） | 风险：TCP BULK 队头阻塞；缓解：`TCP 49529` 应用层 3 级 `P0>P1>P2` DRR + `UDP 49530` 单端口多流独立媒体通道 |
-| **ADR-06** | 音频采用「Solo 0ms 直通 ↔ Multi-Sink 全局时间轴 Sync Playout」动态切换 | 永久固定高延迟缓冲（破坏单机/单远端看视频口型与游戏音画同步体验） | 风险：增删设备瞬间爆音；缓解：`LocalSyncDelayLine` 80 ms（策略 B）/ 5 ms（Zone C）等功率余弦交叉淡化平滑过渡 |
-| **ADR-07** | Control Plane 采用不可变 `MdCoreSnapshotPod` + 单向 `MdIntent` CQRS 解耦 | 暴露细粒度 C++ / Swift 双向对象句柄回调（与并行中的 WinUI 3 / SwiftUI 重构强耦合冲突） | 风险：大列表频繁序列化；缓解：高频摘要走零分配 `POD`，复杂明细按 `since_gen` 懒拉取 JSON |
-| **ADR-08** | Phase 5 AI Agent 桥接器做独立可选进程 `midisplay-mcp`，出厂授权 `AgentAuthLevel::Off` | 直接在 `MiDisplay.exe` 内嵌 HTTP/MCP Server（触发 Defender 远控启发式误报且常驻涨内存） | 风险：未来二次改架构；缓解：Phase 0-3 一次性在协议与快照预留 4 大零开销插槽（详见第 9 章） |
+| ADR 编号 | 决策状态 | 核心架构决策 | 备选方案与否决原因 | 关键工程风险与缓解策略 |
+|---|:-:|---|---|---|
+| **ADR-01** | **已获用户正式批准（Approved）** | 静态库（`libmidisplay_core.a` / `midisplay_core.lib`）内嵌主可执行文件，零外置 `.dylib`/`.dll` | 动态库分发（破坏 macOS `$0` 单包无嵌套库签名简洁性，增加 Windows Defender 侧载误报风险） | 风险：增量链接耗时略增；缓解：统一采用 `lto = "thin"` + `codegen-units = 1`（对齐 §2.1）兼顾优化与编译速度 |
+| **ADR-02** | **已获用户正式批准（Approved）** | 100% 纯 Rust 密码学栈（`x25519-dalek` / `chacha20poly1305` / `blake3`），严禁 OpenSSL 与 `ring`；音频编解码 Phase 1 纯 `PCM16LE`、Phase 1.5 随仓静态 C `libopus` 5ms CELT | `openssl-sys` / `ring` / 动态 `opus-sys`（交叉编译 `aarch64-unknown-linux-ohos` 与 MSVC `/MD` 工具链摩擦极高且破坏单二进制签名） | 风险：纯 Rust 吞吐担忧；缓解：`chacha20poly1305` + `blake3` 均支持 NEON/AVX2 SIMD（OHOS 走 `pure`），吞吐超 `1.5 GB/s` |
+| **ADR-03** | **已获用户正式批准（Approved）** | Windows 保持动态 CRT `/MD`（`MultiThreadedDLL`），严禁 Rust `+crt-static` | 强制全工程切 `/MT`（与 WinUI 3 `Microsoft.WindowsAppSDK.WinUI` 自包含组件冲突） | 风险：测试工程 CRT 不一致；缓解：所有链接 `midisplay_core.lib` 的 `.vcxproj` 统一校验 `/MD` |
+| **ADR-04** | **已获用户正式批准（Approved）** | `core-rs` 严禁链接进特权 `MiDisplayInputService.exe`，保持命名管道隔离 | 将 KVM 引擎下沉进 `LocalSystem` 服务（急剧扩大特权进程网络攻击面并触发杀软拦截） | 风险：管道 IPC 增加 ~80 µs；缓解：维持现有 20B LE `"MIDS"` 批帧协议，1000Hz 下开销 `< 0.1 ms` |
+| **ADR-05** | **已获用户正式批准（Approved）** | 保留现有 4 端口（UDP 49527 / TCP 49528-49529 / 单端口复用 UDP 49530：`MDA1`/`MDA2`/`MDK1`/`MDV1`）并走 `MDH2`→`MDF3` 平滑协商 | 一步切换至全新 QUIC 单端口（破坏现网防火墙规则，失去与旧版本双端灰度兼容能力） | 风险：TCP BULK 队头阻塞；缓解：`TCP 49529` 应用层 3 级 `P0>P1>P2` DRR + `UDP 49530` 单端口多魔数独立实时通道 |
+| **ADR-06** | **已获用户正式批准（Approved）** | 音频采用「Solo 0ms 直通 ↔ Multi-Sink 全局时间轴 Sync Playout」动态切换 | 永久固定高延迟缓冲（破坏单机/单远端看视频口型与游戏音画同步体验） | 风险：增删设备瞬间爆音；缓解：`LocalSyncDelayLine` 80 ms（策略 B）/ 5 ms（Zone C）等功率余弦交叉淡化平滑过渡 |
+| **ADR-07** | **已获用户正式批准（Approved）** | Control Plane 采用不可变 `MdCoreSnapshotPod` + 单向 `MdIntent` CQRS 解耦 | 暴露细粒度 C++ / Swift 双向对象句柄回调（与并行中的 WinUI 3 / SwiftUI 重构强耦合冲突） | 风险：大列表频繁序列化；缓解：高频摘要走零分配 `POD`，复杂明细按 `since_gen` 懒拉取 JSON |
+| **ADR-08** | **已获用户正式批准（Approved）** | Phase 5 AI Agent 桥接器做独立可选进程 `midisplay-mcp`，出厂授权 `AgentAuthLevel::Off` | 直接在 `MiDisplay.exe` 内嵌 HTTP/MCP Server（触发 Defender 远控启发式误报且常驻涨内存） | 风险：未来二次改架构；缓解：Phase 0-3 一次性在协议与快照预留 4 大零开销插槽（详见第 9 章） |
 
 ---
 
-## 9. 远期预留扩展 — 跨设备 AI Agent Computer Use 插槽设计（Phase 5）
+## 9. 远期预留扩展 — 跨设备 AI Agent Computer Use（Phase 5）与窗口跨端拖拽（Phase 6）
 
 本项目的近期重心（Phase 0–4）聚焦于零回声同步音频、极速对等键鼠与高速文件协同。为确保未来演进至 **跨设备 AI Agent Computer Use**（例如用户在 Mac 上运行 Claude / AGY，经用户授权后安全操控旁边 Windows PC 执行编译、测试或 GUI 自动化操作）时无需对协议、状态机或 C ABI 动大手术，我们在 `midisplay-proto`、`midisplay-synergy`、`midisplay-runtime` 与 `midisplay-ffi-c` 中一次性定型以下 **4 大零侵入预留插槽**。在 Phase 0–4 期间，这些插槽处于编译期轻量化/运行期零开销休眠状态（人类流量默认 `actor_kind = 0`、零额外线程、零额外内存）。
 
@@ -2426,3 +2445,19 @@ flowchart LR
 - **为何坚持「主进程外独立 `midisplay-mcp`」而非内嵌主进程**：
   1. **日常用户 `0 Byte` 额外负担**：99% 仅使用跨屏键鼠/音频/文件协同的普通用户根本不会启动 `midisplay-mcp`，`MiDisplay.exe` 驻留内存与安装包体积完全不受 MCP SDK 与 JSON-RPC 解析器膨胀影响；
   2. **零开放网络端口与 Defender 零误报**：`MiDisplay.exe` 绝不在本机监听 `127.0.0.1` HTTP/WebSocket 端口，仅在用户显式启用 AI 集成后开放仅限当前用户 DACL / `0600` 权限的本地 IPC 端点，从根源规避 Windows Defender 对“后台托盘 + 本地 HTTP 远程控制接口”的远控木马启发式误报。
+
+---
+
+### 9.5 远期 Phase 6 预留占位：应用窗口跨端拖拽投送（Window Teleport）
+
+为支撑远期 **Phase 6「将本机任意应用窗口沿物理屏幕接缝直接拖入另一台电脑桌面继续交互（Window Teleport）」** 的产品演进，同时确保未来上线时**零新增防火墙端口、零握手不兼容**，现一次性在 `midisplay-proto` 与 `midisplay-net` 中锁定以下两处零开销协议占位：
+
+1. **能力协商位预留（`CapabilityFlags` Bit 16 = `CAP_WINDOW_TELEPORT_RESERVED`）**：
+   - 位于 `CapabilityFlags` 非 AI 能力扩展段首槽（`1u64 << 16`）；Phase 0–5 期间所有平台恒发 `0`，旧节点按 §3.2.1 未知位透传忽略规则天然向前兼容。
+   - 未来启用时，仅当源主机（具备窗口级硬件采集能力：macOS `ScreenCaptureKit` `SCContentFilter(desktopIndependentWindow:)` / Windows `Windows.Graphics.Capture` `GraphicsCaptureItem` / Linux PipeWire Window Portal）与目标主机（具备透明宿主代理窗口合成与事件回传能力）同时宣告 `CAP_WINDOW_TELEPORT_RESERVED` 时，M3 拖拽跨缝状态机才激活动态窗口投送手势。
+2. **单端口 `UDP 49530` 媒体流魔数预留（`"MDV1"` = `0x4D 0x44 0x56 0x31`）**：
+   - 复用已被现网 `FirewallHelper.h` 放行的唯一实时媒体端口 **`UDP 49530`**，`net-io` 接收线程通过读取 UDP 数据报首 4 字节魔数执行 $O(1)$ 无锁分流：
+     - `"MDA1"` / `"MDA2"` → `midisplay-audio`（实时音频流）；
+     - `"MDK1"` → `midisplay-synergy`（有线 1000 Hz 相对鼠标微帧）；
+     - **`"MDV1"`** → *（Phase 6 预留）* 硬件编码低延迟窗口纹理分片流（携带 `WindowSessionId`、`FrameSeq`、M2 `UnifiedCaptureTsUs` 及与 `MDA2` 同源的方向化 `media_key_{dir}` AEAD 认证标签；Phase 0–5 收到 `"MDV1"` 数据报直接静默丢弃并计数，零崩溃风险）。
+   - 该预留使未来窗口跨端投送可直接共享 M2 统一时钟（实现音画唇音同步 `< ±5 ms`）与 M5 对等键鼠输入回传通道，全程无需改动任何防火墙或底层会话加密框架。
