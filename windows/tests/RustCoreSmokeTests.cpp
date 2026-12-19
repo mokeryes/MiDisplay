@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
@@ -212,6 +213,8 @@ namespace
 
         Require(RustAudioSyncBridge::IsBundledAec3Enabled(),
             "Expected bundled-aec3 feature to be enabled in midisplay_core");
+        Require(RustAudioSyncBridge::IsBundledOpusEnabled(),
+            "Expected bundled-opus feature to be enabled in midisplay_core");
 
         std::string const hostA = "3f2b8c1e-5a7d-4e90-9b3c-6d1f0a2e4b58";
         std::string const hostB = "a91c07d4-22be-4f6a-8d35-70e1b4c9f263";
@@ -584,6 +587,293 @@ namespace
             "Rust MDA1 Tag64 must match AudioMixer::EncodeUdpFrame byte-for-byte");
 #endif
     }
+
+    struct ScopedEnvVar
+    {
+        std::string name;
+        bool hadPrev = false;
+        std::string prevValue;
+
+        explicit ScopedEnvVar(char const* varName)
+            : name(varName)
+        {
+#ifdef _WIN32
+            char buf[256]{};
+            DWORD const len = ::GetEnvironmentVariableA(name.c_str(), buf, static_cast<DWORD>(sizeof(buf)));
+            if (len > 0u && len < sizeof(buf))
+            {
+                hadPrev = true;
+                prevValue.assign(buf, static_cast<size_t>(len));
+            }
+#else
+            if (char const* cur = std::getenv(name.c_str()))
+            {
+                hadPrev = true;
+                prevValue = cur;
+            }
+#endif
+        }
+
+        void Set(char const* value) const
+        {
+#ifdef _WIN32
+            ::SetEnvironmentVariableA(name.c_str(), value);
+#else
+            if (value == nullptr)
+            {
+                ::unsetenv(name.c_str());
+            }
+            else
+            {
+                ::setenv(name.c_str(), value, 1);
+            }
+#endif
+        }
+
+        ~ScopedEnvVar()
+        {
+            Set(hadPrev ? prevValue.c_str() : nullptr);
+        }
+    };
+
+    uint64_t ReadSnapshotCapabilityFlags(MdCoreRuntime const* handle)
+    {
+        MdByteSlice slice{};
+        Require(md_core_read_snapshot_json(handle, 0u, &slice) == MD_OK,
+            "md_core_read_snapshot_json(0) failed while reading capability_flags");
+        Require(slice.ptr != nullptr && slice.len > 0u,
+            "Expected non-empty snapshot JSON for capability_flags");
+
+        std::string json(reinterpret_cast<char const*>(slice.ptr), slice.len);
+        md_core_free_slice(slice);
+
+        std::string const key = "\"capability_flags\":";
+        size_t const pos = json.find(key);
+        Require(pos != std::string::npos, "Snapshot JSON missing capability_flags");
+
+        size_t start = pos + key.size();
+        while (start < json.size() && (json[start] == ' ' || json[start] == '\t'))
+        {
+            ++start;
+        }
+        size_t end = start;
+        while (end < json.size() && json[end] >= '0' && json[end] <= '9')
+        {
+            ++end;
+        }
+        Require(end > start, "Invalid capability_flags value in snapshot JSON");
+        return std::stoull(json.substr(start, end - start));
+    }
+
+    void TestOpusFallbackCapabilityAndRedundantRecovery()
+    {
+        using AudioMixer::kCapAudioCodecOpus;
+        using AudioMixer::ParseAudioOpusFallbackEnabledValue;
+        using AudioMixer::ResolveAudioOpusFallbackEnabled;
+        using AudioMixer::RustAudioSyncBridge;
+
+        static_assert(kCapAudioCodecOpus == (1ull << 8), "kCapAudioCodecOpus must equal Bit 8 (256)");
+        Require(RustAudioSyncBridge::IsBundledOpusEnabled(),
+            "Expected bundled-opus feature to be enabled in midisplay_core");
+
+        // 1. Verify default-true and env/string disable parsing for AudioOpusFallbackEnabled.
+        Require(ParseAudioOpusFallbackEnabledValue("", true), "Empty value must keep fallback true");
+        Require(ParseAudioOpusFallbackEnabledValue("unknown", true), "Unknown value must keep fallback true");
+        Require(!ParseAudioOpusFallbackEnabledValue("0", true), "'0' must disable Opus fallback");
+        Require(!ParseAudioOpusFallbackEnabledValue("false", true), "'false' must disable Opus fallback");
+        Require(!ParseAudioOpusFallbackEnabledValue("  OFF\t", true), "'OFF' must disable Opus fallback");
+        Require(ParseAudioOpusFallbackEnabledValue("1", false), "'1' must enable Opus fallback");
+        Require(ParseAudioOpusFallbackEnabledValue("True", false), "'True' must enable Opus fallback");
+        Require(ParseAudioOpusFallbackEnabledValue("on", false), "'on' must enable Opus fallback");
+
+        {
+            ScopedEnvVar envGuard("MIDISPLAY_AUDIO_OPUS_FALLBACK");
+            envGuard.Set(nullptr);
+            Require(ResolveAudioOpusFallbackEnabled(), "Unset MIDISPLAY_AUDIO_OPUS_FALLBACK must default to true");
+            envGuard.Set("0");
+            Require(!ResolveAudioOpusFallbackEnabled(), "MIDISPLAY_AUDIO_OPUS_FALLBACK=0 must return false");
+            envGuard.Set("false");
+            Require(!ResolveAudioOpusFallbackEnabled(), "MIDISPLAY_AUDIO_OPUS_FALLBACK=false must return false");
+            envGuard.Set("off");
+            Require(!ResolveAudioOpusFallbackEnabled(), "MIDISPLAY_AUDIO_OPUS_FALLBACK=off must return false");
+            envGuard.Set("1");
+            Require(ResolveAudioOpusFallbackEnabled(), "MIDISPLAY_AUDIO_OPUS_FALLBACK=1 must return true");
+        }
+
+        // Uninitialized bridge methods must return MD_ERR_NOT_INITIALIZED and zero out counts.
+        {
+            RustAudioSyncBridge empty;
+            size_t cnt = 99u;
+            size_t total = 99u;
+            Require(empty.SetOpusFallbackEnabled(false) == MD_ERR_NOT_INITIALIZED,
+                "SetOpusFallbackEnabled on null bridge must return MD_ERR_NOT_INITIALIZED");
+            Require(empty.ReportPeerNetFeedback(0u, true, 30u, 5000u, 0LL) == MD_ERR_NOT_INITIALIZED,
+                "ReportPeerNetFeedback on null bridge must return MD_ERR_NOT_INITIALIZED");
+            Require(empty.PumpLocalCapturePackets(0u, 0u, nullptr, 0u, nullptr, 0u, &cnt, &total) == MD_ERR_NOT_INITIALIZED,
+                "PumpLocalCapturePackets on null bridge must return MD_ERR_NOT_INITIALIZED");
+            Require(cnt == 0u && total == 0u,
+                "PumpLocalCapturePackets on null bridge must zero output counters");
+        }
+
+        // 2. Verify Bit 8 (256) in snapshot JSON tracks SetOpusFallbackEnabled(false/true).
+        std::string const hostA = "3f2b8c1e-5a7d-4e90-9b3c-6d1f0a2e4b58";
+        std::string const hostB = "a91c07d4-22be-4f6a-8d35-70e1b4c9f263";
+        int64_t const t0 = 30000000LL;
+        std::atomic<int64_t> clkA{ t0 };
+        std::atomic<int64_t> clkB{ t0 };
+
+        MdCoreCallbacks cbsA{};
+        cbsA.user_data = &clkA;
+        cbsA.now_mono_us_override = &DeterministicClockCb;
+
+        MdCoreCallbacks cbsB{};
+        cbsB.user_data = &clkB;
+        cbsB.now_mono_us_override = &DeterministicClockCb;
+
+        RustAudioSyncBridge bridgeA;
+        RustAudioSyncBridge bridgeB;
+        Require(bridgeA.Create(hostA, "Win-Opus-A", "windows", 0u, {}, 0u, 0u, 0u, 0u, cbsA) == MD_OK,
+            "bridgeA Create failed in Opus test");
+        Require(bridgeB.Create(hostB, "Mac-Opus-B", "macos", 0u, {}, 0u, 0u, 0u, 0u, cbsB) == MD_OK,
+            "bridgeB Create failed in Opus test");
+
+        const MdAudioCaptureRing* capA = nullptr;
+        const MdAudioRenderContext* renCtxB = nullptr;
+        Require(bridgeA.RegisterLocalEndpoint(0u, true, 48000u, 2u, 0u, "win::loopback", &capA, nullptr) == MD_OK,
+            "Register capture endpoint A failed in Opus test");
+        Require(bridgeA.RegisterLocalEndpoint(1u, false, 48000u, 2u, 10000u, "win::spk", nullptr, nullptr) == MD_OK,
+            "Register render endpoint A failed in Opus test");
+        Require(bridgeB.RegisterLocalEndpoint(0u, false, 48000u, 2u, 10000u, "mac::spk", nullptr, &renCtxB) == MD_OK,
+            "Register render endpoint B failed in Opus test");
+
+        uint64_t const capsDefault = ReadSnapshotCapabilityFlags(bridgeA.RawHandle());
+        Require((capsDefault & kCapAudioCodecOpus) != 0u,
+            "Default snapshot capability_flags must set Bit 8 (CAP_AUDIO_CODEC_OPUS)");
+
+        Require(bridgeA.SetOpusFallbackEnabled(false) == MD_OK, "SetOpusFallbackEnabled(false) failed");
+        uint64_t const capsDisabled = ReadSnapshotCapabilityFlags(bridgeA.RawHandle());
+        Require((capsDisabled & kCapAudioCodecOpus) == 0u,
+            "capability_flags Bit 8 must clear after SetOpusFallbackEnabled(false)");
+
+        Require(bridgeA.SetOpusFallbackEnabled(true) == MD_OK, "SetOpusFallbackEnabled(true) failed");
+        uint64_t const capsRestored = ReadSnapshotCapabilityFlags(bridgeA.RawHandle());
+        Require((capsRestored & kCapAudioCodecOpus) != 0u,
+            "capability_flags Bit 8 must restore after SetOpusFallbackEnabled(true)");
+
+        // 3. End-to-end 3 s of 3% loss -> Opus 5ms CELT -> variable-length REDUNDANT_PREV (<270 B) -> single-loss recovery.
+        Require(bridgeA.SetSyncGroup(2u, 30000u, false) == MD_OK, "SetSyncGroup A failed in Opus test");
+
+        constexpr double kPi = 3.14159265358979323846;
+        size_t sampleIdx = 0u;
+        auto nextSine5ms = [&]() -> std::vector<float> {
+            std::vector<float> s(240u * 2u, 0.0f);
+            for (size_t f = 0; f < 240u; ++f)
+            {
+                double const phase = 2.0 * kPi * 440.0 * static_cast<double>(sampleIdx) / 48000.0;
+                float const v = static_cast<float>(0.5 * std::sin(phase));
+                s[f * 2u] = v;
+                s[f * 2u + 1u] = v;
+                ++sampleIdx;
+            }
+            return s;
+        };
+
+        // Warm up 2 PCM16LE packets through batch pump.
+        for (int64_t blk = 0; blk < 2; ++blk)
+        {
+            int64_t const now = t0 + blk * 5000LL;
+            clkA.store(now + 5000LL, std::memory_order_seq_cst);
+            auto const pcm = nextSine5ms();
+            Require(RustAudioSyncBridge::PushSysCaptureRt(capA, pcm.data(), 240u, now) == 240u,
+                "Warm-up PushSysCaptureRt failed in Opus test");
+        }
+        std::vector<uint8_t> pktBuf(8192u, 0u);
+        std::array<uint16_t, 8> pktLens{};
+        size_t pktCount = 0u;
+        size_t totalBytes = 0u;
+        Require(bridgeA.PumpLocalCapturePackets(
+            0u, 1u, pktBuf.data(), pktBuf.size(), pktLens.data(), pktLens.size(), &pktCount, &totalBytes) == MD_OK,
+            "Warm-up PumpLocalCapturePackets failed");
+        Require(pktCount == 2u && totalBytes == 2000u && pktLens[0] == 1000u && pktLens[1] == 1000u,
+            "Expected 2 warm-up 1000B PCM16LE packets");
+        for (size_t i = 0; i < 2u; ++i)
+        {
+            int64_t const now = t0 + static_cast<int64_t>(i) * 5000LL + 8000LL;
+            clkB.store(now, std::memory_order_seq_cst);
+            Require(bridgeB.IngestRemotePacket(0u, pktBuf.data() + i * 1000u, 1000u, now) == MD_OK,
+                "Warm-up IngestRemotePacket failed");
+        }
+
+        // Feed continuous 3 s of 3.0% packet loss (lossPermille=30, jitter below threshold to test loss trigger).
+        uint8_t activeCodec = 99u;
+        Require(bridgeA.ReportPeerNetFeedback(0u, true, 30u, 5000u, t0 + 1000000LL, &activeCodec) == MD_OK,
+            "Initial ReportPeerNetFeedback failed");
+        Require(activeCodec == 0u, "Codec must remain PCM16LE before 3 s hold elapses");
+        Require(bridgeA.ReportPeerNetFeedback(0u, true, 30u, 5000u, t0 + 4000000LL, &activeCodec) == MD_OK,
+            "Post-3s ReportPeerNetFeedback failed");
+        Require(activeCodec == 1u, "Codec must switch to Opus 5ms CELT (1) after 3 s of 3% loss");
+
+        // Push 5 stereo 5 ms blocks and batch-pump Opus + REDUNDANT_PREV packets.
+        for (int64_t blk = 2; blk < 7; ++blk)
+        {
+            int64_t const now = t0 + blk * 5000LL;
+            clkA.store(now + 5000LL, std::memory_order_seq_cst);
+            auto const pcm = nextSine5ms();
+            Require(RustAudioSyncBridge::PushSysCaptureRt(capA, pcm.data(), 240u, now) == 240u,
+                "Opus PushSysCaptureRt failed");
+        }
+        Require(bridgeA.PumpLocalCapturePackets(
+            0u, 1u, pktBuf.data(), pktBuf.size(), pktLens.data(), pktLens.size(), &pktCount, &totalBytes) == MD_OK,
+            "Opus PumpLocalCapturePackets failed");
+        Require(pktCount == 5u, "Expected 5 Opus MDA2 packets from batch pump");
+
+        std::vector<std::vector<uint8_t>> opusPackets;
+        opusPackets.reserve(pktCount);
+        size_t offset = 0u;
+        for (size_t i = 0; i < pktCount; ++i)
+        {
+            size_t const len = static_cast<size_t>(pktLens[i]);
+            Require(len > 42u && len < 270u, "Opus REDUNDANT_PREV packet length must be in (42, 270) bytes");
+            Require(offset + len <= pktBuf.size(), "Packet offset exceeds output buffer");
+            std::vector<uint8_t> pkt(pktBuf.begin() + static_cast<ptrdiff_t>(offset),
+                pktBuf.begin() + static_cast<ptrdiff_t>(offset + len));
+            Require(std::memcmp(pkt.data(), "MDA2", 4u) == 0, "Expected MDA2 magic on Opus packet");
+            Require((pkt[4] & 0x03u) == 1u, "Expected codec_id == Opus (1) in MDA2 header");
+            Require((pkt[30] & 0x04u) != 0u, "Expected SYNC_FLAG_REDUNDANT_PREV bit set on Opus packet");
+            offset += len;
+            opusPackets.push_back(std::move(pkt));
+        }
+        Require(offset == totalBytes, "Sum of packet lengths must equal outTotalBytes");
+
+        // Drop packet #2 deliberately and ingest #0, #1, #3, #4 into bridgeB.
+        for (size_t i = 0; i < opusPackets.size(); ++i)
+        {
+            if (i == 2u)
+            {
+                continue;
+            }
+            int64_t const now = t0 + static_cast<int64_t>(i + 2u) * 5000LL + 8000LL;
+            clkB.store(now, std::memory_order_seq_cst);
+            Require(bridgeB.IngestRemotePacket(0u, opusPackets[i].data(), opusPackets[i].size(), now) == MD_OK,
+                "IngestRemotePacket failed during single-loss Opus recovery");
+        }
+
+        // Render on B and verify clean audible audio without NaN/clipping.
+        std::vector<float> out(240u * 2u, 0.0f);
+        float peak = 0.0f;
+        for (int64_t step = 0; step < 40; ++step)
+        {
+            int64_t const dac = t0 + 20000LL + step * 5000LL;
+            MdRenderResult const r = RustAudioSyncBridge::RenderMixRt(renCtxB, 0u, out.data(), 240u, dac);
+            Require(r.frames_written == 240u, "RenderMixRt frames_written mismatch in Opus recovery test");
+            for (float s : out)
+            {
+                Require(std::isfinite(s) && std::fabs(s) <= 1.0f, "Opus recovered render sample out of range");
+                peak = std::max(peak, std::fabs(s));
+            }
+        }
+        Require(peak > 0.1f, "Expected audible Opus playback on B after single-packet loss recovery");
+    }
 }
 
 int main()
@@ -594,6 +884,7 @@ int main()
         TestRustAudioSyncBridgeZeroEchoLoop();
         TestCascadedRouteGainAndAntiDoubleAttenuation();
         TestClockMdc1ChirpAndMda1HmacParity();
+        TestOpusFallbackCapabilityAndRedundantRecovery();
 
         std::cout << "Rust core smoke tests passed.\n";
         return 0;
