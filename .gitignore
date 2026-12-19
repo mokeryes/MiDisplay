@@ -21,3 +21,7 @@ windows/tools/*.exe
 windows/tools/*.obj
 .vs/
 *.user
+
+# Rust Core
+core-rs/target/
+build/rust-core/

@@ -1,0 +1,55 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/midisplay-proto",
+    "crates/midisplay-crypto",
+    "crates/midisplay-clock",
+    "crates/midisplay-net",
+    "crates/midisplay-audio",
+    "crates/midisplay-display-sync",
+    "crates/midisplay-synergy",
+    "crates/midisplay-runtime",
+    "crates/midisplay-ffi-c",
+    "crates/midisplay-sim",
+]
+exclude = [
+    "crates/midisplay-ffi-ohos",
+    "crates/midisplay-mcp",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.81"
+publish = false
+
+[workspace.dependencies]
+arc-swap = "1"
+bitflags = "2"
+cargo_metadata = "0.19"
+cbindgen = "0.28"
+serde = { version = "1", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+
+midisplay-proto = { path = "crates/midisplay-proto" }
+midisplay-crypto = { path = "crates/midisplay-crypto" }
+midisplay-clock = { path = "crates/midisplay-clock" }
+midisplay-net = { path = "crates/midisplay-net" }
+midisplay-audio = { path = "crates/midisplay-audio" }
+midisplay-display-sync = { path = "crates/midisplay-display-sync" }
+midisplay-synergy = { path = "crates/midisplay-synergy" }
+midisplay-runtime = { path = "crates/midisplay-runtime" }
+midisplay-ffi-c = { path = "crates/midisplay-ffi-c" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+strip = "debuginfo"
