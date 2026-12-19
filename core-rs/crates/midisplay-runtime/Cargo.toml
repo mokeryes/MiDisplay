@@ -11,6 +11,7 @@ workspace = true
 [features]
 default = []
 bundled-aec3 = ["midisplay-audio/bundled-aec3"]
+bundled-opus = ["midisplay-audio/bundled-opus"]
 
 [dependencies]
 arc-swap.workspace = true
