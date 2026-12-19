@@ -1260,9 +1260,9 @@ private struct UIThemeGalleryRootView: View {
         case "warning":
             return (
                 peers: [
-                    UITheme.PeerNodeBadge(peerId: "mac-studio", displayName: "Mac Studio", status: .online, rttMs: 2),
-                    UITheme.PeerNodeBadge(peerId: "win-desk", displayName: "Win Desk", status: .reconnecting, rttMs: nil),
-                    UITheme.PeerNodeBadge(peerId: "mbp-14", displayName: "MacBook Pro", status: .offline, rttMs: nil)
+                    UITheme.PeerNodeBadge(peerId: "host-a", displayName: "主控台 A", status: .online, rttMs: 2),
+                    UITheme.PeerNodeBadge(peerId: "host-b", displayName: "工作站 B", status: .reconnecting, rttMs: nil),
+                    UITheme.PeerNodeBadge(peerId: "host-c", displayName: "便携主机 C", status: .offline, rttMs: nil)
                 ],
                 audio: UITheme.AudioSyncBadge(mode: .sync, delayMs: 38, bluetoothCalibrated: false),
                 agent: UITheme.AgentSessionBadge(sessionId: "ag-042", state: .awaitingReview, summary: "等待用户确认音频路由方案")
@@ -1270,8 +1270,8 @@ private struct UIThemeGalleryRootView: View {
         case "blocked":
             return (
                 peers: [
-                    UITheme.PeerNodeBadge(peerId: "mac-studio", displayName: "Mac Studio", status: .online, rttMs: 3),
-                    UITheme.PeerNodeBadge(peerId: "win-desk", displayName: "Win Desk", status: .offline, rttMs: nil)
+                    UITheme.PeerNodeBadge(peerId: "host-a", displayName: "主控台 A", status: .online, rttMs: 3),
+                    UITheme.PeerNodeBadge(peerId: "host-b", displayName: "工作站 B", status: .offline, rttMs: nil)
                 ],
                 audio: UITheme.AudioSyncBadge(mode: .solo, delayMs: 0, bluetoothCalibrated: true),
                 agent: UITheme.AgentSessionBadge(sessionId: "ag-099", state: .blocked, summary: "受阻：等待辅助功能授权")
@@ -1279,9 +1279,9 @@ private struct UIThemeGalleryRootView: View {
         default:
             return (
                 peers: [
-                    UITheme.PeerNodeBadge(peerId: "mac-studio", displayName: "Mac Studio", status: .online, rttMs: 1),
-                    UITheme.PeerNodeBadge(peerId: "win-desk", displayName: "Win Workstation", status: .online, rttMs: 2),
-                    UITheme.PeerNodeBadge(peerId: "mbp-14", displayName: "MacBook Air", status: .offline, rttMs: nil)
+                    UITheme.PeerNodeBadge(peerId: "host-a", displayName: "主控台 A", status: .online, rttMs: 1),
+                    UITheme.PeerNodeBadge(peerId: "host-b", displayName: "工作站 B", status: .online, rttMs: 2),
+                    UITheme.PeerNodeBadge(peerId: "host-c", displayName: "便携主机 C", status: .offline, rttMs: nil)
                 ],
                 audio: UITheme.AudioSyncBadge(mode: .sync, delayMs: 12, bluetoothCalibrated: true),
                 agent: UITheme.AgentSessionBadge(sessionId: "ag-018", state: .running, summary: "正在同步双端显示布局")

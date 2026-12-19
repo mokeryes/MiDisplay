@@ -3838,9 +3838,8 @@ namespace UIBase
             UITheme::ColorValue barColor;
 
             auto const slots = state_->snapshot.ResolveComponent("Base-11", mask);
-            // Enforce strictly flat rendering regardless of hybrid-neumorphism or shadow settings.
-            auto const relief = UIThemeWin::ResolveHybridRelief(state_->snapshot, slots, true, false);
-            (void)relief;
+            // Enforce strictly flat rendering regardless of hybrid-neumorphism or shadow settings
+            // (never apply tactile/embossed neumorphic shadows to Base-11 progress bars).
 
             bool const hasValidTotal = state_->total.has_value()
                 && std::isfinite(*state_->total) && *state_->total > 0.0;

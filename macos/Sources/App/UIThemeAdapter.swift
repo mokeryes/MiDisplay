@@ -261,7 +261,10 @@ final class UIThemeObservableStore: ObservableObject {
     ) {
         self.isIsolatedPreview = isIsolatedPreview
         let resolvedEnv = initialEnvironment ?? Self.detectDefaultEnvironment()
-        let catalog = Self.makeReadOnlyCatalog(appVersion: resolvedEnv.appVersion)
+        let catalog = Self.makeReadOnlyCatalog(
+            appVersion: resolvedEnv.appVersion,
+            includeWorkingDirectoryFallback: isIsolatedPreview
+        )
         let effectivePersist = isIsolatedPreview ? nil : persistHandler
         let coord = UITheme.Coordinator(
             catalog: catalog,
@@ -462,15 +465,20 @@ final class UIThemeObservableStore: ObservableObject {
         )
     }
 
-    private static func makeReadOnlyCatalog(appVersion: UITheme.SemVer) -> UITheme.Catalog {
+    private static func makeReadOnlyCatalog(
+        appVersion: UITheme.SemVer,
+        includeWorkingDirectoryFallback: Bool
+    ) -> UITheme.Catalog {
         let catalog = UITheme.Catalog.defaultBuiltin()
         var candidateDirs: [URL] = []
         if let bundleThemes = Bundle.main.resourceURL?.appendingPathComponent("themes", isDirectory: true) {
             candidateDirs.append(bundleThemes)
         }
-        let cwdThemes = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
-            .appendingPathComponent("themes", isDirectory: true)
-        candidateDirs.append(cwdThemes)
+        if includeWorkingDirectoryFallback {
+            let cwdThemes = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+                .appendingPathComponent("themes", isDirectory: true)
+            candidateDirs.append(cwdThemes)
+        }
 
         for dir in candidateDirs where FileManager.default.fileExists(atPath: dir.path) {
             _ = catalog.loadDirectory(at: dir, appVersion: appVersion)

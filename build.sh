@@ -168,7 +168,11 @@ if [ -d "themes" ]; then
       mkdir -p "$APP/Contents/Resources/themes/$theme_name"
       cp "$theme_dir/theme.json" "$APP/Contents/Resources/themes/$theme_name/theme.json"
       if [ -d "$theme_dir/assets" ]; then
-        cp -R "$theme_dir/assets" "$APP/Contents/Resources/themes/$theme_name/assets"
+        if find "$theme_dir/assets" \( -type l -o \( -type f -perm +111 \) \) | grep -q .; then
+          echo "❌ 主题资产目录包含禁止的符号链接或可执行文件: $theme_dir/assets" >&2
+          exit 1
+        fi
+        cp -RP "$theme_dir/assets" "$APP/Contents/Resources/themes/$theme_name/assets"
       fi
     fi
   done
