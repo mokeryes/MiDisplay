@@ -26,28 +26,27 @@ struct AudioRouterMatrixView: View {
             let cellWidth = max(28, (rightArea - Self.colGap * CGFloat(hostCount - 1)) / CGFloat(hostCount))
 
             VStack(alignment: .leading, spacing: 6) {
-                // Header Row (48 pt): Axis Label + Host Source Volume Tiles
+                // Header Row (48 pt): Pure-Icon Axis Corner + HostOSLogo Source Volume Tiles
                 HStack(spacing: Self.colGap) {
-                    HStack(spacing: 6) {
+                    ZStack {
                         Image(systemName: "arrow.left.arrow.right")
                             .font(.system(size: 13.5, weight: .semibold))
                             .foregroundStyle(p.titanium)
-                        Text("输出 / 音源")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(p.titanium)
-                            .lineLimit(1)
-                        Spacer(minLength: 0)
                     }
-                    .padding(.leading, 6)
                     .frame(width: leftWidth, height: Self.headHeight)
+                    .contentShape(Rectangle())
+                    .help("行：输出设备 / 列：音源主机")
+                    .accessibilityLabel("行：输出设备，列：音源主机")
 
                     ForEach(hosts) { host in
+                        let os = AudioRouterHelpers.hostOS(for: host)
                         AudioRouterVolTile(
                             label: host.shortName,
                             accessibilityTitle: host.name,
+                            tooltip: "\(host.name) · \(host.muted ? "已静音" : "音源音量 \(host.volume)%")（点击静音，横向拖动调音）",
                             volume: host.volume,
                             muted: host.muted,
-                            style: .matrixHeader,
+                            style: .matrixHeader(os: os),
                             onTapToggleMute: {
                                 coordinator.toggleHostMute(hostId: host.hostId)
                             },
@@ -74,22 +73,29 @@ struct AudioRouterMatrixView: View {
                                 .padding(.vertical, 36)
                         } else {
                             ForEach(Array(groups.enumerated()), id: \.element.id) { gIdx, group in
-                                Text(group.hostTitle)
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(p.titanium)
-                                    .padding(.top, gIdx == 0 ? 0 : 4)
-                                    .padding(.horizontal, 2)
+                                HStack(spacing: 5) {
+                                    HostOSLogo(os: group.hostOS, style: .custom(width: 14), tint: p.titanium)
+                                    Text(group.hostTitle)
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(p.titanium)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.top, gIdx == 0 ? 0 : 4)
+                                .padding(.horizontal, 2)
 
                                 ForEach(group.items) { output in
                                     let routedSet = Set(output.routedHostIds)
                                     let isDisabled = output.isSuspendedByDisconnect && !output.isOnline
+                                    let isMuted = output.muted || output.isSuspendedByDisconnect
 
                                     HStack(spacing: Self.colGap) {
                                         AudioRouterVolTile(
                                             label: output.displayName,
-                                            accessibilityTitle: output.displayName,
+                                            accessibilityTitle: "\(output.hostShortName) \(output.displayName)",
+                                            tooltip: "\(output.hostShortName) · \(output.displayName) · \(isMuted ? "已静音" : "\(output.volume)%")（点击静音，横向拖动调音）",
                                             volume: output.volume,
-                                            muted: output.muted || output.isSuspendedByDisconnect,
+                                            muted: isMuted,
                                             style: .matrixOutput(
                                                 iconName: AudioRouterHelpers.iconName(for: output.kind)
                                             ),
@@ -113,11 +119,20 @@ struct AudioRouterMatrixView: View {
                                                 outputGlobalId: output.globalId,
                                                 hostId: host.hostId
                                             )
+                                            let cellTip: String = {
+                                                if isConnected {
+                                                    return eff > 0
+                                                        ? "\(host.name) → \(output.displayName) · 已接通（有效音量 \(eff)% · 点击断开）"
+                                                        : "\(host.name) → \(output.displayName) · 已接通（静音/0% · 点击断开）"
+                                                }
+                                                return "\(host.name) → \(output.displayName) · 未接通（点击接通）"
+                                            }()
                                             MatrixRouteCell(
                                                 isConnected: isConnected,
                                                 isSilent: eff == 0,
                                                 isDisabled: isDisabled,
-                                                accessibilityLabel: "\(host.name) 至 \(output.displayName)"
+                                                accessibilityLabel: "\(host.name) 至 \(output.displayName)",
+                                                tooltip: cellTip
                                             ) {
                                                 coordinator.toggleOutputHostRoute(
                                                     outputGlobalId: output.globalId,
@@ -146,6 +161,7 @@ private struct MatrixRouteCell: View {
     let isSilent: Bool
     let isDisabled: Bool
     let accessibilityLabel: String
+    let tooltip: String
     let action: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -189,6 +205,7 @@ private struct MatrixRouteCell: View {
         .buttonStyle(.plain)
         .disabled(isDisabled)
         .onHover { hovering = $0 }
+        .help(tooltip)
         .accessibilityLabel(accessibilityLabel)
         .accessibilityAddTraits(isConnected ? .isSelected : [])
     }

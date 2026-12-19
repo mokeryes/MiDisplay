@@ -23,7 +23,7 @@ struct AudioRouterDialView: View {
         let compactChannels = coordinator.hosts.count >= 3
 
         VStack(spacing: 9) {
-            // 1. Top Press-and-Drag Output Device Dock (Grouped by Physical Host + 1pt Separator)
+            // 1. Top Press-and-Drag Output Device Dock (Grouped by Physical Host + Optional < / > Arrows)
             PressDragDialDock(
                 groups: groups,
                 focusedOutputId: focusedOutput?.globalId,
@@ -33,7 +33,7 @@ struct AudioRouterDialView: View {
                 }
             )
 
-            // 2. Center 168×168 Precision Monochrome Rotary Knob + ±1% Trim Buttons
+            // 2. Center 168×168 Precision Monochrome Circular Rotary Knob + ±1% Trim Buttons
             ZStack {
                 if let output = focusedOutput {
                     let isDisabled = output.isSuspendedByDisconnect && !output.isOnline
@@ -42,7 +42,7 @@ struct AudioRouterDialView: View {
                     HStack {
                         DialTrimCircleButton(
                             systemName: "minus",
-                            label: "减小音量",
+                            label: "减小音量 1%",
                             isDisabled: isDisabled
                         ) {
                             coordinator.commitOutputVolume(
@@ -56,7 +56,7 @@ struct AudioRouterDialView: View {
 
                         DialTrimCircleButton(
                             systemName: "plus",
-                            label: "增大音量",
+                            label: "增大音量 1%",
                             isDisabled: isDisabled
                         ) {
                             coordinator.commitOutputVolume(
@@ -69,6 +69,8 @@ struct AudioRouterDialView: View {
 
                     AudioRouterRotaryKnob(
                         outputName: output.displayName,
+                        hostShortName: output.hostShortName,
+                        iconName: AudioRouterHelpers.iconName(for: output.kind),
                         volume: output.volume,
                         muted: isMuted,
                         isDisabled: isDisabled,
@@ -92,7 +94,7 @@ struct AudioRouterDialView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .frame(minHeight: 178)
 
-            // 3. Bottom Per-Host Source Volume + Route Switch Channels
+            // 3. Bottom Per-Host Source Volume (HostOSLogo + %) + Route Switch Channels
             if !coordinator.hosts.isEmpty {
                 HStack(spacing: 6) {
                     ForEach(coordinator.hosts) { host in
@@ -105,16 +107,18 @@ struct AudioRouterDialView: View {
                             )
                         } ?? 0
                         let routeDisabled = (output == nil) || (output?.isSuspendedByDisconnect == true && output?.isOnline == false)
+                        let hostOS = AudioRouterHelpers.hostOS(for: host)
 
                         HStack(spacing: 3) {
                             AudioRouterVolTile(
                                 label: host.shortName,
                                 accessibilityTitle: host.name,
+                                tooltip: "\(host.name) · \(host.muted ? "已静音" : "音源音量 \(host.volume)%")（点击静音，横向拖动调音）",
                                 volume: host.volume,
                                 muted: host.muted,
                                 style: compactChannels
-                                    ? .compactVertical
-                                    : .inline(iconName: nil, useSolidBackground: true),
+                                    ? .hostCompactVertical(os: hostOS)
+                                    : .hostInline(os: hostOS, useSolidBackground: true),
                                 onTapToggleMute: {
                                     coordinator.toggleHostMute(hostId: host.hostId)
                                 },
@@ -131,7 +135,8 @@ struct AudioRouterDialView: View {
                                 isSilent: eff == 0,
                                 isCompact: compactChannels,
                                 isDisabled: routeDisabled,
-                                accessibilityLabel: "\(host.name) 至 \(output?.displayName ?? "")"
+                                accessibilityLabel: "\(host.name) 至 \(output?.displayName ?? "")",
+                                tooltip: "\(host.name) → \(output?.displayName ?? "当前输出")（\(isConnected ? "已接通，点击断开" : "未接通，点击接通")）"
                             ) {
                                 if let outId = output?.globalId {
                                     coordinator.toggleOutputHostRoute(
@@ -165,7 +170,7 @@ struct AudioRouterDialView: View {
     }
 }
 
-// MARK: - Top Press-and-Drag Dock (Grouped by Physical Host)
+// MARK: - Top Press-and-Drag Dock (Grouped by Physical Host + Left/Right Pagination Arrows)
 
 private struct PressDragDialDock: View {
     let groups: [AudioRouterOutputHostGroup]
@@ -175,15 +180,18 @@ private struct PressDragDialDock: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var scrollOffset: CGFloat = 0
     @State private var dragStartOffset: CGFloat = 0
     @State private var wasDragging = false
 
-    private static let itemWidth: CGFloat = 78
+    private static let itemWidth: CGFloat = 56
     private static let itemHeight: CGFloat = 44
     private static let gap: CGFloat = 4
     private static let sepTotalWidth: CGFloat = 5 // 1pt bar + 2pt horizontal margins each side
+    private static let arrowButtonWidth: CGFloat = 24
+    private static let arrowGap: CGFloat = 4
 
     private struct DockHitRange {
         let globalId: String
@@ -217,65 +225,110 @@ private struct PressDragDialDock: View {
     var body: some View {
         let p = AudioRouterPalette(colorScheme: colorScheme, contrast: colorContrast)
         let metrics = layoutMetrics
+        let step = Self.itemWidth + Self.gap
 
         GeometryReader { geo in
-            let innerWidth = max(1, geo.size.width - 8)
-            let maxOffset = max(0, metrics.totalWidth - innerWidth)
+            let fullInnerWidth = max(1, geo.size.width - 8)
+            let needsArrows = metrics.totalWidth > fullInnerWidth + 1
+            let viewportWidth = needsArrows
+                ? max(1, fullInnerWidth - (Self.arrowButtonWidth + Self.arrowGap) * 2)
+                : fullInnerWidth
+            let maxOffset = max(0, metrics.totalWidth - viewportWidth)
             let clampedOffset = min(max(scrollOffset, 0), maxOffset)
+            let canScrollLeft = clampedOffset > 1
+            let canScrollRight = clampedOffset < maxOffset - 1
 
-            HStack(spacing: Self.gap) {
-                ForEach(Array(groups.enumerated()), id: \.element.id) { gIdx, group in
-                    if gIdx > 0 && !group.items.isEmpty {
-                        Rectangle()
-                            .fill(p.hairStrong)
-                            .frame(width: 1, height: 30)
-                            .padding(.horizontal, 2)
-                    }
-
-                    ForEach(group.items) { item in
-                        let chosen = (item.globalId == focusedOutputId)
-                        let live = isOutputLive(item.globalId)
-                        DialDockItemView(
-                            output: item,
-                            isChosen: chosen,
-                            isLive: live
-                        )
-                        .frame(width: Self.itemWidth, height: Self.itemHeight)
-                    }
-                }
-            }
-            .offset(x: -clampedOffset)
-            .frame(width: innerWidth, height: Self.itemHeight, alignment: .leading)
-            .clipped()
-            .padding(4)
-            .background(p.tile, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        guard maxOffset > 0 else { return }
-                        let dx = value.translation.width
-                        if !wasDragging && abs(dx) >= 4 {
-                            wasDragging = true
-                            dragStartOffset = clampedOffset
-                        }
-                        if wasDragging {
-                            scrollOffset = min(max(dragStartOffset - dx, 0), maxOffset)
-                        }
-                    }
-                    .onEnded { value in
-                        let didDrag = wasDragging
-                        wasDragging = false
-                        if didDrag {
-                            scrollOffset = min(max(dragStartOffset - value.translation.width, 0), maxOffset)
+            HStack(spacing: Self.arrowGap) {
+                if needsArrows {
+                    DialDockArrowButton(
+                        systemName: "chevron.left",
+                        tooltip: "查看左侧隐藏设备",
+                        isDisabled: !canScrollLeft
+                    ) {
+                        let next = max(0, clampedOffset - step)
+                        if reduceMotion {
+                            scrollOffset = next
                         } else {
-                            let hitX = (value.location.x - 4) + clampedOffset
-                            if let hit = metrics.ranges.first(where: { hitX >= $0.minX && hitX <= $0.maxX }) {
-                                onSelectOutput(hit.globalId)
+                            withAnimation(.easeOut(duration: 0.20)) {
+                                scrollOffset = next
                             }
                         }
                     }
-            )
+                }
+
+                HStack(spacing: Self.gap) {
+                    ForEach(Array(groups.enumerated()), id: \.element.id) { gIdx, group in
+                        if gIdx > 0 && !group.items.isEmpty {
+                            Rectangle()
+                                .fill(p.hairStrong)
+                                .frame(width: 1, height: 28)
+                                .padding(.horizontal, 2)
+                        }
+
+                        ForEach(group.items) { item in
+                            let chosen = (item.globalId == focusedOutputId)
+                            let live = isOutputLive(item.globalId)
+                            DialDockItemView(
+                                output: item,
+                                hostOS: group.hostOS,
+                                isChosen: chosen,
+                                isLive: live
+                            )
+                            .frame(width: Self.itemWidth, height: Self.itemHeight)
+                        }
+                    }
+                }
+                .offset(x: -clampedOffset)
+                .frame(width: viewportWidth, height: Self.itemHeight, alignment: .leading)
+                .clipped()
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            guard maxOffset > 0 else { return }
+                            let dx = value.translation.width
+                            if !wasDragging && abs(dx) >= 4 {
+                                wasDragging = true
+                                dragStartOffset = clampedOffset
+                            }
+                            if wasDragging {
+                                scrollOffset = min(max(dragStartOffset - dx, 0), maxOffset)
+                            }
+                        }
+                        .onEnded { value in
+                            let didDrag = wasDragging
+                            wasDragging = false
+                            if didDrag {
+                                scrollOffset = min(max(dragStartOffset - value.translation.width, 0), maxOffset)
+                            } else {
+                                let hitX = value.location.x + clampedOffset
+                                if let hit = metrics.ranges.first(where: { hitX >= $0.minX && hitX <= $0.maxX }) {
+                                    onSelectOutput(hit.globalId)
+                                }
+                            }
+                        }
+                )
+
+                if needsArrows {
+                    DialDockArrowButton(
+                        systemName: "chevron.right",
+                        tooltip: "查看右侧隐藏设备",
+                        isDisabled: !canScrollRight
+                    ) {
+                        let next = min(maxOffset, clampedOffset + step)
+                        if reduceMotion {
+                            scrollOffset = next
+                        } else {
+                            withAnimation(.easeOut(duration: 0.20)) {
+                                scrollOffset = next
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(4)
+            .frame(width: geo.size.width, height: 52, alignment: .leading)
+            .background(p.tile, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .onChange(of: metrics.totalWidth) { _ in
                 if scrollOffset > maxOffset {
                     scrollOffset = maxOffset
@@ -286,8 +339,46 @@ private struct PressDragDialDock: View {
     }
 }
 
+private struct DialDockArrowButton: View {
+    let systemName: String
+    let tooltip: String
+    let isDisabled: Bool
+    let action: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
+    @State private var hovering = false
+
+    var body: some View {
+        let p = AudioRouterPalette(colorScheme: colorScheme, contrast: colorContrast)
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(p.ink)
+                .frame(width: 24, height: 44)
+                .background(
+                    hovering && !isDisabled ? p.surfaceSolid : p.surfaceSolid.opacity(0.62),
+                    in: shape
+                )
+                .overlay {
+                    shape.strokeBorder(p.hairline, lineWidth: 0.5)
+                }
+                .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .opacity(isDisabled ? 0.28 : 1.0)
+        .onHover { hovering = $0 }
+        .help(tooltip)
+        .accessibilityLabel(tooltip)
+    }
+}
+
 private struct DialDockItemView: View {
     let output: AudioMixerOutputRow
+    let hostOS: ConnectedHostOS
     let isChosen: Bool
     let isLive: Bool
 
@@ -298,24 +389,20 @@ private struct DialDockItemView: View {
     var body: some View {
         let p = AudioRouterPalette(colorScheme: colorScheme, contrast: colorContrast)
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let fgColor = isChosen ? p.ink : p.titanium
+        let isMuted = output.muted || output.isSuspendedByDisconnect
 
-        VStack(spacing: 2) {
-            Image(systemName: AudioRouterHelpers.iconName(for: output.kind))
-                .font(.system(size: 14, weight: .medium))
-            HStack(spacing: 4) {
-                if isLive {
-                    Circle()
-                        .fill(p.jade)
-                        .frame(width: 5, height: 5)
-                }
-                Text(output.displayName)
-                    .font(.system(size: 12, weight: .semibold))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
+        VStack(spacing: 4) {
+            Image(systemName: isMuted ? "speaker.slash" : AudioRouterHelpers.iconName(for: output.kind))
+                .font(.system(size: 16.5, weight: .medium))
+                .foregroundStyle(isMuted ? p.titanium2 : fgColor)
+
+            HostOSLogo(
+                os: hostOS,
+                style: .custom(width: 14),
+                tint: isChosen ? p.titanium : p.titanium2
+            )
         }
-        .foregroundStyle(isChosen ? p.ink : p.titanium)
-        .padding(.horizontal, 6)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
             if isChosen {
@@ -326,15 +413,28 @@ private struct DialDockItemView: View {
                 shape.fill(p.tileHover)
             }
         }
+        .overlay(alignment: .topTrailing) {
+            if isLive {
+                Circle()
+                    .fill(p.jade)
+                    .frame(width: 5.5, height: 5.5)
+                    .padding(.top, 5)
+                    .padding(.trailing, 5)
+            }
+        }
         .onHover { hovering = $0 }
-        .help("\(output.hostShortName) · \(output.displayName)")
+        .help("\(output.hostShortName) · \(output.displayName)（\(isMuted ? "已静音" : "\(output.volume)%")）")
+        .accessibilityLabel("\(output.hostShortName) \(output.displayName)")
+        .accessibilityValue(isMuted ? "静音" : "\(output.volume)%")
     }
 }
 
-// MARK: - Precision 168×168 Monochrome Rotary Knob (71 Radial Ticks)
+// MARK: - Precision 168×168 Monochrome Circular Rotary Knob (71 Radial Ticks + Polar-Angle Drag)
 
 private struct AudioRouterRotaryKnob: View {
     let outputName: String
+    let hostShortName: String
+    let iconName: String
     let volume: Int
     let muted: Bool
     let isDisabled: Bool
@@ -348,8 +448,12 @@ private struct AudioRouterRotaryKnob: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var wasDragging = false
-    @State private var lockedAxis: Axis? = nil
-    @State private var dragStartVolume: Int? = nil
+    @State private var dragStartPoint: CGPoint? = nil
+    @State private var exactVolume: Double = 0
+    @State private var lastAngleDeg: Double? = nil
+
+    private static let centerX: Double = 84.0
+    private static let centerY: Double = 84.0
 
     var body: some View {
         let p = AudioRouterPalette(colorScheme: colorScheme, contrast: colorContrast)
@@ -438,8 +542,8 @@ private struct AudioRouterRotaryKnob: View {
                     value: angleDeg
                 )
 
-                // Center Readout
-                VStack(spacing: 1) {
+                // Center Readout (Big Tabular % + Compact Device Icon)
+                VStack(spacing: 3) {
                     HStack(alignment: .firstTextBaseline, spacing: 1) {
                         Text("\(clampedVol)")
                             .font(.system(size: 30, weight: .semibold).monospacedDigit())
@@ -449,12 +553,9 @@ private struct AudioRouterRotaryKnob: View {
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(muted ? p.titanium2 : p.ink)
                     }
-                    Text(muted ? "静音" : outputName)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(p.titanium)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .frame(maxWidth: 94)
+                    Image(systemName: muted ? "speaker.slash" : iconName)
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(muted ? p.titanium2 : p.titanium)
                 }
             }
             .frame(width: 122, height: 122)
@@ -468,52 +569,72 @@ private struct AudioRouterRotaryKnob: View {
         .opacity(isDisabled ? 0.5 : 1.0)
         .contentShape(Circle())
         .gesture(
-            DragGesture(minimumDistance: 0)
+            DragGesture(minimumDistance: 0, coordinateSpace: .local)
                 .onChanged { value in
                     guard !isDisabled else { return }
-                    if dragStartVolume == nil {
-                        dragStartVolume = clampedVol
+                    let pt = value.location
+                    if dragStartPoint == nil {
+                        dragStartPoint = pt
+                        exactVolume = Double(clampedVol)
+                        lastAngleDeg = nil
                     }
-                    let dx = Double(value.translation.width)
-                    let dy = Double(-value.translation.height)
-                    if !wasDragging && hypot(dx, dy) >= 4.0 {
+                    let startPt = dragStartPoint ?? pt
+                    let moveDist = hypot(Double(pt.x - startPt.x), Double(pt.y - startPt.y))
+                    if !wasDragging && moveDist >= 4.0 {
                         wasDragging = true
-                        lockedAxis = abs(dx) > abs(dy) ? .horizontal : .vertical
                         onDragBegin()
                     }
                     if wasDragging {
-                        let delta = (lockedAxis == .horizontal ? dx : dy) / 1.5
-                        let nextVol = max(0, min(100, Int((Double(dragStartVolume ?? clampedVol) + delta).rounded())))
-                        onPreviewVolume(nextVol)
+                        let radius = hypot(Double(pt.x) - Self.centerX, Double(pt.y) - Self.centerY)
+                        guard radius >= AudioRotaryKnobMath.minCenterRadiusPt else {
+                            return
+                        }
+                        let curAngle = AudioRotaryKnobMath.polarAngleDegrees(
+                            x: Double(pt.x),
+                            y: Double(pt.y),
+                            centerX: Self.centerX,
+                            centerY: Self.centerY
+                        )
+                        if let prevAngle = lastAngleDeg {
+                            let delta = AudioRotaryKnobMath.unwrapAngleDeltaDegrees(
+                                from: prevAngle,
+                                to: curAngle
+                            )
+                            exactVolume = AudioRotaryKnobMath.applyAngularDelta(
+                                currentExactVolume: exactVolume,
+                                deltaDegrees: delta
+                            )
+                            lastAngleDeg = curAngle
+                            onPreviewVolume(Int(exactVolume.rounded()))
+                        } else {
+                            // Zero-jump anchor on first point outside center deadzone after drag threshold
+                            lastAngleDeg = curAngle
+                        }
                     }
                 }
-                .onEnded { value in
+                .onEnded { _ in
                     guard !isDisabled else {
                         wasDragging = false
-                        lockedAxis = nil
-                        dragStartVolume = nil
+                        dragStartPoint = nil
+                        lastAngleDeg = nil
                         return
                     }
                     let didDrag = wasDragging
-                    let axis = lockedAxis
-                    let startV = Double(dragStartVolume ?? clampedVol)
+                    let finalVol = max(0, min(100, Int(exactVolume.rounded())))
                     wasDragging = false
-                    lockedAxis = nil
-                    dragStartVolume = nil
+                    dragStartPoint = nil
+                    lastAngleDeg = nil
 
                     if didDrag {
-                        let dx = Double(value.translation.width)
-                        let dy = Double(-value.translation.height)
-                        let delta = (axis == .horizontal ? dx : dy) / 1.5
-                        let finalVol = max(0, min(100, Int((startV + delta).rounded())))
                         onCommitVolume(finalVol)
                     } else {
                         onTapToggleMute()
                     }
                 }
         )
+        .help("\(hostShortName) · \(outputName)（\(muted ? "已静音" : "\(clampedVol)%") · 按住绕圆心旋转调音，单击静音）")
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(outputName)
+        .accessibilityLabel("\(hostShortName) \(outputName)")
         .accessibilityValue(muted ? "静音，\(clampedVol)%" : "\(clampedVol)%")
         .accessibilityAddTraits(.isButton)
     }
@@ -546,6 +667,7 @@ private struct DialTrimCircleButton: View {
         .disabled(isDisabled)
         .opacity(isDisabled ? 0.42 : 1.0)
         .onHover { hovering = $0 }
+        .help(label)
         .accessibilityLabel(label)
     }
 }
@@ -556,6 +678,7 @@ private struct DialChannelRouteSwitch: View {
     let isCompact: Bool
     let isDisabled: Bool
     let accessibilityLabel: String
+    let tooltip: String
     let action: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -590,6 +713,7 @@ private struct DialChannelRouteSwitch: View {
         .disabled(isDisabled)
         .opacity(isDisabled ? 0.45 : 1.0)
         .onHover { hovering = $0 }
+        .help(tooltip)
         .accessibilityLabel(accessibilityLabel)
         .accessibilityAddTraits(isConnected ? .isSelected : [])
     }
