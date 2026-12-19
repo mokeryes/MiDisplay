@@ -28,6 +28,9 @@ public:
         std::function<void(TrayProtocol::Command, int)> postCommand;
         std::function<void()> returnToQuickPanel;
         std::function<void()> openLegacyMonitorsPane;
+        std::function<bool(UITransition::Page)> isPageMigrated;
+        std::function<bool()> canGoBack;
+        std::function<bool()> canGoForward;
     };
 
     UIP3ControlCenterWindow(
@@ -43,6 +46,7 @@ public:
 
     void PresentRoute(UITransition::Route const& route, UITransition::Summary const& summary, uint64_t revision);
     void ApplyState(UITransition::Summary const& summary, uint64_t revision, bool dragInterrupted = false);
+    void RefreshToolbar();
     void Show();
     void Hide();
     bool IsVisible() const;
@@ -84,6 +88,10 @@ private:
 
     winrt::Microsoft::UI::Xaml::Window m_window{ nullptr };
     winrt::Microsoft::UI::Windowing::AppWindow m_appWindow{ nullptr };
+    winrt::event_token m_closingToken{};
+    winrt::event_token m_actualThemeChangedToken{};
+    winrt::event_token m_loadedToken{};
+    winrt::event_token m_previewKeyDownToken{};
     HWND m_hwnd{ nullptr };
 
     // Root chrome

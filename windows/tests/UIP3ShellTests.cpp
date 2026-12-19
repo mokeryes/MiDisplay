@@ -727,6 +727,111 @@ namespace
             REQUIRE(BrightnessFlowController::WheelStep(true) == 1);
         }
     }
+
+    // =========================================================================
+    // 6. Wave 4 Regressions: P0-1 Target-Identity Brightness Payload & P1-2/3 History Accessors
+    // =========================================================================
+    void TestWave4TargetBrightnessPayloadAndHistory()
+    {
+        // P0-1: SetBrightnessByTargetPayload POD invariants & capacity
+        static_assert(TrayProtocol::SetBrightnessByTargetId == 5);
+        static_assert(std::is_trivially_copyable_v<TrayProtocol::SetBrightnessByTargetPayload>);
+        static_assert(std::is_standard_layout_v<TrayProtocol::SetBrightnessByTargetPayload>);
+
+        TrayProtocol::SetBrightnessByTargetPayload payload{};
+        REQUIRE(payload.value == 0);
+        REQUIRE(!payload.isPreview);
+        REQUIRE(payload.targetId[0] == L'\0');
+
+        std::wstring maxExternalId = L"external:" + std::wstring(158, L'K');
+        REQUIRE(maxExternalId.size() == 167);
+        REQUIRE(maxExternalId.size() + 1 <= std::size(payload.targetId));
+        CopyWide(payload.targetId, maxExternalId);
+        REQUIRE(UITransition::Text(payload.targetId) == maxExternalId);
+
+        std::wstring maxBuiltinId = L"builtin:" + std::wstring(158, L'B');
+        REQUIRE(maxBuiltinId.size() + 1 <= std::size(payload.targetId));
+        CopyWide(payload.targetId, maxBuiltinId);
+        REQUIRE(UITransition::Text(payload.targetId) == maxBuiltinId);
+
+        // P1-2 / P1-3: Store::CanGoBack(), CanGoForward(), PeekBackRaw(), PeekForwardRaw()
+        using namespace UITransition;
+        Store store(77);
+        Summary sumWithA;
+        sumWithA.screens.push_back(Screen{L"smart:A", L"Monitor A", true, 50, false});
+        sumWithA.selected = L"smart:A";
+        REQUIRE(store.Receive(sumWithA, 77, 1));
+
+        // Empty history
+        REQUIRE(!store.CanGoBack());
+        REQUIRE(!store.CanGoForward());
+        REQUIRE(!store.PeekBackRaw().has_value());
+        REQUIRE(!store.PeekForwardRaw().has_value());
+
+        auto acceptAll = [](Action const&) { return true; };
+
+        // Home -> Display(smart:A) -> Theme
+        REQUIRE(store.Dispatch(store.Issue({Kind::Open, Route{Page::Display, L"smart:A"}}), acceptAll) == Result::Accepted);
+        REQUIRE(store.CanGoBack());
+        REQUIRE(!store.CanGoForward());
+        REQUIRE(store.PeekBackRaw() == Route{Page::Home});
+
+        REQUIRE(store.Dispatch(store.Issue({Kind::Open, Route{Page::Theme}}), acceptAll) == Result::Accepted);
+        REQUIRE(store.CanGoBack());
+        REQUIRE(!store.CanGoForward());
+        REQUIRE(store.PeekBackRaw() == (Route{Page::Display, L"smart:A"}));
+
+        // Back to Display(smart:A)
+        REQUIRE(store.Dispatch(store.Issue({Kind::Back}), acceptAll) == Result::Accepted);
+        REQUIRE(store.Current() == (Route{Page::Display, L"smart:A"}));
+        REQUIRE(store.CanGoBack());
+        REQUIRE(store.CanGoForward());
+        REQUIRE(store.PeekBackRaw() == Route{Page::Home});
+        REQUIRE(store.PeekForwardRaw() == Route{Page::Theme});
+
+        // Forward back to Theme
+        REQUIRE(store.Dispatch(store.Issue({Kind::Forward}), acceptAll) == Result::Accepted);
+        REQUIRE(store.Current() == Route{Page::Theme});
+        REQUIRE(store.CanGoBack());
+        REQUIRE(!store.CanGoForward());
+
+        // D09 skip-duplicate degradation test:
+        // Build history: Display(L"") -> Display(smart:A) [current = Display(L"")] after A unplugs!
+        Store storeD09(88);
+        REQUIRE(storeD09.Receive(sumWithA, 88, 1));
+        // Open Display(L"") -> past = [Home], current = Display(L"")
+        REQUIRE(storeD09.Dispatch(storeD09.Issue({Kind::Open, Route{Page::Display}}), acceptAll) == Result::Accepted);
+        // Open Display(smart:A) -> past = [Home, Display(L"")], current = Display(smart:A)
+        REQUIRE(storeD09.Dispatch(storeD09.Issue({Kind::Open, Route{Page::Display, L"smart:A"}}), acceptAll) == Result::Accepted);
+        // Open Display(L"") again -> past = [Home, Display(L""), Display(smart:A)], current = Display(L"")
+        REQUIRE(storeD09.Dispatch(storeD09.Issue({Kind::Open, Route{Page::Display}}), acceptAll) == Result::Accepted);
+
+        // Now unplug smart:A! Both Display(smart:A) and Display(L"") normalize to Display(L"") == current_!
+        // PeekBackRaw() / CanGoBack() must skip both duplicates and find Home!
+        Summary emptySum;
+        REQUIRE(storeD09.Receive(emptySum, 88, 2));
+        REQUIRE(storeD09.CanGoBack());
+        REQUIRE(storeD09.PeekBackRaw() == Route{Page::Home});
+        REQUIRE(storeD09.Dispatch(storeD09.Issue({Kind::Back}), acceptAll) == Result::Accepted);
+        REQUIRE(storeD09.Current() == Route{Page::Home});
+        REQUIRE(!storeD09.CanGoBack());
+        REQUIRE(storeD09.CanGoForward());
+        REQUIRE(storeD09.PeekForwardRaw() == Route{Page::Display});
+
+        // Now test when ALL entries in past_ degrade to current_ (only Display(smart:A) -> Display(L"") with no Home):
+        Store storeOnlyDup(99);
+        REQUIRE(storeOnlyDup.Receive(sumWithA, 99, 1));
+        REQUIRE(storeOnlyDup.Dispatch(storeOnlyDup.Issue({Kind::Open, Route{Page::Display, L"smart:A"}}), acceptAll) == Result::Accepted);
+        // Back to Home so future = [Display(smart:A)], then unplug smart:A
+        REQUIRE(storeOnlyDup.Dispatch(storeOnlyDup.Issue({Kind::Back}), acceptAll) == Result::Accepted);
+        REQUIRE(storeOnlyDup.Receive(emptySum, 99, 2));
+        // PeekForwardRaw preserves raw missing object ("smart:A") so caller can emit missing-target notice!
+        REQUIRE(storeOnlyDup.CanGoForward());
+        REQUIRE(storeOnlyDup.PeekForwardRaw() == (Route{Page::Display, L"smart:A"}));
+        REQUIRE(storeOnlyDup.Dispatch(storeOnlyDup.Issue({Kind::Forward}), acceptAll) == Result::Accepted);
+        REQUIRE(storeOnlyDup.Current() == Route{Page::Display});
+        REQUIRE(!storeOnlyDup.CanGoForward());
+    }
 } // namespace
 
 int main()
@@ -736,6 +841,7 @@ int main()
     TestP3PolicyAndSelectScreen();
     TestShell01To07AndEsc();
     TestT03HotplugIdentityLock();
+    TestWave4TargetBrightnessPayloadAndHistory();
     std::cout << "UIP3Shell C++20 tests passed (" << g_checks << " checks)\n";
     return 0;
 }

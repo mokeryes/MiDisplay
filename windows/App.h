@@ -55,6 +55,7 @@ private:
     std::optional<int> FindMonitorIndexForId(std::wstring const& id) const;
     bool MatchesCurrentTargetId(std::wstring const& id) const;
     bool SelectScreenById(std::wstring const& id);
+    bool SendBrightnessByTargetId(std::wstring const& id, int value, bool isPreview);
     void PreviewBrightnessForId(std::wstring const& id, int value);
     void OpenLegacySettingsPane(UITransition::Pane pane);
     void OpenP3ControlCenterNormal();
@@ -94,6 +95,8 @@ private:
     UIP3Shell::BrightnessFlowController m_p3BrightnessFlow{};
     UIP3Shell::QuickPanelSession m_p3QuickSession{};
     UIP3Shell::ControlCenterNavState m_p3NavState{};
+    bool m_isHistoryStep{ false };
+    std::optional<UITransition::Route> m_pendingHistoryRawRoute;
     bool m_p3PreferBuiltinSelected{ false };
     std::wstring m_p3BuiltinId;
     ULONGLONG m_p3LastPreviewTick{ 0 };

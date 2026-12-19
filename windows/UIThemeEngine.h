@@ -3636,8 +3636,16 @@ namespace UITheme
         {
             availability_ = RangeAvailability::Unknown;
             confirmedValue_.reset();
-            if (!dragging_) draftValue_.reset();
             enabled_ = enabled;
+            if (!enabled_)
+            {
+                dragging_ = false;
+                draftValue_.reset();
+            }
+            else if (!dragging_)
+            {
+                draftValue_.reset();
+            }
             pending_ = false;
         }
 

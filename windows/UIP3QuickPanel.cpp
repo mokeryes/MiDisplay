@@ -107,11 +107,44 @@ UIP3QuickPanel::UIP3QuickPanel(
 
 UIP3QuickPanel::~UIP3QuickPanel()
 {
-    *m_alive = false;
+    if (m_alive) *m_alive = false;
+    try
+    {
+        if (m_root && m_previewKeyDownToken.value)
+        {
+            m_root.PreviewKeyDown(m_previewKeyDownToken);
+            m_previewKeyDownToken = {};
+        }
+        if (m_window && m_activatedToken.value)
+        {
+            m_window.Activated(m_activatedToken);
+            m_activatedToken = {};
+        }
+        if (m_appWindow && m_closingToken.value)
+        {
+            m_appWindow.Closing(m_closingToken);
+            m_closingToken = {};
+        }
+    }
+    catch (...) {}
+
     if (m_hwnd)
     {
         RemoveWindowSubclass(m_hwnd, &UIP3QuickPanel::FrameSubclassProc, 1);
+        m_hwnd = nullptr;
     }
+
+    try
+    {
+        if (m_window)
+        {
+            m_window.Close();
+            m_window = nullptr;
+        }
+    }
+    catch (...) {}
+    m_appWindow = nullptr;
+    m_root = nullptr;
 }
 
 LRESULT CALLBACK UIP3QuickPanel::FrameSubclassProc(
@@ -160,11 +193,13 @@ void UIP3QuickPanel::SetupWindow()
     COLORREF borderColor = DWMWA_COLOR_NONE;
     DwmSetWindowAttribute(m_hwnd, DWMWA_BORDER_COLOR, &borderColor, sizeof(borderColor));
 
-    m_appWindow.Closing([this](auto const&, AppWindowClosingEventArgs const& args) {
+    m_closingToken = m_appWindow.Closing([this, alive = m_alive](auto const&, AppWindowClosingEventArgs const& args) {
+        if (!alive || !*alive) return;
         args.Cancel(true);
         HidePanel();
     });
-    m_window.Activated([this](auto const&, WindowActivatedEventArgs const& args) {
+    m_activatedToken = m_window.Activated([this, alive = m_alive](auto const&, WindowActivatedEventArgs const& args) {
+        if (!alive || !*alive) return;
         if (args.WindowActivationState() == WindowActivationState::Deactivated && !DebugNoAutoHide())
         {
             HidePanel();
@@ -235,7 +270,8 @@ void UIP3QuickPanel::BuildUi()
     refreshOpts.minHeight = 30.0;
     refreshOpts.accessibleName = L"刷新状态";
     refreshOpts.tooltip = L"刷新设备与显示状态";
-    refreshOpts.onClick = [this] {
+    refreshOpts.onClick = [this, alive = m_alive] {
+        if (!alive || !*alive) return;
         if (m_callbacks.dispatchUI)
         {
             m_callbacks.dispatchUI({ UITransition::Kind::Refresh });
@@ -252,7 +288,8 @@ void UIP3QuickPanel::BuildUi()
     ccOpts.minHeight = 30.0;
     ccOpts.accessibleName = L"打开控制中心";
     ccOpts.tooltip = L"打开 MiDisplay 控制中心";
-    ccOpts.onClick = [this] {
+    ccOpts.onClick = [this, alive = m_alive] {
+        if (!alive || !*alive) return;
         HidePanel();
         if (m_callbacks.openControlCenter)
         {
@@ -280,7 +317,8 @@ void UIP3QuickPanel::BuildUi()
         tabOpts.items.push_back(std::move(item));
     }
     tabOpts.selectedIds = { QuickTabIdUtf8(m_session.ActiveTab()) };
-    tabOpts.onSelectionRequested = [this](std::string const& id, bool desired) {
+    tabOpts.onSelectionRequested = [this, alive = m_alive](std::string const& id, bool desired) {
+        if (!alive || !*alive) return;
         if (!desired) return;
         if (m_session.SelectTab(ParseQuickTabUtf8(id)))
         {
@@ -363,7 +401,8 @@ void UIP3QuickPanel::BuildUi()
     calOpts.variant = UIBase::Base02Variant::Outlined;
     calOpts.minHeight = 30.0;
     calOpts.accessibleName = L"开始或退出实屏校准";
-    calOpts.onClick = [this] {
+    calOpts.onClick = [this, alive = m_alive] {
+        if (!alive || !*alive) return;
         if (m_callbacks.postCommand)
         {
             m_callbacks.postCommand(
@@ -383,7 +422,8 @@ void UIP3QuickPanel::BuildUi()
     quitOpts.minHeight = 30.0;
     quitOpts.accessibleName = L"退出 MiDisplay";
     quitOpts.tooltip = L"安全恢复屏幕状态并退出 MiDisplay";
-    quitOpts.onClick = [this] {
+    quitOpts.onClick = [this, alive = m_alive] {
+        if (!alive || !*alive) return;
         HidePanel();
         if (m_callbacks.requestExit)
         {
@@ -402,7 +442,8 @@ void UIP3QuickPanel::BuildUi()
     m_root.Children().Append(m_chromeGrid);
 
     // INTERACTION.md §3.2 Esc priority: Calibration -> Active Drag -> Dismiss Quick Panel (never quits app)
-    m_root.PreviewKeyDown([this](auto const&, KeyRoutedEventArgs const& args) {
+    m_previewKeyDownToken = m_root.PreviewKeyDown([this, alive = m_alive](auto const&, KeyRoutedEventArgs const& args) {
+        if (!alive || !*alive) return;
         if (args.Key() != winrt::Windows::System::VirtualKey::Escape) return;
 
         UIP3Shell::EscContext ctx{};
@@ -458,7 +499,8 @@ void UIP3QuickPanel::BuildScreenTab()
     detailOpts.minHeight = 30.0;
     detailOpts.accessibleName = L"打开当前显示器详情";
     detailOpts.tooltip = L"在控制中心查看显示器亮度与详细控制";
-    detailOpts.onClick = [this] {
+    detailOpts.onClick = [this, alive = m_alive] {
+        if (!alive || !*alive) return;
         UITransition::Route route{ UITransition::Page::Display, m_summary.selected, L"brightness" };
         HidePanel();
         if (m_callbacks.openControlCenterRoute)
@@ -483,17 +525,23 @@ void UIP3QuickPanel::BuildScreenTab()
     m_brightnessSlider.SyncUnknown(false);
 
     UIBase::Base06Callbacks sliderCbs{};
-    sliderCbs.onBegin = [this](double /*value*/) {
+    sliderCbs.onBegin = [this, alive = m_alive](double /*value*/) {
+        if (!alive || !*alive) return;
         std::wstring const targetId = m_summary.selected;
         if (targetId.empty()) return;
         if (m_brightnessFlow.BeginDrag(targetId, m_summary, m_revision))
         {
             m_hotplugNoticeText.clear();
             m_themeRuntime.BeginInteraction();
+            if (!targetId.starts_with(L"builtin:") && m_callbacks.postCommand)
+            {
+                m_callbacks.postCommand(TrayProtocol::Command::BeginBacklightDrag, 0);
+            }
             RefreshHotplugOrStateNotice();
         }
     };
-    sliderCbs.onPreview = [this](double value) {
+    sliderCbs.onPreview = [this, alive = m_alive](double value) {
+        if (!alive || !*alive) return;
         int const intVal = static_cast<int>(std::lround(value));
         auto const cmd = m_brightnessFlow.Preview(intVal, m_summary);
         if (cmd.has_value())
@@ -515,13 +563,15 @@ void UIP3QuickPanel::BuildScreenTab()
             RefreshHotplugOrStateNotice();
         }
     };
-    sliderCbs.onCommit = [this](double value, UIBase::Base06CommitReason reason) {
+    sliderCbs.onCommit = [this, alive = m_alive](double value, UIBase::Base06CommitReason reason) {
+        if (!alive || !*alive) return;
         int const intVal = static_cast<int>(std::lround(value));
         if (reason == UIBase::Base06CommitReason::Keyboard ||
             reason == UIBase::Base06CommitReason::Wheel)
         {
+            bool const wasDragging = m_brightnessFlow.IsDragging();
             std::wstring const targetId = m_summary.selected;
-            if (!m_brightnessFlow.IsDragging())
+            if (!wasDragging)
             {
                 if (!m_brightnessFlow.BeginDrag(targetId, m_summary, m_revision))
                 {
@@ -531,6 +581,7 @@ void UIP3QuickPanel::BuildScreenTab()
             }
             auto const cmd = m_brightnessFlow.Commit(
                 intVal, UIP3Shell::DragEndReason::KeyboardCommitted, m_summary);
+            if (wasDragging) m_themeRuntime.EndInteraction();
             if (cmd.has_value() && m_callbacks.dispatchUI)
             {
                 m_callbacks.dispatchUI({
@@ -567,7 +618,8 @@ void UIP3QuickPanel::BuildScreenTab()
         SyncBrightnessSliderFromFlow(false);
         RefreshHotplugOrStateNotice();
     };
-    sliderCbs.onCancel = [this](UIBase::Base06CommitReason reason) {
+    sliderCbs.onCancel = [this, alive = m_alive](UIBase::Base06CommitReason reason) {
+        if (!alive || !*alive) return;
         m_themeRuntime.EndInteraction();
         m_brightnessFlow.CancelDrag(
             reason == UIBase::Base06CommitReason::CaptureLost
@@ -685,7 +737,8 @@ void UIP3QuickPanel::BuildSynergyTab()
     jumpOpts.variant = UIBase::Base02Variant::Standard;
     jumpOpts.minHeight = 32.0;
     jumpOpts.accessibleName = L"打开多机协同设置";
-    jumpOpts.onClick = [this] {
+    jumpOpts.onClick = [this, alive = m_alive] {
+        if (!alive || !*alive) return;
         HidePanel();
         if (m_callbacks.openControlCenterRoute)
         {
@@ -744,7 +797,8 @@ void UIP3QuickPanel::BuildAudioTab()
     jumpOpts.variant = UIBase::Base02Variant::Standard;
     jumpOpts.minHeight = 32.0;
     jumpOpts.accessibleName = L"打开音频设置";
-    jumpOpts.onClick = [this] {
+    jumpOpts.onClick = [this, alive = m_alive] {
+        if (!alive || !*alive) return;
         HidePanel();
         if (m_callbacks.openControlCenterRoute)
         {
@@ -963,7 +1017,8 @@ void UIP3QuickPanel::RebuildActiveTabContent(bool force)
             {
                 opts.selectedIds = { Util::WideToUtf8(m_summary.selected) };
             }
-            opts.onSelectionRequested = [this](std::string const& utf8Id, bool desired) {
+            opts.onSelectionRequested = [this, alive = m_alive](std::string const& utf8Id, bool desired) {
+                if (!alive || !*alive) return;
                 if (!desired) return;
                 std::wstring const targetId = Util::Utf8ToWide(utf8Id);
                 if (targetId.empty()) return;
@@ -1035,7 +1090,8 @@ void UIP3QuickPanel::RebuildActiveTabContent(bool force)
                 noticeOpts.title = L"未连接外接显示器";
                 noticeOpts.reason = L"内置屏亮度仍可在上方直接调节。";
                 noticeOpts.actionLabel = L"刷新";
-                noticeOpts.onAction = [this] {
+                noticeOpts.onAction = [this, alive = m_alive] {
+                    if (!alive || !*alive) return;
                     if (m_callbacks.dispatchUI) m_callbacks.dispatchUI({ UITransition::Kind::Refresh });
                 };
                 m_guidanceNotices.push_back(UIBase::CreateBase10InlineNotice(snap, std::move(noticeOpts)));
@@ -1071,10 +1127,41 @@ void UIP3QuickPanel::RebuildActiveTabContent(bool force)
                     restoreOpts.label = L"恢复软断开屏幕";
                     restoreOpts.variant = UIBase::Base02Variant::Prominent;
                     restoreOpts.minHeight = 30.0;
-                    restoreOpts.onClick = [this] {
-                        if (m_callbacks.postCommand)
+                    restoreOpts.onClick = [this, alive = m_alive] {
+                        if (!alive || !*alive) return;
+                        int targetIndex = -1;
+                        int const mCount = (std::max)(0, (std::min)(m_state.monitorCount, TrayProtocol::MaxMonitors));
+                        for (int i = 0; i < mCount; ++i)
                         {
-                            m_callbacks.postCommand(TrayProtocol::Command::ToggleDisplaySoftDisconnect, -1);
+                            if (m_state.monitors[i].isManualSoftDisconnected
+                                || m_state.monitors[i].isAutoSoftDisconnected)
+                            {
+                                targetIndex = i;
+                                break;
+                            }
+                        }
+                        if (targetIndex < 0)
+                        {
+                            int const pCount = (std::max)(0, (std::min)(m_state.physicalDisplayCount, TrayProtocol::MaxMonitors));
+                            for (int i = 0; i < pCount; ++i)
+                            {
+                                if (m_state.physicalDisplays[i].isSoftDisconnected)
+                                {
+                                    targetIndex = 100 + i;
+                                    break;
+                                }
+                            }
+                        }
+                        if (targetIndex >= 0)
+                        {
+                            if (m_callbacks.postCommand)
+                            {
+                                m_callbacks.postCommand(TrayProtocol::Command::ToggleDisplaySoftDisconnect, targetIndex);
+                            }
+                        }
+                        else if (m_callbacks.postCommand)
+                        {
+                            m_callbacks.postCommand(TrayProtocol::Command::Refresh, 0);
                         }
                     };
                     m_guidanceButtons.push_back(UIBase::CreateBase02ActionButton(snap, std::move(restoreOpts)));
@@ -1086,7 +1173,8 @@ void UIP3QuickPanel::RebuildActiveTabContent(bool force)
                     relayOpts.label = L"中继切回本机";
                     relayOpts.variant = UIBase::Base02Variant::Prominent;
                     relayOpts.minHeight = 30.0;
-                    relayOpts.onClick = [this] {
+                    relayOpts.onClick = [this, alive = m_alive] {
+                        if (!alive || !*alive) return;
                         if (m_callbacks.postCommand)
                         {
                             m_callbacks.postCommand(TrayProtocol::Command::PeerDdcRelayBack, -1);
@@ -1100,7 +1188,8 @@ void UIP3QuickPanel::RebuildActiveTabContent(bool force)
                 cfgOpts.label = L"显示器配置";
                 cfgOpts.variant = UIBase::Base02Variant::Outlined;
                 cfgOpts.minHeight = 30.0;
-                cfgOpts.onClick = [this] {
+                cfgOpts.onClick = [this, alive = m_alive] {
+                    if (!alive || !*alive) return;
                     HidePanel();
                     if (m_callbacks.openControlCenterRoute)
                     {
@@ -1114,7 +1203,8 @@ void UIP3QuickPanel::RebuildActiveTabContent(bool force)
                 refOpts.label = L"刷新";
                 refOpts.variant = UIBase::Base02Variant::Outlined;
                 refOpts.minHeight = 30.0;
-                refOpts.onClick = [this] {
+                refOpts.onClick = [this, alive = m_alive] {
+                    if (!alive || !*alive) return;
                     if (m_callbacks.dispatchUI) m_callbacks.dispatchUI({ UITransition::Kind::Refresh });
                 };
                 m_guidanceButtons.push_back(UIBase::CreateBase02ActionButton(snap, std::move(refOpts)));
