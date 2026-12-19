@@ -108,9 +108,8 @@
         "line": "$color.rim"
       },
       "states": {
-        "selected": {
-          "track": "$color.selected",
-          "indicator": "$color.onSelected"
+        "hover": {
+          "track": "$color.hover"
         }
       }
     },

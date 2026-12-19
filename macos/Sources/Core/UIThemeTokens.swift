@@ -896,7 +896,7 @@ enum UITheme {
             isBuiltin: true
         )
 
-        /// Compile-time Hybrid Neumorphism theme (offline zero-IO baseline aligned with THEME.md G12).
+        /// Compile-time Hybrid Neumorphism theme (offline zero-IO baseline aligned with themes/hybrid-neumorphism/theme.json).
         /// Monochrome solid surfaces for information layers; tactile native relief reserved for controls.
         static let hybridNeumorphism = ThemeDefinition(
             schemaVersion: 1,
@@ -909,58 +909,113 @@ enum UITheme {
             ],
             base: liquidGlassID,
             commonTokens: PartialCommonTokens(
+                spaceCard: 18,
                 radiusCard: 18,
                 radiusHero: 22,
                 radiusWell: 10,
                 strokeThin: 1.0,
+                strokeFocus: 2.0,
                 materialContent: .solid,
                 materialFloating: .solid,
                 materialPrimary: .solid,
-                motionFeedback: 80,
-                motionTransition: 160
+                motionFeedback: 120,
+                motionTransition: 180
             ),
             lightTokens: [
                 .canvas: ColorValue(hex: "#EDF1F6")!,
-                .ice: ColorValue(hex: "#E4E9F0")!,
-                .silver: ColorValue(hex: "#EEF0F3")!,
-                .mint: ColorValue(hex: "#E6EFEA")!,
-                .surface: ColorValue(hex: "#F7F9FCFF")!,
-                .tile: ColorValue(hex: "#D4DCE6")!,
-                .hover: ColorValue(hex: "#E1E6ED")!,
+                .ice: ColorValue(hex: "#E9EEF4")!,
+                .silver: ColorValue(hex: "#F0EFEA")!,
+                .mint: ColorValue(hex: "#E5EFEA")!,
+                .surface: ColorValue(hex: "#F7F9FC")!,
+                .tile: ColorValue(hex: "#E1E6ED")!,
+                .hover: ColorValue(hex: "#E6ECF3")!,
                 .ink: ColorValue(hex: "#273345")!,
                 .secondary: ColorValue(hex: "#505F74")!,
                 .muted: ColorValue(hex: "#607085")!,
-                .selected: ColorValue(hex: "#273345FF")!,
+                .selected: ColorValue(hex: "#273345")!,
                 .onSelected: ColorValue(hex: "#FFFFFF")!,
                 .focus: ColorValue(hex: "#273345")!,
-                .line: ColorValue(hex: "#3F52641E")!,
-                .rim: ColorValue(hex: "#FFFFFF9C")!,
-                .shadow: ColorValue(hex: "#92A1B77D")!,
-                .glassFallback: ColorValue(hex: "#EDF1F6FF")!,
+                .line: ColorValue(hex: "#3F526424")!,
+                .rim: ColorValue(hex: "#FFFFFFF0")!,
+                .shadow: ColorValue(hex: "#6E7F9952")!,
+                .glassFallback: ColorValue(hex: "#EDF1F6")!,
             ],
             darkTokens: [
                 .canvas: ColorValue(hex: "#252931")!,
-                .ice: ColorValue(hex: "#20242B")!,
-                .silver: ColorValue(hex: "#282C34")!,
-                .mint: ColorValue(hex: "#1E2825")!,
-                .surface: ColorValue(hex: "#2D323AFF")!,
-                .tile: ColorValue(hex: "#20242A")!,
-                .hover: ColorValue(hex: "#353B45")!,
+                .ice: ColorValue(hex: "#222731")!,
+                .silver: ColorValue(hex: "#282A2E")!,
+                .mint: ColorValue(hex: "#212B28")!,
+                .surface: ColorValue(hex: "#2D323A")!,
+                .tile: ColorValue(hex: "#20242B")!,
+                .hover: ColorValue(hex: "#343A44")!,
                 .ink: ColorValue(hex: "#F1F4F7")!,
                 .secondary: ColorValue(hex: "#B9C3D1")!,
-                .muted: ColorValue(hex: "#8E98A6")!,
-                .selected: ColorValue(hex: "#F1F4F7FF")!,
-                .onSelected: ColorValue(hex: "#20242B")!,
+                .muted: ColorValue(hex: "#94A0B0")!,
+                .selected: ColorValue(hex: "#F1F4F7")!,
+                .onSelected: ColorValue(hex: "#18191D")!,
                 .focus: ColorValue(hex: "#F1F4F7")!,
-                .line: ColorValue(hex: "#D7E4FF1A")!,
-                .rim: ColorValue(hex: "#FFFFFF18")!,
-                .shadow: ColorValue(hex: "#101217C9")!,
-                .glassFallback: ColorValue(hex: "#252931FF")!,
+                .line: ColorValue(hex: "#D7E4FF1F")!,
+                .rim: ColorValue(hex: "#4A515EE0")!,
+                .shadow: ColorValue(hex: "#0C0E12B8")!,
+                .glassFallback: ColorValue(hex: "#252931")!,
             ],
             recipes: [
-                .action: StyleOverride(slots: [.material: "$material.floating"]),
-                .chrome: StyleOverride(slots: [.material: "$material.floating"]),
-                .overlay: StyleOverride(slots: [.material: "$material.floating"]),
+                .surface: StyleOverride(slots: [
+                    .fill: "$color.surface",
+                    .line: "$color.line",
+                    .gap: "$space.card",
+                    .radius: "$radius.card",
+                ]),
+                .action: StyleOverride(
+                    slots: [
+                        .fill: "$color.canvas",
+                        .line: "$color.rim",
+                        .material: "$material.floating",
+                    ],
+                    states: [
+                        .hover: [.fill: "$color.hover"],
+                        .pressed: [.fill: "$color.tile"],
+                    ]
+                ),
+                .choice: StyleOverride(
+                    slots: [
+                        .fill: "$color.canvas",
+                        .line: "$color.line",
+                        .gap: "$space.inline",
+                    ],
+                    states: [
+                        .hover: [.fill: "$color.hover"],
+                        .selected: [.fill: "$color.selected", .text: "$color.onSelected"],
+                    ]
+                ),
+                .toggle: StyleOverride(
+                    slots: [
+                        .track: "$color.tile",
+                        .indicator: "$color.ink",
+                        .line: "$color.rim",
+                    ],
+                    states: [
+                        .hover: [.track: "$color.hover"],
+                    ]
+                ),
+                .range: StyleOverride(slots: [
+                    .track: "$color.tile",
+                    .indicator: "$color.ink",
+                    .line: "$color.rim",
+                ]),
+                .progress: StyleOverride(slots: [
+                    .track: "$color.tile",
+                    .indicator: "$color.ink",
+                ]),
+                .chrome: StyleOverride(slots: [
+                    .fill: "$color.canvas",
+                    .line: "$color.line",
+                    .material: "$material.floating",
+                ]),
+                .overlay: StyleOverride(slots: [
+                    .fill: "$color.surface",
+                    .material: "$material.floating",
+                ]),
             ],
             components: [:],
             previews: PreviewPaths(),

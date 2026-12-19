@@ -98,14 +98,17 @@ extension UITheme {
                     )))
                     continue
                 }
+                let isBundledReference = (dirID == BuiltinThemes.liquidGlassID)
                 switch Validator.validate(
                     data: data,
                     expectedDirectoryID: dirID,
-                    allowBuiltinID: false,
+                    allowBuiltinID: isBundledReference,
                     appVersion: appVersion
                 ) {
                 case .success(let def):
-                    entries[def.id] = def
+                    if !isBundledReference {
+                        entries[def.id] = def
+                    }
                     loaded.append(def)
                 case .failure(let err):
                     errors.append((dirID, err))

@@ -995,9 +995,10 @@ func runUIThemeTests() {
         if fm.fileExists(atPath: uiThemeFixturesDir.path) {
             let validDir = uiThemeFixturesDir.appendingPathComponent("valid")
             if let files = try? fm.contentsOfDirectory(at: validDir, includingPropertiesForKeys: nil) {
-                for url in files where url.pathExtension == "json" {
+                for url in files where url.pathExtension == "json" && url.lastPathComponent != "expected-snapshots.json" {
                     let data = try! Data(contentsOf: url)
-                    let res = T.Validator.validate(data: data, allowBuiltinID: false, appVersion: T.SemVer(2, 8, 0))
+                    let isBuiltinRef = (url.lastPathComponent == "liquid-glass.json")
+                    let res = T.Validator.validate(data: data, allowBuiltinID: isBuiltinRef, appVersion: T.SemVer(2, 8, 0))
                     if case .failure(let err) = res {
                         preconditionFailure("Valid fixture \(url.lastPathComponent) failed: \(err)")
                     }

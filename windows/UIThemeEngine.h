@@ -2261,8 +2261,9 @@ namespace UITheme
         def.name = {{"zh-CN", "混合新拟态"}, {"en", "Hybrid Neumorphism"}};
         def.base = "liquid-glass";
 
-        def.commonTokens.radiusCard       = 22.0;
-        def.commonTokens.radiusHero       = 24.0;
+        def.commonTokens.spaceCard        = 18.0;
+        def.commonTokens.radiusCard       = 18.0;
+        def.commonTokens.radiusHero       = 22.0;
         def.commonTokens.radiusWell       = 10.0;
         def.commonTokens.strokeThin       = 1.0;
         def.commonTokens.strokeFocus      = 2.0;
@@ -2272,41 +2273,98 @@ namespace UITheme
         def.commonTokens.motionFeedback   = 120;
         def.commonTokens.motionTransition = 180;
 
-        // Opaque monochrome content surfaces with tactile rim/shadow hierarchy (THEME.md G08/G11/G12).
+        // Opaque monochrome content surfaces aligned 100% with themes/hybrid-neumorphism/theme.json.
         def.lightColors = {
-            {"color.canvas",        ColorValue::FromRgba(0xEC, 0xEE, 0xF1, 0xFF)},
-            {"color.ice",           ColorValue::FromRgba(0xEC, 0xEE, 0xF1, 0xFF)},
-            {"color.silver",        ColorValue::FromRgba(0xEE, 0xEC, 0xE8, 0xFF)},
-            {"color.mint",          ColorValue::FromRgba(0xE8, 0xEE, 0xEB, 0xFF)},
-            {"color.surface",       ColorValue::FromRgba(0xF7, 0xF8, 0xFA, 0xFF)},
-            {"color.tile",          ColorValue::FromRgba(0xE6, 0xE8, 0xEC, 0xFF)},
-            {"color.hover",         ColorValue::FromRgba(0xDC, 0xDF, 0xE5, 0xFF)},
-            {"color.line",          ColorValue::FromRgba(0x11, 0x11, 0x14, 0x1C)},
-            {"color.rim",           ColorValue::FromRgba(0xFF, 0xFF, 0xFF, 0xFF)},
-            {"color.shadow",        ColorValue::FromRgba(0x00, 0x00, 0x00, 0x18)},
-            {"color.glassFallback", ColorValue::FromRgba(0xF7, 0xF8, 0xFA, 0xFF)}
+            {"color.canvas",        ColorValue::FromRgba(0xED, 0xF1, 0xF6, 0xFF)},
+            {"color.ice",           ColorValue::FromRgba(0xE9, 0xEE, 0xF4, 0xFF)},
+            {"color.silver",        ColorValue::FromRgba(0xF0, 0xEF, 0xEA, 0xFF)},
+            {"color.mint",          ColorValue::FromRgba(0xE5, 0xEF, 0xEA, 0xFF)},
+            {"color.surface",       ColorValue::FromRgba(0xF7, 0xF9, 0xFC, 0xFF)},
+            {"color.tile",          ColorValue::FromRgba(0xE1, 0xE6, 0xED, 0xFF)},
+            {"color.hover",         ColorValue::FromRgba(0xE6, 0xEC, 0xF3, 0xFF)},
+            {"color.ink",           ColorValue::FromRgba(0x27, 0x33, 0x45, 0xFF)},
+            {"color.secondary",     ColorValue::FromRgba(0x50, 0x5F, 0x74, 0xFF)},
+            {"color.muted",         ColorValue::FromRgba(0x60, 0x70, 0x85, 0xFF)},
+            {"color.selected",      ColorValue::FromRgba(0x27, 0x33, 0x45, 0xFF)},
+            {"color.onSelected",    ColorValue::FromRgba(0xFF, 0xFF, 0xFF, 0xFF)},
+            {"color.focus",         ColorValue::FromRgba(0x27, 0x33, 0x45, 0xFF)},
+            {"color.line",          ColorValue::FromRgba(0x3F, 0x52, 0x64, 0x24)},
+            {"color.rim",           ColorValue::FromRgba(0xFF, 0xFF, 0xFF, 0xF0)},
+            {"color.shadow",        ColorValue::FromRgba(0x6E, 0x7F, 0x99, 0x52)},
+            {"color.glassFallback", ColorValue::FromRgba(0xED, 0xF1, 0xF6, 0xFF)}
         };
         def.darkColors = {
-            {"color.canvas",        ColorValue::FromRgba(0x15, 0x17, 0x1B, 0xFF)},
-            {"color.ice",           ColorValue::FromRgba(0x15, 0x17, 0x1B, 0xFF)},
-            {"color.silver",        ColorValue::FromRgba(0x19, 0x18, 0x17, 0xFF)},
-            {"color.mint",          ColorValue::FromRgba(0x15, 0x1B, 0x19, 0xFF)},
-            {"color.surface",       ColorValue::FromRgba(0x1F, 0x21, 0x27, 0xFF)},
-            {"color.tile",          ColorValue::FromRgba(0x28, 0x2B, 0x33, 0xFF)},
-            {"color.hover",         ColorValue::FromRgba(0x31, 0x35, 0x40, 0xFF)},
-            {"color.line",          ColorValue::FromRgba(0xFF, 0xFF, 0xFF, 0x1F)},
-            {"color.rim",           ColorValue::FromRgba(0xFF, 0xFF, 0xFF, 0x2E)},
-            {"color.shadow",        ColorValue::FromRgba(0x00, 0x00, 0x00, 0x6E)},
-            {"color.glassFallback", ColorValue::FromRgba(0x1F, 0x21, 0x27, 0xFF)}
+            {"color.canvas",        ColorValue::FromRgba(0x25, 0x29, 0x31, 0xFF)},
+            {"color.ice",           ColorValue::FromRgba(0x22, 0x27, 0x31, 0xFF)},
+            {"color.silver",        ColorValue::FromRgba(0x28, 0x2A, 0x2E, 0xFF)},
+            {"color.mint",          ColorValue::FromRgba(0x21, 0x2B, 0x28, 0xFF)},
+            {"color.surface",       ColorValue::FromRgba(0x2D, 0x32, 0x3A, 0xFF)},
+            {"color.tile",          ColorValue::FromRgba(0x20, 0x24, 0x2B, 0xFF)},
+            {"color.hover",         ColorValue::FromRgba(0x34, 0x3A, 0x44, 0xFF)},
+            {"color.ink",           ColorValue::FromRgba(0xF1, 0xF4, 0xF7, 0xFF)},
+            {"color.secondary",     ColorValue::FromRgba(0xB9, 0xC3, 0xD1, 0xFF)},
+            {"color.muted",         ColorValue::FromRgba(0x94, 0xA0, 0xB0, 0xFF)},
+            {"color.selected",      ColorValue::FromRgba(0xF1, 0xF4, 0xF7, 0xFF)},
+            {"color.onSelected",    ColorValue::FromRgba(0x18, 0x19, 0x1D, 0xFF)},
+            {"color.focus",         ColorValue::FromRgba(0xF1, 0xF4, 0xF7, 0xFF)},
+            {"color.line",          ColorValue::FromRgba(0xD7, 0xE4, 0xFF, 0x1F)},
+            {"color.rim",           ColorValue::FromRgba(0x4A, 0x51, 0x5E, 0xE0)},
+            {"color.shadow",        ColorValue::FromRgba(0x0C, 0x0E, 0x12, 0xB8)},
+            {"color.glassFallback", ColorValue::FromRgba(0x25, 0x29, 0x31, 0xFF)}
         };
 
+        StyleOverride surfaceOv{};
+        surfaceOv.slots.emplace(Slot::Fill, "$color.surface");
+        surfaceOv.slots.emplace(Slot::Line, "$color.line");
+        surfaceOv.slots.emplace(Slot::Gap, "$space.card");
+        surfaceOv.slots.emplace(Slot::Radius, "$radius.card");
+        def.recipes.emplace(StyleGroup::Surface, std::move(surfaceOv));
+
         StyleOverride actionOv{};
-        actionOv.slots.emplace(Slot::Fill, "$color.tile");
+        actionOv.slots.emplace(Slot::Fill, "$color.canvas");
+        actionOv.slots.emplace(Slot::Line, "$color.rim");
         actionOv.slots.emplace(Slot::Material, "$material.floating");
         actionOv.states[ControlState::Hover].emplace(Slot::Fill, "$color.hover");
-        actionOv.states[ControlState::Pressed].emplace(Slot::Fill, "$color.selected");
-        actionOv.states[ControlState::Pressed].emplace(Slot::Text, "$color.onSelected");
+        actionOv.states[ControlState::Pressed].emplace(Slot::Fill, "$color.tile");
         def.recipes.emplace(StyleGroup::Action, std::move(actionOv));
+
+        StyleOverride choiceOv{};
+        choiceOv.slots.emplace(Slot::Fill, "$color.canvas");
+        choiceOv.slots.emplace(Slot::Line, "$color.line");
+        choiceOv.slots.emplace(Slot::Gap, "$space.inline");
+        choiceOv.states[ControlState::Hover].emplace(Slot::Fill, "$color.hover");
+        choiceOv.states[ControlState::Selected].emplace(Slot::Fill, "$color.selected");
+        choiceOv.states[ControlState::Selected].emplace(Slot::Text, "$color.onSelected");
+        def.recipes.emplace(StyleGroup::Choice, std::move(choiceOv));
+
+        StyleOverride toggleOv{};
+        toggleOv.slots.emplace(Slot::Track, "$color.tile");
+        toggleOv.slots.emplace(Slot::Indicator, "$color.ink");
+        toggleOv.slots.emplace(Slot::Line, "$color.rim");
+        toggleOv.states[ControlState::Hover].emplace(Slot::Track, "$color.hover");
+        def.recipes.emplace(StyleGroup::Toggle, std::move(toggleOv));
+
+        StyleOverride rangeOv{};
+        rangeOv.slots.emplace(Slot::Track, "$color.tile");
+        rangeOv.slots.emplace(Slot::Indicator, "$color.ink");
+        rangeOv.slots.emplace(Slot::Line, "$color.rim");
+        def.recipes.emplace(StyleGroup::Range, std::move(rangeOv));
+
+        StyleOverride progressOv{};
+        progressOv.slots.emplace(Slot::Track, "$color.tile");
+        progressOv.slots.emplace(Slot::Indicator, "$color.ink");
+        def.recipes.emplace(StyleGroup::Progress, std::move(progressOv));
+
+        StyleOverride chromeOv{};
+        chromeOv.slots.emplace(Slot::Fill, "$color.canvas");
+        chromeOv.slots.emplace(Slot::Line, "$color.line");
+        chromeOv.slots.emplace(Slot::Material, "$material.floating");
+        def.recipes.emplace(StyleGroup::Chrome, std::move(chromeOv));
+
+        StyleOverride overlayOv{};
+        overlayOv.slots.emplace(Slot::Fill, "$color.surface");
+        overlayOv.slots.emplace(Slot::Material, "$material.floating");
+        def.recipes.emplace(StyleGroup::Overlay, std::move(overlayOv));
 
         return def;
     }

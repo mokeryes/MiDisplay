@@ -378,7 +378,8 @@ namespace
         REQUIRE(hnLight.tokens.materialContent == MaterialKind::Solid);
         REQUIRE(hnLight.tokens.materialFloating == MaterialKind::Solid);
         REQUIRE(hnLight.tokens.materialPrimary == MaterialKind::Solid);
-        REQUIRE(Near(hnLight.tokens.radiusCard, 22.0));
+        REQUIRE(Near(hnLight.tokens.radiusCard, 18.0));
+        REQUIRE(hnLight.tokens.Color("color.surface").ToHexRGBA() == "#F7F9FCFF");
         auto hnDark = Resolve(hnDef, AppearanceMode::Dark, lightEnv, 4);
         REQUIRE(hnDark.effectiveMode == ResolvedMode::Dark);
         REQUIRE(hnDark.tokens.Color("color.surface").a == 0xFF);
@@ -1020,7 +1021,11 @@ namespace
                 for (auto const& entry : fs::directory_iterator(validDir))
                 {
                     if (!entry.is_regular_file() || entry.path().extension() != ".json") continue;
-                    auto res = ValidateThemeJson(ReadAllText(entry.path()));
+                    std::string fname = entry.path().filename().string();
+                    if (fname == "expected-snapshots.json") continue;
+                    ValidateOptions opts{};
+                    opts.allowBuiltinId = (fname == "liquid-glass.json");
+                    auto res = ValidateThemeJson(ReadAllText(entry.path()), opts);
                     REQUIRE_MSG(res.ok, entry.path().string() + (res.error ? (": " + res.error->path + " " + res.error->message) : ""));
                 }
             }
