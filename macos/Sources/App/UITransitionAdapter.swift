@@ -38,10 +38,9 @@ final class UITransitionAdapter: ObservableObject {
     private var subscription: AnyCancellable?
     private var themeCancellable: AnyCancellable?
 
-    // Mirror history depth synced strictly with store.router outcomes (past/future are private on UITransition.Router).
-    private var historyPast: [UITransition.Route] = []
-    private var historyFuture: [UITransition.Route] = []
     private var pendingFromQuickPanel: Bool = false
+    private var pendingRawRouteForDispatch: UITransition.Route? = nil
+    private var didResolveNoticeDuringDispatch: Bool = false
 
     init(state: AppState, policy: UITransition.Policy) {
         self.state = state
@@ -108,12 +107,15 @@ final class UITransitionAdapter: ObservableObject {
     private func presentInControlCenter(_ rawRoute: UITransition.Route) -> Bool {
         let fromQuickPanel = pendingFromQuickPanel
         let previous = currentRoute
-        let resolved = navState.resolveMissingTargetIfNeeded(rawRoute, in: store.summary)
+        let routeForNotice = pendingRawRouteForDispatch ?? rawRoute
+        let resolved = navState.resolveMissingTargetIfNeeded(routeForNotice, in: store.summary)
+        didResolveNoticeDuringDispatch = true
         navState.recordCommittedRoute(
             resolved,
             fromQuickPanel: fromQuickPanel,
             previousRoute: fromQuickPanel ? nil : (previous == resolved ? nil : previous)
         )
+        currentRoute = resolved
         if resolved.page == .display,
            let targetId = resolved.object,
            store.summary.target(targetId) != nil,
@@ -121,7 +123,6 @@ final class UITransitionAdapter: ObservableObject {
             _ = selectScreenInAppState(id: targetId)
             synchronize()
         }
-        currentRoute = resolved
         UIP3ControlCenterWindowController.shared.show(
             adapter: self,
             state: state,
@@ -241,6 +242,19 @@ final class UITransitionAdapter: ObservableObject {
             summary = store.summary
         }
 
+        // Live unplug reconciliation: if currently viewing a deep-linked display/layout target that
+        // disappeared from the summary, populate the degradation notice and drop the stale object ID
+        // immediately so no writes can fall through to a replacement screen.
+        if let objectId = currentRoute.object,
+           !objectId.isEmpty,
+           [.display, .layout].contains(currentRoute.page),
+           store.summary.target(objectId) == nil {
+            _ = navState.resolveMissingTargetIfNeeded(currentRoute, in: store.summary)
+            currentRoute = UITransition.Route(page: currentRoute.page)
+        }
+
+        updateNavigationAvailability()
+
         if let interrupt = brightnessFlow.handleSummaryUpdate(store.summary, revision: store.revision) {
             handleDragInterruption(interrupt)
         }
@@ -336,7 +350,25 @@ final class UITransitionAdapter: ObservableObject {
     @discardableResult
     func send(_ action: UITransition.Action) -> UITransition.Result {
         synchronize()
-        let previousRoute = store.router.current
+        let rawCandidateRoute: UITransition.Route?
+        switch action {
+        case .open(let rawRoute):
+            rawCandidateRoute = rawRoute
+        case .back:
+            rawCandidateRoute = store.router.peekStep(forward: false, resolve: { $0.resolving(in: store.summary) })
+        case .forward:
+            rawCandidateRoute = store.router.peekStep(forward: true, resolve: { $0.resolving(in: store.summary) })
+        case .refresh, .selectScreen, .brightness:
+            rawCandidateRoute = nil
+        }
+
+        pendingRawRouteForDispatch = rawCandidateRoute
+        didResolveNoticeDuringDispatch = false
+        defer {
+            pendingRawRouteForDispatch = nil
+            didResolveNoticeDuringDispatch = false
+        }
+
         let result = store.dispatch(store.request(action)) { command in
             switch command {
             case .refresh:
@@ -369,50 +401,30 @@ final class UITransitionAdapter: ObservableObject {
 
         if result == .accepted {
             switch action {
-            case .open:
-                let nextRoute = store.router.current
-                if nextRoute != previousRoute {
-                    if historyPast.count == UITransition.Router.maxHistory {
-                        historyPast.removeFirst()
-                    }
-                    historyPast.append(previousRoute)
-                    historyFuture.removeAll()
+            case .open, .back, .forward:
+                if let rawCandidateRoute, !didResolveNoticeDuringDispatch {
+                    _ = navState.resolveMissingTargetIfNeeded(rawCandidateRoute, in: store.summary)
                 }
-                currentRoute = nextRoute
-                updateNavigationAvailability()
-            case .back:
-                let nextRoute = store.router.current
-                if !historyPast.isEmpty {
-                    _ = historyPast.popLast()
-                }
-                if nextRoute != previousRoute {
-                    historyFuture.append(previousRoute)
-                }
-                currentRoute = nextRoute
-                updateNavigationAvailability()
-            case .forward:
-                let nextRoute = store.router.current
-                if !historyFuture.isEmpty {
-                    _ = historyFuture.popLast()
-                }
-                if nextRoute != previousRoute {
-                    if historyPast.count == UITransition.Router.maxHistory {
-                        historyPast.removeFirst()
-                    }
-                    historyPast.append(previousRoute)
-                }
-                currentRoute = nextRoute
+                currentRoute = store.router.current
                 updateNavigationAvailability()
             case .selectScreen, .brightness, .refresh:
                 synchronize()
             }
+        } else {
+            updateNavigationAvailability()
         }
         return result
     }
 
     private func updateNavigationAvailability() {
-        canGoBack = !historyPast.isEmpty
-        canGoForward = !historyFuture.isEmpty
+        let nextBack = store.router.canGoBack(in: store.summary)
+        let nextForward = store.router.canGoForward(in: store.summary)
+        if canGoBack != nextBack {
+            canGoBack = nextBack
+        }
+        if canGoForward != nextForward {
+            canGoForward = nextForward
+        }
     }
 
     // MARK: - Brightness Drag Lifecycle (Display-02 / Base-06 / §4.2 Hotplug Lock)
@@ -476,7 +488,9 @@ final class UITransitionAdapter: ObservableObject {
         }
 
         let lockedId = brightnessFlow.dragLock?.targetId
-        themeRuntime.endInteraction()
+        if lockedId != nil {
+            themeRuntime.endInteraction()
+        }
         let committed = brightnessFlow.commit(
             value: value,
             reason: reason,

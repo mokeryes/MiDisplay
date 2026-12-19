@@ -455,6 +455,70 @@ func runUIP3ShellTests() {
         precondition(skeleton.availableThemes.map(\.id) == ["liquid-glass", "hybrid-neumorphism"])
         precondition(!skeleton.moduleVisibility.audioMixer)
         precondition(defaults.object(forKey: T.Preferences.key) == nil, "preview override must never persist ThemeRecord")
+
+        // P2-3: MIDISPLAY_UI_THEME=1 (policy.candidate == true) parity with Windows ResolvePreviewOverride
+        let envCandidateOnly: [String: String] = [
+            "MIDISPLAY_UI_NEW": "1",
+            "MIDISPLAY_UI_THEME": "1"
+        ]
+        let candidatePolicy = T.Policy(envCandidateOnly)
+        precondition(candidatePolicy.enabled && candidatePolicy.candidate)
+        let candidateOverride = S.ThemeCenterSkeletonState.resolvePreviewOverride(env: envCandidateOnly, policy: candidatePolicy)
+        let candidatePolicyOverride = S.ThemeCenterSkeletonState.resolvePreviewOverride(policy: candidatePolicy)
+        precondition(candidateOverride.themeId == "hybrid-neumorphism" && candidateOverride.appearance == nil)
+        precondition(candidatePolicyOverride.themeId == "hybrid-neumorphism" && candidatePolicyOverride.appearance == nil)
+        let candidateSkeleton = S.ThemeCenterSkeletonState.make(
+            env: envCandidateOnly,
+            policy: candidatePolicy,
+            systemMode: .light,
+            persistedRecord: nil
+        )
+        precondition(candidateSkeleton.activeThemeId == "hybrid-neumorphism")
+        precondition(candidateSkeleton.activeAppearance == .system)
+        precondition(candidateSkeleton.isPreviewOverrideActive)
+        precondition(!candidateSkeleton.liveSwitchingEnabled)
+        precondition(defaults.object(forKey: T.Preferences.key) == nil, "candidate preview must never persist ThemeRecord")
+
+        // Explicit MIDISPLAY_UI_THEME_ID takes precedence over MIDISPLAY_UI_THEME=1
+        let envExplicitBeatsCandidate: [String: String] = [
+            "MIDISPLAY_UI_NEW": "1",
+            "MIDISPLAY_UI_THEME": "1",
+            "MIDISPLAY_UI_THEME_ID": "liquid-glass",
+            "MIDISPLAY_UI_APPEARANCE": "light"
+        ]
+        let explicitPolicy = T.Policy(envExplicitBeatsCandidate)
+        let explicitOverride = S.ThemeCenterSkeletonState.resolvePreviewOverride(env: envExplicitBeatsCandidate, policy: explicitPolicy)
+        let explicitPolicyOverride = S.ThemeCenterSkeletonState.resolvePreviewOverride(policy: explicitPolicy)
+        precondition(explicitOverride.themeId == "liquid-glass" && explicitOverride.appearance == .light)
+        precondition(explicitPolicyOverride.themeId == "liquid-glass" && explicitPolicyOverride.appearance == .light)
+
+        // Unknown MIDISPLAY_UI_THEME_ID with MIDISPLAY_UI_THEME=1 falls back to hybrid-neumorphism
+        let envInvalidIdWithCandidate: [String: String] = [
+            "MIDISPLAY_UI_NEW": "1",
+            "MIDISPLAY_UI_THEME": "1",
+            "MIDISPLAY_UI_THEME_ID": "unknown-theme"
+        ]
+        let invalidIdPolicy = T.Policy(envInvalidIdWithCandidate)
+        let invalidIdOverride = S.ThemeCenterSkeletonState.resolvePreviewOverride(env: envInvalidIdWithCandidate, policy: invalidIdPolicy)
+        precondition(invalidIdOverride.themeId == "hybrid-neumorphism" && invalidIdOverride.appearance == nil)
+
+        // Legacy rescue or missing umbrella gate disables candidate preview completely
+        let envCandidateDisabled: [String: String] = [
+            "MIDISPLAY_UI_THEME": "1"
+        ]
+        let disabledCandidatePolicy = T.Policy(envCandidateDisabled)
+        let disabledCandidateOverride = S.ThemeCenterSkeletonState.resolvePreviewOverride(env: envCandidateDisabled, policy: disabledCandidatePolicy)
+        precondition(disabledCandidateOverride.themeId == nil && disabledCandidateOverride.appearance == nil)
+
+        let envLegacyRescue: [String: String] = [
+            "MIDISPLAY_UI_NEW": "1",
+            "MIDISPLAY_UI_THEME": "1",
+            "MIDISPLAY_UI_THEME_ID": "hybrid-neumorphism",
+            "MIDISPLAY_LEGACY_UI": "1"
+        ]
+        let rescuePolicy = T.Policy(envLegacyRescue)
+        let rescueOverride = S.ThemeCenterSkeletonState.resolvePreviewOverride(env: envLegacyRescue, policy: rescuePolicy)
+        precondition(rescueOverride.themeId == nil && rescueOverride.appearance == nil)
     }
 
     // 7. T03 Hotplug Identity Lock + N3 BrightnessFlowController
@@ -553,51 +617,73 @@ func runUIP3ShellTests() {
         precondition(flow.dragLock == nil)
     }
 
-    // 8. INTERACTION.md §3.2: EscPriorityResolver strict priority order
+    // 8. INTERACTION.md §3.2: EscPriorityResolver strict priority order & P1-7 platform Priority 6
     do {
+        for platform: S.EscPlatform in [.macOS, .windows] {
+            precondition(
+                S.EscPriorityResolver.resolve(
+                    isCalibrationActive: true,
+                    isSystemDialogOrMenuOpen: true,
+                    isShortcutRecording: true,
+                    hasActiveDragOrConfirm: true,
+                    isQuickPanelOrMenuOpen: true,
+                    isControlCenterOpen: true,
+                    platform: platform
+                ) == .calibration
+            )
+            precondition(
+                S.EscPriorityResolver.resolve(
+                    isSystemDialogOrMenuOpen: true,
+                    isShortcutRecording: true,
+                    hasActiveDragOrConfirm: true,
+                    isQuickPanelOrMenuOpen: true,
+                    isControlCenterOpen: true,
+                    platform: platform
+                ) == .systemDialog
+            )
+            precondition(
+                S.EscPriorityResolver.resolve(
+                    isShortcutRecording: true,
+                    hasActiveDragOrConfirm: true,
+                    isQuickPanelOrMenuOpen: true,
+                    isControlCenterOpen: true,
+                    platform: platform
+                ) == .shortcutRecorder
+            )
+            precondition(
+                S.EscPriorityResolver.resolve(
+                    hasActiveDragOrConfirm: true,
+                    isQuickPanelOrMenuOpen: true,
+                    isControlCenterOpen: true,
+                    platform: platform
+                ) == .activeDragOrConfirm
+            )
+            precondition(
+                S.EscPriorityResolver.resolve(
+                    isQuickPanelOrMenuOpen: true,
+                    isControlCenterOpen: true,
+                    platform: platform
+                ) == .quickPanelOrMenu
+            )
+            precondition(S.EscPriorityResolver.resolve(platform: platform) == .none)
+        }
+
+        // Priority 6: Control Center closes on Esc ONLY on Windows; macOS preserves native Cmd+W
         precondition(
             S.EscPriorityResolver.resolve(
-                isCalibrationActive: true,
-                isSystemDialogOrMenuOpen: true,
-                isShortcutRecording: true,
-                hasActiveDragOrConfirm: true,
-                isQuickPanelOrMenuOpen: true,
-                isControlCenterOpen: true
-            ) == .calibration
+                isControlCenterOpen: true,
+                platform: .macOS
+            ) == .none
         )
         precondition(
             S.EscPriorityResolver.resolve(
-                isSystemDialogOrMenuOpen: true,
-                isShortcutRecording: true,
-                hasActiveDragOrConfirm: true,
-                isQuickPanelOrMenuOpen: true,
                 isControlCenterOpen: true
-            ) == .systemDialog
+            ) == .none
         )
         precondition(
             S.EscPriorityResolver.resolve(
-                isShortcutRecording: true,
-                hasActiveDragOrConfirm: true,
-                isQuickPanelOrMenuOpen: true,
-                isControlCenterOpen: true
-            ) == .shortcutRecorder
-        )
-        precondition(
-            S.EscPriorityResolver.resolve(
-                hasActiveDragOrConfirm: true,
-                isQuickPanelOrMenuOpen: true,
-                isControlCenterOpen: true
-            ) == .activeDragOrConfirm
-        )
-        precondition(
-            S.EscPriorityResolver.resolve(
-                isQuickPanelOrMenuOpen: true,
-                isControlCenterOpen: true
-            ) == .quickPanelOrMenu
-        )
-        precondition(
-            S.EscPriorityResolver.resolve(
-                isControlCenterOpen: true
+                isControlCenterOpen: true,
+                platform: .windows
             ) == .controlCenter
         )
         precondition(S.EscPriorityResolver.resolve() == .none)

@@ -123,6 +123,24 @@ enum UITransition {
             current = destination
             future.removeAll()
         }
+        func peekStep(forward: Bool, resolve: (Route) -> Route = { $0 }) -> Route? {
+            let candidates = forward ? future : past
+            for candidate in candidates.reversed() {
+                if resolve(candidate) != current {
+                    return candidate
+                }
+            }
+            return nil
+        }
+        func canStep(forward: Bool, resolve: (Route) -> Route = { $0 }) -> Bool {
+            peekStep(forward: forward, resolve: resolve) != nil
+        }
+        func canGoBack(in summary: Summary) -> Bool {
+            canStep(forward: false, resolve: { $0.resolving(in: summary) })
+        }
+        func canGoForward(in summary: Summary) -> Bool {
+            canStep(forward: true, resolve: { $0.resolving(in: summary) })
+        }
         @discardableResult
         mutating func step(forward: Bool, resolve: (Route) -> Route = { $0 }) -> Bool {
             if forward {

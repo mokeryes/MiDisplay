@@ -28,7 +28,8 @@ final class UIP3ThemeRuntime: ObservableObject {
     ) {
         self.policy = policy
         self.startupRecord = startupRecord
-        self.isPreviewOverrideActive = (policy.previewOverride != nil)
+        let resolvedPreview = UIP3Shell.ThemeCenterSkeletonState.resolvePreviewOverride(policy: policy)
+        self.isPreviewOverrideActive = (resolvedPreview.themeId != nil || resolvedPreview.appearance != nil)
 
         let env = initialEnvironment ?? Self.detectSystemEnvironment()
         let catalog = Self.makeCatalog(appVersion: env.appVersion)
@@ -41,13 +42,10 @@ final class UIP3ThemeRuntime: ObservableObject {
             persistHandler: nil
         )
 
-        if let preview = policy.previewOverride {
-            let targetAppearance = preview.appearance.map { UITheme.AppearanceMode(transitionAppearance: $0) }
-            if let themeId = preview.themeId {
-                _ = coord.apply(themeId: themeId, appearance: targetAppearance)
-            } else if let targetAppearance {
-                _ = coord.applyAppearance(targetAppearance)
-            }
+        if let themeId = resolvedPreview.themeId {
+            _ = coord.apply(themeId: themeId, appearance: resolvedPreview.appearance)
+        } else if let targetAppearance = resolvedPreview.appearance {
+            _ = coord.applyAppearance(targetAppearance)
         }
 
         self.coordinator = coord

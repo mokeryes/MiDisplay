@@ -91,17 +91,17 @@ final class UIP3ControlCenterWindowController: NSObject, NSWindowDelegate {
             isShortcutRecording: false,
             hasActiveDragOrConfirm: boundAdapter?.brightnessFlow.dragLock != nil,
             isQuickPanelOrMenuOpen: MenuBarController.shared?.isPanelVisible == true,
-            isControlCenterOpen: isVisible
+            isControlCenterOpen: isVisible,
+            platform: .macOS
         )
         switch target {
-        case .calibration, .systemDialog, .shortcutRecorder, .none:
+        case .calibration, .systemDialog, .shortcutRecorder, .controlCenter, .none:
+            // Preserve macOS native Cmd+W close behavior; Esc never closes Control Center or quits the app.
             return
         case .activeDragOrConfirm:
             boundAdapter?.cancelActiveBrightnessDrag(reason: .cancelled)
         case .quickPanelOrMenu:
             MenuBarController.shared?.closePanel()
-        case .controlCenter:
-            window?.performClose(nil)
         }
     }
 
@@ -255,7 +255,11 @@ private struct UIP3ControlCenterContentView: View {
             .padding(.bottom, p.spacePage)
         }
         .frame(width: 224)
-        .background(p.surface.opacity(p.isDark ? 0.52 : 0.62))
+        .background(
+            (p.reduceTransparency || p.isHighContrast || p.isEmergencyFallback || p.isHybridNeumorphism)
+                ? p.surface
+                : p.surface.opacity(p.isDark ? 0.52 : 0.62)
+        )
     }
 
     private func sidebarItem(
