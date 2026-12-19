@@ -445,11 +445,19 @@ final class MenuBarController: NSObject, NSWindowDelegate {
         lastReportedContentHeights[mode] = ceil(measuredSize.height)
 
         guard mode == activeMode, let panel else { return }
+        let anchorWindow = statusItem.button?.window
+        let screen = anchorWindow?.screen ?? panel.screen ?? NSScreen.main
+        let visibleFrame = screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        if let anchorRect = anchorWindow?.frame {
+            currentMaxPanelHeight = MenuBarPanelPlacement.maxPanelHeight(
+                anchorRect: anchorRect,
+                visibleFrame: visibleFrame,
+                topGap: Self.topGapBelowMenuBar
+            )
+        }
         let clampedHeight = max(120, min(ceil(measuredSize.height), currentMaxPanelHeight))
         guard abs(panel.frame.height - clampedHeight) >= 1 else { return }
 
-        let screen = statusItem.button?.window?.screen ?? panel.screen ?? NSScreen.main
-        let visibleFrame = screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
         let resized = MenuBarPanelPlacement.resizedFramePreservingTop(
             currentFrame: panel.frame,
             contentSize: CGSize(width: width(for: mode), height: clampedHeight),
@@ -458,6 +466,7 @@ final class MenuBarController: NSObject, NSWindowDelegate {
         panel.setFrame(resized, display: true, animate: false)
         panel.contentView?.frame = NSRect(origin: .zero, size: resized.size)
         hostingController?.view.frame = NSRect(origin: .zero, size: resized.size)
+        panel.contentView?.layoutSubtreeIfNeeded()
         panel.invalidateShadow()
     }
 
@@ -593,17 +602,13 @@ private struct MenuBarPanelShellBody: View {
         let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
         let shape = RoundedRectangle(cornerRadius: DS.cardRadius, style: .continuous)
 
-        Group {
-            if needsScroll {
-                // 内容超过屏幕可用高度：面板封顶，内部滚动；内容滚过顶部时柔和淡出
-                ScrollView(showsIndicators: false) {
-                    measuredPanelContent
-                }
-                .softTopScrollEdge()
-            } else {
-                measuredPanelContent
-            }
+        // 保持单一 ScrollView 树结构，仅在内容未超限时禁用滚动：
+        // 避免音频路由动态展开/折叠跨越 maxHeight 时整棵 PanelContent 重建导致动画中断或状态丢失
+        ScrollView(showsIndicators: false) {
+            measuredPanelContent
         }
+        .scrollDisabled(!needsScroll)
+        .softTopScrollEdge()
         .frame(width: width)
         // 始终以顶部对齐铺满窗口：即使窗口暂时比内容矮 / 高，圆角与顶边都不会漂移，溢出只会发生在底部并被裁剪
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)

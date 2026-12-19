@@ -18,16 +18,7 @@ struct AudioRouterTapeView: View {
     }
 
     private var outputChunksOfThree: [[AudioMixerOutputRow]] {
-        let items = coordinator.outputs
-        guard !items.isEmpty else { return [] }
-        var chunks: [[AudioMixerOutputRow]] = []
-        var idx = 0
-        while idx < items.count {
-            let end = min(idx + 3, items.count)
-            chunks.append(Array(items[idx..<end]))
-            idx = end
-        }
-        return chunks
+        AudioRouterHelpers.chunked(coordinator.outputs, size: 3)
     }
 
     var body: some View {
@@ -35,20 +26,18 @@ struct AudioRouterTapeView: View {
 
         ZStack {
             VStack(alignment: .leading, spacing: 9) {
-                // 1. Top Host Source Bar (38 pt tiles)
+                // 1. Top Host Source Bar (HostOSLogo + % tiles, 38 pt)
                 if !coordinator.hosts.isEmpty {
                     HStack(spacing: 6) {
                         ForEach(coordinator.hosts) { host in
+                            let os = AudioRouterHelpers.hostOS(for: host)
                             AudioRouterVolTile(
                                 label: host.shortName,
                                 accessibilityTitle: host.name,
+                                tooltip: "\(host.name) · \(host.muted ? "已静音" : "音源音量 \(host.volume)%")（点击静音，横向拖动调音）",
                                 volume: host.volume,
                                 muted: host.muted,
-                                style: .inline(
-                                    iconName: AudioRouterHelpers.hostIconName(isLocal: host.isLocal),
-                                    muteIconName: "speaker.slash",
-                                    useSolidBackground: false
-                                ),
+                                style: .hostInline(os: os, useSolidBackground: false),
                                 onTapToggleMute: {
                                     coordinator.toggleHostMute(hostId: host.hostId)
                                 },
@@ -64,47 +53,51 @@ struct AudioRouterTapeView: View {
                     .frame(height: 38)
                 }
 
-                // 2. Tape Control Bar (Status + Flip Capsule; NO Write button)
+                // 2. Tape Control Bar (Icon-First Status + Pure Icon Flip Capsule)
                 HStack(alignment: .center, spacing: 8) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
                         Circle()
                             .fill(liveCount > 0 ? p.jade : p.steel)
                             .frame(width: 6, height: 6)
-                        Text(
-                            isFlipped
-                                ? "选择各设备接入音源"
-                                : (liveCount > 0 ? "\(liveCount) 台设备输出中" : "暂无输出")
-                        )
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(p.titanium)
-                        .lineLimit(1)
+                        Image(systemName: isFlipped ? "arrow.2.squarepath" : "speaker.wave.2.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(p.titanium)
+                        Text("\(liveCount)")
+                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(p.titanium)
                     }
                     .padding(.leading, 2)
+                    .help(
+                        isFlipped
+                            ? "编辑模式 · 为各输出设备选择接入的音源主机"
+                            : (liveCount > 0 ? "当前 \(liveCount) 台设备正在输出音频" : "当前暂无活跃输出")
+                    )
 
                     Spacer(minLength: 6)
 
                     Button {
                         toggleFlip()
                     } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "arrow.2.squarepath")
-                                .font(.system(size: 12, weight: .semibold))
-                            Text(isFlipped ? "完成" : "编辑线路")
-                                .font(.system(size: 12, weight: .semibold))
-                        }
-                        .foregroundStyle(p.ink)
-                        .padding(.horizontal, 11)
-                        .frame(height: 28)
-                        .background(
-                            Capsule().fill(hoveringFlip ? p.tileHover : p.tile)
-                        )
-                        .contentShape(Capsule())
+                        Image(systemName: isFlipped ? "checkmark" : "arrow.2.squarepath")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(isFlipped ? p.inkCapsuleText : p.ink)
+                            .frame(width: 34, height: 28)
+                            .background(
+                                Capsule().fill(
+                                    isFlipped
+                                        ? p.inkCapsuleFill
+                                        : (hoveringFlip ? p.tileHover : p.tile)
+                                )
+                            )
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                     .onHover { hoveringFlip = $0 }
+                    .help(isFlipped ? "完成编辑" : "编辑音频线路")
+                    .accessibilityLabel(isFlipped ? "完成编辑音频线路" : "编辑音频线路")
                 }
 
-                // 3. Front (Cassette + 3-Col Output Grid) or Back (Grouped Routing Editor)
+                // 3. Front (Cassette + 3-Col Icon-First Output Grid) or Back (Grouped Routing Editor)
                 if isFlipped {
                     backRoutingEditor(p)
                 } else {
@@ -146,9 +139,10 @@ struct AudioRouterTapeView: View {
                     .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
             }
             .buttonStyle(.plain)
+            .help("点击翻面编辑音频线路")
             .accessibilityLabel("翻面编辑线路")
 
-            // Static 3-column output grid (deterministic offscreen measurement)
+            // Static 3-column icon-first output grid (deterministic offscreen measurement)
             if coordinator.outputs.isEmpty {
                 Text("暂无输出设备")
                     .font(.system(size: 12.5, weight: .medium))
@@ -160,14 +154,21 @@ struct AudioRouterTapeView: View {
                         HStack(spacing: 6) {
                             ForEach(rowItems) { output in
                                 let live = coordinator.isOutputLive(outputGlobalId: output.globalId)
+                                let isMuted = output.muted || output.isSuspendedByDisconnect
+                                let hostOS = AudioRouterHelpers.hostOS(
+                                    forHostId: output.descriptor.hostId,
+                                    hosts: coordinator.hosts
+                                )
                                 AudioRouterVolTile(
                                     label: output.displayName,
-                                    accessibilityTitle: output.displayName,
+                                    accessibilityTitle: "\(output.hostShortName) \(output.displayName)",
+                                    tooltip: "\(output.hostShortName) · \(output.displayName) · \(isMuted ? "已静音" : "\(output.volume)%")（点击静音，横向拖动调音）",
                                     volume: output.volume,
-                                    muted: output.muted || output.isSuspendedByDisconnect,
+                                    muted: isMuted,
                                     style: .tapeGrid(
                                         iconName: AudioRouterHelpers.iconName(for: output.kind),
-                                        isLive: live
+                                        isLive: live,
+                                        hostOS: hostOS
                                     ),
                                     isDisabled: output.isSuspendedByDisconnect && !output.isOnline,
                                     onDragBegin: { coordinator.beginOutputDrag() },
@@ -214,11 +215,16 @@ struct AudioRouterTapeView: View {
                         .padding(.vertical, 20)
                 } else {
                     ForEach(Array(groups.enumerated()), id: \.element.id) { gIdx, group in
-                        Text(group.hostTitle)
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(p.titanium)
-                            .padding(.top, gIdx == 0 ? 0 : 4)
-                            .padding(.horizontal, 2)
+                        HStack(spacing: 5) {
+                            HostOSLogo(os: group.hostOS, style: .custom(width: 14), tint: p.titanium)
+                            Text(group.hostTitle)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(p.titanium)
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.top, gIdx == 0 ? 0 : 4)
+                        .padding(.horizontal, 2)
 
                         ForEach(group.items) { output in
                             TapeEditOutputRow(
@@ -277,6 +283,7 @@ struct AudioRouterTapeView: View {
                     let isOn = routedSet.contains(host.hostId)
                     TapeSheetHostChoiceRow(
                         title: host.name,
+                        hostOS: AudioRouterHelpers.hostOS(for: host),
                         isSelected: isOn
                     ) {
                         coordinator.toggleOutputHostRoute(
@@ -350,19 +357,23 @@ private struct TapeEditOutputRow: View {
 
     var body: some View {
         let p = AudioRouterPalette(colorScheme: colorScheme, contrast: colorContrast)
+        let routedSet = Set(output.routedHostIds)
+        let connectedHosts = hosts.filter { routedSet.contains($0.hostId) }
         let joined = AudioRouterHelpers.joinedRoutedHostNames(
             routedHostIds: output.routedHostIds,
             hosts: hosts,
             separator: " + "
         )
-        let isEmpty = joined.isEmpty
+        let isEmpty = connectedHosts.isEmpty
+        let isMuted = output.muted || output.isSuspendedByDisconnect
 
         HStack(spacing: 6) {
             AudioRouterVolTile(
                 label: output.displayName,
-                accessibilityTitle: output.displayName,
+                accessibilityTitle: "\(output.hostShortName) \(output.displayName)",
+                tooltip: "\(output.hostShortName) · \(output.displayName) · \(isMuted ? "已静音" : "\(output.volume)%")",
                 volume: output.volume,
-                muted: output.muted || output.isSuspendedByDisconnect,
+                muted: isMuted,
                 style: .inline(
                     iconName: AudioRouterHelpers.iconName(for: output.kind),
                     muteIconName: "speaker.slash",
@@ -376,19 +387,29 @@ private struct TapeEditOutputRow: View {
             )
 
             Button(action: onPickSources) {
-                HStack(spacing: 6) {
-                    Text(isEmpty ? "未连接" : joined)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(isEmpty ? p.titanium2 : p.ink)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                HStack(spacing: 5) {
+                    if isEmpty {
+                        Image(systemName: "plus")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(p.titanium2)
+                    } else {
+                        HStack(spacing: 4) {
+                            ForEach(connectedHosts) { host in
+                                HostOSLogo(
+                                    os: AudioRouterHelpers.hostOS(for: host),
+                                    style: .custom(width: 16),
+                                    tint: p.ink
+                                )
+                            }
+                        }
+                    }
                     Spacer(minLength: 2)
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(isEmpty ? p.titanium2 : p.titanium)
                 }
                 .padding(.horizontal, 10)
-                .frame(width: 124, height: 38)
+                .frame(width: 82, height: 38)
                 .background(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .fill(hoveringPick ? p.tileHover : p.tile)
@@ -398,6 +419,8 @@ private struct TapeEditOutputRow: View {
             .buttonStyle(.plain)
             .onHover { hoveringPick = $0 }
             .disabled(output.isSuspendedByDisconnect && !output.isOnline)
+            .help(isEmpty ? "为 \(output.displayName) 选择接入音源" : "\(output.displayName) 已接入：\(joined) · 点击修改")
+            .accessibilityLabel("\(output.displayName) 接入音源：\(isEmpty ? "未连接" : joined)")
         }
         .frame(height: 38)
     }
@@ -405,6 +428,7 @@ private struct TapeEditOutputRow: View {
 
 private struct TapeSheetHostChoiceRow: View {
     let title: String
+    let hostOS: ConnectedHostOS
     let isSelected: Bool
     let action: () -> Void
 
@@ -415,9 +439,11 @@ private struct TapeSheetHostChoiceRow: View {
     var body: some View {
         let p = AudioRouterPalette(colorScheme: colorScheme, contrast: colorContrast)
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let fg = isSelected ? p.inkCapsuleText : p.ink
 
         Button(action: action) {
             HStack(spacing: 8) {
+                HostOSLogo(os: hostOS, style: .micro, tint: fg)
                 Text(title)
                     .font(.system(size: 13, weight: .semibold))
                     .lineLimit(1)
@@ -425,7 +451,7 @@ private struct TapeSheetHostChoiceRow: View {
                 Image(systemName: isSelected ? "checkmark" : "plus")
                     .font(.system(size: 13, weight: .semibold))
             }
-            .foregroundStyle(isSelected ? p.inkCapsuleText : p.ink)
+            .foregroundStyle(fg)
             .padding(.horizontal, 13)
             .frame(maxWidth: .infinity)
             .frame(height: 40)
