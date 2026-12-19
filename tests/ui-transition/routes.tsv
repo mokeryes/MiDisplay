@@ -1,0 +1,15 @@
+home	monitors	1
+display	monitors	3
+layout	monitors	7
+peer	synergy	11
+kvm	synergy	31
+clip	synergy	43
+files	synergy	43
+audio	audio	75
+io	audio	75
+theme	general	1
+startup	general	223
+keys	general	223
+permissions	general	223
+updates	general	223
+logs	general	223

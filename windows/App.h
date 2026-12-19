@@ -12,6 +12,7 @@
 #include "SettingsWindow.h"
 #include "TransferCapsuleHud.h"
 #include "TrayProtocol.h"
+#include "UITransition.h"
 #include "VolumeHud.h"
 
 class App : public winrt::Microsoft::UI::Xaml::ApplicationT<App, winrt::Microsoft::UI::Xaml::Markup::IXamlMetadataProvider>
@@ -30,13 +31,14 @@ private:
     static LRESULT CALLBACK MessageProc(HWND, UINT, WPARAM, LPARAM);
     LRESULT Request(UINT message, LPARAM value = 0);
     void PostCommand(TrayProtocol::Command cmd, int value = 0);
+    void DispatchUI(UITransition::Action action);
     bool SendCopyData(ULONG_PTR dataId, void const* payload, size_t size);
     void RequestExit();
     void EnsurePanel();
     void EnsureContextMenu();
     void EnsureSettings();
     void PrewarmResidentViews();
-    void Show(TrayProtocol::View view);
+    void Show(TrayProtocol::View view, std::optional<UITransition::Pane> pane = std::nullopt);
     void ShowHud();
     void SyncTransferCapsule();
 
@@ -46,6 +48,10 @@ private:
     bool m_prewarmed{};
     bool m_wasPendingTrust{};
     TrayProtocol::Snapshot m_state{};
+    UITransition::Policy m_policy{};
+    UITransition::Presenters m_presenters;
+    std::unique_ptr<UITransition::Store> m_transition;
+    uint64_t m_delivery{};
     std::unique_ptr<MainWindow> m_panel;
     std::unique_ptr<ContextMenuWindow> m_contextMenu;
     std::unique_ptr<SettingsWindow> m_settings;

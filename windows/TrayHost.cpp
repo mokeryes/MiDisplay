@@ -12,6 +12,8 @@
 #include "SystemDisplay.h"
 #include "TrayIcon.h"
 #include "TrayProtocol.h"
+#include "UITransition.h"
+#include "UIThemeRecord.h"
 #include "Util.h"
 #include "VolumeKeyPolicy.h"
 #include <commctrl.h>
@@ -453,9 +455,9 @@ namespace
                 if (!host.child || host.retiring || pid != GetProcessId(host.child.get()) || host.endpoint) return 0;
                 host.endpoint = sender;
                 host.childReady = true;
-                // Finish the synchronous handshake before sending any state or views.
+                // Old clients still get exactly 1. No second round trip or snapshot ABI change.
                 host.QueuePublish();
-                return 1;
+                return UITransition::Negotiate(host.uiPolicy, l);
             }
             if (msg == Retire)
             {
@@ -834,6 +836,16 @@ namespace
             QueuePublish();
         }
 
+        UITransition::Policy const uiPolicy = UITransition::StartupPolicy();
+        // The tray can run without XAML. Balance only our own WinRT initialization.
+        std::optional<UITransition::ThemeRecord> const startupRecord = [this]() -> std::optional<UITransition::ThemeRecord> {
+            if (!uiPolicy.enabled) return {};
+            auto hr = RoInitialize(RO_INIT_SINGLETHREADED);
+            if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return {};
+            auto record = UITransition::ThemePreferences::Read();
+            if (SUCCEEDED(hr)) RoUninitialize();
+            return record;
+        }();
         TrayIcon tray;
         std::shared_ptr<CallbackQueue> callbacks = std::make_shared<CallbackQueue>();
         std::shared_ptr<AppState> state;

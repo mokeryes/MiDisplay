@@ -78,11 +78,15 @@ void App::OnLaunched(LaunchActivatedEventArgs const&)
     Resources().MergedDictionaries().Append(Controls::XamlControlsResources());
 
     // 握手成功后 UI 进程常驻隐藏待命，不再设自毁定时器（彻底消除 1s Retire 销毁/冷启延迟）
-    if (!Request(Ready))
+    auto const reply = Request(Ready, UITransition::StartupPolicy().enabled ? UITransition::Hello : 0);
+    if (!reply)
     {
         TerminateProcess(GetCurrentProcess(), ERROR_CANCELLED);
         return;
     }
+    m_policy = UITransition::Decode(reply);
+    if (m_policy.enabled)
+        m_transition = std::make_unique<UITransition::Store>(reinterpret_cast<uintptr_t>(m_endpoint));
 
     // 后台低优先级预热常驻隐藏的主面板与右键浮层，保证首次点击托盘即 0ms 瞬时弹出
     DispatcherQueue::GetForCurrentThread().TryEnqueue(DispatcherQueuePriority::Low, [this] {
@@ -107,7 +111,33 @@ LRESULT App::Request(UINT message, LPARAM value)
 
 void App::PostCommand(Command cmd, int value)
 {
+    if (m_transition && cmd == Command::Refresh)
+    {
+        DispatchUI({UITransition::Kind::Refresh});
+        return;
+    }
     PostMessageW(m_tray, UINT(cmd), reinterpret_cast<WPARAM>(m_endpoint), value);
+}
+
+void App::DispatchUI(UITransition::Action action)
+{
+    // Never retry an action after handing it off. A device write has no P1 sink.
+    auto present = [this](UITransition::Action const& request) {
+        using namespace UITransition;
+        if (request.kind == Kind::Refresh)
+            return PostMessageW(m_tray, UINT(Command::Refresh), reinterpret_cast<WPARAM>(m_endpoint), 0) != FALSE;
+        if (request.kind != Kind::Open) return false;
+        return m_presenters.Present(request.route, m_policy, [this](UITransition::Pane pane) {
+            switch (pane)
+            {
+            case UITransition::Pane::Synergy: Show(View::SettingsSynergy); break;
+            case UITransition::Pane::Audio: Show(View::SettingsAudio); break;
+            default: Show(View::Settings, pane); break;
+            }
+            return true;
+        });
+    };
+    if (m_transition) m_transition->Dispatch(m_transition->Issue(std::move(action)), present);
 }
 
 bool App::SendCopyData(ULONG_PTR dataId, void const* payload, size_t size)
@@ -167,7 +197,10 @@ void App::EnsurePanel()
     });
     m_panel->SetTrayRectProvider([this](RECT& rect) { return TrayIcon::GetIconRect(m_tray, rect); });
     m_panel->OnOpenSettings = [this] { Show(View::Settings); };
-    m_panel->OnOpenAudioSettings = [this] { Show(View::SettingsAudio); };
+    m_panel->OnOpenAudioSettings = [this] {
+        if (m_transition) DispatchUI({UITransition::Kind::Open, {UITransition::Page::Audio}});
+        else Show(View::SettingsAudio);
+    };
     m_panel->OnExit = [this] { RequestExit(); };
     Log::Line(L"panel created");
 }
@@ -252,6 +285,9 @@ LRESULT CALLBACK App::MessageProc(HWND hwnd, UINT message, WPARAM w, LPARAM l)
         if (message == StateChanged)
         {
             self->m_updateQueued = false;
+            if (self->m_transition)
+                self->m_transition->Receive(UITransition::Project(self->m_state),
+                    reinterpret_cast<uintptr_t>(hwnd), ++self->m_delivery);
             self->PrewarmResidentViews();
             if (self->m_panel) self->m_panel->ApplyState();
             if (self->m_contextMenu) self->m_contextMenu->ApplyState();
@@ -263,7 +299,8 @@ LRESULT CALLBACK App::MessageProc(HWND hwnd, UINT message, WPARAM w, LPARAM l)
             self->m_wasPendingTrust = self->m_state.hasPendingTrust;
             if (becamePendingTrust)
             {
-                self->Show(View::SettingsSynergy);
+                if (self->m_transition) self->DispatchUI({UITransition::Kind::Open, {UITransition::Page::Peer}});
+                else self->Show(View::SettingsSynergy);
             }
             return 0;
         }
@@ -436,7 +473,7 @@ void App::ShowHud()
     }
 }
 
-void App::Show(View view)
+void App::Show(View view, std::optional<UITransition::Pane> pane)
 {
     switch (view)
     {
@@ -475,6 +512,8 @@ void App::Show(View view)
         {
             m_settings->ShowOnAudioPane();
         }
+        else if (pane == UITransition::Pane::Monitors) m_settings->ShowOnMonitorsPane();
+        else if (pane == UITransition::Pane::General) m_settings->ShowOnGeneralPane();
         else
         {
             m_settings->Show();

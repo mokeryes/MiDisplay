@@ -46,6 +46,8 @@ public:
     void Show();
     void ShowOnSynergyPane();
     void ShowOnAudioPane();
+    void ShowOnMonitorsPane() { SwitchPane(Pane::Monitors); Show(); }
+    void ShowOnGeneralPane() { SwitchPane(Pane::General); Show(); }
     void Hide();
     void ApplySnapshot(TrayProtocol::Snapshot const& state);
 

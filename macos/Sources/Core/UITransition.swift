@@ -1,0 +1,227 @@
+import Foundation
+
+// Value-only contract. The owner serializes events on the UI thread.
+enum UITransition {
+    enum Pane: String { case monitors, synergy, audio, general }
+    enum Page: String, CaseIterable {
+        case home, display, layout, peer, kvm, clip, files, audio, io, theme
+        case startup, keys, permissions, updates, logs
+
+        var batch: Int {
+            switch self {
+            case .home, .theme: return 0
+            case .display: return 1
+            case .layout: return 2
+            case .peer: return 3
+            case .kvm: return 4
+            case .clip, .files: return 5
+            case .audio, .io: return 6
+            default: return 7
+            }
+        }
+        var legacy: Pane {
+            switch self {
+            case .home, .display, .layout: return .monitors
+            case .peer, .kvm, .clip, .files: return .synergy
+            case .audio, .io: return .audio
+            default: return .general
+            }
+        }
+    }
+
+    struct Policy {
+        let enabled: Bool
+        let batches: UInt8
+        let candidate: Bool
+        init(_ env: [String: String]) {
+            enabled = env["MIDISPLAY_UI_P1"] == "1" && ["", "0"].contains(env["MIDISPLAY_LEGACY_UI"] ?? "")
+            let mask = env["MIDISPLAY_UI_BATCHES", default: ""]
+            batches = enabled && !mask.isEmpty && mask.utf8.allSatisfy({ (48...57).contains($0) })
+                ? UInt8(mask) ?? 0 : 0
+            candidate = enabled && env["MIDISPLAY_UI_THEME"] == "1"
+        }
+        // Transitive prerequisites M0..M7, including the requested module.
+        func permits(_ page: Page, installed: UInt8) -> Bool {
+            let required: UInt8 = [1, 3, 7, 11, 31, 43, 75, 223][page.batch]
+            return enabled && (batches & installed & required) == required
+        }
+
+    }
+
+    struct Route: Equatable {
+        let page: Page
+        var object: String? = nil
+        var anchor: String? = nil
+    }
+    struct Router {
+        private(set) var current = Route(page: .home)
+        private var past: [Route] = []
+        private var future: [Route] = []
+        mutating func clearMissingTarget() { current = Route(page: current.page) }
+        mutating func open(_ destination: Route) {
+            guard destination != current else { return }
+            if past.count == 64 { past.removeFirst() }
+            past.append(current)
+            current = destination
+            future.removeAll()
+        }
+        mutating func step(forward: Bool) {
+            if forward, let next = future.popLast() {
+                past.append(current)
+                current = next
+            } else if !forward, let last = past.popLast() {
+                future.append(current)
+                current = last
+            }
+        }
+    }
+
+    // Register complete batches only. A presenter owns the request once selected.
+    // In particular, never retry through the old UI after a new presenter fails.
+    final class Presenters {
+        typealias Presenter = (Route) -> Bool
+        private var handlers: [Int: Presenter] = [:]
+        func register(batch: Int, _ handler: Presenter?) {
+            guard (0...7).contains(batch) else { return }
+            handlers[batch] = handler
+        }
+        func present(_ route: Route, policy: Policy, fallback: (Pane) -> Bool) -> Bool {
+            let installed = handlers.keys.reduce(UInt8(0)) { $0 | (1 << $1) }
+            if policy.permits(route.page, installed: installed), let handler = handlers[route.page.batch] {
+                return handler(route)
+            }
+            return fallback(route.page.legacy)
+        }
+    }
+
+    struct Screen: Equatable {
+        let id: String
+        let name: String
+        let online: Bool
+        let brightness: Int?
+        var sleeping = false
+    }
+    struct Summary: Equatable {
+        var screens: [Screen] = []
+        var selected: String? = nil
+        var connected = false
+        var transfers = 0
+        var outputs = 0
+
+        func target(_ id: String) -> Screen? {
+            guard !id.isEmpty else { return nil }
+            let matches = screens.filter { $0.id == id }
+            return matches.count == 1 ? matches.first : nil
+        }
+    }
+
+    enum Action: Equatable {
+        case open(Route), back, forward, refresh
+        case brightness(String, Int)
+    }
+    struct Request {
+        let session: UInt64
+        let sequence: UInt64
+        let revision: UInt64
+        let action: Action
+    }
+    enum Result { case accepted, stale, unavailable }
+
+    final class Store {
+        let session: UInt64
+        private(set) var summary = Summary()
+        private(set) var router = Router()
+        private(set) var revision: UInt64 = 0
+        private var received: UInt64 = 0
+        private var issued: UInt64 = 0
+        private var consumed: UInt64 = 0
+        private var listeners: [String: (Summary) -> Void] = [:]
+
+        init(session: UInt64) { self.session = session }
+
+        // One subscription per presentation, including across repeated openings.
+        func observe(_ key: String, _ listener: ((Summary) -> Void)?) {
+            listeners[key] = listener
+        }
+
+        @discardableResult
+        func receive(_ value: Summary, session: UInt64, sequence: UInt64) -> Bool {
+            guard session == self.session, sequence > received else { return false }
+            received = sequence
+            guard revision == 0 || value != summary else { return true }
+            summary = value
+            revision += 1
+            let version = revision
+            for key in Array(listeners.keys) {
+                guard revision == version else { break }
+                listeners[key]?(value)
+            }
+            return true
+        }
+
+        func request(_ action: Action) -> Request {
+            issued += 1
+            return Request(session: session, sequence: issued, revision: revision, action: action)
+        }
+
+        // An accepted command is not a device acknowledgement. Only receive() updates state.
+        func dispatch(_ request: Request, to sink: (Action) -> Bool) -> Result {
+            guard request.session == session, request.sequence <= issued,
+                  request.sequence > consumed else { return .stale }
+            consumed = request.sequence
+            var next = router
+            switch request.action {
+            case .open(let route): next.open(route)
+            case .back: next.step(forward: false)
+            case .forward: next.step(forward: true)
+            case .refresh: return sink(.refresh) ? .accepted : .unavailable
+            case .brightness(let id, let value):
+                guard request.revision == revision else { return .stale }
+                let minimum = id.hasPrefix("builtin:") ? 0 : 1
+                guard (minimum...100).contains(value), summary.selected == id,
+                      let screen = summary.target(id), screen.online, !screen.sleeping,
+                      screen.brightness != nil else { return .unavailable }
+                return sink(request.action) ? .accepted : .unavailable
+            }
+            if next.current == router.current && request.action != .open(next.current) { return .unavailable }
+            if let id = next.current.object, [.display, .layout].contains(next.current.page),
+               summary.target(id) == nil { next.clearMissingTarget() }
+            guard sink(.open(next.current)) else { return .unavailable }
+            router = next
+            return .accepted
+        }
+    }
+
+    // Only the theme coordinator may persist a confirmed selection. No startup writes.
+    struct Selection: Codable, Equatable {
+        enum Appearance: String, Codable { case system, light, dark }
+        let themeId: String
+        let version: String
+        let appearance: Appearance
+        var valid: Bool { !themeId.isEmpty && !version.isEmpty }
+    }
+    struct Record: Codable, Equatable {
+        let recordVersion: Int
+        let active: Selection
+        var previous: Selection? = nil
+    }
+    struct Preferences {
+        static let key = "MiDisplay.UI.ThemeRecord"
+        let defaults: UserDefaults
+
+        func read() -> Record? {
+            guard let data = defaults.data(forKey: Self.key), data.count <= 4096,
+                  let record = try? JSONDecoder().decode(Record.self, from: data),
+                  record.recordVersion == 1, record.active.valid, record.previous?.valid != false else { return nil }
+            return record
+        }
+
+        func saveConfirmed(_ value: Record) -> Bool {
+            guard value.recordVersion == 1, value.active.valid, value.previous?.valid != false,
+                  defaults.object(forKey: Self.key) == nil || read() != nil,
+                  let data = try? JSONEncoder().encode(value), data.count <= 4096 else { return false }
+            defaults.set(data, forKey: Self.key)
+            return read() == value
+        }
+    }
+}

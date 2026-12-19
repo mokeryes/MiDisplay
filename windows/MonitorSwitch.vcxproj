@@ -171,6 +171,8 @@
     <ClInclude Include="TransferCapsuleHud.h" />
     <ClInclude Include="TrayIcon.h" />
     <ClInclude Include="TrayProtocol.h" />
+    <ClInclude Include="UITransition.h" />
+    <ClInclude Include="UIThemeRecord.h" />
     <ClInclude Include="UiTheme.h" />
     <ClInclude Include="Updater.h" />
     <ClInclude Include="Util.h" />

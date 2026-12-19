@@ -17,6 +17,7 @@ final class MenuBarController: NSObject, NSWindowDelegate {
     static weak var shared: MenuBarController?
 
     private let state: AppState
+    let transition: UITransitionAdapter?
     private let statusItem: NSStatusItem
     private var panel: MenuBarPanel?
     private var hostingController: NSHostingController<AnyView>?
@@ -54,6 +55,8 @@ final class MenuBarController: NSObject, NSWindowDelegate {
 
     init(state: AppState) {
         self.state = state
+        let policy = UITransition.Policy(ProcessInfo.processInfo.environment)
+        transition = policy.enabled ? UITransitionAdapter(state: state, policy: policy) : nil
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         super.init()
         Self.shared = self
@@ -867,7 +870,11 @@ private struct ContextPopoverContent: View {
                         }
                         ContextActionCapsule(icon: "rectangle.connected.to.line.below", title: "多机协同设置…") {
                             onDismiss()
-                            state.openSettings(pane: .synergy)
+                            if let adapter = MenuBarController.shared?.transition {
+                                adapter.send(.open(.init(page: .peer)))
+                            } else {
+                                state.openSettings(pane: .synergy)
+                            }
                         }
                     }
                 }
@@ -876,7 +883,11 @@ private struct ContextPopoverContent: View {
                     HStack(spacing: 8) {
                         ContextActionCapsule(icon: "arrow.clockwise", title: "刷新") {
                             onDismiss()
-                            state.refreshAll()
+                            if let adapter = MenuBarController.shared?.transition {
+                                adapter.send(.refresh)
+                            } else {
+                                state.refreshAll()
+                            }
                         }
                         ContextActionCapsule(icon: "gearshape", title: "设置") {
                             onDismiss()
