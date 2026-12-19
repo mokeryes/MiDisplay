@@ -927,7 +927,7 @@ TrayProtocol::Snapshot AppState::Snapshot() const
             subtitle = subtitle.empty() ? display.spatialTag : display.spatialTag + L" · " + subtitle;
         }
         CopyWideTruncated(slot.subtitle, std::size(slot.subtitle), subtitle);
-        CopyWideTruncated(slot.stableKey, std::size(slot.stableKey), display.stableKey);
+        CopyWideTruncated(slot.stableKey, std::size(slot.stableKey), TrayProtocol::FormatStableKey(display.stableKey));
         auto bound = m_displayMapping.monitorIdByDisplayKey.find(display.stableKey);
         if (bound != m_displayMapping.monitorIdByDisplayKey.end())
         {
@@ -1039,7 +1039,7 @@ TrayProtocol::Snapshot AppState::Snapshot() const
         snap.monitors[i].captureVolumeKeys = (mon->backendKind == SystemDisplay::DisplayBackendKind::Smart)
             ? true
             : mon->extPref.captureVolumeKeys;
-        CopyWideTruncated(snap.monitors[i].stableKey, std::size(snap.monitors[i].stableKey), mon->physicalDisplayKey);
+        CopyWideTruncated(snap.monitors[i].stableKey, std::size(snap.monitors[i].stableKey), TrayProtocol::FormatStableKey(mon->physicalDisplayKey));
     }
 
     if (auto const* entry = ActiveEntry())
@@ -1048,6 +1048,49 @@ TrayProtocol::Snapshot AppState::Snapshot() const
         snap.volume = static_cast<int>(std::lround(entry->volume));
         snap.maximum = std::max(1, static_cast<int>(std::lround(entry->volumeMax)));
         snap.backlight = static_cast<int>(std::lround(entry->backlight));
+        if (entry->backendKind == SystemDisplay::DisplayBackendKind::Smart)
+        {
+            snap.backlightAvailability = (entry->lastKnownBacklight >= 0)
+                ? TrayProtocol::BacklightAvailability::Known
+                : TrayProtocol::BacklightAvailability::Unknown;
+        }
+        else if (entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc)
+        {
+            if (!entry->ddcProbed)
+            {
+                snap.backlightAvailability = TrayProtocol::BacklightAvailability::Unknown;
+            }
+            else if (!entry->ddcBrightness.supported)
+            {
+                snap.backlightAvailability = TrayProtocol::BacklightAvailability::Unsupported;
+            }
+            else if (entry->ddcBrightness.hasValue || entry->lastKnownBacklight >= 0)
+            {
+                snap.backlightAvailability = TrayProtocol::BacklightAvailability::Known;
+            }
+            else
+            {
+                snap.backlightAvailability = TrayProtocol::BacklightAvailability::Unknown;
+            }
+        }
+        else if (entry->controlTier == SystemDisplay::DisplayControlTier::Tier4AlphaOverlay
+            || entry->backendKind == SystemDisplay::DisplayBackendKind::SoftwareGamma)
+        {
+            if (entry->gdiDeviceName.empty())
+            {
+                snap.backlightAvailability = TrayProtocol::BacklightAvailability::Unsupported;
+            }
+            else
+            {
+                snap.backlightAvailability = (entry->lastKnownBacklight >= 0)
+                    ? TrayProtocol::BacklightAvailability::Known
+                    : TrayProtocol::BacklightAvailability::Unknown;
+            }
+        }
+        else
+        {
+            snap.backlightAvailability = TrayProtocol::BacklightAvailability::Unsupported;
+        }
         snap.online = IsEntryOnline(*entry);
         snap.adbMissing = AdbMissing();
         snap.configured = IsEntryConfigured(*entry);
@@ -3700,6 +3743,94 @@ void AppState::SetBacklight(int target)
     // 旧轮询快照不会回弹覆盖；松手最终值同样走该路径落地最新目标
     SetBacklightForEntry(entry, target, false,
         entry->isSyntheticExternal ? std::chrono::milliseconds(0) : kSliderDragDebounce);
+}
+
+bool AppState::SetBrightnessByTargetId(std::wstring_view targetId, int value, bool isPreview)
+{
+    if (targetId.empty() || value > 100) return false;
+
+    if (targetId.starts_with(L"builtin:"))
+    {
+        if (value < 0 || !m_hasBuiltinDisplay) return false;
+        std::wstring_view const key = targetId.substr(8);
+        if (key.empty()) return false;
+
+        SystemDisplay::DisplayInfo const* matchedBuiltin = nullptr;
+        for (auto const& display : m_displays)
+        {
+            if (!display.isBuiltin) continue;
+            if (TrayProtocol::FormatStableKey(display.stableKey) != key) continue;
+            if (matchedBuiltin != nullptr) return false; // Ambiguous duplicate builtin key: drop write.
+            matchedBuiltin = &display;
+        }
+        if (!matchedBuiltin) return false;
+        if (SystemDisplay::CcdSoftDisconnectManager::Instance().IsSoftDisconnected(matchedBuiltin->stableKey)
+            || m_manualSoftDisconnectedKeys.contains(matchedBuiltin->stableKey))
+        {
+            return false;
+        }
+        SetBuiltinBrightness(value);
+        return true;
+    }
+
+    bool const isSmart = targetId.starts_with(L"smart:");
+    bool const isExternal = !isSmart && targetId.starts_with(L"external:");
+    if (!isSmart && !isExternal) return false;
+
+    // N3 floor = 1 for all non-builtin monitors.
+    if (value < 1) return false;
+
+    std::wstring_view const key = targetId.substr(isSmart ? 6u : 9u);
+    if (key.empty()) return false;
+
+    std::string smartId;
+    if (isSmart)
+    {
+        smartId.reserve(key.size());
+        for (wchar_t ch : key)
+        {
+            if (ch == L'\0' || static_cast<uint32_t>(ch) > 0x7Fu) return false;
+            smartId.push_back(static_cast<char>(ch));
+        }
+    }
+
+    std::shared_ptr<MonitorEntry> matched;
+    for (auto const& entry : m_monitors)
+    {
+        if (!entry) continue;
+        bool const hits = isSmart
+            ? (entry->backendKind == SystemDisplay::DisplayBackendKind::Smart && entry->profile.id == smartId)
+            : (entry->backendKind != SystemDisplay::DisplayBackendKind::Smart
+                && !entry->physicalDisplayKey.empty()
+                && TrayProtocol::FormatStableKey(entry->physicalDisplayKey) == key);
+        if (!hits) continue;
+        if (matched) return false; // Duplicate match: refuse to guess and drop write.
+        matched = entry;
+    }
+
+    if (!matched) return false;
+    if (!IsEntryOnline(*matched)) return false;
+    if (matched->isAutoSoftDisconnected) return false;
+    bool const isManualSoftDisconnected =
+        (!matched->physicalDisplayKey.empty() && m_manualSoftDisconnectedKeys.contains(matched->physicalDisplayKey))
+        || (!matched->pinnedDisplayKey.empty() && m_manualSoftDisconnectedKeys.contains(matched->pinnedDisplayKey));
+    if (isManualSoftDisconnected || matched->isScreenOff) return false;
+
+    if (matched->backendKind == SystemDisplay::DisplayBackendKind::Smart)
+    {
+        if (!matched->selection.primary || matched->lastKnownBacklight < 0) return false;
+    }
+    else
+    {
+        if (!matched->hasPhysicalDisplay || matched->gdiDeviceName.empty()) return false;
+    }
+
+    m_draggingBacklight = isPreview;
+    auto const debounce = (matched->isSyntheticExternal || !isPreview)
+        ? std::chrono::milliseconds(0)
+        : kSliderDragDebounce;
+    SetBacklightForEntry(matched, value, false, debounce);
+    return true;
 }
 
 // force == true 用于全局热键 / 软熄屏路径：即便目标值与最近已知背光相同（例如熄屏态唤醒回同一数值）也必须落地硬件写入。

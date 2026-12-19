@@ -1000,6 +1000,19 @@ namespace
         REQUIRE(previews == 2 && Near(*range.DisplayValue(), 45.0));
         REQUIRE(range.EndDrag(true, [&](double v) { ++commits; lastVal = v; }));
         REQUIRE(commits == 3 && Near(lastVal, 45.0) && !range.IsDragging());
+
+        // P1-8 regression: SyncUnknown(false) mid-drag MUST clear dragging_ and draftValue_
+        range.SyncValue(50.0, true, false, false);
+        REQUIRE(range.BeginDrag(65.0, [&](double v) { ++previews; lastVal = v; }));
+        REQUIRE(range.IsDragging() && range.DisplayValue().has_value() && Near(*range.DisplayValue(), 65.0));
+        range.SyncUnknown(false);
+        REQUIRE(range.Availability() == RangeAvailability::Unknown);
+        REQUIRE(!range.IsEnabled());
+        REQUIRE(!range.IsDragging());
+        REQUIRE(!range.DisplayValue().has_value());
+        REQUIRE(!range.UpdateDrag(75.0, [&](double v) { ++previews; lastVal = v; }));
+        REQUIRE(!range.EndDrag(true, [&](double v) { ++commits; lastVal = v; }));
+        REQUIRE(commits == 3);
     }
 
     std::string ReadAllText(std::filesystem::path const& path)

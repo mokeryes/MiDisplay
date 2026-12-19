@@ -1,6 +1,9 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
+#include <optional>
+#include <string>
 
 #include <winrt/Microsoft.UI.Dispatching.h>
 #include <winrt/Microsoft.UI.Xaml.h>
@@ -12,6 +15,11 @@
 #include "SettingsWindow.h"
 #include "TransferCapsuleHud.h"
 #include "TrayProtocol.h"
+#include "UIP3ContextMenu.h"
+#include "UIP3ControlCenterWindow.h"
+#include "UIP3QuickPanel.h"
+#include "UIP3ShellModel.h"
+#include "UIP3ThemeRuntime.h"
 #include "UITransition.h"
 #include "VolumeHud.h"
 
@@ -27,6 +35,8 @@ public:
     void OnLaunched(winrt::Microsoft::UI::Xaml::LaunchActivatedEventArgs const&);
 
 private:
+    static constexpr unsigned kP3InstalledBatchesMask = (1u << 0) | (1u << 1);
+
     winrt::Microsoft::UI::Xaml::XamlTypeInfo::XamlControlsXamlMetaDataProvider m_metadataProvider;
     static LRESULT CALLBACK MessageProc(HWND, UINT, WPARAM, LPARAM);
     LRESULT Request(UINT message, LPARAM value = 0);
@@ -34,6 +44,23 @@ private:
     void DispatchUI(UITransition::Action action);
     bool SendCopyData(ULONG_PTR dataId, void const* payload, size_t size);
     void RequestExit();
+
+    bool IsP3ShellActive() const noexcept;
+    void RegisterP3Presenters();
+    void EnsureP3ThemeRuntime();
+    void EnsureP3QuickPanel();
+    void EnsureP3ContextMenu();
+    void EnsureP3ControlCenter();
+    UITransition::Summary ProjectCurrentSummary() const;
+    std::optional<int> FindMonitorIndexForId(std::wstring const& id) const;
+    bool MatchesCurrentTargetId(std::wstring const& id) const;
+    bool SelectScreenById(std::wstring const& id);
+    bool SendBrightnessByTargetId(std::wstring const& id, int value, bool isPreview);
+    void PreviewBrightnessForId(std::wstring const& id, int value);
+    void OpenLegacySettingsPane(UITransition::Pane pane);
+    void OpenP3ControlCenterNormal();
+    void OpenP3ControlCenterRoute(UITransition::Route const& route, bool fromQuickPanel);
+
     void EnsurePanel();
     void EnsureContextMenu();
     void EnsureSettings();
@@ -52,9 +79,27 @@ private:
     UITransition::Presenters m_presenters;
     std::unique_ptr<UITransition::Store> m_transition;
     uint64_t m_delivery{};
+
+    // Legacy views (100% untouched when P3 shell is inactive)
     std::unique_ptr<MainWindow> m_panel;
     std::unique_ptr<ContextMenuWindow> m_contextMenu;
     std::unique_ptr<SettingsWindow> m_settings;
     std::unique_ptr<VolumeHud> m_hud;
     std::unique_ptr<TransferHud::TransferCapsuleHud> m_transferCapsule;
+
+    // P3 shell runtime & native views (instantiated ONLY when IsP3ShellActive() == true)
+    std::unique_ptr<UIP3ThemeRuntime> m_p3ThemeRuntime;
+    std::unique_ptr<UIP3QuickPanel> m_p3QuickPanel;
+    std::unique_ptr<UIP3ContextMenu> m_p3ContextMenu;
+    std::unique_ptr<UIP3ControlCenterWindow> m_p3ControlCenter;
+    UIP3Shell::BrightnessFlowController m_p3BrightnessFlow{};
+    UIP3Shell::QuickPanelSession m_p3QuickSession{};
+    UIP3Shell::ControlCenterNavState m_p3NavState{};
+    bool m_isHistoryStep{ false };
+    std::optional<UITransition::Route> m_pendingHistoryRawRoute;
+    bool m_p3PreferBuiltinSelected{ false };
+    std::wstring m_p3BuiltinId;
+    ULONGLONG m_p3LastPreviewTick{ 0 };
+    std::wstring m_p3LastPreviewId;
+    int m_p3LastPreviewValue{ -1 };
 };

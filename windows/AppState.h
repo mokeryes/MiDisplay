@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -162,6 +163,9 @@ public:
 
     void BeginBacklightDrag();
     void SetBacklight(int target);
+    // 按稳定屏幕身份精确写入亮度（smart:<id> / external:<stableKey> / builtin:<stableKey>），
+    // 身份缺失、重复、离线、软断开或熄屏时严格丢弃并返回 false，绝不回退 ActiveEntryShared()。
+    bool SetBrightnessByTargetId(std::wstring_view targetId, int value, bool isPreview);
 
     void ToggleMute();
 

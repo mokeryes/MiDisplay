@@ -109,6 +109,10 @@ final class MenuBarController: NSObject, NSWindowDelegate {
         panel.orderOut(nil)
         activeMode = nil
         hostingController?.rootView = AnyView(EmptyView())
+        if let adapter = transition, adapter.isNewShellEnabled {
+            adapter.cancelActiveBrightnessDrag(reason: .cancelled)
+            adapter.onQuickPanelDismissed()
+        }
         state.onPanelClosed()
         statusItem.button?.highlight(false)
         removeDismissMonitors()
@@ -277,6 +281,23 @@ final class MenuBarController: NSObject, NSWindowDelegate {
         let panel = ensurePanel()
         guard let hostingController else { return }
 
+        if let adapter = transition, adapter.isNewShellEnabled {
+            adapter.cancelActiveBrightnessDrag(reason: .cancelled)
+            if mode == .main {
+                adapter.onQuickPanelOpened()
+            }
+            let targetAppearance: NSAppearance.Name = (adapter.themeRuntime.resolvedMode == .dark) ? .darkAqua : .aqua
+            if panel.appearance?.name != targetAppearance {
+                panel.appearance = NSAppearance(named: targetAppearance)
+            }
+            panel.contentView?.layer?.cornerRadius = adapter.themeRuntime.renderContext.palette.radiusCard
+        } else {
+            if panel.appearance != nil {
+                panel.appearance = nil
+            }
+            panel.contentView?.layer?.cornerRadius = DS.cardRadius
+        }
+
         // 内容为静态（非 Lazy）布局，离屏测量即可得到确定性高度；
         // 若测量异常偏小（未布局的离屏视图），回退到历史真实高度或安全兜底值，绝不以被裁切的切片打开
         let measured = measureContentHeight(for: mode)
@@ -335,17 +356,43 @@ final class MenuBarController: NSObject, NSWindowDelegate {
     private func measureContentHeight(for mode: PopoverMode) -> CGFloat {
         let measureWidth = width(for: mode)
         let rootView: AnyView
-        switch mode {
-        case .main:
-            rootView = AnyView(
-                PanelContent(state: state, isStandaloneWindow: false)
+        if let adapter = transition, adapter.isNewShellEnabled {
+            switch mode {
+            case .main:
+                rootView = AnyView(
+                    UIP3QuickPanelView(
+                        state: state,
+                        adapter: adapter,
+                        isStandaloneWindow: false,
+                        onDismiss: nil
+                    )
+                    .environment(\.uiTheme, adapter.themeRuntime.renderContext)
                     .fixedSize(horizontal: false, vertical: true)
-            )
-        case .contextMenu:
-            rootView = AnyView(
-                ContextPopoverContent(state: state, onDismiss: {})
+                )
+            case .contextMenu:
+                rootView = AnyView(
+                    UIP3ContextMenuView(
+                        state: state,
+                        adapter: adapter,
+                        onDismiss: {}
+                    )
+                    .environment(\.uiTheme, adapter.themeRuntime.renderContext)
                     .fixedSize(horizontal: false, vertical: true)
-            )
+                )
+            }
+        } else {
+            switch mode {
+            case .main:
+                rootView = AnyView(
+                    PanelContent(state: state, isStandaloneWindow: false)
+                        .fixedSize(horizontal: false, vertical: true)
+                )
+            case .contextMenu:
+                rootView = AnyView(
+                    ContextPopoverContent(state: state, onDismiss: {})
+                        .fixedSize(horizontal: false, vertical: true)
+                )
+            }
         }
         let measureController = NSHostingController(rootView: rootView)
         let measureView = measureController.view
@@ -379,7 +426,28 @@ final class MenuBarController: NSObject, NSWindowDelegate {
         newPanel.hidesOnDeactivate = false
         newPanel.delegate = self
         newPanel.onEscape = { [weak self] in
-            self?.closePanel()
+            guard let self else { return }
+            if let adapter = self.transition, adapter.isNewShellEnabled {
+                let target = UIP3Shell.EscPriorityResolver.resolve(
+                    isCalibrationActive: self.state.screenCalibration.isActive,
+                    isSystemDialogOrMenuOpen: NSApp.modalWindow != nil,
+                    isShortcutRecording: false,
+                    hasActiveDragOrConfirm: adapter.brightnessFlow.dragLock != nil,
+                    isQuickPanelOrMenuOpen: self.isPanelVisible,
+                    isControlCenterOpen: UIP3ControlCenterWindowController.shared.isVisible,
+                    platform: .macOS
+                )
+                switch target {
+                case .activeDragOrConfirm:
+                    adapter.cancelActiveBrightnessDrag(reason: .cancelled)
+                case .quickPanelOrMenu:
+                    self.closePanel()
+                default:
+                    break
+                }
+            } else {
+                self.closePanel()
+            }
         }
 
         let controller = NSHostingController(rootView: AnyView(EmptyView()))
@@ -410,6 +478,41 @@ final class MenuBarController: NSObject, NSWindowDelegate {
     }
 
     private func makeRootView(for mode: PopoverMode, maxHeight: CGFloat) -> AnyView {
+        if let adapter = transition, adapter.isNewShellEnabled {
+            switch mode {
+            case .main:
+                return AnyView(
+                    UIP3MenuBarPanelShell(
+                        state: state,
+                        adapter: adapter,
+                        width: Self.panelWidth,
+                        maxHeight: maxHeight,
+                        generation: panelGeneration,
+                        onDismiss: { [weak self] in
+                            self?.closePanel()
+                        },
+                        onContentSizeChange: { [weak self] newSize in
+                            self?.handlePanelContentSizeChange(newSize, mode: .main)
+                        }
+                    )
+                )
+            case .contextMenu:
+                return AnyView(
+                    UIP3ContextPopoverShell(
+                        state: state,
+                        adapter: adapter,
+                        width: Self.contextWidth,
+                        generation: panelGeneration,
+                        onDismiss: { [weak self] in
+                            self?.closePanel()
+                        },
+                        onContentSizeChange: { [weak self] newSize in
+                            self?.handlePanelContentSizeChange(newSize, mode: .contextMenu)
+                        }
+                    )
+                )
+            }
+        }
         switch mode {
         case .main:
             return AnyView(
@@ -1073,6 +1176,143 @@ private struct ContextQuitButton: View {
             withAnimation(.easeOut(duration: 0.12)) {
                 isHovering = hovering
             }
+        }
+    }
+}
+
+// MARK: - P3 Theme-Driven Popover Shells (Active Only When UITransitionAdapter.isNewShellEnabled)
+
+private struct UIP3MenuBarPanelShell: View {
+    @ObservedObject var state: AppState
+    @ObservedObject var adapter: UITransitionAdapter
+    let width: CGFloat
+    let maxHeight: CGFloat
+    let generation: Int
+    let onDismiss: () -> Void
+    let onContentSizeChange: (CGSize) -> Void
+
+    var body: some View {
+        UIP3MenuBarPanelShellBody(
+            state: state,
+            adapter: adapter,
+            width: width,
+            maxHeight: maxHeight,
+            onDismiss: onDismiss,
+            onContentSizeChange: onContentSizeChange
+        )
+        .environment(\.uiTheme, adapter.themeRuntime.renderContext)
+        .id(generation)
+    }
+}
+
+private struct UIP3MenuBarPanelShellBody: View {
+    @ObservedObject var state: AppState
+    @ObservedObject var adapter: UITransitionAdapter
+    let width: CGFloat
+    let maxHeight: CGFloat
+    let onDismiss: () -> Void
+    let onContentSizeChange: (CGSize) -> Void
+
+    @Environment(\.uiTheme) private var theme
+
+    var body: some View {
+        let p = theme.palette
+        let shape = RoundedRectangle(cornerRadius: p.radiusCard, style: .continuous)
+
+        UIP3QuickPanelView(
+            state: state,
+            adapter: adapter,
+            isStandaloneWindow: false,
+            onDismiss: onDismiss,
+            maxHeight: maxHeight
+        )
+        .frame(width: width)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background {
+            UIThemeAirBackdrop()
+        }
+        .clipShape(shape)
+        .overlay {
+            shape.strokeBorder(
+                LinearGradient(
+                    colors: [p.rim, p.effectiveContourColor],
+                    startPoint: .top,
+                    endPoint: .bottom
+                ),
+                lineWidth: p.effectiveContourWidth
+            )
+        }
+        .onPreferenceChange(UIP3PanelContentHeightKey.self) { height in
+            guard height > 0 else { return }
+            onContentSizeChange(CGSize(width: width, height: height))
+        }
+    }
+}
+
+private struct UIP3ContextPopoverShell: View {
+    @ObservedObject var state: AppState
+    @ObservedObject var adapter: UITransitionAdapter
+    let width: CGFloat
+    let generation: Int
+    let onDismiss: () -> Void
+    let onContentSizeChange: (CGSize) -> Void
+
+    var body: some View {
+        UIP3ContextPopoverShellBody(
+            state: state,
+            adapter: adapter,
+            width: width,
+            onDismiss: onDismiss,
+            onContentSizeChange: onContentSizeChange
+        )
+        .environment(\.uiTheme, adapter.themeRuntime.renderContext)
+        .id(generation)
+    }
+}
+
+private struct UIP3ContextPopoverShellBody: View {
+    @ObservedObject var state: AppState
+    @ObservedObject var adapter: UITransitionAdapter
+    let width: CGFloat
+    let onDismiss: () -> Void
+    let onContentSizeChange: (CGSize) -> Void
+
+    @Environment(\.uiTheme) private var theme
+
+    var body: some View {
+        let p = theme.palette
+        let shape = RoundedRectangle(cornerRadius: p.radiusCard, style: .continuous)
+
+        UIP3ContextMenuView(
+            state: state,
+            adapter: adapter,
+            onDismiss: onDismiss
+        )
+        .fixedSize(horizontal: false, vertical: true)
+        .background {
+            GeometryReader { proxy in
+                Color.clear.preference(key: UIP3PanelContentHeightKey.self, value: proxy.size.height)
+            }
+        }
+        .frame(width: width)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background {
+            UIThemeAirBackdrop(showAmbientGlow: false)
+        }
+        .clipShape(shape)
+        .overlay {
+            shape.strokeBorder(
+                LinearGradient(
+                    colors: [p.rim, p.effectiveContourColor],
+                    startPoint: .top,
+                    endPoint: .bottom
+                ),
+                lineWidth: p.effectiveContourWidth
+            )
+        }
+        .onPreferenceChange(UIP3PanelContentHeightKey.self) { height in
+            guard height > 0 else { return }
+            onContentSizeChange(CGSize(width: width, height: height))
         }
     }
 }

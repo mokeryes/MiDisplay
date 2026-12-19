@@ -29,16 +29,47 @@ enum UITransition {
         }
     }
 
+    struct ThemePreviewOverride: Equatable {
+        let themeId: String?
+        let appearance: Selection.Appearance?
+
+        static func parse(_ env: [String: String], enabled: Bool) -> ThemePreviewOverride? {
+            guard enabled else { return nil }
+            let rawThemeId = env["MIDISPLAY_UI_THEME_ID"]
+            let themeId: String?
+            if rawThemeId == "liquid-glass" || rawThemeId == "hybrid-neumorphism" {
+                themeId = rawThemeId
+            } else {
+                themeId = nil
+            }
+            let appearance = env["MIDISPLAY_UI_APPEARANCE"].flatMap { Selection.Appearance(rawValue: $0) }
+            guard themeId != nil || appearance != nil else { return nil }
+            return ThemePreviewOverride(themeId: themeId, appearance: appearance)
+        }
+    }
+
     struct Policy {
         let enabled: Bool
         let batches: UInt8
         let candidate: Bool
+        let previewOverride: ThemePreviewOverride?
         init(_ env: [String: String]) {
-            enabled = env["MIDISPLAY_UI_P1"] == "1" && ["", "0"].contains(env["MIDISPLAY_LEGACY_UI"] ?? "")
+            let legacyAllowed = ["", "0"].contains(env["MIDISPLAY_LEGACY_UI"] ?? "")
+            let p1Enabled = env["MIDISPLAY_UI_P1"] == "1"
+            let newEnabled = env["MIDISPLAY_UI_NEW"] == "1"
+            enabled = legacyAllowed && (p1Enabled || newEnabled)
             let mask = env["MIDISPLAY_UI_BATCHES", default: ""]
-            batches = enabled && !mask.isEmpty && mask.utf8.allSatisfy({ (48...57).contains($0) })
-                ? UInt8(mask) ?? 0 : 0
+            if !enabled {
+                batches = 0
+            } else if !mask.isEmpty {
+                batches = mask.utf8.allSatisfy({ (48...57).contains($0) }) ? UInt8(mask) ?? 0 : 0
+            } else if newEnabled {
+                batches = 3 // M0 Shell (bit 0) + M1 display detail (bit 1)
+            } else {
+                batches = 0
+            }
             candidate = enabled && env["MIDISPLAY_UI_THEME"] == "1"
+            previewOverride = ThemePreviewOverride.parse(env, enabled: enabled)
         }
         // Transitive prerequisites M0..M7, including the requested module.
         func permits(_ page: Page, installed: UInt8) -> Bool {
@@ -46,6 +77,25 @@ enum UITransition {
             return enabled && (batches & installed & required) == required
         }
 
+    }
+
+    // N3 brightness floor and unknown-reading contract.
+    static func minimumBrightness(for id: String) -> Int {
+        id.hasPrefix("builtin:") ? 0 : 1
+    }
+
+    static func normalizeScreenBrightness(
+        id: String,
+        online: Bool,
+        sleeping: Bool,
+        rawBrightness: Int?,
+        hasKnownReading: Bool
+    ) -> Int? {
+        guard online else { return nil }
+        if sleeping { return 0 }
+        guard hasKnownReading, let value = rawBrightness else { return nil }
+        let minimum = minimumBrightness(for: id)
+        return (minimum...100).contains(value) ? value : nil
     }
 
     struct Route: Equatable {
@@ -72,6 +122,24 @@ enum UITransition {
             past.append(current)
             current = destination
             future.removeAll()
+        }
+        func peekStep(forward: Bool, resolve: (Route) -> Route = { $0 }) -> Route? {
+            let candidates = forward ? future : past
+            for candidate in candidates.reversed() {
+                if resolve(candidate) != current {
+                    return candidate
+                }
+            }
+            return nil
+        }
+        func canStep(forward: Bool, resolve: (Route) -> Route = { $0 }) -> Bool {
+            peekStep(forward: forward, resolve: resolve) != nil
+        }
+        func canGoBack(in summary: Summary) -> Bool {
+            canStep(forward: false, resolve: { $0.resolving(in: summary) })
+        }
+        func canGoForward(in summary: Summary) -> Bool {
+            canStep(forward: true, resolve: { $0.resolving(in: summary) })
         }
         @discardableResult
         mutating func step(forward: Bool, resolve: (Route) -> Route = { $0 }) -> Bool {
@@ -139,6 +207,7 @@ enum UITransition {
 
     enum Action: Equatable {
         case open(Route), back, forward, refresh
+        case selectScreen(String)
         case brightness(String, Int)
     }
     struct Request {
@@ -221,9 +290,12 @@ enum UITransition {
                 return .accepted
             case .refresh:
                 return sink(.refresh) ? .accepted : .unavailable
+            case .selectScreen(let id):
+                guard summary.target(id) != nil else { return .unavailable }
+                return sink(.selectScreen(id)) ? .accepted : .unavailable
             case .brightness(let id, let value):
                 guard request.revision == revision else { return .stale }
-                let minimum = id.hasPrefix("builtin:") ? 0 : 1
+                let minimum = UITransition.minimumBrightness(for: id)
                 guard (minimum...100).contains(value), summary.selected == id,
                       let screen = summary.target(id), screen.online, !screen.sleeping,
                       screen.brightness != nil else { return .unavailable }

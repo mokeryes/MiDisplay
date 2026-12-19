@@ -12,7 +12,10 @@ using ULONG_PTR = uintptr_t;
 struct RECT { long left; long top; long right; long bottom; };
 #endif
 
+#include <cstddef>
 #include <cstdint>
+#include <string>
+#include <string_view>
 #include <type_traits>
 
 // The tray is the sole owner of device state. Only fixed-size values cross
@@ -27,6 +30,7 @@ namespace TrayProtocol
     constexpr ULONG_PTR PeerConnectIpId = 2;
     constexpr ULONG_PTR PeerApplyLayoutId = 3;
     inline constexpr ULONG_PTR AudioMixerCommandId = 4;
+    inline constexpr ULONG_PTR SetBrightnessByTargetId = 5;
     constexpr int MaxMonitors = 8;
     constexpr int MaxDdcInputs = 8;
     constexpr int MaxPeerDiscoveredHosts = 6;
@@ -37,6 +41,57 @@ namespace TrayProtocol
     inline constexpr int MaxAudioMics = 12;
     inline constexpr int MaxAudioHosts = 6;
     inline constexpr int MaxAudioOutputs = 16;
+    inline constexpr size_t StableKeyCapacity = 160;
+
+    // 规范化物理显示器稳定身份键（N1 根治）：
+    // - <= 158 字符（涵盖全部 Windows SDK WCHAR monitorDevicePath[128]）原样保留，保证与旧路径零漂移；
+    // - > 158 字符按小端 uint32_t 逐码元计算跨平台一致的 64-bit FNV-1a，输出 141 字符 "h64:<120>#<16hex>"。
+    inline std::wstring FormatStableKey(std::wstring_view raw)
+    {
+        if (raw.empty())
+        {
+            return {};
+        }
+        constexpr size_t kMaxVerbatim = StableKeyCapacity - 2;
+        if (raw.size() <= kMaxVerbatim)
+        {
+            return std::wstring(raw);
+        }
+        uint64_t hash = 14695981039346656037ULL;
+        constexpr uint64_t kFnvPrime = 1099511628211ULL;
+        using UnsignedWChar = std::make_unsigned_t<wchar_t>;
+        for (wchar_t ch : raw)
+        {
+            uint32_t const code = static_cast<uint32_t>(static_cast<UnsignedWChar>(ch));
+            for (unsigned shift = 0; shift < 32; shift += 8)
+            {
+                hash ^= static_cast<uint64_t>((code >> shift) & 0xFFu);
+                hash *= kFnvPrime;
+            }
+        }
+        static constexpr wchar_t kHex[] = L"0123456789abcdef";
+        std::wstring suffix(16, L'0');
+        for (size_t i = 0; i < 16; ++i)
+        {
+            unsigned const shift = static_cast<unsigned>((15 - i) * 4);
+            suffix[i] = kHex[static_cast<size_t>((hash >> shift) & 0x0Fu)];
+        }
+        std::wstring out;
+        out.reserve(4 + 120 + 1 + 16);
+        out.append(L"h64:");
+        out.append(raw.substr(0, 120));
+        out.push_back(L'#');
+        out.append(suffix);
+        return out;
+    }
+
+    enum class BacklightAvailability : uint8_t
+    {
+        Unspecified = 0, // Legacy / default-initialized struct
+        Unknown = 1,     // Display online but no valid brightness reading yet
+        Known = 2,       // Valid active reading in backlight
+        Unsupported = 3  // Display does not support brightness read/write
+    };
 
     // 编解码自定义 DDC 切源命令参数：(uint32_t(vcpOpcode) << 16) | code；高 8 位为 0 时默认 0x60
     inline constexpr int EncodeDdcInputCommandParam(uint8_t vcpOpcode, uint16_t code) noexcept
@@ -323,6 +378,16 @@ namespace TrayProtocol
         char secondaryId[48]{};
     };
 
+    // UI -> Tray WM_COPYDATA 载荷：按稳定屏幕身份精确写入亮度 (dwData = SetBrightnessByTargetId)
+    struct SetBrightnessByTargetPayload
+    {
+        wchar_t targetId[StableKeyCapacity + 16]{}; // e.g. "smart:<id>", "external:<stableKey>", "builtin:<stableKey>"
+        int value{ 0 };
+        bool isPreview{ false };
+    };
+    static_assert(std::is_trivially_copyable_v<SetBrightnessByTargetPayload>);
+    static_assert(std::is_standard_layout_v<SetBrightnessByTargetPayload>);
+
     struct AudioMicSlot
     {
         char globalId[128]{};
@@ -401,7 +466,7 @@ namespace TrayProtocol
         bool supportsDdcContrast{ false };
         bool forceAlphaOverlay{ false };
         bool captureVolumeKeys{ true };
-        wchar_t stableKey[96]{};
+        wchar_t stableKey[StableKeyCapacity]{};
     };
 
     // 单块物理屏幕摘要（供主面板显示屏幕状态与「⇄ 互换对应」）
@@ -409,7 +474,7 @@ namespace TrayProtocol
     {
         wchar_t title[48]{};
         wchar_t subtitle[64]{};
-        wchar_t stableKey[96]{};
+        wchar_t stableKey[StableKeyCapacity]{};
         wchar_t boundMonitorName[40]{};
         RECT bounds{};
         bool isBuiltin{};
@@ -460,6 +525,7 @@ namespace TrayProtocol
         int volume{};
         int maximum{ 100 };
         int backlight{};
+        BacklightAvailability backlightAvailability{ BacklightAvailability::Unspecified };
         bool online{};
         bool adbMissing{};
         bool configured{};
@@ -676,6 +742,7 @@ namespace TrayProtocol
         AudioOutputSlot audioOutputs[MaxAudioOutputs]{};
     };
 
+    static_assert(StableKeyCapacity == 160);
     static_assert(std::is_trivially_copyable_v<TransferSlotItem>);
     static_assert(std::is_trivially_copyable_v<TrustedPeerSlotItem>);
     static_assert(std::is_trivially_copyable_v<DdcInputItem>);

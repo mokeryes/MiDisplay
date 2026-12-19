@@ -537,6 +537,13 @@ namespace
                     host.state->HandleAudioMixerCommand(payload);
                     return TRUE;
                 }
+                if (cds->dwData == SetBrightnessByTargetId && cds->cbData == sizeof(SetBrightnessByTargetPayload))
+                {
+                    SetBrightnessByTargetPayload payload{};
+                    std::memcpy(&payload, cds->lpData, sizeof(payload));
+                    payload.targetId[std::size(payload.targetId) - 1] = L'\0';
+                    return host.state->SetBrightnessByTargetId(payload.targetId, payload.value, payload.isPreview) ? 1 : 0;
+                }
                 return FALSE;
             }
             if (msg >= UINT(Command::Refresh) && msg <= UINT(Command::Exit))
