@@ -1091,8 +1091,29 @@ namespace
         t.Case("Config 音频混合器持久化默认值与 AudioMuteRecovery 编码/解析边界", [&] {
             // 非 Win32 宿主机默认配置回退语义
             t.Check(Config::GetAudioExpandedColumn() == 0, "Default AudioExpandedColumn is 0 (mic)");
+            t.Check(Config::GetAudioRouterViewMode() == 0, "Default AudioRouterViewMode is 0 (Tape)");
+            t.Check(Config::GetAudioMicExpanded(), "Default AudioMicExpanded is true");
+            t.Check(Config::GetAudioFocusedOutputId().empty(), "Default AudioFocusedOutputId is empty");
             t.Check(Config::ShowAudioMixerInPanel(), "Default ShowAudioMixerInPanel is true");
             t.Check(Config::AutoSpeakerAecEnabled(), "Default AutoSpeakerAecEnabled is true");
+
+            // AudioRouterViewMode 合法值校验与非法值钳位回 0 (Tape)
+            t.Check(Config::ClampAudioRouterViewMode(0) == 0, "Clamp viewMode 0 (Tape)");
+            t.Check(Config::ClampAudioRouterViewMode(1) == 1, "Clamp viewMode 1 (Matrix)");
+            t.Check(Config::ClampAudioRouterViewMode(2) == 2, "Clamp viewMode 2 (Dial)");
+            t.Check(Config::ClampAudioRouterViewMode(-1) == 0, "Invalid -1 falls back to 0 (Tape)");
+            t.Check(Config::ClampAudioRouterViewMode(3) == 0, "Invalid 3 falls back to 0 (Tape)");
+            t.Check(Config::ClampAudioRouterViewMode(999) == 0, "Invalid 999 falls back to 0 (Tape)");
+
+            // AudioFocusedOutputId 空白/控制字符清理与 127B 截断
+            t.Check(Config::SanitizeAudioFocusedOutputId("  win::spk-1 \r\n") == "win::spk-1",
+                "Trim whitespace around focused output ID");
+            t.Check(Config::SanitizeAudioFocusedOutputId("win::\tspk\n2") == "win::spk2",
+                "Strip control chars inside focused output ID");
+            t.Check(Config::SanitizeAudioFocusedOutputId("   \t  ").empty(),
+                "Whitespace-only focused output ID becomes empty");
+            t.Check(Config::SanitizeAudioFocusedOutputId(std::string(200u, 'a')).size() == 127u,
+                "Clamp oversized focused output ID to 127 chars");
 
             std::wstring const epId = L"{0.0.0.00000000}.{8f14e45f-1234-5678-9abc-def012345678}";
             std::wstring const encFalse = Config::EncodeAudioMuteRecovery(epId, false);

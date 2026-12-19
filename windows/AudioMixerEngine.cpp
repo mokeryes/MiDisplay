@@ -4794,39 +4794,46 @@ namespace AudioMixer
             peerSessionsVersion.fetch_add(1u, std::memory_order_release);
         }
 
-        // 统计本机活跃发声设备列表与远端活跃音源
+        // 构建在线主机集合（本机 + 全部已建链对端）
+        std::vector<std::string> rawOnlineHostIds;
+        if (!myHostId.empty()) rawOnlineHostIds.push_back(myHostId);
+        for (auto const& [pid, shortId] : peerShortIds)
+        {
+            (void)shortId;
+            rawOnlineHostIds.push_back(pid);
+        }
+        for (auto const& desc : allCatalog)
+        {
+            if (desc.isOnline && !desc.hostId.empty())
+            {
+                rawOnlineHostIds.push_back(desc.hostId);
+            }
+        }
+        auto const onlineHostIds = NormalizeRoutedHostIds(rawOnlineHostIds);
+
+        auto isHostAudible = [&](std::string const& hid) -> bool {
+            auto hIt = stateCopy.hostSources.find(hid);
+            if (hIt == stateCopy.hostSources.end()) return true;
+            return !hIt->second.muted && hIt->second.volume > 0;
+        };
+
+        // 统计本机活跃发声设备列表（按每台设备独立的 effectiveRoutedHosts 精确门控）
         std::vector<AudioEndpointDescriptor> activeLocalOutputs;
         std::vector<std::string> activeLocalOutputGlobalIds;
+        std::map<std::string, std::vector<std::string>> routedHostsByOutput;
         for (auto const& desc : allCatalog)
         {
             if (desc.isInput || desc.hostId != myHostId || !desc.isOnline || desc.isSuspendedByDisconnect)
             {
                 continue;
             }
+            auto const routed = StateReducer::ResolveEffectiveRoutedHosts(stateCopy, desc.globalId, onlineHostIds);
             auto it = stateCopy.outputDevices.find(desc.globalId);
-            if (it != stateCopy.outputDevices.end() && !it->second.muted)
+            if (it != stateCopy.outputDevices.end() && !it->second.muted && !routed.empty())
             {
                 activeLocalOutputs.push_back(desc);
                 activeLocalOutputGlobalIds.push_back(desc.globalId);
-            }
-        }
-
-        bool hasInboundRemoteAudio = false;
-        std::vector<std::pair<std::string, uint32_t>> activeRemoteHosts;
-        std::vector<std::pair<std::string, uint32_t>> unmutedRemoteHosts;
-        for (auto const& [pid, shortId] : peerShortIds)
-        {
-            auto hIt = stateCopy.hostSources.find(pid);
-            bool const muted = (hIt != stateCopy.hostSources.end() && hIt->second.muted);
-            int const vol = (hIt != stateCopy.hostSources.end()) ? hIt->second.volume : 100;
-            if (!muted && vol > 0)
-            {
-                unmutedRemoteHosts.emplace_back(pid, shortId);
-                if (!activeLocalOutputs.empty())
-                {
-                    hasInboundRemoteAudio = true;
-                    activeRemoteHosts.emplace_back(pid, shortId);
-                }
+                routedHostsByOutput[desc.globalId] = routed;
             }
         }
 
@@ -4841,14 +4848,43 @@ namespace AudioMixer
         std::string const defGlobalId = defRenderUid.empty() ? std::string{} : MakeDeviceGlobalId(myHostId, defRenderUid);
         bool const remoteSubscribesLocalSys = anyPeerWantsSystemAudio.load(std::memory_order_acquire);
 
-        bool const bypass = StateReducer::ShouldUseDirectHardwareBypass(
-            hasInboundRemoteAudio,
-            remoteSubscribesLocalSys,
-            activeLocalOutputGlobalIds,
-            defGlobalId,
-            localHostVol,
-            localHostMuted) && transientDegradedOutputs.empty();
-        directHardwareBypass.store(bypass, std::memory_order_release);
+        bool defaultOutputRoutedLocal = false;
+        bool defaultOutputHasActiveRemote = false;
+        bool otherLocalOutputsNeedLoopback = false;
+        bool hasInboundRemoteAudio = false;
+        for (auto const& d : activeLocalOutputs)
+        {
+            if (transientDegradedOutputs.find(d.platformUid) != transientDegradedOutputs.end())
+            {
+                continue;
+            }
+            auto const& routed = routedHostsByOutput[d.globalId];
+            bool const routesLocal = std::find(routed.begin(), routed.end(), myHostId) != routed.end();
+            bool hasActiveRemoteOnOut = false;
+            for (auto const& hid : routed)
+            {
+                if (hid == myHostId) continue;
+                if (peerShortIds.find(hid) != peerShortIds.end() && isHostAudible(hid))
+                {
+                    hasActiveRemoteOnOut = true;
+                    break;
+                }
+            }
+            if (hasActiveRemoteOnOut)
+            {
+                hasInboundRemoteAudio = true;
+            }
+            bool const isDefaultOut = (!defRenderUid.empty() && d.platformUid == defRenderUid);
+            if (isDefaultOut)
+            {
+                defaultOutputRoutedLocal = routesLocal;
+                defaultOutputHasActiveRemote = hasActiveRemoteOnOut;
+            }
+            else if (routesLocal)
+            {
+                otherLocalOutputsNeedLoopback = true;
+            }
+        }
 
         // 1. 判定主麦与 AEC3 状态
         bool micMutedNow = false;
@@ -4897,30 +4933,34 @@ namespace AudioMixer
         localReceivesActiveMic.store(localRecvMic, std::memory_order_release);
 
         bool const wantAec = StateReducer::ShouldActivateAec3(
-            stateCopy.activeMicGlobalId,
-            micMutedNow,
+            stateCopy,
             allCatalog,
-            stateCopy.outputDevices,
+            onlineHostIds,
             aecPref);
         aecWanted.store(wantAec, std::memory_order_release);
 
-        // 2. 管理 Process Loopback 与定向渲染槽（使用纯策略函数，杜绝默认端点双播回声与静音互推）
-        bool defaultOutputActive = false;
-        bool hasOtherActiveLocalOutputs = false;
-        for (auto const& d : activeLocalOutputs)
-        {
-            if (!defRenderUid.empty() && d.platformUid == defRenderUid)
-            {
-                if (transientDegradedOutputs.find(defRenderUid) == transientDegradedOutputs.end())
-                {
-                    defaultOutputActive = true;
-                }
-            }
-            else
-            {
-                hasOtherActiveLocalOutputs = true;
-            }
-        }
+        bool const defaultOnlyRoutedLocal = activeLocalOutputGlobalIds.empty()
+            || (activeLocalOutputGlobalIds.size() == 1u
+                && activeLocalOutputGlobalIds[0] == defGlobalId
+                && defaultOutputRoutedLocal
+                && !defaultOutputHasActiveRemote);
+        bool const needDefaultAecLoopback = wantAec
+            && defaultOutputRoutedLocal
+            && !localHostMuted
+            && IsLoudspeakerOutput(defRenderKindCopy);
+        bool const bypass = StateReducer::ShouldUseDirectHardwareBypass(
+            hasInboundRemoteAudio,
+            remoteSubscribesLocalSys,
+            activeLocalOutputGlobalIds,
+            defGlobalId,
+            localHostVol,
+            localHostMuted)
+            && defaultOnlyRoutedLocal
+            && !needDefaultAecLoopback
+            && transientDegradedOutputs.empty();
+        directHardwareBypass.store(bypass, std::memory_order_release);
+
+        // 2. 管理 Process Loopback 与定向渲染槽（使用 4 组合零回声纯策略函数）
         int desiredDefaultOutVol = 50;
         if (!defGlobalId.empty())
         {
@@ -4929,13 +4969,20 @@ namespace AudioMixer
                 desiredDefaultOutVol = std::clamp(oIt->second.volume, 0, 100);
             }
         }
+        int const effectiveDefaultHwVol = (defaultOutputRoutedLocal && !defaultOutputHasActiveRemote && !localHostMuted)
+            ? std::clamp(
+                static_cast<int>(std::lround(
+                    static_cast<double>(std::clamp(localHostVol, 0, 100))
+                    * static_cast<double>(desiredDefaultOutVol) / 100.0)),
+                0, 100)
+            : desiredDefaultOutVol;
 
         auto const defaultPolicy = ComputeWindowsDefaultOutputPolicy(
             bypass,
-            defaultOutputActive,
-            hasOtherActiveLocalOutputs,
+            defaultOutputRoutedLocal,
+            defaultOutputHasActiveRemote,
+            otherLocalOutputsNeedLoopback,
             remoteSubscribesLocalSys,
-            !activeRemoteHosts.empty(),
             localHostMuted,
             wantAec,
             IsLoudspeakerOutput(defRenderKindCopy));
@@ -5091,10 +5138,13 @@ namespace AudioMixer
                 auto outStIt = stateCopy.outputDevices.find(outDesc.globalId);
                 int const outVol = (outStIt != stateCopy.outputDevices.end()) ? outStIt->second.volume : 50;
                 bool const outMuted = (outStIt != stateCopy.outputDevices.end()) ? outStIt->second.muted : false;
+                auto const& outRoutedHosts = routedHostsByOutput[outDesc.globalId];
+                bool const outRoutesLocal = std::find(outRoutedHosts.begin(), outRoutedHosts.end(), myHostId) != outRoutedHosts.end();
 
-                // 槽位 0：本机 Loopback 音源（系统默认渲染端点永久禁用 sources[0]，本机 App 0ms 原生直出零回声）
+                // 槽位 0：本机 Loopback 音源（系统默认渲染端点永久禁用 sources[0]；非默认端点仅当 outRoutesLocal 时挂载）
                 bool const isDefaultRenderSlot = (!defRenderUid.empty() && outDesc.platformUid == defRenderUid);
-                if (isDefaultRenderSlot && !defaultPolicy.defaultSlotUsesLocalLoopback)
+                bool slotHasAudibleSource = false;
+                if ((isDefaultRenderSlot && !defaultPolicy.defaultSlotUsesLocalLoopback) || !outRoutesLocal)
                 {
                     if (slot.sources[0].active.load(std::memory_order_relaxed))
                     {
@@ -5109,7 +5159,7 @@ namespace AudioMixer
                 else
                 {
                     bool const wasSrc0Active = slot.sources[0].active.load(std::memory_order_relaxed);
-                    bool const nowSrc0Active = (!localHostMuted && !outMuted);
+                    bool const nowSrc0Active = (!localHostMuted && localHostVol > 0 && !outMuted);
                     auto const split = ComputeCascadeGainSplit(localHostVol, localHostMuted, outVol, outMuted, outDesc.gainMode);
                     slot.sources[0].sourceHostShortId.store(0u, std::memory_order_relaxed);
                     slot.sources[0].targetDigitalGain.store(split.digitalStreamMultiplier, std::memory_order_relaxed);
@@ -5125,16 +5175,24 @@ namespace AudioMixer
                         slot.sources[0].dtxSleeping.store(false, std::memory_order_release);
                     }
                     slot.sources[0].active.store(nowSrc0Active, std::memory_order_release);
+                    if (nowSrc0Active) slotHasAudibleSource = true;
                 }
 
-                // 槽位 1..7：各对端主机音源
+                // 槽位 1..7：严格仅挂载已接入该输出设备的对端主机（未接入该设备的远端绝不挂载）
                 size_t remoteIdx = 1u;
-                for (auto const& [pid, shortId] : activeRemoteHosts)
+                for (auto const& pid : outRoutedHosts)
                 {
                     if (remoteIdx >= kMaxRenderSources) break;
+                    if (pid == myHostId) continue;
+                    auto shortIt = peerShortIds.find(pid);
+                    if (shortIt == peerShortIds.end()) continue;
+                    uint32_t const shortId = shortIt->second;
+
                     auto hIt = stateCopy.hostSources.find(pid);
                     int const hVol = (hIt != stateCopy.hostSources.end()) ? hIt->second.volume : 100;
                     bool const hMuted = (hIt != stateCopy.hostSources.end()) ? hIt->second.muted : false;
+                    if (hMuted || hVol <= 0) continue;
+
                     auto const split = ComputeCascadeGainSplit(hVol, hMuted, outVol, outMuted, outDesc.gainMode);
                     auto& rSrc = slot.sources[remoteIdx];
                     bool const wasActive = rSrc.active.load(std::memory_order_relaxed);
@@ -5156,6 +5214,7 @@ namespace AudioMixer
                         rSrc.dtxSleeping.store(false, std::memory_order_release);
                     }
                     rSrc.active.store(nowActive, std::memory_order_release);
+                    if (nowActive) slotHasAudibleSource = true;
                     ++remoteIdx;
                 }
                 for (size_t s = remoteIdx; s < kMaxRenderSources; ++s)
@@ -5172,7 +5231,7 @@ namespace AudioMixer
 
                 slot.isLoudspeaker.store(IsLoudspeakerOutput(outDesc.kind), std::memory_order_relaxed);
                 slot.isPersonalHeadphone.store(IsPersonalHeadphoneOutput(outDesc.kind), std::memory_order_relaxed);
-                if (designatedAecSlot < 0 && IsLoudspeakerOutput(outDesc.kind))
+                if (designatedAecSlot < 0 && IsLoudspeakerOutput(outDesc.kind) && slotHasAudibleSource)
                 {
                     designatedAecSlot = static_cast<int>(slotIdx);
                 }
@@ -5219,36 +5278,49 @@ namespace AudioMixer
             aecRefRemoteHostShortId.store(0u, std::memory_order_relaxed);
             aecRefOwnerSlot.store(-3, std::memory_order_release);
         }
-        else if (wantAec && needMicCapture && !unmutedRemoteHosts.empty())
+        else if (wantAec && needMicCapture)
         {
-            // 跨机外放参考流（§5.2）：当 activeLocalOutputs 为空（或本机仅佩戴耳机）但远端开启外放且本机正在采集主麦，
-            // 允许 UdpRecvLoopWin32 按远端外放增益将远端系统音混入 aecRenderRefRing 喂给 md_aec3_analyze_render
-            auto const& [refPeerId, refShortId] = unmutedRemoteHosts.front();
-            float remoteHostRatio = 1.0f;
-            if (auto hIt = stateCopy.hostSources.find(refPeerId); hIt != stateCopy.hostSources.end())
-            {
-                remoteHostRatio = hIt->second.muted
-                    ? 0.0f
-                    : (static_cast<float>(std::clamp(hIt->second.volume, 0, 100)) / 100.0f);
-            }
-            float remoteSpeakerRatio = 0.0f;
+            // 跨机外放参考流（§5.2）：仅选择实际接入了远端外放扬声器的在线发声对端主机
+            uint32_t chosenRefShortId = 0u;
+            float bestRefGain = 0.0f;
             for (auto const& d : allCatalog)
             {
                 if (d.isInput || d.hostId == myHostId || !d.isOnline || d.isSuspendedByDisconnect) continue;
                 if (!IsLoudspeakerOutput(d.kind)) continue;
                 auto oIt = stateCopy.outputDevices.find(d.globalId);
-                if (oIt != stateCopy.outputDevices.end() && !oIt->second.muted)
+                if (oIt == stateCopy.outputDevices.end() || oIt->second.muted || oIt->second.volume <= 0) continue;
+                float const spkRatio = static_cast<float>(std::clamp(oIt->second.volume, 0, 100)) / 100.0f;
+                auto const routed = StateReducer::ResolveEffectiveRoutedHosts(stateCopy, d.globalId, onlineHostIds);
+                for (auto const& hid : routed)
                 {
-                    float const r = static_cast<float>(std::clamp(oIt->second.volume, 0, 100)) / 100.0f;
-                    if (r > remoteSpeakerRatio) remoteSpeakerRatio = r;
+                    if (hid == myHostId) continue;
+                    auto shortIt = peerShortIds.find(hid);
+                    if (shortIt == peerShortIds.end() || !isHostAudible(hid)) continue;
+                    float hostRatio = 1.0f;
+                    if (auto hIt = stateCopy.hostSources.find(hid); hIt != stateCopy.hostSources.end())
+                    {
+                        hostRatio = static_cast<float>(std::clamp(hIt->second.volume, 0, 100)) / 100.0f;
+                    }
+                    float const gain = std::clamp(hostRatio * spkRatio, 0.0f, 1.0f);
+                    if (gain > bestRefGain)
+                    {
+                        bestRefGain = gain;
+                        chosenRefShortId = shortIt->second;
+                    }
                 }
             }
-            if (remoteSpeakerRatio <= 0.0f) remoteSpeakerRatio = 1.0f;
-            float const refGain = std::clamp(remoteHostRatio * remoteSpeakerRatio, 0.0f, 1.0f);
-
-            aecRefRemoteGain.store(refGain, std::memory_order_relaxed);
-            aecRefRemoteHostShortId.store(refShortId, std::memory_order_relaxed);
-            aecRefOwnerSlot.store(-2, std::memory_order_release);
+            if (chosenRefShortId != 0u)
+            {
+                aecRefRemoteGain.store(bestRefGain, std::memory_order_relaxed);
+                aecRefRemoteHostShortId.store(chosenRefShortId, std::memory_order_relaxed);
+                aecRefOwnerSlot.store(-2, std::memory_order_release);
+            }
+            else
+            {
+                aecRefOwnerSlot.store(-1, std::memory_order_release);
+                aecRefRemoteHostShortId.store(0u, std::memory_order_relaxed);
+                aecRefRemoteGain.store(0.0f, std::memory_order_relaxed);
+            }
         }
         else
         {
@@ -5335,7 +5407,7 @@ namespace AudioMixer
         EvaluateThreeLevelSilenceWin32(
             defaultPolicy.shouldSilenceDefault,
             defaultPolicy.armLoopbackProbe,
-            desiredDefaultOutVol);
+            effectiveDefaultHwVol);
 
         // 5.5 路由拓扑变更 1 行摘要（change-only）
         {
@@ -6077,18 +6149,60 @@ namespace AudioMixer
             m_impl->autoSpeakerAecEnabled = autoSpeakerAecEnabled;
 
             // 纯内存快速预计算 DirectHardwareBypass，确保 Tray 线程紧随读取 IsDirectHardwareBypass() 零竞态
+            std::vector<std::string> rawOnlineHosts;
+            if (!m_impl->localHostId.empty()) rawOnlineHosts.push_back(m_impl->localHostId);
+            for (auto const& [pid, entry] : m_impl->peerSessions)
+            {
+                (void)entry;
+                rawOnlineHosts.push_back(pid);
+            }
+            for (auto const& d : peerEndpoints)
+            {
+                if (d.isOnline && !d.hostId.empty()) rawOnlineHosts.push_back(d.hostId);
+            }
+            auto const onlineHosts = NormalizeRoutedHostIds(rawOnlineHosts);
+
             std::vector<std::string> activeLocalOutIds;
+            bool hasInboundRemote = false;
+            bool defRoutedLocal = false;
+            bool defHasActiveRemote = false;
+            std::string const defGid = m_impl->defaultRenderPlatformUid.empty()
+                ? std::string{}
+                : MakeDeviceGlobalId(m_impl->localHostId, m_impl->defaultRenderPlatformUid);
+
             for (auto const& out : m_impl->localCatalog.outputs)
             {
                 if (!out.isOnline || out.isSuspendedByDisconnect) continue;
                 auto it = state.outputDevices.find(out.globalId);
-                if (it != state.outputDevices.end() && !it->second.muted)
+                if (it == state.outputDevices.end() || it->second.muted) continue;
+                auto const routed = StateReducer::ResolveEffectiveRoutedHosts(state, out.globalId, onlineHosts);
+                if (routed.empty()) continue;
+
+                activeLocalOutIds.push_back(out.globalId);
+                bool const routesLocal = std::find(routed.begin(), routed.end(), m_impl->localHostId) != routed.end();
+                bool outHasActiveRemote = false;
+                for (auto const& hid : routed)
                 {
-                    activeLocalOutIds.push_back(out.globalId);
+                    if (hid == m_impl->localHostId) continue;
+                    if (m_impl->peerSessions.find(hid) == m_impl->peerSessions.end()) continue;
+                    auto hIt = state.hostSources.find(hid);
+                    bool const hMuted = (hIt != state.hostSources.end() && hIt->second.muted);
+                    int const hVol = (hIt != state.hostSources.end()) ? hIt->second.volume : 100;
+                    if (!hMuted && hVol > 0)
+                    {
+                        outHasActiveRemote = true;
+                        hasInboundRemote = true;
+                        break;
+                    }
+                }
+                if (!defGid.empty() && out.globalId == defGid)
+                {
+                    defRoutedLocal = routesLocal;
+                    defHasActiveRemote = outHasActiveRemote;
                 }
             }
+
             bool anyPeerSubSys = false;
-            bool hasInboundRemote = false;
             for (auto const& [pid, entry] : m_impl->peerSessions)
             {
                 (void)entry;
@@ -6096,13 +6210,7 @@ namespace AudioMixer
                 if (sIt != subscriptions.end() && sIt->second.wantSystemAudio)
                 {
                     anyPeerSubSys = true;
-                }
-                auto hIt = state.hostSources.find(pid);
-                bool const hMuted = (hIt != state.hostSources.end() && hIt->second.muted);
-                int const hVol = (hIt != state.hostSources.end()) ? hIt->second.volume : 100;
-                if (!hMuted && hVol > 0 && !activeLocalOutIds.empty())
-                {
-                    hasInboundRemote = true;
+                    break;
                 }
             }
             int localHostVol = 100;
@@ -6112,25 +6220,21 @@ namespace AudioMixer
                 localHostVol = hIt->second.volume;
                 localHostMuted = hIt->second.muted;
             }
-            std::string const defGid = m_impl->defaultRenderPlatformUid.empty()
-                ? std::string{}
-                : MakeDeviceGlobalId(m_impl->localHostId, m_impl->defaultRenderPlatformUid);
+            bool const defaultOnlyRoutedLocal = activeLocalOutIds.empty()
+                || (activeLocalOutIds.size() == 1u
+                    && activeLocalOutIds[0] == defGid
+                    && defRoutedLocal
+                    && !defHasActiveRemote);
             computedBypass = StateReducer::ShouldUseDirectHardwareBypass(
-                hasInboundRemote, anyPeerSubSys, activeLocalOutIds, defGid, localHostVol, localHostMuted);
+                hasInboundRemote, anyPeerSubSys, activeLocalOutIds, defGid, localHostVol, localHostMuted)
+                && defaultOnlyRoutedLocal;
 
 #ifndef _WIN32
             std::vector<AudioEndpointDescriptor> allCatalog = m_impl->localCatalog.outputs;
+            allCatalog.insert(allCatalog.end(), m_impl->localCatalog.mics.begin(), m_impl->localCatalog.mics.end());
             allCatalog.insert(allCatalog.end(), peerEndpoints.begin(), peerEndpoints.end());
-            bool micMuted = false;
-            if (state.activeMicGlobalId.has_value())
-            {
-                if (auto it = state.micStates.find(*state.activeMicGlobalId); it != state.micStates.end())
-                {
-                    micMuted = it->second.muted;
-                }
-            }
             computedWantAec = StateReducer::ShouldActivateAec3(
-                state.activeMicGlobalId, micMuted, allCatalog, state.outputDevices, autoSpeakerAecEnabled);
+                state, allCatalog, onlineHosts, autoSpeakerAecEnabled);
 #endif
         }
 
@@ -6153,6 +6257,18 @@ namespace AudioMixer
         if (!m_impl) return;
         m_impl->wakeResetPending.store(true, std::memory_order_release);
         (void)m_impl->routingCoordinator.SubmitRoutingUpdate();
+#ifdef _WIN32
+        m_impl->catalogRefreshPending.store(true, std::memory_order_release);
+        if (m_impl->running.load(std::memory_order_acquire))
+        {
+            m_impl->SignalControlWakeWin32();
+        }
+#endif
+    }
+
+    void AudioMixerEngine::TriggerCatalogRefresh()
+    {
+        if (!m_impl) return;
 #ifdef _WIN32
         m_impl->catalogRefreshPending.store(true, std::memory_order_release);
         if (m_impl->running.load(std::memory_order_acquire))

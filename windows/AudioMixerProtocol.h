@@ -321,10 +321,43 @@ namespace AudioMixer
         std::map<std::string, EntityVersionStamp> micReceiverStamps;
         std::map<std::string, VolumeMuteState> hostSources;
         std::map<std::string, VolumeMuteState> outputDevices;
+        std::map<std::string, std::vector<std::string>> outputRoutes;
+        std::map<std::string, EntityVersionStamp> outputRouteStamps;
         std::vector<std::string> lastActiveOutputSet;
 
         bool operator==(DistributedAudioMixerState const&) const = default;
     };
+
+    // 规范化单台输出设备接入的主机 ID 列表：去首尾空白、过滤空串、去重、ASCII 升序
+    inline std::vector<std::string> NormalizeRoutedHostIds(std::vector<std::string> const& rawHostIds)
+    {
+        std::vector<std::string> out;
+        out.reserve(rawHostIds.size());
+        for (auto const& raw : rawHostIds)
+        {
+            size_t start = 0u;
+            size_t end = raw.size();
+            while (start < end
+                && (raw[start] == ' ' || raw[start] == '\t' || raw[start] == '\r'
+                    || raw[start] == '\n' || raw[start] == '\v' || raw[start] == '\f'))
+            {
+                ++start;
+            }
+            while (end > start
+                && (raw[end - 1u] == ' ' || raw[end - 1u] == '\t' || raw[end - 1u] == '\r'
+                    || raw[end - 1u] == '\n' || raw[end - 1u] == '\v' || raw[end - 1u] == '\f'))
+            {
+                --end;
+            }
+            if (start < end)
+            {
+                out.emplace_back(raw.data() + start, end - start);
+            }
+        }
+        std::sort(out.begin(), out.end());
+        out.erase(std::unique(out.begin(), out.end()), out.end());
+        return out;
+    }
 
     // =========================================================================
     // 3. 乘法级联防双重衰减拆分算子、液态手势数学与状态机
@@ -445,11 +478,14 @@ namespace AudioMixer
         std::map<std::string, EntityVersionStamp> micReceiverStamps;
         std::map<std::string, VolumeMuteState> hostStates;
         std::map<std::string, VolumeMuteState> outputStates;
+        std::map<std::string, std::vector<std::string>> outputRoutes;
+        std::map<std::string, EntityVersionStamp> outputRouteStamps;
+        bool hasExplicitOutputRoutes{ false };
 
         bool operator==(AudioMixerStateSyncPacket const&) const = default;
     };
 
-    // 计算 0x42 全量状态同步包中所有实体版本戳的最大 lamportSeq（修复 XPLAT-P0-1）
+    // 计算 0x42 全量状态同步包中所有实体版本戳的最大 lamportSeq（修复 XPLAT-P0-1，含 outputRouteStamps）
     inline uint64_t MaxEntityLamportSeq(AudioMixerStateSyncPacket const& packet) noexcept
     {
         uint64_t maxSeq = packet.activeMicSelectionStamp.lamportSeq;
@@ -472,6 +508,11 @@ namespace AudioMixer
         {
             (void)id;
             if (st.stamp.lamportSeq > maxSeq) maxSeq = st.stamp.lamportSeq;
+        }
+        for (auto const& [id, stamp] : packet.outputRouteStamps)
+        {
+            (void)id;
+            if (stamp.lamportSeq > maxSeq) maxSeq = stamp.lamportSeq;
         }
         return maxSeq;
     }
@@ -603,21 +644,28 @@ namespace AudioMixer
 
     inline WindowsDefaultOutputRoutingDecision ComputeWindowsDefaultOutputPolicy(
         bool bypass,
-        bool defaultOutputActive,
-        bool hasOtherActiveLocalOutputs,
+        bool defaultOutputRoutedLocal,
+        bool defaultOutputHasActiveRemote,
+        bool otherLocalOutputsNeedLoopback,
         bool remoteSubscribesLocalSys,
-        bool hasActiveRemoteHosts,
         bool localHostMuted,
         bool wantAec,
         bool defaultIsLoudspeaker) noexcept
     {
         WindowsDefaultOutputRoutingDecision d{};
         d.defaultSlotUsesLocalLoopback = false;
-        d.needDefaultRenderSlot = !bypass && defaultOutputActive && hasActiveRemoteHosts;
-        d.needLocalAecRefFromDefault = wantAec && defaultOutputActive && defaultIsLoudspeaker && !hasActiveRemoteHosts;
+        d.needDefaultRenderSlot = !bypass && defaultOutputHasActiveRemote;
+        d.needLocalAecRefFromDefault = wantAec
+            && defaultOutputRoutedLocal
+            && !localHostMuted
+            && defaultIsLoudspeaker
+            && !defaultOutputHasActiveRemote;
         d.needLoopback = !bypass && !localHostMuted
-            && (remoteSubscribesLocalSys || hasOtherActiveLocalOutputs || d.needLocalAecRefFromDefault);
-        d.shouldSilenceDefault = !defaultOutputActive || (localHostMuted && !hasActiveRemoteHosts);
+            && (remoteSubscribesLocalSys
+                || otherLocalOutputsNeedLoopback
+                || (wantAec && defaultOutputRoutedLocal && defaultIsLoudspeaker));
+        d.shouldSilenceDefault = !defaultOutputHasActiveRemote
+            && (!defaultOutputRoutedLocal || localHostMuted);
         d.armLoopbackProbe = d.shouldSilenceDefault && d.needLoopback;
         return d;
     }
@@ -824,12 +872,13 @@ namespace AudioMixer
 
     struct AudioTileMutationPacket
     {
-        std::string entityKind; // "mic" | "host" | "output" | "micReceiver" | "activeMic"
+        std::string entityKind; // "mic" | "host" | "output" | "micReceiver" | "activeMic" | "outputRoute"
         std::string entityId;
         int volume{ 0 };
         int preMuteVolume{ 50 };
         bool muted{ false };
         std::optional<bool> enabled;
+        std::optional<std::vector<std::string>> routedHostIds;
         uint64_t lamportSeq{ 0 };
         std::string writerHostId;
 
@@ -1119,6 +1168,24 @@ namespace AudioMixer
         for (auto const& [k, v] : pkt.outputStates) outStatesObj[k] = JsonDetail::EncodeVolumeMuteState(v);
         obj["outputStates"] = Value(std::move(outStatesObj));
 
+        Object outRoutesObj;
+        for (auto const& [k, hosts] : pkt.outputRoutes)
+        {
+            auto const normalized = NormalizeRoutedHostIds(hosts);
+            Array arr;
+            arr.reserve(normalized.size());
+            for (auto const& h : normalized) arr.push_back(Value(h));
+            outRoutesObj[k] = Value(std::move(arr));
+        }
+        obj["outputRoutes"] = Value(std::move(outRoutesObj));
+
+        Object outRouteStampsObj;
+        for (auto const& [k, stamp] : pkt.outputRouteStamps)
+        {
+            outRouteStampsObj[k] = JsonDetail::EncodeStamp(stamp);
+        }
+        obj["outputRouteStamps"] = Value(std::move(outRouteStampsObj));
+
         return Stringify(Value(std::move(obj)));
     }
 
@@ -1160,6 +1227,32 @@ namespace AudioMixer
         {
             for (auto const& [k, v] : *f->AsObject()) pkt.outputStates[k] = JsonDetail::DecodeVolumeMuteState(&v);
         }
+        bool hasExplicitRoutes = false;
+        if (auto const* f = root->Get("outputRoutes"); f && f->IsObject())
+        {
+            hasExplicitRoutes = true;
+            for (auto const& [k, v] : *f->AsObject())
+            {
+                std::vector<std::string> rawHosts;
+                if (v.IsArray())
+                {
+                    for (auto const& item : *v.AsArray())
+                    {
+                        if (item.IsString()) rawHosts.push_back(item.AsString());
+                    }
+                }
+                pkt.outputRoutes[k] = NormalizeRoutedHostIds(rawHosts);
+            }
+        }
+        if (auto const* f = root->Get("outputRouteStamps"); f && f->IsObject())
+        {
+            hasExplicitRoutes = true;
+            for (auto const& [k, v] : *f->AsObject())
+            {
+                pkt.outputRouteStamps[k] = JsonDetail::DecodeStamp(&v);
+            }
+        }
+        pkt.hasExplicitOutputRoutes = hasExplicitRoutes;
         return pkt;
     }
 
@@ -1181,6 +1274,14 @@ namespace AudioMixer
         {
             obj["enabled"] = Value(nullptr);
         }
+        if (pkt.routedHostIds.has_value())
+        {
+            auto const normalized = NormalizeRoutedHostIds(*pkt.routedHostIds);
+            Array arr;
+            arr.reserve(normalized.size());
+            for (auto const& h : normalized) arr.push_back(Value(h));
+            obj["routedHostIds"] = Value(std::move(arr));
+        }
         obj["lamportSeq"] = Value(pkt.lamportSeq);
         obj["writerHostId"] = Value(pkt.writerHostId);
         return Stringify(Value(std::move(obj)));
@@ -1198,6 +1299,15 @@ namespace AudioMixer
         if (auto const* f = root->Get("preMuteVolume")) pkt.preMuteVolume = std::clamp(static_cast<int>(f->AsInt64(50)), 0, 100);
         if (auto const* f = root->Get("muted")) pkt.muted = f->AsBool(false);
         if (auto const* f = root->Get("enabled"); f && f->IsBool()) pkt.enabled = f->AsBool(false);
+        if (auto const* f = root->Get("routedHostIds"); f && f->IsArray())
+        {
+            std::vector<std::string> rawHosts;
+            for (auto const& item : *f->AsArray())
+            {
+                if (item.IsString()) rawHosts.push_back(item.AsString());
+            }
+            pkt.routedHostIds = NormalizeRoutedHostIds(rawHosts);
+        }
         if (auto const* f = root->Get("lamportSeq")) pkt.lamportSeq = static_cast<uint64_t>(std::max<int64_t>(0, f->AsInt64(0)));
         if (auto const* f = root->Get("writerHostId")) pkt.writerHostId = f->AsString();
         return pkt;
@@ -1407,6 +1517,110 @@ namespace AudioMixer
             ToggleMute(it->second, kDefaultOutputRestoreVolume, stamp);
         }
 
+        static std::vector<std::string> NormalizeRoutedHostIds(std::vector<std::string> const& rawHostIds)
+        {
+            return ::AudioMixer::NormalizeRoutedHostIds(rawHostIds);
+        }
+
+        static std::vector<std::string> ToggleOutputHostRoute(
+            DistributedAudioMixerState& state,
+            std::string const& outputGlobalId,
+            std::string const& hostId,
+            EntityVersionStamp const& stamp)
+        {
+            auto const cleanHostVec = NormalizeRoutedHostIds({ hostId });
+            if (outputGlobalId.empty() || cleanHostVec.empty())
+            {
+                auto it = state.outputRoutes.find(outputGlobalId);
+                return (it != state.outputRoutes.end()) ? NormalizeRoutedHostIds(it->second) : std::vector<std::string>{};
+            }
+            std::string const& cleanHost = cleanHostVec[0];
+            auto current = NormalizeRoutedHostIds(state.outputRoutes[outputGlobalId]);
+            auto pos = std::find(current.begin(), current.end(), cleanHost);
+            if (pos != current.end())
+            {
+                current.erase(pos);
+            }
+            else
+            {
+                current.push_back(cleanHost);
+                current = NormalizeRoutedHostIds(current);
+            }
+            state.outputRoutes[outputGlobalId] = current;
+            state.outputRouteStamps[outputGlobalId] = stamp;
+            return current;
+        }
+
+        static std::vector<std::string> SetOutputHostRoute(
+            DistributedAudioMixerState& state,
+            std::string const& outputGlobalId,
+            std::string const& hostId,
+            bool connected,
+            EntityVersionStamp const& stamp)
+        {
+            auto const cleanHostVec = NormalizeRoutedHostIds({ hostId });
+            if (outputGlobalId.empty() || cleanHostVec.empty())
+            {
+                auto it = state.outputRoutes.find(outputGlobalId);
+                return (it != state.outputRoutes.end()) ? NormalizeRoutedHostIds(it->second) : std::vector<std::string>{};
+            }
+            std::string const& cleanHost = cleanHostVec[0];
+            auto current = NormalizeRoutedHostIds(state.outputRoutes[outputGlobalId]);
+            auto pos = std::find(current.begin(), current.end(), cleanHost);
+            if (connected)
+            {
+                if (pos == current.end())
+                {
+                    current.push_back(cleanHost);
+                    current = NormalizeRoutedHostIds(current);
+                }
+            }
+            else if (pos != current.end())
+            {
+                current.erase(pos);
+            }
+            state.outputRoutes[outputGlobalId] = current;
+            state.outputRouteStamps[outputGlobalId] = stamp;
+            return current;
+        }
+
+        static void DisconnectAllOutputRoutes(
+            DistributedAudioMixerState& state,
+            std::string const& outputGlobalId,
+            EntityVersionStamp const& stamp)
+        {
+            if (outputGlobalId.empty())
+            {
+                return;
+            }
+            state.outputRoutes[outputGlobalId].clear();
+            state.outputRouteStamps[outputGlobalId] = stamp;
+        }
+
+        static std::vector<std::string> ResolveEffectiveRoutedHosts(
+            DistributedAudioMixerState const& state,
+            std::string const& outputGlobalId,
+            std::vector<std::string> const& onlineHostIds)
+        {
+            auto const it = state.outputRoutes.find(outputGlobalId);
+            if (it == state.outputRoutes.end() || it->second.empty() || onlineHostIds.empty())
+            {
+                return {};
+            }
+            auto const normalizedRoutes = NormalizeRoutedHostIds(it->second);
+            auto const normalizedOnline = NormalizeRoutedHostIds(onlineHostIds);
+            std::vector<std::string> out;
+            out.reserve((std::min)(normalizedRoutes.size(), normalizedOnline.size()));
+            for (auto const& hid : normalizedRoutes)
+            {
+                if (std::binary_search(normalizedOnline.begin(), normalizedOnline.end(), hid))
+                {
+                    out.push_back(hid);
+                }
+            }
+            return out;
+        }
+
         // Per-Entity LWW 并发合并（严格按 (lamportSeq, writerHostId) 字典序破平局，幂等且可交换）
         static void MergeRemoteState(
             DistributedAudioMixerState& local,
@@ -1461,6 +1675,82 @@ namespace AudioMixer
                     local.micReceivers[hostId] = rEnabled;
                 }
             }
+
+            // Per-Output LWW 路由合并
+            for (auto const& [outId, rStamp] : remote.outputRouteStamps)
+            {
+                auto const lStIt = local.outputRouteStamps.find(outId);
+                if (lStIt == local.outputRouteStamps.end() || lStIt->second < rStamp)
+                {
+                    auto const rValIt = remote.outputRoutes.find(outId);
+                    local.outputRoutes[outId] = (rValIt != remote.outputRoutes.end())
+                        ? NormalizeRoutedHostIds(rValIt->second)
+                        : std::vector<std::string>{};
+                    local.outputRouteStamps[outId] = rStamp;
+                }
+            }
+            for (auto const& [outId, rHosts] : remote.outputRoutes)
+            {
+                if (remote.outputRouteStamps.find(outId) != remote.outputRouteStamps.end())
+                {
+                    continue;
+                }
+                if (local.outputRoutes.find(outId) == local.outputRoutes.end()
+                    && local.outputRouteStamps.find(outId) == local.outputRouteStamps.end())
+                {
+                    local.outputRoutes[outId] = NormalizeRoutedHostIds(rHosts);
+                    local.outputRouteStamps[outId] = EntityVersionStamp{};
+                }
+            }
+        }
+
+        // 0x42 全量状态同步合并（支持 Per-Output LWW 及旧版节点无 outputRoutes 兼容合成路由）
+        static void MergeFullState(
+            DistributedAudioMixerState& local,
+            AudioMixerStateSyncPacket const& packet)
+        {
+            DistributedAudioMixerState remote{};
+            remote.activeMicGlobalId = packet.activeMicId;
+            remote.activeMicSelectionStamp = packet.activeMicSelectionStamp;
+            remote.micStates = packet.micStates;
+            remote.micReceivers = packet.micReceivers;
+            remote.micReceiverStamps = packet.micReceiverStamps;
+            remote.hostSources = packet.hostStates;
+            remote.outputDevices = packet.outputStates;
+
+            if (packet.hasExplicitOutputRoutes)
+            {
+                for (auto const& [outId, hosts] : packet.outputRoutes)
+                {
+                    remote.outputRoutes[outId] = NormalizeRoutedHostIds(hosts);
+                }
+                remote.outputRouteStamps = packet.outputRouteStamps;
+            }
+            else
+            {
+                // 旧版节点向后兼容：缺失 outputRoutes 与 outputRouteStamps 时合成兼容路由
+                std::vector<std::string> rawUnmutedHosts;
+                for (auto const& [hid, hSt] : packet.hostStates)
+                {
+                    if (!hSt.muted)
+                    {
+                        rawUnmutedHosts.push_back(hid);
+                    }
+                }
+                auto unmutedHostIds = NormalizeRoutedHostIds(rawUnmutedHosts);
+                if (unmutedHostIds.empty() && !packet.writerHostId.empty())
+                {
+                    unmutedHostIds = NormalizeRoutedHostIds({ packet.writerHostId });
+                }
+
+                for (auto const& [outId, outSt] : packet.outputStates)
+                {
+                    remote.outputRoutes[outId] = outSt.muted ? std::vector<std::string>{} : unmutedHostIds;
+                    remote.outputRouteStamps[outId] = outSt.stamp;
+                }
+            }
+
+            MergeRemoteState(local, remote);
         }
 
         static bool ApplyTileMutation(
@@ -1489,6 +1779,19 @@ namespace AudioMixer
                 }
                 return false;
             }
+            if (mut.entityKind == "outputRoute")
+            {
+                auto it = local.outputRouteStamps.find(mut.entityId);
+                if (it == local.outputRouteStamps.end() || it->second < rStamp)
+                {
+                    local.outputRoutes[mut.entityId] = mut.routedHostIds.has_value()
+                        ? NormalizeRoutedHostIds(*mut.routedHostIds)
+                        : std::vector<std::string>{};
+                    local.outputRouteStamps[mut.entityId] = rStamp;
+                    return true;
+                }
+                return false;
+            }
 
             std::map<std::string, VolumeMuteState>* targetMap = nullptr;
             if (mut.entityKind == "mic") targetMap = &local.micStates;
@@ -1510,12 +1813,20 @@ namespace AudioMixer
             return false;
         }
 
-        // 防社死耳机断连硬保护：强制 muted + suspended，严禁自动点亮内置扬声器
+        static bool ApplyMutation(
+            DistributedAudioMixerState& local,
+            AudioTileMutationPacket const& mut)
+        {
+            return ApplyTileMutation(local, mut);
+        }
+
+        // 防社死耳机断连硬保护：强制 muted + suspended（保留 preMuteVolume 与 outputRoutes 不清空），严禁自动点亮内置扬声器
         static DisconnectGuardResult HandleOutputDisconnected(
             DistributedAudioMixerState& state,
             std::vector<AudioEndpointDescriptor>& catalog,
             std::string const& disconnectedOutputGlobalId,
-            EntityVersionStamp const& stamp)
+            EntityVersionStamp const& stamp,
+            std::vector<std::string> const& onlineHostIds = {})
         {
             DisconnectGuardResult res{};
             std::string ownerHostId;
@@ -1553,10 +1864,26 @@ namespace AudioMixer
                         continue;
                     }
                     auto it = state.outputDevices.find(desc.globalId);
-                    if (it != state.outputDevices.end() && !it->second.muted)
+                    if (it == state.outputDevices.end() || it->second.muted)
                     {
-                        ++activeOnHost;
+                        continue;
                     }
+                    if (!onlineHostIds.empty())
+                    {
+                        if (ResolveEffectiveRoutedHosts(state, desc.globalId, onlineHostIds).empty())
+                        {
+                            continue;
+                        }
+                    }
+                    else if (!state.outputRoutes.empty())
+                    {
+                        auto rIt = state.outputRoutes.find(desc.globalId);
+                        if (rIt == state.outputRoutes.end() || NormalizeRoutedHostIds(rIt->second).empty())
+                        {
+                            continue;
+                        }
+                    }
+                    ++activeOnHost;
                 }
                 res.remainingActiveOutputsOnHost = activeOnHost;
                 res.shouldEngageLocalMuteGuard = (activeOnHost == 0);
@@ -1565,18 +1892,60 @@ namespace AudioMixer
             return res;
         }
 
-        // AEC3 智能启停判定（24 组合真值表，严格遵循 §5.3 公式）
+        // AEC3 智能启停判定（点对点独立路由版：要求外放非耳机扬声器存在至少 1 台已接入在线主机且 !hostMuted && hostVol > 0）
         static bool ShouldActivateAec3(
-            std::optional<std::string> const& activeMicGlobalId,
-            bool micMuted,
+            DistributedAudioMixerState const& state,
             std::vector<AudioEndpointDescriptor> const& catalog,
-            std::map<std::string, VolumeMuteState> const& outputStates,
-            bool autoSpeakerAecEnabled) noexcept
+            std::vector<std::string> const& onlineHostIds,
+            bool autoSpeakerAecEnabled)
         {
-            if (!autoSpeakerAecEnabled || !activeMicGlobalId.has_value() || activeMicGlobalId->empty() || micMuted)
+            if (!autoSpeakerAecEnabled
+                || !state.activeMicGlobalId.has_value()
+                || state.activeMicGlobalId->empty()
+                || onlineHostIds.empty())
             {
                 return false;
             }
+
+            // 1. 激活主麦必须在线且未静音且音量 > 0
+            bool activeMicOnline = false;
+            for (auto const& desc : catalog)
+            {
+                if (desc.isInput && desc.isOnline && desc.globalId == *state.activeMicGlobalId)
+                {
+                    activeMicOnline = true;
+                    break;
+                }
+            }
+            if (!activeMicOnline)
+            {
+                return false;
+            }
+            if (auto mIt = state.micStates.find(*state.activeMicGlobalId); mIt != state.micStates.end())
+            {
+                if (mIt->second.muted || mIt->second.volume <= 0)
+                {
+                    return false;
+                }
+            }
+
+            // 2. 至少 1 台在线主机接收麦克风
+            auto const normalizedOnline = NormalizeRoutedHostIds(onlineHostIds);
+            bool anyHostReceivesMic = false;
+            for (auto const& hid : normalizedOnline)
+            {
+                if (ResolveMicReceiveEnabled(state.micReceivers, hid))
+                {
+                    anyHostReceivesMic = true;
+                    break;
+                }
+            }
+            if (!anyHostReceivesMic)
+            {
+                return false;
+            }
+
+            // 3. 至少 1 台在线未挂起非耳机外放扬声器具备有效发声路由
             for (auto const& desc : catalog)
             {
                 if (desc.isInput || !desc.isOnline || desc.isSuspendedByDisconnect)
@@ -1587,10 +1956,21 @@ namespace AudioMixer
                 {
                     continue;
                 }
-                auto it = outputStates.find(desc.globalId);
-                if (it != outputStates.end() && !it->second.muted)
+                auto outIt = state.outputDevices.find(desc.globalId);
+                if (outIt == state.outputDevices.end() || outIt->second.muted || outIt->second.volume <= 0)
                 {
-                    return true;
+                    continue;
+                }
+                auto const routedHosts = ResolveEffectiveRoutedHosts(state, desc.globalId, normalizedOnline);
+                for (auto const& hid : routedHosts)
+                {
+                    auto hIt = state.hostSources.find(hid);
+                    bool const hostMuted = (hIt != state.hostSources.end()) && hIt->second.muted;
+                    int const hostVol = (hIt != state.hostSources.end()) ? hIt->second.volume : 100;
+                    if (!hostMuted && hostVol > 0)
+                    {
+                        return true;
+                    }
                 }
             }
             return false;
@@ -1621,18 +2001,21 @@ namespace AudioMixer
                 && activeLocalOutputGlobalIds[0] == systemDefaultOutputGlobalId;
         }
 
-        // 全设备统一音量键步进与静音群组恢复（§3.3.1，保持第 2 栏音源比例不变）
+        // 全设备统一音量键步进与静音群组恢复（仅作用于 effectiveRoutedHosts 非空的在线未挂起输出设备）
         static int ApplyGlobalVolumeStep(
             DistributedAudioMixerState& state,
             std::vector<AudioEndpointDescriptor> const& catalog,
+            std::vector<std::string> const& onlineHostIds,
             std::string_view action,
             int deltaPct,
             EntityVersionStamp const& stamp)
         {
+            auto const normalizedOnline = NormalizeRoutedHostIds(onlineHostIds);
             std::vector<std::string> activeIds;
             for (auto const& desc : catalog)
             {
                 if (desc.isInput || !desc.isOnline || desc.isSuspendedByDisconnect) continue;
+                if (ResolveEffectiveRoutedHosts(state, desc.globalId, normalizedOnline).empty()) continue;
                 auto it = state.outputDevices.find(desc.globalId);
                 if (it != state.outputDevices.end() && !it->second.muted)
                 {
@@ -1667,6 +2050,7 @@ namespace AudioMixer
                         }
                     }
                     if (!online) continue;
+                    if (ResolveEffectiveRoutedHosts(state, id, normalizedOnline).empty()) continue;
                     auto& st = state.outputDevices[id];
                     st.muted = false;
                     if (st.volume <= 0)

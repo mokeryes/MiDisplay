@@ -531,6 +531,7 @@ namespace
                     AudioMixerCommandPayload payload{};
                     std::memcpy(&payload, cds->lpData, sizeof(payload));
                     payload.targetId[std::size(payload.targetId) - 1] = '\0';
+                    payload.secondaryId[std::size(payload.secondaryId) - 1] = '\0';
                     host.state->HandleAudioMixerCommand(payload);
                     return TRUE;
                 }
@@ -647,6 +648,9 @@ namespace
             case Command::SetAutoSpeakerAec: state->SetAutoSpeakerAec(value != 0); break;
             case Command::ToggleAllAudioHosts: state->ToggleAllAudioHosts(); break;
             case Command::SetAudioExpandedColumn: state->SetAudioExpandedColumn(value); break;
+            case Command::SetAudioRouterViewMode: state->SetAudioRouterViewMode(value); break;
+            case Command::SetAudioMicExpanded: state->SetAudioMicExpanded(value != 0); break;
+            case Command::RescanVirtualMic: state->RescanVirtualMic(); break;
             case Command::Exit: PostQuitMessage(0); break;
             }
             return 1;
