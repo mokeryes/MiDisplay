@@ -64,8 +64,18 @@ void CheckPolicy()
     REQUIRE(!defaultLaunch.enabled && defaultLaunch.batches == 0 && !defaultLaunch.candidate);
     REQUIRE(!rescue.enabled && !rescue.candidate);
     REQUIRE(!uiNewKill.enabled && uiNewKill.batches == 0 && !uiNewKill.candidate);
-    REQUIRE(uiNewDefault.enabled && uiNewDefault.batches == 3u && !uiNewDefault.candidate);
+    REQUIRE(uiNewDefault.enabled && uiNewDefault.batches == 7u && !uiNewDefault.candidate);
     REQUIRE(uiNewCustom.enabled && uiNewCustom.batches == 255u && uiNewCustom.candidate);
+    auto uiNewDisableM2 = Policy::Parse(L"", L"", L"3", L"", L"1");
+    auto uiNewDisableM1M2 = Policy::Parse(L"", L"", L"1", L"", L"1");
+    REQUIRE(uiNewDefault.Permits(Page::Home, 7u));
+    REQUIRE(uiNewDefault.Permits(Page::Theme, 7u));
+    REQUIRE(uiNewDefault.Permits(Page::Display, 7u));
+    REQUIRE(uiNewDefault.Permits(Page::Layout, 7u));
+    REQUIRE(!uiNewDefault.Permits(Page::Layout, 3u));
+    REQUIRE(!uiNewDefault.Permits(Page::Peer, 255u));
+    REQUIRE(uiNewDisableM2.Permits(Page::Display, 7u) && !uiNewDisableM2.Permits(Page::Layout, 7u));
+    REQUIRE(uiNewDisableM1M2.Permits(Page::Home, 7u) && !uiNewDisableM1M2.Permits(Page::Display, 7u) && !uiNewDisableM1M2.Permits(Page::Layout, 7u));
     REQUIRE(Policy::Parse(L"1", L"", L"256", L"1").batches == 0);
     REQUIRE(Policy::Parse(L"", L"", L"bad", L"", L"1").batches == 0);
     REQUIRE(Negotiate(all, 0) == 1 && Negotiate(rescue, Hello) == 1);
@@ -74,7 +84,7 @@ void CheckPolicy()
     auto negotiated = Decode(Negotiate(all, Hello));
     REQUIRE(negotiated.enabled && negotiated.batches == 255 && negotiated.candidate);
     auto negotiatedNew = Decode(Negotiate(uiNewDefault, Hello));
-    REQUIRE(negotiatedNew.enabled && negotiatedNew.batches == 3u && !negotiatedNew.candidate);
+    REQUIRE(negotiatedNew.enabled && negotiatedNew.batches == 7u && !negotiatedNew.candidate);
 
     std::ifstream routes(ResolveFixture("tests/ui-transition/routes.tsv"));
     REQUIRE(routes.is_open());
