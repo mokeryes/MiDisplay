@@ -62,6 +62,13 @@ final class AudioMixerCoordinator: ObservableObject {
     @Published private(set) var hosts: [AudioMixerHostRow] = []
     @Published private(set) var outputs: [AudioMixerOutputRow] = []
 
+    @Published var routerExpanded: Bool {
+        didSet {
+            guard routerExpanded != oldValue else { return }
+            Config.audioRouterExpanded = routerExpanded
+        }
+    }
+
     @Published var routerViewMode: AudioRouterViewMode {
         didSet {
             guard routerViewMode != oldValue else { return }
@@ -277,6 +284,7 @@ final class AudioMixerCoordinator: ObservableObject {
     private var allEndpointsCatalog: [AudioEndpointDescriptor] = []
 
     private var lastActiveOutputSet: [String] = []
+    private var masterDragStartVolumes: [String: Int] = [:]
     private var volumeAccelerator = VolumeStepAccelerator()
 
     // 50ms Trailing Coalesce throttling
@@ -327,6 +335,7 @@ final class AudioMixerCoordinator: ObservableObject {
     ) {
         self.peerLink = peerLink
         self.audioOutputMonitor = audioOutputMonitor
+        self.routerExpanded = Config.audioRouterExpanded
         self.routerViewMode = Config.audioRouterViewMode
         self.micExpanded = Config.audioMicExpanded
         self.focusedOutputId = Config.audioFocusedOutputId
@@ -821,6 +830,235 @@ final class AudioMixerCoordinator: ObservableObject {
         applyOutputGainAndMute(globalId: globalId, state: updated)
         reconcileAudioPipeline(forceHalReconcile: didResetBackoff && !updated.muted)
         flushThrottledMutation(entityKind: "output", entityId: globalId, state: updated)
+    }
+
+    // MARK: Collapsed Router Read-Only Summaries & Master Volume Actions
+
+    var collapsedMasterSummary: AudioCollapsedMasterVolumeMath.MasterVolumeSummary {
+        let routed = routedOnlineOutputRows.map { (volume: $0.volume, muted: $0.muted) }
+        let fallback = collapsedMasterFallbackOutputRow.map { (volume: $0.volume, muted: $0.muted) }
+        return AudioCollapsedMasterVolumeMath.summarize(
+            routedOnlineOutputs: routed,
+            fallbackOutput: fallback
+        )
+    }
+
+    var collapsedMasterTargetTitle: String {
+        let routed = routedOnlineOutputRows
+        if routed.count == 1 {
+            return routed[0].displayName
+        }
+        if routed.count > 1 {
+            return "\(routed.count) 台输出联动"
+        }
+        return collapsedMasterFallbackOutputRow?.displayName ?? "音频输出"
+    }
+
+    func isMicActivelyCapturing(_ globalId: String) -> Bool {
+        globalId == activeMicGlobalId && !micMuted && hosts.contains(where: \.receivesActiveMic)
+    }
+
+    func beginMasterVolumeDrag() {
+        let routed = routedOnlineOutputRows
+        if !routed.isEmpty {
+            masterDragStartVolumes = Dictionary(uniqueKeysWithValues: routed.map { ($0.globalId, $0.volume) })
+        } else if let fallback = collapsedMasterFallbackOutputRow {
+            masterDragStartVolumes = [fallback.globalId: fallback.volume]
+        } else {
+            masterDragStartVolumes = [:]
+        }
+        beginOutputDrag()
+    }
+
+    func previewCollapsedMasterVolume(_ volume: Int) {
+        let clamped = max(0, min(100, volume))
+        let routed = routedOnlineOutputRows
+        if routed.count == 1 {
+            previewOutputVolume(globalId: routed[0].globalId, volume: clamped)
+            return
+        }
+        if routed.isEmpty {
+            if let fallback = collapsedMasterFallbackOutputRow {
+                previewOutputVolume(globalId: fallback.globalId, volume: clamped)
+            }
+            return
+        }
+
+        beginOutputDrag()
+        let startSnapshot = resolveMasterDragStartSnapshot(for: routed)
+        let targets = AudioCollapsedMasterVolumeMath.proportionalTargets(
+            startVolumes: startSnapshot,
+            targetAverage: clamped
+        )
+        var didResetBackoff = false
+        var anyMuteChanged = false
+        for row in routed {
+            let prevMuted = mixerState.outputDevices[row.globalId]?.muted ?? row.muted
+            let targetVol = targets[row.globalId] ?? clamped
+            if targetVol > 0, resetOutputBackoffIfNeeded(forGlobalId: row.globalId) {
+                didResetBackoff = true
+            }
+            let stamp = nextStamp()
+            let updated = AudioMixerStateReducer.setVolume(
+                state: &mixerState,
+                category: .output,
+                entityId: row.globalId,
+                volume: targetVol,
+                nowStamp: stamp
+            )
+            if updated.muted != prevMuted {
+                anyMuteChanged = true
+            }
+            applyOutputGainAndMute(globalId: row.globalId, state: updated)
+            scheduleThrottledMutation(entityKind: "output", entityId: row.globalId, state: updated)
+        }
+        publishViewState()
+        if didResetBackoff || anyMuteChanged {
+            reconcileAudioPipeline(forceHalReconcile: didResetBackoff)
+        }
+    }
+
+    func commitCollapsedMasterVolume(_ volume: Int) {
+        defer { masterDragStartVolumes.removeAll() }
+        let clamped = max(0, min(100, volume))
+        let routed = routedOnlineOutputRows
+        if routed.count == 1 {
+            commitOutputVolume(globalId: routed[0].globalId, volume: clamped)
+            return
+        }
+        if routed.isEmpty {
+            if let fallback = collapsedMasterFallbackOutputRow {
+                commitOutputVolume(globalId: fallback.globalId, volume: clamped)
+            } else {
+                endOutputDrag()
+            }
+            return
+        }
+
+        let startSnapshot = resolveMasterDragStartSnapshot(for: routed)
+        let targets = AudioCollapsedMasterVolumeMath.proportionalTargets(
+            startVolumes: startSnapshot,
+            targetAverage: clamped
+        )
+        var didResetBackoff = false
+        for row in routed {
+            let targetVol = targets[row.globalId] ?? clamped
+            if targetVol > 0, resetOutputBackoffIfNeeded(forGlobalId: row.globalId) {
+                didResetBackoff = true
+            }
+            let stamp = nextStamp()
+            let updated = AudioMixerStateReducer.setVolume(
+                state: &mixerState,
+                category: .output,
+                entityId: row.globalId,
+                volume: targetVol,
+                nowStamp: stamp
+            )
+            cancelPendingThrottle(entityKind: "output", entityId: row.globalId)
+            applyOutputGainAndMute(globalId: row.globalId, state: updated)
+        }
+        endOutputDrag()
+        reconcileAudioPipeline(forceHalReconcile: didResetBackoff)
+        broadcastFullMixerState()
+    }
+
+    func toggleCollapsedMasterMute() {
+        let routed = routedOnlineOutputRows
+        if routed.isEmpty {
+            if let fallback = collapsedMasterFallbackOutputRow {
+                toggleOutputMute(globalId: fallback.globalId)
+            }
+            return
+        }
+        if routed.count == 1 {
+            toggleOutputMute(globalId: routed[0].globalId)
+            return
+        }
+
+        let shouldMute = routed.contains { !$0.muted }
+        var didResetBackoff = false
+        var changedAny = false
+        for row in routed {
+            let current = mixerState.outputDevices[row.globalId] ?? VolumeMuteState(
+                volume: row.volume,
+                preMuteVolume: row.volume > 0 ? row.volume : AudioMixerStateReducer.outputDefaultVolume,
+                muted: row.muted,
+                stamp: .zero
+            )
+            var next = current
+            if shouldMute {
+                guard !current.muted else { continue }
+                if next.volume > 0 {
+                    next.preMuteVolume = next.volume
+                } else if next.preMuteVolume == 0 {
+                    next.preMuteVolume = AudioMixerStateReducer.outputDefaultVolume
+                }
+                next.muted = true
+            } else {
+                guard current.muted else { continue }
+                if next.volume == 0 {
+                    let restored = next.preMuteVolume > 0 ? next.preMuteVolume : AudioMixerStateReducer.outputDefaultVolume
+                    next.volume = restored
+                    next.preMuteVolume = restored
+                } else {
+                    next.preMuteVolume = next.volume
+                }
+                next.muted = false
+                if resetOutputBackoffIfNeeded(forGlobalId: row.globalId) {
+                    didResetBackoff = true
+                }
+            }
+            next.stamp = nextStamp()
+            mixerState.outputDevices[row.globalId] = next
+            cancelPendingThrottle(entityKind: "output", entityId: row.globalId)
+            applyOutputGainAndMute(globalId: row.globalId, state: next)
+            changedAny = true
+        }
+        if changedAny {
+            publishViewState()
+            reconcileAudioPipeline(forceHalReconcile: didResetBackoff)
+            broadcastFullMixerState()
+        }
+    }
+
+    private var routedOnlineOutputRows: [AudioMixerOutputRow] {
+        outputs.filter { $0.isOnline && !$0.isSuspendedByDisconnect && !$0.routedHostIds.isEmpty }
+    }
+
+    private var collapsedMasterFallbackOutputRow: AudioMixerOutputRow? {
+        if !focusedOutputId.isEmpty,
+           let focused = outputs.first(where: {
+               $0.globalId == focusedOutputId && $0.isOnline && !$0.isSuspendedByDisconnect
+           }) {
+            return focused
+        }
+        if let defaultLocal = outputs.first(where: {
+            $0.isDefaultSystemOutput && $0.isOnline && !$0.isSuspendedByDisconnect
+        }) {
+            return defaultLocal
+        }
+        if let firstLocal = outputs.first(where: {
+            $0.isLocal && $0.isOnline && !$0.isSuspendedByDisconnect
+        }) {
+            return firstLocal
+        }
+        return outputs.first(where: { $0.isOnline && !$0.isSuspendedByDisconnect })
+    }
+
+    private func resolveMasterDragStartSnapshot(for routed: [AudioMixerOutputRow]) -> [String: Int] {
+        let routedIds = Set(routed.map(\.globalId))
+        if Set(masterDragStartVolumes.keys) == routedIds {
+            return masterDragStartVolumes
+        }
+        let snapshot = Dictionary(uniqueKeysWithValues: routed.map { ($0.globalId, $0.volume) })
+        masterDragStartVolumes = snapshot
+        return snapshot
+    }
+
+    private func cancelPendingThrottle(entityKind: String, entityId: String) {
+        let key = "\(entityKind)::\(entityId)"
+        pendingThrottleWorkItems.removeValue(forKey: key)?.cancel()
+        pendingThrottleMutations.removeValue(forKey: key)
     }
 
     // MARK: Per-Output Host Routing Actions & Queries
