@@ -1,0 +1,145 @@
+{
+  "schemaVersion": 1,
+  "id": "hybrid-neumorphism",
+  "version": "1.0.0",
+  "minAppVersion": "2.8.0",
+  "name": {
+    "zh-CN": "混合新拟态",
+    "en": "Hybrid Neumorphism"
+  },
+  "base": "liquid-glass",
+  "tokens": {
+    "common": {
+      "space.card": 18,
+      "radius.card": 18,
+      "radius.hero": 22,
+      "radius.well": 10,
+      "stroke.thin": 1,
+      "stroke.focus": 2,
+      "material.content": "solid",
+      "material.floating": "solid",
+      "material.primary": "solid",
+      "motion.feedback": 120,
+      "motion.transition": 180
+    },
+    "light": {
+      "color.canvas": "#EDF1F6",
+      "color.ice": "#E9EEF4",
+      "color.silver": "#F0EFEA",
+      "color.mint": "#E5EFEA",
+      "color.surface": "#F7F9FC",
+      "color.tile": "#E1E6ED",
+      "color.hover": "#E6ECF3",
+      "color.ink": "#273345",
+      "color.secondary": "#505F74",
+      "color.muted": "#607085",
+      "color.selected": "#273345",
+      "color.onSelected": "#FFFFFF",
+      "color.focus": "#273345",
+      "color.line": "#3F526424",
+      "color.rim": "#FFFFFFF0",
+      "color.shadow": "#6E7F9952",
+      "color.glassFallback": "#EDF1F6"
+    },
+    "dark": {
+      "color.canvas": "#252931",
+      "color.ice": "#222731",
+      "color.silver": "#282A2E",
+      "color.mint": "#212B28",
+      "color.surface": "#2D323A",
+      "color.tile": "#20242B",
+      "color.hover": "#343A44",
+      "color.ink": "#F1F4F7",
+      "color.secondary": "#B9C3D1",
+      "color.muted": "#94A0B0",
+      "color.selected": "#F1F4F7",
+      "color.onSelected": "#18191D",
+      "color.focus": "#F1F4F7",
+      "color.line": "#D7E4FF1F",
+      "color.rim": "#4A515EE0",
+      "color.shadow": "#0C0E12B8",
+      "color.glassFallback": "#252931"
+    }
+  },
+  "recipes": {
+    "surface": {
+      "slots": {
+        "fill": "$color.surface",
+        "line": "$color.line",
+        "gap": "$space.card",
+        "radius": "$radius.card"
+      }
+    },
+    "action": {
+      "slots": {
+        "fill": "$color.canvas",
+        "line": "$color.rim",
+        "material": "$material.floating"
+      },
+      "states": {
+        "hover": {
+          "fill": "$color.hover"
+        },
+        "pressed": {
+          "fill": "$color.tile"
+        }
+      }
+    },
+    "choice": {
+      "slots": {
+        "fill": "$color.canvas",
+        "line": "$color.line",
+        "gap": "$space.inline"
+      },
+      "states": {
+        "hover": {
+          "fill": "$color.hover"
+        },
+        "selected": {
+          "fill": "$color.selected",
+          "text": "$color.onSelected"
+        }
+      }
+    },
+    "toggle": {
+      "slots": {
+        "track": "$color.tile",
+        "indicator": "$color.ink",
+        "line": "$color.rim"
+      },
+      "states": {
+        "selected": {
+          "track": "$color.selected",
+          "indicator": "$color.onSelected"
+        }
+      }
+    },
+    "range": {
+      "slots": {
+        "track": "$color.tile",
+        "indicator": "$color.ink",
+        "line": "$color.rim"
+      }
+    },
+    "progress": {
+      "slots": {
+        "track": "$color.tile",
+        "indicator": "$color.ink"
+      }
+    },
+    "chrome": {
+      "slots": {
+        "fill": "$color.canvas",
+        "line": "$color.line",
+        "material": "$material.floating"
+      }
+    },
+    "overlay": {
+      "slots": {
+        "fill": "$color.surface",
+        "material": "$material.floating"
+      }
+    }
+  },
+  "components": {}
+}

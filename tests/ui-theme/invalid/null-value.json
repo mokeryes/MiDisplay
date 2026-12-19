@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "null-value",
+  "version": "1.0.0",
+  "minAppVersion": "2.8.0",
+  "name": {
+    "zh-CN": "负例测试",
+    "en": "Invalid Case"
+  },
+  "base": "liquid-glass",
+  "tokens": {
+    "common": {},
+    "light": {
+      "color.ink": null
+    },
+    "dark": {}
+  }
+}

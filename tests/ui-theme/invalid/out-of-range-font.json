@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "out-of-range-font",
+  "version": "1.0.0",
+  "minAppVersion": "2.8.0",
+  "name": {
+    "zh-CN": "负例测试",
+    "en": "Invalid Case"
+  },
+  "base": "liquid-glass",
+  "tokens": {
+    "common": {
+      "type.body": {
+        "family": "system",
+        "size": 10,
+        "weight": 400,
+        "tabular": false
+      }
+    },
+    "light": {},
+    "dark": {}
+  }
+}

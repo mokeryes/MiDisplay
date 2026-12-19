@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "zero-values",
+  "version": "1.0.0",
+  "minAppVersion": "2.8.0",
+  "name": {
+    "zh-CN": "零值边界",
+    "en": "Zero Values"
+  },
+  "base": "liquid-glass",
+  "tokens": {
+    "common": {
+      "space.inline": 0,
+      "radius.well": 0,
+      "motion.feedback": 0,
+      "motion.transition": 0
+    },
+    "light": {},
+    "dark": {}
+  }
+}

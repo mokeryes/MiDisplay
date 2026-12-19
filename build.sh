@@ -159,6 +159,21 @@ else
   fi
 fi
 
+# 内置声明式主题包（liquid-glass / hybrid-neumorphism 等只读资源）
+if [ -d "themes" ]; then
+  mkdir -p "$APP/Contents/Resources/themes"
+  for theme_dir in themes/*(/N); do
+    theme_name="$(basename "$theme_dir")"
+    if [ -f "$theme_dir/theme.json" ]; then
+      mkdir -p "$APP/Contents/Resources/themes/$theme_name"
+      cp "$theme_dir/theme.json" "$APP/Contents/Resources/themes/$theme_name/theme.json"
+      if [ -d "$theme_dir/assets" ]; then
+        cp -R "$theme_dir/assets" "$APP/Contents/Resources/themes/$theme_name/assets"
+      fi
+    fi
+  done
+fi
+
 KEYCHAIN_ARGS=()
 if [[ -n "${CODESIGN_KEYCHAIN:-}" ]]; then
   KEYCHAIN_ARGS=(--keychain "$CODESIGN_KEYCHAIN")

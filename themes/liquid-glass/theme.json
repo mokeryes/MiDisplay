@@ -1,0 +1,113 @@
+{
+  "schemaVersion": 1,
+  "id": "liquid-glass",
+  "version": "1.0.0",
+  "minAppVersion": "2.8.0",
+  "name": {
+    "zh-CN": "液态玻璃",
+    "en": "Liquid Glass"
+  },
+  "base": "liquid-glass",
+  "tokens": {
+    "common": {
+      "type.title": {
+        "family": "system",
+        "size": 32,
+        "weight": 700,
+        "tabular": false
+      },
+      "type.section": {
+        "family": "system",
+        "size": 20,
+        "weight": 600,
+        "tabular": false
+      },
+      "type.body": {
+        "family": "system",
+        "size": 15,
+        "weight": 400,
+        "tabular": false
+      },
+      "type.caption": {
+        "family": "system",
+        "size": 12,
+        "weight": 500,
+        "tabular": false
+      },
+      "type.number": {
+        "family": "system",
+        "size": 26,
+        "weight": 600,
+        "tabular": true
+      },
+      "space.inline": 8,
+      "space.row": 12,
+      "space.card": 14,
+      "space.page": 16,
+      "space.section": 28,
+      "radius.card": 26,
+      "radius.hero": 28,
+      "radius.well": 9,
+      "stroke.thin": 0.5,
+      "stroke.focus": 2,
+      "material.content": "solid",
+      "material.floating": "glass",
+      "material.primary": "inkGlass",
+      "motion.feedback": 100,
+      "motion.transition": 200,
+      "icon.family": "outline"
+    },
+    "light": {
+      "color.canvas": "#F3F4F6",
+      "color.ice": "#E4ECF4",
+      "color.silver": "#F1EEEA",
+      "color.mint": "#E3F0EA",
+      "color.surface": "#FFFFFFE6",
+      "color.tile": "#F4F4F6",
+      "color.hover": "#ECEEF2",
+      "color.ink": "#111114",
+      "color.secondary": "#63636A",
+      "color.muted": "#9C9CA3",
+      "color.selected": "#111114EB",
+      "color.onSelected": "#FFFFFF",
+      "color.focus": "#111114",
+      "color.line": "#11111412",
+      "color.rim": "#FFFFFFE6",
+      "color.shadow": "#0000000D",
+      "color.positive": "#1A9E6F",
+      "color.warning": "#D97706",
+      "color.error": "#D9480F",
+      "color.positiveText": "#0E6F4E",
+      "color.warningText": "#9A5200",
+      "color.errorText": "#B33606",
+      "color.glassFallback": "#FFFFFFC2"
+    },
+    "dark": {
+      "color.canvas": "#111215",
+      "color.ice": "#17202B",
+      "color.silver": "#1B1917",
+      "color.mint": "#121F1B",
+      "color.surface": "#1C1D22EB",
+      "color.tile": "#26282F",
+      "color.hover": "#2E3039",
+      "color.ink": "#F4F4F7",
+      "color.secondary": "#9C9CA5",
+      "color.muted": "#6E6E76",
+      "color.selected": "#F4F4F7F2",
+      "color.onSelected": "#111114",
+      "color.focus": "#F4F4F7",
+      "color.line": "#FFFFFF14",
+      "color.rim": "#FFFFFF29",
+      "color.shadow": "#0000005C",
+      "color.positive": "#2CC28B",
+      "color.warning": "#F59E0B",
+      "color.error": "#F26538",
+      "color.positiveText": "#2CC28B",
+      "color.warningText": "#FBBF24",
+      "color.errorText": "#FF7A52",
+      "color.glassFallback": "#23252CD6"
+    }
+  },
+  "recipes": {},
+  "components": {}
+}

@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "source-space",
+  "version": "1.0.0",
+  "minAppVersion": "2.8.0",
+  "name": {
+    "zh-CN": "疏朗切源",
+    "en": "Source Spacing"
+  },
+  "base": "liquid-glass",
+  "tokens": {
+    "common": {},
+    "light": {},
+    "dark": {}
+  },
+  "components": {
+    "Display-04": {
+      "slots": {
+        "gap": "$space.row"
+      }
+    }
+  }
+}

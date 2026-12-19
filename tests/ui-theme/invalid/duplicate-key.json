@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "dup-one",
+  "id": "dup-two",
+  "version": "1.0.0",
+  "minAppVersion": "2.8.0",
+  "name": {
+    "zh-CN": "重复键",
+    "en": "Duplicate Key"
+  },
+  "base": "liquid-glass",
+  "tokens": {
+    "common": {},
+    "light": {},
+    "dark": {}
+  }
+}
