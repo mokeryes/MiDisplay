@@ -1,8 +1,44 @@
-//! M7 Sync Playout & Lock-Free Audio Mixer Engine (Phase 0 skeleton).
+//! M7 Zero-Echo Sync Playout, Lock-Free Audio Mixer Engine, and `bundled-aec3`
+//! static integration (RUST_CORE_SPEC Chapter 5).
 
+pub mod aec3;
+pub mod asrc;
+pub mod calibrator;
+pub mod codec;
+pub mod playout;
 pub mod ring;
+pub mod sync_fsm;
 
+pub use aec3::{Aec3Config, Aec3Error, Aec3LifecycleStats, Aec3Metrics, Aec3Processor};
+pub use asrc::{
+    AsrcControlAction, AsrcInterpolationMode, AsrcZone, PiAsrcV2Controller, PiAsrcV2Resampler,
+};
+pub use calibrator::{
+    AcousticCalibrator, CalibrationError, CalibrationMeasurement, LogChirpConfig,
+    RelativeCalibrationResult,
+};
+pub use codec::{
+    decode_mda1_pcm16_packet, decode_mda2_pcm16_packet, decode_pcm16le_to_f32,
+    encode_mda1_pcm16_packet, encode_mda2_pcm16_packet, encode_pcm16le_f32, flush_denormal,
+    flush_denormals_in_place, mda2_nonce_96, CodecError, DtxAction, DtxDetector, DtxState,
+    Mda1FrameHeader, Pcm16LeCodec, VerFlagsCodec, CODEC_ID_PCM16LE, MIC_AUDIO_CHANNELS,
+    MIC_AUDIO_FRAME_SAMPLES, MIC_AUDIO_PCM16_BYTES, SAMPLE_RATE_HZ,
+    STREAM_KIND_GLOBAL_ACTIVE_MIC, STREAM_KIND_HOST_SYSTEM_AUDIO, SYNC_FLAG_CHIRP_CAL_PROBE,
+    SYNC_FLAG_EPOCH_MARKER, SYNC_FLAG_MODE_GROUP, SYNC_FLAG_REDUNDANT_PREV,
+    SYNC_FLAG_STEP_CROSSFADE, SYNC_FLAG_SYNC_VALID, SYS_AUDIO_CHANNELS, SYS_AUDIO_FRAME_SAMPLES,
+    SYS_AUDIO_PCM16_BYTES,
+};
+pub use playout::{
+    compute_bus_digital_gain, compute_effective_gain, EmergencyMuteDecision, EnqueueOutcome,
+    EntityVersionStamp, HardwareVolumeMode, HeadphoneSafetyGuard, LinearGainRamp,
+    LocalSyncDelayLine, MicFanoutRouter, MixerRenderStats, MixerSourceConfig, PlayoutBufferStats,
+    SoftKneeLimiter, SyncAudioEndpointMixer, SyncJitterPlayoutBuffer,
+};
 pub use ring::{MdSpscAudioRing, OwnedSpscAudioRing, TimestampedRingAnchor};
+pub use sync_fsm::{
+    EqualPowerCrossfade, GroupDelayController, GroupDelayUpdate, SyncEndpointBudget,
+    SyncFsmOutput, SyncPlayoutFsm, SyncPlayoutMode, TransitionStrategy,
+};
 
 use midisplay_clock::ClockSnapshot;
 use midisplay_proto::HostShortId;
@@ -29,7 +65,7 @@ pub struct AudioEndpointInfo {
     pub muted: bool,
 }
 
-/// Codec abstraction placeholder (Phase 1 PCM16LE, Phase 1.5 bundled Opus CELT).
+/// Codec abstraction (Phase 1 `PCM16LE`, Phase 1.5 bundled Opus CELT).
 pub trait PcmCodec: Send {
     fn codec_id(&self) -> u8;
     fn frame_samples(&self) -> u16;
