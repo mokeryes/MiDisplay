@@ -679,3 +679,393 @@ fn ffi_concurrent_capture_pump_render_threads_stay_consistent() {
     // SAFETY: Handle was created above and no thread uses it anymore.
     unsafe { md_core_destroy(handle) };
 }
+
+fn read_snapshot_capability_flags(handle: *const MdCoreRuntime) -> u64 {
+    let mut slice = MdByteSlice::default();
+    // SAFETY: Live handle and writable `MdByteSlice`.
+    let st = unsafe { md_core_read_snapshot_json(handle, 0, &mut slice) };
+    assert_eq!(st, MdStatus::MdOk);
+    assert!(!slice.ptr.is_null() && slice.len > 0);
+    // SAFETY: `slice` was returned by `md_core_read_snapshot_json` and is valid UTF-8.
+    let json = unsafe {
+        std::str::from_utf8(core::slice::from_raw_parts(slice.ptr, slice.len))
+            .unwrap()
+            .to_owned()
+    };
+    // SAFETY: `slice` is freed exactly once with `md_core_free_slice`.
+    unsafe { md_core_free_slice(slice) };
+
+    let key = "\"capability_flags\":";
+    let start = json.find(key).expect("capability_flags in snapshot JSON") + key.len();
+    let end = json[start..]
+        .find(|c: char| !c.is_ascii_digit())
+        .map_or(json.len(), |i| start + i);
+    json[start..end].parse::<u64>().unwrap()
+}
+
+#[test]
+fn ffi_opus_capability_feedback_batch_pump_and_redundant_recovery() {
+    const CAP_OPUS_BIT: u64 = 1u64 << 8;
+
+    assert_eq!(
+        md_audio_bundled_opus_enabled(),
+        u8::from(cfg!(feature = "bundled-opus"))
+    );
+
+    // Null / invalid pointer validation for Phase 1.5 exports.
+    // SAFETY: Null arguments are explicitly checked and return `MD_ERR_INVALID_ARG`.
+    unsafe {
+        assert_eq!(
+            md_audio_set_opus_fallback_enabled(core::ptr::null_mut(), 1),
+            MdStatus::MdErrInvalidArg
+        );
+        assert_eq!(
+            md_audio_report_peer_net_feedback(
+                core::ptr::null_mut(),
+                0,
+                1,
+                30,
+                15_000,
+                1_000_000,
+                core::ptr::null_mut(),
+            ),
+            MdStatus::MdErrInvalidArg
+        );
+        let mut cnt = 0usize;
+        let mut total = 0usize;
+        assert_eq!(
+            md_audio_pump_local_capture_packets(
+                core::ptr::null_mut(),
+                0,
+                NO_SLOT,
+                core::ptr::null_mut(),
+                0,
+                core::ptr::null_mut(),
+                0,
+                &mut cnt,
+                &mut total,
+            ),
+            MdStatus::MdErrInvalidArg
+        );
+    }
+
+    let t0 = 30_000_000i64;
+    let mut a = Node::new(HOST_A, t0);
+    #[cfg_attr(not(feature = "bundled-opus"), allow(unused_mut, unused_variables))]
+    let mut b = Node::new(HOST_B, t0);
+    #[cfg_attr(not(feature = "bundled-opus"), allow(unused_variables))]
+    let cap_a = a.register(0, 1, 2, 0);
+    a.register(1, 0, 2, 10_000);
+    b.register(0, 0, 2, 10_000);
+
+    // Bit 8 capability follows `bundled-opus` and `md_audio_set_opus_fallback_enabled`.
+    let caps_init = read_snapshot_capability_flags(a.handle);
+    if cfg!(feature = "bundled-opus") {
+        assert_ne!(caps_init & CAP_OPUS_BIT, 0);
+    } else {
+        assert_eq!(caps_init & CAP_OPUS_BIT, 0);
+    }
+
+    let gen_before = a.pod().header.generation;
+    // SAFETY: Live handle.
+    unsafe {
+        assert_eq!(
+            md_audio_set_opus_fallback_enabled(a.handle, 0),
+            MdStatus::MdOk
+        );
+    }
+    assert!(a.pod().header.generation > gen_before);
+    assert_eq!(read_snapshot_capability_flags(a.handle) & CAP_OPUS_BIT, 0);
+
+    // SAFETY: Live handle.
+    unsafe {
+        assert_eq!(
+            md_audio_set_opus_fallback_enabled(a.handle, 1),
+            MdStatus::MdOk
+        );
+    }
+    let caps_restored = read_snapshot_capability_flags(a.handle);
+    if cfg!(feature = "bundled-opus") {
+        assert_ne!(caps_restored & CAP_OPUS_BIT, 0);
+    } else {
+        assert_eq!(caps_restored & CAP_OPUS_BIT, 0);
+    }
+
+    // Null output pointers rejected on live handle.
+    // SAFETY: Live handle, testing invalid NULL output pointers.
+    unsafe {
+        let mut cnt = 0usize;
+        let mut total = 0usize;
+        let mut dummy_buf = [0u8; 64];
+        assert_eq!(
+            md_audio_pump_local_capture_packets(
+                a.handle,
+                0,
+                NO_SLOT,
+                dummy_buf.as_mut_ptr(),
+                dummy_buf.len(),
+                core::ptr::null_mut(),
+                1,
+                &mut cnt,
+                &mut total,
+            ),
+            MdStatus::MdErrInvalidArg
+        );
+        assert_eq!(
+            md_audio_pump_local_capture_packets(
+                a.handle,
+                0,
+                NO_SLOT,
+                core::ptr::null_mut(),
+                0,
+                core::ptr::null_mut(),
+                0,
+                core::ptr::null_mut(),
+                &mut total,
+            ),
+            MdStatus::MdErrInvalidArg
+        );
+    }
+
+    #[cfg(feature = "bundled-opus")]
+    {
+        // SAFETY: Live handles.
+        unsafe {
+            assert_eq!(
+                md_audio_set_sync_group(a.handle, 2, 30_000, 0),
+                MdStatus::MdOk
+            );
+        }
+
+        let mut sample_idx = 0usize;
+        let mut next_sine_5ms = || -> Vec<f32> {
+            let mut s = vec![0.0f32; 240 * 2];
+            for f in 0..240 {
+                let ph = 2.0 * std::f32::consts::PI * 440.0 * (sample_idx as f32) / 48_000.0;
+                let v = 0.5 * ph.sin();
+                s[f * 2] = v;
+                s[f * 2 + 1] = v;
+                sample_idx += 1;
+            }
+            s
+        };
+
+        // 1. Warm up 2 PCM16LE packets via batch pump.
+        for blk in 0..2i64 {
+            let now = t0 + blk * 5_000;
+            a.set_time(now + 5_000);
+            let samples = next_sine_5ms();
+            // SAFETY: Live capture ring; 240 stereo frames.
+            let pushed =
+                unsafe { md_audio_push_sys_capture_f32(cap_a, samples.as_ptr(), 240, now) };
+            assert_eq!(pushed, 240);
+        }
+        let mut buf = vec![0u8; 8192];
+        let mut lens = [0u16; 8];
+        let (mut pkt_count, mut total_bytes) = (0usize, 0usize);
+        // SAFETY: Live handle and valid buffers.
+        let st = unsafe {
+            md_audio_pump_local_capture_packets(
+                a.handle,
+                0,
+                1,
+                buf.as_mut_ptr(),
+                buf.len(),
+                lens.as_mut_ptr(),
+                lens.len(),
+                &mut pkt_count,
+                &mut total_bytes,
+            )
+        };
+        assert_eq!(st, MdStatus::MdOk);
+        assert_eq!(pkt_count, 2);
+        assert_eq!(total_bytes, 2000);
+        assert_eq!(lens[0], 1000);
+        assert_eq!(lens[1], 1000);
+        for i in 0..2 {
+            let pkt = &buf[i * 1000..(i + 1) * 1000];
+            // SAFETY: Live handle; valid packet slice.
+            let ingest_st = unsafe {
+                md_audio_ingest_remote_packet(
+                    b.handle,
+                    0,
+                    pkt.as_ptr(),
+                    pkt.len(),
+                    t0 + (i as i64) * 5_000 + 8_000,
+                )
+            };
+            assert_eq!(ingest_st, MdStatus::MdOk);
+        }
+
+        // 2. Drive 3 s degraded feedback (`35` permille = 3.5% loss, 15 ms jitter) -> Opus (1).
+        let mut active_codec = 99u8;
+        // SAFETY: Live handle and writable `active_codec`.
+        unsafe {
+            assert_eq!(
+                md_audio_report_peer_net_feedback(
+                    a.handle,
+                    0,
+                    1,
+                    35,
+                    15_000,
+                    t0 + 1_000_000,
+                    &mut active_codec,
+                ),
+                MdStatus::MdOk
+            );
+            assert_eq!(active_codec, 0);
+            assert_eq!(
+                md_audio_report_peer_net_feedback(
+                    a.handle,
+                    0,
+                    1,
+                    35,
+                    15_000,
+                    t0 + 4_000_000,
+                    &mut active_codec,
+                ),
+                MdStatus::MdOk
+            );
+            assert_eq!(active_codec, 1);
+        }
+
+        // 3. Push 5 stereo 5 ms blocks and batch-pump all 5 Opus packets in one FFI call.
+        for blk in 2..7i64 {
+            let now = t0 + blk * 5_000;
+            a.set_time(now + 5_000);
+            let samples = next_sine_5ms();
+            // SAFETY: Live capture ring; 240 stereo frames.
+            let pushed =
+                unsafe { md_audio_push_sys_capture_f32(cap_a, samples.as_ptr(), 240, now) };
+            assert_eq!(pushed, 240);
+        }
+        // SAFETY: Live handle and valid buffers.
+        let st = unsafe {
+            md_audio_pump_local_capture_packets(
+                a.handle,
+                0,
+                1,
+                buf.as_mut_ptr(),
+                buf.len(),
+                lens.as_mut_ptr(),
+                lens.len(),
+                &mut pkt_count,
+                &mut total_bytes,
+            )
+        };
+        assert_eq!(st, MdStatus::MdOk);
+        assert_eq!(pkt_count, 5);
+        let mut opus_pkts: Vec<Vec<u8>> = Vec::with_capacity(5);
+        let mut off = 0usize;
+        for &l in &lens[..pkt_count] {
+            let len = usize::from(l);
+            assert!(len > 42 && len < 400, "unexpected Opus packet len {len}");
+            let pkt = buf[off..off + len].to_vec();
+            assert_eq!(&pkt[..4], b"MDA2");
+            assert_eq!(pkt[4] & 0x03, 1, "codec_id must be Opus (1)");
+            assert_ne!(pkt[30] & 0x04, 0, "SYNC_FLAG_REDUNDANT_PREV must be set");
+            off += len;
+            opus_pkts.push(pkt);
+        }
+        assert_eq!(off, total_bytes);
+
+        // 4. Drop packet #2 and ingest #0, #1, #3, #4 into B (single-loss REDUNDANT_PREV recovery).
+        for (i, pkt) in opus_pkts.iter().enumerate() {
+            if i == 2 {
+                continue;
+            }
+            let now = t0 + ((i + 2) as i64) * 5_000 + 8_000;
+            b.set_time(now);
+            // SAFETY: Live handle; valid packet slice.
+            let ingest_st = unsafe {
+                md_audio_ingest_remote_packet(b.handle, 0, pkt.as_ptr(), pkt.len(), now)
+            };
+            assert_eq!(ingest_st, MdStatus::MdOk);
+        }
+
+        // 5. Render on B and confirm clean audible audio emerges without NaN/clipping.
+        let mut out = vec![0.0f32; 480];
+        let mut peak = 0.0f32;
+        for step in 0..40i64 {
+            let dac = t0 + 20_000 + step * 5_000;
+            let res = b.render(0, 240, dac, &mut out);
+            assert_eq!(res.frames_written, 240);
+            assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+            for &s in &out {
+                peak = peak.max(s.abs());
+            }
+        }
+        assert!(peak > 0.1, "expected audible Opus playback on B, peak={peak}");
+
+        // 6. Report 15 s stable feedback -> switches back to PCM16LE (0) with 2-packet bridge.
+        // SAFETY: Live handle and writable `active_codec`.
+        unsafe {
+            assert_eq!(
+                md_audio_report_peer_net_feedback(
+                    a.handle,
+                    0,
+                    1,
+                    2,
+                    2_000,
+                    t0 + 5_000_000,
+                    &mut active_codec,
+                ),
+                MdStatus::MdOk
+            );
+            assert_eq!(active_codec, 1);
+            assert_eq!(
+                md_audio_report_peer_net_feedback(
+                    a.handle,
+                    0,
+                    1,
+                    2,
+                    2_000,
+                    t0 + 20_000_000,
+                    &mut active_codec,
+                ),
+                MdStatus::MdOk
+            );
+            assert_eq!(active_codec, 0);
+        }
+
+        let now = t0 + 7 * 5_000;
+        a.set_time(now + 5_000);
+        let samples = next_sine_5ms();
+        // SAFETY: Live capture ring; 240 stereo frames.
+        let pushed = unsafe { md_audio_push_sys_capture_f32(cap_a, samples.as_ptr(), 240, now) };
+        assert_eq!(pushed, 240);
+        // SAFETY: Live handle and valid buffers.
+        let st = unsafe {
+            md_audio_pump_local_capture_packets(
+                a.handle,
+                0,
+                NO_SLOT,
+                buf.as_mut_ptr(),
+                buf.len(),
+                lens.as_mut_ptr(),
+                lens.len(),
+                &mut pkt_count,
+                &mut total_bytes,
+            )
+        };
+        assert_eq!(st, MdStatus::MdOk);
+        assert_eq!(pkt_count, 2);
+        assert_eq!(lens[0], 520);
+        assert_eq!(lens[1], 1000);
+        assert_eq!(total_bytes, 1520);
+
+        let bridge = &buf[..520];
+        let cur = &buf[520..1520];
+        // SAFETY: Live handle; valid packet slices.
+        unsafe {
+            assert_eq!(
+                md_audio_ingest_remote_packet(b.handle, 0, bridge.as_ptr(), bridge.len(), now + 8_000),
+                MdStatus::MdOk
+            );
+            assert_eq!(
+                md_audio_ingest_remote_packet(b.handle, 0, cur.as_ptr(), cur.len(), now + 10_000),
+                MdStatus::MdOk
+            );
+        }
+    }
+}

@@ -15,6 +15,7 @@ crate-type = ["staticlib", "rlib"]
 [features]
 default = []
 bundled-aec3 = ["midisplay-runtime/bundled-aec3"]
+bundled-opus = ["midisplay-runtime/bundled-opus"]
 
 [dependencies]
 midisplay-clock.workspace = true

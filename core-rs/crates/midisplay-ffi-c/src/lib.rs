@@ -32,6 +32,11 @@ use std::sync::{Arc, Mutex};
 #[used]
 static AEC3_LINK_ANCHOR: fn() -> bool = midisplay_runtime::aec3_link_anchor;
 
+/// Forces the linker to keep `midisplay_audio::OpusCeltEncoder` / `OpusCeltDecoder` (and
+/// thereby the `md_opus_*` C symbols when `bundled-opus` is enabled) inside the static library.
+#[used]
+static OPUS_LINK_ANCHOR: fn() -> bool = midisplay_runtime::opus_link_anchor;
+
 pub use types::*;
 
 /// Opaque runtime handle exposed over C ABI.
@@ -230,6 +235,7 @@ pub unsafe extern "C" fn md_core_create(
                 c_cfg.media_udp_port
             },
             agent_auth_level,
+            audio_opus_fallback_enabled: true,
         };
 
         let clock_source: Arc<dyn MonotonicClockSource> = match cbs.now_mono_us_override {
@@ -1288,6 +1294,189 @@ pub extern "C" fn md_audio_bundled_aec3_enabled() -> u8 {
     // Keep the AEC3 anchor referenced so the linker retains `md_aec3_*` in the static library.
     core::hint::black_box(&AEC3_LINK_ANCHOR);
     u8::from(midisplay_runtime::bundled_aec3_enabled())
+}
+
+/// Returns `1` when the library was built with the statically bundled 5 ms CELT Opus codec
+/// (`bundled-opus` feature, `md_opus_*` symbols present), otherwise `0`.
+#[no_mangle]
+pub extern "C" fn md_audio_bundled_opus_enabled() -> u8 {
+    // Keep the Opus anchor referenced so the linker retains `md_opus_*` in the static library.
+    core::hint::black_box(&OPUS_LINK_ANCHOR);
+    u8::from(midisplay_runtime::bundled_opus_enabled())
+}
+
+/// Enables (`enabled != 0`) or disables (`enabled == 0`) the adaptive 5 ms CELT Opus fallback,
+/// syncing active TX selectors and updating `CAP_AUDIO_CODEC_OPUS` (Bit 8) in the published
+/// state snapshot.
+///
+/// # Safety
+/// `handle` must be a live `MdCoreRuntime` handle if non-null.
+#[no_mangle]
+pub unsafe extern "C" fn md_audio_set_opus_fallback_enabled(
+    handle: *mut MdCoreRuntime,
+    enabled: u8,
+) -> MdStatus {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        let gen_before = core.runtime.snapshot().generation;
+        let result = core.runtime.set_audio_opus_fallback_enabled(enabled != 0);
+        notify_if_changed(core, gen_before);
+        match result {
+            Ok(_) => MdStatus::MdOk,
+            Err(e) => map_runtime_error(&e),
+        }
+    })
+}
+
+/// Feeds peer audio network telemetry for `source_slot` into the adaptive codec selector
+/// (`PCM16LE <-> Opus 5ms CELT`).
+///
+/// `loss_permille` is expressed in tenths of a percent (`30` = `3.0%`, `5` = `0.5%`).
+/// `out_active_codec` may be NULL; when non-null it receives `0` (`PCM16LE`) or `1` (`Opus`).
+///
+/// # Safety
+/// `handle` must be live; `out_active_codec`, if non-null, must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn md_audio_report_peer_net_feedback(
+    handle: *mut MdCoreRuntime,
+    source_slot: u32,
+    peer_cap_opus: u8,
+    loss_permille: u32,
+    jitter_us: u32,
+    now_mono_us: i64,
+    out_active_codec: *mut u8,
+) -> MdStatus {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        let gen_before = core.runtime.snapshot().generation;
+        let loss_pct = (loss_permille as f32) / 10.0;
+        let result = core.runtime.report_peer_audio_net_feedback(
+            source_slot,
+            peer_cap_opus != 0,
+            loss_pct,
+            jitter_us,
+            now_mono_us,
+        );
+        notify_if_changed(core, gen_before);
+        match result {
+            Ok(active) => {
+                if !out_active_codec.is_null() {
+                    // SAFETY: Non-null `out_active_codec` is writable per the contract.
+                    unsafe {
+                        *out_active_codec = active.codec_id();
+                    }
+                }
+                MdStatus::MdOk
+            }
+            Err(e) => map_runtime_error(&e),
+        }
+    })
+}
+
+/// Batch pump-thread service (NOT real-time): drains the capture ring of `source_slot`, feeds
+/// the local synchronous render ring of `local_render_slot`, and writes one or more plaintext
+/// `MDA2` datagrams (`PCM16LE` or variable-length `Opus 5ms CELT`) into `out_mda2_buf` while
+/// recording each datagram's byte length into `out_packet_lens[0..*out_packet_count]`.
+///
+/// `local_render_slot >= MD_MAX_AUDIO_ENDPOINTS` disables the local feed. `out_mda2_buf` may be
+/// NULL only when `out_mda2_cap == 0`; `out_packet_lens` may be NULL only when `max_packets == 0`.
+/// `out_packet_count` and `out_total_bytes` must be non-null.
+///
+/// # Safety
+/// `handle` must be live; `out_mda2_buf` must be writable for `out_mda2_cap` bytes when non-zero;
+/// `out_packet_lens` must be writable for `max_packets` `u16` elements when non-zero;
+/// `out_packet_count` and `out_total_bytes` must be writable.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn md_audio_pump_local_capture_packets(
+    handle: *mut MdCoreRuntime,
+    source_slot: u32,
+    local_render_slot: u32,
+    out_mda2_buf: *mut u8,
+    out_mda2_cap: usize,
+    out_packet_lens: *mut u16,
+    max_packets: usize,
+    out_packet_count: *mut usize,
+    out_total_bytes: *mut usize,
+) -> MdStatus {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    if out_packet_count.is_null()
+        || out_total_bytes.is_null()
+        || (out_mda2_cap > 0 && out_mda2_buf.is_null())
+        || (max_packets > 0 && out_packet_lens.is_null())
+    {
+        return MdStatus::MdErrInvalidArg;
+    }
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        // SAFETY: Both output pointers were validated non-null above.
+        unsafe {
+            *out_packet_count = 0;
+            *out_total_bytes = 0;
+        }
+        let Some(src_reg) = core.runtime.endpoint_registration(source_slot) else {
+            return MdStatus::MdErrInvalidArg;
+        };
+        let local_slot = if local_render_slot < MAX_AUDIO_ENDPOINTS {
+            match core.runtime.endpoint_registration(local_render_slot) {
+                Some(r) => Some((local_render_slot, r)),
+                None => return MdStatus::MdErrInvalidArg,
+            }
+        } else {
+            None
+        };
+        // SAFETY: Ring pointers come from the live runtime (stable heap addresses); the runtime
+        // mutex held inside `pump_local_capture_packets` serialises the single pump consumer/producer.
+        let mut src = unsafe { rt::RingConsumer::new(src_reg.capture_ring) };
+        // SAFETY: Same as above for the local ring producer side.
+        let mut local_sink = local_slot
+            .as_ref()
+            .and_then(|(_, r)| r.local_ring)
+            .map(|p| unsafe { rt::RingProducer::new(p) });
+        let sink: Option<&mut dyn PcmChunkSink> =
+            local_sink.as_mut().map(|s| s as &mut dyn PcmChunkSink);
+        let out: &mut [u8] = if out_mda2_cap == 0 {
+            &mut []
+        } else {
+            // SAFETY: Caller guarantees `out_mda2_buf` is writable for `out_mda2_cap` bytes.
+            unsafe { core::slice::from_raw_parts_mut(out_mda2_buf, out_mda2_cap) }
+        };
+        let lens: &mut [u16] = if max_packets == 0 {
+            &mut []
+        } else {
+            // SAFETY: Caller guarantees `out_packet_lens` is writable for `max_packets` u16 elements.
+            unsafe { core::slice::from_raw_parts_mut(out_packet_lens, max_packets) }
+        };
+        let gen_before = core.runtime.snapshot().generation;
+        let result = core.runtime.pump_local_capture_packets(
+            source_slot,
+            local_slot.as_ref().map(|(s, _)| *s),
+            &mut src,
+            sink,
+            out,
+            lens,
+        );
+        notify_if_changed(core, gen_before);
+        match result {
+            Ok(report) => {
+                // SAFETY: Both output pointers were validated non-null above.
+                unsafe {
+                    *out_packet_count = report.packets as usize;
+                    *out_total_bytes = report.bytes_written;
+                }
+                MdStatus::MdOk
+            }
+            Err(e) => map_runtime_error(&e),
+        }
+    })
 }
 
 #[cfg(test)]

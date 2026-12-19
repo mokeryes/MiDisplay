@@ -65,6 +65,17 @@ All Phase 0 symbols and POD sizes are unchanged; Phase 1 only **adds** functions
 | `md_crypto_compute_mda1_tag64` | Any thread. |
 | `md_audio_bundled_aec3_enabled` | Any thread; also anchors `Aec3Processor` so `md_aec3_*` survive static-library linking. |
 
+## 5. Phase 1.5 Additive Exports (ABI-compatible; `MD_CORE_ABI_VERSION` stays `0x00010000`)
+
+All Phase 0 / Phase 1 symbols and POD layouts remain frozen; Phase 1.5 adds adaptive 5 ms CELT Opus controls (all wrapped in `ffi_guard!`):
+
+| Symbol | Thread contract |
+| --- | --- |
+| `md_audio_bundled_opus_enabled` | Any thread; also anchors `OpusCeltEncoder` / `OpusCeltDecoder` so `md_opus_*` survive static-library linking. |
+| `md_audio_set_opus_fallback_enabled` | Control. Toggles adaptive Opus fallback, syncs active TX selectors, and dynamically sets/clears `CAP_AUDIO_CODEC_OPUS` (Bit 8). |
+| `md_audio_report_peer_net_feedback` | Control/Net. Feeds peer Opus capability, `loss_permille` (`30` = `3.0%`), and `jitter_us` into `AdaptiveCodecSelector`; updates `L_cap,m` with the 2.5 ms Opus algorithmic lookahead when active. |
+| `md_audio_pump_local_capture_packets` | Pump thread (non-RT). Multi-datagram batching counterpart to `md_audio_pump_local_capture`, returning per-datagram byte lengths in `out_packet_lens` for variable-length Opus and `Opus -> PCM16LE` bridge transitions. |
+
 ### RT iron rules (audited surface)
 
 `md_audio_push_*` and `md_audio_render_mix_f32` perform no `Mutex`/`RwLock`, no heap allocation, no syscalls and no log callbacks.

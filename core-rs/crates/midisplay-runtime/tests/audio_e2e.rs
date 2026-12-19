@@ -643,3 +643,404 @@ fn user_offset_clamps_and_updates_snapshot() {
         Err(RuntimeError::NotInitialized)
     ));
 }
+
+#[test]
+fn opus_capability_bit_8_and_fallback_toggle_control_selector() {
+    use midisplay_audio::{CODEC_ID_OPUS, SYNC_FLAG_REDUNDANT_PREV};
+    use midisplay_proto::CapabilityFlags;
+    use midisplay_runtime::{
+        bundled_opus_enabled, opus_link_anchor, ActiveAudioCodec, OPUS_ALGO_DELAY_US,
+    };
+
+    let clock = Arc::new(VClock(AtomicI64::new(10_000_000)));
+    let mut cfg = CoreRuntimeConfig::with_defaults(HostId::parse(HOST_A).unwrap(), "node", "macos");
+    cfg.capability_flags =
+        CapabilityFlags::CAP_SYNC_PLAYOUT_V3 | CapabilityFlags::CAP_AUDIO_CODEC_OPUS;
+    let rt = CoreRuntime::new(cfg, clock.clone()).unwrap();
+    rt.register_local_audio_endpoint_ex(0, true, 48_000, 2, 0, "cap".into())
+        .unwrap();
+    rt.register_local_audio_endpoint_ex(1, false, 48_000, 2, 10_000, "spk".into())
+        .unwrap();
+    rt.set_sync_group(2, 30_000, false).unwrap();
+    let baseline_d_group = rt.group_playout_delay_us();
+
+    let cap_bit = CapabilityFlags::CAP_AUDIO_CODEC_OPUS.bits();
+    assert_eq!(opus_link_anchor(), bundled_opus_enabled());
+    assert!(rt.audio_opus_fallback_enabled());
+
+    if bundled_opus_enabled() {
+        assert_ne!(
+            rt.snapshot().capability_flags & cap_bit,
+            0,
+            "CAP_AUDIO_CODEC_OPUS (Bit 8) must be set when bundled-opus is enabled"
+        );
+
+        // 3 s of sustained loss > 2% switches to Opus and adds 2.5 ms algo delay to D_group.
+        assert_eq!(
+            rt.report_peer_audio_net_feedback(0, true, 3.5, 15_000, 10_000_000)
+                .unwrap(),
+            ActiveAudioCodec::Pcm16Le
+        );
+        assert_eq!(
+            rt.report_peer_audio_net_feedback(0, true, 3.5, 15_000, 13_000_000)
+                .unwrap(),
+            ActiveAudioCodec::OpusCelt5ms
+        );
+        assert_eq!(rt.active_audio_codec(0), Some(ActiveAudioCodec::OpusCelt5ms));
+        assert_eq!(
+            rt.group_playout_delay_us(),
+            baseline_d_group + OPUS_ALGO_DELAY_US
+        );
+
+        // Disabling fallback immediately clears Bit 8 and reverts to PCM16LE.
+        let gen_before = rt.snapshot().generation;
+        let gen_after = rt.set_audio_opus_fallback_enabled(false).unwrap();
+        assert!(gen_after > gen_before);
+        assert!(!rt.audio_opus_fallback_enabled());
+        assert_eq!(rt.snapshot().capability_flags & cap_bit, 0);
+        assert_eq!(rt.active_audio_codec(0), Some(ActiveAudioCodec::Pcm16Le));
+        // Re-entering the sync group confirms `L_cap,m` no longer includes `OPUS_ALGO_DELAY_US`.
+        rt.set_sync_group(1, 0, false).unwrap();
+        rt.set_sync_group(2, 30_000, false).unwrap();
+        assert_eq!(rt.group_playout_delay_us(), baseline_d_group);
+
+        // Sustained loss stays locked to PCM16LE while fallback is disabled.
+        assert_eq!(
+            rt.report_peer_audio_net_feedback(0, true, 10.0, 25_000, 14_000_000)
+                .unwrap(),
+            ActiveAudioCodec::Pcm16Le
+        );
+        assert_eq!(
+            rt.report_peer_audio_net_feedback(0, true, 10.0, 25_000, 18_000_000)
+                .unwrap(),
+            ActiveAudioCodec::Pcm16Le
+        );
+
+        // Re-enabling sets Bit 8 again.
+        rt.set_audio_opus_fallback_enabled(true).unwrap();
+        assert_ne!(rt.snapshot().capability_flags & cap_bit, 0);
+    } else {
+        assert_eq!(
+            rt.snapshot().capability_flags & cap_bit,
+            0,
+            "CAP_AUDIO_CODEC_OPUS (Bit 8) must remain 0 without bundled-opus"
+        );
+        assert_eq!(
+            rt.report_peer_audio_net_feedback(0, true, 5.0, 20_000, 10_000_000)
+                .unwrap(),
+            ActiveAudioCodec::Pcm16Le
+        );
+        assert_eq!(
+            rt.report_peer_audio_net_feedback(0, true, 5.0, 20_000, 14_000_000)
+                .unwrap(),
+            ActiveAudioCodec::Pcm16Le
+        );
+        assert_eq!(rt.group_playout_delay_us(), baseline_d_group);
+
+        // Ingesting an Opus MDA2 packet without bundled-opus must return RuntimeError::Proto.
+        let vfc = VerFlagsCodec {
+            version: 2,
+            dtx: false,
+            encrypted: true,
+            channels: 2,
+            codec_id: CODEC_ID_OPUS,
+        };
+        let hdr = Mda2FrameHeader {
+            ver_flags_codec: vfc.to_byte(),
+            stream_kind: STREAM_KIND_HOST_SYSTEM_AUDIO,
+            frame_samples: 240,
+            source_host_short_id: HostId::parse(HOST_B).unwrap().short_id().get(),
+            seq_num: 1,
+            unified_capture_ts_us: 10_000_000,
+            group_playout_delay_us: 0,
+            sync_epoch: 1,
+            sync_flags: SYNC_FLAG_REDUNDANT_PREV,
+            clk_epoch_low8: 1,
+            auth_tag64: [0; 8],
+        };
+        let mut fake_opus = Vec::from(hdr.encode_to_array());
+        fake_opus.extend_from_slice(&[0x00, 0x04, 0xF8, 0x11, 0x22, 0x33]);
+        let mut remote = MockRing::new(2);
+        assert!(matches!(
+            rt.ingest_remote_audio_packet(1, &fake_opus, 10_005_000, &mut remote),
+            Err(RuntimeError::Proto(_))
+        ));
+    }
+}
+
+#[cfg(feature = "bundled-opus")]
+#[test]
+fn opus_adaptive_e2e_switch_up_redundant_recovery_and_switch_down() {
+    use midisplay_audio::{CODEC_ID_OPUS, SYNC_FLAG_REDUNDANT_PREV};
+    use midisplay_runtime::{unpack_remote_tag, ActiveAudioCodec, OPUS_ALGO_DELAY_US};
+
+    let t0 = 50_000_000i64;
+    let clock = Arc::new(VClock(AtomicI64::new(t0)));
+    let rt_a = make_rt(HOST_A, &clock);
+    let rt_b = make_rt(HOST_B, &clock);
+
+    rt_a.register_local_audio_endpoint_ex(0, true, 48_000, 2, 0, "a::cap".into())
+        .unwrap();
+    rt_a.register_local_audio_endpoint_ex(1, false, 48_000, 2, 10_000, "a::spk".into())
+        .unwrap();
+    rt_b.register_local_audio_endpoint_ex(0, false, 48_000, 2, 10_000, "b::spk".into())
+        .unwrap();
+    rt_a.set_sync_group(2, 30_000, false).unwrap();
+    let d_group_pcm = rt_a.group_playout_delay_us();
+    assert_eq!(d_group_pcm, LOCAL_CAPTURE_LATENCY_US + 30_000 + 4_000);
+
+    let mut cap_ring = MockRing::new(2);
+    let mut local_ring_a = MockRing::new(2);
+    let mut remote_ring_b = MockRing::new(2);
+
+    let mut sample_idx: usize = 0;
+    let mut make_sine_5ms = || -> Vec<f32> {
+        let mut out = vec![0.0f32; 240 * 2];
+        for f in 0..240 {
+            let phase = 2.0 * std::f32::consts::PI * 440.0 * (sample_idx as f32) / 48_000.0;
+            let s = 0.5 * phase.sin();
+            out[f * 2] = s;
+            out[f * 2 + 1] = s;
+            sample_idx += 1;
+        }
+        out
+    };
+
+    let mut blk_idx: i64 = 0;
+    let push_block = |cap: &mut MockRing, blk: i64, samples: &[f32]| {
+        let ts = t0 + blk * 5_000;
+        let anchor = TimestampedRingAnchor {
+            unified_capture_ts_us: ts,
+            ..Default::default()
+        };
+        assert!(cap.push_chunk(samples, 240, anchor));
+    };
+
+    // Phase 1: 4 frames in PCM16LE via `pump_local_capture_packets`.
+    for _ in 0..4 {
+        let s = make_sine_5ms();
+        push_block(&mut cap_ring, blk_idx, &s);
+        blk_idx += 1;
+    }
+    clock.set(t0 + blk_idx * 5_000);
+    let mut buf = vec![0u8; 8192];
+    let mut lens = [0u16; 8];
+    let rep = rt_a
+        .pump_local_capture_packets(
+            0,
+            Some(1),
+            &mut cap_ring,
+            Some(&mut local_ring_a),
+            &mut buf,
+            &mut lens,
+        )
+        .unwrap();
+    assert_eq!(rep.packets, 4);
+    assert_eq!(rep.bytes_written, 4 * 1000);
+    let mut off = 0usize;
+    for &len in &lens[..rep.packets as usize] {
+        assert_eq!(len, 1000);
+        let pkt = &buf[off..off + usize::from(len)];
+        off += usize::from(len);
+        let hdr = Mda2FrameHeader::decode(pkt).unwrap();
+        assert_eq!(
+            VerFlagsCodec::from_byte(hdr.ver_flags_codec).codec_id,
+            CODEC_ID_PCM16LE
+        );
+        let ir = rt_b
+            .ingest_remote_audio_packet(0, pkt, t0 + blk_idx * 5_000 + 3_000, &mut remote_ring_b)
+            .unwrap();
+        assert_eq!(ir.frames, 240);
+    }
+
+    // Phase 2: Sustained 3 s packet loss switches to Opus + REDUNDANT_PREV and adds 2.5 ms D_group.
+    assert_eq!(
+        rt_a.report_peer_audio_net_feedback(0, true, 3.2, 14_000, t0 + 1_000_000)
+            .unwrap(),
+        ActiveAudioCodec::Pcm16Le
+    );
+    assert_eq!(
+        rt_a.report_peer_audio_net_feedback(0, true, 3.2, 14_000, t0 + 3_999_999)
+            .unwrap(),
+        ActiveAudioCodec::Pcm16Le
+    );
+    assert_eq!(
+        rt_a.report_peer_audio_net_feedback(0, true, 3.2, 14_000, t0 + 4_000_000)
+            .unwrap(),
+        ActiveAudioCodec::OpusCelt5ms
+    );
+    assert_eq!(
+        rt_a.group_playout_delay_us(),
+        d_group_pcm + OPUS_ALGO_DELAY_US
+    );
+
+    // Push 3 stereo 5 ms blocks; `pump_local_capture` MUST emit at most 1 Opus datagram per call.
+    for _ in 0..3 {
+        let s = make_sine_5ms();
+        push_block(&mut cap_ring, blk_idx, &s);
+        blk_idx += 1;
+    }
+    clock.set(t0 + blk_idx * 5_000);
+    let single_rep = rt_a
+        .pump_local_capture(0, Some(1), &mut cap_ring, Some(&mut local_ring_a), &mut buf)
+        .unwrap();
+    assert_eq!(single_rep.packets, 1);
+    assert_eq!(single_rep.staged_frames, 480);
+    assert_eq!(
+        single_rep.group_playout_delay_us,
+        d_group_pcm + OPUS_ALGO_DELAY_US
+    );
+    let mut opus_packets: Vec<Vec<u8>> = vec![buf[..single_rep.bytes_written].to_vec()];
+
+    // Drain the remaining 2 staged blocks + 3 new blocks in one `pump_local_capture_packets` call.
+    for _ in 0..3 {
+        let s = make_sine_5ms();
+        push_block(&mut cap_ring, blk_idx, &s);
+        blk_idx += 1;
+    }
+    clock.set(t0 + blk_idx * 5_000);
+    let batch_rep = rt_a
+        .pump_local_capture_packets(
+            0,
+            Some(1),
+            &mut cap_ring,
+            Some(&mut local_ring_a),
+            &mut buf,
+            &mut lens,
+        )
+        .unwrap();
+    assert_eq!(batch_rep.packets, 5);
+    assert_eq!(batch_rep.staged_frames, 0);
+    let mut off = 0usize;
+    for &len in &lens[..batch_rep.packets as usize] {
+        let pkt = buf[off..off + usize::from(len)].to_vec();
+        off += usize::from(len);
+        opus_packets.push(pkt);
+    }
+    assert_eq!(off, batch_rep.bytes_written);
+    assert_eq!(opus_packets.len(), 6);
+
+    for pkt in &opus_packets {
+        let hdr = Mda2FrameHeader::decode(pkt).unwrap();
+        let vfc = VerFlagsCodec::from_byte(hdr.ver_flags_codec);
+        assert_eq!(vfc.codec_id, CODEC_ID_OPUS);
+        assert_ne!(hdr.sync_flags & SYNC_FLAG_REDUNDANT_PREV, 0);
+        assert!(pkt.len() < 400, "Opus 5ms + redundant should be compact");
+    }
+
+    // Drop single Opus packet at index 3; packet 4 must recover frame 3 + decode frame 4 (480 frames).
+    remote_ring_b.q.clear();
+    let dropped_seq = Mda2FrameHeader::decode(&opus_packets[3]).unwrap().seq_num;
+    for (idx, pkt) in opus_packets.iter().enumerate() {
+        if idx == 3 {
+            continue; // simulated single packet drop
+        }
+        let now = t0 + (blk_idx + idx as i64) * 5_000 + 3_000;
+        let ir = rt_b
+            .ingest_remote_audio_packet(0, pkt, now, &mut remote_ring_b)
+            .unwrap();
+        if idx == 0 {
+            // PCM16LE -> Opus transition emits the non-overlapping 120-frame second half.
+            assert_eq!(ir.frames, 120);
+        } else if idx == 4 {
+            // Single-loss recovery via REDUNDANT_PREV: 240 (recovered) + 240 (current) = 480 frames!
+            assert_eq!(ir.frames, 480);
+        } else {
+            assert_eq!(ir.frames, 240);
+        }
+    }
+    let stats_b = rt_b.remote_net_stats(0).unwrap();
+    assert_eq!(stats_b.lost_packets, 1);
+    assert_eq!(stats_b.redundant_recovered, 1);
+    assert!(stats_b.loss_pct() > 0.0);
+
+    // Verify both the recovered frame (`dropped_seq`) and subsequent frame (`dropped_seq + 1`)
+    // landed in `remote_ring_b` with timestamps 5 ms apart.
+    let pushed_seqs: Vec<(u32, i64, usize)> = remote_ring_b
+        .q
+        .iter()
+        .map(|(pcm, anchor)| {
+            let (_slot, seq) = unpack_remote_tag(anchor.local_ingest_mono_us);
+            (seq, anchor.unified_capture_ts_us, pcm.len() / 2)
+        })
+        .collect();
+    let rec_pos = pushed_seqs
+        .iter()
+        .position(|(seq, _, _)| *seq == dropped_seq)
+        .expect("dropped frame must be recovered via REDUNDANT_PREV");
+    assert_eq!(pushed_seqs[rec_pos].2, 240);
+    assert_eq!(pushed_seqs[rec_pos + 1].0, dropped_seq + 1);
+    assert_eq!(pushed_seqs[rec_pos + 1].2, 240);
+    assert_eq!(
+        pushed_seqs[rec_pos + 1].1 - pushed_seqs[rec_pos].1,
+        5_000,
+        "recovered and current frame timestamps must be 5 ms apart"
+    );
+
+    // Phase 3: 15 s of stable network switches back to PCM16LE cleanly.
+    let stable_t0 = t0 + 10_000_000;
+    assert_eq!(
+        rt_a.report_peer_audio_net_feedback(0, true, 0.1, 2_000, stable_t0)
+            .unwrap(),
+        ActiveAudioCodec::OpusCelt5ms
+    );
+    assert_eq!(
+        rt_a.report_peer_audio_net_feedback(0, true, 0.1, 2_000, stable_t0 + 14_999_999)
+            .unwrap(),
+        ActiveAudioCodec::OpusCelt5ms
+    );
+    assert_eq!(
+        rt_a.report_peer_audio_net_feedback(0, true, 0.1, 2_000, stable_t0 + 15_000_000)
+            .unwrap(),
+        ActiveAudioCodec::Pcm16Le
+    );
+    assert_eq!(rt_a.active_audio_codec(0), Some(ActiveAudioCodec::Pcm16Le));
+    // Anti-oscillation hysteresis holds D_group steady across the 2.5 ms drop (< 4 ms shrink margin).
+    assert_eq!(
+        rt_a.group_playout_delay_us(),
+        d_group_pcm + OPUS_ALGO_DELAY_US
+    );
+
+    // Push 1 block for the Opus -> PCM16LE transition (produces 2 packets: 120f bridge + 240f cur).
+    let s = make_sine_5ms();
+    push_block(&mut cap_ring, blk_idx, &s);
+    blk_idx += 1;
+    clock.set(t0 + blk_idx * 5_000);
+
+    // Capacity guard: `out_packet_lens` of length 1 MUST NOT consume the frame or drop the bridge.
+    let mut too_short_lens = [0u16; 1];
+    let guard_rep = rt_a
+        .pump_local_capture_packets(
+            0,
+            None,
+            &mut cap_ring,
+            None,
+            &mut buf,
+            &mut too_short_lens,
+        )
+        .unwrap();
+    assert_eq!(guard_rep.packets, 0);
+    assert_eq!(guard_rep.bytes_written, 0);
+    assert_eq!(guard_rep.staged_frames, 240);
+
+    // With room for >= 2 packets, both the 120-frame bridge (520 B) and 240-frame current (1000 B) emit.
+    let back_rep = rt_a
+        .pump_local_capture_packets(0, None, &mut cap_ring, None, &mut buf, &mut lens)
+        .unwrap();
+    assert_eq!(back_rep.packets, 2);
+    assert_eq!(lens[0], 40 + 120 * 2 * 2);
+    assert_eq!(lens[1], 40 + 240 * 2 * 2);
+    assert_eq!(back_rep.bytes_written, usize::from(lens[0] + lens[1]));
+    assert_eq!(back_rep.staged_frames, 0);
+
+    let bridge_pkt = &buf[..usize::from(lens[0])];
+    let cur_pkt = &buf[usize::from(lens[0])..back_rep.bytes_written];
+    let ir_bridge = rt_b
+        .ingest_remote_audio_packet(0, bridge_pkt, stable_t0 + 15_005_000, &mut remote_ring_b)
+        .unwrap();
+    let ir_cur = rt_b
+        .ingest_remote_audio_packet(0, cur_pkt, stable_t0 + 15_010_000, &mut remote_ring_b)
+        .unwrap();
+    assert_eq!(ir_bridge.frames, 120);
+    assert_eq!(ir_cur.frames, 240);
+}

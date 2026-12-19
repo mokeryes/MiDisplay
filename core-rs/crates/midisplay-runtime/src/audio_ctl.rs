@@ -14,15 +14,19 @@ use crate::audio_rt::{
 use crate::{CoreRuntime, MdSpscAudioRing, RuntimeError, RuntimeInner};
 use midisplay_audio::{
     compute_bus_digital_gain, compute_effective_gain, decode_mda1_pcm16_packet,
-    decode_mda2_pcm16_packet, encode_mda2_pcm16_packet, AcousticCalibrator, HardwareVolumeMode,
-    SyncEndpointBudget, SyncFsmOutput, SyncPlayoutFsm, SyncPlayoutMode, TimestampedRingAnchor,
-    VerFlagsCodec, CODEC_ID_PCM16LE, MIC_AUDIO_FRAME_SAMPLES, SAMPLE_RATE_HZ,
+    decode_mda2_pcm16_packet, encode_mda2_pcm16_packet, AcousticCalibrator, ActiveAudioCodec,
+    AdaptiveAudioRx, AdaptiveAudioTx, AdaptiveCodecSelector, DecodedAudioFrames,
+    EncodedAudioPackets, HardwareVolumeMode, SyncEndpointBudget, SyncFsmOutput, SyncPlayoutFsm,
+    SyncPlayoutMode, TimestampedRingAnchor, VerFlagsCodec, CODEC_ID_OPUS, CODEC_ID_PCM16LE,
+    MDA2_MAX_PACKET_BYTES, MDA2_OPUS_MAX_PACKET_BYTES, MIC_AUDIO_FRAME_SAMPLES, OPUS_ALGO_DELAY_US,
+    OPUS_DEFAULT_BITRATE_BPS, OPUS_FRAME_SAMPLES_5MS, OPUS_LOOKAHEAD_SAMPLES, SAMPLE_RATE_HZ,
     STREAM_KIND_GLOBAL_ACTIVE_MIC, STREAM_KIND_HOST_SYSTEM_AUDIO, SYNC_FLAG_SYNC_VALID,
-    SYS_AUDIO_FRAME_SAMPLES,
+    SYS_AUDIO_CHANNELS, SYS_AUDIO_FRAME_SAMPLES,
 };
 use midisplay_clock::wire::{Mdc1ProbeBody, MDC1_FRAME_SIZE, MDC1_MAGIC};
 use midisplay_clock::{ClockSnapshot, ProbeSample};
 use midisplay_proto::{HostShortId, Mda2FrameHeader, MAGIC_AUDIO_V1, MAGIC_AUDIO_V2};
+use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -80,10 +84,18 @@ pub struct RemoteNetStats {
     pub packets: u64,
     /// Packets dropped because the remote ring/anchor queue was full.
     pub ring_drops: u64,
+    /// Total expected packets inferred from sequence number progression.
+    pub expected_packets: u64,
+    /// Packets missing from wire sequence progression (before redundancy recovery).
+    pub lost_packets: u64,
+    /// Frames seamlessly recovered via `MDA2` `SYNC_FLAG_REDUNDANT_PREV`.
+    pub redundant_recovered: u64,
+    /// Last observed packet sequence number (`None` until first accepted packet).
+    pub last_seq: Option<u32>,
 }
 
 impl RemoteNetStats {
-    fn observe(&mut self, latency_us: i64) {
+    fn observe(&mut self, latency_us: i64, seq_num: u32) {
         let lat = latency_us.clamp(0, i64::from(u32::MAX));
         if self.packets > 0 {
             let d = (lat - self.last_latency_us)
@@ -96,6 +108,34 @@ impl RemoteNetStats {
         self.p99_us = decayed.max(lat as u32);
         self.last_latency_us = lat;
         self.packets = self.packets.saturating_add(1);
+
+        match self.last_seq {
+            None => {
+                self.last_seq = Some(seq_num);
+                self.expected_packets = self.expected_packets.saturating_add(1);
+            }
+            Some(prev) => {
+                let diff = seq_num.wrapping_sub(prev) as i32;
+                if diff > 0 {
+                    self.expected_packets = self.expected_packets.saturating_add(diff as u64);
+                    if diff > 1 {
+                        self.lost_packets = self.lost_packets.saturating_add((diff - 1) as u64);
+                    }
+                    self.last_seq = Some(seq_num);
+                }
+            }
+        }
+    }
+
+    /// Observed wire packet loss percentage in `[0.0, 100.0]`.
+    #[inline]
+    pub fn loss_pct(&self) -> f32 {
+        if self.expected_packets == 0 {
+            0.0
+        } else {
+            ((self.lost_packets as f64) * 100.0 / (self.expected_packets as f64))
+                .clamp(0.0, 100.0) as f32
+        }
     }
 }
 
@@ -153,7 +193,6 @@ pub(crate) struct SyncGroupConfig {
     pub is_wifi: bool,
 }
 
-#[derive(Default)]
 struct PumpAssembler {
     tmp: Vec<f32>,
     stereo: Vec<f32>,
@@ -164,6 +203,28 @@ struct PumpAssembler {
     have_next: bool,
     seq: u32,
     dropped_staged_frames: u64,
+    selector: AdaptiveCodecSelector,
+    adaptive_tx: Option<AdaptiveAudioTx>,
+    encoded_scratch: EncodedAudioPackets,
+}
+
+impl PumpAssembler {
+    fn new(opus_fallback_enabled: bool) -> Self {
+        Self {
+            tmp: Vec::new(),
+            stereo: Vec::new(),
+            staging: Vec::new(),
+            staged_frames: 0,
+            first_ts_us: 0,
+            next_ts_us: 0,
+            have_next: false,
+            seq: 0,
+            dropped_staged_frames: 0,
+            selector: AdaptiveCodecSelector::new(opus_fallback_enabled, false),
+            adaptive_tx: None,
+            encoded_scratch: EncodedAudioPackets::empty(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -182,20 +243,47 @@ pub(crate) struct AudioControlState {
     pub sync_cfg: SyncGroupConfig,
     pub fsm: SyncPlayoutFsm,
     pub last_fsm: Option<SyncFsmOutput>,
+    pub opus_fallback_enabled: bool,
     pumps: BTreeMap<u32, PumpAssembler>,
+    rx_pipelines: BTreeMap<(u32, u8), AdaptiveAudioRx>,
+    rx_scratch: DecodedAudioFrames,
     calib: CalibrationSession,
     calibrator: AcousticCalibrator,
 }
 
 impl AudioControlState {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(opus_fallback_enabled: bool) -> Self {
         Self {
             sync_cfg: SyncGroupConfig::default(),
             fsm: SyncPlayoutFsm::new(),
             last_fsm: None,
+            opus_fallback_enabled,
             pumps: BTreeMap::new(),
+            rx_pipelines: BTreeMap::new(),
+            rx_scratch: DecodedAudioFrames::empty(),
             calib: CalibrationSession::default(),
             calibrator: AcousticCalibrator::default(),
+        }
+    }
+
+    pub(crate) fn set_opus_fallback_enabled(&mut self, enabled: bool) {
+        self.opus_fallback_enabled = enabled;
+        for pump in self.pumps.values_mut() {
+            pump.selector.set_opus_fallback_enabled(enabled);
+        }
+    }
+
+    /// Extra codec algorithmic capture delay (`2500 us` when any active TX stream is in
+    /// `OpusCelt5ms`, otherwise `0`, RUST_CORE_SPEC §5.7.3).
+    pub(crate) fn active_tx_algo_delay_us(&self) -> u32 {
+        if self
+            .pumps
+            .values()
+            .any(|p| p.selector.active_codec() == ActiveAudioCodec::OpusCelt5ms)
+        {
+            OPUS_ALGO_DELAY_US
+        } else {
+            0
         }
     }
 
@@ -456,6 +544,57 @@ impl CoreRuntime {
         guard.endpoints.get(&render_slot).map(|e| e.net_stats)
     }
 
+    /// Feeds receiver network telemetry (`peer_cap_opus`, `loss_pct`, `jitter_us`, `now_mono_us`)
+    /// into the adaptive codec selector of `source_slot`, updates `L_cap,m` with the Opus 2.5 ms
+    /// algorithmic lookahead when active, and returns the resulting [`ActiveAudioCodec`].
+    pub fn report_peer_audio_net_feedback(
+        &self,
+        source_slot: u32,
+        peer_cap_opus: bool,
+        loss_pct: f32,
+        jitter_us: u32,
+        now_mono_us: i64,
+    ) -> Result<ActiveAudioCodec, RuntimeError> {
+        let mut guard = self.inner.lock().map_err(|_| lock_err())?;
+        if guard.state.shutdown {
+            return Err(RuntimeError::NotInitialized);
+        }
+        if !guard.endpoints.contains_key(&source_slot) {
+            return Err(RuntimeError::InvalidArg("unknown source_slot".into()));
+        }
+        let fallback_enabled = guard.audio.opus_fallback_enabled;
+        let st = guard
+            .audio
+            .pumps
+            .entry(source_slot)
+            .or_insert_with(|| PumpAssembler::new(fallback_enabled));
+        st.selector.set_opus_fallback_enabled(fallback_enabled);
+        st.selector.set_peer_cap_opus(peer_cap_opus);
+        let active = st
+            .selector
+            .observe_network(now_mono_us, loss_pct, jitter_us);
+        self.update_group_delay_locked(&mut guard, now_mono_us);
+        if Self::refresh_audio_snapshot_fields(&mut guard) {
+            Self::publish(&self.snapshot_store, &mut guard);
+        }
+        Ok(active)
+    }
+
+    /// Active adaptive TX codec for `source_slot` (defaults to `Pcm16Le` if not yet initialized).
+    pub fn active_audio_codec(&self, source_slot: u32) -> Option<ActiveAudioCodec> {
+        let guard = self.inner.lock().ok()?;
+        if !guard.endpoints.contains_key(&source_slot) {
+            return None;
+        }
+        Some(
+            guard
+                .audio
+                .pumps
+                .get(&source_slot)
+                .map_or(ActiveAudioCodec::Pcm16Le, |p| p.selector.active_codec()),
+        )
+    }
+
     /// Re-reads RT telemetry (worst sync error) into the snapshot; publishes only on a material
     /// change (flag flip or `>= 500 µs` movement). Returns the current snapshot generation.
     pub fn refresh_audio_telemetry(&self) -> Result<u64, RuntimeError> {
@@ -473,7 +612,7 @@ impl CoreRuntime {
 
     /// Refreshes `sync_group_active` / `worst_sync_err_us` from RT telemetry with hysteresis.
     /// Returns `true` if the snapshot fields changed.
-    fn refresh_audio_snapshot_fields(inner: &mut RuntimeInner) -> bool {
+    pub(crate) fn refresh_audio_snapshot_fields(inner: &mut RuntimeInner) -> bool {
         let mut worst = 0i32;
         let mut any_group = false;
         for ep in inner.endpoints.values().filter(|e| !e.is_input) {
@@ -496,6 +635,8 @@ impl CoreRuntime {
     /// Recomputes `D_group` / FSM mode and stores them into every output endpoint's atomics.
     pub(crate) fn update_group_delay_locked(&self, inner: &mut RuntimeInner, now_us: i64) {
         let cfg = inner.audio.sync_cfg;
+        let capture_latency_us =
+            LOCAL_CAPTURE_LATENCY_US.saturating_add(inner.audio.active_tx_algo_delay_us());
         let mut budgets: Vec<SyncEndpointBudget> = Vec::with_capacity(RT_SOURCE_SLOTS + 8);
         let mut first_local = true;
         let mut max_phase_err: u32 = 0;
@@ -516,7 +657,7 @@ impl CoreRuntime {
                 is_wifi: false,
                 muted: ep.atomics.muted.load(Ordering::Relaxed) != 0,
                 online: true,
-                capture_latency_us: LOCAL_CAPTURE_LATENCY_US,
+                capture_latency_us,
                 net_p99_us: 0,
                 jitter_us: 0,
                 hw_latency_us: ep.atomics.hw_latency_us.load(Ordering::Relaxed),
@@ -533,7 +674,7 @@ impl CoreRuntime {
                 is_wifi: cfg.is_wifi,
                 muted: false,
                 online: true,
-                capture_latency_us: LOCAL_CAPTURE_LATENCY_US,
+                capture_latency_us,
                 net_p99_us: cfg.max_remote_budget_us,
                 jitter_us: 0,
                 hw_latency_us: 0,
@@ -569,13 +710,21 @@ impl CoreRuntime {
     /// Pump-thread service (non-RT). Drains the host capture ring of `source_slot` through `src`,
     /// stamps each chunk with its unified capture time `T_cap_unified` and the current `D_group`,
     /// feeds the local synchronous render ring (so the local speaker is delayed to line up with
-    /// remote/Bluetooth outputs — zero echo) and packetizes plaintext `MDA2` PCM16LE datagrams
-    /// (`240` stereo frames = 5 ms for system audio, `480` mono frames = 10 ms for microphone)
-    /// into `out_mda2`.
+    /// remote/Bluetooth outputs — zero echo) and packetizes plaintext `MDA2` datagrams
+    /// (`PCM16LE` or adaptive 5 ms CELT `Opus` for stereo system audio; `480` mono frames = 10 ms
+    /// `PCM16LE` for microphone) into `out_mda2`.
     ///
-    /// Produced datagrams are written back to back; each one is self-delimiting
-    /// (`40 + frame_samples * channels * 2` bytes). The caller seals them with
-    /// `midisplay_crypto::MediaAead::seal_mda2_in_place` before transmission.
+    /// Framing safety contract:
+    /// - When emitting self-delimiting `PCM16LE` datagrams (including the `120`-frame lookahead
+    ///   bridge + `240`-frame packet on `Opus -> PCM16LE` transitions), all ready whole packets
+    ///   that fit are written back to back.
+    /// - When emitting variable-length `OpusCelt5ms` datagrams, at most **one** complete Opus
+    ///   datagram is written per call so `out_mda2[..report.bytes_written]` is unambiguously one
+    ///   datagram; use [`pump_local_capture_packets`](Self::pump_local_capture_packets) for
+    ///   multi-packet batching with per-datagram byte lengths.
+    ///
+    /// The caller seals produced datagrams with `midisplay_crypto::MediaAead::seal_mda2_in_place`
+    /// before transmission.
     pub fn pump_local_capture(
         &self,
         source_slot: u32,
@@ -583,6 +732,41 @@ impl CoreRuntime {
         src: &mut dyn PcmChunkSource,
         local_sink: Option<&mut dyn PcmChunkSink>,
         out_mda2: &mut [u8],
+    ) -> Result<PumpReport, RuntimeError> {
+        self.pump_local_capture_inner(source_slot, local_render_slot, src, local_sink, out_mda2, None)
+    }
+
+    /// Batch pump-thread service (non-RT) sharing the exact same pipeline as
+    /// [`pump_local_capture`](Self::pump_local_capture), while writing multiple `PCM16LE` or
+    /// variable-length `Opus` datagrams into `out_mda2` and recording each datagram's byte length
+    /// into `out_packet_lens[..report.packets as usize]`.
+    pub fn pump_local_capture_packets(
+        &self,
+        source_slot: u32,
+        local_render_slot: Option<u32>,
+        src: &mut dyn PcmChunkSource,
+        local_sink: Option<&mut dyn PcmChunkSink>,
+        out_mda2: &mut [u8],
+        out_packet_lens: &mut [u16],
+    ) -> Result<PumpReport, RuntimeError> {
+        self.pump_local_capture_inner(
+            source_slot,
+            local_render_slot,
+            src,
+            local_sink,
+            out_mda2,
+            Some(out_packet_lens),
+        )
+    }
+
+    fn pump_local_capture_inner(
+        &self,
+        source_slot: u32,
+        local_render_slot: Option<u32>,
+        src: &mut dyn PcmChunkSource,
+        local_sink: Option<&mut dyn PcmChunkSink>,
+        out_mda2: &mut [u8],
+        mut out_packet_lens: Option<&mut [u16]>,
     ) -> Result<PumpReport, RuntimeError> {
         let mut guard = self.inner.lock().map_err(|_| lock_err())?;
         if guard.state.shutdown {
@@ -643,7 +827,13 @@ impl CoreRuntime {
 
         let local_short = self.local_short_id.get();
         let unified_now = self.clock_reader.local_to_unified_us(now_mono).0;
-        let st = guard.audio.pumps.entry(source_slot).or_default();
+        let fallback_enabled = guard.audio.opus_fallback_enabled;
+        let st = guard
+            .audio
+            .pumps
+            .entry(source_slot)
+            .or_insert_with(|| PumpAssembler::new(fallback_enabled));
+        st.selector.set_opus_fallback_enabled(fallback_enabled);
         if st.tmp.len() < PUMP_CHUNK_FRAMES as usize * ch {
             st.tmp.resize(PUMP_CHUNK_FRAMES as usize * ch, 0.0);
         }
@@ -722,43 +912,146 @@ impl CoreRuntime {
             st.dropped_staged_frames += drop_frames as u64;
         }
 
-        // Packetize whole `MDA2` datagrams while they fit into the caller's buffer.
-        let packet_len = Mda2FrameHeader::WIRE_SIZE + frame_samples * ch * 2;
-        let vfc = VerFlagsCodec {
-            version: 2,
-            dtx: false,
-            encrypted: true,
-            channels: ch as u8,
-            codec_id: CODEC_ID_PCM16LE,
-        };
         let mut off = 0usize;
-        while st.staged_frames >= frame_samples && out_mda2.len() - off >= packet_len {
-            let hdr = Mda2FrameHeader {
-                ver_flags_codec: vfc.to_byte(),
-                stream_kind,
-                frame_samples: frame_samples as u16,
-                source_host_short_id: local_short,
-                seq_num: st.seq,
-                unified_capture_ts_us: st.first_ts_us,
-                group_playout_delay_us: d_group,
-                sync_epoch,
-                sync_flags,
-                clk_epoch_low8: clk_low8,
-                auth_tag64: [0; 8],
+        let mut pkt_idx = 0usize;
+
+        if ch == usize::from(SYS_AUDIO_CHANNELS) && frame_samples == OPUS_FRAME_SAMPLES_5MS {
+            // Stereo 5 ms system audio: zero-heap adaptive PCM16LE <-> Opus 5ms CELT path.
+            if st.adaptive_tx.is_none() {
+                let mut tx = AdaptiveAudioTx::new(SYS_AUDIO_CHANNELS, OPUS_DEFAULT_BITRATE_BPS)
+                    .map_err(|e| RuntimeError::Proto(format!("AdaptiveAudioTx init: {e:?}")))?;
+                tx.set_next_seq(st.seq);
+                st.adaptive_tx = Some(tx);
+            }
+            let target_codec = st.selector.active_codec();
+            let tx = st
+                .adaptive_tx
+                .as_mut()
+                .expect("adaptive_tx initialized immediately above");
+            let effective_codec =
+                if target_codec == ActiveAudioCodec::OpusCelt5ms && tx.is_opus_available() {
+                    ActiveAudioCodec::OpusCelt5ms
+                } else {
+                    ActiveAudioCodec::Pcm16Le
+                };
+
+            while st.staged_frames >= frame_samples {
+                if out_packet_lens.is_none()
+                    && effective_codec == ActiveAudioCodec::OpusCelt5ms
+                    && report.packets >= 1
+                {
+                    // Single-buffer `pump_local_capture` emits at most 1 variable-length Opus
+                    // datagram per call to guarantee unambiguous framing.
+                    break;
+                }
+
+                // Pre-check byte and packet-length capacity BEFORE encoding so we never mutate
+                // encoder state or drop a 2-packet `Opus -> PCM16LE` bridge transition frame.
+                let (min_bytes_needed, min_pkts_needed) =
+                    match (tx.active_codec(), effective_codec) {
+                        (ActiveAudioCodec::OpusCelt5ms, ActiveAudioCodec::Pcm16Le) => (
+                            (Mda2FrameHeader::WIRE_SIZE + OPUS_LOOKAHEAD_SAMPLES * ch * 2)
+                                + MDA2_MAX_PACKET_BYTES,
+                            2usize,
+                        ),
+                        (_, ActiveAudioCodec::OpusCelt5ms) => (MDA2_OPUS_MAX_PACKET_BYTES, 1usize),
+                        (ActiveAudioCodec::Pcm16Le, ActiveAudioCodec::Pcm16Le) => {
+                            (MDA2_MAX_PACKET_BYTES, 1usize)
+                        }
+                    };
+                if out_mda2.len().saturating_sub(off) < min_bytes_needed {
+                    break;
+                }
+                if let Some(ref lens) = out_packet_lens {
+                    if lens.len().saturating_sub(pkt_idx) < min_pkts_needed {
+                        break;
+                    }
+                }
+
+                let base_hdr = Mda2FrameHeader {
+                    ver_flags_codec: 0,
+                    stream_kind,
+                    frame_samples: frame_samples as u16,
+                    source_host_short_id: local_short,
+                    seq_num: 0,
+                    unified_capture_ts_us: st.first_ts_us,
+                    group_playout_delay_us: d_group,
+                    sync_epoch,
+                    sync_flags,
+                    clk_epoch_low8: clk_low8,
+                    auth_tag64: [0; 8],
+                };
+                tx.encode_frame_into(
+                    &base_hdr,
+                    effective_codec,
+                    &st.staging[..frame_samples * ch],
+                    &mut st.encoded_scratch,
+                )
+                .map_err(|e| RuntimeError::Proto(format!("{e:?}")))?;
+
+                for pkt in st.encoded_scratch.as_slice() {
+                    out_mda2[off..off + pkt.len].copy_from_slice(pkt.as_slice());
+                    off += pkt.len;
+                    if let Some(ref mut lens) = out_packet_lens {
+                        lens[pkt_idx] = pkt.len as u16;
+                        pkt_idx += 1;
+                    }
+                    report.packets += 1;
+                }
+
+                st.staging.drain(..frame_samples * ch);
+                st.staged_frames -= frame_samples;
+                st.first_ts_us = st.first_ts_us.saturating_add(us_per(frame_samples));
+                st.seq = tx.next_seq();
+            }
+        } else {
+            // 10 ms mono microphone keeps the Phase 1 PCM16LE path unchanged.
+            let packet_len = Mda2FrameHeader::WIRE_SIZE + frame_samples * ch * 2;
+            let vfc = VerFlagsCodec {
+                version: 2,
+                dtx: false,
+                encrypted: true,
+                channels: ch as u8,
+                codec_id: CODEC_ID_PCM16LE,
             };
-            let n = encode_mda2_pcm16_packet(
-                &hdr,
-                &st.staging[..frame_samples * ch],
-                &mut out_mda2[off..off + packet_len],
-            )
-            .map_err(|e| RuntimeError::Proto(format!("{e:?}")))?;
-            off += n;
-            st.staging.drain(..frame_samples * ch);
-            st.staged_frames -= frame_samples;
-            st.first_ts_us = st.first_ts_us.saturating_add(us_per(frame_samples));
-            st.seq = st.seq.wrapping_add(1);
-            report.packets += 1;
+            while st.staged_frames >= frame_samples && out_mda2.len().saturating_sub(off) >= packet_len {
+                if let Some(ref lens) = out_packet_lens {
+                    if lens.len().saturating_sub(pkt_idx) < 1 {
+                        break;
+                    }
+                }
+                let hdr = Mda2FrameHeader {
+                    ver_flags_codec: vfc.to_byte(),
+                    stream_kind,
+                    frame_samples: frame_samples as u16,
+                    source_host_short_id: local_short,
+                    seq_num: st.seq,
+                    unified_capture_ts_us: st.first_ts_us,
+                    group_playout_delay_us: d_group,
+                    sync_epoch,
+                    sync_flags,
+                    clk_epoch_low8: clk_low8,
+                    auth_tag64: [0; 8],
+                };
+                let n = encode_mda2_pcm16_packet(
+                    &hdr,
+                    &st.staging[..frame_samples * ch],
+                    &mut out_mda2[off..off + packet_len],
+                )
+                .map_err(|e| RuntimeError::Proto(format!("{e:?}")))?;
+                off += n;
+                if let Some(ref mut lens) = out_packet_lens {
+                    lens[pkt_idx] = n as u16;
+                    pkt_idx += 1;
+                }
+                st.staging.drain(..frame_samples * ch);
+                st.staged_frames -= frame_samples;
+                st.first_ts_us = st.first_ts_us.saturating_add(us_per(frame_samples));
+                st.seq = st.seq.wrapping_add(1);
+                report.packets += 1;
+            }
         }
+
         report.bytes_written = off;
         report.staged_frames = st.staged_frames as u32;
         Ok(report)
@@ -766,11 +1059,11 @@ impl CoreRuntime {
 
     // ------------------------------------------------------------------ remote ingestion
 
-    /// Net-thread service (non-RT). Decodes an already authenticated/decrypted `MDA2` (or legacy
-    /// `MDA1`) datagram (`40 B`/`32 B` header + plaintext `PCM16LE`), routes it to a mixer
-    /// source slot by `(SourceHostShortId, StreamKind)`, updates observed network latency
-    /// statistics, advances the `D_group` controller and pushes the stereo `f32` frames —
-    /// stamped with a `TimestampedRingAnchor` carrying `T_cap_unified` and
+    /// Net-thread service (non-RT). Decodes an already authenticated/decrypted `MDA2` (`PCM16LE`
+    /// or 5 ms CELT `Opus` with `REDUNDANT_PREV` recovery) or legacy `MDA1` datagram, routes it
+    /// to a mixer source slot by `(SourceHostShortId, StreamKind)`, updates observed network
+    /// latency/loss statistics, advances the `D_group` controller and pushes the stereo `f32`
+    /// frames — stamped with a `TimestampedRingAnchor` carrying `T_cap_unified` and
     /// `group_playout_delay_us` — into the endpoint's lock-free remote ring via `sink`.
     ///
     /// AEAD (`MDA2`) / HMAC (`MDA1`) verification must already have been done by the transport.
@@ -787,8 +1080,126 @@ impl CoreRuntime {
             ));
         }
         let magic = [packet[0], packet[1], packet[2], packet[3]];
-        let mut pcm = [0.0f32; 2 * RT_MAX_PACKET_FRAMES];
         let mut stereo = [0.0f32; 2 * RT_MAX_PACKET_FRAMES];
+
+        if magic == MAGIC_AUDIO_V2 {
+            let hdr = Mda2FrameHeader::decode(packet)
+                .map_err(|e| RuntimeError::Proto(format!("MDA2: {e:?}")))?;
+            if hdr.source_host_short_id == self.local_short_id.get() {
+                return Err(RuntimeError::InvalidArg(
+                    "refusing to render locally-originated audio from the network (echo)".into(),
+                ));
+            }
+            let vfc = VerFlagsCodec::from_byte(hdr.ver_flags_codec);
+            let use_adaptive_rx = vfc.codec_id == CODEC_ID_OPUS
+                || (vfc.channels == SYS_AUDIO_CHANNELS
+                    && hdr.frame_samples <= SYS_AUDIO_FRAME_SAMPLES);
+
+            if use_adaptive_rx {
+                if vfc.codec_id == CODEC_ID_OPUS && !crate::bundled_opus_enabled() {
+                    return Err(RuntimeError::Proto(
+                        "MDA2 Opus packet received without bundled-opus support".into(),
+                    ));
+                }
+
+                let mut guard = self.inner.lock().map_err(|_| lock_err())?;
+                if guard.state.shutdown {
+                    return Err(RuntimeError::NotInitialized);
+                }
+                match guard.endpoints.get(&render_slot) {
+                    Some(ep) if !ep.is_input => {}
+                    Some(_) => {
+                        return Err(RuntimeError::InvalidArg(
+                            "render_slot is not an output".into(),
+                        ))
+                    }
+                    None => return Err(RuntimeError::InvalidArg("unknown render_slot".into())),
+                }
+
+                let inner = &mut *guard;
+                let rx_key = (hdr.source_host_short_id, hdr.stream_kind);
+                let rx = match inner.audio.rx_pipelines.entry(rx_key) {
+                    Entry::Occupied(e) => e.into_mut(),
+                    Entry::Vacant(e) => {
+                        let created = AdaptiveAudioRx::new(vfc.channels)
+                            .map_err(|err| RuntimeError::Proto(format!("MDA2: {err:?}")))?;
+                        e.insert(created)
+                    }
+                };
+                rx.decode_packet_into(packet, &mut inner.audio.rx_scratch)
+                    .map_err(|err| RuntimeError::Proto(format!("MDA2: {err:?}")))?;
+
+                let ep = inner
+                    .endpoints
+                    .get_mut(&render_slot)
+                    .expect("render_slot validated immediately above");
+                let at = Arc::clone(&ep.atomics);
+                let slot = Self::bind_source_slot(&at, hdr.source_host_short_id, hdr.stream_kind)?;
+                if at.source_active[slot].load(Ordering::Acquire) == 0 {
+                    at.source_active[slot].store(1, Ordering::Release);
+                }
+                let unified_now = self.clock_reader.local_to_unified_us(now_mono_us).0;
+                let mut report = IngestReport {
+                    source_host_short_id: hdr.source_host_short_id,
+                    stream_kind: hdr.stream_kind,
+                    mixer_slot: slot as u8,
+                    seq_num: hdr.seq_num,
+                    frames: 0,
+                    unified_capture_ts_us: hdr.unified_capture_ts_us,
+                    group_playout_delay_us: hdr.group_playout_delay_us,
+                    one_way_latency_us: unified_now.saturating_sub(hdr.unified_capture_ts_us),
+                    legacy_mda1: false,
+                };
+                if inner.audio.rx_scratch.is_empty() {
+                    // DTX heartbeat or late/duplicate packet.
+                    return Ok(report);
+                }
+
+                let sync_packed =
+                    pack_sync_epoch_flags(hdr.sync_epoch, hdr.sync_flags, hdr.clk_epoch_low8);
+                for frame in inner.audio.rx_scratch.as_slice() {
+                    let n_frames = usize::from(frame.frame_samples);
+                    if n_frames == 0 {
+                        continue;
+                    }
+                    let stereo_slice: &[f32] = if frame.channels == 1 {
+                        let pcm = frame.pcm();
+                        for f in 0..n_frames {
+                            stereo[f * 2] = pcm[f];
+                            stereo[f * 2 + 1] = pcm[f];
+                        }
+                        &stereo[..n_frames * 2]
+                    } else {
+                        frame.pcm()
+                    };
+                    let anchor = TimestampedRingAnchor {
+                        frame_cursor: 0,
+                        unified_capture_ts_us: frame.unified_capture_ts_us,
+                        group_playout_delay_us: hdr.group_playout_delay_us,
+                        sync_epoch_and_flags: sync_packed,
+                        local_ingest_mono_us: pack_remote_tag(slot as u8, frame.seq_num),
+                    };
+                    if !sink.push_chunk(stereo_slice, n_frames as u32, anchor) {
+                        ep.net_stats.ring_drops = ep.net_stats.ring_drops.saturating_add(1);
+                        return Err(RuntimeError::Io("remote audio ring full".into()));
+                    }
+                    if frame.recovered_from_redundant {
+                        ep.net_stats.redundant_recovered =
+                            ep.net_stats.redundant_recovered.saturating_add(1);
+                    }
+                    report.frames = report.frames.saturating_add(n_frames as u32);
+                }
+
+                ep.net_stats.observe(report.one_way_latency_us, hdr.seq_num);
+                self.update_group_delay_locked(inner, now_mono_us);
+                if Self::refresh_audio_snapshot_fields(inner) {
+                    Self::publish(&self.snapshot_store, inner);
+                }
+                return Ok(report);
+            }
+        }
+
+        let mut pcm = [0.0f32; 2 * RT_MAX_PACKET_FRAMES];
 
         struct Decoded {
             source: u32,
@@ -910,7 +1321,7 @@ impl CoreRuntime {
             ep.net_stats.ring_drops = ep.net_stats.ring_drops.saturating_add(1);
             return Err(RuntimeError::Io("remote audio ring full".into()));
         }
-        ep.net_stats.observe(report.one_way_latency_us);
+        ep.net_stats.observe(report.one_way_latency_us, d.seq);
         report.frames = frames as u32;
         // Advance the D_group controller with the freshest budget inputs.
         self.update_group_delay_locked(&mut guard, now_mono_us);
