@@ -783,7 +783,7 @@ private struct ContextPopoverContent: View {
                     }
                     ContextModuleRow(
                         icon: "waveform",
-                        title: "音频混合器",
+                        title: "音频路由",
                         hint: nil,
                         hintIsEmber: false,
                         hintHelp: nil,
