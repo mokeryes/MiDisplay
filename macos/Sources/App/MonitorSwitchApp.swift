@@ -11,6 +11,8 @@ import AppKit
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var appState: AppState?
     private var menuBarController: MenuBarController?
+    private var galleryWindowController: UIThemeGalleryWindowController?
+    private var isIsolatedPreviewMode = false
     private var terminationSignalSources: [DispatchSourceSignal] = []
 
     func applicationWillFinishLaunching(_ notification: Notification) {
@@ -24,6 +26,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func handleGetURLEvent(_ event: NSAppleEventDescriptor, withReplyEvent reply: NSAppleEventDescriptor) {
+        guard !isIsolatedPreviewMode else { return }
         guard let text = event.paramDescriptor(forKeyword: keyDirectObject)?.stringValue,
               let url = URL(string: text) else { return }
         // 冷启动时 URL 事件可能早于 AppState 创建，稍等一拍再处理
@@ -33,6 +36,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if UITheme.PreviewLaunchMode.from(environment: ProcessInfo.processInfo.environment) {
+            isIsolatedPreviewMode = true
+            NSApp.setActivationPolicy(.regular)
+            installStandardMenus()
+            installTerminationSignalHandlers()
+            let controller = UIThemeGalleryWindowController()
+            self.galleryWindowController = controller
+            controller.showWindowAndActivate()
+            return
+        }
+
         let state = AppState()
         self.appState = state
         self.menuBarController = MenuBarController(state: state)
@@ -50,6 +64,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if isIsolatedPreviewMode {
+            return
+        }
         AppLogger.shared.info("应用即将退出，开始恢复软关闭屏幕与色彩曲线", category: .app)
         // 软关闭的屏幕只有本应用能重新打开：退出前必须全部恢复，否则用户只能注销重登
         appState?.restoreSystemDisplaysBeforeExit()
@@ -72,6 +89,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if isIsolatedPreviewMode {
+            galleryWindowController?.showWindowAndActivate()
+            return true
+        }
         // 菜单栏浮动面板为无标题栏面板，这里仅检测是否有可见的普通主窗口；若无则打开主控制窗或首次引导。
         let hasVisibleAppWindow = sender.windows.contains {
             $0.isVisible && $0.canBecomeKey && $0.styleMask.contains(.titled)
