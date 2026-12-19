@@ -926,9 +926,29 @@ impl SyncJitterPlayoutBuffer {
             AsrcControlAction::Resample { ratio, .. } => ratio,
             AsrcControlAction::TriggerPhaseSnapCrossfade { target_shift_frames } => {
                 self.stats.phase_snap_count = self.stats.phase_snap_count.saturating_add(1);
-                // Capture up to 240 frames of old phase tail on stack (zero heap!) before skipping.
+                if target_shift_frames < 0 {
+                    // Playback is too early (head frame is > 25 ms in the future):
+                    // DO NOT drain forward; hold queue intact, fade smoothly, and re-prime
+                    // until `target_local_dac_us` catches up to `dac_output_mono_us`.
+                    for f in 0..out_frames {
+                        let plc = self.next_plc_frame();
+                        out_interleaved[f * ch] = plc[0];
+                        if ch == 2 {
+                            out_interleaved[f * ch + 1] = plc[1];
+                        }
+                    }
+                    self.primed = false;
+                    self.resampler.reset();
+                    return false;
+                }
+                // Playback is lagging behind: capture up to 240 frames of old phase tail on
+                // stack (zero heap!) before skipping forward to align with DAC time.
+                let shift = target_shift_frames as usize;
                 let mut old_tail = [0.0f32; PHASE_SNAP_CROSSFADE_FRAMES_5MS * 2];
-                let tail_frames = self.buffered_frames().min(PHASE_SNAP_CROSSFADE_FRAMES_5MS);
+                let tail_frames = self
+                    .buffered_frames()
+                    .min(PHASE_SNAP_CROSSFADE_FRAMES_5MS)
+                    .min(shift);
                 for f in 0..tail_frames {
                     if let Some(s) = self.pop_one_frame() {
                         old_tail[f * ch] = s[0];
@@ -937,43 +957,123 @@ impl SyncJitterPlayoutBuffer {
                         }
                     }
                 }
-                if target_shift_frames > 0 {
-                    let extra_skip = (target_shift_frames as usize).saturating_sub(tail_frames);
-                    self.discard_frames(extra_skip);
-                }
+                let extra_skip = shift.saturating_sub(tail_frames);
+                self.discard_frames(extra_skip);
                 self.resampler
                     .begin_phase_snap_crossfade(&old_tail[..tail_frames * ch]);
                 1.0
             }
         };
 
-        // Pull resampled audio into `out_interleaved` (with seamless PLC fallback if queue runs dry).
+        // Pull resampled audio ON DEMAND directly from the packet pool (zero pre-pop discard,
+        // zero heap allocations, seamless PLC fallback only when the pool genuinely runs dry).
         let mut underrun = false;
-        // Because `pop_one_frame` borrows `self`, use a tiny helper pulling directly from pool.
-        let mut frame_buf = [[0.0f32; 2]; DEFAULT_MIXER_MAX_BLOCK_FRAMES + 16];
-        let max_pull = ((out_frames as f64 * ratio).ceil() as usize + 12).min(frame_buf.len());
-        let mut pulled = 0usize;
-        while pulled < max_pull {
-            if let Some(frame) = self.pop_one_frame() {
-                frame_buf[pulled] = frame;
-                pulled += 1;
-            } else {
-                underrun = true;
-                frame_buf[pulled] = self.next_plc_frame();
-                pulled += 1;
+        let Self {
+            channels: buf_ch,
+            pool,
+            order,
+            count,
+            head_frame_offset,
+            resampler,
+            step_crossfade,
+            plc_history,
+            plc_history_valid,
+            plc_read_cursor,
+            plc_decay_gain,
+            stats,
+            ..
+        } = self;
+
+        // If 80 ms step crossfade is active, snapshot decaying old tail before blending.
+        let mut old_tail_buf = [0.0f32; DEFAULT_MIXER_MAX_BLOCK_FRAMES * 2];
+        let apply_step_xf = step_crossfade.is_active() && out_interleaved.len() <= old_tail_buf.len();
+        if apply_step_xf {
+            for f in 0..out_frames {
+                let frame = if *plc_history_valid == 0 || *plc_decay_gain < 1e-5 {
+                    [0.0, 0.0]
+                } else {
+                    let avail = (*plc_history_valid).min(PLC_MEMORY_FRAMES);
+                    let idx = *plc_read_cursor % avail;
+                    *plc_read_cursor = plc_read_cursor.wrapping_add(1);
+                    let base = plc_history[idx];
+                    let out = [
+                        flush_denormal(base[0] * *plc_decay_gain),
+                        flush_denormal(base[1] * *plc_decay_gain),
+                    ];
+                    *plc_decay_gain = flush_denormal(*plc_decay_gain * 0.994);
+                    out
+                };
+                old_tail_buf[f * ch] = frame[0];
+                if ch == 2 {
+                    old_tail_buf[f * ch + 1] = frame[1];
+                }
             }
         }
-        let mut pull_cursor = 0usize;
-        let (_, _, resamp_under) = self.resampler.process_pull(out_interleaved, ratio, || {
-            if pull_cursor < pulled {
-                let f = frame_buf[pull_cursor];
-                pull_cursor += 1;
-                Some(f)
-            } else {
-                None
+
+        let (_, _, resamp_under) = resampler.process_pull(out_interleaved, ratio, || {
+            while *count > 0 {
+                let head_idx = order[0];
+                let pkt = &pool[head_idx];
+                if *head_frame_offset < pkt.frames {
+                    let base = *head_frame_offset * *buf_ch;
+                    let l = pkt.samples[base];
+                    let r = if *buf_ch == 2 {
+                        pkt.samples[base + 1]
+                    } else {
+                        0.0
+                    };
+                    *head_frame_offset += 1;
+                    if *head_frame_offset >= pkt.frames {
+                        pool[head_idx].occupied = false;
+                        for i in 1..*count {
+                            order[i - 1] = order[i];
+                        }
+                        *count -= 1;
+                        *head_frame_offset = 0;
+                    }
+                    let pos = *plc_history_valid % PLC_MEMORY_FRAMES;
+                    plc_history[pos] = [l, r];
+                    *plc_history_valid = plc_history_valid.saturating_add(1);
+                    *plc_decay_gain = 1.0;
+                    return Some([l, r]);
+                }
+                pool[head_idx].occupied = false;
+                for i in 1..*count {
+                    order[i - 1] = order[i];
+                }
+                *count -= 1;
+                *head_frame_offset = 0;
             }
+            // Pool genuinely ran dry -> seamless PLC concealment.
+            underrun = true;
+            stats.plc_frames_generated = stats.plc_frames_generated.saturating_add(1);
+            if *plc_history_valid == 0 || *plc_decay_gain < 1e-5 {
+                return Some([0.0, 0.0]);
+            }
+            let avail = (*plc_history_valid).min(PLC_MEMORY_FRAMES);
+            let idx = *plc_read_cursor % avail;
+            *plc_read_cursor = plc_read_cursor.wrapping_add(1);
+            let base = plc_history[idx];
+            let out = [
+                flush_denormal(base[0] * *plc_decay_gain),
+                flush_denormal(base[1] * *plc_decay_gain),
+            ];
+            *plc_decay_gain = flush_denormal(*plc_decay_gain * 0.994);
+            Some(out)
         });
         underrun |= resamp_under;
+
+        if apply_step_xf {
+            let mut blended = [0.0f32; DEFAULT_MIXER_MAX_BLOCK_FRAMES * 2];
+            let n = out_interleaved.len();
+            step_crossfade.process_interleaved(
+                &old_tail_buf[..n],
+                out_interleaved,
+                &mut blended[..n],
+                ch,
+            );
+            out_interleaved.copy_from_slice(&blended[..n]);
+        }
 
         // Advance virtual consumed PTS strictly by real output audio duration (Zero-Ratchet!).
         let next_pts = self
@@ -1259,27 +1359,33 @@ impl LocalSyncDelayLine {
             }
         };
 
-        let mut frame_buf = [[0.0f32; 2]; DEFAULT_MIXER_MAX_BLOCK_FRAMES + 16];
-        let max_pull = ((out_frames as f64 * ratio).ceil() as usize + 12).min(frame_buf.len());
-        let mut pulled = 0usize;
+        // Pull resampled audio ON DEMAND directly from the local ring (zero pre-pop discard,
+        // zero heap allocations, no false underruns).
+        let Self {
+            channels: ring_ch,
+            capacity_frames,
+            samples,
+            read_cursor,
+            write_cursor,
+            resampler,
+            ..
+        } = self;
+        let ring_mask = *capacity_frames - 1;
         let mut underrun = false;
-        while pulled < max_pull {
-            if self.read_cursor < self.write_cursor {
-                frame_buf[pulled] = self.read_frame_at(self.read_cursor);
-                self.read_cursor = self.read_cursor.saturating_add(1);
-                pulled += 1;
+        let (_, _, resamp_under) = resampler.process_pull(out_interleaved, ratio, || {
+            if *read_cursor < *write_cursor {
+                let slot = (*read_cursor as usize) & ring_mask;
+                let base = slot * *ring_ch;
+                let l = samples[base];
+                let r = if *ring_ch == 2 {
+                    samples[base + 1]
+                } else {
+                    0.0
+                };
+                *read_cursor = read_cursor.saturating_add(1);
+                Some([l, r])
             } else {
                 underrun = true;
-                break;
-            }
-        }
-        let mut pull_cursor = 0usize;
-        let (_, _, resamp_under) = self.resampler.process_pull(out_interleaved, ratio, || {
-            if pull_cursor < pulled {
-                let f = frame_buf[pull_cursor];
-                pull_cursor += 1;
-                Some(f)
-            } else {
                 None
             }
         });
