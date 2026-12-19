@@ -1007,6 +1007,58 @@ private func micCaptureInputCallback(
     return noErr
 }
 
+/// Bluetooth HFP / Apple AirPods TiPi Smart Route 零帧死锁自愈策略（纯状态机，便于确定性单测）：
+/// macOS `BTAudio` 对支持自动切换（TiPi）的 AirPods 首次 Input-Only `StartIO` 时，若尚未完成所有权接管（`owned == 0`），
+/// `HFPInputShimDevice::StartIO` 会提前返回（`StartIO without owning airpod, return`）而不建 eSCO、不分配共享内存、不递增 `activeIO`，
+/// 导致即使 15ms 后所有权切换为 `1`，当前 AUHAL 仍永远读出 IEEE-754 精确全零（`0.0`），且无法在外部录音软件停止后保活 eSCO。
+/// 当蓝牙输入设备未闭麦且连续出现精确全零原始帧达到退避阈值（默认 60 / 150 / 300 帧 ≈ 0.6s / 1.5s / 3.0s）时，
+/// 触发一次干净的 AUHAL Stop → 80ms → Start 重拉，在 `owned == 1` 下正式建立 eSCO 并持有 `activeIO` 引用；
+/// 一旦收到任意非零原始样本立即清零计数与重试预算（上限 3 次，杜绝无限循环）。
+public struct BluetoothHfpZeroStallDetector: Equatable, Sendable {
+    public static let defaultThresholdFrames: [Int] = [60, 150, 300]
+
+    public let thresholdFrames: [Int]
+    public private(set) var consecutiveExactZeroFrames: Int = 0
+    public private(set) var attemptsUsed: Int
+
+    public init(
+        thresholdFrames: [Int] = BluetoothHfpZeroStallDetector.defaultThresholdFrames,
+        initialAttemptsUsed: Int = 0
+    ) {
+        self.thresholdFrames = thresholdFrames.isEmpty ? Self.defaultThresholdFrames : thresholdFrames
+        self.attemptsUsed = max(0, initialAttemptsUsed)
+    }
+
+    public var maxAttempts: Int {
+        thresholdFrames.count
+    }
+
+    /// 观测一帧 10ms 原始麦克风采集样本（经 DSP/软闭麦之前的最大绝对值 `maxAbsRaw`）；
+    /// 需要触发 eSCO 重拉时返回 1-based 重试序号（1...maxAttempts），否则返回 `nil`。
+    public mutating func observeRawFrame(maxAbsRaw: Float, isGloballyMuted: Bool) -> Int? {
+        if isGloballyMuted {
+            consecutiveExactZeroFrames = 0
+            return nil
+        }
+        if maxAbsRaw > 0.0 {
+            consecutiveExactZeroFrames = 0
+            attemptsUsed = 0
+            return nil
+        }
+        guard attemptsUsed < thresholdFrames.count else {
+            return nil
+        }
+        consecutiveExactZeroFrames += 1
+        let threshold = max(1, thresholdFrames[attemptsUsed])
+        if consecutiveExactZeroFrames >= threshold {
+            attemptsUsed += 1
+            consecutiveExactZeroFrames = 0
+            return attemptsUsed
+        }
+        return nil
+    }
+}
+
 /// 物理麦克风采集与前处理引擎（§4.3）：
 /// - Input Mode `AUHAL`（启用 Bus 1 Input、禁用 Bus 0 Output），绑定选定输入 `AudioDeviceID`；
 /// - 严禁修改物理麦克风硬件 ADC 静音位或硬件输入增益（彻底规避 §4.3.2 硬件 ADC 静音陷阱）；
@@ -1031,6 +1083,7 @@ public final class CoreAudioMicCaptureEngine {
     private var activeDeviceId: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
     private var activeDeviceUid: String = ""
     private var listenerDeviceId: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
+    private var startEpoch: UInt64 = 0
     private var captureSampleRate: Double = CoreAudioMicCaptureEngine.sampleRate
     private var deviceListenerBlock: AudioObjectPropertyListenerBlock?
     private var registeredListenerAddresses: [AudioObjectPropertyAddress] = []
@@ -1296,7 +1349,11 @@ public final class CoreAudioMicCaptureEngine {
 
     // MARK: Private AUHAL Input Setup & High-Priority DSP Consumer Thread
 
-    private func startLocked(deviceId: AudioDeviceID, deviceUid: String = "") throws {
+    private func startLocked(
+        deviceId: AudioDeviceID,
+        deviceUid: String = "",
+        initialRearmAttempts: Int = 0
+    ) throws {
         let startNs = DispatchTime.now().uptimeNanoseconds
         let resolvedUid = deviceUid.isEmpty ? "deviceID:\(deviceId)" : deviceUid
         stopLocked()
@@ -1487,8 +1544,19 @@ public final class CoreAudioMicCaptureEngine {
             audioUnit = unit
             activeDeviceId = deviceId
             activeDeviceUid = resolvedUid
+            startEpoch &+= 1
+            let currentEpoch = startEpoch
+            let isBluetoothInput = (CoreAudioOutputDeviceReader.readTransportCategory(for: deviceId) == .bluetooth)
+                || resolvedUid.lowercased().hasSuffix(":input")
             installMicDeviceListenersLocked(deviceId: deviceId)
-            startDspConsumerThreadLocked(captureSampleRate: chosenRate, deviceId: deviceId, deviceUid: resolvedUid)
+            startDspConsumerThreadLocked(
+                captureSampleRate: chosenRate,
+                deviceId: deviceId,
+                deviceUid: resolvedUid,
+                startEpoch: currentEpoch,
+                isBluetoothInput: isBluetoothInput,
+                initialRearmAttempts: initialRearmAttempts
+            )
 
             stateLock.lock()
             _isRunning = true
@@ -1497,7 +1565,7 @@ public final class CoreAudioMicCaptureEngine {
 
             let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
             AudioDiagnosticsLog.info(
-                "micCapture start ok deviceID=\(deviceId) uid=\(resolvedUid) hwRate=\(Int(hwRate.rounded())) capRate=\(Int(chosenRate.rounded())) ch=\(chosenCh) elapsed=\(ms)ms"
+                "micCapture start ok deviceID=\(deviceId) uid=\(resolvedUid) hwRate=\(Int(hwRate.rounded())) capRate=\(Int(chosenRate.rounded())) ch=\(chosenCh) bt=\(isBluetoothInput ? 1 : 0) elapsed=\(ms)ms"
             )
         } catch {
             ioContextPtr.pointee.active = 0
@@ -1513,6 +1581,7 @@ public final class CoreAudioMicCaptureEngine {
         let prevDeviceId = activeDeviceId
         let hadUnit = (audioUnit != nil)
         let startNs = DispatchTime.now().uptimeNanoseconds
+        startEpoch &+= 1
         ioContextPtr.pointee.active = 0
         OSMemoryBarrier()
 
@@ -1543,7 +1612,10 @@ public final class CoreAudioMicCaptureEngine {
     private func startDspConsumerThreadLocked(
         captureSampleRate: Double,
         deviceId: AudioDeviceID,
-        deviceUid: String
+        deviceUid: String,
+        startEpoch expectedEpoch: UInt64,
+        isBluetoothInput: Bool,
+        initialRearmAttempts: Int
     ) {
         stopDspConsumerThreadLocked()
         dspRunningFlag.pointee = 1
@@ -1570,6 +1642,8 @@ public final class CoreAudioMicCaptureEngine {
             var bufferedCount = 0
             var readPos: Double = 0.0
             var lastObservedRenderErrors: UInt64 = 0
+            var btStallDetector = BluetoothHfpZeroStallDetector(initialAttemptsUsed: initialRearmAttempts)
+            var rearmDispatched = false
 
             while true {
                 OSMemoryBarrier()
@@ -1617,6 +1691,44 @@ public final class CoreAudioMicCaptureEngine {
                 }
 
                 if haveFrame {
+                    if isBluetoothInput && !rearmDispatched {
+                        var maxAbsRaw: Float = 0.0
+                        for i in 0..<Self.dspFrameSamples {
+                            let a = abs(frameBuf[i])
+                            if a > maxAbsRaw { maxAbsRaw = a }
+                        }
+                        OSMemoryBarrier()
+                        let mutedNow = (self.globalMuteFlag.pointee != 0)
+                        if let attempt = btStallDetector.observeRawFrame(maxAbsRaw: maxAbsRaw, isGloballyMuted: mutedNow) {
+                            rearmDispatched = true
+                            let maxAttempts = btStallDetector.maxAttempts
+                            self.controlQueue.async { [weak self] in
+                                guard let self else { return }
+                                guard self.startEpoch == expectedEpoch,
+                                      self.audioUnit != nil,
+                                      self.activeDeviceId == deviceId else {
+                                    return
+                                }
+                                AudioDiagnosticsLog.info(
+                                    "micCapture bluetooth HFP exact-zero stall -> re-arming eSCO (attempt=\(attempt)/\(maxAttempts)) deviceID=\(deviceId) uid=\(deviceUid)"
+                                )
+                                self.stopLocked()
+                                usleep(80_000)
+                                do {
+                                    try self.startLocked(
+                                        deviceId: deviceId,
+                                        deviceUid: deviceUid,
+                                        initialRearmAttempts: attempt
+                                    )
+                                } catch {
+                                    AudioDiagnosticsLog.error(
+                                        "micCapture bluetooth HFP eSCO re-arm failed attempt=\(attempt) deviceID=\(deviceId) uid=\(deviceUid) err=\(AudioHalStatusFormatter.describeError(error))"
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     self.processMicDspFrameInPlace(frameBuf, frameCount: Self.dspFrameSamples)
                     var sumSq: Double = 0.0
                     for i in 0..<Self.dspFrameSamples {

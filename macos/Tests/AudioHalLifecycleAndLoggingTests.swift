@@ -663,8 +663,9 @@ func runAudioHalLifecycleAndLoggingTests() {
     // 18. [Wave 10] Independent per-stream first-TX/RX mic logs, txMicPackets/rxMicPackets & telemetry formatting
     testWave10IndependentMicUdpTelemetryAndDefaultInputRead()
     testBluetoothHfpMicFormatPriorityAndLinearResampling()
+    testBluetoothHfpZeroStallDetectorAndRearmPolicy()
 
-    print("✅ 全部 19 项 AudioHalLifecycleAndLoggingTests 单元测试通过")
+    print("✅ 全部 20 项 AudioHalLifecycleAndLoggingTests 单元测试通过")
 }
 
 private func testTelemetryHeartbeatSilentWhenIdleAndLogsDeltasWhenActive() {
@@ -1654,4 +1655,45 @@ private func testBluetoothHfpMicFormatPriorityAndLinearResampling() {
     }
 
     print("  ✓ [Bluetooth HFP] hwRate 优先匹配 (16kHz/24kHz TN2091) 与 16kHz/24kHz->48kHz 连续线性升采样")
+}
+
+private func testBluetoothHfpZeroStallDetectorAndRearmPolicy() {
+    var detector = BluetoothHfpZeroStallDetector(thresholdFrames: [60, 150, 300])
+
+    // 1. Muted user mic must NEVER trigger re-arm even on sustained exact zeros
+    for _ in 0..<500 {
+        halAssert(detector.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: true) == nil, "Muted mic must never trigger eSCO re-arm")
+    }
+    halAssert(detector.attemptsUsed == 0 && detector.consecutiveExactZeroFrames == 0, "Muted frames must keep detector clean")
+
+    // 2. Unmuted AirPods stuck on virtual hnet (exact 0.0) triggers Attempt #1 at frame 60 (600ms)
+    for _ in 0..<59 {
+        halAssert(detector.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == nil, "Must wait full 60 frames before attempt 1")
+    }
+    halAssert(detector.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == 1, "Attempt #1 must trigger at frame 60")
+    halAssert(detector.attemptsUsed == 1, "attemptsUsed must be 1")
+
+    // 3. Reconstructed detector preserving attempt=1 triggers Attempt #2 at 150 frames, Attempt #3 at 300 frames, then stops
+    var resumed = BluetoothHfpZeroStallDetector(thresholdFrames: [60, 150, 300], initialAttemptsUsed: 1)
+    for _ in 0..<149 {
+        halAssert(resumed.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == nil, "Attempt 2 threshold is 150 frames")
+    }
+    halAssert(resumed.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == 2, "Attempt #2 must trigger at frame 150")
+    for _ in 0..<299 {
+        halAssert(resumed.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == nil, "Attempt 3 threshold is 300 frames")
+    }
+    halAssert(resumed.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == 3, "Attempt #3 must trigger at frame 300")
+    for _ in 0..<1000 {
+        halAssert(resumed.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == nil, "Must stop retrying after max 3 attempts")
+    }
+
+    // 4. Any non-zero live HFP sample resets both zero counter and retry budget (handles later eSCO drop recovery)
+    halAssert(resumed.observeRawFrame(maxAbsRaw: 1e-4, isGloballyMuted: false) == nil, "Non-zero frame must not trigger")
+    halAssert(resumed.attemptsUsed == 0 && resumed.consecutiveExactZeroFrames == 0, "Live audio must reset retry budget to 0")
+    for _ in 0..<59 {
+        halAssert(resumed.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == nil, "Fresh cycle waits 60 frames")
+    }
+    halAssert(resumed.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == 1, "Fresh eSCO drop must recover at attempt #1")
+
+    print("  ✓ [AirPods TiPi] 蓝牙 HFP 精确零帧死锁自愈策略（静音豁免、60/150/300 退避上限 3 次、有声自动重置）")
 }
