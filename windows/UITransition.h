@@ -300,6 +300,29 @@ namespace UITransition
         Route const& Current() const { return current_; }
         uint64_t Revision() const noexcept { return revision_; }
 
+        std::optional<Route> PeekBackRaw() const
+        {
+            for (auto it = past_.rbegin(); it != past_.rend(); ++it)
+            {
+                if (static_cast<size_t>(it->page) >= Batches.size()) continue;
+                if (Normalize(*it) != current_) return *it;
+            }
+            return std::nullopt;
+        }
+
+        std::optional<Route> PeekForwardRaw() const
+        {
+            for (auto it = future_.rbegin(); it != future_.rend(); ++it)
+            {
+                if (static_cast<size_t>(it->page) >= Batches.size()) continue;
+                if (Normalize(*it) != current_) return *it;
+            }
+            return std::nullopt;
+        }
+
+        bool CanGoBack() const { return PeekBackRaw().has_value(); }
+        bool CanGoForward() const { return PeekForwardRaw().has_value(); }
+
         void Observe(std::string const& key, Callback cb)
         {
             if (cb) observers_[key] = ObserverEntry{++nextToken_, std::move(cb)};

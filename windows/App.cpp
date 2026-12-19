@@ -165,21 +165,37 @@ void App::RegisterP3Presenters()
 {
     // Register ONLY Batch 0 (Home, Theme) and Batch 1 (Display).
     // Batches 2..7 remain unregistered so m_presenters.Present(...) falls back cleanly to legacy SettingsWindow!
-    m_presenters.Register(0, [this](UITransition::Route const& route) {
+    auto syncNavForPresenter = [this](UITransition::Route const& route, UITransition::Summary const& summary) {
+        if (m_isHistoryStep)
+        {
+            auto const effectiveRoute = m_pendingHistoryRawRoute.value_or(route);
+            auto const existingSource = m_p3NavState.Source();
+            if (!existingSource.has_value())
+            {
+                // Avoid synthesizing a bogus returnSource_ when stepping Back/Forward.
+                m_p3NavState.Close();
+            }
+            m_p3NavState.OpenExplicit(effectiveRoute, summary, existingSource);
+            return;
+        }
+        if (m_p3NavState.CurrentRoute() != route || !m_p3NavState.IsOpen())
+        {
+            m_p3NavState.OpenExplicit(route, summary, m_p3NavState.Source());
+        }
+    };
+
+    m_presenters.Register(0, [this, syncNavForPresenter](UITransition::Route const& route) {
         if (m_p3QuickPanel && m_p3QuickPanel->IsVisible()) m_p3QuickPanel->HidePanel();
         if (m_p3ContextMenu && m_p3ContextMenu->IsVisible()) m_p3ContextMenu->HideMenu();
         EnsureP3ControlCenter();
         auto const summary = m_transition ? m_transition->State() : ProjectCurrentSummary();
         auto const revision = m_transition ? m_transition->Revision() : 0u;
-        if (m_p3NavState.CurrentRoute() != route || !m_p3NavState.IsOpen())
-        {
-            m_p3NavState.OpenExplicit(route, summary, m_p3NavState.Source());
-        }
+        syncNavForPresenter(route, summary);
         m_p3ControlCenter->PresentRoute(m_p3NavState.CurrentRoute(), summary, revision);
         return true;
     });
 
-    m_presenters.Register(1, [this](UITransition::Route const& route) {
+    m_presenters.Register(1, [this, syncNavForPresenter](UITransition::Route const& route) {
         if (m_p3QuickPanel && m_p3QuickPanel->IsVisible()) m_p3QuickPanel->HidePanel();
         if (m_p3ContextMenu && m_p3ContextMenu->IsVisible()) m_p3ContextMenu->HideMenu();
         EnsureP3ControlCenter();
@@ -190,10 +206,7 @@ void App::RegisterP3Presenters()
             summary = m_transition ? m_transition->State() : ProjectCurrentSummary();
         }
         auto const revision = m_transition ? m_transition->Revision() : 0u;
-        if (m_p3NavState.CurrentRoute() != route || !m_p3NavState.IsOpen())
-        {
-            m_p3NavState.OpenExplicit(route, summary, m_p3NavState.Source());
-        }
+        syncNavForPresenter(route, summary);
         m_p3ControlCenter->PresentRoute(m_p3NavState.CurrentRoute(), summary, revision);
         return true;
     });
@@ -266,6 +279,15 @@ void App::EnsureP3ControlCenter()
     cbs.postCommand = [this](Command cmd, int value) { PostCommand(cmd, value); };
     cbs.returnToQuickPanel = [this] { Show(View::Panel); };
     cbs.openLegacyMonitorsPane = [this] { OpenLegacySettingsPane(UITransition::Pane::Monitors); };
+    cbs.isPageMigrated = [this](UITransition::Page p) {
+        return m_policy.Permits(p, kP3InstalledBatchesMask);
+    };
+    cbs.canGoBack = [this] {
+        return m_transition && m_transition->CanGoBack();
+    };
+    cbs.canGoForward = [this] {
+        return m_transition && m_transition->CanGoForward();
+    };
 
     m_p3ControlCenter = std::make_unique<UIP3ControlCenterWindow>(
         m_state,
@@ -361,6 +383,18 @@ bool App::SelectScreenById(std::wstring const& id)
     return posted;
 }
 
+bool App::SendBrightnessByTargetId(std::wstring const& id, int value, bool isPreview)
+{
+    if (id.empty()) return false;
+    TrayProtocol::SetBrightnessByTargetPayload payload{};
+    if (id.size() >= std::size(payload.targetId)) return false;
+    std::memcpy(payload.targetId, id.data(), id.size() * sizeof(wchar_t));
+    payload.targetId[id.size()] = L'\0';
+    payload.value = value;
+    payload.isPreview = isPreview;
+    return SendCopyData(TrayProtocol::SetBrightnessByTargetId, &payload, sizeof(payload));
+}
+
 void App::PreviewBrightnessForId(std::wstring const& id, int value)
 {
     if (!MatchesCurrentTargetId(id)) return;
@@ -375,14 +409,7 @@ void App::PreviewBrightnessForId(std::wstring const& id, int value)
     m_p3LastPreviewId = id;
     m_p3LastPreviewValue = clamped;
 
-    if (id.starts_with(L"builtin:"))
-    {
-        PostMessageW(m_tray, UINT(Command::SetBuiltinBrightness), reinterpret_cast<WPARAM>(m_endpoint), clamped);
-    }
-    else
-    {
-        PostMessageW(m_tray, UINT(Command::SetBacklight), reinterpret_cast<WPARAM>(m_endpoint), clamped);
-    }
+    SendBrightnessByTargetId(id, clamped, true);
 }
 
 void App::OpenLegacySettingsPane(UITransition::Pane pane)
@@ -412,6 +439,11 @@ void App::OpenP3ControlCenterNormal()
 
 void App::OpenP3ControlCenterRoute(UITransition::Route const& route, bool fromQuickPanel)
 {
+    if (!m_policy.Permits(route.page, kP3InstalledBatchesMask))
+    {
+        DispatchUI({ UITransition::Kind::Open, route });
+        return;
+    }
     auto const summary = m_transition ? m_transition->State() : ProjectCurrentSummary();
     std::optional<UIP3Shell::ReturnSource> src;
     if (fromQuickPanel)
@@ -442,6 +474,44 @@ void App::PostCommand(Command cmd, int value)
 
 void App::DispatchUI(UITransition::Action action)
 {
+    if (!m_transition) return;
+
+    // Inspect raw route before Store::Dispatch normalizes/strips missing route.object (P1-2).
+    if (IsP3ShellActive())
+    {
+        auto const& summary = m_transition->State();
+        if (action.kind == UITransition::Kind::Open
+            && (action.route.page == UITransition::Page::Display || action.route.page == UITransition::Page::Layout)
+            && !action.route.object.empty()
+            && !summary.Target(action.route.object)
+            && m_policy.Permits(action.route.page, kP3InstalledBatchesMask))
+        {
+            m_p3NavState.OpenExplicit(action.route, summary, m_p3NavState.Source());
+        }
+    }
+
+    struct HistoryStepGuard
+    {
+        bool& flag;
+        std::optional<UITransition::Route>& pendingRaw;
+        bool prevFlag;
+        std::optional<UITransition::Route> prevRaw;
+        ~HistoryStepGuard()
+        {
+            flag = prevFlag;
+            pendingRaw = std::move(prevRaw);
+        }
+    };
+
+    bool const isHistory = (action.kind == UITransition::Kind::Back || action.kind == UITransition::Kind::Forward);
+    std::optional<UITransition::Route> rawHistoryRoute;
+    if (action.kind == UITransition::Kind::Back) rawHistoryRoute = m_transition->PeekBackRaw();
+    else if (action.kind == UITransition::Kind::Forward) rawHistoryRoute = m_transition->PeekForwardRaw();
+
+    HistoryStepGuard guard{ m_isHistoryStep, m_pendingHistoryRawRoute, m_isHistoryStep, m_pendingHistoryRawRoute };
+    m_isHistoryStep = isHistory;
+    m_pendingHistoryRawRoute = std::move(rawHistoryRoute);
+
     // Never retry an action after handing it off (D04).
     auto present = [this](UITransition::Action const& request) -> bool {
         using namespace UITransition;
@@ -461,13 +531,7 @@ void App::DispatchUI(UITransition::Action action)
             m_p3LastPreviewTick = GetTickCount64();
             m_p3LastPreviewId = request.route.object;
             m_p3LastPreviewValue = clamped;
-            if (request.route.object.starts_with(L"builtin:"))
-            {
-                return PostMessageW(m_tray, UINT(Command::SetBuiltinBrightness),
-                    reinterpret_cast<WPARAM>(m_endpoint), clamped) != FALSE;
-            }
-            return PostMessageW(m_tray, UINT(Command::SetBacklight),
-                reinterpret_cast<WPARAM>(m_endpoint), clamped) != FALSE;
+            return SendBrightnessByTargetId(request.route.object, clamped, false);
         }
         if (request.kind != Kind::Open) return false;
         return m_presenters.Present(request.route, m_policy, [this](UITransition::Pane pane) {
@@ -475,7 +539,11 @@ void App::DispatchUI(UITransition::Action action)
             return true;
         });
     };
-    if (m_transition) m_transition->Dispatch(m_transition->Issue(std::move(action)), present);
+    m_transition->Dispatch(m_transition->Issue(std::move(action)), present);
+    if (m_p3ControlCenter)
+    {
+        m_p3ControlCenter->RefreshToolbar();
+    }
 }
 
 bool App::SendCopyData(ULONG_PTR dataId, void const* payload, size_t size)

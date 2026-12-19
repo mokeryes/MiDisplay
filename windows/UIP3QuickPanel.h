@@ -96,6 +96,9 @@ private:
 
     winrt::Microsoft::UI::Xaml::Window m_window{ nullptr };
     winrt::Microsoft::UI::Windowing::AppWindow m_appWindow{ nullptr };
+    winrt::event_token m_closingToken{};
+    winrt::event_token m_activatedToken{};
+    winrt::event_token m_previewKeyDownToken{};
     HWND m_hwnd{ nullptr };
     bool m_dwmCorners{ false };
     std::optional<PanelPlacement::Anchor> m_panelAnchor;

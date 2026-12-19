@@ -2346,6 +2346,7 @@ namespace UIBase
         {
             if (!state_) return;
             state_->logic.SyncUnsupported();
+            if (state_->trackHost) state_->trackHost.ReleasePointerCaptures();
             RefreshStyle(*state_);
             RefreshLayout(*state_);
         }
@@ -2354,6 +2355,7 @@ namespace UIBase
         {
             if (!state_) return;
             state_->logic.SyncUnknown(enabled);
+            if (!enabled && state_->trackHost) state_->trackHost.ReleasePointerCaptures();
             RefreshStyle(*state_);
             RefreshLayout(*state_);
         }
@@ -2362,6 +2364,7 @@ namespace UIBase
         {
             if (!state_) return;
             state_->logic.SyncValue(value, enabled, pending, failed);
+            if (!enabled && state_->trackHost) state_->trackHost.ReleasePointerCaptures();
             RefreshStyle(*state_);
             RefreshLayout(*state_);
         }

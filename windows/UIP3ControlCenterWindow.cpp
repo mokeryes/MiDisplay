@@ -36,13 +36,6 @@ namespace
         grid.RowDefinitions().Append(def);
     }
 
-    bool IsMigratedP3Page(UITransition::Page page) noexcept
-    {
-        return page == UITransition::Page::Home
-            || page == UITransition::Page::Display
-            || page == UITransition::Page::Theme;
-    }
-
     wchar_t const* GlyphForPage(UITransition::Page page) noexcept
     {
         switch (page)
@@ -114,7 +107,8 @@ UIP3ControlCenterWindow::UIP3ControlCenterWindow(
     DwmSetWindowAttribute(m_hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
 
     // Close hides the single reused Control Center window without quitting the app.
-    m_appWindow.Closing([this](auto const&, AppWindowClosingEventArgs const& args) {
+    m_closingToken = m_appWindow.Closing([this, alive = m_alive](auto const&, AppWindowClosingEventArgs const& args) {
+        if (!alive || !*alive) return;
         args.Cancel(true);
         Hide();
     });
@@ -122,7 +116,8 @@ UIP3ControlCenterWindow::UIP3ControlCenterWindow(
     BuildUi();
     ApplyThemeVisuals();
 
-    m_root.ActualThemeChanged([this](auto const&, auto const&) {
+    m_actualThemeChangedToken = m_root.ActualThemeChanged([this, alive = m_alive](auto const&, auto const&) {
+        if (!alive || !*alive) return;
         if (m_themeRuntime.RefreshEnvironment())
         {
             ApplyThemeVisuals();
@@ -131,14 +126,52 @@ UIP3ControlCenterWindow::UIP3ControlCenterWindow(
         }
     });
 
-    m_root.Loaded([this](auto const&, auto const&) {
+    m_loadedToken = m_root.Loaded([this, alive = m_alive](auto const&, auto const&) {
+        if (!alive || !*alive) return;
         ConfigureWindowSize(!m_hasCenteredOnce);
     });
 }
 
 UIP3ControlCenterWindow::~UIP3ControlCenterWindow()
 {
-    *m_alive = false;
+    if (m_alive) *m_alive = false;
+    try
+    {
+        if (m_root && m_previewKeyDownToken.value)
+        {
+            m_root.PreviewKeyDown(m_previewKeyDownToken);
+            m_previewKeyDownToken = {};
+        }
+        if (m_root && m_loadedToken.value)
+        {
+            m_root.Loaded(m_loadedToken);
+            m_loadedToken = {};
+        }
+        if (m_root && m_actualThemeChangedToken.value)
+        {
+            m_root.ActualThemeChanged(m_actualThemeChangedToken);
+            m_actualThemeChangedToken = {};
+        }
+        if (m_appWindow && m_closingToken.value)
+        {
+            m_appWindow.Closing(m_closingToken);
+            m_closingToken = {};
+        }
+    }
+    catch (...) {}
+
+    try
+    {
+        if (m_window)
+        {
+            m_window.Close();
+            m_window = nullptr;
+        }
+    }
+    catch (...) {}
+    m_appWindow = nullptr;
+    m_root = nullptr;
+    m_hwnd = nullptr;
 }
 
 void UIP3ControlCenterWindow::BuildUi()
@@ -198,7 +231,8 @@ void UIP3ControlCenterWindow::BuildUi()
     backOpts.variant = UIBase::Base02Variant::Outlined;
     backOpts.minHeight = 30.0;
     backOpts.accessibleName = L"后退";
-    backOpts.onClick = [this] {
+    backOpts.onClick = [this, alive = m_alive] {
+        if (!alive || !*alive) return;
         if (m_callbacks.dispatchUI)
         {
             m_callbacks.dispatchUI({ UITransition::Kind::Back });
@@ -214,7 +248,8 @@ void UIP3ControlCenterWindow::BuildUi()
     fwdOpts.variant = UIBase::Base02Variant::Outlined;
     fwdOpts.minHeight = 30.0;
     fwdOpts.accessibleName = L"前进";
-    fwdOpts.onClick = [this] {
+    fwdOpts.onClick = [this, alive = m_alive] {
+        if (!alive || !*alive) return;
         if (m_callbacks.dispatchUI)
         {
             m_callbacks.dispatchUI({ UITransition::Kind::Forward });
@@ -230,7 +265,8 @@ void UIP3ControlCenterWindow::BuildUi()
     retOpts.variant = UIBase::Base02Variant::Standard;
     retOpts.minHeight = 30.0;
     retOpts.accessibleName = L"返回来源页面";
-    retOpts.onClick = [this] {
+    retOpts.onClick = [this, alive = m_alive] {
+        if (!alive || !*alive) return;
         bool const fromQuick = m_navState.Source().has_value()
             && m_navState.Source()->originTag == L"quick-panel";
         auto const next = m_navState.ReturnToSource(m_summary);
@@ -260,7 +296,8 @@ void UIP3ControlCenterWindow::BuildUi()
     refOpts.variant = UIBase::Base02Variant::Outlined;
     refOpts.minHeight = 30.0;
     refOpts.accessibleName = L"刷新状态";
-    refOpts.onClick = [this] {
+    refOpts.onClick = [this, alive = m_alive] {
+        if (!alive || !*alive) return;
         if (m_callbacks.dispatchUI)
         {
             m_callbacks.dispatchUI({ UITransition::Kind::Refresh });
@@ -341,7 +378,8 @@ void UIP3ControlCenterWindow::BuildUi()
     m_root.Children().Append(bodySplit);
 
     // INTERACTION.md §3.2 Esc priority: Calibration -> Active Drag -> Hide Control Center (never quits app)
-    m_root.PreviewKeyDown([this](auto const&, KeyRoutedEventArgs const& args) {
+    m_previewKeyDownToken = m_root.PreviewKeyDown([this, alive = m_alive](auto const&, KeyRoutedEventArgs const& args) {
+        if (!alive || !*alive) return;
         if (args.Key() != winrt::Windows::System::VirtualKey::Escape) return;
 
         UIP3Shell::EscContext ctx{};
@@ -396,17 +434,23 @@ void UIP3ControlCenterWindow::BuildDisplayPagePersistent()
     m_displayBrightnessSlider.SyncUnknown(false);
 
     UIBase::Base06Callbacks sliderCbs{};
-    sliderCbs.onBegin = [this](double /*value*/) {
+    sliderCbs.onBegin = [this, alive = m_alive](double /*value*/) {
+        if (!alive || !*alive) return;
         std::wstring const targetId = m_summary.selected;
         if (targetId.empty()) return;
         if (m_brightnessFlow.BeginDrag(targetId, m_summary, m_revision))
         {
             m_hotplugNoticeText.clear();
             m_themeRuntime.BeginInteraction();
+            if (!targetId.starts_with(L"builtin:") && m_callbacks.postCommand)
+            {
+                m_callbacks.postCommand(TrayProtocol::Command::BeginBacklightDrag, 0);
+            }
             RefreshDisplayHotplugOrStateNotice();
         }
     };
-    sliderCbs.onPreview = [this](double value) {
+    sliderCbs.onPreview = [this, alive = m_alive](double value) {
+        if (!alive || !*alive) return;
         int const intVal = static_cast<int>(std::lround(value));
         auto const cmd = m_brightnessFlow.Preview(intVal, m_summary);
         if (cmd.has_value())
@@ -428,13 +472,15 @@ void UIP3ControlCenterWindow::BuildDisplayPagePersistent()
             RefreshDisplayHotplugOrStateNotice();
         }
     };
-    sliderCbs.onCommit = [this](double value, UIBase::Base06CommitReason reason) {
+    sliderCbs.onCommit = [this, alive = m_alive](double value, UIBase::Base06CommitReason reason) {
+        if (!alive || !*alive) return;
         int const intVal = static_cast<int>(std::lround(value));
         if (reason == UIBase::Base06CommitReason::Keyboard ||
             reason == UIBase::Base06CommitReason::Wheel)
         {
+            bool const wasDragging = m_brightnessFlow.IsDragging();
             std::wstring const targetId = m_summary.selected;
-            if (!m_brightnessFlow.IsDragging())
+            if (!wasDragging)
             {
                 if (!m_brightnessFlow.BeginDrag(targetId, m_summary, m_revision))
                 {
@@ -444,6 +490,7 @@ void UIP3ControlCenterWindow::BuildDisplayPagePersistent()
             }
             auto const cmd = m_brightnessFlow.Commit(
                 intVal, UIP3Shell::DragEndReason::KeyboardCommitted, m_summary);
+            if (wasDragging) m_themeRuntime.EndInteraction();
             if (cmd.has_value() && m_callbacks.dispatchUI)
             {
                 m_callbacks.dispatchUI({
@@ -480,7 +527,8 @@ void UIP3ControlCenterWindow::BuildDisplayPagePersistent()
         SyncDisplayBrightnessSlider(false);
         RefreshDisplayHotplugOrStateNotice();
     };
-    sliderCbs.onCancel = [this](UIBase::Base06CommitReason reason) {
+    sliderCbs.onCancel = [this, alive = m_alive](UIBase::Base06CommitReason reason) {
+        if (!alive || !*alive) return;
         m_themeRuntime.EndInteraction();
         m_brightnessFlow.CancelDrag(
             reason == UIBase::Base06CommitReason::CaptureLost
@@ -521,7 +569,8 @@ void UIP3ControlCenterWindow::BuildDisplayPagePersistent()
     legacyBtnOpts.variant = UIBase::Base02Variant::Outlined;
     legacyBtnOpts.minHeight = 32.0;
     legacyBtnOpts.accessibleName = L"打开经典显示器高级设置";
-    legacyBtnOpts.onClick = [this] {
+    legacyBtnOpts.onClick = [this, alive = m_alive] {
+        if (!alive || !*alive) return;
         if (m_callbacks.openLegacyMonitorsPane)
         {
             m_callbacks.openLegacyMonitorsPane();
@@ -635,7 +684,9 @@ void UIP3ControlCenterWindow::RebuildSidebar(bool force)
         for (auto const& item : UIP3Shell::PagesInGroup(group))
         {
             bool const isSelected = (item.page == activePage);
-            bool const migrated = IsMigratedP3Page(item.page);
+            bool const migrated = m_callbacks.isPageMigrated
+                ? m_callbacks.isPageMigrated(item.page)
+                : false;
 
             UIBase::Base02ButtonOptions btnOpts{};
             btnOpts.label = migrated
@@ -649,7 +700,12 @@ void UIP3ControlCenterWindow::RebuildSidebar(bool force)
             btnOpts.minHeight = 32.0;
             btnOpts.accessibleName = std::wstring(item.title);
             auto const targetPage = item.page;
-            btnOpts.onClick = [this, targetPage] {
+            btnOpts.onClick = [this, alive = m_alive, targetPage, migrated] {
+                if (!alive || !*alive) return;
+                if (migrated)
+                {
+                    m_navState.SelectSidebarPage(targetPage, m_summary);
+                }
                 if (m_callbacks.dispatchUI)
                 {
                     m_callbacks.dispatchUI({ UITransition::Kind::Open, { targetPage } });
@@ -663,8 +719,21 @@ void UIP3ControlCenterWindow::RebuildSidebar(bool force)
     }
 }
 
+void UIP3ControlCenterWindow::RefreshToolbar()
+{
+    UpdateToolbarAndNotices();
+}
+
 void UIP3ControlCenterWindow::UpdateToolbarAndNotices()
 {
+    if (m_backBtn)
+    {
+        m_backBtn->SetEnabled(m_callbacks.canGoBack ? m_callbacks.canGoBack() : false);
+    }
+    if (m_forwardBtn)
+    {
+        m_forwardBtn->SetEnabled(m_callbacks.canGoForward ? m_callbacks.canGoForward() : false);
+    }
     if (m_returnSourceBtn)
     {
         m_returnSourceBtn->Root().Visibility(
@@ -691,9 +760,14 @@ void UIP3ControlCenterWindow::UpdateToolbarAndNotices()
     opts.title = L"已降级到列表视图";
     opts.reason = noticeText;
     opts.actionLabel = L"知道了";
-    opts.onAction = [this] {
+    opts.onAction = [this, alive = m_alive] {
+        if (!alive || !*alive) return;
         m_navState.ClearMissingTargetNotice();
         UpdateToolbarAndNotices();
+        if (m_navState.CurrentRoute().page == UITransition::Page::Display)
+        {
+            UpdateDisplayPage(true);
+        }
     };
     m_missingTargetNotice = UIBase::CreateBase10InlineNotice(snap, std::move(opts));
     m_missingTargetNoticeHost.Child(m_missingTargetNotice->Root());
@@ -745,7 +819,16 @@ void UIP3ControlCenterWindow::RebuildHomePage()
     // ZERO sliders, ZERO write buttons, ZERO toggles. Clicking items emits navigation intents ONLY.
     if (!m_homePageHost) return;
     auto const& snap = m_themeRuntime.Snapshot();
-    auto const proj = UIP3Shell::DesktopOverviewProjection::FromSnapshot(m_state);
+    int activeTransfers = 0;
+    int pausedTransfers = 0;
+    int const txCount = (std::max)(0, (std::min)(m_state.transferCount, TrayProtocol::MaxTransferSlots));
+    for (int i = 0; i < txCount; ++i)
+    {
+        if (m_state.transfers[i].phase == 1) ++activeTransfers;
+        else if (m_state.transfers[i].phase == 5) ++pausedTransfers;
+    }
+    auto const proj = UIP3Shell::DesktopOverviewProjection::FromSummary(
+        m_summary, activeTransfers, pausedTransfers);
 
     m_homePageHost.Children().Clear();
     m_homeGroups.clear();
@@ -766,7 +849,8 @@ void UIP3ControlCenterWindow::RebuildHomePage()
         emptyOpts.title = L"未检测到显示器";
         emptyOpts.reason = L"点击进入显示器控制页进行检查或刷新。";
         emptyOpts.actionLabel = L"前往显示器控制";
-        emptyOpts.onAction = [this, proj] {
+        emptyOpts.onAction = [this, alive = m_alive, proj] {
+            if (!alive || !*alive) return;
             auto const intent = proj.OpenDisplayIntent({});
             if (m_callbacks.dispatchUI)
             {
@@ -828,7 +912,8 @@ void UIP3ControlCenterWindow::RebuildHomePage()
             rowOpts.showSeparator = (i + 1 < proj.screens.size());
             rowOpts.trailingControl = m_homeReadouts.back().Root();
             std::wstring const targetId = card.id;
-            rowOpts.onActivate = [this, proj, targetId] {
+            rowOpts.onActivate = [this, alive = m_alive, proj, targetId] {
+                if (!alive || !*alive) return;
                 auto const intent = proj.OpenDisplayIntent(targetId);
                 if (m_callbacks.dispatchUI)
                 {
@@ -866,7 +951,8 @@ void UIP3ControlCenterWindow::RebuildHomePage()
     peerRowOpts.showChevron = true;
     peerRowOpts.showSeparator = true;
     peerRowOpts.trailingControl = m_homeReadouts.back().Root();
-    peerRowOpts.onActivate = [this, proj] {
+    peerRowOpts.onActivate = [this, alive = m_alive, proj] {
+        if (!alive || !*alive) return;
         auto const intent = proj.OpenHostIntent();
         if (m_callbacks.dispatchUI)
         {
@@ -918,7 +1004,8 @@ void UIP3ControlCenterWindow::RebuildHomePage()
     txRowOpts.showChevron = true;
     txRowOpts.showSeparator = true;
     txRowOpts.trailingControl = m_homeReadouts.back().Root();
-    txRowOpts.onActivate = [this, proj] {
+    txRowOpts.onActivate = [this, alive = m_alive, proj] {
+        if (!alive || !*alive) return;
         auto const intent = proj.OpenTransferIntent();
         if (m_callbacks.dispatchUI)
         {
@@ -934,7 +1021,8 @@ void UIP3ControlCenterWindow::RebuildHomePage()
     seamRowOpts.iconGlyph = L"\uE7FB";
     seamRowOpts.mode = UIBase::Base03Mode::Navigable;
     seamRowOpts.showChevron = true;
-    seamRowOpts.onActivate = [this, proj] {
+    seamRowOpts.onActivate = [this, alive = m_alive, proj] {
+        if (!alive || !*alive) return;
         auto const intent = proj.OpenSeamIntent();
         if (m_callbacks.dispatchUI)
         {
@@ -967,7 +1055,8 @@ void UIP3ControlCenterWindow::RebuildHomePage()
     audRowOpts.mode = UIBase::Base03Mode::Navigable;
     audRowOpts.showChevron = true;
     audRowOpts.trailingControl = m_homeReadouts.back().Root();
-    audRowOpts.onActivate = [this, proj] {
+    audRowOpts.onActivate = [this, alive = m_alive, proj] {
+        if (!alive || !*alive) return;
         auto const intent = proj.OpenAudioIntent();
         if (m_callbacks.dispatchUI)
         {
@@ -985,7 +1074,10 @@ void UIP3ControlCenterWindow::RebuildHomePage()
 void UIP3ControlCenterWindow::UpdateDisplayPage(bool force)
 {
     auto const& snap = m_themeRuntime.Snapshot();
-    std::wstring const selSig = BuildDisplaySelectorSignature() + L"|" + std::to_wstring(snap.sequence);
+    bool const suspendedByMissingNotice = !m_navState.MissingTargetNotice().empty();
+    std::wstring const selSig = BuildDisplaySelectorSignature()
+        + L"|" + (suspendedByMissingNotice ? L"1" : L"0")
+        + L"|" + std::to_wstring(snap.sequence);
     if (force || selSig != m_lastDisplaySelectorSig)
     {
         m_lastDisplaySelectorSig = selSig;
@@ -1002,15 +1094,27 @@ void UIP3ControlCenterWindow::UpdateDisplayPage(bool force)
             item.accessibleName = item.label + (s.online ? L"，在线" : L"，离线");
             opts.items.push_back(std::move(item));
         }
-        if (!m_summary.selected.empty())
+        if (!suspendedByMissingNotice && !m_summary.selected.empty())
         {
             opts.selectedIds = { Util::WideToUtf8(m_summary.selected) };
         }
-        opts.onSelectionRequested = [this](std::string const& utf8Id, bool desired) {
+        opts.onSelectionRequested = [this, alive = m_alive](std::string const& utf8Id, bool desired) {
+            if (!alive || !*alive) return;
             if (!desired) return;
             std::wstring const targetId = Util::Utf8ToWide(utf8Id);
             if (targetId.empty()) return;
             m_hotplugNoticeText.clear();
+            if (!m_navState.MissingTargetNotice().empty())
+            {
+                m_navState.ClearMissingTargetNotice();
+                UpdateToolbarAndNotices();
+                if (m_displaySelector)
+                {
+                    m_displaySelector->SetSelectedIds({ utf8Id });
+                }
+                SyncDisplayBrightnessSlider(true);
+                RefreshDisplayHotplugOrStateNotice();
+            }
             if (m_callbacks.dispatchUI)
             {
                 m_callbacks.dispatchUI({
@@ -1038,9 +1142,16 @@ void UIP3ControlCenterWindow::UpdateDisplayPage(bool force)
             m_displaySelectorHost.Child(m_displaySelector->Root());
         }
     }
-    else if (m_displaySelector && !m_summary.selected.empty())
+    else if (m_displaySelector)
     {
-        m_displaySelector->SetSelectedIds({ Util::WideToUtf8(m_summary.selected) });
+        if (suspendedByMissingNotice || m_summary.selected.empty())
+        {
+            m_displaySelector->SetSelectedIds({});
+        }
+        else
+        {
+            m_displaySelector->SetSelectedIds({ Util::WideToUtf8(m_summary.selected) });
+        }
     }
 
     SyncDisplayBrightnessSlider(false);
@@ -1049,6 +1160,14 @@ void UIP3ControlCenterWindow::UpdateDisplayPage(bool force)
 
 void UIP3ControlCenterWindow::SyncDisplayBrightnessSlider(bool forceResetDrag)
 {
+    if (!m_navState.MissingTargetNotice().empty())
+    {
+        m_displayBrightnessSlider.SetAccessibleName(L"显示器，亮度");
+        m_displayBrightnessSlider.SetBounds(1.0, 100.0, 1.0, L"%");
+        m_displayBrightnessSlider.SyncUnsupported();
+        return;
+    }
+
     auto const* selected = m_summary.Target(m_summary.selected);
     m_displayBrightnessSlider.SetAccessibleName(ActiveScreenDisplayName() + L"，亮度");
 
@@ -1189,7 +1308,8 @@ void UIP3ControlCenterWindow::RebuildThemePage()
         m_themeToggles.emplace_back(snap, checked, false);
         auto& toggle = m_themeToggles.back();
         toggle.SetAccessibleName(title);
-        toggle.OnRequestedValue([this, cmd](bool desired) {
+        toggle.OnRequestedValue([this, alive = m_alive, cmd](bool desired) {
+            if (!alive || !*alive) return;
             if (m_callbacks.postCommand)
             {
                 m_callbacks.postCommand(cmd, desired ? 1 : 0);

@@ -73,11 +73,44 @@ UIP3ContextMenu::UIP3ContextMenu(
 
 UIP3ContextMenu::~UIP3ContextMenu()
 {
-    *m_alive = false;
+    if (m_alive) *m_alive = false;
+    try
+    {
+        if (m_root && m_previewKeyDownToken.value)
+        {
+            m_root.PreviewKeyDown(m_previewKeyDownToken);
+            m_previewKeyDownToken = {};
+        }
+        if (m_window && m_activatedToken.value)
+        {
+            m_window.Activated(m_activatedToken);
+            m_activatedToken = {};
+        }
+        if (m_appWindow && m_closingToken.value)
+        {
+            m_appWindow.Closing(m_closingToken);
+            m_closingToken = {};
+        }
+    }
+    catch (...) {}
+
     if (m_hwnd)
     {
         RemoveWindowSubclass(m_hwnd, &UIP3ContextMenu::FrameSubclassProc, 1);
+        m_hwnd = nullptr;
     }
+
+    try
+    {
+        if (m_window)
+        {
+            m_window.Close();
+            m_window = nullptr;
+        }
+    }
+    catch (...) {}
+    m_appWindow = nullptr;
+    m_root = nullptr;
 }
 
 LRESULT CALLBACK UIP3ContextMenu::FrameSubclassProc(
@@ -119,11 +152,13 @@ void UIP3ContextMenu::SetupWindow()
     COLORREF borderColor = DWMWA_COLOR_NONE;
     DwmSetWindowAttribute(m_hwnd, DWMWA_BORDER_COLOR, &borderColor, sizeof(borderColor));
 
-    m_appWindow.Closing([this](auto const&, AppWindowClosingEventArgs const& args) {
+    m_closingToken = m_appWindow.Closing([this, alive = m_alive](auto const&, AppWindowClosingEventArgs const& args) {
+        if (!alive || !*alive) return;
         args.Cancel(true);
         HideMenu();
     });
-    m_window.Activated([this](auto const&, WindowActivatedEventArgs const& args) {
+    m_activatedToken = m_window.Activated([this, alive = m_alive](auto const&, WindowActivatedEventArgs const& args) {
+        if (!alive || !*alive) return;
         if (args.WindowActivationState() == WindowActivationState::Deactivated && !DebugNoAutoHide())
         {
             HideMenu();
@@ -161,7 +196,8 @@ void UIP3ContextMenu::BuildUi()
     m_root.Children().Append(m_contentStack);
 
     // Esc dismisses context menu without quitting app
-    m_root.PreviewKeyDown([this](auto const&, KeyRoutedEventArgs const& args) {
+    m_previewKeyDownToken = m_root.PreviewKeyDown([this, alive = m_alive](auto const&, KeyRoutedEventArgs const& args) {
+        if (!alive || !*alive) return;
         if (args.Key() == winrt::Windows::System::VirtualKey::Escape)
         {
             HideMenu();
@@ -335,9 +371,11 @@ void UIP3ContextMenu::RebuildSections(bool force)
                 auto const& item = section.items[i];
                 m_sectionToggles.emplace_back(snap, item.checked, false);
                 auto& toggle = m_sectionToggles.back();
+                toggle.SetConfirmedValue(item.checked, item.enabled);
                 toggle.SetAccessibleName(item.label);
                 auto const act = item.action;
-                toggle.OnRequestedValue([this, act](bool desired) {
+                toggle.OnRequestedValue([this, alive = m_alive, act](bool desired) {
+                    if (!alive || !*alive) return;
                     ExecuteAction(act, desired);
                 });
 
@@ -374,7 +412,8 @@ void UIP3ContextMenu::RebuildSections(bool force)
                 btnOpts.minHeight = 32.0;
                 btnOpts.accessibleName = item.label;
                 auto const act = item.action;
-                btnOpts.onClick = [this, act] {
+                btnOpts.onClick = [this, alive = m_alive, act] {
+                    if (!alive || !*alive) return;
                     ExecuteAction(act);
                 };
                 m_sectionButtons.push_back(UIBase::CreateBase02ActionButton(snap, std::move(btnOpts)));
@@ -402,7 +441,8 @@ void UIP3ContextMenu::RebuildSections(bool force)
                 btnOpts.minHeight = 32.0;
                 btnOpts.accessibleName = item.label;
                 auto const act = item.action;
-                btnOpts.onClick = [this, act] {
+                btnOpts.onClick = [this, alive = m_alive, act] {
+                    if (!alive || !*alive) return;
                     ExecuteAction(act);
                 };
                 m_sectionButtons.push_back(UIBase::CreateBase02ActionButton(snap, std::move(btnOpts)));

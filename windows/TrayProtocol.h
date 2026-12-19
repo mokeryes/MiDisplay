@@ -30,6 +30,7 @@ namespace TrayProtocol
     constexpr ULONG_PTR PeerConnectIpId = 2;
     constexpr ULONG_PTR PeerApplyLayoutId = 3;
     inline constexpr ULONG_PTR AudioMixerCommandId = 4;
+    inline constexpr ULONG_PTR SetBrightnessByTargetId = 5;
     constexpr int MaxMonitors = 8;
     constexpr int MaxDdcInputs = 8;
     constexpr int MaxPeerDiscoveredHosts = 6;
@@ -376,6 +377,16 @@ namespace TrayProtocol
         char targetId[128]{};
         char secondaryId[48]{};
     };
+
+    // UI -> Tray WM_COPYDATA 载荷：按稳定屏幕身份精确写入亮度 (dwData = SetBrightnessByTargetId)
+    struct SetBrightnessByTargetPayload
+    {
+        wchar_t targetId[StableKeyCapacity + 16]{}; // e.g. "smart:<id>", "external:<stableKey>", "builtin:<stableKey>"
+        int value{ 0 };
+        bool isPreview{ false };
+    };
+    static_assert(std::is_trivially_copyable_v<SetBrightnessByTargetPayload>);
+    static_assert(std::is_standard_layout_v<SetBrightnessByTargetPayload>);
 
     struct AudioMicSlot
     {
