@@ -3,12 +3,14 @@
 #include "AudioMixerDeckControl.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 
 #include <winrt/Windows.UI.ViewManagement.h>
 
 #include "AudioMixerProtocol.h"
+#include "AudioRouterThumbnails.h"
 #include "LiquidGlass.h"
 
 using namespace winrt;
@@ -18,70 +20,82 @@ using namespace winrt::Microsoft::UI::Xaml::Controls;
 using namespace winrt::Microsoft::UI::Xaml::Input;
 using namespace winrt::Microsoft::UI::Xaml::Media;
 using winrt::Windows::UI::Text::FontWeights;
+using winrt::Windows::UI::Text::TextDecorations;
+
+using XamlEllipse = winrt::Microsoft::UI::Xaml::Shapes::Ellipse;
 
 namespace
 {
-    constexpr double kDeckCardWidth = 344.0;
-    constexpr double kDeckCardRadius = 24.0;
-    constexpr double kDeckCardPadding = 10.0;
-    constexpr double kDeckColumnsHeight = 312.0;
-    constexpr double kDeckColumnGap = 7.0;
-    constexpr double kDeckInnerNetWidth = 310.0; // 324 - 7*2
-    constexpr double kExpandedColWidth = 198.0;
-    constexpr double kCollapsedColWidth = 56.0;
-    constexpr double kAllClosedColWidth = kDeckInnerNetWidth / 3.0; // 103.3333
-    constexpr double kCurtainHandleHeight = 30.0;
-    constexpr double kColAnimDurationMs = 380.0;
-    constexpr double kCurtainAnimDurationMs = 420.0;
-
     // Segoe Fluent Icons 字形（严禁 Emoji）
     constexpr wchar_t const* kGlyphMic = L"\uE720";
     constexpr wchar_t const* kGlyphMicOff = L"\uEC54";
-    constexpr wchar_t const* kGlyphComputer = L"\uE7F4";
     constexpr wchar_t const* kGlyphSpeaker = L"\uE767";
+    constexpr wchar_t const* kGlyphMute = L"\uE74F";
     constexpr wchar_t const* kGlyphHeadphone = L"\uE7F6";
+    constexpr wchar_t const* kGlyphDisplay = L"\uE7F4";
+    constexpr wchar_t const* kGlyphLaptop = L"\uE770";
+    constexpr wchar_t const* kGlyphBoxSpeaker = L"\uE7F5";
+    constexpr wchar_t const* kGlyphPlus = L"\uE710";
+    constexpr wchar_t const* kGlyphMinus = L"\uE738";
+    constexpr wchar_t const* kGlyphCheck = L"\uE73E";
+    constexpr wchar_t const* kGlyphChevronRight = L"\uE76C";
+    constexpr wchar_t const* kGlyphChevronDown = L"\uE70D";
+    constexpr wchar_t const* kGlyphChevronUp = L"\uE70E";
+    constexpr wchar_t const* kGlyphArrowRight = L"\uE72A";
+    constexpr wchar_t const* kGlyphSwitch = L"\uE8AB";
+    constexpr wchar_t const* kGlyphTapeMode = L"\uE958";
+    constexpr wchar_t const* kGlyphMatrixMode = L"\uF0E2";
+    constexpr wchar_t const* kGlyphDialMode = L"\uE9E9";
+    constexpr wchar_t const* kGlyphPowerOff = L"\uE7E8";
+    constexpr wchar_t const* kGlyphWave = L"\uE995";
 
-    winrt::Windows::UI::Color DeckSurfaceColor(UiPalette const& p) noexcept
+    winrt::Windows::UI::Color DeckSurfaceSolid(UiPalette const& p) noexcept
     {
-        return p.IsDark
-            ? Ui::Rgba(0xEB, 0x1F, 0x1F, 0x24)
-            : Ui::Rgba(0xEB, 0xFF, 0xFF, 0xFF);
+        return p.IsDark ? Ui::Rgb(0x20, 0x21, 0x27) : Ui::Rgb(0xFF, 0xFF, 0xFF);
     }
 
-    winrt::Windows::UI::Color DeckSurfaceSolidColor(UiPalette const& p) noexcept
+    winrt::Windows::UI::Color DeckTile(UiPalette const& p) noexcept
     {
-        return p.IsDark ? Ui::Rgb(0x23, 0x23, 0x29) : Ui::Rgb(0xFF, 0xFF, 0xFF);
+        return p.IsDark ? Ui::Rgb(0x27, 0x29, 0x30) : Ui::Rgb(0xF2, 0xF3, 0xF6);
     }
 
-    winrt::Windows::UI::Color DeckTileColor(UiPalette const& p) noexcept
+    winrt::Windows::UI::Color DeckTileHover(UiPalette const& p) noexcept
     {
-        return p.IsDark ? Ui::Rgb(0x2A, 0x2A, 0x32) : Ui::Rgb(0xF2, 0xF2, 0xF5);
+        return p.IsDark ? Ui::Rgb(0x30, 0x32, 0x3B) : Ui::Rgb(0xE9, 0xEB, 0xEF);
     }
 
-    winrt::Windows::UI::Color DeckTileHoverColor(UiPalette const& p) noexcept
-    {
-        return p.IsDark ? Ui::Rgb(0x33, 0x33, 0x3D) : Ui::Rgb(0xEA, 0xEA, 0xEF);
-    }
-
-    winrt::Windows::UI::Color DeckHairStrongColor(UiPalette const& p) noexcept
+    winrt::Windows::UI::Color DeckHairStrong(UiPalette const& p) noexcept
     {
         return p.IsDark
             ? Ui::WithAlpha(Ui::Rgb(0xFF, 0xFF, 0xFF), 0.16)
-            : Ui::WithAlpha(Ui::Rgb(0x11, 0x11, 0x14), 0.15);
+            : Ui::WithAlpha(Ui::Rgb(0x11, 0x11, 0x14), 0.14);
     }
 
-    winrt::Windows::UI::Color DeckScrubFillActive(UiPalette const& p) noexcept
+    winrt::Windows::UI::Color DeckVolFill(UiPalette const& p) noexcept
     {
         return p.IsDark
-            ? Ui::WithAlpha(Ui::Rgb(0xF2, 0xF2, 0xF5), 0.16)
-            : Ui::WithAlpha(Ui::Rgb(0x11, 0x11, 0x14), 0.13);
+            ? Ui::WithAlpha(Ui::Rgb(0xF4, 0xF4, 0xF7), 0.145)
+            : Ui::WithAlpha(Ui::Rgb(0x11, 0x11, 0x14), 0.105);
     }
 
-    winrt::Windows::UI::Color DeckScrubFillMuted(UiPalette const& p) noexcept
+    winrt::Windows::UI::Color DeckSteel(UiPalette const& p) noexcept
     {
-        return p.IsDark
-            ? Ui::WithAlpha(Ui::Rgb(0xFF, 0xFF, 0xFF), 0.04)
-            : Ui::WithAlpha(Ui::Rgb(0x11, 0x11, 0x14), 0.04);
+        return p.IsDark ? Ui::Rgb(0x4B, 0x4D, 0x57) : Ui::Rgb(0xD0, 0xD2, 0xD9);
+    }
+
+    winrt::Windows::UI::Color DeckMutedText(UiPalette const& p) noexcept
+    {
+        return p.IsDark ? Ui::Rgb(0x94, 0x94, 0x9E) : Ui::Rgb(0x6E, 0x6E, 0x77);
+    }
+
+    winrt::Windows::UI::Color DeckKnobTop(UiPalette const& p) noexcept
+    {
+        return p.IsDark ? Ui::Rgb(0x44, 0x46, 0x50) : Ui::Rgb(0xFF, 0xFF, 0xFF);
+    }
+
+    winrt::Windows::UI::Color DeckKnobBottom(UiPalette const& p) noexcept
+    {
+        return p.IsDark ? Ui::Rgb(0x25, 0x26, 0x2D) : Ui::Rgb(0xDC, 0xDF, 0xE5);
     }
 
     void AddCol(Grid const& grid, GridUnitType type, double value)
@@ -98,6 +112,30 @@ namespace
         grid.RowDefinitions().Append(def);
     }
 
+    FontIcon MakeIcon(wchar_t const* glyph, double size, winrt::Windows::UI::Color color)
+    {
+        FontIcon icon;
+        icon.FontFamily(LiquidGlass::IconFontFamily());
+        icon.Glyph(hstring(glyph));
+        icon.FontSize(size);
+        icon.Foreground(Ui::Brush(color));
+        icon.VerticalAlignment(VerticalAlignment::Center);
+        icon.HorizontalAlignment(HorizontalAlignment::Center);
+        icon.IsHitTestVisible(false);
+        return icon;
+    }
+
+    XamlEllipse MakeDot(double size, winrt::Windows::UI::Color color)
+    {
+        XamlEllipse dot;
+        dot.Width(size);
+        dot.Height(size);
+        dot.Fill(Ui::Brush(color));
+        dot.VerticalAlignment(VerticalAlignment::Center);
+        dot.IsHitTestVisible(false);
+        return dot;
+    }
+
     void AttachBoundsClip(FrameworkElement const& element)
     {
         auto weak = winrt::make_weak(element);
@@ -112,13 +150,37 @@ namespace
         });
     }
 
-    void BindSimpleClick(
+    void BindSimpleHoverClick(
         Border const& target,
         std::shared_ptr<bool> const& alive,
+        winrt::Windows::UI::Color normalBg,
+        winrt::Windows::UI::Color hoverBg,
         std::function<void()> onClick)
     {
         auto pressed = std::make_shared<bool>(false);
+        auto hovered = std::make_shared<bool>(false);
         auto weakTarget = winrt::make_weak(target);
+
+        target.PointerEntered([alive, hovered, weakTarget, hoverBg](auto const&, auto const&) {
+            if (!*alive) return;
+            *hovered = true;
+            if (auto strong = weakTarget.get())
+            {
+                strong.Background(Ui::Brush(hoverBg));
+            }
+        });
+
+        target.PointerExited([alive, hovered, pressed, weakTarget, normalBg](auto const&, auto const&) {
+            if (!*alive) return;
+            *hovered = false;
+            if (!*pressed)
+            {
+                if (auto strong = weakTarget.get())
+                {
+                    strong.Background(Ui::Brush(normalBg));
+                }
+            }
+        });
 
         target.PointerPressed([alive, pressed, weakTarget](auto const&, PointerRoutedEventArgs const& args) {
             if (!*alive) return;
@@ -129,13 +191,15 @@ namespace
             args.Handled(true);
         });
 
-        target.PointerReleased([alive, pressed, weakTarget, onClick](auto const&, PointerRoutedEventArgs const& args) {
+        target.PointerReleased([alive, pressed, hovered, weakTarget, normalBg, hoverBg, onClick](
+                                   auto const&, PointerRoutedEventArgs const& args) {
             if (!*alive) return;
             auto strong = weakTarget.get();
             if (!strong || !*pressed) return;
             *pressed = false;
             strong.ReleasePointerCapture(args.Pointer());
             bool const inside = LiquidGlass::Detail::IsPointerInside(args, strong);
+            strong.Background(Ui::Brush((*hovered && inside) ? hoverBg : normalBg));
             args.Handled(true);
             if (inside && onClick)
             {
@@ -143,51 +207,157 @@ namespace
             }
         });
 
-        auto cancel = [alive, pressed](auto const&, auto const&) {
+        auto cancel = [alive, pressed, weakTarget, normalBg](auto const&, auto const&) {
             if (!*alive) return;
             *pressed = false;
+            if (auto strong = weakTarget.get())
+            {
+                strong.Background(Ui::Brush(normalBg));
+            }
         };
         target.PointerCanceled(cancel);
         target.PointerCaptureLost(cancel);
     }
 
-    std::string FindLocalAudioHostId(TrayProtocol::Snapshot const& snap)
+    LinearGradientBrush MakeEdgeFadeBrush(winrt::Windows::UI::Color bgColor, bool leftToRight)
     {
-        int const hostCount = std::clamp(snap.audioHostCount, 0, TrayProtocol::MaxAudioHosts);
-        for (int i = 0; i < hostCount; ++i)
-        {
-            if (snap.audioHosts[i].isLocal && snap.audioHosts[i].hostId[0] != '\0')
-            {
-                return std::string(snap.audioHosts[i].hostId);
-            }
-        }
-        return {};
+        LinearGradientBrush brush;
+        brush.StartPoint(winrt::Windows::Foundation::Point{ 0.0f, 0.5f });
+        brush.EndPoint(winrt::Windows::Foundation::Point{ 1.0f, 0.5f });
+        brush.GradientStops().Append(LiquidGlass::Detail::MakeStop(
+            Ui::WithAlpha(bgColor, leftToRight ? 1.0 : 0.0), 0.0));
+        brush.GradientStops().Append(LiquidGlass::Detail::MakeStop(
+            Ui::WithAlpha(bgColor, leftToRight ? 0.0 : 1.0), 1.0));
+        return brush;
     }
 
-    TextBlock CreatePhysicalHostGroupHeader(
-        std::string const& hostId,
-        std::wstring const& hostShortName,
-        std::string const& localHostId,
-        bool isFirstGroup,
-        UiPalette const& palette)
+    winrt::Windows::Foundation::IReference<double> BoxDoubleRef(double value)
     {
-        bool const isLocal = (!localHostId.empty() && hostId == localHostId);
-        std::wstring label = isLocal ? L"本机" : L"对端";
-        if (!hostShortName.empty())
-        {
-            label += L" · ";
-            label += hostShortName;
-        }
+        return winrt::box_value(value).as<winrt::Windows::Foundation::IReference<double>>();
+    }
 
-        TextBlock header;
-        header.Text(hstring(label));
-        header.FontSize(10.5);
-        header.FontWeight(FontWeights::SemiBold());
-        header.MaxLines(1);
-        header.TextTrimming(TextTrimming::CharacterEllipsis);
-        header.Foreground(Ui::Brush(palette.Titanium));
-        header.Margin(Thickness{ 2.0, isFirstGroup ? 0.0 : 8.0, 2.0, 0.0 });
-        return header;
+    // 共享水平按住拖动滚动状态（用于麦克风轨道 > 4 项及监听转盘顶部 Dock）
+    struct HorizontalDragScrollState
+    {
+        bool pointerDown{ false };
+        bool wasDragging{ false };
+        double startX{ 0.0 };
+        double startOffset{ 0.0 };
+    };
+
+    void BindHorizontalDragScrollItem(
+        Border const& item,
+        ScrollViewer const& sv,
+        std::shared_ptr<HorizontalDragScrollState> const& dragState,
+        std::shared_ptr<bool> const& alive,
+        std::function<void()> onTap,
+        std::function<void(double)> onScrollUpdated)
+    {
+        auto weakItem = winrt::make_weak(item);
+        auto weakSv = winrt::make_weak(sv);
+
+        item.PointerPressed([alive, dragState, weakItem, weakSv](auto const&, PointerRoutedEventArgs const& args) {
+            if (!*alive) return;
+            auto strongItem = weakItem.get();
+            auto strongSv = weakSv.get();
+            if (!strongItem || !strongSv || !LiquidGlass::Detail::IsPrimaryPointerPress(args, strongItem)) return;
+
+            dragState->pointerDown = true;
+            dragState->wasDragging = false;
+            dragState->startX = static_cast<double>(args.GetCurrentPoint(strongSv).Position().X);
+            dragState->startOffset = strongSv.HorizontalOffset();
+            strongItem.CapturePointer(args.Pointer());
+            args.Handled(true);
+        });
+
+        item.PointerMoved([alive, dragState, weakSv, onScrollUpdated](auto const&, PointerRoutedEventArgs const& args) {
+            if (!*alive || !dragState->pointerDown) return;
+            auto strongSv = weakSv.get();
+            if (!strongSv) return;
+
+            double const maxScroll = strongSv.ScrollableWidth();
+            if (maxScroll <= 1.0) return;
+
+            double const curX = static_cast<double>(args.GetCurrentPoint(strongSv).Position().X);
+            double const dx = curX - dragState->startX;
+            if (!dragState->wasDragging)
+            {
+                if (std::abs(dx) < 4.0) return;
+                dragState->wasDragging = true;
+            }
+
+            double const target = std::clamp(dragState->startOffset - dx, 0.0, maxScroll);
+            strongSv.ChangeView(
+                BoxDoubleRef(target),
+                nullptr,
+                nullptr,
+                true);
+            if (onScrollUpdated)
+            {
+                onScrollUpdated(target);
+            }
+            args.Handled(true);
+        });
+
+        item.PointerReleased([alive, dragState, weakItem, onTap](auto const&, PointerRoutedEventArgs const& args) {
+            if (!*alive || !dragState->pointerDown) return;
+            dragState->pointerDown = false;
+            auto strongItem = weakItem.get();
+            if (strongItem)
+            {
+                strongItem.ReleasePointerCapture(args.Pointer());
+            }
+            bool const dragged = dragState->wasDragging;
+            dragState->wasDragging = false;
+            args.Handled(true);
+            if (!dragged && strongItem && LiquidGlass::Detail::IsPointerInside(args, strongItem) && onTap)
+            {
+                onTap();
+            }
+        });
+
+        auto cancel = [alive, dragState](auto const&, auto const&) {
+            if (!*alive) return;
+            dragState->pointerDown = false;
+            dragState->wasDragging = false;
+        };
+        item.PointerCanceled(cancel);
+        item.PointerCaptureLost(cancel);
+    }
+
+    TextBlock CreateHostGroupHeader(std::wstring const& title, bool isFirst, UiPalette const& palette)
+    {
+        TextBlock hdr;
+        hdr.Text(hstring(title));
+        hdr.FontSize(12.0);
+        hdr.FontWeight(FontWeights::SemiBold());
+        hdr.Foreground(Ui::Brush(palette.Titanium));
+        hdr.MaxLines(1);
+        hdr.TextTrimming(TextTrimming::CharacterEllipsis);
+        hdr.Margin(Thickness{ 2.0, isFirst ? 0.0 : 4.0, 2.0, 2.0 });
+        return hdr;
+    }
+
+    wchar_t const* ViewModeName(TrayProtocol::AudioRouterViewMode mode) noexcept
+    {
+        switch (mode)
+        {
+        case TrayProtocol::AudioRouterViewMode::Tape: return L"场景磁带";
+        case TrayProtocol::AudioRouterViewMode::Matrix: return L"触点矩阵";
+        case TrayProtocol::AudioRouterViewMode::Dial: return L"监听转盘";
+        }
+        return L"场景磁带";
+    }
+
+    wchar_t const* ViewModeGlyph(TrayProtocol::AudioRouterViewMode mode) noexcept
+    {
+        switch (mode)
+        {
+        case TrayProtocol::AudioRouterViewMode::Tape: return kGlyphTapeMode;
+        case TrayProtocol::AudioRouterViewMode::Matrix: return kGlyphMatrixMode;
+        case TrayProtocol::AudioRouterViewMode::Dial: return kGlyphDialMode;
+        }
+        return kGlyphTapeMode;
     }
 } // namespace
 
@@ -198,65 +368,19 @@ AudioMixerDeckControl::AudioMixerDeckControl(
     : m_palette(palette)
     , m_sendAudio(std::move(sendAudio))
     , m_sendScalar(std::move(sendScalar))
-    , m_lastPaletteDark(palette.IsDark)
 {
     BuildUi();
     ApplyPalette(palette);
-    UpdateColumnLayoutImmediate();
-    UpdateCurtainPositionImmediate();
 }
 
 AudioMixerDeckControl::~AudioMixerDeckControl()
 {
     *m_alive = false;
-    if (m_colAnimTimer)
+    if (m_reelTimer)
     {
-        m_colAnimTimer.Stop();
-        m_colAnimTimer = nullptr;
+        m_reelTimer.Stop();
+        m_reelTimer = nullptr;
     }
-    if (m_curtainAnimTimer)
-    {
-        m_curtainAnimTimer.Stop();
-        m_curtainAnimTimer = nullptr;
-    }
-}
-
-double AudioMixerDeckControl::EvalEaseOutCubicBezier(double t) noexcept
-{
-    // cubic-bezier(0.22, 1.0, 0.36, 1.0)
-    double const clamped = std::clamp(t, 0.0, 1.0);
-    if (clamped <= 0.0) return 0.0;
-    if (clamped >= 1.0) return 1.0;
-
-    constexpr double x1 = 0.22;
-    constexpr double y1 = 1.0;
-    constexpr double x2 = 0.36;
-    constexpr double y2 = 1.0;
-
-    auto bezierX = [](double u) noexcept {
-        double const inv = 1.0 - u;
-        return 3.0 * inv * inv * u * x1 + 3.0 * inv * u * u * x2 + u * u * u;
-    };
-    auto bezierY = [](double u) noexcept {
-        double const inv = 1.0 - u;
-        return 3.0 * inv * inv * u * y1 + 3.0 * inv * u * u * y2 + u * u * u;
-    };
-
-    double lo = 0.0;
-    double hi = 1.0;
-    for (int i = 0; i < 14; ++i)
-    {
-        double const mid = 0.5 * (lo + hi);
-        if (bezierX(mid) < clamped)
-        {
-            lo = mid;
-        }
-        else
-        {
-            hi = mid;
-        }
-    }
-    return bezierY(0.5 * (lo + hi));
 }
 
 bool AudioMixerDeckControl::AnimationsEnabled() noexcept
@@ -274,11 +398,11 @@ bool AudioMixerDeckControl::AnimationsEnabled() noexcept
 
 std::wstring AudioMixerDeckControl::Utf8ToWideLocal(char const* s)
 {
-    if (!s || s[0] == '\0') return {};
-    int const len = ::MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
+    if (s == nullptr || s[0] == '\0') return {};
+    int const len = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
     if (len <= 1) return {};
     std::wstring out(static_cast<size_t>(len - 1), L'\0');
-    ::MultiByteToWideChar(CP_UTF8, 0, s, -1, out.data(), len - 1);
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, out.data(), len);
     return out;
 }
 
@@ -289,15 +413,273 @@ wchar_t const* AudioMixerDeckControl::OutputKindGlyph(int kind) noexcept
     case AudioMixer::AudioEndpointKind::Headphones:
         return kGlyphHeadphone;
     case AudioMixer::AudioEndpointKind::DisplaySpeaker:
-        return kGlyphComputer;
+        return kGlyphDisplay;
+    case AudioMixer::AudioEndpointKind::BuiltInSpeaker:
+        return kGlyphLaptop;
+    case AudioMixer::AudioEndpointKind::ExternalSpeaker:
+        return kGlyphBoxSpeaker;
     default:
         return kGlyphSpeaker;
     }
 }
 
+void AudioMixerDeckControl::BuildUi()
+{
+    m_rootCard = Border();
+    m_rootCard.HorizontalAlignment(HorizontalAlignment::Stretch);
+    m_rootCard.CornerRadius(LiquidGlass::UniformRadius(24.0));
+    m_rootCard.Padding(Thickness{ 13.0, 13.0, 13.0, 13.0 });
+    m_rootCard.BorderThickness(LiquidGlass::UniformThickness(1.0));
+
+    m_rootStack = StackPanel();
+    m_rootStack.Orientation(Orientation::Vertical);
+    m_rootStack.HorizontalAlignment(HorizontalAlignment::Stretch);
+
+    m_headerHost = Grid();
+    m_headerHost.Margin(Thickness{ 2.0, 0.0, 2.0, 10.0 });
+    m_rootStack.Children().Append(m_headerHost);
+
+    m_instrumentHost = Grid();
+    m_instrumentHost.HorizontalAlignment(HorizontalAlignment::Stretch);
+    m_rootStack.Children().Append(m_instrumentHost);
+
+    m_micHost = Grid();
+    m_micHost.HorizontalAlignment(HorizontalAlignment::Stretch);
+    m_rootStack.Children().Append(m_micHost);
+
+    m_readoutHost = Grid();
+    m_readoutHost.HorizontalAlignment(HorizontalAlignment::Stretch);
+    m_rootStack.Children().Append(m_readoutHost);
+
+    m_rootCard.Child(m_rootStack);
+}
+
+void AudioMixerDeckControl::ApplyPalette(UiPalette const& palette)
+{
+    m_palette = palette;
+    if (m_rootCard)
+    {
+        LiquidGlass::ApplyAirCardPalette(m_rootCard, m_palette);
+    }
+    m_lastRenderSig.clear();
+    RebuildAll(true);
+}
+
+void AudioMixerDeckControl::SetPanelVisible(bool visible)
+{
+    if (m_panelVisible == visible) return;
+    m_panelVisible = visible;
+    UpdateCassetteTimerState();
+}
+
+void AudioMixerDeckControl::Update(TrayProtocol::Snapshot const& snap)
+{
+    m_snapshot = snap;
+    m_hasSnapshot = true;
+
+    if (m_viewMode != snap.audioViewMode)
+    {
+        m_viewMode = snap.audioViewMode;
+        m_tapeFlipped = false;
+        m_tapePickOutputId.clear();
+    }
+    m_micExpanded = snap.audioMicExpanded;
+    if (snap.audioFocusedOutputId[0] != '\0')
+    {
+        m_localFocusedOutputId = snap.audioFocusedOutputId;
+    }
+
+    if (m_anyTileDragging)
+    {
+        m_pendingUpdateAfterDrag = true;
+        return;
+    }
+
+    RebuildAll(false);
+}
+
+std::vector<int> AudioMixerDeckControl::CollectVisibleHostIndices() const
+{
+    std::vector<int> out;
+    int const hc = std::clamp(m_snapshot.audioHostCount, 0, TrayProtocol::MaxAudioHosts);
+    out.reserve(static_cast<size_t>(hc));
+    for (int i = 0; i < hc; ++i)
+    {
+        if (m_snapshot.audioHosts[i].online)
+        {
+            out.push_back(i);
+        }
+    }
+    if (out.empty())
+    {
+        for (int i = 0; i < hc; ++i)
+        {
+            out.push_back(i);
+        }
+    }
+    return out;
+}
+
+uint32_t AudioMixerDeckControl::ComputeVisibleHostMask(std::vector<int> const& visibleHosts) const noexcept
+{
+    uint32_t mask = 0u;
+    for (int idx : visibleHosts)
+    {
+        if (idx >= 0 && idx < 32)
+        {
+            mask |= (1u << static_cast<uint32_t>(idx));
+        }
+    }
+    return mask;
+}
+
+std::wstring AudioMixerDeckControl::HostDisplayShort(int hostIdx) const
+{
+    if (hostIdx < 0 || hostIdx >= TrayProtocol::MaxAudioHosts) return L"主机";
+    auto const& h = m_snapshot.audioHosts[hostIdx];
+    std::wstring s = Utf8ToWideLocal(h.shortName);
+    if (!s.empty()) return s;
+    s = Utf8ToWideLocal(h.name);
+    if (!s.empty()) return s;
+    return h.isLocal ? L"本机" : L"对端";
+}
+
+std::wstring AudioMixerDeckControl::HostDisplayFull(int hostIdx) const
+{
+    if (hostIdx < 0 || hostIdx >= TrayProtocol::MaxAudioHosts) return L"主机";
+    auto const& h = m_snapshot.audioHosts[hostIdx];
+    std::wstring s = Utf8ToWideLocal(h.name);
+    if (!s.empty()) return s;
+    return HostDisplayShort(hostIdx);
+}
+
+std::vector<AudioMixerDeckControl::HostOutputGroup> AudioMixerDeckControl::CollectGroupedOutputs() const
+{
+    std::vector<HostOutputGroup> groups;
+    int const outCount = std::clamp(m_snapshot.audioOutputCount, 0, TrayProtocol::MaxAudioOutputs);
+    int const hostCount = std::clamp(m_snapshot.audioHostCount, 0, TrayProtocol::MaxAudioHosts);
+
+    auto resolveHostTitle = [&](std::string const& hostId, char const* fallbackShort) -> std::wstring {
+        for (int i = 0; i < hostCount; ++i)
+        {
+            if (hostId == m_snapshot.audioHosts[i].hostId)
+            {
+                return HostDisplayFull(i);
+            }
+        }
+        std::wstring fb = Utf8ToWideLocal(fallbackShort);
+        return fb.empty() ? L"本机" : fb;
+    };
+
+    for (int i = 0; i < outCount; ++i)
+    {
+        auto const& o = m_snapshot.audioOutputs[i];
+        std::string hid(o.hostId);
+        if (groups.empty() || groups.back().hostId != hid)
+        {
+            HostOutputGroup g{};
+            g.hostId = hid;
+            g.hostTitle = resolveHostTitle(hid, o.hostShortName);
+            g.outputIndices.push_back(i);
+            groups.push_back(std::move(g));
+        }
+        else
+        {
+            groups.back().outputIndices.push_back(i);
+        }
+    }
+    return groups;
+}
+
+int AudioMixerDeckControl::ResolveFocusedOutputIndex() const noexcept
+{
+    int const outCount = std::clamp(m_snapshot.audioOutputCount, 0, TrayProtocol::MaxAudioOutputs);
+    if (outCount <= 0) return -1;
+
+    if (!m_localFocusedOutputId.empty())
+    {
+        for (int i = 0; i < outCount; ++i)
+        {
+            if (m_localFocusedOutputId == m_snapshot.audioOutputs[i].globalId)
+            {
+                return i;
+            }
+        }
+    }
+    return 0;
+}
+
+int AudioMixerDeckControl::HostGain(int hostIdx) const noexcept
+{
+    if (hostIdx < 0 || hostIdx >= TrayProtocol::MaxAudioHosts) return 0;
+    auto const& h = m_snapshot.audioHosts[hostIdx];
+    if (!h.online || h.muted) return 0;
+    return std::clamp(h.volume, 0, 100);
+}
+
+int AudioMixerDeckControl::OutputGain(int outIdx) const noexcept
+{
+    if (outIdx < 0 || outIdx >= TrayProtocol::MaxAudioOutputs) return 0;
+    auto const& o = m_snapshot.audioOutputs[outIdx];
+    if (!o.online || o.muted || o.suspendedByDisconnect) return 0;
+    return std::clamp(o.volume, 0, 100);
+}
+
+int AudioMixerDeckControl::EffectiveVolume(int outIdx, int hostIdx) const noexcept
+{
+    if (outIdx < 0 || outIdx >= TrayProtocol::MaxAudioOutputs) return 0;
+    if (hostIdx < 0 || hostIdx >= TrayProtocol::MaxAudioHosts) return 0;
+    auto const& o = m_snapshot.audioOutputs[outIdx];
+    uint32_t const bit = (1u << static_cast<uint32_t>(hostIdx));
+    if ((o.routedHostsMask & bit) == 0u) return 0;
+    int const hg = HostGain(hostIdx);
+    int const og = OutputGain(outIdx);
+    if (hg <= 0 || og <= 0) return 0;
+    return static_cast<int>(std::lround(static_cast<double>(hg * og) / 100.0));
+}
+
+bool AudioMixerDeckControl::IsOutputLive(int outIdx, std::vector<int> const& visibleHosts) const noexcept
+{
+    for (int hi : visibleHosts)
+    {
+        if (EffectiveVolume(outIdx, hi) > 0) return true;
+    }
+    return false;
+}
+
+int AudioMixerDeckControl::CountActiveOutputs(std::vector<int> const& visibleHosts) const noexcept
+{
+    int const outCount = std::clamp(m_snapshot.audioOutputCount, 0, TrayProtocol::MaxAudioOutputs);
+    int count = 0;
+    for (int i = 0; i < outCount; ++i)
+    {
+        if (IsOutputLive(i, visibleHosts)) ++count;
+    }
+    return count;
+}
+
+std::wstring AudioMixerDeckControl::JoinedRoutedHosts(
+    uint32_t mask,
+    std::vector<int> const& visibleHosts,
+    wchar_t const* sep) const
+{
+    std::wstring out;
+    for (int hi : visibleHosts)
+    {
+        uint32_t const bit = (1u << static_cast<uint32_t>(hi));
+        if ((mask & bit) != 0u)
+        {
+            if (!out.empty()) out += sep;
+            out += HostDisplayShort(hi);
+        }
+    }
+    return out;
+}
+
 void AudioMixerDeckControl::EmitAudioCommand(
     TrayProtocol::AudioUiOp op,
     std::string const& targetId,
+    std::string const& secondaryId,
     int value,
     bool isPreview)
 {
@@ -306,1691 +688,517 @@ void AudioMixerDeckControl::EmitAudioCommand(
     payload.op = op;
     payload.value = value;
     payload.isPreview = isPreview;
-    size_t const copyLen = std::min(targetId.size(), std::size(payload.targetId) - 1);
-    if (copyLen > 0)
+    if (!targetId.empty())
     {
-        std::memcpy(payload.targetId, targetId.data(), copyLen);
+        size_t const n = std::min(targetId.size(), std::size(payload.targetId) - 1);
+        std::memcpy(payload.targetId, targetId.data(), n);
+        payload.targetId[n] = '\0';
     }
-    payload.targetId[copyLen] = '\0';
+    if (!secondaryId.empty())
+    {
+        size_t const n = std::min(secondaryId.size(), std::size(payload.secondaryId) - 1);
+        std::memcpy(payload.secondaryId, secondaryId.data(), n);
+        payload.secondaryId[n] = '\0';
+    }
     m_sendAudio(payload);
 }
 
-void AudioMixerDeckControl::BuildUi()
+std::string AudioMixerDeckControl::ComputeRenderSignature() const
 {
-    m_rootCard = Border();
-    m_rootCard.Width(kDeckCardWidth);
-    m_rootCard.CornerRadius(LiquidGlass::UniformRadius(kDeckCardRadius));
-    m_rootCard.Padding(LiquidGlass::UniformThickness(kDeckCardPadding));
-    m_rootCard.BorderThickness(LiquidGlass::UniformThickness(0.5));
-
-    StackPanel cardStack;
-    cardStack.Spacing(8.0);
-
-    // 三栏水平轨道（固定高 312 DIP，净宽 324 = 310 + 7*2）
-    m_columnsGrid = Grid();
-    m_columnsGrid.Height(kDeckColumnsHeight);
-    m_columnsGrid.Width(kDeckCardWidth - kDeckCardPadding * 2.0);
-
-    for (int i = 0; i < 3; ++i)
-    {
-        m_colDefs[static_cast<size_t>(i)] = ColumnDefinition();
-        m_colDefs[static_cast<size_t>(i)].Width(GridLength{ m_colCurrentW[static_cast<size_t>(i)], GridUnitType::Pixel });
-        m_columnsGrid.ColumnDefinitions().Append(m_colDefs[static_cast<size_t>(i)]);
-        if (i < 2)
-        {
-            ColumnDefinition gap;
-            gap.Width(GridLength{ kDeckColumnGap, GridUnitType::Pixel });
-            m_columnsGrid.ColumnDefinitions().Append(gap);
-        }
-    }
-
-    for (int col = 0; col < 3; ++col)
-    {
-        auto& colBorder = m_colBorders[static_cast<size_t>(col)];
-        colBorder = Border();
-        colBorder.CornerRadius(LiquidGlass::UniformRadius(16.0));
-        colBorder.BorderThickness(LiquidGlass::UniformThickness(1.0));
-        AttachBoundsClip(colBorder);
-
-        Grid colRoot;
-        colRoot.HorizontalAlignment(HorizontalAlignment::Stretch);
-        colRoot.VerticalAlignment(VerticalAlignment::Stretch);
-
-        m_collapsedViews[static_cast<size_t>(col)] = Grid();
-        m_expandedViews[static_cast<size_t>(col)] = Grid();
-
-        BuildCollapsedPillar(col);
-        colRoot.Children().Append(m_collapsedViews[static_cast<size_t>(col)]);
-        colRoot.Children().Append(m_expandedViews[static_cast<size_t>(col)]);
-        colBorder.Child(colRoot);
-
-        // 闭合态悬停高亮
-        colBorder.PointerEntered([this, alive = m_alive, col](auto const&, auto const&) {
-            if (!*alive) return;
-            m_colHovered[static_cast<size_t>(col)] = true;
-            RefreshColumnChrome();
-        });
-        colBorder.PointerExited([this, alive = m_alive, col](auto const&, auto const&) {
-            if (!*alive) return;
-            m_colHovered[static_cast<size_t>(col)] = false;
-            RefreshColumnChrome();
-        });
-
-        Grid::SetColumn(colBorder, col * 2);
-        m_columnsGrid.Children().Append(colBorder);
-    }
-
-    BuildMicExpandedBody();
-    BuildHostsExpandedBody();
-    BuildOutputsExpandedBody();
-
-    cardStack.Children().Append(m_columnsGrid);
-
-    // 底部 14 DIP 极简手势提示条
-    Grid footerRow;
-    footerRow.Height(14.0);
-    footerRow.Padding(Thickness{ 4.0, 0.0, 4.0, 0.0 });
-    AddCol(footerRow, GridUnitType::Star, 1.0);
-    AddCol(footerRow, GridUnitType::Auto, 0.0);
-
-    m_footerLeftText = TextBlock();
-    m_footerLeftText.Text(L"点栏顶图标展开/折叠");
-    m_footerLeftText.FontSize(10.5);
-    m_footerLeftText.VerticalAlignment(VerticalAlignment::Center);
-    Grid::SetColumn(m_footerLeftText, 0);
-    footerRow.Children().Append(m_footerLeftText);
-
-    m_footerRightText = TextBlock();
-    m_footerRightText.Text(L"单击静音 · 按住横拖调音量");
-    m_footerRightText.FontSize(10.5);
-    m_footerRightText.VerticalAlignment(VerticalAlignment::Center);
-    m_footerRightText.HorizontalAlignment(HorizontalAlignment::Right);
-    Grid::SetColumn(m_footerRightText, 1);
-    footerRow.Children().Append(m_footerRightText);
-
-    cardStack.Children().Append(footerRow);
-    m_rootCard.Child(cardStack);
-}
-
-void AudioMixerDeckControl::BuildCollapsedPillar(int colIndex)
-{
-    auto const idx = static_cast<size_t>(colIndex);
-    Grid& pillar = m_collapsedViews[idx];
-    pillar.Padding(Thickness{ 4.0, 10.0, 4.0, 10.0 });
-    pillar.Background(Ui::Brush(Ui::Rgba(0, 0, 0, 0)));
-
-    AddRow(pillar, GridUnitType::Auto, 0.0); // 0: 26x26 图标井
-    AddRow(pillar, GridUnitType::Auto, 0.0); // 1: 状态点阵列
-    AddRow(pillar, GridUnitType::Star, 1.0); // 2: 竖向水位柱
-    AddRow(pillar, GridUnitType::Auto, 0.0); // 3: 底部摘要数字
-
-    Border iconWell;
-    iconWell.Width(26.0);
-    iconWell.Height(26.0);
-    iconWell.CornerRadius(LiquidGlass::UniformRadius(8.0));
-    iconWell.HorizontalAlignment(HorizontalAlignment::Center);
-    iconWell.Margin(Thickness{ 0.0, 0.0, 0.0, 10.0 });
-
-    FontIcon icon;
-    icon.FontFamily(LiquidGlass::IconFontFamily());
-    icon.Glyph(colIndex == 0 ? kGlyphMic : (colIndex == 1 ? kGlyphComputer : kGlyphSpeaker));
-    icon.FontSize(13.0);
-    icon.HorizontalAlignment(HorizontalAlignment::Center);
-    icon.VerticalAlignment(VerticalAlignment::Center);
-    iconWell.Child(icon);
-
-    m_collapsedIconWells[idx] = iconWell;
-    m_collapsedIcons[idx] = icon;
-    Grid::SetRow(iconWell, 0);
-    pillar.Children().Append(iconWell);
-
-    StackPanel dots;
-    dots.Orientation(Orientation::Vertical);
-    dots.Spacing(4.0);
-    dots.HorizontalAlignment(HorizontalAlignment::Center);
-    dots.Margin(Thickness{ 0.0, 0.0, 0.0, 8.0 });
-    m_collapsedDotsPanels[idx] = dots;
-    Grid::SetRow(dots, 1);
-    pillar.Children().Append(dots);
-
-    Border meterTrack;
-    meterTrack.Width(8.0);
-    meterTrack.MaxHeight(120.0);
-    meterTrack.CornerRadius(LiquidGlass::UniformRadius(4.0));
-    meterTrack.HorizontalAlignment(HorizontalAlignment::Center);
-    meterTrack.VerticalAlignment(VerticalAlignment::Stretch);
-    meterTrack.Margin(Thickness{ 0.0, 2.0, 0.0, 8.0 });
-
-    Grid meterInner;
-    meterInner.VerticalAlignment(VerticalAlignment::Stretch);
-    Border meterFill;
-    meterFill.Width(8.0);
-    meterFill.Height(0.0);
-    meterFill.CornerRadius(LiquidGlass::UniformRadius(4.0));
-    meterFill.VerticalAlignment(VerticalAlignment::Bottom);
-    meterInner.Children().Append(meterFill);
-    meterTrack.Child(meterInner);
-
-    m_collapsedMeterTracks[idx] = meterTrack;
-    m_collapsedMeterFills[idx] = meterFill;
-    Grid::SetRow(meterTrack, 2);
-    pillar.Children().Append(meterTrack);
-
-    TextBlock summary;
-    summary.FontSize(10.5);
-    summary.FontWeight(FontWeights::SemiBold());
-    summary.HorizontalAlignment(HorizontalAlignment::Center);
-    summary.TextAlignment(TextAlignment::Center);
-    LiquidGlass::SetTabularDigits(summary);
-    summary.Text(colIndex == 0 ? L"70%" : (colIndex == 1 ? L"1/1" : L"0 路"));
-    m_collapsedSummaryTexts[idx] = summary;
-    Grid::SetRow(summary, 3);
-    pillar.Children().Append(summary);
-
-    // 整柱点击展开
-    auto pressed = std::make_shared<bool>(false);
-    auto weakPillar = winrt::make_weak(pillar);
-    pillar.PointerPressed([alive = m_alive, pressed, weakPillar](auto const&, PointerRoutedEventArgs const& args) {
-        if (!*alive) return;
-        auto strong = weakPillar.get();
-        if (!strong || !LiquidGlass::Detail::IsPrimaryPointerPress(args, strong)) return;
-        *pressed = true;
-        strong.CapturePointer(args.Pointer());
-        args.Handled(true);
-    });
-    pillar.PointerReleased([this, alive = m_alive, pressed, weakPillar, colIndex](auto const&, PointerRoutedEventArgs const& args) {
-        if (!*alive) return;
-        auto strong = weakPillar.get();
-        if (!strong || !*pressed) return;
-        *pressed = false;
-        strong.ReleasePointerCapture(args.Pointer());
-        bool const inside = LiquidGlass::Detail::IsPointerInside(args, strong);
-        args.Handled(true);
-        if (inside)
-        {
-            SetExpandedColumn(colIndex, true);
-        }
-    });
-    auto cancel = [alive = m_alive, pressed](auto const&, auto const&) {
-        if (!*alive) return;
-        *pressed = false;
-    };
-    pillar.PointerCanceled(cancel);
-    pillar.PointerCaptureLost(cancel);
-}
-
-void AudioMixerDeckControl::BuildMicExpandedBody()
-{
-    Grid& root = m_expandedViews[0];
-    root.Padding(Thickness{ 9.0, 10.0, 9.0, 9.0 });
-    AddRow(root, GridUnitType::Auto, 0.0); // 0: ColHead
-    AddRow(root, GridUnitType::Star, 1.0); // 1: MicExpandedShell
-
-    // 栏头
-    Grid head;
-    head.MinHeight(26.0);
-    head.Margin(Thickness{ 0.0, 0.0, 0.0, 8.0 });
-    AddCol(head, GridUnitType::Star, 1.0);
-    AddCol(head, GridUnitType::Auto, 0.0);
-
-    Border headLeftClick;
-    headLeftClick.Background(Ui::Brush(Ui::Rgba(0, 0, 0, 0)));
-    StackPanel headLeft;
-    headLeft.Orientation(Orientation::Horizontal);
-    headLeft.Spacing(6.0);
-    headLeft.VerticalAlignment(VerticalAlignment::Center);
-    headLeft.IsHitTestVisible(false);
-
-    Border iconWell;
-    iconWell.Width(26.0);
-    iconWell.Height(26.0);
-    iconWell.CornerRadius(LiquidGlass::UniformRadius(8.0));
-    FontIcon icon;
-    icon.FontFamily(LiquidGlass::IconFontFamily());
-    icon.Glyph(kGlyphMic);
-    icon.FontSize(13.0);
-    icon.HorizontalAlignment(HorizontalAlignment::Center);
-    icon.VerticalAlignment(VerticalAlignment::Center);
-    iconWell.Child(icon);
-    m_expandedIconWells[0] = iconWell;
-    m_expandedIcons[0] = icon;
-    headLeft.Children().Append(iconWell);
-
-    TextBlock title;
-    title.Text(L"麦克风");
-    title.FontSize(12.5);
-    title.FontWeight(FontWeights::SemiBold());
-    title.VerticalAlignment(VerticalAlignment::Center);
-    m_expandedTitles[0] = title;
-    headLeft.Children().Append(title);
-
-    headLeftClick.Child(headLeft);
-    BindSimpleClick(headLeftClick, m_alive, [this] { SetExpandedColumn(-1, true); });
-    Grid::SetColumn(headLeftClick, 0);
-    head.Children().Append(headLeftClick);
-
-    m_micActionPill = Border();
-    m_micActionPill.CornerRadius(LiquidGlass::UniformRadius(999.0));
-    m_micActionPill.Padding(Thickness{ 8.0, 3.0, 8.0, 3.0 });
-    m_micActionPill.VerticalAlignment(VerticalAlignment::Center);
-
-    m_micActionPillText = TextBlock();
-    m_micActionPillText.Text(L"换麦");
-    m_micActionPillText.FontSize(10.5);
-    m_micActionPillText.FontWeight(FontWeights::SemiBold());
-    m_micActionPillText.IsHitTestVisible(false);
-    m_micActionPill.Child(m_micActionPillText);
-
-    BindSimpleClick(m_micActionPill, m_alive, [this] {
-        SetMicRevealed(!m_micRevealed, true);
-    });
-    Grid::SetColumn(m_micActionPill, 1);
-    head.Children().Append(m_micActionPill);
-
-    Grid::SetRow(head, 0);
-    root.Children().Append(head);
-
-    // 持久化双层揭幕舞台（MicExpandedShell）
-    Grid shell;
-    AddRow(shell, GridUnitType::Auto, 0.0); // 0: MicPinnedSlot
-    AddRow(shell, GridUnitType::Star, 1.0); // 1: MicStage
-
-    m_micPinnedSlot = Border();
-    m_micPinnedSlot.Margin(Thickness{ 0.0, 0.0, 0.0, 8.0 });
-    Grid::SetRow(m_micPinnedSlot, 0);
-    shell.Children().Append(m_micPinnedSlot);
-
-    m_micStageClip = Border();
-    m_micStageClip.CornerRadius(LiquidGlass::UniformRadius(12.0));
-    AttachBoundsClip(m_micStageClip);
-
-    m_micStage = Grid();
-    m_micStage.HorizontalAlignment(HorizontalAlignment::Stretch);
-    m_micStage.VerticalAlignment(VerticalAlignment::Stretch);
-
-    // 底层：接收电脑 2 列静态网格（底部留 36 DIP Padding 防把手遮挡）
-    ScrollViewer hostsScroller;
-    hostsScroller.VerticalScrollMode(ScrollMode::Auto);
-    hostsScroller.VerticalScrollBarVisibility(ScrollBarVisibility::Hidden);
-    hostsScroller.HorizontalScrollMode(ScrollMode::Disabled);
-    hostsScroller.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
-
-    StackPanel hostsLayer;
-    hostsLayer.Spacing(6.0);
-    hostsLayer.Padding(Thickness{ 0.0, 0.0, 0.0, 36.0 });
-
-    Grid recvHeader;
-    AddCol(recvHeader, GridUnitType::Star, 1.0);
-    AddCol(recvHeader, GridUnitType::Auto, 0.0);
-
-    m_micReceiversHeaderText = TextBlock();
-    m_micReceiversHeaderText.Text(L"收音送往电脑（可多选）");
-    m_micReceiversHeaderText.FontSize(10.5);
-    m_micReceiversHeaderText.FontWeight(FontWeights::Medium());
-    Grid::SetColumn(m_micReceiversHeaderText, 0);
-    recvHeader.Children().Append(m_micReceiversHeaderText);
-
-    m_micReceiversCountText = TextBlock();
-    m_micReceiversCountText.Text(L"0/0");
-    m_micReceiversCountText.FontSize(10.5);
-    m_micReceiversCountText.FontWeight(FontWeights::SemiBold());
-    LiquidGlass::SetTabularDigits(m_micReceiversCountText);
-    Grid::SetColumn(m_micReceiversCountText, 1);
-    recvHeader.Children().Append(m_micReceiversCountText);
-    hostsLayer.Children().Append(recvHeader);
-
-    m_micReceiversGrid = Grid();
-    m_micReceiversGrid.ColumnSpacing(6.0);
-    m_micReceiversGrid.RowSpacing(6.0);
-    AddCol(m_micReceiversGrid, GridUnitType::Star, 1.0);
-    AddCol(m_micReceiversGrid, GridUnitType::Star, 1.0);
-    hostsLayer.Children().Append(m_micReceiversGrid);
-
-    hostsScroller.Content(hostsLayer);
-    m_micStage.Children().Append(hostsScroller);
-
-    // 上层：OtherMicsCurtain（TranslateTransform 滑动帘幕）
-    m_otherMicsCurtain = Border();
-    m_otherMicsCurtain.CornerRadius(LiquidGlass::UniformRadius(12.0));
-    m_otherMicsCurtain.BorderThickness(LiquidGlass::UniformThickness(1.0));
-    m_otherMicsCurtain.HorizontalAlignment(HorizontalAlignment::Stretch);
-    m_otherMicsCurtain.VerticalAlignment(VerticalAlignment::Stretch);
-    m_curtainTransform = TranslateTransform();
-    m_otherMicsCurtain.RenderTransform(m_curtainTransform);
-
-    Grid curtainGrid;
-    AddRow(curtainGrid, GridUnitType::Auto, 0.0); // 0: 30 DIP 把手
-    AddRow(curtainGrid, GridUnitType::Star, 1.0); // 1: 全网麦克风列表
-
-    m_curtainHandle = Border();
-    m_curtainHandle.Height(kCurtainHandleHeight);
-    m_curtainHandle.Padding(Thickness{ 8.0, 0.0, 8.0, 0.0 });
-    m_curtainHandleText = TextBlock();
-    m_curtainHandleText.Text(L"当前仅 1 个可用麦克风");
-    m_curtainHandleText.FontSize(10.5);
-    m_curtainHandleText.FontWeight(FontWeights::SemiBold());
-    m_curtainHandleText.HorizontalAlignment(HorizontalAlignment::Center);
-    m_curtainHandleText.VerticalAlignment(VerticalAlignment::Center);
-    m_curtainHandleText.IsHitTestVisible(false);
-    m_curtainHandle.Child(m_curtainHandleText);
-
-    BindSimpleClick(m_curtainHandle, m_alive, [this] {
-        if (m_micRevealed)
-        {
-            SetMicRevealed(false, true);
-        }
-        else
-        {
-            SetMicRevealed(true, true);
-        }
-    });
-    Grid::SetRow(m_curtainHandle, 0);
-    curtainGrid.Children().Append(m_curtainHandle);
-
-    ScrollViewer micsScroller;
-    micsScroller.VerticalScrollMode(ScrollMode::Auto);
-    micsScroller.VerticalScrollBarVisibility(ScrollBarVisibility::Hidden);
-    micsScroller.HorizontalScrollMode(ScrollMode::Disabled);
-    micsScroller.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
-    micsScroller.Padding(Thickness{ 4.0, 4.0, 4.0, 6.0 });
-
-    m_curtainMicsList = StackPanel();
-    m_curtainMicsList.Spacing(6.0);
-    micsScroller.Content(m_curtainMicsList);
-    Grid::SetRow(micsScroller, 1);
-    curtainGrid.Children().Append(micsScroller);
-
-    m_otherMicsCurtain.Child(curtainGrid);
-    m_micStage.Children().Append(m_otherMicsCurtain);
-
-    m_micStage.SizeChanged([this, alive = m_alive](auto const&, SizeChangedEventArgs const& args) {
-        if (!*alive) return;
-        double const h = static_cast<double>(args.NewSize().Height);
-        if (h > 40.0 && std::fabs(h - m_micStageHeight) > 0.5)
-        {
-            m_micStageHeight = h;
-            if (!m_curtainAnimTimer || !m_curtainAnimTimer.IsRunning())
-            {
-                UpdateCurtainPositionImmediate();
-            }
-        }
-    });
-
-    m_micStageClip.Child(m_micStage);
-    Grid::SetRow(m_micStageClip, 1);
-    shell.Children().Append(m_micStageClip);
-
-    Grid::SetRow(shell, 1);
-    root.Children().Append(shell);
-}
-
-void AudioMixerDeckControl::BuildHostsExpandedBody()
-{
-    Grid& root = m_expandedViews[1];
-    root.Padding(Thickness{ 9.0, 10.0, 9.0, 9.0 });
-    AddRow(root, GridUnitType::Auto, 0.0);
-    AddRow(root, GridUnitType::Star, 1.0);
-
-    Grid head;
-    head.MinHeight(26.0);
-    head.Margin(Thickness{ 0.0, 0.0, 0.0, 8.0 });
-    AddCol(head, GridUnitType::Star, 1.0);
-    AddCol(head, GridUnitType::Auto, 0.0);
-
-    Border headLeftClick;
-    headLeftClick.Background(Ui::Brush(Ui::Rgba(0, 0, 0, 0)));
-    StackPanel headLeft;
-    headLeft.Orientation(Orientation::Horizontal);
-    headLeft.Spacing(6.0);
-    headLeft.VerticalAlignment(VerticalAlignment::Center);
-    headLeft.IsHitTestVisible(false);
-
-    Border iconWell;
-    iconWell.Width(26.0);
-    iconWell.Height(26.0);
-    iconWell.CornerRadius(LiquidGlass::UniformRadius(8.0));
-    FontIcon icon;
-    icon.FontFamily(LiquidGlass::IconFontFamily());
-    icon.Glyph(kGlyphComputer);
-    icon.FontSize(13.0);
-    icon.HorizontalAlignment(HorizontalAlignment::Center);
-    icon.VerticalAlignment(VerticalAlignment::Center);
-    iconWell.Child(icon);
-    m_expandedIconWells[1] = iconWell;
-    m_expandedIcons[1] = icon;
-    headLeft.Children().Append(iconWell);
-
-    TextBlock title;
-    title.Text(L"电脑音源");
-    title.FontSize(12.5);
-    title.FontWeight(FontWeights::SemiBold());
-    title.VerticalAlignment(VerticalAlignment::Center);
-    m_expandedTitles[1] = title;
-    headLeft.Children().Append(title);
-
-    headLeftClick.Child(headLeft);
-    BindSimpleClick(headLeftClick, m_alive, [this] { SetExpandedColumn(-1, true); });
-    Grid::SetColumn(headLeftClick, 0);
-    head.Children().Append(headLeftClick);
-
-    m_hostsActionPill = Border();
-    m_hostsActionPill.CornerRadius(LiquidGlass::UniformRadius(999.0));
-    m_hostsActionPill.Padding(Thickness{ 8.0, 3.0, 8.0, 3.0 });
-    m_hostsActionPill.VerticalAlignment(VerticalAlignment::Center);
-
-    m_hostsActionPillText = TextBlock();
-    m_hostsActionPillText.Text(L"全关");
-    m_hostsActionPillText.FontSize(10.5);
-    m_hostsActionPillText.FontWeight(FontWeights::SemiBold());
-    m_hostsActionPillText.IsHitTestVisible(false);
-    m_hostsActionPill.Child(m_hostsActionPillText);
-
-    BindSimpleClick(m_hostsActionPill, m_alive, [this] {
-        if (m_sendScalar)
-        {
-            m_sendScalar(TrayProtocol::Command::ToggleAllAudioHosts, 0);
-        }
-    });
-    Grid::SetColumn(m_hostsActionPill, 1);
-    head.Children().Append(m_hostsActionPill);
-
-    Grid::SetRow(head, 0);
-    root.Children().Append(head);
-
-    ScrollViewer scroller;
-    scroller.VerticalScrollMode(ScrollMode::Auto);
-    scroller.VerticalScrollBarVisibility(ScrollBarVisibility::Hidden);
-    scroller.HorizontalScrollMode(ScrollMode::Disabled);
-    scroller.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
-
-    m_hostsList = StackPanel();
-    m_hostsList.Spacing(6.0);
-    scroller.Content(m_hostsList);
-
-    Grid::SetRow(scroller, 1);
-    root.Children().Append(scroller);
-}
-
-void AudioMixerDeckControl::BuildOutputsExpandedBody()
-{
-    Grid& root = m_expandedViews[2];
-    root.Padding(Thickness{ 9.0, 10.0, 9.0, 9.0 });
-    AddRow(root, GridUnitType::Auto, 0.0);
-    AddRow(root, GridUnitType::Star, 1.0);
-
-    Grid head;
-    head.MinHeight(26.0);
-    head.Margin(Thickness{ 0.0, 0.0, 0.0, 8.0 });
-    AddCol(head, GridUnitType::Star, 1.0);
-    AddCol(head, GridUnitType::Auto, 0.0);
-
-    Border headLeftClick;
-    headLeftClick.Background(Ui::Brush(Ui::Rgba(0, 0, 0, 0)));
-    StackPanel headLeft;
-    headLeft.Orientation(Orientation::Horizontal);
-    headLeft.Spacing(6.0);
-    headLeft.VerticalAlignment(VerticalAlignment::Center);
-    headLeft.IsHitTestVisible(false);
-
-    Border iconWell;
-    iconWell.Width(26.0);
-    iconWell.Height(26.0);
-    iconWell.CornerRadius(LiquidGlass::UniformRadius(8.0));
-    FontIcon icon;
-    icon.FontFamily(LiquidGlass::IconFontFamily());
-    icon.Glyph(kGlyphSpeaker);
-    icon.FontSize(13.0);
-    icon.HorizontalAlignment(HorizontalAlignment::Center);
-    icon.VerticalAlignment(VerticalAlignment::Center);
-    iconWell.Child(icon);
-    m_expandedIconWells[2] = iconWell;
-    m_expandedIcons[2] = icon;
-    headLeft.Children().Append(iconWell);
-
-    TextBlock title;
-    title.Text(L"发声设备");
-    title.FontSize(12.5);
-    title.FontWeight(FontWeights::SemiBold());
-    title.VerticalAlignment(VerticalAlignment::Center);
-    m_expandedTitles[2] = title;
-    headLeft.Children().Append(title);
-
-    headLeftClick.Child(headLeft);
-    BindSimpleClick(headLeftClick, m_alive, [this] { SetExpandedColumn(-1, true); });
-    Grid::SetColumn(headLeftClick, 0);
-    head.Children().Append(headLeftClick);
-
-    m_outputsCountPill = Border();
-    m_outputsCountPill.CornerRadius(LiquidGlass::UniformRadius(999.0));
-    m_outputsCountPill.Padding(Thickness{ 8.0, 3.0, 8.0, 3.0 });
-    m_outputsCountPill.VerticalAlignment(VerticalAlignment::Center);
-
-    m_outputsCountPillText = TextBlock();
-    m_outputsCountPillText.Text(L"多选 · 0");
-    m_outputsCountPillText.FontSize(10.5);
-    m_outputsCountPillText.FontWeight(FontWeights::SemiBold());
-    LiquidGlass::SetTabularDigits(m_outputsCountPillText);
-    m_outputsCountPill.Child(m_outputsCountPillText);
-    Grid::SetColumn(m_outputsCountPill, 1);
-    head.Children().Append(m_outputsCountPill);
-
-    Grid::SetRow(head, 0);
-    root.Children().Append(head);
-
-    ScrollViewer scroller;
-    scroller.VerticalScrollMode(ScrollMode::Auto);
-    scroller.VerticalScrollBarVisibility(ScrollBarVisibility::Hidden);
-    scroller.HorizontalScrollMode(ScrollMode::Disabled);
-    scroller.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
-
-    m_outputsList = StackPanel();
-    m_outputsList.Spacing(6.0);
-    scroller.Content(m_outputsList);
-
-    Grid::SetRow(scroller, 1);
-    root.Children().Append(scroller);
-}
-
-void AudioMixerDeckControl::SetExpandedColumn(int colIndex, bool notifyHost)
-{
-    int const clamped = (colIndex < -1 || colIndex > 2) ? 0 : colIndex;
-    if (clamped == m_expandedCol)
-    {
-        return;
-    }
-    m_expandedCol = clamped;
-    if (notifyHost && m_sendScalar)
-    {
-        m_sendScalar(TrayProtocol::Command::SetAudioExpandedColumn, m_expandedCol);
-    }
-
-    for (int i = 0; i < 3; ++i)
-    {
-        if (m_expandedCol < 0)
-        {
-            m_colTargetW[static_cast<size_t>(i)] = kAllClosedColWidth;
-        }
-        else
-        {
-            m_colTargetW[static_cast<size_t>(i)] = (i == m_expandedCol) ? kExpandedColWidth : kCollapsedColWidth;
-        }
-    }
-
-    RefreshColumnChrome();
-    if (AnimationsEnabled())
-    {
-        StartColumnWidthAnimation();
-    }
-    else
-    {
-        UpdateColumnLayoutImmediate();
-    }
-}
-
-void AudioMixerDeckControl::SetMicRevealed(bool revealed, bool animate)
-{
-    m_micRevealed = revealed;
-    if (m_micPinnedSlot)
-    {
-        m_micPinnedSlot.Visibility(m_micRevealed ? Visibility::Visible : Visibility::Collapsed);
-    }
-    if (m_micActionPillText)
-    {
-        m_micActionPillText.Text(m_micRevealed ? L"换麦" : L"返回");
-    }
-    RefreshColumnChrome();
-
-    if (animate && AnimationsEnabled())
-    {
-        StartCurtainAnimation();
-    }
-    else
-    {
-        UpdateCurtainPositionImmediate();
-    }
-}
-
-void AudioMixerDeckControl::UpdateColumnLayoutImmediate()
-{
-    if (m_colAnimTimer)
-    {
-        m_colAnimTimer.Stop();
-    }
-    for (int i = 0; i < 3; ++i)
-    {
-        double const w = (m_expandedCol < 0)
-            ? kAllClosedColWidth
-            : ((i == m_expandedCol) ? kExpandedColWidth : kCollapsedColWidth);
-        m_colStartW[static_cast<size_t>(i)] = w;
-        m_colCurrentW[static_cast<size_t>(i)] = w;
-        m_colTargetW[static_cast<size_t>(i)] = w;
-        if (m_colDefs[static_cast<size_t>(i)])
-        {
-            m_colDefs[static_cast<size_t>(i)].Width(GridLength{ w, GridUnitType::Pixel });
-        }
-    }
-    RefreshColumnChrome();
-}
-
-void AudioMixerDeckControl::StartColumnWidthAnimation()
-{
-    auto dq = DispatcherQueue::GetForCurrentThread();
-    if (!dq)
-    {
-        UpdateColumnLayoutImmediate();
-        return;
-    }
-
-    m_colStartW = m_colCurrentW;
-    m_colAnimStart = std::chrono::steady_clock::now();
-
-    if (!m_colAnimTimer)
-    {
-        m_colAnimTimer = dq.CreateTimer();
-        m_colAnimTimer.Interval(std::chrono::milliseconds(8)); // ~120Hz
-        m_colAnimTimer.IsRepeating(true);
-        m_colAnimTimer.Tick([this, alive = m_alive](auto const&, auto const&) {
-            if (!*alive) return;
-            auto const elapsedMs = std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - m_colAnimStart).count();
-            double const t = std::clamp(elapsedMs / kColAnimDurationMs, 0.0, 1.0);
-            double const e = EvalEaseOutCubicBezier(t);
-            for (int i = 0; i < 3; ++i)
-            {
-                auto const idx = static_cast<size_t>(i);
-                double const w = m_colStartW[idx] + (m_colTargetW[idx] - m_colStartW[idx]) * e;
-                m_colCurrentW[idx] = w;
-                if (m_colDefs[idx])
-                {
-                    m_colDefs[idx].Width(GridLength{ w, GridUnitType::Pixel });
-                }
-            }
-            if (t >= 1.0 && m_colAnimTimer)
-            {
-                m_colAnimTimer.Stop();
-            }
-        });
-    }
-    m_colAnimTimer.Start();
-}
-
-void AudioMixerDeckControl::UpdateCurtainPositionImmediate()
-{
-    if (m_curtainAnimTimer)
-    {
-        m_curtainAnimTimer.Stop();
-    }
-    double const targetY = m_micRevealed ? std::max(0.0, m_micStageHeight - kCurtainHandleHeight) : 0.0;
-    m_curtainStartY = targetY;
-    m_curtainCurrentY = targetY;
-    m_curtainTargetY = targetY;
-    if (m_curtainTransform)
-    {
-        m_curtainTransform.Y(targetY);
-    }
-}
-
-void AudioMixerDeckControl::StartCurtainAnimation()
-{
-    auto dq = DispatcherQueue::GetForCurrentThread();
-    if (!dq || !m_curtainTransform)
-    {
-        UpdateCurtainPositionImmediate();
-        return;
-    }
-
-    m_curtainStartY = m_curtainCurrentY;
-    m_curtainTargetY = m_micRevealed ? std::max(0.0, m_micStageHeight - kCurtainHandleHeight) : 0.0;
-    m_curtainAnimStart = std::chrono::steady_clock::now();
-
-    if (!m_curtainAnimTimer)
-    {
-        m_curtainAnimTimer = dq.CreateTimer();
-        m_curtainAnimTimer.Interval(std::chrono::milliseconds(8));
-        m_curtainAnimTimer.IsRepeating(true);
-        m_curtainAnimTimer.Tick([this, alive = m_alive](auto const&, auto const&) {
-            if (!*alive || !m_curtainTransform) return;
-            auto const elapsedMs = std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - m_curtainAnimStart).count();
-            double const t = std::clamp(elapsedMs / kCurtainAnimDurationMs, 0.0, 1.0);
-            double const e = EvalEaseOutCubicBezier(t);
-            m_curtainCurrentY = m_curtainStartY + (m_curtainTargetY - m_curtainStartY) * e;
-            m_curtainTransform.Y(m_curtainCurrentY);
-            if (t >= 1.0 && m_curtainAnimTimer)
-            {
-                m_curtainAnimTimer.Stop();
-            }
-        });
-    }
-    m_curtainAnimTimer.Start();
-}
-
-void AudioMixerDeckControl::ApplyPalette(UiPalette const& palette)
-{
-    m_palette = palette;
-    m_lastPaletteDark = palette.IsDark;
-
-    if (m_rootCard)
-    {
-        m_rootCard.Background(Ui::Brush(DeckSurfaceColor(m_palette)));
-        m_rootCard.BorderBrush(LiquidGlass::CreateRimBrush(m_palette));
-    }
-    if (m_footerLeftText) m_footerLeftText.Foreground(Ui::Brush(m_palette.Titanium));
-    if (m_footerRightText) m_footerRightText.Foreground(Ui::Brush(m_palette.Titanium));
-    if (m_micReceiversHeaderText) m_micReceiversHeaderText.Foreground(Ui::Brush(m_palette.Titanium));
-    if (m_micReceiversCountText) m_micReceiversCountText.Foreground(Ui::Brush(m_palette.Titanium));
-
-    if (m_otherMicsCurtain)
-    {
-        m_otherMicsCurtain.Background(Ui::Brush(DeckSurfaceSolidColor(m_palette)));
-        m_otherMicsCurtain.BorderBrush(Ui::Brush(DeckHairStrongColor(m_palette)));
-    }
-    if (m_curtainHandle)
-    {
-        m_curtainHandle.Background(Ui::Brush(DeckTileColor(m_palette)));
-    }
-    if (m_curtainHandleText)
-    {
-        m_curtainHandleText.Foreground(Ui::Brush(m_palette.Titanium));
-    }
-
-    // 强制重绘内部瓷片
-    m_lastMicSig.clear();
-    m_lastHostsSig.clear();
-    m_lastOutputsSig.clear();
-    RefreshAllVisuals();
-}
-
-void AudioMixerDeckControl::Update(TrayProtocol::Snapshot const& snap)
-{
-    m_snapshot = snap;
-    m_hasSnapshot = true;
-
-    int const snapCol = (snap.audioExpandedColumn >= -1 && snap.audioExpandedColumn <= 2)
-        ? snap.audioExpandedColumn
-        : 0;
-    if (snapCol != m_expandedCol)
-    {
-        SetExpandedColumn(snapCol, false);
-    }
-
-    if (m_anyTileDragging)
-    {
-        m_pendingUpdateAfterDrag = true;
-        for (int i = 0; i < 3; ++i) RefreshCollapsedSummary(i);
-        return;
-    }
-
-    RefreshAllVisuals();
-}
-
-void AudioMixerDeckControl::RefreshAllVisuals()
-{
-    RefreshColumnChrome();
-    for (int i = 0; i < 3; ++i)
-    {
-        RefreshCollapsedSummary(i);
-    }
-    RefreshMicColumn();
-    RefreshHostsColumn();
-    RefreshOutputsColumn();
-}
-
-void AudioMixerDeckControl::RefreshColumnChrome()
-{
-    auto const surfaceSolid = DeckSurfaceSolidColor(m_palette);
-    auto const tileBg = DeckTileColor(m_palette);
-    auto const tileHover = DeckTileHoverColor(m_palette);
-    auto const hair = m_palette.Hairline;
-    auto const hairStrong = DeckHairStrongColor(m_palette);
-    auto const ink = m_palette.Ink;
-    auto const inkInv = m_palette.InkCapsuleText;
-
-    for (int i = 0; i < 3; ++i)
-    {
-        auto const idx = static_cast<size_t>(i);
-        bool const expanded = (m_expandedCol == i);
-        if (m_colBorders[idx])
-        {
-            if (expanded)
-            {
-                m_colBorders[idx].Background(Ui::Brush(surfaceSolid));
-                m_colBorders[idx].BorderBrush(Ui::Brush(hairStrong));
-            }
-            else
-            {
-                m_colBorders[idx].Background(Ui::Brush(m_colHovered[idx] ? tileHover : tileBg));
-                m_colBorders[idx].BorderBrush(Ui::Brush(m_colHovered[idx] ? hairStrong : hair));
-            }
-        }
-        if (m_collapsedViews[idx])
-        {
-            m_collapsedViews[idx].Visibility(expanded ? Visibility::Collapsed : Visibility::Visible);
-        }
-        if (m_expandedViews[idx])
-        {
-            m_expandedViews[idx].Visibility(expanded ? Visibility::Visible : Visibility::Collapsed);
-        }
-        if (m_collapsedIconWells[idx])
-        {
-            m_collapsedIconWells[idx].Background(Ui::Brush(surfaceSolid));
-        }
-        if (m_collapsedIcons[idx])
-        {
-            m_collapsedIcons[idx].Foreground(Ui::Brush(ink));
-        }
-        if (m_collapsedSummaryTexts[idx])
-        {
-            m_collapsedSummaryTexts[idx].Foreground(Ui::Brush(m_palette.Titanium));
-        }
-        if (m_collapsedMeterTracks[idx])
-        {
-            m_collapsedMeterTracks[idx].Background(Ui::Brush(hair));
-        }
-        if (m_expandedIconWells[idx])
-        {
-            m_expandedIconWells[idx].Background(Ui::Brush(ink));
-        }
-        if (m_expandedIcons[idx])
-        {
-            m_expandedIcons[idx].Foreground(Ui::Brush(inkInv));
-        }
-        if (m_expandedTitles[idx])
-        {
-            m_expandedTitles[idx].Foreground(Ui::Brush(ink));
-        }
-    }
-
-    if (m_micActionPill && m_micActionPillText)
-    {
-        bool const pickerOpen = !m_micRevealed;
-        m_micActionPill.Background(Ui::Brush(pickerOpen ? ink : tileBg));
-        m_micActionPillText.Foreground(Ui::Brush(pickerOpen ? inkInv : m_palette.Titanium));
-        m_micActionPillText.Text(pickerOpen ? L"返回" : L"换麦");
-    }
-    if (m_hostsActionPill && m_hostsActionPillText)
-    {
-        m_hostsActionPill.Background(Ui::Brush(tileBg));
-        m_hostsActionPillText.Foreground(Ui::Brush(m_palette.Titanium));
-    }
-    if (m_outputsCountPill && m_outputsCountPillText)
-    {
-        m_outputsCountPill.Background(Ui::Brush(tileBg));
-        m_outputsCountPillText.Foreground(Ui::Brush(m_palette.Titanium));
-    }
-}
-
-void AudioMixerDeckControl::RefreshCollapsedSummary(int colIndex)
-{
-    auto const idx = static_cast<size_t>(colIndex);
-    auto& dotsPanel = m_collapsedDotsPanels[idx];
-    auto& meterFill = m_collapsedMeterFills[idx];
-    auto& summaryText = m_collapsedSummaryTexts[idx];
-    if (!dotsPanel || !meterFill || !summaryText) return;
-
-    dotsPanel.Children().Clear();
-    auto const hairStrong = DeckHairStrongColor(m_palette);
-    auto makeDot = [](winrt::Windows::UI::Color color) {
-        LiquidGlass::Detail::XamlEllipse dot;
-        dot.Width(6.0);
-        dot.Height(6.0);
-        dot.Fill(Ui::Brush(color));
-        return dot;
-    };
-
-    double meterPct = 0.0;
-    bool meterMuted = false;
-
-    if (colIndex == 0)
-    {
-        int const micCount = std::clamp(m_snapshot.audioMicCount, 0, TrayProtocol::MaxAudioMics);
-        TrayProtocol::AudioMicSlot const* activeMic = nullptr;
-        for (int i = 0; i < micCount; ++i)
-        {
-            if (m_snapshot.audioMics[i].isActive)
-            {
-                activeMic = &m_snapshot.audioMics[i];
-                break;
-            }
-        }
-        if (!activeMic && micCount > 0) activeMic = &m_snapshot.audioMics[0];
-
-        bool const micMuted = !activeMic || activeMic->muted || activeMic->volume <= 0;
-        int const micVol = activeMic ? std::clamp(activeMic->volume, 0, 100) : 0;
-        meterPct = micMuted ? 0.0 : static_cast<double>(micVol) / 100.0;
-        meterMuted = micMuted;
-
-        if (m_collapsedIcons[0])
-        {
-            m_collapsedIcons[0].Glyph(micMuted ? kGlyphMicOff : kGlyphMic);
-        }
-        if (m_expandedIcons[0])
-        {
-            m_expandedIcons[0].Glyph(micMuted ? kGlyphMicOff : kGlyphMic);
-        }
-
-        int const hostCount = std::clamp(m_snapshot.audioHostCount, 0, TrayProtocol::MaxAudioHosts);
-        for (int i = 0; i < hostCount; ++i)
-        {
-            auto const& h = m_snapshot.audioHosts[i];
-            if (!h.online) continue;
-            bool const receiving = h.receivesActiveMic && !micMuted;
-            dotsPanel.Children().Append(makeDot(receiving ? m_palette.Jade : hairStrong));
-        }
-
-        summaryText.Text(micMuted ? hstring(L"闭麦") : hstring(std::to_wstring(micVol) + L"%"));
-        summaryText.Foreground(Ui::Brush(micMuted ? m_palette.EmberText : m_palette.Titanium));
-    }
-    else if (colIndex == 1)
-    {
-        int const hostCount = std::clamp(m_snapshot.audioHostCount, 0, TrayProtocol::MaxAudioHosts);
-        int onlineCount = 0;
-        int activeCount = 0;
-        int volSum = 0;
-        for (int i = 0; i < hostCount; ++i)
-        {
-            auto const& h = m_snapshot.audioHosts[i];
-            if (!h.online) continue;
-            ++onlineCount;
-            bool const on = !h.muted && h.volume > 0;
-            dotsPanel.Children().Append(makeDot(on ? m_palette.Ink : hairStrong));
-            if (on)
-            {
-                ++activeCount;
-                volSum += std::clamp(h.volume, 0, 100);
-            }
-        }
-        meterMuted = (activeCount == 0);
-        meterPct = (activeCount > 0) ? (static_cast<double>(volSum) / static_cast<double>(activeCount) / 100.0) : 0.0;
-        summaryText.Text(hstring(std::to_wstring(activeCount) + L"/" + std::to_wstring(onlineCount)));
-        summaryText.Foreground(Ui::Brush(m_palette.Titanium));
-    }
-    else
-    {
-        int const outCount = std::clamp(m_snapshot.audioOutputCount, 0, TrayProtocol::MaxAudioOutputs);
-        int activeCount = 0;
-        int volSum = 0;
-        int dotAdded = 0;
-        for (int i = 0; i < outCount; ++i)
-        {
-            auto const& o = m_snapshot.audioOutputs[i];
-            bool const on = o.online && !o.muted && !o.suspendedByDisconnect;
-            if (dotAdded < 6)
-            {
-                dotsPanel.Children().Append(makeDot(on ? m_palette.Ink : hairStrong));
-                ++dotAdded;
-            }
-            if (on)
-            {
-                ++activeCount;
-                volSum += std::clamp(o.volume, 0, 100);
-            }
-        }
-        meterMuted = (activeCount == 0);
-        meterPct = (activeCount > 0) ? (static_cast<double>(volSum) / static_cast<double>(activeCount) / 100.0) : 0.0;
-        summaryText.Text(hstring(std::to_wstring(activeCount) + L" 路"));
-        summaryText.Foreground(Ui::Brush(m_palette.Titanium));
-    }
-
-    double const trackMaxH = 112.0;
-    meterFill.Height(std::clamp(meterPct, 0.0, 1.0) * trackMaxH);
-    meterFill.Background(Ui::Brush(
-        meterMuted ? Ui::WithAlpha(m_palette.Titanium2, 0.45) : m_palette.Ink));
-}
-
-void AudioMixerDeckControl::RefreshMicColumn()
-{
-    int const micCount = std::clamp(m_snapshot.audioMicCount, 0, TrayProtocol::MaxAudioMics);
-    int const hostCount = std::clamp(m_snapshot.audioHostCount, 0, TrayProtocol::MaxAudioHosts);
-    std::string const localHostId = FindLocalAudioHostId(m_snapshot);
-
-    // 构造签名避免冗余重建
     std::string sig;
     sig.reserve(512);
-    sig += m_micRevealed ? "R1|" : "R0|";
-    sig += localHostId;
-    sig += '|';
-    for (int i = 0; i < micCount; ++i)
+    sig += m_palette.IsDark ? "D|" : "L|";
+    sig += std::to_string(static_cast<int>(m_viewMode));
+    sig += m_micExpanded ? "|M1" : "|M0";
+    sig += m_tapeFlipped ? "|F1|" : "|F0|";
+    sig += m_tapePickOutputId;
+    sig += "|FO:";
+    sig += m_localFocusedOutputId;
+    sig += m_snapshot.aecCurrentlyActive ? "|A1" : "|A0";
+
+    int const hc = std::clamp(m_snapshot.audioHostCount, 0, TrayProtocol::MaxAudioHosts);
+    sig += "|H:" + std::to_string(hc);
+    for (int i = 0; i < hc; ++i)
+    {
+        auto const& h = m_snapshot.audioHosts[i];
+        sig += ";";
+        sig += h.hostId;
+        sig += ",";
+        sig += h.shortName;
+        sig += ",";
+        sig += std::to_string(h.volume);
+        sig += h.muted ? "m" : "u";
+        sig += h.online ? "o" : "x";
+        sig += h.receivesActiveMic ? "r" : "-";
+    }
+
+    int const oc = std::clamp(m_snapshot.audioOutputCount, 0, TrayProtocol::MaxAudioOutputs);
+    sig += "|O:" + std::to_string(oc);
+    for (int i = 0; i < oc; ++i)
+    {
+        auto const& o = m_snapshot.audioOutputs[i];
+        sig += ";";
+        sig += o.globalId;
+        sig += ",";
+        sig += o.name;
+        sig += ",";
+        sig += std::to_string(o.kind);
+        sig += ",";
+        sig += std::to_string(o.volume);
+        sig += o.muted ? "m" : "u";
+        sig += o.online ? "o" : "x";
+        sig += o.suspendedByDisconnect ? "s" : "-";
+        sig += ",";
+        sig += std::to_string(o.routedHostsMask);
+    }
+
+    int const mc = std::clamp(m_snapshot.audioMicCount, 0, TrayProtocol::MaxAudioMics);
+    sig += "|I:" + std::to_string(mc);
+    for (int i = 0; i < mc; ++i)
     {
         auto const& m = m_snapshot.audioMics[i];
+        sig += ";";
         sig += m.globalId;
-        sig += '@';
-        sig += m.hostId;
-        sig += '/';
-        sig += m.hostShortName;
-        sig += ':';
+        sig += ",";
+        sig += m.name;
+        sig += ",";
         sig += std::to_string(m.volume);
-        sig += m.isActive ? 'A' : 'a';
-        sig += m.muted ? 'M' : 'm';
-        sig += '|';
+        sig += m.isActive ? "a" : "-";
+        sig += m.muted ? "m" : "u";
+        sig += m.online ? "o" : "x";
     }
-    sig += "#";
-    for (int i = 0; i < hostCount; ++i)
+    return sig;
+}
+
+void AudioMixerDeckControl::RebuildAll(bool force)
+{
+    std::string const sig = ComputeRenderSignature();
+    if (!force && sig == m_lastRenderSig)
     {
-        auto const& h = m_snapshot.audioHosts[i];
-        sig += h.hostId;
-        sig += h.receivesActiveMic ? '1' : '0';
-        sig += h.hasVirtualMicSink ? 'V' : 'v';
-        sig += h.online ? 'O' : 'o';
-        sig += '|';
-    }
-    if (sig == m_lastMicSig)
-    {
+        UpdateCassetteTimerState();
         return;
     }
-    m_lastMicSig = sig;
+    m_lastRenderSig = sig;
 
-    // 1. 顶部停驻主麦槽
-    TrayProtocol::AudioMicSlot const* activeMic = nullptr;
-    for (int i = 0; i < micCount; ++i)
-    {
-        if (m_snapshot.audioMics[i].isActive)
-        {
-            activeMic = &m_snapshot.audioMics[i];
-            break;
-        }
-    }
-    if (!activeMic && micCount > 0) activeMic = &m_snapshot.audioMics[0];
+    m_leftReelTransform = nullptr;
+    m_rightReelTransform = nullptr;
 
-    if (m_micPinnedSlot)
+    RebuildHeader();
+    RebuildInstrument();
+    RebuildMicBox();
+    RebuildReadout();
+    UpdateCassetteTimerState();
+}
+
+void AudioMixerDeckControl::UpdateCassetteTimerState()
+{
+    auto const visibleHosts = CollectVisibleHostIndices();
+    bool const shouldSpin =
+        m_panelVisible &&
+        m_viewMode == TrayProtocol::AudioRouterViewMode::Tape &&
+        !m_tapeFlipped &&
+        m_tapePickOutputId.empty() &&
+        m_leftReelTransform != nullptr &&
+        m_rightReelTransform != nullptr &&
+        CountActiveOutputs(visibleHosts) > 0 &&
+        AnimationsEnabled();
+
+    if (!shouldSpin)
     {
-        m_micPinnedSlot.Visibility(m_micRevealed ? Visibility::Visible : Visibility::Collapsed);
-        if (activeMic)
+        if (m_reelTimer && m_reelTimer.IsRunning())
         {
-            std::wstring const nameW = Utf8ToWideLocal(activeMic->name);
-            std::wstring const hostW = Utf8ToWideLocal(activeMic->hostShortName);
-            std::wstring const subW = activeMic->muted
-                ? L"已闭麦"
-                : (hostW.empty() ? L"唯一收音中" : (hostW + L" · 唯一收音中"));
-            m_micPinnedSlot.Child(CreateLiquidScrubTile(
-                activeMic->globalId,
-                nameW.empty() ? L"默认麦克风" : nameW,
-                subW,
-                activeMic->volume,
-                activeMic->muted,
-                /*highlightBorder=*/true,
-                /*isMic=*/true,
-                nullptr,
-                /*showStatusDot=*/true,
-                /*dotIsJade=*/!activeMic->muted,
-                TrayProtocol::AudioUiOp::ToggleMicMute,
-                TrayProtocol::AudioUiOp::SetMicVolume));
+            m_reelTimer.Stop();
         }
-        else
-        {
-            Border emptyBox;
-            emptyBox.CornerRadius(LiquidGlass::UniformRadius(12.0));
-            emptyBox.Background(Ui::Brush(DeckTileColor(m_palette)));
-            emptyBox.Padding(Thickness{ 10.0, 10.0, 10.0, 10.0 });
-            TextBlock t;
-            t.Text(L"未检测到可用麦克风");
-            t.FontSize(11.5);
-            t.Foreground(Ui::Brush(m_palette.Titanium));
-            emptyBox.Child(t);
-            m_micPinnedSlot.Child(emptyBox);
-        }
+        return;
     }
 
-    // 2. 底层 2 列接收电脑静态网格
-    if (m_micReceiversGrid)
+    if (!m_reelTimer)
     {
-        m_micReceiversGrid.Children().Clear();
-        m_micReceiversGrid.RowDefinitions().Clear();
-
-        int onlineHosts = 0;
-        int receivingHosts = 0;
-        int cellIdx = 0;
-        bool anyReceivingNeedsVirtualMic = false;
-        for (int i = 0; i < hostCount; ++i)
+        if (auto dq = DispatcherQueue::GetForCurrentThread())
         {
-            auto const& h = m_snapshot.audioHosts[i];
-            if (!h.online) continue;
-            ++onlineHosts;
-            if (h.receivesActiveMic) ++receivingHosts;
-
-            int const row = cellIdx / 2;
-            int const col = cellIdx % 2;
-            if (col == 0)
-            {
-                AddRow(m_micReceiversGrid, GridUnitType::Auto, 0.0);
-            }
-
-            Border cell;
-            cell.CornerRadius(LiquidGlass::UniformRadius(11.0));
-            cell.Padding(Thickness{ 8.0, 7.0, 8.0, 7.0 });
-            cell.Background(Ui::Brush(h.receivesActiveMic ? m_palette.Ink : DeckTileColor(m_palette)));
-
-            StackPanel inner;
-            inner.Spacing(3.0);
-            inner.IsHitTestVisible(false);
-
-            TextBlock hostTitle;
-            std::wstring shortW = Utf8ToWideLocal(h.shortName);
-            if (shortW.empty()) shortW = Utf8ToWideLocal(h.name);
-            hostTitle.Text(hstring(shortW.empty() ? L"电脑" : shortW));
-            hostTitle.FontSize(11.5);
-            hostTitle.FontWeight(FontWeights::SemiBold());
-            hostTitle.MaxLines(1);
-            hostTitle.TextTrimming(TextTrimming::CharacterEllipsis);
-            hostTitle.Foreground(Ui::Brush(h.receivesActiveMic ? m_palette.InkCapsuleText : m_palette.Ink));
-            inner.Children().Append(hostTitle);
-
-            StackPanel statusRow;
-            statusRow.Orientation(Orientation::Horizontal);
-            statusRow.Spacing(4.0);
-
-            FontIcon stIcon;
-            stIcon.FontFamily(LiquidGlass::IconFontFamily());
-            stIcon.Glyph(h.receivesActiveMic ? kGlyphMic : kGlyphMicOff);
-            stIcon.FontSize(10.0);
-            stIcon.Foreground(Ui::Brush(h.receivesActiveMic ? m_palette.InkCapsuleText : m_palette.Titanium));
-            stIcon.VerticalAlignment(VerticalAlignment::Center);
-            statusRow.Children().Append(stIcon);
-
-            TextBlock stText;
-            stText.Text(h.receivesActiveMic ? L"接收收音" : L"未接收");
-            stText.FontSize(10.0);
-            stText.Foreground(Ui::Brush(h.receivesActiveMic
-                ? Ui::WithAlpha(m_palette.InkCapsuleText, 0.85)
-                : m_palette.Titanium));
-            stText.VerticalAlignment(VerticalAlignment::Center);
-            statusRow.Children().Append(stText);
-            inner.Children().Append(statusRow);
-
-            // 跨机收音端缺少虚拟麦时显示单色极简角标（修复 H10：对本机接收对端麦同样生效，严禁彩色/蓝色/Emoji）
-            bool const needsVirtualMic = (!h.hasVirtualMicSink
-                && activeMic != nullptr
-                && std::strcmp(activeMic->hostId, h.hostId) != 0);
-            if (needsVirtualMic)
-            {
-                if (h.receivesActiveMic)
+            m_reelTimer = dq.CreateTimer();
+            m_reelTimer.Interval(std::chrono::milliseconds(33));
+            m_reelTimer.IsRepeating(true);
+            auto alive = m_alive;
+            m_reelTimer.Tick([this, alive](auto const&, auto const&) {
+                if (!*alive) return;
+                if (!m_leftReelTransform || !m_rightReelTransform || !m_panelVisible)
                 {
-                    anyReceivingNeedsVirtualMic = true;
+                    if (m_reelTimer) m_reelTimer.Stop();
+                    return;
                 }
-                TextBlock warn;
-                warn.Text(L"需虚拟麦");
-                warn.FontSize(9.5);
-                warn.Foreground(Ui::Brush(h.receivesActiveMic
-                    ? Ui::WithAlpha(m_palette.InkCapsuleText, 0.75)
-                    : m_palette.Titanium));
-                inner.Children().Append(warn);
-            }
-
-            cell.Child(inner);
-            std::string hostIdCopy(h.hostId);
-            BindSimpleClick(cell, m_alive, [this, hostIdCopy] {
-                EmitAudioCommand(TrayProtocol::AudioUiOp::ToggleMicReceiver, hostIdCopy, 0, false);
+                m_reelAngleDeg = std::fmod(m_reelAngleDeg + 1.7, 360.0);
+                m_leftReelTransform.Angle(m_reelAngleDeg);
+                m_rightReelTransform.Angle(m_reelAngleDeg);
             });
-
-            Grid::SetRow(cell, row);
-            Grid::SetColumn(cell, col);
-            m_micReceiversGrid.Children().Append(cell);
-            ++cellIdx;
-        }
-
-        if (anyReceivingNeedsVirtualMic)
-        {
-            int const hintRow = (cellIdx + 1) / 2;
-            AddRow(m_micReceiversGrid, GridUnitType::Auto, 0.0);
-            TextBlock hint;
-            hint.Text(L"跨机收音需在接收端安装 VB-Cable / BlackHole");
-            hint.FontSize(10.0);
-            hint.Foreground(Ui::Brush(m_palette.Titanium));
-            hint.TextWrapping(TextWrapping::Wrap);
-            hint.Margin(Thickness{ 2.0, 2.0, 2.0, 0.0 });
-            Grid::SetRow(hint, hintRow);
-            Grid::SetColumn(hint, 0);
-            Grid::SetColumnSpan(hint, 2);
-            m_micReceiversGrid.Children().Append(hint);
-        }
-
-        if (m_micReceiversCountText)
-        {
-            m_micReceiversCountText.Text(hstring(
-                std::to_wstring(receivingHosts) + L"/" + std::to_wstring(onlineHosts)));
         }
     }
 
-    // 3. 上层滑动帘幕把手文案 + 按物理连接归属分组的全网麦克风固定列表
-    if (m_curtainHandleText)
+    if (m_reelTimer && !m_reelTimer.IsRunning())
     {
-        if (micCount > 1)
-        {
-            m_curtainHandleText.Text(hstring(
-                L"共 " + std::to_wstring(micCount) + L" 个麦克风 ▴"));
-        }
-        else
-        {
-            m_curtainHandleText.Text(L"当前仅 1 个可用麦克风");
-        }
-    }
-
-    if (m_curtainMicsList)
-    {
-        m_curtainMicsList.Children().Clear();
-        std::string lastHostId;
-        bool hasGroup = false;
-        for (int i = 0; i < micCount; ++i)
-        {
-            auto const& m = m_snapshot.audioMics[i];
-            std::string const curHostId(m.hostId);
-            if (!hasGroup || curHostId != lastHostId)
-            {
-                m_curtainMicsList.Children().Append(CreatePhysicalHostGroupHeader(
-                    curHostId,
-                    Utf8ToWideLocal(m.hostShortName),
-                    localHostId,
-                    !hasGroup,
-                    m_palette));
-                lastHostId = curHostId;
-                hasGroup = true;
-            }
-            Border item;
-            item.CornerRadius(LiquidGlass::UniformRadius(10.0));
-            item.Padding(Thickness{ 10.0, 8.0, 10.0, 8.0 });
-            item.BorderThickness(LiquidGlass::UniformThickness(1.0));
-            item.Background(Ui::Brush(DeckTileColor(m_palette)));
-            item.BorderBrush(Ui::Brush(m.isActive ? m_palette.Ink : Ui::Rgba(0, 0, 0, 0)));
-
-            Grid row;
-            row.ColumnSpacing(6.0);
-            row.IsHitTestVisible(false);
-            AddCol(row, GridUnitType::Auto, 0.0);
-            AddCol(row, GridUnitType::Star, 1.0);
-            AddCol(row, GridUnitType::Auto, 0.0);
-
-            if (m.isActive)
-            {
-                LiquidGlass::Detail::XamlEllipse dot;
-                dot.Width(6.0);
-                dot.Height(6.0);
-                dot.Fill(Ui::Brush(m.muted ? m_palette.Ember : m_palette.Jade));
-                dot.VerticalAlignment(VerticalAlignment::Center);
-                Grid::SetColumn(dot, 0);
-                row.Children().Append(dot);
-            }
-
-            StackPanel texts;
-            texts.Spacing(1.0);
-            TextBlock tName;
-            tName.Text(hstring(Utf8ToWideLocal(m.name)));
-            tName.FontSize(11.5);
-            tName.FontWeight(FontWeights::SemiBold());
-            tName.MaxLines(1);
-            tName.TextTrimming(TextTrimming::CharacterEllipsis);
-            tName.Foreground(Ui::Brush(m_palette.Ink));
-            texts.Children().Append(tName);
-
-            TextBlock tHost;
-            tHost.Text(hstring(Utf8ToWideLocal(m.hostShortName)));
-            tHost.FontSize(10.0);
-            tHost.MaxLines(1);
-            tHost.TextTrimming(TextTrimming::CharacterEllipsis);
-            tHost.Foreground(Ui::Brush(m_palette.Titanium));
-            texts.Children().Append(tHost);
-            Grid::SetColumn(texts, 1);
-            row.Children().Append(texts);
-
-            TextBlock trailing;
-            trailing.FontSize(11.0);
-            trailing.FontWeight(FontWeights::SemiBold());
-            trailing.VerticalAlignment(VerticalAlignment::Center);
-            LiquidGlass::SetTabularDigits(trailing);
-            if (m.isActive)
-            {
-                trailing.Text(m.muted ? hstring(L"闭麦") : hstring(std::to_wstring(std::clamp(m.volume, 0, 100)) + L"%"));
-                trailing.Foreground(Ui::Brush(m.muted ? m_palette.EmberText : m_palette.JadeText));
-            }
-            else
-            {
-                trailing.Text(L"选择");
-                trailing.Foreground(Ui::Brush(m_palette.Titanium));
-            }
-            Grid::SetColumn(trailing, 2);
-            row.Children().Append(trailing);
-
-            item.Child(row);
-            std::string micIdCopy(m.globalId);
-            BindSimpleClick(item, m_alive, [this, micIdCopy] {
-                EmitAudioCommand(TrayProtocol::AudioUiOp::SelectActiveMic, micIdCopy, 0, false);
-                SetMicRevealed(true, true);
-            });
-            m_curtainMicsList.Children().Append(item);
-        }
+        m_reelTimer.Start();
     }
 }
 
-void AudioMixerDeckControl::RefreshHostsColumn()
+void AudioMixerDeckControl::RebuildHeader()
 {
-    int const hostCount = std::clamp(m_snapshot.audioHostCount, 0, TrayProtocol::MaxAudioHosts);
+    if (!m_headerHost) return;
+    m_headerHost.Children().Clear();
+    m_headerHost.ColumnDefinitions().Clear();
 
-    bool allOnlineUnmuted = true;
-    int onlineCount = 0;
-    std::string sig;
-    sig.reserve(256);
-    for (int i = 0; i < hostCount; ++i)
-    {
-        auto const& h = m_snapshot.audioHosts[i];
-        if (!h.online) continue;
-        ++onlineCount;
-        if (h.muted || h.volume <= 0) allOnlineUnmuted = false;
-        sig += h.hostId;
-        sig += ':';
-        sig += std::to_string(h.volume);
-        sig += h.muted ? 'M' : 'm';
-        sig += '|';
-    }
+    AddCol(m_headerHost, GridUnitType::Star, 1.0);
+    AddCol(m_headerHost, GridUnitType::Auto, 0.0);
 
-    if (m_hostsActionPillText)
-    {
-        m_hostsActionPillText.Text((onlineCount > 0 && allOnlineUnmuted) ? L"全关" : L"全开");
-    }
+    TextBlock title;
+    title.Text(L"音频路由");
+    title.FontSize(14.0);
+    title.FontWeight(FontWeights::SemiBold());
+    title.Foreground(Ui::Brush(m_palette.Ink));
+    title.VerticalAlignment(VerticalAlignment::Center);
+    Grid::SetColumn(title, 0);
+    m_headerHost.Children().Append(title);
 
-    if (sig == m_lastHostsSig || !m_hostsList)
-    {
-        return;
-    }
-    m_lastHostsSig = sig;
-    m_hostsList.Children().Clear();
+    Border modeChip;
+    modeChip.Height(26.0);
+    modeChip.CornerRadius(LiquidGlass::UniformRadius(13.0));
+    modeChip.Padding(Thickness{ 10.0, 0.0, 10.0, 0.0 });
+    modeChip.Background(Ui::Brush(DeckTile(m_palette)));
+    modeChip.VerticalAlignment(VerticalAlignment::Center);
+    Automation::AutomationProperties::SetName(modeChip, L"切换音频路由视图设置");
 
-    if (onlineCount == 0)
-    {
-        TextBlock empty;
-        empty.Text(L"暂无在线电脑音源");
-        empty.FontSize(11.5);
-        empty.Foreground(Ui::Brush(m_palette.Titanium));
-        empty.Margin(Thickness{ 4.0, 8.0, 4.0, 0.0 });
-        m_hostsList.Children().Append(empty);
-        return;
-    }
+    StackPanel chipRow;
+    chipRow.Orientation(Orientation::Horizontal);
+    chipRow.Spacing(5.0);
+    chipRow.VerticalAlignment(VerticalAlignment::Center);
+    chipRow.IsHitTestVisible(false);
 
-    for (int i = 0; i < hostCount; ++i)
-    {
-        auto const& h = m_snapshot.audioHosts[i];
-        if (!h.online) continue;
-        std::wstring title = Utf8ToWideLocal(h.name);
-        if (title.empty()) title = Utf8ToWideLocal(h.shortName);
-        std::wstring osW = Utf8ToWideLocal(h.osLabel);
-        std::wstring subtitle = h.muted
-            ? L"音源已静音"
-            : (h.isLocal ? (osW.empty() ? L"本机直出" : (osW + L" · 本机")) : osW);
+    chipRow.Children().Append(MakeIcon(ViewModeGlyph(m_viewMode), 12.0, m_palette.Titanium));
 
-        m_hostsList.Children().Append(CreateLiquidScrubTile(
-            h.hostId,
-            title.empty() ? L"电脑" : title,
-            subtitle,
-            h.volume,
-            h.muted,
-            /*highlightBorder=*/false,
-            /*isMic=*/false,
-            nullptr,
-            /*showStatusDot=*/false,
-            /*dotIsJade=*/false,
-            TrayProtocol::AudioUiOp::ToggleHostMute,
-            TrayProtocol::AudioUiOp::SetHostVolume));
-    }
+    TextBlock modeLabel;
+    modeLabel.Text(ViewModeName(m_viewMode));
+    modeLabel.FontSize(12.0);
+    modeLabel.FontWeight(FontWeights::SemiBold());
+    modeLabel.Foreground(Ui::Brush(m_palette.Titanium));
+    modeLabel.VerticalAlignment(VerticalAlignment::Center);
+    chipRow.Children().Append(modeLabel);
+
+    chipRow.Children().Append(MakeIcon(kGlyphChevronRight, 10.0, m_palette.Titanium));
+    modeChip.Child(chipRow);
+
+    BindSimpleHoverClick(
+        modeChip,
+        m_alive,
+        DeckTile(m_palette),
+        DeckTileHover(m_palette),
+        [this]() {
+            if (OnOpenAudioSettings)
+            {
+                OnOpenAudioSettings();
+            }
+        });
+
+    Grid::SetColumn(modeChip, 1);
+    m_headerHost.Children().Append(modeChip);
 }
 
-void AudioMixerDeckControl::RefreshOutputsColumn()
+UIElement AudioMixerDeckControl::CreateSignalBars(bool isLive, winrt::Windows::UI::Color barColor)
 {
-    int const outCount = std::clamp(m_snapshot.audioOutputCount, 0, TrayProtocol::MaxAudioOutputs);
-    std::string const localHostId = FindLocalAudioHostId(m_snapshot);
+    static constexpr std::array<double, 6> kLiveHeights = { 5.0, 12.0, 16.0, 9.0, 14.0, 7.0 };
+    static constexpr double kSilentRatio = 0.32;
 
-    int activeCount = 0;
-    std::string sig;
-    sig.reserve(512);
-    sig += localHostId;
-    sig += '|';
-    for (int i = 0; i < outCount; ++i)
+    StackPanel panel;
+    panel.Orientation(Orientation::Horizontal);
+    panel.Spacing(2.0);
+    panel.Height(16.0);
+    panel.VerticalAlignment(VerticalAlignment::Center);
+    panel.HorizontalAlignment(HorizontalAlignment::Center);
+    panel.IsHitTestVisible(false);
+
+    for (double rawH : kLiveHeights)
     {
-        auto const& o = m_snapshot.audioOutputs[i];
-        if (o.online && !o.muted && !o.suspendedByDisconnect)
-        {
-            ++activeCount;
-        }
-        sig += o.globalId;
-        sig += '@';
-        sig += o.hostId;
-        sig += '/';
-        sig += o.hostShortName;
-        sig += ':';
-        sig += std::to_string(o.volume);
-        sig += o.muted ? 'M' : 'm';
-        sig += o.online ? 'O' : 'o';
-        sig += o.suspendedByDisconnect ? 'S' : 's';
-        sig += '|';
+        Border bar;
+        bar.Width(2.0);
+        double const h = isLive ? rawH : std::max(2.0, std::round(rawH * kSilentRatio));
+        bar.Height(h);
+        bar.CornerRadius(LiquidGlass::UniformRadius(1.0));
+        bar.Background(Ui::Brush(barColor));
+        bar.VerticalAlignment(VerticalAlignment::Center);
+        panel.Children().Append(bar);
     }
-
-    if (m_outputsCountPillText)
-    {
-        m_outputsCountPillText.Text(hstring(L"多选 · " + std::to_wstring(activeCount)));
-    }
-
-    if (sig == m_lastOutputsSig || !m_outputsList)
-    {
-        return;
-    }
-    m_lastOutputsSig = sig;
-    m_outputsList.Children().Clear();
-
-    if (outCount == 0)
-    {
-        TextBlock empty;
-        empty.Text(L"暂无可用发声设备");
-        empty.FontSize(11.5);
-        empty.Foreground(Ui::Brush(m_palette.Titanium));
-        empty.Margin(Thickness{ 4.0, 8.0, 4.0, 0.0 });
-        m_outputsList.Children().Append(empty);
-        return;
-    }
-
-    std::string lastHostId;
-    bool hasGroup = false;
-    for (int i = 0; i < outCount; ++i)
-    {
-        auto const& o = m_snapshot.audioOutputs[i];
-        std::string const curHostId(o.hostId);
-        std::wstring hostW = Utf8ToWideLocal(o.hostShortName);
-        if (!hasGroup || curHostId != lastHostId)
-        {
-            m_outputsList.Children().Append(CreatePhysicalHostGroupHeader(
-                curHostId,
-                hostW,
-                localHostId,
-                !hasGroup,
-                m_palette));
-            lastHostId = curHostId;
-            hasGroup = true;
-        }
-
-        std::wstring title = Utf8ToWideLocal(o.name);
-        std::wstring subtitle = o.suspendedByDisconnect
-            ? L"已断连挂起"
-            : (!o.online ? L"离线" : hostW);
-
-        m_outputsList.Children().Append(CreateLiquidScrubTile(
-            o.globalId,
-            title.empty() ? L"扬声器" : title,
-            subtitle,
-            o.volume,
-            o.muted || o.suspendedByDisconnect,
-            /*highlightBorder=*/false,
-            /*isMic=*/false,
-            OutputKindGlyph(o.kind),
-            /*showStatusDot=*/false,
-            /*dotIsJade=*/false,
-            TrayProtocol::AudioUiOp::ToggleOutputMute,
-            TrayProtocol::AudioUiOp::SetOutputVolume));
-    }
+    return panel;
 }
 
-Border AudioMixerDeckControl::CreateLiquidScrubTile(
+Border AudioMixerDeckControl::CreateVolumeTile(
+    VolumeTileStyle style,
     std::string const& targetId,
-    std::wstring const& title,
-    std::wstring const& subtitle,
+    std::wstring const& label,
     int volume,
     bool muted,
-    bool highlightBorder,
     bool isMic,
-    wchar_t const* leadingGlyph,
-    bool showStatusDot,
-    bool dotIsJade,
+    bool useSurfaceBg,
+    bool showLivePip,
+    wchar_t const* normalGlyph,
     TrayProtocol::AudioUiOp toggleMuteOp,
     TrayProtocol::AudioUiOp setVolumeOp)
 {
     int const clampedVol = std::clamp(volume, 0, 100);
-    bool const effectiveMuted = muted || clampedVol <= 0;
+    auto const baseBg = useSurfaceBg ? DeckSurfaceSolid(m_palette) : DeckTile(m_palette);
+    auto const hoverBg = DeckTileHover(m_palette);
+    auto const mutedFg = DeckMutedText(m_palette);
+    wchar_t const* const mutedGlyph = isMic ? kGlyphMicOff : kGlyphMute;
 
     Border tile;
-    tile.MinHeight(46.0);
+    tile.HorizontalAlignment(HorizontalAlignment::Stretch);
     tile.CornerRadius(LiquidGlass::UniformRadius(12.0));
-    tile.Background(Ui::Brush(DeckTileColor(m_palette)));
-    tile.BorderThickness(LiquidGlass::UniformThickness(1.0));
-    tile.BorderBrush(Ui::Brush(highlightBorder ? m_palette.Ink : Ui::Rgba(0, 0, 0, 0)));
-    tile.RenderTransformOrigin(winrt::Windows::Foundation::Point{ 0.5f, 0.5f });
+    tile.Background(Ui::Brush(baseBg));
+    tile.BorderThickness(LiquidGlass::UniformThickness(1.5));
+    tile.BorderBrush(Ui::Brush(Ui::Rgba(0, 0, 0, 0)));
 
-    ScaleTransform scaleTransform;
-    scaleTransform.ScaleX(1.0);
-    scaleTransform.ScaleY(1.0);
-    tile.RenderTransform(scaleTransform);
+    if (style == VolumeTileStyle::SingleRow) tile.Height(38.0);
+    else if (style == VolumeTileStyle::TapeGridCard) tile.Height(52.0);
+    else if (style == VolumeTileStyle::MatrixHeader) tile.Height(48.0);
+    else if (style == VolumeTileStyle::MatrixOutput) tile.Height(46.0);
     AttachBoundsClip(tile);
 
     Grid rootGrid;
     rootGrid.HorizontalAlignment(HorizontalAlignment::Stretch);
     rootGrid.VerticalAlignment(VerticalAlignment::Stretch);
 
-    // 液态水位填充层（从左向右生长）
+    // 左侧液态水位填充层（静音时宽度归 0）
     Border fillBar;
     fillBar.HorizontalAlignment(HorizontalAlignment::Left);
     fillBar.VerticalAlignment(VerticalAlignment::Stretch);
     fillBar.IsHitTestVisible(false);
-    fillBar.Background(Ui::Brush(effectiveMuted ? DeckScrubFillMuted(m_palette) : DeckScrubFillActive(m_palette)));
+    fillBar.Background(Ui::Brush(DeckVolFill(m_palette)));
+    fillBar.BorderThickness(Thickness{ 0.0, 0.0, 1.0, 0.0 });
+    fillBar.BorderBrush(Ui::Brush((!muted && clampedVol > 0) ? m_palette.Hairline : Ui::Rgba(0, 0, 0, 0)));
     rootGrid.Children().Append(fillBar);
 
-    // 内容行
-    Grid contentGrid;
-    contentGrid.Padding(Thickness{ 10.0, 8.0, 10.0, 8.0 });
-    contentGrid.ColumnSpacing(7.0);
-    contentGrid.IsHitTestVisible(false);
-    AddCol(contentGrid, GridUnitType::Auto, 0.0);
-    AddCol(contentGrid, GridUnitType::Star, 1.0);
-    AddCol(contentGrid, GridUnitType::Auto, 0.0);
+    FontIcon leadIcon{ nullptr };
+    TextBlock labelTb{ nullptr };
+    TextBlock pctTb;
+    pctTb.Text(hstring(std::to_wstring(clampedVol) + L"%"));
+    pctTb.FontWeight(FontWeights::SemiBold());
+    pctTb.Foreground(Ui::Brush(muted ? mutedFg : m_palette.Ink));
+    pctTb.TextDecorations(muted ? TextDecorations::Strikethrough : TextDecorations::None);
+    pctTb.IsHitTestVisible(false);
+    LiquidGlass::SetTabularDigits(pctTb);
 
-    if (showStatusDot)
+    if (style == VolumeTileStyle::SingleRow)
     {
-        LiquidGlass::Detail::XamlEllipse dot;
-        dot.Width(6.0);
-        dot.Height(6.0);
-        dot.Fill(Ui::Brush(dotIsJade ? m_palette.Jade : m_palette.Ember));
-        dot.VerticalAlignment(VerticalAlignment::Center);
-        Grid::SetColumn(dot, 0);
-        contentGrid.Children().Append(dot);
+        Grid content;
+        content.Padding(Thickness{ normalGlyph != nullptr ? 10.0 : 8.0, 0.0, normalGlyph != nullptr ? 10.0 : 8.0, 0.0 });
+        content.ColumnSpacing(6.0);
+        content.IsHitTestVisible(false);
+
+        int colOffset = 0;
+        if (normalGlyph != nullptr)
+        {
+            AddCol(content, GridUnitType::Auto, 0.0);
+            leadIcon = MakeIcon(muted ? mutedGlyph : normalGlyph, 14.0, muted ? mutedFg : m_palette.Ink);
+            Grid::SetColumn(leadIcon, 0);
+            content.Children().Append(leadIcon);
+            colOffset = 1;
+        }
+        AddCol(content, GridUnitType::Star, 1.0);
+        AddCol(content, GridUnitType::Auto, 0.0);
+
+        labelTb = TextBlock();
+        labelTb.Text(hstring(label));
+        labelTb.FontSize(12.5);
+        labelTb.FontWeight(FontWeights::SemiBold());
+        labelTb.Foreground(Ui::Brush(muted ? mutedFg : m_palette.Ink));
+        labelTb.MaxLines(1);
+        labelTb.TextTrimming(TextTrimming::CharacterEllipsis);
+        labelTb.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(labelTb, colOffset);
+        content.Children().Append(labelTb);
+
+        pctTb.FontSize(12.5);
+        pctTb.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(pctTb, colOffset + 1);
+        content.Children().Append(pctTb);
+
+        rootGrid.Children().Append(content);
     }
-    else if (leadingGlyph != nullptr)
+    else if (style == VolumeTileStyle::TapeGridCard)
     {
-        FontIcon leadIcon;
-        leadIcon.FontFamily(LiquidGlass::IconFontFamily());
-        leadIcon.Glyph(hstring(leadingGlyph));
-        leadIcon.FontSize(12.0);
-        leadIcon.Foreground(Ui::Brush(effectiveMuted ? m_palette.Titanium : m_palette.Ink));
-        leadIcon.VerticalAlignment(VerticalAlignment::Center);
-        Grid::SetColumn(leadIcon, 0);
-        contentGrid.Children().Append(leadIcon);
+        Grid content;
+        content.Padding(Thickness{ 9.0, 7.0, 9.0, 7.0 });
+        content.RowSpacing(2.0);
+        content.IsHitTestVisible(false);
+        AddRow(content, GridUnitType::Auto, 0.0);
+        AddRow(content, GridUnitType::Star, 1.0);
+
+        Grid topRow;
+        AddCol(topRow, GridUnitType::Auto, 0.0);
+        AddCol(topRow, GridUnitType::Star, 1.0);
+        AddCol(topRow, GridUnitType::Auto, 0.0);
+
+        if (normalGlyph != nullptr)
+        {
+            leadIcon = MakeIcon(muted ? mutedGlyph : normalGlyph, 14.0, muted ? mutedFg : m_palette.Ink);
+            Grid::SetColumn(leadIcon, 0);
+            topRow.Children().Append(leadIcon);
+        }
+        pctTb.FontSize(12.5);
+        pctTb.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(pctTb, 2);
+        topRow.Children().Append(pctTb);
+        Grid::SetRow(topRow, 0);
+        content.Children().Append(topRow);
+
+        StackPanel nameRow;
+        nameRow.Orientation(Orientation::Horizontal);
+        nameRow.Spacing(4.0);
+        nameRow.VerticalAlignment(VerticalAlignment::Bottom);
+        if (showLivePip)
+        {
+            nameRow.Children().Append(MakeDot(5.0, m_palette.Jade));
+        }
+
+        labelTb = TextBlock();
+        labelTb.Text(hstring(label));
+        labelTb.FontSize(12.0);
+        labelTb.FontWeight(FontWeights::SemiBold());
+        labelTb.Foreground(Ui::Brush(muted ? mutedFg : m_palette.Ink));
+        labelTb.MaxLines(1);
+        labelTb.TextTrimming(TextTrimming::CharacterEllipsis);
+        labelTb.VerticalAlignment(VerticalAlignment::Center);
+        nameRow.Children().Append(labelTb);
+
+        Grid::SetRow(nameRow, 1);
+        content.Children().Append(nameRow);
+        rootGrid.Children().Append(content);
     }
-
-    StackPanel textStack;
-    textStack.Spacing(1.0);
-    textStack.VerticalAlignment(VerticalAlignment::Center);
-
-    TextBlock titleBlock;
-    titleBlock.Text(hstring(title));
-    titleBlock.FontSize(12.0);
-    titleBlock.FontWeight(FontWeights::SemiBold());
-    titleBlock.MaxLines(1);
-    titleBlock.TextTrimming(TextTrimming::CharacterEllipsis);
-    titleBlock.Foreground(Ui::Brush(m_palette.Ink));
-    textStack.Children().Append(titleBlock);
-
-    TextBlock subBlock;
-    subBlock.Text(hstring(subtitle));
-    subBlock.FontSize(10.0);
-    subBlock.MaxLines(1);
-    subBlock.TextTrimming(TextTrimming::CharacterEllipsis);
-    subBlock.Foreground(Ui::Brush(m_palette.Titanium));
-    textStack.Children().Append(subBlock);
-
-    Grid::SetColumn(textStack, 1);
-    contentGrid.Children().Append(textStack);
-
-    TextBlock readout;
-    readout.FontSize(11.5);
-    readout.FontWeight(FontWeights::SemiBold());
-    readout.VerticalAlignment(VerticalAlignment::Center);
-    LiquidGlass::SetTabularDigits(readout);
-    if (effectiveMuted)
+    else if (style == VolumeTileStyle::MatrixHeader)
     {
-        readout.Text(isMic ? L"闭麦" : L"静音");
-        readout.Foreground(Ui::Brush(m_palette.EmberText));
+        StackPanel content;
+        content.Orientation(Orientation::Vertical);
+        content.HorizontalAlignment(HorizontalAlignment::Center);
+        content.VerticalAlignment(VerticalAlignment::Center);
+        content.Spacing(0.0);
+        content.Padding(Thickness{ 4.0, 0.0, 4.0, 0.0 });
+        content.IsHitTestVisible(false);
+
+        labelTb = TextBlock();
+        labelTb.Text(hstring(label));
+        labelTb.FontSize(12.0);
+        labelTb.FontWeight(FontWeights::SemiBold());
+        labelTb.Foreground(Ui::Brush(muted ? mutedFg : m_palette.Ink));
+        labelTb.HorizontalAlignment(HorizontalAlignment::Center);
+        labelTb.MaxLines(1);
+        labelTb.TextTrimming(TextTrimming::CharacterEllipsis);
+        content.Children().Append(labelTb);
+
+        pctTb.FontSize(13.5);
+        pctTb.HorizontalAlignment(HorizontalAlignment::Center);
+        content.Children().Append(pctTb);
+
+        rootGrid.Children().Append(content);
     }
     else
     {
-        readout.Text(hstring(std::to_wstring(clampedVol) + L"%"));
-        readout.Foreground(Ui::Brush(m_palette.Ink));
-    }
-    Grid::SetColumn(readout, 2);
-    contentGrid.Children().Append(readout);
+        // MatrixOutput: 左侧图标跨两行，右侧上设备名下百分比
+        Grid content;
+        content.Padding(Thickness{ 9.0, 5.0, 9.0, 5.0 });
+        content.ColumnSpacing(7.0);
+        content.IsHitTestVisible(false);
+        AddCol(content, GridUnitType::Auto, 0.0);
+        AddCol(content, GridUnitType::Star, 1.0);
 
-    rootGrid.Children().Append(contentGrid);
+        if (normalGlyph != nullptr)
+        {
+            leadIcon = MakeIcon(muted ? mutedGlyph : normalGlyph, 14.0, muted ? mutedFg : m_palette.Ink);
+            Grid::SetColumn(leadIcon, 0);
+            content.Children().Append(leadIcon);
+        }
+
+        StackPanel textCol;
+        textCol.Orientation(Orientation::Vertical);
+        textCol.VerticalAlignment(VerticalAlignment::Center);
+
+        labelTb = TextBlock();
+        labelTb.Text(hstring(label));
+        labelTb.FontSize(12.5);
+        labelTb.FontWeight(FontWeights::SemiBold());
+        labelTb.Foreground(Ui::Brush(muted ? mutedFg : m_palette.Ink));
+        labelTb.MaxLines(1);
+        labelTb.TextTrimming(TextTrimming::CharacterEllipsis);
+        textCol.Children().Append(labelTb);
+
+        pctTb.FontSize(12.0);
+        pctTb.FontWeight(FontWeights::Medium());
+        pctTb.Foreground(Ui::Brush(muted ? mutedFg : m_palette.Titanium));
+        textCol.Children().Append(pctTb);
+
+        Grid::SetColumn(textCol, 1);
+        content.Children().Append(textCol);
+        rootGrid.Children().Append(content);
+    }
+
     tile.Child(rootGrid);
 
-    // 统一零滑轨液态水位手势状态机
-    struct GestureState
+    // 统一粘滞拖拽手势状态机（严禁滚轮调音）
+    struct DragState
     {
         bool pointerDown{ false };
-        bool isDragging{ false };
+        bool hovered{ false };
+        bool wasDragging{ false };
         double startX{ 0.0 };
-        double tileWidth{ 180.0 };
-        int startVolume{ 0 };
-        int currentVolume{ 0 };
+        double tileWidth{ 110.0 };
+        int startVol{ 0 };
+        int currentVol{ 0 };
         bool currentMuted{ false };
-        int lastSentVolume{ -1 };
+        int lastSentVol{ -1 };
         ULONGLONG lastSendTick{ 0 };
         bool trailingPending{ false };
         DispatcherQueueTimer trailingTimer{ nullptr };
     };
-    auto gst = std::make_shared<GestureState>();
-    gst->startVolume = clampedVol;
-    gst->currentVolume = clampedVol;
-    gst->currentMuted = effectiveMuted;
+    auto gst = std::make_shared<DragState>();
+    gst->startVol = clampedVol;
+    gst->currentVol = clampedVol;
+    gst->currentMuted = muted;
 
     auto weakTile = winrt::make_weak(tile);
     auto weakFill = winrt::make_weak(fillBar);
-    auto weakReadout = winrt::make_weak(readout);
-    auto weakScale = winrt::make_weak(scaleTransform);
+    auto weakIcon = winrt::make_weak(leadIcon);
+    auto weakLabel = winrt::make_weak(labelTb);
+    auto weakPct = winrt::make_weak(pctTb);
     UiPalette const paletteCopy = m_palette;
 
-    auto updateVisual = [weakTile, weakFill, weakReadout, paletteCopy, isMic](int vol, bool isMuted) {
+    auto updateVisual = [weakTile, weakFill, weakIcon, weakLabel, weakPct, paletteCopy, style, normalGlyph, mutedGlyph](
+                            int vol, bool isMuted) {
         auto strongTile = weakTile.get();
         auto strongFill = weakFill.get();
-        auto strongReadout = weakReadout.get();
-        double const w = (strongTile && strongTile.ActualWidth() > 1.0) ? strongTile.ActualWidth() : 180.0;
+        auto const mutedColor = DeckMutedText(paletteCopy);
+        double const w = (strongTile && strongTile.ActualWidth() > 1.0) ? strongTile.ActualWidth() : 110.0;
         if (strongFill)
         {
-            strongFill.Width(w * (static_cast<double>(std::clamp(vol, 0, 100)) / 100.0));
-            strongFill.Background(Ui::Brush(isMuted ? DeckScrubFillMuted(paletteCopy) : DeckScrubFillActive(paletteCopy)));
+            double const fillW = isMuted ? 0.0 : (w * (static_cast<double>(std::clamp(vol, 0, 100)) / 100.0));
+            strongFill.Width(fillW);
+            strongFill.BorderBrush(Ui::Brush((!isMuted && vol > 0) ? paletteCopy.Hairline : Ui::Rgba(0, 0, 0, 0)));
         }
-        if (strongReadout)
+        if (auto ic = weakIcon.get())
         {
-            if (isMuted || vol <= 0)
+            if (normalGlyph != nullptr)
             {
-                strongReadout.Text(isMic ? L"闭麦" : L"静音");
-                strongReadout.Foreground(Ui::Brush(paletteCopy.EmberText));
+                ic.Glyph(hstring(isMuted ? mutedGlyph : normalGlyph));
             }
-            else
-            {
-                strongReadout.Text(hstring(std::to_wstring(vol) + L"%"));
-                strongReadout.Foreground(Ui::Brush(paletteCopy.Ink));
-            }
+            ic.Foreground(Ui::Brush(isMuted ? mutedColor : paletteCopy.Ink));
+        }
+        if (auto lb = weakLabel.get())
+        {
+            lb.Foreground(Ui::Brush(isMuted ? mutedColor : paletteCopy.Ink));
+        }
+        if (auto pt = weakPct.get())
+        {
+            pt.Text(hstring(std::to_wstring(std::clamp(vol, 0, 100)) + L"%"));
+            pt.TextDecorations(isMuted ? TextDecorations::Strikethrough : TextDecorations::None);
+            auto const pctFg = isMuted
+                ? mutedColor
+                : ((style == VolumeTileStyle::MatrixOutput) ? paletteCopy.Titanium : paletteCopy.Ink);
+            pt.Foreground(Ui::Brush(pctFg));
         }
     };
 
@@ -1999,64 +1207,79 @@ Border AudioMixerDeckControl::CreateLiquidScrubTile(
         if (w > 1.0)
         {
             gst->tileWidth = w;
-            updateVisual(gst->currentVolume, gst->currentMuted);
+            updateVisual(gst->currentVol, gst->currentMuted);
         }
     });
 
-    tile.PointerPressed([this, alive = m_alive, gst, weakTile](auto const&, PointerRoutedEventArgs const& args) {
+    tile.PointerEntered([alive = m_alive, gst, weakTile, hoverBg](auto const&, auto const&) {
+        if (!*alive) return;
+        gst->hovered = true;
+        if (auto strong = weakTile.get())
+        {
+            strong.Background(Ui::Brush(hoverBg));
+        }
+    });
+
+    tile.PointerExited([alive = m_alive, gst, weakTile, baseBg](auto const&, auto const&) {
+        if (!*alive) return;
+        gst->hovered = false;
+        if (!gst->pointerDown)
+        {
+            if (auto strong = weakTile.get())
+            {
+                strong.Background(Ui::Brush(baseBg));
+            }
+        }
+    });
+
+    tile.PointerPressed([alive = m_alive, gst, weakTile](auto const&, PointerRoutedEventArgs const& args) {
         if (!*alive) return;
         auto strong = weakTile.get();
         if (!strong || !LiquidGlass::Detail::IsPrimaryPointerPress(args, strong)) return;
+
         gst->pointerDown = true;
-        gst->isDragging = false;
+        gst->wasDragging = false;
         gst->startX = static_cast<double>(args.GetCurrentPoint(strong).Position().X);
-        gst->tileWidth = std::max(100.0, strong.ActualWidth());
-        gst->startVolume = gst->currentVolume;
-        gst->lastSentVolume = -1;
+        gst->tileWidth = std::max(105.0, strong.ActualWidth());
+        gst->startVol = gst->currentVol;
+        gst->lastSentVol = -1;
         gst->lastSendTick = 0;
         strong.CapturePointer(args.Pointer());
         args.Handled(true);
     });
 
-    tile.PointerMoved([this, alive = m_alive, gst, weakTile, weakScale, updateVisual, targetId, setVolumeOp, paletteCopy](
+    tile.PointerMoved([this, alive = m_alive, gst, weakTile, updateVisual, targetId, setVolumeOp, paletteCopy](
                           auto const&, PointerRoutedEventArgs const& args) {
         if (!*alive || !gst->pointerDown) return;
         auto strong = weakTile.get();
         if (!strong) return;
 
         double const curX = static_cast<double>(args.GetCurrentPoint(strong).Position().X);
-        double const deltaX = curX - gst->startX;
-        auto const sample = AudioMixer::LiquidScrubMath::ComputeMove(
-            deltaX, gst->tileWidth, gst->startVolume, gst->isDragging);
-
-        if (!sample.isDragging)
+        double const dx = curX - gst->startX;
+        if (!gst->wasDragging)
         {
-            return;
-        }
-        if (!gst->isDragging)
-        {
-            gst->isDragging = true;
+            if (std::abs(dx) < 4.0) return;
+            gst->wasDragging = true;
             m_anyTileDragging = true;
             strong.BorderBrush(Ui::Brush(paletteCopy.Ink));
-            if (auto sc = weakScale.get())
-            {
-                sc.ScaleX(0.992);
-                sc.ScaleY(0.992);
-            }
         }
 
-        gst->currentVolume = sample.nextVolume;
-        gst->currentMuted = sample.muted;
-        updateVisual(sample.nextVolume, sample.muted);
+        double const denom = std::max(105.0, gst->tileWidth);
+        int const nextVol = std::clamp(
+            static_cast<int>(std::lround(static_cast<double>(gst->startVol) + (dx * 100.0 / denom))),
+            0,
+            100);
+        gst->currentVol = nextVol;
+        gst->currentMuted = false;
+        updateVisual(nextVol, false);
 
-        // 50ms Trailing Coalesce 预览下发
         ULONGLONG const now = ::GetTickCount64();
-        if (sample.nextVolume != gst->lastSentVolume && (now - gst->lastSendTick) >= 50ULL)
+        if (nextVol != gst->lastSentVol && (now - gst->lastSendTick) >= 50ULL)
         {
             gst->lastSendTick = now;
-            gst->lastSentVolume = sample.nextVolume;
+            gst->lastSentVol = nextVol;
             gst->trailingPending = false;
-            EmitAudioCommand(setVolumeOp, targetId, sample.nextVolume, /*isPreview=*/true);
+            EmitAudioCommand(setVolumeOp, targetId, "", nextVol, /*isPreview=*/true);
         }
         else
         {
@@ -2071,11 +1294,11 @@ Border AudioMixerDeckControl::CreateLiquidScrubTile(
                     gst->trailingTimer.Tick([this, alive, gst, targetId, setVolumeOp](auto const&, auto const&) {
                         if (!*alive || !gst->pointerDown || !gst->trailingPending) return;
                         gst->trailingPending = false;
-                        if (gst->currentVolume != gst->lastSentVolume)
+                        if (gst->currentVol != gst->lastSentVol)
                         {
                             gst->lastSendTick = ::GetTickCount64();
-                            gst->lastSentVolume = gst->currentVolume;
-                            EmitAudioCommand(setVolumeOp, targetId, gst->currentVolume, /*isPreview=*/true);
+                            gst->lastSentVol = gst->currentVol;
+                            EmitAudioCommand(setVolumeOp, targetId, "", gst->currentVol, /*isPreview=*/true);
                         }
                     });
                 }
@@ -2088,7 +1311,7 @@ Border AudioMixerDeckControl::CreateLiquidScrubTile(
         args.Handled(true);
     });
 
-    auto finishGesture = [this, alive = m_alive, gst, weakTile, weakScale, targetId, toggleMuteOp, setVolumeOp, highlightBorder, paletteCopy](
+    auto finishGesture = [this, alive = m_alive, gst, weakTile, baseBg, hoverBg, targetId, toggleMuteOp, setVolumeOp](
                              bool isRelease, PointerRoutedEventArgs const* argsPtr) {
         if (!*alive || !gst->pointerDown) return;
         gst->pointerDown = false;
@@ -2098,35 +1321,31 @@ Border AudioMixerDeckControl::CreateLiquidScrubTile(
             gst->trailingTimer.Stop();
         }
         auto strong = weakTile.get();
-        if (strong && argsPtr)
+        if (strong && argsPtr != nullptr)
         {
             strong.ReleasePointerCapture(argsPtr->Pointer());
         }
         if (strong)
         {
-            strong.BorderBrush(Ui::Brush(highlightBorder ? paletteCopy.Ink : Ui::Rgba(0, 0, 0, 0)));
-        }
-        if (auto sc = weakScale.get())
-        {
-            sc.ScaleX(1.0);
-            sc.ScaleY(1.0);
+            strong.BorderBrush(Ui::Brush(Ui::Rgba(0, 0, 0, 0)));
+            strong.Background(Ui::Brush(gst->hovered ? hoverBg : baseBg));
         }
 
-        bool const wasDragging = gst->isDragging;
-        gst->isDragging = false;
+        bool const wasDragging = gst->wasDragging;
+        gst->wasDragging = false;
         if (wasDragging)
         {
             m_anyTileDragging = false;
-            EmitAudioCommand(setVolumeOp, targetId, gst->currentVolume, /*isPreview=*/false);
+            EmitAudioCommand(setVolumeOp, targetId, "", gst->currentVol, /*isPreview=*/false);
             if (m_pendingUpdateAfterDrag)
             {
                 m_pendingUpdateAfterDrag = false;
-                RefreshAllVisuals();
+                RebuildAll(false);
             }
         }
-        else if (isRelease && AudioMixer::LiquidScrubMath::IsTapOnPointerUp(wasDragging))
+        else if (isRelease)
         {
-            EmitAudioCommand(toggleMuteOp, targetId, 0, /*isPreview=*/false);
+            EmitAudioCommand(toggleMuteOp, targetId, "", 0, /*isPreview=*/false);
         }
     };
 
@@ -2134,13 +1353,1735 @@ Border AudioMixerDeckControl::CreateLiquidScrubTile(
         finishGesture(true, &args);
         args.Handled(true);
     });
-    tile.PointerCaptureLost([finishGesture](auto const&, PointerRoutedEventArgs const&) {
+    tile.PointerCanceled([finishGesture](auto const&, auto const&) {
         finishGesture(false, nullptr);
     });
-    tile.PointerCanceled([finishGesture](auto const&, PointerRoutedEventArgs const&) {
+    tile.PointerCaptureLost([finishGesture](auto const&, auto const&) {
         finishGesture(false, nullptr);
     });
 
-    // 禁用磁贴滚轮调音量：滚轮事件自然交给外层 ScrollViewer 滚动设备列表，杜绝误触任何设备音量
     return tile;
+}
+
+void AudioMixerDeckControl::RebuildInstrument()
+{
+    if (!m_instrumentHost) return;
+    m_instrumentHost.Children().Clear();
+
+    switch (m_viewMode)
+    {
+    case TrayProtocol::AudioRouterViewMode::Tape:
+        RebuildTapeView();
+        break;
+    case TrayProtocol::AudioRouterViewMode::Matrix:
+        RebuildMatrixView();
+        break;
+    case TrayProtocol::AudioRouterViewMode::Dial:
+        RebuildDialView();
+        break;
+    }
+}
+
+Border AudioMixerDeckControl::CreatePickerOverlaySheet()
+{
+    int const outCount = std::clamp(m_snapshot.audioOutputCount, 0, TrayProtocol::MaxAudioOutputs);
+    int targetIdx = -1;
+    for (int i = 0; i < outCount; ++i)
+    {
+        if (m_tapePickOutputId == m_snapshot.audioOutputs[i].globalId)
+        {
+            targetIdx = i;
+            break;
+        }
+    }
+    if (targetIdx < 0)
+    {
+        return Border{ nullptr };
+    }
+
+    auto const& outSlot = m_snapshot.audioOutputs[targetIdx];
+    auto const visibleHosts = CollectVisibleHostIndices();
+    uint32_t const onlineMask = ComputeVisibleHostMask(visibleHosts);
+    uint32_t const activeMask = outSlot.routedHostsMask & onlineMask;
+
+    Border sheet;
+    sheet.CornerRadius(LiquidGlass::UniformRadius(16.0));
+    sheet.Background(Ui::Brush(Ui::WithAlpha(DeckSurfaceSolid(m_palette), 0.96)));
+    sheet.BorderThickness(LiquidGlass::UniformThickness(1.0));
+    sheet.BorderBrush(Ui::Brush(DeckHairStrong(m_palette)));
+    sheet.Padding(Thickness{ 16.0, 16.0, 16.0, 16.0 });
+    sheet.HorizontalAlignment(HorizontalAlignment::Stretch);
+    sheet.VerticalAlignment(VerticalAlignment::Stretch);
+
+    StackPanel content;
+    content.Orientation(Orientation::Vertical);
+    content.VerticalAlignment(VerticalAlignment::Center);
+    content.Spacing(11.0);
+
+    // 标题行
+    StackPanel headRow;
+    headRow.Orientation(Orientation::Horizontal);
+    headRow.Spacing(7.0);
+    headRow.Children().Append(MakeIcon(OutputKindGlyph(outSlot.kind), 16.0, m_palette.Ink));
+
+    TextBlock headText;
+    std::wstring outName = Utf8ToWideLocal(outSlot.name);
+    headText.Text(hstring(outName.empty() ? L"输出设备" : outName));
+    headText.FontSize(15.0);
+    headText.FontWeight(FontWeights::Bold());
+    headText.Foreground(Ui::Brush(m_palette.Ink));
+    headText.MaxLines(1);
+    headText.TextTrimming(TextTrimming::CharacterEllipsis);
+    headText.VerticalAlignment(VerticalAlignment::Center);
+    headRow.Children().Append(headText);
+    content.Children().Append(headRow);
+
+    // 在线主机多选列表（点击即时生效）
+    StackPanel choices;
+    choices.Orientation(Orientation::Vertical);
+    choices.Spacing(6.0);
+
+    std::string const outId(outSlot.globalId);
+    for (int hi : visibleHosts)
+    {
+        bool const connected = (activeMask & (1u << static_cast<uint32_t>(hi))) != 0u;
+        std::string const hostId(m_snapshot.audioHosts[hi].hostId);
+
+        Border rowBtn;
+        rowBtn.Height(40.0);
+        rowBtn.CornerRadius(LiquidGlass::UniformRadius(12.0));
+        rowBtn.Padding(Thickness{ 13.0, 0.0, 13.0, 0.0 });
+        auto const bg = connected ? m_palette.InkCapsuleFill : DeckTile(m_palette);
+        auto const hoverBg = connected ? m_palette.InkCapsuleFill : DeckTileHover(m_palette);
+        auto const fg = connected ? m_palette.InkCapsuleText : m_palette.Ink;
+        rowBtn.Background(Ui::Brush(bg));
+
+        Grid rowGrid;
+        rowGrid.IsHitTestVisible(false);
+        AddCol(rowGrid, GridUnitType::Star, 1.0);
+        AddCol(rowGrid, GridUnitType::Auto, 0.0);
+
+        TextBlock nameTb;
+        nameTb.Text(hstring(HostDisplayFull(hi)));
+        nameTb.FontSize(13.0);
+        nameTb.FontWeight(FontWeights::SemiBold());
+        nameTb.Foreground(Ui::Brush(fg));
+        nameTb.VerticalAlignment(VerticalAlignment::Center);
+        nameTb.MaxLines(1);
+        nameTb.TextTrimming(TextTrimming::CharacterEllipsis);
+        Grid::SetColumn(nameTb, 0);
+        rowGrid.Children().Append(nameTb);
+
+        auto trailIcon = MakeIcon(connected ? kGlyphCheck : kGlyphPlus, 13.0, fg);
+        Grid::SetColumn(trailIcon, 1);
+        rowGrid.Children().Append(trailIcon);
+        rowBtn.Child(rowGrid);
+
+        BindSimpleHoverClick(rowBtn, m_alive, bg, hoverBg, [this, outId, hostId]() {
+            EmitAudioCommand(TrayProtocol::AudioUiOp::ToggleOutputHostRoute, outId, hostId, 0, false);
+        });
+        choices.Children().Append(rowBtn);
+    }
+    content.Children().Append(choices);
+
+    // 底栏：断开 + 完成
+    Grid foot;
+    foot.ColumnSpacing(7.0);
+    foot.Margin(Thickness{ 0.0, 2.0, 0.0, 0.0 });
+    AddCol(foot, GridUnitType::Star, 1.0);
+    AddCol(foot, GridUnitType::Star, 1.0);
+
+    Border disconnectBtn;
+    disconnectBtn.Height(36.0);
+    disconnectBtn.CornerRadius(LiquidGlass::UniformRadius(11.0));
+    disconnectBtn.Background(Ui::Brush(DeckTile(m_palette)));
+    TextBlock discTb;
+    discTb.Text(L"断开");
+    discTb.FontSize(12.5);
+    discTb.FontWeight(FontWeights::SemiBold());
+    discTb.Foreground(Ui::Brush(m_palette.Ink));
+    discTb.HorizontalAlignment(HorizontalAlignment::Center);
+    discTb.VerticalAlignment(VerticalAlignment::Center);
+    discTb.IsHitTestVisible(false);
+    disconnectBtn.Child(discTb);
+    BindSimpleHoverClick(disconnectBtn, m_alive, DeckTile(m_palette), DeckTileHover(m_palette), [this, outId]() {
+        EmitAudioCommand(TrayProtocol::AudioUiOp::DisconnectAllOutputRoutes, outId, "", 0, false);
+        m_tapePickOutputId.clear();
+        RebuildAll(true);
+    });
+    Grid::SetColumn(disconnectBtn, 0);
+    foot.Children().Append(disconnectBtn);
+
+    Border doneBtn;
+    doneBtn.Height(36.0);
+    doneBtn.CornerRadius(LiquidGlass::UniformRadius(11.0));
+    doneBtn.Background(Ui::Brush(m_palette.InkCapsuleFill));
+    TextBlock doneTb;
+    doneTb.Text(L"完成");
+    doneTb.FontSize(12.5);
+    doneTb.FontWeight(FontWeights::SemiBold());
+    doneTb.Foreground(Ui::Brush(m_palette.InkCapsuleText));
+    doneTb.HorizontalAlignment(HorizontalAlignment::Center);
+    doneTb.VerticalAlignment(VerticalAlignment::Center);
+    doneTb.IsHitTestVisible(false);
+    doneBtn.Child(doneTb);
+    BindSimpleHoverClick(doneBtn, m_alive, m_palette.InkCapsuleFill, m_palette.InkCapsuleFill, [this]() {
+        m_tapePickOutputId.clear();
+        RebuildAll(true);
+    });
+    Grid::SetColumn(doneBtn, 1);
+    foot.Children().Append(doneBtn);
+
+    content.Children().Append(foot);
+    sheet.Child(content);
+    return sheet;
+}
+
+// ============================================================================
+// 视图 1：场景磁带（Tape）— 极简状态条、正面磁带 + 3 列输出网格、背面即时连线编辑
+// ============================================================================
+void AudioMixerDeckControl::RebuildTapeView()
+{
+    auto const visibleHosts = CollectVisibleHostIndices();
+    int const activeCnt = CountActiveOutputs(visibleHosts);
+
+    StackPanel stack;
+    stack.Orientation(Orientation::Vertical);
+    stack.Spacing(9.0);
+
+    // 1. 顶栏电脑音源条（各在线主机 38 DIP 音量块横排）
+    if (!visibleHosts.empty())
+    {
+        Grid sourceBar;
+        sourceBar.ColumnSpacing(6.0);
+        for (size_t i = 0; i < visibleHosts.size(); ++i)
+        {
+            AddCol(sourceBar, GridUnitType::Star, 1.0);
+            int const hi = visibleHosts[i];
+            auto const& h = m_snapshot.audioHosts[hi];
+            auto tile = CreateVolumeTile(
+                VolumeTileStyle::SingleRow,
+                h.hostId,
+                HostDisplayShort(hi),
+                h.volume,
+                h.muted,
+                /*isMic=*/false,
+                /*useSurfaceBg=*/false,
+                /*showLivePip=*/false,
+                h.isLocal ? kGlyphLaptop : kGlyphDisplay,
+                TrayProtocol::AudioUiOp::ToggleHostMute,
+                TrayProtocol::AudioUiOp::SetHostVolume);
+            Grid::SetColumn(tile, static_cast<int>(i));
+            sourceBar.Children().Append(tile);
+        }
+        stack.Children().Append(sourceBar);
+    }
+
+    // 2. 控制条：左 6x6 状态圆点 + 状态文案；右 编辑线路/完成（改动即时生效）
+    Grid tapeBar;
+    AddCol(tapeBar, GridUnitType::Star, 1.0);
+    AddCol(tapeBar, GridUnitType::Auto, 0.0);
+
+    StackPanel metaRow;
+    metaRow.Orientation(Orientation::Horizontal);
+    metaRow.Spacing(6.0);
+    metaRow.VerticalAlignment(VerticalAlignment::Center);
+    metaRow.Padding(Thickness{ 2.0, 0.0, 0.0, 0.0 });
+    metaRow.Children().Append(MakeDot(6.0, activeCnt > 0 ? m_palette.Jade : DeckSteel(m_palette)));
+
+    TextBlock metaTb;
+    if (m_tapeFlipped)
+    {
+        metaTb.Text(L"选择各设备接入音源");
+    }
+    else if (activeCnt > 0)
+    {
+        metaTb.Text(hstring(std::to_wstring(activeCnt) + L" 台设备输出中"));
+    }
+    else
+    {
+        metaTb.Text(L"暂无输出");
+    }
+    metaTb.FontSize(12.0);
+    metaTb.FontWeight(FontWeights::SemiBold());
+    metaTb.Foreground(Ui::Brush(m_palette.Titanium));
+    metaTb.VerticalAlignment(VerticalAlignment::Center);
+    metaRow.Children().Append(metaTb);
+    Grid::SetColumn(metaRow, 0);
+    tapeBar.Children().Append(metaRow);
+
+    Border flipPill;
+    flipPill.Height(28.0);
+    flipPill.CornerRadius(LiquidGlass::UniformRadius(14.0));
+    flipPill.Padding(Thickness{ 11.0, 0.0, 11.0, 0.0 });
+    flipPill.Background(Ui::Brush(DeckTile(m_palette)));
+
+    StackPanel flipContent;
+    flipContent.Orientation(Orientation::Horizontal);
+    flipContent.Spacing(5.0);
+    flipContent.VerticalAlignment(VerticalAlignment::Center);
+    flipContent.IsHitTestVisible(false);
+    flipContent.Children().Append(MakeIcon(kGlyphSwitch, 12.0, m_palette.Ink));
+
+    TextBlock flipTb;
+    flipTb.Text(m_tapeFlipped ? L"完成" : L"编辑线路");
+    flipTb.FontSize(12.0);
+    flipTb.FontWeight(FontWeights::SemiBold());
+    flipTb.Foreground(Ui::Brush(m_palette.Ink));
+    flipTb.VerticalAlignment(VerticalAlignment::Center);
+    flipContent.Children().Append(flipTb);
+    flipPill.Child(flipContent);
+
+    BindSimpleHoverClick(flipPill, m_alive, DeckTile(m_palette), DeckTileHover(m_palette), [this]() {
+        m_tapeFlipped = !m_tapeFlipped;
+        m_tapePickOutputId.clear();
+        RebuildAll(true);
+    });
+    Grid::SetColumn(flipPill, 1);
+    tapeBar.Children().Append(flipPill);
+    stack.Children().Append(tapeBar);
+
+    // 3. 中央区：正面磁带 + 3 列输出网格 / 背面可滚动连线编辑行
+    if (!m_tapeFlipped)
+    {
+        // 142 DIP 高可点击矢量磁带
+        Border tapeBtn;
+        tapeBtn.Height(142.0);
+        tapeBtn.CornerRadius(LiquidGlass::UniformRadius(15.0));
+        tapeBtn.Background(Ui::Brush(Ui::Rgba(0, 0, 0, 0)));
+        Automation::AutomationProperties::SetName(tapeBtn, L"翻面编辑线路");
+
+        auto cassette = AudioRouterThumbnails::BuildCassetteCanvas(activeCnt, m_palette);
+        m_leftReelTransform = cassette.leftReel;
+        m_rightReelTransform = cassette.rightReel;
+        if (m_leftReelTransform) m_leftReelTransform.Angle(m_reelAngleDeg);
+        if (m_rightReelTransform) m_rightReelTransform.Angle(m_reelAngleDeg);
+        tapeBtn.Child(cassette.root);
+
+        BindSimpleHoverClick(
+            tapeBtn,
+            m_alive,
+            Ui::Rgba(0, 0, 0, 0),
+            Ui::Rgba(0, 0, 0, 0),
+            [this]() {
+                m_tapeFlipped = true;
+                m_tapePickOutputId.clear();
+                RebuildAll(true);
+            });
+        stack.Children().Append(tapeBtn);
+
+        // 下方 3 列等宽输出设备网格（一行最多 3 个，超过自动排入第二行）
+        int const outCount = std::clamp(m_snapshot.audioOutputCount, 0, TrayProtocol::MaxAudioOutputs);
+        if (outCount > 0)
+        {
+            Grid outGrid;
+            outGrid.ColumnSpacing(6.0);
+            outGrid.RowSpacing(6.0);
+            AddCol(outGrid, GridUnitType::Star, 1.0);
+            AddCol(outGrid, GridUnitType::Star, 1.0);
+            AddCol(outGrid, GridUnitType::Star, 1.0);
+
+            int const numRows = (outCount + 2) / 3;
+            for (int r = 0; r < numRows; ++r)
+            {
+                AddRow(outGrid, GridUnitType::Auto, 0.0);
+            }
+
+            for (int i = 0; i < outCount; ++i)
+            {
+                auto const& o = m_snapshot.audioOutputs[i];
+                std::wstring name = Utf8ToWideLocal(o.name);
+                bool const muted = o.muted || o.suspendedByDisconnect || !o.online;
+                bool const live = IsOutputLive(i, visibleHosts);
+
+                auto tile = CreateVolumeTile(
+                    VolumeTileStyle::TapeGridCard,
+                    o.globalId,
+                    name.empty() ? L"扬声器" : name,
+                    o.volume,
+                    muted,
+                    /*isMic=*/false,
+                    /*useSurfaceBg=*/false,
+                    /*showLivePip=*/live,
+                    OutputKindGlyph(o.kind),
+                    TrayProtocol::AudioUiOp::ToggleOutputMute,
+                    TrayProtocol::AudioUiOp::SetOutputVolume);
+                Grid::SetRow(tile, i / 3);
+                Grid::SetColumn(tile, i % 3);
+                outGrid.Children().Append(tile);
+            }
+            stack.Children().Append(outGrid);
+        }
+    }
+    else
+    {
+        // 背面：按物理主机分组的可滚动设备连线编辑行（MaxHeight 224）
+        ScrollViewer editorScroll;
+        editorScroll.MaxHeight(224.0);
+        editorScroll.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);
+        editorScroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
+
+        StackPanel editorList;
+        editorList.Orientation(Orientation::Vertical);
+        editorList.Spacing(6.0);
+        editorList.Padding(Thickness{ 0.0, 0.0, 2.0, 0.0 });
+
+        uint32_t const onlineMask = ComputeVisibleHostMask(visibleHosts);
+        auto const groups = CollectGroupedOutputs();
+        for (size_t gi = 0; gi < groups.size(); ++gi)
+        {
+            editorList.Children().Append(CreateHostGroupHeader(groups[gi].hostTitle, gi == 0, m_palette));
+            for (int oi : groups[gi].outputIndices)
+            {
+                auto const& o = m_snapshot.audioOutputs[oi];
+                std::wstring outName = Utf8ToWideLocal(o.name);
+                bool const muted = o.muted || o.suspendedByDisconnect || !o.online;
+                uint32_t const mask = o.routedHostsMask & onlineMask;
+                std::wstring joined = JoinedRoutedHosts(mask, visibleHosts, L" + ");
+                bool const isConnected = !joined.empty();
+
+                Grid row;
+                row.ColumnSpacing(6.0);
+                row.MinHeight(38.0);
+                AddCol(row, GridUnitType::Star, 1.15);
+                AddCol(row, GridUnitType::Star, 0.90);
+
+                auto volTile = CreateVolumeTile(
+                    VolumeTileStyle::SingleRow,
+                    o.globalId,
+                    outName.empty() ? L"扬声器" : outName,
+                    o.volume,
+                    muted,
+                    /*isMic=*/false,
+                    /*useSurfaceBg=*/false,
+                    /*showLivePip=*/false,
+                    OutputKindGlyph(o.kind),
+                    TrayProtocol::AudioUiOp::ToggleOutputMute,
+                    TrayProtocol::AudioUiOp::SetOutputVolume);
+                Grid::SetColumn(volTile, 0);
+                row.Children().Append(volTile);
+
+                Border pickBtn;
+                pickBtn.Height(38.0);
+                pickBtn.CornerRadius(LiquidGlass::UniformRadius(12.0));
+                pickBtn.Padding(Thickness{ 10.0, 0.0, 10.0, 0.0 });
+                pickBtn.Background(Ui::Brush(DeckTile(m_palette)));
+
+                Grid pickGrid;
+                pickGrid.IsHitTestVisible(false);
+                AddCol(pickGrid, GridUnitType::Star, 1.0);
+                AddCol(pickGrid, GridUnitType::Auto, 0.0);
+
+                TextBlock pickTb;
+                pickTb.Text(hstring(isConnected ? joined : L"未连接"));
+                pickTb.FontSize(12.5);
+                pickTb.FontWeight(FontWeights::SemiBold());
+                pickTb.Foreground(Ui::Brush(isConnected ? m_palette.Ink : DeckMutedText(m_palette)));
+                pickTb.MaxLines(1);
+                pickTb.TextTrimming(TextTrimming::CharacterEllipsis);
+                pickTb.VerticalAlignment(VerticalAlignment::Center);
+                Grid::SetColumn(pickTb, 0);
+                pickGrid.Children().Append(pickTb);
+
+                auto chev = MakeIcon(kGlyphChevronDown, 11.0, isConnected ? m_palette.Ink : DeckMutedText(m_palette));
+                Grid::SetColumn(chev, 1);
+                pickGrid.Children().Append(chev);
+                pickBtn.Child(pickGrid);
+
+                std::string const outId(o.globalId);
+                BindSimpleHoverClick(pickBtn, m_alive, DeckTile(m_palette), DeckTileHover(m_palette), [this, outId]() {
+                    m_tapePickOutputId = outId;
+                    RebuildAll(true);
+                });
+
+                Grid::SetColumn(pickBtn, 1);
+                row.Children().Append(pickBtn);
+                editorList.Children().Append(row);
+            }
+        }
+
+        editorScroll.Content(editorList);
+        auto alive = m_alive;
+        editorScroll.ViewChanged([this, alive](IInspectable const& sender, auto const&) {
+            if (!*alive) return;
+            if (auto sv = sender.try_as<ScrollViewer>())
+            {
+                m_savedEditorScrollY = sv.VerticalOffset();
+            }
+        });
+        if (m_savedEditorScrollY > 0.5)
+        {
+            double const restoreY = m_savedEditorScrollY;
+            editorScroll.Loaded([alive, restoreY](IInspectable const& sender, auto const&) {
+                if (!*alive) return;
+                if (auto sv = sender.try_as<ScrollViewer>())
+                {
+                    sv.ChangeView(nullptr, BoxDoubleRef(restoreY), nullptr, true);
+                }
+            });
+        }
+        stack.Children().Append(editorScroll);
+    }
+
+    m_instrumentHost.Children().Append(stack);
+
+    // 选源浮层（点击选源按钮时叠放于视图区域之上）
+    if (!m_tapePickOutputId.empty())
+    {
+        if (auto sheet = CreatePickerOverlaySheet())
+        {
+            m_instrumentHost.Children().Append(sheet);
+        }
+    }
+}
+
+// ============================================================================
+// 视图 2：触点矩阵（Matrix）— 固定高 316 DIP
+// ============================================================================
+void AudioMixerDeckControl::RebuildMatrixView()
+{
+    auto const visibleHosts = CollectVisibleHostIndices();
+    size_t const nHosts = visibleHosts.size();
+    uint32_t const onlineMask = ComputeVisibleHostMask(visibleHosts);
+
+    Grid wrap;
+    wrap.Height(316.0);
+    wrap.RowSpacing(6.0);
+    AddRow(wrap, GridUnitType::Pixel, 48.0);
+    AddRow(wrap, GridUnitType::Star, 1.0);
+
+    auto configureMatrixCols = [nHosts](Grid const& g) {
+        g.ColumnSpacing(6.0);
+        AddCol(g, GridUnitType::Star, 46.0);
+        if (nHosts > 0)
+        {
+            double const each = 54.0 / static_cast<double>(nHosts);
+            for (size_t i = 0; i < nHosts; ++i)
+            {
+                AddCol(g, GridUnitType::Star, each);
+            }
+        }
+    };
+
+    // 顶行（高 48 DIP）：左 46%「输出 / 音源」，右等分电脑音源列头
+    Grid head;
+    configureMatrixCols(head);
+
+    StackPanel axis;
+    axis.Orientation(Orientation::Horizontal);
+    axis.Spacing(6.0);
+    axis.Padding(Thickness{ 6.0, 0.0, 0.0, 0.0 });
+    axis.VerticalAlignment(VerticalAlignment::Center);
+    axis.Children().Append(MakeIcon(kGlyphSwitch, 14.0, m_palette.Titanium));
+
+    TextBlock axisTb;
+    axisTb.Text(L"输出 / 音源");
+    axisTb.FontSize(12.0);
+    axisTb.FontWeight(FontWeights::SemiBold());
+    axisTb.Foreground(Ui::Brush(m_palette.Titanium));
+    axisTb.VerticalAlignment(VerticalAlignment::Center);
+    axis.Children().Append(axisTb);
+    Grid::SetColumn(axis, 0);
+    head.Children().Append(axis);
+
+    for (size_t i = 0; i < nHosts; ++i)
+    {
+        int const hi = visibleHosts[i];
+        auto const& h = m_snapshot.audioHosts[hi];
+        auto srcTile = CreateVolumeTile(
+            VolumeTileStyle::MatrixHeader,
+            h.hostId,
+            HostDisplayShort(hi),
+            h.volume,
+            h.muted,
+            /*isMic=*/false,
+            /*useSurfaceBg=*/false,
+            /*showLivePip=*/false,
+            /*normalGlyph=*/nullptr,
+            TrayProtocol::AudioUiOp::ToggleHostMute,
+            TrayProtocol::AudioUiOp::SetHostVolume);
+        Grid::SetColumn(srcTile, static_cast<int>(i + 1));
+        head.Children().Append(srcTile);
+    }
+    Grid::SetRow(head, 0);
+    wrap.Children().Append(head);
+
+    // 主体可滚动区：按物理主机分组，每行高 46 DIP
+    ScrollViewer bodyScroll;
+    bodyScroll.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);
+    bodyScroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
+
+    StackPanel bodyList;
+    bodyList.Orientation(Orientation::Vertical);
+    bodyList.Spacing(6.0);
+    bodyList.Padding(Thickness{ 0.0, 0.0, 2.0, 0.0 });
+
+    auto const groups = CollectGroupedOutputs();
+    for (size_t gi = 0; gi < groups.size(); ++gi)
+    {
+        bodyList.Children().Append(CreateHostGroupHeader(groups[gi].hostTitle, gi == 0, m_palette));
+        for (int oi : groups[gi].outputIndices)
+        {
+            auto const& o = m_snapshot.audioOutputs[oi];
+            std::wstring outName = Utf8ToWideLocal(o.name);
+            bool const muted = o.muted || o.suspendedByDisconnect || !o.online;
+            std::string const outId(o.globalId);
+
+            Grid row;
+            row.MinHeight(46.0);
+            configureMatrixCols(row);
+
+            auto outTile = CreateVolumeTile(
+                VolumeTileStyle::MatrixOutput,
+                outId,
+                outName.empty() ? L"扬声器" : outName,
+                o.volume,
+                muted,
+                /*isMic=*/false,
+                /*useSurfaceBg=*/false,
+                /*showLivePip=*/false,
+                OutputKindGlyph(o.kind),
+                TrayProtocol::AudioUiOp::ToggleOutputMute,
+                TrayProtocol::AudioUiOp::SetOutputVolume);
+            Grid::SetColumn(outTile, 0);
+            row.Children().Append(outTile);
+
+            for (size_t i = 0; i < nHosts; ++i)
+            {
+                int const hi = visibleHosts[i];
+                std::string const hostId(m_snapshot.audioHosts[hi].hostId);
+                bool const active = ((o.routedHostsMask & onlineMask) & (1u << static_cast<uint32_t>(hi))) != 0u;
+                int const eff = EffectiveVolume(oi, hi);
+
+                Border cell;
+                cell.Height(46.0);
+                cell.CornerRadius(LiquidGlass::UniformRadius(12.0));
+                auto const bg = active ? m_palette.InkCapsuleFill : DeckTile(m_palette);
+                auto const hoverBg = active ? m_palette.InkCapsuleFill : DeckTileHover(m_palette);
+                cell.Background(Ui::Brush(bg));
+
+                Grid cellGrid;
+                cellGrid.IsHitTestVisible(false);
+                if (active)
+                {
+                    cellGrid.Children().Append(CreateSignalBars(eff > 0, m_palette.InkCapsuleText));
+                    if (eff > 0)
+                    {
+                        auto pip = MakeDot(5.0, m_palette.Jade);
+                        pip.HorizontalAlignment(HorizontalAlignment::Right);
+                        pip.VerticalAlignment(VerticalAlignment::Top);
+                        pip.Margin(Thickness{ 0.0, 7.0, 7.0, 0.0 });
+                        cellGrid.Children().Append(pip);
+                    }
+                }
+                else
+                {
+                    cellGrid.Children().Append(MakeIcon(kGlyphPlus, 13.0, DeckMutedText(m_palette)));
+                }
+                cell.Child(cellGrid);
+
+                BindSimpleHoverClick(cell, m_alive, bg, hoverBg, [this, outId, hostId]() {
+                    EmitAudioCommand(TrayProtocol::AudioUiOp::ToggleOutputHostRoute, outId, hostId, 0, false);
+                });
+
+                Grid::SetColumn(cell, static_cast<int>(i + 1));
+                row.Children().Append(cell);
+            }
+
+            bodyList.Children().Append(row);
+        }
+    }
+
+    bodyScroll.Content(bodyList);
+    auto alive = m_alive;
+    bodyScroll.ViewChanged([this, alive](IInspectable const& sender, auto const&) {
+        if (!*alive) return;
+        if (auto sv = sender.try_as<ScrollViewer>())
+        {
+            m_savedMatrixScrollY = sv.VerticalOffset();
+        }
+    });
+    if (m_savedMatrixScrollY > 0.5)
+    {
+        double const restoreY = m_savedMatrixScrollY;
+        bodyScroll.Loaded([alive, restoreY](IInspectable const& sender, auto const&) {
+            if (!*alive) return;
+            if (auto sv = sender.try_as<ScrollViewer>())
+            {
+                sv.ChangeView(nullptr, winrt::Windows::Foundation::IReference<double>{ restoreY }, nullptr, true);
+            }
+        });
+    }
+
+    Grid::SetRow(bodyScroll, 1);
+    wrap.Children().Append(bodyScroll);
+    m_instrumentHost.Children().Append(wrap);
+}
+
+// ============================================================================
+// 视图 3：监听转盘（Dial）— 固定高 316 DIP
+// ============================================================================
+void AudioMixerDeckControl::RebuildDialView()
+{
+    auto const visibleHosts = CollectVisibleHostIndices();
+    uint32_t const onlineMask = ComputeVisibleHostMask(visibleHosts);
+    int const focusedIdx = ResolveFocusedOutputIndex();
+
+    Grid wrap;
+    wrap.Height(316.0);
+    wrap.RowSpacing(9.0);
+    AddRow(wrap, GridUnitType::Auto, 0.0);
+    AddRow(wrap, GridUnitType::Star, 1.0);
+    AddRow(wrap, GridUnitType::Auto, 0.0);
+
+    // 1. 顶部按住横拖 Dock（按物理主机分组并以 1 DIP 竖线分隔）
+    Border dockShell;
+    dockShell.CornerRadius(LiquidGlass::UniformRadius(14.0));
+    dockShell.Background(Ui::Brush(DeckTile(m_palette)));
+    dockShell.Padding(Thickness{ 4.0, 4.0, 4.0, 4.0 });
+
+    ScrollViewer dockScroll;
+    dockScroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Hidden);
+    dockScroll.VerticalScrollBarVisibility(ScrollBarVisibility::Disabled);
+
+    StackPanel dockRow;
+    dockRow.Orientation(Orientation::Horizontal);
+    dockRow.Spacing(4.0);
+
+    auto dockDrag = std::make_shared<HorizontalDragScrollState>();
+    auto const groups = CollectGroupedOutputs();
+    for (size_t gi = 0; gi < groups.size(); ++gi)
+    {
+        if (gi > 0)
+        {
+            Border sep;
+            sep.Width(1.0);
+            sep.Background(Ui::Brush(DeckHairStrong(m_palette)));
+            sep.Margin(Thickness{ 2.0, 7.0, 2.0, 7.0 });
+            dockRow.Children().Append(sep);
+        }
+        for (int oi : groups[gi].outputIndices)
+        {
+            auto const& item = m_snapshot.audioOutputs[oi];
+            bool const chosen = (oi == focusedIdx);
+            bool const live = IsOutputLive(oi, visibleHosts);
+            std::wstring name = Utf8ToWideLocal(item.name);
+            std::string const outId(item.globalId);
+
+            Border btn;
+            btn.MinWidth(74.0);
+            btn.Height(44.0);
+            btn.Padding(Thickness{ 9.0, 0.0, 9.0, 0.0 });
+            btn.CornerRadius(LiquidGlass::UniformRadius(10.0));
+            btn.Background(Ui::Brush(chosen ? DeckSurfaceSolid(m_palette) : Ui::Rgba(0, 0, 0, 0)));
+
+            StackPanel btnStack;
+            btnStack.Orientation(Orientation::Vertical);
+            btnStack.HorizontalAlignment(HorizontalAlignment::Center);
+            btnStack.VerticalAlignment(VerticalAlignment::Center);
+            btnStack.Spacing(2.0);
+            btnStack.IsHitTestVisible(false);
+
+            auto const fg = chosen ? m_palette.Ink : m_palette.Titanium;
+            btnStack.Children().Append(MakeIcon(OutputKindGlyph(item.kind), 14.0, fg));
+
+            StackPanel labelRow;
+            labelRow.Orientation(Orientation::Horizontal);
+            labelRow.HorizontalAlignment(HorizontalAlignment::Center);
+            labelRow.Spacing(4.0);
+            if (live)
+            {
+                labelRow.Children().Append(MakeDot(5.0, m_palette.Jade));
+            }
+            TextBlock tb;
+            tb.Text(hstring(name.empty() ? L"扬声器" : name));
+            tb.FontSize(12.0);
+            tb.FontWeight(FontWeights::SemiBold());
+            tb.Foreground(Ui::Brush(fg));
+            tb.MaxWidth(76.0);
+            tb.MaxLines(1);
+            tb.TextTrimming(TextTrimming::CharacterEllipsis);
+            labelRow.Children().Append(tb);
+            btnStack.Children().Append(labelRow);
+
+            btn.Child(btnStack);
+
+            BindHorizontalDragScrollItem(
+                btn,
+                dockScroll,
+                dockDrag,
+                m_alive,
+                [this, outId]() {
+                    m_localFocusedOutputId = outId;
+                    EmitAudioCommand(TrayProtocol::AudioUiOp::SelectFocusedOutput, outId, "", 0, false);
+                    RebuildAll(true);
+                },
+                [this](double offset) {
+                    m_savedDockScrollX = offset;
+                });
+            dockRow.Children().Append(btn);
+        }
+    }
+
+    dockScroll.Content(dockRow);
+    auto alive = m_alive;
+    dockScroll.ViewChanged([this, alive](IInspectable const& sender, auto const&) {
+        if (!*alive) return;
+        if (auto sv = sender.try_as<ScrollViewer>())
+        {
+            m_savedDockScrollX = sv.HorizontalOffset();
+        }
+    });
+    if (m_savedDockScrollX > 0.5)
+    {
+        double const restoreX = m_savedDockScrollX;
+        dockScroll.Loaded([alive, restoreX](IInspectable const& sender, auto const&) {
+            if (!*alive) return;
+            if (auto sv = sender.try_as<ScrollViewer>())
+            {
+                sv.ChangeView(BoxDoubleRef(restoreX), nullptr, nullptr, true);
+            }
+        });
+    }
+    dockShell.Child(dockScroll);
+    Grid::SetRow(dockShell, 0);
+    wrap.Children().Append(dockShell);
+
+    // 2. 中央 168x168 精密单色旋钮 + 两侧 32x32 圆形 -/+ 微调钮
+    Grid knobArea;
+    knobArea.MinHeight(178.0);
+    knobArea.HorizontalAlignment(HorizontalAlignment::Stretch);
+
+    if (focusedIdx >= 0)
+    {
+        auto const& outSlot = m_snapshot.audioOutputs[focusedIdx];
+        std::string const outId(outSlot.globalId);
+        std::wstring const outName = Utf8ToWideLocal(outSlot.name);
+        int const curVol = std::clamp(outSlot.volume, 0, 100);
+        bool const curMuted = outSlot.muted || outSlot.suspendedByDisconnect || !outSlot.online;
+
+        auto makeTrimBtn = [&](wchar_t const* glyph, int delta, HorizontalAlignment align, Thickness margin, wchar_t const* name) {
+            Border btn;
+            btn.Width(32.0);
+            btn.Height(32.0);
+            btn.CornerRadius(LiquidGlass::UniformRadius(16.0));
+            btn.Background(Ui::Brush(DeckTile(m_palette)));
+            btn.HorizontalAlignment(align);
+            btn.VerticalAlignment(VerticalAlignment::Center);
+            btn.Margin(margin);
+            Automation::AutomationProperties::SetName(btn, name);
+            btn.Child(MakeIcon(glyph, 13.0, m_palette.Ink));
+            BindSimpleHoverClick(btn, m_alive, DeckTile(m_palette), DeckTileHover(m_palette), [this, outId, curVol, delta]() {
+                int const next = std::clamp(curVol + delta, 0, 100);
+                EmitAudioCommand(TrayProtocol::AudioUiOp::SetOutputVolume, outId, "", next, false);
+            });
+            return btn;
+        };
+
+        knobArea.Children().Append(makeTrimBtn(kGlyphMinus, -1, HorizontalAlignment::Left, Thickness{ 8.0, 0.0, 0.0, 0.0 }, L"减小音量"));
+        knobArea.Children().Append(makeTrimBtn(kGlyphPlus, 1, HorizontalAlignment::Right, Thickness{ 0.0, 0.0, 8.0, 0.0 }, L"增大音量"));
+
+        // 168x168 旋钮交互体
+        Grid knob;
+        knob.Width(168.0);
+        knob.Height(168.0);
+        knob.HorizontalAlignment(HorizontalAlignment::Center);
+        knob.VerticalAlignment(VerticalAlignment::Center);
+        knob.Background(Ui::Brush(Ui::Rgba(0, 0, 0, 0)));
+
+        Grid ticksHost;
+        ticksHost.Width(168.0);
+        ticksHost.Height(168.0);
+        ticksHost.IsHitTestVisible(false);
+        ticksHost.Children().Append(AudioRouterThumbnails::BuildDialTicksCanvas(curVol, curMuted, m_palette));
+        knob.Children().Append(ticksHost);
+
+        // 内盘 122x122
+        LinearGradientBrush faceBg;
+        faceBg.StartPoint(winrt::Windows::Foundation::Point{ 0.0f, 0.0f });
+        faceBg.EndPoint(winrt::Windows::Foundation::Point{ 1.0f, 1.0f });
+        faceBg.GradientStops().Append(LiquidGlass::Detail::MakeStop(DeckKnobTop(m_palette), 0.0));
+        faceBg.GradientStops().Append(LiquidGlass::Detail::MakeStop(DeckKnobBottom(m_palette), 1.0));
+
+        Border face;
+        face.Width(122.0);
+        face.Height(122.0);
+        face.CornerRadius(LiquidGlass::UniformRadius(61.0));
+        face.Background(faceBg);
+        face.BorderThickness(LiquidGlass::UniformThickness(1.0));
+        face.BorderBrush(Ui::Brush(m_palette.Hairline));
+        face.HorizontalAlignment(HorizontalAlignment::Center);
+        face.VerticalAlignment(VerticalAlignment::Center);
+        face.IsHitTestVisible(false);
+
+        Grid faceGrid;
+        // 旋转指针
+        Canvas needleCanvas;
+        needleCanvas.Width(122.0);
+        needleCanvas.Height(122.0);
+        needleCanvas.IsHitTestVisible(false);
+
+        RotateTransform needleRot;
+        needleRot.CenterX(61.0);
+        needleRot.CenterY(61.0);
+        needleRot.Angle(static_cast<double>(curVol) * 2.8 - 140.0);
+        needleCanvas.RenderTransform(needleRot);
+
+        Border needlePill;
+        needlePill.Width(3.0);
+        needlePill.Height(9.0);
+        needlePill.CornerRadius(LiquidGlass::UniformRadius(1.5));
+        needlePill.Background(Ui::Brush(curMuted ? DeckMutedText(m_palette) : m_palette.Ink));
+        Canvas::SetLeft(needlePill, 59.5);
+        Canvas::SetTop(needlePill, 7.0);
+        needleCanvas.Children().Append(needlePill);
+        faceGrid.Children().Append(needleCanvas);
+
+        // 中央大号百分比 + 设备名/静音
+        StackPanel centerReadout;
+        centerReadout.Orientation(Orientation::Vertical);
+        centerReadout.HorizontalAlignment(HorizontalAlignment::Center);
+        centerReadout.VerticalAlignment(VerticalAlignment::Center);
+
+        StackPanel numRow;
+        numRow.Orientation(Orientation::Horizontal);
+        numRow.HorizontalAlignment(HorizontalAlignment::Center);
+
+        TextBlock bigNum;
+        bigNum.Text(hstring(std::to_wstring(curVol)));
+        bigNum.FontSize(30.0);
+        bigNum.FontWeight(FontWeights::SemiBold());
+        bigNum.Foreground(Ui::Brush(curMuted ? DeckMutedText(m_palette) : m_palette.Ink));
+        bigNum.TextDecorations(curMuted ? TextDecorations::Strikethrough : TextDecorations::None);
+        LiquidGlass::SetTabularDigits(bigNum);
+        numRow.Children().Append(bigNum);
+
+        TextBlock pctSign;
+        pctSign.Text(L"%");
+        pctSign.FontSize(14.0);
+        pctSign.FontWeight(FontWeights::SemiBold());
+        pctSign.Foreground(Ui::Brush(curMuted ? DeckMutedText(m_palette) : m_palette.Ink));
+        pctSign.VerticalAlignment(VerticalAlignment::Bottom);
+        pctSign.Margin(Thickness{ 1.0, 0.0, 0.0, 5.0 });
+        numRow.Children().Append(pctSign);
+        centerReadout.Children().Append(numRow);
+
+        TextBlock subName;
+        subName.Text(hstring(curMuted ? L"静音" : (outName.empty() ? L"扬声器" : outName)));
+        subName.FontSize(12.0);
+        subName.Foreground(Ui::Brush(m_palette.Titanium));
+        subName.MaxWidth(94.0);
+        subName.MaxLines(1);
+        subName.TextTrimming(TextTrimming::CharacterEllipsis);
+        subName.HorizontalAlignment(HorizontalAlignment::Center);
+        centerReadout.Children().Append(subName);
+
+        faceGrid.Children().Append(centerReadout);
+        face.Child(faceGrid);
+        knob.Children().Append(face);
+
+        // 旋钮拖拽手势（>= 4 DIP 锁主轴 x/y，1.5 DIP = 1%，严禁滚轮调音）
+        struct DialDragState
+        {
+            bool pointerDown{ false };
+            bool wasDragging{ false };
+            int lockedAxis{ 0 }; // 0=none, 1=x, 2=y
+            double startX{ 0.0 };
+            double startY{ 0.0 };
+            int startVol{ 0 };
+            int currentVol{ 0 };
+            int lastSentVol{ -1 };
+            ULONGLONG lastSendTick{ 0 };
+            bool trailingPending{ false };
+            DispatcherQueueTimer trailingTimer{ nullptr };
+        };
+        auto dst = std::make_shared<DialDragState>();
+        dst->startVol = curVol;
+        dst->currentVol = curVol;
+
+        auto weakKnob = winrt::make_weak(knob);
+        auto weakTicks = winrt::make_weak(ticksHost);
+        auto weakNeedle = winrt::make_weak(needleRot);
+        auto weakNeedlePill = winrt::make_weak(needlePill);
+        auto weakBigNum = winrt::make_weak(bigNum);
+        auto weakPctSign = winrt::make_weak(pctSign);
+        auto weakSubName = winrt::make_weak(subName);
+        UiPalette const paletteCopy = m_palette;
+
+        knob.PointerPressed([alive, dst, weakKnob](auto const&, PointerRoutedEventArgs const& args) {
+            if (!*alive) return;
+            auto strong = weakKnob.get();
+            if (!strong || !LiquidGlass::Detail::IsPrimaryPointerPress(args, strong)) return;
+
+            auto const pt = args.GetCurrentPoint(strong).Position();
+            dst->pointerDown = true;
+            dst->wasDragging = false;
+            dst->lockedAxis = 0;
+            dst->startX = static_cast<double>(pt.X);
+            dst->startY = static_cast<double>(pt.Y);
+            dst->startVol = dst->currentVol;
+            dst->lastSentVol = -1;
+            dst->lastSendTick = 0;
+            strong.CapturePointer(args.Pointer());
+            args.Handled(true);
+        });
+
+        knob.PointerMoved([this, alive, dst, weakKnob, weakTicks, weakNeedle, weakNeedlePill, weakBigNum, weakPctSign, weakSubName, outId, outName, paletteCopy](
+                              auto const&, PointerRoutedEventArgs const& args) {
+            if (!*alive || !dst->pointerDown) return;
+            auto strong = weakKnob.get();
+            if (!strong) return;
+
+            auto const pt = args.GetCurrentPoint(strong).Position();
+            double const dx = static_cast<double>(pt.X) - dst->startX;
+            double const dy = dst->startY - static_cast<double>(pt.Y); // 向上拖动增大音量
+
+            if (!dst->wasDragging)
+            {
+                if (std::hypot(dx, dy) < 4.0) return;
+                dst->wasDragging = true;
+                dst->lockedAxis = (std::abs(dx) > std::abs(dy)) ? 1 : 2;
+                m_anyTileDragging = true;
+            }
+
+            double const delta = ((dst->lockedAxis == 1) ? dx : dy) / 1.5;
+            int const nextVol = std::clamp(
+                static_cast<int>(std::lround(static_cast<double>(dst->startVol) + delta)),
+                0,
+                100);
+            dst->currentVol = nextVol;
+
+            if (auto th = weakTicks.get())
+            {
+                th.Children().Clear();
+                th.Children().Append(AudioRouterThumbnails::BuildDialTicksCanvas(nextVol, false, paletteCopy));
+            }
+            if (auto nr = weakNeedle.get()) nr.Angle(static_cast<double>(nextVol) * 2.8 - 140.0);
+            if (auto np = weakNeedlePill.get()) np.Background(Ui::Brush(paletteCopy.Ink));
+            if (auto bn = weakBigNum.get())
+            {
+                bn.Text(hstring(std::to_wstring(nextVol)));
+                bn.Foreground(Ui::Brush(paletteCopy.Ink));
+                bn.TextDecorations(TextDecorations::None);
+            }
+            if (auto ps = weakPctSign.get()) ps.Foreground(Ui::Brush(paletteCopy.Ink));
+            if (auto sn = weakSubName.get()) sn.Text(hstring(outName.empty() ? L"扬声器" : outName));
+
+            ULONGLONG const now = ::GetTickCount64();
+            if (nextVol != dst->lastSentVol && (now - dst->lastSendTick) >= 50ULL)
+            {
+                dst->lastSendTick = now;
+                dst->lastSentVol = nextVol;
+                dst->trailingPending = false;
+                EmitAudioCommand(TrayProtocol::AudioUiOp::SetOutputVolume, outId, "", nextVol, true);
+            }
+            else
+            {
+                dst->trailingPending = true;
+                if (!dst->trailingTimer)
+                {
+                    if (auto dq = DispatcherQueue::GetForCurrentThread())
+                    {
+                        dst->trailingTimer = dq.CreateTimer();
+                        dst->trailingTimer.Interval(std::chrono::milliseconds(50));
+                        dst->trailingTimer.IsRepeating(false);
+                        dst->trailingTimer.Tick([this, alive, dst, outId](auto const&, auto const&) {
+                            if (!*alive || !dst->pointerDown || !dst->trailingPending) return;
+                            dst->trailingPending = false;
+                            if (dst->currentVol != dst->lastSentVol)
+                            {
+                                dst->lastSendTick = ::GetTickCount64();
+                                dst->lastSentVol = dst->currentVol;
+                                EmitAudioCommand(TrayProtocol::AudioUiOp::SetOutputVolume, outId, "", dst->currentVol, true);
+                            }
+                        });
+                    }
+                }
+                if (dst->trailingTimer && !dst->trailingTimer.IsRunning())
+                {
+                    dst->trailingTimer.Start();
+                }
+            }
+            args.Handled(true);
+        });
+
+        auto finishDial = [this, alive, dst, weakKnob, outId](bool isRelease, PointerRoutedEventArgs const* argsPtr) {
+            if (!*alive || !dst->pointerDown) return;
+            dst->pointerDown = false;
+            dst->trailingPending = false;
+            if (dst->trailingTimer) dst->trailingTimer.Stop();
+            if (auto strong = weakKnob.get(); strong && argsPtr != nullptr)
+            {
+                strong.ReleasePointerCapture(argsPtr->Pointer());
+            }
+            bool const wasDragging = dst->wasDragging;
+            dst->wasDragging = false;
+            dst->lockedAxis = 0;
+            if (wasDragging)
+            {
+                m_anyTileDragging = false;
+                EmitAudioCommand(TrayProtocol::AudioUiOp::SetOutputVolume, outId, "", dst->currentVol, false);
+                if (m_pendingUpdateAfterDrag)
+                {
+                    m_pendingUpdateAfterDrag = false;
+                    RebuildAll(false);
+                }
+            }
+            else if (isRelease)
+            {
+                EmitAudioCommand(TrayProtocol::AudioUiOp::ToggleOutputMute, outId, "", 0, false);
+            }
+        };
+
+        knob.PointerReleased([finishDial](auto const&, PointerRoutedEventArgs const& args) {
+            finishDial(true, &args);
+            args.Handled(true);
+        });
+        knob.PointerCanceled([finishDial](auto const&, auto const&) {
+            finishDial(false, nullptr);
+        });
+        knob.PointerCaptureLost([finishDial](auto const&, auto const&) {
+            finishDial(false, nullptr);
+        });
+
+        knobArea.Children().Append(knob);
+    }
+    Grid::SetRow(knobArea, 1);
+    wrap.Children().Append(knobArea);
+
+    // 3. 底部 channels 行：每台在线电脑左侧 38 DIP 音源音量块 + 右侧 36x38 路由通断开关
+    if (!visibleHosts.empty() && focusedIdx >= 0)
+    {
+        auto const& outSlot = m_snapshot.audioOutputs[focusedIdx];
+        std::string const outId(outSlot.globalId);
+        bool const compact = (visibleHosts.size() >= 3);
+
+        Grid channels;
+        channels.ColumnSpacing(6.0);
+        for (size_t i = 0; i < visibleHosts.size(); ++i)
+        {
+            AddCol(channels, GridUnitType::Star, 1.0);
+            int const hi = visibleHosts[i];
+            auto const& h = m_snapshot.audioHosts[hi];
+            std::string const hostId(h.hostId);
+            bool const active = ((outSlot.routedHostsMask & onlineMask) & (1u << static_cast<uint32_t>(hi))) != 0u;
+            int const eff = EffectiveVolume(focusedIdx, hi);
+
+            Border chCard;
+            chCard.CornerRadius(LiquidGlass::UniformRadius(13.0));
+            chCard.Padding(Thickness{ 3.0, 3.0, 3.0, 3.0 });
+            chCard.Background(Ui::Brush(DeckTile(m_palette)));
+
+            Grid chGrid;
+            chGrid.ColumnSpacing(3.0);
+            AddCol(chGrid, GridUnitType::Star, 1.0);
+            AddCol(chGrid, GridUnitType::Pixel, compact ? 30.0 : 36.0);
+
+            auto hostTile = CreateVolumeTile(
+                VolumeTileStyle::SingleRow,
+                hostId,
+                HostDisplayShort(hi),
+                h.volume,
+                h.muted,
+                /*isMic=*/false,
+                /*useSurfaceBg=*/true,
+                /*showLivePip=*/false,
+                /*normalGlyph=*/nullptr,
+                TrayProtocol::AudioUiOp::ToggleHostMute,
+                TrayProtocol::AudioUiOp::SetHostVolume);
+            Grid::SetColumn(hostTile, 0);
+            chGrid.Children().Append(hostTile);
+
+            Border swBtn;
+            swBtn.Height(38.0);
+            swBtn.CornerRadius(LiquidGlass::UniformRadius(10.0));
+            auto const swBg = active ? m_palette.InkCapsuleFill : Ui::Rgba(0, 0, 0, 0);
+            auto const swHover = active ? m_palette.InkCapsuleFill : DeckTileHover(m_palette);
+            swBtn.Background(Ui::Brush(swBg));
+            if (active)
+            {
+                swBtn.Child(CreateSignalBars(eff > 0, m_palette.InkCapsuleText));
+            }
+            else
+            {
+                swBtn.Child(MakeIcon(kGlyphPowerOff, 14.0, DeckMutedText(m_palette)));
+            }
+
+            BindSimpleHoverClick(swBtn, m_alive, swBg, swHover, [this, outId, hostId]() {
+                EmitAudioCommand(TrayProtocol::AudioUiOp::ToggleOutputHostRoute, outId, hostId, 0, false);
+            });
+            Grid::SetColumn(swBtn, 1);
+            chGrid.Children().Append(swBtn);
+
+            chCard.Child(chGrid);
+            Grid::SetColumn(chCard, static_cast<int>(i));
+            channels.Children().Append(chCard);
+        }
+        Grid::SetRow(channels, 2);
+        wrap.Children().Append(channels);
+    }
+
+    m_instrumentHost.Children().Append(wrap);
+}
+
+// ============================================================================
+// 共用音频输入（麦克风单行最多 4 个 + 按住横拖 + 左右柔和渐隐）
+// ============================================================================
+void AudioMixerDeckControl::RebuildMicBox()
+{
+    if (!m_micHost) return;
+    m_micHost.Children().Clear();
+
+    int const micCount = std::clamp(m_snapshot.audioMicCount, 0, TrayProtocol::MaxAudioMics);
+    auto const visibleHosts = CollectVisibleHostIndices();
+
+    int activeMicIdx = -1;
+    for (int i = 0; i < micCount; ++i)
+    {
+        if (m_snapshot.audioMics[i].isActive)
+        {
+            activeMicIdx = i;
+            break;
+        }
+    }
+    if (activeMicIdx < 0 && micCount > 0)
+    {
+        activeMicIdx = 0;
+    }
+
+    // 计算当前接收麦克风的主机文本
+    std::wstring sendTxt;
+    for (int hi : visibleHosts)
+    {
+        if (m_snapshot.audioHosts[hi].receivesActiveMic)
+        {
+            if (!sendTxt.empty()) sendTxt += L"+";
+            sendTxt += HostDisplayShort(hi);
+        }
+    }
+    if (sendTxt.empty()) sendTxt = L"未发送";
+
+    Border micBox;
+    micBox.Margin(Thickness{ 0.0, 10.0, 0.0, 0.0 });
+    micBox.Padding(Thickness{ 6.0, 6.0, 6.0, 6.0 });
+    micBox.CornerRadius(LiquidGlass::UniformRadius(15.0));
+    micBox.Background(Ui::Brush(DeckTile(m_palette)));
+
+    StackPanel boxStack;
+    boxStack.Orientation(Orientation::Vertical);
+
+    // 主条（高 38 DIP）：左当前主麦音量块 + 右展开按钮
+    Grid mainRow;
+    mainRow.Height(38.0);
+    mainRow.ColumnSpacing(5.0);
+    AddCol(mainRow, GridUnitType::Star, 1.0);
+    AddCol(mainRow, GridUnitType::Auto, 0.0);
+
+    if (activeMicIdx >= 0)
+    {
+        auto const& mic = m_snapshot.audioMics[activeMicIdx];
+        std::wstring micName = Utf8ToWideLocal(mic.name);
+        auto micTile = CreateVolumeTile(
+            VolumeTileStyle::SingleRow,
+            mic.globalId,
+            micName.empty() ? L"麦克风" : micName,
+            mic.volume,
+            mic.muted || !mic.online,
+            /*isMic=*/true,
+            /*useSurfaceBg=*/true,
+            /*showLivePip=*/false,
+            kGlyphMic,
+            TrayProtocol::AudioUiOp::ToggleMicMute,
+            TrayProtocol::AudioUiOp::SetMicVolume);
+        Grid::SetColumn(micTile, 0);
+        mainRow.Children().Append(micTile);
+    }
+    else
+    {
+        Border emptyTile;
+        emptyTile.Height(38.0);
+        emptyTile.CornerRadius(LiquidGlass::UniformRadius(12.0));
+        emptyTile.Background(Ui::Brush(DeckSurfaceSolid(m_palette)));
+        emptyTile.Padding(Thickness{ 10.0, 0.0, 10.0, 0.0 });
+        TextBlock emptyTb;
+        emptyTb.Text(L"无可用麦克风");
+        emptyTb.FontSize(12.5);
+        emptyTb.Foreground(Ui::Brush(DeckMutedText(m_palette)));
+        emptyTb.VerticalAlignment(VerticalAlignment::Center);
+        emptyTile.Child(emptyTb);
+        Grid::SetColumn(emptyTile, 0);
+        mainRow.Children().Append(emptyTile);
+    }
+
+    Border toggleBtn;
+    toggleBtn.Height(38.0);
+    toggleBtn.Padding(Thickness{ 9.0, 0.0, 9.0, 0.0 });
+    toggleBtn.CornerRadius(LiquidGlass::UniformRadius(11.0));
+    toggleBtn.Background(Ui::Brush(Ui::Rgba(0, 0, 0, 0)));
+
+    StackPanel toggleRow;
+    toggleRow.Orientation(Orientation::Horizontal);
+    toggleRow.Spacing(4.0);
+    toggleRow.VerticalAlignment(VerticalAlignment::Center);
+    toggleRow.IsHitTestVisible(false);
+    toggleRow.Children().Append(MakeIcon(kGlyphArrowRight, 11.0, m_palette.Ink));
+
+    TextBlock sendTb;
+    sendTb.Text(hstring(sendTxt));
+    sendTb.FontSize(12.5);
+    sendTb.FontWeight(FontWeights::SemiBold());
+    sendTb.Foreground(Ui::Brush(m_palette.Ink));
+    sendTb.VerticalAlignment(VerticalAlignment::Center);
+    toggleRow.Children().Append(sendTb);
+
+    toggleRow.Children().Append(MakeIcon(m_micExpanded ? kGlyphChevronUp : kGlyphChevronDown, 11.0, m_palette.Ink));
+    toggleBtn.Child(toggleRow);
+
+    BindSimpleHoverClick(toggleBtn, m_alive, Ui::Rgba(0, 0, 0, 0), DeckTileHover(m_palette), [this]() {
+        m_micExpanded = !m_micExpanded;
+        if (m_sendScalar)
+        {
+            m_sendScalar(TrayProtocol::Command::SetAudioMicExpanded, m_micExpanded ? 1 : 0);
+        }
+        RebuildAll(true);
+    });
+    Grid::SetColumn(toggleBtn, 1);
+    mainRow.Children().Append(toggleBtn);
+    boxStack.Children().Append(mainRow);
+
+    // 展开态：输入（单行最多 4 个，>4 支持按住横拖 + 左右 28 DIP 渐隐遮罩）+ 发送至
+    if (m_micExpanded)
+    {
+        Border divider;
+        divider.Height(0.5);
+        divider.Background(Ui::Brush(m_palette.Hairline));
+        divider.Margin(Thickness{ 2.0, 7.0, 2.0, 0.0 });
+        boxStack.Children().Append(divider);
+
+        StackPanel micSet;
+        micSet.Orientation(Orientation::Vertical);
+        micSet.Spacing(8.0);
+        micSet.Padding(Thickness{ 2.0, 10.0, 2.0, 2.0 });
+
+        TextBlock inHead;
+        inHead.Text(L"输入");
+        inHead.FontSize(12.0);
+        inHead.FontWeight(FontWeights::SemiBold());
+        inHead.Foreground(Ui::Brush(m_palette.Titanium));
+        inHead.Margin(Thickness{ 2.0, 0.0, 0.0, 0.0 });
+        micSet.Children().Append(inHead);
+
+        if (micCount > 0 && micCount <= 4)
+        {
+            // <= 4 个：等宽填满整行，无滚动
+            Grid fitGrid;
+            fitGrid.Height(36.0);
+            fitGrid.ColumnSpacing(5.0);
+            for (int i = 0; i < micCount; ++i)
+            {
+                AddCol(fitGrid, GridUnitType::Star, 1.0);
+                auto const& m = m_snapshot.audioMics[i];
+                bool const selected = (i == activeMicIdx);
+                std::wstring name = Utf8ToWideLocal(m.name);
+                std::string const micId(m.globalId);
+
+                Border item;
+                item.Height(36.0);
+                item.Padding(Thickness{ 6.0, 0.0, 6.0, 0.0 });
+                item.CornerRadius(LiquidGlass::UniformRadius(10.0));
+                auto const bg = selected ? m_palette.InkCapsuleFill : DeckSurfaceSolid(m_palette);
+                auto const hoverBg = selected ? m_palette.InkCapsuleFill : DeckTileHover(m_palette);
+                item.Background(Ui::Brush(bg));
+
+                TextBlock tb;
+                tb.Text(hstring(name.empty() ? L"麦克风" : name));
+                tb.FontSize(12.0);
+                tb.FontWeight(FontWeights::SemiBold());
+                tb.Foreground(Ui::Brush(selected ? m_palette.InkCapsuleText : m_palette.Ink));
+                tb.HorizontalAlignment(HorizontalAlignment::Center);
+                tb.VerticalAlignment(VerticalAlignment::Center);
+                tb.MaxLines(1);
+                tb.TextTrimming(TextTrimming::CharacterEllipsis);
+                tb.IsHitTestVisible(false);
+                item.Child(tb);
+
+                BindSimpleHoverClick(item, m_alive, bg, hoverBg, [this, micId]() {
+                    EmitAudioCommand(TrayProtocol::AudioUiOp::SelectActiveMic, micId, "", 0, false);
+                });
+                Grid::SetColumn(item, i);
+                fitGrid.Children().Append(item);
+            }
+            micSet.Children().Append(fitGrid);
+        }
+        else if (micCount > 4)
+        {
+            // > 4 个：每项固定宽 (viewport - 24) / 4，支持按住横向拖动 + 左右 28 DIP 柔和渐隐遮罩
+            Grid railWrap;
+            railWrap.Height(36.0);
+            railWrap.HorizontalAlignment(HorizontalAlignment::Stretch);
+
+            ScrollViewer railScroll;
+            railScroll.Height(36.0);
+            railScroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Hidden);
+            railScroll.VerticalScrollBarVisibility(ScrollBarVisibility::Disabled);
+
+            StackPanel railStack;
+            railStack.Orientation(Orientation::Horizontal);
+            railStack.Spacing(5.0);
+
+            Border leftFade;
+            leftFade.Width(28.0);
+            leftFade.Height(36.0);
+            leftFade.HorizontalAlignment(HorizontalAlignment::Left);
+            leftFade.IsHitTestVisible(false);
+            leftFade.Background(MakeEdgeFadeBrush(DeckTile(m_palette), true));
+            leftFade.Visibility(Visibility::Collapsed);
+
+            Border rightFade;
+            rightFade.Width(28.0);
+            rightFade.Height(36.0);
+            rightFade.HorizontalAlignment(HorizontalAlignment::Right);
+            rightFade.IsHitTestVisible(false);
+            rightFade.Background(MakeEdgeFadeBrush(DeckTile(m_palette), false));
+            rightFade.Visibility(Visibility::Visible);
+
+            auto weakLeftFade = winrt::make_weak(leftFade);
+            auto weakRightFade = winrt::make_weak(rightFade);
+            auto syncFades = [weakLeftFade, weakRightFade](double offset, double maxScroll) {
+                if (auto lf = weakLeftFade.get())
+                {
+                    lf.Visibility(offset > 3.0 ? Visibility::Visible : Visibility::Collapsed);
+                }
+                if (auto rf = weakRightFade.get())
+                {
+                    rf.Visibility((maxScroll > 3.0 && offset < maxScroll - 3.0) ? Visibility::Visible : Visibility::Collapsed);
+                }
+            };
+
+            auto railDrag = std::make_shared<HorizontalDragScrollState>();
+            auto itemBorders = std::make_shared<std::vector<winrt::weak_ref<Border>>>();
+            itemBorders->reserve(static_cast<size_t>(micCount));
+
+            for (int i = 0; i < micCount; ++i)
+            {
+                auto const& m = m_snapshot.audioMics[i];
+                bool const selected = (i == activeMicIdx);
+                std::wstring name = Utf8ToWideLocal(m.name);
+                std::string const micId(m.globalId);
+
+                Border item;
+                item.Width(72.0);
+                item.Height(36.0);
+                item.Padding(Thickness{ 6.0, 0.0, 6.0, 0.0 });
+                item.CornerRadius(LiquidGlass::UniformRadius(10.0));
+                item.Background(Ui::Brush(selected ? m_palette.InkCapsuleFill : DeckSurfaceSolid(m_palette)));
+
+                TextBlock tb;
+                tb.Text(hstring(name.empty() ? L"麦克风" : name));
+                tb.FontSize(12.0);
+                tb.FontWeight(FontWeights::SemiBold());
+                tb.Foreground(Ui::Brush(selected ? m_palette.InkCapsuleText : m_palette.Ink));
+                tb.HorizontalAlignment(HorizontalAlignment::Center);
+                tb.VerticalAlignment(VerticalAlignment::Center);
+                tb.MaxLines(1);
+                tb.TextTrimming(TextTrimming::CharacterEllipsis);
+                tb.IsHitTestVisible(false);
+                item.Child(tb);
+
+                auto weakSv = winrt::make_weak(railScroll);
+                BindHorizontalDragScrollItem(
+                    item,
+                    railScroll,
+                    railDrag,
+                    m_alive,
+                    [this, micId]() {
+                        EmitAudioCommand(TrayProtocol::AudioUiOp::SelectActiveMic, micId, "", 0, false);
+                    },
+                    [this, weakSv, syncFades](double offset) {
+                        m_savedMicRailScrollX = offset;
+                        if (auto sv = weakSv.get())
+                        {
+                            syncFades(offset, sv.ScrollableWidth());
+                        }
+                    });
+
+                itemBorders->push_back(winrt::make_weak(item));
+                railStack.Children().Append(item);
+            }
+
+            railScroll.Content(railStack);
+            auto alive = m_alive;
+            railScroll.SizeChanged([alive, itemBorders, syncFades](IInspectable const& sender, SizeChangedEventArgs const& args) {
+                if (!*alive) return;
+                double const vpW = static_cast<double>(args.NewSize().Width);
+                if (vpW > 40.0)
+                {
+                    double const itemW = std::max(56.0, (vpW - 24.0) / 4.0);
+                    for (auto const& wb : *itemBorders)
+                    {
+                        if (auto b = wb.get())
+                        {
+                            b.Width(itemW);
+                        }
+                    }
+                }
+                if (auto sv = sender.try_as<ScrollViewer>())
+                {
+                    syncFades(sv.HorizontalOffset(), sv.ScrollableWidth());
+                }
+            });
+
+            railScroll.ViewChanged([this, alive, syncFades](IInspectable const& sender, auto const&) {
+                if (!*alive) return;
+                if (auto sv = sender.try_as<ScrollViewer>())
+                {
+                    m_savedMicRailScrollX = sv.HorizontalOffset();
+                    syncFades(sv.HorizontalOffset(), sv.ScrollableWidth());
+                }
+            });
+
+            double const restoreX = m_savedMicRailScrollX;
+            railScroll.Loaded([alive, restoreX, syncFades](IInspectable const& sender, auto const&) {
+                if (!*alive) return;
+                if (auto sv = sender.try_as<ScrollViewer>())
+                {
+                    if (restoreX > 0.5)
+                    {
+                        sv.ChangeView(BoxDoubleRef(restoreX), nullptr, nullptr, true);
+                    }
+                    syncFades(sv.HorizontalOffset(), sv.ScrollableWidth());
+                }
+            });
+
+            railWrap.Children().Append(railScroll);
+            railWrap.Children().Append(leftFade);
+            railWrap.Children().Append(rightFade);
+            micSet.Children().Append(railWrap);
+        }
+
+        // 发送至（在线主机等宽多选胶囊）
+        TextBlock sendHead;
+        sendHead.Text(L"发送至");
+        sendHead.FontSize(12.0);
+        sendHead.FontWeight(FontWeights::SemiBold());
+        sendHead.Foreground(Ui::Brush(m_palette.Titanium));
+        sendHead.Margin(Thickness{ 2.0, 0.0, 0.0, 0.0 });
+        micSet.Children().Append(sendHead);
+
+        if (!visibleHosts.empty())
+        {
+            Grid sendRow;
+            sendRow.ColumnSpacing(5.0);
+            for (size_t i = 0; i < visibleHosts.size(); ++i)
+            {
+                AddCol(sendRow, GridUnitType::Star, 1.0);
+                int const hi = visibleHosts[i];
+                auto const& h = m_snapshot.audioHosts[hi];
+                bool const on = h.receivesActiveMic;
+                std::string const hostId(h.hostId);
+
+                Border btn;
+                btn.Height(36.0);
+                btn.CornerRadius(LiquidGlass::UniformRadius(10.0));
+                auto const bg = on ? m_palette.InkCapsuleFill : DeckSurfaceSolid(m_palette);
+                auto const hoverBg = on ? m_palette.InkCapsuleFill : DeckTileHover(m_palette);
+                auto const fg = on ? m_palette.InkCapsuleText : m_palette.Ink;
+                btn.Background(Ui::Brush(bg));
+
+                StackPanel inner;
+                inner.Orientation(Orientation::Horizontal);
+                inner.HorizontalAlignment(HorizontalAlignment::Center);
+                inner.VerticalAlignment(VerticalAlignment::Center);
+                inner.Spacing(5.0);
+                inner.IsHitTestVisible(false);
+                inner.Children().Append(MakeIcon(on ? kGlyphCheck : kGlyphPlus, 11.5, fg));
+
+                TextBlock tb;
+                tb.Text(hstring(HostDisplayShort(hi)));
+                tb.FontSize(12.5);
+                tb.FontWeight(FontWeights::SemiBold());
+                tb.Foreground(Ui::Brush(fg));
+                tb.VerticalAlignment(VerticalAlignment::Center);
+                inner.Children().Append(tb);
+                btn.Child(inner);
+
+                BindSimpleHoverClick(btn, m_alive, bg, hoverBg, [this, hostId]() {
+                    EmitAudioCommand(TrayProtocol::AudioUiOp::ToggleMicReceiver, hostId, "", 0, false);
+                });
+                Grid::SetColumn(btn, static_cast<int>(i));
+                sendRow.Children().Append(btn);
+            }
+            micSet.Children().Append(sendRow);
+        }
+
+        boxStack.Children().Append(micSet);
+    }
+
+    micBox.Child(boxStack);
+    m_micHost.Children().Append(micBox);
+}
+
+// ============================================================================
+// 共用实时输出读数（顶行「输出」+ 仅 AEC 活跃时显示翡翠胶囊；逐行有效音量）
+// ============================================================================
+void AudioMixerDeckControl::RebuildReadout()
+{
+    if (!m_readoutHost) return;
+    m_readoutHost.Children().Clear();
+
+    auto const visibleHosts = CollectVisibleHostIndices();
+    uint32_t const onlineMask = ComputeVisibleHostMask(visibleHosts);
+
+    StackPanel wrap;
+    wrap.Orientation(Orientation::Vertical);
+    wrap.Margin(Thickness{ 0.0, 10.0, 0.0, 0.0 });
+
+    Border divider;
+    divider.Height(0.5);
+    divider.Background(Ui::Brush(m_palette.Hairline));
+    divider.Margin(Thickness{ 0.0, 0.0, 0.0, 9.0 });
+    wrap.Children().Append(divider);
+
+    Grid footHead;
+    footHead.Margin(Thickness{ 3.0, 0.0, 3.0, 5.0 });
+    AddCol(footHead, GridUnitType::Star, 1.0);
+    AddCol(footHead, GridUnitType::Auto, 0.0);
+
+    TextBlock outTitle;
+    outTitle.Text(L"输出");
+    outTitle.FontSize(12.0);
+    outTitle.FontWeight(FontWeights::SemiBold());
+    outTitle.Foreground(Ui::Brush(m_palette.Titanium));
+    outTitle.VerticalAlignment(VerticalAlignment::Center);
+    Grid::SetColumn(outTitle, 0);
+    footHead.Children().Append(outTitle);
+
+    if (m_snapshot.aecCurrentlyActive)
+    {
+        Border aecPill;
+        aecPill.CornerRadius(LiquidGlass::UniformRadius(10.0));
+        aecPill.Padding(Thickness{ 8.0, 2.0, 8.0, 2.0 });
+        aecPill.Background(Ui::Brush(m_palette.JadeWash));
+
+        StackPanel aecRow;
+        aecRow.Orientation(Orientation::Horizontal);
+        aecRow.Spacing(4.0);
+        aecRow.VerticalAlignment(VerticalAlignment::Center);
+        aecRow.Children().Append(MakeIcon(kGlyphWave, 11.0, m_palette.JadeText));
+
+        TextBlock aecTb;
+        aecTb.Text(L"AEC");
+        aecTb.FontSize(12.0);
+        aecTb.FontWeight(FontWeights::SemiBold());
+        aecTb.Foreground(Ui::Brush(m_palette.JadeText));
+        aecRow.Children().Append(aecTb);
+        aecPill.Child(aecRow);
+
+        Grid::SetColumn(aecPill, 1);
+        footHead.Children().Append(aecPill);
+    }
+    wrap.Children().Append(footHead);
+
+    StackPanel rowsStack;
+    rowsStack.Orientation(Orientation::Vertical);
+    rowsStack.Spacing(2.0);
+    rowsStack.Padding(Thickness{ 3.0, 0.0, 3.0, 0.0 });
+
+    int const outCount = std::clamp(m_snapshot.audioOutputCount, 0, TrayProtocol::MaxAudioOutputs);
+    int routedCount = 0;
+
+    for (int oi = 0; oi < outCount; ++oi)
+    {
+        auto const& o = m_snapshot.audioOutputs[oi];
+        uint32_t const mask = o.routedHostsMask & onlineMask;
+        if (mask == 0u) continue;
+        ++routedCount;
+
+        bool const live = IsOutputLive(oi, visibleHosts);
+        std::wstring outName = Utf8ToWideLocal(o.name);
+
+        Grid row;
+        row.MinHeight(22.0);
+        row.ColumnSpacing(8.0);
+        AddCol(row, GridUnitType::Star, 1.0);
+        AddCol(row, GridUnitType::Auto, 0.0);
+
+        StackPanel leftSide;
+        leftSide.Orientation(Orientation::Horizontal);
+        leftSide.Spacing(6.0);
+        leftSide.VerticalAlignment(VerticalAlignment::Center);
+        if (live)
+        {
+            leftSide.Children().Append(MakeDot(5.5, m_palette.Jade));
+        }
+
+        TextBlock nameTb;
+        nameTb.Text(hstring(outName.empty() ? L"扬声器" : outName));
+        nameTb.FontSize(12.5);
+        nameTb.Foreground(Ui::Brush(m_palette.Ink));
+        nameTb.MaxLines(1);
+        nameTb.TextTrimming(TextTrimming::CharacterEllipsis);
+        leftSide.Children().Append(nameTb);
+        Grid::SetColumn(leftSide, 0);
+        row.Children().Append(leftSide);
+
+        StackPanel rightSide;
+        rightSide.Orientation(Orientation::Horizontal);
+        rightSide.HorizontalAlignment(HorizontalAlignment::Right);
+        rightSide.VerticalAlignment(VerticalAlignment::Center);
+        rightSide.Spacing(8.0);
+
+        for (int hi : visibleHosts)
+        {
+            if ((mask & (1u << static_cast<uint32_t>(hi))) == 0u) continue;
+            auto const& h = m_snapshot.audioHosts[hi];
+            int const eff = EffectiveVolume(oi, hi);
+            bool const anyMuted = h.muted || o.muted || o.suspendedByDisconnect || !o.online;
+
+            StackPanel sigItem;
+            sigItem.Orientation(Orientation::Horizontal);
+            sigItem.Spacing(3.0);
+
+            TextBlock hostTb;
+            hostTb.Text(hstring(HostDisplayShort(hi)));
+            hostTb.FontSize(12.5);
+            hostTb.Foreground(Ui::Brush(eff > 0 ? m_palette.Titanium : DeckMutedText(m_palette)));
+            sigItem.Children().Append(hostTb);
+
+            TextBlock valTb;
+            valTb.FontSize(12.5);
+            LiquidGlass::SetTabularDigits(valTb);
+            if (eff > 0)
+            {
+                valTb.Text(hstring(std::to_wstring(eff) + L"%"));
+                valTb.FontWeight(FontWeights::Bold());
+                valTb.Foreground(Ui::Brush(m_palette.JadeText));
+            }
+            else
+            {
+                valTb.Text(anyMuted ? L"静音" : L"0%");
+                valTb.FontWeight(FontWeights::Normal());
+                valTb.Foreground(Ui::Brush(DeckMutedText(m_palette)));
+            }
+            sigItem.Children().Append(valTb);
+            rightSide.Children().Append(sigItem);
+        }
+
+        Grid::SetColumn(rightSide, 1);
+        row.Children().Append(rightSide);
+        rowsStack.Children().Append(row);
+    }
+
+    if (routedCount == 0)
+    {
+        TextBlock emptyTb;
+        emptyTb.Text(L"无输出");
+        emptyTb.FontSize(12.5);
+        emptyTb.Foreground(Ui::Brush(DeckMutedText(m_palette)));
+        emptyTb.MinHeight(22.0);
+        rowsStack.Children().Append(emptyTb);
+    }
+
+    wrap.Children().Append(rowsStack);
+    m_readoutHost.Children().Append(wrap);
 }

@@ -41,6 +41,7 @@ public:
     void SetTrayRectProvider(std::function<bool(RECT&)> provider) { m_trayRectProvider = std::move(provider); }
 
     std::function<void()> OnOpenSettings;
+    std::function<void()> OnOpenAudioSettings;
     std::function<void()> OnExit;
 
 private:

@@ -420,7 +420,7 @@ void ContextMenuWindow::BuildUi()
         extras.audioRowTitle,
         extras.audioToggle,
         extras.audioRowHovered,
-        L"音频混合器",
+        L"音频路由",
         m_state.showAudioMixerInPanel,
         0.0,
         innerCardRadius - 1.0,
