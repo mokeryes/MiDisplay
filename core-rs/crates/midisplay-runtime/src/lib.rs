@@ -1,0 +1,781 @@
+#![forbid(unsafe_code)]
+
+//! L3 Core Runtime: CQRS snapshot publishing (`ArcSwap`), JSON Snapshot Schema v1,
+//! intent dispatching, Phase 5 AI Agent auth gate, and zero-port Phase 0 lifecycle.
+
+use arc_swap::ArcSwap;
+pub use midisplay_audio::{MdSpscAudioRing, TimestampedRingAnchor};
+use midisplay_audio::{AudioEndpointInfo, OwnedSpscAudioRing};
+use midisplay_clock::{
+    ClockConfig, ClockReader, ClockSnapshot, MonotonicClockSource, NodeClockDescriptor,
+    ProbeSample, UnifiedClockEngine,
+};
+use midisplay_crypto::CipherSuiteId;
+use midisplay_display_sync::UnifiedWorkspaceLayout;
+use midisplay_net::PeerSummary;
+use midisplay_proto::{
+    AgentAuthLevel, AgentSessionState, CapabilityFlags, HostId, HostShortId, MdIntentKind,
+    MdIntentOrigin, MD_INTENT_FLAG_DRY_RUN, MD_INTENT_FLAG_USER_CONFIRMED, PORT_BULK_TCP,
+    PORT_CONTROL_TCP, PORT_DISCOVERY_UDP, PORT_MEDIA_UDP,
+};
+use midisplay_synergy::{normalize_polling_rate_hz, KvmPoolMode};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::{Arc, Mutex};
+
+/// Frozen JSON Snapshot Schema version (Closure 2).
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+/// Frozen Core C ABI version (`0x00010000`).
+pub const CORE_ABI_VERSION: u32 = 0x0001_0000;
+
+/// Maximum concurrent registered audio endpoint slots.
+pub const MAX_AUDIO_ENDPOINTS: u32 = 16;
+
+/// Control-plane runtime errors mapped to `MdStatus` at the FFI boundary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuntimeError {
+    InvalidArg(String),
+    NotInitialized,
+    PermissionDenied(&'static str),
+    Proto(String),
+    Io(String),
+}
+
+impl fmt::Display for RuntimeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidArg(m) => write!(f, "invalid argument: {m}"),
+            Self::NotInitialized => write!(f, "runtime is shut down or not initialized"),
+            Self::PermissionDenied(m) => write!(f, "permission denied: {m}"),
+            Self::Proto(m) => write!(f, "protocol error: {m}"),
+            Self::Io(m) => write!(f, "io error: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for RuntimeError {}
+
+/// Runtime construction configuration.
+#[derive(Clone, Debug)]
+pub struct CoreRuntimeConfig {
+    pub abi_version: u32,
+    pub host_id: HostId,
+    pub host_name: String,
+    pub os_tag: String,
+    pub data_dir: String,
+    pub capability_flags: CapabilityFlags,
+    pub discovery_udp_port: u16,
+    pub control_tcp_port: u16,
+    pub bulk_tcp_port: u16,
+    pub media_udp_port: u16,
+    pub agent_auth_level: AgentAuthLevel,
+}
+
+impl CoreRuntimeConfig {
+    /// Creates a minimal valid config for tests or defaults.
+    pub fn with_defaults(
+        host_id: HostId,
+        host_name: impl Into<String>,
+        os_tag: impl Into<String>,
+    ) -> Self {
+        Self {
+            abi_version: CORE_ABI_VERSION,
+            host_id,
+            host_name: host_name.into(),
+            os_tag: os_tag.into(),
+            data_dir: String::new(),
+            capability_flags: CapabilityFlags::empty(),
+            discovery_udp_port: PORT_DISCOVERY_UDP,
+            control_tcp_port: PORT_CONTROL_TCP,
+            bulk_tcp_port: PORT_BULK_TCP,
+            media_udp_port: PORT_MEDIA_UDP,
+            agent_auth_level: AgentAuthLevel::Off,
+        }
+    }
+
+    fn os_clock_tier(&self) -> u8 {
+        match self.os_tag.as_str() {
+            "macos" => 0,
+            "windows" => 1,
+            "linux" => 2,
+            "ohos" => 3,
+            _ => 2,
+        }
+    }
+}
+
+/// Control-plane intent passed into `CoreRuntime::dispatch_intent`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeIntent {
+    pub kind: MdIntentKind,
+    pub flags: u32,
+    pub int_arg0: i64,
+    pub int_arg1: i64,
+    pub payload: Vec<u8>,
+}
+
+impl RuntimeIntent {
+    #[inline]
+    pub fn origin(&self) -> MdIntentOrigin {
+        MdIntentOrigin::from_flags(self.flags)
+    }
+
+    #[inline]
+    pub fn is_dry_run(&self) -> bool {
+        (self.flags & MD_INTENT_FLAG_DRY_RUN) != 0
+    }
+
+    #[inline]
+    pub fn is_user_confirmed(&self) -> bool {
+        (self.flags & MD_INTENT_FLAG_USER_CONFIRMED) != 0
+    }
+}
+
+/// Audio subsection of JSON Snapshot Schema v1.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioSnapshotSection {
+    pub sync_group_active: bool,
+    pub worst_sync_err_us: i32,
+    pub calibrated_offset_us: i32,
+    pub endpoints: Vec<AudioEndpointInfo>,
+}
+
+/// KVM subsection of JSON Snapshot Schema v1.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KvmSnapshotSection {
+    pub pool_mode: u8,
+    pub polling_rate_hz: u16,
+    pub active_focus_host_id: String,
+}
+
+/// Active file transfer summary in JSON Snapshot Schema v1.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferSummary {
+    pub transfer_id: u64,
+    pub item_count: u32,
+    pub transferred_bytes: u64,
+    pub total_bytes: u64,
+}
+
+/// Active AI Agent session subsection of JSON Snapshot Schema v1.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSessionSnapshot {
+    pub state: u8,
+    pub auth_level: u8,
+    pub action_count: u32,
+    pub last_action_mono_us: i64,
+    pub agent_name: String,
+    pub target_host_id: String,
+    pub target_display_key: String,
+}
+
+/// Frozen JSON Snapshot Schema v1 (Closure 2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoreStateSnapshot {
+    pub schema_version: u32,
+    pub generation: u64,
+    pub abi_version: u32,
+    pub host_id: String,
+    pub host_name: String,
+    pub os_tag: String,
+    pub capability_flags: u64,
+    pub clock: ClockSnapshot,
+    pub peers: Vec<PeerSummary>,
+    pub audio: AudioSnapshotSection,
+    pub kvm: KvmSnapshotSection,
+    pub transfers: Vec<TransferSummary>,
+    pub active_agent_session: AgentSessionSnapshot,
+    pub clipboard_sync_enabled: bool,
+    pub screen_calibration_active: bool,
+    pub remote_file_armed: bool,
+    pub remote_file_item_count: u32,
+    pub remote_file_known_bytes: u64,
+    pub min_peer_rtt_us: i32,
+    pub shutdown: bool,
+}
+
+struct RegisteredEndpoint {
+    info: AudioEndpointInfo,
+    _ring: OwnedSpscAudioRing,
+}
+
+struct RuntimeInner {
+    #[allow(dead_code)]
+    config: CoreRuntimeConfig,
+    clock_engine: UnifiedClockEngine,
+    state: CoreStateSnapshot,
+    endpoints: BTreeMap<u32, RegisteredEndpoint>,
+    #[allow(dead_code)]
+    default_cipher_suite: CipherSuiteId,
+    #[allow(dead_code)]
+    layout: Option<UnifiedWorkspaceLayout>,
+}
+
+/// Main L3 Core Runtime (Phase 0: zero background sockets/threads, lock-free snapshot reads).
+pub struct CoreRuntime {
+    snapshot_store: ArcSwap<CoreStateSnapshot>,
+    clock_reader: ClockReader,
+    inner: Mutex<RuntimeInner>,
+}
+
+impl CoreRuntime {
+    /// Creates a new `CoreRuntime` initialized at `generation = 1` with zero open ports.
+    pub fn new(
+        config: CoreRuntimeConfig,
+        clock_source: Arc<dyn MonotonicClockSource>,
+    ) -> Result<Self, RuntimeError> {
+        if config.abi_version != CORE_ABI_VERSION {
+            return Err(RuntimeError::InvalidArg(format!(
+                "unsupported abi_version 0x{:08x}",
+                config.abi_version
+            )));
+        }
+        let me = NodeClockDescriptor {
+            host_id: config.host_id.clone(),
+            short_id: config.host_id.short_id(),
+            os_clock_tier: config.os_clock_tier(),
+            boot_stability_class: 1,
+        };
+        let (clock_engine, clock_reader) =
+            UnifiedClockEngine::new(ClockConfig::default(), clock_source, me);
+        let initial_clock = clock_engine.snapshot();
+
+        // Phase 0-4 strictly clears Phase 5/6 reserved capability bits when advertised.
+        let advertised_caps = config.capability_flags.without_phase_5_6_reserved().to_wire();
+
+        let initial_state = CoreStateSnapshot {
+            schema_version: SNAPSHOT_SCHEMA_VERSION,
+            generation: 1,
+            abi_version: config.abi_version,
+            host_id: config.host_id.as_str().to_owned(),
+            host_name: config.host_name.clone(),
+            os_tag: config.os_tag.clone(),
+            capability_flags: advertised_caps,
+            clock: initial_clock,
+            peers: Vec::new(),
+            audio: AudioSnapshotSection {
+                sync_group_active: false,
+                worst_sync_err_us: 0,
+                calibrated_offset_us: 0,
+                endpoints: Vec::new(),
+            },
+            kvm: KvmSnapshotSection {
+                pool_mode: KvmPoolMode::Locked as u8,
+                polling_rate_hz: 1000,
+                active_focus_host_id: config.host_id.as_str().to_owned(),
+            },
+            transfers: Vec::new(),
+            active_agent_session: AgentSessionSnapshot {
+                state: AgentSessionState::Idle as u8,
+                auth_level: config.agent_auth_level as u8,
+                action_count: 0,
+                last_action_mono_us: 0,
+                agent_name: String::new(),
+                target_host_id: String::new(),
+                target_display_key: String::new(),
+            },
+            clipboard_sync_enabled: true,
+            screen_calibration_active: false,
+            remote_file_armed: false,
+            remote_file_item_count: 0,
+            remote_file_known_bytes: 0,
+            min_peer_rtt_us: 0,
+            shutdown: false,
+        };
+
+        let snapshot_store = ArcSwap::from_pointee(initial_state.clone());
+        let inner = RuntimeInner {
+            config,
+            clock_engine,
+            state: initial_state,
+            endpoints: BTreeMap::new(),
+            default_cipher_suite: CipherSuiteId::ChaCha20Poly1305,
+            layout: None,
+        };
+
+        Ok(Self {
+            snapshot_store,
+            clock_reader,
+            inner: Mutex::new(inner),
+        })
+    }
+
+    /// Lock-free read of the current immutable state snapshot.
+    #[inline]
+    pub fn snapshot(&self) -> Arc<CoreStateSnapshot> {
+        self.snapshot_store.load_full()
+    }
+
+    /// Lock-free handle to the M2 clock reader.
+    #[inline]
+    pub fn clock_reader(&self) -> &ClockReader {
+        &self.clock_reader
+    }
+
+    /// Serializes the current snapshot to deterministic JSON Schema v1.
+    ///
+    /// Returns `Ok(None)` if `since_gen != 0 && since_gen == current_generation`.
+    pub fn snapshot_json(&self, since_gen: u64) -> Result<Option<String>, RuntimeError> {
+        let snap = self.snapshot();
+        if since_gen != 0 && since_gen == snap.generation {
+            return Ok(None);
+        }
+        serde_json::to_string(&*snap)
+            .map(Some)
+            .map_err(|e| RuntimeError::Proto(e.to_string()))
+    }
+
+    /// Registers a local audio endpoint slot and allocates its cache-line-aligned SPSC ring.
+    pub fn register_local_audio_endpoint(
+        &self,
+        endpoint_slot: u32,
+        is_input: bool,
+        sample_rate_hz: u32,
+        channels: u16,
+        initial_hw_latency_us: u32,
+        global_id: String,
+    ) -> Result<(*const MdSpscAudioRing, u64), RuntimeError> {
+        if endpoint_slot >= MAX_AUDIO_ENDPOINTS {
+            return Err(RuntimeError::InvalidArg("endpoint_slot out of range".into()));
+        }
+        if sample_rate_hz == 0 || (channels != 1 && channels != 2) {
+            return Err(RuntimeError::InvalidArg(
+                "invalid sample_rate_hz or channels".into(),
+            ));
+        }
+
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| RuntimeError::Io("runtime mutex poisoned".into()))?;
+        if guard.state.shutdown {
+            return Err(RuntimeError::NotInitialized);
+        }
+
+        let ring = OwnedSpscAudioRing::new(1024, u32::from(channels), sample_rate_hz, 64);
+        let ring_ptr = ring.header_ptr();
+        let info = AudioEndpointInfo {
+            endpoint_slot,
+            global_id,
+            is_input,
+            sample_rate_hz,
+            channels,
+            hw_latency_us: initial_hw_latency_us,
+            gain_percent: 100,
+            muted: false,
+        };
+        guard
+            .endpoints
+            .insert(endpoint_slot, RegisteredEndpoint { info, _ring: ring });
+        Self::sync_endpoints_and_publish(&self.snapshot_store, &mut guard);
+        Ok((ring_ptr, guard.state.generation))
+    }
+
+    /// Updates reported hardware latency for a registered audio endpoint.
+    pub fn update_audio_endpoint_latency(
+        &self,
+        endpoint_slot: u32,
+        hw_latency_us: u32,
+    ) -> Result<u64, RuntimeError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| RuntimeError::Io("runtime mutex poisoned".into()))?;
+        if guard.state.shutdown {
+            return Err(RuntimeError::NotInitialized);
+        }
+        let Some(ep) = guard.endpoints.get_mut(&endpoint_slot) else {
+            return Err(RuntimeError::InvalidArg("unknown endpoint_slot".into()));
+        };
+        ep.info.hw_latency_us = hw_latency_us;
+        Self::sync_endpoints_and_publish(&self.snapshot_store, &mut guard);
+        Ok(guard.state.generation)
+    }
+
+    /// Dispatches a control-plane intent, enforcing the Phase 5 AI Agent auth gate
+    /// and advancing `generation` monotonically.
+    pub fn dispatch_intent(&self, intent: &RuntimeIntent) -> Result<u64, RuntimeError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| RuntimeError::Io("runtime mutex poisoned".into()))?;
+        if guard.state.shutdown {
+            return Err(RuntimeError::NotInitialized);
+        }
+
+        let origin = intent.origin();
+        let current_auth =
+            AgentAuthLevel::from_u8(guard.state.active_agent_session.auth_level)
+                .unwrap_or(AgentAuthLevel::Off);
+
+        // Zero-trust AI Agent Gate:
+        if origin == MdIntentOrigin::AiAgent {
+            match current_auth {
+                AgentAuthLevel::Off => {
+                    return Err(RuntimeError::PermissionDenied(
+                        "AI Agent intents rejected while AgentAuthLevel::Off",
+                    ));
+                }
+                AgentAuthLevel::ObserveOnly => {
+                    if !matches!(
+                        intent.kind,
+                        MdIntentKind::NoopPing | MdIntentKind::RequestSnapshot
+                    ) {
+                        return Err(RuntimeError::PermissionDenied(
+                            "mutating AI Agent intent rejected in ObserveOnly mode",
+                        ));
+                    }
+                }
+                AgentAuthLevel::Interactive => {}
+            }
+        }
+
+        // Zero-trust rule: only LocalUi or System may modify AgentAuthLevel.
+        if intent.kind == MdIntentKind::AgentSetAuthLevel
+            && !matches!(origin, MdIntentOrigin::LocalUi | MdIntentOrigin::System)
+        {
+            return Err(RuntimeError::PermissionDenied(
+                "only local UI or system may change AgentAuthLevel",
+            ));
+        }
+
+        if intent.is_dry_run() {
+            return Ok(guard.state.generation);
+        }
+
+        match intent.kind {
+            MdIntentKind::NoopPing | MdIntentKind::RequestSnapshot => {}
+            MdIntentKind::ClockSample => {
+                let offset_us = intent.int_arg0;
+                let rtt_us = if intent.int_arg1 > 0 {
+                    intent.int_arg1
+                } else {
+                    500
+                };
+                let now = guard.clock_engine.now_local_us();
+                let t1 = now.saturating_sub(rtt_us);
+                let t2 = t1.saturating_add(offset_us).saturating_add(rtt_us / 2);
+                let t3 = t2;
+                let sample = ProbeSample {
+                    t1_us: t1,
+                    t2_us: t2,
+                    t3_us: t3,
+                    t4_us: now,
+                };
+                let leader = HostShortId::from_raw(guard.clock_engine.snapshot().leader_short_id)
+                    .unwrap_or_else(|| guard.config.host_id.short_id());
+                guard.clock_engine.on_probe_reply(leader, sample);
+                guard.state.clock = guard.clock_engine.snapshot();
+            }
+            MdIntentKind::AudioSetSyncGroup => {
+                guard.state.audio.sync_group_active = intent.int_arg0 != 0;
+            }
+            MdIntentKind::AudioSetEndpointGain => {
+                let slot = u32::try_from(intent.int_arg0)
+                    .map_err(|_| RuntimeError::InvalidArg("negative endpoint slot".into()))?;
+                let gain = intent.int_arg1.clamp(0, 100) as u8;
+                if let Some(ep) = guard.endpoints.get_mut(&slot) {
+                    ep.info.gain_percent = gain;
+                }
+                guard.state.audio.endpoints =
+                    guard.endpoints.values().map(|e| e.info.clone()).collect();
+            }
+            MdIntentKind::AudioSetEndpointMute => {
+                let slot = u32::try_from(intent.int_arg0)
+                    .map_err(|_| RuntimeError::InvalidArg("negative endpoint slot".into()))?;
+                let muted = intent.int_arg1 != 0;
+                if let Some(ep) = guard.endpoints.get_mut(&slot) {
+                    ep.info.muted = muted;
+                }
+                guard.state.audio.endpoints =
+                    guard.endpoints.values().map(|e| e.info.clone()).collect();
+            }
+            MdIntentKind::AudioSetCalibratedOffset => {
+                let clamped = intent.int_arg0.clamp(-250_000, 250_000) as i32;
+                guard.state.audio.calibrated_offset_us = clamped;
+            }
+            MdIntentKind::KvmSetPoolMode => {
+                let raw = u8::try_from(intent.int_arg0)
+                    .map_err(|_| RuntimeError::InvalidArg("invalid kvm pool mode".into()))?;
+                let mode = KvmPoolMode::from_u8(raw)
+                    .ok_or_else(|| RuntimeError::InvalidArg("unknown kvm pool mode".into()))?;
+                guard.state.kvm.pool_mode = mode as u8;
+            }
+            MdIntentKind::KvmFocusHost => {
+                if intent.payload.is_empty() {
+                    guard.state.kvm.active_focus_host_id = guard.state.host_id.clone();
+                } else {
+                    let s = std::str::from_utf8(&intent.payload)
+                        .map_err(|_| RuntimeError::InvalidArg("focus host not utf-8".into()))?;
+                    let parsed = HostId::parse(s)
+                        .map_err(|_| RuntimeError::InvalidArg("invalid focus host uuid".into()))?;
+                    guard.state.kvm.active_focus_host_id = parsed.as_str().to_owned();
+                }
+            }
+            MdIntentKind::KvmSetPollingRate => {
+                let raw = u16::try_from(intent.int_arg0.clamp(0, u16::MAX as i64))
+                    .unwrap_or(1000);
+                guard.state.kvm.polling_rate_hz = normalize_polling_rate_hz(raw);
+            }
+            MdIntentKind::ClipboardSetEnabled => {
+                guard.state.clipboard_sync_enabled = intent.int_arg0 != 0;
+            }
+            MdIntentKind::DisplaySetCalibrationActive => {
+                guard.state.screen_calibration_active = intent.int_arg0 != 0;
+            }
+            MdIntentKind::AgentSetAuthLevel => {
+                let raw = u8::try_from(intent.int_arg0)
+                    .map_err(|_| RuntimeError::InvalidArg("invalid agent auth level".into()))?;
+                let level = AgentAuthLevel::from_u8(raw)
+                    .ok_or_else(|| RuntimeError::InvalidArg("unknown agent auth level".into()))?;
+                guard.state.active_agent_session.auth_level = level as u8;
+                if level == AgentAuthLevel::Off {
+                    guard.state.active_agent_session.state = AgentSessionState::Idle as u8;
+                    guard.state.active_agent_session.action_count = 0;
+                }
+            }
+            MdIntentKind::AgentPauseSession => {
+                guard.state.active_agent_session.state = AgentSessionState::PausedByHuman as u8;
+            }
+            MdIntentKind::AgentResumeSession => {
+                if current_auth != AgentAuthLevel::Interactive {
+                    return Err(RuntimeError::PermissionDenied(
+                        "cannot resume agent session unless AgentAuthLevel::Interactive",
+                    ));
+                }
+                if origin != MdIntentOrigin::LocalUi && !intent.is_user_confirmed() {
+                    return Err(RuntimeError::PermissionDenied(
+                        "resuming agent session requires local UI or user confirmation",
+                    ));
+                }
+                guard.state.active_agent_session.state = AgentSessionState::Active as u8;
+            }
+            MdIntentKind::AgentRevokeSession => {
+                guard.state.active_agent_session.state = AgentSessionState::Idle as u8;
+                guard.state.active_agent_session.action_count = 0;
+                guard.state.active_agent_session.agent_name.clear();
+                guard.state.active_agent_session.target_host_id.clear();
+                guard.state.active_agent_session.target_display_key.clear();
+            }
+            // Phase 1-3 subsystems acknowledged cleanly in Phase 0:
+            MdIntentKind::PeerConnect
+            | MdIntentKind::PeerDisconnect
+            | MdIntentKind::PeerPairApprove
+            | MdIntentKind::PeerUnpair
+            | MdIntentKind::FileTransferCancel
+            | MdIntentKind::DisplayApplyTopology
+            | MdIntentKind::DisplayDdcSetVcp => {}
+        }
+
+        if origin == MdIntentOrigin::AiAgent {
+            guard.state.active_agent_session.action_count = guard
+                .state
+                .active_agent_session
+                .action_count
+                .saturating_add(1);
+            guard.state.active_agent_session.last_action_mono_us =
+                guard.clock_engine.now_local_us();
+        }
+
+        Self::publish(&self.snapshot_store, &mut guard);
+        Ok(guard.state.generation)
+    }
+
+    /// Idempotently shuts down the runtime and advances `generation` once.
+    pub fn shutdown(&self) -> Result<u64, RuntimeError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| RuntimeError::Io("runtime mutex poisoned".into()))?;
+        if !guard.state.shutdown {
+            guard.state.shutdown = true;
+            Self::publish(&self.snapshot_store, &mut guard);
+        }
+        Ok(guard.state.generation)
+    }
+
+    fn sync_endpoints_and_publish(
+        store: &ArcSwap<CoreStateSnapshot>,
+        inner: &mut RuntimeInner,
+    ) {
+        inner.state.audio.endpoints = inner.endpoints.values().map(|e| e.info.clone()).collect();
+        Self::publish(store, inner);
+    }
+
+    fn publish(store: &ArcSwap<CoreStateSnapshot>, inner: &mut RuntimeInner) {
+        inner.state.generation = inner.state.generation.saturating_add(1);
+        store.store(Arc::new(inner.state.clone()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use midisplay_clock::{ClockSourceId, HwEventTimestamp};
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    struct TestClock(AtomicI64);
+    impl MonotonicClockSource for TestClock {
+        fn now_us(&self) -> i64 {
+            self.0.fetch_add(1_000, Ordering::SeqCst)
+        }
+        fn source_id(&self) -> ClockSourceId {
+            ClockSourceId::Virtual
+        }
+        fn resolution_ns(&self) -> u32 {
+            1_000
+        }
+        fn counts_suspend(&self) -> bool {
+            true
+        }
+        fn hw_event_to_mono_us(&self, _hw: HwEventTimestamp, now_us: i64) -> i64 {
+            now_us
+        }
+    }
+
+    fn make_runtime() -> CoreRuntime {
+        let host_id = HostId::parse("3f2b8c1e-5a7d-4e90-9b3c-6d1f0a2e4b58").unwrap();
+        let mut cfg = CoreRuntimeConfig::with_defaults(host_id, "MacBook-Pro", "macos");
+        cfg.capability_flags = CapabilityFlags::CAP_SYNC_PLAYOUT_V3
+            | CapabilityFlags::CAP_WINDOW_TELEPORT_RESERVED
+            | CapabilityFlags::CAP_AGENT_CONTROL;
+        CoreRuntime::new(cfg, Arc::new(TestClock(AtomicI64::new(5_000_000)))).unwrap()
+    }
+
+    #[test]
+    fn initial_snapshot_schema_v1_and_reserved_bits_cleared() {
+        let rt = make_runtime();
+        let snap = rt.snapshot();
+        assert_eq!(snap.schema_version, 1);
+        assert_eq!(snap.generation, 1);
+        assert_eq!(snap.abi_version, CORE_ABI_VERSION);
+        // Phase 5/6 reserved bits stripped from advertised flags.
+        assert_eq!(
+            snap.capability_flags,
+            CapabilityFlags::CAP_SYNC_PLAYOUT_V3.bits()
+        );
+
+        let json = rt.snapshot_json(0).unwrap().unwrap();
+        let parsed: CoreStateSnapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, *snap);
+
+        // Incremental skip when since_gen matches current generation.
+        assert_eq!(rt.snapshot_json(1).unwrap(), None);
+    }
+
+    #[test]
+    fn intents_advance_generation_monotonically_and_enforce_ai_gate() {
+        let rt = make_runtime();
+
+        // AI Agent rejected while auth_level == Off.
+        let ai_ping = RuntimeIntent {
+            kind: MdIntentKind::NoopPing,
+            flags: MdIntentOrigin::AiAgent as u32,
+            int_arg0: 0,
+            int_arg1: 0,
+            payload: Vec::new(),
+        };
+        assert!(matches!(
+            rt.dispatch_intent(&ai_ping),
+            Err(RuntimeError::PermissionDenied(_))
+        ));
+
+        // RemotePeer cannot escalate AgentAuthLevel.
+        let remote_escalate = RuntimeIntent {
+            kind: MdIntentKind::AgentSetAuthLevel,
+            flags: MdIntentOrigin::RemotePeer as u32,
+            int_arg0: AgentAuthLevel::Interactive as i64,
+            int_arg1: 0,
+            payload: Vec::new(),
+        };
+        assert!(matches!(
+            rt.dispatch_intent(&remote_escalate),
+            Err(RuntimeError::PermissionDenied(_))
+        ));
+
+        // Local UI intents succeed and monotonically advance generation.
+        let mut last_gen = rt.snapshot().generation;
+        let intents = [
+            RuntimeIntent {
+                kind: MdIntentKind::NoopPing,
+                flags: MdIntentOrigin::LocalUi as u32,
+                int_arg0: 0,
+                int_arg1: 0,
+                payload: Vec::new(),
+            },
+            RuntimeIntent {
+                kind: MdIntentKind::AudioSetCalibratedOffset,
+                flags: MdIntentOrigin::LocalUi as u32,
+                int_arg0: 12_500,
+                int_arg1: 0,
+                payload: Vec::new(),
+            },
+            RuntimeIntent {
+                kind: MdIntentKind::ClipboardSetEnabled,
+                flags: MdIntentOrigin::LocalUi as u32,
+                int_arg0: 0,
+                int_arg1: 0,
+                payload: Vec::new(),
+            },
+            RuntimeIntent {
+                kind: MdIntentKind::DisplaySetCalibrationActive,
+                flags: MdIntentOrigin::LocalUi as u32,
+                int_arg0: 1,
+                int_arg1: 0,
+                payload: Vec::new(),
+            },
+            RuntimeIntent {
+                kind: MdIntentKind::KvmSetPoolMode,
+                flags: MdIntentOrigin::LocalUi as u32,
+                int_arg0: KvmPoolMode::PooledOpen as i64,
+                int_arg1: 0,
+                payload: Vec::new(),
+            },
+            RuntimeIntent {
+                kind: MdIntentKind::KvmSetPollingRate,
+                flags: MdIntentOrigin::LocalUi as u32,
+                int_arg0: 500,
+                int_arg1: 0,
+                payload: Vec::new(),
+            },
+            RuntimeIntent {
+                kind: MdIntentKind::ClockSample,
+                flags: MdIntentOrigin::LocalUi as u32,
+                int_arg0: 2_000,
+                int_arg1: 1_000,
+                payload: Vec::new(),
+            },
+            RuntimeIntent {
+                kind: MdIntentKind::AgentSetAuthLevel,
+                flags: MdIntentOrigin::LocalUi as u32,
+                int_arg0: AgentAuthLevel::Interactive as i64,
+                int_arg1: 0,
+                payload: Vec::new(),
+            },
+        ];
+
+        for intent in &intents {
+            let g = rt.dispatch_intent(intent).unwrap();
+            assert!(g > last_gen);
+            last_gen = g;
+        }
+
+        // Now AI Agent ping succeeds and bumps action_count.
+        let g = rt.dispatch_intent(&ai_ping).unwrap();
+        assert!(g > last_gen);
+        let snap = rt.snapshot();
+        assert_eq!(snap.audio.calibrated_offset_us, 12_500);
+        assert!(!snap.clipboard_sync_enabled);
+        assert!(snap.screen_calibration_active);
+        assert_eq!(snap.kvm.pool_mode, KvmPoolMode::PooledOpen as u8);
+        assert_eq!(snap.kvm.polling_rate_hz, 500);
+        assert_eq!(snap.active_agent_session.action_count, 1);
+
+        // Idempotent shutdown.
+        let s1 = rt.shutdown().unwrap();
+        let s2 = rt.shutdown().unwrap();
+        assert_eq!(s1, s2);
+        assert!(rt.snapshot().shutdown);
+    }
+}
