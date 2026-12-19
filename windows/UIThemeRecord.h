@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Data.Json.h>
 
@@ -52,9 +53,17 @@ namespace UITransition
             try
             {
                 auto json = Json::Parse(text);
-                if (json.GetNamedNumber(L"recordVersion") != 1) return {};
+                if (json.GetNamedNumber(L"recordVersion") != 1.0) return {};
                 ThemeRecord record{Selection(json.GetNamedObject(L"active")), {}};
-                if (json.HasKey(L"previous")) record.previous = Selection(json.GetNamedObject(L"previous"));
+                if (json.HasKey(L"previous"))
+                {
+                    auto prev = json.GetNamedValue(L"previous");
+                    if (prev.ValueType() != winrt::Windows::Data::Json::JsonValueType::Null)
+                    {
+                        if (prev.ValueType() != winrt::Windows::Data::Json::JsonValueType::Object) return {};
+                        record.previous = Selection(json.GetNamedObject(L"previous"));
+                    }
+                }
                 if (!Valid(record.active) || (record.previous && !Valid(*record.previous))) return {};
                 return record;
             }

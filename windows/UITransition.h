@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 // Single UI-thread owner. No XAML objects, device controllers or mutable business state.
@@ -43,7 +44,7 @@ namespace UITransition
             for (auto digit : mask)
             {
                 if (digit < L'0' || digit > L'9') { bits = 0; break; }
-                bits = bits * 10 + (digit - L'0');
+                bits = bits * 10 + static_cast<unsigned>(digit - L'0');
                 if (bits > 255) { bits = 0; break; }
             }
             return {true, bits, theme == L"1"};
@@ -69,7 +70,7 @@ namespace UITransition
     }
     inline Policy Decode(intptr_t reply)
     {
-        if (reply < Reply || reply > Reply + 511) return {};
+        if (reply < static_cast<intptr_t>(Reply) || reply > static_cast<intptr_t>(Reply + 511)) return {};
         return {true, static_cast<unsigned>(reply) & 255u, (reply & 256) != 0};
     }
 #ifdef _WIN32
@@ -183,7 +184,7 @@ namespace UITransition
     struct Route
     {
         Page page{Page::Home};
-        std::wstring object, anchor;
+        std::wstring object{}, anchor{};
         bool operator==(Route const&) const = default;
     };
 
@@ -225,11 +226,25 @@ namespace UITransition
     class Store
     {
         using Callback = std::function<void(Summary const&)>;
+        struct ObserverEntry
+        {
+            uint64_t token{};
+            Callback callback;
+        };
         uint64_t session_, received_{}, revision_{}, issued_{}, consumed_{};
+        uint64_t nextToken_{};
         Summary summary_;
         Route current_;
         std::vector<Route> past_, future_;
-        std::map<std::string, Callback> observers_;
+        std::map<std::string, ObserverEntry> observers_;
+
+        Route Normalize(Route route) const
+        {
+            if ((route.page == Page::Display || route.page == Page::Layout) &&
+                !route.object.empty() && !summary_.Target(route.object))
+                return Route{route.page};
+            return route;
+        }
     public:
         explicit Store(uint64_t session) : session_(session) {}
         Summary const& State() const { return summary_; }
@@ -237,7 +252,7 @@ namespace UITransition
 
         void Observe(std::string const& key, Callback cb)
         {
-            if (cb) observers_[key] = std::move(cb);
+            if (cb) observers_[key] = ObserverEntry{++nextToken_, std::move(cb)};
             else observers_.erase(key);
         }
 
@@ -250,12 +265,20 @@ namespace UITransition
             auto version = ++revision_;
             if (!observers_.empty())
             {
-                auto listeners = observers_;
+                std::vector<std::pair<std::string, uint64_t>> snapshotKeys;
+                snapshotKeys.reserve(observers_.size());
+                for (auto const& [key, entry] : observers_)
+                    snapshotKeys.emplace_back(key, entry.token);
+                std::sort(snapshotKeys.begin(), snapshotKeys.end(),
+                    [](auto const& a, auto const& b) { return a.second < b.second; });
                 auto snapshot = summary_;
-                for (auto const& [key, cb] : listeners)
+                for (auto const& [key, token] : snapshotKeys)
                 {
                     if (revision_ != version) break;
-                    if (observers_.contains(key)) cb(snapshot);
+                    auto it = observers_.find(key);
+                    if (it == observers_.end() || it->second.token != token) continue;
+                    auto cb = it->second.callback;
+                    cb(snapshot);
                 }
             }
             return true;
@@ -281,28 +304,81 @@ namespace UITransition
             if (kind == Kind::Refresh || kind == Kind::Brightness)
                 return sink(action) ? Result::Accepted : Result::Unavailable;
 
-            Route next;
-            if (kind == Kind::Open) next = action.route;
-            else if (kind == Kind::Back && !past_.empty()) next = past_.back();
-            else if (kind == Kind::Forward && !future_.empty()) next = future_.back();
-            else return Result::Unavailable;
-            if (static_cast<size_t>(next.page) >= Batches.size()) return Result::Unavailable;
-            if ((next.page == Page::Display || next.page == Page::Layout) &&
-                !next.object.empty() && !summary_.Target(next.object)) next = Route{next.page};
-            if (!sink(Action{Kind::Open, next})) return Result::Unavailable;
-            if (next != current_)
+            if (kind == Kind::Open)
             {
-                if (kind == Kind::Back) { past_.pop_back(); future_.push_back(current_); }
-                else
+                if (static_cast<size_t>(action.route.page) >= Batches.size()) return Result::Unavailable;
+                Route next = Normalize(action.route);
+                auto past = past_;
+                auto future = future_;
+                Route current = current_;
+                if (next != current)
                 {
-                    if (past_.size() == 64) past_.erase(past_.begin());
-                    past_.push_back(current_);
-                    if (kind == Kind::Forward) future_.pop_back();
-                    else future_.clear();
+                    if (past.size() == 64) past.erase(past.begin());
+                    past.push_back(current);
+                    future.clear();
+                    current = next;
                 }
-                current_ = std::move(next);
+                if (!sink(Action{Kind::Open, next})) return Result::Unavailable;
+                past_ = std::move(past);
+                future_ = std::move(future);
+                current_ = std::move(current);
+                return Result::Accepted;
             }
-            return Result::Accepted;
+
+            if (kind == Kind::Back)
+            {
+                auto past = past_;
+                auto future = future_;
+                std::optional<Route> found;
+                while (!past.empty())
+                {
+                    auto candidate = std::move(past.back());
+                    past.pop_back();
+                    if (static_cast<size_t>(candidate.page) >= Batches.size()) continue;
+                    auto resolved = Normalize(std::move(candidate));
+                    if (resolved != current_)
+                    {
+                        found = std::move(resolved);
+                        break;
+                    }
+                }
+                if (!found) return Result::Unavailable;
+                if (!sink(Action{Kind::Open, *found})) return Result::Unavailable;
+                future.push_back(current_);
+                past_ = std::move(past);
+                future_ = std::move(future);
+                current_ = std::move(*found);
+                return Result::Accepted;
+            }
+
+            if (kind == Kind::Forward)
+            {
+                auto past = past_;
+                auto future = future_;
+                std::optional<Route> found;
+                while (!future.empty())
+                {
+                    auto candidate = std::move(future.back());
+                    future.pop_back();
+                    if (static_cast<size_t>(candidate.page) >= Batches.size()) continue;
+                    auto resolved = Normalize(std::move(candidate));
+                    if (resolved != current_)
+                    {
+                        found = std::move(resolved);
+                        break;
+                    }
+                }
+                if (!found) return Result::Unavailable;
+                if (!sink(Action{Kind::Open, *found})) return Result::Unavailable;
+                if (past.size() == 64) past.erase(past.begin());
+                past.push_back(current_);
+                past_ = std::move(past);
+                future_ = std::move(future);
+                current_ = std::move(*found);
+                return Result::Accepted;
+            }
+
+            return Result::Unavailable;
         }
     };
 }
