@@ -7,7 +7,6 @@ ROOT_DIR="$PWD"
 mkdir -p build
 ARCH="${TEST_ARCH:-$(uname -m)}"
 HOST_ARCH="$ARCH"
-ARCHS="$HOST_ARCH" "${ROOT_DIR}/scripts/build-aec3-macos.sh"
 ARCHS="$HOST_ARCH" MIDISPLAY_RUST_HOST_ONLY=1 "${ROOT_DIR}/scripts/build-rust-core-macos.sh"
 TEST_BIN="build/MiDisplayTests"
 CORE_SOURCES=("${(@f)$(find macos/Sources/Core -name '*.swift' | sort)}")
@@ -15,12 +14,10 @@ CORE_SOURCES=("${(@f)$(find macos/Sources/Core -name '*.swift' | sort)}")
 swiftc -Onone -swift-version 5 \
   -target "${ARCH}-apple-macos13.0" \
   -I "${ROOT_DIR}/third_party/webrtc_aec3/include" \
-  -L "${ROOT_DIR}/build/aec3" \
-  -lmidisplay_aec3_${HOST_ARCH} \
-  -lc++ \
   -I "${ROOT_DIR}/core-rs/include" \
   -L "${ROOT_DIR}/build/rust-core" \
   -lmidisplay_core \
+  -lc++ \
   "${CORE_SOURCES[@]}" \
   macos/Tests/*.swift \
   -o "$TEST_BIN"
@@ -61,12 +58,10 @@ if (( ${#EXTRA_TEST_FUNCS[@]} > 0 )); then
   swiftc -Onone -swift-version 5 \
     -target "${ARCH}-apple-macos13.0" \
     -I "${ROOT_DIR}/third_party/webrtc_aec3/include" \
-    -L "${ROOT_DIR}/build/aec3" \
-    -lmidisplay_aec3_${HOST_ARCH} \
-    -lc++ \
     -I "${ROOT_DIR}/core-rs/include" \
     -L "${ROOT_DIR}/build/rust-core" \
     -lmidisplay_core \
+    -lc++ \
     "${CORE_SOURCES[@]}" \
     "${EXTRA_TEST_FILES[@]}" \
     "$EXTRA_MAIN" \

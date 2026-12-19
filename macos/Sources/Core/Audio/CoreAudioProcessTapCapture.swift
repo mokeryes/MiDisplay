@@ -96,12 +96,40 @@ public struct ProcessTapTelemetrySnapshot: Equatable, Sendable {
 private struct ProcessTapIoContext {
     var active: Int32
     var ringBufferRef: Unmanaged<LockFreeAudioRingBuffer>
+    var rustCaptureBox: UnsafeMutablePointer<RustRtCaptureBox>
     var scratchInterleaved: UnsafeMutablePointer<Float>
     var scratchCapacityFrames: Int
     var capturedFrames: UInt64
     var droppedFrames: UInt64
     var capturedCallbacks: UInt64
     var capturedNonZeroCallbacks: UInt64
+}
+
+@inline(__always)
+private func writeCapturedStereoToActiveBackend(
+    _ ctx: UnsafeMutablePointer<ProcessTapIoContext>,
+    samples: UnsafePointer<Float>,
+    frameCount: Int
+) {
+    let rustBox = ctx.pointee.rustCaptureBox
+    if rustBox.pointee.enabled != 0 {
+        let written = Int(rustRtPushCaptureInterleavedF32(
+            rustBox,
+            samples: samples,
+            frameCount: UInt32(frameCount)
+        ))
+        ctx.pointee.capturedFrames &+= UInt64(written)
+        if written < frameCount {
+            ctx.pointee.droppedFrames &+= UInt64(frameCount - written)
+        }
+    } else {
+        let ring = ctx.pointee.ringBufferRef.takeUnretainedValue()
+        let written = ring.write(from: samples, frameCount: frameCount)
+        ctx.pointee.capturedFrames &+= UInt64(written)
+        if written < frameCount {
+            ctx.pointee.droppedFrames &+= UInt64(frameCount - written)
+        }
+    }
 }
 
 @inline(__always)
@@ -144,7 +172,6 @@ private func processTapAudioDeviceIOProc(
         return noErr
     }
 
-    let ring = ctx.pointee.ringBufferRef.takeUnretainedValue()
     let scratch = ctx.pointee.scratchInterleaved
     let maxScratchFrames = ctx.pointee.scratchCapacityFrames
 
@@ -167,11 +194,7 @@ private func processTapAudioDeviceIOProc(
         }
 
         if firstCh == 2 {
-            let written = ring.write(from: src, frameCount: totalFrames)
-            ctx.pointee.capturedFrames &+= UInt64(written)
-            if written < totalFrames {
-                ctx.pointee.droppedFrames &+= UInt64(totalFrames - written)
-            }
+            writeCapturedStereoToActiveBackend(ctx, samples: src, frameCount: totalFrames)
         } else {
             var offset = 0
             while offset < totalFrames {
@@ -181,11 +204,7 @@ private func processTapAudioDeviceIOProc(
                     scratch[f * 2] = src[sIdx]
                     scratch[f * 2 + 1] = src[sIdx + 1]
                 }
-                let written = ring.write(from: scratch, frameCount: chunk)
-                ctx.pointee.capturedFrames &+= UInt64(written)
-                if written < chunk {
-                    ctx.pointee.droppedFrames &+= UInt64(chunk - written)
-                }
+                writeCapturedStereoToActiveBackend(ctx, samples: scratch, frameCount: chunk)
                 offset += chunk
             }
         }
@@ -216,11 +235,7 @@ private func processTapAudioDeviceIOProc(
                 scratch[f * 2] = srcL[offset + f]
                 scratch[f * 2 + 1] = srcR[offset + f]
             }
-            let written = ring.write(from: scratch, frameCount: chunk)
-            ctx.pointee.capturedFrames &+= UInt64(written)
-            if written < chunk {
-                ctx.pointee.droppedFrames &+= UInt64(chunk - written)
-            }
+            writeCapturedStereoToActiveBackend(ctx, samples: scratch, frameCount: chunk)
             offset += chunk
         }
         OSMemoryBarrier()
@@ -243,11 +258,7 @@ private func processTapAudioDeviceIOProc(
             scratch[f * 2] = sample
             scratch[f * 2 + 1] = sample
         }
-        let written = ring.write(from: scratch, frameCount: chunk)
-        ctx.pointee.capturedFrames &+= UInt64(written)
-        if written < chunk {
-            ctx.pointee.droppedFrames &+= UInt64(chunk - written)
-        }
+        writeCapturedStereoToActiveBackend(ctx, samples: scratch, frameCount: chunk)
         offset += chunk
     }
     OSMemoryBarrier()
@@ -271,6 +282,7 @@ public final class CoreAudioProcessTapCapture {
     private let stateLock = NSLock()
 
     private let ioContextPtr: UnsafeMutablePointer<ProcessTapIoContext>
+    private let rustCaptureBoxPtr: UnsafeMutablePointer<RustRtCaptureBox>
     private let scratchPtr: UnsafeMutablePointer<Float>
     private let scratchCapacityFrames: Int = 4096
 
@@ -330,10 +342,14 @@ public final class CoreAudioProcessTapCapture {
         self.scratchPtr = UnsafeMutablePointer<Float>.allocate(capacity: scratchCapacityFrames * 2)
         self.scratchPtr.initialize(repeating: 0.0, count: scratchCapacityFrames * 2)
 
+        self.rustCaptureBoxPtr = UnsafeMutablePointer<RustRtCaptureBox>.allocate(capacity: 1)
+        self.rustCaptureBoxPtr.initialize(to: RustRtCaptureBox(enabled: 0, isMic: 0, captureRing: nil))
+
         self.ioContextPtr = UnsafeMutablePointer<ProcessTapIoContext>.allocate(capacity: 1)
         self.ioContextPtr.initialize(to: ProcessTapIoContext(
             active: 0,
             ringBufferRef: Unmanaged.passUnretained(ringBuffer),
+            rustCaptureBox: self.rustCaptureBoxPtr,
             scratchInterleaved: scratchPtr,
             scratchCapacityFrames: scratchCapacityFrames,
             capturedFrames: 0,
@@ -347,8 +363,36 @@ public final class CoreAudioProcessTapCapture {
         stop()
         ioContextPtr.deinitialize(count: 1)
         ioContextPtr.deallocate()
+        rustCaptureBoxPtr.deinitialize(count: 1)
+        rustCaptureBoxPtr.deallocate()
         scratchPtr.deinitialize(count: scratchCapacityFrames * 2)
         scratchPtr.deallocate()
+    }
+
+    /// 绑定或解绑 Rust `MdAudioCaptureRing` 无锁采集环（非 RT 控制线程调用）。
+    /// 绑定后 CoreAudio IOProc 将零锁零分配直写 `md_audio_push_sys_capture_f32`；传 `nil` 恢复 legacy Swift 环。
+    public func attachRustCaptureRing(_ captureRing: OpaquePointer?) {
+        if let captureRing {
+            rustCaptureBoxPtr.pointee.enabled = 0
+            OSMemoryBarrier()
+            rustCaptureBoxPtr.pointee.captureRing = captureRing
+            rustCaptureBoxPtr.pointee.isMic = 0
+            rustCaptureBoxPtr.pointee.pushedFrames = 0
+            rustCaptureBoxPtr.pointee.overrunFrames = 0
+            OSMemoryBarrier()
+            rustCaptureBoxPtr.pointee.enabled = 1
+            OSMemoryBarrier()
+        } else {
+            rustCaptureBoxPtr.pointee.enabled = 0
+            OSMemoryBarrier()
+            rustCaptureBoxPtr.pointee.captureRing = nil
+            OSMemoryBarrier()
+        }
+    }
+
+    public var isRustCaptureAttached: Bool {
+        OSMemoryBarrier()
+        return rustCaptureBoxPtr.pointee.enabled != 0 && rustCaptureBoxPtr.pointee.captureRing != nil
     }
 
     // MARK: Capability Detection
