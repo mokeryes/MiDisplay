@@ -457,6 +457,8 @@ void AudioMixerDeckControl::BuildUi()
 void AudioMixerDeckControl::ApplyPalette(UiPalette const& palette)
 {
     m_palette = palette;
+    m_anyTileDragging = false;
+    m_pendingUpdateAfterDrag = false;
     if (m_rootCard)
     {
         LiquidGlass::ApplyAirCardPalette(m_rootCard, m_palette);
@@ -1291,14 +1293,16 @@ Border AudioMixerDeckControl::CreateVolumeTile(
                     gst->trailingTimer = dq.CreateTimer();
                     gst->trailingTimer.Interval(std::chrono::milliseconds(50));
                     gst->trailingTimer.IsRepeating(false);
-                    gst->trailingTimer.Tick([this, alive, gst, targetId, setVolumeOp](auto const&, auto const&) {
-                        if (!*alive || !gst->pointerDown || !gst->trailingPending) return;
-                        gst->trailingPending = false;
-                        if (gst->currentVol != gst->lastSentVol)
+                    std::weak_ptr<DragState> weakGst = gst;
+                    gst->trailingTimer.Tick([this, alive, weakGst, targetId, setVolumeOp](auto const&, auto const&) {
+                        auto s = weakGst.lock();
+                        if (!s || !*alive || !s->pointerDown || !s->trailingPending) return;
+                        s->trailingPending = false;
+                        if (s->currentVol != s->lastSentVol)
                         {
-                            gst->lastSendTick = ::GetTickCount64();
-                            gst->lastSentVol = gst->currentVol;
-                            EmitAudioCommand(setVolumeOp, targetId, "", gst->currentVol, /*isPreview=*/true);
+                            s->lastSendTick = ::GetTickCount64();
+                            s->lastSentVol = s->currentVol;
+                            EmitAudioCommand(setVolumeOp, targetId, "", s->currentVol, /*isPreview=*/true);
                         }
                     });
                 }
@@ -1319,6 +1323,7 @@ Border AudioMixerDeckControl::CreateVolumeTile(
         if (gst->trailingTimer)
         {
             gst->trailingTimer.Stop();
+            gst->trailingTimer = nullptr;
         }
         auto strong = weakTile.get();
         if (strong && argsPtr != nullptr)
@@ -1802,7 +1807,7 @@ void AudioMixerDeckControl::RebuildTapeView()
 
         editorScroll.Content(editorList);
         auto alive = m_alive;
-        editorScroll.ViewChanged([this, alive](IInspectable const& sender, auto const&) {
+        editorScroll.ViewChanged([this, alive](winrt::Windows::Foundation::IInspectable const& sender, auto const&) {
             if (!*alive) return;
             if (auto sv = sender.try_as<ScrollViewer>())
             {
@@ -1812,7 +1817,7 @@ void AudioMixerDeckControl::RebuildTapeView()
         if (m_savedEditorScrollY > 0.5)
         {
             double const restoreY = m_savedEditorScrollY;
-            editorScroll.Loaded([alive, restoreY](IInspectable const& sender, auto const&) {
+            editorScroll.Loaded([alive, restoreY](winrt::Windows::Foundation::IInspectable const& sender, auto const&) {
                 if (!*alive) return;
                 if (auto sv = sender.try_as<ScrollViewer>())
                 {
@@ -1994,7 +1999,7 @@ void AudioMixerDeckControl::RebuildMatrixView()
 
     bodyScroll.Content(bodyList);
     auto alive = m_alive;
-    bodyScroll.ViewChanged([this, alive](IInspectable const& sender, auto const&) {
+    bodyScroll.ViewChanged([this, alive](winrt::Windows::Foundation::IInspectable const& sender, auto const&) {
         if (!*alive) return;
         if (auto sv = sender.try_as<ScrollViewer>())
         {
@@ -2004,11 +2009,11 @@ void AudioMixerDeckControl::RebuildMatrixView()
     if (m_savedMatrixScrollY > 0.5)
     {
         double const restoreY = m_savedMatrixScrollY;
-        bodyScroll.Loaded([alive, restoreY](IInspectable const& sender, auto const&) {
+        bodyScroll.Loaded([alive, restoreY](winrt::Windows::Foundation::IInspectable const& sender, auto const&) {
             if (!*alive) return;
             if (auto sv = sender.try_as<ScrollViewer>())
             {
-                sv.ChangeView(nullptr, winrt::Windows::Foundation::IReference<double>{ restoreY }, nullptr, true);
+                sv.ChangeView(nullptr, BoxDoubleRef(restoreY), nullptr, true);
             }
         });
     }
@@ -2125,7 +2130,7 @@ void AudioMixerDeckControl::RebuildDialView()
 
     dockScroll.Content(dockRow);
     auto alive = m_alive;
-    dockScroll.ViewChanged([this, alive](IInspectable const& sender, auto const&) {
+    dockScroll.ViewChanged([this, alive](winrt::Windows::Foundation::IInspectable const& sender, auto const&) {
         if (!*alive) return;
         if (auto sv = sender.try_as<ScrollViewer>())
         {
@@ -2135,7 +2140,7 @@ void AudioMixerDeckControl::RebuildDialView()
     if (m_savedDockScrollX > 0.5)
     {
         double const restoreX = m_savedDockScrollX;
-        dockScroll.Loaded([alive, restoreX](IInspectable const& sender, auto const&) {
+        dockScroll.Loaded([alive, restoreX](winrt::Windows::Foundation::IInspectable const& sender, auto const&) {
             if (!*alive) return;
             if (auto sv = sender.try_as<ScrollViewer>())
             {
@@ -2385,14 +2390,16 @@ void AudioMixerDeckControl::RebuildDialView()
                         dst->trailingTimer = dq.CreateTimer();
                         dst->trailingTimer.Interval(std::chrono::milliseconds(50));
                         dst->trailingTimer.IsRepeating(false);
-                        dst->trailingTimer.Tick([this, alive, dst, outId](auto const&, auto const&) {
-                            if (!*alive || !dst->pointerDown || !dst->trailingPending) return;
-                            dst->trailingPending = false;
-                            if (dst->currentVol != dst->lastSentVol)
+                        std::weak_ptr<DialDragState> weakDst = dst;
+                        dst->trailingTimer.Tick([this, alive, weakDst, outId](auto const&, auto const&) {
+                            auto s = weakDst.lock();
+                            if (!s || !*alive || !s->pointerDown || !s->trailingPending) return;
+                            s->trailingPending = false;
+                            if (s->currentVol != s->lastSentVol)
                             {
-                                dst->lastSendTick = ::GetTickCount64();
-                                dst->lastSentVol = dst->currentVol;
-                                EmitAudioCommand(TrayProtocol::AudioUiOp::SetOutputVolume, outId, "", dst->currentVol, true);
+                                s->lastSendTick = ::GetTickCount64();
+                                s->lastSentVol = s->currentVol;
+                                EmitAudioCommand(TrayProtocol::AudioUiOp::SetOutputVolume, outId, "", s->currentVol, true);
                             }
                         });
                     }
@@ -2409,7 +2416,11 @@ void AudioMixerDeckControl::RebuildDialView()
             if (!*alive || !dst->pointerDown) return;
             dst->pointerDown = false;
             dst->trailingPending = false;
-            if (dst->trailingTimer) dst->trailingTimer.Stop();
+            if (dst->trailingTimer)
+            {
+                dst->trailingTimer.Stop();
+                dst->trailingTimer = nullptr;
+            }
             if (auto strong = weakKnob.get(); strong && argsPtr != nullptr)
             {
                 strong.ReleasePointerCapture(argsPtr->Pointer());
@@ -2811,7 +2822,7 @@ void AudioMixerDeckControl::RebuildMicBox()
 
             railScroll.Content(railStack);
             auto alive = m_alive;
-            railScroll.SizeChanged([alive, itemBorders, syncFades](IInspectable const& sender, SizeChangedEventArgs const& args) {
+            railScroll.SizeChanged([alive, itemBorders, syncFades](winrt::Windows::Foundation::IInspectable const& sender, SizeChangedEventArgs const& args) {
                 if (!*alive) return;
                 double const vpW = static_cast<double>(args.NewSize().Width);
                 if (vpW > 40.0)
@@ -2831,7 +2842,7 @@ void AudioMixerDeckControl::RebuildMicBox()
                 }
             });
 
-            railScroll.ViewChanged([this, alive, syncFades](IInspectable const& sender, auto const&) {
+            railScroll.ViewChanged([this, alive, syncFades](winrt::Windows::Foundation::IInspectable const& sender, auto const&) {
                 if (!*alive) return;
                 if (auto sv = sender.try_as<ScrollViewer>())
                 {
@@ -2841,7 +2852,7 @@ void AudioMixerDeckControl::RebuildMicBox()
             });
 
             double const restoreX = m_savedMicRailScrollX;
-            railScroll.Loaded([alive, restoreX, syncFades](IInspectable const& sender, auto const&) {
+            railScroll.Loaded([alive, restoreX, syncFades](winrt::Windows::Foundation::IInspectable const& sender, auto const&) {
                 if (!*alive) return;
                 if (auto sv = sender.try_as<ScrollViewer>())
                 {

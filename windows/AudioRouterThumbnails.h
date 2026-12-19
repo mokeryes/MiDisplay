@@ -4,6 +4,7 @@
 #include <string>
 
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.UI.h>
 #include <winrt/Windows.UI.Text.h>
 #include <winrt/Microsoft.UI.Xaml.h>
@@ -285,12 +286,14 @@ namespace AudioRouterThumbnails
         vis.leftReel = Detail::AppendSpindle(canvas, 80.0, 77.0);
         vis.rightReel = Detail::AppendSpindle(canvas, 230.0, 77.0);
 
-        // 底部磁头梯形凸台
+        // 底部磁头梯形凸台（WinUI 3 新建 Polygon 的 Points 默认为 nullptr，须显式构造 PointCollection）
         XamlPolygon bridge;
-        bridge.Points().Append(winrt::Windows::Foundation::Point{ 58.0f, 153.0f });
-        bridge.Points().Append(winrt::Windows::Foundation::Point{ 68.0f, 130.0f });
-        bridge.Points().Append(winrt::Windows::Foundation::Point{ 242.0f, 130.0f });
-        bridge.Points().Append(winrt::Windows::Foundation::Point{ 252.0f, 153.0f });
+        winrt::Microsoft::UI::Xaml::Media::PointCollection bridgePoints;
+        bridgePoints.Append(winrt::Windows::Foundation::Point{ 58.0f, 153.0f });
+        bridgePoints.Append(winrt::Windows::Foundation::Point{ 68.0f, 130.0f });
+        bridgePoints.Append(winrt::Windows::Foundation::Point{ 242.0f, 130.0f });
+        bridgePoints.Append(winrt::Windows::Foundation::Point{ 252.0f, 153.0f });
+        bridge.Points(bridgePoints);
         bridge.Fill(Ui::Brush(Ui::Rgb(0x25, 0x26, 0x2B)));
         bridge.Stroke(Ui::Brush(Ui::Rgb(0x45, 0x46, 0x4D)));
         bridge.StrokeThickness(1.0);
