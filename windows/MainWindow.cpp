@@ -501,7 +501,7 @@ void MainWindow::BuildUi()
     // 6. 画面与控光可折叠 AirCard
     m_contentStack.Children().Append(BuildPictureCard());
 
-    // 6.5 跨设备三栏音频混合器 AirCard（亮度/画质卡下方、物理屏幕卡上方）
+    // 6.5 跨设备音频路由 AirCard（亮度/画质卡下方、物理屏幕卡上方）
     m_audioMixerDeck = std::make_unique<AudioMixerDeckControl>(
         m_palette,
         [](TrayProtocol::AudioMixerCommandPayload const& payload) {
@@ -510,6 +510,20 @@ void MainWindow::BuildUi()
         [this](TrayProtocol::Command cmd, int value) {
             if (m_send) m_send(cmd, value);
         });
+    if (m_audioMixerDeck)
+    {
+        m_audioMixerDeck->OnOpenAudioSettings = [this]() {
+            HidePanel();
+            if (OnOpenAudioSettings)
+            {
+                OnOpenAudioSettings();
+            }
+            else if (OnOpenSettings)
+            {
+                OnOpenSettings();
+            }
+        };
+    }
     if (m_audioMixerDeck && m_audioMixerDeck->Root())
     {
         m_audioMixerDeck->Root().Visibility(m_state.showAudioMixerInPanel ? Visibility::Visible : Visibility::Collapsed);
@@ -4145,6 +4159,10 @@ void MainWindow::ShowPanel()
     {
         m_appWindow.Show();
     }
+    if (m_audioMixerDeck)
+    {
+        m_audioMixerDeck->SetPanelVisible(true);
+    }
     m_window.Activate();
     SetForegroundWindow(m_hwnd);
 
@@ -4170,6 +4188,10 @@ void MainWindow::HidePanel()
     if (!m_appWindow)
     {
         return;
+    }
+    if (m_audioMixerDeck)
+    {
+        m_audioMixerDeck->SetPanelVisible(false);
     }
     if (m_appWindow.IsVisible())
     {

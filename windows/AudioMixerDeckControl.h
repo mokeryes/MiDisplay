@@ -1,6 +1,5 @@
 #pragma once
 
-#include <array>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -16,8 +15,10 @@
 #include "TrayProtocol.h"
 #include "UiTheme.h"
 
-// WinUI 3 纯代码三栏水平折叠音频混合器控件（344 DIP 卡片，严格对齐 AUDIO_MIXER_SPEC.md 第 2 章）。
-// 仅依赖 TrayProtocol::Snapshot POD 与回调函数，与 TrayHost 守护进程解耦。
+// WinUI 3 托盘音频路由主控件：
+// - 3 套可切换视图（场景磁带 Tape / 触点矩阵 Matrix / 监听转盘 Dial），彻底移除旧版三栏手风琴
+// - 共用音频输入（单行最多 4 个，超出支持按住横向拖动 + 左右柔和渐隐）与共用实时输出读数
+// - 统一粘滞拖拽防误触静音，严禁滚轮调音，物理归属顺序固定不跳动
 class AudioMixerDeckControl
 {
 public:
@@ -35,51 +36,77 @@ public:
 
     winrt::Microsoft::UI::Xaml::Controls::Border Root() const noexcept { return m_rootCard; }
 
+    std::function<void()> OnOpenAudioSettings;
+
     void ApplyPalette(UiPalette const& palette);
     void Update(TrayProtocol::Snapshot const& snap);
+    void SetPanelVisible(bool visible);
 
 private:
+    enum class VolumeTileStyle
+    {
+        SingleRow = 0,
+        TapeGridCard = 1,
+        MatrixHeader = 2,
+        MatrixOutput = 3,
+    };
+
+    struct HostOutputGroup
+    {
+        std::string hostId;
+        std::wstring hostTitle;
+        std::vector<int> outputIndices;
+    };
+
     void BuildUi();
-    void BuildCollapsedPillar(int colIndex);
-    void BuildMicExpandedBody();
-    void BuildHostsExpandedBody();
-    void BuildOutputsExpandedBody();
+    void RebuildAll(bool force = false);
+    void RebuildHeader();
+    void RebuildInstrument();
+    void RebuildTapeView();
+    void RebuildMatrixView();
+    void RebuildDialView();
+    void RebuildMicBox();
+    void RebuildReadout();
 
-    void SetExpandedColumn(int colIndex, bool notifyHost);
-    void SetMicRevealed(bool revealed, bool animate);
-    void UpdateColumnLayoutImmediate();
-    void StartColumnWidthAnimation();
-    void StartCurtainAnimation();
-    void UpdateCurtainPositionImmediate();
-
-    void RefreshAllVisuals();
-    void RefreshCollapsedSummary(int colIndex);
-    void RefreshMicColumn();
-    void RefreshHostsColumn();
-    void RefreshOutputsColumn();
-    void RefreshColumnChrome();
-
-    winrt::Microsoft::UI::Xaml::Controls::Border CreateLiquidScrubTile(
+    winrt::Microsoft::UI::Xaml::Controls::Border CreateVolumeTile(
+        VolumeTileStyle style,
         std::string const& targetId,
-        std::wstring const& title,
-        std::wstring const& subtitle,
+        std::wstring const& label,
         int volume,
         bool muted,
-        bool highlightBorder,
         bool isMic,
-        wchar_t const* leadingGlyph,
-        bool showStatusDot,
-        bool dotIsJade,
+        bool useSurfaceBg,
+        bool showLivePip,
+        wchar_t const* normalGlyph,
         TrayProtocol::AudioUiOp toggleMuteOp,
         TrayProtocol::AudioUiOp setVolumeOp);
+
+    winrt::Microsoft::UI::Xaml::UIElement CreateSignalBars(bool isLive, winrt::Windows::UI::Color barColor);
+    winrt::Microsoft::UI::Xaml::Controls::Border CreatePickerOverlaySheet();
 
     void EmitAudioCommand(
         TrayProtocol::AudioUiOp op,
         std::string const& targetId,
+        std::string const& secondaryId,
         int value,
         bool isPreview);
 
-    static double EvalEaseOutCubicBezier(double t) noexcept;
+    void UpdateCassetteTimerState();
+    std::string ComputeRenderSignature() const;
+
+    std::vector<int> CollectVisibleHostIndices() const;
+    uint32_t ComputeVisibleHostMask(std::vector<int> const& visibleHosts) const noexcept;
+    std::vector<HostOutputGroup> CollectGroupedOutputs() const;
+    int ResolveFocusedOutputIndex() const noexcept;
+    int HostGain(int hostIdx) const noexcept;
+    int OutputGain(int outIdx) const noexcept;
+    int EffectiveVolume(int outIdx, int hostIdx) const noexcept;
+    bool IsOutputLive(int outIdx, std::vector<int> const& visibleHosts) const noexcept;
+    int CountActiveOutputs(std::vector<int> const& visibleHosts) const noexcept;
+    std::wstring JoinedRoutedHosts(uint32_t mask, std::vector<int> const& visibleHosts, wchar_t const* sep) const;
+    std::wstring HostDisplayShort(int hostIdx) const;
+    std::wstring HostDisplayFull(int hostIdx) const;
+
     static bool AnimationsEnabled() noexcept;
     static std::wstring Utf8ToWideLocal(char const* s);
     static wchar_t const* OutputKindGlyph(int kind) noexcept;
@@ -91,78 +118,37 @@ private:
 
     TrayProtocol::Snapshot m_snapshot{};
     bool m_hasSnapshot{ false };
-    int m_expandedCol{ 0 }; // -1=all-closed, 0=mic, 1=hosts, 2=outputs
-    bool m_micRevealed{ true };
+    bool m_panelVisible{ false };
+
+    // 本地交互态（与 Snapshot 同步，并支持即时响应）
+    TrayProtocol::AudioRouterViewMode m_viewMode{ TrayProtocol::AudioRouterViewMode::Tape };
+    bool m_micExpanded{ true };
+    bool m_tapeFlipped{ false };
+    std::string m_tapePickOutputId;
+    std::string m_localFocusedOutputId;
     bool m_anyTileDragging{ false };
     bool m_pendingUpdateAfterDrag{ false };
 
-    // 根卡片与三栏布局
+    // 滚动位置保持
+    double m_savedMatrixScrollY{ 0.0 };
+    double m_savedEditorScrollY{ 0.0 };
+    double m_savedDockScrollX{ 0.0 };
+    double m_savedMicRailScrollX{ 0.0 };
+
+    // 根骨架与区块宿主
     winrt::Microsoft::UI::Xaml::Controls::Border m_rootCard{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::Grid m_columnsGrid{ nullptr };
-    std::array<winrt::Microsoft::UI::Xaml::Controls::ColumnDefinition, 3> m_colDefs{ nullptr, nullptr, nullptr };
-    std::array<winrt::Microsoft::UI::Xaml::Controls::Border, 3> m_colBorders{ nullptr, nullptr, nullptr };
-    std::array<winrt::Microsoft::UI::Xaml::Controls::Grid, 3> m_collapsedViews{ nullptr, nullptr, nullptr };
-    std::array<winrt::Microsoft::UI::Xaml::Controls::Grid, 3> m_expandedViews{ nullptr, nullptr, nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_rootStack{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::Grid m_headerHost{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::Grid m_instrumentHost{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::Grid m_micHost{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::Grid m_readoutHost{ nullptr };
 
-    // 闭合态窄柱元素
-    std::array<winrt::Microsoft::UI::Xaml::Controls::Border, 3> m_collapsedIconWells{ nullptr, nullptr, nullptr };
-    std::array<winrt::Microsoft::UI::Xaml::Controls::FontIcon, 3> m_collapsedIcons{ nullptr, nullptr, nullptr };
-    std::array<winrt::Microsoft::UI::Xaml::Controls::StackPanel, 3> m_collapsedDotsPanels{ nullptr, nullptr, nullptr };
-    std::array<winrt::Microsoft::UI::Xaml::Controls::Border, 3> m_collapsedMeterTracks{ nullptr, nullptr, nullptr };
-    std::array<winrt::Microsoft::UI::Xaml::Controls::Border, 3> m_collapsedMeterFills{ nullptr, nullptr, nullptr };
-    std::array<winrt::Microsoft::UI::Xaml::Controls::TextBlock, 3> m_collapsedSummaryTexts{ nullptr, nullptr, nullptr };
-    std::array<bool, 3> m_colHovered{ false, false, false };
+    // 磁带双卷轴旋转定时器（仅托盘可见且有活跃输出时运行，不可见或静默立即停表零 CPU）
+    winrt::Microsoft::UI::Xaml::Media::RotateTransform m_leftReelTransform{ nullptr };
+    winrt::Microsoft::UI::Xaml::Media::RotateTransform m_rightReelTransform{ nullptr };
+    winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_reelTimer{ nullptr };
+    double m_reelAngleDeg{ 0.0 };
 
-    // 展开态栏头元素
-    std::array<winrt::Microsoft::UI::Xaml::Controls::Border, 3> m_expandedIconWells{ nullptr, nullptr, nullptr };
-    std::array<winrt::Microsoft::UI::Xaml::Controls::FontIcon, 3> m_expandedIcons{ nullptr, nullptr, nullptr };
-    std::array<winrt::Microsoft::UI::Xaml::Controls::TextBlock, 3> m_expandedTitles{ nullptr, nullptr, nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::Border m_micActionPill{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_micActionPillText{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::Border m_hostsActionPill{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_hostsActionPillText{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::Border m_outputsCountPill{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_outputsCountPillText{ nullptr };
-
-    // 首栏：麦克风双层揭幕舞台（持久化节点）
-    winrt::Microsoft::UI::Xaml::Controls::Border m_micPinnedSlot{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::Border m_micStageClip{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::Grid m_micStage{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_micReceiversHeaderText{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_micReceiversCountText{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::Grid m_micReceiversGrid{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::Border m_otherMicsCurtain{ nullptr };
-    winrt::Microsoft::UI::Xaml::Media::TranslateTransform m_curtainTransform{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::Border m_curtainHandle{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_curtainHandleText{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_curtainMicsList{ nullptr };
-    double m_micStageHeight{ 186.0 };
-
-    // 第二栏：电脑音源列表 & 第三栏：发声设备列表
-    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_hostsList{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_outputsList{ nullptr };
-
-    // 底部极简手势提示条
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_footerLeftText{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_footerRightText{ nullptr };
-
-    // 三栏宽度动画状态（~120Hz DispatcherQueueTimer, 380ms）
-    winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_colAnimTimer{ nullptr };
-    std::chrono::steady_clock::time_point m_colAnimStart{};
-    std::array<double, 3> m_colStartW{ 198.0, 56.0, 56.0 };
-    std::array<double, 3> m_colCurrentW{ 198.0, 56.0, 56.0 };
-    std::array<double, 3> m_colTargetW{ 198.0, 56.0, 56.0 };
-
-    // 麦克风帘幕滑动动画状态（~120Hz DispatcherQueueTimer, 420ms）
-    winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_curtainAnimTimer{ nullptr };
-    std::chrono::steady_clock::time_point m_curtainAnimStart{};
-    double m_curtainStartY{ 0.0 };
-    double m_curtainCurrentY{ 0.0 };
-    double m_curtainTargetY{ 0.0 };
-
-    // 结构签名缓存，避免无变化时闪烁重建
-    std::string m_lastMicSig;
-    std::string m_lastHostsSig;
-    std::string m_lastOutputsSig;
-    bool m_lastPaletteDark{ false };
+    // 渲染签名去重
+    std::string m_lastRenderSig;
 };

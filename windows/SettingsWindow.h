@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -28,10 +29,11 @@
 #include "UiTheme.h"
 #include "Updater.h"
 
-// 1:1 对标 macOS SettingsView 的无边框三页签 Liquid Glass 设置中心（780×680 DIP）。
+// 1:1 对标 macOS SettingsView 的无边框四页签 Liquid Glass 设置中心（780×680 DIP）。
 // 页签 1「显示器与排列」：4A 融合式屏幕排列画布 + 物理屏幕拓扑 + 外接屏 5-Tier/校准/安全端口学习/脱敏报告 + 折叠小米无线添加；
 // 页签 2「多机协同」：附近设备/多信任快速切换 + 有线直连提速与防火墙一键放行 + 键鼠/剪贴板/文件拖拽控制；
-// 页签 3「通用与快捷键」：开机自启 + 按物理尺寸跨屏 + 智能音频输出路由 + 亮度热键录制 + 一键更新 + 诊断日志。
+// 页签 3「音频输入输出」：托盘视图 3 套可视化卡片 + 托盘显示开关 + 自动回声消除 / 虚拟麦克风 / 接管键盘音量键；
+// 页签 4「通用与快捷键」：开机自启 + 亮度快捷键录制 + 一键更新 + 诊断日志。
 class SettingsWindow
 {
 public:
@@ -43,6 +45,7 @@ public:
 
     void Show();
     void ShowOnSynergyPane();
+    void ShowOnAudioPane();
     void Hide();
     void ApplySnapshot(TrayProtocol::Snapshot const& state);
 
@@ -61,7 +64,8 @@ private:
     {
         Monitors = 0,
         Synergy = 1,
-        General = 2,
+        Audio = 2,
+        General = 3,
     };
 
     enum class SidebarSelectionKind
@@ -179,7 +183,11 @@ private:
     void ResetKvmTriggerToDefault();
     void CommitKvmCustomTrigger(uint32_t modMask, uint32_t vk);
 
-    // 页签 3：通用与快捷键
+    // 页签 3：音频输入输出（方案 A，极简 Apple 风格）
+    void RebuildAudioPane();
+    void SyncAudioControlsFromSnapshot();
+
+    // 页签 4：通用与快捷键
     void RebuildGeneralPane();
     void SyncGeneralControlsFromConfig();
     void RefreshHotkeyRecorderVisuals();
@@ -218,6 +226,8 @@ private:
     winrt::Microsoft::UI::Xaml::Controls::Grid m_monitorsPaneHost{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::ScrollViewer m_synergyPaneHost{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_synergyStack{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::ScrollViewer m_audioPaneHost{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_audioStack{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::ScrollViewer m_generalPaneHost{ nullptr };
     Pane m_activePane{ Pane::Monitors };
     bool m_rebuildingUi{ false };
@@ -281,17 +291,24 @@ private:
     std::unique_ptr<BleManager> m_bleScanner;
     std::vector<BleProtocol::DiscoveredBleDevice> m_lastBleDevices;
 
-    // 页签 3 数据与控件
+    // 页签 3（音频输入输出）与页签 4（通用与快捷键）数据与控件
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_generalStack{ nullptr };
     LiquidGlass::InkToggle m_startupToggle{};
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_startupErrorText{ nullptr };
     LiquidGlass::InkToggle m_volumeKeyToggle{};
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_volumeKeyErrorText{ nullptr };
 
+    LiquidGlass::InkToggle m_showAudioInTrayToggle{};
+    std::array<winrt::Microsoft::UI::Xaml::Controls::Border, 3> m_audioSchemeCards{ nullptr, nullptr, nullptr };
+    std::array<winrt::Microsoft::UI::Xaml::Controls::Border, 3> m_audioSchemeChecks{ nullptr, nullptr, nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_audioAecSubHost{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_audioVmicSubHost{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::Border m_audioVmicGetBtn{ nullptr };
+    TrayProtocol::AudioRouterViewMode m_selectedAudioViewMode{ TrayProtocol::AudioRouterViewMode::Tape };
+
     Hotkeys::HotkeyConfig m_hotkeyConfig{};
     LiquidGlass::SegmentedCapsule m_mediaTargetSegment{};
     LiquidGlass::InkToggle m_autoSpeakerAecToggle{};
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_virtualMicStatusText{ nullptr };
     LiquidGlass::InkToggle m_localSeamWarpToggle{};
     std::optional<Hotkeys::HotkeyAction> m_recordingAction;
     std::wstring m_recordingHint;

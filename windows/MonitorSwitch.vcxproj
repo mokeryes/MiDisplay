@@ -134,6 +134,7 @@
     <ClInclude Include="AudioMixerEngine.h" />
     <ClInclude Include="AudioMixerProtocol.h" />
     <ClInclude Include="AudioOutputMonitor.h" />
+    <ClInclude Include="AudioRouterThumbnails.h" />
     <ClInclude Include="..\third_party\webrtc_aec3\include\midisplay_aec3.h" />
     <ClInclude Include="BleClient.h" />
     <ClInclude Include="BleProtocol.h" />
