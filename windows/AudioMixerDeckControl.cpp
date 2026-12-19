@@ -577,6 +577,7 @@ void AudioMixerDeckControl::BuildUi()
 void AudioMixerDeckControl::ApplyPalette(UiPalette const& palette)
 {
     m_palette = palette;
+    ++m_dragEpoch;
     m_anyTileDragging = false;
     m_pendingUpdateAfterDrag = false;
     StopAllDragTimers();
@@ -602,6 +603,17 @@ void AudioMixerDeckControl::SetPanelVisible(bool visible)
 {
     if (m_panelVisible == visible) return;
     m_panelVisible = visible;
+    if (!visible)
+    {
+        ++m_dragEpoch;
+        m_anyTileDragging = false;
+        StopAllDragTimers();
+        if (m_pendingUpdateAfterDrag)
+        {
+            m_pendingUpdateAfterDrag = false;
+            RebuildAll(false);
+        }
+    }
     UpdateCassetteTimerState();
     UpdatePulseTimerState();
 }
@@ -1050,6 +1062,8 @@ std::string AudioMixerDeckControl::ComputeRenderSignature() const
         sig += ";";
         sig += h.hostId;
         sig += ",";
+        sig += h.name;
+        sig += ",";
         sig += h.shortName;
         sig += ",";
         sig += h.osLabel;
@@ -1458,8 +1472,9 @@ void AudioMixerDeckControl::RebuildCollapsedView()
         pctTb,
         info.targetName + L" · " + (info.muted ? L"已静音" : (std::to_wstring(info.volume) + L"%")));
 
-    // 复用 LiquidGlass::PrecisionSlider（音频路由内屏蔽滚轮，仅在 OnEditingChanged(true) 拖拽态发送指令）
+    // 复用 LiquidGlass::PrecisionSlider（音频路由内彻底禁用滚轮调音，不吞事件、不抖动）
     m_collapsedMasterSlider = LiquidGlass::PrecisionSlider(m_palette, 0.0, 100.0);
+    m_collapsedMasterSlider.SetWheelEnabled(false);
     m_collapsedMasterSlider.SetEnabled(info.hasTarget);
     m_collapsedMasterSlider.SetValue(static_cast<double>(info.volume));
     if (info.isInactive && info.hasTarget)
@@ -1483,10 +1498,11 @@ void AudioMixerDeckControl::RebuildCollapsedView()
     auto weakPct = winrt::make_weak(pctTb);
     auto weakMuteIcon = winrt::make_weak(muteIcon);
     auto alive = m_alive;
+    uint64_t const dragEpoch = m_dragEpoch;
     UiPalette const paletteCopy = m_palette;
 
-    m_collapsedMasterSlider.OnEditingChanged([this, alive, mst](bool editing) {
-        if (!*alive) return;
+    m_collapsedMasterSlider.OnEditingChanged([this, alive, mst, dragEpoch](bool editing) {
+        if (!*alive || m_dragEpoch != dragEpoch) return;
         if (editing)
         {
             if (mst->trailingTimer)
@@ -2245,7 +2261,8 @@ Border AudioMixerDeckControl::CreateVolumeTile(
         args.Handled(true);
     });
 
-    auto finishGesture = [this, alive = m_alive, gst, weakTile, baseBg, hoverBg, targetId, toggleMuteOp, setVolumeOp](
+    uint64_t const tileDragEpoch = m_dragEpoch;
+    auto finishGesture = [this, alive = m_alive, gst, weakTile, baseBg, hoverBg, targetId, toggleMuteOp, setVolumeOp, tileDragEpoch](
                              bool isRelease, PointerRoutedEventArgs const* argsPtr) {
         if (!*alive || !gst->pointerDown) return;
         gst->pointerDown = false;
@@ -2268,6 +2285,7 @@ Border AudioMixerDeckControl::CreateVolumeTile(
 
         bool const wasDragging = gst->wasDragging;
         gst->wasDragging = false;
+        if (m_dragEpoch != tileDragEpoch) return;
         if (wasDragging)
         {
             m_anyTileDragging = false;
@@ -3521,7 +3539,8 @@ void AudioMixerDeckControl::RebuildDialView()
             args.Handled(true);
         });
 
-        auto finishDial = [this, alive, dst, weakKnob, outId](bool isRelease, PointerRoutedEventArgs const* argsPtr) {
+        uint64_t const dialDragEpoch = m_dragEpoch;
+        auto finishDial = [this, alive, dst, weakKnob, outId, dialDragEpoch](bool isRelease, PointerRoutedEventArgs const* argsPtr) {
             if (!*alive || !dst->pointerDown) return;
             dst->pointerDown = false;
             dst->trailingPending = false;
@@ -3537,6 +3556,7 @@ void AudioMixerDeckControl::RebuildDialView()
             bool const wasDragging = dst->wasDragging;
             dst->wasDragging = false;
             dst->hasLastAngle = false;
+            if (m_dragEpoch != dialDragEpoch) return;
             if (wasDragging)
             {
                 m_anyTileDragging = false;
@@ -3987,7 +4007,8 @@ void AudioMixerDeckControl::RebuildMicBox()
         args.Handled(true);
     });
 
-    auto finishMicCard = [this, alive = m_alive, mst, weakCard, baseBg, hoverBg, activeMicId, hasMic](
+    uint64_t const micDragEpoch = m_dragEpoch;
+    auto finishMicCard = [this, alive = m_alive, mst, weakCard, baseBg, hoverBg, activeMicId, hasMic, micDragEpoch](
                              bool isRelease, PointerRoutedEventArgs const* argsPtr) {
         if (!*alive || !mst->pointerDown) return;
         mst->pointerDown = false;
@@ -4011,6 +4032,7 @@ void AudioMixerDeckControl::RebuildMicBox()
 
         bool const wasDragging = mst->wasDragging;
         mst->wasDragging = false;
+        if (m_dragEpoch != micDragEpoch) return;
         if (wasDragging && hasMic)
         {
             m_anyTileDragging = false;

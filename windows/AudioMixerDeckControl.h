@@ -165,6 +165,7 @@ private:
     std::string m_localFocusedOutputId;
     bool m_anyTileDragging{ false };
     bool m_pendingUpdateAfterDrag{ false };
+    uint64_t m_dragEpoch{ 0 };
 
     // 滚动位置保持
     double m_savedMatrixScrollY{ 0.0 };

@@ -1226,7 +1226,8 @@ namespace AudioMixer
         ComPtr<IMMDeviceEnumerator> monitorEnumerator;
         DeviceNotifyBridge* notifyClient{ nullptr };
 
-        // 默认输出端非本进程音频会话临时抑制状态（严格仅在常驻 MTA ControlMonitorLoopWin32 访问）
+        // 默认输出端非本进程音频会话临时抑制状态（由 sessionSuppressMutex 守护，防超时兜底退出竞态）
+        std::recursive_mutex sessionSuppressMutex;
         std::atomic<bool> sessionSuppressRescanPending{ false };
         bool sessionSuppressActive{ false };
         std::string suppressedSessionEndpointUid;
@@ -1886,15 +1887,17 @@ namespace AudioMixer
 
     void AudioMixerEngine::Impl::PersistSessionMuteRecoveryWin32()
     {
+        std::lock_guard<std::recursive_mutex> sessLock(sessionSuppressMutex);
         if (suppressedSessions.empty() && pendingRestoreSessions.empty())
         {
             (void)Config::ClearAudioSessionMuteRecovery();
             return;
         }
+        // pendingRestoreSessions 置于前排，确保 64 条 WAL 上限截断时历史待恢复记录永不被新记录挤掉
         std::vector<Config::AudioSessionMuteRecoveryEntry> combined;
-        combined.reserve(suppressedSessions.size() + pendingRestoreSessions.size());
-        combined.insert(combined.end(), suppressedSessions.begin(), suppressedSessions.end());
+        combined.reserve(pendingRestoreSessions.size() + suppressedSessions.size());
         combined.insert(combined.end(), pendingRestoreSessions.begin(), pendingRestoreSessions.end());
+        combined.insert(combined.end(), suppressedSessions.begin(), suppressedSessions.end());
         (void)Config::SetAudioSessionMuteRecovery(combined);
     }
 
@@ -2120,6 +2123,7 @@ namespace AudioMixer
 
     void AudioMixerEngine::Impl::ScanAndSuppressDefaultSessionsWin32()
     {
+        std::lock_guard<std::recursive_mutex> sessLock(sessionSuppressMutex);
         if (!sessionSuppressActive || suppressedSessionEndpointUid.empty())
         {
             return;
@@ -2128,16 +2132,21 @@ namespace AudioMixer
         ScopedComInit com;
         if (!com.Ok()) return;
 
-        ComPtr<IMMDeviceEnumerator> enumerator;
-        if (FAILED(::CoCreateInstance(
-                __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(enumerator.Put())))
-            || !enumerator)
+        ComPtr<IMMDeviceEnumerator> localEnumerator;
+        IMMDeviceEnumerator* enumPtr = monitorEnumerator.Get();
+        if (enumPtr == nullptr)
         {
-            return;
+            if (FAILED(::CoCreateInstance(
+                    __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                    __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(localEnumerator.Put())))
+                || !localEnumerator)
+            {
+                return;
+            }
+            enumPtr = localEnumerator.Get();
         }
 
-        (void)AttachSessionNotificationBridgeWin32(enumerator.Get(), suppressedSessionEndpointUid);
+        (void)AttachSessionNotificationBridgeWin32(enumPtr, suppressedSessionEndpointUid);
 
         ComPtr<IAudioSessionEnumerator> sessEnum;
         if (sessionNotifyManager && sessionNotifyEndpointUid == suppressedSessionEndpointUid)
@@ -2149,7 +2158,7 @@ namespace AudioMixer
             std::wstring const wUid = Utf8ToWide(suppressedSessionEndpointUid);
             ComPtr<IMMDevice> dev;
             ComPtr<IAudioSessionManager2> mgr;
-            if (SUCCEEDED(enumerator->GetDevice(wUid.c_str(), dev.Put())) && dev
+            if (SUCCEEDED(enumPtr->GetDevice(wUid.c_str(), dev.Put())) && dev
                 && SUCCEEDED(dev->Activate(
                     __uuidof(IAudioSessionManager2),
                     CLSCTX_ALL,
@@ -2261,6 +2270,17 @@ namespace AudioMixer
                 continue;
             }
 
+            // WAL 容量硬守卫：总条数已达 64 上限时严禁静音无法写入 WAL 的新会话，确保崩溃 100% 可恢复
+            if (suppressedSessions.size() + pendingRestoreSessions.size() >= Config::kMaxAudioSessionMuteRecoveryEntries)
+            {
+                auto const dec = logThrottler.ShouldLog("session_suppress_wal_cap", "cap64", SteadyNowMs());
+                if (dec.shouldEmit)
+                {
+                    LogAudioWarn("[Audio] session mute recovery WAL reached 64-entry cap; skipping additional session mute.");
+                }
+                continue;
+            }
+
             // WAL 先落盘再静音，崩溃重启 100% 自愈
             suppressedSessions.push_back(entry);
             PersistSessionMuteRecoveryWin32();
@@ -2293,6 +2313,7 @@ namespace AudioMixer
 
     void AudioMixerEngine::Impl::ProcessPendingSessionRestoresWin32()
     {
+        std::lock_guard<std::recursive_mutex> sessLock(sessionSuppressMutex);
         if (pendingRestoreSessions.empty())
         {
             return;
@@ -2301,13 +2322,18 @@ namespace AudioMixer
         ScopedComInit com;
         if (!com.Ok()) return;
 
-        ComPtr<IMMDeviceEnumerator> enumerator;
-        if (FAILED(::CoCreateInstance(
-                __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(enumerator.Put())))
-            || !enumerator)
+        ComPtr<IMMDeviceEnumerator> localEnumerator;
+        IMMDeviceEnumerator* enumPtr = monitorEnumerator.Get();
+        if (enumPtr == nullptr)
         {
-            return;
+            if (FAILED(::CoCreateInstance(
+                    __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                    __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(localEnumerator.Put())))
+                || !localEnumerator)
+            {
+                return;
+            }
+            enumPtr = localEnumerator.Get();
         }
 
         std::wstring const activeSuppressedEpW = sessionSuppressActive
@@ -2334,7 +2360,7 @@ namespace AudioMixer
         for (auto const& [epIdW, targetSids] : byEndpoint)
         {
             ComPtr<IMMDevice> dev;
-            if (FAILED(enumerator->GetDevice(epIdW.c_str(), dev.Put())) || !dev) continue;
+            if (FAILED(enumPtr->GetDevice(epIdW.c_str(), dev.Put())) || !dev) continue;
             ComPtr<IAudioSessionManager2> mgr;
             if (FAILED(dev->Activate(
                     __uuidof(IAudioSessionManager2),
@@ -2409,6 +2435,7 @@ namespace AudioMixer
 
     void AudioMixerEngine::Impl::RestoreSuppressedDefaultSessionsWin32(bool isShutdownOrEndpointSwitch)
     {
+        std::lock_guard<std::recursive_mutex> sessLock(sessionSuppressMutex);
         if (!sessionSuppressActive
             && suppressedSessions.empty()
             && suppressedSessionEndpointUid.empty()
@@ -2418,12 +2445,14 @@ namespace AudioMixer
         }
 
         ScopedComInit com;
-        ComPtr<IMMDeviceEnumerator> enumerator;
-        if (com.Ok())
+        ComPtr<IMMDeviceEnumerator> localEnumerator;
+        IMMDeviceEnumerator* enumPtr = monitorEnumerator.Get();
+        if (enumPtr == nullptr && com.Ok())
         {
             (void)::CoCreateInstance(
                 __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(enumerator.Put()));
+                __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(localEnumerator.Put()));
+            enumPtr = localEnumerator.Get();
         }
 
         size_t restoredCount = 0u;
@@ -2440,10 +2469,10 @@ namespace AudioMixer
             for (auto const& [epIdW, targetSids] : byEndpoint)
             {
                 std::vector<bool> matched(targetSids.size(), false);
-                if (enumerator)
+                if (enumPtr != nullptr)
                 {
                     ComPtr<IMMDevice> dev;
-                    if (SUCCEEDED(enumerator->GetDevice(epIdW.c_str(), dev.Put())) && dev)
+                    if (SUCCEEDED(enumPtr->GetDevice(epIdW.c_str(), dev.Put())) && dev)
                     {
                         ComPtr<IAudioSessionManager2> mgr;
                         if (SUCCEEDED(dev->Activate(
@@ -2556,6 +2585,7 @@ namespace AudioMixer
 
     void AudioMixerEngine::Impl::EvaluateDefaultSessionSuppressionWin32(bool shouldSuppress)
     {
+        std::lock_guard<std::recursive_mutex> sessLock(sessionSuppressMutex);
         if (!shouldSuppress)
         {
             if (sessionSuppressActive || !suppressedSessions.empty() || !suppressedSessionEndpointUid.empty())
@@ -6879,9 +6909,13 @@ namespace AudioMixer
         bool const controlJoined = boundedJoin(m_impl->controlThread, 200u, "controlThread");
         if (!m_impl->silenceRestoredOnShutdown.load(std::memory_order_acquire))
         {
-            // 极端卡死兜底：若 controlThread 超时未能恢复静音，直接在退出路径尽力恢复
-            m_impl->RestoreAllLocalSilenceWin32();
-            m_impl->silenceRestoredOnShutdown.store(true, std::memory_order_release);
+            // 极端卡死兜底：若 controlThread 超时未能恢复静音，先 try_lock sessionSuppressMutex 避免与仍在运行的控制线程竞态
+            std::unique_lock<std::recursive_mutex> sessLock(m_impl->sessionSuppressMutex, std::defer_lock);
+            if (controlJoined || sessLock.try_lock())
+            {
+                m_impl->RestoreAllLocalSilenceWin32();
+                m_impl->silenceRestoredOnShutdown.store(true, std::memory_order_release);
+            }
         }
 
         // 3. 对全部剩余 worker 线程（4 类 WASAPI + UDP）共享总预算 350ms 的有界等待
