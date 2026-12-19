@@ -13,6 +13,8 @@
 #include <windows.h>
 #include <wingdi.h>
 
+#include "TrayProtocol.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -1378,7 +1380,7 @@ namespace SystemDisplay
                     info.isBuiltin = meta.isBuiltin;
                     info.transportFamily = meta.transportFamily;
                     info.friendlyName = meta.friendlyName;
-                    info.stableKey = meta.monitorDevicePath;
+                    info.stableKey = TrayProtocol::FormatStableKey(meta.monitorDevicePath);
                     info.refreshRateHz = meta.refreshRateHz;
                     info.rotationDegrees = meta.rotationDegrees;
                     if (meta.sourceWidth > 0 && meta.sourceHeight > 0)
@@ -1414,7 +1416,7 @@ namespace SystemDisplay
 
             if (info.stableKey.empty())
             {
-                info.stableKey = info.gdiDeviceName;
+                info.stableKey = TrayProtocol::FormatStableKey(info.gdiDeviceName);
             }
             info.isSmartMonitor = !info.isBuiltin && SmartMonitorCatalog::IsSupportedSmartMonitor(info.stableKey);
             if (info.friendlyName.empty())
@@ -1600,7 +1602,7 @@ namespace SystemDisplay
                 continue;
             }
 
-            std::wstring stableKey(targetName.monitorDevicePath);
+            std::wstring stableKey = TrayProtocol::FormatStableKey(targetName.monitorDevicePath);
             std::wstring normKey = NormalizeDevicePathKey(stableKey);
             if (normKey.empty()) continue;
             if (activeNormKeys.contains(normKey)) continue;

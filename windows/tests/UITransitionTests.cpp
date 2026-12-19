@@ -56,13 +56,25 @@ void CheckPolicy()
 {
     auto all = Policy::Parse(L"1", L"", L"255", L"1");
     auto rescue = Policy::Parse(L"1", L"1", L"255", L"1");
+    auto uiNewDefault = Policy::Parse(L"", L"", L"", L"", L"1");
+    auto uiNewCustom = Policy::Parse(L"", L"", L"255", L"1", L"1");
+    auto uiNewKill = Policy::Parse(L"", L"1", L"", L"1", L"1");
+    auto defaultLaunch = Policy::Parse(L"", L"", L"", L"", L"");
     REQUIRE(!Policy::Parse(L"", L"", L"255", L"1").enabled);
+    REQUIRE(!defaultLaunch.enabled && defaultLaunch.batches == 0 && !defaultLaunch.candidate);
     REQUIRE(!rescue.enabled && !rescue.candidate);
+    REQUIRE(!uiNewKill.enabled && uiNewKill.batches == 0 && !uiNewKill.candidate);
+    REQUIRE(uiNewDefault.enabled && uiNewDefault.batches == 3u && !uiNewDefault.candidate);
+    REQUIRE(uiNewCustom.enabled && uiNewCustom.batches == 255u && uiNewCustom.candidate);
     REQUIRE(Policy::Parse(L"1", L"", L"256", L"1").batches == 0);
+    REQUIRE(Policy::Parse(L"", L"", L"bad", L"", L"1").batches == 0);
     REQUIRE(Negotiate(all, 0) == 1 && Negotiate(rescue, Hello) == 1);
+    REQUIRE(Negotiate(uiNewKill, Hello) == 1);
     REQUIRE(Negotiate(all, Hello + 1) == 1 && !Decode(1).enabled && !Decode(-1).enabled);
     auto negotiated = Decode(Negotiate(all, Hello));
     REQUIRE(negotiated.enabled && negotiated.batches == 255 && negotiated.candidate);
+    auto negotiatedNew = Decode(Negotiate(uiNewDefault, Hello));
+    REQUIRE(negotiatedNew.enabled && negotiatedNew.batches == 3u && !negotiatedNew.candidate);
 
     std::ifstream routes(ResolveFixture("tests/ui-transition/routes.tsv"));
     REQUIRE(routes.is_open());
@@ -138,13 +150,65 @@ void CheckProjectionAndBrightness()
     REQUIRE(oobPos.selected.empty() && !oobPos.screens[0].brightness && !oobPos.screens[1].brightness);
     raw->selectedMonitor = 0;
 
-    // Missing brightness (backlight out of 0..100)
+    // Missing brightness (backlight out of 0..100) and N3 availability rules
     raw->backlight = -1;
     auto missingBright = Project(*raw);
     REQUIRE(!missingBright.screens[0].brightness);
     REQUIRE(store.Receive(missingBright, 11, ++seq));
     REQUIRE(send({Kind::Brightness, smartA, 50}) == Result::Unavailable);
+
+    // N3: Default-constructed Snapshot (backlight == 0, Unspecified) NEVER leaks as 0% on non-builtin
+    {
+        auto defSnap = std::make_unique<TrayProtocol::Snapshot>();
+        defSnap->monitorCount = 1;
+        defSnap->selectedMonitor = 0;
+        defSnap->monitors[0].online = true;
+        wcscpy_s(defSnap->monitors[0].name, L"Desk");
+        defSnap->monitors[0].id[0] = 'A';
+        auto defProj = Project(*defSnap);
+        REQUIRE(!defProj.screens[0].brightness.has_value());
+        REQUIRE(store.Receive(defProj, 11, ++seq));
+        REQUIRE(send({Kind::Brightness, smartA, 50}) == Result::Unavailable);
+
+        // Unknown availability with residual backlight = 60 -> std::nullopt
+        defSnap->backlight = 60;
+        defSnap->backlightAvailability = TrayProtocol::BacklightAvailability::Unknown;
+        auto unknownProj = Project(*defSnap);
+        REQUIRE(!unknownProj.screens[0].brightness.has_value());
+
+        // Unsupported availability with residual backlight = 60 -> std::nullopt
+        defSnap->backlightAvailability = TrayProtocol::BacklightAvailability::Unsupported;
+        auto unsupProj = Project(*defSnap);
+        REQUIRE(!unsupProj.screens[0].brightness.has_value());
+
+        // Known availability with 0 on non-builtin while !isScreenOff -> std::nullopt
+        defSnap->backlight = 0;
+        defSnap->backlightAvailability = TrayProtocol::BacklightAvailability::Known;
+        auto knownZeroProj = Project(*defSnap);
+        REQUIRE(!knownZeroProj.screens[0].brightness.has_value());
+
+        // Known availability with 1..100 -> valid reading
+        defSnap->backlight = 1;
+        auto knownMinProj = Project(*defSnap);
+        REQUIRE(knownMinProj.screens[0].brightness == 1);
+        defSnap->backlight = 100;
+        auto knownMaxProj = Project(*defSnap);
+        REQUIRE(knownMaxProj.screens[0].brightness == 100);
+    }
     raw->backlight = 72;
+
+    // SelectScreen routing via Store
+    {
+        int selectedCalls = 0;
+        auto selSink = [&](Action const& act) {
+            if (act.kind == Kind::SelectScreen) ++selectedCalls;
+            return true;
+        };
+        REQUIRE(store.Receive(initial, 11, ++seq));
+        REQUIRE(store.Dispatch(store.Issue({Kind::SelectScreen, Route{Page::Display, L"smart:B"}}), selSink) == Result::Accepted);
+        REQUIRE(store.Dispatch(store.Issue({Kind::SelectScreen, Route{Page::Display, L"smart:MISSING"}}), selSink) == Result::Unavailable);
+        REQUIRE(selectedCalls == 1);
+    }
 
     // Empty stableKey (external/DDC)
     auto ext = std::make_unique<TrayProtocol::Snapshot>();
@@ -169,55 +233,87 @@ void CheckProjectionAndBrightness()
     REQUIRE(store.Receive(dupKeyProj, 11, ++seq));
     REQUIRE(send({Kind::Brightness, Route{Page::Display, L"external:DUP-KEY"}, 50}) == Result::Unavailable);
 
-    // Truncated stableKey (size == 95 and size == 96) vs valid max length 94
+    // N1: Realistic Windows CCD monitorDevicePath lengths (82, 105, 127) resolve cleanly;
+    // FormatStableKey compacts 180+ char keys without collision; raw overflow (159/160) still rejected.
     ext->monitorCount = 1;
-    std::wstring key95(95, L'k');
-    wcscpy_s(ext->monitors[0].stableKey, key95.c_str());
-    auto trunc95 = Project(*ext);
-    REQUIRE(trunc95.selected.empty() && trunc95.screens[0].id.empty());
-    REQUIRE(store.Receive(trunc95, 11, ++seq));
-    REQUIRE(send({Kind::Brightness, Route{Page::Display, L"external:" + key95}, 50}) == Result::Unavailable);
+    auto makeCcdKey = [](size_t len, wchar_t tag) {
+        std::wstring base = L"\\\\?\\DISPLAY#DELA1B2#5&1a2b3c&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        while (base.size() < len) base.push_back(tag);
+        base.resize(len);
+        return base;
+    };
+    for (size_t ccdLen : {size_t(82), size_t(105), size_t(127)})
+    {
+        std::wstring ccdKey = TrayProtocol::FormatStableKey(makeCcdKey(ccdLen, L'X'));
+        REQUIRE(ccdKey.size() == ccdLen);
+        wcscpy_s(ext->monitors[0].stableKey, ccdKey.c_str());
+        auto ccdProj = Project(*ext);
+        REQUIRE(ccdProj.selected == L"external:" + ccdKey);
+        REQUIRE(store.Receive(ccdProj, 11, ++seq));
+        REQUIRE(send({Kind::Brightness, Route{Page::Display, L"external:" + ccdKey}, 0}) == Result::Unavailable);
+        REQUIRE(send({Kind::Brightness, Route{Page::Display, L"external:" + ccdKey}, 1}) == Result::Accepted);
+        REQUIRE(send({Kind::Brightness, Route{Page::Display, L"external:" + ccdKey}, 100}) == Result::Accepted);
+    }
+
+    // Compact 180+ char keys without collision
+    std::wstring longPrefix(150, L'P');
+    std::wstring longA = TrayProtocol::FormatStableKey(longPrefix + std::wstring(35, L'A'));
+    std::wstring longB = TrayProtocol::FormatStableKey(longPrefix + std::wstring(35, L'B'));
+    REQUIRE(longA.size() == 141 && longB.size() == 141 && longA != longB);
+    REQUIRE(longA.starts_with(L"h64:") && longB.starts_with(L"h64:"));
+    REQUIRE(TrayProtocol::FormatStableKey(longA) == longA);
+    wcscpy_s(ext->monitors[0].stableKey, longA.c_str());
+    auto compactProj = Project(*ext);
+    REQUIRE(compactProj.selected == L"external:" + longA);
+
+    // Defensive rejection of raw unformatted overflow (StableKeyCapacity - 1 and StableKeyCapacity)
+    std::wstring keyOverflow1(TrayProtocol::StableKeyCapacity - 1, L'k');
+    wcscpy_s(ext->monitors[0].stableKey, keyOverflow1.c_str());
+    auto truncOverflow1 = Project(*ext);
+    REQUIRE(truncOverflow1.selected.empty() && truncOverflow1.screens[0].id.empty());
+    REQUIRE(store.Receive(truncOverflow1, 11, ++seq));
+    REQUIRE(send({Kind::Brightness, Route{Page::Display, L"external:" + keyOverflow1}, 50}) == Result::Unavailable);
 
     std::fill(std::begin(ext->monitors[0].stableKey), std::end(ext->monitors[0].stableKey), L'k');
-    auto trunc96 = Project(*ext);
-    REQUIRE(trunc96.selected.empty() && trunc96.screens[0].id.empty());
+    auto truncOverflowFull = Project(*ext);
+    REQUIRE(truncOverflowFull.selected.empty() && truncOverflowFull.screens[0].id.empty());
 
-    std::wstring key94(94, L'k');
-    wcscpy_s(ext->monitors[0].stableKey, key94.c_str());
-    auto valid94 = Project(*ext);
-    REQUIRE(valid94.selected == L"external:" + key94);
-    REQUIRE(store.Receive(valid94, 11, ++seq));
-    REQUIRE(send({Kind::Brightness, Route{Page::Display, L"external:" + key94}, 0}) == Result::Unavailable);
-    REQUIRE(send({Kind::Brightness, Route{Page::Display, L"external:" + key94}, 1}) == Result::Accepted);
-    REQUIRE(send({Kind::Brightness, Route{Page::Display, L"external:" + key94}, 100}) == Result::Accepted);
+    std::wstring keyValidMax(TrayProtocol::StableKeyCapacity - 2, L'k');
+    wcscpy_s(ext->monitors[0].stableKey, keyValidMax.c_str());
+    auto validMax = Project(*ext);
+    REQUIRE(validMax.selected == L"external:" + keyValidMax);
+    REQUIRE(store.Receive(validMax, 11, ++seq));
+    REQUIRE(send({Kind::Brightness, Route{Page::Display, L"external:" + keyValidMax}, 0}) == Result::Unavailable);
+    REQUIRE(send({Kind::Brightness, Route{Page::Display, L"external:" + keyValidMax}, 1}) == Result::Accepted);
+    REQUIRE(send({Kind::Brightness, Route{Page::Display, L"external:" + keyValidMax}, 100}) == Result::Accepted);
 
     // Offline, auto soft-disconnected, manual soft-disconnected, sleeping -> Brightness rejected
     ext->monitors[0].online = false;
     auto offlineProj = Project(*ext);
     REQUIRE(!offlineProj.screens[0].online && !offlineProj.screens[0].brightness);
     REQUIRE(store.Receive(offlineProj, 11, ++seq));
-    REQUIRE(send({Kind::Brightness, Route{Page::Display, L"external:" + key94}, 50}) == Result::Unavailable);
+    REQUIRE(send({Kind::Brightness, Route{Page::Display, L"external:" + keyValidMax}, 50}) == Result::Unavailable);
 
     ext->monitors[0].online = true;
     ext->monitors[0].isAutoSoftDisconnected = true;
     auto autoSoftProj = Project(*ext);
     REQUIRE(!autoSoftProj.screens[0].online && !autoSoftProj.screens[0].brightness);
     REQUIRE(store.Receive(autoSoftProj, 11, ++seq));
-    REQUIRE(send({Kind::Brightness, Route{Page::Display, L"external:" + key94}, 50}) == Result::Unavailable);
+    REQUIRE(send({Kind::Brightness, Route{Page::Display, L"external:" + keyValidMax}, 50}) == Result::Unavailable);
 
     ext->monitors[0].isAutoSoftDisconnected = false;
     ext->monitors[0].isManualSoftDisconnected = true;
     auto manualSoftProj = Project(*ext);
     REQUIRE(!manualSoftProj.screens[0].online && !manualSoftProj.screens[0].brightness);
     REQUIRE(store.Receive(manualSoftProj, 11, ++seq));
-    REQUIRE(send({Kind::Brightness, Route{Page::Display, L"external:" + key94}, 50}) == Result::Unavailable);
+    REQUIRE(send({Kind::Brightness, Route{Page::Display, L"external:" + keyValidMax}, 50}) == Result::Unavailable);
 
     ext->monitors[0].isManualSoftDisconnected = false;
     ext->isScreenOff = true;
     auto sleepProj = Project(*ext);
-    REQUIRE(sleepProj.screens[0].sleeping);
+    REQUIRE(sleepProj.screens[0].sleeping && sleepProj.screens[0].brightness == 0);
     REQUIRE(store.Receive(sleepProj, 11, ++seq));
-    REQUIRE(send({Kind::Brightness, Route{Page::Display, L"external:" + key94}, 50}) == Result::Unavailable);
+    REQUIRE(send({Kind::Brightness, Route{Page::Display, L"external:" + keyValidMax}, 50}) == Result::Unavailable);
 
     // Truncated Smart id (39 and 40 chars)
     raw->monitorCount = 1;
@@ -260,11 +356,11 @@ void CheckProjectionAndBrightness()
     REQUIRE(send({Kind::Brightness, builtinRoute, 50}) == Result::Unavailable);
 
     builtin->physicalDisplays[0].isSoftDisconnected = false;
-    wcscpy_s(builtin->physicalDisplays[0].stableKey, key95.c_str());
+    wcscpy_s(builtin->physicalDisplays[0].stableKey, keyOverflow1.c_str());
     auto builtinTrunc = Project(*builtin);
     REQUIRE(builtinTrunc.selected.empty());
     REQUIRE(store.Receive(builtinTrunc, 11, ++seq));
-    REQUIRE(send({Kind::Brightness, Route{Page::Display, L"builtin:" + key95}, 50}) == Result::Unavailable);
+    REQUIRE(send({Kind::Brightness, Route{Page::Display, L"builtin:" + keyOverflow1}, 50}) == Result::Unavailable);
 }
 
 void CheckObservers()
