@@ -80,6 +80,16 @@ private func peakAbs(_ samples: [Float]) -> Float {
     return m
 }
 
+private func readSnapshotCapabilityFlags(_ runtime: RustAudioSyncRuntime) throws -> UInt64 {
+    guard let json = try runtime.readSnapshotJson(sinceGen: 0),
+          let data = json.data(using: .utf8),
+          let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let num = obj["capability_flags"] as? NSNumber else {
+        throw RustAudioSyncTestFailure(description: "missing capability_flags in snapshot JSON")
+    }
+    return num.uint64Value
+}
+
 func runRustAudioSyncTests() {
     setbuf(stdout, nil)
     var total = 0
@@ -602,6 +612,284 @@ func runRustAudioSyncTests() {
             denom: tb.denom
         )
         try rustSyncExpect(abs(convNow - nowCont) < 5_000, "hostTime->monotonic delta < 5ms")
+    }
+
+    check("bundled-opus 已静态编入 (md_audio_bundled_opus_enabled() == 1) 且属性暴露一致") {
+        try rustSyncExpectEqual(md_audio_bundled_opus_enabled(), 1, "md_audio_bundled_opus_enabled")
+        try rustSyncExpect(RustAudioSyncRuntime.isBundledOpusEnabled, "RustAudioSyncRuntime.isBundledOpusEnabled")
+        let rt = try RustAudioSyncRuntime(
+            hostId: "55555555-6666-4777-8888-999999999999",
+            hostName: "OpusFlagTest"
+        )
+        defer { rt.shutdown() }
+        try rustSyncExpect(rt.isBundledOpusEnabled, "instance isBundledOpusEnabled")
+    }
+
+    check("AudioOpusFallbackEnabled 开关解析（默认 true、env 覆盖、UserDefaults 持久化）") {
+        let suiteName = "com.midisplay.tests.opus-fallback.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            throw RustAudioSyncTestFailure(description: "failed to create isolated UserDefaults suite")
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        try rustSyncExpectEqual(
+            AudioOpusFallbackConfig.resolve(defaults: defaults, environment: [:]),
+            true,
+            "default should be true"
+        )
+        for offVal in ["0", "false", "off", " FALSE "] {
+            try rustSyncExpectEqual(
+                AudioOpusFallbackConfig.resolve(
+                    defaults: defaults,
+                    environment: [AudioOpusFallbackConfig.environmentVariableName: offVal]
+                ),
+                false,
+                "env '\(offVal)' should disable fallback"
+            )
+        }
+        for onVal in ["1", "true", "on", " TRUE "] {
+            try rustSyncExpectEqual(
+                AudioOpusFallbackConfig.resolve(
+                    defaults: defaults,
+                    environment: [AudioOpusFallbackConfig.environmentVariableName: onVal]
+                ),
+                true,
+                "env '\(onVal)' should enable fallback"
+            )
+        }
+
+        AudioOpusFallbackConfig.setEnabled(false, in: defaults)
+        try rustSyncExpectEqual(
+            AudioOpusFallbackConfig.resolve(defaults: defaults, environment: [:]),
+            false,
+            "persisted false should resolve false"
+        )
+        try rustSyncExpectEqual(
+            AudioOpusFallbackConfig.resolve(
+                defaults: defaults,
+                environment: [AudioOpusFallbackConfig.environmentVariableName: "1"]
+            ),
+            true,
+            "env 1 should override persisted false"
+        )
+    }
+
+    check("RustAudioSyncRuntime CAP_AUDIO_CODEC_OPUS (Bit 8) 随 setOpusFallbackEnabled 动态置位/清零") {
+        let capBit = RustAudioSyncRuntime.capAudioCodecOpus
+        try rustSyncExpectEqual(capBit, 1 << 8, "capAudioCodecOpus == 1 << 8")
+
+        let rt = try RustAudioSyncRuntime(
+            hostId: "66666666-7777-4888-8999-000000000000",
+            hostName: "OpusCapTest"
+        )
+        defer { rt.shutdown() }
+
+        let capsInit = try readSnapshotCapabilityFlags(rt)
+        try rustSyncExpect(
+            (capsInit & capBit) != 0,
+            "default snapshot capability_flags should set Bit 8, got \(capsInit)"
+        )
+
+        let genBeforeDisable = try rt.readSnapshotPod().header.generation
+        try rt.setOpusFallbackEnabled(false)
+        let genAfterDisable = try rt.readSnapshotPod().header.generation
+        try rustSyncExpect(genAfterDisable > genBeforeDisable, "generation should advance on disable")
+        let capsDisabled = try readSnapshotCapabilityFlags(rt)
+        try rustSyncExpectEqual(capsDisabled & capBit, 0, "Bit 8 should clear when disabled")
+
+        try rt.setOpusFallbackEnabled(true)
+        let capsRestored = try readSnapshotCapabilityFlags(rt)
+        try rustSyncExpect((capsRestored & capBit) != 0, "Bit 8 should restore when re-enabled")
+
+        let rtDisabledInit = try RustAudioSyncRuntime(
+            hostId: "77777777-8888-4999-8aaa-bbbbbbbbbbbb",
+            hostName: "OpusCapInitOff",
+            opusFallbackEnabled: false
+        )
+        defer { rtDisabledInit.shutdown() }
+        let initOffCaps = try readSnapshotCapabilityFlags(rtDisabledInit)
+        try rustSyncExpectEqual(initOffCaps & capBit, 0, "explicit opusFallbackEnabled=false clears Bit 8")
+    }
+
+    check("端到端 Opus 5ms CELT 弱网自适应切码 -> REDUNDANT_PREV 单包丢包恢复 -> 无锁渲染") {
+        let startUs: Int64 = 30_000_000
+        let clock = DeterministicTestClock(startUs: startUs)
+        try withExtendedLifetime(clock) {
+            let clockPtr = Unmanaged.passUnretained(clock).toOpaque()
+            let hostA = try RustAudioSyncRuntime(
+                hostId: "88888888-1111-4222-8333-444444444444",
+                hostName: "Opus-Sender",
+                osTag: "macos",
+                nowMonoUsOverride: rustTestClockOverride,
+                callbackUserData: clockPtr
+            )
+            let hostB = try RustAudioSyncRuntime(
+                hostId: "99999999-1111-4222-8333-444444444444",
+                hostName: "Opus-Receiver",
+                osTag: "macos",
+                nowMonoUsOverride: rustTestClockOverride,
+                callbackUserData: clockPtr
+            )
+            defer {
+                hostA.shutdown()
+                hostB.shutdown()
+            }
+
+            let capA = try hostA.registerLocalEndpoint(
+                slot: 0,
+                isInput: true,
+                sampleRate: 48_000,
+                channels: 2,
+                initialHwLatencyUs: 0,
+                globalId: "\(hostA.hostId)::sys-cap"
+            )
+            _ = try hostA.registerLocalEndpoint(
+                slot: 2,
+                isInput: false,
+                sampleRate: 48_000,
+                channels: 2,
+                initialHwLatencyUs: 10_000,
+                globalId: "\(hostA.hostId)::speaker"
+            )
+            let outB = try hostB.registerLocalEndpoint(
+                slot: 2,
+                isInput: false,
+                sampleRate: 48_000,
+                channels: 2,
+                initialHwLatencyUs: 10_000,
+                globalId: "\(hostB.hostId)::speaker"
+            )
+
+            try hostA.setSyncGroup(activeOutputCount: 2, maxRemoteBudgetUs: 30_000, isWifi: false)
+            try hostB.setSyncGroup(activeOutputCount: 2, maxRemoteBudgetUs: 30_000, isWifi: false)
+            try hostA.setRouteGain(
+                sourceHostShortId: hostA.localHostShortId,
+                endpointSlot: 2,
+                hostVolPct: 100,
+                hostMuted: false,
+                outVolPct: 100,
+                outMuted: false,
+                hwVolControlled: false
+            )
+            try hostB.setRouteGain(
+                sourceHostShortId: hostA.localHostShortId,
+                endpointSlot: 2,
+                hostVolPct: 100,
+                hostMuted: false,
+                outVolPct: 100,
+                outMuted: false,
+                hwVolControlled: false
+            )
+
+            let blockFrames = 240
+            var sampleCursor = 0
+
+            // 1. 预热 2 个 PCM16LE 5ms 立体声包（1000 B/包）
+            for b in 0..<2 {
+                let tsUs = startUs + Int64(b) * 5_000
+                clock.nowUs = tsUs + 5_000
+                let sine = makeStereoSine(freqHz: 440.0, amplitude: 0.5, frames: blockFrames, startFrame: sampleCursor)
+                sampleCursor += blockFrames
+                let pushed = sine.withUnsafeBufferPointer { ptr in
+                    md_audio_push_sys_capture_f32(capA.captureRing, ptr.baseAddress, UInt32(blockFrames), tsUs)
+                }
+                try rustSyncExpectEqual(pushed, UInt32(blockFrames), "warmup push \(b)")
+            }
+            let pcmPackets = try hostA.pumpLocalCapturePackets(sourceSlot: 0, localRenderSlot: 2)
+            try rustSyncExpectEqual(pcmPackets.count, 2, "warmup PCM16LE packet count")
+            for (idx, pkt) in pcmPackets.enumerated() {
+                try rustSyncExpectEqual(pkt.count, 1_000, "warmup PCM16LE packet size")
+                try rustSyncExpectEqual(pkt[4] & 0x03, 0, "warmup codec_id == PCM16LE")
+                try hostB.ingestRemotePacket(renderSlot: 2, bytes: pkt, nowMonoUs: startUs + Int64(idx) * 5_000 + 8_000)
+            }
+
+            // 2. 持续 3 s 弱网反馈（3.5% 丢包, 15 ms 抖动）-> 切至 Opus (1)
+            let codecBefore = try hostA.reportPeerNetFeedback(
+                sourceSlot: 0,
+                peerCapOpus: true,
+                lossPermille: 35,
+                jitterUs: 15_000,
+                nowMonoUs: startUs + 1_000_000
+            )
+            try rustSyncExpectEqual(codecBefore, 0, "should stay PCM16LE before 3s degrade")
+            let codecAfter = try hostA.reportPeerNetFeedback(
+                sourceSlot: 0,
+                peerCapOpus: true,
+                lossPermille: 35,
+                jitterUs: 15_000,
+                nowMonoUs: startUs + 4_000_000
+            )
+            try rustSyncExpectEqual(codecAfter, 1, "should switch to Opus after 3s degrade")
+
+            // 3. 分两批推送共 10 块 5ms 立体声音频（避开单次 pump 的 PUMP_MAX_STAGED_PACKETS=8 上限），批量泵出变长 Opus + REDUNDANT_PREV 数据报
+            let opusBlockCount = 10
+            var opusPackets: [Data] = []
+            for batchStart in stride(from: 0, to: opusBlockCount, by: 5) {
+                let batchEnd = min(batchStart + 5, opusBlockCount)
+                for b in batchStart..<batchEnd {
+                    let tsUs = startUs + Int64(b + 2) * 5_000
+                    clock.nowUs = tsUs + 5_000
+                    let sine = makeStereoSine(freqHz: 440.0, amplitude: 0.5, frames: blockFrames, startFrame: sampleCursor)
+                    sampleCursor += blockFrames
+                    let pushed = sine.withUnsafeBufferPointer { ptr in
+                        md_audio_push_sys_capture_f32(capA.captureRing, ptr.baseAddress, UInt32(blockFrames), tsUs)
+                    }
+                    try rustSyncExpectEqual(pushed, UInt32(blockFrames), "opus push \(b)")
+                }
+                let batch = try hostA.pumpLocalCapturePackets(sourceSlot: 0, localRenderSlot: 2)
+                try rustSyncExpectEqual(batch.count, batchEnd - batchStart, "opus batch packet count")
+                opusPackets.append(contentsOf: batch)
+            }
+            try rustSyncExpectEqual(opusPackets.count, opusBlockCount, "opus packet count")
+
+            var totalOpusBytes = 0
+            for (idx, pkt) in opusPackets.enumerated() {
+                try rustSyncExpectEqual(Array(pkt.prefix(4)), [0x4D, 0x44, 0x41, 0x32], "Opus MDA2 magic")
+                try rustSyncExpectEqual(pkt[4] & 0x03, 1, "packet \(idx) codec_id == Opus")
+                try rustSyncExpect((pkt[30] & 0x04) != 0, "packet \(idx) must set SYNC_FLAG_REDUNDANT_PREV")
+                try rustSyncExpect(pkt.count > 42 && pkt.count < 270, "packet \(idx) unexpected size \(pkt.count) B")
+                totalOpusBytes += pkt.count
+
+                // 兼容既有 splitMda2Datagrams 单包 Opus 提取
+                let singleSplit = pkt.withUnsafeBytes { rawBuf -> [Data] in
+                    let ptr = rawBuf.bindMemory(to: UInt8.self)
+                    return RustAudioSyncRuntime.splitMda2Datagrams(from: ptr, length: rawBuf.count)
+                }
+                try rustSyncExpectEqual(singleSplit.count, 1, "splitMda2Datagrams single Opus packet count")
+                try rustSyncExpectEqual(singleSplit[0], pkt, "splitMda2Datagrams single Opus packet equality")
+            }
+
+            let pcmBaselineBytes = opusBlockCount * 1_000
+            let reductionRatio = 1.0 - (Double(totalOpusBytes) / Double(pcmBaselineBytes))
+            try rustSyncExpect(
+                reductionRatio >= 0.73,
+                String(format: "expected >=73%% bandwidth reduction, got %.2f%% (%d vs %d B)", reductionRatio * 100.0, totalOpusBytes, pcmBaselineBytes)
+            )
+
+            // 4. 刻意丢弃中间 1 包（idx == 5），交由 REDUNDANT_PREV 单包恢复
+            let dropIndex = opusPackets.count / 2
+            for (idx, pkt) in opusPackets.enumerated() where idx != dropIndex {
+                let arrivalUs = startUs + Int64(idx + 2) * 5_000 + 8_000
+                clock.nowUs = arrivalUs
+                try hostB.ingestRemotePacket(renderSlot: 2, bytes: pkt, nowMonoUs: arrivalUs)
+            }
+
+            // 5. hostB 无锁渲染应产出有限、未削波且有效的非零音频
+            var renderBuf = [Float](repeating: 0.0, count: blockFrames * 2)
+            var peak: Float = 0.0
+            for b in 0..<50 {
+                let dacUs = startUs + 20_000 + Int64(b) * 5_000
+                let res = renderBuf.withUnsafeMutableBufferPointer { ptr in
+                    md_audio_render_mix_f32(outB.renderContext, 2, ptr.baseAddress, UInt32(blockFrames), dacUs)
+                }
+                try rustSyncExpectEqual(res.frames_written, UInt32(blockFrames), "opus render frames_written")
+                for s in renderBuf {
+                    try rustSyncExpect(s.isFinite && fabsf(s) <= 1.0, "invalid rendered sample \(s)")
+                    if fabsf(s) > peak { peak = fabsf(s) }
+                }
+            }
+            try rustSyncExpect(peak > 0.1, "expected audible Opus playback on hostB, peak=\(peak)")
+        }
     }
 
     if failed == 0 {

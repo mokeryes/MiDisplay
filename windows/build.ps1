@@ -146,6 +146,7 @@ foreach ($envName in @('LIB', 'LIBPATH')) {
 }
 
 if (-not $SkipRustCore) {
+    Write-Host "构建 Rust core（默认 features=bundled-aec3,bundled-opus，CRT=/MD）..."
     $global:LASTEXITCODE = 0
     & (Join-Path $PSScriptRoot "..\scripts\build-rust-core-windows.ps1")
     if ($LASTEXITCODE -ne 0) {

@@ -18,7 +18,9 @@ pub use audio_rt::{
 };
 use midisplay_audio::AudioEndpointInfo;
 pub use midisplay_audio::{
-    Aec3Config, Aec3Processor, MdSpscAudioRing, OwnedSpscAudioRing, TimestampedRingAnchor,
+    ActiveAudioCodec, Aec3Config, Aec3Processor, MdSpscAudioRing, OpusCeltDecoder,
+    OpusCeltEncoder, OwnedSpscAudioRing, TimestampedRingAnchor, OPUS_ALGO_DELAY_US,
+    OPUS_DEFAULT_BITRATE_BPS,
 };
 use midisplay_clock::{
     ClockConfig, ClockReader, ClockSnapshot, MonotonicClockSource, NodeClockDescriptor,
@@ -60,6 +62,20 @@ pub fn aec3_link_anchor() -> bool {
     Aec3Processor::new_lazy(Aec3Config::default()).is_ok()
 }
 
+/// `true` when the crate was built with the statically bundled 5 ms CELT Opus codec
+/// (`bundled-opus`).
+#[inline]
+pub const fn bundled_opus_enabled() -> bool {
+    cfg!(feature = "bundled-opus")
+}
+
+/// Forces references to `OpusCeltEncoder` and `OpusCeltDecoder` so static-library consumers
+/// retain the `md_opus_*` symbols when `bundled-opus` is enabled.
+#[inline(never)]
+pub fn opus_link_anchor() -> bool {
+    OpusCeltEncoder::new(2, OPUS_DEFAULT_BITRATE_BPS).is_ok() && OpusCeltDecoder::new(2).is_ok()
+}
+
 /// Control-plane runtime errors mapped to `MdStatus` at the FFI boundary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuntimeError {
@@ -98,6 +114,9 @@ pub struct CoreRuntimeConfig {
     pub bulk_tcp_port: u16,
     pub media_udp_port: u16,
     pub agent_auth_level: AgentAuthLevel,
+    /// Allows adaptive 5 ms CELT Opus weak-network fallback and advertises `CAP_AUDIO_CODEC_OPUS`
+    /// (Bit 8) when compiled with `bundled-opus`. Defaults to `true`.
+    pub audio_opus_fallback_enabled: bool,
 }
 
 impl CoreRuntimeConfig {
@@ -119,6 +138,7 @@ impl CoreRuntimeConfig {
             bulk_tcp_port: PORT_BULK_TCP,
             media_udp_port: PORT_MEDIA_UDP,
             agent_auth_level: AgentAuthLevel::Off,
+            audio_opus_fallback_enabled: true,
         }
     }
 
@@ -285,10 +305,16 @@ impl CoreRuntime {
         let local_short_id = config.host_id.short_id();
 
         // Phase 0-4 strictly clears Phase 5/6 reserved capability bits when advertised.
-        let advertised_caps = config
-            .capability_flags
-            .without_phase_5_6_reserved()
-            .to_wire();
+        // Bit 8 (`CAP_AUDIO_CODEC_OPUS`) is advertised iff `bundled-opus` is compiled in and
+        // `audio_opus_fallback_enabled` is true; otherwise strictly cleared to 0.
+        let mut advertised = config.capability_flags.without_phase_5_6_reserved();
+        if bundled_opus_enabled() && config.audio_opus_fallback_enabled {
+            advertised.insert(CapabilityFlags::CAP_AUDIO_CODEC_OPUS);
+        } else {
+            advertised.remove(CapabilityFlags::CAP_AUDIO_CODEC_OPUS);
+        }
+        let advertised_caps = advertised.to_wire();
+        let opus_fallback_enabled = config.audio_opus_fallback_enabled;
 
         let initial_state = CoreStateSnapshot {
             schema_version: SNAPSHOT_SCHEMA_VERSION,
@@ -338,7 +364,7 @@ impl CoreRuntime {
             endpoints: BTreeMap::new(),
             default_cipher_suite: CipherSuiteId::ChaCha20Poly1305,
             layout: None,
-            audio: audio_ctl::AudioControlState::new(),
+            audio: audio_ctl::AudioControlState::new(opus_fallback_enabled),
         };
 
         Ok(Self {
@@ -526,6 +552,43 @@ impl CoreRuntime {
     #[inline]
     pub fn local_host_short_id(&self) -> HostShortId {
         self.local_short_id
+    }
+
+    /// Returns whether adaptive 5 ms CELT Opus fallback is enabled on the control plane.
+    pub fn audio_opus_fallback_enabled(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| g.audio.opus_fallback_enabled)
+            .unwrap_or(false)
+    }
+
+    /// Enables or disables adaptive 5 ms CELT Opus fallback, syncing all active TX codec
+    /// selectors, recomputing `D_group`, updating `CAP_AUDIO_CODEC_OPUS` (Bit 8) in the
+    /// advertised capability flags, and publishing a new state snapshot.
+    pub fn set_audio_opus_fallback_enabled(&self, enabled: bool) -> Result<u64, RuntimeError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| RuntimeError::Io("runtime mutex poisoned".into()))?;
+        if guard.state.shutdown {
+            return Err(RuntimeError::NotInitialized);
+        }
+        guard.config.audio_opus_fallback_enabled = enabled;
+        guard.audio.set_opus_fallback_enabled(enabled);
+
+        let mut caps = CapabilityFlags::from_wire(guard.state.capability_flags);
+        if bundled_opus_enabled() && enabled {
+            caps.insert(CapabilityFlags::CAP_AUDIO_CODEC_OPUS);
+        } else {
+            caps.remove(CapabilityFlags::CAP_AUDIO_CODEC_OPUS);
+        }
+        guard.state.capability_flags = caps.to_wire();
+
+        let now = self.clock_source.now_us();
+        self.update_group_delay_locked(&mut guard, now);
+        Self::refresh_audio_snapshot_fields(&mut guard);
+        Self::publish(&self.snapshot_store, &mut guard);
+        Ok(guard.state.generation)
     }
 
     /// Updates reported hardware latency for a registered audio endpoint.
@@ -810,11 +873,12 @@ mod tests {
         assert_eq!(snap.schema_version, 1);
         assert_eq!(snap.generation, 1);
         assert_eq!(snap.abi_version, CORE_ABI_VERSION);
-        // Phase 5/6 reserved bits stripped from advertised flags.
-        assert_eq!(
-            snap.capability_flags,
-            CapabilityFlags::CAP_SYNC_PLAYOUT_V3.bits()
-        );
+        // Phase 5/6 reserved bits stripped from advertised flags; Bit 8 follows `bundled-opus`.
+        let mut expected_caps = CapabilityFlags::CAP_SYNC_PLAYOUT_V3;
+        if bundled_opus_enabled() {
+            expected_caps.insert(CapabilityFlags::CAP_AUDIO_CODEC_OPUS);
+        }
+        assert_eq!(snap.capability_flags, expected_caps.bits());
 
         let json = rt.snapshot_json(0).unwrap().unwrap();
         let parsed: CoreStateSnapshot = serde_json::from_str(&json).unwrap();

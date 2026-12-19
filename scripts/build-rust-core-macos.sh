@@ -59,7 +59,8 @@ for arch in "${TARGET_ARCHS[@]}"; do
 
   (
     cd "$CORE_RS_DIR"
-    cargo build -p midisplay-ffi-c --release --features bundled-aec3 --target "$rust_target"
+    MIDISPLAY_RUST_FEATURES="${MIDISPLAY_RUST_FEATURES:-bundled-aec3,bundled-opus}"
+    cargo build -p midisplay-ffi-c --release --features "$MIDISPLAY_RUST_FEATURES" --target "$rust_target"
   )
 
   slice_path="${CORE_RS_DIR}/target/${rust_target}/release/libmidisplay_core.a"

@@ -45,6 +45,8 @@
 
 namespace AudioMixer
 {
+    inline constexpr uint64_t kCapAudioCodecOpus = (1ull << 8);
+
 #ifndef MIDISPLAY_AUDIO_ENGINE_BACKEND_DEFINED
 #define MIDISPLAY_AUDIO_ENGINE_BACKEND_DEFINED
     enum class AudioEngineBackend : uint8_t
@@ -122,6 +124,67 @@ namespace AudioMixer
             return fallback;
         }
         return ParseAudioEngineBackendValue(std::string_view(envVal), fallback);
+#endif
+    }
+
+    inline bool ParseAudioOpusFallbackEnabledValue(
+        std::string_view raw,
+        bool fallback = true) noexcept
+    {
+        while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t' || raw.front() == '\r' || raw.front() == '\n'))
+        {
+            raw.remove_prefix(1u);
+        }
+        while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t' || raw.back() == '\r' || raw.back() == '\n'))
+        {
+            raw.remove_suffix(1u);
+        }
+        if (raw.empty())
+        {
+            return fallback;
+        }
+
+        auto equalsIgnoreCase = [](std::string_view a, std::string_view b) noexcept -> bool {
+            if (a.size() != b.size()) return false;
+            for (size_t i = 0; i < a.size(); ++i)
+            {
+                unsigned char ca = static_cast<unsigned char>(a[i]);
+                unsigned char cb = static_cast<unsigned char>(b[i]);
+                if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+                if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
+                if (ca != cb) return false;
+            }
+            return true;
+        };
+
+        if (equalsIgnoreCase(raw, "0") || equalsIgnoreCase(raw, "false") || equalsIgnoreCase(raw, "off"))
+        {
+            return false;
+        }
+        if (equalsIgnoreCase(raw, "1") || equalsIgnoreCase(raw, "true") || equalsIgnoreCase(raw, "on"))
+        {
+            return true;
+        }
+        return fallback;
+    }
+
+    inline bool ResolveAudioOpusFallbackEnabled(bool fallback = true) noexcept
+    {
+#ifdef _WIN32
+        char buf[64]{};
+        DWORD const len = ::GetEnvironmentVariableA("MIDISPLAY_AUDIO_OPUS_FALLBACK", buf, static_cast<DWORD>(sizeof(buf)));
+        if (len == 0u || len >= sizeof(buf))
+        {
+            return fallback;
+        }
+        return ParseAudioOpusFallbackEnabledValue(std::string_view(buf, static_cast<size_t>(len)), fallback);
+#else
+        char const* envVal = std::getenv("MIDISPLAY_AUDIO_OPUS_FALLBACK");
+        if (envVal == nullptr || envVal[0] == '\0')
+        {
+            return fallback;
+        }
+        return ParseAudioOpusFallbackEnabledValue(std::string_view(envVal), fallback);
 #endif
     }
 
@@ -463,6 +526,65 @@ namespace AudioMixer
                 outMda2Len);
         }
 
+        MdStatus SetOpusFallbackEnabled(bool enabled) noexcept
+        {
+            if (m_handle == nullptr)
+            {
+                return MD_ERR_NOT_INITIALIZED;
+            }
+            return md_audio_set_opus_fallback_enabled(m_handle, enabled ? 1u : 0u);
+        }
+
+        MdStatus ReportPeerNetFeedback(
+            uint32_t sourceSlot,
+            bool peerCapOpus,
+            uint32_t lossPermille,
+            uint32_t jitterUs,
+            int64_t nowMonoUs,
+            uint8_t* outActiveCodec = nullptr) noexcept
+        {
+            if (m_handle == nullptr)
+            {
+                return MD_ERR_NOT_INITIALIZED;
+            }
+            return md_audio_report_peer_net_feedback(
+                m_handle,
+                sourceSlot,
+                peerCapOpus ? 1u : 0u,
+                lossPermille,
+                jitterUs,
+                nowMonoUs,
+                outActiveCodec);
+        }
+
+        MdStatus PumpLocalCapturePackets(
+            uint32_t sourceSlot,
+            uint32_t localRenderSlot,
+            uint8_t* outMda2Buf,
+            size_t outMda2Cap,
+            uint16_t* outPacketLens,
+            size_t maxPackets,
+            size_t* outPacketCount,
+            size_t* outTotalBytes) noexcept
+        {
+            if (m_handle == nullptr)
+            {
+                if (outPacketCount != nullptr) *outPacketCount = 0u;
+                if (outTotalBytes != nullptr) *outTotalBytes = 0u;
+                return MD_ERR_NOT_INITIALIZED;
+            }
+            return md_audio_pump_local_capture_packets(
+                m_handle,
+                sourceSlot,
+                localRenderSlot,
+                outMda2Buf,
+                outMda2Cap,
+                outPacketLens,
+                maxPackets,
+                outPacketCount,
+                outTotalBytes);
+        }
+
         MdStatus IngestRemotePacket(
             uint32_t renderSlot,
             const uint8_t* packetPtr,
@@ -474,6 +596,71 @@ namespace AudioMixer
                 return MD_ERR_NOT_INITIALIZED;
             }
             return md_audio_ingest_remote_packet(m_handle, renderSlot, packetPtr, packetLen, nowMonoUs);
+        }
+
+        /// Splits concatenated `MDA2` datagrams emitted by `PumpLocalCapture` (supporting both
+        /// fixed-length `PCM16LE` and single-datagram variable-length `Opus` `codec_id == 1`,
+        /// matching macOS `RustAudioSyncRuntime.splitMda2Datagrams`).
+        template <typename Callback>
+        static size_t ForEachMda2Datagram(
+            const uint8_t* buffer,
+            size_t length,
+            Callback&& onPacket)
+        {
+            if (buffer == nullptr || length < 40u)
+            {
+                return 0u;
+            }
+            size_t count = 0u;
+            size_t offset = 0u;
+            while (offset + 40u <= length)
+            {
+                if (buffer[offset] != 0x4Du || buffer[offset + 1u] != 0x44u
+                    || buffer[offset + 2u] != 0x41u || buffer[offset + 3u] != 0x32u)
+                {
+                    break;
+                }
+                uint8_t const vfc = buffer[offset + 4u];
+                bool const isDtx = ((vfc >> 5u) & 0x01u) != 0u;
+                size_t const channels = static_cast<size_t>((vfc >> 2u) & 0x03u);
+                uint8_t const codecId = vfc & 0x03u;
+                if (codecId == 1u)
+                {
+                    size_t const packetLen = isDtx ? 40u : (length - offset);
+                    if (offset + packetLen > length)
+                    {
+                        break;
+                    }
+                    onPacket(buffer + offset, packetLen);
+                    offset += packetLen;
+                    ++count;
+                    if (!isDtx)
+                    {
+                        break;
+                    }
+                }
+                else if (codecId == 0u)
+                {
+                    size_t const frameSamples = (static_cast<size_t>(buffer[offset + 6u]) << 8u)
+                        | static_cast<size_t>(buffer[offset + 7u]);
+                    size_t const payloadLen = isDtx
+                        ? 0u
+                        : (frameSamples * (channels > 0u ? channels : 1u) * 2u);
+                    size_t const packetLen = 40u + payloadLen;
+                    if (offset + packetLen > length)
+                    {
+                        break;
+                    }
+                    onPacket(buffer + offset, packetLen);
+                    offset += packetLen;
+                    ++count;
+                }
+                else
+                {
+                    break;
+                }
+            }
+            return count;
         }
 
         MdStatus StartChirpCalibration(uint32_t renderSlot) noexcept
@@ -576,6 +763,11 @@ namespace AudioMixer
         static inline bool IsBundledAec3Enabled() noexcept
         {
             return md_audio_bundled_aec3_enabled() != 0u;
+        }
+
+        static inline bool IsBundledOpusEnabled() noexcept
+        {
+            return md_audio_bundled_opus_enabled() != 0u;
         }
 
     private:

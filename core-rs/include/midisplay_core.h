@@ -712,6 +712,65 @@ MdStatus md_crypto_compute_mda1_tag64(const uint8_t *key_ptr,
  */
 uint8_t md_audio_bundled_aec3_enabled(void);
 
+/**
+ * Returns `1` when the library was built with the statically bundled 5 ms CELT Opus codec
+ * (`bundled-opus` feature, `md_opus_*` symbols present), otherwise `0`.
+ */
+uint8_t md_audio_bundled_opus_enabled(void);
+
+/**
+ * Enables (`enabled != 0`) or disables (`enabled == 0`) the adaptive 5 ms CELT Opus fallback,
+ * syncing active TX selectors and updating `CAP_AUDIO_CODEC_OPUS` (Bit 8) in the published
+ * state snapshot.
+ *
+ * # Safety
+ * `handle` must be a live `MdCoreRuntime` handle if non-null.
+ */
+MdStatus md_audio_set_opus_fallback_enabled(MdCoreRuntime *handle, uint8_t enabled);
+
+/**
+ * Feeds peer audio network telemetry for `source_slot` into the adaptive codec selector
+ * (`PCM16LE <-> Opus 5ms CELT`).
+ *
+ * `loss_permille` is expressed in tenths of a percent (`30` = `3.0%`, `5` = `0.5%`).
+ * `out_active_codec` may be NULL; when non-null it receives `0` (`PCM16LE`) or `1` (`Opus`).
+ *
+ * # Safety
+ * `handle` must be live; `out_active_codec`, if non-null, must be writable.
+ */
+MdStatus md_audio_report_peer_net_feedback(MdCoreRuntime *handle,
+                                           uint32_t source_slot,
+                                           uint8_t peer_cap_opus,
+                                           uint32_t loss_permille,
+                                           uint32_t jitter_us,
+                                           int64_t now_mono_us,
+                                           uint8_t *out_active_codec);
+
+/**
+ * Batch pump-thread service (NOT real-time): drains the capture ring of `source_slot`, feeds
+ * the local synchronous render ring of `local_render_slot`, and writes one or more plaintext
+ * `MDA2` datagrams (`PCM16LE` or variable-length `Opus 5ms CELT`) into `out_mda2_buf` while
+ * recording each datagram's byte length into `out_packet_lens[0..*out_packet_count]`.
+ *
+ * `local_render_slot >= MD_MAX_AUDIO_ENDPOINTS` disables the local feed. `out_mda2_buf` may be
+ * NULL only when `out_mda2_cap == 0`; `out_packet_lens` may be NULL only when `max_packets == 0`.
+ * `out_packet_count` and `out_total_bytes` must be non-null.
+ *
+ * # Safety
+ * `handle` must be live; `out_mda2_buf` must be writable for `out_mda2_cap` bytes when non-zero;
+ * `out_packet_lens` must be writable for `max_packets` `u16` elements when non-zero;
+ * `out_packet_count` and `out_total_bytes` must be writable.
+ */
+MdStatus md_audio_pump_local_capture_packets(MdCoreRuntime *handle,
+                                             uint32_t source_slot,
+                                             uint32_t local_render_slot,
+                                             uint8_t *out_mda2_buf,
+                                             size_t out_mda2_cap,
+                                             uint16_t *out_packet_lens,
+                                             size_t max_packets,
+                                             size_t *out_packet_count,
+                                             size_t *out_total_bytes);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus

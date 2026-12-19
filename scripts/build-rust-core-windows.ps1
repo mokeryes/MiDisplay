@@ -4,13 +4,18 @@
     Build the Rust core static library (midisplay_core.lib) for Windows MSVC (/MD).
 #>
 param(
-    [string]$Target = "x86_64-pc-windows-msvc"
+    [string]$Target = "x86_64-pc-windows-msvc",
+    [string]$Features = "bundled-aec3,bundled-opus"
 )
 
 $ErrorActionPreference = "Stop"
 
 if ([string]::IsNullOrWhiteSpace($Target) -or $Target -notmatch '^[A-Za-z0-9._-]+$') {
     throw "Invalid Rust target triple: $Target"
+}
+
+if ([string]::IsNullOrWhiteSpace($Features) -or $Features -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*(,[A-Za-z0-9][A-Za-z0-9._-]*)*$') {
+    throw "Invalid Cargo features list: $Features"
 }
 
 # CRT /MD invariant: refuse static CRT (+crt-static) so midisplay_core.lib never
@@ -43,12 +48,12 @@ if (-not $cargo) {
     throw "cargo executable not found in PATH. Install the Rust toolchain with target $Target."
 }
 
-Write-Host "Building Rust core staticlib (target=$Target, features=bundled-aec3, CRT=/MD)..."
+Write-Host "Building Rust core staticlib (target=$Target, features=$Features, CRT=/MD)..."
 Push-Location -LiteralPath $coreDir
 try {
-    & $cargo.Source build -p midisplay-ffi-c --release --features bundled-aec3 --target $Target
+    & $cargo.Source build -p midisplay-ffi-c --release --features $Features --target $Target
     if ($LASTEXITCODE -ne 0) {
-        throw "cargo build -p midisplay-ffi-c --release --features bundled-aec3 --target $Target failed with exit code $LASTEXITCODE."
+        throw "cargo build -p midisplay-ffi-c --release --features $Features --target $Target failed with exit code $LASTEXITCODE."
     }
 }
 finally {
