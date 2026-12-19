@@ -4,10 +4,58 @@
 #include "Log.h"
 #include "TrayIcon.h"
 
+#include <algorithm>
+#include <cstring>
+
 using namespace winrt;
 using namespace winrt::Microsoft::UI::Dispatching;
 using namespace winrt::Microsoft::UI::Xaml;
 using namespace TrayProtocol;
+
+namespace
+{
+    std::wstring BuildMonitorStableId(TrayProtocol::MonitorTabItem const& tab)
+    {
+        if (tab.backend == TrayProtocol::DisplayBackend::Smart)
+        {
+            auto const* end = std::find(std::begin(tab.id), std::end(tab.id), '\0');
+            if (end != std::begin(tab.id) && end < std::end(tab.id) - 1)
+            {
+                std::wstring id = L"smart:";
+                for (auto const* p = tab.id; p != end; ++p)
+                {
+                    id.push_back(static_cast<unsigned char>(*p));
+                }
+                return id;
+            }
+            return {};
+        }
+        auto const key = UITransition::Text(tab.stableKey);
+        if (!key.empty() && key.size() < std::size(tab.stableKey) - 1)
+        {
+            return L"external:" + key;
+        }
+        return {};
+    }
+
+    std::wstring BuildBuiltinStableId(TrayProtocol::Snapshot const& snap)
+    {
+        if (!snap.hasBuiltinDisplay) return {};
+        int const pCount = (std::max)(0, (std::min)(snap.physicalDisplayCount, TrayProtocol::MaxMonitors));
+        for (int i = 0; i < pCount; ++i)
+        {
+            auto const& slot = snap.physicalDisplays[i];
+            if (!slot.isBuiltin) continue;
+            auto const key = UITransition::Text(slot.stableKey);
+            if (!key.empty() && key.size() < std::size(slot.stableKey) - 1)
+            {
+                return L"builtin:" + key;
+            }
+            break;
+        }
+        return {};
+    }
+}
 
 App::App(HWND tray) : m_tray(tray)
 {
@@ -64,6 +112,12 @@ winrt::com_array<winrt::Microsoft::UI::Xaml::Markup::XmlnsDefinition> App::GetXm
     return m_metadataProvider.GetXmlnsDefinitions();
 }
 
+bool App::IsP3ShellActive() const noexcept
+{
+    return m_policy.enabled
+        && m_policy.Permits(UITransition::Page::Home, kP3InstalledBatchesMask);
+}
+
 void App::OnLaunched(LaunchActivatedEventArgs const&)
 {
     WNDCLASSW wc{};
@@ -86,7 +140,13 @@ void App::OnLaunched(LaunchActivatedEventArgs const&)
     }
     m_policy = UITransition::Decode(reply);
     if (m_policy.enabled)
+    {
         m_transition = std::make_unique<UITransition::Store>(reinterpret_cast<uintptr_t>(m_endpoint));
+        if (IsP3ShellActive())
+        {
+            RegisterP3Presenters();
+        }
+    }
 
     // 后台低优先级预热常驻隐藏的主面板与右键浮层，保证首次点击托盘即 0ms 瞬时弹出
     DispatcherQueue::GetForCurrentThread().TryEnqueue(DispatcherQueuePriority::Low, [this] {
@@ -101,6 +161,267 @@ void App::OnLaunched(LaunchActivatedEventArgs const&)
     });
 }
 
+void App::RegisterP3Presenters()
+{
+    // Register ONLY Batch 0 (Home, Theme) and Batch 1 (Display).
+    // Batches 2..7 remain unregistered so m_presenters.Present(...) falls back cleanly to legacy SettingsWindow!
+    m_presenters.Register(0, [this](UITransition::Route const& route) {
+        if (m_p3QuickPanel && m_p3QuickPanel->IsVisible()) m_p3QuickPanel->HidePanel();
+        if (m_p3ContextMenu && m_p3ContextMenu->IsVisible()) m_p3ContextMenu->HideMenu();
+        EnsureP3ControlCenter();
+        auto const summary = m_transition ? m_transition->State() : ProjectCurrentSummary();
+        auto const revision = m_transition ? m_transition->Revision() : 0u;
+        if (m_p3NavState.CurrentRoute() != route || !m_p3NavState.IsOpen())
+        {
+            m_p3NavState.OpenExplicit(route, summary, m_p3NavState.Source());
+        }
+        m_p3ControlCenter->PresentRoute(m_p3NavState.CurrentRoute(), summary, revision);
+        return true;
+    });
+
+    m_presenters.Register(1, [this](UITransition::Route const& route) {
+        if (m_p3QuickPanel && m_p3QuickPanel->IsVisible()) m_p3QuickPanel->HidePanel();
+        if (m_p3ContextMenu && m_p3ContextMenu->IsVisible()) m_p3ContextMenu->HideMenu();
+        EnsureP3ControlCenter();
+        auto summary = m_transition ? m_transition->State() : ProjectCurrentSummary();
+        if (!route.object.empty() && route.object != summary.selected && summary.Target(route.object))
+        {
+            SelectScreenById(route.object);
+            summary = m_transition ? m_transition->State() : ProjectCurrentSummary();
+        }
+        auto const revision = m_transition ? m_transition->Revision() : 0u;
+        if (m_p3NavState.CurrentRoute() != route || !m_p3NavState.IsOpen())
+        {
+            m_p3NavState.OpenExplicit(route, summary, m_p3NavState.Source());
+        }
+        m_p3ControlCenter->PresentRoute(m_p3NavState.CurrentRoute(), summary, revision);
+        return true;
+    });
+}
+
+void App::EnsureP3ThemeRuntime()
+{
+    if (!m_p3ThemeRuntime)
+    {
+        m_p3ThemeRuntime = std::make_unique<UIP3ThemeRuntime>(m_policy);
+    }
+}
+
+void App::EnsureP3QuickPanel()
+{
+    if (m_p3QuickPanel) return;
+    EnsureP3ThemeRuntime();
+
+    UIP3QuickPanel::Callbacks cbs{};
+    cbs.dispatchUI = [this](UITransition::Action action) { DispatchUI(std::move(action)); };
+    cbs.previewBrightness = [this](std::wstring const& id, int value) { PreviewBrightnessForId(id, value); };
+    cbs.postCommand = [this](Command cmd, int value) { PostCommand(cmd, value); };
+    cbs.openControlCenter = [this] { OpenP3ControlCenterNormal(); };
+    cbs.openControlCenterRoute = [this](UITransition::Route const& route, bool fromQuickPanel) {
+        OpenP3ControlCenterRoute(route, fromQuickPanel);
+    };
+    cbs.requestExit = [this] { RequestExit(); };
+    cbs.trayRectProvider = [this](RECT& rect) { return TrayIcon::GetIconRect(m_tray, rect); };
+
+    m_p3QuickPanel = std::make_unique<UIP3QuickPanel>(
+        m_state,
+        *m_p3ThemeRuntime,
+        m_p3QuickSession,
+        m_p3BrightnessFlow,
+        std::move(cbs));
+    auto const summary = m_transition ? m_transition->State() : ProjectCurrentSummary();
+    auto const revision = m_transition ? m_transition->Revision() : 0u;
+    m_p3QuickPanel->ApplyState(summary, revision, false);
+    Log::Line(L"P3 quick panel created");
+}
+
+void App::EnsureP3ContextMenu()
+{
+    if (m_p3ContextMenu) return;
+    EnsureP3ThemeRuntime();
+
+    UIP3ContextMenu::Callbacks cbs{};
+    cbs.dispatchUI = [this](UITransition::Action action) { DispatchUI(std::move(action)); };
+    cbs.postCommand = [this](Command cmd, int value) { PostCommand(cmd, value); };
+    cbs.openControlCenter = [this] { OpenP3ControlCenterNormal(); };
+    cbs.openRoute = [this](UITransition::Route const& route) { OpenP3ControlCenterRoute(route, false); };
+    cbs.requestExit = [this] { RequestExit(); };
+    cbs.trayRectProvider = [this](RECT& rect) { return TrayIcon::GetIconRect(m_tray, rect); };
+
+    m_p3ContextMenu = std::make_unique<UIP3ContextMenu>(
+        m_state,
+        *m_p3ThemeRuntime,
+        std::move(cbs));
+    Log::Line(L"P3 context menu created");
+}
+
+void App::EnsureP3ControlCenter()
+{
+    if (m_p3ControlCenter) return;
+    EnsureP3ThemeRuntime();
+
+    UIP3ControlCenterWindow::Callbacks cbs{};
+    cbs.dispatchUI = [this](UITransition::Action action) { DispatchUI(std::move(action)); };
+    cbs.previewBrightness = [this](std::wstring const& id, int value) { PreviewBrightnessForId(id, value); };
+    cbs.postCommand = [this](Command cmd, int value) { PostCommand(cmd, value); };
+    cbs.returnToQuickPanel = [this] { Show(View::Panel); };
+    cbs.openLegacyMonitorsPane = [this] { OpenLegacySettingsPane(UITransition::Pane::Monitors); };
+
+    m_p3ControlCenter = std::make_unique<UIP3ControlCenterWindow>(
+        m_state,
+        *m_p3ThemeRuntime,
+        m_p3NavState,
+        m_p3BrightnessFlow,
+        std::move(cbs));
+    auto const summary = m_transition ? m_transition->State() : ProjectCurrentSummary();
+    auto const revision = m_transition ? m_transition->Revision() : 0u;
+    m_p3ControlCenter->ApplyState(summary, revision, false);
+    Log::Line(L"P3 control center created");
+}
+
+UITransition::Summary App::ProjectCurrentSummary() const
+{
+    auto summary = UITransition::Project(m_state);
+    if (m_p3PreferBuiltinSelected && !m_p3BuiltinId.empty() && summary.Target(m_p3BuiltinId))
+    {
+        summary.selected = m_p3BuiltinId;
+    }
+    return summary;
+}
+
+std::optional<int> App::FindMonitorIndexForId(std::wstring const& id) const
+{
+    if (id.empty() || id.starts_with(L"builtin:")) return std::nullopt;
+    int const count = (std::max)(0, (std::min)(m_state.monitorCount, TrayProtocol::MaxMonitors));
+    std::optional<int> found;
+    for (int i = 0; i < count; ++i)
+    {
+        if (BuildMonitorStableId(m_state.monitors[i]) == id)
+        {
+            if (found.has_value()) return std::nullopt; // Ambiguous identity: refuse to guess.
+            found = i;
+        }
+    }
+    return found;
+}
+
+bool App::MatchesCurrentTargetId(std::wstring const& id) const
+{
+    if (id.empty()) return false;
+    if (id.starts_with(L"builtin:"))
+    {
+        std::wstring const liveBuiltin = BuildBuiltinStableId(m_state);
+        return !liveBuiltin.empty() && liveBuiltin == id && m_state.hasBuiltinDisplay;
+    }
+    int const count = (std::max)(0, (std::min)(m_state.monitorCount, TrayProtocol::MaxMonitors));
+    if (m_state.selectedMonitor < 0 || m_state.selectedMonitor >= count) return false;
+    return BuildMonitorStableId(m_state.monitors[m_state.selectedMonitor]) == id;
+}
+
+bool App::SelectScreenById(std::wstring const& id)
+{
+    if (id.empty()) return false;
+    if (id.starts_with(L"builtin:"))
+    {
+        std::wstring const liveBuiltin = BuildBuiltinStableId(m_state);
+        if (liveBuiltin.empty() || liveBuiltin != id) return false;
+        m_p3PreferBuiltinSelected = true;
+        m_p3BuiltinId = liveBuiltin;
+        if (m_transition && m_endpoint)
+        {
+            auto const summary = ProjectCurrentSummary();
+            m_transition->Receive(summary, reinterpret_cast<uintptr_t>(m_endpoint), ++m_delivery);
+            bool const interrupted = m_p3BrightnessFlow.HandleSummaryUpdate(summary, m_transition->Revision());
+            if (interrupted && m_p3ThemeRuntime) m_p3ThemeRuntime->EndInteraction();
+            if (m_p3QuickPanel) m_p3QuickPanel->ApplyState(summary, m_transition->Revision(), interrupted);
+            if (m_p3ControlCenter) m_p3ControlCenter->ApplyState(summary, m_transition->Revision(), interrupted);
+        }
+        return true;
+    }
+
+    auto const idx = FindMonitorIndexForId(id);
+    if (!idx.has_value()) return false;
+    bool const wasBuiltin = m_p3PreferBuiltinSelected;
+    m_p3PreferBuiltinSelected = false;
+    m_p3BuiltinId.clear();
+
+    bool const posted = PostMessageW(
+        m_tray, UINT(Command::SelectMonitor), reinterpret_cast<WPARAM>(m_endpoint), *idx) != FALSE;
+
+    // Switching back from builtin to the already-selected external monitor may not emit a new snapshot.
+    if (wasBuiltin && *idx == m_state.selectedMonitor && m_transition && m_endpoint)
+    {
+        auto const summary = ProjectCurrentSummary();
+        m_transition->Receive(summary, reinterpret_cast<uintptr_t>(m_endpoint), ++m_delivery);
+        bool const interrupted = m_p3BrightnessFlow.HandleSummaryUpdate(summary, m_transition->Revision());
+        if (interrupted && m_p3ThemeRuntime) m_p3ThemeRuntime->EndInteraction();
+        if (m_p3QuickPanel) m_p3QuickPanel->ApplyState(summary, m_transition->Revision(), interrupted);
+        if (m_p3ControlCenter) m_p3ControlCenter->ApplyState(summary, m_transition->Revision(), interrupted);
+    }
+    return posted;
+}
+
+void App::PreviewBrightnessForId(std::wstring const& id, int value)
+{
+    if (!MatchesCurrentTargetId(id)) return;
+    int const minVal = UITransition::MinimumBrightness(id);
+    int const clamped = (std::max)(minVal, (std::min)(100, value));
+
+    ULONGLONG const now = GetTickCount64();
+    if (id == m_p3LastPreviewId && clamped == m_p3LastPreviewValue) return;
+    if (id == m_p3LastPreviewId && (now - m_p3LastPreviewTick) < 60ULL) return;
+
+    m_p3LastPreviewTick = now;
+    m_p3LastPreviewId = id;
+    m_p3LastPreviewValue = clamped;
+
+    if (id.starts_with(L"builtin:"))
+    {
+        PostMessageW(m_tray, UINT(Command::SetBuiltinBrightness), reinterpret_cast<WPARAM>(m_endpoint), clamped);
+    }
+    else
+    {
+        PostMessageW(m_tray, UINT(Command::SetBacklight), reinterpret_cast<WPARAM>(m_endpoint), clamped);
+    }
+}
+
+void App::OpenLegacySettingsPane(UITransition::Pane pane)
+{
+    if (m_p3QuickPanel && m_p3QuickPanel->IsVisible()) m_p3QuickPanel->HidePanel();
+    if (m_p3ContextMenu && m_p3ContextMenu->IsVisible()) m_p3ContextMenu->HideMenu();
+    if (m_panel && m_panel->IsVisible()) m_panel->HidePanel();
+    if (m_contextMenu && m_contextMenu->IsVisible()) m_contextMenu->HideMenu();
+
+    EnsureSettings();
+    m_settings->ApplySnapshot(m_state);
+    switch (pane)
+    {
+    case UITransition::Pane::Synergy:  m_settings->ShowOnSynergyPane(); break;
+    case UITransition::Pane::Audio:    m_settings->ShowOnAudioPane(); break;
+    case UITransition::Pane::Monitors: m_settings->ShowOnMonitorsPane(); break;
+    case UITransition::Pane::General:  m_settings->ShowOnGeneralPane(); break;
+    }
+}
+
+void App::OpenP3ControlCenterNormal()
+{
+    auto const summary = m_transition ? m_transition->State() : ProjectCurrentSummary();
+    auto const route = m_p3NavState.OpenNormal(summary);
+    DispatchUI({ UITransition::Kind::Open, route });
+}
+
+void App::OpenP3ControlCenterRoute(UITransition::Route const& route, bool fromQuickPanel)
+{
+    auto const summary = m_transition ? m_transition->State() : ProjectCurrentSummary();
+    std::optional<UIP3Shell::ReturnSource> src;
+    if (fromQuickPanel)
+    {
+        src = UIP3Shell::ReturnSource{ UITransition::Route{ UITransition::Page::Home }, L"quick-panel" };
+    }
+    auto const resolved = m_p3NavState.OpenExplicit(route, summary, std::move(src));
+    DispatchUI({ UITransition::Kind::Open, resolved });
+}
+
 LRESULT App::Request(UINT message, LPARAM value)
 {
     DWORD_PTR result{};
@@ -113,7 +434,7 @@ void App::PostCommand(Command cmd, int value)
 {
     if (m_transition && cmd == Command::Refresh)
     {
-        DispatchUI({UITransition::Kind::Refresh});
+        DispatchUI({ UITransition::Kind::Refresh });
         return;
     }
     PostMessageW(m_tray, UINT(cmd), reinterpret_cast<WPARAM>(m_endpoint), value);
@@ -121,19 +442,36 @@ void App::PostCommand(Command cmd, int value)
 
 void App::DispatchUI(UITransition::Action action)
 {
-    // Never retry an action after handing it off. A device write has no P1 sink.
-    auto present = [this](UITransition::Action const& request) {
+    // Never retry an action after handing it off (D04).
+    auto present = [this](UITransition::Action const& request) -> bool {
         using namespace UITransition;
         if (request.kind == Kind::Refresh)
+        {
             return PostMessageW(m_tray, UINT(Command::Refresh), reinterpret_cast<WPARAM>(m_endpoint), 0) != FALSE;
+        }
+        if (request.kind == Kind::SelectScreen)
+        {
+            return SelectScreenById(request.route.object);
+        }
+        if (request.kind == Kind::Brightness)
+        {
+            if (!MatchesCurrentTargetId(request.route.object)) return false;
+            int const minVal = UITransition::MinimumBrightness(request.route.object);
+            int const clamped = (std::max)(minVal, (std::min)(100, request.value));
+            m_p3LastPreviewTick = GetTickCount64();
+            m_p3LastPreviewId = request.route.object;
+            m_p3LastPreviewValue = clamped;
+            if (request.route.object.starts_with(L"builtin:"))
+            {
+                return PostMessageW(m_tray, UINT(Command::SetBuiltinBrightness),
+                    reinterpret_cast<WPARAM>(m_endpoint), clamped) != FALSE;
+            }
+            return PostMessageW(m_tray, UINT(Command::SetBacklight),
+                reinterpret_cast<WPARAM>(m_endpoint), clamped) != FALSE;
+        }
         if (request.kind != Kind::Open) return false;
         return m_presenters.Present(request.route, m_policy, [this](UITransition::Pane pane) {
-            switch (pane)
-            {
-            case UITransition::Pane::Synergy: Show(View::SettingsSynergy); break;
-            case UITransition::Pane::Audio: Show(View::SettingsAudio); break;
-            default: Show(View::Settings, pane); break;
-            }
+            OpenLegacySettingsPane(pane);
             return true;
         });
     };
@@ -162,6 +500,9 @@ void App::RequestExit()
 {
     Log::Line(L"UI requested application exit");
     // 1. 0ms 立即收起全部可见窗口，给用户即时视觉反馈
+    if (m_p3ContextMenu && m_p3ContextMenu->IsVisible()) m_p3ContextMenu->HideMenu();
+    if (m_p3QuickPanel && m_p3QuickPanel->IsVisible()) m_p3QuickPanel->HidePanel();
+    if (m_p3ControlCenter && m_p3ControlCenter->IsVisible()) m_p3ControlCenter->Hide();
     if (m_contextMenu && m_contextMenu->IsVisible()) m_contextMenu->HideMenu();
     if (m_panel && m_panel->IsVisible()) m_panel->HidePanel();
     if (m_settings) m_settings->Hide();
@@ -198,7 +539,7 @@ void App::EnsurePanel()
     m_panel->SetTrayRectProvider([this](RECT& rect) { return TrayIcon::GetIconRect(m_tray, rect); });
     m_panel->OnOpenSettings = [this] { Show(View::Settings); };
     m_panel->OnOpenAudioSettings = [this] {
-        if (m_transition) DispatchUI({UITransition::Kind::Open, {UITransition::Page::Audio}});
+        if (m_transition) DispatchUI({ UITransition::Kind::Open, { UITransition::Page::Audio } });
         else Show(View::SettingsAudio);
     };
     m_panel->OnExit = [this] { RequestExit(); };
@@ -239,7 +580,7 @@ void App::EnsureSettings()
     };
     m_settings->OnConnectPeerIp = [this](std::string const& ip) {
         PeerConnectIpPayload payload{};
-        size_t n = std::min(ip.size(), std::size(payload.ip) - 1);
+        size_t const n = (std::min)(ip.size(), std::size(payload.ip) - 1);
         std::memcpy(payload.ip, ip.data(), n);
         payload.ip[n] = '\0';
         payload.ctrlPort = 49528;
@@ -258,6 +599,13 @@ void App::PrewarmResidentViews()
         return;
     }
     m_prewarmed = true;
+    if (IsP3ShellActive())
+    {
+        EnsureP3ThemeRuntime();
+        EnsureP3QuickPanel();
+        EnsureP3ContextMenu();
+        return;
+    }
     EnsurePanel();
     EnsureContextMenu();
 }
@@ -268,6 +616,13 @@ LRESULT CALLBACK App::MessageProc(HWND hwnd, UINT message, WPARAM w, LPARAM l)
     if (!self) return DefWindowProcW(hwnd, message, w, l);
     if (message == WM_NCDESTROY)
     {
+        if (self->m_p3QuickPanel) self->m_p3QuickPanel->HidePanel();
+        if (self->m_p3ContextMenu) self->m_p3ContextMenu->HideMenu();
+        if (self->m_p3ControlCenter) self->m_p3ControlCenter->Hide();
+        self->m_p3QuickPanel.reset();
+        self->m_p3ContextMenu.reset();
+        self->m_p3ControlCenter.reset();
+        self->m_p3ThemeRuntime.reset();
         self->m_transition.reset();
         self->m_policy = {};
         if (self->m_endpoint == hwnd) self->m_endpoint = nullptr;
@@ -279,7 +634,7 @@ LRESULT CALLBACK App::MessageProc(HWND hwnd, UINT message, WPARAM w, LPARAM l)
         auto data = reinterpret_cast<COPYDATASTRUCT const*>(l);
         if (reinterpret_cast<HWND>(w) != self->m_tray || !data || data->dwData != SnapshotId ||
             data->cbData != sizeof(Snapshot) || !data->lpData) return FALSE;
-        memcpy(&self->m_state, data->lpData, sizeof(Snapshot));
+        std::memcpy(&self->m_state, data->lpData, sizeof(Snapshot));
         if (!self->m_updateQueued) self->m_updateQueued = PostMessageW(hwnd, StateChanged, 0, 0) != FALSE;
         return TRUE;
     }
@@ -293,10 +648,36 @@ LRESULT CALLBACK App::MessageProc(HWND hwnd, UINT message, WPARAM w, LPARAM l)
         if (message == StateChanged)
         {
             self->m_updateQueued = false;
+            if (self->m_p3PreferBuiltinSelected)
+            {
+                std::wstring const liveBuiltin = BuildBuiltinStableId(self->m_state);
+                if (liveBuiltin.empty() || liveBuiltin != self->m_p3BuiltinId)
+                {
+                    self->m_p3PreferBuiltinSelected = false;
+                    self->m_p3BuiltinId.clear();
+                }
+            }
+            UITransition::Summary summary{};
+            uint64_t revision = 0;
+            bool dragInterrupted = false;
             if (self->m_transition)
-                self->m_transition->Receive(UITransition::Project(self->m_state),
-                    reinterpret_cast<uintptr_t>(hwnd), ++self->m_delivery);
+            {
+                summary = self->ProjectCurrentSummary();
+                self->m_transition->Receive(summary, reinterpret_cast<uintptr_t>(hwnd), ++self->m_delivery);
+                revision = self->m_transition->Revision();
+                if (self->IsP3ShellActive())
+                {
+                    dragInterrupted = self->m_p3BrightnessFlow.HandleSummaryUpdate(summary, revision);
+                    if (dragInterrupted && self->m_p3ThemeRuntime)
+                    {
+                        self->m_p3ThemeRuntime->EndInteraction();
+                    }
+                }
+            }
             self->PrewarmResidentViews();
+            if (self->m_p3QuickPanel) self->m_p3QuickPanel->ApplyState(summary, revision, dragInterrupted);
+            if (self->m_p3ContextMenu) self->m_p3ContextMenu->ApplyState();
+            if (self->m_p3ControlCenter) self->m_p3ControlCenter->ApplyState(summary, revision, dragInterrupted);
             if (self->m_panel) self->m_panel->ApplyState();
             if (self->m_contextMenu) self->m_contextMenu->ApplyState();
             if (self->m_settings) self->m_settings->ApplySnapshot(self->m_state);
@@ -307,7 +688,7 @@ LRESULT CALLBACK App::MessageProc(HWND hwnd, UINT message, WPARAM w, LPARAM l)
             self->m_wasPendingTrust = self->m_state.hasPendingTrust;
             if (becamePendingTrust)
             {
-                if (self->m_transition) self->DispatchUI({UITransition::Kind::Open, {UITransition::Page::Peer}});
+                if (self->m_transition) self->DispatchUI({ UITransition::Kind::Open, { UITransition::Page::Peer } });
                 else self->Show(View::SettingsSynergy);
             }
             return 0;
@@ -459,7 +840,7 @@ void App::ShowHud()
         break;
     case HudMode::DisplayIdentifyAll:
     {
-        int const count = std::min(m_state.physicalDisplayCount, TrayProtocol::MaxMonitors);
+        int const count = (std::min)(m_state.physicalDisplayCount, TrayProtocol::MaxMonitors);
         for (int i = 0; i < count; ++i)
         {
             auto const& slot = m_state.physicalDisplays[i];
@@ -483,6 +864,59 @@ void App::ShowHud()
 
 void App::Show(View view, std::optional<UITransition::Pane> pane)
 {
+    if (IsP3ShellActive())
+    {
+        switch (view)
+        {
+        case View::Panel:
+        case View::TogglePanel:
+            if (m_p3ContextMenu && m_p3ContextMenu->IsVisible())
+            {
+                m_p3ContextMenu->HideMenu();
+            }
+            EnsureP3QuickPanel();
+            if (view == View::Panel) m_p3QuickPanel->ShowPanel();
+            else m_p3QuickPanel->TogglePanel();
+            return;
+
+        case View::ContextMenu:
+            if (m_p3QuickPanel && m_p3QuickPanel->IsVisible())
+            {
+                m_p3QuickPanel->HidePanel();
+            }
+            EnsureP3ContextMenu();
+            m_p3ContextMenu->ToggleMenu();
+            return;
+
+        case View::Settings:
+        case View::SettingsSynergy:
+        case View::SettingsAudio:
+            if (m_p3QuickPanel && m_p3QuickPanel->IsVisible()) m_p3QuickPanel->HidePanel();
+            if (m_p3ContextMenu && m_p3ContextMenu->IsVisible()) m_p3ContextMenu->HideMenu();
+            if (view == View::SettingsSynergy)
+            {
+                OpenP3ControlCenterRoute({ UITransition::Page::Peer }, false);
+            }
+            else if (view == View::SettingsAudio)
+            {
+                OpenP3ControlCenterRoute({ UITransition::Page::Audio }, false);
+            }
+            else if (pane.has_value())
+            {
+                OpenP3ControlCenterRoute({ UIP3Shell::DefaultPageForLegacyPane(*pane) }, false);
+            }
+            else
+            {
+                OpenP3ControlCenterNormal();
+            }
+            return;
+
+        case View::Hud:
+        case View::PreviewHud:
+            break;
+        }
+    }
+
     switch (view)
     {
     case View::Panel:
