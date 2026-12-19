@@ -2,6 +2,7 @@
 #include "TrayProtocol.h"
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <optional>
@@ -37,15 +38,26 @@ namespace UITransition
         bool candidate{};
 
         static Policy Parse(std::wstring_view enable, std::wstring_view legacy,
-                            std::wstring_view mask, std::wstring_view theme)
+                            std::wstring_view mask, std::wstring_view theme,
+                            std::wstring_view uiNew = L"")
         {
-            if (enable != L"1" || (!legacy.empty() && legacy != L"0")) return {};
+            if (!legacy.empty() && legacy != L"0") return {};
+            bool const p1Enabled = (enable == L"1");
+            bool const uiNewEnabled = (uiNew == L"1");
+            if (!p1Enabled && !uiNewEnabled) return {};
             unsigned bits = 0;
-            for (auto digit : mask)
+            if (mask.empty())
             {
-                if (digit < L'0' || digit > L'9') { bits = 0; break; }
-                bits = bits * 10 + static_cast<unsigned>(digit - L'0');
-                if (bits > 255) { bits = 0; break; }
+                bits = uiNewEnabled ? 3u : 0u;
+            }
+            else
+            {
+                for (auto digit : mask)
+                {
+                    if (digit < L'0' || digit > L'9') { bits = 0; break; }
+                    bits = bits * 10 + static_cast<unsigned>(digit - L'0');
+                    if (bits > 255) { bits = 0; break; }
+                }
             }
             return {true, bits, theme == L"1"};
         }
@@ -82,7 +94,8 @@ namespace UITransition
             return std::wstring(length >= 16 ? L"invalid" : buffer);
         };
         return Policy::Parse(read(L"MIDISPLAY_UI_P1"), read(L"MIDISPLAY_LEGACY_UI"),
-                             read(L"MIDISPLAY_UI_BATCHES"), read(L"MIDISPLAY_UI_THEME"));
+                             read(L"MIDISPLAY_UI_BATCHES"), read(L"MIDISPLAY_UI_THEME"),
+                             read(L"MIDISPLAY_UI_NEW"));
     }
 #endif
 
@@ -123,6 +136,36 @@ namespace UITransition
         return {buffer, end};
     }
 
+    inline int MinimumBrightness(std::wstring_view id)
+    {
+        return id.starts_with(L"builtin:") ? 0 : 1;
+    }
+
+    inline std::optional<int> NormalizeScreenBrightness(
+        std::wstring_view id,
+        bool online,
+        bool sleeping,
+        int rawBrightness,
+        TrayProtocol::BacklightAvailability availability)
+    {
+        if (!online) return std::nullopt;
+        if (sleeping) return 0;
+        if (availability == TrayProtocol::BacklightAvailability::Unknown ||
+            availability == TrayProtocol::BacklightAvailability::Unsupported)
+        {
+            return std::nullopt;
+        }
+        if (availability == TrayProtocol::BacklightAvailability::Unspecified &&
+            !id.starts_with(L"builtin:") &&
+            rawBrightness == 0)
+        {
+            return std::nullopt;
+        }
+        int const minimum = MinimumBrightness(id);
+        if (rawBrightness < minimum || rawBrightness > 100) return std::nullopt;
+        return rawBrightness;
+    }
+
     inline Summary Project(TrayProtocol::Snapshot const& source)
     {
         Summary result;
@@ -151,8 +194,8 @@ namespace UITransition
             {
                 result.selected = id;
                 screen.sleeping = source.isScreenOff;
-                if (online && source.backlight >= 0 && source.backlight <= 100)
-                    screen.brightness = source.backlight;
+                screen.brightness = NormalizeScreenBrightness(
+                    id, online, screen.sleeping, source.backlight, source.backlightAvailability);
             }
             result.screens.push_back(std::move(screen));
         }
@@ -168,9 +211,15 @@ namespace UITransition
                 builtin.online = !slot.isSoftDisconnected;
                 break;
             }
-            if (builtin.online && source.builtinBrightnessSupported &&
-                source.builtinBrightness >= 0 && source.builtinBrightness <= 100)
-                builtin.brightness = source.builtinBrightness;
+            if (builtin.online && source.builtinBrightnessSupported)
+            {
+                builtin.brightness = NormalizeScreenBrightness(
+                    builtin.id.empty() ? std::wstring_view(L"builtin:") : std::wstring_view(builtin.id),
+                    builtin.online,
+                    false,
+                    source.builtinBrightness,
+                    TrayProtocol::BacklightAvailability::Known);
+            }
             if (count == 0) result.selected = builtin.id;
             result.screens.push_back(std::move(builtin));
         }
@@ -209,7 +258,7 @@ namespace UITransition
         }
     };
 
-    enum class Kind { Open, Back, Forward, Refresh, Brightness };
+    enum class Kind { Open, Back, Forward, Refresh, Brightness, SelectScreen };
     struct Action
     {
         Kind kind{};
@@ -249,6 +298,7 @@ namespace UITransition
         explicit Store(uint64_t session) : session_(session) {}
         Summary const& State() const { return summary_; }
         Route const& Current() const { return current_; }
+        uint64_t Revision() const noexcept { return revision_; }
 
         void Observe(std::string const& key, Callback cb)
         {
@@ -299,7 +349,13 @@ namespace UITransition
                 if (command.revision != revision_) return Result::Stale;
                 auto target = summary_.Target(action.route.object);
                 if (!target || !target->online || target->sleeping || !target->brightness || summary_.selected != target->id ||
-                    action.value < (target->id.starts_with(L"builtin:") ? 0 : 1) || action.value > 100) return Result::Unavailable;
+                    action.value < MinimumBrightness(target->id) || action.value > 100) return Result::Unavailable;
+            }
+            if (kind == Kind::SelectScreen)
+            {
+                auto target = summary_.Target(action.route.object);
+                if (!target) return Result::Unavailable;
+                return sink(action) ? Result::Accepted : Result::Unavailable;
             }
             if (kind == Kind::Refresh || kind == Kind::Brightness)
                 return sink(action) ? Result::Accepted : Result::Unavailable;

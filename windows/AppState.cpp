@@ -927,7 +927,7 @@ TrayProtocol::Snapshot AppState::Snapshot() const
             subtitle = subtitle.empty() ? display.spatialTag : display.spatialTag + L" · " + subtitle;
         }
         CopyWideTruncated(slot.subtitle, std::size(slot.subtitle), subtitle);
-        CopyWideTruncated(slot.stableKey, std::size(slot.stableKey), display.stableKey);
+        CopyWideTruncated(slot.stableKey, std::size(slot.stableKey), TrayProtocol::FormatStableKey(display.stableKey));
         auto bound = m_displayMapping.monitorIdByDisplayKey.find(display.stableKey);
         if (bound != m_displayMapping.monitorIdByDisplayKey.end())
         {
@@ -1039,7 +1039,7 @@ TrayProtocol::Snapshot AppState::Snapshot() const
         snap.monitors[i].captureVolumeKeys = (mon->backendKind == SystemDisplay::DisplayBackendKind::Smart)
             ? true
             : mon->extPref.captureVolumeKeys;
-        CopyWideTruncated(snap.monitors[i].stableKey, std::size(snap.monitors[i].stableKey), mon->physicalDisplayKey);
+        CopyWideTruncated(snap.monitors[i].stableKey, std::size(snap.monitors[i].stableKey), TrayProtocol::FormatStableKey(mon->physicalDisplayKey));
     }
 
     if (auto const* entry = ActiveEntry())
@@ -1048,6 +1048,49 @@ TrayProtocol::Snapshot AppState::Snapshot() const
         snap.volume = static_cast<int>(std::lround(entry->volume));
         snap.maximum = std::max(1, static_cast<int>(std::lround(entry->volumeMax)));
         snap.backlight = static_cast<int>(std::lround(entry->backlight));
+        if (entry->backendKind == SystemDisplay::DisplayBackendKind::Smart)
+        {
+            snap.backlightAvailability = (entry->lastKnownBacklight >= 0)
+                ? TrayProtocol::BacklightAvailability::Known
+                : TrayProtocol::BacklightAvailability::Unknown;
+        }
+        else if (entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc)
+        {
+            if (!entry->ddcProbed)
+            {
+                snap.backlightAvailability = TrayProtocol::BacklightAvailability::Unknown;
+            }
+            else if (!entry->ddcBrightness.supported)
+            {
+                snap.backlightAvailability = TrayProtocol::BacklightAvailability::Unsupported;
+            }
+            else if (entry->ddcBrightness.hasValue || entry->lastKnownBacklight >= 0)
+            {
+                snap.backlightAvailability = TrayProtocol::BacklightAvailability::Known;
+            }
+            else
+            {
+                snap.backlightAvailability = TrayProtocol::BacklightAvailability::Unknown;
+            }
+        }
+        else if (entry->controlTier == SystemDisplay::DisplayControlTier::Tier4AlphaOverlay
+            || entry->backendKind == SystemDisplay::DisplayBackendKind::SoftwareGamma)
+        {
+            if (entry->gdiDeviceName.empty())
+            {
+                snap.backlightAvailability = TrayProtocol::BacklightAvailability::Unsupported;
+            }
+            else
+            {
+                snap.backlightAvailability = (entry->lastKnownBacklight >= 0)
+                    ? TrayProtocol::BacklightAvailability::Known
+                    : TrayProtocol::BacklightAvailability::Unknown;
+            }
+        }
+        else
+        {
+            snap.backlightAvailability = TrayProtocol::BacklightAvailability::Unsupported;
+        }
         snap.online = IsEntryOnline(*entry);
         snap.adbMissing = AdbMissing();
         snap.configured = IsEntryConfigured(*entry);
