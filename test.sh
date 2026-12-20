@@ -29,7 +29,7 @@ mkdir -p "$RUNNER_DIR"
 EXTRA_MAIN="$RUNNER_DIR/main.swift"
 : > "$EXTRA_MAIN"
 
-EXTRA_TEST_FILES=()
+EXTRA_TEST_FILES=(macos/Tests/UIStagedPolicy.swift)
 EXTRA_TEST_FUNCS=()
 typeset -A SEEN_EXTRA_FUNCS
 
