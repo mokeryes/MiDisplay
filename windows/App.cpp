@@ -128,6 +128,8 @@ void App::OnLaunched(LaunchActivatedEventArgs const&)
     m_endpoint = CreateWindowExW(0, wc.lpszClassName, nullptr, 0, 0, 0, 0, 0,
         HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
     if (!m_endpoint) throw_last_error();
+    m_overlayThemeSent = false;
+    m_lastOverlayThemeSequence = 0;
     SetWindowLongPtrW(m_endpoint, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
     Resources().MergedDictionaries().Append(Controls::XamlControlsResources());
 
@@ -425,6 +427,7 @@ bool App::SendSwitchDdcInputByTargetId(std::wstring const& id, uint8_t vcpOpcode
     payload.vcpOpcode = vcpOpcode;
     payload.code = code;
     payload.requestId = requestId;
+    payload.isTrial = 1; // G01：UI 侧仅 SafePortLearningController 试切走 SwitchDdcInputByTargetId
     return SendCopyData(TrayProtocol::SwitchDdcInputByTargetId, &payload, sizeof(payload));
 }
 
@@ -433,7 +436,30 @@ void App::SyncOverlayThemeTokens()
     // Forward ONLY 4 pure-visual ARGB tokens (accent / surface / ink / line) to the tray-hosted real-screen
     // calibration overlay. The overlay is a smoked dark floating layer, so surface is always the DARK tone
     // and ink / accent the LIGHT tone regardless of light/dark appearance. Disabled under high contrast.
-    if (!IsP3ShellActive() || !m_p3ThemeRuntime) return;
+    if (!IsP3ShellActive() || !m_p3ThemeRuntime)
+    {
+        if (m_overlayThemeSent && m_tray && IsWindow(m_tray) && m_endpoint)
+        {
+            TrayProtocol::OverlayThemeTokensPayload clearPayload{};
+            clearPayload.active = false;
+            SendCopyData(TrayProtocol::SetOverlayThemeTokensId, &clearPayload, sizeof(clearPayload));
+        }
+        m_overlayThemeSent = false;
+        m_lastOverlayThemeSequence = 0;
+        return;
+    }
+    if (!m_tray || !IsWindow(m_tray))
+    {
+        m_overlayThemeSent = false;
+        m_lastOverlayThemeSequence = 0;
+        return;
+    }
+    static HWND s_lastOverlayTray = nullptr;
+    if (s_lastOverlayTray != m_tray)
+    {
+        m_overlayThemeSent = false;
+        m_lastOverlayThemeSequence = 0;
+    }
     auto const& snap = m_p3ThemeRuntime->Snapshot();
     if (m_overlayThemeSent && snap.sequence == m_lastOverlayThemeSequence) return;
 
@@ -455,6 +481,7 @@ void App::SyncOverlayThemeTokens()
     {
         m_overlayThemeSent = true;
         m_lastOverlayThemeSequence = snap.sequence;
+        s_lastOverlayTray = m_tray;
     }
 }
 
@@ -654,6 +681,15 @@ void App::RequestExit()
     if (m_hud) m_hud->HideImmediately();
     if (m_transferCapsule) m_transferCapsule->HideImmediately();
 
+    if (m_overlayThemeSent && m_tray && IsWindow(m_tray) && m_endpoint)
+    {
+        TrayProtocol::OverlayThemeTokensPayload clearPayload{};
+        clearPayload.active = false;
+        SendCopyData(TrayProtocol::SetOverlayThemeTokensId, &clearPayload, sizeof(clearPayload));
+    }
+    m_overlayThemeSent = false;
+    m_lastOverlayThemeSequence = 0;
+
     // 2. 双重投递退出指令：既投递异步队列消息（不受 SMTO_ABORTIFHUNG 丢包影响，且 WM_CLOSE 不依赖 endpoint 匹配），
     //    又尽力执行一次短超时同步通知，确保托盘宿主 100% 收到退出信号。
     if (m_tray && IsWindow(m_tray))
@@ -761,6 +797,14 @@ LRESULT CALLBACK App::MessageProc(HWND hwnd, UINT message, WPARAM w, LPARAM l)
     if (!self) return DefWindowProcW(hwnd, message, w, l);
     if (message == WM_NCDESTROY)
     {
+        if (self->m_overlayThemeSent && self->m_tray && IsWindow(self->m_tray) && self->m_endpoint)
+        {
+            TrayProtocol::OverlayThemeTokensPayload clearPayload{};
+            clearPayload.active = false;
+            self->SendCopyData(TrayProtocol::SetOverlayThemeTokensId, &clearPayload, sizeof(clearPayload));
+        }
+        self->m_overlayThemeSent = false;
+        self->m_lastOverlayThemeSequence = 0;
         if (self->m_p3QuickPanel) self->m_p3QuickPanel->HidePanel();
         if (self->m_p3ContextMenu) self->m_p3ContextMenu->HideMenu();
         if (self->m_p3ControlCenter) self->m_p3ControlCenter->Hide();

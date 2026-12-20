@@ -446,13 +446,19 @@ void UIP3QuickPanel::BuildUi()
     calOpts.accessibleName = L"开始或退出实屏校准";
     calOpts.onClick = [this, alive = m_alive] {
         if (!alive || !*alive) return;
-        if (m_callbacks.postCommand)
+        if (!m_callbacks.postCommand) return;
+        // Re-check shared CalibrationEntryState on click (never rely solely on button enabled state).
+        bool const localActive = m_state.screenCalibrationActive && m_state.screenCalibrationIsInitiator;
+        bool const peerActive = m_state.screenCalibrationActive && !m_state.screenCalibrationIsInitiator;
+        auto const entry = UIP4DisplayLayout::CalibrationEntryState::Resolve(
+            TotalActiveDisplayCount(), localActive, peerActive);
+        if (entry.canFinish())
         {
-            // Never opens a duplicate session: peer-active state is disabled in UpdateHeaderAndFooter.
-            bool const localActive = m_state.screenCalibrationActive && m_state.screenCalibrationIsInitiator;
-            bool const peerActive = m_state.screenCalibrationActive && !m_state.screenCalibrationIsInitiator;
-            if (peerActive) return;
-            m_callbacks.postCommand(TrayProtocol::Command::SetScreenCalibration, localActive ? 0 : 1);
+            m_callbacks.postCommand(TrayProtocol::Command::SetScreenCalibration, 0);
+        }
+        else if (entry.canStart())
+        {
+            m_callbacks.postCommand(TrayProtocol::Command::SetScreenCalibration, 1);
         }
     };
     m_calibrationBtn = std::make_unique<UIBase::Base02Button>(

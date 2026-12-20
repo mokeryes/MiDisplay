@@ -1523,9 +1523,8 @@ namespace UIP4DisplayLayout
 
         static bool MatchesPort(uint8_t opA, uint16_t codeA, uint8_t opB, uint16_t codeB) noexcept
         {
-            uint8_t const normA = (opA == 0u) ? uint8_t(0x60u) : opA;
-            uint8_t const normB = (opB == 0u) ? uint8_t(0x60u) : opB;
-            return normA == normB && codeA == codeB;
+            if (opA == 0u || opB == 0u) return false;
+            return opA == opB && codeA == codeB;
         }
 
         static bool CanRemovePort(DdcPortSpec const& port, uint8_t anchoredOpcode, uint16_t anchoredCode) noexcept

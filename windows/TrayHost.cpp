@@ -550,7 +550,7 @@ namespace
                     std::memcpy(&payload, cds->lpData, sizeof(payload));
                     payload.targetId[std::size(payload.targetId) - 1] = L'\0';
                     return host.state->SwitchDdcInputByTargetId(
-                        payload.targetId, payload.vcpOpcode, payload.code, payload.requestId) ? 1 : 0;
+                        payload.targetId, payload.vcpOpcode, payload.code, payload.requestId, payload.isTrial != 0) ? 1 : 0;
                 }
                 if (cds->dwData == SetOverlayThemeTokensId && cds->cbData == sizeof(OverlayThemeTokensPayload))
                 {
