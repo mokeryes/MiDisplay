@@ -3223,6 +3223,8 @@ public struct AudioSessionHelloPacket: Codable, Equatable, Sendable {
     public let sessionKeyHex: String
     public let capabilities: [String]
     public let osVersion: String
+    /// 可选单向回握请求标记（旧版自动忽略）：对端缺失本端会话时置 `true`，收到后回发一次本端 `0x40`（`requestReply = nil`），严格 1-RTT 收敛零循环。
+    public let requestReply: Bool?
 
     public init(
         v: Int = 1,
@@ -3231,7 +3233,8 @@ public struct AudioSessionHelloPacket: Codable, Equatable, Sendable {
         udpMediaPort: UInt16 = 49530,
         sessionKeyHex: String,
         capabilities: [String] = ["pcm16_5ms", "dtx", "aec3"],
-        osVersion: String
+        osVersion: String,
+        requestReply: Bool? = nil
     ) {
         self.v = v
         self.hostId = hostId
@@ -3240,6 +3243,7 @@ public struct AudioSessionHelloPacket: Codable, Equatable, Sendable {
         self.sessionKeyHex = sessionKeyHex
         self.capabilities = capabilities
         self.osVersion = osVersion
+        self.requestReply = requestReply
     }
 }
 

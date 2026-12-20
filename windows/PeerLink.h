@@ -139,6 +139,8 @@ namespace PeerLink
         bool paired{ false };
         bool controlConnected{ false };
         bool bulkConnected{ false };
+        // 单调递增的 Control TCP 会话代际（静默换链时即使 controlConnected 始终为 true 也会递增，用于触发音频 0x40 重握手）
+        uint64_t controlSessionGeneration{ 0 };
         bool activeIsLinkLocal{ false };
         bool activeIsWired{ false };
         bool isScanning{ false };

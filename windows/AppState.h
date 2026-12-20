@@ -588,6 +588,8 @@ private:
     std::vector<AudioMixer::AudioEndpointDescriptor> BuildCombinedAudioCatalog() const;
     void EnsureAudioMixerDefaults();
     void SyncAudioMixerRoutingAndHardware();
+    void SendLocalAudioHelloOnlyToPeer(bool requestReply, char const* reason);
+    void MaybeSelfHealMissingPeerAudioSession(std::string const& reason);
     void SendAudioSessionHandshakeToPeer();
     void SendAudioCatalogSyncToPeer(bool force = false);
     void SendAudioStateSyncToPeer();
@@ -665,6 +667,7 @@ private:
     std::wstring m_diagnosticFeedback;
     uint64_t m_ddcRelayReqSeq{ 0 };
     bool m_wasPeerControlConnected{ false };
+    uint64_t m_lastPeerControlSessionGen{ 0 };
     uint64_t m_suppressOsLayoutCallbackUntilMs{ 0 };
     uint64_t m_suppressOsLayoutPushUntilMs{ 0 };
     std::string m_hostId;
@@ -773,6 +776,9 @@ private:
     AudioMixer::AudioCatalogSyncPacket m_localAudioCatalog{};
     std::map<std::string, AudioMixer::AudioCatalogSyncPacket> m_remoteAudioCatalogs;
     std::map<std::string, AudioMixer::AudioStreamSubscriptionPacket> m_remoteAudioSubscriptions;
+    std::optional<AudioMixer::AudioSessionHelloPacket> m_pendingPeerAudioHello;
+    std::map<std::string, AudioMixer::PeerAudioHelloFingerprint> m_peerAudioHelloFingerprints;
+    uint64_t m_lastAudioHelloSelfHealMs{ 0 };
     std::array<uint8_t, AudioMixer::kSessionKeyBytes> m_localAudioSessionKey{};
     std::string m_localAudioSessionKeyHex;
     uint64_t m_audioLamportClock{ 1 };

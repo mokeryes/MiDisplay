@@ -666,6 +666,7 @@ func runAudioHalLifecycleAndLoggingTests() {
     testBluetoothHfpZeroStallDetectorAndRearmPolicy()
     testPerDeviceHalExecutorIsolationDoesNotBlockHealthyDevice()
     testSameModelDualDisplayAudioDisambiguationAndSoftDisconnectSuppression()
+    testHdmiMultiChannelPhysicalFormatStereoNegotiation()
 
     print("✅ 全部 20 项 AudioHalLifecycleAndLoggingTests 单元测试通过")
 }
@@ -1832,4 +1833,88 @@ private func testSameModelDualDisplayAudioDisambiguationAndSoftDisconnectSuppres
     halAssert(activeMatch?.id == landscapeId, "HDMI 2D23 endpoint must accurately bind to active landscape monitor")
 
     print("  ✓ [同型号双屏音频精准匹配] EDID 周/年 + HDMI/DP 区分双 0x61A9:0x27B3，杜绝软断连屏端点张冠李戴")
+}
+
+private func testHdmiMultiChannelPhysicalFormatStereoNegotiation() {
+    func makeDesc(
+        sr: Double,
+        fmt: AudioFormatID = kAudioFormatLinearPCM,
+        ch: UInt32,
+        bits: UInt32,
+        flags: UInt32 = 0x4
+    ) -> AudioStreamBasicDescription {
+        AudioStreamBasicDescription(
+            mSampleRate: sr,
+            mFormatID: fmt,
+            mFormatFlags: flags,
+            mBytesPerPacket: (bits / 8) * ch,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: (bits / 8) * ch,
+            mChannelsPerFrame: ch,
+            mBitsPerChannel: bits,
+            mReserved: 0
+        )
+    }
+    func ranged(_ d: AudioStreamBasicDescription) -> AudioStreamRangedDescription {
+        AudioStreamRangedDescription(
+            mFormat: d,
+            mSampleRateRange: AudioValueRange(mMinimum: d.mSampleRate, mMaximum: d.mSampleRate)
+        )
+    }
+
+    let hdmi8ch24 = makeDesc(sr: 48_000, ch: 8, bits: 24)
+    let avail: [AudioStreamRangedDescription] = [
+        ranged(makeDesc(sr: 192_000, ch: 2, bits: 24)),
+        ranged(makeDesc(sr: 48_000, ch: 8, bits: 24)),
+        ranged(makeDesc(sr: 48_000, ch: 2, bits: 24)),
+        ranged(makeDesc(sr: 48_000, ch: 2, bits: 16)),
+        ranged(makeDesc(sr: 44_100, ch: 2, bits: 24)),
+        ranged(makeDesc(sr: 48_000, fmt: kAudioFormatAC3, ch: 2, bits: 16)),
+    ]
+
+    // 1. 8ch 24-bit 48kHz HDMI -> 优先协商为 2ch 24-bit 48kHz LPCM
+    let negotiated = CoreAudioPhysicalFormatSelector.selectPreferredStereoPhysicalFormat(
+        current: hdmi8ch24,
+        available: avail,
+        targetSampleRate: 48_000.0,
+        prefer16Bit: false
+    )
+    halAssert(negotiated != nil, "8ch HDMI stream must negotiate down to 2ch LPCM")
+    halAssert(negotiated?.mFormatID == kAudioFormatLinearPCM, "selected format must be LPCM")
+    halAssert(negotiated?.mChannelsPerFrame == 2, "selected channel count must be 2")
+    halAssert(negotiated?.mBitsPerChannel == 24, "should prefer 24-bit stereo over 16-bit by default")
+    halAssert(abs((negotiated?.mSampleRate ?? 0) - 48_000.0) < 1.0, "selected sample rate must be 48kHz")
+
+    // 2. 已是 2ch LPCM（如内置扬声器 / DP 2ch 屏）-> 返回 nil（零副作用）
+    let stereo24 = makeDesc(sr: 48_000, ch: 2, bits: 24)
+    halAssert(
+        CoreAudioPhysicalFormatSelector.selectPreferredStereoPhysicalFormat(
+            current: stereo24,
+            available: avail,
+            targetSampleRate: 48_000.0,
+            prefer16Bit: false
+        ) == nil,
+        "already-2ch LPCM device must remain untouched"
+    )
+
+    // 3. 遇 'stop' 兜底切 16-bit 重试时，应从 2ch 24-bit 切到 2ch 16-bit 48kHz LPCM
+    let fallback16 = CoreAudioPhysicalFormatSelector.selectPreferredStereoPhysicalFormat(
+        current: stereo24,
+        available: avail,
+        targetSampleRate: 48_000.0,
+        prefer16Bit: true
+    )
+    halAssert(fallback16?.mChannelsPerFrame == 2 && fallback16?.mBitsPerChannel == 16, "prefer16Bit fallback must pick 2ch 16-bit")
+
+    // 4. 若当前已是 2ch 16-bit，不再重复切换
+    let stereo16 = makeDesc(sr: 48_000, ch: 2, bits: 16)
+    let noOp = CoreAudioPhysicalFormatSelector.selectPreferredStereoPhysicalFormat(
+        current: stereo16,
+        available: [ranged(stereo16)],
+        targetSampleRate: 48_000.0,
+        prefer16Bit: true
+    )
+    halAssert(noOp == nil, "identical format must return nil")
+
+    print("  ✓ [HDMI 多声道物理流 2ch 协商] 8ch 24-bit HDMI 自动降维至 2ch 48kHz LPCM，2ch 设备零副作用且支持 16-bit 兜底")
 }

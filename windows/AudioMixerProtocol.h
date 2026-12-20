@@ -448,9 +448,52 @@ namespace AudioMixer
         std::string sessionKeyHex;
         std::vector<std::string> capabilities;
         std::string osVersion;
+        // 可选单向回握请求标记（旧版自动忽略）：对端缺失本端会话时置 true，收到后回发一次本端 0x40（requestReply=false），严格 1-RTT 收敛零循环
+        bool requestReply{ false };
 
         bool operator==(AudioSessionHelloPacket const&) const = default;
     };
+
+    struct PeerAudioHelloFingerprint
+    {
+        std::string sessionKeyHex;
+        uint16_t udpMediaPort{ 0 };
+        uint32_t hostShortId{ 0 };
+
+        bool operator==(PeerAudioHelloFingerprint const&) const = default;
+    };
+
+    inline constexpr uint64_t kAudioHelloSelfHealCooldownMs = 3000u;
+
+    // 收到对端 0x40 AudioSessionHello 时，判定是否应回发一次本端既有密钥 0x40（requestReply=false）
+    inline bool ShouldReplyToAudioSessionHello(
+        std::optional<PeerAudioHelloFingerprint> const& previous,
+        PeerAudioHelloFingerprint const& incoming,
+        bool incomingRequestReply) noexcept
+    {
+        if (incomingRequestReply)
+        {
+            return true;
+        }
+        if (!previous.has_value())
+        {
+            return true;
+        }
+        return *previous != incoming;
+    }
+
+    // 缺失对端音频会话时的运行期自愈限频门控（默认 3000ms 冷却）
+    inline bool ShouldSendSelfHealAudioHello(
+        uint64_t nowMs,
+        uint64_t lastAttemptMs,
+        uint64_t cooldownMs = kAudioHelloSelfHealCooldownMs) noexcept
+    {
+        if (lastAttemptMs == 0u)
+        {
+            return true;
+        }
+        return nowMs >= lastAttemptMs && (nowMs - lastAttemptMs) >= cooldownMs;
+    }
 
     struct AudioCatalogSyncPacket
     {
@@ -1178,6 +1221,10 @@ namespace AudioMixer
         for (auto const& c : pkt.capabilities) caps.push_back(Value(c));
         obj["capabilities"] = Value(std::move(caps));
         obj["osVersion"] = Value(pkt.osVersion);
+        if (pkt.requestReply)
+        {
+            obj["requestReply"] = Value(true);
+        }
         return Stringify(Value(std::move(obj)));
     }
 
@@ -1200,6 +1247,7 @@ namespace AudioMixer
             }
         }
         if (auto const* f = root->Get("osVersion")) pkt.osVersion = f->AsString();
+        if (auto const* f = root->Get("requestReply")) pkt.requestReply = f->AsBool(false);
         return pkt;
     }
 

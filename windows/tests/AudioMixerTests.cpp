@@ -2254,6 +2254,56 @@ namespace
         engine.Stop();
         EXPECT_TRUE(!engine.IsRunning());
     }
+
+    // 37. 0x40 AudioSessionHello 防丢失 1-RTT 回握、requestReply 编解码、自愈冷却与 HasPeerSession 闭环
+    void TestAudioSessionHelloAntiLossAndSelfHealPolicy()
+    {
+        // 1. JSON 编解码兼容：requestReply=false 不写冗余字段，requestReply=true 完整往返
+        AudioMixer::AudioSessionHelloPacket plain{};
+        plain.hostId = "win-uuid";
+        plain.hostShortId = 0xB2810686u;
+        plain.udpMediaPort = 49530u;
+        plain.sessionKeyHex = "00112233445566778899aabbccddeeff";
+        plain.capabilities = { "pcm16_5ms", "dtx", "aec3" };
+        plain.osVersion = "Windows";
+        plain.requestReply = false;
+        std::string const plainJson = AudioMixer::SerializeAudioSessionHello(plain);
+        EXPECT_TRUE(plainJson.find("requestReply") == std::string::npos);
+        auto parsedPlain = AudioMixer::ParseAudioSessionHello(plainJson);
+        EXPECT_TRUE(parsedPlain.has_value());
+        EXPECT_TRUE(!parsedPlain->requestReply);
+
+        AudioMixer::AudioSessionHelloPacket req = plain;
+        req.requestReply = true;
+        std::string const reqJson = AudioMixer::SerializeAudioSessionHello(req);
+        EXPECT_TRUE(reqJson.find("\"requestReply\":true") != std::string::npos);
+        auto parsedReq = AudioMixer::ParseAudioSessionHello(reqJson);
+        EXPECT_TRUE(parsedReq.has_value());
+        EXPECT_TRUE(parsedReq->requestReply);
+
+        // 2. 1-RTT 回握与零死循环收敛
+        AudioMixer::PeerAudioHelloFingerprint fp1{ "11111111111111111111111111111111", 49530u, 0x8C4C77CDu };
+        AudioMixer::PeerAudioHelloFingerprint fp2{ "22222222222222222222222222222222", 49530u, 0x8C4C77CDu };
+        EXPECT_TRUE(AudioMixer::ShouldReplyToAudioSessionHello(std::nullopt, fp1, false));
+        EXPECT_TRUE(!AudioMixer::ShouldReplyToAudioSessionHello(fp1, fp1, false));
+        EXPECT_TRUE(AudioMixer::ShouldReplyToAudioSessionHello(fp1, fp2, false));
+        EXPECT_TRUE(AudioMixer::ShouldReplyToAudioSessionHello(fp1, fp1, true));
+
+        // 3. 自愈 3000ms 冷却校验
+        EXPECT_TRUE(AudioMixer::ShouldSendSelfHealAudioHello(10000u, 0u));
+        EXPECT_TRUE(!AudioMixer::ShouldSendSelfHealAudioHello(12999u, 10000u));
+        EXPECT_TRUE(AudioMixer::ShouldSendSelfHealAudioHello(13000u, 10000u));
+
+        // 4. AudioMixerEngine::HasPeerSession 生命周期校验
+        AudioMixer::AudioMixerEngine engine;
+        EXPECT_TRUE(!engine.HasPeerSession("mac-peer"));
+        std::array<uint8_t, AudioMixer::kSessionKeyBytes> key{};
+        key.fill(0x3Cu);
+        engine.ConfigurePeerSession("mac-peer", 0x8C4C77CDu, "fe80::1%12", 49530u, key);
+        EXPECT_TRUE(engine.HasPeerSession("mac-peer"));
+        engine.RemovePeerSession("mac-peer");
+        EXPECT_TRUE(!engine.HasPeerSession("mac-peer"));
+    }
 } // namespace
 
 int main()
@@ -2295,6 +2345,7 @@ int main()
     RunTest("RustAudioSyncBridgeBackendAndRtContext", TestRustAudioSyncBridgeBackendAndRtContext);
     RunTest("Mda1Tag64InteroperabilityContract", TestMda1Tag64InteroperabilityContract);
     RunTest("AudioMixerEngineRustBackendAndCalibrationApi", TestAudioMixerEngineRustBackendAndCalibrationApi);
+    RunTest("AudioSessionHelloAntiLossAndSelfHealPolicy", TestAudioSessionHelloAntiLossAndSelfHealPolicy);
 
     std::cout << "Summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;
