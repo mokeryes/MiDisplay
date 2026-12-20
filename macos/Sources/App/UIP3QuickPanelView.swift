@@ -233,10 +233,15 @@ struct UIP3QuickPanelView: View {
 
         VStack(alignment: .leading, spacing: p.spaceRow) {
             // 1. Pinned Top: Header + fixed 3-Tab Bar (ALWAYS visible, never scrolled off)
-            VStack(alignment: .leading, spacing: p.spaceRow) {
-                topHeaderBar(palette: p)
-                tabBar(palette: p)
-            }
+            UIP3QuickPanelHeader(
+                selection: adapter.shellSession.activeTab,
+                onSelect: { adapter.selectQuickTab($0) },
+                onRefresh: { _ = adapter.send(.refresh) },
+                onOpenCenter: {
+                    onDismiss?()
+                    _ = adapter.openControlCenter(explicitRoute: nil, fromQuickPanel: true)
+                }
+            )
             .padding(.horizontal, p.spaceCard)
             .padding(.top, topPadding)
             .fixedSize(horizontal: false, vertical: true)
@@ -347,67 +352,6 @@ struct UIP3QuickPanelView: View {
         .padding(.horizontal, p.spaceCard)
         .padding(.vertical, 2)
         .frame(maxWidth: .infinity, alignment: .topLeading)
-    }
-
-    // MARK: - Shell-03 Top Header
-
-    private func topHeaderBar(palette p: UIThemePaletteBridge) -> some View {
-        HStack(alignment: .center, spacing: p.spaceInline) {
-            Text("MiDisplay")
-                .font(p.snapshot.common.typeBody.swiftUIFont(sizeOverride: 20, weightOverride: .bold))
-                .foregroundStyle(p.ink)
-                .lineLimit(1)
-                .accessibilityAddTraits(.isHeader)
-
-            Spacer(minLength: p.spaceInline)
-
-            HStack(spacing: 4) {
-                UIBaseActionButton(
-                    title: "刷新",
-                    systemImage: "arrow.clockwise",
-                    variant: .standard,
-                    usesFloatingMaterial: true,
-                    iconOnly: true,
-                    accessibilityHintText: "刷新所有显示器状态并保持当前选中屏幕"
-                ) {
-                    _ = adapter.send(.refresh)
-                }
-                .help("刷新")
-
-                UIBaseActionButton(
-                    title: "控制中心",
-                    systemImage: "gearshape",
-                    variant: .standard,
-                    usesFloatingMaterial: true,
-                    iconOnly: true,
-                    accessibilityHintText: "在独立窗口打开控制中心"
-                ) {
-                    onDismiss?()
-                    _ = adapter.openControlCenter(explicitRoute: nil, fromQuickPanel: true)
-                }
-                .help("打开控制中心")
-            }
-        }
-    }
-
-    // MARK: - Shell-03 Fixed 3-Tab Navigation (Always Visible)
-
-    private func tabBar(palette p: UIThemePaletteBridge) -> some View {
-        let items = UIP3Shell.QuickTab.allCases.map { tab in
-            UIBaseOptionItem(id: tab, title: tab.title, systemImage: tab.symbolName)
-        }
-        return UIBaseOptionGroup(
-            items: items,
-            mode: .single(
-                selected: adapter.shellSession.activeTab,
-                onSelect: { tab in
-                    adapter.selectQuickTab(tab)
-                }
-            ),
-            usesFloatingMaterial: true,
-            height: 40
-        )
-        .accessibilityLabel("快捷面板分区")
     }
 
     // MARK: - 屏幕 Tab (M1/M2 Full Quick Controls: Display-01..05, D01-D12, D18, D21)
@@ -1051,5 +995,82 @@ struct UIP3QuickPanelView: View {
             }
         }
         .padding(.top, 2)
+    }
+}
+
+/// Presentation-only header, shared by the panel, Dock window and native rendering check.
+struct UIP3QuickPanelHeader: View {
+    let selection: UIP3Shell.QuickTab
+    let onSelect: (UIP3Shell.QuickTab) -> Void
+    let onRefresh: () -> Void
+    let onOpenCenter: () -> Void
+    @Environment(\.uiTheme) private var theme
+
+    var body: some View {
+        let p = theme.palette
+        VStack(alignment: .leading, spacing: p.spaceRow) {
+            topHeaderBar(palette: p)
+            tabBar()
+        }
+    }
+
+    // MARK: - Shell-03 Top Header
+
+    private func topHeaderBar(palette p: UIThemePaletteBridge) -> some View {
+        HStack(alignment: .center, spacing: p.spaceInline) {
+            Text("MiDisplay")
+                .font(p.snapshot.common.typeBody.swiftUIFont(sizeOverride: 20, weightOverride: .bold))
+                .foregroundStyle(p.ink)
+                .lineLimit(1)
+                .accessibilityAddTraits(.isHeader)
+
+            Spacer(minLength: p.spaceInline)
+
+            HStack(spacing: 4) {
+                UIBaseActionButton(
+                    title: "刷新",
+                    systemImage: "arrow.clockwise",
+                    variant: .standard,
+                    usesFloatingMaterial: true,
+                    iconOnly: true,
+                    accessibilityHintText: "刷新所有显示器状态并保持当前选中屏幕"
+                ) {
+                    onRefresh()
+                }
+                .help("刷新")
+
+                UIBaseActionButton(
+                    title: "控制中心",
+                    systemImage: "gearshape",
+                    variant: .standard,
+                    usesFloatingMaterial: true,
+                    iconOnly: true,
+                    accessibilityHintText: "在独立窗口打开控制中心"
+                ) {
+                    onOpenCenter()
+                }
+                .help("打开控制中心")
+            }
+        }
+    }
+
+    // MARK: - Shell-03 Fixed 3-Tab Navigation (Always Visible)
+
+    private func tabBar() -> some View {
+        let items = UIP3Shell.QuickTab.allCases.map { tab in
+            UIBaseOptionItem(id: tab, title: tab.title, systemImage: tab.symbolName)
+        }
+        return UIBaseOptionGroup(
+            items: items,
+            mode: .single(
+                selected: selection,
+                onSelect: { tab in
+                    onSelect(tab)
+                }
+            ),
+            usesFloatingMaterial: true,
+            height: 40
+        )
+        .accessibilityLabel("快捷面板分区")
     }
 }

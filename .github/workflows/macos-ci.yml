@@ -5,6 +5,11 @@ name: macOS CI (manual fallback)
 # （或发版时运行 ./scripts/release-macos-local.sh）；仅在无本地 Mac 环境时手动触发本工作流兜底。
 on:
   workflow_dispatch:
+    inputs:
+      native_ui_review:
+        description: Render the native dual-theme controls using sample data
+        type: boolean
+        default: false
 
 concurrency:
   group: macos-ci-${{ github.ref }}
@@ -27,6 +32,19 @@ jobs:
           fi
           xcodebuild -version
           xcrun --sdk macosx --show-sdk-version
+
+      - name: Render SwiftUI controls and verify theme switching
+        if: inputs.native_ui_review
+        run: bash scripts/test-native-ui-macos.sh
+
+      - name: Upload native UI samples
+        if: inputs.native_ui_review && !cancelled()
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-ui-macos
+          path: build/native-ui-review/*.png
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Run macOS Core unit tests
         run: ./test.sh

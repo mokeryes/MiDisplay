@@ -1032,7 +1032,7 @@ private struct UIP3ThemeCenterPage: View {
 
 // MARK: - Shell-07 Theme Catalog Card & Built-In Vector Schematic Thumbnail
 
-private struct UIP5ThemeCatalogCard: View {
+struct UIP5ThemeCatalogCard: View {
     let card: UIP3Shell.ThemeCardMeta
     @ObservedObject var themeRuntime: UIP3ThemeRuntime
     let resolvedMode: UITheme.ResolvedMode
