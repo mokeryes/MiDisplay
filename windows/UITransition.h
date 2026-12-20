@@ -48,8 +48,8 @@ namespace UITransition
             unsigned bits = 0;
             if (mask.empty())
             {
-                // P4a default: M0 Shell (1) | M1 Display (2) | M2 Layout (4) = 7
-                bits = uiNewEnabled ? 7u : 0u;
+                // P4b default: M0 Shell (1) | M1 Display (2) | M2 Layout (4) | M3 Peer (8) | M4 Kvm (16) | M5 Clip/Files (32) = 63
+                bits = uiNewEnabled ? 63u : 0u;
             }
             else
             {

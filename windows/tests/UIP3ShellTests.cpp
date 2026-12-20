@@ -255,16 +255,35 @@ namespace
         auto def = Policy::Parse(L"", L"", L"", L"", L"");
         REQUIRE(!def.enabled && def.batches == 0 && !def.candidate);
 
-        // MIDISPLAY_UI_NEW=1 without mask -> enabled, batches = 7 (M0 | M1 | M2)
+        // MIDISPLAY_UI_NEW=1 without mask -> enabled, batches = 63 (M0 | M1 | M2 | M3 | M4 | M5)
         auto uiNew = Policy::Parse(L"", L"", L"", L"", L"1");
-        REQUIRE(uiNew.enabled && uiNew.batches == 7u && !uiNew.candidate);
+        REQUIRE(uiNew.enabled && uiNew.batches == 63u && !uiNew.candidate);
         REQUIRE(uiNew.Permits(Page::Home, 255u));
         REQUIRE(uiNew.Permits(Page::Theme, 255u));
         REQUIRE(uiNew.Permits(Page::Display, 255u));
         REQUIRE(uiNew.Permits(Page::Layout, 255u));
-        REQUIRE(!uiNew.Permits(Page::Peer, 255u));
+        REQUIRE(uiNew.Permits(Page::Peer, 255u));
+        REQUIRE(uiNew.Permits(Page::Kvm, 255u));
+        REQUIRE(uiNew.Permits(Page::Clip, 255u));
+        REQUIRE(uiNew.Permits(Page::Files, 255u));
+        REQUIRE(!uiNew.Permits(Page::Audio, 255u));
+        REQUIRE(!uiNew.Permits(Page::IO, 255u));
+        REQUIRE(!uiNew.Permits(Page::Startup, 255u));
 
-        // Explicit mask still disables M2 (3) or M1+M2 (1) independently
+        // Explicit mask still controls individual batches & rollback
+        auto p4aOnly = Policy::Parse(L"", L"", L"7", L"", L"1");
+        REQUIRE(p4aOnly.enabled && p4aOnly.batches == 7u);
+        REQUIRE(p4aOnly.Permits(Page::Layout, 255u));
+        REQUIRE(!p4aOnly.Permits(Page::Peer, 255u));
+        auto m3Only = Policy::Parse(L"", L"", L"11", L"", L"1");
+        REQUIRE(m3Only.Permits(Page::Peer, 255u) && !m3Only.Permits(Page::Layout, 255u) && !m3Only.Permits(Page::Kvm, 255u));
+        auto throughM4 = Policy::Parse(L"", L"", L"31", L"", L"1");
+        REQUIRE(throughM4.Permits(Page::Peer, 255u) && throughM4.Permits(Page::Kvm, 255u));
+        REQUIRE(!throughM4.Permits(Page::Clip, 255u) && !throughM4.Permits(Page::Files, 255u));
+        auto m3AndM5 = Policy::Parse(L"", L"", L"43", L"", L"1");
+        REQUIRE(m3AndM5.Permits(Page::Peer, 255u) && m3AndM5.Permits(Page::Clip, 255u) && m3AndM5.Permits(Page::Files, 255u));
+        REQUIRE(!m3AndM5.Permits(Page::Kvm, 255u));
+
         auto m01Only = Policy::Parse(L"", L"", L"3", L"", L"1");
         REQUIRE(m01Only.enabled && m01Only.batches == 3u);
         REQUIRE(m01Only.Permits(Page::Display, 255u));
@@ -275,16 +294,26 @@ namespace
         REQUIRE(!m0Only.Permits(Page::Display, 255u));
         REQUIRE(!m0Only.Permits(Page::Layout, 255u));
 
-        // ControlCenterNavState migration gate: Layout migrated when Batch 2 permitted & installed; Batches 3..7 unmigrated
+        // ControlCenterNavState migration gate: Batches 0..5 migrated when permitted & installed; Batches 6..7 unmigrated
         auto allBatches = Policy::Parse(L"", L"", L"255", L"1", L"1");
         REQUIRE(UIP3Shell::ControlCenterNavState::IsMigrated(Page::Layout, uiNew, 7u));
         REQUIRE(UIP3Shell::ControlCenterNavState::IsMigratedInP3(Page::Layout, uiNew, 7u));
         REQUIRE(!UIP3Shell::ControlCenterNavState::IsMigrated(Page::Layout, uiNew, 3u));
         REQUIRE(!UIP3Shell::ControlCenterNavState::IsMigrated(Page::Layout, m01Only, 7u));
-        REQUIRE(!UIP3Shell::ControlCenterNavState::IsMigrated(Page::Peer, allBatches, 255u));
-        REQUIRE(!UIP3Shell::ControlCenterNavState::IsMigrated(Page::Kvm, allBatches, 255u));
-        REQUIRE(!UIP3Shell::ControlCenterNavState::IsMigrated(Page::Files, allBatches, 255u));
+        REQUIRE(UIP3Shell::ControlCenterNavState::IsMigrated(Page::Peer, uiNew, 63u));
+        REQUIRE(UIP3Shell::ControlCenterNavState::IsMigrated(Page::Kvm, uiNew, 63u));
+        REQUIRE(UIP3Shell::ControlCenterNavState::IsMigrated(Page::Clip, uiNew, 63u));
+        REQUIRE(UIP3Shell::ControlCenterNavState::IsMigrated(Page::Files, uiNew, 63u));
+        REQUIRE(!UIP3Shell::ControlCenterNavState::IsMigrated(Page::Peer, p4aOnly, 255u));
+        REQUIRE(UIP3Shell::ControlCenterNavState::IsMigrated(Page::Peer, m3Only, 255u));
+        REQUIRE(!UIP3Shell::ControlCenterNavState::IsMigrated(Page::Kvm, m3Only, 255u));
+        REQUIRE(UIP3Shell::ControlCenterNavState::IsMigrated(Page::Kvm, throughM4, 255u));
+        REQUIRE(!UIP3Shell::ControlCenterNavState::IsMigrated(Page::Clip, throughM4, 255u));
+        REQUIRE(UIP3Shell::ControlCenterNavState::IsMigrated(Page::Clip, m3AndM5, 255u));
+        REQUIRE(UIP3Shell::ControlCenterNavState::IsMigrated(Page::Files, m3AndM5, 255u));
+        REQUIRE(!UIP3Shell::ControlCenterNavState::IsMigrated(Page::Kvm, m3AndM5, 255u));
         REQUIRE(!UIP3Shell::ControlCenterNavState::IsMigrated(Page::Audio, allBatches, 255u));
+        REQUIRE(!UIP3Shell::ControlCenterNavState::IsMigrated(Page::IO, allBatches, 255u));
         REQUIRE(!UIP3Shell::ControlCenterNavState::IsMigrated(Page::Startup, allBatches, 255u));
         REQUIRE(UIP3Shell::ControlCenterNavState::LegacyFallbackPane(Page::Peer) == Pane::Synergy);
 
@@ -304,7 +333,7 @@ namespace
         // Negotiate / Decode round-trip for UI_NEW
         auto wire = Negotiate(uiNew, Hello);
         auto decoded = Decode(wire);
-        REQUIRE(decoded.enabled && decoded.batches == 7u && !decoded.candidate);
+        REQUIRE(decoded.enabled && decoded.batches == 63u && !decoded.candidate);
 
         auto wireFull = Negotiate(uiNewFull, Hello);
         auto decodedFull = Decode(wireFull);
