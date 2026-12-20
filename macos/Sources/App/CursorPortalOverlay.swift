@@ -84,6 +84,58 @@ private final class CursorPortalHaloView: NSView {
     private static let inkLight = NSColor(srgbRed: 244.0 / 255.0, green: 244.0 / 255.0, blue: 247.0 / 255.0, alpha: 0.96)
     private static let titaniumLight = NSColor(srgbRed: 184.0 / 255.0, green: 184.0 / 255.0, blue: 192.0 / 255.0, alpha: 0.88)
 
+    /// Peer-07 只读主题采样：新 UI 激活时采样 P2 主题令牌，旧 UI 下 100% 沿用静态常量。
+    @MainActor
+    private struct ResolvedHaloColors {
+        let pillFill: NSColor
+        let specularRim: NSColor
+        let outerHairline: NSColor
+        let dividerHairline: NSColor
+        let badgeFill: NSColor
+        let signalDot: NSColor
+        let signalGlow: NSColor
+        let inkLight: NSColor
+        let titaniumLight: NSColor
+
+        static var current: ResolvedHaloColors {
+            guard let p = CursorPortalOverlayController.activeThemePalette else {
+                return ResolvedHaloColors(
+                    pillFill: CursorPortalHaloView.obsidianFill,
+                    specularRim: CursorPortalHaloView.specularRim,
+                    outerHairline: CursorPortalHaloView.outerHairline,
+                    dividerHairline: CursorPortalHaloView.dividerHairline,
+                    badgeFill: CursorPortalHaloView.badgeFill,
+                    signalDot: CursorPortalHaloView.glacierTealDot,
+                    signalGlow: CursorPortalHaloView.glacierTealGlow,
+                    inkLight: CursorPortalHaloView.inkLight,
+                    titaniumLight: CursorPortalHaloView.titaniumLight
+                )
+            }
+            let raw = p.snapshot.palette
+            let fill = p.isDark
+                ? raw.surface.nsColor.withAlphaComponent(0.92)
+                : raw.ink.nsColor.withAlphaComponent(0.88)
+            let primaryInk = p.isDark
+                ? raw.ink.nsColor.withAlphaComponent(0.96)
+                : raw.onSelected.nsColor.withAlphaComponent(0.96)
+            let secondaryInk = p.isDark
+                ? raw.secondary.nsColor.withAlphaComponent(0.90)
+                : raw.onSelected.nsColor.withAlphaComponent(0.76)
+            let positive = raw.positive.nsColor
+            return ResolvedHaloColors(
+                pillFill: fill,
+                specularRim: raw.rim.nsColor.withAlphaComponent(p.isDark ? 0.24 : 0.20),
+                outerHairline: raw.line.nsColor.withAlphaComponent(p.isHighContrast ? 0.85 : 0.48),
+                dividerHairline: primaryInk.withAlphaComponent(0.16),
+                badgeFill: primaryInk.withAlphaComponent(0.14),
+                signalDot: positive.withAlphaComponent(1.0),
+                signalGlow: positive.withAlphaComponent(0.55),
+                inkLight: primaryInk,
+                titaniumLight: secondaryInk
+            )
+        }
+    }
+
     func preferredSize() -> NSSize {
         switch style {
         case .armedDrag(let iconKind, let itemCount):
@@ -118,22 +170,23 @@ private final class CursorPortalHaloView: NSView {
         ]
     }
 
-    private static func countBadgeAttributes() -> [NSAttributedString.Key: Any] {
+    private static func countBadgeAttributes(color: NSColor = CursorPortalHaloView.inkLight) -> [NSAttributedString.Key: Any] {
         [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold),
-            .foregroundColor: Self.inkLight,
+            .foregroundColor: color,
         ]
     }
 
-    private static func pdfMicroAttributes() -> [NSAttributedString.Key: Any] {
+    private static func pdfMicroAttributes(color: NSColor = CursorPortalHaloView.obsidianFill) -> [NSAttributedString.Key: Any] {
         [
             .font: NSFont.monospacedSystemFont(ofSize: 5.0, weight: .bold),
-            .foregroundColor: Self.obsidianFill,
+            .foregroundColor: color,
         ]
     }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let colors = ResolvedHaloColors.current
         ctx.clear(bounds)
         ctx.setAllowsAntialiasing(true)
         ctx.setShouldAntialias(true)
@@ -147,13 +200,13 @@ private final class CursorPortalHaloView: NSView {
         ctx.saveGState()
         ctx.setShadow(offset: CGSize(width: 0, height: -2), blur: 6, color: NSColor.black.withAlphaComponent(0.32).cgColor)
         ctx.addPath(pillPath)
-        ctx.setFillColor(Self.obsidianFill.cgColor)
+        ctx.setFillColor(colors.pillFill.cgColor)
         ctx.fillPath()
         ctx.restoreGState()
 
         // 外缘极细暗边 + 内缘 1pt 镜面高光 Rim Light (#FFFFFF @ 18%)
         ctx.addPath(pillPath)
-        ctx.setStrokeColor(Self.outerHairline.cgColor)
+        ctx.setStrokeColor(colors.outerHairline.cgColor)
         ctx.setLineWidth(0.5)
         ctx.strokePath()
 
@@ -165,25 +218,25 @@ private final class CursorPortalHaloView: NSView {
             transform: nil
         )
         ctx.addPath(innerRimPath)
-        ctx.setStrokeColor(Self.specularRim.cgColor)
+        ctx.setStrokeColor(colors.specularRim.cgColor)
         ctx.setLineWidth(1.0)
         ctx.strokePath()
 
         let centerY = pillRect.midY
         switch style {
         case .armedDrag(let iconKind, let itemCount):
-            // 1. 方案 C 冰川青信号点
+            // 1. 信号点（旧 UI 沿用冰川青；新 UI 只读采样主题 positive 信号色）
             let dotCenter = CGPoint(x: pillRect.minX + 12.0, y: centerY)
-            drawSignalDot(in: ctx, center: dotCenter, color: Self.glacierTealDot, glowColor: Self.glacierTealGlow)
+            drawSignalDot(in: ctx, center: dotCenter, color: colors.signalDot, glowColor: colors.signalGlow)
 
             // 2. 紧凑单色矢量 ⇄ 跨屏箭头
             let glyphRect = CGRect(x: pillRect.minX + 20.0, y: centerY - 5.5, width: 16.0, height: 11.0)
-            drawBidirectionalCrossingGlyph(in: ctx, rect: glyphRect, color: Self.titaniumLight)
+            drawBidirectionalCrossingGlyph(in: ctx, rect: glyphRect, color: colors.titaniumLight)
 
             // 3. 1pt 垂直镜面微分割线
             let divX = pillRect.minX + 41.0
             ctx.saveGState()
-            ctx.setStrokeColor(Self.dividerHairline.cgColor)
+            ctx.setStrokeColor(colors.dividerHairline.cgColor)
             ctx.setLineWidth(1.0)
             ctx.move(to: CGPoint(x: divX, y: centerY - 6.0))
             ctx.addLine(to: CGPoint(x: divX, y: centerY + 6.0))
@@ -192,12 +245,12 @@ private final class CursorPortalHaloView: NSView {
 
             // 4. 双端统一 16×16 纯 CoreGraphics 矢量文件图标（10 类全覆盖）
             let iconRect = CGRect(x: pillRect.minX + 47.0, y: centerY - 8.0, width: 16.0, height: 16.0)
-            drawDragFileVectorIcon(iconKind, in: ctx, rect: iconRect)
+            drawDragFileVectorIcon(iconKind, in: ctx, rect: iconRect, colors: colors)
 
             // 5. 多项目等宽数字角标（×N）
             if iconKind == .multi || itemCount > 1 {
                 let badgeText = Self.formatDragCountBadge(itemCount)
-                let attrs = Self.countBadgeAttributes()
+                let attrs = Self.countBadgeAttributes(color: colors.inkLight)
                 let attrStr = NSAttributedString(string: badgeText, attributes: attrs)
                 let textSize = attrStr.size()
                 let badgeWidth = ceil(max(22.0, textSize.width + 9.0))
@@ -216,7 +269,7 @@ private final class CursorPortalHaloView: NSView {
                 )
                 ctx.saveGState()
                 ctx.addPath(badgePath)
-                ctx.setFillColor(Self.badgeFill.cgColor)
+                ctx.setFillColor(colors.badgeFill.cgColor)
                 ctx.fillPath()
                 ctx.restoreGState()
 
@@ -229,21 +282,21 @@ private final class CursorPortalHaloView: NSView {
 
         case .armedDragUnsupported:
             let dotCenter = CGPoint(x: pillRect.minX + 12.0, y: centerY)
-            drawSignalDot(in: ctx, center: dotCenter, color: Self.titaniumLight)
+            drawSignalDot(in: ctx, center: dotCenter, color: colors.titaniumLight)
 
             let glyphRect = CGRect(x: pillRect.minX + 20.0, y: centerY - 5.5, width: 16.0, height: 11.0)
-            drawBidirectionalCrossingGlyph(in: ctx, rect: glyphRect, color: Self.titaniumLight)
+            drawBidirectionalCrossingGlyph(in: ctx, rect: glyphRect, color: colors.titaniumLight)
 
             let divX = pillRect.minX + 40.5
             ctx.saveGState()
-            ctx.setStrokeColor(Self.dividerHairline.cgColor)
+            ctx.setStrokeColor(colors.dividerHairline.cgColor)
             ctx.setLineWidth(1.0)
             ctx.move(to: CGPoint(x: divX, y: centerY - 5.5))
             ctx.addLine(to: CGPoint(x: divX, y: centerY + 5.5))
             ctx.strokePath()
             ctx.restoreGState()
 
-            let attrs = Self.labelAttributes(color: Self.titaniumLight)
+            let attrs = Self.labelAttributes(color: colors.titaniumLight)
             let attrStr = NSAttributedString(string: "暂不支持云端项", attributes: attrs)
             let textSize = attrStr.size()
             attrStr.draw(at: CGPoint(x: divX + 6.0, y: centerY - textSize.height / 2.0 - 0.5))
@@ -305,10 +358,15 @@ private final class CursorPortalHaloView: NSView {
 
     // MARK: - 双端统一 10 类 16×16 纯 CoreGraphics 矢量图标（零蓝色、零 Emoji、零系统异构图标）
 
-    private func drawDragFileVectorIcon(_ kind: DragFileIconKind, in ctx: CGContext, rect: CGRect) {
+    private func drawDragFileVectorIcon(
+        _ kind: DragFileIconKind,
+        in ctx: CGContext,
+        rect: CGRect,
+        colors: ResolvedHaloColors
+    ) {
         ctx.saveGState()
-        ctx.setStrokeColor(Self.inkLight.cgColor)
-        ctx.setFillColor(Self.inkLight.cgColor)
+        ctx.setStrokeColor(colors.inkLight.cgColor)
+        ctx.setFillColor(colors.inkLight.cgColor)
         ctx.setLineWidth(1.25)
         ctx.setLineCap(.round)
         ctx.setLineJoin(.round)
@@ -317,7 +375,7 @@ private final class CursorPortalHaloView: NSView {
         case .folder:
             drawFolderIcon(in: ctx, rect: rect)
         case .multi:
-            drawMultiStackIcon(in: ctx, rect: rect)
+            drawMultiStackIcon(in: ctx, rect: rect, secondaryColor: colors.titaniumLight)
         case .image:
             drawImageIcon(in: ctx, rect: rect)
         case .video:
@@ -327,7 +385,7 @@ private final class CursorPortalHaloView: NSView {
         case .archive:
             drawArchiveIcon(in: ctx, rect: rect)
         case .pdf:
-            drawPdfIcon(in: ctx, rect: rect)
+            drawPdfIcon(in: ctx, rect: rect, pillFill: colors.pillFill)
         case .doc:
             drawDocIcon(in: ctx, rect: rect)
         case .code:
@@ -367,10 +425,10 @@ private final class CursorPortalHaloView: NSView {
     }
 
     /// 2. multi：错落叠放双文档轮廓
-    private func drawMultiStackIcon(in ctx: CGContext, rect: CGRect) {
+    private func drawMultiStackIcon(in ctx: CGContext, rect: CGRect, secondaryColor: NSColor) {
         // 后层偏移纸张（低一阶亮度）
         ctx.saveGState()
-        ctx.setStrokeColor(Self.titaniumLight.cgColor)
+        ctx.setStrokeColor(secondaryColor.cgColor)
         ctx.setLineWidth(1.1)
         let backPath = CGMutablePath()
         backPath.move(to: CGPoint(x: rect.minX + 4.5, y: rect.maxY - 1.5))
@@ -461,7 +519,7 @@ private final class CursorPortalHaloView: NSView {
     }
 
     /// 7. pdf：折角文档 + 醒目单色反白 PDF 徽带
-    private func drawPdfIcon(in ctx: CGContext, rect: CGRect) {
+    private func drawPdfIcon(in ctx: CGContext, rect: CGRect, pillFill: NSColor) {
         let sheet = CGRect(x: rect.minX + 2.2, y: rect.minY + 1.0, width: 11.6, height: 14.0)
         drawFoldedSheet(in: ctx, rect: sheet, fold: 3.4)
 
@@ -470,7 +528,7 @@ private final class CursorPortalHaloView: NSView {
         ctx.addPath(bandPath)
         ctx.fillPath()
 
-        let pdfStr = NSAttributedString(string: "PDF", attributes: Self.pdfMicroAttributes())
+        let pdfStr = NSAttributedString(string: "PDF", attributes: Self.pdfMicroAttributes(color: pillFill))
         let sz = pdfStr.size()
         pdfStr.draw(at: CGPoint(x: band.midX - sz.width / 2.0, y: band.midY - sz.height / 2.0))
     }
@@ -591,8 +649,51 @@ private final class EdgePortalSeamView: NSView {
     private static let tStopDarkBacking = NSColor(srgbRed: 12.0 / 255.0, green: 14.0 / 255.0, blue: 18.0 / 255.0, alpha: 0.55)
     private static let tStopBright = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 1.0)
 
+    /// Peer-07 只读主题采样：新 UI 激活时采样 P2 主题正信号/单色令牌，旧 UI 下 100% 沿用静态常量。
+    @MainActor
+    private struct ResolvedSeamColors {
+        let glow0: NSColor
+        let glow1: NSColor
+        let glow2: NSColor
+        let glowClear: NSColor
+        let rail: NSColor
+        let core: NSColor
+        let tStopBacking: NSColor
+        let tStopBright: NSColor
+
+        static var current: ResolvedSeamColors {
+            guard let p = CursorPortalOverlayController.activeThemePalette else {
+                return ResolvedSeamColors(
+                    glow0: EdgePortalSeamView.tealGlow0,
+                    glow1: EdgePortalSeamView.tealGlow1,
+                    glow2: EdgePortalSeamView.tealGlow2,
+                    glowClear: EdgePortalSeamView.tealGlowClear,
+                    rail: EdgePortalSeamView.tealRailNormal,
+                    core: EdgePortalSeamView.iceCoreNormal,
+                    tStopBacking: EdgePortalSeamView.tStopDarkBacking,
+                    tStopBright: EdgePortalSeamView.tStopBright
+                )
+            }
+            let raw = p.snapshot.palette
+            let positive = raw.positive.nsColor
+            let backing = raw.ink.nsColor.withAlphaComponent(0.55)
+            let core = raw.rim.nsColor.withAlphaComponent(0.94)
+            return ResolvedSeamColors(
+                glow0: positive.withAlphaComponent(0.46),
+                glow1: positive.withAlphaComponent(0.14),
+                glow2: positive.withAlphaComponent(0.035),
+                glowClear: positive.withAlphaComponent(0.0),
+                rail: positive.withAlphaComponent(0.96),
+                core: core,
+                tStopBacking: backing,
+                tStopBright: positive.withAlphaComponent(1.0)
+            )
+        }
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let colors = ResolvedSeamColors.current
         ctx.clear(bounds)
         ctx.setAllowsAntialiasing(true)
         ctx.setShouldAntialias(true)
@@ -604,12 +705,12 @@ private final class EdgePortalSeamView: NSView {
         let length = end - start
         guard length > 0.5 else { return }
 
-        // 1. 4-stop 指数感高斯内晕（深度 38.0pt，#2AA89A，stops 0.00→0.46, 0.32→0.14, 0.70→0.035, 1.00→0.00）
+        // 1. 4-stop 指数感高斯内晕（深度 38.0pt，stops 0.00→0.46, 0.32→0.14, 0.70→0.035, 1.00→0.00）
         let glowRect = segmentRect(edge: edge, start: start, length: length, depth: Self.tealGlowDepth)
         if let space = CGColorSpace(name: CGColorSpace.sRGB),
            let gradient = CGGradient(
                colorsSpace: space,
-               colors: [Self.tealGlow0.cgColor, Self.tealGlow1.cgColor, Self.tealGlow2.cgColor, Self.tealGlowClear.cgColor] as CFArray,
+               colors: [colors.glow0.cgColor, colors.glow1.cgColor, colors.glow2.cgColor, colors.glowClear.cgColor] as CFArray,
                locations: [0.0, 0.32, 0.70, 1.0]
            ) {
             let (gradStart, gradEnd) = gradientPoints(for: edge, in: glowRect)
@@ -619,12 +720,12 @@ private final class EdgePortalSeamView: NSView {
             ctx.restoreGState()
         }
 
-        // 2. 冰川青主轨（深度 5.0pt，#2AA89A @ 0.96）
+        // 2. 主轨（深度 5.0pt）
         let railRect = segmentRect(edge: edge, start: start, length: length, depth: Self.tealRailThickness)
-        ctx.setFillColor(Self.tealRailNormal.cgColor)
+        ctx.setFillColor(colors.rail.cgColor)
         ctx.fill(railRect)
 
-        // 3. 中央光学冰白亮芯（深度 1.5pt，居中 inset = 1.75pt，#ECFEFF @ 0.94）
+        // 3. 中央光学亮芯（深度 1.5pt，居中 inset = 1.75pt）
         let coreRect = centeredFilamentRect(
             edge: edge,
             start: start,
@@ -632,11 +733,11 @@ private final class EdgePortalSeamView: NSView {
             railDepth: Self.tealRailThickness,
             coreDepth: Self.tealCoreThickness
         )
-        ctx.setFillColor(Self.iceCoreNormal.cgColor)
+        ctx.setFillColor(colors.core.cgColor)
         ctx.fill(coreRect)
 
-        // 4. 建筑制图 T 形端点止点（5.0 + 14.0 = 19.0pt 内伸主干 + 内端 ±3.5pt 横帽；先 3.2pt 暗衬底再 1.5pt 亮冰川青）
-        drawArchitecturalTStops(in: ctx, edge: edge, start: start, end: end)
+        // 4. 建筑制图 T 形端点止点（5.0 + 14.0 = 19.0pt 内伸主干 + 内端 ±3.5pt 横帽）
+        drawArchitecturalTStops(in: ctx, edge: edge, start: start, end: end, colors: colors)
     }
 
     private func segmentRect(edge: PeerScreenEdge, start: CGFloat, length: CGFloat, depth: CGFloat) -> CGRect {
@@ -686,7 +787,13 @@ private final class EdgePortalSeamView: NSView {
         }
     }
 
-    private func drawArchitecturalTStops(in ctx: CGContext, edge: PeerScreenEdge, start: CGFloat, end: CGFloat) {
+    private func drawArchitecturalTStops(
+        in ctx: CGContext,
+        edge: PeerScreenEdge,
+        start: CGFloat,
+        end: CGFloat,
+        colors: ResolvedSeamColors
+    ) {
         let w = bounds.width
         let h = bounds.height
         let availableDepth = edge.isVerticalBoundary ? w : h
@@ -729,8 +836,8 @@ private final class EdgePortalSeamView: NSView {
                 capEnd = CGPoint(x: min(w - 1.0, pos + capHalf), y: h - totalReach)
             }
 
-            // 暗衬底 3.2pt (#0C0E12 @ 0.55)
-            ctx.setStrokeColor(Self.tStopDarkBacking.cgColor)
+            // 暗衬底 3.2pt
+            ctx.setStrokeColor(colors.tStopBacking.cgColor)
             ctx.setLineWidth(3.2)
             ctx.move(to: stemStart)
             ctx.addLine(to: stemEnd)
@@ -738,8 +845,8 @@ private final class EdgePortalSeamView: NSView {
             ctx.addLine(to: capEnd)
             ctx.strokePath()
 
-            // 亮冰川青 1.5pt (#5EEAD4 @ 1.0)
-            ctx.setStrokeColor(Self.tStopBright.cgColor)
+            // 亮信号色 1.5pt
+            ctx.setStrokeColor(colors.tStopBright.cgColor)
             ctx.setLineWidth(1.5)
             ctx.move(to: stemStart)
             ctx.addLine(to: stemEnd)
@@ -756,6 +863,28 @@ private final class EdgePortalSeamView: NSView {
 
 @MainActor
 final class CursorPortalOverlayController {
+    private final class WeakOverlayBox {
+        weak var value: CursorPortalOverlayController?
+        init(_ value: CursorPortalOverlayController) { self.value = value }
+    }
+
+    private static var liveInstances: [WeakOverlayBox] = []
+
+    /// Peer-07 只读主题色板：新 UI 激活时由 `UITransitionAdapter` 同步；旧 UI 保持 `nil`（零行为改动）。
+    static var activeThemePalette: UIThemePaletteBridge? = nil {
+        didSet {
+            liveInstances.removeAll { $0.value == nil }
+            for box in liveInstances {
+                box.value?.refreshThemeVisuals()
+            }
+        }
+    }
+
+    private func refreshThemeVisuals() {
+        haloView?.needsDisplay = true
+        edgeGlowView?.needsDisplay = true
+    }
+
     enum DragOverlayState: Equatable {
         case none
         case fileDrag(iconKind: DragFileIconKind, itemCount: Int)
@@ -795,6 +924,8 @@ final class CursorPortalOverlayController {
     }
 
     init() {
+        Self.liveInstances.removeAll { $0.value == nil }
+        Self.liveInstances.append(WeakOverlayBox(self))
         refreshMainDisplayHeight()
         screenParametersObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,

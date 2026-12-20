@@ -710,71 +710,96 @@ struct UIP3QuickPanelView: View {
         }
     }
 
-    // MARK: - 协同 Tab (P3 Shell Read-Only Summary)
+    // MARK: - 协同 Tab (P4b M3/M4/M5 Quick Synergy Controls: Peer-02, Peer-04, File-01, File-02, File-05/06)
 
     private func synergyTabContent(palette p: UIThemePaletteBridge) -> some View {
-        let peerConnected = summary.connected
-        let peerName = state.peerLink.pairedPeer?.peerHostName ?? "未配对设备"
-        let kvmStateText: String = {
-            if state.kvmCursorLockedOnPeer {
-                return "光标已锁定"
-            }
-            if state.kvmCrossingActive {
-                return "跨屏已激活"
-            }
-            return peerConnected ? "待命" : "未连接"
-        }()
+        let transferSummary = adapter.transferQueueSummary()
 
-        return UIBaseGroup(
-            title: "多机协同状态",
-            subtitle: "只读摘要 · 完整操作在控制中心"
-        ) {
-            VStack(alignment: .leading, spacing: p.spaceRow) {
-                HStack(spacing: p.spaceInline) {
-                    UIBaseStatusReadout(
-                        title: "协同连接",
-                        valueText: peerConnected ? "已连接" : "未连接",
-                        status: peerConnected ? .positive : .normal,
-                        reason: peerName,
-                        prominentNumber: false
-                    )
-                    UIBaseStatusReadout(
-                        title: "键鼠跨屏",
-                        valueText: kvmStateText,
-                        status: state.kvmCrossingActive ? .positive : .normal,
-                        reason: "传输队列 \(summary.transfers) 项",
-                        prominentNumber: false
+        return VStack(alignment: .leading, spacing: p.spaceRow) {
+            // 1. Peer-02: 当前连接摘要（含鼠标回报率小字）+ 待审批仅跳转提示（绝不在快捷面板直接审批）
+            UIP4QuickPeerSummaryCard(state: state, adapter: adapter) {
+                onDismiss?()
+                _ = adapter.navigate(
+                    to: UITransition.Route(page: .peer),
+                    fromQuickPanel: true
+                )
+            }
+
+            // 2. Peer-04: 跨屏五态状态与锁定/收回恢复控制
+            UIP4KvmSessionControlCard(state: state, adapter: adapter, compact: true)
+
+            // 3. File-01: 单一剪贴板与文件共享开关
+            UIP4ClipboardShareSwitchCard(
+                state: state,
+                adapter: adapter,
+                isReadOnlySummary: false,
+                compact: true
+            )
+
+            // 4. File-02: 待粘贴远程文件索引条（无索引自动隐藏）
+            UIP4ArmedFileIndexBanner(state: state, adapter: adapter, compact: true)
+
+            // 5. File-05 / File-06: 活跃并行传输任务列表（逐项暂停/继续/取消/定位，走 TransferActionGuard）
+            if !transferSummary.tasks.isEmpty || adapter.transferGuardNotice != nil {
+                UIP4TransferQueueCard(state: state, adapter: adapter, compact: true)
+            } else {
+                UIBaseSettingsRow(
+                    title: "并行文件传输队列",
+                    summary: "当前无活跃传输任务 · 点击管理接收目录与拖放说明",
+                    systemImage: "arrow.up.arrow.down.circle",
+                    isNavigable: true,
+                    onOpen: {
+                        onDismiss?()
+                        _ = adapter.navigate(
+                            to: UITransition.Route(page: .files),
+                            fromQuickPanel: true
+                        )
+                    }
+                )
+            }
+
+            // 6. 底部快捷入口：直达 .peer / .kvm / .files
+            HStack(spacing: p.spaceInline) {
+                UIBaseActionButton(
+                    title: "设备与连接",
+                    systemImage: "rectangle.connected.to.line.below",
+                    variant: .standard,
+                    compact: true,
+                    accessibilityHintText: "前往控制中心设备与连接页"
+                ) {
+                    onDismiss?()
+                    _ = adapter.navigate(
+                        to: UITransition.Route(page: .peer),
+                        fromQuickPanel: true
                     )
                 }
 
-                HStack(spacing: p.spaceInline) {
-                    UIBaseActionButton(
-                        title: "打开排列与校准",
-                        systemImage: "rectangle.on.rectangle.angled",
-                        variant: .outlined,
-                        compact: false,
-                        accessibilityHintText: "前往控制中心的排列与校准页面"
-                    ) {
-                        onDismiss?()
-                        _ = adapter.navigate(
-                            to: UITransition.Route(page: .layout),
-                            fromQuickPanel: true
-                        )
-                    }
+                UIBaseActionButton(
+                    title: "键鼠共享",
+                    systemImage: "cursorarrow.and.square.on.square.dashed",
+                    variant: .standard,
+                    compact: true,
+                    accessibilityHintText: "前往控制中心键鼠共享页"
+                ) {
+                    onDismiss?()
+                    _ = adapter.navigate(
+                        to: UITransition.Route(page: .kvm),
+                        fromQuickPanel: true
+                    )
+                }
 
-                    UIBaseActionButton(
-                        title: "打开多机协同",
-                        systemImage: "rectangle.connected.to.line.below",
-                        variant: .prominent,
-                        compact: false,
-                        accessibilityHintText: "前往控制中心的多机协同页面"
-                    ) {
-                        onDismiss?()
-                        _ = adapter.navigate(
-                            to: UITransition.Route(page: .peer),
-                            fromQuickPanel: true
-                        )
-                    }
+                UIBaseActionButton(
+                    title: "文件传输",
+                    systemImage: "arrow.up.arrow.down.circle",
+                    variant: .standard,
+                    compact: true,
+                    accessibilityHintText: "前往控制中心文件传输页"
+                ) {
+                    onDismiss?()
+                    _ = adapter.navigate(
+                        to: UITransition.Route(page: .files),
+                        fromQuickPanel: true
+                    )
                 }
             }
         }

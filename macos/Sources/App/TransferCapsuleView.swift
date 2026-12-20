@@ -12,6 +12,8 @@ private final class TransferCapsulePanel: NSPanel {
 final class TransferCapsuleModel: ObservableObject {
     @Published var snapshots: [TransferProgressSnapshot] = []
     @Published var flashPulse: Bool = false
+    /// File-07 只读主题上下文：新 UI 激活时同步 P2 `UIThemeRenderContext`；旧 UI 保持 `nil`。
+    @Published var themeContext: UIThemeRenderContext? = nil
 }
 
 /// 胶囊行内圆形微操按钮（带清晰 hover 反馈与 Tooltip）
@@ -111,54 +113,383 @@ struct TransferCapsuleView: View {
     static let shadowInset: CGFloat = 14
 
     var body: some View {
+        if let themeContext = model.themeContext {
+            themedBody(context: themeContext)
+                .environment(\.uiTheme, themeContext)
+        } else {
+            legacyBody
+        }
+    }
+
+    private var legacyBody: some View {
         let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
         let visibleSnapshots = Array(model.snapshots.prefix(Self.maxVisibleRows))
         let overflowCount = max(0, model.snapshots.count - Self.maxVisibleRows)
 
-        if !visibleSnapshots.isEmpty {
-            let hasFallbackNotice = visibleSnapshots.contains { $0.isDropFallbackToDefault && $0.phase == .completed }
-            let width = hasFallbackNotice ? Self.fallbackCapsuleWidth : Self.capsuleWidth
-            let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        return Group {
+            if !visibleSnapshots.isEmpty {
+                let hasFallbackNotice = visibleSnapshots.contains { $0.isDropFallbackToDefault && $0.phase == .completed }
+                let width = hasFallbackNotice ? Self.fallbackCapsuleWidth : Self.capsuleWidth
+                let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
 
-            FloatingHudSurface(cornerRadius: 18) {
+                FloatingHudSurface(cornerRadius: 18) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(visibleSnapshots.enumerated()), id: \.element.transferId) { index, snap in
+                            if index > 0 {
+                                Rectangle()
+                                    .fill(p.hairline)
+                                    .frame(height: 1)
+                                    .padding(.horizontal, 12)
+                            }
+                            capsuleRow(snap, p: p)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 10)
+                        }
+
+                        if overflowCount > 0 {
+                            Rectangle()
+                                .fill(p.hairline)
+                                .frame(height: 1)
+                            CapsuleOverflowFooter(overflowCount: overflowCount, onOpenPanel: onOpenPanel)
+                        }
+                    }
+                    .frame(width: width, alignment: .leading)
+                    .clipShape(shape)
+                }
+                .overlay {
+                    if model.flashPulse {
+                        shape
+                            .strokeBorder(p.jade.opacity(0.65), lineWidth: 1.5)
+                            .allowsHitTesting(false)
+                    } else if hasFallbackNotice && visibleSnapshots.count == 1 {
+                        shape
+                            .strokeBorder(p.amber.opacity(0.48), lineWidth: 1.0)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .padding(Self.shadowInset)
+            } else {
+                Color.clear.frame(width: 1, height: 1)
+            }
+        }
+    }
+
+    // MARK: - File-07 P2 主题只读渲染（平面进度条，严禁凹凸阴影，点击查看全部路由至控制中心 .files）
+
+    private func themedBody(context: UIThemeRenderContext) -> some View {
+        let p = context.palette
+        let visibleSnapshots = Array(model.snapshots.prefix(Self.maxVisibleRows))
+        let overflowCount = max(0, model.snapshots.count - Self.maxVisibleRows)
+
+        return Group {
+            if !visibleSnapshots.isEmpty {
+                let hasFallbackNotice = visibleSnapshots.contains { $0.isDropFallbackToDefault && $0.phase == .completed }
+                let width = hasFallbackNotice ? Self.fallbackCapsuleWidth : Self.capsuleWidth
+                let radius: CGFloat = min(18, p.radiusCard)
+                let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(visibleSnapshots.enumerated()), id: \.element.transferId) { index, snap in
                         if index > 0 {
                             Rectangle()
-                                .fill(p.hairline)
-                                .frame(height: 1)
+                                .fill(p.effectiveContourColor)
+                                .frame(height: max(0.5, p.effectiveContourWidth))
                                 .padding(.horizontal, 12)
                         }
-                        capsuleRow(snap, p: p)
+                        themedCapsuleRow(snap, p: p)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 10)
                     }
 
                     if overflowCount > 0 {
                         Rectangle()
-                            .fill(p.hairline)
-                            .frame(height: 1)
-                        CapsuleOverflowFooter(overflowCount: overflowCount, onOpenPanel: onOpenPanel)
+                            .fill(p.effectiveContourColor)
+                            .frame(height: max(0.5, p.effectiveContourWidth))
+                        Button(action: onOpenPanel) {
+                            HStack(spacing: 6) {
+                                Text("+\(overflowCount) 项传输中 · 查看全部")
+                                    .font(p.snapshot.common.typeCaption.swiftUIFont(sizeOverride: 10.5, weightOverride: .semibold, forceTabular: true))
+                                    .foregroundStyle(p.secondary)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(p.secondary)
+                            }
+                            .padding(.horizontal, 12)
+                            .frame(height: Self.overflowFooterHeight)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("打开控制中心文件传输页查看全部任务")
                     }
                 }
                 .frame(width: width, alignment: .leading)
+                .background {
+                    shape.fill(p.surface)
+                }
                 .clipShape(shape)
+                .overlay {
+                    shape.strokeBorder(
+                        model.flashPulse
+                            ? p.positive.opacity(0.75)
+                            : ((hasFallbackNotice && visibleSnapshots.count == 1) ? p.warning.opacity(0.60) : p.effectiveContourColor),
+                        lineWidth: model.flashPulse ? 1.5 : max(0.85, p.effectiveContourWidth)
+                    )
+                    .allowsHitTesting(false)
+                }
+                .shadow(
+                    color: (p.shadowsEnabled && !p.isHybridNeumorphism) ? p.shadow : .clear,
+                    radius: (p.shadowsEnabled && !p.isHybridNeumorphism) ? 12 : 0,
+                    x: 0,
+                    y: (p.shadowsEnabled && !p.isHybridNeumorphism) ? 5 : 0
+                )
+                .padding(Self.shadowInset)
+            } else {
+                Color.clear.frame(width: 1, height: 1)
             }
-            .overlay {
-                if model.flashPulse {
-                    shape
-                        .strokeBorder(p.jade.opacity(0.65), lineWidth: 1.5)
-                        .allowsHitTesting(false)
-                } else if hasFallbackNotice && visibleSnapshots.count == 1 {
-                    shape
-                        .strokeBorder(p.amber.opacity(0.48), lineWidth: 1.0)
-                        .allowsHitTesting(false)
+        }
+    }
+
+    @ViewBuilder
+    private func themedCapsuleRow(_ snap: TransferProgressSnapshot, p: UIThemePaletteBridge) -> some View {
+        switch snap.phase {
+        case .preparing, .active:
+            themedActiveOrPausedRow(snap, isPaused: false, p: p)
+        case .paused:
+            themedActiveOrPausedRow(snap, isPaused: true, p: p)
+        case .completed:
+            themedCompletedRow(snap, p: p)
+        case .failed(let message):
+            themedErrorRow(snap, message: message, p: p)
+        case .cancelled:
+            EmptyView()
+        }
+    }
+
+    private func themedActiveOrPausedRow(
+        _ snap: TransferProgressSnapshot,
+        isPaused: Bool,
+        p: UIThemePaletteBridge
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 8) {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(p.tile)
+                    .frame(width: 26, height: 26)
+                    .overlay {
+                        Image(systemName: snap.direction == .receiving ? "arrow.down.doc" : "arrow.up.doc")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(isPaused ? p.secondary : p.ink)
+                    }
+
+                VStack(alignment: .leading, spacing: 1.5) {
+                    HStack(spacing: 6) {
+                        Text(snap.displayTitleWithCount)
+                            .font(p.snapshot.common.typeBody.swiftUIFont(sizeOverride: 12.5, weightOverride: .semibold))
+                            .foregroundStyle(p.ink)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 4)
+                        if snap.manifestFinal {
+                            Text("\(snap.percentageInt)%")
+                                .font(p.snapshot.common.typeNumber.swiftUIFont(sizeOverride: 11.5, weightOverride: .bold, forceTabular: true))
+                                .foregroundStyle(isPaused ? p.warningText : p.ink)
+                        }
+                    }
+
+                    HStack(spacing: 5) {
+                        if isPaused {
+                            Text("已暂停 · \(snap.sizeSummaryText)")
+                                .font(p.snapshot.common.typeCaption.swiftUIFont(sizeOverride: 10.5, weightOverride: .medium, forceTabular: true))
+                                .foregroundStyle(p.warningText)
+                                .lineLimit(1)
+                        } else {
+                            Text(snap.sizeSummaryText)
+                                .font(p.snapshot.common.typeCaption.swiftUIFont(sizeOverride: 10.5, weightOverride: .medium, forceTabular: true))
+                                .foregroundStyle(p.secondary)
+                                .lineLimit(1)
+                            if let speed = snap.speedText {
+                                Text("· \(speed)")
+                                    .font(p.snapshot.common.typeCaption.swiftUIFont(sizeOverride: 10.5, weightOverride: .medium, forceTabular: true))
+                                    .foregroundStyle(p.secondary)
+                                    .lineLimit(1)
+                            }
+                            if let eta = snap.etaText {
+                                Text("· \(eta)")
+                                    .font(p.snapshot.common.typeCaption.swiftUIFont(sizeOverride: 10.5, weightOverride: .medium, forceTabular: true))
+                                    .foregroundStyle(p.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                    .lineLimit(1)
+                }
+
+                HStack(spacing: 5) {
+                    themedCircleButton(
+                        systemImage: isPaused ? "play.fill" : "pause.fill",
+                        helpText: isPaused ? "继续传输" : "暂停传输",
+                        p: p
+                    ) {
+                        if isPaused { onResume(snap.transferId) } else { onPause(snap.transferId) }
+                    }
+                    themedCircleButton(
+                        systemImage: "xmark",
+                        helpText: "取消传输",
+                        p: p
+                    ) {
+                        onCancel(snap.transferId)
+                    }
                 }
             }
-            .padding(Self.shadowInset)
-        } else {
-            Color.clear.frame(width: 1, height: 1)
+
+            // Strictly FLAT linear progress bar (Base-11 compliant: zero shadows, zero bevels, zero slider thumb)
+            GeometryReader { geo in
+                let barColor: Color = isPaused ? p.warning : p.positive
+                let fraction = min(max(snap.fraction, 0), 1)
+                let fillWidth = snap.manifestFinal
+                    ? max(fraction > 0 ? 4 : 0, geo.size.width * CGFloat(fraction))
+                    : max(24, geo.size.width * 0.28)
+                ZStack(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(p.tile)
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(barColor)
+                        .frame(width: fillWidth)
+                }
+            }
+            .frame(height: 4)
         }
+    }
+
+    private func themedCompletedRow(_ snap: TransferProgressSnapshot, p: UIThemePaletteBridge) -> some View {
+        let isFallback = snap.isDropFallbackToDefault
+        let titleText = isFallback
+            ? (snap.fallbackNoticeTitle ?? "未识别落点目录，已存至默认目录")
+            : (snap.direction == .receiving ? "已完成接收" : "已完成发送")
+        let detailText: String = {
+            if isFallback {
+                let pathLabel = snap.fallbackNoticePathSummary
+                    ?? snap.destinationURL.map { ($0.path as NSString).abbreviatingWithTildeInPath }
+                    ?? ""
+                return pathLabel.isEmpty
+                    ? "\(snap.title) · \(TransferProgressSnapshot.formatByteCount(snap.totalBytes))"
+                    : "\(pathLabel) · \(snap.title)"
+            }
+            return "\(snap.title) · \(TransferProgressSnapshot.formatByteCount(snap.totalBytes))"
+        }()
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 9) {
+                Circle()
+                    .fill(isFallback ? p.warningWash : p.positiveWash)
+                    .frame(width: 26, height: 26)
+                    .overlay {
+                        Image(systemName: isFallback ? "folder.badge.questionmark" : "checkmark")
+                            .font(.system(size: 11.5, weight: .bold))
+                            .foregroundStyle(isFallback ? p.warningText : p.positive)
+                    }
+
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text(titleText)
+                        .font(p.snapshot.common.typeBody.swiftUIFont(sizeOverride: 12, weightOverride: .semibold))
+                        .foregroundStyle(p.ink)
+                        .lineLimit(isFallback ? 2 : 1)
+                    Text(detailText)
+                        .font(p.snapshot.common.typeCaption.swiftUIFont(sizeOverride: 10.5, weightOverride: .medium, forceTabular: true))
+                        .foregroundStyle(p.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                Spacer(minLength: 4)
+
+                if !isFallback, snap.direction == .receiving && (!snap.finalizedURLs.isEmpty || snap.destinationURL != nil) {
+                    UIBaseActionButton(
+                        title: "在访达中显示",
+                        variant: .outlined,
+                        compact: true
+                    ) {
+                        onReveal(snap.transferId)
+                    }
+                }
+
+                themedCircleButton(systemImage: "xmark", helpText: "关闭提示", p: p) {
+                    onDismiss(snap.transferId)
+                }
+            }
+
+            if isFallback, snap.direction == .receiving && (!snap.finalizedURLs.isEmpty || snap.destinationURL != nil) {
+                HStack(spacing: 8) {
+                    Text(TransferProgressSnapshot.formatByteCount(snap.totalBytes))
+                        .font(p.snapshot.common.typeCaption.swiftUIFont(sizeOverride: 10.5, weightOverride: .medium, forceTabular: true))
+                        .foregroundStyle(p.secondary)
+                    Spacer(minLength: 4)
+                    UIBaseActionButton(
+                        title: "在访达中显示",
+                        variant: .outlined,
+                        compact: true
+                    ) {
+                        onReveal(snap.transferId)
+                    }
+                }
+            }
+        }
+    }
+
+    private func themedErrorRow(_ snap: TransferProgressSnapshot, message: String, p: UIThemePaletteBridge) -> some View {
+        HStack(alignment: .center, spacing: 9) {
+            Circle()
+                .fill(p.errorWash)
+                .frame(width: 26, height: 26)
+                .overlay {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(p.error)
+                }
+
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text(snap.title)
+                    .font(p.snapshot.common.typeBody.swiftUIFont(sizeOverride: 12.5, weightOverride: .semibold))
+                    .foregroundStyle(p.ink)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(message)
+                    .font(p.captionFont)
+                    .foregroundStyle(p.errorText)
+                    .lineLimit(2)
+            }
+
+            Spacer(minLength: 4)
+
+            themedCircleButton(systemImage: "xmark", helpText: "关闭提示", p: p) {
+                onDismiss(snap.transferId)
+            }
+        }
+    }
+
+    private func themedCircleButton(
+        systemImage: String,
+        helpText: String,
+        p: UIThemePaletteBridge,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(p.ink)
+                .frame(width: 22, height: 22)
+                .background(p.tile, in: Circle())
+                .overlay {
+                    Circle().strokeBorder(p.effectiveContourColor, lineWidth: p.effectiveContourWidth)
+                }
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help(helpText)
+        .accessibilityLabel(helpText)
     }
 
     @ViewBuilder
@@ -474,11 +805,50 @@ struct TransferCapsuleView: View {
 
 @MainActor
 final class TransferCapsuleController {
+    private final class WeakControllerBox {
+        weak var value: TransferCapsuleController?
+        init(_ value: TransferCapsuleController) { self.value = value }
+    }
+
+    /// 供 `UITransitionAdapter` 同步全局只读主题上下文与 `.files` 路由覆盖，自动同步至所有在役胶囊实例。
+    static let shared = TransferCapsuleController(isSharedProxy: true)
+    private static var liveInstances: [WeakControllerBox] = []
+    private static var sharedActiveThemeContextStorage: UIThemeRenderContext? = nil
+    private static var sharedOnOpenFilesPageOverrideStorage: (() -> Void)? = nil
+
+    private let isSharedProxy: Bool
     private let model = TransferCapsuleModel()
     private var panel: TransferCapsulePanel?
     private var hostingView: NSHostingView<TransferCapsuleView>?
     private var flashResetWorkItem: DispatchWorkItem?
     private var hideGeneration: UInt64 = 0
+
+    var activeThemeContext: UIThemeRenderContext? = nil {
+        didSet {
+            model.themeContext = activeThemeContext
+            if isSharedProxy {
+                Self.sharedActiveThemeContextStorage = activeThemeContext
+                Self.liveInstances.removeAll { $0.value == nil }
+                for box in Self.liveInstances {
+                    box.value?.activeThemeContext = activeThemeContext
+                }
+            } else {
+                syncPanelAppearanceForTheme()
+            }
+        }
+    }
+
+    var onOpenFilesPageOverride: (() -> Void)? = nil {
+        didSet {
+            if isSharedProxy {
+                Self.sharedOnOpenFilesPageOverrideStorage = onOpenFilesPageOverride
+                Self.liveInstances.removeAll { $0.value == nil }
+                for box in Self.liveInstances {
+                    box.value?.onOpenFilesPageOverride = onOpenFilesPageOverride
+                }
+            }
+        }
+    }
 
     var onPause: ((String) -> Void)?
     var onResume: ((String) -> Void)?
@@ -486,6 +856,33 @@ final class TransferCapsuleController {
     var onDismiss: ((String) -> Void)?
     var onReveal: ((String) -> Void)?
     var onOpenPanel: (() -> Void)?
+
+    convenience init() {
+        self.init(isSharedProxy: false)
+    }
+
+    private init(isSharedProxy: Bool) {
+        self.isSharedProxy = isSharedProxy
+        if !isSharedProxy {
+            self.activeThemeContext = Self.sharedActiveThemeContextStorage
+            self.onOpenFilesPageOverride = Self.sharedOnOpenFilesPageOverrideStorage
+            self.model.themeContext = Self.sharedActiveThemeContextStorage
+            Self.liveInstances.removeAll { $0.value == nil }
+            Self.liveInstances.append(WeakControllerBox(self))
+        }
+    }
+
+    private func syncPanelAppearanceForTheme() {
+        guard let panel else { return }
+        if let ctx = activeThemeContext {
+            let targetName: NSAppearance.Name = (ctx.palette.isDark) ? .darkAqua : .aqua
+            if panel.appearance?.name != targetName {
+                panel.appearance = NSAppearance(named: targetName)
+            }
+        } else {
+            panel.appearance = nil
+        }
+    }
 
     func show(snapshots: [TransferProgressSnapshot]) {
         guard !snapshots.isEmpty else {
@@ -578,7 +975,13 @@ final class TransferCapsuleController {
             onCancel: { [weak self] id in self?.onCancel?(id) },
             onDismiss: { [weak self] id in self?.onDismiss?(id) },
             onReveal: { [weak self] id in self?.onReveal?(id) },
-            onOpenPanel: { [weak self] in self?.onOpenPanel?() }
+            onOpenPanel: { [weak self] in
+                if let override = self?.onOpenFilesPageOverride {
+                    override()
+                } else {
+                    self?.onOpenPanel?()
+                }
+            }
         )
         let hosting = NSHostingView(rootView: root)
         hosting.frame = NSRect(origin: .zero, size: initialSize)
@@ -586,6 +989,7 @@ final class TransferCapsuleController {
 
         self.panel = newPanel
         self.hostingView = hosting
+        syncPanelAppearanceForTheme()
         return newPanel
     }
 
