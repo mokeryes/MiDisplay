@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <microsoft.ui.xaml.window.h>
+#include <winrt/Microsoft.UI.Xaml.Automation.Peers.h>
 #include <winrt/Windows.System.h>
 #include <winrt/Windows.UI.Core.h>
 
@@ -128,9 +129,7 @@ UIP3ControlCenterWindow::UIP3ControlCenterWindow(
         if (!alive || !*alive) return;
         if (m_themeRuntime.RefreshEnvironment())
         {
-            ApplyThemeVisuals();
-            RebuildSidebar(true);
-            SwitchVisiblePage(m_navState.CurrentRoute().page, true);
+            m_themeRuntime.NotifyThemeObservers();
         }
     });
 
@@ -725,6 +724,8 @@ void UIP3ControlCenterWindow::BuildUi()
         UIP3Shell::EscContext ctx{};
         ctx.calibrationActive = m_state.screenCalibrationActive;
         ctx.inAppTransientActive = m_brightnessFlow.IsDragging() || HasActiveInteraction();
+        ctx.hasOpenThemePreview = m_themeRuntime.HasActivePreview();
+        ctx.hasPendingThemeSwitch = m_themeRuntime.HasPendingThemeSwitch();
         ctx.controlCenterOpen = IsVisible();
         ctx.platform = UIP3Shell::EscPlatform::Windows;
 
@@ -740,6 +741,20 @@ void UIP3ControlCenterWindow::BuildUi()
             break;
         case UIP3Shell::EscAction::CancelInAppTransientOperation:
             CancelActiveInteractions();
+            args.Handled(true);
+            break;
+        case UIP3Shell::EscAction::CloseThemePreview:
+            m_themeRuntime.ClosePreview();
+            SwitchVisiblePage(m_navState.CurrentRoute().page, true);
+            args.Handled(true);
+            break;
+        case UIP3Shell::EscAction::CancelPendingThemeSwitch:
+            if (m_callbacks.requestThemeCancelPending)
+            {
+                m_callbacks.requestThemeCancelPending();
+            }
+            m_themeRuntime.PrepareOptimisticCancel();
+            SwitchVisiblePage(m_navState.CurrentRoute().page, true);
             args.Handled(true);
             break;
         case UIP3Shell::EscAction::HideControlCenter:
@@ -1482,18 +1497,103 @@ void UIP3ControlCenterWindow::RebuildHomePage()
     m_homePageHost.Children().Append(m_homeGroups.back().Root());
 }
 
+winrt::Microsoft::UI::Xaml::Controls::Border UIP3ControlCenterWindow::BuildThemeSwatchPreview(
+    UITheme::ThemeSnapshot const& cardSnap)
+{
+    bool const isHybrid = UIThemeWin::IsHybridNeumorphism(cardSnap);
+    auto const& t = cardSnap.tokens;
+
+    // Lightweight native schematic preview (pure resolved tokens; zero desktop screenshots or private fields).
+    Border frame;
+    frame.Width(116.0);
+    frame.Height(66.0);
+    frame.CornerRadius(UIThemeWin::ToCornerRadius(10.0));
+    frame.Padding(UIThemeWin::ToThickness(8.0));
+    frame.Background(UIThemeWin::ToBrush(t.Color("color.canvas").WithAlpha(0xFF)));
+    frame.BorderBrush(UIThemeWin::ToBrush(t.Color("color.line")));
+    frame.BorderThickness(UIThemeWin::ToThickness(1.0));
+    frame.IsHitTestVisible(false);
+
+    StackPanel inner;
+    inner.Orientation(Orientation::Vertical);
+    inner.Spacing(6.0);
+
+    // Mini surface card with pill + dot
+    Border miniCard;
+    miniCard.CornerRadius(UIThemeWin::ToCornerRadius(6.0));
+    miniCard.Padding(UIThemeWin::ToThickness(6.0, 5.0, 6.0, 5.0));
+    miniCard.Background(UIThemeWin::ToBrush(
+        isHybrid ? t.Color("color.surface").WithAlpha(0xFF) : t.Color("color.surface")));
+    miniCard.BorderBrush(UIThemeWin::ToBrush(isHybrid ? t.Color("color.rim") : t.Color("color.line")));
+    miniCard.BorderThickness(UIThemeWin::ToThickness(1.0));
+
+    Grid topRow;
+    AddCol(topRow, GridUnitType::Star, 1.0);
+    AddCol(topRow, GridUnitType::Auto, 0.0);
+
+    Border titleBar;
+    titleBar.Height(5.0);
+    titleBar.Width(42.0);
+    titleBar.CornerRadius(UIThemeWin::ToCornerRadius(2.5));
+    titleBar.HorizontalAlignment(HorizontalAlignment::Left);
+    titleBar.VerticalAlignment(VerticalAlignment::Center);
+    titleBar.Background(UIThemeWin::ToBrush(t.Color("color.ink")));
+    Grid::SetColumn(titleBar, 0);
+    topRow.Children().Append(titleBar);
+
+    Border pillBtn;
+    pillBtn.Width(20.0);
+    pillBtn.Height(10.0);
+    pillBtn.CornerRadius(UIThemeWin::ToCornerRadius(5.0));
+    pillBtn.Background(UIThemeWin::ToBrush(t.Color("color.selected")));
+    Grid::SetColumn(pillBtn, 1);
+    topRow.Children().Append(pillBtn);
+
+    miniCard.Child(topRow);
+    inner.Children().Append(miniCard);
+
+    // Mini strictly flat progress bar (Base-11 flat rule across both themes)
+    Grid track;
+    track.Height(6.0);
+    Border trackBg;
+    trackBg.Height(6.0);
+    trackBg.CornerRadius(UIThemeWin::ToCornerRadius(3.0));
+    trackBg.Background(UIThemeWin::ToBrush(t.Color("color.tile")));
+    track.Children().Append(trackBg);
+
+    Border trackFill;
+    trackFill.Height(6.0);
+    trackFill.Width(58.0);
+    trackFill.HorizontalAlignment(HorizontalAlignment::Left);
+    trackFill.CornerRadius(UIThemeWin::ToCornerRadius(3.0));
+    trackFill.Background(UIThemeWin::ToBrush(t.Color("color.ink")));
+    track.Children().Append(trackFill);
+    inner.Children().Append(track);
+
+    frame.Child(inner);
+    return frame;
+}
+
 void UIP3ControlCenterWindow::RebuildThemePage()
 {
-    // Shell-07 Appearance & Theme Center Skeleton:
-    // Top: Module visibility preferences (E07, shared with Shell-04).
-    // Bottom: Read-only active theme metadata + built-in catalog + preview override indicator + P5 notice.
+    // Shell-07 Live Appearance & Theme Center (P5):
+    // 1. Top: Module visibility preferences (E07, shared with Shell-04).
+    // 2. Appearance Mode Selector (Base-05: system / light / dark, independent of themeId).
+    // 3. Theme Catalog Cards (Liquid Glass & Hybrid Neumorphism) with native swatch schematics,
+    //    one-click apply (no extra confirmation, no-op if active), and isolated Preview button.
+    // 4. Isolated Preview Panel using runtime.PreviewSnapshot() with local fixed sample controls.
+    // 5. Safe-point waiting banner + error/retry banner + Restore Default (preserves E07 & a11y).
     if (!m_themePageHost) return;
     auto const& snap = m_themeRuntime.Snapshot();
+    double const scale = (std::isfinite(snap.environment.fontScale) && snap.environment.fontScale > 0.0)
+        ? snap.environment.fontScale
+        : 1.0;
+
     UIP3Shell::ModuleVisibilityPrefs prefs{};
     prefs.showPictureControls = m_state.showPictureControls;
     prefs.showDisplayCard = m_state.showDisplayCard;
     prefs.showAudioMixer = m_state.showAudioMixerInPanel;
-    auto const skeleton = m_themeRuntime.BuildSkeletonState(prefs);
+    auto const state = m_themeRuntime.BuildThemeCenterState(prefs);
 
     m_themePageHost.Children().Clear();
     m_themeGroups.clear();
@@ -1501,8 +1601,12 @@ void UIP3ControlCenterWindow::RebuildThemePage()
     m_themeToggles.clear();
     m_themeReadouts.clear();
     m_themeNotices.clear();
+    m_themeButtons.clear();
+    m_themeOptionGroups.clear();
+    m_themePreviewSliders.clear();
+    m_themePreviewProgress.clear();
 
-    // Top Group: Module Visibility (E07)
+    // 1. Top Group: Module Visibility (E07 — strictly preserved by Restore Default)
     StackPanel visList;
     visList.Orientation(Orientation::Vertical);
     visList.Spacing(4.0);
@@ -1541,21 +1645,21 @@ void UIP3ControlCenterWindow::RebuildThemePage()
         L"显示画面与控光",
         L"控制面板内是否展示画面模式与局部控光模块（不停止后台服务）",
         L"\uE790",
-        skeleton.moduleVisibility.showPictureControls,
+        state.moduleVisibility.showPictureControls,
         true,
         TrayProtocol::Command::SetShowPictureControls);
     addVisRow(
         L"显示物理屏幕卡片",
         L"控制面板内是否展示物理屏幕摘要卡片",
         L"\uE7F4",
-        skeleton.moduleVisibility.showDisplayCard,
+        state.moduleVisibility.showDisplayCard,
         true,
         TrayProtocol::Command::SetShowDisplayCard);
     addVisRow(
         L"显示音频混音卡",
         L"控制面板内是否展示跨设备音频混合器",
         L"\uE767",
-        skeleton.moduleVisibility.showAudioMixer,
+        state.moduleVisibility.showAudioMixer,
         false,
         TrayProtocol::Command::SetShowAudioMixer);
 
@@ -1565,80 +1669,533 @@ void UIP3ControlCenterWindow::RebuildThemePage()
     m_themeGroups.push_back(UIBase::CreateBase01Group(snap, visList, std::move(visGrpOpts)));
     m_themePageHost.Children().Append(m_themeGroups.back().Root());
 
-    // Bottom Group: Read-Only Theme Center Skeleton (ZERO live apply / ZERO registry writes)
+    // 2. Appearance & Theme Live Center
     StackPanel themeBody;
     themeBody.Orientation(Orientation::Vertical);
-    themeBody.Spacing(12.0);
+    themeBody.Spacing(14.0);
 
-    Grid metaGrid;
-    AddCol(metaGrid, GridUnitType::Star, 1.0);
-    AddCol(metaGrid, GridUnitType::Star, 1.0);
-    metaGrid.ColumnSpacing(12.0);
+    // 2a. Startup fallback notice (crash loop / corrupted / future version)
+    if (!state.startupFallbackNotice.empty())
+    {
+        UIBase::Base10NoticeOptions fbOpts{};
+        fbOpts.kind = UIBase::Base10NoticeKind::Recoverable;
+        fbOpts.title = L"启动主题恢复提示";
+        fbOpts.reason = state.startupFallbackNotice;
+        m_themeNotices.push_back(UIBase::CreateBase10InlineNotice(snap, std::move(fbOpts)));
+        themeBody.Children().Append(m_themeNotices.back().Root());
+    }
 
-    UIBase::Base09ReadoutOptions activeThemeOpts{};
-    activeThemeOpts.label = L"当前生效主题";
-    activeThemeOpts.value = m_themeRuntime.ActiveThemeDisplayName();
-    activeThemeOpts.reason = L"ID: " + skeleton.activeThemeId
-        + L" \u00B7 " + (skeleton.isPreviewInjected ? L"只读环境变量预览覆盖" : L"默认内置主题");
-    activeThemeOpts.tone = skeleton.isPreviewInjected
-        ? UITheme::SemanticTone::Warning
-        : UITheme::SemanticTone::Positive;
-    m_themeReadouts.push_back(UIBase::CreateBase09StatusReadout(snap, std::move(activeThemeOpts)));
-    Grid::SetColumn(m_themeReadouts.back().Root(), 0);
-    metaGrid.Children().Append(m_themeReadouts.back().Root());
+    // 2b. Safe-point waiting banner ("当前操作结束后应用" + 取消待应用)
+    if (state.isWaitingSafePoint || !state.deferredMessage.empty())
+    {
+        UIBase::Base10NoticeOptions waitOpts{};
+        waitOpts.kind = UIBase::Base10NoticeKind::Recoverable;
+        waitOpts.title = state.deferredMessage.empty()
+            ? std::wstring(UIP3Shell::kDeferredApplyMessage)
+            : state.deferredMessage;
+        waitOpts.reason = L"当前存在正在进行的拖动、快捷键录制、确认操作或实屏校准，完成后将自动提交主题切换。";
+        waitOpts.actionLabel = L"取消待应用";
+        waitOpts.onAction = [this, alive = m_alive] {
+            if (!alive || !*alive) return;
+            if (m_callbacks.requestThemeCancelPending)
+            {
+                m_callbacks.requestThemeCancelPending();
+            }
+            m_themeRuntime.PrepareOptimisticCancel();
+            SwitchVisiblePage(UITransition::Page::Theme, true);
+        };
+        m_themeNotices.push_back(UIBase::CreateBase10InlineNotice(snap, std::move(waitOpts)));
+        themeBody.Children().Append(m_themeNotices.back().Root());
+    }
 
-    UIBase::Base09ReadoutOptions modeOpts{};
-    modeOpts.label = L"外观模式";
-    modeOpts.value = AppearanceLabel(skeleton.activeAppearance);
-    modeOpts.reason = L"当前实际渲染：" + ResolvedModeLabel(snap.effectiveMode);
-    modeOpts.tone = UITheme::SemanticTone::Neutral;
-    m_themeReadouts.push_back(UIBase::CreateBase09StatusReadout(snap, std::move(modeOpts)));
-    Grid::SetColumn(m_themeReadouts.back().Root(), 1);
-    metaGrid.Children().Append(m_themeReadouts.back().Root());
+    // 2c. Failure / Unsaved banner with Retry button
+    if (!state.lastError.empty())
+    {
+        UIBase::Base10NoticeOptions errOpts{};
+        errOpts.kind = UIBase::Base10NoticeKind::Offline;
+        errOpts.title = L"主题切换未完成";
+        errOpts.reason = state.lastError;
+        if (!state.retryThemeId.empty() && state.liveSwitchingEnabled)
+        {
+            std::string const retryUtf8 = Util::WideToUtf8(state.retryThemeId);
+            UITheme::AppearanceMode const retryApp = state.activeAppearance;
+            errOpts.actionLabel = L"重试";
+            errOpts.onAction = [this, alive = m_alive, retryUtf8, retryApp] {
+                if (!alive || !*alive) return;
+                if (m_callbacks.requestThemeApply)
+                {
+                    m_themeRuntime.PrepareOptimisticRequest(Util::Utf8ToWide(retryUtf8), retryApp);
+                    m_callbacks.requestThemeApply(retryUtf8, retryApp);
+                    SwitchVisiblePage(UITransition::Page::Theme, true);
+                }
+            };
+        }
+        m_themeNotices.push_back(UIBase::CreateBase10InlineNotice(snap, std::move(errOpts)));
+        themeBody.Children().Append(m_themeNotices.back().Root());
+    }
 
-    themeBody.Children().Append(metaGrid);
+    // 2d. Base-05 Appearance Mode Selector (Follow System / Light / Dark — independent of themeId)
+    {
+        StackPanel appRow;
+        appRow.Orientation(Orientation::Vertical);
+        appRow.Spacing(6.0);
 
-    // Built-in theme catalog (read-only rows)
+        TextBlock appCaption;
+        appCaption.Text(L"外观模式（" + AppearanceLabel(state.activeAppearance)
+            + L"，独立于主题；当前实际渲染：" + ResolvedModeLabel(snap.effectiveMode) + L"）");
+        UIThemeWin::ApplyFontSpec(appCaption, snap.tokens.typeCaption, scale);
+        appCaption.Foreground(UIThemeWin::ToBrush(snap.tokens.Color("color.secondary")));
+        appRow.Children().Append(appCaption);
+
+        UITheme::AppearanceMode const displayedApp = state.pendingAppearance.value_or(state.activeAppearance);
+        std::string const activeAppKey(UITheme::ToString(displayedApp));
+        std::string const activeThemeUtf8 = Util::WideToUtf8(state.activeThemeId);
+
+        UIBase::Base05OptionGroupOptions optOpts{};
+        optOpts.items = {
+            { "system", L"跟随系统", state.liveSwitchingEnabled, L"外观模式：跟随系统" },
+            { "light",  L"浅色",     state.liveSwitchingEnabled, L"外观模式：浅色" },
+            { "dark",   L"深色",     state.liveSwitchingEnabled, L"外观模式：深色" }
+        };
+        optOpts.selectedIds = { activeAppKey };
+        optOpts.selectionMode = UIBase::Base05SelectionMode::Single;
+        optOpts.accessibleName = L"外观模式选择";
+        optOpts.onSelectionRequested = [this, alive = m_alive, activeThemeUtf8, live = state.liveSwitchingEnabled](
+            std::string const& chosenId, bool desiredSelected)
+        {
+            if (!alive || !*alive || !live || !desiredSelected) return;
+            auto const modeOpt = UITheme::AppearanceModeFromString(chosenId);
+            if (!modeOpt.has_value()) return;
+            if (!m_themeRuntime.PrepareOptimisticRequest(Util::Utf8ToWide(activeThemeUtf8), *modeOpt))
+            {
+                return; // Identical active appearance -> no-op
+            }
+            if (m_callbacks.requestThemeApply)
+            {
+                m_callbacks.requestThemeApply(activeThemeUtf8, *modeOpt);
+            }
+            SwitchVisiblePage(UITransition::Page::Theme, true);
+        };
+        m_themeOptionGroups.push_back(UIBase::CreateBase05OptionGroup(snap, std::move(optOpts)));
+        appRow.Children().Append(m_themeOptionGroups.back().Root());
+        themeBody.Children().Append(appRow);
+    }
+
+    // 2e. Theme Catalog Cards (Liquid Glass & Hybrid Neumorphism)
     StackPanel catalogStack;
     catalogStack.Orientation(Orientation::Vertical);
-    catalogStack.Spacing(4.0);
-    for (size_t i = 0; i < skeleton.availableThemeIds.size(); ++i)
+    catalogStack.Spacing(10.0);
+
+    for (size_t i = 0; i < state.availableThemeIds.size(); ++i)
     {
-        std::wstring const tid(skeleton.availableThemeIds[i]);
-        bool const isCurrent = (tid == skeleton.activeThemeId);
-        std::wstring const title = (tid == UIP3Shell::kThemeLiquidGlass)
-            ? L"Liquid Glass（默认）"
-            : L"Hybrid Neumorphism（官方二号主题）";
+        std::wstring const tidW(state.availableThemeIds[i]);
+        std::string const tidUtf8 = Util::WideToUtf8(tidW);
+        auto const status = state.StatusForTheme(tidW);
+        bool const isApplied = (status == UIP3Shell::ThemeItemStatus::Applied);
+        bool const isBusy = (status == UIP3Shell::ThemeItemStatus::Preparing
+            || status == UIP3Shell::ThemeItemStatus::WaitingSafePoint);
+
+        std::wstring const title = (tidW == UIP3Shell::kThemeLiquidGlass)
+            ? L"Liquid Glass（液态玻璃）"
+            : L"Hybrid Neumorphism（混合新拟态）";
+        std::wstring const desc = (tidW == UIP3Shell::kThemeLiquidGlass)
+            ? L"通透轻盈的无彩色液态玻璃表面，支持降透明与高对比度自动回退。"
+            : L"不透明柔和哑光底板搭配交互控件轻微触感高光，进度条保持清晰平面。";
+
+        std::wstring badgeValue = L"可用";
+        UITheme::SemanticTone badgeTone = UITheme::SemanticTone::Neutral;
+        switch (status)
+        {
+        case UIP3Shell::ThemeItemStatus::Applied:
+            badgeValue = L"当前生效";
+            badgeTone = UITheme::SemanticTone::Positive;
+            break;
+        case UIP3Shell::ThemeItemStatus::Preparing:
+            badgeValue = L"准备中";
+            badgeTone = UITheme::SemanticTone::Warning;
+            break;
+        case UIP3Shell::ThemeItemStatus::WaitingSafePoint:
+            badgeValue = L"等待安全点";
+            badgeTone = UITheme::SemanticTone::Warning;
+            break;
+        case UIP3Shell::ThemeItemStatus::Failed:
+            badgeValue = L"上次失败";
+            badgeTone = UITheme::SemanticTone::Error;
+            break;
+        case UIP3Shell::ThemeItemStatus::Unavailable:
+            badgeValue = L"不可用";
+            badgeTone = UITheme::SemanticTone::Neutral;
+            break;
+        case UIP3Shell::ThemeItemStatus::Available:
+        default:
+            break;
+        }
+
+        Border cardBorder;
+        cardBorder.CornerRadius(UIThemeWin::ToCornerRadius(snap.tokens.radiusCard));
+        cardBorder.Padding(UIThemeWin::ToThickness(14.0));
+        cardBorder.Background(UIThemeWin::ToBrush(snap.tokens.Color("color.surface")));
+        cardBorder.BorderBrush(UIThemeWin::ToBrush(
+            isApplied ? snap.tokens.Color("color.focus") : snap.tokens.Color("color.line")));
+        cardBorder.BorderThickness(UIThemeWin::ToThickness(isApplied ? 1.5 : 1.0));
+
+        Grid cardGrid;
+        AddCol(cardGrid, GridUnitType::Auto, 0.0);
+        AddCol(cardGrid, GridUnitType::Star, 1.0);
+        AddCol(cardGrid, GridUnitType::Auto, 0.0);
+        cardGrid.ColumnSpacing(14.0);
+
+        // Native resolved swatch schematic (zero desktop screenshots)
+        auto const cardSnap = m_themeRuntime.ResolveCatalogPreviewSnapshot(tidUtf8, snap.effectiveMode);
+        Border swatch = BuildThemeSwatchPreview(cardSnap);
+        Grid::SetColumn(swatch, 0);
+        cardGrid.Children().Append(swatch);
+
+        // Middle metadata + status badge
+        StackPanel infoCol;
+        infoCol.Orientation(Orientation::Vertical);
+        infoCol.Spacing(4.0);
+        infoCol.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(infoCol, 1);
+
+        TextBlock titleText;
+        titleText.Text(winrt::hstring(title));
+        UIThemeWin::ApplyFontSpec(titleText, snap.tokens.typeSection, scale);
+        titleText.Foreground(UIThemeWin::ToBrush(snap.tokens.Color("color.ink")));
+        infoCol.Children().Append(titleText);
+
+        TextBlock descText;
+        descText.Text(winrt::hstring(desc));
+        descText.TextWrapping(TextWrapping::Wrap);
+        UIThemeWin::ApplyFontSpec(descText, snap.tokens.typeCaption, scale);
+        descText.Foreground(UIThemeWin::ToBrush(snap.tokens.Color("color.secondary")));
+        infoCol.Children().Append(descText);
 
         UIBase::Base09ReadoutOptions tagOpts{};
         tagOpts.label = L"状态";
-        tagOpts.value = isCurrent ? L"当前生效" : L"内置就绪";
-        tagOpts.tone = isCurrent ? UITheme::SemanticTone::Positive : UITheme::SemanticTone::Neutral;
+        tagOpts.value = badgeValue;
+        tagOpts.tone = badgeTone;
         m_themeReadouts.push_back(UIBase::CreateBase09StatusReadout(snap, std::move(tagOpts)));
+        infoCol.Children().Append(m_themeReadouts.back().Root());
+        cardGrid.Children().Append(infoCol);
 
-        UIBase::Base03RowOptions rowOpts{};
-        rowOpts.title = title;
-        rowOpts.summary = L"标识：" + tid;
-        rowOpts.iconGlyph = L"\uE790";
-        rowOpts.mode = UIBase::Base03Mode::ReadOnly;
-        rowOpts.showSeparator = (i + 1 < skeleton.availableThemeIds.size());
-        rowOpts.trailingControl = m_themeReadouts.back().Root();
-        m_themeRows.push_back(UIBase::CreateBase03SettingsRow(snap, std::move(rowOpts)));
-        catalogStack.Children().Append(m_themeRows.back().Root());
+        // Right action column: One-click Apply (no confirmation, no-op if applied) + Isolated Preview
+        StackPanel btnCol;
+        btnCol.Orientation(Orientation::Vertical);
+        btnCol.Spacing(6.0);
+        btnCol.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(btnCol, 2);
+
+        UIBase::Base02ButtonOptions applyOpts{};
+        applyOpts.label = isApplied ? L"当前生效" : (isBusy ? L"切换中" : L"应用主题");
+        applyOpts.variant = isApplied ? UIBase::Base02Variant::Standard : UIBase::Base02Variant::Prominent;
+        applyOpts.enabled = state.liveSwitchingEnabled && !isApplied && !isBusy;
+        applyOpts.selected = isApplied;
+        applyOpts.busy = isBusy;
+        applyOpts.minHeight = 32.0;
+        applyOpts.accessibleName = L"应用主题：" + title;
+        UITheme::AppearanceMode const targetApp = state.activeAppearance;
+        applyOpts.onClick = [this, alive = m_alive, tidUtf8, tidW, targetApp] {
+            if (!alive || !*alive) return;
+            if (!m_themeRuntime.PrepareOptimisticRequest(tidW, targetApp)) return;
+            if (m_callbacks.requestThemeApply)
+            {
+                m_callbacks.requestThemeApply(tidUtf8, targetApp);
+            }
+            SwitchVisiblePage(UITransition::Page::Theme, true);
+        };
+        m_themeButtons.push_back(UIBase::CreateBase02ActionButton(snap, std::move(applyOpts)));
+        btnCol.Children().Append(m_themeButtons.back().Root());
+
+        UIBase::Base02ButtonOptions prevOpts{};
+        prevOpts.label = L"预览";
+        prevOpts.variant = UIBase::Base02Variant::Outlined;
+        prevOpts.minHeight = 30.0;
+        prevOpts.accessibleName = L"隔离预览主题：" + title;
+        UITheme::ResolvedMode const initialPreviewMode = snap.effectiveMode;
+        prevOpts.onClick = [this, alive = m_alive, tidUtf8, initialPreviewMode] {
+            if (!alive || !*alive) return;
+            if (m_themeRuntime.OpenPreview(tidUtf8, initialPreviewMode))
+            {
+                SwitchVisiblePage(UITransition::Page::Theme, true);
+            }
+        };
+        m_themeButtons.push_back(UIBase::CreateBase02ActionButton(snap, std::move(prevOpts)));
+        btnCol.Children().Append(m_themeButtons.back().Root());
+
+        cardGrid.Children().Append(btnCol);
+        cardBorder.Child(cardGrid);
+        catalogStack.Children().Append(cardBorder);
     }
     themeBody.Children().Append(catalogStack);
 
-    UIBase::Base10NoticeOptions p5NoticeOpts{};
-    p5NoticeOpts.kind = UIBase::Base10NoticeKind::Restricted;
-    p5NoticeOpts.title = L"动态主题切换将在 P5 阶段解锁";
-    p5NoticeOpts.reason = L"当前版本为只读主题中心骨架，不写入注册表配置；开发者可通过环境变量 MIDISPLAY_UI_THEME_ID 与 MIDISPLAY_UI_APPEARANCE 进行内存级只读预览。";
-    m_themeNotices.push_back(UIBase::CreateBase10InlineNotice(snap, std::move(p5NoticeOpts)));
-    themeBody.Children().Append(m_themeNotices.back().Root());
+    // 2f. Isolated Preview Panel (renders strictly with runtime.PreviewSnapshot(); zero writes/IPC)
+    if (m_themeRuntime.HasActivePreview())
+    {
+        if (auto const pvSnapOpt = m_themeRuntime.PreviewSnapshot(); pvSnapOpt.has_value())
+        {
+            UITheme::ThemeSnapshot const& pvSnap = *pvSnapOpt;
+            double const pvScale = (std::isfinite(pvSnap.environment.fontScale) && pvSnap.environment.fontScale > 0.0)
+                ? pvSnap.environment.fontScale
+                : 1.0;
+
+            Border previewShell;
+            previewShell.CornerRadius(UIThemeWin::ToCornerRadius(pvSnap.tokens.radiusCard));
+            previewShell.Padding(UIThemeWin::ToThickness(16.0));
+            previewShell.Background(UIThemeWin::ToBrush(pvSnap.tokens.Color("color.canvas").WithAlpha(0xFF)));
+            previewShell.BorderBrush(UIThemeWin::ToBrush(pvSnap.tokens.Color("color.focus")));
+            previewShell.BorderThickness(UIThemeWin::ToThickness(1.5));
+
+            StackPanel pvStack;
+            pvStack.Orientation(Orientation::Vertical);
+            pvStack.Spacing(12.0);
+
+            // Preview header + Light/Dark isolated preview toggle
+            Grid pvHeader;
+            AddCol(pvHeader, GridUnitType::Star, 1.0);
+            AddCol(pvHeader, GridUnitType::Auto, 0.0);
+
+            StackPanel pvTitleCol;
+            pvTitleCol.Orientation(Orientation::Vertical);
+            pvTitleCol.Spacing(2.0);
+            TextBlock pvTitle;
+            pvTitle.Text(winrt::hstring(L"隔离预览：" + state.previewState.displayName + L" (" + state.previewState.version + L")"));
+            UIThemeWin::ApplyFontSpec(pvTitle, pvSnap.tokens.typeSection, pvScale);
+            pvTitle.Foreground(UIThemeWin::ToBrush(pvSnap.tokens.Color("color.ink")));
+            pvTitleCol.Children().Append(pvTitle);
+
+            TextBlock pvSub;
+            pvSub.Text(L"以下为本地固定示例控件，无真实设备操作，关闭后不写入任何配置。");
+            pvSub.TextWrapping(TextWrapping::Wrap);
+            UIThemeWin::ApplyFontSpec(pvSub, pvSnap.tokens.typeCaption, pvScale);
+            pvSub.Foreground(UIThemeWin::ToBrush(pvSnap.tokens.Color("color.secondary")));
+            pvTitleCol.Children().Append(pvSub);
+            Grid::SetColumn(pvTitleCol, 0);
+            pvHeader.Children().Append(pvTitleCol);
+
+            UIBase::Base05OptionGroupOptions pvModeOpts{};
+            pvModeOpts.items = {
+                { "light", L"浅色", true, L"预览浅色模式" },
+                { "dark",  L"深色", true, L"预览深色模式" }
+            };
+            pvModeOpts.selectedIds = { pvSnap.effectiveMode == UITheme::ResolvedMode::Dark ? "dark" : "light" };
+            pvModeOpts.selectionMode = UIBase::Base05SelectionMode::Single;
+            pvModeOpts.accessibleName = L"隔离预览外观切换";
+            pvModeOpts.onSelectionRequested = [this, alive = m_alive](std::string const& chosen, bool selected) {
+                if (!alive || !*alive || !selected) return;
+                auto const mode = (chosen == "dark") ? UITheme::ResolvedMode::Dark : UITheme::ResolvedMode::Light;
+                if (m_themeRuntime.SetPreviewMode(mode))
+                {
+                    SwitchVisiblePage(UITransition::Page::Theme, true);
+                }
+            };
+            m_themeOptionGroups.push_back(UIBase::CreateBase05OptionGroup(pvSnap, std::move(pvModeOpts)));
+            Grid::SetColumn(m_themeOptionGroups.back().Root(), 1);
+            pvHeader.Children().Append(m_themeOptionGroups.back().Root());
+            pvStack.Children().Append(pvHeader);
+
+            // Fixed local sample controls card rendered with pvSnap
+            StackPanel sampleCardBody;
+            sampleCardBody.Orientation(Orientation::Vertical);
+            sampleCardBody.Spacing(10.0);
+
+            // Sample button + sample toggle row
+            StackPanel sampleControlsRow;
+            sampleControlsRow.Orientation(Orientation::Horizontal);
+            sampleControlsRow.Spacing(12.0);
+
+            UIBase::Base02ButtonOptions sampleBtnOpts{};
+            sampleBtnOpts.label = m_previewSampleStatusText;
+            sampleBtnOpts.variant = UIBase::Base02Variant::Prominent;
+            sampleBtnOpts.minHeight = 32.0;
+            sampleBtnOpts.accessibleName = L"主题预览示例按钮";
+            sampleBtnOpts.onClick = [this, alive = m_alive] {
+                if (!alive || !*alive) return;
+                m_previewSampleStatusText = (m_previewSampleStatusText == L"示例按钮待点击")
+                    ? L"示例按钮已响应"
+                    : L"示例按钮待点击";
+                SwitchVisiblePage(UITransition::Page::Theme, true);
+            };
+            m_themeButtons.push_back(UIBase::CreateBase02ActionButton(pvSnap, std::move(sampleBtnOpts)));
+            sampleControlsRow.Children().Append(m_themeButtons.back().Root());
+
+            m_themeToggles.emplace_back(pvSnap, m_previewSampleToggleVal, false);
+            auto& sampleToggle = m_themeToggles.back();
+            sampleToggle.SetAccessibleName(L"主题预览示例开关");
+            sampleToggle.OnRequestedValue([this, alive = m_alive](bool desired) {
+                if (!alive || !*alive) return;
+                m_previewSampleToggleVal = desired;
+                SwitchVisiblePage(UITransition::Page::Theme, true);
+            });
+            sampleControlsRow.Children().Append(sampleToggle.Root());
+            sampleCardBody.Children().Append(sampleControlsRow);
+
+            // Sample slider (local state only, zero hardware writes)
+            m_themePreviewSliders.emplace_back(pvSnap, 0.0, 100.0, 1.0, L"%", false);
+            auto& sampleSlider = m_themePreviewSliders.back();
+            sampleSlider.SetAccessibleName(L"主题预览示例滑杆");
+            sampleSlider.SyncValue(m_previewSampleSliderVal, true, false, false);
+            UIBase::Base06Callbacks sliderCbs{};
+            sliderCbs.onPreview = [this, alive = m_alive](double v) {
+                if (!alive || !*alive) return;
+                m_previewSampleSliderVal = v;
+            };
+            sliderCbs.onCommit = [this, alive = m_alive](double v, UIBase::Base06CommitReason) {
+                if (!alive || !*alive) return;
+                m_previewSampleSliderVal = v;
+            };
+            sampleSlider.SetCallbacks(std::move(sliderCbs));
+            sampleCardBody.Children().Append(sampleSlider.Root());
+
+            // Sample strictly flat Base-11 progress indicator
+            UIBase::Base11ProgressOptions sampleProgOpts{};
+            sampleProgOpts.label = L"示例扁平进度条（严格无凹凸阴影）";
+            sampleProgOpts.stage = UIBase::Base11Stage::Determinate;
+            sampleProgOpts.completed = m_previewSampleSliderVal;
+            sampleProgOpts.total = 100.0;
+            sampleProgOpts.unit = L"%";
+            m_themePreviewProgress.push_back(UIBase::CreateBase11ProgressIndicator(pvSnap, std::move(sampleProgOpts)));
+            sampleCardBody.Children().Append(m_themePreviewProgress.back().Root());
+
+            UIBase::Base01GroupOptions sampleGrpOpts{};
+            sampleGrpOpts.title = L"示例卡片（本地固定样例）";
+            m_themeGroups.push_back(UIBase::CreateBase01Group(pvSnap, sampleCardBody, std::move(sampleGrpOpts)));
+            pvStack.Children().Append(m_themeGroups.back().Root());
+
+            // Preview footer actions: Apply This Theme (keeps user's AppearanceMode) + Close (zero writes)
+            StackPanel pvActions;
+            pvActions.Orientation(Orientation::Horizontal);
+            pvActions.Spacing(8.0);
+
+            std::string const pvThemeUtf8 = Util::WideToUtf8(state.previewState.themeId);
+            std::wstring const pvThemeW = state.previewState.themeId;
+            UITheme::AppearanceMode const preservedApp = state.activeAppearance;
+
+            UIBase::Base02ButtonOptions pvApplyOpts{};
+            pvApplyOpts.label = L"应用此主题";
+            pvApplyOpts.variant = UIBase::Base02Variant::Prominent;
+            pvApplyOpts.enabled = state.liveSwitchingEnabled;
+            pvApplyOpts.minHeight = 32.0;
+            pvApplyOpts.accessibleName = L"应用当前预览主题";
+            pvApplyOpts.onClick = [this, alive = m_alive, pvThemeUtf8, pvThemeW, preservedApp] {
+                if (!alive || !*alive) return;
+                m_themeRuntime.ClosePreview();
+                if (m_themeRuntime.PrepareOptimisticRequest(pvThemeW, preservedApp) && m_callbacks.requestThemeApply)
+                {
+                    m_callbacks.requestThemeApply(pvThemeUtf8, preservedApp);
+                }
+                SwitchVisiblePage(UITransition::Page::Theme, true);
+            };
+            m_themeButtons.push_back(UIBase::CreateBase02ActionButton(pvSnap, std::move(pvApplyOpts)));
+            pvActions.Children().Append(m_themeButtons.back().Root());
+
+            UIBase::Base02ButtonOptions pvCloseOpts{};
+            pvCloseOpts.label = L"关闭";
+            pvCloseOpts.variant = UIBase::Base02Variant::Outlined;
+            pvCloseOpts.minHeight = 32.0;
+            pvCloseOpts.accessibleName = L"关闭隔离预览";
+            pvCloseOpts.onClick = [this, alive = m_alive] {
+                if (!alive || !*alive) return;
+                m_themeRuntime.ClosePreview();
+                SwitchVisiblePage(UITransition::Page::Theme, true);
+            };
+            m_themeButtons.push_back(UIBase::CreateBase02ActionButton(pvSnap, std::move(pvCloseOpts)));
+            pvActions.Children().Append(m_themeButtons.back().Root());
+
+            pvStack.Children().Append(pvActions);
+            previewShell.Child(pvStack);
+            themeBody.Children().Append(previewShell);
+        }
+    }
+
+    // 2g. Restore Default action row (only resets liquid-glass + system; keeps E07 & a11y)
+    {
+        StackPanel footerRow;
+        footerRow.Orientation(Orientation::Horizontal);
+        footerRow.Spacing(10.0);
+
+        UIBase::Base02ButtonOptions resetOpts{};
+        resetOpts.label = L"恢复默认";
+        resetOpts.leadingGlyph = L"\uE777";
+        resetOpts.variant = UIBase::Base02Variant::Outlined;
+        resetOpts.enabled = state.liveSwitchingEnabled && state.canRestoreDefault;
+        resetOpts.minHeight = 32.0;
+        resetOpts.accessibleName = L"恢复默认主题与外观";
+        resetOpts.onClick = [this, alive = m_alive] {
+            if (!alive || !*alive) return;
+            if (!m_themeRuntime.PrepareOptimisticRequest(UIP3Shell::kThemeLiquidGlass, UITheme::AppearanceMode::System))
+            {
+                return; // Already liquid-glass + system -> no-op
+            }
+            if (m_callbacks.requestThemeRestoreDefault)
+            {
+                m_callbacks.requestThemeRestoreDefault();
+            }
+            SwitchVisiblePage(UITransition::Page::Theme, true);
+        };
+        m_themeButtons.push_back(UIBase::CreateBase02ActionButton(snap, std::move(resetOpts)));
+        footerRow.Children().Append(m_themeButtons.back().Root());
+        themeBody.Children().Append(footerRow);
+    }
+
+    if (!state.liveSwitchingEnabled)
+    {
+        UIBase::Base10NoticeOptions lockOpts{};
+        lockOpts.kind = UIBase::Base10NoticeKind::Restricted;
+        lockOpts.title = state.isPreviewInjected
+            ? L"环境变量只读预览模式已锁定主题切换"
+            : L"正在等待托盘宿主同步实时主题能力";
+        lockOpts.reason = state.isPreviewInjected
+            ? L"当前由 MIDISPLAY_UI_THEME_ID / MIDISPLAY_UI_APPEARANCE 覆盖展示，移除环境变量后即可恢复实时切换与持久化。"
+            : L"实时切换需与托盘宿主完成 P5 主题握手，期间仍可使用「预览」体验主题效果。";
+        m_themeNotices.push_back(UIBase::CreateBase10InlineNotice(snap, std::move(lockOpts)));
+        themeBody.Children().Append(m_themeNotices.back().Root());
+    }
 
     UIBase::Base01GroupOptions themeGrpOpts{};
-    themeGrpOpts.title = L"外观与主题中心（只读骨架）";
+    themeGrpOpts.title = L"外观与主题中心";
+    themeGrpOpts.subtitle = L"支持双主题实时热切换与隔离预览；偏好仅由托盘宿主统一落盘";
     m_themeGroups.push_back(UIBase::CreateBase01Group(snap, themeBody, std::move(themeGrpOpts)));
     m_themePageHost.Children().Append(m_themeGroups.back().Root());
+}
+
+void UIP3ControlCenterWindow::AnnounceThemeIfUpdated()
+{
+    uint64_t const seq = m_themeRuntime.AnnouncementSequence();
+    if (seq <= m_lastAnnouncedThemeSeq) return;
+    std::wstring const& text = m_themeRuntime.AnnouncementText();
+    if (text.empty()) return;
+    m_lastAnnouncedThemeSeq = seq;
+    try
+    {
+        if (m_root && m_root.XamlRoot())
+        {
+            using namespace winrt::Microsoft::UI::Xaml::Automation::Peers;
+            auto peer = FrameworkElementAutomationPeer::FromElement(m_root);
+            if (!peer)
+            {
+                peer = FrameworkElementAutomationPeer::CreatePeerForElement(m_root);
+            }
+            if (peer)
+            {
+                peer.RaiseNotificationEvent(
+                    AutomationNotificationKind::ActionCompleted,
+                    AutomationNotificationProcessing::MostRecent,
+                    winrt::hstring(text),
+                    L"MiDisplayThemeApplied");
+            }
+        }
+    }
+    catch (...) {}
+}
+
+void UIP3ControlCenterWindow::RefreshThemeFromRuntime()
+{
+    ApplyThemeVisuals();
+    RebuildSidebar(true);
+    UpdateToolbarAndNotices();
+    SwitchVisiblePage(m_navState.CurrentRoute().page, true);
+    AnnounceThemeIfUpdated();
 }
 
 void UIP3ControlCenterWindow::CancelActiveInteractions()
@@ -1819,9 +2376,23 @@ std::wstring UIP3ControlCenterWindow::BuildHomeSignature() const
 
 std::wstring UIP3ControlCenterWindow::BuildThemeSignature() const
 {
+    UIP3Shell::ModuleVisibilityPrefs prefs{};
+    prefs.showPictureControls = m_state.showPictureControls;
+    prefs.showDisplayCard = m_state.showDisplayCard;
+    prefs.showAudioMixer = m_state.showAudioMixerInPanel;
+    auto const st = m_themeRuntime.BuildThemeCenterState(prefs);
     return std::to_wstring(m_state.showPictureControls ? 1 : 0)
         + L"|" + std::to_wstring(m_state.showDisplayCard ? 1 : 0)
         + L"|" + std::to_wstring(m_state.showAudioMixerInPanel ? 1 : 0)
-        + L"|" + m_themeRuntime.ActiveThemeId()
-        + L"|" + std::to_wstring(static_cast<int>(m_themeRuntime.ActiveAppearance()));
+        + L"|" + st.activeThemeId
+        + L"|" + std::to_wstring(static_cast<int>(st.activeAppearance))
+        + L"|" + (st.liveSwitchingEnabled ? L"1" : L"0")
+        + L"|" + st.pendingThemeId
+        + L"|" + (st.isPreparing ? L"1" : L"0")
+        + L"|" + (st.isWaitingSafePoint ? L"1" : L"0")
+        + L"|" + st.lastError
+        + L"|" + st.startupFallbackNotice
+        + L"|" + (st.previewState.isOpen ? L"1" : L"0")
+        + L"|" + st.previewState.themeId
+        + L"|" + std::to_wstring(static_cast<int>(st.previewState.mode));
 }

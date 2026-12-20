@@ -390,6 +390,26 @@ struct UIP4DisplayPage::Impl
 
     // Display-10 ports + safe port learning
     P4::SafePortLearningController safePort;
+    bool portLearningSafePointHeld{ false };
+    bool confirmDialogSafePointHeld{ false };
+
+    void SyncDisplaySafePoints(bool forceClear = false)
+    {
+        bool const portActive = !forceClear && SafePortInFlight();
+        if (portLearningSafePointHeld != portActive)
+        {
+            portLearningSafePointHeld = portActive;
+            if (portActive) theme.BeginInteraction("display.port.learning");
+            else theme.EndInteraction("display.port.learning");
+        }
+        bool const confirmActive = !forceClear && (!deleteKey.empty() || !bindSourceKey.empty());
+        if (confirmDialogSafePointHeld != confirmActive)
+        {
+            confirmDialogSafePointHeld = confirmActive;
+            if (confirmActive) theme.BeginInteraction("display.confirm.dialog");
+            else theme.EndInteraction("display.confirm.dialog");
+        }
+    }
     UIBase::Base07EditField portLabelField;
     UIBase::Base07EditField portCodeField;
     UIBase::Base02Button portAddBtn;
@@ -446,6 +466,7 @@ struct UIP4DisplayPage::Impl
         try
         {
             safePort.CancelTrial();
+            SyncDisplaySafePoints(true);
             if (ticker)
             {
                 ticker.Stop();
@@ -4704,6 +4725,7 @@ struct UIP4DisplayPage::Impl
             return;
         }
         ClearPortNotice();
+        SyncDisplaySafePoints();
         wizardSig.clear();
         ScheduleRefresh();
     }
@@ -4712,6 +4734,7 @@ struct UIP4DisplayPage::Impl
     {
         safePort.CancelTrial();   // Cancel == zero hardware commands.
         safePort.Reset();
+        SyncDisplaySafePoints();
         wizardSig.clear();
         if (!note.empty()) SetPortNotice(UIBase::Base10NoticeKind::Empty, L"试切已取消", note);
         ScheduleRefresh();
@@ -4791,6 +4814,7 @@ struct UIP4DisplayPage::Impl
         spec.value = b.code;
         bool const ok = PersistCustomPort(b.screenStableKey, b.label, spec);
         safePort.Reset();
+        SyncDisplaySafePoints();
         wizardSig.clear();
         if (ok)
         {
@@ -5179,6 +5203,7 @@ struct UIP4DisplayPage::Impl
                 }
             }
         }
+        SyncDisplaySafePoints();
         if (hasSummary) RefreshAll(false);
         if (!NeedTicker() && ticker) ticker.Stop();
     }
@@ -5198,6 +5223,7 @@ struct UIP4DisplayPage::Impl
             hotplugNoticeText = L"目标显示器在拖动期间已断开或切换，操作已安全取消。";
         }
         RefreshAll(force || dragInterrupted);
+        SyncDisplaySafePoints();
         if (dragInterrupted)
         {
             theme.EndInteraction();
@@ -5239,6 +5265,7 @@ struct UIP4DisplayPage::Impl
         renameKey.clear();
         deleteKey.clear();
         bindSourceKey.clear();
+        SyncDisplaySafePoints();
         dirDyn.sig.clear();
         bindDyn.sig.clear();
         dirForce = true;
@@ -5394,6 +5421,7 @@ void UIP4DisplayPage::Impl::RefreshAll(bool force)
     UpdateCaps(force);
     UpdatePorts(force);
     UpdateCompat();
+    SyncDisplaySafePoints();
 
     if (NeedTicker()) EnsureTicker();
 }

@@ -125,18 +125,19 @@ namespace UIThemeWin
     inline UiPalette ToUiPalette(UITheme::ThemeSnapshot const& snapshot)
     {
         bool const isDark = (snapshot.effectiveMode == UITheme::ResolvedMode::Dark);
+        bool const isHybrid = IsHybridNeumorphism(snapshot);
         bool const highContrast = snapshot.environment.highContrast;
         bool const useSolidGlassFallback = ShouldFallbackToSolid(snapshot)
             || snapshot.tokens.materialFloating == UITheme::MaterialKind::Solid;
 
         auto const& t = snapshot.tokens;
-        UITheme::ColorValue const canvas        = t.Color("color.canvas");
+        UITheme::ColorValue const canvas        = isHybrid ? t.Color("color.canvas").WithAlpha(0xFF) : t.Color("color.canvas");
         UITheme::ColorValue const ice           = t.Color("color.ice");
         UITheme::ColorValue const silver        = t.Color("color.silver");
         UITheme::ColorValue const mint          = t.Color("color.mint");
-        UITheme::ColorValue const surface       = t.Color("color.surface");
-        UITheme::ColorValue const tile          = t.Color("color.tile");
-        UITheme::ColorValue const hover         = t.Color("color.hover");
+        UITheme::ColorValue const surface       = isHybrid ? t.Color("color.surface").WithAlpha(0xFF) : t.Color("color.surface");
+        UITheme::ColorValue const tile          = isHybrid ? t.Color("color.tile").WithAlpha(0xFF) : t.Color("color.tile");
+        UITheme::ColorValue const hover         = isHybrid ? t.Color("color.hover").WithAlpha(0xFF) : t.Color("color.hover");
         UITheme::ColorValue const ink           = t.Color("color.ink");
         UITheme::ColorValue const secondary     = t.Color("color.secondary");
         UITheme::ColorValue const muted         = t.Color("color.muted");

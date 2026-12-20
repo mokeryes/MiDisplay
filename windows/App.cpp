@@ -15,6 +15,8 @@ using namespace TrayProtocol;
 
 namespace
 {
+    constexpr UINT kMsgThemePhasePending = WM_APP + 114;
+
     int64_t SteadyNowMs() noexcept
     {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -154,6 +156,7 @@ void App::OnLaunched(LaunchActivatedEventArgs const&)
         if (IsP3ShellActive())
         {
             RegisterP3Presenters();
+            EnsureP3ThemeRuntime();
         }
     }
 
@@ -259,6 +262,24 @@ void App::EnsureP3ThemeRuntime()
     if (!m_p3ThemeRuntime)
     {
         m_p3ThemeRuntime = std::make_unique<UIP3ThemeRuntime>(m_policy);
+        m_themeObserverToken = m_p3ThemeRuntime->AddObserver([this, alive = m_alive] {
+            if (!alive || !*alive) return;
+            BroadcastThemeChanged();
+        });
+        m_p3ThemeRuntime->SetOnSafePointReached([this, alive = m_alive] {
+            if (!alive || !*alive) return;
+            if (!m_p3ThemeRuntime) return;
+            if (auto const prep = m_p3ThemeRuntime->CompleteDeferredPrepareIfReady())
+            {
+                SendThemeAck(
+                    prep->sessionId,
+                    prep->sequence,
+                    TrayProtocol::ThemeAckPhasePrepare,
+                    prep->ok,
+                    prep->waitingSafePoint,
+                    prep->errorCategory);
+            }
+        });
     }
 }
 
@@ -387,6 +408,18 @@ void App::EnsureP3ControlCenter()
     };
     cbs.canGoForward = [this] {
         return m_transition && m_transition->CanGoForward();
+    };
+    cbs.requestThemeApply = [this, alive = m_alive](std::string const& themeId, UITheme::AppearanceMode mode) {
+        if (!alive || !*alive) return false;
+        return SendThemeRequest(TrayProtocol::ThemeActionApply, themeId, mode);
+    };
+    cbs.requestThemeRestoreDefault = [this, alive = m_alive]() {
+        if (!alive || !*alive) return false;
+        return SendThemeRequest(TrayProtocol::ThemeActionRestoreDefault, "liquid-glass", UITheme::AppearanceMode::System);
+    };
+    cbs.requestThemeCancelPending = [this, alive = m_alive]() {
+        if (!alive || !*alive) return false;
+        return SendThemeRequest(TrayProtocol::ThemeActionCancelPending, "", UITheme::AppearanceMode::System);
     };
 
     m_p3ControlCenter = std::make_unique<UIP3ControlCenterWindow>(
@@ -525,6 +558,132 @@ bool App::SendAudioMixerCommand(TrayProtocol::AudioMixerCommandPayload const& pa
     return SendCopyData(TrayProtocol::AudioMixerCommandId, &payload, sizeof(payload));
 }
 
+bool App::SendThemeRequest(uint8_t action, std::string_view themeId, UITheme::AppearanceMode appearance)
+{
+    if (!m_tray || !IsWindow(m_tray) || !m_endpoint || !m_p3ThemeRuntime) return false;
+    uint8_t const appCode = TrayProtocol::EncodeThemeAppearanceCode(UITheme::ToString(appearance));
+    auto payload = TrayProtocol::MakeThemeRequestPayload(
+        m_p3ThemeRuntime->HostSessionId(),
+        action,
+        themeId,
+        appCode,
+        0u);
+    COPYDATASTRUCT cds{};
+    cds.dwData = TrayProtocol::ThemeRequestId;
+    cds.cbData = static_cast<DWORD>(sizeof(payload));
+    cds.lpData = &payload;
+    DWORD_PTR result{};
+    return SendMessageTimeoutW(
+        m_tray,
+        WM_COPYDATA,
+        reinterpret_cast<WPARAM>(m_endpoint),
+        reinterpret_cast<LPARAM>(&cds),
+        SMTO_ABORTIFHUNG,
+        150,
+        &result) != FALSE && result != 0;
+}
+
+bool App::SendThemeAck(
+    uint64_t sessionId,
+    uint64_t sequence,
+    uint8_t ackPhase,
+    bool ok,
+    bool waitingSafePoint,
+    std::string_view errorCategory)
+{
+    if (!m_tray || !IsWindow(m_tray) || !m_endpoint) return false;
+    auto payload = TrayProtocol::MakeThemeAckPayload(
+        sessionId,
+        sequence,
+        ackPhase,
+        ok,
+        waitingSafePoint,
+        errorCategory,
+        0u);
+    COPYDATASTRUCT cds{};
+    cds.dwData = TrayProtocol::ThemeAckId;
+    cds.cbData = static_cast<DWORD>(sizeof(payload));
+    cds.lpData = &payload;
+    DWORD_PTR result{};
+    return SendMessageTimeoutW(
+        m_tray,
+        WM_COPYDATA,
+        reinterpret_cast<WPARAM>(m_endpoint),
+        reinterpret_cast<LPARAM>(&cds),
+        SMTO_ABORTIFHUNG,
+        150,
+        &result) != FALSE && result != 0;
+}
+
+void App::ProcessPendingThemePhases()
+{
+    if (!IsP3ShellActive())
+    {
+        m_pendingThemePhases.clear();
+        return;
+    }
+    EnsureP3ThemeRuntime();
+    if (!m_p3ThemeRuntime)
+    {
+        m_pendingThemePhases.clear();
+        return;
+    }
+
+    while (!m_pendingThemePhases.empty())
+    {
+        auto const payload = m_pendingThemePhases.front();
+        m_pendingThemePhases.pop_front();
+
+        switch (payload.phase)
+        {
+        case TrayProtocol::ThemePhaseSync:
+            m_p3ThemeRuntime->HandleHostSync(payload);
+            break;
+        case TrayProtocol::ThemePhasePrepare:
+        {
+            auto const res = m_p3ThemeRuntime->HandleHostPrepare(payload);
+            SendThemeAck(
+                res.sessionId,
+                res.sequence,
+                TrayProtocol::ThemeAckPhasePrepare,
+                res.ok,
+                res.waitingSafePoint,
+                res.errorCategory);
+            break;
+        }
+        case TrayProtocol::ThemePhaseCommit:
+        {
+            bool const ok = m_p3ThemeRuntime->HandleHostCommit(payload);
+            SendThemeAck(
+                payload.sessionId,
+                payload.sequence,
+                TrayProtocol::ThemeAckPhaseCommit,
+                ok,
+                false,
+                ok ? "" : "ui_commit_failed");
+            break;
+        }
+        case TrayProtocol::ThemePhaseRollback:
+            m_p3ThemeRuntime->HandleHostRollback(payload);
+            break;
+        case TrayProtocol::ThemePhaseConfirmed:
+            m_p3ThemeRuntime->HandleHostConfirmed(payload);
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+void App::BroadcastThemeChanged()
+{
+    if (m_p3ControlCenter) m_p3ControlCenter->RefreshThemeFromRuntime();
+    if (m_p3QuickPanel) m_p3QuickPanel->RefreshThemeFromRuntime();
+    if (m_p3ContextMenu) m_p3ContextMenu->RefreshThemeFromRuntime();
+    if (m_hud) m_hud->SetThemePalette(ResolveHudThemePalette());
+    if (m_transferCapsule) m_transferCapsule->SetThemePalette(BuildTransferCapsulePalette());
+}
+
 bool App::PerformGuardedTransferAction(
     UIP4LinkKvmTransfer::TransferActionKind action,
     uint32_t slotId,
@@ -626,6 +785,12 @@ void App::SyncOverlayThemeTokens()
         }
         m_overlayThemeSent = false;
         m_lastOverlayThemeSequence = 0;
+        return;
+    }
+    // Once TrayHost has synced authoritative theme state (and no env preview override is active),
+    // TrayHost itself owns host-side overlay tokens directly from HostThemeCoordinator.
+    if (m_p3ThemeRuntime->IsHostSynced() && !m_p3ThemeRuntime->IsPreviewOverrideActive())
+    {
         return;
     }
     if (!m_tray || !IsWindow(m_tray))
@@ -1042,6 +1207,14 @@ LRESULT CALLBACK App::MessageProc(HWND hwnd, UINT message, WPARAM w, LPARAM l)
         }
         self->m_overlayThemeSent = false;
         self->m_lastOverlayThemeSequence = 0;
+        if (self->m_p3ThemeRuntime)
+        {
+            self->m_p3ThemeRuntime->RemoveObserver(self->m_themeObserverToken);
+            self->m_themeObserverToken = 0;
+            self->m_p3ThemeRuntime->SetOnSafePointReached(nullptr);
+            self->m_p3ThemeRuntime->ClearObservers();
+        }
+        self->m_pendingThemePhases.clear();
         if (self->m_p3QuickPanel) self->m_p3QuickPanel->HidePanel();
         if (self->m_p3ContextMenu) self->m_p3ContextMenu->HideMenu();
         if (self->m_p3ControlCenter) self->m_p3ControlCenter->Hide();
@@ -1063,14 +1236,31 @@ LRESULT CALLBACK App::MessageProc(HWND hwnd, UINT message, WPARAM w, LPARAM l)
     if (message == WM_COPYDATA)
     {
         auto data = reinterpret_cast<COPYDATASTRUCT const*>(l);
-        if (reinterpret_cast<HWND>(w) != self->m_tray || !data || data->dwData != SnapshotId ||
-            data->cbData != sizeof(Snapshot) || !data->lpData) return FALSE;
-        std::memcpy(&self->m_state, data->lpData, sizeof(Snapshot));
-        if (!self->m_updateQueued) self->m_updateQueued = PostMessageW(hwnd, StateChanged, 0, 0) != FALSE;
-        return TRUE;
+        if (reinterpret_cast<HWND>(w) != self->m_tray || !data || !data->lpData) return FALSE;
+        if (data->dwData == SnapshotId && data->cbData == sizeof(Snapshot))
+        {
+            std::memcpy(&self->m_state, data->lpData, sizeof(Snapshot));
+            if (!self->m_updateQueued) self->m_updateQueued = PostMessageW(hwnd, StateChanged, 0, 0) != FALSE;
+            return TRUE;
+        }
+        if (data->dwData == ThemePhaseId && data->cbData == sizeof(ThemePhasePayload))
+        {
+            ThemePhasePayload payload{};
+            std::memcpy(&payload, data->lpData, sizeof(payload));
+            if (payload.protocolVersion != ThemeProtocolVersion) return FALSE;
+            self->m_pendingThemePhases.push_back(payload);
+            PostMessageW(hwnd, kMsgThemePhasePending, 0, 0);
+            return TRUE;
+        }
+        return FALSE;
     }
     try
     {
+        if (message == kMsgThemePhasePending)
+        {
+            self->ProcessPendingThemePhases();
+            return 0;
+        }
         if (message == Present)
         {
             self->Show(static_cast<View>(w));

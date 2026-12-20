@@ -81,6 +81,11 @@ UIP3ContextMenu::~UIP3ContextMenu()
             m_root.PreviewKeyDown(m_previewKeyDownToken);
             m_previewKeyDownToken = {};
         }
+        if (m_root && m_actualThemeChangedToken.value)
+        {
+            m_root.ActualThemeChanged(m_actualThemeChangedToken);
+            m_actualThemeChangedToken = {};
+        }
         if (m_window && m_activatedToken.value)
         {
             m_window.Activated(m_activatedToken);
@@ -194,6 +199,14 @@ void UIP3ContextMenu::BuildUi()
     m_contentStack.Children().Append(m_sectionsHost);
 
     m_root.Children().Append(m_contentStack);
+
+    m_actualThemeChangedToken = m_root.ActualThemeChanged([this, alive = m_alive](auto const&, auto const&) {
+        if (!alive || !*alive) return;
+        if (m_themeRuntime.RefreshEnvironment())
+        {
+            m_themeRuntime.NotifyThemeObservers();
+        }
+    });
 
     // Esc dismisses context menu without quitting app
     m_previewKeyDownToken = m_root.PreviewKeyDown([this, alive = m_alive](auto const&, KeyRoutedEventArgs const& args) {
@@ -456,6 +469,17 @@ void UIP3ContextMenu::RebuildSections(bool force)
             m_sectionGroups.push_back(UIBase::CreateBase01Group(snap, sectionBody, std::move(grpOpts)));
             m_sectionsHost.Children().Append(m_sectionGroups.back().Root());
         }
+    }
+}
+
+void UIP3ContextMenu::RefreshThemeFromRuntime()
+{
+    ApplyThemeVisuals();
+    RebuildSections(true);
+    if (IsVisible())
+    {
+        ResizeToFitContent();
+        PositionMenu();
     }
 }
 

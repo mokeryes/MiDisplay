@@ -27,6 +27,7 @@ namespace Calibration
         constexpr UINT kMsgSyncScene = WM_APP + 240;
         constexpr UINT kMsgMoveGuides = WM_APP + 241;
         constexpr UINT kMsgShutdown = WM_APP + 242;
+        constexpr UINT kMsgThemeUpdated = WM_APP + 243;
 
         // 发起端顶部 Smoked Obsidian Liquid Glass 双色图例一体化「完成」轻浮层尺寸（DIP）
         constexpr float kDonePillShadowPadDip = 12.0f;
@@ -56,6 +57,8 @@ namespace Calibration
         std::atomic<uint32_t> g_themeSurface{ 0 };
         std::atomic<uint32_t> g_themeInk{ 0 };
         std::atomic<uint32_t> g_themeLine{ 0 };
+        std::atomic<uint64_t> g_themeEpoch{ 0 };
+        thread_local std::unordered_map<void const*, uint64_t> t_snapshotThemeEpoch;
 
         D2D1_COLOR_F ThemeOr(std::atomic<uint32_t> const& token, D2D1_COLOR_F fallback, float a) noexcept
         {
@@ -518,6 +521,13 @@ namespace Calibration
         g_themeInk.store(tokens.inkArgb, std::memory_order_relaxed);
         g_themeLine.store(tokens.lineArgb, std::memory_order_relaxed);
         g_themeActive.store(tokens.active, std::memory_order_release);
+        g_themeEpoch.fetch_add(1ULL, std::memory_order_acq_rel);
+
+        HWND target = m_atomicCmdHwnd.load(std::memory_order_acquire);
+        if (target && IsWindow(target) != FALSE)
+        {
+            PostMessageW(target, kMsgThemeUpdated, 0, 0);
+        }
     }
 
     ScreenRectPx ScreenCalibrationOverlay::GetDonePillScreenRect() const noexcept
@@ -827,6 +837,22 @@ namespace Calibration
         {
             self->m_guidePostPending.store(false, std::memory_order_release);
             self->ApplyCursorGuidesOnUiThread();
+            return 0;
+        }
+        case kMsgThemeUpdated:
+        {
+            t_snapshotThemeEpoch.clear();
+            self->m_donePillSnapshot = {};
+            for (auto& [_, pool] : self->m_screenPool)
+            {
+                for (auto& s : pool.edgeSnapshots) s = {};
+                pool.lastGuideW = 0;
+                pool.lastGuideH = 0;
+            }
+            if (self->m_activeScene.active)
+            {
+                self->ApplySceneOnUiThread(self->m_activeScene);
+            }
             return 0;
         }
         case kMsgShutdown:
@@ -1290,9 +1316,14 @@ namespace Calibration
         nextSnap.worldOriginMm = worldOriginMm;
         nextSnap.mmPerDip = mmPerDip;
 
+        uint64_t const currentThemeEpoch = g_themeEpoch.load(std::memory_order_acquire);
+        auto const epochIt = t_snapshotThemeEpoch.find(&snapshot);
+        bool const themeEpochMatched = (epochIt != t_snapshotThemeEpoch.end() && epochIt->second == currentThemeEpoch);
+
         if (surface.visible && surface.bitmapUploaded && surface.hwnd
             && IsWindowVisible(surface.hwnd) != FALSE
             && surface.width == pxW && surface.height == pxH
+            && themeEpochMatched
             && snapshot.Matches(nextSnap))
         {
             return;
@@ -1761,6 +1792,7 @@ namespace Calibration
         if (PresentSurface(surface, posX, posY, 255))
         {
             snapshot = std::move(nextSnap);
+            t_snapshotThemeEpoch[&snapshot] = currentThemeEpoch;
         }
     }
 
@@ -2246,8 +2278,13 @@ namespace Calibration
         nextPillSnap.donePressed = m_donePressed;
         nextPillSnap.dpiScale = scale;
 
+        uint64_t const currentThemeEpoch = g_themeEpoch.load(std::memory_order_acquire);
+        auto const pillEpochIt = t_snapshotThemeEpoch.find(&m_donePillSnapshot);
+        bool const pillThemeMatched = (pillEpochIt != t_snapshotThemeEpoch.end() && pillEpochIt->second == currentThemeEpoch);
+
         if (m_donePill.visible && m_donePill.bitmapUploaded && m_donePill.hwnd
             && IsWindowVisible(m_donePill.hwnd) != FALSE
+            && pillThemeMatched
             && m_donePillSnapshot.Matches(nextPillSnap))
         {
             return;
@@ -2454,6 +2491,7 @@ namespace Calibration
             // 保证顶部「完成」轻浮层位于所有边带/辅助线之上
             SetWindowPos(m_donePill.hwnd, HWND_TOPMOST, winX, winY, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOREDRAW);
             m_donePillSnapshot = nextPillSnap;
+            t_snapshotThemeEpoch[&m_donePillSnapshot] = currentThemeEpoch;
         }
 
         ScreenRectPx screenBtnRect{

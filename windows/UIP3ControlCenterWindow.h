@@ -57,6 +57,10 @@ public:
         std::function<bool(UITransition::Page)> isPageMigrated;
         std::function<bool()> canGoBack;
         std::function<bool()> canGoForward;
+        // P5 Shell-07: live theme switching IPC requests routed to TrayHost (UI never writes registry)
+        std::function<bool(std::string const& themeId, UITheme::AppearanceMode mode)> requestThemeApply;
+        std::function<bool()> requestThemeRestoreDefault;
+        std::function<bool()> requestThemeCancelPending;
     };
 
     UIP3ControlCenterWindow(
@@ -76,6 +80,7 @@ public:
         uint64_t revision,
         bool stealFocus = true);
     void ApplyState(UITransition::Summary const& summary, uint64_t revision, bool dragInterrupted = false);
+    void RefreshThemeFromRuntime();
     void RefreshToolbar();
     void Show();
     void Hide();
@@ -93,6 +98,8 @@ private:
     void SwitchVisiblePage(UITransition::Page page, bool forceRebuild = false, bool dragInterrupted = false);
     void RebuildHomePage();
     void RebuildThemePage();
+    void AnnounceThemeIfUpdated();
+    winrt::Microsoft::UI::Xaml::Controls::Border BuildThemeSwatchPreview(UITheme::ThemeSnapshot const& cardSnap);
     void CancelActiveInteractions();
     bool HasActiveInteraction() const;
 
@@ -168,6 +175,14 @@ private:
     std::vector<UIBase::Base04ToggleControl> m_themeToggles;
     std::vector<UIBase::Base09StatusReadout> m_themeReadouts;
     std::vector<UIBase::Base10InlineNotice> m_themeNotices;
+    std::vector<UIBase::Base02Button> m_themeButtons;
+    std::vector<UIBase::Base05OptionGroup> m_themeOptionGroups;
+    std::vector<UIBase::Base06RangeSliderControl> m_themePreviewSliders;
+    std::vector<UIBase::Base11ProgressIndicator> m_themePreviewProgress;
+    uint64_t m_lastAnnouncedThemeSeq{ 0 };
+    bool m_previewSampleToggleVal{ true };
+    double m_previewSampleSliderVal{ 64.0 };
+    std::wstring m_previewSampleStatusText{ L"示例按钮待点击" };
 
     // P4a + P4b + P4c native pages (own their persistent widgets; kept alive across snapshots)
     std::unique_ptr<UIP4DisplayPage> m_displayPage;

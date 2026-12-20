@@ -884,6 +884,7 @@ struct UIP4LayoutCanvasView::Impl
 
         CancelCommitTimeout();
         statusMessage.clear();
+        SyncLayoutDragSafePoint(true);
         try { v->border.Focus(FocusState::Pointer); } catch (...) {}
         args.Handled(true);
         RestyleAll();
@@ -935,6 +936,7 @@ struct UIP4LayoutCanvasView::Impl
         dragKey.clear();
         activePointerId = 0;
         draftActive = DraftDiffersFromBaseline();
+        SyncLayoutDragSafePoint(false);
 
         // Engine state is final before the capture is released (CaptureLost re-enters OnPointerLost).
         if (auto* v = FindVisual(key))
@@ -1123,6 +1125,22 @@ struct UIP4LayoutCanvasView::Impl
         }
     }
 
+    bool layoutDragTokenHeld{ false };
+
+    void SyncLayoutDragSafePoint(bool active)
+    {
+        if (layoutDragTokenHeld == active) return;
+        layoutDragTokenHeld = active;
+        if (active)
+        {
+            theme.BeginInteraction("layout.canvas.drag");
+        }
+        else
+        {
+            theme.EndInteraction("layout.canvas.drag");
+        }
+    }
+
     void CancelInteractionInternal(bool reload)
     {
         bool const wasActive = engine.IsDragging() || draftActive;
@@ -1134,6 +1152,7 @@ struct UIP4LayoutCanvasView::Impl
         dragKey.clear();
         activePointerId = 0;
         draftActive = false;
+        SyncLayoutDragSafePoint(false);
         ReleaseAllCaptures();
         CancelCommitTimeout();
         statusMessage.clear();
@@ -1209,6 +1228,7 @@ struct UIP4LayoutCanvasView::Impl
             if (engine.IsDragging()) engine.CancelDrag();
         }
         catch (...) {}
+        SyncLayoutDragSafePoint(false);
         draftActive = false;
         frozen = false;
         dragKey.clear();
