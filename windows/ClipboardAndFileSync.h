@@ -12,6 +12,10 @@
 #include "ClipboardSyncProtocol.h"
 #include "PeerProtocol.h"
 
+#ifndef MIDISPLAY_DISABLE_RUST_CLIPBOARD_BRIDGE
+#include "RustClipboardFileBridge.h"
+#endif
+
 #include <algorithm>
 #include <cstdint>
 #include <deque>
@@ -30,6 +34,22 @@
 
 namespace ClipboardAndFileSync
 {
+#ifndef MIDISPLAY_TRANSFER_ENGINE_TYPES_DEFINED
+#define MIDISPLAY_TRANSFER_ENGINE_TYPES_DEFINED
+    enum class TransferEngineBackend : uint8_t
+    {
+        Legacy = 0,
+        RustCoreV3 = 1,
+    };
+
+    enum class NegotiatedTransferProtocol : uint8_t
+    {
+        Unknown = 0,
+        V2Legacy = 2,
+        V3RustBlake3Lz4 = 3,
+    };
+#endif
+
     inline constexpr int kPasteHotkeyId = 0x51C0;
     inline constexpr uint64_t kDragFileTokenTtlMs = 30000ULL;
     inline constexpr uint64_t kFallbackDefaultBannerHoldMs = 6000ULL;
@@ -835,6 +855,10 @@ namespace ClipboardAndFileSync
         void SetEnabled(bool enabled);
         void SetDefaultPasteDirectory(std::wstring dir);
         void SetPeerConnectionState(bool controlConnected, bool bulkConnected, std::string peerOs);
+
+        // Phase 2 Rust Core 灰度开关与协议协商（MIDISPLAY_TRANSFER_ENGINE=legacy 时自动走全量 C++ 旧路径）
+        TransferEngineBackend GetTransferEngineBackend() const noexcept;
+        NegotiatedTransferProtocol NegotiatePeerTransferProtocol(uint64_t peerCapabilityFlags) const noexcept;
 
         // 独立跨设备拖拽授权槽（线程安全叶子锁，绝不污染系统剪贴板或已有 Ctrl+V RemoteFileIndex）
         void AuthorizeDragToken(

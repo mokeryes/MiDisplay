@@ -28,6 +28,7 @@ aes-gcm = "0.10"
 arc-swap = "1"
 base64 = "0.22"
 bitflags = "2"
+blake3 = { version = "1", default-features = false }
 cargo_metadata = "0.19"
 cbindgen = "0.28"
 cc = "1"
@@ -36,6 +37,7 @@ ed25519-dalek = { version = "2", features = ["rand_core"] }
 getrandom = "0.2"
 hkdf = "0.12"
 hmac = "0.12"
+lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode", "frame"] }
 mio = { version = "1", features = ["os-poll", "net"] }
 p256 = { version = "0.13", features = ["ecdsa", "ecdh"] }
 rand_core = { version = "0.6", features = ["getrandom"] }

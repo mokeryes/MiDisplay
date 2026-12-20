@@ -16,14 +16,15 @@ use midisplay_proto::{
     PORT_CONTROL_TCP, PORT_DISCOVERY_UDP, PORT_MEDIA_UDP,
 };
 use midisplay_runtime::{
-    CalibrationPoll, CoreRuntime, CoreRuntimeConfig, MdSpscAudioRing, PcmChunkSink,
+    CalibrationPoll, CommitError, CoreRuntime, CoreRuntimeConfig, MdSpscAudioRing, PcmChunkSink,
     RtEndpointAtomics, RtRenderState, RuntimeError, RuntimeIntent, TimestampedRingAnchor,
-    MAX_AUDIO_ENDPOINTS,
+    TransferProtocolMode, TransferSummary, MAX_AUDIO_ENDPOINTS,
 };
 use os_clock::{HostOverrideClock, OsMonotonicClock};
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
@@ -236,6 +237,7 @@ pub unsafe extern "C" fn md_core_create(
             },
             agent_auth_level,
             audio_opus_fallback_enabled: true,
+            transfer_engine_v3_enabled: true,
         };
 
         let clock_source: Arc<dyn MonotonicClockSource> = match cbs.now_mono_us_override {
@@ -728,15 +730,17 @@ pub unsafe extern "C" fn md_core_read_snapshot_json(
 /// Releases a byte slice allocated by Rust (`{ NULL, 0, 0 }` is a safe no-op).
 ///
 /// # Safety
-/// Non-null `slice` must have been returned by `md_core_read_snapshot_json` and freed at most once.
+/// Non-null `slice` must have been returned by a Rust FFI function that writes an owned
+/// `MdByteSlice` (such as `md_core_read_snapshot_json`, `md_clipboard_*`, `md_drag_*`,
+/// `md_transfer_drr_dequeue`, or `md_path_*`) and must be freed at most once.
 #[no_mangle]
 pub unsafe extern "C" fn md_core_free_slice(slice: MdByteSlice) {
     if slice.ptr.is_null() || slice.cap == 0 {
         return;
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: `slice` was returned by Rust `Vec::into_raw_parts` in `md_core_read_snapshot_json`
-        // and is freed at most once.
+        // SAFETY: `slice` was returned by Rust `Vec` raw-parts allocation (`vec_into_md_byte_slice`
+        // or `md_core_read_snapshot_json`) and is freed at most once.
         let vec = unsafe { Vec::from_raw_parts(slice.ptr, slice.len, slice.cap) };
         drop(vec);
     }));
@@ -804,6 +808,47 @@ unsafe fn core_ref<'a>(handle: *mut MdCoreRuntime) -> Option<&'a MdCoreRuntime> 
         // SAFETY: Caller guarantees the non-null handle is live.
         Some(unsafe { &*handle })
     }
+}
+
+/// Looks up a live const runtime handle, returning `None` for null.
+///
+/// # Safety
+/// A non-null `handle` must be a live handle returned by `md_core_create`.
+unsafe fn core_ref_const<'a>(handle: *const MdCoreRuntime) -> Option<&'a MdCoreRuntime> {
+    if handle.is_null() {
+        None
+    } else {
+        // SAFETY: Caller guarantees the non-null handle is live.
+        Some(unsafe { &*handle })
+    }
+}
+
+/// Transfers ownership of a `Vec<u8>` into an `MdByteSlice` compatible with `md_core_free_slice`.
+fn vec_into_md_byte_slice(mut bytes: Vec<u8>) -> MdByteSlice {
+    if bytes.is_empty() {
+        return MdByteSlice::default();
+    }
+    let ptr = bytes.as_mut_ptr();
+    let len = bytes.len();
+    let cap = bytes.capacity();
+    core::mem::forget(bytes);
+    MdByteSlice { ptr, len, cap }
+}
+
+/// Safely borrows a UTF-8 byte slice from raw FFI `(ptr, len)` pointers.
+///
+/// # Safety
+/// When `len > 0`, `ptr` must be non-null and readable for `len` bytes during this call.
+unsafe fn read_utf8_slice<'a>(ptr: *const u8, len: usize) -> Result<&'a str, MdStatus> {
+    if len == 0 {
+        return Ok("");
+    }
+    if ptr.is_null() {
+        return Err(MdStatus::MdErrInvalidArg);
+    }
+    // SAFETY: Caller guarantees `ptr` is readable for `len` bytes.
+    let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+    core::str::from_utf8(bytes).map_err(|_| MdStatus::MdErrInvalidArg)
 }
 
 /// Fires `on_snapshot_changed` if the snapshot generation moved since `gen_before`.
@@ -1475,6 +1520,680 @@ pub unsafe extern "C" fn md_audio_pump_local_capture_packets(
                 MdStatus::MdOk
             }
             Err(e) => map_runtime_error(&e),
+        }
+    })
+}
+
+// ===========================================================================
+// Phase 2 (M6) Additive C99 FFI Exports: Clipboard, Drag, Multi-Stream File
+// Transfer Engine, TCP 49529 DRR Scheduler, and Strict Path Sanitizer
+// ===========================================================================
+
+/// Enables (`enabled != 0`) or disables (`enabled == 0`) the M6 v3 file transfer engine
+/// (BLAKE3 + adaptive LZ4), dynamically updating `CAP_FILE_PULL_STREAM` (Bit 10) in the
+/// published snapshot.
+///
+/// # Safety
+/// `handle` must be a live `MdCoreRuntime` handle if non-null.
+#[no_mangle]
+pub unsafe extern "C" fn md_transfer_set_v3_enabled(
+    handle: *mut MdCoreRuntime,
+    enabled: u8,
+) -> MdStatus {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        status_gen(
+            core,
+            core.runtime.set_transfer_engine_v3_enabled(enabled != 0),
+        )
+    })
+}
+
+/// Returns `1` if the M6 v3 file transfer engine is enabled on `handle`, or `0` otherwise
+/// (including when `handle` is NULL).
+///
+/// # Safety
+/// `handle` must be a live `MdCoreRuntime` handle if non-null.
+#[no_mangle]
+pub unsafe extern "C" fn md_transfer_is_v3_enabled(handle: *const MdCoreRuntime) -> u8 {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref_const(handle) }) else {
+        return 0;
+    };
+    ffi_guard!(Some(&core.callbacks), 0, {
+        u8::from(core.runtime.transfer_engine_v3_enabled())
+    })
+}
+
+/// Negotiates the transfer protocol mode against `peer_capability_flags`.
+///
+/// Returns `3` for `V3` (BLAKE3 + adaptive LZ4), `2` for `V2Legacy` (SHA-256 raw), or `0` on
+/// a NULL handle or caught panic.
+///
+/// # Safety
+/// `handle` must be a live `MdCoreRuntime` handle if non-null.
+#[no_mangle]
+pub unsafe extern "C" fn md_transfer_negotiate_protocol(
+    handle: *const MdCoreRuntime,
+    peer_capability_flags: u64,
+) -> u8 {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref_const(handle) }) else {
+        return 0;
+    };
+    ffi_guard!(Some(&core.callbacks), 0, {
+        match core
+            .runtime
+            .negotiate_transfer_protocol(peer_capability_flags)
+        {
+            TransferProtocolMode::V3 => 3,
+            TransferProtocolMode::V2Legacy => 2,
+        }
+    })
+}
+
+/// Evaluates a local OS clipboard change JSON request through the 4-layer loop-free clipboard FSM
+/// (privacy filter, self-write echo guard, LWW clock, 3-tier routing) and writes the JSON
+/// routing decision into `*out_json` (caller must release via `md_core_free_slice`).
+///
+/// # Safety
+/// `handle` must be live; `req_json_ptr` must be readable for `req_json_len` bytes; `out_json`
+/// must be a valid writable `MdByteSlice` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn md_clipboard_observe_local_json(
+    handle: *mut MdCoreRuntime,
+    req_json_ptr: *const u8,
+    req_json_len: usize,
+    now_mono_us: i64,
+    out_json: *mut MdByteSlice,
+) -> MdStatus {
+    if !out_json.is_null() {
+        // SAFETY: Caller guarantees non-null `out_json` is writable.
+        unsafe {
+            *out_json = MdByteSlice::default();
+        }
+    }
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    if out_json.is_null() || req_json_ptr.is_null() || req_json_len == 0 {
+        return MdStatus::MdErrInvalidArg;
+    }
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        // SAFETY: `req_json_ptr` was checked non-null and readable for `req_json_len` bytes.
+        let req_str = match unsafe { read_utf8_slice(req_json_ptr, req_json_len) } {
+            Ok(s) => s,
+            Err(status) => return status,
+        };
+        let gen_before = core.runtime.snapshot().generation;
+        let result = core
+            .runtime
+            .clipboard_observe_local_json(req_str, now_mono_us);
+        notify_if_changed(core, gen_before);
+        match result {
+            Ok(json) => {
+                // SAFETY: `out_json` was validated non-null above.
+                unsafe {
+                    *out_json = vec_into_md_byte_slice(json.into_bytes());
+                }
+                MdStatus::MdOk
+            }
+            Err(e) => map_runtime_error(&e),
+        }
+    })
+}
+
+/// Ingests a remote clipboard JSON event (`0x20` text, `0x21..0x23` blob, `0x24` file index, or
+/// `clear_file_index`), updates snapshot M6 fields when mutated, and writes the JSON action +
+/// echo-guard info into `*out_json` (caller must release via `md_core_free_slice`).
+///
+/// # Safety
+/// `handle` must be live; `req_json_ptr` must be readable for `req_json_len` bytes; `out_json`
+/// must be a valid writable `MdByteSlice` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn md_clipboard_ingest_remote_json(
+    handle: *mut MdCoreRuntime,
+    req_json_ptr: *const u8,
+    req_json_len: usize,
+    now_mono_us: i64,
+    out_json: *mut MdByteSlice,
+) -> MdStatus {
+    if !out_json.is_null() {
+        // SAFETY: Caller guarantees non-null `out_json` is writable.
+        unsafe {
+            *out_json = MdByteSlice::default();
+        }
+    }
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    if out_json.is_null() || req_json_ptr.is_null() || req_json_len == 0 {
+        return MdStatus::MdErrInvalidArg;
+    }
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        // SAFETY: `req_json_ptr` was checked non-null and readable for `req_json_len` bytes.
+        let req_str = match unsafe { read_utf8_slice(req_json_ptr, req_json_len) } {
+            Ok(s) => s,
+            Err(status) => return status,
+        };
+        let gen_before = core.runtime.snapshot().generation;
+        let result = core
+            .runtime
+            .clipboard_ingest_remote_json(req_str, now_mono_us);
+        notify_if_changed(core, gen_before);
+        match result {
+            Ok(json) => {
+                // SAFETY: `out_json` was validated non-null above.
+                unsafe {
+                    *out_json = vec_into_md_byte_slice(json.into_bytes());
+                }
+                MdStatus::MdOk
+            }
+            Err(e) => map_runtime_error(&e),
+        }
+    })
+}
+
+/// Clears any armed remote file index without triggering a file pull and publishes an updated
+/// runtime snapshot.
+///
+/// # Safety
+/// `handle` must be a live `MdCoreRuntime` handle if non-null.
+#[no_mangle]
+pub unsafe extern "C" fn md_clipboard_clear_remote_file_index(
+    handle: *mut MdCoreRuntime,
+) -> MdStatus {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        status_gen(core, core.runtime.clipboard_clear_remote_file_index())
+    })
+}
+
+/// Validates a 64-hex clipboard file pull token in constant time against the 16-slot 600 s pool.
+///
+/// If valid, writes JSON token metadata into `*out_json` (caller must release via
+/// `md_core_free_slice`). If invalid or expired, writes `{ NULL, 0, 0 }` and returns `MD_OK`.
+///
+/// # Safety
+/// `handle` must be live; `token_ptr` must be readable for `token_len` bytes when `token_len > 0`;
+/// `out_json` must be a valid writable `MdByteSlice` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn md_clipboard_validate_file_token(
+    handle: *mut MdCoreRuntime,
+    token_ptr: *const u8,
+    token_len: usize,
+    now_mono_us: i64,
+    out_json: *mut MdByteSlice,
+) -> MdStatus {
+    if !out_json.is_null() {
+        // SAFETY: Caller guarantees non-null `out_json` is writable.
+        unsafe {
+            *out_json = MdByteSlice::default();
+        }
+    }
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    if out_json.is_null() || (token_len > 0 && token_ptr.is_null()) {
+        return MdStatus::MdErrInvalidArg;
+    }
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        // SAFETY: `token_ptr` is readable for `token_len` bytes when non-zero.
+        let token = match unsafe { read_utf8_slice(token_ptr, token_len) } {
+            Ok(s) => s,
+            Err(status) => return status,
+        };
+        match core.runtime.clipboard_validate_file_token(token, now_mono_us) {
+            Ok(Some(json)) => {
+                // SAFETY: `out_json` was validated non-null above.
+                unsafe {
+                    *out_json = vec_into_md_byte_slice(json.into_bytes());
+                }
+                MdStatus::MdOk
+            }
+            Ok(None) => MdStatus::MdOk,
+            Err(e) => map_runtime_error(&e),
+        }
+    })
+}
+
+/// Authorizes an isolated outbound cross-screen drag (`0x2B`, 30 s one-shot token) with zero
+/// clipboard pollution and writes JSON into `*out_json` (caller frees via `md_core_free_slice`).
+///
+/// # Safety
+/// `handle` must be live; `req_json_ptr` must be readable for `req_json_len` bytes; `out_json`
+/// must be a valid writable `MdByteSlice` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn md_drag_authorize_outbound_json(
+    handle: *mut MdCoreRuntime,
+    req_json_ptr: *const u8,
+    req_json_len: usize,
+    now_mono_us: i64,
+    out_json: *mut MdByteSlice,
+) -> MdStatus {
+    if !out_json.is_null() {
+        // SAFETY: Caller guarantees non-null `out_json` is writable.
+        unsafe {
+            *out_json = MdByteSlice::default();
+        }
+    }
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    if out_json.is_null() || req_json_ptr.is_null() || req_json_len == 0 {
+        return MdStatus::MdErrInvalidArg;
+    }
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        // SAFETY: `req_json_ptr` was checked non-null and readable for `req_json_len` bytes.
+        let req_str = match unsafe { read_utf8_slice(req_json_ptr, req_json_len) } {
+            Ok(s) => s,
+            Err(status) => return status,
+        };
+        match core
+            .runtime
+            .drag_authorize_outbound_json(req_str, now_mono_us)
+        {
+            Ok(json) => {
+                // SAFETY: `out_json` was validated non-null above.
+                unsafe {
+                    *out_json = vec_into_md_byte_slice(json.into_bytes());
+                }
+                MdStatus::MdOk
+            }
+            Err(e) => map_runtime_error(&e),
+        }
+    })
+}
+
+/// Validates and atomically consumes a one-shot outbound cross-screen drag token (`0x2C`, 30 s TTL)
+/// in constant time.
+///
+/// If valid, writes JSON grant metadata into `*out_json` (caller frees via `md_core_free_slice`).
+/// If invalid, expired, or already consumed, writes `{ NULL, 0, 0 }` and returns `MD_OK`.
+///
+/// # Safety
+/// `handle` must be live; `token_ptr` must be readable for `token_len` bytes when `token_len > 0`;
+/// `out_json` must be a valid writable `MdByteSlice` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn md_drag_validate_and_consume_token(
+    handle: *mut MdCoreRuntime,
+    token_ptr: *const u8,
+    token_len: usize,
+    now_mono_us: i64,
+    out_json: *mut MdByteSlice,
+) -> MdStatus {
+    if !out_json.is_null() {
+        // SAFETY: Caller guarantees non-null `out_json` is writable.
+        unsafe {
+            *out_json = MdByteSlice::default();
+        }
+    }
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    if out_json.is_null() || (token_len > 0 && token_ptr.is_null()) {
+        return MdStatus::MdErrInvalidArg;
+    }
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        // SAFETY: `token_ptr` is readable for `token_len` bytes when non-zero.
+        let token = match unsafe { read_utf8_slice(token_ptr, token_len) } {
+            Ok(s) => s,
+            Err(status) => return status,
+        };
+        match core
+            .runtime
+            .drag_validate_and_consume_token(token, now_mono_us)
+        {
+            Ok(Some(json)) => {
+                // SAFETY: `out_json` was validated non-null above.
+                unsafe {
+                    *out_json = vec_into_md_byte_slice(json.into_bytes());
+                }
+                MdStatus::MdOk
+            }
+            Ok(None) => MdStatus::MdOk,
+            Err(e) => map_runtime_error(&e),
+        }
+    })
+}
+
+/// Revokes active cross-screen drag state.
+///
+/// Pass `drag_id_ptr = NULL` or `drag_id_len = 0` to revoke all active drag slots, or pass a
+/// UTF-8 session ID / drag token hex to revoke only a matching session.
+///
+/// # Safety
+/// `handle` must be live; if `drag_id_len > 0`, `drag_id_ptr` must be readable for `drag_id_len`
+/// bytes.
+#[no_mangle]
+pub unsafe extern "C" fn md_drag_revoke(
+    handle: *mut MdCoreRuntime,
+    drag_id_ptr: *const u8,
+    drag_id_len: usize,
+) -> MdStatus {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    if drag_id_len > 0 && drag_id_ptr.is_null() {
+        return MdStatus::MdErrInvalidArg;
+    }
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        let drag_id = if drag_id_len == 0 || drag_id_ptr.is_null() {
+            None
+        } else {
+            // SAFETY: `drag_id_ptr` is non-null and readable for `drag_id_len` bytes.
+            match unsafe { read_utf8_slice(drag_id_ptr, drag_id_len) } {
+                Ok(s) => Some(s),
+                Err(status) => return status,
+            }
+        };
+        match core.runtime.drag_revoke(drag_id) {
+            Ok(()) => MdStatus::MdOk,
+            Err(e) => map_runtime_error(&e),
+        }
+    })
+}
+
+/// Upserts an active file transfer summary in the published runtime snapshot (updates
+/// `MdCoreSnapshotPod.header.active_transfer_count` and JSON `transfers`).
+///
+/// # Safety
+/// `handle` must be a live `MdCoreRuntime` handle if non-null.
+#[no_mangle]
+pub unsafe extern "C" fn md_transfer_upsert_summary(
+    handle: *mut MdCoreRuntime,
+    transfer_id: u64,
+    item_count: u32,
+    transferred_bytes: u64,
+    total_bytes: u64,
+) -> MdStatus {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        status_gen(
+            core,
+            core.runtime.transfer_register_or_update(TransferSummary {
+                transfer_id,
+                item_count,
+                transferred_bytes,
+                total_bytes,
+            }),
+        )
+    })
+}
+
+/// Removes an active file transfer summary from the runtime snapshot.
+///
+/// # Safety
+/// `handle` must be a live `MdCoreRuntime` handle if non-null.
+#[no_mangle]
+pub unsafe extern "C" fn md_transfer_remove_summary(
+    handle: *mut MdCoreRuntime,
+    transfer_id: u64,
+) -> MdStatus {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        status_gen(core, core.runtime.transfer_remove(transfer_id))
+    })
+}
+
+/// Enqueues a bulk wire frame into the TCP 49529 3-class DRR scheduler (`priority`: `0` = P0,
+/// `1` = P1, `2` = P2).
+///
+/// # Safety
+/// `handle` must be live; when `data_len > 0`, `data_ptr` must be readable for `data_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn md_transfer_drr_enqueue(
+    handle: *mut MdCoreRuntime,
+    priority: u8,
+    flow_id: u32,
+    data_ptr: *const u8,
+    data_len: usize,
+) -> MdStatus {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    if data_len > 0 && data_ptr.is_null() {
+        return MdStatus::MdErrInvalidArg;
+    }
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        let payload = if data_len == 0 {
+            Vec::new()
+        } else {
+            // SAFETY: `data_ptr` is non-null and readable for `data_len` bytes during this call.
+            unsafe { core::slice::from_raw_parts(data_ptr, data_len) }.to_vec()
+        };
+        match core.runtime.drr_enqueue_bulk(priority, flow_id, payload) {
+            Ok(()) => MdStatus::MdOk,
+            Err(e) => map_runtime_error(&e),
+        }
+    })
+}
+
+/// Dequeues the next scheduled bulk wire frame from the TCP 49529 DRR scheduler (`P0 > P1 > P2`).
+///
+/// If the queue is empty, writes `{ NULL, 0, 0 }` to `*out_data` and returns `MD_OK`.
+/// Non-null payloads written into `*out_data` must be released via `md_core_free_slice`.
+/// `out_priority` and `out_flow_id` may be NULL if the caller does not need them.
+///
+/// # Safety
+/// `handle` must be live; `out_data` must be a valid writable `MdByteSlice` pointer; non-null
+/// `out_priority` and `out_flow_id` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn md_transfer_drr_dequeue(
+    handle: *mut MdCoreRuntime,
+    out_priority: *mut u8,
+    out_flow_id: *mut u32,
+    out_data: *mut MdByteSlice,
+) -> MdStatus {
+    if !out_data.is_null() {
+        // SAFETY: Caller guarantees non-null `out_data` is writable.
+        unsafe {
+            *out_data = MdByteSlice::default();
+        }
+    }
+    if !out_priority.is_null() {
+        // SAFETY: Caller guarantees non-null `out_priority` is writable.
+        unsafe {
+            *out_priority = 0;
+        }
+    }
+    if !out_flow_id.is_null() {
+        // SAFETY: Caller guarantees non-null `out_flow_id` is writable.
+        unsafe {
+            *out_flow_id = 0;
+        }
+    }
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    if out_data.is_null() {
+        return MdStatus::MdErrInvalidArg;
+    }
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        match core.runtime.drr_dequeue_bulk() {
+            Ok(Some((priority, flow_id, data))) => {
+                if !out_priority.is_null() {
+                    // SAFETY: Non-null `out_priority` is writable per the contract.
+                    unsafe {
+                        *out_priority = priority;
+                    }
+                }
+                if !out_flow_id.is_null() {
+                    // SAFETY: Non-null `out_flow_id` is writable per the contract.
+                    unsafe {
+                        *out_flow_id = flow_id;
+                    }
+                }
+                // SAFETY: `out_data` was validated non-null above.
+                unsafe {
+                    *out_data = vec_into_md_byte_slice(data);
+                }
+                MdStatus::MdOk
+            }
+            Ok(None) => MdStatus::MdOk,
+            Err(e) => map_runtime_error(&e),
+        }
+    })
+}
+
+/// Drops all queued frames belonging to `flow_id` in the TCP 49529 DRR scheduler.
+///
+/// # Safety
+/// `handle` must be a live `MdCoreRuntime` handle if non-null.
+#[no_mangle]
+pub unsafe extern "C" fn md_transfer_drr_cancel_flow(
+    handle: *mut MdCoreRuntime,
+    flow_id: u32,
+) -> MdStatus {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        match core.runtime.drr_cancel_flow(flow_id) {
+            Ok(()) => MdStatus::MdOk,
+            Err(e) => map_runtime_error(&e),
+        }
+    })
+}
+
+/// Validates and normalizes a cross-platform relative path (`raw_ptr[0..raw_len]`).
+///
+/// On success, writes the normalized forward-slash UTF-8 relative path into `*out_utf8`
+/// (caller must release via `md_core_free_slice`) and returns `MD_OK`. Rejects traversal,
+/// absolute/UNC paths, drive letters/ADS colons, control bytes, trailing spaces/dots, and
+/// Windows reserved device names with `MD_ERR_INVALID_ARG`.
+///
+/// # Safety
+/// `raw_ptr` must be readable for `raw_len` bytes; `out_utf8` must be a valid writable
+/// `MdByteSlice` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn md_path_sanitize_relative(
+    raw_ptr: *const u8,
+    raw_len: usize,
+    out_utf8: *mut MdByteSlice,
+) -> MdStatus {
+    if !out_utf8.is_null() {
+        // SAFETY: Caller guarantees non-null `out_utf8` is writable.
+        unsafe {
+            *out_utf8 = MdByteSlice::default();
+        }
+    }
+    if out_utf8.is_null() || raw_ptr.is_null() || raw_len == 0 {
+        return MdStatus::MdErrInvalidArg;
+    }
+    ffi_guard!(None, MdStatus::MdErrInternalPanic, {
+        // SAFETY: `raw_ptr` was validated non-null and readable for `raw_len` bytes.
+        let raw = match unsafe { read_utf8_slice(raw_ptr, raw_len) } {
+            Ok(s) => s,
+            Err(status) => return status,
+        };
+        match CoreRuntime::sanitize_relative_path(raw) {
+            Ok(clean) => {
+                // SAFETY: `out_utf8` was validated non-null above.
+                unsafe {
+                    *out_utf8 = vec_into_md_byte_slice(clean.into_bytes());
+                }
+                MdStatus::MdOk
+            }
+            Err(_) => MdStatus::MdErrInvalidArg,
+        }
+    })
+}
+
+/// Atomically commits a staging file into `dest_dir/desired_name` without ever overwriting an
+/// existing file (automatically choosing `<stem> (1).<ext>`, `<stem> (2).<ext>`, ... on
+/// exact or case-folded collisions).
+///
+/// On success, writes the final committed UTF-8 path into `*out_final_path_utf8` (caller must
+/// release via `md_core_free_slice`) and returns `MD_OK`.
+///
+/// # Safety
+/// `staging_ptr`, `dest_dir_ptr`, and `desired_name_ptr` must be readable for their respective
+/// byte lengths; `out_final_path_utf8` must be a valid writable `MdByteSlice` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn md_path_commit_staging_no_overwrite(
+    staging_ptr: *const u8,
+    staging_len: usize,
+    dest_dir_ptr: *const u8,
+    dest_dir_len: usize,
+    desired_name_ptr: *const u8,
+    desired_name_len: usize,
+    out_final_path_utf8: *mut MdByteSlice,
+) -> MdStatus {
+    if !out_final_path_utf8.is_null() {
+        // SAFETY: Caller guarantees non-null `out_final_path_utf8` is writable.
+        unsafe {
+            *out_final_path_utf8 = MdByteSlice::default();
+        }
+    }
+    if out_final_path_utf8.is_null()
+        || staging_ptr.is_null()
+        || staging_len == 0
+        || dest_dir_ptr.is_null()
+        || dest_dir_len == 0
+        || desired_name_ptr.is_null()
+        || desired_name_len == 0
+    {
+        return MdStatus::MdErrInvalidArg;
+    }
+    ffi_guard!(None, MdStatus::MdErrInternalPanic, {
+        // SAFETY: Input pointers were validated non-null and readable for their lengths.
+        let staging = match unsafe { read_utf8_slice(staging_ptr, staging_len) } {
+            Ok(s) => s,
+            Err(status) => return status,
+        };
+        // SAFETY: Input pointers were validated non-null and readable for their lengths.
+        let dest_dir = match unsafe { read_utf8_slice(dest_dir_ptr, dest_dir_len) } {
+            Ok(s) => s,
+            Err(status) => return status,
+        };
+        // SAFETY: Input pointers were validated non-null and readable for their lengths.
+        let desired_name = match unsafe { read_utf8_slice(desired_name_ptr, desired_name_len) } {
+            Ok(s) => s,
+            Err(status) => return status,
+        };
+        match CoreRuntime::commit_staging_no_overwrite(
+            Path::new(staging),
+            Path::new(dest_dir),
+            desired_name,
+        ) {
+            Ok(final_path) => {
+                let utf8 = final_path.to_string_lossy().into_owned();
+                // SAFETY: `out_final_path_utf8` was validated non-null above.
+                unsafe {
+                    *out_final_path_utf8 = vec_into_md_byte_slice(utf8.into_bytes());
+                }
+                MdStatus::MdOk
+            }
+            Err(CommitError::InvalidPath(_)) => MdStatus::MdErrInvalidArg,
+            Err(
+                CommitError::StagingMissing(_)
+                | CommitError::StagingIsNotRegularFile(_)
+                | CommitError::DestDirInvalid(_)
+                | CommitError::TooManyCollisions
+                | CommitError::Io(_),
+            ) => MdStatus::MdErrIo,
         }
     })
 }

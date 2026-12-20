@@ -19,6 +19,7 @@ midisplay-clock.workspace = true
 midisplay-net.workspace = true
 midisplay-proto.workspace = true
 midisplay-runtime.workspace = true
+midisplay-synergy.workspace = true
 
 [dev-dependencies]
 cargo_metadata.workspace = true
