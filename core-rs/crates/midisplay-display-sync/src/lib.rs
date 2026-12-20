@@ -1,107 +1,71 @@
 #![forbid(unsafe_code)]
 
-//! M3 Multi-node physical millimeter topology & seam warp + M4 DDC relay & PortHostSync
-//! (Phase 0 skeleton).
+//! M3 Multi-node physical millimeter topology & seam warp + M4 DDC relay,
+//! `PortHostSync`, and `OffHostDisconnectPolicy` pure-Rust Sans-IO engine.
 
-use midisplay_clock::ClockSnapshot;
-use midisplay_proto::{HostId, MonitorLeaseHostId};
-use serde::{Deserialize, Serialize};
+pub mod coordinator;
+pub mod ddc_relay;
+pub mod off_host;
+pub mod port_host;
+pub mod seam;
+pub mod topology;
 
-/// 2D rectangle in OS pointer coordinates or physical millimeters.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct RectF64 {
-    pub x: f64,
-    pub y: f64,
-    pub width: f64,
-    pub height: f64,
-}
+// Re-export key M3 topology types & functions (including all Phase 0 public items).
+pub use topology::{
+    effective_ppi, is_shared_physical_monitor, layout_event_unified_us, merge_layout_lww,
+    relative_ppi_diff, resolve_shared_monitor_groups, DisplayEdge, RectF64, ScreenPoint,
+    ScreenVector, SharedMonitorGroup, SharedMonitorMember, SmartMonitorPortBinding,
+    UnifiedDisplayNode, UnifiedWorkspaceLayout, MILLIMETERS_PER_INCH, SHARED_SMART_MONITOR_PORTS,
+};
 
-/// Physical millimeter display descriptor within `UnifiedWorkspaceLayout v3`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct UnifiedDisplayNode {
-    pub host_id: HostId,
-    pub display_key: String,
-    pub edid_pnp_id: [u8; 3],
-    pub edid_serial: u32,
-    pub width_mm: f64,
-    pub height_mm: f64,
-    pub x_mm: f64,
-    pub y_mm: f64,
-    pub bounds_os: RectF64,
-    pub pixel_size: (u32, u32),
-    pub rotation_deg: u16,
-    pub anchored_vcp60: Option<u16>,
-    pub is_active: bool,
-}
+// Re-export key M3 seam, warp, edge glow, and optical calibration types & constants.
+pub use seam::{
+    cross_host_hit_point, effective_crossing_range_pt, map_cross_host_seam_entry,
+    outward_delta_component, resolve_cross_host_seams, resolve_intra_host_seams,
+    resolve_intra_host_seams_with_thresholds, resolve_workspace_seams,
+    resolve_workspace_seams_with_thresholds, CalibrationCursorFrame, CalibrationError,
+    CalibrationReason, CalibrationStateMachine, CalibrationStateSync, CrossHostBounceGuard,
+    DragSeamHysteresis, EdgePortalGlowEvaluator, EdgePortalGlowState, LocalSeamHysteresisLatch,
+    LocalSeamWarpConfig, LocalSeamWarpEngine, LocalSeamWarpResult, SeamAxis, SeamGeometry,
+    SeamKind, SoftKvmSuppressionGate, WorkspaceSeam, CALIBRATION_CURSOR_FRAME_LEN,
+    CALIBRATION_STEP_MM, CORNER_DEADZONE_INSET_PT, CORNER_DEADZONE_MIN_SEAM_LENGTH_PT,
+    DRAG_INNER_THRESHOLD_PT, DRAG_OUTER_THRESHOLD_PT, DRAG_OUTER_TOLERANCE_PT,
+    DRAG_OUTER_WINDOW_MS, EDGE_ENTRY_INSET_PT, EDGE_GLOW_ENTER_DISTANCE_PT,
+    EDGE_GLOW_EXIT_DISTANCE_PT, EDGE_GLOW_FULL_ALPHA_DISTANCE_PT, EDGE_GLOW_PARALLEL_PADDING_PT,
+    EDGE_HIT_TOLERANCE_PT, LOCAL_WARP_COOLDOWN_MS, LOCAL_WARP_ENTRY_INSET_PX,
+    LOCAL_WARP_HYSTERESIS_PX, PPI_RECOMMENDATION_THRESHOLD, REARM_CLEARANCE_PT,
+    RE_CROSS_MIN_DWELL_MS, SEAM_MIN_OVERLAP_MM, SEAM_TOUCH_GAP_MAX_MM, SHALLOW_PULLBACK_PUSH_PT,
+};
 
-/// LWW multi-node physical millimeter display workspace layout.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct UnifiedWorkspaceLayout {
-    pub layout_revision: u64,
-    pub origin_host_id: HostId,
-    pub updated_at_ms: i64,
-    pub nodes: Vec<UnifiedDisplayNode>,
-}
+// Re-export key M4 DDC relay types & constants.
+pub use ddc_relay::{
+    normalize_pnp_id, DdcExecutor, DdcMonitorDescriptor, DdcRelayAck, DdcRelayErrorCode,
+    DdcRelayRequest, DdcRelayTracker, MatchedSharedMonitor, PendingDdcRelay, SharedMonitorMatcher,
+    DDC_RELAY_DEFAULT_TIMEOUT_MS, VCP_AUDIO_MUTE, VCP_AUDIO_VOLUME, VCP_INPUT_SOURCE,
+    VCP_LG_EXTENDED_INPUT,
+};
 
-/// Solved seam edge connecting two active displays in physical millimeters.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SeamGeometry {
-    pub from_display_key: String,
-    pub to_display_key: String,
-    pub overlap_mm: f64,
-}
+// Re-export key M4 PortHostSync & Choice-B attribution types & constants.
+pub use port_host::{
+    is_valid_host_token, is_valid_port_host_source, BlePortHostCommand, ConnectedHostOs,
+    DisplayTransportFamily, LinkedTransport, PortHostAdbSnapshot, PortHostAttributionAction,
+    PortHostAttributionEngine, PortHostAttributionInput, PortHostAttributionOutput, PortHostError,
+    PortHostLease, PortHostSync, PortLeaseBackend, ALL_SMART_MONITOR_PORTS,
+    DEFAULT_SUPPORTED_PORTS, DETECTABLE_PORTS, LEASE_TTL_SEC, PORT_HOST_NONE_VALUE,
+    PORT_HOST_SETTINGS_KEY, RENEW_INTERVAL_SEC, TV_INPUT_PORT_MARKERS,
+};
 
-/// Shell-implemented local DDC/CI VCP command executor.
-pub trait DdcExecutor: Send {
-    fn set_vcp(&mut self, display_key: &str, vcp_code: u8, value: u16) -> Result<(), String>;
-}
+// Re-export key M4 OffHostDisconnectPolicy types & constants.
+pub use off_host::{
+    AutoDisconnectedRecord, OffHostClassification, OffHostDisconnectAction,
+    OffHostDisconnectEvaluation, OffHostDisconnectInput, OffHostDisconnectPolicy,
+    OffHostDisconnectState, OffHostMonitorSnapshot, OffHostReconnectReason, PendingOffHostWindow,
+    SystemDisplayDescriptor, DISCONNECT_DEBOUNCE_MS, EXTERNAL_ACTIVE_GRACE_MS,
+    OFFLINE_SAFETY_TIMEOUT_MS, RECONNECT_RETRY_INTERVAL_MS,
+};
 
-/// Shell-implemented smart monitor BLE/ADB port-host lease backend.
-pub trait PortLeaseBackend: Send {
-    fn claim_port(&mut self, port_code: u16, lease_id: &MonitorLeaseHostId) -> Result<(), String>;
-}
-
-/// Returns whether two display nodes represent the same shared physical monitor by EDID.
-#[inline]
-pub fn is_shared_physical_monitor(a: &UnifiedDisplayNode, b: &UnifiedDisplayNode) -> bool {
-    a.edid_serial != 0 && a.edid_serial == b.edid_serial && a.edid_pnp_id == b.edid_pnp_id
-}
-
-/// Projects a local display state update timestamp to unified time.
-#[inline]
-pub fn layout_event_unified_us(clock: &ClockSnapshot, local_us: i64) -> i64 {
-    clock.local_to_unified_us(local_us).0
-}
+// Re-export unified coordinator facade.
+pub use coordinator::{DisplaySyncCoordinator, DisplaySyncSnapshotSummary};
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shared_physical_monitor_matching_requires_nonzero_serial() {
-        let host_a = HostId::parse("3f2b8c1e-5a7d-4e90-9b3c-6d1f0a2e4b58").unwrap();
-        let host_b = HostId::parse("a91c07d4-22be-4f6a-8d35-70e1b4c9f263").unwrap();
-        let mut node_a = UnifiedDisplayNode {
-            host_id: host_a,
-            display_key: "XMI-1".into(),
-            edid_pnp_id: *b"XMI",
-            edid_serial: 12345,
-            width_mm: 597.0,
-            height_mm: 336.0,
-            x_mm: 0.0,
-            y_mm: 0.0,
-            bounds_os: RectF64::default(),
-            pixel_size: (3840, 2160),
-            rotation_deg: 0,
-            anchored_vcp60: Some(0x1B),
-            is_active: true,
-        };
-        let mut node_b = node_a.clone();
-        node_b.host_id = host_b;
-        assert!(is_shared_physical_monitor(&node_a, &node_b));
-
-        node_a.edid_serial = 0;
-        node_b.edid_serial = 0;
-        assert!(!is_shared_physical_monitor(&node_a, &node_b));
-    }
-}
+mod tests;
