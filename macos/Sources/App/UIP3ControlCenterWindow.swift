@@ -414,6 +414,20 @@ private struct UIP3ControlCenterContentView: View {
             UIP4ClipboardPage(state: state, adapter: adapter)
         case .files where adapter.isClipFilesEnabled:
             UIP4FilesPage(state: state, adapter: adapter)
+        case .audio where adapter.isAudioPagesEnabled:
+            UIP4AudioRoutingPage(state: state, adapter: adapter)
+        case .io where adapter.isAudioPagesEnabled:
+            UIP4AudioIOPage(state: state, adapter: adapter)
+        case .startup where adapter.isSystemSettingsEnabled:
+            UIP4StartupSettingsPage(state: state, adapter: adapter)
+        case .keys where adapter.isSystemSettingsEnabled:
+            UIP4KeysSettingsPage(state: state, adapter: adapter)
+        case .permissions where adapter.isSystemSettingsEnabled:
+            UIP4PermissionsSettingsPage(state: state, adapter: adapter)
+        case .updates where adapter.isSystemSettingsEnabled:
+            UIP4UpdatesSettingsPage(state: state, adapter: adapter)
+        case .logs where adapter.isSystemSettingsEnabled:
+            UIP4LogsDiagnosticsPage(state: state, adapter: adapter)
         case .theme:
             UIP3ThemeCenterSkeletonPage(state: state, adapter: adapter)
         default:
