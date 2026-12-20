@@ -421,32 +421,53 @@ struct UIP3QuickPanelView: View {
     // MARK: - 屏幕 Tab (M1/M2 Full Quick Controls: Display-01..05, D01-D12, D18, D21)
 
     private var quickDisplayItems: [UIP4DisplayLayout.DisplayIdentityItem] {
-        let validIds = Set(validScreens.map(\.id))
         let all = adapter.allDisplayIdentityItems()
-        let filtered = all.filter { validIds.contains($0.id) }
-        if !filtered.isEmpty {
-            return filtered
+        var items: [UIP4DisplayLayout.DisplayIdentityItem] = []
+        for screen in validScreens {
+            if let matched = all.first(where: { UITransitionAdapter.displayIdentityMatches($0.id, screen.id) }) {
+                if matched.id == screen.id {
+                    items.append(matched)
+                } else {
+                    items.append(
+                        UIP4DisplayLayout.DisplayIdentityItem(
+                            id: screen.id,
+                            displayName: matched.displayName,
+                            subtitle: matched.subtitle,
+                            kind: matched.kind,
+                            isPrimary: matched.isPrimary,
+                            isOnline: screen.online,
+                            isSleeping: screen.sleeping,
+                            isReadOnly: matched.isReadOnly,
+                            activeTransportLabel: matched.activeTransportLabel,
+                            latencyText: matched.latencyText,
+                            offlineReason: matched.offlineReason
+                        )
+                    )
+                }
+            } else {
+                let kind: UIP4DisplayLayout.DisplayChannelKind = {
+                    if screen.id.hasPrefix("smart:") { return .smart }
+                    if screen.id.hasPrefix("builtin:") { return .builtin }
+                    return .externalDdc
+                }()
+                items.append(
+                    UIP4DisplayLayout.DisplayIdentityItem(
+                        id: screen.id,
+                        displayName: screen.name,
+                        subtitle: adapter.screenTransportLabel(for: screen.id),
+                        kind: kind,
+                        isPrimary: adapter.systemDisplay(for: screen.id)?.isMain == true,
+                        isOnline: screen.online,
+                        isSleeping: screen.sleeping,
+                        isReadOnly: false,
+                        activeTransportLabel: adapter.screenTransportLabel(for: screen.id),
+                        latencyText: nil,
+                        offlineReason: screen.online ? nil : .unknown
+                    )
+                )
+            }
         }
-        return validScreens.map { screen in
-            let kind: UIP4DisplayLayout.DisplayChannelKind = {
-                if screen.id.hasPrefix("smart:") { return .smart }
-                if screen.id.hasPrefix("builtin:") { return .builtin }
-                return .externalDdc
-            }()
-            return UIP4DisplayLayout.DisplayIdentityItem(
-                id: screen.id,
-                displayName: screen.name,
-                subtitle: adapter.screenTransportLabel(for: screen.id),
-                kind: kind,
-                isPrimary: adapter.systemDisplay(for: screen.id)?.isMain == true,
-                isOnline: screen.online,
-                isSleeping: screen.sleeping,
-                isReadOnly: false,
-                activeTransportLabel: adapter.screenTransportLabel(for: screen.id),
-                latencyText: nil,
-                offlineReason: screen.online ? nil : .unknown
-            )
-        }
+        return items
     }
 
     private var shouldShowDisplayPowerInQuickPanel: Bool {

@@ -22,10 +22,12 @@ struct UIP4DisplayControlPage: View {
     }
 
     private var activeItem: UIP4DisplayLayout.DisplayIdentityItem? {
-        if let selectedItemId, let match = directoryItems.first(where: { $0.id == selectedItemId }) {
+        if let selectedItemId,
+           let match = directoryItems.first(where: { UITransitionAdapter.displayIdentityMatches($0.id, selectedItemId) }) {
             return match
         }
-        if let routeObjectId, let match = directoryItems.first(where: { $0.id == routeObjectId }) {
+        if let routeObjectId,
+           let match = directoryItems.first(where: { UITransitionAdapter.displayIdentityMatches($0.id, routeObjectId) }) {
             return match
         }
         // When deep-linked target disappeared, avoid auto-substituting another display until user chooses.
@@ -33,7 +35,7 @@ struct UIP4DisplayControlPage: View {
             return nil
         }
         if let summarySelected = adapter.summary.selected,
-           let match = directoryItems.first(where: { $0.id == summarySelected }) {
+           let match = directoryItems.first(where: { UITransitionAdapter.displayIdentityMatches($0.id, summarySelected) }) {
             return match
         }
         return directoryItems.first
@@ -132,21 +134,23 @@ struct UIP4DisplayControlPage: View {
             }
         }
         .onChange(of: routeObjectId) { nextRouteId in
-            if let nextRouteId, directoryItems.contains(where: { $0.id == nextRouteId }) {
-                selectedItemId = nextRouteId
+            if let nextRouteId,
+               let match = directoryItems.first(where: { UITransitionAdapter.displayIdentityMatches($0.id, nextRouteId) }) {
+                selectedItemId = match.id
             }
         }
     }
 
     private func syncInitialSelection() {
-        if let routeObjectId, directoryItems.contains(where: { $0.id == routeObjectId }) {
-            selectedItemId = routeObjectId
+        if let routeObjectId,
+           let match = directoryItems.first(where: { UITransitionAdapter.displayIdentityMatches($0.id, routeObjectId) }) {
+            selectedItemId = match.id
             return
         }
         if selectedItemId == nil, adapter.navState.missingTargetNotice == nil {
             if let selected = adapter.summary.selected,
-               directoryItems.contains(where: { $0.id == selected }) {
-                selectedItemId = selected
+               let match = directoryItems.first(where: { UITransitionAdapter.displayIdentityMatches($0.id, selected) }) {
+                selectedItemId = match.id
             } else {
                 selectedItemId = directoryItems.first?.id
             }

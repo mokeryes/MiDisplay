@@ -897,6 +897,7 @@ enum UIP4DisplayLayout {
 
     struct ExternalUrlConfirmState: Equatable, Sendable {
         struct Descriptor: Equatable, Sendable {
+            let requestId: UUID
             let scheme: String
             let targetName: String
             let adbAddress: String
@@ -908,41 +909,47 @@ enum UIP4DisplayLayout {
         private(set) var isConfirmed: Bool = false
         private(set) var shouldDeploy: Bool = false
 
+        var isBusy: Bool {
+            pending != nil
+        }
+
         @discardableResult
-        mutating func receive(urlString: String) -> Bool {
-            guard let components = URLComponents(string: urlString),
-                  let rawScheme = components.scheme?.lowercased(),
-                  rawScheme == "midisplay" || rawScheme == "monitorswitch" else {
-                pending = nil
-                isConfirmed = false
-                shouldDeploy = false
+        mutating func receive(urlString: String, requestId: UUID = UUID()) -> Bool {
+            guard let url = URL(string: urlString) else { return false }
+            return receive(url: url, requestId: requestId)
+        }
+
+        @discardableResult
+        mutating func receive(url: URL, requestId: UUID = UUID()) -> Bool {
+            // Never overwrite or clear an active pending/deploying request.
+            guard pending == nil else {
                 return false
             }
+            guard let parsed = BleProvisioner.parseProvisionURL(url),
+                  let rawScheme = url.scheme?.lowercased(),
+                  rawScheme == "midisplay" || rawScheme == "monitorswitch" else {
+                return false
+            }
+
+            let rawName = parsed.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let cleanedName = String(rawName.filter { !$0.isNewline }.prefix(40))
+            let targetName = cleanedName.isEmpty ? parsed.address : cleanedName
 
             var values: [String: String] = [:]
-            for item in components.queryItems ?? [] {
-                if let value = item.value {
-                    values[item.name.lowercased()] = value
+            if let components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+                for item in components.queryItems ?? [] {
+                    if let value = item.value {
+                        values[item.name.lowercased()] = value
+                    }
                 }
             }
-
-            guard let rawAdb = values["adb"] ?? values["ip"] ?? values["host"],
-                  case .success(let normalizedAdb) = AdbDraftValidator.validateAddress(rawAdb) else {
-                pending = nil
-                isConfirmed = false
-                shouldDeploy = false
-                return false
-            }
-
-            let rawName = (values["name"] ?? values["target"] ?? values["display"] ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let targetName = rawName.isEmpty ? normalizedAdb : rawName
             let deviceId = Config.normalizeDeviceId(values["deviceid"] ?? values["device_id"])
 
             pending = Descriptor(
+                requestId: requestId,
                 scheme: rawScheme,
                 targetName: targetName,
-                adbAddress: normalizedAdb,
+                adbAddress: parsed.address,
                 bleDeviceId: deviceId,
                 isLegacyScheme: rawScheme == "monitorswitch"
             )
@@ -954,15 +961,28 @@ enum UIP4DisplayLayout {
         @discardableResult
         mutating func confirm() -> Descriptor? {
             guard let pending else { return nil }
+            return confirm(expected: pending.requestId)
+        }
+
+        @discardableResult
+        mutating func confirm(expected requestId: UUID) -> Descriptor? {
+            guard let pending, pending.requestId == requestId, !isConfirmed else {
+                return nil
+            }
             isConfirmed = true
             shouldDeploy = true
             return pending
         }
 
-        mutating func cancel() {
+        @discardableResult
+        mutating func cancel(expected requestId: UUID? = nil) -> Bool {
+            if let expectedId = requestId {
+                guard pending?.requestId == expectedId else { return false }
+            }
             pending = nil
             isConfirmed = false
             shouldDeploy = false
+            return true
         }
     }
 
@@ -1098,6 +1118,7 @@ enum UIP4DisplayLayout {
             case invalidCode = "端口码格式无效"
             case duplicateSpec = "该端口码已存在"
             case anchorProtected = "当前本机锚定端口受保护，不可删除或试切"
+            case trialInProgress = "当前有试切正在进行或等待确认，请先完成或取消"
         }
 
         enum AbortReason: String, Equatable, Error, Sendable {
@@ -1148,6 +1169,15 @@ enum UIP4DisplayLayout {
         private(set) var customPorts: [CustomPortEntry]
         private(set) var state: State = .idle
 
+        var isTrialLocked: Bool {
+            switch state {
+            case .awaitingSingleScreenRiskConfirm, .trialActive:
+                return true
+            case .idle, .awaitingExplicitSave, .aborted, .saved:
+                return false
+            }
+        }
+
         init(
             anchoredPort: DdcInputPortSpec? = nil,
             customPorts: [CustomPortEntry] = []
@@ -1179,10 +1209,23 @@ enum UIP4DisplayLayout {
             return .success(spec)
         }
 
+        mutating func refreshCustomPorts(_ entries: [CustomPortEntry]) {
+            customPorts = entries.map { entry in
+                CustomPortEntry(
+                    name: entry.name,
+                    spec: entry.spec,
+                    isAnchored: entry.isAnchored || (anchoredPort != nil && entry.spec == anchoredPort)
+                )
+            }
+        }
+
         mutating func addCustomPort(
             name: String,
             rawCode: String
         ) -> Result<CustomPortEntry, CustomPortValidationError> {
+            guard !isTrialLocked else {
+                return .failure(.trialInProgress)
+            }
             switch validateCustomPort(name: name, rawCode: rawCode) {
             case .failure(let error):
                 return .failure(error)
@@ -1198,6 +1241,9 @@ enum UIP4DisplayLayout {
         }
 
         mutating func removeCustomPort(spec: DdcInputPortSpec) -> Result<Void, CustomPortValidationError> {
+            guard !isTrialLocked else {
+                return .failure(.trialInProgress)
+            }
             if let anchoredPort, spec == anchoredPort {
                 return .failure(.anchorProtected)
             }
@@ -1227,6 +1273,15 @@ enum UIP4DisplayLayout {
             requestId: UUID = UUID()
         ) -> TrialActionOutcome {
             _ = syncInputSwitch
+            guard !isTrialLocked else {
+                return TrialActionOutcome(
+                    emitsHardwareCommand: false,
+                    boundScreenId: nil,
+                    boundPortSpec: nil,
+                    trialIgnoresSync: true,
+                    state: state
+                )
+            }
             guard !screenId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 state = .aborted(.invalidRequest)
                 return TrialActionOutcome(

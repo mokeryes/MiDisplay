@@ -1391,7 +1391,7 @@ struct UIP4ExternalUrlConfirmationBanner: View {
     var body: some View {
         let p = theme.palette
         VStack(alignment: .leading, spacing: p.spaceInline) {
-            if let descriptor = adapter.externalUrlConfirm.pending {
+            if let descriptor = adapter.externalUrlConfirm.pending, !adapter.externalUrlProvisionBusy {
                 UIBaseGroup(
                     title: "外部链接配置请求（\(descriptor.scheme)://）",
                     subtitle: descriptor.isLegacyScheme ? "兼容旧版链接协议 · 需显式确认后方可执行部署" : "请确认该请求由您本人发起"
@@ -1407,10 +1407,10 @@ struct UIP4ExternalUrlConfirmationBanner: View {
                             alertTitle: "确认通过外部链接部署蓝牙服务？",
                             alertMessage: "目标地址：\(descriptor.adbAddress)\n目标名称：\(descriptor.targetName)\n如果这不是您发起的操作，请点击取消。",
                             onConfirm: {
-                                adapter.confirmExternalUrlProvision()
+                                adapter.confirmExternalUrlProvision(expected: descriptor.requestId)
                             },
                             onCancel: {
-                                adapter.cancelExternalUrlProvision()
+                                adapter.cancelExternalUrlProvision(expected: descriptor.requestId)
                             }
                         )
 
@@ -1422,7 +1422,7 @@ struct UIP4ExternalUrlConfirmationBanner: View {
                                 isDisabled: adapter.externalUrlProvisionBusy,
                                 compact: true
                             ) {
-                                adapter.cancelExternalUrlProvision()
+                                adapter.cancelExternalUrlProvision(expected: descriptor.requestId)
                             }
                         }
                     }
@@ -1714,6 +1714,7 @@ struct UIP4WirelessAdbCard: View {
     private func commitAndConnect(action: UIP4DisplayLayout.AdbDraftValidator.CommitAction) {
         switch validator.commit(action) {
         case .failure(let error):
+            isConnecting = false
             statusMessage = error.rawValue
             statusIsError = true
             return
@@ -1756,6 +1757,7 @@ struct UIP4WirelessAdbCard: View {
         statusMessage = "正在重启 ADB 服务…"
         statusIsError = false
         state.restartAdbServerAndRefresh {
+            isConnecting = false
             commitAndConnect(action: .connect)
         }
     }
@@ -2291,10 +2293,15 @@ struct UIP4CustomInputPortsCard: View {
     @State private var newPortName: String = ""
     @State private var newPortCode: String = ""
     @State private var editorError: String? = nil
+    @State private var trialError: String? = nil
     @State private var showWizard: Bool = false
     @State private var learningController = UIP4DisplayLayout.SafePortLearningController()
     @State private var pendingCandidateLabel: String = ""
     @State private var trialTimer: Timer? = nil
+
+    private var isTrialProtected: Bool {
+        learningController.isTrialLocked
+    }
 
     private var activeExternalScreenIds: Set<String> {
         Set(state.externalControllers.filter(\.display.isActive).map {
@@ -2341,8 +2348,10 @@ struct UIP4CustomInputPortsCard: View {
                     UIBaseActionButton(
                         title: "还原默认",
                         variant: .outlined,
+                        isDisabled: isTrialProtected,
                         compact: true
                     ) {
+                        guard !isTrialProtected else { return }
                         controller.resetInputPortsToDefault()
                         editorError = nil
                         rebuildLearningController()
@@ -2374,8 +2383,10 @@ struct UIP4CustomInputPortsCard: View {
                                     UIBaseActionButton(
                                         title: "移除",
                                         variant: .outlined,
+                                        isDisabled: isTrialProtected,
                                         compact: true
                                     ) {
+                                        guard !isTrialProtected else { return }
                                         controller.removeInputPort(spec: option.spec)
                                         rebuildLearningController()
                                     }
@@ -2409,19 +2420,22 @@ struct UIP4CustomInputPortsCard: View {
                             label: "端口名称",
                             text: $newPortName,
                             placeholder: "如 USB-C / 主机",
-                            errorText: nil
+                            errorText: nil,
+                            isDisabled: isTrialProtected
                         )
 
                         UIBaseTextField(
                             label: "端口码",
                             text: $newPortCode,
                             placeholder: "0x1B / 27 / 0xF4:0x0090",
+                            isDisabled: isTrialProtected,
                             onSubmit: { addCustomPort() }
                         )
 
                         UIBaseActionButton(
                             title: "添加",
                             variant: .prominent,
+                            isDisabled: isTrialProtected,
                             compact: false
                         ) {
                             addCustomPort()
@@ -2482,15 +2496,33 @@ struct UIP4CustomInputPortsCard: View {
                     alertTitle: "确认向「\(controller.displayName)」发起单屏试切？",
                     alertMessage: "端口：\(pendingCandidateLabel)（\(portSpec.displayCodeString)）\n本试切严格忽略多屏同步设置，仅作用于当前屏幕。点按取消将不发送任何 DDC 硬件指令。",
                     onConfirm: {
-                        let outcome = learningController.confirmStartTrial(requestId: requestId)
-                        if outcome.emitsHardwareCommand, let boundSpec = outcome.boundPortSpec {
-                            // G01: Strictly invoke single-screen switch, NEVER syncSwitchAllDisplays!
-                            controller.switchInputSource(to: boundSpec)
-                            startTrialTimer()
+                        // P1-3: Re-verify target display state and DDC backend before issuing hardware switch.
+                        guard activeExternalScreenIds.contains(screenId),
+                              controller.display.isActive,
+                              controller.backendKind == .ddc else {
+                            stopTrialTimer()
+                            _ = learningController.cancelTrial()
+                            trialError = "目标外接显示器当前不可用或已不支持 DDC/CI，已中止试切且未启动倒计时。若未切回，请使用显示器物理按键切回本机端口。"
+                            return
                         }
+                        let outcome = learningController.confirmStartTrial(requestId: requestId)
+                        guard outcome.emitsHardwareCommand, let boundSpec = outcome.boundPortSpec else {
+                            return
+                        }
+                        // G01: Strictly invoke single-screen switch, NEVER syncSwitchAllDisplays!
+                        let switched = controller.switchInputSource(to: boundSpec)
+                        guard switched else {
+                            stopTrialTimer()
+                            _ = learningController.cancelTrial()
+                            trialError = "DDC 切源指令发送失败，已中止试切且未启动倒计时。若未切回，请使用显示器物理按键切回本机端口。"
+                            return
+                        }
+                        trialError = nil
+                        startTrialTimer()
                     },
                     onCancel: {
                         // G01: Cancel emits strictly 0 hardware commands!
+                        trialError = nil
                         _ = learningController.cancelBeforeConfirm()
                     }
                 )
@@ -2552,8 +2584,9 @@ struct UIP4CustomInputPortsCard: View {
                 UIBaseInlineNotice(
                     kind: .recoverable,
                     title: "端口学习已中止",
-                    reason: abortReasonText(reason),
+                    reason: trialError ?? abortReasonText(reason),
                     onDismiss: {
+                        trialError = nil
                         learningController.reset()
                     }
                 )
@@ -2564,6 +2597,7 @@ struct UIP4CustomInputPortsCard: View {
                     title: "已保存自定义端口",
                     reason: "端口 \(pendingCandidateLabel)（\(portSpec.displayCodeString)）已加入该显示器端口列表。",
                     onDismiss: {
+                        trialError = nil
                         learningController.reset()
                     }
                 )
@@ -2585,9 +2619,12 @@ struct UIP4CustomInputPortsCard: View {
                                 UIBaseActionButton(
                                     title: "安全试切",
                                     variant: .outlined,
+                                    isDisabled: isTrialProtected,
                                     compact: true
                                 ) {
+                                    guard !isTrialProtected else { return }
                                     stopTrialTimer()
+                                    trialError = nil
                                     pendingCandidateLabel = candidate.suggestedLabel
                                     _ = learningController.requestTrialSwitch(
                                         screenId: screenId,
@@ -2600,8 +2637,10 @@ struct UIP4CustomInputPortsCard: View {
                                 UIBaseActionButton(
                                     title: "直接保存",
                                     variant: .standard,
+                                    isDisabled: isTrialProtected,
                                     compact: true
                                 ) {
+                                    guard !isTrialProtected else { return }
                                     controller.addOrUpdateCustomInputPort(
                                         spec: candidate.spec,
                                         label: candidate.suggestedLabel
@@ -2625,6 +2664,10 @@ struct UIP4CustomInputPortsCard: View {
                 isAnchored: $0.isAnchoredLocal || anchored == $0.spec
             )
         }
+        if isTrialProtected {
+            learningController.refreshCustomPorts(entries)
+            return
+        }
         learningController = UIP4DisplayLayout.SafePortLearningController(
             anchoredPort: anchored,
             customPorts: entries
@@ -2632,6 +2675,7 @@ struct UIP4CustomInputPortsCard: View {
     }
 
     private func addCustomPort() {
+        guard !isTrialProtected else { return }
         switch learningController.addCustomPort(name: newPortName, rawCode: newPortCode) {
         case .failure(let error):
             editorError = error.rawValue
@@ -2652,13 +2696,14 @@ struct UIP4CustomInputPortsCard: View {
             name: pendingCandidateLabel
         )
         if case .success = result {
+            trialError = nil
             controller.addOrUpdateCustomInputPort(spec: portSpec, label: pendingCandidateLabel)
         }
     }
 
     private func startTrialTimer() {
         stopTrialTimer()
-        trialTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
+        let timer = Timer(timeInterval: 1.0, repeats: true) { _ in
             Task { @MainActor in
                 let outcome = learningController.tick(elapsedSeconds: 1)
                 if case .trialActive = outcome.state {
@@ -2667,6 +2712,8 @@ struct UIP4CustomInputPortsCard: View {
                 stopTrialTimer()
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        trialTimer = timer
     }
 
     private func stopTrialTimer() {
@@ -2694,9 +2741,9 @@ struct UIP4CustomInputPortsCard: View {
         case .cancelledBeforeConfirm:
             return "您已取消试切确认，未发送任何硬件切换指令。"
         case .cancelledDuringTrial:
-            return "已取消本次端口学习，未写入任何自定义端口。"
+            return "已取消本次端口学习，未写入任何自定义端口。若未切回，请使用显示器物理按键切回本机端口。"
         case .timedOut:
-            return "试切计时已结束且未显式保存，已自动中止。"
+            return "试切计时已结束且未显式保存，已自动中止。若未切回，请使用显示器物理按键切回本机端口。"
         case .targetDisconnected:
             return "目标外接显示器在学习期间已断开连接，已立即中止且未转移至其他屏幕。"
         case .anchorProtected:
