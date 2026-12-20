@@ -1,7 +1,49 @@
 #![forbid(unsafe_code)]
 
-//! M5 Symmetric KVM & Phase 5 AI Agent arbitration + M6 Clipboard & File Streaming
-//! (Phase 0 skeleton).
+//! M5 Symmetric KVM & Phase 5 AI Agent arbitration + M6 Loop-Free Clipboard FSM,
+//! 4-Quadrant Drag Coordinator, Strict Path Sanitizer & Multi-Stream File Engine.
+
+pub mod clipboard;
+pub mod codec;
+pub mod coordinator;
+pub mod file_engine;
+pub mod path_sanitizer;
+
+pub use clipboard::{
+    ct_eq, generate_random_token_hex, AuthorizedFileToken, ClipboardClock, ClipboardFsm,
+    ClipboardPrivacyFilter, ClipboardRemoteAction, ClipboardRouteDecision, ClipboardVersion,
+    DragCoordinator, DragDirection, DragDropCommitMsg, DragError, DragInboundEvent,
+    DragPullTrigger, DragSessionSyncMsg, DragSyncSubType, FileIndexItem, FileTokenPool,
+    HostOsKind, InboundDragSession, LocalClipboardPayload, OutboundDragGrant,
+    RemoteFileIndexPayload, SelfWriteGuard, SelfWriteToken, SynergyMsgType,
+    CONTROL_TEXT_LIMIT_BYTES, DRAG_TOKEN_TTL_US, FILE_TOKEN_POOL_CAPACITY, FILE_TOKEN_TTL_US,
+    SELF_WRITE_ECHO_TTL_US,
+};
+pub use codec::{
+    is_incompressible_extension, is_incompressible_magic, negotiate_protocol_mode,
+    AdaptiveLz4Codec, CodecError, DigestValue, HashAlgorithm, StreamCompressionState,
+    StreamHasher, TransferProtocolMode, CHUNK_FLAGS_RESERVED_MDF3_MASK, CHUNK_FLAG_BATCH_ENTRIES,
+    CHUNK_FLAG_RAW, ENTROPY_PROBE_BYTES, MAX_DECOMPRESSED_CHUNK_BYTES, MIN_COMPRESSION_RATIO_DEN,
+    MIN_COMPRESSION_RATIO_NUM,
+};
+pub use coordinator::{M6SnapshotSummary, SynergyM6Coordinator};
+pub use file_engine::{
+    decode_small_file_batch, CreditWindow, FileChunkFrame, FileControlAction,
+    FileCreditGrantPayload, FileEngineError, FileEntryEndPayload, FileEntryStartPayload,
+    FileManifestEntry, FileManifestPayload, FilePullRequestPayload, FileReceiverSession,
+    FileSenderSession, FileTransferEngine, IngestedChunk, M6TransferSummary, ResumeCheckpoint,
+    ScheduledWireFrame, SenderFileEntry, SmallFileBatchEncoder, SmallFileBatchEntry,
+    SynergyDrrScheduler, SynergyPriority, TransferStats, BATCH_FRAME_TARGET_BYTES,
+    CHECKPOINT_INTERVAL_BYTES, CONCURRENT_CHUNK_BYTES, CREDIT_IDLE_RELEASE_US,
+    DEFAULT_CREDIT_WINDOW_POSIX_BYTES, DEFAULT_CREDIT_WINDOW_WIN_BYTES, INITIAL_P1_BURST_BYTES,
+    MAX_BATCH_ENTRIES, MAX_RECV_SLOTS, MAX_SEND_SLOTS, MAX_TOTAL_SLOTS,
+    SMALL_FILE_BATCH_THRESHOLD, SMALL_TRANSFER_P1_THRESHOLD_BYTES, SOLO_CHUNK_BYTES,
+};
+pub use path_sanitizer::{
+    resolve_safe_destination, sanitize_relative_path, sanitize_single_file_name,
+    AtomicStagingCommitter, CommitError, PathSanitizeError, SanitizedRelPath,
+    MAX_COLLISION_ATTEMPTS,
+};
 
 use midisplay_clock::{ClockSnapshot, UnifiedTimestampUs};
 use midisplay_proto::{ActorId, ActorKind, AgentSessionState, HostId};
