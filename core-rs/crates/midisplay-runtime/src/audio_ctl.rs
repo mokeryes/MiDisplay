@@ -461,7 +461,9 @@ impl CoreRuntime {
         ep.info.gain_percent = out_vol;
         ep.info.muted = out_muted;
         // Publish `active` (Release) last so RT sees fully-written gain fields.
-        at.source_active[slot].store(1, Ordering::Release);
+        // Clearing `source_active` when `host_muted` is true stops unrouted/muted slots from
+        // spinning PLC or counting false underruns once their 5 ms fade-out ramp reaches 0.0.
+        at.source_active[slot].store(u8::from(!host_muted), Ordering::Release);
         at.muted.store(u8::from(out_muted), Ordering::Release);
         Self::sync_endpoints_and_publish(&self.snapshot_store, &mut guard);
         Ok(guard.state.generation)
@@ -733,7 +735,36 @@ impl CoreRuntime {
         local_sink: Option<&mut dyn PcmChunkSink>,
         out_mda2: &mut [u8],
     ) -> Result<PumpReport, RuntimeError> {
-        self.pump_local_capture_inner(source_slot, local_render_slot, src, local_sink, out_mda2, None)
+        let mut single: [(u32, &mut dyn PcmChunkSink); 1];
+        let sinks: &mut [(u32, &mut dyn PcmChunkSink)] = match (local_render_slot, local_sink) {
+            (Some(slot), Some(sink)) => {
+                single = [(slot, sink)];
+                &mut single[..]
+            }
+            (Some(slot), None) => {
+                // Preserve strict slot validation even when no sink adapter is attached.
+                self.validate_local_output_slot(slot)?;
+                &mut []
+            }
+            (None, _) => &mut [],
+        };
+        self.pump_local_capture_inner(source_slot, src, sinks, out_mda2, None)
+    }
+
+    /// Multi-output local fan-out variant of [`pump_local_capture`](Self::pump_local_capture).
+    ///
+    /// Feeds every `(render_slot, sink)` pair's `LocalSyncDelayLine` directly with a shared
+    /// unified acoustic target (`max(L_hw_i) + SOLO_LOCAL_MARGIN_US` in Solo mode, or `D_group`
+    /// in SyncGroup mode), eliminating local self-echo rejections and keeping 2+ local speakers
+    /// phase-aligned.
+    pub fn pump_local_capture_multi(
+        &self,
+        source_slot: u32,
+        src: &mut dyn PcmChunkSource,
+        local_sinks: &mut [(u32, &mut dyn PcmChunkSink)],
+        out_mda2: &mut [u8],
+    ) -> Result<PumpReport, RuntimeError> {
+        self.pump_local_capture_inner(source_slot, src, local_sinks, out_mda2, None)
     }
 
     /// Batch pump-thread service (non-RT) sharing the exact same pipeline as
@@ -749,22 +780,64 @@ impl CoreRuntime {
         out_mda2: &mut [u8],
         out_packet_lens: &mut [u16],
     ) -> Result<PumpReport, RuntimeError> {
+        let mut single: [(u32, &mut dyn PcmChunkSink); 1];
+        let sinks: &mut [(u32, &mut dyn PcmChunkSink)] = match (local_render_slot, local_sink) {
+            (Some(slot), Some(sink)) => {
+                single = [(slot, sink)];
+                &mut single[..]
+            }
+            (Some(slot), None) => {
+                self.validate_local_output_slot(slot)?;
+                &mut []
+            }
+            (None, _) => &mut [],
+        };
         self.pump_local_capture_inner(
             source_slot,
-            local_render_slot,
             src,
-            local_sink,
+            sinks,
             out_mda2,
             Some(out_packet_lens),
         )
     }
 
+    /// Multi-output local fan-out variant of
+    /// [`pump_local_capture_packets`](Self::pump_local_capture_packets).
+    pub fn pump_local_capture_packets_multi(
+        &self,
+        source_slot: u32,
+        src: &mut dyn PcmChunkSource,
+        local_sinks: &mut [(u32, &mut dyn PcmChunkSink)],
+        out_mda2: &mut [u8],
+        out_packet_lens: &mut [u16],
+    ) -> Result<PumpReport, RuntimeError> {
+        self.pump_local_capture_inner(
+            source_slot,
+            src,
+            local_sinks,
+            out_mda2,
+            Some(out_packet_lens),
+        )
+    }
+
+    fn validate_local_output_slot(&self, slot: u32) -> Result<(), RuntimeError> {
+        let guard = self.inner.lock().map_err(|_| lock_err())?;
+        if guard.state.shutdown {
+            return Err(RuntimeError::NotInitialized);
+        }
+        match guard.endpoints.get(&slot) {
+            Some(ep) if !ep.is_input => Ok(()),
+            _ => Err(RuntimeError::InvalidArg(
+                "local_render_slot is not a registered output endpoint".into(),
+            )),
+        }
+    }
+
     fn pump_local_capture_inner(
         &self,
         source_slot: u32,
-        local_render_slot: Option<u32>,
         src: &mut dyn PcmChunkSource,
-        local_sink: Option<&mut dyn PcmChunkSink>,
+        local_sinks: &mut [(u32, &mut dyn PcmChunkSink)],
         out_mda2: &mut [u8],
         mut out_packet_lens: Option<&mut [u16]>,
     ) -> Result<PumpReport, RuntimeError> {
@@ -775,17 +848,20 @@ impl CoreRuntime {
         if !guard.endpoints.contains_key(&source_slot) {
             return Err(RuntimeError::InvalidArg("unknown source_slot".into()));
         }
-        let local_at = match local_render_slot {
-            Some(slot) => match guard.endpoints.get(&slot) {
-                Some(ep) if !ep.is_input => Some(Arc::clone(&ep.atomics)),
+        let mut max_local_hw_us: Option<u32> = None;
+        for (slot, _) in local_sinks.iter() {
+            match guard.endpoints.get(slot) {
+                Some(ep) if !ep.is_input => {
+                    let hw = ep.atomics.hw_latency_us.load(Ordering::Relaxed);
+                    max_local_hw_us = Some(max_local_hw_us.map_or(hw, |cur| cur.max(hw)));
+                }
                 _ => {
                     return Err(RuntimeError::InvalidArg(
                         "local_render_slot is not a registered output endpoint".into(),
                     ))
                 }
-            },
-            None => None,
-        };
+            }
+        }
         let ch = src.channels() as usize;
         if ch != 1 && ch != 2 {
             return Err(RuntimeError::InvalidArg("capture ring channels".into()));
@@ -816,12 +892,10 @@ impl CoreRuntime {
             sync_flags |= SYNC_FLAG_SYNC_VALID;
         }
         let clk_low8 = (clk.epoch_id & 0xFF) as u8;
-        // Solo: floor the local acoustic target so the delay line never races ahead/behind.
-        let d_local = match &local_at {
-            Some(at) if d_group == 0 => at
-                .hw_latency_us
-                .load(Ordering::Relaxed)
-                .saturating_add(SOLO_LOCAL_MARGIN_US),
+        // Solo: floor the local acoustic target to the slowest active local speaker so every
+        // fanned-out LocalSyncDelayLine plays sample-aligned and never races ahead/behind.
+        let d_local = match max_local_hw_us {
+            Some(max_hw) if d_group == 0 => max_hw.saturating_add(SOLO_LOCAL_MARGIN_US),
             _ => d_group,
         };
 
@@ -845,7 +919,6 @@ impl CoreRuntime {
             group_playout_delay_us: d_group,
             ..PumpReport::default()
         };
-        let mut local_sink = local_sink;
         let us_per = |frames: usize| (frames as i64) * 1_000_000 / i64::from(SAMPLE_RATE_HZ);
 
         for _ in 0..PUMP_MAX_CHUNKS {
@@ -876,8 +949,8 @@ impl CoreRuntime {
             st.next_ts_us = ts.saturating_add(us_per(frames));
             st.have_next = true;
 
-            // Local synchronous render feed (stereo).
-            if let (Some(sink), Some(_)) = (local_sink.as_deref_mut(), local_at.as_ref()) {
+            // Local synchronous render fan-out (stereo) to all targeted local output sinks.
+            if !local_sinks.is_empty() {
                 let stereo: &[f32] = if ch == 2 {
                     &st.tmp[..frames * 2]
                 } else {
@@ -894,10 +967,12 @@ impl CoreRuntime {
                     sync_epoch_and_flags: pack_sync_epoch_flags(sync_epoch, sync_flags, clk_low8),
                     local_ingest_mono_us: now_mono,
                 };
-                if sink.push_chunk(stereo, meta.frames, anchor) {
-                    report.local_frames_pushed += meta.frames;
-                } else {
-                    report.local_drops += 1;
+                for (_, sink) in local_sinks.iter_mut() {
+                    if sink.push_chunk(stereo, meta.frames, anchor) {
+                        report.local_frames_pushed += meta.frames;
+                    } else {
+                        report.local_drops += 1;
+                    }
                 }
             }
         }
@@ -1135,7 +1210,9 @@ impl CoreRuntime {
                     .expect("render_slot validated immediately above");
                 let at = Arc::clone(&ep.atomics);
                 let slot = Self::bind_source_slot(&at, hdr.source_host_short_id, hdr.stream_kind)?;
-                if at.source_active[slot].load(Ordering::Acquire) == 0 {
+                if at.source_host_muted[slot].load(Ordering::Acquire) == 0
+                    && at.source_active[slot].load(Ordering::Acquire) == 0
+                {
                     at.source_active[slot].store(1, Ordering::Release);
                 }
                 let unified_now = self.clock_reader.local_to_unified_us(now_mono_us).0;
@@ -1152,8 +1229,12 @@ impl CoreRuntime {
                 };
                 if inner.audio.rx_scratch.is_empty() {
                     // DTX heartbeat or late/duplicate packet.
+                    if vfc.dtx {
+                        at.source_dtx_sleeping[slot].store(1, Ordering::Release);
+                    }
                     return Ok(report);
                 }
+                at.source_dtx_sleeping[slot].store(0, Ordering::Release);
 
                 let sync_packed =
                     pack_sync_epoch_flags(hdr.sync_epoch, hdr.sync_flags, hdr.clk_epoch_low8);
@@ -1292,7 +1373,9 @@ impl CoreRuntime {
         }
         let at = Arc::clone(&ep.atomics);
         let slot = Self::bind_source_slot(&at, d.source, d.kind)?;
-        if at.source_active[slot].load(Ordering::Acquire) == 0 {
+        if at.source_host_muted[slot].load(Ordering::Acquire) == 0
+            && at.source_active[slot].load(Ordering::Acquire) == 0
+        {
             at.source_active[slot].store(1, Ordering::Release);
         }
         let mut report = IngestReport {
@@ -1307,9 +1390,11 @@ impl CoreRuntime {
             legacy_mda1: d.legacy,
         };
         if frames == 0 {
-            // DTX heartbeat: keeps liveness only.
+            // DTX heartbeat: keeps liveness and signals intentional silence.
+            at.source_dtx_sleeping[slot].store(1, Ordering::Release);
             return Ok(report);
         }
+        at.source_dtx_sleeping[slot].store(0, Ordering::Release);
         let anchor = TimestampedRingAnchor {
             frame_cursor: 0,
             unified_capture_ts_us: ts_us,

@@ -135,7 +135,7 @@ final class AudioMixerCoordinator: ObservableObject {
         var sinks: [CoreAudioDirectedOutputSink] = []
         var peerHostIdByShortId: [UInt32: String] = [:]
         var localHostFeedRings: [LockFreeAudioRingBuffer] = []
-        var rustPrimaryLocalRenderSlot: UInt32?
+        var rustLocalRenderSlotMask: UInt32 = 0
         var rustRenderSlotsByPeerShortId: [UInt32: [UInt32]] = [:]
         var anyPeerSupportsMda2: Bool = false
         var aecEnabled: Bool = false
@@ -273,6 +273,8 @@ final class AudioMixerCoordinator: ObservableObject {
     private var lastDispatchedTopologySignature: AudioHalTopologySignature?
     private var lastDispatchedGeneration: UInt64 = 0
     private var halReconcileInFlightGeneration: UInt64?
+    /// 按输出设备 `globalId` 追踪在途的独立设备队列启动代际（防止单个异常 HDMI/DP 设备的 10s 卡死阻塞其他健康设备或被重复派发）。
+    private var inFlightSinkStartsByGlobalId: [String: (deviceUid: String, deviceGen: UInt64)] = [:]
     private var lastTrackedBackoffKeys: [String] = []
     private var backoffRetryTimer: DispatchSourceTimer?
     private var wakeObservers: [NSObjectProtocol] = []
@@ -590,6 +592,7 @@ final class AudioMixerCoordinator: ObservableObject {
             detachRemoteRing(forOutputGlobalId: id, sink: sink)
         }
         localOutputSinks.removeAll()
+        inFlightSinkStartsByGlobalId.removeAll()
         sinkRemoteAttachments.removeAll()
         degradedOutputGlobalIds.removeAll()
         failureBackoff.resetAll()
@@ -599,7 +602,7 @@ final class AudioMixerCoordinator: ObservableObject {
         pumpBox.sinks = []
         pumpBox.peerHostIdByShortId = [:]
         pumpBox.localHostFeedRings = []
-        pumpBox.rustPrimaryLocalRenderSlot = nil
+        pumpBox.rustLocalRenderSlotMask = 0
         pumpBox.rustRenderSlotsByPeerShortId = [:]
         pumpBox.anyPeerSupportsMda2 = false
         pumpBox.aecEnabled = false
@@ -1507,9 +1510,24 @@ final class AudioMixerCoordinator: ObservableObject {
                 var resolvedGainMode = baseOut.gainMode
                 var resolvedLinkedKey = baseOut.linkedDisplayKey
                 var resolvedName = baseOut.displayName
+                var resolvedSuspendedByDisconnect = false
 
                 if baseOut.kind == .displaySpeaker {
-                    if let smartMatch = matchSmartMonitorController(
+                    if let softDiscMatch = matchSoftDisconnectedSmartMonitorController(
+                        for: ep,
+                        controllers: smartControllers,
+                        excluding: usedSmartControllerIds
+                    ) {
+                        usedSmartControllerIds.insert(softDiscMatch.id)
+                        resolvedGainMode = (softDiscMatch.online && softDiscMatch.hasKnownVolume)
+                            ? .smartMonitorBleAdb
+                            : .pureSoftwareDigital
+                        resolvedLinkedKey = softDiscMatch.id.uuidString
+                        if !softDiscMatch.profile.displayName.isEmpty {
+                            resolvedName = softDiscMatch.profile.displayName
+                        }
+                        resolvedSuspendedByDisconnect = true
+                    } else if let smartMatch = matchSmartMonitorController(
                         for: ep,
                         controllers: smartControllers,
                         excluding: usedSmartControllerIds
@@ -1554,7 +1572,7 @@ final class AudioMixerCoordinator: ObservableObject {
                     gainMode: resolvedGainMode,
                     linkedDisplayKey: resolvedLinkedKey,
                     isOnline: true,
-                    isSuspendedByDisconnect: false
+                    isSuspendedByDisconnect: resolvedSuspendedByDisconnect
                 )
                 builtOutputs.append(descriptor)
 
@@ -1769,16 +1787,15 @@ final class AudioMixerCoordinator: ObservableObject {
         }
     }
 
-    private func matchSmartMonitorController(
-        for endpoint: LocalAudioEndpointSnapshot,
-        controllers: [MonitorController],
-        excluding usedIds: Set<UUID>
-    ) -> MonitorController? {
-        let candidates: [SmartDisplayAudioCandidate] = controllers.map { ctrl in
+    private func buildSmartDisplayAudioCandidates(
+        from controllers: [MonitorController]
+    ) -> [SmartDisplayAudioCandidate] {
+        controllers.map { ctrl in
             let linkedDid = ctrl.resolveLinkedDisplayId?()
             let linkedInfo = ctrl.resolveLinkedSmartDisplay?()
             let vendorId = linkedInfo?.vendorId ?? (linkedDid.map { CGDisplayVendorNumber($0) } ?? 0)
             let modelId = linkedInfo?.modelId ?? (linkedDid.map { CGDisplayModelNumber($0) } ?? 0)
+            let transportIsHdmi: Bool? = linkedInfo?.transportFamily.map { $0 == .hdmi }
             return SmartDisplayAudioCandidate(
                 id: ctrl.id,
                 displayName: ctrl.profile.displayName,
@@ -1786,11 +1803,38 @@ final class AudioMixerCoordinator: ObservableObject {
                 linkedDisplayName: linkedInfo?.name,
                 linkedVendorId: vendorId,
                 linkedModelId: modelId,
+                linkedManufactureWeek: linkedInfo?.manufactureWeek,
+                linkedManufactureYear: linkedInfo?.manufactureYear,
+                linkedTransportIsHdmi: transportIsHdmi,
                 isAutoSoftDisconnected: ctrl.isAutoSoftDisconnected,
                 online: ctrl.online,
                 hasKnownVolume: ctrl.hasKnownVolume
             )
         }
+    }
+
+    private func matchSoftDisconnectedSmartMonitorController(
+        for endpoint: LocalAudioEndpointSnapshot,
+        controllers: [MonitorController],
+        excluding usedIds: Set<UUID>
+    ) -> MonitorController? {
+        let candidates = buildSmartDisplayAudioCandidates(from: controllers)
+        guard let matched = DisplayAudioControllerMatcher.matchSoftDisconnectedSmartDisplay(
+            for: endpoint,
+            candidates: candidates,
+            excluding: usedIds
+        ) else {
+            return nil
+        }
+        return controllers.first(where: { $0.id == matched.id })
+    }
+
+    private func matchSmartMonitorController(
+        for endpoint: LocalAudioEndpointSnapshot,
+        controllers: [MonitorController],
+        excluding usedIds: Set<UUID>
+    ) -> MonitorController? {
+        let candidates = buildSmartDisplayAudioCandidates(from: controllers)
         guard let matched = DisplayAudioControllerMatcher.matchSmartDisplay(
             for: endpoint,
             candidates: candidates,
@@ -1807,12 +1851,16 @@ final class AudioMixerCoordinator: ObservableObject {
         excluding usedKeys: Set<String>
     ) -> ExternalDisplayController? {
         let candidates: [ExternalDisplayAudioCandidate] = controllers.map { ext in
-            ExternalDisplayAudioCandidate(
+            let transportIsHdmi: Bool? = ext.display.transportFamily.map { $0 == .hdmi }
+            return ExternalDisplayAudioCandidate(
                 displayKey: ext.displayKey,
                 displayName: ext.displayName,
                 systemDisplayName: ext.display.name,
                 vendorId: ext.display.vendorId,
                 modelId: ext.display.modelId,
+                manufactureWeek: ext.display.manufactureWeek,
+                manufactureYear: ext.display.manufactureYear,
+                transportIsHdmi: transportIsHdmi,
                 isPhysicallyPresent: ext.display.isActive || ext.display.isOnline,
                 online: ext.online
             )
@@ -2229,12 +2277,14 @@ final class AudioMixerCoordinator: ObservableObject {
     private func handleLocalHeadphoneDisconnected(deviceUid: String, displayName: String) {
         let globalId = AudioEndpointDescriptor.makeGlobalId(hostId: localHostId, platformUid: deviceUid)
 
-        // 1. Immediately detach bound AUHAL sink off MainActor and stop asynchronously on HAL queue
+        // 1. Immediately detach bound AUHAL sink off MainActor and stop asynchronously on its per-device HAL queue
+        inFlightSinkStartsByGlobalId.removeValue(forKey: globalId)
+        halExecutor.cancelDevice(deviceKey: deviceUid)
         if let sink = localOutputSinks.removeValue(forKey: globalId) {
             detachRemoteRing(forOutputGlobalId: globalId, sink: sink)
             let registry = halSinkRegistry
             let rustRt = rustRuntime
-            halExecutor.enqueueCleanup {
+            halExecutor.enqueueDeviceCleanup(deviceKey: sink.deviceUid) {
                 sink.detachRustRenderContext()
                 registry.stopAndRemove(sink)
                 rustRt?.releaseOutputEndpointSlot(globalId: globalId)
@@ -2512,19 +2562,37 @@ final class AudioMixerCoordinator: ObservableObject {
             pumpThreadToDrain = detachAudioPumpThreadForAsyncStop()
         }
 
-        // 1. Always stop removed sinks & drained pump thread off MainActor first (FIFO ahead of starts)
-        if !sinksToStop.isEmpty || pumpThreadToDrain != nil {
-            let stopBatch = sinksToStop
+        // 1. Cancel obsolete per-device sink starts and stop removed sinks on their own device queues
+        //    so a 10s AudioOutputUnitStart hang on a faulty HDMI monitor NEVER stalls ProcessTap or healthy sinks.
+        if bypass {
+            halExecutor.cancelAllDevices()
+            inFlightSinkStartsByGlobalId.removeAll()
+        } else {
+            let desiredGlobalIds = Set(activeLocalOutputs.map(\.globalId))
+            for (gId, entry) in inFlightSinkStartsByGlobalId where !desiredGlobalIds.contains(gId) {
+                halExecutor.cancelDevice(deviceKey: entry.deviceUid)
+                inFlightSinkStartsByGlobalId.removeValue(forKey: gId)
+            }
+        }
+
+        if let threadToDrain = pumpThreadToDrain {
+            let drainBox = UncheckedSendableThreadBox(thread: threadToDrain)
+            halExecutor.enqueueCleanup {
+                Self.drainAudioPumpThread(drainBox.thread)
+            }
+        }
+
+        if !sinksToStop.isEmpty {
             let registry = halSinkRegistry
             let rustRt = rustRuntime
             let stopHostId = hostId
-            let drainBox = UncheckedSendableThreadBox(thread: pumpThreadToDrain)
-            halExecutor.enqueueCleanup {
-                Self.drainAudioPumpThread(drainBox.thread)
-                for sink in stopBatch {
+            for sink in sinksToStop {
+                let gId = AudioEndpointDescriptor.makeGlobalId(hostId: stopHostId, platformUid: sink.deviceUid)
+                inFlightSinkStartsByGlobalId.removeValue(forKey: gId)
+                halExecutor.cancelDevice(deviceKey: sink.deviceUid)
+                halExecutor.enqueueDeviceCleanup(deviceKey: sink.deviceUid) {
                     sink.detachRustRenderContext()
                     registry.stopAndRemove(sink)
-                    let gId = AudioEndpointDescriptor.makeGlobalId(hostId: stopHostId, platformUid: sink.deviceUid)
                     rustRt?.releaseOutputEndpointSlot(globalId: gId)
                 }
             }
@@ -2601,13 +2669,17 @@ final class AudioMixerCoordinator: ObservableObject {
         let signatureUnchanged = (lastDispatchedTopologySignature == topologySignature)
             && halExecutor.isCurrent(lastDispatchedGeneration)
         let hasExpiredBackoff = failureBackoff.hasExpiredDegradedEntry(for: trackedBackoffKeys)
+        let pendingSinksToStart = desiredSinksToStart.filter { spec in
+            inFlightSinkStartsByGlobalId[spec.globalId] == nil
+        }
+
         let hasUnstartedAttemptableComponent: Bool = {
+            if !bypass && !pendingSinksToStart.isEmpty {
+                return true
+            }
             if halInFlight { return false }
             if !bypass && wantProcessTap && !processTapCapture.isRunning
                 && failureBackoff.canAttempt(key: Self.processTapBackoffKey) {
-                return true
-            }
-            if !bypass && !desiredSinksToStart.isEmpty {
                 return true
             }
             if micPlan.wantLocalMicCapture,
@@ -2639,7 +2711,7 @@ final class AudioMixerCoordinator: ObservableObject {
                 bypass: bypass,
                 wantProcessTap: wantProcessTap,
                 suppressNativeDirectOut: true,
-                desiredSinks: desiredSinksToStart,
+                desiredSinks: pendingSinksToStart,
                 wantLocalMicCapture: micPlan.wantLocalMicCapture,
                 localMicDeviceId: micPlan.localMicDeviceId,
                 localMicDeviceUid: micPlan.localMicDeviceUid,
@@ -2673,8 +2745,8 @@ final class AudioMixerCoordinator: ObservableObject {
             peerHostByShort[shortId] = hostId
         }
 
-        // Compute Rust sync render slot mappings for local pump & remote UDP ingest
-        var primaryLocalSlot: UInt32? = nil
+        // Compute Rust sync render slot mappings for local pump fan-out & remote UDP ingest
+        var localRenderSlotMask: UInt32 = 0
         var slotsByPeerShort: [UInt32: [UInt32]] = [:]
         if let rt = rustRuntime {
             for (outGlobalId, _) in localOutputSinks {
@@ -2682,8 +2754,8 @@ final class AudioMixerCoordinator: ObservableObject {
                     continue
                 }
                 let routed = Set(effectiveRoutedHosts(for: outGlobalId))
-                if routed.contains(localHostId), primaryLocalSlot == nil {
-                    primaryLocalSlot = slot
+                if routed.contains(localHostId), slot < 16 {
+                    localRenderSlotMask |= (UInt32(1) << slot)
                 }
                 for (peerId, shortId) in peerShortIdByHostId where routed.contains(peerId) {
                     slotsByPeerShort[shortId, default: []].append(slot)
@@ -2696,7 +2768,7 @@ final class AudioMixerCoordinator: ObservableObject {
         pumpBox.sinks = activeSinks
         pumpBox.peerHostIdByShortId = peerHostByShort
         pumpBox.localHostFeedRings = localFeedRings
-        pumpBox.rustPrimaryLocalRenderSlot = primaryLocalSlot
+        pumpBox.rustLocalRenderSlotMask = localRenderSlotMask
         pumpBox.rustRenderSlotsByPeerShortId = slotsByPeerShort
         pumpBox.anyPeerSupportsMda2 = anyPeerMda2
         if let bypass, let shouldAec {
@@ -2789,134 +2861,7 @@ final class AudioMixerCoordinator: ObservableObject {
                 }
             }
 
-            // --- B. Directed Output Sinks ---
-            for spec in plan.desiredSinks {
-                guard isCurrent() else {
-                    AudioDiagnosticsLog.info("aborting remaining sink starts (stale gen=\(gen))")
-                    break
-                }
-                let sinkKey = Self.sinkBackoffKey(spec.deviceUid)
-                if !backoff.canAttempt(key: sinkKey) {
-                    let rem = backoff.remainingCooldownSeconds(key: sinkKey)
-                    AudioDiagnosticsLog.throttledWarn(key: "backoff::\(sinkKey)") { suppressed in
-                        let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
-                        return String(
-                            format: "sink start skipped (backoff cooldown=%.1fs) deviceID=%u uid=%@ name=%@%@",
-                            rem, spec.deviceId, spec.deviceUid, spec.displayName, suffix
-                        )
-                    }
-                    continue
-                }
-
-                // 设备级单实例串行化：同 deviceId 若存在未提交/旧实例，先在 halExecutor 内同步停流并移除，绝不双 AUHAL 并发
-                registry.stopAndRemoveIfPresent(deviceId: spec.deviceId)
-
-                let sink = CoreAudioDirectedOutputSink(
-                    deviceId: spec.deviceId,
-                    deviceUid: spec.deviceUid,
-                    isLoudspeaker: spec.isLoudspeaker,
-                    initialChannelCount: spec.channelCount
-                )
-                sink.onDeviceInvalidated = { [weak self] uid in
-                    Task { @MainActor [weak self] in
-                        self?.handleLocalHeadphoneDisconnected(deviceUid: uid, displayName: spec.displayName)
-                    }
-                }
-
-                let startNs = DispatchTime.now().uptimeNanoseconds
-                do {
-                    let initialLatency = CoreAudioLatencyProbe.probe(deviceId: spec.deviceId, isInput: false)
-                    var assignedRustSlot: UInt32? = nil
-                    if let rt = rustRt {
-                        let handles = try rt.ensureOutputEndpointSlot(
-                            globalId: spec.globalId,
-                            sampleRate: 48_000,
-                            channels: 2,
-                            initialHwLatencyUs: initialLatency.totalLatencyUs
-                        )
-                        try? rt.updateEndpointLatency(
-                            slot: handles.endpointSlot,
-                            hwLatencyUs: initialLatency.totalLatencyUs
-                        )
-                        let savedOffsetMs = savedOffsetsByGlobalId[spec.globalId] ?? 0.0
-                        if abs(savedOffsetMs) > 1e-3 {
-                            try? rt.setUserAcousticOffsetMs(
-                                endpointSlot: handles.endpointSlot,
-                                offsetMs: savedOffsetMs
-                            )
-                        }
-                        sink.attachRustRenderContext(
-                            handles.renderContext,
-                            endpointSlot: handles.endpointSlot,
-                            hwLatencyUs: initialLatency.totalLatencyUs
-                        )
-                        assignedRustSlot = handles.endpointSlot
-                        let boundSlot = handles.endpointSlot
-                        sink.onLatencyChanged = { [weak self] _, measurement in
-                            try? rt.updateEndpointLatency(slot: boundSlot, hwLatencyUs: measurement.totalLatencyUs)
-                            Task { @MainActor [weak self] in
-                                self?.probedHwLatencyUsByGlobalId[spec.globalId] = measurement.totalLatencyUs
-                            }
-                        }
-                    } else if spec.wantsLocalSlot {
-                        _ = try sink.acquireSlot(
-                            forSourceId: plan.localHostId,
-                            targetGain: spec.initialLocalGain,
-                            targetLevelMs: 10.0
-                        )
-                    }
-                    try sink.start()
-
-                    guard isCurrent() else {
-                        AudioDiagnosticsLog.info("discarding stale sink start gen=\(gen) deviceID=\(spec.deviceId) uid=\(spec.deviceUid)")
-                        sink.detachRustRenderContext()
-                        registry.stopAndRemove(sink)
-                        break
-                    }
-
-                    registry.register(sink)
-                    AudioDiagnosticsLog.resetThrottle(prefix: "fail::\(sinkKey)")
-                    AudioDiagnosticsLog.resetThrottle(prefix: "backoff::\(sinkKey)")
-                    if backoff.recordSuccess(key: sinkKey) {
-                        AudioDiagnosticsLog.info("sink recovered deviceID=\(spec.deviceId) uid=\(spec.deviceUid) name=\(spec.displayName)")
-                    }
-
-                    // 若回主线程时 self 已释放，立刻转交后台 halExecutor 停流析构，绝不在 @MainActor 析构触发 controlQueue.sync
-                    let committedSlot = assignedRustSlot
-                    let committedLatencyUs = initialLatency.totalLatencyUs
-                    Task { @MainActor [weak self, executor, registry] in
-                        guard let self else {
-                            executor.enqueueCleanup {
-                                sink.detachRustRenderContext()
-                                registry.stopAndRemove(sink)
-                            }
-                            return
-                        }
-                        if let committedSlot {
-                            self.rustOutputSlotsByGlobalId[spec.globalId] = committedSlot
-                        }
-                        self.probedHwLatencyUsByGlobalId[spec.globalId] = committedLatencyUs
-                        self.commitStartedLocalOutputSink(sink, spec: spec, generation: gen)
-                    }
-                } catch {
-                    sink.detachRustRenderContext()
-                    registry.stopAndRemove(sink)
-                    let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
-                    let errText = AudioHalStatusFormatter.describeError(error)
-                    let statusTag = AudioHalStatusFormatter.statusTag(for: error)
-                    let outcome = backoff.recordFailure(key: sinkKey, errorDescription: errText)
-                    AudioDiagnosticsLog.throttledError(key: "fail::\(sinkKey)::\(statusTag)") { suppressed in
-                        let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
-                        return String(
-                            format: "sink start failed -> fallback degrade gen=%llu deviceID=%u uid=%@ name=%@ elapsed=%dms failures=%d cooldown=%.1fs err=%@%@",
-                            gen, spec.deviceId, spec.deviceUid, spec.displayName, ms, outcome.failureCount, outcome.cooldownSeconds, errText, suffix
-                        )
-                    }
-                    Task { @MainActor [weak self] in
-                        self?.handleFailedLocalOutputSinkStart(spec: spec, outcome: outcome, errorDescription: errText)
-                    }
-                }
-            }
+            // --- B. Directed Output Sinks (per-device isolated serial queues dispatched below) ---
 
             // --- C. Local Microphone Capture Engine ---
             if !plan.wantLocalMicCapture {
@@ -3021,6 +2966,150 @@ final class AudioMixerCoordinator: ObservableObject {
         lastDispatchedTopologySignature = signature
         lastDispatchedGeneration = dispatchedGen
         halReconcileInFlightGeneration = dispatchedGen
+
+        // --- B. Per-device isolated Directed Output Sink starts ---
+        // Each output device runs on its own serial DispatchQueue so a 10s AudioOutputUnitStart('stop')
+        // hang on a faulty HDMI/DP monitor NEVER blocks ProcessTap, Mic, or healthy speakers.
+        if !plan.bypass {
+            for spec in plan.desiredSinks {
+                let sinkKey = Self.sinkBackoffKey(spec.deviceUid)
+                if !backoff.canAttempt(key: sinkKey) {
+                    let rem = backoff.remainingCooldownSeconds(key: sinkKey)
+                    AudioDiagnosticsLog.throttledWarn(key: "backoff::\(sinkKey)") { suppressed in
+                        let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
+                        return String(
+                            format: "sink start skipped (backoff cooldown=%.1fs) deviceID=%u uid=%@ name=%@%@",
+                            rem, spec.deviceId, spec.deviceUid, spec.displayName, suffix
+                        )
+                    }
+                    continue
+                }
+
+                let savedOffsetMs = savedOffsetsByGlobalId[spec.globalId] ?? 0.0
+                let localHostIdCopy = plan.localHostId
+                let devGen = executor.enqueueDeviceLatest(deviceKey: spec.deviceUid) { [weak self] deviceGen, isDeviceCurrent in
+                    defer {
+                        Task { @MainActor [weak self] in
+                            if let cur = self?.inFlightSinkStartsByGlobalId[spec.globalId],
+                               cur.deviceGen == deviceGen {
+                                self?.inFlightSinkStartsByGlobalId.removeValue(forKey: spec.globalId)
+                            }
+                        }
+                    }
+
+                    guard isDeviceCurrent() else { return }
+
+                    // 设备级单实例串行化：同 deviceId 若存在未提交/旧实例，先在本设备队列内同步停流并移除，绝不双 AUHAL 并发
+                    registry.stopAndRemoveIfPresent(deviceId: spec.deviceId)
+
+                    let sink = CoreAudioDirectedOutputSink(
+                        deviceId: spec.deviceId,
+                        deviceUid: spec.deviceUid,
+                        isLoudspeaker: spec.isLoudspeaker,
+                        initialChannelCount: spec.channelCount
+                    )
+                    sink.onDeviceInvalidated = { [weak self] uid in
+                        Task { @MainActor [weak self] in
+                            self?.handleLocalHeadphoneDisconnected(deviceUid: uid, displayName: spec.displayName)
+                        }
+                    }
+
+                    let startNs = DispatchTime.now().uptimeNanoseconds
+                    do {
+                        let initialLatency = CoreAudioLatencyProbe.probe(deviceId: spec.deviceId, isInput: false)
+                        var assignedRustSlot: UInt32? = nil
+                        if let rt = rustRt {
+                            let handles = try rt.ensureOutputEndpointSlot(
+                                globalId: spec.globalId,
+                                sampleRate: 48_000,
+                                channels: 2,
+                                initialHwLatencyUs: initialLatency.totalLatencyUs
+                            )
+                            try? rt.updateEndpointLatency(
+                                slot: handles.endpointSlot,
+                                hwLatencyUs: initialLatency.totalLatencyUs
+                            )
+                            if abs(savedOffsetMs) > 1e-3 {
+                                try? rt.setUserAcousticOffsetMs(
+                                    endpointSlot: handles.endpointSlot,
+                                    offsetMs: savedOffsetMs
+                                )
+                            }
+                            sink.attachRustRenderContext(
+                                handles.renderContext,
+                                endpointSlot: handles.endpointSlot,
+                                hwLatencyUs: initialLatency.totalLatencyUs
+                            )
+                            assignedRustSlot = handles.endpointSlot
+                            let boundSlot = handles.endpointSlot
+                            sink.onLatencyChanged = { [weak self] _, measurement in
+                                try? rt.updateEndpointLatency(slot: boundSlot, hwLatencyUs: measurement.totalLatencyUs)
+                                Task { @MainActor [weak self] in
+                                    self?.probedHwLatencyUsByGlobalId[spec.globalId] = measurement.totalLatencyUs
+                                }
+                            }
+                        } else if spec.wantsLocalSlot {
+                            _ = try sink.acquireSlot(
+                                forSourceId: localHostIdCopy,
+                                targetGain: spec.initialLocalGain,
+                                targetLevelMs: 10.0
+                            )
+                        }
+                        try sink.start()
+
+                        guard isDeviceCurrent() else {
+                            AudioDiagnosticsLog.info("discarding stale sink start devGen=\(deviceGen) deviceID=\(spec.deviceId) uid=\(spec.deviceUid)")
+                            sink.detachRustRenderContext()
+                            registry.stopAndRemove(sink)
+                            return
+                        }
+
+                        registry.register(sink)
+                        AudioDiagnosticsLog.resetThrottle(prefix: "fail::\(sinkKey)")
+                        AudioDiagnosticsLog.resetThrottle(prefix: "backoff::\(sinkKey)")
+                        if backoff.recordSuccess(key: sinkKey) {
+                            AudioDiagnosticsLog.info("sink recovered deviceID=\(spec.deviceId) uid=\(spec.deviceUid) name=\(spec.displayName)")
+                        }
+
+                        let committedSlot = assignedRustSlot
+                        let committedLatencyUs = initialLatency.totalLatencyUs
+                        Task { @MainActor [weak self, executor, registry] in
+                            guard let self else {
+                                executor.enqueueDeviceCleanup(deviceKey: spec.deviceUid) {
+                                    sink.detachRustRenderContext()
+                                    registry.stopAndRemove(sink)
+                                }
+                                return
+                            }
+                            if let committedSlot {
+                                self.rustOutputSlotsByGlobalId[spec.globalId] = committedSlot
+                            }
+                            self.probedHwLatencyUsByGlobalId[spec.globalId] = committedLatencyUs
+                            self.commitStartedLocalOutputSink(sink, spec: spec, deviceGeneration: deviceGen)
+                        }
+                    } catch {
+                        sink.detachRustRenderContext()
+                        registry.stopAndRemove(sink)
+                        let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
+                        let errText = AudioHalStatusFormatter.describeError(error)
+                        let statusTag = AudioHalStatusFormatter.statusTag(for: error)
+                        let outcome = backoff.recordFailure(key: sinkKey, errorDescription: errText)
+                        AudioDiagnosticsLog.throttledError(key: "fail::\(sinkKey)::\(statusTag)") { suppressed in
+                            let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
+                            return String(
+                                format: "sink start failed -> fallback degrade devGen=%llu deviceID=%u uid=%@ name=%@ elapsed=%dms failures=%d cooldown=%.1fs err=%@%@",
+                                deviceGen, spec.deviceId, spec.deviceUid, spec.displayName, ms, outcome.failureCount, outcome.cooldownSeconds, errText, suffix
+                            )
+                        }
+                        guard isDeviceCurrent() else { return }
+                        Task { @MainActor [weak self] in
+                            self?.handleFailedLocalOutputSinkStart(spec: spec, outcome: outcome, errorDescription: errText)
+                        }
+                    }
+                }
+                inFlightSinkStartsByGlobalId[spec.globalId] = (deviceUid: spec.deviceUid, deviceGen: devGen)
+            }
+        }
     }
 
     private func markHalReconcileCompleted(generation: UInt64) {
@@ -3036,10 +3125,11 @@ final class AudioMixerCoordinator: ObservableObject {
     private func commitStartedLocalOutputSink(
         _ sink: CoreAudioDirectedOutputSink,
         spec: DesiredSinkSpec,
-        generation: UInt64
+        deviceGeneration: UInt64
     ) {
         let stillWanted: Bool = {
-            guard halExecutor.isCurrent(generation), !isDirectHardwareBypass else { return false }
+            guard halExecutor.isDeviceCurrent(deviceKey: spec.deviceUid, deviceGeneration),
+                  !isDirectHardwareBypass else { return false }
             guard let desc = allEndpointsCatalog.first(where: { $0.globalId == spec.globalId && !$0.isInput }) else {
                 return false
             }
@@ -3051,9 +3141,10 @@ final class AudioMixerCoordinator: ObservableObject {
         }()
 
         guard stillWanted else {
-            AudioDiagnosticsLog.info("discarding obsolete sink commit on MainActor gen=\(generation) deviceID=\(spec.deviceId) uid=\(spec.deviceUid)")
+            AudioDiagnosticsLog.info("discarding obsolete sink commit on MainActor devGen=\(deviceGeneration) deviceID=\(spec.deviceId) uid=\(spec.deviceUid)")
             let registry = halSinkRegistry
-            halExecutor.enqueueCleanup {
+            halExecutor.enqueueDeviceCleanup(deviceKey: spec.deviceUid) {
+                sink.detachRustRenderContext()
                 registry.stopAndRemove(sink)
             }
             return
@@ -3086,7 +3177,8 @@ final class AudioMixerCoordinator: ObservableObject {
         if let existing = localOutputSinks.removeValue(forKey: spec.globalId) {
             detachRemoteRing(forOutputGlobalId: spec.globalId, sink: existing)
             let registry = halSinkRegistry
-            halExecutor.enqueueCleanup {
+            halExecutor.enqueueDeviceCleanup(deviceKey: existing.deviceUid) {
+                existing.detachRustRenderContext()
                 registry.stopAndRemove(existing)
             }
         } else {
@@ -3527,7 +3619,7 @@ final class AudioMixerCoordinator: ObservableObject {
             let aecOn = box.aecEnabled
             let sinks = box.sinks
             let localHostFeedRings = box.localHostFeedRings
-            let rustPrimaryLocalSlot = box.rustPrimaryLocalRenderSlot
+            let rustLocalRenderSlotMask = box.rustLocalRenderSlotMask
             let anyPeerMda2 = box.anyPeerSupportsMda2
             let remoteAecRefRing = box.remoteAecRefRing
             let remotePeerAecWeight = box.remotePeerAecWeight
@@ -3541,9 +3633,9 @@ final class AudioMixerCoordinator: ObservableObject {
 
             if box.audioBackend == .rustSyncV3, let rt = box.rustRuntime {
                 if processTapCapture.isRunning {
-                    let bytesWritten = (try? rt.pumpLocalCapture(
+                    let bytesWritten = (try? rt.pumpLocalCaptureFanout(
                         sourceSlot: RustAudioSyncRuntime.systemCaptureSlot,
-                        localRenderSlot: rustPrimaryLocalSlot,
+                        localRenderSlotMask: rustLocalRenderSlotMask,
                         outMda2Buffer: &mda2ScratchBuf
                     )) ?? 0
                     if bytesWritten > 0 {

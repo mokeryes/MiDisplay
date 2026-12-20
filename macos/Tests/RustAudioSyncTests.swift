@@ -890,6 +890,73 @@ func runRustAudioSyncTests() {
             }
             try rustSyncExpect(peak > 0.1, "expected audible Opus playback on hostB, peak=\(peak)")
         }
+
+        // ------------------------------------------------------------------
+        // Case 7: 多本地扬声器同时扇出（pumpLocalCaptureFanout）零自回声、双路有声且零假性 underrun
+        // ------------------------------------------------------------------
+        check("多本地扬声器扇出 pumpLocalCaptureFanout 双路齐响且零假性 underrun") {
+            let startUs: Int64 = 9_000_000
+            let clock = DeterministicTestClock(startUs: startUs)
+            try withExtendedLifetime(clock) {
+                let clockPtr = Unmanaged.passUnretained(clock).toOpaque()
+                let rt = try RustAudioSyncRuntime(
+                    hostId: "3f2b8c1e-5a7d-4e90-9b3c-6d1f0a2e4b58",
+                    hostName: "Mac-Fanout",
+                    osTag: "macos",
+                    nowMonoUsOverride: rustTestClockOverride,
+                    callbackUserData: clockPtr
+                )
+                defer { rt.shutdown() }
+
+                let cap = try rt.registerLocalEndpoint(
+                    slot: RustAudioSyncRuntime.systemCaptureSlot,
+                    isInput: true,
+                    sampleRate: 48_000,
+                    channels: 2,
+                    initialHwLatencyUs: 0,
+                    globalId: "mac::sys-cap"
+                )
+                let spk1 = try rt.ensureOutputEndpointSlot(globalId: "mac::spk1", sampleRate: 48_000, channels: 2, initialHwLatencyUs: 10_000)
+                let spk2 = try rt.ensureOutputEndpointSlot(globalId: "mac::spk2", sampleRate: 48_000, channels: 2, initialHwLatencyUs: 16_000)
+                try rt.setRouteGain(sourceHostShortId: rt.localHostShortId, endpointSlot: spk1.endpointSlot, hostVolPct: 100, hostMuted: false, outVolPct: 100, outMuted: false, hwVolControlled: false)
+                try rt.setRouteGain(sourceHostShortId: rt.localHostShortId, endpointSlot: spk2.endpointSlot, hostVolPct: 100, hostMuted: false, outVolPct: 100, outMuted: false, hwVolControlled: false)
+
+                let mask: UInt32 = (UInt32(1) << spk1.endpointSlot) | (UInt32(1) << spk2.endpointSlot)
+                let blockFrames = 240
+                var mda2Buf = [UInt8](repeating: 0, count: 4096)
+                var out1 = [Float](repeating: 0.0, count: blockFrames * 2)
+                var out2 = [Float](repeating: 0.0, count: blockFrames * 2)
+                var peak1: Float = 0.0
+                var peak2: Float = 0.0
+
+                for i in 0..<20 {
+                    let now = startUs + Int64(i) * 5_000
+                    clock.nowUs = now
+                    let amp: Float = i >= 2 ? 0.45 : 0.0
+                    let pcm = [Float](repeating: amp, count: blockFrames * 2)
+                    pcm.withUnsafeBufferPointer { ptr in
+                        _ = md_audio_push_sys_capture_f32(cap.captureRing, ptr.baseAddress, UInt32(blockFrames), now)
+                    }
+                    _ = try rt.pumpLocalCaptureFanout(
+                        sourceSlot: RustAudioSyncRuntime.systemCaptureSlot,
+                        localRenderSlotMask: mask,
+                        outMda2Buffer: &mda2Buf
+                    )
+                    let r1 = out1.withUnsafeMutableBufferPointer { ptr in
+                        md_audio_render_mix_f32(spk1.renderContext, spk1.endpointSlot, ptr.baseAddress, UInt32(blockFrames), now + 10_000)
+                    }
+                    let r2 = out2.withUnsafeMutableBufferPointer { ptr in
+                        md_audio_render_mix_f32(spk2.renderContext, spk2.endpointSlot, ptr.baseAddress, UInt32(blockFrames), now + 16_000)
+                    }
+                    try rustSyncExpectEqual(r1.underrun_occurred, 0, "spk1 false underrun at block \(i)")
+                    try rustSyncExpectEqual(r2.underrun_occurred, 0, "spk2 false underrun at block \(i)")
+                    for s in out1 { if fabsf(s) > peak1 { peak1 = fabsf(s) } }
+                    for s in out2 { if fabsf(s) > peak2 { peak2 = fabsf(s) } }
+                }
+                try rustSyncExpect(peak1 > 0.25, "spk1 silent: peak1=\(peak1)")
+                try rustSyncExpect(peak2 > 0.25, "spk2 silent: peak2=\(peak2)")
+            }
+        }
     }
 
     if failed == 0 {

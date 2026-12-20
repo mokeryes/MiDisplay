@@ -774,6 +774,41 @@ MdStatus md_audio_pump_local_capture_packets(MdCoreRuntime *handle,
                                              size_t *out_total_bytes);
 
 /**
+ * Multi-output local fan-out counterpart to `md_audio_pump_local_capture`.
+ *
+ * Bit `i` (`0 <= i < MD_MAX_AUDIO_ENDPOINTS`) in `local_render_slot_mask` selects registered
+ * output endpoint slot `i` to receive local capture frames directly into its
+ * `LocalSyncDelayLine` (sharing a unified `max(L_hw_i) + margin` or `D_group` acoustic target
+ * without routing local audio through `md_audio_ingest_remote_packet`).
+ *
+ * # Safety
+ * `handle` must be a live `MdCoreRuntime`. `out_mda2_buf` must be writable for `out_mda2_cap`
+ * bytes when `out_mda2_cap > 0`, and `out_mda2_len` must be writable.
+ */
+MdStatus md_audio_pump_local_capture_fanout(MdCoreRuntime *handle,
+                                            uint32_t source_slot,
+                                            uint32_t local_render_slot_mask,
+                                            uint8_t *out_mda2_buf,
+                                            size_t out_mda2_cap,
+                                            size_t *out_mda2_len);
+
+/**
+ * Multi-output local fan-out counterpart to `md_audio_pump_local_capture_packets`.
+ *
+ * # Safety
+ * Same requirements as `md_audio_pump_local_capture_packets`.
+ */
+MdStatus md_audio_pump_local_capture_packets_fanout(MdCoreRuntime *handle,
+                                                    uint32_t source_slot,
+                                                    uint32_t local_render_slot_mask,
+                                                    uint8_t *out_mda2_buf,
+                                                    size_t out_mda2_cap,
+                                                    uint16_t *out_packet_lens,
+                                                    size_t max_packets,
+                                                    size_t *out_packet_count,
+                                                    size_t *out_total_bytes);
+
+/**
  * Enables (`enabled != 0`) or disables (`enabled == 0`) the M6 v3 file transfer engine
  * (BLAKE3 + adaptive LZ4), dynamically updating `CAP_FILE_PULL_STREAM` (Bit 10) in the
  * published snapshot.

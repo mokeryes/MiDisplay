@@ -664,6 +664,8 @@ func runAudioHalLifecycleAndLoggingTests() {
     testWave10IndependentMicUdpTelemetryAndDefaultInputRead()
     testBluetoothHfpMicFormatPriorityAndLinearResampling()
     testBluetoothHfpZeroStallDetectorAndRearmPolicy()
+    testPerDeviceHalExecutorIsolationDoesNotBlockHealthyDevice()
+    testSameModelDualDisplayAudioDisambiguationAndSoftDisconnectSuppression()
 
     print("✅ 全部 20 项 AudioHalLifecycleAndLoggingTests 单元测试通过")
 }
@@ -1696,4 +1698,138 @@ private func testBluetoothHfpZeroStallDetectorAndRearmPolicy() {
     halAssert(resumed.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == 1, "Fresh eSCO drop must recover at attempt #1")
 
     print("  ✓ [AirPods TiPi] 蓝牙 HFP 精确零帧死锁自愈策略（静音豁免、60/150/300 退避上限 3 次、有声自动重置）")
+}
+
+private func testPerDeviceHalExecutorIsolationDoesNotBlockHealthyDevice() {
+    let executor = AudioHalLifecycleExecutor(label: "com.midisplay.test.per-device-isolation")
+    let hdmiEntered = DispatchSemaphore(value: 0)
+    let releaseHdmi = DispatchSemaphore(value: 0)
+    let healthyDone = DispatchSemaphore(value: 0)
+    let globalDone = DispatchSemaphore(value: 0)
+
+    let hdmiGen = executor.enqueueDeviceLatest(deviceKey: "61A9B327-0000-0000-2D23-0103803C2278") { _, isCurrent in
+        hdmiEntered.signal()
+        _ = releaseHdmi.wait(timeout: .now() + 2.0)
+        // Must observe cancellation after cancelDevice() was called while blocked
+        halAssert(!isCurrent(), "Cancelled HDMI device start must observe isDeviceCurrent() == false")
+    }
+    halAssert(hdmiEntered.wait(timeout: .now() + 1.0) == .success, "HDMI device start should enter its device queue")
+
+    // While HDMI device is blocked inside simulated 10s AudioOutputUnitStart, BOTH global queue AND another device queue MUST finish immediately!
+    let t0 = DispatchTime.now().uptimeNanoseconds
+    _ = executor.enqueueLatest { _, _ in
+        globalDone.signal()
+    }
+    _ = executor.enqueueDeviceLatest(deviceKey: "BuiltInSpeakerDevice") { _, isCurrent in
+        halAssert(isCurrent(), "Healthy BuiltInSpeakerDevice start must stay current")
+        healthyDone.signal()
+    }
+    halAssert(globalDone.wait(timeout: .now() + 0.5) == .success, "Global HAL queue must NOT be blocked by slow HDMI device")
+    halAssert(healthyDone.wait(timeout: .now() + 0.5) == .success, "Healthy speaker queue must NOT be blocked by slow HDMI device")
+    let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
+    halAssert(elapsedMs < 300.0, "Healthy HAL ops took too long while HDMI stalled: \(elapsedMs)ms")
+
+    // Cancel slow HDMI device and release semaphore
+    let nextGen = executor.cancelDevice(deviceKey: "61A9B327-0000-0000-2D23-0103803C2278")
+    halAssert(nextGen > hdmiGen, "cancelDevice must advance per-device generation")
+    releaseHdmi.signal()
+    halAssert(executor.waitUntilIdle(timeout: 2.0), "Executor idle wait failed")
+
+    print("  ✓ [HAL 隔离] 故障 HDMI 设备阻塞 AudioOutputUnitStart 时不卡死全局队列与其他健康扬声器")
+}
+
+private func testSameModelDualDisplayAudioDisambiguationAndSoftDisconnectSuppression() {
+    let portraitId = UUID()
+    let landscapeId = UUID()
+
+    // 真实双机场景：两台同型号 0x61A9:0x27B3 (Redmi G Pro 27U)：
+    // - 竖屏 (id=2, DP, 2025 W19 = 0x1323) 已 Off-Host 自动软断连
+    // - 横屏 (id=3, HDMI, 2025 W45 = 0x2D23) 活跃在线
+    let candidates: [SmartDisplayAudioCandidate] = [
+        SmartDisplayAudioCandidate(
+            id: portraitId,
+            displayName: "竖屏",
+            linkedDisplayId: 2,
+            linkedDisplayName: "Mi Monitor",
+            linkedVendorId: 0x61A9,
+            linkedModelId: 0x27B3,
+            linkedManufactureWeek: 19,
+            linkedManufactureYear: 2025,
+            linkedTransportIsHdmi: false,
+            isAutoSoftDisconnected: true,
+            online: true,
+            hasKnownVolume: true
+        ),
+        SmartDisplayAudioCandidate(
+            id: landscapeId,
+            displayName: "横屏",
+            linkedDisplayId: 3,
+            linkedDisplayName: "Mi Monitor",
+            linkedVendorId: 0x61A9,
+            linkedModelId: 0x27B3,
+            linkedManufactureWeek: 45,
+            linkedManufactureYear: 2025,
+            linkedTransportIsHdmi: true,
+            isAutoSoftDisconnected: false,
+            online: true,
+            hasKnownVolume: true
+        ),
+    ]
+
+    let dpEndpoint = LocalAudioEndpointSnapshot(
+        deviceId: 104,
+        deviceUid: "61A9B327-0000-0000-1323-0104B53C2278",
+        name: "Mi Monitor",
+        isInput: false,
+        isOutput: true,
+        transport: .displayPort,
+        outputChannelCount: 2
+    )
+    let hdmiEndpoint = LocalAudioEndpointSnapshot(
+        deviceId: 119,
+        deviceUid: "61A9B327-0000-0000-2D23-0103803C2278",
+        name: "Mi Monitor",
+        isInput: false,
+        isOutput: true,
+        transport: .hdmi,
+        outputChannelCount: 8
+    )
+
+    // 1. EDID 生产周/年解码校验
+    halAssert(
+        DisplayAudioControllerMatcher.edidDateMatchesDeviceUid(week: 19, year: 2025, deviceUid: dpEndpoint.deviceUid) == true,
+        "2025 W19 must match 1323 UID"
+    )
+    halAssert(
+        DisplayAudioControllerMatcher.edidDateMatchesDeviceUid(week: 45, year: 2025, deviceUid: dpEndpoint.deviceUid) == false,
+        "2025 W45 must conflict with 1323 UID"
+    )
+    halAssert(
+        DisplayAudioControllerMatcher.edidDateMatchesDeviceUid(week: 45, year: 2025, deviceUid: hdmiEndpoint.deviceUid) == true,
+        "2025 W45 must match 2D23 UID"
+    )
+
+    // 2. DP 端点（属于已软断连的竖屏）必须命中 matchSoftDisconnectedSmartDisplay，且绝不能被活跃的 HDMI 横屏劫持！
+    let softMatch = DisplayAudioControllerMatcher.matchSoftDisconnectedSmartDisplay(
+        for: dpEndpoint,
+        candidates: candidates
+    )
+    halAssert(softMatch?.id == portraitId, "DP 1323 endpoint must map to soft-disconnected portrait monitor")
+    halAssert(
+        DisplayAudioControllerMatcher.matchSmartDisplay(for: dpEndpoint, candidates: candidates) == nil,
+        "DP 1323 endpoint must NEVER be misbound to active HDMI landscape monitor"
+    )
+
+    // 3. HDMI 端点（属于活跃横屏）必须精准匹配到横屏，且不命中软断连匹配器
+    halAssert(
+        DisplayAudioControllerMatcher.matchSoftDisconnectedSmartDisplay(for: hdmiEndpoint, candidates: candidates) == nil,
+        "Active HDMI 2D23 endpoint must NOT match soft-disconnected portrait monitor"
+    )
+    let activeMatch = DisplayAudioControllerMatcher.matchSmartDisplay(
+        for: hdmiEndpoint,
+        candidates: candidates
+    )
+    halAssert(activeMatch?.id == landscapeId, "HDMI 2D23 endpoint must accurately bind to active landscape monitor")
+
+    print("  ✓ [同型号双屏音频精准匹配] EDID 周/年 + HDMI/DP 区分双 0x61A9:0x27B3，杜绝软断连屏端点张冠李戴")
 }

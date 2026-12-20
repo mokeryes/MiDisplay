@@ -918,6 +918,47 @@ public final class RustAudioSyncRuntime: @unchecked Sendable {
         }
     }
 
+    /// 多输出扇出泵线程服务（非 RT）：通过 16 位 `localRenderSlotMask` 将本机采集同步扇出至所有已路由的本地
+    /// `LocalSyncDelayLine`（共享 `max(L_hw_i) + margin` 或 `D_group` 目标时标，杜绝多扬声器第二路无声与自回声拒收），
+    /// 并输出完整 `MDA2` 数据报写入 `outMda2Buffer`，返回写入字节数。
+    @discardableResult
+    public func pumpLocalCaptureFanout(
+        sourceSlot: UInt32,
+        localRenderSlotMask: UInt32,
+        outMda2Buffer: UnsafeMutableBufferPointer<UInt8>
+    ) throws -> Int {
+        try withLiveHandle { h in
+            var writtenLen: Int = 0
+            let status = md_audio_pump_local_capture_fanout(
+                h,
+                sourceSlot,
+                localRenderSlotMask,
+                outMda2Buffer.baseAddress,
+                outMda2Buffer.count,
+                &writtenLen
+            )
+            guard status == Int32(MD_OK.rawValue) else {
+                throw RustAudioSyncError.ffiError(operation: "md_audio_pump_local_capture_fanout", status: status)
+            }
+            return writtenLen
+        }
+    }
+
+    @discardableResult
+    public func pumpLocalCaptureFanout(
+        sourceSlot: UInt32,
+        localRenderSlotMask: UInt32,
+        outMda2Buffer: inout [UInt8]
+    ) throws -> Int {
+        try outMda2Buffer.withUnsafeMutableBufferPointer { buf in
+            try pumpLocalCaptureFanout(
+                sourceSlot: sourceSlot,
+                localRenderSlotMask: localRenderSlotMask,
+                outMda2Buffer: buf
+            )
+        }
+    }
+
     /// 批量泵线程服务（非 RT）：排空 `sourceSlot` 采集环、同步喂入 `localRenderSlot` 延迟环，
     /// 并按 `out_packet_lens[0..<packetCount]` 精准切分返回所有 `PCM16LE` 与变长 `Opus` `MDA2` 数据报。
     public func pumpLocalCapturePackets(

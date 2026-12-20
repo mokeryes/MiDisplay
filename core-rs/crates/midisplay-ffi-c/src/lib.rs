@@ -1689,6 +1689,172 @@ pub unsafe extern "C" fn md_audio_pump_local_capture_packets(
     })
 }
 
+/// Multi-output local fan-out counterpart to `md_audio_pump_local_capture`.
+///
+/// Bit `i` (`0 <= i < MD_MAX_AUDIO_ENDPOINTS`) in `local_render_slot_mask` selects registered
+/// output endpoint slot `i` to receive local capture frames directly into its
+/// `LocalSyncDelayLine` (sharing a unified `max(L_hw_i) + margin` or `D_group` acoustic target
+/// without routing local audio through `md_audio_ingest_remote_packet`).
+///
+/// # Safety
+/// `handle` must be a live `MdCoreRuntime`. `out_mda2_buf` must be writable for `out_mda2_cap`
+/// bytes when `out_mda2_cap > 0`, and `out_mda2_len` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn md_audio_pump_local_capture_fanout(
+    handle: *mut MdCoreRuntime,
+    source_slot: u32,
+    local_render_slot_mask: u32,
+    out_mda2_buf: *mut u8,
+    out_mda2_cap: usize,
+    out_mda2_len: *mut usize,
+) -> MdStatus {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    if out_mda2_len.is_null() || (out_mda2_cap > 0 && out_mda2_buf.is_null()) {
+        return MdStatus::MdErrInvalidArg;
+    }
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        // SAFETY: `out_mda2_len` was validated non-null.
+        unsafe {
+            *out_mda2_len = 0;
+        }
+        let Some(src_reg) = core.runtime.endpoint_registration(source_slot) else {
+            return MdStatus::MdErrInvalidArg;
+        };
+        // SAFETY: Ring pointers come from the live runtime; the runtime mutex serialises pump IO.
+        let mut src = unsafe { rt::RingConsumer::new(src_reg.capture_ring) };
+        let mut producers: Vec<(u32, rt::RingProducer)> = Vec::new();
+        for slot in 0..MAX_AUDIO_ENDPOINTS {
+            if (local_render_slot_mask & (1u32 << slot)) == 0 {
+                continue;
+            }
+            if let Some(reg) = core.runtime.endpoint_registration(slot) {
+                if let Some(local_ring) = reg.local_ring {
+                    // SAFETY: `local_ring` is owned by the live runtime and outlives this call.
+                    producers.push((slot, unsafe { rt::RingProducer::new(local_ring) }));
+                }
+            }
+        }
+        let mut sink_refs: Vec<(u32, &mut dyn PcmChunkSink)> = producers
+            .iter_mut()
+            .map(|(slot, p)| (*slot, p as &mut dyn PcmChunkSink))
+            .collect();
+        let out: &mut [u8] = if out_mda2_cap == 0 {
+            &mut []
+        } else {
+            // SAFETY: Caller guarantees `out_mda2_buf` is writable for `out_mda2_cap` bytes.
+            unsafe { core::slice::from_raw_parts_mut(out_mda2_buf, out_mda2_cap) }
+        };
+        let gen_before = core.runtime.snapshot().generation;
+        let result = core
+            .runtime
+            .pump_local_capture_multi(source_slot, &mut src, &mut sink_refs, out);
+        notify_if_changed(core, gen_before);
+        match result {
+            Ok(report) => {
+                // SAFETY: `out_mda2_len` was validated non-null.
+                unsafe {
+                    *out_mda2_len = report.bytes_written;
+                }
+                MdStatus::MdOk
+            }
+            Err(e) => map_runtime_error(&e),
+        }
+    })
+}
+
+/// Multi-output local fan-out counterpart to `md_audio_pump_local_capture_packets`.
+///
+/// # Safety
+/// Same requirements as `md_audio_pump_local_capture_packets`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn md_audio_pump_local_capture_packets_fanout(
+    handle: *mut MdCoreRuntime,
+    source_slot: u32,
+    local_render_slot_mask: u32,
+    out_mda2_buf: *mut u8,
+    out_mda2_cap: usize,
+    out_packet_lens: *mut u16,
+    max_packets: usize,
+    out_packet_count: *mut usize,
+    out_total_bytes: *mut usize,
+) -> MdStatus {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    if out_packet_count.is_null()
+        || out_total_bytes.is_null()
+        || (out_mda2_cap > 0 && out_mda2_buf.is_null())
+        || (max_packets > 0 && out_packet_lens.is_null())
+    {
+        return MdStatus::MdErrInvalidArg;
+    }
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        // SAFETY: Both output pointers were validated non-null above.
+        unsafe {
+            *out_packet_count = 0;
+            *out_total_bytes = 0;
+        }
+        let Some(src_reg) = core.runtime.endpoint_registration(source_slot) else {
+            return MdStatus::MdErrInvalidArg;
+        };
+        // SAFETY: Ring pointers come from the live runtime; the runtime mutex serialises pump IO.
+        let mut src = unsafe { rt::RingConsumer::new(src_reg.capture_ring) };
+        let mut producers: Vec<(u32, rt::RingProducer)> = Vec::new();
+        for slot in 0..MAX_AUDIO_ENDPOINTS {
+            if (local_render_slot_mask & (1u32 << slot)) == 0 {
+                continue;
+            }
+            if let Some(reg) = core.runtime.endpoint_registration(slot) {
+                if let Some(local_ring) = reg.local_ring {
+                    // SAFETY: `local_ring` is owned by the live runtime and outlives this call.
+                    producers.push((slot, unsafe { rt::RingProducer::new(local_ring) }));
+                }
+            }
+        }
+        let mut sink_refs: Vec<(u32, &mut dyn PcmChunkSink)> = producers
+            .iter_mut()
+            .map(|(slot, p)| (*slot, p as &mut dyn PcmChunkSink))
+            .collect();
+        let out: &mut [u8] = if out_mda2_cap == 0 {
+            &mut []
+        } else {
+            // SAFETY: Caller guarantees `out_mda2_buf` is writable for `out_mda2_cap` bytes.
+            unsafe { core::slice::from_raw_parts_mut(out_mda2_buf, out_mda2_cap) }
+        };
+        let lens: &mut [u16] = if max_packets == 0 {
+            &mut []
+        } else {
+            // SAFETY: Caller guarantees `out_packet_lens` is writable for `max_packets` u16 elements.
+            unsafe { core::slice::from_raw_parts_mut(out_packet_lens, max_packets) }
+        };
+        let gen_before = core.runtime.snapshot().generation;
+        let result = core.runtime.pump_local_capture_packets_multi(
+            source_slot,
+            &mut src,
+            &mut sink_refs,
+            out,
+            lens,
+        );
+        notify_if_changed(core, gen_before);
+        match result {
+            Ok(report) => {
+                // SAFETY: Both output pointers were validated non-null above.
+                unsafe {
+                    *out_packet_count = report.packets as usize;
+                    *out_total_bytes = report.bytes_written;
+                }
+                MdStatus::MdOk
+            }
+            Err(e) => map_runtime_error(&e),
+        }
+    })
+}
+
 // ===========================================================================
 // Phase 2 (M6) Additive C99 FFI Exports: Clipboard, Drag, Multi-Stream File
 // Transfer Engine, TCP 49529 DRR Scheduler, and Strict Path Sanitizer

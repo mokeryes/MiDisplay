@@ -5730,8 +5730,16 @@ void AppState::UpdateRuntimeDiagnosticSummary() const
     uint64_t const wakeGraceRemainingMs =
         (nowMs < m_wakeUnplugGraceUntilMs) ? (m_wakeUnplugGraceUntilMs - nowMs) : 0ULL;
 
+    char const* kvmBackendTag = "uninitialized";
+    if (m_softKvm)
+    {
+        kvmBackendTag = (m_softKvm->ActiveBackend() == MiDisplay::Synergy::KvmEngineBackend::RustCoreV3)
+            ? "rustCoreV3"
+            : "legacy";
+    }
     std::ostringstream oss;
-    oss << "OffHostAutoDisconnect: " << (m_offHostAutoDisconnectEnabled ? "on" : "off")
+    oss << "KvmBackend: " << kvmBackendTag
+        << " | OffHostAutoDisconnect: " << (m_offHostAutoDisconnectEnabled ? "on" : "off")
         << " | SoftDisconnectedCount: " << softDisconnectedCount
         << " | CcdTrackedCount: " << ccdTrackedCount
         << " | SystemSuspended: " << (m_systemSuspended ? 1 : 0)

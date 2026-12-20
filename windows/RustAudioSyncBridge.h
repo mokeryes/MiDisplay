@@ -526,6 +526,55 @@ namespace AudioMixer
                 outMda2Len);
         }
 
+        MdStatus PumpLocalCaptureFanout(
+            uint32_t sourceSlot,
+            uint32_t localRenderSlotMask,
+            uint8_t* outMda2Buf,
+            size_t outMda2Cap,
+            size_t* outMda2Len) noexcept
+        {
+            if (m_handle == nullptr)
+            {
+                if (outMda2Len != nullptr) *outMda2Len = 0u;
+                return MD_ERR_NOT_INITIALIZED;
+            }
+            return md_audio_pump_local_capture_fanout(
+                m_handle,
+                sourceSlot,
+                localRenderSlotMask,
+                outMda2Buf,
+                outMda2Cap,
+                outMda2Len);
+        }
+
+        MdStatus PumpLocalCapturePacketsFanout(
+            uint32_t sourceSlot,
+            uint32_t localRenderSlotMask,
+            uint8_t* outMda2Buf,
+            size_t outMda2Cap,
+            uint16_t* outPacketLens,
+            size_t maxPackets,
+            size_t* outPacketCount,
+            size_t* outTotalBytes) noexcept
+        {
+            if (m_handle == nullptr)
+            {
+                if (outPacketCount != nullptr) *outPacketCount = 0u;
+                if (outTotalBytes != nullptr) *outTotalBytes = 0u;
+                return MD_ERR_NOT_INITIALIZED;
+            }
+            return md_audio_pump_local_capture_packets_fanout(
+                m_handle,
+                sourceSlot,
+                localRenderSlotMask,
+                outMda2Buf,
+                outMda2Cap,
+                outPacketLens,
+                maxPackets,
+                outPacketCount,
+                outTotalBytes);
+        }
+
         MdStatus SetOpusFallbackEnabled(bool enabled) noexcept
         {
             if (m_handle == nullptr)

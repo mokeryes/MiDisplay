@@ -1069,3 +1069,184 @@ fn ffi_opus_capability_feedback_batch_pump_and_redundant_recovery() {
         }
     }
 }
+
+#[test]
+fn fanout_feeds_multiple_local_outputs_phase_aligned_without_self_echo() {
+    let mut a = Node::new(HOST_A, 1_000_000);
+    let cap_a = a.register(0, 1, 2, 0);
+    let _spk1 = a.register(1, 0, 2, 10_000);
+    let _spk2 = a.register(2, 0, 2, 16_000);
+
+    let local_short = midisplay_proto::HostId::parse(HOST_A).unwrap().short_id().get();
+    // SAFETY: Live handle and valid registered output slots 1 and 2.
+    unsafe {
+        assert_eq!(
+            md_audio_set_route_gain(a.handle, local_short, 1, 100, 0, 100, 0, 0),
+            MdStatus::MdOk
+        );
+        assert_eq!(
+            md_audio_set_route_gain(a.handle, local_short, 2, 100, 0, 100, 0, 0),
+            MdStatus::MdOk
+        );
+    }
+
+    let t0 = 1_000_000i64;
+    let mask = (1u32 << 1) | (1u32 << 2);
+    let mut out1 = vec![0.0f32; 240 * 2];
+    let mut out2 = vec![0.0f32; 240 * 2];
+    let mut first1: Option<i64> = None;
+    let mut first2: Option<i64> = None;
+    let mut peak1 = 0.0f32;
+    let mut peak2 = 0.0f32;
+
+    for i in 0..20i64 {
+        let now = t0 + i * 5_000;
+        a.set_time(now);
+        let amp = if i >= 2 { 0.5f32 } else { 0.0f32 };
+        let pcm = [amp; 240 * 2];
+        // SAFETY: Live capture ring, 240 stereo frames, and valid handle/output pointer.
+        unsafe {
+            assert_eq!(md_audio_push_sys_capture_f32(cap_a, pcm.as_ptr(), 240, now), 240);
+            let mut mda2_len = 0usize;
+            assert_eq!(
+                md_audio_pump_local_capture_fanout(a.handle, 0, mask, core::ptr::null_mut(), 0, &mut mda2_len),
+                MdStatus::MdOk
+            );
+        }
+        let r1 = a.render(1, 240, now + 10_000, &mut out1);
+        let r2 = a.render(2, 240, now + 16_000, &mut out2);
+        assert_eq!(r1.underrun_occurred, 0, "spk1 underrun on block {i}");
+        assert_eq!(r2.underrun_occurred, 0, "spk2 underrun on block {i}");
+        for &s in &out1 {
+            peak1 = peak1.max(s.abs());
+        }
+        for &s in &out2 {
+            peak2 = peak2.max(s.abs());
+        }
+        if first1.is_none() {
+            first1 = first_audible(&out1, now + 10_000, 0.05);
+        }
+        if first2.is_none() {
+            first2 = first_audible(&out2, now + 16_000, 0.05);
+        }
+    }
+
+    assert!(peak1 > 0.25, "primary local speaker silent: peak1={peak1}");
+    assert!(peak2 > 0.25, "secondary local speaker silent: peak2={peak2}");
+    let t1 = first1.expect("spk1 produced audible audio");
+    let t2 = first2.expect("spk2 produced audible audio");
+    assert!(
+        (t1 - t2).abs() <= 2_000,
+        "two local speakers misaligned: t1={t1} t2={t2} diff={}",
+        t1 - t2
+    );
+}
+
+#[test]
+fn muted_unrouted_and_dtx_sources_never_report_false_underruns() {
+    let mut a = Node::new(HOST_A, 2_000_000);
+    let mut b = Node::new(HOST_B, 2_000_000);
+    let cap_a = a.register(0, 1, 2, 0);
+    let _spk_a = a.register(1, 0, 2, 10_000);
+    let cap_b = b.register(0, 1, 2, 0);
+    let _spk_b = b.register(1, 0, 2, 10_000);
+
+    let short_a = midisplay_proto::HostId::parse(HOST_A).unwrap().short_id().get();
+    let short_b = midisplay_proto::HostId::parse(HOST_B).unwrap().short_id().get();
+    let mut pkt_buf = [0u8; 4096];
+    let mut out = vec![0.0f32; 240 * 2];
+
+    // 1. Prime both local (slot 0) and remote (slot 1 from host B) on host A's output slot 1.
+    // SAFETY: Live handle and valid registered output slot 1.
+    unsafe {
+        assert_eq!(
+            md_audio_set_route_gain(a.handle, short_a, 1, 100, 0, 100, 0, 0),
+            MdStatus::MdOk
+        );
+        assert_eq!(
+            md_audio_set_route_gain(a.handle, short_b, 1, 100, 0, 100, 0, 0),
+            MdStatus::MdOk
+        );
+    }
+    let t0 = 2_000_000i64;
+    for i in 0..8i64 {
+        let now = t0 + i * 5_000;
+        a.set_time(now);
+        b.set_time(now);
+        let pcm = [0.25f32; 240 * 2];
+        let mut len_b = 0usize;
+        // SAFETY: Live handles/rings and valid stack buffers.
+        unsafe {
+            assert_eq!(md_audio_push_sys_capture_f32(cap_a, pcm.as_ptr(), 240, now), 240);
+            let mut len_a = 0usize;
+            assert_eq!(
+                md_audio_pump_local_capture(a.handle, 0, 1, core::ptr::null_mut(), 0, &mut len_a),
+                MdStatus::MdOk
+            );
+            assert_eq!(md_audio_push_sys_capture_f32(cap_b, pcm.as_ptr(), 240, now), 240);
+            assert_eq!(
+                md_audio_pump_local_capture(b.handle, 0, NO_SLOT, pkt_buf.as_mut_ptr(), pkt_buf.len(), &mut len_b),
+                MdStatus::MdOk
+            );
+            if len_b > 0 {
+                assert_eq!(
+                    md_audio_ingest_remote_packet(a.handle, 1, pkt_buf.as_ptr(), len_b, now + 500),
+                    MdStatus::MdOk
+                );
+            }
+        }
+        let _ = a.render(1, 240, now + 10_000, &mut out);
+    }
+
+    // 2. Unroute / mute local host A on output 1 (simulating remote-only playback) and send a DTX
+    //    heartbeat from host B -> after 5 ms fade-out, ZERO false underruns must occur over 40 blocks.
+    // SAFETY: Live handle and valid output slot 1.
+    unsafe {
+        assert_eq!(
+            md_audio_set_route_gain(a.handle, short_a, 1, 100, 1, 100, 0, 0),
+            MdStatus::MdOk
+        );
+    }
+    let dtx_hdr = midisplay_proto::Mda2FrameHeader {
+        // version=2, dtx=true, encrypted=true, channels=2, codec_id=0 (PCM16LE)
+        ver_flags_codec: (2u8 << 6) | (1u8 << 5) | (1u8 << 4) | (2u8 << 2),
+        stream_kind: pkt_buf[5],
+        frame_samples: 0,
+        source_host_short_id: short_b,
+        seq_num: 999,
+        unified_capture_ts_us: t0 + 45_000,
+        group_playout_delay_us: 0,
+        sync_epoch: 0,
+        sync_flags: 0,
+        clk_epoch_low8: 0,
+        auth_tag64: [0; 8],
+    };
+    let dtx_bytes = dtx_hdr.encode_to_array();
+    // SAFETY: Live handle and valid 40-byte MDA2 DTX header slice.
+    unsafe {
+        assert_eq!(
+            md_audio_ingest_remote_packet(
+                a.handle,
+                1,
+                dtx_bytes.as_ptr(),
+                dtx_bytes.len(),
+                t0 + 45_500
+            ),
+            MdStatus::MdOk
+        );
+    }
+
+    let mut false_underruns = 0u32;
+    for i in 10..50i64 {
+        let now = t0 + i * 5_000;
+        a.set_time(now);
+        let res = a.render(1, 240, now + 10_000, &mut out);
+        if res.underrun_occurred != 0 {
+            false_underruns += 1;
+        }
+    }
+    assert_eq!(
+        false_underruns, 0,
+        "unrouted local + DTX remote reported {false_underruns} false underruns"
+    );
+}

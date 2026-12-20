@@ -75,6 +75,7 @@ All Phase 0 / Phase 1 symbols and POD layouts remain frozen; Phase 1.5 adds adap
 | `md_audio_set_opus_fallback_enabled` | Control. Toggles adaptive Opus fallback, syncs active TX selectors, and dynamically sets/clears `CAP_AUDIO_CODEC_OPUS` (Bit 8). |
 | `md_audio_report_peer_net_feedback` | Control/Net. Feeds peer Opus capability, `loss_permille` (`30` = `3.0%`), and `jitter_us` into `AdaptiveCodecSelector`; updates `L_cap,m` with the 2.5 ms Opus algorithmic lookahead when active. |
 | `md_audio_pump_local_capture_packets` | Pump thread (non-RT). Multi-datagram batching counterpart to `md_audio_pump_local_capture`, returning per-datagram byte lengths in `out_packet_lens` for variable-length Opus and `Opus -> PCM16LE` bridge transitions. |
+| `md_audio_pump_local_capture_fanout`, `md_audio_pump_local_capture_packets_fanout` | Pump thread (non-RT). Multi-output local fan-out variants using a 16-bit `local_render_slot_mask` to feed multiple local `LocalSyncDelayLine`s directly with a shared acoustic target (`max(L_hw_i) + margin` in Solo or `D_group` in SyncGroup) without network self-echo rejection. |
 
 ### RT iron rules (audited surface)
 
