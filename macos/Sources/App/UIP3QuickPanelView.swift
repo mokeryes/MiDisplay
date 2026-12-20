@@ -141,7 +141,7 @@ private struct UIP3StandaloneViewportObserver: NSViewRepresentable {
 /// P3 Native Quick Panel (Shell-02, Shell-03, Display-01, Display-02, Base-06, E06, E07, E09, E10, T13).
 ///
 /// Rendered inside both the menu bar popover (`isStandaloneWindow == false`) and the standalone
-/// Dock main window (`isStandaloneWindow == true`) when `UITransitionAdapter.isNewShellEnabled` is true.
+/// Dock main window (`isStandaloneWindow == true`).
 struct UIP3QuickPanelView: View {
     @ObservedObject var state: AppState
     @ObservedObject var adapter: UITransitionAdapter
@@ -649,313 +649,101 @@ struct UIP3QuickPanelView: View {
         }
     }
 
-    // MARK: - 协同 Tab (Per-Batch Gated P4b Controls with Clean P3/P4a Read-Only Fallback)
+    // MARK: - 协同
 
     @ViewBuilder
     private func synergyTabContent(palette p: UIThemePaletteBridge) -> some View {
-        if !adapter.isPeerPageEnabled && !adapter.isKvmPageEnabled && !adapter.isClipFilesEnabled {
-            // MIDISPLAY_UI_BATCHES=7: clean P3/P4a read-only summary + jump entries
-            legacyP3SynergyReadOnlySummary(palette: p)
-        } else {
-            let transferSummary = adapter.transferQueueSummary()
-            let peerConnected = summary.connected
-            let peerName = state.peerLink.pairedPeer?.peerHostName ?? "未配对设备"
-            let kvmStateText: String = {
-                if state.kvmCursorLockedOnPeer { return "光标已锁定" }
-                if state.kvmCrossingActive { return "跨屏已激活" }
-                return peerConnected ? "待命" : "未连接"
-            }()
+        let transferSummary = adapter.transferQueueSummary()
+        VStack(alignment: .leading, spacing: p.spaceRow) {
+            UIP4QuickPeerSummaryCard(state: state, adapter: adapter) {
+                onDismiss?()
+                _ = adapter.navigate(
+                    to: UITransition.Route(page: .peer),
+                    fromQuickPanel: true
+                )
+            }
+            UIP4KvmSessionControlCard(state: state, adapter: adapter, compact: true)
+            UIP4ClipboardShareSwitchCard(
+                state: state,
+                adapter: adapter,
+                isReadOnlySummary: false,
+                compact: true
+            )
 
-            VStack(alignment: .leading, spacing: p.spaceRow) {
-                // 1. Peer-02 (Batch 3 gated)
-                if adapter.isPeerPageEnabled {
-                    UIP4QuickPeerSummaryCard(state: state, adapter: adapter) {
-                        onDismiss?()
-                        _ = adapter.navigate(
-                            to: UITransition.Route(page: .peer),
-                            fromQuickPanel: true
-                        )
-                    }
-                } else {
-                    UIBaseGroup(
-                        title: "协同连接摘要",
-                        subtitle: "在经典设置中管理连接"
-                    ) {
-                        VStack(alignment: .leading, spacing: p.spaceInline) {
-                            UIBaseStatusReadout(
-                                title: "协同连接",
-                                valueText: peerConnected ? "已连接" : "未连接",
-                                status: peerConnected ? .positive : .normal,
-                                reason: peerName,
-                                prominentNumber: false
-                            )
-                            UIBaseActionButton(
-                                title: "打开多机协同设置",
-                                systemImage: "rectangle.connected.to.line.below",
-                                variant: .outlined,
-                                compact: true
-                            ) {
-                                onDismiss?()
-                                _ = adapter.navigate(
-                                    to: UITransition.Route(page: .peer),
-                                    fromQuickPanel: true
-                                )
-                            }
-                        }
-                    }
-                }
+            UIP4ArmedFileIndexBanner(state: state, adapter: adapter, compact: true)
 
-                // 2. Peer-04 (Batch 4 gated)
-                if adapter.isKvmPageEnabled {
-                    UIP4KvmSessionControlCard(state: state, adapter: adapter, compact: true)
-                } else {
-                    UIBaseGroup(
-                        title: "键鼠跨屏摘要",
-                        subtitle: "在经典设置中管理键鼠共享"
-                    ) {
-                        VStack(alignment: .leading, spacing: p.spaceInline) {
-                            UIBaseStatusReadout(
-                                title: "键鼠跨屏",
-                                valueText: kvmStateText,
-                                status: state.kvmCrossingActive ? .positive : .normal,
-                                reason: peerName,
-                                prominentNumber: false
-                            )
-                            UIBaseActionButton(
-                                title: "打开键鼠设置",
-                                systemImage: "cursorarrow.and.square.on.square.dashed",
-                                variant: .outlined,
-                                compact: true
-                            ) {
-                                onDismiss?()
-                                _ = adapter.navigate(
-                                    to: UITransition.Route(page: .kvm),
-                                    fromQuickPanel: true
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // 3. File-01 / File-02 / File-05/06 (Batch 5 gated)
-                if adapter.isClipFilesEnabled {
-                    UIP4ClipboardShareSwitchCard(
-                        state: state,
-                        adapter: adapter,
-                        isReadOnlySummary: false,
-                        compact: true
-                    )
-
-                    UIP4ArmedFileIndexBanner(state: state, adapter: adapter, compact: true)
-
-                    if !transferSummary.tasks.isEmpty || adapter.transferGuardNotice != nil {
-                        UIP4TransferQueueCard(state: state, adapter: adapter, compact: true)
-                    } else {
-                        UIBaseSettingsRow(
-                            title: "文件传输",
-                            summary: "暂无传输任务",
-                            systemImage: "arrow.up.arrow.down.circle",
-                            isNavigable: true,
-                            onOpen: {
-                                onDismiss?()
-                                _ = adapter.navigate(
-                                    to: UITransition.Route(page: .files),
-                                    fromQuickPanel: true
-                                )
-                            }
-                        )
-                    }
-                } else {
-                    UIBaseGroup(
-                        title: "剪贴板与文件传输摘要",
-                        subtitle: "在经典设置中管理文件传输"
-                    ) {
-                        VStack(alignment: .leading, spacing: p.spaceInline) {
-                            UIBaseStatusReadout(
-                                title: "正在传输",
-                                valueText: "\(summary.transfers)",
-                                unit: "项",
-                                status: summary.transfers > 0 ? .positive : .normal,
-                                reason: state.clipboardSync.isEnabled ? "共享已开启" : "共享已关闭",
-                                prominentNumber: false
-                            )
-                            UIBaseActionButton(
-                                title: "打开文件传输设置",
-                                systemImage: "arrow.up.arrow.down.circle",
-                                variant: .outlined,
-                                compact: true
-                            ) {
-                                onDismiss?()
-                                _ = adapter.navigate(
-                                    to: UITransition.Route(page: .files),
-                                    fromQuickPanel: true
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // 4. 底部快捷入口：直达 .peer / .kvm / .files
-                HStack(spacing: p.spaceInline) {
-                    UIBaseActionButton(
-                        title: "设备与连接",
-                        systemImage: "rectangle.connected.to.line.below",
-                        variant: .standard,
-                        compact: true,
-                        accessibilityHintText: "前往控制中心设备与连接页"
-                    ) {
-                        onDismiss?()
-                        _ = adapter.navigate(
-                            to: UITransition.Route(page: .peer),
-                            fromQuickPanel: true
-                        )
-                    }
-
-                    UIBaseActionButton(
-                        title: "键鼠共享",
-                        systemImage: "cursorarrow.and.square.on.square.dashed",
-                        variant: .standard,
-                        compact: true,
-                        accessibilityHintText: "前往控制中心键鼠共享页"
-                    ) {
-                        onDismiss?()
-                        _ = adapter.navigate(
-                            to: UITransition.Route(page: .kvm),
-                            fromQuickPanel: true
-                        )
-                    }
-
-                    UIBaseActionButton(
-                        title: "文件传输",
-                        systemImage: "arrow.up.arrow.down.circle",
-                        variant: .standard,
-                        compact: true,
-                        accessibilityHintText: "前往控制中心文件传输页"
-                    ) {
+            if !transferSummary.tasks.isEmpty || adapter.transferGuardNotice != nil {
+                UIP4TransferQueueCard(state: state, adapter: adapter, compact: true)
+            } else {
+                UIBaseSettingsRow(
+                    title: "文件传输",
+                    summary: "暂无传输任务",
+                    systemImage: "arrow.up.arrow.down.circle",
+                    isNavigable: true,
+                    onOpen: {
                         onDismiss?()
                         _ = adapter.navigate(
                             to: UITransition.Route(page: .files),
                             fromQuickPanel: true
                         )
                     }
+                )
+            }
+            // 4. 底部快捷入口：直达 .peer / .kvm / .files
+            HStack(spacing: p.spaceInline) {
+                UIBaseActionButton(
+                    title: "设备与连接",
+                    systemImage: "rectangle.connected.to.line.below",
+                    variant: .standard,
+                    compact: true,
+                    accessibilityHintText: "前往控制中心设备与连接页"
+                ) {
+                    onDismiss?()
+                    _ = adapter.navigate(
+                        to: UITransition.Route(page: .peer),
+                        fromQuickPanel: true
+                    )
+                }
+
+                UIBaseActionButton(
+                    title: "键鼠共享",
+                    systemImage: "cursorarrow.and.square.on.square.dashed",
+                    variant: .standard,
+                    compact: true,
+                    accessibilityHintText: "前往控制中心键鼠共享页"
+                ) {
+                    onDismiss?()
+                    _ = adapter.navigate(
+                        to: UITransition.Route(page: .kvm),
+                        fromQuickPanel: true
+                    )
+                }
+
+                UIBaseActionButton(
+                    title: "文件传输",
+                    systemImage: "arrow.up.arrow.down.circle",
+                    variant: .standard,
+                    compact: true,
+                    accessibilityHintText: "前往控制中心文件传输页"
+                ) {
+                    onDismiss?()
+                    _ = adapter.navigate(
+                        to: UITransition.Route(page: .files),
+                        fromQuickPanel: true
+                    )
                 }
             }
         }
     }
 
-    private func legacyP3SynergyReadOnlySummary(palette p: UIThemePaletteBridge) -> some View {
-        let peerConnected = summary.connected
-        let peerName = state.peerLink.pairedPeer?.peerHostName ?? "未配对设备"
-        let kvmStateText: String = {
-            if state.kvmCursorLockedOnPeer {
-                return "光标已锁定"
-            }
-            if state.kvmCrossingActive {
-                return "跨屏已激活"
-            }
-            return peerConnected ? "待命" : "未连接"
-        }()
-
-        return UIBaseGroup(
-            title: "多机协同"
-        ) {
-            VStack(alignment: .leading, spacing: p.spaceRow) {
-                HStack(spacing: p.spaceInline) {
-                    UIBaseStatusReadout(
-                        title: "协同连接",
-                        valueText: peerConnected ? "已连接" : "未连接",
-                        status: peerConnected ? .positive : .normal,
-                        reason: peerName,
-                        prominentNumber: false
-                    )
-                    UIBaseStatusReadout(
-                        title: "键鼠跨屏",
-                        valueText: kvmStateText,
-                        status: state.kvmCrossingActive ? .positive : .normal,
-                        reason: "传输队列 \(summary.transfers) 项",
-                        prominentNumber: false
-                    )
-                }
-
-                HStack(spacing: p.spaceInline) {
-                    UIBaseActionButton(
-                        title: "排列与校准",
-                        systemImage: "rectangle.on.rectangle.angled",
-                        variant: .outlined,
-                        compact: false,
-                        accessibilityHintText: "前往控制中心的排列与校准页面"
-                    ) {
-                        onDismiss?()
-                        _ = adapter.navigate(
-                            to: UITransition.Route(page: .layout),
-                            fromQuickPanel: true
-                        )
-                    }
-
-                    UIBaseActionButton(
-                        title: "多机协同",
-                        systemImage: "rectangle.connected.to.line.below",
-                        variant: .prominent,
-                        compact: false,
-                        accessibilityHintText: "前往控制中心的多机协同页面"
-                    ) {
-                        onDismiss?()
-                        _ = adapter.navigate(
-                            to: UITransition.Route(page: .peer),
-                            fromQuickPanel: true
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    // MARK: - 音频 Tab (Batch 6 Interactive Workbench with Clean P3 Read-Only Fallback)
-
+    // MARK: - 音频
     @ViewBuilder
     private func audioTabContent(palette p: UIThemePaletteBridge) -> some View {
-        if adapter.isAudioPagesEnabled {
-            UIP4QuickAudioTabView(
-                state: state,
-                adapter: adapter,
-                onDismiss: onDismiss
-            )
-        } else {
-            let outputCount = summary.outputs
-            let activeOutputName = state.activeAudioOutput?.name
-                ?? state.audioMixer.outputs.first(where: \.isDefaultSystemOutput)?.displayName
-                ?? "系统默认输出"
-
-            UIBaseGroup(
-                title: "音频状态",
-                subtitle: state.showAudioMixerInPanel ? nil : "混音已隐藏"
-            ) {
-                VStack(alignment: .leading, spacing: p.spaceRow) {
-                    UIBaseStatusReadout(
-                        title: "可用音频输出",
-                        valueText: "\(outputCount)",
-                        unit: "台",
-                        status: outputCount > 0 ? .positive : .unknown,
-                        reason: activeOutputName,
-                        prominentNumber: true
-                    )
-
-                    UIBaseActionButton(
-                        title: "音频路由",
-                        systemImage: "waveform",
-                        variant: .prominent,
-                        compact: false,
-                        accessibilityHintText: "前往控制中心的音频路由页面"
-                    ) {
-                        onDismiss?()
-                        _ = adapter.navigate(
-                            to: UITransition.Route(page: .audio),
-                            fromQuickPanel: true
-                        )
-                    }
-                }
-            }
-        }
+        UIP4QuickAudioTabView(
+            state: state,
+            adapter: adapter,
+            onDismiss: onDismiss
+        )
     }
 
     // MARK: - Explicit Reachable Footer (Layout-04, E09, E10)

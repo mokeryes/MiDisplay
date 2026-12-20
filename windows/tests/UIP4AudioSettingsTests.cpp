@@ -7,6 +7,7 @@
 // Compiles & passes under:
 //   clang++ -std=c++20 -Wall -Wextra -Werror -I windows windows/tests/UIP4AudioSettingsTests.cpp
 
+#include "UIStagedPolicy.h"
 #include "UIP3ShellModel.h"
 #include "UIP4AudioSettingsModel.h"
 
@@ -60,12 +61,12 @@ namespace
         using namespace UITransition;
         using Nav = UIP3Shell::ControlCenterNavState;
 
-        auto cold = Policy::Parse(L"", L"", L"", L"", L"");
+        auto cold = StagedPolicy::Parse(L"", L"", L"", L"", L"");
         REQUIRE(!cold.enabled && cold.batches == 0u);
         REQUIRE(!Nav::IsMigrated(Page::Audio, cold, 255u));
         REQUIRE(!Nav::IsMigrated(Page::Logs, cold, 255u));
 
-        auto killed = Policy::Parse(L"1", L"1", L"255", L"1", L"1");
+        auto killed = StagedPolicy::Parse(L"1", L"1", L"255", L"1", L"1");
         REQUIRE(!killed.enabled && killed.batches == 0u && !killed.candidate);
         for (Page p : {Page::Home, Page::Display, Page::Layout, Page::Peer, Page::Kvm,
                        Page::Clip, Page::Files, Page::Audio, Page::IO, Page::Theme,
@@ -75,7 +76,7 @@ namespace
         }
 
         // Default MIDISPLAY_UI_NEW=1 -> 255 (all 15 pages)
-        auto uiNew = Policy::Parse(L"", L"", L"", L"", L"1");
+        auto uiNew = StagedPolicy::Parse(L"", L"", L"", L"", L"1");
         REQUIRE(uiNew.enabled && uiNew.batches == 255u && !uiNew.candidate);
         for (Page p : {Page::Home, Page::Display, Page::Layout, Page::Peer, Page::Kvm,
                        Page::Clip, Page::Files, Page::Audio, Page::IO, Page::Theme,
@@ -86,7 +87,7 @@ namespace
         }
 
         // Fallback mask 63 (M0..M5 only)
-        auto mask63 = Policy::Parse(L"", L"", L"63", L"", L"1");
+        auto mask63 = StagedPolicy::Parse(L"", L"", L"63", L"", L"1");
         REQUIRE(mask63.enabled && mask63.batches == 63u);
         REQUIRE(Nav::IsMigrated(Page::Files, mask63, 255u));
         REQUIRE(!Nav::IsMigrated(Page::Audio, mask63, 255u));
@@ -95,7 +96,7 @@ namespace
         REQUIRE(!Nav::IsMigrated(Page::Logs, mask63, 255u));
 
         // Fallback mask 75 (M0, M1, M3, M6)
-        auto mask75 = Policy::Parse(L"", L"", L"75", L"", L"1");
+        auto mask75 = StagedPolicy::Parse(L"", L"", L"75", L"", L"1");
         REQUIRE(mask75.enabled && mask75.batches == 75u);
         REQUIRE(Nav::IsMigrated(Page::Audio, mask75, 255u));
         REQUIRE(Nav::IsMigrated(Page::IO, mask75, 255u));
@@ -105,7 +106,7 @@ namespace
         REQUIRE(!Nav::IsMigrated(Page::Startup, mask75, 255u));
 
         // Fallback mask 223 (M0..M4, M6, M7; disables M5 Clip/Files)
-        auto mask223 = Policy::Parse(L"", L"", L"223", L"", L"1");
+        auto mask223 = StagedPolicy::Parse(L"", L"", L"223", L"", L"1");
         REQUIRE(mask223.enabled && mask223.batches == 223u);
         REQUIRE(Nav::IsMigrated(Page::Audio, mask223, 255u));
         REQUIRE(Nav::IsMigrated(Page::Startup, mask223, 255u));

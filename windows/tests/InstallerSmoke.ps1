@@ -60,7 +60,7 @@ try {
     Start-Sleep -Seconds 8
     if ($application.HasExited) { throw "MiDisplay exited during startup: $($application.ExitCode)" }
     $text = Get-Content -LiteralPath $appLog -Raw -Encoding unicode
-    if ($text -notmatch 'panel created' -or $text -notmatch 'volume HUD preview created' -or
+    if ($text -notmatch 'P3 quick panel created' -or $text -notmatch 'P3 context menu created' -or $text -notmatch 'volume HUD preview created' -or
         $text -match 'UnhandledException|OnLaunched hresult_error|OnLaunched unknown exception|Volume key listener could not start') {
         throw 'The installed WinUI panel, volume HUD, or keyboard listener did not start successfully. See app.log.'
     }

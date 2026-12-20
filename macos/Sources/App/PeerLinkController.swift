@@ -1116,10 +1116,7 @@ final class PeerLinkController: ObservableObject {
             return
         }
         // 若设置窗口未处于前置可见状态，弹出极简非阻塞置顶审批浮窗，避免用户错过请求
-        let synergySettingsFrontmost = NSApp.isActive && NSApp.windows.contains { win in
-            win.isVisible && win.isKeyWindow && win.title == SettingsPane.synergy.windowTitle
-        }
-        if !synergySettingsFrontmost {
+        if !UIP3ControlCenterWindowController.shared.isPeerPageFrontmost {
             trustPromptPanel.show(
                 request: request,
                 onApprove: { [weak self] in self?.approvePendingTrustRequest() },

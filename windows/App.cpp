@@ -144,22 +144,16 @@ void App::OnLaunched(LaunchActivatedEventArgs const&)
     Resources().MergedDictionaries().Append(Controls::XamlControlsResources());
 
     // 握手成功后 UI 进程常驻隐藏待命，不再设自毁定时器（彻底消除 1s Retire 销毁/冷启延迟）
-    auto const reply = Request(Ready, UITransition::StartupPolicy().enabled ? UITransition::Hello : 0);
-    if (!reply)
+    auto const reply = Request(Ready, UITransition::Hello);
+    m_policy = UITransition::Decode(reply);
+    if (!m_policy.enabled || m_policy.batches != kP3InstalledBatchesMask)
     {
         TerminateProcess(GetCurrentProcess(), ERROR_CANCELLED);
         return;
     }
-    m_policy = UITransition::Decode(reply);
-    if (m_policy.enabled)
-    {
-        m_transition = std::make_unique<UITransition::Store>(reinterpret_cast<uintptr_t>(m_endpoint));
-        if (IsP3ShellActive())
-        {
-            RegisterP3Presenters();
-            EnsureP3ThemeRuntime();
-        }
-    }
+    m_transition = std::make_unique<UITransition::Store>(reinterpret_cast<uintptr_t>(m_endpoint));
+    RegisterP3Presenters();
+    EnsureP3ThemeRuntime();
 
     // 后台低优先级预热常驻隐藏的主面板与右键浮层，保证首次点击托盘即 0ms 瞬时弹出
     DispatcherQueue::GetForCurrentThread().TryEnqueue(DispatcherQueuePriority::Low, [this] {
@@ -176,8 +170,6 @@ void App::OnLaunched(LaunchActivatedEventArgs const&)
 
 void App::RegisterP3Presenters()
 {
-    // Register Batch 0 (Home, Theme), Batch 1 (Display) and Batch 2 (Layout).
-    // Batches 3..7 remain unregistered so m_presenters.Present(...) falls back cleanly to legacy SettingsWindow!
     auto syncNavForPresenter = [this](UITransition::Route const& route, UITransition::Summary const& summary) {
         if (m_isHistoryStep)
         {
@@ -400,9 +392,6 @@ void App::EnsureP3ControlCenter()
     cbs.onExitForUpgrade = [this, alive = m_alive] {
         if (!alive || !*alive) return;
         RequestExit();
-    };
-    cbs.isPageMigrated = [this](UITransition::Page p) {
-        return m_policy.Permits(p, kP3InstalledBatchesMask);
     };
     cbs.canGoBack = [this] {
         return m_transition && m_transition->CanGoBack();
@@ -904,24 +893,6 @@ void App::PreviewBrightnessForId(std::wstring const& id, int value)
     SendBrightnessByTargetId(id, clamped, true);
 }
 
-void App::OpenLegacySettingsPane(UITransition::Pane pane)
-{
-    if (m_p3QuickPanel && m_p3QuickPanel->IsVisible()) m_p3QuickPanel->HidePanel();
-    if (m_p3ContextMenu && m_p3ContextMenu->IsVisible()) m_p3ContextMenu->HideMenu();
-    if (m_panel && m_panel->IsVisible()) m_panel->HidePanel();
-    if (m_contextMenu && m_contextMenu->IsVisible()) m_contextMenu->HideMenu();
-
-    EnsureSettings();
-    m_settings->ApplySnapshot(m_state);
-    switch (pane)
-    {
-    case UITransition::Pane::Synergy:  m_settings->ShowOnSynergyPane(); break;
-    case UITransition::Pane::Audio:    m_settings->ShowOnAudioPane(); break;
-    case UITransition::Pane::Monitors: m_settings->ShowOnMonitorsPane(); break;
-    case UITransition::Pane::General:  m_settings->ShowOnGeneralPane(); break;
-    }
-}
-
 void App::OpenP3ControlCenterNormal()
 {
     auto const summary = m_transition ? m_transition->State() : ProjectCurrentSummary();
@@ -939,11 +910,6 @@ void App::OpenP3ControlCenterNormal()
 
 void App::OpenP3ControlCenterRoute(UITransition::Route const& route, bool fromQuickPanel)
 {
-    if (!m_policy.Permits(route.page, kP3InstalledBatchesMask))
-    {
-        DispatchUI({ UITransition::Kind::Open, route });
-        return;
-    }
     auto const summary = m_transition ? m_transition->State() : ProjectCurrentSummary();
     std::optional<UIP3Shell::ReturnSource> src;
     if (fromQuickPanel)
@@ -1042,9 +1008,9 @@ void App::DispatchUI(UITransition::Action action)
             return SendBrightnessByTargetId(request.route.object, clamped, false);
         }
         if (request.kind != Kind::Open) return false;
-        return m_presenters.Present(request.route, m_policy, [this](UITransition::Pane pane) {
-            OpenLegacySettingsPane(pane);
-            return true;
+        return m_presenters.Present(request.route, m_policy, [](UITransition::Pane) {
+            Log::Line(L"Missing control center route");
+            return false;
         });
     };
     m_transition->Dispatch(m_transition->Issue(std::move(action)), present);
@@ -1079,9 +1045,6 @@ void App::RequestExit()
     if (m_p3ContextMenu && m_p3ContextMenu->IsVisible()) m_p3ContextMenu->HideMenu();
     if (m_p3QuickPanel && m_p3QuickPanel->IsVisible()) m_p3QuickPanel->HidePanel();
     if (m_p3ControlCenter && m_p3ControlCenter->IsVisible()) m_p3ControlCenter->Hide();
-    if (m_contextMenu && m_contextMenu->IsVisible()) m_contextMenu->HideMenu();
-    if (m_panel && m_panel->IsVisible()) m_panel->HidePanel();
-    if (m_settings) m_settings->Hide();
     if (m_hud) m_hud->HideImmediately();
     if (m_transferCapsule) m_transferCapsule->HideImmediately();
 
@@ -1112,71 +1075,6 @@ void App::RequestExit()
     }).detach();
 }
 
-void App::EnsurePanel()
-{
-    if (m_panel)
-    {
-        return;
-    }
-    m_panel = std::make_unique<MainWindow>(m_state, [this](Command cmd, int value) {
-        PostCommand(cmd, value);
-    });
-    m_panel->SetTrayRectProvider([this](RECT& rect) { return TrayIcon::GetIconRect(m_tray, rect); });
-    m_panel->OnOpenSettings = [this] { Show(View::Settings); };
-    m_panel->OnOpenAudioSettings = [this] {
-        if (m_transition) DispatchUI({ UITransition::Kind::Open, { UITransition::Page::Audio } });
-        else Show(View::SettingsAudio);
-    };
-    m_panel->OnExit = [this] { RequestExit(); };
-    Log::Line(L"panel created");
-}
-
-void App::EnsureContextMenu()
-{
-    if (m_contextMenu)
-    {
-        return;
-    }
-    m_contextMenu = std::make_unique<ContextMenuWindow>(m_state, [this](Command cmd, int value) {
-        PostCommand(cmd, value);
-    });
-    m_contextMenu->SetTrayRectProvider([this](RECT& rect) { return TrayIcon::GetIconRect(m_tray, rect); });
-    m_contextMenu->OnOpenSettings = [this] { Show(View::Settings); };
-    m_contextMenu->OnExit = [this] { RequestExit(); };
-    Log::Line(L"context menu created");
-}
-
-void App::EnsureSettings()
-{
-    if (m_settings)
-    {
-        return;
-    }
-    m_settings = std::make_unique<SettingsWindow>();
-    m_settings->OnCaptureChanged = [this](bool enabled) {
-        return Request(UINT(Command::SetCapture), enabled ? 1 : 0) != 0;
-    };
-    m_settings->OnSaved = [this] { Request(UINT(Command::DeviceChanged)); };
-    m_settings->OnCommand = [this](Command cmd, int value) {
-        PostCommand(cmd, value);
-    };
-    m_settings->OnSyncCommand = [this](Command cmd, int value) {
-        return Request(UINT(cmd), value) != 0;
-    };
-    m_settings->OnConnectPeerIp = [this](std::string const& ip) {
-        PeerConnectIpPayload payload{};
-        size_t const n = (std::min)(ip.size(), std::size(payload.ip) - 1);
-        std::memcpy(payload.ip, ip.data(), n);
-        payload.ip[n] = '\0';
-        payload.ctrlPort = 49528;
-        SendCopyData(PeerConnectIpId, &payload, sizeof(payload));
-    };
-    m_settings->OnApplyUnifiedLayout = [this](PeerApplyLayoutPayload const& payload) {
-        SendCopyData(PeerApplyLayoutId, &payload, sizeof(payload));
-    };
-    m_settings->OnExitForUpgrade = [this] { RequestExit(); };
-}
-
 void App::PrewarmResidentViews()
 {
     if (m_prewarmed)
@@ -1184,15 +1082,9 @@ void App::PrewarmResidentViews()
         return;
     }
     m_prewarmed = true;
-    if (IsP3ShellActive())
-    {
-        EnsureP3ThemeRuntime();
-        EnsureP3QuickPanel();
-        EnsureP3ContextMenu();
-        return;
-    }
-    EnsurePanel();
-    EnsureContextMenu();
+    EnsureP3ThemeRuntime();
+    EnsureP3QuickPanel();
+    EnsureP3ContextMenu();
 }
 
 LRESULT CALLBACK App::MessageProc(HWND hwnd, UINT message, WPARAM w, LPARAM l)
@@ -1307,9 +1199,6 @@ LRESULT CALLBACK App::MessageProc(HWND hwnd, UINT message, WPARAM w, LPARAM l)
             if (self->m_p3QuickPanel) self->m_p3QuickPanel->ApplyState(summary, revision, dragInterrupted);
             if (self->m_p3ContextMenu) self->m_p3ContextMenu->ApplyState();
             if (self->m_p3ControlCenter) self->m_p3ControlCenter->ApplyState(summary, revision, dragInterrupted);
-            if (self->m_panel) self->m_panel->ApplyState();
-            if (self->m_contextMenu) self->m_contextMenu->ApplyState();
-            if (self->m_settings) self->m_settings->ApplySnapshot(self->m_state);
             self->SyncTransferCapsule();
 
             // N02: Inbound trust request handling.
@@ -1324,26 +1213,15 @@ LRESULT CALLBACK App::MessageProc(HWND hwnd, UINT message, WPARAM w, LPARAM l)
             }
             if (becamePendingTrust)
             {
-                if (self->IsP3ShellActive())
+                if (self->m_p3ControlCenter && self->m_p3ControlCenter->IsVisible())
                 {
-                    if (self->m_p3ControlCenter && self->m_p3ControlCenter->IsVisible())
-                    {
-                        self->m_p3NavState.OpenExplicit({ UITransition::Page::Peer }, summary);
-                        self->m_p3ControlCenter->PresentRoute(
-                            self->m_p3NavState.CurrentRoute(), summary, revision, /*stealFocus=*/false);
-                    }
-                    else
-                    {
-                        self->m_pendingTrustRouteOnOpen = true;
-                    }
-                }
-                else if (self->m_transition)
-                {
-                    self->DispatchUI({ UITransition::Kind::Open, { UITransition::Page::Peer } });
+                    self->m_p3NavState.OpenExplicit({ UITransition::Page::Peer }, summary);
+                    self->m_p3ControlCenter->PresentRoute(
+                        self->m_p3NavState.CurrentRoute(), summary, revision, /*stealFocus=*/false);
                 }
                 else
                 {
-                    self->Show(View::SettingsSynergy);
+                    self->m_pendingTrustRouteOnOpen = true;
                 }
             }
             return 0;
@@ -1597,103 +1475,50 @@ void App::ShowHud()
 
 void App::Show(View view, std::optional<UITransition::Pane> pane)
 {
-    if (IsP3ShellActive())
-    {
-        switch (view)
-        {
-        case View::Panel:
-        case View::TogglePanel:
-            if (m_p3ContextMenu && m_p3ContextMenu->IsVisible())
-            {
-                m_p3ContextMenu->HideMenu();
-            }
-            EnsureP3QuickPanel();
-            if (view == View::Panel) m_p3QuickPanel->ShowPanel();
-            else m_p3QuickPanel->TogglePanel();
-            return;
-
-        case View::ContextMenu:
-            if (m_p3QuickPanel && m_p3QuickPanel->IsVisible())
-            {
-                m_p3QuickPanel->HidePanel();
-            }
-            EnsureP3ContextMenu();
-            m_p3ContextMenu->ToggleMenu();
-            return;
-
-        case View::Settings:
-        case View::SettingsSynergy:
-        case View::SettingsAudio:
-            if (m_p3QuickPanel && m_p3QuickPanel->IsVisible()) m_p3QuickPanel->HidePanel();
-            if (m_p3ContextMenu && m_p3ContextMenu->IsVisible()) m_p3ContextMenu->HideMenu();
-            if (view == View::SettingsSynergy)
-            {
-                OpenP3ControlCenterRoute({ UITransition::Page::Peer }, false);
-            }
-            else if (view == View::SettingsAudio)
-            {
-                OpenP3ControlCenterRoute({ UITransition::Page::Audio }, false);
-            }
-            else if (pane.has_value())
-            {
-                OpenP3ControlCenterRoute({ UIP3Shell::DefaultPageForLegacyPane(*pane) }, false);
-            }
-            else
-            {
-                OpenP3ControlCenterNormal();
-            }
-            return;
-
-        case View::Hud:
-        case View::PreviewHud:
-            break;
-        }
-    }
-
     switch (view)
     {
     case View::Panel:
     case View::TogglePanel:
-        if (m_contextMenu && m_contextMenu->IsVisible())
+        if (m_p3ContextMenu && m_p3ContextMenu->IsVisible())
         {
-            m_contextMenu->HideMenu();
+            m_p3ContextMenu->HideMenu();
         }
-        EnsurePanel();
-        if (view == View::Panel) m_panel->ShowPanel();
-        else m_panel->TogglePanel();
-        break;
+        EnsureP3QuickPanel();
+        if (view == View::Panel) m_p3QuickPanel->ShowPanel();
+        else m_p3QuickPanel->TogglePanel();
+        return;
 
     case View::ContextMenu:
-        if (m_panel && m_panel->IsVisible())
+        if (m_p3QuickPanel && m_p3QuickPanel->IsVisible())
         {
-            m_panel->HidePanel();
+            m_p3QuickPanel->HidePanel();
         }
-        EnsureContextMenu();
-        m_contextMenu->ToggleMenu();
-        break;
+        EnsureP3ContextMenu();
+        m_p3ContextMenu->ToggleMenu();
+        return;
 
     case View::Settings:
     case View::SettingsSynergy:
     case View::SettingsAudio:
-        if (m_panel && m_panel->IsVisible()) m_panel->HidePanel();
-        if (m_contextMenu && m_contextMenu->IsVisible()) m_contextMenu->HideMenu();
-        EnsureSettings();
-        m_settings->ApplySnapshot(m_state);
+        if (m_p3QuickPanel && m_p3QuickPanel->IsVisible()) m_p3QuickPanel->HidePanel();
+        if (m_p3ContextMenu && m_p3ContextMenu->IsVisible()) m_p3ContextMenu->HideMenu();
         if (view == View::SettingsSynergy)
         {
-            m_settings->ShowOnSynergyPane();
+            OpenP3ControlCenterRoute({ UITransition::Page::Peer }, false);
         }
         else if (view == View::SettingsAudio)
         {
-            m_settings->ShowOnAudioPane();
+            OpenP3ControlCenterRoute({ UITransition::Page::Audio }, false);
         }
-        else if (pane == UITransition::Pane::Monitors) m_settings->ShowOnMonitorsPane();
-        else if (pane == UITransition::Pane::General) m_settings->ShowOnGeneralPane();
+        else if (pane.has_value())
+        {
+            OpenP3ControlCenterRoute({ UIP3Shell::DefaultPageForLegacyPane(*pane) }, false);
+        }
         else
         {
-            m_settings->Show();
+            OpenP3ControlCenterNormal();
         }
-        break;
+        return;
 
     case View::Hud:
         ShowHud();

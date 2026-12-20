@@ -9,6 +9,7 @@
 // Compiles & passes under:
 //   clang++ -std=c++20 -Wall -Wextra -Werror -I windows windows/tests/UIP3ShellTests.cpp
 
+#include "UIStagedPolicy.h"
 #include "UIP3ShellModel.h"
 
 #include <algorithm>
@@ -252,11 +253,11 @@ namespace
         using namespace UITransition;
 
         // Default launch: 100% legacy
-        auto def = Policy::Parse(L"", L"", L"", L"", L"");
+        auto def = StagedPolicy::Parse(L"", L"", L"", L"", L"");
         REQUIRE(!def.enabled && def.batches == 0 && !def.candidate);
 
         // MIDISPLAY_UI_NEW=1 without mask -> enabled, batches = 255 (M0..M7, all 15 targets)
-        auto uiNew = Policy::Parse(L"", L"", L"", L"", L"1");
+        auto uiNew = StagedPolicy::Parse(L"", L"", L"", L"", L"1");
         REQUIRE(uiNew.enabled && uiNew.batches == 255u && !uiNew.candidate);
         REQUIRE(uiNew.Permits(Page::Home, 255u));
         REQUIRE(uiNew.Permits(Page::Theme, 255u));
@@ -275,48 +276,48 @@ namespace
         REQUIRE(uiNew.Permits(Page::Logs, 255u));
 
         // Explicit mask still controls individual batches & rollback (63 / 75 / 223)
-        auto p4bOnly = Policy::Parse(L"", L"", L"63", L"", L"1");
+        auto p4bOnly = StagedPolicy::Parse(L"", L"", L"63", L"", L"1");
         REQUIRE(p4bOnly.enabled && p4bOnly.batches == 63u);
         REQUIRE(p4bOnly.Permits(Page::Files, 255u));
         REQUIRE(!p4bOnly.Permits(Page::Audio, 255u));
         REQUIRE(!p4bOnly.Permits(Page::IO, 255u));
         REQUIRE(!p4bOnly.Permits(Page::Startup, 255u));
-        auto m6Mask = Policy::Parse(L"", L"", L"75", L"", L"1");
+        auto m6Mask = StagedPolicy::Parse(L"", L"", L"75", L"", L"1");
         REQUIRE(m6Mask.enabled && m6Mask.batches == 75u);
         REQUIRE(m6Mask.Permits(Page::Audio, 255u) && m6Mask.Permits(Page::IO, 255u));
         REQUIRE(!m6Mask.Permits(Page::Kvm, 255u) && !m6Mask.Permits(Page::Clip, 255u));
         REQUIRE(!m6Mask.Permits(Page::Startup, 255u) && !m6Mask.Permits(Page::Logs, 255u));
-        auto m7NoM5 = Policy::Parse(L"", L"", L"223", L"", L"1");
+        auto m7NoM5 = StagedPolicy::Parse(L"", L"", L"223", L"", L"1");
         REQUIRE(m7NoM5.enabled && m7NoM5.batches == 223u);
         REQUIRE(m7NoM5.Permits(Page::Audio, 255u) && m7NoM5.Permits(Page::Startup, 255u));
         REQUIRE(m7NoM5.Permits(Page::Keys, 255u) && m7NoM5.Permits(Page::Permissions, 255u));
         REQUIRE(m7NoM5.Permits(Page::Updates, 255u) && m7NoM5.Permits(Page::Logs, 255u));
         REQUIRE(!m7NoM5.Permits(Page::Clip, 255u) && !m7NoM5.Permits(Page::Files, 255u));
-        auto p4aOnly = Policy::Parse(L"", L"", L"7", L"", L"1");
+        auto p4aOnly = StagedPolicy::Parse(L"", L"", L"7", L"", L"1");
         REQUIRE(p4aOnly.enabled && p4aOnly.batches == 7u);
         REQUIRE(p4aOnly.Permits(Page::Layout, 255u));
         REQUIRE(!p4aOnly.Permits(Page::Peer, 255u));
-        auto m3Only = Policy::Parse(L"", L"", L"11", L"", L"1");
+        auto m3Only = StagedPolicy::Parse(L"", L"", L"11", L"", L"1");
         REQUIRE(m3Only.Permits(Page::Peer, 255u) && !m3Only.Permits(Page::Layout, 255u) && !m3Only.Permits(Page::Kvm, 255u));
-        auto throughM4 = Policy::Parse(L"", L"", L"31", L"", L"1");
+        auto throughM4 = StagedPolicy::Parse(L"", L"", L"31", L"", L"1");
         REQUIRE(throughM4.Permits(Page::Peer, 255u) && throughM4.Permits(Page::Kvm, 255u));
         REQUIRE(!throughM4.Permits(Page::Clip, 255u) && !throughM4.Permits(Page::Files, 255u));
-        auto m3AndM5 = Policy::Parse(L"", L"", L"43", L"", L"1");
+        auto m3AndM5 = StagedPolicy::Parse(L"", L"", L"43", L"", L"1");
         REQUIRE(m3AndM5.Permits(Page::Peer, 255u) && m3AndM5.Permits(Page::Clip, 255u) && m3AndM5.Permits(Page::Files, 255u));
         REQUIRE(!m3AndM5.Permits(Page::Kvm, 255u));
 
-        auto m01Only = Policy::Parse(L"", L"", L"3", L"", L"1");
+        auto m01Only = StagedPolicy::Parse(L"", L"", L"3", L"", L"1");
         REQUIRE(m01Only.enabled && m01Only.batches == 3u);
         REQUIRE(m01Only.Permits(Page::Display, 255u));
         REQUIRE(!m01Only.Permits(Page::Layout, 255u));
-        auto m0Only = Policy::Parse(L"", L"", L"1", L"", L"1");
+        auto m0Only = StagedPolicy::Parse(L"", L"", L"1", L"", L"1");
         REQUIRE(m0Only.enabled && m0Only.batches == 1u);
         REQUIRE(m0Only.Permits(Page::Home, 255u));
         REQUIRE(!m0Only.Permits(Page::Display, 255u));
         REQUIRE(!m0Only.Permits(Page::Layout, 255u));
 
         // ControlCenterNavState migration gate: all 15 targets (Batches 0..7) are gated solely by policy & installed handlers
-        auto allBatches = Policy::Parse(L"", L"", L"255", L"1", L"1");
+        auto allBatches = StagedPolicy::Parse(L"", L"", L"255", L"1", L"1");
         REQUIRE(UIP3Shell::ControlCenterNavState::IsMigrated(Page::Layout, uiNew, 7u));
         REQUIRE(UIP3Shell::ControlCenterNavState::IsMigratedInP3(Page::Layout, uiNew, 7u));
         REQUIRE(!UIP3Shell::ControlCenterNavState::IsMigrated(Page::Layout, uiNew, 3u));
@@ -351,15 +352,15 @@ namespace
         REQUIRE(UIP3Shell::ControlCenterNavState::LegacyFallbackPane(Page::Peer) == Pane::Synergy);
 
         // MIDISPLAY_UI_NEW=1 with explicit mask & theme=1
-        auto uiNewFull = Policy::Parse(L"", L"", L"255", L"1", L"1");
+        auto uiNewFull = StagedPolicy::Parse(L"", L"", L"255", L"1", L"1");
         REQUIRE(uiNewFull.enabled && uiNewFull.batches == 255u && uiNewFull.candidate);
 
         // MIDISPLAY_UI_NEW=1 with invalid mask -> batches = 0
-        auto uiNewBadMask = Policy::Parse(L"", L"", L"999", L"", L"1");
+        auto uiNewBadMask = StagedPolicy::Parse(L"", L"", L"999", L"", L"1");
         REQUIRE(uiNewBadMask.enabled && uiNewBadMask.batches == 0u);
 
         // MIDISPLAY_LEGACY_UI=1 unconditional kill switch overrides BOTH P1 and UI_NEW
-        auto killed = Policy::Parse(L"1", L"1", L"255", L"1", L"1");
+        auto killed = StagedPolicy::Parse(L"1", L"1", L"255", L"1", L"1");
         REQUIRE(!killed.enabled && killed.batches == 0u && !killed.candidate);
         REQUIRE(!UIP3Shell::ControlCenterNavState::IsMigrated(Page::Audio, killed, 255u));
         REQUIRE(!UIP3Shell::ControlCenterNavState::IsMigrated(Page::Logs, killed, 255u));
@@ -620,13 +621,13 @@ namespace
 
         // --- Shell-07: ThemeCenterSkeletonState & ResolvePreviewOverride (disabled pre-handshake, unlocked post-handshake, UI never writes registry) ---
         {
-            auto disabledPolicy = UITransition::Policy::Parse(L"", L"", L"", L"", L"");
+            auto disabledPolicy = UITransition::StagedPolicy::Parse(L"", L"", L"", L"", L"");
             auto disabledOverride = ResolvePreviewOverride(L"hybrid-neumorphism", L"dark", disabledPolicy);
             REQUIRE(!disabledOverride.isPreviewInjected);
             REQUIRE(disabledOverride.themeId == kThemeLiquidGlass);
             REQUIRE(disabledOverride.appearance == UITheme::AppearanceMode::System);
 
-            auto enabledPolicy = UITransition::Policy::Parse(L"", L"", L"", L"", L"1");
+            auto enabledPolicy = UITransition::StagedPolicy::Parse(L"", L"", L"", L"", L"1");
             auto injected = ResolvePreviewOverride(L"hybrid-neumorphism", L"dark", enabledPolicy);
             REQUIRE(injected.isPreviewInjected);
             REQUIRE(injected.themeId == kThemeHybridNeumorphism);

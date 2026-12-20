@@ -1,5 +1,6 @@
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
+#include "UIStagedPolicy.h"
 #include "../UITransition.h"
 #include "../UIThemeRecord.h"
 #include <algorithm>
@@ -54,27 +55,32 @@ namespace
 
 void CheckPolicy()
 {
-    auto all = Policy::Parse(L"1", L"", L"255", L"1");
-    auto rescue = Policy::Parse(L"1", L"1", L"255", L"1");
-    auto uiNewDefault = Policy::Parse(L"", L"", L"", L"", L"1");
-    auto uiNewCustom = Policy::Parse(L"", L"", L"255", L"1", L"1");
-    auto uiNewKill = Policy::Parse(L"", L"1", L"", L"1", L"1");
-    auto defaultLaunch = Policy::Parse(L"", L"", L"", L"", L"");
-    REQUIRE(!Policy::Parse(L"", L"", L"255", L"1").enabled);
+    auto const production = Policy::Application();
+    REQUIRE(production.enabled && production.batches == 255 && !production.candidate);
+    auto const launchPolicy = Decode(Negotiate(production, Hello));
+    for (unsigned page = 0; page < Batches.size(); ++page)
+        REQUIRE(launchPolicy.Permits(static_cast<Page>(page), 255));
+    auto all = StagedPolicy::Parse(L"1", L"", L"255", L"1");
+    auto rescue = StagedPolicy::Parse(L"1", L"1", L"255", L"1");
+    auto uiNewDefault = StagedPolicy::Parse(L"", L"", L"", L"", L"1");
+    auto uiNewCustom = StagedPolicy::Parse(L"", L"", L"255", L"1", L"1");
+    auto uiNewKill = StagedPolicy::Parse(L"", L"1", L"", L"1", L"1");
+    auto defaultLaunch = StagedPolicy::Parse(L"", L"", L"", L"", L"");
+    REQUIRE(!StagedPolicy::Parse(L"", L"", L"255", L"1").enabled);
     REQUIRE(!defaultLaunch.enabled && defaultLaunch.batches == 0 && !defaultLaunch.candidate);
     REQUIRE(!rescue.enabled && !rescue.candidate);
     REQUIRE(!uiNewKill.enabled && uiNewKill.batches == 0 && !uiNewKill.candidate);
     REQUIRE(uiNewDefault.enabled && uiNewDefault.batches == 255u && !uiNewDefault.candidate);
     REQUIRE(uiNewCustom.enabled && uiNewCustom.batches == 255u && uiNewCustom.candidate);
-    auto uiNewP4bFallback = Policy::Parse(L"", L"", L"63", L"", L"1");
-    auto uiNewM6Only = Policy::Parse(L"", L"", L"75", L"", L"1");
-    auto uiNewM7NoM5 = Policy::Parse(L"", L"", L"223", L"", L"1");
-    auto uiNewP4aFallback = Policy::Parse(L"", L"", L"7", L"", L"1");
-    auto uiNewM3Only = Policy::Parse(L"", L"", L"11", L"", L"1");
-    auto uiNewThroughM4 = Policy::Parse(L"", L"", L"31", L"", L"1");
-    auto uiNewM3AndM5 = Policy::Parse(L"", L"", L"43", L"", L"1");
-    auto uiNewDisableM2 = Policy::Parse(L"", L"", L"3", L"", L"1");
-    auto uiNewDisableM1M2 = Policy::Parse(L"", L"", L"1", L"", L"1");
+    auto uiNewP4bFallback = StagedPolicy::Parse(L"", L"", L"63", L"", L"1");
+    auto uiNewM6Only = StagedPolicy::Parse(L"", L"", L"75", L"", L"1");
+    auto uiNewM7NoM5 = StagedPolicy::Parse(L"", L"", L"223", L"", L"1");
+    auto uiNewP4aFallback = StagedPolicy::Parse(L"", L"", L"7", L"", L"1");
+    auto uiNewM3Only = StagedPolicy::Parse(L"", L"", L"11", L"", L"1");
+    auto uiNewThroughM4 = StagedPolicy::Parse(L"", L"", L"31", L"", L"1");
+    auto uiNewM3AndM5 = StagedPolicy::Parse(L"", L"", L"43", L"", L"1");
+    auto uiNewDisableM2 = StagedPolicy::Parse(L"", L"", L"3", L"", L"1");
+    auto uiNewDisableM1M2 = StagedPolicy::Parse(L"", L"", L"1", L"", L"1");
     REQUIRE(uiNewDefault.Permits(Page::Home, 63u));
     REQUIRE(uiNewDefault.Permits(Page::Theme, 63u));
     REQUIRE(uiNewDefault.Permits(Page::Display, 63u));
@@ -102,8 +108,8 @@ void CheckPolicy()
     REQUIRE(uiNewM3AndM5.Permits(Page::Peer, 255u) && uiNewM3AndM5.Permits(Page::Clip, 255u) && uiNewM3AndM5.Permits(Page::Files, 255u) && !uiNewM3AndM5.Permits(Page::Kvm, 255u));
     REQUIRE(uiNewDisableM2.Permits(Page::Display, 7u) && !uiNewDisableM2.Permits(Page::Layout, 7u));
     REQUIRE(uiNewDisableM1M2.Permits(Page::Home, 7u) && !uiNewDisableM1M2.Permits(Page::Display, 7u) && !uiNewDisableM1M2.Permits(Page::Layout, 7u));
-    REQUIRE(Policy::Parse(L"1", L"", L"256", L"1").batches == 0);
-    REQUIRE(Policy::Parse(L"", L"", L"bad", L"", L"1").batches == 0);
+    REQUIRE(StagedPolicy::Parse(L"1", L"", L"256", L"1").batches == 0);
+    REQUIRE(StagedPolicy::Parse(L"", L"", L"bad", L"", L"1").batches == 0);
     REQUIRE(Negotiate(all, 0) == 1 && Negotiate(rescue, Hello) == 1);
     REQUIRE(Negotiate(uiNewKill, Hello) == 1);
     REQUIRE(Negotiate(all, Hello + 1) == 1 && !Decode(1).enabled && !Decode(-1).enabled);

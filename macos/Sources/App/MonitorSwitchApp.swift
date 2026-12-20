@@ -93,12 +93,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             galleryWindowController?.showWindowAndActivate()
             return true
         }
-        // 菜单栏浮动面板为无标题栏面板，这里仅检测是否有可见的普通主窗口；若无则打开主控制窗或首次引导。
+        // 菜单栏浮动面板为无标题栏面板，这里仅检测是否有可见的普通主窗口；若无则打开控制中心。
         let hasVisibleAppWindow = sender.windows.contains {
             $0.isVisible && $0.canBecomeKey && $0.styleMask.contains(.titled)
         }
         if !hasVisibleAppWindow {
-            AppState.current?.openMainWindowOrOnboarding()
+            AppState.current?.openControlCenter()
         }
         return true
     }
@@ -169,28 +169,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func openSettingsCommand() {
-        if let adapter = menuBarController?.transition, adapter.isNewShellEnabled {
-            _ = adapter.openControlCenter(explicitRoute: nil, fromQuickPanel: false)
-        } else {
-            AppState.current?.openSettings()
-        }
+        _ = menuBarController?.transition.openControlCenter()
     }
 
     @objc private func refreshAllCommand() {
-        if let adapter = menuBarController?.transition, adapter.isNewShellEnabled {
-            _ = adapter.send(.refresh)
-        } else {
-            AppState.current?.refreshAll()
-        }
+        _ = menuBarController?.transition.send(.refresh)
     }
 
     @objc private func openMainWindowCommand() {
-        if let adapter = menuBarController?.transition, adapter.isNewShellEnabled, let state = appState {
-            menuBarController?.closePanel()
-            MainWindowController.shared.show(state: state)
-        } else {
-            AppState.current?.openMainWindowOrOnboarding()
-        }
+        guard let state = appState else { return }
+        menuBarController?.closePanel()
+        MainWindowController.shared.show(state: state)
     }
 }
 

@@ -1,6 +1,6 @@
 # 原生 UI 复核记录
 
-本轮基于 `feat/ui-refactor` 的 `58a4154` 工作树。参照 [双主题原型](../../../../prototypes/liquid-glass/)、[交互规范](../../INTERACTION.md) 和 [验收规范](../../ACCEPTANCE.md)。保留原有启动策略、旧界面回退和托盘业务命令。下表区分控件验证、模拟状态和实机验收。
+本轮基于 `feat/ui-refactor` 的 `58a4154` 工作树。参照 [双主题原型](../../../../prototypes/liquid-glass/)、[交互规范](../../INTERACTION.md) 和 [验收规范](../../ACCEPTANCE.md)。双端已统一到快捷面板和控制中心，保留托盘业务命令。之前的分批启用与旧窗口回退方案已停止使用。下表区分控件验证、模拟状态和实机验收。
 
 ## 已执行
 
@@ -25,7 +25,7 @@
 
 ## 实机复核顺序
 
-1. 使用单独的测试会话启动新入口，进程环境只设置 `MIDISPLAY_UI_NEW=1`。清除测试进程中的 `MIDISPLAY_LEGACY_UI`、`MIDISPLAY_UI_BATCHES`、`MIDISPLAY_UI_THEME`、`MIDISPLAY_UI_THEME_ID` 和 `MIDISPLAY_UI_APPEARANCE`。Windows 上 `MIDISPLAY_UI_THEME=1` 会进入只读预览。
+1. 退出旧进程，直接启动新编译的应用，确认无需环境变量即可打开新版托盘及全部 15 个页面。再带 `MIDISPLAY_LEGACY_UI=1`、`MIDISPLAY_UI_NEW=0` 和 `MIDISPLAY_UI_BATCHES=0` 复测，三个开关均应无效。macOS 另测 Dock 重开、⌘, 和首次引导进入控制中心。常规验收清除 `MIDISPLAY_UI_THEME`、`MIDISPLAY_UI_THEME_ID` 和 `MIDISPLAY_UI_APPEARANCE`，避免启用主题预览。
 2. **T01、T13**。用鼠标点击三个页签、展开画面与控光、打开详情再返回。用 Tab、方向键和空格复测。切换焦点不得切换信号源。检查长名称、断连提示、紧急收回与底部操作。
 3. **T15、TH05、TH08、TH10**。切换主题、明暗和跟随系统，关闭预览后重启，核对持久化。窄窗口和大字体下检查主题卡片换行、可滚动区域及按钮可达性。核对减少透明度、高对比度及跨屏缩放。页面刷新保留滚动位置，跨页从顶部开始。
 4. **TH06、TH07、TH09、TH12**。分别在调节、快捷键录制、实屏校准、跨机传输与断连期间切换主题。核查任务归属、焦点、读屏反馈、浮层不抢焦点及重连后的最终状态。

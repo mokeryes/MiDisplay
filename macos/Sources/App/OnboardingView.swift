@@ -174,7 +174,7 @@ struct OnboardingView: View {
                         if let onReturnToControlCenter {
                             onReturnToControlCenter()
                         } else {
-                            state.openSettings(pane: .monitors)
+                            state.openControlCenter(.display)
                         }
                     } label: {
                         Text(onReturnToControlCenter != nil ? "稍后设置（返回控制中心）" : "稍后设置（仅使用菜单栏点控）")
@@ -202,7 +202,7 @@ struct OnboardingView: View {
                         if let onReturnToControlCenter {
                             onReturnToControlCenter()
                         } else {
-                            state.openSettings(pane: .monitors)
+                            state.openControlCenter(.display)
                         }
                     } label: {
                         HStack(spacing: 6) {

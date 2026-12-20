@@ -54,7 +54,6 @@ public:
         std::function<bool(TrayProtocol::AudioMixerCommandPayload const&)> sendAudioCommand;
         std::function<bool(bool enabled)> setCaptureVolumeKeys;
         std::function<void()> onExitForUpgrade;
-        std::function<bool(UITransition::Page)> isPageMigrated;
         std::function<bool()> canGoBack;
         std::function<bool()> canGoForward;
         // P5 Shell-07: live theme switching IPC requests routed to TrayHost (UI never writes registry)

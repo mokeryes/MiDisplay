@@ -86,7 +86,7 @@ private enum NativeUIReview {
         defer { defaults.removePersistentDomain(forName: suite) }
         let preferences = UITransition.Preferences(defaults: defaults)
         let runtime = UIP3ThemeRuntime(
-            policy: UITransition.Policy(["MIDISPLAY_UI_NEW": "1"]), startupRecord: nil,
+            policy: UITransition.Policy(applicationEnvironment: [:]), startupRecord: nil,
             initialEnvironment: UITheme.Environment(reduceMotion: true),
             preferences: preferences, pendingVerifyStore: .userDefaults(defaults)
         )

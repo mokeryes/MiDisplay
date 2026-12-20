@@ -17,7 +17,7 @@ final class MenuBarController: NSObject, NSWindowDelegate {
     static weak var shared: MenuBarController?
 
     private let state: AppState
-    let transition: UITransitionAdapter?
+    let transition: UITransitionAdapter
     private let statusItem: NSStatusItem
     private var panel: MenuBarPanel?
     private var hostingController: NSHostingController<AnyView>?
@@ -38,11 +38,11 @@ final class MenuBarController: NSObject, NSWindowDelegate {
     private var lastAutoClosedMode: PopoverMode?
     /// 各形态最近一次由真实（已挂载）SwiftUI 布局上报的内容自然高度；仅用于离屏测量不可信时的兜底
     private var lastReportedContentHeights: [PopoverMode: CGFloat] = [:]
-    /// 每次弹出自增，作为 `MenuBarPanelShell` 的 identity，保证每次打开都会重新上报真实高度
+    /// 每次弹出自增，作为 `UIP3MenuBarPanelShell` 的 identity，保证每次打开都会重新上报真实高度
     private var panelGeneration = 0
 
-    private static let panelWidth: CGFloat = PanelContent.popupWidth
-    private static let contextWidth: CGFloat = ContextPopoverMetrics.width
+    private static let panelWidth: CGFloat = UIP3QuickPanelView.popupWidth
+    private static let contextWidth: CGFloat = 268
     private static let topGapBelowMenuBar: CGFloat = 4
 
     private struct IconRenderKey: Equatable {
@@ -56,8 +56,8 @@ final class MenuBarController: NSObject, NSWindowDelegate {
 
     init(state: AppState) {
         self.state = state
-        let policy = UITransition.Policy(ProcessInfo.processInfo.environment)
-        transition = policy.enabled ? UITransitionAdapter(state: state, policy: policy) : nil
+        let policy = UITransition.Policy(applicationEnvironment: ProcessInfo.processInfo.environment)
+        transition = UITransitionAdapter(state: state, policy: policy)
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         super.init()
         Self.shared = self
@@ -71,15 +71,14 @@ final class MenuBarController: NSObject, NSWindowDelegate {
                 self?.updateIcon(force: false)
             }
 
-        if let adapter = transition {
-            themePanelCancellable = adapter.themeRuntime.objectWillChange
-                .receive(on: DispatchQueue.main)
-                .sink { [weak self] _ in
-                    Task { @MainActor [weak self] in
-                        self?.syncVisiblePanelTheme()
-                    }
+        let adapter = transition
+        themePanelCancellable = adapter.themeRuntime.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.syncVisiblePanelTheme()
                 }
-        }
+            }
 
         screenParamsObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
@@ -106,26 +105,16 @@ final class MenuBarController: NSObject, NSWindowDelegate {
 
     private func syncVisiblePanelTheme() {
         guard let panel, panel.isVisible else { return }
-        if let adapter = transition, adapter.isNewShellEnabled {
-            let targetAppearance: NSAppearance.Name = (adapter.themeRuntime.resolvedMode == .dark) ? .darkAqua : .aqua
-            if panel.appearance?.name != targetAppearance {
-                panel.appearance = NSAppearance(named: targetAppearance)
-            }
-            let targetRadius = adapter.themeRuntime.renderContext.palette.radiusCard
-            if let layer = panel.contentView?.layer, layer.cornerRadius != targetRadius {
-                layer.cornerRadius = targetRadius
-                layer.cornerCurve = .continuous
-                panel.invalidateShadow()
-            }
-        } else {
-            if panel.appearance != nil {
-                panel.appearance = nil
-            }
-            if let layer = panel.contentView?.layer, layer.cornerRadius != DS.cardRadius {
-                layer.cornerRadius = DS.cardRadius
-                layer.cornerCurve = .continuous
-                panel.invalidateShadow()
-            }
+        let adapter = transition
+        let targetAppearance: NSAppearance.Name = (adapter.themeRuntime.resolvedMode == .dark) ? .darkAqua : .aqua
+        if panel.appearance?.name != targetAppearance {
+            panel.appearance = NSAppearance(named: targetAppearance)
+        }
+        let targetRadius = adapter.themeRuntime.renderContext.palette.radiusCard
+        if let layer = panel.contentView?.layer, layer.cornerRadius != targetRadius {
+            layer.cornerRadius = targetRadius
+            layer.cornerCurve = .continuous
+            panel.invalidateShadow()
         }
     }
 
@@ -149,10 +138,8 @@ final class MenuBarController: NSObject, NSWindowDelegate {
         panel.orderOut(nil)
         activeMode = nil
         hostingController?.rootView = AnyView(EmptyView())
-        if let adapter = transition, adapter.isNewShellEnabled {
-            adapter.cancelActiveBrightnessDrag(reason: .cancelled)
-            adapter.onQuickPanelDismissed()
-        }
+        transition.cancelActiveBrightnessDrag(reason: .cancelled)
+        transition.onQuickPanelDismissed()
         state.onPanelClosed()
         statusItem.button?.highlight(false)
         removeDismissMonitors()
@@ -321,22 +308,16 @@ final class MenuBarController: NSObject, NSWindowDelegate {
         let panel = ensurePanel()
         guard let hostingController else { return }
 
-        if let adapter = transition, adapter.isNewShellEnabled {
-            adapter.cancelActiveBrightnessDrag(reason: .cancelled)
-            if mode == .main {
-                adapter.onQuickPanelOpened()
-            }
-            let targetAppearance: NSAppearance.Name = (adapter.themeRuntime.resolvedMode == .dark) ? .darkAqua : .aqua
-            if panel.appearance?.name != targetAppearance {
-                panel.appearance = NSAppearance(named: targetAppearance)
-            }
-            panel.contentView?.layer?.cornerRadius = adapter.themeRuntime.renderContext.palette.radiusCard
-        } else {
-            if panel.appearance != nil {
-                panel.appearance = nil
-            }
-            panel.contentView?.layer?.cornerRadius = DS.cardRadius
+        let adapter = transition
+        adapter.cancelActiveBrightnessDrag(reason: .cancelled)
+        if mode == .main {
+            adapter.onQuickPanelOpened()
         }
+        let targetAppearance: NSAppearance.Name = (adapter.themeRuntime.resolvedMode == .dark) ? .darkAqua : .aqua
+        if panel.appearance?.name != targetAppearance {
+            panel.appearance = NSAppearance(named: targetAppearance)
+        }
+        panel.contentView?.layer?.cornerRadius = adapter.themeRuntime.renderContext.palette.radiusCard
 
         // 内容为静态（非 Lazy）布局，离屏测量即可得到确定性高度；
         // 若测量异常偏小（未布局的离屏视图），回退到历史真实高度或安全兜底值，绝不以被裁切的切片打开
@@ -396,43 +377,29 @@ final class MenuBarController: NSObject, NSWindowDelegate {
     private func measureContentHeight(for mode: PopoverMode) -> CGFloat {
         let measureWidth = width(for: mode)
         let rootView: AnyView
-        if let adapter = transition, adapter.isNewShellEnabled {
-            switch mode {
-            case .main:
-                rootView = AnyView(
-                    UIP3QuickPanelView(
-                        state: state,
-                        adapter: adapter,
-                        isStandaloneWindow: false,
-                        onDismiss: nil
-                    )
-                    .environment(\.uiTheme, adapter.themeRuntime.renderContext)
-                    .fixedSize(horizontal: false, vertical: true)
+        let adapter = transition
+        switch mode {
+        case .main:
+            rootView = AnyView(
+                UIP3QuickPanelView(
+                    state: state,
+                    adapter: adapter,
+                    isStandaloneWindow: false,
+                    onDismiss: nil
                 )
-            case .contextMenu:
-                rootView = AnyView(
-                    UIP3ContextMenuView(
-                        state: state,
-                        adapter: adapter,
-                        onDismiss: {}
-                    )
-                    .environment(\.uiTheme, adapter.themeRuntime.renderContext)
-                    .fixedSize(horizontal: false, vertical: true)
+                .environment(\.uiTheme, adapter.themeRuntime.renderContext)
+                .fixedSize(horizontal: false, vertical: true)
+            )
+        case .contextMenu:
+            rootView = AnyView(
+                UIP3ContextMenuView(
+                    state: state,
+                    adapter: adapter,
+                    onDismiss: {}
                 )
-            }
-        } else {
-            switch mode {
-            case .main:
-                rootView = AnyView(
-                    PanelContent(state: state, isStandaloneWindow: false)
-                        .fixedSize(horizontal: false, vertical: true)
-                )
-            case .contextMenu:
-                rootView = AnyView(
-                    ContextPopoverContent(state: state, onDismiss: {})
-                        .fixedSize(horizontal: false, vertical: true)
-                )
-            }
+                .environment(\.uiTheme, adapter.themeRuntime.renderContext)
+                .fixedSize(horizontal: false, vertical: true)
+            )
         }
         let measureController = NSHostingController(rootView: rootView)
         let measureView = measureController.view
@@ -467,26 +434,23 @@ final class MenuBarController: NSObject, NSWindowDelegate {
         newPanel.delegate = self
         newPanel.onEscape = { [weak self] in
             guard let self else { return }
-            if let adapter = self.transition, adapter.isNewShellEnabled {
-                let target = UIP3Shell.EscPriorityResolver.resolve(
-                    isCalibrationActive: self.state.screenCalibration.isActive,
-                    isSystemDialogOrMenuOpen: NSApp.modalWindow != nil,
-                    isShortcutRecording: false,
-                    hasActiveDragOrConfirm: adapter.brightnessFlow.dragLock != nil,
-                    isQuickPanelOrMenuOpen: self.isPanelVisible,
-                    isControlCenterOpen: UIP3ControlCenterWindowController.shared.isVisible,
-                    platform: .macOS
-                )
-                switch target {
-                case .activeDragOrConfirm:
-                    adapter.cancelActiveBrightnessDrag(reason: .cancelled)
-                case .quickPanelOrMenu:
-                    self.closePanel()
-                default:
-                    break
-                }
-            } else {
+            let adapter = self.transition
+            let target = UIP3Shell.EscPriorityResolver.resolve(
+                isCalibrationActive: self.state.screenCalibration.isActive,
+                isSystemDialogOrMenuOpen: NSApp.modalWindow != nil,
+                isShortcutRecording: false,
+                hasActiveDragOrConfirm: adapter.brightnessFlow.dragLock != nil,
+                isQuickPanelOrMenuOpen: self.isPanelVisible,
+                isControlCenterOpen: UIP3ControlCenterWindowController.shared.isVisible,
+                platform: .macOS
+            )
+            switch target {
+            case .activeDragOrConfirm:
+                adapter.cancelActiveBrightnessDrag(reason: .cancelled)
+            case .quickPanelOrMenu:
                 self.closePanel()
+            default:
+                break
             }
         }
 
@@ -518,57 +482,29 @@ final class MenuBarController: NSObject, NSWindowDelegate {
     }
 
     private func makeRootView(for mode: PopoverMode, maxHeight: CGFloat) -> AnyView {
-        if let adapter = transition, adapter.isNewShellEnabled {
-            switch mode {
-            case .main:
-                return AnyView(
-                    UIP3MenuBarPanelShell(
-                        state: state,
-                        adapter: adapter,
-                        width: Self.panelWidth,
-                        maxHeight: maxHeight,
-                        generation: panelGeneration,
-                        onDismiss: { [weak self] in
-                            self?.closePanel()
-                        },
-                        onContentSizeChange: { [weak self] newSize in
-                            self?.handlePanelContentSizeChange(newSize, mode: .main)
-                        }
-                    )
-                )
-            case .contextMenu:
-                return AnyView(
-                    UIP3ContextPopoverShell(
-                        state: state,
-                        adapter: adapter,
-                        width: Self.contextWidth,
-                        generation: panelGeneration,
-                        onDismiss: { [weak self] in
-                            self?.closePanel()
-                        },
-                        onContentSizeChange: { [weak self] newSize in
-                            self?.handlePanelContentSizeChange(newSize, mode: .contextMenu)
-                        }
-                    )
-                )
-            }
-        }
+        let adapter = transition
         switch mode {
         case .main:
             return AnyView(
-                MenuBarPanelShell(
+                UIP3MenuBarPanelShell(
                     state: state,
+                    adapter: adapter,
                     width: Self.panelWidth,
                     maxHeight: maxHeight,
-                    generation: panelGeneration
-                ) { [weak self] newSize in
-                    self?.handlePanelContentSizeChange(newSize, mode: .main)
-                }
+                    generation: panelGeneration,
+                    onDismiss: { [weak self] in
+                        self?.closePanel()
+                    },
+                    onContentSizeChange: { [weak self] newSize in
+                        self?.handlePanelContentSizeChange(newSize, mode: .main)
+                    }
+                )
             )
         case .contextMenu:
             return AnyView(
-                ContextPopoverShell(
+                UIP3ContextPopoverShell(
                     state: state,
+                    adapter: adapter,
                     width: Self.contextWidth,
                     generation: panelGeneration,
                     onDismiss: { [weak self] in
@@ -699,528 +635,7 @@ private final class MenuBarPanel: NSPanel {
     }
 }
 
-// MARK: - 面板外观壳（单一有界 Air 画布 + 26 pt continuous 圆角裁剪 + 细描边 + 完整自然高度上报）
-
-private struct PanelContentHeightKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        let next = nextValue()
-        if next > 0 {
-            value = next
-        }
-    }
-}
-
-private struct MenuBarPanelShell: View {
-    @ObservedObject var state: AppState
-    let width: CGFloat
-    let maxHeight: CGFloat
-    /// 每次弹出自增：作为整棵面板视图的 identity，确保 `onPreferenceChange` 在每次打开后都会重新上报真实高度
-    let generation: Int
-    let onContentSizeChange: (CGSize) -> Void
-
-    var body: some View {
-        MenuBarPanelShellBody(
-            state: state,
-            width: width,
-            maxHeight: maxHeight,
-            onContentSizeChange: onContentSizeChange
-        )
-        .id(generation)
-    }
-}
-
-private struct MenuBarPanelShellBody: View {
-    @ObservedObject var state: AppState
-    let width: CGFloat
-    let maxHeight: CGFloat
-    let onContentSizeChange: (CGSize) -> Void
-
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var colorContrast
-    @State private var measuredHeight: CGFloat = 0
-
-    private var needsScroll: Bool {
-        measuredHeight > maxHeight + 1
-    }
-
-    var body: some View {
-        let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
-        let shape = RoundedRectangle(cornerRadius: DS.cardRadius, style: .continuous)
-
-        // 保持单一 ScrollView 树结构，仅在内容未超限时禁用滚动：
-        // 避免音频路由动态展开/折叠跨越 maxHeight 时整棵 PanelContent 重建导致动画中断或状态丢失
-        ScrollView(showsIndicators: false) {
-            measuredPanelContent
-        }
-        .scrollDisabled(!needsScroll)
-        .softTopScrollEdge()
-        .frame(width: width)
-        // 始终以顶部对齐铺满窗口：即使窗口暂时比内容矮 / 高，圆角与顶边都不会漂移，溢出只会发生在底部并被裁剪
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background {
-            // 整个面板唯一一块 Air 画布（PanelContent 自身不再绘制背景）；有界，绝不 ignoresSafeArea
-            AirBackdrop(ignoresSafeArea: false)
-        }
-        .clipShape(shape)
-        .overlay {
-            shape
-                .strokeBorder(
-                    LinearGradient(
-                        colors: [p.rimTop, p.rimBottom],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    ),
-                    lineWidth: 0.75
-                )
-        }
-        .overlay {
-            shape
-                .strokeBorder(p.hairline, lineWidth: 0.5)
-        }
-        .onPreferenceChange(PanelContentHeightKey.self) { height in
-            guard height > 0 else { return }
-            measuredHeight = height
-            onContentSizeChange(CGSize(width: width, height: height))
-        }
-    }
-
-    /// 始终以 `.fixedSize(horizontal: false, vertical: true)` 测出完整自然高度，避免被窗口裁切导致测高失真
-    private var measuredPanelContent: some View {
-        PanelContent(state: state, isStandaloneWindow: false)
-            .fixedSize(horizontal: false, vertical: true)
-            .background {
-                GeometryReader { proxy in
-                    Color.clear.preference(key: PanelContentHeightKey.self, value: proxy.size.height)
-                }
-            }
-    }
-}
-
-// MARK: - 右键 · Liquid Glass 模块浮层（268 pt，与左键主面板共用同一无边框 NSPanel）
-
-private enum ContextPopoverMetrics {
-    static let width: CGFloat = 268
-    static let outerPadding: CGFloat = 10
-}
-
-/// 浮层外壳：Air 画布（有界，hug 内容）+ 26 pt continuous 圆角裁剪 + 0.5 pt rim 描边 + 完整自然高度上报
-private struct ContextPopoverShell: View {
-    @ObservedObject var state: AppState
-    let width: CGFloat
-    /// 每次弹出自增：作为整棵视图的 identity，确保 `onPreferenceChange` 在每次打开 / 切换后都会重新上报真实高度
-    let generation: Int
-    let onDismiss: () -> Void
-    let onContentSizeChange: (CGSize) -> Void
-
-    var body: some View {
-        ContextPopoverShellBody(
-            state: state,
-            width: width,
-            onDismiss: onDismiss,
-            onContentSizeChange: onContentSizeChange
-        )
-        .id(generation)
-    }
-}
-
-private struct ContextPopoverShellBody: View {
-    @ObservedObject var state: AppState
-    let width: CGFloat
-    let onDismiss: () -> Void
-    let onContentSizeChange: (CGSize) -> Void
-
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var colorContrast
-
-    var body: some View {
-        let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
-        let shape = RoundedRectangle(cornerRadius: DS.cardRadius, style: .continuous)
-
-        ContextPopoverContent(state: state, onDismiss: onDismiss)
-            // 始终以 fixedSize 测出完整自然高度（不被窗口裁切影响），且不以可见性为门槛
-            .fixedSize(horizontal: false, vertical: true)
-            .background {
-                GeometryReader { proxy in
-                    Color.clear.preference(key: PanelContentHeightKey.self, value: proxy.size.height)
-                }
-            }
-            .frame(width: width)
-            // 顶部对齐：窗口暂时比内容矮 / 高时，圆角与顶边都不漂移
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .background {
-                AirBackdrop(showAmbientGlow: false, ignoresSafeArea: false)
-            }
-            .clipShape(shape)
-            .overlay {
-                shape.strokeBorder(
-                    LinearGradient(
-                        colors: [p.rimTop, p.rimBottom],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    ),
-                    lineWidth: 0.5
-                )
-            }
-            .onPreferenceChange(PanelContentHeightKey.self) { height in
-                guard height > 0 else { return }
-                onContentSizeChange(CGSize(width: width, height: height))
-            }
-    }
-}
-
-private struct ContextPopoverContent: View {
-    @ObservedObject var state: AppState
-    let onDismiss: () -> Void
-
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var colorContrast
-
-    private var innerCardRadius: CGFloat {
-        DS.concentricRadius(outer: DS.cardRadius, inset: ContextPopoverMetrics.outerPadding)
-    }
-
-    private var hasSmartControllers: Bool {
-        !state.controllers.isEmpty
-    }
-
-    private var totalModuleCount: Int {
-        hasSmartControllers ? 4 : 3
-    }
-
-    private var enabledCount: Int {
-        (hasSmartControllers && state.showPictureControlsInPanel ? 1 : 0)
-            + (state.showAudioMixerInPanel ? 1 : 0)
-            + (state.showDisplayPowerInPanel ? 1 : 0)
-            + ((state.showTopologyRebuildControl && state.showTopologyRebuildInPanel) ? 1 : 0)
-    }
-
-    var body: some View {
-        let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
-        let supportsTopology = state.showTopologyRebuildControl
-        let showPowerHint = !state.showDisplayPowerInPanel && state.hasTrackedDisabledSystemDisplay
-        let canCalibrate = state.screenCalibration.canStartCalibration
-
-        VStack(alignment: .leading, spacing: 10) {
-            // 单行安静页眉（Air 上，无 eyebrow）
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text("面板功能")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(p.ink)
-                Text("\(enabledCount) / \(totalModuleCount)")
-                    .font(.system(size: 13, weight: .medium).monospacedDigit())
-                    .foregroundStyle(p.titanium)
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 6)
-            .padding(.top, 4)
-
-            // Level 1 · 模块卡片（16 pt 同心圆角）
-            AirCard(radius: innerCardRadius, padding: 0) {
-                VStack(spacing: 0) {
-                    if hasSmartControllers {
-                        ContextModuleRow(
-                            icon: "slider.horizontal.3",
-                            title: "画面与控光",
-                            hint: nil,
-                            hintIsEmber: false,
-                            hintHelp: nil,
-                            isOn: state.showPictureControlsInPanel,
-                            isDisabled: false
-                        ) {
-                            state.showPictureControlsInPanel.toggle()
-                        }
-                        rowDivider(p)
-                    }
-                    ContextModuleRow(
-                        icon: "waveform",
-                        title: "音频路由",
-                        hint: nil,
-                        hintIsEmber: false,
-                        hintHelp: nil,
-                        isOn: state.showAudioMixerInPanel,
-                        isDisabled: false
-                    ) {
-                        state.showAudioMixerInPanel.toggle()
-                    }
-                    rowDivider(p)
-                    ContextModuleRow(
-                        icon: "rectangle.on.rectangle",
-                        title: "屏幕开关",
-                        hint: showPowerHint ? "有屏幕由本应用关闭" : nil,
-                        hintIsEmber: false,
-                        hintHelp: showPowerHint ? "当前存在由本应用软关闭的屏幕，隐藏此模块不影响后台状态，退出应用时会自动恢复" : nil,
-                        isOn: state.showDisplayPowerInPanel,
-                        isDisabled: false
-                    ) {
-                        state.showDisplayPowerInPanel.toggle()
-                    }
-                    rowDivider(p)
-                    ContextModuleRow(
-                        icon: "square.3.layers.3d",
-                        title: "显示拓扑",
-                        hint: supportsTopology ? nil : "需 ≥ 2 台显示器",
-                        hintIsEmber: false,
-                        hintHelp: supportsTopology ? nil : "配置至少 2 台显示器后可用",
-                        isOn: supportsTopology && state.showTopologyRebuildInPanel,
-                        isDisabled: !supportsTopology
-                    ) {
-                        state.showTopologyRebuildInPanel.toggle()
-                    }
-                }
-                .clipShape(RoundedRectangle(cornerRadius: innerCardRadius, style: .continuous))
-            }
-
-            // Level 2 · 悬浮胶囊快捷操作
-            VStack(spacing: 8) {
-                if state.peerLink.pairedPeer != nil {
-                    GlassControlGroup(spacing: 8) {
-                        if state.kvmCrossingActive {
-                            ContextActionCapsule(
-                                icon: state.kvmCursorLockedOnPeer ? "lock.open" : "lock",
-                                title: state.kvmCursorLockedOnPeer ? "解锁跨屏" : "锁定当前屏"
-                            ) {
-                                onDismiss()
-                                state.toggleKvmCursorLock()
-                            }
-                        } else if state.peerLink.isConnected {
-                            ContextActionCapsule(
-                                icon: "arrow.left.arrow.right",
-                                title: "恢复跨屏"
-                            ) {
-                                onDismiss()
-                                state.toggleKvmCrossing()
-                            }
-                        } else {
-                            ContextActionCapsule(
-                                icon: "arrow.left.arrow.right",
-                                title: "等待连接",
-                                isDisabled: true
-                            ) {}
-                        }
-                    }
-                }
-
-                GlassControlGroup(spacing: 8) {
-                    HStack(spacing: 8) {
-                        ContextActionCapsule(
-                            icon: "ruler",
-                            title: "实屏标尺校准",
-                            isDisabled: !canCalibrate
-                        ) {
-                            onDismiss()
-                            state.screenCalibration.startCalibrationFromLocal()
-                        }
-                        ContextActionCapsule(icon: "rectangle.connected.to.line.below", title: "多机协同设置…") {
-                            onDismiss()
-                            if let adapter = MenuBarController.shared?.transition {
-                                adapter.send(.open(.init(page: .peer)))
-                            } else {
-                                state.openSettings(pane: .synergy)
-                            }
-                        }
-                    }
-                }
-
-                GlassControlGroup(spacing: 8) {
-                    HStack(spacing: 8) {
-                        ContextActionCapsule(icon: "arrow.clockwise", title: "刷新") {
-                            onDismiss()
-                            if let adapter = MenuBarController.shared?.transition {
-                                adapter.send(.refresh)
-                            } else {
-                                state.refreshAll()
-                            }
-                        }
-                        ContextActionCapsule(icon: "gearshape", title: "设置") {
-                            onDismiss()
-                            state.openSettings()
-                        }
-                    }
-                }
-            }
-
-            ContextQuitButton {
-                onDismiss()
-                NSApp.terminate(nil)
-            }
-        }
-        .padding(ContextPopoverMetrics.outerPadding)
-        .frame(width: ContextPopoverMetrics.width)
-    }
-
-    private func rowDivider(_ p: DS.Palette) -> some View {
-        Rectangle()
-            .fill(p.hairline)
-            .frame(height: 0.5)
-            .padding(.leading, 52)
-            .padding(.trailing, 12)
-    }
-}
-
-/// 模块行：整行可点切换（不关闭浮层），悬停淡底；开关仅作视觉，点击由整行统一处理
-private struct ContextModuleRow: View {
-    let icon: String
-    let title: String
-    let hint: String?
-    let hintIsEmber: Bool
-    let hintHelp: String?
-    let isOn: Bool
-    let isDisabled: Bool
-    let onToggle: () -> Void
-
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var colorContrast
-    @State private var isHovering = false
-
-    var body: some View {
-        let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
-
-        HStack(spacing: 10) {
-            AirIconWell(
-                systemImage: icon,
-                size: 30,
-                iconSize: 13.5,
-                weight: .semibold,
-                radius: 8
-            )
-            .opacity(isDisabled ? 0.5 : 1.0)
-
-            VStack(alignment: .leading, spacing: 1.5) {
-                Text(title)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(isDisabled ? p.titanium : p.ink)
-                if let hint {
-                    Text(hint)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(hintIsEmber ? p.ember : p.titanium2)
-                        .lineLimit(1)
-                }
-            }
-
-            Spacer(minLength: 8)
-
-            InkToggle(isOn: .constant(isOn), useJadeWhenOn: false, isDisabled: isDisabled)
-                .allowsHitTesting(false)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background {
-            Rectangle()
-                .fill(p.tileHover.opacity(isHovering && !isDisabled ? 0.6 : 0))
-        }
-        .contentShape(Rectangle())
-        .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.12)) {
-                isHovering = hovering
-            }
-        }
-        .onTapGesture {
-            guard !isDisabled else { return }
-            onToggle()
-        }
-        .help(hintHelp ?? "")
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(title)
-        .accessibilityValue(isOn ? "已开启" : "已关闭")
-        .accessibilityAddTraits(.isButton)
-        .accessibilityAction {
-            guard !isDisabled else { return }
-            onToggle()
-        }
-    }
-}
-
-private struct ContextCapsuleButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
-            .opacity(configuration.isPressed ? 0.85 : 1.0)
-            .animation(.easeOut(duration: 0.1), value: configuration.isPressed)
-    }
-}
-
-/// 悬浮 Liquid Glass 胶囊按钮（macOS 26+ 原生玻璃，无额外描边 / 阴影；旧系统为半透明回退）
-private struct ContextActionCapsule: View {
-    let icon: String
-    let title: String
-    var isDisabled: Bool = false
-    let action: () -> Void
-
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var colorContrast
-    @State private var isHovering = false
-
-    var body: some View {
-        let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
-
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Image(systemName: icon)
-                    .font(.system(size: 12.5, weight: .semibold))
-                Text(title)
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-            }
-            .foregroundStyle(isDisabled ? p.titanium2 : p.ink)
-            .frame(maxWidth: .infinity)
-            .frame(height: 36)
-            .padding(.horizontal, 6)
-            .background {
-                // macOS 26 的交互玻璃自带悬停 / 按压光效；旧系统补一层极淡悬停提亮
-                if #unavailable(macOS 26.0) {
-                    Capsule().fill(p.tileHover.opacity(!isDisabled && isHovering ? 0.5 : 0))
-                }
-            }
-            .contentShape(Capsule())
-        }
-        .buttonStyle(ContextCapsuleButtonStyle())
-        .floatingGlassCapsuleSurface(interactive: !isDisabled)
-        .disabled(isDisabled)
-        .opacity(isDisabled ? 0.55 : 1.0)
-        .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.12)) {
-                isHovering = hovering
-            }
-        }
-        .accessibilityLabel(title)
-    }
-}
-
-/// 安静居中的退出按钮：静止为 titanium，悬停转 ember
-private struct ContextQuitButton: View {
-    let action: () -> Void
-
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var colorContrast
-    @State private var isHovering = false
-
-    var body: some View {
-        let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
-
-        Button(action: action) {
-            HStack(spacing: 4) {
-                Image(systemName: "power")
-                    .font(.system(size: 11, weight: .semibold))
-                Text("退出 MiDisplay")
-                    .font(.system(size: 12.5, weight: .medium))
-            }
-            .foregroundStyle(isHovering ? p.ember : p.titanium)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 2)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.12)) {
-                isHovering = hovering
-            }
-        }
-    }
-}
-
-// MARK: - P3 Theme-Driven Popover Shells (Active Only When UITransitionAdapter.isNewShellEnabled)
+// MARK: - Theme-driven popover shells
 
 private struct UIP3MenuBarPanelShell: View {
     @ObservedObject var state: AppState

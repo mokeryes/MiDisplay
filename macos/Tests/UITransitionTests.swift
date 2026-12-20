@@ -39,6 +39,11 @@ private func fixtureURL(_ relativePath: String) -> URL {
 func runUITransitionTests() {
     typealias T = UITransition
     let all = ["MIDISPLAY_UI_P1":"1", "MIDISPLAY_UI_BATCHES":"255", "MIDISPLAY_UI_THEME":"1"]
+    for env in [[:], ["MIDISPLAY_LEGACY_UI": "1", "MIDISPLAY_UI_NEW": "0", "MIDISPLAY_UI_BATCHES": "0"]] {
+        let launch = T.Policy(applicationEnvironment: env)
+        precondition(launch.enabled && launch.batches == 255 && !launch.candidate)
+        for page in T.Page.allCases { precondition(launch.permits(page, installed: 255)) }
+    }
     let policy = T.Policy(all)
     var rescue = all
     rescue["MIDISPLAY_LEGACY_UI"] = "1"

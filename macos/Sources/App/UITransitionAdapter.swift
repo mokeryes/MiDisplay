@@ -203,14 +203,6 @@ final class UITransitionAdapter: ObservableObject {
             && policy.permits(.logs, installed: installedBatchMask)
     }
 
-    func isPageMigratedInP3(_ page: UITransition.Page) -> Bool {
-        UIP3Shell.ControlCenterNavState.isMigratedInP3(
-            page,
-            policy: policy,
-            installed: installedBatchMask
-        )
-    }
-
     private func registerMigratedPresenters() {
         // Batch 0 (M0): Desktop Overview (.home) & Theme Center Skeleton (.theme)
         registerBatch(0) { [weak self] route in
@@ -833,16 +825,9 @@ final class UITransitionAdapter: ObservableObject {
                 return applyCommittedBrightness(value, to: id)
 
             case .open(let route):
-                // D04: Presenters owns the route once a registered batch handler is invoked.
-                return presenters.present(route, policy: policy) { pane in
-                    MenuBarController.shared?.closePanel()
-                    switch pane {
-                    case .monitors: state.openSettings(pane: .monitors)
-                    case .synergy: state.openSettings(pane: .synergy)
-                    case .audio: state.openSettings(pane: .audio)
-                    case .general: state.openSettings(pane: .general)
-                    }
-                    return true
+                return presenters.present(route, policy: policy) { _ in
+                    assertionFailure("Missing control center route")
+                    return false
                 }
 
             case .back, .forward:

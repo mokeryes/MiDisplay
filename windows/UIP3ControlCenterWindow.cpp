@@ -914,14 +914,9 @@ void UIP3ControlCenterWindow::RebuildSidebar(bool force)
                 m_pageTitle.FontSize(21.0 * scale);
                 m_pageTitle.Foreground(UIThemeWin::ToBrush(snap.tokens.Color("color.ink")));
             }
-            bool const migrated = m_callbacks.isPageMigrated
-                ? m_callbacks.isPageMigrated(item.page)
-                : false;
 
             UIBase::Base02ButtonOptions btnOpts{};
-            btnOpts.label = migrated
-                ? std::wstring(item.title)
-                : (std::wstring(item.title) + L" \u00B7 \u7ECF\u5178"); // · 经典
+            btnOpts.label = std::wstring(item.title);
             btnOpts.leadingGlyph = GlyphForPage(item.page);
             btnOpts.variant = isSelected
                 ? UIBase::Base02Variant::Prominent
@@ -931,12 +926,9 @@ void UIP3ControlCenterWindow::RebuildSidebar(bool force)
             btnOpts.minHeight = 32.0;
             btnOpts.accessibleName = std::wstring(item.title);
             auto const targetPage = item.page;
-            btnOpts.onClick = [this, alive = m_alive, targetPage, migrated] {
+            btnOpts.onClick = [this, alive = m_alive, targetPage] {
                 if (!alive || !*alive) return;
-                if (migrated)
-                {
-                    m_navState.SelectSidebarPage(targetPage, m_summary);
-                }
+                m_navState.SelectSidebarPage(targetPage, m_summary);
                 if (m_callbacks.dispatchUI)
                 {
                     m_callbacks.dispatchUI({ UITransition::Kind::Open, { targetPage } });

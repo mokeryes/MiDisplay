@@ -12,9 +12,6 @@
 #include <winrt/Microsoft.UI.Xaml.Markup.h>
 #include <winrt/Microsoft.UI.Xaml.XamlTypeInfo.h>
 
-#include "ContextMenuWindow.h"
-#include "MainWindow.h"
-#include "SettingsWindow.h"
 #include "TransferCapsuleHud.h"
 #include "TrayProtocol.h"
 #include "UIP3ContextMenu.h"
@@ -86,13 +83,9 @@ private:
     void UpdatePendingTrustArrivalFromSnapshot();
     void OpenP3LayoutFromPeer();
     void PreviewBrightnessForId(std::wstring const& id, int value);
-    void OpenLegacySettingsPane(UITransition::Pane pane);
     void OpenP3ControlCenterNormal();
     void OpenP3ControlCenterRoute(UITransition::Route const& route, bool fromQuickPanel);
 
-    void EnsurePanel();
-    void EnsureContextMenu();
-    void EnsureSettings();
     void PrewarmResidentViews();
     void Show(TrayProtocol::View view, std::optional<UITransition::Pane> pane = std::nullopt);
     void ShowHud();
@@ -111,9 +104,6 @@ private:
     uint64_t m_delivery{};
 
     // Legacy views (100% untouched when P3 shell is inactive)
-    std::unique_ptr<MainWindow> m_panel;
-    std::unique_ptr<ContextMenuWindow> m_contextMenu;
-    std::unique_ptr<SettingsWindow> m_settings;
     std::unique_ptr<VolumeHud> m_hud;
     std::unique_ptr<TransferHud::TransferCapsuleHud> m_transferCapsule;
 

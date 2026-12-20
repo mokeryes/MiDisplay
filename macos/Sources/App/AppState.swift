@@ -2870,20 +2870,10 @@ final class AppState: ObservableObject {
         }
     }
 
-    func openMainWindowOrOnboarding() {
-        MenuBarController.shared?.closePanel()
-        if controllers.isEmpty && externalControllers.isEmpty {
-            if let adapter = MenuBarController.shared?.transition, adapter.isNewShellEnabled {
-                _ = adapter.openControlCenter(
-                    explicitRoute: UITransition.Route(page: .display),
-                    fromQuickPanel: false
-                )
-            } else {
-                openSettings(pane: .monitors)
-            }
-        } else {
-            MainWindowController.shared.show(state: self)
-        }
+    func openControlCenter(_ page: UITransition.Page? = nil) {
+        guard let menu = MenuBarController.shared else { return }
+        menu.closePanel()
+        _ = menu.transition.openControlCenter(explicitRoute: page.map { UITransition.Route(page: $0) })
     }
 
     func openOnboarding() {
@@ -2914,21 +2904,6 @@ final class AppState: ObservableObject {
             )
         }
         updatePermissionPollingState()
-    }
-
-    func openSettings(pane: SettingsPane? = nil) {
-        MenuBarController.shared?.closePanel()
-        if let pane {
-            UserDefaults.standard.set(pane.rawValue, forKey: "MonitorSwitch.lastSettingsPane")
-        }
-        setSettingsVisible(true)
-        refreshVolumeKeyCapture()
-        refreshSystemDisplays()
-        if !controllers.isEmpty || systemDisplays.contains(where: \.isSmartMonitor) {
-            refreshAdbDevices()
-        }
-        refreshLaunchAtLoginStatus()
-        SettingsPanelController.shared.show(state: self)
     }
 
     var wantsMediaKeyTap: Bool {

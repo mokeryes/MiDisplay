@@ -457,7 +457,7 @@ final class ClipboardSyncController: ObservableObject {
         handleTransferProgress(failedSnapshot)
     }
 
-    // MARK: - 用户操作 API（供 PanelContent / PeerSettingsView / MenuBarController 调用）
+    // MARK: - 用户操作 API（供 快捷面板、控制中心和菜单栏 调用）
 
     func pasteArmedFilesToDefaultDirectory() {
         guard let idx = armedRemoteFileIndex else { return }

@@ -10,6 +10,7 @@
 // Compiles & passes under:
 //   clang++ -std=c++20 -Wall -Wextra -Werror -I windows windows/tests/UIP4DisplayLayoutTests.cpp
 
+#include "UIStagedPolicy.h"
 #include "UIP4DisplayLayoutModel.h"
 
 #include <algorithm>
@@ -73,19 +74,19 @@ namespace
         static_assert(!UIP4DisplayLayout::kSupportsExternalUrlProvision);
 
         // Cold-start disabled
-        auto cold = Policy::Parse(L"", L"", L"", L"", L"");
+        auto cold = StagedPolicy::Parse(L"", L"", L"", L"", L"");
         REQUIRE(!cold.enabled && cold.batches == 0u);
         REQUIRE(!Nav::IsMigrated(Page::Home, cold, 255u));
         REQUIRE(!Nav::IsMigrated(Page::Layout, cold, 255u));
 
         // Legacy kill-switch absolute override
-        auto killed = Policy::Parse(L"1", L"1", L"255", L"1", L"1");
+        auto killed = StagedPolicy::Parse(L"1", L"1", L"255", L"1", L"1");
         REQUIRE(!killed.enabled && killed.batches == 0u);
         REQUIRE(!Nav::IsMigrated(Page::Display, killed, 255u));
         REQUIRE(!Nav::IsMigrated(Page::Layout, killed, 255u));
 
         // Default MIDISPLAY_UI_NEW=1 -> batches == 255 (M0..M7)
-        auto uiNew = Policy::Parse(L"", L"", L"", L"", L"1");
+        auto uiNew = StagedPolicy::Parse(L"", L"", L"", L"", L"1");
         REQUIRE(uiNew.enabled && uiNew.batches == 255u && !uiNew.candidate);
         REQUIRE(Nav::IsMigrated(Page::Home, uiNew, 7u));
         REQUIRE(Nav::IsMigrated(Page::Theme, uiNew, 7u));
@@ -95,20 +96,20 @@ namespace
         REQUIRE(!Nav::IsMigrated(Page::Layout, uiNew, 3u)); // Missing installed handler
 
         // Explicit masks disable M2 or M1+M2 independently
-        auto m01 = Policy::Parse(L"", L"", L"3", L"", L"1");
+        auto m01 = StagedPolicy::Parse(L"", L"", L"3", L"", L"1");
         REQUIRE(m01.batches == 3u);
         REQUIRE(Nav::IsMigrated(Page::Display, m01, 7u));
         REQUIRE(!Nav::IsMigrated(Page::Layout, m01, 7u));
 
-        auto m0 = Policy::Parse(L"", L"", L"1", L"", L"1");
+        auto m0 = StagedPolicy::Parse(L"", L"", L"1", L"", L"1");
         REQUIRE(m0.batches == 1u);
         REQUIRE(Nav::IsMigrated(Page::Home, m0, 7u));
         REQUIRE(!Nav::IsMigrated(Page::Display, m0, 7u));
         REQUIRE(!Nav::IsMigrated(Page::Layout, m0, 7u));
 
         // Batches 6..7 migrated under fullMask=255 & installed=255; explicit mask=63 falls back cleanly
-        auto fullMask = Policy::Parse(L"", L"", L"255", L"1", L"1");
-        auto mask63 = Policy::Parse(L"", L"", L"63", L"", L"1");
+        auto fullMask = StagedPolicy::Parse(L"", L"", L"255", L"1", L"1");
+        auto mask63 = StagedPolicy::Parse(L"", L"", L"63", L"", L"1");
         for (Page p : {Page::Audio, Page::IO,
                        Page::Startup, Page::Keys, Page::Permissions, Page::Updates, Page::Logs})
         {

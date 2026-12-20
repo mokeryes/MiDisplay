@@ -48,6 +48,10 @@ final class UIP3ControlCenterWindowController: NSObject, NSWindowDelegate {
         }
     }
 
+    var isPeerPageFrontmost: Bool {
+        NSApp.isActive && window?.isKeyWindow == true && boundAdapter?.currentRoute.page == .peer
+    }
+
     var isVisible: Bool {
         window?.isVisible == true
     }
@@ -364,7 +368,6 @@ private struct UIP3ControlCenterContentView: View {
         palette p: UIThemePaletteBridge
     ) -> some View {
         let isSelected = (activeRoute.page == target.page)
-        let isMigrated = adapter.isPageMigratedInP3(target.page)
 
         return Button {
             _ = adapter.navigate(
@@ -388,12 +391,6 @@ private struct UIP3ControlCenterContentView: View {
 
                 Spacer(minLength: 4)
 
-                if !isMigrated {
-                    Image(systemName: "arrow.up.forward.square")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(isSelected ? p.onSelected.opacity(0.8) : p.muted)
-                        .accessibilityHidden(true)
-                }
             }
             .padding(.horizontal, p.spaceRow)
             .padding(.vertical, 7)
@@ -406,7 +403,7 @@ private struct UIP3ControlCenterContentView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(target.title)
-        .accessibilityValue(isSelected ? "当前页面" : (isMigrated ? "控制中心页面" : "经典设置窗口页面"))
+        .accessibilityValue(isSelected ? "当前页面" : "控制中心页面")
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
     }
 
@@ -487,80 +484,34 @@ private struct UIP3ControlCenterContentView: View {
         switch activeRoute.page {
         case .home:
             UIP3DesktopOverviewPage(state: state, adapter: adapter)
-        case .display where adapter.isDisplayDetailEnabled:
+        case .display:
             UIP4DisplayControlPage(state: state, adapter: adapter, routeObjectId: activeRoute.object)
-        case .layout where adapter.isLayoutPageEnabled:
+        case .layout:
             UIP4LayoutCalibrationPage(state: state, adapter: adapter, routeObjectId: activeRoute.object)
-        case .peer where adapter.isPeerPageEnabled:
+        case .peer:
             UIP4PeerPage(state: state, adapter: adapter)
-        case .kvm where adapter.isKvmPageEnabled:
+        case .kvm:
             UIP4KvmPage(state: state, adapter: adapter)
-        case .clip where adapter.isClipFilesEnabled:
+        case .clip:
             UIP4ClipboardPage(state: state, adapter: adapter)
-        case .files where adapter.isClipFilesEnabled:
+        case .files:
             UIP4FilesPage(state: state, adapter: adapter)
-        case .audio where adapter.isAudioPagesEnabled:
+        case .audio:
             UIP4AudioRoutingPage(state: state, adapter: adapter)
-        case .io where adapter.isAudioPagesEnabled:
+        case .io:
             UIP4AudioIOPage(state: state, adapter: adapter)
-        case .startup where adapter.isSystemSettingsEnabled:
+        case .startup:
             UIP4StartupSettingsPage(state: state, adapter: adapter)
-        case .keys where adapter.isSystemSettingsEnabled:
+        case .keys:
             UIP4KeysSettingsPage(state: state, adapter: adapter)
-        case .permissions where adapter.isSystemSettingsEnabled:
+        case .permissions:
             UIP4PermissionsSettingsPage(state: state, adapter: adapter)
-        case .updates where adapter.isSystemSettingsEnabled:
+        case .updates:
             UIP4UpdatesSettingsPage(state: state, adapter: adapter)
-        case .logs where adapter.isSystemSettingsEnabled:
+        case .logs:
             UIP4LogsDiagnosticsPage(state: state, adapter: adapter)
         case .theme:
             UIP3ThemeCenterPage(state: state, adapter: adapter, themeRuntime: themeRuntime)
-        default:
-            unmigratedBridgeView(meta: activeMeta, palette: p)
-        }
-    }
-
-    private func unmigratedBridgeView(
-        meta: UIP3Shell.ControlCenterNavState.NavTargetMeta,
-        palette p: UIThemePaletteBridge
-    ) -> some View {
-        VStack(alignment: .leading, spacing: p.spaceRow) {
-            UIBaseGroup(
-                title: meta.title,
-                subtitle: "当前功能仍在经典设置窗口中承载"
-            ) {
-                UIBaseInlineNotice(
-                    kind: .empty,
-                    title: "已在经典设置窗口打开「\(meta.title)」",
-                    reason: "请在经典设置中继续操作，或返回桌面概览。",
-                    primaryActionTitle: "打开经典设置窗口",
-                    onPrimaryAction: {
-                        _ = adapter.navigate(to: UITransition.Route(page: meta.page), fromQuickPanel: false)
-                    },
-                    secondaryActionTitle: "返回桌面概览",
-                    onSecondaryAction: {
-                        _ = adapter.navigate(to: UITransition.Route(page: .home), fromQuickPanel: false)
-                    }
-                )
-            }
-
-            // L09: Peer / Synergy direct jump into .layout preserving Return-to-Source
-            if (meta.page == .peer || meta.page == .kvm) && adapter.isLayoutPageEnabled {
-                UIBaseGroup(
-                    title: "跨设备屏幕排列与实屏校准",
-                    subtitle: "进入新版「排列与校准」后可一键返回当前多机协同入口"
-                ) {
-                    UIBaseSettingsRow(
-                        title: "打开排列与校准",
-                        summary: "调整跨设备物理毫米比例画布、物理尺寸与实屏标尺校准",
-                        systemImage: "rectangle.on.rectangle.angled",
-                        isNavigable: true,
-                        onOpen: {
-                            _ = adapter.navigateToLayoutFromSource(activeRoute)
-                        }
-                    )
-                }
-            }
         }
     }
 }

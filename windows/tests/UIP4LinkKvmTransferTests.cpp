@@ -8,6 +8,7 @@
 // Compiles & passes under:
 //   clang++ -std=c++20 -Wall -Wextra -Werror -I windows windows/tests/UIP4LinkKvmTransferTests.cpp
 
+#include "UIStagedPolicy.h"
 #include "TransferCapsuleHud.h"
 #include "UIP3ShellModel.h"
 #include "UIP4LinkKvmTransferModel.h"
@@ -64,10 +65,10 @@ namespace
 
         static_assert(!UIP4LinkKvmTransfer::kSupportsMacLocalNetworkSettings);
 
-        auto uiNew = Policy::Parse(L"", L"", L"", L"", L"1");
+        auto uiNew = StagedPolicy::Parse(L"", L"", L"", L"", L"1");
         REQUIRE(uiNew.enabled && uiNew.batches == 255u && !uiNew.candidate);
 
-        auto killed = Policy::Parse(L"1", L"1", L"255", L"1", L"1");
+        auto killed = StagedPolicy::Parse(L"1", L"1", L"255", L"1", L"1");
         REQUIRE(!killed.enabled && killed.batches == 0u);
         REQUIRE(!Nav::IsMigrated(Page::Peer, killed, 255u));
         REQUIRE(!Nav::IsMigrated(Page::Kvm, killed, 255u));
@@ -82,8 +83,8 @@ namespace
         }
 
         // Batches 6..7 migrated with mask=255 & installed=255; explicit mask=63 falls back cleanly
-        auto full = Policy::Parse(L"", L"", L"255", L"1", L"1");
-        auto mask63 = Policy::Parse(L"", L"", L"63", L"", L"1");
+        auto full = StagedPolicy::Parse(L"", L"", L"255", L"1", L"1");
+        auto mask63 = StagedPolicy::Parse(L"", L"", L"63", L"", L"1");
         for (Page p : {Page::Audio, Page::IO, Page::Startup, Page::Keys,
                        Page::Permissions, Page::Updates, Page::Logs})
         {
@@ -92,25 +93,25 @@ namespace
         }
 
         // Bitwise overrides & single-batch downgrade
-        auto p4a = Policy::Parse(L"", L"", L"7", L"", L"1");
+        auto p4a = StagedPolicy::Parse(L"", L"", L"7", L"", L"1");
         REQUIRE(Nav::IsMigrated(Page::Layout, p4a, 63u));
         REQUIRE(!Nav::IsMigrated(Page::Peer, p4a, 63u));
         REQUIRE(!Nav::IsMigrated(Page::Kvm, p4a, 63u));
         REQUIRE(!Nav::IsMigrated(Page::Clip, p4a, 63u));
 
-        auto m3Only = Policy::Parse(L"", L"", L"11", L"", L"1");
+        auto m3Only = StagedPolicy::Parse(L"", L"", L"11", L"", L"1");
         REQUIRE(Nav::IsMigrated(Page::Peer, m3Only, 63u));
         REQUIRE(!Nav::IsMigrated(Page::Layout, m3Only, 63u));
         REQUIRE(!Nav::IsMigrated(Page::Kvm, m3Only, 63u));
         REQUIRE(!Nav::IsMigrated(Page::Files, m3Only, 63u));
 
-        auto throughM4 = Policy::Parse(L"", L"", L"31", L"", L"1");
+        auto throughM4 = StagedPolicy::Parse(L"", L"", L"31", L"", L"1");
         REQUIRE(Nav::IsMigrated(Page::Peer, throughM4, 63u));
         REQUIRE(Nav::IsMigrated(Page::Kvm, throughM4, 63u));
         REQUIRE(!Nav::IsMigrated(Page::Clip, throughM4, 63u));
         REQUIRE(!Nav::IsMigrated(Page::Files, throughM4, 63u));
 
-        auto m3AndM5 = Policy::Parse(L"", L"", L"43", L"", L"1");
+        auto m3AndM5 = StagedPolicy::Parse(L"", L"", L"43", L"", L"1");
         REQUIRE(Nav::IsMigrated(Page::Peer, m3AndM5, 63u));
         REQUIRE(!Nav::IsMigrated(Page::Kvm, m3AndM5, 63u));
         REQUIRE(Nav::IsMigrated(Page::Clip, m3AndM5, 63u));

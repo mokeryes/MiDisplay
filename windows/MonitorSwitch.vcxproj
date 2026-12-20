@@ -115,11 +115,8 @@
   <ItemGroup>
     <ClInclude Include="pch.h" />
     <ClInclude Include="App.h" />
-    <ClInclude Include="ContextMenuWindow.h" />
     <ClInclude Include="LiquidGlass.h" />
-    <ClInclude Include="MainWindow.h" />
     <ClInclude Include="PanelPlacement.h" />
-    <ClInclude Include="SettingsWindow.h" />
     <ClInclude Include="Startup.h" />
     <ClInclude Include="VolumeKeyPolicy.h" />
     <ClInclude Include="VolumeKeys.h" />
@@ -207,10 +204,7 @@
     <ClCompile Include="main.cpp" />
     <ClCompile Include="TrayHost.cpp" />
     <ClCompile Include="App.cpp" />
-    <ClCompile Include="ContextMenuWindow.cpp" />
     <ClCompile Include="AudioMixerDeckControl.cpp" />
-    <ClCompile Include="MainWindow.cpp" />
-    <ClCompile Include="SettingsWindow.cpp" />
     <ClCompile Include="UIP3QuickPanel.cpp" />
     <ClCompile Include="UIP3ContextMenu.cpp" />
     <ClCompile Include="UIP3ControlCenterWindow.cpp" />
