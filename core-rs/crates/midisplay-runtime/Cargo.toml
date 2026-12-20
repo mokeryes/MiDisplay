@@ -24,3 +24,9 @@ midisplay-proto.workspace = true
 midisplay-synergy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(not(target_env = "ohos"))'.dependencies]
+blake3 = { workspace = true, default-features = true }
+
+[target.'cfg(target_env = "ohos")'.dependencies]
+blake3 = { workspace = true, default-features = false, features = ["pure", "std"] }

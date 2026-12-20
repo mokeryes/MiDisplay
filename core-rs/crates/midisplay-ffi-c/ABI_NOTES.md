@@ -82,3 +82,17 @@ All Phase 0 / Phase 1 symbols and POD layouts remain frozen; Phase 1.5 adds adap
 The only `unsafe` shared state is `rt::RtEndpointSlot` (`UnsafeCell` + `ready` publication flag + `busy` CAS re-entrancy flag);
 re-entrant or concurrent render calls on the same slot output silence instead of aliasing `&mut`.
 Known one-time cost: the first `ClockReader::snapshot()` on a thread registers that thread's `arc-swap` debt node (a small allocation, lock-free).
+
+## 6. Phase 3 Additive Exports (ABI-compatible; `MD_CORE_ABI_VERSION` stays `0x00010000`)
+
+All frozen Phase 0–2 symbols and POD layouts remain strictly unchanged (`MdLocalHidEvent=32B`, `MdInjectEvent=32B`, `MdRenderResult=12B`, `MdActiveAgentSessionSummary=152B`, `MdCoreSnapshotHeader=32B`, `MdCoreSnapshotPod=240B`). Phase 3 wires `md_kvm_on_local_hid_event` and `md_kvm_pop_inject_batch` to the real M5 `SymmetricKvmEngine` + Phase 5 `AgentGate` and adds the following append-only C99 exports (every one wrapped in `ffi_guard!`, using `uint8_t` for boolean flags to preserve strict `<stddef.h>`/`<stdint.h>` C99 header compatibility):
+
+| Symbol | Thread contract |
+| --- | --- |
+| `md_kvm_on_local_hid_event`, `md_kvm_pop_inject_batch` | 1000 Hz KVM hot path (`"MIDS"` loopback immunity, `3xEsc` reclaim, `< 1 ms` human preemption, zero-alloc stack pop). Fires `on_inject_ready` whenever synthetic events become ready. |
+| `md_kvm_set_engine_v3_enabled`, `md_kvm_register_peer`, `md_kvm_unregister_peer`, `md_kvm_update_peer_rtt` | Control/Net. Manages peer registry, adaptive `1000/500/250 Hz` polling, and disconnect key-up sweeps. |
+| `md_kvm_ingest_remote_batch`, `md_kvm_ingest_mdk1`, `md_kvm_tick` | Net/Timer. Decodes `0x32` batches & 34B `"MDK1"` mouse micro-frames, runs 1500 ms anti-stuck-key watchdog and 5000 ms AI Agent lease TTL expiry. |
+| `md_kvm_hid_map_lookup_json` | Any thread. `O(1)` 4-OS USB HID Page `0x07` keymap lookup (`hid`, `macos`, `windows_vk`, `windows_scancode`, `linux_evdev`, `ohos`). |
+| `md_display_command_json` | Control. Multiplexed JSON command surface for M3/M4 `DisplaySyncCoordinator` (`apply_topology`, `query_topology`, `local_seam_warp`, `edge_glow`, `calibration`, `port_host_eval`, `port_host_codec`, `off_host_eval`, `ddc_relay`, `summary`); invokes `MdShellVTable.ddc_execute` when wired. |
+| `md_agent_notify_sensitive_boundary`, `md_agent_submit_input`, `md_agent_export_audit_jsonl`, `md_agent_verify_audit_jsonl` | Control/Agent. Phase 5 zero-overhead AI Agent safety gate, sensitive boundary auto-suspend (`AwaitingConfirm` + Agent-only sweep), and Keyed-BLAKE3 hash-chained audit export/verification. |
+

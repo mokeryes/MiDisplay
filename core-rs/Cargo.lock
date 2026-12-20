@@ -745,6 +745,7 @@ name = "midisplay-runtime"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "blake3",
  "midisplay-audio",
  "midisplay-clock",
  "midisplay-crypto",
