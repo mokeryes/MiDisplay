@@ -1081,8 +1081,21 @@ namespace UIP3Shell
             };
             state.isPreviewInjected = preview.isPreviewInjected;
             state.moduleVisibility = visibility;
-            state.canRestoreDefault = true;
+            state.RefreshCanRestoreDefault();
             return state;
+        }
+
+        void RefreshCanRestoreDefault() noexcept
+        {
+            canRestoreDefault = !startupFallbackNotice.empty()
+                || activeThemeId != kThemeLiquidGlass
+                || activeAppearance != UITheme::AppearanceMode::System;
+        }
+
+        void SetStartupFallbackNotice(std::wstring notice)
+        {
+            startupFallbackNotice = std::move(notice);
+            RefreshCanRestoreDefault();
         }
 
         void SetLiveSwitchingHandshake(bool protocolSupported, bool readOnlyLocked = false) noexcept
@@ -1168,9 +1181,11 @@ namespace UIP3Shell
             if (!parsed) return false;
 
             UITheme::AppearanceMode const targetAppearance = appearance.value_or(activeAppearance);
-            if (!isPreparing && !isWaitingSafePoint
-                && *parsed == activeThemeId
-                && targetAppearance == activeAppearance)
+            bool const isIdenticalActive = (*parsed == activeThemeId && targetAppearance == activeAppearance);
+            bool const allowFallbackRestore = !startupFallbackNotice.empty()
+                && *parsed == kThemeLiquidGlass
+                && targetAppearance == UITheme::AppearanceMode::System;
+            if (!isPreparing && !isWaitingSafePoint && isIdenticalActive && !allowFallbackRestore)
             {
                 return false; // No-op when selecting already-active identical theme + appearance
             }
@@ -1200,6 +1215,7 @@ namespace UIP3Shell
 
         bool RequestRestoreDefault()
         {
+            RefreshCanRestoreDefault();
             if (!liveSwitchingEnabled || !canRestoreDefault) return false;
             return RequestApplyTheme(kThemeLiquidGlass, UITheme::AppearanceMode::System);
         }
@@ -1238,6 +1254,12 @@ namespace UIP3Shell
                 previewState.displayName = DefaultDisplayNameForTheme(activeThemeId);
             }
 
+            if (persisted)
+            {
+                startupFallbackNotice.clear();
+            }
+            RefreshCanRestoreDefault();
+
             if (persisted && sequence > lastConfirmedSequence)
             {
                 lastConfirmedSequence = sequence;
@@ -1275,6 +1297,7 @@ namespace UIP3Shell
                 previewState.themeId = activeThemeId;
                 previewState.displayName = DefaultDisplayNameForTheme(activeThemeId);
             }
+            RefreshCanRestoreDefault();
         }
 
         // Cancellation clears pending state and NEVER emits an "applied" announcement (TH12).

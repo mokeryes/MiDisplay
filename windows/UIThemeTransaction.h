@@ -607,11 +607,16 @@ namespace UIThemeTransaction
 
     inline OverlayColors ComputeOverlayColors(UITheme::ThemeSnapshot const& snap) noexcept
     {
+        bool const dark = (snap.effectiveMode == UITheme::ResolvedMode::Dark);
+        auto const surfaceTok = snap.tokens.Color("color.surface");
+        auto const inkTok = snap.tokens.Color("color.ink");
+        auto const darkTone = (dark ? surfaceTok : inkTok).WithAlpha(0xFF);
+        auto const lightTone = (dark ? inkTok : surfaceTok).WithAlpha(0xFF);
         return OverlayColors{
-            snap.tokens.Color("color.surface").ToArgb32(),
-            snap.tokens.Color("color.line").ToArgb32(),
-            snap.tokens.Color("color.ink").ToArgb32(),
-            snap.tokens.Color("color.focus").ToArgb32(),
+            darkTone.ToArgb32(),
+            snap.tokens.Color("color.line").WithAlpha(0xFF).ToArgb32(),
+            lightTone.ToArgb32(),
+            snap.tokens.Color("color.positive").WithAlpha(0xFF).ToArgb32(),
             true
         };
     }
@@ -713,6 +718,7 @@ namespace UIThemeTransaction
             startupSkippedCrashTheme_.reset();
             startupFallbackNotice_.reset();
             previous_.reset();
+            activeMatchesPersisted_ = true;
 
             HostInitResult result{};
 
@@ -930,6 +936,7 @@ namespace UIThemeTransaction
                     true);
             }
 
+            activeMatchesPersisted_ = !result.usedFallback;
             overlayColors_ = ComputeOverlayColors(activeSnapshot_);
             lastCommitted_ = active_;
             lastCommittedSnapshot_ = activeSnapshot_;
@@ -1150,11 +1157,11 @@ namespace UIThemeTransaction
                 return out;
             }
 
-            // Exact duplicate of currently active non-fallback theme+appearance.
+            // Exact duplicate of currently active non-fallback theme+appearance that already matches persisted state.
             bool const matchesActive = !activeSnapshot_.isMinimalFallback
                 && active_.themeId == themeId
                 && active_.appearance == appearance;
-            if (matchesActive)
+            if (matchesActive && activeMatchesPersisted_)
             {
                 if (phase_ == TransactionPhase::Preparing)
                 {
@@ -1255,6 +1262,9 @@ namespace UIThemeTransaction
                 }
 
                 existingRecordStatus_ = RecordDecodeStatus::Valid;
+                activeMatchesPersisted_ = true;
+                startupFallbackNotice_.reset();
+                startupSkippedCrashTheme_.reset();
                 previous_ = lastCommitted_;
                 active_ = targetRec;
                 lastCommitted_ = targetRec;
@@ -1418,6 +1428,9 @@ namespace UIThemeTransaction
 
             // Confirmed & persisted!
             existingRecordStatus_ = RecordDecodeStatus::Valid;
+            activeMatchesPersisted_ = true;
+            startupFallbackNotice_.reset();
+            startupSkippedCrashTheme_.reset();
             previous_ = lastCommitted_;
             active_ = inFlight_->selection;
             lastCommitted_ = inFlight_->selection;
@@ -1525,6 +1538,7 @@ namespace UIThemeTransaction
         OverlayColors const& CurrentOverlayColors() const noexcept { return overlayColors_; }
         UITheme::Environment const& CurrentEnvironment() const noexcept { return env_; }
         RecordDecodeStatus ExistingRecordStatus() const noexcept { return existingRecordStatus_; }
+        bool ActiveMatchesPersisted() const noexcept { return activeMatchesPersisted_; }
         bool IsUiConnected() const noexcept { return uiConnected_; }
         bool IsUiWaitingSafePoint() const noexcept { return uiWaitingSafePoint_; }
         bool IsHostCalibrationActive() const noexcept { return hostCalibrationActive_; }
@@ -1698,6 +1712,7 @@ namespace UIThemeTransaction
         bool uiConnected_{false};
         bool uiWaitingSafePoint_{false};
         bool liveSwitchingAllowed_{true};
+        bool activeMatchesPersisted_{true};
 
         TransactionPhase phase_{TransactionPhase::Idle};
         std::optional<InFlightTransaction> inFlight_{};

@@ -98,6 +98,7 @@ private:
     void ShowHud();
     void SyncTransferCapsule();
 
+    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
     HWND m_tray{};
     HWND m_endpoint{};
     bool m_updateQueued{};
@@ -142,5 +143,4 @@ private:
     bool m_overlayThemeSent{ false };
     uint64_t m_themeObserverToken{ 0 };
     std::deque<TrayProtocol::ThemePhasePayload> m_pendingThemePhases;
-    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
 };

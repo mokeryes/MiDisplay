@@ -1299,7 +1299,12 @@ namespace
 
         void HandleThemeRequestFromUi(ThemeRequestPayload const& payload)
         {
-            if (!uiPolicy.enabled) return;
+            if (!uiPolicy.enabled || !endpoint || !m_themeHost.IsUiConnected()) return;
+            if (payload.action != TrayProtocol::ThemeActionRequestSync &&
+                (payload.sessionId == 0 || payload.sessionId != m_themeHost.AppSessionId()))
+            {
+                return;
+            }
             uint64_t const nowMs = GetTickCount64();
             switch (payload.action)
             {
