@@ -1136,79 +1136,44 @@ struct UIP5ThemeCatalogCard: View {
         let borderWidth: CGFloat = isApplied ? max(1.5, p.effectiveContourWidth) : p.effectiveContourWidth
 
         VStack(alignment: .leading, spacing: p.spaceRow) {
-            // Clicking the thumbnail or title body directly applies the theme when available/retryable (THEME.md §7).
-            Button {
-                guard !primaryButtonDisabled else { return }
-                _ = themeRuntime.applyTheme(id: card.id)
-            } label: {
-                VStack(alignment: .leading, spacing: p.spaceRow) {
-                    // Built-in vector schematic thumbnail (strictly fixed sample shapes from this theme's real tokens)
-                    UIP5ThemeSchematicThumbnail(snapshot: schematicSnapshot)
-                        .frame(height: 108)
-                        .accessibilityHidden(true)
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(alignment: .center, spacing: 6) {
-                            Text(card.displayName)
-                                .font(p.snapshot.common.typeBody.swiftUIFont(sizeOverride: 14.5, weightOverride: .semibold))
-                                .foregroundStyle(p.ink)
-                                .fixedSize(horizontal: false, vertical: true)
-
-                            Text("v\(versionString)")
-                                .font(p.snapshot.common.typeCaption.swiftUIFont(sizeOverride: 11, weightOverride: .medium, forceTabular: true))
-                                .foregroundStyle(p.secondary)
-
-                            Spacer(minLength: 4)
-
-                            if let badge = statusBadge {
-                                statusPill(label: badge.label, tone: badge.tone, palette: p)
-                            }
-                        }
-
-                        Text(card.subtitle)
-                            .font(p.captionFont)
-                            .foregroundStyle(p.secondary)
-                            .lineLimit(2)
-
-                        if let reason = statusReason, !reason.isEmpty {
-                            Text(reason)
-                                .font(p.captionFont)
-                                .foregroundStyle(p.errorText)
-                                .lineLimit(2)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
+            if primaryButtonDisabled {
+                // Keep the current theme's preview and name at full contrast.
+                summary(palette: p)
+                    .accessibilityElement(children: .combine)
+            } else {
+                Button {
+                    _ = themeRuntime.applyTheme(id: card.id)
+                } label: {
+                    summary(palette: p)
                 }
-                .frame(maxWidth: .infinity, alignment: .topLeading)
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .focusable()
+                .focused($cardFocused)
+                .accessibilityLabel("\(card.displayName)，版本 \(versionString)")
+                .accessibilityHint("点按直接应用「\(card.displayName)」主题")
             }
-            .buttonStyle(.plain)
-            .disabled(primaryButtonDisabled)
-            .focusable(!primaryButtonDisabled)
-            .focused($cardFocused)
-            .onChange(of: primaryButtonDisabled) { disabled in
-                if disabled {
-                    cardFocused = false
-                }
-            }
-            .accessibilityLabel("\(card.displayName)，版本 \(versionString)")
-            .accessibilityValue(statusBadge?.label ?? "可用")
-            .accessibilityHint(primaryButtonDisabled ? "" : "点按直接应用「\(card.displayName)」主题")
 
             HStack(spacing: p.spaceInline) {
-                UIBaseActionButton(
-                    title: primaryButtonTitle,
-                    systemImage: isApplied ? "checkmark.circle.fill" : (isWaitingSafePoint ? "clock" : nil),
-                    variant: isApplied ? .standard : .prominent,
-                    isBusy: isPreparing,
-                    isDisabled: primaryButtonDisabled,
-                    compact: true,
-                    accessibilityHintText: isApplied
-                        ? "该主题当前已生效"
-                        : "直接应用「\(card.displayName)」主题，无需确认"
-                ) {
-                    guard !primaryButtonDisabled else { return }
-                    _ = themeRuntime.applyTheme(id: card.id)
+                if isApplied {
+                    Label("当前生效", systemImage: "checkmark.circle.fill")
+                        .font(p.captionFont)
+                        .foregroundStyle(p.ink)
+                        .padding(.horizontal, 8)
+                        .frame(minHeight: 28)
+                        .accessibilityAddTraits(.isSelected)
+                } else {
+                    UIBaseActionButton(
+                        title: primaryButtonTitle,
+                        systemImage: isWaitingSafePoint ? "clock" : nil,
+                        variant: .prominent,
+                        isBusy: isPreparing,
+                        isDisabled: primaryButtonDisabled,
+                        compact: true,
+                        accessibilityHintText: "直接应用「\(card.displayName)」主题，无需确认"
+                    ) {
+                        guard !primaryButtonDisabled else { return }
+                        _ = themeRuntime.applyTheme(id: card.id)
+                    }
                 }
 
                 UIBaseActionButton(
@@ -1239,6 +1204,49 @@ struct UIP5ThemeCatalogCard: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(card.displayName)，版本 \(versionString)")
         .accessibilityValue(statusBadge?.label ?? "可用")
+    }
+
+    private func summary(palette p: UIThemePaletteBridge) -> some View {
+        return VStack(alignment: .leading, spacing: p.spaceRow) {
+            // Built-in vector schematic thumbnail (strictly fixed sample shapes from this theme's real tokens)
+            UIP5ThemeSchematicThumbnail(snapshot: schematicSnapshot)
+                .frame(height: 108)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .center, spacing: 6) {
+                    Text(card.displayName)
+                        .font(p.snapshot.common.typeBody.swiftUIFont(sizeOverride: 14.5, weightOverride: .semibold))
+                        .foregroundStyle(p.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Text("v\(versionString)")
+                        .font(p.snapshot.common.typeCaption.swiftUIFont(sizeOverride: 11, weightOverride: .medium, forceTabular: true))
+                        .foregroundStyle(p.secondary)
+
+                    Spacer(minLength: 4)
+
+                    if !isApplied, let badge = statusBadge {
+                        statusPill(label: badge.label, tone: badge.tone, palette: p)
+                    }
+                }
+
+                Text(card.subtitle)
+                    .font(p.captionFont)
+                    .foregroundStyle(p.secondary)
+                    .lineLimit(2)
+
+                if let reason = statusReason, !reason.isEmpty {
+                    Text(reason)
+                        .font(p.captionFont)
+                        .foregroundStyle(p.errorText)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .contentShape(Rectangle())
     }
 
     private func statusPill(

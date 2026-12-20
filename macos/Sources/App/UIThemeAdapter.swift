@@ -703,13 +703,13 @@ struct UIThemeFocusRingModifier: ViewModifier {
                 Group {
                     if isCapsule {
                         Capsule()
-                            .stroke(p.focus, lineWidth: p.strokeFocus)
+                            .strokeBorder(p.focus, lineWidth: p.strokeFocus)
                     } else {
                         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .stroke(p.focus, lineWidth: p.strokeFocus)
+                            .strokeBorder(p.focus, lineWidth: p.strokeFocus)
                     }
                 }
-                .padding(-2)
+                .padding(-3)
                 .allowsHitTesting(false)
             }
         }

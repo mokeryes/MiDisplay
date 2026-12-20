@@ -1210,7 +1210,7 @@ struct UIBaseRangeSlider: View {
                             .frame(width: max(trackHeight, thumbX), height: trackHeight)
 
                         Circle()
-                            .fill(p.surface)
+                            .fill(p.isDark && isInteractive ? p.ink : p.surface)
                             .frame(width: thumbSize, height: thumbSize)
                             .overlay {
                                 if showNeumorphic {
@@ -1230,7 +1230,7 @@ struct UIBaseRangeSlider: View {
                                     .strokeBorder(
                                         p.isHighContrast || p.suppressShadows
                                             ? p.ink
-                                            : p.ink.opacity(isInteractive ? 0.25 : 0.12),
+                                            : (p.isDark ? p.canvas : p.ink).opacity(isInteractive ? 0.35 : 0.12),
                                         lineWidth: p.isHighContrast || p.suppressShadows ? 1.5 : 0.85
                                     )
                             }

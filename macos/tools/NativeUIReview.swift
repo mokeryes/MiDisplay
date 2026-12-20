@@ -22,7 +22,7 @@ private struct ReviewSheet: View {
         VStack(spacing: 12) {
             UIP3QuickPanelHeader(selection: .screen, onSelect: { _ in }, onRefresh: {}, onOpenCenter: {})
             UIP4DisplaySelectorList(items: displays, selectedId: "0") { _ in }
-            UIBaseGroup(title: "屏幕亮度") {
+            UIBaseGroup(title: "亮度与画面调节", subtitle: "DDC/CI · 外接显示器") {
                 UIBaseRangeSlider(label: "亮度", reading: .value(72), scrollWheelEnabled: false)
             }
             UIBaseGroup(title: "输入源") {
