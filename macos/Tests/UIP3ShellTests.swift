@@ -328,15 +328,22 @@ func runUIP3ShellTests() {
         precondition(Nav.targets(in: .general).map(\.page) == [.startup, .keys, .permissions])
         precondition(Nav.targets(in: .about).map(\.page) == [.updates, .logs])
 
-        let p3Policy = T.Policy(["MIDISPLAY_UI_NEW": "1"])
+        let p4aPolicy = T.Policy(["MIDISPLAY_UI_NEW": "1"])
+        let m0m1Policy = T.Policy(["MIDISPLAY_UI_NEW": "1", "MIDISPLAY_UI_BATCHES": "3"])
         let m0OnlyPolicy = T.Policy(["MIDISPLAY_UI_NEW": "1", "MIDISPLAY_UI_BATCHES": "1"])
         let allBatchPolicy = T.Policy(["MIDISPLAY_UI_NEW": "1", "MIDISPLAY_UI_BATCHES": "255"])
-        precondition(Nav.isMigratedInP3(.home, policy: p3Policy, installed: 3))
-        precondition(Nav.isMigratedInP3(.theme, policy: p3Policy, installed: 3))
-        precondition(Nav.isMigratedInP3(.display, policy: p3Policy, installed: 3))
+        precondition(Nav.meta(for: .layout).isMigratedInP3)
+        precondition(!Nav.meta(for: .peer).isMigratedInP3)
+        precondition(Nav.isMigratedInP3(.home, policy: p4aPolicy, installed: 7))
+        precondition(Nav.isMigratedInP3(.theme, policy: p4aPolicy, installed: 7))
+        precondition(Nav.isMigratedInP3(.display, policy: p4aPolicy, installed: 7))
+        precondition(Nav.isMigratedInP3(.layout, policy: p4aPolicy, installed: 7))
+        precondition(Nav.isMigrated(.layout, policy: p4aPolicy, installed: 7))
+        precondition(!Nav.isMigratedInP3(.layout, policy: p4aPolicy, installed: 3))
+        precondition(!Nav.isMigratedInP3(.layout, policy: m0m1Policy, installed: 7))
         precondition(!Nav.isMigratedInP3(.display, policy: m0OnlyPolicy, installed: 3))
-        precondition(!Nav.isMigratedInP3(.display, policy: p3Policy, installed: 1))
-        precondition(!Nav.isMigratedInP3(.layout, policy: allBatchPolicy, installed: 255))
+        precondition(!Nav.isMigratedInP3(.display, policy: p4aPolicy, installed: 1))
+        precondition(Nav.isMigratedInP3(.layout, policy: allBatchPolicy, installed: 255))
         precondition(!Nav.isMigratedInP3(.peer, policy: allBatchPolicy, installed: 255))
 
         var nav = Nav()
@@ -377,12 +384,16 @@ func runUIP3ShellTests() {
         let fallback: (T.Pane) -> Bool = { _ in legacyCalls += 1; return true }
 
         // Layout (batch 2) not permitted in batches=3 -> legacy fallback once
-        precondition(registry.present(T.Route(page: .layout), policy: p3Policy, fallback: fallback))
+        precondition(registry.present(T.Route(page: .layout), policy: m0m1Policy, fallback: fallback))
         precondition(legacyCalls == 1 && batch0Calls == 0 && batch1Calls == 0)
 
+        // Layout (batch 2) unregistered even when batches=7 -> legacy fallback once
+        precondition(registry.present(T.Route(page: .layout), policy: p4aPolicy, fallback: fallback))
+        precondition(legacyCalls == 2 && batch0Calls == 0 && batch1Calls == 0)
+
         // Display (batch 1) IS permitted; presenter returns false -> NO fallback retry (D04)
-        precondition(!registry.present(T.Route(page: .display, object: "external:A"), policy: p3Policy, fallback: fallback))
-        precondition(batch1Calls == 1 && legacyCalls == 1)
+        precondition(!registry.present(T.Route(page: .display, object: "external:A"), policy: p4aPolicy, fallback: fallback))
+        precondition(batch1Calls == 1 && legacyCalls == 2)
     }
 
     // 5. Shell-06: Strictly read-only Desktop Overview projection & navigation intents

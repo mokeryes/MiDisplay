@@ -52,6 +52,17 @@ namespace Calibration
     inline constexpr double kDonePillWorkAreaMinTopMarginDip = 24.0;
     inline constexpr double kDragBadgeEdgeInsetDip = 86.0;   // 拖动毫米读数胶囊距边内缩（DIP）
 
+    // P4a Layout-05：新 UI 激活时的可选主题视觉令牌（ARGB32，仅 accent / surface / ink / line）。
+    // active=false 时 100% 保持旧版固定配色；绝不影响毫米坐标、标尺刻度间距与接缝命中几何。
+    struct OverlayThemeTokens
+    {
+        bool active{ false };
+        uint32_t accentArgb{ 0 };
+        uint32_t surfaceArgb{ 0 };
+        uint32_t inkArgb{ 0 };
+        uint32_t lineArgb{ 0 };
+    };
+
     struct ScreenRectPx
     {
         int left{ 0 };
@@ -506,6 +517,9 @@ namespace Calibration
 
         // 发起端顶部「完成」轻浮层点击回调（从浮层 UI 线程回调，调用方应 Post 回托盘线程）
         void SetOnFinishClicked(std::function<void()> callback);
+
+        // 线程安全：转交可选主题视觉令牌（纯颜色，下一次重绘生效）
+        void SetThemeTokens(OverlayThemeTokens const& tokens);
 
         // 线程安全：更新或展示校准浮层场景（红/蓝边带 + 辅助线池 + 发起端顶部「完成」轻浮层）
         void UpdateScene(OverlayScene scene);

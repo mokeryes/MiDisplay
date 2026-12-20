@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
 #include <d2d1.h>
@@ -37,6 +38,9 @@ public:
         RECT const* targetMonitorRect = nullptr);
     void ShowDisplayIdentify(int screenIndex, wchar_t const* title, wchar_t const* subtitle,
         wchar_t const* badgeText, bool isPortrait, RECT const* targetMonitorRect = nullptr);
+
+    // P4a Layout-03：新 UI 激活时可选的主题色板（识别卡片 / HUD 共用）；传 std::nullopt 恢复旧版固定配色。
+    void SetThemePalette(std::optional<UiPalette> const& palette);
 
     void HideImmediately();
     bool IsVisible() const { return m_hwnd != nullptr && IsWindowVisible(m_hwnd) != FALSE && m_currentAlpha > 0; }
@@ -102,6 +106,7 @@ private:
     bool m_timedPreview{ false };
 
     UiPalette m_palette{};
+    std::optional<UiPalette> m_themePalette{};
     Mode m_mode{ Mode::Volume };
     bool m_muted{ false };
     double m_progress{ 0.0 };

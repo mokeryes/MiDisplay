@@ -735,7 +735,7 @@ void VolumeHud::RenderAndPresent(
     }
 
     bool dark = !Ui::SystemUsesLightTheme();
-    m_palette = Ui::Palette(dark, Ui::SystemHighContrast());
+    m_palette = m_themePalette.has_value() ? *m_themePalette : Ui::Palette(dark, Ui::SystemHighContrast());
 
     // 切换源提示若包含多显示器副标题，自适应加宽胶囊以避免截断
     if (m_mode == Mode::InputSwitch && m_dwriteFactory)
@@ -1740,7 +1740,7 @@ void VolumeHud::ShowDisplayIdentify(
         : std::wstring{};
 
     bool const dark = !Ui::SystemUsesLightTheme();
-    m_palette = Ui::Palette(dark, Ui::SystemHighContrast());
+    m_palette = m_themePalette.has_value() ? *m_themePalette : Ui::Palette(dark, Ui::SystemHighContrast());
 
     bool const hasValidTarget = IsValidRect(targetMonitorRect);
     HMONITOR monitor = nullptr;
@@ -1868,6 +1868,11 @@ void VolumeHud::ShowDisplayIdentify(
         int const holdMs = m_timedPreview ? std::max(kDisplayIdentifyAutoHideMs, 2400) : kDisplayIdentifyAutoHideMs;
         SetTimer(card.hwnd, kTimerHold, static_cast<UINT>(holdMs), nullptr);
     }
+}
+
+void VolumeHud::SetThemePalette(std::optional<UiPalette> const& palette)
+{
+    m_themePalette = palette;
 }
 
 void VolumeHud::HideImmediately()

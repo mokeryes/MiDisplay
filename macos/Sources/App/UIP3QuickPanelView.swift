@@ -418,7 +418,70 @@ struct UIP3QuickPanelView: View {
         .accessibilityLabel("快捷面板分区")
     }
 
-    // MARK: - 屏幕 Tab (Display-01, Display-02, Base-06, E06, E07)
+    // MARK: - 屏幕 Tab (M1/M2 Full Quick Controls: Display-01..05, D01-D12, D18, D21)
+
+    private var quickDisplayItems: [UIP4DisplayLayout.DisplayIdentityItem] {
+        let all = adapter.allDisplayIdentityItems()
+        var items: [UIP4DisplayLayout.DisplayIdentityItem] = []
+        for screen in validScreens {
+            if let matched = all.first(where: { UITransitionAdapter.displayIdentityMatches($0.id, screen.id) }) {
+                if matched.id == screen.id {
+                    items.append(matched)
+                } else {
+                    items.append(
+                        UIP4DisplayLayout.DisplayIdentityItem(
+                            id: screen.id,
+                            displayName: matched.displayName,
+                            subtitle: matched.subtitle,
+                            kind: matched.kind,
+                            isPrimary: matched.isPrimary,
+                            isOnline: screen.online,
+                            isSleeping: screen.sleeping,
+                            isReadOnly: matched.isReadOnly,
+                            activeTransportLabel: matched.activeTransportLabel,
+                            latencyText: matched.latencyText,
+                            offlineReason: matched.offlineReason
+                        )
+                    )
+                }
+            } else {
+                let kind: UIP4DisplayLayout.DisplayChannelKind = {
+                    if screen.id.hasPrefix("smart:") { return .smart }
+                    if screen.id.hasPrefix("builtin:") { return .builtin }
+                    return .externalDdc
+                }()
+                items.append(
+                    UIP4DisplayLayout.DisplayIdentityItem(
+                        id: screen.id,
+                        displayName: screen.name,
+                        subtitle: adapter.screenTransportLabel(for: screen.id),
+                        kind: kind,
+                        isPrimary: adapter.systemDisplay(for: screen.id)?.isMain == true,
+                        isOnline: screen.online,
+                        isSleeping: screen.sleeping,
+                        isReadOnly: false,
+                        activeTransportLabel: adapter.screenTransportLabel(for: screen.id),
+                        latencyText: nil,
+                        offlineReason: screen.online ? nil : .unknown
+                    )
+                )
+            }
+        }
+        return items
+    }
+
+    private var shouldShowDisplayPowerInQuickPanel: Bool {
+        state.showDisplayPowerInPanel
+            || state.hasDisabledSystemDisplay
+            || state.hasTrackedDisabledSystemDisplay
+    }
+
+    private var shouldShowTopologyInQuickPanel: Bool {
+        guard state.showTopologyRebuildControl else { return false }
+        return state.showTopologyRebuildInPanel
+            || state.hasMissingExternalDisplay
+            || state.isTopologyRebuildBusy
+    }
 
     @ViewBuilder
     private func screenTabContent(palette p: UIThemePaletteBridge) -> some View {
@@ -438,23 +501,79 @@ struct UIP3QuickPanelView: View {
             )
         }
 
+        // Surface BLE auth failure / local network banner for selected or any affected smart monitor (D18, D21)
+        if let selected = selectedScreen, let smartCtrl = adapter.smartController(for: selected.id) {
+            UIP4SmartStatusBanners(
+                state: state,
+                adapter: adapter,
+                controller: smartCtrl,
+                showOpenDetailAction: true,
+                onDismissQuickPanel: onDismiss
+            )
+        } else if let firstAuthFailed = state.controllers.first(where: { $0.profile.hasBluetooth && $0.bluetoothStatus == .authFailed }) {
+            UIP4SmartStatusBanners(
+                state: state,
+                adapter: adapter,
+                controller: firstAuthFailed,
+                showOpenDetailAction: true,
+                onDismissQuickPanel: onDismiss
+            )
+        }
+
         switch emptyGuidance {
         case .hasExternal, .builtinOnly:
             if let selected = selectedScreen {
+                // Display-01: Screen Selector
                 displaySelectorGroup(selected: selected, palette: p)
-                brightnessControlGroup(selected: selected, palette: p)
+
+                // Display-02: Adjustment Group (Brightness, Contrast D04, Volume D05 mutually exclusive with showAudioMixerInPanel)
+                UIP4DisplayAdjustmentCard(
+                    state: state,
+                    adapter: adapter,
+                    screenId: selected.id,
+                    hideVolumeControl: state.showAudioMixerInPanel
+                )
+
+                // Display-03: Picture Mode & Local Dimming (Smart displays ONLY, respecting showPictureControlsInPanel)
+                if let smartCtrl = adapter.smartController(for: selected.id), state.showPictureControlsInPanel {
+                    UIP4PictureModeDimmingCard(controller: smartCtrl, collapsible: true)
+                }
+
+                // Display-04: Input Source Selector (Smart & DDC + Sync toggle + Peer relay)
+                if let smartCtrl = adapter.smartController(for: selected.id) {
+                    UIP4SmartInputSourceCard(state: state, controller: smartCtrl)
+                } else if let extCtrl = adapter.externalController(for: selected.id),
+                          extCtrl.backendKind == .ddc,
+                          extCtrl.capabilities.supportsInputSwitch,
+                          !extCtrl.inputOptions.isEmpty {
+                    UIP4ExternalInputSourceCard(state: state, controller: extCtrl)
+                }
+
+                // Peer DDC Pull-Back & Relay Notice (D09)
+                UIP4PeerPullBackCard(state: state)
+
+                // Display-05: Display Power & Topology Recovery (D10, D11, D12)
+                if shouldShowDisplayPowerInQuickPanel || shouldShowTopologyInQuickPanel {
+                    UIP4DisplayPowerTopologyCard(
+                        state: state,
+                        adapter: adapter,
+                        showPowerSection: shouldShowDisplayPowerInQuickPanel,
+                        showTopologySection: shouldShowTopologyInQuickPanel
+                    )
+                }
+
                 moduleVisibilitySummaryHint(palette: p)
             }
             if case .builtinOnly = emptyGuidance {
                 UIBaseInlineNotice(
                     kind: .empty,
                     title: "当前仅检测到内置屏幕",
-                    reason: "可直接调节内置屏幕亮度；如需添加智能屏或外接显示器，请前往显示器配置。",
+                    reason: "可直接调节内置屏幕亮度；如需添加智能屏或外接显示器，请前往显示器控制或排列与校准。",
                     primaryActionTitle: "配置显示器",
                     onPrimaryAction: {
                         onDismiss?()
                         _ = adapter.navigate(
-                            to: UITransition.Route(page: .layout),
+                            to: UITransition.Route(page: .display),
                             fromQuickPanel: true
                         )
                     }
@@ -498,12 +617,20 @@ struct UIP3QuickPanelView: View {
             if let selected = selectedScreen {
                 displaySelectorGroup(selected: selected, palette: p)
             }
+            if shouldShowDisplayPowerInQuickPanel || shouldShowTopologyInQuickPanel {
+                UIP4DisplayPowerTopologyCard(
+                    state: state,
+                    adapter: adapter,
+                    showPowerSection: shouldShowDisplayPowerInQuickPanel,
+                    showTopologySection: shouldShowTopologyInQuickPanel
+                )
+            }
 
         case .unconfigured:
             UIBaseInlineNotice(
                 kind: .empty,
                 title: "尚未配置显示器",
-                reason: "可先刷新探测本机与外接显示器，或进入显示器配置向导完成配对。",
+                reason: "可先刷新探测本机与外接显示器，或进入显示器控制页完成配对。",
                 primaryActionTitle: "刷新探测",
                 onPrimaryAction: {
                     _ = adapter.send(.refresh)
@@ -512,7 +639,7 @@ struct UIP3QuickPanelView: View {
                 onSecondaryAction: {
                     onDismiss?()
                     _ = adapter.navigate(
-                        to: UITransition.Route(page: .layout),
+                        to: UITransition.Route(page: .display),
                         fromQuickPanel: true
                     )
                 }
@@ -548,152 +675,13 @@ struct UIP3QuickPanelView: View {
                 )
             }
         } content: {
-            VStack(alignment: .leading, spacing: p.spaceInline) {
-                ForEach(validScreens, id: \.id) { screen in
-                    displaySelectorRow(screen: screen, isSelected: screen.id == selected.id, palette: p)
-                }
-            }
-        }
-    }
-
-    private func displaySelectorRow(
-        screen: UITransition.Screen,
-        isSelected: Bool,
-        palette p: UIThemePaletteBridge
-    ) -> some View {
-        let statusLabel: String = {
-            if !screen.online { return "离线" }
-            if screen.sleeping { return "休眠" }
-            return "在线"
-        }()
-        let statusDotColor: Color = {
-            if !screen.online { return p.error }
-            if screen.sleeping { return p.warning }
-            return p.positive
-        }()
-        let transport = adapter.screenTransportLabel(for: screen.id)
-        let innerRadius = max(8, p.concentricRadius(outer: p.radiusCard, inset: p.spaceCard))
-
-        return Button {
-            guard screen.id != summary.selected else { return }
-            _ = adapter.send(.selectScreen(screen.id))
-        } label: {
-            HStack(spacing: p.spaceInline) {
-                Circle()
-                    .fill(statusDotColor)
-                    .frame(width: 7, height: 7)
-                    .accessibilityHidden(true)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(screen.name)
-                        .font(p.snapshot.common.typeBody.swiftUIFont(
-                            sizeOverride: 13.5,
-                            weightOverride: isSelected ? .semibold : .medium
-                        ))
-                        .foregroundStyle(isSelected ? p.onSelected : p.ink)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-
-                    Text("\(statusLabel) · \(transport)")
-                        .font(p.captionFont)
-                        .foregroundStyle(isSelected ? p.onSelected.opacity(0.82) : p.secondary)
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: p.spaceInline)
-
-                if isSelected {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(p.onSelected)
-                        .accessibilityHidden(true)
-                }
-            }
-            .padding(.horizontal, p.spaceRow)
-            .padding(.vertical, p.spaceInline)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background {
-                RoundedRectangle(cornerRadius: innerRadius, style: .continuous)
-                    .fill(isSelected ? p.selected : p.tile)
-            }
-            .overlay {
-                RoundedRectangle(cornerRadius: innerRadius, style: .continuous)
-                    .strokeBorder(
-                        isSelected ? p.selected : p.effectiveContourColor,
-                        lineWidth: p.effectiveContourWidth
-                    )
-            }
-            .contentShape(RoundedRectangle(cornerRadius: innerRadius, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("\(screen.name)，\(statusLabel)，\(transport)")
-        .accessibilityValue(isSelected ? "已选中" : "未选中")
-        .accessibilityHint("点按切换当前调节的显示器")
-        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
-    }
-
-    // MARK: - Display-02 Brightness Control (Base-06 + §4.2 Hotplug Identity Lock)
-
-    private func brightnessControlGroup(
-        selected: UITransition.Screen,
-        palette p: UIThemePaletteBridge
-    ) -> some View {
-        let isBuiltin = selected.id.hasPrefix("builtin:")
-        let reading = adapter.brightnessFlow.reading(for: selected, isBuiltin: isBuiltin)
-        let sliderRange = adapter.brightnessFlow.sliderRange(for: selected.id)
-        let isSliderDisabled = !selected.online || selected.sleeping
-
-        return UIBaseGroup(
-            title: "亮度调节",
-            subtitle: isBuiltin ? "内置屏支持 0%–100%" : "外接屏支持 1%–100%"
-        ) {
-            VStack(alignment: .leading, spacing: p.spaceRow) {
-                UIBaseRangeSlider(
-                    label: "\(selected.name)，亮度",
-                    reading: reading,
-                    range: sliderRange,
-                    step: 1,
-                    unit: "%",
-                    isDisabled: isSliderDisabled,
-                    scrollWheelEnabled: true,
-                    showStepButtons: true,
-                    onBegin: { _ in
-                        adapter.beginBrightnessDrag(targetId: selected.id)
-                    },
-                    onPreview: { val in
-                        adapter.previewBrightness(val)
-                    },
-                    onCommit: { val, reason in
-                        adapter.commitBrightness(
-                            val,
-                            reason: reason,
-                            fallbackTargetId: selected.id
-                        )
-                    }
-                )
-                .id(selected.id)
-
-                if !selected.online {
-                    UIBaseInlineNotice(
-                        kind: .offline,
-                        title: "设备离线",
-                        reason: "「\(selected.name)」当前离线，亮度调节已禁用。",
-                        primaryActionTitle: "刷新",
-                        onPrimaryAction: {
-                            _ = adapter.send(.refresh)
-                        }
-                    )
-                } else if selected.sleeping {
-                    UIBaseInlineNotice(
-                        kind: .recoverable,
-                        title: "屏幕已休眠",
-                        reason: "「\(selected.name)」当前处于休眠/软熄屏状态，唤醒后可继续调节亮度。",
-                        primaryActionTitle: adapter.canWakeSleepingScreen(selected.id) ? "唤醒至 10%" : nil,
-                        onPrimaryAction: adapter.canWakeSleepingScreen(selected.id) ? {
-                            adapter.wakeSleepingScreen(selected.id)
-                        } : nil
-                    )
-                }
+            UIP4DisplaySelectorList(
+                items: quickDisplayItems,
+                selectedId: selected.id,
+                compact: true
+            ) { item in
+                guard item.id != summary.selected else { return }
+                _ = adapter.send(.selectScreen(item.id))
             }
         }
     }
@@ -759,18 +747,34 @@ struct UIP3QuickPanelView: View {
                     )
                 }
 
-                UIBaseActionButton(
-                    title: "在控制中心打开多机协同",
-                    systemImage: "rectangle.connected.to.line.below",
-                    variant: .prominent,
-                    compact: false,
-                    accessibilityHintText: "前往控制中心的多机协同页面"
-                ) {
-                    onDismiss?()
-                    _ = adapter.navigate(
-                        to: UITransition.Route(page: .peer),
-                        fromQuickPanel: true
-                    )
+                HStack(spacing: p.spaceInline) {
+                    UIBaseActionButton(
+                        title: "打开排列与校准",
+                        systemImage: "rectangle.on.rectangle.angled",
+                        variant: .outlined,
+                        compact: false,
+                        accessibilityHintText: "前往控制中心的排列与校准页面"
+                    ) {
+                        onDismiss?()
+                        _ = adapter.navigate(
+                            to: UITransition.Route(page: .layout),
+                            fromQuickPanel: true
+                        )
+                    }
+
+                    UIBaseActionButton(
+                        title: "打开多机协同",
+                        systemImage: "rectangle.connected.to.line.below",
+                        variant: .prominent,
+                        compact: false,
+                        accessibilityHintText: "前往控制中心的多机协同页面"
+                    ) {
+                        onDismiss?()
+                        _ = adapter.navigate(
+                            to: UITransition.Route(page: .peer),
+                            fromQuickPanel: true
+                        )
+                    }
                 }
             }
         }
@@ -815,11 +819,10 @@ struct UIP3QuickPanelView: View {
         }
     }
 
-    // MARK: - Explicit Reachable Footer (E09, E10)
+    // MARK: - Explicit Reachable Footer (Layout-04, E09, E10)
 
     private func footerBar(palette p: UIThemePaletteBridge) -> some View {
-        let canCalibrate = state.screenCalibration.canStartCalibration
-        return VStack(alignment: .leading, spacing: p.spaceInline) {
+        VStack(alignment: .leading, spacing: p.spaceInline) {
             if state.hasTrackedDisabledSystemDisplay {
                 Text("退出 MiDisplay 时将自动恢复由本应用软关闭的屏幕")
                     .font(p.captionFont)
@@ -827,17 +830,15 @@ struct UIP3QuickPanelView: View {
             }
 
             HStack(spacing: p.spaceInline) {
-                UIBaseActionButton(
-                    title: "实屏校准",
-                    systemImage: "ruler",
-                    variant: .standard,
-                    isDisabled: !canCalibrate,
+                UIP4CalibrationEntryButton(
+                    state: state,
+                    adapter: adapter,
                     compact: true,
-                    accessibilityHintText: "启动实屏标尺校准"
-                ) {
-                    onDismiss?()
-                    state.screenCalibration.startCalibrationFromLocal()
-                }
+                    prominentWhenReady: false,
+                    onBeforeStart: {
+                        onDismiss?()
+                    }
+                )
 
                 Spacer(minLength: p.spaceInline)
 

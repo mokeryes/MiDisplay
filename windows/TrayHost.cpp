@@ -544,6 +544,22 @@ namespace
                     payload.targetId[std::size(payload.targetId) - 1] = L'\0';
                     return host.state->SetBrightnessByTargetId(payload.targetId, payload.value, payload.isPreview) ? 1 : 0;
                 }
+                if (cds->dwData == SwitchDdcInputByTargetId && cds->cbData == sizeof(SwitchDdcInputByTargetPayload))
+                {
+                    SwitchDdcInputByTargetPayload payload{};
+                    std::memcpy(&payload, cds->lpData, sizeof(payload));
+                    payload.targetId[std::size(payload.targetId) - 1] = L'\0';
+                    return host.state->SwitchDdcInputByTargetId(
+                        payload.targetId, payload.vcpOpcode, payload.code, payload.requestId, payload.isTrial != 0) ? 1 : 0;
+                }
+                if (cds->dwData == SetOverlayThemeTokensId && cds->cbData == sizeof(OverlayThemeTokensPayload))
+                {
+                    OverlayThemeTokensPayload payload{};
+                    std::memcpy(&payload, cds->lpData, sizeof(payload));
+                    host.state->SetOverlayThemeTokens(
+                        payload.active, payload.accentArgb, payload.surfaceArgb, payload.inkArgb, payload.lineArgb);
+                    return TRUE;
+                }
                 return FALSE;
             }
             if (msg >= UINT(Command::Refresh) && msg <= UINT(Command::Exit))

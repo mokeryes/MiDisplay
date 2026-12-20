@@ -140,18 +140,60 @@ final class DisplayIdentifierOverlay {
     private static let fadeDuration: TimeInterval = 0.28
     private static let cardSize = NSSize(width: 416, height: 152)
 
+    /// 当新版 UI 启用时由 `UITransitionAdapter` 注入当前 P2 主题快照；经典模式下保持 `nil`（100% 经典外观）。
+    var activeThemePalette: UIThemePaletteBridge? = nil
+
     private var activePanels: [ScreenIdentifierPanel] = []
     private var dismissWorkItem: DispatchWorkItem?
     private var generation: Int = 0
 
-    /// 在当前所有活跃的 `NSScreen.screens` 正中央同时弹出无边框置顶穿透点击的 Air 毛玻璃识别卡片（持续 2.6 秒自动淡出）
+    /// 在当前所有活跃的 `NSScreen.screens` 正中央同时弹出无边框置顶穿透点击的识别卡片（持续 2.6 秒自动淡出）
     func showAllScreens(
         systemDisplays: [SystemDisplayInfo],
         controllers: [MonitorController],
-        externalControllers: [ExternalDisplayController] = []
+        externalControllers: [ExternalDisplayController] = [],
+        themePalette: UIThemePaletteBridge? = nil
     ) {
         let screens = NSScreen.screens
         guard !screens.isEmpty else { return }
+        presentScreens(
+            screens,
+            systemDisplays: systemDisplays,
+            controllers: controllers,
+            externalControllers: externalControllers,
+            themePalette: themePalette ?? activeThemePalette
+        )
+    }
+
+    /// 仅在指定 `displayId` 对应的物理屏幕中央弹出单屏识别卡片（点击穿透、不抢焦点、自动淡出）。
+    func showSingleScreen(
+        displayId: CGDirectDisplayID,
+        systemDisplays: [SystemDisplayInfo],
+        controllers: [MonitorController],
+        externalControllers: [ExternalDisplayController] = [],
+        themePalette: UIThemePaletteBridge? = nil
+    ) {
+        let matchedScreens = NSScreen.screens.filter { screen in
+            let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+            return id == displayId
+        }
+        guard !matchedScreens.isEmpty else { return }
+        presentScreens(
+            matchedScreens,
+            systemDisplays: systemDisplays,
+            controllers: controllers,
+            externalControllers: externalControllers,
+            themePalette: themePalette ?? activeThemePalette
+        )
+    }
+
+    private func presentScreens(
+        _ screens: [NSScreen],
+        systemDisplays: [SystemDisplayInfo],
+        controllers: [MonitorController],
+        externalControllers: [ExternalDisplayController],
+        themePalette: UIThemePaletteBridge?
+    ) {
 
         generation &+= 1
         let currentGeneration = generation
@@ -263,7 +305,7 @@ final class DisplayIdentifierOverlay {
                 isPortrait: isPortrait,
                 rotationDegrees: rotationDegrees
             )
-            let panel = makePanel(for: screen, descriptor: descriptor)
+            let panel = makePanel(for: screen, descriptor: descriptor, themePalette: themePalette)
             panel.alphaValue = 1
             panel.orderFrontRegardless()
             activePanels.append(panel)
@@ -276,7 +318,11 @@ final class DisplayIdentifierOverlay {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.holdDuration, execute: work)
     }
 
-    private func makePanel(for screen: NSScreen, descriptor: ScreenOverlayDescriptor) -> ScreenIdentifierPanel {
+    private func makePanel(
+        for screen: NSScreen,
+        descriptor: ScreenOverlayDescriptor,
+        themePalette: UIThemePaletteBridge?
+    ) -> ScreenIdentifierPanel {
         let cardSize = Self.cardSize
         let inset = DisplayIdentifierCardView.shadowInset
         let panelSize = NSSize(width: cardSize.width + inset * 2, height: cardSize.height + inset * 2)
@@ -295,9 +341,27 @@ final class DisplayIdentifierOverlay {
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
 
-        let hosting = NSHostingView(
-            rootView: DisplayIdentifierCardView(descriptor: descriptor, size: cardSize)
-        )
+        let hosting: NSView
+        if let themePalette {
+            let targetName: NSAppearance.Name = themePalette.isDark ? .darkAqua : .aqua
+            panel.appearance = NSAppearance(named: targetName)
+            let renderCtx = UIThemeRenderContext(
+                snapshot: themePalette.snapshot,
+                suppressShadows: themePalette.suppressShadows,
+                reduceMotion: themePalette.reduceMotion
+            )
+            hosting = NSHostingView(
+                rootView: ThemedDisplayIdentifierCardView(
+                    descriptor: descriptor,
+                    size: cardSize
+                )
+                .environment(\.uiTheme, renderCtx)
+            )
+        } else {
+            hosting = NSHostingView(
+                rootView: DisplayIdentifierCardView(descriptor: descriptor, size: cardSize)
+            )
+        }
         hosting.frame = NSRect(origin: .zero, size: panelSize)
         panel.contentView = hosting
 
@@ -479,6 +543,158 @@ private struct DisplayIdentifierCardView: View {
             .background {
                 Capsule().fill(descriptor.externalModeIsHardware ? p.jadeWash : p.tile.opacity(0.75))
             }
+        }
+    }
+}
+
+/// P2 主题化屏幕识别浮层卡片（Layout-03）：仅在新版 UI 启用时渲染，消费 `@Environment(\.uiTheme)`
+/// 与 `.layout03` 部件部位，零硬编码色彩/圆角/字体，支持 Liquid Glass 与 Hybrid Neumorphism。
+private struct ThemedDisplayIdentifierCardView: View {
+    let descriptor: ScreenOverlayDescriptor
+    let size: NSSize
+
+    @Environment(\.uiTheme) private var theme
+
+    private var parsedHeading: (number: String?, name: String) {
+        let trimmed = descriptor.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("#") else { return (nil, trimmed) }
+        let afterHash = trimmed.dropFirst()
+        let digits = afterHash.prefix(while: { $0.isNumber })
+        guard !digits.isEmpty else { return (nil, trimmed) }
+        let remainder = afterHash.dropFirst(digits.count).trimmingCharacters(in: .whitespaces)
+        return (String(digits), remainder.isEmpty ? trimmed : remainder)
+    }
+
+    var body: some View {
+        let p = theme.palette
+        let slots = p.slots(for: .layout03)
+        let cardRadius = CGFloat(slots.radius ?? Double(p.radiusHero))
+        let outerInset = p.spaceCard
+        let innerRadius = max(8, p.concentricRadius(outer: cardRadius, inset: outerInset))
+        let titleColor = slots.text?.swiftUIColor ?? p.ink
+        let detailColor = slots.detail?.swiftUIColor ?? p.secondary
+        let badgeFill = slots.fill?.swiftUIColor
+        let material = slots.material ?? p.materialFloating
+        let heading = parsedHeading
+
+        HStack(spacing: p.spaceCard) {
+            ZStack {
+                RoundedRectangle(cornerRadius: innerRadius, style: .continuous)
+                    .fill(p.tile.opacity(p.reduceTransparency ? 1.0 : 0.78))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: innerRadius, style: .continuous)
+                            .strokeBorder(p.effectiveContourColor, lineWidth: p.effectiveContourWidth)
+                    }
+                    .frame(width: 60, height: 60)
+
+                if let number = heading.number {
+                    Text(number)
+                        .font(p.snapshot.common.typeNumber.swiftUIFont(
+                            sizeOverride: 32,
+                            weightOverride: .semibold,
+                            forceTabular: true
+                        ))
+                        .foregroundStyle(titleColor)
+                } else {
+                    MonitorOrientationIcon(
+                        isBuiltin: descriptor.isBuiltin,
+                        isPortrait: descriptor.isPortrait,
+                        rotationDegrees: descriptor.rotationDegrees,
+                        isActive: true,
+                        size: 24
+                    )
+                    .foregroundStyle(titleColor)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: p.spaceInline) {
+                HStack(spacing: p.spaceInline) {
+                    if heading.number != nil {
+                        MonitorOrientationIcon(
+                            isBuiltin: descriptor.isBuiltin,
+                            isPortrait: descriptor.isPortrait,
+                            rotationDegrees: descriptor.rotationDegrees,
+                            isActive: true,
+                            size: 17
+                        )
+                        .foregroundStyle(detailColor)
+                    }
+
+                    Text(heading.name)
+                        .font(p.snapshot.common.typeTitle.swiftUIFont(sizeOverride: 20, weightOverride: .semibold))
+                        .foregroundStyle(titleColor)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                }
+
+                Text(descriptor.subtitle)
+                    .font(p.snapshot.common.typeCaption.swiftUIFont(
+                        sizeOverride: 13,
+                        weightOverride: .medium,
+                        forceTabular: true
+                    ))
+                    .foregroundStyle(detailColor)
+                    .lineLimit(1)
+
+                themedStatusBadge(palette: p)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(outerInset)
+        .frame(width: size.width, height: size.height)
+        .uiThemeFloatingSurface(
+            shape: RoundedRectangle(cornerRadius: cardRadius, style: .continuous),
+            material: material,
+            isProminent: false,
+            isPressed: false,
+            isHovering: false,
+            isInteractive: false,
+            customFill: badgeFill
+        )
+        .padding(DisplayIdentifierCardView.shadowInset)
+    }
+
+    @ViewBuilder
+    private func themedStatusBadge(palette p: UIThemePaletteBridge) -> some View {
+        if let boundName = descriptor.boundMonitorName {
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 11.5, weight: .semibold))
+                Text("已绑定：\(boundName)")
+                    .font(p.snapshot.common.typeCaption.swiftUIFont(sizeOverride: 12, weightOverride: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .foregroundStyle(p.positiveText)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background { Capsule().fill(p.positiveWash) }
+        } else if let autoName = descriptor.autoMatchedMonitorName {
+            HStack(spacing: 6) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 11, weight: .semibold))
+                Text("自动匹配：\(autoName)")
+                    .font(p.snapshot.common.typeCaption.swiftUIFont(sizeOverride: 12, weightOverride: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .foregroundStyle(p.ink)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background { Capsule().fill(p.tile) }
+            .overlay { Capsule().strokeBorder(p.effectiveContourColor, lineWidth: p.effectiveContourWidth) }
+        } else if let modeLabel = descriptor.externalModeLabel {
+            HStack(spacing: 6) {
+                Image(systemName: descriptor.isAirPlay ? "airplayvideo" : (descriptor.externalModeIsHardware ? "slider.horizontal.3" : "sun.min"))
+                    .font(.system(size: 11, weight: .semibold))
+                Text(modeLabel)
+                    .font(p.snapshot.common.typeCaption.swiftUIFont(sizeOverride: 12, weightOverride: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(descriptor.externalModeIsHardware ? p.positiveText : p.secondary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background { Capsule().fill(descriptor.externalModeIsHardware ? p.positiveWash : p.tile) }
         }
     }
 }

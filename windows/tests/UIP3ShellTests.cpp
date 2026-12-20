@@ -255,13 +255,38 @@ namespace
         auto def = Policy::Parse(L"", L"", L"", L"", L"");
         REQUIRE(!def.enabled && def.batches == 0 && !def.candidate);
 
-        // MIDISPLAY_UI_NEW=1 without mask -> enabled, batches = 3 (M0 | M1)
+        // MIDISPLAY_UI_NEW=1 without mask -> enabled, batches = 7 (M0 | M1 | M2)
         auto uiNew = Policy::Parse(L"", L"", L"", L"", L"1");
-        REQUIRE(uiNew.enabled && uiNew.batches == 3u && !uiNew.candidate);
+        REQUIRE(uiNew.enabled && uiNew.batches == 7u && !uiNew.candidate);
         REQUIRE(uiNew.Permits(Page::Home, 255u));
         REQUIRE(uiNew.Permits(Page::Theme, 255u));
         REQUIRE(uiNew.Permits(Page::Display, 255u));
-        REQUIRE(!uiNew.Permits(Page::Layout, 255u));
+        REQUIRE(uiNew.Permits(Page::Layout, 255u));
+        REQUIRE(!uiNew.Permits(Page::Peer, 255u));
+
+        // Explicit mask still disables M2 (3) or M1+M2 (1) independently
+        auto m01Only = Policy::Parse(L"", L"", L"3", L"", L"1");
+        REQUIRE(m01Only.enabled && m01Only.batches == 3u);
+        REQUIRE(m01Only.Permits(Page::Display, 255u));
+        REQUIRE(!m01Only.Permits(Page::Layout, 255u));
+        auto m0Only = Policy::Parse(L"", L"", L"1", L"", L"1");
+        REQUIRE(m0Only.enabled && m0Only.batches == 1u);
+        REQUIRE(m0Only.Permits(Page::Home, 255u));
+        REQUIRE(!m0Only.Permits(Page::Display, 255u));
+        REQUIRE(!m0Only.Permits(Page::Layout, 255u));
+
+        // ControlCenterNavState migration gate: Layout migrated when Batch 2 permitted & installed; Batches 3..7 unmigrated
+        auto allBatches = Policy::Parse(L"", L"", L"255", L"1", L"1");
+        REQUIRE(UIP3Shell::ControlCenterNavState::IsMigrated(Page::Layout, uiNew, 7u));
+        REQUIRE(UIP3Shell::ControlCenterNavState::IsMigratedInP3(Page::Layout, uiNew, 7u));
+        REQUIRE(!UIP3Shell::ControlCenterNavState::IsMigrated(Page::Layout, uiNew, 3u));
+        REQUIRE(!UIP3Shell::ControlCenterNavState::IsMigrated(Page::Layout, m01Only, 7u));
+        REQUIRE(!UIP3Shell::ControlCenterNavState::IsMigrated(Page::Peer, allBatches, 255u));
+        REQUIRE(!UIP3Shell::ControlCenterNavState::IsMigrated(Page::Kvm, allBatches, 255u));
+        REQUIRE(!UIP3Shell::ControlCenterNavState::IsMigrated(Page::Files, allBatches, 255u));
+        REQUIRE(!UIP3Shell::ControlCenterNavState::IsMigrated(Page::Audio, allBatches, 255u));
+        REQUIRE(!UIP3Shell::ControlCenterNavState::IsMigrated(Page::Startup, allBatches, 255u));
+        REQUIRE(UIP3Shell::ControlCenterNavState::LegacyFallbackPane(Page::Peer) == Pane::Synergy);
 
         // MIDISPLAY_UI_NEW=1 with explicit mask & theme=1
         auto uiNewFull = Policy::Parse(L"", L"", L"255", L"1", L"1");
@@ -279,7 +304,7 @@ namespace
         // Negotiate / Decode round-trip for UI_NEW
         auto wire = Negotiate(uiNew, Hello);
         auto decoded = Decode(wire);
-        REQUIRE(decoded.enabled && decoded.batches == 3u && !decoded.candidate);
+        REQUIRE(decoded.enabled && decoded.batches == 7u && !decoded.candidate);
 
         auto wireFull = Negotiate(uiNewFull, Hello);
         auto decodedFull = Decode(wireFull);

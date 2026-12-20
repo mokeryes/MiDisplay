@@ -35,7 +35,8 @@ public:
     void OnLaunched(winrt::Microsoft::UI::Xaml::LaunchActivatedEventArgs const&);
 
 private:
-    static constexpr unsigned kP3InstalledBatchesMask = (1u << 0) | (1u << 1);
+    // P4a: Batch 0 (Shell/Home/Theme) | Batch 1 (Display) | Batch 2 (Layout) = 7. Batches 3..7 stay on legacy panes.
+    static constexpr unsigned kP3InstalledBatchesMask = (1u << 0) | (1u << 1) | (1u << 2);
 
     winrt::Microsoft::UI::Xaml::XamlTypeInfo::XamlControlsXamlMetaDataProvider m_metadataProvider;
     static LRESULT CALLBACK MessageProc(HWND, UINT, WPARAM, LPARAM);
@@ -56,6 +57,9 @@ private:
     bool MatchesCurrentTargetId(std::wstring const& id) const;
     bool SelectScreenById(std::wstring const& id);
     bool SendBrightnessByTargetId(std::wstring const& id, int value, bool isPreview);
+    bool SendSwitchDdcInputByTargetId(std::wstring const& id, uint8_t vcpOpcode, uint16_t code, uint64_t requestId);
+    void SyncOverlayThemeTokens();
+    void OpenP3LayoutFromPeer();
     void PreviewBrightnessForId(std::wstring const& id, int value);
     void OpenLegacySettingsPane(UITransition::Pane pane);
     void OpenP3ControlCenterNormal();
@@ -102,4 +106,6 @@ private:
     ULONGLONG m_p3LastPreviewTick{ 0 };
     std::wstring m_p3LastPreviewId;
     int m_p3LastPreviewValue{ -1 };
+    uint64_t m_lastOverlayThemeSequence{ 0 };
+    bool m_overlayThemeSent{ false };
 };

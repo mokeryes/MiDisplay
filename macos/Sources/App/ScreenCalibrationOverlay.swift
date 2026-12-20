@@ -2,6 +2,227 @@ import AppKit
 import CoreGraphics
 import Foundation
 
+// MARK: - P2 主题视觉令牌桥接（仅替换色彩令牌；零改动物理坐标、标尺间距与接缝命中热区）
+
+private struct CalibrationOverlayVisualPalette {
+    let terracottaEdge: NSColor
+    let terracottaGlow0: NSColor
+    let terracottaGlowClear: NSColor
+    let terracottaBracket: NSColor
+
+    let tealRailNormal: NSColor
+    let tealRailActive: NSColor
+    let tealHaloKeyline: NSColor
+    let iceCoreNormal: NSColor
+    let iceCoreActive: NSColor
+
+    let tealGlow0: NSColor
+    let tealGlow1: NSColor
+    let tealGlow2: NSColor
+    let tealGlowClear: NSColor
+
+    let tealActiveGlow0: NSColor
+    let tealActiveGlow1: NSColor
+    let tealActiveGlow2: NSColor
+
+    let rulerDarkBacking: NSColor
+    let rulerMajorNormal: NSColor
+    let rulerMajorActive: NSColor
+    let rulerMinorNormal: NSColor
+    let rulerMinorActive: NSColor
+    let rulerNumeralBacking: NSColor
+    let tStopDarkBacking: NSColor
+    let tStopNormal: NSColor
+    let tStopActive: NSColor
+
+    let handleBackingNormal: NSColor
+    let handleBackingActive: NSColor
+    let handleBorderNormal: NSColor
+    let handleBorderActive: NSColor
+    let handleInnerRim: NSColor
+    let handleChevronNormal: NSColor
+    let handleChevronActive: NSColor
+    let handleKnurlNormal: NSColor
+    let handleKnurlActive: NSColor
+
+    let guideDarkBacking: NSColor
+    let guideCoreNormal: NSColor
+    let guideCoreEmphasized: NSColor
+    let guideHaloEmphasized: NSColor
+
+    let readoutFill: NSColor
+    let readoutBorder: NSColor
+    let readoutRim: NSColor
+    let readoutDot: NSColor
+    let readoutInk: NSColor
+
+    let pillFill: NSColor
+    let pillOuterBorder: NSColor
+    let pillTopRim: NSColor
+    let pillLegendBlocked: NSColor
+    let pillLegendPassable: NSColor
+    let pillHintInk: NSColor
+    let pillDivider: NSColor
+    let pillButtonFillNormal: NSColor
+    let pillButtonFillHover: NSColor
+    let pillButtonFillPressed: NSColor
+    let pillButtonRimNormal: NSColor
+    let pillButtonRimHover: NSColor
+    let pillButtonLabel: NSColor
+
+    static let legacy = CalibrationOverlayVisualPalette(
+        terracottaEdge: NSColor(srgbRed: 166.0 / 255.0, green: 107.0 / 255.0, blue: 96.0 / 255.0, alpha: 0.72),
+        terracottaGlow0: NSColor(srgbRed: 166.0 / 255.0, green: 107.0 / 255.0, blue: 96.0 / 255.0, alpha: 0.22),
+        terracottaGlowClear: NSColor(srgbRed: 166.0 / 255.0, green: 107.0 / 255.0, blue: 96.0 / 255.0, alpha: 0.0),
+        terracottaBracket: NSColor(srgbRed: 166.0 / 255.0, green: 107.0 / 255.0, blue: 96.0 / 255.0, alpha: 0.56),
+
+        tealRailNormal: NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.96),
+        tealRailActive: NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 1.0),
+        tealHaloKeyline: NSColor(srgbRed: 8.0 / 255.0, green: 10.0 / 255.0, blue: 14.0 / 255.0, alpha: 0.45),
+        iceCoreNormal: NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.94),
+        iceCoreActive: NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.98),
+
+        tealGlow0: NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.46),
+        tealGlow1: NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.14),
+        tealGlow2: NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.035),
+        tealGlowClear: NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.0),
+
+        tealActiveGlow0: NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.58),
+        tealActiveGlow1: NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.24),
+        tealActiveGlow2: NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.06),
+
+        rulerDarkBacking: NSColor(srgbRed: 8.0 / 255.0, green: 10.0 / 255.0, blue: 14.0 / 255.0, alpha: 0.55),
+        rulerMajorNormal: NSColor(srgbRed: 232.0 / 255.0, green: 237.0 / 255.0, blue: 242.0 / 255.0, alpha: 0.78),
+        rulerMajorActive: NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.90),
+        rulerMinorNormal: NSColor(srgbRed: 232.0 / 255.0, green: 237.0 / 255.0, blue: 242.0 / 255.0, alpha: 0.44),
+        rulerMinorActive: NSColor(srgbRed: 232.0 / 255.0, green: 237.0 / 255.0, blue: 242.0 / 255.0, alpha: 0.62),
+        rulerNumeralBacking: NSColor(srgbRed: 8.0 / 255.0, green: 10.0 / 255.0, blue: 14.0 / 255.0, alpha: 0.85),
+        tStopDarkBacking: NSColor(srgbRed: 12.0 / 255.0, green: 14.0 / 255.0, blue: 18.0 / 255.0, alpha: 0.55),
+        tStopNormal: NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 1.0),
+        tStopActive: NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 1.0),
+
+        handleBackingNormal: NSColor(srgbRed: 19.0 / 255.0, green: 21.0 / 255.0, blue: 24.0 / 255.0, alpha: 0.88),
+        handleBackingActive: NSColor(srgbRed: 19.0 / 255.0, green: 21.0 / 255.0, blue: 24.0 / 255.0, alpha: 0.95),
+        handleBorderNormal: NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.82),
+        handleBorderActive: NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 0.98),
+        handleInnerRim: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.18),
+        handleChevronNormal: NSColor(srgbRed: 232.0 / 255.0, green: 237.0 / 255.0, blue: 242.0 / 255.0, alpha: 0.92),
+        handleChevronActive: NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 1.0),
+        handleKnurlNormal: NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 1.0),
+        handleKnurlActive: NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 1.0),
+
+        guideDarkBacking: NSColor(srgbRed: 10.0 / 255.0, green: 12.0 / 255.0, blue: 16.0 / 255.0, alpha: 0.68),
+        guideCoreNormal: NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.96),
+        guideCoreEmphasized: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1.0),
+        guideHaloEmphasized: NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 0.52),
+
+        readoutFill: NSColor(srgbRed: 19.0 / 255.0, green: 21.0 / 255.0, blue: 24.0 / 255.0, alpha: 0.92),
+        readoutBorder: NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.58),
+        readoutRim: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.16),
+        readoutDot: NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 1.0),
+        readoutInk: NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 1.0),
+
+        pillFill: NSColor(srgbRed: 19.0 / 255.0, green: 21.0 / 255.0, blue: 24.0 / 255.0, alpha: 0.88),
+        pillOuterBorder: NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.28),
+        pillTopRim: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.18),
+        pillLegendBlocked: NSColor(srgbRed: 166.0 / 255.0, green: 107.0 / 255.0, blue: 96.0 / 255.0, alpha: 0.85),
+        pillLegendPassable: NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 1.0),
+        pillHintInk: NSColor(srgbRed: 232.0 / 255.0, green: 237.0 / 255.0, blue: 242.0 / 255.0, alpha: 0.90),
+        pillDivider: NSColor(srgbRed: 232.0 / 255.0, green: 237.0 / 255.0, blue: 242.0 / 255.0, alpha: 0.16),
+        pillButtonFillNormal: NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.12),
+        pillButtonFillHover: NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 0.24),
+        pillButtonFillPressed: NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 0.34),
+        pillButtonRimNormal: NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.22),
+        pillButtonRimHover: NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 0.58),
+        pillButtonLabel: NSColor(srgbRed: 244.0 / 255.0, green: 248.0 / 255.0, blue: 250.0 / 255.0, alpha: 1.0)
+    )
+
+    static func from(themePalette: UIThemePaletteBridge?) -> CalibrationOverlayVisualPalette {
+        guard let themePalette else { return .legacy }
+        let slots = themePalette.slots(for: .layout05)
+        let pal = themePalette.snapshot.palette
+        let passableBase = (slots.indicator ?? pal.positive).nsColor
+        let passableBright = passableBase.blended(withFraction: 0.36, of: NSColor.white) ?? passableBase
+        let blockedBase = pal.error.nsColor
+        let darkSurface = themePalette.isDark
+            ? (slots.fill ?? pal.surface).nsColor
+            : (slots.fill ?? pal.selected).nsColor
+        let lightInk = themePalette.isDark
+            ? (slots.text ?? pal.ink).nsColor
+            : (slots.text ?? pal.onSelected).nsColor
+        let backingAlpha: CGFloat = (themePalette.reduceTransparency || themePalette.isHighContrast) ? 0.98 : 0.90
+        let hcBoost: CGFloat = themePalette.isHighContrast ? 0.14 : 0.0
+        let darkBacking = NSColor(srgbRed: 8.0 / 255.0, green: 10.0 / 255.0, blue: 14.0 / 255.0, alpha: min(0.85, 0.58 + hcBoost))
+
+        return CalibrationOverlayVisualPalette(
+            terracottaEdge: blockedBase.withAlphaComponent(min(0.95, 0.74 + hcBoost)),
+            terracottaGlow0: blockedBase.withAlphaComponent(themePalette.reduceTransparency ? 0.12 : 0.22),
+            terracottaGlowClear: blockedBase.withAlphaComponent(0.0),
+            terracottaBracket: blockedBase.withAlphaComponent(min(0.90, 0.58 + hcBoost)),
+
+            tealRailNormal: passableBase.withAlphaComponent(0.96),
+            tealRailActive: passableBright.withAlphaComponent(1.0),
+            tealHaloKeyline: darkBacking,
+            iceCoreNormal: lightInk.withAlphaComponent(0.94),
+            iceCoreActive: lightInk.withAlphaComponent(1.0),
+
+            tealGlow0: passableBase.withAlphaComponent(themePalette.reduceTransparency ? 0.24 : 0.44),
+            tealGlow1: passableBase.withAlphaComponent(themePalette.reduceTransparency ? 0.08 : 0.14),
+            tealGlow2: passableBase.withAlphaComponent(themePalette.reduceTransparency ? 0.02 : 0.035),
+            tealGlowClear: passableBase.withAlphaComponent(0.0),
+
+            tealActiveGlow0: passableBase.withAlphaComponent(themePalette.reduceTransparency ? 0.30 : 0.56),
+            tealActiveGlow1: passableBase.withAlphaComponent(themePalette.reduceTransparency ? 0.12 : 0.24),
+            tealActiveGlow2: passableBase.withAlphaComponent(themePalette.reduceTransparency ? 0.03 : 0.06),
+
+            rulerDarkBacking: darkBacking,
+            rulerMajorNormal: lightInk.withAlphaComponent(0.80),
+            rulerMajorActive: lightInk.withAlphaComponent(0.94),
+            rulerMinorNormal: lightInk.withAlphaComponent(0.46),
+            rulerMinorActive: lightInk.withAlphaComponent(0.66),
+            rulerNumeralBacking: NSColor(srgbRed: 8.0 / 255.0, green: 10.0 / 255.0, blue: 14.0 / 255.0, alpha: 0.86),
+            tStopDarkBacking: darkBacking,
+            tStopNormal: passableBright.withAlphaComponent(1.0),
+            tStopActive: lightInk.withAlphaComponent(1.0),
+
+            handleBackingNormal: darkSurface.withAlphaComponent(backingAlpha),
+            handleBackingActive: darkSurface.withAlphaComponent(min(1.0, backingAlpha + 0.06)),
+            handleBorderNormal: passableBase.withAlphaComponent(min(1.0, 0.84 + hcBoost)),
+            handleBorderActive: passableBright.withAlphaComponent(1.0),
+            handleInnerRim: pal.rim.nsColor.withAlphaComponent(0.24),
+            handleChevronNormal: lightInk.withAlphaComponent(0.92),
+            handleChevronActive: lightInk.withAlphaComponent(1.0),
+            handleKnurlNormal: passableBase.withAlphaComponent(1.0),
+            handleKnurlActive: passableBright.withAlphaComponent(1.0),
+
+            guideDarkBacking: NSColor(srgbRed: 10.0 / 255.0, green: 12.0 / 255.0, blue: 16.0 / 255.0, alpha: 0.70),
+            guideCoreNormal: lightInk.withAlphaComponent(0.96),
+            guideCoreEmphasized: lightInk.withAlphaComponent(1.0),
+            guideHaloEmphasized: passableBright.withAlphaComponent(0.52),
+
+            readoutFill: darkSurface.withAlphaComponent(min(0.98, backingAlpha + 0.04)),
+            readoutBorder: passableBase.withAlphaComponent(min(0.95, 0.62 + hcBoost)),
+            readoutRim: pal.rim.nsColor.withAlphaComponent(0.20),
+            readoutDot: passableBright.withAlphaComponent(1.0),
+            readoutInk: lightInk.withAlphaComponent(1.0),
+
+            pillFill: darkSurface.withAlphaComponent(backingAlpha),
+            pillOuterBorder: (slots.line ?? pal.rim).nsColor.withAlphaComponent(min(0.85, 0.34 + hcBoost)),
+            pillTopRim: pal.rim.nsColor.withAlphaComponent(0.22),
+            pillLegendBlocked: blockedBase.withAlphaComponent(0.88),
+            pillLegendPassable: passableBright.withAlphaComponent(1.0),
+            pillHintInk: lightInk.withAlphaComponent(0.92),
+            pillDivider: lightInk.withAlphaComponent(0.18),
+            pillButtonFillNormal: lightInk.withAlphaComponent(0.14),
+            pillButtonFillHover: passableBright.withAlphaComponent(0.26),
+            pillButtonFillPressed: passableBright.withAlphaComponent(0.36),
+            pillButtonRimNormal: lightInk.withAlphaComponent(0.26),
+            pillButtonRimHover: passableBright.withAlphaComponent(0.64),
+            pillButtonLabel: lightInk.withAlphaComponent(1.0)
+        )
+    }
+}
+
 // MARK: - 方案 C macOS 实屏校准浮层（哑光赤陶丝 + 冰川青光轨 + 物理世界对齐标尺 + 曜石游标滑块 + 双衬底光学准线 + 双色图例完成胶囊）
 
 private final class CalibrationClickThroughPanel: NSPanel {
@@ -288,53 +509,16 @@ private final class CalibrationEdgeStripView: NSView {
     private static let badgeMinSegmentPt: CGFloat = 36.0
     private static let miterOverlapEps: CGFloat = 0.35
 
-    // 方案 C 核心色板 Token（哑光赤陶 #A66B60 / 冰川青 #2AA89A / 亮冰川青 #5EEAD4 / 光学冰白 #ECFEFF / 熏黑曜石 #131518）
-    private static let terracottaEdge = NSColor(srgbRed: 166.0 / 255.0, green: 107.0 / 255.0, blue: 96.0 / 255.0, alpha: 0.72)
-    private static let terracottaGlow0 = NSColor(srgbRed: 166.0 / 255.0, green: 107.0 / 255.0, blue: 96.0 / 255.0, alpha: 0.22)
-    private static let terracottaGlowClear = NSColor(srgbRed: 166.0 / 255.0, green: 107.0 / 255.0, blue: 96.0 / 255.0, alpha: 0.0)
-    private static let terracottaBracket = NSColor(srgbRed: 166.0 / 255.0, green: 107.0 / 255.0, blue: 96.0 / 255.0, alpha: 0.56)
-
-    private static let tealRailNormal = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.96)
-    private static let tealRailActive = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 1.0)
-    private static let tealHaloKeyline = NSColor(srgbRed: 8.0 / 255.0, green: 10.0 / 255.0, blue: 14.0 / 255.0, alpha: 0.45)
-    private static let iceCoreNormal = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.94)
-    private static let iceCoreActive = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.98)
-
-    private static let tealGlow0 = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.46)
-    private static let tealGlow1 = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.14)
-    private static let tealGlow2 = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.035)
-    private static let tealGlowClear = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.0)
-
-    private static let tealActiveGlow0 = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.58)
-    private static let tealActiveGlow1 = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.24)
-    private static let tealActiveGlow2 = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.06)
-
-    // 标尺与 T 形止点色板
-    private static let rulerDarkBacking = NSColor(srgbRed: 8.0 / 255.0, green: 10.0 / 255.0, blue: 14.0 / 255.0, alpha: 0.55)
-    private static let rulerMajorNormal = NSColor(srgbRed: 232.0 / 255.0, green: 237.0 / 255.0, blue: 242.0 / 255.0, alpha: 0.78)
-    private static let rulerMajorActive = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.90)
-    private static let rulerMinorNormal = NSColor(srgbRed: 232.0 / 255.0, green: 237.0 / 255.0, blue: 242.0 / 255.0, alpha: 0.44)
-    private static let rulerMinorActive = NSColor(srgbRed: 232.0 / 255.0, green: 237.0 / 255.0, blue: 242.0 / 255.0, alpha: 0.62)
-    private static let rulerNumeralBacking = NSColor(srgbRed: 8.0 / 255.0, green: 10.0 / 255.0, blue: 14.0 / 255.0, alpha: 0.85)
-    private static let tStopDarkBacking = NSColor(srgbRed: 12.0 / 255.0, green: 14.0 / 255.0, blue: 18.0 / 255.0, alpha: 0.55)
-    private static let tStopNormal = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 1.0)
-    private static let tStopActive = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 1.0)
-
-    // 熏黑曜石游标滑块色板
-    private static let handleBackingNormal = NSColor(srgbRed: 19.0 / 255.0, green: 21.0 / 255.0, blue: 24.0 / 255.0, alpha: 0.88)
-    private static let handleBackingActive = NSColor(srgbRed: 19.0 / 255.0, green: 21.0 / 255.0, blue: 24.0 / 255.0, alpha: 0.95)
-    private static let handleBorderNormal = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.82)
-    private static let handleBorderActive = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 0.98)
-    private static let handleInnerRim = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.18)
-    private static let handleChevronNormal = NSColor(srgbRed: 232.0 / 255.0, green: 237.0 / 255.0, blue: 242.0 / 255.0, alpha: 0.92)
-    private static let handleChevronActive = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 1.0)
-    private static let handleKnurlNormal = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 1.0)
-    private static let handleKnurlActive = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 1.0)
+    // 方案 C 核心色板 Token（由 CalibrationOverlayVisualPalette 承载，nil 主题时 100% 保持原经典色值）
+    var visualPalette: CalibrationOverlayVisualPalette = .legacy {
+        didSet { needsDisplay = true }
+    }
 
     private static let rulerFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let vp = visualPalette
         ctx.clear(bounds)
         ctx.setAllowsAntialiasing(true)
         ctx.setShouldAntialias(true)
@@ -369,8 +553,8 @@ private final class CalibrationEdgeStripView: NSView {
                 // 1. 高斯感指数内晕
                 if let space = colorSpace {
                     let colors: [CGColor] = isActive
-                        ? [Self.tealActiveGlow0.cgColor, Self.tealActiveGlow1.cgColor, Self.tealActiveGlow2.cgColor, Self.tealGlowClear.cgColor]
-                        : [Self.tealGlow0.cgColor, Self.tealGlow1.cgColor, Self.tealGlow2.cgColor, Self.tealGlowClear.cgColor]
+                        ? [vp.tealActiveGlow0.cgColor, vp.tealActiveGlow1.cgColor, vp.tealActiveGlow2.cgColor, vp.tealGlowClear.cgColor]
+                        : [vp.tealGlow0.cgColor, vp.tealGlow1.cgColor, vp.tealGlow2.cgColor, vp.tealGlowClear.cgColor]
                     let locations: [CGFloat] = isActive ? [0.0, 0.28, 0.65, 1.0] : [0.0, 0.32, 0.70, 1.0]
                     if let gradient = CGGradient(
                         colorsSpace: space,
@@ -393,16 +577,16 @@ private final class CalibrationEdgeStripView: NSView {
                     railDepth: railDepth,
                     keylineDepth: Self.tealHaloKeylineThickness
                 )
-                ctx.setFillColor(Self.tealHaloKeyline.cgColor)
+                ctx.setFillColor(vp.tealHaloKeyline.cgColor)
                 ctx.fill(haloKeylineRect)
 
                 // 2. 冰川青主轨（常态 5.0pt / 悬停拖动 7.0pt）
-                ctx.setFillColor((isActive ? Self.tealRailActive : Self.tealRailNormal).cgColor)
+                ctx.setFillColor((isActive ? vp.tealRailActive : vp.tealRailNormal).cgColor)
                 ctx.fill(segRailRect)
 
                 // 3. 主轨中央光学冰白亮芯（常态 1.5pt / 激活 1.8pt）
                 let coreRect = centeredFilamentRect(edge: edge, start: start, length: length, railDepth: railDepth, coreDepth: coreDepth)
-                ctx.setFillColor((isActive ? Self.iceCoreActive : Self.iceCoreNormal).cgColor)
+                ctx.setFillColor((isActive ? vp.iceCoreActive : vp.iceCoreNormal).cgColor)
                 ctx.fill(coreRect)
             } else {
                 // 不可通行边：16.0pt 暖暗内晕 + 3.0pt 哑光赤陶实细边
@@ -412,7 +596,7 @@ private final class CalibrationEdgeStripView: NSView {
                 if let space = colorSpace,
                    let gradient = CGGradient(
                        colorsSpace: space,
-                       colors: [Self.terracottaGlow0.cgColor, Self.terracottaGlowClear.cgColor] as CFArray,
+                       colors: [vp.terracottaGlow0.cgColor, vp.terracottaGlowClear.cgColor] as CFArray,
                        locations: [0.0, 1.0]
                    ) {
                     let (gradStart, gradEnd) = gradientPoints(for: edge, in: segGlowRect)
@@ -422,7 +606,7 @@ private final class CalibrationEdgeStripView: NSView {
                     ctx.restoreGState()
                 }
 
-                ctx.setFillColor(Self.terracottaEdge.cgColor)
+                ctx.setFillColor(vp.terracottaEdge.cgColor)
                 ctx.fill(segEdgeRect)
             }
         }
@@ -607,7 +791,7 @@ private final class CalibrationEdgeStripView: NSView {
         guard w > inset * 2.0 + arm, h > inset + arm else { return }
 
         ctx.saveGState()
-        ctx.setStrokeColor(Self.terracottaBracket.cgColor)
+        ctx.setStrokeColor(visualPalette.terracottaBracket.cgColor)
         ctx.setLineWidth(Self.cornerBracketLineWidth)
         ctx.setLineCap(.square)
 
@@ -659,15 +843,15 @@ private final class CalibrationEdgeStripView: NSView {
         let h = bounds.height
         let baseOffset = railDepth + 1.0
         let mid = (start + end) * 0.5
-        let majorColor = active ? Self.rulerMajorActive : Self.rulerMajorNormal
-        let minorColor = active ? Self.rulerMinorActive : Self.rulerMinorNormal
+        let majorColor = active ? visualPalette.rulerMajorActive : visualPalette.rulerMajorNormal
+        let minorColor = active ? visualPalette.rulerMinorActive : visualPalette.rulerMinorNormal
         let numeralAttrs: [NSAttributedString.Key: Any] = [
             .font: Self.rulerFont,
             .foregroundColor: majorColor,
         ]
         let backingNumeralAttrs: [NSAttributedString.Key: Any] = [
             .font: Self.rulerFont,
-            .foregroundColor: Self.rulerNumeralBacking,
+            .foregroundColor: visualPalette.rulerNumeralBacking,
         ]
 
         ctx.saveGState()
@@ -700,7 +884,7 @@ private final class CalibrationEdgeStripView: NSView {
                 }
 
                 // 暗衬底（#080A0E @ 0.55，线宽 +1.0pt）
-                ctx.setStrokeColor(Self.rulerDarkBacking.cgColor)
+                ctx.setStrokeColor(visualPalette.rulerDarkBacking.cgColor)
                 ctx.setLineWidth(tickWidth + 1.0)
                 ctx.move(to: p0)
                 ctx.addLine(to: p1)
@@ -795,7 +979,7 @@ private final class CalibrationEdgeStripView: NSView {
             }
 
             // 暗衬底 3.2pt
-            ctx.setStrokeColor(Self.tStopDarkBacking.cgColor)
+            ctx.setStrokeColor(visualPalette.tStopDarkBacking.cgColor)
             ctx.setLineWidth(3.2)
             ctx.move(to: stemStart)
             ctx.addLine(to: stemEnd)
@@ -804,7 +988,7 @@ private final class CalibrationEdgeStripView: NSView {
             ctx.strokePath()
 
             // 冰川青亮丝 1.5pt
-            ctx.setStrokeColor((active ? Self.tStopActive : Self.tStopNormal).cgColor)
+            ctx.setStrokeColor((active ? visualPalette.tStopActive : visualPalette.tStopNormal).cgColor)
             ctx.setLineWidth(1.5)
             ctx.move(to: stemStart)
             ctx.addLine(to: stemEnd)
@@ -875,13 +1059,13 @@ private final class CalibrationEdgeStripView: NSView {
         ctx.saveGState()
         ctx.setShadow(offset: CGSize(width: 0, height: 2), blur: 8.0 * scale, color: NSColor.black.withAlphaComponent(0.42).cgColor)
         ctx.addPath(pillPath)
-        ctx.setFillColor((highlighted ? Self.handleBackingActive : Self.handleBackingNormal).cgColor)
+        ctx.setFillColor((highlighted ? visualPalette.handleBackingActive : visualPalette.handleBackingNormal).cgColor)
         ctx.fillPath()
         ctx.restoreGState()
 
         // 2. 冰川青外描边（常态 #2AA89A @ 0.82 线宽 1.5；激活 #5EEAD4 @ 0.98 线宽 2.0）
         ctx.addPath(pillPath)
-        ctx.setStrokeColor((highlighted ? Self.handleBorderActive : Self.handleBorderNormal).cgColor)
+        ctx.setStrokeColor((highlighted ? visualPalette.handleBorderActive : visualPalette.handleBorderNormal).cgColor)
         ctx.setLineWidth(borderWidth)
         ctx.strokePath()
 
@@ -892,7 +1076,7 @@ private final class CalibrationEdgeStripView: NSView {
             let innerRadius = min(innerRect.width, innerRect.height) * 0.5
             let innerPath = CGPath(roundedRect: innerRect, cornerWidth: innerRadius, cornerHeight: innerRadius, transform: nil)
             ctx.addPath(innerPath)
-            ctx.setStrokeColor(Self.handleInnerRim.cgColor)
+            ctx.setStrokeColor(visualPalette.handleInnerRim.cgColor)
             ctx.setLineWidth(max(0.75, 1.0 * scale))
             ctx.strokePath()
         }
@@ -901,7 +1085,7 @@ private final class CalibrationEdgeStripView: NSView {
         let cy = badgeRect.midY
 
         // 4. 双翼纤细 chevron（竖缝 ⌃/⌄，横缝 ‹/›，线宽 2.2pt，激活向外舒张 1.5pt）
-        ctx.setStrokeColor((highlighted ? Self.handleChevronActive : Self.handleChevronNormal).cgColor)
+        ctx.setStrokeColor((highlighted ? visualPalette.handleChevronActive : visualPalette.handleChevronNormal).cgColor)
         ctx.setLineWidth(2.2 * scale)
         ctx.setLineCap(.round)
         ctx.setLineJoin(.round)
@@ -936,7 +1120,7 @@ private final class CalibrationEdgeStripView: NSView {
         ctx.strokePath()
 
         // 5. 中央 3 道精密防滑滚花短线（长 12pt，间距 4.5pt，线宽 1.6pt，冰川青）
-        ctx.setStrokeColor((highlighted ? Self.handleKnurlActive : Self.handleKnurlNormal).cgColor)
+        ctx.setStrokeColor((highlighted ? visualPalette.handleKnurlActive : visualPalette.handleKnurlNormal).cgColor)
         ctx.setLineWidth(1.6 * scale)
         ctx.setLineCap(.round)
 
@@ -972,10 +1156,9 @@ private final class CalibrationGuideLineView: NSView {
 
     override var isOpaque: Bool { false }
 
-    private static let darkBacking = NSColor(srgbRed: 10.0 / 255.0, green: 12.0 / 255.0, blue: 16.0 / 255.0, alpha: 0.68)
-    private static let iceCoreNormal = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.96)
-    private static let iceCoreEmphasized = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
-    private static let tealHaloEmphasized = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 0.52)
+    var visualPalette: CalibrationOverlayVisualPalette = .legacy {
+        didSet { needsDisplay = true }
+    }
 
     init(frame: NSRect, isHorizontal: Bool) {
         self.isHorizontal = isHorizontal
@@ -992,6 +1175,7 @@ private final class CalibrationGuideLineView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let vp = visualPalette
         ctx.clear(bounds)
 
         // 两侧各 1.2pt 熏黑暗衬 (#0A0C10 @ 0.68) 包裹中央 1.2pt 光学冰白核心 (#ECFEFF @ 0.96)
@@ -1003,31 +1187,31 @@ private final class CalibrationGuideLineView: NSView {
             let centerY = bounds.height * 0.5
             let coreMinY = centerY - coreThickness * 0.5
 
-            ctx.setFillColor(Self.darkBacking.cgColor)
+            ctx.setFillColor(vp.guideDarkBacking.cgColor)
             ctx.fill(CGRect(x: 0, y: coreMinY - backingThickness, width: bounds.width, height: backingThickness))
             ctx.fill(CGRect(x: 0, y: coreMinY + coreThickness, width: bounds.width, height: backingThickness))
 
             if isEmphasized {
-                ctx.setFillColor(Self.tealHaloEmphasized.cgColor)
+                ctx.setFillColor(vp.guideHaloEmphasized.cgColor)
                 ctx.fill(CGRect(x: 0, y: centerY - haloThickness * 0.5, width: bounds.width, height: haloThickness))
             }
 
-            ctx.setFillColor((isEmphasized ? Self.iceCoreEmphasized : Self.iceCoreNormal).cgColor)
+            ctx.setFillColor((isEmphasized ? vp.guideCoreEmphasized : vp.guideCoreNormal).cgColor)
             ctx.fill(CGRect(x: 0, y: coreMinY, width: bounds.width, height: coreThickness))
         } else {
             let centerX = bounds.width * 0.5
             let coreMinX = centerX - coreThickness * 0.5
 
-            ctx.setFillColor(Self.darkBacking.cgColor)
+            ctx.setFillColor(vp.guideDarkBacking.cgColor)
             ctx.fill(CGRect(x: coreMinX - backingThickness, y: 0, width: backingThickness, height: bounds.height))
             ctx.fill(CGRect(x: coreMinX + coreThickness, y: 0, width: backingThickness, height: bounds.height))
 
             if isEmphasized {
-                ctx.setFillColor(Self.tealHaloEmphasized.cgColor)
+                ctx.setFillColor(vp.guideHaloEmphasized.cgColor)
                 ctx.fill(CGRect(x: centerX - haloThickness * 0.5, y: 0, width: haloThickness, height: bounds.height))
             }
 
-            ctx.setFillColor((isEmphasized ? Self.iceCoreEmphasized : Self.iceCoreNormal).cgColor)
+            ctx.setFillColor((isEmphasized ? vp.guideCoreEmphasized : vp.guideCoreNormal).cgColor)
             ctx.fill(CGRect(x: coreMinX, y: 0, width: coreThickness, height: bounds.height))
         }
     }
@@ -1061,24 +1245,22 @@ private final class CalibrationDragReadoutView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    private static let obsidianFill = NSColor(srgbRed: 19.0 / 255.0, green: 21.0 / 255.0, blue: 24.0 / 255.0, alpha: 0.92)
-    private static let tealBorder = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.58)
-    private static let specularRim = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.16)
-    private static let statusDotColor = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 1.0)
-    private static let inkIce = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 1.0)
+    var visualPalette: CalibrationOverlayVisualPalette = .legacy {
+        didSet { needsDisplay = true }
+    }
 
     private static let dotDiameter: CGFloat = 6.0
     private static let dotGap: CGFloat = 7.0
 
-    private static var textAttributes: [NSAttributedString.Key: Any] {
+    private var textAttributes: [NSAttributedString.Key: Any] {
         [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 14.0, weight: .semibold),
-            .foregroundColor: inkIce,
+            .foregroundColor: visualPalette.readoutInk,
         ]
     }
 
     func preferredSize() -> NSSize {
-        let size = (text as NSString).size(withAttributes: Self.textAttributes)
+        let size = (text as NSString).size(withAttributes: textAttributes)
         let pillW = ceil(max(86.0, 12.0 + Self.dotDiameter + Self.dotGap + size.width + 13.0))
         return NSSize(
             width: pillW + Self.shadowInset * 2.0,
@@ -1088,6 +1270,7 @@ private final class CalibrationDragReadoutView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let vp = visualPalette
         ctx.clear(bounds)
         ctx.setAllowsAntialiasing(true)
         ctx.setShouldAntialias(true)
@@ -1100,13 +1283,13 @@ private final class CalibrationDragReadoutView: NSView {
         ctx.saveGState()
         ctx.setShadow(offset: CGSize(width: 0, height: -2), blur: 6, color: NSColor.black.withAlphaComponent(0.36).cgColor)
         ctx.addPath(path)
-        ctx.setFillColor(Self.obsidianFill.cgColor)
+        ctx.setFillColor(vp.readoutFill.cgColor)
         ctx.fillPath()
         ctx.restoreGState()
 
         // 2. 1.0pt 冰川青微亮描边（#2AA89A @ 0.58）
         ctx.addPath(path)
-        ctx.setStrokeColor(Self.tealBorder.cgColor)
+        ctx.setStrokeColor(vp.readoutBorder.cgColor)
         ctx.setLineWidth(1.0)
         ctx.strokePath()
 
@@ -1119,12 +1302,12 @@ private final class CalibrationDragReadoutView: NSView {
             transform: nil
         )
         ctx.addPath(innerPath)
-        ctx.setStrokeColor(Self.specularRim.cgColor)
+        ctx.setStrokeColor(vp.readoutRim.cgColor)
         ctx.setLineWidth(0.75)
         ctx.strokePath()
 
         // 4. 左侧 6pt 冰川青状态微圆点 + 右侧等宽数字 ±N mm
-        let attrStr = NSAttributedString(string: text, attributes: Self.textAttributes)
+        let attrStr = NSAttributedString(string: text, attributes: textAttributes)
         let strSize = attrStr.size()
         let contentWidth = Self.dotDiameter + Self.dotGap + strSize.width
         let startX = pillRect.midX - contentWidth * 0.5
@@ -1136,8 +1319,8 @@ private final class CalibrationDragReadoutView: NSView {
             height: Self.dotDiameter
         )
         ctx.saveGState()
-        ctx.setShadow(offset: .zero, blur: 4.0, color: Self.statusDotColor.withAlphaComponent(0.55).cgColor)
-        ctx.setFillColor(Self.statusDotColor.cgColor)
+        ctx.setShadow(offset: .zero, blur: 4.0, color: vp.readoutDot.withAlphaComponent(0.55).cgColor)
+        ctx.setFillColor(vp.readoutDot.cgColor)
         ctx.fillEllipse(in: dotRect)
         ctx.restoreGState()
 
@@ -1190,34 +1373,21 @@ private final class CalibrationDonePillView: NSView {
     private static let hintText = "可跨接缝 · 拖动滑块对齐"
     private static let doneText = "完成"
 
-    // 方案 C 熏黑曜石 + 双色图例色板
-    private static let obsidianFill = NSColor(srgbRed: 19.0 / 255.0, green: 21.0 / 255.0, blue: 24.0 / 255.0, alpha: 0.88)
-    private static let outerIceBorder = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.28)
-    private static let topSpecularRim = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.18)
-    private static let legendTerracotta = NSColor(srgbRed: 166.0 / 255.0, green: 107.0 / 255.0, blue: 96.0 / 255.0, alpha: 0.85)
-    private static let legendTeal = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 1.0)
-    private static let hintInk = NSColor(srgbRed: 232.0 / 255.0, green: 237.0 / 255.0, blue: 242.0 / 255.0, alpha: 0.90)
-    private static let dividerColor = NSColor(srgbRed: 232.0 / 255.0, green: 237.0 / 255.0, blue: 242.0 / 255.0, alpha: 0.16)
+    var visualPalette: CalibrationOverlayVisualPalette = .legacy {
+        didSet { needsDisplay = true }
+    }
 
-    // 右侧「完成」胶囊按钮色板
-    private static let buttonFillNormal = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.12)
-    private static let buttonFillHover = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 0.24)
-    private static let buttonFillPressed = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 0.34)
-    private static let buttonRimNormal = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.22)
-    private static let buttonRimHover = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 0.58)
-    private static let buttonLabelColor = NSColor(srgbRed: 244.0 / 255.0, green: 248.0 / 255.0, blue: 250.0 / 255.0, alpha: 1.0)
-
-    private static var hintAttributes: [NSAttributedString.Key: Any] {
+    private var hintAttributes: [NSAttributedString.Key: Any] {
         [
             .font: NSFont.systemFont(ofSize: 12.5, weight: .medium),
-            .foregroundColor: hintInk,
+            .foregroundColor: visualPalette.pillHintInk,
         ]
     }
 
-    private static var buttonAttributes: [NSAttributedString.Key: Any] {
+    private var buttonAttributes: [NSAttributedString.Key: Any] {
         [
             .font: NSFont.systemFont(ofSize: 12.5, weight: .semibold),
-            .foregroundColor: buttonLabelColor,
+            .foregroundColor: visualPalette.pillButtonLabel,
         ]
     }
 
@@ -1229,7 +1399,7 @@ private final class CalibrationDonePillView: NSView {
     private let buttonHeight: CGFloat = 28.0
 
     func preferredSize() -> NSSize {
-        let hintSize = (Self.hintText as NSString).size(withAttributes: Self.hintAttributes)
+        let hintSize = (Self.hintText as NSString).size(withAttributes: hintAttributes)
         let pillWidth = ceil(15.0 + dotDiameter + dotGap + dotDiameter + 8.0 + hintSize.width + 12.0 + 1.0 + 10.0 + buttonWidth + 7.0)
         return NSSize(
             width: pillWidth + outerShadowInset * 2.0,
@@ -1300,6 +1470,7 @@ private final class CalibrationDonePillView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let vp = visualPalette
         ctx.clear(bounds)
         ctx.setAllowsAntialiasing(true)
         ctx.setShouldAntialias(true)
@@ -1312,13 +1483,13 @@ private final class CalibrationDonePillView: NSView {
         ctx.saveGState()
         ctx.setShadow(offset: CGSize(width: 0, height: -4), blur: 12, color: NSColor.black.withAlphaComponent(0.40).cgColor)
         ctx.addPath(pillPath)
-        ctx.setFillColor(Self.obsidianFill.cgColor)
+        ctx.setFillColor(vp.pillFill.cgColor)
         ctx.fillPath()
         ctx.restoreGState()
 
         // 2. 1.0pt 冰白柔边（#ECFEFF @ 0.28，暗壁纸下高可见度）
         ctx.addPath(pillPath)
-        ctx.setStrokeColor(Self.outerIceBorder.cgColor)
+        ctx.setStrokeColor(vp.pillOuterBorder.cgColor)
         ctx.setLineWidth(1.0)
         ctx.strokePath()
 
@@ -1333,7 +1504,7 @@ private final class CalibrationDonePillView: NSView {
             transform: nil
         )
         ctx.addPath(innerRimPath)
-        ctx.setStrokeColor(Self.topSpecularRim.cgColor)
+        ctx.setStrokeColor(vp.pillTopRim.cgColor)
         ctx.setLineWidth(0.85)
         ctx.strokePath()
         ctx.restoreGState()
@@ -1341,18 +1512,18 @@ private final class CalibrationDonePillView: NSView {
         // 4. 左侧双色图例微圆点（哑光赤陶 #A66B60 @ 0.85 + 冰川青 #5EEAD4）
         let dot1X = pill.minX + 15.0
         let dotY = pill.midY - dotDiameter * 0.5
-        ctx.setFillColor(Self.legendTerracotta.cgColor)
+        ctx.setFillColor(vp.pillLegendBlocked.cgColor)
         ctx.fillEllipse(in: CGRect(x: dot1X, y: dotY, width: dotDiameter, height: dotDiameter))
 
         let dot2X = dot1X + dotDiameter + dotGap
         ctx.saveGState()
-        ctx.setShadow(offset: .zero, blur: 4.0, color: Self.legendTeal.withAlphaComponent(0.60).cgColor)
-        ctx.setFillColor(Self.legendTeal.cgColor)
+        ctx.setShadow(offset: .zero, blur: 4.0, color: vp.pillLegendPassable.withAlphaComponent(0.60).cgColor)
+        ctx.setFillColor(vp.pillLegendPassable.cgColor)
         ctx.fillEllipse(in: CGRect(x: dot2X, y: dotY, width: dotDiameter, height: dotDiameter))
         ctx.restoreGState()
 
         // 5. 提示文案（可跨接缝 · 拖动滑块对齐）
-        let hintAttr = NSAttributedString(string: Self.hintText, attributes: Self.hintAttributes)
+        let hintAttr = NSAttributedString(string: Self.hintText, attributes: hintAttributes)
         let hintSize = hintAttr.size()
         let hintX = dot2X + dotDiameter + 8.0
         let hintOrigin = CGPoint(
@@ -1363,7 +1534,7 @@ private final class CalibrationDonePillView: NSView {
 
         // 6. 1pt × 16pt 竖向分割线（#E8EDF2 @ 0.16）
         let dividerX = floor(hintX + hintSize.width + 12.0) + 0.5
-        ctx.setFillColor(Self.dividerColor.cgColor)
+        ctx.setFillColor(vp.pillDivider.cgColor)
         ctx.fill(CGRect(x: dividerX - 0.5, y: pill.midY - 8.0, width: 1.0, height: 16.0))
 
         // 7. 右侧「完成」胶囊按钮
@@ -1371,11 +1542,11 @@ private final class CalibrationDonePillView: NSView {
         let btnPath = CGPath(roundedRect: btn, cornerWidth: btn.height * 0.5, cornerHeight: btn.height * 0.5, transform: nil)
         let btnFill: NSColor
         if isButtonPressed {
-            btnFill = Self.buttonFillPressed
+            btnFill = vp.pillButtonFillPressed
         } else if isButtonHovered {
-            btnFill = Self.buttonFillHover
+            btnFill = vp.pillButtonFillHover
         } else {
-            btnFill = Self.buttonFillNormal
+            btnFill = vp.pillButtonFillNormal
         }
         ctx.addPath(btnPath)
         ctx.setFillColor(btnFill.cgColor)
@@ -1389,11 +1560,11 @@ private final class CalibrationDonePillView: NSView {
             transform: nil
         )
         ctx.addPath(btnInnerPath)
-        ctx.setStrokeColor((isButtonHovered ? Self.buttonRimHover : Self.buttonRimNormal).cgColor)
+        ctx.setStrokeColor((isButtonHovered ? vp.pillButtonRimHover : vp.pillButtonRimNormal).cgColor)
         ctx.setLineWidth(1.0)
         ctx.strokePath()
 
-        let doneAttr = NSAttributedString(string: Self.doneText, attributes: Self.buttonAttributes)
+        let doneAttr = NSAttributedString(string: Self.doneText, attributes: buttonAttributes)
         let doneSize = doneAttr.size()
         let doneOrigin = CGPoint(
             x: btn.midX - doneSize.width * 0.5,
@@ -1412,6 +1583,43 @@ final class ScreenCalibrationOverlayController {
     static let dragReadoutEdgeInsetPt: CGFloat = 86.0
     static let donePillPhysicalTopInsetPt: CGFloat = 84.0
     static let donePillVisibleTopInsetPt: CGFloat = 24.0
+
+    private final class WeakOverlayBox {
+        weak var value: ScreenCalibrationOverlayController?
+        init(_ value: ScreenCalibrationOverlayController) { self.value = value }
+    }
+
+    private static var liveInstances: [WeakOverlayBox] = []
+
+    /// 新版 UI 启用时由 `UITransitionAdapter` 推送当前 P2 主题快照（仅同步视觉色板，零改动物理坐标/刻度/命中热区）。
+    /// 经典模式下保持 `nil`，100% 保持原经典视觉。
+    static var activeThemePalette: UIThemePaletteBridge? = nil {
+        didSet {
+            liveInstances.removeAll { $0.value == nil }
+            let resolved = CalibrationOverlayVisualPalette.from(themePalette: activeThemePalette)
+            for box in liveInstances {
+                box.value?.applyVisualPalette(resolved)
+            }
+        }
+    }
+
+    private var currentVisualPalette: CalibrationOverlayVisualPalette {
+        CalibrationOverlayVisualPalette.from(themePalette: Self.activeThemePalette)
+    }
+
+    private func applyVisualPalette(_ palette: CalibrationOverlayVisualPalette) {
+        for (_, pool) in borderPools {
+            for (_, pair) in pool.panels {
+                pair.view.visualPalette = palette
+            }
+        }
+        for (_, pool) in guidePools {
+            pool.horizontalView.visualPalette = palette
+            pool.verticalView.visualPalette = palette
+        }
+        dragReadoutView?.visualPalette = palette
+        donePillView?.visualPalette = palette
+    }
 
     @MainActor
     private final class DisplayBorderPool {
@@ -1507,6 +1715,8 @@ final class ScreenCalibrationOverlayController {
     private var draggingSeamId: String?
 
     init() {
+        Self.liveInstances.removeAll { $0.value == nil }
+        Self.liveInstances.append(WeakOverlayBox(self))
         refreshMainDisplayHeight()
         screenParametersObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
@@ -1522,6 +1732,9 @@ final class ScreenCalibrationOverlayController {
     deinit {
         if let obs = screenParametersObserver {
             NotificationCenter.default.removeObserver(obs)
+        }
+        Task { @MainActor in
+            Self.liveInstances.removeAll { $0.value == nil }
         }
     }
 
@@ -1636,6 +1849,7 @@ final class ScreenCalibrationOverlayController {
                     mmPerLogicalPt = 0.0
                 }
 
+                entry.view.visualPalette = currentVisualPalette
                 entry.view.renderState = CalibrationEdgeStripView.RenderState(
                     edge: edge,
                     segments: segments,
@@ -1753,6 +1967,8 @@ final class ScreenCalibrationOverlayController {
                 guidePools[disp.displayKey] = created
                 return created
             }()
+            pool.horizontalView.visualPalette = currentVisualPalette
+            pool.verticalView.visualPalette = currentVisualPalette
 
             let logicalPt = PeerLayoutEngine.physicalMmToLogicalPoint(
                 display: disp,
@@ -1853,6 +2069,7 @@ final class ScreenCalibrationOverlayController {
             dragReadoutView = view
         }
         guard let panel = dragReadoutPanel, let view = dragReadoutView else { return }
+        view.visualPalette = currentVisualPalette
         view.text = formatted
         let size = view.preferredSize()
         let sizeChanged = panel.frame.size != size
@@ -1941,6 +2158,7 @@ final class ScreenCalibrationOverlayController {
         }
 
         guard let panel = donePillPanel, let view = donePillView else { return }
+        view.visualPalette = currentVisualPalette
         let size = view.preferredSize()
         if panel.frame.size != size {
             panel.setContentSize(size)

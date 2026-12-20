@@ -128,6 +128,8 @@ void App::OnLaunched(LaunchActivatedEventArgs const&)
     m_endpoint = CreateWindowExW(0, wc.lpszClassName, nullptr, 0, 0, 0, 0, 0,
         HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
     if (!m_endpoint) throw_last_error();
+    m_overlayThemeSent = false;
+    m_lastOverlayThemeSequence = 0;
     SetWindowLongPtrW(m_endpoint, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
     Resources().MergedDictionaries().Append(Controls::XamlControlsResources());
 
@@ -163,8 +165,8 @@ void App::OnLaunched(LaunchActivatedEventArgs const&)
 
 void App::RegisterP3Presenters()
 {
-    // Register ONLY Batch 0 (Home, Theme) and Batch 1 (Display).
-    // Batches 2..7 remain unregistered so m_presenters.Present(...) falls back cleanly to legacy SettingsWindow!
+    // Register Batch 0 (Home, Theme), Batch 1 (Display) and Batch 2 (Layout).
+    // Batches 3..7 remain unregistered so m_presenters.Present(...) falls back cleanly to legacy SettingsWindow!
     auto syncNavForPresenter = [this](UITransition::Route const& route, UITransition::Summary const& summary) {
         if (m_isHistoryStep)
         {
@@ -205,6 +207,19 @@ void App::RegisterP3Presenters()
             SelectScreenById(route.object);
             summary = m_transition ? m_transition->State() : ProjectCurrentSummary();
         }
+        auto const revision = m_transition ? m_transition->Revision() : 0u;
+        syncNavForPresenter(route, summary);
+        m_p3ControlCenter->PresentRoute(m_p3NavState.CurrentRoute(), summary, revision);
+        return true;
+    });
+
+    // Batch 2: Page::Layout (排列与校准). A stale / missing route.object is already normalized by
+    // UITransition::Store and ControlCenterNavState (notice + list fallback), never guessed here.
+    m_presenters.Register(2, [this, syncNavForPresenter](UITransition::Route const& route) {
+        if (m_p3QuickPanel && m_p3QuickPanel->IsVisible()) m_p3QuickPanel->HidePanel();
+        if (m_p3ContextMenu && m_p3ContextMenu->IsVisible()) m_p3ContextMenu->HideMenu();
+        EnsureP3ControlCenter();
+        auto const summary = m_transition ? m_transition->State() : ProjectCurrentSummary();
         auto const revision = m_transition ? m_transition->Revision() : 0u;
         syncNavForPresenter(route, summary);
         m_p3ControlCenter->PresentRoute(m_p3NavState.CurrentRoute(), summary, revision);
@@ -278,7 +293,14 @@ void App::EnsureP3ControlCenter()
     cbs.previewBrightness = [this](std::wstring const& id, int value) { PreviewBrightnessForId(id, value); };
     cbs.postCommand = [this](Command cmd, int value) { PostCommand(cmd, value); };
     cbs.returnToQuickPanel = [this] { Show(View::Panel); };
-    cbs.openLegacyMonitorsPane = [this] { OpenLegacySettingsPane(UITransition::Pane::Monitors); };
+    cbs.notifyDeviceChanged = [this] { Request(UINT(Command::DeviceChanged)); };
+    cbs.switchDdcInputByTarget = [this](std::wstring const& id, uint8_t opcode, uint16_t code, uint64_t requestId) {
+        return SendSwitchDdcInputByTargetId(id, opcode, code, requestId);
+    };
+    cbs.applyLayout = [this](PeerApplyLayoutPayload const& payload) {
+        return SendCopyData(PeerApplyLayoutId, &payload, sizeof(payload));
+    };
+    cbs.openLayoutFromPeer = [this] { OpenP3LayoutFromPeer(); };
     cbs.isPageMigrated = [this](UITransition::Page p) {
         return m_policy.Permits(p, kP3InstalledBatchesMask);
     };
@@ -393,6 +415,88 @@ bool App::SendBrightnessByTargetId(std::wstring const& id, int value, bool isPre
     payload.value = value;
     payload.isPreview = isPreview;
     return SendCopyData(TrayProtocol::SetBrightnessByTargetId, &payload, sizeof(payload));
+}
+
+bool App::SendSwitchDdcInputByTargetId(std::wstring const& id, uint8_t vcpOpcode, uint16_t code, uint64_t requestId)
+{
+    if (id.empty()) return false;
+    TrayProtocol::SwitchDdcInputByTargetPayload payload{};
+    if (id.size() >= std::size(payload.targetId)) return false;
+    std::memcpy(payload.targetId, id.data(), id.size() * sizeof(wchar_t));
+    payload.targetId[id.size()] = L'\0';
+    payload.vcpOpcode = vcpOpcode;
+    payload.code = code;
+    payload.requestId = requestId;
+    payload.isTrial = 1; // G01：UI 侧仅 SafePortLearningController 试切走 SwitchDdcInputByTargetId
+    return SendCopyData(TrayProtocol::SwitchDdcInputByTargetId, &payload, sizeof(payload));
+}
+
+void App::SyncOverlayThemeTokens()
+{
+    // Forward ONLY 4 pure-visual ARGB tokens (accent / surface / ink / line) to the tray-hosted real-screen
+    // calibration overlay. The overlay is a smoked dark floating layer, so surface is always the DARK tone
+    // and ink / accent the LIGHT tone regardless of light/dark appearance. Disabled under high contrast.
+    if (!IsP3ShellActive() || !m_p3ThemeRuntime)
+    {
+        if (m_overlayThemeSent && m_tray && IsWindow(m_tray) && m_endpoint)
+        {
+            TrayProtocol::OverlayThemeTokensPayload clearPayload{};
+            clearPayload.active = false;
+            SendCopyData(TrayProtocol::SetOverlayThemeTokensId, &clearPayload, sizeof(clearPayload));
+        }
+        m_overlayThemeSent = false;
+        m_lastOverlayThemeSequence = 0;
+        return;
+    }
+    if (!m_tray || !IsWindow(m_tray))
+    {
+        m_overlayThemeSent = false;
+        m_lastOverlayThemeSequence = 0;
+        return;
+    }
+    static HWND s_lastOverlayTray = nullptr;
+    if (s_lastOverlayTray != m_tray)
+    {
+        m_overlayThemeSent = false;
+        m_lastOverlayThemeSequence = 0;
+    }
+    auto const& snap = m_p3ThemeRuntime->Snapshot();
+    if (m_overlayThemeSent && snap.sequence == m_lastOverlayThemeSequence) return;
+
+    bool const dark = (snap.effectiveMode == UITheme::ResolvedMode::Dark);
+    bool const useTokens = !snap.environment.highContrast;
+    auto const surfaceTok = snap.tokens.Color("color.surface");
+    auto const inkTok = snap.tokens.Color("color.ink");
+    auto const lineTok = snap.tokens.Color("color.line");
+    auto const darkTone = dark ? surfaceTok : inkTok;
+    auto const lightTone = dark ? inkTok : surfaceTok;
+
+    TrayProtocol::OverlayThemeTokensPayload payload{};
+    payload.active = useTokens;
+    payload.accentArgb = lightTone.WithAlpha(0xFF).ToArgb32();
+    payload.surfaceArgb = darkTone.WithAlpha(0xFF).ToArgb32();
+    payload.inkArgb = lightTone.WithAlpha(0xFF).ToArgb32();
+    payload.lineArgb = lineTok.WithAlpha(0xFF).ToArgb32();
+    if (SendCopyData(TrayProtocol::SetOverlayThemeTokensId, &payload, sizeof(payload)))
+    {
+        m_overlayThemeSent = true;
+        m_lastOverlayThemeSequence = snap.sequence;
+        s_lastOverlayTray = m_tray;
+    }
+}
+
+void App::OpenP3LayoutFromPeer()
+{
+    // L09: Peer / Synergy context -> Layout, preserving the source for Return-to-Source.
+    auto const summary = m_transition ? m_transition->State() : ProjectCurrentSummary();
+    std::wstring peerHostId;
+    for (char const ch : m_state.peerHostId)
+    {
+        if (ch == '\0') break;
+        peerHostId.push_back(static_cast<wchar_t>(static_cast<unsigned char>(ch)));
+    }
+    auto const resolved = m_p3NavState.OpenLayoutFromPeer(summary, std::move(peerHostId));
+    DispatchUI({ UITransition::Kind::Open, resolved });
 }
 
 void App::PreviewBrightnessForId(std::wstring const& id, int value)
@@ -577,6 +681,15 @@ void App::RequestExit()
     if (m_hud) m_hud->HideImmediately();
     if (m_transferCapsule) m_transferCapsule->HideImmediately();
 
+    if (m_overlayThemeSent && m_tray && IsWindow(m_tray) && m_endpoint)
+    {
+        TrayProtocol::OverlayThemeTokensPayload clearPayload{};
+        clearPayload.active = false;
+        SendCopyData(TrayProtocol::SetOverlayThemeTokensId, &clearPayload, sizeof(clearPayload));
+    }
+    m_overlayThemeSent = false;
+    m_lastOverlayThemeSequence = 0;
+
     // 2. 双重投递退出指令：既投递异步队列消息（不受 SMTO_ABORTIFHUNG 丢包影响，且 WM_CLOSE 不依赖 endpoint 匹配），
     //    又尽力执行一次短超时同步通知，确保托盘宿主 100% 收到退出信号。
     if (m_tray && IsWindow(m_tray))
@@ -684,6 +797,14 @@ LRESULT CALLBACK App::MessageProc(HWND hwnd, UINT message, WPARAM w, LPARAM l)
     if (!self) return DefWindowProcW(hwnd, message, w, l);
     if (message == WM_NCDESTROY)
     {
+        if (self->m_overlayThemeSent && self->m_tray && IsWindow(self->m_tray) && self->m_endpoint)
+        {
+            TrayProtocol::OverlayThemeTokensPayload clearPayload{};
+            clearPayload.active = false;
+            self->SendCopyData(TrayProtocol::SetOverlayThemeTokensId, &clearPayload, sizeof(clearPayload));
+        }
+        self->m_overlayThemeSent = false;
+        self->m_lastOverlayThemeSequence = 0;
         if (self->m_p3QuickPanel) self->m_p3QuickPanel->HidePanel();
         if (self->m_p3ContextMenu) self->m_p3ContextMenu->HideMenu();
         if (self->m_p3ControlCenter) self->m_p3ControlCenter->Hide();
@@ -743,6 +864,7 @@ LRESULT CALLBACK App::MessageProc(HWND hwnd, UINT message, WPARAM w, LPARAM l)
                 }
             }
             self->PrewarmResidentViews();
+            self->SyncOverlayThemeTokens();
             if (self->m_p3QuickPanel) self->m_p3QuickPanel->ApplyState(summary, revision, dragInterrupted);
             if (self->m_p3ContextMenu) self->m_p3ContextMenu->ApplyState();
             if (self->m_p3ControlCenter) self->m_p3ControlCenter->ApplyState(summary, revision, dragInterrupted);
@@ -865,6 +987,16 @@ void App::ShowHud()
     if (!m_hud)
     {
         m_hud = std::make_unique<VolumeHud>();
+    }
+    // P4a Layout-03: optional P2 theme palette for the identify card / HUD ONLY when the new UI is active.
+    if (IsP3ShellActive())
+    {
+        EnsureP3ThemeRuntime();
+        m_hud->SetThemePalette(m_p3ThemeRuntime->Palette());
+    }
+    else
+    {
+        m_hud->SetThemePalette(std::nullopt);
     }
 
     RECT const* targetRect = m_state.hudHasTargetRect ? &m_state.hudTargetRect : nullptr;

@@ -2677,8 +2677,15 @@ final class AppState: ObservableObject {
         )
     }
 
+    /// 当新版 UI 启用时，由 `UITransitionAdapter` 挂载，将 `midisplay://` / `monitorswitch://`
+    /// 外部配置请求路由至应用内 `Base-12` 确认流程；未挂载或返回 `false` 时保持经典 `NSAlert` 路径。
+    var onExternalProvisionURL: ((URL) -> Bool)?
+
     /// 处理 midisplay://provision?adb=…（兼容旧版 monitorswitch://provision）。任何程序都能打开 URL，所以必须先经用户确认。
     func handleOpenURL(_ url: URL) {
+        if let onExternalProvisionURL, onExternalProvisionURL(url) {
+            return
+        }
         guard let request = BleProvisioner.parseProvisionURL(url) else { return }
         NSApp.activate(ignoringOtherApps: true)
 

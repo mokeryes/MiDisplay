@@ -181,6 +181,9 @@
     <ClInclude Include="UIP3QuickPanel.h" />
     <ClInclude Include="UIP3ContextMenu.h" />
     <ClInclude Include="UIP3ControlCenterWindow.h" />
+    <ClInclude Include="UIP4DisplayLayoutModel.h" />
+    <ClInclude Include="UIP4DisplayPage.h" />
+    <ClInclude Include="UIP4LayoutPage.h" />
     <ClInclude Include="UiTheme.h" />
     <ClInclude Include="Updater.h" />
     <ClInclude Include="Util.h" />
@@ -203,6 +206,8 @@
     <ClCompile Include="UIP3QuickPanel.cpp" />
     <ClCompile Include="UIP3ContextMenu.cpp" />
     <ClCompile Include="UIP3ControlCenterWindow.cpp" />
+    <ClCompile Include="UIP4DisplayPage.cpp" />
+    <ClCompile Include="UIP4LayoutPage.cpp" />
     <ClCompile Include="VolumeHud.cpp" />
     <ClCompile Include="VolumeKeys.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="VolumeSyncQueue.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>

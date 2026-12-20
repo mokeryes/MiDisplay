@@ -404,7 +404,7 @@ enum UIP3Shell {
         static let catalog: [NavTargetMeta] = [
             NavTargetMeta(page: .home, title: "桌面概览", group: .overview, symbolName: "rectangle.3.group", isMigratedInP3: true),
             NavTargetMeta(page: .display, title: "显示器控制", group: .displays, symbolName: "display", isMigratedInP3: true),
-            NavTargetMeta(page: .layout, title: "排列与校准", group: .displays, symbolName: "rectangle.on.rectangle.angled", isMigratedInP3: false),
+            NavTargetMeta(page: .layout, title: "排列与校准", group: .displays, symbolName: "rectangle.on.rectangle.angled", isMigratedInP3: true),
             NavTargetMeta(page: .peer, title: "设备与连接", group: .synergy, symbolName: "rectangle.connected.to.line.below", isMigratedInP3: false),
             NavTargetMeta(page: .kvm, title: "键鼠共享", group: .synergy, symbolName: "cursorarrow.and.square.on.square.dashed", isMigratedInP3: false),
             NavTargetMeta(page: .clip, title: "剪贴板共享", group: .synergy, symbolName: "doc.on.clipboard", isMigratedInP3: false),
@@ -427,17 +427,25 @@ enum UIP3Shell {
             catalog.filter { $0.group == group }
         }
 
-        static func isMigratedInP3(
+        static func isMigrated(
             _ page: UITransition.Page,
             policy: UITransition.Policy,
             installed: UInt8
         ) -> Bool {
             switch page {
-            case .home, .theme, .display:
+            case .home, .theme, .display, .layout:
                 return policy.permits(page, installed: installed)
             default:
                 return false
             }
+        }
+
+        static func isMigratedInP3(
+            _ page: UITransition.Page,
+            policy: UITransition.Policy,
+            installed: UInt8
+        ) -> Bool {
+            isMigrated(page, policy: policy, installed: installed)
         }
 
         private(set) var hasOpenedOnce: Bool = false
@@ -498,6 +506,37 @@ enum UIP3Shell {
                 missingTargetNotice = nil
             }
             return resolved
+        }
+
+        /// Navigates from Peer/Synergy context into `.layout` while preserving `source` for Return-to-Source (L09).
+        @discardableResult
+        mutating func navigateToLayout(
+            from source: UITransition.Route,
+            targetDisplayId: String? = nil,
+            anchor: String? = nil
+        ) -> UITransition.Route {
+            let normalizedObject = (targetDisplayId?.isEmpty == false) ? targetDisplayId : nil
+            let normalizedAnchor = (anchor?.isEmpty == false) ? anchor : nil
+            let destination = UITransition.Route(
+                page: .layout,
+                object: normalizedObject,
+                anchor: normalizedAnchor
+            )
+            recordCommittedRoute(
+                destination,
+                fromQuickPanel: false,
+                isEphemeral: false,
+                previousRoute: source
+            )
+            return destination
+        }
+
+        /// Returns and clears the preserved Return-to-Source route (e.g. returning from `.layout` to `.peer` or `.kvm`).
+        mutating func consumeSourceReturnRoute() -> UITransition.Route? {
+            guard let source = sourceReturnRoute else { return nil }
+            sourceReturnRoute = nil
+            openedFromQuickPanel = false
+            return source
         }
     }
 
