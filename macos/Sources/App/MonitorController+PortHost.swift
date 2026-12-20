@@ -213,7 +213,7 @@ extension MonitorController {
         }()
         let confirmedDp = display?.isConfirmedDpDownstream ?? activePin?.isConfirmedDpDownstream ?? false
 
-        let output = PortHostAttributionEngine.evaluate(.init(
+        let portHostInput = PortHostAttributionEngine.Input(
             localHostId: localHostId,
             localOS: .mac,
             linkedTransport: transport,
@@ -223,7 +223,11 @@ extension MonitorController {
             pluggedPorts: effectivePlugged,
             supportedPorts: supportedInputs.map(Set.init) ?? PortHostSync.defaultSupportedPorts,
             allowDpToHdmiFallback: !confirmedDp
-        ))
+        )
+        let output = AppState.current?.evaluatePortHostViaRust(
+            monitorId: id.uuidString,
+            input: portHostInput
+        ) ?? PortHostAttributionEngine.evaluate(portHostInput)
 
         portHostLockedPort = output.lockedLocalPort
         if portHosts != output.portHosts {
