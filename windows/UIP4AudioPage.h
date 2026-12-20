@@ -51,10 +51,10 @@ public:
     void CancelActiveInteractions();
 
 private:
+    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
     struct Impl;
     std::unique_ptr<Impl> m_impl;
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_root{ nullptr };
-    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
 };
 
 class UIP4AudioRoutePage
@@ -84,10 +84,10 @@ public:
     void CancelActiveInteractions();
 
 private:
+    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
     struct Impl;
     std::unique_ptr<Impl> m_impl;
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_root{ nullptr };
-    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
 };
 
 class UIP4AudioIOPage
@@ -114,10 +114,12 @@ public:
 
     void Present(bool force = false);
     void ApplyThemeVisuals();
+    bool HasActiveInteraction() const;
+    void CancelActiveInteractions();
 
 private:
+    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
     struct Impl;
     std::unique_ptr<Impl> m_impl;
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_root{ nullptr };
-    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
 };

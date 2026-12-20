@@ -576,6 +576,7 @@ void UIP3ControlCenterWindow::BuildUi()
     {
         UIP4KeysPage::Callbacks pageCbs{};
         pageCbs.postCommand = m_callbacks.postCommand;
+        pageCbs.syncCommand = m_callbacks.syncCommand;
         pageCbs.openPage = [this, alive = m_alive](UITransition::Page target) {
             if (!alive || !*alive) return;
             if (m_callbacks.dispatchUI)
@@ -660,9 +661,27 @@ void UIP3ControlCenterWindow::BuildUi()
     //   6. Otherwise -> Hide Control Center ONLY when KVM crossing is NOT active (never interrupt 3xEsc!)
     m_previewKeyDownToken = m_root.PreviewKeyDown([this, alive = m_alive](auto const&, KeyRoutedEventArgs const& args) {
         if (!alive || !*alive) return;
-        if (args.Key() != winrt::Windows::System::VirtualKey::Escape) return;
-
         bool const isAutoRepeat = args.KeyStatus().WasKeyDown;
+
+        if (args.Key() != winrt::Windows::System::VirtualKey::Escape)
+        {
+            if (m_keysPage && m_keysPage->IsRecording())
+            {
+                uint32_t vk = static_cast<uint32_t>(args.Key());
+                if (vk == 0u || vk == 0xE5u || vk == VK_MENU)
+                {
+                    uint32_t const orig = static_cast<uint32_t>(args.OriginalKey());
+                    if (orig != 0u) vk = orig;
+                }
+                uint32_t const softMods = UIBase::Detail::ReadModifierMask();
+                if (m_keysPage->HandlePreviewKeyDown(static_cast<uint16_t>(vk), softMods, isAutoRepeat))
+                {
+                    args.Handled(true);
+                }
+            }
+            return;
+        }
+
         if (m_emergencyReclaimGuard.RecordEscapeKeyDown(SteadyNowMs(), isAutoRepeat))
         {
             if (m_callbacks.postCommand)
@@ -687,10 +706,7 @@ void UIP3ControlCenterWindow::BuildUi()
 
         if (m_keysPage && m_keysPage->IsRecording())
         {
-            if (!isAutoRepeat)
-            {
-                m_keysPage->CancelRecordingIfActive();
-            }
+            (void)m_keysPage->HandlePreviewKeyDown(Hotkeys::kVkEscape, 0u, isAutoRepeat);
             args.Handled(true);
             return;
         }
@@ -965,9 +981,17 @@ void UIP3ControlCenterWindow::SwitchVisiblePage(UITransition::Page page, bool fo
         {
             m_audioPage->CancelActiveInteractions();
         }
+        else if (m_lastVisiblePage == UITransition::Page::IO && m_ioPage)
+        {
+            m_ioPage->CancelActiveInteractions();
+        }
         else if (m_lastVisiblePage == UITransition::Page::Keys && m_keysPage)
         {
             m_keysPage->CancelRecordingIfActive();
+        }
+        else if (m_lastVisiblePage == UITransition::Page::Logs && m_logsPage)
+        {
+            m_logsPage->CancelActiveInteractions();
         }
         else if (m_lastVisiblePage == UITransition::Page::Home && m_homeCanvas)
         {
@@ -1625,7 +1649,9 @@ void UIP3ControlCenterWindow::CancelActiveInteractions()
     if (m_peerPage) m_peerPage->CancelActiveConfirmation();
     if (m_kvmPage) m_kvmPage->CancelRecording();
     if (m_audioPage) m_audioPage->CancelActiveInteractions();
+    if (m_ioPage) m_ioPage->CancelActiveInteractions();
     if (m_keysPage) m_keysPage->CancelRecordingIfActive();
+    if (m_logsPage) m_logsPage->CancelActiveInteractions();
     if (m_homeCanvas) m_homeCanvas->CancelInteraction();
     if (m_brightnessFlow.IsDragging())
     {
@@ -1641,7 +1667,9 @@ bool UIP3ControlCenterWindow::HasActiveInteraction() const
         || (m_peerPage && m_peerPage->HasActiveConfirmation())
         || (m_kvmPage && m_kvmPage->IsRecordingHotkey())
         || (m_audioPage && m_audioPage->HasActiveInteraction())
+        || (m_ioPage && m_ioPage->HasActiveInteraction())
         || (m_keysPage && m_keysPage->IsRecording())
+        || (m_logsPage && m_logsPage->HasActiveInteraction())
         || (m_homeCanvas && m_homeCanvas->IsInteracting());
 }
 

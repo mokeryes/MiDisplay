@@ -44,10 +44,10 @@ public:
     void ApplyThemeVisuals();
 
 private:
+    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
     struct Impl;
     std::unique_ptr<Impl> m_impl;
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_root{ nullptr };
-    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
 };
 
 class UIP4KeysPage
@@ -56,6 +56,7 @@ public:
     struct Callbacks
     {
         std::function<void(TrayProtocol::Command, int)> postCommand;
+        std::function<void(TrayProtocol::Command, int)> syncCommand;
         std::function<void(UITransition::Page)> openPage;
         std::function<HWND()> ownerHwndProvider;
     };
@@ -80,10 +81,10 @@ public:
     void CancelRecordingIfActive();
 
 private:
+    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
     struct Impl;
     std::unique_ptr<Impl> m_impl;
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_root{ nullptr };
-    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
 };
 
 class UIP4PermissionsPage
@@ -110,10 +111,10 @@ public:
     void ApplyThemeVisuals();
 
 private:
+    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
     struct Impl;
     std::unique_ptr<Impl> m_impl;
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_root{ nullptr };
-    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
 };
 
 class UIP4UpdatesPage
@@ -139,10 +140,10 @@ public:
     void ApplyThemeVisuals();
 
 private:
+    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
     struct Impl;
     std::unique_ptr<Impl> m_impl;
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_root{ nullptr };
-    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
 };
 
 class UIP4LogsPage
@@ -168,10 +169,12 @@ public:
 
     void Present(bool force = false);
     void ApplyThemeVisuals();
+    bool HasActiveInteraction() const;
+    void CancelActiveInteractions();
 
 private:
+    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
     struct Impl;
     std::unique_ptr<Impl> m_impl;
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_root{ nullptr };
-    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
 };

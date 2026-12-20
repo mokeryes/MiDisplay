@@ -34,6 +34,7 @@ public:
         std::function<void(UITransition::Action)> dispatchUI;
         std::function<void(std::wstring const& id, int value)> previewBrightness;
         std::function<void(TrayProtocol::Command, int)> postCommand;
+        std::function<void(TrayProtocol::Command, int)> syncCommand;
         std::function<void()> returnToQuickPanel;
         // P4a: device config saved by the Display page (legacy OnSaved == Request(Command::DeviceChanged)).
         std::function<void()> notifyDeviceChanged;

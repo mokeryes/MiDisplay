@@ -45,8 +45,8 @@ public:
     void MarkEmergencyReclaimed();
 
 private:
+    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
     struct Impl;
     std::unique_ptr<Impl> m_impl;
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_root{ nullptr };
-    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
 };

@@ -507,7 +507,11 @@ struct UIP4KeysPage::Impl
     {
         if (hotkeysSuspended == suspend) return;
         hotkeysSuspended = suspend;
-        if (callbacks.postCommand)
+        if (callbacks.syncCommand)
+        {
+            callbacks.syncCommand(TP::Command::SetHotkeysSuspended, suspend ? 1 : 0);
+        }
+        else if (callbacks.postCommand)
         {
             callbacks.postCommand(TP::Command::SetHotkeysSuspended, suspend ? 1 : 0);
         }
@@ -564,32 +568,40 @@ struct UIP4KeysPage::Impl
         }
 
         Hotkeys::HotkeyBinding const candidate(vk, win32Mods);
-        // Probe OS hotkey registration BEFORE committing so failures keep old binding intact.
         auto const prevConfig = guard.Config();
+        auto const prevBinding = prevConfig.Binding(action);
+        bool const isSameBinding = prevBinding.has_value() && (*prevBinding == candidate);
+
         auto const err = guard.CommitCandidate(candidate, state.kvmToggleModMask, state.kvmToggleVk);
         if (err != P4A::BrightnessHotkeyError::None)
         {
+            std::wstring const errMsg = guard.ErrorMessage();
+            (void)guard.HandleEscape(false);
             SetHotkeysSuspended(false);
             if (auto* rec = RecorderForAction(action))
             {
                 rec->SetShortcut(BindingText(action));
-                rec->SetConflict(guard.ErrorMessage());
+                rec->SetConflict(errMsg);
             }
             return;
         }
 
-        std::wstring regErr;
-        if (!ProbeSystemRegisterHotKey(action, candidate, regErr))
+        // Re-binding the exact same key skips RegisterHotKey probe to avoid false self-conflict.
+        if (!isSameBinding)
         {
-            guard = P4A::BrightnessHotkeyRecorderGuard(prevConfig);
-            guard.RecordRegistrationFailure(action, regErr);
-            SetHotkeysSuspended(false);
-            if (auto* rec = RecorderForAction(action))
+            std::wstring regErr;
+            if (!ProbeSystemRegisterHotKey(action, candidate, regErr))
             {
-                rec->SetShortcut(BindingText(action));
-                rec->SetConflict(guard.ErrorMessage());
+                guard = P4A::BrightnessHotkeyRecorderGuard(prevConfig);
+                guard.RecordRegistrationFailure(action, regErr);
+                SetHotkeysSuspended(false);
+                if (auto* rec = RecorderForAction(action))
+                {
+                    rec->SetShortcut(BindingText(action));
+                    rec->SetConflict(guard.ErrorMessage());
+                }
+                return;
             }
-            return;
         }
 
         Config::SaveHotkeys(guard.Config());
@@ -607,10 +619,7 @@ struct UIP4KeysPage::Impl
 
     void ClearBrightnessHotkey(Hotkeys::HotkeyAction action)
     {
-        if (guard.IsRecording() && guard.ActiveAction() == action)
-        {
-            (void)guard.HandleEscape(false);
-        }
+        CancelRecording();
         if (guard.BeginRecording(action))
         {
             (void)guard.CommitCandidate(std::nullopt, state.kvmToggleModMask, state.kvmToggleVk);
@@ -674,6 +683,7 @@ struct UIP4KeysPage::Impl
             }
             opts.onSelectionRequested = [this, alive = aliveFlag](std::string const& id, bool desired) {
                 if (!alive || !*alive || !desired) return;
+                CancelRecording();
                 auto cfg = Config::LoadHotkeys();
                 auto const nextMode = ParseBrightnessTargetModeId(id);
                 cfg.brightnessTarget.mode = nextMode;
@@ -965,7 +975,7 @@ bool UIP4KeysPage::HandlePreviewKeyDown(uint16_t vk, uint32_t softKvmModMask, bo
     }
     auto const action = m_impl->guard.ActiveAction();
     if (!action.has_value()) return false;
-    if (!Hotkeys::HotkeyBinding::IsBindableVk(vk)) return true;
+    if (UIBase::Detail::IsModifierVk(vk)) return true;
     m_impl->HandleCapturedBrightnessHotkey(*action, vk, softKvmModMask);
     return true;
 }
@@ -1766,6 +1776,30 @@ struct UIP4LogsPage::Impl
         , model(MiDisplay::AppLogger::Shared().TotalLogSizeBytes(), Config::DebugLoggingEnabled())
     {}
 
+    bool HasActiveClearConfirmation() const
+    {
+        if (!clearConfirm) return false;
+        auto root = clearConfirm->Root();
+        if (!root) return false;
+        auto children = root.Children();
+        uint32_t const count = children.Size();
+        if (count == 0u) return false;
+        if (auto strip = children.GetAt(count - 1u).try_as<Border>())
+        {
+            return strip.Visibility() == Visibility::Visible;
+        }
+        return false;
+    }
+
+    void CancelClearConfirmation()
+    {
+        if (!HasActiveClearConfirmation()) return;
+        clearConfirm->SetTargetStale(true);
+        clearConfirm->SetTargetStale(false);
+        model.CancelClearLogs();
+        RefreshFeedbackNotice();
+    }
+
     void RefreshLogSize()
     {
         model.SetLogBytes(MiDisplay::AppLogger::Shared().TotalLogSizeBytes());
@@ -2136,4 +2170,14 @@ void UIP4LogsPage::Present(bool force)
 void UIP4LogsPage::ApplyThemeVisuals()
 {
     if (m_impl) m_impl->ApplyTheme();
+}
+
+bool UIP4LogsPage::HasActiveInteraction() const
+{
+    return m_impl && m_impl->HasActiveClearConfirmation();
+}
+
+void UIP4LogsPage::CancelActiveInteractions()
+{
+    if (m_impl) m_impl->CancelClearConfirmation();
 }

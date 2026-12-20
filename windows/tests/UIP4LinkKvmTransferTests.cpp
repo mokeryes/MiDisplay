@@ -65,7 +65,7 @@ namespace
         static_assert(!UIP4LinkKvmTransfer::kSupportsMacLocalNetworkSettings);
 
         auto uiNew = Policy::Parse(L"", L"", L"", L"", L"1");
-        REQUIRE(uiNew.enabled && uiNew.batches == 63u && !uiNew.candidate);
+        REQUIRE(uiNew.enabled && uiNew.batches == 255u && !uiNew.candidate);
 
         auto killed = Policy::Parse(L"1", L"1", L"255", L"1", L"1");
         REQUIRE(!killed.enabled && killed.batches == 0u);
@@ -81,12 +81,14 @@ namespace
             REQUIRE(Nav::IsMigrated(p, uiNew, 63u));
         }
 
-        // Batches 6..7 stay unmigrated even with mask=255 & installed=255
+        // Batches 6..7 migrated with mask=255 & installed=255; explicit mask=63 falls back cleanly
         auto full = Policy::Parse(L"", L"", L"255", L"1", L"1");
+        auto mask63 = Policy::Parse(L"", L"", L"63", L"", L"1");
         for (Page p : {Page::Audio, Page::IO, Page::Startup, Page::Keys,
                        Page::Permissions, Page::Updates, Page::Logs})
         {
-            REQUIRE(!Nav::IsMigrated(p, full, 255u));
+            REQUIRE(Nav::IsMigrated(p, full, 255u));
+            REQUIRE(!Nav::IsMigrated(p, mask63, 255u));
         }
 
         // Bitwise overrides & single-batch downgrade

@@ -29,6 +29,7 @@
 #include "Device.h"
 #include "LanScanner.h"
 #include "SystemDisplay.h"
+#include "UIP4AudioSettingsModel.h"
 #include "Util.h"
 
 using namespace winrt;
@@ -1478,7 +1479,9 @@ struct UIP4DisplayPage::Impl
         body.Children().Append(contrastCard);
 
         volumeCard = MakeVStack(6.0);
-        volumeCard.Children().Append(MakeText(L"显示器音量（硬件）", TextRole::Emphasis, true));
+        volumeCard.Children().Append(MakeText(
+            std::wstring(UIP4AudioSettings::AudioVolumeKindLabel(UIP4AudioSettings::AudioVolumeKind::MonitorHardwareDdc)),
+            TextRole::Emphasis, true));
         BuildVolumeSlider();
         volumeCard.Children().Append(volumeSlider.Root());
         muteButton = MakeBtn(L"静音", UIBase::Base02Variant::Outlined, [this, alive = aliveFlag]() {
@@ -1662,7 +1665,9 @@ struct UIP4DisplayPage::Impl
 
     void SyncVolumeSlider()
     {
-        bool const show = proj.volume.supported && nav.MissingTargetNotice().empty();
+        bool const show = UIP4AudioSettings::AudioDeckVisibilityPolicy::ShouldShowDisplayHardwareVolume(
+            state.showAudioMixerInPanel, proj.volume.supported)
+            && nav.MissingTargetNotice().empty();
         if (volumeCard) volumeCard.Visibility(show ? Visibility::Visible : Visibility::Collapsed);
         if (!show)
         {
@@ -1676,7 +1681,9 @@ struct UIP4DisplayPage::Impl
         }
         if (volumeDragging) return;
         volumeSlider.SetBounds(0.0, static_cast<double>((std::max)(1, proj.volume.maxValue)), 1.0, L"");
-        volumeSlider.SetAccessibleName(ActiveScreenDisplayName() + L"，音量");
+        volumeSlider.SetAccessibleName(
+            ActiveScreenDisplayName() + L"，"
+            + std::wstring(UIP4AudioSettings::AudioVolumeKindLabel(UIP4AudioSettings::AudioVolumeKind::MonitorHardwareDdc)));
         volumeSlider.SyncValue(static_cast<double>(proj.volume.value), true, false, false);
     }
 
