@@ -550,6 +550,164 @@ public func runRustSynergyBridgeTests() {
         try rsExpectEqual(bridge.verifyAuditJsonl(tampered), nil, "tampered audit JSONL must fail verification")
     }
 
+    check("M4 offHostNoteManualOverride、offHostActionOutcome(reconnect failed) 与 edgeGlow hidden 解码") {
+        let bridge = try rsMakeBridge(hostSuffix: "0015")
+        defer { bridge.shutdown() }
+
+        let dualDisplays = [
+            RustSystemDisplayDescriptor(displayId: 1, isActive: true, isPhysical: true, isBuiltin: true),
+            RustSystemDisplayDescriptor(displayId: 2, isActive: true, isPhysical: true, isBuiltin: false),
+        ]
+
+        // 1. offHostNoteManualOverride: 手动重启用后处于远端源 23 超过 900ms 也不得再次软断开
+        let overrideSnap = [
+            RustOffHostMonitorSnapshot(
+                monitorId: "mon-override",
+                linkedDisplayId: 2,
+                isOnline: true,
+                currentSource: 23,
+                lockedLocalPort: 29
+            ),
+        ]
+        let ov0 = bridge.offHostEvalDecoded(
+            featureEnabled: true,
+            currentDisplays: dualDisplays,
+            monitors: overrideSnap,
+            nowMs: 1_000
+        )
+        try rsExpectEqual(ov0?.actions, [], "debounce before disconnect for mon-override")
+        let ovDisc = bridge.offHostEvalDecoded(
+            featureEnabled: true,
+            currentDisplays: dualDisplays,
+            monitors: overrideSnap,
+            nowMs: 1_950
+        )
+        try rsExpectEqual(
+            ovDisc?.actions,
+            [.disconnect(monitorId: "mon-override", displayId: 2, localPort: 29, remoteSource: 23)],
+            "mon-override soft-disconnects after 900ms"
+        )
+        try rsExpectEqual(ovDisc?.autoDisconnectedCount, 1, "mon-override disconnected count == 1")
+
+        let manualAck = bridge.offHostNoteManualOverrideDecoded(
+            monitorId: "mon-override",
+            displayId: 2,
+            enabled: true,
+            effectiveSource: 23,
+            effectiveLocalPort: 29
+        )
+        try rsExpectEqual(manualAck?.ok, true, "manual override ack ok")
+        try rsExpectEqual(manualAck?.autoDisconnectedCount, 0, "manual override clears autoDisconnectedCount")
+
+        let ovStay0 = bridge.offHostEvalDecoded(
+            featureEnabled: true,
+            currentDisplays: dualDisplays,
+            monitors: overrideSnap,
+            nowMs: 2_000
+        )
+        try rsExpectEqual(ovStay0?.actions, [], "manual stay-on-source blocks disconnect at t=2000")
+        let ovStayLate = bridge.offHostEvalDecoded(
+            featureEnabled: true,
+            currentDisplays: dualDisplays,
+            monitors: overrideSnap,
+            nowMs: 3_500
+        )
+        try rsExpectEqual(ovStayLate?.actions, [], "manual stay-on-source prevents re-disconnect after 900ms")
+        try rsExpectEqual(ovStayLate?.autoDisconnectedCount, 0, "autoDisconnectedCount remains 0")
+
+        // 2. offHostActionOutcome(wasReconnect: true, succeeded: false): 恢复 auto-disconnected 状态并按 250ms 重试
+        let retrySnapOffHost = [
+            RustOffHostMonitorSnapshot(
+                monitorId: "mon-retry",
+                linkedDisplayId: 2,
+                isOnline: true,
+                currentSource: 23,
+                lockedLocalPort: 29
+            ),
+        ]
+        _ = bridge.offHostEvalDecoded(
+            featureEnabled: true,
+            currentDisplays: dualDisplays,
+            monitors: retrySnapOffHost,
+            nowMs: 10_000
+        )
+        let retryDisc = bridge.offHostEvalDecoded(
+            featureEnabled: true,
+            currentDisplays: dualDisplays,
+            monitors: retrySnapOffHost,
+            nowMs: 10_950
+        )
+        try rsExpectEqual(retryDisc?.autoDisconnectedCount, 1, "mon-retry disconnected count == 1")
+
+        let retrySnapLocal = [
+            RustOffHostMonitorSnapshot(
+                monitorId: "mon-retry",
+                linkedDisplayId: 2,
+                isOnline: true,
+                currentSource: 29,
+                lockedLocalPort: 29
+            ),
+        ]
+        let retryEmit = bridge.offHostEvalDecoded(
+            featureEnabled: true,
+            currentDisplays: dualDisplays,
+            monitors: retrySnapLocal,
+            nowMs: 12_000
+        )
+        try rsExpectEqual(
+            retryEmit?.actions,
+            [.reconnect(monitorId: "mon-retry", displayId: 2, reason: .returnedToLocalHost)],
+            "mon-retry emits reconnect when returned to local host"
+        )
+        try rsExpectEqual(retryEmit?.autoDisconnectedCount, 0, "tentatively cleared before outcome")
+
+        let failAck = bridge.offHostActionOutcomeDecoded(
+            monitorId: "mon-retry",
+            wasReconnect: true,
+            succeeded: false,
+            displayId: 2,
+            nowMs: 12_000
+        )
+        try rsExpectEqual(failAck?.ok, true, "action outcome ack ok")
+        try rsExpectEqual(failAck?.autoDisconnectedCount, 1, "failed reconnect restores auto-disconnected state")
+
+        let waitRetry = bridge.offHostEvalDecoded(
+            featureEnabled: true,
+            currentDisplays: dualDisplays,
+            monitors: retrySnapLocal,
+            nowMs: 12_100
+        )
+        try rsExpectEqual(waitRetry?.actions, [], "waits inside 250ms retry backoff")
+        try rsExpectEqual(waitRetry?.nextWakeupDelayMs, 150, "remaining retry wakeup delay == 150ms")
+
+        let doRetry = bridge.offHostEvalDecoded(
+            featureEnabled: true,
+            currentDisplays: dualDisplays,
+            monitors: retrySnapLocal,
+            nowMs: 12_250
+        )
+        try rsExpectEqual(
+            doRetry?.actions,
+            [.reconnect(monitorId: "mon-retry", displayId: 2, reason: .returnedToLocalHost)],
+            "retries reconnect after 250ms backoff"
+        )
+
+        // 3. edgeGlow hidden state 解码且 perpendicular_distance_pt 为有限值 0.0
+        guard let glow = bridge.edgeGlowDecoded(
+            cursor: RustScreenPoint(x: 500.0, y: 500.0),
+            localDisplayKey: "disp-left",
+            isGlowAllowed: false
+        ) else {
+            throw RustSynergyBridgeTestFailure(description: "edgeGlowDecoded returned nil for hidden state")
+        }
+        try rsExpectEqual(glow.isVisible, false, "edgeGlow hidden isVisible == false")
+        try rsExpectEqual(glow.seamId, nil, "edgeGlow hidden seamId == nil")
+        try rsExpectEqual(glow.edge, nil, "edgeGlow hidden edge == nil")
+        try rsExpectEqual(glow.alpha, 0.0, "edgeGlow hidden alpha == 0.0")
+        try rsExpect(glow.perpendicularDistancePt.isFinite, "edgeGlow hidden perpendicularDistancePt must be finite")
+        try rsExpectEqual(glow.perpendicularDistancePt, 0.0, "edgeGlow hidden perpendicularDistancePt == 0.0")
+    }
+
     if failed == 0 {
         print("✅ 全部 \(total) 项 RustSynergyBridge 测试通过")
     } else {

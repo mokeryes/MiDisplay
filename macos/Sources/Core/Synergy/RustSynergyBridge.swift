@@ -725,6 +725,16 @@ public enum RustOffHostDisconnectAction: Equatable, Sendable, Decodable {
     }
 }
 
+public struct RustOffHostAckResponse: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let autoDisconnectedCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case autoDisconnectedCount = "auto_disconnected_count"
+    }
+}
+
 public struct RustOffHostEvalResponse: Equatable, Sendable, Decodable {
     public let actions: [RustOffHostDisconnectAction]
     public let nextWakeupDelayMs: Int64?
@@ -1093,6 +1103,46 @@ private struct OffHostEvalCommand: Encodable {
     }
 }
 
+private struct OffHostNoteManualOverrideCommand: Encodable {
+    let cmd = "off_host_note_manual_override"
+    let monitorId: String?
+    let displayId: UInt32?
+    let enabled: Bool
+    let effectiveSource: UInt16?
+    let effectiveLocalPort: UInt16?
+
+    enum CodingKeys: String, CodingKey {
+        case cmd
+        case monitorId = "monitor_id"
+        case displayId = "display_id"
+        case enabled
+        case effectiveSource = "effective_source"
+        case effectiveLocalPort = "effective_local_port"
+    }
+}
+
+private struct OffHostActionOutcomeCommand: Encodable {
+    let cmd = "off_host_action_outcome"
+    let monitorId: String
+    let wasReconnect: Bool
+    let succeeded: Bool
+    let displayId: UInt32?
+    let localPort: UInt16?
+    let disconnectedAtMs: Int64?
+    let nowMs: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case cmd
+        case monitorId = "monitor_id"
+        case wasReconnect = "was_reconnect"
+        case succeeded
+        case displayId = "display_id"
+        case localPort = "local_port"
+        case disconnectedAtMs = "disconnected_at_ms"
+        case nowMs = "now_ms"
+    }
+}
+
 private struct SummaryCommand: Encodable {
     let cmd = "summary"
 }
@@ -1109,14 +1159,14 @@ public final class RustSynergyBridge: @unchecked Sendable {
     private var handle: OpaquePointer?
     private let callbackContext: SynergyCallbackContext
     private var callbackContextPtr: UnsafeMutableRawPointer?
-    private let encoder = JSONEncoder()
-    private let decoder = JSONDecoder()
 
     public var onInjectReady: (() -> Void)? {
         get { callbackContext.onInjectReady }
         set { callbackContext.onInjectReady = newValue }
     }
 
+    /// 硬件 DDC 执行器回调。注意：严禁在回调内调用 `DispatchQueue.main.sync`
+    /// （否则当后台线程持有 `lock` 时会与主线程形成 AB-BA 死锁）。
     public var ddcExecute: ((_ displayKey: String, _ vcpCode: UInt8, _ value: UInt16) -> Int32)? {
         get { callbackContext.ddcExecute }
         set { callbackContext.ddcExecute = newValue }
@@ -1416,7 +1466,7 @@ public final class RustSynergyBridge: @unchecked Sendable {
 
     public func hidMapLookupDecoded(requestJSON: Data) -> RustHidMapLookupResponse? {
         guard let data = hidMapLookup(requestJSON: requestJSON) else { return nil }
-        return try? decoder.decode(RustHidMapLookupResponse.self, from: data)
+        return try? JSONDecoder().decode(RustHidMapLookupResponse.self, from: data)
     }
 
     // MARK: - M3/M4 DisplaySync APIs (md_display_command_json)
@@ -1447,7 +1497,7 @@ public final class RustSynergyBridge: @unchecked Sendable {
             mergeLww: mergeLww,
             smartBindings: smartBindings
         )
-        guard let req = try? encoder.encode(cmd) else { return nil }
+        guard let req = try? JSONEncoder().encode(cmd) else { return nil }
         return displayCommand(requestJSON: req)
     }
 
@@ -1463,7 +1513,7 @@ public final class RustSynergyBridge: @unchecked Sendable {
             gate: gate,
             ppiThreshold: ppiThreshold
         )
-        guard let req = try? encoder.encode(cmd) else { return nil }
+        guard let req = try? JSONEncoder().encode(cmd) else { return nil }
         return displayCommand(requestJSON: req)
     }
 
@@ -1479,7 +1529,7 @@ public final class RustSynergyBridge: @unchecked Sendable {
             gate: gate,
             ppiThreshold: ppiThreshold
         ) else { return nil }
-        return try? decoder.decode(RustLocalSeamWarpResponse.self, from: data)
+        return try? JSONDecoder().decode(RustLocalSeamWarpResponse.self, from: data)
     }
 
     public func edgeGlow(
@@ -1492,7 +1542,7 @@ public final class RustSynergyBridge: @unchecked Sendable {
             localDisplayKey: localDisplayKey,
             isGlowAllowed: isGlowAllowed
         )
-        guard let req = try? encoder.encode(cmd) else { return nil }
+        guard let req = try? JSONEncoder().encode(cmd) else { return nil }
         return displayCommand(requestJSON: req)
     }
 
@@ -1506,11 +1556,11 @@ public final class RustSynergyBridge: @unchecked Sendable {
             localDisplayKey: localDisplayKey,
             isGlowAllowed: isGlowAllowed
         ) else { return nil }
-        return try? decoder.decode(RustEdgePortalGlowState.self, from: data)
+        return try? JSONDecoder().decode(RustEdgePortalGlowState.self, from: data)
     }
 
     public func calibration(_ action: RustCalibrationAction) -> Data? {
-        guard let req = try? encoder.encode(action) else { return nil }
+        guard let req = try? JSONEncoder().encode(action) else { return nil }
         return displayCommand(requestJSON: req)
     }
 
@@ -1538,7 +1588,7 @@ public final class RustSynergyBridge: @unchecked Sendable {
             supportedPorts: supportedPorts,
             allowDpToHdmiFallback: allowDpToHdmiFallback
         )
-        guard let req = try? encoder.encode(cmd) else { return nil }
+        guard let req = try? JSONEncoder().encode(cmd) else { return nil }
         return displayCommand(requestJSON: req)
     }
 
@@ -1566,7 +1616,7 @@ public final class RustSynergyBridge: @unchecked Sendable {
             supportedPorts: supportedPorts,
             allowDpToHdmiFallback: allowDpToHdmiFallback
         ) else { return nil }
-        return try? decoder.decode(RustPortHostEvalResponse.self, from: data)
+        return try? JSONDecoder().decode(RustPortHostEvalResponse.self, from: data)
     }
 
     public func offHostEval(
@@ -1583,7 +1633,7 @@ public final class RustSynergyBridge: @unchecked Sendable {
             monitors: monitors,
             nowMs: nowMs
         )
-        guard let req = try? encoder.encode(cmd) else { return nil }
+        guard let req = try? JSONEncoder().encode(cmd) else { return nil }
         return displayCommand(requestJSON: req)
     }
 
@@ -1601,22 +1651,104 @@ public final class RustSynergyBridge: @unchecked Sendable {
             monitors: monitors,
             nowMs: nowMs
         ) else { return nil }
-        return try? decoder.decode(RustOffHostEvalResponse.self, from: data)
+        return try? JSONDecoder().decode(RustOffHostEvalResponse.self, from: data)
+    }
+
+    @discardableResult
+    public func offHostNoteManualOverride(
+        monitorId: String? = nil,
+        displayId: UInt32? = nil,
+        enabled: Bool,
+        effectiveSource: UInt16? = nil,
+        effectiveLocalPort: UInt16? = nil
+    ) -> Data? {
+        let cmd = OffHostNoteManualOverrideCommand(
+            monitorId: monitorId,
+            displayId: displayId,
+            enabled: enabled,
+            effectiveSource: effectiveSource,
+            effectiveLocalPort: effectiveLocalPort
+        )
+        guard let req = try? JSONEncoder().encode(cmd) else { return nil }
+        return displayCommand(requestJSON: req)
+    }
+
+    @discardableResult
+    public func offHostNoteManualOverrideDecoded(
+        monitorId: String? = nil,
+        displayId: UInt32? = nil,
+        enabled: Bool,
+        effectiveSource: UInt16? = nil,
+        effectiveLocalPort: UInt16? = nil
+    ) -> RustOffHostAckResponse? {
+        guard let data = offHostNoteManualOverride(
+            monitorId: monitorId,
+            displayId: displayId,
+            enabled: enabled,
+            effectiveSource: effectiveSource,
+            effectiveLocalPort: effectiveLocalPort
+        ) else { return nil }
+        return try? JSONDecoder().decode(RustOffHostAckResponse.self, from: data)
+    }
+
+    @discardableResult
+    public func offHostActionOutcome(
+        monitorId: String,
+        wasReconnect: Bool,
+        succeeded: Bool,
+        displayId: UInt32? = nil,
+        localPort: UInt16? = nil,
+        disconnectedAtMs: Int64? = nil,
+        nowMs: Int64
+    ) -> Data? {
+        let cmd = OffHostActionOutcomeCommand(
+            monitorId: monitorId,
+            wasReconnect: wasReconnect,
+            succeeded: succeeded,
+            displayId: displayId,
+            localPort: localPort,
+            disconnectedAtMs: disconnectedAtMs,
+            nowMs: nowMs
+        )
+        guard let req = try? JSONEncoder().encode(cmd) else { return nil }
+        return displayCommand(requestJSON: req)
+    }
+
+    @discardableResult
+    public func offHostActionOutcomeDecoded(
+        monitorId: String,
+        wasReconnect: Bool,
+        succeeded: Bool,
+        displayId: UInt32? = nil,
+        localPort: UInt16? = nil,
+        disconnectedAtMs: Int64? = nil,
+        nowMs: Int64
+    ) -> RustOffHostAckResponse? {
+        guard let data = offHostActionOutcome(
+            monitorId: monitorId,
+            wasReconnect: wasReconnect,
+            succeeded: succeeded,
+            displayId: displayId,
+            localPort: localPort,
+            disconnectedAtMs: disconnectedAtMs,
+            nowMs: nowMs
+        ) else { return nil }
+        return try? JSONDecoder().decode(RustOffHostAckResponse.self, from: data)
     }
 
     public func ddcRelay(_ op: RustDdcRelayOp) -> Data? {
-        guard let req = try? encoder.encode(op) else { return nil }
+        guard let req = try? JSONEncoder().encode(op) else { return nil }
         return displayCommand(requestJSON: req)
     }
 
     public func summary() -> Data? {
-        guard let req = try? encoder.encode(SummaryCommand()) else { return nil }
+        guard let req = try? JSONEncoder().encode(SummaryCommand()) else { return nil }
         return displayCommand(requestJSON: req)
     }
 
     public func summaryDecoded() -> RustDisplaySyncSnapshotSummary? {
         guard let data = summary() else { return nil }
-        return try? decoder.decode(RustDisplaySyncSnapshotSummary.self, from: data)
+        return try? JSONDecoder().decode(RustDisplaySyncSnapshotSummary.self, from: data)
     }
 
     // MARK: - Phase 5 AI Agent Safety Gate & Snapshot POD APIs

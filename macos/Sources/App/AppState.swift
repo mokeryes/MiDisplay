@@ -287,6 +287,26 @@ final class AppState: ObservableObject {
     private var topologyRebuildTask: Task<Void, Never>?
     private var topologyResetTask: Task<Void, Never>?
     private var topologyRebuildGeneration: Int = 0
+    private final class DdcRelayTargetSnapshotBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var eligibleDisplayKeys: Set<String> = []
+
+        func replace(with keys: Set<String>) {
+            lock.lock()
+            eligibleDisplayKeys = keys
+            lock.unlock()
+        }
+
+        func contains(_ displayKey: String) -> Bool {
+            lock.lock()
+            let hit = eligibleDisplayKeys.contains(displayKey)
+            lock.unlock()
+            return hit
+        }
+    }
+
+    private let ddcRelayTargetSnapshot = DdcRelayTargetSnapshotBox()
+    private weak var wiredSynergyBridge: RustSynergyBridge?
     private var offHostDisconnectState = OffHostDisconnectState()
     private var rustAutoDisconnectedMonitorIds: Set<UUID> = []
     private var offHostDisconnectWakeupWorkItem: DispatchWorkItem?
@@ -575,6 +595,7 @@ final class AppState: ObservableObject {
             } else {
                 let created = ExternalDisplayController(display: display)
                 created.onStateChange = { [weak self] in
+                    self?.updateDdcRelaySnapshot()
                     self?.objectWillChange.send()
                     self?.syncPeerLinkTopology()
                     self?.refreshAudioDisplaysBindingIfChanged()
@@ -594,7 +615,17 @@ final class AppState: ObservableObject {
         if idsChanged || externalControllers.count != nextControllers.count {
             externalControllers = nextControllers
         }
+        updateDdcRelaySnapshot()
         reconcilePanelSelection()
+    }
+
+    private func updateDdcRelaySnapshot() {
+        let keys = Set(
+            externalControllers
+                .filter { $0.display.isActive && $0.canExecuteRelayInputSwitch }
+                .map(\.displayKey)
+        )
+        ddcRelayTargetSnapshot.replace(with: keys)
     }
 
     private var fallbackOnlineController: MonitorController? {
@@ -1028,27 +1059,51 @@ final class AppState: ObservableObject {
             self.evaluateOffHostDisconnect()
         }
 
-        // Phase 3: 将 SoftKvmController 持有的唯一 RustSynergyBridge 共享注入 PeerLink 与校准控制器，并挂载原生 DDC 执行器
-        if let bridge = softKvm.rustSynergyBridge {
+        // Phase 3: 将 SoftKvmController 持有的唯一 RustSynergyBridge 共享注入 PeerLink 与校准控制器，并支持运行时切换热重连/解绑
+        softKvm.onSynergyBridgeChanged = { [weak self] bridge in
+            self?.wireSynergyBridgeAcrossControllers(bridge)
+        }
+        wireSynergyBridgeAcrossControllers(
+            softKvm.kvmEngineBackend == .rustCoreV3 ? softKvm.rustSynergyBridge : nil
+        )
+    }
+
+    private func wireSynergyBridgeAcrossControllers(_ bridge: RustSynergyBridge?) {
+        if wiredSynergyBridge !== bridge {
+            wiredSynergyBridge?.ddcExecute = nil
+        }
+        wiredSynergyBridge = bridge
+        if let bridge {
+            updateDdcRelaySnapshot()
+            let snapshotBox = ddcRelayTargetSnapshot
             bridge.ddcExecute = { [weak self] displayKey, vcpCode, value in
-                guard let self else { return -1 }
-                let executeOnMain: () -> Int32 = {
-                    MainActor.assumeIsolated {
-                        guard vcpCode == DdcVcpCode.inputSource,
-                              let ext = self.externalControllers.first(where: { $0.displayKey == displayKey }) else {
+                guard let self, vcpCode == DdcVcpCode.inputSource else { return -1 }
+                if Thread.isMainThread {
+                    return MainActor.assumeIsolated {
+                        guard let ext = self.externalControllers.first(where: { $0.displayKey == displayKey }) else {
                             return -1
                         }
                         return ext.executeRelayInputSwitch(to: value) ? 0 : -1
                     }
                 }
-                if Thread.isMainThread {
-                    return executeOnMain()
+                // 严禁在此调用 DispatchQueue.main.sync（会与 RustSynergyBridge.lock 形成 AB-BA 死锁）
+                guard snapshotBox.contains(displayKey) else {
+                    return -1
                 }
-                return DispatchQueue.main.sync(execute: executeOnMain)
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self,
+                              let ext = self.externalControllers.first(where: { $0.displayKey == displayKey }) else {
+                            return
+                        }
+                        _ = ext.executeRelayInputSwitch(to: value)
+                    }
+                }
+                return 0
             }
         }
-        peerLink.wireSynergyBridge(softKvm.rustSynergyBridge)
-        screenCalibration.synergyBridge = softKvm.rustSynergyBridge
+        peerLink.wireSynergyBridge(bridge)
+        screenCalibration.synergyBridge = bridge
     }
 
     func evaluatePortHostViaRust(
@@ -1418,17 +1473,14 @@ final class AppState: ObservableObject {
         let kvmState = softKvm.liveStateMachineState
         guard let cgPoint = CGEvent(source: nil)?.location else { return }
         let hittingCrossSeam = softKvm.isCursorHittingCrossDeviceSeam(cgPoint)
-        if screenCalibration.isActive
+        let isSuppressed = screenCalibration.isActive
             || softKvm.isPeerLeaseHoldingLocalCursor
-            || LocalSeamWarpEngine.isSuppressed(by: kvmState, isHittingCrossDeviceSeam: hittingCrossSeam) {
-            localSeamWarpEngine.resetTracking()
-            return
-        }
+            || LocalSeamWarpEngine.isSuppressed(by: kvmState, isHittingCrossDeviceSeam: hittingCrossSeam)
         let nowMs = Int64(DispatchTime.now().uptimeNanoseconds / 1_000_000)
         if softKvm.kvmEngineBackend == .rustCoreV3, let bridge = softKvm.rustSynergyBridge {
             let gate = RustSoftKvmSuppressionGate(
-                crossedToPeer: kvmState.isCrossedToPeer,
-                controlledByPeer: kvmState.isControlledByPeer,
+                crossedToPeer: kvmState.isCrossedToPeer || screenCalibration.isActive,
+                controlledByPeer: kvmState.isControlledByPeer || softKvm.isPeerLeaseHoldingLocalCursor,
                 hittingCrossDeviceSeam: hittingCrossSeam
             )
             if let resp = bridge.localSeamWarpDecoded(
@@ -1436,11 +1488,19 @@ final class AppState: ObservableObject {
                 nowMs: nowMs,
                 gate: gate
             ) {
+                if isSuppressed {
+                    localSeamWarpEngine.resetTracking()
+                    return
+                }
                 if let warp = resp.warp {
                     CGWarpMouseCursorPosition(CGPoint(x: warp.warpedPoint.x, y: warp.warpedPoint.y))
                 }
                 return
             }
+        }
+        if isSuppressed {
+            localSeamWarpEngine.resetTracking()
+            return
         }
         if let warp = localSeamWarpEngine.processCursorMove(
             to: cgPoint,
@@ -1647,7 +1707,7 @@ final class AppState: ObservableObject {
                     pnpId: ext.display.pnpHardwareId,
                     serialNumber: ext.display.serialNumber,
                     isActive: ext.display.isActive,
-                    supportsDdcInput: ext.backendKind == .ddc && ext.capabilities.supportsInputSwitch,
+                    supportsDdcInput: ext.canExecuteRelayInputSwitch,
                     isSmartMonitor: false,
                     anchoredVcp60: ext.anchoredLocalInputCode ?? ext.settings.lastAnchoredLocalInputCode
                 )
@@ -2007,20 +2067,45 @@ final class AppState: ObservableObject {
         if ok {
             if enabled {
                 if let targetController {
+                    let effSrc = targetController.switchingTargetSource ?? targetController.currentSource
+                    let effPort = targetController.effectiveLocalPort
                     rustAutoDisconnectedMonitorIds.remove(targetController.id)
                     offHostDisconnectState.noteUserManualEnable(
                         monitorId: targetController.id,
-                        effectiveSource: targetController.switchingTargetSource ?? targetController.currentSource,
-                        effectiveLocalPort: targetController.effectiveLocalPort
+                        effectiveSource: effSrc,
+                        effectiveLocalPort: effPort
                     )
+                    if softKvm.kvmEngineBackend == .rustCoreV3 {
+                        softKvm.rustSynergyBridge?.offHostNoteManualOverride(
+                            monitorId: targetController.id.uuidString,
+                            displayId: displayId,
+                            enabled: true,
+                            effectiveSource: effSrc.map { UInt16(clamping: $0) },
+                            effectiveLocalPort: effPort.map { UInt16(clamping: $0) }
+                        )
+                    }
                     targetController.autoSoftDisconnectPin = nil
                     targetController.reconcilePortHost()
                 } else {
                     offHostDisconnectState.noteUserManualEnableByDisplayId(displayId)
+                    if softKvm.kvmEngineBackend == .rustCoreV3 {
+                        softKvm.rustSynergyBridge?.offHostNoteManualOverride(
+                            monitorId: nil,
+                            displayId: displayId,
+                            enabled: true
+                        )
+                    }
                 }
             } else if let targetController {
                 rustAutoDisconnectedMonitorIds.remove(targetController.id)
                 offHostDisconnectState.noteUserManualDisable(monitorId: targetController.id)
+                if softKvm.kvmEngineBackend == .rustCoreV3 {
+                    softKvm.rustSynergyBridge?.offHostNoteManualOverride(
+                        monitorId: targetController.id.uuidString,
+                        displayId: displayId,
+                        enabled: false
+                    )
+                }
                 targetController.autoSoftDisconnectPin = nil
             }
         } else {
@@ -2105,11 +2190,31 @@ final class AppState: ObservableObject {
                 nowMs: nowMs
             ) {
                 var executed: [OffHostDisconnectAction] = []
+                var failedReconnect = false
                 for rustAction in rustEval.actions {
                     switch rustAction {
                     case .disconnect(let rawMonId, let displayId, let localPort, let remoteSource):
-                        guard let monitorId = UUID(uuidString: rawMonId) else { continue }
-                        if displayManager.setDisplayEnabled(displayId, enabled: false, currentDisplays: systemDisplays) {
+                        guard let monitorId = UUID(uuidString: rawMonId) else {
+                            _ = bridge.offHostActionOutcome(
+                                monitorId: rawMonId,
+                                wasReconnect: false,
+                                succeeded: false,
+                                displayId: displayId,
+                                localPort: localPort,
+                                nowMs: nowMs
+                            )
+                            continue
+                        }
+                        let succeeded = displayManager.setDisplayEnabled(displayId, enabled: false, currentDisplays: systemDisplays)
+                        _ = bridge.offHostActionOutcome(
+                            monitorId: rawMonId,
+                            wasReconnect: false,
+                            succeeded: succeeded,
+                            displayId: displayId,
+                            localPort: localPort,
+                            nowMs: nowMs
+                        )
+                        if succeeded {
                             rustAutoDisconnectedMonitorIds.insert(monitorId)
                             executed.append(.disconnect(
                                 monitorId: monitorId,
@@ -2119,8 +2224,25 @@ final class AppState: ObservableObject {
                             ))
                         }
                     case .reconnect(let rawMonId, let displayId, let rustReason):
-                        guard let monitorId = UUID(uuidString: rawMonId) else { continue }
-                        if displayManager.setDisplayEnabled(displayId, enabled: true, currentDisplays: systemDisplays) {
+                        guard let monitorId = UUID(uuidString: rawMonId) else {
+                            _ = bridge.offHostActionOutcome(
+                                monitorId: rawMonId,
+                                wasReconnect: true,
+                                succeeded: false,
+                                displayId: displayId,
+                                nowMs: nowMs
+                            )
+                            continue
+                        }
+                        let succeeded = displayManager.setDisplayEnabled(displayId, enabled: true, currentDisplays: systemDisplays)
+                        _ = bridge.offHostActionOutcome(
+                            monitorId: rawMonId,
+                            wasReconnect: true,
+                            succeeded: succeeded,
+                            displayId: displayId,
+                            nowMs: nowMs
+                        )
+                        if succeeded {
                             rustAutoDisconnectedMonitorIds.remove(monitorId)
                             let mappedReason: OffHostReconnectReason
                             switch rustReason {
@@ -2132,11 +2254,14 @@ final class AppState: ObservableObject {
                             case .topologyRebuildRequested: mappedReason = .topologyRebuildRequested
                             }
                             executed.append(.reconnect(monitorId: monitorId, displayId: displayId, reason: mappedReason))
+                        } else {
+                            failedReconnect = true
                         }
                     }
                 }
                 evaluationActions = executed
-                nextWakeupDelay = rustEval.nextWakeupDelayMs.map { max(0.05, Double($0) / 1000.0) }
+                let baseDelay = rustEval.nextWakeupDelayMs.map { max(0.05, Double($0) / 1000.0) }
+                nextWakeupDelay = failedReconnect ? min(baseDelay ?? 0.25, 0.25) : baseDelay
             } else {
                 var nextState = offHostDisconnectState
                 let evaluation = OffHostDisconnectPolicy.evaluate(
@@ -2274,11 +2399,29 @@ final class AppState: ObservableObject {
                 nowMs: nowMs
             ) {
                 for rustAction in rustEval.actions {
-                    if case .reconnect(let rawMonId, let displayId, _) = rustAction,
-                       let monitorId = UUID(uuidString: rawMonId),
-                       displayManager.setDisplayEnabled(displayId, enabled: true, currentDisplays: systemDisplays) {
-                        rustAutoDisconnectedMonitorIds.remove(monitorId)
-                        actions.append(.reconnect(monitorId: monitorId, displayId: displayId, reason: .topologyRebuildRequested))
+                    if case .reconnect(let rawMonId, let displayId, _) = rustAction {
+                        guard let monitorId = UUID(uuidString: rawMonId) else {
+                            _ = bridge.offHostActionOutcome(
+                                monitorId: rawMonId,
+                                wasReconnect: true,
+                                succeeded: false,
+                                displayId: displayId,
+                                nowMs: nowMs
+                            )
+                            continue
+                        }
+                        let succeeded = displayManager.setDisplayEnabled(displayId, enabled: true, currentDisplays: systemDisplays)
+                        _ = bridge.offHostActionOutcome(
+                            monitorId: rawMonId,
+                            wasReconnect: true,
+                            succeeded: succeeded,
+                            displayId: displayId,
+                            nowMs: nowMs
+                        )
+                        if succeeded {
+                            rustAutoDisconnectedMonitorIds.remove(monitorId)
+                            actions.append(.reconnect(monitorId: monitorId, displayId: displayId, reason: .topologyRebuildRequested))
+                        }
                     }
                 }
             }
@@ -2309,6 +2452,7 @@ final class AppState: ObservableObject {
         for ext in externalControllers {
             ext.stop()
         }
+        ddcRelayTargetSnapshot.replace(with: [])
         screenCalibration.stop()
         softKvm.stop()
         clipboardSync.stop()
@@ -2344,12 +2488,26 @@ final class AppState: ObservableObject {
     func enableAllSystemDisplays() {
         displayPowerError = nil
         AppLogger.shared.info("用户触发一键恢复全部已关闭屏幕", category: .displayPower)
-        for controller in controllers where offHostDisconnectState.isAutoDisconnected(controller.id) {
+        for controller in controllers
+        where offHostDisconnectState.isAutoDisconnected(controller.id)
+            || rustAutoDisconnectedMonitorIds.contains(controller.id) {
+            let effSrc = controller.switchingTargetSource ?? controller.currentSource
+            let effPort = controller.effectiveLocalPort
+            rustAutoDisconnectedMonitorIds.remove(controller.id)
             offHostDisconnectState.noteUserManualEnable(
                 monitorId: controller.id,
-                effectiveSource: controller.switchingTargetSource ?? controller.currentSource,
-                effectiveLocalPort: controller.effectiveLocalPort
+                effectiveSource: effSrc,
+                effectiveLocalPort: effPort
             )
+            if softKvm.kvmEngineBackend == .rustCoreV3 {
+                softKvm.rustSynergyBridge?.offHostNoteManualOverride(
+                    monitorId: controller.id.uuidString,
+                    displayId: displayIdentityMapping.displayIdByMonitorId[controller.id],
+                    enabled: true,
+                    effectiveSource: effSrc.map { UInt16(clamping: $0) },
+                    effectiveLocalPort: effPort.map { UInt16(clamping: $0) }
+                )
+            }
             controller.autoSoftDisconnectPin = nil
             controller.reconcilePortHost()
         }
