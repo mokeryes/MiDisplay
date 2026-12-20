@@ -82,6 +82,7 @@ final class UIP3ControlCenterWindowController: NSObject, NSWindowDelegate {
         boundAdapter?.cancelActiveBrightnessDrag(reason: .cancelled)
         boundAdapter?.cancelLayoutDraft()
         boundAdapter?.cancelKvmHotkeyRecording()
+        boundAdapter?.stopKvmHotkeyMonitor()
         boundAdapter?.cancelPendingPeerConfirmations()
         boundState?.onPanelClosed()
         boundState?.applyDockPolicy()

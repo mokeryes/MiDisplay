@@ -195,6 +195,31 @@ enum UIP4LinkKvmTransfer {
             return validateIPv4WithOptionalPort(trimmed, colonCount: colonCount)
         }
 
+        /// 从已规范化的地址中剥离 IPv6 `[...]` 方括号并解析可选 `:port`，保留 `%scope`。
+        static func extractHostAndPort(from normalized: String) -> (host: String, port: Int?) {
+            let trimmed = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("["), let closeIndex = trimmed.firstIndex(of: "]") {
+                let insideStart = trimmed.index(after: trimmed.startIndex)
+                let host = String(trimmed[insideStart..<closeIndex])
+                let remainder = trimmed[trimmed.index(after: closeIndex)...]
+                if remainder.hasPrefix(":"), let port = parseValidPort(String(remainder.dropFirst())) {
+                    return (host: host, port: port)
+                }
+                return (host: host, port: nil)
+            }
+
+            let colonCount = trimmed.utf8.filter { $0 == 58 }.count
+            if colonCount == 1, let colonIndex = trimmed.firstIndex(of: ":") {
+                let host = String(trimmed[..<colonIndex])
+                let portString = String(trimmed[trimmed.index(after: colonIndex)...])
+                if let port = parseValidPort(portString) {
+                    return (host: host, port: port)
+                }
+            }
+
+            return (host: trimmed, port: nil)
+        }
+
         private static func validateBracketedIPv6(_ value: String) -> ManualConnectValidationResult {
             guard let closeIndex = value.firstIndex(of: "]") else {
                 return .invalidFormat(reason: "IPv6 地址缺少右方括号")
@@ -502,7 +527,7 @@ enum UIP4LinkKvmTransfer {
                     targetHostId: targetHostId,
                     targetHostName: safeName,
                     title: "断开与「\(safeName)」的连接？",
-                    message: "将断开当前活动会话，但保留信任槽位，稍后可直接重连而无需重新配对。",
+                    message: "断开当前连接并保留本地信任记录以便快速重连（重连仍需对端认可）。",
                     confirmLabel: "断开连接",
                     isDestructive: false
                 )
@@ -772,6 +797,7 @@ enum UIP4LinkKvmTransfer {
         case missingModifier
         case reservedSystemKey(reason: String)
         case conflictWithExisting(conflictName: String)
+        case notRecording
 
         var errorMessage: String? {
             switch self {
@@ -783,6 +809,8 @@ enum UIP4LinkKvmTransfer {
                 return reason
             case .conflictWithExisting(let conflictName):
                 return "与现有快捷键「\(conflictName)」冲突"
+            case .notRecording:
+                return "当前未处于快捷键录制状态"
             }
         }
     }
@@ -916,14 +944,14 @@ enum UIP4LinkKvmTransfer {
             case .recording(let prev), .error(_, let prev):
                 previous = prev
             case .idle:
-                previous = current
+                return .notRecording
             }
             let validation = KvmHotkeyValidator.validate(candidate, existingBindings: existingBindings)
             switch validation {
             case .valid:
                 current = candidate
                 state = .idle
-            case .missingModifier, .reservedSystemKey, .conflictWithExisting:
+            case .missingModifier, .reservedSystemKey, .conflictWithExisting, .notRecording:
                 current = previous
                 state = .error(message: validation.errorMessage ?? "快捷键无效", previous: previous)
             }
@@ -990,34 +1018,43 @@ enum UIP4LinkKvmTransfer {
     struct MacInputPermissionDiagnostic: Equatable, Sendable {
         enum State: Equatable, Sendable {
             case granted
+            case standby
             case tapInactive
             case denied
         }
 
         let isAccessibilityTrusted: Bool
         let isEventTapActive: Bool
+        let isTapExpected: Bool
         /// 重检时恒为 `false`，避免重复弹出系统授权对话框。
         let shouldPromptSystemDialogOnRecheck: Bool
 
-        init(isAccessibilityTrusted: Bool, isEventTapActive: Bool) {
+        init(
+            isAccessibilityTrusted: Bool,
+            isEventTapActive: Bool,
+            isTapExpected: Bool = true
+        ) {
             self.isAccessibilityTrusted = isAccessibilityTrusted
             self.isEventTapActive = isEventTapActive
+            self.isTapExpected = isTapExpected
             self.shouldPromptSystemDialogOnRecheck = false
         }
 
         var state: State {
             guard isAccessibilityTrusted else { return .denied }
-            guard isEventTapActive else { return .tapInactive }
-            return .granted
+            if isEventTapActive { return .granted }
+            return isTapExpected ? .tapInactive : .standby
         }
 
         func recheck(
             isAccessibilityTrusted: Bool,
-            isEventTapActive: Bool
+            isEventTapActive: Bool,
+            isTapExpected: Bool? = nil
         ) -> MacInputPermissionDiagnostic {
             MacInputPermissionDiagnostic(
                 isAccessibilityTrusted: isAccessibilityTrusted,
-                isEventTapActive: isEventTapActive
+                isEventTapActive: isEventTapActive,
+                isTapExpected: isTapExpected ?? self.isTapExpected
             )
         }
     }
