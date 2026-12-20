@@ -995,11 +995,20 @@ enum UIP3Shell {
                 previewState = nil
             }
 
+            let persistedDeviatesFromDefault: Bool = {
+                guard let committed = coordinator.lastCommittedRecord else { return false }
+                return committed.active.themeId != UITheme.BuiltinThemes.liquidGlassID
+                    || committed.active.appearance != .system
+            }()
+
             let canRestoreDefault = (
                 activeThemeId != UITheme.BuiltinThemes.liquidGlassID
                     || activeAppearance != .system
                     || coordinator.active.isEmergencyFallback
                     || isPreviewOverrideActive
+                    || persistedDeviatesFromDefault
+                    || coordinator.startupFallbackNotice != nil
+                    || coordinator.startupSkippedCrashTheme != nil
             )
 
             let retryThemeId = coordinator.lastFailedThemeId ?? skippedCrashId

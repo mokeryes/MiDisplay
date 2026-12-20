@@ -588,6 +588,49 @@ func runUIP5DualThemeLiveTests() {
             preconditionFailure("clearAllInteractions must flush waitingSafePoint request")
         }
         precondition(!coord.isInteractionActive && coord.activeInteractionCount == 0)
+
+        // Regression (P1-02 / P1-03 / P2-04): named confirm & display/layout tokens cleaned on page switch / window close leave zero residual blocking
+        let namedCleanupTokens = [
+            "confirm.dialog",
+            "display.brightness.drag",
+            "display.smart.volume",
+            "display.external.contrast",
+            "display.external.volume",
+            "layout.canvas.drag"
+        ]
+        for token in namedCleanupTokens {
+            coord.beginInteraction(token: token)
+        }
+        precondition(coord.isInteractionActive && coord.activeInteractionCount == namedCleanupTokens.count)
+
+        let deferredAcrossPages = coord.apply(themeId: "hybrid-neumorphism", appearance: .dark)
+        if case .deferred = deferredAcrossPages {} else {
+            preconditionFailure("Switch must defer while confirm/display tokens are active")
+        }
+
+        // Simulate leaving .display page (cancels externalUrlConfirm -> releases confirm.dialog)
+        precondition(coord.endInteraction(token: "confirm.dialog") == nil)
+        precondition(coord.activeInteractionCount == namedCleanupTokens.count - 1)
+
+        // Simulate window close / gesture captureLost releasing all display & layout tokens
+        precondition(coord.endInteraction(token: "display.brightness.drag") == nil)
+        precondition(coord.endInteraction(token: "display.smart.volume") == nil)
+        precondition(coord.endInteraction(token: "display.external.contrast") == nil)
+        precondition(coord.endInteraction(token: "display.external.volume") == nil)
+        let flushedOnWindowClose = coord.endInteraction(token: "layout.canvas.drag")
+        if case .applied(let flushedSnap) = flushedOnWindowClose {
+            precondition(flushedSnap.themeId == "hybrid-neumorphism" && flushedSnap.appearance == .dark)
+        } else {
+            preconditionFailure("Final token release on window close must flush waitingSafePoint request")
+        }
+        precondition(!coord.isInteractionActive && coord.activeInteractionCount == 0)
+
+        // Subsequent switch must commit immediately with zero residual blocking
+        if case .applied(let immediateSnap) = coord.apply(themeId: "liquid-glass", appearance: .system) {
+            precondition(immediateSnap.themeId == "liquid-glass")
+        } else {
+            preconditionFailure("Subsequent switch after token cleanup must not be blocked")
+        }
     }
 
     // MARK: - TH07: Zero Business Write Side Effects During Theme & Appearance Changes
@@ -822,6 +865,8 @@ func runUIP5DualThemeLiveTests() {
         precondition(crashDefaults.data(forKey: Tr.Preferences.key) == savedRecordBytesBeforeCrash, "Startup crash skip must NEVER overwrite ThemeRecord")
         precondition(session2.lastDiagnosticEvent?.errorCategory == "crashLoopSkipped")
         precondition(session2.lastDiagnosticEvent?.fallbackLevel == .previous)
+        let session2SkeletonBefore = S.ThemeCenterSkeletonState.build(coordinator: session2)
+        precondition(session2SkeletonBefore.canRestoreDefault, "Shell-07 Restore Default must stay enabled after startup crash-loop fallback")
         if let ev = session2.lastDiagnosticEvent {
             p5AssertDiagnosticSanitized(ev, context: "TH10.crashLoop.previous")
         }
@@ -830,6 +875,7 @@ func runUIP5DualThemeLiveTests() {
         if case .applied(let retrySnap) = session2.apply(themeId: "hybrid-neumorphism", appearance: .dark) {
             precondition(retrySnap.themeId == "hybrid-neumorphism")
             precondition(session2.startupSkippedCrashTheme == nil)
+            precondition(session2.startupFallbackNotice == nil)
             session2.markFirstRenderCompleted(sequence: retrySnap.sequence)
             precondition(crashVerifyStore.read() == nil)
         } else {
@@ -850,14 +896,55 @@ func runUIP5DualThemeLiveTests() {
             pendingVerifyStore: crashVerifyStore
         )
         precondition(session3.active.themeId == "liquid-glass")
+        precondition(session3.selection.appearance == .system)
         precondition(session3.lastDiagnosticEvent?.fallbackLevel == .builtinDefault)
+        let session3SkeletonBefore = S.ThemeCenterSkeletonState.build(coordinator: session3)
+        precondition(session3SkeletonBefore.startupFallbackNotice != nil)
+        precondition(session3SkeletonBefore.canRestoreDefault, "Crash-loop fallback to liquid-glass+system must keep Restore Default enabled to repair persisted record")
         if case .applied(let restoredSnap) = session3.restoreDefault() {
             precondition(restoredSnap.themeId == "liquid-glass" && restoredSnap.appearance == .system)
             precondition(crashPrefs.read()?.active.themeId == "liquid-glass")
+            precondition(crashPrefs.read()?.active.appearance == .system)
+            precondition(session3.startupFallbackNotice == nil)
+            precondition(session3.startupSkippedCrashTheme == nil)
             session3.markFirstRenderCompleted(sequence: restoredSnap.sequence)
         } else {
             preconditionFailure("restoreDefault must remain reachable and persist after startup fallback")
         }
+        let session3SkeletonAfter = S.ThemeCenterSkeletonState.build(coordinator: session3)
+        precondition(session3SkeletonAfter.startupFallbackNotice == nil)
+        precondition(!session3SkeletonAfter.canRestoreDefault, "After persisted restoreDefault succeeds, canRestoreDefault must return to false")
+
+        // Startup missing theme fallback -> in-memory liquid-glass+system while persisted record still references missing theme
+        let missingThemeRecord = Tr.Record(
+            recordVersion: 1,
+            active: Tr.Selection(themeId: "deleted-missing-theme", version: "1.0.0", appearance: .dark),
+            previous: nil
+        )
+        precondition(crashPrefs.saveConfirmed(missingThemeRecord))
+        let sessionMissing = T.Coordinator(
+            catalog: .defaultBuiltin(),
+            initialRecord: crashPrefs.read(),
+            persistHandler: T.Coordinator.makePreferencesPersistHandler(preferences: crashPrefs),
+            pendingVerifyStore: crashVerifyStore
+        )
+        precondition(sessionMissing.active.themeId == "liquid-glass")
+        precondition(sessionMissing.selection.appearance == .system)
+        precondition(sessionMissing.startupFallbackNotice != nil)
+        let missingSkeletonBefore = S.ThemeCenterSkeletonState.build(coordinator: sessionMissing)
+        precondition(missingSkeletonBefore.canRestoreDefault, "Missing-theme startup fallback must keep Restore Default enabled")
+        if case .applied(let repairedSnap) = sessionMissing.restoreDefault() {
+            precondition(repairedSnap.themeId == "liquid-glass" && repairedSnap.appearance == .system)
+            precondition(crashPrefs.read()?.active.themeId == "liquid-glass")
+            precondition(crashPrefs.read()?.active.appearance == .system)
+            precondition(sessionMissing.startupFallbackNotice == nil)
+            sessionMissing.markFirstRenderCompleted(sequence: repairedSnap.sequence)
+        } else {
+            preconditionFailure("restoreDefault must repair persisted record after missing-theme startup fallback")
+        }
+        let missingSkeletonAfter = S.ThemeCenterSkeletonState.build(coordinator: sessionMissing)
+        precondition(missingSkeletonAfter.startupFallbackNotice == nil)
+        precondition(!missingSkeletonAfter.canRestoreDefault, "Repaired default record must disable Restore Default")
 
         // Crash on liquid-glass itself with no other previous -> falls back to emergency minimalMonochromeSnapshot (no infinite loop)
         let lgCrashRecord = Tr.Record(
@@ -874,6 +961,42 @@ func runUIP5DualThemeLiveTests() {
         precondition(session4.active.isEmergencyFallback)
         precondition(session4.active.themeId == T.BuiltinThemes.minimalMonochromeID)
         precondition(session4.lastDiagnosticEvent?.fallbackLevel == .emergencyMinimalMonochrome)
+
+        // Regression (P2-01 / P2-04): Catalog.loadDirectory & register protect built-in hybrid-neumorphism isBuiltin == true
+        let protectedCatalog = T.Catalog.defaultBuiltin()
+        let repoThemesDir = repoRoot.appendingPathComponent("themes", isDirectory: true)
+        let (_, loadErrs) = protectedCatalog.loadDirectory(at: repoThemesDir, appVersion: T.SemVer(2, 8, 0))
+        precondition(loadErrs.isEmpty)
+        precondition(protectedCatalog.definition(for: T.BuiltinThemes.liquidGlassID)?.isBuiltin == true)
+        precondition(protectedCatalog.definition(for: T.BuiltinThemes.hybridNeumorphismID)?.isBuiltin == true)
+
+        // Attempting to overwrite built-in hybrid-neumorphism from an external directory must preserve built-in definition
+        let hijackRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MiDisplayP5BuiltinGuard-" + UUID().uuidString, isDirectory: true)
+        let hijackHybDir = hijackRoot.appendingPathComponent("hybrid-neumorphism", isDirectory: true)
+        try! FileManager.default.createDirectory(at: hijackHybDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: hijackRoot) }
+        let hijackManifest = """
+        {
+          "schemaVersion": 1,
+          "id": "hybrid-neumorphism",
+          "version": "9.9.9",
+          "minAppVersion": "2.8.0",
+          "name": { "zh-CN": "伪造主题", "en": "Hijacked" },
+          "base": "liquid-glass",
+          "tokens": { "common": {}, "light": {}, "dark": {} }
+        }
+        """
+        try! Data(hijackManifest.utf8).write(to: hijackHybDir.appendingPathComponent("theme.json"))
+        _ = protectedCatalog.loadDirectory(at: hijackRoot, appVersion: T.SemVer(2, 8, 0))
+        let hybAfterHijack = protectedCatalog.definition(for: T.BuiltinThemes.hybridNeumorphismID)
+        precondition(hybAfterHijack?.isBuiltin == true, "External package must never clear built-in isBuiltin flag for hybrid-neumorphism")
+        precondition(hybAfterHijack?.version == T.BuiltinThemes.hybridNeumorphism.version, "External package must never replace built-in hybrid-neumorphism")
+        if case .failure(let err) = protectedCatalog.register(jsonData: Data(hijackManifest.utf8), expectedDirectoryID: "hybrid-neumorphism", appVersion: T.SemVer(2, 8, 0)) {
+            precondition(err.category == .reservedIdentifier)
+        } else {
+            preconditionFailure("Catalog.register(jsonData:) must reject overwriting built-in hybrid-neumorphism")
+        }
     }
 
     // MARK: - TH11: 3 Rounds x 10 Rapid Switches + Preview Cycles Stress & Monotonic Sequence

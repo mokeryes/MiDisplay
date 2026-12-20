@@ -227,7 +227,9 @@ extension UITheme {
 
         @discardableResult
         func register(definition: ThemeDefinition) -> Bool {
-            if definition.id == BuiltinThemes.liquidGlassID && !definition.isBuiltin {
+            if (definition.id == BuiltinThemes.liquidGlassID
+                || definition.id == BuiltinThemes.hybridNeumorphismID)
+                && !definition.isBuiltin {
                 return false
             }
             entries[definition.id] = definition
@@ -247,12 +249,20 @@ extension UITheme {
                 appVersion: appVersion
             )
             if case .success(let def) = result {
+                if def.id == BuiltinThemes.hybridNeumorphismID && entries[def.id]?.isBuiltin == true {
+                    return .failure(ValidationError(
+                        path: "id",
+                        category: .reservedIdentifier,
+                        message: "Theme cannot override built-in '\(def.id)'"
+                    ))
+                }
                 entries[def.id] = def
             }
             return result
         }
 
-        /// Loads all valid theme subdirectories `<root>/<id>/theme.json` without overwriting built-in `liquid-glass`.
+        /// Loads all valid theme subdirectories `<root>/<id>/theme.json` without overwriting built-in
+        /// `liquid-glass` or `hybrid-neumorphism` definitions.
         /// Duplicate or malformed theme directories are isolated and returned as errors.
         @discardableResult
         func loadDirectory(
@@ -287,15 +297,17 @@ extension UITheme {
                     )))
                     continue
                 }
-                let isBundledReference = (dirID == BuiltinThemes.liquidGlassID)
+                let isLiquidGlassReference = (dirID == BuiltinThemes.liquidGlassID)
+                let isProtectedBuiltin = (dirID == BuiltinThemes.liquidGlassID
+                    || dirID == BuiltinThemes.hybridNeumorphismID)
                 switch Validator.validate(
                     data: data,
                     expectedDirectoryID: dirID,
-                    allowBuiltinID: isBundledReference,
+                    allowBuiltinID: isLiquidGlassReference,
                     appVersion: appVersion
                 ) {
                 case .success(let def):
-                    if !isBundledReference {
+                    if !isProtectedBuiltin {
                         entries[def.id] = def
                     }
                     loaded.append(def)
@@ -861,6 +873,7 @@ extension UITheme {
             lastFailedThemeId = nil
             statusMessage = nil
             startupFallbackNotice = nil
+            startupSkippedCrashTheme = nil
             onActiveChanged?(active)
             return .applied(active)
         }
@@ -1098,6 +1111,8 @@ extension UITheme {
             if pending == nil,
                !active.isEmergencyFallback,
                persistedMatches,
+               startupFallbackNotice == nil,
+               startupSkippedCrashTheme == nil,
                active.themeId == def.id,
                active.version == def.version,
                active.appearance == appearance {
@@ -1217,11 +1232,7 @@ extension UITheme {
             lastFailedThemeId = nil
             statusMessage = nil
             startupFallbackNotice = nil
-            if let skipped = startupSkippedCrashTheme,
-               skipped.themeId == freshSnapshot.themeId,
-               skipped.version == freshSnapshot.version.description {
-                startupSkippedCrashTheme = nil
-            }
+            startupSkippedCrashTheme = nil
             onActiveChanged?(active)
             return .applied(active)
         }

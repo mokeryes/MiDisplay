@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import QuartzCore
 import SwiftUI
 
 /// P5 Live Theme Runtime — single coordinator owner for the new shell.
@@ -402,7 +403,13 @@ final class UIP3ThemeRuntime: ObservableObject {
         guard !snapshot.isEmergencyFallback, snapshot.sequence > 0 else { return }
         let committedSequence = snapshot.sequence
         DispatchQueue.main.async { [weak self] in
-            self?.coordinator.markFirstRenderCompleted(sequence: committedSequence)
+            CATransaction.begin()
+            CATransaction.setCompletionBlock { [weak self] in
+                DispatchQueue.main.async { [weak self] in
+                    self?.coordinator.markFirstRenderCompleted(sequence: committedSequence)
+                }
+            }
+            CATransaction.commit()
         }
     }
 
@@ -490,15 +497,28 @@ final class UIP3ThemeRuntime: ObservableObject {
         )
     }
 
-    private static func makeCatalog(appVersion: UITheme.SemVer) -> UITheme.Catalog {
+    private static func makeCatalog(
+        appVersion: UITheme.SemVer,
+        env: [String: String] = ProcessInfo.processInfo.environment
+    ) -> UITheme.Catalog {
         let catalog = UITheme.Catalog.defaultBuiltin()
         var candidateDirs: [URL] = []
         if let bundleThemes = Bundle.main.resourceURL?.appendingPathComponent("themes", isDirectory: true) {
             candidateDirs.append(bundleThemes)
         }
-        let cwdThemes = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
-            .appendingPathComponent("themes", isDirectory: true)
-        candidateDirs.append(cwdThemes)
+
+        let devDirRaw = env["MIDISPLAY_THEME_DEV_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let previewP2Raw = env["MIDISPLAY_PREVIEW_UI_P2"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let allowCwdFallback = (previewP2Raw == "1" || previewP2Raw == "true") || !devDirRaw.isEmpty
+
+        if !devDirRaw.isEmpty && devDirRaw != "1" && devDirRaw.lowercased() != "true" {
+            candidateDirs.append(URL(fileURLWithPath: devDirRaw, isDirectory: true))
+        }
+        if allowCwdFallback {
+            let cwdThemes = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+                .appendingPathComponent("themes", isDirectory: true)
+            candidateDirs.append(cwdThemes)
+        }
 
         for dir in candidateDirs where FileManager.default.fileExists(atPath: dir.path) {
             _ = catalog.loadDirectory(at: dir, appVersion: appVersion)
