@@ -64,8 +64,11 @@ void CheckPolicy()
     REQUIRE(!defaultLaunch.enabled && defaultLaunch.batches == 0 && !defaultLaunch.candidate);
     REQUIRE(!rescue.enabled && !rescue.candidate);
     REQUIRE(!uiNewKill.enabled && uiNewKill.batches == 0 && !uiNewKill.candidate);
-    REQUIRE(uiNewDefault.enabled && uiNewDefault.batches == 63u && !uiNewDefault.candidate);
+    REQUIRE(uiNewDefault.enabled && uiNewDefault.batches == 255u && !uiNewDefault.candidate);
     REQUIRE(uiNewCustom.enabled && uiNewCustom.batches == 255u && uiNewCustom.candidate);
+    auto uiNewP4bFallback = Policy::Parse(L"", L"", L"63", L"", L"1");
+    auto uiNewM6Only = Policy::Parse(L"", L"", L"75", L"", L"1");
+    auto uiNewM7NoM5 = Policy::Parse(L"", L"", L"223", L"", L"1");
     auto uiNewP4aFallback = Policy::Parse(L"", L"", L"7", L"", L"1");
     auto uiNewM3Only = Policy::Parse(L"", L"", L"11", L"", L"1");
     auto uiNewThroughM4 = Policy::Parse(L"", L"", L"31", L"", L"1");
@@ -81,8 +84,18 @@ void CheckPolicy()
     REQUIRE(uiNewDefault.Permits(Page::Kvm, 255u));
     REQUIRE(uiNewDefault.Permits(Page::Clip, 255u));
     REQUIRE(uiNewDefault.Permits(Page::Files, 255u));
-    REQUIRE(!uiNewDefault.Permits(Page::Audio, 255u));
-    REQUIRE(!uiNewDefault.Permits(Page::Startup, 255u));
+    REQUIRE(uiNewDefault.Permits(Page::Audio, 255u));
+    REQUIRE(uiNewDefault.Permits(Page::IO, 255u));
+    REQUIRE(uiNewDefault.Permits(Page::Startup, 255u));
+    REQUIRE(uiNewDefault.Permits(Page::Keys, 255u));
+    REQUIRE(uiNewDefault.Permits(Page::Permissions, 255u));
+    REQUIRE(uiNewDefault.Permits(Page::Updates, 255u));
+    REQUIRE(uiNewDefault.Permits(Page::Logs, 255u));
+    REQUIRE(!uiNewDefault.Permits(Page::Audio, 63u));
+    REQUIRE(!uiNewDefault.Permits(Page::Startup, 75u));
+    REQUIRE(uiNewP4bFallback.Permits(Page::Files, 255u) && !uiNewP4bFallback.Permits(Page::Audio, 255u) && !uiNewP4bFallback.Permits(Page::Startup, 255u));
+    REQUIRE(uiNewM6Only.Permits(Page::Audio, 255u) && uiNewM6Only.Permits(Page::IO, 255u) && !uiNewM6Only.Permits(Page::Startup, 255u));
+    REQUIRE(uiNewM7NoM5.Permits(Page::Audio, 255u) && uiNewM7NoM5.Permits(Page::Logs, 255u) && !uiNewM7NoM5.Permits(Page::Clip, 255u) && !uiNewM7NoM5.Permits(Page::Files, 255u));
     REQUIRE(uiNewP4aFallback.Permits(Page::Layout, 255u) && !uiNewP4aFallback.Permits(Page::Peer, 255u));
     REQUIRE(uiNewM3Only.Permits(Page::Peer, 255u) && !uiNewM3Only.Permits(Page::Layout, 255u) && !uiNewM3Only.Permits(Page::Kvm, 255u));
     REQUIRE(uiNewThroughM4.Permits(Page::Kvm, 255u) && !uiNewThroughM4.Permits(Page::Clip, 255u) && !uiNewThroughM4.Permits(Page::Files, 255u));
@@ -97,7 +110,7 @@ void CheckPolicy()
     auto negotiated = Decode(Negotiate(all, Hello));
     REQUIRE(negotiated.enabled && negotiated.batches == 255 && negotiated.candidate);
     auto negotiatedNew = Decode(Negotiate(uiNewDefault, Hello));
-    REQUIRE(negotiatedNew.enabled && negotiatedNew.batches == 63u && !negotiatedNew.candidate);
+    REQUIRE(negotiatedNew.enabled && negotiatedNew.batches == 255u && !negotiatedNew.candidate);
 
     std::ifstream routes(ResolveFixture("tests/ui-transition/routes.tsv"));
     REQUIRE(routes.is_open());
