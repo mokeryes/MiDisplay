@@ -137,6 +137,14 @@ UIP3ControlCenterWindow::~UIP3ControlCenterWindow()
     if (m_alive) *m_alive = false;
     try
     {
+        // Pages release pointer captures / event tokens / timers before the window is torn down.
+        m_homeCanvas.reset();
+        m_layoutPage.reset();
+        m_displayPage.reset();
+    }
+    catch (...) {}
+    try
+    {
         if (m_root && m_previewKeyDownToken.value)
         {
             m_root.PreviewKeyDown(m_previewKeyDownToken);
@@ -364,8 +372,47 @@ void UIP3ControlCenterWindow::BuildUi()
     m_displayPageHost.Orientation(Orientation::Vertical);
     m_displayPageHost.Spacing(14.0);
     m_displayPageHost.Visibility(Visibility::Collapsed);
-    BuildDisplayPagePersistent();
+    {
+        UIP4DisplayPage::Callbacks pageCbs{};
+        pageCbs.dispatchUI = m_callbacks.dispatchUI;
+        pageCbs.previewBrightness = m_callbacks.previewBrightness;
+        pageCbs.postCommand = m_callbacks.postCommand;
+        pageCbs.notifyDeviceChanged = m_callbacks.notifyDeviceChanged;
+        pageCbs.switchDdcInputByTarget = m_callbacks.switchDdcInputByTarget;
+        pageCbs.openLayoutPage = [this, alive = m_alive] {
+            if (!alive || !*alive) return;
+            if (m_callbacks.dispatchUI)
+            {
+                m_callbacks.dispatchUI({ UITransition::Kind::Open, { UITransition::Page::Layout } });
+            }
+        };
+        pageCbs.refreshToolbar = [this, alive = m_alive] {
+            if (!alive || !*alive) return;
+            UpdateToolbarAndNotices();
+        };
+        m_displayPage = std::make_unique<UIP4DisplayPage>(
+            m_state, m_themeRuntime, m_navState, m_brightnessFlow, std::move(pageCbs));
+        m_displayPageHost.Children().Append(m_displayPage->Root());
+    }
     contentOuter.Children().Append(m_displayPageHost);
+
+    m_layoutPageHost = StackPanel();
+    m_layoutPageHost.Orientation(Orientation::Vertical);
+    m_layoutPageHost.Spacing(14.0);
+    m_layoutPageHost.Visibility(Visibility::Collapsed);
+    {
+        UIP4LayoutPage::Callbacks pageCbs{};
+        pageCbs.dispatchUI = m_callbacks.dispatchUI;
+        pageCbs.postCommand = m_callbacks.postCommand;
+        pageCbs.applyLayout = m_callbacks.applyLayout;
+        pageCbs.refreshToolbar = [this, alive = m_alive] {
+            if (!alive || !*alive) return;
+            UpdateToolbarAndNotices();
+        };
+        m_layoutPage = std::make_unique<UIP4LayoutPage>(m_state, m_themeRuntime, m_navState, std::move(pageCbs));
+        m_layoutPageHost.Children().Append(m_layoutPage->Root());
+    }
+    contentOuter.Children().Append(m_layoutPageHost);
 
     m_themePageHost = StackPanel();
     m_themePageHost.Orientation(Orientation::Vertical);
@@ -384,7 +431,7 @@ void UIP3ControlCenterWindow::BuildUi()
 
         UIP3Shell::EscContext ctx{};
         ctx.calibrationActive = m_state.screenCalibrationActive;
-        ctx.inAppTransientActive = m_brightnessFlow.IsDragging();
+        ctx.inAppTransientActive = m_brightnessFlow.IsDragging() || HasActiveInteraction();
         ctx.controlCenterOpen = IsVisible();
         ctx.platform = UIP3Shell::EscPlatform::Windows;
 
@@ -399,7 +446,7 @@ void UIP3ControlCenterWindow::BuildUi()
             args.Handled(true);
             break;
         case UIP3Shell::EscAction::CancelInAppTransientOperation:
-            CancelActiveBrightnessDrag();
+            CancelActiveInteractions();
             args.Handled(true);
             break;
         case UIP3Shell::EscAction::HideControlCenter:
@@ -413,178 +460,6 @@ void UIP3ControlCenterWindow::BuildUi()
 
     m_window.Content(m_root);
     m_window.SetTitleBar(m_dragRegion);
-}
-
-void UIP3ControlCenterWindow::BuildDisplayPagePersistent()
-{
-    auto const& snap = m_themeRuntime.Snapshot();
-
-    // 1. Display-01 Screen selector container
-    m_displaySelectorHost = Border();
-    m_displayPageHost.Children().Append(m_displaySelectorHost);
-
-    // 2. Display-02 Brightness card (shared BrightnessFlowController hotplug lock)
-    StackPanel brightnessBody;
-    brightnessBody.Orientation(Orientation::Vertical);
-    brightnessBody.Spacing(10.0);
-
-    m_displayBrightnessSlider = UIBase::Base06RangeSliderControl(snap, 1.0, 100.0, 1.0, L"%", false);
-    m_displayBrightnessSlider.SetWheelEnabled(true);
-    m_displayBrightnessSlider.SetAccessibleName(L"显示器，亮度");
-    m_displayBrightnessSlider.SyncUnknown(false);
-
-    UIBase::Base06Callbacks sliderCbs{};
-    sliderCbs.onBegin = [this, alive = m_alive](double /*value*/) {
-        if (!alive || !*alive) return;
-        std::wstring const targetId = m_summary.selected;
-        if (targetId.empty()) return;
-        if (m_brightnessFlow.BeginDrag(targetId, m_summary, m_revision))
-        {
-            m_hotplugNoticeText.clear();
-            m_themeRuntime.BeginInteraction();
-            if (!targetId.starts_with(L"builtin:") && m_callbacks.postCommand)
-            {
-                m_callbacks.postCommand(TrayProtocol::Command::BeginBacklightDrag, 0);
-            }
-            RefreshDisplayHotplugOrStateNotice();
-        }
-    };
-    sliderCbs.onPreview = [this, alive = m_alive](double value) {
-        if (!alive || !*alive) return;
-        int const intVal = static_cast<int>(std::lround(value));
-        auto const cmd = m_brightnessFlow.Preview(intVal, m_summary);
-        if (cmd.has_value())
-        {
-            if (m_callbacks.previewBrightness)
-            {
-                m_callbacks.previewBrightness(cmd->targetId, cmd->value);
-            }
-        }
-        else if (!m_brightnessFlow.IsDragging())
-        {
-            m_themeRuntime.EndInteraction();
-            if (m_brightnessFlow.LastEndReason() == UIP3Shell::DragEndReason::TargetReplaced ||
-                m_brightnessFlow.LastEndReason() == UIP3Shell::DragEndReason::TargetUnavailable)
-            {
-                m_hotplugNoticeText = L"目标显示器在拖动期间已断开或变更，操作已安全取消。";
-            }
-            SyncDisplayBrightnessSlider(true);
-            RefreshDisplayHotplugOrStateNotice();
-        }
-    };
-    sliderCbs.onCommit = [this, alive = m_alive](double value, UIBase::Base06CommitReason reason) {
-        if (!alive || !*alive) return;
-        int const intVal = static_cast<int>(std::lround(value));
-        if (reason == UIBase::Base06CommitReason::Keyboard ||
-            reason == UIBase::Base06CommitReason::Wheel)
-        {
-            bool const wasDragging = m_brightnessFlow.IsDragging();
-            std::wstring const targetId = m_summary.selected;
-            if (!wasDragging)
-            {
-                if (!m_brightnessFlow.BeginDrag(targetId, m_summary, m_revision))
-                {
-                    SyncDisplayBrightnessSlider(true);
-                    return;
-                }
-            }
-            auto const cmd = m_brightnessFlow.Commit(
-                intVal, UIP3Shell::DragEndReason::KeyboardCommitted, m_summary);
-            if (wasDragging) m_themeRuntime.EndInteraction();
-            if (cmd.has_value() && m_callbacks.dispatchUI)
-            {
-                m_callbacks.dispatchUI({
-                    UITransition::Kind::Brightness,
-                    { UITransition::Page::Display, cmd->targetId },
-                    cmd->value
-                });
-            }
-            SyncDisplayBrightnessSlider(false);
-            return;
-        }
-
-        m_themeRuntime.EndInteraction();
-        UIP3Shell::DragEndReason const flowReason =
-            (reason == UIBase::Base06CommitReason::DragEnd)
-                ? UIP3Shell::DragEndReason::PointerReleased
-                : (reason == UIBase::Base06CommitReason::CaptureLost
-                    ? UIP3Shell::DragEndReason::CaptureLost
-                    : UIP3Shell::DragEndReason::Cancelled);
-        auto const cmd = m_brightnessFlow.Commit(intVal, flowReason, m_summary);
-        if (cmd.has_value() && m_callbacks.dispatchUI)
-        {
-            m_callbacks.dispatchUI({
-                UITransition::Kind::Brightness,
-                { UITransition::Page::Display, cmd->targetId },
-                cmd->value
-            });
-        }
-        else if (m_brightnessFlow.LastEndReason() == UIP3Shell::DragEndReason::TargetReplaced ||
-                 m_brightnessFlow.LastEndReason() == UIP3Shell::DragEndReason::TargetUnavailable)
-        {
-            m_hotplugNoticeText = L"目标显示器在拖动期间已变更，未执行误写入。";
-        }
-        SyncDisplayBrightnessSlider(false);
-        RefreshDisplayHotplugOrStateNotice();
-    };
-    sliderCbs.onCancel = [this, alive = m_alive](UIBase::Base06CommitReason reason) {
-        if (!alive || !*alive) return;
-        m_themeRuntime.EndInteraction();
-        m_brightnessFlow.CancelDrag(
-            reason == UIBase::Base06CommitReason::CaptureLost
-                ? UIP3Shell::DragEndReason::CaptureLost
-                : UIP3Shell::DragEndReason::Cancelled);
-        SyncDisplayBrightnessSlider(true);
-    };
-    m_displayBrightnessSlider.SetCallbacks(std::move(sliderCbs));
-    brightnessBody.Children().Append(m_displayBrightnessSlider.Root());
-
-    m_displayNoticeHost = Border();
-    m_displayNoticeHost.Visibility(Visibility::Collapsed);
-    brightnessBody.Children().Append(m_displayNoticeHost);
-
-    UIBase::Base01GroupOptions brightOpts{};
-    brightOpts.title = L"显示器亮度（Display-02）";
-    brightOpts.subtitle = L"与快捷面板共享稳定身份锁与热插拔中断保护";
-    brightOpts.accessibleName = L"显示器亮度控制";
-    m_displayBrightnessGroup = std::make_unique<UIBase::Base01Group>(
-        UIBase::CreateBase01Group(snap, brightnessBody, std::move(brightOpts)));
-    m_displayPageHost.Children().Append(m_displayBrightnessGroup->Root());
-
-    // 3. Link to legacy Monitor Settings for unmigrated M1/M2 advanced controls
-    StackPanel legacyBody;
-    legacyBody.Orientation(Orientation::Vertical);
-    legacyBody.Spacing(10.0);
-
-    TextBlock legacyHint;
-    legacyHint.Text(L"输入源端口学习、无线 ADB / 蓝牙配对、排列画布与高级硬件调光将在后续批次迁移，当前可直接跳转经典显示器设置。");
-    legacyHint.TextWrapping(TextWrapping::Wrap);
-    UIThemeWin::ApplyFontSpec(legacyHint, snap.tokens.typeCaption, snap.environment.fontScale);
-    legacyHint.Foreground(UIThemeWin::ToBrush(snap.tokens.Color("color.secondary")));
-    legacyBody.Children().Append(legacyHint);
-
-    UIBase::Base02ButtonOptions legacyBtnOpts{};
-    legacyBtnOpts.label = L"打开经典显示器高级设置";
-    legacyBtnOpts.leadingGlyph = L"\uE713";
-    legacyBtnOpts.variant = UIBase::Base02Variant::Outlined;
-    legacyBtnOpts.minHeight = 32.0;
-    legacyBtnOpts.accessibleName = L"打开经典显示器高级设置";
-    legacyBtnOpts.onClick = [this, alive = m_alive] {
-        if (!alive || !*alive) return;
-        if (m_callbacks.openLegacyMonitorsPane)
-        {
-            m_callbacks.openLegacyMonitorsPane();
-        }
-    };
-    m_legacyMonitorsBtn = std::make_unique<UIBase::Base02Button>(
-        UIBase::CreateBase02ActionButton(snap, std::move(legacyBtnOpts)));
-    legacyBody.Children().Append(m_legacyMonitorsBtn->Root());
-
-    UIBase::Base01GroupOptions legacyGrpOpts{};
-    legacyGrpOpts.title = L"高级显示器配置（经典兼容入口）";
-    m_legacyFallbackGroup = std::make_unique<UIBase::Base01Group>(
-        UIBase::CreateBase01Group(snap, legacyBody, std::move(legacyGrpOpts)));
-    m_displayPageHost.Children().Append(m_legacyFallbackGroup->Root());
 }
 
 void UIP3ControlCenterWindow::ApplyTitleBarTheme()
@@ -641,11 +516,9 @@ void UIP3ControlCenterWindow::ApplyThemeVisuals()
     if (m_forwardBtn) m_forwardBtn->ApplySnapshot(snap);
     if (m_returnSourceBtn) m_returnSourceBtn->ApplySnapshot(snap);
     if (m_refreshBtn) m_refreshBtn->ApplySnapshot(snap);
-    if (m_displaySelector) m_displaySelector->ApplySnapshot(snap);
-    if (m_displayBrightnessGroup) m_displayBrightnessGroup->ApplySnapshot(snap);
-    m_displayBrightnessSlider.ApplySnapshot(snap);
-    if (m_legacyFallbackGroup) m_legacyFallbackGroup->ApplySnapshot(snap);
-    if (m_legacyMonitorsBtn) m_legacyMonitorsBtn->ApplySnapshot(snap);
+    if (m_displayPage) m_displayPage->ApplyThemeVisuals();
+    if (m_layoutPage) m_layoutPage->ApplyThemeVisuals();
+    if (m_homeCanvas) m_homeCanvas->ApplyThemeVisuals();
 
     m_lastThemeSequence = snap.sequence;
 }
@@ -764,9 +637,10 @@ void UIP3ControlCenterWindow::UpdateToolbarAndNotices()
         if (!alive || !*alive) return;
         m_navState.ClearMissingTargetNotice();
         UpdateToolbarAndNotices();
-        if (m_navState.CurrentRoute().page == UITransition::Page::Display)
+        auto const page = m_navState.CurrentRoute().page;
+        if (page == UITransition::Page::Display || page == UITransition::Page::Layout)
         {
-            UpdateDisplayPage(true);
+            SwitchVisiblePage(page, true);
         }
     };
     m_missingTargetNotice = UIBase::CreateBase10InlineNotice(snap, std::move(opts));
@@ -774,8 +648,27 @@ void UIP3ControlCenterWindow::UpdateToolbarAndNotices()
     m_missingTargetNoticeHost.Visibility(Visibility::Visible);
 }
 
-void UIP3ControlCenterWindow::SwitchVisiblePage(UITransition::Page page, bool forceRebuild)
+void UIP3ControlCenterWindow::SwitchVisiblePage(UITransition::Page page, bool forceRebuild, bool dragInterrupted)
 {
+    // Leaving a page cancels ONLY that page's own transient drafts (never the Quick Panel's shared flow while
+    // the Control Center merely receives snapshots).
+    if (page != m_lastVisiblePage)
+    {
+        if (m_lastVisiblePage == UITransition::Page::Display && m_displayPage)
+        {
+            m_displayPage->CancelTransientInteractions();
+        }
+        else if (m_lastVisiblePage == UITransition::Page::Layout && m_layoutPage)
+        {
+            m_layoutPage->CancelTransientInteractions();
+        }
+        else if (m_lastVisiblePage == UITransition::Page::Home && m_homeCanvas)
+        {
+            m_homeCanvas->CancelInteraction();
+        }
+        m_lastVisiblePage = page;
+    }
+
     if (m_homePageHost)
     {
         m_homePageHost.Visibility(page == UITransition::Page::Home ? Visibility::Visible : Visibility::Collapsed);
@@ -783,6 +676,10 @@ void UIP3ControlCenterWindow::SwitchVisiblePage(UITransition::Page page, bool fo
     if (m_displayPageHost)
     {
         m_displayPageHost.Visibility(page == UITransition::Page::Display ? Visibility::Visible : Visibility::Collapsed);
+    }
+    if (m_layoutPageHost)
+    {
+        m_layoutPageHost.Visibility(page == UITransition::Page::Layout ? Visibility::Visible : Visibility::Collapsed);
     }
     if (m_themePageHost)
     {
@@ -797,10 +694,24 @@ void UIP3ControlCenterWindow::SwitchVisiblePage(UITransition::Page page, bool fo
             m_lastHomeSig = sig;
             RebuildHomePage();
         }
+        if (m_homeCanvas)
+        {
+            m_homeCanvas->SyncFromSnapshot();
+        }
     }
     else if (page == UITransition::Page::Display)
     {
-        UpdateDisplayPage(forceRebuild);
+        if (m_displayPage)
+        {
+            m_displayPage->Present(m_summary, m_revision, forceRebuild, dragInterrupted);
+        }
+    }
+    else if (page == UITransition::Page::Layout)
+    {
+        if (m_layoutPage)
+        {
+            m_layoutPage->Present(m_summary, m_revision, forceRebuild);
+        }
     }
     else if (page == UITransition::Page::Theme)
     {
@@ -830,12 +741,20 @@ void UIP3ControlCenterWindow::RebuildHomePage()
     auto const proj = UIP3Shell::DesktopOverviewProjection::FromSummary(
         m_summary, activeTransfers, pausedTransfers);
 
+    // Detach the persistent read-only canvas from the previous slot BEFORE the old subtree is dropped
+    // (a XAML element can only have one parent; the slot is recreated on every rebuild).
+    if (m_homeCanvasSlot)
+    {
+        m_homeCanvasSlot.Child(nullptr);
+        m_homeCanvasSlot = nullptr;
+    }
     m_homePageHost.Children().Clear();
     m_homeGroups.clear();
     m_homeRows.clear();
     m_homeReadouts.clear();
     m_homeNotices.clear();
     m_homeProgress.clear();
+    m_homeButtons.clear();
 
     // 1. Local Displays read-only summary
     StackPanel displaysList;
@@ -929,6 +848,29 @@ void UIP3ControlCenterWindow::RebuildHomePage()
     dispGrpOpts.title = L"桌面屏幕概览";
     dispGrpOpts.subtitle = L"只读状态总览，点击任意屏幕跳转到对应详情页";
     m_homeGroups.push_back(UIBase::CreateBase01Group(snap, displaysList, std::move(dispGrpOpts)));
+    m_homePageHost.Children().Append(m_homeGroups.back().Root());
+
+    // 1b. Layout-01 read-only proportional physical-mm canvas (Shell-06 overview: ZERO drag / nudge / commit)
+    if (!m_homeCanvas)
+    {
+        UIP4LayoutCanvasView::Callbacks canvasCbs{};
+        canvasCbs.onActivateReadOnly = [this, alive = m_alive](std::wstring const&) {
+            if (!alive || !*alive) return;
+            if (m_callbacks.dispatchUI)
+            {
+                m_callbacks.dispatchUI({ UITransition::Kind::Open, { UITransition::Page::Layout } });
+            }
+        };
+        m_homeCanvas = std::make_unique<UIP4LayoutCanvasView>(
+            m_state, m_themeRuntime, /*readOnly=*/true, 180.0, std::move(canvasCbs));
+    }
+    m_homeCanvasSlot = Border();
+    m_homeCanvasSlot.Child(m_homeCanvas->Root());
+    UIBase::Base01GroupOptions canvasGrpOpts{};
+    canvasGrpOpts.title = L"屏幕排列概览";
+    canvasGrpOpts.subtitle = L"只读预览，点击屏幕前往排列与校准";
+    canvasGrpOpts.accessibleName = L"屏幕排列只读概览";
+    m_homeGroups.push_back(UIBase::CreateBase01Group(snap, m_homeCanvasSlot, std::move(canvasGrpOpts)));
     m_homePageHost.Children().Append(m_homeGroups.back().Root());
 
     // 2. Peer & Transfers read-only summary (static Base-09 + flat Base-11)
@@ -1032,6 +974,23 @@ void UIP3ControlCenterWindow::RebuildHomePage()
     m_homeRows.push_back(UIBase::CreateBase03SettingsRow(snap, std::move(seamRowOpts)));
     synergyList.Children().Append(m_homeRows.back().Root());
 
+    // L09: explicit Peer / Synergy -> Layout bridge preserving Return-to-Source.
+    UIBase::Base02ButtonOptions layoutJumpOpts{};
+    layoutJumpOpts.label = L"打开排列与校准";
+    layoutJumpOpts.leadingGlyph = L"\uE7FB";
+    layoutJumpOpts.variant = UIBase::Base02Variant::Outlined;
+    layoutJumpOpts.minHeight = 32.0;
+    layoutJumpOpts.accessibleName = L"从多机协同打开排列与校准";
+    layoutJumpOpts.onClick = [this, alive = m_alive] {
+        if (!alive || !*alive) return;
+        if (m_callbacks.openLayoutFromPeer)
+        {
+            m_callbacks.openLayoutFromPeer();
+        }
+    };
+    m_homeButtons.push_back(UIBase::CreateBase02ActionButton(snap, std::move(layoutJumpOpts)));
+    synergyList.Children().Append(m_homeButtons.back().Root());
+
     UIBase::Base01GroupOptions synGrpOpts{};
     synGrpOpts.title = L"多机协同与接缝";
     m_homeGroups.push_back(UIBase::CreateBase01Group(snap, synergyList, std::move(synGrpOpts)));
@@ -1069,207 +1028,6 @@ void UIP3ControlCenterWindow::RebuildHomePage()
     audGrpOpts.title = L"音频输出概览";
     m_homeGroups.push_back(UIBase::CreateBase01Group(snap, m_homeRows.back().Root(), std::move(audGrpOpts)));
     m_homePageHost.Children().Append(m_homeGroups.back().Root());
-}
-
-void UIP3ControlCenterWindow::UpdateDisplayPage(bool force)
-{
-    auto const& snap = m_themeRuntime.Snapshot();
-    bool const suspendedByMissingNotice = !m_navState.MissingTargetNotice().empty();
-    std::wstring const selSig = BuildDisplaySelectorSignature()
-        + L"|" + (suspendedByMissingNotice ? L"1" : L"0")
-        + L"|" + std::to_wstring(snap.sequence);
-    if (force || selSig != m_lastDisplaySelectorSig)
-    {
-        m_lastDisplaySelectorSig = selSig;
-        UIBase::Base05OptionGroupOptions opts{};
-        opts.selectionMode = UIBase::Base05SelectionMode::Single;
-        opts.accessibleName = L"控制中心显示器选择";
-        for (auto const& s : m_summary.screens)
-        {
-            if (s.id.empty()) continue;
-            UIBase::Base05OptionItem item{};
-            item.id = Util::WideToUtf8(s.id);
-            item.label = s.name.empty() ? L"显示器" : s.name;
-            item.enabled = true;
-            item.accessibleName = item.label + (s.online ? L"，在线" : L"，离线");
-            opts.items.push_back(std::move(item));
-        }
-        if (!suspendedByMissingNotice && !m_summary.selected.empty())
-        {
-            opts.selectedIds = { Util::WideToUtf8(m_summary.selected) };
-        }
-        opts.onSelectionRequested = [this, alive = m_alive](std::string const& utf8Id, bool desired) {
-            if (!alive || !*alive) return;
-            if (!desired) return;
-            std::wstring const targetId = Util::Utf8ToWide(utf8Id);
-            if (targetId.empty()) return;
-            m_hotplugNoticeText.clear();
-            if (!m_navState.MissingTargetNotice().empty())
-            {
-                m_navState.ClearMissingTargetNotice();
-                UpdateToolbarAndNotices();
-                if (m_displaySelector)
-                {
-                    m_displaySelector->SetSelectedIds({ utf8Id });
-                }
-                SyncDisplayBrightnessSlider(true);
-                RefreshDisplayHotplugOrStateNotice();
-            }
-            if (m_callbacks.dispatchUI)
-            {
-                m_callbacks.dispatchUI({
-                    UITransition::Kind::SelectScreen,
-                    { UITransition::Page::Display, targetId }
-                });
-            }
-        };
-
-        if (opts.items.empty())
-        {
-            m_displaySelector.reset();
-            UIBase::Base10NoticeOptions emptyOpts{};
-            emptyOpts.kind = UIBase::Base10NoticeKind::Empty;
-            emptyOpts.title = L"未检测到显示器";
-            emptyOpts.reason = L"连接显示器后即可在此按稳定身份调节亮度。";
-            m_displayEmptyNotice = UIBase::CreateBase10InlineNotice(snap, std::move(emptyOpts));
-            m_displaySelectorHost.Child(m_displayEmptyNotice->Root());
-        }
-        else
-        {
-            m_displayEmptyNotice.reset();
-            m_displaySelector = std::make_unique<UIBase::Base05OptionGroup>(
-                UIBase::CreateBase05OptionGroup(snap, std::move(opts)));
-            m_displaySelectorHost.Child(m_displaySelector->Root());
-        }
-    }
-    else if (m_displaySelector)
-    {
-        if (suspendedByMissingNotice || m_summary.selected.empty())
-        {
-            m_displaySelector->SetSelectedIds({});
-        }
-        else
-        {
-            m_displaySelector->SetSelectedIds({ Util::WideToUtf8(m_summary.selected) });
-        }
-    }
-
-    SyncDisplayBrightnessSlider(false);
-    RefreshDisplayHotplugOrStateNotice();
-}
-
-void UIP3ControlCenterWindow::SyncDisplayBrightnessSlider(bool forceResetDrag)
-{
-    if (!m_navState.MissingTargetNotice().empty())
-    {
-        m_displayBrightnessSlider.SetAccessibleName(L"显示器，亮度");
-        m_displayBrightnessSlider.SetBounds(1.0, 100.0, 1.0, L"%");
-        m_displayBrightnessSlider.SyncUnsupported();
-        return;
-    }
-
-    auto const* selected = m_summary.Target(m_summary.selected);
-    m_displayBrightnessSlider.SetAccessibleName(ActiveScreenDisplayName() + L"，亮度");
-
-    if (!selected)
-    {
-        m_displayBrightnessSlider.SetBounds(1.0, 100.0, 1.0, L"%");
-        m_displayBrightnessSlider.SyncUnsupported();
-        return;
-    }
-
-    int const minVal = UITransition::MinimumBrightness(selected->id);
-    m_displayBrightnessSlider.SetBounds(static_cast<double>(minVal), 100.0, 1.0, L"%");
-
-    if (!forceResetDrag && m_brightnessFlow.IsDragging() && m_brightnessFlow.ShouldIgnoreReadback(selected->id))
-    {
-        return;
-    }
-
-    auto const avail = UIP3Shell::BrightnessFlowController::ResolveAvailability(selected->id, m_summary);
-    switch (avail)
-    {
-    case UITheme::RangeAvailability::Unsupported:
-        m_displayBrightnessSlider.SyncUnsupported();
-        break;
-    case UITheme::RangeAvailability::Unknown:
-        m_displayBrightnessSlider.SyncUnknown(false);
-        break;
-    case UITheme::RangeAvailability::Available:
-        if (selected->brightness.has_value())
-        {
-            if (forceResetDrag)
-            {
-                m_displayBrightnessSlider.SyncValue(static_cast<double>(*selected->brightness), false, false, false);
-            }
-            m_displayBrightnessSlider.SyncValue(static_cast<double>(*selected->brightness), true, false, false);
-        }
-        else
-        {
-            m_displayBrightnessSlider.SyncUnknown(false);
-        }
-        break;
-    }
-}
-
-void UIP3ControlCenterWindow::RefreshDisplayHotplugOrStateNotice()
-{
-    if (!m_displayNoticeHost) return;
-    auto const& snap = m_themeRuntime.Snapshot();
-    auto const* selected = m_summary.Target(m_summary.selected);
-
-    std::wstring sig;
-    UIBase::Base10NoticeOptions opts{};
-    bool show = false;
-
-    if (!m_hotplugNoticeText.empty())
-    {
-        show = true;
-        opts.kind = UIBase::Base10NoticeKind::Recoverable;
-        opts.title = L"亮度拖动已中断";
-        opts.reason = m_hotplugNoticeText;
-        sig = L"hotplug|" + m_hotplugNoticeText;
-    }
-    else if (selected && !selected->online)
-    {
-        show = true;
-        opts.kind = UIBase::Base10NoticeKind::Offline;
-        opts.title = L"当前显示器离线";
-        opts.reason = L"显示器暂不可达，请检查连接或刷新状态。";
-        sig = L"offline|" + selected->id;
-    }
-    else if (selected && selected->sleeping)
-    {
-        show = true;
-        opts.kind = UIBase::Base10NoticeKind::Offline;
-        opts.title = L"当前显示器已熄屏";
-        opts.reason = L"屏幕处于软熄屏状态，唤醒后可继续调节亮度。";
-        sig = L"sleep|" + selected->id;
-    }
-    else if (selected && !selected->brightness.has_value())
-    {
-        show = true;
-        opts.kind = UIBase::Base10NoticeKind::Empty;
-        opts.title = L"亮度读数未知";
-        opts.reason = L"尚未获取到硬件亮度值（不假冒 0%），请稍候或刷新。";
-        sig = L"unknown|" + selected->id;
-    }
-
-    sig += L"|" + std::to_wstring(snap.sequence);
-    if (sig == m_lastDisplayNoticeSig) return;
-    m_lastDisplayNoticeSig = sig;
-
-    if (!show)
-    {
-        m_displayStateNotice.reset();
-        m_displayNoticeHost.Child(nullptr);
-        m_displayNoticeHost.Visibility(Visibility::Collapsed);
-        return;
-    }
-
-    m_displayStateNotice = UIBase::CreateBase10InlineNotice(snap, std::move(opts));
-    m_displayNoticeHost.Child(m_displayStateNotice->Root());
-    m_displayNoticeHost.Visibility(Visibility::Visible);
 }
 
 void UIP3ControlCenterWindow::RebuildThemePage()
@@ -1431,12 +1189,24 @@ void UIP3ControlCenterWindow::RebuildThemePage()
     m_themePageHost.Children().Append(m_themeGroups.back().Root());
 }
 
-void UIP3ControlCenterWindow::CancelActiveBrightnessDrag()
+void UIP3ControlCenterWindow::CancelActiveInteractions()
 {
-    if (!m_brightnessFlow.IsDragging()) return;
-    m_brightnessFlow.CancelDrag(UIP3Shell::DragEndReason::Cancelled);
-    m_themeRuntime.EndInteraction();
-    SyncDisplayBrightnessSlider(true);
+    // Cancel = zero hardware commands: pages abort drags / safe-port-learning / canvas drafts and release captures.
+    if (m_displayPage) m_displayPage->CancelTransientInteractions();
+    if (m_layoutPage) m_layoutPage->CancelTransientInteractions();
+    if (m_homeCanvas) m_homeCanvas->CancelInteraction();
+    if (m_brightnessFlow.IsDragging())
+    {
+        m_brightnessFlow.CancelDrag(UIP3Shell::DragEndReason::Cancelled);
+        m_themeRuntime.EndInteraction();
+    }
+}
+
+bool UIP3ControlCenterWindow::HasActiveInteraction() const
+{
+    return (m_displayPage && m_displayPage->HasActiveInteraction())
+        || (m_layoutPage && m_layoutPage->HasActiveInteraction())
+        || (m_homeCanvas && m_homeCanvas->IsInteracting());
 }
 
 void UIP3ControlCenterWindow::PresentRoute(
@@ -1468,11 +1238,6 @@ void UIP3ControlCenterWindow::ApplyState(
     m_summary = summary;
     m_revision = revision;
 
-    if (dragInterrupted)
-    {
-        m_hotplugNoticeText = L"目标显示器在拖动期间已断开或切换，操作已安全取消。";
-    }
-
     m_navState.ReconcileSummary(m_summary);
 
     bool const themeChanged = m_themeRuntime.RefreshEnvironment()
@@ -1484,11 +1249,7 @@ void UIP3ControlCenterWindow::ApplyState(
 
     RebuildSidebar(themeChanged);
     UpdateToolbarAndNotices();
-    SwitchVisiblePage(m_navState.CurrentRoute().page, themeChanged || dragInterrupted);
-    if (dragInterrupted)
-    {
-        SyncDisplayBrightnessSlider(true);
-    }
+    SwitchVisiblePage(m_navState.CurrentRoute().page, themeChanged || dragInterrupted, dragInterrupted);
 }
 
 void UIP3ControlCenterWindow::ConfigureWindowSize(bool center)
@@ -1557,7 +1318,7 @@ void UIP3ControlCenterWindow::Show()
 void UIP3ControlCenterWindow::Hide()
 {
     if (!m_appWindow) return;
-    CancelActiveBrightnessDrag();
+    CancelActiveInteractions();
     m_navState.Close();
     if (m_appWindow.IsVisible())
     {
@@ -1568,25 +1329,6 @@ void UIP3ControlCenterWindow::Hide()
 bool UIP3ControlCenterWindow::IsVisible() const
 {
     return m_hwnd != nullptr && IsWindowVisible(m_hwnd) != FALSE;
-}
-
-std::wstring UIP3ControlCenterWindow::ActiveScreenDisplayName() const
-{
-    if (auto const* selected = m_summary.Target(m_summary.selected))
-    {
-        return selected->name.empty() ? L"显示器" : selected->name;
-    }
-    return L"显示器";
-}
-
-std::wstring UIP3ControlCenterWindow::BuildDisplaySelectorSignature() const
-{
-    std::wstring sig = m_summary.selected;
-    for (auto const& s : m_summary.screens)
-    {
-        sig += L"|" + s.id + L":" + s.name + L":" + (s.online ? L"1" : L"0");
-    }
-    return sig;
 }
 
 std::wstring UIP3ControlCenterWindow::BuildHomeSignature() const

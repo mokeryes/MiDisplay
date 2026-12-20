@@ -16,9 +16,11 @@
 #include "UIBaseComponents.h"
 #include "UIP3ShellModel.h"
 #include "UIP3ThemeRuntime.h"
+#include "UIP4DisplayLayoutModel.h"
 #include "UITransition.h"
 
 // P3 Shell-02 / Shell-03 / Display-01 / Display-02 / Base-06 / E06 / E09 / E10
+// + P4a M1 Quick Controls (Display-01..05, D01-D12, D21) + M2 Layout-04 calibration entry / L09 jump.
 // Borderless 376 DIP WinUI 3 Quick Panel behind UITransition::Policy.
 class UIP3QuickPanel
 {
@@ -64,6 +66,24 @@ private:
     void RefreshHotplugOrStateNotice();
     void UpdateHeaderAndFooter();
     void CancelActiveBrightnessDrag();
+
+    // P4a M1 / M2 Screen tab modules (persistent sliders; structural sections rebuilt by signature only)
+    void BuildM1Modules();
+    void SyncM1Modules(bool force = false);
+    void ApplyM1Theme();
+    void CancelM1Drags();
+    void SyncRepairNotice(bool force);
+    void RebuildInputModule(bool force);
+    void RebuildRecoveryModule(bool force);
+    void WireSimpleSlider(
+        UIBase::Base06RangeSliderControl& slider,
+        bool* dragging,
+        std::function<void()> onBegin,
+        std::function<void(int)> onWrite);
+    winrt::Microsoft::UI::Xaml::Controls::StackPanel MakeCaptionedRow(
+        std::wstring const& caption,
+        winrt::Microsoft::UI::Xaml::UIElement const& body,
+        std::vector<winrt::Microsoft::UI::Xaml::Controls::TextBlock>& captionSink);
 
     void ResizeToFitContent();
     void CapturePanelAnchor();
@@ -137,6 +157,56 @@ private:
     std::wstring m_lastScreenSelectorSig;
     std::wstring m_lastNoticeSig;
     std::wstring m_lastGuidanceSig;
+
+    // Display-01 status badge + D21 connection / repair notice
+    std::optional<UIBase::Base09StatusReadout> m_statusReadout;
+    winrt::Microsoft::UI::Xaml::Controls::Border m_repairHost{ nullptr };
+    std::optional<UIBase::Base10InlineNotice> m_repairNotice;
+    std::vector<UIBase::Base02Button> m_repairButtons;
+    std::wstring m_lastRepairSig;
+
+    // Display-02: Tier 0 built-in WMI brightness card (D02) + contrast (D04) + monitor volume / mute (D05)
+    std::unique_ptr<UIBase::Base01Group> m_builtinGroup;
+    UIBase::Base06RangeSliderControl m_builtinSlider;
+    bool m_builtinDragging{ false };
+    std::unique_ptr<UIBase::Base01Group> m_adjustGroup;
+    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_contrastRow{ nullptr };
+    UIBase::Base06RangeSliderControl m_contrastSlider;
+    bool m_contrastDragging{ false };
+    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_volumeRow{ nullptr };
+    UIBase::Base06RangeSliderControl m_volumeSlider;
+    bool m_volumeDragging{ false };
+    std::unique_ptr<UIBase::Base04ToggleControl> m_muteToggle;
+    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_muteRow{ nullptr };
+    std::vector<winrt::Microsoft::UI::Xaml::Controls::TextBlock> m_m1Captions;
+    ULONGLONG m_m1LastWriteTick{ 0 };
+    std::wstring m_lastM1SelectedKey;
+
+    // Display-03: picture mode / local dimming (Smart only)
+    std::unique_ptr<UIBase::Base01Group> m_pictureGroup;
+    std::unique_ptr<UIBase::Base05OptionGroup> m_pictureModeGroup;
+    std::unique_ptr<UIBase::Base05OptionGroup> m_dimmingGroup;
+    winrt::Microsoft::UI::Xaml::Controls::Border m_pictureHost{ nullptr };
+    std::vector<winrt::Microsoft::UI::Xaml::Controls::TextBlock> m_pictureTexts;
+    std::wstring m_lastPictureSig;
+
+    // Display-04: input source selector / sync toggle / DDC ports / peer pull-back (rebuilt by signature)
+    winrt::Microsoft::UI::Xaml::Controls::Border m_inputHost{ nullptr };
+    std::unique_ptr<UIBase::Base01Group> m_inputGroup;
+    std::unique_ptr<UIBase::Base05OptionGroup> m_smartInputGroup;
+    std::unique_ptr<UIBase::Base04ToggleControl> m_syncToggle;
+    std::vector<UIBase::Base02Button> m_inputButtons;
+    std::vector<UIBase::Base10InlineNotice> m_inputNotices;
+    std::vector<winrt::Microsoft::UI::Xaml::Controls::TextBlock> m_inputTexts;
+    std::wstring m_lastInputSig;
+
+    // Display-05: screen recovery / CCD soft-disconnect / binding swap (rebuilt by signature)
+    winrt::Microsoft::UI::Xaml::Controls::Border m_recoveryHost{ nullptr };
+    std::unique_ptr<UIBase::Base01Group> m_recoveryGroup;
+    std::vector<UIBase::Base09StatusReadout> m_recoveryReadouts;
+    std::vector<UIBase::Base02Button> m_recoveryButtons;
+    std::vector<UIBase::Base10InlineNotice> m_recoveryNotices;
+    std::wstring m_lastRecoverySig;
 
     // Synergy & Audio read-only summary hosts + owned widget handles (keeps weak_ptr handlers alive)
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_synergyTabHost{ nullptr };

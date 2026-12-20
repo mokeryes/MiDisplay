@@ -1,6 +1,7 @@
 #include "ScreenCalibrationOverlay.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -49,13 +50,33 @@ namespace Calibration
         }
 
         // 方案 C 低饱和工业仪表双色 Token：哑光赤陶丝 (#A66B60) + 冰川青光轨 (#2AA89A / #5EEAD4) + 熏黑曜石 (#131518)
+        // P4a Layout-05：可选主题视觉令牌（纯颜色；active=false 时与旧版固定配色逐字节一致）。
+        std::atomic<bool> g_themeActive{ false };
+        std::atomic<uint32_t> g_themeAccent{ 0 };
+        std::atomic<uint32_t> g_themeSurface{ 0 };
+        std::atomic<uint32_t> g_themeInk{ 0 };
+        std::atomic<uint32_t> g_themeLine{ 0 };
+
+        D2D1_COLOR_F ThemeOr(std::atomic<uint32_t> const& token, D2D1_COLOR_F fallback, float a) noexcept
+        {
+            if (!g_themeActive.load(std::memory_order_acquire)) return fallback;
+            uint32_t const argb = token.load(std::memory_order_relaxed);
+            return RgbaF(
+                static_cast<uint8_t>((argb >> 16) & 0xFFu),
+                static_cast<uint8_t>((argb >> 8) & 0xFFu),
+                static_cast<uint8_t>(argb & 0xFFu),
+                a);
+        }
+
+        // 方案 C 低饱和工业仪表双色 Token：哑光赤陶丝 (#A66B60) + 冰川青光轨 (#2AA89A / #5EEAD4) + 熏黑曜石 (#131518)
         D2D1_COLOR_F ColorTerracotta(float a) noexcept { return RgbaF(0xA6, 0x6B, 0x60, a); }
-        D2D1_COLOR_F ColorGlacierTeal(float a) noexcept { return RgbaF(0x2A, 0xA8, 0x9A, a); }
-        D2D1_COLOR_F ColorGlacierBright(float a) noexcept { return RgbaF(0x5E, 0xEA, 0xD4, a); }
-        D2D1_COLOR_F ColorIceCore(float a) noexcept { return RgbaF(0xEC, 0xFE, 0xFF, a); }
-        D2D1_COLOR_F ColorObsidian(float a) noexcept { return RgbaF(0x13, 0x15, 0x18, a); }
-        D2D1_COLOR_F ColorRulerInk(float a) noexcept { return RgbaF(0xE8, 0xED, 0xF2, a); }
-        D2D1_COLOR_F ColorDoneBtnText(float a) noexcept { return RgbaF(0xF4, 0xF8, 0xFA, a); }
+        D2D1_COLOR_F ColorGlacierTeal(float a) noexcept { return ThemeOr(g_themeAccent, RgbaF(0x2A, 0xA8, 0x9A, a), a); }
+        D2D1_COLOR_F ColorGlacierBright(float a) noexcept { return ThemeOr(g_themeAccent, RgbaF(0x5E, 0xEA, 0xD4, a), a); }
+        D2D1_COLOR_F ColorIceCore(float a) noexcept { return ThemeOr(g_themeInk, RgbaF(0xEC, 0xFE, 0xFF, a), a); }
+        D2D1_COLOR_F ColorObsidian(float a) noexcept { return ThemeOr(g_themeSurface, RgbaF(0x13, 0x15, 0x18, a), a); }
+        D2D1_COLOR_F ColorRulerInk(float a) noexcept { return ThemeOr(g_themeInk, RgbaF(0xE8, 0xED, 0xF2, a), a); }
+        D2D1_COLOR_F ColorDoneBtnText(float a) noexcept { return ThemeOr(g_themeInk, RgbaF(0xF4, 0xF8, 0xFA, a), a); }
+        D2D1_COLOR_F ColorThemeLine(D2D1_COLOR_F fallback, float a) noexcept { return ThemeOr(g_themeLine, fallback, a); }
         D2D1_COLOR_F ColorDarkBackdrop(float a) noexcept { return RgbaF(0x08, 0x0A, 0x0E, a); }
         D2D1_COLOR_F ColorGuideShadow(float a) noexcept { return RgbaF(0x0A, 0x0C, 0x10, a); }
         D2D1_COLOR_F ColorTStopShadow(float a) noexcept { return RgbaF(0x0C, 0x0E, 0x12, a); }
@@ -488,6 +509,15 @@ namespace Calibration
     {
         std::lock_guard<std::mutex> lk(m_mutex);
         m_onFinishClicked = std::move(callback);
+    }
+
+    void ScreenCalibrationOverlay::SetThemeTokens(OverlayThemeTokens const& tokens)
+    {
+        g_themeAccent.store(tokens.accentArgb, std::memory_order_relaxed);
+        g_themeSurface.store(tokens.surfaceArgb, std::memory_order_relaxed);
+        g_themeInk.store(tokens.inkArgb, std::memory_order_relaxed);
+        g_themeLine.store(tokens.lineArgb, std::memory_order_relaxed);
+        g_themeActive.store(tokens.active, std::memory_order_release);
     }
 
     ScreenRectPx ScreenCalibrationOverlay::GetDonePillScreenRect() const noexcept
@@ -2311,7 +2341,7 @@ namespace Calibration
             ComPtr<ID2D1SolidColorBrush> rimBrush;
             ComPtr<ID2D1SolidColorBrush> topSpecBrush;
             m_dcTarget->CreateSolidColorBrush(ColorObsidian(0.88f), &bgBrush);
-            m_dcTarget->CreateSolidColorBrush(ColorIceCore(0.16f), &rimBrush);
+            m_dcTarget->CreateSolidColorBrush(ColorThemeLine(ColorIceCore(0.16f), 0.16f), &rimBrush);
             m_dcTarget->CreateSolidColorBrush(ColorWhite(0.18f), &topSpecBrush);
             if (bgBrush) m_dcTarget->FillRoundedRectangle(pillShape, bgBrush.Get());
             if (rimBrush) m_dcTarget->DrawRoundedRectangle(pillShape, rimBrush.Get(), 1.0f);
@@ -2331,7 +2361,7 @@ namespace Calibration
             ComPtr<ID2D1SolidColorBrush> dividerBrush;
             m_dcTarget->CreateSolidColorBrush(ColorTerracotta(0.85f), &terracottaDotBrush);
             m_dcTarget->CreateSolidColorBrush(ColorGlacierBright(1.00f), &tealDotBrush);
-            m_dcTarget->CreateSolidColorBrush(ColorRulerInk(0.16f), &dividerBrush);
+            m_dcTarget->CreateSolidColorBrush(ColorThemeLine(ColorRulerInk(0.16f), 0.16f), &dividerBrush);
 
             if (terracottaDotBrush)
             {
@@ -2600,6 +2630,8 @@ namespace Calibration
         std::lock_guard<std::mutex> lk(m_mutex);
         m_onFinishClicked = std::move(callback);
     }
+
+    void ScreenCalibrationOverlay::SetThemeTokens(OverlayThemeTokens const&) {}
 
     void ScreenCalibrationOverlay::UpdateScene(OverlayScene scene)
     {

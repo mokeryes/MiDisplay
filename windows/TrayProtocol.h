@@ -31,6 +31,10 @@ namespace TrayProtocol
     constexpr ULONG_PTR PeerApplyLayoutId = 3;
     inline constexpr ULONG_PTR AudioMixerCommandId = 4;
     inline constexpr ULONG_PTR SetBrightnessByTargetId = 5;
+    // P4a: 单屏安全试切 / 按稳定身份切源（绝不依赖选中序号，亦绝不触发多屏同步切源）
+    inline constexpr ULONG_PTR SwitchDdcInputByTargetId = 6;
+    // P4a: 新 UI 激活时将主题色板的 4 个纯视觉令牌转交托盘进程内的实屏校准浮层（零几何语义）
+    inline constexpr ULONG_PTR SetOverlayThemeTokensId = 7;
     constexpr int MaxMonitors = 8;
     constexpr int MaxDdcInputs = 8;
     constexpr int MaxPeerDiscoveredHosts = 6;
@@ -387,6 +391,32 @@ namespace TrayProtocol
     };
     static_assert(std::is_trivially_copyable_v<SetBrightnessByTargetPayload>);
     static_assert(std::is_standard_layout_v<SetBrightnessByTargetPayload>);
+
+    // UI -> Tray WM_COPYDATA 载荷：按稳定屏幕身份对单块 DDC 外接屏切源 (dwData = SwitchDdcInputByTargetId)
+    // G01：requestId 由 UI 侧 SafePortLearningController 绑定 (stableKey, vcpOpcode, code, requestId)；
+    // 托盘侧只对 targetId 命中的唯一屏幕执行单屏写入，永不读取 syncInputSwitch、永不回退当前选中屏。
+    struct SwitchDdcInputByTargetPayload
+    {
+        wchar_t targetId[StableKeyCapacity + 16]{}; // "external:<stableKey>"
+        uint8_t vcpOpcode{ 0x60 };
+        uint16_t code{ 0 };
+        uint64_t requestId{ 0 };
+    };
+    static_assert(std::is_trivially_copyable_v<SwitchDdcInputByTargetPayload>);
+    static_assert(std::is_standard_layout_v<SwitchDdcInputByTargetPayload>);
+
+    // UI -> Tray WM_COPYDATA 载荷：实屏校准浮层可选主题视觉令牌 (dwData = SetOverlayThemeTokensId)
+    // 仅 accent / surface / ink / line 四个 ARGB32 颜色，active=false 表示恢复旧版固定配色。
+    struct OverlayThemeTokensPayload
+    {
+        bool active{ false };
+        uint32_t accentArgb{ 0 };
+        uint32_t surfaceArgb{ 0 };
+        uint32_t inkArgb{ 0 };
+        uint32_t lineArgb{ 0 };
+    };
+    static_assert(std::is_trivially_copyable_v<OverlayThemeTokensPayload>);
+    static_assert(std::is_standard_layout_v<OverlayThemeTokensPayload>);
 
     struct AudioMicSlot
     {

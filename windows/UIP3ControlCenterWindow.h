@@ -14,9 +14,11 @@
 #include "UIBaseComponents.h"
 #include "UIP3ShellModel.h"
 #include "UIP3ThemeRuntime.h"
+#include "UIP4DisplayPage.h"
+#include "UIP4LayoutPage.h"
 #include "UITransition.h"
 
-// P3 Shell-05 / Shell-06 / Shell-07 + P3 Display Detail (Display-01, Display-02, Base-06).
+// P3 Shell-05 / Shell-06 / Shell-07 + P4a M1 Display page (Display-01..11) + M2 Layout page (Layout-01..04).
 // Single reused resizable WinUI 3 Window behind UITransition::Policy.
 class UIP3ControlCenterWindow
 {
@@ -27,7 +29,14 @@ public:
         std::function<void(std::wstring const& id, int value)> previewBrightness;
         std::function<void(TrayProtocol::Command, int)> postCommand;
         std::function<void()> returnToQuickPanel;
-        std::function<void()> openLegacyMonitorsPane;
+        // P4a: device config saved by the Display page (legacy OnSaved == Request(Command::DeviceChanged)).
+        std::function<void()> notifyDeviceChanged;
+        // P4a G01: single-screen target-ID bound trial switch (SwitchDdcInputByTargetPayload).
+        std::function<bool(std::wstring const& targetId, uint8_t vcpOpcode, uint16_t code, uint64_t requestId)> switchDdcInputByTarget;
+        // P4a: PeerApplyLayoutId = 3 WM_COPYDATA delivery.
+        std::function<bool(TrayProtocol::PeerApplyLayoutPayload const&)> applyLayout;
+        // P4a L09: jump from the Peer / Synergy context to Layout preserving Return-to-Source.
+        std::function<void()> openLayoutFromPeer;
         std::function<bool(UITransition::Page)> isPageMigrated;
         std::function<bool()> canGoBack;
         std::function<bool()> canGoForward;
@@ -53,7 +62,6 @@ public:
 
 private:
     void BuildUi();
-    void BuildDisplayPagePersistent();
     void ApplyThemeVisuals();
     void ApplyTitleBarTheme();
     void ConfigureWindowSize(bool center);
@@ -61,16 +69,12 @@ private:
 
     void RebuildSidebar(bool force = false);
     void UpdateToolbarAndNotices();
-    void SwitchVisiblePage(UITransition::Page page, bool forceRebuild = false);
+    void SwitchVisiblePage(UITransition::Page page, bool forceRebuild = false, bool dragInterrupted = false);
     void RebuildHomePage();
-    void UpdateDisplayPage(bool force = false);
     void RebuildThemePage();
-    void SyncDisplayBrightnessSlider(bool forceResetDrag = false);
-    void RefreshDisplayHotplugOrStateNotice();
-    void CancelActiveBrightnessDrag();
+    void CancelActiveInteractions();
+    bool HasActiveInteraction() const;
 
-    std::wstring ActiveScreenDisplayName() const;
-    std::wstring BuildDisplaySelectorSignature() const;
     std::wstring BuildHomeSignature() const;
     std::wstring BuildThemeSignature() const;
 
@@ -83,8 +87,8 @@ private:
 
     UITransition::Summary m_summary{};
     uint64_t m_revision{ 0 };
-    std::wstring m_hotplugNoticeText;
     bool m_hasCenteredOnce{ false };
+    UITransition::Page m_lastVisiblePage{ UITransition::Page::Home };
 
     winrt::Microsoft::UI::Xaml::Window m_window{ nullptr };
     winrt::Microsoft::UI::Windowing::AppWindow m_appWindow{ nullptr };
@@ -115,6 +119,7 @@ private:
     std::optional<UIBase::Base10InlineNotice> m_missingTargetNotice;
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_homePageHost{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_displayPageHost{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_layoutPageHost{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_themePageHost{ nullptr };
 
     // Owned widget handles for dynamically rebuilt Home & Theme pages (keeps weak_ptr handlers alive)
@@ -123,6 +128,8 @@ private:
     std::vector<UIBase::Base09StatusReadout> m_homeReadouts;
     std::vector<UIBase::Base10InlineNotice> m_homeNotices;
     std::vector<UIBase::Base11ProgressIndicator> m_homeProgress;
+    std::vector<UIBase::Base02Button> m_homeButtons;
+    winrt::Microsoft::UI::Xaml::Controls::Border m_homeCanvasSlot{ nullptr };
 
     std::vector<UIBase::Base01Group> m_themeGroups;
     std::vector<UIBase::Base03SettingsRow> m_themeRows;
@@ -130,22 +137,16 @@ private:
     std::vector<UIBase::Base09StatusReadout> m_themeReadouts;
     std::vector<UIBase::Base10InlineNotice> m_themeNotices;
 
-    // Persistent Display-01 / Display-02 controls inside m_displayPageHost
-    winrt::Microsoft::UI::Xaml::Controls::Border m_displaySelectorHost{ nullptr };
-    std::unique_ptr<UIBase::Base05OptionGroup> m_displaySelector;
-    std::optional<UIBase::Base10InlineNotice> m_displayEmptyNotice;
-    std::unique_ptr<UIBase::Base01Group> m_displayBrightnessGroup;
-    UIBase::Base06RangeSliderControl m_displayBrightnessSlider;
-    winrt::Microsoft::UI::Xaml::Controls::Border m_displayNoticeHost{ nullptr };
-    std::optional<UIBase::Base10InlineNotice> m_displayStateNotice;
-    std::unique_ptr<UIBase::Base01Group> m_legacyFallbackGroup;
-    std::unique_ptr<UIBase::Base02Button> m_legacyMonitorsBtn;
+    // P4a native pages (own their persistent widgets; kept alive across snapshots so drags never break)
+    std::unique_ptr<UIP4DisplayPage> m_displayPage;
+    std::unique_ptr<UIP4LayoutPage> m_layoutPage;
+
+    // Shell-06 Home overview: strictly read-only Layout-01 canvas (ZERO drag / nudge / commit)
+    std::unique_ptr<UIP4LayoutCanvasView> m_homeCanvas;
 
     std::wstring m_lastSidebarSig;
     std::wstring m_lastMissingNoticeSig;
     std::wstring m_lastHomeSig;
-    std::wstring m_lastDisplaySelectorSig;
-    std::wstring m_lastDisplayNoticeSig;
     std::wstring m_lastThemePageSig;
     uint64_t m_lastThemeSequence{ 0 };
 };
