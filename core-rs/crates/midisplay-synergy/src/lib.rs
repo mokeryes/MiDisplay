@@ -7,6 +7,7 @@ pub mod clipboard;
 pub mod codec;
 pub mod coordinator;
 pub mod file_engine;
+pub mod kvm;
 pub mod path_sanitizer;
 
 pub use clipboard::{
@@ -39,6 +40,7 @@ pub use file_engine::{
     MAX_BATCH_ENTRIES, MAX_RECV_SLOTS, MAX_SEND_SLOTS, MAX_TOTAL_SLOTS,
     SMALL_FILE_BATCH_THRESHOLD, SMALL_TRANSFER_P1_THRESHOLD_BYTES, SOLO_CHUNK_BYTES,
 };
+pub use kvm::*;
 pub use path_sanitizer::{
     resolve_safe_destination, sanitize_relative_path, sanitize_single_file_name,
     AtomicStagingCommitter, CommitError, PathSanitizeError, SanitizedRelPath,
