@@ -1873,6 +1873,52 @@ void VolumeHud::ShowDisplayIdentify(
 void VolumeHud::SetThemePalette(std::optional<UiPalette> const& palette)
 {
     m_themePalette = palette;
+    if (!IsVisible() || !m_hwnd || !m_memDc || !m_dibBits || m_bmpWidth <= 0 || m_bmpHeight <= 0)
+    {
+        return;
+    }
+    if (!EnsureGraphicsResources() || !m_dcTarget)
+    {
+        return;
+    }
+
+    bool const dark = !Ui::SystemUsesLightTheme();
+    m_palette = m_themePalette.has_value() ? *m_themePalette : Ui::Palette(dark, Ui::SystemHighContrast());
+
+    HMONITOR monitor = MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTONEAREST);
+    UINT const dpi = QueryMonitorDpi(monitor, m_hwnd);
+    double const scale = static_cast<double>(dpi > 0 ? dpi : 96U) / 96.0;
+    float const totalWidthDip = static_cast<float>(static_cast<double>(m_bmpWidth) / scale);
+    float const totalHeightDip = static_cast<float>(static_cast<double>(m_bmpHeight) / scale);
+    float const bodyWidthDip = (std::max)(1.0f, totalWidthDip - kShadowInsetDip * 2.0f);
+    float const bodyHeightDip = (std::max)(1.0f, totalHeightDip - kShadowInsetDip * 2.0f);
+
+    std::memset(m_dibBits, 0, static_cast<size_t>(m_bmpWidth) * static_cast<size_t>(m_bmpHeight) * 4u);
+    RECT bindRect{ 0, 0, m_bmpWidth, m_bmpHeight };
+    if (FAILED(m_dcTarget->BindDC(m_memDc, &bindRect)))
+    {
+        return;
+    }
+
+    float const fDpi = static_cast<float>(dpi > 0 ? dpi : 96U);
+    m_dcTarget->SetDpi(fDpi, fDpi);
+    m_dcTarget->BeginDraw();
+    m_dcTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    DrawScene(m_dcTarget.Get(), totalWidthDip, totalHeightDip, bodyWidthDip, bodyHeightDip);
+
+    if (m_dcTarget->EndDraw() == D2DERR_RECREATE_TARGET)
+    {
+        m_dcTarget.Reset();
+        if (EnsureGraphicsResources() && m_dcTarget && SUCCEEDED(m_dcTarget->BindDC(m_memDc, &bindRect)))
+        {
+            m_dcTarget->SetDpi(fDpi, fDpi);
+            m_dcTarget->BeginDraw();
+            m_dcTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+            DrawScene(m_dcTarget.Get(), totalWidthDip, totalHeightDip, bodyWidthDip, bodyHeightDip);
+            m_dcTarget->EndDraw();
+        }
+    }
+    UpdateWindowAlpha(m_currentAlpha);
 }
 
 void VolumeHud::HideImmediately()

@@ -165,6 +165,11 @@ UIP3QuickPanel::~UIP3QuickPanel()
             m_root.PreviewKeyDown(m_previewKeyDownToken);
             m_previewKeyDownToken = {};
         }
+        if (m_root && m_actualThemeChangedToken.value)
+        {
+            m_root.ActualThemeChanged(m_actualThemeChangedToken);
+            m_actualThemeChangedToken = {};
+        }
         if (m_window && m_activatedToken.value)
         {
             m_window.Activated(m_activatedToken);
@@ -498,6 +503,14 @@ void UIP3QuickPanel::BuildUi()
     m_chromeGrid.Children().Append(m_footerBorder);
 
     m_root.Children().Append(m_chromeGrid);
+
+    m_actualThemeChangedToken = m_root.ActualThemeChanged([this, alive = m_alive](auto const&, auto const&) {
+        if (!alive || !*alive) return;
+        if (m_themeRuntime.RefreshEnvironment())
+        {
+            m_themeRuntime.NotifyThemeObservers();
+        }
+    });
 
     // INTERACTION.md §3.2 Esc priority: Calibration -> Active Drag -> Dismiss Quick Panel (never quits app)
     m_previewKeyDownToken = m_root.PreviewKeyDown([this, alive = m_alive](auto const&, KeyRoutedEventArgs const& args) {
@@ -1802,6 +1815,18 @@ void UIP3QuickPanel::CancelActiveBrightnessDrag()
     m_brightnessFlow.CancelDrag(UIP3Shell::DragEndReason::Cancelled);
     m_themeRuntime.EndInteraction();
     SyncBrightnessSliderFromFlow(true);
+}
+
+void UIP3QuickPanel::RefreshThemeFromRuntime()
+{
+    ApplyThemeVisuals();
+    UpdateHeaderAndFooter();
+    RebuildActiveTabContent(true);
+    if (IsVisible())
+    {
+        ResizeToFitContent();
+        PositionPanel();
+    }
 }
 
 void UIP3QuickPanel::ApplyState(

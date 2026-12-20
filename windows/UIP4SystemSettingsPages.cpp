@@ -507,6 +507,14 @@ struct UIP4KeysPage::Impl
     {
         if (hotkeysSuspended == suspend) return;
         hotkeysSuspended = suspend;
+        if (suspend)
+        {
+            themeRuntime.BeginInteraction("keys.hotkey.recording");
+        }
+        else
+        {
+            themeRuntime.EndInteraction("keys.hotkey.recording");
+        }
         if (callbacks.syncCommand)
         {
             callbacks.syncCommand(TP::Command::SetHotkeysSuspended, suspend ? 1 : 0);
