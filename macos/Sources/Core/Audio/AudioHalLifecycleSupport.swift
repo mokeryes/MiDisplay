@@ -383,15 +383,33 @@ public final class AudioFailureBackoffTracker: @unchecked Sendable {
 /// - `enqueueCleanup` 始终按序执行，确保旧资源与停止/退出清理无死锁、无竞态。
 public final class AudioHalLifecycleExecutor: @unchecked Sendable {
     public let queue: DispatchQueue
+    private let labelPrefix: String
+    private let qos: DispatchQoS
     private let lock = NSLock()
     private var _generation: UInt64 = 0
     private var _isShutDown: Bool = false
+    /// 按设备 UID 隔离的独立串行队列与代际，防止单个异常 HDMI/DP 设备的 10 秒 `AudioOutputUnitStart` 超时
+    /// 阻塞 `ProcessTap`、麦克风或其他健康输出设备的启停。
+    private var deviceQueues: [String: DispatchQueue] = [:]
+    private var deviceGenerations: [String: UInt64] = [:]
 
     public init(
         label: String = "com.midisplay.audio-hal-lifecycle",
         qos: DispatchQoS = .userInitiated
     ) {
+        self.labelPrefix = label
+        self.qos = qos
         self.queue = DispatchQueue(label: label, qos: qos)
+    }
+
+    private func deviceQueueLocked(for deviceKey: String) -> DispatchQueue {
+        if let existing = deviceQueues[deviceKey] {
+            return existing
+        }
+        let sanitized = deviceKey.isEmpty ? "default" : deviceKey
+        let q = DispatchQueue(label: "\(labelPrefix).dev.\(sanitized)", qos: qos)
+        deviceQueues[deviceKey] = q
+        return q
     }
 
     public var currentGeneration: UInt64 {
@@ -421,12 +439,83 @@ public final class AudioHalLifecycleExecutor: @unchecked Sendable {
         return !_isShutDown && _generation == generation
     }
 
+    public func isDeviceCurrent(deviceKey: String, _ deviceGeneration: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !_isShutDown && deviceGenerations[deviceKey] == deviceGeneration
+    }
+
+    /// 推进单设备 generation，使该设备所有排队中/在途的启动任务立即感知过期并丢弃。
+    @discardableResult
+    public func cancelDevice(deviceKey: String) -> UInt64 {
+        lock.lock()
+        let next = (deviceGenerations[deviceKey] ?? 0) &+ 1
+        deviceGenerations[deviceKey] = next
+        lock.unlock()
+        return next
+    }
+
+    /// 推进全部已追踪设备的 generation（例如切入 DirectHardwareBypass）。
+    public func cancelAllDevices() {
+        lock.lock()
+        for key in deviceGenerations.keys {
+            deviceGenerations[key] = (deviceGenerations[key] ?? 0) &+ 1
+        }
+        lock.unlock()
+    }
+
+    /// 在设备专属串行队列派发最新启停任务：同一设备严格串行杜绝双 AUHAL 并发，不同设备互不阻塞。
+    @discardableResult
+    public func enqueueDeviceLatest(
+        deviceKey: String,
+        onSkippedStale: (@Sendable (UInt64) -> Void)? = nil,
+        _ work: @escaping @Sendable (_ deviceGeneration: UInt64, _ isDeviceCurrent: @escaping @Sendable () -> Bool) -> Void
+    ) -> UInt64 {
+        lock.lock()
+        if _isShutDown {
+            let gen = deviceGenerations[deviceKey] ?? 0
+            lock.unlock()
+            onSkippedStale?(gen)
+            return gen
+        }
+        let nextGen = (deviceGenerations[deviceKey] ?? 0) &+ 1
+        deviceGenerations[deviceKey] = nextGen
+        let devQueue = deviceQueueLocked(for: deviceKey)
+        lock.unlock()
+
+        devQueue.async { [weak self] in
+            guard let self else { return }
+            guard self.isDeviceCurrent(deviceKey: deviceKey, nextGen) else {
+                onSkippedStale?(nextGen)
+                return
+            }
+            let checkCurrent: @Sendable () -> Bool = { [weak self] in
+                self?.isDeviceCurrent(deviceKey: deviceKey, nextGen) ?? false
+            }
+            work(nextGen, checkCurrent)
+        }
+        return nextGen
+    }
+
+    /// 在设备专属串行队列执行不可跳过的清理/停流任务，与同设备启动严格有序且不阻塞其他设备或全局队列。
+    public func enqueueDeviceCleanup(deviceKey: String, _ work: @escaping @Sendable () -> Void) {
+        lock.lock()
+        let devQueue = deviceQueueLocked(for: deviceKey)
+        lock.unlock()
+        devQueue.async {
+            work()
+        }
+    }
+
     /// 标记进入关闭态并推进 generation（使所有排队/在途任务失效），随后异步执行收尾清理，绝不阻塞调用方。
     @discardableResult
     public func shutdownAsync(cleanup: @escaping @Sendable () -> Void) -> UInt64 {
         lock.lock()
         _isShutDown = true
         _generation &+= 1
+        for key in deviceGenerations.keys {
+            deviceGenerations[key] = (deviceGenerations[key] ?? 0) &+ 1
+        }
         let gen = _generation
         lock.unlock()
 

@@ -535,6 +535,8 @@ pub struct SyncJitterPlayoutBuffer {
     head_frame_offset: usize,
     /// Strict `PrimingUntilPts` gate.
     primed: bool,
+    /// Intentional remote DTX silence flag (suppresses false underrun counting & disarms prime when drained).
+    dtx_sleeping: bool,
     /// Solo mode minimum priming frames (e.g. `384` = 8 ms wired, `864` = 18 ms Wi-Fi).
     solo_target_frames: usize,
     /// Virtual consumed unified acoustic PTS cursor for Zero-Ratchet late drops.
@@ -571,6 +573,7 @@ impl SyncJitterPlayoutBuffer {
             count: 0,
             head_frame_offset: 0,
             primed: false,
+            dtx_sleeping: false,
             solo_target_frames: 384, // 8 ms @ 48 kHz wired default
             consumed_pts_us: None,
             last_sync_epoch: 0,
@@ -600,6 +603,16 @@ impl SyncJitterPlayoutBuffer {
     #[inline]
     pub fn is_primed(&self) -> bool {
         self.primed
+    }
+
+    #[inline]
+    pub fn set_dtx_sleeping(&mut self, sleeping: bool) {
+        self.dtx_sleeping = sleeping;
+    }
+
+    #[inline]
+    pub fn is_dtx_sleeping(&self) -> bool {
+        self.dtx_sleeping
     }
 
     #[inline]
@@ -641,6 +654,7 @@ impl SyncJitterPlayoutBuffer {
         self.count = 0;
         self.head_frame_offset = 0;
         self.primed = false;
+        self.dtx_sleeping = false;
         self.consumed_pts_us = None;
         self.last_sync_epoch = 0;
         self.resampler.reset();
@@ -735,6 +749,7 @@ impl SyncJitterPlayoutBuffer {
         }
 
         self.stats.enqueued_packets = self.stats.enqueued_packets.saturating_add(1);
+        self.dtx_sleeping = false;
         EnqueueOutcome::Accepted
     }
 
@@ -866,6 +881,35 @@ impl SyncJitterPlayoutBuffer {
         else {
             if !self.primed {
                 out_interleaved.fill(0.0);
+                return false;
+            }
+            if self.dtx_sleeping {
+                // Intentional DTX silence: fade out any residual tail smoothly and disarm priming
+                // without counting a false underrun/PLC starvation event.
+                if self.plc_history_valid == 0 || self.plc_decay_gain < 1e-5 {
+                    out_interleaved.fill(0.0);
+                    self.primed = false;
+                    self.consumed_pts_us = None;
+                    self.resampler.reset();
+                } else {
+                    for f in 0..out_frames {
+                        let avail = self.plc_history_valid.min(PLC_MEMORY_FRAMES);
+                        let idx = self.plc_read_cursor % avail;
+                        self.plc_read_cursor = self.plc_read_cursor.wrapping_add(1);
+                        let base = self.plc_history[idx];
+                        out_interleaved[f * ch] = flush_denormal(base[0] * self.plc_decay_gain);
+                        if ch == 2 {
+                            out_interleaved[f * ch + 1] =
+                                flush_denormal(base[1] * self.plc_decay_gain);
+                        }
+                        self.plc_decay_gain = flush_denormal(self.plc_decay_gain * 0.994);
+                    }
+                    if self.plc_decay_gain < 1e-5 {
+                        self.primed = false;
+                        self.consumed_pts_us = None;
+                        self.resampler.reset();
+                    }
+                }
                 return false;
             }
             // Buffer empty while primed -> smooth PLC + advance consumed_pts_us (Zero-Ratchet).
@@ -1176,6 +1220,7 @@ pub struct LocalSyncDelayLine {
     write_cursor: u64,
     read_cursor: u64,
     primed: bool,
+    consecutive_empty_blocks: u32,
     resampler: PiAsrcV2Resampler,
     step_crossfade: EqualPowerCrossfade,
     /// Stack-sized snapshot buffer for 80 ms or 5 ms equal-power crossfade when jumping hold offset.
@@ -1203,6 +1248,7 @@ impl LocalSyncDelayLine {
             write_cursor: 0,
             read_cursor: 0,
             primed: false,
+            consecutive_empty_blocks: 0,
             resampler: PiAsrcV2Resampler::new(ch, sample_rate_hz, interpolation),
             step_crossfade: EqualPowerCrossfade::new(),
             xf_old_read_cursor: 0,
@@ -1227,10 +1273,16 @@ impl LocalSyncDelayLine {
     }
 
     #[inline]
+    pub fn is_primed(&self) -> bool {
+        self.primed
+    }
+
+    #[inline]
     pub fn reset(&mut self) {
         self.write_cursor = 0;
         self.read_cursor = 0;
         self.primed = false;
+        self.consecutive_empty_blocks = 0;
         self.resampler.reset();
         self.step_crossfade = EqualPowerCrossfade::new();
         self.xf_old_read_cursor = 0;
@@ -1266,6 +1318,7 @@ impl LocalSyncDelayLine {
         if frames == 0 {
             return 0;
         }
+        self.consecutive_empty_blocks = 0;
         let mask = self.capacity_frames - 1;
         let used = self.available_frames();
         let free = self.capacity_frames.saturating_sub(used);
@@ -1335,8 +1388,21 @@ impl LocalSyncDelayLine {
         }
         if self.available_frames() == 0 {
             out_interleaved.fill(0.0);
-            return self.primed;
+            if !self.primed {
+                return false;
+            }
+            self.consecutive_empty_blocks = self.consecutive_empty_blocks.saturating_add(1);
+            // Transient 1..=5 empty blocks (~25-50 ms) still report a real capture underrun;
+            // sustained emptiness means local capture went silent/idle (e.g. macOS ProcessTap
+            // delivers zero callbacks while no app plays audio), so disarm priming cleanly.
+            if self.consecutive_empty_blocks > 5 {
+                self.primed = false;
+                self.resampler.reset();
+                return false;
+            }
+            return true;
         }
+        self.consecutive_empty_blocks = 0;
 
         let mask = self.capacity_frames - 1;
         let head_slot = (self.read_cursor as usize) & mask;
@@ -1352,9 +1418,12 @@ impl LocalSyncDelayLine {
             now_local_mono_us,
         );
 
-        // Strict `PrimingUntilPts` hold: wait until `Delta_hold <= cb_duration / 2`.
+        // Strict `PrimingUntilPts` hold: wait until `Delta_hold <= cb_duration / 2` and at least
+        // one render block + 4-tap Cubic Hermite lookahead frames are buffered (preventing an
+        // immediate first-block resampler starvation on tight Solo margins).
         if !self.primed {
-            if hold_us > cb_duration_us / 2 {
+            if hold_us > cb_duration_us / 2 || self.available_frames() < out_frames.saturating_add(4)
+            {
                 out_interleaved.fill(0.0);
                 return false;
             }
@@ -1598,6 +1667,13 @@ impl SyncAudioEndpointMixer {
     }
 
     #[inline]
+    pub fn set_source_dtx_sleeping(&mut self, slot: usize, sleeping: bool) {
+        if let Some(buf) = self.remote_buffer_mut(slot) {
+            buf.set_dtx_sleeping(sleeping);
+        }
+    }
+
+    #[inline]
     pub fn effective_gain_for_slot(&self, slot: usize) -> f32 {
         if slot >= MAX_MIXER_SOURCES || !self.source_cfgs[slot].active {
             return 0.0;
@@ -1713,7 +1789,9 @@ impl SyncAudioEndpointMixer {
         let mut any_underrun = false;
 
         // Step 2–4: Slot 0 (local `LocalSyncDelayLine`).
-        if self.source_cfgs[0].active || self.source_ramps[0].current_gain() > 0.0 {
+        let local_target_gain = self.bus_digital_gain_for_slot(0);
+        let local_audible = self.source_cfgs[0].active && local_target_gain > 1e-6;
+        if local_audible || self.source_ramps[0].current_gain() > 0.0 {
             let under = self.local_delay_line.render_aligned(
                 &mut self.slot_scratch[..stereo_len],
                 clock,
@@ -1721,29 +1799,45 @@ impl SyncAudioEndpointMixer {
                 self.hw_latency_us,
                 self.calibrated_offset_us,
             );
-            any_underrun |= under;
+            if local_audible {
+                any_underrun |= under;
+            }
             self.source_ramps[0].apply_and_accumulate(
                 &self.slot_scratch[..stereo_len],
                 &mut self.mix_scratch[..stereo_len],
                 2,
             );
+        } else if (!self.source_cfgs[0].active || self.source_cfgs[0].host_muted)
+            && (self.local_delay_line.is_primed() || self.local_delay_line.available_frames() > 0)
+        {
+            self.local_delay_line.reset();
         }
 
         // Step 2–4: Slots 1..7 (remote `SyncJitterPlayoutBuffer`s).
         for slot in 1..MAX_MIXER_SOURCES {
-            if self.source_cfgs[slot].active || self.source_ramps[slot].current_gain() > 0.0 {
+            let target_gain = self.bus_digital_gain_for_slot(slot);
+            let audible = self.source_cfgs[slot].active && target_gain > 1e-6;
+            if audible || self.source_ramps[slot].current_gain() > 0.0 {
+                let dtx_sleeping = self.remote_buffers[slot - 1].is_dtx_sleeping();
                 let under = self.remote_buffers[slot - 1].render_block(
                     &mut self.slot_scratch[..stereo_len],
                     clock,
                     dac_output_mono_us,
                     self.calibrated_offset_us,
                 );
-                any_underrun |= under;
+                if audible && !dtx_sleeping {
+                    any_underrun |= under;
+                }
                 self.source_ramps[slot].apply_and_accumulate(
                     &self.slot_scratch[..stereo_len],
                     &mut self.mix_scratch[..stereo_len],
                     2,
                 );
+            } else if (!self.source_cfgs[slot].active || self.source_cfgs[slot].host_muted)
+                && (self.remote_buffers[slot - 1].is_primed()
+                    || self.remote_buffers[slot - 1].buffered_frames() > 0)
+            {
+                self.remote_buffers[slot - 1].reset();
             }
         }
 

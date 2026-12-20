@@ -695,7 +695,9 @@ final class PeerLinkController: ObservableObject {
         )
 
         let topologyChanged = (topology != localTopology)
-        localTopology = topology
+        if topologyChanged {
+            localTopology = topology
+        }
         rebuildLocalDdcIdentitiesAndMatch()
 
         let boundsSignature = Self.activeBoundsSignature(for: descriptors)
@@ -1458,7 +1460,9 @@ final class PeerLinkController: ObservableObject {
             advertisedEndpoints: endpoints,
             smartPortClaims: current.smartPortClaims
         )
-        localTopology = updated
+        if updated != localTopology {
+            localTopology = updated
+        }
         if isConnected {
             _ = connection.sendControlJSON(msgType: .topologyHello, value: updated)
             lastSentTransportKey = "\(linkDiagnostics.transport.rawValue)|\(linkDiagnostics.isLinkLocal)"

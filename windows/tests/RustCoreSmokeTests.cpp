@@ -405,6 +405,74 @@ namespace
         Require(std::fabs(hwPeak - 0.40f) < 0.025f, "Hardware-controlled anti-double-attenuation gain mismatch");
     }
 
+    void TestMultiLocalSpeakerFanoutAndZeroFalseUnderrun()
+    {
+        using AudioMixer::RustAudioSyncBridge;
+
+        std::string const hostA = "3f2b8c1e-5a7d-4e90-9b3c-6d1f0a2e4b58";
+        uint32_t const shortA = ComputeHostShortId(hostA);
+        int64_t const t0 = 5000000LL;
+        std::atomic<int64_t> clk{ t0 };
+        MdCoreCallbacks cbs{};
+        cbs.user_data = &clk;
+        cbs.now_mono_us_override = &DeterministicClockCb;
+
+        RustAudioSyncBridge bridge;
+        Require(bridge.Create(hostA, "Win-Fanout-Test", "windows", 0u, {}, 0u, 0u, 0u, 0u, cbs) == MD_OK,
+            "Fanout test Create failed");
+
+        const MdAudioCaptureRing* cap = nullptr;
+        const MdAudioRenderContext* ctx1 = nullptr;
+        const MdAudioRenderContext* ctx2 = nullptr;
+        Require(bridge.RegisterLocalEndpoint(0u, true, 48000u, 2u, 0u, "cap", &cap, nullptr) == MD_OK,
+            "Fanout register cap failed");
+        Require(bridge.RegisterLocalEndpoint(1u, false, 48000u, 2u, 10000u, "spk1", nullptr, &ctx1) == MD_OK,
+            "Fanout register spk1 failed");
+        Require(bridge.RegisterLocalEndpoint(2u, false, 48000u, 2u, 16000u, "spk2", nullptr, &ctx2) == MD_OK,
+            "Fanout register spk2 failed");
+        Require(bridge.SetRouteGain(shortA, 1u, 100u, false, 100u, false, false) == MD_OK,
+            "Fanout SetRouteGain spk1 failed");
+        Require(bridge.SetRouteGain(shortA, 2u, 100u, false, 100u, false, false) == MD_OK,
+            "Fanout SetRouteGain spk2 failed");
+
+        uint32_t const mask = (1u << 1u) | (1u << 2u);
+        std::vector<float> out1(240u * 2u, 0.0f);
+        std::vector<float> out2(240u * 2u, 0.0f);
+        float peak1 = 0.0f;
+        float peak2 = 0.0f;
+
+        for (int64_t blk = 0; blk < 20; ++blk)
+        {
+            int64_t const now = t0 + blk * 5000LL;
+            clk.store(now, std::memory_order_seq_cst);
+            std::vector<float> pcm(240u * 2u, blk >= 2 ? 0.5f : 0.0f);
+            Require(RustAudioSyncBridge::PushSysCaptureRt(cap, pcm.data(), 240u, now) == 240u,
+                "Fanout push failed");
+            size_t len = 0u;
+            Require(bridge.PumpLocalCaptureFanout(0u, mask, nullptr, 0u, &len) == MD_OK,
+                "Fanout pump failed");
+            MdRenderResult const r1 = RustAudioSyncBridge::RenderMixRt(ctx1, 1u, out1.data(), 240u, now + 10000LL);
+            MdRenderResult const r2 = RustAudioSyncBridge::RenderMixRt(ctx2, 2u, out2.data(), 240u, now + 16000LL);
+            Require(r1.underrun_occurred == 0u, "Fanout spk1 unexpected underrun");
+            Require(r2.underrun_occurred == 0u, "Fanout spk2 unexpected underrun");
+            for (float s : out1) peak1 = std::max(peak1, std::fabs(s));
+            for (float s : out2) peak2 = std::max(peak2, std::fabs(s));
+        }
+        Require(peak1 > 0.25f, "Fanout spk1 silent");
+        Require(peak2 > 0.25f, "Fanout spk2 silent");
+
+        // Unroute / mute local host on spk1 -> after fade-out, ZERO false underruns over 30 empty blocks.
+        Require(bridge.SetRouteGain(shortA, 1u, 100u, true, 100u, false, false) == MD_OK,
+            "Fanout mute spk1 failed");
+        for (int64_t blk = 20; blk < 50; ++blk)
+        {
+            int64_t const now = t0 + blk * 5000LL;
+            clk.store(now, std::memory_order_seq_cst);
+            MdRenderResult const r1 = RustAudioSyncBridge::RenderMixRt(ctx1, 1u, out1.data(), 240u, now + 10000LL);
+            Require(r1.underrun_occurred == 0u, "Muted spk1 reported false underrun");
+        }
+    }
+
     void TestClockMdc1ChirpAndMda1HmacParity()
     {
         using AudioMixer::RustAudioSyncBridge;
@@ -892,6 +960,7 @@ int main()
         TestLegacyAbiSmoke();
         TestRustAudioSyncBridgeZeroEchoLoop();
         TestCascadedRouteGainAndAntiDoubleAttenuation();
+        TestMultiLocalSpeakerFanoutAndZeroFalseUnderrun();
         TestClockMdc1ChirpAndMda1HmacParity();
         TestOpusFallbackCapabilityAndRedundantRecovery();
 

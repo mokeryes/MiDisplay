@@ -1572,6 +1572,8 @@ final class SoftKvmController: ObservableObject {
     }
 
     private func handleWorkspaceContextChange(reason: String, detail: String?) {
+        // 应用切换 / 空间切换时低频同步 SecureEventInput 敏感边界（绝不在 1000Hz 鼠标热路径同步调 Carbon IPC）
+        syncSecureEventInputBoundary()
         guard case .crossedToPeer(let sessionId) = stateMachine.state else {
             return
         }
@@ -1725,7 +1727,9 @@ final class SoftKvmController: ObservableObject {
     }
 
     private func handleLocalDisplayTopologyChanged(trigger: String) {
+        let previousActiveRects = cachedActiveDisplayRects
         refreshCachedDisplayRects()
+        let activeDisplayGeometryChanged = (cachedActiveDisplayRects != previousActiveRects)
         if let tap = eventTap, !CGEvent.tapIsEnabled(tap: tap) {
             CGEvent.tapEnable(tap: tap, enable: true)
         }
@@ -1738,7 +1742,10 @@ final class SoftKvmController: ObservableObject {
             evaluateAutoPoolIfNeeded(trigger: trigger)
         }
 
-        if case .crossedToPeer(let sessionId) = stateMachine.state {
+        // 仅当本机活跃屏幕几何真正变化（或系统显式派发 screen_parameters）时才重申跨屏光标捕获；
+        // 纯端口声明/传输元数据刷新不应在跨屏态反复调用 CGAssociateMouseAndMouseCursorPosition(false) 诱发 WindowServer 输入停顿。
+        if case .crossedToPeer(let sessionId) = stateMachine.state,
+           (activeDisplayGeometryChanged || trigger == "screen_parameters") {
             capturedAnchorCenter = clampToActiveLocalDisplays(capturedAnchorCenter)
             lastLocalCursorPoint = capturedAnchorCenter
             let hiddenParkingPoint: CGPoint
@@ -2097,9 +2104,13 @@ final class SoftKvmController: ObservableObject {
             return Unmanaged.passUnretained(event)
         }
 
-        // Phase 3 RustSynergyBridge: 转发真实物理 HID 事件至 Rust 对称引擎（置于校准 ESC 拦截与录制门禁之后，杜绝误触发 3×Esc）
+        // Phase 3 RustSynergyBridge: 转发真实物理 HID 事件至 Rust 对称引擎（置于校准 ESC 拦截与录制门禁之后，杜绝误触发 3×Esc）。
+        // 严禁在 1000Hz 鼠标移动/滚轮回调内同步调用 Carbon IPC `IsSecureEventInputEnabled()`（会阻塞 CGEventTap 导致 tapQ 飙高与对端 recv burst）；
+        // 仅在键盘/修饰键事件、应用切换与锁屏解锁时检测安全输入边界。
         if kvmEngineBackend == .rustCoreV3, let bridge = rustSynergyBridge {
-            syncSecureEventInputBoundary()
+            if type == .keyDown || type == .keyUp || type == .flagsChanged {
+                syncSecureEventInputBoundary()
+            }
             if let localHid = makeLocalHidEvent(type: type, event: event) {
                 _ = bridge.onLocalHidEvent(localHid)
             }

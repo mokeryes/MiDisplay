@@ -1188,8 +1188,8 @@ namespace AudioMixer
         std::atomic<bool> rustSysCaptureReady{ false };
         RustRtCaptureContext rustMicCaptureCtx{};
         std::atomic<bool> rustMicCaptureReady{ false };
-        std::atomic<uint32_t> rustPrimaryLocalRenderSlot{ RustAudioSyncBridge::kInvalidEndpointSlot };
-        std::atomic<uint32_t> rustSecondaryLocalRenderMask{ 0u };
+        // 16-bit bitmask of registered Rust output endpoint slots receiving local loopback audio directly.
+        std::atomic<uint32_t> rustLocalRenderSlotMask{ 0u };
         struct ChirpCalTimestampRing
         {
             static constexpr size_t kCap = 64u;
@@ -5476,7 +5476,6 @@ namespace AudioMixer
         std::array<float, kDefaultFrameSamples10ms> micFloat{};
         std::array<uint8_t, kDefaultFrameSamples10ms * 2u> micPcm16{};
         std::array<uint8_t, kMaxUnfragmentedUdpBytes> wireBuf{};
-        std::array<uint8_t, 8192u> rustMda2Buf{};
         std::array<float, kDefaultFrameSamples10ms> calMonoBuf{};
         uint64_t lastRustLatencySyncMs = SteadyNowMs();
 
@@ -5518,47 +5517,24 @@ namespace AudioMixer
 
             bool didWork = false;
 
-            // 0. Phase 1 Rust Sync v3 非 RT 泵线程路径：排空本机采集环喂入本机 LocalSyncDelayLine + 多槽 MDA2 扇出 + Chirp 标定采集
+            // 0. Phase 1 Rust Sync v3 非 RT 泵线程路径：排空本机采集环并直接扇出至全部已路由本机源的 LocalSyncDelayLine（零自回声拒收）+ Chirp 标定采集
             if (IsRustBackendActive())
             {
                 if (rustSysCaptureReady.load(std::memory_order_acquire))
                 {
-                    uint32_t const primaryLocalSlot = rustPrimaryLocalRenderSlot.load(std::memory_order_acquire);
-                    uint32_t const secondaryMask = rustSecondaryLocalRenderMask.load(std::memory_order_acquire);
+                    uint32_t const localSlotMask = rustLocalRenderSlotMask.load(std::memory_order_acquire);
                     size_t mda2Len = 0u;
-                    bool const needMda2Out = (secondaryMask != 0u);
                     {
                         std::lock_guard<std::mutex> bridgeLock(rustBridgeMutex);
                         if (rustBridge.IsValid())
                         {
-                            (void)rustBridge.PumpLocalCapture(
+                            (void)rustBridge.PumpLocalCaptureFanout(
                                 kRustSysCaptureSlot,
-                                primaryLocalSlot,
-                                needMda2Out ? rustMda2Buf.data() : nullptr,
-                                needMda2Out ? rustMda2Buf.size() : 0u,
+                                localSlotMask,
+                                nullptr,
+                                0u,
                                 &mda2Len);
-                            if (needMda2Out && mda2Len > 0u)
-                            {
-                                int64_t const nowUs = NowHostMonoUs();
-                                ForEachMda2Packet(rustMda2Buf.data(), mda2Len, [&](uint8_t const* pkt, size_t pktLen) noexcept {
-                                    for (size_t sIdx = 0u; sIdx < kMaxActiveRenderers; ++sIdx)
-                                    {
-                                        if ((secondaryMask & (1u << sIdx)) != 0u)
-                                        {
-                                            (void)rustBridge.IngestRemotePacket(
-                                                kRustRenderSlotBase + static_cast<uint32_t>(sIdx),
-                                                pkt,
-                                                pktLen,
-                                                nowUs);
-                                        }
-                                    }
-                                });
-                            }
                         }
-                    }
-                    if (mda2Len > 0u)
-                    {
-                        didWork = true;
                     }
                 }
 
@@ -5768,8 +5744,7 @@ namespace AudioMixer
                 bool const rustLocalPumpActive = IsRustBackendActive()
                     && (chirpCalibrationActive.load(std::memory_order_relaxed)
                         || (rustSysCaptureReady.load(std::memory_order_relaxed)
-                            && (rustPrimaryLocalRenderSlot.load(std::memory_order_relaxed) != RustAudioSyncBridge::kInvalidEndpointSlot
-                                || rustSecondaryLocalRenderMask.load(std::memory_order_relaxed) != 0u)));
+                            && rustLocalRenderSlotMask.load(std::memory_order_relaxed) != 0u));
                 DWORD const idleMs = (anyPeerWantsSystemAudio.load(std::memory_order_relaxed)
                     || anyPeerWantsActiveMic.load(std::memory_order_relaxed)
                     || rustLocalPumpActive) ? 2u : 15u;
@@ -6812,13 +6787,11 @@ namespace AudioMixer
 
         // 对账定向渲染槽与 AEC3 Render Reference 归属（含跨机无本地外放场景）
         int designatedAecSlot = -1;
-        uint32_t nextPrimaryLocalRustSlot = RustAudioSyncBridge::kInvalidEndpointSlot;
-        uint32_t nextSecondaryLocalRustMask = 0u;
+        uint32_t nextLocalRustSlotMask = 0u;
         if (!needManagedRenderers)
         {
             StopAllRenderSlots();
-            rustPrimaryLocalRenderSlot.store(RustAudioSyncBridge::kInvalidEndpointSlot, std::memory_order_release);
-            rustSecondaryLocalRenderMask.store(0u, std::memory_order_release);
+            rustLocalRenderSlotMask.store(0u, std::memory_order_release);
         }
         else
         {
@@ -7010,16 +6983,9 @@ namespace AudioMixer
                         bool const slotUsesLocal = outRoutesLocal
                             && (!isDefaultRenderSlot || defaultPolicy.defaultSlotUsesLocalLoopback)
                             && !localHostMuted && localHostVol > 0 && !outMuted;
-                        if (slotUsesLocal)
+                        if (slotUsesLocal && rustSlot < 16u)
                         {
-                            if (nextPrimaryLocalRustSlot == RustAudioSyncBridge::kInvalidEndpointSlot)
-                            {
-                                nextPrimaryLocalRustSlot = rustSlot;
-                            }
-                            else
-                            {
-                                nextSecondaryLocalRustMask |= (1u << slotIdx);
-                            }
+                            nextLocalRustSlotMask |= (1u << rustSlot);
                         }
 
                         std::lock_guard<std::mutex> bridgeLock(rustBridgeMutex);
@@ -7081,11 +7047,8 @@ namespace AudioMixer
                 }
             }
 
-            rustPrimaryLocalRenderSlot.store(
-                useRustBackend ? nextPrimaryLocalRustSlot : RustAudioSyncBridge::kInvalidEndpointSlot,
-                std::memory_order_release);
-            rustSecondaryLocalRenderMask.store(
-                useRustBackend ? nextSecondaryLocalRustMask : 0u,
+            rustLocalRenderSlotMask.store(
+                useRustBackend ? nextLocalRustSlotMask : 0u,
                 std::memory_order_release);
         }
 
@@ -7771,8 +7734,7 @@ namespace AudioMixer
         m_impl->silenceRestoredOnShutdown.store(false, std::memory_order_relaxed);
         m_impl->rustSysCaptureReady.store(false, std::memory_order_relaxed);
         m_impl->rustMicCaptureReady.store(false, std::memory_order_relaxed);
-        m_impl->rustPrimaryLocalRenderSlot.store(RustAudioSyncBridge::kInvalidEndpointSlot, std::memory_order_relaxed);
-        m_impl->rustSecondaryLocalRenderMask.store(0u, std::memory_order_relaxed);
+        m_impl->rustLocalRenderSlotMask.store(0u, std::memory_order_relaxed);
         m_impl->chirpCalibrationActive.store(false, std::memory_order_relaxed);
         m_impl->chirpCalTsRing.Reset();
         m_impl->lastReportedSysCaptureLatencyUs = 0u;
@@ -7937,8 +7899,7 @@ namespace AudioMixer
             // 所有 RT 与非 RT 线程已安全退出后再释放 Rust Core 运行时，彻底杜绝 UAF
             m_impl->rustSysCaptureReady.store(false, std::memory_order_release);
             m_impl->rustMicCaptureReady.store(false, std::memory_order_release);
-            m_impl->rustPrimaryLocalRenderSlot.store(RustAudioSyncBridge::kInvalidEndpointSlot, std::memory_order_release);
-            m_impl->rustSecondaryLocalRenderMask.store(0u, std::memory_order_release);
+            m_impl->rustLocalRenderSlotMask.store(0u, std::memory_order_release);
             m_impl->chirpCalibrationActive.store(false, std::memory_order_release);
             for (size_t i = 0; i < kMaxActiveRenderers; ++i)
             {
@@ -7988,8 +7949,7 @@ namespace AudioMixer
         }
         m_impl->rustSysCaptureReady.store(false, std::memory_order_release);
         m_impl->rustMicCaptureReady.store(false, std::memory_order_release);
-        m_impl->rustPrimaryLocalRenderSlot.store(RustAudioSyncBridge::kInvalidEndpointSlot, std::memory_order_release);
-        m_impl->rustSecondaryLocalRenderMask.store(0u, std::memory_order_release);
+        m_impl->rustLocalRenderSlotMask.store(0u, std::memory_order_release);
         m_impl->chirpCalibrationActive.store(false, std::memory_order_release);
         for (size_t i = 0; i < kMaxActiveRenderers; ++i)
         {

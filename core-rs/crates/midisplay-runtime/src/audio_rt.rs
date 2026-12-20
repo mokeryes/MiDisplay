@@ -106,6 +106,7 @@ pub struct RtParams {
     pub source_active: [bool; RT_SOURCE_SLOTS],
     pub source_host_vol_pct: [u8; RT_SOURCE_SLOTS],
     pub source_host_muted: [bool; RT_SOURCE_SLOTS],
+    pub source_dtx_sleeping: [bool; RT_SOURCE_SLOTS],
 }
 
 /// Control-plane → RT parameter block plus RT → control-plane telemetry (all atomics).
@@ -142,6 +143,8 @@ pub struct RtEndpointAtomics {
     pub source_host_vol_pct: [AtomicU8; RT_SOURCE_SLOTS],
     /// Mixer source slot host mute flag.
     pub source_host_muted: [AtomicU8; RT_SOURCE_SLOTS],
+    /// Mixer source slot intentional remote DTX silence flag.
+    pub source_dtx_sleeping: [AtomicU8; RT_SOURCE_SLOTS],
 
     // ---- RT -> control-plane telemetry -------------------------------------------------
     /// Worst signed phase error (µs) observed in the last render callback.
@@ -176,6 +179,7 @@ impl RtEndpointAtomics {
             source_active: Default::default(),
             source_host_vol_pct: std::array::from_fn(|_| AtomicU8::new(100)),
             source_host_muted: Default::default(),
+            source_dtx_sleeping: Default::default(),
             sync_error_us: AtomicI32::new(0),
             underrun_callbacks: AtomicU64::new(0),
             rendered_frames: AtomicU64::new(0),
@@ -198,10 +202,12 @@ impl RtEndpointAtomics {
         let mut source_active = [false; RT_SOURCE_SLOTS];
         let mut source_host_vol_pct = [100u8; RT_SOURCE_SLOTS];
         let mut source_host_muted = [false; RT_SOURCE_SLOTS];
+        let mut source_dtx_sleeping = [false; RT_SOURCE_SLOTS];
         for i in 0..RT_SOURCE_SLOTS {
             source_active[i] = self.source_active[i].load(Ordering::Acquire) != 0;
             source_host_vol_pct[i] = self.source_host_vol_pct[i].load(Ordering::Relaxed);
             source_host_muted[i] = self.source_host_muted[i].load(Ordering::Relaxed) != 0;
+            source_dtx_sleeping[i] = self.source_dtx_sleeping[i].load(Ordering::Acquire) != 0;
         }
         RtParams {
             hw_latency_us: self.hw_latency_us.load(Ordering::Acquire),
@@ -212,6 +218,7 @@ impl RtEndpointAtomics {
             source_active,
             source_host_vol_pct,
             source_host_muted,
+            source_dtx_sleeping,
         }
     }
 
@@ -424,6 +431,10 @@ impl RtRenderState {
                     host_vol_percent: p.source_host_vol_pct[slot],
                 },
             );
+            if slot >= 1 {
+                self.mixer
+                    .set_source_dtx_sleeping(slot, p.source_dtx_sleeping[slot]);
+            }
         }
         self.applied = Some(*p);
     }
@@ -486,13 +497,19 @@ impl RtRenderState {
             done += n;
         }
 
-        // Worst signed phase error across active, primed sources.
+        // Worst signed phase error across active, unmuted, primed sources.
         let mut worst: i32 = 0;
-        if params.source_active[0] && self.mixer.local_delay_line().available_frames() > 0 {
+        if params.source_active[0]
+            && !params.source_host_muted[0]
+            && self.mixer.local_delay_line().available_frames() > 0
+        {
             worst = self.mixer.local_delay_line().last_phase_error_us();
         }
         for slot in 1..RT_SOURCE_SLOTS {
-            if !params.source_active[slot] {
+            if !params.source_active[slot]
+                || params.source_host_muted[slot]
+                || params.source_dtx_sleeping[slot]
+            {
                 continue;
             }
             if let Some(buf) = self.mixer.remote_buffer(slot) {
