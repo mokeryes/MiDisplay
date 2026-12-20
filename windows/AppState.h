@@ -141,6 +141,11 @@ public:
     void SwitchDdcInput(DdcProtocol::DdcInputPortSpec spec);
     void SwitchDdcInput(uint16_t inputCode) { SwitchDdcInput(DdcProtocol::DdcInputPortSpec::Standard(inputCode)); }
     void SwitchAllDisplaysInput(int encodedParam);
+    // P4a G01：按稳定身份（"external:<stableKey>"）对唯一命中的单块 DDC 外接屏切源；
+    // 忽略 syncInputSwitch，绝不回退当前选中屏，身份缺失 / 重复 / 离线 / 软断开一律返回 false。
+    bool SwitchDdcInputByTargetId(std::wstring_view targetId, uint8_t vcpOpcode, uint16_t code, uint64_t requestId);
+    // P4a：新 UI 激活时由 UI 进程转交的实屏校准浮层纯视觉主题令牌（零几何语义）。
+    void SetOverlayThemeTokens(bool active, uint32_t accentArgb, uint32_t surfaceArgb, uint32_t inkArgb, uint32_t lineArgb);
     void ReprobeDdc(int monitorIndex = -1);
     void ReloadExternalDisplayPrefs();
     void ReloadManualDisplaySizes();
@@ -440,6 +445,7 @@ private:
 
     void ProbeAdbForEntry(std::shared_ptr<MonitorEntry> const& entry, bool fullSync);
     void SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, int sourceId);
+    bool SwitchDdcInputForEntry(std::shared_ptr<MonitorEntry> entry, DdcProtocol::DdcInputPortSpec spec);
     void SwitchSourceViaAdb(std::shared_ptr<MonitorEntry> const& entry, int sourceId, bool allowBleFallback, uint64_t switchGen = 0);
     void SetBacklightViaAdb(std::shared_ptr<MonitorEntry> const& entry, int predicted, bool allowBleFallback);
 

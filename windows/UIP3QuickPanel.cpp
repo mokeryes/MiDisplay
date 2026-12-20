@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <commctrl.h>
+#include <cstdlib>
 #include <limits>
 #include <microsoft.ui.xaml.window.h>
 #include <winrt/Windows.System.h>
@@ -57,6 +58,48 @@ namespace
         if (id == "synergy") return UIP3Shell::QuickTab::Synergy;
         if (id == "audio")   return UIP3Shell::QuickTab::Audio;
         return UIP3Shell::QuickTab::Screen;
+    }
+
+    constexpr int kSmartSourceIds[4] = { 29, 23, 24, 30 };
+
+    wchar_t const* SmartSourceName(int index) noexcept
+    {
+        switch (index)
+        {
+        case 0: return L"DP";
+        case 1: return L"HDMI 1";
+        case 2: return L"HDMI 2";
+        case 3: return L"USB-C";
+        }
+        return L"";
+    }
+
+    std::wstring TierLabel(TrayProtocol::DisplayControlTier tier)
+    {
+        switch (tier)
+        {
+        case TrayProtocol::DisplayControlTier::Tier0BuiltinWmi:     return L"内置屏 WMI";
+        case TrayProtocol::DisplayControlTier::Tier1Smart:          return L"智能显示器";
+        case TrayProtocol::DisplayControlTier::Tier2Ddc:            return L"DDC/CI";
+        case TrayProtocol::DisplayControlTier::Tier3SoftwareGamma:  return L"软件 Gamma";
+        case TrayProtocol::DisplayControlTier::Tier4AlphaOverlay:   return L"Alpha 遮罩";
+        }
+        return L"DDC/CI";
+    }
+
+    std::wstring TransportLabel(TrayProtocol::TransportChannel channel)
+    {
+        switch (channel)
+        {
+        case TrayProtocol::TransportChannel::Bluetooth:     return L"蓝牙";
+        case TrayProtocol::TransportChannel::Adb:           return L"无线 ADB";
+        case TrayProtocol::TransportChannel::Ddc:           return L"DDC/CI";
+        case TrayProtocol::TransportChannel::SoftwareGamma: return L"软件 Gamma";
+        case TrayProtocol::TransportChannel::BuiltinWmi:    return L"内置 WMI";
+        case TrayProtocol::TransportChannel::AlphaOverlay:  return L"Alpha 遮罩";
+        case TrayProtocol::TransportChannel::None:          break;
+        }
+        return L"未连接";
     }
 
     std::wstring DescribeOfflineReason(UIP3Shell::OfflineReason reason)
@@ -396,7 +439,7 @@ void UIP3QuickPanel::BuildUi()
     footerRow.ColumnSpacing(8.0);
 
     UIBase::Base02ButtonOptions calOpts{};
-    calOpts.label = L"实屏校准";
+    calOpts.label = L"校准屏幕";
     calOpts.leadingGlyph = L"\uE7FB";
     calOpts.variant = UIBase::Base02Variant::Outlined;
     calOpts.minHeight = 30.0;
@@ -405,9 +448,11 @@ void UIP3QuickPanel::BuildUi()
         if (!alive || !*alive) return;
         if (m_callbacks.postCommand)
         {
-            m_callbacks.postCommand(
-                TrayProtocol::Command::SetScreenCalibration,
-                m_state.screenCalibrationActive ? 0 : 1);
+            // Never opens a duplicate session: peer-active state is disabled in UpdateHeaderAndFooter.
+            bool const localActive = m_state.screenCalibrationActive && m_state.screenCalibrationIsInitiator;
+            bool const peerActive = m_state.screenCalibrationActive && !m_state.screenCalibrationIsInitiator;
+            if (peerActive) return;
+            m_callbacks.postCommand(TrayProtocol::Command::SetScreenCalibration, localActive ? 0 : 1);
         }
     };
     m_calibrationBtn = std::make_unique<UIBase::Base02Button>(
@@ -513,6 +558,20 @@ void UIP3QuickPanel::BuildScreenTab()
     Grid::SetColumn(m_detailBtn->Root(), 1);
     selectorRow.Children().Append(m_detailBtn->Root());
     m_screenTabHost.Children().Append(selectorRow);
+
+    // 1b. Display-01 status badge (transport / tier / online) + D21 connection / repair notice host
+    {
+        UIBase::Base09ReadoutOptions statusOpts{};
+        statusOpts.label = L"连接状态";
+        statusOpts.value = L"—";
+        statusOpts.credibility = UIBase::Base09Credibility::Unknown;
+        m_statusReadout = UIBase::CreateBase09StatusReadout(snap, std::move(statusOpts));
+        m_screenTabHost.Children().Append(m_statusReadout->Root());
+
+        m_repairHost = Border();
+        m_repairHost.Visibility(Visibility::Collapsed);
+        m_screenTabHost.Children().Append(m_repairHost);
+    }
 
     // 2. Display-02 Brightness card (Base-01 + Base-06 + Base-10 inline notice host)
     StackPanel brightnessBody;
@@ -642,6 +701,9 @@ void UIP3QuickPanel::BuildScreenTab()
         UIBase::CreateBase01Group(snap, brightnessBody, std::move(brightGroupOpts)));
     m_screenTabHost.Children().Append(m_brightnessGroup->Root());
 
+    // 2b. P4a M1 modules: Built-in card / Adjustments / Picture / Input / Recovery
+    BuildM1Modules();
+
     // 3. E06 Guidance container (Builtin-only / All-offline recovery / No displays)
     m_guidanceHost = Border();
     m_guidanceHost.Visibility(Visibility::Collapsed);
@@ -748,6 +810,24 @@ void UIP3QuickPanel::BuildSynergyTab()
     m_summaryButtons.push_back(UIBase::CreateBase02ActionButton(snap, std::move(jumpOpts)));
     content.Children().Append(m_summaryButtons.back().Root());
 
+    // L09: direct jump into Control Center Layout while preserving Return-to-Source (quick-panel origin).
+    UIBase::Base02ButtonOptions layoutOpts{};
+    layoutOpts.label = L"打开排列与校准";
+    layoutOpts.leadingGlyph = L"\uE7FB";
+    layoutOpts.variant = UIBase::Base02Variant::Outlined;
+    layoutOpts.minHeight = 32.0;
+    layoutOpts.accessibleName = L"打开排列与校准";
+    layoutOpts.onClick = [this, alive = m_alive] {
+        if (!alive || !*alive) return;
+        HidePanel();
+        if (m_callbacks.openControlCenterRoute)
+        {
+            m_callbacks.openControlCenterRoute({ UITransition::Page::Layout }, true);
+        }
+    };
+    m_summaryButtons.push_back(UIBase::CreateBase02ActionButton(snap, std::move(layoutOpts)));
+    content.Children().Append(m_summaryButtons.back().Root());
+
     UIBase::Base01GroupOptions grpOpts{};
     grpOpts.title = L"多机协同摘要";
     grpOpts.subtitle = L"只读状态预览，完整配置请在控制中心操作";
@@ -852,6 +932,7 @@ void UIP3QuickPanel::ApplyThemeVisuals()
     m_brightnessSlider.ApplySnapshot(snap);
     if (m_calibrationBtn) m_calibrationBtn->ApplySnapshot(snap);
     if (m_quitBtn) m_quitBtn->ApplySnapshot(snap);
+    ApplyM1Theme();
 
     m_lastThemeSequence = snap.sequence;
 }
@@ -1003,9 +1084,10 @@ void UIP3QuickPanel::RebuildActiveTabContent(bool force)
             UIBase::Base05OptionGroupOptions opts{};
             opts.selectionMode = UIBase::Base05SelectionMode::Single;
             opts.accessibleName = L"显示器选择";
+            // D02/D14: the external selector never lists the Tier 0 built-in screen (own WMI card below).
             for (auto const& s : m_summary.screens)
             {
-                if (s.id.empty()) continue;
+                if (s.id.empty() || s.id.starts_with(L"builtin:")) continue;
                 UIBase::Base05OptionItem item{};
                 item.id = Util::WideToUtf8(s.id);
                 item.label = s.name.empty() ? L"显示器" : s.name;
@@ -1013,7 +1095,7 @@ void UIP3QuickPanel::RebuildActiveTabContent(bool force)
                 item.accessibleName = item.label + (s.online ? L"，在线" : L"，离线");
                 opts.items.push_back(std::move(item));
             }
-            if (!m_summary.selected.empty())
+            if (!m_summary.selected.empty() && !m_summary.selected.starts_with(L"builtin:"))
             {
                 opts.selectedIds = { Util::WideToUtf8(m_summary.selected) };
             }
@@ -1036,7 +1118,7 @@ void UIP3QuickPanel::RebuildActiveTabContent(bool force)
             {
                 m_screenSelector.reset();
                 TextBlock emptyLbl;
-                emptyLbl.Text(L"未发现显示器");
+                emptyLbl.Text(L"未发现外接显示器");
                 UIThemeWin::ApplyFontSpec(emptyLbl, snap.tokens.typeCaption, snap.environment.fontScale);
                 emptyLbl.Foreground(UIThemeWin::ToBrush(snap.tokens.Color("color.secondary")));
                 m_selectorHost.Child(emptyLbl);
@@ -1048,9 +1130,16 @@ void UIP3QuickPanel::RebuildActiveTabContent(bool force)
                 m_selectorHost.Child(m_screenSelector->Root());
             }
         }
-        else if (m_screenSelector && !m_summary.selected.empty())
+        else if (m_screenSelector)
         {
-            m_screenSelector->SetSelectedIds({ Util::WideToUtf8(m_summary.selected) });
+            if (!m_summary.selected.empty() && !m_summary.selected.starts_with(L"builtin:"))
+            {
+                m_screenSelector->SetSelectedIds({ Util::WideToUtf8(m_summary.selected) });
+            }
+            else
+            {
+                m_screenSelector->SetSelectedIds({});
+            }
         }
 
         if (m_detailBtn)
@@ -1060,6 +1149,7 @@ void UIP3QuickPanel::RebuildActiveTabContent(bool force)
 
         SyncBrightnessSliderFromFlow(false);
         RefreshHotplugOrStateNotice();
+        SyncM1Modules(force);
 
         // 2. E06 Empty / Builtin-Only / All-Offline Guidance
         auto const guidance = m_session.EvaluateGuidance(
@@ -1240,11 +1330,27 @@ void UIP3QuickPanel::UpdateHeaderAndFooter()
     }
     if (m_calibrationBtn)
     {
-        bool const active = m_state.screenCalibrationActive;
-        bool const canCalibrate = active || TotalActiveDisplayCount() >= 2;
-        m_calibrationBtn->SetLabel(active ? L"完成校准" : L"实屏校准");
-        m_calibrationBtn->SetSelected(active);
-        m_calibrationBtn->SetEnabled(canCalibrate);
+        // Layout-04 (L06): shared CalibrationEntryState with the Control Center Layout page.
+        bool const localActive = m_state.screenCalibrationActive && m_state.screenCalibrationIsInitiator;
+        bool const peerActive = m_state.screenCalibrationActive && !m_state.screenCalibrationIsInitiator;
+        auto const entry = UIP4DisplayLayout::CalibrationEntryState::Resolve(
+            TotalActiveDisplayCount(), localActive, peerActive);
+        switch (entry.availability)
+        {
+        case UIP4DisplayLayout::CalibrationAvailability::LocalActive:
+            m_calibrationBtn->SetLabel(L"完成校准");
+            break;
+        case UIP4DisplayLayout::CalibrationAvailability::PeerOccupied:
+            m_calibrationBtn->SetLabel(L"对端校准中");
+            break;
+        case UIP4DisplayLayout::CalibrationAvailability::Ready:
+        case UIP4DisplayLayout::CalibrationAvailability::InsufficientScreens:
+        default:
+            m_calibrationBtn->SetLabel(L"校准屏幕");
+            break;
+        }
+        m_calibrationBtn->SetSelected(entry.canFinish());
+        m_calibrationBtn->SetEnabled(entry.canStart() || entry.canFinish());
     }
 }
 
@@ -1531,6 +1637,7 @@ void UIP3QuickPanel::HidePanel()
 {
     if (!m_appWindow) return;
     CancelActiveBrightnessDrag();
+    CancelM1Drags();
     m_session.Close();
     if (m_appWindow.IsVisible())
     {
@@ -1552,4 +1659,871 @@ void UIP3QuickPanel::TogglePanel()
         return;
     }
     ShowPanel();
+}
+
+
+// =============================================================================
+// P4a M1 Quick Controls (Display-01..Display-05, D01-D12, D21) for the Screen tab.
+// Persistent sliders keep pointer capture alive across snapshots; structural sections are rebuilt
+// by signature only and never while the user is dragging.
+// =============================================================================
+
+StackPanel UIP3QuickPanel::MakeCaptionedRow(
+    std::wstring const& caption,
+    winrt::Microsoft::UI::Xaml::UIElement const& body,
+    std::vector<TextBlock>& captionSink)
+{
+    StackPanel row;
+    row.Orientation(Orientation::Vertical);
+    row.Spacing(4.0);
+    TextBlock cap;
+    cap.Text(winrt::hstring(caption));
+    captionSink.push_back(cap);
+    row.Children().Append(cap);
+    row.Children().Append(body);
+    return row;
+}
+
+void UIP3QuickPanel::WireSimpleSlider(
+    UIBase::Base06RangeSliderControl& slider,
+    bool* dragging,
+    std::function<void()> onBegin,
+    std::function<void(int)> onWrite)
+{
+    UIBase::Base06Callbacks cbs{};
+    cbs.onBegin = [this, alive = m_alive, dragging, onBegin](double) {
+        if (!alive || !*alive) return;
+        *dragging = true;
+        m_themeRuntime.BeginInteraction();
+        if (onBegin) onBegin();
+    };
+    cbs.onPreview = [this, alive = m_alive, onWrite](double value) {
+        if (!alive || !*alive) return;
+        ULONGLONG const now = GetTickCount64();
+        if (now - m_m1LastWriteTick < 50ULL) return;
+        m_m1LastWriteTick = now;
+        if (onWrite) onWrite(static_cast<int>(std::lround(value)));
+    };
+    cbs.onCommit = [this, alive = m_alive, dragging, onBegin, onWrite](double value, UIBase::Base06CommitReason) {
+        if (!alive || !*alive) return;
+        bool const wasDragging = *dragging;
+        if (!wasDragging && onBegin) onBegin(); // keyboard / wheel path has no begin phase
+        *dragging = false;
+        if (wasDragging) m_themeRuntime.EndInteraction();
+        if (onWrite) onWrite(static_cast<int>(std::lround(value)));
+        SyncM1Modules(false);
+    };
+    cbs.onCancel = [this, alive = m_alive, dragging](UIBase::Base06CommitReason) {
+        if (!alive || !*alive) return;
+        if (*dragging)
+        {
+            *dragging = false;
+            m_themeRuntime.EndInteraction();
+        }
+        SyncM1Modules(false);
+    };
+    slider.SetCallbacks(std::move(cbs));
+}
+
+void UIP3QuickPanel::BuildM1Modules()
+{
+    auto const& snap = m_themeRuntime.Snapshot();
+
+    // --- D02: Tier 0 built-in WMI brightness (0..100) via Command::SetBuiltinBrightness ---
+    m_builtinSlider = UIBase::Base06RangeSliderControl(snap, 0.0, 100.0, 1.0, L"%", false);
+    m_builtinSlider.SetWheelEnabled(true);
+    m_builtinSlider.SetAccessibleName(L"内置屏，亮度");
+    m_builtinSlider.SyncUnknown(false);
+    WireSimpleSlider(m_builtinSlider, &m_builtinDragging, nullptr,
+        [this, alive = m_alive](int value) {
+            if (!alive || !*alive) return;
+            if (m_callbacks.postCommand)
+            {
+                m_callbacks.postCommand(TrayProtocol::Command::SetBuiltinBrightness, std::clamp(value, 0, 100));
+            }
+        });
+    UIBase::Base01GroupOptions builtinOpts{};
+    builtinOpts.title = L"内置屏亮度";
+    builtinOpts.subtitle = L"笔记本内置屏 WMI 调光（只读列表项，无绑定）";
+    builtinOpts.accessibleName = L"内置屏亮度控制";
+    m_builtinGroup = std::make_unique<UIBase::Base01Group>(
+        UIBase::CreateBase01Group(snap, m_builtinSlider.Root(), std::move(builtinOpts)));
+    m_builtinGroup->Root().Visibility(Visibility::Collapsed);
+    m_screenTabHost.Children().Append(m_builtinGroup->Root());
+
+    // --- D04 contrast / D05 monitor volume + mute ---
+    StackPanel adjustBody;
+    adjustBody.Orientation(Orientation::Vertical);
+    adjustBody.Spacing(10.0);
+
+    m_contrastSlider = UIBase::Base06RangeSliderControl(snap, 0.0, 100.0, 1.0, L"%", false);
+    m_contrastSlider.SetWheelEnabled(true);
+    m_contrastSlider.SetAccessibleName(L"显示器，对比度");
+    m_contrastSlider.SyncUnknown(false);
+    WireSimpleSlider(m_contrastSlider, &m_contrastDragging,
+        [this, alive = m_alive] {
+            if (!alive || !*alive) return;
+            if (m_callbacks.postCommand) m_callbacks.postCommand(TrayProtocol::Command::BeginContrastDrag, 0);
+        },
+        [this, alive = m_alive](int value) {
+            if (!alive || !*alive) return;
+            if (m_callbacks.postCommand)
+            {
+                m_callbacks.postCommand(TrayProtocol::Command::SetContrast, std::clamp(value, 0, 100));
+            }
+        });
+    m_contrastRow = MakeCaptionedRow(L"对比度", m_contrastSlider.Root(), m_m1Captions);
+    adjustBody.Children().Append(m_contrastRow);
+
+    m_volumeSlider = UIBase::Base06RangeSliderControl(snap, 0.0, 100.0, 1.0, L"", false);
+    m_volumeSlider.SetWheelEnabled(true);
+    m_volumeSlider.SetAccessibleName(L"显示器，音量");
+    m_volumeSlider.SyncUnknown(false);
+    WireSimpleSlider(m_volumeSlider, &m_volumeDragging,
+        [this, alive = m_alive] {
+            if (!alive || !*alive) return;
+            if (m_callbacks.postCommand) m_callbacks.postCommand(TrayProtocol::Command::BeginVolumeDrag, 0);
+        },
+        [this, alive = m_alive](int value) {
+            if (!alive || !*alive) return;
+            if (m_callbacks.postCommand)
+            {
+                m_callbacks.postCommand(TrayProtocol::Command::SetVolume, (std::max)(0, value));
+            }
+        });
+    m_volumeRow = MakeCaptionedRow(L"显示器音量", m_volumeSlider.Root(), m_m1Captions);
+    adjustBody.Children().Append(m_volumeRow);
+
+    m_muteToggle = std::make_unique<UIBase::Base04ToggleControl>(snap, false, false);
+    m_muteToggle->SetAccessibleName(L"显示器静音");
+    m_muteToggle->OnRequestedValue([this, alive = m_alive](bool) {
+        if (!alive || !*alive) return;
+        if (m_callbacks.postCommand) m_callbacks.postCommand(TrayProtocol::Command::ToggleMute, 0);
+    });
+    m_muteRow = MakeCaptionedRow(L"静音", m_muteToggle->Root(), m_m1Captions);
+    adjustBody.Children().Append(m_muteRow);
+
+    UIBase::Base01GroupOptions adjustOpts{};
+    adjustOpts.title = L"对比度与显示器音量";
+    adjustOpts.subtitle = L"仅在显示器支持时显示；切换屏幕不继承旧值";
+    adjustOpts.accessibleName = L"对比度与显示器音量";
+    m_adjustGroup = std::make_unique<UIBase::Base01Group>(
+        UIBase::CreateBase01Group(snap, adjustBody, std::move(adjustOpts)));
+    m_adjustGroup->Root().Visibility(Visibility::Collapsed);
+    m_screenTabHost.Children().Append(m_adjustGroup->Root());
+
+    // --- Display-03 picture host / Display-04 input host / Display-05 recovery host ---
+    m_pictureHost = Border();
+    m_pictureHost.Visibility(Visibility::Collapsed);
+    m_screenTabHost.Children().Append(m_pictureHost);
+
+    m_inputHost = Border();
+    m_inputHost.Visibility(Visibility::Collapsed);
+    m_screenTabHost.Children().Append(m_inputHost);
+
+    m_recoveryHost = Border();
+    m_recoveryHost.Visibility(Visibility::Collapsed);
+    m_screenTabHost.Children().Append(m_recoveryHost);
+}
+
+void UIP3QuickPanel::ApplyM1Theme()
+{
+    auto const& snap = m_themeRuntime.Snapshot();
+    double const scale = (std::isfinite(snap.environment.fontScale) && snap.environment.fontScale > 0.0)
+        ? snap.environment.fontScale
+        : 1.0;
+    if (m_statusReadout) m_statusReadout->ApplySnapshot(snap);
+    if (m_repairNotice) m_repairNotice->ApplySnapshot(snap);
+    for (auto& b : m_repairButtons) b.ApplySnapshot(snap);
+    if (m_builtinGroup) m_builtinGroup->ApplySnapshot(snap);
+    m_builtinSlider.ApplySnapshot(snap);
+    if (m_adjustGroup) m_adjustGroup->ApplySnapshot(snap);
+    m_contrastSlider.ApplySnapshot(snap);
+    m_volumeSlider.ApplySnapshot(snap);
+    if (m_muteToggle) m_muteToggle->ApplySnapshot(snap);
+    if (m_pictureGroup) m_pictureGroup->ApplySnapshot(snap);
+    if (m_pictureModeGroup) m_pictureModeGroup->ApplySnapshot(snap);
+    if (m_dimmingGroup) m_dimmingGroup->ApplySnapshot(snap);
+    if (m_inputGroup) m_inputGroup->ApplySnapshot(snap);
+    if (m_smartInputGroup) m_smartInputGroup->ApplySnapshot(snap);
+    if (m_syncToggle) m_syncToggle->ApplySnapshot(snap);
+    for (auto& b : m_inputButtons) b.ApplySnapshot(snap);
+    for (auto& n : m_inputNotices) n.ApplySnapshot(snap);
+    if (m_recoveryGroup) m_recoveryGroup->ApplySnapshot(snap);
+    for (auto& r : m_recoveryReadouts) r.ApplySnapshot(snap);
+    for (auto& b : m_recoveryButtons) b.ApplySnapshot(snap);
+    for (auto& n : m_recoveryNotices) n.ApplySnapshot(snap);
+
+    auto styleText = [&](TextBlock const& tb) {
+        UIThemeWin::ApplyFontSpec(tb, snap.tokens.typeCaption, scale);
+        tb.Foreground(UIThemeWin::ToBrush(snap.tokens.Color("color.secondary")));
+    };
+    for (auto const& tb : m_m1Captions) styleText(tb);
+    for (auto const& tb : m_inputTexts) styleText(tb);
+    for (auto const& tb : m_pictureTexts) styleText(tb);
+}
+
+void UIP3QuickPanel::CancelM1Drags()
+{
+    bool any = false;
+    if (m_builtinDragging)
+    {
+        m_builtinDragging = false;
+        m_builtinSlider.SyncValue(0.0, false, false, false);
+        any = true;
+    }
+    if (m_contrastDragging)
+    {
+        m_contrastDragging = false;
+        m_contrastSlider.SyncValue(0.0, false, false, false);
+        any = true;
+    }
+    if (m_volumeDragging)
+    {
+        m_volumeDragging = false;
+        m_volumeSlider.SyncValue(0.0, false, false, false);
+        any = true;
+    }
+    if (any)
+    {
+        m_themeRuntime.EndInteraction();
+    }
+}
+
+void UIP3QuickPanel::SyncM1Modules(bool force)
+{
+    auto const& snap = m_themeRuntime.Snapshot();
+    auto const proj = UIP4DisplayLayout::DisplayAdjustmentProjection::FromSnapshot(m_state);
+
+    bool const hasSelection = !m_summary.selected.empty();
+    bool const selectedIsBuiltin = m_summary.selected.starts_with(L"builtin:");
+    bool const externalSelected = hasSelection && !selectedIsBuiltin;
+
+    // D04: contrast never carries over when the selected display changes.
+    if (m_lastM1SelectedKey != m_summary.selected)
+    {
+        CancelM1Drags();
+        m_lastM1SelectedKey = m_summary.selected;
+        force = true;
+    }
+
+    // The shared brightness card belongs to the EXTERNAL selection; built-in has its own WMI card (D02).
+    if (m_brightnessGroup)
+    {
+        m_brightnessGroup->Root().Visibility(selectedIsBuiltin ? Visibility::Collapsed : Visibility::Visible);
+    }
+
+    // --- Display-01 status badge ---
+    if (m_statusReadout)
+    {
+        if (externalSelected)
+        {
+            bool const online = proj.externalBrightness.online;
+            std::wstring reason = TransportLabel(m_state.activeChannel);
+            reason += online ? L" \u00B7 在线" : L" \u00B7 离线";
+            m_statusReadout->Root().Visibility(Visibility::Visible);
+            m_statusReadout->Update(
+                TierLabel(m_state.selectedTier),
+                L"",
+                UIBase::Base09Credibility::Normal,
+                reason,
+                online ? UITheme::SemanticTone::Positive : UITheme::SemanticTone::Warning);
+        }
+        else
+        {
+            m_statusReadout->Root().Visibility(Visibility::Collapsed);
+        }
+    }
+
+    SyncRepairNotice(force);
+
+    // --- Display-02: built-in WMI card ---
+    if (m_builtinGroup)
+    {
+        bool const showBuiltin = proj.builtin.showInQuickPanel;
+        m_builtinGroup->Root().Visibility(showBuiltin ? Visibility::Visible : Visibility::Collapsed);
+        if (showBuiltin && !m_builtinDragging)
+        {
+            if (proj.builtin.value.has_value())
+            {
+                m_builtinSlider.SyncValue(static_cast<double>(*proj.builtin.value), true, false, false);
+            }
+            else
+            {
+                m_builtinSlider.SyncUnknown(false); // never fake 0%
+            }
+        }
+    }
+
+    // --- Display-02: contrast + monitor volume (D05 hidden when the audio mixer card is visible) ---
+    bool const awake = proj.externalBrightness.online && !proj.externalBrightness.sleeping;
+    bool const showContrast = externalSelected && proj.contrast.visible();
+    bool const showVolume = externalSelected && proj.volume.visibleInQuickPanel;
+    if (m_adjustGroup)
+    {
+        m_adjustGroup->Root().Visibility((showContrast || showVolume) ? Visibility::Visible : Visibility::Collapsed);
+    }
+    if (m_contrastRow) m_contrastRow.Visibility(showContrast ? Visibility::Visible : Visibility::Collapsed);
+    if (m_volumeRow) m_volumeRow.Visibility(showVolume ? Visibility::Visible : Visibility::Collapsed);
+    if (m_muteRow) m_muteRow.Visibility(showVolume ? Visibility::Visible : Visibility::Collapsed);
+    if (showContrast && !m_contrastDragging)
+    {
+        if (proj.contrast.value.has_value())
+        {
+            m_contrastSlider.SyncValue(static_cast<double>(*proj.contrast.value), awake, false, false);
+        }
+        else
+        {
+            m_contrastSlider.SyncUnknown(awake);
+        }
+    }
+    if (showVolume && !m_volumeDragging)
+    {
+        m_volumeSlider.SetBounds(0.0, static_cast<double>(proj.volume.maxValue), 1.0, L"");
+        m_volumeSlider.SyncValue(static_cast<double>(proj.volume.value), awake, false, false);
+    }
+    if (showVolume && m_muteToggle)
+    {
+        m_muteToggle->SetConfirmedValue(proj.volume.muted, awake, false, false);
+    }
+
+    // --- Display-03: picture mode + local dimming (Smart displays ONLY, gated by online & HDR) ---
+    bool const picVisible = externalSelected && proj.picture.visible();
+    if (!picVisible)
+    {
+        if (m_pictureHost && m_pictureHost.Visibility() != Visibility::Collapsed)
+        {
+            m_pictureHost.Child(nullptr);
+            m_pictureHost.Visibility(Visibility::Collapsed);
+        }
+        m_pictureGroup.reset();
+        m_pictureModeGroup.reset();
+        m_dimmingGroup.reset();
+        m_lastPictureSig.clear();
+    }
+    else
+    {
+        bool const editable = proj.picture.pictureModeEditable();
+        std::wstring const sig = std::wstring(editable ? L"1" : L"0")
+            + L"|" + (proj.picture.hdrBadgeVisible() ? L"1" : L"0")
+            + L"|" + (proj.picture.online ? L"1" : L"0");
+        if (force || sig != m_lastPictureSig || !m_pictureGroup)
+        {
+            m_lastPictureSig = sig;
+
+            UIBase::Base05OptionGroupOptions modeOpts{};
+            modeOpts.selectionMode = UIBase::Base05SelectionMode::Single;
+            modeOpts.accessibleName = L"画面模式";
+            wchar_t const* modeNames[3] = { L"标准", L"游戏", L"电影" };
+            for (int i = 0; i < 3; ++i)
+            {
+                UIBase::Base05OptionItem item{};
+                item.id = std::to_string(i);
+                item.label = modeNames[i];
+                item.enabled = editable;
+                item.accessibleName = std::wstring(L"画面模式，") + modeNames[i];
+                modeOpts.items.push_back(std::move(item));
+            }
+            modeOpts.onSelectionRequested = [this, alive = m_alive](std::string const& id, bool desired) {
+                if (!alive || !*alive) return;
+                if (!desired || id.empty()) return;
+                if (m_callbacks.postCommand)
+                {
+                    m_callbacks.postCommand(TrayProtocol::Command::SetPictureMode, std::atoi(id.c_str()));
+                }
+            };
+            m_pictureModeGroup = std::make_unique<UIBase::Base05OptionGroup>(
+                UIBase::CreateBase05OptionGroup(snap, std::move(modeOpts)));
+
+            UIBase::Base05OptionGroupOptions dimOpts{};
+            dimOpts.selectionMode = UIBase::Base05SelectionMode::Single;
+            dimOpts.accessibleName = L"精密控光";
+            wchar_t const* dimNames[4] = { L"关", L"低", L"中", L"高" };
+            for (int i = 0; i < 4; ++i)
+            {
+                UIBase::Base05OptionItem item{};
+                item.id = std::to_string(i);
+                item.label = dimNames[i];
+                item.enabled = proj.picture.localDimmingEditable();
+                item.accessibleName = std::wstring(L"精密控光，") + dimNames[i];
+                dimOpts.items.push_back(std::move(item));
+            }
+            dimOpts.onSelectionRequested = [this, alive = m_alive](std::string const& id, bool desired) {
+                if (!alive || !*alive) return;
+                if (!desired || id.empty()) return;
+                if (m_callbacks.postCommand)
+                {
+                    m_callbacks.postCommand(TrayProtocol::Command::SetLocalDimming, std::atoi(id.c_str()));
+                }
+            };
+            m_dimmingGroup = std::make_unique<UIBase::Base05OptionGroup>(
+                UIBase::CreateBase05OptionGroup(snap, std::move(dimOpts)));
+
+            StackPanel body;
+            body.Orientation(Orientation::Vertical);
+            body.Spacing(8.0);
+            m_pictureTexts.clear();
+            body.Children().Append(MakeCaptionedRow(L"画面模式", m_pictureModeGroup->Root(), m_pictureTexts));
+            body.Children().Append(MakeCaptionedRow(L"精密控光", m_dimmingGroup->Root(), m_pictureTexts));
+            if (!editable)
+            {
+                TextBlock note;
+                note.TextWrapping(TextWrapping::Wrap);
+                note.Text(proj.picture.hdrBadgeVisible()
+                    ? L"HDR 开启期间画面模式与精密控光不可调节"
+                    : L"显示器离线，暂不可调节");
+                m_pictureTexts.push_back(note);
+                body.Children().Append(note);
+            }
+
+            UIBase::Base01GroupOptions grpOpts{};
+            grpOpts.title = L"画面模式与精密控光";
+            grpOpts.subtitle = L"仅智能显示器";
+            grpOpts.accessibleName = L"画面模式与精密控光";
+            m_pictureGroup = std::make_unique<UIBase::Base01Group>(
+                UIBase::CreateBase01Group(snap, body, std::move(grpOpts)));
+            m_pictureHost.Child(m_pictureGroup->Root());
+            m_pictureHost.Visibility(Visibility::Visible);
+            ApplyM1Theme();
+        }
+        if (m_pictureModeGroup)
+        {
+            if (proj.picture.pictureMode >= 0)
+                m_pictureModeGroup->SetSelectedIds({ std::to_string(proj.picture.pictureMode) });
+            else
+                m_pictureModeGroup->SetSelectedIds({});
+        }
+        if (m_dimmingGroup)
+        {
+            if (proj.picture.localDimming >= 0)
+                m_dimmingGroup->SetSelectedIds({ std::to_string(proj.picture.localDimming) });
+            else
+                m_dimmingGroup->SetSelectedIds({});
+        }
+    }
+
+    RebuildInputModule(force);
+    RebuildRecoveryModule(force);
+}
+
+void UIP3QuickPanel::SyncRepairNotice(bool force)
+{
+    auto const& snap = m_themeRuntime.Snapshot();
+    bool const show = m_state.bleAuthFailed && !m_summary.selected.empty();
+    std::wstring const msg = UIP4DisplayLayout::BlePairingGuard::RedactSensitiveToken(
+        UITransition::Text(m_state.bleRepairMessage));
+    std::wstring const sig = std::wstring(show ? L"1" : L"0")
+        + L"|" + (m_state.canRepairBleViaAdb ? L"1" : L"0")
+        + L"|" + (m_state.bleRepairing ? L"1" : L"0")
+        + L"|" + m_summary.selected + L"|" + msg
+        + L"|" + std::to_wstring(snap.sequence);
+    if (!force && sig == m_lastRepairSig) return;
+    m_lastRepairSig = sig;
+
+    m_repairNotice.reset();
+    m_repairButtons.clear();
+    if (!show)
+    {
+        m_repairHost.Child(nullptr);
+        m_repairHost.Visibility(Visibility::Collapsed);
+        return;
+    }
+
+    StackPanel stack;
+    stack.Orientation(Orientation::Vertical);
+    stack.Spacing(8.0);
+
+    UIBase::Base10NoticeOptions noticeOpts{};
+    noticeOpts.kind = UIBase::Base10NoticeKind::Recoverable;
+    noticeOpts.title = m_state.bleRepairing ? L"正在同步修复蓝牙鉴权" : L"蓝牙鉴权失败";
+    noticeOpts.reason = msg.empty() ? std::wstring(L"可通过无线 ADB 从显示器同步 Token 并重连蓝牙。") : msg;
+    if (m_state.canRepairBleViaAdb && !m_state.bleRepairing)
+    {
+        noticeOpts.actionLabel = L"同步修复";
+        noticeOpts.onAction = [this, alive = m_alive] {
+            if (!alive || !*alive) return;
+            if (m_callbacks.postCommand) m_callbacks.postCommand(TrayProtocol::Command::RepairBleAuth, 0);
+        };
+    }
+    m_repairNotice = UIBase::CreateBase10InlineNotice(snap, std::move(noticeOpts));
+    stack.Children().Append(m_repairNotice->Root());
+
+    UIBase::Base02ButtonOptions jumpOpts{};
+    jumpOpts.label = L"在控制中心查看此屏";
+    jumpOpts.variant = UIBase::Base02Variant::Outlined;
+    jumpOpts.minHeight = 30.0;
+    jumpOpts.accessibleName = L"在控制中心打开此显示器的连接设置";
+    jumpOpts.onClick = [this, alive = m_alive] {
+        if (!alive || !*alive) return;
+        UITransition::Route route{ UITransition::Page::Display, m_summary.selected, L"repair" };
+        HidePanel();
+        if (m_callbacks.openControlCenterRoute)
+        {
+            m_callbacks.openControlCenterRoute(route, true);
+        }
+    };
+    m_repairButtons.push_back(UIBase::CreateBase02ActionButton(snap, std::move(jumpOpts)));
+    stack.Children().Append(m_repairButtons.back().Root());
+
+    m_repairHost.Child(stack);
+    m_repairHost.Visibility(Visibility::Visible);
+}
+
+void UIP3QuickPanel::RebuildInputModule(bool force)
+{
+    auto const& snap = m_themeRuntime.Snapshot();
+    bool const externalSelected = !m_summary.selected.empty() && !m_summary.selected.starts_with(L"builtin:");
+    bool const isSmart = m_state.selectedBackend == TrayProtocol::DisplayBackend::Smart;
+    int const ddcCount = isSmart ? 0 : (std::max)(0, (std::min)(m_state.ddcInputCount, TrayProtocol::MaxDdcInputs));
+    bool const visible = externalSelected && (isSmart ? m_state.selectedSupportsInput || m_state.supportedInputsMask != 0
+                                                       : (ddcCount > 0 || m_state.canRelayPullBackToLocal));
+    auto const* selected = m_summary.Target(m_summary.selected);
+    bool const online = selected && selected->online;
+
+    // D08: multi-screen sync requires >= 2 online switchable screens (never available on a single screen).
+    std::vector<UIP4DisplayLayout::SyncScreenTarget> candidates;
+    int const monCount = (std::max)(0, (std::min)(m_state.monitorCount, TrayProtocol::MaxMonitors));
+    for (int i = 0; i < monCount; ++i)
+    {
+        auto const& tab = m_state.monitors[i];
+        UIP4DisplayLayout::SyncScreenTarget c{};
+        c.stableKey = UIP4DisplayLayout::Detail::MakeStableIdFromMonitorTab(tab);
+        c.displayName = UITransition::Text(tab.name);
+        c.online = tab.online && !tab.isAutoSoftDisconnected && !tab.isManualSoftDisconnected;
+        c.supportsInputSwitch = (tab.backend == TrayProtocol::DisplayBackend::Smart) || tab.supportsDdcInput;
+        candidates.push_back(std::move(c));
+    }
+    bool const syncEligible = UIP4DisplayLayout::SyncSwitchPlan::Build(candidates, 0).eligible;
+
+    std::wstring sig = std::wstring(visible ? L"1" : L"0") + L"|" + m_summary.selected
+        + L"|" + (online ? L"1" : L"0") + L"|" + (isSmart ? L"S" : L"D")
+        + L"|" + std::to_wstring(m_state.supportedInputsMask)
+        + L"|" + std::to_wstring(m_state.source)
+        + L"|" + (m_state.syncInputSwitch ? L"1" : L"0") + L"|" + (syncEligible ? L"1" : L"0")
+        + L"|" + std::to_wstring(m_state.selectedAnchoredInputCode)
+        + L"|" + (m_state.canRelayPullBackToLocal ? L"1" : L"0")
+        + L"|" + std::to_wstring(snap.sequence);
+    for (int i = 0; i < 4; ++i) sig += L"|" + std::to_wstring(m_state.portHostOs[i]);
+    for (int i = 0; i < ddcCount; ++i)
+    {
+        auto const& port = m_state.ddcInputs[i];
+        sig += L"#" + std::to_wstring(port.vcpOpcode) + L":" + std::to_wstring(port.code)
+            + L":" + (port.isLocalAnchored ? L"1" : L"0") + L":" + UITransition::Text(port.label);
+    }
+    if (!force && sig == m_lastInputSig) return;
+    m_lastInputSig = sig;
+
+    m_inputButtons.clear();
+    m_inputNotices.clear();
+    m_inputTexts.clear();
+    m_smartInputGroup.reset();
+    m_syncToggle.reset();
+    m_inputGroup.reset();
+    if (!visible)
+    {
+        m_inputHost.Child(nullptr);
+        m_inputHost.Visibility(Visibility::Collapsed);
+        return;
+    }
+
+    StackPanel body;
+    body.Orientation(Orientation::Vertical);
+    body.Spacing(8.0);
+
+    auto addText = [&](std::wstring const& text) {
+        TextBlock tb;
+        tb.TextWrapping(TextWrapping::Wrap);
+        tb.Text(winrt::hstring(text));
+        m_inputTexts.push_back(tb);
+        body.Children().Append(tb);
+    };
+
+    if (isSmart)
+    {
+        UIBase::Base05OptionGroupOptions opts{};
+        opts.selectionMode = UIBase::Base05SelectionMode::Single;
+        opts.accessibleName = L"输入源";
+        for (int i = 0; i < 4; ++i)
+        {
+            if ((m_state.supportedInputsMask & (1u << i)) == 0u) continue;
+            UIBase::Base05OptionItem item{};
+            item.id = std::to_string(kSmartSourceIds[i]);
+            item.label = SmartSourceName(i);
+            if (m_state.portHostOs[i] == 1) item.label += L" \u00B7 Mac";
+            else if (m_state.portHostOs[i] == 2) item.label += L" \u00B7 Win";
+            item.enabled = online;
+            item.accessibleName = L"输入源，" + item.label;
+            opts.items.push_back(std::move(item));
+        }
+        for (int i = 0; i < 4; ++i)
+        {
+            if (kSmartSourceIds[i] == m_state.source) opts.selectedIds = { std::to_string(kSmartSourceIds[i]) };
+        }
+        opts.onSelectionRequested = [this, alive = m_alive](std::string const& id, bool desired) {
+            if (!alive || !*alive) return;
+            if (!desired || id.empty()) return;
+            if (m_callbacks.postCommand)
+            {
+                m_callbacks.postCommand(TrayProtocol::Command::SwitchSource, std::atoi(id.c_str()));
+            }
+        };
+        m_smartInputGroup = std::make_unique<UIBase::Base05OptionGroup>(
+            UIBase::CreateBase05OptionGroup(snap, std::move(opts)));
+        body.Children().Append(m_smartInputGroup->Root());
+    }
+    else
+    {
+        addText(L"DDC/CI 输入源");
+        bool anyOneWay = false;
+        for (int i = 0; i < ddcCount; ++i)
+        {
+            auto const& port = m_state.ddcInputs[i];
+            std::wstring label = UITransition::Text(port.label);
+            if (label.empty()) label = L"端口 " + std::to_wstring(port.code);
+            if (port.isLocalAnchored) label += L" \u00B7 本机";
+            else if (port.isPeerAnchored) label += L" \u00B7 对端";
+            else anyOneWay = true;
+
+            UIBase::Base02ButtonOptions btn{};
+            btn.label = label;
+            btn.variant = port.isLocalAnchored ? UIBase::Base02Variant::Prominent : UIBase::Base02Variant::Outlined;
+            btn.minHeight = 30.0;
+            btn.enabled = online;
+            btn.accessibleName = L"切换输入源到" + label;
+            uint8_t const op = port.vcpOpcode;
+            uint16_t const code = port.code;
+            btn.onClick = [this, alive = m_alive, op, code] {
+                if (!alive || !*alive) return;
+                if (m_callbacks.postCommand)
+                {
+                    m_callbacks.postCommand(
+                        TrayProtocol::Command::SwitchDdcInput,
+                        TrayProtocol::EncodeDdcInputCommandParam(op, code));
+                }
+            };
+            m_inputButtons.push_back(UIBase::CreateBase02ActionButton(snap, std::move(btn)));
+            body.Children().Append(m_inputButtons.back().Root());
+        }
+        if (anyOneWay)
+        {
+            // D09: one-way switch warning
+            UIBase::Base10NoticeOptions warn{};
+            warn.kind = UIBase::Base10NoticeKind::Restricted;
+            warn.title = L"单向切换";
+            warn.reason = L"切换到非本机锚定端口后，本机无法直接切回，需在显示器上或对端主机操作。";
+            m_inputNotices.push_back(UIBase::CreateBase10InlineNotice(snap, std::move(warn)));
+            body.Children().Append(m_inputNotices.back().Root());
+        }
+    }
+
+    // D08: sync toggle (unavailable on a single screen)
+    m_syncToggle = std::make_unique<UIBase::Base04ToggleControl>(snap, m_state.syncInputSwitch && syncEligible, false);
+    m_syncToggle->SetAccessibleName(L"多屏同步切源");
+    m_syncToggle->SetConfirmedValue(m_state.syncInputSwitch && syncEligible, syncEligible, false, false);
+    m_syncToggle->OnRequestedValue([this, alive = m_alive](bool desired) {
+        if (!alive || !*alive) return;
+        if (m_callbacks.postCommand)
+        {
+            m_callbacks.postCommand(TrayProtocol::Command::SetSyncInputSwitch, desired ? 1 : 0);
+        }
+    });
+    {
+        Grid syncRow;
+        AddCol(syncRow, GridUnitType::Star, 1.0);
+        AddCol(syncRow, GridUnitType::Auto, 0.0);
+        TextBlock syncLabel;
+        syncLabel.Text(syncEligible ? L"多屏同步切源" : L"多屏同步切源（仅一块可切换屏幕，不可用）");
+        syncLabel.TextWrapping(TextWrapping::Wrap);
+        syncLabel.VerticalAlignment(VerticalAlignment::Center);
+        m_inputTexts.push_back(syncLabel);
+        Grid::SetColumn(syncLabel, 0);
+        syncRow.Children().Append(syncLabel);
+        Grid::SetColumn(m_syncToggle->Root(), 1);
+        syncRow.Children().Append(m_syncToggle->Root());
+        body.Children().Append(syncRow);
+    }
+
+    if (syncEligible && m_state.syncInputSwitch)
+    {
+        int syncParam = 0;
+        if (isSmart)
+        {
+            syncParam = m_state.source > 0 ? m_state.source : 0;
+        }
+        else if (m_state.selectedAnchoredInputCode != 0)
+        {
+            syncParam = TrayProtocol::EncodeDdcInputCommandParam(0x60, m_state.selectedAnchoredInputCode);
+        }
+        if (syncParam != 0)
+        {
+            UIBase::Base02ButtonOptions allBtn{};
+            allBtn.label = L"全屏同步切换到当前端口";
+            allBtn.variant = UIBase::Base02Variant::Outlined;
+            allBtn.minHeight = 30.0;
+            allBtn.enabled = online;
+            allBtn.accessibleName = L"全部屏幕同步切换输入源";
+            allBtn.onClick = [this, alive = m_alive, syncParam] {
+                if (!alive || !*alive) return;
+                if (m_callbacks.postCommand)
+                {
+                    m_callbacks.postCommand(TrayProtocol::Command::SwitchAllDisplaysInput, syncParam);
+                }
+            };
+            m_inputButtons.push_back(UIBase::CreateBase02ActionButton(snap, std::move(allBtn)));
+            body.Children().Append(m_inputButtons.back().Root());
+        }
+    }
+
+    if (m_state.canRelayPullBackToLocal)
+    {
+        UIBase::Base10NoticeOptions pull{};
+        pull.kind = UIBase::Base10NoticeKind::Recoverable;
+        pull.title = L"画面当前在对端主机";
+        std::wstring const pullName = UITransition::Text(m_state.relayPullBackMonitorName);
+        pull.reason = pullName.empty() ? std::wstring(L"可经由对端中继将输入源切回本机。")
+                                       : (pullName + L" 可经由对端中继切回本机。");
+        pull.actionLabel = L"中继切回本机";
+        pull.onAction = [this, alive = m_alive] {
+            if (!alive || !*alive) return;
+            if (m_callbacks.postCommand) m_callbacks.postCommand(TrayProtocol::Command::PeerDdcRelayBack, -1);
+        };
+        m_inputNotices.push_back(UIBase::CreateBase10InlineNotice(snap, std::move(pull)));
+        body.Children().Append(m_inputNotices.back().Root());
+    }
+
+    UIBase::Base01GroupOptions grpOpts{};
+    grpOpts.title = L"输入源";
+    grpOpts.subtitle = isSmart ? L"智能显示器输入源" : L"DDC/CI 单向输入源";
+    grpOpts.accessibleName = L"输入源选择";
+    m_inputGroup = std::make_unique<UIBase::Base01Group>(
+        UIBase::CreateBase01Group(snap, body, std::move(grpOpts)));
+    m_inputHost.Child(m_inputGroup->Root());
+    m_inputHost.Visibility(Visibility::Visible);
+    ApplyM1Theme();
+}
+
+void UIP3QuickPanel::RebuildRecoveryModule(bool force)
+{
+    auto const& snap = m_themeRuntime.Snapshot();
+    bool const externalSelected = !m_summary.selected.empty() && !m_summary.selected.starts_with(L"builtin:");
+
+    // D10: distinguish SoftDisconnected / ZeroBrightness / InputSwitched.
+    UIP4DisplayLayout::DisplayOffReason reason = UIP4DisplayLayout::DisplayOffReason::None;
+    int const monCount = (std::max)(0, (std::min)(m_state.monitorCount, TrayProtocol::MaxMonitors));
+    bool selectedAutoYield = false;
+    if (m_state.selectedMonitor >= 0 && m_state.selectedMonitor < monCount)
+    {
+        selectedAutoYield = m_state.monitors[m_state.selectedMonitor].isAutoSoftDisconnected;
+    }
+    if (m_state.selectedSoftDisconnected) reason = UIP4DisplayLayout::DisplayOffReason::SoftDisconnected;
+    else if (selectedAutoYield) reason = UIP4DisplayLayout::DisplayOffReason::InputSwitched;
+    else if (m_state.isScreenOff) reason = UIP4DisplayLayout::DisplayOffReason::ZeroBrightness;
+
+    std::wstring const sig = std::wstring(externalSelected ? L"1" : L"0") + L"|" + m_summary.selected
+        + L"|" + std::to_wstring(static_cast<int>(reason))
+        + L"|" + (m_state.selectedCanSoftDisconnect ? L"1" : L"0")
+        + L"|" + (m_state.canSwapDisplayBindings ? L"1" : L"0")
+        + L"|" + std::to_wstring(snap.sequence);
+    if (!force && sig == m_lastRecoverySig) return;
+    m_lastRecoverySig = sig;
+
+    m_recoveryReadouts.clear();
+    m_recoveryButtons.clear();
+    m_recoveryNotices.clear();
+    m_recoveryGroup.reset();
+    if (!externalSelected)
+    {
+        m_recoveryHost.Child(nullptr);
+        m_recoveryHost.Visibility(Visibility::Collapsed);
+        return;
+    }
+
+    StackPanel body;
+    body.Orientation(Orientation::Vertical);
+    body.Spacing(8.0);
+
+    std::wstring value = L"正常显示";
+    std::wstring detail;
+    UITheme::SemanticTone tone = UITheme::SemanticTone::Positive;
+    switch (reason)
+    {
+    case UIP4DisplayLayout::DisplayOffReason::SoftDisconnected:
+        value = L"已软断开";
+        detail = L"该屏已通过拓扑软断开，恢复后重新输出画面。";
+        tone = UITheme::SemanticTone::Warning;
+        break;
+    case UIP4DisplayLayout::DisplayOffReason::ZeroBrightness:
+        value = L"亮度归零熄屏";
+        detail = L"这是软件熄屏，并非软断开；调节亮度即可唤醒。";
+        tone = UITheme::SemanticTone::Warning;
+        break;
+    case UIP4DisplayLayout::DisplayOffReason::InputSwitched:
+        value = L"输入已切走";
+        detail = L"该屏输入源当前在另一台主机，可通过中继切回本机。";
+        tone = UITheme::SemanticTone::Warning;
+        break;
+    case UIP4DisplayLayout::DisplayOffReason::None:
+    default:
+        break;
+    }
+    UIBase::Base09ReadoutOptions readoutOpts{};
+    readoutOpts.label = L"屏幕状态";
+    readoutOpts.value = value;
+    readoutOpts.reason = detail;
+    readoutOpts.tone = tone;
+    m_recoveryReadouts.push_back(UIBase::CreateBase09StatusReadout(snap, std::move(readoutOpts)));
+    body.Children().Append(m_recoveryReadouts.back().Root());
+
+    // D12: per-display CCD soft-disconnect / restore, last active screen protected.
+    bool const restoring = m_state.selectedSoftDisconnected;
+    UIBase::Base02ButtonOptions softBtn{};
+    softBtn.label = restoring ? L"恢复此屏" : L"软断开此屏";
+    softBtn.variant = restoring ? UIBase::Base02Variant::Prominent : UIBase::Base02Variant::Outlined;
+    softBtn.minHeight = 30.0;
+    softBtn.enabled = restoring || m_state.selectedCanSoftDisconnect;
+    softBtn.accessibleName = restoring ? L"恢复被软断开的屏幕" : L"软断开当前屏幕";
+    softBtn.onClick = [this, alive = m_alive] {
+        if (!alive || !*alive) return;
+        if (m_callbacks.postCommand)
+        {
+            m_callbacks.postCommand(TrayProtocol::Command::ToggleDisplaySoftDisconnect, -1); // -1 == current selected screen
+        }
+    };
+    m_recoveryButtons.push_back(UIBase::CreateBase02ActionButton(snap, std::move(softBtn)));
+    body.Children().Append(m_recoveryButtons.back().Root());
+
+    if (!restoring && !m_state.selectedCanSoftDisconnect)
+    {
+        UIBase::Base10NoticeOptions guard{};
+        guard.kind = UIBase::Base10NoticeKind::Restricted;
+        guard.title = L"至少保留一块活跃屏幕";
+        guard.reason = L"最后一块活跃屏幕不能软断开，以免失去全部画面输出。";
+        m_recoveryNotices.push_back(UIBase::CreateBase10InlineNotice(snap, std::move(guard)));
+        body.Children().Append(m_recoveryNotices.back().Root());
+    }
+
+    if (m_state.canSwapDisplayBindings)
+    {
+        UIBase::Base02ButtonOptions swapBtn{};
+        swapBtn.label = L"互换屏幕对应";
+        swapBtn.variant = UIBase::Base02Variant::Outlined;
+        swapBtn.minHeight = 30.0;
+        swapBtn.accessibleName = L"互换两台外接屏与物理屏幕的配置对应";
+        swapBtn.onClick = [this, alive = m_alive] {
+            if (!alive || !*alive) return;
+            if (m_callbacks.postCommand) m_callbacks.postCommand(TrayProtocol::Command::SwapDisplayBindings, 0);
+        };
+        m_recoveryButtons.push_back(UIBase::CreateBase02ActionButton(snap, std::move(swapBtn)));
+        body.Children().Append(m_recoveryButtons.back().Root());
+    }
+
+    UIBase::Base01GroupOptions grpOpts{};
+    grpOpts.title = L"屏幕恢复";
+    grpOpts.subtitle = L"区分软断开、亮度归零与输入切走";
+    grpOpts.accessibleName = L"屏幕恢复与软断开";
+    m_recoveryGroup = std::make_unique<UIBase::Base01Group>(
+        UIBase::CreateBase01Group(snap, body, std::move(grpOpts)));
+    m_recoveryHost.Child(m_recoveryGroup->Root());
+    m_recoveryHost.Visibility(Visibility::Visible);
+    ApplyM1Theme();
 }
