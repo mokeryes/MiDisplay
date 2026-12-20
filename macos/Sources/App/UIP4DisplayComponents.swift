@@ -368,8 +368,11 @@ private struct UIP4SmartAdjustmentCard: View {
                     )
                 }
 
-                // D05: Monitor volume is mutually exclusive with Audio Mixer card visibility in Quick Panel
-                if !hideVolumeControl {
+                // D05: Monitor hardware volume is mutually exclusive with Audio Mixer card visibility (A01)
+                if UIP4AudioSettings.AudioDeckVisibilityPolicy.shouldShowDisplayHardwareVolume(
+                    showAudioMixerInPanel: hideVolumeControl,
+                    monitorSupportsAudio: true
+                ) {
                     Rectangle()
                         .fill(p.effectiveContourColor)
                         .frame(height: p.effectiveContourWidth)
@@ -381,13 +384,13 @@ private struct UIP4SmartAdjustmentCard: View {
                             variant: controller.isMuted ? .prominent : .standard,
                             isDisabled: !controller.online,
                             compact: true,
-                            accessibilityHintText: controller.isMuted ? "取消显示器静音" : "静音显示器"
+                            accessibilityHintText: controller.isMuted ? "取消显示器硬件静音" : "静音显示器硬件音量"
                         ) {
                             controller.toggleMute()
                         }
 
                         UIBaseRangeSlider(
-                            label: "显示器音量",
+                            label: UIP4AudioSettings.AudioVolumeKind.monitorHardwareDdc.label,
                             reading: volumeReading,
                             range: 0...max(controller.volumeMax, 1),
                             step: 1,
@@ -575,7 +578,10 @@ private struct UIP4ExternalAdjustmentCard: View {
                     .id("ext-ct-\(controller.id.uuidString)")
                 }
 
-                if volumeState.isVisibleInQuickPanel {
+                if UIP4AudioSettings.AudioDeckVisibilityPolicy.shouldShowDisplayHardwareVolume(
+                    showAudioMixerInPanel: hideVolumeControl,
+                    monitorSupportsAudio: volumeState.supported
+                ) {
                     Rectangle()
                         .fill(p.effectiveContourColor)
                         .frame(height: p.effectiveContourWidth)
@@ -592,7 +598,7 @@ private struct UIP4ExternalAdjustmentCard: View {
                         }
 
                         UIBaseRangeSlider(
-                            label: "显示器音量",
+                            label: UIP4AudioSettings.AudioVolumeKind.monitorHardwareDdc.label,
                             reading: controller.hasProbedOnce ? .value(volumeState.value) : .unknown,
                             range: 0...volumeState.maxValue,
                             step: 1,

@@ -14,12 +14,14 @@
 #include "UIBaseComponents.h"
 #include "UIP3ShellModel.h"
 #include "UIP3ThemeRuntime.h"
+#include "UIP4AudioPage.h"
 #include "UIP4ClipFilesPage.h"
 #include "UIP4DisplayPage.h"
 #include "UIP4KvmPage.h"
 #include "UIP4LayoutPage.h"
 #include "UIP4LinkKvmTransferModel.h"
 #include "UIP4PeerPage.h"
+#include "UIP4SystemSettingsPages.h"
 #include "UITransition.h"
 
 // P3 Shell-05 / Shell-06 / Shell-07 + P4a M1 Display page (Display-01..11) + M2 Layout page (Layout-01..04).
@@ -32,6 +34,7 @@ public:
         std::function<void(UITransition::Action)> dispatchUI;
         std::function<void(std::wstring const& id, int value)> previewBrightness;
         std::function<void(TrayProtocol::Command, int)> postCommand;
+        std::function<void(TrayProtocol::Command, int)> syncCommand;
         std::function<void()> returnToQuickPanel;
         // P4a: device config saved by the Display page (legacy OnSaved == Request(Command::DeviceChanged)).
         std::function<void()> notifyDeviceChanged;
@@ -47,6 +50,10 @@ public:
         UIP4TransferActionBridge transferBridge;
         std::function<bool()> getKvmEmergencyReclaimed;
         std::function<int64_t()> getPendingTrustReceivedAtMs;
+        // P4c M6/M7: Audio mixer IPC, synchronous volume key capture, and silent upgrade exit hook.
+        std::function<bool(TrayProtocol::AudioMixerCommandPayload const&)> sendAudioCommand;
+        std::function<bool(bool enabled)> setCaptureVolumeKeys;
+        std::function<void()> onExitForUpgrade;
         std::function<bool(UITransition::Page)> isPageMigrated;
         std::function<bool()> canGoBack;
         std::function<bool()> canGoForward;
@@ -138,7 +145,14 @@ private:
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_kvmPageHost{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_clipPageHost{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_filesPageHost{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_audioPageHost{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_ioPageHost{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_themePageHost{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_startupPageHost{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_keysPageHost{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_permissionsPageHost{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_updatesPageHost{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_logsPageHost{ nullptr };
 
     // Owned widget handles for dynamically rebuilt Home & Theme pages (keeps weak_ptr handlers alive)
     std::vector<UIBase::Base01Group> m_homeGroups;
@@ -155,13 +169,20 @@ private:
     std::vector<UIBase::Base09StatusReadout> m_themeReadouts;
     std::vector<UIBase::Base10InlineNotice> m_themeNotices;
 
-    // P4a + P4b native pages (own their persistent widgets; kept alive across snapshots)
+    // P4a + P4b + P4c native pages (own their persistent widgets; kept alive across snapshots)
     std::unique_ptr<UIP4DisplayPage> m_displayPage;
     std::unique_ptr<UIP4LayoutPage> m_layoutPage;
     std::unique_ptr<UIP4PeerPage> m_peerPage;
     std::unique_ptr<UIP4KvmPage> m_kvmPage;
     std::unique_ptr<UIP4ClipboardPage> m_clipPage;
     std::unique_ptr<UIP4FilesPage> m_filesPage;
+    std::unique_ptr<UIP4AudioRoutePage> m_audioPage;
+    std::unique_ptr<UIP4AudioIOPage> m_ioPage;
+    std::unique_ptr<UIP4StartupPage> m_startupPage;
+    std::unique_ptr<UIP4KeysPage> m_keysPage;
+    std::unique_ptr<UIP4PermissionsPage> m_permissionsPage;
+    std::unique_ptr<UIP4UpdatesPage> m_updatesPage;
+    std::unique_ptr<UIP4LogsPage> m_logsPage;
     UIP4LinkKvmTransfer::EmergencyReclaimGuard m_emergencyReclaimGuard{};
 
     // Shell-06 Home overview: strictly read-only Layout-01 canvas (ZERO drag / nudge / commit)

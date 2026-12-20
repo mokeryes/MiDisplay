@@ -36,10 +36,9 @@ public:
     void OnLaunched(winrt::Microsoft::UI::Xaml::LaunchActivatedEventArgs const&);
 
 private:
-    // P4b: Batches 0..5 = Home/Theme (1) | Display (2) | Layout (4) | Peer (8) | Kvm (16) | Clip/Files (32) = 63.
-    // Batches 6..7 stay on legacy panes.
+    // P4c: Batches 0..7 = all 15 Control Center targets = 255u.
     static constexpr unsigned kP3InstalledBatchesMask =
-        (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5);
+        (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7);
 
     winrt::Microsoft::UI::Xaml::XamlTypeInfo::XamlControlsXamlMetaDataProvider m_metadataProvider;
     static LRESULT CALLBACK MessageProc(HWND, UINT, WPARAM, LPARAM);
@@ -62,12 +61,14 @@ private:
     bool SendBrightnessByTargetId(std::wstring const& id, int value, bool isPreview);
     bool SendSwitchDdcInputByTargetId(std::wstring const& id, uint8_t vcpOpcode, uint16_t code, uint64_t requestId);
     bool SendPeerConnectIp(std::string const& ip, uint16_t ctrlPort);
+    bool SendAudioMixerCommand(TrayProtocol::AudioMixerCommandPayload const& payload);
     bool PerformGuardedTransferAction(
         UIP4LinkKvmTransfer::TransferActionKind action,
         uint32_t slotId,
         std::wstring const& peerHostId,
         uint64_t hostGeneration);
     std::optional<TransferHud::ThemePalette> BuildTransferCapsulePalette() const;
+    std::optional<UiPalette> ResolveHudThemePalette();
     void SyncOverlayThemeTokens();
     void UpdateKvmEmergencyReclaimFromSnapshot();
     void UpdatePendingTrustArrivalFromSnapshot();
@@ -127,4 +128,5 @@ private:
     int m_p3LastPreviewValue{ -1 };
     uint64_t m_lastOverlayThemeSequence{ 0 };
     bool m_overlayThemeSent{ false };
+    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
 };

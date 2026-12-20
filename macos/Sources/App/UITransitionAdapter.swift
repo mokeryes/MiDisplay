@@ -83,12 +83,13 @@ final class UITransitionAdapter: ObservableObject {
                 self?.objectWillChange.send()
             }
 
-        subscription = Publishers.Merge4(
-            state.objectWillChange,
-            state.peerLink.objectWillChange,
-            state.softKvm.objectWillChange,
-            state.clipboardSync.objectWillChange
-        )
+        subscription = Publishers.MergeMany([
+            state.objectWillChange.eraseToAnyPublisher(),
+            state.peerLink.objectWillChange.eraseToAnyPublisher(),
+            state.softKvm.objectWillChange.eraseToAnyPublisher(),
+            state.clipboardSync.objectWillChange.eraseToAnyPublisher(),
+            state.audioMixer.objectWillChange.eraseToAnyPublisher(),
+        ])
         .throttle(for: .milliseconds(16), scheduler: DispatchQueue.main, latest: true)
         .sink { [weak self] _ in
             Task { @MainActor [weak self] in self?.synchronize() }
@@ -137,6 +138,19 @@ final class UITransitionAdapter: ObservableObject {
             && policy.permits(.files, installed: installedBatchMask)
     }
 
+    var isAudioPagesEnabled: Bool {
+        policy.permits(.audio, installed: installedBatchMask)
+            && policy.permits(.io, installed: installedBatchMask)
+    }
+
+    var isSystemSettingsEnabled: Bool {
+        policy.permits(.startup, installed: installedBatchMask)
+            && policy.permits(.keys, installed: installedBatchMask)
+            && policy.permits(.permissions, installed: installedBatchMask)
+            && policy.permits(.updates, installed: installedBatchMask)
+            && policy.permits(.logs, installed: installedBatchMask)
+    }
+
     func isPageMigratedInP3(_ page: UITransition.Page) -> Bool {
         UIP3Shell.ControlCenterNavState.isMigratedInP3(
             page,
@@ -176,7 +190,16 @@ final class UITransitionAdapter: ObservableObject {
             guard let self else { return false }
             return self.presentInControlCenter(route)
         }
-        // Batches 6..7 remain unregistered so Presenters transparently falls back to legacy SettingsPanelController.
+        // Batch 6 (M6): Audio Routing & Input/Output (.audio, .io)
+        registerBatch(6) { [weak self] route in
+            guard let self else { return false }
+            return self.presentInControlCenter(route)
+        }
+        // Batch 7 (M7): General Settings, Permissions, Updates & Diagnostics (.startup, .keys, .permissions, .updates, .logs)
+        registerBatch(7) { [weak self] route in
+            guard let self else { return false }
+            return self.presentInControlCenter(route)
+        }
     }
 
     func syncOverlayThemes() {
@@ -219,6 +242,13 @@ final class UITransitionAdapter: ObservableObject {
             TransferCapsuleController.shared.onOpenFilesPageOverride = nil
             TransferCapsuleController.shared.onTransferActionOverride = nil
         }
+
+        // Audio-09: Read-only theme palette injection for Volume / Brightness / Hold-to-Off / Speaker-Guard HUD
+        if isNewShellEnabled && (isAudioPagesEnabled || isSystemSettingsEnabled) {
+            VolumeHUDController.shared.themePalette = palette
+        } else {
+            VolumeHUDController.shared.themePalette = nil
+        }
     }
 
     /// 显式停用或销毁前清理全部浮层静态回调、主题上下文与本地热键监听。
@@ -239,6 +269,7 @@ final class UITransitionAdapter: ObservableObject {
         TransferCapsuleController.shared.activeThemeContext = nil
         TransferCapsuleController.shared.onOpenFilesPageOverride = nil
         TransferCapsuleController.shared.onTransferActionOverride = nil
+        VolumeHUDController.shared.themePalette = nil
     }
 
     private func installExternalProvisionUrlHookIfNeeded() {
@@ -460,7 +491,7 @@ final class UITransitionAdapter: ObservableObject {
         }
         nextSummary.connected = state.peerLink.isConnected
         nextSummary.transfers = state.clipboardSync.transfers.count
-        nextSummary.outputs = state.audioMixer.outputs.count
+        nextSummary.outputs = state.audioMixer.outputs.filter(\.isOnline).count
 
         sequence += 1
         store.receive(nextSummary, session: store.session, sequence: sequence)
@@ -2079,6 +2110,39 @@ final class UITransitionAdapter: ObservableObject {
     @discardableResult
     func openLayoutFromPeer(source: UITransition.Route? = nil) -> UITransition.Result {
         navigateToLayoutFromSource(source ?? currentRoute)
+    }
+
+    // MARK: - P4c Audio & System Settings Helpers (M6 / M7)
+
+    func setAudioRouterViewMode(_ mode: AudioRouterViewMode) {
+        let plan = UIP4AudioSettings.AudioRouteCommandIdentity.planViewModeSwitch(
+            from: state.audioMixer.routerViewMode,
+            to: mode
+        )
+        guard plan.nextMode != plan.previousMode else { return }
+        // Command-free view switch: never rewrites routing, volume, mute, or theme.
+        state.audioMixer.routerViewMode = plan.nextMode
+    }
+
+    func audioOutputDisambiguatedLabels() -> [String: String] {
+        let descriptors = state.audioMixer.outputs.map { row -> UIP4AudioSettings.AudioRouteCommandIdentity.NamedEndpointDescriptor in
+            let hostName = state.audioMixer.hosts.first(where: { $0.hostId == row.descriptor.hostId })?.name ?? row.hostShortName
+            return UIP4AudioSettings.AudioRouteCommandIdentity.NamedEndpointDescriptor(
+                id: row.globalId,
+                hostId: row.descriptor.hostId,
+                hostDisplayName: hostName,
+                deviceDisplayName: row.displayName
+            )
+        }
+        return UIP4AudioSettings.AudioRouteCommandIdentity.disambiguatedDisplayLabels(for: descriptors)
+    }
+
+    @discardableResult
+    func navigateToPermissionsFromSource(_ source: UITransition.Route? = nil) -> UITransition.Result {
+        let origin = source ?? currentRoute
+        pendingSourceReturnRoute = origin
+        defer { pendingSourceReturnRoute = nil }
+        return navigate(to: UITransition.Route(page: .permissions), fromQuickPanel: false)
     }
 
     // MARK: - Private P4b Helpers

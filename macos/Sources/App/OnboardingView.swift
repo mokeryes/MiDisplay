@@ -9,9 +9,15 @@ final class OnboardingPanelController: NSObject, NSWindowDelegate {
 
     private static let windowSize = NSSize(width: 480, height: 520)
 
-    func show(state: AppState) {
+    func show(
+        state: AppState,
+        onReturnToControlCenter: (() -> Void)? = nil
+    ) {
         boundState = state
-        let view = OnboardingView(state: state) { [weak self] in
+        let view = OnboardingView(
+            state: state,
+            onReturnToControlCenter: onReturnToControlCenter
+        ) { [weak self] in
             self?.close()
         }
         if let window {
@@ -54,6 +60,7 @@ final class OnboardingPanelController: NSObject, NSWindowDelegate {
 
 struct OnboardingView: View {
     @ObservedObject var state: AppState
+    var onReturnToControlCenter: (() -> Void)? = nil
     let onFinish: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -164,14 +171,18 @@ struct OnboardingView: View {
                     Button {
                         Config.onboardingCompleted = true
                         onFinish()
-                        state.openSettings(pane: .monitors)
+                        if let onReturnToControlCenter {
+                            onReturnToControlCenter()
+                        } else {
+                            state.openSettings(pane: .monitors)
+                        }
                     } label: {
-                        Text("稍后设置（仅使用菜单栏点控）")
+                        Text(onReturnToControlCenter != nil ? "稍后设置（返回控制中心）" : "稍后设置（仅使用菜单栏点控）")
                             .lineLimit(1)
                             .minimumScaleFactor(0.9)
                     }
                     .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 44))
-                    .help("跳过系统权限引导，直接进入显示器设置并仅通过菜单栏面板控制")
+                    .help("跳过系统权限引导，直接返回控制界面")
                 }
 
                 Spacer(minLength: 0)
@@ -182,16 +193,20 @@ struct OnboardingView: View {
                         label: "重新检测系统权限",
                         size: 44
                     ) {
-                        state.refreshSystemPermissions(reprobeLocalNetwork: true)
+                        state.refreshSystemPermissions(reprobeLocalNetwork: false)
                     }
 
                     Button {
                         Config.onboardingCompleted = true
                         onFinish()
-                        state.openSettings(pane: .monitors)
+                        if let onReturnToControlCenter {
+                            onReturnToControlCenter()
+                        } else {
+                            state.openSettings(pane: .monitors)
+                        }
                     } label: {
                         HStack(spacing: 6) {
-                            Text("进入显示器设置")
+                            Text(onReturnToControlCenter != nil ? "返回控制中心" : "进入显示器设置")
                             Image(systemName: "arrow.right")
                                 .font(.system(size: 12, weight: .semibold))
                         }

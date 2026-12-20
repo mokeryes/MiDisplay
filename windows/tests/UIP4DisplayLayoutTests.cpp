@@ -84,9 +84,9 @@ namespace
         REQUIRE(!Nav::IsMigrated(Page::Display, killed, 255u));
         REQUIRE(!Nav::IsMigrated(Page::Layout, killed, 255u));
 
-        // Default MIDISPLAY_UI_NEW=1 -> batches == 63 (M0..M5)
+        // Default MIDISPLAY_UI_NEW=1 -> batches == 255 (M0..M7)
         auto uiNew = Policy::Parse(L"", L"", L"", L"", L"1");
-        REQUIRE(uiNew.enabled && uiNew.batches == 63u && !uiNew.candidate);
+        REQUIRE(uiNew.enabled && uiNew.batches == 255u && !uiNew.candidate);
         REQUIRE(Nav::IsMigrated(Page::Home, uiNew, 7u));
         REQUIRE(Nav::IsMigrated(Page::Theme, uiNew, 7u));
         REQUIRE(Nav::IsMigrated(Page::Display, uiNew, 7u));
@@ -106,12 +106,14 @@ namespace
         REQUIRE(!Nav::IsMigrated(Page::Display, m0, 7u));
         REQUIRE(!Nav::IsMigrated(Page::Layout, m0, 7u));
 
-        // Batches 6..7 remain unmigrated even with mask=255 & installed=255
+        // Batches 6..7 migrated under fullMask=255 & installed=255; explicit mask=63 falls back cleanly
         auto fullMask = Policy::Parse(L"", L"", L"255", L"1", L"1");
+        auto mask63 = Policy::Parse(L"", L"", L"63", L"", L"1");
         for (Page p : {Page::Audio, Page::IO,
                        Page::Startup, Page::Keys, Page::Permissions, Page::Updates, Page::Logs})
         {
-            REQUIRE(!Nav::IsMigrated(p, fullMask, 255u));
+            REQUIRE(Nav::IsMigrated(p, fullMask, 255u));
+            REQUIRE(!Nav::IsMigrated(p, mask63, 255u));
         }
         REQUIRE(Nav::LegacyFallbackPane(Page::Peer) == Pane::Synergy);
         REQUIRE(Nav::LegacyFallbackPane(Page::Audio) == Pane::Audio);

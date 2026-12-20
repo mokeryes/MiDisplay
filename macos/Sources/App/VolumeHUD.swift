@@ -20,6 +20,7 @@ private final class VolumeHUDModel: ObservableObject {
     @Published var isMuted: Bool = false
     @Published var holdRemainingSeconds: Int = 3
     @Published var holdProgress: CGFloat = 1.0
+    @Published var themePalette: UIThemePaletteBridge? = nil
 }
 
 private final class HUDPanel: NSPanel {
@@ -64,8 +65,16 @@ private struct VolumeHUDView: View {
     }
 
     var body: some View {
+        if let tp = model.themePalette {
+            themedBody(tp)
+        } else {
+            legacyBody
+        }
+    }
+
+    private var legacyBody: some View {
         let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
-        FloatingHudSurface(cornerRadius: nil) {
+        return FloatingHudSurface(cornerRadius: nil) {
             HStack(spacing: 14) {
                 ZStack {
                     Circle()
@@ -119,6 +128,115 @@ private struct VolumeHUDView: View {
         .padding(Self.shadowInset)
     }
 
+    /// Read-only theme-token HUD body (Audio-09): flat Base-11 progress bar, zero interactive callbacks.
+    private func themedBody(_ tp: UIThemePaletteBridge) -> some View {
+        let _ = tp.slots(for: .audio09)
+        let shouldReduceMotion = reduceMotion || tp.reduceMotion
+        let fillSurface = (tp.reduceTransparency || tp.isHighContrast || tp.isHybridNeumorphism || tp.isEmergencyFallback)
+            ? tp.surface
+            : tp.glassFallback
+
+        return HStack(spacing: 14) {
+            ZStack {
+                Circle()
+                    .fill(tp.tile)
+                    .frame(width: 40, height: 40)
+                Image(systemName: symbolName)
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(isDimmed ? tp.muted : tp.ink)
+            }
+
+            VStack(alignment: .leading, spacing: 7) {
+                if model.mode == .brightnessHoldToOff {
+                    Text("继续按住以熄屏")
+                        .font(tp.snapshot.common.typeBody.swiftUIFont(sizeOverride: 13, weightOverride: .semibold))
+                        .foregroundStyle(tp.ink)
+                        .lineLimit(1)
+                } else {
+                    HStack(spacing: 5) {
+                        Image(systemName: model.headerIconName)
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text(model.monitorName)
+                            .font(tp.snapshot.common.typeCaption.swiftUIFont(sizeOverride: 12, weightOverride: .medium))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .foregroundStyle(tp.secondary)
+                }
+
+                // Strictly flat Base-11 linear progress bar (zero shadows, zero slider thumb)
+                GeometryReader { geo in
+                    let barWidth = max(1, geo.size.width)
+                    ZStack(alignment: .leading) {
+                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                            .fill(tp.tile)
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                                    .strokeBorder(tp.effectiveContourColor, lineWidth: tp.isHighContrast ? 1.0 : 0.5)
+                            }
+                            .frame(height: 5)
+                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                            .fill(isDimmed ? tp.muted : tp.ink)
+                            .frame(width: progress > 0 ? max(5, barWidth * progress) : 0, height: 5)
+                            .animation(shouldReduceMotion ? nil : .easeOut(duration: 0.08), value: progress)
+                    }
+                    .frame(maxHeight: .infinity, alignment: .center)
+                }
+                .frame(height: 8)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            themedTrailingMetric(tp)
+        }
+        .padding(.horizontal, 14)
+        .frame(width: Self.capsuleSize.width, height: Self.capsuleSize.height)
+        .background {
+            Capsule().fill(fillSurface)
+        }
+        .overlay {
+            Capsule().strokeBorder(tp.effectiveContourColor, lineWidth: tp.effectiveContourWidth)
+        }
+        .shadow(
+            color: tp.shadowsEnabled ? tp.shadow : .clear,
+            radius: tp.shadowsEnabled ? 12 : 0,
+            x: 0,
+            y: tp.shadowsEnabled ? 5 : 0
+        )
+        .padding(Self.shadowInset)
+    }
+
+    @ViewBuilder
+    private func themedTrailingMetric(_ tp: UIThemePaletteBridge) -> some View {
+        if model.mode == .brightnessHoldToOff {
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text("\(model.holdRemainingSeconds)")
+                    .font(tp.snapshot.common.typeNumber.swiftUIFont(sizeOverride: 24, weightOverride: .semibold, forceTabular: true))
+                    .foregroundStyle(tp.ink)
+                Text("s")
+                    .font(tp.captionFont)
+                    .foregroundStyle(tp.secondary)
+            }
+            .frame(minWidth: 42, alignment: .trailing)
+        } else if model.mode == .volume && model.isMuted {
+            Text("静音")
+                .font(tp.snapshot.common.typeBody.swiftUIFont(sizeOverride: 14, weightOverride: .semibold))
+                .foregroundStyle(tp.secondary)
+                .frame(minWidth: 42, alignment: .trailing)
+        } else {
+            HStack(alignment: .firstTextBaseline, spacing: 1.5) {
+                Text("\(model.value)")
+                    .font(tp.snapshot.common.typeNumber.swiftUIFont(sizeOverride: 24, weightOverride: .semibold, forceTabular: true))
+                    .foregroundStyle(tp.ink)
+                if model.mode == .brightness || model.showPercentSuffix {
+                    Text("%")
+                        .font(tp.captionFont)
+                        .foregroundStyle(tp.secondary)
+                }
+            }
+            .frame(minWidth: 46, alignment: .trailing)
+        }
+    }
+
     @ViewBuilder
     private func trailingMetric(_ p: DS.Palette) -> some View {
         if model.mode == .brightnessHoldToOff {
@@ -157,6 +275,16 @@ private struct VolumeHUDView: View {
 @MainActor
 final class VolumeHUDController {
     static let shared = VolumeHUDController()
+
+    /// Read-only theme palette hook injected by `UITransitionAdapter` when P4c batches are active.
+    /// Strictly visual: nil restores legacy HUD styling 1:1 and never adds unmute or topology callbacks.
+    var themePalette: UIThemePaletteBridge? = nil {
+        didSet {
+            if model.themePalette != themePalette {
+                model.themePalette = themePalette
+            }
+        }
+    }
 
     private let model = VolumeHUDModel()
     private var panel: HUDPanel?

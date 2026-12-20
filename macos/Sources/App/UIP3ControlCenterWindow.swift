@@ -12,9 +12,40 @@ final class UIP3ControlCenterWindowController: NSObject, NSWindowDelegate {
     private weak var boundAdapter: UITransitionAdapter?
     private weak var boundState: AppState?
     private var appearanceCancellable: AnyCancellable?
+    private var appDidBecomeActiveObserver: NSObjectProtocol?
 
     private override init() {
         super.init()
+    }
+
+    deinit {
+        if let observer = appDidBecomeActiveObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    private func installAppDidBecomeActiveObserverIfNeeded() {
+        guard appDidBecomeActiveObserver == nil else { return }
+        appDidBecomeActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isVisible, let state = self.boundState else { return }
+                state.refreshSystemPermissions(
+                    reprobeLocalNetwork: state.permissionManager.hasStartedLocalNetworkProbe
+                )
+                state.refreshVolumeKeyCapture()
+            }
+        }
+    }
+
+    private func removeAppDidBecomeActiveObserver() {
+        if let observer = appDidBecomeActiveObserver {
+            NotificationCenter.default.removeObserver(observer)
+            appDidBecomeActiveObserver = nil
+        }
     }
 
     var isVisible: Bool {
@@ -44,6 +75,8 @@ final class UIP3ControlCenterWindowController: NSObject, NSWindowDelegate {
                 observeThemeAppearance(adapter: adapter)
             }
             syncWindowAppearance(adapter: adapter)
+            state.setSettingsVisible(true)
+            installAppDidBecomeActiveObserverIfNeeded()
             existing.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
@@ -73,17 +106,21 @@ final class UIP3ControlCenterWindowController: NSObject, NSWindowDelegate {
 
         observeThemeAppearance(adapter: adapter)
         syncWindowAppearance(adapter: adapter)
+        state.setSettingsVisible(true)
+        installAppDidBecomeActiveObserverIfNeeded()
 
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
     func windowWillClose(_ notification: Notification) {
+        removeAppDidBecomeActiveObserver()
         boundAdapter?.cancelActiveBrightnessDrag(reason: .cancelled)
         boundAdapter?.cancelLayoutDraft()
         boundAdapter?.cancelKvmHotkeyRecording()
         boundAdapter?.stopKvmHotkeyMonitor()
         boundAdapter?.cancelPendingPeerConfirmations()
+        boundState?.setSettingsVisible(false)
         boundState?.onPanelClosed()
         boundState?.applyDockPolicy()
     }
@@ -414,6 +451,20 @@ private struct UIP3ControlCenterContentView: View {
             UIP4ClipboardPage(state: state, adapter: adapter)
         case .files where adapter.isClipFilesEnabled:
             UIP4FilesPage(state: state, adapter: adapter)
+        case .audio where adapter.isAudioPagesEnabled:
+            UIP4AudioRoutingPage(state: state, adapter: adapter)
+        case .io where adapter.isAudioPagesEnabled:
+            UIP4AudioIOPage(state: state, adapter: adapter)
+        case .startup where adapter.isSystemSettingsEnabled:
+            UIP4StartupSettingsPage(state: state, adapter: adapter)
+        case .keys where adapter.isSystemSettingsEnabled:
+            UIP4KeysSettingsPage(state: state, adapter: adapter)
+        case .permissions where adapter.isSystemSettingsEnabled:
+            UIP4PermissionsSettingsPage(state: state, adapter: adapter)
+        case .updates where adapter.isSystemSettingsEnabled:
+            UIP4UpdatesSettingsPage(state: state, adapter: adapter)
+        case .logs where adapter.isSystemSettingsEnabled:
+            UIP4LogsDiagnosticsPage(state: state, adapter: adapter)
         case .theme:
             UIP3ThemeCenterSkeletonPage(state: state, adapter: adapter)
         default:

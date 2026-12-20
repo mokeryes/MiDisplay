@@ -233,9 +233,10 @@ void App::RegisterP3Presenters()
         return true;
     });
 
-    // P4b Batches 3..5: Peer (3), Kvm (4), Clip & Files (5). Batches 6..7 remain unregistered (legacy fallback).
-    auto registerControlCenterBatch = [this, syncNavForPresenter](unsigned batch) {
-        m_presenters.Register(batch, [this, syncNavForPresenter](UITransition::Route const& route) {
+    // P4b Batches 3..5: Peer (3), Kvm (4), Clip & Files (5); P4c Batches 6..7: Audio/IO (6), System Settings (7).
+    auto registerControlCenterBatch = [this, alive = m_alive, syncNavForPresenter](unsigned batch) {
+        m_presenters.Register(batch, [this, alive, syncNavForPresenter](UITransition::Route const& route) {
+            if (!alive || !*alive) return false;
             if (m_p3QuickPanel && m_p3QuickPanel->IsVisible()) m_p3QuickPanel->HidePanel();
             if (m_p3ContextMenu && m_p3ContextMenu->IsVisible()) m_p3ContextMenu->HideMenu();
             EnsureP3ControlCenter();
@@ -249,6 +250,8 @@ void App::RegisterP3Presenters()
     registerControlCenterBatch(3);
     registerControlCenterBatch(4);
     registerControlCenterBatch(5);
+    registerControlCenterBatch(6);
+    registerControlCenterBatch(7);
 }
 
 void App::EnsureP3ThemeRuntime()
@@ -284,6 +287,14 @@ void App::EnsureP3QuickPanel()
         return PerformGuardedTransferAction(action, slotId, peerHostId, hostGeneration);
     };
     cbs.getKvmEmergencyReclaimed = [this]() { return m_kvmEmergencyReclaimed; };
+    cbs.sendAudioCommand = [this, alive = m_alive](TrayProtocol::AudioMixerCommandPayload const& payload) {
+        if (!alive || !*alive) return false;
+        return SendAudioMixerCommand(payload);
+    };
+    cbs.isAudioBatchEnabled = [this, alive = m_alive]() {
+        if (!alive || !*alive) return false;
+        return m_policy.Permits(UITransition::Page::Audio, kP3InstalledBatchesMask);
+    };
 
     m_p3QuickPanel = std::make_unique<UIP3QuickPanel>(
         m_state,
@@ -327,6 +338,10 @@ void App::EnsureP3ControlCenter()
     cbs.dispatchUI = [this](UITransition::Action action) { DispatchUI(std::move(action)); };
     cbs.previewBrightness = [this](std::wstring const& id, int value) { PreviewBrightnessForId(id, value); };
     cbs.postCommand = [this](Command cmd, int value) { PostCommand(cmd, value); };
+    cbs.syncCommand = [this, alive = m_alive](Command cmd, int value) {
+        if (!alive || !*alive) return;
+        Request(UINT(cmd), value);
+    };
     cbs.returnToQuickPanel = [this] { Show(View::Panel); };
     cbs.notifyDeviceChanged = [this] { Request(UINT(Command::DeviceChanged)); };
     cbs.switchDdcInputByTarget = [this](std::wstring const& id, uint8_t opcode, uint16_t code, uint64_t requestId) {
@@ -352,6 +367,18 @@ void App::EnsureP3ControlCenter()
     };
     cbs.getKvmEmergencyReclaimed = [this]() { return m_kvmEmergencyReclaimed; };
     cbs.getPendingTrustReceivedAtMs = [this]() { return m_pendingTrustReceivedAtMs; };
+    cbs.sendAudioCommand = [this, alive = m_alive](TrayProtocol::AudioMixerCommandPayload const& payload) {
+        if (!alive || !*alive) return false;
+        return SendAudioMixerCommand(payload);
+    };
+    cbs.setCaptureVolumeKeys = [this, alive = m_alive](bool enabled) {
+        if (!alive || !*alive) return false;
+        return Request(UINT(Command::SetCapture), enabled ? 1 : 0) != 0;
+    };
+    cbs.onExitForUpgrade = [this, alive = m_alive] {
+        if (!alive || !*alive) return;
+        RequestExit();
+    };
     cbs.isPageMigrated = [this](UITransition::Page p) {
         return m_policy.Permits(p, kP3InstalledBatchesMask);
     };
@@ -493,6 +520,11 @@ bool App::SendPeerConnectIp(std::string const& ip, uint16_t ctrlPort)
     return SendCopyData(TrayProtocol::PeerConnectIpId, &payload, sizeof(payload));
 }
 
+bool App::SendAudioMixerCommand(TrayProtocol::AudioMixerCommandPayload const& payload)
+{
+    return SendCopyData(TrayProtocol::AudioMixerCommandId, &payload, sizeof(payload));
+}
+
 bool App::PerformGuardedTransferAction(
     UIP4LinkKvmTransfer::TransferActionKind action,
     uint32_t slotId,
@@ -557,11 +589,29 @@ std::optional<TransferHud::ThemePalette> App::BuildTransferCapsulePalette() cons
     return p;
 }
 
+std::optional<UiPalette> App::ResolveHudThemePalette()
+{
+    if (!IsP3ShellActive())
+    {
+        return std::nullopt;
+    }
+    EnsureP3ThemeRuntime();
+    if (!m_p3ThemeRuntime || m_p3ThemeRuntime->Snapshot().environment.highContrast)
+    {
+        return std::nullopt;
+    }
+    return m_p3ThemeRuntime->Palette();
+}
+
 void App::SyncOverlayThemeTokens()
 {
     if (m_transferCapsule)
     {
         m_transferCapsule->SetThemePalette(BuildTransferCapsulePalette());
+    }
+    if (m_hud)
+    {
+        m_hud->SetThemePalette(ResolveHudThemePalette());
     }
 
     // Forward ONLY 4 pure-visual ARGB tokens (accent / surface / ink / line) to the tray-hosted real-screen
@@ -983,6 +1033,7 @@ LRESULT CALLBACK App::MessageProc(HWND hwnd, UINT message, WPARAM w, LPARAM l)
     if (!self) return DefWindowProcW(hwnd, message, w, l);
     if (message == WM_NCDESTROY)
     {
+        if (self->m_alive) *self->m_alive = false;
         if (self->m_overlayThemeSent && self->m_tray && IsWindow(self->m_tray) && self->m_endpoint)
         {
             TrayProtocol::OverlayThemeTokensPayload clearPayload{};
@@ -1285,16 +1336,8 @@ void App::ShowHud()
     {
         m_hud = std::make_unique<VolumeHud>();
     }
-    // P4a Layout-03: optional P2 theme palette for the identify card / HUD ONLY when the new UI is active.
-    if (IsP3ShellActive())
-    {
-        EnsureP3ThemeRuntime();
-        m_hud->SetThemePalette(m_p3ThemeRuntime->Palette());
-    }
-    else
-    {
-        m_hud->SetThemePalette(std::nullopt);
-    }
+    // P4a Layout-03 / P4c P2-02: unified HUD theme palette (suppressed under High Contrast).
+    m_hud->SetThemePalette(ResolveHudThemePalette());
 
     RECT const* targetRect = m_state.hudHasTargetRect ? &m_state.hudTargetRect : nullptr;
     wchar_t const* headline = (m_state.hudHeadline[0] != L'\0')
@@ -1465,6 +1508,7 @@ void App::Show(View view, std::optional<UITransition::Pane> pane)
 
     case View::PreviewHud:
         if (!m_hud) m_hud = std::make_unique<VolumeHud>();
+        m_hud->SetThemePalette(ResolveHudThemePalette());
         m_hud->Show(37, 100, false);
         Log::Line(L"volume HUD preview created");
         break;
