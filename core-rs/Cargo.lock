@@ -767,6 +767,7 @@ dependencies = [
  "midisplay-net",
  "midisplay-proto",
  "midisplay-runtime",
+ "midisplay-synergy",
  "serde_json",
 ]
 
