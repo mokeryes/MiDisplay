@@ -43,6 +43,7 @@ public:
     UIP3ContextMenu& operator=(UIP3ContextMenu const&) = delete;
 
     void ApplyState();
+    void RefreshThemeFromRuntime();
     void ShowMenu();
     void HideMenu();
     void ToggleMenu();
@@ -75,6 +76,7 @@ private:
     winrt::Microsoft::UI::Windowing::AppWindow m_appWindow{ nullptr };
     winrt::event_token m_closingToken{};
     winrt::event_token m_activatedToken{};
+    winrt::event_token m_actualThemeChangedToken{};
     winrt::event_token m_previewKeyDownToken{};
     HWND m_hwnd{ nullptr };
     bool m_dwmCorners{ false };

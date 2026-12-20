@@ -17,6 +17,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -2919,6 +2920,23 @@ namespace UITheme
         std::optional<ValidationError> error;
     };
 
+    // Sanitized diagnostic record (THEME.md §9): strictly no file contents,
+    // absolute paths, credentials, pairing info, or raw config values.
+    struct DiagnosticEvent
+    {
+        std::string stage;
+        std::string themeId;
+        int schemaVersion{1};
+        std::string themeVersion;
+        std::string platform{"windows"};
+        std::string fieldPath;
+        std::string errorCategory;
+        uint64_t sequence{0};
+        std::string fallbackLevel{"none"};
+
+        bool operator==(DiagnosticEvent const&) const = default;
+    };
+
     class Coordinator
     {
     public:
@@ -2958,7 +2976,14 @@ namespace UITheme
         uint64_t CurrentSequence() const noexcept { return sequence_; }
         uint64_t CurrentPreviewSequence() const noexcept { return previewSequence_; }
         std::optional<ValidationError> const& LastError() const noexcept { return lastError_; }
-        bool IsInteractionActive() const noexcept { return interactionActive_; }
+        std::optional<DiagnosticEvent> const& LastDiagnosticEvent() const noexcept { return lastDiagnostic_; }
+        bool IsInteractionActive() const noexcept { return ActiveInteractionCount() > 0; }
+        size_t ActiveInteractionCount() const noexcept
+        {
+            return activeInteractionTokens_.size()
+                 + static_cast<size_t>(anonymousInteractionCount_ > 0 ? anonymousInteractionCount_ : 0)
+                 + (interactionActive_ ? 1u : 0u);
+        }
 
         void SetPersistCallback(PersistCallback cb) { persistCb_ = std::move(cb); }
 
@@ -2972,6 +2997,20 @@ namespace UITheme
             if (!res.ok)
             {
                 lastError_ = res.error;
+                if (res.error)
+                {
+                    lastDiagnostic_ = DiagnosticEvent{
+                        "validate",
+                        "",
+                        1,
+                        "",
+                        "windows",
+                        res.error->path,
+                        res.error->category,
+                        sequence_,
+                        "keep_active"
+                    };
+                }
                 return res;
             }
             catalog_[res.definition->id] = *res.definition;
@@ -2992,52 +3031,75 @@ namespace UITheme
 
         // Update system environment (appearance, accessibility, glass capability).
         // Never alters user selection or persists preferences.
+        // Deferred while any active interaction holds the safe-point gate.
         void UpdateEnvironment(Environment env)
         {
-            if (env == env_) return;
-            env_ = env;
-            if (active_.isMinimalFallback)
+            if (IsInteractionActive())
             {
-                active_ = MinimalMonochromeSnapshot(env_, ++sequence_);
+                if (env == env_)
+                {
+                    deferredEnvironment_.reset();
+                }
+                else
+                {
+                    deferredEnvironment_ = env;
+                }
+                return;
             }
-            else if (auto it = catalog_.find(active_.themeId); it != catalog_.end())
+            ApplyEnvironmentImmediate(env);
+        }
+
+        // Reference-counted & named-token safe-point guard (COMPONENTS.md §4.2, TH06).
+        void BeginInteraction(std::string_view token = {})
+        {
+            if (token.empty())
             {
-                active_ = Resolve(it->second, selection_.appearance, env_, ++sequence_);
+                ++anonymousInteractionCount_;
             }
             else
             {
-                active_ = MinimalMonochromeSnapshot(env_, ++sequence_);
-            }
-
-            if (pending_)
-            {
-                if (auto it = catalog_.find(pending_->selection.themeId); it != catalog_.end())
-                {
-                    pending_->candidateSnapshot = Resolve(
-                        it->second, pending_->selection.appearance, env_, pending_->sequence);
-                }
-            }
-
-            if (preview_)
-            {
-                if (auto it = catalog_.find(preview_->themeId); it != catalog_.end())
-                {
-                    AppearanceMode previewApp = (preview_->previewMode == ResolvedMode::Light)
-                        ? AppearanceMode::Light
-                        : AppearanceMode::Dark;
-                    preview_->snapshot = Resolve(it->second, previewApp, env_, ++previewSequence_);
-                    preview_->previewSequence = previewSequence_;
-                }
+                activeInteractionTokens_.emplace(token);
             }
         }
 
-        // Interaction safe-point gate (dragging, hotkey recording, IME, calibration, modal dialog).
+        std::optional<SwitchOutcome> EndInteraction(std::string_view token = {})
+        {
+            if (token.empty())
+            {
+                if (anonymousInteractionCount_ > 0) --anonymousInteractionCount_;
+            }
+            else
+            {
+                if (auto it = activeInteractionTokens_.find(token); it != activeInteractionTokens_.end())
+                {
+                    activeInteractionTokens_.erase(it);
+                }
+            }
+            if (IsInteractionActive())
+            {
+                return std::nullopt;
+            }
+            return FlushSafePoint();
+        }
+
+        std::optional<SwitchOutcome> ClearAllInteractions()
+        {
+            activeInteractionTokens_.clear();
+            anonymousInteractionCount_ = 0;
+            interactionActive_ = false;
+            return FlushSafePoint();
+        }
+
+        // Legacy boolean safe-point gate (100% backwards-compatible with P2/UIThemeTests).
         SwitchOutcome SetInteractionActive(bool active)
         {
             interactionActive_ = active;
-            if (!interactionActive_ && pending_ && pending_->waitingSafePoint)
+            if (!IsInteractionActive())
             {
-                return CommitPrepared(pending_->sequence);
+                if (auto outcome = FlushSafePoint())
+                {
+                    return *outcome;
+                }
             }
             return SwitchOutcome{SwitchStatus::NoOp, sequence_, std::nullopt};
         }
@@ -3050,11 +3112,22 @@ namespace UITheme
             {
                 ValidationError err{"id", "theme_not_found", "Requested theme is not registered"};
                 lastError_ = err;
+                lastDiagnostic_ = DiagnosticEvent{
+                    "prepare",
+                    target.themeId,
+                    1,
+                    "",
+                    "windows",
+                    err.path,
+                    err.category,
+                    sequence_,
+                    "keep_active"
+                };
                 return PrepareOutcome{false, sequence_, std::nullopt, err};
             }
             uint64_t seq = ++sequence_;
             ThemeSnapshot cand = Resolve(it->second, target.appearance, env_, seq);
-            pending_ = PendingSwitch{seq, target, cand, interactionActive_};
+            pending_ = PendingSwitch{seq, target, cand, IsInteractionActive()};
             lastError_.reset();
             return PrepareOutcome{true, seq, std::move(cand), std::nullopt};
         }
@@ -3078,7 +3151,7 @@ namespace UITheme
             {
                 return SwitchOutcome{SwitchStatus::Stale, seq, std::nullopt};
             }
-            if (interactionActive_)
+            if (IsInteractionActive())
             {
                 pending_->waitingSafePoint = true;
                 return SwitchOutcome{SwitchStatus::WaitingSafePoint, seq, std::nullopt};
@@ -3093,6 +3166,17 @@ namespace UITheme
             {
                 ValidationError err{"id", "theme_not_found", "Theme disappeared before commit"};
                 lastError_ = err;
+                lastDiagnostic_ = DiagnosticEvent{
+                    "commit",
+                    req.selection.themeId,
+                    1,
+                    "",
+                    "windows",
+                    err.path,
+                    err.category,
+                    seq,
+                    "keep_active"
+                };
                 return SwitchOutcome{SwitchStatus::Failed, seq, err};
             }
             ThemeSnapshot finalSnap = Resolve(it->second, req.selection.appearance, env_, seq);
@@ -3110,8 +3194,10 @@ namespace UITheme
                 {
                     // Roll back with a fresh monotonic sequence to lastCommitted or minimal fallback.
                     uint64_t rollbackSeq = ++sequence_;
+                    std::string fallbackLvl = "minimal_monochrome";
                     if (lastCommitted_)
                     {
+                        fallbackLvl = "last_committed";
                         selection_ = ThemeSelection{
                             lastCommitted_->entry.themeId,
                             lastCommitted_->entry.appearance
@@ -3132,6 +3218,17 @@ namespace UITheme
                     }
                     ValidationError err{"persistence", "persistence_failed", "Theme preference could not be saved"};
                     lastError_ = err;
+                    lastDiagnostic_ = DiagnosticEvent{
+                        "persist",
+                        finalSnap.themeId,
+                        1,
+                        finalSnap.version.ToString(),
+                        "windows",
+                        err.path,
+                        err.category,
+                        rollbackSeq,
+                        fallbackLvl
+                    };
                     return SwitchOutcome{SwitchStatus::RolledBack, rollbackSeq, err};
                 }
             }
@@ -3162,7 +3259,7 @@ namespace UITheme
             {
                 return SwitchOutcome{SwitchStatus::Failed, prep.sequence, prep.error};
             }
-            if (interactionActive_)
+            if (IsInteractionActive())
             {
                 return SwitchOutcome{SwitchStatus::WaitingSafePoint, prep.sequence, std::nullopt};
             }
@@ -3177,7 +3274,7 @@ namespace UITheme
             {
                 return SwitchOutcome{SwitchStatus::Failed, prep.sequence, prep.error};
             }
-            if (interactionActive_)
+            if (IsInteractionActive())
             {
                 return SwitchOutcome{SwitchStatus::WaitingSafePoint, prep.sequence, std::nullopt};
             }
@@ -3203,7 +3300,19 @@ namespace UITheme
         void ActivateMinimalFallback()
         {
             pending_.reset();
-            active_ = MinimalMonochromeSnapshot(env_, ++sequence_);
+            uint64_t seq = ++sequence_;
+            active_ = MinimalMonochromeSnapshot(env_, seq);
+            lastDiagnostic_ = DiagnosticEvent{
+                "fallback",
+                active_.themeId,
+                1,
+                active_.version.ToString(),
+                "windows",
+                "catalog",
+                "emergency_fallback",
+                seq,
+                "minimal_monochrome"
+            };
         }
 
         // Clear lastCommitted (useful for testing rollback-to-minimal-fallback on first-boot save failure).
@@ -3220,6 +3329,17 @@ namespace UITheme
             if (it == catalog_.end())
             {
                 lastError_ = ValidationError{"id", "theme_not_found", "Preview theme is not registered"};
+                lastDiagnostic_ = DiagnosticEvent{
+                    "preview",
+                    std::string(themeId),
+                    1,
+                    "",
+                    "windows",
+                    "id",
+                    "theme_not_found",
+                    sequence_,
+                    "keep_active"
+                };
                 return false;
             }
             AppearanceMode app = (previewMode == ResolvedMode::Light)
@@ -3262,6 +3382,60 @@ namespace UITheme
         }
 
     private:
+        void ApplyEnvironmentImmediate(Environment env)
+        {
+            if (env == env_) return;
+            env_ = env;
+            if (active_.isMinimalFallback)
+            {
+                active_ = MinimalMonochromeSnapshot(env_, ++sequence_);
+            }
+            else if (auto it = catalog_.find(active_.themeId); it != catalog_.end())
+            {
+                active_ = Resolve(it->second, selection_.appearance, env_, ++sequence_);
+            }
+            else
+            {
+                active_ = MinimalMonochromeSnapshot(env_, ++sequence_);
+            }
+
+            if (pending_)
+            {
+                if (auto it = catalog_.find(pending_->selection.themeId); it != catalog_.end())
+                {
+                    pending_->candidateSnapshot = Resolve(
+                        it->second, pending_->selection.appearance, env_, pending_->sequence);
+                }
+            }
+
+            if (preview_)
+            {
+                if (auto it = catalog_.find(preview_->themeId); it != catalog_.end())
+                {
+                    AppearanceMode previewApp = (preview_->previewMode == ResolvedMode::Light)
+                        ? AppearanceMode::Light
+                        : AppearanceMode::Dark;
+                    preview_->snapshot = Resolve(it->second, previewApp, env_, ++previewSequence_);
+                    preview_->previewSequence = previewSequence_;
+                }
+            }
+        }
+
+        std::optional<SwitchOutcome> FlushSafePoint()
+        {
+            if (deferredEnvironment_)
+            {
+                Environment nextEnv = *deferredEnvironment_;
+                deferredEnvironment_.reset();
+                ApplyEnvironmentImmediate(nextEnv);
+            }
+            if (pending_ && pending_->waitingSafePoint)
+            {
+                return CommitPrepared(pending_->sequence);
+            }
+            return std::nullopt;
+        }
+
         struct CommittedSnapshot
         {
             CommittedEntry entry{};
@@ -3269,6 +3443,7 @@ namespace UITheme
         };
 
         Environment env_{};
+        std::optional<Environment> deferredEnvironment_{};
         PersistCallback persistCb_{};
         std::optional<SemVer> appVersion_{};
         std::map<std::string, ThemeDefinition, std::less<>> catalog_;
@@ -3280,10 +3455,13 @@ namespace UITheme
         std::optional<CommittedEntry> previousCommitted_{};
         std::optional<PreviewState> preview_{};
         std::optional<ValidationError> lastError_{};
+        std::optional<DiagnosticEvent> lastDiagnostic_{};
 
         uint64_t sequence_{0};
         uint64_t previewSequence_{0};
         bool interactionActive_{false};
+        std::set<std::string, std::less<>> activeInteractionTokens_{};
+        int anonymousInteractionCount_{0};
     };
 
     // =========================================================================

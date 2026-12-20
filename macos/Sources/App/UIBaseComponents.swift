@@ -178,24 +178,29 @@ struct UIBaseGroup<Trailing: View, Content: View>: View {
                 .fill(cardFill)
         }
         .overlay {
-            RoundedRectangle(cornerRadius: cardRadius, style: .continuous)
-                .strokeBorder(
-                    LinearGradient(
-                        colors: [
-                            p.isHighContrast || p.suppressShadows ? borderColor : p.rim.opacity(p.isDark ? 0.55 : 0.90),
-                            borderColor
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    ),
-                    lineWidth: p.effectiveContourWidth
-                )
+            if p.isHybridNeumorphism || p.isHighContrast || p.suppressShadows || p.reduceTransparency {
+                RoundedRectangle(cornerRadius: cardRadius, style: .continuous)
+                    .strokeBorder(borderColor, lineWidth: p.effectiveContourWidth)
+            } else {
+                RoundedRectangle(cornerRadius: cardRadius, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                p.rim.opacity(p.isDark ? 0.55 : 0.90),
+                                borderColor
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: p.effectiveContourWidth
+                    )
+            }
         }
         .shadow(
-            color: (p.shadowsEnabled && !p.isHybridNeumorphism) ? p.shadow : .clear,
-            radius: (p.shadowsEnabled && !p.isHybridNeumorphism) ? 14 : 0,
+            color: (p.shadowsEnabled && !p.isHybridNeumorphism && !p.reduceTransparency) ? p.shadow : .clear,
+            radius: (p.shadowsEnabled && !p.isHybridNeumorphism && !p.reduceTransparency) ? 14 : 0,
             x: 0,
-            y: (p.shadowsEnabled && !p.isHybridNeumorphism) ? 6 : 0
+            y: (p.shadowsEnabled && !p.isHybridNeumorphism && !p.reduceTransparency) ? 6 : 0
         )
     }
 }
@@ -368,10 +373,27 @@ private struct UIBaseActionButtonStyle: ButtonStyle {
                         isInteractive: !isDisabled && !isBusy
                     )
             case .outlined:
+                let showNeumorphic = p.neumorphicReliefEnabled && !isDisabled
                 labelContent
                     .background {
                         Capsule()
-                            .fill(effectivePressed ? p.tile : (effectiveHover ? p.hover : Color.clear))
+                            .fill(effectivePressed ? p.tile : (effectiveHover ? p.hover : (showNeumorphic ? p.canvas : Color.clear)))
+                    }
+                    .overlay {
+                        if showNeumorphic {
+                            Capsule()
+                                .stroke(
+                                    LinearGradient(
+                                        colors: effectivePressed
+                                            ? [p.shadow.opacity(0.65), p.rim.opacity(0.75)]
+                                            : [p.rim, p.shadow.opacity(0.28)],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    ),
+                                    lineWidth: 1.1
+                                )
+                                .clipShape(Capsule())
+                        }
                     }
                     .overlay {
                         Capsule()
@@ -380,21 +402,42 @@ private struct UIBaseActionButtonStyle: ButtonStyle {
                                 lineWidth: max(1.0, p.effectiveContourWidth)
                             )
                     }
+                    .shadow(
+                        color: (showNeumorphic && !effectivePressed) ? p.shadow.opacity(0.65) : .clear,
+                        radius: (showNeumorphic && !effectivePressed) ? 4 : 0,
+                        x: (showNeumorphic && !effectivePressed) ? 1.5 : 0,
+                        y: (showNeumorphic && !effectivePressed) ? 2 : 0
+                    )
             case .destructive:
+                let showNeumorphic = p.neumorphicReliefEnabled && !isDisabled
                 labelContent
                     .background {
                         Capsule()
                             .fill(effectivePressed ? p.errorWash.opacity(1.5) : (effectiveHover ? p.errorWash : p.surface))
                     }
                     .overlay {
+                        if showNeumorphic && !effectivePressed {
+                            Capsule()
+                                .stroke(
+                                    LinearGradient(
+                                        colors: [p.rim.opacity(0.85), p.shadow.opacity(0.25)],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    ),
+                                    lineWidth: 1.0
+                                )
+                                .clipShape(Capsule())
+                        }
+                    }
+                    .overlay {
                         Capsule()
                             .strokeBorder(p.error.opacity(p.isHighContrast ? 0.95 : 0.55), lineWidth: max(1.0, p.effectiveContourWidth))
                     }
                     .shadow(
-                        color: (p.isHybridNeumorphism && p.shadowsEnabled && !effectivePressed) ? p.shadow.opacity(0.65) : .clear,
-                        radius: 4,
-                        x: 2,
-                        y: 2
+                        color: (showNeumorphic && !effectivePressed) ? p.shadow.opacity(0.65) : .clear,
+                        radius: (showNeumorphic && !effectivePressed) ? 4 : 0,
+                        x: (showNeumorphic && !effectivePressed) ? 2 : 0,
+                        y: (showNeumorphic && !effectivePressed) ? 2 : 0
                     )
             case .standard:
                 let resolvedMaterial: UITheme.MaterialKind = usesFloatingMaterial
@@ -593,7 +636,7 @@ struct UIBaseToggle: View {
         let borderColor: Color = isFailed
             ? p.error
             : (p.isHighContrast || p.suppressShadows ? p.effectiveContourColor : (slots.line?.swiftUIColor ?? p.line))
-        let showNeumorphic = p.isHybridNeumorphism && p.shadowsEnabled
+        let showNeumorphic = p.neumorphicReliefEnabled
 
         HStack(spacing: 6) {
             if isFailed {
@@ -723,6 +766,7 @@ struct UIBaseOptionGroup<ID: Hashable>: View {
 
     @Environment(\.uiTheme) private var theme
     @State private var hoveredID: ID? = nil
+    @FocusState private var focusedID: ID?
 
     var body: some View {
         switch mode {
@@ -736,7 +780,7 @@ struct UIBaseOptionGroup<ID: Hashable>: View {
     private func singleSelectView(selected: ID, onSelect: @escaping (ID) -> Void) -> some View {
         let p = theme.palette
         let inset: CGFloat = 3
-        let showNeumorphic = p.isHybridNeumorphism && p.shadowsEnabled
+        let showNeumorphic = p.neumorphicReliefEnabled
 
         return HStack(spacing: 3) {
             ForEach(items) { item in
@@ -784,15 +828,26 @@ struct UIBaseOptionGroup<ID: Hashable>: View {
                         Capsule()
                             .fill(fillColor)
                             .overlay {
-                                if isSelected && (p.isHighContrast || p.suppressShadows) {
+                                if isSelected && (p.isHighContrast || p.suppressShadows || p.reduceTransparency) {
                                     Capsule().strokeBorder(p.ink, lineWidth: 1.2)
+                                } else if isSelected && showNeumorphic {
+                                    Capsule().strokeBorder(p.rim.opacity(0.45), lineWidth: 0.9)
                                 }
                             }
+                            .shadow(
+                                color: (isSelected && showNeumorphic) ? p.shadow.opacity(0.75) : .clear,
+                                radius: (isSelected && showNeumorphic) ? 3 : 0,
+                                x: (isSelected && showNeumorphic) ? 1 : 0,
+                                y: (isSelected && showNeumorphic) ? 1.5 : 0
+                            )
                     }
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .disabled(item.isDisabled)
+                .focusable(!item.isDisabled)
+                .focused($focusedID, equals: item.id)
+                .uiThemeFocusRing(isFocused: focusedID == item.id && !item.isDisabled, isCapsule: true)
                 .opacity(item.isDisabled ? 0.45 : 1.0)
                 .onHover { hovering in
                     hoveredID = hovering ? item.id : (hoveredID == item.id ? nil : hoveredID)
@@ -892,6 +947,20 @@ struct UIBaseOptionGroup<ID: Hashable>: View {
                         Capsule().fill(chipFill)
                     }
                     .overlay {
+                        if p.neumorphicReliefEnabled && !isSelected && !item.isDisabled {
+                            Capsule()
+                                .stroke(
+                                    LinearGradient(
+                                        colors: [p.rim, p.shadow.opacity(0.28)],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    ),
+                                    lineWidth: 1.0
+                                )
+                                .clipShape(Capsule())
+                        }
+                    }
+                    .overlay {
                         Capsule()
                             .strokeBorder(
                                 isSelected ? p.selected : p.effectiveContourColor,
@@ -899,7 +968,7 @@ struct UIBaseOptionGroup<ID: Hashable>: View {
                             )
                     }
                     .shadow(
-                        color: (p.isHybridNeumorphism && p.shadowsEnabled && !isSelected && !item.isDisabled)
+                        color: (p.neumorphicReliefEnabled && !isSelected && !item.isDisabled)
                             ? p.shadow.opacity(0.65)
                             : .clear,
                         radius: 3.5,
@@ -910,6 +979,9 @@ struct UIBaseOptionGroup<ID: Hashable>: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(item.isDisabled)
+                .focusable(!item.isDisabled)
+                .focused($focusedID, equals: item.id)
+                .uiThemeFocusRing(isFocused: focusedID == item.id && !item.isDisabled, isCapsule: true)
                 .opacity(item.isDisabled ? 0.45 : 1.0)
                 .onHover { hovering in
                     hoveredID = hovering ? item.id : (hoveredID == item.id ? nil : hoveredID)
@@ -957,6 +1029,7 @@ struct UIBaseRangeSlider: View {
 
     @Environment(\.uiTheme) private var theme
     @FocusState private var isFocused: Bool
+    @GestureState private var isDragGestureActive: Bool = false
     @State private var isDragging: Bool = false
     @State private var draftValue: Double? = nil
     @State private var isScrollEditing: Bool = false
@@ -1021,7 +1094,7 @@ struct UIBaseRangeSlider: View {
         let trackColor = slots.track?.swiftUIColor ?? p.tile
         let indicatorColor = slots.indicator?.swiftUIColor ?? p.ink
         let textColor = slots.text?.swiftUIColor ?? p.ink
-        let showNeumorphic = p.isHybridNeumorphism && p.shadowsEnabled
+        let showNeumorphic = p.neumorphicReliefEnabled
 
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -1155,6 +1228,9 @@ struct UIBaseRangeSlider: View {
                 .contentShape(Rectangle())
                 .gesture(
                     DragGesture(minimumDistance: 0)
+                        .updating($isDragGestureActive) { _, state, _ in
+                            state = true
+                        }
                         .onChanged { gesture in
                             guard isInteractive else { return }
                             cancelScrollDebounce()
@@ -1222,6 +1298,21 @@ struct UIBaseRangeSlider: View {
                 abortActiveInteraction(reason: .captureLost)
             }
         }
+        .onChange(of: isDragGestureActive) { active in
+            if !active && isDragging {
+                abortActiveInteraction(reason: .captureLost)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+            if isDragging || isScrollEditing {
+                abortActiveInteraction(reason: .captureLost)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            if isDragging || isScrollEditing {
+                abortActiveInteraction(reason: .captureLost)
+            }
+        }
         .onDisappear {
             abortActiveInteraction(reason: .captureLost)
         }
@@ -1233,7 +1324,8 @@ struct UIBaseRangeSlider: View {
         deltaSteps: Int,
         palette p: UIThemePaletteBridge
     ) -> some View {
-        Button {
+        let showNeumorphic = p.neumorphicReliefEnabled && isInteractive
+        return Button {
             performKeyboardStep(deltaSteps: deltaSteps)
         } label: {
             Image(systemName: symbol)
@@ -1241,11 +1333,22 @@ struct UIBaseRangeSlider: View {
                 .foregroundStyle(isInteractive ? p.ink : p.muted)
                 .frame(width: 22, height: 22)
                 .background {
-                    Circle().fill(p.tile)
+                    Circle().fill(showNeumorphic ? p.canvas : p.tile)
+                }
+                .overlay {
+                    if showNeumorphic {
+                        Circle().strokeBorder(p.rim.opacity(0.75), lineWidth: 0.9)
+                    }
                 }
                 .overlay {
                     Circle().strokeBorder(p.effectiveContourColor, lineWidth: p.effectiveContourWidth)
                 }
+                .shadow(
+                    color: showNeumorphic ? p.shadow.opacity(0.65) : .clear,
+                    radius: showNeumorphic ? 2.5 : 0,
+                    x: showNeumorphic ? 1 : 0,
+                    y: showNeumorphic ? 1.5 : 0
+                )
         }
         .buttonStyle(.plain)
         .disabled(!isInteractive)
@@ -1513,20 +1616,6 @@ struct UIBaseTextField: View {
             .background {
                 RoundedRectangle(cornerRadius: p.radiusWell + 2, style: .continuous)
                     .fill(fieldFill)
-                    .overlay {
-                        if p.isHybridNeumorphism && p.shadowsEnabled {
-                            RoundedRectangle(cornerRadius: p.radiusWell + 2, style: .continuous)
-                                .stroke(
-                                    LinearGradient(
-                                        colors: [p.shadow.opacity(0.55), p.rim.opacity(0.80)],
-                                        startPoint: .topLeading,
-                                        endPoint: .bottomTrailing
-                                    ),
-                                    lineWidth: 1.5
-                                )
-                                .clipShape(RoundedRectangle(cornerRadius: p.radiusWell + 2, style: .continuous))
-                        }
-                    }
             }
             .overlay {
                 RoundedRectangle(cornerRadius: p.radiusWell + 2, style: .continuous)

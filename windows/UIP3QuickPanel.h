@@ -62,6 +62,7 @@ public:
     UIP3QuickPanel& operator=(UIP3QuickPanel const&) = delete;
 
     void ApplyState(UITransition::Summary const& summary, uint64_t revision, bool dragInterrupted = false);
+    void RefreshThemeFromRuntime();
     void ShowPanel();
     void HidePanel();
     void TogglePanel();
@@ -132,6 +133,7 @@ private:
     winrt::Microsoft::UI::Windowing::AppWindow m_appWindow{ nullptr };
     winrt::event_token m_closingToken{};
     winrt::event_token m_activatedToken{};
+    winrt::event_token m_actualThemeChangedToken{};
     winrt::event_token m_previewKeyDownToken{};
     HWND m_hwnd{ nullptr };
     bool m_dwmCorners{ false };

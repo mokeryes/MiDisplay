@@ -81,6 +81,11 @@ UIP3ContextMenu::~UIP3ContextMenu()
             m_root.PreviewKeyDown(m_previewKeyDownToken);
             m_previewKeyDownToken = {};
         }
+        if (m_root && m_actualThemeChangedToken.value)
+        {
+            m_root.ActualThemeChanged(m_actualThemeChangedToken);
+            m_actualThemeChangedToken = {};
+        }
         if (m_window && m_activatedToken.value)
         {
             m_window.Activated(m_activatedToken);
@@ -195,6 +200,14 @@ void UIP3ContextMenu::BuildUi()
 
     m_root.Children().Append(m_contentStack);
 
+    m_actualThemeChangedToken = m_root.ActualThemeChanged([this, alive = m_alive](auto const&, auto const&) {
+        if (!alive || !*alive) return;
+        if (m_themeRuntime.RefreshEnvironment())
+        {
+            m_themeRuntime.NotifyThemeObservers();
+        }
+    });
+
     // Esc dismisses context menu without quitting app
     m_previewKeyDownToken = m_root.PreviewKeyDown([this, alive = m_alive](auto const&, KeyRoutedEventArgs const& args) {
         if (!alive || !*alive) return;
@@ -215,6 +228,27 @@ void UIP3ContextMenu::ApplyThemeVisuals()
     double const scale = (std::isfinite(snap.environment.fontScale) && snap.environment.fontScale > 0.0)
         ? snap.environment.fontScale
         : 1.0;
+
+    if (m_hwnd)
+    {
+        BOOL dwmDark = (snap.effectiveMode == UITheme::ResolvedMode::Dark) ? TRUE : FALSE;
+        DwmSetWindowAttribute(m_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dwmDark, sizeof(dwmDark));
+    }
+    if (m_root)
+    {
+        ElementTheme desiredTheme = ElementTheme::Default;
+        switch (m_themeRuntime.ActiveAppearance())
+        {
+        case UITheme::AppearanceMode::Light: desiredTheme = ElementTheme::Light; break;
+        case UITheme::AppearanceMode::Dark:  desiredTheme = ElementTheme::Dark; break;
+        case UITheme::AppearanceMode::System:
+        default:                             desiredTheme = ElementTheme::Default; break;
+        }
+        if (m_root.RequestedTheme() != desiredTheme)
+        {
+            m_root.RequestedTheme(desiredTheme);
+        }
+    }
 
     if (m_airBackdrop)
     {
@@ -456,6 +490,17 @@ void UIP3ContextMenu::RebuildSections(bool force)
             m_sectionGroups.push_back(UIBase::CreateBase01Group(snap, sectionBody, std::move(grpOpts)));
             m_sectionsHost.Children().Append(m_sectionGroups.back().Root());
         }
+    }
+}
+
+void UIP3ContextMenu::RefreshThemeFromRuntime()
+{
+    ApplyThemeVisuals();
+    RebuildSections(true);
+    if (IsVisible())
+    {
+        ResizeToFitContent();
+        PositionMenu();
     }
 }
 

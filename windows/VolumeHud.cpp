@@ -38,6 +38,68 @@ namespace
     constexpr UINT kFadeIntervalMs = 15;
     constexpr int kFadeStepAlpha = 34; // ~120ms 丝滑淡出
 
+    bool ColorEquals(winrt::Windows::UI::Color const& a, winrt::Windows::UI::Color const& b) noexcept
+    {
+        return a.A == b.A && a.R == b.R && a.G == b.G && a.B == b.B;
+    }
+
+    bool PaletteEquals(UiPalette const& a, UiPalette const& b) noexcept
+    {
+        return a.IsDark == b.IsDark
+            && a.HighContrast == b.HighContrast
+            && ColorEquals(a.PanelBackground, b.PanelBackground)
+            && ColorEquals(a.PanelBorder, b.PanelBorder)
+            && ColorEquals(a.Divider, b.Divider)
+            && ColorEquals(a.PrimaryText, b.PrimaryText)
+            && ColorEquals(a.SecondaryText, b.SecondaryText)
+            && ColorEquals(a.CardBackground, b.CardBackground)
+            && ColorEquals(a.CardBorder, b.CardBorder)
+            && ColorEquals(a.Accent, b.Accent)
+            && ColorEquals(a.AccentFill, b.AccentFill)
+            && ColorEquals(a.Online, b.Online)
+            && ColorEquals(a.Offline, b.Offline)
+            && ColorEquals(a.Unknown, b.Unknown)
+            && ColorEquals(a.AirBase, b.AirBase)
+            && ColorEquals(a.AirIce, b.AirIce)
+            && ColorEquals(a.AirSilver, b.AirSilver)
+            && ColorEquals(a.AirMint, b.AirMint)
+            && ColorEquals(a.Surface, b.Surface)
+            && ColorEquals(a.Tile, b.Tile)
+            && ColorEquals(a.TileHover, b.TileHover)
+            && ColorEquals(a.Ink, b.Ink)
+            && ColorEquals(a.Titanium, b.Titanium)
+            && ColorEquals(a.Titanium2, b.Titanium2)
+            && ColorEquals(a.TitaniumMuted, b.TitaniumMuted)
+            && ColorEquals(a.InkCapsuleFill, b.InkCapsuleFill)
+            && ColorEquals(a.InkCapsuleText, b.InkCapsuleText)
+            && ColorEquals(a.Hairline, b.Hairline)
+            && ColorEquals(a.RimTop, b.RimTop)
+            && ColorEquals(a.RimBottom, b.RimBottom)
+            && ColorEquals(a.CardShadow, b.CardShadow)
+            && ColorEquals(a.Jade, b.Jade)
+            && ColorEquals(a.JadeText, b.JadeText)
+            && ColorEquals(a.JadeWash, b.JadeWash)
+            && ColorEquals(a.Ember, b.Ember)
+            && ColorEquals(a.EmberText, b.EmberText)
+            && ColorEquals(a.EmberWash, b.EmberWash)
+            && ColorEquals(a.Amber, b.Amber)
+            && ColorEquals(a.AmberText, b.AmberText)
+            && ColorEquals(a.AmberWash, b.AmberWash)
+            && ColorEquals(a.SeamCrossHost, b.SeamCrossHost)
+            && ColorEquals(a.SeamIntraHost, b.SeamIntraHost)
+            && ColorEquals(a.GlassFill, b.GlassFill)
+            && ColorEquals(a.GlassHover, b.GlassHover)
+            && ColorEquals(a.GlassBorder, b.GlassBorder)
+            && ColorEquals(a.GlassOuterStroke, b.GlassOuterStroke);
+    }
+
+    bool OptionalPaletteEquals(std::optional<UiPalette> const& a, std::optional<UiPalette> const& b) noexcept
+    {
+        if (a.has_value() != b.has_value()) return false;
+        if (!a.has_value()) return true;
+        return PaletteEquals(*a, *b);
+    }
+
     bool IsValidRect(RECT const* rect) noexcept
     {
         return rect != nullptr && (rect->right > rect->left) && (rect->bottom > rect->top);
@@ -213,6 +275,18 @@ namespace
         POINT windowPos{ 0, 0 };
         std::uint8_t currentAlpha{ 0 };
         bool fadingOut{ false };
+        int screenIndex{ 0 };
+        bool isPortrait{ false };
+        std::wstring title{};
+        std::wstring subtitle{};
+        std::wstring badgeText{};
+        RECT targetBounds{ 0, 0, 0, 0 };
+        UINT dpi{ 96U };
+
+        bool IsVisible() const noexcept
+        {
+            return hwnd != nullptr && IsWindow(hwnd) != FALSE && IsWindowVisible(hwnd) != FALSE && currentAlpha > 0;
+        }
 
         ~IdentifyCardInstance()
         {
@@ -1725,6 +1799,19 @@ void VolumeHud::ShowDisplayIdentify(
         return;
     }
 
+    struct ModeRestoreGuard
+    {
+        Mode& modeRef;
+        bool& mutedRef;
+        Mode savedMode;
+        bool savedMuted;
+        ~ModeRestoreGuard()
+        {
+            modeRef = savedMode;
+            mutedRef = savedMuted;
+        }
+    } modeGuard{ m_mode, m_muted, m_mode, m_muted };
+
     m_mode = Mode::DisplayIdentify;
     m_muted = false;
     m_identifyScreenIndex = screenIndex;
@@ -1801,7 +1888,14 @@ void VolumeHud::ShowDisplayIdentify(
     }
 
     UINT const dpi = QueryMonitorDpi(monitor, card.hwnd);
-    double const scale = static_cast<double>(dpi > 0 ? dpi : 96U) / 96.0;
+    card.screenIndex = screenIndex;
+    card.isPortrait = isPortrait;
+    card.title = m_identifyTitle;
+    card.subtitle = m_identifySubtitle;
+    card.badgeText = m_identifyBadgeText;
+    card.targetBounds = bounds;
+    card.dpi = dpi > 0 ? dpi : 96U;
+    double const scale = static_cast<double>(card.dpi) / 96.0;
     float const totalWidthDip = static_cast<float>(kIdentifyWidthDip) + kShadowInsetDip * 2.0f;
     float const totalHeightDip = static_cast<float>(kIdentifyHeightDip) + kShadowInsetDip * 2.0f;
     int const pixelW = std::max(1, static_cast<int>(std::lround(static_cast<double>(totalWidthDip) * scale)));
@@ -1872,7 +1966,198 @@ void VolumeHud::ShowDisplayIdentify(
 
 void VolumeHud::SetThemePalette(std::optional<UiPalette> const& palette)
 {
+    if (OptionalPaletteEquals(m_themePalette, palette))
+    {
+        if (m_themePalette.has_value())
+        {
+            return;
+        }
+        UiPalette const sysPalette = Ui::Palette(!Ui::SystemUsesLightTheme(), Ui::SystemHighContrast());
+        if (PaletteEquals(m_palette, sysPalette))
+        {
+            return;
+        }
+    }
     m_themePalette = palette;
+
+    bool const mainVisible = IsVisible()
+        && m_hwnd != nullptr
+        && m_memDc != nullptr
+        && m_dibBits != nullptr
+        && m_bmpWidth > 0
+        && m_bmpHeight > 0;
+
+    auto poolIt = IdentifyCardPools().find(this);
+    bool anyIdentifyVisible = false;
+    if (poolIt != IdentifyCardPools().end())
+    {
+        for (auto const& [_, card] : poolIt->second)
+        {
+            if (card && card->IsVisible() && card->memDc != nullptr && card->dibBits != nullptr
+                && card->bmpWidth > 0 && card->bmpHeight > 0)
+            {
+                anyIdentifyVisible = true;
+                break;
+            }
+        }
+    }
+
+    if (!mainVisible && !anyIdentifyVisible)
+    {
+        return;
+    }
+    if (!EnsureGraphicsResources() || !m_dcTarget)
+    {
+        return;
+    }
+
+    bool const dark = !Ui::SystemUsesLightTheme();
+    m_palette = m_themePalette.has_value() ? *m_themePalette : Ui::Palette(dark, Ui::SystemHighContrast());
+
+    if (mainVisible)
+    {
+        HMONITOR monitor = MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTONEAREST);
+        UINT const dpi = QueryMonitorDpi(monitor, m_hwnd);
+        double const scale = static_cast<double>(dpi > 0 ? dpi : 96U) / 96.0;
+        float const totalWidthDip = static_cast<float>(static_cast<double>(m_bmpWidth) / scale);
+        float const totalHeightDip = static_cast<float>(static_cast<double>(m_bmpHeight) / scale);
+        float const bodyWidthDip = (std::max)(1.0f, totalWidthDip - kShadowInsetDip * 2.0f);
+        float const bodyHeightDip = (std::max)(1.0f, totalHeightDip - kShadowInsetDip * 2.0f);
+
+        std::memset(m_dibBits, 0, static_cast<size_t>(m_bmpWidth) * static_cast<size_t>(m_bmpHeight) * 4u);
+        RECT bindRect{ 0, 0, m_bmpWidth, m_bmpHeight };
+        if (SUCCEEDED(m_dcTarget->BindDC(m_memDc, &bindRect)))
+        {
+            float const fDpi = static_cast<float>(dpi > 0 ? dpi : 96U);
+            m_dcTarget->SetDpi(fDpi, fDpi);
+            m_dcTarget->BeginDraw();
+            m_dcTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+            DrawScene(m_dcTarget.Get(), totalWidthDip, totalHeightDip, bodyWidthDip, bodyHeightDip);
+
+            if (m_dcTarget->EndDraw() == D2DERR_RECREATE_TARGET)
+            {
+                m_dcTarget.Reset();
+                if (EnsureGraphicsResources() && m_dcTarget && SUCCEEDED(m_dcTarget->BindDC(m_memDc, &bindRect)))
+                {
+                    m_dcTarget->SetDpi(fDpi, fDpi);
+                    m_dcTarget->BeginDraw();
+                    m_dcTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+                    DrawScene(m_dcTarget.Get(), totalWidthDip, totalHeightDip, bodyWidthDip, bodyHeightDip);
+                    m_dcTarget->EndDraw();
+                }
+            }
+            UpdateWindowAlpha(m_currentAlpha);
+        }
+    }
+
+    if (anyIdentifyVisible && poolIt != IdentifyCardPools().end())
+    {
+        struct IdentifyRepaintGuard
+        {
+            Mode& modeRef;
+            bool& mutedRef;
+            int& screenIdxRef;
+            bool& portraitRef;
+            std::wstring& titleRef;
+            std::wstring& subRef;
+            std::wstring& badgeRef;
+            Mode savedMode;
+            bool savedMuted;
+            int savedScreenIdx;
+            bool savedPortrait;
+            std::wstring savedTitle;
+            std::wstring savedSub;
+            std::wstring savedBadge;
+            ~IdentifyRepaintGuard()
+            {
+                modeRef = savedMode;
+                mutedRef = savedMuted;
+                screenIdxRef = savedScreenIdx;
+                portraitRef = savedPortrait;
+                titleRef = std::move(savedTitle);
+                subRef = std::move(savedSub);
+                badgeRef = std::move(savedBadge);
+            }
+        } guard{
+            m_mode,
+            m_muted,
+            m_identifyScreenIndex,
+            m_identifyIsPortrait,
+            m_identifyTitle,
+            m_identifySubtitle,
+            m_identifyBadgeText,
+            m_mode,
+            m_muted,
+            m_identifyScreenIndex,
+            m_identifyIsPortrait,
+            m_identifyTitle,
+            m_identifySubtitle,
+            m_identifyBadgeText
+        };
+
+        m_mode = Mode::DisplayIdentify;
+        m_muted = false;
+        float const totalWidthDip = static_cast<float>(kIdentifyWidthDip) + kShadowInsetDip * 2.0f;
+        float const totalHeightDip = static_cast<float>(kIdentifyHeightDip) + kShadowInsetDip * 2.0f;
+
+        for (auto& [_, card] : poolIt->second)
+        {
+            if (!card || !card->IsVisible() || card->memDc == nullptr || card->dibBits == nullptr
+                || card->bmpWidth <= 0 || card->bmpHeight <= 0)
+            {
+                continue;
+            }
+            if (!EnsureGraphicsResources() || !m_dcTarget) break;
+
+            m_identifyScreenIndex = card->screenIndex;
+            m_identifyIsPortrait = card->isPortrait;
+            m_identifyTitle = card->title;
+            m_identifySubtitle = card->subtitle;
+            m_identifyBadgeText = card->badgeText;
+
+            HMONITOR cardMon = IsValidRect(&card->targetBounds)
+                ? MonitorFromRect(&card->targetBounds, MONITOR_DEFAULTTONEAREST)
+                : MonitorFromWindow(card->hwnd, MONITOR_DEFAULTTONEAREST);
+            UINT const cardDpi = cardMon ? QueryMonitorDpi(cardMon, card->hwnd) : card->dpi;
+            float const fDpi = static_cast<float>(cardDpi > 0 ? cardDpi : 96U);
+
+            std::memset(card->dibBits, 0, static_cast<size_t>(card->bmpWidth) * static_cast<size_t>(card->bmpHeight) * 4u);
+            RECT bindRect{ 0, 0, card->bmpWidth, card->bmpHeight };
+            if (FAILED(m_dcTarget->BindDC(card->memDc, &bindRect)))
+            {
+                continue;
+            }
+
+            m_dcTarget->SetDpi(fDpi, fDpi);
+            m_dcTarget->BeginDraw();
+            m_dcTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+            DrawScene(
+                m_dcTarget.Get(),
+                totalWidthDip,
+                totalHeightDip,
+                static_cast<float>(kIdentifyWidthDip),
+                static_cast<float>(kIdentifyHeightDip));
+
+            if (m_dcTarget->EndDraw() == D2DERR_RECREATE_TARGET)
+            {
+                m_dcTarget.Reset();
+                if (EnsureGraphicsResources() && m_dcTarget && SUCCEEDED(m_dcTarget->BindDC(card->memDc, &bindRect)))
+                {
+                    m_dcTarget->SetDpi(fDpi, fDpi);
+                    m_dcTarget->BeginDraw();
+                    m_dcTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+                    DrawScene(
+                        m_dcTarget.Get(),
+                        totalWidthDip,
+                        totalHeightDip,
+                        static_cast<float>(kIdentifyWidthDip),
+                        static_cast<float>(kIdentifyHeightDip));
+                    m_dcTarget->EndDraw();
+                }
+            }
+            card->UpdateAlpha(card->currentAlpha);
+        }
+    }
 }
 
 void VolumeHud::HideImmediately()

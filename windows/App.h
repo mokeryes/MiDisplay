@@ -1,9 +1,11 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 
 #include <winrt/Microsoft.UI.Dispatching.h>
 #include <winrt/Microsoft.UI.Xaml.h>
@@ -62,6 +64,16 @@ private:
     bool SendSwitchDdcInputByTargetId(std::wstring const& id, uint8_t vcpOpcode, uint16_t code, uint64_t requestId);
     bool SendPeerConnectIp(std::string const& ip, uint16_t ctrlPort);
     bool SendAudioMixerCommand(TrayProtocol::AudioMixerCommandPayload const& payload);
+    bool SendThemeRequest(uint8_t action, std::string_view themeId, UITheme::AppearanceMode appearance = UITheme::AppearanceMode::System);
+    bool SendThemeAck(
+        uint64_t sessionId,
+        uint64_t sequence,
+        uint8_t ackPhase,
+        bool ok,
+        bool waitingSafePoint = false,
+        std::string_view errorCategory = {});
+    void ProcessPendingThemePhases();
+    void BroadcastThemeChanged();
     bool PerformGuardedTransferAction(
         UIP4LinkKvmTransfer::TransferActionKind action,
         uint32_t slotId,
@@ -86,6 +98,7 @@ private:
     void ShowHud();
     void SyncTransferCapsule();
 
+    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
     HWND m_tray{};
     HWND m_endpoint{};
     bool m_updateQueued{};
@@ -128,5 +141,6 @@ private:
     int m_p3LastPreviewValue{ -1 };
     uint64_t m_lastOverlayThemeSequence{ 0 };
     bool m_overlayThemeSent{ false };
-    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
+    uint64_t m_themeObserverToken{ 0 };
+    std::deque<TrayProtocol::ThemePhasePayload> m_pendingThemePhases;
 };

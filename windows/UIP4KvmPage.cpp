@@ -200,6 +200,14 @@ struct UIP4KvmPage::Impl
     {
         if (hotkeysSuspended == suspend) return;
         hotkeysSuspended = suspend;
+        if (suspend)
+        {
+            themeRuntime.BeginInteraction("kvm.hotkey.recording");
+        }
+        else
+        {
+            themeRuntime.EndInteraction("kvm.hotkey.recording");
+        }
         if (callbacks.postCommand)
         {
             callbacks.postCommand(TP::Command::SetHotkeysSuspended, suspend ? 1 : 0);

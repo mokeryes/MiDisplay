@@ -16,8 +16,12 @@ final class UITransitionAdapter: ObservableObject {
     @Published var shellSession = UIP3Shell.QuickPanelSession()
     @Published var navState = UIP3Shell.ControlCenterNavState()
     @Published var brightnessFlow = UIP3Shell.BrightnessFlowController()
-    @Published var externalUrlConfirm = UIP4DisplayLayout.ExternalUrlConfirmState()
-    @Published var externalUrlProvisionBusy: Bool = false
+    @Published var externalUrlConfirm = UIP4DisplayLayout.ExternalUrlConfirmState() {
+        didSet { syncConfirmDialogInteractionToken() }
+    }
+    @Published var externalUrlProvisionBusy: Bool = false {
+        didSet { syncConfirmDialogInteractionToken() }
+    }
     @Published var externalUrlProvisionMessage: String? = nil
     @Published var externalUrlProvisionIsError: Bool = false
     @Published var layoutDraftActive: Bool = false
@@ -27,9 +31,15 @@ final class UITransitionAdapter: ObservableObject {
     @Published var activeDragNotice: String? = nil
     @Published var transferActionGuard = UIP4LinkKvmTransfer.TransferActionGuard()
     @Published var transferGuardNotice: String? = nil
-    @Published var kvmHotkeyRecorder = UIP4LinkKvmTransfer.KvmHotkeyRecorderMachine()
-    @Published var pendingPeerConfirmation: UIP4LinkKvmTransfer.PeerConfirmationPrompt? = nil
-    @Published var pendingPeerSwitchPrompt: UIP4LinkKvmTransfer.PeerSwitchConfirmationPrompt? = nil
+    @Published var kvmHotkeyRecorder = UIP4LinkKvmTransfer.KvmHotkeyRecorderMachine() {
+        didSet { syncKvmHotkeyInteractionToken() }
+    }
+    @Published var pendingPeerConfirmation: UIP4LinkKvmTransfer.PeerConfirmationPrompt? = nil {
+        didSet { syncConfirmDialogInteractionToken() }
+    }
+    @Published var pendingPeerSwitchPrompt: UIP4LinkKvmTransfer.PeerSwitchConfirmationPrompt? = nil {
+        didSet { syncConfirmDialogInteractionToken() }
+    }
     @Published private(set) var summary: UITransition.Summary = .init()
     @Published private(set) var currentRoute: UITransition.Route = .init(page: .home)
     @Published private(set) var canGoBack: Bool = false
@@ -50,6 +60,7 @@ final class UITransitionAdapter: ObservableObject {
     private var sequence: UInt64 = 0
     private var subscription: AnyCancellable?
     private var themeCancellable: AnyCancellable?
+    private var calibrationInteractionCancellable: AnyCancellable?
     private var pendingPeerSwitchSlot: AppState.TrustedPeerSlot? = nil
     private var transferHostBindingsById: [String: (peerHostId: String, hostGeneration: UInt64)] = [:]
     private var lastObservedCrossingActive: Bool = false
@@ -83,6 +94,20 @@ final class UITransitionAdapter: ObservableObject {
                 self?.objectWillChange.send()
             }
 
+        calibrationInteractionCancellable = state.screenCalibration.$isActive
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] isActive in
+                guard let self else { return }
+                if isActive {
+                    self.themeRuntime.beginInteraction(token: "calibration.session")
+                } else {
+                    self.themeRuntime.endInteraction(token: "calibration.session")
+                }
+            }
+        if state.screenCalibration.isActive {
+            themeRuntime.beginInteraction(token: "calibration.session")
+        }
+
         subscription = Publishers.MergeMany([
             state.objectWillChange.eraseToAnyPublisher(),
             state.peerLink.objectWillChange.eraseToAnyPublisher(),
@@ -103,11 +128,38 @@ final class UITransitionAdapter: ObservableObject {
     }
 
     deinit {
+        calibrationInteractionCancellable?.cancel()
+        calibrationInteractionCancellable = nil
+        themeCancellable?.cancel()
+        themeCancellable = nil
+        subscription?.cancel()
+        subscription = nil
         let ownerId = adapterInstanceId
         let stopMonitor = onStopKvmHotkeyMonitor
+        let runtime = themeRuntime
         Task { @MainActor in
             stopMonitor?()
+            runtime.clearAllInteractions()
             UITransitionAdapter.resetStaticOverlayBindings(ifOwnedBy: ownerId)
+        }
+    }
+
+    private func syncKvmHotkeyInteractionToken() {
+        if isKvmHotkeyRecording {
+            themeRuntime.beginInteraction(token: "kvm.hotkey.recording")
+        } else {
+            themeRuntime.endInteraction(token: "kvm.hotkey.recording")
+        }
+    }
+
+    private func syncConfirmDialogInteractionToken() {
+        let hasActiveConfirm = pendingPeerConfirmation != nil
+            || pendingPeerSwitchPrompt != nil
+            || (externalUrlConfirm.pending != nil && !externalUrlProvisionBusy)
+        if hasActiveConfirm {
+            themeRuntime.beginInteraction(token: "confirm.dialog")
+        } else {
+            themeRuntime.endInteraction(token: "confirm.dialog")
         }
     }
 
@@ -207,22 +259,26 @@ final class UITransitionAdapter: ObservableObject {
         let renderContext = themeRuntime.renderContext
         let palette = renderContext.palette
 
-        if isNewShellEnabled && (isLayoutPageEnabled || isDisplayDetailEnabled) {
+        // Pure read-only visual palette/context sync follows `isNewShellEnabled` so staged rollouts
+        // (even M0-only) never leave overlays out of sync with the active theme.
+        if isNewShellEnabled {
             DisplayIdentifierOverlay.shared.activeThemePalette = palette
+            DisplayIdentifyOverlayController.shared.themePalette = palette
             ScreenCalibrationOverlayController.activeThemePalette = palette
+            CursorPortalOverlayController.activeThemePalette = palette
+            TransferCapsuleController.shared.activeThemeContext = renderContext
+            VolumeHUDController.shared.themePalette = palette
         } else {
             DisplayIdentifierOverlay.shared.activeThemePalette = nil
+            DisplayIdentifyOverlayController.shared.themePalette = nil
             ScreenCalibrationOverlayController.activeThemePalette = nil
-        }
-
-        if isNewShellEnabled && isKvmPageEnabled {
-            CursorPortalOverlayController.activeThemePalette = palette
-        } else {
             CursorPortalOverlayController.activeThemePalette = nil
+            TransferCapsuleController.shared.activeThemeContext = nil
+            VolumeHUDController.shared.themePalette = nil
         }
 
+        // Business action routing callbacks for TransferCapsuleController stay strictly gated by M5.
         if isNewShellEnabled && isClipFilesEnabled {
-            TransferCapsuleController.shared.activeThemeContext = renderContext
             TransferCapsuleController.shared.onOpenFilesPageOverride = { [weak self] in
                 guard let self, self.isNewShellEnabled, self.isClipFilesEnabled else {
                     return false
@@ -238,23 +294,18 @@ final class UITransitionAdapter: ObservableObject {
                 return self.handleCapsuleTransferAction(action, transferId: transferId)
             }
         } else {
-            TransferCapsuleController.shared.activeThemeContext = nil
             TransferCapsuleController.shared.onOpenFilesPageOverride = nil
             TransferCapsuleController.shared.onTransferActionOverride = nil
         }
-
-        // Audio-09: Read-only theme palette injection for Volume / Brightness / Hold-to-Off / Speaker-Guard HUD
-        if isNewShellEnabled && (isAudioPagesEnabled || isSystemSettingsEnabled) {
-            VolumeHUDController.shared.themePalette = palette
-        } else {
-            VolumeHUDController.shared.themePalette = nil
-        }
     }
 
-    /// 显式停用或销毁前清理全部浮层静态回调、主题上下文与本地热键监听。
+    /// 显式停用或销毁前清理全部浮层静态回调、主题上下文、交互安全点令牌与本地热键监听。
     func teardownOverlayBindings() {
+        calibrationInteractionCancellable?.cancel()
+        calibrationInteractionCancellable = nil
         stopKvmHotkeyMonitor()
         onStopKvmHotkeyMonitor = nil
+        themeRuntime.clearAllInteractions()
         Self.resetStaticOverlayBindings(ifOwnedBy: adapterInstanceId)
     }
 
@@ -264,6 +315,7 @@ final class UITransitionAdapter: ObservableObject {
         }
         activeOverlayOwnerId = nil
         DisplayIdentifierOverlay.shared.activeThemePalette = nil
+        DisplayIdentifyOverlayController.shared.themePalette = nil
         ScreenCalibrationOverlayController.activeThemePalette = nil
         CursorPortalOverlayController.activeThemePalette = nil
         TransferCapsuleController.shared.activeThemeContext = nil
@@ -306,6 +358,9 @@ final class UITransitionAdapter: ObservableObject {
             }
             if hasPendingPeerConfirm {
                 cancelPendingPeerConfirmations()
+            }
+            if resolved.page != .display && !externalUrlProvisionBusy && externalUrlConfirm.pending != nil {
+                cancelExternalUrlProvision()
             }
         }
         var nextNav = navState
@@ -625,7 +680,7 @@ final class UITransitionAdapter: ObservableObject {
     }
 
     private func handleDragInterruption(_ event: UIP3Shell.BrightnessFlowController.DragInterruptEvent) {
-        themeRuntime.endInteraction()
+        themeRuntime.endInteraction(token: "display.brightness.drag")
         switch event {
         case .deviceUnavailable(let lockedId, let reason):
             // Stop active device drag preview without flushing a write to any replacement or sleeping display.
@@ -843,7 +898,7 @@ final class UITransitionAdapter: ObservableObject {
             return false
         }
         activeDragNotice = nil
-        themeRuntime.beginInteraction()
+        themeRuntime.beginInteraction(token: "display.brightness.drag")
         if let ext = uniqueExternalController(for: targetId) {
             ext.beginBrightnessDrag()
         }
@@ -853,7 +908,7 @@ final class UITransitionAdapter: ObservableObject {
     func previewBrightness(_ value: Double) {
         guard let lockedId = brightnessFlow.dragLock?.targetId else { return }
         guard let clamped = brightnessFlow.preview(value: value, summary: store.summary) else {
-            themeRuntime.endInteraction()
+            themeRuntime.endInteraction(token: "display.brightness.drag")
             activeDragNotice = "目标显示器状态已变化，已中止当前亮度调节。"
             return
         }
@@ -887,7 +942,7 @@ final class UITransitionAdapter: ObservableObject {
 
         let lockedId = brightnessFlow.dragLock?.targetId
         if lockedId != nil {
-            themeRuntime.endInteraction()
+            themeRuntime.endInteraction(token: "display.brightness.drag")
         }
         let committed = brightnessFlow.commit(
             value: value,
@@ -915,7 +970,7 @@ final class UITransitionAdapter: ObservableObject {
     func cancelActiveBrightnessDrag(reason: UITheme.RangeEndReason = .cancelled) {
         guard let lockedId = brightnessFlow.dragLock?.targetId else { return }
         brightnessFlow.cancelDrag(reason: reason)
-        themeRuntime.endInteraction()
+        themeRuntime.endInteraction(token: "display.brightness.drag")
         cancelControllerDrag(for: lockedId)
     }
 

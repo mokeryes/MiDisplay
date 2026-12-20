@@ -35,6 +35,10 @@ namespace TrayProtocol
     inline constexpr ULONG_PTR SwitchDdcInputByTargetId = 6;
     // P4a: 新 UI 激活时将主题色板的 4 个纯视觉令牌转交托盘进程内的实屏校准浮层（零几何语义）
     inline constexpr ULONG_PTR SetOverlayThemeTokensId = 7;
+    // P5: 版本化双端主题事务控制消息（严禁写入高频 Snapshot）
+    inline constexpr ULONG_PTR ThemeRequestId = 8;
+    inline constexpr ULONG_PTR ThemePhaseId = 9;
+    inline constexpr ULONG_PTR ThemeAckId = 10;
     constexpr int MaxMonitors = 8;
     constexpr int MaxDdcInputs = 8;
     constexpr int MaxPeerDiscoveredHosts = 6;
@@ -418,6 +422,214 @@ namespace TrayProtocol
     };
     static_assert(std::is_trivially_copyable_v<OverlayThemeTokensPayload>);
     static_assert(std::is_standard_layout_v<OverlayThemeTokensPayload>);
+
+    // P5: 版本化双端主题事务控制消息载荷 (dwData = ThemeRequestId / ThemePhaseId / ThemeAckId)
+    inline constexpr uint32_t ThemeProtocolVersion = 1u;
+
+    inline constexpr uint8_t ThemeActionApply = 0u;
+    inline constexpr uint8_t ThemeActionRestoreDefault = 1u;
+    inline constexpr uint8_t ThemeActionCancelPending = 2u;
+    inline constexpr uint8_t ThemeActionRequestSync = 3u;
+
+    inline constexpr uint8_t ThemeAppearanceSystem = 0u;
+    inline constexpr uint8_t ThemeAppearanceLight = 1u;
+    inline constexpr uint8_t ThemeAppearanceDark = 2u;
+
+    inline constexpr uint8_t ThemePhaseSync = 0u;
+    inline constexpr uint8_t ThemePhasePrepare = 1u;
+    inline constexpr uint8_t ThemePhaseCommit = 2u;
+    inline constexpr uint8_t ThemePhaseRollback = 3u;
+    inline constexpr uint8_t ThemePhaseConfirmed = 4u;
+
+    inline constexpr uint32_t ThemePhaseFlagPersisted = 1u << 0;
+    inline constexpr uint32_t ThemePhaseFlagLiveSwitchingAllowed = 1u << 1;
+    inline constexpr uint32_t ThemePhaseFlagIsRestoreFallback = 1u << 2;
+    inline constexpr uint32_t ThemePhaseFlagWaitingHostSafePoint = 1u << 3;
+
+    inline constexpr uint8_t ThemeAckPhasePrepare = 1u;
+    inline constexpr uint8_t ThemeAckPhaseCommit = 2u;
+
+    inline constexpr uint32_t ThemeAckFlagOk = 1u << 0;
+    inline constexpr uint32_t ThemeAckFlagWaitingSafePoint = 1u << 1;
+
+    // UI -> Host (dwData = ThemeRequestId = 8)
+    struct ThemeRequestPayload
+    {
+        uint32_t protocolVersion{ ThemeProtocolVersion };
+        uint32_t flags{ 0 };
+        uint64_t sessionId{ 0 };
+        uint8_t action{ ThemeActionApply };         // 0=Apply, 1=RestoreDefault, 2=CancelPending, 3=RequestSync
+        uint8_t appearance{ ThemeAppearanceSystem }; // 0=system, 1=light, 2=dark
+        char themeId[64]{};
+    };
+    static_assert(std::is_trivially_copyable_v<ThemeRequestPayload>);
+    static_assert(std::is_standard_layout_v<ThemeRequestPayload>);
+
+    // Host -> UI (dwData = ThemePhaseId = 9)
+    struct ThemePhasePayload
+    {
+        uint32_t protocolVersion{ ThemeProtocolVersion };
+        uint32_t flags{ 0 }; // bit0=persisted, bit1=liveSwitchingAllowed, bit2=isRestoreFallback, bit3=waitingHostSafePoint
+        uint64_t sessionId{ 0 };
+        uint64_t sequence{ 0 };
+        uint8_t phase{ ThemePhaseSync };            // 0=Sync, 1=Prepare, 2=Commit, 3=Rollback, 4=Confirmed
+        uint8_t appearance{ ThemeAppearanceSystem }; // 0=system, 1=light, 2=dark
+        uint8_t errorCode{ 0 };
+        uint8_t reserved{ 0 };
+        char themeId[64]{};
+        char version[32]{};
+        char messageUtf8[128]{};
+        OverlayThemeTokensPayload overlayTokens{};
+    };
+    static_assert(std::is_trivially_copyable_v<ThemePhasePayload>);
+    static_assert(std::is_standard_layout_v<ThemePhasePayload>);
+
+    // UI -> Host (dwData = ThemeAckId = 10)
+    struct ThemeAckPayload
+    {
+        uint32_t protocolVersion{ ThemeProtocolVersion };
+        uint32_t flags{ 0 }; // bit0=ok, bit1=waitingSafePoint
+        uint64_t sessionId{ 0 };
+        uint64_t sequence{ 0 };
+        uint8_t ackPhase{ ThemeAckPhasePrepare }; // 1=PrepareAck, 2=CommitAck
+        uint8_t errorCode{ 0 };
+        uint16_t reserved{ 0 };
+        char errorCategory[48]{};
+    };
+    static_assert(std::is_trivially_copyable_v<ThemeAckPayload>);
+    static_assert(std::is_standard_layout_v<ThemeAckPayload>);
+
+    // 轻量定长 UTF-8 安全截断拷贝（确保 '\0' 结尾且不劈裂多字节 UTF-8 字符，尾字节清零）
+    template <size_t N>
+    inline void CopyUtf8Fixed(char (&dst)[N], std::string_view src) noexcept
+    {
+        static_assert(N > 0);
+        for (size_t i = 0; i < N; ++i)
+        {
+            dst[i] = '\0';
+        }
+        size_t len = src.size() < (N - 1) ? src.size() : (N - 1);
+        // If truncating inside a multi-byte UTF-8 sequence, step back to the sequence lead byte.
+        if (len < src.size() && len > 0)
+        {
+            size_t back = len;
+            while (back > 0 && (static_cast<unsigned char>(src[back]) & 0xC0u) == 0x80u)
+            {
+                --back;
+            }
+            if (back < len)
+            {
+                unsigned char lead = static_cast<unsigned char>(src[back]);
+                size_t expected = 1;
+                if ((lead & 0xE0u) == 0xC0u) expected = 2;
+                else if ((lead & 0xF0u) == 0xE0u) expected = 3;
+                else if ((lead & 0xF8u) == 0xF0u) expected = 4;
+                if (back + expected > len)
+                {
+                    len = back;
+                }
+            }
+        }
+        for (size_t i = 0; i < len; ++i)
+        {
+            if (src[i] == '\0')
+            {
+                len = i;
+                break;
+            }
+            dst[i] = src[i];
+        }
+        dst[len] = '\0';
+    }
+
+    template <size_t N>
+    inline std::string ReadUtf8Fixed(char const (&src)[N])
+    {
+        size_t len = 0;
+        while (len < N && src[len] != '\0') ++len;
+        return std::string(src, len);
+    }
+
+    inline constexpr uint8_t EncodeThemeAppearanceCode(std::string_view appearance) noexcept
+    {
+        if (appearance == "light") return ThemeAppearanceLight;
+        if (appearance == "dark")  return ThemeAppearanceDark;
+        return ThemeAppearanceSystem;
+    }
+
+    inline constexpr std::string_view DecodeThemeAppearanceCode(uint8_t code) noexcept
+    {
+        switch (code)
+        {
+        case ThemeAppearanceLight: return "light";
+        case ThemeAppearanceDark:  return "dark";
+        default:                   return "system";
+        }
+    }
+
+    inline ThemeRequestPayload MakeThemeRequestPayload(
+        uint64_t sessionId,
+        uint8_t action,
+        std::string_view themeId,
+        uint8_t appearance = ThemeAppearanceSystem,
+        uint32_t flags = 0) noexcept
+    {
+        ThemeRequestPayload p{};
+        p.protocolVersion = ThemeProtocolVersion;
+        p.flags = flags;
+        p.sessionId = sessionId;
+        p.action = action;
+        p.appearance = appearance;
+        CopyUtf8Fixed(p.themeId, themeId);
+        return p;
+    }
+
+    inline ThemePhasePayload MakeThemePhasePayload(
+        uint64_t sessionId,
+        uint64_t sequence,
+        uint8_t phase,
+        std::string_view themeId,
+        std::string_view version,
+        uint8_t appearance,
+        uint32_t flags,
+        OverlayThemeTokensPayload overlayTokens = {},
+        std::string_view messageUtf8 = {},
+        uint8_t errorCode = 0) noexcept
+    {
+        ThemePhasePayload p{};
+        p.protocolVersion = ThemeProtocolVersion;
+        p.flags = flags;
+        p.sessionId = sessionId;
+        p.sequence = sequence;
+        p.phase = phase;
+        p.appearance = appearance;
+        p.errorCode = errorCode;
+        CopyUtf8Fixed(p.themeId, themeId);
+        CopyUtf8Fixed(p.version, version);
+        CopyUtf8Fixed(p.messageUtf8, messageUtf8);
+        p.overlayTokens = overlayTokens;
+        return p;
+    }
+
+    inline ThemeAckPayload MakeThemeAckPayload(
+        uint64_t sessionId,
+        uint64_t sequence,
+        uint8_t ackPhase,
+        bool ok,
+        bool waitingSafePoint = false,
+        std::string_view errorCategory = {},
+        uint8_t errorCode = 0) noexcept
+    {
+        ThemeAckPayload p{};
+        p.protocolVersion = ThemeProtocolVersion;
+        p.flags = (ok ? ThemeAckFlagOk : 0u) | (waitingSafePoint ? ThemeAckFlagWaitingSafePoint : 0u);
+        p.sessionId = sessionId;
+        p.sequence = sequence;
+        p.ackPhase = ackPhase;
+        p.errorCode = errorCode;
+        CopyUtf8Fixed(p.errorCategory, errorCategory);
+        return p;
+    }
 
     struct AudioMicSlot
     {

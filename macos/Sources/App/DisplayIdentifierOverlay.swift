@@ -133,6 +133,11 @@ private final class ScreenIdentifierPanel: NSPanel {
 }
 
 @MainActor
+private final class DisplayIdentifierThemeModel: ObservableObject {
+    @Published var themePalette: UIThemePaletteBridge? = nil
+}
+
+@MainActor
 final class DisplayIdentifierOverlay {
     static let shared = DisplayIdentifierOverlay()
 
@@ -140,12 +145,35 @@ final class DisplayIdentifierOverlay {
     private static let fadeDuration: TimeInterval = 0.28
     private static let cardSize = NSSize(width: 416, height: 152)
 
-    /// 当新版 UI 启用时由 `UITransitionAdapter` 注入当前 P2 主题快照；经典模式下保持 `nil`（100% 经典外观）。
-    var activeThemePalette: UIThemePaletteBridge? = nil
+    private let themeModel = DisplayIdentifierThemeModel()
+
+    /// 当新版 UI 启用时由 `UITransitionAdapter` 注入当前主题快照；支持热切换时实时刷新所有可见识别卡。
+    /// 经典模式下保持 `nil`（100% 经典外观）。
+    var activeThemePalette: UIThemePaletteBridge? = nil {
+        didSet {
+            if themeModel.themePalette != activeThemePalette {
+                themeModel.themePalette = activeThemePalette
+            }
+            syncActivePanelsAppearance()
+        }
+    }
 
     private var activePanels: [ScreenIdentifierPanel] = []
     private var dismissWorkItem: DispatchWorkItem?
     private var generation: Int = 0
+
+    private func syncActivePanelsAppearance() {
+        for panel in activePanels {
+            if let palette = activeThemePalette {
+                let targetName: NSAppearance.Name = palette.isDark ? .darkAqua : .aqua
+                if panel.appearance?.name != targetName {
+                    panel.appearance = NSAppearance(named: targetName)
+                }
+            } else if panel.appearance != nil {
+                panel.appearance = nil
+            }
+        }
+    }
 
     /// 在当前所有活跃的 `NSScreen.screens` 正中央同时弹出无边框置顶穿透点击的识别卡片（持续 2.6 秒自动淡出）
     func showAllScreens(
@@ -341,27 +369,19 @@ final class DisplayIdentifierOverlay {
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
 
-        let hosting: NSView
-        if let themePalette {
-            let targetName: NSAppearance.Name = themePalette.isDark ? .darkAqua : .aqua
+        let effectivePalette = themePalette ?? activeThemePalette
+        if let effectivePalette {
+            let targetName: NSAppearance.Name = effectivePalette.isDark ? .darkAqua : .aqua
             panel.appearance = NSAppearance(named: targetName)
-            let renderCtx = UIThemeRenderContext(
-                snapshot: themePalette.snapshot,
-                suppressShadows: themePalette.suppressShadows,
-                reduceMotion: themePalette.reduceMotion
-            )
-            hosting = NSHostingView(
-                rootView: ThemedDisplayIdentifierCardView(
-                    descriptor: descriptor,
-                    size: cardSize
-                )
-                .environment(\.uiTheme, renderCtx)
-            )
-        } else {
-            hosting = NSHostingView(
-                rootView: DisplayIdentifierCardView(descriptor: descriptor, size: cardSize)
-            )
         }
+        let hosting = NSHostingView(
+            rootView: DisplayIdentifierDynamicCardView(
+                descriptor: descriptor,
+                size: cardSize,
+                themeModel: themeModel,
+                fallbackThemePalette: themePalette
+            )
+        )
         hosting.frame = NSRect(origin: .zero, size: panelSize)
         panel.contentView = hosting
 
@@ -406,8 +426,30 @@ final class DisplayIdentifierOverlay {
     private func dismissAllImmediately() {
         for panel in activePanels {
             panel.orderOut(nil)
+            panel.contentView = nil
         }
         activePanels.removeAll()
+    }
+}
+
+private struct DisplayIdentifierDynamicCardView: View {
+    let descriptor: ScreenOverlayDescriptor
+    let size: NSSize
+    @ObservedObject var themeModel: DisplayIdentifierThemeModel
+    let fallbackThemePalette: UIThemePaletteBridge?
+
+    var body: some View {
+        if let palette = themeModel.themePalette ?? fallbackThemePalette {
+            let renderCtx = UIThemeRenderContext(
+                snapshot: palette.snapshot,
+                suppressShadows: palette.suppressShadows,
+                reduceMotion: palette.reduceMotion
+            )
+            ThemedDisplayIdentifierCardView(descriptor: descriptor, size: size)
+                .environment(\.uiTheme, renderCtx)
+        } else {
+            DisplayIdentifierCardView(descriptor: descriptor, size: size)
+        }
     }
 }
 

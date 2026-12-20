@@ -13,11 +13,14 @@
 #include "TrayIcon.h"
 #include "TrayProtocol.h"
 #include "UITransition.h"
-#include "UIThemeRecord.h"
+#include "UIThemeTransaction.h"
 #include "Util.h"
 #include "VolumeKeyPolicy.h"
 #include <commctrl.h>
+#include <filesystem>
+#include <fstream>
 #include <future>
+#include <sstream>
 
 namespace
 {
@@ -31,7 +34,251 @@ namespace
     constexpr UINT_PTR DisplayChangeTimer = 6;
     constexpr UINT_PTR OffHostDisconnectTimer = 7;
     constexpr UINT_PTR TransferTickTimer = 8;
+    constexpr UINT_PTR ThemeTransactionTimer = 9;
     constexpr ULONGLONG UiStartupTimeoutMs = 15000;
+
+    // Pure Win32 registry helpers for authoritative TrayHost theme persistence (zero WinRT / zero XAML).
+    struct RegistryStringRead
+    {
+        bool exists{ false };
+        bool validString{ false };
+        std::wstring value{};
+    };
+
+    RegistryStringRead ReadHostThemeRegString(wchar_t const* valueName)
+    {
+        DWORD cbBytes = 0;
+        LSTATUS const probe = RegGetValueW(
+            HKEY_CURRENT_USER,
+            UIThemeTransaction::kThemeRecordRegPath,
+            valueName,
+            RRF_RT_REG_SZ,
+            nullptr,
+            nullptr,
+            &cbBytes);
+        if (probe == ERROR_FILE_NOT_FOUND)
+        {
+            return RegistryStringRead{ false, false, {} };
+        }
+        if (probe != ERROR_SUCCESS)
+        {
+            return RegistryStringRead{ true, false, {} };
+        }
+        // Protect against oversized values while classifying them as Corrupted (never Missing).
+        DWORD const maxBytes = static_cast<DWORD>((UIThemeTransaction::kMaxRecordUtf16Units + 2u) * sizeof(wchar_t));
+        if (cbBytes > maxBytes)
+        {
+            return RegistryStringRead{ true, false, {} };
+        }
+        std::wstring buffer(cbBytes / sizeof(wchar_t), L'\0');
+        if (cbBytes > 0)
+        {
+            LSTATUS const rc = RegGetValueW(
+                HKEY_CURRENT_USER,
+                UIThemeTransaction::kThemeRecordRegPath,
+                valueName,
+                RRF_RT_REG_SZ,
+                nullptr,
+                buffer.data(),
+                &cbBytes);
+            if (rc != ERROR_SUCCESS)
+            {
+                return RegistryStringRead{ true, false, {} };
+            }
+            while (!buffer.empty() && buffer.back() == L'\0')
+            {
+                buffer.pop_back();
+            }
+        }
+        return RegistryStringRead{ true, true, std::move(buffer) };
+    }
+
+    UIThemeTransaction::RecordDecodeResult DecodeHostThemeRecordFromRegistry()
+    {
+        auto const reg = ReadHostThemeRegString(UIThemeTransaction::kThemeRecordRegValueName);
+        if (!reg.exists)
+        {
+            return UIThemeTransaction::RecordDecodeResult{
+                UIThemeTransaction::RecordDecodeStatus::Missing, std::nullopt, 0, {}, {}
+            };
+        }
+        if (!reg.validString)
+        {
+            return UIThemeTransaction::RecordDecodeResult{
+                UIThemeTransaction::RecordDecodeStatus::Corrupted, std::nullopt, 0, "$", "invalid_reg_value"
+            };
+        }
+        return UIThemeTransaction::ThemeRecordCodec::DecodeRecordWide(reg.value);
+    }
+
+    std::optional<UIThemeTransaction::PendingVerifyMarker> ReadHostPendingVerifyFromRegistry()
+    {
+        auto const reg = ReadHostThemeRegString(UIThemeTransaction::kPendingVerifyRegValueName);
+        if (!reg.exists || !reg.validString)
+        {
+            return std::nullopt;
+        }
+        return UIThemeTransaction::PendingVerifyCodec::DecodePendingVerifyWide(reg.value);
+    }
+
+    bool WriteHostThemeRegStringVerified(wchar_t const* valueName, std::string_view utf8Json)
+    {
+        auto const wide = UIThemeTransaction::Utf8ToWide(utf8Json);
+        if (!wide.has_value())
+        {
+            return false;
+        }
+        DWORD const cbData = static_cast<DWORD>((wide->size() + 1u) * sizeof(wchar_t));
+        LSTATUS const wr = RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            UIThemeTransaction::kThemeRecordRegPath,
+            valueName,
+            REG_SZ,
+            wide->c_str(),
+            cbData);
+        if (wr != ERROR_SUCCESS)
+        {
+            return false;
+        }
+        auto const verify = ReadHostThemeRegString(valueName);
+        return verify.exists && verify.validString && verify.value == *wide;
+    }
+
+    void DeleteHostThemeRegValue(wchar_t const* valueName) noexcept
+    {
+        (void)RegDeleteKeyValueW(
+            HKEY_CURRENT_USER,
+            UIThemeTransaction::kThemeRecordRegPath,
+            valueName);
+    }
+
+    bool PersistHostThemeRecordAtomic(UIThemeTransaction::ThemeRecordData const& record)
+    {
+        // Strictly refuse to overwrite future recordVersion (> 1) or corrupted external records.
+        auto const existing = DecodeHostThemeRecordFromRegistry();
+        if (!UIThemeTransaction::ThemeRecordCodec::CanOverwriteExisting(existing.status))
+        {
+            return false;
+        }
+        auto const encoded = UIThemeTransaction::ThemeRecordCodec::EncodeRecord(record);
+        if (!encoded.has_value())
+        {
+            return false;
+        }
+        if (!WriteHostThemeRegStringVerified(UIThemeTransaction::kThemeRecordRegValueName, *encoded))
+        {
+            return false;
+        }
+        auto const readback = DecodeHostThemeRecordFromRegistry();
+        return readback.status == UIThemeTransaction::RecordDecodeStatus::Valid
+            && readback.record.has_value()
+            && *readback.record == record;
+    }
+
+    UITheme::Environment DetectHostThemeEnvironment() noexcept
+    {
+        UITheme::Environment env{};
+        env.systemMode = UITheme::ResolvedMode::Light;
+        {
+            DWORD appsUseLight = 1;
+            DWORD size = sizeof(appsUseLight);
+            if (RegGetValueW(
+                    HKEY_CURRENT_USER,
+                    L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                    L"AppsUseLightTheme",
+                    RRF_RT_REG_DWORD,
+                    nullptr,
+                    &appsUseLight,
+                    &size) == ERROR_SUCCESS)
+            {
+                env.systemMode = (appsUseLight == 0)
+                    ? UITheme::ResolvedMode::Dark
+                    : UITheme::ResolvedMode::Light;
+            }
+        }
+        {
+            HIGHCONTRASTW hc{};
+            hc.cbSize = sizeof(hc);
+            if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) != FALSE)
+            {
+                env.highContrast = (hc.dwFlags & HCF_HIGHCONTRASTON) != 0;
+            }
+        }
+        {
+            DWORD enableTransparency = 1;
+            DWORD size = sizeof(enableTransparency);
+            if (RegGetValueW(
+                    HKEY_CURRENT_USER,
+                    L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                    L"EnableTransparency",
+                    RRF_RT_REG_DWORD,
+                    nullptr,
+                    &enableTransparency,
+                    &size) == ERROR_SUCCESS)
+            {
+                env.reduceTransparency = (enableTransparency == 0);
+            }
+        }
+        {
+            BOOL clientAnim = TRUE;
+            if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &clientAnim, 0) != FALSE)
+            {
+                env.reduceMotion = (clientAnim == FALSE);
+            }
+        }
+        {
+            BOOL composition = TRUE;
+            if (SUCCEEDED(DwmIsCompositionEnabled(&composition)))
+            {
+                env.supportsGlass = (composition != FALSE);
+            }
+        }
+        env.fontScale = 1.0;
+        return env;
+    }
+
+    UIThemeTransaction::HostThemeCoordinator::Catalog LoadHostThemeCatalog()
+    {
+        auto catalog = UIThemeTransaction::HostThemeCoordinator::DefaultCatalog();
+        std::wstring const themesDir = Util::JoinPath(Util::ExeDirectory(), L"themes");
+        std::error_code ec;
+        std::filesystem::path const root(themesDir);
+        if (!std::filesystem::exists(root, ec) || !std::filesystem::is_directory(root, ec))
+        {
+            return catalog;
+        }
+        for (auto const& entry : std::filesystem::directory_iterator(root, ec))
+        {
+            if (ec) break;
+            if (!entry.is_directory(ec)) continue;
+            std::filesystem::path const manifestPath = entry.path() / L"theme.json";
+            if (!std::filesystem::is_regular_file(manifestPath, ec)) continue;
+
+            auto const fileSize = std::filesystem::file_size(manifestPath, ec);
+            if (ec || fileSize == 0 || fileSize > UITheme::StrictJsonParser::kMaxBytes)
+            {
+                continue;
+            }
+            std::ifstream stream(manifestPath, std::ios::binary);
+            if (!stream.is_open()) continue;
+            std::ostringstream oss;
+            oss << stream.rdbuf();
+            std::string const jsonText = oss.str();
+
+            UITheme::ValidateOptions opts{};
+            opts.allowBuiltinId = true;
+            auto const validated = UITheme::ValidateThemeJson(jsonText, opts);
+            if (!validated.ok || !validated.definition.has_value())
+            {
+                continue;
+            }
+            if (validated.definition->id != "liquid-glass")
+            {
+                catalog[validated.definition->id] = *validated.definition;
+            }
+        }
+        return catalog;
+    }
 
     // 零轮询智能音频路由音量键低级钩子：在 WH_KEYBOARD_LL 按键瞬间即时结合光标屏幕与默认音频输出路由决策，
     // 彻底取代 200ms CursorGateTimer 轮询定时器，杜绝跨屏切换瞬间吞键竞态。
@@ -268,6 +515,7 @@ namespace
             state->StartAudioMixer();
             state->StartClipboardAndFileSync(tray.Window());
             state->StartSoftKvm();
+            InitializeHostTheme();
             Config::DebugLoggingEnabled(); // 同步诊断日志开关到 AppLogger
             // 全新安装默认接管音量键；老用户显式关闭（写过 0）则尊重
             if (!Config::HasCaptureVolumeKeysPreference()) Config::SetCaptureVolumeKeys(true);
@@ -343,6 +591,27 @@ namespace
             {
                 host.publishQueued = false;
                 if (!host.endpoint) return 0;
+                if (!host.pendingThemeSyncDirectives.empty())
+                {
+                    bool allSent = true;
+                    for (auto const& d : host.pendingThemeSyncDirectives)
+                    {
+                        if (d.kind == UIThemeTransaction::DirectiveKind::SendSyncToUi)
+                        {
+                            if (!host.SendThemePhaseToUi(d, ThemePhaseSync))
+                            {
+                                allSent = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (!allSent)
+                    {
+                        SetTimer(hwnd, PublishRetryTimer, 500, nullptr);
+                        return 0;
+                    }
+                    host.pendingThemeSyncDirectives.clear();
+                }
                 if (!host.SendSnapshot())
                 {
                     SetTimer(hwnd, PublishRetryTimer, 500, nullptr);
@@ -352,6 +621,24 @@ namespace
                 while (sent < host.pendingViews.size() && host.Deliver(host.pendingViews[sent])) ++sent;
                 host.pendingViews.erase(host.pendingViews.begin(), host.pendingViews.begin() + sent);
                 if (!host.pendingViews.empty()) SetTimer(hwnd, PublishRetryTimer, 500, nullptr);
+                return 0;
+            }
+            if (msg == WM_SETTINGCHANGE)
+            {
+                if (host.uiPolicy.enabled)
+                {
+                    auto envDirs = host.m_themeHost.UpdateEnvironment(DetectHostThemeEnvironment());
+                    host.ExecuteThemeHostDirectives(envDirs);
+                }
+                return DefSubclassProc(hwnd, msg, w, l);
+            }
+            if (msg == WM_TIMER && w == ThemeTransactionTimer)
+            {
+                if (host.uiPolicy.enabled)
+                {
+                    auto tickDirs = host.m_themeHost.OnTimerTick(GetTickCount64());
+                    host.ExecuteThemeHostDirectives(tickDirs);
+                }
                 return 0;
             }
             if (msg == WM_TIMER && w == UiExitTimer)
@@ -456,8 +743,34 @@ namespace
                 host.endpoint = sender;
                 host.childReady = true;
                 // Old clients still get exactly 1. No second round trip or snapshot ABI change.
+                auto const reply = UITransition::Negotiate(host.uiPolicy, l);
+                if (host.uiPolicy.enabled)
+                {
+                    auto const decoded = UITransition::Decode(reply);
+                    host.m_themeHost.SetLiveSwitchingAllowed(decoded.enabled);
+                    if (decoded.enabled)
+                    {
+                        auto envDirs = host.m_themeHost.UpdateEnvironment(DetectHostThemeEnvironment());
+                        host.ExecuteThemeHostDirectives(envDirs);
+                        auto connDirs = host.m_themeHost.OnUiConnected(++host.m_themeSessionId);
+                        host.pendingThemeSyncDirectives.clear();
+                        std::vector<UIThemeTransaction::HostDirective> immediateDirs;
+                        for (auto& d : connDirs)
+                        {
+                            if (d.kind == UIThemeTransaction::DirectiveKind::SendSyncToUi)
+                            {
+                                host.pendingThemeSyncDirectives.push_back(std::move(d));
+                            }
+                            else
+                            {
+                                immediateDirs.push_back(std::move(d));
+                            }
+                        }
+                        host.ExecuteThemeHostDirectives(immediateDirs);
+                    }
+                }
                 host.QueuePublish();
-                return UITransition::Negotiate(host.uiPolicy, l);
+                return reply;
             }
             if (msg == Retire)
             {
@@ -568,6 +881,32 @@ namespace
                     portalTokens.hairlineArgb = payload.lineArgb;
                     portalTokens.active = payload.active;
                     SoftKvm::CursorPortalOverlay::SetGlobalThemeTokens(portalTokens);
+                    return TRUE;
+                }
+                if (cds->dwData == ThemeRequestId && cds->cbData == sizeof(ThemeRequestPayload))
+                {
+                    ThemeRequestPayload payload{};
+                    std::memcpy(&payload, cds->lpData, sizeof(payload));
+                    if (payload.protocolVersion != ThemeProtocolVersion || !host.uiPolicy.enabled)
+                    {
+                        return FALSE;
+                    }
+                    host.callbacks->Post([&host, payload] {
+                        host.HandleThemeRequestFromUi(payload);
+                    });
+                    return TRUE;
+                }
+                if (cds->dwData == ThemeAckId && cds->cbData == sizeof(ThemeAckPayload))
+                {
+                    ThemeAckPayload payload{};
+                    std::memcpy(&payload, cds->lpData, sizeof(payload));
+                    if (payload.protocolVersion != ThemeProtocolVersion || !host.uiPolicy.enabled)
+                    {
+                        return FALSE;
+                    }
+                    host.callbacks->Post([&host, payload] {
+                        host.HandleThemeAckFromUi(payload);
+                    });
                     return TRUE;
                 }
                 return FALSE;
@@ -775,6 +1114,16 @@ namespace
                 state->KvmCursorLockedOnPeer(),
                 state->KvmPeerDisplayName());
             tray.SetVisualState(visual, state->TrayTooltip(), state->SelectedIsPortrait());
+            if (uiPolicy.enabled && state)
+            {
+                bool const calActive = state->IsScreenCalibrationActive();
+                if (calActive != m_lastHostCalibrationActive)
+                {
+                    m_lastHostCalibrationActive = calActive;
+                    auto calDirs = m_themeHost.SetHostCalibrationActive(calActive, GetTickCount64());
+                    ExecuteThemeHostDirectives(calDirs);
+                }
+            }
             QueuePublish();
         }
 
@@ -799,6 +1148,245 @@ namespace
                 reinterpret_cast<LPARAM>(&data), SMTO_ABORTIFHUNG, 150, &result) && result;
         }
 
+        void InitializeHostTheme()
+        {
+            m_themeHost.SetLiveSwitchingAllowed(uiPolicy.enabled);
+            if (!uiPolicy.enabled)
+            {
+                return;
+            }
+            auto const existing = DecodeHostThemeRecordFromRegistry();
+            auto const pendingVerify = ReadHostPendingVerifyFromRegistry();
+            auto const initRes = m_themeHost.Initialize(
+                LoadHostThemeCatalog(),
+                DetectHostThemeEnvironment(),
+                existing.status,
+                existing.record,
+                pendingVerify);
+            ExecuteThemeHostDirectives(initRes.directives);
+        }
+
+        void SyncThemeTransactionTimer()
+        {
+            if (!tray.Window()) return;
+            bool const needTimer = uiPolicy.enabled
+                && (m_themeHost.Phase() != UIThemeTransaction::TransactionPhase::Idle);
+            if (needTimer && !m_themeTimerActive)
+            {
+                SetTimer(tray.Window(), ThemeTransactionTimer, 500, nullptr);
+                m_themeTimerActive = true;
+            }
+            else if (!needTimer && m_themeTimerActive)
+            {
+                KillTimer(tray.Window(), ThemeTransactionTimer);
+                m_themeTimerActive = false;
+            }
+        }
+
+        void ApplyHostOverlayColors(UIThemeTransaction::OverlayColors const& colors)
+        {
+            if (!uiPolicy.enabled || !state) return;
+            bool const active = colors.valid && !m_themeHost.CurrentEnvironment().highContrast;
+            uint32_t const accentArgb = colors.accent | 0xFF000000u;
+            uint32_t const surfaceArgb = colors.surface | 0xFF000000u;
+            uint32_t const inkArgb = colors.ink | 0xFF000000u;
+            uint32_t const lineArgb = colors.border | 0xFF000000u;
+            state->SetOverlayThemeTokens(active, accentArgb, surfaceArgb, inkArgb, lineArgb);
+            SoftKvm::PortalThemeTokens portalTokens{};
+            portalTokens.surfaceArgb = surfaceArgb;
+            portalTokens.inkArgb = inkArgb;
+            portalTokens.jadeArgb = accentArgb;
+            portalTokens.hairlineArgb = lineArgb;
+            portalTokens.active = active;
+            SoftKvm::CursorPortalOverlay::SetGlobalThemeTokens(portalTokens);
+        }
+
+        bool SendThemePhaseToUi(UIThemeTransaction::HostDirective const& d, uint8_t phaseCode)
+        {
+            if (!endpoint || !IsWindow(endpoint)) return false;
+
+            OverlayThemeTokensPayload ov{};
+            ov.active = d.overlayColors.valid && !m_themeHost.CurrentEnvironment().highContrast;
+            ov.accentArgb = d.overlayColors.accent | 0xFF000000u;
+            ov.surfaceArgb = d.overlayColors.surface | 0xFF000000u;
+            ov.inkArgb = d.overlayColors.ink | 0xFF000000u;
+            ov.lineArgb = d.overlayColors.border | 0xFF000000u;
+
+            uint32_t flags = 0u;
+            if (d.persisted) flags |= ThemePhaseFlagPersisted;
+            if (d.liveSwitchingAllowed) flags |= ThemePhaseFlagLiveSwitchingAllowed;
+            if (d.isRestoreFallback) flags |= ThemePhaseFlagIsRestoreFallback;
+            if (d.waitingHostSafePoint) flags |= ThemePhaseFlagWaitingHostSafePoint;
+
+            std::string messageUtf8 = d.errorMessage;
+            if (phaseCode == ThemePhaseSync && messageUtf8.empty() && m_themeHost.StartupFallbackNotice().has_value())
+            {
+                messageUtf8 = *m_themeHost.StartupFallbackNotice();
+            }
+
+            ThemePhasePayload payload = MakeThemePhasePayload(
+                d.sessionId,
+                d.sequence,
+                phaseCode,
+                d.selection.themeId,
+                d.selection.version,
+                EncodeThemeAppearanceCode(d.selection.appearance),
+                flags,
+                ov,
+                messageUtf8,
+                0u);
+
+            COPYDATASTRUCT data{ ThemePhaseId, sizeof(payload), &payload };
+            DWORD_PTR result{};
+            return SendMessageTimeoutW(
+                endpoint,
+                WM_COPYDATA,
+                reinterpret_cast<WPARAM>(tray.Window()),
+                reinterpret_cast<LPARAM>(&data),
+                SMTO_ABORTIFHUNG,
+                150,
+                &result) != FALSE && result != 0;
+        }
+
+        void ExecuteThemeHostDirectives(std::vector<UIThemeTransaction::HostDirective> const& directives)
+        {
+            for (auto const& d : directives)
+            {
+                switch (d.kind)
+                {
+                case UIThemeTransaction::DirectiveKind::None:
+                    break;
+                case UIThemeTransaction::DirectiveKind::SendSyncToUi:
+                    (void)SendThemePhaseToUi(d, ThemePhaseSync);
+                    break;
+                case UIThemeTransaction::DirectiveKind::SendPrepareToUi:
+                    (void)SendThemePhaseToUi(d, ThemePhasePrepare);
+                    break;
+                case UIThemeTransaction::DirectiveKind::SendCommitToUi:
+                    (void)SendThemePhaseToUi(d, ThemePhaseCommit);
+                    break;
+                case UIThemeTransaction::DirectiveKind::SendRollbackToUi:
+                    (void)SendThemePhaseToUi(d, ThemePhaseRollback);
+                    break;
+                case UIThemeTransaction::DirectiveKind::SendConfirmedToUi:
+                    (void)SendThemePhaseToUi(d, ThemePhaseConfirmed);
+                    break;
+                case UIThemeTransaction::DirectiveKind::PersistRecord:
+                    if (d.recordToPersist.has_value())
+                    {
+                        (void)PersistHostThemeRecordAtomic(*d.recordToPersist);
+                    }
+                    break;
+                case UIThemeTransaction::DirectiveKind::WritePendingVerify:
+                    if (d.pendingVerify.has_value())
+                    {
+                        if (auto const enc = UIThemeTransaction::PendingVerifyCodec::EncodePendingVerify(*d.pendingVerify))
+                        {
+                            (void)WriteHostThemeRegStringVerified(UIThemeTransaction::kPendingVerifyRegValueName, *enc);
+                        }
+                    }
+                    break;
+                case UIThemeTransaction::DirectiveKind::ClearPendingVerify:
+                    DeleteHostThemeRegValue(UIThemeTransaction::kPendingVerifyRegValueName);
+                    break;
+                case UIThemeTransaction::DirectiveKind::ApplyHostOverlays:
+                    ApplyHostOverlayColors(d.overlayColors);
+                    break;
+                }
+            }
+            SyncThemeTransactionTimer();
+        }
+
+        void HandleThemeRequestFromUi(ThemeRequestPayload const& payload)
+        {
+            if (!uiPolicy.enabled || !endpoint || !m_themeHost.IsUiConnected()) return;
+            if (payload.action != TrayProtocol::ThemeActionRequestSync &&
+                (payload.sessionId == 0 || payload.sessionId != m_themeHost.AppSessionId()))
+            {
+                return;
+            }
+            uint64_t const nowMs = GetTickCount64();
+            switch (payload.action)
+            {
+            case ThemeActionApply:
+            {
+                std::string themeId = ReadUtf8Fixed(payload.themeId);
+                std::string appearance(DecodeThemeAppearanceCode(payload.appearance));
+                auto dirs = m_themeHost.SubmitRequest(std::move(themeId), std::move(appearance), false, nowMs);
+                ExecuteThemeHostDirectives(dirs);
+                break;
+            }
+            case ThemeActionRestoreDefault:
+            {
+                auto dirs = m_themeHost.SubmitRequest("liquid-glass", "system", true, nowMs);
+                ExecuteThemeHostDirectives(dirs);
+                break;
+            }
+            case ThemeActionCancelPending:
+            {
+                auto dirs = m_themeHost.OnCancelPending(payload.sessionId);
+                ExecuteThemeHostDirectives(dirs);
+                break;
+            }
+            case ThemeActionRequestSync:
+            {
+                UIThemeTransaction::HostDirective syncDir{};
+                syncDir.kind = UIThemeTransaction::DirectiveKind::SendSyncToUi;
+                syncDir.sessionId = m_themeHost.AppSessionId();
+                syncDir.sequence = m_themeHost.CurrentSequence();
+                syncDir.selection = m_themeHost.Active();
+                syncDir.overlayColors = m_themeHost.CurrentOverlayColors();
+                syncDir.persisted = true;
+                syncDir.liveSwitchingAllowed = m_themeHost.IsLiveSwitchingAllowed();
+                syncDir.isRestoreFallback = m_themeHost.ActiveSnapshot().isMinimalFallback;
+                syncDir.waitingHostSafePoint = m_themeHost.IsHostCalibrationActive();
+                (void)SendThemePhaseToUi(syncDir, ThemePhaseSync);
+                break;
+            }
+            default:
+                break;
+            }
+        }
+
+        void HandleThemeAckFromUi(ThemeAckPayload const& payload)
+        {
+            if (!uiPolicy.enabled) return;
+            uint64_t const nowMs = GetTickCount64();
+            bool const ok = (payload.flags & ThemeAckFlagOk) != 0u;
+            bool const waitingSafePoint = (payload.flags & ThemeAckFlagWaitingSafePoint) != 0u;
+            if (payload.ackPhase == ThemeAckPhasePrepare)
+            {
+                auto dirs = m_themeHost.OnUiPrepareAck(
+                    payload.sessionId,
+                    payload.sequence,
+                    ok,
+                    waitingSafePoint,
+                    ReadUtf8Fixed(payload.errorCategory),
+                    nowMs);
+                ExecuteThemeHostDirectives(dirs);
+            }
+            else if (payload.ackPhase == ThemeAckPhaseCommit)
+            {
+                auto dirs = m_themeHost.OnUiCommitAck(
+                    payload.sessionId,
+                    payload.sequence,
+                    ok,
+                    nowMs,
+                    &PersistHostThemeRecordAtomic);
+                ExecuteThemeHostDirectives(dirs);
+            }
+        }
+
+        void NotifyThemeHostUiDisconnected()
+        {
+            pendingThemeSyncDirectives.clear();
+            if (uiPolicy.enabled && m_themeHost.IsUiConnected())
+            {
+                auto dirs = m_themeHost.OnUiDisconnected();
+                ExecuteThemeHostDirectives(dirs);
+            }
+        }
+
         bool StopUi(DWORD exitCode)
         {
             // Retire only after all UI is hidden and the tray has received prior
@@ -808,6 +1396,7 @@ namespace
                 return false;
             retiring = true;
             endpoint = nullptr;
+            NotifyThemeHostUiDisconnected();
             KillTimer(tray.Window(), PublishRetryTimer);
             SetTimer(tray.Window(), UiExitTimer, 50, nullptr);
             return true;
@@ -821,6 +1410,7 @@ namespace
             child.close();
             childReady = false;
             endpoint = nullptr;
+            NotifyThemeHostUiDisconnected();
             KillTimer(tray.Window(), PublishRetryTimer);
             KillTimer(tray.Window(), UiExitTimer);
             state->CancelDrags();
@@ -870,15 +1460,11 @@ namespace
         }
 
         UITransition::Policy const uiPolicy = UITransition::StartupPolicy();
-        // The tray can run without XAML. Balance only our own WinRT initialization.
-        std::optional<UITransition::ThemeRecord> const startupRecord = [this]() -> std::optional<UITransition::ThemeRecord> {
-            if (!uiPolicy.enabled) return {};
-            auto hr = RoInitialize(RO_INIT_SINGLETHREADED);
-            if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return {};
-            auto record = UITransition::ThemePreferences::Read();
-            if (SUCCEEDED(hr)) RoUninitialize();
-            return record;
-        }();
+        UIThemeTransaction::HostThemeCoordinator m_themeHost{};
+        uint64_t m_themeSessionId{ 0 };
+        bool m_themeTimerActive{ false };
+        bool m_lastHostCalibrationActive{ false };
+        std::vector<UIThemeTransaction::HostDirective> pendingThemeSyncDirectives;
         TrayIcon tray;
         std::shared_ptr<CallbackQueue> callbacks = std::make_shared<CallbackQueue>();
         std::shared_ptr<AppState> state;

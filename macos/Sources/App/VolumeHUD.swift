@@ -128,13 +128,28 @@ private struct VolumeHUDView: View {
         .padding(Self.shadowInset)
     }
 
-    /// Read-only theme-token HUD body (Audio-09): flat Base-11 progress bar, zero interactive callbacks.
+    /// Read-only theme-token HUD body (Audio-09):
+    /// - Respects macOS 26+ Liquid Glass native floating material when enabled;
+    /// - Uses Hybrid Neumorphism opaque surface with restrained lit rim + soft shadow;
+    /// - Preserves strictly flat Base-11 progress bar and zero interactive callbacks.
     private func themedBody(_ tp: UIThemePaletteBridge) -> some View {
-        let _ = tp.slots(for: .audio09)
+        let slots = tp.slots(for: .audio09)
         let shouldReduceMotion = reduceMotion || tp.reduceMotion
-        let fillSurface = (tp.reduceTransparency || tp.isHighContrast || tp.isHybridNeumorphism || tp.isEmergencyFallback)
-            ? tp.surface
-            : tp.glassFallback
+        let material = slots.material ?? tp.materialFloating
+        let renderCtx = UIThemeRenderContext(
+            snapshot: tp.snapshot,
+            suppressShadows: tp.suppressShadows,
+            reduceMotion: shouldReduceMotion
+        )
+        let customFill: Color? = {
+            if tp.isHybridNeumorphism {
+                return tp.surface
+            }
+            if tp.reduceTransparency || tp.isHighContrast || tp.isEmergencyFallback {
+                return tp.surface
+            }
+            return nil
+        }()
 
         return HStack(spacing: 14) {
             ZStack {
@@ -190,18 +205,16 @@ private struct VolumeHUDView: View {
         }
         .padding(.horizontal, 14)
         .frame(width: Self.capsuleSize.width, height: Self.capsuleSize.height)
-        .background {
-            Capsule().fill(fillSurface)
-        }
-        .overlay {
-            Capsule().strokeBorder(tp.effectiveContourColor, lineWidth: tp.effectiveContourWidth)
-        }
-        .shadow(
-            color: tp.shadowsEnabled ? tp.shadow : .clear,
-            radius: tp.shadowsEnabled ? 12 : 0,
-            x: 0,
-            y: tp.shadowsEnabled ? 5 : 0
+        .uiThemeFloatingSurface(
+            shape: Capsule(),
+            material: material,
+            isProminent: false,
+            isPressed: false,
+            isHovering: false,
+            isInteractive: false,
+            customFill: customFill
         )
+        .environment(\.uiTheme, renderCtx)
         .padding(Self.shadowInset)
     }
 
@@ -283,6 +296,7 @@ final class VolumeHUDController {
             if model.themePalette != themePalette {
                 model.themePalette = themePalette
             }
+            syncPanelAppearance()
         }
     }
 
@@ -290,6 +304,18 @@ final class VolumeHUDController {
     private var panel: HUDPanel?
     private var hideWorkItem: DispatchWorkItem?
     private var fadeGeneration: Int = 0
+
+    private func syncPanelAppearance() {
+        guard let panel else { return }
+        if let palette = themePalette {
+            let targetName: NSAppearance.Name = palette.isDark ? .darkAqua : .aqua
+            if panel.appearance?.name != targetName {
+                panel.appearance = NSAppearance(named: targetName)
+            }
+        } else if panel.appearance != nil {
+            panel.appearance = nil
+        }
+    }
 
     func show(
         monitorName: String = "Redmi G Pro 27U",
@@ -418,6 +444,7 @@ final class VolumeHUDController {
         hosting.frame = NSRect(origin: .zero, size: size)
         newPanel.contentView = hosting
         panel = newPanel
+        syncPanelAppearance()
         return newPanel
     }
 
@@ -457,10 +484,40 @@ final class VolumeHUDController {
 // MARK: - 屏幕识别浮标（点击设置中的「识别」时在对应物理屏幕居中闪烁 1.3s）
 
 @MainActor
+private final class DisplayIdentifyThemeModel: ObservableObject {
+    @Published var themePalette: UIThemePaletteBridge? = nil
+}
+
+@MainActor
 final class DisplayIdentifyOverlayController {
     static let shared = DisplayIdentifyOverlayController()
+
+    private let themeModel = DisplayIdentifyThemeModel()
+
+    /// Read-only theme palette injected by `UITransitionAdapter` for live theme sync.
+    var themePalette: UIThemePaletteBridge? = nil {
+        didSet {
+            if themeModel.themePalette != themePalette {
+                themeModel.themePalette = themePalette
+            }
+            syncPanelAppearance()
+        }
+    }
+
     private var panel: HUDPanel?
     private var hideWorkItem: DispatchWorkItem?
+
+    private func syncPanelAppearance() {
+        guard let panel else { return }
+        if let palette = themePalette {
+            let targetName: NSAppearance.Name = palette.isDark ? .darkAqua : .aqua
+            if panel.appearance?.name != targetName {
+                panel.appearance = NSAppearance(named: targetName)
+            }
+        } else if panel.appearance != nil {
+            panel.appearance = nil
+        }
+    }
 
     func flash(displayId: CGDirectDisplayID, title: String, subtitle: String) {
         guard let screen = NSScreen.screens.first(where: {
@@ -469,6 +526,7 @@ final class DisplayIdentifyOverlayController {
 
         hideWorkItem?.cancel()
         panel?.orderOut(nil)
+        panel?.contentView = nil
 
         let cardSize = NSSize(width: 336, height: 112)
         let inset = DisplayIdentifyView.shadowInset
@@ -486,8 +544,16 @@ final class DisplayIdentifyOverlayController {
         overlay.hasShadow = false
         overlay.ignoresMouseEvents = true
         overlay.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+        if let palette = themePalette {
+            overlay.appearance = NSAppearance(named: palette.isDark ? .darkAqua : .aqua)
+        }
 
-        let content = DisplayIdentifyView(title: title, subtitle: subtitle, size: cardSize)
+        let content = DisplayIdentifyView(
+            title: title,
+            subtitle: subtitle,
+            size: cardSize,
+            themeModel: themeModel
+        )
         let hosting = NSHostingView(rootView: content)
         hosting.frame = NSRect(origin: .zero, size: panelSize)
         overlay.contentView = hosting
@@ -504,6 +570,7 @@ final class DisplayIdentifyOverlayController {
         let work = DispatchWorkItem { [weak self, weak overlay] in
             if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
                 overlay?.orderOut(nil)
+                overlay?.contentView = nil
                 if self?.panel === overlay {
                     self?.panel = nil
                 }
@@ -515,6 +582,7 @@ final class DisplayIdentifyOverlayController {
             }, completionHandler: {
                 Task { @MainActor in
                     overlay?.orderOut(nil)
+                    overlay?.contentView = nil
                     if self?.panel === overlay {
                         self?.panel = nil
                     }
@@ -530,15 +598,24 @@ private struct DisplayIdentifyView: View {
     let title: String
     let subtitle: String
     let size: NSSize
+    @ObservedObject var themeModel: DisplayIdentifyThemeModel
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorContrast
 
     static let shadowInset: CGFloat = 18
 
     var body: some View {
+        if let tp = themeModel.themePalette {
+            themedBody(tp)
+        } else {
+            legacyBody
+        }
+    }
+
+    private var legacyBody: some View {
         let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
         let outerInset: CGFloat = 16
-        FloatingHudSurface(cornerRadius: DS.cardRadius) {
+        return FloatingHudSurface(cornerRadius: DS.cardRadius) {
             HStack(spacing: 14) {
                 AirIconWell(
                     systemImage: "display",
@@ -564,6 +641,63 @@ private struct DisplayIdentifyView: View {
             .padding(outerInset)
             .frame(width: size.width, height: size.height)
         }
+        .padding(Self.shadowInset)
+    }
+
+    private func themedBody(_ tp: UIThemePaletteBridge) -> some View {
+        let slots = tp.slots(for: .layout03)
+        let cardRadius = CGFloat(slots.radius ?? Double(tp.radiusCard))
+        let outerInset = tp.spaceCard
+        let innerRadius = max(8, tp.concentricRadius(outer: cardRadius, inset: outerInset))
+        let material = slots.material ?? tp.materialFloating
+        let renderCtx = UIThemeRenderContext(
+            snapshot: tp.snapshot,
+            suppressShadows: tp.suppressShadows,
+            reduceMotion: tp.reduceMotion
+        )
+        let customFill: Color? = (tp.isHybridNeumorphism || tp.reduceTransparency || tp.isHighContrast || tp.isEmergencyFallback)
+            ? tp.surface
+            : nil
+
+        return HStack(spacing: 14) {
+            ZStack {
+                RoundedRectangle(cornerRadius: innerRadius, style: .continuous)
+                    .fill(tp.tile)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: innerRadius, style: .continuous)
+                            .strokeBorder(tp.effectiveContourColor, lineWidth: tp.effectiveContourWidth)
+                    }
+                    .frame(width: 46, height: 46)
+                Image(systemName: "display")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(slots.text?.swiftUIColor ?? tp.ink)
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text(title)
+                    .font(tp.snapshot.common.typeTitle.swiftUIFont(sizeOverride: 19, weightOverride: .semibold))
+                    .foregroundStyle(slots.text?.swiftUIColor ?? tp.ink)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.78)
+                Text(subtitle)
+                    .font(tp.snapshot.common.typeCaption.swiftUIFont(sizeOverride: 13, weightOverride: .medium, forceTabular: true))
+                    .foregroundStyle(slots.detail?.swiftUIColor ?? tp.secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(outerInset)
+        .frame(width: size.width, height: size.height)
+        .uiThemeFloatingSurface(
+            shape: RoundedRectangle(cornerRadius: cardRadius, style: .continuous),
+            material: material,
+            isProminent: false,
+            isPressed: false,
+            isHovering: false,
+            isInteractive: false,
+            customFill: customFill
+        )
+        .environment(\.uiTheme, renderCtx)
         .padding(Self.shadowInset)
     }
 }

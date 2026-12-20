@@ -618,7 +618,7 @@ namespace
             REQUIRE(proj.OpenTransferIntent(L"slot-1").route == (UITransition::Route{UITransition::Page::Files, L"slot-1"}));
         }
 
-        // --- Shell-07: ThemeCenterSkeletonState & ResolvePreviewOverride (P3: liveSwitchingEnabled=false, zero writes) ---
+        // --- Shell-07: ThemeCenterSkeletonState & ResolvePreviewOverride (disabled pre-handshake, unlocked post-handshake, UI never writes registry) ---
         {
             auto disabledPolicy = UITransition::Policy::Parse(L"", L"", L"", L"", L"");
             auto disabledOverride = ResolvePreviewOverride(L"hybrid-neumorphism", L"dark", disabledPolicy);
@@ -638,10 +638,12 @@ namespace
             REQUIRE(fallback.themeId == kThemeLiquidGlass);
             REQUIRE(fallback.appearance == UITheme::AppearanceMode::System);
 
+            // Pre-handshake (default): liveSwitchingEnabled=false, registryWritePermitted=false
             auto skeleton = ThemeCenterSkeletonState::Create(injected, ModuleVisibilityPrefs{true, true, false});
             REQUIRE(!skeleton.liveSwitchingEnabled);
             REQUIRE(!skeleton.registryWritePermitted);
-            REQUIRE(!skeleton.RequestApplyTheme()); // Blocked in P3, zero registry writes
+            REQUIRE(!skeleton.RequestApplyTheme()); // Blocked pre-handshake, zero registry writes
+            REQUIRE(!skeleton.RequestApplyTheme(kThemeLiquidGlass));
             REQUIRE(skeleton.moduleVisibility.showAudioMixer == false);
 
             REQUIRE(skeleton.SetPreviewTheme(L"liquid-glass"));
@@ -652,15 +654,35 @@ namespace
             skeleton.CancelPreview();
             REQUIRE(skeleton.previewThemeId == kThemeHybridNeumorphism);
             REQUIRE(skeleton.previewAppearance == UITheme::AppearanceMode::Dark);
+
+            // Post-P5 handshake (not read-only locked): liveSwitchingEnabled=true, registryWritePermitted STILL false!
+            skeleton.SetLiveSwitchingHandshake(true, false);
+            REQUIRE(skeleton.liveSwitchingEnabled);
+            REQUIRE(!skeleton.registryWritePermitted);
+            REQUIRE(!skeleton.RequestApplyTheme(kThemeHybridNeumorphism, UITheme::AppearanceMode::Dark)); // No-op on active
+            REQUIRE(skeleton.RequestApplyTheme(kThemeLiquidGlass));
+            REQUIRE(skeleton.isPreparing && skeleton.pendingThemeId == kThemeLiquidGlass);
+            REQUIRE(skeleton.StatusForTheme(kThemeLiquidGlass) == ThemeItemStatus::Preparing);
+            skeleton.MarkWaitingSafePoint();
+            REQUIRE(skeleton.isWaitingSafePoint && skeleton.deferredMessage == kDeferredApplyMessage);
+            REQUIRE(skeleton.CancelPendingSwitch());
+            REQUIRE(!skeleton.isPreparing && !skeleton.isWaitingSafePoint);
+
+            // Read-only lock disables live switching even if protocol supports it
+            skeleton.SetLiveSwitchingHandshake(true, true);
+            REQUIRE(!skeleton.liveSwitchingEnabled);
+            REQUIRE(!skeleton.registryWritePermitted);
         }
 
-        // --- EscPriorityResolver (INTERACTION.md §3.2 exact 6-level priority) ---
+        // --- EscPriorityResolver (INTERACTION.md §3.2 + P5 theme preview / pending switch priority) ---
         {
             EscContext all{};
             all.calibrationActive = true;
             all.systemDialogOrMenuOrImeActive = true;
             all.hotkeyRecordingActive = true;
             all.inAppTransientActive = true;
+            all.hasOpenThemePreview = true;
+            all.hasPendingThemeSwitch = true;
             all.quickPanelOrContextMenuOpen = true;
             all.controlCenterOpen = true;
             all.platform = EscPlatform::Windows;
@@ -673,6 +695,10 @@ namespace
             all.hotkeyRecordingActive = false;
             REQUIRE(EscPriorityResolver::Resolve(all) == EscAction::CancelInAppTransientOperation);
             all.inAppTransientActive = false;
+            REQUIRE(EscPriorityResolver::Resolve(all) == EscAction::CloseThemePreview);
+            all.hasOpenThemePreview = false;
+            REQUIRE(EscPriorityResolver::Resolve(all) == EscAction::CancelPendingThemeSwitch);
+            all.hasPendingThemeSwitch = false;
             REQUIRE(EscPriorityResolver::Resolve(all) == EscAction::DismissQuickPanelOrContextMenu);
             all.quickPanelOrContextMenuOpen = false;
             REQUIRE(EscPriorityResolver::Resolve(all) == EscAction::HideControlCenter);

@@ -23,6 +23,7 @@ final class MenuBarController: NSObject, NSWindowDelegate {
     private var hostingController: NSHostingController<AnyView>?
     private var activeMode: PopoverMode?
     private var stateCancellable: AnyCancellable?
+    private var themePanelCancellable: AnyCancellable?
     private var globalClickMonitor: Any?
     private var localClickMonitor: Any?
     private var screenParamsObserver: NSObjectProtocol?
@@ -70,6 +71,16 @@ final class MenuBarController: NSObject, NSWindowDelegate {
                 self?.updateIcon(force: false)
             }
 
+        if let adapter = transition {
+            themePanelCancellable = adapter.themeRuntime.objectWillChange
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.syncVisiblePanelTheme()
+                    }
+                }
+        }
+
         screenParamsObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
             object: nil,
@@ -82,10 +93,39 @@ final class MenuBarController: NSObject, NSWindowDelegate {
     }
 
     deinit {
+        themePanelCancellable?.cancel()
+        themePanelCancellable = nil
+        stateCancellable?.cancel()
+        stateCancellable = nil
         kvmBlinkTimer?.invalidate()
         kvmBlinkTimer = nil
         if let screenParamsObserver {
             NotificationCenter.default.removeObserver(screenParamsObserver)
+        }
+    }
+
+    private func syncVisiblePanelTheme() {
+        guard let panel, panel.isVisible else { return }
+        if let adapter = transition, adapter.isNewShellEnabled {
+            let targetAppearance: NSAppearance.Name = (adapter.themeRuntime.resolvedMode == .dark) ? .darkAqua : .aqua
+            if panel.appearance?.name != targetAppearance {
+                panel.appearance = NSAppearance(named: targetAppearance)
+            }
+            let targetRadius = adapter.themeRuntime.renderContext.palette.radiusCard
+            if let layer = panel.contentView?.layer, layer.cornerRadius != targetRadius {
+                layer.cornerRadius = targetRadius
+                layer.cornerCurve = .continuous
+                panel.invalidateShadow()
+            }
+        } else {
+            if panel.appearance != nil {
+                panel.appearance = nil
+            }
+            if let layer = panel.contentView?.layer, layer.cornerRadius != DS.cardRadius {
+                layer.cornerRadius = DS.cardRadius
+                layer.cornerCurve = .continuous
+                panel.invalidateShadow()
+            }
         }
     }
 
@@ -1185,11 +1225,31 @@ private struct ContextQuitButton: View {
 private struct UIP3MenuBarPanelShell: View {
     @ObservedObject var state: AppState
     @ObservedObject var adapter: UITransitionAdapter
+    @ObservedObject var themeRuntime: UIP3ThemeRuntime
     let width: CGFloat
     let maxHeight: CGFloat
     let generation: Int
     let onDismiss: () -> Void
     let onContentSizeChange: (CGSize) -> Void
+
+    init(
+        state: AppState,
+        adapter: UITransitionAdapter,
+        width: CGFloat,
+        maxHeight: CGFloat,
+        generation: Int,
+        onDismiss: @escaping () -> Void,
+        onContentSizeChange: @escaping (CGSize) -> Void
+    ) {
+        self.state = state
+        self.adapter = adapter
+        self.themeRuntime = adapter.themeRuntime
+        self.width = width
+        self.maxHeight = maxHeight
+        self.generation = generation
+        self.onDismiss = onDismiss
+        self.onContentSizeChange = onContentSizeChange
+    }
 
     var body: some View {
         UIP3MenuBarPanelShellBody(
@@ -1200,7 +1260,7 @@ private struct UIP3MenuBarPanelShell: View {
             onDismiss: onDismiss,
             onContentSizeChange: onContentSizeChange
         )
-        .environment(\.uiTheme, adapter.themeRuntime.renderContext)
+        .environment(\.uiTheme, themeRuntime.renderContext)
         .id(generation)
     }
 }
@@ -1252,10 +1312,28 @@ private struct UIP3MenuBarPanelShellBody: View {
 private struct UIP3ContextPopoverShell: View {
     @ObservedObject var state: AppState
     @ObservedObject var adapter: UITransitionAdapter
+    @ObservedObject var themeRuntime: UIP3ThemeRuntime
     let width: CGFloat
     let generation: Int
     let onDismiss: () -> Void
     let onContentSizeChange: (CGSize) -> Void
+
+    init(
+        state: AppState,
+        adapter: UITransitionAdapter,
+        width: CGFloat,
+        generation: Int,
+        onDismiss: @escaping () -> Void,
+        onContentSizeChange: @escaping (CGSize) -> Void
+    ) {
+        self.state = state
+        self.adapter = adapter
+        self.themeRuntime = adapter.themeRuntime
+        self.width = width
+        self.generation = generation
+        self.onDismiss = onDismiss
+        self.onContentSizeChange = onContentSizeChange
+    }
 
     var body: some View {
         UIP3ContextPopoverShellBody(
@@ -1265,7 +1343,7 @@ private struct UIP3ContextPopoverShell: View {
             onDismiss: onDismiss,
             onContentSizeChange: onContentSizeChange
         )
-        .environment(\.uiTheme, adapter.themeRuntime.renderContext)
+        .environment(\.uiTheme, themeRuntime.renderContext)
         .id(generation)
     }
 }

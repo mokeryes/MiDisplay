@@ -399,12 +399,14 @@ private struct UIP4SmartAdjustmentCard: View {
                             scrollWheelEnabled: true,
                             showStepButtons: true,
                             onBegin: { _ in
+                                adapter.themeRuntime.beginInteraction(token: "display.smart.volume")
                                 controller.beginVolumeDrag()
                             },
                             onPreview: { val in
                                 controller.previewVolume(Int(val.rounded()))
                             },
                             onCommit: { val, reason in
+                                adapter.themeRuntime.endInteraction(token: "display.smart.volume")
                                 if reason == .cancelled || reason == .captureLost {
                                     controller.cancelActiveDrags()
                                 } else {
@@ -413,6 +415,9 @@ private struct UIP4SmartAdjustmentCard: View {
                             }
                         )
                         .id("smart-vol-\(controller.id.uuidString)")
+                        .onDisappear {
+                            adapter.themeRuntime.endInteraction(token: "display.smart.volume")
+                        }
                     }
                 }
             }
@@ -562,12 +567,14 @@ private struct UIP4ExternalAdjustmentCard: View {
                         scrollWheelEnabled: true,
                         showStepButtons: true,
                         onBegin: { _ in
+                            adapter.themeRuntime.beginInteraction(token: "display.external.contrast")
                             controller.beginContrastDrag()
                         },
                         onPreview: { val in
                             controller.previewContrast(Int(val.rounded()))
                         },
                         onCommit: { val, reason in
+                            adapter.themeRuntime.endInteraction(token: "display.external.contrast")
                             if reason == .cancelled || reason == .captureLost {
                                 controller.cancelActiveDrags()
                             } else {
@@ -576,6 +583,9 @@ private struct UIP4ExternalAdjustmentCard: View {
                         }
                     )
                     .id("ext-ct-\(controller.id.uuidString)")
+                    .onDisappear {
+                        adapter.themeRuntime.endInteraction(token: "display.external.contrast")
+                    }
                 }
 
                 if UIP4AudioSettings.AudioDeckVisibilityPolicy.shouldShowDisplayHardwareVolume(
@@ -607,12 +617,14 @@ private struct UIP4ExternalAdjustmentCard: View {
                             scrollWheelEnabled: true,
                             showStepButtons: true,
                             onBegin: { _ in
+                                adapter.themeRuntime.beginInteraction(token: "display.external.volume")
                                 controller.beginVolumeDrag()
                             },
                             onPreview: { val in
                                 controller.previewVolume(Int(val.rounded()))
                             },
                             onCommit: { val, reason in
+                                adapter.themeRuntime.endInteraction(token: "display.external.volume")
                                 if reason == .cancelled || reason == .captureLost {
                                     controller.cancelActiveDrags()
                                 } else {
@@ -621,6 +633,9 @@ private struct UIP4ExternalAdjustmentCard: View {
                             }
                         )
                         .id("ext-vol-\(controller.id.uuidString)")
+                        .onDisappear {
+                            adapter.themeRuntime.endInteraction(token: "display.external.volume")
+                        }
                     }
                 }
             }

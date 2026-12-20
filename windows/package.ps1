@@ -74,6 +74,7 @@ foreach ($required in @(
     'MiDisplay.exe', 'MiDisplayInputService.exe', 'Microsoft.ui.xaml.dll', 'Microsoft.UI.Xaml.Controls.pri',
     'adb.exe', 'AdbWinApi.dll', 'AdbWinUsbApi.dll',
     'MtkDirectTool.jar', 'VolDirectTool.jar', 'HpdDirectTool.jar',
+    'themes\liquid-glass\theme.json', 'themes\hybrid-neumorphism\theme.json',
     'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'
 )) {
     if (-not (Test-Path -LiteralPath (Join-Path $stageDir $required))) {

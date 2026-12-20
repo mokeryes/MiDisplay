@@ -321,11 +321,36 @@ enum UITransition {
         static let key = "MiDisplay.UI.ThemeRecord"
         let defaults: UserDefaults
 
+        enum RecordInspection: Equatable {
+            case absent
+            case valid(Record)
+            case futureVersion(Int)
+            case corrupted
+        }
+
         func read() -> Record? {
             guard let data = defaults.data(forKey: Self.key), data.count <= 4096,
                   let record = try? JSONDecoder().decode(Record.self, from: data),
                   record.recordVersion == 1, record.active.valid, record.previous?.valid != false else { return nil }
             return record
+        }
+
+        /// Non-destructive startup inspection distinguishing absent, valid v1, future recordVersion (>1), and corrupted payloads.
+        func inspect() -> RecordInspection {
+            guard let rawObj = defaults.object(forKey: Self.key) else {
+                return .absent
+            }
+            if let valid = read() {
+                return .valid(valid)
+            }
+            if let data = rawObj as? Data,
+               data.count <= 4096,
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let version = json["recordVersion"] as? Int,
+               version > 1 {
+                return .futureVersion(version)
+            }
+            return .corrupted
         }
 
         func saveConfirmed(_ value: Record) -> Bool {

@@ -167,6 +167,22 @@ struct UIP4PeerPage::Impl
     ActiveConfirmKind confirmKind{ ActiveConfirmKind::None };
     int confirmSlotIndex{ -1 };
     P4::PeerConfirmPrompt confirmPrompt{};
+    bool confirmSafePointHeld{ false };
+
+    void SyncConfirmSafePoint()
+    {
+        bool const active = (confirmKind != ActiveConfirmKind::None);
+        if (confirmSafePointHeld == active) return;
+        confirmSafePointHeld = active;
+        if (active)
+        {
+            themeRuntime.BeginInteraction("peer.confirm.dialog");
+        }
+        else
+        {
+            themeRuntime.EndInteraction("peer.confirm.dialog");
+        }
+    }
     std::wstring switchNoticeText;
 
     // Firewall / Relay transient feedback flags
@@ -478,6 +494,7 @@ struct UIP4PeerPage::Impl
             confirmKind = ActiveConfirmKind::None;
             confirmSlotIndex = -1;
         }
+        SyncConfirmSafePoint();
 
         // Build per-section signatures
         std::wstring const seqStr = std::to_wstring(snap.sequence);
@@ -1269,6 +1286,9 @@ UIP4PeerPage::~UIP4PeerPage()
     if (m_alive) *m_alive = false;
     if (m_impl)
     {
+        m_impl->confirmKind = ActiveConfirmKind::None;
+        m_impl->confirmSlotIndex = -1;
+        m_impl->SyncConfirmSafePoint();
         m_impl->StopTrustExpiryTimer();
         (void)m_impl->pendingTrust.OnWindowOrPageDismissed();
     }
@@ -1300,6 +1320,7 @@ void UIP4PeerPage::CancelActiveConfirmation()
     {
         m_impl->confirmKind = ActiveConfirmKind::None;
         m_impl->confirmSlotIndex = -1;
+        m_impl->SyncConfirmSafePoint();
         m_impl->RebuildSections(true);
     }
 }
