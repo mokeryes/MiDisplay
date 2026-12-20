@@ -802,6 +802,7 @@ private struct UIP3ThemeCenterPage: View {
                 ) {
                     _ = themeRuntime.restoreDefault()
                 }
+                .help("切回液态玻璃并跟随系统明暗，保留其他偏好")
             } content: {
                 VStack(alignment: .leading, spacing: p.spaceRow) {
                     // Startup fallback notice (crash-loop skipped / unavailable / future-version or corrupted record)
@@ -932,9 +933,6 @@ private struct UIP3ThemeCenterPage: View {
                                 .font(p.snapshot.common.typeBody.swiftUIFont(sizeOverride: 13.5, weightOverride: .semibold))
                                 .foregroundStyle(p.ink)
                             Spacer()
-                            Text("点按主题直接应用，预览不会更改设置")
-                                .font(p.captionFont)
-                                .foregroundStyle(p.secondary)
                         }
 
                         LazyVGrid(
@@ -951,11 +949,6 @@ private struct UIP3ThemeCenterPage: View {
                             }
                         }
                     }
-
-                    Text("恢复默认会切回液态玻璃并跟随系统明暗，保留其他偏好。")
-                        .font(p.captionFont)
-                        .foregroundStyle(p.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
@@ -1183,6 +1176,7 @@ struct UIP5ThemeCatalogCard: View {
                 ) {
                     _ = themeRuntime.startPreview(themeId: card.id, mode: resolvedMode)
                 }
+                .help("预览不会更改设置")
 
                 Spacer(minLength: 0)
             }

@@ -414,8 +414,8 @@ private struct UIBaseActionButtonStyle: ButtonStyle {
                         }
                     }
                     .overlay {
-                        Capsule()
-                            .strokeBorder(
+                        UIThemePillOutline(lineWidth: max(1.0, p.effectiveContourWidth))
+                            .stroke(
                                 p.isHighContrast ? p.ink : p.ink.opacity(p.isDark ? 0.34 : 0.28),
                                 lineWidth: max(1.0, p.effectiveContourWidth)
                             )

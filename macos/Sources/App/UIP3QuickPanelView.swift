@@ -879,7 +879,7 @@ struct UIP3QuickPanelView: View {
 
                 HStack(spacing: p.spaceInline) {
                     UIBaseActionButton(
-                        title: "打开排列与校准",
+                        title: "排列与校准",
                         systemImage: "rectangle.on.rectangle.angled",
                         variant: .outlined,
                         compact: false,
@@ -893,7 +893,7 @@ struct UIP3QuickPanelView: View {
                     }
 
                     UIBaseActionButton(
-                        title: "打开多机协同",
+                        title: "多机协同",
                         systemImage: "rectangle.connected.to.line.below",
                         variant: .prominent,
                         compact: false,
@@ -941,7 +941,7 @@ struct UIP3QuickPanelView: View {
                     )
 
                     UIBaseActionButton(
-                        title: "在控制中心打开音频路由",
+                        title: "音频路由",
                         systemImage: "waveform",
                         variant: .prominent,
                         compact: false,

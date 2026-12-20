@@ -715,7 +715,7 @@ struct UIThemeFloatingSurfaceModifier: ViewModifier {
 
 // Keep the outline of square icon buttons circular even when macOS draws
 // a capsule at exactly equal width and height.
-private struct UIThemePillOutline: Shape {
+struct UIThemePillOutline: Shape {
     let lineWidth: CGFloat
 
     func path(in rect: CGRect) -> Path {

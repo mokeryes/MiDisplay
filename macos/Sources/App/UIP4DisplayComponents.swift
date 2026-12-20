@@ -486,6 +486,8 @@ private struct UIP4ExternalAdjustmentCard: View {
 
     @Environment(\.uiTheme) private var theme
 
+    @Environment(\.quickPanelDensity) private var isQuickPanel
+
     private var shouldShowAlphaOverlayQuickToggle: Bool {
         controller.controlTier.isSoftwareDimming
             || controller.recommendsSoftwareOverlayFallback
@@ -539,8 +541,8 @@ private struct UIP4ExternalAdjustmentCard: View {
         )
 
         UIBaseGroup(
-            title: "亮度与画面调节",
-            subtitle: "\(controller.shortBadgeText) · 外接显示器"
+            title: "亮度与画面",
+            subtitle: isQuickPanel ? nil : "\(controller.shortBadgeText) · 外接显示器"
         ) {
             VStack(alignment: .leading, spacing: p.spaceRow) {
                 if let error = controller.lastError, !error.isEmpty {
