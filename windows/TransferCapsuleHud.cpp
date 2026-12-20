@@ -758,6 +758,8 @@ namespace TransferHud
         if (!rt || !m_d2dFactory || !m_dwriteFactory || m_layout.visibleCount <= 0) return;
 
         bool const hasCustomPalette = m_themePalette.has_value();
+        bool const highContrast = hasCustomPalette && m_themePalette->highContrast;
+        bool const opaque = hasCustomPalette && m_themePalette->opaque;
         bool const dark = hasCustomPalette ? m_themePalette->isDark : SystemUsesDarkTheme();
 
         // DESIGN.md 严格单色 Liquid Glass 令牌（熏黑/雾白，零 #0071E3 / #007AFF，零 Emoji）
@@ -789,7 +791,7 @@ namespace TransferHud
 
         // 1. 胶囊外部柔和光学阴影（仅在外部绘制，保持玻璃体清透）
         ComPtr<ID2D1RoundedRectangleGeometry> bodyGeom;
-        if (SUCCEEDED(m_d2dFactory->CreateRoundedRectangleGeometry(shape, &bodyGeom)) && bodyGeom)
+        if (!highContrast && SUCCEEDED(m_d2dFactory->CreateRoundedRectangleGeometry(shape, &bodyGeom)) && bodyGeom)
         {
             ComPtr<ID2D1RectangleGeometry> canvasGeom;
             ComPtr<ID2D1PathGeometry> extMask;
@@ -840,11 +842,11 @@ namespace TransferHud
             D2D1_GRADIENT_STOP stops[2]{};
             stops[0].position = 0.0f;
             stops[0].color = hasCustomPalette
-                ? ArgbWithAlphaF(m_themePalette->surfaceArgb, dark ? 0.90f : 0.92f)
+                ? ArgbWithAlphaF(m_themePalette->surfaceArgb, opaque ? 1.0f : dark ? 0.90f : 0.92f)
                 : (dark ? RgbaF(0x23, 0x25, 0x2C, 0.90f) : RgbaF(0xF7, 0xF8, 0xFA, 0.92f));
             stops[1].position = 1.0f;
             stops[1].color = hasCustomPalette
-                ? ArgbWithAlphaF(m_themePalette->surfaceArgb, dark ? 0.94f : 0.95f)
+                ? ArgbWithAlphaF(m_themePalette->surfaceArgb, opaque ? 1.0f : dark ? 0.94f : 0.95f)
                 : (dark ? RgbaF(0x1A, 0x1C, 0x22, 0.92f) : RgbaF(0xF3, 0xF4, 0xF6, 0.94f));
             ComPtr<ID2D1GradientStopCollection> coll;
             ComPtr<ID2D1LinearGradientBrush> fillBrush;
@@ -860,8 +862,9 @@ namespace TransferHud
             }
 
             ComPtr<ID2D1SolidColorBrush> outerStroke;
-            rt->CreateSolidColorBrush(dark ? RgbaF(0x00, 0x00, 0x00, 0.45f) : RgbaF(0x11, 0x11, 0x14, 0.08f), &outerStroke);
-            if (outerStroke) rt->DrawRoundedRectangle(shape, outerStroke.Get(), 0.75f);
+            rt->CreateSolidColorBrush(highContrast ? ink : hasCustomPalette ? hairlineColor
+                : dark ? RgbaF(0x00, 0x00, 0x00, 0.45f) : RgbaF(0x11, 0x11, 0x14, 0.08f), &outerStroke);
+            if (outerStroke) rt->DrawRoundedRectangle(shape, outerStroke.Get(), highContrast ? 1.5f : 0.75f);
 
             D2D1_RECT_F innerRim = D2D1::RectF(
                 bodyD2d.left + 0.75f, bodyD2d.top + 0.75f,
@@ -873,7 +876,7 @@ namespace TransferHud
             rimStops[1].color = dark ? RgbaF(0xFF, 0xFF, 0xFF, 0.04f) : RgbaF(0xFF, 0xFF, 0xFF, 0.25f);
             ComPtr<ID2D1GradientStopCollection> rimColl;
             ComPtr<ID2D1LinearGradientBrush> rimBrush;
-            if (SUCCEEDED(rt->CreateGradientStopCollection(rimStops, 2, &rimColl))
+            if (!opaque && SUCCEEDED(rt->CreateGradientStopCollection(rimStops, 2, &rimColl))
                 && SUCCEEDED(rt->CreateLinearGradientBrush(
                     D2D1::LinearGradientBrushProperties(
                         D2D1::Point2F(innerRim.left, innerRim.top),
@@ -1012,9 +1015,9 @@ namespace TransferHud
         float const rowBottom = row.rowRect.bottom;
 
         // WCAG AA 语义文字色（与 UiTheme.h / macOS DesignSystem.swift 字节级对齐）
-        D2D1_COLOR_F const jadeText = dark ? RgbaF(0x2C, 0xC2, 0x8B, 1.0f) : RgbaF(0x0E, 0x6F, 0x4E, 1.0f);
-        D2D1_COLOR_F const emberText = dark ? RgbaF(0xFF, 0x7A, 0x52, 1.0f) : RgbaF(0xB3, 0x36, 0x06, 1.0f);
-        D2D1_COLOR_F const amberText = dark ? RgbaF(0xFB, 0xBF, 0x24, 1.0f) : RgbaF(0x9A, 0x52, 0x00, 1.0f);
+        D2D1_COLOR_F const jadeText = m_themePalette ? ArgbWithAlphaF(m_themePalette->positiveTextArgb, 1.0f) : dark ? RgbaF(0x2C, 0xC2, 0x8B, 1.0f) : RgbaF(0x0E, 0x6F, 0x4E, 1.0f);
+        D2D1_COLOR_F const emberText = m_themePalette ? ArgbWithAlphaF(m_themePalette->errorTextArgb, 1.0f) : dark ? RgbaF(0xFF, 0x7A, 0x52, 1.0f) : RgbaF(0xB3, 0x36, 0x06, 1.0f);
+        D2D1_COLOR_F const amberText = m_themePalette ? ArgbWithAlphaF(m_themePalette->warningTextArgb, 1.0f) : dark ? RgbaF(0xFB, 0xBF, 0x24, 1.0f) : RgbaF(0x9A, 0x52, 0x00, 1.0f);
 
         // 1. 左侧矢量图标（无 Emoji：方向箭头 / 完成勾 / 琥珀文件夹 / 失败叹号；暂停态切换静默钛灰）
         float const iconCx = rowLeft + 22.0f;
@@ -1035,6 +1038,11 @@ namespace TransferHud
                         ? RgbaF(0xD9, 0x48, 0x0F, dark ? 0.22f : 0.12f)
                         : (dark ? RgbaF(0xFF, 0xFF, 0xFF, isPaused ? 0.06f : 0.09f)
                                 : RgbaF(0x11, 0x11, 0x14, isPaused ? 0.045f : 0.06f))));
+            if (m_themePalette)
+            {
+                wellColor = accentColor;
+                wellColor.a = m_themePalette->highContrast ? 0.0f : (dark ? 0.16f : 0.08f);
+            }
             rt->CreateSolidColorBrush(wellColor, &wellBrush);
             if (wellBrush) rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(iconCx, iconCy), 11.0f, 11.0f), wellBrush.Get());
 
@@ -1315,19 +1323,29 @@ namespace TransferHud
         rt->CreateSolidColorBrush(trackBg, &trackBrush);
         if (trackBrush) rt->FillRoundedRectangle(D2D1::RoundedRect(trackRect, 2.0f, 2.0f), trackBrush.Get());
 
-        float frac = 0.0f;
-        if (isCompleted || isFailed) frac = 1.0f;
-        else if (!item.manifestFinal) frac = 0.28f;
-        else frac = std::clamp(static_cast<float>(item.percent) / 100.0f, 0.02f, 1.0f);
-
-        float const fillW = (barRight - barLeft) * frac;
-        D2D1_RECT_F const fillRect = D2D1::RectF(barLeft, barTop, barLeft + (std::max)(4.0f, fillW), barBottom);
+        // A segmented track indicates unknown length or verification, never a guessed percentage.
+        auto const progress = ProgressPercent(item);
+        bool const segmented = !progress && !isFailed;
+        float const frac = static_cast<float>(progress.value_or(0)) / 100.0f;
         ComPtr<ID2D1SolidColorBrush> fillBarBrush;
-        D2D1_COLOR_F const barColor = isFallbackNotice
+        D2D1_COLOR_F const barColor = isFallbackNotice || isVerifying
             ? amber
-            : (isFailed ? ember : (isPaused ? titanium : jade));
+            : (isFailed ? ember : (isPaused ? amber : (isCompleted || !m_themePalette ? jade : ink)));
         rt->CreateSolidColorBrush(barColor, &fillBarBrush);
-        if (fillBarBrush) rt->FillRoundedRectangle(D2D1::RoundedRect(fillRect, 2.0f, 2.0f), fillBarBrush.Get());
+        if (!fillBarBrush) return;
+        if (segmented)
+        {
+            for (float x = barLeft; x < barRight; x += 12.0f)
+            {
+                auto dash = D2D1::RectF(x, barTop, (std::min)(x + 7.0f, barRight), barBottom);
+                rt->FillRoundedRectangle(D2D1::RoundedRect(dash, 2.0f, 2.0f), fillBarBrush.Get());
+            }
+        }
+        else if (frac > 0)
+        {
+            auto fill = D2D1::RectF(barLeft, barTop, barLeft + (barRight - barLeft) * frac, barBottom);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(fill, 2.0f, 2.0f), fillBarBrush.Get());
+        }
     }
 } // namespace TransferHud
 

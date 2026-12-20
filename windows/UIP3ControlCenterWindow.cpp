@@ -20,8 +20,8 @@ using namespace winrt::Microsoft::UI::Xaml::Input;
 
 namespace
 {
-    constexpr double kControlCenterDefaultWidthDip = 780.0;
-    constexpr double kControlCenterDefaultHeightDip = 680.0;
+    constexpr double kControlCenterDefaultWidthDip = 1040.0;
+    constexpr double kControlCenterDefaultHeightDip = 760.0;
     constexpr double kControlCenterTitleBarDip = 32.0;
     constexpr double kControlCenterSidebarWidthDip = 224.0;
 
@@ -255,7 +255,8 @@ void UIP3ControlCenterWindow::BuildUi()
     backOpts.label = L"后退";
     backOpts.leadingGlyph = L"\uE72B";
     backOpts.variant = UIBase::Base02Variant::Outlined;
-    backOpts.minHeight = 30.0;
+    backOpts.iconOnly = true;
+    backOpts.tooltip = backOpts.label;
     backOpts.accessibleName = L"后退";
     backOpts.onClick = [this, alive = m_alive] {
         if (!alive || !*alive) return;
@@ -272,7 +273,8 @@ void UIP3ControlCenterWindow::BuildUi()
     fwdOpts.label = L"前进";
     fwdOpts.leadingGlyph = L"\uE72A";
     fwdOpts.variant = UIBase::Base02Variant::Outlined;
-    fwdOpts.minHeight = 30.0;
+    fwdOpts.iconOnly = true;
+    fwdOpts.tooltip = fwdOpts.label;
     fwdOpts.accessibleName = L"前进";
     fwdOpts.onClick = [this, alive = m_alive] {
         if (!alive || !*alive) return;
@@ -316,11 +318,19 @@ void UIP3ControlCenterWindow::BuildUi()
     navButtons.Children().Append(m_returnSourceBtn->Root());
     toolbarRow.Children().Append(navButtons);
 
+    m_pageTitle = TextBlock();
+    m_pageTitle.VerticalAlignment(VerticalAlignment::Center);
+    m_pageTitle.Margin(UIThemeWin::ToThickness(8.0, 0.0, 0.0, 0.0));
+    m_pageTitle.TextTrimming(TextTrimming::CharacterEllipsis);
+    Grid::SetColumn(m_pageTitle, 1);
+    toolbarRow.Children().Append(m_pageTitle);
+
     UIBase::Base02ButtonOptions refOpts{};
     refOpts.label = L"刷新状态";
     refOpts.leadingGlyph = L"\uE72C";
     refOpts.variant = UIBase::Base02Variant::Outlined;
-    refOpts.minHeight = 30.0;
+    refOpts.iconOnly = true;
+    refOpts.tooltip = refOpts.label;
     refOpts.accessibleName = L"刷新状态";
     refOpts.onClick = [this, alive = m_alive] {
         if (!alive || !*alive) return;
@@ -356,7 +366,7 @@ void UIP3ControlCenterWindow::BuildUi()
 
     m_sidebarStack = StackPanel();
     m_sidebarStack.Orientation(Orientation::Vertical);
-    m_sidebarStack.Spacing(10.0);
+    m_sidebarStack.Spacing(8.0);
     m_sidebarStack.Padding(UIThemeWin::ToThickness(12.0, 12.0, 12.0, 16.0));
     sidebarScroll.Content(m_sidebarStack);
     bodySplit.Children().Append(sidebarScroll);
@@ -367,7 +377,8 @@ void UIP3ControlCenterWindow::BuildUi()
     Grid::SetColumn(m_sidebarDivider, 1);
     bodySplit.Children().Append(m_sidebarDivider);
 
-    ScrollViewer contentScroll;
+    m_contentScroll = ScrollViewer();
+    auto const& contentScroll = m_contentScroll;
     contentScroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
     contentScroll.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);
     Grid::SetColumn(contentScroll, 2);
@@ -822,6 +833,7 @@ void UIP3ControlCenterWindow::ApplyThemeVisuals()
     if (m_airBackdrop)
     {
         LiquidGlass::ApplyAirBackdrop(m_airBackdrop, palette, false);
+        UIThemeWin::ApplyWindowMaterial(m_window, m_airBackdrop, snap);
     }
     if (m_windowTitleText)
     {
@@ -881,7 +893,7 @@ void UIP3ControlCenterWindow::RebuildSidebar(bool force)
     {
         StackPanel groupBox;
         groupBox.Orientation(Orientation::Vertical);
-        groupBox.Spacing(4.0);
+        groupBox.Spacing(2.0);
 
         TextBlock groupHdr;
         groupHdr.Text(winrt::hstring(UIP3Shell::NavGroupTitle(group)));
@@ -889,11 +901,19 @@ void UIP3ControlCenterWindow::RebuildSidebar(bool force)
         UIThemeWin::ApplyFontSpec(groupHdr, snap.tokens.typeCaption, scale);
         groupHdr.FontWeight(UIThemeWin::ToFontWeight(600));
         groupHdr.Foreground(UIThemeWin::ToBrush(snap.tokens.Color("color.secondary")));
-        groupBox.Children().Append(groupHdr);
+        auto const pages = UIP3Shell::PagesInGroup(group);
+        if (pages.size() > 1) groupBox.Children().Append(groupHdr);
 
-        for (auto const& item : UIP3Shell::PagesInGroup(group))
+        for (auto const& item : pages)
         {
             bool const isSelected = (item.page == activePage);
+            if (isSelected)
+            {
+                m_pageTitle.Text(winrt::hstring(item.title));
+                UIThemeWin::ApplyFontSpec(m_pageTitle, snap.tokens.typeTitle, scale);
+                m_pageTitle.FontSize(21.0 * scale);
+                m_pageTitle.Foreground(UIThemeWin::ToBrush(snap.tokens.Color("color.ink")));
+            }
             bool const migrated = m_callbacks.isPageMigrated
                 ? m_callbacks.isPageMigrated(item.page)
                 : false;
@@ -907,6 +927,7 @@ void UIP3ControlCenterWindow::RebuildSidebar(bool force)
                 ? UIBase::Base02Variant::Prominent
                 : UIBase::Base02Variant::Standard;
             btnOpts.selected = isSelected;
+            btnOpts.navigationRow = true;
             btnOpts.minHeight = 32.0;
             btnOpts.accessibleName = std::wstring(item.title);
             auto const targetPage = item.page;
@@ -1026,6 +1047,12 @@ void UIP3ControlCenterWindow::SwitchVisiblePage(UITransition::Page page, bool fo
         else if (m_lastVisiblePage == UITransition::Page::Home && m_homeCanvas)
         {
             m_homeCanvas->CancelInteraction();
+        }
+        // Same-page refreshes and theme changes preserve the reading position.
+        if (m_contentScroll)
+        {
+            auto const top = winrt::box_value(0.0).as<winrt::Windows::Foundation::IReference<double>>();
+            m_contentScroll.ChangeView(nullptr, top, nullptr, true);
         }
         m_lastVisiblePage = page;
     }
@@ -1327,10 +1354,9 @@ void UIP3ControlCenterWindow::RebuildHomePage()
     }
 
     UIBase::Base01GroupOptions dispGrpOpts{};
-    dispGrpOpts.title = L"桌面屏幕概览";
-    dispGrpOpts.subtitle = L"只读状态总览，点击任意屏幕跳转到对应详情页";
+    dispGrpOpts.title = L"显示器";
     m_homeGroups.push_back(UIBase::CreateBase01Group(snap, displaysList, std::move(dispGrpOpts)));
-    m_homePageHost.Children().Append(m_homeGroups.back().Root());
+    auto const displayCard = m_homeGroups.back().Root();
 
     // 1b. Layout-01 read-only proportional physical-mm canvas (Shell-06 overview: ZERO drag / nudge / commit)
     if (!m_homeCanvas)
@@ -1349,11 +1375,16 @@ void UIP3ControlCenterWindow::RebuildHomePage()
     m_homeCanvasSlot = Border();
     m_homeCanvasSlot.Child(m_homeCanvas->Root());
     UIBase::Base01GroupOptions canvasGrpOpts{};
-    canvasGrpOpts.title = L"屏幕排列概览";
-    canvasGrpOpts.subtitle = L"只读预览，点击屏幕前往排列与校准";
+    canvasGrpOpts.title = L"屏幕排列";
+    canvasGrpOpts.subtitle = L"选择屏幕调整位置或校准";
     canvasGrpOpts.accessibleName = L"屏幕排列只读概览";
     m_homeGroups.push_back(UIBase::CreateBase01Group(snap, m_homeCanvasSlot, std::move(canvasGrpOpts)));
-    m_homePageHost.Children().Append(m_homeGroups.back().Root());
+    // Keep the overview anchored on the physical arrangement. With no topology,
+    // lead with the actionable display list rather than an empty canvas.
+    auto const layoutCard = m_homeGroups.back().Root();
+    bool const hasLayout = m_state.unifiedDisplayCount > 0;
+    m_homePageHost.Children().Append(hasLayout ? layoutCard : displayCard);
+    m_homePageHost.Children().Append(hasLayout ? displayCard : layoutCard);
 
     // 2. Peer & Transfers read-only summary (static Base-09 + flat Base-11)
     StackPanel synergyList;
@@ -1441,7 +1472,7 @@ void UIP3ControlCenterWindow::RebuildHomePage()
 
     UIBase::Base03RowOptions seamRowOpts{};
     seamRowOpts.title = L"多屏排列与跨屏接缝";
-    seamRowOpts.summary = L"只读入口，点击前往排列与实屏校准";
+    seamRowOpts.summary = L"调整屏幕位置与跨屏接缝";
     seamRowOpts.iconGlyph = L"\uE7FB";
     seamRowOpts.mode = UIBase::Base03Mode::Navigable;
     seamRowOpts.showChevron = true;
@@ -1491,7 +1522,7 @@ void UIP3ControlCenterWindow::RebuildHomePage()
     std::wstring defaultAudio = UITransition::Text(m_state.audioOutputName);
     UIBase::Base03RowOptions audRowOpts{};
     audRowOpts.title = defaultAudio.empty() ? L"音频路由与输出" : defaultAudio;
-    audRowOpts.summary = L"只读摘要，点击前往音频协同设置";
+    audRowOpts.summary = L"管理输出设备与音频路由";
     audRowOpts.iconGlyph = L"\uE767";
     audRowOpts.mode = UIBase::Base03Mode::Navigable;
     audRowOpts.showChevron = true;
@@ -1658,31 +1689,31 @@ void UIP3ControlCenterWindow::RebuildThemePage()
 
     addVisRow(
         L"显示画面与控光",
-        L"控制面板内是否展示画面模式与局部控光模块（不停止后台服务）",
+        L"在屏幕页调节画面模式与局部控光",
         L"\uE790",
         state.moduleVisibility.showPictureControls,
         true,
         TrayProtocol::Command::SetShowPictureControls);
     addVisRow(
         L"显示物理屏幕卡片",
-        L"控制面板内是否展示物理屏幕摘要卡片",
+        L"在屏幕页查看显示器状态",
         L"\uE7F4",
         state.moduleVisibility.showDisplayCard,
         true,
         TrayProtocol::Command::SetShowDisplayCard);
     addVisRow(
         L"显示音频混音卡",
-        L"控制面板内是否展示跨设备音频混合器",
+        L"在音频页调节各设备的音量",
         L"\uE767",
         state.moduleVisibility.showAudioMixer,
         false,
         TrayProtocol::Command::SetShowAudioMixer);
 
     UIBase::Base01GroupOptions visGrpOpts{};
-    visGrpOpts.title = L"面板模块显示偏好";
-    visGrpOpts.subtitle = L"与托盘右键菜单共享同一份显示偏好，仅控制界面显隐";
+    visGrpOpts.title = L"快捷面板";
+    visGrpOpts.subtitle = L"隐藏快捷面板中的项目不会停止后台服务";
     m_themeGroups.push_back(UIBase::CreateBase01Group(snap, visList, std::move(visGrpOpts)));
-    m_themePageHost.Children().Append(m_themeGroups.back().Root());
+    auto const visibilityGroup = m_themeGroups.back().Root();
 
     // 2. Appearance & Theme Live Center
     StackPanel themeBody;
@@ -1759,8 +1790,10 @@ void UIP3ControlCenterWindow::RebuildThemePage()
         appRow.Spacing(6.0);
 
         TextBlock appCaption;
-        appCaption.Text(L"外观模式（" + AppearanceLabel(state.activeAppearance)
-            + L"，独立于主题；当前实际渲染：" + ResolvedModeLabel(snap.effectiveMode) + L"）");
+        std::wstring caption = L"外观 · " + AppearanceLabel(state.activeAppearance);
+        if (state.activeAppearance == UITheme::AppearanceMode::System)
+            caption += L"（当前为" + ResolvedModeLabel(snap.effectiveMode) + L"）";
+        appCaption.Text(winrt::hstring(caption));
         UIThemeWin::ApplyFontSpec(appCaption, snap.tokens.typeCaption, scale);
         appCaption.Foreground(UIThemeWin::ToBrush(snap.tokens.Color("color.secondary")));
         appRow.Children().Append(appCaption);
@@ -1778,6 +1811,7 @@ void UIP3ControlCenterWindow::RebuildThemePage()
         optOpts.selectedIds = { activeAppKey };
         optOpts.selectionMode = UIBase::Base05SelectionMode::Single;
         optOpts.accessibleName = L"外观模式选择";
+        optOpts.equalWidths = true;
         optOpts.onSelectionRequested = [this, alive = m_alive, activeThemeUtf8, live = state.liveSwitchingEnabled](
             std::string const& chosenId, bool desiredSelected)
         {
@@ -1803,9 +1837,24 @@ void UIP3ControlCenterWindow::RebuildThemePage()
     }
 
     // 2e. Theme Catalog Cards (Liquid Glass & Hybrid Neumorphism)
-    StackPanel catalogStack;
-    catalogStack.Orientation(Orientation::Vertical);
-    catalogStack.Spacing(10.0);
+    Grid catalogStack;
+    catalogStack.ColumnSpacing(12);
+    catalogStack.RowSpacing(12);
+    // Reflow at large text sizes and narrow widths without rebuilding the controls.
+    auto arrangeCards = [scale](Grid const& grid, double width) {
+        uint32_t const cols = width >= 620.0 * scale ? 2u : 1u;
+        if (grid.ColumnDefinitions().Size() == cols) return;
+        grid.ColumnDefinitions().Clear();
+        grid.RowDefinitions().Clear();
+        for (uint32_t i = 0; i < cols; ++i) AddCol(grid, GridUnitType::Star, 1);
+        for (uint32_t i = 0; i < grid.Children().Size(); ++i)
+        {
+            if (i % cols == 0) AddRow(grid, GridUnitType::Auto, 0);
+            auto card = grid.Children().GetAt(i).as<FrameworkElement>();
+            Grid::SetRow(card, i / cols);
+            Grid::SetColumn(card, i % cols);
+        }
+    };
 
     for (size_t i = 0; i < state.availableThemeIds.size(); ++i)
     {
@@ -1817,11 +1866,11 @@ void UIP3ControlCenterWindow::RebuildThemePage()
             || status == UIP3Shell::ThemeItemStatus::WaitingSafePoint);
 
         std::wstring const title = (tidW == UIP3Shell::kThemeLiquidGlass)
-            ? L"Liquid Glass（液态玻璃）"
-            : L"Hybrid Neumorphism（混合新拟态）";
+            ? L"Liquid Glass"
+            : L"混合新拟态";
         std::wstring const desc = (tidW == UIP3Shell::kThemeLiquidGlass)
-            ? L"通透轻盈的无彩色液态玻璃表面，支持降透明与高对比度自动回退。"
-            : L"不透明柔和哑光底板搭配交互控件轻微触感高光，进度条保持清晰平面。";
+            ? L"液态玻璃 · 通透的层次与柔和边缘"
+            : L"柔和的哑光表面与立体按键";
 
         std::wstring badgeValue = L"可用";
         UITheme::SemanticTone badgeTone = UITheme::SemanticTone::Neutral;
@@ -1836,7 +1885,7 @@ void UIP3ControlCenterWindow::RebuildThemePage()
             badgeTone = UITheme::SemanticTone::Warning;
             break;
         case UIP3Shell::ThemeItemStatus::WaitingSafePoint:
-            badgeValue = L"等待安全点";
+            badgeValue = L"当前操作结束后应用";
             badgeTone = UITheme::SemanticTone::Warning;
             break;
         case UIP3Shell::ThemeItemStatus::Failed:
@@ -1860,17 +1909,18 @@ void UIP3ControlCenterWindow::RebuildThemePage()
             isApplied ? snap.tokens.Color("color.focus") : snap.tokens.Color("color.line")));
         cardBorder.BorderThickness(UIThemeWin::ToThickness(isApplied ? 1.5 : 1.0));
 
-        Grid cardGrid;
-        AddCol(cardGrid, GridUnitType::Auto, 0.0);
-        AddCol(cardGrid, GridUnitType::Star, 1.0);
-        AddCol(cardGrid, GridUnitType::Auto, 0.0);
-        cardGrid.ColumnSpacing(14.0);
+        StackPanel cardGrid;
+        cardGrid.Spacing(10);
+        Grid cardHeader;
+        AddCol(cardHeader, GridUnitType::Auto, 0);
+        AddCol(cardHeader, GridUnitType::Star, 1);
+        cardHeader.ColumnSpacing(10);
 
         // Native resolved swatch schematic (zero desktop screenshots)
         auto const cardSnap = m_themeRuntime.ResolveCatalogPreviewSnapshot(tidUtf8, snap.effectiveMode);
         Border swatch = BuildThemeSwatchPreview(cardSnap);
         Grid::SetColumn(swatch, 0);
-        cardGrid.Children().Append(swatch);
+        cardHeader.Children().Append(swatch);
 
         // Middle metadata + status badge
         StackPanel infoCol;
@@ -1881,6 +1931,7 @@ void UIP3ControlCenterWindow::RebuildThemePage()
 
         TextBlock titleText;
         titleText.Text(winrt::hstring(title));
+        titleText.TextWrapping(TextWrapping::Wrap);
         UIThemeWin::ApplyFontSpec(titleText, snap.tokens.typeSection, scale);
         titleText.Foreground(UIThemeWin::ToBrush(snap.tokens.Color("color.ink")));
         infoCol.Children().Append(titleText);
@@ -1893,24 +1944,26 @@ void UIP3ControlCenterWindow::RebuildThemePage()
         infoCol.Children().Append(descText);
 
         UIBase::Base09ReadoutOptions tagOpts{};
-        tagOpts.label = L"状态";
-        tagOpts.value = badgeValue;
-        tagOpts.tone = badgeTone;
-        m_themeReadouts.push_back(UIBase::CreateBase09StatusReadout(snap, std::move(tagOpts)));
-        infoCol.Children().Append(m_themeReadouts.back().Root());
-        cardGrid.Children().Append(infoCol);
+        if (!isApplied && status != UIP3Shell::ThemeItemStatus::Available)
+        {
+            tagOpts.label = L"状态";
+            tagOpts.value = badgeValue;
+            tagOpts.tone = badgeTone;
+            m_themeReadouts.push_back(UIBase::CreateBase09StatusReadout(snap, std::move(tagOpts)));
+            infoCol.Children().Append(m_themeReadouts.back().Root());
+        }
+        cardHeader.Children().Append(infoCol);
 
-        // Right action column: One-click Apply (no confirmation, no-op if applied) + Isolated Preview
+        // Keep the visible buttons and thumbnail on the same apply path.
         StackPanel btnCol;
-        btnCol.Orientation(Orientation::Vertical);
-        btnCol.Spacing(6.0);
-        btnCol.VerticalAlignment(VerticalAlignment::Center);
-        Grid::SetColumn(btnCol, 2);
+        btnCol.Orientation(Orientation::Horizontal);
+        btnCol.Spacing(8.0);
 
         UIBase::Base02ButtonOptions applyOpts{};
         applyOpts.label = isApplied ? L"当前生效" : (isBusy ? L"切换中" : L"应用主题");
         applyOpts.variant = isApplied ? UIBase::Base02Variant::Standard : UIBase::Base02Variant::Prominent;
-        applyOpts.enabled = state.liveSwitchingEnabled && !isApplied && !isBusy;
+        applyOpts.enabled = state.liveSwitchingEnabled && !isApplied && !isBusy
+            && status != UIP3Shell::ThemeItemStatus::Unavailable;
         applyOpts.selected = isApplied;
         applyOpts.busy = isBusy;
         applyOpts.minHeight = 32.0;
@@ -1927,6 +1980,15 @@ void UIP3ControlCenterWindow::RebuildThemePage()
             }
             SwitchVisiblePage(UITransition::Page::Theme, true);
         };
+        if (applyOpts.enabled)
+        {
+            auto pick = UIBase::Detail::ActionTarget(cardHeader);
+            pick.UseSystemFocusVisuals(true);
+            Automation::AutomationProperties::SetName(pick, winrt::hstring(applyOpts.accessibleName));
+            pick.Click([apply = applyOpts.onClick](auto const&, auto const&) { apply(); });
+            cardGrid.Children().Append(pick);
+        }
+        else cardGrid.Children().Append(cardHeader);
         m_themeButtons.push_back(UIBase::CreateBase02ActionButton(snap, std::move(applyOpts)));
         btnCol.Children().Append(m_themeButtons.back().Root());
 
@@ -1950,6 +2012,10 @@ void UIP3ControlCenterWindow::RebuildThemePage()
         cardBorder.Child(cardGrid);
         catalogStack.Children().Append(cardBorder);
     }
+    arrangeCards(catalogStack, m_themePageHost.ActualWidth());
+    catalogStack.SizeChanged([arrangeCards](auto const& sender, SizeChangedEventArgs const& args) {
+        arrangeCards(sender.template as<Grid>(), args.NewSize().Width);
+    });
     themeBody.Children().Append(catalogStack);
 
     // 2f. Isolated Preview Panel (renders strictly with runtime.PreviewSnapshot(); zero writes/IPC)
@@ -1982,13 +2048,13 @@ void UIP3ControlCenterWindow::RebuildThemePage()
             pvTitleCol.Orientation(Orientation::Vertical);
             pvTitleCol.Spacing(2.0);
             TextBlock pvTitle;
-            pvTitle.Text(winrt::hstring(L"隔离预览：" + state.previewState.displayName + L" (" + state.previewState.version + L")"));
+            pvTitle.Text(winrt::hstring(L"主题预览 · " + state.previewState.displayName + L" (" + state.previewState.version + L")"));
             UIThemeWin::ApplyFontSpec(pvTitle, pvSnap.tokens.typeSection, pvScale);
             pvTitle.Foreground(UIThemeWin::ToBrush(pvSnap.tokens.Color("color.ink")));
             pvTitleCol.Children().Append(pvTitle);
 
             TextBlock pvSub;
-            pvSub.Text(L"以下为本地固定示例控件，无真实设备操作，关闭后不写入任何配置。");
+            pvSub.Text(L"预览使用示例数据，不会更改设备或偏好设置。");
             pvSub.TextWrapping(TextWrapping::Wrap);
             UIThemeWin::ApplyFontSpec(pvSub, pvSnap.tokens.typeCaption, pvScale);
             pvSub.Foreground(UIThemeWin::ToBrush(pvSnap.tokens.Color("color.secondary")));
@@ -2072,7 +2138,7 @@ void UIP3ControlCenterWindow::RebuildThemePage()
 
             // Sample strictly flat Base-11 progress indicator
             UIBase::Base11ProgressOptions sampleProgOpts{};
-            sampleProgOpts.label = L"示例扁平进度条（严格无凹凸阴影）";
+            sampleProgOpts.label = L"文件传输";
             sampleProgOpts.stage = UIBase::Base11Stage::Determinate;
             sampleProgOpts.completed = m_previewSampleSliderVal;
             sampleProgOpts.total = 100.0;
@@ -2081,7 +2147,7 @@ void UIP3ControlCenterWindow::RebuildThemePage()
             sampleCardBody.Children().Append(m_themePreviewProgress.back().Root());
 
             UIBase::Base01GroupOptions sampleGrpOpts{};
-            sampleGrpOpts.title = L"示例卡片（本地固定样例）";
+            sampleGrpOpts.title = L"交互预览";
             m_themeGroups.push_back(UIBase::CreateBase01Group(pvSnap, sampleCardBody, std::move(sampleGrpOpts)));
             pvStack.Children().Append(m_themeGroups.back().Root());
 
@@ -2132,7 +2198,7 @@ void UIP3ControlCenterWindow::RebuildThemePage()
 
             pvStack.Children().Append(pvActions);
             previewShell.Child(pvStack);
-            themeBody.Children().Append(previewShell);
+            themeBody.Children().InsertAt(0, previewShell);
         }
     }
 
@@ -2173,20 +2239,21 @@ void UIP3ControlCenterWindow::RebuildThemePage()
         UIBase::Base10NoticeOptions lockOpts{};
         lockOpts.kind = UIBase::Base10NoticeKind::Restricted;
         lockOpts.title = state.isPreviewInjected
-            ? L"环境变量只读预览模式已锁定主题切换"
-            : L"正在等待托盘宿主同步实时主题能力";
+            ? L"当前为只读预览"
+            : L"正在同步主题设置";
         lockOpts.reason = state.isPreviewInjected
-            ? L"当前由 MIDISPLAY_UI_THEME_ID / MIDISPLAY_UI_APPEARANCE 覆盖展示，移除环境变量后即可恢复实时切换与持久化。"
-            : L"实时切换需与托盘宿主完成 P5 主题握手，期间仍可使用「预览」体验主题效果。";
+            ? L"本次启动指定了预览外观。移除启动时的主题或明暗模式覆盖设置并重启后，即可保存更改。"
+            : L"暂时无法应用主题，请稍后重试。你仍可预览主题。";
         m_themeNotices.push_back(UIBase::CreateBase10InlineNotice(snap, std::move(lockOpts)));
         themeBody.Children().Append(m_themeNotices.back().Root());
     }
 
     UIBase::Base01GroupOptions themeGrpOpts{};
-    themeGrpOpts.title = L"外观与主题中心";
-    themeGrpOpts.subtitle = L"支持双主题实时热切换与隔离预览；偏好仅由托盘宿主统一落盘";
+    themeGrpOpts.title = L"界面主题";
+    themeGrpOpts.subtitle = L"选择一种风格，应用到本机所有窗口";
     m_themeGroups.push_back(UIBase::CreateBase01Group(snap, themeBody, std::move(themeGrpOpts)));
     m_themePageHost.Children().Append(m_themeGroups.back().Root());
+    m_themePageHost.Children().Append(visibilityGroup);
 }
 
 void UIP3ControlCenterWindow::AnnounceThemeIfUpdated()
@@ -2322,8 +2389,8 @@ void UIP3ControlCenterWindow::ConfigureWindowSize(bool center)
     {
         double const maxW = static_cast<double>(monitor.rcWork.right - monitor.rcWork.left) / scale - 32.0;
         double const maxH = static_cast<double>(monitor.rcWork.bottom - monitor.rcWork.top) / scale - 32.0;
-        if (maxW >= 640.0) wDip = (std::min)(wDip, maxW);
-        if (maxH >= 500.0) hDip = (std::min)(hDip, maxH);
+        if (maxW > 0.0) wDip = (std::min)(wDip, maxW);
+        if (maxH > 0.0) hDip = (std::min)(hDip, maxH);
     }
 
     m_appWindow.ResizeClient({

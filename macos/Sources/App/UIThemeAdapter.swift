@@ -497,8 +497,19 @@ struct UIThemeAirBackdrop: View {
 
     var body: some View {
         let p = theme.palette
+        let useMaterial = p.allowsNativeGlass && !p.isHybridNeumorphism && p.materialFloating != .solid
         ZStack {
-            if p.isHybridNeumorphism || p.isHighContrast || p.reduceTransparency || p.isEmergencyFallback {
+            if useMaterial {
+                Rectangle().fill(.ultraThinMaterial)
+            }
+            tint(p).opacity(useMaterial ? 0.68 : 1)
+        }
+        .allowsHitTesting(false)
+    }
+
+    private func tint(_ p: UIThemePaletteBridge) -> some View {
+        ZStack {
+            if p.isHybridNeumorphism || !p.allowsNativeGlass || p.materialFloating == .solid {
                 p.canvas
             } else if #available(macOS 15.0, *) {
                 MeshGradient(

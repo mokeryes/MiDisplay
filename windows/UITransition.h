@@ -20,7 +20,7 @@ namespace UITransition
     inline constexpr std::array<unsigned, 15> Batches{ 0,1,2,3,4,5,5,6,6,0,7,7,7,7,7 };
     inline constexpr std::array<unsigned, 8> Required{ 1,3,7,11,31,43,75,223 };
 
-    inline Pane Legacy(Page page)
+    inline constexpr Pane Legacy(Page page)
     {
         switch (page)
         {

@@ -299,7 +299,7 @@ struct UIP4ClipboardPage::Impl
 
         UIBase::Base01GroupOptions grpOpts{};
         grpOpts.title = L"\u526A\u8D34\u677F\u5171\u4EAB\u603B\u5F00\u5173";
-        grpOpts.subtitle = L"\u4E0E\u300C\u6587\u4EF6\u4F20\u8F93\u300D\u9875\u5171\u4EAB\u540C\u4E00\u5F00\u5173\uFF0C\u4E0D\u62C6\u5206\u72EC\u7ACB\u63A7\u5236";
+        grpOpts.subtitle = L"同时控制剪贴板和跨机文件共享";
         toggleGroup = std::make_unique<UIBase::Base01Group>(
             UIBase::CreateBase01Group(snap, body, std::move(grpOpts)));
 
@@ -499,7 +499,7 @@ struct UIP4FilesPage::Impl
         }
         if (!ok)
         {
-            guardFeedbackText = L"\u8BE5\u4F20\u8F93\u4EFB\u52A1\u6240\u5C5E\u4E3B\u673A\u6216\u69FD\u4F4D\u72B6\u6001\u5DF2\u53D8\u66F4\uFF0C\u5DF2\u62E6\u622A\u8FC7\u671F\u64CD\u4F5C\u3002";
+            guardFeedbackText = L"传输任务已变更，请刷新后重试。";
             Rebuild(true);
         }
         else if (!guardFeedbackText.empty())
@@ -584,14 +584,14 @@ struct UIP4FilesPage::Impl
             rowOpts.title = policy.sharedEnabled
                 ? L"\u526A\u8D34\u677F\u4E0E\u6587\u4EF6\u5171\u4EAB\uFF1A\u5DF2\u5F00\u542F"
                 : L"\u526A\u8D34\u677F\u4E0E\u6587\u4EF6\u5171\u4EAB\uFF1A\u5DF2\u5173\u95ED";
-            rowOpts.summary = policy.scopeDescription + L"\uFF08\u6B64\u5904\u4E3A\u53EA\u8BFB\u72B6\u6001\u5361\uFF0C\u4E0D\u62C6\u5206\u7B2C\u4E8C\u5F00\u5173\uFF09";
+            rowOpts.summary = policy.scopeDescription;
             rowOpts.iconGlyph = L"\uE77F";
             rowOpts.mode = UIBase::Base03Mode::ReadOnly;
             rowOpts.trailingControl = buttons.back().Root();
             rows.push_back(UIBase::CreateBase03SettingsRow(snap, std::move(rowOpts)));
 
             UIBase::Base01GroupOptions grpOpts{};
-            grpOpts.title = L"\u5171\u4EAB\u5F00\u5173\u72B6\u6001\uFF08\u53EA\u8BFB\uFF09";
+            grpOpts.title = L"共享设置";
             groups.push_back(UIBase::CreateBase01Group(snap, rows.back().Root(), std::move(grpOpts)));
             sharePolicyHost.Child(groups.back().Root());
         }
@@ -641,7 +641,7 @@ struct UIP4FilesPage::Impl
             {
                 UIBase::Base10NoticeOptions guardNote{};
                 guardNote.kind = UIBase::Base10NoticeKind::Offline;
-                guardNote.title = L"\u5DF2\u963B\u6B62\u8DE8\u4E3B\u673A/\u8FC7\u671F\u69FD\u4F4D\u64CD\u4F5C";
+                guardNote.title = L"任务已变更，操作未执行";
                 guardNote.reason = guardFeedbackText;
                 guardNote.actionLabel = L"\u77E5\u9053\u4E86";
                 guardNote.onAction = [this, alive = aliveFlag] {
@@ -776,7 +776,7 @@ struct UIP4FilesPage::Impl
 
             UIBase::Base01GroupOptions grpOpts{};
             grpOpts.title = L"\u5E76\u884C\u4F20\u8F93\u4EFB\u52A1\u961F\u5217"; // 并行传输任务队列
-            grpOpts.subtitle = L"\u6240\u6709\u9010\u9879\u64CD\u4F5C\u5747\u7ECF\u4E3B\u673A\u4EE3\u9645\u4E0E\u69FD\u4F4D\u6821\u9A8C\uFF0C\u5173\u95ED\u60AC\u6D6E\u80F6\u56CA\u4E0D\u4F1A\u4E2D\u6B62\u540E\u53F0\u4F20\u8F93";
+            grpOpts.subtitle = L"关闭传输浮层后，文件仍会继续传输";
             groups.push_back(UIBase::CreateBase01Group(snap, queueBody, std::move(grpOpts)));
             transferQueueHost.Child(groups.back().Root());
         }
@@ -838,7 +838,7 @@ struct UIP4FilesPage::Impl
 
             UIBase::Base01GroupOptions dirGrp{};
             dirGrp.title = L"\u63A5\u6536\u4F4D\u7F6E"; // 接收位置
-            dirGrp.subtitle = L"\u7528\u4E8E\u4E00\u952E\u7C98\u8D34\u81F3\u9ED8\u8BA4\u76EE\u5F55\uFF0C\u4EE5\u53CA\u8DE8\u673A\u62D6\u653E\u843D\u70B9\u4E0D\u53EF\u5199\u65F6\u7684\u81EA\u52A8\u56DE\u9000";
+            dirGrp.subtitle = L"文件默认保存在此处。拖放位置不可写时也会使用此目录。";
             groups.push_back(UIBase::CreateBase01Group(snap, rows.back().Root(), std::move(dirGrp)));
             receiveDirHost.Child(groups.back().Root());
         }
@@ -849,7 +849,7 @@ struct UIP4FilesPage::Impl
         {
             UIBase::Base03RowOptions dragRow{};
             dragRow.title = L"\u8DE8\u673A\u62D6\u653E\u72EC\u7ACB\u901A\u9053"; // 跨机拖放独立通道
-            dragRow.summary = L"\u8DE8\u673A\u62D6\u653E\u4F7F\u7528\u72EC\u7ACB\u6388\u6743\u4EE4\u724C\uFF0C\u4E0D\u8986\u5199\u666E\u901A\u526A\u8D34\u677F\uFF1B\u82E5\u91CA\u653E\u5728\u975E\u6587\u4EF6\u7CFB\u7EDF\u7A97\u53E3\uFF0C\u5C06\u81EA\u52A8\u56DE\u9000\u4FDD\u5B58\u81F3\u9ED8\u8BA4\u63A5\u6536\u76EE\u5F55\u5E76\u7ED9\u51FA\u63D0\u793A\u3002";
+            dragRow.summary = L"跨机拖放不会覆盖剪贴板。拖到不支持文件的窗口时，文件会保存到默认接收目录。";
             dragRow.iconGlyph = L"\uE8B0";
             dragRow.mode = UIBase::Base03Mode::ReadOnly;
             rows.push_back(UIBase::CreateBase03SettingsRow(snap, std::move(dragRow)));

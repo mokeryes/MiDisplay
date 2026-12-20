@@ -972,7 +972,7 @@ struct UIP4AudioSummaryCard: View {
                         title: "在快捷面板显示音频卡片",
                         summary: state.showAudioMixerInPanel
                             ? "已开启 · 快捷面板「屏幕」页与显示器控制已收起重复的显示器硬件音量滑杆"
-                            : "已隐藏 · 后台音频会话继续运行，并已立即恢复支持音频的显示器硬件音量滑杆（D05）",
+                            : "已隐藏 · 音频仍在运行，显示器音量可在屏幕页调节",
                         systemImage: "slider.horizontal.3"
                     ) {
                         UIBaseToggle(
@@ -1003,7 +1003,7 @@ struct UIP4AudioHiddenRecoveryCard: View {
 
         UIBaseGroup(
             title: "音频卡片已隐藏",
-            subtitle: "后台音频会话保持运行，显示器硬件音量（D05）已恢复显示"
+            subtitle: "音频仍在运行，显示器音量可在屏幕页调节"
         ) {
             VStack(alignment: .leading, spacing: p.spaceRow) {
                 UIBaseInlineNotice(
@@ -1530,7 +1530,7 @@ struct UIP4AudioMatrixView: View {
                         Text("输出设备 \\ 音源主机")
                             .font(p.snapshot.common.typeCaption.swiftUIFont(sizeOverride: 11, weightOverride: .semibold))
                             .foregroundStyle(p.secondary)
-                        Text("按稳定设备 ID 派发")
+                        Text("仅调节所选设备")
                             .font(p.snapshot.common.typeCaption.swiftUIFont(sizeOverride: 10, weightOverride: .regular))
                             .foregroundStyle(p.muted)
                     }
@@ -2439,7 +2439,7 @@ struct UIP4AudioMicSection: View {
                 ? "实际采集中 · \(selectedName) · \(sendingSummary)"
                 : (captureState.hasSelectionWithoutCapture
                     ? "已选「\(selectedName)」但当前未采集（静音、缺少虚拟麦克风或无在线接收端）"
-                    : "选择输入麦克风并按稳定主机 ID 授权发送"),
+                    : "选择麦克风和接收电脑"),
             isCollapsible: true,
             isExpanded: Binding(
                 get: { coordinator.micExpanded },
@@ -2570,7 +2570,7 @@ struct UIP4AudioMicSection: View {
                 // 4. Multi-Select Receiver Hosts Bound Strictly by Stable hostId (G03)
                 if !coordinator.hosts.isEmpty || !reconciliation.offlineSuspendedHostIds.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("发送目标主机（多选 · 按稳定主机 ID 绑定，离线自动暂停且不改派）")
+                        Text("接收麦克风的电脑（可多选，离线时暂停发送）")
                             .font(p.captionFont)
                             .foregroundStyle(p.secondary)
 
@@ -2619,7 +2619,7 @@ struct UIP4AudioMicSection: View {
                             UIBaseInlineNotice(
                                 kind: .offline,
                                 title: "部分目标离线（已暂停发送，不自动改派）",
-                                reason: "离线接收目标：\(offlineNames)。已保留按稳定主机 ID 绑定的发送授权，重连后自动恢复，不会改派给其他主机。"
+                                reason: "离线接收目标：\(offlineNames)。已保留这些电脑的接收授权，重连后自动恢复，不会改派给其他主机。"
                             )
                         }
                     }
@@ -2693,7 +2693,7 @@ struct UIP4AudioPreferencesCard: View {
 
         UIBaseGroup(
             title: "音频偏好与硬件检测",
-            subtitle: "自动回声消除（A12）、虚拟麦克风驱动检测（A13）与音量键接管（A14）"
+            subtitle: "回声消除、虚拟麦克风驱动和音量键设置"
         ) {
             VStack(alignment: .leading, spacing: p.spaceRow) {
                 // 1. A12: AEC (Preference Toggle vs Real-Time Running Badge)

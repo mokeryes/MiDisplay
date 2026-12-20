@@ -287,7 +287,7 @@ struct UIP4KeysSettingsPage: View {
             ) {
                 VStack(spacing: p.spaceInline) {
                     UIBaseSettingsRow(
-                        title: "键鼠共享切换快捷键（K02）",
+                        title: "键鼠共享快捷键",
                         summary: "当前：\(state.softKvm.toggleHotkey.displayString) · 前往「键鼠共享」录制或还原默认快捷键",
                         systemImage: "cursorarrow.and.square.on.square.dashed",
                         isNavigable: true,
@@ -300,7 +300,7 @@ struct UIP4KeysSettingsPage: View {
                     )
 
                     UIBaseSettingsRow(
-                        title: "键盘音量键接管与 Option 兜底（A14）",
+                        title: "音量键与 Option 组合键",
                         summary: state.captureVolumeKeys
                             ? "已开启音量键接管 · 按住 Option 键可随时调整系统音量"
                             : "当前未接管音量键 · 前往「输入与输出」开启与配置",
@@ -785,13 +785,13 @@ struct UIP4UpdatesSettingsPage: View {
             ) {
                 VStack(spacing: p.spaceInline) {
                     UIBaseSettingsRow(
-                        title: "SHA-256 与代码签名双重校验（S09）",
+                        title: "SHA-256 与代码签名双重校验",
                         summary: "下载完成仅表示传输结束，进入安装前必经 SHA-256 哈希核验与 codesign --verify --deep --strict 严格签名校验。",
                         systemImage: "checkmark.seal"
                     )
 
                     UIBaseSettingsRow(
-                        title: "签名退化保护确认（S10）",
+                        title: "签名变更提醒",
                         summary: "若检测到新版从稳定证书退化为临时签名（ad-hoc）或更换证书，系统将弹出原生确认框提示辅助功能权限影响。",
                         systemImage: "exclamationmark.shield"
                     )
@@ -963,8 +963,8 @@ struct UIP4LogsDiagnosticsPage: View {
         VStack(alignment: .leading, spacing: p.spaceSection) {
             // Section 1: S11 Diagnostic Log Management (Export / Open Dir / Verbose Toggle / Two-Step Clear)
             UIBaseGroup(
-                title: "诊断与日志管理（S11）",
-                subtitle: "自动轮转并脱敏敏感信息 · 独立于显示器兼容报告（D27）"
+                title: "诊断与日志",
+                subtitle: "自动归档日志并隐藏敏感信息"
             ) {
                 VStack(alignment: .leading, spacing: p.spaceRow) {
                     HStack(spacing: p.spaceRow) {

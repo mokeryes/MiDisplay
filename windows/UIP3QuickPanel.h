@@ -152,7 +152,6 @@ private:
     winrt::Microsoft::UI::Xaml::Controls::Border m_footerBorder{ nullptr };
 
     // Header widgets
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_eyebrowText{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_titleText{ nullptr };
     std::unique_ptr<UIBase::Base02Button> m_refreshBtn;
     std::unique_ptr<UIBase::Base02Button> m_controlCenterBtn;
@@ -200,6 +199,7 @@ private:
 
     // Display-03: picture mode / local dimming (Smart only)
     std::unique_ptr<UIBase::Base01Group> m_pictureGroup;
+    bool m_pictureExpanded{ false };
     std::unique_ptr<UIBase::Base05OptionGroup> m_pictureModeGroup;
     std::unique_ptr<UIBase::Base05OptionGroup> m_dimmingGroup;
     winrt::Microsoft::UI::Xaml::Controls::Border m_pictureHost{ nullptr };

@@ -716,6 +716,25 @@ namespace
         running.totalBytes = 4096u;
         running.bytesDone = 2048u;
         running.percent = 50;
+        REQUIRE(ProgressPercent(running) == 50);
+        {
+            auto sample = running;
+            sample.manifestFinal = false;
+            REQUIRE(!ProgressPercent(sample));
+            sample.manifestFinal = true;
+            sample.percent = 0;
+            REQUIRE(ProgressPercent(sample) == 0);
+            sample.bytesDone = sample.totalBytes;
+            sample.percent = 100;
+            REQUIRE(!ProgressPercent(sample)); // verifying
+            sample.phase = Phase::Failed;
+            sample.percent = 37;
+            REQUIRE(ProgressPercent(sample) == 37);
+            sample.manifestFinal = false;
+            REQUIRE(!ProgressPercent(sample));
+            sample.phase = Phase::Completed;
+            REQUIRE(ProgressPercent(sample) == 100);
+        }
 
         CapsuleModel paused{};
         paused.visible = true;

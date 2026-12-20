@@ -120,7 +120,7 @@ namespace
             if (needUninit) ::CoUninitialize();
         };
 
-        Microsoft::WRL::ComPtr<IFileSaveDialog> dialog;
+        ::Microsoft::WRL::ComPtr<IFileSaveDialog> dialog;
         HRESULT hr = ::CoCreateInstance(
             CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog));
         if (FAILED(hr) || !dialog)
@@ -163,7 +163,7 @@ namespace
             return res;
         }
 
-        Microsoft::WRL::ComPtr<IShellItem> item;
+        ::Microsoft::WRL::ComPtr<IShellItem> item;
         hr = dialog->GetResult(&item);
         if (FAILED(hr) || !item)
         {
@@ -331,7 +331,7 @@ struct UIP4StartupPage::Impl
 
         UIBase::Base03RowOptions loginRow{};
         loginRow.title = L"\u767B\u5F55\u65F6\u81EA\u52A8\u542F\u52A8";
-        loginRow.summary = L"\u5199\u5165\u540E\u5B9E\u65F6\u56DE\u8BFB Windows \u542F\u52A8\u9879\u4F5C\u4E3A\u6743\u5A01\u72B6\u6001";
+        loginRow.summary = L"登录 Windows 时自动运行 MiDisplay";
         loginRow.iconGlyph = L"\uE7E8";
         loginRow.mode = UIBase::Base03Mode::ReadOnly;
         loginRow.showSeparator = true;
@@ -776,7 +776,7 @@ struct UIP4KeysPage::Impl
 
             UIBase::Base01GroupOptions grpOpts{};
             grpOpts.title = L"\u4EAE\u5EA6\u5FEB\u6377\u952E\u5F55\u5236 (Windows)";
-            grpOpts.subtitle = L"\u4E0E\u8DE8\u5C4F\u952E\u9F20\u70ED\u952E (K02) \u5B8C\u5168\u9694\u79BB\uFF1B\u5355\u6B21 Esc \u53D6\u6D88\u5F55\u5236\u4FDD\u7559\u65E7\u503C\uFF0C\u4E0D\u622A\u65AD\u4E09\u8FDE Esc \u7D27\u6025\u6536\u56DE";
+            grpOpts.subtitle = L"按 Esc 取消录制并保留原快捷键，快速连按三次 Esc 紧急收回键鼠";
             recorderGroup = std::make_unique<UIBase::Base01Group>(
                 UIBase::CreateBase01Group(snap, body, std::move(grpOpts)));
 
@@ -801,7 +801,7 @@ struct UIP4KeysPage::Impl
             body.Children().Append(screenOffRows.back().Root());
 
             UIBase::Base01GroupOptions grpOpts{};
-            grpOpts.title = L"\u4EAE\u5EA6\u952E\u957F\u6309\u8F6F\u7184\u5C4F\uFF08S06\uFF09";
+            grpOpts.title = L"长按亮度键熄屏";
             screenOffGroup = std::make_unique<UIBase::Base01Group>(
                 UIBase::CreateBase01Group(snap, body, std::move(grpOpts)));
 
@@ -817,7 +817,7 @@ struct UIP4KeysPage::Impl
             body.Spacing(4.0);
 
             UIBase::Base03RowOptions kvmLink{};
-            kvmLink.title = L"\u8DE8\u5C4F\u952E\u9F20\u5207\u6362\u5FEB\u6377\u952E (K02)";
+            kvmLink.title = L"键鼠共享快捷键";
             kvmLink.summary = L"\u524D\u5F80\u300C\u952E\u9F20\u5171\u4EAB\u300D\u9875\u914D\u7F6E\u8DE8\u5C4F\u5F00\u5173\u70ED\u952E\u4E0E\u6309\u952E\u6620\u5C04";
             kvmLink.iconGlyph = L"\uE8AB";
             kvmLink.mode = UIBase::Base03Mode::Navigable;
@@ -832,7 +832,7 @@ struct UIP4KeysPage::Impl
             body.Children().Append(linkRows.back().Root());
 
             UIBase::Base03RowOptions volLink{};
-            volLink.title = L"\u952E\u76D8\u97F3\u91CF\u952E\u63A5\u7BA1 (A14)";
+            volLink.title = L"音量键控制";
             volLink.summary = L"\u524D\u5F80\u300C\u8F93\u5165\u4E0E\u8F93\u51FA\u300D\u9875\u7BA1\u7406\u7CFB\u7EDF\u97F3\u91CF\u952E\u63A5\u7BA1\u5F00\u5173";
             volLink.iconGlyph = L"\uE767";
             volLink.mode = UIBase::Base03Mode::Navigable;
@@ -871,7 +871,7 @@ struct UIP4KeysPage::Impl
         }
         auto const res = P4A::ResolveBrightnessTarget(guard.Config().brightnessTarget, onlineIds);
         bool const show = (res.mode == Hotkeys::ControlTargetMode::FixedMonitor);
-        std::wstring const sig = (show ? L"1|" : L"0|")
+        std::wstring const sig = std::wstring(show ? L"1|" : L"0|")
             + (res.isTargetOffline ? L"off|" : L"on|")
             + Util::Utf8ToWide(res.configuredMonitorId)
             + L"|" + std::to_wstring(snap.sequence);
@@ -1179,8 +1179,8 @@ struct UIP4PermissionsPage::Impl
             body.Children().Append(btnRow);
 
             UIBase::Base01GroupOptions grpOpts{};
-            grpOpts.title = L"Windows \u9632\u706B\u5899\u534F\u540C\u7AEF\u53E3 (N08)";
-            grpOpts.subtitle = L"\u4E0E\u300C\u8BBE\u5907\u4E0E\u8FDE\u63A5\u300D\u9875\u5171\u4EAB\u540C\u6E90\u72B6\u6001\u5FEB\u7167\uFF0C\u4EC5\u6309\u9700\u7533\u8BF7\u6388\u6743";
+            grpOpts.title = L"Windows 防火墙";
+            grpOpts.subtitle = L"允许已配对的电脑通过局域网连接";
             groups.push_back(UIBase::CreateBase01Group(snap, body, std::move(grpOpts)));
             firewallHost.Child(groups.back().Root());
         }
@@ -1280,8 +1280,8 @@ struct UIP4PermissionsPage::Impl
             body.Children().Append(btnRow);
 
             UIBase::Base01GroupOptions grpOpts{};
-            grpOpts.title = L"\u63D0\u5347\u6743\u9650\u8F93\u5165\u670D\u52A1 (K06)";
-            grpOpts.subtitle = L"\u4E0E\u300C\u952E\u9F20\u5171\u4EAB\u300D\u9875\u5171\u4EAB\u540C\u6E90\u72B6\u6001\u5FEB\u7167\uFF1B\u62D2\u7EDD UAC \u7EDD\u4E0D\u62A5\u544A\u6210\u529F";
+            grpOpts.title = L"管理员输入服务";
+            grpOpts.subtitle = L"控制以管理员身份运行的窗口时需要提升权限";
             groups.push_back(UIBase::CreateBase01Group(snap, body, std::move(grpOpts)));
             inputServiceHost.Child(groups.back().Root());
         }
@@ -1517,7 +1517,7 @@ struct UIP4UpdatesPage::Impl
         UIBase::Base09ReadoutOptions verRo{};
         verRo.label = L"\u5F53\u524D\u7248\u672C";
         verRo.value = L"v" + model.CurrentVersion();
-        verRo.reason = L"\u514D\u5378\u8F7D\u8986\u76D6\u5347\u7EA7\uFF1ASHA-256 \u5F3A\u6821\u9A8C\uFF0C\u5B89\u88C5\u524D\u4F18\u96C5\u6062\u590D\u8F6F\u65AD\u5F00\u5C4F\u5E55\u5E76\u81EA\u52A8\u91CD\u542F";
+        verRo.reason = L"安装前会校验更新包并恢复已关闭的屏幕，完成后自动重启 MiDisplay";
         verRo.tone = (phase == P4A::UpdatePhase::UpToDate)
             ? UITheme::SemanticTone::Positive
             : UITheme::SemanticTone::Neutral;
@@ -1714,7 +1714,7 @@ struct UIP4UpdatesPage::Impl
 
         UIBase::Base01GroupOptions grpOpts{};
         grpOpts.title = L"\u8F6F\u4EF6\u66F4\u65B0";
-        grpOpts.subtitle = L"\u4E0B\u8F7D\u8FDB\u5EA6\u4E0E SHA-256 \u6821\u9A8C\u4E25\u683C\u5206\u9636\u6BB5\u5C55\u793A\uFF0C\u8FDB\u5EA6\u6761\u4FDD\u6301\u7EAF\u5E73\u9762\u65E0\u9634\u5F71";
+        grpOpts.subtitle = L"下载完成后会自动校验更新包";
         groups.push_back(UIBase::CreateBase01Group(snap, body, std::move(grpOpts)));
         cardHost.Child(groups.back().Root());
     }
@@ -2030,7 +2030,7 @@ struct UIP4LogsPage::Impl
             body.Children().Append(logFeedbackHost);
 
             UIBase::Base01GroupOptions grpOpts{};
-            grpOpts.title = L"\u8BCA\u65AD\u65E5\u5FD7 (S11)";
+            grpOpts.title = L"诊断日志";
             grpOpts.subtitle = L"\u672C\u5730\u8FD0\u884C\u65E5\u5FD7\u6587\u4EF6\u7BA1\u7406\u4E0E\u5BFC\u51FA";
             logsGroup = std::make_unique<UIBase::Base01Group>(
                 UIBase::CreateBase01Group(snap, body, std::move(grpOpts)));
@@ -2064,7 +2064,7 @@ struct UIP4LogsPage::Impl
         body.Spacing(10.0);
 
         UIBase::Base09ReadoutOptions ro{};
-        ro.label = L"\u517C\u5BB9\u62A5\u544A\u72B6\u6001 (D27)";
+        ro.label = L"兼容报告状态";
         ro.value = feedback.empty() ? L"\u5C31\u7EEA" : feedback;
         ro.reason = L"\u4EC5\u5305\u542B\u8131\u654F\u540E\u7684\u663E\u793A\u5668\u4E0E\u97F3\u9891\u80FD\u529B\u6458\u8981\uFF08\u4E0D\u542B IP\u3001\u4E3B\u673A\u540D\u3001\u7528\u6237\u540D\u3001\u5E8F\u5217\u53F7\u4E0E\u672C\u5730\u8DEF\u5F84\uFF09\uFF0C\u4E0E\u4E0A\u65B9 S11 \u65E5\u5FD7\u6587\u4EF6\u5B8C\u5168\u72EC\u7ACB\u3002";
         ro.tone = feedback.empty() ? UITheme::SemanticTone::Neutral : UITheme::SemanticTone::Positive;
@@ -2122,7 +2122,7 @@ struct UIP4LogsPage::Impl
         body.Children().Append(btnRow);
 
         UIBase::Base01GroupOptions grpOpts{};
-        grpOpts.title = L"\u8131\u654F\u517C\u5BB9\u62A5\u544A (D27 / Display-11)";
+        grpOpts.title = L"显示器兼容报告（已脱敏）";
         grpOpts.subtitle = L"\u7528\u4E8E\u53CD\u9988\u663E\u793A\u5668 DDC / \u97F3\u9891\u517C\u5BB9\u6027\uFF0C\u4E0E\u8BCA\u65AD\u65E5\u5FD7\u5206\u5361\u5C55\u793A";
         compatGroups.push_back(UIBase::CreateBase01Group(snap, body, std::move(grpOpts)));
         compatCardHost.Child(compatGroups.back().Root());

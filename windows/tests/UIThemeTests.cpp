@@ -956,6 +956,21 @@ namespace
         toggle.SyncFromModel(true, true, false, false);
         REQUIRE(toggle.Value() == true && !toggle.IsPending() && userToggleCalls == 1);
 
+        // The native toggle requests an explicit state. The owner remains
+        // authoritative even on failure, retry and programmatic backfill.
+        auto request = [&](bool next) { ++userToggleCalls; lastRequested = next; };
+        REQUIRE(!toggle.UserSet(true, request));
+        REQUIRE(toggle.UserSet(false, request));
+        REQUIRE(toggle.Value() && toggle.IsPending() && !lastRequested && userToggleCalls == 2);
+        REQUIRE(!toggle.UserSet(false, request));
+        toggle.SyncFromModel(true, true, false, true);
+        REQUIRE(toggle.Value() && toggle.IsFailed() && !toggle.IsPending());
+        REQUIRE(toggle.UserSet(false, request));
+        REQUIRE(toggle.Value() && !toggle.IsFailed() && toggle.IsPending() && userToggleCalls == 3);
+        toggle.SyncFromModel(false, false, false, false);
+        REQUIRE(!toggle.UserSet(true, request));
+        REQUIRE(!toggle.Value() && !toggle.IsPending() && userToggleCalls == 3);
+
         // Base-06 BaseRangeState: strictly distinguishes Unsupported / Unknown / Value(0.0)
         BaseRangeState range;
         range.SetBounds(0.0, 100.0, 1.0);

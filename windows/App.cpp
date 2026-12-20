@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "App.h"
+#include "UIThemeWinAdapter.h"
 #include "ClipboardAndFileSync.h"
 #include "Log.h"
 #include "TrayIcon.h"
@@ -732,11 +733,13 @@ std::optional<TransferHud::ThemePalette> App::BuildTransferCapsulePalette() cons
         return std::nullopt;
     }
     auto const& snap = m_p3ThemeRuntime->Snapshot();
-    if (snap.environment.highContrast)
-    {
-        return std::nullopt;
-    }
     TransferHud::ThemePalette p{};
+    p.highContrast = snap.environment.highContrast;
+    p.opaque = UIThemeWin::ShouldFallbackToSolid(snap) || UIThemeWin::IsHybridNeumorphism(snap)
+        || snap.isMinimalFallback || snap.tokens.materialFloating == UITheme::MaterialKind::Solid;
+    p.positiveTextArgb = snap.tokens.Color("color.positiveText").WithAlpha(0xFF).ToArgb32();
+    p.warningTextArgb = snap.tokens.Color("color.warningText").WithAlpha(0xFF).ToArgb32();
+    p.errorTextArgb = snap.tokens.Color("color.errorText").WithAlpha(0xFF).ToArgb32();
     p.isDark = (snap.effectiveMode == UITheme::ResolvedMode::Dark);
     p.surfaceArgb = snap.tokens.Color("color.surface").WithAlpha(0xFF).ToArgb32();
     p.inkArgb = snap.tokens.Color("color.ink").WithAlpha(0xFF).ToArgb32();
@@ -861,7 +864,7 @@ void App::UpdatePendingTrustArrivalFromSnapshot()
         std::begin(m_state.pendingTrustHostId),
         std::end(m_state.pendingTrustHostId),
         '\0');
-    std::string incomingHostId(std::begin(m_state.pendingTrustHostId), end);
+    std::string incomingHostId(std::cbegin(m_state.pendingTrustHostId), end);
     if (!m_trackedPendingTrust || incomingHostId != m_trackedPendingTrustHostId)
     {
         m_trackedPendingTrust = true;
@@ -1435,7 +1438,7 @@ void App::SyncTransferCapsule()
         auto isP4bFilesGuarded = [this]() {
             return IsP3ShellActive() && m_policy.Permits(UITransition::Page::Files, kP3InstalledBatchesMask);
         };
-        m_transferCapsule->OnPauseGuarded = [this, isP4bFilesGuarded](TransferHud::ActionTarget const& target) {
+        m_transferCapsule->OnPauseGuarded = [this, isP4bFilesGuarded](TransferHud::TransferCapsuleHud::ActionTarget const& target) {
             if (isP4bFilesGuarded())
             {
                 PerformGuardedTransferAction(
@@ -1445,7 +1448,7 @@ void App::SyncTransferCapsule()
             }
             PostCommand(Command::PauseFileTransfer, static_cast<int>(target.slotId));
         };
-        m_transferCapsule->OnResumeGuarded = [this, isP4bFilesGuarded](TransferHud::ActionTarget const& target) {
+        m_transferCapsule->OnResumeGuarded = [this, isP4bFilesGuarded](TransferHud::TransferCapsuleHud::ActionTarget const& target) {
             if (isP4bFilesGuarded())
             {
                 PerformGuardedTransferAction(
@@ -1455,7 +1458,7 @@ void App::SyncTransferCapsule()
             }
             PostCommand(Command::ResumeFileTransfer, static_cast<int>(target.slotId));
         };
-        m_transferCapsule->OnCancelGuarded = [this, isP4bFilesGuarded](TransferHud::ActionTarget const& target) {
+        m_transferCapsule->OnCancelGuarded = [this, isP4bFilesGuarded](TransferHud::TransferCapsuleHud::ActionTarget const& target) {
             if (isP4bFilesGuarded())
             {
                 PerformGuardedTransferAction(
@@ -1465,7 +1468,7 @@ void App::SyncTransferCapsule()
             }
             PostCommand(Command::CancelFileTransfer, static_cast<int>(target.slotId));
         };
-        m_transferCapsule->OnDismissGuarded = [this, isP4bFilesGuarded](TransferHud::ActionTarget const& target) {
+        m_transferCapsule->OnDismissGuarded = [this, isP4bFilesGuarded](TransferHud::TransferCapsuleHud::ActionTarget const& target) {
             if (isP4bFilesGuarded())
             {
                 PerformGuardedTransferAction(
@@ -1476,7 +1479,7 @@ void App::SyncTransferCapsule()
             PostCommand(Command::DismissTransferCapsule, static_cast<int>(target.slotId));
         };
         m_transferCapsule->OnOpenFolderGuarded = [this, isP4bFilesGuarded](
-            TransferHud::ActionTarget const& target,
+            TransferHud::TransferCapsuleHud::ActionTarget const& target,
             std::wstring const& firstPath,
             std::wstring const& destDir)
         {

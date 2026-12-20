@@ -1360,29 +1360,33 @@ void VolumeHud::DrawCapsuleContent(ID2D1RenderTarget* rt, D2D1_RECT_F const& bod
             }
         }
 
-        // 5 DIP 胶囊进度条
-        float const barTop = blockTop + 22.5f;
-        float const barRadius = kProgressHeightDip * 0.5f;
+        // Preserve the legacy geometry. The themed meter has a stronger, flat track.
+        bool const themed = m_themePalette.has_value();
+        float const barHeight = themed ? (m_palette.HighContrast ? 8.0f : 6.0f) : kProgressHeightDip;
+        float const barTop = blockTop + 22.5f - (barHeight - kProgressHeightDip) * 0.5f;
+        float const barRadius = barHeight * 0.5f;
         D2D1_ROUNDED_RECT trackRect = D2D1::RoundedRect(
-            D2D1::RectF(centerLeft, barTop, centerLeft + centerWidth, barTop + kProgressHeightDip),
+            D2D1::RectF(centerLeft, barTop, centerLeft + centerWidth, barTop + barHeight),
             barRadius,
             barRadius);
 
         ComPtr<ID2D1SolidColorBrush> trackBgBrush;
         rt->CreateSolidColorBrush(
-            ToD2DColor(m_palette.Ink, m_palette.IsDark ? 0.16f : 0.10f),
+            ToD2DColor(m_palette.Ink, themed ? (m_palette.IsDark ? 0.23f : 0.15f) : (m_palette.IsDark ? 0.16f : 0.10f)),
             &trackBgBrush);
         if (trackBgBrush)
         {
             rt->FillRoundedRectangle(trackRect, trackBgBrush.Get());
+            if (themed && m_palette.HighContrast && inkBrush)
+                rt->DrawRoundedRectangle(trackRect, inkBrush.Get(), 1.0f);
         }
 
         float clamped = static_cast<float>(std::clamp(m_progress, 0.0, 1.0));
         if (clamped > 0.0f)
         {
-            float fillW = std::min(centerWidth, std::max(kProgressHeightDip, centerWidth * clamped));
+            float fillW = std::min(centerWidth, std::max(barHeight, centerWidth * clamped));
             D2D1_ROUNDED_RECT fillRect = D2D1::RoundedRect(
-                D2D1::RectF(centerLeft, barTop, centerLeft + fillW, barTop + kProgressHeightDip),
+                D2D1::RectF(centerLeft, barTop, centerLeft + fillW, barTop + barHeight),
                 barRadius,
                 barRadius);
             ComPtr<ID2D1SolidColorBrush> fillBrush;

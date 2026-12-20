@@ -215,7 +215,7 @@ namespace
         if (count > 0)
         {
             out.reason = L"\u68C0\u6D4B\u5230\u8033\u673A\u65AD\u5F00\uFF08" + names
-                + L"\uFF09\uFF0C\u5DF2\u81EA\u52A8\u9759\u97F3\u9632\u6B62\u5916\u653E\uFF08\u4EC5\u53EA\u8BFB\u63D0\u793A\uFF0C\u4E0D\u4F1A\u81EA\u52A8\u89E3\u9664\u9759\u97F3\uFF09\u3002";
+                + L"），已自动静音以防外放。请手动解除静音。";
         }
         return out;
     }
@@ -444,10 +444,21 @@ struct UIP4AudioDeckView::Impl
 
             Grid ioGrid;
             AddCol(ioGrid, GridUnitType::Star, 1.0);
-            AddCol(ioGrid, GridUnitType::Star, 1.0);
+            if (compactMode)
+            {
+                for (int i = 0; i < 2; ++i)
+                {
+                    RowDefinition row;
+                    row.Height(GridLength{0.0, GridUnitType::Auto});
+                    ioGrid.RowDefinitions().Append(row);
+                }
+                ioGrid.RowSpacing(8.0);
+            }
+            else AddCol(ioGrid, GridUnitType::Star, 1.0);
             ioGrid.ColumnSpacing(10.0);
 
             UIBase::Base09ReadoutOptions mOpts{};
+            mOpts.compact = compactMode;
             mOpts.label = std::wstring(P4A::AudioVolumeKindLabel(P4A::AudioVolumeKind::MasterOutput));
             mOpts.value = L"0";
             mOpts.unit = L"%";
@@ -456,10 +467,12 @@ struct UIP4AudioDeckView::Impl
             ioGrid.Children().Append(masterReadout->Root());
 
             UIBase::Base09ReadoutOptions ioOpts{};
+            ioOpts.compact = compactMode;
             ioOpts.label = L"\u4E3B\u8F93\u51FA / \u9EA6\u514B\u98CE";
             ioOpts.value = L"\u2014";
             primaryIoReadout = UIBase::CreateBase09StatusReadout(snap, std::move(ioOpts));
-            Grid::SetColumn(primaryIoReadout->Root(), 1);
+            if (compactMode) Grid::SetRow(primaryIoReadout->Root(), 1);
+            else Grid::SetColumn(primaryIoReadout->Root(), 1);
             ioGrid.Children().Append(primaryIoReadout->Root());
             body.Children().Append(ioGrid);
 
@@ -467,7 +480,7 @@ struct UIP4AudioDeckView::Impl
             masterSliderCaption.Text(winrt::hstring(P4A::AudioVolumeKindLabel(P4A::AudioVolumeKind::MasterOutput)));
             UIThemeWin::ApplyFontSpec(masterSliderCaption, snap.tokens.typeCaption, scale);
             masterSliderCaption.Foreground(UIThemeWin::ToBrush(snap.tokens.Color("color.secondary")));
-            body.Children().Append(masterSliderCaption);
+            if (!compactMode) body.Children().Append(masterSliderCaption);
 
             // Master output volume slider: scroll wheel strictly disabled!
             Grid sliderRow;
@@ -535,7 +548,7 @@ struct UIP4AudioDeckView::Impl
 
             // Online outputs quick-select strip
             quickOutputsCaption = TextBlock();
-            quickOutputsCaption.Text(L"\u5728\u7EBF\u8F93\u51FA\u8BBE\u5907\uFF08\u6309\u7A33\u5B9A\u8EAB\u4EFD\u9009\u4E2D\uFF09");
+            quickOutputsCaption.Text(L"在线输出设备");
             UIThemeWin::ApplyFontSpec(quickOutputsCaption, snap.tokens.typeCaption, scale);
             quickOutputsCaption.Foreground(UIThemeWin::ToBrush(snap.tokens.Color("color.secondary")));
             body.Children().Append(quickOutputsCaption);
@@ -585,7 +598,7 @@ struct UIP4AudioDeckView::Impl
 
                 UIBase::Base03RowOptions showRowOpts{};
                 showRowOpts.title = L"\u5728\u6258\u76D8\u5FEB\u6377\u9762\u677F\u663E\u793A\u97F3\u9891\u5361\u7247";
-                showRowOpts.summary = L"\u9690\u85CF\u4E0D\u505C\u6B62\u97F3\u9891\u670D\u52A1\uFF0C\u5E76\u5728\u5C4F\u5E55\u9875\u6062\u590D\u663E\u793A\u5668\u786C\u4EF6\u97F3\u91CF\u6ED1\u6746 (D05)";
+                showRowOpts.summary = L"隐藏后音频仍会播放，显示器音量可在屏幕页调节";
                 showRowOpts.iconGlyph = L"\uE767";
                 showRowOpts.mode = UIBase::Base03Mode::ReadOnly;
                 showRowOpts.trailingControl = showInPanelToggle->Root();
@@ -594,8 +607,8 @@ struct UIP4AudioDeckView::Impl
             }
 
             UIBase::Base01GroupOptions grpOpts{};
-            grpOpts.title = L"\u6DF7\u97F3\u5668\u6458\u8981";
-            grpOpts.subtitle = L"\u4E3B\u8F93\u51FA\u97F3\u91CF\u6ED1\u6746\u7981\u7528\u6EDA\u8F6E\uFF0C\u540C\u540D\u8BBE\u5907\u81EA\u52A8\u6807\u6CE8\u5F52\u5C5E\u4E3B\u673A";
+            grpOpts.compact = compactMode;
+            grpOpts.title = compactMode ? L"音频输出" : L"混音器";
             masterGroup = std::make_unique<UIBase::Base01Group>(
                 UIBase::CreateBase01Group(snap, body, std::move(grpOpts)));
 
@@ -1217,7 +1230,7 @@ struct UIP4AudioDeckView::Impl
 
         UIBase::Base01GroupOptions grpOpts{};
         grpOpts.title = L"\u573A\u666F\u78C1\u5E26\u8DEF\u7531";
-        grpOpts.subtitle = L"\u6A2A\u62D6\u8C03\u97F3\uFF08\u22654 DIP\uFF09\u3001\u8F7B\u70B9\u9759\u97F3\uFF0C\u70B9\u51FB\u300C\u8FDE\u7EBF\u300D\u7FFB\u9762\u7F16\u8F91\u8F93\u51FA\u63A5\u5165";
+        grpOpts.subtitle = L"横向拖动调节音量，轻点静音。选择「连线」更改输出设备。";
         groups.push_back(UIBase::CreateBase01Group(snap, body, std::move(grpOpts)));
         return groups.back().Root();
     }
@@ -1722,7 +1735,7 @@ struct UIP4AudioDeckView::Impl
             body.Children().Append(readouts.back().Root());
         }
         UIBase::Base01GroupOptions grp{};
-        grp.title = L"\u5EF6\u8FDF\u4E0E\u540C\u6B65\uFF08D14\uFF09";
+        grp.title = L"延迟与同步";
         groups.push_back(UIBase::CreateBase01Group(snap, body, std::move(grp)));
         d14Host.Child(groups.back().Root());
         d14Host.Visibility(Visibility::Visible);
@@ -1897,7 +1910,7 @@ struct UIP4AudioDeckView::Impl
         if (!view.hosts.empty())
         {
             TextBlock recCap;
-            recCap.Text(L"\u63A5\u6536\u4E3B\u673A\uFF08\u6309\u7A33\u5B9A hostId \u591A\u9009\uFF0C\u6389\u7EBF\u4E0D\u81EA\u52A8\u6539\u6D3E\uFF09");
+            recCap.Text(L"发送至（可多选，离线后不会自动切换）");
             UIThemeWin::ApplyFontSpec(recCap, snap.tokens.typeCaption, scale);
             recCap.Foreground(UIThemeWin::ToBrush(snap.tokens.Color("color.secondary")));
             compactMicTexts.push_back(recCap);
@@ -2124,7 +2137,7 @@ struct UIP4AudioDeckView::Impl
             UIBase::Base10NoticeOptions note{};
             note.kind = UIBase::Base10NoticeKind::Empty;
             note.title = L"\u97F3\u9891\u6DF7\u97F3\u5361\u5DF2\u5728\u6258\u76D8\u9690\u85CF";
-            note.reason = L"\u9690\u85CF\u4E0D\u4F1A\u505C\u6B62\u97F3\u9891\u8DEF\u7531\uFF0C\u5E76\u5DF2\u5728\u300C\u5C4F\u5E55\u300D\u9875\u6062\u590D\u663E\u793A\u5668\u786C\u4EF6\u97F3\u91CF\u6ED1\u6746 (D05)\u3002";
+            note.reason = L"音频仍在运行，显示器音量可在屏幕页调节。";
             notices.push_back(UIBase::CreateBase10InlineNotice(snap, std::move(note)));
             recBody.Children().Append(notices.back().Root());
 
@@ -2698,7 +2711,7 @@ struct UIP4AudioIOPage::Impl
 
             UIBase::Base01GroupOptions grpOpts{};
             grpOpts.title = L"\u9EA6\u514B\u98CE\u8F93\u5165\u4E0E\u5206\u53D1";
-            grpOpts.subtitle = L"\u70B9\u51FB\u6807\u9898\u5C55\u5F00/\u6298\u53E0\uFF1B\u53F3\u4FA7\u9759\u97F3\u94AE\u4EC5\u5207\u6362\u9759\u97F3\uFF1B\u63A5\u6536\u4E3B\u673A\u6309\u7A33\u5B9A hostId \u7ED1\u5B9A";
+            grpOpts.subtitle = L"选择麦克风和接收电脑，设备离线时暂停发送";
             grpOpts.collapsible = true;
             grpOpts.initiallyExpanded = state.audioMicExpanded;
             grpOpts.trailingAction = micMuteTrailingBtn->Root();
@@ -2829,7 +2842,7 @@ struct UIP4AudioIOPage::Impl
                     }
                     volKeyState.ApplyFailure(
                         previousActual,
-                        L"\u65E0\u6CD5\u542F\u7528\u6216\u4FDD\u5B58\u97F3\u91CF\u952E\u63A5\u7BA1\uFF0C\u5DF2\u56DE\u843D\u81F3\u5B9E\u9645\u72B6\u6001\u3002");
+                        L"无法保存音量键设置，已恢复原来的设置。");
                     if (volKeyToggle) volKeyToggle->SetConfirmedValue(previousActual, true, false, true);
                 }
                 RefreshVolKeyError();
@@ -2837,7 +2850,7 @@ struct UIP4AudioIOPage::Impl
 
             UIBase::Base03RowOptions vkRow{};
             vkRow.title = L"\u63A5\u7BA1\u952E\u76D8\u97F3\u91CF\u952E (Windows)";
-            vkRow.summary = L"\u7EDF\u4E00\u8C03\u8282\u5DF2\u63A5\u5165\u97F3\u6E90\u7684\u8F93\u51FA\u8BBE\u5907\uFF1B\u5931\u8D25\u65F6\u81EA\u52A8\u56DE\u843D\u771F\u5B9E\u72B6\u6001";
+            vkRow.summary = L"同步调节所有已接入的输出设备";
             vkRow.iconGlyph = L"\uE767";
             vkRow.mode = UIBase::Base03Mode::ReadOnly;
             vkRow.trailingControl = volKeyToggle->Root();
@@ -3070,7 +3083,7 @@ struct UIP4AudioIOPage::Impl
 
         // Receiver hosts (multi-select strictly bound to hostId; G03 offline hosts stop sending)
         TextBlock recCap;
-        recCap.Text(L"\u9EA6\u514B\u98CE\u63A5\u6536\u4E3B\u673A\uFF08\u591A\u9009\uFF0C\u6309\u7A33\u5B9A hostId \u5206\u53D1\uFF09");
+        recCap.Text(L"接收麦克风的电脑（可多选）");
         UIThemeWin::ApplyFontSpec(recCap, snap.tokens.typeCaption, scale);
         recCap.Foreground(UIThemeWin::ToBrush(snap.tokens.Color("color.secondary")));
         dynTexts.push_back(recCap);

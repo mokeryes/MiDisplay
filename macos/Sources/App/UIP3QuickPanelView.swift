@@ -190,10 +190,6 @@ struct UIP3QuickPanelView: View {
         )
     }
 
-    private var headerTitle: String {
-        selectedScreen?.name ?? "MiDisplay"
-    }
-
     private var headerSubtitle: String {
         let count = validScreens.count
         let prefix = count >= 2 ? "\(count) 台显示器 · " : ""
@@ -253,6 +249,7 @@ struct UIP3QuickPanelView: View {
 
             // 2. Scrollable Middle: ONLY the active tab body content
             middleScrollableBody(palette: p)
+                .environment(\.quickPanelDensity, !isStandaloneWindow)
 
             // 3. Pinned Bottom: Footer (Calibration + explicit Quit, ALWAYS visible & reachable)
             footerBar(palette: p)
@@ -320,6 +317,7 @@ struct UIP3QuickPanelView: View {
                         }
                     }
             }
+            .id(adapter.shellSession.activeTab.rawValue)
             .scrollDisabled(!needsScroll)
             .uiThemeSoftTopScrollEdge()
             .frame(
@@ -355,45 +353,39 @@ struct UIP3QuickPanelView: View {
 
     private func topHeaderBar(palette p: UIThemePaletteBridge) -> some View {
         HStack(alignment: .center, spacing: p.spaceInline) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(headerSubtitle)
-                    .font(p.captionFont)
-                    .foregroundStyle(p.secondary)
-                    .lineLimit(1)
-                Text(headerTitle)
-                    .font(p.titleFont)
-                    .foregroundStyle(p.ink)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            .accessibilityElement(children: .combine)
-            .accessibilityAddTraits(.isHeader)
+            Text("MiDisplay")
+                .font(p.snapshot.common.typeBody.swiftUIFont(sizeOverride: 20, weightOverride: .bold))
+                .foregroundStyle(p.ink)
+                .lineLimit(1)
+                .accessibilityAddTraits(.isHeader)
 
             Spacer(minLength: p.spaceInline)
 
-            HStack(spacing: p.spaceInline) {
+            HStack(spacing: 4) {
                 UIBaseActionButton(
                     title: "刷新",
                     systemImage: "arrow.clockwise",
                     variant: .standard,
                     usesFloatingMaterial: true,
-                    compact: true,
+                    iconOnly: true,
                     accessibilityHintText: "刷新所有显示器状态并保持当前选中屏幕"
                 ) {
                     _ = adapter.send(.refresh)
                 }
+                .help("刷新")
 
                 UIBaseActionButton(
                     title: "控制中心",
-                    systemImage: "slider.horizontal.3",
+                    systemImage: "gearshape",
                     variant: .standard,
                     usesFloatingMaterial: true,
-                    compact: true,
+                    iconOnly: true,
                     accessibilityHintText: "在独立窗口打开控制中心"
                 ) {
                     onDismiss?()
                     _ = adapter.openControlCenter(explicitRoute: nil, fromQuickPanel: true)
                 }
+                .help("打开控制中心")
             }
         }
     }
@@ -413,7 +405,7 @@ struct UIP3QuickPanelView: View {
                 }
             ),
             usesFloatingMaterial: true,
-            height: 34
+            height: 40
         )
         .accessibilityLabel("快捷面板分区")
     }
@@ -488,7 +480,7 @@ struct UIP3QuickPanelView: View {
         if let dragNotice = adapter.activeDragNotice {
             UIBaseInlineNotice(
                 kind: .recoverable,
-                title: "亮度调节已安全中止",
+                title: "亮度调节已中止",
                 reason: dragNotice,
                 primaryActionTitle: "刷新状态",
                 onPrimaryAction: {
@@ -657,8 +649,8 @@ struct UIP3QuickPanelView: View {
         palette p: UIThemePaletteBridge
     ) -> some View {
         UIBaseGroup(
-            title: "显示器选择",
-            subtitle: "\(validScreens.count) 台可用对象"
+            title: "显示器",
+            subtitle: headerSubtitle
         ) {
             UIBaseActionButton(
                 title: "详情",
@@ -704,7 +696,7 @@ struct UIP3QuickPanelView: View {
                 Image(systemName: "eye.slash")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(p.secondary)
-                Text("已隐藏扩展模块：\(hiddenModules.joined(separator: "、"))（右键状态栏或外观页可重新显示）")
+                Text("已隐藏\(hiddenModules.joined(separator: "、"))，可在「外观与主题」恢复")
                     .font(p.captionFont)
                     .foregroundStyle(p.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -743,7 +735,7 @@ struct UIP3QuickPanelView: View {
                 } else {
                     UIBaseGroup(
                         title: "协同连接摘要",
-                        subtitle: "只读摘要 · 完整操作在经典设置窗口"
+                        subtitle: "在经典设置中管理连接"
                     ) {
                         VStack(alignment: .leading, spacing: p.spaceInline) {
                             UIBaseStatusReadout(
@@ -775,7 +767,7 @@ struct UIP3QuickPanelView: View {
                 } else {
                     UIBaseGroup(
                         title: "键鼠跨屏摘要",
-                        subtitle: "只读摘要 · 键鼠批次未启用"
+                        subtitle: "在经典设置中管理键鼠共享"
                     ) {
                         VStack(alignment: .leading, spacing: p.spaceInline) {
                             UIBaseStatusReadout(
@@ -816,7 +808,7 @@ struct UIP3QuickPanelView: View {
                         UIP4TransferQueueCard(state: state, adapter: adapter, compact: true)
                     } else {
                         UIBaseSettingsRow(
-                            title: "并行文件传输队列",
+                            title: "文件传输",
                             summary: "当前无活跃传输任务 · 点击管理接收目录与拖放说明",
                             systemImage: "arrow.up.arrow.down.circle",
                             isNavigable: true,
@@ -832,11 +824,11 @@ struct UIP3QuickPanelView: View {
                 } else {
                     UIBaseGroup(
                         title: "剪贴板与文件传输摘要",
-                        subtitle: "只读摘要 · 传输批次未启用"
+                        subtitle: "在经典设置中管理文件传输"
                     ) {
                         VStack(alignment: .leading, spacing: p.spaceInline) {
                             UIBaseStatusReadout(
-                                title: "活跃传输队列",
+                                title: "正在传输",
                                 valueText: "\(summary.transfers)",
                                 unit: "项",
                                 status: summary.transfers > 0 ? .positive : .normal,

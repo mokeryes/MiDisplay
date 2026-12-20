@@ -85,8 +85,13 @@ final class UIP3ControlCenterWindowController: NSObject, NSWindowDelegate {
         let root = UIP3ControlCenterRootView(state: state, adapter: adapter)
         let hostingController = NSHostingController(rootView: root)
 
+        let visible = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1080, height: 800)
+        let initialSize = NSSize(
+            width: min(1040, max(780, visible.width - 40)),
+            height: min(760, max(420, visible.height - 40))
+        )
         let win = UIP3ControlCenterNSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 920, height: 680),
+            contentRect: NSRect(origin: .zero, size: initialSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -94,7 +99,7 @@ final class UIP3ControlCenterWindowController: NSObject, NSWindowDelegate {
         win.title = "MiDisplay 控制中心"
         win.titleVisibility = .visible
         win.titlebarAppearsTransparent = true
-        win.minSize = NSSize(width: 780, height: 640)
+        win.minSize = NSSize(width: 780, height: 420)
         win.contentViewController = hostingController
         win.delegate = self
         win.isReleasedWhenClosed = false
@@ -287,6 +292,7 @@ private struct UIP3ControlCenterContentView: View {
                         .padding(p.spacePage)
                         .frame(maxWidth: .infinity, alignment: .topLeading)
                     }
+                    .id(activeRoute.page.rawValue)
                     .uiThemeSoftTopScrollEdge()
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -305,7 +311,7 @@ private struct UIP3ControlCenterContentView: View {
                 .zIndex(50)
             }
         }
-        .frame(minWidth: 780, minHeight: 640)
+        .frame(minWidth: 780, minHeight: 420)
     }
 
     // MARK: - Shell-05 Left Sidebar (7 Groups & 15 Directly Addressable Targets)
@@ -327,12 +333,14 @@ private struct UIP3ControlCenterContentView: View {
 
                 ForEach(UIP3Shell.ControlCenterNavState.NavGroup.allCases, id: \.self) { group in
                     let targets = UIP3Shell.ControlCenterNavState.targets(in: group)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(group.title)
-                            .font(p.captionFont)
-                            .foregroundStyle(p.secondary)
-                            .padding(.horizontal, p.spaceInline)
-                            .padding(.top, 4)
+                    VStack(alignment: .leading, spacing: 2) {
+                        if targets.count > 1 {
+                            Text(group.title)
+                                .font(p.captionFont)
+                                .foregroundStyle(p.secondary)
+                                .padding(.horizontal, p.spaceInline)
+                                .padding(.top, 4)
+                        }
 
                         ForEach(targets, id: \.page) { target in
                             sidebarItem(target: target, palette: p)
@@ -413,11 +421,12 @@ private struct UIP3ControlCenterContentView: View {
                     variant: .standard,
                     isDisabled: !adapter.canGoBack,
                     usesFloatingMaterial: true,
-                    compact: true,
+                    iconOnly: true,
                     accessibilityHintText: "返回上一页面"
                 ) {
                     _ = adapter.send(.back)
                 }
+                .help("后退")
 
                 UIBaseActionButton(
                     title: "前进",
@@ -425,11 +434,12 @@ private struct UIP3ControlCenterContentView: View {
                     variant: .standard,
                     isDisabled: !adapter.canGoForward,
                     usesFloatingMaterial: true,
-                    compact: true,
+                    iconOnly: true,
                     accessibilityHintText: "前进到下一页面"
                 ) {
                     _ = adapter.send(.forward)
                 }
+                .help("前进")
             }
 
             if showReturnToSource {
@@ -444,17 +454,12 @@ private struct UIP3ControlCenterContentView: View {
                 }
             }
 
-            VStack(alignment: .leading, spacing: 1) {
-                Text(activeMeta.title)
-                    .font(p.sectionFont)
-                    .foregroundStyle(p.ink)
-                    .lineLimit(1)
-                Text(activeMeta.group.title)
-                    .font(p.captionFont)
-                    .foregroundStyle(p.secondary)
-                    .lineLimit(1)
-            }
-            .padding(.leading, p.spaceInline)
+            Text(activeMeta.title)
+                .font(p.snapshot.common.typeTitle.swiftUIFont(sizeOverride: 21, weightOverride: .bold))
+                .foregroundStyle(p.ink)
+                .lineLimit(1)
+                .padding(.leading, p.spaceInline)
+                .accessibilityAddTraits(.isHeader)
 
             Spacer(minLength: p.spaceInline)
 
@@ -463,11 +468,12 @@ private struct UIP3ControlCenterContentView: View {
                 systemImage: "arrow.clockwise",
                 variant: .standard,
                 usesFloatingMaterial: true,
-                compact: true,
+                iconOnly: true,
                 accessibilityHintText: "刷新显示器与协同状态"
             ) {
                 _ = adapter.send(.refresh)
             }
+            .help("刷新状态")
         }
         .padding(.horizontal, p.spacePage)
         .padding(.top, p.spacePage)
@@ -526,7 +532,7 @@ private struct UIP3ControlCenterContentView: View {
                 UIBaseInlineNotice(
                     kind: .empty,
                     title: "已在经典设置窗口打开「\(meta.title)」",
-                    reason: "该分组将在后续迁移批次接入新版控制中心，您可点击下方按钮重新聚焦经典设置窗口或返回桌面概览。",
+                    reason: "请在经典设置中继续操作，或返回桌面概览。",
                     primaryActionTitle: "打开经典设置窗口",
                     onPrimaryAction: {
                         _ = adapter.navigate(to: UITransition.Route(page: meta.page), fromQuickPanel: false)
@@ -627,7 +633,7 @@ private struct UIP3DesktopOverviewPage: View {
             // Screens Read-Only Navigation Cards
             UIBaseGroup(
                 title: "显示器概览",
-                subtitle: "只读总览 · 点按任意屏幕进入亮度控制与详情",
+                subtitle: "选择显示器查看亮度和详情",
                 isEmpty: overview.screens.isEmpty,
                 emptyMessage: "当前未检测到已配置或在线的显示器，请刷新或前往排列与校准。"
             ) {
@@ -641,7 +647,7 @@ private struct UIP3DesktopOverviewPage: View {
             // Synergy / Layout / Audio / Files Read-Only Navigation Entries
             UIBaseGroup(
                 title: "协同与系统入口",
-                subtitle: "点按跳转至对应功能分区（不触发设备写入）"
+                subtitle: "快速打开常用功能"
             ) {
                 VStack(spacing: p.spaceInline) {
                     UIBaseSettingsRow(
@@ -729,7 +735,7 @@ private struct UIP3DesktopOverviewPage: View {
 
             if let phase = progressPhase {
                 UIBaseProgressIndicator(
-                    title: "当前背光读数（只读）",
+                    title: "当前亮度",
                     phase: phase
                 )
                 .padding(.horizontal, p.spaceRow)
@@ -784,75 +790,10 @@ private struct UIP3ThemeCenterPage: View {
         let shell = centerState
 
         VStack(alignment: .leading, spacing: p.spaceSection) {
-            // Top Section: E07 Shared Panel Module Visibility Preferences (1:1 with Shell-04, untouched by Restore Default)
+            // Shell-07 Live Dual-Theme & Appearance Selector
             UIBaseGroup(
-                title: "面板模块显隐",
-                subtitle: "与菜单栏右键菜单共用同一份持久化偏好，隐藏模块不会停止后台服务"
-            ) {
-                VStack(spacing: p.spaceInline) {
-                    if hasSmart {
-                        UIBaseSettingsRow(
-                            title: "画面与控光",
-                            summary: "在快捷面板中展示智能屏画面模式与局域控光",
-                            systemImage: "slider.horizontal.3"
-                        ) {
-                            UIBaseToggle(
-                                value: state.showPictureControlsInPanel,
-                                label: "画面与控光"
-                            ) { next in
-                                state.showPictureControlsInPanel = next
-                            }
-                        }
-                    }
-
-                    UIBaseSettingsRow(
-                        title: "音频路由",
-                        summary: "在快捷面板中展示多设备音频混音与输出路由",
-                        systemImage: "waveform"
-                    ) {
-                        UIBaseToggle(
-                            value: state.showAudioMixerInPanel,
-                            label: "音频路由"
-                        ) { next in
-                            state.showAudioMixerInPanel = next
-                        }
-                    }
-
-                    UIBaseSettingsRow(
-                        title: "屏幕开关",
-                        summary: state.hasTrackedDisabledSystemDisplay
-                            ? "当前存在由本应用软关闭的屏幕，退出应用时将自动恢复"
-                            : "在快捷面板中展示本机与外接屏独立开关",
-                        systemImage: "rectangle.on.rectangle"
-                    ) {
-                        UIBaseToggle(
-                            value: state.showDisplayPowerInPanel,
-                            label: "屏幕开关"
-                        ) { next in
-                            state.showDisplayPowerInPanel = next
-                        }
-                    }
-
-                    UIBaseSettingsRow(
-                        title: "显示拓扑",
-                        summary: supportsTopology ? "在快捷面板中展示多屏拓扑重建入口" : "配置至少 2 台显示器后可用",
-                        systemImage: "square.3.layers.3d"
-                    ) {
-                        UIBaseToggle(
-                            value: supportsTopology && state.showTopologyRebuildInPanel,
-                            label: "显示拓扑",
-                            isDisabled: !supportsTopology
-                        ) { next in
-                            state.showTopologyRebuildInPanel = next
-                        }
-                    }
-                }
-            }
-
-            // Bottom Section: Shell-07 Live Dual-Theme & Appearance Selector
-            UIBaseGroup(
-                title: "外观与主题",
-                subtitle: "一键实时切换本机全部窗口、快捷面板与浮层，无需重启"
+                title: "界面主题",
+                subtitle: "选择一种风格，应用到本机所有窗口"
             ) {
                 UIBaseActionButton(
                     title: "恢复默认",
@@ -866,25 +807,6 @@ private struct UIP3ThemeCenterPage: View {
                 }
             } content: {
                 VStack(alignment: .leading, spacing: p.spaceRow) {
-                    // Active Summary Strip
-                    HStack(spacing: p.spaceRow) {
-                        UIBaseStatusReadout(
-                            title: "当前主题",
-                            valueText: themeRuntime.activeThemeDisplayName,
-                            status: themeRuntime.activeSnapshot.isEmergencyFallback ? .error : .positive,
-                            reason: "标识：\(shell.activeThemeId) · v\(themeRuntime.activeSnapshot.version.description)",
-                            prominentNumber: false
-                        )
-
-                        UIBaseStatusReadout(
-                            title: "外观模式",
-                            valueText: resolvedModeLabel,
-                            status: .normal,
-                            reason: "当前策略：\(appearanceSettingLabel)",
-                            prominentNumber: false
-                        )
-                    }
-
                     // Startup fallback notice (crash-loop skipped / unavailable / future-version or corrupted record)
                     if let fallbackNotice = effectiveStartupNotice {
                         let retryId = shell.retryThemeId
@@ -961,13 +883,15 @@ private struct UIP3ThemeCenterPage: View {
                             Text("外观模式")
                                 .font(p.snapshot.common.typeBody.swiftUIFont(sizeOverride: 13.5, weightOverride: .semibold))
                                 .foregroundStyle(p.ink)
-                            Text("独立于主题选择，点选后立即生效")
+                            Text("\(appearanceSettingLabel)")
                                 .font(p.captionFont)
                                 .foregroundStyle(p.secondary)
                             Spacer(minLength: 8)
-                            Text("当前生效：\(resolvedModeLabel)")
-                                .font(p.captionFont)
-                                .foregroundStyle(p.secondary)
+                            if shell.activeAppearance == .system {
+                                Text("当前为\(resolvedModeLabel)")
+                                    .font(p.captionFont)
+                                    .foregroundStyle(p.secondary)
+                            }
                         }
 
                         UIBaseOptionGroup(
@@ -1011,39 +935,95 @@ private struct UIP3ThemeCenterPage: View {
                                 .font(p.snapshot.common.typeBody.swiftUIFont(sizeOverride: 13.5, weightOverride: .semibold))
                                 .foregroundStyle(p.ink)
                             Spacer()
-                            Text("点击主题即可应用，或打开隔离预览查看明暗效果")
+                            Text("点按主题直接应用，预览不会更改设置")
                                 .font(p.captionFont)
                                 .foregroundStyle(p.secondary)
                         }
 
-                        let cards = shell.availableThemes
-                        let rows = stride(from: 0, to: cards.count, by: 2).map { idx in
-                            Array(cards[idx..<min(idx + 2, cards.count)])
-                        }
-
-                        VStack(spacing: p.spaceRow) {
-                            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
-                                HStack(alignment: .top, spacing: p.spaceRow) {
-                                    ForEach(row, id: \.id) { card in
-                                        UIP5ThemeCatalogCard(
-                                            card: card,
-                                            themeRuntime: themeRuntime,
-                                            resolvedMode: shell.resolvedMode
-                                        )
-                                    }
-                                    if row.count == 1 {
-                                        Spacer(minLength: 0)
-                                            .frame(maxWidth: .infinity)
-                                    }
-                                }
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: 286), spacing: p.spaceRow, alignment: .top)],
+                            alignment: .leading,
+                            spacing: p.spaceRow
+                        ) {
+                            ForEach(shell.availableThemes, id: \.id) { card in
+                                UIP5ThemeCatalogCard(
+                                    card: card,
+                                    themeRuntime: themeRuntime,
+                                    resolvedMode: shell.resolvedMode
+                                )
                             }
                         }
                     }
 
-                    Text("说明：「恢复默认」仅将主题重置为液态玻璃、外观设为跟随系统，不会更改面板模块显隐、辅助功能偏好或音频路由视图。")
+                    Text("恢复默认会切回液态玻璃并跟随系统明暗，保留其他偏好。")
                         .font(p.captionFont)
                         .foregroundStyle(p.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            // Panel preferences are independent of the theme reset.
+            UIBaseGroup(
+                title: "快捷面板",
+                subtitle: "隐藏快捷面板中的项目不会停止后台服务"
+            ) {
+                VStack(spacing: p.spaceInline) {
+                    if hasSmart {
+                        UIBaseSettingsRow(
+                            title: "画面与控光",
+                            summary: "在快捷面板中展示智能屏画面模式与局域控光",
+                            systemImage: "slider.horizontal.3"
+                        ) {
+                            UIBaseToggle(
+                                value: state.showPictureControlsInPanel,
+                                label: "画面与控光"
+                            ) { next in
+                                state.showPictureControlsInPanel = next
+                            }
+                        }
+                    }
+
+                    UIBaseSettingsRow(
+                        title: "音频路由",
+                        summary: "在快捷面板中展示多设备音频混音与输出路由",
+                        systemImage: "waveform"
+                    ) {
+                        UIBaseToggle(
+                            value: state.showAudioMixerInPanel,
+                            label: "音频路由"
+                        ) { next in
+                            state.showAudioMixerInPanel = next
+                        }
+                    }
+
+                    UIBaseSettingsRow(
+                        title: "屏幕开关",
+                        summary: state.hasTrackedDisabledSystemDisplay
+                            ? "当前存在由本应用软关闭的屏幕，退出应用时将自动恢复"
+                            : "在快捷面板中展示本机与外接屏独立开关",
+                        systemImage: "rectangle.on.rectangle"
+                    ) {
+                        UIBaseToggle(
+                            value: state.showDisplayPowerInPanel,
+                            label: "屏幕开关"
+                        ) { next in
+                            state.showDisplayPowerInPanel = next
+                        }
+                    }
+
+                    UIBaseSettingsRow(
+                        title: "显示拓扑",
+                        summary: supportsTopology ? "在快捷面板中展示多屏拓扑重建入口" : "配置至少 2 台显示器后可用",
+                        systemImage: "square.3.layers.3d"
+                    ) {
+                        UIBaseToggle(
+                            value: supportsTopology && state.showTopologyRebuildInPanel,
+                            label: "显示拓扑",
+                            isDisabled: !supportsTopology
+                        ) { next in
+                            state.showTopologyRebuildInPanel = next
+                        }
+                    }
                 }
             }
         }
@@ -1172,7 +1152,7 @@ private struct UIP5ThemeCatalogCard: View {
                             Text(card.displayName)
                                 .font(p.snapshot.common.typeBody.swiftUIFont(sizeOverride: 14.5, weightOverride: .semibold))
                                 .foregroundStyle(p.ink)
-                                .lineLimit(1)
+                                .fixedSize(horizontal: false, vertical: true)
 
                             Text("v\(versionString)")
                                 .font(p.snapshot.common.typeCaption.swiftUIFont(sizeOverride: 11, weightOverride: .medium, forceTabular: true))
@@ -1452,11 +1432,16 @@ private struct UIP5ThemeIsolatedPreviewModal: View {
                     themeRuntime.closePreview()
                 }
 
-            isolatedPreviewSurface
-                .environment(\.uiTheme, previewContext)
-                .environment(\.colorScheme, previewMode == .dark ? .dark : .light)
-                .frame(maxWidth: 560)
-                .padding(24)
+            ViewThatFits(in: .vertical) {
+                isolatedPreviewSurface.fixedSize(horizontal: false, vertical: true)
+                ScrollView(.vertical) {
+                    isolatedPreviewSurface
+                }
+            }
+            .environment(\.uiTheme, previewContext)
+            .environment(\.colorScheme, previewMode == .dark ? .dark : .light)
+            .frame(maxWidth: 560)
+            .padding(24)
         }
         .onAppear {
             DispatchQueue.main.async {
@@ -1475,7 +1460,7 @@ private struct UIP5ThemeIsolatedPreviewModal: View {
             HStack(alignment: .center, spacing: p.spaceInline) {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 8) {
-                        Text("主题隔离预览 · \(previewDisplayName)")
+                        Text("主题预览 · \(previewDisplayName)")
                             .font(p.sectionFont)
                             .foregroundStyle(p.ink)
                         Text("v\(previewSnapshot.version.description)")
@@ -1485,7 +1470,7 @@ private struct UIP5ThemeIsolatedPreviewModal: View {
                             .padding(.vertical, 2)
                             .background { Capsule().fill(p.tile) }
                     }
-                    Text("仅使用本地固定示例数据渲染，不读取真实设备、不发送命令、关闭不写入偏好。")
+                    Text("预览使用示例数据，不会更改设备或偏好设置。")
                         .font(p.captionFont)
                         .foregroundStyle(p.secondary)
                 }

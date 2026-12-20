@@ -141,6 +141,15 @@ namespace TransferHud
             && item.bytesDone >= item.totalBytes;
     }
 
+    // Unknown totals and verification use a segmented track. Only a confirmed
+    // completion may override an absent percentage with a full bar.
+    inline constexpr std::optional<int> ProgressPercent(CapsuleModel const& item) noexcept
+    {
+        if (item.phase == Phase::Completed) return 100;
+        if (IsVerifying(item) || !item.manifestFinal) return std::nullopt;
+        return std::clamp(item.percent, 0, 100);
+    }
+
     inline bool IsFallbackDefaultNoticeModel(CapsuleModel const& model) noexcept
     {
         if (model.phase != Phase::Completed || model.direction != Direction::Receiving)
@@ -335,6 +344,11 @@ namespace TransferHud
         uint32_t emberArgb{ 0 };
         uint32_t amberArgb{ 0 };
         bool isDark{ false };
+        bool opaque{ false };
+        bool highContrast{ false };
+        uint32_t positiveTextArgb{};
+        uint32_t warningTextArgb{};
+        uint32_t errorTextArgb{};
 
         bool operator==(ThemePalette const&) const = default;
     };

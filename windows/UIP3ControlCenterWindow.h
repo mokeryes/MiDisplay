@@ -127,10 +127,12 @@ private:
     HWND m_hwnd{ nullptr };
 
     // Root chrome
+    winrt::Microsoft::UI::Xaml::Controls::ScrollViewer m_contentScroll{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Grid m_root{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Grid m_airBackdrop{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Grid m_dragRegion{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_windowTitleText{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_pageTitle{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Border m_toolbarDivider{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Border m_sidebarDivider{ nullptr };
 

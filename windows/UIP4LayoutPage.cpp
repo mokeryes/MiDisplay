@@ -1526,7 +1526,7 @@ struct UIP4LayoutPage::Impl
 
         UIBase::Base01GroupOptions opts{};
         opts.title = L"屏幕排列画布";
-        opts.subtitle = L"按真实物理尺寸呈现所有活跃显示器";
+        opts.subtitle = L"拖动屏幕，使排列与桌面上的位置一致";
         opts.accessibleName = L"屏幕排列画布";
         canvasGroup = std::make_unique<UIBase::Base01Group>(
             UIBase::CreateBase01Group(snap, body, std::move(opts)));
@@ -1555,7 +1555,7 @@ struct UIP4LayoutPage::Impl
 
         UIBase::Base03RowOptions rowOpts{};
         rowOpts.title = L"按物理尺寸跨屏";
-        rowOpts.summary = L"异构分辨率与尺寸拼接时按真实毫米对齐光标轨迹";
+        rowOpts.summary = L"按屏幕实际尺寸对齐光标，减少跨屏时的位置跳变";
         rowOpts.iconGlyph = L"\uE7F4";
         rowOpts.mode = UIBase::Base03Mode::ReadOnly;
         rowOpts.showSeparator = false;
@@ -1574,9 +1574,9 @@ struct UIP4LayoutPage::Impl
             TextRole::Caption));
 
         UIBase::Base01GroupOptions opts{};
-        opts.title = L"物理尺寸与按物理尺寸跨屏";
+        opts.title = L"屏幕尺寸与光标对齐";
         opts.subtitle = L"修正 EDID 尺寸缺失或偏差，影响排列画布与接缝重映射";
-        opts.accessibleName = L"物理尺寸与按物理尺寸跨屏";
+        opts.accessibleName = L"屏幕尺寸与光标对齐";
         sizeGroup = std::make_unique<UIBase::Base01Group>(
             UIBase::CreateBase01Group(snap, body, std::move(opts)));
         root.Children().Append(sizeGroup->Root());
@@ -1657,7 +1657,7 @@ struct UIP4LayoutPage::Impl
             UIBase::Base10NoticeOptions opts{};
             opts.kind = UIBase::Base10NoticeKind::Empty;
             opts.title = L"未检测到显示器排列";
-            opts.reason = L"托盘进程尚未上报显示器布局，连接显示器或稍后刷新后重试。";
+            opts.reason = L"暂无屏幕排列信息，请连接显示器或稍后刷新。";
             canvasNotices.push_back(UIBase::CreateBase10InlineNotice(snap, std::move(opts)));
             canvasNoticeHost.Children().Append(canvasNotices.back().Root());
         }

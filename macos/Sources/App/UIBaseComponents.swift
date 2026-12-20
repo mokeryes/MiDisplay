@@ -53,6 +53,17 @@ struct UIBaseFlowLayout: Layout {
 
 // MARK: - Base-01 · Content Group (内容分组)
 
+private struct QuickPanelDensityKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var quickPanelDensity: Bool {
+        get { self[QuickPanelDensityKey.self] }
+        set { self[QuickPanelDensityKey.self] = newValue }
+    }
+}
+
 struct UIBaseGroup<Trailing: View, Content: View>: View {
     let title: String
     var subtitle: String? = nil
@@ -65,6 +76,7 @@ struct UIBaseGroup<Trailing: View, Content: View>: View {
 
     @Environment(\.uiTheme) private var theme
     @State private var localExpanded: Bool = true
+    @Environment(\.quickPanelDensity) private var isQuickPanel
 
     private var expandedValue: Bool {
         isExpanded?.wrappedValue ?? localExpanded
@@ -99,9 +111,10 @@ struct UIBaseGroup<Trailing: View, Content: View>: View {
         let borderColor = p.isHighContrast || p.suppressShadows
             ? p.effectiveContourColor
             : (slots.line?.swiftUIColor ?? p.line)
-        let cardPadding = CGFloat(slots.gap ?? Double(p.spaceCard))
+        let basePadding = CGFloat(slots.gap ?? Double(p.spaceCard))
+        let cardPadding = isQuickPanel ? min(14, basePadding) : basePadding
 
-        VStack(alignment: .leading, spacing: p.spaceRow) {
+        VStack(alignment: .leading, spacing: isQuickPanel ? 7 : p.spaceRow) {
             HStack(alignment: .center, spacing: p.spaceInline) {
                 if isCollapsible {
                     Button(action: toggleExpanded) {
@@ -113,7 +126,7 @@ struct UIBaseGroup<Trailing: View, Content: View>: View {
 
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(title)
-                                    .font(p.snapshot.common.typeSection.swiftUIFont(sizeOverride: 16, weightOverride: .semibold))
+                                    .font(p.snapshot.common.typeSection.swiftUIFont(sizeOverride: isQuickPanel ? 14 : 16, weightOverride: .semibold))
                                     .foregroundStyle(titleColor)
                                 if let subtitle, !subtitle.isEmpty {
                                     Text(subtitle)
@@ -130,7 +143,7 @@ struct UIBaseGroup<Trailing: View, Content: View>: View {
                 } else {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(title)
-                            .font(p.snapshot.common.typeSection.swiftUIFont(sizeOverride: 16, weightOverride: .semibold))
+                            .font(p.snapshot.common.typeSection.swiftUIFont(sizeOverride: isQuickPanel ? 14 : 16, weightOverride: .semibold))
                             .foregroundStyle(titleColor)
                         if let subtitle, !subtitle.isEmpty {
                             Text(subtitle)
@@ -243,6 +256,7 @@ struct UIBaseActionButton: View {
     var isDisabled: Bool = false
     var usesFloatingMaterial: Bool = false
     var compact: Bool = false
+    var iconOnly: Bool = false
     var accessibilityHintText: String? = nil
     let action: () -> Void
 
@@ -271,7 +285,8 @@ struct UIBaseActionButton: View {
                 isDisabled: isDisabled,
                 isHovering: canInteract ? isHovering : false,
                 usesFloatingMaterial: usesFloatingMaterial,
-                compact: compact
+                compact: compact,
+                iconOnly: iconOnly && systemImage != nil
             )
         )
         .disabled(!canInteract)
@@ -304,6 +319,7 @@ private struct UIBaseActionButtonStyle: ButtonStyle {
     let isHovering: Bool
     let usesFloatingMaterial: Bool
     let compact: Bool
+    let iconOnly: Bool
 
     @Environment(\.uiTheme) private var theme
 
@@ -324,8 +340,8 @@ private struct UIBaseActionButtonStyle: ButtonStyle {
         if variant == .destructive { states.insert(.error) }
 
         let slots = p.slots(for: .base02, states: states)
-        let height: CGFloat = compact ? 28 : 34
-        let hPadding: CGFloat = compact ? 11 : 15
+        let height: CGFloat = iconOnly ? 36 : (compact ? 28 : 34)
+        let hPadding: CGFloat = iconOnly ? 0 : (compact ? 11 : 15)
 
         let foregroundColor: Color = {
             switch variant {
@@ -346,18 +362,20 @@ private struct UIBaseActionButtonStyle: ButtonStyle {
                     .frame(width: 13, height: 13)
             } else if let systemImage {
                 Image(systemName: systemImage)
-                    .font(.system(size: compact ? 11.5 : 13, weight: .semibold))
+                    .font(.system(size: iconOnly ? 16 : (compact ? 11.5 : 13), weight: iconOnly ? .medium : .semibold))
             }
-            Text(title)
-                .font(p.snapshot.common.typeBody.swiftUIFont(
-                    sizeOverride: compact ? 12 : 13,
-                    weightOverride: variant == .prominent ? .semibold : .medium
-                ))
-                .lineLimit(1)
+            if !iconOnly {
+                Text(title)
+                    .font(p.snapshot.common.typeBody.swiftUIFont(
+                        sizeOverride: compact ? 12 : 13,
+                        weightOverride: variant == .prominent ? .semibold : .medium
+                    ))
+                    .lineLimit(1)
+            }
         }
         .foregroundStyle(foregroundColor)
         .padding(.horizontal, hPadding)
-        .frame(height: height)
+        .frame(width: iconOnly ? height : nil, height: height)
         .contentShape(Capsule())
 
         return Group {
@@ -723,7 +741,8 @@ struct UIBaseToggle: View {
                     }
                 }
                 .frame(width: 46, height: 26)
-                .contentShape(Capsule())
+                .frame(height: 32)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(!canInteract)
@@ -733,13 +752,23 @@ struct UIBaseToggle: View {
             .onHover { hovering in
                 isHovering = canInteract ? hovering : false
             }
-            .opacity(isDisabled ? 0.45 : 1.0)
+            .opacity(isDisabled && !p.isHighContrast ? 0.45 : 1.0)
             .animation(p.feedbackAnimation, value: value)
-            .accessibilityLabel(label)
-            .accessibilityValue(
-                isPending ? "等待确认" : (isFailed ? "设置失败，当前\(value ? "已开启" : "已关闭")" : (value ? "已开启" : "已关闭"))
-            )
-            .accessibilityAddTraits(.isButton)
+            .accessibilityRepresentation {
+                Toggle(label, isOn: Binding(
+                    get: { value },
+                    set: { next in
+                        guard canInteract, next != value else { return }
+                        onRequestChange(next)
+                    }
+                ))
+                .toggleStyle(.switch)
+                .disabled(!canInteract)
+                .accessibilityValue(
+                    isPending ? "等待确认，当前\(value ? "已开启" : "已关闭")" :
+                    (isFailed ? "设置失败，当前\(value ? "已开启" : "已关闭")" : (value ? "已开启" : "已关闭"))
+                )
+            }
         }
     }
 }
@@ -775,6 +804,19 @@ struct UIBaseOptionGroup<ID: Hashable>: View {
         case .multi(let selected, let onToggle):
             multiSelectView(selected: selected, onToggle: onToggle)
         }
+    }
+
+    // Moving focus must not switch inputs until activation.
+    private func moveFocus(from id: ID, direction: MoveCommandDirection) {
+        let enabled = items.filter { !$0.isDisabled }
+        guard let index = enabled.firstIndex(where: { $0.id == id }) else { return }
+        let delta: Int
+        switch direction {
+        case .left, .up: delta = -1
+        case .right, .down: delta = 1
+        default: return
+        }
+        focusedID = enabled[(index + delta + enabled.count) % enabled.count].id
     }
 
     private func singleSelectView(selected: ID, onSelect: @escaping (ID) -> Void) -> some View {
@@ -847,6 +889,7 @@ struct UIBaseOptionGroup<ID: Hashable>: View {
                 .disabled(item.isDisabled)
                 .focusable(!item.isDisabled)
                 .focused($focusedID, equals: item.id)
+                .onMoveCommand { moveFocus(from: item.id, direction: $0) }
                 .uiThemeFocusRing(isFocused: focusedID == item.id && !item.isDisabled, isCapsule: true)
                 .opacity(item.isDisabled ? 0.45 : 1.0)
                 .onHover { hovering in
@@ -981,6 +1024,7 @@ struct UIBaseOptionGroup<ID: Hashable>: View {
                 .disabled(item.isDisabled)
                 .focusable(!item.isDisabled)
                 .focused($focusedID, equals: item.id)
+                .onMoveCommand { moveFocus(from: item.id, direction: $0) }
                 .uiThemeFocusRing(isFocused: focusedID == item.id && !item.isDisabled, isCapsule: true)
                 .opacity(item.isDisabled ? 0.45 : 1.0)
                 .onHover { hovering in
@@ -2178,6 +2222,41 @@ struct UIBaseInlineNotice: View {
 
 // MARK: - Base-11 · Progress Indicator (进度指示器 — 强制平面清晰，严禁凹凸拟态阴影或滑块外观)
 
+/// Static dashes indicate an unknown total without inventing a filled length.
+struct UIBaseProgressTrack: View {
+    let fraction: Double?
+    let segmented: Bool
+    let track: Color
+    let fill: Color
+    let height: CGFloat
+    @Environment(\.uiTheme) private var theme
+
+    var body: some View {
+        let p = theme.palette
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(track)
+                if segmented {
+                    Canvas { context, size in
+                        for x in stride(from: CGFloat.zero, to: size.width, by: 12) {
+                            let rect = CGRect(x: x, y: 0, width: min(7, size.width - x), height: size.height)
+                            context.fill(Path(roundedRect: rect, cornerRadius: size.height / 2), with: .color(fill))
+                        }
+                    }
+                } else if let fraction, fraction.isFinite, fraction > 0 {
+                    Capsule().fill(fill)
+                        .frame(width: geo.size.width * CGFloat(min(fraction, 1)))
+                }
+            }
+            .overlay {
+                Capsule().strokeBorder(p.effectiveContourColor, lineWidth: p.isHighContrast ? 1 : 0.5)
+            }
+        }
+        .frame(height: height)
+        .accessibilityHidden(true)
+    }
+}
+
 struct UIBaseProgressIndicator: View {
     enum Phase: Equatable {
         case indeterminate
@@ -2202,15 +2281,17 @@ struct UIBaseProgressIndicator: View {
         case .indeterminate:
             return ("准备与计算中", "ellipsis.circle", nil, true)
         case .determinate(let f):
+            guard f.isFinite else { return ("进行中", "ellipsis.circle", nil, true) }
             let clamped = min(max(f, 0), 1)
             return ("\(Int((clamped * 100).rounded()))%", "arrow.down.circle", clamped, false)
         case .paused(let f):
+            guard f.isFinite else { return ("已暂停", "pause.circle", nil, true) }
             let clamped = min(max(f, 0), 1)
             return ("已暂停 · \(Int((clamped * 100).rounded()))%", "pause.circle", clamped, false)
         case .verifying:
             return ("校验完整性中", "checkmark.shield", nil, true)
         case .completed:
-            return ("已完成（已确认）", "checkmark.circle.fill", 1.0, false)
+            return ("已完成", "checkmark.circle.fill", 1.0, false)
         case .failed:
             return ("失败", "xmark.circle.fill", nil, false)
         }
@@ -2263,41 +2344,10 @@ struct UIBaseProgressIndicator: View {
                     .foregroundStyle(statusTextColor)
             }
 
-            // Strictly FLAT linear bar: zero shadows, zero rim bevels, zero slider thumb!
-            GeometryReader { geo in
-                let barHeight: CGFloat = 6
-                let barCorner: CGFloat = 3
-                ZStack(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: barCorner, style: .continuous)
-                        .fill(trackFill)
-                        .overlay {
-                            RoundedRectangle(cornerRadius: barCorner, style: .continuous)
-                                .strokeBorder(p.effectiveContourColor, lineWidth: p.isHighContrast ? 1.0 : 0.5)
-                        }
-
-                    if let fraction = meta.fraction {
-                        RoundedRectangle(cornerRadius: barCorner, style: .continuous)
-                            .fill(barColor)
-                            .frame(width: max(fraction > 0 ? 4 : 0, geo.size.width * CGFloat(fraction)))
-                    } else if meta.isFlatIndeterminate {
-                        // Flat striped / segmented indeterminate cue — never fakes a percentage!
-                        HStack(spacing: 4) {
-                            ForEach(0..<4, id: \.self) { idx in
-                                RoundedRectangle(cornerRadius: 2, style: .continuous)
-                                    .fill(barColor.opacity(idx % 2 == 0 ? 0.72 : 0.28))
-                                    .frame(width: max(12, geo.size.width * 0.18), height: barHeight)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    } else if case .failed = phase {
-                        RoundedRectangle(cornerRadius: barCorner, style: .continuous)
-                            .fill(p.error.opacity(0.35))
-                            .frame(width: geo.size.width * 0.35)
-                    }
-                }
-                .frame(height: barHeight)
-            }
-            .frame(height: 6)
+            UIBaseProgressTrack(
+                fraction: meta.fraction, segmented: meta.isFlatIndeterminate,
+                track: trackFill, fill: barColor, height: 6
+            )
 
             HStack(spacing: 8) {
                 if let completedAmount {

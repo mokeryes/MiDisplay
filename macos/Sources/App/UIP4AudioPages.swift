@@ -66,7 +66,7 @@ struct UIP4AudioRoutingPage: View {
             // 5. Cross-Link to Input & Output (.io)
             UIBaseGroup(
                 title: "输入、麦克风与偏好设置",
-                subtitle: "管理混音器面板显隐（A01）、麦克风分发（A10/A11）与 AEC / 虚拟驱动 / 音量键接管"
+                subtitle: "设置混音器、麦克风共享、驱动和音量键"
             ) {
                 UIBaseSettingsRow(
                     title: "前往「输入与输出」",
@@ -243,8 +243,8 @@ struct UIP4AudioIOPage: View {
 
             // 4. Cross-Link to Audio Routing (.audio)
             UIBaseGroup(
-                title: "多设备音频路由工作台",
-                subtitle: "在场景磁带、触点矩阵与监听转盘间切换并编排跨主机音频流向"
+                title: "音频路由",
+                subtitle: "切换视图，选择每台电脑的播放设备"
             ) {
                 UIBaseSettingsRow(
                     title: "前往「音频路由」",

@@ -286,8 +286,8 @@ void UIP3QuickPanel::BuildUi()
     // =========================================================================
     m_headerStack = StackPanel();
     m_headerStack.Orientation(Orientation::Vertical);
-    m_headerStack.Spacing(10.0);
-    m_headerStack.Padding(UIThemeWin::ToThickness(16.0, 14.0, 16.0, 10.0));
+    m_headerStack.Spacing(14.0);
+    m_headerStack.Padding(UIThemeWin::ToThickness(16.0, 16.0, 16.0, 12.0));
     Grid::SetRow(m_headerStack, 0);
 
     Grid topBar;
@@ -295,34 +295,24 @@ void UIP3QuickPanel::BuildUi()
     AddCol(topBar, GridUnitType::Auto, 0.0);
     topBar.ColumnSpacing(8.0);
 
-    StackPanel titleBox;
-    titleBox.Orientation(Orientation::Vertical);
-    titleBox.Spacing(1.0);
-    titleBox.VerticalAlignment(VerticalAlignment::Center);
-    Grid::SetColumn(titleBox, 0);
-
-    m_eyebrowText = TextBlock();
-    m_eyebrowText.Text(L"MiDisplay");
-    titleBox.Children().Append(m_eyebrowText);
-
     m_titleText = TextBlock();
-    m_titleText.Text(L"未连接显示器");
+    m_titleText.Text(L"MiDisplay");
+    m_titleText.VerticalAlignment(VerticalAlignment::Center);
     m_titleText.MaxLines(1);
     m_titleText.TextTrimming(TextTrimming::CharacterEllipsis);
-    titleBox.Children().Append(m_titleText);
-    topBar.Children().Append(titleBox);
+    topBar.Children().Append(m_titleText);
 
     StackPanel actionRow;
     actionRow.Orientation(Orientation::Horizontal);
-    actionRow.Spacing(6.0);
+    actionRow.Spacing(4.0);
     actionRow.VerticalAlignment(VerticalAlignment::Center);
     Grid::SetColumn(actionRow, 1);
 
     UIBase::Base02ButtonOptions refreshOpts{};
     refreshOpts.label = L"刷新";
     refreshOpts.leadingGlyph = L"\uE72C";
-    refreshOpts.variant = UIBase::Base02Variant::Outlined;
-    refreshOpts.minHeight = 30.0;
+    refreshOpts.iconOnly = true;
+    refreshOpts.minHeight = 36.0;
     refreshOpts.accessibleName = L"刷新状态";
     refreshOpts.tooltip = L"刷新设备与显示状态";
     refreshOpts.onClick = [this, alive = m_alive] {
@@ -339,8 +329,8 @@ void UIP3QuickPanel::BuildUi()
     UIBase::Base02ButtonOptions ccOpts{};
     ccOpts.label = L"控制中心";
     ccOpts.leadingGlyph = L"\uE713";
-    ccOpts.variant = UIBase::Base02Variant::Outlined;
-    ccOpts.minHeight = 30.0;
+    ccOpts.iconOnly = true;
+    ccOpts.minHeight = 36.0;
     ccOpts.accessibleName = L"打开控制中心";
     ccOpts.tooltip = L"打开 MiDisplay 控制中心";
     ccOpts.onClick = [this, alive = m_alive] {
@@ -362,10 +352,17 @@ void UIP3QuickPanel::BuildUi()
     UIBase::Base05OptionGroupOptions tabOpts{};
     tabOpts.selectionMode = UIBase::Base05SelectionMode::Single;
     tabOpts.accessibleName = L"快捷面板页签";
+    tabOpts.equalWidths = true;
     for (auto tab : UIP3Shell::kAllQuickTabs)
     {
         UIBase::Base05OptionItem item{};
         item.id = QuickTabIdUtf8(tab);
+        switch (tab)
+        {
+        case UIP3Shell::QuickTab::Screen: item.glyph = L"\uE7F4"; break;
+        case UIP3Shell::QuickTab::Synergy: item.glyph = L"\uE8AB"; break;
+        case UIP3Shell::QuickTab::Audio: item.glyph = L"\uE767"; break;
+        }
         item.label = std::wstring(UIP3Shell::QuickTabTitle(tab));
         item.enabled = true;
         item.accessibleName = item.label + L"页签";
@@ -377,6 +374,11 @@ void UIP3QuickPanel::BuildUi()
         if (!desired) return;
         if (m_session.SelectTab(ParseQuickTabUtf8(id)))
         {
+            if (m_scrollViewer)
+            {
+                auto const top = winrt::box_value(0.0).as<winrt::Windows::Foundation::IReference<double>>();
+                m_scrollViewer.ChangeView(nullptr, top, nullptr, true);
+            }
             SyncTabSelectionVisual();
             RebuildActiveTabContent(true);
             ResizeToFitContent();
@@ -590,6 +592,7 @@ void UIP3QuickPanel::BuildScreenTab()
     // 1b. Display-01 status badge (transport / tier / online) + D21 connection / repair notice host
     {
         UIBase::Base09ReadoutOptions statusOpts{};
+        statusOpts.compact = true;
         statusOpts.label = L"连接状态";
         statusOpts.value = L"—";
         statusOpts.credibility = UIBase::Base09Credibility::Unknown;
@@ -722,8 +725,8 @@ void UIP3QuickPanel::BuildScreenTab()
     brightnessBody.Children().Append(m_brightnessNoticeHost);
 
     UIBase::Base01GroupOptions brightGroupOpts{};
-    brightGroupOpts.title = L"亮度控制";
-    brightGroupOpts.subtitle = L"按稳定屏幕身份锁定写入，拖动中断不落盘";
+    brightGroupOpts.compact = true;
+    brightGroupOpts.title = L"屏幕亮度";
     brightGroupOpts.accessibleName = L"亮度控制分组";
     m_brightnessGroup = std::make_unique<UIBase::Base01Group>(
         UIBase::CreateBase01Group(snap, brightnessBody, std::move(brightGroupOpts)));
@@ -832,6 +835,7 @@ void UIP3QuickPanel::BuildSynergyTab()
             }
         }
         UIBase::Base09ReadoutOptions peerOpts{};
+        peerOpts.compact = true;
         peerOpts.label = L"\u5F53\u524D\u534F\u540C\u8FDE\u63A5";
         peerOpts.value = peerVal;
         peerOpts.reason = peerReason;
@@ -840,6 +844,7 @@ void UIP3QuickPanel::BuildSynergyTab()
         peerBody.Children().Append(m_summaryReadouts.back().Root());
 
         UIBase::Base01GroupOptions grpOpts{};
+        grpOpts.compact = true;
         grpOpts.title = L"\u8BBE\u5907\u4E0E\u8FDE\u63A5";
         m_summaryGroups.push_back(UIBase::CreateBase01Group(snap, peerBody, std::move(grpOpts)));
         m_synergyTabHost.Children().Append(m_summaryGroups.back().Root());
@@ -866,6 +871,7 @@ void UIP3QuickPanel::BuildSynergyTab()
         case P4::KvmSessionMode::Reclaimed:           kvmVal = L"\u5DF2\u7D27\u6025\u6536\u56DE"; kvmTone = UITheme::SemanticTone::Warning; break;
         }
         UIBase::Base09ReadoutOptions kvmOpts{};
+        kvmOpts.compact = true;
         kvmOpts.label = L"\u8DE8\u5C4F\u952E\u9F20";
         kvmOpts.value = kvmVal;
         kvmOpts.tone = kvmTone;
@@ -929,6 +935,7 @@ void UIP3QuickPanel::BuildSynergyTab()
         kvmBody.Children().Append(kvmBtns);
 
         UIBase::Base01GroupOptions grpOpts{};
+        grpOpts.compact = true;
         grpOpts.title = L"\u952E\u9F20\u5171\u4EAB";
         m_summaryGroups.push_back(UIBase::CreateBase01Group(snap, kvmBody, std::move(grpOpts)));
         m_synergyTabHost.Children().Append(m_summaryGroups.back().Root());
@@ -958,6 +965,7 @@ void UIP3QuickPanel::BuildSynergyTab()
         m_summaryRows.push_back(UIBase::CreateBase03SettingsRow(snap, std::move(rowOpts)));
 
         UIBase::Base01GroupOptions grpOpts{};
+        grpOpts.compact = true;
         grpOpts.title = L"\u526A\u8D34\u677F\u4E0E\u6587\u4EF6";
         m_summaryGroups.push_back(UIBase::CreateBase01Group(snap, m_summaryRows.back().Root(), std::move(grpOpts)));
         m_synergyTabHost.Children().Append(m_summaryGroups.back().Root());
@@ -977,6 +985,7 @@ void UIP3QuickPanel::BuildSynergyTab()
             if (armed.knownBytes > 0u) info += L" \u00B7 " + TransferHud::FormatByteSizeW(armed.knownBytes);
 
             UIBase::Base09ReadoutOptions ro{};
+            ro.compact = true;
             ro.label = L"\u5F85\u7C98\u8D34\u8FDC\u7AEF\u6587\u4EF6";
             ro.value = armed.displayName.empty() ? L"\u8FDC\u7AEF\u6587\u4EF6" : armed.displayName;
             ro.reason = info;
@@ -1012,6 +1021,7 @@ void UIP3QuickPanel::BuildSynergyTab()
             idxBody.Children().Append(btnRow);
 
             UIBase::Base01GroupOptions grpOpts{};
+            grpOpts.compact = true;
             grpOpts.title = L"\u5F85\u7C98\u8D34\u6587\u4EF6\u7D22\u5F15";
             m_summaryGroups.push_back(UIBase::CreateBase01Group(snap, idxBody, std::move(grpOpts)));
             m_synergyTabHost.Children().Append(m_summaryGroups.back().Root());
@@ -1046,6 +1056,7 @@ void UIP3QuickPanel::BuildSynergyTab()
             }
 
             UIBase::Base09ReadoutOptions qRo{};
+            qRo.compact = true;
             qRo.label = L"\u4F20\u8F93\u961F\u5217";
             qRo.value = qLabel;
             qRo.reason = L"\u5171 " + std::to_wstring(qSum.totalCount) + L" \u9879";
@@ -1179,6 +1190,7 @@ void UIP3QuickPanel::BuildSynergyTab()
             }
 
             UIBase::Base01GroupOptions grpOpts{};
+            grpOpts.compact = true;
             grpOpts.title = L"\u6D3B\u8DC3\u6587\u4EF6\u4F20\u8F93";
             m_summaryGroups.push_back(UIBase::CreateBase01Group(snap, txBody, std::move(grpOpts)));
             m_synergyTabHost.Children().Append(m_summaryGroups.back().Root());
@@ -1236,6 +1248,7 @@ void UIP3QuickPanel::BuildSynergyTab()
         linkBody.Children().Append(m_summaryButtons.back().Root());
 
         UIBase::Base01GroupOptions grpOpts{};
+        grpOpts.compact = true;
         grpOpts.title = L"\u63A7\u5236\u4E2D\u5FC3\u76F4\u8FBE";
         m_summaryGroups.push_back(UIBase::CreateBase01Group(snap, linkBody, std::move(grpOpts)));
         m_synergyTabHost.Children().Append(m_summaryGroups.back().Root());
@@ -1297,6 +1310,7 @@ void UIP3QuickPanel::BuildAudioTab()
     if (outName.empty()) outName = L"系统默认输出";
 
     UIBase::Base09ReadoutOptions outOpts{};
+    outOpts.compact = true;
     outOpts.label = L"当前音频输出";
     outOpts.value = outName;
     outOpts.reason = L"已发现 " + std::to_wstring((std::max)(0, m_state.audioOutputCount)) + L" 个输出设备";
@@ -1307,6 +1321,7 @@ void UIP3QuickPanel::BuildAudioTab()
     content.Children().Append(m_summaryReadouts.back().Root());
 
     UIBase::Base09ReadoutOptions aecOpts{};
+    aecOpts.compact = true;
     aecOpts.label = L"回声消除 (AEC)";
     aecOpts.value = m_state.autoSpeakerAecEnabled
         ? (m_state.aecCurrentlyActive ? L"已激活" : L"已启用（待机）")
@@ -1334,6 +1349,7 @@ void UIP3QuickPanel::BuildAudioTab()
     content.Children().Append(m_summaryButtons.back().Root());
 
     UIBase::Base01GroupOptions grpOpts{};
+    grpOpts.compact = true;
     grpOpts.title = L"音频协同摘要";
     grpOpts.subtitle = L"只读状态预览，路由与设备配置请在控制中心操作";
     m_summaryGroups.push_back(UIBase::CreateBase01Group(snap, content, std::move(grpOpts)));
@@ -1372,16 +1388,13 @@ void UIP3QuickPanel::ApplyThemeVisuals()
     if (m_airBackdrop)
     {
         LiquidGlass::ApplyAirBackdrop(m_airBackdrop, palette, false);
-    }
-    if (m_eyebrowText)
-    {
-        UIThemeWin::ApplyFontSpec(m_eyebrowText, snap.tokens.typeCaption, scale);
-        m_eyebrowText.Foreground(UIThemeWin::ToBrush(snap.tokens.Color("color.secondary")));
+        UIThemeWin::ApplyWindowMaterial(m_window, m_airBackdrop, snap);
     }
     if (m_titleText)
     {
-        UIThemeWin::ApplyFontSpec(m_titleText, snap.tokens.typeSection, scale);
-        m_titleText.FontSize((std::max)(15.0, 16.0 * scale));
+        UIThemeWin::ApplyFontSpec(m_titleText, snap.tokens.typeTitle, scale);
+        m_titleText.FontSize((std::max)(18.0, 20.0 * scale));
+        m_titleText.FontWeight(UIThemeWin::ToFontWeight(700));
         m_titleText.Foreground(UIThemeWin::ToBrush(snap.tokens.Color("color.ink")));
     }
     if (m_footerDivider)
@@ -1514,7 +1527,7 @@ void UIP3QuickPanel::RefreshHotplugOrStateNotice()
         show = true;
         opts.kind = UIBase::Base10NoticeKind::Empty;
         opts.title = L"当前亮度读数未知";
-        opts.reason = L"尚未获取到硬件亮度读数（不假冒 0%），请稍候或刷新状态。";
+        opts.reason = L"暂时无法读取亮度，请稍后刷新。";
         sig = L"unknown|" + selected->id;
     }
 
@@ -1551,6 +1564,7 @@ void UIP3QuickPanel::RebuildActiveTabContent(bool force)
             UIBase::Base05OptionGroupOptions opts{};
             opts.selectionMode = UIBase::Base05SelectionMode::Single;
             opts.accessibleName = L"显示器选择";
+            opts.equalWidths = true;
             // D02/D14: the external selector never lists the Tier 0 built-in screen (own WMI card below).
             for (auto const& s : m_summary.screens)
             {
@@ -1800,10 +1814,6 @@ void UIP3QuickPanel::RebuildActiveTabContent(bool force)
 
 void UIP3QuickPanel::UpdateHeaderAndFooter()
 {
-    if (m_titleText)
-    {
-        m_titleText.Text(winrt::hstring(ActiveScreenDisplayName()));
-    }
     if (m_calibrationBtn)
     {
         // Layout-04 (L06): shared CalibrationEntryState with the Control Center Layout page.
@@ -2264,8 +2274,8 @@ void UIP3QuickPanel::BuildM1Modules()
             }
         });
     UIBase::Base01GroupOptions builtinOpts{};
+    builtinOpts.compact = true;
     builtinOpts.title = L"内置屏亮度";
-    builtinOpts.subtitle = L"笔记本内置屏 WMI 调光（只读列表项，无绑定）";
     builtinOpts.accessibleName = L"内置屏亮度控制";
     m_builtinGroup = std::make_unique<UIBase::Base01Group>(
         UIBase::CreateBase01Group(snap, m_builtinSlider.Root(), std::move(builtinOpts)));
@@ -2325,8 +2335,9 @@ void UIP3QuickPanel::BuildM1Modules()
     adjustBody.Children().Append(m_muteRow);
 
     UIBase::Base01GroupOptions adjustOpts{};
+    adjustOpts.compact = true;
     adjustOpts.title = L"对比度与显示器音量";
-    adjustOpts.subtitle = L"仅在显示器支持时显示；切换屏幕不继承旧值";
+
     adjustOpts.accessibleName = L"对比度与显示器音量";
     m_adjustGroup = std::make_unique<UIBase::Base01Group>(
         UIBase::CreateBase01Group(snap, adjustBody, std::move(adjustOpts)));
@@ -2440,8 +2451,10 @@ void UIP3QuickPanel::SyncM1Modules(bool force)
         if (externalSelected)
         {
             bool const online = proj.externalBrightness.online;
-            std::wstring reason = TransportLabel(m_state.activeChannel);
-            reason += online ? L" \u00B7 在线" : L" \u00B7 离线";
+            std::wstring reason;
+            if (online && m_state.activeChannel != TrayProtocol::TransportChannel::None)
+                reason = TransportLabel(m_state.activeChannel) + L" · ";
+            reason += online ? L"在线" : L"离线";
             m_statusReadout->Root().Visibility(Visibility::Visible);
             m_statusReadout->Update(
                 TierLabel(m_state.selectedTier),
@@ -2536,6 +2549,7 @@ void UIP3QuickPanel::SyncM1Modules(bool force)
 
             UIBase::Base05OptionGroupOptions modeOpts{};
             modeOpts.selectionMode = UIBase::Base05SelectionMode::Single;
+            modeOpts.equalWidths = true;
             modeOpts.accessibleName = L"画面模式";
             wchar_t const* modeNames[3] = { L"标准", L"游戏", L"电影" };
             for (int i = 0; i < 3; ++i)
@@ -2560,6 +2574,7 @@ void UIP3QuickPanel::SyncM1Modules(bool force)
 
             UIBase::Base05OptionGroupOptions dimOpts{};
             dimOpts.selectionMode = UIBase::Base05SelectionMode::Single;
+            dimOpts.equalWidths = true;
             dimOpts.accessibleName = L"精密控光";
             wchar_t const* dimNames[4] = { L"关", L"低", L"中", L"高" };
             for (int i = 0; i < 4; ++i)
@@ -2600,8 +2615,16 @@ void UIP3QuickPanel::SyncM1Modules(bool force)
             }
 
             UIBase::Base01GroupOptions grpOpts{};
-            grpOpts.title = L"画面模式与精密控光";
-            grpOpts.subtitle = L"仅智能显示器";
+            grpOpts.compact = true;
+            grpOpts.title = L"画面与控光";
+            grpOpts.collapsible = true;
+            grpOpts.initiallyExpanded = m_pictureExpanded;
+            grpOpts.onExpandedChanged = [this, alive = m_alive](bool expanded) {
+                if (!alive || !*alive) return;
+                m_pictureExpanded = expanded;
+                ResizeToFitContent();
+                PositionPanel();
+            };
             grpOpts.accessibleName = L"画面模式与精密控光";
             m_pictureGroup = std::make_unique<UIBase::Base01Group>(
                 UIBase::CreateBase01Group(snap, body, std::move(grpOpts)));
@@ -2765,6 +2788,7 @@ void UIP3QuickPanel::RebuildInputModule(bool force)
     {
         UIBase::Base05OptionGroupOptions opts{};
         opts.selectionMode = UIBase::Base05SelectionMode::Single;
+        opts.equalWidths = true;
         opts.accessibleName = L"输入源";
         for (int i = 0; i < 4; ++i)
         {
@@ -2855,7 +2879,7 @@ void UIP3QuickPanel::RebuildInputModule(bool force)
         AddCol(syncRow, GridUnitType::Star, 1.0);
         AddCol(syncRow, GridUnitType::Auto, 0.0);
         TextBlock syncLabel;
-        syncLabel.Text(syncEligible ? L"多屏同步切源" : L"多屏同步切源（仅一块可切换屏幕，不可用）");
+        syncLabel.Text(syncEligible ? L"多屏同步切源" : L"多屏同步切源（需要两块屏幕）");
         syncLabel.TextWrapping(TextWrapping::Wrap);
         syncLabel.VerticalAlignment(VerticalAlignment::Center);
         m_inputTexts.push_back(syncLabel);
@@ -2915,8 +2939,9 @@ void UIP3QuickPanel::RebuildInputModule(bool force)
     }
 
     UIBase::Base01GroupOptions grpOpts{};
+    grpOpts.compact = true;
     grpOpts.title = L"输入源";
-    grpOpts.subtitle = isSmart ? L"智能显示器输入源" : L"DDC/CI 单向输入源";
+    if (!isSmart) grpOpts.subtitle = L"DDC/CI · 单向切换";
     grpOpts.accessibleName = L"输入源选择";
     m_inputGroup = std::make_unique<UIBase::Base01Group>(
         UIBase::CreateBase01Group(snap, body, std::move(grpOpts)));
@@ -2990,6 +3015,7 @@ void UIP3QuickPanel::RebuildRecoveryModule(bool force)
         break;
     }
     UIBase::Base09ReadoutOptions readoutOpts{};
+    readoutOpts.compact = true;
     readoutOpts.label = L"屏幕状态";
     readoutOpts.value = value;
     readoutOpts.reason = detail;
@@ -3019,8 +3045,7 @@ void UIP3QuickPanel::RebuildRecoveryModule(bool force)
     {
         UIBase::Base10NoticeOptions guard{};
         guard.kind = UIBase::Base10NoticeKind::Restricted;
-        guard.title = L"至少保留一块活跃屏幕";
-        guard.reason = L"最后一块活跃屏幕不能软断开，以免失去全部画面输出。";
+        guard.title = L"至少保留一块屏幕显示画面";
         m_recoveryNotices.push_back(UIBase::CreateBase10InlineNotice(snap, std::move(guard)));
         body.Children().Append(m_recoveryNotices.back().Root());
     }
@@ -3041,8 +3066,7 @@ void UIP3QuickPanel::RebuildRecoveryModule(bool force)
     }
 
     UIBase::Base01GroupOptions grpOpts{};
-    grpOpts.title = L"屏幕恢复";
-    grpOpts.subtitle = L"区分软断开、亮度归零与输入切走";
+    grpOpts.compact = true;
     grpOpts.accessibleName = L"屏幕恢复与软断开";
     m_recoveryGroup = std::make_unique<UIBase::Base01Group>(
         UIBase::CreateBase01Group(snap, body, std::move(grpOpts)));

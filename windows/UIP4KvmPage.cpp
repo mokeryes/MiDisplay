@@ -362,7 +362,7 @@ struct UIP4KvmPage::Impl
 
             UIBase::Base01GroupOptions grpOpts{};
             grpOpts.title = L"\u5FEB\u6377\u952E\u4E0E\u8DE8\u5C4F\u884C\u4E3A"; // 快捷键与跨屏行为
-            grpOpts.subtitle = L"\u5F55\u5236\u65F6\u5355\u6B21 Esc \u4EC5\u53D6\u6D88\u5F55\u5236\u4E0D\u5173\u95ED\u7A97\u53E3\uFF1B\u4E09\u8FDE\u6309 Esc \u59CB\u7EC8\u4F18\u5148\u7D27\u6025\u6536\u56DE";
+            grpOpts.subtitle = L"录制时按 Esc 取消，快速连按三次 Esc 紧急收回键鼠";
             hotkeyPrefsGroup = std::make_unique<UIBase::Base01Group>(
                 UIBase::CreateBase01Group(snap, body, std::move(grpOpts)));
 
@@ -573,7 +573,7 @@ struct UIP4KvmPage::Impl
 
             UIBase::Base01GroupOptions grpOpts{};
             grpOpts.title = L"\u8DE8\u5C4F\u952E\u9F20\u4F1A\u8BDD"; // 跨屏键鼠会话
-            grpOpts.subtitle = L"\u72EC\u7ACB\u4E94\u6001\uFF1A\u65E0\u5BF9\u7AEF / \u5DF2\u5173\u95ED / \u5DF2\u5F00\u542F\u5F00\u653E / \u9501\u5B9A\u5F53\u524D\u5C4F / \u5DF2\u7D27\u6025\u6536\u56DE";
+            grpOpts.subtitle = L"快速连按三次 Esc 可将键鼠收回本机";
             groups.push_back(UIBase::CreateBase01Group(snap, body, std::move(grpOpts)));
             sessionHost.Child(groups.back().Root());
         }
@@ -605,7 +605,7 @@ struct UIP4KvmPage::Impl
             };
             makeColHeader(L"\u672C\u673A\u6309\u952E (Windows)", 0);
             makeColHeader(L"\u5BF9\u7AEF\u6620\u5C04", 1);
-            makeColHeader(L"\u8BF4\u660E\uFF08\u53EA\u8BFB\uFF09", 2);
+            makeColHeader(L"说明", 2);
             tableBody.Children().Append(headerRow);
 
             for (size_t i = 0; i < mapRows.size(); ++i)
@@ -656,10 +656,10 @@ struct UIP4KvmPage::Impl
             }
 
             UIBase::Base01GroupOptions mapGrpOpts{};
-            mapGrpOpts.title = L"\u6309\u952E\u6620\u5C04\u8BF4\u660E\uFF08\u53EA\u8BFB\uFF09";
+            mapGrpOpts.title = L"跨系统按键映射";
             mapGrpOpts.subtitle = peerOs.empty()
                 ? std::wstring(L"\u5F53\u524D\u6309\u540C\u6784 Windows \u89C4\u5219\u5C55\u793A\uFF0C\u8FDE\u63A5 macOS \u540E\u81EA\u52A8\u5207\u6362\u4E3A\u8DE8\u7CFB\u7EDF\u6620\u5C04\u8868")
-                : (L"\u5F53\u524D\u5BF9\u7AEF\u7CFB\u7EDF\uFF1A" + peerOs + L" \u00B7 \u6620\u5C04\u8868\u4E3A\u53EA\u8BFB\u8BF4\u660E");
+                : (L" · 仅供参考" + peerOs + L" \u00B7 \u6620\u5C04\u8868\u4E3A\u53EA\u8BFB\u8BF4\u660E");
             groups.push_back(UIBase::CreateBase01Group(snap, tableBody, std::move(mapGrpOpts)));
             keyMappingHost.Child(groups.back().Root());
         }
@@ -775,7 +775,7 @@ struct UIP4KvmPage::Impl
 
             UIBase::Base03RowOptions edgeRow{};
             edgeRow.title = L"\u8FD1\u8FB9\u8F89\u5149\u4E0E\u8DE8\u673A\u62D6\u62FD\u968F\u884C\u5FBD\u6807";
-            edgeRow.summary = L"\u70B9\u51FB\u7A7F\u900F\uFF08WS_EX_TRANSPARENT | WS_EX_NOACTIVATE\uFF09\uFF0C\u4EC5\u5728\u5149\u6807\u903C\u8FD1\u53EF\u7A7F\u8D8A\u63A5\u7F1D\u6216\u62D6\u62FD\u6587\u4EF6\u65F6\u6309\u9700\u663E\u793A\uFF0C\u4E0D\u62A2\u7126\u70B9\u4E14\u4E0D\u62E6\u622A OLE \u62D6\u653E\u3002";
+            edgeRow.summary = L"光标靠近屏幕边缘或拖动文件时显示跨屏提示，不会拦截点击或拖放。";
             edgeRow.iconGlyph = L"\uE8B0";
             edgeRow.mode = UIBase::Base03Mode::ReadOnly;
             rows.push_back(UIBase::CreateBase03SettingsRow(snap, std::move(edgeRow)));

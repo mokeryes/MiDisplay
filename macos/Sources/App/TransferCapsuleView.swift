@@ -362,22 +362,11 @@ struct TransferCapsuleView: View {
                 }
             }
 
-            // Strictly FLAT linear progress bar (Base-11 compliant: zero shadows, zero bevels, zero slider thumb)
-            GeometryReader { geo in
-                let barColor: Color = (isPaused || isVerifying) ? p.warning : p.positive
-                let fraction = min(max(snap.fraction, 0), 1)
-                let fillWidth = snap.manifestFinal
-                    ? max(fraction > 0 ? 4 : 0, geo.size.width * CGFloat(fraction))
-                    : max(24, geo.size.width * 0.28)
-                ZStack(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 2, style: .continuous)
-                        .fill(p.tile)
-                    RoundedRectangle(cornerRadius: 2, style: .continuous)
-                        .fill(barColor)
-                        .frame(width: fillWidth)
-                }
-            }
-            .frame(height: 4)
+            UIBaseProgressTrack(
+                fraction: Double(snap.fraction),
+                segmented: !snap.manifestFinal || isVerifying,
+                track: p.tile, fill: (isPaused || isVerifying) ? p.warning : p.ink, height: 4
+            )
         }
     }
 

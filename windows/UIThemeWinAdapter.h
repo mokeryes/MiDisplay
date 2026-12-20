@@ -104,6 +104,33 @@ namespace UIThemeWin
             || !snapshot.environment.supportsGlass;
     }
 
+    // Apply native blur once per window. Keep the gradient above the backdrop
+    // and the opaque content cards above both, so text never inherits opacity.
+    inline void ApplyWindowMaterial(
+        winrt::Microsoft::UI::Xaml::Window const& window,
+        winrt::Microsoft::UI::Xaml::Controls::Grid const& tint,
+        UITheme::ThemeSnapshot const& snapshot)
+    {
+        using namespace winrt::Microsoft::UI::Xaml::Media;
+        bool const glass = !IsHybridNeumorphism(snapshot) && !ShouldFallbackToSolid(snapshot)
+            && !snapshot.isMinimalFallback && snapshot.tokens.materialFloating != UITheme::MaterialKind::Solid;
+        tint.Opacity(1.0);
+        try
+        {
+            auto const current = window.SystemBackdrop();
+            if (glass)
+            {
+                if (!current) window.SystemBackdrop(DesktopAcrylicBackdrop());
+                tint.Opacity(0.68);
+            }
+            else if (current) window.SystemBackdrop(nullptr);
+        }
+        catch (winrt::hresult_error const&)
+        {
+            // Unsupported composition or teardown: the fully opaque tint remains.
+        }
+    }
+
     inline UITheme::ColorValue FocusColor(UITheme::ThemeSnapshot const& snapshot) noexcept
     {
         return snapshot.tokens.Color("color.focus");

@@ -29,7 +29,9 @@
 #include <winrt/Microsoft.UI.Input.h>
 #include <winrt/Microsoft.UI.Xaml.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
+#include <winrt/Microsoft.UI.Xaml.Automation.Peers.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
+#include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Microsoft.UI.Xaml.Documents.h>
 #include <winrt/Microsoft.UI.Xaml.Input.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
@@ -205,6 +207,32 @@ namespace UIBase
                 UIThemeWin::ToBrush(UITheme::ColorValue::FromRgba(0, 0, 0, 0)));
         }
 
+        // WinUI owns capture, keyboard activation, and the UI Automation Invoke
+        // pattern. The existing themed content owns all visible states.
+        inline winrt::Microsoft::UI::Xaml::Controls::Button ActionTarget(
+            winrt::Microsoft::UI::Xaml::UIElement const& content)
+        {
+            using namespace winrt::Microsoft::UI::Xaml;
+            Controls::Button button;
+            auto clear = UIThemeWin::ToBrush(UITheme::ColorValue::FromRgba(0, 0, 0, 0));
+            button.Background(clear);
+            button.BorderThickness(Thickness{});
+            button.Padding(Thickness{});
+            button.MinWidth(0);
+            button.MinHeight(0);
+            button.HorizontalAlignment(HorizontalAlignment::Stretch);
+            button.VerticalAlignment(VerticalAlignment::Stretch);
+            button.HorizontalContentAlignment(HorizontalAlignment::Stretch);
+            button.VerticalContentAlignment(VerticalAlignment::Stretch);
+            button.UseSystemFocusVisuals(false);
+            for (auto name : { L"ButtonBackgroundPointerOver", L"ButtonBackgroundPressed",
+                               L"ButtonBackgroundDisabled", L"ButtonBorderBrushPointerOver",
+                               L"ButtonBorderBrushPressed", L"ButtonBorderBrushDisabled" })
+                button.Resources().Insert(winrt::box_value(winrt::hstring(name)), clear);
+            button.Content(content);
+            return button;
+        }
+
         inline void StyleMonochromeTextResources(
             winrt::Microsoft::UI::Xaml::Controls::Control const& ctrl,
             UITheme::ThemeSnapshot const& snapshot,
@@ -330,6 +358,7 @@ namespace UIBase
         std::wstring accessibleName;
         winrt::Microsoft::UI::Xaml::UIElement trailingAction{ nullptr };
         std::function<void(bool expanded)> onExpandedChanged;
+        bool compact{ false };
     };
 
     struct Base01Group
@@ -376,7 +405,7 @@ namespace UIBase
             bool collapsible{ false };
             bool expanded{ true };
             bool isEmpty{ false };
-            bool headerPressed{ false };
+            bool compact{ false };
             bool headerFocused{ false };
             std::wstring emptyText;
             std::function<void(bool)> onExpandedChanged;
@@ -407,10 +436,12 @@ namespace UIBase
                     : slots.line));
             state_->root.BorderThickness(UIThemeWin::ToThickness((std::max)(slots.stroke, 1.0)));
             state_->root.CornerRadius(UIThemeWin::ToCornerRadius(radius));
-            state_->root.Padding(UIThemeWin::ToThickness(slots.gap));
+            state_->root.Padding(UIThemeWin::ToThickness(state_->compact ? (std::min)(14.0, slots.gap) : slots.gap));
 
-            state_->layout.Spacing(state_->snapshot.tokens.spaceRow);
+            state_->layout.Spacing(state_->compact ? 7.0 : state_->snapshot.tokens.spaceRow);
             UIThemeWin::ApplyFontSpec(state_->titleBlock, state_->snapshot.tokens.typeSection, scale);
+            state_->titleBlock.FontSize((state_->compact ? 14.0 : 16.0) * scale);
+            state_->titleBlock.FontWeight(UIThemeWin::ToFontWeight(600));
             state_->titleBlock.Foreground(UIThemeWin::ToBrush(slots.text));
             UIThemeWin::ApplyFontSpec(state_->subtitleBlock, state_->snapshot.tokens.typeCaption, scale);
             state_->subtitleBlock.Foreground(UIThemeWin::ToBrush(slots.detail));
@@ -466,6 +497,7 @@ namespace UIBase
         auto st = std::make_shared<Base01Group::State>();
         st->snapshot = snapshot;
         st->collapsible = options.collapsible;
+        st->compact = options.compact;
         st->expanded = options.collapsible ? options.initiallyExpanded : true;
         st->isEmpty = options.isEmpty;
         st->emptyText = options.emptyText.empty() ? L"暂无内容" : options.emptyText;
@@ -492,7 +524,7 @@ namespace UIBase
         st->headerToggle = Border();
         st->headerToggle.Background(UIThemeWin::ToBrush(UITheme::ColorValue::FromRgba(0, 0, 0, 0)));
         st->headerToggle.Padding(UIThemeWin::ToThickness(2.0, 2.0, 6.0, 2.0));
-        st->headerToggle.IsTabStop(options.collapsible);
+        st->headerToggle.IsTabStop(false);
         st->headerToggle.UseSystemFocusVisuals(false);
 
         StackPanel titleCluster;
@@ -527,13 +559,19 @@ namespace UIBase
         st->headerFocusRing = Detail::CreateFocusRing(
             UITheme::ConcentricRadius(snapshot.tokens.radiusCard, 4.0), snapshot);
 
-        headerToggleHost.Children().Append(st->headerToggle);
+        Button expander{ nullptr };
+        if (options.collapsible)
+        {
+            expander = Detail::ActionTarget(st->headerToggle);
+            headerToggleHost.Children().Append(expander);
+        }
+        else headerToggleHost.Children().Append(st->headerToggle);
         headerToggleHost.Children().Append(st->headerFocusRing);
         headerRow.Children().Append(headerToggleHost);
 
         if (options.trailingAction)
         {
-            Grid::SetColumn(options.trailingAction, 1);
+            Grid::SetColumn(options.trailingAction.as<FrameworkElement>(), 1);
             headerRow.Children().Append(options.trailingAction);
         }
 
@@ -561,7 +599,7 @@ namespace UIBase
         if (!a11yName.empty())
         {
             Automation::AutomationProperties::SetName(st->root, winrt::hstring(a11yName));
-            Automation::AutomationProperties::SetName(st->headerToggle, winrt::hstring(a11yName));
+            if (expander) Automation::AutomationProperties::SetName(expander, winrt::hstring(a11yName));
         }
 
         Base01Group group;
@@ -585,44 +623,8 @@ namespace UIBase
                 if (cb) cb(nextExpanded);
             };
 
-            st->headerToggle.PointerPressed([weak](auto const&, PointerRoutedEventArgs const& args) {
-                if (auto s = weak.lock())
-                {
-                    if (Detail::IsPrimaryPointerPress(args, s->headerToggle))
-                    {
-                        s->headerPressed = true;
-                        args.Handled(true);
-                    }
-                }
-            });
-            st->headerToggle.PointerExited([weak](auto const&, auto const&) {
-                if (auto s = weak.lock()) s->headerPressed = false;
-            });
-            st->headerToggle.PointerCanceled([weak](auto const&, auto const&) {
-                if (auto s = weak.lock()) s->headerPressed = false;
-            });
-            st->headerToggle.PointerReleased([weak, toggleExpand](auto const&, PointerRoutedEventArgs const& args) {
-                bool valid = false;
-                if (auto s = weak.lock())
-                {
-                    if (s->headerPressed)
-                    {
-                        s->headerPressed = false;
-                        valid = Detail::IsPointerInside(args, s->headerToggle);
-                        args.Handled(true);
-                    }
-                }
-                if (valid) toggleExpand();
-            });
-            st->headerToggle.KeyDown([toggleExpand](auto const&, KeyRoutedEventArgs const& args) {
-                uint32_t const vk = static_cast<uint32_t>(args.Key());
-                if (vk == VK_RETURN || vk == VK_SPACE)
-                {
-                    args.Handled(true);
-                    toggleExpand();
-                }
-            });
-            st->headerToggle.GotFocus([weak](auto const&, auto const&) {
+            expander.Click([toggleExpand](auto const&, auto const&) { toggleExpand(); });
+            expander.GotFocus([weak](auto const&, auto const&) {
                 if (auto s = weak.lock())
                 {
                     s->headerFocused = true;
@@ -631,7 +633,7 @@ namespace UIBase
                     tmp.Refresh();
                 }
             });
-            st->headerToggle.LostFocus([weak](auto const&, auto const&) {
+            expander.LostFocus([weak](auto const&, auto const&) {
                 if (auto s = weak.lock())
                 {
                     s->headerFocused = false;
@@ -672,6 +674,8 @@ namespace UIBase
         std::wstring accessibleName;
         std::wstring tooltip;
         std::function<void()> onClick;
+        bool iconOnly{ false };
+        bool navigationRow{ false };
     };
 
     struct Base02Button
@@ -710,10 +714,10 @@ namespace UIBase
             {
                 state_->labelBlock.Text(winrt::hstring(label));
             }
-            if (state_->face)
+            if (state_->action)
             {
                 winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(
-                    state_->face, winrt::hstring(label));
+                    state_->action, winrt::hstring(label));
             }
         }
 
@@ -734,6 +738,8 @@ namespace UIBase
         {
             UITheme::ThemeSnapshot snapshot{};
             UITheme::BaseButtonState logic{};
+            winrt::Microsoft::UI::Xaml::Controls::Button action{ nullptr };
+            bool navigationRow{ false };
             Base02Variant variant{ Base02Variant::Standard };
             bool suppressShadows{ false };
             double minHeight{ 34.0 };
@@ -757,7 +763,7 @@ namespace UIBase
             auto const mask = state_->logic.ToStateMask();
             auto const slots = snap.ResolveComponent("Base-02", mask);
             auto relief = UIThemeWin::ResolveHybridRelief(snap, slots, state_->suppressShadows, true);
-            double const radius = (std::max)(8.0, state_->minHeight * 0.5);
+            double const radius = state_->navigationRow ? 11.0 : (std::max)(8.0, state_->minHeight * 0.5);
             double const scale = Detail::EffectiveScale(snap);
             bool const isHybrid = UIThemeWin::IsHybridNeumorphism(snap);
 
@@ -826,13 +832,29 @@ namespace UIBase
                 relief.isInsetTrack = true;
             }
 
+            if (state_->navigationRow)
+            {
+                relief.useTactileRelief = false;
+                if (!state_->logic.IsSelected())
+                {
+                    relief.fill = state_->logic.IsHovered() || state_->logic.IsPressed()
+                        ? snap.tokens.Color("color.hover") : UITheme::ColorValue::FromRgba(0, 0, 0, 0);
+                    fg = snap.tokens.Color("color.ink");
+                }
+                if (!snap.environment.highContrast) relief.borderThickness = 0.0;
+            }
             Detail::ApplyReliefShell(state_->shadowShell, state_->face, relief, radius, borderFallback);
-            state_->face.Padding(UIThemeWin::ToThickness(slots.gap * 2.0, 6.0, slots.gap * 2.0, 6.0));
-            state_->face.Opacity(state_->logic.IsEnabled() ? (state_->logic.IsPressed() ? 0.84 : 1.0) : 0.45);
-            state_->face.IsTabStop(state_->logic.IsEnabled());
+            state_->face.Padding(state_->glyphIcon && state_->labelBlock.Visibility() == winrt::Microsoft::UI::Xaml::Visibility::Collapsed
+                ? UIThemeWin::ToThickness(0.0)
+                : UIThemeWin::ToThickness(slots.gap * 2.0, 6.0, slots.gap * 2.0, 6.0));
+            bool const dim = !state_->logic.IsEnabled() && !state_->logic.IsSelected()
+                && !snap.environment.highContrast;
+            state_->face.Opacity(dim ? 0.55 : (state_->logic.IsPressed() ? 0.84 : 1.0));
+            state_->action.IsEnabled(state_->logic.IsEnabled() && !state_->logic.IsBusy());
 
             UIThemeWin::ApplyFontSpec(state_->labelBlock, slots.labelFont, scale);
-            state_->labelBlock.FontWeight(UIThemeWin::ToFontWeight(600));
+            state_->labelBlock.FontWeight(UIThemeWin::ToFontWeight(
+                state_->navigationRow && !state_->logic.IsSelected() ? 400 : 600));
             state_->labelBlock.Foreground(UIThemeWin::ToBrush(fg));
 
             if (state_->glyphIcon)
@@ -868,6 +890,7 @@ namespace UIBase
         auto st = std::make_shared<Base02Button::State>();
         st->snapshot = snapshot;
         st->variant = options.variant;
+        st->navigationRow = options.navigationRow;
         st->suppressShadows = options.suppressShadows;
         st->minHeight = (std::max)(28.0, options.minHeight);
         st->label = options.label;
@@ -883,7 +906,8 @@ namespace UIBase
 
         st->shadowShell = Border();
         st->shadowShell.MinHeight(st->minHeight);
-        st->root.Children().Append(st->shadowShell);
+        st->action = Detail::ActionTarget(st->shadowShell);
+        st->root.Children().Append(st->action);
 
         st->face = Border();
         st->face.MinHeight(st->minHeight);
@@ -892,8 +916,8 @@ namespace UIBase
 
         StackPanel content;
         content.Orientation(Orientation::Horizontal);
-        content.Spacing(6.0);
-        content.HorizontalAlignment(HorizontalAlignment::Center);
+        content.Spacing(options.navigationRow ? 10.0 : 6.0);
+        content.HorizontalAlignment(options.navigationRow ? HorizontalAlignment::Left : HorizontalAlignment::Center);
         content.VerticalAlignment(VerticalAlignment::Center);
         content.IsHitTestVisible(false);
 
@@ -908,13 +932,18 @@ namespace UIBase
             st->glyphIcon = FontIcon();
             st->glyphIcon.FontFamily(LiquidGlass::IconFontFamily());
             st->glyphIcon.Glyph(winrt::hstring(options.leadingGlyph));
-            st->glyphIcon.FontSize(13.0);
+            st->glyphIcon.FontSize(options.iconOnly ? 16.0 : 13.0);
             st->glyphIcon.VerticalAlignment(VerticalAlignment::Center);
             content.Children().Append(st->glyphIcon);
         }
 
         st->labelBlock = TextBlock();
         st->labelBlock.Text(winrt::hstring(options.label));
+        if (options.iconOnly && st->glyphIcon)
+        {
+            st->root.Width(st->minHeight);
+            st->labelBlock.Visibility(Visibility::Collapsed);
+        }
         st->labelBlock.MaxLines(1);
         st->labelBlock.TextTrimming(TextTrimming::CharacterEllipsis);
         st->labelBlock.VerticalAlignment(VerticalAlignment::Center);
@@ -927,10 +956,10 @@ namespace UIBase
         st->root.Children().Append(st->focusRing);
 
         std::wstring const a11yName = options.accessibleName.empty() ? options.label : options.accessibleName;
-        Automation::AutomationProperties::SetName(st->face, winrt::hstring(a11yName));
+        Automation::AutomationProperties::SetName(st->action, winrt::hstring(a11yName));
         if (!options.tooltip.empty())
         {
-            ToolTipService::SetToolTip(st->face, winrt::box_value(winrt::hstring(options.tooltip)));
+            ToolTipService::SetToolTip(st->action, winrt::box_value(winrt::hstring(options.tooltip)));
         }
 
         std::weak_ptr<Base02Button::State> weak = st;
@@ -943,14 +972,14 @@ namespace UIBase
             }
         };
 
-        st->face.PointerEntered([weak, refreshFn](auto const&, auto const&) {
+        st->action.PointerEntered([weak, refreshFn](auto const&, auto const&) {
             if (auto s = weak.lock())
             {
                 s->logic.SetHovered(true);
             }
             refreshFn();
         });
-        st->face.PointerExited([weak, refreshFn](auto const&, auto const&) {
+        st->action.PointerExited([weak, refreshFn](auto const&, auto const&) {
             if (auto s = weak.lock())
             {
                 s->logic.SetHovered(false);
@@ -958,70 +987,29 @@ namespace UIBase
             }
             refreshFn();
         });
-        st->face.PointerPressed([weak, refreshFn](auto const&, PointerRoutedEventArgs const& args) {
-            bool accepted = false;
-            if (auto s = weak.lock())
-            {
-                if (Detail::IsPrimaryPointerPress(args, s->face) && s->logic.PointerDown())
+        st->action.RegisterPropertyChangedCallback(Controls::Primitives::ButtonBase::IsPressedProperty(),
+            [weak, refreshFn](auto const&, auto const&) {
+                if (auto s = weak.lock())
                 {
-                    s->face.CapturePointer(args.Pointer());
-                    args.Handled(true);
-                    accepted = true;
+                    if (s->action.IsPressed()) s->logic.PointerDown();
+                    else s->logic.CancelPress();
+                    refreshFn();
                 }
-            }
-            if (accepted) refreshFn();
+            });
+        st->action.Click([weak](auto const&, auto const&) {
+            std::function<void()> callback;
+            if (auto s = weak.lock(); s && s->logic.IsEnabled() && !s->logic.IsBusy())
+                callback = s->onClick;
+            if (callback) callback();
         });
-        st->face.PointerReleased([weak, refreshFn](auto const&, PointerRoutedEventArgs const& args) {
-            std::function<void()> cb;
-            bool shouldFire = false;
-            if (auto s = weak.lock())
-            {
-                if (s->logic.IsPressed())
-                {
-                    bool const inside = Detail::IsPointerInside(args, s->face);
-                    shouldFire = s->logic.PointerUp(inside, [&]() { cb = s->onClick; });
-                    // Release capture AFTER finishing state transition in case PointerCaptureLost fires synchronously.
-                    s->face.ReleasePointerCapture(args.Pointer());
-                    args.Handled(true);
-                }
-            }
-            refreshFn();
-            if (shouldFire && cb) cb();
-        });
-        auto cancelFn = [weak, refreshFn](auto const&, auto const&) {
-            if (auto s = weak.lock())
-            {
-                s->logic.CancelPress();
-            }
-            refreshFn();
-        };
-        st->face.PointerCanceled(cancelFn);
-        st->face.PointerCaptureLost(cancelFn);
-        st->face.GotFocus([weak, refreshFn](auto const&, auto const&) {
+        st->action.GotFocus([weak, refreshFn](auto const&, auto const&) {
             if (auto s = weak.lock()) s->logic.SetFocused(true);
             refreshFn();
         });
-        st->face.LostFocus([weak, refreshFn](auto const&, auto const&) {
+        st->action.LostFocus([weak, refreshFn](auto const&, auto const&) {
             if (auto s = weak.lock()) s->logic.SetFocused(false);
             refreshFn();
         });
-        st->face.KeyDown([weak, refreshFn](auto const&, KeyRoutedEventArgs const& args) {
-            uint32_t const vk = static_cast<uint32_t>(args.Key());
-            if (vk != VK_RETURN && vk != VK_SPACE) return;
-            std::function<void()> cb;
-            bool shouldFire = false;
-            if (auto s = weak.lock())
-            {
-                shouldFire = s->logic.ActivateByKeyboard([&]() { cb = s->onClick; });
-            }
-            if (shouldFire)
-            {
-                args.Handled(true);
-                refreshFn();
-                if (cb) cb();
-            }
-        });
-
         Base02Button button;
         button.state_ = st;
         button.Refresh();
@@ -1380,7 +1368,7 @@ namespace UIBase
             state_->logic.SyncFromModel(initialConfirmedValue, true, false, false);
 
             state_->root = Grid();
-            state_->root.Height(kHeight);
+            state_->root.Height(kTargetHeight);
             state_->root.VerticalAlignment(VerticalAlignment::Center);
 
             StackPanel row;
@@ -1390,7 +1378,7 @@ namespace UIBase
 
             Grid trackHost;
             trackHost.Width(kWidth);
-            trackHost.Height(kHeight);
+            trackHost.Height(kTargetHeight);
 
             state_->shadowShell = Border();
             state_->shadowShell.Width(kWidth);
@@ -1399,8 +1387,8 @@ namespace UIBase
             state_->track = Border();
             state_->track.Width(kWidth);
             state_->track.Height(kHeight);
-            state_->track.IsTabStop(true);
-            state_->track.UseSystemFocusVisuals(false);
+            state_->shadowShell.IsHitTestVisible(false);
+            state_->shadowShell.VerticalAlignment(VerticalAlignment::Center);
 
             state_->knob = Border();
             state_->knob.Width(kKnobSize);
@@ -1415,22 +1403,40 @@ namespace UIBase
             state_->knobGlyph.FontSize(9.5);
             state_->knobGlyph.HorizontalAlignment(HorizontalAlignment::Center);
             state_->knobGlyph.VerticalAlignment(VerticalAlignment::Center);
-            state_->knob.Child(state_->knobGlyph);
+            Grid knobBody;
+            knobBody.Children().Append(state_->knobGlyph);
+            state_->knob.Child(knobBody);
 
             state_->track.Child(state_->knob);
             state_->shadowShell.Child(state_->track);
 
             state_->focusRing = Detail::CreateFocusRing(kHeight * 0.5, snapshot);
             trackHost.Children().Append(state_->shadowShell);
+            // The native toggle owns hit testing, keyboard and UI Automation.
+            // The themed track underneath draws the confirmed model value.
+            state_->action = Controls::Primitives::ToggleButton();
+            state_->action.Width(kWidth);
+            state_->action.Height(kTargetHeight);
+            state_->action.MinWidth(0);
+            state_->action.MinHeight(0);
+            state_->action.Opacity(0.0);
+            state_->action.UseSystemFocusVisuals(false);
+            trackHost.Children().Append(state_->action);
+            state_->focusRing.Height(kHeight);
+            state_->focusRing.VerticalAlignment(VerticalAlignment::Center);
             trackHost.Children().Append(state_->focusRing);
             row.Children().Append(trackHost);
 
             state_->pendingRing = ProgressRing();
             state_->pendingRing.Width(13.0);
             state_->pendingRing.Height(13.0);
+            // The toggle already reports pending status. Keep its decorative
+            // animation out of the control view of the accessibility tree.
+            Automation::AutomationProperties::SetAccessibilityView(
+                state_->pendingRing, Automation::Peers::AccessibilityView::Raw);
             state_->pendingRing.VerticalAlignment(VerticalAlignment::Center);
             state_->pendingRing.Visibility(Visibility::Collapsed);
-            row.Children().Append(state_->pendingRing);
+            knobBody.Children().Append(state_->pendingRing);
 
             state_->errorGlyph = FontIcon();
             state_->errorGlyph.FontFamily(LiquidGlass::IconFontFamily());
@@ -1438,100 +1444,55 @@ namespace UIBase
             state_->errorGlyph.FontSize(13.0);
             state_->errorGlyph.VerticalAlignment(VerticalAlignment::Center);
             state_->errorGlyph.Visibility(Visibility::Collapsed);
-            row.Children().Append(state_->errorGlyph);
+            row.Children().InsertAt(0, state_->errorGlyph);
 
             state_->root.Children().Append(row);
 
             std::weak_ptr<State> weak = state_;
-            auto triggerToggle = [weak]() {
-                std::function<void(bool)> cb;
-                bool targetValue = false;
-                bool fire = false;
-                if (auto s = weak.lock())
-                {
-                    if (s->suppressCallback_) return;
-                    fire = s->logic.UserToggle([&](bool nextVal) {
-                        targetValue = nextVal;
-                        cb = s->onRequestedValue;
-                    });
-                    Refresh(*s);
-                }
-                if (fire && cb)
-                {
-                    cb(targetValue);
-                }
+            auto changed = [weak](auto const& sender, auto const&) {
+                auto s = weak.lock();
+                if (!s || s->suppressCallback_) return;
+                auto checked = sender.template as<Controls::Primitives::ToggleButton>().IsChecked();
+                if (!checked) return;
+                auto callback = s->onRequestedValue;
+                bool const target = checked.Value();
+                bool const fire = s->logic.UserSet(target, [](bool) {});
+                // Restore confirmed state until the owner responds. The nested
+                // change is ignored and cannot issue a second request.
+                Refresh(*s);
+                if (fire && callback) callback(target);
             };
+            state_->action.Checked(changed);
+            state_->action.Unchecked(changed);
 
-            state_->track.PointerEntered([weak](auto const&, auto const&) {
+            state_->action.PointerEntered([weak](auto const&, auto const&) {
                 if (auto s = weak.lock())
                 {
                     s->logic.SetHovered(true);
                     Refresh(*s);
                 }
             });
-            state_->track.PointerExited([weak](auto const&, auto const&) {
+            state_->action.PointerExited([weak](auto const&, auto const&) {
                 if (auto s = weak.lock())
                 {
                     s->logic.SetHovered(false);
-                    s->pressed = false;
                     Refresh(*s);
                 }
             });
-            state_->track.PointerPressed([weak](auto const&, PointerRoutedEventArgs const& args) {
-                if (auto s = weak.lock())
-                {
-                    if (!s->logic.IsEnabled() || s->logic.IsPending()
-                        || !Detail::IsPrimaryPointerPress(args, s->track))
-                    {
-                        return;
-                    }
-                    s->pressed = true;
-                    s->track.CapturePointer(args.Pointer());
-                    args.Handled(true);
-                }
-            });
-            state_->track.PointerReleased([weak, triggerToggle](auto const&, PointerRoutedEventArgs const& args) {
-                bool valid = false;
-                if (auto s = weak.lock())
-                {
-                    if (s->pressed)
-                    {
-                        s->pressed = false;
-                        valid = s->logic.IsEnabled() && Detail::IsPointerInside(args, s->track);
-                        s->track.ReleasePointerCapture(args.Pointer());
-                        args.Handled(true);
-                    }
-                }
-                if (valid) triggerToggle();
-            });
-            auto cancelFn = [weak](auto const&, auto const&) {
-                if (auto s = weak.lock()) s->pressed = false;
-            };
-            state_->track.PointerCanceled(cancelFn);
-            state_->track.PointerCaptureLost(cancelFn);
-            state_->track.GotFocus([weak](auto const&, auto const&) {
+            state_->action.GotFocus([weak](auto const&, auto const&) {
                 if (auto s = weak.lock())
                 {
                     s->focused = true;
                     Refresh(*s);
                 }
             });
-            state_->track.LostFocus([weak](auto const&, auto const&) {
+            state_->action.LostFocus([weak](auto const&, auto const&) {
                 if (auto s = weak.lock())
                 {
                     s->focused = false;
                     Refresh(*s);
                 }
             });
-            state_->track.KeyDown([triggerToggle](auto const&, KeyRoutedEventArgs const& args) {
-                uint32_t const vk = static_cast<uint32_t>(args.Key());
-                if (vk == VK_RETURN || vk == VK_SPACE)
-                {
-                    args.Handled(true);
-                    triggerToggle();
-                }
-            });
-
             Refresh(*state_);
         }
 
@@ -1550,7 +1511,6 @@ namespace UIBase
             if (!state_) return;
             Detail::SuppressGuard guard(state_->suppressCallback_);
             state_->logic.SyncFromModel(confirmedValue, enabled, pending, failed);
-            state_->pressed = false;
             Refresh(*state_);
         }
 
@@ -1564,10 +1524,11 @@ namespace UIBase
 
         void SetAccessibleName(std::wstring const& name)
         {
-            if (!state_ || !state_->track) return;
+            if (!state_ || !state_->action) return;
             state_->accessibleName = name;
             winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(
-                state_->track, winrt::hstring(name));
+                state_->action, winrt::hstring(name));
+            Refresh(*state_);
         }
 
         void OnRequestedValue(std::function<void(bool)> callback)
@@ -1581,9 +1542,10 @@ namespace UIBase
         bool IsEnabled() const noexcept { return state_ && state_->logic.IsEnabled(); }
 
     private:
-        static constexpr double kWidth = 42.0;
-        static constexpr double kHeight = 24.0;
-        static constexpr double kKnobSize = 18.0;
+        static constexpr double kWidth = 46.0;
+        static constexpr double kTargetHeight = 32.0;
+        static constexpr double kHeight = 26.0;
+        static constexpr double kKnobSize = 20.0;
 
         struct State
         {
@@ -1591,13 +1553,13 @@ namespace UIBase
             UITheme::BaseToggleState logic{};
             bool suppressShadows{ false };
             bool suppressCallback_{ false };
-            bool pressed{ false };
             bool focused{ false };
             std::wstring accessibleName;
             std::function<void(bool)> onRequestedValue;
 
             winrt::Microsoft::UI::Xaml::Controls::Grid root{ nullptr };
             winrt::Microsoft::UI::Xaml::Controls::Border shadowShell{ nullptr };
+            winrt::Microsoft::UI::Xaml::Controls::Primitives::ToggleButton action{ nullptr };
             winrt::Microsoft::UI::Xaml::Controls::Border track{ nullptr };
             winrt::Microsoft::UI::Xaml::Controls::Border knob{ nullptr };
             winrt::Microsoft::UI::Xaml::Controls::FontIcon knobGlyph{ nullptr };
@@ -1606,7 +1568,7 @@ namespace UIBase
             winrt::Microsoft::UI::Xaml::Controls::FontIcon errorGlyph{ nullptr };
         };
 
-        static void Refresh(State const& s)
+        static void Refresh(State& s)
         {
             using namespace winrt::Microsoft::UI::Xaml;
             if (!s.track || !s.knob) return;
@@ -1627,8 +1589,14 @@ namespace UIBase
             relief.fill = trackFill;
 
             Detail::ApplyReliefShell(s.shadowShell, s.track, relief, kHeight * 0.5, slots.line);
-            s.track.Opacity(s.logic.IsEnabled() ? (s.logic.IsPending() ? 0.72 : 1.0) : 0.45);
-            s.track.IsTabStop(s.logic.IsEnabled());
+            s.track.Opacity(s.snapshot.environment.highContrast ? 1.0 :
+                (s.logic.IsEnabled() ? (s.logic.IsPending() ? 0.72 : 1.0) : 0.45));
+            {
+                Detail::SuppressGuard guard(s.suppressCallback_);
+                auto current = s.action.IsChecked();
+                if (!current || current.Value() != isOn) s.action.IsChecked(isOn);
+                s.action.IsEnabled(s.logic.IsEnabled() && !s.logic.IsPending());
+            }
 
             UITheme::ColorValue const knobBg = isOn
                 ? s.snapshot.tokens.Color("color.onSelected")
@@ -1644,11 +1612,11 @@ namespace UIBase
             if (s.knobGlyph)
             {
                 s.knobGlyph.Foreground(UIThemeWin::ToBrush(s.snapshot.tokens.Color("color.selected")));
-                s.knobGlyph.Visibility(isOn ? Visibility::Visible : Visibility::Collapsed);
+                s.knobGlyph.Visibility(isOn && !s.logic.IsPending() ? Visibility::Visible : Visibility::Collapsed);
             }
             if (s.pendingRing)
             {
-                Detail::StyleMonochromeProgressRing(s.pendingRing, s.snapshot.tokens.Color("color.ink"));
+                Detail::StyleMonochromeProgressRing(s.pendingRing, isOn ? s.snapshot.tokens.Color("color.selected") : UITheme::ColorValue::FromRgba(0x20, 0x20, 0x20, 0xFF));
                 s.pendingRing.IsActive(s.logic.IsPending());
                 s.pendingRing.Visibility(s.logic.IsPending() ? Visibility::Visible : Visibility::Collapsed);
             }
@@ -1666,7 +1634,7 @@ namespace UIBase
                 if (s.logic.IsPending()) status += L"，等待确认";
                 else if (s.logic.IsFailed()) status += L"，操作失败";
                 else if (!s.logic.IsEnabled()) status += L"，已禁用";
-                Automation::AutomationProperties::SetHelpText(s.track, winrt::hstring(status));
+                Automation::AutomationProperties::SetHelpText(s.action, winrt::hstring(status));
             }
         }
 
@@ -1689,6 +1657,7 @@ namespace UIBase
         std::wstring label;
         bool enabled{ true };
         std::wstring accessibleName;
+        std::wstring glyph;
     };
 
     struct Base05OptionGroupOptions
@@ -1699,6 +1668,7 @@ namespace UIBase
         bool suppressShadows{ false };
         std::wstring accessibleName;
         std::function<void(std::string const& id, bool desiredSelected)> onSelectionRequested;
+        bool equalWidths{ false };
     };
 
     struct Base05OptionGroup
@@ -1731,6 +1701,7 @@ namespace UIBase
         struct ItemVisual
         {
             Base05OptionItem meta{};
+            winrt::Microsoft::UI::Xaml::Controls::Button action{ nullptr };
             bool hovered{ false };
             bool pressed{ false };
             bool focused{ false };
@@ -1752,6 +1723,7 @@ namespace UIBase
 
             winrt::Microsoft::UI::Xaml::Controls::Border root{ nullptr };
             winrt::Microsoft::UI::Xaml::Controls::StackPanel row{ nullptr };
+            winrt::Microsoft::UI::Xaml::Controls::Grid columns{ nullptr };
         };
 
         static bool IsIdSelected(State const& s, std::string const& id)
@@ -1815,16 +1787,17 @@ namespace UIBase
                         ? itemSlots.fill
                         : (snap.environment.highContrast ? UIThemeWin::FocusColor(snap) : itemSlots.line)));
                 v.pill.Opacity(v.meta.enabled ? (v.pressed ? 0.80 : 1.0) : 0.42);
-                v.pill.IsTabStop(v.meta.enabled);
+                v.action.IsEnabled(v.meta.enabled);
 
                 UIThemeWin::ApplyFontSpec(v.labelBlock, itemSlots.labelFont, scale);
+                if (state_->columns) v.labelBlock.FontSize(12.5 * scale);
                 v.labelBlock.FontWeight(UIThemeWin::ToFontWeight(selected ? 600 : 500));
                 v.labelBlock.Foreground(UIThemeWin::ToBrush(pillFg));
 
                 if (v.checkIcon)
                 {
                     v.checkIcon.Foreground(UIThemeWin::ToBrush(pillFg));
-                    bool const showCheck = !isSingle && selected;
+                    bool const showCheck = !v.meta.glyph.empty() || (!isSingle && selected);
                     v.checkIcon.Visibility(showCheck
                         ? winrt::Microsoft::UI::Xaml::Visibility::Visible
                         : winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
@@ -1833,7 +1806,7 @@ namespace UIBase
                 Detail::UpdateFocusRing(v.focusRing, v.focused, pillRadius, snap);
                 std::wstring const stateText = selected ? L"已选中" : L"未选中";
                 winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetHelpText(
-                    v.pill, winrt::hstring(v.meta.enabled ? stateText : (stateText + L"，不可用")));
+                    v.action, winrt::hstring(v.meta.enabled ? stateText : (stateText + L"，不可用")));
             }
         }
 
@@ -1858,7 +1831,28 @@ namespace UIBase
         st->root = Border();
         st->row = StackPanel();
         st->row.Orientation(Orientation::Horizontal);
-        st->root.Child(st->row);
+        if (options.equalWidths)
+        {
+            st->columns = Grid();
+            st->columns.ColumnSpacing(3.0);
+            st->columns.RowSpacing(3.0);
+            auto const count = static_cast<int>(options.items.size());
+            int const cols = (std::min)(count, 4);
+            for (int i = 0; i < cols; ++i)
+            {
+                ColumnDefinition column;
+                column.Width(GridLength{1.0, GridUnitType::Star});
+                st->columns.ColumnDefinitions().Append(column);
+            }
+            for (int i = 0; i < count; i += cols)
+            {
+                RowDefinition row;
+                row.Height(GridLength{1.0, GridUnitType::Auto});
+                st->columns.RowDefinitions().Append(row);
+            }
+            st->root.Child(st->columns);
+        }
+        else st->root.Child(st->row);
 
         if (!options.accessibleName.empty())
         {
@@ -1896,13 +1890,17 @@ namespace UIBase
 
             vis.host = Grid();
             vis.pill = Border();
-            vis.pill.Height(30.0);
-            vis.pill.Padding(UIThemeWin::ToThickness(12.0, 0.0, 12.0, 0.0));
+            vis.pill.MinHeight(options.equalWidths ? 32.0 : 30.0);
+            double const inset = options.equalWidths ? 6.0 : 12.0;
+            vis.pill.Padding(UIThemeWin::ToThickness(inset, 0.0, inset, 0.0));
             vis.pill.UseSystemFocusVisuals(false);
 
-            StackPanel inner;
-            inner.Orientation(Orientation::Horizontal);
-            inner.Spacing(5.0);
+            Grid inner;
+            ColumnDefinition iconColumn, labelColumn;
+            iconColumn.Width(GridLength{1.0, GridUnitType::Auto});
+            labelColumn.Width(GridLength{1.0, GridUnitType::Star});
+            inner.ColumnDefinitions().Append(iconColumn);
+            inner.ColumnDefinitions().Append(labelColumn);
             inner.HorizontalAlignment(HorizontalAlignment::Center);
             inner.VerticalAlignment(VerticalAlignment::Center);
             inner.IsHitTestVisible(false);
@@ -1911,10 +1909,17 @@ namespace UIBase
             vis.checkIcon.FontFamily(LiquidGlass::IconFontFamily());
             vis.checkIcon.Glyph(L"\uE73E");
             vis.checkIcon.FontSize(11.0);
+            if (!vis.meta.glyph.empty())
+            {
+                vis.checkIcon.Glyph(winrt::hstring(vis.meta.glyph));
+                vis.checkIcon.FontSize(15.0);
+            }
             vis.checkIcon.VerticalAlignment(VerticalAlignment::Center);
+            vis.checkIcon.Margin(UIThemeWin::ToThickness(0.0, 0.0, 5.0, 0.0));
             inner.Children().Append(vis.checkIcon);
 
             vis.labelBlock = TextBlock();
+            Grid::SetColumn(vis.labelBlock, 1);
             vis.labelBlock.Text(winrt::hstring(vis.meta.label));
             vis.labelBlock.MaxLines(1);
             vis.labelBlock.TextTrimming(TextTrimming::CharacterEllipsis);
@@ -1924,11 +1929,12 @@ namespace UIBase
             vis.pill.Child(inner);
             vis.focusRing = Detail::CreateFocusRing(15.0, snapshot);
 
-            vis.host.Children().Append(vis.pill);
+            vis.action = Detail::ActionTarget(vis.pill);
+            vis.host.Children().Append(vis.action);
             vis.host.Children().Append(vis.focusRing);
 
             std::wstring const a11y = vis.meta.accessibleName.empty() ? vis.meta.label : vis.meta.accessibleName;
-            Automation::AutomationProperties::SetName(vis.pill, winrt::hstring(a11y));
+            Automation::AutomationProperties::SetName(vis.action, winrt::hstring(a11y));
 
             auto refreshFn = [weak]() {
                 if (auto s = weak.lock())
@@ -1939,14 +1945,14 @@ namespace UIBase
                 }
             };
 
-            vis.pill.PointerEntered([weak, i, refreshFn](auto const&, auto const&) {
+            vis.action.PointerEntered([weak, i, refreshFn](auto const&, auto const&) {
                 if (auto s = weak.lock(); s && i < s->visuals.size())
                 {
                     s->visuals[i].hovered = true;
                 }
                 refreshFn();
             });
-            vis.pill.PointerExited([weak, i, refreshFn](auto const&, auto const&) {
+            vis.action.PointerExited([weak, i, refreshFn](auto const&, auto const&) {
                 if (auto s = weak.lock(); s && i < s->visuals.size())
                 {
                     s->visuals[i].hovered = false;
@@ -1954,57 +1960,51 @@ namespace UIBase
                 }
                 refreshFn();
             });
-            vis.pill.PointerPressed([weak, i, refreshFn](auto const&, PointerRoutedEventArgs const& args) {
-                if (auto s = weak.lock(); s && i < s->visuals.size() && s->visuals[i].meta.enabled)
-                {
-                    if (Detail::IsPrimaryPointerPress(args, s->visuals[i].pill))
+            vis.action.RegisterPropertyChangedCallback(Controls::Primitives::ButtonBase::IsPressedProperty(),
+                [weak, i, refreshFn](auto const&, auto const&) {
+                    if (auto s = weak.lock(); s && i < s->visuals.size())
                     {
-                        s->visuals[i].pressed = true;
-                        s->visuals[i].pill.CapturePointer(args.Pointer());
+                        s->visuals[i].pressed = s->visuals[i].action.IsPressed();
+                        refreshFn();
+                    }
+                });
+            // Arrows move focus without changing devices. Enter/Space activate the button.
+            vis.action.KeyDown([weak, i](auto const&, KeyRoutedEventArgs const& args) {
+                using Key = winrt::Windows::System::VirtualKey;
+                auto const key = args.Key();
+                if (key != Key::Left && key != Key::Right && key != Key::Up && key != Key::Down) return;
+                auto s = weak.lock();
+                if (!s || s->visuals.size() < 2) return;
+                auto const n = s->visuals.size();
+                bool const forward = key == Key::Right || key == Key::Down;
+                for (size_t step = 1; step < n; ++step)
+                {
+                    auto const& next = s->visuals[(i + (forward ? step : n - step)) % n];
+                    if (next.meta.enabled && next.action.Focus(FocusState::Keyboard))
+                    {
                         args.Handled(true);
+                        break;
                     }
                 }
-                refreshFn();
             });
-            vis.pill.PointerReleased([weak, i, refreshFn, requestItem](auto const&, PointerRoutedEventArgs const& args) {
-                bool valid = false;
-                if (auto s = weak.lock(); s && i < s->visuals.size() && s->visuals[i].pressed)
-                {
-                    s->visuals[i].pressed = false;
-                    valid = Detail::IsPointerInside(args, s->visuals[i].pill);
-                    s->visuals[i].pill.ReleasePointerCapture(args.Pointer());
-                    args.Handled(true);
-                }
-                refreshFn();
-                if (valid) requestItem(i);
-            });
-            auto cancelFn = [weak, i, refreshFn](auto const&, auto const&) {
-                if (auto s = weak.lock(); s && i < s->visuals.size())
-                {
-                    s->visuals[i].pressed = false;
-                }
-                refreshFn();
-            };
-            vis.pill.PointerCanceled(cancelFn);
-            vis.pill.PointerCaptureLost(cancelFn);
-            vis.pill.GotFocus([weak, i, refreshFn](auto const&, auto const&) {
+            vis.action.Click([i, requestItem](auto const&, auto const&) { requestItem(i); });
+            vis.action.GotFocus([weak, i, refreshFn](auto const&, auto const&) {
                 if (auto s = weak.lock(); s && i < s->visuals.size()) s->visuals[i].focused = true;
                 refreshFn();
             });
-            vis.pill.LostFocus([weak, i, refreshFn](auto const&, auto const&) {
+            vis.action.LostFocus([weak, i, refreshFn](auto const&, auto const&) {
                 if (auto s = weak.lock(); s && i < s->visuals.size()) s->visuals[i].focused = false;
                 refreshFn();
             });
-            vis.pill.KeyDown([i, requestItem](auto const&, KeyRoutedEventArgs const& args) {
-                uint32_t const vk = static_cast<uint32_t>(args.Key());
-                if (vk == VK_RETURN || vk == VK_SPACE)
-                {
-                    args.Handled(true);
-                    requestItem(i);
-                }
-            });
 
-            st->row.Children().Append(vis.host);
+            if (st->columns)
+            {
+                auto const columns = st->columns.ColumnDefinitions().Size();
+                Grid::SetColumn(vis.host, static_cast<int>(i % columns));
+                Grid::SetRow(vis.host, static_cast<int>(i / columns));
+                st->columns.Children().Append(vis.host);
+            }
+            else st->row.Children().Append(vis.host);
             st->visuals.push_back(std::move(vis));
         }
 
@@ -3328,6 +3328,7 @@ namespace UIBase
         Base09Credibility credibility{ Base09Credibility::Normal };
         UITheme::SemanticTone tone{ UITheme::SemanticTone::Neutral };
         std::wstring accessibleName;
+        bool compact{ false };
     };
 
     struct Base09StatusReadout
@@ -3374,6 +3375,7 @@ namespace UIBase
             std::wstring reason;
             std::wstring accessiblePrefix;
             std::wstring lastA11yText;
+            bool compact{ false };
             Base09Credibility credibility{ Base09Credibility::Normal };
             UITheme::SemanticTone tone{ UITheme::SemanticTone::Neutral };
 
@@ -3426,6 +3428,11 @@ namespace UIBase
             state_->labelBlock.Foreground(UIThemeWin::ToBrush(slots.detail));
 
             UIThemeWin::ApplyFontSpec(state_->valueBlock, slots.valueFont, scale);
+            if (state_->compact)
+            {
+                state_->valueBlock.FontSize(13.0 * scale);
+                state_->valueBlock.FontWeight(UIThemeWin::ToFontWeight(600));
+            }
             LiquidGlass::SetTabularDigits(state_->valueBlock);
             state_->valueBlock.Foreground(UIThemeWin::ToBrush(
                 state_->credibility == Base09Credibility::Unknown ? slots.detail : toneColors.textColor));
@@ -3481,6 +3488,7 @@ namespace UIBase
         st->unit = options.unit;
         st->reason = options.reason;
         st->credibility = options.credibility;
+        st->compact = options.compact;
         st->tone = options.tone;
         st->accessiblePrefix = options.accessibleName.empty() ? options.label : options.accessibleName;
 
@@ -3507,14 +3515,18 @@ namespace UIBase
         st->statusTag = TextBlock();
         st->statusTag.VerticalAlignment(VerticalAlignment::Center);
         headerRow.Children().Append(st->statusTag);
-        st->root.Children().Append(headerRow);
-
-        StackPanel valueRow;
-        valueRow.Orientation(Orientation::Horizontal);
-        valueRow.Spacing(4.0);
+        Grid valueRow;
+        ColumnDefinition numberCol, unitCol;
+        numberCol.Width(GridLength{1.0, GridUnitType::Star});
+        unitCol.Width(GridLength{1.0, GridUnitType::Auto});
+        valueRow.ColumnDefinitions().Append(numberCol);
+        valueRow.ColumnDefinitions().Append(unitCol);
+        valueRow.ColumnSpacing(3.0);
+        valueRow.HorizontalAlignment(HorizontalAlignment::Left);
         valueRow.VerticalAlignment(VerticalAlignment::Bottom);
 
         st->valueBlock = TextBlock();
+        st->valueBlock.TextWrapping(TextWrapping::Wrap);
         LiquidGlass::SetTabularDigits(st->valueBlock);
         st->valueBlock.VerticalAlignment(VerticalAlignment::Bottom);
         valueRow.Children().Append(st->valueBlock);
@@ -3522,8 +3534,28 @@ namespace UIBase
         st->unitBlock = TextBlock();
         st->unitBlock.Margin(UIThemeWin::ToThickness(0.0, 0.0, 0.0, 3.0));
         st->unitBlock.VerticalAlignment(VerticalAlignment::Bottom);
+        Grid::SetColumn(st->unitBlock, 1);
         valueRow.Children().Append(st->unitBlock);
-        st->root.Children().Append(valueRow);
+        if (options.compact)
+        {
+            Grid line;
+            ColumnDefinition labelCol, valueCol;
+            labelCol.Width(GridLength{1.0, GridUnitType::Auto});
+            valueCol.Width(GridLength{1.0, GridUnitType::Star});
+            line.ColumnDefinitions().Append(labelCol);
+            line.ColumnDefinitions().Append(valueCol);
+            line.ColumnSpacing(8.0);
+            line.Children().Append(headerRow);
+            Grid::SetColumn(valueRow, 1);
+            valueRow.HorizontalAlignment(HorizontalAlignment::Right);
+            line.Children().Append(valueRow);
+            st->root.Children().Append(line);
+        }
+        else
+        {
+            st->root.Children().Append(headerRow);
+            st->root.Children().Append(valueRow);
+        }
 
         st->reasonBlock = TextBlock();
         st->reasonBlock.TextWrapping(TextWrapping::Wrap);

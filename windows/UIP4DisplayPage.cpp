@@ -992,7 +992,7 @@ struct UIP4DisplayPage::Impl
         badges.Children().Append(statusReadout.Root());
         body.Children().Append(badges);
 
-        groupSelector = MakeGroup(body, L"显示器选择", L"按稳定屏幕身份锁定当前操作对象，不使用列表序号");
+        groupSelector = MakeGroup(body, L"显示器", L"选择要调节的屏幕");
     }
 
     std::wstring SelectorSignature() const
@@ -1064,7 +1064,7 @@ struct UIP4DisplayPage::Impl
                 selectorEmptyNotice = MakeNotice(
                     UIBase::Base10NoticeKind::Empty,
                     L"未检测到显示器",
-                    L"连接显示器后即可在此按稳定身份调节亮度。");
+                    L"连接显示器后即可调节亮度。");
                 selectorHost.Child(selectorEmptyNotice->Root());
             }
             else
@@ -1517,7 +1517,7 @@ struct UIP4DisplayPage::Impl
         groupAdjust = MakeGroup(
             body,
             L"屏幕调节",
-            L"亮度与快捷面板共享稳定身份锁；对比度与音量按真实能力显隐，未知读数不假冒 0%");
+            L"可调项目取决于显示器支持的功能");
     }
 
     void SyncBrightnessSlider(bool forceResetDrag)
@@ -1617,7 +1617,7 @@ struct UIP4DisplayPage::Impl
             show = true;
             n.kind = UIBase::Base10NoticeKind::Empty;
             n.title = L"亮度读数未知";
-            n.reason = L"尚未获取到硬件亮度值（不假冒 0%），请稍候或刷新。";
+            n.reason = L"暂时无法读取屏幕亮度，请稍后刷新。";
             sig = L"unknown|" + selected->id;
         }
 
@@ -4481,7 +4481,7 @@ struct UIP4DisplayPage::Impl
                 if (r.value == P4::CapabilitySupport::Unknown) cred = UIBase::Base09Credibility::Unknown;
                 capsDyn.h.readouts.push_back(MakeReadoutValue(
                     r.label, SupportLabel(r.value),
-                    r.value == P4::CapabilitySupport::Unknown ? std::wstring(L"尚未探测，不会显示为已支持") : std::wstring(),
+                    r.value == P4::CapabilitySupport::Unknown ? std::wstring(L"尚未检测") : std::wstring(),
                     cred, tone));
                 capsDyn.host.Children().Append(capsDyn.h.readouts.back().Root());
             }

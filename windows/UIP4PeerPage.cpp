@@ -855,10 +855,10 @@ struct UIP4PeerPage::Impl
             }
 
             std::wstring localSub = dir.localHostName.empty()
-                ? std::wstring(L"\u7BA1\u7406\u5F53\u524D\u6D3B\u52A8\u5BF9\u7AEF\u8FDE\u63A5\u4E0E\u94FE\u8DEF\u8D28\u91CF")
+                ? std::wstring(L"查看连接状态和网络质量")
                 : (L"\u672C\u673A\uFF1A" + dir.localHostName);
             UIBase::Base01GroupOptions activeGrpOpts{};
-            activeGrpOpts.title = L"\u5F53\u524D\u6D3B\u52A8\u8FDE\u63A5"; // 当前活动连接
+            activeGrpOpts.title = L"当前连接"; // 当前活动连接
             activeGrpOpts.subtitle = localSub;
             groups.push_back(UIBase::CreateBase01Group(snap, activeBody, std::move(activeGrpOpts)));
             activePeerHost.Child(groups.back().Root());
@@ -1000,10 +1000,10 @@ struct UIP4PeerPage::Impl
 
             UIBase::Base01GroupOptions histGrpOpts{};
             histGrpOpts.title = L"\u5386\u53F2\u4FE1\u4EFB\u4E3B\u673A"; // 历史信任主机
-            histGrpOpts.subtitle = L"\u5DF2\u81EA\u52A8\u8FC7\u6EE4\u5F53\u524D\u6D3B\u52A8\u5BF9\u7AEF\uFF1B\u5207\u6362\u5C06\u4E2D\u6B62\u65E7\u4E3B\u673A\u5728\u9014\u4F20\u8F93\u4E0E\u952E\u9F20\u72B6\u6001";
+            histGrpOpts.subtitle = L"切换电脑会中止当前传输和键鼠共享";
             histGrpOpts.isEmpty = historyPeers.empty() && switchNoticeText.empty()
                 && confirmKind != ActiveConfirmKind::RemoveTrustedSlot;
-            histGrpOpts.emptyText = L"\u6682\u65E0\u5176\u4ED6\u5386\u53F2\u4FE1\u4EFB\u4E3B\u673A\u69FD\u4F4D\u3002";
+            histGrpOpts.emptyText = L"暂无其他已信任的电脑。";
             groups.push_back(UIBase::CreateBase01Group(snap, historyBody, std::move(histGrpOpts)));
             trustedHistoryHost.Child(groups.back().Root());
         }

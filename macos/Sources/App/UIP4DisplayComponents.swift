@@ -50,14 +50,65 @@ struct UIP4DisplaySelectorList: View {
     let onSelect: (UIP4DisplayLayout.DisplayIdentityItem) -> Void
 
     @Environment(\.uiTheme) private var theme
+    @Environment(\.quickPanelDensity) private var isQuickPanel
 
     var body: some View {
         let p = theme.palette
-        VStack(alignment: .leading, spacing: p.spaceInline) {
-            ForEach(items) { item in
-                selectorRow(item: item, isSelected: item.id == selectedId, palette: p)
+        if isQuickPanel && items.count > 1 {
+            // Keep the full device name and transport available even in a narrow popup.
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 2), spacing: 6) {
+                ForEach(items) { item in
+                    compactDisplay(item, palette: p)
+                }
+            }
+        } else {
+            VStack(alignment: .leading, spacing: p.spaceInline) {
+                ForEach(items) { item in
+                    selectorRow(item: item, isSelected: item.id == selectedId, palette: p)
+                }
             }
         }
+    }
+
+    private func compactDisplay(
+        _ item: UIP4DisplayLayout.DisplayIdentityItem,
+        palette p: UIThemePaletteBridge
+    ) -> some View {
+        let selected = item.id == selectedId
+        let transport = item.activeTransportLabel ?? item.subtitle
+        let status = item.kind == .virtual ? "虚拟屏" : (!item.isOnline ? "离线" : (item.isSleeping ? "休眠" : "在线"))
+        let detail = [item.isPrimary ? "主屏" : "", status, transport, item.latencyText ?? ""]
+            .filter { !$0.isEmpty }.joined(separator: " · ")
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        return Button {
+            onSelect(item)
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 5) {
+                    Image(systemName: item.kind == .builtin ? "laptopcomputer" : "display")
+                    Text(item.displayName)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 0)
+                    if selected { Image(systemName: "checkmark") }
+                }
+                .font(p.snapshot.common.typeBody.swiftUIFont(sizeOverride: 12, weightOverride: .semibold))
+                .foregroundStyle(selected ? p.onSelected : p.ink)
+                Text(detail)
+                    .font(p.captionFont)
+                    .foregroundStyle(selected ? p.onSelected : p.secondary)
+                    .lineLimit(1)
+            }
+            .padding(9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(shape.fill(selected ? p.selected : p.tile))
+            .overlay(shape.strokeBorder(p.effectiveContourColor, lineWidth: p.effectiveContourWidth))
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .help(item.displayName + " · " + detail)
+        .accessibilityLabel(item.displayName + "，" + detail)
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
     }
 
     private func selectorRow(
@@ -248,7 +299,7 @@ private struct UIP4BuiltinAdjustmentCard: View {
 
         UIBaseGroup(
             title: "亮度调节",
-            subtitle: "内置屏幕 · 原生控光 0%–100%"
+            subtitle: "内置显示器"
         ) {
             VStack(alignment: .leading, spacing: p.spaceRow) {
                 UIBaseRangeSlider(
@@ -320,7 +371,7 @@ private struct UIP4SmartAdjustmentCard: View {
 
         UIBaseGroup(
             title: hideVolumeControl ? "背光调节" : "背光与音量",
-            subtitle: "智能显示器背光 1%–100%"
+            subtitle: "智能显示器"
         ) {
             VStack(alignment: .leading, spacing: p.spaceRow) {
                 UIBaseRangeSlider(
@@ -488,7 +539,7 @@ private struct UIP4ExternalAdjustmentCard: View {
 
         UIBaseGroup(
             title: "亮度与画面调节",
-            subtitle: "\(controller.shortBadgeText) · 外接屏范围 1%–100%"
+            subtitle: "\(controller.shortBadgeText) · 外接显示器"
         ) {
             VStack(alignment: .leading, spacing: p.spaceRow) {
                 if let error = controller.lastError, !error.isEmpty {
@@ -538,7 +589,7 @@ private struct UIP4ExternalAdjustmentCard: View {
                         .map(\.summaryText)
                         .joined(separator: " · ")
                     UIBaseSettingsRow(
-                        title: controller.isUsingAlphaOverlay ? "已启用软件遮罩调光（Tier 4）" : "可切换软件遮罩调光（Tier 4）",
+                        title: controller.isUsingAlphaOverlay ? "已启用软件遮罩调光" : "可切换软件遮罩调光",
                         summary: reasonsText.isEmpty ? "适合 HDR 或硬件调光无响应场景" : reasonsText,
                         systemImage: "circle.lefthalf.filled"
                     ) {

@@ -253,6 +253,7 @@ void UIP3ContextMenu::ApplyThemeVisuals()
     if (m_airBackdrop)
     {
         LiquidGlass::ApplyAirBackdrop(m_airBackdrop, palette, false);
+        UIThemeWin::ApplyWindowMaterial(m_window, m_airBackdrop, snap);
     }
     if (m_headerTitle)
     {

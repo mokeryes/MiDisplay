@@ -134,6 +134,7 @@ private struct VolumeHUDView: View {
     /// - Preserves strictly flat Base-11 progress bar and zero interactive callbacks.
     private func themedBody(_ tp: UIThemePaletteBridge) -> some View {
         let slots = tp.slots(for: .audio09)
+        let barHeight: CGFloat = tp.isHighContrast ? 8 : 6
         let shouldReduceMotion = reduceMotion || tp.reduceMotion
         let material = slots.material ?? tp.materialFloating
         let renderCtx = UIThemeRenderContext(
@@ -183,16 +184,17 @@ private struct VolumeHUDView: View {
                 GeometryReader { geo in
                     let barWidth = max(1, geo.size.width)
                     ZStack(alignment: .leading) {
-                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                            .fill(tp.tile)
+                        Capsule()
+                            .fill(tp.ink.opacity(tp.isDark ? 0.23 : 0.15))
                             .overlay {
-                                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                                    .strokeBorder(tp.effectiveContourColor, lineWidth: tp.isHighContrast ? 1.0 : 0.5)
+                                if tp.isHighContrast {
+                                    Capsule().strokeBorder(tp.ink, lineWidth: 1)
+                                }
                             }
-                            .frame(height: 5)
-                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                            .frame(height: barHeight)
+                        Capsule()
                             .fill(isDimmed ? tp.muted : tp.ink)
-                            .frame(width: progress > 0 ? max(5, barWidth * progress) : 0, height: 5)
+                            .frame(width: progress > 0 ? min(barWidth, max(barHeight, barWidth * progress)) : 0, height: barHeight)
                             .animation(shouldReduceMotion ? nil : .easeOut(duration: 0.08), value: progress)
                     }
                     .frame(maxHeight: .infinity, alignment: .center)
