@@ -689,6 +689,22 @@ struct UIThemeFloatingSurfaceModifier: ViewModifier {
     }
 }
 
+// Keep the outline of square icon buttons circular even when macOS draws
+// a capsule at exactly equal width and height.
+private struct UIThemePillOutline: Shape {
+    let lineWidth: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        let bounds = rect.insetBy(dx: lineWidth / 2, dy: lineWidth / 2)
+        guard bounds.width > 0, bounds.height > 0 else { return Path() }
+        if abs(bounds.width - bounds.height) < 0.5 {
+            return Path(ellipseIn: bounds)
+        }
+        let radius = min(bounds.width, bounds.height) / 2
+        return Path(roundedRect: bounds, cornerRadius: radius, style: .circular)
+    }
+}
+
 struct UIThemeFocusRingModifier: ViewModifier {
     let isFocused: Bool
     var cornerRadius: CGFloat = 10
@@ -702,8 +718,8 @@ struct UIThemeFocusRingModifier: ViewModifier {
             if isFocused {
                 Group {
                     if isCapsule {
-                        Capsule()
-                            .strokeBorder(p.focus, lineWidth: p.strokeFocus)
+                        UIThemePillOutline(lineWidth: p.strokeFocus)
+                            .stroke(p.focus, lineWidth: p.strokeFocus)
                     } else {
                         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                             .strokeBorder(p.focus, lineWidth: p.strokeFocus)

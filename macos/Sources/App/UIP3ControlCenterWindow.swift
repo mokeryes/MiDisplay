@@ -1342,7 +1342,7 @@ private struct UIP5ThemeSchematicThumbnail: View {
                         .fill(p.ink)
                         .frame(width: 78, height: p.isHybridNeumorphism ? 5 : 4)
                     Circle()
-                        .fill(p.surface)
+                        .fill(p.isDark ? p.ink : p.surface)
                         .frame(width: 11, height: 11)
                         .overlay {
                             Circle().strokeBorder(
