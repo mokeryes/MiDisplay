@@ -2,6 +2,195 @@ import Foundation
 
 extension UITheme {
 
+    typealias Mode = ResolvedMode
+    typealias Appearance = AppearanceMode
+
+    // MARK: - First-Render Crash-Loop Guard (THEME.md §9 / TH10)
+
+    struct PendingVerifyMarker: Codable, Equatable {
+        let themeId: String
+        let version: String
+    }
+
+    /// Dedicated storage for the first-render verification marker (`MiDisplay.UI.ThemePendingVerify`).
+    /// Strictly isolated from `MiDisplay.UI.ThemeRecord`.
+    struct PendingVerifyStore {
+        static let defaultsKey = "MiDisplay.UI.ThemePendingVerify"
+
+        private let reader: () -> PendingVerifyMarker?
+        private let writer: (PendingVerifyMarker) -> Void
+        private let clearer: () -> Void
+
+        init(
+            read: @escaping () -> PendingVerifyMarker?,
+            write: @escaping (PendingVerifyMarker) -> Void,
+            clear: @escaping () -> Void
+        ) {
+            self.reader = read
+            self.writer = write
+            self.clearer = clear
+        }
+
+        func read() -> PendingVerifyMarker? { reader() }
+        func write(_ marker: PendingVerifyMarker) { writer(marker) }
+        func clear() { clearer() }
+
+        static func userDefaults(_ defaults: UserDefaults = .standard) -> PendingVerifyStore {
+            PendingVerifyStore(
+                read: {
+                    guard let data = defaults.data(forKey: defaultsKey),
+                          data.count <= 1024,
+                          let marker = try? JSONDecoder().decode(PendingVerifyMarker.self, from: data),
+                          !marker.themeId.isEmpty,
+                          !marker.version.isEmpty else {
+                        return nil
+                    }
+                    return marker
+                },
+                write: { marker in
+                    guard !marker.themeId.isEmpty,
+                          !marker.version.isEmpty,
+                          let data = try? JSONEncoder().encode(marker),
+                          data.count <= 1024 else {
+                        return
+                    }
+                    defaults.set(data, forKey: defaultsKey)
+                },
+                clear: {
+                    defaults.removeObject(forKey: defaultsKey)
+                }
+            )
+        }
+    }
+
+    // MARK: - Sanitized Diagnostic Event (THEME.md §9)
+
+    enum DiagnosticStage: String, Equatable, Codable {
+        case startup
+        case validate
+        case prepare
+        case safePoint
+        case commit
+        case persist
+        case rollback
+        case fallback
+        case environment
+    }
+
+    enum FallbackLevel: String, Equatable, Codable {
+        case none
+        case previous
+        case builtinDefault
+        case emergencyMinimalMonochrome
+    }
+
+    /// Sanitized theme diagnostic payload.
+    /// Never contains file contents, absolute user paths, pairing keys, clipboard content, or raw config text.
+    struct DiagnosticEvent: Equatable, Codable {
+        let stage: DiagnosticStage
+        let themeId: String
+        let schemaVersion: Int?
+        let themeVersion: String?
+        let platform: String
+        let fieldPath: String
+        let errorCategory: String
+        let sequence: UInt64
+        let fallbackLevel: FallbackLevel
+
+        init(
+            stage: DiagnosticStage,
+            themeId: String,
+            schemaVersion: Int? = nil,
+            themeVersion: String? = nil,
+            platform: String = "macos",
+            fieldPath: String = "",
+            errorCategory: String,
+            sequence: UInt64 = 0,
+            fallbackLevel: FallbackLevel = .none
+        ) {
+            self.stage = stage
+            self.themeId = themeId
+            self.schemaVersion = schemaVersion
+            self.themeVersion = themeVersion
+            self.platform = platform
+            self.fieldPath = fieldPath
+            self.errorCategory = errorCategory
+            self.sequence = sequence
+            self.fallbackLevel = fallbackLevel
+        }
+    }
+
+    // MARK: - Preview PNG Asset Validation (Local Preview Fallback Only — TH04)
+
+    enum PreviewAssetStatus: Equatable {
+        case validPNG(width: Int, height: Int, byteCount: Int)
+        case fallbackToBuiltinSchematic(reason: String)
+    }
+
+    enum PreviewAssetValidator {
+        static let maxBytes = 2 * 1024 * 1024 // 2 MiB
+        static let maxDimension = 2048
+        private static let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+
+        /// Validates decoded preview PNG bytes without rejecting the parent theme package.
+        static func validatePNGData(_ data: Data) -> PreviewAssetStatus {
+            guard !data.isEmpty else {
+                return .fallbackToBuiltinSchematic(reason: "预览图像为空")
+            }
+            guard data.count <= maxBytes else {
+                return .fallbackToBuiltinSchematic(reason: "预览图像超过 2 MiB 限制")
+            }
+            let bytes = [UInt8](data)
+            guard bytes.count >= 33, Array(bytes[0..<8]) == pngSignature else {
+                return .fallbackToBuiltinSchematic(reason: "预览图像不是有效的 PNG 文件")
+            }
+            let ihdrLen = (UInt32(bytes[8]) << 24)
+                | (UInt32(bytes[9]) << 16)
+                | (UInt32(bytes[10]) << 8)
+                | UInt32(bytes[11])
+            let ihdrType = Array(bytes[12..<16])
+            guard ihdrLen == 13, ihdrType == [0x49, 0x48, 0x44, 0x52] else { // "IHDR"
+                return .fallbackToBuiltinSchematic(reason: "预览 PNG 头部损坏")
+            }
+            let width = Int((UInt32(bytes[16]) << 24)
+                | (UInt32(bytes[17]) << 16)
+                | (UInt32(bytes[18]) << 8)
+                | UInt32(bytes[19]))
+            let height = Int((UInt32(bytes[20]) << 24)
+                | (UInt32(bytes[21]) << 16)
+                | (UInt32(bytes[22]) << 8)
+                | UInt32(bytes[23]))
+            guard width >= 1, width <= maxDimension, height >= 1, height <= maxDimension else {
+                return .fallbackToBuiltinSchematic(reason: "预览 PNG 尺寸超出 2048x2048 限制")
+            }
+            return .validPNG(width: width, height: height, byteCount: data.count)
+        }
+
+        /// Validates a preview file inside a theme package directory; missing/corrupted/escaping files degrade only the preview.
+        static func validatePreviewFile(relativePath: String?, in packageDirectory: URL) -> PreviewAssetStatus {
+            guard let relativePath, !relativePath.isEmpty else {
+                return .fallbackToBuiltinSchematic(reason: "未声明预览图，使用内置示意图")
+            }
+            guard relativePath == Validator.previewLightRelativePath
+                    || relativePath == Validator.previewDarkRelativePath else {
+                return .fallbackToBuiltinSchematic(reason: "预览路径不在允许白名单内")
+            }
+            let resolvedRoot = packageDirectory.resolvingSymlinksInPath().standardizedFileURL
+            let candidateURL = packageDirectory
+                .appendingPathComponent(relativePath)
+                .resolvingSymlinksInPath()
+                .standardizedFileURL
+            let rootPrefix = resolvedRoot.path.hasSuffix("/") ? resolvedRoot.path : resolvedRoot.path + "/"
+            guard candidateURL.path.hasPrefix(rootPrefix) else {
+                return .fallbackToBuiltinSchematic(reason: "预览路径越界，使用内置示意图")
+            }
+            guard let data = try? Data(contentsOf: candidateURL) else {
+                return .fallbackToBuiltinSchematic(reason: "预览文件不可读，使用内置示意图")
+            }
+            return validatePNGData(data)
+        }
+    }
+
     // MARK: - Theme Catalog
 
     final class Catalog {
@@ -149,16 +338,31 @@ extension UITheme {
         private(set) var active: ThemeSnapshot
         private(set) var pending: PendingRequest?
         private(set) var lastCommitted: UITransition.Record?
+        var lastCommittedRecord: UITransition.Record? { lastCommitted }
         private(set) var preview: ThemeSnapshot?
         private(set) var previewSequence: UInt64 = 0
-        private(set) var lastError: ValidationError?
+        private(set) var lastValidationError: ValidationError?
+        private(set) var lastError: String?
+        private(set) var lastFailedThemeId: String?
         private(set) var statusMessage: String?
-        private(set) var isInteractionActive: Bool = false
+        private(set) var startupSkippedCrashTheme: (themeId: String, version: String)?
+        private(set) var startupFallbackNotice: String?
+        private(set) var lastDiagnosticEvent: DiagnosticEvent?
+
+        private var activeInteractionTokens: Set<String> = []
+        private var anonymousInteractionCount: Int = 0
+        private var deferredEnvironment: Environment?
+
+        var isInteractionActive: Bool { !activeInteractionTokens.isEmpty || anonymousInteractionCount > 0 }
+        var activeInteractionCount: Int { activeInteractionTokens.count + anonymousInteractionCount }
+        var hasDeferredEnvironment: Bool { deferredEnvironment != nil }
 
         var persistHandler: ((UITransition.Record) -> Bool)?
         var onActiveChanged: ((ThemeSnapshot) -> Void)?
         var onPreviewChanged: ((ThemeSnapshot?) -> Void)?
+        var onDiagnosticEvent: ((DiagnosticEvent) -> Void)?
 
+        private let pendingVerifyStore: PendingVerifyStore?
         private var nextSequence: UInt64 = 0
         private var activeDefinition: ThemeDefinition?
         private var pendingDefinition: ThemeDefinition?
@@ -171,19 +375,181 @@ extension UITheme {
             { record in preferences.saveConfirmed(record) }
         }
 
+        static func localizedErrorMessage(for error: ValidationError) -> String {
+            let suffix = error.path.isEmpty ? "" : "（\(error.path)）"
+            switch error.category {
+            case .sizeLimitExceeded:
+                return "主题配置文件超过大小限制"
+            case .nestingLimitExceeded:
+                return "主题配置嵌套层数超过限制"
+            case .invalidEncoding:
+                return "主题配置编码无效"
+            case .syntaxError:
+                return "主题配置语法无效\(suffix)"
+            case .duplicateKey:
+                return "主题配置存在重复字段\(suffix)"
+            case .unknownKey:
+                return "主题配置包含未识别字段\(suffix)"
+            case .nullValue:
+                return "主题配置不允许空值\(suffix)"
+            case .missingField:
+                return "主题配置缺少必填字段\(suffix)"
+            case .invalidType:
+                return "主题配置字段类型错误\(suffix)"
+            case .unsupportedSchemaVersion:
+                return "主题格式版本不受支持"
+            case .invalidIdentifier:
+                return "主题标识无效或未注册"
+            case .reservedIdentifier:
+                return "主题不能覆盖内置默认标识"
+            case .directoryMismatch:
+                return "主题标识与目录名不一致"
+            case .invalidVersion:
+                return "主题版本号格式无效\(suffix)"
+            case .incompatibleAppVersion:
+                return "当前 MiDisplay 版本不满足该主题最低版本要求"
+            case .invalidLocale:
+                return "主题本地化名称无效\(suffix)"
+            case .disallowedMarkup:
+                return "主题名称禁止包含标记语言\(suffix)"
+            case .invalidBase:
+                return "仅支持基于默认主题的增量包"
+            case .invalidTokenValue:
+                return "主题变量取值无效\(suffix)"
+            case .outOfRange:
+                return "主题变量超出允许范围\(suffix)"
+            case .bannedColor:
+                return "主题包含规范禁用的颜色\(suffix)"
+            case .unknownStyleGroup:
+                return "主题引用了未知样式组\(suffix)"
+            case .unknownComponent:
+                return "主题引用了未知组件\(suffix)"
+            case .emptyOverride:
+                return "主题覆盖对象不能为空\(suffix)"
+            case .disallowedSlot:
+                return "主题越权覆盖了未开放的组件部位\(suffix)"
+            case .unknownControlState:
+                return "主题引用了未知控件状态\(suffix)"
+            case .disallowedStateSlot:
+                return "状态覆盖禁止修改几何或非颜色部位\(suffix)"
+            case .invalidTokenReference:
+                return "主题部位引用了不兼容的变量类型\(suffix)"
+            case .invalidPreviewPath:
+                return "主题预览路径不合法\(suffix)"
+            }
+        }
+
         init(
             catalog: Catalog = .defaultBuiltin(),
             environment: Environment = Environment(),
             initialRecord: UITransition.Record? = nil,
-            persistHandler: ((UITransition.Record) -> Bool)? = nil
+            persistHandler: ((UITransition.Record) -> Bool)? = nil,
+            pendingVerifyStore: PendingVerifyStore? = nil
         ) {
             self.catalog = catalog
             self.environment = environment
             self.persistHandler = persistHandler
+            self.pendingVerifyStore = pendingVerifyStore
 
-            // Startup resolution never writes preferences.
+            let pendingMarker = pendingVerifyStore?.read()
+
+            // Startup resolution never writes MiDisplay.UI.ThemeRecord.
             if let record = initialRecord {
                 self.lastCommitted = record
+
+                let matchesCrashMarker = (pendingMarker != nil
+                    && pendingMarker?.themeId == record.active.themeId
+                    && pendingMarker?.version == record.active.version)
+
+                if matchesCrashMarker {
+                    pendingVerifyStore?.clear()
+                    self.startupSkippedCrashTheme = (themeId: record.active.themeId, version: record.active.version)
+
+                    // Fallback ladder: previous (distinct from crashed active) -> builtin liquid-glass (unless crashed) -> minimalMonochromeSnapshot
+                    if let prev = record.previous,
+                       !(prev.themeId == record.active.themeId && prev.version == record.active.version),
+                       let prevDef = catalog.definition(for: prev.themeId),
+                       prevDef.minAppVersion <= environment.appVersion {
+                        let appearance = AppearanceMode(transitionAppearance: prev.appearance)
+                        self.selection = prev
+                        self.activeDefinition = prevDef
+                        self.active = Resolver.resolve(
+                            definition: prevDef,
+                            appearance: appearance,
+                            environment: environment,
+                            sequence: 0
+                        )
+                        let notice = "上次主题首次绘制异常中断，已自动回退至上次可用主题，可手动重试"
+                        self.startupFallbackNotice = notice
+                        self.statusMessage = notice
+                        self.lastDiagnosticEvent = DiagnosticEvent(
+                            stage: .startup,
+                            themeId: record.active.themeId,
+                            schemaVersion: 1,
+                            themeVersion: record.active.version,
+                            fieldPath: "",
+                            errorCategory: "crashLoopSkipped",
+                            sequence: 0,
+                            fallbackLevel: .previous
+                        )
+                        return
+                    }
+
+                    let defaultSelection = UITransition.Selection(
+                        themeId: BuiltinThemes.liquidGlassID,
+                        version: BuiltinThemes.liquidGlass.version.description,
+                        appearance: .system
+                    )
+                    let defaultCrashed = (record.active.themeId == BuiltinThemes.liquidGlassID
+                        && record.active.version == BuiltinThemes.liquidGlass.version.description)
+
+                    if !defaultCrashed, let defaultDef = catalog.definition(for: BuiltinThemes.liquidGlassID) {
+                        self.selection = defaultSelection
+                        self.activeDefinition = defaultDef
+                        self.active = Resolver.resolve(
+                            definition: defaultDef,
+                            appearance: .system,
+                            environment: environment,
+                            sequence: 0
+                        )
+                        let notice = "上次主题首次绘制异常中断，已自动回退至默认主题，可手动重试"
+                        self.startupFallbackNotice = notice
+                        self.statusMessage = notice
+                        self.lastDiagnosticEvent = DiagnosticEvent(
+                            stage: .startup,
+                            themeId: record.active.themeId,
+                            schemaVersion: 1,
+                            themeVersion: record.active.version,
+                            fieldPath: "",
+                            errorCategory: "crashLoopSkipped",
+                            sequence: 0,
+                            fallbackLevel: .builtinDefault
+                        )
+                        return
+                    } else {
+                        self.selection = defaultSelection
+                        self.activeDefinition = nil
+                        self.active = BuiltinThemes.minimalMonochromeSnapshot(
+                            environment: environment,
+                            sequence: 0
+                        )
+                        let notice = "上次主题首次绘制异常中断，已切换至安全保底样式，可手动重试"
+                        self.startupFallbackNotice = notice
+                        self.statusMessage = notice
+                        self.lastDiagnosticEvent = DiagnosticEvent(
+                            stage: .startup,
+                            themeId: record.active.themeId,
+                            schemaVersion: 1,
+                            themeVersion: record.active.version,
+                            fieldPath: "",
+                            errorCategory: "crashLoopSkipped",
+                            sequence: 0,
+                            fallbackLevel: .emergencyMinimalMonochrome
+                        )
+                        return
+                    }
+                }
+
                 if let activeDef = catalog.definition(for: record.active.themeId),
                    activeDef.minAppVersion <= environment.appVersion {
                     let appearance = AppearanceMode(transitionAppearance: record.active.appearance)
@@ -209,10 +575,37 @@ extension UITheme {
                         environment: environment,
                         sequence: 0
                     )
-                    self.statusMessage = "已回退至上次可用主题"
+                    let notice = "已回退至上次可用主题"
+                    self.startupFallbackNotice = notice
+                    self.statusMessage = notice
+                    self.lastDiagnosticEvent = DiagnosticEvent(
+                        stage: .startup,
+                        themeId: record.active.themeId,
+                        schemaVersion: 1,
+                        themeVersion: record.active.version,
+                        fieldPath: "id",
+                        errorCategory: "startupThemeUnavailable",
+                        sequence: 0,
+                        fallbackLevel: .previous
+                    )
                     return
                 }
-                self.statusMessage = "原主题不可用，已回退至默认主题"
+                let notice = "原主题不可用，已回退至默认主题"
+                self.startupFallbackNotice = notice
+                self.statusMessage = notice
+                let fallbackLevel: FallbackLevel = catalog.definition(for: BuiltinThemes.liquidGlassID) != nil
+                    ? .builtinDefault
+                    : .emergencyMinimalMonochrome
+                self.lastDiagnosticEvent = DiagnosticEvent(
+                    stage: .startup,
+                    themeId: record.active.themeId,
+                    schemaVersion: 1,
+                    themeVersion: record.active.version,
+                    fieldPath: "id",
+                    errorCategory: "startupThemeUnavailable",
+                    sequence: 0,
+                    fallbackLevel: fallbackLevel
+                )
             }
 
             let defaultSelection = UITransition.Selection(
@@ -235,7 +628,32 @@ extension UITheme {
                     environment: environment,
                     sequence: 0
                 )
+                if self.lastDiagnosticEvent == nil {
+                    self.lastDiagnosticEvent = DiagnosticEvent(
+                        stage: .startup,
+                        themeId: BuiltinThemes.liquidGlassID,
+                        schemaVersion: 1,
+                        themeVersion: BuiltinThemes.liquidGlass.version.description,
+                        fieldPath: "",
+                        errorCategory: "defaultResourceUnavailable",
+                        sequence: 0,
+                        fallbackLevel: .emergencyMinimalMonochrome
+                    )
+                }
             }
+        }
+
+        // MARK: - First-Render Verification & Notice Lifecycle
+
+        /// Clears the first-render crash-loop guard once the committed sequence has painted successfully.
+        /// Ignores stale sequences to prevent an older render from clearing a newer theme's guard.
+        func markFirstRenderCompleted(sequence: UInt64) {
+            guard sequence == active.sequence else { return }
+            pendingVerifyStore?.clear()
+        }
+
+        func dismissStartupFallbackNotice() {
+            startupFallbackNotice = nil
         }
 
         // MARK: - Apply / Two-Phase Request
@@ -244,7 +662,7 @@ extension UITheme {
         func apply(themeId: String, appearance: AppearanceMode? = nil) -> ApplyOutcome {
             switch lookupDefinition(themeId: themeId) {
             case .failure(let err):
-                recordFailure(err)
+                recordFailure(err, themeId: themeId, stage: .validate)
                 return .failed(err)
             case .success(let def):
                 let targetAppearance = appearance ?? AppearanceMode(transitionAppearance: selection.appearance)
@@ -265,7 +683,7 @@ extension UITheme {
                 appVersion: environment.appVersion
             ) {
             case .failure(let err):
-                recordFailure(err)
+                recordFailure(err, themeId: expectedDirectoryID ?? "", stage: .validate)
                 return .failed(err)
             case .success(let def):
                 let targetAppearance = appearance ?? AppearanceMode(transitionAppearance: selection.appearance)
@@ -289,7 +707,7 @@ extension UITheme {
         ) -> Result<UInt64, ValidationError> {
             switch lookupDefinition(themeId: themeId) {
             case .failure(let err):
-                recordFailure(err)
+                recordFailure(err, themeId: themeId, stage: .prepare)
                 return .failure(err)
             case .success(let def):
                 let targetAppearance = appearance ?? AppearanceMode(transitionAppearance: selection.appearance)
@@ -310,7 +728,7 @@ extension UITheme {
                 appVersion: environment.appVersion
             ) {
             case .failure(let err):
-                recordFailure(err)
+                recordFailure(err, themeId: expectedDirectoryID ?? "", stage: .prepare)
                 return .failure(err)
             case .success(let def):
                 let targetAppearance = appearance ?? AppearanceMode(transitionAppearance: selection.appearance)
@@ -333,19 +751,43 @@ extension UITheme {
             return commitPending(expectedSequence: sequence)
         }
 
-        // MARK: - Interaction Safe Point
+        // MARK: - Interaction Safe Point (Reference-Counted + Named Tokens)
 
         func beginInteraction() {
-            isInteractionActive = true
+            anonymousInteractionCount += 1
+        }
+
+        func beginInteraction(token: String) {
+            if token.isEmpty {
+                anonymousInteractionCount += 1
+            } else {
+                activeInteractionTokens.insert(token)
+            }
         }
 
         @discardableResult
         func endInteraction() -> ApplyOutcome? {
-            isInteractionActive = false
-            guard let req = pending, req.phase == .waitingSafePoint else {
-                return nil
+            anonymousInteractionCount = max(0, anonymousInteractionCount - 1)
+            guard !isInteractionActive else { return nil }
+            return flushAfterSafePoint()
+        }
+
+        @discardableResult
+        func endInteraction(token: String) -> ApplyOutcome? {
+            if token.isEmpty {
+                anonymousInteractionCount = max(0, anonymousInteractionCount - 1)
+            } else {
+                activeInteractionTokens.remove(token)
             }
-            return commitPending(expectedSequence: req.sequence)
+            guard !isInteractionActive else { return nil }
+            return flushAfterSafePoint()
+        }
+
+        @discardableResult
+        func clearAllInteractions() -> ApplyOutcome? {
+            activeInteractionTokens.removeAll()
+            anonymousInteractionCount = 0
+            return flushAfterSafePoint()
         }
 
         @discardableResult
@@ -353,7 +795,9 @@ extension UITheme {
             guard pending != nil else { return false }
             pending = nil
             pendingDefinition = nil
-            statusMessage = nil
+            if statusMessage == "当前操作结束后应用" {
+                statusMessage = nil
+            }
             return true
         }
 
@@ -390,51 +834,46 @@ extension UITheme {
                 activeDefinition = previousDef
                 selection = previousSelection
                 lastCommitted = previousRecord
+                lastError = "主题设置未保存"
+                lastFailedThemeId = defaultSel.themeId
                 statusMessage = "主题设置未保存"
+                emitDiagnostic(DiagnosticEvent(
+                    stage: .persist,
+                    themeId: defaultSel.themeId,
+                    schemaVersion: 1,
+                    themeVersion: defaultSel.version,
+                    fieldPath: "",
+                    errorCategory: "persistenceFailed",
+                    sequence: nextSequence,
+                    fallbackLevel: .previous
+                ))
                 return .persistenceFailed(rolledBackTo: active)
             }
+            pendingVerifyStore?.clear()
             active = emergency
             activeDefinition = nil
             selection = defaultSel
             lastCommitted = record
             pending = nil
             pendingDefinition = nil
+            lastValidationError = nil
             lastError = nil
+            lastFailedThemeId = nil
             statusMessage = nil
+            startupFallbackNotice = nil
             onActiveChanged?(active)
             return .applied(active)
         }
 
         /// Re-resolves active (and active preview, if open) for a new environment without persisting preferences.
+        /// Defers re-resolution until the last active interaction completes when `isInteractionActive == true`.
         func updateEnvironment(_ newEnvironment: Environment) {
-            self.environment = newEnvironment
-            let currentAppearance = AppearanceMode(transitionAppearance: selection.appearance)
-            if let def = activeDefinition {
-                active = Resolver.resolve(
-                    definition: def,
-                    appearance: currentAppearance,
-                    environment: newEnvironment,
-                    sequence: active.sequence
-                )
-            } else {
-                active = BuiltinThemes.minimalMonochromeSnapshot(
-                    environment: newEnvironment,
-                    sequence: active.sequence
-                )
+            if isInteractionActive {
+                deferredEnvironment = newEnvironment
+                return
             }
-            onActiveChanged?(active)
-
-            if let prevDef = previewDefinition {
-                let mode = previewMode ?? active.resolvedMode
-                let previewAppearance: AppearanceMode = (mode == .light) ? .light : .dark
-                preview = Resolver.resolve(
-                    definition: prevDef,
-                    appearance: previewAppearance,
-                    environment: newEnvironment,
-                    sequence: previewSequence
-                )
-                onPreviewChanged?(preview)
-            }
+            deferredEnvironment = nil
+            applyEnvironmentNow(newEnvironment)
         }
 
         // MARK: - Isolated Preview (Zero Persistence)
@@ -483,6 +922,7 @@ extension UITheme {
             return snapshot
         }
 
+        /// Closes the isolated preview with zero persistence and without disturbing any in-flight pending switch.
         func closePreview() {
             guard preview != nil || previewDefinition != nil else { return }
             preview = nil
@@ -491,15 +931,85 @@ extension UITheme {
             onPreviewChanged?(nil)
         }
 
-        /// Applies the currently previewed theme while preserving the user's current appearance mode.
+        /// Applies the currently previewed theme while preserving the user's current appearance mode, then closes preview.
         @discardableResult
         func applyActivePreview() -> ApplyOutcome? {
             guard let def = previewDefinition else { return nil }
             let preservedAppearance = AppearanceMode(transitionAppearance: selection.appearance)
-            return submitDefinition(def, appearance: preservedAppearance, autoCommit: true)
+            let outcome = submitDefinition(def, appearance: preservedAppearance, autoCommit: true)
+            closePreview()
+            return outcome
         }
 
         // MARK: - Internal Helpers
+
+        private func flushAfterSafePoint() -> ApplyOutcome? {
+            guard !isInteractionActive else { return nil }
+            let pendingDeferredEnv = deferredEnvironment
+            deferredEnvironment = nil
+
+            if let req = pending, req.phase == .waitingSafePoint {
+                if let deferredEnv = pendingDeferredEnv {
+                    self.environment = deferredEnv
+                    refreshPreviewForCurrentEnvironment()
+                }
+                let outcome = commitPending(expectedSequence: req.sequence)
+                if case .persistenceFailed = outcome, pendingDeferredEnv != nil {
+                    reResolveActiveForCurrentEnvironment(notify: true)
+                    return .persistenceFailed(rolledBackTo: active)
+                }
+                return outcome
+            }
+
+            if let deferredEnv = pendingDeferredEnv {
+                applyEnvironmentNow(deferredEnv)
+            }
+            return nil
+        }
+
+        private func applyEnvironmentNow(_ newEnvironment: Environment) {
+            self.environment = newEnvironment
+            reResolveActiveForCurrentEnvironment(notify: true)
+            refreshPreviewForCurrentEnvironment()
+        }
+
+        private func reResolveActiveForCurrentEnvironment(notify: Bool) {
+            let currentAppearance = AppearanceMode(transitionAppearance: selection.appearance)
+            if let def = activeDefinition {
+                active = Resolver.resolve(
+                    definition: def,
+                    appearance: currentAppearance,
+                    environment: environment,
+                    sequence: active.sequence
+                )
+            } else {
+                active = BuiltinThemes.minimalMonochromeSnapshot(
+                    environment: environment,
+                    sequence: active.sequence
+                )
+            }
+            if notify {
+                onActiveChanged?(active)
+            }
+        }
+
+        private func refreshPreviewForCurrentEnvironment() {
+            guard let prevDef = previewDefinition else { return }
+            let mode = previewMode ?? active.resolvedMode
+            let previewAppearance: AppearanceMode = (mode == .light) ? .light : .dark
+            preview = Resolver.resolve(
+                definition: prevDef,
+                appearance: previewAppearance,
+                environment: environment,
+                sequence: previewSequence
+            )
+            onPreviewChanged?(preview)
+        }
+
+        private func emitDiagnostic(_ event: DiagnosticEvent) {
+            lastDiagnosticEvent = event
+            onDiagnosticEvent?(event)
+        }
 
         private func lookupDefinition(themeId: String) -> Result<ThemeDefinition, ValidationError> {
             guard let def = catalog.definition(for: themeId) else {
@@ -519,9 +1029,26 @@ extension UITheme {
             return .success(def)
         }
 
-        private func recordFailure(_ error: ValidationError) {
-            lastError = error
-            statusMessage = error.message
+        private func recordFailure(
+            _ error: ValidationError,
+            themeId: String,
+            stage: DiagnosticStage
+        ) {
+            let localized = Self.localizedErrorMessage(for: error)
+            lastValidationError = error
+            lastError = localized
+            lastFailedThemeId = themeId.isEmpty ? nil : themeId
+            statusMessage = localized
+            emitDiagnostic(DiagnosticEvent(
+                stage: stage,
+                themeId: themeId,
+                schemaVersion: nil,
+                themeVersion: nil,
+                fieldPath: error.path,
+                errorCategory: error.category.rawValue,
+                sequence: active.sequence,
+                fallbackLevel: .none
+            ))
         }
 
         private func enqueuePending(
@@ -557,12 +1084,26 @@ extension UITheme {
             appearance: AppearanceMode,
             autoCommit: Bool
         ) -> ApplyOutcome {
+            let persistedMatches: Bool
+            if persistHandler == nil {
+                persistedMatches = true
+            } else if let committed = lastCommitted {
+                persistedMatches = (committed.active.themeId == def.id
+                    && committed.active.version == def.version.description
+                    && committed.active.appearance == appearance.transitionAppearance)
+            } else {
+                persistedMatches = true
+            }
+
             if pending == nil,
                !active.isEmergencyFallback,
+               persistedMatches,
                active.themeId == def.id,
                active.version == def.version,
                active.appearance == appearance {
+                lastValidationError = nil
                 lastError = nil
+                lastFailedThemeId = nil
                 return .unchanged
             }
 
@@ -622,6 +1163,7 @@ extension UITheme {
                 let saved = persist(newRecord)
                 if !saved {
                     // Roll back cleanly to previously active snapshot and preserve lastCommitted.
+                    let rolledBackToEmergency: Bool
                     if previousActive.themeId.isEmpty {
                         nextSequence += 1
                         active = BuiltinThemes.minimalMonochromeSnapshot(
@@ -629,17 +1171,39 @@ extension UITheme {
                             sequence: nextSequence
                         )
                         activeDefinition = nil
+                        rolledBackToEmergency = true
                     } else {
                         active = previousActive
                         activeDefinition = previousDef
+                        rolledBackToEmergency = false
                     }
                     selection = previousSelection
                     lastCommitted = previousRecord
                     pending = nil
                     pendingDefinition = nil
+                    lastError = "主题设置未保存"
+                    lastFailedThemeId = req.selection.themeId
                     statusMessage = "主题设置未保存"
+                    emitDiagnostic(DiagnosticEvent(
+                        stage: .persist,
+                        themeId: req.selection.themeId,
+                        schemaVersion: 1,
+                        themeVersion: req.selection.version,
+                        fieldPath: "",
+                        errorCategory: "persistenceFailed",
+                        sequence: req.sequence,
+                        fallbackLevel: rolledBackToEmergency ? .emergencyMinimalMonochrome : .previous
+                    ))
                     return .persistenceFailed(rolledBackTo: active)
                 }
+            }
+
+            // Write first-render crash-loop verification marker before publishing non-emergency snapshot.
+            if !freshSnapshot.isEmergencyFallback {
+                pendingVerifyStore?.write(PendingVerifyMarker(
+                    themeId: freshSnapshot.themeId,
+                    version: freshSnapshot.version.description
+                ))
             }
 
             active = freshSnapshot
@@ -648,8 +1212,16 @@ extension UITheme {
             lastCommitted = newRecord
             pending = nil
             pendingDefinition = nil
+            lastValidationError = nil
             lastError = nil
+            lastFailedThemeId = nil
             statusMessage = nil
+            startupFallbackNotice = nil
+            if let skipped = startupSkippedCrashTheme,
+               skipped.themeId == freshSnapshot.themeId,
+               skipped.version == freshSnapshot.version.description {
+                startupSkippedCrashTheme = nil
+            }
             onActiveChanged?(active)
             return .applied(active)
         }

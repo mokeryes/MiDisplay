@@ -637,23 +637,125 @@ enum UIP3Shell {
         }
     }
 
-    // MARK: - Theme Center Skeleton (Shell-07)
+    // MARK: - Theme Center Model (Shell-07 / P5 Live Switching)
+
+    enum ThemeItemStatus: Equatable {
+        case available
+        case applied
+        case preparing
+        case waitingSafePoint
+        case unavailable(reason: String)
+        case failed(reason: String)
+    }
 
     struct ThemeCardMeta: Equatable {
         let id: String
         let displayName: String
         let subtitle: String
         let isBuiltin: Bool
+        let status: ThemeItemStatus
+        let isRetryable: Bool
+        let previewAvailable: Bool
+
+        init(
+            id: String,
+            displayName: String,
+            subtitle: String,
+            isBuiltin: Bool = true,
+            status: ThemeItemStatus = .available,
+            isRetryable: Bool = false,
+            previewAvailable: Bool = true
+        ) {
+            self.id = id
+            self.displayName = displayName
+            self.subtitle = subtitle
+            self.isBuiltin = isBuiltin
+            self.status = status
+            self.isRetryable = isRetryable
+            self.previewAvailable = previewAvailable
+        }
+    }
+
+    struct ThemePreviewState: Equatable {
+        let isOpen: Bool
+        let themeId: String
+        let displayName: String
+        let version: String
+        let mode: UITheme.Mode
+    }
+
+    /// Single-announcement contract for TH12: `sequence` advances at most once per confirmed persisted commit.
+    struct ThemeCenterAnnouncement: Equatable {
+        let sequence: UInt64
+        let message: String
     }
 
     struct ThemeCenterSkeletonState: Equatable {
         let activeThemeId: String
-        let activeAppearance: UITheme.AppearanceMode
-        let resolvedMode: UITheme.ResolvedMode
+        let activeAppearance: UITheme.Appearance
+        let resolvedMode: UITheme.Mode
         let isPreviewOverrideActive: Bool
         let liveSwitchingEnabled: Bool
         let availableThemes: [ThemeCardMeta]
         var moduleVisibility: ModuleVisibilityPrefs
+        let pendingThemeId: String?
+        let pendingAppearance: UITheme.Appearance?
+        let isPreparing: Bool
+        let isWaitingSafePoint: Bool
+        let canCancelPending: Bool
+        let deferredMessage: String?
+        let lastError: String?
+        let retryThemeId: String?
+        let startupFallbackNotice: String?
+        let preview: ThemePreviewState?
+        let canRestoreDefault: Bool
+        let lastAnnouncement: ThemeCenterAnnouncement?
+
+        init(
+            activeThemeId: String,
+            activeAppearance: UITheme.Appearance,
+            resolvedMode: UITheme.Mode,
+            isPreviewOverrideActive: Bool,
+            liveSwitchingEnabled: Bool = true,
+            availableThemes: [ThemeCardMeta],
+            moduleVisibility: ModuleVisibilityPrefs = ModuleVisibilityPrefs(),
+            pendingThemeId: String? = nil,
+            pendingAppearance: UITheme.Appearance? = nil,
+            isPreparing: Bool = false,
+            isWaitingSafePoint: Bool = false,
+            canCancelPending: Bool = false,
+            deferredMessage: String? = nil,
+            lastError: String? = nil,
+            retryThemeId: String? = nil,
+            startupFallbackNotice: String? = nil,
+            preview: ThemePreviewState? = nil,
+            canRestoreDefault: Bool? = nil,
+            lastAnnouncement: ThemeCenterAnnouncement? = nil
+        ) {
+            self.activeThemeId = activeThemeId
+            self.activeAppearance = activeAppearance
+            self.resolvedMode = resolvedMode
+            self.isPreviewOverrideActive = isPreviewOverrideActive
+            self.liveSwitchingEnabled = liveSwitchingEnabled
+            self.availableThemes = availableThemes
+            self.moduleVisibility = moduleVisibility
+            self.pendingThemeId = pendingThemeId
+            self.pendingAppearance = pendingAppearance
+            self.isPreparing = isPreparing
+            self.isWaitingSafePoint = isWaitingSafePoint
+            self.canCancelPending = canCancelPending
+            self.deferredMessage = deferredMessage
+            self.lastError = lastError
+            self.retryThemeId = retryThemeId
+            self.startupFallbackNotice = startupFallbackNotice
+            self.preview = preview
+            self.canRestoreDefault = canRestoreDefault ?? (
+                activeThemeId != UITheme.BuiltinThemes.liquidGlassID
+                    || activeAppearance != .system
+                    || isPreviewOverrideActive
+            )
+            self.lastAnnouncement = lastAnnouncement
+        }
 
         static let builtinCatalog: [ThemeCardMeta] = [
             ThemeCardMeta(
@@ -670,13 +772,62 @@ enum UIP3Shell {
             )
         ]
 
+        /// G08 contract: restoring default theme alters ONLY `themeId = "liquid-glass"` and `appearance = .system`.
+        /// All module visibility toggles, accessibility flags, and audio router view preferences remain untouched.
+        static func restoreDefaultPreservedFields() -> [String] {
+            [
+                "showPictureControlsInPanel",
+                "showAudioMixerInPanel",
+                "showDisplayPowerInPanel",
+                "showTopologyRebuildInPanel",
+                "accessibility.highContrast",
+                "accessibility.reduceTransparency",
+                "accessibility.reduceMotion",
+                "audioRouterViewMode"
+            ]
+        }
+
+        static func verifiesRestoreDefaultPreservation(
+            beforeVisibility: ModuleVisibilityPrefs,
+            afterVisibility: ModuleVisibilityPrefs,
+            beforeEnvironment: UITheme.Environment,
+            afterEnvironment: UITheme.Environment,
+            beforeAudioRouterView: String,
+            afterAudioRouterView: String
+        ) -> Bool {
+            beforeVisibility == afterVisibility
+                && beforeEnvironment.highContrast == afterEnvironment.highContrast
+                && beforeEnvironment.reduceTransparency == afterEnvironment.reduceTransparency
+                && beforeEnvironment.reduceMotion == afterEnvironment.reduceMotion
+                && beforeAudioRouterView == afterAudioRouterView
+        }
+
+        /// Advances the accessibility announcement strictly once per confirmed persisted commit (TH12).
+        static func nextAnnouncement(
+            for outcome: UITheme.Coordinator.ApplyOutcome,
+            themeDisplayName: String,
+            previous: ThemeCenterAnnouncement?
+        ) -> ThemeCenterAnnouncement? {
+            guard case .applied(let snapshot) = outcome else {
+                return previous
+            }
+            if let prev = previous, snapshot.sequence <= prev.sequence {
+                return prev
+            }
+            let modeLabel = (snapshot.resolvedMode == .dark) ? "深色" : "浅色"
+            return ThemeCenterAnnouncement(
+                sequence: snapshot.sequence,
+                message: "已应用主题「\(themeDisplayName)」（\(modeLabel)）"
+            )
+        }
+
         /// Read-only dev/test preview override parser. Never writes MiDisplay.UI.ThemeRecord.
         /// Matches Windows `ResolvePreviewOverride`: explicit `MIDISPLAY_UI_THEME_ID` takes precedence;
         /// otherwise `policy.candidate == true` (`MIDISPLAY_UI_THEME=1`) previews `hybrid-neumorphism` in-memory.
         static func resolvePreviewOverride(
             env: [String: String],
             policy: UITransition.Policy
-        ) -> (themeId: String?, appearance: UITheme.AppearanceMode?) {
+        ) -> (themeId: String?, appearance: UITheme.Appearance?) {
             guard policy.enabled else { return (nil, nil) }
             let parsed = UITransition.ThemePreviewOverride.parse(env, enabled: policy.enabled)
             let themeId: String?
@@ -687,13 +838,13 @@ enum UIP3Shell {
             } else {
                 themeId = nil
             }
-            let appearance = parsed?.appearance.map { UITheme.AppearanceMode(transitionAppearance: $0) }
+            let appearance = parsed?.appearance.map { UITheme.Appearance(transitionAppearance: $0) }
             return (themeId, appearance)
         }
 
         static func resolvePreviewOverride(
             policy: UITransition.Policy
-        ) -> (themeId: String?, appearance: UITheme.AppearanceMode?) {
+        ) -> (themeId: String?, appearance: UITheme.Appearance?) {
             guard policy.enabled else { return (nil, nil) }
             let themeId: String?
             if let explicitThemeId = policy.previewOverride?.themeId {
@@ -703,33 +854,176 @@ enum UIP3Shell {
             } else {
                 themeId = nil
             }
-            let appearance = policy.previewOverride?.appearance.map { UITheme.AppearanceMode(transitionAppearance: $0) }
+            let appearance = policy.previewOverride?.appearance.map { UITheme.Appearance(transitionAppearance: $0) }
             return (themeId, appearance)
         }
 
         static func make(
             env: [String: String],
             policy: UITransition.Policy,
-            systemMode: UITheme.ResolvedMode,
+            systemMode: UITheme.Mode,
             persistedRecord: UITransition.Record? = nil,
-            moduleVisibility: ModuleVisibilityPrefs = ModuleVisibilityPrefs()
+            moduleVisibility: ModuleVisibilityPrefs = ModuleVisibilityPrefs(),
+            liveSwitchingEnabled: Bool = true
+        ) -> ThemeCenterSkeletonState {
+            build(
+                env: env,
+                policy: policy,
+                systemMode: systemMode,
+                persistedRecord: persistedRecord,
+                moduleVisibility: moduleVisibility,
+                liveSwitchingEnabled: liveSwitchingEnabled
+            )
+        }
+
+        static func build(
+            env: [String: String],
+            policy: UITransition.Policy,
+            systemMode: UITheme.Mode,
+            persistedRecord: UITransition.Record? = nil,
+            moduleVisibility: ModuleVisibilityPrefs = ModuleVisibilityPrefs(),
+            liveSwitchingEnabled: Bool = true
         ) -> ThemeCenterSkeletonState {
             let baseThemeId = persistedRecord?.active.themeId ?? UITheme.BuiltinThemes.liquidGlassID
             let baseAppearance = persistedRecord.map {
-                UITheme.AppearanceMode(transitionAppearance: $0.active.appearance)
+                UITheme.Appearance(transitionAppearance: $0.active.appearance)
             } ?? .system
             let override = resolvePreviewOverride(env: env, policy: policy)
             let activeThemeId = override.themeId ?? baseThemeId
             let activeAppearance = override.appearance ?? baseAppearance
             let resolvedMode = UITheme.Resolver.effectiveMode(for: activeAppearance, systemMode: systemMode)
+            let isPreviewOverride = (override.themeId != nil || override.appearance != nil)
+            let effectiveLive = policy.enabled && liveSwitchingEnabled
+            let cards = builtinCatalog.map { item in
+                ThemeCardMeta(
+                    id: item.id,
+                    displayName: item.displayName,
+                    subtitle: item.subtitle,
+                    isBuiltin: item.isBuiltin,
+                    status: item.id == activeThemeId ? .applied : .available,
+                    isRetryable: false,
+                    previewAvailable: true
+                )
+            }
             return ThemeCenterSkeletonState(
                 activeThemeId: activeThemeId,
                 activeAppearance: activeAppearance,
                 resolvedMode: resolvedMode,
-                isPreviewOverrideActive: override.themeId != nil || override.appearance != nil,
-                liveSwitchingEnabled: false,
-                availableThemes: builtinCatalog,
+                isPreviewOverrideActive: isPreviewOverride,
+                liveSwitchingEnabled: effectiveLive,
+                availableThemes: cards,
                 moduleVisibility: moduleVisibility
+            )
+        }
+
+        /// Builds a live P5 Shell-07 state projection directly from a `UITheme.Coordinator`.
+        static func build(
+            coordinator: UITheme.Coordinator,
+            isPreviewOverrideActive: Bool = false,
+            liveSwitchingEnabled: Bool = true,
+            moduleVisibility: ModuleVisibilityPrefs = ModuleVisibilityPrefs(),
+            lastAnnouncement: ThemeCenterAnnouncement? = nil,
+            preferredLanguages: [String] = []
+        ) -> ThemeCenterSkeletonState {
+            let activeThemeId = coordinator.active.themeId
+            let activeAppearance = UITheme.Appearance(transitionAppearance: coordinator.selection.appearance)
+            let resolvedMode = coordinator.active.resolvedMode
+
+            let pendingReq = coordinator.pending
+            let pendingThemeId = pendingReq?.selection.themeId
+            let pendingAppearance = pendingReq.map { UITheme.Appearance(transitionAppearance: $0.selection.appearance) }
+            let isPreparing = (pendingReq?.phase == .preparing || pendingReq?.phase == .committing)
+            let isWaitingSafePoint = (pendingReq?.phase == .waitingSafePoint)
+            let canCancelPending = (pendingReq != nil)
+            let deferredMessage = isWaitingSafePoint ? "当前操作结束后应用" : nil
+
+            let knownNames: [String: String] = Dictionary(
+                uniqueKeysWithValues: builtinCatalog.map { ($0.id, $0.displayName) }
+            )
+            let knownSubtitles: [String: String] = Dictionary(
+                uniqueKeysWithValues: builtinCatalog.map { ($0.id, $0.subtitle) }
+            )
+
+            let skippedCrashId = coordinator.startupSkippedCrashTheme?.themeId
+            let failedThemeId = coordinator.lastFailedThemeId
+            let definitions = coordinator.catalog.allDefinitions
+            let cards: [ThemeCardMeta] = definitions.map { def in
+                let displayName = knownNames[def.id] ?? def.localizedName(preferredLanguages: preferredLanguages)
+                let subtitle = knownSubtitles[def.id] ?? "版本 \(def.version.description)"
+                let status: ThemeItemStatus
+                var isRetryable = false
+
+                if def.minAppVersion > coordinator.environment.appVersion {
+                    status = .unavailable(reason: "需要更高版本的 MiDisplay（\(def.minAppVersion)）")
+                } else if pendingThemeId == def.id {
+                    status = isWaitingSafePoint ? .waitingSafePoint : .preparing
+                } else if activeThemeId == def.id && !coordinator.active.isEmergencyFallback {
+                    status = .applied
+                } else if failedThemeId == def.id, let err = coordinator.lastError {
+                    status = .failed(reason: err)
+                    isRetryable = true
+                } else if skippedCrashId == def.id {
+                    status = .failed(reason: coordinator.startupFallbackNotice ?? "上次首次绘制异常中断")
+                    isRetryable = true
+                } else {
+                    status = .available
+                }
+
+                return ThemeCardMeta(
+                    id: def.id,
+                    displayName: displayName,
+                    subtitle: subtitle,
+                    isBuiltin: def.isBuiltin,
+                    status: status,
+                    isRetryable: isRetryable,
+                    previewAvailable: def.minAppVersion <= coordinator.environment.appVersion
+                )
+            }
+
+            let previewState: ThemePreviewState?
+            if let prevSnap = coordinator.preview {
+                let prevName = knownNames[prevSnap.themeId]
+                    ?? prevSnap.localizedName(preferredLanguages: preferredLanguages)
+                previewState = ThemePreviewState(
+                    isOpen: true,
+                    themeId: prevSnap.themeId,
+                    displayName: prevName,
+                    version: prevSnap.version.description,
+                    mode: prevSnap.resolvedMode
+                )
+            } else {
+                previewState = nil
+            }
+
+            let canRestoreDefault = (
+                activeThemeId != UITheme.BuiltinThemes.liquidGlassID
+                    || activeAppearance != .system
+                    || coordinator.active.isEmergencyFallback
+                    || isPreviewOverrideActive
+            )
+
+            let retryThemeId = coordinator.lastFailedThemeId ?? skippedCrashId
+
+            return ThemeCenterSkeletonState(
+                activeThemeId: activeThemeId,
+                activeAppearance: activeAppearance,
+                resolvedMode: resolvedMode,
+                isPreviewOverrideActive: isPreviewOverrideActive,
+                liveSwitchingEnabled: liveSwitchingEnabled,
+                availableThemes: cards.isEmpty ? builtinCatalog : cards,
+                moduleVisibility: moduleVisibility,
+                pendingThemeId: pendingThemeId,
+                pendingAppearance: pendingAppearance,
+                isPreparing: isPreparing,
+                isWaitingSafePoint: isWaitingSafePoint,
+                canCancelPending: canCancelPending,
+                deferredMessage: deferredMessage,
+                lastError: coordinator.lastError,
+                retryThemeId: retryThemeId,
+                startupFallbackNotice: coordinator.startupFallbackNotice,
+                preview: previewState,
+                canRestoreDefault: canRestoreDefault,
+                lastAnnouncement: lastAnnouncement
             )
         }
     }
@@ -915,6 +1209,8 @@ enum UIP3Shell {
         case systemDialog
         case shortcutRecorder
         case activeDragOrConfirm
+        case closeThemePreview
+        case cancelPendingThemeSwitch
         case quickPanelOrMenu
         case controlCenter
         case none
@@ -928,6 +1224,8 @@ enum UIP3Shell {
             isSystemDialogOrMenuOpen: Bool = false,
             isShortcutRecording: Bool = false,
             hasActiveDragOrConfirm: Bool = false,
+            hasOpenThemePreview: Bool = false,
+            hasPendingThemeSwitch: Bool = false,
             isQuickPanelOrMenuOpen: Bool = false,
             isControlCenterOpen: Bool = false,
             platform: EscPlatform = .macOS
@@ -936,6 +1234,8 @@ enum UIP3Shell {
             if isSystemDialogOrMenuOpen { return .systemDialog }
             if isShortcutRecording { return .shortcutRecorder }
             if hasActiveDragOrConfirm { return .activeDragOrConfirm }
+            if hasOpenThemePreview { return .closeThemePreview }
+            if hasPendingThemeSwitch { return .cancelPendingThemeSwitch }
             if isQuickPanelOrMenuOpen { return .quickPanelOrMenu }
             if isControlCenterOpen && platform == .windows { return .controlCenter }
             return .none
