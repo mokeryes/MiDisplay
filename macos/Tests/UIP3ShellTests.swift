@@ -495,7 +495,7 @@ func runUIP3ShellTests() {
         precondition(proj.route(for: .openFiles) == T.Route(page: .files))
     }
 
-    // 6. Shell-07: Theme Center skeleton (liveSwitchingEnabled == false, zero UserDefaults writes)
+    // 6. Shell-07: Theme Center P5 live model (default liveSwitchingEnabled == true, explicit false fallback, zero UserDefaults writes)
     do {
         let suiteName = "MiDisplayP3ShellTests." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suiteName)!
@@ -529,10 +529,23 @@ func runUIP3ShellTests() {
         precondition(skeleton.activeAppearance == .dark)
         precondition(skeleton.resolvedMode == .dark)
         precondition(skeleton.isPreviewOverrideActive)
-        precondition(!skeleton.liveSwitchingEnabled)
+        precondition(skeleton.liveSwitchingEnabled, "P5 unlocks liveSwitchingEnabled by default when policy is enabled")
+        precondition(skeleton.canRestoreDefault)
         precondition(skeleton.availableThemes.map(\.id) == ["liquid-glass", "hybrid-neumorphism"])
         precondition(!skeleton.moduleVisibility.audioMixer)
         precondition(defaults.object(forKey: T.Preferences.key) == nil, "preview override must never persist ThemeRecord")
+
+        // Explicit liveSwitchingEnabled: false preserves read-only skeleton fallback
+        let readOnlySkeleton = S.ThemeCenterSkeletonState.build(
+            env: envEnabled,
+            policy: onPolicy,
+            systemMode: .light,
+            persistedRecord: nil,
+            moduleVisibility: S.ModuleVisibilityPrefs(audioMixer: false),
+            liveSwitchingEnabled: false
+        )
+        precondition(!readOnlySkeleton.liveSwitchingEnabled)
+        precondition(readOnlySkeleton.activeThemeId == "hybrid-neumorphism")
 
         // P2-3: MIDISPLAY_UI_THEME=1 (policy.candidate == true) parity with Windows ResolvePreviewOverride
         let envCandidateOnly: [String: String] = [
@@ -554,8 +567,17 @@ func runUIP3ShellTests() {
         precondition(candidateSkeleton.activeThemeId == "hybrid-neumorphism")
         precondition(candidateSkeleton.activeAppearance == .system)
         precondition(candidateSkeleton.isPreviewOverrideActive)
-        precondition(!candidateSkeleton.liveSwitchingEnabled)
+        precondition(candidateSkeleton.liveSwitchingEnabled)
         precondition(defaults.object(forKey: T.Preferences.key) == nil, "candidate preview must never persist ThemeRecord")
+
+        let candidateReadOnly = S.ThemeCenterSkeletonState.make(
+            env: envCandidateOnly,
+            policy: candidatePolicy,
+            systemMode: .light,
+            persistedRecord: nil,
+            liveSwitchingEnabled: false
+        )
+        precondition(!candidateReadOnly.liveSwitchingEnabled)
 
         // Explicit MIDISPLAY_UI_THEME_ID takes precedence over MIDISPLAY_UI_THEME=1
         let envExplicitBeatsCandidate: [String: String] = [
@@ -765,6 +787,62 @@ func runUIP3ShellTests() {
             ) == .controlCenter
         )
         precondition(S.EscPriorityResolver.resolve() == .none)
+
+        // P5 Theme preview & pending theme switch Esc priority
+        for platform: S.EscPlatform in [.macOS, .windows] {
+            // Higher-priority interactive states must NEVER be preempted by theme preview or pending switch
+            precondition(
+                S.EscPriorityResolver.resolve(
+                    isCalibrationActive: true,
+                    hasOpenThemePreview: true,
+                    hasPendingThemeSwitch: true,
+                    platform: platform
+                ) == .calibration
+            )
+            precondition(
+                S.EscPriorityResolver.resolve(
+                    isSystemDialogOrMenuOpen: true,
+                    hasOpenThemePreview: true,
+                    hasPendingThemeSwitch: true,
+                    platform: platform
+                ) == .systemDialog
+            )
+            precondition(
+                S.EscPriorityResolver.resolve(
+                    isShortcutRecording: true,
+                    hasOpenThemePreview: true,
+                    hasPendingThemeSwitch: true,
+                    platform: platform
+                ) == .shortcutRecorder
+            )
+            precondition(
+                S.EscPriorityResolver.resolve(
+                    hasActiveDragOrConfirm: true,
+                    hasOpenThemePreview: true,
+                    hasPendingThemeSwitch: true,
+                    platform: platform
+                ) == .activeDragOrConfirm
+            )
+            // Isolated theme preview closes before cancelling pending switch or dismissing quick panel/control center
+            precondition(
+                S.EscPriorityResolver.resolve(
+                    hasOpenThemePreview: true,
+                    hasPendingThemeSwitch: true,
+                    isQuickPanelOrMenuOpen: true,
+                    isControlCenterOpen: true,
+                    platform: platform
+                ) == .closeThemePreview
+            )
+            // Pending theme switch cancels before dismissing quick panel or control center
+            precondition(
+                S.EscPriorityResolver.resolve(
+                    hasPendingThemeSwitch: true,
+                    isQuickPanelOrMenuOpen: true,
+                    isControlCenterOpen: true,
+                    platform: platform
+                ) == .cancelPendingThemeSwitch
+            )
+        }
     }
 
     print("UIP3Shell Swift tests passed")
