@@ -523,20 +523,76 @@ func runUITransitionTests() {
 
     precondition(defaults.integer(forKey: "legacy") == 42)
 
-    // P4a Policy: MIDISPLAY_UI_NEW=1 umbrella, default batches=7 (M0+M1+M2), explicit mask override, legacy rescue, candidate isolation, previewOverride
+    // P4b Policy: MIDISPLAY_UI_NEW=1 umbrella, default batches=63 (M0..M5), explicit mask override, legacy rescue, candidate isolation, previewOverride
     do {
         let newDefault = T.Policy(["MIDISPLAY_UI_NEW": "1"])
         precondition(newDefault.enabled)
-        precondition(newDefault.batches == 7, "MIDISPLAY_UI_NEW=1 must default batches to 7 (M0 + M1 + M2)")
+        precondition(newDefault.batches == 63, "MIDISPLAY_UI_NEW=1 must default batches to 63 (M0..M5)")
         precondition(!newDefault.candidate, "candidate must remain strictly gated by MIDISPLAY_UI_THEME=1")
         precondition(newDefault.previewOverride == nil)
-        precondition(newDefault.permits(.home, installed: 7))
-        precondition(newDefault.permits(.theme, installed: 7))
-        precondition(newDefault.permits(.display, installed: 7))
-        precondition(newDefault.permits(.layout, installed: 7))
+        precondition(newDefault.permits(.home, installed: 63))
+        precondition(newDefault.permits(.theme, installed: 63))
+        precondition(newDefault.permits(.display, installed: 63))
+        precondition(newDefault.permits(.layout, installed: 63))
+        precondition(newDefault.permits(.peer, installed: 63))
+        precondition(newDefault.permits(.kvm, installed: 63))
+        precondition(newDefault.permits(.clip, installed: 63))
+        precondition(newDefault.permits(.files, installed: 63))
         precondition(!newDefault.permits(.layout, installed: 3))
-        precondition(!newDefault.permits(.peer, installed: 255))
         precondition(!newDefault.permits(.display, installed: 1))
+        precondition(!newDefault.permits(.peer, installed: 7))
+        precondition(!newDefault.permits(.kvm, installed: 15))
+        precondition(!newDefault.permits(.clip, installed: 31))
+        precondition(!newDefault.permits(.files, installed: 31))
+        precondition(!newDefault.permits(.audio, installed: 255))
+        precondition(!newDefault.permits(.io, installed: 255))
+        precondition(!newDefault.permits(.startup, installed: 255))
+        precondition(!newDefault.permits(.keys, installed: 255))
+        precondition(!newDefault.permits(.permissions, installed: 255))
+        precondition(!newDefault.permits(.updates, installed: 255))
+        precondition(!newDefault.permits(.logs, installed: 255))
+
+        // Rollback to M0-M2 (batches=7)
+        let newM0toM2 = T.Policy(["MIDISPLAY_UI_NEW": "1", "MIDISPLAY_UI_BATCHES": "7"])
+        precondition(newM0toM2.enabled && newM0toM2.batches == 7)
+        precondition(newM0toM2.permits(.layout, installed: 255))
+        precondition(!newM0toM2.permits(.peer, installed: 255))
+        precondition(!newM0toM2.permits(.kvm, installed: 255))
+        precondition(!newM0toM2.permits(.clip, installed: 255))
+        precondition(!newM0toM2.permits(.files, installed: 255))
+
+        // Batch 3 only: M0|M1|M3 = 11
+        let newM3Only = T.Policy(["MIDISPLAY_UI_NEW": "1", "MIDISPLAY_UI_BATCHES": "11"])
+        precondition(newM3Only.enabled && newM3Only.batches == 11)
+        precondition(newM3Only.permits(.peer, installed: 255))
+        precondition(!newM3Only.permits(.layout, installed: 255))
+        precondition(!newM3Only.permits(.kvm, installed: 255))
+        precondition(!newM3Only.permits(.clip, installed: 255))
+        precondition(!newM3Only.permits(.files, installed: 255))
+
+        // Through Batch 4: M0|M1|M2|M3|M4 = 31
+        let newThroughM4 = T.Policy(["MIDISPLAY_UI_NEW": "1", "MIDISPLAY_UI_BATCHES": "31"])
+        precondition(newThroughM4.enabled && newThroughM4.batches == 31)
+        precondition(newThroughM4.permits(.layout, installed: 255))
+        precondition(newThroughM4.permits(.peer, installed: 255))
+        precondition(newThroughM4.permits(.kvm, installed: 255))
+        precondition(!newThroughM4.permits(.clip, installed: 255))
+        precondition(!newThroughM4.permits(.files, installed: 255))
+
+        // Batch 3 + Batch 5 without M2/M4: M0|M1|M3|M5 = 43
+        let newM3M5 = T.Policy(["MIDISPLAY_UI_NEW": "1", "MIDISPLAY_UI_BATCHES": "43"])
+        precondition(newM3M5.enabled && newM3M5.batches == 43)
+        precondition(newM3M5.permits(.peer, installed: 255))
+        precondition(newM3M5.permits(.clip, installed: 255))
+        precondition(newM3M5.permits(.files, installed: 255))
+        precondition(!newM3M5.permits(.layout, installed: 255))
+        precondition(!newM3M5.permits(.kvm, installed: 255))
+
+        // Explicit 63 matches default
+        let newExplicit63 = T.Policy(["MIDISPLAY_UI_NEW": "1", "MIDISPLAY_UI_BATCHES": "63"])
+        precondition(newExplicit63.enabled && newExplicit63.batches == 63)
+        precondition(newExplicit63.permits(.files, installed: 63))
+        precondition(!newExplicit63.permits(.audio, installed: 255))
 
         let newDisableM2 = T.Policy(["MIDISPLAY_UI_NEW": "1", "MIDISPLAY_UI_BATCHES": "3"])
         precondition(newDisableM2.enabled && newDisableM2.batches == 3)
@@ -559,7 +615,7 @@ func runUITransitionTests() {
         precondition(newWithThemeFlag.enabled && newWithThemeFlag.candidate)
 
         let newWithLegacyZero = T.Policy(["MIDISPLAY_UI_NEW": "1", "MIDISPLAY_LEGACY_UI": "0"])
-        precondition(newWithLegacyZero.enabled && newWithLegacyZero.batches == 7)
+        precondition(newWithLegacyZero.enabled && newWithLegacyZero.batches == 63)
 
         let newBlockedByLegacy = T.Policy([
             "MIDISPLAY_UI_NEW": "1",

@@ -64,7 +64,7 @@ enum UITransition {
             } else if !mask.isEmpty {
                 batches = mask.utf8.allSatisfy({ (48...57).contains($0) }) ? UInt8(mask) ?? 0 : 0
             } else if newEnabled {
-                batches = 7 // M0 Shell (bit 0) + M1 display detail (bit 1) + M2 layout/calibration (bit 2)
+                batches = 63 // M0..M5 (bits 0..5): shell, display, layout, peer, kvm, clip/files
             } else {
                 batches = 0
             }
