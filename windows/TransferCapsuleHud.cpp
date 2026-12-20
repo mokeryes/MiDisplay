@@ -48,6 +48,14 @@ namespace TransferHud
                 std::clamp(a, 0.0f, 1.0f));
         }
 
+        D2D1_COLOR_F ArgbWithAlphaF(uint32_t argb, float a) noexcept
+        {
+            uint8_t const r = static_cast<uint8_t>((argb >> 16) & 0xFFu);
+            uint8_t const g = static_cast<uint8_t>((argb >> 8) & 0xFFu);
+            uint8_t const b = static_cast<uint8_t>(argb & 0xFFu);
+            return RgbaF(r, g, b, a);
+        }
+
         D2D1_RECT_F ToD2DRect(RectF const& r) noexcept
         {
             return D2D1::RectF(r.left, r.top, r.right, r.bottom);
@@ -232,6 +240,16 @@ namespace TransferHud
         if (m_hwnd && IsWindowVisible(m_hwnd) != FALSE)
         {
             ShowWindow(m_hwnd, SW_HIDE);
+        }
+    }
+
+    void TransferCapsuleHud::SetThemePalette(std::optional<ThemePalette> palette)
+    {
+        if (m_themePalette == palette) return;
+        m_themePalette = std::move(palette);
+        if (m_visible && m_hwnd && IsWindowVisible(m_hwnd) != FALSE)
+        {
+            RenderAndPresent();
         }
     }
 
@@ -670,16 +688,32 @@ namespace TransferHud
     {
         if (!rt || !m_d2dFactory || !m_dwriteFactory || m_layout.visibleCount <= 0) return;
 
-        bool const dark = SystemUsesDarkTheme();
+        bool const hasCustomPalette = m_themePalette.has_value();
+        bool const dark = hasCustomPalette ? m_themePalette->isDark : SystemUsesDarkTheme();
 
         // DESIGN.md 严格单色 Liquid Glass 令牌（熏黑/雾白，零 #0071E3 / #007AFF，零 Emoji）
-        D2D1_COLOR_F const ink = dark ? RgbaF(0xF4, 0xF4, 0xF7, 1.0f) : RgbaF(0x11, 0x11, 0x14, 1.0f);
-        D2D1_COLOR_F const titanium = dark ? RgbaF(0x9C, 0x9C, 0xA5, 1.0f) : RgbaF(0x63, 0x63, 0x6A, 1.0f);
-        D2D1_COLOR_F const jade = dark ? RgbaF(0x2C, 0xC2, 0x8B, 1.0f) : RgbaF(0x1A, 0x9E, 0x6F, 1.0f);
-        D2D1_COLOR_F const ember = dark ? RgbaF(0xF2, 0x65, 0x38, 1.0f) : RgbaF(0xD9, 0x48, 0x0F, 1.0f);
-        D2D1_COLOR_F const amber = dark ? RgbaF(0xF5, 0x9E, 0x0B, 1.0f) : RgbaF(0xD9, 0x77, 0x06, 1.0f);
-        D2D1_COLOR_F const trackBg = dark ? RgbaF(0xFF, 0xFF, 0xFF, 0.12f) : RgbaF(0x11, 0x11, 0x14, 0.09f);
-        D2D1_COLOR_F const hairlineColor = dark ? RgbaF(0xFF, 0xFF, 0xFF, 0.10f) : RgbaF(0x11, 0x11, 0x14, 0.08f);
+        // File-07: When new UI injects a read-only ThemePalette, apply its colors without touching layout/focus invariants.
+        D2D1_COLOR_F const ink = hasCustomPalette
+            ? ArgbWithAlphaF(m_themePalette->inkArgb, 1.0f)
+            : (dark ? RgbaF(0xF4, 0xF4, 0xF7, 1.0f) : RgbaF(0x11, 0x11, 0x14, 1.0f));
+        D2D1_COLOR_F const titanium = hasCustomPalette
+            ? ArgbWithAlphaF(m_themePalette->secondaryArgb, 1.0f)
+            : (dark ? RgbaF(0x9C, 0x9C, 0xA5, 1.0f) : RgbaF(0x63, 0x63, 0x6A, 1.0f));
+        D2D1_COLOR_F const jade = hasCustomPalette
+            ? ArgbWithAlphaF(m_themePalette->jadeArgb, 1.0f)
+            : (dark ? RgbaF(0x2C, 0xC2, 0x8B, 1.0f) : RgbaF(0x1A, 0x9E, 0x6F, 1.0f));
+        D2D1_COLOR_F const ember = hasCustomPalette
+            ? ArgbWithAlphaF(m_themePalette->emberArgb, 1.0f)
+            : (dark ? RgbaF(0xF2, 0x65, 0x38, 1.0f) : RgbaF(0xD9, 0x48, 0x0F, 1.0f));
+        D2D1_COLOR_F const amber = hasCustomPalette
+            ? ArgbWithAlphaF(m_themePalette->amberArgb, 1.0f)
+            : (dark ? RgbaF(0xF5, 0x9E, 0x0B, 1.0f) : RgbaF(0xD9, 0x77, 0x06, 1.0f));
+        D2D1_COLOR_F const trackBg = hasCustomPalette
+            ? ArgbWithAlphaF(m_themePalette->inkArgb, dark ? 0.12f : 0.09f)
+            : (dark ? RgbaF(0xFF, 0xFF, 0xFF, 0.12f) : RgbaF(0x11, 0x11, 0x14, 0.09f));
+        D2D1_COLOR_F const hairlineColor = hasCustomPalette
+            ? ArgbWithAlphaF(m_themePalette->hairlineArgb, dark ? 0.16f : 0.12f)
+            : (dark ? RgbaF(0xFF, 0xFF, 0xFF, 0.10f) : RgbaF(0x11, 0x11, 0x14, 0.08f));
 
         D2D1_RECT_F const bodyD2d = ToD2DRect(m_layout.bodyRect);
         D2D1_ROUNDED_RECT const shape = D2D1::RoundedRect(bodyD2d, kCapsuleRadiusDip, kCapsuleRadiusDip);
@@ -736,9 +770,13 @@ namespace TransferHud
         {
             D2D1_GRADIENT_STOP stops[2]{};
             stops[0].position = 0.0f;
-            stops[0].color = dark ? RgbaF(0x23, 0x25, 0x2C, 0.90f) : RgbaF(0xF7, 0xF8, 0xFA, 0.92f);
+            stops[0].color = hasCustomPalette
+                ? ArgbWithAlphaF(m_themePalette->surfaceArgb, dark ? 0.90f : 0.92f)
+                : (dark ? RgbaF(0x23, 0x25, 0x2C, 0.90f) : RgbaF(0xF7, 0xF8, 0xFA, 0.92f));
             stops[1].position = 1.0f;
-            stops[1].color = dark ? RgbaF(0x1A, 0x1C, 0x22, 0.92f) : RgbaF(0xF3, 0xF4, 0xF6, 0.94f);
+            stops[1].color = hasCustomPalette
+                ? ArgbWithAlphaF(m_themePalette->surfaceArgb, dark ? 0.94f : 0.95f)
+                : (dark ? RgbaF(0x1A, 0x1C, 0x22, 0.92f) : RgbaF(0xF3, 0xF4, 0xF6, 0.94f));
             ComPtr<ID2D1GradientStopCollection> coll;
             ComPtr<ID2D1LinearGradientBrush> fillBrush;
             if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 2, &coll))
@@ -1207,6 +1245,7 @@ namespace TransferHud
     std::wstring FormatEtaW(int) { return {}; }
     TransferCapsuleHud::TransferCapsuleHud() = default;
     TransferCapsuleHud::~TransferCapsuleHud() = default;
+    void TransferCapsuleHud::SetThemePalette(std::optional<ThemePalette> palette) { m_themePalette = std::move(palette); }
     void TransferCapsuleHud::Update(CapsuleModel const&) {}
     void TransferCapsuleHud::Update(StackModel const&) {}
     void TransferCapsuleHud::UpdateStack(std::vector<CapsuleModel> const&) {}
