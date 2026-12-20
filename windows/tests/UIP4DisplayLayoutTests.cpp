@@ -474,7 +474,17 @@ namespace
         REQUIRE(!SafePortLearningController::CanRemovePort(anchoredPort, 0x60, 0x0F));
         REQUIRE(SafePortLearningController::CanRemovePort(lgPort, 0x60, 0x0F));
 
-        // Reject invalid port specs & anchored port trial
+        // Reject invalid port specs & anchored port trial (MatchesPort rejects 0x00 consistently with ValidatePortSpec)
+        REQUIRE(!SafePortLearningController::ValidatePortSpec(L"ZeroOp", 0x00, 0x11).valid);
+        REQUIRE(!SafePortLearningController::MatchesPort(0x00, 0x0F, 0x60, 0x0F));
+        REQUIRE(!SafePortLearningController::MatchesPort(0x60, 0x0F, 0x00, 0x0F));
+        REQUIRE(!SafePortLearningController::MatchesPort(0x00, 0x0F, 0x00, 0x0F));
+        REQUIRE(SafePortLearningController::MatchesPort(0x60, 0x0F, 0x60, 0x0F));
+        REQUIRE(SafePortLearningController::CanRemovePort(DdcPortSpec{L"ZeroOp", 0x00, 0x0F, false, false, false}, 0x60, 0x0F));
+        REQUIRE(SafePortLearningController::FilterLearningCandidates(
+            {DdcPortSpec{L"ZeroOp", 0x00, 0x0F, false, false, false}}, 0x60, 0x0F).size() == 1);
+        TrayProtocol::SwitchDdcInputByTargetPayload defaultSwitchPayload{};
+        REQUIRE(defaultSwitchPayload.isTrial == 0);
         REQUIRE(!learn.RequestTrial(L"ext:A", L"   ", 0x60, 0x11, true, 0x60, 0x0F).accepted);
         REQUIRE(!learn.RequestTrial(L"ext:A", L"TooLongLabelName1234567890", 0x60, 0x11, true, 0x60, 0x0F).accepted);
         REQUIRE(!learn.RequestTrial(L"ext:A", L"ZeroOp", 0x00, 0x11, true, 0x60, 0x0F).accepted);

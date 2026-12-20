@@ -401,6 +401,7 @@ namespace TrayProtocol
         uint8_t vcpOpcode{ 0x60 };
         uint16_t code{ 0 };
         uint64_t requestId{ 0 };
+        uint8_t isTrial{ 0 }; // 1 = G01 未验证端口试切（抑制 Soft KVM 移交与对端 DDC 中继）
     };
     static_assert(std::is_trivially_copyable_v<SwitchDdcInputByTargetPayload>);
     static_assert(std::is_standard_layout_v<SwitchDdcInputByTargetPayload>);

@@ -657,8 +657,16 @@ struct UIP4DisplayPage::Impl
 
     void Defer(std::function<void()> fn)
     {
-        if (!dq || !fn) return;
-        dq.TryEnqueue([fn = std::move(fn)]() { fn(); });
+        if (!dq)
+        {
+            refreshPending = false;
+            return;
+        }
+        if (!fn) return;
+        if (!dq.TryEnqueue([fn = std::move(fn)]() { fn(); }))
+        {
+            refreshPending = false;
+        }
     }
 
     void ScheduleRefresh()
@@ -4702,11 +4710,45 @@ struct UIP4DisplayPage::Impl
         ScheduleRefresh();
     }
 
+    bool IsTrialTargetAvailable(std::wstring const& stableId) const
+    {
+        if (!StartsWithW(stableId, L"external:")) return false;
+        auto const* screen = summary.Target(stableId);
+        if (!screen || !screen->online) return false;
+        int matches = 0;
+        int matchedIdx = -1;
+        for (int i = 0; i < MonitorCount(); ++i)
+        {
+            if (TabStableId(state.monitors[i]) == stableId)
+            {
+                matchedIdx = i;
+                ++matches;
+            }
+        }
+        if (matches != 1) return false;
+        auto const& tab = state.monitors[matchedIdx];
+        if (tab.backend != TP::DisplayBackend::Ddc) return false;
+        if (!TabSwitchOnline(tab)) return false;
+        if (!tab.supportsDdcInput) return false;
+        if (summary.selected == stableId && !state.selectedSupportsInput) return false;
+        return true;
+    }
+
     void ConfirmRisk()
     {
         auto const& active = safePort.ActiveBinding();
         if (!active.has_value()) return;
         P4::SafePortLearningController::TrialBinding const b = *active;
+        if (!IsTrialTargetAvailable(b.screenStableKey))
+        {
+            safePort.CancelBeforeConfirm();
+            safePort.Reset();
+            SetPortNotice(UIBase::Base10NoticeKind::Recoverable, L"无法执行试切",
+                L"目标显示器当前不可用或不支持 DDC 切源，已中止试切。");
+            wizardSig.clear();
+            ScheduleRefresh();
+            return;
+        }
         auto const r = safePort.ConfirmRiskAndStartTrial(b.requestId, b.screenStableKey, b.vcpOpcode, b.code, true);
         if (!r.accepted) return;
         if (r.emitsHardwareCommand)

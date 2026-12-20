@@ -187,6 +187,9 @@ struct UIP4LayoutCanvasView::Impl
     std::wstring lastSig;
     std::wstring lastKeySig;
     std::wstring statusMessage;
+    bool commitPending{ false };
+    winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer commitTimeoutTimer{ nullptr };
+    winrt::event_token commitTimeoutToken{};
     bool initialized{ false };
     bool shuttingDown{ false };
 
@@ -879,6 +882,7 @@ struct UIP4LayoutCanvasView::Impl
             return;
         }
 
+        CancelCommitTimeout();
         statusMessage.clear();
         try { v->border.Focus(FocusState::Pointer); } catch (...) {}
         args.Handled(true);
@@ -989,6 +993,7 @@ struct UIP4LayoutCanvasView::Impl
             : kNudgeFineMm;
         if (engine.KeyboardNudge(key, dx, dy, step))
         {
+            CancelCommitTimeout();
             statusMessage.clear();
             draftActive = DraftDiffersFromBaseline();
             UpdateLayout();
@@ -1031,6 +1036,58 @@ struct UIP4LayoutCanvasView::Impl
         return true;
     }
 
+    void CancelCommitTimeout()
+    {
+        commitPending = false;
+        try
+        {
+            if (commitTimeoutTimer)
+            {
+                commitTimeoutTimer.Stop();
+                if (commitTimeoutToken.value)
+                {
+                    commitTimeoutTimer.Tick(commitTimeoutToken);
+                    commitTimeoutToken = {};
+                }
+                commitTimeoutTimer = nullptr;
+            }
+        }
+        catch (...)
+        {
+        }
+    }
+
+    void ArmCommitTimeout()
+    {
+        CancelCommitTimeout();
+        commitPending = true;
+        try
+        {
+            auto dq = winrt::Microsoft::UI::Dispatching::DispatcherQueue::GetForCurrentThread();
+            if (!dq)
+            {
+                commitPending = false;
+                return;
+            }
+            commitTimeoutTimer = dq.CreateTimer();
+            commitTimeoutTimer.Interval(std::chrono::seconds(5));
+            commitTimeoutTimer.IsRepeating(false);
+            commitTimeoutToken = commitTimeoutTimer.Tick([this, alive = ownerAlive](auto const&, auto const&) {
+                if (!alive || !*alive || shuttingDown) return;
+                if (!commitPending) return;
+                CancelCommitTimeout();
+                statusMessage.clear();
+                ReloadFromState();
+                UpdateToolbar();
+            });
+            commitTimeoutTimer.Start();
+        }
+        catch (...)
+        {
+            commitPending = false;
+        }
+    }
+
     void Finish()
     {
         if (readOnly) return;
@@ -1054,10 +1111,12 @@ struct UIP4LayoutCanvasView::Impl
             // (lastSig still holds the pre-commit signature, so the next changed snapshot reloads).
             baseline = engine.Displays();
             statusMessage = L"排列已提交，正在应用到系统…";
+            ArmCommitTimeout();
             UpdateToolbar();
         }
         else
         {
+            CancelCommitTimeout();
             statusMessage = L"无法连接托盘进程，排列未应用";
             ReloadFromState();
             UpdateToolbar();
@@ -1076,6 +1135,7 @@ struct UIP4LayoutCanvasView::Impl
         activePointerId = 0;
         draftActive = false;
         ReleaseAllCaptures();
+        CancelCommitTimeout();
         statusMessage.clear();
         if (wasActive && reload)
         {
@@ -1124,6 +1184,7 @@ struct UIP4LayoutCanvasView::Impl
             UpdateHint();
             return;
         }
+        CancelCommitTimeout();
         statusMessage.clear();
         LoadItems(std::move(items), std::move(hostNames));
         UpdateToolbar();
@@ -1142,6 +1203,7 @@ struct UIP4LayoutCanvasView::Impl
     void Shutdown()
     {
         shuttingDown = true;
+        CancelCommitTimeout();
         try
         {
             if (engine.IsDragging()) engine.CancelDrag();

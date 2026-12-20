@@ -2838,7 +2838,7 @@ void AppState::SwitchDdcInput(DdcProtocol::DdcInputPortSpec spec)
 
 // P4a G01：按稳定身份对「唯一命中」的单块 DDC 外接屏切源。
 // 永不读取 m_syncInputSwitch、永不回退当前选中屏、身份缺失 / 重复 / 离线 / 软断开一律拒绝。
-bool AppState::SwitchDdcInputByTargetId(std::wstring_view targetId, uint8_t vcpOpcode, uint16_t code, uint64_t requestId)
+bool AppState::SwitchDdcInputByTargetId(std::wstring_view targetId, uint8_t vcpOpcode, uint16_t code, uint64_t requestId, bool isTrial)
 {
     (void)requestId; // requestId 仅由 UI 侧 SafePortLearningController 用于会话绑定校验。
     if (!targetId.starts_with(L"external:")) return false;
@@ -2866,7 +2866,7 @@ bool AppState::SwitchDdcInputByTargetId(std::wstring_view targetId, uint8_t vcpO
         (!matched->physicalDisplayKey.empty() && m_manualSoftDisconnectedKeys.contains(matched->physicalDisplayKey))
         || (!matched->pinnedDisplayKey.empty() && m_manualSoftDisconnectedKeys.contains(matched->pinnedDisplayKey));
     if (manualDisconnected) return false;
-    return SwitchDdcInputForEntry(matched, spec);
+    return SwitchDdcInputForEntry(matched, spec, isTrial);
 }
 
 void AppState::SetOverlayThemeTokens(bool active, uint32_t accentArgb, uint32_t surfaceArgb, uint32_t inkArgb, uint32_t lineArgb)
@@ -2881,7 +2881,7 @@ void AppState::SetOverlayThemeTokens(bool active, uint32_t accentArgb, uint32_t 
     m_calibrationOverlay->SetThemeTokens(tokens);
 }
 
-bool AppState::SwitchDdcInputForEntry(std::shared_ptr<MonitorEntry> entry, DdcProtocol::DdcInputPortSpec spec)
+bool AppState::SwitchDdcInputForEntry(std::shared_ptr<MonitorEntry> entry, DdcProtocol::DdcInputPortSpec spec, bool isTrial)
 {
     if (!spec.IsValid()) return false;
     if (!entry || entry->backendKind != SystemDisplay::DisplayBackendKind::Ddc
@@ -2903,11 +2903,16 @@ bool AppState::SwitchDdcInputForEntry(std::shared_ptr<MonitorEntry> entry, DdcPr
     auto weakSelf = weak_from_this();
     auto dispatch = m_dispatch;
     m_ddcManager->SetInputSourceSpecAsync(key, gdi, spec,
-        [weakSelf, dispatch, entry, pnpId, serialNum, spec, switchGen](bool ok, uint8_t, uint32_t) {
-            dispatch([weakSelf, entry, pnpId, serialNum, spec, switchGen, ok]() {
+        [weakSelf, dispatch, entry, pnpId, serialNum, spec, switchGen, isTrial](bool ok, uint8_t, uint32_t) {
+            dispatch([weakSelf, entry, pnpId, serialNum, spec, switchGen, isTrial, ok]() {
                 if (auto self = weakSelf.lock())
                 {
                     if (entry->sourceSwitchGeneration != switchGen) return;
+                    if (isTrial)
+                    {
+                        // G01 试切隔离：未验证端口试切严禁触发 Soft KVM 移交或对端 DDC 中继。
+                        return;
+                    }
                     if (ok)
                     {
                         self->MaybeNotifySoftKvmAfterSwitchAway(
@@ -2941,7 +2946,7 @@ bool AppState::SwitchDdcInputForEntry(std::shared_ptr<MonitorEntry> entry, DdcPr
 
     std::optional<SystemDisplay::DisplayInfo> dispOpt;
     if (auto const* d = FindCachedDisplay(key)) dispOpt = *d;
-    PublishInputSwitchHud(entry, EntryName(*entry) + L" → " + portLabel, L"单向切换", dispOpt);
+    PublishInputSwitchHud(entry, EntryName(*entry) + L" → " + portLabel, isTrial ? L"单屏试切" : L"单向切换", dispOpt);
     return true;
 }
 
