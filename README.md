@@ -11,7 +11,7 @@
     <a href="https://github.com/mokeryes/MiDisplay/releases"><img src="https://img.shields.io/github/v/release/mokeryes/MiDisplay?style=flat-square&color=10B981&labelColor=111113" alt="Latest Release"></a>
     <a href="https://github.com/mokeryes/MiDisplay/releases"><img src="https://img.shields.io/badge/macOS-13%2B%20Universal-242428?style=flat-square&labelColor=111113" alt="macOS 13+ Universal"></a>
     <a href="https://github.com/mokeryes/MiDisplay/releases"><img src="https://img.shields.io/badge/Windows-10%2F11%20x64-242428?style=flat-square&labelColor=111113" alt="Windows 10/11 x64"></a>
-    <a href="LICENSE"><img src="https://img.shields.io/github/license/mokeryes/MiDisplay?style=flat-square&color=242428&labelColor=111113" alt="License"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-242428?style=flat-square&labelColor=111113" alt="License: MITNC-1.0"></a>
   </p>
 
   <p>
@@ -123,4 +123,4 @@ https://github.com/user-attachments/assets/5db0cec9-522e-463a-8e85-4aed2f39e9a8
 - [Mimonitor_Toolbox](https://github.com/YiHoooong/Mimonitor_Toolbox)（YiHoooong · MIT）：提供 Redmi G Pro 27U 背光、控光、切源与待机保活控制基础。
 - [Android SDK Platform-Tools (`adb`)](https://developer.android.com/tools/releases/platform-tools)（Google LLC · Apache-2.0）：内置用于智能显示器发现与首次蓝牙服务部署。
 
-本项目遵循 [MIT License](LICENSE) 开源发布。
+本项目采用 [MITNC-1.0 (MIT + NO CLAUDE License)](LICENSE) 协议发布（源码可用协议 / Source-Available，`LicenseRef-MITNC-1.0`）；上游与随包第三方组件的原有许可声明详见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。

@@ -68,6 +68,9 @@ foreach ($file in Get-ChildItem -LiteralPath $buildDir -Recurse -File) {
 Get-ChildItem -LiteralPath $crtDir -Filter '*.dll' -File |
     Copy-Item -Destination $stageDir -Force
 Copy-Item -LiteralPath (Join-Path $repoRoot 'LICENSE') -Destination $stageDir
+if (Test-Path -LiteralPath (Join-Path $repoRoot 'THIRD_PARTY_LICENSES.md')) {
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'THIRD_PARTY_LICENSES.md') -Destination $stageDir
+}
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.md') -Destination (Join-Path $stageDir 'README-Windows.md')
 
 foreach ($required in @(
