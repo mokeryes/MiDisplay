@@ -827,7 +827,10 @@ void UIP3QuickPanel::BuildSynergyTab()
 
     // 2. Peer-04: Cross-screen KVM session status & Start/Stop / Lock / Reclaim controls
     {
-        auto const mode = P4::ResolveKvmSessionMode(m_state, m_synergyReclaimedHint);
+        bool const isReclaimed = m_callbacks.getKvmEmergencyReclaimed
+            ? m_callbacks.getKvmEmergencyReclaimed()
+            : m_synergyReclaimedHint;
+        auto const mode = P4::ResolveKvmSessionMode(m_state, isReclaimed);
         StackPanel kvmBody;
         kvmBody.Orientation(Orientation::Vertical);
         kvmBody.Spacing(8.0);
@@ -1811,6 +1814,9 @@ std::wstring UIP3QuickPanel::BuildTabContentSignature() const
     uint64_t const hostGen = m_callbacks.getTransferHostGeneration
         ? m_callbacks.getTransferHostGeneration()
         : 1u;
+    bool const isReclaimed = m_callbacks.getKvmEmergencyReclaimed
+        ? m_callbacks.getKvmEmergencyReclaimed()
+        : m_synergyReclaimedHint;
     std::wstring sig = std::to_wstring(static_cast<int>(m_session.ActiveTab()))
         + L"|" + std::to_wstring(m_state.peerControlConnected ? 1 : 0)
         + L"|" + std::to_wstring(m_state.peerPaired ? 1 : 0)
@@ -1824,7 +1830,7 @@ std::wstring UIP3QuickPanel::BuildTabContentSignature() const
         + L"|" + std::to_wstring(m_state.kvmState)
         + L"|" + std::to_wstring(m_state.kvmCrossingActive ? 1 : 0)
         + L"|" + std::to_wstring(m_state.kvmCursorLockedOnPeer ? 1 : 0)
-        + L"|" + std::to_wstring(m_synergyReclaimedHint ? 1 : 0)
+        + L"|" + std::to_wstring(isReclaimed ? 1 : 0)
         + L"|" + std::to_wstring(m_state.clipboardSyncEnabled ? 1 : 0)
         + L"|" + std::to_wstring(m_state.remoteFileArmed ? 1 : 0)
         + L"|" + std::to_wstring(m_state.remoteFileItemCount)

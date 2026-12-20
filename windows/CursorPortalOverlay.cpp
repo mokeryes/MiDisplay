@@ -15,20 +15,37 @@ namespace SoftKvm
         std::atomic<uint32_t> g_portalInkArgb{ 0 };
         std::atomic<uint32_t> g_portalJadeArgb{ 0 };
         std::atomic<uint32_t> g_portalHairlineArgb{ 0 };
+        std::atomic<uint64_t> g_portalThemeEpoch{ 1 };
     }
 
     void CursorPortalOverlay::SetGlobalThemeTokens(PortalThemeTokens const& tokens) noexcept
     {
+        bool const changed =
+            g_portalThemeActive.load(std::memory_order_acquire) != tokens.active
+            || g_portalSurfaceArgb.load(std::memory_order_relaxed) != tokens.surfaceArgb
+            || g_portalInkArgb.load(std::memory_order_relaxed) != tokens.inkArgb
+            || g_portalJadeArgb.load(std::memory_order_relaxed) != tokens.jadeArgb
+            || g_portalHairlineArgb.load(std::memory_order_relaxed) != tokens.hairlineArgb;
         g_portalSurfaceArgb.store(tokens.surfaceArgb, std::memory_order_relaxed);
         g_portalInkArgb.store(tokens.inkArgb, std::memory_order_relaxed);
         g_portalJadeArgb.store(tokens.jadeArgb, std::memory_order_relaxed);
         g_portalHairlineArgb.store(tokens.hairlineArgb, std::memory_order_relaxed);
         g_portalThemeActive.store(tokens.active, std::memory_order_release);
+        if (changed)
+        {
+            g_portalThemeEpoch.fetch_add(1u, std::memory_order_acq_rel);
+        }
     }
 
     void CursorPortalOverlay::SetThemeTokens(PortalThemeTokens const& tokens)
     {
+        uint64_t const before = g_portalThemeEpoch.load(std::memory_order_acquire);
         SetGlobalThemeTokens(tokens);
+        uint64_t const after = g_portalThemeEpoch.load(std::memory_order_acquire);
+        if (after != before)
+        {
+            m_themeEpoch.fetch_add(1u, std::memory_order_acq_rel);
+        }
     }
 } // namespace SoftKvm
 
@@ -1192,6 +1209,8 @@ namespace SoftKvm
         m_renderedDragIcon = iconKind;
         m_renderedDragCount = clampedCount;
         m_renderedHaloScale = scale;
+        m_renderedDragThemeEpoch = g_portalThemeEpoch.load(std::memory_order_acquire)
+            + m_themeEpoch.load(std::memory_order_acquire);
         return true;
     }
 
@@ -1494,10 +1513,13 @@ namespace SoftKvm
             glow.seam.displayBoundsX + glow.seam.displayBoundsW / 2,
             glow.seam.displayBoundsY + glow.seam.displayBoundsH / 2)) / 96.0;
 
+        uint64_t const themeEpoch = g_portalThemeEpoch.load(std::memory_order_acquire)
+            + m_themeEpoch.load(std::memory_order_acquire);
         bool const needRender = !m_glowSeam.hasRenderedSnapshot
             || !m_glowSeam.surface.dib
             || m_glowSeam.renderedSeam != glow.seam
-            || std::fabs(m_glowSeam.renderedScale - seamScale) > 0.02;
+            || std::fabs(m_glowSeam.renderedScale - seamScale) > 0.02
+            || m_glowSeam.renderedThemeEpoch != themeEpoch;
 
         if (needRender)
         {
@@ -1511,6 +1533,7 @@ namespace SoftKvm
             m_glowSeam.renderedScale = seamScale;
             m_glowSeam.renderedX = sx;
             m_glowSeam.renderedY = sy;
+            m_glowSeam.renderedThemeEpoch = themeEpoch;
             m_glowSeam.hasRenderedSnapshot = true;
         }
 
@@ -1633,10 +1656,13 @@ namespace SoftKvm
 
         int const clampedCount = (std::max)(1, itemCount);
         double scale = static_cast<double>(QueryDpiAtPoint(cursorX, cursorY)) / 96.0;
+        uint64_t const themeEpoch = g_portalThemeEpoch.load(std::memory_order_acquire)
+            + m_themeEpoch.load(std::memory_order_acquire);
         bool needRerender = !m_renderedDragBadge
             || (m_renderedDragIcon != iconKind)
             || (m_renderedDragCount != clampedCount)
             || (std::fabs(m_renderedHaloScale - scale) > 0.05)
+            || (m_renderedDragThemeEpoch != themeEpoch)
             || !m_halo.dib;
 
         if (needRerender)

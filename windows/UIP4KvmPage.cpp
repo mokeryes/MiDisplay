@@ -411,7 +411,10 @@ struct UIP4KvmPage::Impl
         SyncPersistentPrefsFromConfig();
 
         auto const& snap = themeRuntime.Snapshot();
-        auto const mode = P4::ResolveKvmSessionMode(state, emergencyReclaimedHint);
+        bool const effectiveReclaimed = callbacks.getKvmEmergencyReclaimed
+            ? callbacks.getKvmEmergencyReclaimed()
+            : emergencyReclaimedHint;
+        auto const mode = P4::ResolveKvmSessionMode(state, effectiveReclaimed);
         auto const diag = P4::ProjectInputServiceDiagnostic(state);
         std::wstring const peerOs = P4::Detail::Utf8BufferToWide(state.peerOs);
         std::wstring const peerName = UITransition::Text(state.peerHostName);

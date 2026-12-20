@@ -69,6 +69,8 @@ private:
         uint64_t hostGeneration);
     std::optional<TransferHud::ThemePalette> BuildTransferCapsulePalette() const;
     void SyncOverlayThemeTokens();
+    void UpdateKvmEmergencyReclaimFromSnapshot();
+    void UpdatePendingTrustArrivalFromSnapshot();
     void OpenP3LayoutFromPeer();
     void PreviewBrightnessForId(std::wstring const& id, int value);
     void OpenLegacySettingsPane(UITransition::Pane pane);
@@ -110,6 +112,11 @@ private:
     UIP3Shell::QuickPanelSession m_p3QuickSession{};
     UIP3Shell::ControlCenterNavState m_p3NavState{};
     UIP4LinkKvmTransfer::TransferActionGuard m_transferActionGuard{};
+    bool m_kvmEmergencyReclaimed{ false };
+    bool m_prevKvmCrossingActive{ false };
+    bool m_trackedPendingTrust{ false };
+    std::string m_trackedPendingTrustHostId;
+    int64_t m_pendingTrustReceivedAtMs{ 0 };
     bool m_pendingTrustRouteOnOpen{ false };
     bool m_isHistoryStep{ false };
     std::optional<UITransition::Route> m_pendingHistoryRawRoute;
