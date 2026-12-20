@@ -1348,6 +1348,27 @@ void UIP3QuickPanel::ApplyThemeVisuals()
         ? snap.environment.fontScale
         : 1.0;
 
+    if (m_hwnd)
+    {
+        BOOL dwmDark = (snap.effectiveMode == UITheme::ResolvedMode::Dark) ? TRUE : FALSE;
+        DwmSetWindowAttribute(m_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dwmDark, sizeof(dwmDark));
+    }
+    if (m_root)
+    {
+        ElementTheme desiredTheme = ElementTheme::Default;
+        switch (m_themeRuntime.ActiveAppearance())
+        {
+        case UITheme::AppearanceMode::Light: desiredTheme = ElementTheme::Light; break;
+        case UITheme::AppearanceMode::Dark:  desiredTheme = ElementTheme::Dark; break;
+        case UITheme::AppearanceMode::System:
+        default:                             desiredTheme = ElementTheme::Default; break;
+        }
+        if (m_root.RequestedTheme() != desiredTheme)
+        {
+            m_root.RequestedTheme(desiredTheme);
+        }
+    }
+
     if (m_airBackdrop)
     {
         LiquidGlass::ApplyAirBackdrop(m_airBackdrop, palette, false);

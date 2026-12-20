@@ -447,9 +447,18 @@ namespace
                 {
                     REQUIRE(!color.IsBannedDesignBlue());
                 }
-                // Check overlay 4-color palette is free of banned blue
+                // Check overlay 4-color palette semantics & absence of banned blue (P1-01 / TH08)
                 auto ov = ComputeOverlayColors(snap);
                 REQUIRE(ov.valid);
+                bool const isDark = (snap.effectiveMode == ResolvedMode::Dark);
+                uint32_t const expectedSurface = (isDark ? snap.tokens.Color("color.surface") : snap.tokens.Color("color.ink")).WithAlpha(0xFF).ToArgb32();
+                uint32_t const expectedInk = (isDark ? snap.tokens.Color("color.ink") : snap.tokens.Color("color.surface")).WithAlpha(0xFF).ToArgb32();
+                uint32_t const expectedBorder = snap.tokens.Color("color.line").WithAlpha(0xFF).ToArgb32();
+                uint32_t const expectedAccent = snap.tokens.Color("color.positive").WithAlpha(0xFF).ToArgb32();
+                REQUIRE(ov.surface == expectedSurface);
+                REQUIRE(ov.ink == expectedInk);
+                REQUIRE(ov.border == expectedBorder);
+                REQUIRE(ov.accent == expectedAccent);
                 REQUIRE((ov.surface & 0x00FFFFFFu) != 0x0071E3u && (ov.surface & 0x00FFFFFFu) != 0x007AFFu);
                 REQUIRE((ov.border  & 0x00FFFFFFu) != 0x0071E3u && (ov.border  & 0x00FFFFFFu) != 0x007AFFu);
                 REQUIRE((ov.ink     & 0x00FFFFFFu) != 0x0071E3u && (ov.ink     & 0x00FFFFFFu) != 0x007AFFu);
@@ -809,6 +818,106 @@ namespace
             auto ok = host.OnUiCommitAck(70, rd[0].sequence, true, 2200, [](ThemeRecordData const&) { return true; });
             REQUIRE(HasDirective(ok, DirectiveKind::SendConfirmedToUi));
             REQUIRE(host.Active().themeId == "liquid-glass" && host.Active().appearance == "system");
+        }
+
+        // 6. P1-02 regression: crash-loop / missing-theme fallback to liquid-glass + system
+        //    must still allow RestoreDefault persistence and clear startupFallbackNotice on success.
+        {
+            // 6a. Crash-loop skipped active theme -> fell back in-memory to liquid-glass + system
+            ThemeRecordData crashedRec{
+                1,
+                {"hybrid-neumorphism", "1.0.0", "system"},
+                std::nullopt
+            };
+            PendingVerifyMarker pv{"hybrid-neumorphism", "1.0.0"};
+            HostThemeCoordinator host;
+            auto init = host.Initialize(
+                HostThemeCoordinator::DefaultCatalog(),
+                Environment{},
+                RecordDecodeStatus::Valid,
+                crashedRec,
+                pv);
+            REQUIRE(init.usedFallback);
+            REQUIRE(host.Active().themeId == "liquid-glass" && host.Active().appearance == "system");
+            REQUIRE(!host.ActiveMatchesPersisted());
+            REQUIRE(host.StartupFallbackNotice().has_value());
+            REQUIRE(host.StartupSkippedCrashTheme() == "hybrid-neumorphism");
+
+            // UI Shell-07 state mirrors fallback notice: canRestoreDefault MUST be true even on liquid-glass + system
+            UIP3Shell::ThemePreviewOverride ov{std::wstring(UIP3Shell::kThemeLiquidGlass), AppearanceMode::System, false};
+            auto shell = UIP3Shell::ThemeCenterSkeletonState::Create(ov, UIP3Shell::ModuleVisibilityPrefs{}, true, false);
+            REQUIRE(!shell.canRestoreDefault); // Clean default has no restore needed
+            shell.SetStartupFallbackNotice(L"检测到上次主题首次绘制异常中断，已自动回退到内置默认主题");
+            REQUIRE(shell.canRestoreDefault);
+            REQUIRE(shell.RequestRestoreDefault());
+
+            // Connected HostTransaction MUST NOT short-circuit RestoreDefault as duplicate no-op
+            host.OnUiConnected(71);
+            auto rd = host.SubmitRequest("liquid-glass", "system", /*isRestoreDefault=*/true, 3000);
+            REQUIRE(rd.size() == 1 && rd[0].kind == DirectiveKind::SendPrepareToUi);
+            auto c = host.OnUiPrepareAck(71, rd[0].sequence, true, false, "", 3100);
+            REQUIRE(HasDirective(c, DirectiveKind::SendCommitToUi));
+            bool persistedRepair = false;
+            auto ok = host.OnUiCommitAck(71, rd[0].sequence, true, 3200, [&](ThemeRecordData const& r) {
+                persistedRepair = (r.active.themeId == "liquid-glass" && r.active.appearance == "system");
+                return true;
+            });
+            REQUIRE(persistedRepair);
+            REQUIRE(HasDirective(ok, DirectiveKind::SendConfirmedToUi));
+            REQUIRE(host.ActiveMatchesPersisted());
+            REQUIRE(!host.StartupFallbackNotice().has_value());
+            REQUIRE(!host.StartupSkippedCrashTheme().has_value());
+            // Subsequent identical restore default IS now a no-op
+            REQUIRE(host.SubmitRequest("liquid-glass", "system", true, 3300).empty());
+
+            // Persisted confirmation clears UI startupFallbackNotice and resets canRestoreDefault
+            shell.OnSwitchConfirmed(rd[0].sequence, UIP3Shell::kThemeLiquidGlass, AppearanceMode::System, true);
+            REQUIRE(shell.startupFallbackNotice.empty());
+            REQUIRE(!shell.canRestoreDefault);
+            REQUIRE(!shell.RequestRestoreDefault());
+        }
+        {
+            // 6b. Missing theme fallback to liquid-glass + system (headless repair persistence)
+            ThemeRecordData missingRec{
+                1,
+                {"removed-theme", "1.0.0", "system"},
+                std::nullopt
+            };
+            HostThemeCoordinator host;
+            auto init = host.Initialize(
+                HostThemeCoordinator::DefaultCatalog(),
+                Environment{},
+                RecordDecodeStatus::Valid,
+                missingRec);
+            REQUIRE(init.usedFallback);
+            REQUIRE(host.Active().themeId == "liquid-glass" && host.Active().appearance == "system");
+            REQUIRE(!host.ActiveMatchesPersisted());
+            REQUIRE(host.StartupFallbackNotice().has_value());
+
+            bool headlessPersisted = false;
+            auto hd = host.SubmitRequest("liquid-glass", "system", true, 4000, [&](ThemeRecordData const& r) {
+                headlessPersisted = (r.active.themeId == "liquid-glass" && r.active.appearance == "system");
+                return true;
+            });
+            REQUIRE(headlessPersisted);
+            REQUIRE(HasDirective(hd, DirectiveKind::PersistRecord));
+            REQUIRE(host.ActiveMatchesPersisted());
+            REQUIRE(!host.StartupFallbackNotice().has_value());
+        }
+        {
+            // 6c. FutureVersion fallback allows RestoreDefault attempt to reach guard, but STILL never overwrites
+            HostThemeCoordinator host;
+            auto init = host.Initialize(HostThemeCoordinator::DefaultCatalog(), Environment{}, RecordDecodeStatus::FutureVersion);
+            REQUIRE(init.usedFallback && !host.ActiveMatchesPersisted());
+            bool overwriteCalled = false;
+            auto hd = host.SubmitRequest("liquid-glass", "system", true, 5000, [&](ThemeRecordData const&) {
+                overwriteCalled = true;
+                return true;
+            });
+            REQUIRE(!overwriteCalled);
+            REQUIRE(!HasDirective(hd, DirectiveKind::PersistRecord));
+            REQUIRE(!host.ActiveMatchesPersisted());
+            REQUIRE(host.StartupFallbackNotice().has_value());
         }
     }
 

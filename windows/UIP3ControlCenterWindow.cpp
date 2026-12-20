@@ -802,6 +802,21 @@ void UIP3ControlCenterWindow::ApplyThemeVisuals()
         BOOL dwmDark = (snap.effectiveMode == UITheme::ResolvedMode::Dark) ? TRUE : FALSE;
         DwmSetWindowAttribute(m_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dwmDark, sizeof(dwmDark));
     }
+    if (m_root)
+    {
+        ElementTheme desiredTheme = ElementTheme::Default;
+        switch (m_themeRuntime.ActiveAppearance())
+        {
+        case UITheme::AppearanceMode::Light: desiredTheme = ElementTheme::Light; break;
+        case UITheme::AppearanceMode::Dark:  desiredTheme = ElementTheme::Dark; break;
+        case UITheme::AppearanceMode::System:
+        default:                             desiredTheme = ElementTheme::Default; break;
+        }
+        if (m_root.RequestedTheme() != desiredTheme)
+        {
+            m_root.RequestedTheme(desiredTheme);
+        }
+    }
 
     ApplyTitleBarTheme();
     if (m_airBackdrop)
@@ -1722,12 +1737,15 @@ void UIP3ControlCenterWindow::RebuildThemePage()
             errOpts.actionLabel = L"重试";
             errOpts.onAction = [this, alive = m_alive, retryUtf8, retryApp] {
                 if (!alive || !*alive) return;
-                if (m_callbacks.requestThemeApply)
+                std::wstring const retryW = Util::Utf8ToWide(retryUtf8);
+                if (!m_themeRuntime.PrepareOptimisticRequest(retryW, retryApp)) return;
+                bool const sent = m_callbacks.requestThemeApply
+                    && m_callbacks.requestThemeApply(retryUtf8, retryApp);
+                if (!sent)
                 {
-                    m_themeRuntime.PrepareOptimisticRequest(Util::Utf8ToWide(retryUtf8), retryApp);
-                    m_callbacks.requestThemeApply(retryUtf8, retryApp);
-                    SwitchVisiblePage(UITransition::Page::Theme, true);
+                    m_themeRuntime.FailOptimisticRequest(retryW, L"主题切换请求未送达托盘，请重试");
                 }
+                SwitchVisiblePage(UITransition::Page::Theme, true);
             };
         }
         m_themeNotices.push_back(UIBase::CreateBase10InlineNotice(snap, std::move(errOpts)));
@@ -1766,13 +1784,16 @@ void UIP3ControlCenterWindow::RebuildThemePage()
             if (!alive || !*alive || !live || !desiredSelected) return;
             auto const modeOpt = UITheme::AppearanceModeFromString(chosenId);
             if (!modeOpt.has_value()) return;
-            if (!m_themeRuntime.PrepareOptimisticRequest(Util::Utf8ToWide(activeThemeUtf8), *modeOpt))
+            std::wstring const activeThemeW = Util::Utf8ToWide(activeThemeUtf8);
+            if (!m_themeRuntime.PrepareOptimisticRequest(activeThemeW, *modeOpt))
             {
                 return; // Identical active appearance -> no-op
             }
-            if (m_callbacks.requestThemeApply)
+            bool const sent = m_callbacks.requestThemeApply
+                && m_callbacks.requestThemeApply(activeThemeUtf8, *modeOpt);
+            if (!sent)
             {
-                m_callbacks.requestThemeApply(activeThemeUtf8, *modeOpt);
+                m_themeRuntime.FailOptimisticRequest(activeThemeW, L"主题切换请求未送达托盘，请重试");
             }
             SwitchVisiblePage(UITransition::Page::Theme, true);
         };
@@ -1898,9 +1919,11 @@ void UIP3ControlCenterWindow::RebuildThemePage()
         applyOpts.onClick = [this, alive = m_alive, tidUtf8, tidW, targetApp] {
             if (!alive || !*alive) return;
             if (!m_themeRuntime.PrepareOptimisticRequest(tidW, targetApp)) return;
-            if (m_callbacks.requestThemeApply)
+            bool const sent = m_callbacks.requestThemeApply
+                && m_callbacks.requestThemeApply(tidUtf8, targetApp);
+            if (!sent)
             {
-                m_callbacks.requestThemeApply(tidUtf8, targetApp);
+                m_themeRuntime.FailOptimisticRequest(tidW, L"主题切换请求未送达托盘，请重试");
             }
             SwitchVisiblePage(UITransition::Page::Theme, true);
         };
@@ -2080,9 +2103,14 @@ void UIP3ControlCenterWindow::RebuildThemePage()
             pvApplyOpts.onClick = [this, alive = m_alive, pvThemeUtf8, pvThemeW, preservedApp] {
                 if (!alive || !*alive) return;
                 m_themeRuntime.ClosePreview();
-                if (m_themeRuntime.PrepareOptimisticRequest(pvThemeW, preservedApp) && m_callbacks.requestThemeApply)
+                if (m_themeRuntime.PrepareOptimisticRequest(pvThemeW, preservedApp))
                 {
-                    m_callbacks.requestThemeApply(pvThemeUtf8, preservedApp);
+                    bool const sent = m_callbacks.requestThemeApply
+                        && m_callbacks.requestThemeApply(pvThemeUtf8, preservedApp);
+                    if (!sent)
+                    {
+                        m_themeRuntime.FailOptimisticRequest(pvThemeW, L"主题切换请求未送达托盘，请重试");
+                    }
                 }
                 SwitchVisiblePage(UITransition::Page::Theme, true);
             };
@@ -2123,13 +2151,15 @@ void UIP3ControlCenterWindow::RebuildThemePage()
         resetOpts.accessibleName = L"恢复默认主题与外观";
         resetOpts.onClick = [this, alive = m_alive] {
             if (!alive || !*alive) return;
-            if (!m_themeRuntime.PrepareOptimisticRequest(UIP3Shell::kThemeLiquidGlass, UITheme::AppearanceMode::System))
+            if (!m_themeRuntime.PrepareOptimisticRestoreDefault())
             {
-                return; // Already liquid-glass + system -> no-op
+                return; // Already liquid-glass + system with no fallback notice -> no-op
             }
-            if (m_callbacks.requestThemeRestoreDefault)
+            bool const sent = m_callbacks.requestThemeRestoreDefault
+                && m_callbacks.requestThemeRestoreDefault();
+            if (!sent)
             {
-                m_callbacks.requestThemeRestoreDefault();
+                m_themeRuntime.FailOptimisticRequest(UIP3Shell::kThemeLiquidGlass, L"主题切换请求未送达托盘，请重试");
             }
             SwitchVisiblePage(UITransition::Page::Theme, true);
         };
@@ -2392,6 +2422,7 @@ std::wstring UIP3ControlCenterWindow::BuildThemeSignature() const
         + L"|" + (st.isWaitingSafePoint ? L"1" : L"0")
         + L"|" + st.lastError
         + L"|" + st.startupFallbackNotice
+        + L"|" + (st.canRestoreDefault ? L"1" : L"0")
         + L"|" + (st.previewState.isOpen ? L"1" : L"0")
         + L"|" + st.previewState.themeId
         + L"|" + std::to_wstring(static_cast<int>(st.previewState.mode));

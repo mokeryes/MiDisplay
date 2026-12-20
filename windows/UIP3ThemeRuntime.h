@@ -335,10 +335,7 @@ public:
             m_previewOverride.isPreviewInjected);
 
         std::string const noticeUtf8 = TrayProtocol::ReadUtf8Fixed(p.messageUtf8);
-        if (!noticeUtf8.empty())
-        {
-            m_centerState.startupFallbackNotice = Util::Utf8ToWide(noticeUtf8);
-        }
+        m_centerState.SetStartupFallbackNotice(Util::Utf8ToWide(noticeUtf8));
 
         NotifyThemeObservers();
     }
@@ -500,12 +497,12 @@ public:
         UITheme::AppearanceMode const app = appOpt.value_or(UITheme::AppearanceMode::System);
         bool const persisted = (p.flags & TrayProtocol::ThemePhaseFlagPersisted) != 0u;
 
+        m_coordinator.CancelPending();
         if (!m_previewOverride.isPreviewInjected
             && !IsInteractionActive()
             && m_coordinator.HasTheme(themeId)
             && (m_coordinator.Active().themeId != themeId || m_coordinator.Selection().appearance != app))
         {
-            m_coordinator.CancelPending();
             m_coordinator.Apply(UITheme::ThemeSelection{ themeId, app });
         }
 
@@ -531,9 +528,9 @@ public:
         UITheme::AppearanceMode const app = appOpt.value_or(UITheme::AppearanceMode::System);
         bool const isFallback = (p.flags & TrayProtocol::ThemePhaseFlagIsRestoreFallback) != 0u;
 
+        m_coordinator.CancelPending();
         if (!m_previewOverride.isPreviewInjected && !IsInteractionActive())
         {
-            m_coordinator.CancelPending();
             if (isFallback && !m_coordinator.HasTheme(themeId))
             {
                 m_coordinator.ActivateMinimalFallback();
@@ -584,6 +581,21 @@ public:
         return m_centerState.RequestApplyTheme(themeId, appearance);
     }
 
+    bool PrepareOptimisticRestoreDefault()
+    {
+        m_centerState.SetLiveSwitchingHandshake(m_hostSynced && m_liveSwitchingAllowed, m_previewOverride.isPreviewInjected);
+        return m_centerState.RequestRestoreDefault();
+    }
+
+    void FailOptimisticRequest(std::wstring_view failedThemeId, std::wstring errorText)
+    {
+        m_deferredPrepare.reset();
+        m_preparedCandidate.reset();
+        m_coordinator.CancelPending();
+        m_centerState.OnSwitchFailed(failedThemeId, std::move(errorText));
+        NotifyThemeObservers();
+    }
+
     bool PrepareOptimisticCancel()
     {
         m_deferredPrepare.reset();
@@ -602,6 +614,7 @@ public:
         state.activeAppearance = ActiveAppearance();
         state.isPreviewInjected = m_previewOverride.isPreviewInjected;
         state.moduleVisibility = prefs;
+        state.RefreshCanRestoreDefault();
         return state;
     }
 

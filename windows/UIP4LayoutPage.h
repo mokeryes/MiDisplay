@@ -62,9 +62,9 @@ public:
 
 private:
     struct Impl;
+    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
     std::unique_ptr<Impl> m_impl;
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_root{ nullptr };
-    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
 };
 
 // P4a M2 Control Center page "排列与校准": Layout-01..Layout-04 (Layout-05 is the real-screen overlay in the tray process).
@@ -105,7 +105,7 @@ public:
 
 private:
     struct Impl;
+    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
     std::unique_ptr<Impl> m_impl;
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_root{ nullptr };
-    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
 };
