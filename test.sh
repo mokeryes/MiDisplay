@@ -15,7 +15,7 @@ swiftc -Onone -swift-version 5 \
   -target "${ARCH}-apple-macos13.0" \
   -I "${ROOT_DIR}/third_party/webrtc_aec3/include" \
   -I "${ROOT_DIR}/core-rs/include" \
-  -L "${ROOT_DIR}/build/rust-core" \
+  -L "${ROOT_DIR}/build/rust-core-tests" \
   -lmidisplay_core \
   -lc++ \
   "${CORE_SOURCES[@]}" \
@@ -59,7 +59,7 @@ if (( ${#EXTRA_TEST_FUNCS[@]} > 0 )); then
     -target "${ARCH}-apple-macos13.0" \
     -I "${ROOT_DIR}/third_party/webrtc_aec3/include" \
     -I "${ROOT_DIR}/core-rs/include" \
-    -L "${ROOT_DIR}/build/rust-core" \
+    -L "${ROOT_DIR}/build/rust-core-tests" \
     -lmidisplay_core \
     -lc++ \
     "${CORE_SOURCES[@]}" \

@@ -1,6 +1,7 @@
 #include "pch.h"
 
 #include "AppState.h"
+#include "RustAudioSyncBridge.h"
 #include "Adb.h"
 #include "AppLogger.h"
 #include "Config.h"
@@ -8041,6 +8042,12 @@ void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
     m_lastPeerControlSessionGen = snap.controlConnected ? snap.controlSessionGeneration : 0u;
     m_peerControlConnectedAtomic.store(snap.controlConnected, std::memory_order_release);
     m_peerState = snap;
+    if (m_audioEngine && snap.controlConnected)
+    {
+        m_audioEngine->UpdateMediaClock(snap.peerHostId, AudioMixer::MediaClockOffset(
+            LocalAudioHostId(), snap.peerHostId, snap.peerOs,
+            snap.clockSynchronized, snap.clockPeerMinusLocalOffsetUs));
+    }
 
     if (justConnected || controlSessionReplaced)
     {
@@ -12308,7 +12315,12 @@ void AppState::StartAudioMixer()
                     resolvedShortId,
                     FormatPeerUdpTarget(m_peerState),
                     pending.udpMediaPort,
-                    key16);
+                    key16,
+                    AudioMixer::MediaPeerPublicHex(pending.capabilities),
+                    std::find(pending.capabilities.begin(), pending.capabilities.end(), "m2-udp-v1") != pending.capabilities.end());
+                m_audioEngine->UpdateMediaClock(pending.hostId, AudioMixer::MediaClockOffset(
+                    LocalAudioHostId(), pending.hostId, m_peerState.peerOs,
+                    m_peerState.clockSynchronized, m_peerState.clockPeerMinusLocalOffsetUs));
                 MiDisplay::AppLogger::Shared().Info(
                     "[Audio] replayed early 0x40 hello hostId=" + pending.hostId,
                     MiDisplay::LogCategory::App);
@@ -13244,6 +13256,15 @@ void AppState::SendLocalAudioHelloOnlyToPeer(bool requestReply, char const* reas
     hello.udpMediaPort = m_audioEngine->GetBoundUdpPort();
     hello.sessionKeyHex = m_localAudioSessionKeyHex;
     hello.capabilities = { "pcm16_5ms", "dtx", "aec3" };
+    if (m_audioEngine->GetAudioEngineBackend() == AudioMixer::AudioEngineBackend::RustSyncV3)
+    {
+        std::array<uint8_t, 32> key{};
+        if (md_media_public_key(key.data()) == 0)
+        {
+            hello.capabilities.emplace_back("mda2-aead-v1:" + BytesToLowerHex(key.data(), key.size()));
+            hello.capabilities.emplace_back("m2-udp-v1");
+        }
+    }
     hello.osVersion = "Windows";
     hello.requestReply = requestReply;
     m_peerLink->SendControlJson(
@@ -13571,7 +13592,12 @@ void AppState::HandlePeerAudioControlMessage(PeerProtocol::PeerMessageType msgTy
                     resolvedShortId,
                     FormatPeerUdpTarget(m_peerState),
                     pkt->udpMediaPort,
-                    key16);
+                    key16,
+                    AudioMixer::MediaPeerPublicHex(pkt->capabilities),
+                    std::find(pkt->capabilities.begin(), pkt->capabilities.end(), "m2-udp-v1") != pkt->capabilities.end());
+                m_audioEngine->UpdateMediaClock(pkt->hostId, AudioMixer::MediaClockOffset(
+                    LocalAudioHostId(), pkt->hostId, m_peerState.peerOs,
+                    m_peerState.clockSynchronized, m_peerState.clockPeerMinusLocalOffsetUs));
                 if (shouldReplyHello)
                 {
                     SendLocalAudioHelloOnlyToPeer(

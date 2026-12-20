@@ -175,6 +175,7 @@
     <ClInclude Include="ScreenIpBinding.h" />
     <ClInclude Include="SoftKvmEngine.h" />
     <ClInclude Include="SoftKvmProtocol.h" />
+    <ClInclude Include="RustKvmBatch.h" />
     <ClInclude Include="SystemDisplay.h" />
     <ClInclude Include="TransferCapsuleHud.h" />
     <ClInclude Include="TrayIcon.h" />

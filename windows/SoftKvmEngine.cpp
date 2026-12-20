@@ -1,4 +1,5 @@
 #include "SoftKvmEngine.h"
+#include "RustKvmBatch.h"
 #include "InputServiceClient.h"
 #include "InputServiceProtocol.h"
 
@@ -5900,7 +5901,7 @@ namespace SoftKvm
                             nextLocalBtnMask,
                             isPhysicalAction,
                             clk.EpsilonUs(),
-                            clk.MotionLeaseRaceWindowUs());
+                            MotionLeaseArbiter::ComputeRaceWindowUs(clk.MinRttUs()));
                         if (!leaseDec.Allowed() && leaseDec.action != MotionLeaseAction::IgnoreNonPhysical)
                         {
                             // 真值表行 2：对端鼠标持锁期间，100% 吞掉本机物理鼠与第三方宏（已按下的本地键配对 Up 除外）
@@ -6199,7 +6200,7 @@ namespace SoftKvm
                             nextLocalBtnMask,
                             isPhysicalAction,
                             clk.EpsilonUs(),
-                            clk.MotionLeaseRaceWindowUs());
+                            MotionLeaseArbiter::ComputeRaceWindowUs(clk.MinRttUs()));
                         self->SyncMotionLeaseAndMergeAtomicsLocked(eventMonoUs);
 
                         if (leaseDec.Allowed())
@@ -6676,7 +6677,7 @@ namespace SoftKvm
                                     localMouseButtonsMask,
                                     (dx != 0 || dy != 0),
                                     clk.EpsilonUs(),
-                                    clk.MotionLeaseRaceWindowUs());
+                                    MotionLeaseArbiter::ComputeRaceWindowUs(clk.MinRttUs()));
                                 SyncMotionLeaseAndMergeAtomicsLocked(eventMonoUs);
                                 if (!leaseDec.Allowed() && leaseDec.action != MotionLeaseAction::IgnoreNonPhysical)
                                 {
@@ -6843,7 +6844,7 @@ namespace SoftKvm
                                     localMouseButtonsMask,
                                     true,
                                     clk.EpsilonUs(),
-                                    clk.MotionLeaseRaceWindowUs());
+                                    MotionLeaseArbiter::ComputeRaceWindowUs(clk.MinRttUs()));
                                 SyncMotionLeaseAndMergeAtomicsLocked(eventMonoUs);
                                 if (leaseDec.Allowed())
                                 {
@@ -6969,7 +6970,7 @@ namespace SoftKvm
                                 nextLocalBtnMask,
                                 down,
                                 clk.EpsilonUs(),
-                                clk.MotionLeaseRaceWindowUs());
+                                MotionLeaseArbiter::ComputeRaceWindowUs(clk.MinRttUs()));
                             SyncMotionLeaseAndMergeAtomicsLocked(eventMonoUs);
                             if (leaseDec.Allowed())
                             {
@@ -7081,7 +7082,7 @@ namespace SoftKvm
                                     nextLocalBtnMask,
                                     down,
                                     clk.EpsilonUs(),
-                                    clk.MotionLeaseRaceWindowUs());
+                                    MotionLeaseArbiter::ComputeRaceWindowUs(clk.MinRttUs()));
                                 SyncMotionLeaseAndMergeAtomicsLocked(eventMonoUs);
                                 if (leaseDec.Allowed())
                                 {
@@ -7121,7 +7122,7 @@ namespace SoftKvm
                                     localMouseButtonsMask,
                                     true,
                                     clk.EpsilonUs(),
-                                    clk.MotionLeaseRaceWindowUs());
+                                    MotionLeaseArbiter::ComputeRaceWindowUs(clk.MinRttUs()));
                                 SyncMotionLeaseAndMergeAtomicsLocked(eventMonoUs);
                                 if (leaseDec.Allowed())
                                 {
@@ -9251,7 +9252,9 @@ namespace SoftKvm
             }
             case PeerProtocol::PeerMessageType::KvmInputBatch:
             {
-                auto batchOpt = DecodeKvmInputBatch(payload.data(), payload.size());
+                auto batchOpt = m_impl->IsRustCoreActive()
+                    ? DecodeNativeBatchWithRust(payload.data(), payload.size())
+                    : DecodeKvmInputBatch(payload.data(), payload.size());
                 if (!batchOpt) break;
                 auto const& batch = *batchOpt;
                 bool const wasLocalFocus = IsLocalFocusReceivableState(m_impl->sm.State());
@@ -9301,7 +9304,7 @@ namespace SoftKvm
                 auto const clk = m_impl->CurrentClockSync();
                 int64_t const epsilonUs = clk.EpsilonUs();
                 int64_t const minRttUs = clk.MinRttUs();
-                int64_t const raceWindowUs = clk.MotionLeaseRaceWindowUs();
+                int64_t const raceWindowUs = MotionLeaseArbiter::ComputeRaceWindowUs(clk.MinRttUs());
                 std::string const effPeerId = m_impl->EffectivePeerHostIdLocked();
                 std::string const effPeerOs = m_impl->EffectivePeerOsLocked();
                 bool const peerIsPrio = !m_impl->IsLocalPriorityHostLocked();
@@ -9528,11 +9531,13 @@ namespace SoftKvm
                         std::string const ownerOs = ownerIsLocal
                             ? std::string("windows")
                             : m_impl->EffectivePeerOsLocked();
-                        m_impl->motionLease.ApplyRemoteLeaseSync(
+                        auto const clock = m_impl->CurrentClockSync();
+                        auto const release = m_impl->motionLease.ApplyRemoteLeaseSync(
                             owner,
                             ownerOs,
                             msg->leaseStartUnifiedTsUs.value_or(0),
-                            nowQpcUs);
+                            nowQpcUs, clock.EpsilonUs(), MotionLeaseArbiter::ComputeRaceWindowUs(clock.MinRttUs()));
+                        if (release) m_impl->ReleaseMouseButtonsMaskLocked(release);
                         m_impl->SyncMotionLeaseAndMergeAtomicsLocked(nowQpcUs);
                         m_impl->SyncEffectivePollingHzLocked(/*forceBroadcast=*/false, /*enqueueBroadcast=*/true);
                         break;

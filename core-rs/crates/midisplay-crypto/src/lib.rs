@@ -14,6 +14,7 @@ pub mod aead;
 pub mod error;
 pub mod identity;
 pub mod legacy;
+pub mod media_channel;
 pub mod ncd;
 pub mod noise;
 pub mod ticket;

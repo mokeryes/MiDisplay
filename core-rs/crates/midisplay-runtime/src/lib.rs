@@ -4,6 +4,9 @@
 //! intent dispatching, Phase 5 AI Agent auth gate, and zero-port Phase 0 lifecycle.
 
 pub mod agent_gate;
+pub mod file_chunk;
+pub mod kvm_v2;
+pub use midisplay_crypto::media_channel::MediaChannel;
 pub mod audio_ctl;
 pub mod audio_rt;
 pub mod display_sync_ctl;
@@ -299,6 +302,14 @@ struct RegisteredEndpoint {
     net_stats: RemoteNetStats,
 }
 
+// When both locks are necessary, acquire inner before input. Ordinary
+// HID, MDK1 and inject-queue operations only acquire input.
+struct InputState {
+    kvm: kvm_ctl::KvmControlState,
+    agent_gate: agent_gate::AgentGate,
+    shutdown: bool,
+}
+
 struct RuntimeInner {
     #[allow(dead_code)]
     config: CoreRuntimeConfig,
@@ -308,8 +319,7 @@ struct RuntimeInner {
     #[allow(dead_code)]
     default_cipher_suite: CipherSuiteId,
     display_sync: display_sync_ctl::DisplaySyncControlState,
-    kvm: kvm_ctl::KvmControlState,
-    agent_gate: agent_gate::AgentGate,
+
     audio: audio_ctl::AudioControlState,
     synergy: synergy_ctl::SynergyControlState,
 }
@@ -355,6 +365,7 @@ pub struct CoreRuntime {
     clock_source: Arc<dyn MonotonicClockSource>,
     local_short_id: HostShortId,
     inner: Mutex<RuntimeInner>,
+    input: Mutex<InputState>,
 }
 
 impl CoreRuntime {
@@ -457,8 +468,6 @@ impl CoreRuntime {
             endpoints: BTreeMap::new(),
             default_cipher_suite: CipherSuiteId::ChaCha20Poly1305,
             display_sync,
-            kvm,
-            agent_gate,
             audio: audio_ctl::AudioControlState::new(opus_fallback_enabled),
             synergy,
         };
@@ -469,6 +478,7 @@ impl CoreRuntime {
             clock_source,
             local_short_id,
             inner: Mutex::new(inner),
+            input: Mutex::new(InputState { kvm, agent_gate, shutdown: false }),
         })
     }
 
@@ -745,7 +755,7 @@ impl CoreRuntime {
         // P0-4: Explicit per-intent origin matrix check.
         if !intent_origin_allowed(intent.kind, origin) {
             if origin == MdIntentOrigin::AiAgent {
-                guard.agent_gate.record_denied_agent_intent(
+                self.lock_input()?.agent_gate.record_denied_agent_intent(
                     &format!("intent.{:?}", intent.kind),
                     "origin_matrix",
                     "denied_origin",
@@ -762,7 +772,7 @@ impl CoreRuntime {
                 intent.kind,
                 MdIntentKind::NoopPing | MdIntentKind::RequestSnapshot
             );
-            guard.agent_gate.authorize_agent_intent(
+            self.lock_input()?.agent_gate.authorize_agent_intent(
                 is_read_only,
                 &format!("intent.{:?}", intent.kind),
                 now_mono_us,
@@ -796,7 +806,7 @@ impl CoreRuntime {
                 return Err(RuntimeError::NotInitialized);
             }
             if origin == MdIntentOrigin::AiAgent {
-                Self::sync_agent_snapshot_fields(&mut guard);
+                Self::sync_agent_snapshot_fields(&mut guard, &*self.lock_input()?);
             }
             guard.state.capability_flags = CapabilityFlags::from_wire(guard.state.capability_flags)
                 .without_phase_5_6_reserved()
@@ -865,15 +875,17 @@ impl CoreRuntime {
                 guard.state.audio.calibrated_offset_us = clamped;
             }
             MdIntentKind::KvmSetPoolMode => {
+                let input = &mut *self.lock_input()?;
                 let raw = u8::try_from(intent.int_arg0)
                     .map_err(|_| RuntimeError::InvalidArg("invalid kvm pool mode".into()))?;
                 let mode = KvmPoolMode::from_u8(raw)
                     .ok_or_else(|| RuntimeError::InvalidArg("unknown kvm pool mode".into()))?;
                 inject_queue_grew |=
-                    kvm_ctl::set_pool_mode_helper(&mut guard.kvm, mode, now_mono_us);
-                Self::sync_kvm_snapshot_fields(&mut guard);
+                    kvm_ctl::set_pool_mode_helper(&mut input.kvm, mode, now_mono_us);
+                Self::sync_kvm_snapshot_fields(&mut guard, input);
             }
             MdIntentKind::KvmFocusHost => {
+                let input = &mut *self.lock_input()?;
                 let target_host = if intent.payload.is_empty() {
                     guard.config.host_id.clone()
                 } else {
@@ -882,14 +894,15 @@ impl CoreRuntime {
                     HostId::parse(s)
                         .map_err(|_| RuntimeError::InvalidArg("invalid focus host uuid".into()))?
                 };
-                guard.kvm.engine.set_focus_host(target_host, now_mono_us);
-                Self::sync_kvm_snapshot_fields(&mut guard);
+                input.kvm.engine.set_focus_host(target_host, now_mono_us);
+                Self::sync_kvm_snapshot_fields(&mut guard, input);
             }
             MdIntentKind::KvmSetPollingRate => {
+                let input = &mut *self.lock_input()?;
                 let raw = u16::try_from(intent.int_arg0.clamp(0, u16::MAX as i64)).unwrap_or(1000);
                 let normalized = normalize_polling_rate_hz(raw);
-                guard.kvm.engine.set_polling_rate_hz(normalized);
-                Self::sync_kvm_snapshot_fields(&mut guard);
+                input.kvm.engine.set_polling_rate_hz(normalized);
+                Self::sync_kvm_snapshot_fields(&mut guard, input);
             }
             MdIntentKind::ClipboardSetEnabled => {
                 let enabled = intent.int_arg0 != 0;
@@ -924,17 +937,18 @@ impl CoreRuntime {
                 Self::sync_display_snapshot_fields(&mut guard);
             }
             MdIntentKind::AgentSetAuthLevel => {
+                let input = &mut *self.lock_input()?;
                 let raw = u8::try_from(intent.int_arg0)
                     .map_err(|_| RuntimeError::InvalidArg("invalid agent auth level".into()))?;
                 let level = AgentAuthLevel::from_u8(raw)
                     .ok_or_else(|| RuntimeError::InvalidArg("unknown agent auth level".into()))?;
-                let action = guard.agent_gate.set_auth_level(
+                let action = input.agent_gate.set_auth_level(
                     origin,
                     intent.is_user_confirmed(),
                     level,
                     now_mono_us,
                 )?;
-                let inner_ref = &mut *guard;
+                let inner_ref = &mut *input;
                 inject_queue_grew |= inner_ref
                     .kvm
                     .apply_agent_preemption_and_sync(&inner_ref.agent_gate, &action);
@@ -957,23 +971,25 @@ impl CoreRuntime {
                         .kvm
                         .apply_agent_preemption_and_sync(&inner_ref.agent_gate, &prev_sweep);
                 }
-                Self::sync_agent_snapshot_fields(&mut guard);
+                Self::sync_agent_snapshot_fields(&mut guard, input);
             }
             MdIntentKind::AgentPauseSession => {
-                let action = guard.agent_gate.pause_session(now_mono_us);
-                let inner_ref = &mut *guard;
+                let input = &mut *self.lock_input()?;
+                let action = input.agent_gate.pause_session(now_mono_us);
+                let inner_ref = &mut *input;
                 inject_queue_grew |= inner_ref
                     .kvm
                     .apply_agent_preemption_and_sync(&inner_ref.agent_gate, &action);
-                Self::sync_agent_snapshot_fields(&mut guard);
+                Self::sync_agent_snapshot_fields(&mut guard, input);
             }
             MdIntentKind::AgentResumeSession => {
+                let input = &mut *self.lock_input()?;
                 if !intent.payload.is_empty() {
                     let req: GrantAgentLeaseRequest = serde_json::from_slice(&intent.payload)
                         .map_err(|e| {
                             RuntimeError::InvalidArg(format!("invalid agent lease JSON: {e}"))
                         })?;
-                    let inner_ref = &mut *guard;
+                    let inner_ref = &mut *input;
                     let (_, prev_sweep) = inner_ref.agent_gate.grant_lease(
                         origin,
                         intent.is_user_confirmed(),
@@ -984,26 +1000,27 @@ impl CoreRuntime {
                         .kvm
                         .apply_agent_preemption_and_sync(&inner_ref.agent_gate, &prev_sweep);
                 } else {
-                    let _ = guard.agent_gate.resume_session(
+                    let _ = input.agent_gate.resume_session(
                         origin,
                         intent.is_user_confirmed(),
                         now_mono_us,
                     )?;
-                    let inner_ref = &mut *guard;
+                    let inner_ref = &mut *input;
                     inject_queue_grew |= inner_ref.kvm.apply_agent_preemption_and_sync(
                         &inner_ref.agent_gate,
                         &PreemptionAction::None,
                     );
                 }
-                Self::sync_agent_snapshot_fields(&mut guard);
+                Self::sync_agent_snapshot_fields(&mut guard, input);
             }
             MdIntentKind::AgentRevokeSession => {
-                let action = guard.agent_gate.revoke_session("local_revoke", now_mono_us);
-                let inner_ref = &mut *guard;
+                let input = &mut *self.lock_input()?;
+                let action = input.agent_gate.revoke_session("local_revoke", now_mono_us);
+                let inner_ref = &mut *input;
                 inject_queue_grew |= inner_ref
                     .kvm
                     .apply_agent_preemption_and_sync(&inner_ref.agent_gate, &action);
-                Self::sync_agent_snapshot_fields(&mut guard);
+                Self::sync_agent_snapshot_fields(&mut guard, input);
             }
             // Peer network control-plane intents acknowledged cleanly:
             MdIntentKind::PeerConnect
@@ -1013,7 +1030,7 @@ impl CoreRuntime {
         }
 
         if origin == MdIntentOrigin::AiAgent {
-            Self::sync_agent_snapshot_fields(&mut guard);
+            Self::sync_agent_snapshot_fields(&mut guard, &*self.lock_input()?);
         }
 
         // Enforce Phase 0-4 capability hygiene (bits 32-35 & bit 16 always 0).
@@ -1347,6 +1364,10 @@ impl CoreRuntime {
     // Phase 3: M5 Symmetric KVM, M3/M4 DisplaySync & Phase 5 AI Agent Gate
     // -----------------------------------------------------------------------
 
+    fn lock_input(&self) -> Result<std::sync::MutexGuard<'_, InputState>, RuntimeError> {
+        self.input.lock().map_err(|_| RuntimeError::Io("input mutex poisoned".into()))
+    }
+
     /// Enables or disables the M5 v3 Symmetric KVM engine (`kvm_engine_v3_enabled`).
     pub fn kvm_set_engine_v3_enabled(&self, enabled: bool) -> Result<u64, RuntimeError> {
         let mut guard = self
@@ -1356,15 +1377,16 @@ impl CoreRuntime {
         if guard.state.shutdown {
             return Err(RuntimeError::NotInitialized);
         }
-        guard.kvm.engine_v3_enabled = enabled;
-        Self::sync_kvm_snapshot_fields(&mut guard);
+        let input = &mut *self.lock_input()?;
+        input.kvm.engine_v3_enabled = enabled;
+        Self::sync_kvm_snapshot_fields(&mut guard, input);
         Self::publish(&self.snapshot_store, &mut guard);
         Ok(guard.state.generation)
     }
 
     /// Returns whether the M5 v3 Symmetric KVM engine is enabled.
     pub fn kvm_engine_v3_enabled(&self) -> bool {
-        self.inner
+        self.input
             .lock()
             .map(|g| g.kvm.engine_v3_enabled)
             .unwrap_or(false)
@@ -1385,7 +1407,7 @@ impl CoreRuntime {
                 outbound_event: None,
             };
         }
-        let Ok(mut guard) = self.inner.lock() else {
+        let Ok(mut guard) = self.input.lock() else {
             return KvmLocalHidResult {
                 disposition: HookDisposition::PassThrough,
                 emergency_reclaim: false,
@@ -1396,14 +1418,14 @@ impl CoreRuntime {
                 outbound_event: None,
             };
         };
-        if guard.state.shutdown {
+        if guard.shutdown {
             return KvmLocalHidResult {
                 disposition: HookDisposition::PassThrough,
                 emergency_reclaim: false,
                 human_preemption: false,
                 inject_queue_grew: false,
                 snapshot_changed: false,
-                new_generation: guard.state.generation,
+                new_generation: self.snapshot().generation,
                 outbound_event: None,
             };
         }
@@ -1415,14 +1437,17 @@ impl CoreRuntime {
                 .kvm
                 .on_local_hid_event(&mut inner.agent_gate, &event, now_unified_us);
 
+        // Never acquire the global state mutex while holding the input lock.
+        drop(guard);
         let mut snapshot_changed = false;
         if outcome.emergency_reclaim || outcome.human_preemption {
-            let kvm_changed = Self::sync_kvm_snapshot_fields(inner);
-            let agent_changed = Self::sync_agent_snapshot_fields(inner);
-            if kvm_changed || agent_changed || outcome.emergency_reclaim || outcome.human_preemption
-            {
-                Self::publish(&self.snapshot_store, inner);
-                snapshot_changed = true;
+            if let Ok(mut state) = self.inner.lock() {
+                if let Ok(input) = self.lock_input() {
+                    Self::sync_kvm_snapshot_fields(&mut state, &input);
+                    Self::sync_agent_snapshot_fields(&mut state, &input);
+                    Self::publish(&self.snapshot_store, &mut state);
+                    snapshot_changed = true;
+                }
             }
         }
 
@@ -1432,7 +1457,7 @@ impl CoreRuntime {
             human_preemption: outcome.human_preemption,
             inject_queue_grew,
             snapshot_changed,
-            new_generation: inner.state.generation,
+            new_generation: self.snapshot().generation,
             outbound_event: outcome.outbound_event,
         }
     }
@@ -1440,10 +1465,10 @@ impl CoreRuntime {
     /// Pops up to `out.len()` synthetic HID injection events (zero heap allocation).
     pub fn kvm_pop_inject_batch(&self, out: &mut [InjectEvent]) -> Result<usize, RuntimeError> {
         let mut guard = self
-            .inner
+            .input
             .lock()
             .map_err(|_| RuntimeError::Io("runtime mutex poisoned".into()))?;
-        if guard.state.shutdown {
+        if guard.shutdown {
             return Err(RuntimeError::NotInitialized);
         }
         Ok(guard.kvm.pop_inject_batch(out))
@@ -1462,8 +1487,9 @@ impl CoreRuntime {
         if guard.state.shutdown {
             return Err(RuntimeError::NotInitialized);
         }
-        guard.kvm.register_peer(host_id, os);
-        if Self::sync_kvm_snapshot_fields(&mut guard) {
+        let input = &mut *self.lock_input()?;
+        input.kvm.register_peer(host_id, os);
+        if Self::sync_kvm_snapshot_fields(&mut guard, input) {
             Self::publish(&self.snapshot_store, &mut guard);
         }
         Ok(guard.state.generation)
@@ -1479,8 +1505,9 @@ impl CoreRuntime {
         if guard.state.shutdown {
             return Err(RuntimeError::NotInitialized);
         }
-        let inject_queue_grew = guard.kvm.unregister_peer(host_id);
-        let changed = Self::sync_kvm_snapshot_fields(&mut guard);
+        let input = &mut *self.lock_input()?;
+        let inject_queue_grew = input.kvm.unregister_peer(host_id);
+        let changed = Self::sync_kvm_snapshot_fields(&mut guard, input);
         if changed {
             Self::publish(&self.snapshot_store, &mut guard);
         }
@@ -1502,10 +1529,11 @@ impl CoreRuntime {
         if guard.state.shutdown {
             return Err(RuntimeError::NotInitialized);
         }
-        guard
+        let input = &mut *self.lock_input()?;
+        input
             .kvm
             .update_peer_rtt(host_id, rtt_us, wired, loss_permille);
-        if Self::sync_kvm_snapshot_fields(&mut guard) {
+        if Self::sync_kvm_snapshot_fields(&mut guard, input) {
             Self::publish(&self.snapshot_store, &mut guard);
         }
         Ok(guard.state.generation)
@@ -1526,16 +1554,17 @@ impl CoreRuntime {
         if guard.state.shutdown {
             return Err(RuntimeError::NotInitialized);
         }
+        let input = &mut *self.lock_input()?;
         let now_unified_us = self.clock_reader.local_to_unified_us(now_mono_us).0;
         let inner = &mut *guard;
-        let grew = inner.kvm.ingest_remote_batch(
-            &mut inner.agent_gate,
+        let grew = input.kvm.ingest_remote_batch(
+            &mut input.agent_gate,
             source_host_id,
             bytes,
             now_mono_us,
             now_unified_us,
         )?;
-        if Self::sync_agent_snapshot_fields(inner) {
+        if Self::sync_agent_snapshot_fields(inner, input) {
             Self::publish(&self.snapshot_store, inner);
         }
         Ok(grew)
@@ -1550,10 +1579,10 @@ impl CoreRuntime {
         now_mono_us: i64,
     ) -> Result<bool, RuntimeError> {
         let mut guard = self
-            .inner
+            .input
             .lock()
             .map_err(|_| RuntimeError::Io("runtime mutex poisoned".into()))?;
-        if guard.state.shutdown {
+        if guard.shutdown {
             return Err(RuntimeError::NotInitialized);
         }
         guard
@@ -1576,12 +1605,13 @@ impl CoreRuntime {
         if guard.state.shutdown {
             return Err(RuntimeError::NotInitialized);
         }
+        let input = &mut *self.lock_input()?;
         let inner = &mut *guard;
-        let inject_queue_grew = inner
+        let inject_queue_grew = input
             .kvm
-            .tick(&mut inner.agent_gate, now_mono_us, now_unified_us);
+            .tick(&mut input.agent_gate, now_mono_us, now_unified_us);
         let changed =
-            Self::sync_kvm_snapshot_fields(inner) | Self::sync_agent_snapshot_fields(inner);
+            Self::sync_kvm_snapshot_fields(inner, input) | Self::sync_agent_snapshot_fields(inner, input);
         if changed {
             Self::publish(&self.snapshot_store, inner);
         }
@@ -1672,15 +1702,16 @@ impl CoreRuntime {
         if guard.state.shutdown {
             return Err(RuntimeError::NotInitialized);
         }
+        let input = &mut *self.lock_input()?;
         let inner = &mut *guard;
         let (lease, prev_sweep) =
-            inner
+            input
                 .agent_gate
                 .grant_lease(origin, user_confirmed, req, now_mono_us)?;
-        let grew = inner
+        let grew = input
             .kvm
-            .apply_agent_preemption_and_sync(&inner.agent_gate, &prev_sweep);
-        Self::sync_agent_snapshot_fields(inner);
+            .apply_agent_preemption_and_sync(&input.agent_gate, &prev_sweep);
+        Self::sync_agent_snapshot_fields(inner, input);
         Self::publish(&self.snapshot_store, inner);
         Ok((lease, grew))
     }
@@ -1702,14 +1733,15 @@ impl CoreRuntime {
         if guard.state.shutdown {
             return Err(RuntimeError::NotInitialized);
         }
+        let input = &mut *self.lock_input()?;
         let inner = &mut *guard;
-        let action = inner
+        let action = input
             .agent_gate
             .on_sensitive_boundary(kind, detail, now_mono_us);
-        let grew = inner
+        let grew = input
             .kvm
-            .apply_agent_preemption_and_sync(&inner.agent_gate, &action);
-        let changed = Self::sync_agent_snapshot_fields(inner);
+            .apply_agent_preemption_and_sync(&input.agent_gate, &action);
+        let changed = Self::sync_agent_snapshot_fields(inner, input);
         if changed {
             Self::publish(&self.snapshot_store, inner);
         }
@@ -1732,17 +1764,18 @@ impl CoreRuntime {
         if guard.state.shutdown {
             return Err(RuntimeError::NotInitialized);
         }
+        let input = &mut *self.lock_input()?;
         let now_unified_us = self.clock_reader.local_to_unified_us(now_mono_us).0;
         let inner = &mut *guard;
-        let res = inner.kvm.submit_agent_input(
-            &mut inner.agent_gate,
+        let res = input.kvm.submit_agent_input(
+            &mut input.agent_gate,
             lease_id,
             actor_short_id,
             &event,
             now_mono_us,
             now_unified_us,
         );
-        let changed = Self::sync_agent_snapshot_fields(inner);
+        let changed = Self::sync_agent_snapshot_fields(inner, input);
         if changed {
             Self::publish(&self.snapshot_store, inner);
         }
@@ -1753,10 +1786,10 @@ impl CoreRuntime {
     /// Exports the Keyed-BLAKE3 hash-chained AI Agent audit log as JSONL.
     pub fn agent_export_audit_jsonl(&self) -> Result<String, RuntimeError> {
         let mut guard = self
-            .inner
+            .input
             .lock()
             .map_err(|_| RuntimeError::Io("runtime mutex poisoned".into()))?;
-        if guard.state.shutdown {
+        if guard.shutdown {
             return Err(RuntimeError::NotInitialized);
         }
         guard.agent_gate.ensure_existing_loaded_if_present()?;
@@ -1768,13 +1801,13 @@ impl CoreRuntime {
     /// detect tail truncation and full deletion.
     pub fn agent_verify_audit_jsonl(&self, jsonl: &str) -> Result<usize, AuditVerifyError> {
         let mut guard = self
-            .inner
+            .input
             .lock()
             .map_err(|_| AuditVerifyError::JsonParse {
                 line: 0,
                 message: "runtime mutex poisoned".into(),
             })?;
-        if guard.state.shutdown {
+        if guard.shutdown {
             return Err(AuditVerifyError::JsonParse {
                 line: 0,
                 message: RuntimeError::NotInitialized.to_string(),
@@ -1793,20 +1826,20 @@ impl CoreRuntime {
     /// Returns this runtime's 32-byte Keyed-BLAKE3 audit MAC key.
     pub fn agent_audit_mac_key(&self) -> Result<[u8; 32], RuntimeError> {
         let mut guard = self
-            .inner
+            .input
             .lock()
             .map_err(|_| RuntimeError::Io("runtime mutex poisoned".into()))?;
-        if guard.state.shutdown {
+        if guard.shutdown {
             return Err(RuntimeError::NotInitialized);
         }
         guard.agent_gate.ensure_existing_loaded_if_present()?;
         Ok(*guard.agent_gate.audit_mac_key())
     }
 
-    /// Synchronizes M5 KVM fields from `inner.kvm` into `inner.state`.
-    fn sync_kvm_snapshot_fields(inner: &mut RuntimeInner) -> bool {
-        let next_kvm = inner.kvm.snapshot_section();
-        let next_rtt = inner.kvm.min_peer_rtt_us();
+    /// Synchronizes M5 KVM fields from `input.kvm` into `inner.state`.
+    fn sync_kvm_snapshot_fields(inner: &mut RuntimeInner, input: &InputState) -> bool {
+        let next_kvm = input.kvm.snapshot_section();
+        let next_rtt = input.kvm.min_peer_rtt_us();
         let changed = inner.state.kvm != next_kvm || inner.state.min_peer_rtt_us != next_rtt;
         inner.state.kvm = next_kvm;
         inner.state.min_peer_rtt_us = next_rtt;
@@ -1824,9 +1857,9 @@ impl CoreRuntime {
         changed
     }
 
-    /// Synchronizes Phase 5 AI Agent session fields from `inner.agent_gate` into `inner.state`.
-    fn sync_agent_snapshot_fields(inner: &mut RuntimeInner) -> bool {
-        let next_agent = inner.agent_gate.snapshot_section();
+    /// Synchronizes Phase 5 AI Agent session fields from `input.agent_gate` into `inner.state`.
+    fn sync_agent_snapshot_fields(inner: &mut RuntimeInner, input: &InputState) -> bool {
+        let next_agent = input.agent_gate.snapshot_section();
         let changed = inner.state.active_agent_session != next_agent;
         inner.state.active_agent_session = next_agent;
         changed
@@ -1858,6 +1891,7 @@ impl CoreRuntime {
             .lock()
             .map_err(|_| RuntimeError::Io("runtime mutex poisoned".into()))?;
         if !guard.state.shutdown {
+            self.lock_input()?.shutdown = true;
             guard.state.shutdown = true;
             Self::publish(&self.snapshot_store, &mut guard);
         }
@@ -2364,6 +2398,35 @@ mod tests {
     }
 
     #[test]
+    fn hid_and_injection_are_independent_of_busy_control_plane() {
+        let rt = make_runtime();
+        let shift_down = LocalHidEvent {
+            kind: midisplay_synergy::LOCAL_HID_KIND_KEY_DOWN,
+            actor_kind: midisplay_proto::ActorKind::Human,
+            hid_usage: HidUsage(0xE1),
+            x: 0,
+            y: 0,
+            dx: 0,
+            dy: 0,
+            flags: 0,
+            host_mono_us: 10_100,
+        };
+        std::thread::scope(|scope| {
+            let busy = rt.inner.lock().unwrap();
+            let (done, result) = std::sync::mpsc::channel();
+            let runtime = &rt;
+            scope.spawn(move || {
+                let _ = runtime.kvm_on_local_hid_event(shift_down);
+                runtime.kvm_pop_inject_batch(&mut []).unwrap();
+                done.send(()).unwrap();
+            });
+            let completed = result.recv_timeout(std::time::Duration::from_secs(1));
+            drop(busy);
+            completed.expect("input blocked by unrelated runtime work");
+        });
+    }
+
+    #[test]
     fn p3_kvm_preemption_preserves_human_shift_and_sweeps_agent_only() {
         let rt = make_runtime();
         let peer_id = HostId::parse("a91c07d4-22be-4f6a-8d35-70e1b4c9f263").unwrap();
@@ -2540,3 +2603,5 @@ mod tests {
         assert!(hid_resp.contains("\"name\":\"A\""));
     }
 }
+pub mod native_state;
+pub mod media_clock;

@@ -1,4 +1,5 @@
 #pragma once
+#include "../core-rs/include/midisplay_core.h"
 
 // MiDisplay Soft KVM — 跨平台纯 C++20 协议、纯 Toggle 跨屏确定性状态机与工具组件。
 // 零 Win32 依赖，可在 macOS (clang++ -std=c++20 -Wall -Wextra -Werror) 与 Windows (MSVC v143) 直接编译和单测。
@@ -2595,31 +2596,12 @@ namespace SoftKvm
             uint32_t seqB,
             int64_t epsilonUs) noexcept
         {
-            if (CompareAsciiLower(hostIdA, hostIdB) == 0)
-            {
-                if (seqA < seqB) return Order::Before;
-                if (seqA > seqB) return Order::After;
-                if (tsA < tsB) return Order::Before;
-                if (tsA > tsB) return Order::After;
-                return Order::Equal;
-            }
-
-            uint64_t const eps = static_cast<uint64_t>((std::max)(int64_t{ 0 }, epsilonUs));
-            if (tsA < tsB)
-            {
-                uint64_t const diff = static_cast<uint64_t>(tsB) - static_cast<uint64_t>(tsA);
-                if (diff > eps) return Order::Before;
-            }
-            else if (tsB < tsA)
-            {
-                uint64_t const diff = static_cast<uint64_t>(tsA) - static_cast<uint64_t>(tsB);
-                if (diff > eps) return Order::After;
-            }
-
-            return IsHighPriorityHost(osA, osB, hostIdA, hostIdB) ? Order::Before : Order::After;
+            bool const same = CompareAsciiLower(hostIdA, hostIdB) == 0;
+            return static_cast<Order>(md_kvm_precedence(tsA, tsB, seqA, seqB, epsilonUs,
+                same, !same && IsHighPriorityHost(osA, osB, hostIdA, hostIdB)));
         }
 
-        static constexpr SortKey MakeSortKey(
+        static SortKey MakeSortKey(
             int64_t unifiedTsUs,
             bool isPriorityHost,
             uint32_t sourceSeq,
@@ -2627,7 +2609,7 @@ namespace SoftKvm
         {
             int64_t const eps = (epsilonUs > 0) ? epsilonUs : 0LL;
             SortKey key{};
-            key.effectiveTsUs = isPriorityHost ? (unifiedTsUs - eps) : unifiedTsUs;
+            key.effectiveTsUs = md_kvm_effective_time(unifiedTsUs, eps, isPriorityHost);
             key.prioRank = isPriorityHost ? 0u : 1u;
             key.seq = sourceSeq;
             return key;
@@ -2667,9 +2649,9 @@ namespace SoftKvm
     public:
         static constexpr int64_t kIdleTimeoutUs = kMotionLeaseIdleTimeoutUs;
 
-        static constexpr int64_t ComputeRaceWindowUs(int64_t minRttUs) noexcept
+        static int64_t ComputeRaceWindowUs(int64_t minRttUs) noexcept
         {
-            return std::clamp<int64_t>(minRttUs + 4'000LL, kMotionLeaseMinRaceWindowUs, kMotionLeaseMaxRaceWindowUs);
+            return md_kvm_race_us(minRttUs);
         }
 
         std::string const& HolderHostId() const noexcept { return m_holderHostId; }
@@ -2681,19 +2663,7 @@ namespace SoftKvm
 
         bool IsIdleAt(int64_t nowMonoUs) const noexcept
         {
-            if (m_holderHostId.empty())
-            {
-                return true;
-            }
-            if (m_holderButtonsMask != 0u)
-            {
-                return false; // 拖拽按住任意鼠标键期间绝不超时失效
-            }
-            if (nowMonoUs < m_lastActivityMonoUs)
-            {
-                return false;
-            }
-            return (nowMonoUs - m_lastActivityMonoUs) >= kIdleTimeoutUs;
+            return m_holderHostId.empty() || md_kvm_idle(nowMonoUs, m_lastActivityMonoUs, m_holderButtonsMask);
         }
 
         std::optional<std::string> ActiveHolder(int64_t nowMonoUs) const
@@ -2733,82 +2703,37 @@ namespace SoftKvm
             (void)otherHostId;
             MotionLeaseDecision decision{};
 
-            if (IsIdleAt(nowMonoUs))
+            auto const ts = candidateLeaseStartUnifiedTsUs.value_or(eventUnifiedTsUs);
+            bool const same = UnifiedEventPrecedence::CompareAsciiLower(candidateHostId, m_holderHostId) == 0;
+            bool const before = !same && !m_holderHostId.empty() && UnifiedEventPrecedence::Compare(
+                ts, candidateOs, candidateHostId, 0, m_leaseStartUnifiedTsUs,
+                m_holderOs.empty() ? otherOs : std::string_view(m_holderOs), m_holderHostId,
+                0, epsilonUs) == UnifiedEventPrecedence::Order::Before;
+            auto const action = md_kvm_lease(nowMonoUs, m_lastActivityMonoUs, m_leaseAcquiredMonoUs,
+                raceWindowUs, m_holderButtonsMask, !m_holderHostId.empty(), same, isPhysicalAction, before);
+            if (action == 0)
             {
-                if (!m_holderHostId.empty())
-                {
-                    Reset();
-                }
-                if (!isPhysicalAction)
-                {
-                    decision.action = MotionLeaseAction::IgnoreNonPhysical;
-                    return decision;
-                }
-                m_holderHostId = std::string(candidateHostId);
-                m_holderOs = PeerProtocol::NormalizeOsTag(candidateOs);
-                m_leaseStartUnifiedTsUs = candidateLeaseStartUnifiedTsUs.value_or(eventUnifiedTsUs);
-                m_leaseAcquiredMonoUs = nowMonoUs;
-                m_lastActivityMonoUs = nowMonoUs;
-                m_holderButtonsMask = buttonsMaskAfter;
-
-                decision.action = MotionLeaseAction::AcquireNew;
-                decision.activeHolderHostId = m_holderHostId;
-                decision.shouldBroadcastLeaseSync = true;
-                return decision;
+                Reset();
+                decision.action = MotionLeaseAction::IgnoreNonPhysical;
             }
-
-            if (UnifiedEventPrecedence::CompareAsciiLower(candidateHostId, m_holderHostId) == 0)
+            else if (action == 1 || action == 3)
             {
-                m_holderButtonsMask = buttonsMaskAfter;
-                m_lastActivityMonoUs = nowMonoUs;
-                decision.action = MotionLeaseAction::AllowContinue;
-                decision.activeHolderHostId = m_holderHostId;
-                return decision;
-            }
-
-            if (!isPhysicalAction)
-            {
-                decision.action = MotionLeaseAction::SwallowIgnore;
-                decision.activeHolderHostId = m_holderHostId;
-                return decision;
-            }
-
-            bool const withinRaceWindow = (nowMonoUs >= m_leaseAcquiredMonoUs)
-                && ((nowMonoUs - m_leaseAcquiredMonoUs) <= raceWindowUs);
-            if (withinRaceWindow)
-            {
-                int64_t const candStartTs = candidateLeaseStartUnifiedTsUs.value_or(eventUnifiedTsUs);
-                std::string_view const effectiveHolderOs = m_holderOs.empty() ? otherOs : std::string_view(m_holderOs);
-                auto const cmp = UnifiedEventPrecedence::Compare(
-                    candStartTs, candidateOs, candidateHostId, 0u,
-                    m_leaseStartUnifiedTsUs, effectiveHolderOs, m_holderHostId, 0u,
-                    epsilonUs);
-                if (cmp == UnifiedEventPrecedence::Order::Before)
+                decision.action = action == 3 ? MotionLeaseAction::PreemptPrevious : MotionLeaseAction::AcquireNew;
+                if (action == 3)
                 {
-                    decision.action = MotionLeaseAction::PreemptPrevious;
                     decision.preemptedHolderHostId = m_holderHostId;
                     decision.buttonsToReleaseOnPreempt = m_holderButtonsMask;
-
-                    m_holderHostId = std::string(candidateHostId);
-                    m_holderOs = PeerProtocol::NormalizeOsTag(candidateOs);
-                    m_leaseStartUnifiedTsUs = candStartTs;
-                    m_leaseAcquiredMonoUs = nowMonoUs;
-                    m_lastActivityMonoUs = nowMonoUs;
-                    m_holderButtonsMask = buttonsMaskAfter;
-
-                    decision.activeHolderHostId = m_holderHostId;
-                    decision.shouldBroadcastLeaseSync = true;
-                    return decision;
                 }
-                // 现持锁方赢得竞态：回发 motion_lease_sync 抑制竞败方后续发包
-                decision.action = MotionLeaseAction::SwallowIgnore;
-                decision.activeHolderHostId = m_holderHostId;
-                decision.shouldBroadcastLeaseSync = true;
-                return decision;
+                InheritLease(candidateHostId, candidateOs, ts, nowMonoUs, buttonsMaskAfter);
             }
-
-            decision.action = MotionLeaseAction::SwallowIgnore;
+            else if (action == 2)
+            {
+                decision.action = MotionLeaseAction::AllowContinue;
+                m_holderButtonsMask = buttonsMaskAfter;
+                m_lastActivityMonoUs = nowMonoUs;
+            }
             decision.activeHolderHostId = m_holderHostId;
+            decision.shouldBroadcastLeaseSync = action == 1 || action == 3 || action == 5;
             return decision;
         }
 
@@ -2834,33 +2759,15 @@ namespace SoftKvm
         }
 
         // 非焦点端接收来自焦点端的 0x34 motion_lease_sync 更新本地镜像
-        void ApplyRemoteLeaseSync(
-            std::string_view leaseOwnerHostId,
-            std::string_view leaseOwnerOs,
-            int64_t leaseStartUnifiedTsUs,
-            int64_t nowMonoUs)
+        uint8_t ApplyRemoteLeaseSync(
+            std::string_view owner, std::string_view os, int64_t start, int64_t now,
+            int64_t epsilon, int64_t race)
         {
-            if (leaseOwnerHostId.empty())
-            {
-                Reset();
-                return;
-            }
-            if (UnifiedEventPrecedence::CompareAsciiLower(m_holderHostId, leaseOwnerHostId) == 0)
-            {
-                m_leaseStartUnifiedTsUs = leaseStartUnifiedTsUs;
-                m_lastActivityMonoUs = nowMonoUs;
-                if (m_holderOs.empty() && !leaseOwnerOs.empty())
-                {
-                    m_holderOs = PeerProtocol::NormalizeOsTag(leaseOwnerOs);
-                }
-                return;
-            }
-            m_holderHostId = std::string(leaseOwnerHostId);
-            m_holderOs = PeerProtocol::NormalizeOsTag(leaseOwnerOs);
-            m_leaseStartUnifiedTsUs = leaseStartUnifiedTsUs;
-            m_leaseAcquiredMonoUs = nowMonoUs;
-            m_lastActivityMonoUs = nowMonoUs;
-            m_holderButtonsMask = 0u;
+            if (owner.empty()) return 0;
+            bool const same = UnifiedEventPrecedence::CompareAsciiLower(m_holderHostId, owner) == 0;
+            auto decision = TryAcquireOrContinue(owner, os, m_holderHostId, m_holderOs, start, now,
+                same ? m_holderButtonsMask : 0, true, epsilon, race);
+            return decision.buttonsToReleaseOnPreempt;
         }
 
         void Reset() noexcept
@@ -2962,89 +2869,20 @@ namespace SoftKvm
             BitSet256 const& otherSet = (source == KeySource::Local) ? m_heldRemote : m_heldLocal;
             bool const nativeLocal = isNativePassthrough && (source == KeySource::Local);
 
-            if (IsModifierHidUsage(hidUsage))
+            auto const result = md_kvm_key(hidUsage, isDown, otherSet.Test(bit), m_injectedOsState.Test(bit), nativeLocal);
+            if (isDown)
             {
-                if (isDown)
-                {
-                    srcSet.Set(bit);
-                    if (nativeLocal)
-                    {
-                        m_nativePassthroughDown.Set(bit);
-                        m_injectedOsState.Set(bit);
-                        tx.shouldInjectToOs = false;
-                    }
-                    else if (!m_injectedOsState.Test(bit))
-                    {
-                        m_injectedOsState.Set(bit);
-                        tx.shouldInjectToOs = true;
-                        tx.injectDown = true;
-                    }
-                    else
-                    {
-                        // 另一把键盘早已按住同一修饰键：不发重复边沿
-                        tx.shouldInjectToOs = false;
-                    }
-                }
-                else
-                {
-                    srcSet.Clear(bit);
-                    if (source == KeySource::Local)
-                    {
-                        m_nativePassthroughDown.Clear(bit);
-                    }
-                    if (!m_heldLocal.Test(bit) && !m_heldRemote.Test(bit))
-                    {
-                        bool const wasInOs = m_injectedOsState.Test(bit);
-                        m_injectedOsState.Clear(bit);
-                        tx.shouldInjectToOs = (!nativeLocal && wasInOs);
-                        tx.injectDown = false;
-                    }
-                    else
-                    {
-                        // 另一把键盘仍按住此修饰键：绝不向 OS 发出 ModifierUp
-                        tx.shouldInjectToOs = false;
-                    }
-                }
+                srcSet.Set(bit);
+                if (nativeLocal) m_nativePassthroughDown.Set(bit);
             }
             else
             {
-                if (isDown)
-                {
-                    srcSet.Set(bit);
-                    if (nativeLocal)
-                    {
-                        m_nativePassthroughDown.Set(bit);
-                        m_injectedOsState.Set(bit);
-                        tx.shouldInjectToOs = false;
-                    }
-                    else
-                    {
-                        m_injectedOsState.Set(bit);
-                        tx.shouldInjectToOs = true;
-                        tx.injectDown = true;
-                    }
-                }
-                else
-                {
-                    srcSet.Clear(bit);
-                    if (source == KeySource::Local)
-                    {
-                        m_nativePassthroughDown.Clear(bit);
-                    }
-                    if (!otherSet.Test(bit))
-                    {
-                        bool const wasInOs = m_injectedOsState.Test(bit);
-                        m_injectedOsState.Clear(bit);
-                        tx.shouldInjectToOs = (!nativeLocal && wasInOs);
-                        tx.injectDown = false;
-                    }
-                    else
-                    {
-                        tx.shouldInjectToOs = false;
-                    }
-                }
+                srcSet.Clear(bit);
+                if (source == KeySource::Local) m_nativePassthroughDown.Clear(bit);
             }
-
+            if (result & 1) m_injectedOsState.Set(bit);
+            else m_injectedOsState.Clear(bit);
+            tx.shouldInjectToOs = (result & 2) != 0;
             tx.effectiveModifiersMask = EffectiveModifiersMask();
             return tx;
         }
@@ -3179,9 +3017,9 @@ namespace SoftKvm
             std::vector<MergedKeyEvent> readyToEmit;
         };
 
-        static constexpr int64_t ComputeHoldWindowUs(int64_t minRttUs) noexcept
+        static int64_t ComputeHoldWindowUs(int64_t minRttUs) noexcept
         {
-            return std::clamp<int64_t>(minRttUs / 2LL + 1'500LL, kKeyMergeMinHoldUs, kKeyMergeMaxHoldUs);
+            return md_kvm_hold_us(minRttUs);
         }
 
         bool Empty() const noexcept { return m_size == 0; }
@@ -3191,8 +3029,7 @@ namespace SoftKvm
         {
             size_t const idx = static_cast<size_t>(source);
             return m_hasArrival[idx]
-                && nowMonoUs >= m_lastArrivalMonoUs[idx]
-                && (nowMonoUs - m_lastArrivalMonoUs[idx]) <= kCoActiveWindowUs;
+                && md_kvm_source_active(nowMonoUs, m_lastArrivalMonoUs[idx]);
         }
 
         bool IsCoActive(int64_t nowMonoUs) const noexcept
@@ -3320,21 +3157,17 @@ namespace SoftKvm
         std::vector<MergedKeyEvent> DrainReady(int64_t nowMonoUs, int64_t minRttUs)
         {
             std::vector<MergedKeyEvent> out;
-            int64_t const holdUs = ComputeHoldWindowUs(minRttUs);
 
             while (m_size > 0)
             {
                 MergedKeyEvent const& head = m_items[0];
-                bool const holdExpired = (nowMonoUs >= head.enqueueMonoUs)
-                    && ((nowMonoUs - head.enqueueMonoUs) >= holdUs);
                 KeySource const otherSrc = (head.source == KeySource::Local) ? KeySource::Remote : KeySource::Local;
                 size_t const otherIdx = static_cast<size_t>(otherSrc);
                 bool const watermarkSurpassed = m_hasMaxWatermark[otherIdx]
                     && IsSourceActive(otherSrc, nowMonoUs)
                     && (head.sortKey < m_maxWatermarkKey[otherIdx]);
-                bool const overflow = (m_size > kMaxQueueDepth);
 
-                if (!holdExpired && !watermarkSurpassed && !overflow)
+                if (!md_kvm_ready(nowMonoUs, head.enqueueMonoUs, minRttUs, m_size, watermarkSurpassed))
                 {
                     break;
                 }

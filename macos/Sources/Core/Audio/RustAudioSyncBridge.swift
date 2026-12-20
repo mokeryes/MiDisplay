@@ -918,6 +918,35 @@ public final class RustAudioSyncRuntime: @unchecked Sendable {
         }
     }
 
+    /// Batch lengths come from the encoder, including variable-size Opus frames.
+    func pumpSystemDatagrams(localRenderSlotMask: UInt32, scratch: inout [UInt8],
+                             lengths: inout [UInt16]) throws -> [Data] {
+        try withLiveHandle { h in
+            var count = 0, total = 0
+            return try scratch.withUnsafeMutableBufferPointer { bytes in
+                let status = lengths.withUnsafeMutableBufferPointer { sizes in
+                    md_audio_pump_local_capture_packets_fanout(h, Self.systemCaptureSlot, localRenderSlotMask,
+                        bytes.baseAddress, bytes.count, sizes.baseAddress, sizes.count, &count, &total)
+                }
+                guard status == Int32(MD_OK.rawValue), count <= lengths.count, total <= bytes.count else {
+                    throw RustAudioSyncError.ffiError(operation: "pumpSystemDatagrams", status: status)
+                }
+                var result: [Data] = []
+                result.reserveCapacity(count)
+                var offset = 0
+                for length in lengths.prefix(count) {
+                    let n = Int(length)
+                    guard n >= 40, offset + n <= total, let base = bytes.baseAddress else {
+                        throw RustAudioSyncError.invalidArgument("Invalid audio packet boundaries")
+                    }
+                    result.append(Data(bytes: base.advanced(by: offset), count: n))
+                    offset += n
+                }
+                return result
+            }
+        }
+    }
+
     /// 多输出扇出泵线程服务（非 RT）：通过 16 位 `localRenderSlotMask` 将本机采集同步扇出至所有已路由的本地
     /// `LocalSyncDelayLine`（共享 `max(L_hw_i) + margin` 或 `D_group` 目标时标，杜绝多扬声器第二路无声与自回声拒收），
     /// 并输出完整 `MDA2` 数据报写入 `outMda2Buffer`，返回写入字节数。

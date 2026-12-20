@@ -142,13 +142,21 @@ final class ClipboardSyncController: ObservableObject {
         }
         self.rustBridge = initializedBridge
         self.transferEngineBackend = (initializedBridge != nil) ? .rustCoreV3 : .legacy
-        self.negotiatedTransferProtocol = (initializedBridge != nil) ? .v3RustBlake3Lz4 : .v2Legacy
+        self.negotiatedTransferProtocol = .v2Legacy
 
         let transport = PeerConnectionSynergyTransport(engine: peerLink.connection)
         self.engine = ClipboardSyncEngine(
             localHostId: peerLink.localHostId,
             transport: transport
         )
+        self.engine.fileStream.supportsRustChunks = { [weak initializedBridge] in
+            initializedBridge?.negotiateProtocol(peerCapabilityFlags: CAP_FILE_PULL_STREAM) == .v3RustBlake3Lz4
+        }
+        self.engine.fileStream.onChunkProtocol = { [weak self] selected in
+            DispatchQueue.main.async { [weak self] in
+                self?.negotiatePeerTransferProtocol(peerCapabilities: selected ? CAP_FILE_PULL_STREAM : 0)
+            }
+        }
         self.engine.isEnabled = initialEnabled
 
         wireEngineCallbacks()
@@ -211,7 +219,7 @@ final class ClipboardSyncController: ObservableObject {
             if let armed = armedRemoteFileIndex {
                 mirrorRemoteFileIndexToRust(armed)
             }
-            negotiatedTransferProtocol = .v3RustBlake3Lz4
+            negotiatedTransferProtocol = .v2Legacy
         } else {
             transferEngineBackend = .legacy
             negotiatedTransferProtocol = .v2Legacy

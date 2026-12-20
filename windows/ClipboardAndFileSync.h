@@ -1,4 +1,5 @@
 #pragma once
+#include "../core-rs/include/midisplay_core.h"
 
 // Win32 统一剪贴板同步 + 无限大小索引式文件/文件夹流式传输管理器：
 // - AddClipboardFormatListener / WM_CLIPBOARDUPDATE 监听 + 隐私格式过滤 + GetClipboardSequenceNumber 自写守卫
@@ -388,6 +389,7 @@ namespace ClipboardAndFileSync
             rec.createdAtMs = nowMs;
             rec.lastDataAtMs = nowMs;
             rec.manifestReceived = (direction == ClipboardSync::TransferDirection::Sending);
+            rec.state = md_transfer_step(0, rec.manifestReceived ? 1 : 6);
             rec.tracker.Begin(
                 std::move(transferId),
                 direction,
@@ -416,6 +418,7 @@ namespace ClipboardAndFileSync
             if (IsTombstoned(transferId, nowMs)) return false;
             auto* slot = FindSlot(transferId);
             if (!slot || !ClipboardSync::IsOngoing(slot->tracker.Snapshot().phase)) return false;
+            if (!slot->Step(9)) return false;
             slot->manifestReceived = true;
             slot->lastDataAtMs = nowMs;
             slot->tracker.Update(nowMs, bytesDone, totalBytes, filesDone, totalFiles, manifestFinal);
@@ -455,6 +458,9 @@ namespace ClipboardAndFileSync
             if (IsTombstoned(transferId, nowMs)) return false;
             auto* slot = FindSlot(transferId);
             if (!slot || !ClipboardSync::IsOngoing(slot->tracker.Snapshot().phase)) return false;
+            if (slot->state == 7 || slot->state == 9) return slot->ackBytes == bytesSent;
+            if (!slot->Step(7)) return false;
+            slot->ackBytes = bytesSent;
             slot->streamEndSentAtMs = nowMs;
             slot->lastDataAtMs = nowMs;
             slot->tracker.Update(nowMs, bytesSent, bytesSent, filesSent, filesSent, true);
@@ -466,7 +472,7 @@ namespace ClipboardAndFileSync
             if (IsTombstoned(transferId, nowMs)) return false;
             auto* slot = FindSlot(transferId);
             if (!slot) return false;
-            return slot->tracker.MarkPaused(nowMs);
+            return slot->Step(5) && slot->tracker.MarkPaused(nowMs);
         }
 
         bool Resume(std::string const& transferId, uint64_t nowMs)
@@ -474,7 +480,8 @@ namespace ClipboardAndFileSync
             if (IsTombstoned(transferId, nowMs)) return false;
             auto* slot = FindSlot(transferId);
             if (!slot) return false;
-            if (!slot->tracker.MarkResumed(nowMs)) return false;
+            if (!slot->Step(8) || !slot->tracker.MarkResumed(nowMs)) return false;
+            if (slot->state == 7) slot->streamEndSentAtMs = nowMs;
             // 恢复后重置停滞计时器，防止因暂停期间耗时触发 W1 误超时
             slot->lastDataAtMs = nowMs;
             // 若 Manifest 尚未到达，同步刷新 createdAtMs，防止暂停超过 8s 后恢复瞬间误判 W2 Manifest 超时
@@ -483,6 +490,13 @@ namespace ClipboardAndFileSync
                 slot->createdAtMs = nowMs;
             }
             return true;
+        }
+
+        bool AcceptsAck(std::string const& id, uint64_t done, uint64_t total)
+        {
+            auto* slot = FindSlot(id);
+            return slot && slot->tracker.Snapshot().direction == ClipboardSync::TransferDirection::Sending
+                && done == total && total == slot->ackBytes && md_transfer_step(slot->state, 10) == 2;
         }
 
         bool MarkCompleted(
@@ -495,6 +509,7 @@ namespace ClipboardAndFileSync
             if (IsTombstoned(transferId, nowMs)) return false;
             auto* slot = FindSlot(transferId);
             if (!slot || !ClipboardSync::IsOngoing(slot->tracker.Snapshot().phase)) return false;
+            if (!slot->Step(slot->tracker.Snapshot().direction == ClipboardSync::TransferDirection::Sending ? 10 : 2)) return false;
             slot->streamEndSentAtMs = 0;
             bool under250 = slot->tracker.MarkCompleted(nowMs, std::move(firstFinalizedPathUtf8), fallbackDefaultNotice);
             if (outUnder250ms) *outUnder250ms = under250;
@@ -508,6 +523,7 @@ namespace ClipboardAndFileSync
             auto* slot = FindSlot(transferId);
             if (!slot || !ClipboardSync::IsOngoing(slot->tracker.Snapshot().phase)) return false;
             slot->streamEndSentAtMs = 0;
+            if (!slot->Step(3)) return false;
             slot->tracker.MarkFailed(nowMs, std::move(errorMessage));
             m_tombstones[transferId] = nowMs;
             return true;
@@ -521,6 +537,7 @@ namespace ClipboardAndFileSync
             });
             if (it == m_slots.end()) return false;
             if (!ClipboardSync::IsOngoing(it->tracker.Snapshot().phase)) return false;
+            if (!it->Step(4)) return false;
             it->tracker.MarkCancelled(nowMs);
             m_tombstones[transferId] = nowMs;
             m_slots.erase(it);
@@ -537,6 +554,7 @@ namespace ClipboardAndFileSync
                 {
                     std::string tid = slot.tracker.Snapshot().transferId;
                     slot.streamEndSentAtMs = 0;
+                    slot.Step(3);
                     slot.tracker.MarkFailed(nowMs, errorMessage);
                     m_tombstones[tid] = nowMs;
                     affected.push_back(std::move(tid));
@@ -591,6 +609,7 @@ namespace ClipboardAndFileSync
                             && nowMs >= it->createdAtMs
                             && (nowMs - it->createdAtMs) >= ClipboardSync::kManifestWaitTimeoutMs)
                         {
+                            it->Step(3);
                             it->tracker.MarkFailed(nowMs, "等待对端响应超时");
                             m_tombstones[snap.transferId] = nowMs;
                             out.manifestTimeoutReceives.push_back(snap.transferId);
@@ -603,6 +622,7 @@ namespace ClipboardAndFileSync
                             && nowMs >= it->lastDataAtMs
                             && (nowMs - it->lastDataAtMs) >= ClipboardSync::kReceiveStallTimeoutMs)
                         {
+                            it->Step(3);
                             it->tracker.MarkFailed(nowMs, "传输响应超时");
                             m_tombstones[snap.transferId] = nowMs;
                             out.stallTimeoutReceives.push_back(snap.transferId);
@@ -614,12 +634,13 @@ namespace ClipboardAndFileSync
                     else if (snap.direction == ClipboardSync::TransferDirection::Sending)
                     {
                         // 发送端 15s complete_ack 兜底超时
-                        if (it->streamEndSentAtMs > 0
+                        if (it->state == 7
                             && nowMs >= it->streamEndSentAtMs
                             && (nowMs - it->streamEndSentAtMs) >= ClipboardSync::kSenderCompleteAckTimeoutMs)
                         {
                             it->streamEndSentAtMs = 0;
-                            it->tracker.MarkCompleted(nowMs);
+                            it->Step(3);
+                            it->tracker.MarkFailed(nowMs, "等待接收端确认超时");
                             m_tombstones[snap.transferId] = nowMs;
                             out.ackTimeoutSends.push_back(snap.transferId);
                             out.changed = true;
@@ -742,6 +763,16 @@ namespace ClipboardAndFileSync
             uint64_t lastDataAtMs{ 0 };
             bool manifestReceived{ false };
             uint64_t streamEndSentAtMs{ 0 };
+            // Serialized by trackerMutex. The UI phase only projects this lifecycle.
+            uint8_t state{ 0 };
+            uint64_t ackBytes{ 0 };
+            bool Step(uint8_t event) noexcept
+            {
+                auto const next = md_transfer_step(state, event);
+                if (!next) return false;
+                state = next;
+                return true;
+            }
             ClipboardSync::TransferProgressTracker tracker;
         };
 

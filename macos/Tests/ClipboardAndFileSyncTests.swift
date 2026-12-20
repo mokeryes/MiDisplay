@@ -1735,6 +1735,8 @@ func runClipboardAndFileSyncTests() {
         let txB = ScheduledLoopbackSynergyTransport()
         let engineA = FileStreamEngine(transport: txA)
         let engineB = FileStreamEngine(transport: txB)
+        engineA.supportsRustChunks = { true }
+        engineB.supportsRustChunks = { true }
         txA.peerFileStream = engineB
         txB.peerFileStream = engineA
         defer {
@@ -1760,6 +1762,8 @@ func runClipboardAndFileSyncTests() {
             items: [RemoteFileIndexItem(name: "FromB.bin", isDir: false, sizeBytes: UInt64(dataBA.count))]
         )
 
+        let receivedV3 = DispatchSemaphore(value: 0)
+        engineB.onChunkProtocol = { v3 in if v3 { receivedV3.signal() } }
         let semAB = DispatchSemaphore(value: 0)
         let semBA = DispatchSemaphore(value: 0)
         var snapAB: TransferProgressSnapshot?
@@ -1771,6 +1775,8 @@ func runClipboardAndFileSyncTests() {
 
         try cfExpect(semAB.wait(timeout: .now() + 6.0) == .success, "A->B transfer timed out")
         try cfExpect(semBA.wait(timeout: .now() + 6.0) == .success, "B->A transfer timed out")
+        try cfExpect(receivedV3.wait(timeout: .now() + 1) == .success &&
+                     receivedV3.wait(timeout: .now() + 1) == .success, "both directions negotiated v3")
         try cfExpectEqual(snapAB?.phase, .completed)
         try cfExpectEqual(snapBA?.phase, .completed)
 
@@ -1968,6 +1974,8 @@ func runClipboardAndFileSyncTests() {
                 smallFileFastLaneThresholdBytes: 512 * 1024,
                 initialBurstFastLaneBytes: 128 * 1024
             )
+            engineA.supportsRustChunks = { true }
+            engineB.supportsRustChunks = { true }
             txA.peerFileStream = engineB
             txB.peerFileStream = engineA
             defer {
@@ -2644,7 +2652,7 @@ func runClipboardAndFileSyncTests() {
             }
 
             try sendJSON(.fileStreamManifest, FileStreamManifestPayload(
-                transferId: tid, ok: true, error: "", manifestFinal: true, totalFiles: 6, totalBytes: 60
+                transferId: tid, ok: true, error: "", manifestFinal: true, totalFiles: 6, totalBytes: 50
             ))
             // 同批顶层大小写撞名
             try sendFile(entryId: 1, relPath: "Report.txt", content: "TOP_UPPER")
@@ -2664,7 +2672,7 @@ func runClipboardAndFileSyncTests() {
             ))
             try sendFile(entryId: 9, relPath: "Docs/sub/two.txt", content: "SUB_TWO")
             try sendJSON(.fileStreamEnd, FileStreamEndPayload(
-                transferId: tid, scope: "transfer", entryId: 0, ok: true, sha256: "", totalBytes: 54, totalFiles: 6
+                transferId: tid, scope: "transfer", entryId: 0, ok: true, sha256: "", totalBytes: 50, totalFiles: 6
             ))
 
             try cfExpect(doneSem.wait(timeout: .now() + 5.0) == .success, "rx collision test must finish")

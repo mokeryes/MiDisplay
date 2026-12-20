@@ -623,6 +623,7 @@ namespace ClipboardAndFileSync
     {
         struct SendSession
         {
+            bool rustChunks{ false };
             std::string transferId;
             uint16_t streamId{ 0 };
             uint32_t slotId{ 0 };
@@ -651,6 +652,8 @@ namespace ClipboardAndFileSync
 
         struct ReceiveSession
         {
+            bool offeredRustChunks{ false };
+            std::optional<bool> rustChunks;
             std::string transferId;
             uint16_t streamId{ 0 };
             uint32_t slotId{ 0 };
@@ -1625,6 +1628,15 @@ namespace ClipboardAndFileSync
                     std::string_view json(reinterpret_cast<char const*>(item.payload.data()), item.payload.size());
                     auto mf = ClipboardSync::ParseFileStreamManifest(json);
                     if (!mf) continue;
+                    bool const v3 = mf->fileChunkVersion == 3;
+                    if ((v3 && !session->offeredRustChunks) || (session->rustChunks && *session->rustChunks != v3))
+                    {
+                        failAndNotify("invalid_chunk_version");
+                        break;
+                    }
+                    session->rustChunks = v3;
+                    MiDisplay::AppLogger::Shared().Info("[XFER #" + tid + "] rx fileChunkVersion=" +
+                        std::to_string(mf->fileChunkVersion), MiDisplay::LogCategory::Peer);
                     if (!session->receiver->OnManifest(*mf))
                     {
                         std::string reason = session->receiver->ErrorReason();
@@ -1676,6 +1688,23 @@ namespace ClipboardAndFileSync
                 if (item.msgType == PeerProtocol::PeerMessageType::FileChunkData)
                 {
                     // 暂停期间到达的 1~2 个在途分片照常写入 .midisplay-part 并累加 SHA-256（绝不丢片、绝不把状态改回 Running）
+                    if (!session->rustChunks.has_value())
+                    {
+                        failAndNotify("missing_manifest");
+                        break;
+                    }
+#ifndef MIDISPLAY_DISABLE_RUST_CLIPBOARD_BRIDGE
+                    if (*session->rustChunks)
+                    {
+                        std::vector<uint8_t> decoded;
+                        if (!TransformRustFileChunk(item.payload, true, decoded))
+                        {
+                            failAndNotify("invalid_chunk");
+                            break;
+                        }
+                        item.payload.swap(decoded);
+                    }
+#endif
                     if (!session->receiver->OnChunkData(item.payload.data(), item.payload.size()))
                     {
                         std::string reason = session->receiver->ErrorReason();
@@ -1902,6 +1931,14 @@ namespace ClipboardAndFileSync
             session->transferId = transferId;
             session->streamId = streamId;
             session->slotId = slotId;
+#ifndef MIDISPLAY_DISABLE_RUST_CLIPBOARD_BRIDGE
+            {
+                std::lock_guard<std::mutex> lock(rustBridgeMutex);
+                session->offeredRustChunks = transferEngineBackend == TransferEngineBackend::RustCoreV3
+                    && rustBridge.IsInitialized()
+                    && rustBridge.NegotiateProtocol(kCapFilePullStream) == NegotiatedTransferProtocol::V3RustBlake3Lz4;
+            }
+#endif
             session->targetKind = pasteKind;
             session->isDragDrop = isDragDrop;
             session->isDropFallbackToDefault = isFallbackDefault;
@@ -1939,6 +1976,7 @@ namespace ClipboardAndFileSync
             req.token = token;
             req.streamId = streamId;
             req.targetOs = "windows";
+            req.fileChunkVersion = session->offeredRustChunks ? 3 : 2;
             bool sent = false;
             if (callbacks.sendControlJson)
             {
@@ -2952,6 +2990,10 @@ namespace ClipboardAndFileSync
             session->slotId = slotId;
             session->sourcePaths = std::move(paths);
             session->targetOs = req.targetOs;
+#ifndef MIDISPLAY_DISABLE_RUST_CLIPBOARD_BRIDGE
+            session->rustChunks = req.fileChunkVersion == 3
+                && NegotiatePeerTransferProtocol(kCapFilePullStream) == NegotiatedTransferProtocol::V3RustBlake3Lz4;
+#endif
             session->startedAtTick = nowMs;
             m_impl->SyncRustUpsertTransfer(
                 req.transferId,
@@ -3013,10 +3055,43 @@ namespace ClipboardAndFileSync
                         }
                     }
 
+                    // Arm before enqueue so a fast ACK cannot outrun the tray callback.
+                    if (type == PeerProtocol::PeerMessageType::FileStreamEnd)
+                    {
+                        auto end = ClipboardSync::ParseFileStreamEnd(
+                            std::string_view(reinterpret_cast<char const*>(data.data()), data.size()));
+                        if (!end) return false;
+                        if (end->scope == "transfer" && end->ok)
+                        {
+                            std::lock_guard<std::mutex> lock(m_impl->trackerMutex);
+                            if (!m_impl->multiTracker.MarkSendStreamEndSent(
+                                session->transferId, NowSteadyMs(), end->totalBytes, end->totalFiles)) return false;
+                        }
+                    }
+                    // Purged frames above are already encoded. Only transform new frames.
+                    auto const* wire = &data;
+#ifndef MIDISPLAY_DISABLE_RUST_CLIPBOARD_BRIDGE
+                    std::vector<uint8_t> encoded;
+                    if (session->rustChunks && type == PeerProtocol::PeerMessageType::FileStreamManifest)
+                    {
+                        auto mf = ClipboardSync::ParseFileStreamManifest(
+                            std::string_view(reinterpret_cast<char const*>(data.data()), data.size()));
+                        if (!mf) return false;
+                        mf->fileChunkVersion = 3;
+                        auto json = ClipboardSync::SerializeFileStreamManifest(*mf);
+                        encoded.assign(json.begin(), json.end());
+                        wire = &encoded;
+                    }
+                    else if (session->rustChunks && type == PeerProtocol::PeerMessageType::FileChunkData)
+                    {
+                        if (!TransformRustFileChunk(data, false, encoded)) return false;
+                        wire = &encoded;
+                    }
+#endif
                     return m_impl->EmitBulkRaw(
                         type,
-                        data.data(),
-                        data.size(),
+                        wire->data(),
+                        wire->size(),
                         session->streamId,
                         ClipboardSync::BulkPriority::Auto);
                 };
@@ -3223,17 +3298,8 @@ namespace ClipboardAndFileSync
                 {
                     std::lock_guard<std::mutex> lock(m_impl->trackerMutex);
                     auto snapOpt = m_impl->multiTracker.FindSnapshot(ctrl.transferId);
-                    if (snapOpt
-                        && snapOpt->direction == ClipboardSync::TransferDirection::Sending
-                        && ClipboardSync::IsOngoing(snapOpt->phase))
+                    if (snapOpt && m_impl->multiTracker.AcceptsAck(ctrl.transferId, ctrl.bytesDone, ctrl.totalBytes))
                     {
-                        if (ctrl.totalBytes > 0 || ctrl.bytesDone > 0)
-                        {
-                            uint64_t doneBytes = (std::max)(snapOpt->bytesDone, (std::max)(ctrl.bytesDone, ctrl.totalBytes));
-                            uint64_t totalBytes = (std::max)(doneBytes, ctrl.totalBytes > 0 ? ctrl.totalBytes : snapOpt->totalBytes);
-                            m_impl->multiTracker.Update(
-                                ctrl.transferId, now, doneBytes, totalBytes, snapOpt->totalFiles, snapOpt->totalFiles, true);
-                        }
                         completed = m_impl->multiTracker.MarkCompleted(ctrl.transferId, now);
                     }
                 }
@@ -3614,9 +3680,7 @@ namespace ClipboardAndFileSync
             {
                 return m_impl->rustBridge.NegotiateProtocol(peerCapabilityFlags);
             }
-            return (peerCapabilityFlags & kCapFilePullStream) != 0ull
-                ? NegotiatedTransferProtocol::V3RustBlake3Lz4
-                : NegotiatedTransferProtocol::V2Legacy;
+            return NegotiatedTransferProtocol::V2Legacy;
         }
         catch (...)
         {

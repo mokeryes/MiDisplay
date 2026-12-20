@@ -1242,7 +1242,10 @@ namespace AudioMixer
             uint32_t peerHostShortId,
             std::string const& peerIp,
             uint16_t peerUdpPort,
-            std::array<uint8_t, kSessionKeyBytes> const& sessionKey16);
+            std::array<uint8_t, kSessionKeyBytes> const& sessionKey16,
+            std::string const& peerPublicHex = {}, bool syncClock = false);
+
+        void UpdateMediaClock(std::string const& peerHostId, std::optional<int64_t> offsetUs);
 
         void UpdatePeerEndpoint(
             std::string const& peerHostId,

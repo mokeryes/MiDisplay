@@ -1374,11 +1374,13 @@ final class SoftKvmController: ObservableObject {
         }
 
         peerLink.connection.registerControlHandler(for: .kvmInputBatch) { [weak self] _, payload in
-            guard let batch = try? KvmInputBatchCodec.decode(payload) else { return }
+            guard (8...(28 + 16 * SoftKvmWireConstants.maxBatchEvents)).contains(payload.count) else { return }
             DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated {
-                    self?.handleIncomingInputBatch(batch)
-                }
+                guard let self else { return }
+                let decoded = self.kvmEngineBackend == .rustCoreV3
+                    ? RustNativeKvmBatch.decode(payload)
+                    : try? KvmInputBatchCodec.decode(payload)
+                if let decoded { self.handleIncomingInputBatch(decoded) }
             }
         }
 

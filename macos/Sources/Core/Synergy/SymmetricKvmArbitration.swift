@@ -1,3 +1,4 @@
+import MiDisplayCoreFFI
 import Foundation
 
 // MARK: - 1. UnifiedEventPrecedence（ε 误差窗内异构 Mac 优先 / 同构小 hostId 优先严格全序比较器，SYMMETRIC_KVM_SPEC §2.3, §7.1.1）
@@ -35,30 +36,11 @@ public enum UnifiedEventPrecedence {
         let idA = hostIdA.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let idB = hostIdB.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
-        if idA == idB {
-            if seqA < seqB { return .orderedAscending }
-            if seqA > seqB { return .orderedDescending }
-            if tsA < tsB { return .orderedAscending }
-            if tsA > tsB { return .orderedDescending }
-            return .orderedSame
-        }
-
-        let eps = UInt64(max(0, epsilonUs))
-        let absDiff: UInt64 = (tsA >= tsB)
-            ? UInt64(bitPattern: tsA &- tsB)
-            : UInt64(bitPattern: tsB &- tsA)
-
-        if absDiff > eps {
-            return tsA < tsB ? .orderedAscending : .orderedDescending
-        }
-
-        let aWins = isHighPriorityHost(
-            localOrEventOs: osA,
-            otherOs: osB,
-            eventHostId: idA,
-            otherHostId: idB
-        )
-        return aWins ? .orderedAscending : .orderedDescending
+        let priority = idA != idB && isHighPriorityHost(
+            localOrEventOs: osA, otherOs: osB, eventHostId: idA, otherHostId: idB)
+        let order = md_kvm_precedence(tsA, tsB, seqA, seqB, epsilonUs,
+                                      idA == idB ? 1 : 0, priority ? 1 : 0)
+        return order < 0 ? .orderedAscending : (order > 0 ? .orderedDescending : .orderedSame)
     }
 
     /// 优先偏移排序三元组 `K(e) = (effectiveTsUs, prioRank, seq)`（SYMMETRIC_KVM_SPEC §2.3.2）。
@@ -73,11 +55,8 @@ public enum UnifiedEventPrecedence {
         sourceSeq: UInt32,
         epsilonUs: Int64
     ) -> (effectiveTsUs: Int64, prioRank: UInt8, seq: UInt32) {
-        let eps = max(0, epsilonUs)
-        if isPriorityHost {
-            return (effectiveTsUs: unifiedTsUs &- eps, prioRank: 0, seq: sourceSeq)
-        }
-        return (effectiveTsUs: unifiedTsUs, prioRank: 1, seq: sourceSeq)
+        (md_kvm_effective_time(unifiedTsUs, epsilonUs, isPriorityHost ? 1 : 0),
+         isPriorityHost ? 0 : 1, sourceSeq)
     }
 
     @inline(__always)
@@ -139,7 +118,7 @@ public struct MotionLeaseArbiter: Sendable, Equatable {
     public static let maxRaceWindowUs: Int64 = 60_000
 
     public static func raceWindowUs(minRttUs: Int64) -> Int64 {
-        min(max(minRttUs + 4_000, minRaceWindowUs), maxRaceWindowUs)
+        md_kvm_race_us(minRttUs)
     }
 
     public private(set) var holderHostId: String = ""
@@ -155,13 +134,7 @@ public struct MotionLeaseArbiter: Sendable, Equatable {
     /// 当 `holderButtonsMask != 0`（拖拽/按住鼠标键期间）租约永不过期。
     public func activeHolder(atMonoUs nowMonoUs: Int64) -> String? {
         guard !holderHostId.isEmpty else { return nil }
-        if holderButtonsMask != 0 {
-            return holderHostId
-        }
-        if nowMonoUs >= lastActivityMonoUs && (nowMonoUs - lastActivityMonoUs) >= Self.idleTimeoutUs {
-            return nil
-        }
-        return holderHostId
+        return md_kvm_idle(nowMonoUs, lastActivityMonoUs, holderButtonsMask) == 0 ? holderHostId : nil
     }
 
     /// 便捷判断：当前租约是否正由对端鼠标持有。
@@ -189,68 +162,30 @@ public struct MotionLeaseArbiter: Sendable, Equatable {
         epsilonUs: Int64,
         raceWindowUs: Int64
     ) -> MotionLeaseDecision {
-        let currentActive = activeHolder(atMonoUs: nowMonoUs)
-
-        // 1. 租约空闲或已自然到期：有效物理动作 0ms 乐观获锁
-        guard let active = currentActive else {
-            guard isPhysicalAction else {
-                holderHostId = ""
-                holderOs = ""
-                holderButtonsMask = 0
-                return .swallowIgnore(currentHolderHostId: "", shouldNotifyHolderSync: false)
-            }
-            holderHostId = candidateHostId
-            holderOs = PeerWireConstants.normalizeOsTag(candidateOs) ?? candidateOs.lowercased()
-            leaseStartUnifiedTsUs = eventUnifiedTsUs
-            leaseAcquiredMonoUs = nowMonoUs
-            lastActivityMonoUs = nowMonoUs
-            holderButtonsMask = buttonsMaskAfter
-            return .granted(isNewLease: true, preemptedHostId: nil, buttonsToReleaseForPreempted: 0)
-        }
-
-        // 2. 候选鼠正是当前持锁者：续期并更新按键掩码
-        if active.lowercased() == candidateHostId.lowercased() {
+        let same = holderHostId.lowercased() == candidateHostId.lowercased()
+        let before = !same && !holderHostId.isEmpty && UnifiedEventPrecedence.compare(
+            tsA: eventUnifiedTsUs, osA: candidateOs, hostIdA: candidateHostId, seqA: 0,
+            tsB: leaseStartUnifiedTsUs, osB: holderOs.isEmpty ? otherOs : holderOs,
+            hostIdB: holderHostId, seqB: 0, epsilonUs: epsilonUs) == .orderedAscending
+        let action = md_kvm_lease(nowMonoUs, lastActivityMonoUs, leaseAcquiredMonoUs,
+            raceWindowUs, holderButtonsMask, holderHostId.isEmpty ? 0 : 1,
+            same ? 1 : 0, isPhysicalAction ? 1 : 0, before ? 1 : 0)
+        switch action {
+        case 1, 3:
+            let previous = action == 3 ? holderHostId : nil
+            let release = action == 3 ? holderButtonsMask : 0
+            inheritLease(holderHostId: candidateHostId, holderOs: candidateOs,
+                         leaseStartUnifiedTsUs: eventUnifiedTsUs, nowMonoUs: nowMonoUs,
+                         heldButtonsMask: buttonsMaskAfter)
+            return .granted(isNewLease: true, preemptedHostId: previous, buttonsToReleaseForPreempted: release)
+        case 2:
             holderButtonsMask = buttonsMaskAfter
             lastActivityMonoUs = nowMonoUs
             return .granted(isNewLease: false, preemptedHostId: nil, buttonsToReleaseForPreempted: 0)
+        default:
+            if action == 0 { reset() }
+            return .swallowIgnore(currentHolderHostId: holderHostId, shouldNotifyHolderSync: action == 5)
         }
-
-        // 3. 另一只非持锁鼠标到来
-        guard isPhysicalAction else {
-            return .swallowIgnore(currentHolderHostId: active, shouldNotifyHolderSync: false)
-        }
-
-        // 检查是否落在飞行 RTT 抢占竞争窗口内
-        let sinceAcquire = nowMonoUs - leaseAcquiredMonoUs
-        let inRaceWindow = sinceAcquire >= 0 && sinceAcquire <= max(0, raceWindowUs)
-        if inRaceWindow {
-            let effectiveHolderOs = holderOs.isEmpty ? otherOs : holderOs
-            let cmp = UnifiedEventPrecedence.compare(
-                tsA: eventUnifiedTsUs, osA: candidateOs, hostIdA: candidateHostId, seqA: 0,
-                tsB: leaseStartUnifiedTsUs, osB: effectiveHolderOs, hostIdB: active, seqB: 0,
-                epsilonUs: epsilonUs
-            )
-            if cmp == .orderedAscending {
-                let preemptedHost = active
-                let preemptedButtons = holderButtonsMask
-                holderHostId = candidateHostId
-                holderOs = PeerWireConstants.normalizeOsTag(candidateOs) ?? candidateOs.lowercased()
-                leaseStartUnifiedTsUs = eventUnifiedTsUs
-                leaseAcquiredMonoUs = nowMonoUs
-                lastActivityMonoUs = nowMonoUs
-                holderButtonsMask = buttonsMaskAfter
-                return .granted(
-                    isNewLease: true,
-                    preemptedHostId: preemptedHost,
-                    buttonsToReleaseForPreempted: preemptedButtons
-                )
-            }
-            // 候选鼠竞败：通知持锁方同步租约归属令其源头停发
-            return .swallowIgnore(currentHolderHostId: active, shouldNotifyHolderSync: true)
-        }
-
-        // 4. 正常运动/拖拽互斥期：100% 吞掉忽略
-        return .swallowIgnore(currentHolderHostId: active, shouldNotifyHolderSync: false)
     }
 
     /// 跨屏越界显式继承租约（由 `0x30 KvmCrossEnter` 携带的 `leaseOwnerHostId` 与 `heldButtonsMask` 调用，确保跨缝不断流）。
@@ -291,7 +226,7 @@ public struct MotionLeaseArbiter: Sendable, Equatable {
             otherOs: localOs,
             eventUnifiedTsUs: leaseStartUnifiedTsUs,
             nowMonoUs: nowMonoUs,
-            buttonsMaskAfter: 0,
+            buttonsMaskAfter: holderHostId.lowercased() == leaseOwnerHostId.lowercased() ? holderButtonsMask : 0,
             isPhysicalAction: true,
             epsilonUs: epsilonUs,
             raceWindowUs: raceWindowUs
@@ -445,37 +380,16 @@ public struct PerSourceKeyTracker: Sendable, Equatable {
             )
         }
         let bit = UInt8(hidUsage)
-        let isModifier = HidKeyMap.isModifier(hidUsage)
-        var shouldEmit = false
-
-        if isDown {
-            switch source {
-            case .local: heldLocal.set(bit)
-            case .remote: heldRemote.set(bit)
-            }
-            if isModifier {
-                if !injectedOsState.test(bit) {
-                    injectedOsState.set(bit)
-                    shouldEmit = true
-                }
-            } else {
-                // 普通键重叠敲击：允许盘 B 触发新的 KeyDown，由最后一个源松开时发送配对 KeyUp
-                injectedOsState.set(bit)
-                shouldEmit = true
-            }
-        } else {
-            switch source {
-            case .local: heldLocal.clear(bit)
-            case .remote: heldRemote.clear(bit)
-            }
-            if !heldLocal.test(bit) && !heldRemote.test(bit) {
-                if injectedOsState.test(bit) {
-                    injectedOsState.clear(bit)
-                    shouldEmit = true
-                }
-            }
+        let opposite = source == .local ? heldRemote.test(bit) : heldLocal.test(bit)
+        let result = md_kvm_key(hidUsage, isDown ? 1 : 0, opposite ? 1 : 0, injectedOsState.test(bit) ? 1 : 0, 0)
+        switch source {
+        case .local:
+            if isDown { heldLocal.set(bit) } else { heldLocal.clear(bit) }
+        case .remote:
+            if isDown { heldRemote.set(bit) } else { heldRemote.clear(bit) }
         }
-
+        if result & 1 != 0 { injectedOsState.set(bit) } else { injectedOsState.clear(bit) }
+        let shouldEmit = result & 2 != 0
         return KeyTransition(
             shouldEmitOsEvent: shouldEmit,
             emitIsDown: isDown,
@@ -615,9 +529,7 @@ public struct UnifiedKeyMergeQueue: Sendable, Equatable {
 
     /// 计算动态微滑窗驻留时长 `Δ_hold = clamp(floor(minRttUs / 2) + 1500, 2000, 8000) μs`。
     public static func holdWindowUs(minRttUs: Int64) -> Int64 {
-        let half = max(0, minRttUs) >> 1
-        let raw = half + holdSafetyMarginUs
-        return min(max(raw, minHoldWindowUs), maxHoldWindowUs)
+        md_kvm_hold_us(minRttUs)
     }
 
     /// 判定在 `nowMonoUs` 时刻双盘是否处于 500 ms 共现期。
@@ -626,8 +538,8 @@ public struct UnifiedKeyMergeQueue: Sendable, Equatable {
               let remoteTs = lastArrivalMonoUsRemote else {
             return false
         }
-        return (nowMonoUs - localTs) <= Self.coActiveWindowUs
-            && (nowMonoUs - remoteTs) <= Self.coActiveWindowUs
+        return md_kvm_source_active(nowMonoUs, localTs) != 0
+            && md_kvm_source_active(nowMonoUs, remoteTs) != 0
     }
 
     /// 判定对指定源在 `nowMonoUs` 时刻是否满足单盘 0ms 快径直通条件（队列为空且对立盘 `> 500 ms` 未活跃）。
@@ -638,7 +550,7 @@ public struct UnifiedKeyMergeQueue: Sendable, Equatable {
         guard entries.isEmpty else { return false }
         let oppositeLast = (source == .local) ? lastArrivalMonoUsRemote : lastArrivalMonoUsLocal
         guard let oppositeLast else { return true }
-        return (nowMonoUs - oppositeLast) > Self.coActiveWindowUs
+        return md_kvm_source_active(nowMonoUs, oppositeLast) == 0
     }
 
     /// 供高精度 1ms 定时器调度：返回队首事件的到期单调微秒时刻。
@@ -701,7 +613,7 @@ public struct UnifiedKeyMergeQueue: Sendable, Equatable {
         let oppositeLast = (source == .local) ? lastArrivalMonoUsRemote : lastArrivalMonoUsLocal
         let oppositeRecentlyActive: Bool = {
             guard let oppositeLast else { return false }
-            return (nowMonoUs - oppositeLast) <= Self.coActiveWindowUs
+            return md_kvm_source_active(nowMonoUs, oppositeLast) != 0
         }()
 
         switch source {
@@ -739,20 +651,18 @@ public struct UnifiedKeyMergeQueue: Sendable, Equatable {
     /// 冲刷所有已满足出队条件的队首事件（驻留满 `Δ_hold` / 对立源水位超越 / 队列深度超 64）。
     public mutating func drainReady(nowMonoUs: Int64, minRttUs: Int64) -> [Entry] {
         guard !entries.isEmpty else { return [] }
-        let holdUs = Self.holdWindowUs(minRttUs: minRttUs)
         var ready: [Entry] = []
 
         while let head = entries.first {
-            let holdExpired = (nowMonoUs - head.enqueueMonoUs) >= holdUs
-            let depthExceeded = entries.count > Self.maxQueueDepth
 
             let oppositeWatermark = (head.source == .local) ? latestWatermarkRemote : latestWatermarkLocal
             let overtakenByOpposite: Bool = {
-                guard let wm = oppositeWatermark else { return false }
+                let other = head.source == .local ? lastArrivalMonoUsRemote : lastArrivalMonoUsLocal
+                guard let wm = oppositeWatermark, let other, md_kvm_source_active(nowMonoUs, other) != 0 else { return false }
                 return UnifiedEventPrecedence.isSortKeyLess(head.sortKey, wm.tuple)
             }()
 
-            if holdExpired || overtakenByOpposite || depthExceeded {
+            if md_kvm_ready(nowMonoUs, head.enqueueMonoUs, minRttUs, entries.count, overtakenByOpposite ? 1 : 0) != 0 {
                 ready.append(entries.removeFirst())
             } else {
                 break

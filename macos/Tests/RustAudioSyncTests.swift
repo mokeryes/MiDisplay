@@ -108,6 +108,51 @@ func runRustAudioSyncTests() {
 
     print("RustAudioSync Integration:")
 
+    check("MDA2 真实 UDP 回环、旧端分流、未认证包拒收") {
+        let tx = AudioUdpMediaEngine(localHostId: "A", localHostShortId: 1)
+        let rx = AudioUdpMediaEngine(localHostId: "B", localHostShortId: 2)
+        let port = try tx.start(preferredPort: 59630)
+        defer { tx.stop() }
+        let target = try rx.start(preferredPort: port)
+        defer { rx.stop() }
+        let a = Data(repeating: 1, count: 16)
+        let b = Data(repeating: 2, count: 16)
+        guard let cap = RustMediaSession.capability else { throw RustAudioSyncTestFailure(description: "key") }
+        let key = String(cap.dropFirst(RustMediaSession.prefix.count))
+        try tx.registerPeerSession(.init(hostId: "B", hostShortId: 2, sessionKey: b), secureLocalKey: a, peerPublicHex: key, syncClock: true)
+        try rx.registerPeerSession(.init(hostId: "A", hostShortId: 1, sessionKey: a), secureLocalKey: b, peerPublicHex: key, syncClock: true)
+        for id in ["B", "legacy"] {
+            try tx.upsertSubscriber(.init(hostId: id, ip: "127.0.0.1", port: target,
+                sessionKey: a, wantSystemAudio: true, wantActiveMic: false))
+        }
+        let aligned = DispatchSemaphore(value: 0)
+        let delivered = DispatchSemaphore(value: 0)
+        rx.onRawMda2DatagramReceived = { bytes, source, _ in
+            if source == 1 && bytes[27] == 99 { aligned.signal(); return }
+            if source == 1 && bytes.suffix(960) == Data(repeating: 42, count: 960) { delivered.signal() }
+        }
+        var packet = Data([77,68,65,50,0x98,0,0,240,0,0,0,1])
+        packet.append(Data(repeating: 0, count: 28))
+        packet.append(Data(repeating: 42, count: 960))
+        try rustSyncExpect(tx.needsLegacySystemAudio, "legacy target must keep MDA1")
+        try rustSyncExpectEqual(tx.sendSystemMda2Datagrams([packet]), 1, "only negotiated target")
+        try rustSyncExpect(delivered.wait(timeout: .now() + 2) == .success, "MDA2 delivery")
+        // First frame starts authenticated t1..t4. Only a measured path preserves D_group.
+        var next = packet
+        next[11] = 42 // capture runtime ID differs from the wire identity
+        next[27] = 99
+        var locked = false
+        for _ in 0..<30 {
+            withUnsafeBytes(of: AudioMonotonicClock.nowMicros().bigEndian) { next.replaceSubrange(16..<24, with: $0) }
+            _ = tx.sendSystemMda2Datagrams([next])
+            if aligned.wait(timeout: .now() + 0.02) == .success { locked = true; break }
+        }
+        try rustSyncExpect(locked, "M2 authenticated clock feedback did not converge")
+        while delivered.wait(timeout: .now()) == .success {}
+        try rustSyncExpect(tx.sendRawDatagram(packet, toIp: "127.0.0.1", port: target), "raw send")
+        try rustSyncExpect(delivered.wait(timeout: .now() + 0.15) == .timedOut, "raw frame accepted")
+    }
+
     check("AudioEngineBackend 默认 rustSyncV3 且支持环境变量 legacy/rust 覆盖") {
         try rustSyncExpectEqual(AudioEngineBackend.resolve(environment: [:]), .rustSyncV3, "default backend")
         try rustSyncExpectEqual(

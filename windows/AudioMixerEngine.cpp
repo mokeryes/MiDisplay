@@ -47,6 +47,7 @@
 #include "AudioMixerEngine.h"
 #include "Config.h"
 #include "RustAudioSyncBridge.h"
+#include "RustSynergyBridge.h"
 #include "midisplay_aec3.h"
 
 #ifdef _WIN32
@@ -1109,6 +1110,11 @@ namespace AudioMixer
             std::string peerIp;
             uint16_t peerUdpPort{ PeerProtocol::kUdpAudioMediaPort };
             std::array<uint8_t, kSessionKeyBytes> sessionKey{};
+            std::string peerPublicHex;
+            std::optional<int64_t> mediaOffsetUs;
+            bool syncClock{ false };
+            bool secureMedia{ false };
+            std::shared_ptr<MdMediaSession> media;
             bool wantSystemAudio{ false };
             bool wantActiveMic{ false };
             uint16_t subscribedUdpPort{ PeerProtocol::kUdpAudioMediaPort };
@@ -5475,6 +5481,8 @@ namespace AudioMixer
         std::array<uint8_t, kDefaultFrameSamples5ms * 2u * 2u> sysPcm16{};
         std::array<float, kDefaultFrameSamples10ms> micFloat{};
         std::array<uint8_t, kDefaultFrameSamples10ms * 2u> micPcm16{};
+        std::array<uint8_t, 16384> mediaBuf{};
+        std::array<uint16_t, 64> packetLens{};
         std::array<uint8_t, kMaxUnfragmentedUdpBytes> wireBuf{};
         std::array<float, kDefaultFrameSamples10ms> calMonoBuf{};
         uint64_t lastRustLatencySyncMs = SteadyNowMs();
@@ -5523,17 +5531,56 @@ namespace AudioMixer
                 if (rustSysCaptureReady.load(std::memory_order_acquire))
                 {
                     uint32_t const localSlotMask = rustLocalRenderSlotMask.load(std::memory_order_acquire);
-                    size_t mda2Len = 0u;
+                    size_t mda2Len = 0u, count = 0u;
                     {
                         std::lock_guard<std::mutex> bridgeLock(rustBridgeMutex);
-                        if (rustBridge.IsValid())
+                        if (rustBridge.IsValid() && rustBridge.PumpLocalCapturePacketsFanout(
+                            kRustSysCaptureSlot, localSlotMask, mediaBuf.data(), mediaBuf.size(),
+                            packetLens.data(), packetLens.size(), &count, &mda2Len) != MD_OK)
+                            count = 0u;
+                    }
+                    SOCKET const sock = udpSocket.load(std::memory_order_acquire);
+                    size_t offset = 0;
+                    for (size_t i = 0; i < count && i < packetLens.size(); ++i)
+                    {
+                        size_t const len = packetLens[i];
+                        if (len < 40 || len > wireBuf.size() || offset + len > mda2Len || mda2Len > mediaBuf.size()) break;
+                        didWork = true;
+                        auto const* plain = mediaBuf.data() + offset;
+                        offset += len;
+                        if (!hasLocalKeySnap || sock == INVALID_SOCKET) continue;
+                        uint32_t const seq = md_media_next_sequence();
+                        if (!seq) break;
+                        for (auto const& peer : localPeers)
                         {
-                            (void)rustBridge.PumpLocalCaptureFanout(
-                                kRustSysCaptureSlot,
-                                localSlotMask,
-                                nullptr,
-                                0u,
-                                &mda2Len);
+                            if (!peer.wantSystemAudio || !peer.media) continue;
+                            if (peer.resolvedAddrLen <= 0)
+                            {
+                                diagTxUnresolvedDrops.fetch_add(1u, std::memory_order_relaxed);
+                                continue;
+                            }
+                            std::memcpy(wireBuf.data(), plain, len);
+                            PeerProtocol::WriteBe32(wireBuf.data() + 8, myShortId);
+                            if (!peer.syncClock) MapMediaTimestamp(wireBuf.data(), peer.mediaOffsetUs, true);
+                            if (md_media_packet(peer.media.get(), wireBuf.data(), len, seq) != 0)
+                            {
+                                diagTxSendErrors.fetch_add(1u, std::memory_order_release);
+                                continue;
+                            }
+                            int const sent = ::sendto(sock, reinterpret_cast<char const*>(wireBuf.data()),
+                                static_cast<int>(len), 0, reinterpret_cast<sockaddr const*>(&peer.resolvedAddr),
+                                peer.resolvedAddrLen);
+                            if (sent == static_cast<int>(len))
+                            {
+                                firstSysTxBytes.store(static_cast<uint16_t>(len), std::memory_order_relaxed);
+                                firstSysTxCaptured.store(true, std::memory_order_release);
+                                diagTxPackets.fetch_add(1u, std::memory_order_release);
+                            }
+                            else
+                            {
+                                lastTxSendWsaError.store(::WSAGetLastError(), std::memory_order_relaxed);
+                                diagTxSendErrors.fetch_add(1u, std::memory_order_release);
+                            }
                         }
                     }
                 }
@@ -5604,7 +5651,7 @@ namespace AudioMixer
                             size_t wireLen = 0u;
                             for (auto const& peer : localPeers)
                             {
-                                if (!peer.wantSystemAudio) continue;
+                                if (!peer.wantSystemAudio || peer.secureMedia) continue;
                                 if (peer.resolvedAddrLen <= 0)
                                 {
                                     diagTxUnresolvedDrops.fetch_add(1u, std::memory_order_relaxed);
@@ -5771,6 +5818,10 @@ namespace AudioMixer
         {
             uint32_t hostShortId{ 0 };
             std::array<uint8_t, kSessionKeyBytes> sessionKey{};
+            std::shared_ptr<MdMediaSession> media;
+            std::optional<int64_t> mediaOffsetUs;
+            bool syncClock{ false };
+            bool secureMedia{ false };
             AdaptiveJitterBuffer sysJitter{ 2u, kDefaultFrameSamples5ms };
             AdaptiveJitterBuffer micJitter{ 1u, kDefaultFrameSamples10ms };
             uint64_t lastSysPlc{ 0u };
@@ -5778,6 +5829,12 @@ namespace AudioMixer
             SpscAudioRingBuffer sysTempRing{ 1024u, 2u, static_cast<double>(kDefaultSampleRateHz) };
         };
 
+        std::unique_ptr<MdMediaClock, decltype(&md_media_clock_destroy)> mediaClock(nullptr, md_media_clock_destroy);
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            auto const id = MiDisplay::Synergy::CanonicalizeHostId(localHostId);
+            mediaClock.reset(md_media_clock_create(reinterpret_cast<uint8_t const*>(id.data()), localHostShortId, 1));
+        }
         std::vector<std::unique_ptr<RecvPeerState>> rxPeers;
         uint64_t cachedVersion = UINT64_MAX;
         std::array<uint8_t, 1500u> pktBuf{};
@@ -5810,6 +5867,10 @@ namespace AudioMixer
                     {
                         if (old && old->hostShortId == e.peerHostShortId)
                         {
+                            old->syncClock = e.syncClock;
+                            old->mediaOffsetUs = e.mediaOffsetUs;
+                            old->media = e.media;
+                            old->secureMedia = e.secureMedia;
                             old->sessionKey = e.sessionKey;
                             old->sysJitter.SetWiredLink(wired);
                             old->micJitter.SetWiredLink(wired);
@@ -5822,6 +5883,10 @@ namespace AudioMixer
                     {
                         auto st = std::make_unique<RecvPeerState>();
                         st->hostShortId = e.peerHostShortId;
+                        st->syncClock = e.syncClock;
+                        st->mediaOffsetUs = e.mediaOffsetUs;
+                        st->media = e.media;
+                        st->secureMedia = e.secureMedia;
                         st->sessionKey = e.sessionKey;
                         st->sysJitter.Reset(wired);
                         st->micJitter.Reset(wired);
@@ -5893,6 +5958,22 @@ namespace AudioMixer
 
             if (isMda2)
             {
+                int64_t const ingestMonoUs = NowHostMonoUs();
+                std::array<uint8_t, 100> response;
+                int const status = matchedPeer->syncClock
+                    ? md_media_receive(mediaClock.get(), matchedPeer->media.get(), pktBuf.data(),
+                        static_cast<size_t>(n), ingestMonoUs, response.data())
+                    : (md_media_packet(matchedPeer->media.get(), pktBuf.data(), static_cast<size_t>(n), 0u) == 0 ? 1 : -7);
+                if (status < 0)
+                {
+                    lastAuthDropPeerShortId.store(srcShortId, std::memory_order_relaxed);
+                    diagRxAuthDrops.fetch_add(1u, std::memory_order_release);
+                    continue;
+                }
+                if ((status & 2) != 0)
+                    ::sendto(recvSock, reinterpret_cast<char const*>(response.data()), static_cast<int>(response.size()),
+                        0, reinterpret_cast<sockaddr const*>(&from), fromLen);
+                if ((status & 1) == 0) continue;
                 if (IsRustBackendActive())
                 {
                     if (!firstSysRxCaptured.load(std::memory_order_relaxed))
@@ -5902,7 +5983,7 @@ namespace AudioMixer
                         firstSysRxCaptured.store(true, std::memory_order_release);
                     }
                     diagRxPackets.fetch_add(1u, std::memory_order_release);
-                    int64_t const ingestMonoUs = NowHostMonoUs();
+                    if (!matchedPeer->syncClock) MapMediaTimestamp(pktBuf.data(), matchedPeer->mediaOffsetUs, false, ingestMonoUs);
                     for (size_t i = 0; i < kMaxActiveRenderers; ++i)
                     {
                         RenderSlot* slot = renderSlots[i].get();
@@ -5957,6 +6038,11 @@ namespace AudioMixer
             uint64_t const nowUs = SteadyNowUs();
             if (hdr.streamKind == AudioStreamKind::HostSystemAudio && hdr.channels == 2u)
             {
+                if (matchedPeer->secureMedia)
+                {
+                    diagRxAuthDrops.fetch_add(1u, std::memory_order_release);
+                    continue;
+                }
                 if (!matchedPeer->sysJitter.PushPacket(hdr, payloadPtr, payloadLen, nowUs))
                 {
                     continue;
@@ -7993,6 +8079,16 @@ namespace AudioMixer
     {
         if (!m_impl) return;
         std::lock_guard<std::mutex> lock(m_impl->stateMutex);
+        if (m_impl->localSessionKey != sessionKey16)
+        {
+            for (auto& pair : m_impl->peerSessions)
+            {
+                auto& entry = pair.second;
+                if (entry.secureMedia)
+                    entry.media.reset(md_media_create(sessionKey16.data(), entry.sessionKey.data(),
+                        reinterpret_cast<uint8_t const*>(entry.peerPublicHex.data()), entry.peerPublicHex.size()), md_media_destroy);
+            }
+        }
         m_impl->localSessionKey = sessionKey16;
         m_impl->hasLocalSessionKey = true;
         m_impl->peerSessionsVersion.fetch_add(1u, std::memory_order_release);
@@ -8188,7 +8284,8 @@ namespace AudioMixer
         uint32_t peerHostShortId,
         std::string const& peerIp,
         uint16_t peerUdpPort,
-        std::array<uint8_t, kSessionKeyBytes> const& sessionKey16)
+        std::array<uint8_t, kSessionKeyBytes> const& sessionKey16,
+        std::string const& peerPublicHex, bool syncClock)
     {
         if (!m_impl || peerHostId.empty()) return;
 
@@ -8210,6 +8307,13 @@ namespace AudioMixer
             {
                 entry.subscribedUdpPort = entry.peerUdpPort;
             }
+            entry.syncClock = syncClock;
+            entry.secureMedia = !peerPublicHex.empty() && m_impl->IsRustBackendActive();
+            if (!entry.secureMedia) entry.media.reset();
+            else if (!entry.media || entry.sessionKey != sessionKey16 || entry.peerPublicHex != peerPublicHex)
+                entry.media.reset(md_media_create(m_impl->localSessionKey.data(), sessionKey16.data(),
+                    reinterpret_cast<uint8_t const*>(peerPublicHex.data()), peerPublicHex.size()), md_media_destroy);
+            entry.peerPublicHex = peerPublicHex;
             entry.sessionKey = sessionKey16;
 
 #ifdef _WIN32
@@ -8225,6 +8329,16 @@ namespace AudioMixer
             m_impl->SignalControlWakeWin32();
         }
 #endif
+    }
+
+    void AudioMixerEngine::UpdateMediaClock(std::string const& peerHostId, std::optional<int64_t> offsetUs)
+    {
+        if (!m_impl || peerHostId.empty()) return;
+        std::lock_guard<std::mutex> lock(m_impl->stateMutex);
+        auto it = m_impl->peerSessions.find(peerHostId);
+        if (it == m_impl->peerSessions.end() || it->second.mediaOffsetUs == offsetUs) return;
+        it->second.mediaOffsetUs = offsetUs;
+        m_impl->peerSessionsVersion.fetch_add(1u, std::memory_order_release);
     }
 
     void AudioMixerEngine::UpdatePeerEndpoint(

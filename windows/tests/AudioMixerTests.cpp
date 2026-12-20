@@ -2256,6 +2256,28 @@ namespace
     }
 
     // 37. 0x40 AudioSessionHello 防丢失 1-RTT 回握、requestReply 编解码、自愈冷却与 HasPeerSession 闭环
+    void TestMediaClockMapping()
+    {
+        using namespace AudioMixer;
+        std::array<uint8_t, 40> frame{};
+        for (int64_t delta : { 1234567890LL, -1234567890LL })
+        {
+            auto offset = MediaClockOffset("a", "z", "macos", true, delta);
+            EXPECT_TRUE(offset.has_value() && *offset == delta);
+            PeerProtocol::WriteBeInt64(frame.data() + 16, 5000000000LL);
+            PeerProtocol::WriteBe32(frame.data() + 24, 30000);
+            MapMediaTimestamp(frame.data(), offset, true);
+            EXPECT_EQ(PeerProtocol::ReadBeInt64(frame.data() + 16), 5000000000LL + delta);
+            MapMediaTimestamp(frame.data(), offset, false);
+            EXPECT_EQ(PeerProtocol::ReadBeInt64(frame.data() + 16), 5000000000LL);
+            EXPECT_EQ(PeerProtocol::ReadBe32(frame.data() + 24), 30000u);
+        }
+        EXPECT_EQ(MediaClockOffset("a", "z", "windows", true, 200).value(), 0);
+        MapMediaTimestamp(frame.data(), MediaClockOffset("a", "z", "macos", false, 0), false, 700);
+        EXPECT_EQ(PeerProtocol::ReadBeInt64(frame.data() + 16), 700);
+        EXPECT_EQ(PeerProtocol::ReadBe32(frame.data() + 24), 0u);
+    }
+
     void TestAudioSessionHelloAntiLossAndSelfHealPolicy()
     {
         // 1. JSON 编解码兼容：requestReply=false 不写冗余字段，requestReply=true 完整往返
@@ -2345,6 +2367,7 @@ int main()
     RunTest("RustAudioSyncBridgeBackendAndRtContext", TestRustAudioSyncBridgeBackendAndRtContext);
     RunTest("Mda1Tag64InteroperabilityContract", TestMda1Tag64InteroperabilityContract);
     RunTest("AudioMixerEngineRustBackendAndCalibrationApi", TestAudioMixerEngineRustBackendAndCalibrationApi);
+    RunTest("MediaClockMapping", TestMediaClockMapping);
     RunTest("AudioSessionHelloAntiLossAndSelfHealPolicy", TestAudioSessionHelloAntiLossAndSelfHealPolicy);
 
     std::cout << "Summary: " << g_passed << " passed, " << g_failed << " failed.\n";

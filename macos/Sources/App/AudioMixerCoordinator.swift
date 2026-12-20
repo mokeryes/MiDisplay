@@ -137,7 +137,6 @@ final class AudioMixerCoordinator: ObservableObject {
         var localHostFeedRings: [LockFreeAudioRingBuffer] = []
         var rustLocalRenderSlotMask: UInt32 = 0
         var rustRenderSlotsByPeerShortId: [UInt32: [UInt32]] = [:]
-        var anyPeerSupportsMda2: Bool = false
         var aecEnabled: Bool = false
         var remoteAecRefRing: LockFreeAudioRingBuffer?
         var remotePeerAecWeight: Float = 0.0
@@ -319,7 +318,8 @@ final class AudioMixerCoordinator: ObservableObject {
     private var peerShortIdByHostId: [String: UInt32] = [:]
     private var peerSessionKeyByHostId: [String: Data] = [:]
     private var peerSubscriptionByHostId: [String: AudioStreamSubscriptionPacket] = [:]
-    private var peerSupportsMda2ByHostId: [String: Bool] = [:]
+    private var mediaClockPeers = Set<String>()
+    private var peerMediaPublicHex: [String: String] = [:]
     private var lastAudioHelloSelfHealUptime: TimeInterval = 0
     private var probedHwLatencyUsByGlobalId: [String: UInt32] = [:]
     private var rustOutputSlotsByGlobalId: [String: UInt32] = [:]
@@ -610,7 +610,6 @@ final class AudioMixerCoordinator: ObservableObject {
         pumpBox.localHostFeedRings = []
         pumpBox.rustLocalRenderSlotMask = 0
         pumpBox.rustRenderSlotsByPeerShortId = [:]
-        pumpBox.anyPeerSupportsMda2 = false
         pumpBox.aecEnabled = false
         pumpBox.remoteAecRefRing = nil
         pumpBox.remotePeerAecWeight = 0.0
@@ -2768,7 +2767,6 @@ final class AudioMixerCoordinator: ObservableObject {
                 }
             }
         }
-        let anyPeerMda2 = peerSupportsMda2ByHostId.values.contains(true)
 
         pumpBox.lock.lock()
         pumpBox.sinks = activeSinks
@@ -2776,7 +2774,6 @@ final class AudioMixerCoordinator: ObservableObject {
         pumpBox.localHostFeedRings = localFeedRings
         pumpBox.rustLocalRenderSlotMask = localRenderSlotMask
         pumpBox.rustRenderSlotsByPeerShortId = slotsByPeerShort
-        pumpBox.anyPeerSupportsMda2 = anyPeerMda2
         if let bypass, let shouldAec {
             pumpBox.aecEnabled = (!bypass && shouldAec)
         }
@@ -3611,6 +3608,7 @@ final class AudioMixerCoordinator: ObservableObject {
         let frameSamples = AudioUdpMediaEngine.systemAudioFrameSamples // 240 frames = 5ms @ 48kHz
         let micChunkFrames = AudioUdpMediaEngine.systemAudioFrameSamples // 240 frames = 5ms mono slice
         var stereoBuf = [Float](repeating: 0.0, count: frameSamples * 2)
+        var packetLengths = [UInt16](repeating: 0, count: 64)
         var mda2ScratchBuf = [UInt8](repeating: 0, count: 16_384)
         var aecMonoScratch = [Float](repeating: 0.0, count: frameSamples)
         var remoteAecDrainScratch = [Float](repeating: 0.0, count: frameSamples * 2)
@@ -3626,7 +3624,6 @@ final class AudioMixerCoordinator: ObservableObject {
             let sinks = box.sinks
             let localHostFeedRings = box.localHostFeedRings
             let rustLocalRenderSlotMask = box.rustLocalRenderSlotMask
-            let anyPeerMda2 = box.anyPeerSupportsMda2
             let remoteAecRefRing = box.remoteAecRefRing
             let remotePeerAecWeight = box.remotePeerAecWeight
             let remoteLocalHostAecWeight = box.remoteLocalHostAecWeight
@@ -3639,28 +3636,20 @@ final class AudioMixerCoordinator: ObservableObject {
 
             if box.audioBackend == .rustSyncV3, let rt = box.rustRuntime {
                 if processTapCapture.isRunning {
-                    let bytesWritten = (try? rt.pumpLocalCaptureFanout(
-                        sourceSlot: RustAudioSyncRuntime.systemCaptureSlot,
-                        localRenderSlotMask: rustLocalRenderSlotMask,
-                        outMda2Buffer: &mda2ScratchBuf
-                    )) ?? 0
-                    if bytesWritten > 0 {
+                    if let datagrams = try? rt.pumpSystemDatagrams(localRenderSlotMask: rustLocalRenderSlotMask,
+                        scratch: &mda2ScratchBuf, lengths: &packetLengths), !datagrams.isEmpty {
                         didWork = true
-                        let datagrams = mda2ScratchBuf.withUnsafeBufferPointer { ptr in
-                            RustAudioSyncRuntime.splitMda2Datagrams(from: ptr, length: bytesWritten)
-                        }
-                        if anyPeerMda2 {
-                            _ = udpEngine.sendSystemMda2Datagrams(datagrams)
-                        }
+                        _ = udpEngine.sendSystemMda2Datagrams(datagrams)
+                        let needsLegacy = udpEngine.needsLegacySystemAudio
                         // Decode PCM16 payload for legacy MDA1 peers and/or cross-host AEC3 reference
-                        if !anyPeerMda2 || (aecOn && remoteLocalHostAecWeight > 1e-6) {
+                        if needsLegacy || (aecOn && remoteLocalHostAecWeight > 1e-6) {
                             for pkt in datagrams where pkt.count == 40 + frameSamples * 2 * 2 {
                                 let payload = pkt.subdata(in: 40..<pkt.count)
                                 if let decoded = try? AudioMediaWireCodec.decodeFloat32Samples(from: payload),
                                    decoded.count == frameSamples * 2 {
                                     stereoBuf = decoded
                                     readLocalTapFrame = true
-                                    if !anyPeerMda2 {
+                                    if needsLegacy {
                                         _ = udpEngine.sendSystemAudioFrame(interleavedStereo240: decoded)
                                     }
                                 }
@@ -3780,8 +3769,19 @@ final class AudioMixerCoordinator: ObservableObject {
 
     // MARK: Peer Control Protocol (0x40..0x46)
 
+    private func refreshPeerMediaKeys() {
+        for (id, short) in peerShortIdByHostId {
+            guard let key = peerSessionKeyByHostId[id], let publicHex = peerMediaPublicHex[id] else { continue }
+            let session = AudioUdpPeerSession(hostId: id, hostShortId: short, sessionKey: key,
+                                              isWiredLink: peerLink?.isWiredLink ?? true)
+            try? udpEngine.registerPeerSession(session, secureLocalKey: localSessionKey, peerPublicHex: publicHex, syncClock: mediaClockPeers.contains(id))
+        }
+        syncUdpSubscribersFromCachedSubscriptions()
+    }
+
     private func handlePeerConnected() {
         localSessionKey = Self.generateSessionKey()
+        refreshPeerMediaKeys()
         peerSessionGeneration &+= 1
         let myPeerGen = peerSessionGeneration
         let udp = udpEngine
@@ -3838,9 +3838,8 @@ final class AudioMixerCoordinator: ObservableObject {
             let bound = udpEngine.boundPort
             return bound > 0 ? bound : AudioUdpMediaEngine.defaultPort
         }()
-        let caps = audioBackend == .rustSyncV3
-            ? ["pcm16_5ms", "dtx", "aec3", "mda2"]
-            : ["pcm16_5ms", "dtx", "aec3"]
+        var caps = ["pcm16_5ms", "dtx", "aec3"]
+        if rustRuntime != nil, let cap = RustMediaSession.capability { caps.append(contentsOf: [cap, "m2-udp-v1"]) }
         let hello = AudioSessionHelloPacket(
             v: 1,
             hostId: localHostId,
@@ -3906,7 +3905,8 @@ final class AudioMixerCoordinator: ObservableObject {
         peerShortIdByHostId.removeAll()
         peerSessionKeyByHostId.removeAll()
         peerSubscriptionByHostId.removeAll()
-        peerSupportsMda2ByHostId.removeAll()
+        mediaClockPeers.removeAll()
+        peerMediaPublicHex.removeAll()
         remoteCatalogsByHostId.removeAll()
         lastAudioHelloSelfHealUptime = 0
         lastSentSubscriptionToPeer = nil
@@ -3936,7 +3936,7 @@ final class AudioMixerCoordinator: ObservableObject {
                 isWiredLink: isWired
             )
             do {
-                try udpEngine.registerPeerSession(session)
+                try udpEngine.registerPeerSession(session, secureLocalKey: localSessionKey, peerPublicHex: peerMediaPublicHex[session.hostId], syncClock: mediaClockPeers.contains(session.hostId))
             } catch {
                 AudioDiagnosticsLog.throttledWarn(key: "udp::reregisterPeer::\(hostId)") { suppressed in
                     let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
@@ -4014,8 +4014,12 @@ final class AudioMixerCoordinator: ObservableObject {
             peerUdpPortByHostId[hello.hostId] = hello.udpMediaPort
             peerShortIdByHostId[hello.hostId] = hello.hostShortId
             peerSessionKeyByHostId[hello.hostId] = keyData
-            peerSupportsMda2ByHostId[hello.hostId] = hello.capabilities.contains("mda2")
-            AudioDiagnosticsLog.info("ctrl rx 0x40 hello hostId=\(hello.hostId) shortId=\(hello.hostShortId) udpPort=\(hello.udpMediaPort) mda2=\(hello.capabilities.contains("mda2")) reqReply=\(hello.requestReply == true)")
+            let prefix = RustMediaSession.prefix
+            let cap = hello.capabilities.first { $0.hasPrefix(prefix) }
+            if hello.capabilities.contains("m2-udp-v1") { mediaClockPeers.insert(hello.hostId) }
+            else { mediaClockPeers.remove(hello.hostId) }
+            peerMediaPublicHex[hello.hostId] = rustRuntime == nil ? nil : cap.map { String($0.dropFirst(prefix.count)) }
+            AudioDiagnosticsLog.info("ctrl rx 0x40 hello hostId=\(hello.hostId) shortId=\(hello.hostShortId) udpPort=\(hello.udpMediaPort) mda2=\(peerMediaPublicHex[hello.hostId] != nil) reqReply=\(hello.requestReply == true)")
             let session = AudioUdpPeerSession(
                 hostId: hello.hostId,
                 hostShortId: hello.hostShortId,
@@ -4023,7 +4027,7 @@ final class AudioMixerCoordinator: ObservableObject {
                 isWiredLink: peerLink?.isWiredLink ?? true
             )
             do {
-                try udpEngine.registerPeerSession(session)
+                try udpEngine.registerPeerSession(session, secureLocalKey: localSessionKey, peerPublicHex: peerMediaPublicHex[session.hostId], syncClock: mediaClockPeers.contains(session.hostId))
                 AudioDiagnosticsLog.info("udpEngine registered peer session hostId=\(hello.hostId) shortId=\(hello.hostShortId) udpPort=\(hello.udpMediaPort)")
             } catch {
                 AudioDiagnosticsLog.warn("udpEngine registerPeerSession failed hostId=\(hello.hostId) err=\(AudioHalStatusFormatter.describeError(error))")

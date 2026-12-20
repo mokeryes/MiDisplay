@@ -1868,3 +1868,32 @@ public final class RustSynergyBridge: @unchecked Sendable {
         return Data(bytes: ptr, count: slice.len)
     }
 }
+
+// Deployed v2 packets use a different event/flag namespace from the v3 agent channel.
+enum RustNativeKvmBatch {
+    static func decode(_ data: Data) -> KvmInputBatch? {
+        withUnsafeTemporaryAllocation(of: MdV2Record.self, capacity: SoftKvmWireConstants.maxBatchEvents) { records in
+            var header = MdV2Batch()
+            let status = data.withUnsafeBytes { bytes in
+                md_kvm_decode_v2(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count,
+                                 &header, records.baseAddress, records.count)
+            }
+            guard status == 0, Int(header.count) <= records.count else { return nil }
+            let flags = KvmBatchFlags(rawValue: header.flags)
+            let timed = flags.contains(.hasTimingTrailer)
+            var events: [KvmInputEvent] = []
+            var offsets: [UInt32] = []
+            events.reserveCapacity(Int(header.count))
+            if timed { offsets.reserveCapacity(Int(header.count)) }
+            for i in 0..<Int(header.count) {
+                let r = records[i]
+                guard let kind = KvmInputEventKind(rawValue: r.kind) else { return nil }
+                events.append(.init(kind: kind, argU8: r.arg, code: r.code, valX: r.x, valY: r.y))
+                if timed { offsets.append(r.offset_us) }
+            }
+            let trailer = timed ? KvmInputTimingTrailer(baseUnifiedTsUs: header.base_us,
+                leaseStartUnifiedTsUs: header.lease_us, firstSourceSeq: header.first_seq, relOffsetUs: offsets) : nil
+            return KvmInputBatch(sessionId: header.session_id, flags: flags, events: events, timingTrailer: trailer)
+        }
+    }
+}

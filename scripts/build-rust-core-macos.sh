@@ -6,6 +6,10 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 CORE_RS_DIR="${ROOT_DIR}/core-rs"
 INCLUDE_DIR="${CORE_RS_DIR}/include"
 OUT_DIR="${ROOT_DIR}/build/rust-core"
+# Host-only tests may run while swiftc is linking the universal app.
+if [[ "${MIDISPLAY_RUST_HOST_ONLY:-0}" == "1" ]]; then
+  OUT_DIR="${ROOT_DIR}/build/rust-core-tests"
+fi
 OUT_LIB="${OUT_DIR}/libmidisplay_core.a"
 
 export MACOSX_DEPLOYMENT_TARGET=13.0

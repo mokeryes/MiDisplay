@@ -32,6 +32,35 @@ namespace AudioMixer
     inline constexpr uint16_t kDefaultFrameSamples5ms = 240;
     inline constexpr uint16_t kDefaultFrameSamples10ms = 480;
 
+    // The 0x35 clock uses QPC on Windows and continuous time on macOS.
+    // Use the existing canonical axis on the wire, and local time for the
+    // Rust renderer. Only translate before sealing or after authentication.
+    inline std::optional<int64_t> MediaClockOffset(
+        std::string_view localId, std::string_view peerId, std::string_view peerOs,
+        bool synchronized, int64_t peerMinusLocalUs) noexcept
+    {
+        if (peerOs.empty() || peerId.empty()) return std::nullopt;
+        if (PeerProtocol::PeerClockSync::IsLocalCanonicalTimelineAnchor(
+                "windows", peerOs, localId, peerId)) return 0;
+        if (!synchronized) return std::nullopt;
+        return peerMinusLocalUs;
+    }
+
+    inline void MapMediaTimestamp(uint8_t* packet, std::optional<int64_t> offset,
+                                  bool outbound, int64_t arrivalUs = 0) noexcept
+    {
+        // No common clock yet. Disable absolute PTS priming until warmup.
+        if (!offset)
+        {
+            PeerProtocol::WriteBe32(packet + 24, 0);
+            if (!outbound) PeerProtocol::WriteBeInt64(packet + 16, arrivalUs);
+            return;
+        }
+        auto const ts = PeerProtocol::ReadBe64(packet + 16);
+        auto const delta = static_cast<uint64_t>(*offset);
+        PeerProtocol::WriteBe64(packet + 16, outbound ? ts + delta : ts - delta);
+    }
+
     inline constexpr int kDefaultMicRestoreVolume = 70;
     inline constexpr int kDefaultHostRestoreVolume = 60;
     inline constexpr int kDefaultOutputRestoreVolume = 40;

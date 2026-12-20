@@ -1,4 +1,5 @@
 #pragma once
+#include "../core-rs/include/midisplay_core.h"
 
 // MiDisplay Wave 3 统一剪贴板与无限大小索引式文件/文件夹流式传输核心（纯 C++20，零 Win32 依赖）。
 // 严格对齐 synergy_clipboard_file_contract_v1.md（0x20..0x2A）：
@@ -235,6 +236,8 @@ namespace ClipboardSync
         uint16_t streamId{ 0 };
         std::string targetOs{ "windows" };
 
+        int fileChunkVersion{ 2 };
+
         bool operator==(FilePullRequestPayload const&) const = default;
     };
 
@@ -246,6 +249,8 @@ namespace ClipboardSync
         bool manifestFinal{ true };
         int totalFiles{ 0 };
         uint64_t totalBytes{ 0 };
+
+        int fileChunkVersion{ 2 };
 
         bool operator==(FileStreamManifestPayload const&) const = default;
     };
@@ -437,6 +442,7 @@ namespace ClipboardSync
     inline std::string SerializeFilePullRequest(FilePullRequestPayload const& pkt)
     {
         PeerProtocol::Json::Object obj;
+        if (pkt.fileChunkVersion == 3) obj["fileChunkVersion"] = 3;
         obj["transferId"] = pkt.transferId;
         obj["token"] = pkt.token;
         obj["streamId"] = static_cast<int>(pkt.streamId);
@@ -449,6 +455,7 @@ namespace ClipboardSync
         auto root = PeerProtocol::Json::Parse(json);
         if (!root || !root->IsObject()) return std::nullopt;
         FilePullRequestPayload out{};
+        if (auto const* p = root->Get("fileChunkVersion"); p && p->AsInt64() == 3) out.fileChunkVersion = 3;
         if (auto const* p = root->Get("transferId")) out.transferId = p->AsString();
         if (auto const* p = root->Get("token")) out.token = p->AsString();
         if (auto const* p = root->Get("streamId")) out.streamId = static_cast<uint16_t>(p->AsInt64());
@@ -461,6 +468,7 @@ namespace ClipboardSync
     inline std::string SerializeFileStreamManifest(FileStreamManifestPayload const& pkt)
     {
         PeerProtocol::Json::Object obj;
+        if (pkt.fileChunkVersion == 3) obj["fileChunkVersion"] = 3;
         obj["transferId"] = pkt.transferId;
         obj["ok"] = pkt.ok;
         obj["error"] = pkt.error;
@@ -475,6 +483,7 @@ namespace ClipboardSync
         auto root = PeerProtocol::Json::Parse(json);
         if (!root || !root->IsObject()) return std::nullopt;
         FileStreamManifestPayload out{};
+        if (auto const* p = root->Get("fileChunkVersion"); p && p->AsInt64() == 3) out.fileChunkVersion = 3;
         if (auto const* p = root->Get("transferId")) out.transferId = p->AsString();
         if (auto const* p = root->Get("ok")) out.ok = p->AsBool();
         if (auto const* p = root->Get("error")) out.error = p->AsString();
@@ -2229,9 +2238,15 @@ namespace ClipboardSync
             transferEnd.sha256 = "";
             transferEnd.totalBytes = result.bytesSent;
             transferEnd.totalFiles = result.filesSent;
-            emitJsonWithPauseRetry(
+            auto const status = emitJsonWithPauseRetry(
                 PeerProtocol::PeerMessageType::FileStreamEnd,
                 SerializeFileStreamEnd(transferEnd));
+            if (result.ok && status != EmitStatus::Ok)
+            {
+                result.ok = false;
+                result.cancelled = status == EmitStatus::Cancelled;
+                result.error = "emit_transfer_end_failed";
+            }
         }
 
         return result;
@@ -2302,6 +2317,7 @@ namespace ClipboardSync
                 FailAndCleanup(manifest.error.empty() ? "source_error" : manifest.error);
                 return false;
             }
+            m_receivedManifest = true;
             m_manifestFinal = manifest.manifestFinal;
             m_totalFiles = manifest.totalFiles;
             m_totalBytes = manifest.totalBytes;
@@ -2442,7 +2458,8 @@ namespace ClipboardSync
             uint32_t entryId = 0;
             uint8_t const* data = nullptr;
             size_t dataLen = 0;
-            if (!DecodeFileChunkData(payload, len, entryId, data, dataLen) || entryId != m_activeEntryId)
+            if (!DecodeFileChunkData(payload, len, entryId, data, dataLen) || entryId != m_activeEntryId
+                || !md_transfer_accept_chunk(m_activeWrittenBytes, dataLen, m_activeExpectedBytes))
             {
                 FailAndCleanup("invalid_chunk_frame");
                 return false;
@@ -2478,7 +2495,7 @@ namespace ClipboardSync
                 m_openFile.close();
                 m_hasOpenFile = false;
 
-                if (!streamOk || !end.ok)
+                if (!streamOk || !end.ok || m_openFile.fail() || end.totalBytes != m_activeWrittenBytes || m_activeWrittenBytes != m_activeExpectedBytes)
                 {
                     FailAndCleanup("file_transfer_not_ok");
                     return false;
@@ -2509,7 +2526,9 @@ namespace ClipboardSync
 
             if (end.scope == "transfer")
             {
-                if (m_hasOpenFile || !end.ok)
+                if (m_hasOpenFile || !end.ok || !m_receivedManifest ||
+                    !md_transfer_validate_end(m_bytesDone, m_filesDone, end.totalBytes, end.totalFiles,
+                        m_totalBytes, m_totalFiles, m_manifestFinal))
                 {
                     FailAndCleanup(end.ok ? "unclosed_file_on_transfer_end" : "source_transfer_failed");
                     return false;
@@ -2809,6 +2828,7 @@ namespace ClipboardSync
         std::mutex* m_destRenameMutex{ nullptr };
         LogCallback m_onLog;
 
+        bool m_receivedManifest{ false };
         bool m_manifestFinal{ false };
         int m_totalFiles{ 0 };
         int m_filesDone{ 0 };

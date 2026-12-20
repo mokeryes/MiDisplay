@@ -90,6 +90,20 @@ public func runRustSynergyBridgeTests() {
 
     print("RustSynergyBridge:")
 
+    check("Rust v2 解码保持键鼠、交换修饰键、时间尾部与心跳语义") {
+        let trailer = KvmInputTimingTrailer(baseUnifiedTsUs: 1000, leaseStartUnifiedTsUs: 900,
+                                            firstSourceSeq: 41, relOffsetUs: [0, 1, 2, 3])
+        let batch = KvmInputBatch(sessionId: 7, flags: [.swapCmdCtrl, .crossingArmedOnRemote],
+            events: [.mouseMove(dx: -12, dy: 20), .mouseButton(.left, isDown: true),
+                     .mouseWheel(dx: 0, dy: -1, isContinuous: true), .key(hidUsage: 4, isDown: true)],
+            timingTrailer: trailer)
+        let bytes = try KvmInputBatchCodec.encode(batch)
+        try rsExpect(RustNativeKvmBatch.decode(bytes) == batch, "native v2 parity")
+        try rsExpect(RustNativeKvmBatch.decode(bytes.dropLast()) == nil, "truncated timing")
+        let keepalive = KvmInputBatch(sessionId: 7, flags: [.keepalive])
+        try rsExpect(RustNativeKvmBatch.decode(try KvmInputBatchCodec.encode(keepalive)) == keepalive, "keepalive")
+    }
+
     check("KvmEngineBackend 默认 .rustCoreV3、环境变量覆盖与 UserDefaults 持久化") {
         let suiteName = "com.midisplay.test.kvmBackend.\(UUID().uuidString)"
         guard let defaults = UserDefaults(suiteName: suiteName) else {

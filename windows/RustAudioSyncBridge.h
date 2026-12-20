@@ -42,9 +42,18 @@
 #include <cstdlib>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace AudioMixer
 {
+    inline std::string MediaPeerPublicHex(std::vector<std::string> const& caps)
+    {
+        constexpr std::string_view prefix{ "mda2-aead-v1:" };
+        for (auto const& cap : caps)
+            if (cap.compare(0, prefix.size(), prefix) == 0) return cap.substr(prefix.size());
+        return {};
+    }
+
     inline constexpr uint64_t kCapAudioCodecOpus = (1ull << 8);
 
 #ifndef MIDISPLAY_AUDIO_ENGINE_BACKEND_DEFINED

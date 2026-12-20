@@ -48,6 +48,15 @@
 
 namespace ClipboardAndFileSync
 {
+    inline bool TransformRustFileChunk(std::vector<uint8_t> const& src, bool decode, std::vector<uint8_t>& out)
+    {
+        if (src.size() > 262144u + 41u) return false;
+        out.resize(decode ? 262144u + 4u : src.size() + 37u);
+        size_t const n = md_file_chunk_v3(src.data(), src.size(), out.data(), out.size(), decode ? 1u : 0u);
+        out.resize(n);
+        return n != 0;
+    }
+
     inline constexpr uint64_t kCapClipboardTextImage = (1ull << 9);
     inline constexpr uint64_t kCapFilePullStream = (1ull << 10);
     inline constexpr uint64_t kCapCrossScreenDrag = (1ull << 11);

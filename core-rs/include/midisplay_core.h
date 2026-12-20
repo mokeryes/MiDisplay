@@ -202,6 +202,10 @@ typedef struct MdAudioRenderContext MdAudioRenderContext;
  */
 typedef struct MdCoreRuntime MdCoreRuntime;
 
+typedef struct MdMediaClock MdMediaClock;
+
+typedef struct MdMediaSession MdMediaSession;
+
 /**
  * Core runtime initialization configuration (pointers borrowed for duration of `md_core_create`).
  */
@@ -371,6 +375,24 @@ typedef struct {
   const uint8_t *payload_ptr;
   size_t payload_len;
 } MdIntent;
+
+typedef struct {
+  int64_t base_us;
+  int64_t lease_us;
+  uint32_t first_seq;
+  uint32_t session_id;
+  uint16_t flags;
+  uint16_t count;
+} MdV2Batch;
+
+typedef struct {
+  uint8_t kind;
+  uint8_t arg;
+  uint16_t code;
+  int32_t x;
+  int32_t y;
+  uint32_t offset_us;
+} MdV2Record;
 
 #ifdef __cplusplus
 extern "C" {
@@ -1195,6 +1217,145 @@ MdStatus md_agent_verify_audit_jsonl(MdCoreRuntime *handle,
                                      const uint8_t *jsonl_ptr,
                                      size_t jsonl_len,
                                      uint32_t *out_valid_count);
+
+/**
+ * Decode the native v2 0x32 layout, distinct from the v3 agent format.
+ * # Safety
+ * Input is readable for len bytes. Header and records are nonoverlapping
+ * writable storage for one header and capacity records, disjoint from input.
+ */
+int32_t md_kvm_decode_v2(const uint8_t *data,
+                         size_t len,
+                         MdV2Batch *header,
+                         MdV2Record *records,
+                         size_t capacity);
+
+uint32_t md_media_next_sequence(void);
+
+/**
+ * # Safety
+ * Write the 32-byte public key to a caller-owned buffer.
+ */
+int32_t md_media_public_key(uint8_t *out);
+
+/**
+ * # Safety
+ * Each salt must point to 16 readable bytes, public_hex to 64 ASCII hex bytes.
+ * Retain this session across
+ * duplicate hellos and destroy only after the last packet operation.
+ */
+MdMediaSession *md_media_create(const uint8_t *local,
+                                const uint8_t *peer,
+                                const uint8_t *public_hex,
+                                size_t hex_len);
+
+/**
+ * # Safety
+ * Null or a live session returned by md_media_create, consumed exactly once.
+ */
+void md_media_destroy(MdMediaSession *session);
+
+/**
+ * # Safety
+ * Session must be live, frame exclusively writable for len bytes.
+ * Pass a fresh md_media_next_sequence() for sealing, zero for opening.
+ * Failure means discard the entire buffer.
+ */
+int32_t md_media_packet(const MdMediaSession *session,
+                        uint8_t *frame,
+                        size_t len,
+                        uint32_t sequence);
+
+/**
+ * One clock for every UDP receiver, shared across its sources, single thread only.
+ * # Safety
+ * id must point to a readable 36-byte canonical host UUID.
+ */
+MdMediaClock *md_media_clock_create(const uint8_t *id, uint32_t short_id, uint8_t os_tier);
+
+/**
+ * # Safety
+ * Null or exclusively owned live clock, consumed exactly once.
+ */
+void md_media_clock_destroy(MdMediaClock *clock);
+
+/**
+ * Opens one authenticated M2-capable datagram. Negative: discard. Bit 0:
+ * render frame, bit 1: send the 100-byte response to the datagram source.
+ * # Safety
+ * Session must be live, clock exclusively owned. frame (len bytes) and
+ * response (100 bytes) must be writable, disjoint, and exclusive.
+ */
+int32_t md_media_receive(MdMediaClock *clock,
+                         const MdMediaSession *session,
+                         uint8_t *frame,
+                         size_t len,
+                         int64_t arrival,
+                         uint8_t *response);
+
+/**
+ * Transform a complete 0x28 frame. Returns 0 on any error. No raw fallback.
+ * # Safety
+ * Input and output must be valid non-overlapping buffers of the declared sizes.
+ */
+size_t md_file_chunk_v3(const uint8_t *input,
+                        size_t len,
+                        uint8_t *output,
+                        size_t cap,
+                        uint8_t decode);
+
+/**
+ * State and event values are documented in ABI_NOTES. Zero rejects the event.
+ */
+uint8_t md_transfer_step(uint8_t current, uint8_t event);
+
+int32_t md_kvm_precedence(int64_t a,
+                          int64_t b,
+                          uint32_t seq_a,
+                          uint32_t seq_b,
+                          int64_t epsilon,
+                          uint8_t same,
+                          uint8_t priority);
+
+int64_t md_kvm_effective_time(int64_t ts, int64_t epsilon, uint8_t priority);
+
+uint8_t md_kvm_idle(int64_t now, int64_t last, uint8_t buttons);
+
+/**
+ * 0 ignore idle, 1 acquire, 2 renew, 3 preempt, 4 swallow, 5 swallow and reconcile.
+ */
+uint8_t md_kvm_lease(int64_t now,
+                     int64_t last,
+                     int64_t acquired,
+                     int64_t race,
+                     uint8_t buttons,
+                     uint8_t occupied,
+                     uint8_t same,
+                     uint8_t physical,
+                     uint8_t before);
+
+int64_t md_kvm_race_us(int64_t rtt);
+
+int64_t md_kvm_hold_us(int64_t rtt);
+
+uint8_t md_kvm_source_active(int64_t now, int64_t last);
+
+uint8_t md_kvm_ready(int64_t now, int64_t enqueued, int64_t rtt, size_t depth, uint8_t overtaken);
+
+/**
+ * Bit 0: resulting OS state. Bit 1: inject edge.
+ */
+uint8_t md_kvm_key(uint16_t usage, uint8_t down, uint8_t other, uint8_t in_os, uint8_t native);
+
+uint8_t md_transfer_validate_end(uint64_t done,
+                                 int64_t files,
+                                 uint64_t end,
+                                 int64_t end_files,
+                                 uint64_t manifest,
+                                 int64_t manifest_files,
+                                 uint8_t finalized);
+
+uint8_t md_transfer_accept_chunk(uint64_t done, uint64_t len, uint64_t size);
 
 #ifdef __cplusplus
 }  // extern "C"

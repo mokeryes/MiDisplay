@@ -3264,3 +3264,73 @@ mod tests {
         }
     }
 }
+
+mod media;
+pub use media::*;
+mod file_chunk;
+pub use file_chunk::*;
+
+#[repr(C)]
+pub struct MdV2Batch {
+    pub base_us: i64,
+    pub lease_us: i64,
+    pub first_seq: u32,
+    pub session_id: u32,
+    pub flags: u16,
+    pub count: u16,
+}
+
+#[repr(C)]
+pub struct MdV2Record {
+    pub kind: u8,
+    pub arg: u8,
+    pub code: u16,
+    pub x: i32,
+    pub y: i32,
+    pub offset_us: u32,
+}
+
+/// Decode the native v2 0x32 layout, distinct from the v3 agent format.
+/// # Safety
+/// Input is readable for len bytes. Header and records are nonoverlapping
+/// writable storage for one header and capacity records, disjoint from input.
+#[no_mangle]
+pub unsafe extern "C" fn md_kvm_decode_v2(
+    data: *const u8,
+    len: usize,
+    header: *mut MdV2Batch,
+    records: *mut MdV2Record,
+    capacity: usize,
+) -> i32 {
+    if data.is_null() || header.is_null() || records.is_null() || len > 28 + 128 * 16 {
+        return -1;
+    }
+    std::panic::catch_unwind(|| {
+        // SAFETY: checked non-null and bounded; caller supplies readable bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+        let Some(batch) = midisplay_runtime::kvm_v2::Batch::parse(bytes) else {
+            return -7;
+        };
+        if batch.count > capacity {
+            return -3;
+        }
+        // SAFETY: output capacity checked against validated event count.
+        unsafe {
+            for (i, (kind, arg, code, x, y, offset_us)) in batch.records().enumerate() {
+                records.add(i).write(MdV2Record { kind, arg, code, x, y, offset_us });
+            }
+            header.write(MdV2Batch {
+                base_us: batch.base,
+                lease_us: batch.lease,
+                first_seq: batch.seq,
+                session_id: batch.session,
+                flags: batch.flags,
+                count: batch.count as u16,
+            });
+        }
+        0
+    }).unwrap_or(-99)
+}
+
+mod native_state;
+pub use native_state::*;
