@@ -25,6 +25,8 @@ public:
         std::function<bool(std::string const& ip, uint16_t ctrlPort)> connectPeerIp;
         // L09: Jump to Control Center Layout page while preserving Peer Return-to-Source.
         std::function<void()> openLayoutFromPeer;
+        // N02: Authoritative monotonic steady_clock arrival timestamp (ms) recorded by App.
+        std::function<int64_t()> getPendingTrustReceivedAtMs;
     };
 
     UIP4PeerPage(

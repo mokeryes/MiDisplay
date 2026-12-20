@@ -45,6 +45,8 @@ public:
         std::function<bool(std::string const& ip, uint16_t ctrlPort)> connectPeerIp;
         // P4b M5: TransferActionGuard-protected per-task transfer actions.
         UIP4TransferActionBridge transferBridge;
+        std::function<bool()> getKvmEmergencyReclaimed;
+        std::function<int64_t()> getPendingTrustReceivedAtMs;
         std::function<bool(UITransition::Page)> isPageMigrated;
         std::function<bool()> canGoBack;
         std::function<bool()> canGoForward;

@@ -8,6 +8,7 @@
 // Compiles & passes under:
 //   clang++ -std=c++20 -Wall -Wextra -Werror -I windows windows/tests/UIP4LinkKvmTransferTests.cpp
 
+#include "TransferCapsuleHud.h"
 #include "UIP3ShellModel.h"
 #include "UIP4LinkKvmTransferModel.h"
 
@@ -286,6 +287,19 @@ namespace
         REQUIRE(!req.CanApprove(6000));
         REQUIRE(req.RequestApprove(6000) == TrustDecisionAction::NoAction);
         REQUIRE(req.RequestReject() == TrustDecisionAction::Reject);
+
+        // N02 default 60s TTL measured strictly from authoritative arrival time
+        // (simulating user opening Page::Peer 45s or 60s after App received the request)
+        int64_t const arrivalMs = 100000;
+        auto reqDefaultTtl = PendingTrustRequestModel::FromSnapshot(*snap, arrivalMs);
+        REQUIRE(reqDefaultTtl.receivedAtMs == arrivalMs);
+        REQUIRE(reqDefaultTtl.expiresAtMs == arrivalMs + kDefaultTrustRequestTtlMs);
+        REQUIRE(reqDefaultTtl.CanApprove(arrivalMs + 45000));
+        REQUIRE(!reqDefaultTtl.IsExpired(arrivalMs + kDefaultTrustRequestTtlMs - 1));
+        REQUIRE(reqDefaultTtl.CanApprove(arrivalMs + kDefaultTrustRequestTtlMs - 1));
+        REQUIRE(reqDefaultTtl.IsExpired(arrivalMs + kDefaultTrustRequestTtlMs));
+        REQUIRE(!reqDefaultTtl.CanApprove(arrivalMs + kDefaultTrustRequestTtlMs));
+        REQUIRE(reqDefaultTtl.RequestApprove(arrivalMs + kDefaultTrustRequestTtlMs) == TrustDecisionAction::NoAction);
     }
 
     // =========================================================================
@@ -658,6 +672,114 @@ namespace
         REQUIRE(multi.visibleRows[2].slotId == 1u);
         REQUIRE(!TransferQueueSummary::OnCapsuleWindowClosed());
     }
+
+    // =========================================================================
+    // 7. TransferCapsuleHud Layout: Preparing/Verifying Pause Ban & Identity Lock
+    // =========================================================================
+    void TestTransferCapsuleLayoutGuards()
+    {
+        using namespace TransferHud;
+
+        CapsuleModel preparing{};
+        preparing.visible = true;
+        preparing.slotId = 10u;
+        preparing.peerHostId = L"mac-studio";
+        preparing.hostGeneration = 3u;
+        preparing.direction = Direction::Receiving;
+        preparing.phase = Phase::Running;
+        preparing.manifestFinal = false;
+        preparing.totalBytes = 0u;
+        preparing.bytesDone = 0u;
+
+        CapsuleModel verifying{};
+        verifying.visible = true;
+        verifying.slotId = 11u;
+        verifying.peerHostId = L"mac-studio";
+        verifying.hostGeneration = 3u;
+        verifying.direction = Direction::Receiving;
+        verifying.phase = Phase::Running;
+        verifying.manifestFinal = true;
+        verifying.totalBytes = 4096u;
+        verifying.bytesDone = 4096u;
+        verifying.percent = 100;
+
+        CapsuleModel running{};
+        running.visible = true;
+        running.slotId = 12u;
+        running.peerHostId = L"mac-studio";
+        running.hostGeneration = 3u;
+        running.direction = Direction::Sending;
+        running.phase = Phase::Running;
+        running.manifestFinal = true;
+        running.totalBytes = 4096u;
+        running.bytesDone = 2048u;
+        running.percent = 50;
+
+        CapsuleModel paused{};
+        paused.visible = true;
+        paused.slotId = 13u;
+        paused.peerHostId = L"win-laptop";
+        paused.hostGeneration = 4u;
+        paused.direction = Direction::Receiving;
+        paused.phase = Phase::Paused;
+        paused.manifestFinal = false;
+        paused.totalBytes = 0u;
+        paused.bytesDone = 0u;
+
+        CapsuleModel completed{};
+        completed.visible = true;
+        completed.slotId = 14u;
+        completed.peerHostId = L"mac-studio";
+        completed.hostGeneration = 3u;
+        completed.direction = Direction::Receiving;
+        completed.phase = Phase::Completed;
+        completed.manifestFinal = true;
+        completed.totalBytes = 4096u;
+        completed.bytesDone = 4096u;
+
+        REQUIRE(IsPreparing(preparing));
+        REQUIRE(!IsVerifying(preparing));
+        REQUIRE(!IsPreparing(verifying));
+        REQUIRE(IsVerifying(verifying));
+        REQUIRE(!IsPreparing(running));
+        REQUIRE(!IsVerifying(running));
+
+        // 1. Preparing & Verifying MUST NOT generate pauseResumeBtnRect or actionBtnRect
+        auto prepVerifyLayout = ComputeStackLayout({preparing, verifying, running}, 1.0);
+        REQUIRE(prepVerifyLayout.visibleCount == 3);
+        REQUIRE(prepVerifyLayout.rows[0].slotId == 10u);
+        REQUIRE(prepVerifyLayout.rows[0].peerHostId == L"mac-studio");
+        REQUIRE(prepVerifyLayout.rows[0].hostGeneration == 3u);
+        REQUIRE(prepVerifyLayout.rows[0].pauseResumeBtnRect.Empty());
+        REQUIRE(prepVerifyLayout.rows[0].actionBtnRect.Empty());
+        REQUIRE(!prepVerifyLayout.rows[0].cancelOrDismissBtnRect.Empty());
+
+        REQUIRE(prepVerifyLayout.rows[1].slotId == 11u);
+        REQUIRE(prepVerifyLayout.rows[1].peerHostId == L"mac-studio");
+        REQUIRE(prepVerifyLayout.rows[1].hostGeneration == 3u);
+        REQUIRE(prepVerifyLayout.rows[1].pauseResumeBtnRect.Empty());
+        REQUIRE(prepVerifyLayout.rows[1].actionBtnRect.Empty());
+        REQUIRE(!prepVerifyLayout.rows[1].cancelOrDismissBtnRect.Empty());
+
+        // True Running MUST generate pauseResumeBtnRect
+        REQUIRE(prepVerifyLayout.rows[2].slotId == 12u);
+        REQUIRE(!prepVerifyLayout.rows[2].pauseResumeBtnRect.Empty());
+        REQUIRE(prepVerifyLayout.rows[2].actionBtnRect.Empty());
+
+        // 2. Paused MUST generate pauseResumeBtnRect (even if manifest not yet final)
+        //    and Completed Receiving MUST generate actionBtnRect (not pauseResumeBtnRect)
+        auto pausedDoneLayout = ComputeStackLayout({paused, completed}, 1.0);
+        REQUIRE(pausedDoneLayout.visibleCount == 2);
+        REQUIRE(pausedDoneLayout.rows[0].slotId == 13u);
+        REQUIRE(pausedDoneLayout.rows[0].peerHostId == L"win-laptop");
+        REQUIRE(pausedDoneLayout.rows[0].hostGeneration == 4u);
+        REQUIRE(!pausedDoneLayout.rows[0].pauseResumeBtnRect.Empty());
+        REQUIRE(pausedDoneLayout.rows[0].actionBtnRect.Empty());
+
+        REQUIRE(pausedDoneLayout.rows[1].slotId == 14u);
+        REQUIRE(pausedDoneLayout.rows[1].pauseResumeBtnRect.Empty());
+        REQUIRE(!pausedDoneLayout.rows[1].actionBtnRect.Empty());
+    }
 } // namespace
 
 int main()
@@ -668,6 +790,7 @@ int main()
     TestM3UnpairRelayAndFirewall();
     TestM4KvmAndEmergencyReclaim();
     TestM5ClipboardAndTransfers();
+    TestTransferCapsuleLayoutGuards();
     std::cout << "UIP4LinkKvmTransfer C++20 tests passed (" << g_checks << " checks)\n";
     return 0;
 }

@@ -42,6 +42,7 @@ public:
             uint32_t slotId,
             std::wstring const& peerHostId,
             uint64_t hostGeneration)> performTransferAction;
+        std::function<bool()> getKvmEmergencyReclaimed;
     };
 
     UIP3QuickPanel(

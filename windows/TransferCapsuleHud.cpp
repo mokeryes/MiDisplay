@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <utility>
 
 #ifdef _WIN32
 
@@ -236,6 +237,7 @@ namespace TransferHud
     {
         m_visible = false;
         m_hover = {};
+        m_pressedHit = {};
         m_layout = {};
         if (m_hwnd && IsWindowVisible(m_hwnd) != FALSE)
         {
@@ -513,14 +515,50 @@ namespace TransferHud
             }
             return 0;
 
+        case WM_CAPTURECHANGED:
+        case WM_CANCELMODE:
+            m_pressedHit = {};
+            return 0;
+
+        case WM_LBUTTONDOWN:
+        {
+            int cx = GET_X_LPARAM(lParam);
+            int cy = GET_Y_LPARAM(lParam);
+            HitResult hit = HitTestClient(cx, cy);
+            m_pressedHit = {};
+            if (hit.part == HoverPart::OverflowFooter)
+            {
+                m_pressedHit.part = hit.part;
+            }
+            else if (hit.part != HoverPart::None
+                && hit.rowIndex >= 0
+                && hit.rowIndex < static_cast<int>(m_layout.rows.size()))
+            {
+                auto const& row = m_layout.rows[static_cast<size_t>(hit.rowIndex)];
+                m_pressedHit.part = hit.part;
+                m_pressedHit.slotId = row.slotId;
+                m_pressedHit.peerHostId = row.peerHostId;
+                m_pressedHit.hostGeneration = row.hostGeneration;
+            }
+            return 0;
+        }
+
         case WM_LBUTTONUP:
         {
+            PressedHit const pressed = std::exchange(m_pressedHit, PressedHit{});
+            if (pressed.part == HitPart::None)
+            {
+                return 0;
+            }
             int cx = GET_X_LPARAM(lParam);
             int cy = GET_Y_LPARAM(lParam);
             HitResult hit = HitTestClient(cx, cy);
             if (hit.part == HoverPart::OverflowFooter)
             {
-                if (OnOpenMainWindow) OnOpenMainWindow();
+                if (pressed.part == HitPart::OverflowFooter && OnOpenMainWindow)
+                {
+                    OnOpenMainWindow();
+                }
                 return 0;
             }
             if (hit.rowIndex < 0 || hit.rowIndex >= static_cast<int>(m_layout.rows.size()))
@@ -529,17 +567,45 @@ namespace TransferHud
             }
 
             RowLayout const row = m_layout.rows[static_cast<size_t>(hit.rowIndex)];
+            PressedHit const released{ hit.part, row.slotId, row.peerHostId, row.hostGeneration };
+            if (released != pressed)
+            {
+                return 0;
+            }
+
+            ActionTarget const target{ row.slotId, row.peerHostId, row.hostGeneration };
             bool const isSingleRow = (m_layout.totalCount <= 1);
+
+            auto firePause = [&] {
+                if (OnPauseGuarded) OnPauseGuarded(target);
+                else if (OnPause) OnPause(row.slotId);
+            };
+            auto fireResume = [&] {
+                if (OnResumeGuarded) OnResumeGuarded(target);
+                else if (OnResume) OnResume(row.slotId);
+            };
+            auto fireCancel = [&] {
+                if (OnCancelGuarded) OnCancelGuarded(target);
+                else if (OnCancel) OnCancel(row.slotId);
+            };
+            auto fireDismiss = [&] {
+                if (OnDismissGuarded) OnDismissGuarded(target);
+                else if (OnDismiss) OnDismiss(row.slotId);
+            };
+            auto fireOpenFolder = [&] {
+                if (OnOpenFolderGuarded) OnOpenFolderGuarded(target, row.item.firstPath, row.item.destDir);
+                else if (OnOpenFolder) OnOpenFolder(row.slotId, row.item.firstPath, row.item.destDir);
+            };
 
             if (hit.part == HoverPart::PauseResume)
             {
-                if (row.phase == Phase::Running)
+                if (row.phase == Phase::Running && !IsPreparing(row.item) && !IsVerifying(row.item))
                 {
-                    if (OnPause) OnPause(row.slotId);
+                    firePause();
                 }
                 else if (row.phase == Phase::Paused)
                 {
-                    if (OnResume) OnResume(row.slotId);
+                    fireResume();
                 }
                 return 0;
             }
@@ -547,20 +613,23 @@ namespace TransferHud
             {
                 if (row.phase == Phase::Running || row.phase == Phase::Paused)
                 {
-                    if (OnCancel) OnCancel(row.slotId);
+                    fireCancel();
                 }
                 else
                 {
-                    if (OnDismiss) OnDismiss(row.slotId);
+                    fireDismiss();
                     if (isSingleRow) HideImmediately();
                 }
                 return 0;
             }
             if (hit.part == HoverPart::Action)
             {
-                if (OnOpenFolder) OnOpenFolder(row.slotId, row.item.firstPath, row.item.destDir);
-                if (OnDismiss) OnDismiss(row.slotId);
-                if (isSingleRow) HideImmediately();
+                if (row.phase == Phase::Completed && row.direction == Direction::Receiving)
+                {
+                    fireOpenFolder();
+                    fireDismiss();
+                    if (isSingleRow) HideImmediately();
+                }
                 return 0;
             }
             if (hit.part == HoverPart::RowBody)
@@ -571,13 +640,13 @@ namespace TransferHud
                 }
                 if (row.phase == Phase::Completed && row.direction == Direction::Receiving)
                 {
-                    if (OnOpenFolder) OnOpenFolder(row.slotId, row.item.firstPath, row.item.destDir);
-                    if (OnDismiss) OnDismiss(row.slotId);
+                    fireOpenFolder();
+                    fireDismiss();
                     if (isSingleRow) HideImmediately();
                 }
                 else
                 {
-                    if (OnDismiss) OnDismiss(row.slotId);
+                    fireDismiss();
                     if (isSingleRow) HideImmediately();
                 }
                 return 0;
@@ -869,7 +938,27 @@ namespace TransferHud
                 }
             }
 
-            std::wstring footerText = L"+" + std::to_wstring(m_layout.overflowCount) + L" 项传输中，点击面板查看全部";
+            bool hasRunning = false;
+            bool hasPaused = false;
+            for (auto const& item : m_items)
+            {
+                if (!item.visible || !IsDisplayablePhase(item.phase)) continue;
+                if (item.phase == Phase::Running) hasRunning = true;
+                else if (item.phase == Phase::Paused) hasPaused = true;
+            }
+            std::wstring footerText;
+            if (hasRunning)
+            {
+                footerText = L"+" + std::to_wstring(m_layout.overflowCount) + L" 项进行中，点击查看全部";
+            }
+            else if (hasPaused)
+            {
+                footerText = L"+" + std::to_wstring(m_layout.overflowCount) + L" 项已暂停，点击查看全部";
+            }
+            else
+            {
+                footerText = L"+" + std::to_wstring(m_layout.overflowCount) + L" 项已结束，点击查看全部";
+            }
             auto footerFmt = CreateFormat(
                 m_dwriteFactory.Get(),
                 L"Segoe UI Variable Text",
@@ -911,6 +1000,7 @@ namespace TransferHud
         bool const isPaused = (row.phase == Phase::Paused);
         bool const isCompleted = (row.phase == Phase::Completed);
         bool const isFailed = (row.phase == Phase::Failed);
+        bool const isVerifying = IsVerifying(item);
 
         bool const hoverPauseResume = (m_hover.rowIndex == rowIndex && m_hover.part == HoverPart::PauseResume);
         bool const hoverCancel = (m_hover.rowIndex == rowIndex && m_hover.part == HoverPart::CancelOrDismiss);
@@ -1032,6 +1122,7 @@ namespace TransferHud
             if (isCompleted) pctText = L"完成";
             else if (isFailed) pctText = L"失败";
             else if (isPaused) pctText = item.manifestFinal ? (std::to_wstring(std::clamp(item.percent, 0, 100)) + L"%") : L"已暂停";
+            else if (isVerifying) pctText = L"校验中";
             else if (!item.manifestFinal) pctText = L"…";
             else pctText = std::to_wstring(std::clamp(item.percent, 0, 100)) + L"%";
 
@@ -1052,6 +1143,10 @@ namespace TransferHud
                 subText = (row.direction == Direction::Receiving)
                     ? (FormatByteSizeW(item.bytesDone) + L" · 接收完成")
                     : (FormatByteSizeW(item.bytesDone) + L" · 对端已接收");
+            }
+            else if (isVerifying)
+            {
+                subText = L"正在校验完整性并落盘…";
             }
             else if (!item.manifestFinal)
             {

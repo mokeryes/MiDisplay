@@ -436,6 +436,7 @@ void UIP3ControlCenterWindow::BuildUi()
         pageCbs.postCommand = m_callbacks.postCommand;
         pageCbs.connectPeerIp = m_callbacks.connectPeerIp;
         pageCbs.openLayoutFromPeer = m_callbacks.openLayoutFromPeer;
+        pageCbs.getPendingTrustReceivedAtMs = m_callbacks.getPendingTrustReceivedAtMs;
         m_peerPage = std::make_unique<UIP4PeerPage>(m_state, m_themeRuntime, std::move(pageCbs));
         m_peerPageHost.Children().Append(m_peerPage->Root());
     }
@@ -449,6 +450,7 @@ void UIP3ControlCenterWindow::BuildUi()
     {
         UIP4KvmPage::Callbacks pageCbs{};
         pageCbs.postCommand = m_callbacks.postCommand;
+        pageCbs.getKvmEmergencyReclaimed = m_callbacks.getKvmEmergencyReclaimed;
         m_kvmPage = std::make_unique<UIP4KvmPage>(m_state, m_themeRuntime, std::move(pageCbs));
         m_kvmPageHost.Children().Append(m_kvmPage->Root());
     }
@@ -511,10 +513,12 @@ void UIP3ControlCenterWindow::BuildUi()
 
     // INTERACTION.md §3.2 + COMPONENTS.md §4.3 Esc priority:
     //   1. 800ms triple independent Esc (auto-repeat ignored) -> Emergency Reclaim (NEVER swallowed!)
-    //   2. Hotkey recorder active -> single Esc cancels recording & retains old value (NEVER hides window!)
-    //   3. Calibration active -> exit calibration keeping committed layout
-    //   4. Active in-app transient (drag / confirmation / learning) -> cancel transient
-    //   5. Otherwise -> Hide Control Center (never quits app)
+    //   2. Hotkey recorder active -> single non-repeat Esc cancels recording & retains old value
+    //      (NEVER hides window, preserves 800ms 3xEsc window for subsequent presses!)
+    //   3. Focused TextBox / PasswordBox -> let input control handle single Esc (NEVER hides window!)
+    //   4. Calibration active -> exit calibration keeping committed layout
+    //   5. Active in-app transient (drag / confirmation / learning) -> cancel transient
+    //   6. Otherwise -> Hide Control Center ONLY when KVM crossing is NOT active (never interrupt 3xEsc!)
     m_previewKeyDownToken = m_root.PreviewKeyDown([this, alive = m_alive](auto const&, KeyRoutedEventArgs const& args) {
         if (!alive || !*alive) return;
         if (args.Key() != winrt::Windows::System::VirtualKey::Escape) return;
@@ -522,21 +526,35 @@ void UIP3ControlCenterWindow::BuildUi()
         bool const isAutoRepeat = args.KeyStatus().WasKeyDown;
         if (m_emergencyReclaimGuard.RecordEscapeKeyDown(SteadyNowMs(), isAutoRepeat))
         {
-            if (m_kvmPage) m_kvmPage->MarkEmergencyReclaimed();
             if (m_callbacks.postCommand)
             {
                 m_callbacks.postCommand(TrayProtocol::Command::ReclaimKvmCursor, 0);
             }
+            if (m_kvmPage) m_kvmPage->MarkEmergencyReclaimed();
             args.Handled(true);
             return;
         }
 
         if (m_kvmPage && m_kvmPage->IsRecordingHotkey())
         {
-            m_kvmPage->CancelRecording();
+            if (!isAutoRepeat)
+            {
+                m_kvmPage->CancelRecording();
+            }
             args.Handled(true);
             return;
         }
+
+        if (m_root && m_root.XamlRoot())
+        {
+            auto const focused = FocusManager::GetFocusedElement(m_root.XamlRoot());
+            if (focused && (focused.try_as<TextBox>() || focused.try_as<PasswordBox>()))
+            {
+                return;
+            }
+        }
+
+        bool const kvmCrossingLive = m_state.peerControlConnected && m_state.kvmEnabled && m_state.kvmCrossingActive;
 
         UIP3Shell::EscContext ctx{};
         ctx.calibrationActive = m_state.screenCalibrationActive;
@@ -559,7 +577,10 @@ void UIP3ControlCenterWindow::BuildUi()
             args.Handled(true);
             break;
         case UIP3Shell::EscAction::HideControlCenter:
-            Hide();
+            if (!kvmCrossingLive)
+            {
+                Hide();
+            }
             args.Handled(true);
             break;
         default:

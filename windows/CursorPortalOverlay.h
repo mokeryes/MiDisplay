@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <string>
@@ -212,6 +213,7 @@ namespace SoftKvm
             double renderedScale{ 0.0 };
             int renderedX{ 0 };
             int renderedY{ 0 };
+            uint64_t renderedThemeEpoch{ 0 };
             bool hasRenderedSnapshot{ false };
         };
 
@@ -277,6 +279,7 @@ namespace SoftKvm
         ClipboardSync::DragFileIconKind m_renderedDragIcon{ ClipboardSync::DragFileIconKind::Generic };
         int m_renderedDragCount{ 0 };
         double m_renderedHaloScale{ 0.0 };
+        uint64_t m_renderedDragThemeEpoch{ 0 };
         int m_lastHaloX{ 0 };
         int m_lastHaloY{ 0 };
 #else
@@ -286,5 +289,6 @@ namespace SoftKvm
         ClipboardSync::DragFileIconKind m_dragIcon{ ClipboardSync::DragFileIconKind::Generic };
         int m_dragCount{ 0 };
 #endif
+        std::atomic<uint64_t> m_themeEpoch{ 0 };
     };
 } // namespace SoftKvm

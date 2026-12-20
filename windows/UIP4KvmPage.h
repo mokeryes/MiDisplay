@@ -21,6 +21,7 @@ public:
     struct Callbacks
     {
         std::function<void(TrayProtocol::Command, int)> postCommand;
+        std::function<bool()> getKvmEmergencyReclaimed;
     };
 
     UIP4KvmPage(

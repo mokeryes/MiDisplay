@@ -109,6 +109,27 @@ namespace
         UnpairActive,
         RemoveTrustedSlot
     };
+
+    bool RelayMessageIndicatesFailure(std::wstring const& msg) noexcept
+    {
+        if (msg.empty()) return false;
+        static constexpr std::wstring_view kFailKeywords[] = {
+            L"\u5931\u8D25",       // 失败
+            L"\u8D85\u65F6",       // 超时
+            L"\u4E0D\u53EF\u8FBE", // 不可达
+            L"\u9519\u8BEF",       // 错误
+            L"\u65E0\u6CD5",       // 无法
+            L"\u672A\u627E\u5230", // 未找到
+            L"fail",
+            L"error",
+            L"timeout",
+        };
+        for (auto kw : kFailKeywords)
+        {
+            if (P4::Detail::ContainsCaseInsensitive(msg, kw)) return true;
+        }
+        return false;
+    }
 } // namespace
 
 struct UIP4PeerPage::Impl
@@ -139,6 +160,8 @@ struct UIP4PeerPage::Impl
     // Inbound trust request tracking (N02)
     P4::PendingTrustRequestModel pendingTrust{};
     std::wstring trackedPendingHostId;
+    winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer trustExpiryTimer{ nullptr };
+    winrt::event_token trustExpiryTimerToken{};
 
     // Confirmation state (PeerUnpair & RemoveTrustedSlot)
     ActiveConfirmKind confirmKind{ ActiveConfirmKind::None };
@@ -326,19 +349,77 @@ struct UIP4PeerPage::Impl
         manualStatusText.Visibility(manualFeedback.empty() ? Visibility::Collapsed : Visibility::Visible);
     }
 
+    void StopTrustExpiryTimer()
+    {
+        try
+        {
+            if (trustExpiryTimer)
+            {
+                trustExpiryTimer.Stop();
+                if (trustExpiryTimerToken.value)
+                {
+                    trustExpiryTimer.Tick(trustExpiryTimerToken);
+                    trustExpiryTimerToken = {};
+                }
+                trustExpiryTimer = nullptr;
+            }
+        }
+        catch (...) {}
+    }
+
+    void ArmTrustExpiryTimer(int64_t nowMs)
+    {
+        StopTrustExpiryTimer();
+        if (!pendingTrust.hasRequest || !pendingTrust.CanApprove(nowMs))
+        {
+            return;
+        }
+        int64_t const remainingMs = (std::max)(int64_t{ 0 }, pendingTrust.expiresAtMs - nowMs);
+        try
+        {
+            auto dq = winrt::Microsoft::UI::Dispatching::DispatcherQueue::GetForCurrentThread();
+            if (!dq) return;
+            trustExpiryTimer = dq.CreateTimer();
+            trustExpiryTimer.IsRepeating(false);
+            trustExpiryTimer.Interval(std::chrono::milliseconds(remainingMs + 50));
+            trustExpiryTimerToken = trustExpiryTimer.Tick(
+                [this, alive = aliveFlag](auto const&, auto const&) {
+                    if (!alive || !*alive) return;
+                    StopTrustExpiryTimer();
+                    RebuildSections(true);
+                });
+            trustExpiryTimer.Start();
+        }
+        catch (...) {}
+    }
+
     void SyncPendingTrustTracker()
     {
         if (!state.hasPendingTrust)
         {
+            StopTrustExpiryTimer();
             pendingTrust = {};
             trackedPendingHostId.clear();
             return;
         }
+        int64_t const nowMs = SteadyNowMs();
         std::wstring const incomingId = P4::Detail::Utf8BufferToWide(state.pendingTrustHostId);
-        if (!pendingTrust.hasRequest || incomingId != trackedPendingHostId)
+        int64_t const externalReceivedAtMs = callbacks.getPendingTrustReceivedAtMs
+            ? callbacks.getPendingTrustReceivedAtMs()
+            : 0;
+        int64_t const effectiveReceivedAtMs = externalReceivedAtMs > 0 ? externalReceivedAtMs : nowMs;
+        bool const changed = !pendingTrust.hasRequest
+            || incomingId != trackedPendingHostId
+            || (externalReceivedAtMs > 0 && pendingTrust.receivedAtMs != externalReceivedAtMs);
+        if (changed)
         {
             trackedPendingHostId = incomingId;
-            pendingTrust = P4::PendingTrustRequestModel::FromSnapshot(state, SteadyNowMs());
+            pendingTrust = P4::PendingTrustRequestModel::FromSnapshot(state, effectiveReceivedAtMs);
+            ArmTrustExpiryTimer(nowMs);
+        }
+        else if (pendingTrust.IsExpired(nowMs))
+        {
+            StopTrustExpiryTimer();
         }
     }
 
@@ -354,9 +435,19 @@ struct UIP4PeerPage::Impl
         }
         wasFirewallBusy = state.kvmFirewallBusy;
 
-        if (isPullingBack && !state.canRelayPullBackToLocal)
+        std::wstring const relayMsg = UITransition::Text(state.relayStatusMessage);
+        if (RelayMessageIndicatesFailure(relayMsg))
         {
             isPullingBack = false;
+            pullBackFailed = true;
+        }
+        else if (isPullingBack && !state.canRelayPullBackToLocal)
+        {
+            isPullingBack = false;
+            pullBackFailed = false;
+        }
+        else if (relayMsg.empty() || !state.canRelayPullBackToLocal)
+        {
             pullBackFailed = false;
         }
     }
@@ -1178,6 +1269,7 @@ UIP4PeerPage::~UIP4PeerPage()
     if (m_alive) *m_alive = false;
     if (m_impl)
     {
+        m_impl->StopTrustExpiryTimer();
         (void)m_impl->pendingTrust.OnWindowOrPageDismissed();
     }
 }

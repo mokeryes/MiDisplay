@@ -480,7 +480,10 @@ namespace
                     std::string ip(payload.ip);
                     if (!ip.empty())
                     {
-                        host.state->ConnectPeerByIp(ip);
+                        uint16_t const port = payload.ctrlPort > 0u
+                            ? payload.ctrlPort
+                            : PeerProtocol::kTcpControlPort;
+                        host.state->ConnectPeerByIp(ip, port);
                     }
                     return TRUE;
                 }
