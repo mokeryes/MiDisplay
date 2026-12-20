@@ -409,14 +409,14 @@ enum UIP3Shell {
             NavTargetMeta(page: .kvm, title: "键鼠共享", group: .synergy, symbolName: "cursorarrow.and.square.on.square.dashed", isMigratedInP3: true),
             NavTargetMeta(page: .clip, title: "剪贴板共享", group: .synergy, symbolName: "doc.on.clipboard", isMigratedInP3: true),
             NavTargetMeta(page: .files, title: "文件传输", group: .synergy, symbolName: "arrow.up.arrow.down.circle", isMigratedInP3: true),
-            NavTargetMeta(page: .audio, title: "音频路由", group: .audio, symbolName: "waveform", isMigratedInP3: false),
-            NavTargetMeta(page: .io, title: "输入与输出", group: .audio, symbolName: "speaker.wave.2", isMigratedInP3: false),
+            NavTargetMeta(page: .audio, title: "音频路由", group: .audio, symbolName: "waveform", isMigratedInP3: true),
+            NavTargetMeta(page: .io, title: "输入与输出", group: .audio, symbolName: "speaker.wave.2", isMigratedInP3: true),
             NavTargetMeta(page: .theme, title: "外观与主题", group: .appearance, symbolName: "paintpalette", isMigratedInP3: true),
-            NavTargetMeta(page: .startup, title: "启动与行为", group: .general, symbolName: "gearshape", isMigratedInP3: false),
-            NavTargetMeta(page: .keys, title: "快捷键", group: .general, symbolName: "keyboard", isMigratedInP3: false),
-            NavTargetMeta(page: .permissions, title: "系统权限", group: .general, symbolName: "hand.raised", isMigratedInP3: false),
-            NavTargetMeta(page: .updates, title: "软件更新", group: .about, symbolName: "arrow.down.circle", isMigratedInP3: false),
-            NavTargetMeta(page: .logs, title: "诊断与日志", group: .about, symbolName: "doc.text.magnifyingglass", isMigratedInP3: false)
+            NavTargetMeta(page: .startup, title: "启动与行为", group: .general, symbolName: "gearshape", isMigratedInP3: true),
+            NavTargetMeta(page: .keys, title: "快捷键", group: .general, symbolName: "keyboard", isMigratedInP3: true),
+            NavTargetMeta(page: .permissions, title: "系统权限", group: .general, symbolName: "hand.raised", isMigratedInP3: true),
+            NavTargetMeta(page: .updates, title: "软件更新", group: .about, symbolName: "arrow.down.circle", isMigratedInP3: true),
+            NavTargetMeta(page: .logs, title: "诊断与日志", group: .about, symbolName: "doc.text.magnifyingglass", isMigratedInP3: true)
         ]
 
         static func meta(for page: UITransition.Page) -> NavTargetMeta {
@@ -432,12 +432,7 @@ enum UIP3Shell {
             policy: UITransition.Policy,
             installed: UInt8
         ) -> Bool {
-            switch page {
-            case .home, .theme, .display, .layout, .peer, .kvm, .clip, .files:
-                return policy.permits(page, installed: installed)
-            default:
-                return false
-            }
+            policy.permits(page, installed: installed)
         }
 
         static func isMigratedInP3(
