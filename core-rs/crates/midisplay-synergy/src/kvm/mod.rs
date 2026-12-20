@@ -9,6 +9,9 @@ pub mod keyboard;
 pub mod polling;
 pub mod protocol;
 
+#[cfg(test)]
+mod tests;
+
 pub use arbitration::{
     compare_host_priority, os_priority_tier, HostPriorityRank, MotionDecision, MotionLeaseArbiter,
     SourceMonotonicClamper, SymmetricArbitrationKey, MONOTONIC_RESET_JUMP_US,

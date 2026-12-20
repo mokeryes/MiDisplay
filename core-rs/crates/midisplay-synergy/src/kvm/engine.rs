@@ -502,8 +502,12 @@ impl SymmetricKvmEngine {
                     self.min_peer_rtt_us(),
                 );
                 match decision {
-                    MotionDecision::Swallow { .. } => LocalHidOutcome {
-                        disposition: HookDisposition::Swallow,
+                    MotionDecision::Swallow { current_holder, .. } => LocalHidOutcome {
+                        disposition: if current_holder.is_none() && focus_is_local {
+                            HookDisposition::PassThrough
+                        } else {
+                            HookDisposition::Swallow
+                        },
                         emergency_reclaim: false,
                         human_preemption,
                         outbound_event: preempt_outbound,
@@ -573,8 +577,12 @@ impl SymmetricKvmEngine {
                     self.min_peer_rtt_us(),
                 );
                 match decision {
-                    MotionDecision::Swallow { .. } => LocalHidOutcome {
-                        disposition: HookDisposition::Swallow,
+                    MotionDecision::Swallow { current_holder, .. } => LocalHidOutcome {
+                        disposition: if current_holder.is_none() && focus_is_local {
+                            HookDisposition::PassThrough
+                        } else {
+                            HookDisposition::Swallow
+                        },
                         emergency_reclaim: false,
                         human_preemption,
                         outbound_event: preempt_outbound,
@@ -622,8 +630,12 @@ impl SymmetricKvmEngine {
                     self.min_peer_rtt_us(),
                 );
                 match decision {
-                    MotionDecision::Swallow { .. } => LocalHidOutcome {
-                        disposition: HookDisposition::Swallow,
+                    MotionDecision::Swallow { current_holder, .. } => LocalHidOutcome {
+                        disposition: if current_holder.is_none() && focus_is_local {
+                            HookDisposition::PassThrough
+                        } else {
+                            HookDisposition::Swallow
+                        },
                         emergency_reclaim: false,
                         human_preemption,
                         outbound_event: preempt_outbound,

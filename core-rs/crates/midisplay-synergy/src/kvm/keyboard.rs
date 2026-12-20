@@ -366,10 +366,10 @@ impl UnifiedKeyMergeQueue {
         let other_active = self.has_other_co_active_source(&source, now_mono_us);
 
         let src_state = self.get_or_insert_source(&source, now_mono_us);
-        let (clamped_ts, did_reset) = src_state.clamper.clamp(raw_unified_ts_us);
+        let (clamped_ts, _did_reset) = src_state.clamper.clamp(raw_unified_ts_us);
         let arb_key = build_key(clamped_ts);
         src_state.last_arrival_mono_us = now_mono_us;
-        src_state.latest_watermark = if did_reset { Some(arb_key) } else { Some(arb_key) };
+        src_state.latest_watermark = Some(arb_key);
 
         let entry = KeyMergeEntry {
             source,
