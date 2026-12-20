@@ -497,6 +497,31 @@ namespace
         Require(sawMouseRel, "Expected injected MoveRel(12,-5) from MDK1");
 
         // Trigger 3xEsc within 800 ms -> emergency reclaim to Locked + on_inject_ready + sweep key-up for A!
+        // First, holding physical Esc (auto-repeat flagged with kLocalHidFlagKeyRepeat) MUST NEVER trigger reclaim.
+        Require(kLocalHidFlagKeyRepeat == (1u << 3), "kLocalHidFlagKeyRepeat must match core-rs bit (1u << 3)");
+        for (int r = 0; r < 5; ++r)
+        {
+            MdLocalHidEvent escRepeat{};
+            escRepeat.kind = kLocalHidKindKeyDown;
+            escRepeat.actor_kind = static_cast<uint8_t>(MD_ACTOR_HUMAN);
+            escRepeat.hid_usage = 0x29u;
+            escRepeat.flags = (r == 0) ? 0u : kLocalHidFlagKeyRepeat;
+            escRepeat.host_mono_us = 180000 + static_cast<int64_t>(r) * 30000;
+            (void)bridge.OnLocalHidEvent(escRepeat);
+        }
+        {
+            MdLocalHidEvent escRelease{};
+            escRelease.kind = kLocalHidKindKeyUp;
+            escRelease.actor_kind = static_cast<uint8_t>(MD_ACTOR_HUMAN);
+            escRelease.hid_usage = 0x29u;
+            escRelease.flags = 0u;
+            escRelease.host_mono_us = 195000;
+            (void)bridge.OnLocalHidEvent(escRelease);
+        }
+        Require(bridge.ReadSnapshotPod(pod), "ReadSnapshotPod after held-Esc repeats failed");
+        Require(pod.header.kvm_pool_mode == kPoolModePooledOpen,
+            "Held-Esc auto-repeat events with kLocalHidFlagKeyRepeat must NOT trigger 3xEsc reclaim");
+
         int const beforeEscReady = injectReadyCount.load();
         for (int i = 0; i < 3; ++i)
         {
@@ -698,6 +723,45 @@ namespace
         Require(!bridge.VerifyAuditJsonl(tampered, tamperedCount) && tamperedCount == 0u,
             "VerifyAuditJsonl must reject tampered audit JSONL");
     }
+
+    // -------------------------------------------------------------------------
+    // 7. P0-1 Re-Entrant Shutdown Inside onSnapshotChanged Callback
+    // -------------------------------------------------------------------------
+    void TestReentrantShutdownInSnapshotCallback()
+    {
+        std::atomic<int> callbackHits{ 0 };
+        std::atomic<bool> reentered{ false };
+        RustSynergyBridge bridge;
+        bridge.SetSnapshotChangedCallback([&](uint64_t) {
+            ++callbackHits;
+            if (!reentered.exchange(true))
+            {
+                bridge.Shutdown();
+            }
+        });
+        Require(bridge.Initialize(kLocalUuid, "Win-Reentrant", "windows"), "Initialize failed");
+        Require(bridge.IsInitialized(), "Bridge must be initialized before Shutdown");
+
+        // md_core_shutdown synchronously fires on_snapshot_changed; re-entering Shutdown()
+        // must see a detached null m_handle and avoid double-free / UAF.
+        bridge.Shutdown();
+        Require(!bridge.IsInitialized(), "Bridge must be uninitialized after Shutdown");
+        Require(callbackHits.load() >= 1, "onSnapshotChanged must have fired during md_core_shutdown");
+
+        // Calling Shutdown again must remain an idempotent no-op.
+        bridge.Shutdown();
+        Require(!bridge.IsInitialized(), "Repeated Shutdown must be safe");
+
+        // Also verify re-entrant Shutdown triggered by Initialize() teardown of a live handle.
+        reentered.store(false);
+        int const hitsBeforeReinit = callbackHits.load();
+        Require(bridge.Initialize(kLocalUuid, "Win-Reentrant-2", "windows"), "Second Initialize failed");
+        Require(bridge.Initialize(kPeerUuid, "Win-Reentrant-3", "windows"), "Re-Initialize over live handle failed");
+        Require(bridge.IsInitialized(), "Bridge must hold new handle after re-Initialize");
+        Require(bridge.LocalHostId() == kPeerUuid, "Re-Initialize must update LocalHostId");
+        Require(callbackHits.load() > hitsBeforeReinit,
+            "onSnapshotChanged must have fired when re-Initialize tore down prior handle");
+    }
 } // namespace
 
 int main()
@@ -711,6 +775,7 @@ int main()
         RunTest("M4OffHostPortHostAndDdcRelayVTable", &TestM4OffHostPortHostAndDdcRelayVTable);
         RunTest("M5KvmPeerMidsThreeEscAndHidMap", &TestM5KvmPeerMidsThreeEscAndHidMap);
         RunTest("Phase5AgentGateAndAuditChain", &TestPhase5AgentGateAndAuditChain);
+        RunTest("ReentrantShutdownInSnapshotCallback", &TestReentrantShutdownInSnapshotCallback);
         std::cout << "All " << g_passed << " RustSynergyBridgeTests passed.\n";
         return 0;
     }

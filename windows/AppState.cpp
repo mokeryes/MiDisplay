@@ -403,6 +403,7 @@ AppState::AppState(Dispatch dispatch) : m_dispatch(std::move(dispatch))
     m_trustedPeerSlots = Config::LoadTrustedPeerSlots();
     m_calibrationOverlay = std::make_unique<Calibration::ScreenCalibrationOverlay>();
     m_displays = EnumerateSortedDisplays();
+    RefreshDdcDisplayKeyMap();
     RefreshInactiveAvailableDisplays();
     ReloadProfiles();
     UpdateLocalSeamWarpTopology();
@@ -1795,6 +1796,26 @@ void AppState::ReloadProfiles()
         }
         ReconcileOffHostDisconnect();
     }
+}
+
+void AppState::RefreshDdcDisplayKeyMap()
+{
+    std::unordered_map<std::wstring, std::wstring> next;
+    next.reserve(m_displays.size());
+    for (auto const& disp : m_displays)
+    {
+        if (disp.stableKey.empty() || disp.gdiDeviceName.empty())
+        {
+            continue;
+        }
+        std::wstring normKey = OffHostDisconnect::Detail::NormalizeDisplayKey(disp.stableKey);
+        if (!normKey.empty())
+        {
+            next.insert_or_assign(std::move(normKey), disp.gdiDeviceName);
+        }
+    }
+    std::lock_guard<std::mutex> lk(m_ddcDisplayKeyMapMutex);
+    m_ddcDisplayKeyMap.swap(next);
 }
 
 void AppState::EnsureDdcManager()
@@ -4866,6 +4887,7 @@ void AppState::RefreshPhysicalDisplays()
         m_ddcManager->InvalidateTopology();
     }
     m_displays = std::move(displays);
+    RefreshDdcDisplayKeyMap();
     if (displaysChanged)
     {
         ClearCalibrationDragTopologyCache();
@@ -7092,6 +7114,7 @@ void AppState::ReconcileOffHostDisconnect()
                 if (!liveDisplays.empty())
                 {
                     m_displays = std::move(liveDisplays);
+                    RefreshDdcDisplayKeyMap();
                     ClearCalibrationDragTopologyCache();
                 }
                 RefreshInactiveAvailableDisplays();
@@ -7155,6 +7178,7 @@ void AppState::ReconcileOffHostDisconnect()
         if (!liveDisplays.empty())
         {
             m_displays = std::move(liveDisplays);
+            RefreshDdcDisplayKeyMap();
             ClearCalibrationDragTopologyCache();
         }
         RefreshInactiveAvailableDisplays();
@@ -7608,7 +7632,10 @@ void AppState::StartPeerLink()
     m_peerLink->Start(m_peerConfig, hostName, std::move(cbs));
     if (m_softKvm)
     {
-        m_peerLink->AttachSynergyBridge(m_softKvm->SynergyBridge());
+        m_peerLink->AttachSynergyBridge(
+            m_softKvm->ActiveBackend() == MiDisplay::Synergy::KvmEngineBackend::RustCoreV3
+                ? m_softKvm->SynergyBridge()
+                : nullptr);
     }
     m_peerState = m_peerLink->GetStateSnapshot();
 }
@@ -9167,6 +9194,7 @@ void AppState::StartSoftKvm()
         });
     }
 
+    RefreshDdcDisplayKeyMap();
     m_softKvm->SetBackendPreference(m_kvmEngineV3Enabled);
     m_softKvm->SetRustDdcExecuteCallback(
         [weakSelf, dispatch](
@@ -9184,13 +9212,30 @@ void AppState::StartSoftKvm()
                 outError = "dispatch_unavailable";
                 return false;
             }
-            std::string keyCopy(displayKey);
-            dispatch([weakSelf, keyCopy, vcpCode, value]() {
-                auto self = weakSelf.lock();
-                if (!self) return;
-                std::wstring const keyW = Util::Utf8ToWide(keyCopy);
+            auto self = weakSelf.lock();
+            if (!self)
+            {
+                outError = "app_state_destroyed";
+                return false;
+            }
+            std::wstring const keyW = Util::Utf8ToWide(std::string(displayKey));
+            std::wstring const normKey = OffHostDisconnect::Detail::NormalizeDisplayKey(keyW);
+            bool displayExists = false;
+            {
+                std::lock_guard<std::mutex> lk(self->m_ddcDisplayKeyMapMutex);
+                auto it = self->m_ddcDisplayKeyMap.find(normKey);
+                displayExists = (it != self->m_ddcDisplayKeyMap.end() && !it->second.empty());
+            }
+            if (!displayExists)
+            {
+                outError = "display_not_found";
+                return false;
+            }
+            dispatch([weakSelf, keyW, vcpCode, value]() {
+                auto lockedSelf = weakSelf.lock();
+                if (!lockedSelf) return;
                 std::wstring gdi;
-                for (auto const& disp : self->m_displays)
+                for (auto const& disp : lockedSelf->m_displays)
                 {
                     if (OffHostDisconnect::Detail::DisplayKeysEqual(disp.stableKey, keyW))
                     {
@@ -9199,8 +9244,8 @@ void AppState::StartSoftKvm()
                     }
                 }
                 if (gdi.empty()) return;
-                self->EnsureDdcManager();
-                self->m_ddcManager->WriteVcpAsync(keyW, gdi, vcpCode, static_cast<uint32_t>(value), {});
+                lockedSelf->EnsureDdcManager();
+                lockedSelf->m_ddcManager->WriteVcpAsync(keyW, gdi, vcpCode, static_cast<uint32_t>(value), {});
             });
             return true;
         });
@@ -9208,7 +9253,10 @@ void AppState::StartSoftKvm()
     m_softKvm->Start(m_softKvmConfig, m_peerConfig.localHostId, std::move(cbs));
     if (m_peerLink)
     {
-        m_peerLink->AttachSynergyBridge(m_softKvm->SynergyBridge());
+        m_peerLink->AttachSynergyBridge(
+            m_softKvm->ActiveBackend() == MiDisplay::Synergy::KvmEngineBackend::RustCoreV3
+                ? m_softKvm->SynergyBridge()
+                : nullptr);
     }
     SyncSoftKvmContext();
     Notify();
@@ -9563,6 +9611,13 @@ void AppState::ReloadSoftKvmConfig()
     if (m_softKvm)
     {
         m_softKvm->SetBackendPreference(m_kvmEngineV3Enabled);
+        if (m_peerLink)
+        {
+            m_peerLink->AttachSynergyBridge(
+                m_softKvm->ActiveBackend() == MiDisplay::Synergy::KvmEngineBackend::RustCoreV3
+                    ? m_softKvm->SynergyBridge()
+                    : nullptr);
+        }
         m_softKvm->UpdateConfig(m_softKvmConfig);
     }
     Notify();
@@ -9575,6 +9630,13 @@ void AppState::SetKvmEngineV3Enabled(bool enabled)
     if (m_softKvm)
     {
         m_softKvm->SetBackendPreference(enabled);
+        if (m_peerLink)
+        {
+            m_peerLink->AttachSynergyBridge(
+                m_softKvm->ActiveBackend() == MiDisplay::Synergy::KvmEngineBackend::RustCoreV3
+                    ? m_softKvm->SynergyBridge()
+                    : nullptr);
+        }
     }
     Notify();
 }
@@ -9642,6 +9704,17 @@ void AppState::SyncRustDisplaySyncDiagnostics(
         req.push_back('}');
     }
     req.append("],\"monitors\":[");
+    auto appendOptU16 = [&req](std::optional<int> const& opt) {
+        if (opt.has_value() && *opt >= 0 && *opt <= 65535)
+        {
+            req.append(std::to_string(*opt));
+        }
+        else
+        {
+            req.append("null");
+        }
+    };
+
     for (size_t i = 0; i < inputs.size(); ++i)
     {
         auto const& in = inputs[i];
@@ -9655,13 +9728,13 @@ void AppState::SyncRustDisplaySyncDiagnostics(
         req.append(",\"is_online\":");
         req.append(in.isOnline ? "true" : "false");
         req.append(",\"current_source\":");
-        req.append(in.currentSource.has_value() ? std::to_string(*in.currentSource) : std::string("null"));
+        appendOptU16(in.currentSource);
         req.append(",\"pending_local_switch_target\":");
-        req.append(in.pendingLocalSwitchTarget.has_value() ? std::to_string(*in.pendingLocalSwitchTarget) : std::string("null"));
+        appendOptU16(in.pendingLocalSwitchTarget);
         req.append(",\"locked_local_port\":");
-        req.append(in.lockedLocalPort.has_value() ? std::to_string(*in.lockedLocalPort) : std::string("null"));
+        appendOptU16(in.lockedLocalPort);
         req.append(",\"pinned_local_port\":");
-        req.append(in.pinnedLocalPort.has_value() ? std::to_string(*in.pinnedLocalPort) : std::string("null"));
+        appendOptU16(in.pinnedLocalPort);
         req.append(",\"peer_confirmed_active_on_peer\":");
         req.append(in.peerConfirmedActiveOnPeer ? "true" : "false");
         req.push_back('}');
