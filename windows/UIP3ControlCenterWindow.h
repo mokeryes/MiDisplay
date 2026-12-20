@@ -14,8 +14,12 @@
 #include "UIBaseComponents.h"
 #include "UIP3ShellModel.h"
 #include "UIP3ThemeRuntime.h"
+#include "UIP4ClipFilesPage.h"
 #include "UIP4DisplayPage.h"
+#include "UIP4KvmPage.h"
 #include "UIP4LayoutPage.h"
+#include "UIP4LinkKvmTransferModel.h"
+#include "UIP4PeerPage.h"
 #include "UITransition.h"
 
 // P3 Shell-05 / Shell-06 / Shell-07 + P4a M1 Display page (Display-01..11) + M2 Layout page (Layout-01..04).
@@ -37,6 +41,10 @@ public:
         std::function<bool(TrayProtocol::PeerApplyLayoutPayload const&)> applyLayout;
         // P4a L09: jump from the Peer / Synergy context to Layout preserving Return-to-Source.
         std::function<void()> openLayoutFromPeer;
+        // P4b M3: PeerConnectIpId = 2 WM_COPYDATA delivery.
+        std::function<bool(std::string const& ip, uint16_t ctrlPort)> connectPeerIp;
+        // P4b M5: TransferActionGuard-protected per-task transfer actions.
+        UIP4TransferActionBridge transferBridge;
         std::function<bool(UITransition::Page)> isPageMigrated;
         std::function<bool()> canGoBack;
         std::function<bool()> canGoForward;
@@ -53,7 +61,11 @@ public:
     UIP3ControlCenterWindow(UIP3ControlCenterWindow const&) = delete;
     UIP3ControlCenterWindow& operator=(UIP3ControlCenterWindow const&) = delete;
 
-    void PresentRoute(UITransition::Route const& route, UITransition::Summary const& summary, uint64_t revision);
+    void PresentRoute(
+        UITransition::Route const& route,
+        UITransition::Summary const& summary,
+        uint64_t revision,
+        bool stealFocus = true);
     void ApplyState(UITransition::Summary const& summary, uint64_t revision, bool dragInterrupted = false);
     void RefreshToolbar();
     void Show();
@@ -120,6 +132,10 @@ private:
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_homePageHost{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_displayPageHost{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_layoutPageHost{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_peerPageHost{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_kvmPageHost{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_clipPageHost{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_filesPageHost{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_themePageHost{ nullptr };
 
     // Owned widget handles for dynamically rebuilt Home & Theme pages (keeps weak_ptr handlers alive)
@@ -137,9 +153,14 @@ private:
     std::vector<UIBase::Base09StatusReadout> m_themeReadouts;
     std::vector<UIBase::Base10InlineNotice> m_themeNotices;
 
-    // P4a native pages (own their persistent widgets; kept alive across snapshots so drags never break)
+    // P4a + P4b native pages (own their persistent widgets; kept alive across snapshots)
     std::unique_ptr<UIP4DisplayPage> m_displayPage;
     std::unique_ptr<UIP4LayoutPage> m_layoutPage;
+    std::unique_ptr<UIP4PeerPage> m_peerPage;
+    std::unique_ptr<UIP4KvmPage> m_kvmPage;
+    std::unique_ptr<UIP4ClipboardPage> m_clipPage;
+    std::unique_ptr<UIP4FilesPage> m_filesPage;
+    UIP4LinkKvmTransfer::EmergencyReclaimGuard m_emergencyReclaimGuard{};
 
     // Shell-06 Home overview: strictly read-only Layout-01 canvas (ZERO drag / nudge / commit)
     std::unique_ptr<UIP4LayoutCanvasView> m_homeCanvas;

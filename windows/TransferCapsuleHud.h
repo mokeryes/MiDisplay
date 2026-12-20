@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -303,6 +304,20 @@ namespace TransferHud
     std::wstring FormatSpeedW(double bytesPerSec);
     std::wstring FormatEtaW(int etaSeconds);
 
+    struct ThemePalette
+    {
+        uint32_t surfaceArgb{ 0 };
+        uint32_t inkArgb{ 0 };
+        uint32_t secondaryArgb{ 0 };
+        uint32_t hairlineArgb{ 0 };
+        uint32_t jadeArgb{ 0 };
+        uint32_t emberArgb{ 0 };
+        uint32_t amberArgb{ 0 };
+        bool isDark{ false };
+
+        bool operator==(ThemePalette const&) const = default;
+    };
+
     class TransferCapsuleHud
     {
     public:
@@ -312,6 +327,7 @@ namespace TransferHud
         TransferCapsuleHud(TransferCapsuleHud const&) = delete;
         TransferCapsuleHud& operator=(TransferCapsuleHud const&) = delete;
 
+        void SetThemePalette(std::optional<ThemePalette> palette);
         void Update(CapsuleModel const& model);
         void Update(StackModel const& model);
         void UpdateStack(std::vector<CapsuleModel> const& items);
@@ -389,6 +405,7 @@ namespace TransferHud
 
         StackLayout m_layout{};
 #endif
+        std::optional<ThemePalette> m_themePalette;
         std::vector<CapsuleModel> m_items;
     };
 } // namespace TransferHud

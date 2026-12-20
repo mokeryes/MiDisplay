@@ -140,6 +140,19 @@ namespace SoftKvm
         bool operator==(EdgeGlowVisual const&) const = default;
     };
 
+    // Peer-07: Pure POD read-only visual tokens forwarded from TrayHost SetOverlayThemeTokensId (ID 7).
+    // When active == false (legacy UI or high contrast), CursorPortalOverlay uses its original constants 100%.
+    struct PortalThemeTokens
+    {
+        uint32_t surfaceArgb{ 0 };
+        uint32_t inkArgb{ 0 };
+        uint32_t jadeArgb{ 0 };
+        uint32_t hairlineArgb{ 0 };
+        bool active{ false };
+
+        bool operator==(PortalThemeTokens const&) const = default;
+    };
+
     class CursorPortalOverlay
     {
     public:
@@ -148,6 +161,9 @@ namespace SoftKvm
 
         CursorPortalOverlay(CursorPortalOverlay const&) = delete;
         CursorPortalOverlay& operator=(CursorPortalOverlay const&) = delete;
+
+        void SetThemeTokens(PortalThemeTokens const& tokens);
+        static void SetGlobalThemeTokens(PortalThemeTokens const& tokens) noexcept;
 
         // 必须在所属 Win32 消息循环线程调用（如 SoftKvmEngine 专用钩子线程）
         void UpdateVisual(PortalVisualState const& visual, int cursorX, int cursorY);
