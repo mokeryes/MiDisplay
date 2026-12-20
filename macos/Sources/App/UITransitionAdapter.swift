@@ -19,7 +19,9 @@ final class UITransitionAdapter: ObservableObject {
     @Published var externalUrlConfirm = UIP4DisplayLayout.ExternalUrlConfirmState() {
         didSet { syncConfirmDialogInteractionToken() }
     }
-    @Published var externalUrlProvisionBusy: Bool = false
+    @Published var externalUrlProvisionBusy: Bool = false {
+        didSet { syncConfirmDialogInteractionToken() }
+    }
     @Published var externalUrlProvisionMessage: String? = nil
     @Published var externalUrlProvisionIsError: Bool = false
     @Published var layoutDraftActive: Bool = false
@@ -153,7 +155,7 @@ final class UITransitionAdapter: ObservableObject {
     private func syncConfirmDialogInteractionToken() {
         let hasActiveConfirm = pendingPeerConfirmation != nil
             || pendingPeerSwitchPrompt != nil
-            || externalUrlConfirm.pending != nil
+            || (externalUrlConfirm.pending != nil && !externalUrlProvisionBusy)
         if hasActiveConfirm {
             themeRuntime.beginInteraction(token: "confirm.dialog")
         } else {
@@ -257,24 +259,26 @@ final class UITransitionAdapter: ObservableObject {
         let renderContext = themeRuntime.renderContext
         let palette = renderContext.palette
 
-        if isNewShellEnabled && (isLayoutPageEnabled || isDisplayDetailEnabled) {
+        // Pure read-only visual palette/context sync follows `isNewShellEnabled` so staged rollouts
+        // (even M0-only) never leave overlays out of sync with the active theme.
+        if isNewShellEnabled {
             DisplayIdentifierOverlay.shared.activeThemePalette = palette
             DisplayIdentifyOverlayController.shared.themePalette = palette
             ScreenCalibrationOverlayController.activeThemePalette = palette
+            CursorPortalOverlayController.activeThemePalette = palette
+            TransferCapsuleController.shared.activeThemeContext = renderContext
+            VolumeHUDController.shared.themePalette = palette
         } else {
             DisplayIdentifierOverlay.shared.activeThemePalette = nil
             DisplayIdentifyOverlayController.shared.themePalette = nil
             ScreenCalibrationOverlayController.activeThemePalette = nil
-        }
-
-        if isNewShellEnabled && isKvmPageEnabled {
-            CursorPortalOverlayController.activeThemePalette = palette
-        } else {
             CursorPortalOverlayController.activeThemePalette = nil
+            TransferCapsuleController.shared.activeThemeContext = nil
+            VolumeHUDController.shared.themePalette = nil
         }
 
+        // Business action routing callbacks for TransferCapsuleController stay strictly gated by M5.
         if isNewShellEnabled && isClipFilesEnabled {
-            TransferCapsuleController.shared.activeThemeContext = renderContext
             TransferCapsuleController.shared.onOpenFilesPageOverride = { [weak self] in
                 guard let self, self.isNewShellEnabled, self.isClipFilesEnabled else {
                     return false
@@ -290,16 +294,8 @@ final class UITransitionAdapter: ObservableObject {
                 return self.handleCapsuleTransferAction(action, transferId: transferId)
             }
         } else {
-            TransferCapsuleController.shared.activeThemeContext = nil
             TransferCapsuleController.shared.onOpenFilesPageOverride = nil
             TransferCapsuleController.shared.onTransferActionOverride = nil
-        }
-
-        // Audio-09: Read-only theme palette injection for Volume / Brightness / Hold-to-Off / Speaker-Guard HUD
-        if isNewShellEnabled && (isAudioPagesEnabled || isSystemSettingsEnabled) {
-            VolumeHUDController.shared.themePalette = palette
-        } else {
-            VolumeHUDController.shared.themePalette = nil
         }
     }
 
@@ -362,6 +358,9 @@ final class UITransitionAdapter: ObservableObject {
             }
             if hasPendingPeerConfirm {
                 cancelPendingPeerConfirmations()
+            }
+            if resolved.page != .display && !externalUrlProvisionBusy && externalUrlConfirm.pending != nil {
+                cancelExternalUrlProvision()
             }
         }
         var nextNav = navState

@@ -121,6 +121,16 @@ final class UIP3ControlCenterWindowController: NSObject, NSWindowDelegate {
         boundAdapter?.cancelKvmHotkeyRecording()
         boundAdapter?.stopKvmHotkeyMonitor()
         boundAdapter?.cancelPendingPeerConfirmations()
+        if let adapter = boundAdapter, !adapter.externalUrlProvisionBusy {
+            adapter.cancelExternalUrlProvision()
+        }
+        if let runtime = boundAdapter?.themeRuntime {
+            runtime.endInteraction(token: "display.brightness.drag")
+            runtime.endInteraction(token: "display.smart.volume")
+            runtime.endInteraction(token: "display.external.contrast")
+            runtime.endInteraction(token: "display.external.volume")
+            runtime.endInteraction(token: "layout.canvas.drag")
+        }
         boundState?.setSettingsVisible(false)
         boundState?.onPanelClosed()
         boundState?.applyDockPolicy()
@@ -130,7 +140,7 @@ final class UIP3ControlCenterWindowController: NSObject, NSWindowDelegate {
         let hasActiveDraft = (boundAdapter?.brightnessFlow.dragLock != nil)
             || (boundAdapter?.layoutDraftActive == true)
         let hasActiveConfirm = (boundAdapter?.hasPendingPeerConfirm == true)
-            || (boundAdapter?.externalUrlConfirm.pending != nil)
+            || (boundAdapter?.externalUrlConfirm.pending != nil && boundAdapter?.externalUrlProvisionBusy == false)
         let target = UIP3Shell.EscPriorityResolver.resolve(
             isCalibrationActive: boundState?.screenCalibration.isActive == true,
             isSystemDialogOrMenuOpen: NSApp.modalWindow != nil,
@@ -235,6 +245,7 @@ private struct UIP3ControlCenterContentView: View {
 
     var body: some View {
         let p = theme.palette
+        let isPreviewModalOpen = (themeRuntime.previewSnapshot != nil)
 
         ZStack {
             UIThemeAirBackdrop()
@@ -280,6 +291,8 @@ private struct UIP3ControlCenterContentView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            .disabled(isPreviewModalOpen)
+            .accessibilityHidden(isPreviewModalOpen)
 
             if let previewCtx = themeRuntime.previewRenderContext,
                let previewSnap = themeRuntime.previewSnapshot {
@@ -845,7 +858,7 @@ private struct UIP3ThemeCenterPage: View {
                     title: "恢复默认",
                     systemImage: "arrow.counterclockwise",
                     variant: .outlined,
-                    isDisabled: !shell.canRestoreDefault,
+                    isDisabled: !shell.canRestoreDefault || !shell.liveSwitchingEnabled,
                     compact: true,
                     accessibilityHintText: "仅将主题恢复为液态玻璃并将外观设为跟随系统，保留面板模块显隐、辅助功能及音频视图偏好"
                 ) {
@@ -1143,42 +1156,64 @@ private struct UIP5ThemeCatalogCard: View {
         let borderWidth: CGFloat = isApplied ? max(1.5, p.effectiveContourWidth) : p.effectiveContourWidth
 
         VStack(alignment: .leading, spacing: p.spaceRow) {
-            // Built-in vector schematic thumbnail (strictly fixed sample shapes from this theme's real tokens)
-            UIP5ThemeSchematicThumbnail(snapshot: schematicSnapshot)
-                .frame(height: 108)
-                .accessibilityHidden(true)
+            // Clicking the thumbnail or title body directly applies the theme when available/retryable (THEME.md §7).
+            Button {
+                guard !primaryButtonDisabled else { return }
+                _ = themeRuntime.applyTheme(id: card.id)
+            } label: {
+                VStack(alignment: .leading, spacing: p.spaceRow) {
+                    // Built-in vector schematic thumbnail (strictly fixed sample shapes from this theme's real tokens)
+                    UIP5ThemeSchematicThumbnail(snapshot: schematicSnapshot)
+                        .frame(height: 108)
+                        .accessibilityHidden(true)
 
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .center, spacing: 6) {
-                    Text(card.displayName)
-                        .font(p.snapshot.common.typeBody.swiftUIFont(sizeOverride: 14.5, weightOverride: .semibold))
-                        .foregroundStyle(p.ink)
-                        .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(alignment: .center, spacing: 6) {
+                            Text(card.displayName)
+                                .font(p.snapshot.common.typeBody.swiftUIFont(sizeOverride: 14.5, weightOverride: .semibold))
+                                .foregroundStyle(p.ink)
+                                .lineLimit(1)
 
-                    Text("v\(versionString)")
-                        .font(p.snapshot.common.typeCaption.swiftUIFont(sizeOverride: 11, weightOverride: .medium, forceTabular: true))
-                        .foregroundStyle(p.secondary)
+                            Text("v\(versionString)")
+                                .font(p.snapshot.common.typeCaption.swiftUIFont(sizeOverride: 11, weightOverride: .medium, forceTabular: true))
+                                .foregroundStyle(p.secondary)
 
-                    Spacer(minLength: 4)
+                            Spacer(minLength: 4)
 
-                    if let badge = statusBadge {
-                        statusPill(label: badge.label, tone: badge.tone, palette: p)
+                            if let badge = statusBadge {
+                                statusPill(label: badge.label, tone: badge.tone, palette: p)
+                            }
+                        }
+
+                        Text(card.subtitle)
+                            .font(p.captionFont)
+                            .foregroundStyle(p.secondary)
+                            .lineLimit(2)
+
+                        if let reason = statusReason, !reason.isEmpty {
+                            Text(reason)
+                                .font(p.captionFont)
+                                .foregroundStyle(p.errorText)
+                                .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
-
-                Text(card.subtitle)
-                    .font(p.captionFont)
-                    .foregroundStyle(p.secondary)
-                    .lineLimit(2)
-
-                if let reason = statusReason, !reason.isEmpty {
-                    Text(reason)
-                        .font(p.captionFont)
-                        .foregroundStyle(p.errorText)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(primaryButtonDisabled)
+            .focusable(!primaryButtonDisabled)
+            .focused($cardFocused)
+            .onChange(of: primaryButtonDisabled) { disabled in
+                if disabled {
+                    cardFocused = false
                 }
             }
+            .accessibilityLabel("\(card.displayName)，版本 \(versionString)")
+            .accessibilityValue(statusBadge?.label ?? "可用")
+            .accessibilityHint(primaryButtonDisabled ? "" : "点按直接应用「\(card.displayName)」主题")
 
             HStack(spacing: p.spaceInline) {
                 UIBaseActionButton(
@@ -1220,7 +1255,7 @@ private struct UIP5ThemeCatalogCard: View {
             RoundedRectangle(cornerRadius: innerRadius, style: .continuous)
                 .strokeBorder(borderColor, lineWidth: borderWidth)
         }
-        .uiThemeFocusRing(isFocused: cardFocused, cornerRadius: innerRadius)
+        .uiThemeFocusRing(isFocused: cardFocused && !primaryButtonDisabled, cornerRadius: innerRadius)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(card.displayName)，版本 \(versionString)")
         .accessibilityValue(statusBadge?.label ?? "可用")
@@ -1396,6 +1431,7 @@ private struct UIP5ThemeIsolatedPreviewModal: View {
     let previewSnapshot: UITheme.ThemeSnapshot
     let previewContext: UIThemeRenderContext
 
+    @FocusState private var isCloseButtonFocused: Bool
     @State private var sampleToggleOn: Bool = true
     @State private var sampleBrightness: Double = 72
 
@@ -1421,6 +1457,11 @@ private struct UIP5ThemeIsolatedPreviewModal: View {
                 .environment(\.colorScheme, previewMode == .dark ? .dark : .light)
                 .frame(maxWidth: 560)
                 .padding(24)
+        }
+        .onAppear {
+            DispatchQueue.main.async {
+                isCloseButtonFocused = true
+            }
         }
         .accessibilityAddTraits(.isModal)
     }
@@ -1460,8 +1501,12 @@ private struct UIP5ThemeIsolatedPreviewModal: View {
                         .frame(width: 28, height: 28)
                         .background { Circle().fill(p.tile) }
                         .overlay { Circle().strokeBorder(p.effectiveContourColor, lineWidth: p.effectiveContourWidth) }
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .focusable()
+                .focused($isCloseButtonFocused)
+                .uiThemeFocusRing(isFocused: isCloseButtonFocused, isCapsule: true)
                 .accessibilityLabel("关闭预览")
                 .accessibilityHint("关闭隔离预览并保持当前主题不变")
             }

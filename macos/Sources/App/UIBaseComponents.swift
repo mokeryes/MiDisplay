@@ -1029,6 +1029,7 @@ struct UIBaseRangeSlider: View {
 
     @Environment(\.uiTheme) private var theme
     @FocusState private var isFocused: Bool
+    @GestureState private var isDragGestureActive: Bool = false
     @State private var isDragging: Bool = false
     @State private var draftValue: Double? = nil
     @State private var isScrollEditing: Bool = false
@@ -1227,6 +1228,9 @@ struct UIBaseRangeSlider: View {
                 .contentShape(Rectangle())
                 .gesture(
                     DragGesture(minimumDistance: 0)
+                        .updating($isDragGestureActive) { _, state, _ in
+                            state = true
+                        }
                         .onChanged { gesture in
                             guard isInteractive else { return }
                             cancelScrollDebounce()
@@ -1291,6 +1295,21 @@ struct UIBaseRangeSlider: View {
         }
         .onChange(of: isDisabled) { disabled in
             if disabled {
+                abortActiveInteraction(reason: .captureLost)
+            }
+        }
+        .onChange(of: isDragGestureActive) { active in
+            if !active && isDragging {
+                abortActiveInteraction(reason: .captureLost)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+            if isDragging || isScrollEditing {
+                abortActiveInteraction(reason: .captureLost)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            if isDragging || isScrollEditing {
                 abortActiveInteraction(reason: .captureLost)
             }
         }
