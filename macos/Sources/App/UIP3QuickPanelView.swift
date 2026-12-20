@@ -526,12 +526,15 @@ struct UIP3QuickPanelView: View {
                 // Display-01: Screen Selector
                 displaySelectorGroup(selected: selected, palette: p)
 
-                // Display-02: Adjustment Group (Brightness, Contrast D04, Volume D05 mutually exclusive with showAudioMixerInPanel)
+                // Display-02: Adjustment Group (Brightness, Contrast D04, Volume D05 mutually exclusive with showAudioMixerInPanel when Batch 6 audio is enabled)
                 UIP4DisplayAdjustmentCard(
                     state: state,
                     adapter: adapter,
                     screenId: selected.id,
-                    hideVolumeControl: state.showAudioMixerInPanel
+                    hideVolumeControl: UIP4AudioSettings.AudioDeckVisibilityPolicy.shouldHideDisplayHardwareVolume(
+                        showAudioMixerInPanel: state.showAudioMixerInPanel,
+                        isAudioPagesEnabled: adapter.isAudioPagesEnabled
+                    )
                 )
 
                 // Display-03: Picture Mode & Local Dimming (Smart displays ONLY, respecting showPictureControlsInPanel)

@@ -855,7 +855,59 @@ final class AudioMixerCoordinator: ObservableObject {
     }
 
     func isMicActivelyCapturing(_ globalId: String) -> Bool {
-        globalId == activeMicGlobalId && !micMuted && hosts.contains(where: \.receivesActiveMic)
+        guard let micDesc = mics.first(where: { $0.globalId == globalId && $0.isInput }) else {
+            return false
+        }
+        let localReceivesMic = AudioMixerStateReducer.resolveMicReceiveEnabled(
+            micReceivers: mixerState.micReceivers,
+            hostId: localHostId
+        )
+        let peerConnected = (peerLink?.isConnected == true)
+        let connectedPeerHostId = peerConnected ? peerLink?.connectedPeerHostId : nil
+        let owningPeerConnected = (connectedPeerHostId != nil && connectedPeerHostId == micDesc.hostId)
+        let remoteSubscribedActiveMic = peerConnected && peerSubscriptionByHostId.values.contains(where: { $0.wantActiveMic })
+        let connectedPeerReceivesMic: Bool = {
+            guard let peerId = connectedPeerHostId else { return false }
+            return AudioMixerStateReducer.resolveMicReceiveEnabled(
+                micReceivers: mixerState.micReceivers,
+                hostId: peerId
+            )
+        }()
+
+        return UIP4AudioSettings.AudioMicDispatchPolicy.isMicActivelyCapturing(
+            micGlobalId: globalId,
+            activeMicGlobalId: activeMicGlobalId,
+            micIsOnline: micDesc.isOnline,
+            micMuted: micMuted,
+            isLocalMic: micDesc.hostId == localHostId,
+            localReceivesMic: localReceivesMic,
+            localVirtualMicAvailable: virtualMicStatus.isAvailable,
+            peerConnected: peerConnected,
+            owningPeerConnected: owningPeerConnected,
+            remoteSubscribedActiveMic: remoteSubscribedActiveMic,
+            connectedPeerReceivesMic: connectedPeerReceivesMic
+        )
+    }
+
+    /// 已授权接收活跃麦克风的主机 ID 集合（含离线已配对主机，用于 Audio-07 离线暂停提示）
+    var authorizedMicReceiverHostIds: Set<String> {
+        var ids = Set(mixerState.micReceivers.compactMap { (hostId, enabled) in
+            enabled ? hostId : nil
+        })
+        for host in hosts where host.receivesActiveMic {
+            ids.insert(host.hostId)
+        }
+        if let paired = peerLink?.pairedPeer {
+            let trimmedId = paired.peerHostId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedId.isEmpty,
+               AudioMixerStateReducer.resolveMicReceiveEnabled(
+                   micReceivers: mixerState.micReceivers,
+                   hostId: trimmedId
+               ) {
+                ids.insert(trimmedId)
+            }
+        }
+        return ids
     }
 
     func beginMasterVolumeDrag() {

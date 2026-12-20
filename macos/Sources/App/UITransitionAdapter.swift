@@ -491,7 +491,7 @@ final class UITransitionAdapter: ObservableObject {
         }
         nextSummary.connected = state.peerLink.isConnected
         nextSummary.transfers = state.clipboardSync.transfers.count
-        nextSummary.outputs = state.audioMixer.outputs.count
+        nextSummary.outputs = state.audioMixer.outputs.filter(\.isOnline).count
 
         sequence += 1
         store.receive(nextSummary, session: store.session, sequence: sequence)

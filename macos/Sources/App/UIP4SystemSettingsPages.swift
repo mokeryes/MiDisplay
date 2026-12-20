@@ -167,15 +167,8 @@ struct UIP4KeysSettingsPage: View {
         case .selected:
             return .selected
         case .monitor(let uuid):
-            let cachedName: String = {
-                if let smart = state.controllers.first(where: { $0.id == uuid }) {
-                    return state.resolvedMonitorName(for: smart)
-                }
-                if let ext = state.externalControllers.first(where: { $0.id == uuid }) {
-                    return ext.displayName
-                }
-                return "已保存显示器（\(uuid.uuidString.prefix(8))）"
-            }()
+            let cachedName = state.cachedDisplayName(forFixedTargetUUID: uuid)
+                ?? "已保存显示器（\(uuid.uuidString.prefix(8))）"
             return .fixedDisplay(id: uuid.uuidString, cachedName: cachedName)
         }
     }
@@ -336,13 +329,9 @@ struct UIP4KeysSettingsPage: View {
             let isOnlineSmart = onlineSmart.contains { $0.id == uuid }
             let isOnlineExt = onlineExternal.contains { $0.id == uuid }
             guard !isOnlineSmart && !isOnlineExt else { return nil }
-            if let smart = state.controllers.first(where: { $0.id == uuid }) {
-                return (uuid, state.resolvedMonitorName(for: smart))
-            }
-            if let ext = state.externalControllers.first(where: { $0.id == uuid }) {
-                return (uuid, ext.displayName)
-            }
-            return (uuid, "已保存显示器（\(uuid.uuidString.prefix(8))）")
+            let resolvedName = state.cachedDisplayName(forFixedTargetUUID: uuid)
+                ?? "已保存显示器（\(uuid.uuidString.prefix(8))）"
+            return (uuid, resolvedName)
         }()
 
         return VStack(spacing: p.spaceInline) {
@@ -602,8 +591,11 @@ struct UIP4PermissionsSettingsPage: View {
             }
         }
         .onAppear {
-            // Passive snapshot read only: NEVER auto-prompts system dialogs!
-            state.refreshSystemPermissions(reprobeLocalNetwork: false)
+            // Passive snapshot read only: NEVER triggers first-time local network prompt;
+            // once previously probed, re-reads live status without prompting.
+            state.refreshSystemPermissions(
+                reprobeLocalNetwork: state.permissionManager.hasStartedLocalNetworkProbe
+            )
         }
     }
 
@@ -681,15 +673,21 @@ struct UIP4PermissionsSettingsPage: View {
         case .accessibility:
             state.openAccessibilitySettings()
         case .localNetwork:
+            // Explicitly trigger local network registration probe so the app appears in
+            // System Settings -> Local Network, then open Settings.
+            state.refreshSystemPermissions(reprobeLocalNetwork: true)
             state.openLocalNetworkSettings()
         case .bluetooth:
             state.openBluetoothSettings()
         }
     }
 
-    /// Passive recheck: strictly reads current permission state without prompting system dialogs.
+    /// Passive recheck: strictly reads current permission state without prompting first-time dialogs;
+    /// if local network was previously probed by user action, safely re-verifies live status.
     private func passiveRecheckPermissions() {
-        state.refreshSystemPermissions(reprobeLocalNetwork: false)
+        state.refreshSystemPermissions(
+            reprobeLocalNetwork: state.permissionManager.hasStartedLocalNetworkProbe
+        )
         state.refreshVolumeKeyCapture()
         lastRecheckAt = Date()
     }
@@ -723,6 +721,8 @@ struct UIP4UpdatesSettingsPage: View {
             return .downloading(version: version, progress: progress)
         case .verifying(let version):
             return .verifying(version: version)
+        case .awaitingSignatureConfirm(let version, let reason):
+            return .awaitingSignatureConfirm(version: version, warningReason: reason)
         case .installing(let version):
             return .installing(version: version)
         case .failed(let message, let fallbackURL):
@@ -999,11 +999,41 @@ struct UIP4LogsDiagnosticsPage: View {
                         }
                     }
 
-                    if let notice = state.diagnosticLogNotice, !notice.isEmpty {
+                    switch diagnosticsState.exportResult {
+                    case .idle:
+                        if let notice = state.diagnosticLogNotice, !notice.isEmpty {
+                            UIBaseInlineNotice(
+                                kind: state.diagnosticLogNoticeIsError ? .recoverable : .empty,
+                                title: state.diagnosticLogNoticeIsError ? "日志操作提示" : "日志操作完成",
+                                reason: notice
+                            )
+                        }
+                    case .cancelled:
                         UIBaseInlineNotice(
-                            kind: state.diagnosticLogNoticeIsError ? .recoverable : .empty,
-                            title: state.diagnosticLogNoticeIsError ? "日志操作提示" : "日志操作完成",
-                            reason: notice
+                            kind: .empty,
+                            title: diagnosticsState.exportResult.statusLabel,
+                            reason: "您已取消本次诊断日志保存，未写入任何文件。",
+                            onDismiss: {
+                                diagnosticsState.recordExportResult(.idle)
+                            }
+                        )
+                    case .exported:
+                        UIBaseInlineNotice(
+                            kind: .empty,
+                            title: "诊断日志导出成功",
+                            reason: diagnosticsState.exportResult.statusLabel,
+                            onDismiss: {
+                                diagnosticsState.recordExportResult(.idle)
+                            }
+                        )
+                    case .failed:
+                        UIBaseInlineNotice(
+                            kind: .recoverable,
+                            title: "诊断日志导出失败",
+                            reason: diagnosticsState.exportResult.statusLabel,
+                            onDismiss: {
+                                diagnosticsState.recordExportResult(.idle)
+                            }
                         )
                     }
 
@@ -1036,7 +1066,8 @@ struct UIP4LogsDiagnosticsPage: View {
                             compact: true,
                             accessibilityHintText: "打开系统保存面板导出脱敏后的完整运行诊断日志"
                         ) {
-                            state.exportDiagnosticLog()
+                            let result = state.exportDiagnosticLogWithResult()
+                            diagnosticsState.recordExportResult(result)
                         }
 
                         Spacer(minLength: 4)
@@ -1061,6 +1092,7 @@ struct UIP4LogsDiagnosticsPage: View {
                             primaryActionTitle: "确认清空日志",
                             onPrimaryAction: {
                                 if diagnosticsState.confirmClear() {
+                                    diagnosticsState.recordExportResult(.idle)
                                     state.clearLogs()
                                 }
                             },
