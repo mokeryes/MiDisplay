@@ -1755,6 +1755,25 @@ fn sim_08_sensitive_boundary_winlogon_freeze_and_blake3_audit_tamper_detection()
         ));
 
         if resume_after {
+            // P0-4: Resume MUST be refused while sensitive boundary is still active!
+            assert!(matches!(
+                rt.dispatch_intent(&RuntimeIntent {
+                    kind: MdIntentKind::AgentResumeSession,
+                    flags: (MdIntentOrigin::LocalUi as u32) | MD_INTENT_FLAG_USER_CONFIRMED,
+                    int_arg0: 0,
+                    int_arg1: 0,
+                    payload: Vec::new(),
+                }),
+                Err(RuntimeError::PermissionDenied(_))
+            ));
+            // OS explicitly clears the sensitive boundary first.
+            let _ = rt
+                .agent_notify_sensitive_boundary(
+                    SensitiveBoundaryKind::Cleared,
+                    "cleared",
+                    clock.advance_us(500),
+                )
+                .expect("notify sensitive boundary cleared");
             rt.dispatch_intent(&RuntimeIntent {
                 kind: MdIntentKind::AgentResumeSession,
                 flags: (MdIntentOrigin::LocalUi as u32) | MD_INTENT_FLAG_USER_CONFIRMED,
@@ -1762,7 +1781,7 @@ fn sim_08_sensitive_boundary_winlogon_freeze_and_blake3_audit_tamper_detection()
                 int_arg1: 0,
                 payload: Vec::new(),
             })
-            .expect("confirmed LocalUi resume");
+            .expect("confirmed LocalUi resume succeeds after Cleared");
             assert_eq!(
                 rt.snapshot().active_agent_session.state,
                 AgentSessionState::Active as u8
@@ -1876,4 +1895,536 @@ fn sim_08_sensitive_boundary_winlogon_freeze_and_blake3_audit_tamper_detection()
         ),
         "wrong 32-byte MAC key must fail verification"
     );
+}
+
+// ===========================================================================
+// Part C: Wave 5B L4 Audit Regression Suites (P0-2..P0-4, P1-1, P1-7, P2-5)
+// ===========================================================================
+
+/// Encodes a single-event `0x32 KvmInputBatch` (optionally with `FLAG_HAS_ACTOR_EXT` trailer).
+fn encode_0x32_single_event(
+    session_id: u32,
+    actor_short_id: Option<u64>,
+    kind_u8: u8,
+    event_flags: u8,
+    code: u16,
+    val_x: i32,
+    val_y: i32,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(28);
+    out.extend_from_slice(&session_id.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    let batch_flags: u16 = if actor_short_id.is_some() { 0x0002 } else { 0 };
+    out.extend_from_slice(&batch_flags.to_be_bytes());
+    out.push(kind_u8);
+    out.push(event_flags);
+    out.extend_from_slice(&code.to_be_bytes());
+    out.extend_from_slice(&val_x.to_be_bytes());
+    out.extend_from_slice(&val_y.to_be_bytes());
+    if let Some(aid) = actor_short_id {
+        out.extend_from_slice(&aid.to_be_bytes());
+    }
+    out
+}
+
+#[test]
+fn sim_04_multi_packet_0x32_drag_freeze_and_ai_button_preemption_rollback() {
+    let (rt, clock) = make_sim08_runtime(CapabilityFlags::CAP_SYNC_PLAYOUT_V3);
+    let win_a = host_win_a();
+    let win_b = host_win_b();
+
+    rt.kvm_register_peer(win_a.clone(), HostOsKind::Windows)
+        .expect("register win_a");
+    rt.kvm_register_peer(win_b.clone(), HostOsKind::Windows)
+        .expect("register win_b");
+    rt.kvm_update_peer_rtt(&win_a, 2_000, true, 0).unwrap();
+    rt.kvm_update_peer_rtt(&win_b, 2_000, true, 0).unwrap();
+
+    rt.dispatch_intent(&RuntimeIntent {
+        kind: MdIntentKind::KvmSetPoolMode,
+        flags: MdIntentOrigin::LocalUi as u32,
+        int_arg0: KvmPoolMode::PooledOpen as i64,
+        int_arg1: 0,
+        payload: Vec::new(),
+    })
+    .unwrap();
+
+    // 1. Multi-packet 0x32 human drag: Packet 1 = Left Down, Packets 2..22 = MouseMoveRel across >300ms.
+    let t0 = clock.now_us();
+    let btn_down_pkt = encode_0x32_single_event(1, None, 3, 1, KvmMouseButton::Left as u16, 0, 0);
+    assert!(rt
+        .kvm_ingest_remote_batch(&win_a, &btn_down_pkt, t0)
+        .expect("win_a left down"));
+    let down_evs = drain_runtime_inject(&rt);
+    assert_eq!(down_evs.len(), 1);
+    assert_eq!(down_evs[0].kind, INJECT_KIND_MOUSE_BTN);
+    assert_eq!(down_evs[0].param1, 1);
+
+    let move_pkt = encode_0x32_single_event(1, None, 1, 0, 0, 4, 2);
+    let challenger_pkt = encode_0x32_single_event(2, None, 1, 0, 0, -9, 9);
+    let mut leaked = 0usize;
+    for step in 1..=20i64 {
+        let t = clock.advance_us(20_000); // 20 * 20 ms = 400 ms > 300 ms
+        // WinA sends separate 0x32 move packet (no buttons_mask on wire!)
+        assert!(rt
+            .kvm_ingest_remote_batch(&win_a, &move_pkt, t)
+            .expect("win_a drag move"));
+        let evs = drain_runtime_inject(&rt);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].kind, INJECT_KIND_MOVE_REL);
+        // Persisted Left button bit (0x01) MUST remain intact in param3!
+        assert_eq!(
+            evs[0].param3 & 0x01,
+            0x01,
+            "persisted Left button mask must survive multi-packet 0x32 move #{step}"
+        );
+
+        // Challenger WinB tries to hijack cursor mid-drag -> MUST be 100% swallowed!
+        let _ = rt
+            .kvm_ingest_remote_batch(&win_b, &challenger_pkt, t + 500)
+            .expect("challenger batch");
+        leaked += drain_runtime_inject(&rt).len();
+        let _ = rt.kvm_tick(t + 1_000, t + 1_000).unwrap();
+    }
+    assert_eq!(leaked, 0, "multi-packet 0x32 drag freeze must leak 0 challenger events");
+
+    // Release WinA button and expire idle lease.
+    let t_rel = clock.advance_us(10_000);
+    let btn_up_pkt = encode_0x32_single_event(1, None, 3, 0, KvmMouseButton::Left as u16, 0, 0);
+    let _ = rt.kvm_ingest_remote_batch(&win_a, &btn_up_pkt, t_rel).unwrap();
+    let _ = drain_runtime_inject(&rt);
+    let t_exp = clock.advance_us(MOTION_LEASE_IDLE_TIMEOUT_US + 10_000);
+    let _ = rt.kvm_tick(t_exp, t_exp).unwrap();
+
+    // 2. Multi-packet 0x32 AI Agent drag + human preemption button rollback!
+    rt.dispatch_intent(&RuntimeIntent {
+        kind: MdIntentKind::AgentSetAuthLevel,
+        flags: (MdIntentOrigin::LocalUi as u32) | MD_INTENT_FLAG_USER_CONFIRMED,
+        int_arg0: AgentAuthLevel::Interactive as i64,
+        int_arg1: 0,
+        payload: Vec::new(),
+    })
+    .unwrap();
+    let (lease, _) = rt
+        .agent_grant_lease(
+            MdIntentOrigin::LocalUi,
+            true,
+            GrantAgentLeaseRequest {
+                lease_id: None,
+                actor_short_id: None,
+                agent_id: "drag-agent".into(),
+                agent_name: "Drag Agent".into(),
+                source_host_id: Some(HOST_WINA_STR.into()),
+                target_host_id: Some(HOST_MAC_STR.into()),
+                target_display_key: "DEL-27".into(),
+                interactive: true,
+            },
+            clock.advance_us(1_000),
+        )
+        .unwrap();
+    let agent_actor_id = lease.actor.short_id;
+
+    // Packet 1: AI Agent holds Left mouse button via 0x32 FLAG_HAS_ACTOR_EXT.
+    let ai_down_pkt = encode_0x32_single_event(
+        10,
+        Some(agent_actor_id),
+        3,
+        1,
+        KvmMouseButton::Left as u16,
+        0,
+        0,
+    );
+    assert!(rt
+        .kvm_ingest_remote_batch(&win_a, &ai_down_pkt, clock.advance_us(1_000))
+        .expect("ai left down"));
+    // Packet 2: AI Agent sends separate 0x32 MouseMoveRel packet.
+    let ai_move_pkt = encode_0x32_single_event(10, Some(agent_actor_id), 1, 0, 0, 12, -5);
+    assert!(rt
+        .kvm_ingest_remote_batch(&win_a, &ai_move_pkt, clock.advance_us(5_000))
+        .expect("ai drag move"));
+    let _ = drain_runtime_inject(&rt);
+
+    // Physical human mouse nudge preempts AI Agent -> MUST roll back AI Agent's held Left button!
+    let preempt_res = rt.kvm_on_local_hid_event(LocalHidEvent {
+        kind: LOCAL_HID_KIND_MOUSE_MOVE_REL,
+        actor_kind: ActorKind::Human,
+        dx: 3,
+        dy: 0,
+        host_mono_us: clock.advance_us(2_000),
+        ..Default::default()
+    });
+    assert!(preempt_res.human_preemption);
+    let swept = drain_runtime_inject(&rt);
+    assert!(
+        swept.iter().any(|e| {
+            e.kind == INJECT_KIND_MOUSE_BTN
+                && e.hid_usage == HidUsage(KvmMouseButton::Left as u16)
+                && e.param1 == 0
+                && e.actor_id_short == agent_actor_id
+        }),
+        "human preemption must roll back AI Agent Left button after multi-packet 0x32 move"
+    );
+}
+
+#[test]
+fn sim_08_three_node_cross_peer_ai_spoofing_and_zero_lease_id_rejected() {
+    let (rt, clock) = make_sim08_runtime(CapabilityFlags::CAP_SYNC_PLAYOUT_V3);
+    let win_a = host_win_a();
+    let win_b = host_win_b();
+    rt.kvm_register_peer(win_a.clone(), HostOsKind::Windows).unwrap();
+    rt.kvm_register_peer(win_b.clone(), HostOsKind::Windows).unwrap();
+
+    rt.dispatch_intent(&RuntimeIntent {
+        kind: MdIntentKind::AgentSetAuthLevel,
+        flags: (MdIntentOrigin::LocalUi as u32) | MD_INTENT_FLAG_USER_CONFIRMED,
+        int_arg0: AgentAuthLevel::Interactive as i64,
+        int_arg1: 0,
+        payload: Vec::new(),
+    })
+    .unwrap();
+
+    // Grant lease to Host A (WinA) with omitted `actor_short_id` -> random CSPRNG non-zero token!
+    let (lease, _) = rt
+        .agent_grant_lease(
+            MdIntentOrigin::LocalUi,
+            true,
+            GrantAgentLeaseRequest {
+                lease_id: None,
+                actor_short_id: None,
+                agent_id: "host-a-agent".into(),
+                agent_name: "Host A Agent".into(),
+                source_host_id: Some(HOST_WINA_STR.into()),
+                target_host_id: Some(HOST_MAC_STR.into()),
+                target_display_key: "DEL-27".into(),
+                interactive: true,
+            },
+            clock.advance_us(1_000),
+        )
+        .unwrap();
+    let actor_token = lease.actor.short_id;
+    assert_ne!(actor_token, 0);
+
+    // 3rd node (Host C = WinB) spoofs Host A's exact `actor_short_id` in 0x32 FLAG_HAS_ACTOR_EXT!
+    let spoof_pkt = encode_0x32_single_event(99, Some(actor_token), 5, 1, HID_KEY_A, 0, 0);
+    assert!(matches!(
+        rt.kvm_ingest_remote_batch(&win_b, &spoof_pkt, clock.advance_us(1_000)),
+        Err(RuntimeError::PermissionDenied(_))
+    ));
+    assert!(drain_runtime_inject(&rt).is_empty());
+
+    // Audit log MUST record actual spoofing source host (`HOST_WINB_STR`) and denial reason!
+    let jsonl = rt.agent_export_audit_jsonl().unwrap();
+    assert!(jsonl.contains(HOST_WINB_STR));
+    assert!(jsonl.contains("\"outcome\":\"denied_source_host_mismatch\""));
+
+    // Local `agent_submit_input` with `lease_id == 0` MUST be rejected!
+    let key_a = LocalHidEvent {
+        kind: LOCAL_HID_KIND_KEY_DOWN,
+        actor_kind: ActorKind::AiAgent,
+        hid_usage: HidUsage(HID_KEY_A),
+        host_mono_us: clock.advance_us(1_000),
+        ..Default::default()
+    };
+    assert!(matches!(
+        rt.agent_submit_input(0, actor_token, key_a, clock.now_us()),
+        Err(RuntimeError::PermissionDenied(_))
+    ));
+
+    // Legitimate Host A sending the exact same 0x32 packet succeeds!
+    assert!(rt
+        .kvm_ingest_remote_batch(&win_a, &spoof_pkt, clock.advance_us(1_000))
+        .expect("legitimate source host A succeeds"));
+    let evs = drain_runtime_inject(&rt);
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].hid_usage, HidUsage(HID_KEY_A));
+    assert_eq!(evs[0].actor_id_short, actor_token);
+}
+
+#[test]
+fn sim_08_leaseless_ai_intent_origin_matrix_and_paused_sensitive_boundary() {
+    let (rt, clock) = make_sim08_runtime(CapabilityFlags::CAP_SYNC_PLAYOUT_V3);
+
+    // Raise to Interactive WITHOUT granting any lease yet.
+    rt.dispatch_intent(&RuntimeIntent {
+        kind: MdIntentKind::AgentSetAuthLevel,
+        flags: (MdIntentOrigin::LocalUi as u32) | MD_INTENT_FLAG_USER_CONFIRMED,
+        int_arg0: AgentAuthLevel::Interactive as i64,
+        int_arg1: 0,
+        payload: Vec::new(),
+    })
+    .unwrap();
+
+    // 1. Lease-less AiAgent intents (even read-only NoopPing!) MUST be rejected with audit record!
+    let ai_ping = RuntimeIntent {
+        kind: MdIntentKind::NoopPing,
+        flags: MdIntentOrigin::AiAgent as u32,
+        int_arg0: 0,
+        int_arg1: 0,
+        payload: Vec::new(),
+    };
+    assert!(matches!(
+        rt.dispatch_intent(&ai_ping),
+        Err(RuntimeError::PermissionDenied(_))
+    ));
+    let jsonl_leaseless = rt.agent_export_audit_jsonl().unwrap();
+    assert!(jsonl_leaseless.contains("\"outcome\":\"denied_no_active_lease\""));
+
+    // 2. Origin matrix blocks RemotePeer & AiAgent on PeerPairApprove, PeerUnpair,
+    //    ClipboardSetEnabled, and all Agent* lifecycle intents.
+    for &kind in &[
+        MdIntentKind::PeerPairApprove,
+        MdIntentKind::PeerUnpair,
+        MdIntentKind::ClipboardSetEnabled,
+        MdIntentKind::AgentSetAuthLevel,
+        MdIntentKind::AgentPauseSession,
+        MdIntentKind::AgentResumeSession,
+        MdIntentKind::AgentRevokeSession,
+    ] {
+        for &origin in &[MdIntentOrigin::RemotePeer, MdIntentOrigin::AiAgent] {
+            assert!(
+                matches!(
+                    rt.dispatch_intent(&RuntimeIntent {
+                        kind,
+                        flags: (origin as u32) | MD_INTENT_FLAG_USER_CONFIRMED,
+                        int_arg0: 0,
+                        int_arg1: 0,
+                        payload: Vec::new(),
+                    }),
+                    Err(RuntimeError::PermissionDenied(_))
+                ),
+                "{origin:?} must be denied for {kind:?}"
+            );
+        }
+    }
+
+    // 3. Grant active lease -> AiAgent NoopPing succeeds AND writes `"allowed"` audit record!
+    let (_, _) = rt
+        .agent_grant_lease(
+            MdIntentOrigin::LocalUi,
+            true,
+            GrantAgentLeaseRequest {
+                lease_id: Some(88),
+                actor_short_id: Some(12345),
+                agent_id: "intent-agent".into(),
+                agent_name: "Intent Agent".into(),
+                source_host_id: None,
+                target_host_id: None,
+                target_display_key: "DEL-27".into(),
+                interactive: true,
+            },
+            clock.advance_us(1_000),
+        )
+        .unwrap();
+    rt.dispatch_intent(&ai_ping)
+        .expect("active-lease AI ping succeeds");
+    let jsonl_allowed = rt.agent_export_audit_jsonl().unwrap();
+    assert!(jsonl_allowed.contains("\"action_kind\":\"intent.NoopPing\""));
+    assert!(jsonl_allowed.contains("\"outcome\":\"allowed\""));
+
+    // 4. Human preemption -> PausedByHuman -> Winlogon arrives -> transitions to AwaitingConfirm!
+    let preempt = rt.kvm_on_local_hid_event(LocalHidEvent {
+        kind: LOCAL_HID_KIND_MOUSE_MOVE_REL,
+        actor_kind: ActorKind::Human,
+        dx: 2,
+        dy: 0,
+        host_mono_us: clock.advance_us(1_000),
+        ..Default::default()
+    });
+    assert!(preempt.human_preemption);
+    assert_eq!(
+        rt.snapshot().active_agent_session.state,
+        AgentSessionState::PausedByHuman as u8
+    );
+
+    let (_, changed, _) = rt
+        .agent_notify_sensitive_boundary(
+            SensitiveBoundaryKind::Winlogon,
+            "UAC while PausedByHuman",
+            clock.advance_us(1_000),
+        )
+        .unwrap();
+    assert!(changed);
+    assert_eq!(
+        rt.snapshot().active_agent_session.state,
+        AgentSessionState::AwaitingConfirm as u8
+    );
+
+    // Resume MUST remain blocked while Winlogon is active!
+    let resume_intent = RuntimeIntent {
+        kind: MdIntentKind::AgentResumeSession,
+        flags: (MdIntentOrigin::LocalUi as u32) | MD_INTENT_FLAG_USER_CONFIRMED,
+        int_arg0: 0,
+        int_arg1: 0,
+        payload: Vec::new(),
+    };
+    assert!(matches!(
+        rt.dispatch_intent(&resume_intent),
+        Err(RuntimeError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        rt.dispatch_intent(&ai_ping),
+        Err(RuntimeError::PermissionDenied(_))
+    ));
+
+    // OS emits Cleared -> now resume succeeds and AI ping works again!
+    let _ = rt
+        .agent_notify_sensitive_boundary(
+            SensitiveBoundaryKind::Cleared,
+            "desktop restored",
+            clock.advance_us(1_000),
+        )
+        .unwrap();
+    rt.dispatch_intent(&resume_intent)
+        .expect("resume succeeds after OS Cleared");
+    assert_eq!(
+        rt.snapshot().active_agent_session.state,
+        AgentSessionState::Active as u8
+    );
+    rt.dispatch_intent(&ai_ping)
+        .expect("AI ping works after Cleared + confirmed resume");
+}
+
+#[test]
+fn sim_08_audit_restart_continuity_tail_truncation_deletion_and_csprng_key() {
+    let tmp = std::env::temp_dir().join(format!(
+        "midisplay_sim08_audit_restart_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let data_dir = tmp.to_string_lossy().into_owned();
+
+    let make_disk_rt = |dir: &str| {
+        let clock = Arc::new(VirtualClock::new(20_000_000));
+        let mut cfg = CoreRuntimeConfig::with_defaults(host_mac(), "MacBook-Pro", "macos");
+        cfg.data_dir = dir.to_owned();
+        let rt = CoreRuntime::new(cfg, Arc::clone(&clock) as Arc<dyn MonotonicClockSource>)
+            .expect("create disk CoreRuntime");
+        (rt, clock)
+    };
+
+    // 1. Fresh runtime in Off mode -> ZERO audit directory / key I/O!
+    let (rt_other, _) = make_disk_rt("");
+    let (key1, count1) = {
+        let (rt1, clock1) = make_disk_rt(&data_dir);
+        assert!(!tmp.join("audit").exists(), "zero I/O in Off mode");
+
+        // Escalate to Interactive -> lazily writes `.audit_key` (0600 on Unix) and starts chain.
+        rt1.dispatch_intent(&RuntimeIntent {
+            kind: MdIntentKind::AgentSetAuthLevel,
+            flags: (MdIntentOrigin::LocalUi as u32) | MD_INTENT_FLAG_USER_CONFIRMED,
+            int_arg0: AgentAuthLevel::Interactive as i64,
+            int_arg1: 0,
+            payload: Vec::new(),
+        })
+        .unwrap();
+        let (lease, _) = rt1
+            .agent_grant_lease(
+                MdIntentOrigin::LocalUi,
+                true,
+                GrantAgentLeaseRequest {
+                    lease_id: Some(1),
+                    actor_short_id: None,
+                    agent_id: "persist-agent".into(),
+                    agent_name: "Persist Agent".into(),
+                    source_host_id: None,
+                    target_host_id: None,
+                    target_display_key: "DEL-27".into(),
+                    interactive: true,
+                },
+                clock1.advance_us(1_000),
+            )
+            .unwrap();
+        let _ = rt1
+            .agent_submit_input(
+                lease.lease_id,
+                lease.actor.short_id,
+                LocalHidEvent {
+                    kind: LOCAL_HID_KIND_KEY_DOWN,
+                    actor_kind: ActorKind::AiAgent,
+                    hid_usage: HidUsage(HID_KEY_S),
+                    host_mono_us: clock1.advance_us(1_000),
+                    ..Default::default()
+                },
+                clock1.now_us(),
+            )
+            .unwrap();
+
+        let key1 = rt1.agent_audit_mac_key().unwrap();
+        let key_other = rt_other.agent_audit_mac_key().unwrap();
+        assert_ne!(
+            key1, key_other,
+            "CSPRNG MAC key must not be deterministically derived from public HostId"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(tmp.join("audit").join(".audit_key"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, ".audit_key must have 0600 permissions on Unix");
+        }
+
+        let jsonl = rt1.agent_export_audit_jsonl().unwrap();
+        let count1 = rt1.agent_verify_audit_jsonl(&jsonl).unwrap();
+        assert!(count1 >= 3);
+        (key1, count1)
+    };
+
+    // 2. Restart runtime on same `data_dir` -> loads `.audit_key`, resumes seq & hash seamlessly!
+    {
+        let (rt2, _clock2) = make_disk_rt(&data_dir);
+        assert_eq!(rt2.agent_audit_mac_key().unwrap(), key1);
+        rt2.dispatch_intent(&RuntimeIntent {
+            kind: MdIntentKind::AgentSetAuthLevel,
+            flags: (MdIntentOrigin::LocalUi as u32) | MD_INTENT_FLAG_USER_CONFIRMED,
+            int_arg0: AgentAuthLevel::Interactive as i64,
+            int_arg1: 0,
+            payload: Vec::new(),
+        })
+        .unwrap();
+
+        let jsonl2 = rt2.agent_export_audit_jsonl().unwrap();
+        let count2 = rt2.agent_verify_audit_jsonl(&jsonl2).unwrap();
+        assert_eq!(count2, count1 + 1, "restart must continue chain monotonically");
+
+        // 3. Tail truncation (N - 1 lines) and full deletion ("") MUST be caught!
+        let lines: Vec<&str> = jsonl2.lines().collect();
+        let truncated_tail = format!("{}\n", lines[..lines.len() - 1].join("\n"));
+        assert!(matches!(
+            rt2.agent_verify_audit_jsonl(&truncated_tail),
+            Err(AuditVerifyError::TailMismatch { .. })
+        ));
+        assert!(matches!(
+            rt2.agent_verify_audit_jsonl(""),
+            Err(AuditVerifyError::TailMismatch { .. })
+        ));
+    }
+
+    // 4. Corrupt on-disk `agent_audit.jsonl` -> Runtime #3 MUST fail closed & stay in Off!
+    let log_path = tmp.join("audit").join("agent_audit.jsonl");
+    let corrupted = std::fs::read_to_string(&log_path)
+        .unwrap()
+        .replace("persist-agent", "forged-agent");
+    std::fs::write(&log_path, corrupted).unwrap();
+    {
+        let (rt3, _) = make_disk_rt(&data_dir);
+        assert!(matches!(
+            rt3.dispatch_intent(&RuntimeIntent {
+                kind: MdIntentKind::AgentSetAuthLevel,
+                flags: (MdIntentOrigin::LocalUi as u32) | MD_INTENT_FLAG_USER_CONFIRMED,
+                int_arg0: AgentAuthLevel::Interactive as i64,
+                int_arg1: 0,
+                payload: Vec::new(),
+            }),
+            Err(RuntimeError::Proto(_))
+        ));
+        assert_eq!(
+            rt3.snapshot().active_agent_session.auth_level,
+            AgentAuthLevel::Off as u8
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -12,14 +12,14 @@
 
 use crate::RuntimeError;
 use midisplay_display_sync::{
-    BlePortHostCommand, CalibrationCursorFrame, CalibrationReason, CalibrationStateSync,
-    ConnectedHostOs, DdcExecutor, DdcMonitorDescriptor, DdcRelayAck, DdcRelayRequest,
-    DisplaySyncCoordinator, DisplaySyncSnapshotSummary, EdgePortalGlowState, LinkedTransport,
-    LocalSeamWarpEngine, LocalSeamWarpResult, OffHostDisconnectAction, OffHostDisconnectInput,
-    OffHostMonitorSnapshot, PortHostAttributionAction, PortHostAttributionInput, PortHostLease,
-    PortHostSync, ScreenPoint, SharedMonitorGroup, SharedMonitorMatcher, SmartMonitorPortBinding,
-    SoftKvmSuppressionGate, SystemDisplayDescriptor, UnifiedWorkspaceLayout, WorkspaceSeam,
-    PPI_RECOMMENDATION_THRESHOLD,
+    normalize_pnp_id, AutoDisconnectedRecord, BlePortHostCommand, CalibrationCursorFrame,
+    CalibrationReason, CalibrationStateSync, ConnectedHostOs, DdcExecutor, DdcMonitorDescriptor,
+    DdcRelayAck, DdcRelayErrorCode, DdcRelayRequest, DisplaySyncCoordinator,
+    DisplaySyncSnapshotSummary, EdgePortalGlowState, LinkedTransport, LocalSeamWarpEngine,
+    LocalSeamWarpResult, OffHostDisconnectAction, OffHostDisconnectInput, OffHostMonitorSnapshot,
+    PortHostAttributionAction, PortHostAttributionInput, PortHostLease, PortHostSync, ScreenPoint,
+    SharedMonitorGroup, SharedMonitorMatcher, SmartMonitorPortBinding, SoftKvmSuppressionGate,
+    SystemDisplayDescriptor, UnifiedWorkspaceLayout, WorkspaceSeam, PPI_RECOMMENDATION_THRESHOLD,
 };
 use midisplay_proto::HostId;
 use serde::{Deserialize, Serialize};
@@ -70,6 +70,8 @@ pub enum DisplayCommandRequest {
         merge_lww: bool,
         #[serde(default)]
         smart_bindings: Option<Vec<SmartMonitorPortBinding>>,
+        #[serde(default)]
+        active_shared_monitor_owners: Option<BTreeMap<String, HostId>>,
     },
     QueryTopology,
     LocalSeamWarp {
@@ -118,6 +120,36 @@ pub enum DisplayCommandRequest {
         is_topology_rebuild_active: bool,
         current_displays: Vec<SystemDisplayDescriptor>,
         monitors: Vec<OffHostMonitorSnapshot>,
+        now_ms: i64,
+    },
+    /// Records a user's manual display enable/disable override so `OffHostDisconnectPolicy`
+    /// never fights manual user actions (`note_user_manual_enable` / `note_user_manual_disable`).
+    OffHostNoteManualOverride {
+        #[serde(default)]
+        monitor_id: Option<String>,
+        #[serde(default)]
+        display_id: Option<u32>,
+        enabled: bool,
+        #[serde(default)]
+        effective_source: Option<u16>,
+        #[serde(default)]
+        effective_local_port: Option<u16>,
+    },
+    /// Reports the OS execution result of an emitted `OffHostDisconnectAction` so failed
+    /// `setDisplayEnabled` calls roll back state and preserve 250 ms retry scheduling.
+    #[serde(alias = "off_host_commit_result")]
+    OffHostActionOutcome {
+        monitor_id: String,
+        was_reconnect: bool,
+        succeeded: bool,
+        #[serde(default)]
+        original_record: Option<AutoDisconnectedRecord>,
+        #[serde(default)]
+        display_id: Option<u32>,
+        #[serde(default)]
+        local_port: Option<u16>,
+        #[serde(default)]
+        disconnected_at_ms: Option<i64>,
         now_ms: i64,
     },
     DdcRelay {
@@ -312,10 +344,106 @@ struct DdcExecuteLocalResponse {
 }
 
 #[derive(Clone, Debug, Serialize)]
+struct OffHostAckResponse {
+    ok: bool,
+    auto_disconnected_count: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
 struct CalibrationSyncResponse {
     active: bool,
     sync: Option<CalibrationStateSync>,
     summary: DisplaySyncSnapshotSummary,
+}
+
+/// Phase-2 DDC hardware execution payload deferred until AFTER `Mutex<RuntimeInner>` is dropped
+/// (eliminating callback re-entrancy deadlocks, P0-1).
+#[derive(Clone, Debug)]
+pub(crate) enum PendingDdcExecution {
+    IncomingRelay {
+        request_id: u64,
+        display_key: String,
+        vcp_code: u8,
+        value: u16,
+        elapsed_ms: u32,
+    },
+    Local {
+        display_key: String,
+        vcp_code: u8,
+        value: u16,
+    },
+}
+
+impl PendingDdcExecution {
+    /// Executes the DDC/CI VCP write synchronously outside any runtime lock.
+    pub fn execute_unlocked(&self, ddc_executor: Option<&mut dyn DdcExecutor>) -> Result<(), String> {
+        let mut fallback = UnwiredDdcExecutor;
+        let exec: &mut dyn DdcExecutor = match ddc_executor {
+            Some(e) => e,
+            None => &mut fallback,
+        };
+        let (display_key, vcp_code, value) = match self {
+            Self::IncomingRelay {
+                display_key,
+                vcp_code,
+                value,
+                ..
+            }
+            | Self::Local {
+                display_key,
+                vcp_code,
+                value,
+            } => (display_key.as_str(), *vcp_code, *value),
+        };
+        exec.set_vcp(display_key, vcp_code, value)
+    }
+
+    /// Formats the Phase-3 JSON response from the unlocked DDC execution result.
+    pub fn into_response_json(self, result: Result<(), String>) -> Result<String, RuntimeError> {
+        match self {
+            Self::IncomingRelay {
+                request_id,
+                display_key,
+                value,
+                elapsed_ms,
+                ..
+            } => {
+                let ack = match result {
+                    Ok(()) => DdcRelayAck::success(request_id, display_key, value, elapsed_ms),
+                    Err(err) => DdcRelayAck::failure(
+                        request_id,
+                        DdcRelayErrorCode::BusWriteFailed,
+                        err,
+                        Some(display_key),
+                        elapsed_ms,
+                    ),
+                };
+                serde_json::to_string(&ack).map_err(|e| RuntimeError::Proto(e.to_string()))
+            }
+            Self::Local { .. } => {
+                let resp = match result {
+                    Ok(()) => DdcExecuteLocalResponse {
+                        ok: true,
+                        error: None,
+                    },
+                    Err(err) => DdcExecuteLocalResponse {
+                        ok: false,
+                        error: Some(err),
+                    },
+                };
+                serde_json::to_string(&resp).map_err(|e| RuntimeError::Proto(e.to_string()))
+            }
+        }
+    }
+}
+
+/// Phase-1 result of preparing a `DisplayCommandRequest` under `Mutex<RuntimeInner>`.
+pub(crate) enum PreparedDisplayCommand {
+    Completed {
+        response_json: String,
+        mutated: bool,
+    },
+    NeedsDdcExecute(PendingDdcExecution),
 }
 
 /// Runtime-owned M3 + M4 display sync control state.
@@ -323,6 +451,10 @@ struct CalibrationSyncResponse {
 pub(crate) struct DisplaySyncControlState {
     pub coordinator: DisplaySyncCoordinator,
     pub calibration_override_active: bool,
+    /// Snapshots of `AutoDisconnectedRecord` removed by `OffHostEval` reconnect actions so
+    /// subsequent `OffHostActionOutcome { was_reconnect: true, succeeded: false }` can restore
+    /// them even when the caller omits `original_record`.
+    last_reconnect_records: BTreeMap<String, AutoDisconnectedRecord>,
 }
 
 impl DisplaySyncControlState {
@@ -330,6 +462,7 @@ impl DisplaySyncControlState {
         Self {
             coordinator: DisplaySyncCoordinator::new(local_host_id),
             calibration_override_active: false,
+            last_reconnect_records: BTreeMap::new(),
         }
     }
 
@@ -385,17 +518,16 @@ impl DisplaySyncControlState {
         }
     }
 
-    /// Handles `MdIntentKind::DisplayDdcSetVcp`, invoking `executor` if provided.
-    pub fn handle_ddc_set_vcp_intent(
-        &mut self,
+    /// Parses & validates `MdIntentKind::DisplayDdcSetVcp` payload into `(display_key, vcp_code, value)`
+    /// without invoking `DdcExecutor` (so the caller can drop `Mutex<RuntimeInner>` first).
+    pub fn parse_ddc_set_vcp_intent(
         int_arg0: i64,
         int_arg1: i64,
         payload: &[u8],
-        executor: Option<&mut dyn DdcExecutor>,
-    ) -> Result<(), RuntimeError> {
-        let cmd = if !payload.is_empty() && payload[0] == b'{' {
+    ) -> Result<DisplayDdcSetVcpPayload, RuntimeError> {
+        if !payload.is_empty() && payload[0] == b'{' {
             serde_json::from_slice::<DisplayDdcSetVcpPayload>(payload)
-                .map_err(|e| RuntimeError::InvalidArg(format!("invalid DDC intent JSON: {e}")))?
+                .map_err(|e| RuntimeError::InvalidArg(format!("invalid DDC intent JSON: {e}")))
         } else {
             let display_key = std::str::from_utf8(payload)
                 .map_err(|_| RuntimeError::InvalidArg("display_key not utf-8".into()))?
@@ -404,28 +536,22 @@ impl DisplaySyncControlState {
                 .map_err(|_| RuntimeError::InvalidArg("vcp_code out of u8 range".into()))?;
             let value = u16::try_from(int_arg1)
                 .map_err(|_| RuntimeError::InvalidArg("vcp value out of u16 range".into()))?;
-            DisplayDdcSetVcpPayload {
+            Ok(DisplayDdcSetVcpPayload {
                 display_key,
                 vcp_code,
                 value,
-            }
-        };
-
-        if let Some(exec) = executor {
-            exec.set_vcp(&cmd.display_key, cmd.vcp_code, cmd.value)
-                .map_err(RuntimeError::Io)?;
+            })
         }
-        Ok(())
     }
 
-    /// Multiplexed JSON command dispatcher for M3/M4 display sync operations.
+    /// Phase-1 multiplexed JSON command dispatcher for M3/M4 display sync operations.
     ///
-    /// Returns `(response_json, snapshot_mutated)`.
-    pub fn handle_command_json(
+    /// Commands that invoke `DdcExecutor` return `PreparedDisplayCommand::NeedsDdcExecute` so the
+    /// runtime can drop `Mutex<RuntimeInner>` BEFORE calling into `MdShellVTable.ddc_execute`.
+    pub fn prepare_command_json(
         &mut self,
         req_json: &str,
-        ddc_executor: Option<&mut dyn DdcExecutor>,
-    ) -> Result<(String, bool), RuntimeError> {
+    ) -> Result<PreparedDisplayCommand, RuntimeError> {
         let req: DisplayCommandRequest = serde_json::from_str(req_json).map_err(|e| {
             RuntimeError::InvalidArg(format!("invalid display command JSON: {e}"))
         })?;
@@ -435,9 +561,13 @@ impl DisplaySyncControlState {
                 layout,
                 merge_lww,
                 smart_bindings,
+                active_shared_monitor_owners,
             } => {
                 if let Some(bindings) = smart_bindings {
                     self.coordinator.set_smart_monitor_bindings(bindings);
+                }
+                if let Some(owners) = active_shared_monitor_owners {
+                    self.coordinator.set_active_shared_monitor_owners(owners);
                 }
                 let applied = if merge_lww {
                     self.coordinator.merge_layout(&layout)
@@ -454,7 +584,10 @@ impl DisplaySyncControlState {
                 };
                 let json = serde_json::to_string(&resp)
                     .map_err(|e| RuntimeError::Proto(e.to_string()))?;
-                Ok((json, applied))
+                Ok(PreparedDisplayCommand::Completed {
+                    response_json: json,
+                    mutated: applied,
+                })
             }
             DisplayCommandRequest::QueryTopology => {
                 let resp = QueryTopologyResponse {
@@ -465,7 +598,10 @@ impl DisplaySyncControlState {
                 };
                 let json = serde_json::to_string(&resp)
                     .map_err(|e| RuntimeError::Proto(e.to_string()))?;
-                Ok((json, false))
+                Ok(PreparedDisplayCommand::Completed {
+                    response_json: json,
+                    mutated: false,
+                })
             }
             DisplayCommandRequest::LocalSeamWarp {
                 point,
@@ -488,7 +624,10 @@ impl DisplaySyncControlState {
                 };
                 let json = serde_json::to_string(&resp)
                     .map_err(|e| RuntimeError::Proto(e.to_string()))?;
-                Ok((json, false))
+                Ok(PreparedDisplayCommand::Completed {
+                    response_json: json,
+                    mutated: false,
+                })
             }
             DisplayCommandRequest::EdgeGlow {
                 cursor,
@@ -502,7 +641,10 @@ impl DisplaySyncControlState {
                 );
                 let json = serde_json::to_string(&glow)
                     .map_err(|e| RuntimeError::Proto(e.to_string()))?;
-                Ok((json, false))
+                Ok(PreparedDisplayCommand::Completed {
+                    response_json: json,
+                    mutated: false,
+                })
             }
             DisplayCommandRequest::Calibration { action } => match action {
                 CalibrationCommandAction::Start {
@@ -522,7 +664,10 @@ impl DisplaySyncControlState {
                     };
                     let json = serde_json::to_string(&resp)
                         .map_err(|e| RuntimeError::Proto(e.to_string()))?;
-                    Ok((json, true))
+                    Ok(PreparedDisplayCommand::Completed {
+                        response_json: json,
+                        mutated: true,
+                    })
                 }
                 CalibrationCommandAction::UpdateCursor {
                     calibration_id,
@@ -550,7 +695,10 @@ impl DisplaySyncControlState {
                         "frame_hex": hex,
                     })
                     .to_string();
-                    Ok((json, false))
+                    Ok(PreparedDisplayCommand::Completed {
+                        response_json: json,
+                        mutated: false,
+                    })
                 }
                 CalibrationCommandAction::AdjustOffset { delta_mm } => {
                     let total_mm = self
@@ -562,7 +710,10 @@ impl DisplaySyncControlState {
                         "cumulative_delta_mm": total_mm,
                     })
                     .to_string();
-                    Ok((json, false))
+                    Ok(PreparedDisplayCommand::Completed {
+                        response_json: json,
+                        mutated: false,
+                    })
                 }
                 CalibrationCommandAction::Confirm { now_ms } => {
                     let sync = self
@@ -577,7 +728,10 @@ impl DisplaySyncControlState {
                     };
                     let json = serde_json::to_string(&resp)
                         .map_err(|e| RuntimeError::Proto(e.to_string()))?;
-                    Ok((json, true))
+                    Ok(PreparedDisplayCommand::Completed {
+                        response_json: json,
+                        mutated: true,
+                    })
                 }
                 CalibrationCommandAction::Cancel { reason, now_ms } => {
                     let sync = self.coordinator.cancel_calibration(reason, now_ms);
@@ -589,7 +743,10 @@ impl DisplaySyncControlState {
                     };
                     let json = serde_json::to_string(&resp)
                         .map_err(|e| RuntimeError::Proto(e.to_string()))?;
-                    Ok((json, true))
+                    Ok(PreparedDisplayCommand::Completed {
+                        response_json: json,
+                        mutated: true,
+                    })
                 }
                 CalibrationCommandAction::Status => {
                     let resp = CalibrationSyncResponse {
@@ -599,7 +756,10 @@ impl DisplaySyncControlState {
                     };
                     let json = serde_json::to_string(&resp)
                         .map_err(|e| RuntimeError::Proto(e.to_string()))?;
-                    Ok((json, false))
+                    Ok(PreparedDisplayCommand::Completed {
+                        response_json: json,
+                        mutated: false,
+                    })
                 }
             },
             DisplayCommandRequest::PortHostEval {
@@ -636,7 +796,10 @@ impl DisplaySyncControlState {
                 };
                 let json = serde_json::to_string(&resp)
                     .map_err(|e| RuntimeError::Proto(e.to_string()))?;
-                Ok((json, false))
+                Ok(PreparedDisplayCommand::Completed {
+                    response_json: json,
+                    mutated: false,
+                })
             }
             DisplayCommandRequest::PortHostCodec { op } => match op {
                 PortHostCodecOp::EncodeBleClaim {
@@ -652,14 +815,20 @@ impl DisplaySyncControlState {
                     .format()
                     .map_err(|e| RuntimeError::InvalidArg(e.to_string()))?;
                     let json = serde_json::json!({ "command": line }).to_string();
-                    Ok((json, false))
+                    Ok(PreparedDisplayCommand::Completed {
+                        response_json: json,
+                        mutated: false,
+                    })
                 }
                 PortHostCodecOp::EncodeBleClear { source, host_id } => {
                     let line = BlePortHostCommand::Clear { source, host_id }
                         .format()
                         .map_err(|e| RuntimeError::InvalidArg(e.to_string()))?;
                     let json = serde_json::json!({ "command": line }).to_string();
-                    Ok((json, false))
+                    Ok(PreparedDisplayCommand::Completed {
+                        response_json: json,
+                        mutated: false,
+                    })
                 }
                 PortHostCodecOp::ParseBle { line } => {
                     let parsed = BlePortHostCommand::parse(&line)
@@ -680,12 +849,18 @@ impl DisplaySyncControlState {
                     };
                     let json = serde_json::to_string(&dto)
                         .map_err(|e| RuntimeError::Proto(e.to_string()))?;
-                    Ok((json, false))
+                    Ok(PreparedDisplayCommand::Completed {
+                        response_json: json,
+                        mutated: false,
+                    })
                 }
                 PortHostCodecOp::ParseAdbLeases { raw } => {
                     let leases = PortHostSync::parse_adb_leases(&raw);
                     let json = serde_json::json!({ "leases": leases }).to_string();
-                    Ok((json, false))
+                    Ok(PreparedDisplayCommand::Completed {
+                        response_json: json,
+                        mutated: false,
+                    })
                 }
                 PortHostCodecOp::EncodeAdbLeases { leases } => {
                     let encoded = PortHostSync::encode_adb_leases(&leases);
@@ -695,7 +870,10 @@ impl DisplaySyncControlState {
                         "put_command": put_command,
                     })
                     .to_string();
-                    Ok((json, false))
+                    Ok(PreparedDisplayCommand::Completed {
+                        response_json: json,
+                        mutated: false,
+                    })
                 }
                 PortHostCodecOp::ParseAdbProbe { output } => {
                     let snap = PortHostSync::parse_adb_probe_output(&output);
@@ -709,7 +887,10 @@ impl DisplaySyncControlState {
                         "plugged_ports": plugged,
                     })
                     .to_string();
-                    Ok((json, false))
+                    Ok(PreparedDisplayCommand::Completed {
+                        response_json: json,
+                        mutated: false,
+                    })
                 }
             },
             DisplayCommandRequest::OffHostEval {
@@ -720,6 +901,17 @@ impl DisplaySyncControlState {
                 now_ms,
             } => {
                 let prev_count = self.coordinator.off_host_state().auto_disconnected_count();
+                // Snapshot pre-eval auto-disconnected records for any monitor that may reconnect.
+                let pre_records: BTreeMap<String, AutoDisconnectedRecord> = monitors
+                    .iter()
+                    .filter_map(|m| {
+                        self.coordinator
+                            .off_host_state()
+                            .auto_disconnected_record(&m.monitor_id)
+                            .map(|r| (m.monitor_id.clone(), r))
+                    })
+                    .collect();
+
                 let input = OffHostDisconnectInput {
                     feature_enabled,
                     is_topology_rebuild_active,
@@ -727,6 +919,13 @@ impl DisplaySyncControlState {
                     monitors,
                 };
                 let eval = self.coordinator.evaluate_off_host(&input, now_ms);
+                for action in &eval.actions {
+                    if let OffHostDisconnectAction::Reconnect { monitor_id, .. } = action {
+                        if let Some(&rec) = pre_records.get(monitor_id) {
+                            self.last_reconnect_records.insert(monitor_id.clone(), rec);
+                        }
+                    }
+                }
                 let new_count = self.coordinator.off_host_state().auto_disconnected_count();
                 let resp = OffHostEvalResponse {
                     actions: eval.actions,
@@ -735,7 +934,100 @@ impl DisplaySyncControlState {
                 };
                 let json = serde_json::to_string(&resp)
                     .map_err(|e| RuntimeError::Proto(e.to_string()))?;
-                Ok((json, new_count != prev_count))
+                Ok(PreparedDisplayCommand::Completed {
+                    response_json: json,
+                    mutated: new_count != prev_count,
+                })
+            }
+            DisplayCommandRequest::OffHostNoteManualOverride {
+                monitor_id,
+                display_id,
+                enabled,
+                effective_source,
+                effective_local_port,
+            } => {
+                let prev_count = self.coordinator.off_host_state().auto_disconnected_count();
+                if enabled {
+                    if let Some(mid) = monitor_id.as_deref().filter(|s| !s.is_empty()) {
+                        self.last_reconnect_records.remove(mid);
+                        if effective_local_port.is_some() {
+                            self.coordinator.off_host_state_mut().note_user_manual_enable(
+                                mid,
+                                effective_source,
+                                effective_local_port,
+                            );
+                        } else {
+                            self.coordinator
+                                .note_user_manual_enable(mid, effective_source);
+                        }
+                    } else if let Some(did) = display_id {
+                        self.coordinator
+                            .off_host_state_mut()
+                            .note_user_manual_enable_by_display_id(did);
+                    } else {
+                        return Err(RuntimeError::InvalidArg(
+                            "off_host_note_manual_override(enabled=true) requires monitor_id or display_id"
+                                .into(),
+                        ));
+                    }
+                } else if let Some(mid) = monitor_id.as_deref().filter(|s| !s.is_empty()) {
+                    self.last_reconnect_records.remove(mid);
+                    self.coordinator.note_user_manual_disable(mid);
+                } else {
+                    return Err(RuntimeError::InvalidArg(
+                        "off_host_note_manual_override(enabled=false) requires monitor_id".into(),
+                    ));
+                }
+                let new_count = self.coordinator.off_host_state().auto_disconnected_count();
+                let resp = OffHostAckResponse {
+                    ok: true,
+                    auto_disconnected_count: new_count,
+                };
+                let json = serde_json::to_string(&resp)
+                    .map_err(|e| RuntimeError::Proto(e.to_string()))?;
+                Ok(PreparedDisplayCommand::Completed {
+                    response_json: json,
+                    mutated: new_count != prev_count,
+                })
+            }
+            DisplayCommandRequest::OffHostActionOutcome {
+                monitor_id,
+                was_reconnect,
+                succeeded,
+                original_record,
+                display_id,
+                local_port,
+                disconnected_at_ms,
+                now_ms,
+            } => {
+                let prev_count = self.coordinator.off_host_state().auto_disconnected_count();
+                if succeeded {
+                    self.last_reconnect_records.remove(&monitor_id);
+                } else {
+                    let rec = original_record
+                        .or_else(|| match (display_id, local_port) {
+                            (Some(d), Some(p)) => Some(AutoDisconnectedRecord {
+                                display_id: d,
+                                local_port: p,
+                                disconnected_at_ms: disconnected_at_ms.unwrap_or(now_ms),
+                            }),
+                            _ => None,
+                        })
+                        .or_else(|| self.last_reconnect_records.remove(&monitor_id));
+                    self.coordinator
+                        .note_action_failed(&monitor_id, was_reconnect, rec, now_ms);
+                }
+                let new_count = self.coordinator.off_host_state().auto_disconnected_count();
+                let resp = OffHostAckResponse {
+                    ok: true,
+                    auto_disconnected_count: new_count,
+                };
+                let json = serde_json::to_string(&resp)
+                    .map_err(|e| RuntimeError::Proto(e.to_string()))?;
+                Ok(PreparedDisplayCommand::Completed {
+                    response_json: json,
+                    mutated: new_count != prev_count,
+                })
             }
             DisplayCommandRequest::DdcRelay { op } => match op {
                 DdcRelayCommandOp::CreateRequest {
@@ -755,27 +1047,85 @@ impl DisplaySyncControlState {
                     };
                     let json = serde_json::to_string(&resp)
                         .map_err(|e| RuntimeError::Proto(e.to_string()))?;
-                    Ok((json, true))
+                    Ok(PreparedDisplayCommand::Completed {
+                        response_json: json,
+                        mutated: true,
+                    })
                 }
                 DdcRelayCommandOp::HandleIncoming {
                     request,
                     local_monitors,
                     elapsed_ms,
                 } => {
-                    let mut fallback = UnwiredDdcExecutor;
-                    let exec: &mut dyn DdcExecutor = match ddc_executor {
-                        Some(e) => e,
-                        None => &mut fallback,
+                    // Phase 1: Resolve target while locked; defer `ddc_executor.set_vcp` to Phase 2
+                    // AFTER `Mutex<RuntimeInner>` is released (P0-1).
+                    let Some(target) =
+                        SharedMonitorMatcher::resolve_incoming_target(&request, &local_monitors)
+                    else {
+                        let request_pnp = normalize_pnp_id(&request.pnp_id);
+                        let inactive_match = local_monitors.iter().any(|m| {
+                            !m.is_active
+                                && !m.is_smart_monitor
+                                && ((!request.target_display_key.is_empty()
+                                    && m.display_key == request.target_display_key)
+                                    || (matches!(
+                                        (request_pnp.as_deref(), m.normalized_pnp_id()),
+                                        (Some(a), Some(b)) if a == b.as_str()
+                                    ) && (request.serial_number == 0
+                                        || m.serial_number == 0
+                                        || m.serial_number == request.serial_number)))
+                        });
+                        let (code, msg) = if inactive_match {
+                            (
+                                DdcRelayErrorCode::TargetInactive,
+                                "matched monitor is not currently active on this host",
+                            )
+                        } else {
+                            (
+                                DdcRelayErrorCode::TargetNotFound,
+                                "no matching active local monitor found",
+                            )
+                        };
+                        let ack = DdcRelayAck::failure(
+                            request.request_id,
+                            code,
+                            msg,
+                            None,
+                            elapsed_ms,
+                        );
+                        let json = serde_json::to_string(&ack)
+                            .map_err(|e| RuntimeError::Proto(e.to_string()))?;
+                        return Ok(PreparedDisplayCommand::Completed {
+                            response_json: json,
+                            mutated: false,
+                        });
                     };
-                    let ack = SharedMonitorMatcher::execute_incoming_relay(
-                        &request,
-                        &local_monitors,
-                        exec,
-                        elapsed_ms,
-                    );
-                    let json = serde_json::to_string(&ack)
-                        .map_err(|e| RuntimeError::Proto(e.to_string()))?;
-                    Ok((json, false))
+
+                    if !target.supports_ddc_input {
+                        let ack = DdcRelayAck::failure(
+                            request.request_id,
+                            DdcRelayErrorCode::DdcNotSupported,
+                            "matched monitor does not support DDC/CI control",
+                            Some(target.display_key.clone()),
+                            elapsed_ms,
+                        );
+                        let json = serde_json::to_string(&ack)
+                            .map_err(|e| RuntimeError::Proto(e.to_string()))?;
+                        return Ok(PreparedDisplayCommand::Completed {
+                            response_json: json,
+                            mutated: false,
+                        });
+                    }
+
+                    Ok(PreparedDisplayCommand::NeedsDdcExecute(
+                        PendingDdcExecution::IncomingRelay {
+                            request_id: request.request_id,
+                            display_key: target.display_key.clone(),
+                            vcp_code: request.vcp_code,
+                            value: request.target_value,
+                            elapsed_ms,
+                        },
+                    ))
                 }
                 DdcRelayCommandOp::ProcessAck { ack } => {
                     let matched = self.coordinator.complete_ddc_relay(&ack).is_some();
@@ -785,7 +1135,10 @@ impl DisplaySyncControlState {
                     };
                     let json = serde_json::to_string(&resp)
                         .map_err(|e| RuntimeError::Proto(e.to_string()))?;
-                    Ok((json, matched))
+                    Ok(PreparedDisplayCommand::Completed {
+                        response_json: json,
+                        mutated: matched,
+                    })
                 }
                 DdcRelayCommandOp::ExpireTimeouts { now_ms } => {
                     let timed_out_acks = self.coordinator.poll_ddc_timeouts(now_ms);
@@ -796,38 +1149,31 @@ impl DisplaySyncControlState {
                     };
                     let json = serde_json::to_string(&resp)
                         .map_err(|e| RuntimeError::Proto(e.to_string()))?;
-                    Ok((json, changed))
+                    Ok(PreparedDisplayCommand::Completed {
+                        response_json: json,
+                        mutated: changed,
+                    })
                 }
                 DdcRelayCommandOp::ExecuteLocal {
                     display_key,
                     vcp_code,
                     value,
-                } => {
-                    let mut fallback = UnwiredDdcExecutor;
-                    let exec: &mut dyn DdcExecutor = match ddc_executor {
-                        Some(e) => e,
-                        None => &mut fallback,
-                    };
-                    let resp = match exec.set_vcp(&display_key, vcp_code, value) {
-                        Ok(()) => DdcExecuteLocalResponse {
-                            ok: true,
-                            error: None,
-                        },
-                        Err(err) => DdcExecuteLocalResponse {
-                            ok: false,
-                            error: Some(err),
-                        },
-                    };
-                    let json = serde_json::to_string(&resp)
-                        .map_err(|e| RuntimeError::Proto(e.to_string()))?;
-                    Ok((json, false))
-                }
+                } => Ok(PreparedDisplayCommand::NeedsDdcExecute(
+                    PendingDdcExecution::Local {
+                        display_key,
+                        vcp_code,
+                        value,
+                    },
+                )),
             },
             DisplayCommandRequest::Summary => {
                 let summary = self.snapshot_summary();
                 let json = serde_json::to_string(&summary)
                     .map_err(|e| RuntimeError::Proto(e.to_string()))?;
-                Ok((json, false))
+                Ok(PreparedDisplayCommand::Completed {
+                    response_json: json,
+                    mutated: false,
+                })
             }
         }
     }

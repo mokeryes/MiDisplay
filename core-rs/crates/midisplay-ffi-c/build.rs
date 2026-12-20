@@ -11,6 +11,25 @@ use std::path::PathBuf;
 
 const MODULE_MAP_CONTENT: &str = "module MiDisplayCoreFFI [system] {\n    header \"midisplay_core.h\"\n    export *\n}\n";
 
+const STATIC_ASSERTS_BLOCK: &str = r#"#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(MdLocalHidEvent) == 32, "MdLocalHidEvent ABI size drift");
+_Static_assert(sizeof(MdInjectEvent) == 32, "MdInjectEvent ABI size drift");
+_Static_assert(sizeof(MdRenderResult) == 12, "MdRenderResult ABI size drift");
+_Static_assert(sizeof(MdActiveAgentSessionSummary) == 152, "MdActiveAgentSessionSummary ABI size drift");
+_Static_assert(sizeof(MdCoreSnapshotHeader) == 32, "MdCoreSnapshotHeader ABI size drift");
+_Static_assert(sizeof(MdCoreSnapshotPod) == 240, "MdCoreSnapshotPod ABI size drift");
+#elif defined(__cplusplus)
+static_assert(sizeof(MdLocalHidEvent) == 32, "MdLocalHidEvent ABI size drift");
+static_assert(sizeof(MdInjectEvent) == 32, "MdInjectEvent ABI size drift");
+static_assert(sizeof(MdRenderResult) == 12, "MdRenderResult ABI size drift");
+static_assert(sizeof(MdActiveAgentSessionSummary) == 152, "MdActiveAgentSessionSummary ABI size drift");
+static_assert(sizeof(MdCoreSnapshotHeader) == 32, "MdCoreSnapshotHeader ABI size drift");
+static_assert(sizeof(MdCoreSnapshotPod) == 240, "MdCoreSnapshotPod ABI size drift");
+#endif
+"#;
+
+const INCLUDE_GUARD_ENDIF: &str = "#endif  /* MIDISPLAY_CORE_H */";
+
 fn main() {
     let manifest_dir =
         PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set"));
@@ -39,9 +58,17 @@ fn main() {
 
     let mut rendered = Vec::new();
     bindings.write(&mut rendered);
-    let header_text = String::from_utf8(rendered)
+    let raw_header = String::from_utf8(rendered)
         .expect("cbindgen output must be valid UTF-8")
         .replace("\r\n", "\n");
+    let guard_idx = raw_header
+        .rfind(INCLUDE_GUARD_ENDIF)
+        .expect("midisplay_core.h missing MIDISPLAY_CORE_H include guard #endif");
+    let mut header_text = String::with_capacity(raw_header.len() + STATIC_ASSERTS_BLOCK.len() + 2);
+    header_text.push_str(&raw_header[..guard_idx]);
+    header_text.push_str(STATIC_ASSERTS_BLOCK);
+    header_text.push('\n');
+    header_text.push_str(&raw_header[guard_idx..]);
 
     fs::write(&out_header, &header_text)
         .unwrap_or_else(|e| panic!("failed to write {}: {e}", out_header.display()));

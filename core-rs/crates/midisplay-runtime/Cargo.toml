@@ -15,6 +15,7 @@ bundled-opus = ["midisplay-audio/bundled-opus"]
 
 [dependencies]
 arc-swap.workspace = true
+getrandom.workspace = true
 midisplay-audio.workspace = true
 midisplay-clock.workspace = true
 midisplay-crypto.workspace = true
