@@ -494,6 +494,7 @@ enum Config {
     static let offHostAutoDisconnectEnabledKey = "MiDisplay.offHostAutoDisconnect.enabled"
     static let debugLoggingEnabledKey = "MiDisplay.diagnostics.debugLoggingEnabled"
     static let clipboardSyncEnabledKey = "MiDisplay.synergy.clipboardSyncEnabled"
+    static let transferEngineV3EnabledKey = TransferEngineV3Config.userDefaultsKey
     static let defaultPasteDirectoryKey = "MiDisplay.synergy.defaultPasteDirectory"
     static let softKvmEnabledKey = "MiDisplay.synergy.softKvmEnabled"
     static let softKvmToggleHotkeyKey = "MiDisplay.synergy.softKvmToggleHotkey"
@@ -946,6 +947,20 @@ enum Config {
     static var clipboardSyncEnabled: Bool {
         get { clipboardSyncEnabled() }
         set { setClipboardSyncEnabled(newValue) }
+    }
+
+    static func transferEngineV3Enabled(in defaults: UserDefaults = .standard) -> Bool {
+        TransferEngineV3Config.resolve(defaults: defaults)
+    }
+
+    static func setTransferEngineV3Enabled(_ enabled: Bool, in defaults: UserDefaults = .standard) {
+        TransferEngineV3Config.setEnabled(enabled, in: defaults)
+    }
+
+    /// 双机协同：Rust Core M6 v3 文件传输引擎开关（默认开启，关闭可回退至 v2 旧版）
+    static var transferEngineV3Enabled: Bool {
+        get { transferEngineV3Enabled() }
+        set { setTransferEngineV3Enabled(newValue) }
     }
 
     static var fallbackDefaultPasteDirectoryURL: URL {
