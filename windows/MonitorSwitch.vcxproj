@@ -170,6 +170,7 @@
     <ClInclude Include="PortHostSync.h" />
     <ClInclude Include="RustAudioSyncBridge.h" />
     <ClInclude Include="RustClipboardFileBridge.h" />
+    <ClInclude Include="RustSynergyBridge.h" />
     <ClInclude Include="ScreenCalibrationOverlay.h" />
     <ClInclude Include="ScreenIpBinding.h" />
     <ClInclude Include="SoftKvmEngine.h" />

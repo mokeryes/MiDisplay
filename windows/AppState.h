@@ -212,6 +212,8 @@ public:
     // —— 跨屏键鼠共享 (Soft KVM Symmetric v2) ——
     void StartSoftKvm();
     void ReloadSoftKvmConfig();
+    bool KvmEngineV3Enabled() const noexcept { return m_kvmEngineV3Enabled; }
+    void SetKvmEngineV3Enabled(bool enabled);
     void SetElevatedStartupTaskEnabled(bool enabled);
     void SetInputServiceEnabled(bool enabled);
     void UpdateInputService();
@@ -478,6 +480,9 @@ private:
     void TryBackgroundUpgradeMonitorApk(std::shared_ptr<MonitorEntry> const& entry);
     bool IsSmartMonitorConfirmedActiveOnPeer(MonitorEntry const& entry) const;
     void ReconcileOffHostDisconnect();
+    void SyncRustDisplaySyncDiagnostics(
+        std::vector<OffHostDisconnect::MonitorEvaluationInput> const& inputs,
+        uint64_t nowMs);
     static void ClearEntrySoftDisconnectPin(MonitorEntry& entry) noexcept;
     uint64_t MonotonicNowMs() const noexcept;
     void FillHudTarget(HudPayload& hud, MonitorEntry const* entry, std::optional<SystemDisplay::DisplayInfo> const& display) const;
@@ -614,6 +619,7 @@ private:
     std::unique_ptr<ClipboardAndFileSync::Manager> m_clipSync;
     std::unique_ptr<SoftKvm::Engine> m_softKvm;
     SoftKvm::SoftKvmConfig m_softKvmConfig{};
+    bool m_kvmEngineV3Enabled{ true };
 
     // —— 方案 #1 实屏校准会话状态（托盘线程真值 + 原子/叶子锁热路径镜像）——
     static constexpr uint64_t kCalibrationIdleTimeoutMs = 10ULL * 60ULL * 1000ULL;
