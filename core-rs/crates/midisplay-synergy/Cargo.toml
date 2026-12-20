@@ -9,7 +9,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-blake3 = { workspace = true, default-features = true }
 getrandom.workspace = true
 lz4_flex.workspace = true
 midisplay-clock.workspace = true
@@ -17,6 +16,9 @@ midisplay-proto.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+
+[target.'cfg(not(target_env = "ohos"))'.dependencies]
+blake3 = { workspace = true, default-features = true }
 
 [target.'cfg(target_env = "ohos")'.dependencies]
 blake3 = { workspace = true, default-features = false, features = ["pure", "std"] }
