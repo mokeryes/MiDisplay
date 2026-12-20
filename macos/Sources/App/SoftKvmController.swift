@@ -1591,21 +1591,16 @@ final class SoftKvmController: ObservableObject {
             return
         case .pooledFull:
             modeLabel = "pooledFull"
-            mask =
-                (CGEventMask(1) << CGEventType.flagsChanged.rawValue)
-                | (CGEventMask(1) << CGEventType.keyDown.rawValue)
-                | (CGEventMask(1) << CGEventType.keyUp.rawValue)
-                | (CGEventMask(1) << CGEventType.mouseMoved.rawValue)
-                | (CGEventMask(1) << CGEventType.leftMouseDragged.rawValue)
-                | (CGEventMask(1) << CGEventType.rightMouseDragged.rawValue)
-                | (CGEventMask(1) << CGEventType.otherMouseDragged.rawValue)
-                | (CGEventMask(1) << CGEventType.leftMouseDown.rawValue)
-                | (CGEventMask(1) << CGEventType.leftMouseUp.rawValue)
-                | (CGEventMask(1) << CGEventType.rightMouseDown.rawValue)
-                | (CGEventMask(1) << CGEventType.rightMouseUp.rawValue)
-                | (CGEventMask(1) << CGEventType.otherMouseDown.rawValue)
-                | (CGEventMask(1) << CGEventType.otherMouseUp.rawValue)
-                | (CGEventMask(1) << CGEventType.scrollWheel.rawValue)
+            // Keep the mask expression small enough for the Swift type checker.
+            let events: [CGEventType] = [
+                .flagsChanged, .keyDown, .keyUp, .mouseMoved,
+                .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+                .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
+                .otherMouseDown, .otherMouseUp, .scrollWheel
+            ]
+            mask = events.reduce(CGEventMask(0)) { bits, event in
+                bits | (CGEventMask(1) << event.rawValue)
+            }
         case .lockedHotkeyOnly:
             modeLabel = "lockedHotkeyOnly"
             // Locked 独立态仅常驻极轻量键盘热键监听（0 鼠标/滚轮钩子开销）
