@@ -446,6 +446,9 @@ namespace
             "normal.txt:ads",
             "trailing.",
             "trailing ",
+            "CONIN$",
+            "COM0.log",
+            "invoice\xE2\x80\xAE" "fdp.exe",
             "",
         };
         for (std::string_view bad : badPaths)
@@ -453,6 +456,11 @@ namespace
             Require(!RustClipboardFileBridge::SanitizeRelativePath(bad).has_value(),
                 "SanitizeRelativePath must reject forbidden path");
         }
+
+        // UTF-8 CJK relative path passes through cleanly.
+        auto utf8Ok = RustClipboardFileBridge::SanitizeRelativePath("\xE6\x96\x87\xE6\xA1\xA3/\xE6\xB5\x8B\xE8\xAF\x95.txt");
+        Require(utf8Ok.has_value() && *utf8Ok == "\xE6\x96\x87\xE6\xA1\xA3/\xE6\xB5\x8B\xE8\xAF\x95.txt",
+            "SanitizeRelativePath should preserve valid UTF-8 CJK relative path");
 
         // Atomic 4-file collision handling: a.txt, a (1).txt, a (2).txt, a (3).txt.
         ScopedTempDir tmp("collision");

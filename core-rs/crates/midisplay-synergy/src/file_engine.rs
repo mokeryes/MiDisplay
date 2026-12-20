@@ -957,7 +957,7 @@ impl FileSenderSession {
             return Ok(None);
         }
 
-        let remaining = (entry_size - self.current_offset) as usize;
+        let remaining = usize::try_from(entry_size - self.current_offset).unwrap_or(usize::MAX);
         let want = self
             .chunk_size(concurrent_active_streams, p1_queued)
             .min(remaining)
@@ -1003,7 +1003,7 @@ impl FileSenderSession {
             return Ok(None);
         }
 
-        let remaining = (entry_size - self.current_offset) as usize;
+        let remaining = usize::try_from(entry_size - self.current_offset).unwrap_or(usize::MAX);
         let want = self
             .chunk_size(concurrent_active_streams, p1_queued)
             .min(remaining)
@@ -1293,6 +1293,12 @@ impl FileReceiverSession {
         let sanitized = sanitize_relative_path(&start.rel_path)?;
 
         if start.resume_accepted && start.resume_offset_bytes > 0 {
+            if start.resume_offset_bytes > start.size_bytes {
+                return Err(FileEngineError::SizeMismatch {
+                    expected: start.size_bytes,
+                    actual: start.resume_offset_bytes,
+                });
+            }
             if self.active_entry_id == Some(start.entry_id)
                 && self.active_offset == start.resume_offset_bytes
             {
@@ -1334,6 +1340,7 @@ impl FileReceiverSession {
             let algo = HashAlgorithm::for_mode(self.protocol_mode);
             let mut verified = Vec::with_capacity(entries.len());
             let mut batch_raw_bytes = 0u64;
+            let mut batch_container_bytes = 6usize;
 
             for entry in entries {
                 let sanitized = sanitize_relative_path(&entry.rel_path)?;
@@ -1344,11 +1351,21 @@ impl FileReceiverSession {
                         actual: actual_hex,
                     });
                 }
+                batch_container_bytes = batch_container_bytes.saturating_add(entry.encoded_len());
                 batch_raw_bytes = batch_raw_bytes.saturating_add(entry.file_bytes.len() as u64);
                 verified.push((sanitized, entry));
             }
 
-            let raw_grant = (frame.raw_len as usize).max(batch_raw_bytes as usize);
+            // Reject spoofed `frame.raw_len` that could otherwise inflate credit grants or stats.
+            let claimed_raw_len = frame.raw_len as u64;
+            if claimed_raw_len != batch_container_bytes as u64 && claimed_raw_len != batch_raw_bytes
+            {
+                return Err(FileEngineError::SizeMismatch {
+                    expected: batch_container_bytes as u64,
+                    actual: claimed_raw_len,
+                });
+            }
+            let verified_grant = usize::try_from(claimed_raw_len).unwrap_or(usize::MAX);
             self.stats.batch_frames_received += 1;
             self.stats.entries_completed = self
                 .stats
@@ -1356,12 +1373,13 @@ impl FileReceiverSession {
                 .saturating_add(verified.len() as u32);
             self.stats.bytes_received = self.stats.bytes_received.saturating_add(batch_raw_bytes);
             self.stats.raw_payload_bytes =
-                self.stats.raw_payload_bytes.saturating_add(raw_grant as u64);
+                self.stats.raw_payload_bytes.saturating_add(claimed_raw_len);
             self.stats.compressed_wire_bytes = self
                 .stats
                 .compressed_wire_bytes
                 .saturating_add(frame.payload.len() as u64);
-            self.pending_credit_to_grant = self.pending_credit_to_grant.saturating_add(raw_grant);
+            self.pending_credit_to_grant =
+                self.pending_credit_to_grant.saturating_add(verified_grant);
             self.credit_window.last_activity_mono_us = now_mono_us;
 
             return Ok(IngestedChunk::SmallFileBatch { entries: verified });
@@ -1386,13 +1404,27 @@ impl FileReceiverSession {
             MAX_DECOMPRESSED_CHUNK_BYTES,
         )?;
 
+        let new_offset = self
+            .active_offset
+            .checked_add(plain.len() as u64)
+            .ok_or(FileEngineError::SizeMismatch {
+                expected: self.active_expected_size,
+                actual: u64::MAX,
+            })?;
+        if new_offset > self.active_expected_size {
+            return Err(FileEngineError::SizeMismatch {
+                expected: self.active_expected_size,
+                actual: new_offset,
+            });
+        }
+
         if (frame.chunk_flags & CHUNK_FLAG_RAW) != 0 && !self.active_lz4_skip_counted {
             self.active_lz4_skip_counted = true;
             self.stats.lz4_skipped_streams += 1;
         }
 
         self.hasher.update(&plain);
-        self.active_offset = self.active_offset.saturating_add(plain.len() as u64);
+        self.active_offset = new_offset;
         self.stats.bytes_received = self.stats.bytes_received.saturating_add(plain.len() as u64);
         self.stats.raw_payload_bytes = self
             .stats
@@ -1456,9 +1488,15 @@ impl FileReceiverSession {
         if end.entry_id != entry_id {
             return Err(FileEngineError::UnknownEntryId(end.entry_id));
         }
-        if self.active_offset != end.total_bytes {
+        if end.total_bytes != self.active_expected_size {
             return Err(FileEngineError::SizeMismatch {
-                expected: end.total_bytes,
+                expected: self.active_expected_size,
+                actual: end.total_bytes,
+            });
+        }
+        if self.active_offset != self.active_expected_size {
+            return Err(FileEngineError::SizeMismatch {
+                expected: self.active_expected_size,
                 actual: self.active_offset,
             });
         }
@@ -2206,5 +2244,109 @@ mod tests {
             .unwrap()
             .expect("io chunk");
         assert_eq!(chunk.raw_len as usize, raw.len());
+    }
+
+    #[test]
+    fn receiver_rejects_oversized_stream_and_spoofed_batch_raw_len() {
+        // P1-1: declared 1 KiB entry fed > 1 KiB must be rejected before advancing offset/credit.
+        let mut recv = FileReceiverSession::new(
+            900,
+            TransferProtocolMode::V3,
+            1,
+            1024,
+            HostOsKind::MacOs,
+            0,
+        );
+        recv.start_entry(&FileEntryStartPayload {
+            transfer_id: 900,
+            entry_id: 1,
+            rel_path: "bounded.bin".to_owned(),
+            size_bytes: 1024,
+            resume_accepted: false,
+            resume_offset_bytes: 0,
+        })
+        .unwrap();
+
+        let first = FileChunkFrame {
+            transfer_id: 900,
+            entry_id: 1,
+            offset_bytes: 0,
+            chunk_flags: CHUNK_FLAG_RAW,
+            raw_len: 1024,
+            payload: vec![0x11u8; 1024],
+        };
+        assert!(recv.ingest_chunk(&first, 10).is_ok());
+        assert_eq!(recv.active_offset(), 1024);
+
+        let overflow = FileChunkFrame {
+            transfer_id: 900,
+            entry_id: 1,
+            offset_bytes: 1024,
+            chunk_flags: CHUNK_FLAG_RAW,
+            raw_len: 16,
+            payload: vec![0x22u8; 16],
+        };
+        assert!(matches!(
+            recv.ingest_chunk(&overflow, 20),
+            Err(FileEngineError::SizeMismatch {
+                expected: 1024,
+                actual: 1040
+            })
+        ));
+        assert_eq!(recv.active_offset(), 1024);
+
+        // finish_entry must also reject end.total_bytes != active_expected_size.
+        let digest = StreamHasher::hash_oneshot(HashAlgorithm::Blake3, &vec![0x11u8; 1024]).to_hex();
+        assert!(matches!(
+            recv.finish_entry(&FileEntryEndPayload {
+                transfer_id: 900,
+                entry_id: 1,
+                total_bytes: 2048,
+                digest_hex: digest.clone(),
+                protocol_mode: TransferProtocolMode::V3,
+            }),
+            Err(FileEngineError::SizeMismatch {
+                expected: 1024,
+                actual: 2048
+            })
+        ));
+        assert!(recv
+            .finish_entry(&FileEntryEndPayload {
+                transfer_id: 900,
+                entry_id: 1,
+                total_bytes: 1024,
+                digest_hex: digest,
+                protocol_mode: TransferProtocolMode::V3,
+            })
+            .is_ok());
+
+        // P2-4: spoofed raw_len on a small-file batch frame must be rejected.
+        let mut sender = FileSenderSession::new(
+            901,
+            1,
+            TransferProtocolMode::V3,
+            vec![],
+            DEFAULT_CREDIT_WINDOW_WIN_BYTES,
+            0,
+        );
+        let data = b"let x = 42;\n".to_vec();
+        let digest_hex = StreamHasher::hash_oneshot(HashAlgorithm::Blake3, &data).to_hex();
+        let (mut batch_frame, _) = sender
+            .emit_small_file_batch(
+                &[SmallFileBatchEntry {
+                    entry_id: 1,
+                    rel_path: "a.rs".to_owned(),
+                    file_bytes: data,
+                    digest_hex,
+                }],
+                100,
+            )
+            .unwrap()
+            .unwrap();
+        batch_frame.raw_len = u32::MAX;
+        assert!(matches!(
+            recv.ingest_chunk(&batch_frame, 150),
+            Err(FileEngineError::SizeMismatch { .. })
+        ));
     }
 }

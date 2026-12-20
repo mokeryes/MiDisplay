@@ -3,21 +3,33 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// Maximum collision suffixes tried before failing commit (`Name (1)..Name (10000)`).
 pub const MAX_COLLISION_ATTEMPTS: u32 = 10_000;
+/// Maximum byte length of a single path segment (POSIX/APFS/NTFS safe bound).
+pub const MAX_SEGMENT_BYTES: usize = 255;
+/// Maximum total UTF-8 byte length of a sanitized relative path.
+pub const MAX_RELATIVE_PATH_BYTES: usize = 4096;
+/// Maximum directory depth allowed for a transfer relative path.
+pub const MAX_PATH_DEPTH: usize = 64;
 
 /// Process-local mutex serializing case-folded collision checks and atomic link commits.
 static COMMIT_LOCK: Mutex<()> = Mutex::new(());
+/// Staging files that succeeded atomic commit but could not yet be unlinked (e.g. transient
+/// Windows AV/indexer sharing violation), recorded for lazy GC sweep.
+static DEFERRED_STAGING_GC: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 /// Typed error returned by [`sanitize_relative_path`] and [`resolve_safe_destination`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PathSanitizeError {
     EmptyPath,
     ControlCharacter(u8),
+    ForbiddenUnicodeControl(char),
+    PathTooLongOrDeep,
     AbsoluteOrUncPath,
     DrivePrefixOrColon,
     TraversalSegment,
@@ -36,6 +48,14 @@ impl fmt::Display for PathSanitizeError {
         match self {
             Self::EmptyPath => write!(f, "path is empty or whitespace-only"),
             Self::ControlCharacter(b) => write!(f, "path contains forbidden control byte 0x{b:02x}"),
+            Self::ForbiddenUnicodeControl(c) => {
+                write!(
+                    f,
+                    "path contains forbidden Unicode control/bidi/zero-width char U+{:04X}",
+                    *c as u32
+                )
+            }
+            Self::PathTooLongOrDeep => write!(f, "path exceeds maximum length or depth limits"),
             Self::AbsoluteOrUncPath => write!(f, "absolute or UNC path is forbidden"),
             Self::DrivePrefixOrColon => {
                 write!(f, "drive letter prefix or colon (ADS) is forbidden")
@@ -108,20 +128,38 @@ impl fmt::Display for SanitizedRelPath {
     }
 }
 
+/// Checks whether a Unicode scalar is a C1 control, Bidi override/isolate, or zero-width
+/// spoofing character (e.g. U+202E RLO extension spoofing).
+#[inline]
+fn is_forbidden_unicode_control(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{FEFF}'
+        )
+}
+
 /// Checks whether a filename segment is a reserved Windows DOS device name
-/// (bare or with any `.ext` suffix, case-insensitive, including superscript 1-3).
+/// (bare or with any `.ext` suffix, case-insensitive, including `COM0`/`LPT0`, `CONIN$`,
+/// `CONOUT$`, `CLOCK$`, and superscript 1-3).
 fn is_reserved_windows_device_name(segment: &str) -> bool {
     let base_raw = segment.split('.').next().unwrap_or(segment);
     let base = base_raw.trim_end_matches(' ');
     let upper = base.to_ascii_uppercase();
-    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) {
         return true;
     }
     for prefix in ["COM", "LPT"] {
         if let Some(rest) = upper.strip_prefix(prefix) {
             let mut chars = rest.chars();
             if let (Some(ch), None) = (chars.next(), chars.next()) {
-                if matches!(ch, '1'..='9' | '\u{00B9}' | '\u{00B2}' | '\u{00B3}') {
+                if matches!(ch, '0'..='9' | '\u{00B9}' | '\u{00B2}' | '\u{00B3}') {
                     return true;
                 }
             }
@@ -136,10 +174,18 @@ pub fn sanitize_relative_path(raw: &str) -> Result<SanitizedRelPath, PathSanitiz
     if raw.is_empty() || raw.trim().is_empty() {
         return Err(PathSanitizeError::EmptyPath);
     }
+    if raw.len() > MAX_RELATIVE_PATH_BYTES {
+        return Err(PathSanitizeError::PathTooLongOrDeep);
+    }
 
     for &b in raw.as_bytes() {
         if b <= 0x1F || b == 0x7F {
             return Err(PathSanitizeError::ControlCharacter(b));
+        }
+    }
+    for ch in raw.chars() {
+        if is_forbidden_unicode_control(ch) {
+            return Err(PathSanitizeError::ForbiddenUnicodeControl(ch));
         }
     }
 
@@ -154,6 +200,9 @@ pub fn sanitize_relative_path(raw: &str) -> Result<SanitizedRelPath, PathSanitiz
     for seg in raw.split(['/', '\\']) {
         if seg.is_empty() {
             return Err(PathSanitizeError::EmptySegment);
+        }
+        if seg.len() > MAX_SEGMENT_BYTES {
+            return Err(PathSanitizeError::PathTooLongOrDeep);
         }
         if seg == "." || seg == ".." {
             return Err(PathSanitizeError::TraversalSegment);
@@ -173,6 +222,9 @@ pub fn sanitize_relative_path(raw: &str) -> Result<SanitizedRelPath, PathSanitiz
             return Err(PathSanitizeError::ReservedWindowsDeviceName(seg.to_owned()));
         }
         segments.push(seg.to_owned());
+        if segments.len() > MAX_PATH_DEPTH {
+            return Err(PathSanitizeError::PathTooLongOrDeep);
+        }
     }
 
     if segments.is_empty() {
@@ -281,10 +333,86 @@ impl From<PathSanitizeError> for CommitError {
     }
 }
 
-/// Atomic non-overwrite staging/commit helper using 100% safe Rust (`std::fs::hard_link`).
+/// Records an unremovable `.midisplay-part` staging file for deferred cleanup without failing
+/// an already-committed destination file.
+fn record_deferred_staging_gc(path: &Path) {
+    let mut gc = DEFERRED_STAGING_GC
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !gc.iter().any(|p| p == path) {
+        gc.push(path.to_path_buf());
+    }
+}
+
+/// Best-effort unlinks `staging_path` after a durable commit; records it for deferred GC if
+/// transiently locked (e.g., Windows AV/indexer `ERROR_SHARING_VIOLATION`).
+fn cleanup_staging_after_commit(staging_path: &Path) {
+    if let Err(e) = std::fs::remove_file(staging_path) {
+        if e.kind() != ErrorKind::NotFound {
+            record_deferred_staging_gc(staging_path);
+        }
+    }
+}
+
+/// Atomic non-overwrite fallback via `O_EXCL` / `CREATE_NEW` (`OpenOptions::create_new(true)`),
+/// streaming copy, and `sync_all`, used on filesystems without hard-link support (e.g. FAT32,
+/// exFAT, SMB, MTP).
+fn commit_via_create_new_copy(
+    staging_path: &Path,
+    candidate_path: &Path,
+) -> Result<(), std::io::Error> {
+    let mut dst = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(candidate_path)?;
+
+    let copy_res = (|| -> std::io::Result<()> {
+        let mut src = File::open(staging_path)?;
+        std::io::copy(&mut src, &mut dst)?;
+        dst.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = copy_res {
+        drop(dst);
+        let _ = std::fs::remove_file(candidate_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Atomic non-overwrite staging/commit helper using 100% safe Rust (`std::fs::hard_link`
+/// with automatic `OpenOptions::create_new` exclusive-copy fallback on non-hardlink volumes).
 pub struct AtomicStagingCommitter;
 
 impl AtomicStagingCommitter {
+    /// Returns and drains any `.midisplay-part` staging paths that could not be immediately
+    /// unlinked after a durable commit (e.g. transient Windows sharing lock).
+    pub fn drain_deferred_staging_gc() -> Vec<PathBuf> {
+        let mut gc = DEFERRED_STAGING_GC
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *gc)
+    }
+
+    /// Attempts to remove all deferred `.midisplay-part` staging files, retaining any that
+    /// are still locked. Returns the count removed.
+    pub fn sweep_deferred_staging_gc() -> usize {
+        let mut gc = DEFERRED_STAGING_GC
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut removed = 0usize;
+        gc.retain(|path| match std::fs::remove_file(path) {
+            Ok(()) => {
+                removed += 1;
+                false
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
+            Err(_) => true,
+        });
+        removed
+    }
+
     /// Builds the hidden `.midisplay-part` staging file path:
     /// `<dest_dir>/.<file_name>.<transfer_tag>.midisplay-part`.
     ///
@@ -309,13 +437,27 @@ impl AtomicStagingCommitter {
     /// Atomically commits `staging_path` into `dest_dir/desired_name` without ever
     /// overwriting an existing file.
     ///
+    /// Callers MUST close all open write handles to `staging_path` before calling commit.
+    ///
     /// On collision (including case-folded collisions across POSIX/Windows), automatically
     /// assigns `<stem> (1).<ext>`, `<stem> (2).<ext>`, ... using `std::fs::hard_link`
-    /// followed by removing `staging_path`.
+    /// (falling back to `OpenOptions::create_new` exclusive copy on FAT32/exFAT/SMB volumes
+    /// that do not support hard links). Once the destination file is durably committed,
+    /// transient failure to unlink `staging_path` is queued for deferred GC rather than
+    /// misreporting commit failure.
     pub fn commit_staging_no_overwrite(
         staging_path: &Path,
         dest_dir: &Path,
         desired_name: &str,
+    ) -> Result<PathBuf, CommitError> {
+        Self::commit_staging_inner(staging_path, dest_dir, desired_name, false)
+    }
+
+    fn commit_staging_inner(
+        staging_path: &Path,
+        dest_dir: &Path,
+        desired_name: &str,
+        force_copy_fallback: bool,
     ) -> Result<PathBuf, CommitError> {
         let safe_name = sanitize_single_file_name(desired_name)?;
 
@@ -354,6 +496,7 @@ impl AtomicStagingCommitter {
         }
 
         let (stem, ext) = split_stem_ext(&safe_name);
+        let mut use_copy_fallback = force_copy_fallback;
 
         for attempt in 0..=MAX_COLLISION_ATTEMPTS {
             let candidate_name = if attempt == 0 {
@@ -370,14 +513,27 @@ impl AtomicStagingCommitter {
             }
 
             let candidate_path = dest_dir.join(&candidate_name);
-            match std::fs::hard_link(staging_path, &candidate_path) {
-                Ok(()) => {
-                    // Staging file is now durably linked at candidate_path; unlink staging name.
-                    if let Err(e) = std::fs::remove_file(staging_path) {
-                        if e.kind() != ErrorKind::NotFound {
-                            return Err(CommitError::Io(e.to_string()));
-                        }
+            if !use_copy_fallback {
+                match std::fs::hard_link(staging_path, &candidate_path) {
+                    Ok(()) => {
+                        cleanup_staging_after_commit(staging_path);
+                        return Ok(candidate_path);
                     }
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                        existing_lower.insert(lower);
+                        continue;
+                    }
+                    Err(_) => {
+                        // Volume may not support hard links (FAT32/exFAT/SMB/MTP) or EXDEV:
+                        // fall back to atomic O_EXCL / CREATE_NEW exclusive creation + copy.
+                        use_copy_fallback = true;
+                    }
+                }
+            }
+
+            match commit_via_create_new_copy(staging_path, &candidate_path) {
+                Ok(()) => {
+                    cleanup_staging_after_commit(staging_path);
                     return Ok(candidate_path);
                 }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {
@@ -584,6 +740,85 @@ mod tests {
             p2.file_name().and_then(|s| s.to_str()),
             Some("report (1).txt")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitizer_blocks_bidi_spoofing_extra_dos_devices_and_depth_length_limits() {
+        // P2-1: Bidi RLO, zero-width, and C1 control characters
+        assert!(matches!(
+            sanitize_relative_path("invoice\u{202E}fdp.exe"),
+            Err(PathSanitizeError::ForbiddenUnicodeControl('\u{202E}'))
+        ));
+        assert!(matches!(
+            sanitize_relative_path("clean\u{200B}name.txt"),
+            Err(PathSanitizeError::ForbiddenUnicodeControl('\u{200B}'))
+        ));
+        assert!(matches!(
+            sanitize_relative_path("c1\u{0085}ctrl.txt"),
+            Err(PathSanitizeError::ForbiddenUnicodeControl('\u{0085}'))
+        ));
+
+        // P2-2: CONIN$, CONOUT$, CLOCK$, COM0, LPT0
+        for reserved in [
+            "CONIN$",
+            "conout$.txt",
+            "CLOCK$",
+            "COM0",
+            "com0.log",
+            "LPT0",
+            "lpt0.dat",
+        ] {
+            assert!(
+                matches!(
+                    sanitize_relative_path(reserved),
+                    Err(PathSanitizeError::ReservedWindowsDeviceName(_))
+                ),
+                "expected reserved device rejection for {reserved}"
+            );
+        }
+
+        // P2-3: overlong segment (>255 bytes) and excessive depth (>64)
+        let overlong_seg = "a".repeat(MAX_SEGMENT_BYTES + 1);
+        assert!(matches!(
+            sanitize_relative_path(&overlong_seg),
+            Err(PathSanitizeError::PathTooLongOrDeep)
+        ));
+        let too_deep = vec!["d"; MAX_PATH_DEPTH + 1].join("/");
+        assert!(matches!(
+            sanitize_relative_path(&too_deep),
+            Err(PathSanitizeError::PathTooLongOrDeep)
+        ));
+    }
+
+    #[test]
+    fn create_new_copy_fallback_is_atomic_non_overwriting_and_gc_sweeps() {
+        // P1-3: fallback copy path handles collisions without overwriting existing files.
+        let dir = make_temp_dir("copy_fallback");
+        let existing = dir.join("doc.txt");
+        std::fs::write(&existing, "original").unwrap();
+
+        let s1 = AtomicStagingCommitter::staging_path_for(&dir, "doc.txt", "fb1").unwrap();
+        std::fs::write(&s1, "fallback-copy").unwrap();
+        let committed =
+            AtomicStagingCommitter::commit_staging_inner(&s1, &dir, "doc.txt", true)
+                .expect("create_new copy fallback must succeed");
+        assert_eq!(
+            committed.file_name().and_then(|s| s.to_str()),
+            Some("doc (1).txt")
+        );
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "original");
+        assert_eq!(std::fs::read_to_string(&committed).unwrap(), "fallback-copy");
+        assert!(!s1.exists(), "staging should be unlinked after copy commit");
+
+        // P1-2: deferred GC sweep removes queued staging paths cleanly.
+        let orphan = dir.join(".orphan.t1.midisplay-part");
+        std::fs::write(&orphan, "stale").unwrap();
+        record_deferred_staging_gc(&orphan);
+        let swept = AtomicStagingCommitter::sweep_deferred_staging_gc();
+        assert!(swept >= 1);
+        assert!(!orphan.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
