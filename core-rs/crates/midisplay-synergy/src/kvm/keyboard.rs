@@ -5,7 +5,7 @@
 use crate::kvm::arbitration::{SourceMonotonicClamper, SymmetricArbitrationKey};
 use crate::kvm::protocol::{KVM_WATCHDOG_TIMEOUT_US, MD_SELF_INJECTED_MAGIC};
 use crate::{HidUsage, HostOsKind, InjectEvent};
-use midisplay_proto::{ActorId, HostId};
+use midisplay_proto::{ActorId, ActorKind, HostId};
 
 /// Co-active detection window (500 ms in microseconds).
 pub const CO_ACTIVE_WINDOW_US: i64 = 500_000;
@@ -715,6 +715,24 @@ impl PerSourceKeyTracker {
         events
     }
 
+    /// Sweeps ALL held keys across every `(HostId, ActorId)` entry where
+    /// `actor_id.kind == ActorKind::AiAgent`, releasing only keys not still held by any
+    /// human source (100% preserving human keys and modifiers).
+    pub fn sweep_all_ai_agents(&mut self) -> Vec<InjectEvent> {
+        let agent_sources: Vec<(HostId, ActorId)> = self
+            .sources
+            .iter()
+            .filter(|s| s.source.actor_id.kind == ActorKind::AiAgent && !s.held.is_empty())
+            .map(|s| (s.source.host_id.clone(), s.source.actor_id))
+            .collect();
+
+        let mut events = Vec::new();
+        for (host_id, actor_id) in agent_sources {
+            events.extend(self.sweep_source(&host_id, &actor_id));
+        }
+        events
+    }
+
     /// Releases every currently held key across all sources and resets all bitmaps and ref-counts.
     pub fn sweep_all(&mut self) -> Vec<InjectEvent> {
         let mut combined = self.injected_os_state;
@@ -755,9 +773,9 @@ impl PerSourceKeyTracker {
     }
 
     /// Evaluates the 1,500 ms anti-stuck-key watchdog for all remote hosts (`host_id != local_host_id`).
-    /// For every remote host with `now_mono_us - last_seen >= KVM_WATCHDOG_TIMEOUT_US`, sweeps its
-    /// held keys and returns `(host_id, key_up_events)` so zero keys ever remain stuck.
-    pub fn poll_watchdog_sweeps(
+    /// Returns every newly timed-out remote host along with its swept key-up events (which may be
+    /// empty if the peer only held mouse buttons).
+    pub fn poll_watchdog_timeouts(
         &mut self,
         now_mono_us: i64,
         local_host_id: &HostId,
@@ -775,14 +793,26 @@ impl PerSourceKeyTracker {
             }
         }
 
-        let mut results = Vec::new();
+        let mut results = Vec::with_capacity(timed_out_hosts.len());
         for host_id in timed_out_hosts {
             let events = self.sweep_host(&host_id);
-            if !events.is_empty() {
-                results.push((host_id, events));
-            }
+            results.push((host_id, events));
         }
         results
+    }
+
+    /// Evaluates the 1,500 ms anti-stuck-key watchdog for all remote hosts (`host_id != local_host_id`).
+    /// For every remote host with `now_mono_us - last_seen >= KVM_WATCHDOG_TIMEOUT_US`, sweeps its
+    /// held keys and returns `(host_id, key_up_events)` so zero keys ever remain stuck.
+    pub fn poll_watchdog_sweeps(
+        &mut self,
+        now_mono_us: i64,
+        local_host_id: &HostId,
+    ) -> Vec<(HostId, Vec<InjectEvent>)> {
+        self.poll_watchdog_timeouts(now_mono_us, local_host_id)
+            .into_iter()
+            .filter(|(_, events)| !events.is_empty())
+            .collect()
     }
 
     fn get_or_insert_source_idx(&mut self, source: &KeySourceId) -> usize {

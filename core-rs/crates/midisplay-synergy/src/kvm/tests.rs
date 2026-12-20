@@ -1088,3 +1088,928 @@ fn key_merge_queue_monotonic_clamp_and_max_depth_force_drain() {
         .collect();
     assert_eq!(mac_seqs, (1..=70u32).collect::<Vec<_>>());
 }
+
+// ---------------------------------------------------------------------------
+// 9. L4 Audit Fixes (P1-1..P1-6 + P0-3 Defense-in-Depth)
+// ---------------------------------------------------------------------------
+
+fn drain_all_inject(engine: &mut SymmetricKvmEngine) -> Vec<InjectEvent> {
+    let mut out = Vec::new();
+    let mut buf = [InjectEvent {
+        kind: 0,
+        actor_kind: ActorKind::Human,
+        hid_usage: HidUsage(0),
+        param1: 0,
+        param2: 0,
+        param3: 0,
+        flags: 0,
+        actor_id_short: 0,
+    }; 32];
+    loop {
+        let n = engine.pop_inject_batch(&mut buf);
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    out
+}
+
+#[test]
+fn p1_1_persistent_held_buttons_across_zero_mask_moves_and_sweeps() {
+    let win = host_win_a();
+    let mac = host_mac();
+    let linux = host_linux();
+    let mut engine = SymmetricKvmEngine::new(win.clone(), HostOsKind::Windows);
+    engine.register_peer(mac.clone(), HostOsKind::MacOs);
+    engine.register_peer(linux.clone(), HostOsKind::Linux);
+    engine.set_pool_mode(KvmPoolMode::PooledOpen, 0);
+
+    // 1. Multi-packet drag: Linux presses Left button in packet 1, then sends MouseMoveRel /
+    //    MouseMoveAbs with buttons_mask == 0 in subsequent packets (simulating 0x32 per-batch mask).
+    engine.on_remote_input_event(
+        &linux,
+        RemoteKvmEvent::MouseButton {
+            button: KvmMouseButton::Left,
+            is_down: true,
+            buttons_mask_after: KvmMouseButton::Left.bit_mask(),
+            unified_ts_us: 10_000,
+            source_seq: 1,
+            actor: ActorId::HUMAN,
+        },
+        10_000,
+    );
+    let _ = drain_all_inject(&mut engine);
+
+    // Packet 2..10: MouseMoveRel & MouseMoveAbs with buttons_mask == 0 across > 300 ms
+    for step in 1..=10i64 {
+        let t = 10_000 + step * 40_000;
+        if step % 2 == 1 {
+            engine.on_remote_input_event(
+                &linux,
+                RemoteKvmEvent::MouseMoveRel {
+                    dx: 3,
+                    dy: 2,
+                    buttons_mask: 0,
+                    unified_ts_us: t,
+                    source_seq: (step + 1) as u32,
+                    actor: ActorId::HUMAN,
+                },
+                t,
+            );
+        } else {
+            engine.on_remote_input_event(
+                &linux,
+                RemoteKvmEvent::MouseMoveAbs {
+                    x: 100 + step as i32,
+                    y: 200,
+                    buttons_mask: 0,
+                    unified_ts_us: t,
+                    source_seq: (step + 1) as u32,
+                    actor: ActorId::HUMAN,
+                },
+                t,
+            );
+        }
+        let injected = drain_all_inject(&mut engine);
+        assert_eq!(injected.len(), 1);
+        assert_eq!(
+            injected[0].param3,
+            i32::from(KvmMouseButton::Left.bit_mask()),
+            "persisted button mask must survive buttons_mask == 0 move packet #{step}"
+        );
+
+        // Higher-ranked Mac challenger MUST be 100% swallowed during infinite drag freeze!
+        engine.on_remote_input_event(
+            &mac,
+            RemoteKvmEvent::MouseMoveRel {
+                dx: 10,
+                dy: 10,
+                buttons_mask: 0,
+                unified_ts_us: t + 1_000,
+                source_seq: step as u32,
+                actor: ActorId::HUMAN,
+            },
+            t + 1_000,
+        );
+        assert!(
+            drain_all_inject(&mut engine).is_empty(),
+            "challenger must be swallowed during multi-packet drag freeze at t={t}"
+        );
+    }
+
+    // Even after 500 ms idle with no further packets, Linux STILL holds frozen drag lease!
+    engine.tick(900_000, 900_000);
+    assert_eq!(engine.snapshot_summary().motion_lease_holder, Some(linux.clone()));
+
+    // 2. Watchdog expiry at +1,500,000 µs (last Linux event was at t = 410_000 -> timeout at 1_910_000)
+    //    must sweep held mouse button even with ZERO held keyboard keys!
+    engine.tick(1_910_000, 1_910_000);
+    assert_eq!(engine.snapshot_summary().motion_lease_holder, None);
+    assert_eq!(engine.snapshot_summary().watchdog_sweep_count, 1);
+    let wd_events = drain_all_inject(&mut engine);
+    assert!(
+        wd_events.iter().any(|e| e.kind == INJECT_KIND_MOUSE_BTN
+            && e.hid_usage == HidUsage(KvmMouseButton::Left as u16)
+            && e.param1 == 0),
+        "watchdog expiry must emit synthetic ButtonUp for stuck remote mouse button"
+    );
+
+    // 3. Peer unregister while holding Right button must emit synthetic ButtonUp rollback!
+    engine.on_remote_input_event(
+        &mac,
+        RemoteKvmEvent::MouseButton {
+            button: KvmMouseButton::Right,
+            is_down: true,
+            buttons_mask_after: KvmMouseButton::Right.bit_mask(),
+            unified_ts_us: 2_000_000,
+            source_seq: 1,
+            actor: ActorId::HUMAN,
+        },
+        2_000_000,
+    );
+    let _ = drain_all_inject(&mut engine);
+    engine.unregister_peer(&mac);
+    let unreg_events = drain_all_inject(&mut engine);
+    assert!(
+        unreg_events.iter().any(|e| e.kind == INJECT_KIND_MOUSE_BTN
+            && e.hid_usage == HidUsage(KvmMouseButton::Right as u16)
+            && e.param1 == 0),
+        "unregister_peer must roll back held remote mouse buttons"
+    );
+
+    // 4. AI Agent drag across buttons_mask == 0 move packets MUST still roll back Left on preemption!
+    engine.register_peer(mac.clone(), HostOsKind::MacOs);
+    let agent = ActorId::ai_agent(303, "DragBot");
+    engine.set_active_agent_lease(Some(AgentControlLease {
+        lease_id: 88,
+        actor: agent,
+        source_host_id: mac.clone(),
+        target_host_id: win.clone(),
+        target_display_key: "DISPLAY-1".to_owned(),
+        state: AgentSessionState::Active,
+        expires_mono_us: 10_000_000,
+        action_count: 0,
+    }));
+    engine.on_remote_input_event(
+        &mac,
+        RemoteKvmEvent::MouseButton {
+            button: KvmMouseButton::Left,
+            is_down: true,
+            buttons_mask_after: KvmMouseButton::Left.bit_mask(),
+            unified_ts_us: 2_100_000,
+            source_seq: 10,
+            actor: agent,
+        },
+        2_100_000,
+    );
+    engine.on_remote_input_event(
+        &mac,
+        RemoteKvmEvent::MouseMoveRel {
+            dx: 25,
+            dy: 0,
+            buttons_mask: 0,
+            unified_ts_us: 2_110_000,
+            source_seq: 11,
+            actor: agent,
+        },
+        2_110_000,
+    );
+    let _ = drain_all_inject(&mut engine);
+
+    let human_nudge = LocalHidEvent {
+        kind: LOCAL_HID_KIND_MOUSE_MOVE_REL,
+        actor_kind: ActorKind::Human,
+        dx: 2,
+        dy: 0,
+        host_mono_us: 2_120_000,
+        ..Default::default()
+    };
+    let out = engine.on_local_hid_event(&human_nudge, 2_120_000);
+    assert!(out.human_preemption);
+    let preempt_events = drain_all_inject(&mut engine);
+    assert!(
+        preempt_events.iter().any(|e| e.kind == INJECT_KIND_MOUSE_BTN
+            && e.hid_usage == HidUsage(KvmMouseButton::Left as u16)
+            && e.param1 == 0),
+        "human preemption must roll back AI Agent Left button even after buttons_mask == 0 moves"
+    );
+}
+
+#[test]
+fn p1_2_local_buttons_mask_updated_even_when_release_swallowed_after_rtt_race() {
+    let win = host_win_a();
+    let mac = host_mac();
+    let mut engine = SymmetricKvmEngine::new(win.clone(), HostOsKind::Windows);
+    engine.register_peer(mac.clone(), HostOsKind::MacOs);
+    engine.update_rtt_us(&mac, 2_000, true, 0);
+    engine.set_pool_mode(KvmPoolMode::PooledOpen, 0);
+
+    // 1. Local WinA optimistically presses Left button at t = 10_000 -> Granted.
+    let btn_down = LocalHidEvent {
+        kind: LOCAL_HID_KIND_MOUSE_BTN,
+        actor_kind: ActorKind::Human,
+        hid_usage: HidUsage(KvmMouseButton::Left as u16),
+        x: 1, // button down
+        host_mono_us: 10_000,
+        ..Default::default()
+    };
+    let o_down = engine.on_local_hid_event(&btn_down, 10_000);
+    assert_eq!(o_down.disposition, HookDisposition::PassThrough);
+    assert_eq!(engine.snapshot_summary().motion_lease_holder, Some(win.clone()));
+
+    // 2. Remote Mac (higher OS priority) arrives 2 ms later inside 6 ms RTT race window -> preempts WinA!
+    engine.on_remote_input_event(
+        &mac,
+        RemoteKvmEvent::MouseMoveRel {
+            dx: 4,
+            dy: 0,
+            buttons_mask: 0,
+            unified_ts_us: 10_500,
+            source_seq: 1,
+            actor: ActorId::HUMAN,
+        },
+        12_000,
+    );
+    assert_eq!(engine.snapshot_summary().motion_lease_holder, Some(mac.clone()));
+
+    // 3. Local WinA physically releases Left button while Mac holds lease -> Swallowed,
+    //    yet `local_buttons_mask` MUST still be updated to 0 unconditionally!
+    let btn_up = LocalHidEvent {
+        kind: LOCAL_HID_KIND_MOUSE_BTN,
+        actor_kind: ActorKind::Human,
+        hid_usage: HidUsage(KvmMouseButton::Left as u16),
+        x: 0, // button up
+        host_mono_us: 15_000,
+        ..Default::default()
+    };
+    let o_up = engine.on_local_hid_event(&btn_up, 15_000);
+    assert_eq!(o_up.disposition, HookDisposition::Swallow);
+
+    // 4. Mac goes idle past 150 ms -> expires; WinA moves mouse and acquires lease cleanly.
+    engine.tick(200_000, 200_000);
+    assert_eq!(engine.snapshot_summary().motion_lease_holder, None);
+
+    let win_move = LocalHidEvent {
+        kind: LOCAL_HID_KIND_MOUSE_MOVE_REL,
+        actor_kind: ActorKind::Human,
+        dx: 3,
+        dy: -1,
+        host_mono_us: 205_000,
+        ..Default::default()
+    };
+    let o_move = engine.on_local_hid_event(&win_move, 205_000);
+    assert_eq!(o_move.disposition, HookDisposition::PassThrough);
+    assert_eq!(engine.snapshot_summary().motion_lease_holder, Some(win));
+
+    // 5. After 150 ms idle with no buttons held, WinA's lease MUST expire (NOT permanently stuck in drag)!
+    engine.tick(205_000 + MOTION_LEASE_IDLE_TIMEOUT_US, 205_000 + MOTION_LEASE_IDLE_TIMEOUT_US);
+    assert_eq!(
+        engine.snapshot_summary().motion_lease_holder,
+        None,
+        "local_buttons_mask must not stay stuck non-zero after swallowed release"
+    );
+}
+
+#[test]
+fn p1_3_coalescer_flush_before_click_wheel_focus_change_and_on_tick() {
+    let mac = host_mac();
+    let win = host_win_a();
+    let mut engine = SymmetricKvmEngine::new(mac.clone(), HostOsKind::MacOs);
+    engine.register_peer(win.clone(), HostOsKind::Windows);
+    assert!(engine.outbound_queue_capacity() >= OUTBOUND_QUEUE_INITIAL_CAPACITY);
+
+    engine.set_pool_mode(KvmPoolMode::PooledOpen, 0);
+    engine.set_focus_host(win.clone(), 0);
+
+    // 1. 250 Hz (4,000 µs window): relative move buffered, then flushed BEFORE click!
+    engine.set_polling_rate_hz(250);
+    let move1 = LocalHidEvent {
+        kind: LOCAL_HID_KIND_MOUSE_MOVE_REL,
+        actor_kind: ActorKind::Human,
+        dx: 12,
+        dy: -7,
+        host_mono_us: 1_000,
+        ..Default::default()
+    };
+    let o_move1 = engine.on_local_hid_event(&move1, 1_000);
+    assert_eq!(o_move1.disposition, HookDisposition::Swallow);
+    assert!(o_move1.outbound_event.is_none());
+    assert_eq!(engine.outbound_queue_len(), 0);
+
+    let click = LocalHidEvent {
+        kind: LOCAL_HID_KIND_MOUSE_BTN,
+        actor_kind: ActorKind::Human,
+        hid_usage: HidUsage(KvmMouseButton::Left as u16),
+        x: 1,
+        host_mono_us: 2_000,
+        ..Default::default()
+    };
+    let o_click = engine.on_local_hid_event(&click, 2_000);
+    assert_eq!(o_click.disposition, HookDisposition::Swallow);
+    assert!(matches!(
+        o_click.outbound_event,
+        Some(KvmOutboundEvent::InputEvent {
+            event,
+            ..
+        }) if event == KvmInputEvent::mouse_button(KvmMouseButton::Left, true)
+    ));
+    let mut flushed = Vec::new();
+    let n = engine.pop_outbound_batch(&mut flushed);
+    assert_eq!(n, 1);
+    assert!(matches!(
+        &flushed[0],
+        KvmOutboundEvent::InputEvent {
+            target_host_id,
+            event,
+            ..
+        } if *target_host_id == win && *event == KvmInputEvent::mouse_move_rel(12, -7)
+    ));
+
+    // Release button so lease isn't stuck
+    let click_up = LocalHidEvent {
+        kind: LOCAL_HID_KIND_MOUSE_BTN,
+        actor_kind: ActorKind::Human,
+        hid_usage: HidUsage(KvmMouseButton::Left as u16),
+        x: 0,
+        host_mono_us: 3_000,
+        ..Default::default()
+    };
+    let _ = engine.on_local_hid_event(&click_up, 3_000);
+
+    // 2. 500 Hz (2,000 µs window): relative move buffered, then flushed by `tick()`!
+    engine.set_polling_rate_hz(500);
+    let move2 = LocalHidEvent {
+        kind: LOCAL_HID_KIND_MOUSE_MOVE_REL,
+        actor_kind: ActorKind::Human,
+        dx: 5,
+        dy: 9,
+        host_mono_us: 10_000,
+        ..Default::default()
+    };
+    assert!(engine.on_local_hid_event(&move2, 10_000).outbound_event.is_none());
+    engine.tick(11_999, 11_999);
+    assert_eq!(engine.outbound_queue_len(), 0);
+    engine.tick(12_000, 12_000);
+    assert_eq!(engine.outbound_queue_len(), 1);
+    assert!(matches!(
+        engine.pop_outbound_event(),
+        Some(KvmOutboundEvent::InputEvent {
+            target_host_id,
+            event,
+            ..
+        }) if target_host_id == win && event == KvmInputEvent::mouse_move_rel(5, 9)
+    ));
+
+    // 3. Discrete wheel (16,000 µs window): single notch buffered, then flushed on `tick()`!
+    let wheel = LocalHidEvent {
+        kind: LOCAL_HID_KIND_WHEEL,
+        actor_kind: ActorKind::Human,
+        x: 0,
+        y: 120,
+        host_mono_us: 20_000,
+        ..Default::default()
+    };
+    assert!(engine.on_local_hid_event(&wheel, 20_000).outbound_event.is_none());
+    engine.tick(35_999, 35_999);
+    assert_eq!(engine.outbound_queue_len(), 0);
+    engine.tick(36_000, 36_000);
+    assert_eq!(engine.outbound_queue_len(), 1);
+    assert!(matches!(
+        engine.pop_outbound_event(),
+        Some(KvmOutboundEvent::InputEvent {
+            target_host_id,
+            event,
+            ..
+        }) if target_host_id == win && event == KvmInputEvent::mouse_wheel(0, 120, false)
+    ));
+
+    // 4. Focus change flushes pending motion + wheel to the previous remote host!
+    let move3 = LocalHidEvent {
+        kind: LOCAL_HID_KIND_MOUSE_MOVE_REL,
+        actor_kind: ActorKind::Human,
+        dx: -4,
+        dy: 3,
+        host_mono_us: 50_000,
+        ..Default::default()
+    };
+    assert!(engine.on_local_hid_event(&move3, 50_000).outbound_event.is_none());
+    engine.set_focus_host(mac, 50_500);
+    assert!(matches!(
+        engine.pop_outbound_event(),
+        Some(KvmOutboundEvent::InputEvent {
+            target_host_id,
+            event,
+            ..
+        }) if target_host_id == win && event == KvmInputEvent::mouse_move_rel(-4, 3)
+    ));
+}
+
+#[test]
+fn p1_4_modifier_or_refcount_swallow_and_remote_focus_no_local_tracker_pollution() {
+    let mac = host_mac();
+    let win = host_win_a();
+    let mut engine = SymmetricKvmEngine::new(mac.clone(), HostOsKind::MacOs);
+    engine.register_peer(win.clone(), HostOsKind::Windows);
+    engine.set_pool_mode(KvmPoolMode::PooledOpen, 0);
+
+    // --- Fix 1: Local focus + DirectFastPath respects modifier OR ref-count ---
+    // Remote Win holds LeftShift (0xE1) at t = 10_000.
+    engine.on_remote_input_event(
+        &win,
+        RemoteKvmEvent::Key {
+            hid_usage: HidUsage(HID_MOD_LEFT_SHIFT),
+            is_down: true,
+            is_repeat: false,
+            unified_ts_us: 10_000,
+            source_seq: 1,
+            actor: ActorId::HUMAN,
+        },
+        10_000,
+    );
+    let _ = drain_all_inject(&mut engine);
+    assert!(engine.key_tracker().is_injected_in_os(HidUsage(HID_MOD_LEFT_SHIFT)));
+    assert_eq!(engine.key_tracker().modifier_ref_count(HidUsage(HID_MOD_LEFT_SHIFT)), 1);
+
+    // Advance past 500 ms co-active window (keeping Win alive via heartbeat) so local enters DirectFastPath.
+    engine.on_remote_heartbeat(&win, 600_000);
+    let local_shift_down = LocalHidEvent {
+        kind: LOCAL_HID_KIND_KEY_DOWN,
+        actor_kind: ActorKind::Human,
+        hid_usage: HidUsage(HID_MOD_LEFT_SHIFT),
+        host_mono_us: 600_000,
+        ..Default::default()
+    };
+    let o_down = engine.on_local_hid_event(&local_shift_down, 600_000);
+    assert_eq!(o_down.disposition, HookDisposition::Swallow);
+    assert_eq!(engine.key_tracker().modifier_ref_count(HidUsage(HID_MOD_LEFT_SHIFT)), 2);
+
+    // Local releases LeftShift while remote Win STILL holds it -> MUST be Swallowed so OS keeps Shift down!
+    let local_shift_up = LocalHidEvent {
+        kind: LOCAL_HID_KIND_KEY_UP,
+        actor_kind: ActorKind::Human,
+        hid_usage: HidUsage(HID_MOD_LEFT_SHIFT),
+        host_mono_us: 610_000,
+        ..Default::default()
+    };
+    let o_up = engine.on_local_hid_event(&local_shift_up, 610_000);
+    assert_eq!(
+        o_up.disposition,
+        HookDisposition::Swallow,
+        "releasing shared modifier while peer still holds it must be Swallowed"
+    );
+    assert!(engine.key_tracker().is_injected_in_os(HidUsage(HID_MOD_LEFT_SHIFT)));
+    assert_eq!(engine.key_tracker().modifier_ref_count(HidUsage(HID_MOD_LEFT_SHIFT)), 1);
+
+    // Remote Win finally releases LeftShift -> local OS receives KeyUp!
+    engine.on_remote_input_event(
+        &win,
+        RemoteKvmEvent::Key {
+            hid_usage: HidUsage(HID_MOD_LEFT_SHIFT),
+            is_down: false,
+            is_repeat: false,
+            unified_ts_us: 620_000,
+            source_seq: 2,
+            actor: ActorId::HUMAN,
+        },
+        620_000,
+    );
+    engine.tick(640_000, 640_000);
+    let rel_events = drain_all_inject(&mut engine);
+    assert!(rel_events.iter().any(|e| {
+        e.kind == INJECT_KIND_KEY_HID
+            && e.hid_usage == HidUsage(HID_MOD_LEFT_SHIFT)
+            && e.param1 == 0
+    }));
+    assert!(!engine.key_tracker().has_any_held_keys());
+
+    // --- Fix 2: Remote focus MUST NOT pollute local `key_tracker` & MUST emit KeyUpSweep on leave/lock ---
+    engine.set_focus_host(win.clone(), 700_000);
+    let key_a_down = LocalHidEvent {
+        kind: LOCAL_HID_KIND_KEY_DOWN,
+        actor_kind: ActorKind::Human,
+        hid_usage: HidUsage(0x04),
+        host_mono_us: 710_000,
+        ..Default::default()
+    };
+    let o_a = engine.on_local_hid_event(&key_a_down, 710_000);
+    assert_eq!(o_a.disposition, HookDisposition::Swallow);
+    assert!(
+        !engine.key_tracker().has_any_held_keys(),
+        "remote-focused keystrokes must NOT pollute local key_tracker"
+    );
+    assert!(engine.outbound_forwarded_keys().test(0x04));
+
+    // Focus leaves `win` back to local `mac` -> emits outbound KeyUpSweep targeting `win` and clears set!
+    engine.set_focus_host(mac.clone(), 720_000);
+    assert!(engine.outbound_forwarded_keys().is_empty());
+    assert!(matches!(
+        engine.pop_outbound_event(),
+        Some(KvmOutboundEvent::KeyUpSweep {
+            target_host_id: Some(ref target),
+            ..
+        }) if *target == win
+    ));
+
+    // Focus `win` again, press a key, then `set_pool_mode(Locked)` -> emits KeyUpSweep targeting `win`!
+    engine.set_focus_host(win.clone(), 730_000);
+    let _ = engine.on_local_hid_event(&key_a_down, 740_000);
+    assert!(engine.outbound_forwarded_keys().test(0x04));
+    engine.set_pool_mode(KvmPoolMode::Locked, 750_000);
+    assert!(engine.outbound_forwarded_keys().is_empty());
+    assert!(matches!(
+        engine.pop_outbound_event(),
+        Some(KvmOutboundEvent::KeyUpSweep {
+            target_host_id: Some(ref target),
+            ..
+        }) if *target == win
+    ));
+}
+
+#[test]
+fn p1_5_cached_priority_ranks_update_on_topology_changes_without_hot_path_drift() {
+    let mac = host_mac();
+    let win_a = host_win_a();
+    let win_b = host_win_b();
+    let mut engine = SymmetricKvmEngine::new(win_b.clone(), HostOsKind::Windows);
+    engine.register_peer(win_a.clone(), HostOsKind::Windows);
+    engine.register_peer(mac.clone(), HostOsKind::MacOs);
+    engine.set_pool_mode(KvmPoolMode::PooledOpen, 0);
+
+    // At identical unified_ts within RTT race window, Mac (rank 0) beats WinA (rank 1) beats WinB (rank 2).
+    engine.on_remote_input_event(
+        &win_a,
+        RemoteKvmEvent::MouseMoveRel {
+            dx: 2,
+            dy: 0,
+            buttons_mask: 0,
+            unified_ts_us: 100_000,
+            source_seq: 1,
+            actor: ActorId::HUMAN,
+        },
+        100_000,
+    );
+    assert_eq!(engine.snapshot_summary().motion_lease_holder, Some(win_a.clone()));
+
+    engine.on_remote_input_event(
+        &mac,
+        RemoteKvmEvent::MouseMoveRel {
+            dx: 3,
+            dy: 0,
+            buttons_mask: 0,
+            unified_ts_us: 100_500, // 500 µs later, still within ε = 1000 µs -> Mac wins!
+            source_seq: 1,
+            actor: ActorId::HUMAN,
+        },
+        102_000,
+    );
+    assert_eq!(engine.snapshot_summary().motion_lease_holder, Some(mac.clone()));
+
+    // Unregister Mac -> cached ranks recompute cleanly so WinA now outranks local WinB.
+    engine.unregister_peer(&mac);
+    let local_move = LocalHidEvent {
+        kind: LOCAL_HID_KIND_MOUSE_MOVE_REL,
+        actor_kind: ActorKind::Human,
+        dx: 1,
+        dy: 0,
+        host_mono_us: 300_000,
+        ..Default::default()
+    };
+    assert_eq!(
+        engine.on_local_hid_event(&local_move, 300_000).disposition,
+        HookDisposition::PassThrough
+    );
+    assert_eq!(engine.snapshot_summary().motion_lease_holder, Some(win_b));
+
+    engine.on_remote_input_event(
+        &win_a,
+        RemoteKvmEvent::MouseMoveRel {
+            dx: 2,
+            dy: 0,
+            buttons_mask: 0,
+            unified_ts_us: 300_500,
+            source_seq: 2,
+            actor: ActorId::HUMAN,
+        },
+        302_000,
+    );
+    assert_eq!(engine.snapshot_summary().motion_lease_holder, Some(win_a));
+}
+
+#[test]
+fn p1_6_human_preemption_triggers_on_mouse_move_abs_and_wheel() {
+    let win = host_win_a();
+    let mac = host_mac();
+    let agent = ActorId::ai_agent(404, "VisionAgent");
+
+    // Direct helper checks for WHEEL
+    assert!(is_human_preemption_trigger(
+        LOCAL_HID_KIND_WHEEL,
+        ActorKind::Human,
+        0,
+        -120,
+        false,
+        0
+    ));
+    assert!(!is_human_preemption_trigger(
+        LOCAL_HID_KIND_WHEEL,
+        ActorKind::Human,
+        0,
+        0,
+        false,
+        0
+    ));
+    assert!(!is_human_preemption_trigger(
+        LOCAL_HID_KIND_WHEEL,
+        ActorKind::Human,
+        0,
+        120,
+        false,
+        MD_SELF_INJECTED_MAGIC
+    ));
+
+    let mut engine = SymmetricKvmEngine::new(win.clone(), HostOsKind::Windows);
+    engine.register_peer(mac.clone(), HostOsKind::MacOs);
+
+    let make_lease = |lease_id: u64| AgentControlLease {
+        lease_id,
+        actor: agent,
+        source_host_id: mac.clone(),
+        target_host_id: win.clone(),
+        target_display_key: "DISPLAY-1".to_owned(),
+        state: AgentSessionState::Active,
+        expires_mono_us: 5_000_000,
+        action_count: 0,
+    };
+
+    // Establish initial absolute cursor baseline at (500, 500)
+    let init_abs = LocalHidEvent {
+        kind: LOCAL_HID_KIND_MOUSE_MOVE_ABS,
+        actor_kind: ActorKind::Human,
+        x: 500,
+        y: 500,
+        dx: 0,
+        dy: 0,
+        host_mono_us: 10_000,
+        ..Default::default()
+    };
+    let _ = engine.on_local_hid_event(&init_abs, 10_000);
+
+    // 1. Stationary MOUSE_MOVE_ABS at (500, 500) with dx=0, dy=0 does NOT preempt
+    engine.set_active_agent_lease(Some(make_lease(1)));
+    let same_abs = LocalHidEvent {
+        kind: LOCAL_HID_KIND_MOUSE_MOVE_ABS,
+        actor_kind: ActorKind::Human,
+        x: 500,
+        y: 500,
+        dx: 0,
+        dy: 0,
+        host_mono_us: 20_000,
+        ..Default::default()
+    };
+    assert!(!engine.on_local_hid_event(&same_abs, 20_000).human_preemption);
+    assert_eq!(
+        engine.snapshot_summary().active_agent_state,
+        AgentSessionState::Active
+    );
+
+    // 2. 1 px change on MOUSE_MOVE_ABS (501, 500) with dx=0, dy=0 MUST preempt!
+    let moved_abs = LocalHidEvent {
+        kind: LOCAL_HID_KIND_MOUSE_MOVE_ABS,
+        actor_kind: ActorKind::Human,
+        x: 501,
+        y: 500,
+        dx: 0,
+        dy: 0,
+        host_mono_us: 25_000,
+        ..Default::default()
+    };
+    assert!(engine.on_local_hid_event(&moved_abs, 25_000).human_preemption);
+    assert_eq!(
+        engine.snapshot_summary().active_agent_state,
+        AgentSessionState::PausedByHuman
+    );
+
+    // 3. Zero scroll WHEEL does NOT preempt; non-zero (x, y) WHEEL MUST preempt!
+    engine.set_active_agent_lease(Some(make_lease(2)));
+    let zero_wheel = LocalHidEvent {
+        kind: LOCAL_HID_KIND_WHEEL,
+        actor_kind: ActorKind::Human,
+        x: 0,
+        y: 0,
+        dx: 0,
+        dy: 0,
+        host_mono_us: 30_000,
+        ..Default::default()
+    };
+    assert!(!engine.on_local_hid_event(&zero_wheel, 30_000).human_preemption);
+
+    let scroll_xy = LocalHidEvent {
+        kind: LOCAL_HID_KIND_WHEEL,
+        actor_kind: ActorKind::Human,
+        x: 0,
+        y: -120,
+        dx: 0,
+        dy: 0,
+        host_mono_us: 35_000,
+        ..Default::default()
+    };
+    assert!(engine.on_local_hid_event(&scroll_xy, 35_000).human_preemption);
+    assert_eq!(
+        engine.snapshot_summary().active_agent_state,
+        AgentSessionState::PausedByHuman
+    );
+
+    // 4. Non-zero (dx, dy) WHEEL also preempts!
+    engine.set_active_agent_lease(Some(make_lease(3)));
+    let scroll_dxdy = LocalHidEvent {
+        kind: LOCAL_HID_KIND_WHEEL,
+        actor_kind: ActorKind::Human,
+        x: 0,
+        y: 0,
+        dx: 0,
+        dy: 120,
+        host_mono_us: 40_000,
+        ..Default::default()
+    };
+    assert!(engine.on_local_hid_event(&scroll_dxdy, 40_000).human_preemption);
+    assert_eq!(
+        engine.snapshot_summary().active_agent_state,
+        AgentSessionState::PausedByHuman
+    );
+}
+
+#[test]
+fn p0_3_sweep_all_ai_agents_releases_all_agents_preserving_human() {
+    let win = host_win_a();
+    let mac = host_mac();
+    let linux = host_linux();
+    let agent_1 = ActorId::ai_agent(101, "AgentOne");
+    let agent_2 = ActorId::ai_agent(202, "AgentTwo");
+
+    let mut engine = SymmetricKvmEngine::new(win.clone(), HostOsKind::Windows);
+    engine.register_peer(mac.clone(), HostOsKind::MacOs);
+    engine.register_peer(linux.clone(), HostOsKind::Linux);
+    engine.set_pool_mode(KvmPoolMode::PooledOpen, 0);
+
+    // 1. Human holds LeftShift (0xE1) and 'H' (0x0B).
+    let human_shift = LocalHidEvent {
+        kind: LOCAL_HID_KIND_KEY_DOWN,
+        actor_kind: ActorKind::Human,
+        hid_usage: HidUsage(HID_MOD_LEFT_SHIFT),
+        host_mono_us: 10_000,
+        ..Default::default()
+    };
+    let human_h = LocalHidEvent {
+        kind: LOCAL_HID_KIND_KEY_DOWN,
+        actor_kind: ActorKind::Human,
+        hid_usage: HidUsage(0x0B),
+        host_mono_us: 11_000,
+        ..Default::default()
+    };
+    let _ = engine.on_local_hid_event(&human_shift, 10_000);
+    let _ = engine.on_local_hid_event(&human_h, 11_000);
+
+    // 2. Agent 1 (Mac) holds LeftShift + 'A' (0x04) + MouseButton::Left.
+    engine.set_active_agent_lease(Some(AgentControlLease {
+        lease_id: 1,
+        actor: agent_1,
+        source_host_id: mac.clone(),
+        target_host_id: win.clone(),
+        target_display_key: "DISPLAY-1".to_owned(),
+        state: AgentSessionState::Active,
+        expires_mono_us: 10_000_000,
+        action_count: 0,
+    }));
+    engine.on_remote_input_event(
+        &mac,
+        RemoteKvmEvent::Key {
+            hid_usage: HidUsage(HID_MOD_LEFT_SHIFT),
+            is_down: true,
+            is_repeat: false,
+            unified_ts_us: 20_000,
+            source_seq: 1,
+            actor: agent_1,
+        },
+        20_000,
+    );
+    engine.on_remote_input_event(
+        &mac,
+        RemoteKvmEvent::Key {
+            hid_usage: HidUsage(0x04),
+            is_down: true,
+            is_repeat: false,
+            unified_ts_us: 21_000,
+            source_seq: 2,
+            actor: agent_1,
+        },
+        21_000,
+    );
+    engine.on_remote_input_event(
+        &mac,
+        RemoteKvmEvent::MouseButton {
+            button: KvmMouseButton::Left,
+            is_down: true,
+            buttons_mask_after: KvmMouseButton::Left.bit_mask(),
+            unified_ts_us: 22_000,
+            source_seq: 3,
+            actor: agent_1,
+        },
+        22_000,
+    );
+    engine.tick(35_000, 35_000);
+
+    // 3. Switch lease directly to Agent 2 (Linux) without releasing Agent 1 (simulating stale agent),
+    //    and Agent 2 holds LeftShift + 'B' (0x05) + LeftCtrl (0xE0) + MouseButton::Right.
+    engine.set_active_agent_lease(Some(AgentControlLease {
+        lease_id: 2,
+        actor: agent_2,
+        source_host_id: linux.clone(),
+        target_host_id: win.clone(),
+        target_display_key: "DISPLAY-1".to_owned(),
+        state: AgentSessionState::Active,
+        expires_mono_us: 10_000_000,
+        action_count: 0,
+    }));
+    engine.on_remote_input_event(
+        &linux,
+        RemoteKvmEvent::Key {
+            hid_usage: HidUsage(HID_MOD_LEFT_SHIFT),
+            is_down: true,
+            is_repeat: false,
+            unified_ts_us: 50_000,
+            source_seq: 1,
+            actor: agent_2,
+        },
+        50_000,
+    );
+    engine.on_remote_input_event(
+        &linux,
+        RemoteKvmEvent::Key {
+            hid_usage: HidUsage(0x05),
+            is_down: true,
+            is_repeat: false,
+            unified_ts_us: 51_000,
+            source_seq: 2,
+            actor: agent_2,
+        },
+        51_000,
+    );
+    engine.on_remote_input_event(
+        &linux,
+        RemoteKvmEvent::Key {
+            hid_usage: HidUsage(HID_MOD_LEFT_CTRL),
+            is_down: true,
+            is_repeat: false,
+            unified_ts_us: 52_000,
+            source_seq: 3,
+            actor: agent_2,
+        },
+        52_000,
+    );
+    // Let Agent 2 acquire motion lease inside race window / after Agent 1 not holding or via direct button
+    engine.on_remote_input_event(
+        &linux,
+        RemoteKvmEvent::MouseButton {
+            button: KvmMouseButton::Right,
+            is_down: true,
+            buttons_mask_after: KvmMouseButton::Right.bit_mask(),
+            unified_ts_us: 53_000,
+            source_seq: 4,
+            actor: agent_2,
+        },
+        53_000,
+    );
+    engine.tick(70_000, 70_000);
+    let _ = drain_all_inject(&mut engine);
+
+    // 4. `sweep_all_ai_agents()` sweeps BOTH Agent 1 and Agent 2 keys & buttons while 100% preserving human!
+    let count = engine.sweep_all_ai_agents();
+    let swept = drain_all_inject(&mut engine);
+    assert_eq!(count, swept.len());
+    assert!(swept
+        .iter()
+        .any(|e| e.kind == INJECT_KIND_KEY_HID && e.hid_usage == HidUsage(0x04) && e.param1 == 0));
+    assert!(swept
+        .iter()
+        .any(|e| e.kind == INJECT_KIND_KEY_HID && e.hid_usage == HidUsage(0x05) && e.param1 == 0));
+    assert!(swept.iter().any(|e| {
+        e.kind == INJECT_KIND_KEY_HID && e.hid_usage == HidUsage(HID_MOD_LEFT_CTRL) && e.param1 == 0
+    }));
+    assert!(swept.iter().any(|e| {
+        e.kind == INJECT_KIND_MOUSE_BTN
+            && e.hid_usage == HidUsage(KvmMouseButton::Left as u16)
+            && e.param1 == 0
+    }));
+
+    // Human keys ('H' and LeftShift) MUST remain 100% intact and NEVER emitted as KeyUp!
+    assert!(!swept
+        .iter()
+        .any(|e| e.kind == INJECT_KIND_KEY_HID && e.hid_usage == HidUsage(HID_MOD_LEFT_SHIFT)));
+    assert!(!swept
+        .iter()
+        .any(|e| e.kind == INJECT_KIND_KEY_HID && e.hid_usage == HidUsage(0x0B)));
+    assert!(engine.key_tracker().is_injected_in_os(HidUsage(HID_MOD_LEFT_SHIFT)));
+    assert_eq!(engine.key_tracker().modifier_ref_count(HidUsage(HID_MOD_LEFT_SHIFT)), 1);
+    assert!(engine.key_tracker().is_injected_in_os(HidUsage(0x0B)));
+}
