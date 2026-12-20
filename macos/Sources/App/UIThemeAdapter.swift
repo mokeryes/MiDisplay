@@ -87,6 +87,7 @@ struct UIThemePaletteBridge: Equatable {
     var isHybridNeumorphism: Bool { snapshot.themeId == UITheme.BuiltinThemes.hybridNeumorphismID }
     var isEmergencyFallback: Bool { snapshot.isEmergencyFallback }
     var shadowsEnabled: Bool { !suppressShadows && !isHighContrast && !isEmergencyFallback }
+    var neumorphicReliefEnabled: Bool { isHybridNeumorphism && shadowsEnabled && !reduceTransparency }
 
     var allowsNativeGlass: Bool {
         !reduceTransparency && !isHighContrast && supportsGlass && !isEmergencyFallback
@@ -149,12 +150,12 @@ struct UIThemePaletteBridge: Equatable {
     var strokeThin: CGFloat { CGFloat(snapshot.common.strokeThin) }
     var strokeFocus: CGFloat { CGFloat(snapshot.common.strokeFocus) }
 
-    /// Guaranteed crisp contour width when shadows are off or high contrast is enabled.
+    /// Guaranteed crisp contour width when shadows are off, transparency is reduced, or high contrast is enabled.
     var effectiveContourWidth: CGFloat {
         if isHighContrast {
             return max(strokeThin, 1.5)
         }
-        if suppressShadows || isEmergencyFallback {
+        if suppressShadows || reduceTransparency || isEmergencyFallback {
             return max(strokeThin, 1.0)
         }
         return strokeThin
@@ -461,7 +462,7 @@ final class UIThemeObservableStore: ObservableObject {
             reduceMotion: ws.accessibilityDisplayShouldReduceMotion,
             supportsGlass: true,
             fontScale: 1.0,
-            appVersion: UITheme.SemVer(2, 8, 0)
+            appVersion: UIP3ThemeRuntime.resolvedAppVersion()
         )
     }
 
@@ -624,7 +625,7 @@ struct UIThemeFloatingSurfaceModifier: ViewModifier {
                 return p.isHybridNeumorphism ? p.canvas : p.surface
             }()
 
-            let showNeumorphicRelief = p.isHybridNeumorphism && p.shadowsEnabled
+            let showNeumorphicRelief = p.neumorphicReliefEnabled
 
             content
                 .background {

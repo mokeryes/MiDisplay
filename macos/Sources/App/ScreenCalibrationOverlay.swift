@@ -1625,12 +1625,18 @@ final class ScreenCalibrationOverlayController {
     private final class DisplayBorderPool {
         var panels: [PeerScreenEdge: (panel: CalibrationClickThroughPanel, view: CalibrationEdgeStripView)] = [:]
 
-        func entry(for edge: PeerScreenEdge) -> (panel: CalibrationClickThroughPanel, view: CalibrationEdgeStripView) {
+        func entry(
+            for edge: PeerScreenEdge,
+            initialPalette: CalibrationOverlayVisualPalette? = nil
+        ) -> (panel: CalibrationClickThroughPanel, view: CalibrationEdgeStripView) {
             if let existing = panels[edge] {
                 return existing
             }
+            let palette = initialPalette
+                ?? CalibrationOverlayVisualPalette.from(themePalette: ScreenCalibrationOverlayController.activeThemePalette)
             let t = ScreenCalibrationOverlayController.edgeStripThicknessPt
             let view = CalibrationEdgeStripView(frame: NSRect(x: 0, y: 0, width: t, height: t))
+            view.visualPalette = palette
             let panel = CalibrationClickThroughPanel(contentRect: view.frame)
             panel.contentView = view
             let pair = (panel: panel, view: view)
@@ -1661,12 +1667,16 @@ final class ScreenCalibrationOverlayController {
         var lastHorizontalOrigin: NSPoint?
         var lastVerticalOrigin: NSPoint?
 
-        init() {
+        init(initialPalette: CalibrationOverlayVisualPalette? = nil) {
+            let palette = initialPalette
+                ?? CalibrationOverlayVisualPalette.from(themePalette: ScreenCalibrationOverlayController.activeThemePalette)
             let hView = CalibrationGuideLineView(frame: NSRect(x: 0, y: 0, width: 100, height: ScreenCalibrationOverlayController.guideLineThicknessPt), isHorizontal: true)
+            hView.visualPalette = palette
             let hPanel = CalibrationClickThroughPanel(contentRect: hView.frame)
             hPanel.contentView = hView
 
             let vView = CalibrationGuideLineView(frame: NSRect(x: 0, y: 0, width: ScreenCalibrationOverlayController.guideLineThicknessPt, height: 100), isHorizontal: false)
+            vView.visualPalette = palette
             let vPanel = CalibrationClickThroughPanel(contentRect: vView.frame)
             vPanel.contentView = vView
 
@@ -1815,7 +1825,7 @@ final class ScreenCalibrationOverlayController {
             let borderLayout = resolution.border(hostId: localHostId, displayKey: disp.displayKey)
 
             for edge in PeerScreenEdge.allCases {
-                let entry = pool.entry(for: edge)
+                let entry = pool.entry(for: edge, initialPalette: currentVisualPalette)
                 let cgRect = edgeStripCGRect(for: disp, edge: edge)
                 let cocoaRect = cgRectToCocoa(cgRect)
 
@@ -1963,7 +1973,7 @@ final class ScreenCalibrationOverlayController {
             }
 
             let pool = guidePools[disp.displayKey] ?? {
-                let created = DisplayGuidePool()
+                let created = DisplayGuidePool(initialPalette: currentVisualPalette)
                 guidePools[disp.displayKey] = created
                 return created
             }()
