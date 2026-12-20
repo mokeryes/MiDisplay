@@ -115,6 +115,7 @@ final class UIP3ControlCenterWindowController: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         removeAppDidBecomeActiveObserver()
+        boundAdapter?.themeRuntime.closePreview()
         boundAdapter?.cancelActiveBrightnessDrag(reason: .cancelled)
         boundAdapter?.cancelLayoutDraft()
         boundAdapter?.cancelKvmHotkeyRecording()
@@ -128,11 +129,15 @@ final class UIP3ControlCenterWindowController: NSObject, NSWindowDelegate {
     private func handleEscapeKey() {
         let hasActiveDraft = (boundAdapter?.brightnessFlow.dragLock != nil)
             || (boundAdapter?.layoutDraftActive == true)
+        let hasActiveConfirm = (boundAdapter?.hasPendingPeerConfirm == true)
+            || (boundAdapter?.externalUrlConfirm.pending != nil)
         let target = UIP3Shell.EscPriorityResolver.resolve(
             isCalibrationActive: boundState?.screenCalibration.isActive == true,
             isSystemDialogOrMenuOpen: NSApp.modalWindow != nil,
             isShortcutRecording: boundAdapter?.isKvmHotkeyRecording == true,
-            hasActiveDragOrConfirm: hasActiveDraft || (boundAdapter?.hasPendingPeerConfirm == true),
+            hasActiveDragOrConfirm: hasActiveDraft || hasActiveConfirm,
+            hasOpenThemePreview: boundAdapter?.themeRuntime.previewSnapshot != nil,
+            hasPendingThemeSwitch: boundAdapter?.themeRuntime.pendingRequest != nil,
             isQuickPanelOrMenuOpen: MenuBarController.shared?.isPanelVisible == true,
             isControlCenterOpen: isVisible,
             platform: .macOS
@@ -147,6 +152,11 @@ final class UIP3ControlCenterWindowController: NSObject, NSWindowDelegate {
             boundAdapter?.cancelActiveBrightnessDrag(reason: .cancelled)
             boundAdapter?.cancelLayoutDraft()
             boundAdapter?.cancelPendingPeerConfirmations()
+            boundAdapter?.cancelExternalUrlProvision()
+        case .closeThemePreview:
+            boundAdapter?.themeRuntime.closePreview()
+        case .cancelPendingThemeSwitch:
+            _ = boundAdapter?.themeRuntime.cancelPending()
         case .quickPanelOrMenu:
             MenuBarController.shared?.closePanel()
         }
@@ -190,16 +200,24 @@ private final class UIP3ControlCenterNSWindow: NSWindow {
 private struct UIP3ControlCenterRootView: View {
     @ObservedObject var state: AppState
     @ObservedObject var adapter: UITransitionAdapter
+    @ObservedObject var themeRuntime: UIP3ThemeRuntime
+
+    init(state: AppState, adapter: UITransitionAdapter) {
+        self.state = state
+        self.adapter = adapter
+        self.themeRuntime = adapter.themeRuntime
+    }
 
     var body: some View {
-        UIP3ControlCenterContentView(state: state, adapter: adapter)
-            .environment(\.uiTheme, adapter.themeRuntime.renderContext)
+        UIP3ControlCenterContentView(state: state, adapter: adapter, themeRuntime: themeRuntime)
+            .environment(\.uiTheme, themeRuntime.renderContext)
     }
 }
 
 private struct UIP3ControlCenterContentView: View {
     @ObservedObject var state: AppState
     @ObservedObject var adapter: UITransitionAdapter
+    @ObservedObject var themeRuntime: UIP3ThemeRuntime
 
     @Environment(\.uiTheme) private var theme
 
@@ -261,6 +279,17 @@ private struct UIP3ControlCenterContentView: View {
                     .uiThemeSoftTopScrollEdge()
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+
+            if let previewCtx = themeRuntime.previewRenderContext,
+               let previewSnap = themeRuntime.previewSnapshot {
+                UIP5ThemeIsolatedPreviewModal(
+                    themeRuntime: themeRuntime,
+                    previewSnapshot: previewSnap,
+                    previewContext: previewCtx
+                )
+                .transition(.opacity)
+                .zIndex(50)
             }
         }
         .frame(minWidth: 780, minHeight: 640)
@@ -466,7 +495,7 @@ private struct UIP3ControlCenterContentView: View {
         case .logs where adapter.isSystemSettingsEnabled:
             UIP4LogsDiagnosticsPage(state: state, adapter: adapter)
         case .theme:
-            UIP3ThemeCenterSkeletonPage(state: state, adapter: adapter)
+            UIP3ThemeCenterPage(state: state, adapter: adapter, themeRuntime: themeRuntime)
         default:
             unmigratedBridgeView(meta: activeMeta, palette: p)
         }
@@ -697,11 +726,12 @@ private struct UIP3DesktopOverviewPage: View {
     }
 }
 
-// MARK: - Shell-07 Appearance & Theme Center Skeleton (E07 Shared Toggles + Read-Only Theme Skeleton)
+// MARK: - Shell-07 Appearance & Live Theme Center (E07 Shared Toggles + P5 Dual-Theme Runtime)
 
-private struct UIP3ThemeCenterSkeletonPage: View {
+private struct UIP3ThemeCenterPage: View {
     @ObservedObject var state: AppState
     @ObservedObject var adapter: UITransitionAdapter
+    @ObservedObject var themeRuntime: UIP3ThemeRuntime
 
     @Environment(\.uiTheme) private var theme
 
@@ -714,29 +744,34 @@ private struct UIP3ThemeCenterSkeletonPage: View {
         )
     }
 
-    private var skeleton: UIP3Shell.ThemeCenterSkeletonState {
-        adapter.themeRuntime.skeletonState(moduleVisibility: modulePrefs)
+    private var centerState: UIP3Shell.ThemeCenterSkeletonState {
+        themeRuntime.skeletonState(moduleVisibility: modulePrefs)
     }
 
     private var resolvedModeLabel: String {
-        skeleton.resolvedMode == .dark ? "深色模式" : "浅色模式"
+        centerState.resolvedMode == .dark ? "深色模式" : "浅色模式"
     }
 
     private var appearanceSettingLabel: String {
-        switch skeleton.activeAppearance {
+        switch centerState.activeAppearance {
         case .system: return "跟随系统"
-        case .light: return "固定浅色"
-        case .dark: return "固定深色"
+        case .light: return "浅色"
+        case .dark: return "深色"
         }
+    }
+
+    private var effectiveStartupNotice: String? {
+        centerState.startupFallbackNotice ?? themeRuntime.startupFallbackNotice
     }
 
     var body: some View {
         let p = theme.palette
         let hasSmart = !state.controllers.isEmpty
         let supportsTopology = state.showTopologyRebuildControl
+        let shell = centerState
 
         VStack(alignment: .leading, spacing: p.spaceSection) {
-            // Top Section: E07 Shared Panel Module Visibility Preferences (1:1 with Shell-04)
+            // Top Section: E07 Shared Panel Module Visibility Preferences (1:1 with Shell-04, untouched by Restore Default)
             UIBaseGroup(
                 title: "面板模块显隐",
                 subtitle: "与菜单栏右键菜单共用同一份持久化偏好，隐藏模块不会停止后台服务"
@@ -801,18 +836,30 @@ private struct UIP3ThemeCenterSkeletonPage: View {
                 }
             }
 
-            // Bottom Section: Read-Only Theme Appearance Skeleton
+            // Bottom Section: Shell-07 Live Dual-Theme & Appearance Selector
             UIBaseGroup(
-                title: "主题外观（只读骨架）",
-                subtitle: "当前渲染由运行时主题协调器驱动，不在启动时写入持久化配置"
+                title: "外观与主题",
+                subtitle: "一键实时切换本机全部窗口、快捷面板与浮层，无需重启"
             ) {
+                UIBaseActionButton(
+                    title: "恢复默认",
+                    systemImage: "arrow.counterclockwise",
+                    variant: .outlined,
+                    isDisabled: !shell.canRestoreDefault,
+                    compact: true,
+                    accessibilityHintText: "仅将主题恢复为液态玻璃并将外观设为跟随系统，保留面板模块显隐、辅助功能及音频视图偏好"
+                ) {
+                    _ = themeRuntime.restoreDefault()
+                }
+            } content: {
                 VStack(alignment: .leading, spacing: p.spaceRow) {
+                    // Active Summary Strip
                     HStack(spacing: p.spaceRow) {
                         UIBaseStatusReadout(
                             title: "当前主题",
-                            valueText: adapter.themeRuntime.activeThemeDisplayName,
-                            status: .positive,
-                            reason: "标识：\(skeleton.activeThemeId)",
+                            valueText: themeRuntime.activeThemeDisplayName,
+                            status: themeRuntime.activeSnapshot.isEmergencyFallback ? .error : .positive,
+                            reason: "标识：\(shell.activeThemeId) · v\(themeRuntime.activeSnapshot.version.description)",
                             prominentNumber: false
                         )
 
@@ -820,47 +867,730 @@ private struct UIP3ThemeCenterSkeletonPage: View {
                             title: "外观模式",
                             valueText: resolvedModeLabel,
                             status: .normal,
-                            reason: "策略：\(appearanceSettingLabel)",
+                            reason: "当前策略：\(appearanceSettingLabel)",
                             prominentNumber: false
                         )
                     }
 
-                    if skeleton.isPreviewOverrideActive {
+                    // Startup fallback notice (crash-loop skipped / unavailable / future-version or corrupted record)
+                    if let fallbackNotice = effectiveStartupNotice {
+                        let retryId = shell.retryThemeId
                         UIBaseInlineNotice(
-                            kind: .empty,
-                            title: "预览覆写生效中（仅内存）",
-                            reason: "已通过环境变量临时覆写主题或外观，本次会话不会修改本地持久化主题记录。"
+                            kind: .recoverable,
+                            title: "启动时已安全回退主题",
+                            reason: fallbackNotice,
+                            primaryActionTitle: retryId != nil ? "重试原主题" : nil,
+                            onPrimaryAction: retryId.map { id in
+                                { _ = themeRuntime.applyTheme(id: id) }
+                            },
+                            onDismiss: {
+                                themeRuntime.dismissStartupFallbackNotice()
+                            }
                         )
                     }
 
-                    VStack(spacing: p.spaceInline) {
-                        ForEach(skeleton.availableThemes, id: \.id) { card in
-                            let isCurrent = (card.id == skeleton.activeThemeId)
-                            UIBaseSettingsRow(
-                                title: card.displayName,
-                                summary: "\(card.subtitle) · ID: \(card.id)",
-                                systemImage: card.id == UITheme.BuiltinThemes.hybridNeumorphismID
-                                    ? "square.on.square"
-                                    : "sparkles.rectangle.stack"
-                            ) {
-                                UIBaseActionButton(
-                                    title: isCurrent ? "当前生效" : "待 P5 开放",
-                                    systemImage: isCurrent ? "checkmark.circle" : "lock",
-                                    variant: isCurrent ? .prominent : .outlined,
-                                    isDisabled: true,
-                                    compact: true
-                                ) {}
+                    // Startup environment preview override notice
+                    if shell.isPreviewOverrideActive {
+                        UIBaseInlineNotice(
+                            kind: .empty,
+                            title: "预览覆写生效中（仅内存）",
+                            reason: "当前由启动环境变量临时覆写，未写入本地记录。点选下方任意主题、外观模式或恢复默认后将按正常流程保存。"
+                        )
+                    }
+
+                    // Waiting for safe point banner + Cancel Pending action
+                    if shell.isWaitingSafePoint || shell.canCancelPending {
+                        let pendingName: String = {
+                            if let pid = shell.pendingThemeId {
+                                return themeRuntime.themeDisplayName(for: pid)
+                            }
+                            return themeRuntime.activeThemeDisplayName
+                        }()
+                        let pendingModeSuffix: String = {
+                            guard let pa = shell.pendingAppearance else { return "" }
+                            switch pa {
+                            case .system: return "（跟随系统）"
+                            case .light: return "（浅色）"
+                            case .dark: return "（深色）"
+                            }
+                        }()
+                        UIBaseInlineNotice(
+                            kind: .recoverable,
+                            title: shell.deferredMessage ?? "当前操作结束后应用",
+                            reason: "已排队等待当前交互完成后切换至「\(pendingName)」\(pendingModeSuffix)，当前操作不会被中断。",
+                            primaryActionTitle: "取消待应用",
+                            onPrimaryAction: {
+                                _ = themeRuntime.cancelPending()
+                            }
+                        )
+                    }
+
+                    // Last error / persistence failure banner + Retry action
+                    if let errorText = shell.lastError {
+                        UIBaseInlineNotice(
+                            kind: .restricted,
+                            title: "主题切换未完成",
+                            reason: errorText,
+                            primaryActionTitle: "重试",
+                            onPrimaryAction: {
+                                _ = themeRuntime.retryLastFailed()
+                            },
+                            secondaryActionTitle: shell.canRestoreDefault ? "恢复默认" : nil,
+                            onSecondaryAction: shell.canRestoreDefault ? {
+                                _ = themeRuntime.restoreDefault()
+                            } : nil
+                        )
+                    }
+
+                    // Independent Appearance Mode Selector (Base-05 — decoupled from Theme ID)
+                    VStack(alignment: .leading, spacing: p.spaceInline) {
+                        HStack(alignment: .firstTextBaseline, spacing: p.spaceInline) {
+                            Text("外观模式")
+                                .font(p.snapshot.common.typeBody.swiftUIFont(sizeOverride: 13.5, weightOverride: .semibold))
+                                .foregroundStyle(p.ink)
+                            Text("独立于主题选择，点选后立即生效")
+                                .font(p.captionFont)
+                                .foregroundStyle(p.secondary)
+                            Spacer(minLength: 8)
+                            Text("当前生效：\(resolvedModeLabel)")
+                                .font(p.captionFont)
+                                .foregroundStyle(p.secondary)
+                        }
+
+                        UIBaseOptionGroup(
+                            items: [
+                                UIBaseOptionItem(
+                                    id: UITheme.AppearanceMode.system,
+                                    title: "跟随系统",
+                                    systemImage: "circle.lefthalf.filled"
+                                ),
+                                UIBaseOptionItem(
+                                    id: UITheme.AppearanceMode.light,
+                                    title: "浅色",
+                                    systemImage: "sun.max"
+                                ),
+                                UIBaseOptionItem(
+                                    id: UITheme.AppearanceMode.dark,
+                                    title: "深色",
+                                    systemImage: "moon"
+                                )
+                            ],
+                            mode: .single(
+                                selected: shell.activeAppearance,
+                                onSelect: { nextAppearance in
+                                    _ = themeRuntime.applyAppearance(nextAppearance)
+                                }
+                            ),
+                            height: 36
+                        )
+                        .accessibilityElement(children: .contain)
+                        .accessibilityLabel("外观模式选择")
+                    }
+
+                    Rectangle()
+                        .fill(p.effectiveContourColor)
+                        .frame(height: p.effectiveContourWidth)
+
+                    // Built-in & Valid Registered Theme Catalog Cards
+                    VStack(alignment: .leading, spacing: p.spaceInline) {
+                        HStack(alignment: .firstTextBaseline) {
+                            Text("主题风格")
+                                .font(p.snapshot.common.typeBody.swiftUIFont(sizeOverride: 13.5, weightOverride: .semibold))
+                                .foregroundStyle(p.ink)
+                            Spacer()
+                            Text("点击主题即可应用，或打开隔离预览查看明暗效果")
+                                .font(p.captionFont)
+                                .foregroundStyle(p.secondary)
+                        }
+
+                        let cards = shell.availableThemes
+                        let rows = stride(from: 0, to: cards.count, by: 2).map { idx in
+                            Array(cards[idx..<min(idx + 2, cards.count)])
+                        }
+
+                        VStack(spacing: p.spaceRow) {
+                            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                                HStack(alignment: .top, spacing: p.spaceRow) {
+                                    ForEach(row, id: \.id) { card in
+                                        UIP5ThemeCatalogCard(
+                                            card: card,
+                                            themeRuntime: themeRuntime,
+                                            resolvedMode: shell.resolvedMode
+                                        )
+                                    }
+                                    if row.count == 1 {
+                                        Spacer(minLength: 0)
+                                            .frame(maxWidth: .infinity)
+                                    }
+                                }
                             }
                         }
                     }
 
-                    UIBaseInlineNotice(
-                        kind: .empty,
-                        title: "在线主题切换将在 P5 阶段开放",
-                        reason: "当前阶段仅展示主题中心骨架与只读状态；开发者可通过启动环境变量临时预览双主题。"
-                    )
+                    Text("说明：「恢复默认」仅将主题重置为液态玻璃、外观设为跟随系统，不会更改面板模块显隐、辅助功能偏好或音频路由视图。")
+                        .font(p.captionFont)
+                        .foregroundStyle(p.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
+    }
+}
+
+// MARK: - Shell-07 Theme Catalog Card & Built-In Vector Schematic Thumbnail
+
+private struct UIP5ThemeCatalogCard: View {
+    let card: UIP3Shell.ThemeCardMeta
+    @ObservedObject var themeRuntime: UIP3ThemeRuntime
+    let resolvedMode: UITheme.ResolvedMode
+
+    @Environment(\.uiTheme) private var theme
+    @FocusState private var cardFocused: Bool
+
+    private var definition: UITheme.ThemeDefinition? {
+        themeRuntime.coordinator.catalog.definition(for: card.id)
+    }
+
+    private var versionString: String {
+        definition?.version.description ?? "1.0.0"
+    }
+
+    private var schematicSnapshot: UITheme.ThemeSnapshot {
+        let previewAppearance: UITheme.AppearanceMode = (resolvedMode == .dark) ? .dark : .light
+        if let def = definition {
+            return UITheme.Resolver.resolve(
+                definition: def,
+                appearance: previewAppearance,
+                environment: themeRuntime.coordinator.environment,
+                sequence: 0
+            )
+        }
+        return themeRuntime.activeSnapshot
+    }
+
+    private var isApplied: Bool {
+        if case .applied = card.status { return true }
+        return false
+    }
+
+    private var isPreparing: Bool {
+        if case .preparing = card.status { return true }
+        return false
+    }
+
+    private var isWaitingSafePoint: Bool {
+        if case .waitingSafePoint = card.status { return true }
+        return false
+    }
+
+    private var isUnavailable: Bool {
+        if case .unavailable = card.status { return true }
+        return false
+    }
+
+    private var statusBadge: (label: String, tone: UITheme.SemanticTone)? {
+        switch card.status {
+        case .applied:
+            return ("当前生效", .positive)
+        case .preparing:
+            return ("准备中", .neutral)
+        case .waitingSafePoint:
+            return ("等待当前操作结束", .warning)
+        case .unavailable:
+            return ("不可用", .error)
+        case .failed:
+            return ("切换失败", .error)
+        case .available:
+            return nil
+        }
+    }
+
+    private var statusReason: String? {
+        switch card.status {
+        case .unavailable(let reason), .failed(let reason):
+            return reason
+        default:
+            return nil
+        }
+    }
+
+    private var primaryButtonTitle: String {
+        switch card.status {
+        case .applied: return "当前生效"
+        case .preparing: return "准备中"
+        case .waitingSafePoint: return "等待应用"
+        case .unavailable: return "不可用"
+        case .failed: return "重试应用"
+        case .available: return "应用主题"
+        }
+    }
+
+    private var primaryButtonDisabled: Bool {
+        switch card.status {
+        case .applied, .preparing, .waitingSafePoint, .unavailable:
+            return true
+        case .available, .failed:
+            return false
+        }
+    }
+
+    var body: some View {
+        let p = theme.palette
+        let innerRadius = max(10, p.concentricRadius(outer: p.radiusCard, inset: p.spaceCard))
+        let borderColor: Color = isApplied
+            ? p.selected
+            : (isWaitingSafePoint ? p.warning : p.effectiveContourColor)
+        let borderWidth: CGFloat = isApplied ? max(1.5, p.effectiveContourWidth) : p.effectiveContourWidth
+
+        VStack(alignment: .leading, spacing: p.spaceRow) {
+            // Built-in vector schematic thumbnail (strictly fixed sample shapes from this theme's real tokens)
+            UIP5ThemeSchematicThumbnail(snapshot: schematicSnapshot)
+                .frame(height: 108)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .center, spacing: 6) {
+                    Text(card.displayName)
+                        .font(p.snapshot.common.typeBody.swiftUIFont(sizeOverride: 14.5, weightOverride: .semibold))
+                        .foregroundStyle(p.ink)
+                        .lineLimit(1)
+
+                    Text("v\(versionString)")
+                        .font(p.snapshot.common.typeCaption.swiftUIFont(sizeOverride: 11, weightOverride: .medium, forceTabular: true))
+                        .foregroundStyle(p.secondary)
+
+                    Spacer(minLength: 4)
+
+                    if let badge = statusBadge {
+                        statusPill(label: badge.label, tone: badge.tone, palette: p)
+                    }
+                }
+
+                Text(card.subtitle)
+                    .font(p.captionFont)
+                    .foregroundStyle(p.secondary)
+                    .lineLimit(2)
+
+                if let reason = statusReason, !reason.isEmpty {
+                    Text(reason)
+                        .font(p.captionFont)
+                        .foregroundStyle(p.errorText)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            HStack(spacing: p.spaceInline) {
+                UIBaseActionButton(
+                    title: primaryButtonTitle,
+                    systemImage: isApplied ? "checkmark.circle.fill" : (isWaitingSafePoint ? "clock" : nil),
+                    variant: isApplied ? .standard : .prominent,
+                    isBusy: isPreparing,
+                    isDisabled: primaryButtonDisabled,
+                    compact: true,
+                    accessibilityHintText: isApplied
+                        ? "该主题当前已生效"
+                        : "直接应用「\(card.displayName)」主题，无需确认"
+                ) {
+                    guard !primaryButtonDisabled else { return }
+                    _ = themeRuntime.applyTheme(id: card.id)
+                }
+
+                UIBaseActionButton(
+                    title: "预览",
+                    systemImage: "eye",
+                    variant: .outlined,
+                    isDisabled: !card.previewAvailable,
+                    compact: true,
+                    accessibilityHintText: "使用本地固定示例打开「\(card.displayName)」隔离预览，不修改当前设置"
+                ) {
+                    _ = themeRuntime.startPreview(themeId: card.id, mode: resolvedMode)
+                }
+
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(p.spaceCard)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .background {
+            RoundedRectangle(cornerRadius: innerRadius, style: .continuous)
+                .fill(p.tile.opacity(p.isHybridNeumorphism ? 0.55 : 0.72))
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: innerRadius, style: .continuous)
+                .strokeBorder(borderColor, lineWidth: borderWidth)
+        }
+        .uiThemeFocusRing(isFocused: cardFocused, cornerRadius: innerRadius)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("\(card.displayName)，版本 \(versionString)")
+        .accessibilityValue(statusBadge?.label ?? "可用")
+    }
+
+    private func statusPill(
+        label: String,
+        tone: UITheme.SemanticTone,
+        palette p: UIThemePaletteBridge
+    ) -> some View {
+        let fg: Color
+        let bg: Color
+        switch tone {
+        case .positive:
+            fg = p.positiveText
+            bg = p.positiveWash
+        case .warning:
+            fg = p.warningText
+            bg = p.warningWash
+        case .error:
+            fg = p.errorText
+            bg = p.errorWash
+        case .neutral:
+            fg = p.secondary
+            bg = p.surface
+        }
+
+        return Text(label)
+            .font(p.snapshot.common.typeCaption.swiftUIFont(sizeOverride: 10.5, weightOverride: .semibold))
+            .foregroundStyle(fg)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
+            .background { Capsule().fill(bg) }
+            .overlay {
+                Capsule().strokeBorder(p.effectiveContourColor, lineWidth: p.isHighContrast ? 1.0 : 0.5)
+            }
+            .fixedSize()
+    }
+}
+
+/// Built-in vector schematic thumbnail drawn strictly from the candidate theme's resolved tokens.
+/// Never captures desktop screenshots and never reads live devices, credentials, or user content.
+private struct UIP5ThemeSchematicThumbnail: View {
+    let snapshot: UITheme.ThemeSnapshot
+
+    var body: some View {
+        let p = UIThemePaletteBridge(snapshot: snapshot, suppressShadows: false)
+        let cardCorner = max(6, min(14, p.radiusCard * 0.48))
+        let wellCorner = max(4, min(9, p.radiusWell * 0.75))
+        let showNeumorphic = p.isHybridNeumorphism && p.shadowsEnabled
+
+        ZStack {
+            // Mini backdrop (air mesh tint or solid hybrid canvas)
+            if p.isHybridNeumorphism || p.isHighContrast || p.reduceTransparency {
+                RoundedRectangle(cornerRadius: cardCorner, style: .continuous)
+                    .fill(p.canvas)
+            } else {
+                RoundedRectangle(cornerRadius: cardCorner, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [p.ice, p.canvas, p.mint],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+            }
+
+            // Mini content card + toggle + slider + strictly flat progress bar
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    RoundedRectangle(cornerRadius: 3, style: .continuous)
+                        .fill(p.ink)
+                        .frame(width: 48, height: 6)
+                    RoundedRectangle(cornerRadius: 3, style: .continuous)
+                        .fill(p.secondary.opacity(0.65))
+                        .frame(width: 24, height: 5)
+                    Spacer(minLength: 4)
+                    // Mini tactile toggle (ON)
+                    ZStack(alignment: .trailing) {
+                        Capsule()
+                            .fill(p.selected)
+                            .frame(width: 24, height: 13)
+                        Circle()
+                            .fill(p.onSelected)
+                            .frame(width: 9, height: 9)
+                            .padding(.trailing, 2)
+                    }
+                }
+
+                // Mini slider (interactive control: subtle rim/shadow in Hybrid Neumorphism)
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(p.tile)
+                        .frame(height: p.isHybridNeumorphism ? 5 : 4)
+                    Capsule()
+                        .fill(p.ink)
+                        .frame(width: 78, height: p.isHybridNeumorphism ? 5 : 4)
+                    Circle()
+                        .fill(p.surface)
+                        .frame(width: 11, height: 11)
+                        .overlay {
+                            Circle().strokeBorder(
+                                showNeumorphic ? p.rim : p.ink.opacity(0.30),
+                                lineWidth: 1
+                            )
+                        }
+                        .shadow(
+                            color: showNeumorphic ? p.shadow : .clear,
+                            radius: showNeumorphic ? 2.5 : 0,
+                            x: showNeumorphic ? 1.5 : 0,
+                            y: showNeumorphic ? 1.5 : 0
+                        )
+                        .offset(x: 72)
+                }
+                .frame(height: 12)
+
+                // Mini strictly flat progress bar (zero shadows, zero thumb)
+                HStack(spacing: 6) {
+                    ZStack(alignment: .leading) {
+                        RoundedRectangle(cornerRadius: 2, style: .continuous)
+                            .fill(p.tile)
+                            .frame(height: 4)
+                        RoundedRectangle(cornerRadius: 2, style: .continuous)
+                            .fill(p.positive)
+                            .frame(width: 56, height: 4)
+                    }
+                    // Mini action capsule
+                    Capsule()
+                        .fill(p.selected)
+                        .frame(width: 30, height: 12)
+                        .overlay {
+                            if showNeumorphic {
+                                Capsule().strokeBorder(p.rim.opacity(0.6), lineWidth: 0.75)
+                            }
+                        }
+                        .shadow(
+                            color: showNeumorphic ? p.shadow : .clear,
+                            radius: showNeumorphic ? 2 : 0,
+                            x: showNeumorphic ? 1 : 0,
+                            y: showNeumorphic ? 1.5 : 0
+                        )
+                }
+            }
+            .padding(10)
+            .background {
+                RoundedRectangle(cornerRadius: wellCorner + 2, style: .continuous)
+                    .fill(p.surface)
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: wellCorner + 2, style: .continuous)
+                    .strokeBorder(p.effectiveContourColor, lineWidth: p.effectiveContourWidth)
+            }
+            .shadow(
+                color: (p.shadowsEnabled && !p.isHybridNeumorphism) ? p.shadow : .clear,
+                radius: 6,
+                x: 0,
+                y: 3
+            )
+            .padding(10)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: cardCorner, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: cardCorner, style: .continuous)
+                .strokeBorder(p.effectiveContourColor, lineWidth: p.effectiveContourWidth)
+        }
+    }
+}
+
+// MARK: - Shell-07 Isolated Theme Preview Modal (Fixed Sample Data Only, Zero Business Commands, Zero Persistence)
+
+private struct UIP5ThemeIsolatedPreviewModal: View {
+    @ObservedObject var themeRuntime: UIP3ThemeRuntime
+    let previewSnapshot: UITheme.ThemeSnapshot
+    let previewContext: UIThemeRenderContext
+
+    @State private var sampleToggleOn: Bool = true
+    @State private var sampleBrightness: Double = 72
+
+    private var previewDisplayName: String {
+        themeRuntime.themeDisplayName(for: previewSnapshot.themeId)
+    }
+
+    private var previewMode: UITheme.ResolvedMode {
+        previewSnapshot.resolvedMode
+    }
+
+    var body: some View {
+        ZStack {
+            // Dimmed scrim over main Control Center (main window remains on active theme)
+            Color.black.opacity(0.36)
+                .ignoresSafeArea()
+                .onTapGesture {
+                    themeRuntime.closePreview()
+                }
+
+            isolatedPreviewSurface
+                .environment(\.uiTheme, previewContext)
+                .environment(\.colorScheme, previewMode == .dark ? .dark : .light)
+                .frame(maxWidth: 560)
+                .padding(24)
+        }
+        .accessibilityAddTraits(.isModal)
+    }
+
+    private var isolatedPreviewSurface: some View {
+        let p = previewContext.palette
+        let corner = p.radiusCard
+
+        return VStack(alignment: .leading, spacing: p.spaceRow) {
+            // Header
+            HStack(alignment: .center, spacing: p.spaceInline) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 8) {
+                        Text("主题隔离预览 · \(previewDisplayName)")
+                            .font(p.sectionFont)
+                            .foregroundStyle(p.ink)
+                        Text("v\(previewSnapshot.version.description)")
+                            .font(p.snapshot.common.typeCaption.swiftUIFont(sizeOverride: 11.5, weightOverride: .semibold, forceTabular: true))
+                            .foregroundStyle(p.secondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background { Capsule().fill(p.tile) }
+                    }
+                    Text("仅使用本地固定示例数据渲染，不读取真实设备、不发送命令、关闭不写入偏好。")
+                        .font(p.captionFont)
+                        .foregroundStyle(p.secondary)
+                }
+
+                Spacer(minLength: 8)
+
+                Button {
+                    themeRuntime.closePreview()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(p.secondary)
+                        .frame(width: 28, height: 28)
+                        .background { Circle().fill(p.tile) }
+                        .overlay { Circle().strokeBorder(p.effectiveContourColor, lineWidth: p.effectiveContourWidth) }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭预览")
+                .accessibilityHint("关闭隔离预览并保持当前主题不变")
+            }
+
+            // Preview-Only Light / Dark Mode Switcher (never modifies user's persisted appearance)
+            HStack(spacing: p.spaceRow) {
+                Text("预览明暗")
+                    .font(p.snapshot.common.typeCaption.swiftUIFont(sizeOverride: 12.5, weightOverride: .semibold))
+                    .foregroundStyle(p.ink)
+
+                UIBaseOptionGroup(
+                    items: [
+                        UIBaseOptionItem(id: UITheme.ResolvedMode.light, title: "浅色预览", systemImage: "sun.max"),
+                        UIBaseOptionItem(id: UITheme.ResolvedMode.dark, title: "深色预览", systemImage: "moon")
+                    ],
+                    mode: .single(
+                        selected: previewMode,
+                        onSelect: { mode in
+                            _ = themeRuntime.setPreviewMode(mode)
+                        }
+                    ),
+                    height: 30
+                )
+                .frame(width: 220)
+
+                Spacer()
+
+                Text("仅作用于当前预览")
+                    .font(p.captionFont)
+                    .foregroundStyle(p.secondary)
+            }
+
+            // Fixed Sample Showcase Card (strictly static local @State — ZERO real device commands)
+            UIBaseGroup(
+                title: "示例主显示器 · 27 英寸 4K",
+                subtitle: "固定示例设备 · 仅用于预览材质、对比度与控件触感"
+            ) {
+                Text("示例")
+                    .font(p.snapshot.common.typeCaption.swiftUIFont(sizeOverride: 11, weightOverride: .semibold))
+                    .foregroundStyle(p.positiveText)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background { Capsule().fill(p.positiveWash) }
+            } content: {
+                VStack(alignment: .leading, spacing: p.spaceRow) {
+                    UIBaseSettingsRow(
+                        title: "示例开关（多屏同步）",
+                        summary: "体验 \(previewDisplayName) 主题下的开关轨道与指示反馈",
+                        systemImage: "switch.2"
+                    ) {
+                        UIBaseToggle(
+                            value: sampleToggleOn,
+                            label: "示例开关"
+                        ) { next in
+                            sampleToggleOn = next
+                        }
+                    }
+
+                    UIBaseRangeSlider(
+                        label: "示例背光亮度",
+                        reading: .value(sampleBrightness),
+                        range: 1...100,
+                        step: 1,
+                        unit: "%",
+                        scrollWheelEnabled: false,
+                        showStepButtons: true,
+                        onPreview: { val in
+                            sampleBrightness = val
+                        },
+                        onCommit: { val, _ in
+                            sampleBrightness = val
+                        }
+                    )
+
+                    UIBaseProgressIndicator(
+                        title: "示例文件传输进度（扁平指示器）",
+                        phase: .determinate(0.68),
+                        completedAmount: "68 MB",
+                        totalAmount: "100 MB",
+                        detail: "静态示例数据 · 零真实任务"
+                    )
+                }
+            }
+
+            // Footer Actions
+            HStack(spacing: p.spaceInline) {
+                Text("应用此主题时将保留您当前的外观模式设置。")
+                    .font(p.captionFont)
+                    .foregroundStyle(p.secondary)
+
+                Spacer(minLength: 8)
+
+                UIBaseActionButton(
+                    title: "关闭",
+                    variant: .outlined,
+                    compact: false,
+                    accessibilityHintText: "关闭预览且不修改主题设置"
+                ) {
+                    themeRuntime.closePreview()
+                }
+
+                UIBaseActionButton(
+                    title: "应用此主题",
+                    systemImage: "checkmark",
+                    variant: .prominent,
+                    compact: false,
+                    accessibilityHintText: "应用「\(previewDisplayName)」主题，保留当前外观模式并关闭预览"
+                ) {
+                    _ = themeRuntime.applyActivePreview()
+                }
+            }
+        }
+        .padding(p.spacePage)
+        .background {
+            UIThemeAirBackdrop()
+        }
+        .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: corner, style: .continuous)
+                .strokeBorder(
+                    p.isHighContrast ? p.ink : p.effectiveContourColor,
+                    lineWidth: max(1.0, p.effectiveContourWidth)
+                )
+        }
+        .shadow(
+            color: p.shadowsEnabled ? p.shadow.opacity(1.6) : .clear,
+            radius: p.shadowsEnabled ? 24 : 0,
+            x: 0,
+            y: p.shadowsEnabled ? 12 : 0
+        )
     }
 }

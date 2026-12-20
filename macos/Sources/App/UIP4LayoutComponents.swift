@@ -340,6 +340,7 @@ struct UIP4LayoutCanvasCard: View {
                                     activeDragNodeId = node.id
                                     frozenScale = max(liveScale, 0.01)
                                     adapter.layoutDraftActive = true
+                                    adapter.themeRuntime.beginInteraction(token: "layout.canvas.drag")
                                     selectNode(node)
                                 }
                                 let safeScale = max(dragScale, 0.01)
@@ -355,6 +356,7 @@ struct UIP4LayoutCanvasCard: View {
                                 activeDragNodeId = nil
                                 frozenScale = nil
                                 adapter.layoutDraftActive = false
+                                adapter.themeRuntime.endInteraction(token: "layout.canvas.drag")
                                 if let committed {
                                     adapter.commitCoarseArrangement(committed)
                                 }
@@ -517,6 +519,7 @@ struct UIP4LayoutCanvasCard: View {
         interactiveCanvas = stateCopy
         isKeyboardNudgeMode = true
         adapter.layoutDraftActive = true
+        adapter.themeRuntime.beginInteraction(token: "layout.canvas.drag")
         DispatchQueue.main.async {
             nudgeFocused = true
         }
@@ -534,6 +537,7 @@ struct UIP4LayoutCanvasCard: View {
         interactiveCanvas = nil
         if !isReadOnly {
             adapter.layoutDraftActive = false
+            adapter.themeRuntime.endInteraction(token: "layout.canvas.drag")
         }
         if let committed {
             adapter.commitCoarseArrangement(committed)
@@ -547,6 +551,7 @@ struct UIP4LayoutCanvasCard: View {
         interactiveCanvas = nil
         if !isReadOnly {
             adapter.layoutDraftActive = false
+            adapter.themeRuntime.endInteraction(token: "layout.canvas.drag")
         }
     }
 
@@ -557,6 +562,9 @@ struct UIP4LayoutCanvasCard: View {
         interactiveCanvas = nil
         if !isReadOnly {
             adapter.layoutDraftActive = isKeyboardNudgeMode
+            if !isKeyboardNudgeMode {
+                adapter.themeRuntime.endInteraction(token: "layout.canvas.drag")
+            }
         }
     }
 
@@ -569,6 +577,7 @@ struct UIP4LayoutCanvasCard: View {
         interactiveCanvas = nil
         if !isReadOnly {
             adapter.layoutDraftActive = false
+            adapter.themeRuntime.endInteraction(token: "layout.canvas.drag")
         }
     }
 
