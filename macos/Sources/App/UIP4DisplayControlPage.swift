@@ -580,7 +580,7 @@ struct UIP4DisplayControlPage: View {
                 state: state,
                 adapter: adapter,
                 screenId: item.id,
-                hideVolumeControl: false
+                hideVolumeControl: state.showAudioMixerInPanel
             )
             UIP4SmartInputSourceCard(state: state, controller: smartCtrl)
             UIP4PictureModeDimmingCard(controller: smartCtrl, collapsible: false)
@@ -624,7 +624,7 @@ struct UIP4DisplayControlPage: View {
                 state: state,
                 adapter: adapter,
                 screenId: item.id,
-                hideVolumeControl: false
+                hideVolumeControl: state.showAudioMixerInPanel
             )
 
             if ext.backendKind == .ddc && ext.capabilities.supportsInputSwitch && !ext.inputOptions.isEmpty {
@@ -795,7 +795,7 @@ private struct UIP4OfflineConfigDetailCard: View {
                     state: state,
                     adapter: adapter,
                     screenId: smartId,
-                    hideVolumeControl: false
+                    hideVolumeControl: state.showAudioMixerInPanel
                 )
                 UIP4SmartInputSourceCard(state: state, controller: controller)
             }

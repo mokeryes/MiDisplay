@@ -972,40 +972,49 @@ struct UIP3QuickPanelView: View {
         }
     }
 
-    // MARK: - 音频 Tab (P3 Shell Read-Only Summary)
+    // MARK: - 音频 Tab (Batch 6 Interactive Workbench with Clean P3 Read-Only Fallback)
 
+    @ViewBuilder
     private func audioTabContent(palette p: UIThemePaletteBridge) -> some View {
-        let outputCount = summary.outputs
-        let activeOutputName = state.activeAudioOutput?.name
-            ?? state.audioMixer.outputs.first(where: \.isDefaultSystemOutput)?.displayName
-            ?? "系统默认输出"
+        if adapter.isAudioPagesEnabled {
+            UIP4QuickAudioTabView(
+                state: state,
+                adapter: adapter,
+                onDismiss: onDismiss
+            )
+        } else {
+            let outputCount = summary.outputs
+            let activeOutputName = state.activeAudioOutput?.name
+                ?? state.audioMixer.outputs.first(where: \.isDefaultSystemOutput)?.displayName
+                ?? "系统默认输出"
 
-        return UIBaseGroup(
-            title: "音频路由摘要",
-            subtitle: state.showAudioMixerInPanel ? "只读摘要 · 完整混音在控制中心" : "已在面板隐藏音频混音模块"
-        ) {
-            VStack(alignment: .leading, spacing: p.spaceRow) {
-                UIBaseStatusReadout(
-                    title: "可用音频输出",
-                    valueText: "\(outputCount)",
-                    unit: "台",
-                    status: outputCount > 0 ? .positive : .unknown,
-                    reason: activeOutputName,
-                    prominentNumber: true
-                )
-
-                UIBaseActionButton(
-                    title: "在控制中心打开音频路由",
-                    systemImage: "waveform",
-                    variant: .prominent,
-                    compact: false,
-                    accessibilityHintText: "前往控制中心的音频路由页面"
-                ) {
-                    onDismiss?()
-                    _ = adapter.navigate(
-                        to: UITransition.Route(page: .audio),
-                        fromQuickPanel: true
+            UIBaseGroup(
+                title: "音频路由摘要",
+                subtitle: state.showAudioMixerInPanel ? "只读摘要 · 完整混音在控制中心" : "已在面板隐藏音频混音模块"
+            ) {
+                VStack(alignment: .leading, spacing: p.spaceRow) {
+                    UIBaseStatusReadout(
+                        title: "可用音频输出",
+                        valueText: "\(outputCount)",
+                        unit: "台",
+                        status: outputCount > 0 ? .positive : .unknown,
+                        reason: activeOutputName,
+                        prominentNumber: true
                     )
+
+                    UIBaseActionButton(
+                        title: "在控制中心打开音频路由",
+                        systemImage: "waveform",
+                        variant: .prominent,
+                        compact: false,
+                        accessibilityHintText: "前往控制中心的音频路由页面"
+                    ) {
+                        onDismiss?()
+                        _ = adapter.navigate(
+                            to: UITransition.Route(page: .audio),
+                            fromQuickPanel: true
+                        )
+                    }
                 }
             }
         }
