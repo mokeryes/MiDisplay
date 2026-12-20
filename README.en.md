@@ -11,7 +11,7 @@
     <a href="https://github.com/mokeryes/MiDisplay/releases"><img src="https://img.shields.io/github/v/release/mokeryes/MiDisplay?style=flat-square&color=10B981&labelColor=111113" alt="Latest Release"></a>
     <a href="https://github.com/mokeryes/MiDisplay/releases"><img src="https://img.shields.io/badge/macOS-13%2B%20Universal-242428?style=flat-square&labelColor=111113" alt="macOS 13+ Universal"></a>
     <a href="https://github.com/mokeryes/MiDisplay/releases"><img src="https://img.shields.io/badge/Windows-10%2F11%20x64-242428?style=flat-square&labelColor=111113" alt="Windows 10/11 x64"></a>
-    <a href="LICENSE"><img src="https://img.shields.io/github/license/mokeryes/MiDisplay?style=flat-square&color=242428&labelColor=111113" alt="License"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-242428?style=flat-square&labelColor=111113" alt="License: MITNC-1.0"></a>
   </p>
 
   <p>
@@ -125,4 +125,4 @@ Built upon the work of these open-source projects (see [Technical Docs](docs/TEC
 - [Mimonitor_Toolbox](https://github.com/YiHoooong/Mimonitor_Toolbox) (YiHoooong · MIT): Foundational Redmi G Pro 27U backlight, dimming, input-switching, and keep-alive control.
 - [Android SDK Platform-Tools (`adb`)](https://developer.android.com/tools/releases/platform-tools) (Google LLC · Apache-2.0): Bundled for smart-monitor discovery and initial Bluetooth setup.
 
-Released under the [MIT License](LICENSE).
+Licensed under the [MITNC-1.0 (MIT + NO CLAUDE License)](LICENSE) (Source-Available, `LicenseRef-MITNC-1.0`). Upstream and bundled third-party license notices are preserved in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

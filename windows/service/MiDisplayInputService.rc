@@ -22,7 +22,7 @@ BEGIN
             VALUE "FileDescription", "MiDisplay System Input Service"
             VALUE "FileVersion", MIDISPLAY_VERSION_FILE_STR
             VALUE "InternalName", "MiDisplayInputService"
-            VALUE "LegalCopyright", "Copyright (C) MiDisplay Contributors. MIT License."
+            VALUE "LegalCopyright", "Copyright (C) 2026 mokeryes and MiDisplay Contributors. MITNC-1.0 (LicenseRef-MITNC-1.0)."
             VALUE "OriginalFilename", "MiDisplayInputService.exe"
             VALUE "ProductName", "MiDisplay"
             VALUE "ProductVersion", MIDISPLAY_VERSION_STR
