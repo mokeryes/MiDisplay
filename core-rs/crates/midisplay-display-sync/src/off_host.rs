@@ -35,6 +35,7 @@ pub enum OffHostReconnectReason {
     MonitorRemovedOrUnbound,
     LostLocalPortAttribution,
     TopologyRebuildRequested,
+    AntiHeadlessRecovery,
 }
 
 /// Action emitted by `OffHostDisconnectPolicy::evaluate`.
@@ -106,6 +107,7 @@ pub struct OffHostDisconnectState {
     pending_off_host: BTreeMap<String, PendingOffHostWindow>,
     offline_since: BTreeMap<String, i64>,
     manual_stay_on_source: BTreeMap<String, u16>,
+    retry_after_ms: BTreeMap<String, i64>,
 }
 
 impl OffHostDisconnectState {
@@ -148,6 +150,7 @@ impl OffHostDisconnectState {
         self.auto_disconnected.remove(monitor_id);
         self.pending_off_host.remove(monitor_id);
         self.offline_since.remove(monitor_id);
+        self.retry_after_ms.remove(monitor_id);
 
         if let Some(src) = effective_source.filter(|&s| is_valid_port_host_source(s)) {
             if effective_local_port
@@ -174,6 +177,7 @@ impl OffHostDisconnectState {
             self.auto_disconnected.remove(&id);
             self.pending_off_host.remove(&id);
             self.offline_since.remove(&id);
+            self.retry_after_ms.remove(&id);
         }
     }
 
@@ -183,6 +187,37 @@ impl OffHostDisconnectState {
         self.auto_disconnected.remove(monitor_id);
         self.pending_off_host.remove(monitor_id);
         self.offline_since.remove(monitor_id);
+        self.retry_after_ms.remove(monitor_id);
+    }
+
+    /// Feeds back an OS shell execution failure for a previously emitted action, restoring
+    /// consistent state and preserving `RECONNECT_RETRY_INTERVAL_MS (250 ms)` retry scheduling.
+    pub fn note_action_failed(
+        &mut self,
+        monitor_id: &str,
+        was_reconnect: bool,
+        original_record: Option<AutoDisconnectedRecord>,
+        now_ms: i64,
+    ) {
+        if was_reconnect {
+            if let Some(record) = original_record {
+                self.auto_disconnected.insert(monitor_id.to_owned(), record);
+                self.pending_off_host.remove(monitor_id);
+                // Keep offline escape eligible immediately once the 250 ms retry window expires.
+                self.offline_since
+                    .entry(monitor_id.to_owned())
+                    .or_insert_with(|| now_ms.saturating_sub(OFFLINE_SAFETY_TIMEOUT_MS));
+                self.retry_after_ms.insert(
+                    monitor_id.to_owned(),
+                    now_ms.saturating_add(RECONNECT_RETRY_INTERVAL_MS),
+                );
+            }
+        } else {
+            self.auto_disconnected.remove(monitor_id);
+            self.pending_off_host.remove(monitor_id);
+            self.offline_since.remove(monitor_id);
+            self.retry_after_ms.remove(monitor_id);
+        }
     }
 
     fn reset_transient_timers(&mut self) {
@@ -320,7 +355,7 @@ impl OffHostDisconnectPolicy {
                              record: AutoDisconnectedRecord,
                              reason: OffHostReconnectReason,
                              st: &mut OffHostDisconnectState,
-                             working: &[SystemDisplayDescriptor],
+                             working: &mut [SystemDisplayDescriptor],
                              acts: &mut Vec<OffHostDisconnectAction>,
                              next_delay: &mut Option<i64>,
                              exec: &mut F| {
@@ -331,7 +366,15 @@ impl OffHostDisconnectPolicy {
             if already_active && elapsed_since_disconnect >= EXTERNAL_ACTIVE_GRACE_MS {
                 st.auto_disconnected.remove(monitor_id);
                 st.offline_since.remove(monitor_id);
+                st.retry_after_ms.remove(monitor_id);
                 return;
+            }
+            if let Some(&retry_at_ms) = st.retry_after_ms.get(monitor_id) {
+                if now_ms < retry_at_ms {
+                    schedule_min_delay(next_delay, retry_at_ms.saturating_sub(now_ms));
+                    return;
+                }
+                st.retry_after_ms.remove(monitor_id);
             }
             if exec(record.display_id, true, working) {
                 acts.push(OffHostDisconnectAction::Reconnect {
@@ -341,6 +384,12 @@ impl OffHostDisconnectPolicy {
                 });
                 st.auto_disconnected.remove(monitor_id);
                 st.offline_since.remove(monitor_id);
+                st.retry_after_ms.remove(monitor_id);
+                for d in working.iter_mut() {
+                    if d.display_id == record.display_id {
+                        d.is_active = true;
+                    }
+                }
             } else {
                 schedule_min_delay(next_delay, RECONNECT_RETRY_INTERVAL_MS);
             }
@@ -356,7 +405,7 @@ impl OffHostDisconnectPolicy {
                     record,
                     OffHostReconnectReason::TopologyRebuildRequested,
                     state,
-                    &working_displays,
+                    &mut working_displays,
                     &mut actions,
                     &mut next_delay_ms,
                     &mut perform_set_display_enabled,
@@ -377,7 +426,7 @@ impl OffHostDisconnectPolicy {
                     record,
                     OffHostReconnectReason::FeatureDisabled,
                     state,
-                    &working_displays,
+                    &mut working_displays,
                     &mut actions,
                     &mut next_delay_ms,
                     &mut perform_set_display_enabled,
@@ -404,6 +453,9 @@ impl OffHostDisconnectPolicy {
         state
             .manual_stay_on_source
             .retain(|id, _| monitor_by_id.contains_key(id.as_str()));
+        state
+            .retry_after_ms
+            .retain(|id, _| state.auto_disconnected.contains_key(id));
 
         // Phase 1c: Removed or rebound auto-disconnected monitors -> 0 ms immediate reconnect
         for (monitor_id, record) in ordered_auto_records(state) {
@@ -418,7 +470,7 @@ impl OffHostDisconnectPolicy {
                     record,
                     OffHostReconnectReason::MonitorRemovedOrUnbound,
                     state,
-                    &working_displays,
+                    &mut working_displays,
                     &mut actions,
                     &mut next_delay_ms,
                     &mut perform_set_display_enabled,
@@ -434,6 +486,7 @@ impl OffHostDisconnectPolicy {
             {
                 state.auto_disconnected.remove(&monitor_id);
                 state.offline_since.remove(&monitor_id);
+                state.retry_after_ms.remove(&monitor_id);
             }
         }
 
@@ -490,7 +543,7 @@ impl OffHostDisconnectPolicy {
                         record,
                         OffHostReconnectReason::LostLocalPortAttribution,
                         state,
-                        &working_displays,
+                        &mut working_displays,
                         &mut actions,
                         &mut next_delay_ms,
                         &mut perform_set_display_enabled,
@@ -525,7 +578,7 @@ impl OffHostDisconnectPolicy {
                         record,
                         OffHostReconnectReason::ReturnedToLocalHost,
                         state,
-                        &working_displays,
+                        &mut working_displays,
                         &mut actions,
                         &mut next_delay_ms,
                         &mut perform_set_display_enabled,
@@ -569,7 +622,7 @@ impl OffHostDisconnectPolicy {
                     record,
                     OffHostReconnectReason::OfflineSafetyTimeout,
                     state,
-                    &working_displays,
+                    &mut working_displays,
                     &mut actions,
                     &mut next_delay_ms,
                     &mut perform_set_display_enabled,
@@ -579,6 +632,42 @@ impl OffHostDisconnectPolicy {
                     &mut next_delay_ms,
                     OFFLINE_SAFETY_TIMEOUT_MS - offline_elapsed,
                 );
+            }
+        }
+
+        // Phase 1f: Online Clamshell lid-close anti-headless recovery.
+        // If 0 active non-managed physical displays AND 0 active visible managed physical displays
+        // remain while physical displays are in `auto_disconnected`, immediately force-reconnect
+        // the deterministic first auto-disconnected display.
+        if !state.auto_disconnected.is_empty() {
+            let auto_disconnected_display_ids: BTreeSet<u32> = state
+                .auto_disconnected
+                .values()
+                .map(|r| r.display_id)
+                .collect();
+            let has_active_local_visible_physical = working_displays.iter().any(|d| {
+                d.is_active
+                    && d.is_physical
+                    && !auto_disconnected_display_ids.contains(&d.display_id)
+                    && !on_other_host_display_ids.contains(&d.display_id)
+            });
+            if !has_active_local_visible_physical {
+                for (monitor_id, record) in ordered_auto_records(state) {
+                    let actions_before = actions.len();
+                    try_reconnect(
+                        &monitor_id,
+                        record,
+                        OffHostReconnectReason::AntiHeadlessRecovery,
+                        state,
+                        &mut working_displays,
+                        &mut actions,
+                        &mut next_delay_ms,
+                        &mut perform_set_display_enabled,
+                    );
+                    if actions.len() > actions_before || !state.is_auto_disconnected(&monitor_id) {
+                        break;
+                    }
+                }
             }
         }
 
@@ -707,7 +796,37 @@ impl OffHostDisconnectPolicy {
             });
             state.auto_disconnected.remove(&monitor_id);
             state.offline_since.remove(&monitor_id);
+            state.retry_after_ms.remove(&monitor_id);
         }
         actions
+    }
+
+    /// Records a user's manual re-enable of `monitor_id` (optionally still viewing `remote_source`),
+    /// removing it from `auto_disconnected` and pinning `manual_stay_on_source` so subsequent ticks
+    /// do not re-disconnect it after 900 ms.
+    pub fn note_user_manual_enable(
+        state: &mut OffHostDisconnectState,
+        monitor_id: &str,
+        remote_source: Option<u16>,
+    ) {
+        state.note_user_manual_enable(monitor_id, remote_source, None);
+    }
+
+    /// Records a user's manual disable of `monitor_id`, removing it from `auto_disconnected`
+    /// without marking it as policy-managed.
+    pub fn note_user_manual_disable(state: &mut OffHostDisconnectState, monitor_id: &str) {
+        state.note_user_manual_disable(monitor_id);
+    }
+
+    /// Feeds back an OS shell execution failure so state stays consistent and failed reconnects
+    /// keep `RECONNECT_RETRY_INTERVAL_MS (250 ms)` retry scheduling.
+    pub fn note_action_failed(
+        state: &mut OffHostDisconnectState,
+        monitor_id: &str,
+        was_reconnect: bool,
+        original_record: Option<AutoDisconnectedRecord>,
+        now_ms: i64,
+    ) {
+        state.note_action_failed(monitor_id, was_reconnect, original_record, now_ms);
     }
 }

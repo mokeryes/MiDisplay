@@ -2,8 +2,8 @@
 //! and Optical Ruler Calibration FSM (`0x14` / `0x15`).
 
 use crate::topology::{
-    relative_ppi_diff, DisplayEdge, ScreenPoint, ScreenVector, UnifiedDisplayNode,
-    UnifiedWorkspaceLayout,
+    relative_ppi_diff, resolve_shared_monitor_groups, DisplayEdge, ScreenPoint, ScreenVector,
+    SharedMonitorMember, SmartMonitorPortBinding, UnifiedDisplayNode, UnifiedWorkspaceLayout,
 };
 use midisplay_proto::HostId;
 use serde::{Deserialize, Serialize};
@@ -63,6 +63,7 @@ pub const CALIBRATION_CURSOR_FRAME_LEN: usize = 16;
 
 const PPI_THRESHOLD_EPSILON: f64 = 1e-9;
 const GAP_TIE_EPSILON: f64 = 1e-6;
+const SNAP_HALF_MM_MAX_ABS: f64 = 1.0e9;
 
 #[inline]
 fn clamp_f64(value: f64, lower: f64, upper: f64) -> f64 {
@@ -71,7 +72,11 @@ fn clamp_f64(value: f64, lower: f64, upper: f64) -> f64 {
 
 #[inline]
 fn snap_half_mm(mm: f64) -> f64 {
-    (mm / CALIBRATION_STEP_MM).round() * CALIBRATION_STEP_MM
+    if !mm.is_finite() {
+        return 0.0;
+    }
+    let clamped = clamp_f64(mm, -SNAP_HALF_MM_MAX_ABS, SNAP_HALF_MM_MAX_ABS);
+    (clamped / CALIBRATION_STEP_MM).round() * CALIBRATION_STEP_MM
 }
 
 // ---------------------------------------------------------------------------
@@ -193,6 +198,82 @@ impl WorkspaceSeam {
             None
         }
     }
+}
+
+/// Deduplicates display nodes belonging to the same `SharedMonitorGroup` down to a single
+/// active video-path owner before seam solving, preventing duplicate edge occupancy and phantom
+/// `CrossHost` seams between two ports of the same physical monitor.
+///
+/// Owner selection precedence within each `SharedMonitorGroup`:
+/// 1. Explicit owner in `active_owners` (keyed by `group.group_id` or `group.smart_monitor_id`),
+///    when that host owns an active member in the group.
+/// 2. Active member holding a valid `PortHostSync` `leased_port`.
+/// 3. Active member holding a non-zero `anchored_vcp60`.
+/// 4. Deterministic tie-break: lexicographically smallest `(host_id, display_key)`.
+///
+/// Members with valid physical geometry are preferred when selecting a winner. Non-group nodes
+/// are preserved unchanged; groups with no active members contribute no nodes.
+pub fn deduplicate_shared_monitors_for_seams(
+    nodes: &[UnifiedDisplayNode],
+    smart_bindings: &[SmartMonitorPortBinding],
+    active_owners: &BTreeMap<String, HostId>,
+) -> Vec<UnifiedDisplayNode> {
+    let groups = resolve_shared_monitor_groups(nodes, smart_bindings);
+    if groups.is_empty() {
+        return nodes.to_vec();
+    }
+
+    let valid_geom_uids: BTreeSet<(&str, &str)> = nodes
+        .iter()
+        .filter(|n| n.is_active && n.has_valid_physical_geometry())
+        .map(|n| (n.host_id.as_str(), n.display_key.as_str()))
+        .collect();
+
+    let mut suppressed_uids: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for group in &groups {
+        let preferred_host = active_owners.get(&group.group_id).or_else(|| {
+            group
+                .smart_monitor_id
+                .as_ref()
+                .and_then(|sid| active_owners.get(sid))
+        });
+
+        let winner: Option<&SharedMonitorMember> = group
+            .members
+            .iter()
+            .filter(|m| m.is_active)
+            .min_by(|a, b| {
+                let a_valid = valid_geom_uids.contains(&(a.host_id.as_str(), a.display_key.as_str()));
+                let b_valid = valid_geom_uids.contains(&(b.host_id.as_str(), b.display_key.as_str()));
+                let a_pref = preferred_host == Some(&a.host_id);
+                let b_pref = preferred_host == Some(&b.host_id);
+                let a_leased = a.leased_port.is_some();
+                let b_leased = b.leased_port.is_some();
+                let a_anchor = a.anchored_vcp60.unwrap_or(0) != 0;
+                let b_anchor = b.anchored_vcp60.unwrap_or(0) != 0;
+                b_valid
+                    .cmp(&a_valid)
+                    .then_with(|| b_pref.cmp(&a_pref))
+                    .then_with(|| b_leased.cmp(&a_leased))
+                    .then_with(|| b_anchor.cmp(&a_anchor))
+                    .then_with(|| a.host_id.cmp(&b.host_id))
+                    .then_with(|| a.display_key.cmp(&b.display_key))
+            });
+
+        let winner_uid = winner.map(|m| (m.host_id.as_str(), m.display_key.as_str()));
+        for member in &group.members {
+            let uid = (member.host_id.as_str(), member.display_key.as_str());
+            if Some(uid) != winner_uid {
+                suppressed_uids.insert(uid);
+            }
+        }
+    }
+
+    nodes
+        .iter()
+        .filter(|n| !suppressed_uids.contains(&(n.host_id.as_str(), n.display_key.as_str())))
+        .cloned()
+        .collect()
 }
 
 /// Resolves all active workspace seams (both `IntraHost` and `CrossHost`) using frozen thresholds.
@@ -528,7 +609,7 @@ pub struct SoftKvmSuppressionGate {
 }
 
 impl SoftKvmSuppressionGate {
-    /// Returns true when local seam warp MUST yield and reset tracking.
+    /// Returns true when local seam warp MUST yield cursor tracking.
     #[inline]
     pub const fn is_suppressed(&self) -> bool {
         self.crossed_to_peer || self.controlled_by_peer || self.hitting_cross_device_seam
@@ -820,8 +901,14 @@ impl LocalSeamWarpEngine {
         now_ms: i64,
         gate: SoftKvmSuppressionGate,
     ) -> Option<LocalSeamWarpResult> {
-        if gate.is_suppressed() {
+        if gate.crossed_to_peer || gate.controlled_by_peer {
             self.reset_tracking();
+            return None;
+        }
+        if gate.hitting_cross_device_seam {
+            // Preserve active_latch so brief cross-device seam flickers cannot bypass cooldown/hysteresis.
+            self.last_point = None;
+            self.last_display_key = None;
             return None;
         }
         if !self.enabled {
@@ -1683,7 +1770,7 @@ impl EdgePortalGlowState {
             seam_id: None,
             edge: None,
             alpha: 0.0,
-            perpendicular_distance_pt: f64::INFINITY,
+            perpendicular_distance_pt: 0.0,
         }
     }
 }
@@ -1763,10 +1850,13 @@ impl EdgePortalGlowEvaluator {
 
             let inward_dist = local_node.depth_from_edge(edge, cursor);
             // Only illuminate on the screen's own side (allowing 2pt edge tolerance)
-            if inward_dist < -2.0 {
+            if !inward_dist.is_finite() || inward_dist < -2.0 {
                 continue;
             }
             let perp_dist = inward_dist.max(0.0);
+            if !perp_dist.is_finite() {
+                continue;
+            }
 
             let parallel_coord = match edge {
                 DisplayEdge::Left | DisplayEdge::Right => cursor.y,
@@ -1774,7 +1864,12 @@ impl EdgePortalGlowEvaluator {
             };
             let p_min = start_pt.min(end_pt) - EDGE_GLOW_PARALLEL_PADDING_PT;
             let p_max = start_pt.max(end_pt) + EDGE_GLOW_PARALLEL_PADDING_PT;
-            if parallel_coord < p_min || parallel_coord > p_max {
+            if !parallel_coord.is_finite()
+                || !p_min.is_finite()
+                || !p_max.is_finite()
+                || parallel_coord < p_min
+                || parallel_coord > p_max
+            {
                 continue;
             }
 
@@ -1807,9 +1902,18 @@ impl EdgePortalGlowEvaluator {
             self.active_seam_id = None;
             return EdgePortalGlowState::hidden();
         };
+        if !dist.is_finite() {
+            self.active_seam_id = None;
+            return EdgePortalGlowState::hidden();
+        }
 
         self.active_seam_id = Some(winner.seam_id.clone());
-        let alpha = Self::smoothstep_alpha(dist, fade_dist);
+        let alpha_raw = Self::smoothstep_alpha(dist, fade_dist);
+        let alpha = if alpha_raw.is_finite() {
+            alpha_raw
+        } else {
+            0.0
+        };
         EdgePortalGlowState {
             is_visible: true,
             seam_id: Some(winner.seam_id.clone()),
@@ -2195,5 +2299,24 @@ impl CalibrationStateMachine {
             reason,
         };
         Some((session.original_layout, sync))
+    }
+}
+
+#[cfg(test)]
+mod seam_internal_tests {
+    use super::*;
+
+    #[test]
+    fn snap_half_mm_clamps_extreme_and_non_finite_values() {
+        assert_eq!(snap_half_mm(f64::NAN), 0.0);
+        assert_eq!(snap_half_mm(f64::INFINITY), 0.0);
+        assert_eq!(snap_half_mm(f64::NEG_INFINITY), 0.0);
+        assert_eq!(snap_half_mm(f64::MAX), SNAP_HALF_MM_MAX_ABS);
+        assert!(snap_half_mm(f64::MAX).is_finite());
+        assert_eq!(snap_half_mm(-f64::MAX), -SNAP_HALF_MM_MAX_ABS);
+        assert!(snap_half_mm(-f64::MAX).is_finite());
+        assert_eq!(snap_half_mm(1.24), 1.0);
+        assert_eq!(snap_half_mm(1.26), 1.5);
+        assert_eq!(snap_half_mm(-0.31), -0.5);
     }
 }

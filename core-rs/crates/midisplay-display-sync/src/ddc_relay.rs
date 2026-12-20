@@ -355,15 +355,18 @@ impl SharedMonitorMatcher {
     ) -> DdcRelayAck {
         let Some(target) = Self::resolve_incoming_target(request, local_monitors) else {
             // Check whether a matching inactive display exists to provide a sharper error code.
+            let request_pnp = normalize_pnp_id(&request.pnp_id);
             let inactive_match = local_monitors.iter().any(|m| {
                 !m.is_active
                     && !m.is_smart_monitor
                     && ((!request.target_display_key.is_empty()
                         && m.display_key == request.target_display_key)
-                        || (normalize_pnp_id(&request.pnp_id) == m.normalized_pnp_id()
-                            && (request.serial_number == 0
-                                || m.serial_number == 0
-                                || m.serial_number == request.serial_number)))
+                        || (matches!(
+                            (request_pnp.as_deref(), m.normalized_pnp_id()),
+                            (Some(a), Some(b)) if a == b.as_str()
+                        ) && (request.serial_number == 0
+                            || m.serial_number == 0
+                            || m.serial_number == request.serial_number)))
             });
             let (code, msg) = if inactive_match {
                 (

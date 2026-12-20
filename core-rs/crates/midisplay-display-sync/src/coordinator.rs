@@ -2,17 +2,17 @@
 
 use crate::ddc_relay::{DdcRelayAck, DdcRelayRequest, DdcRelayTracker, PendingDdcRelay};
 use crate::off_host::{
-    OffHostDisconnectEvaluation, OffHostDisconnectInput, OffHostDisconnectPolicy,
-    OffHostDisconnectState,
+    AutoDisconnectedRecord, OffHostDisconnectEvaluation, OffHostDisconnectInput,
+    OffHostDisconnectPolicy, OffHostDisconnectState,
 };
 use crate::port_host::{
     PortHostAttributionEngine, PortHostAttributionInput, PortHostAttributionOutput,
 };
 use crate::seam::{
-    resolve_workspace_seams, CalibrationCursorFrame, CalibrationError, CalibrationReason,
-    CalibrationStateMachine, CalibrationStateSync, EdgePortalGlowEvaluator, EdgePortalGlowState,
-    LocalSeamWarpConfig, LocalSeamWarpEngine, LocalSeamWarpResult, SoftKvmSuppressionGate,
-    WorkspaceSeam, PPI_RECOMMENDATION_THRESHOLD,
+    deduplicate_shared_monitors_for_seams, resolve_workspace_seams, CalibrationCursorFrame,
+    CalibrationError, CalibrationReason, CalibrationStateMachine, CalibrationStateSync,
+    EdgePortalGlowEvaluator, EdgePortalGlowState, LocalSeamWarpConfig, LocalSeamWarpEngine,
+    LocalSeamWarpResult, SoftKvmSuppressionGate, WorkspaceSeam, PPI_RECOMMENDATION_THRESHOLD,
 };
 use crate::topology::{
     merge_layout_lww, ScreenPoint, SharedMonitorGroup, SmartMonitorPortBinding,
@@ -42,6 +42,7 @@ pub struct DisplaySyncCoordinator {
     layout: UnifiedWorkspaceLayout,
     seams: Vec<WorkspaceSeam>,
     smart_bindings: Vec<SmartMonitorPortBinding>,
+    active_shared_monitor_owners: BTreeMap<String, HostId>,
     local_warp: LocalSeamWarpEngine,
     edge_glow: EdgePortalGlowEvaluator,
     calibration: CalibrationStateMachine,
@@ -65,6 +66,7 @@ impl DisplaySyncCoordinator {
             layout,
             seams: Vec::new(),
             smart_bindings: Vec::new(),
+            active_shared_monitor_owners: BTreeMap::new(),
             local_warp,
             edge_glow: EdgePortalGlowEvaluator::new(),
             calibration: CalibrationStateMachine::new(),
@@ -166,9 +168,24 @@ impl DisplaySyncCoordinator {
         }
     }
 
-    /// Updates `PortHostSync` smart monitor bindings used in `SharedMonitorGroup` resolution.
+    /// Updates `PortHostSync` smart monitor bindings used in `SharedMonitorGroup` resolution
+    /// and immediately recomputes deduplicated seams.
     pub fn set_smart_monitor_bindings(&mut self, bindings: Vec<SmartMonitorPortBinding>) {
         self.smart_bindings = bindings;
+        self.recompute_seams_and_local_warp();
+    }
+
+    /// Updates authoritative active video-path owners keyed by `SharedMonitorGroup::group_id`
+    /// or `smart_monitor_id` and immediately recomputes deduplicated seams.
+    pub fn set_active_shared_monitor_owners(&mut self, owners: BTreeMap<String, HostId>) {
+        self.active_shared_monitor_owners = owners;
+        self.recompute_seams_and_local_warp();
+    }
+
+    /// Returns the configured active video-path owners for shared monitor groups.
+    #[inline]
+    pub fn active_shared_monitor_owners(&self) -> &BTreeMap<String, HostId> {
+        &self.active_shared_monitor_owners
     }
 
     /// Resolves all shared physical monitor groups across the current workspace layout.
@@ -302,6 +319,39 @@ impl DisplaySyncCoordinator {
         OffHostDisconnectPolicy::evaluate(input, &mut self.off_host_state, now_ms)
     }
 
+    /// Records a user's manual re-enable of `monitor_id` (optionally still on `remote_source`),
+    /// removing it from `auto_disconnected` and suppressing re-disconnect while on that source.
+    pub fn note_user_manual_enable(&mut self, monitor_id: &str, remote_source: Option<u16>) {
+        OffHostDisconnectPolicy::note_user_manual_enable(
+            &mut self.off_host_state,
+            monitor_id,
+            remote_source,
+        );
+    }
+
+    /// Records a user's manual disable of `monitor_id` without marking it policy-managed.
+    pub fn note_user_manual_disable(&mut self, monitor_id: &str) {
+        OffHostDisconnectPolicy::note_user_manual_disable(&mut self.off_host_state, monitor_id);
+    }
+
+    /// Feeds back an OS shell execution failure so off-host state stays consistent and failed
+    /// reconnects preserve 250 ms retry scheduling.
+    pub fn note_action_failed(
+        &mut self,
+        monitor_id: &str,
+        was_reconnect: bool,
+        original_record: Option<AutoDisconnectedRecord>,
+        now_ms: i64,
+    ) {
+        OffHostDisconnectPolicy::note_action_failed(
+            &mut self.off_host_state,
+            monitor_id,
+            was_reconnect,
+            original_record,
+            now_ms,
+        );
+    }
+
     /// Produces a serde JSON-friendly snapshot summary for `midisplay-runtime` and UI views.
     pub fn snapshot_summary(&self) -> DisplaySyncSnapshotSummary {
         let active_node_count = self.layout.nodes.iter().filter(|n| n.is_active).count();
@@ -322,8 +372,13 @@ impl DisplaySyncCoordinator {
     }
 
     fn recompute_seams_and_local_warp(&mut self) {
-        self.seams = resolve_workspace_seams(&self.layout.nodes);
+        let deduplicated = deduplicate_shared_monitors_for_seams(
+            &self.layout.nodes,
+            &self.smart_bindings,
+            &self.active_shared_monitor_owners,
+        );
+        self.seams = resolve_workspace_seams(&deduplicated);
         self.local_warp
-            .update_displays(self.layout.nodes.clone(), Some(self.local_host_id.clone()));
+            .update_displays(deduplicated, Some(self.local_host_id.clone()));
     }
 }

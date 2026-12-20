@@ -20,9 +20,9 @@ pub use topology::{
 
 // Re-export key M3 seam, warp, edge glow, and optical calibration types & constants.
 pub use seam::{
-    cross_host_hit_point, effective_crossing_range_pt, map_cross_host_seam_entry,
-    outward_delta_component, resolve_cross_host_seams, resolve_intra_host_seams,
-    resolve_intra_host_seams_with_thresholds, resolve_workspace_seams,
+    cross_host_hit_point, deduplicate_shared_monitors_for_seams, effective_crossing_range_pt,
+    map_cross_host_seam_entry, outward_delta_component, resolve_cross_host_seams,
+    resolve_intra_host_seams, resolve_intra_host_seams_with_thresholds, resolve_workspace_seams,
     resolve_workspace_seams_with_thresholds, CalibrationCursorFrame, CalibrationError,
     CalibrationReason, CalibrationStateMachine, CalibrationStateSync, CrossHostBounceGuard,
     DragSeamHysteresis, EdgePortalGlowEvaluator, EdgePortalGlowState, LocalSeamHysteresisLatch,

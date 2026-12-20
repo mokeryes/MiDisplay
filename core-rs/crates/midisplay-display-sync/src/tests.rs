@@ -1,7 +1,7 @@
 use super::*;
 use midisplay_clock::ClockSnapshot;
 use midisplay_proto::HostId;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn host_a() -> HostId {
     HostId::parse("3f2b8c1e-5a7d-4e90-9b3c-6d1f0a2e4b58").unwrap()
@@ -1946,4 +1946,519 @@ fn ddc_relay_default_timeout_and_error_paths() {
     assert!(!ack_bus_err.ok);
     assert_eq!(ack_bus_err.error_code, Some(DdcRelayErrorCode::BusWriteFailed));
     assert_eq!(ack_bus_err.error_message.as_deref(), Some("I2C NACK"));
+}
+
+#[test]
+fn edge_portal_glow_hidden_is_finite_and_handles_non_finite_coords() {
+    let hidden = EdgePortalGlowState::hidden();
+    assert!(!hidden.is_visible);
+    assert_eq!(hidden.alpha, 0.0);
+    assert_eq!(hidden.perpendicular_distance_pt, 0.0);
+    assert!(hidden.perpendicular_distance_pt.is_finite());
+
+    let a = make_node(
+        host_a(),
+        "A-1",
+        0.0,
+        0.0,
+        597.0,
+        336.0,
+        RectF64::new(0.0, 0.0, 2560.0, 1440.0),
+        (3840, 2160),
+        0,
+    );
+    let b = make_node(
+        host_b(),
+        "B-1",
+        597.0,
+        0.0,
+        597.0,
+        336.0,
+        RectF64::new(0.0, 0.0, 2560.0, 1440.0),
+        (3840, 2160),
+        0,
+    );
+    let seams = resolve_workspace_seams(&[a.clone(), b]);
+    let mut glow = EdgePortalGlowEvaluator::new();
+    for bad_cursor in [
+        ScreenPoint::new(f64::NAN, 720.0),
+        ScreenPoint::new(2555.0, f64::INFINITY),
+        ScreenPoint::new(f64::NEG_INFINITY, 720.0),
+    ] {
+        let state = glow.evaluate(bad_cursor, &a, &seams, true);
+        assert!(!state.is_visible);
+        assert!(state.alpha.is_finite());
+        assert_eq!(state.perpendicular_distance_pt, 0.0);
+        assert!(state.perpendicular_distance_pt.is_finite());
+    }
+}
+
+#[test]
+fn deduplicate_shared_monitors_prevents_phantom_seam_and_respects_active_owner() {
+    let mut port_a = make_node(
+        host_a(),
+        "MAC-DP",
+        0.0,
+        0.0,
+        597.0,
+        336.0,
+        RectF64::new(0.0, 0.0, 2560.0, 1440.0),
+        (3840, 2160),
+        0,
+    );
+    port_a.edid_pnp_id = *b"DEL";
+    port_a.edid_serial = 0x55AA_1234;
+    port_a.anchored_vcp60 = Some(0x0F);
+
+    let mut port_b = port_a.clone();
+    port_b.host_id = host_b();
+    port_b.display_key = "WIN-HDMI1".into();
+    // Place port_b touching port_a so un-deduplicated seam solving would invent a phantom CrossHost seam.
+    port_b.x_mm = 597.0;
+    port_b.anchored_vcp60 = None;
+
+    let aux_b = make_node(
+        host_b(),
+        "WIN-AUX",
+        597.0,
+        0.0,
+        597.0,
+        336.0,
+        RectF64::new(2560.0, 0.0, 2560.0, 1440.0),
+        (2560, 1440),
+        0,
+    );
+
+    // Without explicit active_owners, anchored_vcp60 owner (host_a / MAC-DP) wins over port_b.
+    let dedup_default =
+        deduplicate_shared_monitors_for_seams(&[port_a.clone(), port_b.clone()], &[], &BTreeMap::new());
+    assert_eq!(dedup_default.len(), 1);
+    assert_eq!(dedup_default[0].display_key, "MAC-DP");
+    assert!(resolve_workspace_seams(&dedup_default).is_empty());
+
+    // Coordinator integrates deduplication automatically and flips ownership when active_owners updates.
+    let mut coord = DisplaySyncCoordinator::new(host_a());
+    coord.set_layout(UnifiedWorkspaceLayout {
+        layout_revision: 1,
+        origin_host_id: host_a(),
+        updated_at_ms: 10,
+        nodes: vec![port_a.clone(), port_b.clone(), aux_b.clone()],
+    });
+    assert_eq!(coord.seams().len(), 1, "must have exactly 1 seam to WIN-AUX, no phantom port seam");
+    assert_eq!(coord.seams()[0].kind, SeamKind::CrossHost);
+    assert_eq!(coord.seams()[0].anchor_display_key, "MAC-DP");
+    assert_eq!(coord.seams()[0].target_display_key, "WIN-AUX");
+
+    // Flip explicit active owner via smart monitor binding + smart_monitor_id key.
+    let bindings = vec![
+        SmartMonitorPortBinding {
+            smart_monitor_id: "SMART-1".into(),
+            host_id: host_a(),
+            display_key: "MAC-DP".into(),
+            port: 29,
+        },
+        SmartMonitorPortBinding {
+            smart_monitor_id: "SMART-1".into(),
+            host_id: host_b(),
+            display_key: "WIN-HDMI1".into(),
+            port: 23,
+        },
+    ];
+    coord.set_smart_monitor_bindings(bindings);
+    let mut owners = BTreeMap::new();
+    owners.insert("SMART-1".to_owned(), host_b());
+    coord.set_active_shared_monitor_owners(owners);
+    assert!(
+        coord.seams().is_empty(),
+        "port_b and aux_b overlap at x_mm=597 (gap=597mm), so zero phantom seam with MAC-DP remains"
+    );
+    assert!(
+        coord.local_warp().displays().is_empty(),
+        "suppressed local duplicate MAC-DP must be excluded from local_warp"
+    );
+
+    // Move port_b to x_mm=0.0: now single IntraHost seam WIN-HDMI1 <-> WIN-AUX exists.
+    let mut port_b_aligned = port_b;
+    port_b_aligned.x_mm = 0.0;
+    coord.set_layout(UnifiedWorkspaceLayout {
+        layout_revision: 2,
+        origin_host_id: host_b(),
+        updated_at_ms: 20,
+        nodes: vec![port_a, port_b_aligned, aux_b],
+    });
+    assert_eq!(coord.seams().len(), 1);
+    assert_eq!(coord.seams()[0].kind, SeamKind::IntraHost);
+    assert_eq!(coord.seams()[0].anchor_display_key, "WIN-AUX");
+    assert_eq!(coord.seams()[0].target_display_key, "WIN-HDMI1");
+}
+
+#[test]
+fn local_seam_warp_preserves_latch_on_cross_device_seam_suppression() {
+    let ha = host_a();
+    let a = make_node(
+        ha.clone(),
+        "A-4K",
+        0.0,
+        0.0,
+        597.0,
+        336.0,
+        RectF64::new(0.0, 0.0, 2560.0, 1440.0),
+        (3840, 2160),
+        0,
+    );
+    let b = make_node(
+        ha.clone(),
+        "B-MBP",
+        147.5,
+        336.0,
+        302.0,
+        196.0,
+        RectF64::new(700.0, 1440.0, 1512.0, 982.0),
+        (3024, 1964),
+        0,
+    );
+    let mut engine =
+        LocalSeamWarpEngine::new(Some(ha), vec![a, b], LocalSeamWarpConfig::default(), true);
+    let clear = SoftKvmSuppressionGate::default();
+    assert!(engine
+        .process_cursor_move(ScreenPoint::new(1456.0, 1450.0), 1000, clear)
+        .is_none());
+    assert!(engine
+        .process_cursor_move(ScreenPoint::new(1456.0, 1438.0), 1010, clear)
+        .is_some());
+    let latch_id = engine
+        .active_latch()
+        .expect("latch must be active after warp")
+        .seam_id
+        .clone();
+
+    // Brief hitting_cross_device_seam clears cursor tracking ONLY, preserving active_latch.
+    assert!(engine
+        .process_cursor_move(
+            ScreenPoint::new(1280.0, 1438.0),
+            1020,
+            SoftKvmSuppressionGate {
+                hitting_cross_device_seam: true,
+                ..Default::default()
+            },
+        )
+        .is_none());
+    assert!(engine.last_point().is_none());
+    assert!(engine.last_display_key().is_none());
+    assert_eq!(
+        engine.active_latch().map(|l| l.seam_id.as_str()),
+        Some(latch_id.as_str())
+    );
+
+    // crossed_to_peer and controlled_by_peer perform full reset including active_latch.
+    for full_reset_gate in [
+        SoftKvmSuppressionGate {
+            crossed_to_peer: true,
+            hitting_cross_device_seam: true,
+            ..Default::default()
+        },
+        SoftKvmSuppressionGate {
+            controlled_by_peer: true,
+            ..Default::default()
+        },
+    ] {
+        assert!(engine
+            .process_cursor_move(ScreenPoint::new(1280.0, 1438.0), 1030, full_reset_gate)
+            .is_none());
+        assert!(engine.last_point().is_none());
+        assert!(engine.last_display_key().is_none());
+        assert!(engine.active_latch().is_none());
+
+        // Re-seed latch for next iteration.
+        assert!(engine
+            .process_cursor_move(ScreenPoint::new(1456.0, 1450.0), 2000, clear)
+            .is_none());
+        assert!(engine
+            .process_cursor_move(ScreenPoint::new(1456.0, 1438.0), 2200, clear)
+            .is_some());
+        assert!(engine.active_latch().is_some());
+    }
+}
+
+#[test]
+fn ddc_relay_empty_or_malformed_pnp_returns_target_not_found() {
+    let inactive_empty = DdcMonitorDescriptor {
+        host_id: host_b(),
+        display_key: "B-EMPTY".into(),
+        display_name: "Unknown Empty".into(),
+        pnp_id: String::new(),
+        serial_number: 0,
+        is_active: false,
+        supports_ddc_input: true,
+        is_smart_monitor: false,
+        anchored_vcp60: None,
+    };
+    let inactive_bad = DdcMonitorDescriptor {
+        display_key: "B-BAD".into(),
+        pnp_id: "!".into(),
+        ..inactive_empty.clone()
+    };
+    let mut exec = MockDdcExecutor {
+        calls: vec![],
+        fail_with: None,
+    };
+
+    for bad_pnp in ["", "   ", "!", "AB"] {
+        let req = DdcRelayRequest::input_switch(1, bad_pnp, 0, "", 0x0F);
+        let ack = SharedMonitorMatcher::execute_incoming_relay(
+            &req,
+            &[inactive_empty.clone(), inactive_bad.clone()],
+            &mut exec,
+            3,
+        );
+        assert!(!ack.ok);
+        assert_eq!(
+            ack.error_code,
+            Some(DdcRelayErrorCode::TargetNotFound),
+            "empty/malformed pnp_id={bad_pnp:?} must not false-match None == None"
+        );
+    }
+
+    // Explicit target_display_key still identifies TargetInactive even with empty pnp_id.
+    let req_by_key = DdcRelayRequest::input_switch(2, "", 0, "B-EMPTY", 0x0F);
+    let ack_by_key = SharedMonitorMatcher::execute_incoming_relay(
+        &req_by_key,
+        &[inactive_empty],
+        &mut exec,
+        3,
+    );
+    assert_eq!(ack_by_key.error_code, Some(DdcRelayErrorCode::TargetInactive));
+}
+
+#[test]
+fn off_host_anti_headless_recovery_manual_override_and_action_failed() {
+    let builtin = SystemDisplayDescriptor {
+        display_id: 1,
+        is_active: true,
+        is_physical: true,
+        is_builtin: true,
+    };
+    let ext_a = SystemDisplayDescriptor {
+        display_id: 2,
+        is_active: true,
+        is_physical: true,
+        is_builtin: false,
+    };
+    let ext_b = SystemDisplayDescriptor {
+        display_id: 3,
+        is_active: true,
+        is_physical: true,
+        is_builtin: false,
+    };
+    let dummy = SystemDisplayDescriptor {
+        display_id: 99,
+        is_active: true,
+        is_physical: false,
+        is_builtin: false,
+    };
+    let mon_a = OffHostMonitorSnapshot {
+        monitor_id: "mon-a".into(),
+        linked_display_id: Some(2),
+        is_online: true,
+        current_source: Some(23),
+        pending_local_switch_target: None,
+        locked_local_port: Some(29),
+        pinned_local_port: None,
+        peer_confirmed_active_on_peer: false,
+    };
+    let mon_b = OffHostMonitorSnapshot {
+        monitor_id: "mon-b".into(),
+        linked_display_id: Some(3),
+        is_online: true,
+        current_source: Some(24),
+        pending_local_switch_target: None,
+        locked_local_port: Some(29),
+        pinned_local_port: None,
+        peer_confirmed_active_on_peer: false,
+    };
+
+    let mut coord = DisplaySyncCoordinator::new(host_a());
+    let open_input = OffHostDisconnectInput {
+        feature_enabled: true,
+        is_topology_rebuild_active: false,
+        current_displays: vec![builtin.clone(), ext_a.clone(), ext_b.clone(), dummy.clone()],
+        monitors: vec![mon_a.clone(), mon_b.clone()],
+    };
+    let _ = coord.evaluate_off_host(&open_input, 1_000);
+    let ev_disc = coord.evaluate_off_host(&open_input, 1_000 + DISCONNECT_DEBOUNCE_MS);
+    assert_eq!(ev_disc.actions.len(), 2);
+    assert!(coord.off_host_state().is_auto_disconnected("mon-a"));
+    assert!(coord.off_host_state().is_auto_disconnected("mon-b"));
+    let rec_a = coord
+        .off_host_state()
+        .auto_disconnected_record("mon-a")
+        .expect("mon-a record");
+
+    // Failed disconnect reverts optimistic state immediately.
+    coord.note_action_failed("mon-b", false, None, 1_900);
+    assert!(!coord.off_host_state().is_auto_disconnected("mon-b"));
+
+    // Lid closes while mon-a is auto-disconnected and STILL online on HDMI1 -> AntiHeadlessRecovery!
+    let lid_closed_input = OffHostDisconnectInput {
+        feature_enabled: true,
+        is_topology_rebuild_active: false,
+        current_displays: vec![
+            SystemDisplayDescriptor {
+                is_active: false,
+                ..builtin.clone()
+            },
+            SystemDisplayDescriptor {
+                is_active: false,
+                ..ext_a.clone()
+            },
+            SystemDisplayDescriptor {
+                is_active: false,
+                ..ext_b.clone()
+            },
+            dummy,
+        ],
+        monitors: vec![mon_a.clone(), mon_b.clone()],
+    };
+    let ev_recover = coord.evaluate_off_host(&lid_closed_input, 2_000);
+    assert_eq!(
+        ev_recover.actions,
+        vec![OffHostDisconnectAction::Reconnect {
+            monitor_id: "mon-a".into(),
+            display_id: 2,
+            reason: OffHostReconnectReason::AntiHeadlessRecovery,
+        }]
+    );
+    assert!(!coord.off_host_state().is_auto_disconnected("mon-a"));
+
+    // Simulate shell failure for that reconnect -> restores record and enforces 250 ms retry delay.
+    coord.note_action_failed("mon-a", true, Some(rec_a), 2_000);
+    assert!(coord.off_host_state().is_auto_disconnected("mon-a"));
+    let ev_wait = coord.evaluate_off_host(&lid_closed_input, 2_100);
+    assert!(ev_wait.actions.is_empty());
+    assert_eq!(ev_wait.next_wakeup_delay_ms, Some(150));
+    let ev_retry = coord.evaluate_off_host(&lid_closed_input, 2_250);
+    assert_eq!(
+        ev_retry.actions,
+        vec![OffHostDisconnectAction::Reconnect {
+            monitor_id: "mon-a".into(),
+            display_id: 2,
+            reason: OffHostReconnectReason::AntiHeadlessRecovery,
+        }]
+    );
+
+    // Manual override via coordinator suppresses re-disconnect on remote source 23 even with lid open.
+    coord.note_user_manual_enable("mon-a", Some(23));
+    coord.note_user_manual_disable("mon-b");
+    let _ = coord.evaluate_off_host(&open_input, 3_000);
+    let ev_after_override = coord.evaluate_off_host(&open_input, 5_000);
+    assert!(
+        !ev_after_override
+            .actions
+            .iter()
+            .any(|a| matches!(a, OffHostDisconnectAction::Disconnect { monitor_id, .. } if monitor_id == "mon-a")),
+        "manual enable on remote source 23 must suppress re-disconnect"
+    );
+
+    // Failed OfflineSafetyTimeout reconnect retries after 250 ms, NOT another 15_000 ms.
+    let mut off_state = OffHostDisconnectState::new();
+    let offline_mon = OffHostMonitorSnapshot {
+        is_online: false,
+        current_source: None,
+        ..mon_a
+    };
+    let online_one = OffHostDisconnectInput {
+        feature_enabled: true,
+        is_topology_rebuild_active: false,
+        current_displays: vec![builtin.clone(), ext_a.clone()],
+        monitors: vec![OffHostMonitorSnapshot {
+            is_online: true,
+            current_source: Some(23),
+            ..offline_mon.clone()
+        }],
+    };
+    let _ = OffHostDisconnectPolicy::evaluate(&online_one, &mut off_state, 10_000);
+    let _ = OffHostDisconnectPolicy::evaluate(&online_one, &mut off_state, 10_900);
+    let saved_rec = off_state.auto_disconnected_record("mon-a").unwrap();
+    let offline_input = OffHostDisconnectInput {
+        feature_enabled: true,
+        is_topology_rebuild_active: false,
+        current_displays: vec![
+            builtin,
+            SystemDisplayDescriptor {
+                is_active: false,
+                ..ext_a
+            },
+        ],
+        monitors: vec![offline_mon],
+    };
+    let _ = OffHostDisconnectPolicy::evaluate(&offline_input, &mut off_state, 11_000);
+    let ev_to = OffHostDisconnectPolicy::evaluate(&offline_input, &mut off_state, 26_000);
+    assert_eq!(
+        ev_to.actions,
+        vec![OffHostDisconnectAction::Reconnect {
+            monitor_id: "mon-a".into(),
+            display_id: 2,
+            reason: OffHostReconnectReason::OfflineSafetyTimeout,
+        }]
+    );
+    OffHostDisconnectPolicy::note_action_failed(&mut off_state, "mon-a", true, Some(saved_rec), 26_000);
+    assert!(
+        OffHostDisconnectPolicy::evaluate(&offline_input, &mut off_state, 26_100)
+            .actions
+            .is_empty()
+    );
+    let ev_to_retry = OffHostDisconnectPolicy::evaluate(&offline_input, &mut off_state, 26_250);
+    assert_eq!(
+        ev_to_retry.actions,
+        vec![OffHostDisconnectAction::Reconnect {
+            monitor_id: "mon-a".into(),
+            display_id: 2,
+            reason: OffHostReconnectReason::OfflineSafetyTimeout,
+        }]
+    );
+}
+
+#[test]
+fn calibration_extreme_delta_stays_finite() {
+    let a = make_node(
+        host_a(),
+        "A-1",
+        0.0,
+        0.0,
+        597.0,
+        336.0,
+        RectF64::new(0.0, 0.0, 2560.0, 1440.0),
+        (3840, 2160),
+        0,
+    );
+    let b = make_node(
+        host_b(),
+        "B-1",
+        597.0,
+        0.0,
+        597.0,
+        336.0,
+        RectF64::new(0.0, 0.0, 2560.0, 1440.0),
+        (3840, 2160),
+        0,
+    );
+    let layout = UnifiedWorkspaceLayout {
+        layout_revision: 1,
+        origin_host_id: host_a(),
+        updated_at_ms: 1,
+        nodes: vec![a, b],
+    };
+    let seam_id = resolve_workspace_seams(&layout.nodes)[0].seam_id.clone();
+    let mut cal = CalibrationStateMachine::new();
+    cal.start(1, host_a(), host_a(), &seam_id, &layout, 10)
+        .expect("start");
+    for extreme in [f64::MAX, -f64::MAX] {
+        let applied = cal
+            .apply_offset_delta_mm(extreme)
+            .expect("clamped extreme delta");
+        assert!(applied.is_finite());
+        for node in &cal.working_layout().unwrap().nodes {
+            assert!(node.x_mm.is_finite() && node.y_mm.is_finite());
+        }
+    }
 }
