@@ -405,10 +405,10 @@ enum UIP3Shell {
             NavTargetMeta(page: .home, title: "桌面概览", group: .overview, symbolName: "rectangle.3.group", isMigratedInP3: true),
             NavTargetMeta(page: .display, title: "显示器控制", group: .displays, symbolName: "display", isMigratedInP3: true),
             NavTargetMeta(page: .layout, title: "排列与校准", group: .displays, symbolName: "rectangle.on.rectangle.angled", isMigratedInP3: true),
-            NavTargetMeta(page: .peer, title: "设备与连接", group: .synergy, symbolName: "rectangle.connected.to.line.below", isMigratedInP3: false),
-            NavTargetMeta(page: .kvm, title: "键鼠共享", group: .synergy, symbolName: "cursorarrow.and.square.on.square.dashed", isMigratedInP3: false),
-            NavTargetMeta(page: .clip, title: "剪贴板共享", group: .synergy, symbolName: "doc.on.clipboard", isMigratedInP3: false),
-            NavTargetMeta(page: .files, title: "文件传输", group: .synergy, symbolName: "arrow.up.arrow.down.circle", isMigratedInP3: false),
+            NavTargetMeta(page: .peer, title: "设备与连接", group: .synergy, symbolName: "rectangle.connected.to.line.below", isMigratedInP3: true),
+            NavTargetMeta(page: .kvm, title: "键鼠共享", group: .synergy, symbolName: "cursorarrow.and.square.on.square.dashed", isMigratedInP3: true),
+            NavTargetMeta(page: .clip, title: "剪贴板共享", group: .synergy, symbolName: "doc.on.clipboard", isMigratedInP3: true),
+            NavTargetMeta(page: .files, title: "文件传输", group: .synergy, symbolName: "arrow.up.arrow.down.circle", isMigratedInP3: true),
             NavTargetMeta(page: .audio, title: "音频路由", group: .audio, symbolName: "waveform", isMigratedInP3: false),
             NavTargetMeta(page: .io, title: "输入与输出", group: .audio, symbolName: "speaker.wave.2", isMigratedInP3: false),
             NavTargetMeta(page: .theme, title: "外观与主题", group: .appearance, symbolName: "paintpalette", isMigratedInP3: true),
@@ -433,7 +433,7 @@ enum UIP3Shell {
             installed: UInt8
         ) -> Bool {
             switch page {
-            case .home, .theme, .display, .layout:
+            case .home, .theme, .display, .layout, .peer, .kvm, .clip, .files:
                 return policy.permits(page, installed: installed)
             default:
                 return false
