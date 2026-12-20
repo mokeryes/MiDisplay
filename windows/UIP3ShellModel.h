@@ -938,11 +938,34 @@ namespace UIP3Shell
 
     // =========================================================================
     // 7. ThemeCenterSkeletonState & ResolvePreviewOverride (Shell-07)
-    //    P3: liveSwitchingEnabled = false, read-only env preview injection, zero registry writes
+    //    P5: liveSwitchingEnabled unlocked on P5 handshake (unless readOnlyLocked);
+    //        registryWritePermitted is ALWAYS false in UI (TrayHost owns persistence).
     // =========================================================================
 
     inline constexpr std::wstring_view kThemeLiquidGlass = L"liquid-glass";
     inline constexpr std::wstring_view kThemeHybridNeumorphism = L"hybrid-neumorphism";
+    inline constexpr std::wstring_view kDeferredApplyMessage = L"\u5F53\u524D\u64CD\u4F5C\u7ED3\u675F\u540E\u5E94\u7528"; // 当前操作结束后应用
+
+    enum class ThemeItemStatus : uint8_t
+    {
+        Available = 0,
+        Applied,
+        Preparing,
+        WaitingSafePoint,
+        Unavailable,
+        Failed
+    };
+
+    struct ThemePreviewState
+    {
+        bool isOpen{false};
+        std::wstring themeId{kThemeLiquidGlass};
+        std::wstring displayName{};
+        std::wstring version{L"1.0.0"};
+        UITheme::ResolvedMode mode{UITheme::ResolvedMode::Light};
+
+        bool operator==(ThemePreviewState const&) const = default;
+    };
 
     struct ThemePreviewOverride
     {
@@ -958,6 +981,13 @@ namespace UIP3Shell
         if (raw == kThemeLiquidGlass) return std::wstring(kThemeLiquidGlass);
         if (raw == kThemeHybridNeumorphism) return std::wstring(kThemeHybridNeumorphism);
         return std::nullopt;
+    }
+
+    inline std::wstring DefaultDisplayNameForTheme(std::wstring_view themeId)
+    {
+        if (themeId == kThemeLiquidGlass) return L"\u6DB2\u6001\u73BB\u7483"; // 液态玻璃
+        if (themeId == kThemeHybridNeumorphism) return L"\u6DF7\u5408\u65B0\u62DF\u6001"; // 混合新拟态
+        return std::wstring(themeId);
     }
 
     inline std::optional<UITheme::AppearanceMode> ParseKnownAppearance(std::wstring_view raw) noexcept
@@ -1001,7 +1031,8 @@ namespace UIP3Shell
 
     struct ThemeCenterSkeletonState
     {
-        // P3 hard invariant: live theme switching and registry writes are disabled.
+        // Live theme switching is enabled ONLY after P5 protocol handshake and when not read-only locked.
+        // UI NEVER writes the registry directly (registryWritePermitted stays false; TrayHost owns writes).
         bool liveSwitchingEnabled{false};
         bool registryWritePermitted{false};
         std::wstring activeThemeId{kThemeLiquidGlass};
@@ -1012,20 +1043,52 @@ namespace UIP3Shell
         ModuleVisibilityPrefs moduleVisibility{};
         std::array<std::wstring_view, 2> availableThemeIds{kThemeLiquidGlass, kThemeHybridNeumorphism};
 
+        // P5 Shell-07 live theme center state
+        ThemePreviewState previewState{};
+        std::wstring pendingThemeId{};
+        std::optional<UITheme::AppearanceMode> pendingAppearance{};
+        bool isPreparing{false};
+        bool isWaitingSafePoint{false};
+        bool canCancelPending{false};
+        std::wstring deferredMessage{};
+        std::wstring lastError{};
+        std::wstring retryThemeId{};
+        std::wstring startupFallbackNotice{};
+        bool canRestoreDefault{true};
+        uint64_t announcementSequence{0};
+        std::wstring announcementText{};
+        uint64_t lastConfirmedSequence{0};
+
         static ThemeCenterSkeletonState Create(
             ThemePreviewOverride const& preview,
-            ModuleVisibilityPrefs const& visibility = {})
+            ModuleVisibilityPrefs const& visibility = {},
+            bool protocolSupportsLiveTheme = false,
+            bool readOnlyLocked = false)
         {
             ThemeCenterSkeletonState state{};
-            state.liveSwitchingEnabled = false;
+            state.liveSwitchingEnabled = protocolSupportsLiveTheme && !readOnlyLocked;
             state.registryWritePermitted = false;
             state.activeThemeId = preview.themeId;
             state.activeAppearance = preview.appearance;
             state.previewThemeId = preview.themeId;
             state.previewAppearance = preview.appearance;
+            state.previewState = ThemePreviewState{
+                false,
+                preview.themeId,
+                DefaultDisplayNameForTheme(preview.themeId),
+                L"1.0.0",
+                UITheme::ResolvedMode::Light
+            };
             state.isPreviewInjected = preview.isPreviewInjected;
             state.moduleVisibility = visibility;
+            state.canRestoreDefault = true;
             return state;
+        }
+
+        void SetLiveSwitchingHandshake(bool protocolSupported, bool readOnlyLocked = false) noexcept
+        {
+            liveSwitchingEnabled = protocolSupported && !readOnlyLocked;
+            registryWritePermitted = false;
         }
 
         // In-memory preview only (never writes to registry / config).
@@ -1033,25 +1096,246 @@ namespace UIP3Shell
         {
             auto parsed = ParseKnownThemeId(themeId);
             if (!parsed) return false;
-            previewThemeId = std::move(*parsed);
+            previewThemeId = *parsed;
+            previewState.themeId = *parsed;
+            previewState.displayName = DefaultDisplayNameForTheme(*parsed);
             return true;
         }
 
         void SetPreviewAppearance(UITheme::AppearanceMode mode) noexcept
         {
             previewAppearance = mode;
+            if (mode == UITheme::AppearanceMode::Dark)
+            {
+                previewState.mode = UITheme::ResolvedMode::Dark;
+            }
+            else if (mode == UITheme::AppearanceMode::Light)
+            {
+                previewState.mode = UITheme::ResolvedMode::Light;
+            }
+        }
+
+        bool OpenPreview(
+            std::wstring_view themeId,
+            UITheme::ResolvedMode mode = UITheme::ResolvedMode::Light,
+            std::wstring displayName = {},
+            std::wstring version = L"1.0.0")
+        {
+            auto parsed = ParseKnownThemeId(themeId);
+            if (!parsed) return false;
+            previewThemeId = *parsed;
+            previewState.isOpen = true;
+            previewState.themeId = *parsed;
+            previewState.displayName = displayName.empty() ? DefaultDisplayNameForTheme(*parsed) : std::move(displayName);
+            previewState.version = version.empty() ? L"1.0.0" : std::move(version);
+            previewState.mode = mode;
+            return true;
+        }
+
+        void SetPreviewMode(UITheme::ResolvedMode mode) noexcept
+        {
+            previewState.mode = mode;
+        }
+
+        void ClosePreview()
+        {
+            previewState.isOpen = false;
+            previewThemeId = activeThemeId;
+            previewAppearance = activeAppearance;
+            previewState.themeId = activeThemeId;
+            previewState.displayName = DefaultDisplayNameForTheme(activeThemeId);
         }
 
         void CancelPreview()
         {
-            previewThemeId = activeThemeId;
-            previewAppearance = activeAppearance;
+            ClosePreview();
         }
 
-        // P3 blocks live apply/commit -> always returns false with zero side effects.
+        // Legacy 0-arg compatibility check (always false when liveSwitchingEnabled is false).
         bool RequestApplyTheme() const noexcept
         {
-            return liveSwitchingEnabled && registryWritePermitted;
+            return liveSwitchingEnabled && previewThemeId != activeThemeId;
+        }
+
+        // P5 live apply request: no extra confirmation dialog; clicking identical active theme+mode is a no-op.
+        // Never performs direct registry writes (registryWritePermitted remains false).
+        bool RequestApplyTheme(
+            std::wstring_view themeId,
+            std::optional<UITheme::AppearanceMode> appearance = std::nullopt)
+        {
+            if (!liveSwitchingEnabled) return false;
+            auto parsed = ParseKnownThemeId(themeId);
+            if (!parsed) return false;
+
+            UITheme::AppearanceMode const targetAppearance = appearance.value_or(activeAppearance);
+            if (!isPreparing && !isWaitingSafePoint
+                && *parsed == activeThemeId
+                && targetAppearance == activeAppearance)
+            {
+                return false; // No-op when selecting already-active identical theme + appearance
+            }
+
+            pendingThemeId = *parsed;
+            pendingAppearance = targetAppearance;
+            isPreparing = true;
+            isWaitingSafePoint = false;
+            canCancelPending = true;
+            deferredMessage.clear();
+            lastError.clear();
+            retryThemeId.clear();
+            return true;
+        }
+
+        bool RequestApplyFromPreview()
+        {
+            if (!previewState.isOpen) return false;
+            // Preserves user's current activeAppearance (THEME.md §7).
+            bool accepted = RequestApplyTheme(previewState.themeId, activeAppearance);
+            if (accepted)
+            {
+                previewState.isOpen = false;
+            }
+            return accepted;
+        }
+
+        bool RequestRestoreDefault()
+        {
+            if (!liveSwitchingEnabled || !canRestoreDefault) return false;
+            return RequestApplyTheme(kThemeLiquidGlass, UITheme::AppearanceMode::System);
+        }
+
+        void MarkWaitingSafePoint()
+        {
+            if (!isPreparing && pendingThemeId.empty()) return;
+            isWaitingSafePoint = true;
+            canCancelPending = true;
+            deferredMessage = std::wstring(kDeferredApplyMessage);
+        }
+
+        // Only announces once per confirmed & persisted switch sequence (TH12).
+        void OnSwitchConfirmed(
+            uint64_t sequence,
+            std::wstring_view themeId,
+            UITheme::AppearanceMode appearance,
+            bool persisted)
+        {
+            activeThemeId = std::wstring(themeId);
+            activeAppearance = appearance;
+            pendingThemeId.clear();
+            pendingAppearance.reset();
+            isPreparing = false;
+            isWaitingSafePoint = false;
+            canCancelPending = false;
+            deferredMessage.clear();
+            lastError.clear();
+            retryThemeId.clear();
+
+            if (!previewState.isOpen)
+            {
+                previewThemeId = activeThemeId;
+                previewAppearance = activeAppearance;
+                previewState.themeId = activeThemeId;
+                previewState.displayName = DefaultDisplayNameForTheme(activeThemeId);
+            }
+
+            if (persisted && sequence > lastConfirmedSequence)
+            {
+                lastConfirmedSequence = sequence;
+                ++announcementSequence;
+                announcementText = L"\u5DF2\u5E94\u7528\u4E3B\u9898\uFF1A" + DefaultDisplayNameForTheme(activeThemeId);
+            }
+        }
+
+        // Sync authoritative state from host without spurious "applied" announcements.
+        void OnAuthoritativeSync(
+            uint64_t sequence,
+            std::wstring_view themeId,
+            UITheme::AppearanceMode appearance,
+            bool liveAllowed,
+            bool readOnlyLocked = false)
+        {
+            liveSwitchingEnabled = liveAllowed && !readOnlyLocked;
+            registryWritePermitted = false;
+            activeThemeId = std::wstring(themeId);
+            activeAppearance = appearance;
+            if (sequence > lastConfirmedSequence)
+            {
+                lastConfirmedSequence = sequence;
+            }
+            pendingThemeId.clear();
+            pendingAppearance.reset();
+            isPreparing = false;
+            isWaitingSafePoint = false;
+            canCancelPending = false;
+            deferredMessage.clear();
+            if (!previewState.isOpen)
+            {
+                previewThemeId = activeThemeId;
+                previewAppearance = activeAppearance;
+                previewState.themeId = activeThemeId;
+                previewState.displayName = DefaultDisplayNameForTheme(activeThemeId);
+            }
+        }
+
+        // Cancellation clears pending state and NEVER emits an "applied" announcement (TH12).
+        bool CancelPendingSwitch()
+        {
+            if (!canCancelPending && !isPreparing && !isWaitingSafePoint && pendingThemeId.empty())
+            {
+                return false;
+            }
+            pendingThemeId.clear();
+            pendingAppearance.reset();
+            isPreparing = false;
+            isWaitingSafePoint = false;
+            canCancelPending = false;
+            deferredMessage.clear();
+            return true;
+        }
+
+        // Failure keeps active intact, records retryable target & error message, and NEVER announces applied.
+        void OnSwitchFailed(std::wstring_view failedThemeId, std::wstring errorText)
+        {
+            pendingThemeId.clear();
+            pendingAppearance.reset();
+            isPreparing = false;
+            isWaitingSafePoint = false;
+            canCancelPending = false;
+            deferredMessage.clear();
+            lastError = std::move(errorText);
+            retryThemeId = std::wstring(failedThemeId);
+        }
+
+        bool RetryLastFailed()
+        {
+            if (!liveSwitchingEnabled || retryThemeId.empty()) return false;
+            std::wstring target = retryThemeId;
+            return RequestApplyTheme(target, activeAppearance);
+        }
+
+        ThemeItemStatus StatusForTheme(std::wstring_view themeId) const noexcept
+        {
+            if (themeId != kThemeLiquidGlass && themeId != kThemeHybridNeumorphism)
+            {
+                return ThemeItemStatus::Unavailable;
+            }
+            if (isWaitingSafePoint && pendingThemeId == themeId)
+            {
+                return ThemeItemStatus::WaitingSafePoint;
+            }
+            if (isPreparing && pendingThemeId == themeId)
+            {
+                return ThemeItemStatus::Preparing;
+            }
+            if (!lastError.empty() && retryThemeId == themeId)
+            {
+                return ThemeItemStatus::Failed;
+            }
+            if (activeThemeId == themeId)
+            {
+                return ThemeItemStatus::Applied;
+            }
+            return ThemeItemStatus::Available;
         }
     };
 
@@ -1349,9 +1633,11 @@ namespace UIP3Shell
         ExitCalibrationKeepCommitted,  // Priority 1
         DeferToNativePopupOrIme,       // Priority 2
         CancelHotkeyRecording,         // Priority 3
-        CancelInAppTransientOperation, // Priority 4
-        DismissQuickPanelOrContextMenu,// Priority 5
-        HideControlCenter              // Priority 6 (Windows only; never quits app)
+        CancelInAppTransientOperation, // Priority 4 (in-app confirm, drag, inline edit)
+        CloseThemePreview,             // Priority 5 (Shell-07 isolated preview)
+        CancelPendingThemeSwitch,      // Priority 6 (Shell-07 pending theme switch)
+        DismissQuickPanelOrContextMenu,// Priority 7
+        HideControlCenter              // Priority 8 (Windows only; never quits app)
     };
 
     struct EscContext
@@ -1363,6 +1649,8 @@ namespace UIP3Shell
         bool quickPanelOrContextMenuOpen{false};
         bool controlCenterOpen{false};
         EscPlatform platform{EscPlatform::Windows};
+        bool hasOpenThemePreview{false};
+        bool hasPendingThemeSwitch{false};
     };
 
     struct EscPriorityResolver
@@ -1373,6 +1661,8 @@ namespace UIP3Shell
             if (ctx.systemDialogOrMenuOrImeActive) return EscAction::DeferToNativePopupOrIme;
             if (ctx.hotkeyRecordingActive)         return EscAction::CancelHotkeyRecording;
             if (ctx.inAppTransientActive)          return EscAction::CancelInAppTransientOperation;
+            if (ctx.hasOpenThemePreview)           return EscAction::CloseThemePreview;
+            if (ctx.hasPendingThemeSwitch)         return EscAction::CancelPendingThemeSwitch;
             if (ctx.quickPanelOrContextMenuOpen)   return EscAction::DismissQuickPanelOrContextMenu;
             if (ctx.controlCenterOpen && ctx.platform == EscPlatform::Windows)
             {
