@@ -145,8 +145,15 @@ UIP3ControlCenterWindow::~UIP3ControlCenterWindow()
     if (m_alive) *m_alive = false;
     try
     {
-        // Pages release pointer captures / event tokens / hotkey suspensions / timers before teardown.
+        // Pages release pointer captures / event tokens / hotkey suspensions / update downloads before teardown.
         m_homeCanvas.reset();
+        m_logsPage.reset();
+        m_updatesPage.reset();
+        m_permissionsPage.reset();
+        m_keysPage.reset();
+        m_startupPage.reset();
+        m_ioPage.reset();
+        m_audioPage.reset();
         m_filesPage.reset();
         m_clipPage.reset();
         m_kvmPage.reset();
@@ -501,11 +508,143 @@ void UIP3ControlCenterWindow::BuildUi()
     }
     contentOuter.Children().Append(m_filesPageHost);
 
+    // P4c M6: Audio Route & Audio IO pages (Batch 6)
+    m_audioPageHost = StackPanel();
+    m_audioPageHost.Orientation(Orientation::Vertical);
+    m_audioPageHost.Spacing(14.0);
+    m_audioPageHost.Visibility(Visibility::Collapsed);
+    {
+        UIP4AudioRoutePage::Callbacks pageCbs{};
+        pageCbs.sendAudioCommand = m_callbacks.sendAudioCommand;
+        pageCbs.postCommand = m_callbacks.postCommand;
+        pageCbs.openPage = [this, alive = m_alive](UITransition::Page target) {
+            if (!alive || !*alive) return;
+            if (m_callbacks.dispatchUI)
+            {
+                m_callbacks.dispatchUI({ UITransition::Kind::Open, { target } });
+            }
+        };
+        m_audioPage = std::make_unique<UIP4AudioRoutePage>(m_state, m_themeRuntime, std::move(pageCbs));
+        m_audioPageHost.Children().Append(m_audioPage->Root());
+    }
+    contentOuter.Children().Append(m_audioPageHost);
+
+    m_ioPageHost = StackPanel();
+    m_ioPageHost.Orientation(Orientation::Vertical);
+    m_ioPageHost.Spacing(14.0);
+    m_ioPageHost.Visibility(Visibility::Collapsed);
+    {
+        UIP4AudioIOPage::Callbacks pageCbs{};
+        pageCbs.sendAudioCommand = m_callbacks.sendAudioCommand;
+        pageCbs.postCommand = m_callbacks.postCommand;
+        pageCbs.setCaptureVolumeKeys = m_callbacks.setCaptureVolumeKeys;
+        pageCbs.openPage = [this, alive = m_alive](UITransition::Page target) {
+            if (!alive || !*alive) return;
+            if (m_callbacks.dispatchUI)
+            {
+                m_callbacks.dispatchUI({ UITransition::Kind::Open, { target } });
+            }
+        };
+        m_ioPage = std::make_unique<UIP4AudioIOPage>(m_state, m_themeRuntime, std::move(pageCbs));
+        m_ioPageHost.Children().Append(m_ioPage->Root());
+    }
+    contentOuter.Children().Append(m_ioPageHost);
+
     m_themePageHost = StackPanel();
     m_themePageHost.Orientation(Orientation::Vertical);
     m_themePageHost.Spacing(14.0);
     m_themePageHost.Visibility(Visibility::Collapsed);
     contentOuter.Children().Append(m_themePageHost);
+
+    // P4c M7: Startup, Keys, Permissions, Updates, Logs pages (Batch 7)
+    m_startupPageHost = StackPanel();
+    m_startupPageHost.Orientation(Orientation::Vertical);
+    m_startupPageHost.Spacing(14.0);
+    m_startupPageHost.Visibility(Visibility::Collapsed);
+    {
+        UIP4StartupPage::Callbacks pageCbs{};
+        pageCbs.postCommand = m_callbacks.postCommand;
+        m_startupPage = std::make_unique<UIP4StartupPage>(m_state, m_themeRuntime, std::move(pageCbs));
+        m_startupPageHost.Children().Append(m_startupPage->Root());
+    }
+    contentOuter.Children().Append(m_startupPageHost);
+
+    m_keysPageHost = StackPanel();
+    m_keysPageHost.Orientation(Orientation::Vertical);
+    m_keysPageHost.Spacing(14.0);
+    m_keysPageHost.Visibility(Visibility::Collapsed);
+    {
+        UIP4KeysPage::Callbacks pageCbs{};
+        pageCbs.postCommand = m_callbacks.postCommand;
+        pageCbs.openPage = [this, alive = m_alive](UITransition::Page target) {
+            if (!alive || !*alive) return;
+            if (m_callbacks.dispatchUI)
+            {
+                m_callbacks.dispatchUI({ UITransition::Kind::Open, { target } });
+            }
+        };
+        pageCbs.ownerHwndProvider = [this, alive = m_alive]() -> HWND {
+            if (!alive || !*alive) return nullptr;
+            return m_hwnd;
+        };
+        m_keysPage = std::make_unique<UIP4KeysPage>(m_state, m_themeRuntime, std::move(pageCbs));
+        m_keysPageHost.Children().Append(m_keysPage->Root());
+    }
+    contentOuter.Children().Append(m_keysPageHost);
+
+    m_permissionsPageHost = StackPanel();
+    m_permissionsPageHost.Orientation(Orientation::Vertical);
+    m_permissionsPageHost.Spacing(14.0);
+    m_permissionsPageHost.Visibility(Visibility::Collapsed);
+    {
+        UIP4PermissionsPage::Callbacks pageCbs{};
+        pageCbs.postCommand = m_callbacks.postCommand;
+        pageCbs.openPage = [this, alive = m_alive](UITransition::Page target) {
+            if (!alive || !*alive) return;
+            if (m_callbacks.dispatchUI)
+            {
+                m_callbacks.dispatchUI({ UITransition::Kind::Open, { target } });
+            }
+        };
+        m_permissionsPage = std::make_unique<UIP4PermissionsPage>(m_state, m_themeRuntime, std::move(pageCbs));
+        m_permissionsPageHost.Children().Append(m_permissionsPage->Root());
+    }
+    contentOuter.Children().Append(m_permissionsPageHost);
+
+    m_updatesPageHost = StackPanel();
+    m_updatesPageHost.Orientation(Orientation::Vertical);
+    m_updatesPageHost.Spacing(14.0);
+    m_updatesPageHost.Visibility(Visibility::Collapsed);
+    {
+        UIP4UpdatesPage::Callbacks pageCbs{};
+        pageCbs.onExitForUpgrade = m_callbacks.onExitForUpgrade;
+        m_updatesPage = std::make_unique<UIP4UpdatesPage>(m_state, m_themeRuntime, std::move(pageCbs));
+        m_updatesPageHost.Children().Append(m_updatesPage->Root());
+    }
+    contentOuter.Children().Append(m_updatesPageHost);
+
+    m_logsPageHost = StackPanel();
+    m_logsPageHost.Orientation(Orientation::Vertical);
+    m_logsPageHost.Spacing(14.0);
+    m_logsPageHost.Visibility(Visibility::Collapsed);
+    {
+        UIP4LogsPage::Callbacks pageCbs{};
+        pageCbs.postCommand = m_callbacks.postCommand;
+        pageCbs.openPage = [this, alive = m_alive](UITransition::Page target) {
+            if (!alive || !*alive) return;
+            if (m_callbacks.dispatchUI)
+            {
+                m_callbacks.dispatchUI({ UITransition::Kind::Open, { target } });
+            }
+        };
+        pageCbs.ownerHwndProvider = [this, alive = m_alive]() -> HWND {
+            if (!alive || !*alive) return nullptr;
+            return m_hwnd;
+        };
+        m_logsPage = std::make_unique<UIP4LogsPage>(m_state, m_themeRuntime, std::move(pageCbs));
+        m_logsPageHost.Children().Append(m_logsPage->Root());
+    }
+    contentOuter.Children().Append(m_logsPageHost);
 
     contentScroll.Content(contentOuter);
     bodySplit.Children().Append(contentScroll);
@@ -531,6 +670,7 @@ void UIP3ControlCenterWindow::BuildUi()
                 m_callbacks.postCommand(TrayProtocol::Command::ReclaimKvmCursor, 0);
             }
             if (m_kvmPage) m_kvmPage->MarkEmergencyReclaimed();
+            if (m_keysPage) m_keysPage->CancelRecordingIfActive();
             args.Handled(true);
             return;
         }
@@ -540,6 +680,16 @@ void UIP3ControlCenterWindow::BuildUi()
             if (!isAutoRepeat)
             {
                 m_kvmPage->CancelRecording();
+            }
+            args.Handled(true);
+            return;
+        }
+
+        if (m_keysPage && m_keysPage->IsRecording())
+        {
+            if (!isAutoRepeat)
+            {
+                m_keysPage->CancelRecordingIfActive();
             }
             args.Handled(true);
             return;
@@ -652,6 +802,13 @@ void UIP3ControlCenterWindow::ApplyThemeVisuals()
     if (m_kvmPage) m_kvmPage->ApplyThemeVisuals();
     if (m_clipPage) m_clipPage->ApplyThemeVisuals();
     if (m_filesPage) m_filesPage->ApplyThemeVisuals();
+    if (m_audioPage) m_audioPage->ApplyThemeVisuals();
+    if (m_ioPage) m_ioPage->ApplyThemeVisuals();
+    if (m_startupPage) m_startupPage->ApplyThemeVisuals();
+    if (m_keysPage) m_keysPage->ApplyThemeVisuals();
+    if (m_permissionsPage) m_permissionsPage->ApplyThemeVisuals();
+    if (m_updatesPage) m_updatesPage->ApplyThemeVisuals();
+    if (m_logsPage) m_logsPage->ApplyThemeVisuals();
     if (m_homeCanvas) m_homeCanvas->ApplyThemeVisuals();
 
     m_lastThemeSequence = snap.sequence;
@@ -804,6 +961,14 @@ void UIP3ControlCenterWindow::SwitchVisiblePage(UITransition::Page page, bool fo
         {
             m_kvmPage->CancelRecording();
         }
+        else if (m_lastVisiblePage == UITransition::Page::Audio && m_audioPage)
+        {
+            m_audioPage->CancelActiveInteractions();
+        }
+        else if (m_lastVisiblePage == UITransition::Page::Keys && m_keysPage)
+        {
+            m_keysPage->CancelRecordingIfActive();
+        }
         else if (m_lastVisiblePage == UITransition::Page::Home && m_homeCanvas)
         {
             m_homeCanvas->CancelInteraction();
@@ -839,9 +1004,37 @@ void UIP3ControlCenterWindow::SwitchVisiblePage(UITransition::Page page, bool fo
     {
         m_filesPageHost.Visibility(page == UITransition::Page::Files ? Visibility::Visible : Visibility::Collapsed);
     }
+    if (m_audioPageHost)
+    {
+        m_audioPageHost.Visibility(page == UITransition::Page::Audio ? Visibility::Visible : Visibility::Collapsed);
+    }
+    if (m_ioPageHost)
+    {
+        m_ioPageHost.Visibility(page == UITransition::Page::IO ? Visibility::Visible : Visibility::Collapsed);
+    }
     if (m_themePageHost)
     {
         m_themePageHost.Visibility(page == UITransition::Page::Theme ? Visibility::Visible : Visibility::Collapsed);
+    }
+    if (m_startupPageHost)
+    {
+        m_startupPageHost.Visibility(page == UITransition::Page::Startup ? Visibility::Visible : Visibility::Collapsed);
+    }
+    if (m_keysPageHost)
+    {
+        m_keysPageHost.Visibility(page == UITransition::Page::Keys ? Visibility::Visible : Visibility::Collapsed);
+    }
+    if (m_permissionsPageHost)
+    {
+        m_permissionsPageHost.Visibility(page == UITransition::Page::Permissions ? Visibility::Visible : Visibility::Collapsed);
+    }
+    if (m_updatesPageHost)
+    {
+        m_updatesPageHost.Visibility(page == UITransition::Page::Updates ? Visibility::Visible : Visibility::Collapsed);
+    }
+    if (m_logsPageHost)
+    {
+        m_logsPageHost.Visibility(page == UITransition::Page::Logs ? Visibility::Visible : Visibility::Collapsed);
     }
 
     if (page == UITransition::Page::Home)
@@ -899,6 +1092,20 @@ void UIP3ControlCenterWindow::SwitchVisiblePage(UITransition::Page page, bool fo
             m_filesPage->Present(forceRebuild);
         }
     }
+    else if (page == UITransition::Page::Audio)
+    {
+        if (m_audioPage)
+        {
+            m_audioPage->Present(forceRebuild);
+        }
+    }
+    else if (page == UITransition::Page::IO)
+    {
+        if (m_ioPage)
+        {
+            m_ioPage->Present(forceRebuild);
+        }
+    }
     else if (page == UITransition::Page::Theme)
     {
         std::wstring const sig = BuildThemeSignature() + L"|" + std::to_wstring(m_themeRuntime.Snapshot().sequence);
@@ -906,6 +1113,41 @@ void UIP3ControlCenterWindow::SwitchVisiblePage(UITransition::Page page, bool fo
         {
             m_lastThemePageSig = sig;
             RebuildThemePage();
+        }
+    }
+    else if (page == UITransition::Page::Startup)
+    {
+        if (m_startupPage)
+        {
+            m_startupPage->Present(forceRebuild);
+        }
+    }
+    else if (page == UITransition::Page::Keys)
+    {
+        if (m_keysPage)
+        {
+            m_keysPage->Present(forceRebuild);
+        }
+    }
+    else if (page == UITransition::Page::Permissions)
+    {
+        if (m_permissionsPage)
+        {
+            m_permissionsPage->Present(forceRebuild);
+        }
+    }
+    else if (page == UITransition::Page::Updates)
+    {
+        if (m_updatesPage)
+        {
+            m_updatesPage->Present(forceRebuild);
+        }
+    }
+    else if (page == UITransition::Page::Logs)
+    {
+        if (m_logsPage)
+        {
+            m_logsPage->Present(forceRebuild);
         }
     }
 }
@@ -1382,6 +1624,8 @@ void UIP3ControlCenterWindow::CancelActiveInteractions()
     if (m_layoutPage) m_layoutPage->CancelTransientInteractions();
     if (m_peerPage) m_peerPage->CancelActiveConfirmation();
     if (m_kvmPage) m_kvmPage->CancelRecording();
+    if (m_audioPage) m_audioPage->CancelActiveInteractions();
+    if (m_keysPage) m_keysPage->CancelRecordingIfActive();
     if (m_homeCanvas) m_homeCanvas->CancelInteraction();
     if (m_brightnessFlow.IsDragging())
     {
@@ -1396,6 +1640,8 @@ bool UIP3ControlCenterWindow::HasActiveInteraction() const
         || (m_layoutPage && m_layoutPage->HasActiveInteraction())
         || (m_peerPage && m_peerPage->HasActiveConfirmation())
         || (m_kvmPage && m_kvmPage->IsRecordingHotkey())
+        || (m_audioPage && m_audioPage->HasActiveInteraction())
+        || (m_keysPage && m_keysPage->IsRecording())
         || (m_homeCanvas && m_homeCanvas->IsInteracting());
 }
 

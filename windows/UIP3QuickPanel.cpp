@@ -155,6 +155,11 @@ UIP3QuickPanel::~UIP3QuickPanel()
     if (m_alive) *m_alive = false;
     try
     {
+        m_audioDeck.reset();
+    }
+    catch (...) {}
+    try
+    {
         if (m_root && m_previewKeyDownToken.value)
         {
             m_root.PreviewKeyDown(m_previewKeyDownToken);
@@ -501,7 +506,8 @@ void UIP3QuickPanel::BuildUi()
 
         UIP3Shell::EscContext ctx{};
         ctx.calibrationActive = m_state.screenCalibrationActive;
-        ctx.inAppTransientActive = m_brightnessFlow.IsDragging();
+        ctx.inAppTransientActive = m_brightnessFlow.IsDragging()
+            || (m_audioDeck && m_audioDeck->HasActiveInteraction());
         ctx.quickPanelOrContextMenuOpen = IsVisible();
         ctx.platform = UIP3Shell::EscPlatform::Windows;
 
@@ -517,6 +523,7 @@ void UIP3QuickPanel::BuildUi()
             break;
         case UIP3Shell::EscAction::CancelInAppTransientOperation:
             CancelActiveBrightnessDrag();
+            if (m_audioDeck) m_audioDeck->CancelActiveInteractions();
             args.Handled(true);
             break;
         case UIP3Shell::EscAction::DismissQuickPanelOrContextMenu:
@@ -1224,7 +1231,42 @@ void UIP3QuickPanel::BuildSynergyTab()
 
 void UIP3QuickPanel::BuildAudioTab()
 {
+    bool const audioEnabled = m_callbacks.isAudioBatchEnabled && m_callbacks.isAudioBatchEnabled();
+    if (audioEnabled)
+    {
+        if (!m_audioDeck)
+        {
+            UIP4AudioDeckView::Callbacks dCbs{};
+            dCbs.sendAudioCommand = m_callbacks.sendAudioCommand;
+            dCbs.postCommand = m_callbacks.postCommand;
+            dCbs.openPage = [this, alive = m_alive](UITransition::Page target) {
+                if (!alive || !*alive) return;
+                HidePanel();
+                if (m_callbacks.openControlCenterRoute)
+                {
+                    m_callbacks.openControlCenterRoute({ target }, true);
+                }
+            };
+            dCbs.onLayoutChanged = [this, alive = m_alive] {
+                if (!alive || !*alive) return;
+                ResizeToFitContent();
+                PositionPanel();
+            };
+            m_audioDeck = std::make_unique<UIP4AudioDeckView>(
+                m_state, m_themeRuntime, "quick-panel", /*compactMode=*/true, std::move(dCbs));
+        }
+        if (!m_audioDeckMounted)
+        {
+            m_audioTabHost.Children().Clear();
+            m_audioTabHost.Children().Append(m_audioDeck->Root());
+            m_audioDeckMounted = true;
+        }
+        m_audioDeck->Present(false);
+        return;
+    }
+
     auto const& snap = m_themeRuntime.Snapshot();
+    m_audioDeckMounted = false;
     m_audioTabHost.Children().Clear();
     m_summaryGroups.clear();
     m_summaryButtons.clear();
@@ -1322,6 +1364,7 @@ void UIP3QuickPanel::ApplyThemeVisuals()
     m_brightnessSlider.ApplySnapshot(snap);
     if (m_calibrationBtn) m_calibrationBtn->ApplySnapshot(snap);
     if (m_quitBtn) m_quitBtn->ApplySnapshot(snap);
+    if (m_audioDeck) m_audioDeck->ApplyThemeVisuals();
     ApplyM1Theme();
 
     m_lastThemeSequence = snap.sequence;
@@ -1698,6 +1741,15 @@ void UIP3QuickPanel::RebuildActiveTabContent(bool force)
         return;
     }
 
+    if (tab == UIP3Shell::QuickTab::Audio
+        && m_callbacks.isAudioBatchEnabled
+        && m_callbacks.isAudioBatchEnabled())
+    {
+        BuildAudioTab();
+        if (force && m_audioDeck) m_audioDeck->Present(true);
+        return;
+    }
+
     std::wstring const sumSig = BuildTabContentSignature() + L"|" + std::to_wstring(snap.sequence);
     if (!force && sumSig == m_lastSummarySig) return;
     m_lastSummarySig = sumSig;
@@ -1839,6 +1891,11 @@ std::wstring UIP3QuickPanel::BuildTabContentSignature() const
         + L"|" + std::to_wstring(m_state.transferCount)
         + L"|" + std::to_wstring(m_state.transferPercent)
         + L"|" + std::to_wstring(m_state.audioOutputCount)
+        + L"|" + std::to_wstring(m_state.audioHostCount)
+        + L"|" + std::to_wstring(m_state.audioMicCount)
+        + L"|" + std::to_wstring(m_state.showAudioMixerInPanel ? 1 : 0)
+        + L"|" + std::to_wstring(m_state.audioRouterExpanded ? 1 : 0)
+        + L"|" + std::to_wstring(static_cast<int>(m_state.audioViewMode))
         + L"|" + UITransition::Text(m_state.audioOutputName)
         + L"|" + std::to_wstring(m_state.autoSpeakerAecEnabled ? 1 : 0)
         + L"|" + std::to_wstring(m_state.aecCurrentlyActive ? 1 : 0);
@@ -2055,6 +2112,7 @@ void UIP3QuickPanel::HidePanel()
     if (!m_appWindow) return;
     CancelActiveBrightnessDrag();
     CancelM1Drags();
+    if (m_audioDeck) m_audioDeck->CancelActiveInteractions();
     m_session.Close();
     if (m_appWindow.IsVisible())
     {
@@ -2372,10 +2430,12 @@ void UIP3QuickPanel::SyncM1Modules(bool force)
         }
     }
 
-    // --- Display-02: contrast + monitor volume (D05 hidden when the audio mixer card is visible) ---
+    // --- Display-02: contrast + monitor volume (A01 <-> D05 mutual exclusion: hiding audio card restores D05) ---
     bool const awake = proj.externalBrightness.online && !proj.externalBrightness.sleeping;
     bool const showContrast = externalSelected && proj.contrast.visible();
-    bool const showVolume = externalSelected && proj.volume.visibleInQuickPanel;
+    bool const showVolume = externalSelected
+        && UIP4AudioSettings::AudioDeckVisibilityPolicy::ShouldShowDisplayHardwareVolume(
+            m_state.showAudioMixerInPanel, proj.volume.supported);
     if (m_adjustGroup)
     {
         m_adjustGroup->Root().Visibility((showContrast || showVolume) ? Visibility::Visible : Visibility::Collapsed);

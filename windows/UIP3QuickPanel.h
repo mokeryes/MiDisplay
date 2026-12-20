@@ -16,6 +16,8 @@
 #include "UIBaseComponents.h"
 #include "UIP3ShellModel.h"
 #include "UIP3ThemeRuntime.h"
+#include "UIP4AudioPage.h"
+#include "UIP4AudioSettingsModel.h"
 #include "UIP4DisplayLayoutModel.h"
 #include "UIP4LinkKvmTransferModel.h"
 #include "UITransition.h"
@@ -43,6 +45,9 @@ public:
             std::wstring const& peerHostId,
             uint64_t hostGeneration)> performTransferAction;
         std::function<bool()> getKvmEmergencyReclaimed;
+        // P4c M6: Audio routing deck command dispatch (AudioMixerCommandId=4) & Batch 6 gate.
+        std::function<bool(TrayProtocol::AudioMixerCommandPayload const&)> sendAudioCommand;
+        std::function<bool()> isAudioBatchEnabled;
     };
 
     UIP3QuickPanel(
@@ -220,6 +225,8 @@ private:
     // Synergy & Audio hosts + owned widget handles (keeps weak_ptr handlers alive)
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_synergyTabHost{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_audioTabHost{ nullptr };
+    std::unique_ptr<UIP4AudioDeckView> m_audioDeck;
+    bool m_audioDeckMounted{ false };
     std::vector<UIBase::Base01Group> m_summaryGroups;
     std::vector<UIBase::Base02Button> m_summaryButtons;
     std::vector<UIBase::Base03SettingsRow> m_summaryRows;
