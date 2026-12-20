@@ -763,6 +763,7 @@ dependencies = [
  "cargo_metadata",
  "midisplay-audio",
  "midisplay-clock",
+ "midisplay-display-sync",
  "midisplay-ffi-c",
  "midisplay-net",
  "midisplay-proto",
