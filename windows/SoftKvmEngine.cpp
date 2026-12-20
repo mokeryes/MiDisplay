@@ -1040,6 +1040,174 @@ namespace SoftKvm
         std::atomic<bool> atomicServiceHookRelayActive{ false };
         std::atomic<bool> atomicUipiBlockedHint{ false };
 
+        // Phase 3 Rust core-rs 协同引擎后端（默认 RustCoreV3；初始化失败或开关切换时自动回退 Legacy）
+        std::atomic<bool> persistedV3Enabled{ true };
+        std::atomic<MiDisplay::Synergy::KvmEngineBackend> activeBackend{ MiDisplay::Synergy::KvmEngineBackend::Legacy };
+        MiDisplay::Synergy::RustSynergyBridge rustBridge;
+        std::mutex rustDdcCbMutex;
+        MiDisplay::Synergy::RustSynergyBridge::DdcExecuteFn rustDdcCb;
+
+        bool IsRustCoreActive() const noexcept
+        {
+            return activeBackend.load(std::memory_order_acquire) == MiDisplay::Synergy::KvmEngineBackend::RustCoreV3
+                && rustBridge.IsInitialized();
+        }
+
+        void DrainRustInjectBatchToQueue()
+        {
+            if (!IsRustCoreActive())
+            {
+                return;
+            }
+            std::vector<MdInjectEvent> events;
+            if (!rustBridge.PopInjectBatch(events, 128u) || events.empty())
+            {
+                return;
+            }
+            uint64_t const nowUs = MonotonicNowUs();
+            std::vector<PendingInjectOp> ops;
+            ops.reserve(events.size());
+            for (auto const& ev : events)
+            {
+                PendingInjectOp op{};
+                op.sessionId = 0u;
+                op.enqueueUs = nowUs;
+                switch (ev.kind)
+                {
+                case MiDisplay::Synergy::kInjectKindMoveRel:
+                    op.kind = PendingInjectKind::MouseMoveRelative;
+                    op.x = ev.param1;
+                    op.y = ev.param2;
+                    ops.push_back(op);
+                    break;
+                case MiDisplay::Synergy::kInjectKindMoveAbsWarp:
+                    op.kind = PendingInjectKind::WarpAbsolute;
+                    op.x = ev.param1;
+                    op.y = ev.param2;
+                    ops.push_back(op);
+                    break;
+                case MiDisplay::Synergy::kInjectKindMouseBtn:
+                    op.kind = PendingInjectKind::MouseButton;
+                    op.code = ev.hid_usage;
+                    op.down = (ev.param1 != 0);
+                    ops.push_back(op);
+                    break;
+                case MiDisplay::Synergy::kInjectKindWheel:
+                    op.kind = PendingInjectKind::MouseWheel;
+                    op.x = ev.param1;
+                    op.y = ev.param2;
+                    ops.push_back(op);
+                    break;
+                case MiDisplay::Synergy::kInjectKindKeyHid:
+                    op.kind = PendingInjectKind::KeyHid;
+                    op.code = ev.hid_usage;
+                    op.down = (ev.param1 != 0);
+                    ops.push_back(op);
+                    break;
+                default:
+                    break;
+                }
+            }
+            if (!ops.empty())
+            {
+                EnqueueRemoteInjectBatch(ops);
+            }
+        }
+
+        void FeedRelayedHookEventToRust(
+            MiDisplay::InputService::HookEvent const& ev,
+            int64_t eventMonoUs)
+        {
+            using namespace MiDisplay::InputService;
+            using namespace MiDisplay::Synergy;
+            if (!IsRustCoreActive())
+            {
+                return;
+            }
+            uint32_t baseFlags = 0u;
+            if (static_cast<DesktopKind>(atomicServiceDesktopKind.load(std::memory_order_acquire)) == DesktopKind::Winlogon)
+            {
+                baseFlags |= kLocalHidFlagElevatedDesktop;
+            }
+
+            MdLocalHidEvent hidEv{};
+            hidEv.actor_kind = static_cast<uint8_t>(MD_ACTOR_HUMAN);
+            hidEv.flags = baseFlags;
+            hidEv.host_mono_us = eventMonoUs;
+
+            switch (ev.kind)
+            {
+            case HookEventKind::EmergencyEscTriggered:
+                (void)rustBridge.SetPoolMode(kPoolModeLocked);
+                return;
+            case HookEventKind::KeyDown:
+            case HookEventKind::KeyUp:
+            {
+                uint16_t const scanCode = static_cast<uint16_t>(ev.dx & 0xFFFF);
+                bool const extended = (ev.flags & kHookKeyFlagExtended) != 0u;
+                auto const hid = Win32ToHid(scanCode, extended, static_cast<uint16_t>(ev.code));
+                if (!hid.has_value())
+                {
+                    return;
+                }
+                hidEv.kind = (ev.kind == HookEventKind::KeyDown) ? kLocalHidKindKeyDown : kLocalHidKindKeyUp;
+                hidEv.hid_usage = *hid;
+                break;
+            }
+            case HookEventKind::MouseMoveAbs:
+                hidEv.kind = kLocalHidKindMouseMoveAbs;
+                hidEv.x = ev.x;
+                hidEv.y = ev.y;
+                hidEv.dx = ev.dx;
+                hidEv.dy = ev.dy;
+                break;
+            case HookEventKind::MouseMoveRel:
+                hidEv.kind = kLocalHidKindMouseMoveRel;
+                hidEv.x = ev.x;
+                hidEv.y = ev.y;
+                hidEv.dx = ev.dx;
+                hidEv.dy = ev.dy;
+                break;
+            case HookEventKind::MouseButton:
+            {
+                uint16_t btn = 0u;
+                bool down = false;
+                if (ev.code >= 1u && ev.code <= 5u)
+                {
+                    btn = static_cast<uint16_t>(ev.code);
+                    down = ((ev.flags & 1u) != 0u) || (ev.flags == 0u && ev.dx != 0);
+                }
+                else
+                {
+                    switch (ev.code)
+                    {
+                    case WM_LBUTTONDOWN: btn = kMouseBtnLeft; down = true; break;
+                    case WM_LBUTTONUP:   btn = kMouseBtnLeft; down = false; break;
+                    case WM_RBUTTONDOWN: btn = kMouseBtnRight; down = true; break;
+                    case WM_RBUTTONUP:   btn = kMouseBtnRight; down = false; break;
+                    case WM_MBUTTONDOWN: btn = kMouseBtnMiddle; down = true; break;
+                    case WM_MBUTTONUP:   btn = kMouseBtnMiddle; down = false; break;
+                    case WM_XBUTTONDOWN: btn = (HIWORD(ev.flags) == XBUTTON2 || ev.dx == 2) ? kMouseBtnForward : kMouseBtnBack; down = true; break;
+                    case WM_XBUTTONUP:   btn = (HIWORD(ev.flags) == XBUTTON2 || ev.dx == 2) ? kMouseBtnForward : kMouseBtnBack; down = false; break;
+                    default: return;
+                    }
+                }
+                hidEv.kind = kLocalHidKindMouseBtn;
+                hidEv.hid_usage = btn;
+                hidEv.x = down ? 1 : 0;
+                break;
+            }
+            case HookEventKind::MouseWheel:
+                hidEv.kind = kLocalHidKindWheel;
+                hidEv.x = ev.dx;
+                hidEv.y = ev.dy;
+                break;
+            default:
+                return;
+            }
+            (void)rustBridge.OnLocalHidEvent(hidEv);
+        }
+
         // 叶子锁 serviceStatusMutex：缓存最新服务状态，绝不在持锁期间调任何外部回调或取 stateMutex
         mutable std::mutex serviceStatusMutex;
         InputServiceStatus cachedServiceStatus{};
@@ -1334,6 +1502,46 @@ namespace SoftKvm
                 + " attached=" + (dc.desktopAttached ? "1" : "0")
                 + " sessionLocked=" + (dc.sessionLocked ? "1" : "0"),
                 MiDisplay::LogCategory::Input);
+
+            if (IsRustCoreActive())
+            {
+                using namespace MiDisplay::InputService;
+                using namespace MiDisplay::Synergy;
+                uint8_t boundary = kBoundaryCleared;
+                std::string_view detail = "default_desktop";
+                switch (dc.desktopKind)
+                {
+                case DesktopKind::Winlogon:
+                    boundary = kBoundaryWinlogon;
+                    detail = "winlogon_desktop";
+                    break;
+                case DesktopKind::ScreenSaver:
+                    boundary = kBoundaryScreenSaver;
+                    detail = "screensaver_desktop";
+                    break;
+                case DesktopKind::Default:
+                case DesktopKind::Other:
+                    if (dc.sessionLocked)
+                    {
+                        boundary = kBoundarySessionLocked;
+                        detail = "session_locked";
+                    }
+                    break;
+                case DesktopKind::Unknown:
+                default:
+                    if (dc.sessionLocked)
+                    {
+                        boundary = kBoundarySessionLocked;
+                        detail = "session_locked";
+                    }
+                    else
+                    {
+                        return;
+                    }
+                    break;
+                }
+                (void)rustBridge.NotifySensitiveBoundary(boundary, detail, NowHostMonoUs());
+            }
         }
 
         // 由 InputServiceClient IO 线程调用（严禁获取 stateMutex，队列有界防积压）
@@ -5774,6 +5982,18 @@ namespace SoftKvm
             bool shouldArmMergeTimer = false;
             bool policyMayHaveChanged = false;
 
+            // Phase 3 Rust core-rs 协同引擎：在获取 stateMutex 之前先喂入本地钩子事件（避免与 on_inject_ready 形成锁环）
+            if (IsRustCoreActive())
+            {
+                for (auto const& entry : batch)
+                {
+                    int64_t const rustMonoUs = entry.microsecondTimestamps
+                        ? static_cast<int64_t>(entry.event.timestampMs)
+                        : MiDisplay::Synergy::NowHostMonoUs();
+                    FeedRelayedHookEventToRust(entry.event, rustMonoUs);
+                }
+            }
+
             {
                 std::lock_guard<std::mutex> lock(stateMutex);
                 KvmState const initialState = sm.State();
@@ -7925,6 +8145,54 @@ namespace SoftKvm
         }
         m_impl->running.store(true);
         m_impl->injectStop.store(false, std::memory_order_release);
+
+        // Phase 3：解析 KVM 引擎后端（默认 RustCoreV3，支持 MIDISPLAY_KVM_BACKEND 与持久化开关回退 Legacy）
+        {
+            using namespace MiDisplay::Synergy;
+            KvmEngineBackend const requested =
+                ResolveKvmEngineBackendFromEnv(m_impl->persistedV3Enabled.load(std::memory_order_acquire));
+            if (requested == KvmEngineBackend::RustCoreV3)
+            {
+                m_impl->rustBridge.SetInjectReadyCallback([impl = m_impl.get()]() {
+                    impl->DrainRustInjectBatchToQueue();
+                });
+                {
+                    std::lock_guard<std::mutex> clk(m_impl->rustDdcCbMutex);
+                    m_impl->rustBridge.SetDdcExecuteCallback(m_impl->rustDdcCb);
+                }
+                std::string bridgeHostId;
+                {
+                    std::lock_guard<std::mutex> lk(m_impl->stateMutex);
+                    bridgeHostId = m_impl->localHostId;
+                }
+                if (m_impl->rustBridge.Initialize(bridgeHostId, "MiDisplay-Windows", "windows"))
+                {
+                    m_impl->activeBackend.store(KvmEngineBackend::RustCoreV3, std::memory_order_release);
+                    MiDisplay::AppLogger::Shared().Info(
+                        "[KVM] RustCoreV3 backend initialized (hostId=" + m_impl->rustBridge.LocalHostId() + ")",
+                        MiDisplay::LogCategory::Input);
+                }
+                else
+                {
+                    m_impl->rustBridge.SetInjectReadyCallback({});
+                    m_impl->rustBridge.Shutdown();
+                    m_impl->activeBackend.store(KvmEngineBackend::Legacy, std::memory_order_release);
+                    MiDisplay::AppLogger::Shared().Warn(
+                        "[KVM] RustCoreV3 initialization failed; gracefully falling back to Legacy backend",
+                        MiDisplay::LogCategory::Input);
+                }
+            }
+            else
+            {
+                m_impl->rustBridge.SetInjectReadyCallback({});
+                m_impl->rustBridge.Shutdown();
+                m_impl->activeBackend.store(KvmEngineBackend::Legacy, std::memory_order_release);
+                MiDisplay::AppLogger::Shared().Info(
+                    "[KVM] Using Legacy backend (per config or MIDISPLAY_KVM_BACKEND override)",
+                    MiDisplay::LogCategory::Input);
+            }
+        }
+
         m_impl->dragMonitor.Start(
             [impl = m_impl.get()](LocalDragCandidateIndex const& candidate) {
                 {
@@ -8077,6 +8345,12 @@ namespace SoftKvm
             m_impl->workerThread.join();
         }
         m_impl->workerThreadId = 0;
+
+        // 停止 RustSynergyBridge（hookThread 已停止，无新钩子事件进入；清理回调后销毁运行时）
+        m_impl->rustBridge.SetInjectReadyCallback({});
+        m_impl->rustBridge.SetDdcExecuteCallback({});
+        m_impl->rustBridge.Shutdown();
+        m_impl->activeBackend.store(MiDisplay::Synergy::KvmEngineBackend::Legacy, std::memory_order_release);
 
         // 安全退出顺序：hookThread 已先卸钩子（上方 join）→ 再停 injectThread（设停止标志 + notify_all + join，
         // 退出前冲刷 sessionId == 0 粘键释放）→ 最后原子解锁光标。
@@ -9400,6 +9674,45 @@ namespace SoftKvm
             m_impl->callbacks.onInputServiceStatusChanged(st);
         }
     }
+
+    void Engine::SetBackendPreference(bool persistedV3Enabled) noexcept
+    {
+        if (!m_impl) return;
+        m_impl->persistedV3Enabled.store(persistedV3Enabled, std::memory_order_release);
+        if (m_impl->IsRustCoreActive())
+        {
+            auto const resolved = MiDisplay::Synergy::ResolveKvmEngineBackendFromEnv(persistedV3Enabled);
+            (void)m_impl->rustBridge.SetEngineV3Enabled(resolved == MiDisplay::Synergy::KvmEngineBackend::RustCoreV3);
+        }
+    }
+
+    MiDisplay::Synergy::KvmEngineBackend Engine::ActiveBackend() const noexcept
+    {
+        if (!m_impl) return MiDisplay::Synergy::KvmEngineBackend::Legacy;
+        return m_impl->activeBackend.load(std::memory_order_acquire);
+    }
+
+    MiDisplay::Synergy::RustSynergyBridge* Engine::SynergyBridge() noexcept
+    {
+        if (!m_impl) return nullptr;
+        return &m_impl->rustBridge;
+    }
+
+    MiDisplay::Synergy::RustSynergyBridge const* Engine::SynergyBridge() const noexcept
+    {
+        if (!m_impl) return nullptr;
+        return &m_impl->rustBridge;
+    }
+
+    void Engine::SetRustDdcExecuteCallback(MiDisplay::Synergy::RustSynergyBridge::DdcExecuteFn cb)
+    {
+        if (!m_impl) return;
+        {
+            std::lock_guard<std::mutex> lk(m_impl->rustDdcCbMutex);
+            m_impl->rustDdcCb = cb;
+        }
+        m_impl->rustBridge.SetDdcExecuteCallback(std::move(cb));
+    }
 } // namespace SoftKvm
 
 #else
@@ -9463,6 +9776,11 @@ namespace SoftKvm
     KvmState Engine::CurrentState() const noexcept { return m_impl ? m_impl->state : KvmState::Locked; }
     InputServiceStatus Engine::GetInputServiceStatus() const { return {}; }
     void Engine::RefreshInputServiceConnection() {}
+    void Engine::SetBackendPreference(bool) noexcept {}
+    MiDisplay::Synergy::KvmEngineBackend Engine::ActiveBackend() const noexcept { return MiDisplay::Synergy::KvmEngineBackend::Legacy; }
+    MiDisplay::Synergy::RustSynergyBridge* Engine::SynergyBridge() noexcept { return nullptr; }
+    MiDisplay::Synergy::RustSynergyBridge const* Engine::SynergyBridge() const noexcept { return nullptr; }
+    void Engine::SetRustDdcExecuteCallback(MiDisplay::Synergy::RustSynergyBridge::DdcExecuteFn) {}
 } // namespace SoftKvm
 
 #endif

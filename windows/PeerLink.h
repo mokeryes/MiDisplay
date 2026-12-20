@@ -10,6 +10,7 @@
 #include "ClipboardSyncProtocol.h"
 #include "PeerLayout.h"
 #include "PeerProtocol.h"
+#include "RustSynergyBridge.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -267,6 +268,9 @@ namespace PeerLink
         void SetClockSyncHighRate(bool pooledActive) noexcept;
 
         StateSnapshot GetStateSnapshot() const;
+
+        // Phase 3 Rust core-rs 协同桥接挂载点（非拥有指针；调用方须在销毁 Bridge 前先传入 nullptr 解绑）
+        void AttachSynergyBridge(MiDisplay::Synergy::RustSynergyBridge* bridge) noexcept;
 
     private:
         struct Impl;

@@ -583,6 +583,10 @@ namespace PeerLink
         ControlRttTracker controlRttTracker{ ControlRttTracker::kDefaultCapacity, ControlRttTracker::kDefaultSpikeThresholdMs };
         TransportKind peerTransport{ TransportKind::Unknown };
 
+        // Phase 3 Rust core-rs 协同桥接（非拥有指针；严禁在持 mutex 时调用 Bridge 方法）
+        std::atomic<MiDisplay::Synergy::RustSynergyBridge*> synergyBridge{ nullptr };
+        std::string registeredRustPeerId;
+
         // Symmetric KVM v2 微秒级 0x35 乒乓时钟同步器与高频调度状态
         mutable std::mutex clockSyncMutex;
         PeerProtocol::PeerClockSync clockSync;
@@ -852,6 +856,7 @@ namespace PeerLink
             std::shared_ptr<ActiveChannel> companionBulk;
             std::string failedIp;
             std::string peerHostId;
+            std::string unregRustPeerId;
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 auto& slot = isBulk ? bulkChannel : controlChannel;
@@ -861,6 +866,8 @@ namespace PeerLink
                 failedIp = dropped->peerIp;
                 if (!isBulk)
                 {
+                    unregRustPeerId = std::move(registeredRustPeerId);
+                    registeredRustPeerId.clear();
                     controlRttTracker.Reset();
                     peerTransport = TransportKind::Unknown;
                     peerSupportsSymmetricV2.store(false, std::memory_order_release);
@@ -903,6 +910,13 @@ namespace PeerLink
                 if (!isBulk && dropped->isWired && running.load(std::memory_order_acquire))
                 {
                     LogInfo("PeerLink wired link lost; falling back to the best known wireless endpoint");
+                }
+                if (!isBulk && !unregRustPeerId.empty())
+                {
+                    if (auto* bridge = synergyBridge.load(std::memory_order_acquire))
+                    {
+                        (void)bridge->UnregisterPeer(unregRustPeerId);
+                    }
                 }
                 std::lock_guard<std::mutex> sl(dropped->sendLock);
                 CloseSocketSafe(dropped->sock);
@@ -953,6 +967,9 @@ namespace PeerLink
 
             std::shared_ptr<ActiveChannel> oldChannel;
             std::thread oldThread;
+            std::string prevRustPeerId;
+            std::string newRustPeerId;
+            std::string newRustPeerOs;
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 ch->generation = nextChannelGen++;
@@ -961,6 +978,14 @@ namespace PeerLink
                 slot = ch;
                 if (!isBulk)
                 {
+                    prevRustPeerId = std::move(registeredRustPeerId);
+                    registeredRustPeerId.clear();
+                    if (config.IsPaired() && !config.trustedPeer->peerHostId.empty())
+                    {
+                        newRustPeerId = config.trustedPeer->peerHostId;
+                        newRustPeerOs = config.trustedPeer->peerOs;
+                        registeredRustPeerId = newRustPeerId;
+                    }
                     connecting = false;
                     dialingHostId.clear();
                     dialingIp.clear();
@@ -1005,6 +1030,22 @@ namespace PeerLink
                 + " local=" + ch->localIp + " medium=" + TransportName(ch->localTransport)
                 + (ch->isLinkLocal ? " link-local" : "")
                 + (dialedByUs ? " (outbound)" : " (inbound)"));
+            if (!isBulk)
+            {
+                if (auto* bridge = synergyBridge.load(std::memory_order_acquire))
+                {
+                    if (!prevRustPeerId.empty() && prevRustPeerId != newRustPeerId)
+                    {
+                        (void)bridge->UnregisterPeer(prevRustPeerId);
+                    }
+                    if (!newRustPeerId.empty())
+                    {
+                        (void)bridge->RegisterPeer(
+                            newRustPeerId,
+                            MiDisplay::Synergy::HostOsKindFromTag(newRustPeerOs));
+                    }
+                }
+            }
             NotifyStateChanged();
         }
 
@@ -1276,13 +1317,29 @@ namespace PeerLink
                             {
                                 int64_t const t3 = EpochNowMs();
                                 int64_t const sampleRttMs = (t3 >= pong->echoTsMs) ? (t3 - pong->echoTsMs) : 0;
+                                std::string rttPeerId;
+                                bool rttWired = false;
                                 {
                                     std::lock_guard<std::mutex> lock(mutex);
                                     canonicalClock.RecordSample(pong->echoTsMs, pong->tsMs, t3);
                                     if (controlChannel && controlChannel->generation == ch->generation)
                                     {
                                         controlRttTracker.Record(sampleRttMs);
+                                        rttWired = controlChannel->isWired;
+                                        if (config.IsPaired())
+                                        {
+                                            rttPeerId = config.trustedPeer->peerHostId;
+                                        }
                                         shouldNotify = true;
+                                    }
+                                }
+                                if (!rttPeerId.empty())
+                                {
+                                    if (auto* bridge = synergyBridge.load(std::memory_order_acquire))
+                                    {
+                                        int64_t const clampedMs = std::clamp<int64_t>(sampleRttMs, 0, 60000);
+                                        uint32_t const rttUs = static_cast<uint32_t>(clampedMs * 1000LL);
+                                        (void)bridge->UpdatePeerRtt(rttPeerId, rttUs, rttWired, 0u);
                                     }
                                 }
                             }
@@ -3396,6 +3453,38 @@ namespace PeerLink
         std::lock_guard<std::mutex> lock(m_impl->mutex);
         return m_impl->BuildSnapshotUnlocked();
     }
+
+    void Manager::AttachSynergyBridge(MiDisplay::Synergy::RustSynergyBridge* bridge) noexcept
+    {
+        if (!m_impl) return;
+        MiDisplay::Synergy::RustSynergyBridge* prevBridge =
+            m_impl->synergyBridge.exchange(bridge, std::memory_order_acq_rel);
+        std::string activePeerId;
+        std::string activePeerOs;
+        {
+            std::lock_guard<std::mutex> lock(m_impl->mutex);
+            if (m_impl->controlChannel && m_impl->config.IsPaired())
+            {
+                activePeerId = m_impl->config.trustedPeer->peerHostId;
+                activePeerOs = m_impl->config.trustedPeer->peerOs;
+                m_impl->registeredRustPeerId = (bridge != nullptr) ? activePeerId : std::string{};
+            }
+            else if (bridge == nullptr)
+            {
+                m_impl->registeredRustPeerId.clear();
+            }
+        }
+        if (prevBridge != nullptr && prevBridge != bridge && !activePeerId.empty())
+        {
+            (void)prevBridge->UnregisterPeer(activePeerId);
+        }
+        if (bridge != nullptr && !activePeerId.empty())
+        {
+            (void)bridge->RegisterPeer(
+                activePeerId,
+                MiDisplay::Synergy::HostOsKindFromTag(activePeerOs));
+        }
+    }
 } // namespace PeerLink
 
 #else // Non-Windows host stub
@@ -3452,6 +3541,7 @@ namespace PeerLink
     void Manager::TriggerClockSyncWarmupBurst(int) {}
     void Manager::SetClockSyncHighRate(bool pooledActive) noexcept { m_impl->clockHighRate = pooledActive; }
     StateSnapshot Manager::GetStateSnapshot() const { return m_impl->snapshot; }
+    void Manager::AttachSynergyBridge(MiDisplay::Synergy::RustSynergyBridge*) noexcept {}
 } // namespace PeerLink
 
 #endif
