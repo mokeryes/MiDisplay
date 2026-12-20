@@ -79,7 +79,7 @@ struct UIP4LayoutCalibrationPage: View {
                         title: state.screenCalibration.isActive
                             ? "实屏标尺校准正在进行中"
                             : "实屏标尺校准与安全退出说明",
-                        reason: "校准期间拖动屏幕边缘的亮色光轨滑块即可对齐跨屏接缝；按单次 Esc 仅取消当前未松手的拖拽草稿并安全释放捕获，同时保留此前已提交的接缝对齐坐标。"
+                        reason: "校准期间拖动屏幕边缘的亮色光轨滑块即可对齐跨屏接缝；单次 Esc 放弃未松手的草稿并退出校准，保留已提交坐标。"
                     )
                 }
             }

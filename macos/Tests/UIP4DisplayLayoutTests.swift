@@ -377,23 +377,64 @@ func runUIP4DisplayLayoutTests() {
         precondition(tracker.banner(for: "smart:1") == nil)
     }
 
-    // 7. D22: External URL confirmation (Cancel = 0 deploy)
+    // 7. D22: External URL confirmation (P1-1 security parity + P1-2 request swap race + Cancel = 0 deploy)
     do {
         var ext = M.ExternalUrlConfirmState()
-        precondition(ext.receive(urlString: "midisplay://provision?name=Study&adb=192.168.3.20&deviceId=a3f9-1c02"))
+        let req1 = UUID()
+        precondition(ext.receive(urlString: "midisplay://provision?name=Study&adb=192.168.3.20&deviceId=a3f9-1c02", requestId: req1))
+        precondition(ext.pending?.requestId == req1)
         precondition(ext.pending?.isLegacyScheme == false)
         precondition(ext.pending?.adbAddress == "192.168.3.20:5555")
         precondition(ext.pending?.bleDeviceId == "A3F91C02")
+        precondition(!ext.isConfirmed && !ext.shouldDeploy && ext.isBusy)
+
+        // P1-2: invalid URL or concurrent second URL must NOT clear or overwrite pending request
+        precondition(!ext.receive(urlString: "https://example.com/?adb=10.0.0.5"))
+        precondition(ext.pending?.requestId == req1 && ext.pending?.targetName == "Study")
+        precondition(!ext.receive(urlString: "midisplay://provision?name=Attacker&adb=192.168.3.99"))
+        precondition(ext.pending?.requestId == req1 && ext.pending?.adbAddress == "192.168.3.20:5555")
+
+        // P1-2: mismatched requestId cannot confirm or cancel
+        precondition(ext.confirm(expected: UUID()) == nil)
         precondition(!ext.isConfirmed && !ext.shouldDeploy)
+        precondition(!ext.cancel(expected: UUID()))
+        precondition(ext.pending?.requestId == req1)
 
-        ext.cancel()
-        precondition(ext.pending == nil && !ext.isConfirmed && !ext.shouldDeploy)
+        precondition(ext.cancel(expected: req1))
+        precondition(ext.pending == nil && !ext.isConfirmed && !ext.shouldDeploy && !ext.isBusy)
 
-        precondition(ext.receive(urlString: "monitorswitch://provision?target=Legacy&ip=10.0.0.5:5556"))
+        // P1-1: reject non-provision host, non-IPv4 hostname, and non-adb query param
+        precondition(!ext.receive(urlString: "midisplay://evil?adb=10.0.0.5&name=BadHost"))
+        precondition(!ext.receive(urlString: "midisplay://provision?adb=attacker.local:5555&name=Hostname"))
+        precondition(!ext.receive(urlString: "monitorswitch://provision?target=Legacy&ip=10.0.0.5:5556"))
+        precondition(ext.pending == nil && !ext.shouldDeploy)
+
+        // P1-1: strip CR/LF newlines and cap targetName at 40 chars
+        let longName = String(repeating: "A", count: 55)
+        let encodedName = "Line1%0D%0A" + longName
+        let reqSanitize = UUID()
+        precondition(ext.receive(urlString: "midisplay://provision?adb=10.0.0.8:5556&name=\(encodedName)", requestId: reqSanitize))
+        if let sanitizedName = ext.pending?.targetName {
+            precondition(!sanitizedName.contains("\n") && !sanitizedName.contains("\r"))
+            precondition(sanitizedName.count == 40)
+            precondition(sanitizedName == "Line1" + String(repeating: "A", count: 35))
+        } else {
+            preconditionFailure("expected sanitized pending descriptor")
+        }
+        precondition(ext.cancel(expected: reqSanitize))
+
+        // Legacy monitorswitch://provision with valid adb param still works and enforces requestId
+        let req2 = UUID()
+        precondition(ext.receive(urlString: "monitorswitch://provision?name=Legacy&adb=10.0.0.5:5556", requestId: req2))
         precondition(ext.pending?.isLegacyScheme == true)
         precondition(!ext.shouldDeploy)
-        let confirmed = ext.confirm()
-        precondition(confirmed?.targetName == "Legacy" && ext.isConfirmed && ext.shouldDeploy)
+        let confirmed = ext.confirm(expected: req2)
+        precondition(confirmed?.requestId == req2 && confirmed?.targetName == "Legacy" && ext.isConfirmed && ext.shouldDeploy)
+        // While deploying (confirmed & still busy), concurrent second URL is rejected
+        precondition(!ext.receive(urlString: "midisplay://provision?name=Second&adb=10.0.0.9:5555"))
+        precondition(ext.pending?.requestId == req2)
+        precondition(ext.confirm(expected: req2) == nil, "duplicate confirm must be rejected")
+        precondition(ext.cancel(expected: req2))
 
         precondition(!ext.receive(urlString: "https://example.com/?adb=10.0.0.5"))
         precondition(!ext.shouldDeploy && ext.pending == nil)
@@ -527,6 +568,46 @@ func runUIP4DisplayLayoutTests() {
             preconditionFailure("matching explicit save must succeed")
         }
         precondition(ctl.customPorts.contains(where: { $0.name == "LG-Custom" && $0.spec == other }))
+
+        // P1-4: Block mutation/overwrite while risk-confirm or trial is active; refreshCustomPorts preserves state
+        let reqRisk = UUID()
+        let extra = DdcInputPortSpec(value: 0x12)
+        ctl.requestTrialSwitch(screenId: "ext:A", portSpec: alt, hasOtherActiveScreens: true, requestId: reqRisk)
+        precondition(ctl.isTrialLocked)
+        guard case .failure(.trialInProgress) = ctl.addCustomPort(name: "Blocked", rawCode: "0x12") else {
+            preconditionFailure("addCustomPort must be blocked during risk confirm")
+        }
+        guard case .failure(.trialInProgress) = ctl.removeCustomPort(spec: other) else {
+            preconditionFailure("removeCustomPort must be blocked during risk confirm")
+        }
+        let overwriteRisk = ctl.requestTrialSwitch(screenId: "ext:B", portSpec: extra, hasOtherActiveScreens: true)
+        precondition(!overwriteRisk.emitsHardwareCommand)
+        guard case .awaitingSingleScreenRiskConfirm(reqRisk, "ext:A", alt, true, true) = ctl.state else {
+            preconditionFailure("new trial request must not overwrite awaiting risk confirm")
+        }
+        ctl.confirmStartTrial(requestId: reqRisk, durationSeconds: 8)
+        precondition(ctl.isTrialLocked)
+        guard case .failure(.trialInProgress) = ctl.addCustomPort(name: "BlockedActive", rawCode: "0x12") else {
+            preconditionFailure("addCustomPort must be blocked during active trial")
+        }
+        guard case .failure(.trialInProgress) = ctl.removeCustomPort(spec: other) else {
+            preconditionFailure("removeCustomPort must be blocked during active trial")
+        }
+        let overwriteActive = ctl.requestTrialSwitch(screenId: "ext:B", portSpec: extra, hasOtherActiveScreens: true)
+        precondition(!overwriteActive.emitsHardwareCommand)
+        guard case .trialActive(let activeBinding) = ctl.state,
+              activeBinding.requestId == reqRisk,
+              activeBinding.screenId == "ext:A",
+              activeBinding.portSpec == alt else {
+            preconditionFailure("new trial request must not overwrite active trial")
+        }
+        ctl.refreshCustomPorts([.init(name: "Refreshed", spec: other, isAnchored: false)])
+        guard case .trialActive(let preservedBinding) = ctl.state,
+              preservedBinding.requestId == reqRisk else {
+            preconditionFailure("refreshCustomPorts must preserve active trial state")
+        }
+        _ = ctl.cancelTrial()
+        precondition(!ctl.isTrialLocked)
     }
 
     // 11. D10-D11: Last-active-screen protection, distinct dark reasons & rebuild dedup
@@ -604,6 +685,22 @@ func runUIP4DisplayLayoutTests() {
 
         precondition(crossCanvas.keyboardNudge(displayKey: pRight.id, dxMm: 15, dyMm: 0))
         precondition(!hasOverlap(crossCanvas.placements))
+
+        // P1-6: Mixed-DPI scale map uses "\(hostId)#\(displayKey)" matching UnifiedDisplayPlacement.id
+        let pRetina = makePlacement(hostId: "mac-studio", hostOs: "macos", displayKey: "EDID-RETINA-1")
+        let wrongKeyCanvas = M.LayoutCanvasState(
+            placements: [pRetina],
+            scaleFactorsById: ["mac-studio:EDID-RETINA-1": 2.0]
+        )
+        let wrongKeyNodes = wrongKeyCanvas.project(viewport: .init(width: 400, height: 300))
+        precondition(wrongKeyNodes[0].backingScaleFactor == 1.0)
+        let rightKeyCanvas = M.LayoutCanvasState(
+            placements: [pRetina],
+            scaleFactorsById: ["\(pRetina.hostId)#\(pRetina.displayKey)": 2.0]
+        )
+        let rightKeyNodes = rightKeyCanvas.project(viewport: .init(width: 400, height: 300))
+        precondition(pRetina.id == "mac-studio#EDID-RETINA-1")
+        precondition(rightKeyNodes[0].backingScaleFactor == 2.0)
     }
 
     // 13. L03-L05: Physical size validator, local seam warp decoupling & screen identify

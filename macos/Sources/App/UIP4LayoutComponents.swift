@@ -84,6 +84,8 @@ struct UIP4LayoutCanvasCard: View {
     @State private var activeDragNodeId: String? = nil
     @State private var frozenScale: Double? = nil
     @State private var fineStepMm: Double = 5.0
+    @GestureState private var isDraggingGesture: Bool = false
+    @FocusState private var nudgeFocused: Bool
 
     private var sourcePlacements: [UnifiedDisplayPlacement] {
         state.screenCalibration.liveDraftDisplays
@@ -100,7 +102,7 @@ struct UIP4LayoutCanvasCard: View {
             }
             let displayId = CGDirectDisplayID(num.uint32Value)
             if let info = state.systemDisplays.first(where: { $0.id == displayId }) {
-                map["\(hostId):\(info.stableSettingsKey)"] = Double(screen.backingScaleFactor)
+                map["\(hostId)#\(info.stableSettingsKey)"] = Double(screen.backingScaleFactor)
             }
         }
         return map
@@ -225,6 +227,28 @@ struct UIP4LayoutCanvasCard: View {
                 }
             }
         }
+        .onAppear {
+            guard !isReadOnly else { return }
+            adapter.onCancelLayoutDraft = {
+                cancelAllDrafts()
+            }
+            adapter.layoutDraftActive = (activeDragNodeId != nil || isKeyboardNudgeMode)
+        }
+        .onDisappear {
+            guard !isReadOnly else { return }
+            cancelAllDrafts()
+            adapter.onCancelLayoutDraft = nil
+        }
+        .onChange(of: isDraggingGesture) { dragging in
+            if !dragging && activeDragNodeId != nil {
+                cancelActiveDragSession()
+            }
+        }
+        .onChange(of: sourcePlacements.map(\.id)) { _ in
+            if activeDragNodeId != nil || isKeyboardNudgeMode || interactiveCanvas != nil {
+                cancelAllDrafts()
+            }
+        }
         .onChange(of: sourcePlacements) { _ in
             if activeDragNodeId == nil && !isKeyboardNudgeMode {
                 interactiveCanvas = nil
@@ -304,6 +328,9 @@ struct UIP4LayoutCanvasCard: View {
                     }
                     .gesture(
                         DragGesture(minimumDistance: isReadOnly ? 9999 : 3)
+                            .updating($isDraggingGesture) { _, state, _ in
+                                state = true
+                            }
                             .onChanged { value in
                                 guard !isReadOnly, !isKeyboardNudgeMode else { return }
                                 if activeDragNodeId != node.id {
@@ -312,6 +339,7 @@ struct UIP4LayoutCanvasCard: View {
                                     interactiveCanvas = next
                                     activeDragNodeId = node.id
                                     frozenScale = max(liveScale, 0.01)
+                                    adapter.layoutDraftActive = true
                                     selectNode(node)
                                 }
                                 let safeScale = max(dragScale, 0.01)
@@ -326,6 +354,7 @@ struct UIP4LayoutCanvasCard: View {
                                 let committed = interactiveCanvas?.commitDrag()
                                 activeDragNodeId = nil
                                 frozenScale = nil
+                                adapter.layoutDraftActive = false
                                 if let committed {
                                     adapter.commitCoarseArrangement(committed)
                                 }
@@ -449,6 +478,10 @@ struct UIP4LayoutCanvasCard: View {
                 .strokeBorder(p.focus.opacity(0.65), lineWidth: p.strokeFocus)
         }
         .focusable(true)
+        .focused($nudgeFocused)
+        .onAppear {
+            nudgeFocused = true
+        }
         .onMoveCommand { direction in
             switch direction {
             case .left: nudgeActiveDisplay(dx: -1, dy: 0)
@@ -483,6 +516,10 @@ struct UIP4LayoutCanvasCard: View {
         guard stateCopy.beginDrag(displayKey: targetId) else { return }
         interactiveCanvas = stateCopy
         isKeyboardNudgeMode = true
+        adapter.layoutDraftActive = true
+        DispatchQueue.main.async {
+            nudgeFocused = true
+        }
     }
 
     private func nudgeActiveDisplay(dx: Double, dy: Double) {
@@ -493,7 +530,11 @@ struct UIP4LayoutCanvasCard: View {
     private func commitKeyboardNudgeSession() {
         let committed = interactiveCanvas?.commitDrag()
         isKeyboardNudgeMode = false
+        nudgeFocused = false
         interactiveCanvas = nil
+        if !isReadOnly {
+            adapter.layoutDraftActive = false
+        }
         if let committed {
             adapter.commitCoarseArrangement(committed)
         }
@@ -502,7 +543,33 @@ struct UIP4LayoutCanvasCard: View {
     private func cancelKeyboardNudgeSession() {
         interactiveCanvas?.cancelDrag()
         isKeyboardNudgeMode = false
+        nudgeFocused = false
         interactiveCanvas = nil
+        if !isReadOnly {
+            adapter.layoutDraftActive = false
+        }
+    }
+
+    private func cancelActiveDragSession() {
+        interactiveCanvas?.cancelDrag()
+        activeDragNodeId = nil
+        frozenScale = nil
+        interactiveCanvas = nil
+        if !isReadOnly {
+            adapter.layoutDraftActive = isKeyboardNudgeMode
+        }
+    }
+
+    private func cancelAllDrafts() {
+        interactiveCanvas?.cancelDrag()
+        activeDragNodeId = nil
+        frozenScale = nil
+        isKeyboardNudgeMode = false
+        nudgeFocused = false
+        interactiveCanvas = nil
+        if !isReadOnly {
+            adapter.layoutDraftActive = false
+        }
     }
 
     private func computeViewportScale(

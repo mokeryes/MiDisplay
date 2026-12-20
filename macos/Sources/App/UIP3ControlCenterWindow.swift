@@ -80,16 +80,19 @@ final class UIP3ControlCenterWindowController: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         boundAdapter?.cancelActiveBrightnessDrag(reason: .cancelled)
+        boundAdapter?.cancelLayoutDraft()
         boundState?.onPanelClosed()
         boundState?.applyDockPolicy()
     }
 
     private func handleEscapeKey() {
+        let hasActiveDraft = (boundAdapter?.brightnessFlow.dragLock != nil)
+            || (boundAdapter?.layoutDraftActive == true)
         let target = UIP3Shell.EscPriorityResolver.resolve(
             isCalibrationActive: boundState?.screenCalibration.isActive == true,
             isSystemDialogOrMenuOpen: NSApp.modalWindow != nil,
             isShortcutRecording: false,
-            hasActiveDragOrConfirm: boundAdapter?.brightnessFlow.dragLock != nil,
+            hasActiveDragOrConfirm: hasActiveDraft,
             isQuickPanelOrMenuOpen: MenuBarController.shared?.isPanelVisible == true,
             isControlCenterOpen: isVisible,
             platform: .macOS
@@ -100,6 +103,7 @@ final class UIP3ControlCenterWindowController: NSObject, NSWindowDelegate {
             return
         case .activeDragOrConfirm:
             boundAdapter?.cancelActiveBrightnessDrag(reason: .cancelled)
+            boundAdapter?.cancelLayoutDraft()
         case .quickPanelOrMenu:
             MenuBarController.shared?.closePanel()
         }

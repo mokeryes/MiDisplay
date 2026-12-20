@@ -1715,6 +1715,7 @@ final class ScreenCalibrationOverlayController {
     private var draggingSeamId: String?
 
     init() {
+        Self.liveInstances.removeAll { $0.value == nil }
         Self.liveInstances.append(WeakOverlayBox(self))
         refreshMainDisplayHeight()
         screenParametersObserver = NotificationCenter.default.addObserver(
@@ -1731,6 +1732,9 @@ final class ScreenCalibrationOverlayController {
     deinit {
         if let obs = screenParametersObserver {
             NotificationCenter.default.removeObserver(obs)
+        }
+        Task { @MainActor in
+            Self.liveInstances.removeAll { $0.value == nil }
         }
     }
 
