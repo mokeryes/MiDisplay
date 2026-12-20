@@ -9,16 +9,18 @@ pub mod os_clock;
 pub mod rt;
 pub mod types;
 
-use core::ffi::{c_char, CStr};
+use core::ffi::{c_char, c_void, CStr};
 use midisplay_clock::{ClockReader, MonotonicClockSource};
 use midisplay_proto::{
-    AgentAuthLevel, CapabilityFlags, HostId, MdIntentKind as ProtoIntentKind, PORT_BULK_TCP,
-    PORT_CONTROL_TCP, PORT_DISCOVERY_UDP, PORT_MEDIA_UDP,
+    ActorKind, AgentAuthLevel, CapabilityFlags, HostId, MdIntentKind as ProtoIntentKind,
+    PORT_BULK_TCP, PORT_CONTROL_TCP, PORT_DISCOVERY_UDP, PORT_MEDIA_UDP,
 };
 use midisplay_runtime::{
-    CalibrationPoll, CommitError, CoreRuntime, CoreRuntimeConfig, MdSpscAudioRing, PcmChunkSink,
-    RtEndpointAtomics, RtRenderState, RuntimeError, RuntimeIntent, TimestampedRingAnchor,
-    TransferProtocolMode, TransferSummary, MAX_AUDIO_ENDPOINTS,
+    host_os_kind_from_u8, CalibrationPoll, CommitError, CoreRuntime, CoreRuntimeConfig,
+    DdcExecutor, HidUsage, HookDisposition, InjectEvent, LocalHidEvent, MdSpscAudioRing,
+    PcmChunkSink, RtEndpointAtomics, RtRenderState, RuntimeError, RuntimeIntent,
+    SensitiveBoundaryKind, TimestampedRingAnchor, TransferProtocolMode, TransferSummary,
+    MAX_AUDIO_ENDPOINTS,
 };
 use os_clock::{HostOverrideClock, OsMonotonicClock};
 use std::collections::BTreeMap;
@@ -44,9 +46,48 @@ pub use types::*;
 pub struct MdCoreRuntime {
     runtime: CoreRuntime,
     callbacks: MdCoreCallbacks,
+    shell_vtable: Option<MdShellVTable>,
     render_ctx: Box<MdAudioRenderContext>,
     /// Stable (boxed) capture-ring handles, one per registered endpoint slot.
     capture_rings: Mutex<BTreeMap<u32, Box<MdAudioCaptureRing>>>,
+}
+
+/// Synchronous single-call adapter forwarding `DdcExecutor::set_vcp` into `MdShellVTable.ddc_execute`.
+struct ShellVTableDdcExecutor {
+    user_data: *mut c_void,
+    ddc_execute: extern "C" fn(
+        user_data: *mut c_void,
+        display_key_utf8: *const c_char,
+        vcp_code: u8,
+        value: u16,
+    ) -> i32,
+}
+
+// SAFETY: Constructed on the stack and dropped synchronously before returning from the FFI call.
+unsafe impl Send for ShellVTableDdcExecutor {}
+
+impl DdcExecutor for ShellVTableDdcExecutor {
+    fn set_vcp(&mut self, display_key: &str, vcp_code: u8, value: u16) -> Result<(), String> {
+        let c_key = CString::new(display_key)
+            .map_err(|_| "display_key contains interior NUL byte".to_owned())?;
+        let rc = (self.ddc_execute)(self.user_data, c_key.as_ptr(), vcp_code, value);
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(format!("shell ddc_execute failed with code {rc}"))
+        }
+    }
+}
+
+impl MdCoreRuntime {
+    fn shell_ddc_executor(&self) -> Option<ShellVTableDdcExecutor> {
+        let vt = self.shell_vtable?;
+        let ddc_execute = vt.ddc_execute?;
+        Some(ShellVTableDdcExecutor {
+            user_data: self.callbacks.user_data,
+            ddc_execute,
+        })
+    }
 }
 
 /// Opaque handle to a lock-free audio capture ring.
@@ -102,6 +143,40 @@ fn emit_log(cbs: Option<&MdCoreCallbacks>, level: u8, domain: &str, msg: &str) {
 fn notify_snapshot(cbs: &MdCoreCallbacks, generation: u64) {
     if let Some(cb) = cbs.on_snapshot_changed {
         cb(cbs.user_data, generation);
+    }
+}
+
+fn notify_inject_ready(cbs: &MdCoreCallbacks) {
+    if let Some(cb) = cbs.on_inject_ready {
+        cb(cbs.user_data);
+    }
+}
+
+fn convert_c_local_hid_event(ev: &MdLocalHidEvent) -> LocalHidEvent {
+    LocalHidEvent {
+        kind: ev.kind,
+        actor_kind: ActorKind::from_u8(ev.actor_kind).unwrap_or(ActorKind::Human),
+        hid_usage: HidUsage(ev.hid_usage),
+        x: ev.x,
+        y: ev.y,
+        dx: ev.dx,
+        dy: ev.dy,
+        flags: ev.flags,
+        host_mono_us: ev.host_mono_us,
+    }
+}
+
+fn convert_inject_event_to_c(ev: InjectEvent) -> MdInjectEvent {
+    MdInjectEvent {
+        kind: ev.kind,
+        actor_kind: ev.actor_kind as u8,
+        hid_usage: ev.hid_usage.0,
+        param1: ev.param1,
+        param2: ev.param2,
+        param3: ev.param3,
+        flags: ev.flags,
+        _reserved: 0,
+        actor_id_short: ev.actor_id_short,
     }
 }
 
@@ -250,10 +325,26 @@ pub unsafe extern "C" fn md_core_create(
             Err(e) => return map_runtime_error(&e),
         };
 
+        let shell_vtable = if cbs.shell_vtable.is_null() {
+            None
+        } else {
+            // SAFETY: Non-null `cbs.shell_vtable` points to a caller-provided versioned struct
+            // whose first field `struct_size` indicates its valid byte size for this call.
+            let struct_size = unsafe { (*cbs.shell_vtable).struct_size };
+            if struct_size >= core::mem::size_of::<MdShellVTable>() {
+                // SAFETY: `struct_size >= size_of::<MdShellVTable>()` guarantees the full
+                // `MdShellVTable` is readable; copying by value avoids dangling pointers later.
+                Some(unsafe { *cbs.shell_vtable })
+            } else {
+                None
+            }
+        };
+
         let initial_gen = runtime.snapshot().generation;
         let boxed = Box::new(MdCoreRuntime {
             runtime,
             callbacks: cbs,
+            shell_vtable,
             render_ctx: Box::new(MdAudioRenderContext {
                 slots: rt::RtRenderSlots::new(),
             }),
@@ -568,7 +659,7 @@ pub unsafe extern "C" fn md_audio_render_mix_f32(
     }
 }
 
-/// 1000 Hz KVM hot-path local HID hook (Phase 0 always passes through with zero allocations).
+/// 1000 Hz KVM hot-path local HID hook wired to `SymmetricKvmEngine` + Phase 5 `AgentGate`.
 ///
 /// # Safety
 /// `handle` and `ev`, if non-null, must point to valid live structures for this call.
@@ -585,11 +676,28 @@ pub unsafe extern "C" fn md_kvm_on_local_hid_event(
     ffi_guard!(
         Some(&core.callbacks),
         MdHookDisposition::MdHookPassThrough,
-        { MdHookDisposition::MdHookPassThrough }
+        {
+            // SAFETY: `ev` was checked non-null and is borrowed for the duration of this call.
+            let c_ev = unsafe { &*ev };
+            let local_ev = convert_c_local_hid_event(c_ev);
+            let res = core.runtime.kvm_on_local_hid_event(local_ev);
+            if res.snapshot_changed {
+                notify_snapshot(&core.callbacks, res.new_generation);
+            }
+            if res.inject_queue_grew {
+                notify_inject_ready(&core.callbacks);
+            }
+            match res.disposition {
+                HookDisposition::Swallow => MdHookDisposition::MdHookSwallow,
+                HookDisposition::PassThrough | HookDisposition::Transform => {
+                    MdHookDisposition::MdHookPassThrough
+                }
+            }
+        }
     )
 }
 
-/// Pops pending synthetic HID injection events (Phase 0 writes `out_count = 0`).
+/// Pops pending synthetic HID injection events into caller-provided stack buffer (zero heap alloc).
 ///
 /// # Safety
 /// `handle`, `out_count`, and `out_buf` (when `cap > 0`) must be valid pointers for this call.
@@ -609,6 +717,44 @@ pub unsafe extern "C" fn md_kvm_pop_inject_batch(
         // SAFETY: `out_count` was validated non-null above.
         unsafe {
             *out_count = 0;
+        }
+        if cap == 0 {
+            return MdStatus::MdOk;
+        }
+        // SAFETY: `out_buf` was validated non-null and writable for `cap` elements.
+        let out_slice = unsafe { core::slice::from_raw_parts_mut(out_buf, cap as usize) };
+        let mut scratch = [InjectEvent {
+            kind: 0,
+            actor_kind: ActorKind::Human,
+            hid_usage: HidUsage(0),
+            param1: 0,
+            param2: 0,
+            param3: 0,
+            flags: 0,
+            actor_id_short: 0,
+        }; 64];
+
+        let mut written = 0usize;
+        while written < out_slice.len() {
+            let chunk = (out_slice.len() - written).min(scratch.len());
+            let popped = match core.runtime.kvm_pop_inject_batch(&mut scratch[..chunk]) {
+                Ok(n) => n,
+                Err(e) => return map_runtime_error(&e),
+            };
+            if popped == 0 {
+                break;
+            }
+            for i in 0..popped {
+                out_slice[written + i] = convert_inject_event_to_c(scratch[i]);
+            }
+            written += popped;
+            if popped < chunk {
+                break;
+            }
+        }
+        // SAFETY: `out_count` was validated non-null above.
+        unsafe {
+            *out_count = written as u32;
         }
         MdStatus::MdOk
     })
@@ -785,10 +931,15 @@ pub unsafe extern "C" fn md_core_dispatch_intent(
             int_arg1: c_intent.int_arg1,
             payload,
         };
-        match core.runtime.dispatch_intent(&rt_intent) {
-            Ok(new_gen) => {
+        let mut ddc_exec = core.shell_ddc_executor();
+        let ddc_opt = ddc_exec.as_mut().map(|e| e as &mut dyn DdcExecutor);
+        match core.runtime.dispatch_intent_with_ddc(&rt_intent, ddc_opt) {
+            Ok((new_gen, inject_queue_grew)) => {
                 if (c_intent.flags & MD_INTENT_FLAG_DRY_RUN) == 0 {
                     notify_snapshot(&core.callbacks, new_gen);
+                }
+                if inject_queue_grew {
+                    notify_inject_ready(&core.callbacks);
                 }
                 MdStatus::MdOk
             }
@@ -2194,6 +2345,565 @@ pub unsafe extern "C" fn md_path_commit_staging_no_overwrite(
                 | CommitError::TooManyCollisions
                 | CommitError::Io(_),
             ) => MdStatus::MdErrIo,
+        }
+    })
+}
+
+// ===========================================================================
+// Phase 3 Additive C99 FFI Exports: M5 Symmetric KVM, M3/M4 DisplaySync,
+// and Phase 5 AI Agent Gate + Keyed-BLAKE3 Audit Chain
+// ===========================================================================
+
+/// Enables (`enabled != 0`) or disables (`enabled == 0`) the M5 v3 Symmetric KVM engine.
+///
+/// # Safety
+/// `handle` must be a live `MdCoreRuntime` handle if non-null.
+#[no_mangle]
+pub unsafe extern "C" fn md_kvm_set_engine_v3_enabled(
+    handle: *mut MdCoreRuntime,
+    enabled: u8,
+) -> MdStatus {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        status_gen(core, core.runtime.kvm_set_engine_v3_enabled(enabled != 0))
+    })
+}
+
+/// Registers a peer host in `SymmetricKvmEngine` (`host_os_kind`: `0=MacOs`, `1=Windows`,
+/// `2=Linux`, `3=Ohos`).
+///
+/// # Safety
+/// `handle` must be live; `host_id_utf8` must be a valid NUL-terminated 36-char lowercase UUID.
+#[no_mangle]
+pub unsafe extern "C" fn md_kvm_register_peer(
+    handle: *mut MdCoreRuntime,
+    host_id_utf8: *const c_char,
+    host_os_kind: u8,
+) -> MdStatus {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    if host_id_utf8.is_null() {
+        return MdStatus::MdErrInvalidArg;
+    }
+    let Some(os) = host_os_kind_from_u8(host_os_kind) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        // SAFETY: `host_id_utf8` was validated non-null and borrowed for this call.
+        let host_str = match unsafe { read_c_str(host_id_utf8) } {
+            Ok(Some(s)) => s,
+            _ => return MdStatus::MdErrInvalidArg,
+        };
+        let Ok(host_id) = HostId::parse(&host_str) else {
+            return MdStatus::MdErrInvalidArg;
+        };
+        let gen_before = core.runtime.snapshot().generation;
+        match core.runtime.kvm_register_peer(host_id, os) {
+            Ok(_) => {
+                notify_if_changed(core, gen_before);
+                MdStatus::MdOk
+            }
+            Err(e) => map_runtime_error(&e),
+        }
+    })
+}
+
+/// Unregisters a disconnected peer host from `SymmetricKvmEngine`, sweeping any keys it still held.
+///
+/// # Safety
+/// `handle` must be live; `host_id_utf8` must be a valid NUL-terminated 36-char lowercase UUID.
+#[no_mangle]
+pub unsafe extern "C" fn md_kvm_unregister_peer(
+    handle: *mut MdCoreRuntime,
+    host_id_utf8: *const c_char,
+) -> MdStatus {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    if host_id_utf8.is_null() {
+        return MdStatus::MdErrInvalidArg;
+    }
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        // SAFETY: `host_id_utf8` was validated non-null and borrowed for this call.
+        let host_str = match unsafe { read_c_str(host_id_utf8) } {
+            Ok(Some(s)) => s,
+            _ => return MdStatus::MdErrInvalidArg,
+        };
+        let Ok(host_id) = HostId::parse(&host_str) else {
+            return MdStatus::MdErrInvalidArg;
+        };
+        let gen_before = core.runtime.snapshot().generation;
+        match core.runtime.kvm_unregister_peer(&host_id) {
+            Ok((_, inject_grew)) => {
+                notify_if_changed(core, gen_before);
+                if inject_grew {
+                    notify_inject_ready(&core.callbacks);
+                }
+                MdStatus::MdOk
+            }
+            Err(e) => map_runtime_error(&e),
+        }
+    })
+}
+
+/// Updates link telemetry for a KVM peer (`wired != 0` indicates wired link), advancing adaptive
+/// polling rate (`1000 / 500 / 250 Hz`) and `min_peer_rtt_us`.
+///
+/// # Safety
+/// `handle` must be live; `host_id_utf8` must be a valid NUL-terminated 36-char lowercase UUID.
+#[no_mangle]
+pub unsafe extern "C" fn md_kvm_update_peer_rtt(
+    handle: *mut MdCoreRuntime,
+    host_id_utf8: *const c_char,
+    rtt_us: u32,
+    wired: u8,
+    loss_permille: u16,
+) -> MdStatus {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    if host_id_utf8.is_null() {
+        return MdStatus::MdErrInvalidArg;
+    }
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        // SAFETY: `host_id_utf8` was validated non-null and borrowed for this call.
+        let host_str = match unsafe { read_c_str(host_id_utf8) } {
+            Ok(Some(s)) => s,
+            _ => return MdStatus::MdErrInvalidArg,
+        };
+        let Ok(host_id) = HostId::parse(&host_str) else {
+            return MdStatus::MdErrInvalidArg;
+        };
+        let gen_before = core.runtime.snapshot().generation;
+        match core
+            .runtime
+            .kvm_update_peer_rtt(&host_id, rtt_us, wired != 0, loss_permille)
+        {
+            Ok(_) => {
+                notify_if_changed(core, gen_before);
+                MdStatus::MdOk
+            }
+            Err(e) => map_runtime_error(&e),
+        }
+    })
+}
+
+/// Decodes and ingests an inbound `0x32 KvmInputBatch` binary frame from `source_host_id_utf8`.
+///
+/// Fires `on_inject_ready` if synthetic injection events became available.
+///
+/// # Safety
+/// `handle` must be live; `source_host_id_utf8` must be a valid NUL-terminated UUID; `bytes_ptr`
+/// must be readable for `bytes_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn md_kvm_ingest_remote_batch(
+    handle: *mut MdCoreRuntime,
+    source_host_id_utf8: *const c_char,
+    bytes_ptr: *const u8,
+    bytes_len: usize,
+    now_mono_us: i64,
+) -> MdStatus {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    if source_host_id_utf8.is_null() || bytes_ptr.is_null() || bytes_len == 0 {
+        return MdStatus::MdErrInvalidArg;
+    }
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        // SAFETY: `source_host_id_utf8` was validated non-null and borrowed for this call.
+        let host_str = match unsafe { read_c_str(source_host_id_utf8) } {
+            Ok(Some(s)) => s,
+            _ => return MdStatus::MdErrInvalidArg,
+        };
+        let Ok(host_id) = HostId::parse(&host_str) else {
+            return MdStatus::MdErrInvalidArg;
+        };
+        // SAFETY: `bytes_ptr` was validated non-null and readable for `bytes_len` bytes.
+        let bytes = unsafe { core::slice::from_raw_parts(bytes_ptr, bytes_len) };
+        let gen_before = core.runtime.snapshot().generation;
+        let res = core
+            .runtime
+            .kvm_ingest_remote_batch(&host_id, bytes, now_mono_us);
+        notify_if_changed(core, gen_before);
+        match res {
+            Ok(grew) => {
+                if grew {
+                    notify_inject_ready(&core.callbacks);
+                }
+                MdStatus::MdOk
+            }
+            Err(e) => map_runtime_error(&e),
+        }
+    })
+}
+
+/// Decodes and ingests an inbound 34-byte UDP `"MDK1"` 1000 Hz mouse micro-frame.
+///
+/// Fires `on_inject_ready` if a synthetic injection event became available.
+///
+/// # Safety
+/// `handle` must be live; `source_host_id_utf8` must be a valid NUL-terminated UUID; `bytes_ptr`
+/// must be readable for `bytes_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn md_kvm_ingest_mdk1(
+    handle: *mut MdCoreRuntime,
+    source_host_id_utf8: *const c_char,
+    bytes_ptr: *const u8,
+    bytes_len: usize,
+    now_mono_us: i64,
+) -> MdStatus {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    if source_host_id_utf8.is_null() || bytes_ptr.is_null() || bytes_len == 0 {
+        return MdStatus::MdErrInvalidArg;
+    }
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        // SAFETY: `source_host_id_utf8` was validated non-null and borrowed for this call.
+        let host_str = match unsafe { read_c_str(source_host_id_utf8) } {
+            Ok(Some(s)) => s,
+            _ => return MdStatus::MdErrInvalidArg,
+        };
+        let Ok(host_id) = HostId::parse(&host_str) else {
+            return MdStatus::MdErrInvalidArg;
+        };
+        // SAFETY: `bytes_ptr` was validated non-null and readable for `bytes_len` bytes.
+        let bytes = unsafe { core::slice::from_raw_parts(bytes_ptr, bytes_len) };
+        match core
+            .runtime
+            .kvm_ingest_remote_mdk1(&host_id, bytes, now_mono_us)
+        {
+            Ok(grew) => {
+                if grew {
+                    notify_inject_ready(&core.callbacks);
+                }
+                MdStatus::MdOk
+            }
+            Err(e) => map_runtime_error(&e),
+        }
+    })
+}
+
+/// Advances KVM & Phase 5 AI Agent timers (motion lease idle expiry, key merge drain, 1500 ms
+/// anti-stuck-key watchdog, 5000 ms AI Agent lease TTL expiry, and adaptive polling tier).
+///
+/// # Safety
+/// `handle` must be a live `MdCoreRuntime` handle if non-null.
+#[no_mangle]
+pub unsafe extern "C" fn md_kvm_tick(
+    handle: *mut MdCoreRuntime,
+    now_mono_us: i64,
+    now_unified_us: i64,
+) -> MdStatus {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        match core.runtime.kvm_tick(now_mono_us, now_unified_us) {
+            Ok((inject_grew, snapshot_changed, new_gen)) => {
+                if snapshot_changed {
+                    notify_snapshot(&core.callbacks, new_gen);
+                }
+                if inject_grew {
+                    notify_inject_ready(&core.callbacks);
+                }
+                MdStatus::MdOk
+            }
+            Err(e) => map_runtime_error(&e),
+        }
+    })
+}
+
+/// Performs an `O(1)` 4-OS USB HID Page `0x07` keymap lookup (`hid`, `macos`, `windows_vk`,
+/// `windows_scancode`, `linux_evdev`, `ohos`) and writes JSON into `*out_json` (caller frees via
+/// `md_core_free_slice`).
+///
+/// # Safety
+/// `handle` must be live; `req_json_ptr` must be readable for `req_json_len` bytes; `out_json`
+/// must be a valid writable `MdByteSlice` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn md_kvm_hid_map_lookup_json(
+    handle: *mut MdCoreRuntime,
+    req_json_ptr: *const u8,
+    req_json_len: usize,
+    out_json: *mut MdByteSlice,
+) -> MdStatus {
+    if !out_json.is_null() {
+        // SAFETY: Caller guarantees non-null `out_json` is writable.
+        unsafe {
+            *out_json = MdByteSlice::default();
+        }
+    }
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    if out_json.is_null() || req_json_ptr.is_null() || req_json_len == 0 {
+        return MdStatus::MdErrInvalidArg;
+    }
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        // SAFETY: `req_json_ptr` was validated non-null and readable for `req_json_len` bytes.
+        let req_str = match unsafe { read_utf8_slice(req_json_ptr, req_json_len) } {
+            Ok(s) => s,
+            Err(status) => return status,
+        };
+        match core.runtime.kvm_hid_map_lookup_json(req_str) {
+            Ok(json) => {
+                // SAFETY: `out_json` was validated non-null above.
+                unsafe {
+                    *out_json = vec_into_md_byte_slice(json.into_bytes());
+                }
+                MdStatus::MdOk
+            }
+            Err(e) => map_runtime_error(&e),
+        }
+    })
+}
+
+/// Multiplexed JSON command surface for M3/M4 `DisplaySyncCoordinator` (`apply_topology`,
+/// `query_topology`, `local_seam_warp`, `edge_glow`, `calibration`, `port_host_eval`,
+/// `port_host_codec`, `off_host_eval`, `ddc_relay`, `summary`).
+///
+/// Automatically invokes `MdShellVTable.ddc_execute` for local/incoming DDC commands when wired.
+/// Caller must free `*out_json` via `md_core_free_slice`.
+///
+/// # Safety
+/// `handle` must be live; `req_json_ptr` must be readable for `req_json_len` bytes; `out_json`
+/// must be a valid writable `MdByteSlice` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn md_display_command_json(
+    handle: *mut MdCoreRuntime,
+    req_json_ptr: *const u8,
+    req_json_len: usize,
+    out_json: *mut MdByteSlice,
+) -> MdStatus {
+    if !out_json.is_null() {
+        // SAFETY: Caller guarantees non-null `out_json` is writable.
+        unsafe {
+            *out_json = MdByteSlice::default();
+        }
+    }
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    if out_json.is_null() || req_json_ptr.is_null() || req_json_len == 0 {
+        return MdStatus::MdErrInvalidArg;
+    }
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        // SAFETY: `req_json_ptr` was validated non-null and readable for `req_json_len` bytes.
+        let req_str = match unsafe { read_utf8_slice(req_json_ptr, req_json_len) } {
+            Ok(s) => s,
+            Err(status) => return status,
+        };
+        let mut ddc_exec = core.shell_ddc_executor();
+        let ddc_opt = ddc_exec.as_mut().map(|e| e as &mut dyn DdcExecutor);
+        let gen_before = core.runtime.snapshot().generation;
+        let res = core.runtime.display_command_json(req_str, ddc_opt);
+        notify_if_changed(core, gen_before);
+        match res {
+            Ok(json) => {
+                // SAFETY: `out_json` was validated non-null above.
+                unsafe {
+                    *out_json = vec_into_md_byte_slice(json.into_bytes());
+                }
+                MdStatus::MdOk
+            }
+            Err(e) => map_runtime_error(&e),
+        }
+    })
+}
+
+/// Notifies the Phase 5 AI Agent Gate of an OS sensitive security boundary signal
+/// (`0=Cleared`, `1=Winlogon`, `2=ScreenSaver`, `3=SessionLocked`, `4=PasswordField`,
+/// `5=SecureEventInput`, `6=AxSecureTextField`).
+///
+/// Immediately suspends any active/observe lease to `AwaitingConfirm`, sweeps ONLY AI Agent keys,
+/// fires `on_inject_ready` and `on_snapshot_changed`, and appends a Keyed-BLAKE3 audit record.
+///
+/// # Safety
+/// `handle` must be live; if `detail_utf8_len > 0`, `detail_utf8_ptr` must be readable for
+/// `detail_utf8_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn md_agent_notify_sensitive_boundary(
+    handle: *mut MdCoreRuntime,
+    boundary_kind: u8,
+    detail_utf8_ptr: *const u8,
+    detail_utf8_len: usize,
+    now_mono_us: i64,
+) -> MdStatus {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    let Some(kind) = SensitiveBoundaryKind::from_u8(boundary_kind) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    if detail_utf8_len > 0 && detail_utf8_ptr.is_null() {
+        return MdStatus::MdErrInvalidArg;
+    }
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        let detail = if detail_utf8_len == 0 || detail_utf8_ptr.is_null() {
+            ""
+        } else {
+            // SAFETY: `detail_utf8_ptr` was validated non-null and readable for `detail_utf8_len` bytes.
+            match unsafe { read_utf8_slice(detail_utf8_ptr, detail_utf8_len) } {
+                Ok(s) => s,
+                Err(status) => return status,
+            }
+        };
+        match core
+            .runtime
+            .agent_notify_sensitive_boundary(kind, detail, now_mono_us)
+        {
+            Ok((inject_grew, snapshot_changed, new_gen)) => {
+                if snapshot_changed {
+                    notify_snapshot(&core.callbacks, new_gen);
+                }
+                if inject_grew {
+                    notify_inject_ready(&core.callbacks);
+                }
+                MdStatus::MdOk
+            }
+            Err(e) => map_runtime_error(&e),
+        }
+    })
+}
+
+/// Submits a single AI Agent synthetic input event, gated by Phase 5 `AgentGate`
+/// (`Off`/`ObserveOnly`/`PausedByHuman`/`AwaitingConfirm`/expired returns `MD_ERR_PERMISSION_DENIED`).
+///
+/// Fires `on_inject_ready` and `on_snapshot_changed` on admission.
+///
+/// # Safety
+/// `handle` must be live and `event` must point to a valid readable `MdLocalHidEvent`.
+#[no_mangle]
+pub unsafe extern "C" fn md_agent_submit_input(
+    handle: *mut MdCoreRuntime,
+    lease_id: u64,
+    actor_short_id: u64,
+    event: *const MdLocalHidEvent,
+    now_mono_us: i64,
+) -> MdStatus {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    if event.is_null() {
+        return MdStatus::MdErrInvalidArg;
+    }
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        // SAFETY: `event` was validated non-null and is borrowed for this call.
+        let c_ev = unsafe { &*event };
+        let local_ev = convert_c_local_hid_event(c_ev);
+        let gen_before = core.runtime.snapshot().generation;
+        let res = core
+            .runtime
+            .agent_submit_input(lease_id, actor_short_id, local_ev, now_mono_us);
+        notify_if_changed(core, gen_before);
+        match res {
+            Ok((inject_grew, _)) => {
+                if inject_grew {
+                    notify_inject_ready(&core.callbacks);
+                }
+                MdStatus::MdOk
+            }
+            Err(e) => map_runtime_error(&e),
+        }
+    })
+}
+
+/// Exports the retained Keyed-BLAKE3 hash-chained AI Agent audit log as UTF-8 JSONL into
+/// `*out_jsonl` (caller must release via `md_core_free_slice`).
+///
+/// # Safety
+/// `handle` must be live and `out_jsonl` must be a valid writable `MdByteSlice` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn md_agent_export_audit_jsonl(
+    handle: *mut MdCoreRuntime,
+    out_jsonl: *mut MdByteSlice,
+) -> MdStatus {
+    if !out_jsonl.is_null() {
+        // SAFETY: Caller guarantees non-null `out_jsonl` is writable.
+        unsafe {
+            *out_jsonl = MdByteSlice::default();
+        }
+    }
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    if out_jsonl.is_null() {
+        return MdStatus::MdErrInvalidArg;
+    }
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        match core.runtime.agent_export_audit_jsonl() {
+            Ok(jsonl) => {
+                // SAFETY: `out_jsonl` was validated non-null above.
+                unsafe {
+                    *out_jsonl = vec_into_md_byte_slice(jsonl.into_bytes());
+                }
+                MdStatus::MdOk
+            }
+            Err(e) => map_runtime_error(&e),
+        }
+    })
+}
+
+/// Verifies a Keyed-BLAKE3 hash-chained AI Agent audit JSONL log against this runtime's MAC key.
+///
+/// On success, writes the verified entry count into `*out_valid_count` and returns `MD_OK`.
+/// On any tampering, broken chain link, sequence gap, or wrong key, writes `0` into
+/// `*out_valid_count` and returns `MD_ERR_PROTO`.
+///
+/// # Safety
+/// `handle` must be live; when `jsonl_len > 0`, `jsonl_ptr` must be readable for `jsonl_len`
+/// bytes; `out_valid_count` must be a valid writable `u32` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn md_agent_verify_audit_jsonl(
+    handle: *mut MdCoreRuntime,
+    jsonl_ptr: *const u8,
+    jsonl_len: usize,
+    out_valid_count: *mut u32,
+) -> MdStatus {
+    if !out_valid_count.is_null() {
+        // SAFETY: Caller guarantees non-null `out_valid_count` is writable.
+        unsafe {
+            *out_valid_count = 0;
+        }
+    }
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    if out_valid_count.is_null() || (jsonl_len > 0 && jsonl_ptr.is_null()) {
+        return MdStatus::MdErrInvalidArg;
+    }
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        // SAFETY: `jsonl_ptr` is readable for `jsonl_len` bytes when non-zero.
+        let jsonl = match unsafe { read_utf8_slice(jsonl_ptr, jsonl_len) } {
+            Ok(s) => s,
+            Err(status) => return status,
+        };
+        match core.runtime.agent_verify_audit_jsonl(jsonl) {
+            Ok(count) => {
+                // SAFETY: `out_valid_count` was validated non-null above.
+                unsafe {
+                    *out_valid_count = count.min(u32::MAX as usize) as u32;
+                }
+                MdStatus::MdOk
+            }
+            Err(_) => MdStatus::MdErrProto,
         }
     })
 }
