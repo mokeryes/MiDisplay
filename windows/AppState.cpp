@@ -8023,19 +8023,26 @@ void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
 {
     bool justConnected = (!m_wasPeerControlConnected && snap.controlConnected);
     bool justDisconnected = (m_wasPeerControlConnected && !snap.controlConnected);
+    // 对端重启并快速重连导致 Control TCP 会话被原地静默替换时，controlConnected 保持 true 但 controlSessionGeneration 递增：
+    // 必须重新派发拓扑与音频 0x40 握手，防止对端长期停留在 peers=0 半开状态。
+    bool const controlSessionReplaced = m_wasPeerControlConnected && snap.controlConnected
+        && snap.controlSessionGeneration != 0u
+        && snap.controlSessionGeneration != m_lastPeerControlSessionGen;
     std::string prevPeerHostName = m_peerState.peerHostName;
     // 已连接期间无缝切网（有线 <-> 无线 / 对端或本机 IP / IPv6 scope_id 变化）需把最新介质补发给对端并同步音频目标
     bool const linkMediumChanged = m_wasPeerControlConnected && snap.controlConnected
+        && !controlSessionReplaced
         && (m_peerState.activePeerIp != snap.activePeerIp
             || m_peerState.activePeerScopeId != snap.activePeerScopeId
             || m_peerState.activeLocalIp != snap.activeLocalIp
             || m_peerState.activeLocalTransport != snap.activeLocalTransport
             || m_peerState.activeIsLinkLocal != snap.activeIsLinkLocal);
     m_wasPeerControlConnected = snap.controlConnected;
+    m_lastPeerControlSessionGen = snap.controlConnected ? snap.controlSessionGeneration : 0u;
     m_peerControlConnectedAtomic.store(snap.controlConnected, std::memory_order_release);
     m_peerState = snap;
 
-    if (justConnected)
+    if (justConnected || controlSessionReplaced)
     {
         if (m_softKvm)
         {
@@ -8099,6 +8106,9 @@ void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
         }
         m_remoteAudioCatalogs.clear();
         m_remoteAudioSubscriptions.clear();
+        m_pendingPeerAudioHello.reset();
+        m_peerAudioHelloFingerprints.clear();
+        m_lastAudioHelloSelfHealMs = 0u;
         m_hasSentAudioSubscription = false;
         m_lastSentWantSystemAudio = false;
         m_lastSentWantActiveMic = false;
@@ -12256,6 +12266,16 @@ void AppState::StartAudioMixer()
                 AudioMixer::SerializeAudioDiagnosticStats(stats));
         });
     };
+    cbs.onUnknownPeerUdpPacket = [weakSelf, dispatch](uint32_t peerShortId) {
+        dispatch([weakSelf, peerShortId]() {
+            if (auto self = weakSelf.lock())
+            {
+                char buf[48]{};
+                std::snprintf(buf, sizeof(buf), "unknown_peer_udp(0x%08X)", static_cast<unsigned int>(peerShortId));
+                self->MaybeSelfHealMissingPeerAudioSession(buf);
+            }
+        });
+    };
 
     m_audioEngine->SetLocalSessionKey(m_localAudioSessionKey);
     if (m_audioEngine->Start(LocalAudioHostId(), LocalAudioHostShortName(), std::move(cbs)))
@@ -12266,6 +12286,33 @@ void AppState::StartAudioMixer()
             oss << "[Audio] StartAudioMixer ok hostId=" << LocalAudioHostId()
                 << " udpPort=" << m_audioEngine->GetBoundUdpPort();
             MiDisplay::AppLogger::Shared().Info(oss.str(), MiDisplay::LogCategory::App);
+        }
+        // 重放引擎就绪前已抵达的早期对端 0x40 Hello（防止启动竞态永久丢失会话）
+        if (m_pendingPeerAudioHello.has_value())
+        {
+            AudioMixer::AudioSessionHelloPacket pending = std::move(*m_pendingPeerAudioHello);
+            m_pendingPeerAudioHello.reset();
+            std::array<uint8_t, AudioMixer::kSessionKeyBytes> key16{};
+            if (HexToBytes16(pending.sessionKeyHex, key16))
+            {
+                uint32_t const resolvedShortId = pending.hostShortId != 0u
+                    ? pending.hostShortId
+                    : AudioMixer::DeriveHostShortId(pending.hostId);
+                m_peerAudioHelloFingerprints[pending.hostId] = AudioMixer::PeerAudioHelloFingerprint{
+                    pending.sessionKeyHex,
+                    pending.udpMediaPort,
+                    resolvedShortId
+                };
+                m_audioEngine->ConfigurePeerSession(
+                    pending.hostId,
+                    resolvedShortId,
+                    FormatPeerUdpTarget(m_peerState),
+                    pending.udpMediaPort,
+                    key16);
+                MiDisplay::AppLogger::Shared().Info(
+                    "[Audio] replayed early 0x40 hello hostId=" + pending.hostId,
+                    MiDisplay::LogCategory::App);
+            }
         }
         EnsureAudioMixerDefaults();
         if (m_peerState.controlConnected)
@@ -13185,6 +13232,52 @@ void AppState::RescanVirtualMic()
     }
 }
 
+void AppState::SendLocalAudioHelloOnlyToPeer(bool requestReply, char const* reason)
+{
+    if (!m_peerLink || !m_peerState.controlConnected) return;
+    if (!m_audioEngine || !m_audioEngine->IsRunning()) return;
+
+    AudioMixer::AudioSessionHelloPacket hello{};
+    hello.v = 1;
+    hello.hostId = LocalAudioHostId();
+    hello.hostShortId = AudioMixer::DeriveHostShortId(hello.hostId);
+    hello.udpMediaPort = m_audioEngine->GetBoundUdpPort();
+    hello.sessionKeyHex = m_localAudioSessionKeyHex;
+    hello.capabilities = { "pcm16_5ms", "dtx", "aec3" };
+    hello.osVersion = "Windows";
+    hello.requestReply = requestReply;
+    m_peerLink->SendControlJson(
+        PeerProtocol::PeerMessageType::AudioSessionHello,
+        AudioMixer::SerializeAudioSessionHello(hello));
+    {
+        std::ostringstream oss;
+        oss << "[Audio] ctrl tx 0x40 hello hostId=" << hello.hostId
+            << " shortId=0x" << std::hex << std::uppercase << std::setw(8) << std::setfill('0') << hello.hostShortId
+            << std::dec << " udpPort=" << hello.udpMediaPort
+            << " reqReply=" << (hello.requestReply ? 1 : 0)
+            << " reason=" << (reason ? reason : "handshake");
+        MiDisplay::AppLogger::Shared().Info(oss.str(), MiDisplay::LogCategory::App);
+    }
+}
+
+void AppState::MaybeSelfHealMissingPeerAudioSession(std::string const& reason)
+{
+    if (!m_peerLink || !m_peerState.controlConnected) return;
+    if (!m_audioEngine || !m_audioEngine->IsRunning()) return;
+    if (!m_peerState.peerHostId.empty() && m_audioEngine->HasPeerSession(m_peerState.peerHostId))
+    {
+        return;
+    }
+    uint64_t const nowMs = MonotonicNowMs();
+    if (!AudioMixer::ShouldSendSelfHealAudioHello(nowMs, m_lastAudioHelloSelfHealMs))
+    {
+        return;
+    }
+    m_lastAudioHelloSelfHealMs = nowMs;
+    std::string const fullReason = "self_heal:" + reason;
+    SendLocalAudioHelloOnlyToPeer(/*requestReply=*/true, fullReason.c_str());
+}
+
 void AppState::SendAudioSessionHandshakeToPeer()
 {
     if (!m_peerLink || !m_peerState.controlConnected) return;
@@ -13194,24 +13287,7 @@ void AppState::SendAudioSessionHandshakeToPeer()
         return;
     }
 
-    AudioMixer::AudioSessionHelloPacket hello{};
-    hello.v = 1;
-    hello.hostId = LocalAudioHostId();
-    hello.hostShortId = AudioMixer::DeriveHostShortId(hello.hostId);
-    hello.udpMediaPort = m_audioEngine ? m_audioEngine->GetBoundUdpPort() : PeerProtocol::kUdpAudioMediaPort;
-    hello.sessionKeyHex = m_localAudioSessionKeyHex;
-    hello.capabilities = { "pcm16_5ms", "dtx", "aec3" };
-    hello.osVersion = "Windows";
-    m_peerLink->SendControlJson(
-        PeerProtocol::PeerMessageType::AudioSessionHello,
-        AudioMixer::SerializeAudioSessionHello(hello));
-    {
-        std::ostringstream oss;
-        oss << "[Audio] ctrl tx 0x40 hello hostId=" << hello.hostId
-            << " shortId=0x" << std::hex << std::uppercase << std::setw(8) << std::setfill('0') << hello.hostShortId
-            << std::dec << " udpPort=" << hello.udpMediaPort;
-        MiDisplay::AppLogger::Shared().Info(oss.str(), MiDisplay::LogCategory::App);
-    }
+    SendLocalAudioHelloOnlyToPeer(/*requestReply=*/false, "peer_connected");
 
     // 发完 0x40 时重置 0x41/0x45 去重缓存，确保新会话必发一次
     m_hasSentAudioSubscription = false;
@@ -13460,24 +13536,48 @@ void AppState::HandlePeerAudioControlMessage(PeerProtocol::PeerMessageType msgTy
                 std::ostringstream oss;
                 oss << "[Audio] ctrl rx 0x40 hello hostId=" << pkt->hostId
                     << " shortId=0x" << std::hex << std::uppercase << std::setw(8) << std::setfill('0') << resolvedShortId
-                    << std::dec << " udpPort=" << pkt->udpMediaPort;
+                    << std::dec << " udpPort=" << pkt->udpMediaPort
+                    << " reqReply=" << (pkt->requestReply ? 1 : 0);
                 MiDisplay::AppLogger::Shared().Info(oss.str(), MiDisplay::LogCategory::App);
             }
             std::array<uint8_t, AudioMixer::kSessionKeyBytes> key16{};
-            if (!m_audioEngine)
+            if (!m_audioEngine || !m_audioEngine->IsRunning())
             {
+                m_pendingPeerAudioHello = *pkt;
                 std::ostringstream oss;
-                oss << "[Audio] ctrl key warn msg=0x40 hostId=" << pkt->hostId << " reason=engine_unavailable";
-                MiDisplay::AppLogger::Shared().Warn(oss.str(), MiDisplay::LogCategory::App);
+                oss << "[Audio] ctrl rx 0x40 cached_until_engine_ready hostId=" << pkt->hostId;
+                MiDisplay::AppLogger::Shared().Info(oss.str(), MiDisplay::LogCategory::App);
             }
             else if (HexToBytes16(pkt->sessionKeyHex, key16))
             {
+                std::optional<AudioMixer::PeerAudioHelloFingerprint> prevFp;
+                if (auto fpIt = m_peerAudioHelloFingerprints.find(pkt->hostId); fpIt != m_peerAudioHelloFingerprints.end())
+                {
+                    prevFp = fpIt->second;
+                }
+                AudioMixer::PeerAudioHelloFingerprint const incomingFp{
+                    pkt->sessionKeyHex,
+                    pkt->udpMediaPort,
+                    resolvedShortId
+                };
+                bool const shouldReplyHello = AudioMixer::ShouldReplyToAudioSessionHello(
+                    prevFp,
+                    incomingFp,
+                    pkt->requestReply);
+                m_peerAudioHelloFingerprints[pkt->hostId] = incomingFp;
+
                 m_audioEngine->ConfigurePeerSession(
                     pkt->hostId,
                     resolvedShortId,
                     FormatPeerUdpTarget(m_peerState),
                     pkt->udpMediaPort,
                     key16);
+                if (shouldReplyHello)
+                {
+                    SendLocalAudioHelloOnlyToPeer(
+                        /*requestReply=*/false,
+                        pkt->requestReply ? "reply_requested" : "peer_hello_changed");
+                }
                 SyncAudioMixerRoutingAndHardware();
             }
             else
@@ -13613,6 +13713,10 @@ void AppState::HandlePeerAudioControlMessage(PeerProtocol::PeerMessageType msgTy
                 MiDisplay::AppLogger::Shared().Info(oss.str(), MiDisplay::LogCategory::App);
             }
             m_remoteAudioSubscriptions[pkt->subscriberHostId] = *pkt;
+            if (m_audioEngine && !m_audioEngine->HasPeerSession(pkt->subscriberHostId))
+            {
+                MaybeSelfHealMissingPeerAudioSession("rx_0x45_missing_session");
+            }
             SyncAudioMixerRoutingAndHardware();
         }
         else

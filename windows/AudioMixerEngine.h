@@ -1186,6 +1186,9 @@ namespace AudioMixer
 
         // 周期诊断遥测（活跃流期间每 5000ms 上报一次）
         std::function<void(AudioDiagnosticStatsPacket const&)> onDiagnosticsUpdated;
+
+        // 收到未登记对端 shortId 的音频 UDP 包时触发（供 AppState 自愈补发 0x40 握手）
+        std::function<void(uint32_t /*peerShortId*/)> onUnknownPeerUdpPacket;
     };
 
     struct LocalEndpointOsState
@@ -1246,6 +1249,8 @@ namespace AudioMixer
             std::string const& peerIp);
 
         void RemovePeerSession(std::string const& peerHostId);
+
+        bool HasPeerSession(std::string const& peerHostId) const;
 
         std::optional<PeerSessionTargetInfo> GetPeerSessionTarget(std::string const& peerHostId) const;
 

@@ -81,6 +81,7 @@ final class PeerLinkController: ObservableObject {
     private var lastConnectedRemoteIP: String?
     private var lastConnectedLocalInterface: String?
     private var lastConnectedDialTarget: String?
+    private var lastConnectedControlGeneration: UInt64 = 0
     private var peerReportedTransport: PeerTransportKind = .unknown
     private var peerReportedLinkLocal: Bool = false
     private var lastSentTransportKey: String?
@@ -1148,11 +1149,14 @@ final class PeerLinkController: ObservableObject {
         let currentRemoteIP = connection.activeControlRemoteIP
         let currentLocalIface = connection.activeControlLocalInterface
         let currentDialTarget = connection.activeControlDialTarget
+        let currentControlGen = connection.activeControlSessionGeneration
+        var controlSessionReplaced = false
 
         if isConnected && !wasConnected {
             lastConnectedRemoteIP = currentRemoteIP
             lastConnectedLocalInterface = currentLocalIface
             lastConnectedDialTarget = currentDialTarget
+            lastConnectedControlGeneration = currentControlGen
             peerReportedTransport = .unknown
             peerReportedLinkLocal = false
             lastSentTransportKey = nil
@@ -1166,10 +1170,26 @@ final class PeerLinkController: ObservableObject {
             refreshLinkDiagnostics()
             startLinkDiagTimer()
         } else if isConnected && wasConnected {
-            // 无缝链路切换（如 Wi-Fi 升轨到有线直连）时立即刷新诊断、补发最新 localTransport 并热更新音频 UDP 目标
-            if currentRemoteIP != lastConnectedRemoteIP
+            // 1) 对端重启并快速重连导致 Control TCP 会话被原地静默替换（connected 始终为 true）：
+            //    必须重新发送拓扑/布局并触发完整音频 0x40 握手，杜绝新对端陷入 peers=0 半开状态。
+            if currentControlGen != 0 && currentControlGen != lastConnectedControlGeneration {
+                controlSessionReplaced = true
+                lastConnectedControlGeneration = currentControlGen
+                lastConnectedRemoteIP = currentRemoteIP
+                lastConnectedLocalInterface = currentLocalIface
+                lastConnectedDialTarget = currentDialTarget
+                peerReportedTransport = .unknown
+                peerReportedLinkLocal = false
+                lastSentTransportKey = nil
+                rttTracker.reset()
+                lastLoggedAdvisoryTag = ""
+                recomputeLinkDiagnostics()
+                onSessionAuthenticated()
+                refreshLinkDiagnostics()
+            } else if currentRemoteIP != lastConnectedRemoteIP
                 || currentLocalIface != lastConnectedLocalInterface
                 || currentDialTarget != lastConnectedDialTarget {
+                // 2) 同会话或无缝链路切换（如 Wi-Fi 升轨到有线直连）时立即刷新诊断、补发最新 localTransport 并热更新音频 UDP 目标
                 lastConnectedRemoteIP = currentRemoteIP
                 lastConnectedLocalInterface = currentLocalIface
                 lastConnectedDialTarget = currentDialTarget
@@ -1187,6 +1207,7 @@ final class PeerLinkController: ObservableObject {
             lastConnectedRemoteIP = nil
             lastConnectedLocalInterface = nil
             lastConnectedDialTarget = nil
+            lastConnectedControlGeneration = 0
             peerReportedTransport = .unknown
             peerReportedLinkLocal = false
             lastSentTransportKey = nil
@@ -1196,7 +1217,7 @@ final class PeerLinkController: ObservableObject {
             linkDiagTimer = nil
             recomputeLinkDiagnostics()
         }
-        if isConnected != wasConnected {
+        if isConnected != wasConnected || controlSessionReplaced {
             syncPeerAndTelemetryToRustBridge()
             onPeerTopologyOrLinkChanged?()
             onAudioPeerLinkStateChanged?(isConnected)

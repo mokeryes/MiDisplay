@@ -320,6 +320,7 @@ final class AudioMixerCoordinator: ObservableObject {
     private var peerSessionKeyByHostId: [String: Data] = [:]
     private var peerSubscriptionByHostId: [String: AudioStreamSubscriptionPacket] = [:]
     private var peerSupportsMda2ByHostId: [String: Bool] = [:]
+    private var lastAudioHelloSelfHealUptime: TimeInterval = 0
     private var probedHwLatencyUsByGlobalId: [String: UInt32] = [:]
     private var rustOutputSlotsByGlobalId: [String: UInt32] = [:]
     private struct LocalCatalogSyncSnapshot: Equatable {
@@ -474,6 +475,11 @@ final class AudioMixerCoordinator: ObservableObject {
             guard let peerHostId else { return }
             for sink in sinks {
                 sink.setSourceDtxSleeping(sourceId: peerHostId, sleeping: false)
+            }
+        }
+        udp.onUnknownPeerDatagram = { [weak self] sourceShortId in
+            Task { @MainActor [weak self] in
+                self?.maybeSelfHealMissingPeerSession(reason: String(format: "unknown_peer_udp(0x%08X)", sourceShortId))
             }
         }
         if let rt = createdRustRuntime {
@@ -3812,22 +3818,9 @@ final class AudioMixerCoordinator: ObservableObject {
                       self.peerLink?.isConnected == true else {
                     return
                 }
-                let caps = self.audioBackend == .rustSyncV3
-                    ? ["pcm16_5ms", "dtx", "aec3", "mda2"]
-                    : ["pcm16_5ms", "dtx", "aec3"]
-                let hello = AudioSessionHelloPacket(
-                    v: 1,
-                    hostId: self.localHostId,
-                    hostShortId: self.udpEngine.localHostShortId,
-                    udpMediaPort: resolvedPort,
-                    sessionKeyHex: Self.hexString(from: self.localSessionKey),
-                    capabilities: caps,
-                    osVersion: ProcessInfo.processInfo.operatingSystemVersionString
-                )
-                if self.peerLink?.sendAudioControlJSON(type: .audioSessionHello, value: hello) == true {
-                    AudioDiagnosticsLog.info("ctrl tx 0x40 hello hostId=\(hello.hostId) shortId=\(hello.hostShortId) udpPort=\(hello.udpMediaPort)")
-                }
+                self.sendLocalAudioHello(resolvedPort: resolvedPort, requestReply: false, reason: "peer_connected")
                 self.lastSentLocalCatalogSnapshot = nil
+                self.lastSentSubscriptionToPeer = nil
                 self.sendLocalCatalogSync(force: true)
                 self.broadcastFullMixerState()
                 self.startDiagTimerIfNeeded()
@@ -3836,6 +3829,56 @@ final class AudioMixerCoordinator: ObservableObject {
                 self.reconcileAudioPipeline()
             }
         }
+    }
+
+    private func sendLocalAudioHello(resolvedPort: UInt16? = nil, requestReply: Bool, reason: String) {
+        guard peerLink?.isConnected == true else { return }
+        let port: UInt16 = {
+            if let resolvedPort, resolvedPort > 0 { return resolvedPort }
+            let bound = udpEngine.boundPort
+            return bound > 0 ? bound : AudioUdpMediaEngine.defaultPort
+        }()
+        let caps = audioBackend == .rustSyncV3
+            ? ["pcm16_5ms", "dtx", "aec3", "mda2"]
+            : ["pcm16_5ms", "dtx", "aec3"]
+        let hello = AudioSessionHelloPacket(
+            v: 1,
+            hostId: localHostId,
+            hostShortId: udpEngine.localHostShortId,
+            udpMediaPort: port,
+            sessionKeyHex: Self.hexString(from: localSessionKey),
+            capabilities: caps,
+            osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
+            requestReply: requestReply ? true : nil
+        )
+        if peerLink?.sendAudioControlJSON(type: .audioSessionHello, value: hello) == true {
+            AudioDiagnosticsLog.info(
+                "ctrl tx 0x40 hello hostId=\(hello.hostId) shortId=\(hello.hostShortId) udpPort=\(hello.udpMediaPort) reqReply=\(requestReply) reason=\(reason)"
+            )
+        }
+    }
+
+    private func maybeSelfHealMissingPeerSession(reason: String) {
+        guard peerLink?.isConnected == true else { return }
+        if let peerId = peerLink?.connectedPeerHostId,
+           !peerId.isEmpty,
+           peerShortIdByHostId[peerId] != nil,
+           peerSessionKeyByHostId[peerId] != nil {
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard AudioSessionHandshakePolicy.shouldSendSelfHealHello(
+            nowUptime: now,
+            lastAttemptUptime: lastAudioHelloSelfHealUptime
+        ) else {
+            return
+        }
+        lastAudioHelloSelfHealUptime = now
+        if !udpEngine.isRunning {
+            handlePeerConnected()
+            return
+        }
+        sendLocalAudioHello(requestReply: true, reason: "self_heal:\(reason)")
     }
 
     private func handlePeerDisconnected() {
@@ -3865,6 +3908,7 @@ final class AudioMixerCoordinator: ObservableObject {
         peerSubscriptionByHostId.removeAll()
         peerSupportsMda2ByHostId.removeAll()
         remoteCatalogsByHostId.removeAll()
+        lastAudioHelloSelfHealUptime = 0
         lastSentSubscriptionToPeer = nil
         lastSentLocalCatalogSnapshot = nil
         subscriptionLogDedup.reset()
@@ -3954,11 +3998,24 @@ final class AudioMixerCoordinator: ObservableObject {
                 }
                 return
             }
+            let prevPort = peerUdpPortByHostId[hello.hostId]
+            let prevShortId = peerShortIdByHostId[hello.hostId]
+            let prevKey = peerSessionKeyByHostId[hello.hostId]
+            let shouldReplyHello = AudioSessionHandshakePolicy.shouldReplyToHello(
+                previousKey: prevKey,
+                previousUdpPort: prevPort,
+                previousShortId: prevShortId,
+                incomingKey: keyData,
+                incomingUdpPort: hello.udpMediaPort,
+                incomingShortId: hello.hostShortId,
+                incomingRequestReply: hello.requestReply
+            )
+
             peerUdpPortByHostId[hello.hostId] = hello.udpMediaPort
             peerShortIdByHostId[hello.hostId] = hello.hostShortId
             peerSessionKeyByHostId[hello.hostId] = keyData
             peerSupportsMda2ByHostId[hello.hostId] = hello.capabilities.contains("mda2")
-            AudioDiagnosticsLog.info("ctrl rx 0x40 hello hostId=\(hello.hostId) shortId=\(hello.hostShortId) udpPort=\(hello.udpMediaPort) mda2=\(hello.capabilities.contains("mda2"))")
+            AudioDiagnosticsLog.info("ctrl rx 0x40 hello hostId=\(hello.hostId) shortId=\(hello.hostShortId) udpPort=\(hello.udpMediaPort) mda2=\(hello.capabilities.contains("mda2")) reqReply=\(hello.requestReply == true)")
             let session = AudioUdpPeerSession(
                 hostId: hello.hostId,
                 hostShortId: hello.hostShortId,
@@ -3970,6 +4027,16 @@ final class AudioMixerCoordinator: ObservableObject {
                 AudioDiagnosticsLog.info("udpEngine registered peer session hostId=\(hello.hostId) shortId=\(hello.hostShortId) udpPort=\(hello.udpMediaPort)")
             } catch {
                 AudioDiagnosticsLog.warn("udpEngine registerPeerSession failed hostId=\(hello.hostId) err=\(AudioHalStatusFormatter.describeError(error))")
+            }
+            if shouldReplyHello {
+                if !udpEngine.isRunning {
+                    handlePeerConnected()
+                } else {
+                    sendLocalAudioHello(
+                        requestReply: false,
+                        reason: hello.requestReply == true ? "reply_requested" : "peer_hello_changed"
+                    )
+                }
             }
             reconcileAudioPipeline()
 
@@ -4169,6 +4236,9 @@ final class AudioMixerCoordinator: ObservableObject {
             }
             if prevRemoteWantsMic != nowRemoteWantsMic {
                 applyLocalActiveMicHardware(selectAsSystemDefault: false)
+            }
+            if peerShortIdByHostId[sub.subscriberHostId] == nil || peerSessionKeyByHostId[sub.subscriberHostId] == nil {
+                maybeSelfHealMissingPeerSession(reason: "rx_0x45_missing_session")
             }
             syncUdpSubscribersFromCachedSubscriptions()
             reconcileAudioPipeline()

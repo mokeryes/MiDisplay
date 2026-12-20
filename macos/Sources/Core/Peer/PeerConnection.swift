@@ -1264,6 +1264,7 @@ final class PeerConnectionEngine {
     private var isListening = false
 
     private var controlSession: PeerChannelSession?
+    private var controlSessionGeneration: UInt64 = 0
     private var bulkSession: PeerChannelSession?
     private var activeRemoteBulkPort: UInt16 = PeerWireConstants.bulkPort
     private var lastControlActivityMs: Int64 = 0
@@ -1330,6 +1331,14 @@ final class PeerConnectionEngine {
         stateLock.lock()
         defer { stateLock.unlock() }
         return controlSession != nil && !(controlSession?.isClosed ?? true)
+    }
+
+    /// 单调递增的 Control TCP 会话代际（即使静默替换旧连接且 `isControlConnected` 维持 `true`，代际仍会递增，用于触发音频 `0x40` 重握手）。
+    var activeControlSessionGeneration: UInt64 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard controlSession != nil && !(controlSession?.isClosed ?? true) else { return 0 }
+        return controlSessionGeneration
     }
 
     var isBulkConnected: Bool {
@@ -2337,6 +2346,7 @@ final class PeerConnectionEngine {
         case .control:
             oldSession = controlSession
             controlSession = session
+            controlSessionGeneration &+= 1
             activeRemoteBulkPort = remoteBulkPort
             lastControlActivityMs = nowMs
         case .bulk:

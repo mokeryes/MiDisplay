@@ -648,6 +648,7 @@ public final class AudioUdpMediaEngine {
     private var _onFrameDecoded: ((AudioStreamKey, UInt32, Int) -> Void)?
     private var _onVerifiedDatagramReceived: ((_ datagram: Data, _ sourceHostShortId: UInt32, _ streamKind: AudioStreamKind, _ arrivalMonotonicUs: Int64) -> Void)?
     private var _onRawMda2DatagramReceived: ((_ datagram: Data, _ sourceHostShortId: UInt32, _ arrivalMonotonicUs: Int64) -> Void)?
+    private var _onUnknownPeerDatagram: ((_ sourceHostShortId: UInt32) -> Void)?
 
     public var txSendErrors: UInt64 {
         lock.lock()
@@ -717,6 +718,20 @@ public final class AudioUdpMediaEngine {
         set {
             lock.lock()
             _onRawMda2DatagramReceived = newValue
+            lock.unlock()
+        }
+    }
+
+    /// 非 RT 回调：收到未登记对端 `sourceHostShortId` 的音频 UDP 包时触发，用于上层自愈补发 `0x40` 握手。
+    public var onUnknownPeerDatagram: ((_ sourceHostShortId: UInt32) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onUnknownPeerDatagram
+        }
+        set {
+            lock.lock()
+            _onUnknownPeerDatagram = newValue
             lock.unlock()
         }
     }
@@ -1321,6 +1336,7 @@ public final class AudioUdpMediaEngine {
             lock.lock()
             let knownPeer = peersByShortId[sourceShortId]
             let mda2Cb = _onRawMda2DatagramReceived
+            let unknownCb = _onUnknownPeerDatagram
             if knownPeer != nil && mda2Cb != nil {
                 packetsReceived &+= 1
             } else if knownPeer == nil {
@@ -1331,6 +1347,8 @@ public final class AudioUdpMediaEngine {
             lock.unlock()
             if knownPeer != nil, let mda2Cb {
                 mda2Cb(datagram, sourceShortId, Int64(arrivalUs))
+            } else if knownPeer == nil {
+                unknownCb?(sourceShortId)
             }
             return
         }
@@ -1363,6 +1381,7 @@ public final class AudioUdpMediaEngine {
             lock.lock()
             droppedUnknownPeer &+= 1
             let count = droppedUnknownPeer
+            let unknownCb = _onUnknownPeerDatagram
             lock.unlock()
             AudioDiagnosticsLog.throttledWarn(
                 key: "udp::drop::unknownPeer::\(quickHeader.sourceHostShortId)",
@@ -1374,6 +1393,7 @@ public final class AudioUdpMediaEngine {
                     quickHeader.sourceHostShortId, count, suffix
                 )
             }
+            unknownCb?(quickHeader.sourceHostShortId)
             return
         }
 

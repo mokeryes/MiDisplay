@@ -1499,6 +1499,104 @@ func runAudioMixerStateAndGainTests() {
         )
     }
 
+    check("0x40 AudioSessionHello 1-RTT 防丢失回握、零循环收敛与自愈冷却") {
+        let keyA1 = Data(repeating: 0x11, count: 16)
+        let keyA2 = Data(repeating: 0x22, count: 16)
+
+        // 1. 首次收到对端 Hello -> 必须回发一次本端 0x40
+        try amsExpectEqual(
+            AudioSessionHandshakePolicy.shouldReplyToHello(
+                previousKey: nil,
+                previousUdpPort: nil,
+                previousShortId: nil,
+                incomingKey: keyA1,
+                incomingUdpPort: 49530,
+                incomingShortId: 0x1111_2222,
+                incomingRequestReply: nil
+            ),
+            true
+        )
+
+        // 2. 对端重复相同指纹且 requestReply != true -> 必须终止，绝不死循环
+        try amsExpectEqual(
+            AudioSessionHandshakePolicy.shouldReplyToHello(
+                previousKey: keyA1,
+                previousUdpPort: 49530,
+                previousShortId: 0x1111_2222,
+                incomingKey: keyA1,
+                incomingUdpPort: 49530,
+                incomingShortId: 0x1111_2222,
+                incomingRequestReply: false
+            ),
+            false
+        )
+
+        // 3. 对端重启换新密钥或换端口 -> 立即回发本端 0x40（解决静默换链后单边 peers=0）
+        try amsExpectEqual(
+            AudioSessionHandshakePolicy.shouldReplyToHello(
+                previousKey: keyA1,
+                previousUdpPort: 49530,
+                previousShortId: 0x1111_2222,
+                incomingKey: keyA2,
+                incomingUdpPort: 49530,
+                incomingShortId: 0x1111_2222,
+                incomingRequestReply: nil
+            ),
+            true
+        )
+        try amsExpectEqual(
+            AudioSessionHandshakePolicy.shouldReplyToHello(
+                previousKey: keyA1,
+                previousUdpPort: 49530,
+                previousShortId: 0x1111_2222,
+                incomingKey: keyA1,
+                incomingUdpPort: 49531,
+                incomingShortId: 0x1111_2222,
+                incomingRequestReply: nil
+            ),
+            true
+        )
+
+        // 4. 显式 requestReply=true 即使指纹未变也应回发一次
+        try amsExpectEqual(
+            AudioSessionHandshakePolicy.shouldReplyToHello(
+                previousKey: keyA1,
+                previousUdpPort: 49530,
+                previousShortId: 0x1111_2222,
+                incomingKey: keyA1,
+                incomingUdpPort: 49530,
+                incomingShortId: 0x1111_2222,
+                incomingRequestReply: true
+            ),
+            true
+        )
+
+        // 5. 自愈限频 3s 冷却校验
+        try amsExpectEqual(AudioSessionHandshakePolicy.shouldSendSelfHealHello(nowUptime: 10.0, lastAttemptUptime: 0), true)
+        try amsExpectEqual(AudioSessionHandshakePolicy.shouldSendSelfHealHello(nowUptime: 12.5, lastAttemptUptime: 10.0), false)
+        try amsExpectEqual(AudioSessionHandshakePolicy.shouldSendSelfHealHello(nowUptime: 13.0, lastAttemptUptime: 10.0), true)
+
+        // 6. JSON 向后兼容：旧版不含 requestReply 的 0x40 仍可正常解码，新版 requestReply=true 完整往返
+        let legacyJson = #"{"v":1,"hostId":"win-uuid","hostShortId":12345,"udpMediaPort":49530,"sessionKeyHex":"00112233445566778899aabbccddeeff","capabilities":["pcm16_5ms"],"osVersion":"Windows"}"#
+        let decodedLegacy = try JSONDecoder().decode(AudioSessionHelloPacket.self, from: Data(legacyJson.utf8))
+        try amsExpectEqual(decodedLegacy.requestReply, nil)
+
+        let reqHello = AudioSessionHelloPacket(
+            v: 1,
+            hostId: "mac-uuid",
+            hostShortId: 0x8C4C_77CD,
+            udpMediaPort: 49530,
+            sessionKeyHex: "00112233445566778899aabbccddeeff",
+            capabilities: ["pcm16_5ms", "mda2"],
+            osVersion: "macOS",
+            requestReply: true
+        )
+        let encodedReq = try JSONEncoder().encode(reqHello)
+        let decodedReq = try JSONDecoder().decode(AudioSessionHelloPacket.self, from: encodedReq)
+        try amsExpectEqual(decodedReq, reqHello)
+        try amsExpectEqual(decodedReq.requestReply, true)
+    }
+
     if failed > 0 {
         fputs("❌ AudioMixerStateAndGainTests: \(failed)/\(passed + failed) 项测试失败\n", stderr)
         exit(1)

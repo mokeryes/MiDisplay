@@ -1455,3 +1455,46 @@ public enum AudioHostShortId {
         return hash == 0 ? 1 : hash
     }
 }
+
+/// 纯策略状态机：跨设备音频 `0x40 AudioSessionHello` 1-RTT 防丢失与防循环回握判定。
+public enum AudioSessionHandshakePolicy {
+    public static let selfHealCooldownSeconds: TimeInterval = 3.0
+
+    /// 收到对端 `0x40 AudioSessionHello` 时，判定是否应回发一次本端 `0x40`（携带本端既有密钥、`requestReply = nil`）。
+    ///
+    /// 1-RTT 无死循环收敛证明：
+    /// - 仅当对端会话指纹（`sessionKey` / `udpMediaPort` / `hostShortId`）相对本地已登记状态首次出现或发生变更，
+    ///   或对端显式携带 `requestReply == true` 时返回 `true`；
+    /// - 回发报文始终复用本端既有密钥且 `requestReply = nil`，对端收到后对比指纹无变化即刻终止。
+    public static func shouldReplyToHello(
+        previousKey: Data?,
+        previousUdpPort: UInt16?,
+        previousShortId: UInt32?,
+        incomingKey: Data,
+        incomingUdpPort: UInt16,
+        incomingShortId: UInt32,
+        incomingRequestReply: Bool?
+    ) -> Bool {
+        if incomingRequestReply == true {
+            return true
+        }
+        guard let previousKey, let previousUdpPort, let previousShortId else {
+            return true
+        }
+        return previousKey != incomingKey
+            || previousUdpPort != incomingUdpPort
+            || previousShortId != incomingShortId
+    }
+
+    /// 缺失对端音频会话时的运行期自愈限频门控（默认 3 秒冷却）。
+    public static func shouldSendSelfHealHello(
+        nowUptime: TimeInterval,
+        lastAttemptUptime: TimeInterval,
+        cooldownSeconds: TimeInterval = selfHealCooldownSeconds
+    ) -> Bool {
+        if lastAttemptUptime <= 0 {
+            return true
+        }
+        return (nowUptime - lastAttemptUptime) >= cooldownSeconds
+    }
+}

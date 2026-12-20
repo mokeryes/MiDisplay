@@ -7546,6 +7546,15 @@ namespace AudioMixer
                         }
                         LogAudioWarn(msg);
                     }
+                    std::function<void(uint32_t)> unknownCb;
+                    {
+                        std::lock_guard<std::mutex> lock(stateMutex);
+                        unknownCb = callbacks.onUnknownPeerUdpPacket;
+                    }
+                    if (unknownCb)
+                    {
+                        unknownCb(shortId);
+                    }
                 }
 
                 uint64_t const curTxSendErrors = diagTxSendErrors.load(std::memory_order_acquire);
@@ -8183,29 +8192,39 @@ namespace AudioMixer
     {
         if (!m_impl || peerHostId.empty()) return;
 
-        std::lock_guard<std::mutex> lock(m_impl->stateMutex);
-        auto& entry = m_impl->peerSessions[peerHostId];
-        entry.peerHostId = peerHostId;
-        entry.peerHostShortId = (peerHostShortId != 0u) ? peerHostShortId : DeriveHostShortId(peerHostId);
-        entry.peerIp = peerIp;
-        entry.peerUdpPort = (peerUdpPort != 0u) ? peerUdpPort : PeerProtocol::kUdpAudioMediaPort;
+        {
+            std::lock_guard<std::mutex> lock(m_impl->stateMutex);
+            auto& entry = m_impl->peerSessions[peerHostId];
+            entry.peerHostId = peerHostId;
+            entry.peerHostShortId = (peerHostShortId != 0u) ? peerHostShortId : DeriveHostShortId(peerHostId);
+            entry.peerIp = peerIp;
+            entry.peerUdpPort = (peerUdpPort != 0u) ? peerUdpPort : PeerProtocol::kUdpAudioMediaPort;
 
-        // 修复 H3：若 0x45 订阅已先到达或已缓存非零 targetUdpPort，保留该订阅端口不被覆写
-        auto sIt = m_impl->subscriptions.find(peerHostId);
-        if (sIt != m_impl->subscriptions.end() && sIt->second.targetUdpPort != 0u)
-        {
-            entry.subscribedUdpPort = sIt->second.targetUdpPort;
-        }
-        else
-        {
-            entry.subscribedUdpPort = entry.peerUdpPort;
-        }
-        entry.sessionKey = sessionKey16;
+            // 修复 H3：若 0x45 订阅已先到达或已缓存非零 targetUdpPort，保留该订阅端口不被覆写
+            auto sIt = m_impl->subscriptions.find(peerHostId);
+            if (sIt != m_impl->subscriptions.end() && sIt->second.targetUdpPort != 0u)
+            {
+                entry.subscribedUdpPort = sIt->second.targetUdpPort;
+            }
+            else
+            {
+                entry.subscribedUdpPort = entry.peerUdpPort;
+            }
+            entry.sessionKey = sessionKey16;
 
 #ifdef _WIN32
-        ResolvePeerSockAddr(entry.peerIp, entry.subscribedUdpPort, m_impl->udpSocketIsIpv6, entry.resolvedAddr, entry.resolvedAddrLen);
+            ResolvePeerSockAddr(entry.peerIp, entry.subscribedUdpPort, m_impl->udpSocketIsIpv6, entry.resolvedAddr, entry.resolvedAddrLen);
 #endif
-        m_impl->peerSessionsVersion.fetch_add(1u, std::memory_order_release);
+            m_impl->peerSessionsVersion.fetch_add(1u, std::memory_order_release);
+        }
+
+        (void)m_impl->routingCoordinator.SubmitRoutingUpdate();
+#ifdef _WIN32
+        if (m_impl->running.load(std::memory_order_acquire))
+        {
+            m_impl->SignalControlWakeWin32();
+        }
+#endif
     }
 
     void AudioMixerEngine::UpdatePeerEndpoint(
@@ -8239,6 +8258,13 @@ namespace AudioMixer
         ResolvePeerSockAddr(entry.peerIp, targetPort, m_impl->udpSocketIsIpv6, entry.resolvedAddr, entry.resolvedAddrLen);
 #endif
         m_impl->peerSessionsVersion.fetch_add(1u, std::memory_order_release);
+    }
+
+    bool AudioMixerEngine::HasPeerSession(std::string const& peerHostId) const
+    {
+        if (!m_impl || peerHostId.empty()) return false;
+        std::lock_guard<std::mutex> lock(m_impl->stateMutex);
+        return m_impl->peerSessions.find(peerHostId) != m_impl->peerSessions.end();
     }
 
     std::optional<PeerSessionTargetInfo> AudioMixerEngine::GetPeerSessionTarget(std::string const& peerHostId) const

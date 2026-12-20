@@ -743,6 +743,7 @@ namespace PeerLink
             else if (snap.controlConnected)
             {
                 snap.state = ConnectionState::Connected;
+                snap.controlSessionGeneration = controlChannel->generation;
                 snap.activePeerIp = controlChannel->peerIp;
                 snap.activePeerScopeId = controlChannel->peerScopeId;
                 snap.activeIsLinkLocal = controlChannel->isLinkLocal;
