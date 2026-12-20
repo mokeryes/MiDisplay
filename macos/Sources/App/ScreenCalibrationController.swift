@@ -245,9 +245,9 @@ final class ScreenCalibrationController: ObservableObject {
         }
 
         softKvm.enterCalibrationSession(asDriver: activeDriverHostId == localHostId)
-        syncRustCalibrationStart(driverHostId: activeDriverHostId, nowMs: tsMs)
         installDirectEventMonitorsIfNeeded()
         renderOverlayNow(preferredInitiatorScreenPoint: currentCursorCGPoint())
+        syncRustCalibrationStart(driverHostId: activeDriverHostId, nowMs: tsMs)
         if let cursorPt = currentCursorCGPoint() {
             updateGuidesAndBroadcastCursor(cgPoint: cursorPt, dragging: false, forceSend: true)
         }
@@ -334,7 +334,7 @@ final class ScreenCalibrationController: ObservableObject {
         }
 
         syncRustCalibrationConfirm(nowMs: peerLink.canonicalNowMs())
-        teardownCalibrationSession(logReason: logReason, preserveKvmSession: true)
+        teardownCalibrationSession(logReason: logReason, preserveKvmSession: true, skipRustCancel: true)
     }
 
     func abortCalibration(reason: String, notifyPeer: Bool) {
@@ -692,9 +692,9 @@ final class ScreenCalibrationController: ObservableObject {
         lastCursorSyncSentMs = 0
 
         softKvm.enterCalibrationSession(asDriver: localIsDriver)
-        syncRustCalibrationStart(driverHostId: activeDriverHostId, nowMs: payload.tsMs)
         installDirectEventMonitorsIfNeeded()
         renderOverlayNow(preferredInitiatorScreenPoint: localIsInitiator ? currentCursorCGPoint() : nil)
+        syncRustCalibrationStart(driverHostId: activeDriverHostId, nowMs: payload.tsMs)
         resetInactivityTimer()
 
         AppLogger.shared.info(
@@ -753,7 +753,11 @@ final class ScreenCalibrationController: ObservableObject {
 
     // MARK: - 5. 内部渲染、几何判定、坐标补偿与观察者接线
 
-    private func teardownCalibrationSession(logReason: String, preserveKvmSession: Bool) {
+    private func teardownCalibrationSession(
+        logReason: String,
+        preserveKvmSession: Bool,
+        skipRustCancel: Bool = false
+    ) {
         inactivityTimer?.invalidate()
         inactivityTimer = nil
         stopDragRenderTimer()
@@ -782,10 +786,16 @@ final class ScreenCalibrationController: ObservableObject {
         }
 
         overlay.hideAll()
-        syncRustCalibrationCancel(
-            reason: (logReason.contains("abort") || logReason.contains("esc")) ? .abortSafety : .userCancel,
-            nowMs: peerLink.canonicalNowMs()
-        )
+        if !skipRustCancel {
+            let cancelReason: RustCalibrationReason =
+                (!logReason.hasPrefix("user_commit") && (logReason.contains("abort") || logReason.contains("esc")))
+                ? .abortSafety
+                : .userCancel
+            syncRustCalibrationCancel(
+                reason: cancelReason,
+                nowMs: peerLink.canonicalNowMs()
+            )
+        }
         softKvm.exitCalibrationSession(preserveActiveSession: preserveKvmSession)
 
         AppLogger.shared.info("实屏校准已结束 (reason=\(logReason), preserveKvm=\(preserveKvmSession))", category: .peer)

@@ -66,6 +66,8 @@ final class SoftKvmController: ObservableObject {
     @Published private(set) var lastStatusNotice: String?
     @Published private(set) var kvmEngineBackend: KvmEngineBackend = .legacy
 
+    /// 运行时切换后端（`.legacy` ↔ `.rustCoreV3`）时触发，通知 `AppState` 重新接线或解绑 DDC / PeerLink / 校准控制器。
+    var onSynergyBridgeChanged: ((RustSynergyBridge?) -> Void)?
     private(set) var rustSynergyBridge: RustSynergyBridge?
     private var lastSecureEventInputEnabled: Bool = false
     private var lastSyncedRustPoolMode: UInt8 = KvmPoolModeCode.locked
@@ -552,6 +554,7 @@ final class SoftKvmController: ObservableObject {
 
     /// 运行时灰度切换 `KvmEngineV3` 后端（支持 AB 对比与一键回退 `.legacy`）。
     func setKvmEngineV3Enabled(_ enabled: Bool) {
+        let previousBackend = kvmEngineBackend
         Config.kvmEngineV3Enabled = enabled
         if enabled {
             if rustSynergyBridge == nil,
@@ -575,6 +578,9 @@ final class SoftKvmController: ObservableObject {
         } else {
             rustSynergyBridge?.setEngineV3Enabled(false)
             kvmEngineBackend = .legacy
+        }
+        if kvmEngineBackend != previousBackend {
+            onSynergyBridgeChanged?(kvmEngineBackend == .rustCoreV3 ? rustSynergyBridge : nil)
         }
         AppLogger.shared.info("Soft KVM / DisplaySync 引擎后端已切换为 \(kvmEngineBackend.rawValue)", category: .peer)
     }
@@ -638,6 +644,20 @@ final class SoftKvmController: ObservableObject {
         let isSelf = (userData == SoftKvmWireConstants.selfInjectedMagicTag)
         let monoUs = PeerClockSync.monotonicNowUs()
         switch type {
+        case .flagsChanged:
+            let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+            guard let usage = HidKeyMap.hidUsage(for: keyCode),
+                  let isDown = HidKeyMap.modifierIsPressed(for: keyCode, flags: event.flags) else {
+                return nil
+            }
+            return MdLocalHidEvent(
+                kind: isDown ? MdLocalHidKind.keyDown : MdLocalHidKind.keyUp,
+                actor_kind: 0,
+                hid_usage: usage,
+                x: 0, y: 0, dx: 0, dy: 0,
+                flags: isSelf ? MdLocalHidFlag.selfInjectedMagic : 0,
+                host_mono_us: monoUs
+            )
         case .keyDown, .keyUp:
             let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
             guard let usage = HidKeyMap.hidUsage(for: keyCode) else { return nil }
@@ -692,8 +712,10 @@ final class SoftKvmController: ObservableObject {
             )
         case .scrollWheel:
             let isContinuous = event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
-            let dx = Int32(clamping: event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2))
-            let dy = Int32(clamping: event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1))
+            let dxField: CGEventField = isContinuous ? .scrollWheelEventPointDeltaAxis2 : .scrollWheelEventDeltaAxis2
+            let dyField: CGEventField = isContinuous ? .scrollWheelEventPointDeltaAxis1 : .scrollWheelEventDeltaAxis1
+            let dx = Int32(clamping: event.getIntegerValueField(dxField))
+            let dy = Int32(clamping: event.getIntegerValueField(dyField))
             var flags: UInt32 = isSelf ? MdLocalHidFlag.selfInjectedMagic : 0
             if !isSelf && isContinuous {
                 flags |= MdLocalHidFlag.touchpadSmooth
@@ -712,10 +734,13 @@ final class SoftKvmController: ObservableObject {
     }
 
     private func drainRustInjectBatch() {
-        guard let bridge = rustSynergyBridge else { return }
+        guard kvmEngineBackend == .rustCoreV3, let bridge = rustSynergyBridge else { return }
         let batch = bridge.popInjectBatch(maxCount: 128)
         guard !batch.isEmpty else { return }
+        let aiActorKind = UInt8(MD_ACTOR_AI_AGENT.rawValue)
         for ev in batch {
+            // Legacy Swift 仍托管人类 KVM 路由与 KeyUp sweep；此处仅注入 AI Agent 事件/清理，防止退回 Locked 时双重 KeyUp
+            guard ev.actor_kind == aiActorKind else { continue }
             switch ev.kind {
             case MdInjectKind.keyHid:
                 let isDown = (ev.param1 != 0)
@@ -966,6 +991,9 @@ final class SoftKvmController: ObservableObject {
     }
 
     deinit {
+        rustSynergyBridge?.onInjectReady = nil
+        rustSynergyBridge?.ddcExecute = nil
+        rustSynergyBridge?.shutdown()
         cursorReassertWorkItem?.cancel()
         calibrationEscPendingUpFallbackWorkItem?.cancel()
         statusNoticeClearWorkItem?.cancel()
@@ -1464,12 +1492,15 @@ final class SoftKvmController: ObservableObject {
         for name in sleepNames {
             let obs = wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.rustSynergyBridge?.notifySensitiveBoundary(
-                        kind: MdSensitiveBoundaryKind.sessionLocked,
-                        detail: name.rawValue,
-                        nowMonoUs: PeerClockSync.monotonicNowUs()
-                    )
-                    self?.emergencyReleaseAndReset(reason: "system_sleep")
+                    guard let self else { return }
+                    if self.kvmEngineBackend == .rustCoreV3 {
+                        self.rustSynergyBridge?.notifySensitiveBoundary(
+                            kind: MdSensitiveBoundaryKind.sessionLocked,
+                            detail: name.rawValue,
+                            nowMonoUs: PeerClockSync.monotonicNowUs()
+                        )
+                    }
+                    self.emergencyReleaseAndReset(reason: "system_sleep")
                 }
             }
             workspaceObservers.append(obs)
@@ -1505,12 +1536,15 @@ final class SoftKvmController: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.rustSynergyBridge?.notifySensitiveBoundary(
-                    kind: MdSensitiveBoundaryKind.sessionLocked,
-                    detail: "com.apple.screenIsLocked",
-                    nowMonoUs: PeerClockSync.monotonicNowUs()
-                )
-                self?.emergencyReleaseAndReset(reason: "screen_locked")
+                guard let self else { return }
+                if self.kvmEngineBackend == .rustCoreV3 {
+                    self.rustSynergyBridge?.notifySensitiveBoundary(
+                        kind: MdSensitiveBoundaryKind.sessionLocked,
+                        detail: "com.apple.screenIsLocked",
+                        nowMonoUs: PeerClockSync.monotonicNowUs()
+                    )
+                }
+                self.emergencyReleaseAndReset(reason: "screen_locked")
             }
         }
         distributedObservers.append(lockObs)
@@ -2024,14 +2058,6 @@ final class SoftKvmController: ObservableObject {
             return Unmanaged.passUnretained(event)
         }
 
-        // Phase 3 RustSynergyBridge: 转发真实物理 HID 事件至 Rust 对称引擎（保持 0x4D494453 免疫、3×Esc 收回与 Phase 5 抢占）
-        if kvmEngineBackend == .rustCoreV3, let bridge = rustSynergyBridge {
-            syncSecureEventInputBoundary()
-            if let localHid = makeLocalHidEvent(type: type, event: event) {
-                _ = bridge.onLocalHidEvent(localHid)
-            }
-        }
-
         // 最高优先级前置拦截：实屏校准态（及刚退出校准等待配对 keyUp 期间）单按 ESC 100% 截停，零泄漏给本机或对端
         if !isRecordingCustomTrigger && (type == .keyDown || type == .keyUp) {
             let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
@@ -2069,6 +2095,14 @@ final class SoftKvmController: ObservableObject {
 
         guard effectiveEnabled, !isRecordingCustomTrigger else {
             return Unmanaged.passUnretained(event)
+        }
+
+        // Phase 3 RustSynergyBridge: 转发真实物理 HID 事件至 Rust 对称引擎（置于校准 ESC 拦截与录制门禁之后，杜绝误触发 3×Esc）
+        if kvmEngineBackend == .rustCoreV3, let bridge = rustSynergyBridge {
+            syncSecureEventInputBoundary()
+            if let localHid = makeLocalHidEvent(type: type, event: event) {
+                _ = bridge.onLocalHidEvent(localHid)
+            }
         }
 
         // 全对称顶层快捷键与紧急退出拦截（方案 A：单快捷键锁屏，隐藏 3×Esc 紧急收回）：

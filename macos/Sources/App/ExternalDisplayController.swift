@@ -1074,6 +1074,9 @@ final class ExternalDisplayController: ObservableObject, Identifiable {
         return true
     }
 
+    /// 只要持有活跃 I2C DDC 队列即可接力切源（兼容只写 VCP 0x60 与 Alpha 遮罩模式显示器）
+    var canExecuteRelayInputSwitch: Bool { ddcQueue != nil }
+
     /// 供 Peer Link `DdcRelayRequest` 调用：只要本机持有活跃 I2C 队列即可执行切源（兼容 0x60 与自定义 16-bit/0xF4 规格）。
     @discardableResult
     func executeRelayInputSwitch(to code: UInt16) -> Bool {
