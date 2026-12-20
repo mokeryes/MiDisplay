@@ -160,6 +160,9 @@ else
 fi
 
 # 内置声明式主题包（liquid-glass / hybrid-neumorphism 等只读资源）
+mkdir -p "$APP/Contents/Resources/Fonts"
+cp Assets/Fonts/NotoSansSC.ttf Assets/Fonts/OFL.txt "$APP/Contents/Resources/Fonts/"
+
 if [ -d "themes" ]; then
   mkdir -p "$APP/Contents/Resources/themes"
   for theme_dir in themes/*(/N); do

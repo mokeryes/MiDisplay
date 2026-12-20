@@ -1376,7 +1376,6 @@ void UIP3ControlCenterWindow::RebuildHomePage()
     m_homeCanvasSlot.Child(m_homeCanvas->Root());
     UIBase::Base01GroupOptions canvasGrpOpts{};
     canvasGrpOpts.title = L"屏幕排列";
-    canvasGrpOpts.subtitle = L"选择屏幕调整位置或校准";
     canvasGrpOpts.accessibleName = L"屏幕排列只读概览";
     m_homeGroups.push_back(UIBase::CreateBase01Group(snap, m_homeCanvasSlot, std::move(canvasGrpOpts)));
     // Keep the overview anchored on the physical arrangement. With no topology,
@@ -1711,7 +1710,7 @@ void UIP3ControlCenterWindow::RebuildThemePage()
 
     UIBase::Base01GroupOptions visGrpOpts{};
     visGrpOpts.title = L"快捷面板";
-    visGrpOpts.subtitle = L"隐藏快捷面板中的项目不会停止后台服务";
+    visGrpOpts.subtitle = L"隐藏项目后，后台服务继续运行";
     m_themeGroups.push_back(UIBase::CreateBase01Group(snap, visList, std::move(visGrpOpts)));
     auto const visibilityGroup = m_themeGroups.back().Root();
 
@@ -1869,8 +1868,8 @@ void UIP3ControlCenterWindow::RebuildThemePage()
             ? L"Liquid Glass"
             : L"混合新拟态";
         std::wstring const desc = (tidW == UIP3Shell::kThemeLiquidGlass)
-            ? L"液态玻璃 · 通透的层次与柔和边缘"
-            : L"柔和的哑光表面与立体按键";
+            ? L"半透明材质"
+            : L"哑光表面 · 立体按键";
 
         std::wstring badgeValue = L"可用";
         UITheme::SemanticTone badgeTone = UITheme::SemanticTone::Neutral;
@@ -1959,38 +1958,60 @@ void UIP3ControlCenterWindow::RebuildThemePage()
         btnCol.Orientation(Orientation::Horizontal);
         btnCol.Spacing(8.0);
 
-        UIBase::Base02ButtonOptions applyOpts{};
-        applyOpts.label = isApplied ? L"当前生效" : (isBusy ? L"切换中" : L"应用主题");
-        applyOpts.variant = isApplied ? UIBase::Base02Variant::Standard : UIBase::Base02Variant::Prominent;
-        applyOpts.enabled = state.liveSwitchingEnabled && !isApplied && !isBusy
-            && status != UIP3Shell::ThemeItemStatus::Unavailable;
-        applyOpts.selected = isApplied;
-        applyOpts.busy = isBusy;
-        applyOpts.minHeight = 32.0;
-        applyOpts.accessibleName = L"应用主题：" + title;
-        UITheme::AppearanceMode const targetApp = state.activeAppearance;
-        applyOpts.onClick = [this, alive = m_alive, tidUtf8, tidW, targetApp] {
-            if (!alive || !*alive) return;
-            if (!m_themeRuntime.PrepareOptimisticRequest(tidW, targetApp)) return;
-            bool const sent = m_callbacks.requestThemeApply
-                && m_callbacks.requestThemeApply(tidUtf8, targetApp);
-            if (!sent)
-            {
-                m_themeRuntime.FailOptimisticRequest(tidW, L"主题切换请求未送达托盘，请重试");
-            }
-            SwitchVisiblePage(UITransition::Page::Theme, true);
-        };
-        if (applyOpts.enabled)
+        if (isApplied)
         {
-            auto pick = UIBase::Detail::ActionTarget(cardHeader);
-            pick.UseSystemFocusVisuals(true);
-            Automation::AutomationProperties::SetName(pick, winrt::hstring(applyOpts.accessibleName));
-            pick.Click([apply = applyOpts.onClick](auto const&, auto const&) { apply(); });
-            cardGrid.Children().Append(pick);
+            cardGrid.Children().Append(cardHeader);
+            FontIcon check;
+            check.Glyph(L"\uE73E");
+            check.FontSize(13.0);
+            check.Foreground(UIThemeWin::ToBrush(snap.tokens.Color("color.ink")));
+            check.VerticalAlignment(VerticalAlignment::Center);
+            Automation::AutomationProperties::SetAccessibilityView(
+                check, Automation::Peers::AccessibilityView::Raw);
+            btnCol.Children().Append(check);
+
+            TextBlock current;
+            current.Text(winrt::hstring(badgeValue));
+            UIThemeWin::ApplyFontSpec(current, snap.tokens.typeCaption, scale);
+            current.Foreground(UIThemeWin::ToBrush(snap.tokens.Color("color.ink")));
+            current.VerticalAlignment(VerticalAlignment::Center);
+            Automation::AutomationProperties::SetName(current, winrt::hstring(title + L"，" + badgeValue));
+            btnCol.Children().Append(current);
         }
-        else cardGrid.Children().Append(cardHeader);
-        m_themeButtons.push_back(UIBase::CreateBase02ActionButton(snap, std::move(applyOpts)));
-        btnCol.Children().Append(m_themeButtons.back().Root());
+        else
+        {
+            UIBase::Base02ButtonOptions applyOpts{};
+            applyOpts.label = isBusy ? L"切换中" : L"应用主题";
+            applyOpts.variant = UIBase::Base02Variant::Prominent;
+            applyOpts.enabled = state.liveSwitchingEnabled && !isBusy
+                && status != UIP3Shell::ThemeItemStatus::Unavailable;
+            applyOpts.busy = isBusy;
+            applyOpts.minHeight = 32.0;
+            applyOpts.accessibleName = L"应用主题：" + title;
+            UITheme::AppearanceMode const targetApp = state.activeAppearance;
+            applyOpts.onClick = [this, alive = m_alive, tidUtf8, tidW, targetApp] {
+                if (!alive || !*alive) return;
+                if (!m_themeRuntime.PrepareOptimisticRequest(tidW, targetApp)) return;
+                bool const sent = m_callbacks.requestThemeApply
+                    && m_callbacks.requestThemeApply(tidUtf8, targetApp);
+                if (!sent)
+                {
+                    m_themeRuntime.FailOptimisticRequest(tidW, L"主题切换请求未送达托盘，请重试");
+                }
+                SwitchVisiblePage(UITransition::Page::Theme, true);
+            };
+            if (applyOpts.enabled)
+            {
+                auto pick = UIBase::Detail::ActionTarget(cardHeader);
+                pick.UseSystemFocusVisuals(true);
+                Automation::AutomationProperties::SetName(pick, winrt::hstring(applyOpts.accessibleName));
+                pick.Click([apply = applyOpts.onClick](auto const&, auto const&) { apply(); });
+                cardGrid.Children().Append(pick);
+            }
+            else cardGrid.Children().Append(cardHeader);
+            m_themeButtons.push_back(UIBase::CreateBase02ActionButton(snap, std::move(applyOpts)));
+            btnCol.Children().Append(m_themeButtons.back().Root());
+        }
 
         UIBase::Base02ButtonOptions prevOpts{};
         prevOpts.label = L"预览";
@@ -2250,7 +2271,6 @@ void UIP3ControlCenterWindow::RebuildThemePage()
 
     UIBase::Base01GroupOptions themeGrpOpts{};
     themeGrpOpts.title = L"界面主题";
-    themeGrpOpts.subtitle = L"选择一种风格，应用到本机所有窗口";
     m_themeGroups.push_back(UIBase::CreateBase01Group(snap, themeBody, std::move(themeGrpOpts)));
     m_themePageHost.Children().Append(m_themeGroups.back().Root());
     m_themePageHost.Children().Append(visibilityGroup);

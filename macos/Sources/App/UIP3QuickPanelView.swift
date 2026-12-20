@@ -753,7 +753,7 @@ struct UIP3QuickPanelView: View {
                     } else {
                         UIBaseSettingsRow(
                             title: "文件传输",
-                            summary: "当前无活跃传输任务 · 点击管理接收目录与拖放说明",
+                            summary: "暂无传输任务",
                             systemImage: "arrow.up.arrow.down.circle",
                             isNavigable: true,
                             onOpen: {
@@ -857,8 +857,7 @@ struct UIP3QuickPanelView: View {
         }()
 
         return UIBaseGroup(
-            title: "多机协同状态",
-            subtitle: "只读摘要 · 完整操作在控制中心"
+            title: "多机协同"
         ) {
             VStack(alignment: .leading, spacing: p.spaceRow) {
                 HStack(spacing: p.spaceInline) {
@@ -928,8 +927,8 @@ struct UIP3QuickPanelView: View {
                 ?? "系统默认输出"
 
             UIBaseGroup(
-                title: "音频路由摘要",
-                subtitle: state.showAudioMixerInPanel ? "只读摘要 · 完整混音在控制中心" : "已在面板隐藏音频混音模块"
+                title: "音频状态",
+                subtitle: state.showAudioMixerInPanel ? nil : "混音已隐藏"
             ) {
                 VStack(alignment: .leading, spacing: p.spaceRow) {
                     UIBaseStatusReadout(

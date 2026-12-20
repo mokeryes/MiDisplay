@@ -301,7 +301,7 @@ namespace UIThemeWin
         switch (family)
         {
         case UITheme::FontFamily::System:
-            return FontFamily(L"Segoe UI Variable Text, Microsoft YaHei UI");
+            return FontFamily(L"ms-appx:///Fonts/NotoSansSC.ttf#Noto Sans SC, Segoe UI Variable Text, Microsoft YaHei UI");
         case UITheme::FontFamily::Serif:
             return FontFamily(L"Georgia, Microsoft YaHei UI");
         case UITheme::FontFamily::Mono:

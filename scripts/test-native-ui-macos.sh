@@ -4,7 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 arch="$(uname -m)"
 out=build/native-ui-review
-mkdir -p "$out"
+mkdir -p "$out/Fonts"
+cp Assets/Fonts/NotoSansSC.ttf Assets/Fonts/OFL.txt "$out/Fonts/"
 if [[ ! -f "build/aec3/libmidisplay_aec3_${arch}.a" ]]; then
     ARCHS="$arch" ./scripts/build-aec3-macos.sh
 fi

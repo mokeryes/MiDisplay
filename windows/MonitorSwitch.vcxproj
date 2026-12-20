@@ -317,9 +317,11 @@
 
   <Target Name="CopyDeviceAssets" AfterTargets="Build">
     <ItemGroup>
+      <UiFontFiles Include="$(ProjectDir)..\Assets\Fonts\NotoSansSC.ttf;$(ProjectDir)..\Assets\Fonts\OFL.txt" />
       <DeviceJarFiles Include="$(ProjectDir)..\Assets\*.jar;$(ProjectDir)Assets\*.apk" />
       <ThemeManifestFiles Include="$(ProjectDir)..\themes\**\theme.json" />
     </ItemGroup>
+    <Copy SourceFiles="@(UiFontFiles)" DestinationFolder="$(OutDir)Fonts\" SkipUnchangedFiles="true" />
     <Copy SourceFiles="@(DeviceJarFiles)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
     <Copy SourceFiles="@(ThemeManifestFiles)" DestinationFiles="@(ThemeManifestFiles-&gt;'$(OutDir)themes\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" Condition="'@(ThemeManifestFiles)' != ''" />
   </Target>

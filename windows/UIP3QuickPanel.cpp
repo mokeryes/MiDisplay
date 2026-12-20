@@ -1333,7 +1333,7 @@ void UIP3QuickPanel::BuildAudioTab()
     content.Children().Append(m_summaryReadouts.back().Root());
 
     UIBase::Base02ButtonOptions jumpOpts{};
-    jumpOpts.label = L"在控制中心管理音频";
+    jumpOpts.label = L"音频设置";
     jumpOpts.variant = UIBase::Base02Variant::Standard;
     jumpOpts.minHeight = 32.0;
     jumpOpts.accessibleName = L"打开音频设置";
@@ -1350,8 +1350,7 @@ void UIP3QuickPanel::BuildAudioTab()
 
     UIBase::Base01GroupOptions grpOpts{};
     grpOpts.compact = true;
-    grpOpts.title = L"音频协同摘要";
-    grpOpts.subtitle = L"只读状态预览，路由与设备配置请在控制中心操作";
+    grpOpts.title = L"音频状态";
     m_summaryGroups.push_back(UIBase::CreateBase01Group(snap, content, std::move(grpOpts)));
     m_audioTabHost.Children().Append(m_summaryGroups.back().Root());
 }
@@ -2695,7 +2694,7 @@ void UIP3QuickPanel::SyncRepairNotice(bool force)
     stack.Children().Append(m_repairNotice->Root());
 
     UIBase::Base02ButtonOptions jumpOpts{};
-    jumpOpts.label = L"在控制中心查看此屏";
+    jumpOpts.label = L"显示器详情";
     jumpOpts.variant = UIBase::Base02Variant::Outlined;
     jumpOpts.minHeight = 30.0;
     jumpOpts.accessibleName = L"在控制中心打开此显示器的连接设置";

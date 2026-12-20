@@ -86,6 +86,7 @@ struct UIP4DisplaySelectorList: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 5) {
                     Image(systemName: item.kind == .builtin ? "laptopcomputer" : "display")
+                        .font(.system(size: 16, weight: .medium))
                     Text(item.displayName)
                         .lineLimit(1)
                         .truncationMode(.middle)

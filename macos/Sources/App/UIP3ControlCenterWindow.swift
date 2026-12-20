@@ -374,7 +374,7 @@ private struct UIP3ControlCenterContentView: View {
         } label: {
             HStack(spacing: p.spaceInline) {
                 Image(systemName: target.symbolName)
-                    .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                    .font(.system(size: 17, weight: isSelected ? .semibold : .medium))
                     .foregroundStyle(isSelected ? p.onSelected : p.ink)
                     .frame(width: 18)
 
@@ -383,7 +383,7 @@ private struct UIP3ControlCenterContentView: View {
                         sizeOverride: 13,
                         weightOverride: isSelected ? .semibold : .medium
                     ))
-                    .foregroundStyle(isSelected ? p.onSelected : p.ink)
+                    .foregroundStyle(isSelected ? p.onSelected : p.ink.opacity(p.isHighContrast ? 1 : 0.88))
                     .lineLimit(1)
 
                 Spacer(minLength: 4)
@@ -633,7 +633,6 @@ private struct UIP3DesktopOverviewPage: View {
             // Screens Read-Only Navigation Cards
             UIBaseGroup(
                 title: "显示器概览",
-                subtitle: "选择显示器查看亮度和详情",
                 isEmpty: overview.screens.isEmpty,
                 emptyMessage: "当前未检测到已配置或在线的显示器，请刷新或前往排列与校准。"
             ) {
@@ -646,8 +645,7 @@ private struct UIP3DesktopOverviewPage: View {
 
             // Synergy / Layout / Audio / Files Read-Only Navigation Entries
             UIBaseGroup(
-                title: "协同与系统入口",
-                subtitle: "快速打开常用功能"
+                title: "常用功能"
             ) {
                 VStack(spacing: p.spaceInline) {
                     UIBaseSettingsRow(
@@ -792,8 +790,7 @@ private struct UIP3ThemeCenterPage: View {
         VStack(alignment: .leading, spacing: p.spaceSection) {
             // Shell-07 Live Dual-Theme & Appearance Selector
             UIBaseGroup(
-                title: "界面主题",
-                subtitle: "选择一种风格，应用到本机所有窗口"
+                title: "界面主题"
             ) {
                 UIBaseActionButton(
                     title: "恢复默认",
@@ -965,7 +962,7 @@ private struct UIP3ThemeCenterPage: View {
             // Panel preferences are independent of the theme reset.
             UIBaseGroup(
                 title: "快捷面板",
-                subtitle: "隐藏快捷面板中的项目不会停止后台服务"
+                subtitle: "隐藏项目后，后台服务继续运行"
             ) {
                 VStack(spacing: p.spaceInline) {
                     if hasSmart {

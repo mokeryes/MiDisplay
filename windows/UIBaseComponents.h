@@ -443,6 +443,7 @@ namespace UIBase
             state_->titleBlock.FontSize((state_->compact ? 14.0 : 16.0) * scale);
             state_->titleBlock.FontWeight(UIThemeWin::ToFontWeight(600));
             state_->titleBlock.Foreground(UIThemeWin::ToBrush(slots.text));
+            state_->titleBlock.Opacity(state_->snapshot.environment.highContrast ? 1.0 : 0.88);
             UIThemeWin::ApplyFontSpec(state_->subtitleBlock, state_->snapshot.tokens.typeCaption, scale);
             state_->subtitleBlock.Foreground(UIThemeWin::ToBrush(slots.detail));
             UIThemeWin::ApplyFontSpec(state_->emptyBlock, slots.labelFont, scale);
@@ -856,6 +857,7 @@ namespace UIBase
             state_->labelBlock.FontWeight(UIThemeWin::ToFontWeight(
                 state_->navigationRow && !state_->logic.IsSelected() ? 400 : 600));
             state_->labelBlock.Foreground(UIThemeWin::ToBrush(fg));
+            state_->labelBlock.Opacity(snap.environment.highContrast || state_->logic.IsSelected() ? 1.0 : 0.88);
 
             if (state_->glyphIcon)
             {
@@ -932,7 +934,7 @@ namespace UIBase
             st->glyphIcon = FontIcon();
             st->glyphIcon.FontFamily(LiquidGlass::IconFontFamily());
             st->glyphIcon.Glyph(winrt::hstring(options.leadingGlyph));
-            st->glyphIcon.FontSize(options.iconOnly ? 16.0 : 13.0);
+            st->glyphIcon.FontSize(options.iconOnly ? 19.0 : 17.0);
             st->glyphIcon.VerticalAlignment(VerticalAlignment::Center);
             content.Children().Append(st->glyphIcon);
         }
@@ -1110,6 +1112,7 @@ namespace UIBase
 
             UIThemeWin::ApplyFontSpec(state_->titleBlock, slots.labelFont, scale);
             state_->titleBlock.Foreground(UIThemeWin::ToBrush(slots.text));
+            state_->titleBlock.Opacity(state_->snapshot.environment.highContrast ? 1.0 : 0.88);
             UIThemeWin::ApplyFontSpec(state_->summaryBlock, state_->snapshot.tokens.typeCaption, scale);
             state_->summaryBlock.Foreground(UIThemeWin::ToBrush(slots.detail));
 
@@ -1193,7 +1196,7 @@ namespace UIBase
             st->icon = FontIcon();
             st->icon.FontFamily(LiquidGlass::IconFontFamily());
             st->icon.Glyph(winrt::hstring(options.iconGlyph));
-            st->icon.FontSize(15.0);
+            st->icon.FontSize(18.0);
             st->icon.HorizontalAlignment(HorizontalAlignment::Center);
             st->icon.VerticalAlignment(VerticalAlignment::Center);
             st->iconWell.Child(st->icon);
@@ -1793,6 +1796,7 @@ namespace UIBase
                 if (state_->columns) v.labelBlock.FontSize(12.5 * scale);
                 v.labelBlock.FontWeight(UIThemeWin::ToFontWeight(selected ? 600 : 500));
                 v.labelBlock.Foreground(UIThemeWin::ToBrush(pillFg));
+                v.labelBlock.Opacity(snap.environment.highContrast || selected ? 1.0 : 0.86);
 
                 if (v.checkIcon)
                 {
@@ -1912,7 +1916,7 @@ namespace UIBase
             if (!vis.meta.glyph.empty())
             {
                 vis.checkIcon.Glyph(winrt::hstring(vis.meta.glyph));
-                vis.checkIcon.FontSize(15.0);
+                vis.checkIcon.FontSize(17.0);
             }
             vis.checkIcon.VerticalAlignment(VerticalAlignment::Center);
             vis.checkIcon.Margin(UIThemeWin::ToThickness(0.0, 0.0, 5.0, 0.0));
@@ -4148,6 +4152,7 @@ namespace UIBase
             UIThemeWin::ApplyFontSpec(state_->titleBlock, slots.labelFont, scale);
             state_->titleBlock.FontWeight(UIThemeWin::ToFontWeight(600));
             state_->titleBlock.Foreground(UIThemeWin::ToBrush(slots.text));
+            state_->titleBlock.Opacity(state_->snapshot.environment.highContrast ? 1.0 : 0.88);
 
             UIThemeWin::ApplyFontSpec(state_->descBlock, state_->snapshot.tokens.typeCaption, scale);
             state_->descBlock.Foreground(UIThemeWin::ToBrush(state_->snapshot.tokens.Color("color.secondary")));

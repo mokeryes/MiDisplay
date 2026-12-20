@@ -62,6 +62,8 @@ jobs:
           test "$(/usr/libexec/PlistBuddy -c 'Print :LSUIElement' build/MiDisplay.app/Contents/Info.plist)" = "false"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' build/MiDisplay.app/Contents/Info.plist)" = "AppIcon"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' build/MiDisplay.app/Contents/Info.plist)" = "$VERSION"
+          cmp Assets/Fonts/NotoSansSC.ttf build/MiDisplay.app/Contents/Resources/Fonts/NotoSansSC.ttf
+          cmp Assets/Fonts/OFL.txt build/MiDisplay.app/Contents/Resources/Fonts/OFL.txt
           test -s "build/MiDisplay.app/Contents/Resources/AppIcon.icns"
           test -s "build/MiDisplay.app/Contents/Resources/MtkDirectTool.jar"
           test -s "build/MiDisplay.app/Contents/Resources/VolDirectTool.jar"

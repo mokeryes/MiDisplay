@@ -22,7 +22,7 @@ private struct ReviewSheet: View {
         VStack(spacing: 12) {
             UIP3QuickPanelHeader(selection: .screen, onSelect: { _ in }, onRefresh: {}, onOpenCenter: {})
             UIP4DisplaySelectorList(items: displays, selectedId: "0") { _ in }
-            UIBaseGroup(title: "亮度与画面调节", subtitle: "DDC/CI · 外接显示器") {
+            UIBaseGroup(title: "亮度与画面") {
                 UIBaseRangeSlider(label: "亮度", reading: .value(72), scrollWheelEnabled: false)
             }
             UIBaseGroup(title: "输入源") {
@@ -74,6 +74,12 @@ private struct ReviewSheet: View {
 private enum NativeUIReview {
     static func main() throws {
         NSApplication.shared.setActivationPolicy(.accessory)
+        guard let regular = UIReadingFont.font(size: 14, weight: .regular),
+              let bold = UIReadingFont.font(size: 14, weight: .bold) else {
+            fatalError("Missing embedded Noto Sans SC")
+        }
+        precondition((CTFontCopyFamilyName(regular) as String).contains("Noto Sans SC"))
+        precondition(CTFontCopyVariation(regular) as? [NSNumber: NSNumber] != CTFontCopyVariation(bold) as? [NSNumber: NSNumber])
         let output = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         let suite = "MiDisplay.NativeUIReview." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!

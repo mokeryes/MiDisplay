@@ -1,5 +1,24 @@
 import SwiftUI
 import AppKit
+import CoreText
+
+// Load only this application's copy. The system font registry stays untouched.
+enum UIReadingFont {
+    static let descriptor: CTFontDescriptor? = {
+        guard let url = Bundle.main.url(forResource: "NotoSansSC", withExtension: "ttf", subdirectory: "Fonts"),
+              let descriptors = CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor]
+        else { return nil }
+        return descriptors.first
+    }()
+
+    static func font(size: CGFloat, weight: Font.Weight) -> CTFont? {
+        guard let descriptor else { return nil }
+        let value: CGFloat = weight == .bold ? 700 : weight == .semibold ? 600 : weight == .medium ? 500 : 400
+        // OpenType 'wght' axis.
+        let variant = CTFontDescriptorCreateCopyWithVariation(descriptor, NSNumber(value: 0x77676874), value)
+        return CTFontCreateWithFontDescriptor(variant, size, nil)
+    }
+}
 
 // MARK: - Core Range Type Aliases
 
@@ -64,6 +83,11 @@ extension UITheme.FontSpec {
         weightOverride: Font.Weight? = nil,
         forceTabular: Bool = false
     ) -> Font {
+        if case .system = family,
+           let face = UIReadingFont.font(size: sizeOverride ?? CGFloat(size), weight: weightOverride ?? swiftUIWeight) {
+            let font = Font(face)
+            return (tabular || forceTabular) ? font.monospacedDigit() : font
+        }
         let base = Font.system(
             size: sizeOverride ?? CGFloat(size),
             weight: weightOverride ?? swiftUIWeight,

@@ -106,7 +106,7 @@ struct UIBaseGroup<Trailing: View, Content: View>: View {
         let slots = p.slots(for: .base01)
         let cardRadius = CGFloat(slots.radius ?? Double(p.radiusCard))
         let cardFill = slots.fill?.swiftUIColor ?? p.surface
-        let titleColor = slots.text?.swiftUIColor ?? p.ink
+        let titleColor = (slots.text?.swiftUIColor ?? p.ink).opacity(p.isHighContrast ? 1 : 0.88)
         let detailColor = slots.detail?.swiftUIColor ?? p.secondary
         let borderColor = p.isHighContrast || p.suppressShadows
             ? p.effectiveContourColor
@@ -362,7 +362,7 @@ private struct UIBaseActionButtonStyle: ButtonStyle {
                     .frame(width: 13, height: 13)
             } else if let systemImage {
                 Image(systemName: systemImage)
-                    .font(.system(size: iconOnly ? 16 : (compact ? 11.5 : 13), weight: iconOnly ? .medium : .semibold))
+                    .font(.system(size: iconOnly ? 19 : (compact ? 15 : 17), weight: iconOnly ? .medium : .semibold))
             }
             if !iconOnly {
                 Text(title)
@@ -507,7 +507,7 @@ struct UIBaseSettingsRow<Trailing: View>: View {
     var body: some View {
         let p = theme.palette
         let slots = p.slots(for: .base03, states: (isHoveringRow && canNavigate) ? [.hover] : [])
-        let titleColor = slots.text?.swiftUIColor ?? p.ink
+        let titleColor = (slots.text?.swiftUIColor ?? p.ink).opacity(p.isHighContrast ? 1 : 0.88)
         let detailColor = slots.detail?.swiftUIColor ?? p.secondary
         let innerRadius = max(8, p.concentricRadius(outer: p.radiusCard, inset: p.spaceCard))
 
@@ -573,7 +573,7 @@ struct UIBaseSettingsRow<Trailing: View>: View {
                     }
                     .overlay {
                         Image(systemName: systemImage)
-                            .font(.system(size: 14, weight: .medium))
+                            .font(.system(size: 18, weight: .medium))
                             .foregroundStyle(titleColor)
                     }
                     .accessibilityHidden(true)
@@ -853,7 +853,7 @@ struct UIBaseOptionGroup<ID: Hashable>: View {
                     HStack(spacing: 5) {
                         if let icon = item.systemImage {
                             Image(systemName: icon)
-                                .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                                .font(.system(size: 17, weight: isSelected ? .semibold : .medium))
                         }
                         Text(item.title)
                             .font(p.snapshot.common.typeBody.swiftUIFont(
@@ -862,7 +862,7 @@ struct UIBaseOptionGroup<ID: Hashable>: View {
                             ))
                             .lineLimit(1)
                     }
-                    .foregroundStyle(textColor)
+                    .foregroundStyle(textColor.opacity(isSelected || p.isHighContrast ? 1 : 0.86))
                     .padding(.horizontal, 12)
                     .frame(maxWidth: .infinity)
                     .frame(height: height - inset * 2)
@@ -974,7 +974,7 @@ struct UIBaseOptionGroup<ID: Hashable>: View {
                             .font(.system(size: 12, weight: .semibold))
                         if let icon = item.systemImage {
                             Image(systemName: icon)
-                                .font(.system(size: 11.5, weight: .medium))
+                                .font(.system(size: 16, weight: .medium))
                         }
                         Text(item.title)
                             .font(p.snapshot.common.typeBody.swiftUIFont(
@@ -2400,7 +2400,7 @@ struct UIBaseConfirmationTrigger: View {
     var body: some View {
         let p = theme.palette
         let slots = p.slots(for: .base12)
-        let titleColor = slots.text?.swiftUIColor ?? p.ink
+        let titleColor = (slots.text?.swiftUIColor ?? p.ink).opacity(p.isHighContrast ? 1 : 0.88)
         let innerRadius = max(8, p.concentricRadius(outer: p.radiusCard, inset: p.spaceCard))
 
         VStack(alignment: .leading, spacing: 8) {
