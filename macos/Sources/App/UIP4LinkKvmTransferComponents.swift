@@ -486,8 +486,12 @@ struct UIP4PeerDiscoveryCard: View {
 
     @Environment(\.uiTheme) private var theme
     @State private var manualDraft = UIP4LinkKvmTransfer.ManualConnectDraft()
+    @State private var manualPortError: String? = nil
 
     private var manualErrorText: String? {
+        if let manualPortError, !manualPortError.isEmpty {
+            return manualPortError
+        }
         guard let validation = manualDraft.lastValidation else { return nil }
         switch validation {
         case .valid:
@@ -581,7 +585,10 @@ struct UIP4PeerDiscoveryCard: View {
                 VStack(alignment: .leading, spacing: p.spaceInline) {
                     let draftBinding = Binding<String>(
                         get: { manualDraft.text },
-                        set: { manualDraft.updateText($0) }
+                        set: {
+                            manualPortError = nil
+                            manualDraft.updateText($0)
+                        }
                     )
                     HStack(alignment: .bottom, spacing: p.spaceInline) {
                         UIBaseTextField(
@@ -610,9 +617,10 @@ struct UIP4PeerDiscoveryCard: View {
     }
 
     private func submitManualConnect() {
+        manualPortError = nil
         let validation = manualDraft.submit()
         if case .valid(let normalized) = validation {
-            state.peerLink.connectToManualIP(normalized)
+            manualPortError = adapter.connectManualPeerTarget(normalized)
         }
     }
 }
@@ -884,27 +892,110 @@ struct UIP4KvmSessionControlCard: View {
 
 @MainActor
 private final class UIP4KvmHotkeyEventMonitor: ObservableObject {
-    private var monitor: Any?
+    private enum Mode {
+        case stopped
+        case recording
+        case escapeTailWindow
+    }
 
-    func start(
-        onEscape: @escaping (NSEvent) -> NSEvent?,
-        onKeyDown: @escaping (NSEvent) -> Void
+    private var monitor: Any?
+    private var mode: Mode = .stopped
+    private var tailWindowTimer: DispatchWorkItem?
+    private var onTailWindowExpired: (() -> Void)?
+
+    var isObservingEscapeTailWindow: Bool {
+        mode == .escapeTailWindow
+    }
+
+    func startRecording(
+        isStillRecording: @escaping () -> Bool,
+        onEscape: @escaping (NSEvent) -> UIP4LinkKvmTransfer.KvmHotkeyRecorderMachine.EscapeOutcome,
+        onKeyDown: @escaping (NSEvent) -> Bool,
+        onTailWindowExpired: @escaping () -> Void
     ) {
         stop()
-        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { event in
-            if event.type == .flagsChanged {
+        mode = .recording
+        self.onTailWindowExpired = onTailWindowExpired
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
+            guard let self else { return event }
+            switch self.mode {
+            case .stopped:
+                self.stop()
+                return event
+
+            case .escapeTailWindow:
+                // 仅观察 800ms 裸 Esc 尾窗态：所有非裸 Esc 或长按重复事件一律零拦截原样放行
+                guard event.type == .keyDown else {
+                    return event
+                }
+                let relevantMods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+                guard event.keyCode == UIP4LinkKvmTransfer.KvmHotkeyDescriptor.escapeKeyCode,
+                      relevantMods.isEmpty else {
+                    return event
+                }
+                guard !event.isARepeat else {
+                    return event
+                }
+                let outcome = onEscape(event)
+                if outcome == .passthroughEmergencyReclaim {
+                    self.stop()
+                }
+                return event
+
+            case .recording:
+                guard isStillRecording() else {
+                    self.stop()
+                    return event
+                }
+                if event.type == .flagsChanged {
+                    return nil
+                }
+                let relevantMods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+                if event.keyCode == UIP4LinkKvmTransfer.KvmHotkeyDescriptor.escapeKeyCode && relevantMods.isEmpty {
+                    guard !event.isARepeat else {
+                        return nil
+                    }
+                    let outcome = onEscape(event)
+                    switch outcome {
+                    case .passthroughEmergencyReclaim:
+                        self.stop()
+                        return event
+                    case .cancelledRecordingKeepPrevious:
+                        self.enterEscapeTailWindow()
+                        return nil
+                    case .notRecording:
+                        self.stop()
+                        return event
+                    }
+                }
+                let didCommitValid = onKeyDown(event)
+                if didCommitValid {
+                    self.stop()
+                }
                 return nil
             }
-            let relevantMods = event.modifierFlags.intersection([.command, .option, .control, .shift])
-            if event.keyCode == UIP4LinkKvmTransfer.KvmHotkeyDescriptor.escapeKeyCode && relevantMods.isEmpty {
-                return onEscape(event)
-            }
-            onKeyDown(event)
-            return nil
         }
     }
 
+    private func enterEscapeTailWindow() {
+        mode = .escapeTailWindow
+        tailWindowTimer?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let expireCallback = self.onTailWindowExpired
+            self.stop()
+            expireCallback?()
+        }
+        tailWindowTimer = work
+        let delaySec = Double(UIP4LinkKvmTransfer.EmergencyReclaimGuard.windowMs) / 1000.0
+        DispatchQueue.main.asyncAfter(deadline: .now() + delaySec, execute: work)
+    }
+
     func stop() {
+        tailWindowTimer?.cancel()
+        tailWindowTimer = nil
+        mode = .stopped
+        onTailWindowExpired = nil
         if let monitor {
             NSEvent.removeMonitor(monitor)
             self.monitor = nil
@@ -912,6 +1003,7 @@ private final class UIP4KvmHotkeyEventMonitor: ObservableObject {
     }
 
     deinit {
+        tailWindowTimer?.cancel()
         if let monitor {
             NSEvent.removeMonitor(monitor)
         }
@@ -1102,13 +1194,21 @@ struct UIP4KvmHotkeyAndRulesCard: View {
                 }
             }
         }
+        .onAppear {
+            let monitor = keyMonitor
+            adapter.onStopKvmHotkeyMonitor = { [weak monitor] in
+                monitor?.stop()
+            }
+        }
         .onChange(of: adapter.isKvmHotkeyRecording) { recording in
-            if !recording {
+            if !recording && !keyMonitor.isObservingEscapeTailWindow {
                 keyMonitor.stop()
             }
         }
         .onDisappear {
             keyMonitor.stop()
+            adapter.onStopKvmHotkeyMonitor = nil
+            adapter.resetKvmEmergencyReclaimGuard()
             if adapter.isKvmHotkeyRecording {
                 adapter.cancelKvmHotkeyRecording()
             }
@@ -1127,29 +1227,29 @@ struct UIP4KvmHotkeyAndRulesCard: View {
     }
 
     private func startRecording() {
+        let monitor = keyMonitor
+        adapter.onStopKvmHotkeyMonitor = { [weak monitor] in
+            monitor?.stop()
+        }
         adapter.beginKvmHotkeyRecording()
-        keyMonitor.start(
-            onEscape: { event in
-                let outcome = adapter.handleKvmHotkeyEscape(
+        keyMonitor.startRecording(
+            isStillRecording: { [weak adapter] in
+                adapter?.isKvmHotkeyRecording == true
+            },
+            onEscape: { [weak adapter] event in
+                guard let adapter else { return .notRecording }
+                return adapter.handleKvmHotkeyEscape(
                     timestampMs: PeerLayoutEngine.currentEpochMs(),
                     isAutoRepeat: event.isARepeat
                 )
-                keyMonitor.stop()
-                switch outcome {
-                case .passthroughEmergencyReclaim:
-                    // 800ms 三次独立 Esc 必须直接放行给紧急收回，绝不拦截
-                    return event
-                case .cancelledRecordingKeepPrevious, .notRecording:
-                    // 单次 Esc 仅取消录制并保留旧值，绝不关闭控制中心窗口
-                    return nil
-                }
             },
-            onKeyDown: { event in
+            onKeyDown: { [weak adapter] event in
+                guard let adapter else { return true }
                 let candidate = Self.descriptor(from: event)
-                let validation = adapter.commitKvmHotkey(candidate: candidate)
-                if validation == .valid {
-                    keyMonitor.stop()
-                }
+                return adapter.commitKvmHotkey(candidate: candidate) == .valid
+            },
+            onTailWindowExpired: { [weak adapter] in
+                adapter?.resetKvmEmergencyReclaimGuard()
             }
         )
     }
@@ -1189,10 +1289,35 @@ struct UIP4MacInputPermissionCard: View {
             switch diag.state {
             case .granted:
                 return ("权限与事件通道正常", "「设备控制和数据访问」已授权，全局输入事件监听（EventTap）运行正常。", .positive, nil)
+            case .standby:
+                return ("按需待命", "辅助功能已授权 · 事件监听按需待命（连接对端或校准时自动激活）。", .positive, nil)
             case .tapInactive:
                 return ("事件监听未激活", "系统权限已授予，但全局 EventTap 尚未就绪，可点击重新检测尝试恢复。", .stale, .recoverable)
             case .denied:
                 return ("需要系统输入权限", "未授予「设备控制和数据访问（辅助功能）」权限，无法捕获或转发跨屏键鼠事件。", .error, .restricted)
+            }
+        }()
+        let tapValueText: String = {
+            switch diag.state {
+            case .granted: return "运行中"
+            case .standby: return "按需待命"
+            case .tapInactive, .denied: return "未激活"
+            }
+        }()
+        let tapStatus: UIBaseStatusReadout.Status = {
+            switch diag.state {
+            case .granted: return .positive
+            case .standby: return .normal
+            case .tapInactive: return .stale
+            case .denied: return .unknown
+            }
+        }()
+        let tapReason: String = {
+            switch diag.state {
+            case .standby:
+                return "辅助功能已授权 · 连接对端或校准时自动激活"
+            default:
+                return statusMeta.title
             }
         }()
 
@@ -1232,9 +1357,9 @@ struct UIP4MacInputPermissionCard: View {
 
                     UIBaseStatusReadout(
                         title: "EventTap 监听通道",
-                        valueText: diag.isEventTapActive ? "运行中" : "未激活",
-                        status: diag.isEventTapActive ? .positive : (diag.isAccessibilityTrusted ? .stale : .unknown),
-                        reason: statusMeta.title,
+                        valueText: tapValueText,
+                        status: tapStatus,
+                        reason: tapReason,
                         prominentNumber: false
                     )
                 }

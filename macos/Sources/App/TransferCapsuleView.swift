@@ -273,7 +273,13 @@ struct TransferCapsuleView: View {
         isPaused: Bool,
         p: UIThemePaletteBridge
     ) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let isVerifying = (!isPaused
+            && snap.phase == .active
+            && snap.manifestFinal
+            && snap.totalBytes > 0
+            && snap.bytesDone >= snap.totalBytes)
+
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .center, spacing: 8) {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(p.tile)
@@ -292,7 +298,11 @@ struct TransferCapsuleView: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                         Spacer(minLength: 4)
-                        if snap.manifestFinal {
+                        if isVerifying {
+                            Text("校验中")
+                                .font(p.snapshot.common.typeCaption.swiftUIFont(sizeOverride: 11, weightOverride: .semibold, forceTabular: true))
+                                .foregroundStyle(p.warningText)
+                        } else if snap.manifestFinal {
                             Text("\(snap.percentageInt)%")
                                 .font(p.snapshot.common.typeNumber.swiftUIFont(sizeOverride: 11.5, weightOverride: .bold, forceTabular: true))
                                 .foregroundStyle(isPaused ? p.warningText : p.ink)
@@ -300,7 +310,12 @@ struct TransferCapsuleView: View {
                     }
 
                     HStack(spacing: 5) {
-                        if isPaused {
+                        if isVerifying {
+                            Text("正在校验完整性并落盘…")
+                                .font(p.snapshot.common.typeCaption.swiftUIFont(sizeOverride: 10.5, weightOverride: .medium, forceTabular: true))
+                                .foregroundStyle(p.warningText)
+                                .lineLimit(1)
+                        } else if isPaused {
                             Text("已暂停 · \(snap.sizeSummaryText)")
                                 .font(p.snapshot.common.typeCaption.swiftUIFont(sizeOverride: 10.5, weightOverride: .medium, forceTabular: true))
                                 .foregroundStyle(p.warningText)
@@ -328,12 +343,14 @@ struct TransferCapsuleView: View {
                 }
 
                 HStack(spacing: 5) {
-                    themedCircleButton(
-                        systemImage: isPaused ? "play.fill" : "pause.fill",
-                        helpText: isPaused ? "继续传输" : "暂停传输",
-                        p: p
-                    ) {
-                        if isPaused { onResume(snap.transferId) } else { onPause(snap.transferId) }
+                    if !isVerifying {
+                        themedCircleButton(
+                            systemImage: isPaused ? "play.fill" : "pause.fill",
+                            helpText: isPaused ? "继续传输" : "暂停传输",
+                            p: p
+                        ) {
+                            if isPaused { onResume(snap.transferId) } else { onPause(snap.transferId) }
+                        }
                     }
                     themedCircleButton(
                         systemImage: "xmark",
@@ -347,7 +364,7 @@ struct TransferCapsuleView: View {
 
             // Strictly FLAT linear progress bar (Base-11 compliant: zero shadows, zero bevels, zero slider thumb)
             GeometryReader { geo in
-                let barColor: Color = isPaused ? p.warning : p.positive
+                let barColor: Color = (isPaused || isVerifying) ? p.warning : p.positive
                 let fraction = min(max(snap.fraction, 0), 1)
                 let fillWidth = snap.manifestFinal
                     ? max(fraction > 0 ? 4 : 0, geo.size.width * CGFloat(fraction))
@@ -810,11 +827,12 @@ final class TransferCapsuleController {
         init(_ value: TransferCapsuleController) { self.value = value }
     }
 
-    /// 供 `UITransitionAdapter` 同步全局只读主题上下文与 `.files` 路由覆盖，自动同步至所有在役胶囊实例。
+    /// 供 `UITransitionAdapter` 同步全局只读主题上下文与 `.files` 路由/守卫覆盖，自动同步至所有在役胶囊实例。
     static let shared = TransferCapsuleController(isSharedProxy: true)
     private static var liveInstances: [WeakControllerBox] = []
     private static var sharedActiveThemeContextStorage: UIThemeRenderContext? = nil
-    private static var sharedOnOpenFilesPageOverrideStorage: (() -> Void)? = nil
+    private static var sharedOnOpenFilesPageOverrideStorage: (() -> Bool)? = nil
+    private static var sharedOnTransferActionOverrideStorage: ((UIP4LinkKvmTransfer.TransferActionGuard.ActionKind, String) -> Bool)? = nil
 
     private let isSharedProxy: Bool
     private let model = TransferCapsuleModel()
@@ -838,13 +856,26 @@ final class TransferCapsuleController {
         }
     }
 
-    var onOpenFilesPageOverride: (() -> Void)? = nil {
+    var onOpenFilesPageOverride: (() -> Bool)? = nil {
         didSet {
             if isSharedProxy {
                 Self.sharedOnOpenFilesPageOverrideStorage = onOpenFilesPageOverride
                 Self.liveInstances.removeAll { $0.value == nil }
                 for box in Self.liveInstances {
                     box.value?.onOpenFilesPageOverride = onOpenFilesPageOverride
+                }
+            }
+        }
+    }
+
+    /// 新 UI 传输守卫接管回调：返回 `true` 表示已由 `TransferActionGuard` 处理或拦截，绝不再回落旧直调。
+    var onTransferActionOverride: ((UIP4LinkKvmTransfer.TransferActionGuard.ActionKind, String) -> Bool)? = nil {
+        didSet {
+            if isSharedProxy {
+                Self.sharedOnTransferActionOverrideStorage = onTransferActionOverride
+                Self.liveInstances.removeAll { $0.value == nil }
+                for box in Self.liveInstances {
+                    box.value?.onTransferActionOverride = onTransferActionOverride
                 }
             }
         }
@@ -866,6 +897,7 @@ final class TransferCapsuleController {
         if !isSharedProxy {
             self.activeThemeContext = Self.sharedActiveThemeContextStorage
             self.onOpenFilesPageOverride = Self.sharedOnOpenFilesPageOverrideStorage
+            self.onTransferActionOverride = Self.sharedOnTransferActionOverrideStorage
             self.model.themeContext = Self.sharedActiveThemeContextStorage
             Self.liveInstances.removeAll { $0.value == nil }
             Self.liveInstances.append(WeakControllerBox(self))
@@ -970,17 +1002,29 @@ final class TransferCapsuleController {
 
         let root = TransferCapsuleView(
             model: model,
-            onPause: { [weak self] id in self?.onPause?(id) },
-            onResume: { [weak self] id in self?.onResume?(id) },
-            onCancel: { [weak self] id in self?.onCancel?(id) },
-            onDismiss: { [weak self] id in self?.onDismiss?(id) },
-            onReveal: { [weak self] id in self?.onReveal?(id) },
+            onPause: { [weak self] id in
+                if self?.onTransferActionOverride?(.pause, id) == true { return }
+                self?.onPause?(id)
+            },
+            onResume: { [weak self] id in
+                if self?.onTransferActionOverride?(.resume, id) == true { return }
+                self?.onResume?(id)
+            },
+            onCancel: { [weak self] id in
+                if self?.onTransferActionOverride?(.cancel, id) == true { return }
+                self?.onCancel?(id)
+            },
+            onDismiss: { [weak self] id in
+                if self?.onTransferActionOverride?(.dismiss, id) == true { return }
+                self?.onDismiss?(id)
+            },
+            onReveal: { [weak self] id in
+                if self?.onTransferActionOverride?(.reveal, id) == true { return }
+                self?.onReveal?(id)
+            },
             onOpenPanel: { [weak self] in
-                if let override = self?.onOpenFilesPageOverride {
-                    override()
-                } else {
-                    self?.onOpenPanel?()
-                }
+                if self?.onOpenFilesPageOverride?() == true { return }
+                self?.onOpenPanel?()
             }
         )
         let hosting = NSHostingView(rootView: root)

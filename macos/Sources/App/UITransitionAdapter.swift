@@ -22,6 +22,7 @@ final class UITransitionAdapter: ObservableObject {
     @Published var externalUrlProvisionIsError: Bool = false
     @Published var layoutDraftActive: Bool = false
     var onCancelLayoutDraft: (() -> Void)? = nil
+    var onStopKvmHotkeyMonitor: (() -> Void)? = nil
     @Published private(set) var bleAuthTracker = UIP4DisplayLayout.BlePairingGuard.AuthFailureTracker()
     @Published var activeDragNotice: String? = nil
     @Published var transferActionGuard = UIP4LinkKvmTransfer.TransferActionGuard()
@@ -48,9 +49,6 @@ final class UITransitionAdapter: ObservableObject {
     private var displaySubscriptions: [ControllerKey: DisplaySubscription] = [:]
     private var sequence: UInt64 = 0
     private var subscription: AnyCancellable?
-    private var peerLinkSubscription: AnyCancellable?
-    private var softKvmSubscription: AnyCancellable?
-    private var clipboardSyncSubscription: AnyCancellable?
     private var themeCancellable: AnyCancellable?
     private var pendingPeerSwitchSlot: AppState.TrustedPeerSlot? = nil
     private var transferHostBindingsById: [String: (peerHostId: String, hostGeneration: UInt64)] = [:]
@@ -59,7 +57,11 @@ final class UITransitionAdapter: ObservableObject {
     private var lastConnectedPeerForReclaim: String? = nil
     private var kvmEmergencyReclaimGuard = UIP4LinkKvmTransfer.EmergencyReclaimGuard()
 
+    private let adapterInstanceId = UUID()
+    private static var activeOverlayOwnerId: UUID? = nil
+
     private var pendingFromQuickPanel: Bool = false
+    private var pendingSourceReturnRoute: UITransition.Route? = nil
     private var pendingRawRouteForDispatch: UITransition.Route? = nil
     private var didResolveNoticeDuringDispatch: Bool = false
 
@@ -81,35 +83,31 @@ final class UITransitionAdapter: ObservableObject {
                 self?.objectWillChange.send()
             }
 
-        subscription = state.objectWillChange
-            .throttle(for: .milliseconds(16), scheduler: DispatchQueue.main, latest: true)
-            .sink { [weak self] _ in
-                Task { @MainActor [weak self] in self?.synchronize() }
-            }
-
-        peerLinkSubscription = state.peerLink.objectWillChange
-            .throttle(for: .milliseconds(16), scheduler: DispatchQueue.main, latest: true)
-            .sink { [weak self] _ in
-                Task { @MainActor [weak self] in self?.synchronize() }
-            }
-
-        softKvmSubscription = state.softKvm.objectWillChange
-            .throttle(for: .milliseconds(16), scheduler: DispatchQueue.main, latest: true)
-            .sink { [weak self] _ in
-                Task { @MainActor [weak self] in self?.synchronize() }
-            }
-
-        clipboardSyncSubscription = state.clipboardSync.objectWillChange
-            .throttle(for: .milliseconds(16), scheduler: DispatchQueue.main, latest: true)
-            .sink { [weak self] _ in
-                Task { @MainActor [weak self] in self?.synchronize() }
-            }
+        subscription = Publishers.Merge4(
+            state.objectWillChange,
+            state.peerLink.objectWillChange,
+            state.softKvm.objectWillChange,
+            state.clipboardSync.objectWillChange
+        )
+        .throttle(for: .milliseconds(16), scheduler: DispatchQueue.main, latest: true)
+        .sink { [weak self] _ in
+            Task { @MainActor [weak self] in self?.synchronize() }
+        }
 
         kvmHotkeyRecorder = UIP4LinkKvmTransfer.KvmHotkeyRecorderMachine(
             current: Self.hotkeyDescriptor(from: state.softKvm.toggleHotkey)
         )
 
         synchronize()
+    }
+
+    deinit {
+        let ownerId = adapterInstanceId
+        let stopMonitor = onStopKvmHotkeyMonitor
+        Task { @MainActor in
+            stopMonitor?()
+            UITransitionAdapter.resetStaticOverlayBindings(ifOwnedBy: ownerId)
+        }
     }
 
     // MARK: - Feature Gate & Capabilities
@@ -182,25 +180,65 @@ final class UITransitionAdapter: ObservableObject {
     }
 
     func syncOverlayThemes() {
-        if isNewShellEnabled {
-            let renderContext = themeRuntime.renderContext
-            let palette = renderContext.palette
+        Self.activeOverlayOwnerId = adapterInstanceId
+        let renderContext = themeRuntime.renderContext
+        let palette = renderContext.palette
+
+        if isNewShellEnabled && (isLayoutPageEnabled || isDisplayDetailEnabled) {
             DisplayIdentifierOverlay.shared.activeThemePalette = palette
             ScreenCalibrationOverlayController.activeThemePalette = palette
-            CursorPortalOverlayController.activeThemePalette = palette
-            TransferCapsuleController.shared.activeThemeContext = renderContext
-            TransferCapsuleController.shared.onOpenFilesPageOverride = { [weak self] in
-                guard let self else { return }
-                NSApp.activate(ignoringOtherApps: true)
-                _ = self.navigate(to: UITransition.Route(page: .files), fromQuickPanel: false)
-            }
         } else {
             DisplayIdentifierOverlay.shared.activeThemePalette = nil
             ScreenCalibrationOverlayController.activeThemePalette = nil
+        }
+
+        if isNewShellEnabled && isKvmPageEnabled {
+            CursorPortalOverlayController.activeThemePalette = palette
+        } else {
             CursorPortalOverlayController.activeThemePalette = nil
+        }
+
+        if isNewShellEnabled && isClipFilesEnabled {
+            TransferCapsuleController.shared.activeThemeContext = renderContext
+            TransferCapsuleController.shared.onOpenFilesPageOverride = { [weak self] in
+                guard let self, self.isNewShellEnabled, self.isClipFilesEnabled else {
+                    return false
+                }
+                NSApp.activate(ignoringOtherApps: true)
+                _ = self.navigate(to: UITransition.Route(page: .files), fromQuickPanel: false)
+                return true
+            }
+            TransferCapsuleController.shared.onTransferActionOverride = { [weak self] action, transferId in
+                guard let self, self.isNewShellEnabled, self.isClipFilesEnabled else {
+                    return false
+                }
+                return self.handleCapsuleTransferAction(action, transferId: transferId)
+            }
+        } else {
             TransferCapsuleController.shared.activeThemeContext = nil
             TransferCapsuleController.shared.onOpenFilesPageOverride = nil
+            TransferCapsuleController.shared.onTransferActionOverride = nil
         }
+    }
+
+    /// 显式停用或销毁前清理全部浮层静态回调、主题上下文与本地热键监听。
+    func teardownOverlayBindings() {
+        stopKvmHotkeyMonitor()
+        onStopKvmHotkeyMonitor = nil
+        Self.resetStaticOverlayBindings(ifOwnedBy: adapterInstanceId)
+    }
+
+    private static func resetStaticOverlayBindings(ifOwnedBy ownerId: UUID?) {
+        if let ownerId, activeOverlayOwnerId != ownerId {
+            return
+        }
+        activeOverlayOwnerId = nil
+        DisplayIdentifierOverlay.shared.activeThemePalette = nil
+        ScreenCalibrationOverlayController.activeThemePalette = nil
+        CursorPortalOverlayController.activeThemePalette = nil
+        TransferCapsuleController.shared.activeThemeContext = nil
+        TransferCapsuleController.shared.onOpenFilesPageOverride = nil
+        TransferCapsuleController.shared.onTransferActionOverride = nil
     }
 
     private func installExternalProvisionUrlHookIfNeeded() {
@@ -224,6 +262,7 @@ final class UITransitionAdapter: ObservableObject {
 
     private func presentInControlCenter(_ rawRoute: UITransition.Route) -> Bool {
         let fromQuickPanel = pendingFromQuickPanel
+        let explicitSourceReturn = pendingSourceReturnRoute
         let previous = currentRoute
         let routeForNotice = pendingRawRouteForDispatch ?? rawRoute
         let resolved = resolveRoutePreservingDirectoryTargets(routeForNotice)
@@ -231,17 +270,40 @@ final class UITransitionAdapter: ObservableObject {
         if previous.page != resolved.page {
             if isKvmHotkeyRecording {
                 cancelKvmHotkeyRecording()
+            } else {
+                stopKvmHotkeyMonitor()
             }
             if hasPendingPeerConfirm {
                 cancelPendingPeerConfirmations()
             }
         }
-        navState.recordCommittedRoute(
-            resolved,
-            fromQuickPanel: fromQuickPanel,
-            previousRoute: fromQuickPanel ? nil : (previous == resolved ? nil : previous)
-        )
-        currentRoute = resolved
+        var nextNav = navState
+        if fromQuickPanel {
+            nextNav.recordCommittedRoute(
+                resolved,
+                fromQuickPanel: true,
+                previousRoute: nil
+            )
+        } else if let explicitSourceReturn {
+            nextNav.recordCommittedRoute(
+                resolved,
+                fromQuickPanel: false,
+                previousRoute: explicitSourceReturn
+            )
+        } else {
+            nextNav.recordCommittedRoute(
+                resolved,
+                fromQuickPanel: false,
+                previousRoute: resolved
+            )
+            _ = nextNav.consumeSourceReturnRoute()
+        }
+        if nextNav != navState {
+            navState = nextNav
+        }
+        if currentRoute != resolved {
+            currentRoute = resolved
+        }
         if resolved.page == .display,
            let targetId = resolved.object,
            store.summary.target(targetId) != nil,
@@ -426,21 +488,47 @@ final class UITransitionAdapter: ObservableObject {
 
         updateNavigationAvailability()
 
-        if let interrupt = brightnessFlow.handleSummaryUpdate(store.summary, revision: store.revision) {
-            handleDragInterruption(interrupt)
+        var nextBrightnessFlow = brightnessFlow
+        let dragInterrupt = nextBrightnessFlow.handleSummaryUpdate(store.summary, revision: store.revision)
+        if nextBrightnessFlow != brightnessFlow {
+            brightnessFlow = nextBrightnessFlow
+        }
+        if let dragInterrupt {
+            handleDragInterruption(dragInterrupt)
         }
 
         reconcileBleAuthFailures()
         reconcilePeerKvmTransferState()
     }
 
+    /// 在主机切换或代次推进之前，将尚未登记归属的存量传输任务锁定到切换前的 `(previousHostId, previousGeneration)`。
+    private func pinExistingTransfersToCurrentHostBeforeChange() {
+        let previousHost = transferActionGuard.currentPeerHostId
+            ?? state.peerLink.pairedPeer?.peerHostId
+            ?? ""
+        let previousGen = transferActionGuard.hostGeneration
+        for snap in state.clipboardSync.transfers where transferHostBindingsById[snap.transferId] == nil {
+            transferHostBindingsById[snap.transferId] = (
+                peerHostId: previousHost,
+                hostGeneration: previousGen
+            )
+        }
+    }
+
     private func reconcilePeerKvmTransferState() {
         let activeConnectedHostId: String? = state.peerLink.isConnected
             ? (state.peerLink.connectedPeerHostId ?? state.peerLink.pairedPeer?.peerHostId)
             : nil
-        let previousGen = transferActionGuard.hostGeneration
-        transferActionGuard.onActivePeerChanged(newHostId: activeConnectedHostId)
-        if transferActionGuard.hostGeneration != previousGen {
+        if activeConnectedHostId != transferActionGuard.currentPeerHostId {
+            pinExistingTransfersToCurrentHostBeforeChange()
+        }
+        var nextGuard = transferActionGuard
+        let previousGen = nextGuard.hostGeneration
+        nextGuard.onActivePeerChanged(newHostId: activeConnectedHostId)
+        if nextGuard != transferActionGuard {
+            transferActionGuard = nextGuard
+        }
+        if nextGuard.hostGeneration != previousGen {
             // Host changed or disconnected; keep existing transfer bindings tagged to their original host/generation
             // so stale controls are deterministically rejected by TransferActionGuard.
             didReclaimKvmInCurrentConnection = false
@@ -576,31 +664,38 @@ final class UITransitionAdapter: ObservableObject {
         targetDisplayId: String? = nil,
         anchor: String? = nil
     ) -> UITransition.Result {
-        let destination = navState.navigateToLayout(
+        var nextNav = navState
+        let destination = nextNav.navigateToLayout(
             from: source,
             targetDisplayId: targetDisplayId,
             anchor: anchor
         )
-        let savedSource = navState.sourceReturnRoute
-        let result = navigate(to: destination, fromQuickPanel: false)
-        if savedSource != nil && navState.sourceReturnRoute != savedSource {
-            navState.recordCommittedRoute(
-                destination,
-                fromQuickPanel: false,
-                isEphemeral: false,
-                previousRoute: savedSource
-            )
+        let savedSource = nextNav.sourceReturnRoute ?? source
+        if nextNav != navState {
+            navState = nextNav
         }
-        return result
+        pendingSourceReturnRoute = savedSource
+        defer { pendingSourceReturnRoute = nil }
+        return navigate(to: destination, fromQuickPanel: false)
     }
 
     func returnToSource() {
         if navState.openedFromQuickPanel {
-            _ = navState.consumeSourceReturnRoute()
+            var nextNav = navState
+            nextNav.recordCommittedRoute(currentRoute, fromQuickPanel: false, previousRoute: currentRoute)
+            _ = nextNav.consumeSourceReturnRoute()
+            if nextNav != navState {
+                navState = nextNav
+            }
             MenuBarController.shared?.openMainPanel()
             return
         }
-        if let source = navState.consumeSourceReturnRoute() {
+        var nextNav = navState
+        let source = nextNav.consumeSourceReturnRoute()
+        if nextNav != navState {
+            navState = nextNav
+        }
+        if let source {
             _ = send(.open(source))
         } else if canGoBack {
             _ = send(.back)
@@ -675,7 +770,9 @@ final class UITransitionAdapter: ObservableObject {
                 if let rawCandidateRoute, !didResolveNoticeDuringDispatch {
                     _ = resolveRoutePreservingDirectoryTargets(rawCandidateRoute)
                 }
-                currentRoute = store.router.current
+                if currentRoute != store.router.current {
+                    currentRoute = store.router.current
+                }
                 updateNavigationAvailability()
             case .selectScreen, .brightness, .refresh:
                 synchronize()
@@ -1216,7 +1313,9 @@ final class UITransitionAdapter: ObservableObject {
             systemDisplays: state.systemDisplays,
             controllers: state.controllers,
             externalControllers: state.externalControllers,
-            themePalette: isNewShellEnabled ? themeRuntime.renderContext.palette : nil
+            themePalette: (isNewShellEnabled && (isLayoutPageEnabled || isDisplayDetailEnabled))
+                ? themeRuntime.renderContext.palette
+                : nil
         )
         if let controller {
             _ = state.pulseMonitorBacklight(controller)
@@ -1323,14 +1422,25 @@ final class UITransitionAdapter: ObservableObject {
     // MARK: - P4b M3 / M4 / M5 State, Security Guards & Projections
 
     var isKvmHotkeyRecording: Bool {
-        if case .recording = kvmHotkeyRecorder.state {
+        switch kvmHotkeyRecorder.state {
+        case .recording, .error:
             return true
+        case .idle:
+            return false
         }
-        return false
     }
 
     var hasPendingPeerConfirm: Bool {
         pendingPeerConfirmation != nil || pendingPeerSwitchPrompt != nil
+    }
+
+    func stopKvmHotkeyMonitor() {
+        onStopKvmHotkeyMonitor?()
+        kvmEmergencyReclaimGuard.reset()
+    }
+
+    func resetKvmEmergencyReclaimGuard() {
+        kvmEmergencyReclaimGuard.reset()
     }
 
     func beginKvmHotkeyRecording() {
@@ -1341,25 +1451,32 @@ final class UITransitionAdapter: ObservableObject {
     }
 
     func cancelKvmHotkeyRecording() {
-        kvmEmergencyReclaimGuard.reset()
+        stopKvmHotkeyMonitor()
         kvmHotkeyRecorder.cancelOnPageLeave()
         if state.softKvm.isRecordingCustomTrigger {
             state.softKvm.isRecordingCustomTrigger = false
         }
     }
 
-    /// 处理录制态 Esc：800ms 内三次独立 Esc 必须直接放行不拦截；单次 Esc 取消录制保留旧值且不关窗。
+    /// 处理录制态与 800ms 裸 Esc 尾窗态：800ms 内三次独立 Esc 必须触发紧急收回并放行；单次 Esc 取消录制保留旧值且不关窗。
     func handleKvmHotkeyEscape(
         timestampMs: Int64 = PeerLayoutEngine.currentEpochMs(),
         isAutoRepeat: Bool = false
     ) -> UIP4LinkKvmTransfer.KvmHotkeyRecorderMachine.EscapeOutcome {
+        guard !isAutoRepeat else {
+            return .notRecording
+        }
         let isTriple = kvmEmergencyReclaimGuard.recordEscapeKeyDown(
             timestampMs: timestampMs,
-            isAutoRepeat: isAutoRepeat
+            isAutoRepeat: false
         )
         let outcome = kvmHotkeyRecorder.handleEscape(isTripleEscReclaim: isTriple)
         if state.softKvm.isRecordingCustomTrigger {
             state.softKvm.isRecordingCustomTrigger = false
+        }
+        if isTriple {
+            reclaimKvmFromUI()
+            stopKvmHotkeyMonitor()
         }
         return outcome
     }
@@ -1386,7 +1503,7 @@ final class UITransitionAdapter: ObservableObject {
     }
 
     func restoreDefaultKvmHotkey() {
-        kvmEmergencyReclaimGuard.reset()
+        stopKvmHotkeyMonitor()
         kvmHotkeyRecorder.restoreDefault()
         state.softKvm.toggleHotkey = .defaultToggle
         if state.softKvm.isRecordingCustomTrigger {
@@ -1649,9 +1766,11 @@ final class UITransitionAdapter: ObservableObject {
     }
 
     func macInputPermissionDiagnostic() -> UIP4LinkKvmTransfer.MacInputPermissionDiagnostic {
-        UIP4LinkKvmTransfer.MacInputPermissionDiagnostic(
+        let isTapExpected = state.peerLink.pairedPeer != nil || state.screenCalibration.isActive
+        return UIP4LinkKvmTransfer.MacInputPermissionDiagnostic(
             isAccessibilityTrusted: state.softKvm.isAccessibilityTrusted,
-            isEventTapActive: state.softKvm.isTapActive
+            isEventTapActive: state.softKvm.isTapActive,
+            isTapExpected: isTapExpected
         )
     }
 
@@ -1768,6 +1887,19 @@ final class UITransitionAdapter: ObservableObject {
         UIP4LinkKvmTransfer.TransferQueueSummary(tasks: transferTaskItems())
     }
 
+    static let macManualConnectControlPort: Int = Int(PeerWireConstants.controlPort)
+
+    /// N01 手动连接提交：剥离 IPv6 `[...]` 方括号并校验端口；非 49528 端口返回行内清晰提示。
+    @discardableResult
+    func connectManualPeerTarget(_ normalized: String) -> String? {
+        let parsed = UIP4LinkKvmTransfer.ManualConnectValidator.extractHostAndPort(from: normalized)
+        if let port = parsed.port, port != Self.macManualConnectControlPort {
+            return "macOS 对端控制端口固定为 49528，请直接使用主机地址或 49528 端口"
+        }
+        state.peerLink.connectToManualIP(parsed.host)
+        return nil
+    }
+
     // MARK: - M3 / M4 / M5 Safe Action Methods
 
     func requestDisconnectActivePeer() {
@@ -1851,9 +1983,14 @@ final class UITransitionAdapter: ObservableObject {
     }
 
     private func executePeerSlotSwitch(_ slot: AppState.TrustedPeerSlot) {
-        // Proactively advance guard generation before handing off to new host so in-flight buttons cannot cross-fire.
+        // Pin any unrecorded in-flight transfers to pre-switch host/generation BEFORE advancing guard generation.
+        pinExistingTransfersToCurrentHostBeforeChange()
         if transferActionGuard.currentPeerHostId != nil {
-            transferActionGuard.onActivePeerChanged(newHostId: nil)
+            var nextGuard = transferActionGuard
+            nextGuard.onActivePeerChanged(newHostId: nil)
+            if nextGuard != transferActionGuard {
+                transferActionGuard = nextGuard
+            }
         }
         state.connectToTrustedPeerSlot(slot)
         synchronize()
@@ -1880,6 +2017,20 @@ final class UITransitionAdapter: ObservableObject {
         didReclaimKvmInCurrentConnection = false
         state.toggleKvmCrossing()
         synchronize()
+    }
+
+    /// 供 `TransferCapsuleController` 接管微操按钮：统一走 `TransferActionGuard`，命中拦截或任务缺失时返回 `true` 彻底阻断旧直调。
+    func handleCapsuleTransferAction(
+        _ action: UIP4LinkKvmTransfer.TransferActionGuard.ActionKind,
+        transferId: String
+    ) -> Bool {
+        reconcilePeerKvmTransferState()
+        guard let item = transferTaskItems().first(where: { $0.transferId == transferId }) else {
+            transferGuardNotice = "该传输任务已结束或不存在，已忽略重复操作。"
+            return true
+        }
+        performTransferAction(action, item: item)
+        return true
     }
 
     func performTransferAction(

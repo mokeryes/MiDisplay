@@ -180,6 +180,34 @@ func runUIP4LinkKvmTransferTests() {
             .blocked(reason: "本地网络未授权")
         ]
         precondition(statuses.count == 6)
+
+        // P4B-MAC-P1-04: extractHostAndPort strips IPv6 brackets, preserves %scope, parses optional port
+        let pIpv4 = M.ManualConnectValidator.extractHostAndPort(from: "192.168.1.10")
+        precondition(pIpv4.host == "192.168.1.10" && pIpv4.port == nil)
+
+        let pIpv4Port = M.ManualConnectValidator.extractHostAndPort(from: "192.168.1.10:49528")
+        precondition(pIpv4Port.host == "192.168.1.10" && pIpv4Port.port == 49528)
+
+        let pIpv4CustomPort = M.ManualConnectValidator.extractHostAndPort(from: "10.0.0.5:4888")
+        precondition(pIpv4CustomPort.host == "10.0.0.5" && pIpv4CustomPort.port == 4888)
+
+        let pIpv6 = M.ManualConnectValidator.extractHostAndPort(from: "::1")
+        precondition(pIpv6.host == "::1" && pIpv6.port == nil)
+
+        let pBracketIpv6 = M.ManualConnectValidator.extractHostAndPort(from: "[::1]")
+        precondition(pBracketIpv6.host == "::1" && pBracketIpv6.port == nil)
+
+        let pScopedIpv6 = M.ManualConnectValidator.extractHostAndPort(from: "fe80::1%en0")
+        precondition(pScopedIpv6.host == "fe80::1%en0" && pScopedIpv6.port == nil)
+
+        let pBracketScopedIpv6 = M.ManualConnectValidator.extractHostAndPort(from: "[fe80::1%en0]")
+        precondition(pBracketScopedIpv6.host == "fe80::1%en0" && pBracketScopedIpv6.port == nil)
+
+        let pBracketScopedPort = M.ManualConnectValidator.extractHostAndPort(from: "[fe80::1%en0]:49528")
+        precondition(pBracketScopedPort.host == "fe80::1%en0" && pBracketScopedPort.port == 49528)
+
+        let pBracketCustomPort = M.ManualConnectValidator.extractHostAndPort(from: "[2001:db8::1]:8080")
+        precondition(pBracketCustomPort.host == "2001:db8::1" && pBracketCustomPort.port == 8080)
     }
 
     // 3. N02 PendingTrustRequestModel expiry & dismiss invariants
@@ -226,6 +254,8 @@ func runUIP4LinkKvmTransferTests() {
         precondition(!soft.isDestructive)
         precondition(soft.title.contains("Desk-Win"))
         precondition(soft.message.contains("保留"))
+        precondition(soft.message.contains("本地信任记录"))
+        precondition(soft.message.contains("对端认可"))
 
         let unpair = M.PeerDisconnectActionModel.confirmationPrompt(
             for: .unpairClearingActiveTrust,
@@ -388,9 +418,24 @@ func runUIP4LinkKvmTransferTests() {
             modifiersRawValue: M.KvmHotkeyDescriptor.controlMask | M.KvmHotkeyDescriptor.optionMask,
             displayLabel: "Control+Option+H"
         )
+        let validNew = M.KvmHotkeyDescriptor(
+            keyCode: 37,
+            modifiersRawValue: M.KvmHotkeyDescriptor.controlMask | M.KvmHotkeyDescriptor.commandMask,
+            displayLabel: "Control+Command+L"
+        )
         var recorder = M.KvmHotkeyRecorderMachine(current: customOld)
+
+        // P4B-MAC-P0-01: .idle state MUST reject commit and never overwrite current hotkey
+        let idleCommit = recorder.commit(candidate: validNew, existingBindings: existing)
+        precondition(idleCommit == .notRecording)
+        precondition(recorder.state == .idle && recorder.current == customOld)
+
         recorder.beginRecording(current: customOld)
         precondition(recorder.handleEscape(isTripleEscReclaim: false) == .cancelledRecordingKeepPrevious)
+        precondition(recorder.state == .idle && recorder.current == customOld)
+
+        // Commit right after Esc cancel (back to .idle) MUST also be rejected
+        precondition(recorder.commit(candidate: validNew, existingBindings: existing) == .notRecording)
         precondition(recorder.state == .idle && recorder.current == customOld)
 
         // Triple Esc must pass through even while recording
@@ -414,12 +459,7 @@ func runUIP4LinkKvmTransferTests() {
         }
         precondition(recorder.current == customOld)
 
-        // Valid commit updates current
-        let validNew = M.KvmHotkeyDescriptor(
-            keyCode: 37,
-            modifiersRawValue: M.KvmHotkeyDescriptor.controlMask | M.KvmHotkeyDescriptor.commandMask,
-            displayLabel: "Control+Command+L"
-        )
+        // Valid commit from .error state updates current and returns to .idle
         precondition(recorder.commit(candidate: validNew, existingBindings: existing) == .valid)
         precondition(recorder.state == .idle && recorder.current == validNew)
 
@@ -446,7 +486,7 @@ func runUIP4LinkKvmTransferTests() {
         precondition(!unknownRows.isEmpty && unknownRows.allSatisfy(\.isReadOnly))
     }
 
-    // 9. K06 MacInputPermissionDiagnostic (recheck never re-prompts)
+    // 9. K06 MacInputPermissionDiagnostic (recheck never re-prompts; .standby when unpaired)
     do {
         let denied = M.MacInputPermissionDiagnostic(isAccessibilityTrusted: false, isEventTapActive: false)
         precondition(denied.state == .denied && !denied.shouldPromptSystemDialogOnRecheck)
@@ -456,6 +496,18 @@ func runUIP4LinkKvmTransferTests() {
 
         let granted = tapDown.recheck(isAccessibilityTrusted: true, isEventTapActive: true)
         precondition(granted.state == .granted && !granted.shouldPromptSystemDialogOnRecheck)
+
+        // P4B-MAC-P1-03: unpaired / non-calibrating trusted state reports .standby, NOT .tapInactive
+        let standby = M.MacInputPermissionDiagnostic(
+            isAccessibilityTrusted: true,
+            isEventTapActive: false,
+            isTapExpected: false
+        )
+        precondition(standby.state == .standby && !standby.shouldPromptSystemDialogOnRecheck)
+        precondition(standby.recheck(isAccessibilityTrusted: true, isEventTapActive: false).state == .standby)
+        precondition(standby.recheck(isAccessibilityTrusted: false, isEventTapActive: false).state == .denied)
+        precondition(standby.recheck(isAccessibilityTrusted: true, isEventTapActive: true).state == .granted)
+        precondition(standby.recheck(isAccessibilityTrusted: true, isEventTapActive: false, isTapExpected: true).state == .tapInactive)
     }
 
     // 10. K07 EmergencyReclaimGuard (800ms triple independent Esc, ignore auto-repeat)
@@ -480,15 +532,22 @@ func runUIP4LinkKvmTransferTests() {
         precondition(guardState.bufferedPressCount == 2)
         precondition(guardState.recordEscapeKeyDown(timestampMs: 2100, isAutoRepeat: false)) // 2100 - 1400 == 700
 
-        // Integration check with hotkey recorder while recording
+        // Integration check with hotkey recorder across recording -> 800ms tail window -> triple Esc reclaim
         var rec = M.KvmHotkeyRecorderMachine()
         rec.beginRecording()
         var reclaim = M.EmergencyReclaimGuard()
-        precondition(!reclaim.recordEscapeKeyDown(timestampMs: 10, isAutoRepeat: false))
-        precondition(!reclaim.recordEscapeKeyDown(timestampMs: 150, isAutoRepeat: false))
-        let triggered = reclaim.recordEscapeKeyDown(timestampMs: 300, isAutoRepeat: false)
-        precondition(triggered)
-        precondition(rec.handleEscape(isTripleEscReclaim: triggered) == .passthroughEmergencyReclaim)
+        let t1 = reclaim.recordEscapeKeyDown(timestampMs: 10, isAutoRepeat: false)
+        precondition(!t1)
+        precondition(rec.handleEscape(isTripleEscReclaim: t1) == .cancelledRecordingKeepPrevious)
+        precondition(rec.state == .idle)
+        // Auto-repeat in tail window must not trigger or break count
+        precondition(!reclaim.recordEscapeKeyDown(timestampMs: 80, isAutoRepeat: true))
+        let t2 = reclaim.recordEscapeKeyDown(timestampMs: 150, isAutoRepeat: false)
+        precondition(!t2)
+        precondition(rec.handleEscape(isTripleEscReclaim: t2) == .notRecording)
+        let t3 = reclaim.recordEscapeKeyDown(timestampMs: 300, isAutoRepeat: false)
+        precondition(t3)
+        precondition(rec.handleEscape(isTripleEscReclaim: t3) == .passthroughEmergencyReclaim)
     }
 
     // 11. C01/C03/C04 ClipboardSharePolicyState & ArmedFileIndexModel
