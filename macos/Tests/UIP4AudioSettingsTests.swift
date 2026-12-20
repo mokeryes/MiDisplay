@@ -465,5 +465,186 @@ func runUIP4AudioSettingsTests() {
         expect(D.DiagnosticDomainAction.requestClearLogs.isDiagnosticLogS11)
     }
 
+    // 14. Wave 4 L4 Audit Regression Checks (P1-01, P1-02, P1-03, P1-06, P2-02)
+    do {
+        // P1-06: isMicActivelyCapturing aligns strictly with real pipeline consumers
+        typealias Mic = M.AudioMicDispatchPolicy
+
+        // Single Mac with NO virtual mic driver and NO connected peer -> NOT actively capturing
+        expect(!Mic.isMicActivelyCapturing(
+            micGlobalId: "mac-local:mic-1",
+            activeMicGlobalId: "mac-local:mic-1",
+            micIsOnline: true,
+            micMuted: false,
+            isLocalMic: true,
+            localReceivesMic: true,
+            localVirtualMicAvailable: false,
+            peerConnected: false,
+            owningPeerConnected: false,
+            remoteSubscribedActiveMic: false,
+            connectedPeerReceivesMic: false
+        ))
+
+        // Single Mac WITH virtual mic driver and localReceivesMic -> actively capturing
+        expect(Mic.isMicActivelyCapturing(
+            micGlobalId: "mac-local:mic-1",
+            activeMicGlobalId: "mac-local:mic-1",
+            micIsOnline: true,
+            micMuted: false,
+            isLocalMic: true,
+            localReceivesMic: true,
+            localVirtualMicAvailable: true,
+            peerConnected: false,
+            owningPeerConnected: false,
+            remoteSubscribedActiveMic: false,
+            connectedPeerReceivesMic: false
+        ))
+
+        // Local mic muted or offline -> NEVER capturing
+        expect(!Mic.isMicActivelyCapturing(
+            micGlobalId: "mac-local:mic-1",
+            activeMicGlobalId: "mac-local:mic-1",
+            micIsOnline: true,
+            micMuted: true,
+            isLocalMic: true,
+            localReceivesMic: true,
+            localVirtualMicAvailable: true,
+            peerConnected: true,
+            owningPeerConnected: false,
+            remoteSubscribedActiveMic: true,
+            connectedPeerReceivesMic: true
+        ))
+        expect(!Mic.isMicActivelyCapturing(
+            micGlobalId: "mac-local:mic-1",
+            activeMicGlobalId: "mac-local:mic-1",
+            micIsOnline: false,
+            micMuted: false,
+            isLocalMic: true,
+            localReceivesMic: true,
+            localVirtualMicAvailable: true,
+            peerConnected: true,
+            owningPeerConnected: false,
+            remoteSubscribedActiveMic: true,
+            connectedPeerReceivesMic: true
+        ))
+
+        // Local mic without virtual mic, but connected peer subscribes/receives -> capturing
+        expect(Mic.isMicActivelyCapturing(
+            micGlobalId: "mac-local:mic-1",
+            activeMicGlobalId: "mac-local:mic-1",
+            micIsOnline: true,
+            micMuted: false,
+            isLocalMic: true,
+            localReceivesMic: false,
+            localVirtualMicAvailable: false,
+            peerConnected: true,
+            owningPeerConnected: false,
+            remoteSubscribedActiveMic: true,
+            connectedPeerReceivesMic: false
+        ))
+
+        // Remote mic when owning peer disconnected -> NOT capturing
+        expect(!Mic.isMicActivelyCapturing(
+            micGlobalId: "win-peer:mic-9",
+            activeMicGlobalId: "win-peer:mic-9",
+            micIsOnline: true,
+            micMuted: false,
+            isLocalMic: false,
+            localReceivesMic: true,
+            localVirtualMicAvailable: true,
+            peerConnected: false,
+            owningPeerConnected: false,
+            remoteSubscribedActiveMic: false,
+            connectedPeerReceivesMic: false
+        ))
+
+        // Remote mic when owning peer connected and local virtual mic receives -> capturing
+        expect(Mic.isMicActivelyCapturing(
+            micGlobalId: "win-peer:mic-9",
+            activeMicGlobalId: "win-peer:mic-9",
+            micIsOnline: true,
+            micMuted: false,
+            isLocalMic: false,
+            localReceivesMic: true,
+            localVirtualMicAvailable: true,
+            peerConnected: true,
+            owningPeerConnected: true,
+            remoteSubscribedActiveMic: false,
+            connectedPeerReceivesMic: false
+        ))
+
+        // Active mic nil -> never falls back to another mic
+        expect(!Mic.isMicActivelyCapturing(
+            micGlobalId: "mac-local:mic-1",
+            activeMicGlobalId: nil,
+            micIsOnline: true,
+            micMuted: false,
+            isLocalMic: true,
+            localReceivesMic: true,
+            localVirtualMicAvailable: true,
+            peerConnected: false,
+            owningPeerConnected: false,
+            remoteSubscribedActiveMic: false,
+            connectedPeerReceivesMic: false
+        ))
+
+        // Offline paired peer appears in offlineSuspendedHostIds without reassignment
+        let rec = Mic.reconcileReceivers(
+            authorized: ["mac-local", "win-paired-offline"],
+            onlineHosts: [
+                Mic.MicReceiverHost(hostId: "mac-local", hostName: "MacBook Pro", isOnline: true),
+                Mic.MicReceiverHost(hostId: "win-paired-offline", hostName: "Windows PC", isOnline: false),
+            ]
+        )
+        expect(rec.activeSendingHostIds == ["mac-local"])
+        expect(rec.offlineSuspendedHostIds == ["win-paired-offline"])
+        expect(!rec.didReassignToReplacementHost)
+
+        // P1-02: deterministic stable external display UUID matching ExternalDisplayController
+        let uuidA1 = M.SystemBrightnessKeyModel.stableExternalDisplayUUID(for: "ddc:dell:u2723qe:sn12345")
+        let uuidA2 = M.SystemBrightnessKeyModel.stableExternalDisplayUUID(for: "ddc:dell:u2723qe:sn12345")
+        let uuidB = M.SystemBrightnessKeyModel.stableExternalDisplayUUID(for: "ddc:lg:27up850:sn99999")
+        expect(uuidA1 == uuidA2)
+        expect(uuidA1 != uuidB)
+
+        // P1-03: cancelling a subsequent export replaces previous exported result
+        var diag = M.SystemDiagnosticsModel.State()
+        diag.recordExportResult(.exported("MiDisplay-Diagnostic-1.log"))
+        expect(diag.exportResult == .exported("MiDisplay-Diagnostic-1.log"))
+        diag.recordExportResult(.cancelled)
+        expect(diag.exportResult == .cancelled)
+        expect(diag.exportResult.statusLabel == "已取消导出")
+
+        // P2-02: Batch 6 disabled keeps display hardware volume visible even when showAudioMixerInPanel is true
+        expect(!M.AudioDeckVisibilityPolicy.shouldHideDisplayHardwareVolume(
+            showAudioMixerInPanel: true,
+            isAudioPagesEnabled: false
+        ))
+        expect(M.AudioDeckVisibilityPolicy.shouldHideDisplayHardwareVolume(
+            showAudioMixerInPanel: true,
+            isAudioPagesEnabled: true
+        ))
+        expect(!M.AudioDeckVisibilityPolicy.shouldHideDisplayHardwareVolume(
+            showAudioMixerInPanel: false,
+            isAudioPagesEnabled: true
+        ))
+
+        // P1-01: resign-key during press or drag returns .cancelled and subsequent release is .none
+        var gm = M.AudioMixerGestureMachine()
+        gm.pointerDown(startX: 20, initialValue: 50)
+        expect(gm.windowDidResignKey() == .cancelled)
+        expect(gm.pointerUp(x: 20) == .none)
+
+        gm.pointerDown(startX: 20, initialValue: 50)
+        if case .startedDrag = gm.pointerMoved(x: 40, trackWidthPt: 100) {
+            expect(gm.isDragging)
+        } else {
+            expect(false, "Expected drag start")
+        }
+        expect(gm.windowDidResignKey() == .cancelled)
+        expect(!gm.isDragging)
+        expect(gm.pointerUp(x: 21) == .none)
+    }
+
     print("UIP4AudioSettings Swift tests passed (\(assertionCount) assertions)")
 }

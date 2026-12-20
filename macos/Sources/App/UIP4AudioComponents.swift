@@ -169,12 +169,24 @@ struct UIP4AudioNoWheelSlider: View {
     let onCommit: (Int) -> Void
 
     @Environment(\.uiTheme) private var theme
+    @FocusState private var isFocused: Bool
     @State private var isDragging = false
     @State private var localValue: Int = 0
     @State private var dragLockedPalette: UIThemePaletteBridge? = nil
+    @State private var ignoreCurrentGestureUntilEnded = false
 
     private var displayedValue: Int {
         max(0, min(100, isDragging ? localValue : value))
+    }
+
+    private func performKeyboardStep(_ delta: Int) {
+        guard !isDisabled else { return }
+        let next = max(0, min(100, displayedValue + delta))
+        guard next != displayedValue else { return }
+        onBegin()
+        localValue = next
+        onPreview(next)
+        onCommit(next)
     }
 
     var body: some View {
@@ -226,7 +238,7 @@ struct UIP4AudioNoWheelSlider: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { gesture in
-                        guard !isDisabled else { return }
+                        guard !isDisabled, !ignoreCurrentGestureUntilEnded else { return }
                         if !isDragging {
                             isDragging = true
                             dragLockedPalette = theme.palette
@@ -241,6 +253,10 @@ struct UIP4AudioNoWheelSlider: View {
                         }
                     }
                     .onEnded { gesture in
+                        if ignoreCurrentGestureUntilEnded {
+                            ignoreCurrentGestureUntilEnded = false
+                            return
+                        }
                         guard isDragging else { return }
                         let ratio = min(max((gesture.location.x - thumbSize / 2) / usableWidth, 0), 1)
                         let finalVal = max(0, min(100, Int((Double(ratio) * 100.0).rounded())))
@@ -254,29 +270,89 @@ struct UIP4AudioNoWheelSlider: View {
         }
         .frame(height: 24)
         .opacity(isDisabled ? 0.50 : 1.0)
+        .focusable(!isDisabled)
+        .focused($isFocused)
+        .uiThemeFocusRing(isFocused: isFocused && !isDisabled, cornerRadius: 8)
+        .onMoveCommand { direction in
+            guard !isDisabled else { return }
+            switch direction {
+            case .left, .down:
+                performKeyboardStep(-1)
+            case .right, .up:
+                performKeyboardStep(1)
+            @unknown default:
+                break
+            }
+        }
         .onAppear {
             if !isDragging { localValue = value }
         }
         .onChange(of: value) { updated in
             if !isDragging { localValue = updated }
         }
+        .onChange(of: isDisabled) { disabled in
+            if disabled {
+                cancelDragWithoutCommit(markIgnoreUntilEnded: true)
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
-            cancelDragWithoutCommit()
+            cancelDragWithoutCommit(markIgnoreUntilEnded: true)
         }
         .onDisappear {
-            cancelDragWithoutCommit()
+            cancelDragWithoutCommit(markIgnoreUntilEnded: false)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(kind.label)，\(accessibilityTitle)")
         .accessibilityValue(isMuted ? "已静音，\(displayedValue)%" : "\(displayedValue)%")
+        .accessibilityAdjustableAction { direction in
+            guard !isDisabled else { return }
+            switch direction {
+            case .increment:
+                performKeyboardStep(1)
+            case .decrement:
+                performKeyboardStep(-1)
+            @unknown default:
+                break
+            }
+        }
     }
 
-    private func cancelDragWithoutCommit() {
+    private func cancelDragWithoutCommit(markIgnoreUntilEnded: Bool = true) {
+        if !markIgnoreUntilEnded {
+            ignoreCurrentGestureUntilEnded = false
+        }
         guard isDragging else { return }
+        if markIgnoreUntilEnded {
+            ignoreCurrentGestureUntilEnded = true
+        }
         isDragging = false
         dragLockedPalette = nil
         localValue = value
         adapter.themeRuntime.endInteraction()
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func uiP4AudioKeyboardMuteTrigger(
+        isDisabled: Bool,
+        onToggleMute: @escaping () -> Void
+    ) -> some View {
+        if #available(macOS 14.0, *) {
+            self
+                .onKeyPress(.space) {
+                    guard !isDisabled else { return .ignored }
+                    onToggleMute()
+                    return .handled
+                }
+                .onKeyPress(.return) {
+                    guard !isDisabled else { return .ignored }
+                    onToggleMute()
+                    return .handled
+                }
+        } else {
+            self
+        }
     }
 }
 
@@ -299,6 +375,7 @@ struct UIP4AudioVolumeTile: View {
     let muted: Bool
     let style: LayoutStyle
     var isDisabled: Bool = false
+    var helpSuffix: String? = nil
     @ObservedObject var adapter: UITransitionAdapter
     var onDragBegin: (() -> Void)? = nil
     let onTapToggleMute: () -> Void
@@ -306,10 +383,12 @@ struct UIP4AudioVolumeTile: View {
     let onCommitVolume: (Int) -> Void
 
     @Environment(\.uiTheme) private var theme
+    @FocusState private var isFocused: Bool
     @State private var gestureMachine = UIP4AudioSettings.AudioMixerGestureMachine()
     @State private var dragLockedPalette: UIThemePaletteBridge? = nil
     @State private var isHovering = false
     @State private var previewValue: Int? = nil
+    @State private var ignoreCurrentGestureUntilEnded = false
 
     private var tileHeight: CGFloat {
         switch style {
@@ -325,12 +404,30 @@ struct UIP4AudioVolumeTile: View {
         max(0, min(100, previewValue ?? volume))
     }
 
+    private func performKeyboardStep(_ delta: Int) {
+        guard !isDisabled else { return }
+        let next = max(0, min(100, displayedVolume + delta))
+        guard next != displayedVolume else { return }
+        onDragBegin?()
+        onPreviewVolume(next)
+        onCommitVolume(next)
+    }
+
+    private var resolvedHelpText: String {
+        let base = "\(volumeKind.label) · \(accessibilityTitle) · \(muted ? "已静音" : "\(displayedVolume)%")（点按静音，水平拖动或方向键调音，禁用滚轮）"
+        if let helpSuffix, !helpSuffix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "\(base) · \(helpSuffix)"
+        }
+        return base
+    }
+
     var body: some View {
         // Lock rendered palette during active drag so destructive theme rebuilds defer until release
         let p = dragLockedPalette ?? theme.palette
         let isDragging = gestureMachine.isDragging
         let _ = p.slots(for: .audio03, states: isDragging ? [.pressed] : (isHovering ? [.hover] : []))
-        let shape = RoundedRectangle(cornerRadius: max(10, p.radiusWell + 2), style: .continuous)
+        let cornerRadius = max(10, p.radiusWell + 2)
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         let fillFraction: CGFloat = muted ? 0 : CGFloat(displayedVolume) / 100.0
 
         GeometryReader { geo in
@@ -372,7 +469,7 @@ struct UIP4AudioVolumeTile: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
-                        guard !isDisabled else { return }
+                        guard !isDisabled, !ignoreCurrentGestureUntilEnded else { return }
                         if case .idle = gestureMachine.phase {
                             gestureMachine.pointerDown(
                                 startX: Double(value.startLocation.x),
@@ -398,8 +495,12 @@ struct UIP4AudioVolumeTile: View {
                         }
                     }
                     .onEnded { value in
+                        if ignoreCurrentGestureUntilEnded {
+                            ignoreCurrentGestureUntilEnded = false
+                            return
+                        }
                         guard !isDisabled else {
-                            cancelGestureSilently()
+                            cancelGestureSilently(markIgnoreUntilEnded: false)
                             return
                         }
                         let wasDragging = gestureMachine.isDragging
@@ -422,25 +523,68 @@ struct UIP4AudioVolumeTile: View {
             )
         }
         .frame(height: tileHeight)
+        .focusable(!isDisabled)
+        .focused($isFocused)
+        .uiThemeFocusRing(isFocused: isFocused && !isDisabled, cornerRadius: cornerRadius)
+        .onMoveCommand { direction in
+            guard !isDisabled else { return }
+            switch direction {
+            case .left, .down:
+                performKeyboardStep(-1)
+            case .right, .up:
+                performKeyboardStep(1)
+            @unknown default:
+                break
+            }
+        }
+        .uiP4AudioKeyboardMuteTrigger(isDisabled: isDisabled, onToggleMute: onTapToggleMute)
+        .onChange(of: isDisabled) { disabled in
+            if disabled {
+                cancelGestureSilently(markIgnoreUntilEnded: true)
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
-            cancelGestureSilently()
+            cancelGestureSilently(markIgnoreUntilEnded: true)
         }
         .onDisappear {
-            cancelGestureSilently()
+            cancelGestureSilently(markIgnoreUntilEnded: false)
         }
-        .help("\(volumeKind.label) · \(accessibilityTitle) · \(muted ? "已静音" : "\(displayedVolume)%")（点按静音，水平拖动调音，禁用滚轮）")
+        .help(resolvedHelpText)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(volumeKind.label)，\(accessibilityTitle)")
         .accessibilityValue(muted ? "已静音，\(displayedVolume)%" : "\(displayedVolume)%")
-        .accessibilityHint("轻点切换静音，水平拖动调节音量")
+        .accessibilityHint("轻点或按空格切换静音，水平拖动或方向键调节音量")
         .accessibilityAddTraits(.isButton)
+        .accessibilityAdjustableAction { direction in
+            guard !isDisabled else { return }
+            switch direction {
+            case .increment:
+                performKeyboardStep(1)
+            case .decrement:
+                performKeyboardStep(-1)
+            @unknown default:
+                break
+            }
+        }
+        .accessibilityAction {
+            guard !isDisabled else { return }
+            onTapToggleMute()
+        }
+        .accessibilityAction(named: Text(muted ? "取消静音" : "静音")) {
+            guard !isDisabled else { return }
+            onTapToggleMute()
+        }
     }
 
-    private func cancelGestureSilently() {
+    private func cancelGestureSilently(markIgnoreUntilEnded: Bool = true) {
         let wasDragging = gestureMachine.isDragging
         if case .idle = gestureMachine.phase {
+            if !markIgnoreUntilEnded {
+                ignoreCurrentGestureUntilEnded = false
+            }
             return
         }
+        ignoreCurrentGestureUntilEnded = markIgnoreUntilEnded
         _ = gestureMachine.windowDidResignKey()
         previewValue = nil
         if wasDragging {
@@ -805,6 +949,19 @@ struct UIP4AudioSummaryCard: View {
                     )
                 }
 
+                // 3.5 A15 Read-Only Speaker-Guard Notice (Headphone Disconnect Auto-Mute Protection)
+                let suspendedOutputs = coordinator.outputs.filter(\.isSuspendedByDisconnect)
+                if !suspendedOutputs.isEmpty {
+                    let suspendedNames = suspendedOutputs
+                        .map { labels[$0.globalId] ?? $0.displayName }
+                        .joined(separator: "、")
+                    UIBaseInlineNotice(
+                        kind: .restricted,
+                        title: "耳机已断开 · 已自动静音防止外放",
+                        reason: "受保护设备：\(suspendedNames)。该防外放静音状态将持续保留，直至您重新接入耳机或主动调整音量。"
+                    )
+                }
+
                 // 4. A01 <-> D05 Mutual Exclusion Toggle (Never stops audio session when hidden)
                 if showPanelVisibilityToggle {
                     Rectangle()
@@ -992,14 +1149,21 @@ struct UIP4AudioTapeView: View {
                     HStack(spacing: p.spaceInline) {
                         ForEach(coordinator.hosts) { host in
                             let os = UIP4AudioViewHelpers.hostOS(for: host)
+                            let hostSubtitle: String? = {
+                                if let hint = host.captureUnavailableHint, !hint.isEmpty {
+                                    return hint
+                                }
+                                return compact ? nil : host.osLabel
+                            }()
                             UIP4AudioVolumeTile(
                                 volumeKind: .hostSourceRatio,
                                 title: host.shortName,
-                                subtitle: compact ? nil : host.osLabel,
+                                subtitle: hostSubtitle,
                                 accessibilityTitle: host.name,
                                 volume: host.volume,
                                 muted: host.muted,
                                 style: .hostInline(os: os),
+                                helpSuffix: host.captureUnavailableHint,
                                 adapter: adapter,
                                 onTapToggleMute: {
                                     coordinator.toggleHostMute(hostId: host.hostId)
@@ -1377,11 +1541,12 @@ struct UIP4AudioMatrixView: View {
                         UIP4AudioVolumeTile(
                             volumeKind: .hostSourceRatio,
                             title: host.shortName,
-                            subtitle: nil,
+                            subtitle: host.captureUnavailableHint,
                             accessibilityTitle: host.name,
                             volume: host.volume,
                             muted: host.muted,
                             style: .matrixHeader(os: os),
+                            helpSuffix: host.captureUnavailableHint,
                             adapter: adapter,
                             onTapToggleMute: {
                                 coordinator.toggleHostMute(hostId: host.hostId)
@@ -1483,6 +1648,7 @@ struct UIP4AudioMatrixView: View {
                 HStack(spacing: 12) {
                     legendDot(color: p.positive, label: "已接通", palette: p)
                     legendDot(color: p.warning, label: "已接通但静音", palette: p)
+                    legendDot(color: p.secondary, label: "确认中", palette: p)
                     legendDot(color: p.muted, label: "未连接", palette: p)
                 }
                 .padding(.top, 4)
@@ -1532,7 +1698,7 @@ struct UIP4AudioMatrixView: View {
         }()
 
         return Button {
-            guard !isDisabled else { return }
+            guard !isDisabled, state != .pending else { return }
             let targetConnected = !state.isConnected
             guard let cmd = UIP4AudioSettings.AudioRouteCommandIdentity.makeRouteCommand(
                 hostId: host.hostId,
@@ -1853,15 +2019,34 @@ private struct UIP4AudioRotaryKnob: View {
     let onCommitVolume: (Int) -> Void
 
     @Environment(\.uiTheme) private var theme
+    @FocusState private var isFocused: Bool
     @State private var isRotating = false
     @State private var dragStartPoint: CGPoint? = nil
     @State private var exactVolume: Double = 0
     @State private var lastAngleDeg: Double? = nil
     @State private var dragLockedPalette: UIThemePaletteBridge? = nil
+    @State private var ignoreCurrentGestureUntilEnded = false
+
+    private var currentDisplayedVolume: Int {
+        max(0, min(100, isRotating ? Int(exactVolume.rounded()) : volume))
+    }
+
+    private func performKeyboardStep(_ delta: Int) {
+        guard !isDisabled else { return }
+        let base = currentDisplayedVolume
+        let outcome = UIP4AudioSettings.AudioRouteCommandIdentity.rotateDial(
+            current: base,
+            delta: delta
+        )
+        guard outcome.volume != base else { return }
+        onDragBegin()
+        onPreviewVolume(outcome.volume)
+        onCommitVolume(outcome.volume)
+    }
 
     var body: some View {
         let p = dragLockedPalette ?? theme.palette
-        let clampedVol = max(0, min(100, isRotating ? Int(exactVolume.rounded()) : volume))
+        let clampedVol = currentDisplayedVolume
         let angleDeg = Double(clampedVol) * 2.8 - 140.0
         let centerCoord = Double(diameter * 0.5)
         let innerDiameter = diameter * 0.72
@@ -1952,7 +2137,7 @@ private struct UIP4AudioRotaryKnob: View {
         .gesture(
             DragGesture(minimumDistance: 0, coordinateSpace: .local)
                 .onChanged { value in
-                    guard !isDisabled else { return }
+                    guard !isDisabled, !ignoreCurrentGestureUntilEnded else { return }
                     let pt = value.location
                     if dragStartPoint == nil {
                         dragStartPoint = pt
@@ -1996,8 +2181,15 @@ private struct UIP4AudioRotaryKnob: View {
                     }
                 }
                 .onEnded { _ in
+                    if ignoreCurrentGestureUntilEnded {
+                        ignoreCurrentGestureUntilEnded = false
+                        return
+                    }
                     guard !isDisabled else {
-                        cancelRotationSilently()
+                        cancelRotationSilently(markIgnoreUntilEnded: false)
+                        return
+                    }
+                    guard dragStartPoint != nil else {
                         return
                     }
                     let didRotate = isRotating
@@ -2015,22 +2207,67 @@ private struct UIP4AudioRotaryKnob: View {
                     }
                 }
         )
+        .focusable(!isDisabled)
+        .focused($isFocused)
+        .uiThemeFocusRing(isFocused: isFocused && !isDisabled, cornerRadius: diameter / 2, isCapsule: true)
+        .onMoveCommand { direction in
+            guard !isDisabled else { return }
+            switch direction {
+            case .left, .down:
+                performKeyboardStep(-1)
+            case .right, .up:
+                performKeyboardStep(1)
+            @unknown default:
+                break
+            }
+        }
+        .uiP4AudioKeyboardMuteTrigger(isDisabled: isDisabled, onToggleMute: onTapToggleMute)
+        .onChange(of: isDisabled) { disabled in
+            if disabled {
+                cancelRotationSilently(markIgnoreUntilEnded: true)
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
-            cancelRotationSilently()
+            cancelRotationSilently(markIgnoreUntilEnded: true)
         }
         .onDisappear {
-            cancelRotationSilently()
+            cancelRotationSilently(markIgnoreUntilEnded: false)
         }
-        .help("\(UIP4AudioSettings.AudioVolumeKind.outputDeviceVolume.label) · \(outputLabel)（旋转调音，单击中心静音，禁用滚轮）")
+        .help("\(UIP4AudioSettings.AudioVolumeKind.outputDeviceVolume.label) · \(outputLabel)（旋转或方向键调音，单击中心或按空格静音，禁用滚轮）")
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(UIP4AudioSettings.AudioVolumeKind.outputDeviceVolume.label)，\(outputLabel)")
         .accessibilityValue(muted ? "已静音，\(clampedVol)%" : "\(clampedVol)%")
-        .accessibilityHint("绕圆心旋转调节音量，轻点中心切换静音")
+        .accessibilityHint("绕圆心旋转或方向键调节音量，轻点中心或按空格切换静音")
         .accessibilityAddTraits(.isButton)
+        .accessibilityAdjustableAction { direction in
+            guard !isDisabled else { return }
+            switch direction {
+            case .increment:
+                performKeyboardStep(1)
+            case .decrement:
+                performKeyboardStep(-1)
+            @unknown default:
+                break
+            }
+        }
+        .accessibilityAction {
+            guard !isDisabled else { return }
+            onTapToggleMute()
+        }
+        .accessibilityAction(named: Text(muted ? "取消静音" : "静音")) {
+            guard !isDisabled else { return }
+            onTapToggleMute()
+        }
     }
 
-    private func cancelRotationSilently() {
+    private func cancelRotationSilently(markIgnoreUntilEnded: Bool = true) {
+        let hadActiveGesture = isRotating || dragStartPoint != nil
         let wasRotating = isRotating
+        if hadActiveGesture && markIgnoreUntilEnded {
+            ignoreCurrentGestureUntilEnded = true
+        } else if !markIgnoreUntilEnded {
+            ignoreCurrentGestureUntilEnded = false
+        }
         isRotating = false
         dragStartPoint = nil
         lastAngleDeg = nil
@@ -2100,9 +2337,21 @@ struct UIP4AudioEffectiveLevelReadout: View {
 struct UIP4AudioMicSection: View {
     @ObservedObject var adapter: UITransitionAdapter
     @ObservedObject var coordinator: AudioMixerCoordinator
+    @ObservedObject private var peerLink: PeerLinkController
     var compact: Bool = false
 
     @Environment(\.uiTheme) private var theme
+
+    init(
+        adapter: UITransitionAdapter,
+        coordinator: AudioMixerCoordinator,
+        compact: Bool = false
+    ) {
+        self.adapter = adapter
+        self.coordinator = coordinator
+        self._peerLink = ObservedObject(wrappedValue: adapter.state.peerLink)
+        self.compact = compact
+    }
 
     private var disambiguatedMics: [String: String] {
         UIP4AudioSettings.AudioRouteCommandIdentity.disambiguatedDisplayLabels(
@@ -2111,13 +2360,40 @@ struct UIP4AudioMicSection: View {
     }
 
     private var activeMic: AudioEndpointDescriptor? {
-        coordinator.mics.first(where: { $0.globalId == coordinator.activeMicGlobalId }) ?? coordinator.mics.first
+        guard let activeId = coordinator.activeMicGlobalId, !activeId.isEmpty else {
+            return nil
+        }
+        return coordinator.mics.first(where: { $0.globalId == activeId })
+    }
+
+    private var allReceiverHosts: [UIP4AudioSettings.AudioMicDispatchPolicy.MicReceiverHost] {
+        var rows = coordinator.hosts.map { host in
+            UIP4AudioSettings.AudioMicDispatchPolicy.MicReceiverHost(
+                hostId: host.hostId,
+                hostName: host.name,
+                isOnline: true
+            )
+        }
+        if let paired = peerLink.pairedPeer {
+            let trimmedId = paired.peerHostId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedId.isEmpty && !rows.contains(where: { $0.hostId == trimmedId }) {
+                let pairedName = paired.peerHostName.trimmingCharacters(in: .whitespacesAndNewlines)
+                rows.append(
+                    UIP4AudioSettings.AudioMicDispatchPolicy.MicReceiverHost(
+                        hostId: trimmedId,
+                        hostName: pairedName.isEmpty ? "已配对主机" : pairedName,
+                        isOnline: false
+                    )
+                )
+            }
+        }
+        return rows
     }
 
     private var captureSelectionState: UIP4AudioSettings.AudioMicDispatchPolicy.MicCaptureSelectionState {
         let selectedId = activeMic?.globalId
         let capturingId: String? = selectedId.flatMap { coordinator.isMicActivelyCapturing($0) ? $0 : nil }
-        let authorizedIds = Set(coordinator.hosts.filter(\.receivesActiveMic).map(\.hostId))
+        let authorizedIds = coordinator.authorizedMicReceiverHostIds
         return UIP4AudioSettings.AudioMicDispatchPolicy.MicCaptureSelectionState(
             selectedMicId: selectedId,
             activelyCapturingMicId: capturingId,
@@ -2126,17 +2402,17 @@ struct UIP4AudioMicSection: View {
     }
 
     private var dispatchReconciliation: UIP4AudioSettings.AudioMicDispatchPolicy.MicDispatchReconciliation {
-        let onlineHosts = coordinator.hosts.map { host in
-            UIP4AudioSettings.AudioMicDispatchPolicy.MicReceiverHost(
-                hostId: host.hostId,
-                hostName: host.name,
-                isOnline: true
-            )
-        }
-        return UIP4AudioSettings.AudioMicDispatchPolicy.reconcileReceivers(
+        UIP4AudioSettings.AudioMicDispatchPolicy.reconcileReceivers(
             authorized: captureSelectionState.authorizedReceiverHostIds,
-            onlineHosts: onlineHosts
+            onlineHosts: allReceiverHosts
         )
+    }
+
+    private func hostDisplayName(for hostId: String) -> String {
+        if let row = allReceiverHosts.first(where: { $0.hostId == hostId }) {
+            return row.hostName
+        }
+        return "主机（\(hostId.prefix(8))）"
     }
 
     var body: some View {
@@ -2145,18 +2421,24 @@ struct UIP4AudioMicSection: View {
         let micLabels = disambiguatedMics
         let captureState = captureSelectionState
         let reconciliation = dispatchReconciliation
-        let selectedName = activeMic.map { micLabels[$0.globalId] ?? $0.displayName } ?? "未检测到麦克风"
+        let selectedName = activeMic.map { micLabels[$0.globalId] ?? $0.displayName }
+            ?? (coordinator.mics.isEmpty ? "未检测到麦克风" : "未选择麦克风")
         let sendingHosts = coordinator.hosts.filter { reconciliation.activeSendingHostIds.contains($0.hostId) }
-        let sendingSummary = sendingHosts.isEmpty
-            ? "未向任何主机发送"
-            : "发送目标：\(sendingHosts.map(\.shortName).joined(separator: " + "))"
+        let hasOfflineTargets = !reconciliation.offlineSuspendedHostIds.isEmpty
+        let sendingSummary: String = {
+            if sendingHosts.isEmpty {
+                return hasOfflineTargets ? "部分目标离线（已暂停发送）" : "未向任何主机发送"
+            }
+            let base = "发送目标：\(sendingHosts.map(\.shortName).joined(separator: " + "))"
+            return hasOfflineTargets ? "\(base)（另有离线目标已暂停）" : base
+        }()
 
         UIBaseGroup(
             title: "麦克风输入与分发",
             subtitle: captureState.isSelectedMicCapturing
                 ? "实际采集中 · \(selectedName) · \(sendingSummary)"
                 : (captureState.hasSelectionWithoutCapture
-                    ? "已选「\(selectedName)」但当前未采集（静音或无接收目标）"
+                    ? "已选「\(selectedName)」但当前未采集（静音、缺少虚拟麦克风或无在线接收端）"
                     : "选择输入麦克风并按稳定主机 ID 授权发送"),
             isCollapsible: true,
             isExpanded: Binding(
@@ -2286,7 +2568,7 @@ struct UIP4AudioMicSection: View {
                 }
 
                 // 4. Multi-Select Receiver Hosts Bound Strictly by Stable hostId (G03)
-                if !coordinator.hosts.isEmpty {
+                if !coordinator.hosts.isEmpty || !reconciliation.offlineSuspendedHostIds.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("发送目标主机（多选 · 按稳定主机 ID 绑定，离线自动暂停且不改派）")
                             .font(p.captionFont)
@@ -2328,6 +2610,17 @@ struct UIP4AudioMicSection: View {
                                 .accessibilityValue(authorized ? "已授权发送" : "未授权")
                                 .accessibilityAddTraits(authorized ? [.isButton, .isSelected] : .isButton)
                             }
+                        }
+
+                        if !reconciliation.offlineSuspendedHostIds.isEmpty {
+                            let offlineNames = reconciliation.offlineSuspendedHostIds
+                                .map { hostDisplayName(for: $0) }
+                                .joined(separator: "、")
+                            UIBaseInlineNotice(
+                                kind: .offline,
+                                title: "部分目标离线（已暂停发送，不自动改派）",
+                                reason: "离线接收目标：\(offlineNames)。已保留按稳定主机 ID 绑定的发送授权，重连后自动恢复，不会改派给其他主机。"
+                            )
                         }
                     }
                 }

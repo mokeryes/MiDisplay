@@ -115,14 +115,21 @@ private struct UIP4AudioMixLevelsCard: View {
                             let os: ConnectedHostOS = host.isLocal
                                 ? .mac
                                 : (host.osLabel.lowercased().contains("mac") ? .mac : .win)
+                            let hostSubtitle: String = {
+                                if let hint = host.captureUnavailableHint, !hint.isEmpty {
+                                    return hint
+                                }
+                                return "仅调整 \(host.shortName) 的音源混音比例，不影响其他主机"
+                            }()
                             UIP4AudioVolumeTile(
                                 volumeKind: .hostSourceRatio,
                                 title: host.name,
-                                subtitle: "仅调整 \(host.shortName) 的音源混音比例，不影响其他主机",
+                                subtitle: hostSubtitle,
                                 accessibilityTitle: host.name,
                                 volume: host.volume,
                                 muted: host.muted,
                                 style: .hostInline(os: os),
+                                helpSuffix: host.captureUnavailableHint,
                                 adapter: adapter,
                                 onTapToggleMute: {
                                     coordinator.toggleHostMute(hostId: host.hostId)

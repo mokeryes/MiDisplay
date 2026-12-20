@@ -31,6 +31,15 @@ enum UIP4AudioSettings {
             !showAudioMixerInPanel && monitorSupportsAudio
         }
 
+        /// Batch-gated variant: hiding display hardware volume (D05) is only valid when the
+        /// Batch 6 audio mixer surfaces are actually enabled; otherwise D05 stays visible.
+        static func shouldHideDisplayHardwareVolume(
+            showAudioMixerInPanel: Bool,
+            isAudioPagesEnabled: Bool
+        ) -> Bool {
+            showAudioMixerInPanel && isAudioPagesEnabled
+        }
+
         static func quickAudioTabMode(
             showAudioMixerInPanel: Bool,
             hasOnlineOutputs: Bool
@@ -509,6 +518,43 @@ enum UIP4AudioSettings {
                 preservedAuthorizedHostIds: cleanedAuthorized,
                 didReassignToReplacementHost: false
             )
+        }
+
+        /// Evaluates whether the specified microphone is truly actively capturing audio,
+        /// aligned with `AudioMixerCoordinator.prepareMicPipelinePlan()`:
+        /// - Must match `activeMicGlobalId`, be online, and not muted.
+        /// - Local mic requires `(localReceivesMic && localVirtualMicAvailable)` OR a connected peer
+        ///   that is actively subscribed (`remoteSubscribedActiveMic`) or authorized to receive (`connectedPeerReceivesMic`).
+        /// - Remote mic requires its owning peer to be connected AND an active consumer.
+        static func isMicActivelyCapturing(
+            micGlobalId: String,
+            activeMicGlobalId: String?,
+            micIsOnline: Bool,
+            micMuted: Bool,
+            isLocalMic: Bool,
+            localReceivesMic: Bool,
+            localVirtualMicAvailable: Bool,
+            peerConnected: Bool,
+            owningPeerConnected: Bool,
+            remoteSubscribedActiveMic: Bool,
+            connectedPeerReceivesMic: Bool
+        ) -> Bool {
+            guard let activeMicGlobalId,
+                  !activeMicGlobalId.isEmpty,
+                  micGlobalId == activeMicGlobalId,
+                  micIsOnline,
+                  !micMuted else {
+                return false
+            }
+            let localConsumerActive = localReceivesMic && localVirtualMicAvailable
+            let remoteConsumerActive = peerConnected && (remoteSubscribedActiveMic || connectedPeerReceivesMic)
+            if isLocalMic {
+                return localConsumerActive || remoteConsumerActive
+            }
+            guard peerConnected && owningPeerConnected else {
+                return false
+            }
+            return localConsumerActive || remoteConsumerActive
         }
     }
 
@@ -1142,6 +1188,33 @@ enum UIP4AudioSettings {
                     displayName: trimmedCached.isEmpty ? trimmedId : trimmedCached
                 )
             }
+        }
+
+        /// Deterministic FNV-1a 128-bit UUID matching `ExternalDisplayController.stableUUID(for:)`
+        /// so persisted `DdcDisplaySettings.displayKey` records can be reverse-looked up by UUID
+        /// even when the external display is unplugged/offline.
+        static func stableExternalDisplayUUID(for displayKey: String) -> UUID {
+            var h1: UInt64 = 0xcbf29ce484222325
+            var h2: UInt64 = 0x84222325cbf29ce4
+            for byte in displayKey.utf8 {
+                h1 ^= UInt64(byte)
+                h1 = h1 &* 0x100000001b3
+                h2 ^= UInt64(byte) &+ 0x9e3779b97f4a7c15
+                h2 = h2 &* 0x100000001b3
+            }
+            var bytes = [UInt8](repeating: 0, count: 16)
+            for i in 0..<8 {
+                bytes[i] = UInt8((h1 >> (i * 8)) & 0xFF)
+                bytes[8 + i] = UInt8((h2 >> (i * 8)) & 0xFF)
+            }
+            bytes[6] = (bytes[6] & 0x0F) | 0x50
+            bytes[8] = (bytes[8] & 0x3F) | 0x80
+            return UUID(uuid: (
+                bytes[0], bytes[1], bytes[2], bytes[3],
+                bytes[4], bytes[5], bytes[6], bytes[7],
+                bytes[8], bytes[9], bytes[10], bytes[11],
+                bytes[12], bytes[13], bytes[14], bytes[15]
+            ))
         }
     }
 

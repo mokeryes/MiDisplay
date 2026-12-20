@@ -197,10 +197,15 @@ final class AppState: ObservableObject {
         )
         case downloading(version: String, progress: Double)
         case verifying(version: String)
+        case awaitingSignatureConfirm(version: String, reason: String)
         case installing(version: String)
         case failed(message: String, fallbackURL: URL?)
     }
     @Published var updateState: UpdateUIState = .idle
+    private static let cachedExternalDisplayNamesDefaultsKey = "MiDisplay.cachedExternalDisplayNamesByUUID.v1"
+    private var cachedExternalDisplayNamesByUUID: [String: String] = (
+        UserDefaults.standard.dictionary(forKey: "MiDisplay.cachedExternalDisplayNamesByUUID.v1") as? [String: String]
+    ) ?? [:]
     private var activeUpdateDownloader: AppUpdateDownloader?
     private var lastAvailableUpdate: (
         version: String,
@@ -574,9 +579,11 @@ final class AppState: ObservableObject {
             } else {
                 let created = ExternalDisplayController(display: display)
                 created.onStateChange = { [weak self] in
-                    self?.objectWillChange.send()
-                    self?.syncPeerLinkTopology()
-                    self?.refreshAudioDisplaysBindingIfChanged()
+                    guard let self else { return }
+                    self.recordCachedExternalDisplayName(id: created.id, name: created.displayName)
+                    self.objectWillChange.send()
+                    self.syncPeerLinkTopology()
+                    self.refreshAudioDisplaysBindingIfChanged()
                 }
                 created.startProbe(force: false)
                 nextControllers.append(created)
@@ -588,12 +595,51 @@ final class AppState: ObservableObject {
             stale.stop()
         }
 
+        for ext in nextControllers {
+            recordCachedExternalDisplayName(id: ext.id, name: ext.displayName)
+        }
+
         let idsChanged = externalControllers.map(\.id) != nextControllers.map(\.id)
             || externalControllers.map(\.displayId) != nextControllers.map(\.displayId)
         if idsChanged || externalControllers.count != nextControllers.count {
             externalControllers = nextControllers
         }
         reconcilePanelSelection()
+    }
+
+    private func recordCachedExternalDisplayName(id: UUID, name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let key = id.uuidString
+        if cachedExternalDisplayNamesByUUID[key] != trimmed {
+            cachedExternalDisplayNamesByUUID[key] = trimmed
+            UserDefaults.standard.set(cachedExternalDisplayNamesByUUID, forKey: Self.cachedExternalDisplayNamesDefaultsKey)
+        }
+    }
+
+    /// Resolves a human-readable display name for a fixed target UUID even when the external
+    /// display is currently unplugged/offline (checks live controllers, `DdcSettingsStore` customName,
+    /// and persisted UUID->name cache).
+    func cachedDisplayName(forFixedTargetUUID uuid: UUID) -> String? {
+        if let smart = controllers.first(where: { $0.id == uuid }) {
+            return resolvedMonitorName(for: smart)
+        }
+        if let ext = externalControllers.first(where: { $0.id == uuid }) {
+            return ext.displayName
+        }
+        for saved in DdcSettingsStore.shared.allSettings() {
+            if UIP4AudioSettings.SystemBrightnessKeyModel.stableExternalDisplayUUID(for: saved.displayKey) == uuid {
+                let custom = saved.customName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !custom.isEmpty {
+                    return custom
+                }
+            }
+        }
+        if let cached = cachedExternalDisplayNamesByUUID[uuid.uuidString]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !cached.isEmpty {
+            return cached
+        }
+        return nil
     }
 
     private var fallbackOnlineController: MonitorController? {
@@ -716,9 +762,8 @@ final class AppState: ObservableObject {
                     }
                     return ext.canHandleBrightnessKey ? .external(ext, displayId: ext.displayId) : nil
                 }
-                guard let selected = selectedController, selected.online else { return nil }
-                if isVolumeKey && !selected.canHandleVolumeKey { return nil }
-                return .smart(selected, displayId: hudDisplayId(for: selected, policy: policy))
+                // Fixed display target is offline: NEVER silently fall back to another online screen.
+                return nil
             }
         }()
 
@@ -2828,7 +2873,14 @@ final class AppState: ObservableObject {
     func openMainWindowOrOnboarding() {
         MenuBarController.shared?.closePanel()
         if controllers.isEmpty && externalControllers.isEmpty {
-            openSettings(pane: .monitors)
+            if let adapter = MenuBarController.shared?.transition, adapter.isNewShellEnabled {
+                _ = adapter.openControlCenter(
+                    explicitRoute: UITransition.Route(page: .display),
+                    fromQuickPanel: false
+                )
+            } else {
+                openSettings(pane: .monitors)
+            }
         } else {
             MainWindowController.shared.show(state: self)
         }
@@ -2847,7 +2899,9 @@ final class AppState: ObservableObject {
     func setOnboardingVisible(_ visible: Bool) {
         isOnboardingVisible = visible
         if visible {
-            refreshSystemPermissions(reprobeLocalNetwork: true)
+            refreshSystemPermissions(
+                reprobeLocalNetwork: permissionManager.hasStartedLocalNetworkProbe
+            )
         }
         updatePermissionPollingState()
     }
@@ -2855,7 +2909,9 @@ final class AppState: ObservableObject {
     func setSettingsVisible(_ visible: Bool) {
         isSettingsVisible = visible
         if visible {
-            refreshSystemPermissions(reprobeLocalNetwork: false)
+            refreshSystemPermissions(
+                reprobeLocalNetwork: permissionManager.hasStartedLocalNetworkProbe
+            )
         }
         updatePermissionPollingState()
     }
@@ -2922,7 +2978,7 @@ final class AppState: ObservableObject {
 
     var isUpdateBusy: Bool {
         switch updateState {
-        case .checking, .downloading, .verifying, .installing:
+        case .checking, .downloading, .verifying, .awaitingSignatureConfirm, .installing:
             return true
         default:
             return false
@@ -3010,6 +3066,7 @@ final class AppState: ObservableObject {
                 // 若检测到从稳定签名退化为临时签名或切换证书，先弹窗确认防止意外丢权限
                 if case .warning(let reason) = prepared.signatureAssessment {
                     AppLogger.shared.warning("更新包 v\(target.version) 代码签名差异提示: \(reason)", category: .updater)
+                    self.updateState = .awaitingSignatureConfirm(version: target.version, reason: reason)
                     let confirm = NSAlert()
                     confirm.alertStyle = .warning
                     confirm.messageText = "新版代码签名与当前版本不一致"
@@ -3197,6 +3254,11 @@ final class AppState: ObservableObject {
     }
 
     func exportDiagnosticLog() {
+        _ = exportDiagnosticLogWithResult()
+    }
+
+    @discardableResult
+    func exportDiagnosticLogWithResult() -> UIP4AudioSettings.SystemDiagnosticsModel.ExportResult {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone.current
@@ -3212,7 +3274,8 @@ final class AppState: ObservableObject {
 
         NSApp.activate(ignoringOtherApps: true)
         guard panel.runModal() == .OK, let destinationURL = panel.url else {
-            return
+            clearDiagnosticLogNotice()
+            return .cancelled
         }
 
         do {
@@ -3221,10 +3284,19 @@ final class AppState: ObservableObject {
             AppLogger.shared.info("已导出诊断日志: \(destinationURL.lastPathComponent)", category: .app)
             showDiagnosticLogNotice("已导出至 \(destinationURL.lastPathComponent)", isError: false)
             refreshLogSize()
+            return .exported(destinationURL.lastPathComponent)
         } catch {
             AppLogger.shared.error("导出诊断日志失败: \(error.localizedDescription)", category: .app)
             showDiagnosticLogNotice("导出失败：\(error.localizedDescription)", isError: true)
+            return .failed(error.localizedDescription)
         }
+    }
+
+    private func clearDiagnosticLogNotice() {
+        diagnosticNoticeClearWorkItem?.cancel()
+        diagnosticNoticeClearWorkItem = nil
+        diagnosticLogNotice = nil
+        diagnosticLogNoticeIsError = false
     }
 
     func clearLogs() {
@@ -3896,7 +3968,8 @@ final class AppState: ObservableObject {
                     return
                 }
                 self.refreshSystemPermissions(
-                    reprobeLocalNetwork: self.isOnboardingVisible && self.permissionSnapshot.localNetwork != .granted
+                    reprobeLocalNetwork: self.permissionManager.hasStartedLocalNetworkProbe
+                        && self.permissionSnapshot.localNetwork != .granted
                 )
             }
         }

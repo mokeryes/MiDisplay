@@ -2722,6 +2722,29 @@ struct SettingsView: View {
                                 .strokeBorder(p.hairline, lineWidth: 0.5)
                         }
 
+                    case .awaitingSignatureConfirm(let version, let reason):
+                        AirInnerTile(radius: DS.innerTileRadius, padding: 12) {
+                            HStack(spacing: 10) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(p.ember)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("等待确认 v\(version) 签名变更…")
+                                        .font(.system(size: 13, weight: .medium).monospacedDigit())
+                                        .foregroundStyle(p.ink)
+                                    Text(reason)
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(p.titanium)
+                                        .lineLimit(2)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                        }
+                        .overlay {
+                            RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
+                                .strokeBorder(p.hairline, lineWidth: 0.5)
+                        }
+
                     case .installing(let version):
                         AirInnerTile(radius: DS.innerTileRadius, padding: 12) {
                             HStack(spacing: 10) {
