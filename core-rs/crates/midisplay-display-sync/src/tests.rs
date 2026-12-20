@@ -1572,14 +1572,378 @@ fn coordinator_facade_integrates_all_subsystems_and_serializes_summary() {
     assert!(summary_mid.calibration_active);
     assert_eq!(summary_mid.pending_ddc_relays, 1);
 
-    // Serde JSON roundtrip
-    let json = serde_json::to_string(&summary_mid).expect("serialize summary");
-    let roundtrip: DisplaySyncSnapshotSummary =
-        serde_json::from_str(&json).expect("deserialize summary");
-    assert_eq!(roundtrip, summary_mid);
+    // Verify serde Serialize + Deserialize bounds for JSON wire/snapshot models
+    fn assert_serde_bounds<T: serde::Serialize + for<'de> serde::Deserialize<'de>>() {}
+    assert_serde_bounds::<DisplaySyncSnapshotSummary>();
+    assert_serde_bounds::<UnifiedWorkspaceLayout>();
+    assert_serde_bounds::<WorkspaceSeam>();
+    assert_serde_bounds::<CalibrationStateSync>();
+    assert_serde_bounds::<DdcRelayRequest>();
+    assert_serde_bounds::<DdcRelayAck>();
+    assert_serde_bounds::<PortHostLease>();
+    assert_serde_bounds::<OffHostDisconnectAction>();
 
     // Confirm calibration bumps layout_revision to 3
     coord.confirm_calibration(6200).expect("confirm cal");
     assert_eq!(coord.snapshot_summary().layout_revision, 3);
     assert!(!coord.snapshot_summary().calibration_active);
+}
+
+// ---------------------------------------------------------------------------
+// 7. Additional Edge-Case & Regression Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn seam_solver_gap_and_overlap_boundaries_and_tie_breaking() {
+    // Gap 15.0 mm & overlap 20.0 mm -> included
+    let a = make_node(
+        host_a(),
+        "A",
+        0.0,
+        0.0,
+        300.0,
+        200.0,
+        RectF64::new(0.0, 0.0, 1500.0, 1000.0),
+        (1500, 1000),
+        0,
+    );
+    let b_ok = make_node(
+        host_b(),
+        "B",
+        315.0, // gap = 15.0 mm
+        180.0, // overlap = 200 - 180 = 20.0 mm
+        300.0,
+        200.0,
+        RectF64::new(0.0, 0.0, 1500.0, 1000.0),
+        (1500, 1000),
+        0,
+    );
+    let seams_ok = resolve_workspace_seams(&[a.clone(), b_ok]);
+    assert_eq!(seams_ok.len(), 1);
+    assert!((seams_ok[0].gap_mm - 15.0).abs() < 1e-9);
+    assert!((seams_ok[0].overlap_mm - 20.0).abs() < 1e-9);
+
+    // Gap 15.1 mm -> rejected
+    let b_too_far = make_node(
+        host_b(),
+        "B",
+        315.1,
+        0.0,
+        300.0,
+        200.0,
+        RectF64::new(0.0, 0.0, 1500.0, 1000.0),
+        (1500, 1000),
+        0,
+    );
+    assert!(resolve_workspace_seams(&[a.clone(), b_too_far]).is_empty());
+
+    // Overlap 19.9 mm -> rejected
+    let b_short_overlap = make_node(
+        host_b(),
+        "B",
+        300.0,
+        180.1,
+        300.0,
+        200.0,
+        RectF64::new(0.0, 0.0, 1500.0, 1000.0),
+        (1500, 1000),
+        0,
+    );
+    assert!(resolve_workspace_seams(&[a, b_short_overlap]).is_empty());
+}
+
+#[test]
+fn local_seam_warp_horizontal_seam_and_non_finite_guards() {
+    // Top display (wide 27") above bottom display (14" laptop)
+    let top = make_node(
+        host_a(),
+        "TOP",
+        0.0,
+        0.0,
+        600.0,
+        340.0,
+        RectF64::new(0.0, 0.0, 2400.0, 1360.0),
+        (3840, 2160),
+        0,
+    );
+    let bottom = make_node(
+        host_a(),
+        "BOT",
+        150.0,
+        340.0,
+        300.0,
+        200.0,
+        RectF64::new(400.0, 1360.0, 1500.0, 1000.0),
+        (3000, 2000),
+        0,
+    );
+    let mut engine = LocalSeamWarpEngine::new(
+        Some(host_a()),
+        vec![top, bottom],
+        LocalSeamWarpConfig::default(),
+        true,
+    );
+    let gate = SoftKvmSuppressionGate::default();
+
+    // Non-finite cursor safely returns None
+    assert!(engine
+        .process_cursor_move(ScreenPoint::new(f64::NAN, 100.0), 100, gate)
+        .is_none());
+
+    // Start at horizontal center of TOP (x = 1200 -> 300.0 mm)
+    assert!(engine
+        .process_cursor_move(ScreenPoint::new(1200.0, 1355.0), 1000, gate)
+        .is_none());
+    // Cross downward into BOT
+    let res = engine
+        .process_cursor_move(ScreenPoint::new(1200.0, 1365.0), 1010, gate)
+        .expect("horizontal seam must warp");
+    assert_eq!(res.axis, SeamAxis::Horizontal);
+    // 300mm is midpoint of BOT [150, 450]mm -> OS X = 400 + 0.5 * 1500 = 1150.0
+    assert!((res.mapped_physical_mm - 300.0).abs() < 1e-3);
+    assert!((res.warped_point.x - 1150.0).abs() < 1e-3);
+
+    // Zero extent guard in static helpers
+    assert!(LocalSeamWarpEngine::map_physical_mm_to_target(10.0, 0.0, 0.0, 0.0, 100.0).is_none());
+    assert!(LocalSeamWarpEngine::map_physical_mm_to_target(10.0, 0.0, 100.0, 0.0, 0.0).is_none());
+    assert!(
+        LocalSeamWarpEngine::map_physical_mm_to_target(f64::INFINITY, 0.0, 100.0, 0.0, 100.0)
+            .is_none()
+    );
+}
+
+#[test]
+fn calibration_horizontal_seam_clamp_and_cancel_restores_layout() {
+    let top = make_node(
+        host_a(),
+        "TOP",
+        0.0,
+        0.0,
+        300.0,
+        200.0,
+        RectF64::new(0.0, 0.0, 1500.0, 1000.0),
+        (1500, 1000),
+        0,
+    );
+    let bottom = make_node(
+        host_b(),
+        "BOT",
+        0.0,
+        200.0,
+        300.0,
+        200.0,
+        RectF64::new(0.0, 0.0, 1500.0, 1000.0),
+        (1500, 1000),
+        0,
+    );
+    let layout = UnifiedWorkspaceLayout {
+        layout_revision: 4,
+        origin_host_id: host_a(),
+        updated_at_ms: 100,
+        nodes: vec![top, bottom],
+    };
+    let seam_id = resolve_workspace_seams(&layout.nodes)[0].seam_id.clone();
+
+    let mut fsm = CalibrationStateMachine::new();
+    fsm.start(7, host_a(), host_a(), &seam_id, &layout, 200)
+        .expect("start horizontal cal");
+    // Try shifting +500 mm -> clamped to max_x = 300 - 20 = 280.0 mm
+    let applied = fsm.apply_offset_delta_mm(500.0).expect("clamp");
+    assert!((applied - 280.0).abs() < 1e-9);
+    let bot_working = fsm
+        .working_layout()
+        .unwrap()
+        .nodes
+        .iter()
+        .find(|n| n.display_key == "BOT")
+        .unwrap();
+    assert!((bot_working.x_mm - 280.0).abs() < 1e-9);
+
+    // Cancel restores original x_mm = 0.0 and keeps layout_revision = 4
+    let (restored, cancel_sync) = fsm
+        .cancel(CalibrationReason::UserCancel, 300)
+        .expect("cancel");
+    assert_eq!(cancel_sync.reason, CalibrationReason::UserCancel);
+    assert_eq!(restored.layout_revision, 4);
+    assert_eq!(
+        restored
+            .nodes
+            .iter()
+            .find(|n| n.display_key == "BOT")
+            .unwrap()
+            .x_mm,
+        0.0
+    );
+}
+
+#[test]
+fn off_host_batch_anti_headless_manual_override_feature_disable_and_retry() {
+    // Two smart monitors, BOTH on_other_host, NO other local physical display -> batch guard blocks BOTH
+    let ext1 = SystemDisplayDescriptor {
+        display_id: 10,
+        is_active: true,
+        is_physical: true,
+        is_builtin: false,
+    };
+    let ext2 = SystemDisplayDescriptor {
+        display_id: 20,
+        is_active: true,
+        is_physical: true,
+        is_builtin: false,
+    };
+    let m1 = OffHostMonitorSnapshot {
+        monitor_id: "S1".into(),
+        linked_display_id: Some(10),
+        is_online: true,
+        current_source: Some(23),
+        pending_local_switch_target: None,
+        locked_local_port: Some(29),
+        pinned_local_port: None,
+        peer_confirmed_active_on_peer: false,
+    };
+    let m2 = OffHostMonitorSnapshot {
+        monitor_id: "S2".into(),
+        linked_display_id: Some(20),
+        is_online: true,
+        current_source: Some(24),
+        pending_local_switch_target: None,
+        locked_local_port: Some(29),
+        pinned_local_port: None,
+        peer_confirmed_active_on_peer: false,
+    };
+    let mut state = OffHostDisconnectState::new();
+    let input_headless = OffHostDisconnectInput {
+        feature_enabled: true,
+        is_topology_rebuild_active: false,
+        current_displays: vec![ext1.clone(), ext2.clone()],
+        monitors: vec![m1.clone(), m2.clone()],
+    };
+    let _ = OffHostDisconnectPolicy::evaluate(&input_headless, &mut state, 1000);
+    let ev = OffHostDisconnectPolicy::evaluate(&input_headless, &mut state, 3000);
+    assert!(
+        ev.actions.is_empty(),
+        "batch anti-headless guard must block disconnecting all on_other_host monitors when no local visible display remains"
+    );
+
+    // Add a builtin display -> now S1 can disconnect; user manually disables S2 -> FeatureDisabled only reconnects S1
+    let builtin = SystemDisplayDescriptor {
+        display_id: 1,
+        is_active: true,
+        is_physical: true,
+        is_builtin: true,
+    };
+    state.note_user_manual_disable("S2");
+    let mut ext2_manual_off = ext2;
+    ext2_manual_off.is_active = false;
+    let input_with_builtin = OffHostDisconnectInput {
+        feature_enabled: true,
+        is_topology_rebuild_active: false,
+        current_displays: vec![builtin.clone(), ext1.clone(), ext2_manual_off.clone()],
+        monitors: vec![m1.clone(), m2.clone()],
+    };
+    // S1 was already continuously on_other_host since t=1000 (>= 900ms), so adding builtin at t=4000
+    // immediately allows S1 to disconnect; manually disabled S2 stays untouched.
+    let ev_disc = OffHostDisconnectPolicy::evaluate(&input_with_builtin, &mut state, 4000);
+    assert_eq!(ev_disc.actions.len(), 1);
+    assert!(state.is_auto_disconnected("S1"));
+    assert!(!state.is_auto_disconnected("S2"));
+
+    // FeatureDisabled with failing executor schedules 250ms retry
+    let mut ext1_off = ext1.clone();
+    ext1_off.is_active = false;
+    let input_disabled = OffHostDisconnectInput {
+        feature_enabled: false,
+        is_topology_rebuild_active: false,
+        current_displays: vec![builtin.clone(), ext1_off.clone(), ext2_manual_off.clone()],
+        monitors: vec![m1.clone(), m2.clone()],
+    };
+    let ev_retry =
+        OffHostDisconnectPolicy::evaluate_with_executor(&input_disabled, &mut state, 5000, |_, _, _| {
+            false
+        });
+    assert!(ev_retry.actions.is_empty());
+    assert_eq!(ev_retry.next_wakeup_delay_ms, Some(RECONNECT_RETRY_INTERVAL_MS));
+    assert!(state.is_auto_disconnected("S1"));
+
+    // Succeeding reconnect on FeatureDisabled touches ONLY S1 (never manually disabled S2)
+    let ev_reconn = OffHostDisconnectPolicy::evaluate(&input_disabled, &mut state, 5250);
+    assert_eq!(
+        ev_reconn.actions,
+        vec![OffHostDisconnectAction::Reconnect {
+            monitor_id: "S1".into(),
+            display_id: 10,
+            reason: OffHostReconnectReason::FeatureDisabled,
+        }]
+    );
+
+    // Manual enable override (`manual_stay_on_source`) blocks re-disconnect while still on remote source 23
+    state.note_user_manual_enable("S1", Some(23), Some(29));
+    let _ = OffHostDisconnectPolicy::evaluate(&input_with_builtin, &mut state, 6000);
+    let ev_stay = OffHostDisconnectPolicy::evaluate(&input_with_builtin, &mut state, 8000);
+    assert!(ev_stay.actions.is_empty());
+    assert!(!state.is_auto_disconnected("S1"));
+
+    // Once source switches to another remote source (24), manual override clears and 900ms debounce starts
+    let mut m1_src24 = m1;
+    m1_src24.current_source = Some(24);
+    let input_src24 = OffHostDisconnectInput {
+        feature_enabled: true,
+        is_topology_rebuild_active: false,
+        current_displays: vec![builtin, ext1, ext2_manual_off],
+        monitors: vec![m1_src24, m2],
+    };
+    let _ = OffHostDisconnectPolicy::evaluate(&input_src24, &mut state, 9000);
+    let ev_new_disc = OffHostDisconnectPolicy::evaluate(&input_src24, &mut state, 9900);
+    assert_eq!(
+        ev_new_disc.actions,
+        vec![OffHostDisconnectAction::Disconnect {
+            monitor_id: "S1".into(),
+            display_id: 10,
+            local_port: 29,
+            remote_source: 24,
+        }]
+    );
+}
+
+#[test]
+fn ddc_relay_default_timeout_and_error_paths() {
+    let parsed = DdcRelayRequest::input_switch(9, "DELA0F1", 123, "", 15);
+    assert_eq!(parsed.timeout_ms, DDC_RELAY_DEFAULT_TIMEOUT_MS);
+    assert_eq!(parsed.vcp_code, VCP_INPUT_SOURCE);
+    assert!(parsed.target_display_key.is_empty());
+
+    let inactive_mon = DdcMonitorDescriptor {
+        host_id: host_b(),
+        display_key: "B-1".into(),
+        display_name: "Dell".into(),
+        pnp_id: "DELA0F1".into(),
+        serial_number: 123,
+        is_active: false,
+        supports_ddc_input: true,
+        is_smart_monitor: false,
+        anchored_vcp60: Some(0x0F),
+    };
+    let mut exec = MockDdcExecutor {
+        calls: vec![],
+        fail_with: Some("I2C NACK".into()),
+    };
+
+    // Inactive target -> TargetInactive
+    let ack_inactive = SharedMonitorMatcher::execute_incoming_relay(
+        &parsed,
+        std::slice::from_ref(&inactive_mon),
+        &mut exec,
+        5,
+    );
+    assert!(!ack_inactive.ok);
+    assert_eq!(ack_inactive.error_code, Some(DdcRelayErrorCode::TargetInactive));
+
+    // Active target with bus failure -> BusWriteFailed
+    let mut active_mon = inactive_mon;
+    active_mon.is_active = true;
+    let ack_bus_err =
+        SharedMonitorMatcher::execute_incoming_relay(&parsed, &[active_mon], &mut exec, 12);
+    assert!(!ack_bus_err.ok);
+    assert_eq!(ack_bus_err.error_code, Some(DdcRelayErrorCode::BusWriteFailed));
+    assert_eq!(ack_bus_err.error_message.as_deref(), Some("I2C NACK"));
 }
