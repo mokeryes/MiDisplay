@@ -3461,22 +3461,25 @@ namespace PeerLink
             m_impl->synergyBridge.exchange(bridge, std::memory_order_acq_rel);
         std::string activePeerId;
         std::string activePeerOs;
+        std::string prevRegisteredPeerId;
         {
             std::lock_guard<std::mutex> lock(m_impl->mutex);
+            prevRegisteredPeerId = m_impl->registeredRustPeerId;
             if (m_impl->controlChannel && m_impl->config.IsPaired())
             {
                 activePeerId = m_impl->config.trustedPeer->peerHostId;
                 activePeerOs = m_impl->config.trustedPeer->peerOs;
                 m_impl->registeredRustPeerId = (bridge != nullptr) ? activePeerId : std::string{};
             }
-            else if (bridge == nullptr)
+            else
             {
                 m_impl->registeredRustPeerId.clear();
             }
         }
-        if (prevBridge != nullptr && prevBridge != bridge && !activePeerId.empty())
+        std::string const unregId = !prevRegisteredPeerId.empty() ? prevRegisteredPeerId : activePeerId;
+        if (prevBridge != nullptr && prevBridge != bridge && !unregId.empty())
         {
-            (void)prevBridge->UnregisterPeer(activePeerId);
+            (void)prevBridge->UnregisterPeer(unregId);
         }
         if (bridge != nullptr && !activePeerId.empty())
         {

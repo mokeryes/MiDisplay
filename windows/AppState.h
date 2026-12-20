@@ -406,6 +406,7 @@ private:
     void StartEntry(std::shared_ptr<MonitorEntry> const& entry);
     void StopEntry(std::shared_ptr<MonitorEntry> const& entry);
     void EnsureBleManager();
+    void RefreshDdcDisplayKeyMap();
     void EnsureDdcManager();
     void ProbeDdcForEntry(std::shared_ptr<MonitorEntry> const& entry);
     void RefreshDdcResolvedInputs(MonitorEntry& entry) const;
@@ -691,6 +692,8 @@ private:
     std::chrono::steady_clock::time_point m_monotonicEpoch{ std::chrono::steady_clock::now() };
 
     std::vector<SystemDisplay::DisplayInfo> m_displays;
+    mutable std::mutex m_ddcDisplayKeyMapMutex;
+    std::unordered_map<std::wstring, std::wstring> m_ddcDisplayKeyMap;
     std::vector<SystemDisplay::InactiveAvailableDisplay> m_inactiveAvailableDisplays;
     bool m_lastInactiveDisplayQueryOk{ true };
     int32_t m_lastInactiveDisplayQueryStatus{ 0 };

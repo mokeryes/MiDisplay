@@ -1060,11 +1060,11 @@ namespace MiDisplay::Synergy
 
         void ShutdownLocked() noexcept
         {
-            if (m_handle != nullptr)
+            MdCoreRuntime* const live = std::exchange(m_handle, nullptr);
+            if (live != nullptr)
             {
-                (void)md_core_shutdown(m_handle);
-                md_core_destroy(m_handle);
-                m_handle = nullptr;
+                (void)md_core_shutdown(live);
+                md_core_destroy(live);
             }
         }
 
