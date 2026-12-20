@@ -68,6 +68,7 @@ private:
         std::wstring const& peerHostId,
         uint64_t hostGeneration);
     std::optional<TransferHud::ThemePalette> BuildTransferCapsulePalette() const;
+    std::optional<UiPalette> ResolveHudThemePalette();
     void SyncOverlayThemeTokens();
     void UpdateKvmEmergencyReclaimFromSnapshot();
     void UpdatePendingTrustArrivalFromSnapshot();

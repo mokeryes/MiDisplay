@@ -188,6 +188,37 @@ namespace
         }
         return {};
     }
+
+    struct SuspendedOutputSummary
+    {
+        std::wstring key{};
+        std::wstring reason{};
+    };
+
+    SuspendedOutputSummary CollectSuspendedOutputs(P4A::AudioStateView const& view)
+    {
+        SuspendedOutputSummary out{};
+        std::wstring names;
+        int count = 0;
+        for (auto const& o : view.outputs)
+        {
+            if (!o.suspendedByDisconnect) continue;
+            if (count > 0)
+            {
+                out.key += L"|";
+                names += L"\u3001";
+            }
+            out.key += Util::Utf8ToWide(o.globalId);
+            names += o.displayName.empty() ? Util::Utf8ToWide(o.globalId) : o.displayName;
+            ++count;
+        }
+        if (count > 0)
+        {
+            out.reason = L"\u68C0\u6D4B\u5230\u8033\u673A\u65AD\u5F00\uFF08" + names
+                + L"\uFF09\uFF0C\u5DF2\u81EA\u52A8\u9759\u97F3\u9632\u6B62\u5916\u653E\uFF08\u4EC5\u53EA\u8BFB\u63D0\u793A\uFF0C\u4E0D\u4F1A\u81EA\u52A8\u89E3\u9664\u9759\u97F3\uFF09\u3002";
+        }
+        return out;
+    }
 } // namespace
 
 // =============================================================================
@@ -205,9 +236,11 @@ struct UIP4AudioDeckView::Impl
 
     // Persistent structural hosts
     Border recoveryHost{ nullptr };
+    Border protectionHost{ nullptr };
     Border summaryHost{ nullptr };
     Border modeSelectorHost{ nullptr };
     Border routerBodyHost{ nullptr };
+    Border compactMicHost{ nullptr };
     Border d14Host{ nullptr };
 
     // Persistent master summary controls (kept alive so dragging master slider never breaks!)
@@ -224,6 +257,30 @@ struct UIP4AudioDeckView::Impl
     std::unique_ptr<UIBase::Base05OptionGroup> viewModeSelector;
     TextBlock masterSliderCaption{ nullptr };
     TextBlock quickOutputsCaption{ nullptr };
+
+    // Compact-mode Audio-07 collapsible microphone section (QuickPanel Audio Tab)
+    std::unique_ptr<UIBase::Base01Group> compactMicGroup;
+    std::unique_ptr<UIBase::Base02Button> compactMicMuteBtn;
+    UIBase::Base06RangeSliderControl compactMicGainSlider;
+    TextBlock compactMicGainCaption{ nullptr };
+    Border compactMicDynamicHost{ nullptr };
+    P4A::AudioMicDispatchPolicy compactMicPolicy{};
+    bool compactMicGainDragging{ false };
+    bool hasLocalCompactMicExpanded{ false };
+    bool localCompactMicExpanded{ true };
+    bool lastSnapCompactMicExpanded{ false };
+    std::string compactActiveMicId{};
+    ULONGLONG lastCompactMicPreviewTick{ 0 };
+    std::vector<UIBase::Base02Button> compactMicButtons;
+    std::vector<UIBase::Base10InlineNotice> compactMicNotices;
+    std::vector<TextBlock> compactMicTexts;
+    std::wstring lastCompactMicSig;
+
+    // A15 headphone disconnect anti-speaker-blast guard (shown in compact summary)
+    P4A::HeadphoneProtectionGuard protectionGuard{};
+    std::wstring lastSuspendedDevicesKey{};
+    std::optional<UIBase::Base10InlineNotice> protectionNotice;
+    std::wstring lastProtectionSig;
 
     // Local interaction / gesture state
     bool masterDragging{ false };
@@ -243,7 +300,8 @@ struct UIP4AudioDeckView::Impl
     bool dialDragging{ false };
     double dialPressX{ 0.0 };
     double dialPressY{ 0.0 };
-    double dialStartAngleDeg{ 0.0 };
+    double dialLastAngleDeg{ 0.0 };
+    double dialAccumDeg{ 0.0 };
     int dialStartVolume{ 0 };
     int dialCurrentVolume{ 0 };
     bool dialCrossedThreshold{ false };
@@ -303,6 +361,7 @@ struct UIP4AudioDeckView::Impl
     bool IsInteracting() const noexcept
     {
         return masterDragging
+            || compactMicGainDragging
             || deferRebuild
             || activeTileGesture.ShouldDeferDestructiveRebuild()
             || dialDragging;
@@ -316,15 +375,22 @@ struct UIP4AudioDeckView::Impl
             masterDragging = false;
             masterSlider.SyncValue(0.0, false, false, false);
         }
+        if (compactMicGainDragging)
+        {
+            compactMicGainDragging = false;
+            compactMicGainSlider.SyncValue(0.0, false, false, false);
+        }
         if (activeTileGesture.CurrentPhase() != P4A::AudioMixerGestureMachine::Phase::Idle)
         {
             (void)activeTileGesture.Cancel();
         }
         dialDragging = false;
         dialCrossedThreshold = false;
+        dialAccumDeg = 0.0;
         dialPointerId = 0;
         activeDialKey.clear();
         deferRebuild = false;
+        protectionGuard.OnPageSwitched();
         if (wasInteracting)
         {
             themeRuntime.EndInteraction();
@@ -363,6 +429,10 @@ struct UIP4AudioDeckView::Impl
         recoveryHost = Border();
         recoveryHost.Visibility(Visibility::Collapsed);
         root.Children().Append(recoveryHost);
+
+        protectionHost = Border();
+        protectionHost.Visibility(Visibility::Collapsed);
+        root.Children().Append(protectionHost);
 
         // =====================================================================
         // Audio-01: Persistent Master Output Summary + Quick Outputs Strip
@@ -575,6 +645,108 @@ struct UIP4AudioDeckView::Impl
 
         routerBodyHost = Border();
         root.Children().Append(routerBodyHost);
+
+        if (compactMode)
+        {
+            localCompactMicExpanded = state.audioMicExpanded;
+            lastSnapCompactMicExpanded = state.audioMicExpanded;
+
+            UIBase::Base02ButtonOptions micMuteOpts{};
+            micMuteOpts.label = L"\u9759\u97F3";
+            micMuteOpts.leadingGlyph = L"\uE720";
+            micMuteOpts.variant = UIBase::Base02Variant::Outlined;
+            micMuteOpts.minHeight = 28.0;
+            micMuteOpts.accessibleName = L"\u5207\u6362\u9EA6\u514B\u98CE\u9759\u97F3";
+            micMuteOpts.onClick = [this, alive = aliveFlag] {
+                if (!alive || !*alive) return;
+                if (!compactActiveMicId.empty())
+                {
+                    EmitOptionalAudio(P4A::MakeToggleMicMuteCommand(compactActiveMicId));
+                }
+            };
+            compactMicMuteBtn = std::make_unique<UIBase::Base02Button>(
+                UIBase::CreateBase02ActionButton(snap, std::move(micMuteOpts)));
+
+            StackPanel micBody;
+            micBody.Orientation(Orientation::Vertical);
+            micBody.Spacing(8.0);
+
+            compactMicGainCaption = TextBlock();
+            compactMicGainCaption.Text(winrt::hstring(P4A::AudioVolumeKindLabel(P4A::AudioVolumeKind::MicrophoneGain)));
+            UIThemeWin::ApplyFontSpec(compactMicGainCaption, snap.tokens.typeCaption, scale);
+            compactMicGainCaption.Foreground(UIThemeWin::ToBrush(snap.tokens.Color("color.secondary")));
+            micBody.Children().Append(compactMicGainCaption);
+
+            compactMicGainSlider = UIBase::Base06RangeSliderControl(snap, 0.0, 100.0, 1.0, L"%", false);
+            compactMicGainSlider.SetWheelEnabled(false); // Scroll wheel strictly disabled on mic gain
+            compactMicGainSlider.SetAccessibleName(std::wstring(P4A::AudioVolumeKindLabel(P4A::AudioVolumeKind::MicrophoneGain)));
+            UIBase::Base06Callbacks micSliderCbs{};
+            micSliderCbs.onBegin = [this, alive = aliveFlag](double) {
+                if (!alive || !*alive) return;
+                compactMicGainDragging = true;
+                deferRebuild = true;
+                themeRuntime.BeginInteraction();
+            };
+            micSliderCbs.onPreview = [this, alive = aliveFlag](double val) {
+                if (!alive || !*alive || compactActiveMicId.empty()) return;
+                ULONGLONG const now = ::GetTickCount64();
+                if (now - lastCompactMicPreviewTick < kAudioDragThrottleMs) return;
+                lastCompactMicPreviewTick = now;
+                EmitOptionalAudio(P4A::MakeSetMicVolumeCommand(
+                    compactActiveMicId, static_cast<int>(std::lround(val)), true));
+            };
+            micSliderCbs.onCommit = [this, alive = aliveFlag](double val, UIBase::Base06CommitReason) {
+                if (!alive || !*alive) return;
+                bool const was = compactMicGainDragging;
+                compactMicGainDragging = false;
+                deferRebuild = false;
+                if (was) themeRuntime.EndInteraction();
+                if (!compactActiveMicId.empty())
+                {
+                    EmitOptionalAudio(P4A::MakeSetMicVolumeCommand(
+                        compactActiveMicId, static_cast<int>(std::lround(val)), false));
+                }
+                FlushPendingRebuildIfIdle();
+            };
+            micSliderCbs.onCancel = [this, alive = aliveFlag](UIBase::Base06CommitReason) {
+                if (!alive || !*alive) return;
+                bool const was = compactMicGainDragging;
+                compactMicGainDragging = false;
+                deferRebuild = false;
+                if (was) themeRuntime.EndInteraction();
+                FlushPendingRebuildIfIdle();
+            };
+            compactMicGainSlider.SetCallbacks(std::move(micSliderCbs));
+            micBody.Children().Append(compactMicGainSlider.Root());
+
+            compactMicDynamicHost = Border();
+            micBody.Children().Append(compactMicDynamicHost);
+
+            UIBase::Base01GroupOptions micGrpOpts{};
+            micGrpOpts.title = L"\u9EA6\u514B\u98CE\u8F93\u5165\u4E0E\u5206\u53D1";
+            micGrpOpts.subtitle = L"\u70B9\u51FB\u6807\u9898\u5C55\u5F00/\u6298\u53E0\uFF1B\u53F3\u4FA7\u9759\u97F3\u94AE\u4EC5\u5207\u6362\u9759\u97F3";
+            micGrpOpts.collapsible = true;
+            micGrpOpts.initiallyExpanded = state.audioMicExpanded;
+            micGrpOpts.trailingAction = compactMicMuteBtn->Root();
+            micGrpOpts.onExpandedChanged = [this, alive = aliveFlag](bool nextExpanded) {
+                if (!alive || !*alive) return;
+                hasLocalCompactMicExpanded = true;
+                localCompactMicExpanded = nextExpanded;
+                Config::SetAudioMicExpanded(nextExpanded);
+                if (callbacks.postCommand)
+                {
+                    callbacks.postCommand(TP::Command::SetAudioMicExpanded, nextExpanded ? 1 : 0);
+                }
+                if (callbacks.onLayoutChanged) callbacks.onLayoutChanged();
+            };
+            compactMicGroup = std::make_unique<UIBase::Base01Group>(
+                UIBase::CreateBase01Group(snap, micBody, std::move(micGrpOpts)));
+
+            compactMicHost = Border();
+            compactMicHost.Child(compactMicGroup->Root());
+            compactMicHost.Visibility(Visibility::Collapsed);
+            root.Children().Append(compactMicHost);
+        }
 
         d14Host = Border();
         d14Host.Visibility(Visibility::Collapsed);
@@ -819,17 +991,23 @@ struct UIP4AudioDeckView::Impl
                                                 auto const&, PointerRoutedEventArgs const& args) {
             if (!alive || !*alive) return;
             if (activeTileGesture.TargetId() != targetId) return;
-            if (auto strong = weakOuter.get())
+            auto strong = weakOuter.get();
+            bool const inside = strong && UIBase::Detail::IsPointerInside(args, strong);
+            int const finalVol = activeTileGesture.CurrentVolume();
+            auto const out = activeTileGesture.Release(args.Pointer().PointerId());
+            if (out == P4A::AudioMixerGestureMachine::Outcome::None) return;
+            deferRebuild = false;
+            themeRuntime.EndInteraction();
+            if (strong)
             {
                 strong.ReleasePointerCapture(args.Pointer());
             }
-            int const finalVol = activeTileGesture.CurrentVolume();
-            auto const out = activeTileGesture.Release(args.Pointer().PointerId());
-            deferRebuild = false;
-            themeRuntime.EndInteraction();
             if (out == P4A::AudioMixerGestureMachine::Outcome::ToggleMute)
             {
-                emitMute();
+                if (inside)
+                {
+                    emitMute();
+                }
             }
             else if (out == P4A::AudioMixerGestureMachine::Outcome::EndedDrag)
             {
@@ -844,14 +1022,14 @@ struct UIP4AudioDeckView::Impl
         auto cancelHandler = [this, alive = aliveFlag, weakOuter, targetId](auto const&, PointerRoutedEventArgs const& args) {
             if (!alive || !*alive) return;
             if (activeTileGesture.TargetId() != targetId) return;
-            if (auto strong = weakOuter.get())
-            {
-                strong.ReleasePointerCapture(args.Pointer());
-            }
             // Cancel / CaptureLost MUST NEVER emit ToggleMute!
             (void)activeTileGesture.OnCaptureLost();
             deferRebuild = false;
             themeRuntime.EndInteraction();
+            if (auto strong = weakOuter.get())
+            {
+                strong.ReleasePointerCapture(args.Pointer());
+            }
             FlushPendingRebuildIfIdle();
         };
         TrackPointerCanceled(dynamicTokens, outer, outer.PointerCanceled(cancelHandler));
@@ -1008,7 +1186,8 @@ struct UIP4AudioDeckView::Impl
                 outRow.ColumnSpacing(8.0);
 
                 std::wstring sub = std::to_wstring(o.routedHostIds.size()) + L" \u8DEF\u97F3\u6E90";
-                if (!o.online || o.suspendedByDisconnect) sub = L"\u79BB\u7EBF";
+                if (o.suspendedByDisconnect) sub = L"\u8033\u673A\u65AD\u5F00 \u00B7 \u5DF2\u9759\u97F3\u4FDD\u62A4";
+                else if (!o.online) sub = L"\u79BB\u7EBF";
                 auto tile = CreateAudio03MixerTile(
                     snap, P4A::AudioVolumeKind::OutputDeviceVolume, o.globalId, o.displayName, sub,
                     o.volume, o.muted, o.online && !o.suspendedByDisconnect,
@@ -1239,9 +1418,11 @@ struct UIP4AudioDeckView::Impl
             // -1% fine step button
             std::string const outId = focused->globalId;
             int const currentVolForStep = focused->volume;
+            bool const outOnline = focused->online && !focused->suspendedByDisconnect;
             UIBase::Base02ButtonOptions decBtn{};
             decBtn.label = L"-1%";
             decBtn.variant = UIBase::Base02Variant::Outlined;
+            decBtn.enabled = outOnline;
             decBtn.minHeight = 32.0;
             decBtn.accessibleName = focused->displayName + L" \u97F3\u91CF\u51CF\u5C11 1%";
             decBtn.onClick = [this, alive = aliveFlag, outId, currentVolForStep] {
@@ -1306,7 +1487,6 @@ struct UIP4AudioDeckView::Impl
             // Pointer polar rotation drag (scroll wheel strictly disabled; rotation never triggers mute!)
             auto weakKnob = winrt::make_weak(knob);
             auto weakDialVal = winrt::make_weak(dialValTb);
-            bool const outOnline = focused->online && !focused->suspendedByDisconnect;
 
             if (outOnline)
             {
@@ -1327,7 +1507,8 @@ struct UIP4AudioDeckView::Impl
                     dialPressY = static_cast<double>(pt.Position().Y);
                     double const dx = dialPressX - 52.0;
                     double const dy = dialPressY - 52.0;
-                    dialStartAngleDeg = std::atan2(dy, dx) * (180.0 / kPi);
+                    dialLastAngleDeg = std::atan2(dy, dx) * (180.0 / kPi);
+                    dialAccumDeg = 0.0;
                     dialStartVolume = displayVol;
                     dialCurrentVolume = displayVol;
                     deferRebuild = true;
@@ -1346,17 +1527,19 @@ struct UIP4AudioDeckView::Impl
                     auto pt = args.GetCurrentPoint(strong);
                     double const x = static_cast<double>(pt.Position().X);
                     double const y = static_cast<double>(pt.Position().Y);
+                    double const angleDeg = std::atan2(y - 52.0, x - 52.0) * (180.0 / kPi);
+                    double stepDeg = angleDeg - dialLastAngleDeg;
+                    while (stepDeg > 180.0) stepDeg -= 360.0;
+                    while (stepDeg < -180.0) stepDeg += 360.0;
+                    dialLastAngleDeg = angleDeg;
                     double const dist = std::hypot(x - dialPressX, y - dialPressY);
                     if (!dialCrossedThreshold && dist < P4A::kHorizontalDragThresholdDip)
                     {
                         return;
                     }
                     dialCrossedThreshold = true;
-                    double const angleDeg = std::atan2(y - 52.0, x - 52.0) * (180.0 / kPi);
-                    double deltaDeg = angleDeg - dialStartAngleDeg;
-                    while (deltaDeg > 180.0) deltaDeg -= 360.0;
-                    while (deltaDeg < -180.0) deltaDeg += 360.0;
-                    int const deltaVol = static_cast<int>(std::lround(deltaDeg / 2.8));
+                    dialAccumDeg += stepDeg;
+                    int const deltaVol = static_cast<int>(std::lround(dialAccumDeg / 2.8));
                     int const nextVol = P4A::StepDialVolume(dialStartVolume, deltaVol);
                     dialCurrentVolume = nextVol;
                     dialDraftVolumeByKey[canonKey] = nextVol;
@@ -1378,24 +1561,27 @@ struct UIP4AudioDeckView::Impl
                                                      auto const&, PointerRoutedEventArgs const& args) {
                     if (!alive || !*alive) return;
                     if (!dialDragging || activeDialKey != canonKey || args.Pointer().PointerId() != dialPointerId) return;
-                    if (auto strong = weakKnob.get())
-                    {
-                        strong.ReleasePointerCapture(args.Pointer());
-                    }
+                    auto strong = weakKnob.get();
+                    bool const inside = strong && UIBase::Detail::IsPointerInside(args, strong);
                     bool const rotated = dialCrossedThreshold;
                     int const finalVol = dialCurrentVolume;
                     dialDragging = false;
                     dialCrossedThreshold = false;
+                    dialAccumDeg = 0.0;
                     dialPointerId = 0;
                     activeDialKey.clear();
                     deferRebuild = false;
                     themeRuntime.EndInteraction();
+                    if (strong)
+                    {
+                        strong.ReleasePointerCapture(args.Pointer());
+                    }
                     if (rotated)
                     {
                         // Rotation release NEVER triggers mute!
                         EmitOptionalAudio(P4A::MakeSetOutputVolumeCommand(outId, finalVol, false));
                     }
-                    else
+                    else if (inside)
                     {
                         EmitOptionalAudio(P4A::MakeToggleOutputMuteCommand(outId));
                     }
@@ -1407,16 +1593,17 @@ struct UIP4AudioDeckView::Impl
                 auto cHandler = [this, alive = aliveFlag, weakKnob, canonKey](auto const&, PointerRoutedEventArgs const& args) {
                     if (!alive || !*alive) return;
                     if (!dialDragging || activeDialKey != canonKey) return;
-                    if (auto strong = weakKnob.get())
-                    {
-                        strong.ReleasePointerCapture(args.Pointer());
-                    }
                     dialDragging = false;
                     dialCrossedThreshold = false;
+                    dialAccumDeg = 0.0;
                     dialPointerId = 0;
                     activeDialKey.clear();
                     deferRebuild = false;
                     themeRuntime.EndInteraction();
+                    if (auto strong = weakKnob.get())
+                    {
+                        strong.ReleasePointerCapture(args.Pointer());
+                    }
                     FlushPendingRebuildIfIdle();
                 };
                 TrackPointerCanceled(dynamicTokens, knob, knob.PointerCanceled(cHandler));
@@ -1431,6 +1618,7 @@ struct UIP4AudioDeckView::Impl
             UIBase::Base02ButtonOptions incBtn{};
             incBtn.label = L"+1%";
             incBtn.variant = UIBase::Base02Variant::Outlined;
+            incBtn.enabled = outOnline;
             incBtn.minHeight = 32.0;
             incBtn.accessibleName = focused->displayName + L" \u97F3\u91CF\u589E\u52A0 1%";
             incBtn.onClick = [this, alive = aliveFlag, outId, currentVolForStep] {
@@ -1540,6 +1728,213 @@ struct UIP4AudioDeckView::Impl
         d14Host.Visibility(Visibility::Visible);
     }
 
+    void SyncCompactProtectionBanner(
+        UITheme::ThemeSnapshot const& snap,
+        P4A::AudioStateView const& view,
+        bool force)
+    {
+        if (!compactMode || !protectionHost) return;
+        auto const suspended = CollectSuspendedOutputs(view);
+        if (!suspended.key.empty() && suspended.key != lastSuspendedDevicesKey)
+        {
+            lastSuspendedDevicesKey = suspended.key;
+            protectionGuard.Activate(suspended.reason);
+        }
+        else if (suspended.key.empty())
+        {
+            lastSuspendedDevicesKey.clear();
+        }
+        protectionGuard.OnRedraw();
+
+        std::wstring const sig = (protectionGuard.IsActive() ? L"1|" : L"0|")
+            + protectionGuard.Reason() + L"|" + std::to_wstring(snap.sequence);
+        if (!force && sig == lastProtectionSig) return;
+        lastProtectionSig = sig;
+
+        protectionHost.Child(nullptr);
+        protectionNotice.reset();
+        if (!protectionGuard.IsActive())
+        {
+            protectionHost.Visibility(Visibility::Collapsed);
+            return;
+        }
+        UIBase::Base10NoticeOptions pOpts{};
+        pOpts.kind = UIBase::Base10NoticeKind::Restricted;
+        pOpts.title = L"\u8033\u673A\u65AD\u5F00\u9632\u5916\u653E\u4FDD\u62A4\u5DF2\u89E6\u53D1";
+        pOpts.reason = protectionGuard.Reason();
+        pOpts.actionLabel = L"\u6211\u5DF2\u786E\u8BA4";
+        pOpts.onAction = [this, alive = aliveFlag] {
+            if (!alive || !*alive) return;
+            protectionGuard.DismissAfterUserConfirm();
+            lastProtectionSig.clear();
+            Present(true);
+            if (callbacks.onLayoutChanged) callbacks.onLayoutChanged();
+        };
+        protectionNotice = UIBase::CreateBase10InlineNotice(snap, std::move(pOpts));
+        protectionHost.Child(protectionNotice->Root());
+        protectionHost.Visibility(Visibility::Visible);
+    }
+
+    void SyncCompactMicSection(
+        UITheme::ThemeSnapshot const& snap,
+        P4A::AudioStateView const& view,
+        bool showSection,
+        bool force)
+    {
+        if (!compactMode || !compactMicHost) return;
+        compactMicHost.Visibility(showSection ? Visibility::Visible : Visibility::Collapsed);
+        if (!showSection) return;
+
+        if (lastSnapCompactMicExpanded != view.audioMicExpanded)
+        {
+            lastSnapCompactMicExpanded = view.audioMicExpanded;
+            hasLocalCompactMicExpanded = false;
+        }
+        if (compactMicGroup && !hasLocalCompactMicExpanded)
+        {
+            compactMicGroup->SetExpanded(view.audioMicExpanded);
+        }
+
+        // Sync hostId-bound receiver authorization policy (G03: offline hosts stop sending, never auto-reassign)
+        for (auto const& h : view.hosts)
+        {
+            compactMicPolicy.SetReceiverAuthorized(h.hostId, h.receivesActiveMic);
+        }
+        compactMicPolicy.ReconcileFromSnapshot(state, /*requireVirtualMicSink=*/false);
+
+        auto const* activeMic = view.FindMic(view.activeMicId);
+        compactActiveMicId = activeMic ? activeMic->globalId : std::string{};
+
+        if (compactMicMuteBtn)
+        {
+            compactMicMuteBtn->SetEnabled(activeMic != nullptr && activeMic->online);
+            compactMicMuteBtn->SetSelected(activeMic != nullptr && activeMic->muted);
+            compactMicMuteBtn->SetLabel(
+                (activeMic && activeMic->muted) ? L"\u53D6\u6D88\u9759\u97F3" : L"\u9759\u97F3");
+        }
+        if (!compactMicGainDragging)
+        {
+            if (activeMic && activeMic->online)
+            {
+                compactMicGainSlider.SyncValue(static_cast<double>(activeMic->volume), true, false, false);
+            }
+            else
+            {
+                compactMicGainSlider.SyncUnknown(false);
+            }
+        }
+
+        std::wstring mSig = std::to_wstring(snap.sequence) + L"|" + Util::Utf8ToWide(view.activeMicId)
+            + L"|" + Util::Utf8ToWide(view.capturingMicId);
+        for (auto const& m : view.mics)
+        {
+            mSig += L"|M:" + Util::Utf8ToWide(m.globalId) + L":" + m.displayName
+                + (m.isSelected ? L"s" : L"-") + (m.isActivelyCapturing ? L"c" : L"-")
+                + (m.muted ? L"m" : L"u") + (m.online ? L"1" : L"0");
+        }
+        for (auto const& h : view.hosts)
+        {
+            mSig += L"|H:" + Util::Utf8ToWide(h.hostId) + L":" + h.shortName
+                + (h.receivesActiveMic ? L"r" : L"-") + (h.online ? L"1" : L"0");
+        }
+        if (!force && mSig == lastCompactMicSig) return;
+        lastCompactMicSig = mSig;
+
+        compactMicDynamicHost.Child(nullptr);
+        compactMicButtons.clear();
+        compactMicNotices.clear();
+        compactMicTexts.clear();
+
+        double const scale = EffectiveFontScale(snap);
+        StackPanel body;
+        body.Orientation(Orientation::Vertical);
+        body.Spacing(8.0);
+
+        TextBlock micCap;
+        micCap.Text(L"\u8F93\u5165\u9EA6\u514B\u98CE\uFF08\u5355\u9009\uFF09");
+        UIThemeWin::ApplyFontSpec(micCap, snap.tokens.typeCaption, scale);
+        micCap.Foreground(UIThemeWin::ToBrush(snap.tokens.Color("color.secondary")));
+        compactMicTexts.push_back(micCap);
+        body.Children().Append(micCap);
+
+        if (view.mics.empty())
+        {
+            UIBase::Base10NoticeOptions noMic{};
+            noMic.kind = UIBase::Base10NoticeKind::Empty;
+            noMic.title = L"\u672A\u68C0\u6D4B\u5230\u53EF\u7528\u9EA6\u514B\u98CE";
+            noMic.reason = L"\u63A5\u5165\u9EA6\u514B\u98CE\u540E\u5C06\u81EA\u52A8\u51FA\u73B0\u5728\u6B64\u5217\u8868\u4E2D\u3002";
+            compactMicNotices.push_back(UIBase::CreateBase10InlineNotice(snap, std::move(noMic)));
+            body.Children().Append(compactMicNotices.back().Root());
+        }
+        else
+        {
+            for (auto const& m : view.mics)
+            {
+                std::wstring badge = L"\u672A\u9009\u4E2D";
+                if (m.isActivelyCapturing) badge = L"\u5B9E\u9645\u91C7\u96C6\u4E2D";
+                else if (m.isSelected && m.muted) badge = L"\u5DF2\u9009\u4E2D\uFF08\u5DF2\u9759\u97F3\uFF09";
+                else if (m.isSelected && !m.online) badge = L"\u5DF2\u9009\u4E2D\uFF08\u79BB\u7EBF\uFF09";
+                else if (m.isSelected) badge = L"\u5DF2\u9009\u4E2D";
+
+                UIBase::Base02ButtonOptions mBtn{};
+                mBtn.label = m.displayName + L" \u00B7 " + badge;
+                mBtn.leadingGlyph = m.muted ? L"\uF781" : L"\uE720";
+                mBtn.variant = m.isSelected ? UIBase::Base02Variant::Prominent : UIBase::Base02Variant::Outlined;
+                mBtn.selected = m.isSelected;
+                mBtn.enabled = m.online;
+                mBtn.minHeight = 30.0;
+                mBtn.accessibleName = m.displayName + L"\uFF0C" + badge;
+                std::string const micId = m.globalId;
+                mBtn.onClick = [this, alive = aliveFlag, micId] {
+                    if (!alive || !*alive) return;
+                    EmitOptionalAudio(P4A::MakeSelectActiveMicCommand(micId));
+                };
+                compactMicButtons.push_back(UIBase::CreateBase02ActionButton(snap, std::move(mBtn)));
+                body.Children().Append(compactMicButtons.back().Root());
+            }
+        }
+
+        if (!view.hosts.empty())
+        {
+            TextBlock recCap;
+            recCap.Text(L"\u63A5\u6536\u4E3B\u673A\uFF08\u6309\u7A33\u5B9A hostId \u591A\u9009\uFF0C\u6389\u7EBF\u4E0D\u81EA\u52A8\u6539\u6D3E\uFF09");
+            UIThemeWin::ApplyFontSpec(recCap, snap.tokens.typeCaption, scale);
+            recCap.Foreground(UIThemeWin::ToBrush(snap.tokens.Color("color.secondary")));
+            compactMicTexts.push_back(recCap);
+            body.Children().Append(recCap);
+
+            for (auto const& h : view.hosts)
+            {
+                std::wstring hName = !h.shortName.empty() ? h.shortName : h.name;
+                if (hName.empty()) hName = Util::Utf8ToWide(h.hostId);
+                bool const authorized = h.receivesActiveMic;
+                bool const sendingNow = compactMicPolicy.CanSendToHost(h.hostId);
+                std::wstring status;
+                if (sendingNow) status = L"\u6B63\u5728\u53D1\u9001";
+                else if (authorized && !h.online) status = L"\u79BB\u7EBF\uFF08\u5DF2\u505C\u6B62\u53D1\u9001\uFF09";
+                else if (authorized) status = L"\u5DF2\u6388\u6743\uFF08\u5F85\u91C7\u96C6\uFF09";
+                else status = L"\u672A\u63A5\u6536";
+
+                UIBase::Base02ButtonOptions hBtn{};
+                hBtn.label = hName + L" \u00B7 " + status;
+                hBtn.leadingGlyph = authorized ? L"\uE73E" : L"\uE710";
+                hBtn.variant = authorized ? UIBase::Base02Variant::Prominent : UIBase::Base02Variant::Outlined;
+                hBtn.selected = authorized;
+                hBtn.minHeight = 30.0;
+                hBtn.accessibleName = hName + L"\uFF0C" + status;
+                std::string const hId = h.hostId;
+                hBtn.onClick = [this, alive = aliveFlag, hId] {
+                    if (!alive || !*alive) return;
+                    EmitOptionalAudio(P4A::MakeToggleMicReceiverCommand(hId));
+                };
+                compactMicButtons.push_back(UIBase::CreateBase02ActionButton(snap, std::move(hBtn)));
+                body.Children().Append(compactMicButtons.back().Root());
+            }
+        }
+
+        compactMicDynamicHost.Child(body);
+    }
+
     void Present(bool force)
     {
         if (IsInteracting())
@@ -1564,6 +1959,8 @@ struct UIP4AudioDeckView::Impl
         auto const tabState = P4A::AudioDeckVisibilityPolicy::ResolveQuickAudioTabState(state);
         bool const hiddenInQuick = compactMode && (tabState == P4A::QuickAudioTabState::HiddenCardRecovery);
 
+        SyncCompactProtectionBanner(snap, view, force);
+
         if (summaryHost) summaryHost.Visibility(hiddenInQuick ? Visibility::Collapsed : Visibility::Visible);
 
         bool const expanded = EffectiveExpanded(view);
@@ -1575,6 +1972,7 @@ struct UIP4AudioDeckView::Impl
         {
             routerBodyHost.Visibility((!hiddenInQuick && expanded) ? Visibility::Visible : Visibility::Collapsed);
         }
+        SyncCompactMicSection(snap, view, !hiddenInQuick && expanded, force);
 
         // Sync persistent Audio-01 controls
         if (!hiddenInQuick)
@@ -1696,6 +2094,7 @@ struct UIP4AudioDeckView::Impl
         {
             dSig += L"|O:" + Util::Utf8ToWide(o.globalId) + L":" + o.displayName
                 + L":" + std::to_wstring(o.volume) + (o.muted ? L"m" : L"u")
+                + (o.online ? L"1" : L"0") + (o.suspendedByDisconnect ? L"S" : L"-")
                 + L":" + std::to_wstring(o.routedHostIds.size());
             for (auto const& rh : o.routedHostIds) dSig += L"," + Util::Utf8ToWide(rh);
         }
@@ -1839,6 +2238,7 @@ struct UIP4AudioDeckView::Impl
 
     void ApplyTheme()
     {
+        protectionGuard.OnThemeChanged();
         if (IsInteracting())
         {
             pendingRebuild = true;
@@ -1857,6 +2257,14 @@ struct UIP4AudioDeckView::Impl
         if (primaryIoReadout) primaryIoReadout->ApplySnapshot(snap);
         if (quickOutputStrip) quickOutputStrip->ApplySnapshot(snap);
         if (viewModeSelector) viewModeSelector->ApplySnapshot(snap);
+        if (compactMicGroup) compactMicGroup->ApplySnapshot(snap);
+        if (compactMicMuteBtn) compactMicMuteBtn->ApplySnapshot(snap);
+        if (compactMode) compactMicGainSlider.ApplySnapshot(snap);
+        if (compactMicGainCaption)
+        {
+            UIThemeWin::ApplyFontSpec(compactMicGainCaption, snap.tokens.typeCaption, scale);
+            compactMicGainCaption.Foreground(UIThemeWin::ToBrush(snap.tokens.Color("color.secondary")));
+        }
         if (masterSliderCaption)
         {
             UIThemeWin::ApplyFontSpec(masterSliderCaption, snap.tokens.typeCaption, scale);
@@ -1867,6 +2275,7 @@ struct UIP4AudioDeckView::Impl
             UIThemeWin::ApplyFontSpec(quickOutputsCaption, snap.tokens.typeCaption, scale);
             quickOutputsCaption.Foreground(UIThemeWin::ToBrush(snap.tokens.Color("color.secondary")));
         }
+        lastProtectionSig.clear();
         Present(true);
     }
 };
@@ -1925,6 +2334,7 @@ struct UIP4AudioRoutePage::Impl
     Border protectionHost{ nullptr };
     Border ioNavHost{ nullptr };
     P4A::HeadphoneProtectionGuard protectionGuard{};
+    std::wstring lastSuspendedDevicesKey{};
 
     std::vector<UIBase::Base01Group> groups;
     std::vector<UIBase::Base03SettingsRow> rows;
@@ -1933,6 +2343,23 @@ struct UIP4AudioRoutePage::Impl
     Impl(TP::Snapshot const& s, UIP3ThemeRuntime& tr, Callbacks cbs, std::shared_ptr<bool> a)
         : state(s), themeRuntime(tr), callbacks(std::move(cbs)), aliveFlag(std::move(a))
     {}
+
+    bool SyncProtectionFromSnapshot()
+    {
+        auto const view = P4A::ProjectAudioSnapshot(state);
+        auto const suspended = CollectSuspendedOutputs(view);
+        if (!suspended.key.empty() && suspended.key != lastSuspendedDevicesKey)
+        {
+            lastSuspendedDevicesKey = suspended.key;
+            protectionGuard.Activate(suspended.reason);
+            return true;
+        }
+        if (suspended.key.empty())
+        {
+            lastSuspendedDevicesKey.clear();
+        }
+        return false;
+    }
 
     void BuildRoot(StackPanel const& root)
     {
@@ -2024,8 +2451,10 @@ UIP4AudioRoutePage::~UIP4AudioRoutePage()
 void UIP4AudioRoutePage::Present(bool force)
 {
     if (!m_impl) return;
+    bool const protectionChanged = m_impl->SyncProtectionFromSnapshot();
     m_impl->protectionGuard.OnRedraw();
     if (m_impl->deck) m_impl->deck->Present(force);
+    if (protectionChanged || force) m_impl->RebuildFooter();
 }
 
 void UIP4AudioRoutePage::ApplyThemeVisuals()
@@ -2060,9 +2489,15 @@ struct UIP4AudioIOPage::Impl
     std::shared_ptr<bool> aliveFlag;
 
     // Persistent Audio-07 Mic Gain + Audio-08 Prefs
+    Border protectionHost{ nullptr };
     Border micCardHost{ nullptr };
     Border prefsCardHost{ nullptr };
     Border routeNavHost{ nullptr };
+
+    P4A::HeadphoneProtectionGuard protectionGuard{};
+    std::wstring lastSuspendedDevicesKey{};
+    std::optional<UIBase::Base10InlineNotice> protectionNotice;
+    std::wstring lastProtectionSig;
 
     std::unique_ptr<UIBase::Base01Group> micGroup;
     std::unique_ptr<UIBase::Base02Button> micMuteTrailingBtn;
@@ -2109,6 +2544,70 @@ struct UIP4AudioIOPage::Impl
         localMicExpanded = s.audioMicExpanded;
     }
 
+    ~Impl()
+    {
+        CancelActiveInteractions();
+    }
+
+    bool HasActiveInteraction() const noexcept
+    {
+        return micGainDragging;
+    }
+
+    void CancelActiveInteractions()
+    {
+        protectionGuard.OnPageSwitched();
+        if (!micGainDragging) return;
+        micGainDragging = false;
+        micGainSlider.SyncValue(0.0, false, false, false);
+        themeRuntime.EndInteraction();
+        Sync(false);
+    }
+
+    void RefreshProtectionBanner(P4A::AudioStateView const& view, bool force)
+    {
+        if (!protectionHost) return;
+        auto const& snap = themeRuntime.Snapshot();
+        auto const suspended = CollectSuspendedOutputs(view);
+        if (!suspended.key.empty() && suspended.key != lastSuspendedDevicesKey)
+        {
+            lastSuspendedDevicesKey = suspended.key;
+            protectionGuard.Activate(suspended.reason);
+        }
+        else if (suspended.key.empty())
+        {
+            lastSuspendedDevicesKey.clear();
+        }
+        protectionGuard.OnRedraw();
+
+        std::wstring const sig = (protectionGuard.IsActive() ? L"1|" : L"0|")
+            + protectionGuard.Reason() + L"|" + std::to_wstring(snap.sequence);
+        if (!force && sig == lastProtectionSig) return;
+        lastProtectionSig = sig;
+
+        protectionHost.Child(nullptr);
+        protectionNotice.reset();
+        if (!protectionGuard.IsActive())
+        {
+            protectionHost.Visibility(Visibility::Collapsed);
+            return;
+        }
+        UIBase::Base10NoticeOptions pOpts{};
+        pOpts.kind = UIBase::Base10NoticeKind::Restricted;
+        pOpts.title = L"\u8033\u673A\u65AD\u5F00\u9632\u5916\u653E\u4FDD\u62A4\u5DF2\u89E6\u53D1";
+        pOpts.reason = protectionGuard.Reason();
+        pOpts.actionLabel = L"\u6211\u5DF2\u786E\u8BA4";
+        pOpts.onAction = [this, alive = aliveFlag] {
+            if (!alive || !*alive) return;
+            protectionGuard.DismissAfterUserConfirm();
+            lastProtectionSig.clear();
+            Sync(true);
+        };
+        protectionNotice = UIBase::CreateBase10InlineNotice(snap, std::move(pOpts));
+        protectionHost.Child(protectionNotice->Root());
+        protectionHost.Visibility(Visibility::Visible);
+    }
+
     void EmitOptionalAudio(std::optional<TP::AudioMixerCommandPayload> const& payload)
     {
         if (payload.has_value() && callbacks.sendAudioCommand)
@@ -2121,6 +2620,10 @@ struct UIP4AudioIOPage::Impl
     {
         auto const& snap = themeRuntime.Snapshot();
         double const scale = EffectiveFontScale(snap);
+
+        protectionHost = Border();
+        protectionHost.Visibility(Visibility::Collapsed);
+        root.Children().Append(protectionHost);
 
         // =====================================================================
         // Audio-07: Microphone Input & Receiver Distribution (A10 / A11 / G03)
@@ -2386,6 +2889,7 @@ struct UIP4AudioIOPage::Impl
     {
         auto const& snap = themeRuntime.Snapshot();
         auto const view = P4A::ProjectAudioSnapshot(state, virtualMicChecked, volKeyState);
+        RefreshProtectionBanner(view, force);
 
         // Sync micPolicy authorized receivers from authoritative snapshot hostIds
         for (auto const& h : view.hosts)
@@ -2623,6 +3127,7 @@ struct UIP4AudioIOPage::Impl
 
     void ApplyTheme()
     {
+        protectionGuard.OnThemeChanged();
         auto const& snap = themeRuntime.Snapshot();
         double const scale = EffectiveFontScale(snap);
         if (micGroup) micGroup->ApplySnapshot(snap);
@@ -2642,6 +3147,7 @@ struct UIP4AudioIOPage::Impl
         if (volKeyToggle) volKeyToggle->ApplySnapshot(snap);
         for (auto& r : persistentPrefRows) r.ApplySnapshot(snap);
         RefreshVolKeyError();
+        lastProtectionSig.clear();
         Sync(true);
     }
 };
@@ -2671,4 +3177,14 @@ void UIP4AudioIOPage::Present(bool force)
 void UIP4AudioIOPage::ApplyThemeVisuals()
 {
     if (m_impl) m_impl->ApplyTheme();
+}
+
+bool UIP4AudioIOPage::HasActiveInteraction() const
+{
+    return m_impl && m_impl->HasActiveInteraction();
+}
+
+void UIP4AudioIOPage::CancelActiveInteractions()
+{
+    if (m_impl) m_impl->CancelActiveInteractions();
 }

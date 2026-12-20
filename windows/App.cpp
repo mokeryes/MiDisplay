@@ -338,6 +338,10 @@ void App::EnsureP3ControlCenter()
     cbs.dispatchUI = [this](UITransition::Action action) { DispatchUI(std::move(action)); };
     cbs.previewBrightness = [this](std::wstring const& id, int value) { PreviewBrightnessForId(id, value); };
     cbs.postCommand = [this](Command cmd, int value) { PostCommand(cmd, value); };
+    cbs.syncCommand = [this, alive = m_alive](Command cmd, int value) {
+        if (!alive || !*alive) return;
+        Request(UINT(cmd), value);
+    };
     cbs.returnToQuickPanel = [this] { Show(View::Panel); };
     cbs.notifyDeviceChanged = [this] { Request(UINT(Command::DeviceChanged)); };
     cbs.switchDdcInputByTarget = [this](std::wstring const& id, uint8_t opcode, uint16_t code, uint64_t requestId) {
@@ -585,6 +589,20 @@ std::optional<TransferHud::ThemePalette> App::BuildTransferCapsulePalette() cons
     return p;
 }
 
+std::optional<UiPalette> App::ResolveHudThemePalette()
+{
+    if (!IsP3ShellActive())
+    {
+        return std::nullopt;
+    }
+    EnsureP3ThemeRuntime();
+    if (!m_p3ThemeRuntime || m_p3ThemeRuntime->Snapshot().environment.highContrast)
+    {
+        return std::nullopt;
+    }
+    return m_p3ThemeRuntime->Palette();
+}
+
 void App::SyncOverlayThemeTokens()
 {
     if (m_transferCapsule)
@@ -593,12 +611,7 @@ void App::SyncOverlayThemeTokens()
     }
     if (m_hud)
     {
-        bool const hudThemed = IsP3ShellActive()
-            && m_p3ThemeRuntime
-            && (m_policy.Permits(UITransition::Page::Audio, kP3InstalledBatchesMask)
-                || m_policy.Permits(UITransition::Page::Startup, kP3InstalledBatchesMask));
-        m_hud->SetThemePalette(
-            hudThemed ? std::optional<UiPalette>(m_p3ThemeRuntime->Palette()) : std::nullopt);
+        m_hud->SetThemePalette(ResolveHudThemePalette());
     }
 
     // Forward ONLY 4 pure-visual ARGB tokens (accent / surface / ink / line) to the tray-hosted real-screen
@@ -1323,16 +1336,8 @@ void App::ShowHud()
     {
         m_hud = std::make_unique<VolumeHud>();
     }
-    // P4a Layout-03: optional P2 theme palette for the identify card / HUD ONLY when the new UI is active.
-    if (IsP3ShellActive())
-    {
-        EnsureP3ThemeRuntime();
-        m_hud->SetThemePalette(m_p3ThemeRuntime->Palette());
-    }
-    else
-    {
-        m_hud->SetThemePalette(std::nullopt);
-    }
+    // P4a Layout-03 / P4c P2-02: unified HUD theme palette (suppressed under High Contrast).
+    m_hud->SetThemePalette(ResolveHudThemePalette());
 
     RECT const* targetRect = m_state.hudHasTargetRect ? &m_state.hudTargetRect : nullptr;
     wchar_t const* headline = (m_state.hudHeadline[0] != L'\0')
@@ -1503,6 +1508,7 @@ void App::Show(View view, std::optional<UITransition::Pane> pane)
 
     case View::PreviewHud:
         if (!m_hud) m_hud = std::make_unique<VolumeHud>();
+        m_hud->SetThemePalette(ResolveHudThemePalette());
         m_hud->Show(37, 100, false);
         Log::Line(L"volume HUD preview created");
         break;

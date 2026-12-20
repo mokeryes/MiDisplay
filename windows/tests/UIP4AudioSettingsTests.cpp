@@ -877,6 +877,60 @@ namespace
         REQUIRE(diag.LastExportOutcome() == LogExportOutcome::Exported);
         REQUIRE(diag.CurrentClearState() == ClearLogsState::Cleared);
     }
+
+    // =========================================================================
+    // 7. Wave 4 Audit Regressions (CaptureLost Re-entry, Same-Key Rebind, Dial Wrap)
+    // =========================================================================
+    void TestWave4AuditRegressions()
+    {
+        using namespace UIP4AudioSettings;
+
+        // P0-02: Releasing gesture BEFORE ReleasePointerCapture means synchronous OnCaptureLost is a no-op
+        AudioMixerGestureMachine gm;
+        REQUIRE(gm.Begin(11, "out:hp-1", 10.0, 10.0, 50));
+        REQUIRE(gm.Move(11, 30.0, 10.0, 100.0) == AudioMixerGestureMachine::Outcome::StartedDrag);
+        int const finalVol = gm.CurrentVolume();
+        REQUIRE(finalVol == 70);
+        REQUIRE(gm.Release(11) == AudioMixerGestureMachine::Outcome::EndedDrag);
+        REQUIRE(gm.TargetId().empty());
+        // Simulated synchronous PointerCaptureLost right after Release -> strictly None!
+        REQUIRE(gm.OnCaptureLost() == AudioMixerGestureMachine::Outcome::None);
+        REQUIRE(gm.CurrentPhase() == AudioMixerGestureMachine::Phase::Idle);
+
+        // P1-04: Re-binding the exact same brightness hotkey succeeds cleanly; validation error + Esc resets recording
+        Hotkeys::HotkeyConfig hkCfg;
+        Hotkeys::HotkeyBinding const existingUp(Hotkeys::kVkF1 + 1u, Hotkeys::kModControl);
+        hkCfg.SetBinding(Hotkeys::HotkeyAction::BrightnessUp, existingUp);
+        BrightnessHotkeyRecorderGuard recorder(hkCfg);
+        REQUIRE(recorder.BeginRecording(Hotkeys::HotkeyAction::BrightnessUp));
+        REQUIRE(recorder.CommitCandidate(existingUp, kSoftKvmModCtrl, 'K') == BrightnessHotkeyError::None);
+        REQUIRE(!recorder.IsRecording());
+        REQUIRE(recorder.Config().Binding(Hotkeys::HotkeyAction::BrightnessUp) == existingUp);
+
+        REQUIRE(recorder.BeginRecording(Hotkeys::HotkeyAction::BrightnessUp));
+        REQUIRE(recorder.CommitCandidate(Hotkeys::HotkeyBinding('K', Hotkeys::kModControl), kSoftKvmModCtrl, 'K') ==
+                BrightnessHotkeyError::ConflictWithKvmHotkey);
+        REQUIRE(recorder.HandleEscape(false) == BrightnessRecorderEscapeResult::CancelledRecordingKeepOld);
+        REQUIRE(!recorder.IsRecording());
+        REQUIRE(recorder.Config().Binding(Hotkeys::HotkeyAction::BrightnessUp) == existingUp);
+
+        // P2-01: Incremental polar angle folding never reverses sign past ±180°
+        auto foldStep = [](double prevDeg, double nextDeg) noexcept {
+            double d = nextDeg - prevDeg;
+            while (d > 180.0) d -= 360.0;
+            while (d < -180.0) d += 360.0;
+            return d;
+        };
+        double accum = 0.0;
+        double last = 170.0;
+        for (double next : { -170.0, -140.0, -100.0 }) // +20, +30, +40 = +90 deg continuous clockwise
+        {
+            accum += foldStep(last, next);
+            last = next;
+        }
+        REQUIRE(accum > 89.9 && accum < 90.1);
+        REQUIRE(StepDialVolume(50, static_cast<int>(std::lround(accum / 2.8))) == 82);
+    }
 } // namespace
 
 int main()
@@ -887,6 +941,7 @@ int main()
     TestMicDispatchAndHudProtection();
     TestPermissionsStartupAndBrightnessKeys();
     TestUpdateFlowAndDiagnostics();
+    TestWave4AuditRegressions();
     std::cout << "UIP4AudioSettings tests passed (" << g_checks << " checks)\n";
     return 0;
 }
