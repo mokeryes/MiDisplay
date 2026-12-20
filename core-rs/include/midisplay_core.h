@@ -525,7 +525,9 @@ MdStatus md_core_read_snapshot_json(const MdCoreRuntime *handle,
  * Releases a byte slice allocated by Rust (`{ NULL, 0, 0 }` is a safe no-op).
  *
  * # Safety
- * Non-null `slice` must have been returned by `md_core_read_snapshot_json` and freed at most once.
+ * Non-null `slice` must have been returned by a Rust FFI function that writes an owned
+ * `MdByteSlice` (such as `md_core_read_snapshot_json`, `md_clipboard_*`, `md_drag_*`,
+ * `md_transfer_drr_dequeue`, or `md_path_*`) and must be freed at most once.
  */
 void md_core_free_slice(MdByteSlice slice);
 
@@ -770,6 +772,226 @@ MdStatus md_audio_pump_local_capture_packets(MdCoreRuntime *handle,
                                              size_t max_packets,
                                              size_t *out_packet_count,
                                              size_t *out_total_bytes);
+
+/**
+ * Enables (`enabled != 0`) or disables (`enabled == 0`) the M6 v3 file transfer engine
+ * (BLAKE3 + adaptive LZ4), dynamically updating `CAP_FILE_PULL_STREAM` (Bit 10) in the
+ * published snapshot.
+ *
+ * # Safety
+ * `handle` must be a live `MdCoreRuntime` handle if non-null.
+ */
+MdStatus md_transfer_set_v3_enabled(MdCoreRuntime *handle, uint8_t enabled);
+
+/**
+ * Returns `1` if the M6 v3 file transfer engine is enabled on `handle`, or `0` otherwise
+ * (including when `handle` is NULL).
+ *
+ * # Safety
+ * `handle` must be a live `MdCoreRuntime` handle if non-null.
+ */
+uint8_t md_transfer_is_v3_enabled(const MdCoreRuntime *handle);
+
+/**
+ * Negotiates the transfer protocol mode against `peer_capability_flags`.
+ *
+ * Returns `3` for `V3` (BLAKE3 + adaptive LZ4), `2` for `V2Legacy` (SHA-256 raw), or `0` on
+ * a NULL handle or caught panic.
+ *
+ * # Safety
+ * `handle` must be a live `MdCoreRuntime` handle if non-null.
+ */
+uint8_t md_transfer_negotiate_protocol(const MdCoreRuntime *handle, uint64_t peer_capability_flags);
+
+/**
+ * Evaluates a local OS clipboard change JSON request through the 4-layer loop-free clipboard FSM
+ * (privacy filter, self-write echo guard, LWW clock, 3-tier routing) and writes the JSON
+ * routing decision into `*out_json` (caller must release via `md_core_free_slice`).
+ *
+ * # Safety
+ * `handle` must be live; `req_json_ptr` must be readable for `req_json_len` bytes; `out_json`
+ * must be a valid writable `MdByteSlice` pointer.
+ */
+MdStatus md_clipboard_observe_local_json(MdCoreRuntime *handle,
+                                         const uint8_t *req_json_ptr,
+                                         size_t req_json_len,
+                                         int64_t now_mono_us,
+                                         MdByteSlice *out_json);
+
+/**
+ * Ingests a remote clipboard JSON event (`0x20` text, `0x21..0x23` blob, `0x24` file index, or
+ * `clear_file_index`), updates snapshot M6 fields when mutated, and writes the JSON action +
+ * echo-guard info into `*out_json` (caller must release via `md_core_free_slice`).
+ *
+ * # Safety
+ * `handle` must be live; `req_json_ptr` must be readable for `req_json_len` bytes; `out_json`
+ * must be a valid writable `MdByteSlice` pointer.
+ */
+MdStatus md_clipboard_ingest_remote_json(MdCoreRuntime *handle,
+                                         const uint8_t *req_json_ptr,
+                                         size_t req_json_len,
+                                         int64_t now_mono_us,
+                                         MdByteSlice *out_json);
+
+/**
+ * Clears any armed remote file index without triggering a file pull and publishes an updated
+ * runtime snapshot.
+ *
+ * # Safety
+ * `handle` must be a live `MdCoreRuntime` handle if non-null.
+ */
+MdStatus md_clipboard_clear_remote_file_index(MdCoreRuntime *handle);
+
+/**
+ * Validates a 64-hex clipboard file pull token in constant time against the 16-slot 600 s pool.
+ *
+ * If valid, writes JSON token metadata into `*out_json` (caller must release via
+ * `md_core_free_slice`). If invalid or expired, writes `{ NULL, 0, 0 }` and returns `MD_OK`.
+ *
+ * # Safety
+ * `handle` must be live; `token_ptr` must be readable for `token_len` bytes when `token_len > 0`;
+ * `out_json` must be a valid writable `MdByteSlice` pointer.
+ */
+MdStatus md_clipboard_validate_file_token(MdCoreRuntime *handle,
+                                          const uint8_t *token_ptr,
+                                          size_t token_len,
+                                          int64_t now_mono_us,
+                                          MdByteSlice *out_json);
+
+/**
+ * Authorizes an isolated outbound cross-screen drag (`0x2B`, 30 s one-shot token) with zero
+ * clipboard pollution and writes JSON into `*out_json` (caller frees via `md_core_free_slice`).
+ *
+ * # Safety
+ * `handle` must be live; `req_json_ptr` must be readable for `req_json_len` bytes; `out_json`
+ * must be a valid writable `MdByteSlice` pointer.
+ */
+MdStatus md_drag_authorize_outbound_json(MdCoreRuntime *handle,
+                                         const uint8_t *req_json_ptr,
+                                         size_t req_json_len,
+                                         int64_t now_mono_us,
+                                         MdByteSlice *out_json);
+
+/**
+ * Validates and atomically consumes a one-shot outbound cross-screen drag token (`0x2C`, 30 s TTL)
+ * in constant time.
+ *
+ * If valid, writes JSON grant metadata into `*out_json` (caller frees via `md_core_free_slice`).
+ * If invalid, expired, or already consumed, writes `{ NULL, 0, 0 }` and returns `MD_OK`.
+ *
+ * # Safety
+ * `handle` must be live; `token_ptr` must be readable for `token_len` bytes when `token_len > 0`;
+ * `out_json` must be a valid writable `MdByteSlice` pointer.
+ */
+MdStatus md_drag_validate_and_consume_token(MdCoreRuntime *handle,
+                                            const uint8_t *token_ptr,
+                                            size_t token_len,
+                                            int64_t now_mono_us,
+                                            MdByteSlice *out_json);
+
+/**
+ * Revokes active cross-screen drag state.
+ *
+ * Pass `drag_id_ptr = NULL` or `drag_id_len = 0` to revoke all active drag slots, or pass a
+ * UTF-8 session ID / drag token hex to revoke only a matching session.
+ *
+ * # Safety
+ * `handle` must be live; if `drag_id_len > 0`, `drag_id_ptr` must be readable for `drag_id_len`
+ * bytes.
+ */
+MdStatus md_drag_revoke(MdCoreRuntime *handle, const uint8_t *drag_id_ptr, size_t drag_id_len);
+
+/**
+ * Upserts an active file transfer summary in the published runtime snapshot (updates
+ * `MdCoreSnapshotPod.header.active_transfer_count` and JSON `transfers`).
+ *
+ * # Safety
+ * `handle` must be a live `MdCoreRuntime` handle if non-null.
+ */
+MdStatus md_transfer_upsert_summary(MdCoreRuntime *handle,
+                                    uint64_t transfer_id,
+                                    uint32_t item_count,
+                                    uint64_t transferred_bytes,
+                                    uint64_t total_bytes);
+
+/**
+ * Removes an active file transfer summary from the runtime snapshot.
+ *
+ * # Safety
+ * `handle` must be a live `MdCoreRuntime` handle if non-null.
+ */
+MdStatus md_transfer_remove_summary(MdCoreRuntime *handle, uint64_t transfer_id);
+
+/**
+ * Enqueues a bulk wire frame into the TCP 49529 3-class DRR scheduler (`priority`: `0` = P0,
+ * `1` = P1, `2` = P2).
+ *
+ * # Safety
+ * `handle` must be live; when `data_len > 0`, `data_ptr` must be readable for `data_len` bytes.
+ */
+MdStatus md_transfer_drr_enqueue(MdCoreRuntime *handle,
+                                 uint8_t priority,
+                                 uint32_t flow_id,
+                                 const uint8_t *data_ptr,
+                                 size_t data_len);
+
+/**
+ * Dequeues the next scheduled bulk wire frame from the TCP 49529 DRR scheduler (`P0 > P1 > P2`).
+ *
+ * If the queue is empty, writes `{ NULL, 0, 0 }` to `*out_data` and returns `MD_OK`.
+ * Non-null payloads written into `*out_data` must be released via `md_core_free_slice`.
+ * `out_priority` and `out_flow_id` may be NULL if the caller does not need them.
+ *
+ * # Safety
+ * `handle` must be live; `out_data` must be a valid writable `MdByteSlice` pointer; non-null
+ * `out_priority` and `out_flow_id` must be writable.
+ */
+MdStatus md_transfer_drr_dequeue(MdCoreRuntime *handle,
+                                 uint8_t *out_priority,
+                                 uint32_t *out_flow_id,
+                                 MdByteSlice *out_data);
+
+/**
+ * Drops all queued frames belonging to `flow_id` in the TCP 49529 DRR scheduler.
+ *
+ * # Safety
+ * `handle` must be a live `MdCoreRuntime` handle if non-null.
+ */
+MdStatus md_transfer_drr_cancel_flow(MdCoreRuntime *handle, uint32_t flow_id);
+
+/**
+ * Validates and normalizes a cross-platform relative path (`raw_ptr[0..raw_len]`).
+ *
+ * On success, writes the normalized forward-slash UTF-8 relative path into `*out_utf8`
+ * (caller must release via `md_core_free_slice`) and returns `MD_OK`. Rejects traversal,
+ * absolute/UNC paths, drive letters/ADS colons, control bytes, trailing spaces/dots, and
+ * Windows reserved device names with `MD_ERR_INVALID_ARG`.
+ *
+ * # Safety
+ * `raw_ptr` must be readable for `raw_len` bytes; `out_utf8` must be a valid writable
+ * `MdByteSlice` pointer.
+ */
+MdStatus md_path_sanitize_relative(const uint8_t *raw_ptr, size_t raw_len, MdByteSlice *out_utf8);
+
+/**
+ * Atomically commits a staging file into `dest_dir/desired_name` without ever overwriting an
+ * existing file (automatically choosing `<stem> (1).<ext>`, `<stem> (2).<ext>`, ... on
+ * exact or case-folded collisions).
+ *
+ * On success, writes the final committed UTF-8 path into `*out_final_path_utf8` (caller must
+ * release via `md_core_free_slice`) and returns `MD_OK`.
+ *
+ * # Safety
+ * `staging_ptr`, `dest_dir_ptr`, and `desired_name_ptr` must be readable for their respective
+ * byte lengths; `out_final_path_utf8` must be a valid writable `MdByteSlice` pointer.
+ */
+MdStatus md_path_commit_staging_no_overwrite(const uint8_t *staging_ptr,
+                                             size_t staging_len,
+                                             const uint8_t *dest_dir_ptr,
+                                             size_t dest_dir_len,
+                                             const uint8_t *desired_name_ptr,
+                                             size_t desired_name_len,
+                                             MdByteSlice *out_final_path_utf8);
 
 #ifdef __cplusplus
 }  // extern "C"
