@@ -294,6 +294,11 @@ impl MouseMotionCoalescer {
     }
 
     #[inline]
+    pub const fn has_pending(&self) -> bool {
+        self.pending_dx != 0 || self.pending_dy != 0
+    }
+
+    #[inline]
     pub fn reset(&mut self) {
         self.pending_dx = 0;
         self.pending_dy = 0;
@@ -395,6 +400,11 @@ impl WheelCoalescer {
             dy,
             is_continuous,
         })
+    }
+
+    #[inline]
+    pub const fn has_pending(&self) -> bool {
+        self.pending_dx != 0 || self.pending_dy != 0
     }
 
     #[inline]

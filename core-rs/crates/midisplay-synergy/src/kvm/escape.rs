@@ -139,6 +139,7 @@ pub const fn is_self_injected_tag64(tag: u64) -> bool {
 ///
 /// Triggers on any non-self-injected human physical:
 /// - mouse movement with `|dx| >= 1 || |dy| >= 1`
+/// - scroll wheel with non-zero `(dx, dy)`
 /// - mouse button down
 /// - physical key down (ignoring pure key-up releases)
 #[inline]
@@ -154,9 +155,46 @@ pub const fn is_human_preemption_trigger(
         return false;
     }
     match kind {
-        LOCAL_HID_KIND_MOUSE_MOVE_ABS | LOCAL_HID_KIND_MOUSE_MOVE_REL => dx != 0 || dy != 0,
+        LOCAL_HID_KIND_MOUSE_MOVE_ABS
+        | LOCAL_HID_KIND_MOUSE_MOVE_REL
+        | LOCAL_HID_KIND_WHEEL => dx != 0 || dy != 0,
         LOCAL_HID_KIND_MOUSE_BTN => is_button_down,
         LOCAL_HID_KIND_KEY_DOWN => true,
         _ => false,
+    }
+}
+
+/// Coordinate-aware Phase 5 `< 1 ms` human preemption check that additionally detects:
+/// - `LOCAL_HID_KIND_MOUSE_MOVE_ABS` position changes `>= 1 px` relative to `last_abs_pos`
+///   even when `dx == 0 && dy == 0`
+/// - `LOCAL_HID_KIND_WHEEL` non-zero scroll in either `(x, y)` or `(dx, dy)`
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub const fn is_human_preemption_trigger_with_coords(
+    kind: u8,
+    actor_kind: ActorKind,
+    x: i32,
+    y: i32,
+    dx: i32,
+    dy: i32,
+    last_abs_pos: Option<(i32, i32)>,
+    is_button_down: bool,
+    flags: u32,
+) -> bool {
+    if !matches!(actor_kind, ActorKind::Human) || is_self_injected(flags) {
+        return false;
+    }
+    match kind {
+        LOCAL_HID_KIND_MOUSE_MOVE_ABS => {
+            if dx != 0 || dy != 0 {
+                true
+            } else if let Some((px, py)) = last_abs_pos {
+                x != px || y != py
+            } else {
+                false
+            }
+        }
+        LOCAL_HID_KIND_WHEEL => x != 0 || y != 0 || dx != 0 || dy != 0,
+        _ => is_human_preemption_trigger(kind, actor_kind, dx, dy, is_button_down, flags),
     }
 }

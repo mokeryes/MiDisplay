@@ -291,7 +291,8 @@ impl MotionLeaseArbiter {
         min_rtt_us: i64,
     ) -> MotionDecision {
         // 1. Idle or naturally expired lease: 0 ms optimistic acquire on first action.
-        let Some(active_id) = self.active_holder(now_mono_us).cloned() else {
+        // Check active status by reference first to avoid cloning `HostId` on the 1000 Hz hot path.
+        if self.active_holder(now_mono_us).is_none() {
             if !is_physical_action {
                 self.reset();
                 return MotionDecision::Swallow {
@@ -309,12 +310,14 @@ impl MotionLeaseArbiter {
                 preempted_holder: None,
                 preempted_loser_buttons_rollback: 0,
             };
-        };
+        }
 
         let holder_key = self.holder_key.unwrap_or(candidate_key);
 
-        // 2. Same host and same actor tier continues/renews its own lease.
-        if active_id == *candidate_host_id && holder_key.actor_tier == candidate_key.actor_tier {
+        // 2. Same host and same actor tier continues/renews its own lease (ZERO allocations/clones).
+        if self.holder_host_id.as_ref() == Some(candidate_host_id)
+            && holder_key.actor_tier == candidate_key.actor_tier
+        {
             self.holder_buttons_mask = buttons_mask_after;
             self.last_activity_mono_us = now_mono_us;
             return MotionDecision::Granted {
@@ -330,14 +333,14 @@ impl MotionLeaseArbiter {
             && is_physical_action
         {
             let rollback = self.holder_buttons_mask;
-            self.holder_host_id = Some(candidate_host_id.clone());
+            let prev_holder = self.holder_host_id.replace(candidate_host_id.clone());
             self.holder_key = Some(candidate_key);
             self.lease_acquired_mono_us = now_mono_us;
             self.last_activity_mono_us = now_mono_us;
             self.holder_buttons_mask = buttons_mask_after;
             return MotionDecision::Granted {
                 is_new_lease: true,
-                preempted_holder: Some(active_id),
+                preempted_holder: prev_holder,
                 preempted_loser_buttons_rollback: rollback,
             };
         }
@@ -347,14 +350,14 @@ impl MotionLeaseArbiter {
             && holder_key.actor_tier == ActorKind::Human
         {
             return MotionDecision::Swallow {
-                current_holder: Some(active_id),
+                current_holder: self.holder_host_id.clone(),
                 should_notify_holder_sync: false,
             };
         }
 
         if !is_physical_action {
             return MotionDecision::Swallow {
-                current_holder: Some(active_id),
+                current_holder: self.holder_host_id.clone(),
                 should_notify_holder_sync: false,
             };
         }
@@ -365,26 +368,26 @@ impl MotionLeaseArbiter {
         if since_acquire >= 0 && since_acquire <= race_win {
             if candidate_key < holder_key {
                 let rollback = self.holder_buttons_mask;
-                self.holder_host_id = Some(candidate_host_id.clone());
+                let prev_holder = self.holder_host_id.replace(candidate_host_id.clone());
                 self.holder_key = Some(candidate_key);
                 self.lease_acquired_mono_us = now_mono_us;
                 self.last_activity_mono_us = now_mono_us;
                 self.holder_buttons_mask = buttons_mask_after;
                 return MotionDecision::Granted {
                     is_new_lease: true,
-                    preempted_holder: Some(active_id),
+                    preempted_holder: prev_holder,
                     preempted_loser_buttons_rollback: rollback,
                 };
             }
             return MotionDecision::Swallow {
-                current_holder: Some(active_id),
+                current_holder: self.holder_host_id.clone(),
                 should_notify_holder_sync: true,
             };
         }
 
         // 6. Active motion period (< 150 ms) or drag infinite freeze (buttons != 0): 100% swallow.
         MotionDecision::Swallow {
-            current_holder: Some(active_id),
+            current_holder: self.holder_host_id.clone(),
             should_notify_holder_sync: false,
         }
     }
@@ -422,6 +425,18 @@ impl MotionLeaseArbiter {
             .holder_key
             .is_some_and(|k| k.actor_tier == ActorKind::AiAgent)
         {
+            let rollback = self.holder_buttons_mask;
+            self.reset();
+            rollback
+        } else {
+            0
+        }
+    }
+
+    /// Forces release of `host_id`'s motion lease (e.g. on peer disconnect or watchdog expiry)
+    /// and returns its held button bitmask for immediate rollback.
+    pub fn force_release_host_lease(&mut self, host_id: &HostId) -> u8 {
+        if self.holder_host_id.as_ref() == Some(host_id) {
             let rollback = self.holder_buttons_mask;
             self.reset();
             rollback
