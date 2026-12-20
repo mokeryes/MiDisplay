@@ -393,7 +393,9 @@ private struct UIP3ControlCenterContentView: View {
         case .home:
             UIP3DesktopOverviewPage(state: state, adapter: adapter)
         case .display where adapter.isDisplayDetailEnabled:
-            UIP3DisplayDetailPage(state: state, adapter: adapter, routeObjectId: activeRoute.object)
+            UIP4DisplayControlPage(state: state, adapter: adapter, routeObjectId: activeRoute.object)
+        case .layout where adapter.isLayoutPageEnabled:
+            UIP4LayoutCalibrationPage(state: state, adapter: adapter, routeObjectId: activeRoute.object)
         case .theme:
             UIP3ThemeCenterSkeletonPage(state: state, adapter: adapter)
         default:
@@ -405,23 +407,43 @@ private struct UIP3ControlCenterContentView: View {
         meta: UIP3Shell.ControlCenterNavState.NavTargetMeta,
         palette p: UIThemePaletteBridge
     ) -> some View {
-        UIBaseGroup(
-            title: meta.title,
-            subtitle: "当前功能仍在经典设置窗口中承载"
-        ) {
-            UIBaseInlineNotice(
-                kind: .empty,
-                title: "已在经典设置窗口打开「\(meta.title)」",
-                reason: "该分组将在后续迁移批次接入新版控制中心，您可点击下方按钮重新聚焦经典设置窗口或返回桌面概览。",
-                primaryActionTitle: "打开经典设置窗口",
-                onPrimaryAction: {
-                    _ = adapter.navigate(to: UITransition.Route(page: meta.page), fromQuickPanel: false)
-                },
-                secondaryActionTitle: "返回桌面概览",
-                onSecondaryAction: {
-                    _ = adapter.navigate(to: UITransition.Route(page: .home), fromQuickPanel: false)
+        VStack(alignment: .leading, spacing: p.spaceRow) {
+            UIBaseGroup(
+                title: meta.title,
+                subtitle: "当前功能仍在经典设置窗口中承载"
+            ) {
+                UIBaseInlineNotice(
+                    kind: .empty,
+                    title: "已在经典设置窗口打开「\(meta.title)」",
+                    reason: "该分组将在后续迁移批次接入新版控制中心，您可点击下方按钮重新聚焦经典设置窗口或返回桌面概览。",
+                    primaryActionTitle: "打开经典设置窗口",
+                    onPrimaryAction: {
+                        _ = adapter.navigate(to: UITransition.Route(page: meta.page), fromQuickPanel: false)
+                    },
+                    secondaryActionTitle: "返回桌面概览",
+                    onSecondaryAction: {
+                        _ = adapter.navigate(to: UITransition.Route(page: .home), fromQuickPanel: false)
+                    }
+                )
+            }
+
+            // L09: Peer / Synergy direct jump into .layout preserving Return-to-Source
+            if (meta.page == .peer || meta.page == .kvm) && adapter.isLayoutPageEnabled {
+                UIBaseGroup(
+                    title: "跨设备屏幕排列与实屏校准",
+                    subtitle: "进入新版「排列与校准」后可一键返回当前多机协同入口"
+                ) {
+                    UIBaseSettingsRow(
+                        title: "打开排列与校准",
+                        summary: "调整跨设备物理毫米比例画布、物理尺寸与实屏标尺校准",
+                        systemImage: "rectangle.on.rectangle.angled",
+                        isNavigable: true,
+                        onOpen: {
+                            _ = adapter.navigateToLayoutFromSource(activeRoute)
+                        }
+                    )
                 }
-            )
+            }
         }
     }
 }
@@ -480,6 +502,16 @@ private struct UIP3DesktopOverviewPage: View {
                     prominentNumber: true
                 )
             }
+
+            // Layout-01 Read-Only Physical-mm Overview Canvas (strictly isReadOnly: true)
+            UIP4LayoutCanvasCard(
+                state: state,
+                adapter: adapter,
+                isReadOnly: true,
+                onOpenLayoutPage: {
+                    _ = adapter.navigate(to: overview.route(for: .openLayout), fromQuickPanel: false)
+                }
+            )
 
             // Screens Read-Only Navigation Cards
             UIBaseGroup(
@@ -591,183 +623,6 @@ private struct UIP3DesktopOverviewPage: View {
                 )
                 .padding(.horizontal, p.spaceRow)
                 .padding(.bottom, 4)
-            }
-        }
-    }
-}
-
-// MARK: - P3 Display Detail Page (Shared Display-01 + Display-02 / Base-06 Brightness Flow)
-
-private struct UIP3DisplayDetailPage: View {
-    @ObservedObject var state: AppState
-    @ObservedObject var adapter: UITransitionAdapter
-    let routeObjectId: String?
-
-    @Environment(\.uiTheme) private var theme
-
-    private var validScreens: [UITransition.Screen] {
-        adapter.summary.screens.filter { !$0.id.isEmpty && adapter.summary.target($0.id) != nil }
-    }
-
-    private var activeScreen: UITransition.Screen? {
-        if let routeObjectId, let match = adapter.summary.target(routeObjectId) {
-            return match
-        }
-        // When deep-linked target went missing, do not auto-substitute another screen for writes until user selects one.
-        if adapter.navState.missingTargetNotice != nil {
-            return nil
-        }
-        if let selectedId = adapter.summary.selected, let match = adapter.summary.target(selectedId) {
-            return match
-        }
-        return validScreens.first
-    }
-
-    var body: some View {
-        let p = theme.palette
-
-        VStack(alignment: .leading, spacing: p.spaceSection) {
-            if let dragNotice = adapter.activeDragNotice {
-                UIBaseInlineNotice(
-                    kind: .recoverable,
-                    title: "亮度调节已安全中止",
-                    reason: dragNotice,
-                    primaryActionTitle: "刷新状态",
-                    onPrimaryAction: {
-                        adapter.dismissActiveDragNotice()
-                        _ = adapter.send(.refresh)
-                    },
-                    onDismiss: {
-                        adapter.dismissActiveDragNotice()
-                    }
-                )
-            }
-
-            // Shared Display-01 Selector keyed strictly by stable ID
-            UIBaseGroup(
-                title: "显示器列表",
-                subtitle: "按稳定标识 ID 锁定目标，避免同名显示器误写",
-                isEmpty: validScreens.isEmpty,
-                emptyMessage: "当前未检测到可用显示器，请刷新或在经典显示器设置中配置。"
-            ) {
-                VStack(spacing: p.spaceInline) {
-                    ForEach(validScreens, id: \.id) { screen in
-                        let isSelected = (activeScreen?.id == screen.id)
-                        let statusText = !screen.online ? "离线" : (screen.sleeping ? "休眠中" : "在线")
-                        UIBaseSettingsRow(
-                            title: screen.name,
-                            summary: "\(statusText) · \(adapter.screenTransportLabel(for: screen.id))",
-                            systemImage: screen.id.hasPrefix("builtin:") ? "laptopcomputer" : "display"
-                        ) {
-                            UIBaseActionButton(
-                                title: isSelected ? "当前选中" : "选择",
-                                systemImage: isSelected ? "checkmark" : nil,
-                                variant: isSelected ? .prominent : .outlined,
-                                compact: true
-                            ) {
-                                adapter.dismissMissingTargetNotice()
-                                _ = adapter.send(.selectScreen(screen.id))
-                                _ = adapter.navigate(
-                                    to: UITransition.Route(
-                                        page: .display,
-                                        object: screen.id,
-                                        anchor: "brightness"
-                                    ),
-                                    fromQuickPanel: false
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Shared Display-02 Brightness Control (Base-06 + §4.2 Hotplug Identity Lock)
-            if let screen = activeScreen {
-                let isBuiltin = screen.id.hasPrefix("builtin:")
-                let reading = adapter.brightnessFlow.reading(for: screen, isBuiltin: isBuiltin)
-                let sliderRange = adapter.brightnessFlow.sliderRange(for: screen.id)
-
-                UIBaseGroup(
-                    title: "\(screen.name) · 亮度控制",
-                    subtitle: isBuiltin ? "内置屏幕范围 0%–100%" : "外接屏幕范围 1%–100%（与快捷面板共享防误写锁）"
-                ) {
-                    VStack(alignment: .leading, spacing: p.spaceRow) {
-                        UIBaseRangeSlider(
-                            label: "\(screen.name)，亮度",
-                            reading: reading,
-                            range: sliderRange,
-                            step: 1,
-                            unit: "%",
-                            isDisabled: !screen.online || screen.sleeping,
-                            scrollWheelEnabled: true,
-                            showStepButtons: true,
-                            onBegin: { _ in
-                                adapter.beginBrightnessDrag(targetId: screen.id)
-                            },
-                            onPreview: { val in
-                                adapter.previewBrightness(val)
-                            },
-                            onCommit: { val, reason in
-                                adapter.commitBrightness(
-                                    val,
-                                    reason: reason,
-                                    fallbackTargetId: screen.id
-                                )
-                            }
-                        )
-                        .id(screen.id)
-
-                        if !screen.online {
-                            UIBaseInlineNotice(
-                                kind: .offline,
-                                title: "显示器离线",
-                                reason: "「\(screen.name)」当前不可达，恢复连接后点击刷新重新读取亮度。",
-                                primaryActionTitle: "刷新",
-                                onPrimaryAction: {
-                                    _ = adapter.send(.refresh)
-                                }
-                            )
-                        } else if screen.sleeping {
-                            UIBaseInlineNotice(
-                                kind: .recoverable,
-                                title: "显示器处于休眠/软熄屏状态",
-                                reason: "唤醒至 10% 后可继续连续调节亮度。",
-                                primaryActionTitle: adapter.canWakeSleepingScreen(screen.id) ? "唤醒至 10%" : nil,
-                                onPrimaryAction: adapter.canWakeSleepingScreen(screen.id) ? {
-                                    adapter.wakeSleepingScreen(screen.id)
-                                } : nil
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Bridge to unmigrated M1/M2 advanced controls in legacy Monitor Settings
-            UIBaseGroup(
-                title: "高级显示控制（经典设置）",
-                subtitle: "对比度、输入源切换、画面模式与显示拓扑将在后续批次迁入"
-            ) {
-                HStack(spacing: p.spaceInline) {
-                    UIBaseActionButton(
-                        title: "打开经典显示器设置",
-                        systemImage: "slider.horizontal.below.rectangle",
-                        variant: .outlined,
-                        compact: false
-                    ) {
-                        state.openSettings(pane: .monitors)
-                    }
-
-                    if adapter.navState.openedFromQuickPanel || adapter.navState.sourceReturnRoute != nil {
-                        UIBaseActionButton(
-                            title: adapter.navState.openedFromQuickPanel ? "返回快捷面板" : "返回来源",
-                            systemImage: "arrow.uturn.backward",
-                            variant: .standard,
-                            compact: false
-                        ) {
-                            adapter.returnToSource()
-                        }
-                    }
-                }
             }
         }
     }

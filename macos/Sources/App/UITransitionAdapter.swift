@@ -16,6 +16,11 @@ final class UITransitionAdapter: ObservableObject {
     @Published var shellSession = UIP3Shell.QuickPanelSession()
     @Published var navState = UIP3Shell.ControlCenterNavState()
     @Published var brightnessFlow = UIP3Shell.BrightnessFlowController()
+    @Published var externalUrlConfirm = UIP4DisplayLayout.ExternalUrlConfirmState()
+    @Published var externalUrlProvisionBusy: Bool = false
+    @Published var externalUrlProvisionMessage: String? = nil
+    @Published var externalUrlProvisionIsError: Bool = false
+    @Published private(set) var bleAuthTracker = UIP4DisplayLayout.BlePairingGuard.AuthFailureTracker()
     @Published var activeDragNotice: String? = nil
     @Published private(set) var summary: UITransition.Summary = .init()
     @Published private(set) var currentRoute: UITransition.Route = .init(page: .home)
@@ -50,10 +55,13 @@ final class UITransitionAdapter: ObservableObject {
         self.themeRuntime = UIP3ThemeRuntime(policy: policy, startupRecord: record)
 
         registerMigratedPresenters()
+        syncOverlayThemes()
+        installExternalProvisionUrlHookIfNeeded()
 
         themeCancellable = themeRuntime.objectWillChange
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
+                self?.syncOverlayThemes()
                 self?.objectWillChange.send()
             }
 
@@ -76,6 +84,10 @@ final class UITransitionAdapter: ObservableObject {
         policy.permits(.display, installed: installedBatchMask)
     }
 
+    var isLayoutPageEnabled: Bool {
+        policy.permits(.layout, installed: installedBatchMask)
+    }
+
     func isPageMigratedInP3(_ page: UITransition.Page) -> Bool {
         UIP3Shell.ControlCenterNavState.isMigratedInP3(
             page,
@@ -90,12 +102,41 @@ final class UITransitionAdapter: ObservableObject {
             guard let self else { return false }
             return self.presentInControlCenter(route)
         }
-        // Batch 1 (M1): P3 Display Brightness Detail (.display)
+        // Batch 1 (M1): Full Display Control (.display)
         registerBatch(1) { [weak self] route in
             guard let self else { return false }
             return self.presentInControlCenter(route)
         }
-        // Batches 2..7 remain unregistered so Presenters transparently falls back to legacy SettingsPanelController.
+        // Batch 2 (M2): Layout & Real-Screen Calibration (.layout)
+        registerBatch(2) { [weak self] route in
+            guard let self else { return false }
+            return self.presentInControlCenter(route)
+        }
+        // Batches 3..7 remain unregistered so Presenters transparently falls back to legacy SettingsPanelController.
+    }
+
+    func syncOverlayThemes() {
+        if isNewShellEnabled {
+            let palette = themeRuntime.renderContext.palette
+            DisplayIdentifierOverlay.shared.activeThemePalette = palette
+            ScreenCalibrationOverlayController.activeThemePalette = palette
+        } else {
+            DisplayIdentifierOverlay.shared.activeThemePalette = nil
+            ScreenCalibrationOverlayController.activeThemePalette = nil
+        }
+    }
+
+    private func installExternalProvisionUrlHookIfNeeded() {
+        guard isNewShellEnabled && isDisplayDetailEnabled else {
+            state.onExternalProvisionURL = nil
+            return
+        }
+        state.onExternalProvisionURL = { [weak self] url in
+            guard let self, self.isNewShellEnabled, self.isDisplayDetailEnabled else {
+                return false
+            }
+            return self.handleExternalProvisionURL(url)
+        }
     }
 
     private func registerBatch(_ batch: Int, _ handler: @escaping UITransition.Presenters.Presenter) {
@@ -258,6 +299,27 @@ final class UITransitionAdapter: ObservableObject {
         if let interrupt = brightnessFlow.handleSummaryUpdate(store.summary, revision: store.revision) {
             handleDragInterruption(interrupt)
         }
+
+        reconcileBleAuthFailures()
+    }
+
+    private func reconcileBleAuthFailures() {
+        var nextTracker = UIP4DisplayLayout.BlePairingGuard.AuthFailureTracker()
+        for monitor in state.controllers {
+            let id = UIP4DisplayLayout.DisplayIdentityItem.smartId(monitor.id)
+            if monitor.profile.hasBluetooth && monitor.bluetoothStatus == .authFailed {
+                let rawMsg = monitor.bluetoothError ?? monitor.bluetoothStatus.label
+                nextTracker.recordFailure(
+                    displayId: id,
+                    displayName: state.resolvedMonitorName(for: monitor),
+                    rawMessage: rawMsg,
+                    secretToken: monitor.profile.bluetooth.token
+                )
+            }
+        }
+        if bleAuthTracker != nextTracker {
+            bleAuthTracker = nextTracker
+        }
     }
 
     private func handleDragInterruption(_ event: UIP3Shell.BrightnessFlowController.DragInterruptEvent) {
@@ -325,12 +387,37 @@ final class UITransitionAdapter: ObservableObject {
         return send(.open(route))
     }
 
+    @discardableResult
+    func navigateToLayoutFromSource(
+        _ source: UITransition.Route,
+        targetDisplayId: String? = nil,
+        anchor: String? = nil
+    ) -> UITransition.Result {
+        let destination = navState.navigateToLayout(
+            from: source,
+            targetDisplayId: targetDisplayId,
+            anchor: anchor
+        )
+        let savedSource = navState.sourceReturnRoute
+        let result = navigate(to: destination, fromQuickPanel: false)
+        if savedSource != nil && navState.sourceReturnRoute != savedSource {
+            navState.recordCommittedRoute(
+                destination,
+                fromQuickPanel: false,
+                isEphemeral: false,
+                previousRoute: savedSource
+            )
+        }
+        return result
+    }
+
     func returnToSource() {
         if navState.openedFromQuickPanel {
+            _ = navState.consumeSourceReturnRoute()
             MenuBarController.shared?.openMainPanel()
             return
         }
-        if let source = navState.sourceReturnRoute {
+        if let source = navState.consumeSourceReturnRoute() {
             _ = send(.open(source))
         } else if canGoBack {
             _ = send(.back)
@@ -631,5 +718,343 @@ final class UITransitionAdapter: ObservableObject {
         guard !uuid.isEmpty else { return nil }
         let matches = state.builtinNativeDisplays.filter { $0.displayUUID == uuid }
         return matches.count == 1 ? matches.first : nil
+    }
+
+    // MARK: - P4a M1/M2 Helpers (Directory, External URL D22, Overlays, Calibration & Layout)
+
+    func smartController(for id: String) -> MonitorController? {
+        if let active = uniqueSmartController(for: id) {
+            return active
+        }
+        guard id.hasPrefix("offline:") else { return nil }
+        let raw = String(id.dropFirst("offline:".count))
+        guard let uuid = UUID(uuidString: raw) else { return nil }
+        return state.controllers.first(where: { $0.id == uuid })
+    }
+
+    func externalController(for id: String) -> ExternalDisplayController? {
+        uniqueExternalController(for: id)
+    }
+
+    func systemDisplay(for id: String) -> SystemDisplayInfo? {
+        if let monitor = smartController(for: id) {
+            return state.resolvedSystemDisplay(for: monitor)
+        }
+        if let ext = uniqueExternalController(for: id) {
+            return ext.display
+        }
+        if let builtin = uniqueBuiltinDisplay(for: id) {
+            return builtin
+        }
+        if id.hasPrefix("virtual:") {
+            let key = String(id.dropFirst("virtual:".count))
+            return state.systemDisplays.first { !$0.isBuiltin && !$0.isPhysical && $0.stableSettingsKey == key }
+        }
+        if id.hasPrefix("smart-unconfigured:") {
+            let key = String(id.dropFirst("smart-unconfigured:".count))
+            return state.systemDisplays.first { !$0.isBuiltin && $0.isSmartMonitor && $0.stableSettingsKey == key }
+        }
+        return nil
+    }
+
+    /// 构造包含主屏、内置屏、虚拟/随航屏、外接 DDC/Gamma/Alpha、智能外接屏与离线历史配置的统一目录模型。
+    func allDisplayIdentityItems() -> [UIP4DisplayLayout.DisplayIdentityItem] {
+        var items: [UIP4DisplayLayout.DisplayIdentityItem] = []
+        let mappedMonitorIds = Set(state.displayIdentityMapping.displayIdByMonitorId.keys)
+
+        for display in state.systemDisplays {
+            if display.isBuiltin {
+                let id = display.displayUUID.map { $0.isEmpty ? "builtin:\(display.id)" : "builtin:\($0)" }
+                    ?? "builtin:\(display.id)"
+                items.append(
+                    UIP4DisplayLayout.DisplayIdentityItem(
+                        id: id,
+                        displayName: display.name,
+                        subtitle: display.subtitle,
+                        kind: .builtin,
+                        isPrimary: display.isMain,
+                        isOnline: display.isActive,
+                        isSleeping: false,
+                        isReadOnly: false,
+                        activeTransportLabel: DisplayControlTier.builtinDisplayServices.badgeLabel,
+                        latencyText: nil,
+                        offlineReason: nil
+                    )
+                )
+            } else if !display.isPhysical {
+                let id = UIP4DisplayLayout.DisplayIdentityItem.virtualId(display.stableSettingsKey)
+                items.append(
+                    UIP4DisplayLayout.DisplayIdentityItem(
+                        id: id,
+                        displayName: display.name,
+                        subtitle: display.subtitle,
+                        kind: .virtual,
+                        isPrimary: display.isMain,
+                        isOnline: display.isActive,
+                        isSleeping: false,
+                        isReadOnly: true,
+                        activeTransportLabel: display.isAirPlay ? "随航 / 无线扩展" : "虚拟扩展屏",
+                        latencyText: nil,
+                        offlineReason: nil
+                    )
+                )
+            } else if display.isSmartMonitor {
+                if let controller = state.controller(forDisplayId: display.id) {
+                    let id = UIP4DisplayLayout.DisplayIdentityItem.smartId(controller.id)
+                    let latency = controller.activeTransport.map { controller.latencyText(for: $0) }
+                    items.append(
+                        UIP4DisplayLayout.DisplayIdentityItem(
+                            id: id,
+                            displayName: state.resolvedMonitorName(for: controller),
+                            subtitle: display.subtitle,
+                            kind: .smart,
+                            isPrimary: display.isMain,
+                            isOnline: controller.online,
+                            isSleeping: controller.isScreenOff,
+                            isReadOnly: false,
+                            activeTransportLabel: controller.statusSummary,
+                            latencyText: latency?.isEmpty == false ? latency : nil,
+                            offlineReason: controller.online ? nil : .unknown
+                        )
+                    )
+                } else {
+                    let id = "smart-unconfigured:\(display.stableSettingsKey)"
+                    items.append(
+                        UIP4DisplayLayout.DisplayIdentityItem(
+                            id: id,
+                            displayName: display.name,
+                            subtitle: display.subtitle,
+                            kind: .smart,
+                            isPrimary: display.isMain,
+                            isOnline: display.isActive,
+                            isSleeping: false,
+                            isReadOnly: false,
+                            activeTransportLabel: "待配置智能屏",
+                            latencyText: nil,
+                            offlineReason: nil
+                        )
+                    )
+                }
+            } else if let ext = state.externalController(forDisplayId: display.id) {
+                let id = UIP4DisplayLayout.DisplayIdentityItem.externalId(ext.displayKey)
+                let kind: UIP4DisplayLayout.DisplayChannelKind = {
+                    switch ext.controlTier {
+                    case .alphaOverlay: return .alphaOverlay
+                    case .softwareGamma: return .softwareGamma
+                    default: return .externalDdc
+                    }
+                }()
+                items.append(
+                    UIP4DisplayLayout.DisplayIdentityItem(
+                        id: id,
+                        displayName: ext.displayName,
+                        subtitle: display.subtitle,
+                        kind: kind,
+                        isPrimary: display.isMain,
+                        isOnline: ext.online,
+                        isSleeping: ext.isScreenOff,
+                        isReadOnly: false,
+                        activeTransportLabel: ext.shortBadgeText,
+                        latencyText: nil,
+                        offlineReason: ext.online ? nil : .unknown
+                    )
+                )
+            }
+        }
+
+        // 历史 / 未插视频线智能屏配置（始终可达，不自动删除）
+        for controller in state.controllers where !mappedMonitorIds.contains(controller.id) {
+            let id = UIP4DisplayLayout.DisplayIdentityItem.offlineId(controller.id)
+            let latency = controller.activeTransport.map { controller.latencyText(for: $0) }
+            items.append(
+                UIP4DisplayLayout.DisplayIdentityItem(
+                    id: id,
+                    displayName: state.resolvedMonitorName(for: controller),
+                    subtitle: controller.online ? "无线在线（未接视频线）" : "历史配置（离线）",
+                    kind: .offline,
+                    isPrimary: false,
+                    isOnline: controller.online,
+                    isSleeping: controller.isScreenOff,
+                    isReadOnly: false,
+                    activeTransportLabel: controller.online ? "无线在线" : "离线",
+                    latencyText: latency?.isEmpty == false ? latency : nil,
+                    offlineReason: controller.online ? nil : .unknown
+                )
+            )
+        }
+
+        return items
+    }
+
+    /// D22：拦截 `midisplay://` / `monitorswitch://` 外部配置链接并在新版控制中心内通过 `Base-12` 确认。
+    @discardableResult
+    func handleExternalProvisionURL(_ url: URL) -> Bool {
+        guard externalUrlConfirm.receive(urlString: url.absoluteString) else {
+            return false
+        }
+        externalUrlProvisionMessage = nil
+        externalUrlProvisionIsError = false
+        NSApp.activate(ignoringOtherApps: true)
+        _ = navigate(
+            to: UITransition.Route(page: .display, anchor: "external-url-confirm"),
+            fromQuickPanel: false
+        )
+        return true
+    }
+
+    func cancelExternalUrlProvision() {
+        externalUrlConfirm.cancel()
+        externalUrlProvisionBusy = false
+        externalUrlProvisionMessage = "已取消外部链接部署请求，未对任何设备执行变更。"
+        externalUrlProvisionIsError = false
+    }
+
+    func confirmExternalUrlProvision() {
+        guard !externalUrlProvisionBusy else { return }
+        guard let descriptor = externalUrlConfirm.confirm() else { return }
+        guard state.canProvisionBluetooth else {
+            externalUrlProvisionMessage = BleProvisioner.Failure.apkMissing.message
+            externalUrlProvisionIsError = true
+            externalUrlConfirm.cancel()
+            return
+        }
+
+        externalUrlProvisionBusy = true
+        externalUrlProvisionMessage = "正在通过 ADB 部署蓝牙服务至 \(descriptor.adbAddress)…"
+        externalUrlProvisionIsError = false
+
+        let existingToken = state.controllers
+            .first(where: { $0.profile.adb.normalizedAddress == descriptor.adbAddress })
+            .flatMap { $0.profile.bluetooth.enabled ? $0.profile.bluetooth.token : nil }
+
+        state.provisionBluetooth(
+            address: descriptor.adbAddress,
+            existingToken: existingToken,
+            progress: { [weak self] step in
+                Task { @MainActor [weak self] in
+                    self?.externalUrlProvisionMessage = step
+                }
+            }
+        ) { [weak self] outcome in
+            guard let self else { return }
+            self.externalUrlProvisionBusy = false
+            switch outcome {
+            case .success(let result):
+                let nameArg = (descriptor.targetName == descriptor.adbAddress) ? nil : descriptor.targetName
+                _ = self.state.applyProvisionedBluetooth(result, address: descriptor.adbAddress, name: nameArg)
+                self.externalUrlConfirm.cancel()
+                self.externalUrlProvisionMessage = "蓝牙已配置完成（设备 ID \(Config.formatDeviceId(result.deviceId))），正在自动连接。"
+                self.externalUrlProvisionIsError = false
+                self.synchronize()
+            case .failure(let failure):
+                self.externalUrlConfirm.cancel()
+                self.externalUrlProvisionMessage = failure.message
+                self.externalUrlProvisionIsError = true
+            }
+        }
+    }
+
+    func dismissExternalUrlProvisionMessage() {
+        externalUrlProvisionMessage = nil
+        externalUrlProvisionIsError = false
+    }
+
+    /// 统一多端实屏校准入口状态（Layout-04 / L06）
+    func calibrationEntryState() -> UIP4DisplayLayout.CalibrationEntryState {
+        let localActive = state.peerLink.localTopology?.displays.filter(\.isActive).count
+            ?? state.systemDisplays.filter { $0.isWorkspaceCalibratable && $0.isActive }.count
+        let peerActive = state.peerLink.isConnected
+            ? (state.peerLink.peerTopology?.displays.filter(\.isActive).count ?? 0)
+            : 0
+        let occupyingPeer: String? = {
+            if state.screenCalibration.isActive && !state.screenCalibration.isInitiator {
+                return state.peerLink.pairedPeer?.peerHostName ?? "对端设备"
+            }
+            return nil
+        }()
+        return UIP4DisplayLayout.CalibrationEntryState.resolve(
+            localActiveCount: localActive,
+            connectedPeerActiveCount: peerActive,
+            isLocalSessionActive: state.screenCalibration.isActive && state.screenCalibration.isInitiator,
+            occupyingPeerName: occupyingPeer
+        )
+    }
+
+    /// L05：弹出全屏或单屏 P2 主题化识别浮层（点击穿透、不抢焦点、不修改当前选中项）
+    func identifyAllScreens(pulsing controller: MonitorController? = nil) {
+        syncOverlayThemes()
+        state.identifyAllScreens(pulsing: controller)
+    }
+
+    func identifySingleScreen(displayId: CGDirectDisplayID, pulsing controller: MonitorController? = nil) {
+        syncOverlayThemes()
+        state.refreshSystemDisplays()
+        DisplayIdentifierOverlay.shared.showSingleScreen(
+            displayId: displayId,
+            systemDisplays: state.systemDisplays,
+            controllers: state.controllers,
+            externalControllers: state.externalControllers,
+            themePalette: isNewShellEnabled ? themeRuntime.renderContext.palette : nil
+        )
+        if let controller {
+            _ = state.pulseMonitorBacklight(controller)
+        }
+    }
+
+    /// L02：将交互式画布粗排/键盘微调结果提交回实屏校准会话或统一多屏布局引擎
+    func commitCoarseArrangement(_ displays: [UnifiedDisplayPlacement]) {
+        guard !displays.isEmpty else { return }
+        if state.screenCalibration.isActive {
+            state.screenCalibration.applyCoarseArrangementChange(displays)
+        } else {
+            state.peerLink.applyUnifiedLayout(displays)
+        }
+    }
+
+    /// D10 / D12：区分软断开、0% 亮度与信号源切离三种黑屏场景，匹配精准恢复按钮
+    func displayPowerOffReason(for display: SystemDisplayInfo) -> UIP4DisplayLayout.DisplayPowerRecoveryState.DisplayOffReason {
+        if !display.isActive {
+            return .softDisconnected
+        }
+        if let smart = state.controller(forDisplayId: display.id) {
+            if smart.isScreenOff {
+                return .zeroBrightness
+            }
+        }
+        if let ext = state.externalController(forDisplayId: display.id) {
+            if ext.isScreenOff {
+                return .zeroBrightness
+            }
+            if state.peerLink.isConnected,
+               let match = state.peerLink.peerMatch(forDisplayKey: ext.displayKey),
+               match.canPullBackViaPeerRelay {
+                return .inputSwitched
+            }
+        }
+        return .none
+    }
+
+    func recoverDisplay(
+        _ display: SystemDisplayInfo,
+        reason: UIP4DisplayLayout.DisplayPowerRecoveryState.DisplayOffReason
+    ) {
+        switch reason {
+        case .none:
+            break
+        case .softDisconnected:
+            state.setSystemDisplayEnabled(display.id, enabled: true)
+        case .zeroBrightness:
+            if let smart = state.controller(forDisplayId: display.id) {
+                smart.setBacklight(10)
+            } else if let ext = state.externalController(forDisplayId: display.id) {
+                ext.setBrightness(10)
+            }
+        case .inputSwitched:
+            if let ext = state.externalController(forDisplayId: display.id),
+               let match = state.peerLink.peerMatch(forDisplayKey: ext.displayKey),
+               match.canPullBackViaPeerRelay {
+                state.pullBackDdcMonitorFromPeer(match)
+            }
+        }
     }
 }
