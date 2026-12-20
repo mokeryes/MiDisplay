@@ -1165,8 +1165,6 @@ MdStatus md_agent_verify_audit_jsonl(MdCoreRuntime *handle,
 }  // extern "C"
 #endif  // __cplusplus
 
-#endif  /* MIDISPLAY_CORE_H */
-
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(MdLocalHidEvent) == 32, "MdLocalHidEvent ABI size drift");
 _Static_assert(sizeof(MdInjectEvent) == 32, "MdInjectEvent ABI size drift");
@@ -1182,3 +1180,5 @@ static_assert(sizeof(MdActiveAgentSessionSummary) == 152, "MdActiveAgentSessionS
 static_assert(sizeof(MdCoreSnapshotHeader) == 32, "MdCoreSnapshotHeader ABI size drift");
 static_assert(sizeof(MdCoreSnapshotPod) == 240, "MdCoreSnapshotPod ABI size drift");
 #endif
+
+#endif  /* MIDISPLAY_CORE_H */

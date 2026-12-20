@@ -279,9 +279,13 @@ pub unsafe extern "C" fn md_core_create(
             Ok(None) => String::new(),
             Err(status) => return status,
         };
-        let Some(agent_auth_level) = AgentAuthLevel::from_u8(c_cfg.agent_auth_level) else {
+        if AgentAuthLevel::from_u8(c_cfg.agent_auth_level).is_none() {
             return MdStatus::MdErrInvalidArg;
-        };
+        }
+        // P0-4: Always clamp initial `agent_auth_level` to `AgentAuthLevel::Off` at startup
+        // (factory-safe zero-trust default — authorization above `Off` requires explicit
+        // `LocalUi + MD_INTENT_FLAG_USER_CONFIRMED` intent after boot).
+        let agent_auth_level = AgentAuthLevel::Off;
 
         let rt_cfg = CoreRuntimeConfig {
             abi_version: c_cfg.abi_version,
@@ -607,8 +611,14 @@ pub unsafe extern "C" fn md_audio_render_mix_f32(
             return MdRenderResult::default();
         }
         let n = frames as usize;
+        let Some(sample_count) = n.checked_mul(2) else {
+            return MdRenderResult::default();
+        };
+        if sample_count > (isize::MAX as usize) / core::mem::size_of::<f32>() {
+            return MdRenderResult::default();
+        }
         // SAFETY: Caller supplies a writable output buffer of at least `frames * 2` floats.
-        let out = unsafe { core::slice::from_raw_parts_mut(out_interleaved_lr, n * 2) };
+        let out = unsafe { core::slice::from_raw_parts_mut(out_interleaved_lr, sample_count) };
         // SAFETY: `ctx` was produced by `md_audio_register_local_endpoint` and is kept alive by
         // the owning runtime.
         let ctx = unsafe { &*ctx };
@@ -679,7 +689,11 @@ pub unsafe extern "C" fn md_kvm_on_local_hid_event(
         {
             // SAFETY: `ev` was checked non-null and is borrowed for the duration of this call.
             let c_ev = unsafe { &*ev };
-            let local_ev = convert_c_local_hid_event(c_ev);
+            // P1-6: Physical local HID hook events MUST always be attributed to `ActorKind::Human`
+            // so callers can never bypass `< 1 ms` human preemption by passing uninitialized or
+            // non-zero `actor_kind`.
+            let mut local_ev = convert_c_local_hid_event(c_ev);
+            local_ev.actor_kind = ActorKind::Human;
             let res = core.runtime.kvm_on_local_hid_event(local_ev);
             if res.snapshot_changed {
                 notify_snapshot(&core.callbacks, res.new_generation);
@@ -2805,7 +2819,8 @@ pub unsafe extern "C" fn md_agent_submit_input(
     ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
         // SAFETY: `event` was validated non-null and is borrowed for this call.
         let c_ev = unsafe { &*event };
-        let local_ev = convert_c_local_hid_event(c_ev);
+        let mut local_ev = convert_c_local_hid_event(c_ev);
+        local_ev.actor_kind = ActorKind::AiAgent;
         let gen_before = core.runtime.snapshot().generation;
         let res = core
             .runtime

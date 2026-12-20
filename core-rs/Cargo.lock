@@ -746,6 +746,7 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "blake3",
+ "getrandom 0.2.17",
  "midisplay-audio",
  "midisplay-clock",
  "midisplay-crypto",

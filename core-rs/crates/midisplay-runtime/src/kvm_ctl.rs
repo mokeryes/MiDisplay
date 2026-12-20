@@ -133,6 +133,7 @@ pub fn hid_map_lookup_json(req_json: &str) -> Result<String, RuntimeError> {
 
 /// Runtime-owned M5 Symmetric KVM control state.
 pub(crate) struct KvmControlState {
+    local_host_id: HostId,
     pub engine: SymmetricKvmEngine,
     pub engine_v3_enabled: bool,
     peer_rtts_us: BTreeMap<HostId, u32>,
@@ -143,7 +144,8 @@ impl KvmControlState {
     pub fn new(local_host_id: HostId, os_tag: &str) -> Self {
         let local_os = host_os_kind_from_tag(os_tag);
         Self {
-            engine: SymmetricKvmEngine::new(local_host_id, local_os),
+            engine: SymmetricKvmEngine::new(local_host_id.clone(), local_os),
+            local_host_id,
             engine_v3_enabled: true,
             peer_rtts_us: BTreeMap::new(),
             agent_source_seq: 0,
@@ -152,9 +154,9 @@ impl KvmControlState {
 
     /// Synchronizes `AgentGate`'s lease state into `SymmetricKvmEngine`.
     ///
-    /// When `action` is `PreemptionAction::SweepAgentOnly`, sweeps ONLY that AI Agent's held keys
-    /// and mouse buttons (preserving human held modifiers like `Shift`) before installing any
-    /// updated paused/awaiting lease.
+    /// When `action` is `PreemptionAction::SweepAgentOnly`, sweeps ALL AI Agent keys and mouse
+    /// buttons across every host (`sweep_all_ai_agents()` defense-in-depth, preserving human held
+    /// modifiers like `Shift`) before installing any updated paused/awaiting lease.
     pub fn apply_agent_preemption_and_sync(
         &mut self,
         agent_gate: &AgentGate,
@@ -162,7 +164,7 @@ impl KvmControlState {
     ) -> bool {
         let prev_len = self.engine.inject_queue_len();
         if matches!(action, PreemptionAction::SweepAgentOnly { .. }) {
-            // `set_active_agent_lease(None)` sweeps ONLY the previous AI Agent's keys & mouse buttons.
+            let _ = self.engine.sweep_all_ai_agents();
             self.engine.set_active_agent_lease(None);
         }
         self.engine
@@ -195,11 +197,17 @@ impl KvmControlState {
 
         if outcome.emergency_reclaim {
             let _ = agent_gate.revoke_session("emergency_reclaim_3x_esc", event.host_mono_us);
+            let _ = self.engine.sweep_all_ai_agents();
+            self.engine
+                .set_active_agent_lease(agent_gate.active_lease().cloned());
         } else if outcome.human_preemption {
             let _ = agent_gate.on_human_physical_event(
                 event.host_mono_us,
                 &format!("kind={};usage=0x{:02x}", event.kind, event.hid_usage.0),
             );
+            let _ = self.engine.sweep_all_ai_agents();
+            self.engine
+                .set_active_agent_lease(agent_gate.active_lease().cloned());
         }
 
         let inject_queue_grew = self.engine.inject_queue_len() > prev_inject_len;
@@ -207,7 +215,7 @@ impl KvmControlState {
     }
 
     /// Submits a single AI Agent input event into `SymmetricKvmEngine` under `ActorKind::AiAgent`,
-    /// gated strictly by `AgentGate::authorize_agent_input`.
+    /// gated strictly by `AgentGate::authorize_agent_input` (rejecting `lease_id == 0`).
     pub fn submit_agent_input(
         &mut self,
         agent_gate: &mut AgentGate,
@@ -217,8 +225,41 @@ impl KvmControlState {
         now_mono_us: i64,
         now_unified_us: i64,
     ) -> Result<bool, RuntimeError> {
+        let effective_source = if lease_id != 0 {
+            agent_gate
+                .active_lease()
+                .filter(|l| l.lease_id == lease_id)
+                .map(|l| l.source_host_id.clone())
+                .unwrap_or_else(|| self.local_host_id.clone())
+        } else {
+            self.local_host_id.clone()
+        };
+        self.submit_agent_input_from_host(
+            agent_gate,
+            &effective_source,
+            lease_id,
+            actor_short_id,
+            event,
+            now_mono_us,
+            now_unified_us,
+        )
+    }
+
+    /// Submits a single AI Agent input event attributed to an explicit authenticated `source_host`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_agent_input_from_host(
+        &mut self,
+        agent_gate: &mut AgentGate,
+        source_host: &HostId,
+        lease_id: u64,
+        actor_short_id: u64,
+        event: &LocalHidEvent,
+        now_mono_us: i64,
+        now_unified_us: i64,
+    ) -> Result<bool, RuntimeError> {
         let (action_kind, target_desc) = describe_local_hid_for_audit(event);
-        let (actor, source_host) = agent_gate.authorize_agent_input(
+        let (actor, authorized_source_host) = agent_gate.authorize_agent_input(
+            source_host,
             lease_id,
             actor_short_id,
             action_kind,
@@ -234,7 +275,7 @@ impl KvmControlState {
         let remote_ev = local_hid_to_remote_kvm(event, now_unified_us, seq, actor)?;
         let prev_len = self.engine.inject_queue_len();
         self.engine
-            .on_remote_input_event(&source_host, remote_ev, now_mono_us);
+            .on_remote_input_event(&authorized_source_host, remote_ev, now_mono_us);
         Ok(self.engine.inject_queue_len() > prev_len)
     }
 
@@ -290,8 +331,10 @@ impl KvmControlState {
 
         let actor = match batch.actor_id_short {
             Some(short_id) => {
-                let (authorized_actor, _) = agent_gate.authorize_agent_input(
-                    0,
+                // P0-3: Wire 0x32 frames with FLAG_HAS_ACTOR_EXT MUST bind the authenticated
+                // transport `source_host` to `lease.source_host_id` and match `actor_short_id`.
+                let (authorized_actor, _) = agent_gate.authorize_remote_wire_agent_input(
+                    source_host,
                     short_id,
                     "inject_input.remote_batch",
                     &format!("source={source_host};events={}", batch.events.len()),
@@ -305,7 +348,6 @@ impl KvmControlState {
         };
 
         let prev_len = self.engine.inject_queue_len();
-        let mut buttons_mask = 0u8;
         for (idx, ev) in batch.events.iter().enumerate() {
             let ts = batch
                 .timing_trailer
@@ -316,11 +358,14 @@ impl KvmControlState {
                 .as_ref()
                 .map_or(idx as u32, |t| t.event_source_seq(idx));
 
+            // P1-1: Pass `buttons_mask: 0` on move events so `SymmetricKvmEngine` preserves its
+            // authoritative persisted per-(HostId, ActorId) held button mask across multi-packet
+            // `0x32` drags and AI button-hold preemption rollbacks.
             let remote_ev = match ev.kind {
                 KvmInputEventKind::MouseMoveRel => RemoteKvmEvent::MouseMoveRel {
                     dx: ev.val_x,
                     dy: ev.val_y,
-                    buttons_mask,
+                    buttons_mask: 0,
                     unified_ts_us: ts,
                     source_seq: seq,
                     actor,
@@ -329,7 +374,7 @@ impl KvmControlState {
                     RemoteKvmEvent::MouseMoveAbs {
                         x: ev.val_x,
                         y: ev.val_y,
-                        buttons_mask,
+                        buttons_mask: 0,
                         unified_ts_us: ts,
                         source_seq: seq,
                         actor,
@@ -339,15 +384,11 @@ impl KvmControlState {
                     let button =
                         KvmMouseButton::from_u16(ev.code).unwrap_or(KvmMouseButton::Left);
                     let is_down = ev.is_button_down();
-                    if is_down {
-                        buttons_mask |= button.bit_mask();
-                    } else {
-                        buttons_mask &= !button.bit_mask();
-                    }
+                    let buttons_mask_after = if is_down { button.bit_mask() } else { 0 };
                     RemoteKvmEvent::MouseButton {
                         button,
                         is_down,
-                        buttons_mask_after: buttons_mask,
+                        buttons_mask_after,
                         unified_ts_us: ts,
                         source_seq: seq,
                         actor,
@@ -424,6 +465,7 @@ impl KvmControlState {
         let prev_len = self.engine.inject_queue_len();
         let exp = agent_gate.tick(now_mono_us);
         if matches!(exp, PreemptionAction::SweepAgentOnly { .. }) {
+            let _ = self.engine.sweep_all_ai_agents();
             self.engine.set_active_agent_lease(None);
         }
         self.engine.tick(now_mono_us, now_unified_us);

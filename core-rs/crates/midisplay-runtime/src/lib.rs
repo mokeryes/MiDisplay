@@ -11,9 +11,8 @@ pub mod kvm_ctl;
 pub mod synergy_ctl;
 
 pub use agent_gate::{
-    derive_default_audit_mac_key, verify_audit_chain, AgentAuditEntry, AgentGate,
-    AuditVerifyError, GrantAgentLeaseRequest, PreemptionAction, SensitiveBoundaryKind,
-    AGENT_LEASE_TTL_US, AUDIT_GENESIS_PREV_HASH,
+    verify_audit_chain, AgentAuditEntry, AgentGate, AuditVerifyError, GrantAgentLeaseRequest,
+    PreemptionAction, SensitiveBoundaryKind, AGENT_LEASE_TTL_US, AUDIT_GENESIS_PREV_HASH,
 };
 use arc_swap::ArcSwap;
 pub use audio_ctl::{
@@ -313,6 +312,40 @@ struct RuntimeInner {
     agent_gate: agent_gate::AgentGate,
     audio: audio_ctl::AudioControlState,
     synergy: synergy_ctl::SynergyControlState,
+}
+
+/// Explicit per-`MdIntentKind` origin authorization matrix (P0-4).
+///
+/// - `PeerPairApprove`, `PeerUnpair`, `ClipboardSetEnabled`, and ALL `Agent*` lifecycle intents
+///   strictly require `MdIntentOrigin::LocalUi`.
+/// - `PeerConnect`, `PeerDisconnect`, and `ClockSample` reject `MdIntentOrigin::AiAgent`.
+/// - All other intents allow `AiAgent` only after passing `AgentGate::authorize_agent_intent`.
+const fn intent_origin_allowed(kind: MdIntentKind, origin: MdIntentOrigin) -> bool {
+    match kind {
+        MdIntentKind::PeerPairApprove
+        | MdIntentKind::PeerUnpair
+        | MdIntentKind::ClipboardSetEnabled
+        | MdIntentKind::AgentSetAuthLevel
+        | MdIntentKind::AgentPauseSession
+        | MdIntentKind::AgentResumeSession
+        | MdIntentKind::AgentRevokeSession => matches!(origin, MdIntentOrigin::LocalUi),
+        MdIntentKind::PeerConnect | MdIntentKind::PeerDisconnect | MdIntentKind::ClockSample => {
+            !matches!(origin, MdIntentOrigin::AiAgent)
+        }
+        MdIntentKind::NoopPing
+        | MdIntentKind::RequestSnapshot
+        | MdIntentKind::AudioSetSyncGroup
+        | MdIntentKind::AudioSetEndpointGain
+        | MdIntentKind::AudioSetEndpointMute
+        | MdIntentKind::AudioSetCalibratedOffset
+        | MdIntentKind::KvmSetPoolMode
+        | MdIntentKind::KvmFocusHost
+        | MdIntentKind::KvmSetPollingRate
+        | MdIntentKind::FileTransferCancel
+        | MdIntentKind::DisplayApplyTopology
+        | MdIntentKind::DisplayDdcSetVcp
+        | MdIntentKind::DisplaySetCalibrationActive => true,
+    }
 }
 
 /// Main L3 Core Runtime (Phase 0: zero background sockets/threads, lock-free snapshot reads).
@@ -688,6 +721,10 @@ impl CoreRuntime {
     /// Dispatches a control-plane intent with an optional platform `DdcExecutor` callback
     /// (wired from `MdShellVTable.ddc_execute` at the FFI boundary).
     ///
+    /// Uses a 2-phase lock pattern for `MdIntentKind::DisplayDdcSetVcp` so `Mutex<RuntimeInner>`
+    /// is explicitly dropped BEFORE invoking `ddc_executor.set_vcp`, eliminating re-entrancy
+    /// deadlocks (P0-1).
+    ///
     /// Returns `(new_generation, inject_queue_grew)`.
     pub fn dispatch_intent_with_ddc(
         &self,
@@ -705,6 +742,20 @@ impl CoreRuntime {
         let now_mono_us = guard.clock_engine.now_local_us();
         let origin = intent.origin();
 
+        // P0-4: Explicit per-intent origin matrix check.
+        if !intent_origin_allowed(intent.kind, origin) {
+            if origin == MdIntentOrigin::AiAgent {
+                guard.agent_gate.record_denied_agent_intent(
+                    &format!("intent.{:?}", intent.kind),
+                    "origin_matrix",
+                    "denied_origin",
+                );
+            }
+            return Err(RuntimeError::PermissionDenied(
+                "intent origin not permitted for this intent kind",
+            ));
+        }
+
         // Zero-trust AI Agent Gate:
         if origin == MdIntentOrigin::AiAgent {
             let is_read_only = matches!(
@@ -719,6 +770,38 @@ impl CoreRuntime {
         }
 
         if intent.is_dry_run() {
+            return Ok((guard.state.generation, false));
+        }
+
+        // P0-1: 2-phase unlocked DDC execution for `DisplayDdcSetVcp`!
+        if intent.kind == MdIntentKind::DisplayDdcSetVcp {
+            let cmd = display_sync_ctl::DisplaySyncControlState::parse_ddc_set_vcp_intent(
+                intent.int_arg0,
+                intent.int_arg1,
+                &intent.payload,
+            )?;
+            // Explicitly drop `Mutex<RuntimeInner>` BEFORE invoking shell `ddc_execute` callback!
+            drop(guard);
+
+            if let Some(exec) = ddc_executor {
+                exec.set_vcp(&cmd.display_key, cmd.vcp_code, cmd.value)
+                    .map_err(RuntimeError::Io)?;
+            }
+
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| RuntimeError::Io("runtime mutex poisoned".into()))?;
+            if guard.state.shutdown {
+                return Err(RuntimeError::NotInitialized);
+            }
+            if origin == MdIntentOrigin::AiAgent {
+                Self::sync_agent_snapshot_fields(&mut guard);
+            }
+            guard.state.capability_flags = CapabilityFlags::from_wire(guard.state.capability_flags)
+                .without_phase_5_6_reserved()
+                .to_wire();
+            Self::publish(&self.snapshot_store, &mut guard);
             return Ok((guard.state.generation, false));
         }
 
@@ -831,12 +914,8 @@ impl CoreRuntime {
                 Self::sync_display_snapshot_fields(&mut guard);
             }
             MdIntentKind::DisplayDdcSetVcp => {
-                guard.display_sync.handle_ddc_set_vcp_intent(
-                    intent.int_arg0,
-                    intent.int_arg1,
-                    &intent.payload,
-                    ddc_executor,
-                )?;
+                // Handled in the 2-phase unlocked fast path above (P0-1).
+                unreachable!("DisplayDdcSetVcp handled before locked match");
             }
             MdIntentKind::DisplaySetCalibrationActive => {
                 guard
@@ -1523,11 +1602,45 @@ impl CoreRuntime {
     }
 
     /// Multiplexed JSON command surface for M3/M4 `DisplaySyncCoordinator` operations.
+    ///
+    /// Uses a 2-phase lock pattern so `Mutex<RuntimeInner>` is explicitly dropped BEFORE invoking
+    /// `ddc_executor.set_vcp` (`MdShellVTable.ddc_execute`), eliminating re-entrancy deadlocks (P0-1).
     pub fn display_command_json(
         &self,
         req_json: &str,
         ddc_executor: Option<&mut dyn DdcExecutor>,
     ) -> Result<String, RuntimeError> {
+        // Phase 1: Lock `RuntimeInner`, prepare command, or complete non-DDC command immediately.
+        let pending = {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| RuntimeError::Io("runtime mutex poisoned".into()))?;
+            if guard.state.shutdown {
+                return Err(RuntimeError::NotInitialized);
+            }
+            match guard.display_sync.prepare_command_json(req_json)? {
+                display_sync_ctl::PreparedDisplayCommand::Completed {
+                    response_json,
+                    mutated,
+                } => {
+                    let synced = Self::sync_display_snapshot_fields(&mut guard);
+                    if mutated || synced {
+                        Self::publish(&self.snapshot_store, &mut guard);
+                    }
+                    return Ok(response_json);
+                }
+                display_sync_ctl::PreparedDisplayCommand::NeedsDdcExecute(pending) => {
+                    drop(guard);
+                    pending
+                }
+            }
+        };
+
+        // Phase 2: Execute DDC/CI VCP write completely OUTSIDE `Mutex<RuntimeInner>`.
+        let ddc_result = pending.execute_unlocked(ddc_executor);
+
+        // Phase 3: Briefly re-acquire `RuntimeInner` to verify live state and publish if needed.
         let mut guard = self
             .inner
             .lock()
@@ -1535,14 +1648,12 @@ impl CoreRuntime {
         if guard.state.shutdown {
             return Err(RuntimeError::NotInitialized);
         }
-        let (resp, mutated) = guard
-            .display_sync
-            .handle_command_json(req_json, ddc_executor)?;
-        let synced = Self::sync_display_snapshot_fields(&mut guard);
-        if mutated || synced {
+        if Self::sync_display_snapshot_fields(&mut guard) {
             Self::publish(&self.snapshot_store, &mut guard);
         }
-        Ok(resp)
+        drop(guard);
+
+        pending.into_response_json(ddc_result)
     }
 
     /// Grants an AI Agent control lease (requires `LocalUi` + `user_confirmed` and compatible `auth_level`).
@@ -1641,34 +1752,54 @@ impl CoreRuntime {
 
     /// Exports the Keyed-BLAKE3 hash-chained AI Agent audit log as JSONL.
     pub fn agent_export_audit_jsonl(&self) -> Result<String, RuntimeError> {
-        let guard = self
+        let mut guard = self
             .inner
             .lock()
             .map_err(|_| RuntimeError::Io("runtime mutex poisoned".into()))?;
         if guard.state.shutdown {
             return Err(RuntimeError::NotInitialized);
         }
+        guard.agent_gate.ensure_existing_loaded_if_present()?;
         guard.agent_gate.export_audit_jsonl()
     }
 
-    /// Verifies a Keyed-BLAKE3 hash-chained AI Agent audit JSONL log using this runtime's MAC key.
+    /// Verifies a Keyed-BLAKE3 hash-chained AI Agent audit JSONL log using this runtime's MAC key
+    /// AND validates the chain tail `(last_seq, last_hash)` against this gate's active tail to
+    /// detect tail truncation and full deletion.
     pub fn agent_verify_audit_jsonl(&self, jsonl: &str) -> Result<usize, AuditVerifyError> {
-        let key = self.agent_audit_mac_key().map_err(|e| AuditVerifyError::JsonParse {
-            line: 0,
-            message: e.to_string(),
-        })?;
-        verify_audit_chain(&key, jsonl)
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| AuditVerifyError::JsonParse {
+                line: 0,
+                message: "runtime mutex poisoned".into(),
+            })?;
+        if guard.state.shutdown {
+            return Err(AuditVerifyError::JsonParse {
+                line: 0,
+                message: RuntimeError::NotInitialized.to_string(),
+            });
+        }
+        guard
+            .agent_gate
+            .ensure_existing_loaded_if_present()
+            .map_err(|e| AuditVerifyError::JsonParse {
+                line: 0,
+                message: e.to_string(),
+            })?;
+        guard.agent_gate.verify_audit_jsonl(jsonl)
     }
 
     /// Returns this runtime's 32-byte Keyed-BLAKE3 audit MAC key.
     pub fn agent_audit_mac_key(&self) -> Result<[u8; 32], RuntimeError> {
-        let guard = self
+        let mut guard = self
             .inner
             .lock()
             .map_err(|_| RuntimeError::Io("runtime mutex poisoned".into()))?;
         if guard.state.shutdown {
             return Err(RuntimeError::NotInitialized);
         }
+        guard.agent_gate.ensure_existing_loaded_if_present()?;
         Ok(*guard.agent_gate.audit_mac_key())
     }
 
@@ -1902,7 +2033,30 @@ mod tests {
             last_gen = g;
         }
 
-        // Now AI Agent ping succeeds and bumps action_count.
+        // Lease-less AI Agent ping MUST still be rejected even under Interactive (P0-4)!
+        assert!(matches!(
+            rt.dispatch_intent(&ai_ping),
+            Err(RuntimeError::PermissionDenied(_))
+        ));
+
+        // Grant an active AI Agent lease -> now AI Agent ping succeeds, bumps action_count, and logs audit.
+        let (_, _) = rt
+            .agent_grant_lease(
+                MdIntentOrigin::LocalUi,
+                true,
+                GrantAgentLeaseRequest {
+                    lease_id: Some(1),
+                    actor_short_id: Some(77),
+                    agent_id: "test-agent".into(),
+                    agent_name: "Test Agent".into(),
+                    source_host_id: None,
+                    target_host_id: None,
+                    target_display_key: "DEL-1".into(),
+                    interactive: true,
+                },
+                5_050_000,
+            )
+            .unwrap();
         let g = rt.dispatch_intent(&ai_ping).unwrap();
         assert!(g > last_gen);
         let snap = rt.snapshot();
@@ -1912,6 +2066,9 @@ mod tests {
         assert_eq!(snap.kvm.pool_mode, KvmPoolMode::PooledOpen as u8);
         assert_eq!(snap.kvm.polling_rate_hz, 500);
         assert_eq!(snap.active_agent_session.action_count, 1);
+        let audit_jsonl = rt.agent_export_audit_jsonl().unwrap();
+        assert!(audit_jsonl.contains("\"action_kind\":\"intent.NoopPing\""));
+        assert!(audit_jsonl.contains("\"outcome\":\"allowed\""));
 
         // Idempotent shutdown.
         let s1 = rt.shutdown().unwrap();

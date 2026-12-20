@@ -855,3 +855,502 @@ fn null_pointer_guards_on_all_phase3_ffi_exports() {
         );
     }
 }
+
+#[test]
+fn p0_1_reentrant_ddc_vtable_callback_does_not_deadlock() {
+    struct ReentrantCtx {
+        handle: Mutex<*mut MdCoreRuntime>,
+        reentrant_pod_ok: AtomicU32,
+        reentrant_summary_ok: AtomicU32,
+        reentrant_intent_ok: AtomicU32,
+        reentrant_audio_ok: AtomicU32,
+    }
+    // SAFETY: Accessed synchronously on the single test thread via Mutex/Atomics.
+    unsafe impl Sync for ReentrantCtx {}
+
+    extern "C" fn reentrant_ddc_execute(
+        user_data: *mut c_void,
+        display_key_utf8: *const c_char,
+        _vcp_code: u8,
+        _value: u16,
+    ) -> i32 {
+        if user_data.is_null() || display_key_utf8.is_null() {
+            return -1;
+        }
+        // SAFETY: `user_data` points to `ReentrantCtx` alive for the full test.
+        let ctx = unsafe { &*(user_data as *const ReentrantCtx) };
+        let handle = *ctx.handle.lock().unwrap();
+        if handle.is_null() {
+            return -2;
+        }
+
+        // 1. Lock-free POD snapshot read inside `ddc_execute`.
+        let mut pod = MdCoreSnapshotPod::default();
+        // SAFETY: `handle` is live and `pod` is stack-allocated.
+        if unsafe { md_core_read_snapshot_pod(handle, &mut pod) } == MdStatus::MdOk {
+            ctx.reentrant_pod_ok.fetch_add(1, Ordering::SeqCst);
+        }
+
+        // 2. RuntimeInner-locking FFI call: `md_display_command_json("summary")`.
+        let summary_req = r#"{"cmd":"summary"}"#;
+        let mut out = MdByteSlice::default();
+        // SAFETY: `handle` is live and `summary_req` is valid UTF-8.
+        if unsafe {
+            md_display_command_json(handle, summary_req.as_ptr(), summary_req.len(), &mut out)
+        } == MdStatus::MdOk
+        {
+            // SAFETY: `out` was allocated by Rust FFI.
+            unsafe { md_core_free_slice(out) };
+            ctx.reentrant_summary_ok.fetch_add(1, Ordering::SeqCst);
+        }
+
+        // 3. RuntimeInner-locking FFI call: `md_core_dispatch_intent(NoopPing)`.
+        let ping = MdIntent {
+            kind: MdIntentKind::MdIntentNoopPing as u32,
+            flags: MdIntentOrigin::MdIntentOriginLocalUi as u32,
+            ..MdIntent::default()
+        };
+        // SAFETY: `handle` is live and `ping` is stack-owned.
+        if unsafe { md_core_dispatch_intent(handle, &ping) } == MdStatus::MdOk {
+            ctx.reentrant_intent_ok.fetch_add(1, Ordering::SeqCst);
+        }
+
+        // 4. RuntimeInner-locking FFI call: `md_audio_set_route_gain` (returns InvalidArg for
+        //    unregistered slot — crucially acquires and releases `RuntimeInner` without deadlocking!).
+        // SAFETY: `handle` is live.
+        let audio_st = unsafe { md_audio_set_route_gain(handle, 1, 0, 100, 0, 100, 0, 0) };
+        if audio_st == MdStatus::MdOk || audio_st == MdStatus::MdErrInvalidArg {
+            ctx.reentrant_audio_ok.fetch_add(1, Ordering::SeqCst);
+        }
+
+        0
+    }
+
+    let ctx = Box::new(ReentrantCtx {
+        handle: Mutex::new(core::ptr::null_mut()),
+        reentrant_pod_ok: AtomicU32::new(0),
+        reentrant_summary_ok: AtomicU32::new(0),
+        reentrant_intent_ok: AtomicU32::new(0),
+        reentrant_audio_ok: AtomicU32::new(0),
+    });
+
+    let c_host = CString::new(HOST_MAC).unwrap();
+    let c_name = CString::new("Reentrant-Host").unwrap();
+    let c_os = CString::new("macos").unwrap();
+    let vtable = MdShellVTable {
+        struct_size: size_of::<MdShellVTable>(),
+        seal_secret: None,
+        unseal_secret: None,
+        ddc_execute: Some(reentrant_ddc_execute),
+        clipboard_write: None,
+    };
+    let cfg = MdCoreConfig {
+        abi_version: MD_CORE_ABI_VERSION,
+        host_id_utf8: c_host.as_ptr(),
+        host_name_utf8: c_name.as_ptr(),
+        os_tag_utf8: c_os.as_ptr(),
+        data_dir_utf8: core::ptr::null(),
+        capability_flags: 0,
+        discovery_udp_port: 0,
+        control_tcp_port: 0,
+        bulk_tcp_port: 0,
+        media_udp_port: 0,
+        agent_auth_level: MdAgentAuthLevel::MdAgentAuthOff as u8,
+        _reserved: [0; 5],
+    };
+    let cbs = MdCoreCallbacks {
+        user_data: &*ctx as *const ReentrantCtx as *mut c_void,
+        on_snapshot_changed: None,
+        on_inject_ready: None,
+        on_log: None,
+        apply_socket_qos: None,
+        now_mono_us_override: None,
+        shell_vtable: &vtable as *const MdShellVTable,
+    };
+
+    let mut handle: *mut MdCoreRuntime = core::ptr::null_mut();
+    // SAFETY: `cfg`, `cbs`, and `handle` are valid stack values.
+    unsafe {
+        assert_eq!(md_core_create(&cfg, cbs, &mut handle), MdStatus::MdOk);
+        *ctx.handle.lock().unwrap() = handle;
+
+        // Path A: `md_display_command_json` (`ddc_relay.execute_local`).
+        let local_ddc =
+            r#"{"cmd":"ddc_relay","op":"execute_local","display_key":"DEL-27","vcp_code":96,"value":17}"#;
+        let mut out = MdByteSlice::default();
+        assert_eq!(
+            md_display_command_json(handle, local_ddc.as_ptr(), local_ddc.len(), &mut out),
+            MdStatus::MdOk
+        );
+        let resp = slice_to_string_and_free(out);
+        assert!(resp.contains("\"ok\":true"));
+
+        // Path B: `md_display_command_json` (`ddc_relay.handle_incoming`).
+        let incoming_ddc = format!(
+            r#"{{
+                "cmd": "ddc_relay",
+                "op": "handle_incoming",
+                "request": {{
+                    "request_id": 77,
+                    "pnp_id": "DEL41A2",
+                    "serial_number": 987654,
+                    "target_display_key": "DEL-27",
+                    "vcp_code": 96,
+                    "target_value": 15,
+                    "timeout_ms": 2500
+                }},
+                "local_monitors": [{{
+                    "host_id": "{HOST_MAC}",
+                    "display_key": "DEL-27",
+                    "display_name": "Dell 27",
+                    "pnp_id": "DEL41A2",
+                    "serial_number": 987654,
+                    "is_active": true,
+                    "supports_ddc_input": true,
+                    "is_smart_monitor": false,
+                    "anchored_vcp60": 15
+                }}],
+                "elapsed_ms": 5
+            }}"#
+        );
+        let mut out2 = MdByteSlice::default();
+        assert_eq!(
+            md_display_command_json(handle, incoming_ddc.as_ptr(), incoming_ddc.len(), &mut out2),
+            MdStatus::MdOk
+        );
+        let resp2 = slice_to_string_and_free(out2);
+        assert!(resp2.contains("\"ok\":true"));
+
+        // Path C: `md_core_dispatch_intent` (`MdIntentDisplayDdcSetVcp`).
+        let ddc_payload = b"DEL-27";
+        let ddc_intent = MdIntent {
+            kind: MdIntentKind::MdIntentDisplayDdcSetVcp as u32,
+            flags: MdIntentOrigin::MdIntentOriginLocalUi as u32,
+            int_arg0: 0x60,
+            int_arg1: 17,
+            payload_ptr: ddc_payload.as_ptr(),
+            payload_len: ddc_payload.len(),
+        };
+        assert_eq!(md_core_dispatch_intent(handle, &ddc_intent), MdStatus::MdOk);
+
+        assert_eq!(ctx.reentrant_pod_ok.load(Ordering::SeqCst), 3);
+        assert_eq!(ctx.reentrant_summary_ok.load(Ordering::SeqCst), 3);
+        assert_eq!(ctx.reentrant_intent_ok.load(Ordering::SeqCst), 3);
+        assert_eq!(ctx.reentrant_audio_ok.load(Ordering::SeqCst), 3);
+
+        assert_eq!(md_core_shutdown(handle), MdStatus::MdOk);
+        md_core_destroy(handle);
+    }
+}
+
+#[test]
+fn p0_3_p0_4_p1_6_p1_7_ffi_security_hardening_and_off_host_commands() {
+    const HOST_C: &str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+
+    // 1. P0-4: `md_core_create` MUST clamp non-Off `agent_auth_level` to `Off` at startup.
+    let c_host = CString::new(HOST_MAC).unwrap();
+    let c_name = CString::new("Clamp-Host").unwrap();
+    let c_os = CString::new("macos").unwrap();
+    let cfg = MdCoreConfig {
+        abi_version: MD_CORE_ABI_VERSION,
+        host_id_utf8: c_host.as_ptr(),
+        host_name_utf8: c_name.as_ptr(),
+        os_tag_utf8: c_os.as_ptr(),
+        data_dir_utf8: core::ptr::null(),
+        capability_flags: 0,
+        discovery_udp_port: 0,
+        control_tcp_port: 0,
+        bulk_tcp_port: 0,
+        media_udp_port: 0,
+        agent_auth_level: MdAgentAuthLevel::MdAgentAuthInteractive as u8,
+        _reserved: [0; 5],
+    };
+    let mut clamped_handle: *mut MdCoreRuntime = core::ptr::null_mut();
+    // SAFETY: Stack pointers valid for `md_core_create`.
+    unsafe {
+        assert_eq!(
+            md_core_create(&cfg, MdCoreCallbacks::default(), &mut clamped_handle),
+            MdStatus::MdOk
+        );
+        let mut pod = MdCoreSnapshotPod::default();
+        assert_eq!(md_core_read_snapshot_pod(clamped_handle, &mut pod), MdStatus::MdOk);
+        assert_eq!(
+            pod.active_agent_session.auth_level,
+            MdAgentAuthLevel::MdAgentAuthOff as u8
+        );
+        let _ = md_core_shutdown(clamped_handle);
+        md_core_destroy(clamped_handle);
+    }
+
+    // 2. Full FFI security matrix on a standard TestNode.
+    let node = TestNode::new(HOST_MAC, "macos", 0);
+    let c_win = CString::new(HOST_WIN).unwrap();
+    let c_host_c = CString::new(HOST_C).unwrap();
+
+    // Helper: 0x32 batch with FLAG_HAS_ACTOR_EXT (bit 1 = 0x0002) carrying `actor_short_id` trailer.
+    let encode_agent_key_batch = |actor_short_id: u64, hid_usage: u16| -> Vec<u8> {
+        let mut out = Vec::with_capacity(28);
+        out.extend_from_slice(&1u32.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&0x0002u16.to_be_bytes()); // FLAG_HAS_ACTOR_EXT
+        out.push(5); // KvmInputEventKind::Key
+        out.push(1); // key down
+        out.extend_from_slice(&hid_usage.to_be_bytes());
+        out.extend_from_slice(&0i32.to_be_bytes());
+        out.extend_from_slice(&0i32.to_be_bytes());
+        out.extend_from_slice(&actor_short_id.to_be_bytes());
+        out
+    };
+
+    // SAFETY: All pointers below are valid stack/slice references.
+    unsafe {
+        assert_eq!(md_kvm_register_peer(node.handle, c_win.as_ptr(), 1), MdStatus::MdOk);
+        assert_eq!(md_kvm_register_peer(node.handle, c_host_c.as_ptr(), 1), MdStatus::MdOk);
+
+        // P0-4: Origin matrix rejects RemotePeer & AiAgent on PeerPairApprove, PeerUnpair,
+        // ClipboardSetEnabled, and all Agent* lifecycle intents.
+        for &kind in &[
+            MdIntentKind::MdIntentPeerPairApprove as u32,
+            MdIntentKind::MdIntentPeerUnpair as u32,
+            MdIntentKind::MdIntentClipboardSetEnabled as u32,
+            MdIntentKind::MdIntentAgentSetAuthLevel as u32,
+            MdIntentKind::MdIntentAgentPauseSession as u32,
+            MdIntentKind::MdIntentAgentResumeSession as u32,
+            MdIntentKind::MdIntentAgentRevokeSession as u32,
+        ] {
+            for &origin in &[
+                MdIntentOrigin::MdIntentOriginRemotePeer as u32,
+                MdIntentOrigin::MdIntentOriginAiAgent as u32,
+            ] {
+                let bad_intent = MdIntent {
+                    kind,
+                    flags: origin | MD_INTENT_FLAG_USER_CONFIRMED,
+                    int_arg0: 0,
+                    ..MdIntent::default()
+                };
+                assert_eq!(
+                    md_core_dispatch_intent(node.handle, &bad_intent),
+                    MdStatus::MdErrPermissionDenied
+                );
+            }
+        }
+
+        // Grant Interactive + active lease bound to HOST_WIN with explicit actor_short_id = 0xCAFE_1234.
+        let lease_json = format!(
+            r#"{{
+                "lease_id": 500,
+                "actor_short_id": 3405648436,
+                "agent_id": "agent-ffi",
+                "agent_name": "Agent FFI",
+                "source_host_id": "{HOST_WIN}",
+                "target_host_id": "{HOST_MAC}",
+                "target_display_key": "DEL-27",
+                "interactive": true
+            }}"#
+        );
+        let grant = MdIntent {
+            kind: MdIntentKind::MdIntentAgentSetAuthLevel as u32,
+            flags: (MdIntentOrigin::MdIntentOriginLocalUi as u32) | MD_INTENT_FLAG_USER_CONFIRMED,
+            int_arg0: MdAgentAuthLevel::MdAgentAuthInteractive as i64,
+            payload_ptr: lease_json.as_ptr(),
+            payload_len: lease_json.len(),
+            ..MdIntent::default()
+        };
+        assert_eq!(md_core_dispatch_intent(node.handle, &grant), MdStatus::MdOk);
+
+        // P0-3: lease_id == 0 rejected on `md_agent_submit_input`!
+        let key_a = MdLocalHidEvent {
+            kind: LOCAL_HID_KIND_KEY_DOWN,
+            actor_kind: MdActorKind::MdActorAiAgent as u8,
+            hid_usage: 0x04,
+            host_mono_us: 10_010_000,
+            ..MdLocalHidEvent::default()
+        };
+        assert_eq!(
+            md_agent_submit_input(node.handle, 0, 3405648436, &key_a, 10_010_000),
+            MdStatus::MdErrPermissionDenied
+        );
+
+        // P0-3: Host C spoofing Host Win's exact actor_short_id via 0x32 batch is rejected!
+        let agent_batch = encode_agent_key_batch(3405648436, 0x04);
+        assert_eq!(
+            md_kvm_ingest_remote_batch(
+                node.handle,
+                c_host_c.as_ptr(),
+                agent_batch.as_ptr(),
+                agent_batch.len(),
+                10_011_000,
+            ),
+            MdStatus::MdErrPermissionDenied
+        );
+        assert!(node.pop_inject().is_empty());
+
+        // Legitimate Host Win succeeds!
+        assert_eq!(
+            md_kvm_ingest_remote_batch(
+                node.handle,
+                c_win.as_ptr(),
+                agent_batch.as_ptr(),
+                agent_batch.len(),
+                10_012_000,
+            ),
+            MdStatus::MdOk
+        );
+        assert_eq!(node.pop_inject().len(), 1);
+
+        // P1-6: Passing non-zero/garbage `actor_kind` to `md_kvm_on_local_hid_event` MUST still
+        // treat the physical event as `Human` and trigger <1ms preemption!
+        let uninit_actor_move = MdLocalHidEvent {
+            kind: LOCAL_HID_KIND_MOUSE_MOVE_REL,
+            actor_kind: 0xFF, // garbage / non-human byte
+            dx: 2,
+            dy: 0,
+            host_mono_us: 10_013_000,
+            ..MdLocalHidEvent::default()
+        };
+        assert_eq!(
+            md_kvm_on_local_hid_event(node.handle, &uninit_actor_move),
+            MdHookDisposition::MdHookPassThrough
+        );
+        assert_eq!(
+            node.read_pod().active_agent_session.state,
+            MdAgentSessionState::MdAgentPausedByHuman as u8
+        );
+        let swept = node.pop_inject();
+        assert!(swept.iter().any(|e| e.hid_usage == 0x04 && e.param1 == 0));
+
+        // P0-4: Sensitive boundary while PausedByHuman -> transitions to AwaitingConfirm,
+        // and resume_session is REFUSED until OS emits Cleared (0)!
+        let detail = "Winlogon while paused";
+        assert_eq!(
+            md_agent_notify_sensitive_boundary(
+                node.handle,
+                1, // Winlogon
+                detail.as_ptr(),
+                detail.len(),
+                10_014_000,
+            ),
+            MdStatus::MdOk
+        );
+        assert_eq!(
+            node.read_pod().active_agent_session.state,
+            MdAgentSessionState::MdAgentAwaitingConfirm as u8
+        );
+        let resume = MdIntent {
+            kind: MdIntentKind::MdIntentAgentResumeSession as u32,
+            flags: (MdIntentOrigin::MdIntentOriginLocalUi as u32) | MD_INTENT_FLAG_USER_CONFIRMED,
+            ..MdIntent::default()
+        };
+        assert_eq!(
+            md_core_dispatch_intent(node.handle, &resume),
+            MdStatus::MdErrPermissionDenied
+        );
+        // OS clears sensitive boundary -> now resume succeeds!
+        assert_eq!(
+            md_agent_notify_sensitive_boundary(node.handle, 0, core::ptr::null(), 0, 10_015_000),
+            MdStatus::MdOk
+        );
+        assert_eq!(md_core_dispatch_intent(node.handle, &resume), MdStatus::MdOk);
+        assert_eq!(
+            node.read_pod().active_agent_session.state,
+            MdAgentSessionState::MdAgentActive as u8
+        );
+
+        // P1-7: Audit tail truncation & empty-string deletion MUST fail `md_agent_verify_audit_jsonl`!
+        let mut audit_slice = MdByteSlice::default();
+        assert_eq!(
+            md_agent_export_audit_jsonl(node.handle, &mut audit_slice),
+            MdStatus::MdOk
+        );
+        let audit_jsonl = slice_to_string_and_free(audit_slice);
+        let lines: Vec<&str> = audit_jsonl.lines().collect();
+        assert!(lines.len() >= 5);
+        let truncated = format!("{}\n", lines[..lines.len() - 1].join("\n"));
+        let mut valid_count = 99u32;
+        assert_eq!(
+            md_agent_verify_audit_jsonl(
+                node.handle,
+                truncated.as_ptr(),
+                truncated.len(),
+                &mut valid_count,
+            ),
+            MdStatus::MdErrProto
+        );
+        assert_eq!(valid_count, 0);
+        assert_eq!(
+            md_agent_verify_audit_jsonl(node.handle, core::ptr::null(), 0, &mut valid_count),
+            MdStatus::MdErrProto
+        );
+        assert_eq!(valid_count, 0);
+    }
+
+    // 3. OffHost manual override & action outcome commands via `md_display_command_json`.
+    let eval_disconnect = |now_ms: i64| {
+        format!(
+            r#"{{
+                "cmd": "off_host_eval",
+                "feature_enabled": true,
+                "current_displays": [
+                    {{ "display_id": 1, "is_active": true, "is_physical": true, "is_builtin": true }},
+                    {{ "display_id": 2, "is_active": true, "is_physical": true, "is_builtin": false }}
+                ],
+                "monitors": [
+                    {{
+                        "monitor_id": "MON-27U",
+                        "linked_display_id": 2,
+                        "is_online": true,
+                        "current_source": 23,
+                        "pending_local_switch_target": null,
+                        "locked_local_port": 29,
+                        "pinned_local_port": null,
+                        "peer_confirmed_active_on_peer": true
+                    }}
+                ],
+                "now_ms": {now_ms}
+            }}"#
+        )
+    };
+    let _ = node.display_cmd(&eval_disconnect(1000));
+    let dis = node.display_cmd(&eval_disconnect(2000));
+    assert!(dis.contains("\"Disconnect\""));
+    assert!(dis.contains("\"auto_disconnected_count\":1"));
+
+    // Simulate user manually re-enabling display while still on remote source 23 -> clears count
+    // and pins `manual_stay_on_source` so subsequent ticks do NOT re-disconnect!
+    let manual_override = r#"{
+        "cmd": "off_host_note_manual_override",
+        "monitor_id": "MON-27U",
+        "enabled": true,
+        "effective_source": 23
+    }"#;
+    let ov_resp = node.display_cmd(manual_override);
+    assert!(ov_resp.contains("\"ok\":true"));
+    assert!(ov_resp.contains("\"auto_disconnected_count\":0"));
+    let stay = node.display_cmd(&eval_disconnect(4000));
+    assert!(stay.contains("\"actions\":[]"));
+
+    // Trigger disconnect on another source (24), then return to local (29) -> Reconnect emitted,
+    // then report failed OS reconnect via `off_host_commit_result` alias -> restores count to 1!
+    let eval_src24 = |now_ms: i64| eval_disconnect(now_ms).replace("\"current_source\": 23", "\"current_source\": 24");
+    let _ = node.display_cmd(&eval_src24(5000));
+    let dis2 = node.display_cmd(&eval_src24(6000));
+    assert!(dis2.contains("\"auto_disconnected_count\":1"));
+
+    let eval_return_local = eval_disconnect(7000)
+        .replace("\"current_source\": 23", "\"current_source\": 29")
+        .replace("\"display_id\": 2, \"is_active\": true", "\"display_id\": 2, \"is_active\": false");
+    let rec_resp = node.display_cmd(&eval_return_local);
+    assert!(rec_resp.contains("\"Reconnect\""));
+    assert!(rec_resp.contains("\"auto_disconnected_count\":0"));
+
+    let commit_fail = r#"{
+        "cmd": "off_host_commit_result",
+        "monitor_id": "MON-27U",
+        "was_reconnect": true,
+        "succeeded": false,
+        "now_ms": 7010
+    }"#;
+    let fail_resp = node.display_cmd(commit_fail);
+    assert!(fail_resp.contains("\"ok\":true"));
+    assert!(fail_resp.contains("\"auto_disconnected_count\":1"));
+}

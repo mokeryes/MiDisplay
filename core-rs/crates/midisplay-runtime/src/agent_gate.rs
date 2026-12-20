@@ -11,17 +11,18 @@
 //!   `PausedByHuman` and emits `PreemptionAction::SweepAgentOnly` so ONLY the AI Agent's held
 //!   keys are swept (preserving human held modifiers such as `Shift`).
 //! - Sensitive boundaries (`Winlogon`, `ScreenSaver`, `SessionLocked`, `PasswordField`,
-//!   `SecureEventInput`, `AxSecureTextField`) immediately suspend active/observe leases to
-//!   `AwaitingConfirm` and emit `PreemptionAction::SweepAgentOnly`.
-//! - Every security-relevant AI Agent action is appended to a Keyed-BLAKE3 hash chain
-//!   (in-memory + optional append-only `<data_dir>/audit/agent_audit.jsonl`).
+//!   `SecureEventInput`, `AxSecureTextField`) immediately suspend active/observe/paused leases to
+//!   `AwaitingConfirm` and emit `PreemptionAction::SweepAgentOnly`. Resuming is refused until
+//!   the OS explicitly signals `SensitiveBoundaryKind::Cleared`.
+//! - Every security-relevant AI Agent action is appended to a Keyed-BLAKE3 hash chain using a
+//!   CSPRNG 32-byte key (persisted lazily to `<data_dir>/audit/.audit_key` with `0600` mode on
+//!   Unix) and `<data_dir>/audit/agent_audit.jsonl`, failing closed on audit persistence errors.
 
 use crate::{AgentSessionSnapshot, RuntimeError};
-use midisplay_proto::{
-    ActorId, AgentAuthLevel, AgentSessionState, HostId, MdIntentOrigin,
-};
+use midisplay_proto::{ActorId, AgentAuthLevel, AgentSessionState, HostId, MdIntentOrigin};
 use midisplay_synergy::AgentControlLease;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -37,6 +38,31 @@ pub const AUDIT_GENESIS_PREV_HASH: &str =
 
 /// Maximum number of audit entries retained in memory.
 pub const MAX_IN_MEMORY_AUDIT_ENTRIES: usize = 8_192;
+
+/// Generates 32 cryptographically random bytes via OS CSPRNG (`getrandom`).
+fn generate_csprng_key() -> Result<[u8; 32], RuntimeError> {
+    let mut key = [0u8; 32];
+    getrandom::getrandom(&mut key)
+        .map_err(|e| RuntimeError::Io(format!("OS CSPRNG failure generating audit MAC key: {e}")))?;
+    Ok(key)
+}
+
+/// Generates a non-zero cryptographically random 64-bit token via OS CSPRNG (`getrandom`).
+fn generate_random_nonzero_u64() -> Result<u64, RuntimeError> {
+    let mut buf = [0u8; 8];
+    for _ in 0..8 {
+        getrandom::getrandom(&mut buf).map_err(|e| {
+            RuntimeError::Io(format!("OS CSPRNG failure generating actor_short_id: {e}"))
+        })?;
+        let val = u64::from_le_bytes(buf);
+        if val != 0 {
+            return Ok(val);
+        }
+    }
+    Err(RuntimeError::Io(
+        "OS CSPRNG repeatedly produced zero actor_short_id".into(),
+    ))
+}
 
 /// OS sensitive security boundary signals (RUST_CORE_SPEC §9.2.3).
 #[repr(u8)]
@@ -95,7 +121,7 @@ impl SensitiveBoundaryKind {
 pub enum PreemptionAction {
     /// No key sweep required.
     None,
-    /// Sweep ONLY keys and mouse buttons held by this specific AI Agent actor (preserve human keys).
+    /// Sweep ONLY keys and mouse buttons held by AI Agent actors (preserve human keys).
     SweepAgentOnly {
         lease_id: u64,
         source_host_id: HostId,
@@ -160,7 +186,7 @@ struct CanonicalAuditRecord<'a> {
     prev_hash_blake3: &'a str,
 }
 
-/// Structured error returned by [`verify_audit_chain`].
+/// Structured error returned by [`verify_audit_chain`] and [`AgentGate::verify_audit_jsonl`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuditVerifyError {
     JsonParse {
@@ -180,6 +206,12 @@ pub enum AuditVerifyError {
     MacMismatch {
         line: usize,
         seq: u64,
+    },
+    TailMismatch {
+        expected_seq: u64,
+        actual_seq: u64,
+        expected_hash: String,
+        actual_hash: String,
     },
 }
 
@@ -208,6 +240,15 @@ impl fmt::Display for AuditVerifyError {
             Self::MacMismatch { line, seq } => {
                 write!(f, "audit line {line} (seq {seq}): Keyed-BLAKE3 MAC mismatch")
             }
+            Self::TailMismatch {
+                expected_seq,
+                actual_seq,
+                expected_hash,
+                actual_hash,
+            } => write!(
+                f,
+                "audit chain tail mismatch: expected seq {expected_seq} ({expected_hash}), got seq {actual_seq} ({actual_hash})"
+            ),
         }
     }
 }
@@ -237,20 +278,28 @@ fn ct_eq_str(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-/// Strictly verifies a JSONL Keyed-BLAKE3 audit chain:
-/// - Sequence numbers are strictly contiguous `1..=N`
-/// - First entry links to `AUDIT_GENESIS_PREV_HASH` (64 `'0'` hex chars)
-/// - Every subsequent entry's `prev_hash_blake3` equals the preceding `entry_hash_blake3`
-/// - Every `entry_hash_blake3` matches recomputed Keyed-BLAKE3 MAC with `mac_key`
-///
-/// Detects any tampered field, deleted line, reordered line, truncation from the front, or wrong key.
-pub fn verify_audit_chain(
+/// Verified chain summary returned by internal verification helper.
+struct VerifiedChainTail {
+    count: usize,
+    last_seq: u64,
+    last_hash: String,
+    entries: Vec<AgentAuditEntry>,
+}
+
+/// Verifies a JSONL Keyed-BLAKE3 audit chain starting at `(start_seq, start_prev_hash)`,
+/// returning `(count, last_seq, last_hash, entries)`.
+fn verify_audit_chain_from(
     mac_key: &[u8; 32],
     entries_jsonl: &str,
-) -> Result<usize, AuditVerifyError> {
-    let mut expected_seq = 1u64;
-    let mut expected_prev = AUDIT_GENESIS_PREV_HASH.to_owned();
+    start_seq: u64,
+    start_prev_hash: &str,
+    collect_entries: bool,
+) -> Result<VerifiedChainTail, AuditVerifyError> {
+    let mut expected_seq = start_seq;
+    let mut expected_prev = start_prev_hash.to_owned();
     let mut valid_count = 0usize;
+    let mut last_seq = start_seq.saturating_sub(1);
+    let mut entries = Vec::new();
 
     for (idx, raw_line) in entries_jsonl.lines().enumerate() {
         let line_no = idx + 1;
@@ -299,20 +348,36 @@ pub fn verify_audit_chain(
             });
         }
 
-        expected_prev = entry.entry_hash_blake3;
+        expected_prev = entry.entry_hash_blake3.clone();
+        last_seq = entry.seq;
         expected_seq = expected_seq.saturating_add(1);
         valid_count += 1;
+        if collect_entries {
+            entries.push(entry);
+        }
     }
 
-    Ok(valid_count)
+    Ok(VerifiedChainTail {
+        count: valid_count,
+        last_seq,
+        last_hash: expected_prev,
+        entries,
+    })
 }
 
-/// Derives a deterministic default 32-byte Keyed-BLAKE3 audit MAC key from `local_host_id`.
-pub fn derive_default_audit_mac_key(local_host_id: &HostId) -> [u8; 32] {
-    blake3::derive_key(
-        "midisplay.phase5.agent_audit.mac_key.v1",
-        local_host_id.as_str().as_bytes(),
-    )
+/// Strictly verifies a JSONL Keyed-BLAKE3 audit chain from genesis:
+/// - Sequence numbers are strictly contiguous `1..=N`
+/// - First entry links to `AUDIT_GENESIS_PREV_HASH` (64 `'0'` hex chars)
+/// - Every subsequent entry's `prev_hash_blake3` equals the preceding `entry_hash_blake3`
+/// - Every `entry_hash_blake3` matches recomputed Keyed-BLAKE3 MAC with `mac_key`
+///
+/// Detects any tampered field, deleted line, reordered line, truncation from the front, or wrong key.
+pub fn verify_audit_chain(
+    mac_key: &[u8; 32],
+    entries_jsonl: &str,
+) -> Result<usize, AuditVerifyError> {
+    verify_audit_chain_from(mac_key, entries_jsonl, 1, AUDIT_GENESIS_PREV_HASH, false)
+        .map(|tail| tail.count)
 }
 
 fn current_utc_ms() -> i64 {
@@ -320,6 +385,28 @@ fn current_utc_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+fn open_secure_write_file(path: &Path) -> Result<fs::File, std::io::Error> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+fn open_secure_append_file(path: &Path) -> Result<fs::File, std::io::Error> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
 }
 
 /// Phase 5 Zero-Overhead AI Agent Safety Gate & Keyed-BLAKE3 Audit Engine.
@@ -333,31 +420,40 @@ pub struct AgentGate {
     intent_action_count: u32,
     last_action_mono_us: i64,
     next_lease_id: u64,
-    next_actor_short_id: u64,
     sensitive_boundary: SensitiveBoundaryKind,
     mac_key: [u8; 32],
+    mac_key_overridden: bool,
+    audit_key_path: Option<PathBuf>,
     audit_log_path: Option<PathBuf>,
+    audit_initialized: bool,
     audit_seq: u64,
     last_audit_hash: String,
-    audit_entries: Vec<AgentAuditEntry>,
+    evicted_count: u64,
+    window_start_prev_hash: String,
+    audit_entries: VecDeque<AgentAuditEntry>,
 }
 
 impl AgentGate {
-    /// Creates a new `AgentGate`.
+    /// Creates a new `AgentGate` with a cryptographically random 32-byte CSPRNG audit MAC key.
     ///
-    /// Note: When `data_dir` is non-empty, `<data_dir>/audit/agent_audit.jsonl` is configured
-    /// lazily — no directories or files are touched until an audit entry is actually recorded,
+    /// Note: When `data_dir` is non-empty, `<data_dir>/audit/.audit_key` and
+    /// `<data_dir>/audit/agent_audit.jsonl` are initialized lazily — no directories or files
+    /// are touched until transitioning out of `Off` or loading an existing audit chain,
     /// guaranteeing zero I/O in `AgentAuthLevel::Off` mode.
     pub fn new(
         local_host_id: HostId,
         initial_auth_level: AgentAuthLevel,
         data_dir: &str,
     ) -> Self {
-        let mac_key = derive_default_audit_mac_key(&local_host_id);
-        let audit_log_path = if data_dir.trim().is_empty() {
-            None
+        let mac_key = generate_csprng_key().expect("OS CSPRNG unavailable for audit MAC key");
+        let (audit_key_path, audit_log_path) = if data_dir.trim().is_empty() {
+            (None, None)
         } else {
-            Some(Path::new(data_dir).join("audit").join("agent_audit.jsonl"))
+            let audit_dir = Path::new(data_dir).join("audit");
+            (
+                Some(audit_dir.join(".audit_key")),
+                Some(audit_dir.join("agent_audit.jsonl")),
+            )
         };
         Self {
             local_host_id,
@@ -368,13 +464,17 @@ impl AgentGate {
             intent_action_count: 0,
             last_action_mono_us: 0,
             next_lease_id: 1,
-            next_actor_short_id: 1,
             sensitive_boundary: SensitiveBoundaryKind::Cleared,
             mac_key,
+            mac_key_overridden: false,
+            audit_key_path,
             audit_log_path,
+            audit_initialized: false,
             audit_seq: 0,
             last_audit_hash: AUDIT_GENESIS_PREV_HASH.to_owned(),
-            audit_entries: Vec::new(),
+            evicted_count: 0,
+            window_start_prev_hash: AUDIT_GENESIS_PREV_HASH.to_owned(),
+            audit_entries: VecDeque::new(),
         }
     }
 
@@ -417,6 +517,7 @@ impl AgentGate {
             ));
         }
         self.mac_key = key;
+        self.mac_key_overridden = true;
         Ok(())
     }
 
@@ -426,14 +527,165 @@ impl AgentGate {
         self.audit_log_path.as_deref()
     }
 
-    /// Returns the in-memory retained audit entries.
+    /// Returns the configured `<data_dir>/audit/.audit_key` path, if any.
     #[inline]
-    pub fn audit_entries(&self) -> &[AgentAuditEntry] {
+    pub fn audit_key_path(&self) -> Option<&Path> {
+        self.audit_key_path.as_deref()
+    }
+
+    /// Returns the in-memory retained audit entries (`VecDeque`).
+    #[inline]
+    pub fn audit_entries(&self) -> &VecDeque<AgentAuditEntry> {
         &self.audit_entries
     }
 
-    /// Exports all retained audit entries as newline-delimited JSON (`agent_audit.jsonl`).
+    /// Number of oldest entries evicted from the in-memory `VecDeque` window.
+    #[inline]
+    pub const fn evicted_count(&self) -> u64 {
+        self.evicted_count
+    }
+
+    /// Current tail sequence number of the Keyed-BLAKE3 audit chain (`0` when empty).
+    #[inline]
+    pub const fn audit_seq(&self) -> u64 {
+        self.audit_seq
+    }
+
+    /// Read-only lazy loader: if an existing `.audit_key` or `agent_audit.jsonl` is already on
+    /// disk, loads and verifies it (failing closed on corruption) WITHOUT creating any files or
+    /// directories. Safe to call in `Off` mode.
+    pub fn ensure_existing_loaded_if_present(&mut self) -> Result<(), RuntimeError> {
+        if self.audit_initialized {
+            return Ok(());
+        }
+        let (Some(ref key_path), Some(ref log_path)) = (&self.audit_key_path, &self.audit_log_path)
+        else {
+            return Ok(());
+        };
+        let key_exists = key_path.exists();
+        let log_exists = log_path.exists();
+        if !key_exists && !log_exists {
+            return Ok(());
+        }
+        self.load_key_and_verify_log_from_disk(false)
+    }
+
+    /// Lazily initializes on-disk audit storage (`.audit_key` + verifying/resuming any existing
+    /// `agent_audit.jsonl`), creating `.audit_key` with `0600` mode on Unix if not yet present.
+    /// Fails closed (`Err(RuntimeError::Proto)` or `Err(RuntimeError::Io)`) if corrupted or unwritable.
+    fn ensure_audit_initialized(&mut self) -> Result<(), RuntimeError> {
+        if self.audit_initialized {
+            return Ok(());
+        }
+        if self.audit_log_path.is_none() || self.audit_key_path.is_none() {
+            self.audit_initialized = true;
+            return Ok(());
+        }
+        self.load_key_and_verify_log_from_disk(true)
+    }
+
+    fn load_key_and_verify_log_from_disk(
+        &mut self,
+        create_key_if_missing: bool,
+    ) -> Result<(), RuntimeError> {
+        let (Some(key_path), Some(log_path)) = (
+            self.audit_key_path.clone(),
+            self.audit_log_path.clone(),
+        ) else {
+            return Ok(());
+        };
+
+        let key_exists = key_path.exists();
+        let log_exists = log_path.exists();
+
+        if key_exists {
+            if !self.mac_key_overridden {
+                let raw = fs::read(&key_path).map_err(|e| {
+                    RuntimeError::Io(format!("failed to read audit MAC key: {e}"))
+                })?;
+                if raw.len() != 32 {
+                    return Err(RuntimeError::Proto(format!(
+                        "corrupted .audit_key: expected 32 bytes, got {}",
+                        raw.len()
+                    )));
+                }
+                let mut loaded = [0u8; 32];
+                loaded.copy_from_slice(&raw);
+                self.mac_key = loaded;
+            }
+        } else {
+            if log_exists && !self.mac_key_overridden {
+                return Err(RuntimeError::Proto(
+                    "existing agent_audit.jsonl found without .audit_key".into(),
+                ));
+            }
+            if create_key_if_missing && !self.mac_key_overridden {
+                if let Some(parent) = key_path.parent() {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        RuntimeError::Io(format!("failed to create audit directory: {e}"))
+                    })?;
+                }
+                let mut f = open_secure_write_file(&key_path).map_err(|e| {
+                    RuntimeError::Io(format!("failed to create .audit_key: {e}"))
+                })?;
+                f.write_all(&self.mac_key).map_err(|e| {
+                    RuntimeError::Io(format!("failed to write .audit_key: {e}"))
+                })?;
+                f.flush().map_err(|e| {
+                    RuntimeError::Io(format!("failed to flush .audit_key: {e}"))
+                })?;
+            }
+        }
+
+        if log_exists {
+            let content = fs::read_to_string(&log_path).map_err(|e| {
+                RuntimeError::Io(format!("failed to read existing agent_audit.jsonl: {e}"))
+            })?;
+            let verified =
+                verify_audit_chain_from(&self.mac_key, &content, 1, AUDIT_GENESIS_PREV_HASH, true)
+                    .map_err(|e| {
+                        RuntimeError::Proto(format!("corrupted on-disk agent_audit.jsonl: {e}"))
+                    })?;
+
+            self.audit_seq = verified.last_seq;
+            self.last_audit_hash = verified.last_hash;
+            self.audit_entries.clear();
+            self.evicted_count = 0;
+            self.window_start_prev_hash = AUDIT_GENESIS_PREV_HASH.to_owned();
+            for entry in verified.entries {
+                self.push_in_memory_entry(entry);
+            }
+        }
+
+        if create_key_if_missing || key_exists || log_exists {
+            self.audit_initialized = true;
+        }
+        Ok(())
+    }
+
+    fn push_in_memory_entry(&mut self, entry: AgentAuditEntry) {
+        if self.audit_entries.len() >= MAX_IN_MEMORY_AUDIT_ENTRIES {
+            if let Some(evicted) = self.audit_entries.pop_front() {
+                self.evicted_count = self.evicted_count.saturating_add(1);
+                self.window_start_prev_hash = evicted.entry_hash_blake3;
+            }
+        }
+        self.audit_entries.push_back(entry);
+    }
+
+    /// Exports all audit entries as newline-delimited JSON (`agent_audit.jsonl`).
+    ///
+    /// When `audit_log_path` exists on disk, reads and returns the complete on-disk JSONL file
+    /// (preserving all entries even past the 8,192 in-memory window). Otherwise serializes the
+    /// in-memory `VecDeque`.
     pub fn export_audit_jsonl(&self) -> Result<String, RuntimeError> {
+        if let Some(ref path) = self.audit_log_path {
+            if path.exists() {
+                return fs::read_to_string(path).map_err(|e| {
+                    RuntimeError::Io(format!("failed to read agent_audit.jsonl: {e}"))
+                });
+            }
+        }
         let mut out = String::new();
         for entry in &self.audit_entries {
             let line =
@@ -444,9 +696,46 @@ impl AgentGate {
         Ok(out)
     }
 
-    /// Verifies a JSONL audit log using this gate's Keyed-BLAKE3 MAC key.
+    /// Verifies a JSONL audit log using this gate's Keyed-BLAKE3 MAC key AND checks that the
+    /// verified chain tail `(last_seq, last_hash)` matches `(self.audit_seq, self.last_audit_hash)`
+    /// whenever `self.audit_seq > 0` (immediately detecting tail truncation and full deletion).
     pub fn verify_audit_jsonl(&self, entries_jsonl: &str) -> Result<usize, AuditVerifyError> {
-        verify_audit_chain(&self.mac_key, entries_jsonl)
+        let (start_seq, start_prev) = if self.audit_log_path.is_none() && self.evicted_count > 0 {
+            let first_seq = entries_jsonl
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .and_then(|l| serde_json::from_str::<AgentAuditEntry>(l).ok())
+                .map(|e| e.seq);
+            if first_seq == Some(self.evicted_count.saturating_add(1)) {
+                (
+                    self.evicted_count.saturating_add(1),
+                    self.window_start_prev_hash.as_str(),
+                )
+            } else {
+                (1, AUDIT_GENESIS_PREV_HASH)
+            }
+        } else {
+            (1, AUDIT_GENESIS_PREV_HASH)
+        };
+
+        let tail =
+            verify_audit_chain_from(&self.mac_key, entries_jsonl, start_seq, start_prev, false)?;
+
+        if self.audit_seq > 0
+            && (tail.count == 0
+                || tail.last_seq != self.audit_seq
+                || !ct_eq_str(&tail.last_hash, &self.last_audit_hash))
+        {
+            return Err(AuditVerifyError::TailMismatch {
+                expected_seq: self.audit_seq,
+                actual_seq: tail.last_seq,
+                expected_hash: self.last_audit_hash.clone(),
+                actual_hash: tail.last_hash,
+            });
+        }
+
+        Ok(tail.count)
     }
 
     /// Updates `AgentAuthLevel`, enforcing zero-trust escalation guard:
@@ -483,19 +772,21 @@ impl AgentGate {
         }
 
         let prev_level = self.auth_level;
-        self.auth_level = new_level;
-
         let mut action = PreemptionAction::None;
+
         match new_level {
             AgentAuthLevel::Off => {
+                self.auth_level = AgentAuthLevel::Off;
                 if let Some(lease) = self.active_lease.take() {
                     action = PreemptionAction::SweepAgentOnly {
                         lease_id: lease.lease_id,
                         source_host_id: lease.source_host_id.clone(),
                         actor: lease.actor,
                     };
-                    self.record_audit(
-                        &self.active_agent_id.clone(),
+                    let agent_id = self.active_agent_id.clone();
+                    // Best-effort audit when turning Off so revocation can never be blocked by disk full.
+                    let _ = self.record_audit(
+                        &agent_id,
                         lease.actor.short_id,
                         lease.source_host_id.as_str(),
                         lease.target_host_id.as_str(),
@@ -509,16 +800,8 @@ impl AgentGate {
                 self.intent_action_count = 0;
             }
             AgentAuthLevel::ObserveOnly => {
-                if let Some(ref mut lease) = self.active_lease {
-                    if lease.state == AgentSessionState::Active {
-                        lease.state = AgentSessionState::ObserveOnly;
-                        action = PreemptionAction::SweepAgentOnly {
-                            lease_id: lease.lease_id,
-                            source_host_id: lease.source_host_id.clone(),
-                            actor: lease.actor,
-                        };
-                    }
-                }
+                // Fail-closed: load/verify existing audit chain & persist key BEFORE enabling auth!
+                self.ensure_audit_initialized()?;
                 if prev_level != new_level {
                     let local_id = self.local_host_id.as_str().to_owned();
                     self.record_audit(
@@ -529,10 +812,23 @@ impl AgentGate {
                         "auth_level.set_observe_only",
                         &format!("prev={prev_level:?};mono={now_mono_us}"),
                         "allowed",
-                    );
+                    )?;
+                }
+                self.auth_level = AgentAuthLevel::ObserveOnly;
+                if let Some(ref mut lease) = self.active_lease {
+                    if lease.state == AgentSessionState::Active {
+                        lease.state = AgentSessionState::ObserveOnly;
+                        action = PreemptionAction::SweepAgentOnly {
+                            lease_id: lease.lease_id,
+                            source_host_id: lease.source_host_id.clone(),
+                            actor: lease.actor,
+                        };
+                    }
                 }
             }
             AgentAuthLevel::Interactive => {
+                // Fail-closed: load/verify existing audit chain & persist key BEFORE enabling auth!
+                self.ensure_audit_initialized()?;
                 if prev_level != new_level {
                     let local_id = self.local_host_id.as_str().to_owned();
                     self.record_audit(
@@ -543,8 +839,9 @@ impl AgentGate {
                         "auth_level.set_interactive",
                         &format!("prev={prev_level:?};mono={now_mono_us}"),
                         "allowed",
-                    );
+                    )?;
                 }
+                self.auth_level = AgentAuthLevel::Interactive;
             }
         }
 
@@ -552,6 +849,9 @@ impl AgentGate {
     }
 
     /// Grants a new AI Agent lease (requires `LocalUi` + `user_confirmed` and compatible `auth_level`).
+    ///
+    /// When `req.actor_short_id` is omitted or `0`, allocates a non-predictable 64-bit random token
+    /// via OS CSPRNG (`getrandom`).
     pub fn grant_lease(
         &mut self,
         origin: MdIntentOrigin,
@@ -575,10 +875,22 @@ impl AgentGate {
             ));
         }
         if req.interactive && self.sensitive_boundary.is_sensitive() {
+            let local_id = self.local_host_id.as_str().to_owned();
+            let _ = self.record_audit(
+                "local-ui",
+                0,
+                &local_id,
+                &local_id,
+                "lease.grant_denied",
+                &format!("boundary={}", self.sensitive_boundary.as_str()),
+                "denied_sensitive_boundary",
+            );
             return Err(RuntimeError::PermissionDenied(
                 "cannot activate interactive AI Agent lease during active sensitive boundary",
             ));
         }
+
+        self.ensure_audit_initialized()?;
 
         let source_host_id = match req.source_host_id.as_deref() {
             Some(s) if !s.is_empty() => HostId::parse(s)
@@ -591,32 +903,14 @@ impl AgentGate {
             _ => self.local_host_id.clone(),
         };
 
-        let lease_id = match req.lease_id.filter(|&id| id != 0) {
-            Some(id) => {
-                if id >= self.next_lease_id {
-                    self.next_lease_id = id.saturating_add(1);
-                }
-                id
-            }
-            None => {
-                let id = self.next_lease_id;
-                self.next_lease_id = self.next_lease_id.saturating_add(1);
-                id
-            }
+        let (lease_id, next_lease_id) = match req.lease_id.filter(|&id| id != 0) {
+            Some(id) => (id, self.next_lease_id.max(id.saturating_add(1))),
+            None => (self.next_lease_id, self.next_lease_id.saturating_add(1)),
         };
 
         let actor_short_id = match req.actor_short_id.filter(|&id| id != 0) {
-            Some(id) => {
-                if id >= self.next_actor_short_id {
-                    self.next_actor_short_id = id.saturating_add(1);
-                }
-                id
-            }
-            None => {
-                let id = self.next_actor_short_id;
-                self.next_actor_short_id = self.next_actor_short_id.saturating_add(1);
-                id
-            }
+            Some(id) => id,
+            None => generate_random_nonzero_u64()?,
         };
 
         let agent_name = if req.agent_name.trim().is_empty() {
@@ -630,6 +924,27 @@ impl AgentGate {
             req.agent_id
         };
 
+        let state = if req.interactive {
+            AgentSessionState::Active
+        } else {
+            AgentSessionState::ObserveOnly
+        };
+
+        // Fail-closed: persist audit entry BEFORE installing the lease!
+        self.record_audit(
+            &agent_id,
+            actor_short_id,
+            source_host_id.as_str(),
+            target_host_id.as_str(),
+            "lease.granted",
+            &format!(
+                "lease_id={lease_id};state={state:?};display={}",
+                req.target_display_key
+            ),
+            "allowed",
+        )?;
+
+        self.next_lease_id = next_lease_id;
         let prev_sweep = self
             .active_lease
             .take()
@@ -640,38 +955,20 @@ impl AgentGate {
             })
             .unwrap_or(PreemptionAction::None);
 
-        let state = if req.interactive {
-            AgentSessionState::Active
-        } else {
-            AgentSessionState::ObserveOnly
-        };
         let lease = AgentControlLease {
             lease_id,
             actor: ActorId::ai_agent(actor_short_id, &agent_name),
-            source_host_id: source_host_id.clone(),
-            target_host_id: target_host_id.clone(),
+            source_host_id,
+            target_host_id,
             target_display_key: req.target_display_key,
             state,
             expires_mono_us: now_mono_us.saturating_add(AGENT_LEASE_TTL_US),
             action_count: 0,
         };
 
-        self.active_agent_id = agent_id.clone();
+        self.active_agent_id = agent_id;
         self.active_agent_name = agent_name;
         self.active_lease = Some(lease.clone());
-
-        self.record_audit(
-            &agent_id,
-            actor_short_id,
-            source_host_id.as_str(),
-            target_host_id.as_str(),
-            "lease.granted",
-            &format!(
-                "lease_id={lease_id};state={state:?};display={}",
-                lease.target_display_key
-            ),
-            "allowed",
-        );
 
         Ok((lease, prev_sweep))
     }
@@ -692,7 +989,7 @@ impl AgentGate {
         let actor = lease.actor;
         let agent_id = self.active_agent_id.clone();
 
-        self.record_audit(
+        let _ = self.record_audit(
             &agent_id,
             actor.short_id,
             source_host_id.as_str(),
@@ -714,7 +1011,9 @@ impl AgentGate {
     }
 
     /// Resumes an AI Agent lease from `PausedByHuman` / `AwaitingConfirm` / `ObserveOnly`,
-    /// strictly requiring `LocalUi` + `MD_INTENT_FLAG_USER_CONFIRMED` and `AgentAuthLevel::Interactive`.
+    /// strictly requiring `LocalUi` + `MD_INTENT_FLAG_USER_CONFIRMED`,
+    /// `AgentAuthLevel::Interactive`, AND `!self.sensitive_boundary.is_sensitive()`
+    /// (the OS must explicitly emit `SensitiveBoundaryKind::Cleared` first).
     pub fn resume_session(
         &mut self,
         origin: MdIntentOrigin,
@@ -731,27 +1030,55 @@ impl AgentGate {
                 "cannot resume AI Agent session unless AgentAuthLevel::Interactive",
             ));
         }
-        if let Some(ref mut lease) = self.active_lease {
-            // Explicit local human confirmation clears any previous sensitive-boundary hold.
-            self.sensitive_boundary = SensitiveBoundaryKind::Cleared;
-            lease.state = AgentSessionState::Active;
-            lease.expires_mono_us = now_mono_us.saturating_add(AGENT_LEASE_TTL_US);
-            let out = lease.clone();
-            let agent_id = self.active_agent_id.clone();
-            self.record_audit(
+        if self.sensitive_boundary.is_sensitive() {
+            let agent_id = self.effective_agent_id();
+            let actor_id = self.effective_actor_id();
+            let src = self.effective_source_host().to_owned();
+            let dst = self.effective_target_host().to_owned();
+            let boundary_name = self.sensitive_boundary.as_str();
+            let _ = self.record_audit(
                 &agent_id,
-                out.actor.short_id,
-                out.source_host_id.as_str(),
-                out.target_host_id.as_str(),
-                "lease.resumed",
-                &format!("lease_id={}", out.lease_id),
-                "allowed",
+                actor_id,
+                &src,
+                &dst,
+                "lease.resume_denied",
+                &format!("boundary={boundary_name};mono={now_mono_us}"),
+                "denied_sensitive_boundary",
             );
-            return Ok(out);
+            return Err(RuntimeError::PermissionDenied(
+                "cannot resume AI Agent session while sensitive security boundary is active",
+            ));
         }
 
-        // If no lease exists yet under Interactive + LocalUi + user_confirmed, grant a default active lease.
-        self.sensitive_boundary = SensitiveBoundaryKind::Cleared;
+        if let Some(existing) = self.active_lease.as_ref() {
+            let lease_id = existing.lease_id;
+            let actor_short = existing.actor.short_id;
+            let src = existing.source_host_id.as_str().to_owned();
+            let dst = existing.target_host_id.as_str().to_owned();
+            let agent_id = self.active_agent_id.clone();
+
+            // Fail-closed: record audit BEFORE reactivating lease!
+            self.record_audit(
+                &agent_id,
+                actor_short,
+                &src,
+                &dst,
+                "lease.resumed",
+                &format!("lease_id={lease_id}"),
+                "allowed",
+            )?;
+
+            let lease = self
+                .active_lease
+                .as_mut()
+                .expect("active_lease checked above");
+            lease.state = AgentSessionState::Active;
+            lease.expires_mono_us = now_mono_us.saturating_add(AGENT_LEASE_TTL_US);
+            return Ok(lease.clone());
+        }
+
+        // If no lease exists yet under Interactive + LocalUi + user_confirmed + Cleared boundary,
+        // grant a default active lease.
         let (lease, _) = self.grant_lease(
             origin,
             user_confirmed,
@@ -782,7 +1109,7 @@ impl AgentGate {
         self.active_agent_id.clear();
         self.active_agent_name.clear();
         self.intent_action_count = 0;
-        self.record_audit(
+        let _ = self.record_audit(
             &agent_id,
             lease.actor.short_id,
             lease.source_host_id.as_str(),
@@ -825,7 +1152,7 @@ impl AgentGate {
         let actor = lease.actor;
         let agent_id = self.active_agent_id.clone();
 
-        self.record_audit(
+        let _ = self.record_audit(
             &agent_id,
             actor.short_id,
             source_host_id.as_str(),
@@ -842,8 +1169,11 @@ impl AgentGate {
         }
     }
 
-    /// Handles OS sensitive boundary transitions (Winlogon, UAC, ScreenSaver, SessionLocked,
-    /// PasswordField, SecureEventInput, AxSecureTextField, or Cleared).
+    /// Handles OS sensitive boundary transitions (`Winlogon`, `ScreenSaver`, `SessionLocked`,
+    /// `PasswordField`, `SecureEventInput`, `AxSecureTextField`, or `Cleared`).
+    ///
+    /// Any non-`Cleared` signal transitions `Active`, `ObserveOnly`, AND `PausedByHuman` leases
+    /// into `AwaitingConfirm`, appends an audit entry, and emits `SweepAgentOnly`.
     pub fn on_sensitive_boundary(
         &mut self,
         kind: SensitiveBoundaryKind,
@@ -862,7 +1192,9 @@ impl AgentGate {
         };
         if !matches!(
             lease.state,
-            AgentSessionState::Active | AgentSessionState::ObserveOnly
+            AgentSessionState::Active
+                | AgentSessionState::ObserveOnly
+                | AgentSessionState::PausedByHuman
         ) {
             return PreemptionAction::None;
         }
@@ -873,7 +1205,7 @@ impl AgentGate {
         let actor = lease.actor;
         let agent_id = self.active_agent_id.clone();
 
-        self.record_audit(
+        let _ = self.record_audit(
             &agent_id,
             actor.short_id,
             source_host_id.as_str(),
@@ -910,7 +1242,7 @@ impl AgentGate {
         let agent_id = self.active_agent_id.clone();
         self.active_agent_id.clear();
         self.active_agent_name.clear();
-        self.record_audit(
+        let _ = self.record_audit(
             &agent_id,
             lease.actor.short_id,
             lease.source_host_id.as_str(),
@@ -926,25 +1258,67 @@ impl AgentGate {
         }
     }
 
+    /// Records a denied control-plane intent from `AiAgent` (e.g. blocked by the per-intent
+    /// origin matrix) without failing on `Off` mode.
+    pub fn record_denied_agent_intent(&mut self, action_kind: &str, detail: &str, outcome: &str) {
+        if self.is_fast_path_off() {
+            return;
+        }
+        let agent_id = self.effective_agent_id();
+        let actor_id = self.effective_actor_id();
+        let src = self.effective_source_host().to_owned();
+        let dst = self.local_host_id.as_str().to_owned();
+        let _ = self.record_audit(&agent_id, actor_id, &src, &dst, action_kind, detail, outcome);
+    }
+
     /// Authorizes a control-plane intent coming from `MdIntentOrigin::AiAgent`.
+    ///
+    /// Strictly requires:
+    /// - `self.auth_level != AgentAuthLevel::Off` (and `Interactive` for mutating intents)
+    /// - `!self.sensitive_boundary.is_sensitive()`
+    /// - `Some(lease)` with `lease.state == AgentSessionState::Active` and `now_mono_us < lease.expires_mono_us`
+    ///
+    /// Appends a Keyed-BLAKE3 audit record on EVERY permitted and denied intent (except fast-path `Off`),
+    /// failing closed if audit persistence fails.
     pub fn authorize_agent_intent(
         &mut self,
         is_read_only: bool,
         action_kind: &str,
         now_mono_us: i64,
     ) -> Result<(), RuntimeError> {
-        if self.auth_level == AgentAuthLevel::Off {
+        if self.is_fast_path_off() || self.auth_level == AgentAuthLevel::Off {
             return Err(RuntimeError::PermissionDenied(
                 "AI Agent intents rejected while AgentAuthLevel::Off",
             ));
         }
+
         let _ = self.tick(now_mono_us);
+
+        if self.sensitive_boundary.is_sensitive() {
+            let agent_id = self.effective_agent_id();
+            let actor_id = self.effective_actor_id();
+            let src = self.effective_source_host().to_owned();
+            let dst = self.local_host_id.as_str().to_owned();
+            let _ = self.record_audit(
+                &agent_id,
+                actor_id,
+                &src,
+                &dst,
+                action_kind,
+                "control_intent",
+                "denied_sensitive_boundary",
+            );
+            return Err(RuntimeError::PermissionDenied(
+                "AI Agent intent blocked while sensitive security boundary is active",
+            ));
+        }
+
         if self.auth_level == AgentAuthLevel::ObserveOnly && !is_read_only {
             let agent_id = self.effective_agent_id();
             let actor_id = self.effective_actor_id();
             let src = self.effective_source_host().to_owned();
             let dst = self.local_host_id.as_str().to_owned();
-            self.record_audit(
+            let _ = self.record_audit(
                 &agent_id,
                 actor_id,
                 &src,
@@ -957,18 +1331,51 @@ impl AgentGate {
                 "mutating AI Agent intent rejected in ObserveOnly mode",
             ));
         }
-        let inactive_lease_audit = self.active_lease.as_ref().and_then(|lease| {
-            (!is_read_only && lease.state != AgentSessionState::Active).then(|| {
-                (
-                    self.effective_agent_id(),
-                    lease.actor.short_id,
-                    lease.source_host_id.as_str().to_owned(),
-                    lease.target_host_id.as_str().to_owned(),
-                )
-            })
-        });
-        if let Some((agent_id, actor_id, src, dst)) = inactive_lease_audit {
-            self.record_audit(
+
+        let Some(lease_snapshot) = self.active_lease.as_ref().map(|l| {
+            (
+                l.state,
+                l.expires_mono_us,
+                l.actor.short_id,
+                l.source_host_id.as_str().to_owned(),
+                l.target_host_id.as_str().to_owned(),
+            )
+        }) else {
+            let local_id = self.local_host_id.as_str().to_owned();
+            let _ = self.record_audit(
+                "unknown-agent",
+                0,
+                &local_id,
+                &local_id,
+                action_kind,
+                "control_intent",
+                "denied_no_active_lease",
+            );
+            return Err(RuntimeError::PermissionDenied(
+                "no active AI Agent control lease",
+            ));
+        };
+
+        let (state, expires_mono_us, actor_id, src, dst) = lease_snapshot;
+        let agent_id = self.effective_agent_id();
+
+        if now_mono_us >= expires_mono_us {
+            let _ = self.record_audit(
+                &agent_id,
+                actor_id,
+                &src,
+                &dst,
+                action_kind,
+                "control_intent",
+                "denied_lease_expired",
+            );
+            return Err(RuntimeError::PermissionDenied(
+                "AI Agent control lease expired",
+            ));
+        }
+
+        if state != AgentSessionState::Active {
+            let _ = self.record_audit(
                 &agent_id,
                 actor_id,
                 &src,
@@ -978,25 +1385,101 @@ impl AgentGate {
                 "denied_lease_not_active",
             );
             return Err(RuntimeError::PermissionDenied(
-                "AI Agent lease is paused or awaiting confirmation",
+                "AI Agent lease is not in Active state",
             ));
         }
+
+        // Fail-closed: record audit BEFORE permitting intent execution!
+        self.record_audit(
+            &agent_id,
+            actor_id,
+            &src,
+            &dst,
+            action_kind,
+            "control_intent",
+            "allowed",
+        )?;
+
         if let Some(ref mut lease) = self.active_lease {
             lease.action_count = lease.action_count.saturating_add(1);
             lease.expires_mono_us = now_mono_us.saturating_add(AGENT_LEASE_TTL_US);
-        } else {
-            self.intent_action_count = self.intent_action_count.saturating_add(1);
         }
         self.last_action_mono_us = now_mono_us;
         Ok(())
     }
 
-    /// Authorizes a single AI Agent input injection event, refreshing heartbeat TTL on success
-    /// and appending a Keyed-BLAKE3 audit record for both allowed and denied attempts (except
-    /// when `auth_level == Off` with no lease, which exits with zero alloc / zero I/O).
+    /// Authorizes a single AI Agent input injection event with an explicit non-zero `lease_id`
+    /// and authenticated `actual_source_host`.
+    ///
+    /// Rejects `lease_id == 0` and any `*actual_source_host != lease.source_host_id` with
+    /// `RuntimeError::PermissionDenied` (recording `actual_source_host` in the audit trail).
     pub fn authorize_agent_input(
         &mut self,
+        actual_source_host: &HostId,
         lease_id: u64,
+        actor_short_id: u64,
+        action_kind: &str,
+        target_desc: &str,
+        now_mono_us: i64,
+    ) -> Result<(ActorId, HostId), RuntimeError> {
+        if self.is_fast_path_off() {
+            return Err(RuntimeError::PermissionDenied(
+                "AI Agent input rejected while AgentAuthLevel::Off",
+            ));
+        }
+        if lease_id == 0 {
+            let agent_id = self.effective_agent_id();
+            let dst = self.local_host_id.as_str().to_owned();
+            let _ = self.record_audit(
+                &agent_id,
+                actor_short_id,
+                actual_source_host.as_str(),
+                &dst,
+                action_kind,
+                target_desc,
+                "denied_zero_lease_id",
+            );
+            return Err(RuntimeError::PermissionDenied(
+                "AI Agent lease_id must be non-zero",
+            ));
+        }
+        self.authorize_agent_input_inner(
+            actual_source_host,
+            Some(lease_id),
+            actor_short_id,
+            action_kind,
+            target_desc,
+            now_mono_us,
+        )
+    }
+
+    /// Authorizes an AI Agent input batch arriving over the `0x32` wire protocol (`FLAG_HAS_ACTOR_EXT`),
+    /// where only `(actual_source_host, actor_short_id)` are carried on the wire.
+    ///
+    /// ONLY infers the active lease when `*actual_source_host == lease.source_host_id` AND
+    /// `actor_short_id != 0 && actor_short_id == lease.actor.short_id`.
+    pub fn authorize_remote_wire_agent_input(
+        &mut self,
+        actual_source_host: &HostId,
+        actor_short_id: u64,
+        action_kind: &str,
+        target_desc: &str,
+        now_mono_us: i64,
+    ) -> Result<(ActorId, HostId), RuntimeError> {
+        self.authorize_agent_input_inner(
+            actual_source_host,
+            None,
+            actor_short_id,
+            action_kind,
+            target_desc,
+            now_mono_us,
+        )
+    }
+
+    fn authorize_agent_input_inner(
+        &mut self,
+        actual_source_host: &HostId,
+        required_lease_id: Option<u64>,
         actor_short_id: u64,
         action_kind: &str,
         target_desc: &str,
@@ -1018,15 +1501,16 @@ impl AgentGate {
             ));
         }
 
+        let actual_src_str = actual_source_host.as_str().to_owned();
+        let local_dst_str = self.local_host_id.as_str().to_owned();
+
         if self.auth_level == AgentAuthLevel::ObserveOnly {
             let agent_id = self.effective_agent_id();
-            let src = self.effective_source_host().to_owned();
-            let dst = self.local_host_id.as_str().to_owned();
-            self.record_audit(
+            let _ = self.record_audit(
                 &agent_id,
                 actor_short_id,
-                &src,
-                &dst,
+                &actual_src_str,
+                &local_dst_str,
                 action_kind,
                 target_desc,
                 "denied_observe_only",
@@ -1038,13 +1522,11 @@ impl AgentGate {
 
         if self.sensitive_boundary.is_sensitive() {
             let agent_id = self.effective_agent_id();
-            let src = self.effective_source_host().to_owned();
-            let dst = self.local_host_id.as_str().to_owned();
-            self.record_audit(
+            let _ = self.record_audit(
                 &agent_id,
                 actor_short_id,
-                &src,
-                &dst,
+                &actual_src_str,
+                &local_dst_str,
                 action_kind,
                 target_desc,
                 "denied_sensitive_boundary",
@@ -1054,13 +1536,21 @@ impl AgentGate {
             ));
         }
 
-        let Some(ref mut lease) = self.active_lease else {
-            let local_id = self.local_host_id.as_str().to_owned();
-            self.record_audit(
+        let Some(lease_snapshot) = self.active_lease.as_ref().map(|l| {
+            (
+                l.lease_id,
+                l.actor,
+                l.source_host_id.clone(),
+                l.target_host_id.as_str().to_owned(),
+                l.state,
+                l.expires_mono_us,
+            )
+        }) else {
+            let _ = self.record_audit(
                 "unknown-agent",
                 actor_short_id,
-                &local_id,
-                &local_id,
+                &actual_src_str,
+                &local_dst_str,
                 action_kind,
                 target_desc,
                 "denied_no_active_lease",
@@ -1070,17 +1560,35 @@ impl AgentGate {
             ));
         };
 
-        if (lease_id != 0 && lease.lease_id != lease_id)
-            || lease.actor.short_id != actor_short_id
-        {
-            let src = lease.source_host_id.as_str().to_owned();
-            let dst = lease.target_host_id.as_str().to_owned();
-            let agent_id = self.active_agent_id.clone();
-            self.record_audit(
+        let (lease_id, lease_actor, lease_source_host, lease_target_host, lease_state, expires_mono_us) =
+            lease_snapshot;
+        let agent_id = self.effective_agent_id();
+
+        // P0-3: Strictly authenticate actual transport source host against the active lease!
+        if *actual_source_host != lease_source_host {
+            let _ = self.record_audit(
                 &agent_id,
                 actor_short_id,
-                &src,
-                &dst,
+                &actual_src_str,
+                &lease_target_host,
+                action_kind,
+                target_desc,
+                "denied_source_host_mismatch",
+            );
+            return Err(RuntimeError::PermissionDenied(
+                "AI Agent source host does not match active lease",
+            ));
+        }
+
+        if actor_short_id == 0
+            || lease_actor.short_id != actor_short_id
+            || required_lease_id.is_some_and(|req_id| req_id == 0 || lease_id != req_id)
+        {
+            let _ = self.record_audit(
+                &agent_id,
+                actor_short_id,
+                &actual_src_str,
+                &lease_target_host,
                 action_kind,
                 target_desc,
                 "denied_lease_mismatch",
@@ -1090,36 +1598,47 @@ impl AgentGate {
             ));
         }
 
-        match lease.state {
-            AgentSessionState::Active => {
-                lease.action_count = lease.action_count.saturating_add(1);
-                lease.expires_mono_us = now_mono_us.saturating_add(AGENT_LEASE_TTL_US);
-                let actor = lease.actor;
-                let source_host = lease.source_host_id.clone();
-                let target_host = lease.target_host_id.as_str().to_owned();
-                let agent_id = self.active_agent_id.clone();
-                self.last_action_mono_us = now_mono_us;
+        if now_mono_us >= expires_mono_us {
+            let _ = self.record_audit(
+                &agent_id,
+                actor_short_id,
+                &actual_src_str,
+                &lease_target_host,
+                action_kind,
+                target_desc,
+                "denied_lease_expired",
+            );
+            return Err(RuntimeError::PermissionDenied(
+                "AI Agent lease expired",
+            ));
+        }
 
+        match lease_state {
+            AgentSessionState::Active => {
+                // Fail-closed: persist audit entry BEFORE permitting AI input execution!
                 self.record_audit(
                     &agent_id,
-                    actor.short_id,
-                    source_host.as_str(),
-                    &target_host,
+                    lease_actor.short_id,
+                    &actual_src_str,
+                    &lease_target_host,
                     action_kind,
                     target_desc,
                     "allowed",
-                );
-                Ok((actor, source_host))
+                )?;
+
+                if let Some(ref mut lease) = self.active_lease {
+                    lease.action_count = lease.action_count.saturating_add(1);
+                    lease.expires_mono_us = now_mono_us.saturating_add(AGENT_LEASE_TTL_US);
+                }
+                self.last_action_mono_us = now_mono_us;
+                Ok((lease_actor, lease_source_host))
             }
             AgentSessionState::PausedByHuman => {
-                let src = lease.source_host_id.as_str().to_owned();
-                let dst = lease.target_host_id.as_str().to_owned();
-                let agent_id = self.active_agent_id.clone();
-                self.record_audit(
+                let _ = self.record_audit(
                     &agent_id,
                     actor_short_id,
-                    &src,
-                    &dst,
+                    &actual_src_str,
+                    &lease_target_host,
                     action_kind,
                     target_desc,
                     "denied_paused_by_human",
@@ -1129,14 +1648,11 @@ impl AgentGate {
                 ))
             }
             AgentSessionState::AwaitingConfirm => {
-                let src = lease.source_host_id.as_str().to_owned();
-                let dst = lease.target_host_id.as_str().to_owned();
-                let agent_id = self.active_agent_id.clone();
-                self.record_audit(
+                let _ = self.record_audit(
                     &agent_id,
                     actor_short_id,
-                    &src,
-                    &dst,
+                    &actual_src_str,
+                    &lease_target_host,
                     action_kind,
                     target_desc,
                     "denied_awaiting_confirm",
@@ -1146,14 +1662,11 @@ impl AgentGate {
                 ))
             }
             AgentSessionState::ObserveOnly | AgentSessionState::Idle => {
-                let src = lease.source_host_id.as_str().to_owned();
-                let dst = lease.target_host_id.as_str().to_owned();
-                let agent_id = self.active_agent_id.clone();
-                self.record_audit(
+                let _ = self.record_audit(
                     &agent_id,
                     actor_short_id,
-                    &src,
-                    &dst,
+                    &actual_src_str,
+                    &lease_target_host,
                     action_kind,
                     target_desc,
                     "denied_inactive_lease",
@@ -1198,15 +1711,19 @@ impl AgentGate {
     }
 
     fn effective_actor_id(&self) -> u64 {
-        self.active_lease
-            .as_ref()
-            .map_or(0, |l| l.actor.short_id)
+        self.active_lease.as_ref().map_or(0, |l| l.actor.short_id)
     }
 
     fn effective_source_host(&self) -> &str {
         self.active_lease
             .as_ref()
             .map_or(self.local_host_id.as_str(), |l| l.source_host_id.as_str())
+    }
+
+    fn effective_target_host(&self) -> &str {
+        self.active_lease
+            .as_ref()
+            .map_or(self.local_host_id.as_str(), |l| l.target_host_id.as_str())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1219,7 +1736,9 @@ impl AgentGate {
         action_kind: &str,
         target_bounds_or_digest: &str,
         outcome: &str,
-    ) {
+    ) -> Result<(), RuntimeError> {
+        self.ensure_audit_initialized()?;
+
         let seq = self.audit_seq.saturating_add(1);
         let ts_utc_ms = current_utc_ms();
         let prev_hash_blake3 = self.last_audit_hash.clone();
@@ -1251,24 +1770,30 @@ impl AgentGate {
             entry_hash_blake3: entry_hash_blake3.clone(),
         };
 
+        // Fail-closed disk persistence BEFORE mutating in-memory chain state!
+        if let Some(ref path) = self.audit_log_path {
+            let line =
+                serde_json::to_string(&entry).map_err(|e| RuntimeError::Proto(e.to_string()))?;
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    RuntimeError::Io(format!("failed to create audit directory: {e}"))
+                })?;
+            }
+            let mut file = open_secure_append_file(path).map_err(|e| {
+                RuntimeError::Io(format!("failed to open agent_audit.jsonl: {e}"))
+            })?;
+            writeln!(file, "{line}").map_err(|e| {
+                RuntimeError::Io(format!("failed to write agent_audit.jsonl: {e}"))
+            })?;
+            file.flush().map_err(|e| {
+                RuntimeError::Io(format!("failed to flush agent_audit.jsonl: {e}"))
+            })?;
+        }
+
         self.audit_seq = seq;
         self.last_audit_hash = entry_hash_blake3;
-
-        if let Some(ref path) = self.audit_log_path {
-            if let Ok(line) = serde_json::to_string(&entry) {
-                if let Some(parent) = path.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-                    let _ = writeln!(file, "{line}");
-                }
-            }
-        }
-
-        if self.audit_entries.len() >= MAX_IN_MEMORY_AUDIT_ENTRIES {
-            self.audit_entries.remove(0);
-        }
-        self.audit_entries.push(entry);
+        self.push_in_memory_entry(entry);
+        Ok(())
     }
 }
 
@@ -1288,31 +1813,53 @@ mod tests {
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&tmp);
-        let mut gate = AgentGate::new(host, AgentAuthLevel::Off, tmp.to_str().unwrap());
+        let mut gate = AgentGate::new(host.clone(), AgentAuthLevel::Off, tmp.to_str().unwrap());
 
         assert!(gate.is_fast_path_off());
-        assert_eq!(gate.on_human_physical_event(1_000, "mouse_move"), PreemptionAction::None);
+        assert_eq!(
+            gate.on_human_physical_event(1_000, "mouse_move"),
+            PreemptionAction::None
+        );
         assert_eq!(gate.tick(2_000), PreemptionAction::None);
         assert!(matches!(
-            gate.authorize_agent_input(1, 7, "inject_input.click", "x=1", 3_000),
+            gate.authorize_agent_input(&host, 1, 7, "inject_input.click", "x=1", 3_000),
             Err(RuntimeError::PermissionDenied(_))
         ));
         // Zero audit I/O or directory creation in Off mode!
         assert!(!tmp.join("audit").exists());
         assert!(gate.audit_entries().is_empty());
 
+        // MAC key is CSPRNG random: two gates for the same HostId get different keys.
+        let gate2 = AgentGate::new(host, AgentAuthLevel::Off, "");
+        assert_ne!(gate.audit_mac_key(), gate2.audit_mac_key());
+
         // RemotePeer and AiAgent cannot escalate.
         assert!(matches!(
-            gate.set_auth_level(MdIntentOrigin::RemotePeer, true, AgentAuthLevel::Interactive, 4_000),
+            gate.set_auth_level(
+                MdIntentOrigin::RemotePeer,
+                true,
+                AgentAuthLevel::Interactive,
+                4_000
+            ),
             Err(RuntimeError::PermissionDenied(_))
         ));
         assert!(matches!(
-            gate.set_auth_level(MdIntentOrigin::AiAgent, true, AgentAuthLevel::Interactive, 4_000),
+            gate.set_auth_level(
+                MdIntentOrigin::AiAgent,
+                true,
+                AgentAuthLevel::Interactive,
+                4_000
+            ),
             Err(RuntimeError::PermissionDenied(_))
         ));
         // LocalUi without USER_CONFIRMED cannot raise above Off.
         assert!(matches!(
-            gate.set_auth_level(MdIntentOrigin::LocalUi, false, AgentAuthLevel::Interactive, 4_000),
+            gate.set_auth_level(
+                MdIntentOrigin::LocalUi,
+                false,
+                AgentAuthLevel::Interactive,
+                4_000
+            ),
             Err(RuntimeError::PermissionDenied(_))
         ));
     }
@@ -1321,11 +1868,17 @@ mod tests {
     fn full_lifecycle_preemption_sensitive_boundary_and_audit_tamper_detection() {
         let host = test_host("3f2b8c1e-5a7d-4e90-9b3c-6d1f0a2e4b58");
         let target = test_host("a91c07d4-22be-4f6a-8d35-70e1b4c9f263");
+        let host_c = test_host("cccccccc-cccc-4ccc-8ccc-cccccccccccc");
         let mut gate = AgentGate::new(host.clone(), AgentAuthLevel::Off, "");
 
         // Local UI with user confirmation raises to ObserveOnly -> input denied.
-        gate.set_auth_level(MdIntentOrigin::LocalUi, true, AgentAuthLevel::ObserveOnly, 1_000)
-            .unwrap();
+        gate.set_auth_level(
+            MdIntentOrigin::LocalUi,
+            true,
+            AgentAuthLevel::ObserveOnly,
+            1_000,
+        )
+        .unwrap();
         let (obs_lease, _) = gate
             .grant_lease(
                 MdIntentOrigin::LocalUi,
@@ -1345,13 +1898,18 @@ mod tests {
             .unwrap();
         assert_eq!(obs_lease.state, AgentSessionState::ObserveOnly);
         assert!(matches!(
-            gate.authorize_agent_input(10, 7, "inject_input.click", "x=10", 1_200),
+            gate.authorize_agent_input(&host, 10, 7, "inject_input.click", "x=10", 1_200),
             Err(RuntimeError::PermissionDenied(_))
         ));
 
         // Upgrade to Interactive and grant active lease.
-        gate.set_auth_level(MdIntentOrigin::LocalUi, true, AgentAuthLevel::Interactive, 2_000)
-            .unwrap();
+        gate.set_auth_level(
+            MdIntentOrigin::LocalUi,
+            true,
+            AgentAuthLevel::Interactive,
+            2_000,
+        )
+        .unwrap();
         let (lease, _) = gate
             .grant_lease(
                 MdIntentOrigin::LocalUi,
@@ -1371,9 +1929,23 @@ mod tests {
             .unwrap();
         assert_eq!(lease.state, AgentSessionState::Active);
 
+        // P0-3: lease_id == 0 rejected; Host C spoofing rejected with Host C recorded in audit!
+        assert!(matches!(
+            gate.authorize_agent_input(&host, 0, 7, "inject_input.click", "x=0", 2_200),
+            Err(RuntimeError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            gate.authorize_agent_input(&host_c, 11, 7, "inject_input.click", "x=99", 2_300),
+            Err(RuntimeError::PermissionDenied(_))
+        ));
+        assert_eq!(
+            gate.audit_entries().back().unwrap().source_host_id,
+            host_c.as_str()
+        );
+
         // Authorized input succeeds.
         let (actor, _) = gate
-            .authorize_agent_input(11, 7, "inject_input.mouse_click", "x=642,y=418", 2_500)
+            .authorize_agent_input(&host, 11, 7, "inject_input.mouse_click", "x=642,y=418", 2_500)
             .unwrap();
         assert_eq!(actor.short_id, 7);
         assert_eq!(gate.snapshot_section().action_count, 1);
@@ -1390,7 +1962,7 @@ mod tests {
         );
         // Subsequent AI input rejected until explicit LocalUi + USER_CONFIRMED resume.
         assert!(matches!(
-            gate.authorize_agent_input(11, 7, "inject_input.key", "A", 3_100),
+            gate.authorize_agent_input(&host, 11, 7, "inject_input.key", "A", 3_100),
             Err(RuntimeError::PermissionDenied(_))
         ));
         assert!(matches!(
@@ -1399,7 +1971,10 @@ mod tests {
         ));
         gate.resume_session(MdIntentOrigin::LocalUi, true, 3_300)
             .unwrap();
-        assert_eq!(gate.snapshot_section().state, AgentSessionState::Active as u8);
+        assert_eq!(
+            gate.snapshot_section().state,
+            AgentSessionState::Active as u8
+        );
 
         // Sensitive boundary Winlogon suspends to AwaitingConfirm and sweeps agent keys.
         let sens = gate.on_sensitive_boundary(SensitiveBoundaryKind::Winlogon, "UAC prompt", 4_000);
@@ -1411,8 +1986,14 @@ mod tests {
             gate.snapshot_section().state,
             AgentSessionState::AwaitingConfirm as u8
         );
+        // P0-4: resume_session MUST refuse while Winlogon is active!
         assert!(matches!(
-            gate.authorize_agent_input(11, 7, "inject_input.key", "Enter", 4_100),
+            gate.resume_session(MdIntentOrigin::LocalUi, true, 4_050),
+            Err(RuntimeError::PermissionDenied(_))
+        ));
+        assert_eq!(gate.sensitive_boundary(), SensitiveBoundaryKind::Winlogon);
+        assert!(matches!(
+            gate.authorize_agent_input(&host, 11, 7, "inject_input.key", "Enter", 4_100),
             Err(RuntimeError::PermissionDenied(_))
         ));
 
@@ -1426,8 +2007,20 @@ mod tests {
 
         // Export and verify Keyed-BLAKE3 audit chain.
         let jsonl = gate.export_audit_jsonl().unwrap();
-        let count = verify_audit_chain(gate.audit_mac_key(), &jsonl).unwrap();
-        assert!(count >= 8);
+        let count = gate.verify_audit_jsonl(&jsonl).unwrap();
+        assert!(count >= 10);
+
+        // P1-7: Tail truncation (N - 1 lines) and empty file deletion ("") MUST be caught!
+        let lines: Vec<&str> = jsonl.lines().collect();
+        let truncated_tail = format!("{}\n", lines[..lines.len() - 1].join("\n"));
+        assert!(matches!(
+            gate.verify_audit_jsonl(&truncated_tail),
+            Err(AuditVerifyError::TailMismatch { .. })
+        ));
+        assert!(matches!(
+            gate.verify_audit_jsonl(""),
+            Err(AuditVerifyError::TailMismatch { .. })
+        ));
 
         // Tamper detection: modified field, deleted line, reordered line, wrong key.
         let tampered_field = jsonl.replace("x=642,y=418", "x=642,y=419");
@@ -1436,7 +2029,6 @@ mod tests {
             Err(AuditVerifyError::MacMismatch { .. })
         ));
 
-        let lines: Vec<&str> = jsonl.lines().collect();
         let deleted_line = format!("{}\n", [&lines[0..2], &lines[3..]].concat().join("\n"));
         assert!(matches!(
             verify_audit_chain(gate.audit_mac_key(), &deleted_line),
@@ -1456,5 +2048,142 @@ mod tests {
             verify_audit_chain(&wrong_key, &jsonl),
             Err(AuditVerifyError::MacMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn restart_continuity_random_actor_id_and_corrupted_disk_fail_closed() {
+        let host = test_host("3f2b8c1e-5a7d-4e90-9b3c-6d1f0a2e4b58");
+        let tmp = std::env::temp_dir().join(format!(
+            "midisplay_agent_gate_restart_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let dir = tmp.to_str().unwrap();
+
+        let (key1, seq1, actor1, actor2) = {
+            let mut gate = AgentGate::new(host.clone(), AgentAuthLevel::Off, dir);
+            gate.set_auth_level(
+                MdIntentOrigin::LocalUi,
+                true,
+                AgentAuthLevel::Interactive,
+                1_000,
+            )
+            .unwrap();
+            let (l1, _) = gate
+                .grant_lease(
+                    MdIntentOrigin::LocalUi,
+                    true,
+                    GrantAgentLeaseRequest {
+                        lease_id: None,
+                        actor_short_id: None,
+                        agent_id: "a1".into(),
+                        agent_name: "A1".into(),
+                        source_host_id: None,
+                        target_host_id: None,
+                        target_display_key: String::new(),
+                        interactive: true,
+                    },
+                    1_100,
+                )
+                .unwrap();
+            let (l2, _) = gate
+                .grant_lease(
+                    MdIntentOrigin::LocalUi,
+                    true,
+                    GrantAgentLeaseRequest {
+                        lease_id: None,
+                        actor_short_id: None,
+                        agent_id: "a2".into(),
+                        agent_name: "A2".into(),
+                        source_host_id: None,
+                        target_host_id: None,
+                        target_display_key: String::new(),
+                        interactive: true,
+                    },
+                    1_200,
+                )
+                .unwrap();
+            assert_ne!(l1.actor.short_id, 0);
+            assert_ne!(l2.actor.short_id, 0);
+            assert_ne!(l1.actor.short_id, l2.actor.short_id);
+            assert!(
+                l1.actor.short_id > 10 || l2.actor.short_id > 10,
+                "random CSPRNG actor_short_id must not be sequential 1, 2"
+            );
+            (*gate.audit_mac_key(), gate.audit_seq(), l1.actor.short_id, l2.actor.short_id)
+        };
+        assert_ne!(actor1, actor2);
+
+        // Re-open on same data_dir: resumes key & seq seamlessly!
+        {
+            let mut gate2 = AgentGate::new(host.clone(), AgentAuthLevel::Off, dir);
+            gate2
+                .set_auth_level(
+                    MdIntentOrigin::LocalUi,
+                    true,
+                    AgentAuthLevel::Interactive,
+                    2_000,
+                )
+                .unwrap();
+            assert_eq!(*gate2.audit_mac_key(), key1);
+            assert_eq!(gate2.audit_seq(), seq1 + 1);
+            let jsonl = gate2.export_audit_jsonl().unwrap();
+            assert_eq!(gate2.verify_audit_jsonl(&jsonl).unwrap(), (seq1 + 1) as usize);
+        }
+
+        // Corrupt on-disk agent_audit.jsonl -> re-open MUST fail closed and block Interactive!
+        let log_path = tmp.join("audit").join("agent_audit.jsonl");
+        let corrupted = fs::read_to_string(&log_path)
+            .unwrap()
+            .replace("auth_level.set_interactive", "auth_level.tampered");
+        fs::write(&log_path, corrupted).unwrap();
+        {
+            let mut gate3 = AgentGate::new(host, AgentAuthLevel::Off, dir);
+            assert!(matches!(
+                gate3.set_auth_level(
+                    MdIntentOrigin::LocalUi,
+                    true,
+                    AgentAuthLevel::Interactive,
+                    3_000,
+                ),
+                Err(RuntimeError::Proto(_))
+            ));
+            assert_eq!(gate3.auth_level(), AgentAuthLevel::Off);
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn record_audit_fail_closed_propagates_io_error_without_authorizing() {
+        let host = test_host("3f2b8c1e-5a7d-4e90-9b3c-6d1f0a2e4b58");
+        let tmp = std::env::temp_dir().join(format!(
+            "midisplay_agent_gate_iofail_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let audit_dir = tmp.join("audit");
+        // Create a directory at `agent_audit.jsonl` so opening it as an append file fails with EISDIR!
+        fs::create_dir_all(audit_dir.join("agent_audit.jsonl")).unwrap();
+        // Pre-create a valid 32-byte `.audit_key` so initialization reaches the file-read/write failure.
+        let mut gate = AgentGate::new(host.clone(), AgentAuthLevel::Off, tmp.to_str().unwrap());
+        let mut f = open_secure_write_file(&audit_dir.join(".audit_key")).unwrap();
+        f.write_all(gate.audit_mac_key()).unwrap();
+        f.flush().unwrap();
+
+        // Attempting to escalate must fail closed (Io error) and stay in Off!
+        assert!(matches!(
+            gate.set_auth_level(
+                MdIntentOrigin::LocalUi,
+                true,
+                AgentAuthLevel::Interactive,
+                1_000,
+            ),
+            Err(RuntimeError::Io(_))
+        ));
+        assert_eq!(gate.auth_level(), AgentAuthLevel::Off);
+        assert_eq!(gate.audit_seq(), 0);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
