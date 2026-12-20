@@ -1,6 +1,6 @@
 # 工程进度
 
-当前状态：**P4b 双端 M3 设备连接（`N01–N08` / `Peer-01`–`03`）、M4 键鼠共享（`K01–K08` / `Peer-04`–`07`）与 M5 剪贴板/文件传输（`C01–C04`、`F01–F08` / `File-01`–`07`）28 项功能全量迁移代码（`bd4a8f7`）、双路 L4 Carbon High 独立审计（Mac 2 P0/5 P1 与 Win 2 P0/4 P1 全部清零 + 5 项 P2 整改）与 macOS 全量单测/通用构建/稳定签名及 Windows 纯 C++20 跨平台单测已达标**，准备落盘集成分支 `feat/ui-refactor` 自动串联 P4c（严禁触碰 `dev`/`main`）；Windows 实机 MSVC/WinUI 3 编译运行（含 `< 15 MiB` 托盘内存）与双机真机协同/KVM/文件传输手测诚实标注为 `未执行（需实机）`。
+当前状态：**P4c 双端 M6 音频路由/混音/HUD（`A01–A15` / `Audio-01`–`09` + D14 同步插槽）与 M7 通用设置/权限/更新/诊断（`S01–S11` / `System-01`–`05`）26 项功能全量迁移代码（`f7a382e`，推进默认批次至 `255`、补齐 100/100 功能项与 63/63 组件全量闭环）、双路 L4 Carbon High 独立审计（Mac `0 P0 / 7 P1 / 4 P2` 与 Win `2 P0 / 5 P1 / 3 P2` 全部清零）与 macOS 全量单测/通用构建/稳定签名及 Windows 全部 5 套纯 C++20 跨平台单测已达标**，准备落盘集成分支 `feat/ui-refactor` 自动串联终局 P5（严禁触碰 `dev`/`main`）；Windows 实机 MSVC/WinUI 3 编译运行（含 `< 15 MiB` 托盘内存）与双端物理音频/媒体键/签名升级/GUI 手测诚实标注为 `未执行（需实机）`。
 
 | 阶段 | 现状 | 下一项证据 |
 | --- | --- | --- |
@@ -13,8 +13,9 @@
 | P2 | 已落盘 `feat/ui-refactor`（`002a69d`）；L4 `claude-opus-5-5-medium` 审校 **`APPROVE`**（0 P0/P1）；双端引擎与共享夹具 0 漂移 | Windows 实机 MSVC/WinUI 3 编译运行与 Mac 样件窗实机手测（见 `P2/TESTS.md`） |
 | P3 | 已落盘 `feat/ui-refactor`（`0ce1df8`）；`Shell-01`–`Shell-07` + 首条亮度闭环 + N1/N3 根修落地；L4 审校 2 P0 / 8 P1 / 7 P2 全部清零 | 待 Windows 实机 MSVC/WinUI 3 编译与 `TrayMemory.ps1` 及双端真机 GUI/热插拔手测（见 `P3/TESTS.md`） |
 | P4a | 已落盘 `feat/ui-refactor`（`794fc26`）；M1（`D01–D27` / `Display-01`–`11`）+ M2（`L01–L09` / `Layout-01`–`05`）双端全量落地；双路 L4 Opus 审校 0 P0 / 10 P1 全部清零 | 待 Windows 实机 MSVC/WinUI 3 编译、`TrayMemory.ps1` 及双端真机 DDC/热插拔/双主题手测（见 `P4/P4A_TESTS.md`） |
-| P4b | **代码与 Mac/C++20 门禁已通过（`bd4a8f7`）**；M3（`N01–N08`）+ M4（`K01–K08`）+ M5（`C01–C04`/`F01–F08`）28 项功能与 `Peer-01..07`/`File-01..07` 双端全量落地；双路 L4 Carbon High 审计 4 P0 / 9 P1 全部清零 | 落盘 `feat/ui-refactor` 自动串联 P4c；待 Windows 实机 MSVC/WinUI 3 编译、`TrayMemory.ps1` 及双机真机协同/KVM/传输手测（见 `P4/P4B_TESTS.md`） |
-| P4c–P5 | 排队串联中（P4c 挂载于 P4b 合入 `feat/ui-refactor` 后自动拉起） | P4b 落盘 `feat/ui-refactor` 后自动拉起 P4c |
+| P4b | 已落盘 `feat/ui-refactor`（`9301b91`）；M3（`N01–N08`）+ M4（`K01–K08`）+ M5（`C01–C04`/`F01–F08`）28 项功能与 `Peer-01..07`/`File-01..07` 双端全量落地；双路 L4 Carbon High 审计 4 P0 / 9 P1 全部清零 | 待 Windows 实机 MSVC/WinUI 3 编译、`TrayMemory.ps1` 及双机真机协同/KVM/传输手测（见 `P4/P4B_TESTS.md`） |
+| P4c | **代码与 Mac/C++20 门禁已通过（`f7a382e`）**；M6（`A01–A15` / `Audio-01..09` + D14）+ M7（`S01–S11` / `System-01..05`）26 项功能全量落地，**100/100 项与 63/63 组件全部收官**（`batches = 255`）；双路 L4 Carbon High 审计 2 P0 / 12 P1 / 7 P2 全部清零 | 落盘 `feat/ui-refactor` 自动串联终局 P5；待 Windows 实机 MSVC/WinUI 3 编译、`TrayMemory.ps1` 及双端真机音频/媒体键/更新手测（见 `P4/P4C_TESTS.md`、`P4/P4_MIGRATION_CHECKLIST.md`） |
+| P5 | 排队串联中（挂载于 P4c 合入 `feat/ui-refactor` 后自动拉起） | P4c 落盘 `feat/ui-refactor` 后自动拉起终局 P5 |
 
 ## 编码 Agent 追加记录
 
@@ -54,3 +55,9 @@
 | P4b Windows 纯 C++20 跨平台单测与静态红线 | macOS `clang++ -std=c++20 -Wall -Wextra -Werror -I windows` | `bd4a8f7` | 通过 | `UIP4LinkKvmTransferTests`（283 checks）、`UIP4DisplayLayoutTests`（323 checks）、`UIP3ShellTests`（446 checks）、`UIThemeTests`（3391 assertions）零警告全绿；`TransferCapsuleHud.cpp` & `CursorPortalOverlay.cpp` 语法校验零警告；`xmllint` 校验 `.vcxproj` 通过、`TrayHost.cpp` 与 WinUI 裸 `[this]` 0 违规（不替代 Windows MSVC/WinUI 3 实机编译） | 主责团队 |
 | P4b Windows 实机 MSVC/WinUI 3 编译与 `TrayMemory.ps1` | Windows VS 2022 x64 实机 | `bd4a8f7` | 未运行 | 未执行（需实机）：当前无 Windows 实机/SDK，需补跑 `windows/build.ps1`、Win32 单测（`UITransitionTests`/`PeerTests`/`SoftKvmTests`/`ClipboardAndFileSyncTests`/`InputServiceTests`）与 `< 15 MiB` 托盘内存门禁（见 `P4/P4B_TESTS.md`） | Windows 实机验收 |
 | P4b 双机真机协同/KVM/传输与双主题 GUI 验收（`T04`/`T06`/`T08`/`T09`/`T10`/`T14`/`TH06`/`TH07`） | macOS + Windows 双机现场 | `bd4a8f7` | 未运行 | 未执行（需实机）：纯状态机、800ms 三连 `Esc` 尾窗、主机切换防串台与胶囊按下锁定已由自动化单测覆盖，双机实联跨屏、拖放、防火墙、输入服务与双主题观感待实机手测（见 `P4/P4B_TESTS.md`） | 用户 / 实机验收 |
+| P4c M6（`A01–A15` / `Audio-01..09` + D14）+ M7（`S01–S11` / `System-01..05`）双端 26 项功能全迁移（100/100 收官） | macOS / Windows 源码 | `f7a382e`（基线 `9301b91`） | 通过 | `git diff --shortstat 9301b91..f7a382e`：43 files, +16715/-206；`git diff --check` 零问题；`core-rs/`、`TrayProtocol.h`、`TrayHost.cpp`、`MiDisplayInputService.vcxproj` 零改动；默认 `MIDISPLAY_UI_NEW=1` 推进至 `255`（15 目标全迁移）并保留 `MIDISPLAY_LEGACY_UI=1` 与按位回退；100 项与 63 组件核对落盘 `P4/P4_MIGRATION_CHECKLIST.md` | 主责团队 |
+| P4c 双路 L4 独立只读审计与 Wave 4 全面清零 | detached HEAD（`c8bbbab`）→ 修复（`f7a382e`） | `f7a382e` | 通过 | `gemini-4-carbon-high`（`3p` 红区跨家族异构审计）分端检出：Mac `0 P0 / 7 P1 / 4 P2`（`564bcab` 全部 7 P1 + 4 P2 清零并补单测），Win `2 P0 / 5 P1 / 3 P2`（`4b49104` 全部 P0/P1/P2 清零并顺手修复 P4b 4 个类 `m_alive` 声明顺序，见 `P4/P4C_REVIEW.md`） | 主责团队 |
+| P4c Mac 全量单测、通用架构构建与稳定签名 | macOS `arm64` | `f7a382e` | 通过 | `./test.sh` 全绿（含 `UIP4AudioSettings` 212 项断言、`AudioMixerStateAndGain` 21/21、`AudioHalLifecycleAndLogging` 20/20、`AudioMediaWireAndDsp` 9/9、`UIP3Shell`、`UIP4DisplayLayout`、`UIP4LinkKvmTransfer`、`UITheme`、`UITransition` 等）；`./build.sh` 2.8.0 零告警成功、`lipo`: `x86_64 arm64`、`codesign --verify --deep --strict` 退出码 0、DR 锚定 `subject.OU = R743M6RVJ8` 且不含 `cdhash` | 主责团队 |
+| P4c Windows 纯 C++20 跨平台单测与静态红线 | macOS `clang++ -std=c++20 -Wall -Wextra -Werror -I windows` | `f7a382e` | 通过 | `UIP4AudioSettingsTests`（411 checks）、`UIP4DisplayLayoutTests`（330 checks）、`UIP4LinkKvmTransferTests`（290 checks）、`UIP3ShellTests`（478 checks）、`UIThemeTests`（3391 assertions）零警告全绿；`xmllint` 校验 `.vcxproj` 通过、0 禁用蓝、0 Emoji、0 裸 `[this]`、12 个 WinUI 页面类 `m_alive` 严格先于 `m_impl`/`m_root`（不替代 Windows MSVC/WinUI 3 实机编译） | 主责团队 |
+| P4c Windows 实机 MSVC/WinUI 3 编译与 `TrayMemory.ps1` | Windows VS 2022 x64 实机 | `f7a382e` | 未运行 | 未执行（需实机）：当前无 Windows 实机/SDK，需补跑 `windows/build.ps1`、Win32 单测（`UITransitionTests`/`HotkeyAndScreenOffTests`/`AudioMixerTests`/`LoggerAndUpdaterTests`/`StartupTests`/`VolumeTests`/`InputServiceTests`）与 `< 15 MiB` 托盘内存门禁（见 `P4/P4C_TESTS.md`） | Windows 实机验收 |
+| P4c 双端真机音频/权限/更新/HUD 与 100 项 GUI 联调（`T04`/`T07`/`T11`/`T12`/`T14`/`TH07`） | macOS + Windows 双机现场 | `f7a382e` | 未运行 | 未执行（需实机）：纯状态机、4pt/DIP 调音手势、稳定身份路由/麦分发、固定屏离线保护、校验/安装不可取消与日志确认均已由自动化单测覆盖，物理耳机断连、硬件媒体键、真实签名退化弹窗与双主题视觉观感待实机手测（见 `P4/P4C_TESTS.md`） | 用户 / 实机验收 |
