@@ -45,6 +45,9 @@ final class PeerLinkController: ObservableObject {
     var onPeerTopologyOrLinkChanged: (() -> Void)?
     /// 控制链路诊断快照变化时回调（供 `SoftKvmController` 更新全自动三档回报率输入）
     var onLinkDiagnosticsUpdated: ((PeerLinkDiagnosticReport) -> Void)?
+    /// Phase 3 RustSynergyBridge 共享弱引用（由 `AppState` 注入，避免重复创建 `MdCoreRuntime`）
+    weak var synergyBridge: RustSynergyBridge?
+    private var lastRegisteredRustPeerHostId: String?
     /// 收到对端音频混合器控制面消息（0x40..0x46）时回调
     var onIncomingAudioControlMessage: ((PeerMessageType, Data) -> Void)?
     /// 对端连接就绪或断开时通知音频混合器协调器
@@ -544,6 +547,10 @@ final class PeerLinkController: ObservableObject {
     }
 
     private func clearLocalPairedState() {
+        if let prevPeer = lastRegisteredRustPeerHostId {
+            synergyBridge?.unregisterPeer(hostId: prevPeer)
+            lastRegisteredRustPeerHostId = nil
+        }
         let nowMs = canonicalNowMs()
         let stripped = PeerLayoutEngine.stripRemotePeerDisplaysOnUnpair(
             from: unifiedLayout ?? identityStore.unifiedLayout,
@@ -778,6 +785,7 @@ final class PeerLinkController: ObservableObject {
                 unifiedLayout = reconciled
                 // 无论是否配对，单机/双机多屏拓扑收敛一律永久落盘至独立 DisplayWorkspaceStore
                 identityStore.saveUnifiedLayout(reconciled)
+                syncTopologyToRustBridge()
             }
             if isConnected {
                 if topologyChanged || wasDeferredPartial {
@@ -804,6 +812,7 @@ final class PeerLinkController: ObservableObject {
         )
         unifiedLayout = stamped
         identityStore.saveUnifiedLayout(stamped)
+        syncTopologyToRustBridge()
         if isConnected {
             _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: stamped)
         }
@@ -814,6 +823,7 @@ final class PeerLinkController: ObservableObject {
     func commitCalibrationUnifiedLayout(_ layout: UnifiedWorkspaceLayout, broadcastToPeer: Bool) {
         unifiedLayout = layout
         identityStore.saveUnifiedLayout(layout)
+        syncTopologyToRustBridge()
         if broadcastToPeer && isConnected {
             _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: layout)
         }
@@ -1185,9 +1195,101 @@ final class PeerLinkController: ObservableObject {
             recomputeLinkDiagnostics()
         }
         if isConnected != wasConnected {
+            syncPeerAndTelemetryToRustBridge()
             onPeerTopologyOrLinkChanged?()
             onAudioPeerLinkStateChanged?(isConnected)
         }
+    }
+
+    // MARK: - Phase 3 RustSynergyBridge 拓扑 / 对端 / RTT 同步
+
+    func wireSynergyBridge(_ bridge: RustSynergyBridge?) {
+        synergyBridge = bridge
+        lastRegisteredRustPeerHostId = nil
+        syncPeerAndTelemetryToRustBridge()
+        syncTopologyToRustBridge()
+    }
+
+    private func syncPeerAndTelemetryToRustBridge() {
+        guard let bridge = synergyBridge else { return }
+        if isConnected, let peerId = connectedPeerHostId, !peerId.isEmpty {
+            if lastRegisteredRustPeerHostId != peerId {
+                if let prev = lastRegisteredRustPeerHostId {
+                    bridge.unregisterPeer(hostId: prev)
+                }
+                let osTag = connectedPeerOs ?? "windows"
+                bridge.registerPeer(hostId: peerId, osKind: KvmHostOsKind.from(osTag: osTag))
+                lastRegisteredRustPeerHostId = peerId
+            }
+            if linkDiagnostics.rttStats.sampleCount > 0 {
+                let rttMs = max(0, linkDiagnostics.rttStats.latestMs)
+                let rttUs = UInt32(min(rttMs * 1_000, Int(UInt32.max)))
+                bridge.updatePeerRtt(
+                    hostId: peerId,
+                    rttUs: rttUs,
+                    wired: linkDiagnostics.transport == .wired,
+                    lossPermille: 0
+                )
+            }
+        } else if let prev = lastRegisteredRustPeerHostId {
+            bridge.unregisterPeer(hostId: prev)
+            lastRegisteredRustPeerHostId = nil
+        }
+    }
+
+    func syncTopologyToRustBridge() {
+        guard let bridge = synergyBridge, let layout = unifiedLayout, !layout.displays.isEmpty else {
+            return
+        }
+        var descriptorByKey: [String: PeerDisplayDescriptor] = [:]
+        if let localTopo = localTopology {
+            for d in localTopo.displays {
+                descriptorByKey["\(localTopo.hostId)#\(d.displayKey)"] = d
+            }
+        }
+        if let peerTopo = peerTopology {
+            for d in peerTopo.displays {
+                descriptorByKey["\(peerTopo.hostId)#\(d.displayKey)"] = d
+            }
+        }
+        let nodes: [RustUnifiedDisplayNode] = layout.displays.compactMap { p in
+            let desc = descriptorByKey["\(p.hostId)#\(p.displayKey)"]
+            let pnpBytes = Array((desc?.pnpId ?? "UNK").uppercased().utf8.prefix(3))
+            let paddedPnp = pnpBytes.count == 3 ? pnpBytes : [0x55, 0x4E, 0x4B]
+            let bounds = RustRectF64(
+                x: desc?.boundsX ?? 0.0,
+                y: desc?.boundsY ?? 0.0,
+                width: desc?.boundsW ?? Double(max(desc?.pixelWidth ?? 1920, 1)),
+                height: desc?.boundsH ?? Double(max(desc?.pixelHeight ?? 1080, 1))
+            )
+            let wMm = p.widthMm > 0 ? p.widthMm : (desc?.orientedWidthMm ?? 600.0)
+            let hMm = p.heightMm > 0 ? p.heightMm : (desc?.orientedHeightMm ?? 340.0)
+            guard wMm > 0, hMm > 0 else { return nil }
+            return RustUnifiedDisplayNode(
+                hostId: p.hostId,
+                displayKey: p.displayKey,
+                edidPnpId: paddedPnp,
+                edidSerial: desc?.serialNumber ?? 0,
+                widthMm: wMm,
+                heightMm: hMm,
+                xMm: p.xMm,
+                yMm: p.yMm,
+                boundsOs: bounds,
+                pixelWidth: UInt32(max(desc?.pixelWidth ?? 0, 0)),
+                pixelHeight: UInt32(max(desc?.pixelHeight ?? 0, 0)),
+                rotationDeg: UInt16(max(desc?.rotationDegrees ?? 0, 0)),
+                anchoredVcp60: desc?.anchoredVcp60,
+                isActive: desc?.isActive ?? true
+            )
+        }
+        guard !nodes.isEmpty else { return }
+        let rustLayout = RustUnifiedWorkspaceLayout(
+            layoutRevision: UInt64(max(layout.updatedAtMs, 1)),
+            originHostId: layout.updatedByHostId.isEmpty ? localHostId : layout.updatedByHostId,
+            updatedAtMs: layout.updatedAtMs,
+            nodes: nodes
+        )
+        _ = bridge.applyTopology(layout: rustLayout, mergeLww: false)
     }
 
     func refreshLinkDiagnostics() {
@@ -1292,6 +1394,7 @@ final class PeerLinkController: ObservableObject {
         let previousTransport = linkDiagnostics.transport
         if report != linkDiagnostics {
             linkDiagnostics = report
+            syncPeerAndTelemetryToRustBridge()
             onLinkDiagnosticsUpdated?(report)
             if isConnected && report.transport != previousTransport
                 && (previousTransport == .wired || report.transport == .wired) {
@@ -1967,6 +2070,7 @@ final class PeerLinkController: ObservableObject {
             if reconciled != unifiedLayout {
                 unifiedLayout = reconciled
                 identityStore.saveUnifiedLayout(reconciled)
+                syncTopologyToRustBridge()
                 if !hadPeerDisplays && isConnected {
                     _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: reconciled)
                 }

@@ -1282,6 +1282,15 @@ public final class RustSynergyBridge: @unchecked Sendable {
     }
 
     @discardableResult
+    public func setCalibrationActive(_ active: Bool) -> Bool {
+        dispatchIntent(
+            kind: UInt32(MD_INTENT_DISPLAY_SET_CALIBRATION_ACTIVE.rawValue),
+            flags: UInt32(MD_INTENT_ORIGIN_LOCAL_UI.rawValue),
+            intArg0: active ? 1 : 0
+        ) == Int32(MD_OK.rawValue)
+    }
+
+    @discardableResult
     public func registerPeer(hostId: String, osKind: UInt8) -> Bool {
         let canonical = RustAudioSyncRuntime.canonicalizeHostId(hostId)
         return withLiveHandle { live in
