@@ -24,6 +24,11 @@ final class UITransitionAdapter: ObservableObject {
     var onCancelLayoutDraft: (() -> Void)? = nil
     @Published private(set) var bleAuthTracker = UIP4DisplayLayout.BlePairingGuard.AuthFailureTracker()
     @Published var activeDragNotice: String? = nil
+    @Published var transferActionGuard = UIP4LinkKvmTransfer.TransferActionGuard()
+    @Published var transferGuardNotice: String? = nil
+    @Published var kvmHotkeyRecorder = UIP4LinkKvmTransfer.KvmHotkeyRecorderMachine()
+    @Published var pendingPeerConfirmation: UIP4LinkKvmTransfer.PeerConfirmationPrompt? = nil
+    @Published var pendingPeerSwitchPrompt: UIP4LinkKvmTransfer.PeerSwitchConfirmationPrompt? = nil
     @Published private(set) var summary: UITransition.Summary = .init()
     @Published private(set) var currentRoute: UITransition.Route = .init(page: .home)
     @Published private(set) var canGoBack: Bool = false
@@ -43,7 +48,16 @@ final class UITransitionAdapter: ObservableObject {
     private var displaySubscriptions: [ControllerKey: DisplaySubscription] = [:]
     private var sequence: UInt64 = 0
     private var subscription: AnyCancellable?
+    private var peerLinkSubscription: AnyCancellable?
+    private var softKvmSubscription: AnyCancellable?
+    private var clipboardSyncSubscription: AnyCancellable?
     private var themeCancellable: AnyCancellable?
+    private var pendingPeerSwitchSlot: AppState.TrustedPeerSlot? = nil
+    private var transferHostBindingsById: [String: (peerHostId: String, hostGeneration: UInt64)] = [:]
+    private var lastObservedCrossingActive: Bool = false
+    private var didReclaimKvmInCurrentConnection: Bool = false
+    private var lastConnectedPeerForReclaim: String? = nil
+    private var kvmEmergencyReclaimGuard = UIP4LinkKvmTransfer.EmergencyReclaimGuard()
 
     private var pendingFromQuickPanel: Bool = false
     private var pendingRawRouteForDispatch: UITransition.Route? = nil
@@ -73,6 +87,28 @@ final class UITransitionAdapter: ObservableObject {
                 Task { @MainActor [weak self] in self?.synchronize() }
             }
 
+        peerLinkSubscription = state.peerLink.objectWillChange
+            .throttle(for: .milliseconds(16), scheduler: DispatchQueue.main, latest: true)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in self?.synchronize() }
+            }
+
+        softKvmSubscription = state.softKvm.objectWillChange
+            .throttle(for: .milliseconds(16), scheduler: DispatchQueue.main, latest: true)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in self?.synchronize() }
+            }
+
+        clipboardSyncSubscription = state.clipboardSync.objectWillChange
+            .throttle(for: .milliseconds(16), scheduler: DispatchQueue.main, latest: true)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in self?.synchronize() }
+            }
+
+        kvmHotkeyRecorder = UIP4LinkKvmTransfer.KvmHotkeyRecorderMachine(
+            current: Self.hotkeyDescriptor(from: state.softKvm.toggleHotkey)
+        )
+
         synchronize()
     }
 
@@ -88,6 +124,19 @@ final class UITransitionAdapter: ObservableObject {
 
     var isLayoutPageEnabled: Bool {
         policy.permits(.layout, installed: installedBatchMask)
+    }
+
+    var isPeerPageEnabled: Bool {
+        policy.permits(.peer, installed: installedBatchMask)
+    }
+
+    var isKvmPageEnabled: Bool {
+        policy.permits(.kvm, installed: installedBatchMask)
+    }
+
+    var isClipFilesEnabled: Bool {
+        policy.permits(.clip, installed: installedBatchMask)
+            && policy.permits(.files, installed: installedBatchMask)
     }
 
     func isPageMigratedInP3(_ page: UITransition.Page) -> Bool {
@@ -114,17 +163,43 @@ final class UITransitionAdapter: ObservableObject {
             guard let self else { return false }
             return self.presentInControlCenter(route)
         }
-        // Batches 3..7 remain unregistered so Presenters transparently falls back to legacy SettingsPanelController.
+        // Batch 3 (M3): Device Link & Shared Display (.peer)
+        registerBatch(3) { [weak self] route in
+            guard let self else { return false }
+            return self.presentInControlCenter(route)
+        }
+        // Batch 4 (M4): KVM Input Sharing & Emergency Reclaim (.kvm)
+        registerBatch(4) { [weak self] route in
+            guard let self else { return false }
+            return self.presentInControlCenter(route)
+        }
+        // Batch 5 (M5): Clipboard Share & File Transfer (.clip, .files)
+        registerBatch(5) { [weak self] route in
+            guard let self else { return false }
+            return self.presentInControlCenter(route)
+        }
+        // Batches 6..7 remain unregistered so Presenters transparently falls back to legacy SettingsPanelController.
     }
 
     func syncOverlayThemes() {
         if isNewShellEnabled {
-            let palette = themeRuntime.renderContext.palette
+            let renderContext = themeRuntime.renderContext
+            let palette = renderContext.palette
             DisplayIdentifierOverlay.shared.activeThemePalette = palette
             ScreenCalibrationOverlayController.activeThemePalette = palette
+            CursorPortalOverlayController.activeThemePalette = palette
+            TransferCapsuleController.shared.activeThemeContext = renderContext
+            TransferCapsuleController.shared.onOpenFilesPageOverride = { [weak self] in
+                guard let self else { return }
+                NSApp.activate(ignoringOtherApps: true)
+                _ = self.navigate(to: UITransition.Route(page: .files), fromQuickPanel: false)
+            }
         } else {
             DisplayIdentifierOverlay.shared.activeThemePalette = nil
             ScreenCalibrationOverlayController.activeThemePalette = nil
+            CursorPortalOverlayController.activeThemePalette = nil
+            TransferCapsuleController.shared.activeThemeContext = nil
+            TransferCapsuleController.shared.onOpenFilesPageOverride = nil
         }
     }
 
@@ -153,6 +228,14 @@ final class UITransitionAdapter: ObservableObject {
         let routeForNotice = pendingRawRouteForDispatch ?? rawRoute
         let resolved = resolveRoutePreservingDirectoryTargets(routeForNotice)
         didResolveNoticeDuringDispatch = true
+        if previous.page != resolved.page {
+            if isKvmHotkeyRecording {
+                cancelKvmHotkeyRecording()
+            }
+            if hasPendingPeerConfirm {
+                cancelPendingPeerConfirmations()
+            }
+        }
         navState.recordCommittedRoute(
             resolved,
             fromQuickPanel: fromQuickPanel,
@@ -348,6 +431,59 @@ final class UITransitionAdapter: ObservableObject {
         }
 
         reconcileBleAuthFailures()
+        reconcilePeerKvmTransferState()
+    }
+
+    private func reconcilePeerKvmTransferState() {
+        let activeConnectedHostId: String? = state.peerLink.isConnected
+            ? (state.peerLink.connectedPeerHostId ?? state.peerLink.pairedPeer?.peerHostId)
+            : nil
+        let previousGen = transferActionGuard.hostGeneration
+        transferActionGuard.onActivePeerChanged(newHostId: activeConnectedHostId)
+        if transferActionGuard.hostGeneration != previousGen {
+            // Host changed or disconnected; keep existing transfer bindings tagged to their original host/generation
+            // so stale controls are deterministically rejected by TransferActionGuard.
+            didReclaimKvmInCurrentConnection = false
+            lastObservedCrossingActive = false
+            lastConnectedPeerForReclaim = activeConnectedHostId
+        }
+
+        // Track emergency reclaim transitions within the active connection
+        let currentCrossing = state.kvmCrossingActive
+        if state.peerLink.isConnected {
+            if lastConnectedPeerForReclaim != activeConnectedHostId {
+                lastConnectedPeerForReclaim = activeConnectedHostId
+                didReclaimKvmInCurrentConnection = false
+            }
+            if currentCrossing {
+                didReclaimKvmInCurrentConnection = false
+            } else if lastObservedCrossingActive && !currentCrossing {
+                didReclaimKvmInCurrentConnection = true
+            }
+        } else {
+            didReclaimKvmInCurrentConnection = false
+            lastConnectedPeerForReclaim = nil
+        }
+        lastObservedCrossingActive = currentCrossing
+
+        // Bind newly seen transfer IDs to current hostId + hostGeneration; prune removed transfer IDs
+        let liveTransferIds = Set(state.clipboardSync.transfers.map(\.transferId))
+        transferHostBindingsById = transferHostBindingsById.filter { liveTransferIds.contains($0.key) }
+        let bindingHost = activeConnectedHostId ?? state.peerLink.pairedPeer?.peerHostId ?? ""
+        for snap in state.clipboardSync.transfers where transferHostBindingsById[snap.transferId] == nil {
+            transferHostBindingsById[snap.transferId] = (
+                peerHostId: bindingHost,
+                hostGeneration: transferActionGuard.hostGeneration
+            )
+        }
+
+        // Keep idle hotkey recorder aligned with persisted SoftKvmController hotkey
+        if !isKvmHotkeyRecording {
+            let syncedDescriptor = Self.hotkeyDescriptor(from: state.softKvm.toggleHotkey)
+            if kvmHotkeyRecorder.current != syncedDescriptor, case .idle = kvmHotkeyRecorder.state {
+                kvmHotkeyRecorder = UIP4LinkKvmTransfer.KvmHotkeyRecorderMachine(current: syncedDescriptor)
+            }
+        }
     }
 
     private func reconcileBleAuthFailures() {
@@ -1182,5 +1318,668 @@ final class UITransitionAdapter: ObservableObject {
                 state.setSystemDisplayEnabled(display.id, enabled: true)
             }
         }
+    }
+
+    // MARK: - P4b M3 / M4 / M5 State, Security Guards & Projections
+
+    var isKvmHotkeyRecording: Bool {
+        if case .recording = kvmHotkeyRecorder.state {
+            return true
+        }
+        return false
+    }
+
+    var hasPendingPeerConfirm: Bool {
+        pendingPeerConfirmation != nil || pendingPeerSwitchPrompt != nil
+    }
+
+    func beginKvmHotkeyRecording() {
+        kvmEmergencyReclaimGuard.reset()
+        let currentDesc = Self.hotkeyDescriptor(from: state.softKvm.toggleHotkey)
+        kvmHotkeyRecorder.beginRecording(current: currentDesc)
+        state.softKvm.isRecordingCustomTrigger = true
+    }
+
+    func cancelKvmHotkeyRecording() {
+        kvmEmergencyReclaimGuard.reset()
+        kvmHotkeyRecorder.cancelOnPageLeave()
+        if state.softKvm.isRecordingCustomTrigger {
+            state.softKvm.isRecordingCustomTrigger = false
+        }
+    }
+
+    /// 处理录制态 Esc：800ms 内三次独立 Esc 必须直接放行不拦截；单次 Esc 取消录制保留旧值且不关窗。
+    func handleKvmHotkeyEscape(
+        timestampMs: Int64 = PeerLayoutEngine.currentEpochMs(),
+        isAutoRepeat: Bool = false
+    ) -> UIP4LinkKvmTransfer.KvmHotkeyRecorderMachine.EscapeOutcome {
+        let isTriple = kvmEmergencyReclaimGuard.recordEscapeKeyDown(
+            timestampMs: timestampMs,
+            isAutoRepeat: isAutoRepeat
+        )
+        let outcome = kvmHotkeyRecorder.handleEscape(isTripleEscReclaim: isTriple)
+        if state.softKvm.isRecordingCustomTrigger {
+            state.softKvm.isRecordingCustomTrigger = false
+        }
+        return outcome
+    }
+
+    @discardableResult
+    func commitKvmHotkey(
+        candidate: UIP4LinkKvmTransfer.KvmHotkeyDescriptor
+    ) -> UIP4LinkKvmTransfer.KvmHotkeyValidation {
+        let existingBindings = Self.existingInputHotkeyBindings()
+        let result = kvmHotkeyRecorder.commit(
+            candidate: candidate,
+            existingBindings: existingBindings
+        )
+        if result == .valid {
+            let cgFlags = UInt64(candidate.normalizedModifiers)
+            state.softKvm.toggleHotkey = SoftKvmToggleHotkeyConfig(
+                keyCode: candidate.keyCode,
+                modifierFlagsRaw: cgFlags
+            )
+            state.softKvm.isRecordingCustomTrigger = false
+            kvmEmergencyReclaimGuard.reset()
+        }
+        return result
+    }
+
+    func restoreDefaultKvmHotkey() {
+        kvmEmergencyReclaimGuard.reset()
+        kvmHotkeyRecorder.restoreDefault()
+        state.softKvm.toggleHotkey = .defaultToggle
+        if state.softKvm.isRecordingCustomTrigger {
+            state.softKvm.isRecordingCustomTrigger = false
+        }
+    }
+
+    func cancelPendingPeerConfirmations() {
+        pendingPeerConfirmation = nil
+        pendingPeerSwitchPrompt = nil
+        pendingPeerSwitchSlot = nil
+    }
+
+    func dismissTransferGuardNotice() {
+        transferGuardNotice = nil
+    }
+
+    // MARK: - M3 / M4 / M5 Read-Only Projections
+
+    func peerDirectoryModel() -> UIP4LinkKvmTransfer.PeerDirectoryModel {
+        let diag = state.peerLink.linkDiagnostics
+        let activePeerSummary: UIP4LinkKvmTransfer.PeerSummary? = state.peerLink.pairedPeer.map { paired in
+            let nodeState: UIP4LinkKvmTransfer.PeerNodeState = {
+                switch state.peerLink.linkStatus {
+                case .connected:
+                    return .connected
+                case .connecting:
+                    return .connecting
+                case .disconnected:
+                    return state.peerLink.pairedDiscoveredHost != nil ? .reconnecting : .offline
+                case .unpaired:
+                    return .offline
+                }
+            }()
+            let rttMs: Int? = {
+                guard state.peerLink.isConnected else { return nil }
+                if diag.rttStats.medianMs > 0 { return diag.rttStats.medianMs }
+                if diag.rttStats.sampleCount > 0 { return diag.rttStats.latestMs }
+                return nil
+            }()
+            let activeIp = diag.remoteIP
+                ?? state.peerLink.connectedPeerIp
+                ?? state.peerLink.pairedDiscoveredHost?.activeEndpoint.ip
+                ?? ""
+            let isWired = state.peerLink.isConnected
+                ? (diag.transport == .wired)
+                : (state.peerLink.pairedDiscoveredHost?.isWired == true)
+            let isLinkLocal = state.peerLink.isConnected
+                ? (diag.isLinkLocal || diag.peerLinkLocal)
+                : (state.peerLink.pairedDiscoveredHost?.isDirectLinkLocal == true)
+            let localLabel = diag.displayTransportLabel
+            let remoteLabel = diag.peerTransport == .wired ? "有线" : (diag.peerTransport == .wifi ? "无线" : "")
+            let pollingHz: Int? = state.peerLink.isConnected && state.kvmMousePollingHz > 0
+                ? state.kvmMousePollingHz
+                : nil
+            return UIP4LinkKvmTransfer.PeerSummary(
+                hostId: paired.peerHostId,
+                hostName: paired.peerHostName.isEmpty ? paired.peerHostId : paired.peerHostName,
+                os: paired.peerOs,
+                state: nodeState,
+                activeIp: activeIp,
+                localTransportLabel: localLabel,
+                remoteTransportLabel: remoteLabel,
+                rttMs: rttMs,
+                isWired: isWired,
+                isLinkLocal: isLinkLocal,
+                mousePollingRateHz: pollingHz,
+                isHighLatencyWarning: diag.advisory.isWarning || UIP4LinkKvmTransfer.PeerSummary.isHighLatency(rttMs: rttMs),
+                activeAgentSession: nil
+            )
+        }
+
+        let activeId = activePeerSummary?.hostId.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let activeName = activePeerSummary?.hostName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        let trustedHistory: [UIP4LinkKvmTransfer.PeerSummary] = state.trustedPeerSlots.compactMap { slot in
+            if !activeId.isEmpty && slot.peerHostId == activeId { return nil }
+            if activeId.isEmpty && !activeName.isEmpty && slot.peerHostName == activeName { return nil }
+            let discovered = state.peerLink.discoveredHosts.first(where: { $0.hostId == slot.peerHostId })
+            return UIP4LinkKvmTransfer.PeerSummary(
+                hostId: slot.peerHostId,
+                hostName: slot.peerHostName.isEmpty ? slot.peerHostId : slot.peerHostName,
+                os: slot.peerOs,
+                state: .trustedHistory,
+                activeIp: discovered?.activeEndpoint.ip ?? slot.lastKnownIP ?? "",
+                localTransportLabel: discovered.map { $0.isDirectLinkLocal ? "有线直连" : ($0.isWired ? "有线" : "无线") } ?? "",
+                remoteTransportLabel: discovered != nil ? "附近在线" : "离线记录",
+                rttMs: nil,
+                isWired: discovered?.isWired ?? false,
+                isLinkLocal: discovered?.isDirectLinkLocal ?? false,
+                mousePollingRateHz: nil,
+                isHighLatencyWarning: false,
+                activeAgentSession: nil
+            )
+        }
+
+        let trustedIds = Set(trustedHistory.map(\.hostId))
+        let discovered: [UIP4LinkKvmTransfer.PeerSummary] = state.peerLink.discoveredHosts.compactMap { host in
+            if !activeId.isEmpty && host.hostId == activeId { return nil }
+            if trustedIds.contains(host.hostId) { return nil }
+            return UIP4LinkKvmTransfer.PeerSummary(
+                hostId: host.hostId,
+                hostName: host.hostName,
+                os: host.os,
+                state: .discovered,
+                activeIp: host.activeEndpoint.ip,
+                localTransportLabel: host.isDirectLinkLocal ? "有线直连" : (host.isWired ? "有线" : "无线"),
+                remoteTransportLabel: host.osDisplayLabel,
+                rttMs: nil,
+                isWired: host.isWired,
+                isLinkLocal: host.isDirectLinkLocal,
+                mousePollingRateHz: nil,
+                isHighLatencyWarning: false,
+                activeAgentSession: nil
+            )
+        }
+
+        return UIP4LinkKvmTransfer.PeerDirectoryModel.singleActive(
+            activePeerSummary,
+            trustedHistory: trustedHistory,
+            discovered: discovered
+        )
+    }
+
+    func pendingTrustRequestModel() -> UIP4LinkKvmTransfer.PendingTrustRequestModel? {
+        guard let req = state.peerLink.pendingTrustRequest else { return nil }
+        let ttlMs = Int64(PeerConnectionEngine.pendingTrustHoldTimeoutSeconds * 1000.0)
+        return UIP4LinkKvmTransfer.PendingTrustRequestModel(
+            hostId: req.hostId,
+            hostName: req.hostName,
+            os: req.osDisplayLabel,
+            ip: req.ip,
+            receivedAtMs: req.receivedAtMs,
+            expiresAtMs: req.receivedAtMs + ttlMs
+        )
+    }
+
+    func sharedDisplayRelayItems() -> [UIP4LinkKvmTransfer.SharedDisplayRelayItem] {
+        var items: [UIP4LinkKvmTransfer.SharedDisplayRelayItem] = []
+        var seenIds = Set<String>()
+        let peerConnected = state.peerLink.isConnected
+
+        for match in state.peerLink.matchedDdcMonitors {
+            seenIds.insert(match.local.displayKey)
+            let ext = state.externalControllers.first(where: { $0.displayKey == match.local.displayKey })
+            let sysDisplay = ext.map(\.display)
+            let isManualSoftOff = sysDisplay.map { state.displayManager.isTrackedDisabled($0.id) } ?? false
+            let isBrightnessZero = ext?.isScreenOff ?? false
+            let ownership: UIP4LinkKvmTransfer.SharedDisplayOwnership
+            let relayAvailable: Bool
+
+            if match.canPullBackViaPeerRelay {
+                ownership = .peerOccupied(peerName: match.peerHostName)
+                relayAvailable = peerConnected
+            } else if match.local.isCurrentlyActiveLocally {
+                ownership = .local
+                relayAvailable = peerConnected && match.peerAnchoredVcp60 != nil
+            } else if match.peerDisplay.isActive && !match.peerDisplay.supportsDdcInput {
+                ownership = .relayUnavailable(reason: "对端当前不支持 DDC 切源中继")
+                relayAvailable = false
+            } else if match.peerDisplay.isActive {
+                ownership = .peerOccupied(peerName: match.peerHostName)
+                relayAvailable = false
+            } else {
+                ownership = .relayUnavailable(reason: "未检测到对端活跃信号，请确认显示器供电或物理切源")
+                relayAvailable = false
+            }
+
+            items.append(
+                UIP4LinkKvmTransfer.SharedDisplayOwnershipModel.makeRelayItem(
+                    id: match.id,
+                    displayName: match.local.displayName,
+                    ownership: ownership,
+                    relayAvailable: relayAvailable,
+                    isManualSoftDisconnected: isManualSoftOff,
+                    isBrightnessZero: isBrightnessZero
+                )
+            )
+        }
+
+        // 智能显示器异机占用 / 软断开 / 亮度归零状态补充（严格区分三种原因）
+        for smart in state.controllers {
+            let smartKey = "smart:\(smart.id.uuidString)"
+            guard !seenIds.contains(smartKey) else { continue }
+            let sysDisplay = state.resolvedSystemDisplay(for: smart)
+            let isManualSoftOff = sysDisplay.map { state.displayManager.isTrackedDisabled($0.id) } ?? false
+            let isBrightnessZero = smart.isScreenOff
+            let peerName = state.peerLink.pairedPeer?.peerHostName ?? "对端主机"
+            let switchedToPeer = isSmartMonitorSwitchedToPeer(smart)
+            guard switchedToPeer || isManualSoftOff || isBrightnessZero else { continue }
+
+            let ownership: UIP4LinkKvmTransfer.SharedDisplayOwnership
+            let relayAvailable: Bool
+            if switchedToPeer {
+                ownership = .peerOccupied(peerName: peerName)
+                relayAvailable = smart.online && smart.effectiveLocalPort != nil
+            } else {
+                ownership = .local
+                relayAvailable = false
+            }
+            items.append(
+                UIP4LinkKvmTransfer.SharedDisplayOwnershipModel.makeRelayItem(
+                    id: smartKey,
+                    displayName: state.resolvedMonitorName(for: smart),
+                    ownership: ownership,
+                    relayAvailable: relayAvailable,
+                    isManualSoftDisconnected: isManualSoftOff,
+                    isBrightnessZero: isBrightnessZero
+                )
+            )
+        }
+
+        return items
+    }
+
+    func macLocalNetworkAccessState() -> UIP4LinkKvmTransfer.MacLocalNetworkAccessState {
+        switch state.permissionSnapshot.localNetwork {
+        case .granted: return .granted
+        case .blocked: return .denied
+        case .checking: return .unknown
+        }
+    }
+
+    func kvmSessionMode() -> UIP4LinkKvmTransfer.KvmSessionMode {
+        let peerConnected = state.peerLink.isConnected
+        let kvmEnabled = state.softKvm.isEnabled
+        let isCrossing = state.kvmCrossingActive
+        let isLocked = state.kvmCursorLockedOnPeer
+        let isReclaimed = peerConnected
+            && kvmEnabled
+            && !isCrossing
+            && state.softKvm.isAccessibilityTrusted
+            && state.softKvm.currentState == .locked
+            && (didReclaimKvmInCurrentConnection
+                || state.softKvm.lastStatusNotice?.contains("收回") == true
+                || state.softKvm.lastStatusNotice?.contains("退出跨屏") == true)
+        return UIP4LinkKvmTransfer.KvmSessionMode.resolve(
+            peerConnected: peerConnected,
+            kvmEnabled: kvmEnabled,
+            isCrossingActive: isCrossing,
+            isCursorLocked: isLocked,
+            isEmergencyReclaimed: isReclaimed
+        )
+    }
+
+    func kvmPeerTopologyKind() -> UIP4LinkKvmTransfer.KvmPeerTopologyKind {
+        guard let rawOs = (state.peerLink.peerTopology?.os ?? state.peerLink.pairedPeer?.peerOs)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+            !rawOs.isEmpty else {
+            return .unknown
+        }
+        if rawOs == "macos" || rawOs == "mac" || rawOs == "darwin" {
+            return .homogeneousMacToMac
+        }
+        if rawOs == "windows" || rawOs == "win" {
+            return .crossOsMacToWindows
+        }
+        return .unknown
+    }
+
+    func macInputPermissionDiagnostic() -> UIP4LinkKvmTransfer.MacInputPermissionDiagnostic {
+        UIP4LinkKvmTransfer.MacInputPermissionDiagnostic(
+            isAccessibilityTrusted: state.softKvm.isAccessibilityTrusted,
+            isEventTapActive: state.softKvm.isTapActive
+        )
+    }
+
+    /// K06 重检权限：仅调用 `refreshAccessibilityStatus()`，绝不重复弹出系统授权弹窗。
+    func recheckMacInputPermission() {
+        state.softKvm.refreshAccessibilityStatus()
+        synchronize()
+    }
+
+    func clipboardSharePolicy() -> UIP4LinkKvmTransfer.ClipboardSharePolicyState {
+        UIP4LinkKvmTransfer.ClipboardSharePolicyState(
+            isEnabled: state.clipboardSync.isEnabled,
+            peerConnected: state.peerLink.isConnected,
+            peerName: state.peerLink.pairedPeer?.peerHostName
+        )
+    }
+
+    func armedFileIndexModel() -> UIP4LinkKvmTransfer.ArmedFileIndexModel? {
+        guard let armed = state.clipboardSync.armedRemoteFileIndex,
+              !armed.cleared,
+              armed.itemCount > 0 else {
+            return nil
+        }
+        let peerName = state.peerLink.pairedPeer?.peerHostName ?? "对端设备"
+        return UIP4LinkKvmTransfer.ArmedFileIndexModel(
+            itemCount: armed.itemCount,
+            hasDirectories: armed.hasDirectories,
+            knownBytes: armed.knownBytes,
+            headlineName: armed.primaryDisplayTitle,
+            peerHostId: armed.originHostId,
+            peerName: peerName,
+            isValid: !armed.token.isEmpty
+        )
+    }
+
+    func pasteDirectoryModel() -> UIP4LinkKvmTransfer.PasteDirectoryModel {
+        let path = state.clipboardSync.defaultPasteDirectoryPath
+        let isWritable = FileManager.default.isWritableFile(atPath: path)
+            || FileManager.default.isWritableFile(atPath: (path as NSString).deletingLastPathComponent)
+        return UIP4LinkKvmTransfer.PasteDirectoryModel(
+            fullPath: path,
+            isWritable: isWritable,
+            fallbackReason: isWritable ? nil : "当前目录可能不可写，建议重新选择可写的本地接收目录。"
+        )
+    }
+
+    func transferTaskItems() -> [UIP4LinkKvmTransfer.TransferTaskItem] {
+        let fallbackHost = transferActionGuard.currentPeerHostId
+            ?? state.peerLink.pairedPeer?.peerHostId
+            ?? ""
+        let currentGen = transferActionGuard.hostGeneration
+        return state.clipboardSync.transfers.map { snap in
+            let binding = transferHostBindingsById[snap.transferId]
+                ?? (peerHostId: fallbackHost, hostGeneration: currentGen)
+            let direction: UIP4LinkKvmTransfer.TransferDirection =
+                (snap.direction == .sending) ? .sending : .receiving
+            let mappedPhase: UIP4LinkKvmTransfer.TransferPhase
+            var failureKind: UIP4LinkKvmTransfer.TransferFailureKind? = nil
+            var errorMessage: String? = nil
+
+            switch snap.phase {
+            case .preparing:
+                mappedPhase = .preparing
+            case .active:
+                if snap.manifestFinal && snap.totalBytes > 0 && snap.bytesDone >= snap.totalBytes {
+                    mappedPhase = .verifying
+                } else {
+                    mappedPhase = .running
+                }
+            case .paused:
+                mappedPhase = .paused
+            case .completed:
+                mappedPhase = .completed
+            case .failed(let msg):
+                mappedPhase = .failed
+                errorMessage = msg
+                failureKind = Self.classifyTransferFailure(msg)
+            case .cancelled:
+                mappedPhase = .cancelled
+                failureKind = .cancelled
+            }
+
+            let etaInt: Int? = snap.etaSeconds.flatMap { secs in
+                guard secs.isFinite, secs >= 0 else { return nil }
+                return Int(secs.rounded())
+            }
+            let firstCompleted = snap.finalizedURLs.first?.path
+            let destPath = snap.destinationURL?.path ?? ""
+
+            return UIP4LinkKvmTransfer.TransferTaskItem(
+                transferId: snap.transferId,
+                peerHostId: binding.peerHostId,
+                hostGeneration: binding.hostGeneration,
+                direction: direction,
+                phase: mappedPhase,
+                percent: snap.percentageInt,
+                bytesDone: snap.bytesDone,
+                totalBytes: snap.totalBytes,
+                filesDone: snap.completedFiles,
+                totalFiles: snap.totalFiles,
+                bytesPerSecond: snap.speedBytesPerSec,
+                etaSeconds: etaInt,
+                headline: snap.displayTitleWithCount,
+                destinationPath: destPath,
+                firstCompletedPath: firstCompleted,
+                isDropFallbackToDefault: snap.isDropFallbackToDefault,
+                failureKind: failureKind,
+                errorMessage: errorMessage
+            )
+        }
+    }
+
+    func transferQueueSummary() -> UIP4LinkKvmTransfer.TransferQueueSummary {
+        UIP4LinkKvmTransfer.TransferQueueSummary(tasks: transferTaskItems())
+    }
+
+    // MARK: - M3 / M4 / M5 Safe Action Methods
+
+    func requestDisconnectActivePeer() {
+        cancelPendingPeerConfirmations()
+        state.disconnectActivePeerKeepingSlot()
+        synchronize()
+    }
+
+    func requestUnpairActivePeer() {
+        guard let paired = state.peerLink.pairedPeer else { return }
+        pendingPeerSwitchPrompt = nil
+        pendingPeerSwitchSlot = nil
+        pendingPeerConfirmation = UIP4LinkKvmTransfer.PeerDisconnectActionModel.confirmationPrompt(
+            for: .unpairClearingActiveTrust,
+            targetHostId: paired.peerHostId,
+            targetHostName: paired.peerHostName
+        )
+    }
+
+    func confirmRemoveTrustedPeer(hostId: String) {
+        let name: String = {
+            if let slot = state.trustedPeerSlots.first(where: { $0.peerHostId == hostId }) {
+                return slot.peerHostName
+            }
+            if let paired = state.peerLink.pairedPeer, paired.peerHostId == hostId {
+                return paired.peerHostName
+            }
+            return hostId
+        }()
+        pendingPeerSwitchPrompt = nil
+        pendingPeerSwitchSlot = nil
+        pendingPeerConfirmation = UIP4LinkKvmTransfer.PeerDisconnectActionModel.confirmationPrompt(
+            for: .removeTrustedSlot,
+            targetHostId: hostId,
+            targetHostName: name
+        )
+    }
+
+    func executeConfirmedPeerAction() {
+        guard let prompt = pendingPeerConfirmation else { return }
+        pendingPeerConfirmation = nil
+        switch prompt.kind {
+        case .softDisconnectKeepingTrustSlot:
+            state.disconnectActivePeerKeepingSlot()
+        case .unpairClearingActiveTrust:
+            state.forgetPeer(hostId: prompt.targetHostId)
+        case .removeTrustedSlot:
+            if let slot = state.trustedPeerSlots.first(where: { $0.peerHostId == prompt.targetHostId }) {
+                state.removeTrustedPeerSlot(slot)
+            } else {
+                state.forgetPeer(hostId: prompt.targetHostId)
+            }
+        }
+        synchronize()
+    }
+
+    func switchToTrustedPeerSlot(_ slot: AppState.TrustedPeerSlot) {
+        if let active = state.peerLink.pairedPeer, active.peerHostId != slot.peerHostId {
+            let activeCount = state.clipboardSync.transfers.filter { $0.phase.isOngoing }.count
+            pendingPeerConfirmation = nil
+            pendingPeerSwitchSlot = slot
+            pendingPeerSwitchPrompt = UIP4LinkKvmTransfer.PeerDisconnectActionModel.switchPeerPrompt(
+                fromHostId: active.peerHostId,
+                fromHostName: active.peerHostName,
+                toHostId: slot.peerHostId,
+                toHostName: slot.peerHostName,
+                activeTransferCount: activeCount
+            )
+            return
+        }
+        executePeerSlotSwitch(slot)
+    }
+
+    func confirmPendingPeerSwitch() {
+        guard let slot = pendingPeerSwitchSlot else {
+            cancelPendingPeerConfirmations()
+            return
+        }
+        cancelPendingPeerConfirmations()
+        executePeerSlotSwitch(slot)
+    }
+
+    private func executePeerSlotSwitch(_ slot: AppState.TrustedPeerSlot) {
+        // Proactively advance guard generation before handing off to new host so in-flight buttons cannot cross-fire.
+        if transferActionGuard.currentPeerHostId != nil {
+            transferActionGuard.onActivePeerChanged(newHostId: nil)
+        }
+        state.connectToTrustedPeerSlot(slot)
+        synchronize()
+    }
+
+    func pullBackSharedDisplay(itemId: String) {
+        if let match = state.peerLink.matchedDdcMonitors.first(where: { $0.id == itemId }) {
+            state.pullBackDdcMonitorFromPeer(match)
+            return
+        }
+        if let smart = smartController(for: itemId),
+           let localPort = smart.effectiveLocalPort {
+            smart.switchSource(localPort)
+        }
+    }
+
+    func reclaimKvmFromUI() {
+        didReclaimKvmInCurrentConnection = true
+        state.reclaimKvmCursor()
+        synchronize()
+    }
+
+    func resumeOrToggleKvmCrossing() {
+        didReclaimKvmInCurrentConnection = false
+        state.toggleKvmCrossing()
+        synchronize()
+    }
+
+    func performTransferAction(
+        _ action: UIP4LinkKvmTransfer.TransferActionGuard.ActionKind,
+        item: UIP4LinkKvmTransfer.TransferTaskItem
+    ) {
+        let validation = transferActionGuard.validate(
+            action: action,
+            taskId: item.transferId,
+            expectedPeerHostId: item.peerHostId,
+            expectedGeneration: item.hostGeneration,
+            in: transferTaskItems()
+        )
+        switch validation {
+        case .allowed(let taskId):
+            transferGuardNotice = nil
+            switch action {
+            case .pause:
+                state.clipboardSync.pauseTransfer(transferId: taskId)
+            case .resume:
+                state.clipboardSync.resumeTransfer(transferId: taskId)
+            case .cancel:
+                state.clipboardSync.cancelTransfer(transferId: taskId)
+            case .dismiss:
+                state.clipboardSync.dismissTransfer(transferId: taskId)
+            case .reveal:
+                state.clipboardSync.revealCompletedFilesInFinder(transferId: taskId)
+            }
+            synchronize()
+        case .rejectedHostChanged:
+            transferGuardNotice = "当前活动主机已切换，已拦截发往旧主机的传输控制指令，未对新主机执行操作。"
+        case .rejectedTaskMissing:
+            transferGuardNotice = "该传输任务已结束或不存在，已忽略重复操作。"
+        case .rejectedPhaseNotAllowed:
+            if action == .reveal && item.phase == .verifying {
+                transferGuardNotice = "文件仍在校验落盘中，校验通过后即可定位结果。"
+            }
+        }
+    }
+
+    func clearArmedRemoteFilesIndex() {
+        state.clipboardSync.clearArmedRemoteFiles()
+        synchronize()
+    }
+
+    @discardableResult
+    func openLayoutFromPeer(source: UITransition.Route? = nil) -> UITransition.Result {
+        navigateToLayoutFromSource(source ?? currentRoute)
+    }
+
+    // MARK: - Private P4b Helpers
+
+    static func hotkeyDescriptor(from config: SoftKvmToggleHotkeyConfig) -> UIP4LinkKvmTransfer.KvmHotkeyDescriptor {
+        UIP4LinkKvmTransfer.KvmHotkeyDescriptor(
+            keyCode: config.keyCode,
+            modifiersRawValue: UInt(config.modifierFlagsRaw),
+            displayLabel: config.displayString
+        )
+    }
+
+    static func existingInputHotkeyBindings() -> [(name: String, keyCode: UInt16, modifiers: UInt)] {
+        InputHotkeyStore().allBindings().map { source, binding in
+            var mods: UInt = 0
+            if (binding.carbonModifiers & HotkeyBinding.shiftMask) != 0 {
+                mods |= UIP4LinkKvmTransfer.KvmHotkeyDescriptor.shiftMask
+            }
+            if (binding.carbonModifiers & HotkeyBinding.controlMask) != 0 {
+                mods |= UIP4LinkKvmTransfer.KvmHotkeyDescriptor.controlMask
+            }
+            if (binding.carbonModifiers & HotkeyBinding.optionMask) != 0 {
+                mods |= UIP4LinkKvmTransfer.KvmHotkeyDescriptor.optionMask
+            }
+            if (binding.carbonModifiers & HotkeyBinding.commandMask) != 0 {
+                mods |= UIP4LinkKvmTransfer.KvmHotkeyDescriptor.commandMask
+            }
+            return (
+                name: "切源快捷键（\(source.displayName)）",
+                keyCode: UInt16(binding.keyCode),
+                modifiers: mods
+            )
+        }
+    }
+
+    private static func classifyTransferFailure(_ message: String) -> UIP4LinkKvmTransfer.TransferFailureKind {
+        let lower = message.lowercased()
+        if lower.contains("空间") || lower.contains("space") || lower.contains("disk") {
+            return .insufficientSpace
+        }
+        if lower.contains("断") || lower.contains("disconnect") || lower.contains("连接") {
+            return .disconnected
+        }
+        if lower.contains("校验") || lower.contains("sha") || lower.contains("checksum") {
+            return .checksumMismatch
+        }
+        if lower.contains("取消") || lower.contains("cancel") {
+            return .cancelled
+        }
+        if lower.contains("冲突") || lower.contains("重名") || lower.contains("collision") {
+            return .collisionProtected
+        }
+        return .unknown
     }
 }

@@ -104,15 +104,102 @@ struct UIP3ContextMenuView: View {
         }
     }
 
-    // MARK: - Section 2: KVM & Calibration
+    // MARK: - Section 2: KVM & Calibration (Respects Independent 5-State KvmSessionMode)
 
     private func kvmAndCalibrationSection(
         items: [UIP3Shell.ContextMenuItemDescriptor],
         palette p: UIThemePaletteBridge
     ) -> some View {
-        UIBaseGroup(title: "键鼠与校准") {
+        let mode = adapter.kvmSessionMode()
+        let nonKvmItems = items.filter {
+            $0.id != .kvmToggleLock && $0.id != .kvmResume && $0.id != .kvmWaiting
+        }
+
+        return UIBaseGroup(title: "键鼠与校准") {
             VStack(spacing: p.spaceInline) {
-                ForEach(items, id: \.id) { item in
+                switch mode {
+                case .noPeer:
+                    if state.peerLink.pairedPeer != nil {
+                        UIBaseActionButton(
+                            title: "等待对端连接",
+                            systemImage: "arrow.left.arrow.right",
+                            variant: .standard,
+                            isDisabled: true,
+                            usesFloatingMaterial: true,
+                            compact: true
+                        ) {}
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                case .disabled:
+                    UIBaseActionButton(
+                        title: "开启跨屏",
+                        systemImage: "arrow.left.arrow.right",
+                        variant: .standard,
+                        isDisabled: !state.softKvm.isAccessibilityTrusted,
+                        usesFloatingMaterial: true,
+                        compact: true
+                    ) {
+                        onDismiss()
+                        adapter.resumeOrToggleKvmCrossing()
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                case .open:
+                    UIBaseActionButton(
+                        title: "锁定当前屏",
+                        systemImage: "lock",
+                        variant: .standard,
+                        usesFloatingMaterial: true,
+                        compact: true
+                    ) {
+                        handleAction(.kvmToggleLock)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    UIBaseActionButton(
+                        title: "紧急收回跨屏",
+                        systemImage: "escape",
+                        variant: .outlined,
+                        compact: true
+                    ) {
+                        onDismiss()
+                        adapter.reclaimKvmFromUI()
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                case .lockedCurrentScreen:
+                    UIBaseActionButton(
+                        title: "解锁跨屏",
+                        systemImage: "lock.open",
+                        variant: .prominent,
+                        compact: true
+                    ) {
+                        handleAction(.kvmToggleLock)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    UIBaseActionButton(
+                        title: "紧急收回跨屏",
+                        systemImage: "escape",
+                        variant: .outlined,
+                        compact: true
+                    ) {
+                        onDismiss()
+                        adapter.reclaimKvmFromUI()
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                case .reclaimed:
+                    UIBaseActionButton(
+                        title: "恢复跨屏",
+                        systemImage: "arrow.left.arrow.right",
+                        variant: .prominent,
+                        compact: true
+                    ) {
+                        onDismiss()
+                        adapter.resumeOrToggleKvmCrossing()
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                ForEach(nonKvmItems, id: \.id) { item in
                     UIBaseActionButton(
                         title: item.title,
                         systemImage: item.symbolName,
