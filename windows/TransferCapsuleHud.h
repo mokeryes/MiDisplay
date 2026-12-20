@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -52,6 +53,8 @@ namespace TransferHud
     {
         bool visible{ false };
         uint32_t slotId{ 0 };
+        std::wstring peerHostId;
+        uint64_t hostGeneration{ 0 };
         Direction direction{ Direction::None };
         Phase phase{ Phase::Idle };
         bool manifestFinal{ false };
@@ -96,12 +99,14 @@ namespace TransferHud
     struct RowLayout
     {
         uint32_t slotId{ 0 };
+        std::wstring peerHostId;
+        uint64_t hostGeneration{ 0 };
         Phase phase{ Phase::Idle };
         Direction direction{ Direction::None };
         bool isDropFallback{ false };
         CapsuleModel item{};
         RectF rowRect{};
-        RectF pauseResumeBtnRect{};     // 仅 Running / Paused 非空（双竖杠 || / 三角 ▶）
+        RectF pauseResumeBtnRect{};     // 仅真实 Running (!Preparing && !Verifying) / Paused 非空
         RectF cancelOrDismissBtnRect{}; // 每行右侧 × 按钮
         RectF actionBtnRect{};          // Completed 接收态的「打开目录」/「打开定位」胶囊按钮
     };
@@ -122,6 +127,19 @@ namespace TransferHud
         std::vector<RowLayout> rows;
         RectF overflowFooterRect{};
     };
+
+    inline constexpr bool IsPreparing(CapsuleModel const& item) noexcept
+    {
+        return !item.manifestFinal && item.totalBytes == 0u && item.bytesDone == 0u;
+    }
+
+    inline constexpr bool IsVerifying(CapsuleModel const& item) noexcept
+    {
+        return item.phase == Phase::Running
+            && item.manifestFinal
+            && item.totalBytes > 0u
+            && item.bytesDone >= item.totalBytes;
+    }
 
     inline bool IsFallbackDefaultNoticeModel(CapsuleModel const& model) noexcept
     {
@@ -210,6 +228,8 @@ namespace TransferHud
 
             RowLayout row{};
             row.slotId = item.slotId;
+            row.peerHostId = item.peerHostId;
+            row.hostGeneration = item.hostGeneration;
             row.phase = item.phase;
             row.direction = item.direction;
             row.isDropFallback = IsFallbackDefaultNoticeModel(item);
@@ -224,9 +244,11 @@ namespace TransferHud
                 rowTop + 34.0f
             };
 
-            if (item.phase == Phase::Running || item.phase == Phase::Paused)
+            if ((item.phase == Phase::Running && !IsPreparing(item) && !IsVerifying(item))
+                || item.phase == Phase::Paused)
             {
-                // 暂停/继续圆钮位于 × 左侧（6 DIP 间距，24×24 DIP，严格不重叠）
+                // 暂停/继续圆钮位于 × 左侧（6 DIP 间距，24×24 DIP，严格不重叠）；
+                // Preparing 与 100% Verifying 态严禁生成暂停按钮。
                 row.pauseResumeBtnRect = RectF{
                     row.cancelOrDismissBtnRect.left - 30.0f,
                     rowTop + 10.0f,
@@ -303,6 +325,20 @@ namespace TransferHud
     std::wstring FormatSpeedW(double bytesPerSec);
     std::wstring FormatEtaW(int etaSeconds);
 
+    struct ThemePalette
+    {
+        uint32_t surfaceArgb{ 0 };
+        uint32_t inkArgb{ 0 };
+        uint32_t secondaryArgb{ 0 };
+        uint32_t hairlineArgb{ 0 };
+        uint32_t jadeArgb{ 0 };
+        uint32_t emberArgb{ 0 };
+        uint32_t amberArgb{ 0 };
+        bool isDark{ false };
+
+        bool operator==(ThemePalette const&) const = default;
+    };
+
     class TransferCapsuleHud
     {
     public:
@@ -312,11 +348,19 @@ namespace TransferHud
         TransferCapsuleHud(TransferCapsuleHud const&) = delete;
         TransferCapsuleHud& operator=(TransferCapsuleHud const&) = delete;
 
+        void SetThemePalette(std::optional<ThemePalette> palette);
         void Update(CapsuleModel const& model);
         void Update(StackModel const& model);
         void UpdateStack(std::vector<CapsuleModel> const& items);
         void HideImmediately();
         bool IsVisible() const;
+
+        struct ActionTarget
+        {
+            uint32_t slotId{ 0 };
+            std::wstring peerHostId;
+            uint64_t hostGeneration{ 0 };
+        };
 
         std::function<void(uint32_t)> OnPause;
         std::function<void(uint32_t)> OnResume;
@@ -324,6 +368,14 @@ namespace TransferHud
         std::function<void(uint32_t)> OnDismiss;
         std::function<void(uint32_t, std::wstring const& /*firstPath*/, std::wstring const& /*destDir*/)> OnOpenFolder;
         std::function<void()> OnOpenMainWindow;
+
+        // Identity-bound callbacks (slotId + peerHostId + hostGeneration) for TransferActionGuard protection;
+        // when set, these take precedence over the legacy slotId-only callbacks above.
+        std::function<void(ActionTarget const&)> OnPauseGuarded;
+        std::function<void(ActionTarget const&)> OnResumeGuarded;
+        std::function<void(ActionTarget const&)> OnCancelGuarded;
+        std::function<void(ActionTarget const&)> OnDismissGuarded;
+        std::function<void(ActionTarget const&, std::wstring const& /*firstPath*/, std::wstring const& /*destDir*/)> OnOpenFolderGuarded;
 
     private:
 #ifdef _WIN32
@@ -336,6 +388,7 @@ namespace TransferHud
             OverflowFooter = 4,
             RowBody = 5,
         };
+        using HitPart = HoverPart;
 
         struct HitResult
         {
@@ -343,6 +396,16 @@ namespace TransferHud
             HoverPart part{ HoverPart::None };
 
             bool operator==(HitResult const&) const = default;
+        };
+
+        struct PressedHit
+        {
+            HitPart part{ HitPart::None };
+            uint32_t slotId{ 0 };
+            std::wstring peerHostId;
+            uint64_t hostGeneration{ 0 };
+
+            bool operator==(PressedHit const&) const = default;
         };
 
         static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
@@ -385,10 +448,12 @@ namespace TransferHud
         POINT m_windowPos{ 0, 0 };
         bool m_visible{ false };
         HitResult m_hover{};
+        PressedHit m_pressedHit{};
         bool m_trackingMouse{ false };
 
         StackLayout m_layout{};
 #endif
+        std::optional<ThemePalette> m_themePalette;
         std::vector<CapsuleModel> m_items;
     };
 } // namespace TransferHud

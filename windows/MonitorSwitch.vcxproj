@@ -184,6 +184,10 @@
     <ClInclude Include="UIP4DisplayLayoutModel.h" />
     <ClInclude Include="UIP4DisplayPage.h" />
     <ClInclude Include="UIP4LayoutPage.h" />
+    <ClInclude Include="UIP4LinkKvmTransferModel.h" />
+    <ClInclude Include="UIP4PeerPage.h" />
+    <ClInclude Include="UIP4KvmPage.h" />
+    <ClInclude Include="UIP4ClipFilesPage.h" />
     <ClInclude Include="UiTheme.h" />
     <ClInclude Include="Updater.h" />
     <ClInclude Include="Util.h" />
@@ -208,6 +212,9 @@
     <ClCompile Include="UIP3ControlCenterWindow.cpp" />
     <ClCompile Include="UIP4DisplayPage.cpp" />
     <ClCompile Include="UIP4LayoutPage.cpp" />
+    <ClCompile Include="UIP4PeerPage.cpp" />
+    <ClCompile Include="UIP4KvmPage.cpp" />
+    <ClCompile Include="UIP4ClipFilesPage.cpp" />
     <ClCompile Include="VolumeHud.cpp" />
     <ClCompile Include="VolumeKeys.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="VolumeSyncQueue.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>

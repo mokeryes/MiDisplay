@@ -1,6 +1,6 @@
 # 工程进度
 
-当前状态：**P4a 双端 M1 显示器控制（`D01–D27` / `Display-01`–`Display-11`）与 M2 排列/物理校准（`L01–L09` / `Layout-01`–`Layout-05`）全量迁移代码（`df92137`）、双路 L4 Opus 独立审计（Win 0 P0/0 P1，Mac 0 P0/10 P1 全部清零 + 12 项关键 P2 整改）与 macOS 全量单测/通用构建/稳定签名及 Windows 纯 C++20 跨平台单测已达标**，准备落盘集成分支 `feat/ui-refactor` 自动串联 P4b（严禁触碰 `dev`/`main`）；Windows 实机 MSVC/WinUI 3 编译运行（含 `< 15 MiB` 托盘内存）与双端真机 DDC/热插拔/双主题 GUI 手测诚实标注为 `未执行（需实机）`。
+当前状态：**P4b 双端 M3 设备连接（`N01–N08` / `Peer-01`–`03`）、M4 键鼠共享（`K01–K08` / `Peer-04`–`07`）与 M5 剪贴板/文件传输（`C01–C04`、`F01–F08` / `File-01`–`07`）28 项功能全量迁移代码（`bd4a8f7`）、双路 L4 Carbon High 独立审计（Mac 2 P0/5 P1 与 Win 2 P0/4 P1 全部清零 + 5 项 P2 整改）与 macOS 全量单测/通用构建/稳定签名及 Windows 纯 C++20 跨平台单测已达标**，准备落盘集成分支 `feat/ui-refactor` 自动串联 P4c（严禁触碰 `dev`/`main`）；Windows 实机 MSVC/WinUI 3 编译运行（含 `< 15 MiB` 托盘内存）与双机真机协同/KVM/文件传输手测诚实标注为 `未执行（需实机）`。
 
 | 阶段 | 现状 | 下一项证据 |
 | --- | --- | --- |
@@ -12,8 +12,9 @@
 | P1-10 | **macOS `B02` 通过**（版本 `2.8.0`、`x86_64 arm64`、稳定签名无 `cdhash`）；L4 `claude-opus-5-5-medium` 审校 **`APPROVE`** | Windows 实机 `B01`（MSVC `/std:c++20 /W4` + `msbuild Release x64` + `TrayMemory.ps1` 含 N5 `< 15 MiB`） |
 | P2 | 已落盘 `feat/ui-refactor`（`002a69d`）；L4 `claude-opus-5-5-medium` 审校 **`APPROVE`**（0 P0/P1）；双端引擎与共享夹具 0 漂移 | Windows 实机 MSVC/WinUI 3 编译运行与 Mac 样件窗实机手测（见 `P2/TESTS.md`） |
 | P3 | 已落盘 `feat/ui-refactor`（`0ce1df8`）；`Shell-01`–`Shell-07` + 首条亮度闭环 + N1/N3 根修落地；L4 审校 2 P0 / 8 P1 / 7 P2 全部清零 | 待 Windows 实机 MSVC/WinUI 3 编译与 `TrayMemory.ps1` 及双端真机 GUI/热插拔手测（见 `P3/TESTS.md`） |
-| P4a | **代码与 Mac/C++20 门禁已通过（`df92137`）**；M1（`D01–D27` / `Display-01`–`11`）+ M2（`L01–L09` / `Layout-01`–`05`）双端全量落地；双路 L4 Opus 审校 0 P0 / 10 P1 全部清零并补齐回归单测 | 落盘 `feat/ui-refactor` 自动串联 P4b；待 Windows 实机 MSVC/WinUI 3 编译、`TrayMemory.ps1` 及双端真机 DDC/热插拔/双主题手测（见 `P4/P4A_TESTS.md`） |
-| P4b–P5 | 排队串联中（P4b 挂载于 P4a 合入 `feat/ui-refactor` 后自动拉起） | P4a 落盘 `feat/ui-refactor` 后自动拉起 P4b |
+| P4a | 已落盘 `feat/ui-refactor`（`794fc26`）；M1（`D01–D27` / `Display-01`–`11`）+ M2（`L01–L09` / `Layout-01`–`05`）双端全量落地；双路 L4 Opus 审校 0 P0 / 10 P1 全部清零 | 待 Windows 实机 MSVC/WinUI 3 编译、`TrayMemory.ps1` 及双端真机 DDC/热插拔/双主题手测（见 `P4/P4A_TESTS.md`） |
+| P4b | **代码与 Mac/C++20 门禁已通过（`bd4a8f7`）**；M3（`N01–N08`）+ M4（`K01–K08`）+ M5（`C01–C04`/`F01–F08`）28 项功能与 `Peer-01..07`/`File-01..07` 双端全量落地；双路 L4 Carbon High 审计 4 P0 / 9 P1 全部清零 | 落盘 `feat/ui-refactor` 自动串联 P4c；待 Windows 实机 MSVC/WinUI 3 编译、`TrayMemory.ps1` 及双机真机协同/KVM/传输手测（见 `P4/P4B_TESTS.md`） |
+| P4c–P5 | 排队串联中（P4c 挂载于 P4b 合入 `feat/ui-refactor` 后自动拉起） | P4b 落盘 `feat/ui-refactor` 后自动拉起 P4c |
 
 ## 编码 Agent 追加记录
 
@@ -47,3 +48,9 @@
 | P4a Windows 纯 C++20 跨平台单测与静态红线 | macOS `clang++ -std=c++20 -Wall -Wextra -Werror -I windows` | `df92137` | 通过 | `UIP4DisplayLayoutTests`（327 checks）、`UIP3ShellTests`（422 checks）、`UIThemeTests`（3391 assertions）、`DdcTests`（11/11）、`PanelPlacementTests` 零警告全绿；`MonitorSwitch.vcxproj` XML 通过、`TrayHost.cpp` 与 WinUI 裸 `[this]` 0 违规（不替代 Windows MSVC/WinUI 3 实机编译） | 主责团队 |
 | P4a Windows 实机 MSVC/WinUI 3 编译与 `TrayMemory.ps1` | Windows VS 2022 x64 实机 | `df92137` | 未运行 | 未执行（需实机）：当前无 Windows 实机/SDK，需补跑 `windows/build.ps1`、`UITransitionTests.cpp`、`SystemDisplayTests.cpp` 等 Win32 单测与 `< 15 MiB` 托盘内存门禁（见 `P4/P4A_TESTS.md`） | Windows 实机验收 |
 | P4a 双端真机 DDC/热插拔/校准/双主题 GUI 验收（`T02`/`T03`/`T05`/`T08`/`T15`/`TH06`） | macOS / Windows 桌面现场 | `df92137` | 未运行 | 未执行（需实机）：纯状态机、G01 安全端口学习与 T05 单次 `Esc` 契约已由自动化单测覆盖，真机物理 DDC/拔屏/实屏标尺与双主题视觉观感待实机手测（见 `P4/P4A_TESTS.md`） | 用户 / 实机验收 |
+| P4b M3（`N01–N08`）+ M4（`K01–K08`）+ M5（`C01–C04`/`F01–F08`）双端 28 项功能全迁移 | macOS / Windows 源码 | `bd4a8f7`（基线 `794fc26`） | 通过 | `git diff --shortstat 794fc26..bd4a8f7`：44 files, +14017/-324；`git diff --check` 零问题；`core-rs/`、`MiDisplayInputService.vcxproj`、`TrayProtocol.h` 零改动；默认批次推进至 `63` 且保留 `MIDISPLAY_LEGACY_UI=1` 与按位回退 | 主责团队 |
+| P4b 双路 L4 独立只读审计与 Wave 4 全面清零 | detached HEAD（`6df081b`）→ 修复（`bd4a8f7`） | `bd4a8f7` | 通过 | `gemini-4-carbon-high`（`3p` 红区跨家族异构审计）分端检出：Mac `2 P0 / 5 P1 / 3 P2`（`96a1cb7` 全部 P0/P1 + 2 P2 清零），Win `2 P0 / 4 P1 / 3 P2`（`693bc79` 全部 P0/P1/P2 清零并补 C++20 单测，见 `P4/P4B_REVIEW.md`） | 主责团队 |
+| P4b Mac 全量单测、通用架构构建与稳定签名 | macOS `arm64` | `bd4a8f7` | 通过 | `./test.sh` 全绿（含 `UIP4LinkKvmTransfer Swift tests passed`、`UIP4DisplayLayout`、`UIP3Shell`、`UITheme`、`UITransition` 等）；`./build.sh` 2.8.0 零告警成功、`lipo`: `x86_64 arm64`、`codesign --verify --deep --strict` 退出码 0、DR 锚定 `subject.OU = R743M6RVJ8` 且不含 `cdhash` | 主责团队 |
+| P4b Windows 纯 C++20 跨平台单测与静态红线 | macOS `clang++ -std=c++20 -Wall -Wextra -Werror -I windows` | `bd4a8f7` | 通过 | `UIP4LinkKvmTransferTests`（283 checks）、`UIP4DisplayLayoutTests`（323 checks）、`UIP3ShellTests`（446 checks）、`UIThemeTests`（3391 assertions）零警告全绿；`TransferCapsuleHud.cpp` & `CursorPortalOverlay.cpp` 语法校验零警告；`xmllint` 校验 `.vcxproj` 通过、`TrayHost.cpp` 与 WinUI 裸 `[this]` 0 违规（不替代 Windows MSVC/WinUI 3 实机编译） | 主责团队 |
+| P4b Windows 实机 MSVC/WinUI 3 编译与 `TrayMemory.ps1` | Windows VS 2022 x64 实机 | `bd4a8f7` | 未运行 | 未执行（需实机）：当前无 Windows 实机/SDK，需补跑 `windows/build.ps1`、Win32 单测（`UITransitionTests`/`PeerTests`/`SoftKvmTests`/`ClipboardAndFileSyncTests`/`InputServiceTests`）与 `< 15 MiB` 托盘内存门禁（见 `P4/P4B_TESTS.md`） | Windows 实机验收 |
+| P4b 双机真机协同/KVM/传输与双主题 GUI 验收（`T04`/`T06`/`T08`/`T09`/`T10`/`T14`/`TH06`/`TH07`） | macOS + Windows 双机现场 | `bd4a8f7` | 未运行 | 未执行（需实机）：纯状态机、800ms 三连 `Esc` 尾窗、主机切换防串台与胶囊按下锁定已由自动化单测覆盖，双机实联跨屏、拖放、防火墙、输入服务与双主题观感待实机手测（见 `P4/P4B_TESTS.md`） | 用户 / 实机验收 |

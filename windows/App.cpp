@@ -5,6 +5,7 @@
 #include "TrayIcon.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
 using namespace winrt;
@@ -14,6 +15,12 @@ using namespace TrayProtocol;
 
 namespace
 {
+    int64_t SteadyNowMs() noexcept
+    {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
     std::wstring BuildMonitorStableId(TrayProtocol::MonitorTabItem const& tab)
     {
         if (tab.backend == TrayProtocol::DisplayBackend::Smart)
@@ -225,6 +232,23 @@ void App::RegisterP3Presenters()
         m_p3ControlCenter->PresentRoute(m_p3NavState.CurrentRoute(), summary, revision);
         return true;
     });
+
+    // P4b Batches 3..5: Peer (3), Kvm (4), Clip & Files (5). Batches 6..7 remain unregistered (legacy fallback).
+    auto registerControlCenterBatch = [this, syncNavForPresenter](unsigned batch) {
+        m_presenters.Register(batch, [this, syncNavForPresenter](UITransition::Route const& route) {
+            if (m_p3QuickPanel && m_p3QuickPanel->IsVisible()) m_p3QuickPanel->HidePanel();
+            if (m_p3ContextMenu && m_p3ContextMenu->IsVisible()) m_p3ContextMenu->HideMenu();
+            EnsureP3ControlCenter();
+            auto const summary = m_transition ? m_transition->State() : ProjectCurrentSummary();
+            auto const revision = m_transition ? m_transition->Revision() : 0u;
+            syncNavForPresenter(route, summary);
+            m_p3ControlCenter->PresentRoute(m_p3NavState.CurrentRoute(), summary, revision);
+            return true;
+        });
+    };
+    registerControlCenterBatch(3);
+    registerControlCenterBatch(4);
+    registerControlCenterBatch(5);
 }
 
 void App::EnsureP3ThemeRuntime()
@@ -250,6 +274,16 @@ void App::EnsureP3QuickPanel()
     };
     cbs.requestExit = [this] { RequestExit(); };
     cbs.trayRectProvider = [this](RECT& rect) { return TrayIcon::GetIconRect(m_tray, rect); };
+    cbs.getTransferHostGeneration = [this]() { return m_transferActionGuard.HostGeneration(); };
+    cbs.performTransferAction = [this](
+        UIP4LinkKvmTransfer::TransferActionKind action,
+        uint32_t slotId,
+        std::wstring const& peerHostId,
+        uint64_t hostGeneration)
+    {
+        return PerformGuardedTransferAction(action, slotId, peerHostId, hostGeneration);
+    };
+    cbs.getKvmEmergencyReclaimed = [this]() { return m_kvmEmergencyReclaimed; };
 
     m_p3QuickPanel = std::make_unique<UIP3QuickPanel>(
         m_state,
@@ -275,6 +309,7 @@ void App::EnsureP3ContextMenu()
     cbs.openRoute = [this](UITransition::Route const& route) { OpenP3ControlCenterRoute(route, false); };
     cbs.requestExit = [this] { RequestExit(); };
     cbs.trayRectProvider = [this](RECT& rect) { return TrayIcon::GetIconRect(m_tray, rect); };
+    cbs.getKvmEmergencyReclaimed = [this]() { return m_kvmEmergencyReclaimed; };
 
     m_p3ContextMenu = std::make_unique<UIP3ContextMenu>(
         m_state,
@@ -301,6 +336,22 @@ void App::EnsureP3ControlCenter()
         return SendCopyData(PeerApplyLayoutId, &payload, sizeof(payload));
     };
     cbs.openLayoutFromPeer = [this] { OpenP3LayoutFromPeer(); };
+    cbs.connectPeerIp = [this](std::string const& ip, uint16_t ctrlPort) {
+        return SendPeerConnectIp(ip, ctrlPort);
+    };
+    cbs.transferBridge.getHostGeneration = [this]() {
+        return m_transferActionGuard.HostGeneration();
+    };
+    cbs.transferBridge.performTransferAction = [this](
+        UIP4LinkKvmTransfer::TransferActionKind action,
+        uint32_t slotId,
+        std::wstring const& peerHostId,
+        uint64_t hostGeneration)
+    {
+        return PerformGuardedTransferAction(action, slotId, peerHostId, hostGeneration);
+    };
+    cbs.getKvmEmergencyReclaimed = [this]() { return m_kvmEmergencyReclaimed; };
+    cbs.getPendingTrustReceivedAtMs = [this]() { return m_pendingTrustReceivedAtMs; };
     cbs.isPageMigrated = [this](UITransition::Page p) {
         return m_policy.Permits(p, kP3InstalledBatchesMask);
     };
@@ -431,11 +482,90 @@ bool App::SendSwitchDdcInputByTargetId(std::wstring const& id, uint8_t vcpOpcode
     return SendCopyData(TrayProtocol::SwitchDdcInputByTargetId, &payload, sizeof(payload));
 }
 
+bool App::SendPeerConnectIp(std::string const& ip, uint16_t ctrlPort)
+{
+    if (ip.empty()) return false;
+    TrayProtocol::PeerConnectIpPayload payload{};
+    size_t const n = (std::min)(ip.size(), std::size(payload.ip) - 1);
+    std::memcpy(payload.ip, ip.data(), n);
+    payload.ip[n] = '\0';
+    payload.ctrlPort = ctrlPort > 0u ? ctrlPort : UIP4LinkKvmTransfer::kDefaultPeerControlPort;
+    return SendCopyData(TrayProtocol::PeerConnectIpId, &payload, sizeof(payload));
+}
+
+bool App::PerformGuardedTransferAction(
+    UIP4LinkKvmTransfer::TransferActionKind action,
+    uint32_t slotId,
+    std::wstring const& peerHostId,
+    uint64_t hostGeneration)
+{
+    auto const tasks = UIP4LinkKvmTransfer::ProjectTransferTasks(m_state, m_transferActionGuard.HostGeneration());
+    auto const check = m_transferActionGuard.Validate(action, slotId, peerHostId, hostGeneration, tasks);
+    if (check != UIP4LinkKvmTransfer::TransferActionCheck::Allowed)
+    {
+        return false;
+    }
+
+    switch (action)
+    {
+    case UIP4LinkKvmTransfer::TransferActionKind::Pause:
+        PostCommand(Command::PauseFileTransfer, static_cast<int>(slotId));
+        return true;
+    case UIP4LinkKvmTransfer::TransferActionKind::Resume:
+        PostCommand(Command::ResumeFileTransfer, static_cast<int>(slotId));
+        return true;
+    case UIP4LinkKvmTransfer::TransferActionKind::Cancel:
+        PostCommand(Command::CancelFileTransfer, static_cast<int>(slotId));
+        return true;
+    case UIP4LinkKvmTransfer::TransferActionKind::Dismiss:
+        PostCommand(Command::DismissTransferCapsule, static_cast<int>(slotId));
+        return true;
+    case UIP4LinkKvmTransfer::TransferActionKind::RevealResult:
+        for (auto const& task : tasks)
+        {
+            if (task.slotId == slotId && task.CanRevealResult())
+            {
+                ClipboardAndFileSync::OpenFolderAndSelectPath(task.firstPath, task.destDir);
+                return true;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+std::optional<TransferHud::ThemePalette> App::BuildTransferCapsulePalette() const
+{
+    if (!IsP3ShellActive() || !m_p3ThemeRuntime)
+    {
+        return std::nullopt;
+    }
+    auto const& snap = m_p3ThemeRuntime->Snapshot();
+    if (snap.environment.highContrast)
+    {
+        return std::nullopt;
+    }
+    TransferHud::ThemePalette p{};
+    p.isDark = (snap.effectiveMode == UITheme::ResolvedMode::Dark);
+    p.surfaceArgb = snap.tokens.Color("color.surface").WithAlpha(0xFF).ToArgb32();
+    p.inkArgb = snap.tokens.Color("color.ink").WithAlpha(0xFF).ToArgb32();
+    p.secondaryArgb = snap.tokens.Color("color.secondary").WithAlpha(0xFF).ToArgb32();
+    p.hairlineArgb = snap.tokens.Color("color.line").WithAlpha(0xFF).ToArgb32();
+    p.jadeArgb = snap.tokens.Color("color.positive").WithAlpha(0xFF).ToArgb32();
+    p.emberArgb = snap.tokens.Color("color.error").WithAlpha(0xFF).ToArgb32();
+    p.amberArgb = snap.tokens.Color("color.warning").WithAlpha(0xFF).ToArgb32();
+    return p;
+}
+
 void App::SyncOverlayThemeTokens()
 {
+    if (m_transferCapsule)
+    {
+        m_transferCapsule->SetThemePalette(BuildTransferCapsulePalette());
+    }
+
     // Forward ONLY 4 pure-visual ARGB tokens (accent / surface / ink / line) to the tray-hosted real-screen
-    // calibration overlay. The overlay is a smoked dark floating layer, so surface is always the DARK tone
-    // and ink / accent the LIGHT tone regardless of light/dark appearance. Disabled under high contrast.
+    // calibration overlay and cursor portal overlay. Disabled under high contrast.
     if (!IsP3ShellActive() || !m_p3ThemeRuntime)
     {
         if (m_overlayThemeSent && m_tray && IsWindow(m_tray) && m_endpoint)
@@ -468,12 +598,13 @@ void App::SyncOverlayThemeTokens()
     auto const surfaceTok = snap.tokens.Color("color.surface");
     auto const inkTok = snap.tokens.Color("color.ink");
     auto const lineTok = snap.tokens.Color("color.line");
+    auto const positiveTok = snap.tokens.Color("color.positive");
     auto const darkTone = dark ? surfaceTok : inkTok;
     auto const lightTone = dark ? inkTok : surfaceTok;
 
     TrayProtocol::OverlayThemeTokensPayload payload{};
     payload.active = useTokens;
-    payload.accentArgb = lightTone.WithAlpha(0xFF).ToArgb32();
+    payload.accentArgb = positiveTok.WithAlpha(0xFF).ToArgb32();
     payload.surfaceArgb = darkTone.WithAlpha(0xFF).ToArgb32();
     payload.inkArgb = lightTone.WithAlpha(0xFF).ToArgb32();
     payload.lineArgb = lineTok.WithAlpha(0xFF).ToArgb32();
@@ -482,6 +613,45 @@ void App::SyncOverlayThemeTokens()
         m_overlayThemeSent = true;
         m_lastOverlayThemeSequence = snap.sequence;
         s_lastOverlayTray = m_tray;
+    }
+}
+
+void App::UpdateKvmEmergencyReclaimFromSnapshot()
+{
+    if (!m_state.peerControlConnected || !m_state.kvmEnabled || m_state.kvmCrossingActive)
+    {
+        m_kvmEmergencyReclaimed = false;
+    }
+    else if (m_prevKvmCrossingActive
+        && !m_state.kvmCrossingActive
+        && m_state.peerControlConnected
+        && m_state.kvmEnabled
+        && m_state.kvmState == 1)
+    {
+        m_kvmEmergencyReclaimed = true;
+    }
+    m_prevKvmCrossingActive = m_state.kvmCrossingActive;
+}
+
+void App::UpdatePendingTrustArrivalFromSnapshot()
+{
+    if (!m_state.hasPendingTrust)
+    {
+        m_trackedPendingTrust = false;
+        m_trackedPendingTrustHostId.clear();
+        m_pendingTrustReceivedAtMs = 0;
+        return;
+    }
+    auto const* end = std::find(
+        std::begin(m_state.pendingTrustHostId),
+        std::end(m_state.pendingTrustHostId),
+        '\0');
+    std::string incomingHostId(std::begin(m_state.pendingTrustHostId), end);
+    if (!m_trackedPendingTrust || incomingHostId != m_trackedPendingTrustHostId)
+    {
+        m_trackedPendingTrust = true;
+        m_trackedPendingTrustHostId = std::move(incomingHostId);
+        m_pendingTrustReceivedAtMs = SteadyNowMs();
     }
 }
 
@@ -537,6 +707,14 @@ void App::OpenLegacySettingsPane(UITransition::Pane pane)
 void App::OpenP3ControlCenterNormal()
 {
     auto const summary = m_transition ? m_transition->State() : ProjectCurrentSummary();
+    if (m_pendingTrustRouteOnOpen && m_state.hasPendingTrust)
+    {
+        m_pendingTrustRouteOnOpen = false;
+        auto const resolved = m_p3NavState.OpenExplicit({ UITransition::Page::Peer }, summary);
+        DispatchUI({ UITransition::Kind::Open, resolved });
+        return;
+    }
+    m_pendingTrustRouteOnOpen = false;
     auto const route = m_p3NavState.OpenNormal(summary);
     DispatchUI({ UITransition::Kind::Open, route });
 }
@@ -568,6 +746,14 @@ LRESULT App::Request(UINT message, LPARAM value)
 
 void App::PostCommand(Command cmd, int value)
 {
+    if (cmd == Command::ReclaimKvmCursor)
+    {
+        m_kvmEmergencyReclaimed = true;
+    }
+    else if (cmd == Command::ToggleKvmCrossing)
+    {
+        m_kvmEmergencyReclaimed = false;
+    }
     if (m_transition && cmd == Command::Refresh)
     {
         DispatchUI({ UITransition::Kind::Refresh });
@@ -808,6 +994,11 @@ LRESULT CALLBACK App::MessageProc(HWND hwnd, UINT message, WPARAM w, LPARAM l)
         if (self->m_p3QuickPanel) self->m_p3QuickPanel->HidePanel();
         if (self->m_p3ContextMenu) self->m_p3ContextMenu->HideMenu();
         if (self->m_p3ControlCenter) self->m_p3ControlCenter->Hide();
+        if (self->m_transferCapsule)
+        {
+            self->m_transferCapsule->HideImmediately();
+            self->m_transferCapsule.reset();
+        }
         self->m_p3QuickPanel.reset();
         self->m_p3ContextMenu.reset();
         self->m_p3ControlCenter.reset();
@@ -846,6 +1037,10 @@ LRESULT CALLBACK App::MessageProc(HWND hwnd, UINT message, WPARAM w, LPARAM l)
                     self->m_p3BuiltinId.clear();
                 }
             }
+            self->m_transferActionGuard.OnActivePeerChanged(
+                UIP4LinkKvmTransfer::Detail::Utf8BufferToWide(self->m_state.peerHostId));
+            self->UpdateKvmEmergencyReclaimFromSnapshot();
+            self->UpdatePendingTrustArrivalFromSnapshot();
             UITransition::Summary summary{};
             uint64_t revision = 0;
             bool dragInterrupted = false;
@@ -873,13 +1068,39 @@ LRESULT CALLBACK App::MessageProc(HWND hwnd, UINT message, WPARAM w, LPARAM l)
             if (self->m_settings) self->m_settings->ApplySnapshot(self->m_state);
             self->SyncTransferCapsule();
 
-            // 首次来连信任请求自动置顶 SettingsWindow -> Pane::Synergy，避免用户停在托盘漏看确认横幅
+            // N02: Inbound trust request handling.
+            // New UI (IsP3ShellActive): never steal background focus and never auto-approve;
+            // if Control Center is already visible, switch it to Page::Peer in-place without stealing focus,
+            // otherwise mark m_pendingTrustRouteOnOpen so opening Control Center lands directly on Page::Peer.
             bool becamePendingTrust = (!self->m_wasPendingTrust && self->m_state.hasPendingTrust);
             self->m_wasPendingTrust = self->m_state.hasPendingTrust;
+            if (!self->m_state.hasPendingTrust)
+            {
+                self->m_pendingTrustRouteOnOpen = false;
+            }
             if (becamePendingTrust)
             {
-                if (self->m_transition) self->DispatchUI({ UITransition::Kind::Open, { UITransition::Page::Peer } });
-                else self->Show(View::SettingsSynergy);
+                if (self->IsP3ShellActive())
+                {
+                    if (self->m_p3ControlCenter && self->m_p3ControlCenter->IsVisible())
+                    {
+                        self->m_p3NavState.OpenExplicit({ UITransition::Page::Peer }, summary);
+                        self->m_p3ControlCenter->PresentRoute(
+                            self->m_p3NavState.CurrentRoute(), summary, revision, /*stealFocus=*/false);
+                    }
+                    else
+                    {
+                        self->m_pendingTrustRouteOnOpen = true;
+                    }
+                }
+                else if (self->m_transition)
+                {
+                    self->DispatchUI({ UITransition::Kind::Open, { UITransition::Page::Peer } });
+                }
+                else
+                {
+                    self->Show(View::SettingsSynergy);
+                }
             }
             return 0;
         }
@@ -890,6 +1111,11 @@ LRESULT CALLBACK App::MessageProc(HWND hwnd, UINT message, WPARAM w, LPARAM l)
 
 void App::SyncTransferCapsule()
 {
+    bool const useGuardedP4bFiles = IsP3ShellActive()
+        && m_policy.Permits(UITransition::Page::Files, kP3InstalledBatchesMask);
+    std::wstring const currentPeerHostId = m_transferActionGuard.CurrentPeerHostId();
+    uint64_t const currentHostGen = m_transferActionGuard.HostGeneration();
+
     std::vector<TransferHud::CapsuleModel> items;
     int const count = std::clamp(m_state.transferCount, 0, MaxTransferSlots);
     items.reserve(static_cast<size_t>(count));
@@ -899,10 +1125,13 @@ void App::SyncTransferCapsule()
         auto const& slot = m_state.transfers[i];
         if (!slot.capsuleVisible) continue;
         if (slot.phase != 1 && slot.phase != 2 && slot.phase != 3 && slot.phase != 5) continue;
+        if (useGuardedP4bFiles && slot.slotId == 0u) continue;
 
         TransferHud::CapsuleModel model{};
         model.visible = true;
         model.slotId = slot.slotId;
+        model.peerHostId = currentPeerHostId;
+        model.hostGeneration = currentHostGen;
         model.direction = static_cast<TransferHud::Direction>(slot.direction);
         model.phase = static_cast<TransferHud::Phase>(slot.phase);
         model.manifestFinal = slot.manifestFinal;
@@ -922,14 +1151,17 @@ void App::SyncTransferCapsule()
         items.push_back(std::move(model));
     }
 
-    // 兼容旧单槽投影兜底（transferCount == 0 但顶层镜像仍有可见任务时）
-    if (items.empty()
+    // 兼容旧单槽投影兜底（仅在旧 UI / Batch 5 未启用时允许 slotId == 0 兜底）
+    if (!useGuardedP4bFiles
+        && items.empty()
         && m_state.transferCapsuleVisible
         && (m_state.transferPhase == 1 || m_state.transferPhase == 2 || m_state.transferPhase == 3 || m_state.transferPhase == 5))
     {
         TransferHud::CapsuleModel model{};
         model.visible = true;
         model.slotId = 0;
+        model.peerHostId = currentPeerHostId;
+        model.hostGeneration = currentHostGen;
         model.direction = static_cast<TransferHud::Direction>(m_state.transferDirection);
         model.phase = static_cast<TransferHud::Phase>(m_state.transferPhase);
         model.manifestFinal = m_state.transferManifestFinal;
@@ -959,6 +1191,63 @@ void App::SyncTransferCapsule()
     if (!m_transferCapsule)
     {
         m_transferCapsule = std::make_unique<TransferHud::TransferCapsuleHud>();
+        auto isP4bFilesGuarded = [this]() {
+            return IsP3ShellActive() && m_policy.Permits(UITransition::Page::Files, kP3InstalledBatchesMask);
+        };
+        m_transferCapsule->OnPauseGuarded = [this, isP4bFilesGuarded](TransferHud::ActionTarget const& target) {
+            if (isP4bFilesGuarded())
+            {
+                PerformGuardedTransferAction(
+                    UIP4LinkKvmTransfer::TransferActionKind::Pause,
+                    target.slotId, target.peerHostId, target.hostGeneration);
+                return;
+            }
+            PostCommand(Command::PauseFileTransfer, static_cast<int>(target.slotId));
+        };
+        m_transferCapsule->OnResumeGuarded = [this, isP4bFilesGuarded](TransferHud::ActionTarget const& target) {
+            if (isP4bFilesGuarded())
+            {
+                PerformGuardedTransferAction(
+                    UIP4LinkKvmTransfer::TransferActionKind::Resume,
+                    target.slotId, target.peerHostId, target.hostGeneration);
+                return;
+            }
+            PostCommand(Command::ResumeFileTransfer, static_cast<int>(target.slotId));
+        };
+        m_transferCapsule->OnCancelGuarded = [this, isP4bFilesGuarded](TransferHud::ActionTarget const& target) {
+            if (isP4bFilesGuarded())
+            {
+                PerformGuardedTransferAction(
+                    UIP4LinkKvmTransfer::TransferActionKind::Cancel,
+                    target.slotId, target.peerHostId, target.hostGeneration);
+                return;
+            }
+            PostCommand(Command::CancelFileTransfer, static_cast<int>(target.slotId));
+        };
+        m_transferCapsule->OnDismissGuarded = [this, isP4bFilesGuarded](TransferHud::ActionTarget const& target) {
+            if (isP4bFilesGuarded())
+            {
+                PerformGuardedTransferAction(
+                    UIP4LinkKvmTransfer::TransferActionKind::Dismiss,
+                    target.slotId, target.peerHostId, target.hostGeneration);
+                return;
+            }
+            PostCommand(Command::DismissTransferCapsule, static_cast<int>(target.slotId));
+        };
+        m_transferCapsule->OnOpenFolderGuarded = [this, isP4bFilesGuarded](
+            TransferHud::ActionTarget const& target,
+            std::wstring const& firstPath,
+            std::wstring const& destDir)
+        {
+            if (isP4bFilesGuarded())
+            {
+                PerformGuardedTransferAction(
+                    UIP4LinkKvmTransfer::TransferActionKind::RevealResult,
+                    target.slotId, target.peerHostId, target.hostGeneration);
+                return;
+            }
+            ClipboardAndFileSync::OpenFolderAndSelectPath(firstPath, destDir);
+        };
         m_transferCapsule->OnPause = [this](uint32_t slotId) {
             PostCommand(Command::PauseFileTransfer, static_cast<int>(slotId));
         };
@@ -975,10 +1264,18 @@ void App::SyncTransferCapsule()
             ClipboardAndFileSync::OpenFolderAndSelectPath(firstPath, destDir);
         };
         m_transferCapsule->OnOpenMainWindow = [this] {
-            Show(View::Panel);
+            if (IsP3ShellActive())
+            {
+                OpenP3ControlCenterRoute({ UITransition::Page::Files }, false);
+            }
+            else
+            {
+                Show(View::Panel);
+            }
         };
     }
 
+    m_transferCapsule->SetThemePalette(BuildTransferCapsulePalette());
     m_transferCapsule->UpdateStack(items);
 }
 

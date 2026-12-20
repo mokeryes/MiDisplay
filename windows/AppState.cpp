@@ -8648,10 +8648,11 @@ void AppState::ConnectPeerByDiscoveredIndex(int discoveredIndex)
     }
 }
 
-void AppState::ConnectPeerByIp(std::string const& ip)
+void AppState::ConnectPeerByIp(std::string const& ip, uint16_t ctrlPort)
 {
     if (!m_peerLink || ip.empty()) return;
-    m_peerLink->ConnectToIp(ip);
+    uint16_t const effectivePort = ctrlPort > 0u ? ctrlPort : PeerProtocol::kTcpControlPort;
+    m_peerLink->ConnectToIp(ip, effectivePort);
 }
 
 void AppState::RespondPendingPeerTrust(bool allow)

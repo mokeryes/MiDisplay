@@ -81,6 +81,9 @@ final class UIP3ControlCenterWindowController: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         boundAdapter?.cancelActiveBrightnessDrag(reason: .cancelled)
         boundAdapter?.cancelLayoutDraft()
+        boundAdapter?.cancelKvmHotkeyRecording()
+        boundAdapter?.stopKvmHotkeyMonitor()
+        boundAdapter?.cancelPendingPeerConfirmations()
         boundState?.onPanelClosed()
         boundState?.applyDockPolicy()
     }
@@ -91,19 +94,22 @@ final class UIP3ControlCenterWindowController: NSObject, NSWindowDelegate {
         let target = UIP3Shell.EscPriorityResolver.resolve(
             isCalibrationActive: boundState?.screenCalibration.isActive == true,
             isSystemDialogOrMenuOpen: NSApp.modalWindow != nil,
-            isShortcutRecording: false,
-            hasActiveDragOrConfirm: hasActiveDraft,
+            isShortcutRecording: boundAdapter?.isKvmHotkeyRecording == true,
+            hasActiveDragOrConfirm: hasActiveDraft || (boundAdapter?.hasPendingPeerConfirm == true),
             isQuickPanelOrMenuOpen: MenuBarController.shared?.isPanelVisible == true,
             isControlCenterOpen: isVisible,
             platform: .macOS
         )
         switch target {
-        case .calibration, .systemDialog, .shortcutRecorder, .controlCenter, .none:
+        case .calibration, .systemDialog, .controlCenter, .none:
             // Preserve macOS native Cmd+W close behavior; Esc never closes Control Center or quits the app.
             return
+        case .shortcutRecorder:
+            boundAdapter?.cancelKvmHotkeyRecording()
         case .activeDragOrConfirm:
             boundAdapter?.cancelActiveBrightnessDrag(reason: .cancelled)
             boundAdapter?.cancelLayoutDraft()
+            boundAdapter?.cancelPendingPeerConfirmations()
         case .quickPanelOrMenu:
             MenuBarController.shared?.closePanel()
         }
@@ -400,6 +406,14 @@ private struct UIP3ControlCenterContentView: View {
             UIP4DisplayControlPage(state: state, adapter: adapter, routeObjectId: activeRoute.object)
         case .layout where adapter.isLayoutPageEnabled:
             UIP4LayoutCalibrationPage(state: state, adapter: adapter, routeObjectId: activeRoute.object)
+        case .peer where adapter.isPeerPageEnabled:
+            UIP4PeerPage(state: state, adapter: adapter)
+        case .kvm where adapter.isKvmPageEnabled:
+            UIP4KvmPage(state: state, adapter: adapter)
+        case .clip where adapter.isClipFilesEnabled:
+            UIP4ClipboardPage(state: state, adapter: adapter)
+        case .files where adapter.isClipFilesEnabled:
+            UIP4FilesPage(state: state, adapter: adapter)
         case .theme:
             UIP3ThemeCenterSkeletonPage(state: state, adapter: adapter)
         default:

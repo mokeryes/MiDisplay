@@ -30,6 +30,7 @@ public:
         std::function<void(UITransition::Route const&)> openRoute;
         std::function<void()> requestExit;
         std::function<bool(RECT&)> trayRectProvider;
+        std::function<bool()> getKvmEmergencyReclaimed;
     };
 
     UIP3ContextMenu(

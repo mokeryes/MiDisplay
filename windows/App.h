@@ -20,6 +20,7 @@
 #include "UIP3QuickPanel.h"
 #include "UIP3ShellModel.h"
 #include "UIP3ThemeRuntime.h"
+#include "UIP4LinkKvmTransferModel.h"
 #include "UITransition.h"
 #include "VolumeHud.h"
 
@@ -35,8 +36,10 @@ public:
     void OnLaunched(winrt::Microsoft::UI::Xaml::LaunchActivatedEventArgs const&);
 
 private:
-    // P4a: Batch 0 (Shell/Home/Theme) | Batch 1 (Display) | Batch 2 (Layout) = 7. Batches 3..7 stay on legacy panes.
-    static constexpr unsigned kP3InstalledBatchesMask = (1u << 0) | (1u << 1) | (1u << 2);
+    // P4b: Batches 0..5 = Home/Theme (1) | Display (2) | Layout (4) | Peer (8) | Kvm (16) | Clip/Files (32) = 63.
+    // Batches 6..7 stay on legacy panes.
+    static constexpr unsigned kP3InstalledBatchesMask =
+        (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5);
 
     winrt::Microsoft::UI::Xaml::XamlTypeInfo::XamlControlsXamlMetaDataProvider m_metadataProvider;
     static LRESULT CALLBACK MessageProc(HWND, UINT, WPARAM, LPARAM);
@@ -58,7 +61,16 @@ private:
     bool SelectScreenById(std::wstring const& id);
     bool SendBrightnessByTargetId(std::wstring const& id, int value, bool isPreview);
     bool SendSwitchDdcInputByTargetId(std::wstring const& id, uint8_t vcpOpcode, uint16_t code, uint64_t requestId);
+    bool SendPeerConnectIp(std::string const& ip, uint16_t ctrlPort);
+    bool PerformGuardedTransferAction(
+        UIP4LinkKvmTransfer::TransferActionKind action,
+        uint32_t slotId,
+        std::wstring const& peerHostId,
+        uint64_t hostGeneration);
+    std::optional<TransferHud::ThemePalette> BuildTransferCapsulePalette() const;
     void SyncOverlayThemeTokens();
+    void UpdateKvmEmergencyReclaimFromSnapshot();
+    void UpdatePendingTrustArrivalFromSnapshot();
     void OpenP3LayoutFromPeer();
     void PreviewBrightnessForId(std::wstring const& id, int value);
     void OpenLegacySettingsPane(UITransition::Pane pane);
@@ -99,6 +111,13 @@ private:
     UIP3Shell::BrightnessFlowController m_p3BrightnessFlow{};
     UIP3Shell::QuickPanelSession m_p3QuickSession{};
     UIP3Shell::ControlCenterNavState m_p3NavState{};
+    UIP4LinkKvmTransfer::TransferActionGuard m_transferActionGuard{};
+    bool m_kvmEmergencyReclaimed{ false };
+    bool m_prevKvmCrossingActive{ false };
+    bool m_trackedPendingTrust{ false };
+    std::string m_trackedPendingTrustHostId;
+    int64_t m_pendingTrustReceivedAtMs{ 0 };
+    bool m_pendingTrustRouteOnOpen{ false };
     bool m_isHistoryStep{ false };
     std::optional<UITransition::Route> m_pendingHistoryRawRoute;
     bool m_p3PreferBuiltinSelected{ false };

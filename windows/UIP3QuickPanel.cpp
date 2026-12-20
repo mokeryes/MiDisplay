@@ -9,8 +9,10 @@
 #include <microsoft.ui.xaml.window.h>
 #include <winrt/Windows.System.h>
 
+#include "Config.h"
 #include "LiquidGlass.h"
 #include "Log.h"
+#include "TransferCapsuleHud.h"
 #include "Util.h"
 
 using namespace winrt;
@@ -718,127 +720,506 @@ void UIP3QuickPanel::BuildScreenTab()
 
 void UIP3QuickPanel::BuildSynergyTab()
 {
+    namespace P4 = UIP4LinkKvmTransfer;
+    namespace TP = TrayProtocol;
+
     auto const& snap = m_themeRuntime.Snapshot();
     m_synergyTabHost.Children().Clear();
     m_summaryGroups.clear();
     m_summaryButtons.clear();
+    m_summaryRows.clear();
+    m_summaryToggles.clear();
     m_summaryReadouts.clear();
+    m_summaryNotices.clear();
     m_summaryProgress.clear();
 
-    StackPanel content;
-    content.Orientation(Orientation::Vertical);
-    content.Spacing(10.0);
-
-    std::wstring peerVal = m_state.peerControlConnected ? L"已连接" : (m_state.peerPaired ? L"已配对未连接" : L"单机模式");
-    std::wstring peerReason;
-    if (m_state.peerControlConnected)
+    // Reconcile local reclaim hint on peer change / disconnect / session re-open
+    std::wstring const liveHostId = P4::Detail::Utf8BufferToWide(m_state.peerHostId);
+    if (!m_state.peerControlConnected || liveHostId != m_synergyLastPeerHostId)
     {
-        std::wstring hostName = UITransition::Text(m_state.peerHostName);
-        peerReason = hostName.empty() ? L"对端主机在线" : hostName;
-        if (m_state.peerRttMs >= 0)
+        m_synergyReclaimedHint = false;
+        m_synergyLastPeerHostId = liveHostId;
+    }
+    else if (!m_synergyWasCrossing && m_state.kvmCrossingActive)
+    {
+        m_synergyReclaimedHint = false;
+    }
+    m_synergyWasCrossing = m_state.kvmCrossingActive;
+
+    // 1. Peer-02: Inbound pending trust prompt (prompt + jump to Page::Peer ONLY, never approves here)
+    //    + Current connection summary (including subtle mouse polling rate readout).
+    {
+        StackPanel peerBody;
+        peerBody.Orientation(Orientation::Vertical);
+        peerBody.Spacing(8.0);
+
+        if (m_state.hasPendingTrust)
         {
-            peerReason += L" \u00B7 RTT " + std::to_wstring(m_state.peerRttMs) + L" ms";
+            std::wstring reqName = UITransition::Text(m_state.pendingTrustHostName);
+            if (reqName.empty()) reqName = P4::Detail::Utf8BufferToWide(m_state.pendingTrustHostId);
+            UIBase::Base10NoticeOptions trustNote{};
+            trustNote.kind = UIBase::Base10NoticeKind::Restricted;
+            trustNote.title = L"\u5F85\u5BA1\u6279\u8FDE\u63A5\u8BF7\u6C42\uFF1A" + reqName;
+            trustNote.reason = L"\u8BF7\u524D\u5F80\u63A7\u5236\u4E2D\u5FC3\u300C\u8BBE\u5907\u4E0E\u8FDE\u63A5\u300D\u9875\u663E\u5F0F\u5141\u8BB8\u6216\u62D2\u7EDD\u3002";
+            trustNote.actionLabel = L"\u524D\u5F80\u5BA1\u6279";
+            trustNote.onAction = [this, alive = m_alive] {
+                if (!alive || !*alive) return;
+                HidePanel();
+                if (m_callbacks.openControlCenterRoute)
+                {
+                    m_callbacks.openControlCenterRoute({ UITransition::Page::Peer }, true);
+                }
+            };
+            m_summaryNotices.push_back(UIBase::CreateBase10InlineNotice(snap, std::move(trustNote)));
+            peerBody.Children().Append(m_summaryNotices.back().Root());
+        }
+
+        auto const dir = P4::ProjectPeerDirectory(m_state);
+        auto const* activePeer = dir.ActivePeer();
+        std::wstring peerVal = L"\u5355\u673A\u6A21\u5F0F";
+        std::wstring peerReason;
+        UITheme::SemanticTone peerTone = UITheme::SemanticTone::Neutral;
+        if (activePeer)
+        {
+            std::wstring const hName = activePeer->hostName.empty() ? activePeer->hostId : activePeer->hostName;
+            if (activePeer->state == P4::PeerNodeState::Connected)
+            {
+                peerVal = hName.empty() ? L"\u5DF2\u8FDE\u63A5" : hName;
+                peerTone = activePeer->isHighLatencyWarning
+                    ? UITheme::SemanticTone::Warning
+                    : UITheme::SemanticTone::Positive;
+                peerReason = P4::Detail::FormatTransportPairLabel(
+                    m_state.peerLocalTransport, m_state.peerRemoteTransport, activePeer->isLinkLocal);
+                if (activePeer->rttMs.has_value())
+                {
+                    peerReason += L" \u00B7 RTT " + std::to_wstring(*activePeer->rttMs) + L" ms";
+                }
+                if (activePeer->mousePollingRateHz.has_value())
+                {
+                    peerReason += L" \u00B7 \u56DE\u62A5\u7387 " + std::to_wstring(*activePeer->mousePollingRateHz) + L" Hz";
+                }
+            }
+            else if (activePeer->state == P4::PeerNodeState::Connecting || activePeer->state == P4::PeerNodeState::Reconnecting)
+            {
+                peerVal = L"\u8FDE\u63A5\u4E2D";
+                peerReason = hName;
+                peerTone = UITheme::SemanticTone::Warning;
+            }
+            else
+            {
+                peerVal = L"\u5DF2\u914D\u5BF9\u672A\u8FDE\u63A5";
+                peerReason = hName;
+            }
+        }
+        UIBase::Base09ReadoutOptions peerOpts{};
+        peerOpts.label = L"\u5F53\u524D\u534F\u540C\u8FDE\u63A5";
+        peerOpts.value = peerVal;
+        peerOpts.reason = peerReason;
+        peerOpts.tone = peerTone;
+        m_summaryReadouts.push_back(UIBase::CreateBase09StatusReadout(snap, std::move(peerOpts)));
+        peerBody.Children().Append(m_summaryReadouts.back().Root());
+
+        UIBase::Base01GroupOptions grpOpts{};
+        grpOpts.title = L"\u8BBE\u5907\u4E0E\u8FDE\u63A5";
+        m_summaryGroups.push_back(UIBase::CreateBase01Group(snap, peerBody, std::move(grpOpts)));
+        m_synergyTabHost.Children().Append(m_summaryGroups.back().Root());
+    }
+
+    // 2. Peer-04: Cross-screen KVM session status & Start/Stop / Lock / Reclaim controls
+    {
+        bool const isReclaimed = m_callbacks.getKvmEmergencyReclaimed
+            ? m_callbacks.getKvmEmergencyReclaimed()
+            : m_synergyReclaimedHint;
+        auto const mode = P4::ResolveKvmSessionMode(m_state, isReclaimed);
+        StackPanel kvmBody;
+        kvmBody.Orientation(Orientation::Vertical);
+        kvmBody.Spacing(8.0);
+
+        std::wstring kvmVal;
+        UITheme::SemanticTone kvmTone = UITheme::SemanticTone::Neutral;
+        switch (mode)
+        {
+        case P4::KvmSessionMode::NoPeer:              kvmVal = L"\u65E0\u5BF9\u7AEF\u4E3B\u673A"; break;
+        case P4::KvmSessionMode::Disabled:            kvmVal = L"\u4F1A\u8BDD\u5DF2\u5173\u95ED"; break;
+        case P4::KvmSessionMode::Open:                kvmVal = L"\u5DF2\u5F00\u542F\u5F00\u653E"; kvmTone = UITheme::SemanticTone::Positive; break;
+        case P4::KvmSessionMode::LockedCurrentScreen: kvmVal = L"\u5DF2\u9501\u5B9A\u5F53\u524D\u5C4F"; kvmTone = UITheme::SemanticTone::Warning; break;
+        case P4::KvmSessionMode::Reclaimed:           kvmVal = L"\u5DF2\u7D27\u6025\u6536\u56DE"; kvmTone = UITheme::SemanticTone::Warning; break;
+        }
+        UIBase::Base09ReadoutOptions kvmOpts{};
+        kvmOpts.label = L"\u8DE8\u5C4F\u952E\u9F20";
+        kvmOpts.value = kvmVal;
+        kvmOpts.tone = kvmTone;
+        m_summaryReadouts.push_back(UIBase::CreateBase09StatusReadout(snap, std::move(kvmOpts)));
+        kvmBody.Children().Append(m_summaryReadouts.back().Root());
+
+        bool const isActive = (mode == P4::KvmSessionMode::Open || mode == P4::KvmSessionMode::LockedCurrentScreen);
+        bool const canLock = P4::CanToggleCursorLock(mode);
+        bool const isLocked = (mode == P4::KvmSessionMode::LockedCurrentScreen);
+
+        StackPanel kvmBtns;
+        kvmBtns.Orientation(Orientation::Horizontal);
+        kvmBtns.Spacing(6.0);
+
+        UIBase::Base02ButtonOptions toggleBtn{};
+        toggleBtn.label = (mode == P4::KvmSessionMode::Reclaimed)
+            ? L"\u6062\u590D"
+            : (isActive ? L"\u5173\u95ED" : L"\u5F00\u542F");
+        toggleBtn.variant = isActive ? UIBase::Base02Variant::Standard : UIBase::Base02Variant::Prominent;
+        toggleBtn.selected = isActive;
+        toggleBtn.enabled = (mode != P4::KvmSessionMode::NoPeer);
+        toggleBtn.minHeight = 30.0;
+        toggleBtn.accessibleName = L"\u542F\u505C\u6216\u6062\u590D\u8DE8\u5C4F\u952E\u9F20";
+        toggleBtn.onClick = [this, alive = m_alive] {
+            if (!alive || !*alive) return;
+            m_synergyReclaimedHint = false;
+            if (m_callbacks.postCommand) m_callbacks.postCommand(TP::Command::ToggleKvmCrossing, 0);
+        };
+        m_summaryButtons.push_back(UIBase::CreateBase02ActionButton(snap, std::move(toggleBtn)));
+        kvmBtns.Children().Append(m_summaryButtons.back().Root());
+
+        UIBase::Base02ButtonOptions lockBtn{};
+        lockBtn.label = isLocked ? L"\u89E3\u9501" : L"\u9501\u5B9A\u5F53\u524D\u5C4F";
+        lockBtn.variant = UIBase::Base02Variant::Outlined;
+        lockBtn.selected = isLocked;
+        lockBtn.enabled = canLock;
+        lockBtn.minHeight = 30.0;
+        lockBtn.accessibleName = lockBtn.label;
+        lockBtn.onClick = [this, alive = m_alive] {
+            if (!alive || !*alive) return;
+            if (m_callbacks.postCommand) m_callbacks.postCommand(TP::Command::ToggleSoftKvmCursorLock, 0);
+        };
+        m_summaryButtons.push_back(UIBase::CreateBase02ActionButton(snap, std::move(lockBtn)));
+        kvmBtns.Children().Append(m_summaryButtons.back().Root());
+
+        UIBase::Base02ButtonOptions reclaimBtn{};
+        reclaimBtn.label = L"\u6536\u56DE";
+        reclaimBtn.variant = UIBase::Base02Variant::Destructive;
+        reclaimBtn.enabled = isActive;
+        reclaimBtn.minHeight = 30.0;
+        reclaimBtn.accessibleName = L"\u7D27\u6025\u6536\u56DE\u952E\u9F20\u63A7\u5236\u6743";
+        reclaimBtn.onClick = [this, alive = m_alive] {
+            if (!alive || !*alive) return;
+            m_synergyReclaimedHint = true;
+            if (m_callbacks.postCommand) m_callbacks.postCommand(TP::Command::ReclaimKvmCursor, 0);
+            RebuildActiveTabContent(true);
+        };
+        m_summaryButtons.push_back(UIBase::CreateBase02ActionButton(snap, std::move(reclaimBtn)));
+        kvmBtns.Children().Append(m_summaryButtons.back().Root());
+
+        kvmBody.Children().Append(kvmBtns);
+
+        UIBase::Base01GroupOptions grpOpts{};
+        grpOpts.title = L"\u952E\u9F20\u5171\u4EAB";
+        m_summaryGroups.push_back(UIBase::CreateBase01Group(snap, kvmBody, std::move(grpOpts)));
+        m_synergyTabHost.Children().Append(m_summaryGroups.back().Root());
+    }
+
+    // 3. File-01: Single clipboard & file sharing toggle
+    {
+        auto const policy = P4::ProjectClipboardSharePolicy(m_state);
+        m_summaryToggles.emplace_back(snap, policy.sharedEnabled, false);
+        auto& toggle = m_summaryToggles.back();
+        toggle.SetAccessibleName(L"\u526A\u8D34\u677F\u4E0E\u6587\u4EF6\u5171\u4EAB\u5F00\u5173");
+        toggle.OnRequestedValue([this, alive = m_alive](bool desired) {
+            if (!alive || !*alive) return;
+            Config::SetClipboardSyncEnabled(desired);
+            if (m_callbacks.postCommand)
+            {
+                m_callbacks.postCommand(TP::Command::SetClipboardSyncEnabled, desired ? 1 : 0);
+            }
+        });
+
+        UIBase::Base03RowOptions rowOpts{};
+        rowOpts.title = L"\u526A\u8D34\u677F\u4E0E\u6587\u4EF6\u5171\u4EAB";
+        rowOpts.summary = policy.scopeDescription;
+        rowOpts.iconGlyph = L"\uE77F";
+        rowOpts.mode = UIBase::Base03Mode::ReadOnly;
+        rowOpts.trailingControl = toggle.Root();
+        m_summaryRows.push_back(UIBase::CreateBase03SettingsRow(snap, std::move(rowOpts)));
+
+        UIBase::Base01GroupOptions grpOpts{};
+        grpOpts.title = L"\u526A\u8D34\u677F\u4E0E\u6587\u4EF6";
+        m_summaryGroups.push_back(UIBase::CreateBase01Group(snap, m_summaryRows.back().Root(), std::move(grpOpts)));
+        m_synergyTabHost.Children().Append(m_summaryGroups.back().Root());
+    }
+
+    // 4. File-02: Armed remote file index strip (hidden when not armed)
+    {
+        auto const armed = P4::ArmedFileIndexModel::FromSnapshot(m_state);
+        if (armed.isVisible)
+        {
+            StackPanel idxBody;
+            idxBody.Orientation(Orientation::Vertical);
+            idxBody.Spacing(8.0);
+
+            std::wstring info = L"\u5171 " + std::to_wstring((std::max)(1, armed.itemCount)) + L" \u9879";
+            if (armed.hasDirectories) info += L"\uFF08\u542B\u6587\u4EF6\u5939\uFF09";
+            if (armed.knownBytes > 0u) info += L" \u00B7 " + TransferHud::FormatByteSizeW(armed.knownBytes);
+
+            UIBase::Base09ReadoutOptions ro{};
+            ro.label = L"\u5F85\u7C98\u8D34\u8FDC\u7AEF\u6587\u4EF6";
+            ro.value = armed.displayName.empty() ? L"\u8FDC\u7AEF\u6587\u4EF6" : armed.displayName;
+            ro.reason = info;
+            ro.tone = UITheme::SemanticTone::Positive;
+            m_summaryReadouts.push_back(UIBase::CreateBase09StatusReadout(snap, std::move(ro)));
+            idxBody.Children().Append(m_summaryReadouts.back().Root());
+
+            StackPanel btnRow;
+            btnRow.Orientation(Orientation::Horizontal);
+            btnRow.Spacing(6.0);
+
+            UIBase::Base02ButtonOptions pasteBtn{};
+            pasteBtn.label = L"\u7C98\u8D34\u81F3\u9ED8\u8BA4\u76EE\u5F55";
+            pasteBtn.variant = UIBase::Base02Variant::Prominent;
+            pasteBtn.minHeight = 30.0;
+            pasteBtn.onClick = [this, alive = m_alive] {
+                if (!alive || !*alive) return;
+                if (m_callbacks.postCommand) m_callbacks.postCommand(TP::Command::PasteRemoteFilesToDefault, 0);
+            };
+            m_summaryButtons.push_back(UIBase::CreateBase02ActionButton(snap, std::move(pasteBtn)));
+            btnRow.Children().Append(m_summaryButtons.back().Root());
+
+            UIBase::Base02ButtonOptions clearBtn{};
+            clearBtn.label = L"\u6E05\u9664\u7D22\u5F15";
+            clearBtn.variant = UIBase::Base02Variant::Outlined;
+            clearBtn.minHeight = 30.0;
+            clearBtn.onClick = [this, alive = m_alive] {
+                if (!alive || !*alive) return;
+                if (m_callbacks.postCommand) m_callbacks.postCommand(TP::Command::DismissRemoteFileIndex, 0);
+            };
+            m_summaryButtons.push_back(UIBase::CreateBase02ActionButton(snap, std::move(clearBtn)));
+            btnRow.Children().Append(m_summaryButtons.back().Root());
+            idxBody.Children().Append(btnRow);
+
+            UIBase::Base01GroupOptions grpOpts{};
+            grpOpts.title = L"\u5F85\u7C98\u8D34\u6587\u4EF6\u7D22\u5F15";
+            m_summaryGroups.push_back(UIBase::CreateBase01Group(snap, idxBody, std::move(grpOpts)));
+            m_synergyTabHost.Children().Append(m_summaryGroups.back().Root());
         }
     }
-    UIBase::Base09ReadoutOptions peerOpts{};
-    peerOpts.label = L"双机协同连接";
-    peerOpts.value = peerVal;
-    peerOpts.reason = peerReason;
-    peerOpts.tone = m_state.peerControlConnected
-        ? UITheme::SemanticTone::Positive
-        : UITheme::SemanticTone::Neutral;
-    m_summaryReadouts.push_back(UIBase::CreateBase09StatusReadout(snap, std::move(peerOpts)));
-    content.Children().Append(m_summaryReadouts.back().Root());
 
-    std::wstring kvmVal = L"未开启";
-    UITheme::SemanticTone kvmTone = UITheme::SemanticTone::Neutral;
-    if (m_state.kvmEnabled && m_state.kvmCrossingActive)
+    // 5. File-05/06: Active parallel transfer task list (all per-task actions guarded via TransferActionGuard)
     {
-        kvmVal = m_state.kvmCursorLockedOnPeer ? L"光标已锁定" : L"跨屏键鼠运行中";
-        kvmTone = m_state.kvmCursorLockedOnPeer
-            ? UITheme::SemanticTone::Warning
-            : UITheme::SemanticTone::Positive;
-    }
-    UIBase::Base09ReadoutOptions kvmOpts{};
-    kvmOpts.label = L"键鼠共享";
-    kvmOpts.value = kvmVal;
-    kvmOpts.tone = kvmTone;
-    m_summaryReadouts.push_back(UIBase::CreateBase09StatusReadout(snap, std::move(kvmOpts)));
-    content.Children().Append(m_summaryReadouts.back().Root());
+        uint64_t const hostGen = m_callbacks.getTransferHostGeneration
+            ? m_callbacks.getTransferHostGeneration()
+            : 1u;
+        auto const tasks = P4::ProjectTransferTasks(m_state, hostGen);
+        auto const qSum = P4::BuildTransferQueueSummary(tasks, 3u);
 
-    // Flat Base-11 progress if any active/paused transfer exists
-    int const tCount = (std::max)(0, (std::min)(m_state.transferCount, TrayProtocol::MaxTransferSlots));
-    bool showedTransfer = false;
-    for (int i = 0; i < tCount; ++i)
+        if (qSum.totalCount > 0u)
+        {
+            StackPanel txBody;
+            txBody.Orientation(Orientation::Vertical);
+            txBody.Spacing(8.0);
+
+            std::wstring qLabel = L"\u4F20\u8F93\u4E2D";
+            UITheme::SemanticTone qTone = UITheme::SemanticTone::Positive;
+            if (qSum.state == P4::TransferQueueState::PausedOnly)
+            {
+                qLabel = L"\u5DF2\u6682\u505C";
+                qTone = UITheme::SemanticTone::Warning;
+            }
+            else if (qSum.state == P4::TransferQueueState::Finished)
+            {
+                qLabel = L"\u5DF2\u7ED3\u675F";
+                qTone = qSum.failedCount > 0u ? UITheme::SemanticTone::Error : UITheme::SemanticTone::Positive;
+            }
+
+            UIBase::Base09ReadoutOptions qRo{};
+            qRo.label = L"\u4F20\u8F93\u961F\u5217";
+            qRo.value = qLabel;
+            qRo.reason = L"\u5171 " + std::to_wstring(qSum.totalCount) + L" \u9879";
+            qRo.tone = qTone;
+            m_summaryReadouts.push_back(UIBase::CreateBase09StatusReadout(snap, std::move(qRo)));
+            txBody.Children().Append(m_summaryReadouts.back().Root());
+
+            for (auto const& task : qSum.visibleRows)
+            {
+                StackPanel itemBox;
+                itemBox.Orientation(Orientation::Vertical);
+                itemBox.Spacing(6.0);
+
+                UIBase::Base11ProgressOptions progOpts{};
+                progOpts.label = task.headline.empty() ? L"\u8DE8\u673A\u6587\u4EF6\u4F20\u8F93" : task.headline;
+                switch (task.phase)
+                {
+                case P4::TransferPhase::Preparing: progOpts.stage = UIBase::Base11Stage::Indeterminate; break;
+                case P4::TransferPhase::Running:
+                    progOpts.stage = (task.totalBytes > 0u) ? UIBase::Base11Stage::Determinate : UIBase::Base11Stage::Indeterminate;
+                    break;
+                case P4::TransferPhase::Verifying: progOpts.stage = UIBase::Base11Stage::Verifying; break;
+                case P4::TransferPhase::Paused:    progOpts.stage = UIBase::Base11Stage::Paused; break;
+                case P4::TransferPhase::Completed: progOpts.stage = UIBase::Base11Stage::Completed; break;
+                default:                           progOpts.stage = UIBase::Base11Stage::Failed; break;
+                }
+                if (task.totalBytes > 0u)
+                {
+                    progOpts.completed = static_cast<double>(task.bytesDone);
+                    progOpts.total = static_cast<double>(task.totalBytes);
+                }
+                progOpts.detail = std::to_wstring(task.filesDone) + L"/" + std::to_wstring(task.totalFiles) + L" \u6587\u4EF6";
+                m_summaryProgress.push_back(UIBase::CreateBase11ProgressIndicator(snap, std::move(progOpts)));
+                itemBox.Children().Append(m_summaryProgress.back().Root());
+
+                StackPanel actRow;
+                actRow.Orientation(Orientation::Horizontal);
+                actRow.Spacing(6.0);
+
+                uint32_t const slotId = task.slotId;
+                std::wstring const peerId = task.peerHostId;
+                uint64_t const gen = task.hostGeneration;
+
+                if (task.CanPause())
+                {
+                    UIBase::Base02ButtonOptions b{};
+                    b.label = L"\u6682\u505C";
+                    b.variant = UIBase::Base02Variant::Outlined;
+                    b.minHeight = 26.0;
+                    b.onClick = [this, alive = m_alive, slotId, peerId, gen] {
+                        if (!alive || !*alive) return;
+                        if (m_callbacks.performTransferAction)
+                        {
+                            m_callbacks.performTransferAction(P4::TransferActionKind::Pause, slotId, peerId, gen);
+                        }
+                    };
+                    m_summaryButtons.push_back(UIBase::CreateBase02ActionButton(snap, std::move(b)));
+                    actRow.Children().Append(m_summaryButtons.back().Root());
+                }
+                if (task.CanResume())
+                {
+                    UIBase::Base02ButtonOptions b{};
+                    b.label = L"\u7EE7\u7EED";
+                    b.variant = UIBase::Base02Variant::Prominent;
+                    b.minHeight = 26.0;
+                    b.onClick = [this, alive = m_alive, slotId, peerId, gen] {
+                        if (!alive || !*alive) return;
+                        if (m_callbacks.performTransferAction)
+                        {
+                            m_callbacks.performTransferAction(P4::TransferActionKind::Resume, slotId, peerId, gen);
+                        }
+                    };
+                    m_summaryButtons.push_back(UIBase::CreateBase02ActionButton(snap, std::move(b)));
+                    actRow.Children().Append(m_summaryButtons.back().Root());
+                }
+                if (task.CanCancel())
+                {
+                    UIBase::Base02ButtonOptions b{};
+                    b.label = L"\u53D6\u6D88";
+                    b.variant = UIBase::Base02Variant::Destructive;
+                    b.minHeight = 26.0;
+                    b.onClick = [this, alive = m_alive, slotId, peerId, gen] {
+                        if (!alive || !*alive) return;
+                        if (m_callbacks.performTransferAction)
+                        {
+                            m_callbacks.performTransferAction(P4::TransferActionKind::Cancel, slotId, peerId, gen);
+                        }
+                    };
+                    m_summaryButtons.push_back(UIBase::CreateBase02ActionButton(snap, std::move(b)));
+                    actRow.Children().Append(m_summaryButtons.back().Root());
+                }
+                if (task.CanRevealResult())
+                {
+                    UIBase::Base02ButtonOptions b{};
+                    b.label = L"\u5B9A\u4F4D";
+                    b.variant = UIBase::Base02Variant::Standard;
+                    b.minHeight = 26.0;
+                    b.onClick = [this, alive = m_alive, slotId, peerId, gen] {
+                        if (!alive || !*alive) return;
+                        if (m_callbacks.performTransferAction)
+                        {
+                            m_callbacks.performTransferAction(P4::TransferActionKind::RevealResult, slotId, peerId, gen);
+                        }
+                    };
+                    m_summaryButtons.push_back(UIBase::CreateBase02ActionButton(snap, std::move(b)));
+                    actRow.Children().Append(m_summaryButtons.back().Root());
+                }
+                if (actRow.Children().Size() > 0)
+                {
+                    itemBox.Children().Append(actRow);
+                }
+                txBody.Children().Append(itemBox);
+            }
+
+            if (qSum.overflowCount > 0u)
+            {
+                UIBase::Base02ButtonOptions moreBtn{};
+                moreBtn.label = L"\u67E5\u770B\u5168\u90E8 " + std::to_wstring(qSum.totalCount) + L" \u9879\u4F20\u8F93";
+                moreBtn.variant = UIBase::Base02Variant::Outlined;
+                moreBtn.minHeight = 28.0;
+                moreBtn.onClick = [this, alive = m_alive] {
+                    if (!alive || !*alive) return;
+                    HidePanel();
+                    if (m_callbacks.openControlCenterRoute)
+                    {
+                        m_callbacks.openControlCenterRoute({ UITransition::Page::Files }, true);
+                    }
+                };
+                m_summaryButtons.push_back(UIBase::CreateBase02ActionButton(snap, std::move(moreBtn)));
+                txBody.Children().Append(m_summaryButtons.back().Root());
+            }
+
+            UIBase::Base01GroupOptions grpOpts{};
+            grpOpts.title = L"\u6D3B\u8DC3\u6587\u4EF6\u4F20\u8F93";
+            m_summaryGroups.push_back(UIBase::CreateBase01Group(snap, txBody, std::move(grpOpts)));
+            m_synergyTabHost.Children().Append(m_summaryGroups.back().Root());
+        }
+    }
+
+    // 6. Footer direct links to Page::Peer / Page::Kvm / Page::Files (+ Layout)
     {
-        auto const& slot = m_state.transfers[i];
-        if (slot.phase != 1 && slot.phase != 5) continue;
-        UIBase::Base11ProgressOptions progOpts{};
-        progOpts.label = UITransition::Text(slot.headline);
-        if (progOpts.label.empty()) progOpts.label = L"跨机文件传输";
-        progOpts.stage = (slot.phase == 5)
-            ? UIBase::Base11Stage::Paused
-            : (slot.totalBytes > 0 ? UIBase::Base11Stage::Determinate : UIBase::Base11Stage::Indeterminate);
-        if (slot.totalBytes > 0)
-        {
-            progOpts.completed = static_cast<double>(slot.bytesDone);
-            progOpts.total = static_cast<double>(slot.totalBytes);
-        }
-        progOpts.detail = std::to_wstring(slot.filesDone) + L" / " + std::to_wstring(slot.totalFiles) + L" 个文件";
-        m_summaryProgress.push_back(UIBase::CreateBase11ProgressIndicator(snap, std::move(progOpts)));
-        content.Children().Append(m_summaryProgress.back().Root());
-        showedTransfer = true;
-        break;
+        StackPanel linkBody;
+        linkBody.Orientation(Orientation::Vertical);
+        linkBody.Spacing(6.0);
+
+        StackPanel primaryLinks;
+        primaryLinks.Orientation(Orientation::Horizontal);
+        primaryLinks.Spacing(6.0);
+
+        auto addLinkBtn = [&](wchar_t const* label, UITransition::Page targetPage) {
+            UIBase::Base02ButtonOptions opts{};
+            opts.label = label;
+            opts.variant = UIBase::Base02Variant::Outlined;
+            opts.minHeight = 30.0;
+            opts.accessibleName = label;
+            opts.onClick = [this, alive = m_alive, targetPage] {
+                if (!alive || !*alive) return;
+                HidePanel();
+                if (m_callbacks.openControlCenterRoute)
+                {
+                    m_callbacks.openControlCenterRoute({ targetPage }, true);
+                }
+            };
+            m_summaryButtons.push_back(UIBase::CreateBase02ActionButton(snap, std::move(opts)));
+            primaryLinks.Children().Append(m_summaryButtons.back().Root());
+        };
+
+        addLinkBtn(L"\u8BBE\u5907\u4E0E\u8FDE\u63A5", UITransition::Page::Peer);
+        addLinkBtn(L"\u952E\u9F20\u5171\u4EAB", UITransition::Page::Kvm);
+        addLinkBtn(L"\u6587\u4EF6\u4F20\u8F93", UITransition::Page::Files);
+        linkBody.Children().Append(primaryLinks);
+
+        UIBase::Base02ButtonOptions layoutOpts{};
+        layoutOpts.label = L"\u6253\u5F00\u6392\u5217\u4E0E\u6821\u51C6";
+        layoutOpts.leadingGlyph = L"\uE7FB";
+        layoutOpts.variant = UIBase::Base02Variant::Standard;
+        layoutOpts.minHeight = 30.0;
+        layoutOpts.accessibleName = L"\u6253\u5F00\u6392\u5217\u4E0E\u6821\u51C6";
+        layoutOpts.onClick = [this, alive = m_alive] {
+            if (!alive || !*alive) return;
+            HidePanel();
+            if (m_callbacks.openControlCenterRoute)
+            {
+                m_callbacks.openControlCenterRoute({ UITransition::Page::Layout }, true);
+            }
+        };
+        m_summaryButtons.push_back(UIBase::CreateBase02ActionButton(snap, std::move(layoutOpts)));
+        linkBody.Children().Append(m_summaryButtons.back().Root());
+
+        UIBase::Base01GroupOptions grpOpts{};
+        grpOpts.title = L"\u63A7\u5236\u4E2D\u5FC3\u76F4\u8FBE";
+        m_summaryGroups.push_back(UIBase::CreateBase01Group(snap, linkBody, std::move(grpOpts)));
+        m_synergyTabHost.Children().Append(m_summaryGroups.back().Root());
     }
-    if (!showedTransfer)
-    {
-        UIBase::Base09ReadoutOptions txOpts{};
-        txOpts.label = L"文件传输";
-        txOpts.value = L"空闲";
-        txOpts.tone = UITheme::SemanticTone::Neutral;
-        m_summaryReadouts.push_back(UIBase::CreateBase09StatusReadout(snap, std::move(txOpts)));
-        content.Children().Append(m_summaryReadouts.back().Root());
-    }
-
-    UIBase::Base02ButtonOptions jumpOpts{};
-    jumpOpts.label = L"在控制中心管理协同";
-    jumpOpts.variant = UIBase::Base02Variant::Standard;
-    jumpOpts.minHeight = 32.0;
-    jumpOpts.accessibleName = L"打开多机协同设置";
-    jumpOpts.onClick = [this, alive = m_alive] {
-        if (!alive || !*alive) return;
-        HidePanel();
-        if (m_callbacks.openControlCenterRoute)
-        {
-            m_callbacks.openControlCenterRoute({ UITransition::Page::Peer }, true);
-        }
-    };
-    m_summaryButtons.push_back(UIBase::CreateBase02ActionButton(snap, std::move(jumpOpts)));
-    content.Children().Append(m_summaryButtons.back().Root());
-
-    // L09: direct jump into Control Center Layout while preserving Return-to-Source (quick-panel origin).
-    UIBase::Base02ButtonOptions layoutOpts{};
-    layoutOpts.label = L"打开排列与校准";
-    layoutOpts.leadingGlyph = L"\uE7FB";
-    layoutOpts.variant = UIBase::Base02Variant::Outlined;
-    layoutOpts.minHeight = 32.0;
-    layoutOpts.accessibleName = L"打开排列与校准";
-    layoutOpts.onClick = [this, alive = m_alive] {
-        if (!alive || !*alive) return;
-        HidePanel();
-        if (m_callbacks.openControlCenterRoute)
-        {
-            m_callbacks.openControlCenterRoute({ UITransition::Page::Layout }, true);
-        }
-    };
-    m_summaryButtons.push_back(UIBase::CreateBase02ActionButton(snap, std::move(layoutOpts)));
-    content.Children().Append(m_summaryButtons.back().Root());
-
-    UIBase::Base01GroupOptions grpOpts{};
-    grpOpts.title = L"多机协同摘要";
-    grpOpts.subtitle = L"只读状态预览，完整配置请在控制中心操作";
-    m_summaryGroups.push_back(UIBase::CreateBase01Group(snap, content, std::move(grpOpts)));
-    m_synergyTabHost.Children().Append(m_summaryGroups.back().Root());
 }
 
 void UIP3QuickPanel::BuildAudioTab()
@@ -847,7 +1228,10 @@ void UIP3QuickPanel::BuildAudioTab()
     m_audioTabHost.Children().Clear();
     m_summaryGroups.clear();
     m_summaryButtons.clear();
+    m_summaryRows.clear();
+    m_summaryToggles.clear();
     m_summaryReadouts.clear();
+    m_summaryNotices.clear();
     m_summaryProgress.clear();
 
     StackPanel content;
@@ -1427,20 +1811,47 @@ std::wstring UIP3QuickPanel::BuildScreenSelectorSignature() const
 
 std::wstring UIP3QuickPanel::BuildTabContentSignature() const
 {
+    uint64_t const hostGen = m_callbacks.getTransferHostGeneration
+        ? m_callbacks.getTransferHostGeneration()
+        : 1u;
+    bool const isReclaimed = m_callbacks.getKvmEmergencyReclaimed
+        ? m_callbacks.getKvmEmergencyReclaimed()
+        : m_synergyReclaimedHint;
     std::wstring sig = std::to_wstring(static_cast<int>(m_session.ActiveTab()))
         + L"|" + std::to_wstring(m_state.peerControlConnected ? 1 : 0)
         + L"|" + std::to_wstring(m_state.peerPaired ? 1 : 0)
+        + L"|" + std::to_wstring(static_cast<int>(m_state.peerStatus))
         + L"|" + std::to_wstring(m_state.peerRttMs)
+        + L"|" + std::to_wstring(m_state.kvmPollingRateHz)
         + L"|" + UITransition::Text(m_state.peerHostName)
+        + L"|" + std::to_wstring(m_state.hasPendingTrust ? 1 : 0)
+        + L"|" + UITransition::Text(m_state.pendingTrustHostName)
         + L"|" + std::to_wstring(m_state.kvmEnabled ? 1 : 0)
+        + L"|" + std::to_wstring(m_state.kvmState)
         + L"|" + std::to_wstring(m_state.kvmCrossingActive ? 1 : 0)
         + L"|" + std::to_wstring(m_state.kvmCursorLockedOnPeer ? 1 : 0)
+        + L"|" + std::to_wstring(isReclaimed ? 1 : 0)
+        + L"|" + std::to_wstring(m_state.clipboardSyncEnabled ? 1 : 0)
+        + L"|" + std::to_wstring(m_state.remoteFileArmed ? 1 : 0)
+        + L"|" + std::to_wstring(m_state.remoteFileItemCount)
+        + L"|" + UITransition::Text(m_state.remoteFileName)
+        + L"|" + std::to_wstring(hostGen)
         + L"|" + std::to_wstring(m_state.transferCount)
         + L"|" + std::to_wstring(m_state.transferPercent)
         + L"|" + std::to_wstring(m_state.audioOutputCount)
         + L"|" + UITransition::Text(m_state.audioOutputName)
         + L"|" + std::to_wstring(m_state.autoSpeakerAecEnabled ? 1 : 0)
         + L"|" + std::to_wstring(m_state.aecCurrentlyActive ? 1 : 0);
+    int const tCount = (std::max)(0, (std::min)(m_state.transferCount, TrayProtocol::MaxTransferSlots));
+    for (int i = 0; i < tCount; ++i)
+    {
+        auto const& slot = m_state.transfers[i];
+        sig += L"#" + std::to_wstring(slot.slotId)
+            + L":" + std::to_wstring(slot.phase)
+            + L":" + std::to_wstring(slot.percent)
+            + L":" + std::to_wstring(slot.bytesDone)
+            + L":" + std::to_wstring(slot.filesDone);
+    }
     return sig;
 }
 

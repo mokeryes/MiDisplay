@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <utility>
 
 #ifdef _WIN32
 
@@ -46,6 +47,14 @@ namespace TransferHud
                 static_cast<float>(g) / 255.0f,
                 static_cast<float>(b) / 255.0f,
                 std::clamp(a, 0.0f, 1.0f));
+        }
+
+        D2D1_COLOR_F ArgbWithAlphaF(uint32_t argb, float a) noexcept
+        {
+            uint8_t const r = static_cast<uint8_t>((argb >> 16) & 0xFFu);
+            uint8_t const g = static_cast<uint8_t>((argb >> 8) & 0xFFu);
+            uint8_t const b = static_cast<uint8_t>(argb & 0xFFu);
+            return RgbaF(r, g, b, a);
         }
 
         D2D1_RECT_F ToD2DRect(RectF const& r) noexcept
@@ -228,10 +237,21 @@ namespace TransferHud
     {
         m_visible = false;
         m_hover = {};
+        m_pressedHit = {};
         m_layout = {};
         if (m_hwnd && IsWindowVisible(m_hwnd) != FALSE)
         {
             ShowWindow(m_hwnd, SW_HIDE);
+        }
+    }
+
+    void TransferCapsuleHud::SetThemePalette(std::optional<ThemePalette> palette)
+    {
+        if (m_themePalette == palette) return;
+        m_themePalette = std::move(palette);
+        if (m_visible && m_hwnd && IsWindowVisible(m_hwnd) != FALSE)
+        {
+            RenderAndPresent();
         }
     }
 
@@ -495,14 +515,50 @@ namespace TransferHud
             }
             return 0;
 
+        case WM_CAPTURECHANGED:
+        case WM_CANCELMODE:
+            m_pressedHit = {};
+            return 0;
+
+        case WM_LBUTTONDOWN:
+        {
+            int cx = GET_X_LPARAM(lParam);
+            int cy = GET_Y_LPARAM(lParam);
+            HitResult hit = HitTestClient(cx, cy);
+            m_pressedHit = {};
+            if (hit.part == HoverPart::OverflowFooter)
+            {
+                m_pressedHit.part = hit.part;
+            }
+            else if (hit.part != HoverPart::None
+                && hit.rowIndex >= 0
+                && hit.rowIndex < static_cast<int>(m_layout.rows.size()))
+            {
+                auto const& row = m_layout.rows[static_cast<size_t>(hit.rowIndex)];
+                m_pressedHit.part = hit.part;
+                m_pressedHit.slotId = row.slotId;
+                m_pressedHit.peerHostId = row.peerHostId;
+                m_pressedHit.hostGeneration = row.hostGeneration;
+            }
+            return 0;
+        }
+
         case WM_LBUTTONUP:
         {
+            PressedHit const pressed = std::exchange(m_pressedHit, PressedHit{});
+            if (pressed.part == HitPart::None)
+            {
+                return 0;
+            }
             int cx = GET_X_LPARAM(lParam);
             int cy = GET_Y_LPARAM(lParam);
             HitResult hit = HitTestClient(cx, cy);
             if (hit.part == HoverPart::OverflowFooter)
             {
-                if (OnOpenMainWindow) OnOpenMainWindow();
+                if (pressed.part == HitPart::OverflowFooter && OnOpenMainWindow)
+                {
+                    OnOpenMainWindow();
+                }
                 return 0;
             }
             if (hit.rowIndex < 0 || hit.rowIndex >= static_cast<int>(m_layout.rows.size()))
@@ -511,17 +567,45 @@ namespace TransferHud
             }
 
             RowLayout const row = m_layout.rows[static_cast<size_t>(hit.rowIndex)];
+            PressedHit const released{ hit.part, row.slotId, row.peerHostId, row.hostGeneration };
+            if (released != pressed)
+            {
+                return 0;
+            }
+
+            ActionTarget const target{ row.slotId, row.peerHostId, row.hostGeneration };
             bool const isSingleRow = (m_layout.totalCount <= 1);
+
+            auto firePause = [&] {
+                if (OnPauseGuarded) OnPauseGuarded(target);
+                else if (OnPause) OnPause(row.slotId);
+            };
+            auto fireResume = [&] {
+                if (OnResumeGuarded) OnResumeGuarded(target);
+                else if (OnResume) OnResume(row.slotId);
+            };
+            auto fireCancel = [&] {
+                if (OnCancelGuarded) OnCancelGuarded(target);
+                else if (OnCancel) OnCancel(row.slotId);
+            };
+            auto fireDismiss = [&] {
+                if (OnDismissGuarded) OnDismissGuarded(target);
+                else if (OnDismiss) OnDismiss(row.slotId);
+            };
+            auto fireOpenFolder = [&] {
+                if (OnOpenFolderGuarded) OnOpenFolderGuarded(target, row.item.firstPath, row.item.destDir);
+                else if (OnOpenFolder) OnOpenFolder(row.slotId, row.item.firstPath, row.item.destDir);
+            };
 
             if (hit.part == HoverPart::PauseResume)
             {
-                if (row.phase == Phase::Running)
+                if (row.phase == Phase::Running && !IsPreparing(row.item) && !IsVerifying(row.item))
                 {
-                    if (OnPause) OnPause(row.slotId);
+                    firePause();
                 }
                 else if (row.phase == Phase::Paused)
                 {
-                    if (OnResume) OnResume(row.slotId);
+                    fireResume();
                 }
                 return 0;
             }
@@ -529,20 +613,23 @@ namespace TransferHud
             {
                 if (row.phase == Phase::Running || row.phase == Phase::Paused)
                 {
-                    if (OnCancel) OnCancel(row.slotId);
+                    fireCancel();
                 }
                 else
                 {
-                    if (OnDismiss) OnDismiss(row.slotId);
+                    fireDismiss();
                     if (isSingleRow) HideImmediately();
                 }
                 return 0;
             }
             if (hit.part == HoverPart::Action)
             {
-                if (OnOpenFolder) OnOpenFolder(row.slotId, row.item.firstPath, row.item.destDir);
-                if (OnDismiss) OnDismiss(row.slotId);
-                if (isSingleRow) HideImmediately();
+                if (row.phase == Phase::Completed && row.direction == Direction::Receiving)
+                {
+                    fireOpenFolder();
+                    fireDismiss();
+                    if (isSingleRow) HideImmediately();
+                }
                 return 0;
             }
             if (hit.part == HoverPart::RowBody)
@@ -553,13 +640,13 @@ namespace TransferHud
                 }
                 if (row.phase == Phase::Completed && row.direction == Direction::Receiving)
                 {
-                    if (OnOpenFolder) OnOpenFolder(row.slotId, row.item.firstPath, row.item.destDir);
-                    if (OnDismiss) OnDismiss(row.slotId);
+                    fireOpenFolder();
+                    fireDismiss();
                     if (isSingleRow) HideImmediately();
                 }
                 else
                 {
-                    if (OnDismiss) OnDismiss(row.slotId);
+                    fireDismiss();
                     if (isSingleRow) HideImmediately();
                 }
                 return 0;
@@ -670,16 +757,32 @@ namespace TransferHud
     {
         if (!rt || !m_d2dFactory || !m_dwriteFactory || m_layout.visibleCount <= 0) return;
 
-        bool const dark = SystemUsesDarkTheme();
+        bool const hasCustomPalette = m_themePalette.has_value();
+        bool const dark = hasCustomPalette ? m_themePalette->isDark : SystemUsesDarkTheme();
 
         // DESIGN.md 严格单色 Liquid Glass 令牌（熏黑/雾白，零 #0071E3 / #007AFF，零 Emoji）
-        D2D1_COLOR_F const ink = dark ? RgbaF(0xF4, 0xF4, 0xF7, 1.0f) : RgbaF(0x11, 0x11, 0x14, 1.0f);
-        D2D1_COLOR_F const titanium = dark ? RgbaF(0x9C, 0x9C, 0xA5, 1.0f) : RgbaF(0x63, 0x63, 0x6A, 1.0f);
-        D2D1_COLOR_F const jade = dark ? RgbaF(0x2C, 0xC2, 0x8B, 1.0f) : RgbaF(0x1A, 0x9E, 0x6F, 1.0f);
-        D2D1_COLOR_F const ember = dark ? RgbaF(0xF2, 0x65, 0x38, 1.0f) : RgbaF(0xD9, 0x48, 0x0F, 1.0f);
-        D2D1_COLOR_F const amber = dark ? RgbaF(0xF5, 0x9E, 0x0B, 1.0f) : RgbaF(0xD9, 0x77, 0x06, 1.0f);
-        D2D1_COLOR_F const trackBg = dark ? RgbaF(0xFF, 0xFF, 0xFF, 0.12f) : RgbaF(0x11, 0x11, 0x14, 0.09f);
-        D2D1_COLOR_F const hairlineColor = dark ? RgbaF(0xFF, 0xFF, 0xFF, 0.10f) : RgbaF(0x11, 0x11, 0x14, 0.08f);
+        // File-07: When new UI injects a read-only ThemePalette, apply its colors without touching layout/focus invariants.
+        D2D1_COLOR_F const ink = hasCustomPalette
+            ? ArgbWithAlphaF(m_themePalette->inkArgb, 1.0f)
+            : (dark ? RgbaF(0xF4, 0xF4, 0xF7, 1.0f) : RgbaF(0x11, 0x11, 0x14, 1.0f));
+        D2D1_COLOR_F const titanium = hasCustomPalette
+            ? ArgbWithAlphaF(m_themePalette->secondaryArgb, 1.0f)
+            : (dark ? RgbaF(0x9C, 0x9C, 0xA5, 1.0f) : RgbaF(0x63, 0x63, 0x6A, 1.0f));
+        D2D1_COLOR_F const jade = hasCustomPalette
+            ? ArgbWithAlphaF(m_themePalette->jadeArgb, 1.0f)
+            : (dark ? RgbaF(0x2C, 0xC2, 0x8B, 1.0f) : RgbaF(0x1A, 0x9E, 0x6F, 1.0f));
+        D2D1_COLOR_F const ember = hasCustomPalette
+            ? ArgbWithAlphaF(m_themePalette->emberArgb, 1.0f)
+            : (dark ? RgbaF(0xF2, 0x65, 0x38, 1.0f) : RgbaF(0xD9, 0x48, 0x0F, 1.0f));
+        D2D1_COLOR_F const amber = hasCustomPalette
+            ? ArgbWithAlphaF(m_themePalette->amberArgb, 1.0f)
+            : (dark ? RgbaF(0xF5, 0x9E, 0x0B, 1.0f) : RgbaF(0xD9, 0x77, 0x06, 1.0f));
+        D2D1_COLOR_F const trackBg = hasCustomPalette
+            ? ArgbWithAlphaF(m_themePalette->inkArgb, dark ? 0.12f : 0.09f)
+            : (dark ? RgbaF(0xFF, 0xFF, 0xFF, 0.12f) : RgbaF(0x11, 0x11, 0x14, 0.09f));
+        D2D1_COLOR_F const hairlineColor = hasCustomPalette
+            ? ArgbWithAlphaF(m_themePalette->hairlineArgb, dark ? 0.16f : 0.12f)
+            : (dark ? RgbaF(0xFF, 0xFF, 0xFF, 0.10f) : RgbaF(0x11, 0x11, 0x14, 0.08f));
 
         D2D1_RECT_F const bodyD2d = ToD2DRect(m_layout.bodyRect);
         D2D1_ROUNDED_RECT const shape = D2D1::RoundedRect(bodyD2d, kCapsuleRadiusDip, kCapsuleRadiusDip);
@@ -736,9 +839,13 @@ namespace TransferHud
         {
             D2D1_GRADIENT_STOP stops[2]{};
             stops[0].position = 0.0f;
-            stops[0].color = dark ? RgbaF(0x23, 0x25, 0x2C, 0.90f) : RgbaF(0xF7, 0xF8, 0xFA, 0.92f);
+            stops[0].color = hasCustomPalette
+                ? ArgbWithAlphaF(m_themePalette->surfaceArgb, dark ? 0.90f : 0.92f)
+                : (dark ? RgbaF(0x23, 0x25, 0x2C, 0.90f) : RgbaF(0xF7, 0xF8, 0xFA, 0.92f));
             stops[1].position = 1.0f;
-            stops[1].color = dark ? RgbaF(0x1A, 0x1C, 0x22, 0.92f) : RgbaF(0xF3, 0xF4, 0xF6, 0.94f);
+            stops[1].color = hasCustomPalette
+                ? ArgbWithAlphaF(m_themePalette->surfaceArgb, dark ? 0.94f : 0.95f)
+                : (dark ? RgbaF(0x1A, 0x1C, 0x22, 0.92f) : RgbaF(0xF3, 0xF4, 0xF6, 0.94f));
             ComPtr<ID2D1GradientStopCollection> coll;
             ComPtr<ID2D1LinearGradientBrush> fillBrush;
             if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 2, &coll))
@@ -831,7 +938,27 @@ namespace TransferHud
                 }
             }
 
-            std::wstring footerText = L"+" + std::to_wstring(m_layout.overflowCount) + L" 项传输中，点击面板查看全部";
+            bool hasRunning = false;
+            bool hasPaused = false;
+            for (auto const& item : m_items)
+            {
+                if (!item.visible || !IsDisplayablePhase(item.phase)) continue;
+                if (item.phase == Phase::Running) hasRunning = true;
+                else if (item.phase == Phase::Paused) hasPaused = true;
+            }
+            std::wstring footerText;
+            if (hasRunning)
+            {
+                footerText = L"+" + std::to_wstring(m_layout.overflowCount) + L" 项进行中，点击查看全部";
+            }
+            else if (hasPaused)
+            {
+                footerText = L"+" + std::to_wstring(m_layout.overflowCount) + L" 项已暂停，点击查看全部";
+            }
+            else
+            {
+                footerText = L"+" + std::to_wstring(m_layout.overflowCount) + L" 项已结束，点击查看全部";
+            }
             auto footerFmt = CreateFormat(
                 m_dwriteFactory.Get(),
                 L"Segoe UI Variable Text",
@@ -873,6 +1000,7 @@ namespace TransferHud
         bool const isPaused = (row.phase == Phase::Paused);
         bool const isCompleted = (row.phase == Phase::Completed);
         bool const isFailed = (row.phase == Phase::Failed);
+        bool const isVerifying = IsVerifying(item);
 
         bool const hoverPauseResume = (m_hover.rowIndex == rowIndex && m_hover.part == HoverPart::PauseResume);
         bool const hoverCancel = (m_hover.rowIndex == rowIndex && m_hover.part == HoverPart::CancelOrDismiss);
@@ -994,6 +1122,7 @@ namespace TransferHud
             if (isCompleted) pctText = L"完成";
             else if (isFailed) pctText = L"失败";
             else if (isPaused) pctText = item.manifestFinal ? (std::to_wstring(std::clamp(item.percent, 0, 100)) + L"%") : L"已暂停";
+            else if (isVerifying) pctText = L"校验中";
             else if (!item.manifestFinal) pctText = L"…";
             else pctText = std::to_wstring(std::clamp(item.percent, 0, 100)) + L"%";
 
@@ -1014,6 +1143,10 @@ namespace TransferHud
                 subText = (row.direction == Direction::Receiving)
                     ? (FormatByteSizeW(item.bytesDone) + L" · 接收完成")
                     : (FormatByteSizeW(item.bytesDone) + L" · 对端已接收");
+            }
+            else if (isVerifying)
+            {
+                subText = L"正在校验完整性并落盘…";
             }
             else if (!item.manifestFinal)
             {
@@ -1207,6 +1340,7 @@ namespace TransferHud
     std::wstring FormatEtaW(int) { return {}; }
     TransferCapsuleHud::TransferCapsuleHud() = default;
     TransferCapsuleHud::~TransferCapsuleHud() = default;
+    void TransferCapsuleHud::SetThemePalette(std::optional<ThemePalette> palette) { m_themePalette = std::move(palette); }
     void TransferCapsuleHud::Update(CapsuleModel const&) {}
     void TransferCapsuleHud::Update(StackModel const&) {}
     void TransferCapsuleHud::UpdateStack(std::vector<CapsuleModel> const&) {}

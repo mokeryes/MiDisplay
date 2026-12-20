@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <string>
@@ -140,6 +141,19 @@ namespace SoftKvm
         bool operator==(EdgeGlowVisual const&) const = default;
     };
 
+    // Peer-07: Pure POD read-only visual tokens forwarded from TrayHost SetOverlayThemeTokensId (ID 7).
+    // When active == false (legacy UI or high contrast), CursorPortalOverlay uses its original constants 100%.
+    struct PortalThemeTokens
+    {
+        uint32_t surfaceArgb{ 0 };
+        uint32_t inkArgb{ 0 };
+        uint32_t jadeArgb{ 0 };
+        uint32_t hairlineArgb{ 0 };
+        bool active{ false };
+
+        bool operator==(PortalThemeTokens const&) const = default;
+    };
+
     class CursorPortalOverlay
     {
     public:
@@ -148,6 +162,9 @@ namespace SoftKvm
 
         CursorPortalOverlay(CursorPortalOverlay const&) = delete;
         CursorPortalOverlay& operator=(CursorPortalOverlay const&) = delete;
+
+        void SetThemeTokens(PortalThemeTokens const& tokens);
+        static void SetGlobalThemeTokens(PortalThemeTokens const& tokens) noexcept;
 
         // 必须在所属 Win32 消息循环线程调用（如 SoftKvmEngine 专用钩子线程）
         void UpdateVisual(PortalVisualState const& visual, int cursorX, int cursorY);
@@ -196,6 +213,7 @@ namespace SoftKvm
             double renderedScale{ 0.0 };
             int renderedX{ 0 };
             int renderedY{ 0 };
+            uint64_t renderedThemeEpoch{ 0 };
             bool hasRenderedSnapshot{ false };
         };
 
@@ -261,6 +279,7 @@ namespace SoftKvm
         ClipboardSync::DragFileIconKind m_renderedDragIcon{ ClipboardSync::DragFileIconKind::Generic };
         int m_renderedDragCount{ 0 };
         double m_renderedHaloScale{ 0.0 };
+        uint64_t m_renderedDragThemeEpoch{ 0 };
         int m_lastHaloX{ 0 };
         int m_lastHaloY{ 0 };
 #else
@@ -270,5 +289,6 @@ namespace SoftKvm
         ClipboardSync::DragFileIconKind m_dragIcon{ ClipboardSync::DragFileIconKind::Generic };
         int m_dragCount{ 0 };
 #endif
+        std::atomic<uint64_t> m_themeEpoch{ 0 };
     };
 } // namespace SoftKvm

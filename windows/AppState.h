@@ -195,7 +195,7 @@ public:
     void StartPeerLink();
     void ScanPeersNow();
     void ConnectPeerByDiscoveredIndex(int discoveredIndex);
-    void ConnectPeerByIp(std::string const& ip);
+    void ConnectPeerByIp(std::string const& ip, uint16_t ctrlPort = PeerProtocol::kTcpControlPort);
     void RespondPendingPeerTrust(bool allow);
     void UnpairPeer();
     void ApplyCanvasUnifiedLayout(

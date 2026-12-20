@@ -480,7 +480,10 @@ namespace
                     std::string ip(payload.ip);
                     if (!ip.empty())
                     {
-                        host.state->ConnectPeerByIp(ip);
+                        uint16_t const port = payload.ctrlPort > 0u
+                            ? payload.ctrlPort
+                            : PeerProtocol::kTcpControlPort;
+                        host.state->ConnectPeerByIp(ip, port);
                     }
                     return TRUE;
                 }
@@ -558,6 +561,13 @@ namespace
                     std::memcpy(&payload, cds->lpData, sizeof(payload));
                     host.state->SetOverlayThemeTokens(
                         payload.active, payload.accentArgb, payload.surfaceArgb, payload.inkArgb, payload.lineArgb);
+                    SoftKvm::PortalThemeTokens portalTokens{};
+                    portalTokens.surfaceArgb = payload.surfaceArgb;
+                    portalTokens.inkArgb = payload.inkArgb;
+                    portalTokens.jadeArgb = payload.accentArgb;
+                    portalTokens.hairlineArgb = payload.lineArgb;
+                    portalTokens.active = payload.active;
+                    SoftKvm::CursorPortalOverlay::SetGlobalThemeTokens(portalTokens);
                     return TRUE;
                 }
                 return FALSE;

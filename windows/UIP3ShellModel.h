@@ -617,8 +617,8 @@ namespace UIP3Shell
             return FindNavCatalogItem(page) != nullptr;
         }
 
-        // P4a migration gate: Batches 0..2 (Home, Theme, Display, Layout) are migrated when
-        // permitted by policy and installed; Batches 3..7 stay on legacy panes.
+        // P4b migration gate: Batches 0..5 (Home, Theme, Display, Layout, Peer, Kvm, Clip, Files)
+        // are migrated when permitted by policy and installed; Batches 6..7 stay on legacy panes.
         static bool IsMigrated(
             UITransition::Page page,
             UITransition::Policy const& policy,
@@ -626,7 +626,7 @@ namespace UIP3Shell
         {
             auto const idx = static_cast<size_t>(page);
             if (idx >= UITransition::Batches.size()) return false;
-            if (UITransition::Batches[idx] > 2u) return false;
+            if (UITransition::Batches[idx] > 5u) return false;
             return policy.Permits(page, installed);
         }
 

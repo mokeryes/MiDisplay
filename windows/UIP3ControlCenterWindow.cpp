@@ -2,9 +2,11 @@
 #include "UIP3ControlCenterWindow.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <microsoft.ui.xaml.window.h>
 #include <winrt/Windows.System.h>
+#include <winrt/Windows.UI.Core.h>
 
 #include "LiquidGlass.h"
 #include "Util.h"
@@ -34,6 +36,12 @@ namespace
         RowDefinition def;
         def.Height(GridLength{ value, unit });
         grid.RowDefinitions().Append(def);
+    }
+
+    int64_t SteadyNowMs() noexcept
+    {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
     }
 
     wchar_t const* GlyphForPage(UITransition::Page page) noexcept
@@ -137,8 +145,12 @@ UIP3ControlCenterWindow::~UIP3ControlCenterWindow()
     if (m_alive) *m_alive = false;
     try
     {
-        // Pages release pointer captures / event tokens / timers before the window is torn down.
+        // Pages release pointer captures / event tokens / hotkey suspensions / timers before teardown.
         m_homeCanvas.reset();
+        m_filesPage.reset();
+        m_clipPage.reset();
+        m_kvmPage.reset();
+        m_peerPage.reset();
         m_layoutPage.reset();
         m_displayPage.reset();
     }
@@ -414,6 +426,81 @@ void UIP3ControlCenterWindow::BuildUi()
     }
     contentOuter.Children().Append(m_layoutPageHost);
 
+    // P4b M3: Peer & Connection page
+    m_peerPageHost = StackPanel();
+    m_peerPageHost.Orientation(Orientation::Vertical);
+    m_peerPageHost.Spacing(14.0);
+    m_peerPageHost.Visibility(Visibility::Collapsed);
+    {
+        UIP4PeerPage::Callbacks pageCbs{};
+        pageCbs.postCommand = m_callbacks.postCommand;
+        pageCbs.connectPeerIp = m_callbacks.connectPeerIp;
+        pageCbs.openLayoutFromPeer = m_callbacks.openLayoutFromPeer;
+        pageCbs.getPendingTrustReceivedAtMs = m_callbacks.getPendingTrustReceivedAtMs;
+        m_peerPage = std::make_unique<UIP4PeerPage>(m_state, m_themeRuntime, std::move(pageCbs));
+        m_peerPageHost.Children().Append(m_peerPage->Root());
+    }
+    contentOuter.Children().Append(m_peerPageHost);
+
+    // P4b M4: KVM page
+    m_kvmPageHost = StackPanel();
+    m_kvmPageHost.Orientation(Orientation::Vertical);
+    m_kvmPageHost.Spacing(14.0);
+    m_kvmPageHost.Visibility(Visibility::Collapsed);
+    {
+        UIP4KvmPage::Callbacks pageCbs{};
+        pageCbs.postCommand = m_callbacks.postCommand;
+        pageCbs.getKvmEmergencyReclaimed = m_callbacks.getKvmEmergencyReclaimed;
+        m_kvmPage = std::make_unique<UIP4KvmPage>(m_state, m_themeRuntime, std::move(pageCbs));
+        m_kvmPageHost.Children().Append(m_kvmPage->Root());
+    }
+    contentOuter.Children().Append(m_kvmPageHost);
+
+    // P4b M5: Clipboard Sharing page
+    m_clipPageHost = StackPanel();
+    m_clipPageHost.Orientation(Orientation::Vertical);
+    m_clipPageHost.Spacing(14.0);
+    m_clipPageHost.Visibility(Visibility::Collapsed);
+    {
+        UIP4ClipboardPage::Callbacks pageCbs{};
+        pageCbs.postCommand = m_callbacks.postCommand;
+        pageCbs.openPage = [this, alive = m_alive](UITransition::Page target) {
+            if (!alive || !*alive) return;
+            if (m_callbacks.dispatchUI)
+            {
+                m_callbacks.dispatchUI({ UITransition::Kind::Open, { target } });
+            }
+        };
+        m_clipPage = std::make_unique<UIP4ClipboardPage>(m_state, m_themeRuntime, std::move(pageCbs));
+        m_clipPageHost.Children().Append(m_clipPage->Root());
+    }
+    contentOuter.Children().Append(m_clipPageHost);
+
+    // P4b M5: File Transfer page
+    m_filesPageHost = StackPanel();
+    m_filesPageHost.Orientation(Orientation::Vertical);
+    m_filesPageHost.Spacing(14.0);
+    m_filesPageHost.Visibility(Visibility::Collapsed);
+    {
+        UIP4FilesPage::Callbacks pageCbs{};
+        pageCbs.postCommand = m_callbacks.postCommand;
+        pageCbs.openPage = [this, alive = m_alive](UITransition::Page target) {
+            if (!alive || !*alive) return;
+            if (m_callbacks.dispatchUI)
+            {
+                m_callbacks.dispatchUI({ UITransition::Kind::Open, { target } });
+            }
+        };
+        pageCbs.ownerHwndProvider = [this, alive = m_alive]() -> HWND {
+            if (!alive || !*alive) return nullptr;
+            return m_hwnd;
+        };
+        pageCbs.transferBridge = m_callbacks.transferBridge;
+        m_filesPage = std::make_unique<UIP4FilesPage>(m_state, m_themeRuntime, std::move(pageCbs));
+        m_filesPageHost.Children().Append(m_filesPage->Root());
+    }
+    contentOuter.Children().Append(m_filesPageHost);
+
     m_themePageHost = StackPanel();
     m_themePageHost.Orientation(Orientation::Vertical);
     m_themePageHost.Spacing(14.0);
@@ -424,10 +511,50 @@ void UIP3ControlCenterWindow::BuildUi()
     bodySplit.Children().Append(contentScroll);
     m_root.Children().Append(bodySplit);
 
-    // INTERACTION.md §3.2 Esc priority: Calibration -> Active Drag -> Hide Control Center (never quits app)
+    // INTERACTION.md §3.2 + COMPONENTS.md §4.3 Esc priority:
+    //   1. 800ms triple independent Esc (auto-repeat ignored) -> Emergency Reclaim (NEVER swallowed!)
+    //   2. Hotkey recorder active -> single non-repeat Esc cancels recording & retains old value
+    //      (NEVER hides window, preserves 800ms 3xEsc window for subsequent presses!)
+    //   3. Focused TextBox / PasswordBox -> let input control handle single Esc (NEVER hides window!)
+    //   4. Calibration active -> exit calibration keeping committed layout
+    //   5. Active in-app transient (drag / confirmation / learning) -> cancel transient
+    //   6. Otherwise -> Hide Control Center ONLY when KVM crossing is NOT active (never interrupt 3xEsc!)
     m_previewKeyDownToken = m_root.PreviewKeyDown([this, alive = m_alive](auto const&, KeyRoutedEventArgs const& args) {
         if (!alive || !*alive) return;
         if (args.Key() != winrt::Windows::System::VirtualKey::Escape) return;
+
+        bool const isAutoRepeat = args.KeyStatus().WasKeyDown;
+        if (m_emergencyReclaimGuard.RecordEscapeKeyDown(SteadyNowMs(), isAutoRepeat))
+        {
+            if (m_callbacks.postCommand)
+            {
+                m_callbacks.postCommand(TrayProtocol::Command::ReclaimKvmCursor, 0);
+            }
+            if (m_kvmPage) m_kvmPage->MarkEmergencyReclaimed();
+            args.Handled(true);
+            return;
+        }
+
+        if (m_kvmPage && m_kvmPage->IsRecordingHotkey())
+        {
+            if (!isAutoRepeat)
+            {
+                m_kvmPage->CancelRecording();
+            }
+            args.Handled(true);
+            return;
+        }
+
+        if (m_root && m_root.XamlRoot())
+        {
+            auto const focused = FocusManager::GetFocusedElement(m_root.XamlRoot());
+            if (focused && (focused.try_as<TextBox>() || focused.try_as<PasswordBox>()))
+            {
+                return;
+            }
+        }
+
+        bool const kvmCrossingLive = m_state.peerControlConnected && m_state.kvmEnabled && m_state.kvmCrossingActive;
 
         UIP3Shell::EscContext ctx{};
         ctx.calibrationActive = m_state.screenCalibrationActive;
@@ -450,7 +577,10 @@ void UIP3ControlCenterWindow::BuildUi()
             args.Handled(true);
             break;
         case UIP3Shell::EscAction::HideControlCenter:
-            Hide();
+            if (!kvmCrossingLive)
+            {
+                Hide();
+            }
             args.Handled(true);
             break;
         default:
@@ -518,6 +648,10 @@ void UIP3ControlCenterWindow::ApplyThemeVisuals()
     if (m_refreshBtn) m_refreshBtn->ApplySnapshot(snap);
     if (m_displayPage) m_displayPage->ApplyThemeVisuals();
     if (m_layoutPage) m_layoutPage->ApplyThemeVisuals();
+    if (m_peerPage) m_peerPage->ApplyThemeVisuals();
+    if (m_kvmPage) m_kvmPage->ApplyThemeVisuals();
+    if (m_clipPage) m_clipPage->ApplyThemeVisuals();
+    if (m_filesPage) m_filesPage->ApplyThemeVisuals();
     if (m_homeCanvas) m_homeCanvas->ApplyThemeVisuals();
 
     m_lastThemeSequence = snap.sequence;
@@ -662,6 +796,14 @@ void UIP3ControlCenterWindow::SwitchVisiblePage(UITransition::Page page, bool fo
         {
             m_layoutPage->CancelTransientInteractions();
         }
+        else if (m_lastVisiblePage == UITransition::Page::Peer && m_peerPage)
+        {
+            m_peerPage->CancelActiveConfirmation();
+        }
+        else if (m_lastVisiblePage == UITransition::Page::Kvm && m_kvmPage)
+        {
+            m_kvmPage->CancelRecording();
+        }
         else if (m_lastVisiblePage == UITransition::Page::Home && m_homeCanvas)
         {
             m_homeCanvas->CancelInteraction();
@@ -680,6 +822,22 @@ void UIP3ControlCenterWindow::SwitchVisiblePage(UITransition::Page page, bool fo
     if (m_layoutPageHost)
     {
         m_layoutPageHost.Visibility(page == UITransition::Page::Layout ? Visibility::Visible : Visibility::Collapsed);
+    }
+    if (m_peerPageHost)
+    {
+        m_peerPageHost.Visibility(page == UITransition::Page::Peer ? Visibility::Visible : Visibility::Collapsed);
+    }
+    if (m_kvmPageHost)
+    {
+        m_kvmPageHost.Visibility(page == UITransition::Page::Kvm ? Visibility::Visible : Visibility::Collapsed);
+    }
+    if (m_clipPageHost)
+    {
+        m_clipPageHost.Visibility(page == UITransition::Page::Clip ? Visibility::Visible : Visibility::Collapsed);
+    }
+    if (m_filesPageHost)
+    {
+        m_filesPageHost.Visibility(page == UITransition::Page::Files ? Visibility::Visible : Visibility::Collapsed);
     }
     if (m_themePageHost)
     {
@@ -711,6 +869,34 @@ void UIP3ControlCenterWindow::SwitchVisiblePage(UITransition::Page page, bool fo
         if (m_layoutPage)
         {
             m_layoutPage->Present(m_summary, m_revision, forceRebuild);
+        }
+    }
+    else if (page == UITransition::Page::Peer)
+    {
+        if (m_peerPage)
+        {
+            m_peerPage->Present(forceRebuild);
+        }
+    }
+    else if (page == UITransition::Page::Kvm)
+    {
+        if (m_kvmPage)
+        {
+            m_kvmPage->Present(forceRebuild);
+        }
+    }
+    else if (page == UITransition::Page::Clip)
+    {
+        if (m_clipPage)
+        {
+            m_clipPage->Present(forceRebuild);
+        }
+    }
+    else if (page == UITransition::Page::Files)
+    {
+        if (m_filesPage)
+        {
+            m_filesPage->Present(forceRebuild);
         }
     }
     else if (page == UITransition::Page::Theme)
@@ -1191,9 +1377,11 @@ void UIP3ControlCenterWindow::RebuildThemePage()
 
 void UIP3ControlCenterWindow::CancelActiveInteractions()
 {
-    // Cancel = zero hardware commands: pages abort drags / safe-port-learning / canvas drafts and release captures.
+    // Cancel = zero hardware commands: pages abort drags / safe-port-learning / canvas drafts / recording / confirms.
     if (m_displayPage) m_displayPage->CancelTransientInteractions();
     if (m_layoutPage) m_layoutPage->CancelTransientInteractions();
+    if (m_peerPage) m_peerPage->CancelActiveConfirmation();
+    if (m_kvmPage) m_kvmPage->CancelRecording();
     if (m_homeCanvas) m_homeCanvas->CancelInteraction();
     if (m_brightnessFlow.IsDragging())
     {
@@ -1206,13 +1394,16 @@ bool UIP3ControlCenterWindow::HasActiveInteraction() const
 {
     return (m_displayPage && m_displayPage->HasActiveInteraction())
         || (m_layoutPage && m_layoutPage->HasActiveInteraction())
+        || (m_peerPage && m_peerPage->HasActiveConfirmation())
+        || (m_kvmPage && m_kvmPage->IsRecordingHotkey())
         || (m_homeCanvas && m_homeCanvas->IsInteracting());
 }
 
 void UIP3ControlCenterWindow::PresentRoute(
     UITransition::Route const& route,
     UITransition::Summary const& summary,
-    uint64_t revision)
+    uint64_t revision,
+    bool stealFocus)
 {
     m_summary = summary;
     m_revision = revision;
@@ -1227,7 +1418,10 @@ void UIP3ControlCenterWindow::PresentRoute(
     RebuildSidebar(true);
     UpdateToolbarAndNotices();
     SwitchVisiblePage(route.page, true);
-    Show();
+    if (stealFocus)
+    {
+        Show();
+    }
 }
 
 void UIP3ControlCenterWindow::ApplyState(

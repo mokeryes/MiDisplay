@@ -240,7 +240,9 @@ UIP3Shell::ContextMenuContext UIP3ContextMenu::BuildContext() const noexcept
     ctx.kvmEnabled = m_state.kvmEnabled;
     ctx.kvmCrossingActive = m_state.kvmCrossingActive;
     ctx.kvmCursorLocked = m_state.kvmCursorLockedOnPeer;
-    ctx.kvmEmergencyReclaimed = false;
+    ctx.kvmEmergencyReclaimed = m_callbacks.getKvmEmergencyReclaimed
+        ? m_callbacks.getKvmEmergencyReclaimed()
+        : false;
     ctx.calibrationActive = m_state.screenCalibrationActive;
     ctx.totalActiveDisplays = (std::max)(m_state.unifiedDisplayCount, m_state.physicalDisplayCount);
     ctx.isQuitting = false;

@@ -17,6 +17,7 @@
 #include "UIP3ShellModel.h"
 #include "UIP3ThemeRuntime.h"
 #include "UIP4DisplayLayoutModel.h"
+#include "UIP4LinkKvmTransferModel.h"
 #include "UITransition.h"
 
 // P3 Shell-02 / Shell-03 / Display-01 / Display-02 / Base-06 / E06 / E09 / E10
@@ -34,6 +35,14 @@ public:
         std::function<void(UITransition::Route const& route, bool fromQuickPanel)> openControlCenterRoute;
         std::function<void()> requestExit;
         std::function<bool(RECT&)> trayRectProvider;
+        // P4b M5: TransferActionGuard-protected per-task actions for Quick Panel Synergy tab.
+        std::function<uint64_t()> getTransferHostGeneration;
+        std::function<bool(
+            UIP4LinkKvmTransfer::TransferActionKind action,
+            uint32_t slotId,
+            std::wstring const& peerHostId,
+            uint64_t hostGeneration)> performTransferAction;
+        std::function<bool()> getKvmEmergencyReclaimed;
     };
 
     UIP3QuickPanel(
@@ -208,14 +217,20 @@ private:
     std::vector<UIBase::Base10InlineNotice> m_recoveryNotices;
     std::wstring m_lastRecoverySig;
 
-    // Synergy & Audio read-only summary hosts + owned widget handles (keeps weak_ptr handlers alive)
+    // Synergy & Audio hosts + owned widget handles (keeps weak_ptr handlers alive)
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_synergyTabHost{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_audioTabHost{ nullptr };
     std::vector<UIBase::Base01Group> m_summaryGroups;
     std::vector<UIBase::Base02Button> m_summaryButtons;
+    std::vector<UIBase::Base03SettingsRow> m_summaryRows;
+    std::vector<UIBase::Base04ToggleControl> m_summaryToggles;
     std::vector<UIBase::Base09StatusReadout> m_summaryReadouts;
+    std::vector<UIBase::Base10InlineNotice> m_summaryNotices;
     std::vector<UIBase::Base11ProgressIndicator> m_summaryProgress;
     std::wstring m_lastSummarySig;
+    bool m_synergyReclaimedHint{ false };
+    bool m_synergyWasCrossing{ false };
+    std::wstring m_synergyLastPeerHostId;
 
     // Footer widgets (always visible outside ScrollViewer per E09/E10)
     winrt::Microsoft::UI::Xaml::Controls::Border m_footerDivider{ nullptr };

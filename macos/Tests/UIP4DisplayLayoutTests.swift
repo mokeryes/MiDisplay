@@ -63,10 +63,11 @@ func runUIP4DisplayLayoutTests() {
         precondition(!cold.enabled && cold.batches == 0)
 
         let newDefault = T.Policy(["MIDISPLAY_UI_NEW": "1"])
-        precondition(newDefault.enabled && newDefault.batches == 7)
+        precondition(newDefault.enabled && newDefault.batches == 63)
         precondition(newDefault.permits(.layout, installed: 7))
         precondition(!newDefault.permits(.layout, installed: 3))
-        precondition(!newDefault.permits(.peer, installed: 255))
+        precondition(newDefault.permits(.peer, installed: 63))
+        precondition(!newDefault.permits(.audio, installed: 255))
 
         let rescue = T.Policy([
             "MIDISPLAY_UI_NEW": "1",
