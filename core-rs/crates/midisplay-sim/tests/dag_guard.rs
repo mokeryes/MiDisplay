@@ -67,6 +67,7 @@ const ALLOWED_EDGES: &[(&str, &[&str])] = &[
             "midisplay-net",
             "midisplay-clock",
             "midisplay-audio",
+            "midisplay-display-sync",
             "midisplay-proto",
             "midisplay-synergy",
             "midisplay-ffi-c",

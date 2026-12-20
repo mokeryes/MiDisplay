@@ -3,10 +3,17 @@
 //! L3 Core Runtime: CQRS snapshot publishing (`ArcSwap`), JSON Snapshot Schema v1,
 //! intent dispatching, Phase 5 AI Agent auth gate, and zero-port Phase 0 lifecycle.
 
+pub mod agent_gate;
 pub mod audio_ctl;
 pub mod audio_rt;
+pub mod display_sync_ctl;
+pub mod kvm_ctl;
 pub mod synergy_ctl;
 
+pub use agent_gate::{
+    verify_audit_chain, AgentAuditEntry, AgentGate, AuditVerifyError, GrantAgentLeaseRequest,
+    PreemptionAction, SensitiveBoundaryKind, AGENT_LEASE_TTL_US, AUDIT_GENESIS_PREV_HASH,
+};
 use arc_swap::ArcSwap;
 pub use audio_ctl::{
     compute_mda1_tag64, CalibrationPoll, EndpointRegistration, IngestReport, PumpReport,
@@ -16,6 +23,14 @@ pub use audio_rt::{
     pack_remote_tag, pack_sync_epoch_flags, unpack_remote_tag, unpack_sync_epoch_flags, ChunkMeta,
     PcmChunkSink, PcmChunkSource, RtEndpointAtomics, RtParams, RtRenderOutcome, RtRenderState,
     RT_SOURCE_SLOTS,
+};
+pub use display_sync_ctl::{
+    CalibrationCommandAction, DdcRelayCommandOp, DisplayCommandRequest, DisplayDdcSetVcpPayload,
+    PortHostAttributionActionJson, PortHostCodecOp,
+};
+pub use kvm_ctl::{
+    hid_map_lookup_json, host_os_kind_from_u8, HidMapLookupRequest, HidMapLookupResponse,
+    KvmLocalHidResult, WindowsKeySpecJson,
 };
 use midisplay_audio::AudioEndpointInfo;
 pub use midisplay_audio::{
@@ -28,20 +43,22 @@ use midisplay_clock::{
     ProbeSample, UnifiedClockEngine,
 };
 use midisplay_crypto::CipherSuiteId;
-use midisplay_display_sync::UnifiedWorkspaceLayout;
+pub use midisplay_display_sync::{
+    DdcExecutor, DisplaySyncSnapshotSummary, UnifiedWorkspaceLayout,
+};
 use midisplay_net::PeerSummary;
 use midisplay_proto::{
-    AgentAuthLevel, AgentSessionState, CapabilityFlags, HostId, HostShortId, MdIntentKind,
-    MdIntentOrigin, MD_INTENT_FLAG_DRY_RUN, MD_INTENT_FLAG_USER_CONFIRMED, PORT_BULK_TCP,
-    PORT_CONTROL_TCP, PORT_DISCOVERY_UDP, PORT_MEDIA_UDP,
+    AgentAuthLevel, CapabilityFlags, HostId, HostShortId, MdIntentKind, MdIntentOrigin,
+    MD_INTENT_FLAG_DRY_RUN, MD_INTENT_FLAG_USER_CONFIRMED, PORT_BULK_TCP, PORT_CONTROL_TCP,
+    PORT_DISCOVERY_UDP, PORT_MEDIA_UDP,
 };
-use midisplay_synergy::{
-    normalize_polling_rate_hz, AtomicStagingCommitter, KvmPoolMode,
-};
+pub use midisplay_proto::AgentSessionState;
+use midisplay_synergy::{normalize_polling_rate_hz, AtomicStagingCommitter};
 pub use midisplay_synergy::{
-    CommitError, DragDirection, DragSessionSyncMsg, DragSyncSubType, FileIndexItem, HostOsKind,
-    M6SnapshotSummary, M6TransferSummary, PathSanitizeError, RemoteFileIndexPayload,
-    ScheduledWireFrame, SynergyPriority, TransferProtocolMode,
+    AgentControlLease, CommitError, DragDirection, DragSessionSyncMsg, DragSyncSubType,
+    FileIndexItem, HidUsage, HookDisposition, HostOsKind, InjectEvent, KvmOutboundEvent,
+    KvmPoolMode, LocalHidEvent, M6SnapshotSummary, M6TransferSummary, PathSanitizeError,
+    RemoteFileIndexPayload, ScheduledWireFrame, SynergyPriority, TransferProtocolMode,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -262,6 +279,8 @@ pub struct CoreStateSnapshot {
     pub remote_file_known_bytes: u64,
     pub min_peer_rtt_us: i32,
     pub shutdown: bool,
+    #[serde(default)]
+    pub display_sync: DisplaySyncSnapshotSummary,
 }
 
 /// One registered local audio endpoint with all heap-stable, pre-allocated RT resources.
@@ -288,10 +307,45 @@ struct RuntimeInner {
     endpoints: BTreeMap<u32, RegisteredEndpoint>,
     #[allow(dead_code)]
     default_cipher_suite: CipherSuiteId,
-    #[allow(dead_code)]
-    layout: Option<UnifiedWorkspaceLayout>,
+    display_sync: display_sync_ctl::DisplaySyncControlState,
+    kvm: kvm_ctl::KvmControlState,
+    agent_gate: agent_gate::AgentGate,
     audio: audio_ctl::AudioControlState,
     synergy: synergy_ctl::SynergyControlState,
+}
+
+/// Explicit per-`MdIntentKind` origin authorization matrix (P0-4).
+///
+/// - `PeerPairApprove`, `PeerUnpair`, `ClipboardSetEnabled`, and ALL `Agent*` lifecycle intents
+///   strictly require `MdIntentOrigin::LocalUi`.
+/// - `PeerConnect`, `PeerDisconnect`, and `ClockSample` reject `MdIntentOrigin::AiAgent`.
+/// - All other intents allow `AiAgent` only after passing `AgentGate::authorize_agent_intent`.
+const fn intent_origin_allowed(kind: MdIntentKind, origin: MdIntentOrigin) -> bool {
+    match kind {
+        MdIntentKind::PeerPairApprove
+        | MdIntentKind::PeerUnpair
+        | MdIntentKind::ClipboardSetEnabled
+        | MdIntentKind::AgentSetAuthLevel
+        | MdIntentKind::AgentPauseSession
+        | MdIntentKind::AgentResumeSession
+        | MdIntentKind::AgentRevokeSession => matches!(origin, MdIntentOrigin::LocalUi),
+        MdIntentKind::PeerConnect | MdIntentKind::PeerDisconnect | MdIntentKind::ClockSample => {
+            !matches!(origin, MdIntentOrigin::AiAgent)
+        }
+        MdIntentKind::NoopPing
+        | MdIntentKind::RequestSnapshot
+        | MdIntentKind::AudioSetSyncGroup
+        | MdIntentKind::AudioSetEndpointGain
+        | MdIntentKind::AudioSetEndpointMute
+        | MdIntentKind::AudioSetCalibratedOffset
+        | MdIntentKind::KvmSetPoolMode
+        | MdIntentKind::KvmFocusHost
+        | MdIntentKind::KvmSetPollingRate
+        | MdIntentKind::FileTransferCancel
+        | MdIntentKind::DisplayApplyTopology
+        | MdIntentKind::DisplayDdcSetVcp
+        | MdIntentKind::DisplaySetCalibrationActive => true,
+    }
 }
 
 /// Main L3 Core Runtime (Phase 0: zero background sockets/threads, lock-free snapshot reads).
@@ -347,7 +401,7 @@ impl CoreRuntime {
         } else {
             advertised.remove(CapabilityFlags::CAP_FILE_PULL_STREAM);
         }
-        let advertised_caps = advertised.to_wire();
+        let advertised_caps = advertised.without_phase_5_6_reserved().to_wire();
         let opus_fallback_enabled = config.audio_opus_fallback_enabled;
         let transfer_engine_v3_enabled = config.transfer_engine_v3_enabled;
         let synergy = synergy_ctl::SynergyControlState::new(
@@ -355,6 +409,16 @@ impl CoreRuntime {
             &config.os_tag,
             transfer_engine_v3_enabled,
         );
+        let display_sync = display_sync_ctl::DisplaySyncControlState::new(config.host_id.clone());
+        let kvm = kvm_ctl::KvmControlState::new(config.host_id.clone(), &config.os_tag);
+        let agent_gate = agent_gate::AgentGate::new(
+            config.host_id.clone(),
+            config.agent_auth_level,
+            &config.data_dir,
+        );
+        let initial_display_sync = display_sync.snapshot_summary();
+        let initial_kvm = kvm.snapshot_section();
+        let initial_agent = agent_gate.snapshot_section();
 
         let initial_state = CoreStateSnapshot {
             schema_version: SNAPSHOT_SCHEMA_VERSION,
@@ -372,21 +436,9 @@ impl CoreRuntime {
                 calibrated_offset_us: 0,
                 endpoints: Vec::new(),
             },
-            kvm: KvmSnapshotSection {
-                pool_mode: KvmPoolMode::Locked as u8,
-                polling_rate_hz: 1000,
-                active_focus_host_id: config.host_id.as_str().to_owned(),
-            },
+            kvm: initial_kvm,
             transfers: Vec::new(),
-            active_agent_session: AgentSessionSnapshot {
-                state: AgentSessionState::Idle as u8,
-                auth_level: config.agent_auth_level as u8,
-                action_count: 0,
-                last_action_mono_us: 0,
-                agent_name: String::new(),
-                target_host_id: String::new(),
-                target_display_key: String::new(),
-            },
+            active_agent_session: initial_agent,
             clipboard_sync_enabled: true,
             screen_calibration_active: false,
             remote_file_armed: false,
@@ -394,6 +446,7 @@ impl CoreRuntime {
             remote_file_known_bytes: 0,
             min_peer_rtt_us: 0,
             shutdown: false,
+            display_sync: initial_display_sync,
         };
 
         let snapshot_store = ArcSwap::from_pointee(initial_state.clone());
@@ -403,7 +456,9 @@ impl CoreRuntime {
             state: initial_state,
             endpoints: BTreeMap::new(),
             default_cipher_suite: CipherSuiteId::ChaCha20Poly1305,
-            layout: None,
+            display_sync,
+            kvm,
+            agent_gate,
             audio: audio_ctl::AudioControlState::new(opus_fallback_enabled),
             synergy,
         };
@@ -623,7 +678,7 @@ impl CoreRuntime {
         } else {
             caps.remove(CapabilityFlags::CAP_AUDIO_CODEC_OPUS);
         }
-        guard.state.capability_flags = caps.to_wire();
+        guard.state.capability_flags = caps.without_phase_5_6_reserved().to_wire();
 
         let now = self.clock_source.now_us();
         self.update_group_delay_locked(&mut guard, now);
@@ -659,6 +714,23 @@ impl CoreRuntime {
     /// Dispatches a control-plane intent, enforcing the Phase 5 AI Agent auth gate
     /// and advancing `generation` monotonically.
     pub fn dispatch_intent(&self, intent: &RuntimeIntent) -> Result<u64, RuntimeError> {
+        let (gen, _) = self.dispatch_intent_with_ddc(intent, None)?;
+        Ok(gen)
+    }
+
+    /// Dispatches a control-plane intent with an optional platform `DdcExecutor` callback
+    /// (wired from `MdShellVTable.ddc_execute` at the FFI boundary).
+    ///
+    /// Uses a 2-phase lock pattern for `MdIntentKind::DisplayDdcSetVcp` so `Mutex<RuntimeInner>`
+    /// is explicitly dropped BEFORE invoking `ddc_executor.set_vcp`, eliminating re-entrancy
+    /// deadlocks (P0-1).
+    ///
+    /// Returns `(new_generation, inject_queue_grew)`.
+    pub fn dispatch_intent_with_ddc(
+        &self,
+        intent: &RuntimeIntent,
+        ddc_executor: Option<&mut dyn DdcExecutor>,
+    ) -> Result<(u64, bool), RuntimeError> {
         let mut guard = self
             .inner
             .lock()
@@ -667,44 +739,73 @@ impl CoreRuntime {
             return Err(RuntimeError::NotInitialized);
         }
 
+        let now_mono_us = guard.clock_engine.now_local_us();
         let origin = intent.origin();
-        let current_auth = AgentAuthLevel::from_u8(guard.state.active_agent_session.auth_level)
-            .unwrap_or(AgentAuthLevel::Off);
 
-        // Zero-trust AI Agent Gate:
-        if origin == MdIntentOrigin::AiAgent {
-            match current_auth {
-                AgentAuthLevel::Off => {
-                    return Err(RuntimeError::PermissionDenied(
-                        "AI Agent intents rejected while AgentAuthLevel::Off",
-                    ));
-                }
-                AgentAuthLevel::ObserveOnly => {
-                    if !matches!(
-                        intent.kind,
-                        MdIntentKind::NoopPing | MdIntentKind::RequestSnapshot
-                    ) {
-                        return Err(RuntimeError::PermissionDenied(
-                            "mutating AI Agent intent rejected in ObserveOnly mode",
-                        ));
-                    }
-                }
-                AgentAuthLevel::Interactive => {}
+        // P0-4: Explicit per-intent origin matrix check.
+        if !intent_origin_allowed(intent.kind, origin) {
+            if origin == MdIntentOrigin::AiAgent {
+                guard.agent_gate.record_denied_agent_intent(
+                    &format!("intent.{:?}", intent.kind),
+                    "origin_matrix",
+                    "denied_origin",
+                );
             }
-        }
-
-        // Zero-trust rule: only LocalUi or System may modify AgentAuthLevel.
-        if intent.kind == MdIntentKind::AgentSetAuthLevel
-            && !matches!(origin, MdIntentOrigin::LocalUi | MdIntentOrigin::System)
-        {
             return Err(RuntimeError::PermissionDenied(
-                "only local UI or system may change AgentAuthLevel",
+                "intent origin not permitted for this intent kind",
             ));
         }
 
-        if intent.is_dry_run() {
-            return Ok(guard.state.generation);
+        // Zero-trust AI Agent Gate:
+        if origin == MdIntentOrigin::AiAgent {
+            let is_read_only = matches!(
+                intent.kind,
+                MdIntentKind::NoopPing | MdIntentKind::RequestSnapshot
+            );
+            guard.agent_gate.authorize_agent_intent(
+                is_read_only,
+                &format!("intent.{:?}", intent.kind),
+                now_mono_us,
+            )?;
         }
+
+        if intent.is_dry_run() {
+            return Ok((guard.state.generation, false));
+        }
+
+        // P0-1: 2-phase unlocked DDC execution for `DisplayDdcSetVcp`!
+        if intent.kind == MdIntentKind::DisplayDdcSetVcp {
+            let cmd = display_sync_ctl::DisplaySyncControlState::parse_ddc_set_vcp_intent(
+                intent.int_arg0,
+                intent.int_arg1,
+                &intent.payload,
+            )?;
+            // Explicitly drop `Mutex<RuntimeInner>` BEFORE invoking shell `ddc_execute` callback!
+            drop(guard);
+
+            if let Some(exec) = ddc_executor {
+                exec.set_vcp(&cmd.display_key, cmd.vcp_code, cmd.value)
+                    .map_err(RuntimeError::Io)?;
+            }
+
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| RuntimeError::Io("runtime mutex poisoned".into()))?;
+            if guard.state.shutdown {
+                return Err(RuntimeError::NotInitialized);
+            }
+            if origin == MdIntentOrigin::AiAgent {
+                Self::sync_agent_snapshot_fields(&mut guard);
+            }
+            guard.state.capability_flags = CapabilityFlags::from_wire(guard.state.capability_flags)
+                .without_phase_5_6_reserved()
+                .to_wire();
+            Self::publish(&self.snapshot_store, &mut guard);
+            return Ok((guard.state.generation, false));
+        }
+
+        let mut inject_queue_grew = false;
 
         match intent.kind {
             MdIntentKind::NoopPing | MdIntentKind::RequestSnapshot => {}
@@ -768,22 +869,27 @@ impl CoreRuntime {
                     .map_err(|_| RuntimeError::InvalidArg("invalid kvm pool mode".into()))?;
                 let mode = KvmPoolMode::from_u8(raw)
                     .ok_or_else(|| RuntimeError::InvalidArg("unknown kvm pool mode".into()))?;
-                guard.state.kvm.pool_mode = mode as u8;
+                inject_queue_grew |=
+                    kvm_ctl::set_pool_mode_helper(&mut guard.kvm, mode, now_mono_us);
+                Self::sync_kvm_snapshot_fields(&mut guard);
             }
             MdIntentKind::KvmFocusHost => {
-                if intent.payload.is_empty() {
-                    guard.state.kvm.active_focus_host_id = guard.state.host_id.clone();
+                let target_host = if intent.payload.is_empty() {
+                    guard.config.host_id.clone()
                 } else {
                     let s = std::str::from_utf8(&intent.payload)
                         .map_err(|_| RuntimeError::InvalidArg("focus host not utf-8".into()))?;
-                    let parsed = HostId::parse(s)
-                        .map_err(|_| RuntimeError::InvalidArg("invalid focus host uuid".into()))?;
-                    guard.state.kvm.active_focus_host_id = parsed.as_str().to_owned();
-                }
+                    HostId::parse(s)
+                        .map_err(|_| RuntimeError::InvalidArg("invalid focus host uuid".into()))?
+                };
+                guard.kvm.engine.set_focus_host(target_host, now_mono_us);
+                Self::sync_kvm_snapshot_fields(&mut guard);
             }
             MdIntentKind::KvmSetPollingRate => {
                 let raw = u16::try_from(intent.int_arg0.clamp(0, u16::MAX as i64)).unwrap_or(1000);
-                guard.state.kvm.polling_rate_hz = normalize_polling_rate_hz(raw);
+                let normalized = normalize_polling_rate_hz(raw);
+                guard.kvm.engine.set_polling_rate_hz(normalized);
+                Self::sync_kvm_snapshot_fields(&mut guard);
             }
             MdIntentKind::ClipboardSetEnabled => {
                 let enabled = intent.int_arg0 != 0;
@@ -801,64 +907,122 @@ impl CoreRuntime {
                 guard.synergy.cancel_transfer(transfer_id);
                 Self::sync_synergy_snapshot_fields(&mut guard);
             }
+            MdIntentKind::DisplayApplyTopology => {
+                guard
+                    .display_sync
+                    .handle_apply_topology_intent(&intent.payload)?;
+                Self::sync_display_snapshot_fields(&mut guard);
+            }
+            MdIntentKind::DisplayDdcSetVcp => {
+                // Handled in the 2-phase unlocked fast path above (P0-1).
+                unreachable!("DisplayDdcSetVcp handled before locked match");
+            }
             MdIntentKind::DisplaySetCalibrationActive => {
-                guard.state.screen_calibration_active = intent.int_arg0 != 0;
+                guard
+                    .display_sync
+                    .handle_set_calibration_active_intent(intent.int_arg0 != 0, now_mono_us / 1_000);
+                Self::sync_display_snapshot_fields(&mut guard);
             }
             MdIntentKind::AgentSetAuthLevel => {
                 let raw = u8::try_from(intent.int_arg0)
                     .map_err(|_| RuntimeError::InvalidArg("invalid agent auth level".into()))?;
                 let level = AgentAuthLevel::from_u8(raw)
                     .ok_or_else(|| RuntimeError::InvalidArg("unknown agent auth level".into()))?;
-                guard.state.active_agent_session.auth_level = level as u8;
-                if level == AgentAuthLevel::Off {
-                    guard.state.active_agent_session.state = AgentSessionState::Idle as u8;
-                    guard.state.active_agent_session.action_count = 0;
+                let action = guard.agent_gate.set_auth_level(
+                    origin,
+                    intent.is_user_confirmed(),
+                    level,
+                    now_mono_us,
+                )?;
+                let inner_ref = &mut *guard;
+                inject_queue_grew |= inner_ref
+                    .kvm
+                    .apply_agent_preemption_and_sync(&inner_ref.agent_gate, &action);
+
+                if !intent.payload.is_empty() && level != AgentAuthLevel::Off {
+                    let mut req: GrantAgentLeaseRequest = serde_json::from_slice(&intent.payload)
+                        .map_err(|e| {
+                        RuntimeError::InvalidArg(format!("invalid agent lease JSON: {e}"))
+                    })?;
+                    if level == AgentAuthLevel::ObserveOnly {
+                        req.interactive = false;
+                    }
+                    let (_, prev_sweep) = inner_ref.agent_gate.grant_lease(
+                        origin,
+                        intent.is_user_confirmed(),
+                        req,
+                        now_mono_us,
+                    )?;
+                    inject_queue_grew |= inner_ref
+                        .kvm
+                        .apply_agent_preemption_and_sync(&inner_ref.agent_gate, &prev_sweep);
                 }
+                Self::sync_agent_snapshot_fields(&mut guard);
             }
             MdIntentKind::AgentPauseSession => {
-                guard.state.active_agent_session.state = AgentSessionState::PausedByHuman as u8;
+                let action = guard.agent_gate.pause_session(now_mono_us);
+                let inner_ref = &mut *guard;
+                inject_queue_grew |= inner_ref
+                    .kvm
+                    .apply_agent_preemption_and_sync(&inner_ref.agent_gate, &action);
+                Self::sync_agent_snapshot_fields(&mut guard);
             }
             MdIntentKind::AgentResumeSession => {
-                if current_auth != AgentAuthLevel::Interactive {
-                    return Err(RuntimeError::PermissionDenied(
-                        "cannot resume agent session unless AgentAuthLevel::Interactive",
-                    ));
+                if !intent.payload.is_empty() {
+                    let req: GrantAgentLeaseRequest = serde_json::from_slice(&intent.payload)
+                        .map_err(|e| {
+                            RuntimeError::InvalidArg(format!("invalid agent lease JSON: {e}"))
+                        })?;
+                    let inner_ref = &mut *guard;
+                    let (_, prev_sweep) = inner_ref.agent_gate.grant_lease(
+                        origin,
+                        intent.is_user_confirmed(),
+                        req,
+                        now_mono_us,
+                    )?;
+                    inject_queue_grew |= inner_ref
+                        .kvm
+                        .apply_agent_preemption_and_sync(&inner_ref.agent_gate, &prev_sweep);
+                } else {
+                    let _ = guard.agent_gate.resume_session(
+                        origin,
+                        intent.is_user_confirmed(),
+                        now_mono_us,
+                    )?;
+                    let inner_ref = &mut *guard;
+                    inject_queue_grew |= inner_ref.kvm.apply_agent_preemption_and_sync(
+                        &inner_ref.agent_gate,
+                        &PreemptionAction::None,
+                    );
                 }
-                if origin != MdIntentOrigin::LocalUi && !intent.is_user_confirmed() {
-                    return Err(RuntimeError::PermissionDenied(
-                        "resuming agent session requires local UI or user confirmation",
-                    ));
-                }
-                guard.state.active_agent_session.state = AgentSessionState::Active as u8;
+                Self::sync_agent_snapshot_fields(&mut guard);
             }
             MdIntentKind::AgentRevokeSession => {
-                guard.state.active_agent_session.state = AgentSessionState::Idle as u8;
-                guard.state.active_agent_session.action_count = 0;
-                guard.state.active_agent_session.agent_name.clear();
-                guard.state.active_agent_session.target_host_id.clear();
-                guard.state.active_agent_session.target_display_key.clear();
+                let action = guard.agent_gate.revoke_session("local_revoke", now_mono_us);
+                let inner_ref = &mut *guard;
+                inject_queue_grew |= inner_ref
+                    .kvm
+                    .apply_agent_preemption_and_sync(&inner_ref.agent_gate, &action);
+                Self::sync_agent_snapshot_fields(&mut guard);
             }
-            // Phase 1-3 subsystems acknowledged cleanly in Phase 0:
+            // Peer network control-plane intents acknowledged cleanly:
             MdIntentKind::PeerConnect
             | MdIntentKind::PeerDisconnect
             | MdIntentKind::PeerPairApprove
-            | MdIntentKind::PeerUnpair
-            | MdIntentKind::DisplayApplyTopology
-            | MdIntentKind::DisplayDdcSetVcp => {}
+            | MdIntentKind::PeerUnpair => {}
         }
 
         if origin == MdIntentOrigin::AiAgent {
-            guard.state.active_agent_session.action_count = guard
-                .state
-                .active_agent_session
-                .action_count
-                .saturating_add(1);
-            guard.state.active_agent_session.last_action_mono_us =
-                guard.clock_engine.now_local_us();
+            Self::sync_agent_snapshot_fields(&mut guard);
         }
 
+        // Enforce Phase 0-4 capability hygiene (bits 32-35 & bit 16 always 0).
+        guard.state.capability_flags = CapabilityFlags::from_wire(guard.state.capability_flags)
+            .without_phase_5_6_reserved()
+            .to_wire();
+
         Self::publish(&self.snapshot_store, &mut guard);
-        Ok(guard.state.generation)
+        Ok((guard.state.generation, inject_queue_grew))
     }
 
     /// Enables or disables the M6 v3 file transfer engine (`BLAKE3 + adaptive LZ4`),
@@ -888,7 +1052,7 @@ impl CoreRuntime {
         } else {
             caps.remove(CapabilityFlags::CAP_FILE_PULL_STREAM);
         }
-        guard.state.capability_flags = caps.to_wire();
+        guard.state.capability_flags = caps.without_phase_5_6_reserved().to_wire();
 
         Self::publish(&self.snapshot_store, &mut guard);
         Ok(guard.state.generation)
@@ -1179,6 +1343,495 @@ impl CoreRuntime {
         AtomicStagingCommitter::commit_staging_no_overwrite(staging_path, dest_dir, desired_name)
     }
 
+    // -----------------------------------------------------------------------
+    // Phase 3: M5 Symmetric KVM, M3/M4 DisplaySync & Phase 5 AI Agent Gate
+    // -----------------------------------------------------------------------
+
+    /// Enables or disables the M5 v3 Symmetric KVM engine (`kvm_engine_v3_enabled`).
+    pub fn kvm_set_engine_v3_enabled(&self, enabled: bool) -> Result<u64, RuntimeError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| RuntimeError::Io("runtime mutex poisoned".into()))?;
+        if guard.state.shutdown {
+            return Err(RuntimeError::NotInitialized);
+        }
+        guard.kvm.engine_v3_enabled = enabled;
+        Self::sync_kvm_snapshot_fields(&mut guard);
+        Self::publish(&self.snapshot_store, &mut guard);
+        Ok(guard.state.generation)
+    }
+
+    /// Returns whether the M5 v3 Symmetric KVM engine is enabled.
+    pub fn kvm_engine_v3_enabled(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| g.kvm.engine_v3_enabled)
+            .unwrap_or(false)
+    }
+
+    /// 1000 Hz local HID hot path: passes through `"MIDS"` immediately, handles `3xEsc` emergency
+    /// reclaim & `< 1 ms` human preemption over active AI Agent leases, and routes physical HID
+    /// events through `SymmetricKvmEngine`.
+    pub fn kvm_on_local_hid_event(&self, event: LocalHidEvent) -> KvmLocalHidResult {
+        if midisplay_synergy::is_self_injected(event.flags) {
+            return KvmLocalHidResult {
+                disposition: HookDisposition::PassThrough,
+                emergency_reclaim: false,
+                human_preemption: false,
+                inject_queue_grew: false,
+                snapshot_changed: false,
+                new_generation: self.snapshot().generation,
+                outbound_event: None,
+            };
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return KvmLocalHidResult {
+                disposition: HookDisposition::PassThrough,
+                emergency_reclaim: false,
+                human_preemption: false,
+                inject_queue_grew: false,
+                snapshot_changed: false,
+                new_generation: self.snapshot().generation,
+                outbound_event: None,
+            };
+        };
+        if guard.state.shutdown {
+            return KvmLocalHidResult {
+                disposition: HookDisposition::PassThrough,
+                emergency_reclaim: false,
+                human_preemption: false,
+                inject_queue_grew: false,
+                snapshot_changed: false,
+                new_generation: guard.state.generation,
+                outbound_event: None,
+            };
+        }
+
+        let now_unified_us = self.clock_reader.local_to_unified_us(event.host_mono_us).0;
+        let inner = &mut *guard;
+        let (outcome, inject_queue_grew) =
+            inner
+                .kvm
+                .on_local_hid_event(&mut inner.agent_gate, &event, now_unified_us);
+
+        let mut snapshot_changed = false;
+        if outcome.emergency_reclaim || outcome.human_preemption {
+            let kvm_changed = Self::sync_kvm_snapshot_fields(inner);
+            let agent_changed = Self::sync_agent_snapshot_fields(inner);
+            if kvm_changed || agent_changed || outcome.emergency_reclaim || outcome.human_preemption
+            {
+                Self::publish(&self.snapshot_store, inner);
+                snapshot_changed = true;
+            }
+        }
+
+        KvmLocalHidResult {
+            disposition: outcome.disposition,
+            emergency_reclaim: outcome.emergency_reclaim,
+            human_preemption: outcome.human_preemption,
+            inject_queue_grew,
+            snapshot_changed,
+            new_generation: inner.state.generation,
+            outbound_event: outcome.outbound_event,
+        }
+    }
+
+    /// Pops up to `out.len()` synthetic HID injection events (zero heap allocation).
+    pub fn kvm_pop_inject_batch(&self, out: &mut [InjectEvent]) -> Result<usize, RuntimeError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| RuntimeError::Io("runtime mutex poisoned".into()))?;
+        if guard.state.shutdown {
+            return Err(RuntimeError::NotInitialized);
+        }
+        Ok(guard.kvm.pop_inject_batch(out))
+    }
+
+    /// Registers a peer host in `SymmetricKvmEngine`.
+    pub fn kvm_register_peer(
+        &self,
+        host_id: HostId,
+        os: HostOsKind,
+    ) -> Result<u64, RuntimeError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| RuntimeError::Io("runtime mutex poisoned".into()))?;
+        if guard.state.shutdown {
+            return Err(RuntimeError::NotInitialized);
+        }
+        guard.kvm.register_peer(host_id, os);
+        if Self::sync_kvm_snapshot_fields(&mut guard) {
+            Self::publish(&self.snapshot_store, &mut guard);
+        }
+        Ok(guard.state.generation)
+    }
+
+    /// Unregisters a peer host from `SymmetricKvmEngine`, sweeping any keys it still held.
+    /// Returns `(generation, inject_queue_grew)`.
+    pub fn kvm_unregister_peer(&self, host_id: &HostId) -> Result<(u64, bool), RuntimeError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| RuntimeError::Io("runtime mutex poisoned".into()))?;
+        if guard.state.shutdown {
+            return Err(RuntimeError::NotInitialized);
+        }
+        let inject_queue_grew = guard.kvm.unregister_peer(host_id);
+        let changed = Self::sync_kvm_snapshot_fields(&mut guard);
+        if changed {
+            Self::publish(&self.snapshot_store, &mut guard);
+        }
+        Ok((guard.state.generation, inject_queue_grew))
+    }
+
+    /// Updates peer RTT / wired / loss metrics, updating adaptive polling rate and `min_peer_rtt_us`.
+    pub fn kvm_update_peer_rtt(
+        &self,
+        host_id: &HostId,
+        rtt_us: u32,
+        wired: bool,
+        loss_permille: u16,
+    ) -> Result<u64, RuntimeError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| RuntimeError::Io("runtime mutex poisoned".into()))?;
+        if guard.state.shutdown {
+            return Err(RuntimeError::NotInitialized);
+        }
+        guard
+            .kvm
+            .update_peer_rtt(host_id, rtt_us, wired, loss_permille);
+        if Self::sync_kvm_snapshot_fields(&mut guard) {
+            Self::publish(&self.snapshot_store, &mut guard);
+        }
+        Ok(guard.state.generation)
+    }
+
+    /// Ingests a remote `0x32 KvmInputBatch` binary frame from `source_host_id`.
+    /// Returns `true` if new synthetic injection events were enqueued.
+    pub fn kvm_ingest_remote_batch(
+        &self,
+        source_host_id: &HostId,
+        bytes: &[u8],
+        now_mono_us: i64,
+    ) -> Result<bool, RuntimeError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| RuntimeError::Io("runtime mutex poisoned".into()))?;
+        if guard.state.shutdown {
+            return Err(RuntimeError::NotInitialized);
+        }
+        let now_unified_us = self.clock_reader.local_to_unified_us(now_mono_us).0;
+        let inner = &mut *guard;
+        let grew = inner.kvm.ingest_remote_batch(
+            &mut inner.agent_gate,
+            source_host_id,
+            bytes,
+            now_mono_us,
+            now_unified_us,
+        )?;
+        if Self::sync_agent_snapshot_fields(inner) {
+            Self::publish(&self.snapshot_store, inner);
+        }
+        Ok(grew)
+    }
+
+    /// Ingests a 34-byte UDP `"MDK1"` 1000 Hz mouse micro-frame from `source_host_id`.
+    /// Returns `true` if a new synthetic injection event was enqueued.
+    pub fn kvm_ingest_remote_mdk1(
+        &self,
+        source_host_id: &HostId,
+        bytes: &[u8],
+        now_mono_us: i64,
+    ) -> Result<bool, RuntimeError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| RuntimeError::Io("runtime mutex poisoned".into()))?;
+        if guard.state.shutdown {
+            return Err(RuntimeError::NotInitialized);
+        }
+        guard
+            .kvm
+            .ingest_remote_mdk1(source_host_id, bytes, now_mono_us)
+    }
+
+    /// Periodic KVM + AgentGate tick (motion lease idle expiry, key merge drain, 1500 ms watchdog,
+    /// 5000 ms AI lease TTL expiry, adaptive polling tier stability).
+    /// Returns `(inject_queue_grew, snapshot_changed, generation)`.
+    pub fn kvm_tick(
+        &self,
+        now_mono_us: i64,
+        now_unified_us: i64,
+    ) -> Result<(bool, bool, u64), RuntimeError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| RuntimeError::Io("runtime mutex poisoned".into()))?;
+        if guard.state.shutdown {
+            return Err(RuntimeError::NotInitialized);
+        }
+        let inner = &mut *guard;
+        let inject_queue_grew = inner
+            .kvm
+            .tick(&mut inner.agent_gate, now_mono_us, now_unified_us);
+        let changed =
+            Self::sync_kvm_snapshot_fields(inner) | Self::sync_agent_snapshot_fields(inner);
+        if changed {
+            Self::publish(&self.snapshot_store, inner);
+        }
+        Ok((inject_queue_grew, changed, inner.state.generation))
+    }
+
+    /// Performs an `O(1)` 4-OS USB HID Page `0x07` keymap lookup.
+    pub fn kvm_hid_map_lookup_json(&self, req_json: &str) -> Result<String, RuntimeError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| RuntimeError::Io("runtime mutex poisoned".into()))?;
+        if guard.state.shutdown {
+            return Err(RuntimeError::NotInitialized);
+        }
+        drop(guard);
+        kvm_ctl::hid_map_lookup_json(req_json)
+    }
+
+    /// Multiplexed JSON command surface for M3/M4 `DisplaySyncCoordinator` operations.
+    ///
+    /// Uses a 2-phase lock pattern so `Mutex<RuntimeInner>` is explicitly dropped BEFORE invoking
+    /// `ddc_executor.set_vcp` (`MdShellVTable.ddc_execute`), eliminating re-entrancy deadlocks (P0-1).
+    pub fn display_command_json(
+        &self,
+        req_json: &str,
+        ddc_executor: Option<&mut dyn DdcExecutor>,
+    ) -> Result<String, RuntimeError> {
+        // Phase 1: Lock `RuntimeInner`, prepare command, or complete non-DDC command immediately.
+        let pending = {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| RuntimeError::Io("runtime mutex poisoned".into()))?;
+            if guard.state.shutdown {
+                return Err(RuntimeError::NotInitialized);
+            }
+            match guard.display_sync.prepare_command_json(req_json)? {
+                display_sync_ctl::PreparedDisplayCommand::Completed {
+                    response_json,
+                    mutated,
+                } => {
+                    let synced = Self::sync_display_snapshot_fields(&mut guard);
+                    if mutated || synced {
+                        Self::publish(&self.snapshot_store, &mut guard);
+                    }
+                    return Ok(response_json);
+                }
+                display_sync_ctl::PreparedDisplayCommand::NeedsDdcExecute(pending) => {
+                    drop(guard);
+                    pending
+                }
+            }
+        };
+
+        // Phase 2: Execute DDC/CI VCP write completely OUTSIDE `Mutex<RuntimeInner>`.
+        let ddc_result = pending.execute_unlocked(ddc_executor);
+
+        // Phase 3: Briefly re-acquire `RuntimeInner` to verify live state and publish if needed.
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| RuntimeError::Io("runtime mutex poisoned".into()))?;
+        if guard.state.shutdown {
+            return Err(RuntimeError::NotInitialized);
+        }
+        if Self::sync_display_snapshot_fields(&mut guard) {
+            Self::publish(&self.snapshot_store, &mut guard);
+        }
+        drop(guard);
+
+        pending.into_response_json(ddc_result)
+    }
+
+    /// Grants an AI Agent control lease (requires `LocalUi` + `user_confirmed` and compatible `auth_level`).
+    /// Returns `(lease, inject_queue_grew)`.
+    pub fn agent_grant_lease(
+        &self,
+        origin: MdIntentOrigin,
+        user_confirmed: bool,
+        req: GrantAgentLeaseRequest,
+        now_mono_us: i64,
+    ) -> Result<(AgentControlLease, bool), RuntimeError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| RuntimeError::Io("runtime mutex poisoned".into()))?;
+        if guard.state.shutdown {
+            return Err(RuntimeError::NotInitialized);
+        }
+        let inner = &mut *guard;
+        let (lease, prev_sweep) =
+            inner
+                .agent_gate
+                .grant_lease(origin, user_confirmed, req, now_mono_us)?;
+        let grew = inner
+            .kvm
+            .apply_agent_preemption_and_sync(&inner.agent_gate, &prev_sweep);
+        Self::sync_agent_snapshot_fields(inner);
+        Self::publish(&self.snapshot_store, inner);
+        Ok((lease, grew))
+    }
+
+    /// Notifies `AgentGate` of an OS sensitive security boundary signal (`Winlogon`, `ScreenSaver`,
+    /// `SessionLocked`, `PasswordField`, `SecureEventInput`, `AxSecureTextField`, or `Cleared`).
+    ///
+    /// Returns `(inject_queue_grew, snapshot_changed, generation)`.
+    pub fn agent_notify_sensitive_boundary(
+        &self,
+        kind: SensitiveBoundaryKind,
+        detail: &str,
+        now_mono_us: i64,
+    ) -> Result<(bool, bool, u64), RuntimeError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| RuntimeError::Io("runtime mutex poisoned".into()))?;
+        if guard.state.shutdown {
+            return Err(RuntimeError::NotInitialized);
+        }
+        let inner = &mut *guard;
+        let action = inner
+            .agent_gate
+            .on_sensitive_boundary(kind, detail, now_mono_us);
+        let grew = inner
+            .kvm
+            .apply_agent_preemption_and_sync(&inner.agent_gate, &action);
+        let changed = Self::sync_agent_snapshot_fields(inner);
+        if changed {
+            Self::publish(&self.snapshot_store, inner);
+        }
+        Ok((grew, changed, inner.state.generation))
+    }
+
+    /// Submits a single AI Agent input event into `SymmetricKvmEngine`, strictly gated by `AgentGate`.
+    /// Returns `(inject_queue_grew, generation)`.
+    pub fn agent_submit_input(
+        &self,
+        lease_id: u64,
+        actor_short_id: u64,
+        event: LocalHidEvent,
+        now_mono_us: i64,
+    ) -> Result<(bool, u64), RuntimeError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| RuntimeError::Io("runtime mutex poisoned".into()))?;
+        if guard.state.shutdown {
+            return Err(RuntimeError::NotInitialized);
+        }
+        let now_unified_us = self.clock_reader.local_to_unified_us(now_mono_us).0;
+        let inner = &mut *guard;
+        let res = inner.kvm.submit_agent_input(
+            &mut inner.agent_gate,
+            lease_id,
+            actor_short_id,
+            &event,
+            now_mono_us,
+            now_unified_us,
+        );
+        let changed = Self::sync_agent_snapshot_fields(inner);
+        if changed {
+            Self::publish(&self.snapshot_store, inner);
+        }
+        let grew = res?;
+        Ok((grew, inner.state.generation))
+    }
+
+    /// Exports the Keyed-BLAKE3 hash-chained AI Agent audit log as JSONL.
+    pub fn agent_export_audit_jsonl(&self) -> Result<String, RuntimeError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| RuntimeError::Io("runtime mutex poisoned".into()))?;
+        if guard.state.shutdown {
+            return Err(RuntimeError::NotInitialized);
+        }
+        guard.agent_gate.ensure_existing_loaded_if_present()?;
+        guard.agent_gate.export_audit_jsonl()
+    }
+
+    /// Verifies a Keyed-BLAKE3 hash-chained AI Agent audit JSONL log using this runtime's MAC key
+    /// AND validates the chain tail `(last_seq, last_hash)` against this gate's active tail to
+    /// detect tail truncation and full deletion.
+    pub fn agent_verify_audit_jsonl(&self, jsonl: &str) -> Result<usize, AuditVerifyError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| AuditVerifyError::JsonParse {
+                line: 0,
+                message: "runtime mutex poisoned".into(),
+            })?;
+        if guard.state.shutdown {
+            return Err(AuditVerifyError::JsonParse {
+                line: 0,
+                message: RuntimeError::NotInitialized.to_string(),
+            });
+        }
+        guard
+            .agent_gate
+            .ensure_existing_loaded_if_present()
+            .map_err(|e| AuditVerifyError::JsonParse {
+                line: 0,
+                message: e.to_string(),
+            })?;
+        guard.agent_gate.verify_audit_jsonl(jsonl)
+    }
+
+    /// Returns this runtime's 32-byte Keyed-BLAKE3 audit MAC key.
+    pub fn agent_audit_mac_key(&self) -> Result<[u8; 32], RuntimeError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| RuntimeError::Io("runtime mutex poisoned".into()))?;
+        if guard.state.shutdown {
+            return Err(RuntimeError::NotInitialized);
+        }
+        guard.agent_gate.ensure_existing_loaded_if_present()?;
+        Ok(*guard.agent_gate.audit_mac_key())
+    }
+
+    /// Synchronizes M5 KVM fields from `inner.kvm` into `inner.state`.
+    fn sync_kvm_snapshot_fields(inner: &mut RuntimeInner) -> bool {
+        let next_kvm = inner.kvm.snapshot_section();
+        let next_rtt = inner.kvm.min_peer_rtt_us();
+        let changed = inner.state.kvm != next_kvm || inner.state.min_peer_rtt_us != next_rtt;
+        inner.state.kvm = next_kvm;
+        inner.state.min_peer_rtt_us = next_rtt;
+        changed
+    }
+
+    /// Synchronizes M3/M4 display sync fields from `inner.display_sync` into `inner.state`.
+    fn sync_display_snapshot_fields(inner: &mut RuntimeInner) -> bool {
+        let next_summary = inner.display_sync.snapshot_summary();
+        let next_cal = inner.display_sync.is_calibration_active();
+        let changed = inner.state.display_sync != next_summary
+            || inner.state.screen_calibration_active != next_cal;
+        inner.state.display_sync = next_summary;
+        inner.state.screen_calibration_active = next_cal;
+        changed
+    }
+
+    /// Synchronizes Phase 5 AI Agent session fields from `inner.agent_gate` into `inner.state`.
+    fn sync_agent_snapshot_fields(inner: &mut RuntimeInner) -> bool {
+        let next_agent = inner.agent_gate.snapshot_section();
+        let changed = inner.state.active_agent_session != next_agent;
+        inner.state.active_agent_session = next_agent;
+        changed
+    }
+
     /// Synchronizes M6 snapshot fields from `inner.synergy` into `inner.state`.
     /// Returns `true` if any snapshot field changed.
     fn sync_synergy_snapshot_fields(inner: &mut RuntimeInner) -> bool {
@@ -1367,7 +2020,7 @@ mod tests {
             },
             RuntimeIntent {
                 kind: MdIntentKind::AgentSetAuthLevel,
-                flags: MdIntentOrigin::LocalUi as u32,
+                flags: MdIntentOrigin::LocalUi as u32 | MD_INTENT_FLAG_USER_CONFIRMED,
                 int_arg0: AgentAuthLevel::Interactive as i64,
                 int_arg1: 0,
                 payload: Vec::new(),
@@ -1380,7 +2033,30 @@ mod tests {
             last_gen = g;
         }
 
-        // Now AI Agent ping succeeds and bumps action_count.
+        // Lease-less AI Agent ping MUST still be rejected even under Interactive (P0-4)!
+        assert!(matches!(
+            rt.dispatch_intent(&ai_ping),
+            Err(RuntimeError::PermissionDenied(_))
+        ));
+
+        // Grant an active AI Agent lease -> now AI Agent ping succeeds, bumps action_count, and logs audit.
+        let (_, _) = rt
+            .agent_grant_lease(
+                MdIntentOrigin::LocalUi,
+                true,
+                GrantAgentLeaseRequest {
+                    lease_id: Some(1),
+                    actor_short_id: Some(77),
+                    agent_id: "test-agent".into(),
+                    agent_name: "Test Agent".into(),
+                    source_host_id: None,
+                    target_host_id: None,
+                    target_display_key: "DEL-1".into(),
+                    interactive: true,
+                },
+                5_050_000,
+            )
+            .unwrap();
         let g = rt.dispatch_intent(&ai_ping).unwrap();
         assert!(g > last_gen);
         let snap = rt.snapshot();
@@ -1390,6 +2066,9 @@ mod tests {
         assert_eq!(snap.kvm.pool_mode, KvmPoolMode::PooledOpen as u8);
         assert_eq!(snap.kvm.polling_rate_hz, 500);
         assert_eq!(snap.active_agent_session.action_count, 1);
+        let audit_jsonl = rt.agent_export_audit_jsonl().unwrap();
+        assert!(audit_jsonl.contains("\"action_kind\":\"intent.NoopPing\""));
+        assert!(audit_jsonl.contains("\"outcome\":\"allowed\""));
 
         // Idempotent shutdown.
         let s1 = rt.shutdown().unwrap();
@@ -1682,5 +2361,182 @@ mod tests {
         assert!(rt.drr_dequeue_bulk().unwrap().is_none());
         assert_eq!(rt.drr_metrics().unwrap().p1_dequeued, 1);
         assert_eq!(rt.drr_metrics().unwrap().queued_bytes, 0);
+    }
+
+    #[test]
+    fn p3_kvm_preemption_preserves_human_shift_and_sweeps_agent_only() {
+        let rt = make_runtime();
+        let peer_id = HostId::parse("a91c07d4-22be-4f6a-8d35-70e1b4c9f263").unwrap();
+        rt.kvm_register_peer(peer_id.clone(), HostOsKind::Windows)
+            .unwrap();
+
+        // Factory Off: capability bits 32-35 strictly 0.
+        let reserved_mask = CapabilityFlags::CAP_SCREEN_CAPTURE.bits()
+            | CapabilityFlags::CAP_UI_TREE.bits()
+            | CapabilityFlags::CAP_AGENT_CONTROL.bits()
+            | CapabilityFlags::CAP_VIRTUAL_DISPLAY.bits();
+        assert_eq!(rt.snapshot().capability_flags & reserved_mask, 0);
+
+        // LocalUi without USER_CONFIRMED cannot raise AgentAuthLevel above Off.
+        assert!(matches!(
+            rt.dispatch_intent(&RuntimeIntent {
+                kind: MdIntentKind::AgentSetAuthLevel,
+                flags: MdIntentOrigin::LocalUi as u32,
+                int_arg0: AgentAuthLevel::Interactive as i64,
+                int_arg1: 0,
+                payload: Vec::new(),
+            }),
+            Err(RuntimeError::PermissionDenied(_))
+        ));
+
+        // Authorize Interactive + grant active lease.
+        rt.dispatch_intent(&RuntimeIntent {
+            kind: MdIntentKind::AgentSetAuthLevel,
+            flags: MdIntentOrigin::LocalUi as u32 | MD_INTENT_FLAG_USER_CONFIRMED,
+            int_arg0: AgentAuthLevel::Interactive as i64,
+            int_arg1: 0,
+            payload: Vec::new(),
+        })
+        .unwrap();
+        let (lease, _) = rt
+            .agent_grant_lease(
+                MdIntentOrigin::LocalUi,
+                true,
+                GrantAgentLeaseRequest {
+                    lease_id: Some(42),
+                    actor_short_id: Some(7),
+                    agent_id: "claude-desktop-v1".into(),
+                    agent_name: "Claude Desktop".into(),
+                    source_host_id: Some(peer_id.as_str().into()),
+                    target_host_id: Some(rt.snapshot().host_id.clone()),
+                    target_display_key: "DEL-1".into(),
+                    interactive: true,
+                },
+                10_000,
+            )
+            .unwrap();
+        assert_eq!(lease.lease_id, 42);
+        // Capability bits 32-35 remain 0 in Phase 0-4!
+        assert_eq!(rt.snapshot().capability_flags & reserved_mask, 0);
+
+        // Human holds LShift (0xE1) locally.
+        let shift_down = LocalHidEvent {
+            kind: midisplay_synergy::LOCAL_HID_KIND_KEY_DOWN,
+            actor_kind: midisplay_proto::ActorKind::Human,
+            hid_usage: HidUsage(0xE1),
+            x: 0,
+            y: 0,
+            dx: 0,
+            dy: 0,
+            flags: 0,
+            host_mono_us: 10_100,
+        };
+        // First pause human preemption? No — human pressing Shift during active lease preempts!
+        // So have Agent press 'A' (0x04) first, then human presses Shift (0xE1).
+        let agent_a_down = LocalHidEvent {
+            kind: midisplay_synergy::LOCAL_HID_KIND_KEY_DOWN,
+            actor_kind: midisplay_proto::ActorKind::AiAgent,
+            hid_usage: HidUsage(0x04),
+            x: 0,
+            y: 0,
+            dx: 0,
+            dy: 0,
+            flags: 0,
+            host_mono_us: 10_050,
+        };
+        let (grew, _) = rt.agent_submit_input(42, 7, agent_a_down, 10_050).unwrap();
+        assert!(grew);
+        let mut buf = [InjectEvent {
+            kind: 0,
+            actor_kind: midisplay_proto::ActorKind::Human,
+            hid_usage: HidUsage(0),
+            param1: 0,
+            param2: 0,
+            param3: 0,
+            flags: 0,
+            actor_id_short: 0,
+        }; 16];
+        let popped = rt.kvm_pop_inject_batch(&mut buf).unwrap();
+        assert_eq!(popped, 1);
+        assert_eq!(buf[0].hid_usage, HidUsage(0x04));
+
+        // Human presses LShift -> triggers <1ms hard preemption, sweeps ONLY Agent's 'A' (0x04), not Shift!
+        let res = rt.kvm_on_local_hid_event(shift_down);
+        assert_eq!(res.disposition, HookDisposition::PassThrough);
+        assert!(res.human_preemption);
+        assert!(res.inject_queue_grew);
+        assert_eq!(
+            rt.snapshot().active_agent_session.state,
+            AgentSessionState::PausedByHuman as u8
+        );
+
+        let swept_count = rt.kvm_pop_inject_batch(&mut buf).unwrap();
+        assert_eq!(swept_count, 1);
+        assert_eq!(buf[0].hid_usage, HidUsage(0x04));
+        assert_eq!(buf[0].param1, 0); // KeyUp
+        assert_eq!(buf[0].actor_id_short, 7);
+
+        // Subsequent AI input rejected while PausedByHuman.
+        assert!(matches!(
+            rt.agent_submit_input(42, 7, agent_a_down, 10_200),
+            Err(RuntimeError::PermissionDenied(_))
+        ));
+
+        // Verify Keyed-BLAKE3 audit chain.
+        let jsonl = rt.agent_export_audit_jsonl().unwrap();
+        assert!(rt.agent_verify_audit_jsonl(&jsonl).unwrap() >= 4);
+    }
+
+    #[test]
+    fn p3_display_sync_command_json_and_ddc_executor() {
+        struct RecordingDdc(Vec<(String, u8, u16)>);
+        impl DdcExecutor for RecordingDdc {
+            fn set_vcp(&mut self, display_key: &str, vcp_code: u8, value: u16) -> Result<(), String> {
+                self.0.push((display_key.to_owned(), vcp_code, value));
+                Ok(())
+            }
+        }
+
+        let rt = make_runtime();
+        let host_id = rt.snapshot().host_id.clone();
+
+        // Execute incoming DDC relay through DdcExecutor.
+        let req = serde_json::json!({
+            "cmd": "ddc_relay",
+            "op": "handle_incoming",
+            "request": {
+                "request_id": 9,
+                "pnp_id": "DEL41A2",
+                "serial_number": 778899,
+                "target_display_key": "DEL-1",
+                "vcp_code": 96,
+                "target_value": 15,
+                "timeout_ms": 2500
+            },
+            "local_monitors": [{
+                "host_id": host_id,
+                "display_key": "DEL-1",
+                "display_name": "Dell U2723QE",
+                "pnp_id": "DEL41A2",
+                "serial_number": 778899,
+                "is_active": true,
+                "supports_ddc_input": true,
+                "is_smart_monitor": false,
+                "anchored_vcp60": 15
+            }],
+            "elapsed_ms": 12
+        })
+        .to_string();
+        let mut exec = RecordingDdc(Vec::new());
+        let resp = rt.display_command_json(&req, Some(&mut exec)).unwrap();
+        assert!(resp.contains("\"ok\":true"));
+        assert_eq!(exec.0, vec![("DEL-1".to_owned(), 96, 15)]);
+
+        // HID map lookup works in O(1).
+        let hid_resp = rt
+            .kvm_hid_map_lookup_json(r#"{"from":"hid","usage":4}"#)
+            .unwrap();
+        assert!(hid_resp.contains("\"found\":true"));
+        assert!(hid_resp.contains("\"name\":\"A\""));
     }
 }

@@ -16,6 +16,7 @@ bundled-opus = ["midisplay-audio/bundled-opus"]
 [dependencies]
 midisplay-audio.workspace = true
 midisplay-clock.workspace = true
+midisplay-display-sync.workspace = true
 midisplay-net.workspace = true
 midisplay-proto.workspace = true
 midisplay-runtime.workspace = true

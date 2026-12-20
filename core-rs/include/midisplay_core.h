@@ -482,7 +482,7 @@ MdRenderResult md_audio_render_mix_f32(const MdAudioRenderContext *ctx,
                                        int64_t dac_output_mono_us);
 
 /**
- * 1000 Hz KVM hot-path local HID hook (Phase 0 always passes through with zero allocations).
+ * 1000 Hz KVM hot-path local HID hook wired to `SymmetricKvmEngine` + Phase 5 `AgentGate`.
  *
  * # Safety
  * `handle` and `ev`, if non-null, must point to valid live structures for this call.
@@ -490,7 +490,7 @@ MdRenderResult md_audio_render_mix_f32(const MdAudioRenderContext *ctx,
 MdHookDisposition md_kvm_on_local_hid_event(MdCoreRuntime *handle, const MdLocalHidEvent *ev);
 
 /**
- * Pops pending synthetic HID injection events (Phase 0 writes `out_count = 0`).
+ * Pops pending synthetic HID injection events into caller-provided stack buffer (zero heap alloc).
  *
  * # Safety
  * `handle`, `out_count`, and `out_buf` (when `cap > 0`) must be valid pointers for this call.
@@ -993,11 +993,177 @@ MdStatus md_path_commit_staging_no_overwrite(const uint8_t *staging_ptr,
                                              size_t desired_name_len,
                                              MdByteSlice *out_final_path_utf8);
 
+/**
+ * Enables (`enabled != 0`) or disables (`enabled == 0`) the M5 v3 Symmetric KVM engine.
+ *
+ * # Safety
+ * `handle` must be a live `MdCoreRuntime` handle if non-null.
+ */
+MdStatus md_kvm_set_engine_v3_enabled(MdCoreRuntime *handle, uint8_t enabled);
+
+/**
+ * Registers a peer host in `SymmetricKvmEngine` (`host_os_kind`: `0=MacOs`, `1=Windows`,
+ * `2=Linux`, `3=Ohos`).
+ *
+ * # Safety
+ * `handle` must be live; `host_id_utf8` must be a valid NUL-terminated 36-char lowercase UUID.
+ */
+MdStatus md_kvm_register_peer(MdCoreRuntime *handle,
+                              const char *host_id_utf8,
+                              uint8_t host_os_kind);
+
+/**
+ * Unregisters a disconnected peer host from `SymmetricKvmEngine`, sweeping any keys it still held.
+ *
+ * # Safety
+ * `handle` must be live; `host_id_utf8` must be a valid NUL-terminated 36-char lowercase UUID.
+ */
+MdStatus md_kvm_unregister_peer(MdCoreRuntime *handle, const char *host_id_utf8);
+
+/**
+ * Updates link telemetry for a KVM peer (`wired != 0` indicates wired link), advancing adaptive
+ * polling rate (`1000 / 500 / 250 Hz`) and `min_peer_rtt_us`.
+ *
+ * # Safety
+ * `handle` must be live; `host_id_utf8` must be a valid NUL-terminated 36-char lowercase UUID.
+ */
+MdStatus md_kvm_update_peer_rtt(MdCoreRuntime *handle,
+                                const char *host_id_utf8,
+                                uint32_t rtt_us,
+                                uint8_t wired,
+                                uint16_t loss_permille);
+
+/**
+ * Decodes and ingests an inbound `0x32 KvmInputBatch` binary frame from `source_host_id_utf8`.
+ *
+ * Fires `on_inject_ready` if synthetic injection events became available.
+ *
+ * # Safety
+ * `handle` must be live; `source_host_id_utf8` must be a valid NUL-terminated UUID; `bytes_ptr`
+ * must be readable for `bytes_len` bytes.
+ */
+MdStatus md_kvm_ingest_remote_batch(MdCoreRuntime *handle,
+                                    const char *source_host_id_utf8,
+                                    const uint8_t *bytes_ptr,
+                                    size_t bytes_len,
+                                    int64_t now_mono_us);
+
+/**
+ * Decodes and ingests an inbound 34-byte UDP `"MDK1"` 1000 Hz mouse micro-frame.
+ *
+ * Fires `on_inject_ready` if a synthetic injection event became available.
+ *
+ * # Safety
+ * `handle` must be live; `source_host_id_utf8` must be a valid NUL-terminated UUID; `bytes_ptr`
+ * must be readable for `bytes_len` bytes.
+ */
+MdStatus md_kvm_ingest_mdk1(MdCoreRuntime *handle,
+                            const char *source_host_id_utf8,
+                            const uint8_t *bytes_ptr,
+                            size_t bytes_len,
+                            int64_t now_mono_us);
+
+/**
+ * Advances KVM & Phase 5 AI Agent timers (motion lease idle expiry, key merge drain, 1500 ms
+ * anti-stuck-key watchdog, 5000 ms AI Agent lease TTL expiry, and adaptive polling tier).
+ *
+ * # Safety
+ * `handle` must be a live `MdCoreRuntime` handle if non-null.
+ */
+MdStatus md_kvm_tick(MdCoreRuntime *handle, int64_t now_mono_us, int64_t now_unified_us);
+
+/**
+ * Performs an `O(1)` 4-OS USB HID Page `0x07` keymap lookup (`hid`, `macos`, `windows_vk`,
+ * `windows_scancode`, `linux_evdev`, `ohos`) and writes JSON into `*out_json` (caller frees via
+ * `md_core_free_slice`).
+ *
+ * # Safety
+ * `handle` must be live; `req_json_ptr` must be readable for `req_json_len` bytes; `out_json`
+ * must be a valid writable `MdByteSlice` pointer.
+ */
+MdStatus md_kvm_hid_map_lookup_json(MdCoreRuntime *handle,
+                                    const uint8_t *req_json_ptr,
+                                    size_t req_json_len,
+                                    MdByteSlice *out_json);
+
+/**
+ * Multiplexed JSON command surface for M3/M4 `DisplaySyncCoordinator` (`apply_topology`,
+ * `query_topology`, `local_seam_warp`, `edge_glow`, `calibration`, `port_host_eval`,
+ * `port_host_codec`, `off_host_eval`, `ddc_relay`, `summary`).
+ *
+ * Automatically invokes `MdShellVTable.ddc_execute` for local/incoming DDC commands when wired.
+ * Caller must free `*out_json` via `md_core_free_slice`.
+ *
+ * # Safety
+ * `handle` must be live; `req_json_ptr` must be readable for `req_json_len` bytes; `out_json`
+ * must be a valid writable `MdByteSlice` pointer.
+ */
+MdStatus md_display_command_json(MdCoreRuntime *handle,
+                                 const uint8_t *req_json_ptr,
+                                 size_t req_json_len,
+                                 MdByteSlice *out_json);
+
+/**
+ * Notifies the Phase 5 AI Agent Gate of an OS sensitive security boundary signal
+ * (`0=Cleared`, `1=Winlogon`, `2=ScreenSaver`, `3=SessionLocked`, `4=PasswordField`,
+ * `5=SecureEventInput`, `6=AxSecureTextField`).
+ *
+ * Immediately suspends any active/observe lease to `AwaitingConfirm`, sweeps ONLY AI Agent keys,
+ * fires `on_inject_ready` and `on_snapshot_changed`, and appends a Keyed-BLAKE3 audit record.
+ *
+ * # Safety
+ * `handle` must be live; if `detail_utf8_len > 0`, `detail_utf8_ptr` must be readable for
+ * `detail_utf8_len` bytes.
+ */
+MdStatus md_agent_notify_sensitive_boundary(MdCoreRuntime *handle,
+                                            uint8_t boundary_kind,
+                                            const uint8_t *detail_utf8_ptr,
+                                            size_t detail_utf8_len,
+                                            int64_t now_mono_us);
+
+/**
+ * Submits a single AI Agent synthetic input event, gated by Phase 5 `AgentGate`
+ * (`Off`/`ObserveOnly`/`PausedByHuman`/`AwaitingConfirm`/expired returns `MD_ERR_PERMISSION_DENIED`).
+ *
+ * Fires `on_inject_ready` and `on_snapshot_changed` on admission.
+ *
+ * # Safety
+ * `handle` must be live and `event` must point to a valid readable `MdLocalHidEvent`.
+ */
+MdStatus md_agent_submit_input(MdCoreRuntime *handle,
+                               uint64_t lease_id,
+                               uint64_t actor_short_id,
+                               const MdLocalHidEvent *event,
+                               int64_t now_mono_us);
+
+/**
+ * Exports the retained Keyed-BLAKE3 hash-chained AI Agent audit log as UTF-8 JSONL into
+ * `*out_jsonl` (caller must release via `md_core_free_slice`).
+ *
+ * # Safety
+ * `handle` must be live and `out_jsonl` must be a valid writable `MdByteSlice` pointer.
+ */
+MdStatus md_agent_export_audit_jsonl(MdCoreRuntime *handle, MdByteSlice *out_jsonl);
+
+/**
+ * Verifies a Keyed-BLAKE3 hash-chained AI Agent audit JSONL log against this runtime's MAC key.
+ *
+ * On success, writes the verified entry count into `*out_valid_count` and returns `MD_OK`.
+ * On any tampering, broken chain link, sequence gap, or wrong key, writes `0` into
+ * `*out_valid_count` and returns `MD_ERR_PROTO`.
+ *
+ * # Safety
+ * `handle` must be live; when `jsonl_len > 0`, `jsonl_ptr` must be readable for `jsonl_len`
+ * bytes; `out_valid_count` must be a valid writable `u32` pointer.
+ */
+MdStatus md_agent_verify_audit_jsonl(MdCoreRuntime *handle,
+                                     const uint8_t *jsonl_ptr,
+                                     size_t jsonl_len,
+                                     uint32_t *out_valid_count);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus
-
-#endif  /* MIDISPLAY_CORE_H */
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(MdLocalHidEvent) == 32, "MdLocalHidEvent ABI size drift");
@@ -1014,3 +1180,5 @@ static_assert(sizeof(MdActiveAgentSessionSummary) == 152, "MdActiveAgentSessionS
 static_assert(sizeof(MdCoreSnapshotHeader) == 32, "MdCoreSnapshotHeader ABI size drift");
 static_assert(sizeof(MdCoreSnapshotPod) == 240, "MdCoreSnapshotPod ABI size drift");
 #endif
+
+#endif  /* MIDISPLAY_CORE_H */
