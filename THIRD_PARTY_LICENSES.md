@@ -63,3 +63,21 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ```
+
+### Acoustic Echo Cancellation Core (`third_party/webrtc_aec3`)
+
+- **Component**: `third_party/webrtc_aec3` (`MiDisplayAEC3`, clean-room C++17 acoustic echo cancellation static core)
+- **Copyright**: Copyright (c) 2026 MiDisplay Contributors
+- **License**: BSD 3-Clause License (`BSD-3-Clause`)
+- **License File**: [third_party/webrtc_aec3/LICENSE](third_party/webrtc_aec3/LICENSE)
+
+```text
+BSD 3-Clause License
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 2026 MiDisplay Contributors. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the conditions in
+third_party/webrtc_aec3/LICENSE are met.
+```
