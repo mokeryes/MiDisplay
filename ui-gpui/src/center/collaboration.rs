@@ -37,6 +37,16 @@ fn command(op: &'static str, id: u32) -> Action {
     Device(live::Op::Setting(0, op, id))
 }
 fn control(op: &str, id: u32) -> Option<(&'static str, Action)> {
+    if op == "reveal" {
+        return Some((
+            if cfg!(windows) {
+                "在资源管理器中显示"
+            } else {
+                "在访达中显示"
+            },
+            command("peer.reveal", id),
+        ));
+    }
     macro_rules! actions {
   ($($key:literal=>$label:literal),*) => {match op {
    $($key=>Some(($label,command(concat!("peer.",$key),id))),)*
@@ -72,8 +82,7 @@ fn control(op: &str, id: u32) -> Option<(&'static str, Action)> {
         "pause"=>"暂停",
         "resume"=>"继续",
         "cancel"=>"取消",
-        "dismiss"=>"移除",
-        "reveal"=>"在访达中显示")
+        "dismiss"=>"移除")
 }
 impl Kit {
     fn peer_entry(&self, e: &Entry, border: bool, compact: bool) -> Div {

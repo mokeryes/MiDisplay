@@ -25,6 +25,7 @@ pub(super) struct Banner {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Preferences {
     login: bool,
+    #[allow(dead_code)]
     dock: bool,
     brightness: bool,
     debug: bool,
@@ -44,6 +45,12 @@ pub(crate) struct Preferences {
     feedback: String,
     targets: Vec<Target>,
     selected: u32,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub brightness_up_key: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub brightness_down_key: String,
     pub(super) level: Option<Level>,
     pub(super) banner: Option<Banner>,
 }
@@ -71,16 +78,22 @@ impl Kit {
             ))
             .when(p.approval, |r| {
                 r.child(self.pill("在登录项中允许", pref("pref.approval", 0), "right"))
-            })
-            .child(self.pref_row(
-                "在 Dock 中显示",
-                "隐藏后可从菜单栏打开控制中心",
-                "pref.dock",
-                p.dock,
-            ))
-            .child(self.pref_row("传输通知", "文件送达后显示提醒", "pref.files", p.files));
+            });
+        #[cfg(target_os = "macos")]
+        let general = general.child(self.pref_row(
+            "在 Dock 中显示",
+            "隐藏后可从菜单栏打开控制中心",
+            "pref.dock",
+            p.dock,
+        ));
+        let general =
+            general.child(self.pref_row("传输通知", "文件送达后显示提醒", "pref.files", p.files));
         let keys = self
-            .group("快捷键")
+            .group(if cfg!(windows) {
+                "快捷键 / 亮度与媒体键"
+            } else {
+                "快捷键"
+            })
             .child(self.pref_row(
                 "接管亮度键",
                 if p.brightness && !p.tap {
@@ -105,34 +118,88 @@ impl Kit {
                             t.id == p.selected,
                         )
                     })),
+            );
+        #[cfg(windows)]
+        let keys = {
+            let up_desc = if p.brightness_up_key.is_empty() {
+                "未设置"
+            } else {
+                p.brightness_up_key.as_str()
+            };
+            let down_desc = if p.brightness_down_key.is_empty() {
+                "未设置"
+            } else {
+                p.brightness_down_key.as_str()
+            };
+            keys.child(
+                self.item(66., true)
+                    .child(self.line("增加亮度快捷键", up_desc))
+                    .child(self.pill("录制", pref("pref.recordBrightnessUp", 0), ""))
+                    .when(!p.brightness_up_key.is_empty(), |r| {
+                        r.child(self.pill("清除", pref("pref.clearBrightnessUp", 0), ""))
+                    }),
             )
             .child(
-                self.item(73., false)
-                    .child(self.line("打开快捷面板", "⌘ 1 · MiDisplay 窗口内"))
-                    .child(self.jump(4, "跨屏快捷键")),
-            );
+                self.item(66., true)
+                    .child(self.line("降低亮度快捷键", down_desc))
+                    .child(self.pill("录制", pref("pref.recordBrightnessDown", 0), ""))
+                    .when(!p.brightness_down_key.is_empty(), |r| {
+                        r.child(self.pill("清除", pref("pref.clearBrightnessDown", 0), ""))
+                    }),
+            )
+        };
+        let keys = keys.child(
+            self.item(73., false)
+                .child(self.line("打开快捷面板", "⌘ 1 · MiDisplay 窗口内"))
+                .child(self.jump(4, "跨屏快捷键")),
+        );
         let mut permissions = self.group("系统权限");
-        for (name, op, status) in [
-            (
-                "设备控制和数据访问",
-                "pref.access",
-                if p.access {
-                    "已授权"
-                } else {
-                    "需要授权"
-                },
-            ),
-            (
-                "蓝牙",
-                "pref.bluetooth",
-                if p.bluetooth {
-                    "已授权"
-                } else {
-                    "尚未授权"
-                },
-            ),
-            ("本地网络", "pref.network", &p.network),
-        ] {
+        let perm_items = if cfg!(windows) {
+            [
+                (
+                    "系统输入服务 (UAC / 任务管理器)",
+                    "pref.access",
+                    if p.access {
+                        "已授权"
+                    } else {
+                        "需要授权"
+                    },
+                ),
+                (
+                    "蓝牙电台",
+                    "pref.bluetooth",
+                    if p.bluetooth {
+                        "已授权"
+                    } else {
+                        "尚未授权"
+                    },
+                ),
+                ("Windows 防火墙协同端口", "pref.network", p.network.as_str()),
+            ]
+        } else {
+            [
+                (
+                    "设备控制和数据访问",
+                    "pref.access",
+                    if p.access {
+                        "已授权"
+                    } else {
+                        "需要授权"
+                    },
+                ),
+                (
+                    "蓝牙",
+                    "pref.bluetooth",
+                    if p.bluetooth {
+                        "已授权"
+                    } else {
+                        "尚未授权"
+                    },
+                ),
+                ("本地网络", "pref.network", p.network.as_str()),
+            ]
+        };
+        for (name, op, status) in perm_items {
             permissions = permissions.child(
                 self.item(66., true)
                     .child(self.line(name, status))
@@ -175,6 +242,13 @@ impl Kit {
         } {
             update = update.child(self.pill(label, pref(op, 0), ""))
         }
+        let arch = if cfg!(target_os = "windows") {
+            "Windows x64"
+        } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            "Apple Silicon"
+        } else {
+            "Intel Mac"
+        };
         col()
             .gap(ui(16.))
             .child(
@@ -186,7 +260,7 @@ impl Kit {
                             .child(art(5).size(ui(42.)))
                             .child(self.line(
                                 "MiDisplay",
-                                &format!("版本 {} · GPUI · Apple Silicon", p.version),
+                                &format!("版本 {} · GPUI · {arch}", p.version),
                             )),
                     )
                     .child(update),
@@ -202,7 +276,14 @@ mod tests {
     fn native_optional_fields_are_not_required() {
         let prefs:Preferences=serde_json::from_str(r#"{"login":false,"dock":true,"brightness":false,"debug":false,"hud":true,"files":true,"devices":true,"approval":false,"loginError":"","access":false,"bluetooth":false,"network":"检测中","tap":false,"version":"0","update":"","action":"check","size":"","feedback":"","targets":[{"id":42,"label":"跟随鼠标"}],"selected":42}"#).unwrap();
         assert!(prefs.banner.is_none() && prefs.level.is_none());
+        assert!(prefs.brightness_up_key.is_empty() && prefs.brightness_down_key.is_empty());
         assert_eq!(prefs.selected, prefs.targets[0].id);
+    }
+    #[test]
+    fn brightness_hotkey_fields_deserialize_camel_case() {
+        let prefs:Preferences=serde_json::from_str(r#"{"login":false,"dock":false,"brightness":true,"debug":false,"hud":true,"files":true,"devices":true,"approval":false,"loginError":"","access":true,"bluetooth":true,"network":"已放行","tap":true,"version":"2.0.0","update":"","action":"check","size":"","feedback":"","targets":[],"selected":0,"brightnessUpKey":"Ctrl+Alt+Up","brightnessDownKey":"Ctrl+Alt+Down"}"#).unwrap();
+        assert_eq!(prefs.brightness_up_key, "Ctrl+Alt+Up");
+        assert_eq!(prefs.brightness_down_key, "Ctrl+Alt+Down");
     }
     #[test]
     fn notice_and_hud_are_independent() {
