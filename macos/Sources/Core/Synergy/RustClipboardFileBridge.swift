@@ -992,8 +992,21 @@ public final class RustClipboardFileBridge: @unchecked Sendable {
         return String(data: data, encoding: .utf8)
     }
 
+    private static let cachedTimebase: (numer: UInt32, denom: UInt32) = {
+        var info = mach_timebase_info_data_t()
+        let rc = mach_timebase_info(&info)
+        if rc == KERN_SUCCESS && info.denom > 0 {
+            return (info.numer, info.denom)
+        }
+        return (1, 1)
+    }()
+
     public static func currentMonotonicUs() -> Int64 {
-        let nanos = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        let ticks = mach_continuous_time()
+        let tb = cachedTimebase
+        let n = UInt64(tb.numer == 0 ? 1 : tb.numer)
+        let d = UInt64(tb.denom == 0 ? 1 : tb.denom)
+        let nanos = (ticks / d) &* n &+ ((ticks % d) &* n) / d
         let us = nanos / 1_000
         return us > UInt64(Int64.max) ? Int64.max : Int64(us)
     }

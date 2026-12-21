@@ -264,6 +264,183 @@ func runRustCoreSmokeTests() {
         }
     }
 
+    check("macOS 单调时钟域统一（mach_continuous_time）") {
+        let synergyUs = RustSynergyBridge.currentMonotonicUs()
+        let audioUs1 = RustAudioSyncRuntime.currentMonoMicros()
+        let clipboardUs = RustClipboardFileBridge.currentMonotonicUs()
+        let audioUs2 = RustAudioSyncRuntime.currentMonoMicros()
+        try rustCoreExpect(synergyUs > 0, "RustSynergyBridge.currentMonotonicUs() must be > 0")
+        try rustCoreExpect(clipboardUs > 0, "RustClipboardFileBridge.currentMonotonicUs() must be > 0")
+        try rustCoreExpect(audioUs1 > 0 && audioUs2 > 0, "RustAudioSyncRuntime.currentMonoMicros() must be > 0")
+        try rustCoreExpect(
+            abs(Int64(synergyUs) - Int64(audioUs1)) < 10_000,
+            "RustSynergyBridge vs RustAudioSyncRuntime clock drift >= 10ms"
+        )
+        try rustCoreExpect(
+            abs(Int64(clipboardUs) - Int64(audioUs2)) < 10_000,
+            "RustClipboardFileBridge vs RustAudioSyncRuntime clock drift >= 10ms"
+        )
+    }
+
+    check("AudioEngineBackend.resolve 支持 0/false/off 回退 legacy") {
+        try rustCoreExpectEqual(AudioEngineBackend.resolve(environment: [:]), .rustSyncV3, "default")
+        for value in ["0", "false", "off", " OFF ", "False"] {
+            try rustCoreExpectEqual(
+                AudioEngineBackend.resolve(environment: ["MIDISPLAY_AUDIO_BACKEND": value]),
+                .legacy,
+                "MIDISPLAY_AUDIO_BACKEND=\(value)"
+            )
+        }
+        try rustCoreExpectEqual(
+            AudioEngineBackend.resolve(environment: ["MIDISPLAY_AUDIO_BACKEND": "rust"]),
+            .rustSyncV3,
+            "MIDISPLAY_AUDIO_BACKEND=rust"
+        )
+    }
+
+    check("AudioUdpMediaEngine 媒体建链失败 fail-closed 且保留 MDA1 麦克风与 MDA2 鉴权丢包计数") {
+        let localKey = Data((0..<16).map { UInt8($0 + 1) })
+        let peerKey = Data((0..<16).map { UInt8($0 + 17) })
+        let sender = AudioUdpMediaEngine(localHostId: "host-failclosed-sender")
+        let receiver = AudioUdpMediaEngine(localHostId: "host-failclosed-receiver")
+        let receiverPort = try receiver.start(preferredPort: 59_730)
+        _ = try sender.start(preferredPort: receiverPort)
+        defer {
+            sender.stop()
+            receiver.stop()
+        }
+
+        // 无效 sessionKey 长度仍必须 throw invalidSessionKey
+        var threwInvalidKeyLen = false
+        do {
+            try receiver.registerPeerSession(
+                AudioUdpPeerSession(hostId: "bad-key", hostShortId: 0xDEAD_BEEF, sessionKey: Data(count: 8))
+            )
+        } catch AudioUdpMediaError.invalidSessionKey(8) {
+            threwInvalidKeyLen = true
+        }
+        try rustCoreExpect(threwInvalidKeyLen, "invalid 8-byte sessionKey must throw invalidSessionKey(8)")
+
+        // 先建立合法加密会话，再用无效 peerPublicHex 刷新，确保不 throw 且清除旧会话进入 fail-closed
+        guard let cap = RustMediaSession.capability else {
+            throw RustCoreSmokeFailure(description: "RustMediaSession.capability unavailable")
+        }
+        let validHex = String(cap.dropFirst(RustMediaSession.prefix.count))
+        let senderSession = AudioUdpPeerSession(
+            hostId: sender.localHostId,
+            hostShortId: sender.localHostShortId,
+            sessionKey: peerKey,
+            isWiredLink: true
+        )
+        let receiverSession = AudioUdpPeerSession(
+            hostId: receiver.localHostId,
+            hostShortId: receiver.localHostShortId,
+            sessionKey: localKey,
+            isWiredLink: true
+        )
+        try receiver.registerPeerSession(senderSession, secureLocalKey: localKey, peerPublicHex: validHex)
+        try receiver.registerPeerSession(senderSession, secureLocalKey: localKey, peerPublicHex: "invalid-public-key")
+
+        try sender.registerPeerSession(receiverSession, secureLocalKey: peerKey, peerPublicHex: "invalid-public-key")
+        try sender.upsertSubscriber(AudioUdpSubscriber(
+            hostId: receiver.localHostId,
+            ip: "127.0.0.1",
+            port: receiverPort,
+            sessionKey: peerKey,
+            wantSystemAudio: true,
+            wantActiveMic: true
+        ))
+
+        // 发送端 fail-closed：不得退化为明文 MDA1 系统音频，且不发送 MDA2，但 MDA1 麦克风仍可用
+        try rustCoreExpect(!sender.needsLegacySystemAudio, "fail-closed peer must not require legacy system audio")
+        let stereoFrame: [Float] = (0..<(240 * 2)).map { i in
+            0.4 * sinf(2.0 * Float.pi * 1000.0 * Float(i / 2) / 48_000.0)
+        }
+        let monoFrame: [Float] = (0..<480).map { i in
+            0.4 * sinf(2.0 * Float.pi * 440.0 * Float(i) / 48_000.0)
+        }
+        try rustCoreExpectEqual(sender.sendSystemAudioFrame(interleavedStereo240: stereoFrame), 0, "blocked system MDA1 TX")
+
+        var mda2Datagram = Data(count: 40)
+        mda2Datagram[0] = 0x4D
+        mda2Datagram[1] = 0x44
+        mda2Datagram[2] = 0x41
+        mda2Datagram[3] = 0x32
+        withUnsafeBytes(of: sender.localHostShortId.bigEndian) { mda2Datagram.replaceSubrange(8..<12, with: $0) }
+        try rustCoreExpectEqual(sender.sendSystemMda2Datagrams([mda2Datagram]), 0, "blocked system MDA2 TX")
+        try rustCoreExpectEqual(sender.sendActiveMicFrame(mono480: monoFrame), 1, "MDA1 mic TX must remain active")
+
+        // 接收端：MDA1 麦克风正常接收
+        var micDeadline = Date().addingTimeInterval(2.0)
+        while Date() < micDeadline {
+            if receiver.metricsSnapshot().rxMicPackets >= 1 { break }
+            usleep(5_000)
+        }
+        try rustCoreExpect(receiver.metricsSnapshot().rxMicPackets >= 1, "MDA1 mic RX must remain active on fail-closed peer")
+
+        // 接收端：明文 MDA1 系统音频必须拒收并递增 droppedAuthFailures
+        let sysHeader = AudioUdpFrameHeader(
+            version: AudioUdpFrameHeader.currentVersion,
+            isDtxHeartbeat: false,
+            isEncrypted: false,
+            channels: 2,
+            codec: .pcm16Le48k,
+            streamKind: .hostSystemAudio,
+            frameSamples: 240,
+            sourceHostShortId: sender.localHostShortId,
+            seq: 1,
+            captureMonotonicUs: AudioMonotonicClock.nowMicros()
+        )
+        let plainSysDatagram = try AudioMediaWireCodec.encodeFloat32AsPcm16(
+            header: sysHeader,
+            samples: stereoFrame,
+            sessionKey: peerKey
+        )
+        let dropsBeforePlainSys = receiver.metricsSnapshot().droppedAuthFailures
+        try rustCoreExpect(sender.sendRawDatagram(plainSysDatagram, toIp: "127.0.0.1", port: receiverPort), "send plain MDA1 sys")
+        var dropDeadline = Date().addingTimeInterval(2.0)
+        while Date() < dropDeadline {
+            if receiver.metricsSnapshot().droppedAuthFailures >= dropsBeforePlainSys + 1 { break }
+            usleep(5_000)
+        }
+        try rustCoreExpect(
+            receiver.metricsSnapshot().droppedAuthFailures >= dropsBeforePlainSys + 1,
+            "plaintext MDA1 system audio must increment droppedAuthFailures on fail-closed peer"
+        )
+
+        // 接收端：fail-closed 对端发送 MDA2 必须递增 droppedAuthFailures
+        let dropsBeforeMda2FailClosed = receiver.metricsSnapshot().droppedAuthFailures
+        try rustCoreExpect(sender.sendRawDatagram(mda2Datagram, toIp: "127.0.0.1", port: receiverPort), "send MDA2 to fail-closed peer")
+        dropDeadline = Date().addingTimeInterval(2.0)
+        while Date() < dropDeadline {
+            if receiver.metricsSnapshot().droppedAuthFailures >= dropsBeforeMda2FailClosed + 1 { break }
+            usleep(5_000)
+        }
+        try rustCoreExpect(
+            receiver.metricsSnapshot().droppedAuthFailures >= dropsBeforeMda2FailClosed + 1,
+            "MDA2 from fail-closed peer must increment droppedAuthFailures"
+        )
+
+        // 接收端：注销后以未协商加密媒体的普通 peer 重登记，收到 MDA2 仍必须递增 droppedAuthFailures；且发送端注销后可恢复 legacy 标记
+        sender.unregisterPeerSession(hostShortId: receiver.localHostShortId)
+        try sender.registerPeerSession(receiverSession)
+        try rustCoreExpect(sender.needsLegacySystemAudio, "unregisterPeerSession must clear fail-closed flag")
+
+        receiver.unregisterPeerSession(hostShortId: sender.localHostShortId)
+        try receiver.registerPeerSession(senderSession)
+        let dropsBeforeMda2Unnegotiated = receiver.metricsSnapshot().droppedAuthFailures
+        try rustCoreExpect(sender.sendRawDatagram(mda2Datagram, toIp: "127.0.0.1", port: receiverPort), "send MDA2 to unnegotiated peer")
+        micDeadline = Date().addingTimeInterval(2.0)
+        while Date() < micDeadline {
+            if receiver.metricsSnapshot().droppedAuthFailures >= dropsBeforeMda2Unnegotiated + 1 { break }
+            usleep(5_000)
+        }
+        try rustCoreExpect(
+            receiver.metricsSnapshot().droppedAuthFailures >= dropsBeforeMda2Unnegotiated + 1,
+            "MDA2 from unnegotiated peer must increment droppedAuthFailures"
+        )
+    }
+
     if failed == 0 {
         print("✅ 全部 \(total) 项 RustCoreFFI 烟测通过")
     } else {

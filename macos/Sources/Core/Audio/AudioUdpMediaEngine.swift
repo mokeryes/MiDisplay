@@ -663,6 +663,7 @@ public final class AudioUdpMediaEngine {
     // Receiver state
     private var clockPeers = Set<String>()
     private var secureMedia: [String: RustMediaSession] = [:]
+    private var secureSystemMediaRequiredButFailed = Set<String>()
     private var peersByShortId: [UInt32: AudioUdpPeerSession] = [:]
     private var receiveStreams: [AudioStreamKey: ReceiveStreamState] = [:]
 
@@ -899,18 +900,25 @@ public final class AudioUdpMediaEngine {
         guard session.sessionKey.count == AudioMediaWireCodec.sessionKeyByteCount else {
             throw AudioUdpMediaError.invalidSessionKey(session.sessionKey.count)
         }
+        var secureInitFailed = false
         lock.lock()
         if let local = secureLocalKey, let publicHex = peerPublicHex {
             let existing = secureMedia[session.hostId]
             if existing?.local != local || existing?.remote != session.sessionKey || existing?.publicHex != publicHex {
-                guard let media = RustMediaSession(local: local, remote: session.sessionKey, publicHex: publicHex) else {
-                    lock.unlock()
-                    throw AudioUdpMediaError.invalidSessionKey(session.sessionKey.count)
+                if let media = RustMediaSession(local: local, remote: session.sessionKey, publicHex: publicHex) {
+                    secureMedia[session.hostId] = media
+                    secureSystemMediaRequiredButFailed.remove(session.hostId)
+                } else {
+                    secureMedia.removeValue(forKey: session.hostId)
+                    secureSystemMediaRequiredButFailed.insert(session.hostId)
+                    secureInitFailed = true
                 }
-                secureMedia[session.hostId] = media
+            } else {
+                secureSystemMediaRequiredButFailed.remove(session.hostId)
             }
         } else {
             secureMedia.removeValue(forKey: session.hostId)
+            secureSystemMediaRequiredButFailed.remove(session.hostId)
         }
         if syncClock { clockPeers.insert(session.hostId) } else { clockPeers.remove(session.hostId) }
         peersByShortId[session.hostShortId] = session
@@ -918,12 +926,22 @@ public final class AudioUdpMediaEngine {
             state.jitterBuffer.isWiredLink = session.isWiredLink
         }
         lock.unlock()
+        if secureInitFailed {
+            AudioDiagnosticsLog.throttledWarn(key: "udp::secureMediaInitFailed::\(session.hostId)") { suppressed in
+                let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
+                return String(
+                    format: "udpEngine secure media init failed hostId=%@ shortId=0x%08X; keeping MDA1 mic, blocking system audio%@",
+                    session.hostId, session.hostShortId, suffix
+                )
+            }
+        }
     }
 
     public func unregisterPeerSession(hostShortId: UInt32) {
         lock.lock()
         if let old = peersByShortId.removeValue(forKey: hostShortId) {
             secureMedia.removeValue(forKey: old.hostId)
+            secureSystemMediaRequiredButFailed.remove(old.hostId)
             clockPeers.remove(old.hostId)
         }
         receiveStreams = receiveStreams.filter { $0.key.sourceHostShortId != hostShortId }
@@ -1072,7 +1090,9 @@ public final class AudioUdpMediaEngine {
     var needsLegacySystemAudio: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return subscribers.values.contains { $0.wantSystemAudio && secureMedia[$0.hostId] == nil }
+        return subscribers.values.contains {
+            $0.wantSystemAudio && secureMedia[$0.hostId] == nil && !secureSystemMediaRequiredButFailed.contains($0.hostId)
+        }
     }
 
     /// 向当前订阅了系统音频的远端节点发送 `MDA2` 数据报（零订阅时 0 字节发送）。
@@ -1141,8 +1161,10 @@ public final class AudioUdpMediaEngine {
 
         targets = subscribers.values.filter { sub in
             switch streamKind {
-            case .hostSystemAudio: return sub.wantSystemAudio && secureMedia[sub.hostId] == nil
-            case .globalActiveMic: return sub.wantActiveMic
+            case .hostSystemAudio:
+                return sub.wantSystemAudio && secureMedia[sub.hostId] == nil && !secureSystemMediaRequiredButFailed.contains(sub.hostId)
+            case .globalActiveMic:
+                return sub.wantActiveMic
             }
         }
         // Strict on-demand subscription gating: 0 bytes sent when no active subscriber
@@ -1424,11 +1446,13 @@ public final class AudioUdpMediaEngine {
             let unknownCb = _onUnknownPeerDatagram
             let syncClock = knownPeer.map { clockPeers.contains($0.hostId) } ?? false
             let media = knownPeer.flatMap { secureMedia[$0.hostId] }
+            if knownPeer == nil {
+                droppedUnknownPeer &+= 1
+            } else if media == nil {
+                droppedAuthFailures &+= 1
+            }
             lock.unlock()
             guard knownPeer != nil else {
-                lock.lock()
-                droppedUnknownPeer &+= 1
-                lock.unlock()
                 unknownCb?(sourceShortId)
                 return
             }
@@ -1481,7 +1505,9 @@ public final class AudioUdpMediaEngine {
 
         lock.lock()
         let peer = peersByShortId[quickHeader.sourceHostShortId]
-        if let peer, quickHeader.streamKind == .hostSystemAudio, secureMedia[peer.hostId] != nil {
+        if let peer,
+           quickHeader.streamKind == .hostSystemAudio,
+           (secureMedia[peer.hostId] != nil || secureSystemMediaRequiredButFailed.contains(peer.hostId)) {
             droppedAuthFailures &+= 1
             lock.unlock()
             return

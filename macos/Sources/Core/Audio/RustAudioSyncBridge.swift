@@ -27,7 +27,7 @@ public enum AudioEngineBackend: String, Equatable, Hashable, Sendable {
             return .rustSyncV3
         }
         switch raw {
-        case "legacy", "v2", "swift":
+        case "legacy", "v2", "swift", "0", "false", "off":
             return .legacy
         case "rust", "rustsyncv3", "rust_sync_v3", "v3":
             return .rustSyncV3
