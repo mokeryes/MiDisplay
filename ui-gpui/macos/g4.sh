@@ -5,15 +5,14 @@ cd "${0:A:h}/../.."
 export MACOSX_DEPLOYMENT_TARGET=13.0
 export PATH="$(dirname "$(rustup which --toolchain 1.100.1 rustc)"):/opt/homebrew/opt/llvm/bin:$PATH"
 export RUSTC="$(command -v rustc)"
-export CARGO_TARGET_DIR="$PWD/ui-gpui/target/mac"
 sdk=()
 if [[ -z "${SDKROOT:-}" && "$(xcode-select -p)" == /Library/Developer/CommandLineTools && "$(xcrun --sdk macosx --show-sdk-version)" == 27.* && -d /Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk ]];then sdk=(-sdk /Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk);fi
 base="$PWD/build/MiDisplay.app"
-if [[ ! -d $base || ! -f build/aec3/libmidisplay_aec3_arm64.a ]];then ARCHS=arm64 ./build.sh;fi
+if [[ ! -d $base ]];then ARCHS=arm64 ./build.sh;fi
 mkdir -p build/g4
 sources=(macos/Sources/{Core,App}/**/*.swift)
 sources=(${sources:#*/MonitorSwitchApp.swift})
-flags=(-swift-version 5 -target arm64-apple-macos13.0 "${sdk[@]}" -DGPUI_G3 -I third_party/webrtc_aec3/include -import-objc-header ui-gpui/probe.h)
+flags=(-swift-version 5 -target arm64-apple-macos13.0 "${sdk[@]}" -DGPUI_G3 -I core-rs/include -I third_party/webrtc_aec3/include -import-objc-header ui-gpui/probe.h)
 if [[ "${1:-}" != --link ]];then
   swiftc -O -whole-module-optimization -emit-object -module-name MiDisplayGPUI "${flags[@]}" "${sources[@]}" ui-gpui/macos/{Displays,Management,Tools,Collaboration,Audio,Arrangement,Preferences,main}.swift -o build/g4/host.o
 fi
@@ -33,10 +32,13 @@ bin="$app/Contents/MacOS/MiDisplay"
 rm "$bin"
 cp ui-gpui/assets/AppLogo-Mac.png ui-gpui/assets/fonts/NotoSansSC-400.ttf "$app/Contents/Resources/"
 cp ui-gpui/assets/fonts/OFL.txt "$app/Contents/Resources/NotoSansSC-OFL.txt"
-(cd ui-gpui; cargo build --locked --lib --release --target aarch64-apple-darwin)
-swiftc "${sdk[@]}" -target arm64-apple-macos13.0 -L build/aec3 -lmidisplay_aec3_arm64 -lc++ build/g4/host.o "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/libmidisplay_gpui.a" \
+"$PWD/scripts/build-rust-mac-bundle.sh" arm64
+swiftc "${sdk[@]}" -target arm64-apple-macos13.0 build/g4/host.o "$PWD/build/rust-mac/libmidisplay_mac.a" -lc++ \
  -framework ApplicationServices -framework CoreVideo -framework Carbon -framework AppKit -framework CoreText -framework Security -framework UserNotifications -framework QuartzCore -framework CoreGraphics -framework UniformTypeIdentifiers -framework Metal -liconv -o "$bin"
 [[ $(lipo -archs "$bin") == arm64 ]]
+if [[ -f "$app/Contents/Resources/adb" ]]; then
+  codesign --force --sign "$identity" "$app/Contents/Resources/adb"
+fi
 codesign --force --sign "$identity" -r="$dr" "$app"
 codesign --verify --deep --strict "$app"
 req=$(codesign -dr - "$app" 2>&1)

@@ -1,5 +1,6 @@
 [workspace]
 resolver = "3"
+exclude = ["mac-bundle"]
 [package]
 name = "midisplay-gpui-probe"
 version = "0.1.0"
