@@ -163,7 +163,7 @@ impl Kit {
             .p(ui(12.))
             .justify_between()
             .child(top)
-            .when(m.enabled(3), |d| d.child(thumbs))
+            .child(thumbs)
             .child(
                 col()
                     .items_center()
@@ -900,7 +900,7 @@ impl Kit {
                                     .p_0()
                                     .shadow_sm(),
                             )
-                            .child(self.topology_button()),
+                            .when(m.enabled(3), |d| d.child(self.topology_button())),
                     )
                     .child(
                         self.btn(

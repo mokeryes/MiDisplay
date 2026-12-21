@@ -232,10 +232,9 @@ import Combine
   func publish(_ ack: UInt64 = 0, _ result: String = "", force: Bool = false, retry: Int = 0) {
     guard !stopped else { return }
     observe()
-    let all = state.systemDisplays.filter {
-      $0.isPhysical && ($0.isActive || $0.isOnline || state.displayManager.isTrackedDisabled($0.id))
-    }
-    .sorted { a, b in
+    // DisplayPowerPolicy already removes empty pipelines and disconnected displays.
+    // Keep physical screens it retained for recovery even when there is no active mode.
+    let all = state.systemDisplays.filter(\.isPhysical).sorted { a, b in
       a.isBuiltin != b.isBuiltin
         ? !a.isBuiltin
         : a.bounds.minX != b.bounds.minX ? a.bounds.minX < b.bounds.minX : a.id < b.id
@@ -321,7 +320,7 @@ import Combine
     }
     if topology || force || ack != 0 {
       log(
-        "G9 generation=\(generation) displays=\(rows.count) tiles=\(layout.tiles.count) outputs=\(audio.outputs.count) inputs=\(audio.inputs.count) channels=\(rows.map(\.channel)) levels=\(rows.map(\.light)) ack=\(ack) result=\(result)"
+        "G9 generation=\(generation) displays=\(rows.count) physical=\(all.count) builtins=\(all.filter(\.isBuiltin).count) tiles=\(layout.tiles.count) outputs=\(audio.outputs.count) inputs=\(audio.inputs.count) channels=\(rows.map(\.channel)) levels=\(rows.map(\.light)) ack=\(ack) result=\(result)"
       )
     }
   }

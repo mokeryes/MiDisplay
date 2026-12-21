@@ -130,6 +130,11 @@ pub fn enabled() -> bool {
 }
 
 impl Snapshot {
+    // Catalogue-only entries remain available in display management.
+    // The active input does not determine which cables are attached.
+    fn attached_screens(&self, remote: bool) -> impl Iterator<Item = &Screen> {
+        self.displays.iter().filter(move |s| s.attached(remote))
+    }
     fn valid(&self) -> bool {
         let mut ids = HashSet::new();
         self.version == 1
@@ -659,10 +664,12 @@ impl Kit {
         })
     }
     pub fn live_panel(&self, l: &State) -> Div {
-        let Some(s) = l
-            .screen(l.selected)
-            .filter(|s| s.physical())
-            .or_else(|| l.snapshot.displays.iter().find(|s| s.physical()))
+        let screens: Vec<_> = l.snapshot.attached_screens(l.remote).collect();
+        let Some(s) = screens
+            .iter()
+            .copied()
+            .find(|s| s.key == l.selected)
+            .or_else(|| screens.first().copied())
         else {
             return self
                 .card()
@@ -694,53 +701,47 @@ impl Kit {
             .overflow_x_scroll()
             .h(ui(78.))
             .gap(ui(8.))
-            .when(l.snapshot.displays.len() <= 4, |d| d.justify_center())
-            .children(
-                l.snapshot
-                    .displays
-                    .iter()
-                    .filter(|x| x.key != s.key && x.attached(l.remote))
-                    .map(|x| {
-                        act(&format!("thumb{}", x.key), Device(Op::Select(x.key)))
-                            .w(ui(102.))
-                            .flex_none()
-                            .flex_col()
-                            .gap(ui(2.))
-                            .child(self.display_mark(x.builtin, x.off))
-                            .child(bold(x.name.clone(), 12.).max_w(ui(100.)).truncate())
-                            .child(
-                                txt(
-                                    if x.builtin {
-                                        model::HOSTS[LOCAL].into()
-                                    } else {
-                                        x.ports
-                                            .iter()
-                                            .find(|p| {
-                                                p.host
-                                                    == if l.remote {
-                                                        1 - LOCAL as i32
-                                                    } else {
-                                                        LOCAL as i32
-                                                    }
-                                            })
-                                            .or_else(|| x.ports.iter().find(|p| p.code == x.input))
-                                            .map_or_else(|| x.channel.clone(), |p| p.label.clone())
-                                    },
-                                    11.,
-                                )
-                                .max_w(ui(102.))
-                                .truncate()
-                                .text_color(self.sub),
-                            )
-                    }),
-            );
+            .when(screens.len() <= 4, |d| d.justify_center())
+            .children(screens.iter().copied().filter(|x| x.key != s.key).map(|x| {
+                act(&format!("thumb{}", x.key), Device(Op::Select(x.key)))
+                    .w(ui(102.))
+                    .flex_none()
+                    .flex_col()
+                    .gap(ui(2.))
+                    .child(self.display_mark(x.builtin, x.off))
+                    .child(bold(x.name.clone(), 12.).max_w(ui(100.)).truncate())
+                    .child(
+                        txt(
+                            if x.builtin {
+                                model::HOSTS[LOCAL].into()
+                            } else {
+                                x.ports
+                                    .iter()
+                                    .find(|p| {
+                                        p.host
+                                            == if l.remote {
+                                                1 - LOCAL as i32
+                                            } else {
+                                                LOCAL as i32
+                                            }
+                                    })
+                                    .or_else(|| x.ports.iter().find(|p| p.code == x.input))
+                                    .map_or_else(|| x.channel.clone(), |p| p.label.clone())
+                            },
+                            11.,
+                        )
+                        .max_w(ui(102.))
+                        .truncate()
+                        .text_color(self.sub),
+                    )
+            }));
         let body = self
             .card()
             .min_h(ui(338.))
             .p(ui(12.))
             .justify_between()
             .child(top)
-            .when(self.m.enabled(3), |d| d.child(thumbs))
+            .when(screens.len() > 1, |d| d.child(thumbs))
             .child(
                 col()
                     .items_center()
@@ -790,16 +791,11 @@ impl Kit {
             .child(self.live_status(l))
     }
     pub fn live_overview(&self, l: &State) -> Div {
-        let screens: Vec<_> = l
-            .snapshot
-            .displays
-            .iter()
-            .filter(|s| s.physical() && !s.builtin)
-            .collect();
+        let screens: Vec<_> = l.snapshot.attached_screens(false).collect();
         let count = screens.len();
         let head = row()
             .h(ui(36.))
-            .child(bold("外接显示器", 17.))
+            .child(bold("本机显示器", 17.))
             .child(self.count(count))
             .child(div().flex_1())
             .child(self.pill("屏幕排列", Page(2), "layout"))
@@ -820,7 +816,7 @@ impl Kit {
         let mut wall = self.sheet().pb(ui(25.)).child(head);
         if count == 0 {
             wall = wall.child(
-                txt("未连接外接显示器", 14.)
+                txt("未检测到物理显示器", 14.)
                     .text_center()
                     .text_color(self.sub)
                     .my(ui(16.)),
@@ -839,7 +835,7 @@ impl Kit {
                 })
                 .on_click(|_, _, _| dispatch(Page(1)))
                 .h(ui(157.))
-                .child(self.live_image(s, i, 211.));
+                .child(self.live_image(s, i, if s.builtin { 190. } else { 211. }));
             let power = self
                 .btn(
                     &format!("power{k}"),
@@ -1249,6 +1245,30 @@ mod tests {
         assert!(state.pending.is_empty());
         assert_eq!(state.selected, 1);
         assert!(state.screen(2).is_none());
+    }
+    #[test]
+    fn physical_list_keeps_builtin_and_sleeping_monitors_without_catalogue_entries() {
+        let mut snapshot = snapshot(5);
+        let d = &mut snapshot.displays;
+        d[0].builtin = true;
+        d[1].off = true;
+        d[1].width = 0;
+        d[2].ports.push(super::Port {
+            host: 1 - super::LOCAL as i32,
+            code: 17,
+            label: "HDMI 1".into(),
+        });
+        d[2].input = 17;
+        d[3].detail.kind = "virtual".into();
+        d[4].detail.kind = "offline".into();
+        let ids = |remote| {
+            snapshot
+                .attached_screens(remote)
+                .map(|s| s.key)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(false), vec![1, 2, 3]);
+        assert_eq!(ids(true), vec![3]);
     }
     #[test]
     fn catalogue_entries_never_become_panel_targets() {

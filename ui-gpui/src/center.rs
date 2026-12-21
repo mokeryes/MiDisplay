@@ -186,26 +186,32 @@ impl Kit {
             return view;
         }
         let m = self.m;
+        let mut order: Vec<_> = (0..m.screens.len())
+            .filter(|&i| m.screens[i].ports[m.host].is_some())
+            .collect();
+        order.sort_by_key(|&i| (m.screens[i].internal(), 600 * i as i32 + m.offsets[i].0));
+        let count = order.len();
         let head = row()
             .h(ui(36.))
-            .child(bold("外接显示器", 17.))
-            .child(self.count(3))
+            .child(bold("本机显示器", 17.))
+            .child(self.count(count))
             .child(div().flex_1())
             .child(self.pill("屏幕排列", Page(2), "layout"))
             .child(
                 self.btn("cal", Action::Window(RULERS), "", "校准屏幕", true)
                     .h(ui(36.)),
             );
-        let mut displays = row().gap_0().mt(ui(18.)).items_stretch();
-        let mut order = [0usize, 1, 2];
-        order.sort_by_key(|i| 600 * (*i as i32) + m.offsets[*i].0);
-        for (j, i) in order.into_iter().enumerate() {
+        let mut wall = self.sheet().pb(ui(25.)).child(head);
+        let line = || row().gap_0().mt(ui(18.)).items_stretch().justify_center();
+        let mut displays = line();
+        for (index, i) in order.into_iter().enumerate() {
+            let j = index % 3;
             let s = m.screens[i];
             let id = format!("stand{i}");
             let machine = act(s.name, Select(s.id))
                 .on_click(|_, _, _| dispatch(Page(1)))
                 .h(ui(157.))
-                .child(self.monitor(s, 211.));
+                .child(self.monitor(s, if s.internal() { 190. } else { 211. }));
             let power = self
                 .btn(&format!("power{i}"), ScreenPower(i), "power", "", false)
                 .absolute()
@@ -243,8 +249,12 @@ impl Kit {
                     .child(div().mt(ui(17.)).child(self.ports(i, false)))
                     .child(div().mt(ui(17.)).child(self.meter(i))),
             );
+            if j == 2 || index + 1 == count {
+                wall = wall.child(displays);
+                displays = line();
+            }
         }
-        self.sheet().pb(ui(25.)).child(head).child(displays)
+        wall
     }
     fn overview(&self) -> Div {
         let title = |s: &str, i, n: &str| {
