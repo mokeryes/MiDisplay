@@ -138,8 +138,53 @@ Broadcom Corporation:
 https://datatracker.ietf.org/ipr/1526/
 ```
 
-### Rust Core Static Dependencies (`core-rs`)
+### Zed GPUI Framework (`gpui`, `gpui_platform`)
 
-- **Component**: Open-source crate dependencies statically linked into `libmidisplay_core.a` / `midisplay_core.lib`
-- **Lockfile / Policy**: Locked in [core-rs/Cargo.lock](core-rs/Cargo.lock) and validated by [core-rs/deny.toml](core-rs/deny.toml)
-- **Allowed OSI-Compatible Licenses**: `MIT`, `Apache-2.0`, `BSD-3-Clause`, `BSD-2-Clause`, `ISC`, `CC0-1.0`, `Unicode-DFS-2016`
+- **Component**: `gpui = "=0.3.0"`, `gpui_platform = "=0.3.0"` (and companion platform/renderer crates such as `gpui_platform_apple`, `gpui_platform_macos`, `gpui_platform_windows`, `gpui_renderer_d3d11`)
+- **Copyright**: Copyright (c) Zed Industries, Inc.
+- **Source**: <https://github.com/zed-industries/gpui>
+- **License**: Apache License, Version 2.0 (`Apache-2.0`)
+
+```text
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+```
+
+### Noto Sans SC / Source Han Sans SC Font (`ui-gpui/assets/fonts/NotoSansSC-*.ttf`)
+
+- **Component**: Bundled CJK UI font files (`NotoSansSC-400.ttf`, `NotoSansSC-500.ttf`, `NotoSansSC-600.ttf`) derived from Source Han Sans / Google Noto Sans SC
+- **Copyright**: `Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'` (Adobe / Google Noto)
+- **License**: SIL Open Font License, Version 1.1 (`OFL-1.1`)
+- **License File**: [ui-gpui/assets/fonts/OFL.txt](ui-gpui/assets/fonts/OFL.txt) (FAQ: <https://scripts.sil.org/OFL>)
+- **Platform Packaging**:
+  - **Windows**: The installer (`Setup.exe`) and portable `.zip` package bundle the complete license text as `NotoSansSC-OFL.txt` alongside the runtime files.
+  - **macOS**: Production builds use native system fonts and do **not** bundle `.ttf` font files.
+
+### Rust Static Crate Dependencies (`core-rs` & `ui-gpui`)
+
+- **Components**:
+  - `core-rs`: Open-source crate dependencies statically linked into `libmidisplay_core.a` / `midisplay_core.lib` (and on macOS combined into `libmidisplay_mac.a`), locked in [core-rs/Cargo.lock](core-rs/Cargo.lock) and governed by [core-rs/deny.toml](core-rs/deny.toml) (126 external packages across `aarch64-apple-darwin`, `x86_64-apple-darwin`, and `x86_64-pc-windows-msvc`).
+  - `ui-gpui`: Open-source crate dependencies statically linked into `libmidisplay_gpui.a` / `midisplay_gpui.lib` (and on macOS combined into `libmidisplay_mac.a`), locked in [ui-gpui/Cargo.lock](ui-gpui/Cargo.lock) and cataloged by `python3 ui-gpui/dependencies.py` in [docs/gpui/dependencies.csv](docs/gpui/dependencies.csv) (439 unique `(name, version, license)` rows across `aarch64-apple-darwin` and `x86_64-pc-windows-msvc`).
+- **Strong Copyleft Audit**: **Zero** `GPL`, `LGPL`, or `AGPL` dependencies exist in `docs/gpui/dependencies.csv` or in the platform-filtered `core-rs` dependency graph (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`). *(Note: `r-efi 7.2.0` carries the disjunctive expression `MIT OR Apache-2.0 OR LGPL-2.1-or-later` and appears in the unfiltered `core-rs/Cargo.lock` solely as a UEFI-target transitive dependency of `getrandom 0.4.4` → `tempfile 3.27.0` → build-time tool `cbindgen 0.28.0`; it is not resolved or linked on macOS or Windows targets.)*
+- **License Clusters (actual scan results)**:
+  - **`core-rs` (`core-rs/deny.toml` allowlist)**: `MIT`, `Apache-2.0`, `BSD-3-Clause`, `BSD-2-Clause`, `ISC`, `CC0-1.0`, `Unicode-DFS-2016`.
+  - **`core-rs` (platform-filtered `Cargo.lock` scan)**: `MIT`, `Apache-2.0` (including `Apache-2.0 WITH LLVM-exception`), `BSD-3-Clause`, `CC0-1.0`, `MIT-0`, `Unlicense`, `Unicode-3.0`, `MPL-2.0` (build-time only, see below).
+  - **`ui-gpui` (`docs/gpui/dependencies.csv` scan)**: `MIT`, `Apache-2.0` (including `Apache-2.0 WITH LLVM-exception`), `BSD-3-Clause`, `BSD-2-Clause`, `Zlib`, `CC0-1.0`, `0BSD`, `MIT-0`, `Unlicense`, `Unicode-3.0`, `BSL-1.0`, `MPL-2.0` (see below).
+- **MPL-2.0 Unmodified Dependency Disclosures (MPL-2.0 §3.1 / §3.2)**:
+  All `MPL-2.0` crates below are used **strictly unmodified** directly from crates.io. Complete source code is available at the respective upstream URLs:
+
+  | Crate | Version | Role & Targets | Dependency Path | Upstream Source (MPL-2.0 §3.2) |
+  | :--- | :--- | :--- | :--- | :--- |
+  | `option-ext` | `0.2.0` | Static library dependency (macOS only: `aarch64-apple-darwin`, `x86_64-apple-darwin`) | `ui-gpui` → `gpui_platform` → `gpui_platform_macos` → `gpui_platform_apple` → `zed-font-kit` → `dirs` → `dirs-sys` → `option-ext` | <https://crates.io/crates/option-ext/0.2.0> |
+  | `cbindgen` | `0.28.0` | Build-time code generator only (`ui-gpui`: `aarch64-apple-darwin`, `x86_64-apple-darwin`; `core-rs`: `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`) | `ui-gpui` → `gpui_platform_apple` (`[build-dependencies]`); `core-rs` → `midisplay-ffi-c` (`[build-dependencies]`) | <https://crates.io/crates/cbindgen/0.28.0> |
+
+  *No modifications have been made to the MPL-2.0 Covered Software listed above.*
