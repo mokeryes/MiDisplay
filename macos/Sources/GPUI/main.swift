@@ -1,60 +1,197 @@
 import AppKit
+import Darwin
 
 // GPUI must create NSApplication and own its delegate. No NSApp access before ready.
 let start = DispatchTime.now().uptimeNanoseconds
 func log(_ text: String) {
   FileHandle.standardError.write(
-    Data("\(g3 ? "G9" : "G2") \((DispatchTime.now().uptimeNanoseconds-start)/1000)us \(text)\n".utf8))
+    Data("MiDisplay \((DispatchTime.now().uptimeNanoseconds - start) / 1000)us \(text)\n".utf8))
 }
 func send(_ command: UInt32, _ argument: UInt32 = 0) {
+  if Thread.isMainThread {
+    if command == 12 {
+      host.activeCenterPage = Int(argument)
+    }
+    if command == 1 || command == 2 {
+      MainActor.assumeIsolated { hardware?.publishIfPending() }
+    }
+  }
   if !md_request(command, argument) { log("rejected \(command)") }
 }
 func later(_ delay: Double, _ f: @escaping () -> Void) {
   DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: f)
 }
-#if GPUI_G3
+
+let knownModes: Set<String> = [
+  "--manual", "--showcase", "--exercise", "--bench", "--cold", "--smoke",
+  "--idle", "--cycles", "--gallery", "--center", "--panel",
+]
 let mode: String = {
   let profile = ProcessInfo.processInfo.environment["MIDISPLAY_PROFILE"] ?? ""
-  return ["cold","bench","cycles","idle"].contains(profile) ? "--" + profile : "--showcase"
+  if ["cold", "bench", "cycles", "idle"].contains(profile) {
+    return "--" + profile
+  }
+  if let arg = CommandLine.arguments.dropFirst().first(where: { knownModes.contains($0) }) {
+    return arg
+  }
+  return "--menubar"
 }()
+let automatic = ["--bench", "--cold", "--smoke", "--idle", "--cycles", "--gallery"].contains(mode)
 let bootKey = "gpui.arm64.unfinishedLaunch"
-let g3 = true
+let launchedKey = "MiDisplay.hasLaunchedBefore"
 @MainActor var hardware: DisplaySession?
-#else
-let g3 = false
-let mode = CommandLine.arguments.dropFirst().first ?? "--manual"
-#endif
-let automatic = mode != "--manual" && mode != "--showcase" && mode != "--exercise"
-guard
-  [
-    "--manual", "--showcase", "--exercise", "--bench", "--cold", "--smoke", "--idle", "--cycles",
-    "--gallery",
-  ].contains(mode)
-else {
-  exit(2)
+
+@_silgen_name("flock")
+private func posixFlock(_ fd: Int32, _ operation: Int32) -> Int32
+
+var instanceLockFd: Int32 = -1
+var isShuttingDown = false
+
+func releaseInstanceLock() {
+  let fd = instanceLockFd
+  guard fd >= 0 else { return }
+  instanceLockFd = -1
+  _ = posixFlock(fd, LOCK_UN)
+  _ = Darwin.close(fd)
 }
+
+func acquireSingleInstanceLock() {
+  _ = AppLogger.shared
+  let appSupportDir = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent("Library/Application Support/MiDisplay", isDirectory: true)
+  try? FileManager.default.createDirectory(at: appSupportDir, withIntermediateDirectories: true)
+  let lockPath = appSupportDir.appendingPathComponent("instance.lock").path
+
+  let fd = Darwin.open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR)
+  guard fd >= 0 else {
+    AppLogger.shared.warning("无法打开单实例锁文件 \(lockPath) (errno=\(errno))，继续启动")
+    return
+  }
+
+  for attempt in 0...15 {
+    if posixFlock(fd, LOCK_EX | LOCK_NB) == 0 {
+      _ = Darwin.ftruncate(fd, 0)
+      _ = Darwin.lseek(fd, 0, SEEK_SET)
+      let pidBytes = Array("\(getpid())\n".utf8)
+      pidBytes.withUnsafeBytes { raw in
+        if let base = raw.baseAddress {
+          _ = Darwin.write(fd, base, raw.count)
+        }
+      }
+      instanceLockFd = fd
+      Darwin.atexit { releaseInstanceLock() }
+      return
+    }
+
+    let err = errno
+    if err == EWOULDBLOCK || err == EAGAIN {
+      if attempt < 15 {
+        Darwin.usleep(100_000)
+        continue
+      }
+      _ = Darwin.lseek(fd, 0, SEEK_SET)
+      var buffer = [UInt8](repeating: 0, count: 64)
+      let readCount = Darwin.read(fd, &buffer, buffer.count - 1)
+      let existingPid: pid_t
+      if readCount > 0,
+         let text = String(bytes: buffer.prefix(readCount), encoding: .utf8)?
+           .trimmingCharacters(in: .whitespacesAndNewlines),
+         let parsed = pid_t(text)
+      {
+        existingPid = parsed
+      } else {
+        existingPid = 0
+      }
+
+      if let identifier = Bundle.main.bundleIdentifier {
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
+          .filter { $0.processIdentifier != getpid() && !$0.isTerminated }
+        let target = running.first(where: { $0.processIdentifier == existingPid }) ?? running.first
+        target?.activate(options: [.activateIgnoringOtherApps])
+      } else if existingPid > 0, existingPid != getpid() {
+        NSRunningApplication(processIdentifier: existingPid)?
+          .activate(options: [.activateIgnoringOtherApps])
+      }
+
+      AppLogger.shared.info("检测到已有运行中实例 (pid=\(existingPid))，已激活既有实例并退出")
+      AppLogger.shared.flush()
+      _ = Darwin.close(fd)
+      exit(0)
+    }
+
+    AppLogger.shared.warning("尝试获取单实例锁异常 (errno=\(err))，继续启动")
+    _ = Darwin.close(fd)
+    return
+  }
+}
+
 final class GPUIHost: NSObject {
   var status: NSStatusItem?
   weak var panel: NSWindow?
   weak var center: NSWindow?
   weak var hud: NSWindow?
-  weak var noticeWindow:NSWindow?
-  func placeNotice(){
-    guard let win=noticeWindow,let screen=win.screen ?? NSScreen.main else{return}
-    let safe=screen.visibleFrame
-    var x=safe.maxX-win.frame.width
-    var y=safe.maxY-win.frame.height
-    if let panel, panel.isVisible,panel.screen==screen, panel.frame.intersects(NSRect(x:x,y:y,width:win.frame.width,height:win.frame.height)){
-      if panel.frame.minX>=safe.minX+win.frame.width{x=panel.frame.minX-win.frame.width}
-      else{y=max(safe.minY,panel.frame.minY-win.frame.height)}
+  weak var noticeWindow: NSWindow?
+  var openWindowRoles: UInt32 = 0
+  var activeCenterPage: Int = 0
+  var lastRustStatus: UInt32 = 0
+  var panelOutsideMonitor: Any?
+  var windowCloseObservers = [ObjectIdentifier: NSObjectProtocol]()
+
+  func updateOpenWindowRoles(_ newRoles: UInt32) {
+    guard openWindowRoles != newRoles else { return }
+    openWindowRoles = newRoles
+    MainActor.assumeIsolated {
+      hardware?.setOpenWindowRoles(newRoles)
+      hardware?.state.peerLink.setDiscoveryActiveForUi((newRoles & (1 << 2)) != 0)
     }
-    win.setFrameOrigin(NSPoint(x:x,y:y))
   }
-  func retireNotice(_ token:Int){
-    guard token==noticeToken,let win=noticeWindow,win.isVisible else{return}
-    if win.isKeyWindow || win.frame.insetBy(dx:38,dy:38).contains(NSEvent.mouseLocation) {
-      later(0.5){[weak self] in self?.retireNotice(token)}
-    }else{send(17)}
+
+  func installPanelOutsideMonitor() {
+    guard !automatic, panelOutsideMonitor == nil else { return }
+    panelOutsideMonitor = NSEvent.addGlobalMonitorForEvents(
+      matching: [.leftMouseDown, .rightMouseDown]
+    ) { [weak self] _ in
+      self?.outside()
+    }
+  }
+
+  func removePanelOutsideMonitor() {
+    guard let monitor = panelOutsideMonitor else { return }
+    NSEvent.removeMonitor(monitor)
+    panelOutsideMonitor = nil
+  }
+
+  func openCenterPage(_ page: Int) {
+    outside()
+    activeCenterPage = page
+    MainActor.assumeIsolated { hardware?.publishIfPending() }
+    send(12, UInt32(page))
+    send(2)
+  }
+
+  func placeNotice() {
+    guard let win = noticeWindow, let screen = win.screen ?? NSScreen.main else { return }
+    let safe = screen.visibleFrame
+    var x = safe.maxX - win.frame.width
+    var y = safe.maxY - win.frame.height
+    if let panel, panel.isVisible, panel.screen == screen,
+       panel.frame.intersects(NSRect(x: x, y: y, width: win.frame.width, height: win.frame.height))
+    {
+      if panel.frame.minX >= safe.minX + win.frame.width {
+        x = panel.frame.minX - win.frame.width
+      } else {
+        y = max(safe.minY, panel.frame.minY - win.frame.height)
+      }
+    }
+    win.setFrameOrigin(NSPoint(x: x, y: y))
+  }
+  func retireNotice(_ token: Int) {
+    guard token == noticeToken, let win = noticeWindow, win.isVisible else { return }
+    if win.isKeyWindow || win.frame.insetBy(dx: 38, dy: 38).contains(NSEvent.mouseLocation) {
+      later(0.5) { [weak self] in self?.retireNotice(token) }
+    } else {
+      send(17)
+    }
   }
   weak var firstRuler: NSWindow?
   var dragObserved = false
@@ -79,16 +216,60 @@ final class GPUIHost: NSObject {
     log("\(ok ? "pass" : "FAIL") \(label)")
   }
   let prefs = UserDefaults.standard
-  func updateIcon(_ value: UInt32) {
-    let states = ["在线", "传输中", "已暂停", "跨屏控制", "已锁定"]
-    let names = ["display", "arrow.down.circle", "pause.circle", "arrow.left.and.right", "lock"]
-    let i = Int(value)
-    guard states.indices.contains(i), let b = status?.button else { return }
-    b.title = g3 ? " G9" : " G2"
-    b.imagePosition = .imageLeft
-    b.image = NSImage(systemSymbolName: names[i], accessibilityDescription: states[i])
-    b.toolTip = g3 ? "MiDisplay G9" : "MiDisplay G2 · 模拟设备 · " + states[i]
+
+  @MainActor
+  func refreshStatusBarIcon(rustStatus: UInt32? = nil) {
+    if let rustStatus { lastRustStatus = rustStatus }
+    guard let b = status?.button else { return }
+    let visualState: MenuBarVisualState
+    let transferProgress: Double?
+    let kvmCrossingActive: Bool
+
+    if let state = hardware?.state {
+      visualState = state.menuBarVisualState
+      if let active = state.clipboardSync.activeTransfer, active.phase.isOngoing {
+        transferProgress = active.fraction
+      } else if lastRustStatus == 1 {
+        transferProgress = 0.5
+      } else {
+        transferProgress = nil
+      }
+      kvmCrossingActive = state.softKvm.isCrossingActive || lastRustStatus == 3
+    } else {
+      switch lastRustStatus {
+      case 1:
+        visualState = .online
+        transferProgress = 0.5
+        kvmCrossingActive = false
+      case 3:
+        visualState = .online
+        transferProgress = nil
+        kvmCrossingActive = true
+      case 2, 4:
+        visualState = .partial
+        transferProgress = nil
+        kvmCrossingActive = false
+      default:
+        visualState = .online
+        transferProgress = nil
+        kvmCrossingActive = false
+      }
+    }
+
+    b.title = ""
+    b.imagePosition = .imageOnly
+    b.image = MenuBarIcon.image(
+      for: visualState,
+      transferProgress: transferProgress,
+      kvmCrossingActive: kvmCrossingActive
+    )
+    b.toolTip = "MiDisplay"
   }
+
+  func updateIcon(_ value: UInt32) {
+    MainActor.assumeIsolated { refreshStatusBarIcon(rustStatus: value) }
+  }
+
   func entry(_ label: String, _ selector: Selector, _ key: String = "", tag: Int = 0) -> NSMenuItem
   {
     let i = NSMenuItem(title: label, action: selector, keyEquivalent: key)
@@ -97,39 +278,19 @@ final class GPUIHost: NSObject {
     return i
   }
   @objc func route(_ sender: NSMenuItem) {
-    outside()
-    send(12, UInt32(sender.tag))
-    send(2)
+    openCenterPage(sender.tag)
   }
-  @objc func quitPreview() { send(6) }
-  @objc func fallback() {
-    #if GPUI_G3
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath:"/bin/sh")
-    proc.arguments = ["-c","while kill -0 $1 2>/dev/null; do sleep .2; done; /usr/bin/open /Applications/MiDisplay.app","fallback",String(getpid())]
-    do { try proc.run(); send(6) } catch { NSSound.beep() }
-    return
-    #else
-    let url = URL(fileURLWithPath: "/Applications/MiDisplay.app")
-    if NSWorkspace.shared.runningApplications.contains(where: { $0.bundleURL == url }) {
-      send(6)
-      return
-    }
-    NSWorkspace.shared.openApplication(at: url, configuration: .init()) { app, error in
-      DispatchQueue.main.async { if app != nil { send(6) } else { NSSound.beep() } }
-    }
-    #endif
-  }
+  @objc func quitApp() { send(6) }
+
   func contextMenu() -> NSMenu {
-    let menu = NSMenu(title: g3 ? "MiDisplay G9" : "MiDisplay G2")
+    let menu = NSMenu(title: "MiDisplay")
     menu.autoenablesItems = false
     menu.addItem(entry("快捷面板", #selector(toggle), "1"))
     menu.addItem(entry("控制中心", #selector(route(_:)), ","))
     menu.addItem(entry("外观与主题", #selector(route(_:)), tag: 8))
     menu.addItem(entry("关于 MiDisplay", #selector(route(_:)), tag: 11))
     menu.addItem(.separator())
-    menu.addItem(entry("返回已安装版本", #selector(fallback)))
-    menu.addItem(entry(g3 ? "退出 MiDisplay G9" : "退出 MiDisplay G2", #selector(quitPreview), "q"))
+    menu.addItem(entry("退出 MiDisplay", #selector(quitApp), "q"))
     return menu
   }
   @objc func editAction(_ sender: NSMenuItem) {
@@ -142,7 +303,6 @@ final class GPUIHost: NSObject {
   @objc func minimizeCenter() { center?.performMiniaturize(nil) }
   func configureMenu() {
     // Untargeted menu items can reenter GPUI's menu validator with no registered action.
-
     let bar = NSMenu()
     bar.autoenablesItems = false
     let appItem = NSMenuItem()
@@ -156,7 +316,6 @@ final class GPUIHost: NSObject {
     let editItem = NSMenuItem()
     bar.addItem(editItem)
     editItem.submenu = edit
-    #if GPUI_G3
     let screens = NSMenu(title: "屏幕")
     screens.autoenablesItems = false
     screens.addItem(entry("显示器选项…", #selector(displayOptions), "d"))
@@ -165,7 +324,6 @@ final class GPUIHost: NSObject {
     let screensItem = NSMenuItem()
     bar.addItem(screensItem)
     screensItem.submenu = screens
-    #endif
     let windows = NSMenu(title: "窗口")
     windows.autoenablesItems = false
     windows.addItem(entry("最小化", #selector(minimizeCenter), "m"))
@@ -174,9 +332,7 @@ final class GPUIHost: NSObject {
     bar.addItem(item)
     item.submenu = windows
     NSApp.mainMenu = bar
-
   }
-  #if GPUI_G3
   @MainActor @objc func connectionTools() {
     outside()
     send(2)
@@ -190,7 +346,6 @@ final class GPUIHost: NSObject {
     send(2)
     send(21)
   }
-  #endif
   @objc func clickStatus() {
     if let e = NSApp.currentEvent, e.type == .rightMouseUp || e.modifierFlags.contains(.control) {
       outside()
@@ -203,7 +358,6 @@ final class GPUIHost: NSObject {
   }
   func startHost(_ count: Int) {
     expected = count
-    #if GPUI_G3
     MainActor.assumeIsolated {
       hardware = DisplaySession()
       hardware?.start()
@@ -211,7 +365,7 @@ final class GPUIHost: NSObject {
         later(7) {
           MainActor.assumeIsolated {
             hardware?.displayPreview("亮度预览", 56, false, false, nil)
-            hardware?.notify(2,"通知预览","检查显示器连接",page:1)
+            hardware?.notify(2, "通知预览", "检查显示器连接", page: 1)
           }
         }
         later(7.6) { [weak self] in
@@ -220,56 +374,39 @@ final class GPUIHost: NSObject {
         later(9.2) { [weak self] in
           self?.check(self?.hud?.isVisible != true, "HUD retired")
           send(17)
-          send(12,10)
+          send(12, 10)
         }
-        for (i,page) in [0,1,3,4,5,6,7,8,9,10,11,2].enumerated() {
-          later(1.5 + Double(i)*0.4) {
+        for (i, page) in [0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 2].enumerated() {
+          later(1.5 + Double(i) * 0.4) {
             log("verify page=\(page)")
-            send(12,UInt32(page))
+            send(12, UInt32(page))
           }
         }
       }
     }
-    #endif
     if !automatic || mode == "--smoke" || mode == "--idle" {
       let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
       status = item
-      updateIcon(g3 ? 0 : 1)
+      updateIcon(0)
+      prefs.removeObject(forKey: bootKey)
       if !automatic {
-        if let url = Bundle.main.url(forResource: "AppLogo-Mac", withExtension: "png") {
-          NSApp.applicationIconImage = NSImage(contentsOf: url)
-        }
-        if let url = Bundle.main.url(forResource: "NotoSansSC-400", withExtension: "ttf") {
-          CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
-        }
         configureMenu()
         if let v = prefs.object(forKey: "appearance-v1") as? NSNumber { send(13, v.uint32Value) }
       }
       item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
       item.button?.target = self
       item.button?.action = #selector(clickStatus)
-      if !automatic,
-        let m = NSEvent.addGlobalMonitorForEvents(
-          matching: [.leftMouseDown, .rightMouseDown],
-          handler: { [weak self] _ in
-            self?.outside()
-          })
-      {
-        monitors.append(m)
-      }
       if let m = NSEvent.addLocalMonitorForEvents(
         matching: [.leftMouseDown, .rightMouseDown, .keyDown],
         handler: { [weak self] e in
           guard let self else { return e }
           if e.type == .keyDown {
-            #if GPUI_G3
             if e.keyCode == 53 && MainActor.assumeIsolated({
-              guard let cal=hardware?.state.screenCalibration, cal.isActive else { return false }
+              guard let cal = hardware?.state.screenCalibration, cal.isActive else { return false }
               cal.handleSingleEscapeExit()
               return true
             }) { return nil }
             if e.window == self.center && MainActor.assumeIsolated({ hardware?.recordKey(e) == true }) { return nil }
-            #endif
             if let window = e.window, window != self.center && window != self.panel && !self.owned.contains(window) {
               return e
             }
@@ -277,7 +414,7 @@ final class GPUIHost: NSObject {
               self.toggle()
               return nil
             }
-            if e.keyCode == 53 && self.modal == 30 { send(18,0); return nil }
+            if e.keyCode == 53 && self.modal == 30 { send(18, 0); return nil }
             if e.keyCode == 53 {
               send(18, 0)
               self.outside()
@@ -301,20 +438,50 @@ final class GPUIHost: NSObject {
       lifecycle.addObserver(
         self, selector: #selector(suspend), name: NSWorkspace.activeSpaceDidChangeNotification,
         object: nil)
+    } else {
+      prefs.removeObject(forKey: bootKey)
     }
+
+    Task { @MainActor in
+      hardware?.state.startDeferredServices()
+    }
+
     log("ready displays=\(count) main=\(Thread.isMainThread)")
     focusPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
     if mode == "--idle" {
       send(1)
       return
     }
-    send(["--smoke", "--gallery", "--showcase", "--exercise"].contains(mode) ? 2 : 1)
+    if mode == "--center" || ["--smoke", "--gallery", "--showcase", "--exercise"].contains(mode) {
+      send(2)
+      return
+    }
+    if mode == "--panel" || ["--bench", "--cold", "--cycles"].contains(mode) {
+      send(1)
+      return
+    }
+    // 默认无参生产启动：静默驻留菜单栏，仅首次安装且无既有显示器配置时弹一次引导窗口
+    let hasLaunchedBefore = prefs.bool(forKey: launchedKey)
+    let hasExistingDisplays = MainActor.assumeIsolated {
+      guard let st = hardware?.state else { return false }
+      return !st.controllers.isEmpty || !st.externalControllers.isEmpty
+    }
+    if !hasLaunchedBefore {
+      prefs.set(true, forKey: launchedKey)
+      if !hasExistingDisplays {
+        send(2)
+      }
+    }
   }
   @objc func suspend() {
     hudToken += 1
+    removePanelOutsideMonitor()
     send(5)
   }
-  func outside() { if panel?.isVisible == true { send(7) } }
+  func outside() {
+    removePanelOutsideMonitor()
+    if panel?.isVisible == true { send(7) }
+  }
   @objc func toggle() { if panel?.isVisible == true { outside() } else { send(1) } }
   var editor: NSTextField?
   var editingScreen: UInt32 = 0
@@ -328,14 +495,12 @@ final class GPUIHost: NSObject {
     field.drawsBackground = false
     field.focusRingType = .none
     field.usesSingleLineMode = true
-    field.font = NSFont(name: "NotoSansSC-Regular", size: 14) ?? .systemFont(ofSize:14)
+    field.font = NSFont.systemFont(ofSize: 14)
     field.textColor = (prefs.integer(forKey: "appearance-v1") & 256) != 0 ? .white : .black
     field.stringValue = name
     field.target = self
     field.action = #selector(saveName)
-    #if GPUI_G3
     editingGeneration = MainActor.assumeIsolated { hardware?.generation }
-    #endif
     editingScreen = i
     editor = field
     parent.addSubview(field)
@@ -344,20 +509,16 @@ final class GPUIHost: NSObject {
   }
   @objc func saveName() {
     guard let field = editor else { return }
-    let value = field.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
+    let value = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !value.isEmpty && value.count <= 16 && value.utf8.count <= 64 else {
       NSSound.beep(); field.selectText(nil); return
     }
-    #if GPUI_G3
     if MainActor.assumeIsolated({ editingGeneration == hardware?.generation && hardware?.rename(editingScreen, value) == true }) {
       send(18, 0)
     } else {
       NSSound.beep()
       field.selectText(nil)
     }
-    #else
-    Array(value.utf8).withUnsafeBufferPointer { md_name(editingScreen, $0.baseAddress, UInt($0.count)) }
-    #endif
   }
   @objc func syncLights() {
     guard let win = center, !win.styleMask.contains(.fullScreen) else { return }
@@ -373,7 +534,28 @@ final class GPUIHost: NSObject {
       check(false, "native view detached")
       return
     }
+    MainActor.assumeIsolated { hardware?.publishIfPending() }
     owned.add(win)
+    let winId = ObjectIdentifier(win)
+    if windowCloseObservers[winId] == nil {
+      let token = NotificationCenter.default.addObserver(
+        forName: NSWindow.willCloseNotification,
+        object: win,
+        queue: .main
+      ) { [weak self] _ in
+        guard let self else { return }
+        if let obs = self.windowCloseObservers.removeValue(forKey: winId) {
+          NotificationCenter.default.removeObserver(obs)
+        }
+        if role == 1 {
+          self.removePanelOutsideMonitor()
+        }
+        self.updateOpenWindowRoles(self.openWindowRoles & ~(1 << role))
+      }
+      windowCloseObservers[winId] = token
+    }
+    updateOpenWindowRoles(openWindowRoles | (1 << role))
+
     if role != 2 {
       win.isOpaque = false
       win.backgroundColor = .clear
@@ -399,6 +581,7 @@ final class GPUIHost: NSObject {
     switch role {
     case 1:
       panel = win
+      installPanelOutsideMonitor()
       if let safe = win.screen?.visibleFrame {
         win.setContentSize(NSSize(width: min(348, safe.width), height: min(556, safe.height - 4)))
       }
@@ -435,32 +618,26 @@ final class GPUIHost: NSObject {
       win.minSize = NSSize(width: 962, height: 570)
       if !automatic {
         outside()
-        #if GPUI_G3
-        MainActor.assumeIsolated {hardware?.state.applyDockPolicy()}
-        #else
-        NSApp.setActivationPolicy(.regular)
-        #endif
+        MainActor.assumeIsolated { hardware?.state.applyDockPolicy() }
         win.titlebarAppearsTransparent = true
         win.titleVisibility = .hidden
         if win.isMiniaturized { win.deminiaturize(nil) }
       }
     case 16:
-      noticeWindow=win
+      noticeWindow = win
       placeNotice()
       noticeToken += 1
       let token = noticeToken
       later(4.8) { [weak self] in self?.retireNotice(token) }
     case 3:
-      #if GPUI_G3
       MainActor.assumeIsolated {
-        if let id=hardware?.targetScreen, let screen=NSScreen.screens.first(where:{
-          ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value==id
+        if let id = hardware?.targetScreen, let screen = NSScreen.screens.first(where: {
+          ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id
         }) {
-          let frame=screen.visibleFrame
-          win.setFrameOrigin(NSPoint(x:frame.midX-win.frame.width/2,y:frame.minY+108-win.frame.height/2))
+          let frame = screen.visibleFrame
+          win.setFrameOrigin(NSPoint(x: frame.midX - win.frame.width / 2, y: frame.minY + 108 - win.frame.height / 2))
         }
       }
-      #endif
       hud = win
       win.ignoresMouseEvents = true
       hudToken += 1
@@ -485,7 +662,7 @@ final class GPUIHost: NSObject {
     if !automatic && (role == 2 || role == 1) {
       NSApp.activate(ignoringOtherApps: true)
       win.makeKeyAndOrderFront(nil)
-      if role==1 {placeNotice()}
+      if role == 1 { placeNotice() }
     } else if mode != "--bench" && mode != "--cold" && mode != "--cycles" && mode != "--gallery" {
       win.orderFrontRegardless()
     }
@@ -517,18 +694,15 @@ final class GPUIHost: NSObject {
     }
   }
   func groupReady(_ role: UInt32) {
-    if mode == "--showcase" && role == 2 && loops == 0 {
+    if (mode == "--showcase" || mode == "--center") && role == 2 && loops == 0 {
       loops += 1
       if CommandLine.arguments.contains("--listen") { send(12, 7); send(15) }
-      #if GPUI_G3
-      prefs.removeObject(forKey: bootKey)
-      #endif
       log("showcase ready")
     }
     if mode == "--exercise" {
       later(0.25) { [self] in
         if role == 4 {
-          guard let window = firstRuler else { check(false,"first ruler");send(6);return }
+          guard let window = firstRuler else { check(false, "first ruler"); send(6); return }
           let box = window.frame
           func mouse(_ type: NSEvent.EventType, _ dy: CGFloat) {
             let p = NSPoint(x: box.width - 29, y: box.height / 2 - dy)
@@ -538,21 +712,21 @@ final class GPUIHost: NSObject {
               window.sendEvent(event)
             }
           }
-          mouse(.leftMouseDown,0)
-          later(0.08) { mouse(.leftMouseDragged,48) }
-          later(0.16) { mouse(.leftMouseUp,48) }
+          mouse(.leftMouseDown, 0)
+          later(0.08) { mouse(.leftMouseDragged, 48) }
+          later(0.16) { mouse(.leftMouseUp, 48) }
           later(0.32) { [self] in
-            check(dragObserved,"edge grip drag updates shared layout")
+            check(dragObserved, "edge grip drag updates shared layout")
             send(9)
             later(0.22) { [self] in
-              check(firstRuler?.isVisible != true && center?.isVisible == true,"calibration closed")
+              check(firstRuler?.isVisible != true && center?.isVisible == true, "calibration closed")
               send(6)
             }
           }
         } else if role == 2 {
           check(center?.isVisible == true, "center visible")
           check(NSApp.mainMenu?.items.count ?? 0 >= 3, "application menu")
-          check(status?.button?.toolTip?.contains("传输中") == true, "status label")
+          check(status?.button?.toolTip == "MiDisplay", "status label")
           status?.button?.performClick(nil)
         } else {
           check(panel?.isVisible == true, "status opens panel")
@@ -653,14 +827,38 @@ final class GPUIHost: NSObject {
     switch event {
     case 100: startHost(Int(value))
     case 101:
-      #if GPUI_G3
-      MainActor.assumeIsolated {hardware?.stop();hardware=nil}
-      #endif
+      isShuttingDown = true
+      releaseInstanceLock()
+      removePanelOutsideMonitor()
+      windowCloseObservers.values.forEach { NotificationCenter.default.removeObserver($0) }
+      windowCloseObservers.removeAll()
+      openWindowRoles = 0
+      MainActor.assumeIsolated {
+        hardware?.stop()
+        hardware = nil
+      }
       lifecycle.removeObserver(self)
       monitors.forEach(NSEvent.removeMonitor)
+      monitors.removeAll()
       if let status { NSStatusBar.system.removeStatusItem(status) }
       log("quit failures=\(failures)")
     case 102:
+      switch value {
+      case 5:
+        removePanelOutsideMonitor()
+        updateOpenWindowRoles(0)
+      case 7:
+        removePanelOutsideMonitor()
+        updateOpenWindowRoles(openWindowRoles & ~(1 << 1))
+      case 8:
+        updateOpenWindowRoles(openWindowRoles & ~(1 << 3))
+      case 9:
+        updateOpenWindowRoles(openWindowRoles & ~(1 << 4))
+      case 17:
+        updateOpenWindowRoles(openWindowRoles & ~(1 << 16))
+      default:
+        break
+      }
       if value == 9 && !automatic { center?.makeKeyAndOrderFront(nil) }
       if mode == "--cycles" && value == 7 {
         if loops % 25 == 0 {
@@ -715,7 +913,9 @@ final class GPUIHost: NSObject {
     case 106:
       if !automatic { prefs.set(Int(value), forKey: "appearance-v1") }
     case 107: updateIcon(value)
-    case 108: activeTab = value
+    case 108:
+      activeTab = value
+      activeCenterPage = Int(value)
     case 103:
       if mode == "--gallery" {
         loops += 1
@@ -740,22 +940,21 @@ final class GPUIHost: NSObject {
 let host = GPUIHost()
 func bridge(_ event: UInt32, _ raw: UInt, _ value: UInt32) {
   precondition(Thread.isMainThread)
-  #if GPUI_G3
-  if event == 122, value > 0, value <= 8192, let p = UnsafeRawPointer(bitPattern:raw) {
-    let data = Data(bytes:p,count:Int(value))
+  if event == 122, value > 0, value <= 8192, let p = UnsafeRawPointer(bitPattern: raw) {
+    let data = Data(bytes: p, count: Int(value))
     DispatchQueue.main.async {
-      guard let s = String(data:data,encoding:.utf8), let url = URL(string:s),
-        let scheme = url.scheme?.lowercased(), ["midisplay","monitorswitch"].contains(scheme) else { return }
+      guard let s = String(data: data, encoding: .utf8), let url = URL(string: s),
+        let scheme = url.scheme?.lowercased(), ["midisplay", "monitorswitch"].contains(scheme)
+      else { return }
       hardware?.state.handleOpenURL(url)
     }
     return
   }
   if event == 120, value > 0, value <= 4096, let p = UnsafeRawPointer(bitPattern: raw) {
-    let payload = Data(bytes:p,count:Int(value))
-    DispatchQueue.main.async {hardware?.accept(payload)}
+    let payload = Data(bytes: p, count: Int(value))
+    DispatchQueue.main.async { hardware?.accept(payload) }
     return
   }
-  #endif
   if event == 109, let ptr = UnsafePointer<CChar>(bitPattern: raw) {
     let name = String(cString: ptr)
     DispatchQueue.main.async { host.rename(name, value) }
@@ -772,30 +971,15 @@ func bridge(_ event: UInt32, _ raw: UInt, _ value: UInt32) {
   }
 }
 
-#if GPUI_G3
-if let identifier = Bundle.main.bundleIdentifier,
-   let existing = NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
-    .first(where: { $0.processIdentifier != getpid() && !$0.isTerminated }) {
-    existing.activate(options: [.activateIgnoringOtherApps])
-    exit(0)
-}
+acquireSingleInstanceLock()
 if !automatic {
   let defaults = UserDefaults.standard
   let attempts = defaults.integer(forKey: bootKey)
-  let installed = URL(fileURLWithPath: "/Applications/MiDisplay.app")
-  if attempts >= 2, Bundle.main.bundleURL.standardizedFileURL != installed.standardizedFileURL,
-     FileManager.default.isExecutableFile(atPath: installed.appendingPathComponent("Contents/MacOS/MiDisplay").path) {
-    defaults.removeObject(forKey: bootKey)
-    log("safe startup after two interrupted launches")
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: "/bin/sh")
-    proc.arguments = ["-c","while kill -0 $1 2>/dev/null; do sleep .2; done; /usr/bin/open /Applications/MiDisplay.app","fallback",String(getpid())]
-    try proc.run()
-    exit(0)
+  if attempts >= 2 {
+    AppLogger.shared.warning("检测到连续 \(attempts) 次未完成启动，继续正常初始化")
   }
-  defaults.set(attempts+1,forKey:bootKey)
+  defaults.set(attempts + 1, forKey: bootKey)
 }
-#endif
 log("start \(mode)")
 if automatic || mode == "--exercise" {
   later(mode == "--idle" ? 605 : 40) {
