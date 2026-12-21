@@ -24,7 +24,7 @@ import Combine
     let version: Int, session: UInt32, generation: UInt32, key: UInt32, request: UInt64
     let op: String, value: UInt32
   }
-  let state = AppState()
+  let state = AppState(deferStartupServices: true)
   var peerHandles = [String: UInt32]()
   var peerKeys = Set<String>()
   var toolTokens = [String: UInt32]()
@@ -99,8 +99,47 @@ import Combine
   var recording: NSObjectProtocol?
   var recordingHint = ""
   var lastOverflow = false
+  private(set) var openWindowRoles: UInt32 = 0
+  private var needsPublishOnPresent = false
+  private var lastMenuBarSignature: (MenuBarVisualState, Int, Bool)?
+
+  func setOpenWindowRoles(_ roles: UInt32) {
+    let wasHidden = openWindowRoles == 0
+    openWindowRoles = roles
+    if wasHidden && roles != 0 {
+      publishIfPending()
+    }
+  }
+
+  func publishIfPending() {
+    guard needsPublishOnPresent, !stopped else { return }
+    needsPublishOnPresent = false
+    publish(force: true)
+  }
+
+  private func updateMenuBarIconIfNeeded() {
+    let visualState = state.menuBarVisualState
+    let progressBucket: Int
+    if let active = state.clipboardSync.activeTransfer, active.phase.isOngoing {
+      progressBucket = max(0, min(100, active.percentageInt))
+    } else {
+      progressBucket = -1
+    }
+    let kvmActive = state.softKvm.isCrossingActive
+    let signature = (visualState, progressBucket, kvmActive)
+    if let last = lastMenuBarSignature, last == signature { return }
+    lastMenuBarSignature = signature
+    host.refreshStatusBarIcon()
+  }
 
   func start() {
+    state.onOpenControlCenterPage = { page in host.openCenterPage(page) }
+    state.onDismissQuickPanel = { host.outside() }
+    state.onRequestGracefulQuit = { send(6) }
+    state.clipboardSync.onOpenFilesPanel = { host.openCenterPage(6) }
+    state.peerLink.isSynergyPageVisibleProvider = {
+      (host.openWindowRoles & (1 << 2)) != 0 && host.activeCenterPage == 4
+    }
     bindCollaboration()
     for name in ["com.apple.screenIsLocked", "com.apple.screenIsUnlocked"] {
       let token = DistributedNotificationCenter.default().addObserver(
@@ -155,7 +194,13 @@ import Combine
     for item in state.externalControllers { watch(item.objectWillChange) }
   }
   func schedule() {
-    guard !scheduled && !stopped else { return }
+    guard !stopped else { return }
+    updateMenuBarIconIfNeeded()
+    if openWindowRoles == 0 && level == nil && banner == nil {
+      needsPublishOnPresent = true
+      return
+    }
+    guard !scheduled else { return }
     scheduled = true
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) { [weak self] in
       self?.scheduled = false
@@ -232,6 +277,12 @@ import Combine
   func publish(_ ack: UInt64 = 0, _ result: String = "", force: Bool = false, retry: Int = 0) {
     guard !stopped else { return }
     observe()
+    updateMenuBarIconIfNeeded()
+    if openWindowRoles == 0 && level == nil && banner == nil && !force && ack == 0 {
+      needsPublishOnPresent = true
+      return
+    }
+    needsPublishOnPresent = false
     // DisplayPowerPolicy already removes empty pipelines and disconnected displays.
     // Keep physical screens it retained for recovery even when there is no active mode.
     let all = state.systemDisplays.filter(\.isPhysical).sorted { a, b in
@@ -320,7 +371,7 @@ import Combine
     }
     if topology || force || ack != 0 {
       log(
-        "G9 generation=\(generation) displays=\(rows.count) physical=\(all.count) builtins=\(all.filter(\.isBuiltin).count) tiles=\(layout.tiles.count) outputs=\(audio.outputs.count) inputs=\(audio.inputs.count) channels=\(rows.map(\.channel)) levels=\(rows.map(\.light)) ack=\(ack) result=\(result)"
+        "MiDisplay generation=\(generation) displays=\(rows.count) physical=\(all.count) builtins=\(all.filter(\.isBuiltin).count) tiles=\(layout.tiles.count) outputs=\(audio.outputs.count) inputs=\(audio.inputs.count) channels=\(rows.map(\.channel)) levels=\(rows.map(\.light)) ack=\(ack) result=\(result)"
       )
     }
   }

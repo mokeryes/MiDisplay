@@ -5,22 +5,44 @@ extension DisplaySession {
     let id: UInt32, name: String, icon: String, volume: Int, muted: Bool
     var bits = 0, active = false, effective = [Int](), hint = ""
   }
+  struct AudioSyncTelemetryDTO: Encodable, Equatable {
+    let backend: String
+    let mode: String
+    let codec: String
+    let secure: Bool
+    let clockSynced: Bool
+    let clockOffsetUs: Int64
+    let syncErrorUs: Int32
+    let calibration: String
+  }
   struct Audio: Encodable, Equatable {
     var hosts = [Track?](repeating: nil, count: 2), outputs = [Track](), inputs = [Track]()
     let dial: Bool, visible: Bool, aec: Bool, processing: Bool, keys: Bool, tap: Bool,
       bridge: String, master: Track
+    let sync: AudioSyncTelemetryDTO?
   }
   func audioID(_ key: String) -> UInt32 { choice("audio/" + key, "").id }
   func audioSnapshot() -> Audio {
     let a = state.audioMixer
     let summary = a.collapsedMasterSummary
+    let telemetry = a.currentSyncTelemetry()
+    let syncDTO = AudioSyncTelemetryDTO(
+      backend: telemetry.backend,
+      mode: telemetry.mode,
+      codec: telemetry.codec,
+      secure: telemetry.secure,
+      clockSynced: telemetry.clockSynced,
+      clockOffsetUs: telemetry.clockOffsetUs,
+      syncErrorUs: telemetry.syncErrorUs,
+      calibration: telemetry.calibration)
     var model = Audio(
       dial: a.routerViewMode == .dial, visible: state.showAudioMixerInPanel, aec: a.autoSpeakerAec,
       processing: a.aecCurrentlyActive, keys: state.captureVolumeKeys, tap: state.volumeTapActive,
       bridge: a.virtualMicStatus.deviceName,
       master: Track(
         id: 0, name: a.collapsedMasterTargetTitle, icon: "sound", volume: summary.volume,
-        muted: summary.muted))
+        muted: summary.muted),
+      sync: syncDTO)
     let hosts = [a.hosts.first { !$0.isLocal }, a.hosts.first { $0.isLocal }]
     var receivers = 0
     for (i, h) in hosts.enumerated() {
@@ -74,6 +96,9 @@ extension DisplaySession {
       a.rescanVirtualMic()
       a.refreshDisplaysBinding()
       state.refreshVolumeKeyCapture()
+    case "audio.calibrate":
+      let globalId: String? = (c.key != 0) ? out?.globalId : nil
+      a.triggerAcousticChirpCalibration(outputGlobalId: globalId)
     case "audio.disconnect":
       guard let out, !out.routedHostIds.isEmpty else { return false }
       a.disconnectAllOutputRoutes(outputGlobalId: out.globalId)
