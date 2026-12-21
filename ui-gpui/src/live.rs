@@ -58,6 +58,8 @@ pub struct Snapshot {
     pub(crate) audio: Option<audio::Mixer>,
     #[serde(default)]
     layout: Option<arrangement::Layout>,
+    #[serde(default)]
+    preferences: Option<center::preferences::Preferences>,
 }
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -108,6 +110,16 @@ pub fn with<T>(f: impl FnOnce(&State) -> T) -> Option<T> {
 }
 pub(crate) fn peers<T>(f: impl FnOnce(&center::collaboration::Peers) -> T) -> Option<T> {
     with(|s| s.snapshot.collaboration.as_ref().map(f)).flatten()
+}
+pub(crate) fn prefs<T>(f: impl FnOnce(&center::preferences::Preferences) -> T) -> Option<T> {
+    with(|s| s.snapshot.preferences.as_ref().map(f)).flatten()
+}
+pub(crate) fn sync_preferences(m: &mut model::Model) {
+    prefs(|p| {
+        for (index, on) in [(6, p.files), (7, p.devices), (9, p.hud)] {
+            m.flags = (m.flags & !(1 << index)) | ((on as u32) << index);
+        }
+    });
 }
 pub fn has_layout() -> bool {
     with(|s| s.snapshot.layout.is_some()).unwrap_or(false)
@@ -299,6 +311,9 @@ impl State {
                 return;
             }
             Op::Setting(k, op, v) => {
+                if op == "pref.preview" {
+                    self.hud = 0;
+                }
                 if !confirmed && matches!(op, "swap" | "rebuild") {
                     self.confirm = Some(Op::Setting(k, op, v));
                     self.options = None;
@@ -380,7 +395,7 @@ impl State {
                         && matches!(r.op, "light" | "contrast" | "audio.volume")
                     {
                         self.send(r, callback, cx);
-                        if r.op == "light" && model.on(9) {
+                        if r.op == "light" && model.on(9) && self.snapshot.preferences.is_none() {
                             md_request(HUD, 0);
                         }
                     }

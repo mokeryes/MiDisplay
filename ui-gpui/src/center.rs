@@ -1,4 +1,5 @@
 pub(crate) mod collaboration;
+pub(crate) mod preferences;
 use super::{
     kit::*,
     model::{Action::*, *},
@@ -511,6 +512,9 @@ impl Kit {
             )
     }
     fn general(&self) -> Div {
+        if let Some(d) = live::prefs(|p| self.system_settings(p)) {
+            return d;
+        }
         let m = self.m;
         let keys = self.group("快捷键").children(
             ["打开快捷面板", "切换显示器输入源", "锁定键鼠共享"]
@@ -837,6 +841,9 @@ impl Kit {
             )
     }
     fn about(&self) -> Div {
+        if let Some(d) = live::prefs(|p| self.system_about(p)) {
+            return d;
+        }
         self.sheet().child(row().h(px(84.)).pl(px(8.)).child(art(5).size(px(34.))).child(bold("MiDisplay",20.))).child(txt("控制中心 · 内置主题预览",14.)).child(self.item(73.,false).child(self.line("模拟环境","2 台电脑、3 台外接显示器、2 块内置屏幕"))).child(div().text_size(px(12.)).text_color(self.sub).child("本页面不会操作真实设备或修改系统配置。主题、明暗模式与浮雕强度保存在当前预览，设备模拟数据会在重启后重置。剪贴板页的复制按钮会复制所选示例文本。"))
     }
     fn layout(&self) -> Div {
@@ -965,7 +972,11 @@ impl Kit {
             )
     }
     pub fn notice_box(&self, floating: bool) -> Button {
-        let i = self.m.notice;
+        let banner = floating
+            .then(|| live::prefs(|p| p.banner.clone()).flatten())
+            .flatten();
+        let i = banner.as_ref().map_or(self.m.notice, |b| b.kind.min(2));
+        let page = banner.as_ref().map_or([6, 3, 1][i], |b| b.page);
         let ink = if self.m.dark {
             rgb(0xf3f5f9)
         } else {
@@ -976,7 +987,7 @@ impl Kit {
         } else {
             rgb(0x4e5662)
         };
-        act("open-notice", Page([6, 3, 1][i]))
+        act("open-notice", Page(page))
             .relative()
             .justify_start()
             .w(px(347.))
@@ -1012,21 +1023,37 @@ impl Kit {
             )
             .child(
                 col()
+                    .min_w_0()
+                    .flex_1()
                     .gap(px(3.))
                     .child(
-                        bold(["已收到文件", "设计主机已连接", "信号源切换失败"][i], 14.)
-                            .text_color(ink),
+                        bold(
+                            banner.as_ref().map_or_else(
+                                || ["已收到文件", "设计主机已连接", "信号源切换失败"][i].to_owned(),
+                                |b| b.title.clone(),
+                            ),
+                            14.,
+                        )
+                        .truncate()
+                        .text_color(ink),
                     )
                     .child(
                         txt(
-                            [
-                                "会议记录.pdf · 来自办公笔记本",
-                                "Windows · 有线连接",
-                                "4K 主屏 · 已保留原信号源",
-                            ][i],
+                            banner.as_ref().map_or_else(
+                                || {
+                                    [
+                                        "会议记录.pdf · 来自办公笔记本",
+                                        "Windows · 有线连接",
+                                        "4K 主屏 · 已保留原信号源",
+                                    ][i]
+                                        .to_owned()
+                                },
+                                |b| b.detail.clone(),
+                            ),
                             12.,
                         )
-                        .text_color(sub),
+                        .text_color(sub)
+                        .truncate(),
                     ),
             )
             .child(
@@ -1054,9 +1081,17 @@ impl Kit {
         let reading = hardware.then(live::hud).flatten();
         let m = self.m;
         let s = m.current();
-        let vol = m.volume_hud && reading.is_none();
-        let v = if vol {
-            if m.muted { 0 } else { m.volume }
+        let level = hardware
+            .then(|| live::prefs(|p| p.level.clone()).flatten())
+            .flatten();
+        let vol = level
+            .as_ref()
+            .map_or(m.volume_hud && reading.is_none(), |l| l.volume);
+        let muted = level.as_ref().map_or(m.muted, |l| l.muted);
+        let v = if let Some(l) = &level {
+            if l.muted { 0 } else { l.value }
+        } else if vol {
+            if muted { 0 } else { m.volume }
         } else {
             reading.as_ref().map_or(s.light, |r| r.1)
         };
@@ -1077,7 +1112,7 @@ impl Kit {
                     .rounded_full()
                     .child(self.icon(
                         if vol {
-                            if m.muted { "silent" } else { "sound" }
+                            if muted { "silent" } else { "sound" }
                         } else {
                             "sun"
                         },
@@ -1091,26 +1126,34 @@ impl Kit {
                     .child(
                         row()
                             .justify_between()
+                            .child(
+                                bold(
+                                    if let Some(l) = level {
+                                        l.label
+                                    } else if vol {
+                                        live::audio::mixer()
+                                            .and_then(|a| {
+                                                a.list(m.mic)
+                                                    .get(m.endpoint)
+                                                    .map(|t| t.name.clone())
+                                            })
+                                            .unwrap_or_else(|| {
+                                                NAMES
+                                                    .get(m.endpoint)
+                                                    .copied()
+                                                    .unwrap_or("音量")
+                                                    .to_owned()
+                                            })
+                                    } else {
+                                        reading.map_or_else(|| s.label(), |r| r.0)
+                                    },
+                                    13.,
+                                )
+                                .max_w(px(172.))
+                                .truncate(),
+                            )
                             .child(bold(
-                                if vol {
-                                    live::audio::mixer()
-                                        .and_then(|a| {
-                                            a.list(m.mic).get(m.endpoint).map(|t| t.name.clone())
-                                        })
-                                        .unwrap_or_else(|| {
-                                            NAMES
-                                                .get(m.endpoint)
-                                                .copied()
-                                                .unwrap_or("音量")
-                                                .to_owned()
-                                        })
-                                } else {
-                                    reading.map_or_else(|| s.label(), |r| r.0)
-                                },
-                                13.,
-                            ))
-                            .child(bold(
-                                if vol && m.muted {
+                                if vol && muted {
                                     "静音".into()
                                 } else {
                                     format!("{v}%")
@@ -1172,7 +1215,15 @@ impl Kit {
                 row()
                     .justify_between()
                     .child(bold("桌面通知", 17.))
-                    .child(self.pill("发送测试", Action::Window(NOTICE), "bell")),
+                    .child(self.pill(
+                        "发送测试",
+                        if live::enabled() {
+                            preferences::pref("pref.test", 0)
+                        } else {
+                            Action::Window(NOTICE)
+                        },
+                        "bell",
+                    )),
             )
             .child(
                 self.track().h(px(38.)).children(
@@ -1204,7 +1255,15 @@ impl Kit {
                 row()
                     .justify_between()
                     .child(bold("亮度与音量", 17.))
-                    .child(self.pill("播放预览", Action::Window(HUD), "")),
+                    .child(self.pill(
+                        "播放预览",
+                        if live::enabled() {
+                            preferences::pref("pref.preview", 0)
+                        } else {
+                            Action::Window(HUD)
+                        },
+                        "",
+                    )),
             )
             .child(
                 row()
@@ -1519,7 +1578,11 @@ impl Kit {
             .child(
                 self.btn(
                     "refresh",
-                    if live::enabled() && (3..=6).contains(&m.page) {
+                    if live::enabled() && m.page >= 9 {
+                        preferences::pref("pref.refresh", 0)
+                    } else if live::enabled() && m.page == 7 {
+                        Device(live::Op::Setting(0, "audio.rescan", 0))
+                    } else if live::enabled() && (3..=6).contains(&m.page) {
                         Device(live::Op::Setting(0, "peer.scan", 0))
                     } else if live::enabled() {
                         Device(live::Op::Refresh)

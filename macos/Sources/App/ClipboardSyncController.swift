@@ -640,7 +640,12 @@ final class ClipboardSyncController: ObservableObject {
             self?.dismissTransfer(transferId: transferId)
         }
         capsuleController.onOpenPanel = {
+            #if GPUI_G3
+            send(12, 6)
+            send(2)
+            #else
             MenuBarController.shared?.openMainPanel()
+            #endif
         }
     }
 

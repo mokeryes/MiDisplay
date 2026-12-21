@@ -345,6 +345,24 @@ pub extern "C" fn md_run(callback: Event) {
                             live::command(live::Op::Cancel, callback, cx, &mut model);
                         }
                         model.apply(a);
+                        if matches!(a, Action::Device(live::Op::Sync)) {
+                            live::sync_preferences(&mut model);
+                        }
+                        if let Action::Switch(i @ (6 | 7 | 9)) = a
+                            && live::enabled()
+                        {
+                            let op = match i {
+                                6 => "pref.files",
+                                7 => "pref.devices",
+                                _ => "pref.hud",
+                            };
+                            live::command(
+                                live::Op::Setting(0, op, u32::from(model.on(i))),
+                                callback,
+                                cx,
+                                &mut model,
+                            );
+                        }
                         if let Some(op) = live::audio::update(a, &old, &mut model) {
                             live::command(op, callback, cx, &mut model);
                         }
@@ -565,7 +583,7 @@ pub extern "C" fn md_run(callback: Event) {
                             if role == CENTER {
                                 w.set_window_title(if live::enabled() {
                                     if cfg!(target_os = "macos") {
-                                        "MiDisplay · GPUI G7"
+                                        "MiDisplay · GPUI G8"
                                     } else {
                                         "MiDisplay · GPUI G3"
                                     }

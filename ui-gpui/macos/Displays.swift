@@ -17,7 +17,7 @@ import Combine
   struct Snapshot: Encodable {
     let version = 1
     let session: UInt32, generation: UInt32, displays: [Screen], overflow: Bool
-    let ack: UInt64, result: String, collaboration: Collaboration, audio: Audio, layout: Arrangement
+    let ack: UInt64, result: String, collaboration: Collaboration, audio: Audio, layout: Arrangement, preferences: Preferences
   }
   struct Command: Decodable {
     let version: Int, session: UInt32, generation: UInt32, key: UInt32, request: UInt64
@@ -81,6 +81,9 @@ import Combine
   var tileIDs = [UInt32]()
   var undoBefore: [UnifiedDisplayPlacement]?, undoAfter: [UnifiedDisplayPlacement]?
   var lastLayout: Arrangement?
+  var lastPreferences: Preferences?
+  var level: Level?
+  var banner: Banner?
   var lastAudio: Audio?
   var lastCollaboration: Collaboration?
   var clips = [Received]()
@@ -236,7 +239,8 @@ import Combine
     let peers = collaboration()
     let audio = audioSnapshot()
     let layout = arrangement()
-    guard layout != lastLayout || audio != lastAudio || peers != lastCollaboration || force || topology || last != rows || ack != 0 || lastOverflow != overflow else { return }
+    let pref=preferences()
+    guard pref != lastPreferences || layout != lastLayout || audio != lastAudio || peers != lastCollaboration || force || topology || last != rows || ack != 0 || lastOverflow != overflow else { return }
     if topology || generation == 0 {
       jobs.values.forEach { $0.cancel() }
       if ids != map || bindings != newBindings {
@@ -252,7 +256,9 @@ import Combine
     lastOverflow = overflow
     let snapshot = Snapshot(
       session: session, generation: generation, displays: rows, overflow: overflow, ack: ack,
-      result: result, collaboration: peers, audio: audio, layout: layout)
+      result: result, collaboration: peers, audio: audio, layout: layout, preferences: pref)
+    detectEvents(peers)
+    lastPreferences = pref
     lastLayout = layout
     lastAudio = audio
     lastCollaboration = peers
@@ -267,7 +273,7 @@ import Combine
     }
     if topology || force || ack != 0 {
       log(
-        "G7 generation=\(generation) displays=\(rows.count) tiles=\(layout.tiles.count) outputs=\(audio.outputs.count) inputs=\(audio.inputs.count) channels=\(rows.map(\.channel)) levels=\(rows.map(\.light)) ack=\(ack) result=\(result)"
+        "G8 generation=\(generation) displays=\(rows.count) tiles=\(layout.tiles.count) outputs=\(audio.outputs.count) inputs=\(audio.inputs.count) channels=\(rows.map(\.channel)) levels=\(rows.map(\.light)) ack=\(ack) result=\(result)"
       )
     }
   }
@@ -300,6 +306,10 @@ import Combine
         return
       }
     }
+    if c.op.hasPrefix("pref.") {
+      publish(c.request, configure(c) ? "ok" : "stale")
+      return
+    }
     if c.op.hasPrefix("layout.") {
       publish(c.request, routeLayout(c) ? "ok" : "layoutDenied")
       return
@@ -331,7 +341,9 @@ import Combine
     switch c.op {
     case "light" where c.value <= 100 && !row.off && row.light >= 0:
       let v = max(1, Int(c.value))
+      level = nil
       targetScreen = id
+      if state.showMonitorVolumeOsd { presentLevel(row.name, v, false, false, id) }
       readback[c.key] = nil
       if row.builtin {
         state.setBuiltinDisplayBrightness(v, for: id)
@@ -426,6 +438,7 @@ import Combine
           }
         }
         self.publish(c.request, "unconfirmed")
+        self.notify(2, "信号源尚未确认", row.name + " · 请检查接口映射", page: 1)
       }
     default: publish(c.request, "denied")
     }
