@@ -32,6 +32,8 @@ namespace
     constexpr wchar_t kDefaultPasteDirectoryValue[] = L"DefaultPasteDirectory";
     constexpr wchar_t kSoftKvmJsonValue[] = L"SoftKvmJson";
     constexpr wchar_t kFirstRunSystemAuthPromptedValue[] = L"FirstRunSystemAuthPrompted";
+    constexpr wchar_t kPortHostOverridesJsonValue[] = L"PortHostOverridesJson";
+    constexpr wchar_t kDisplayAliasesJsonValue[] = L"DisplayAliasesJson";
 
     std::optional<std::wstring> ReadRegistryStringFrom(wchar_t const* subKey, wchar_t const* valueName)
     {
@@ -943,4 +945,114 @@ bool Config::FirstRunSystemAuthPrompted()
 bool Config::SetFirstRunSystemAuthPrompted(bool prompted)
 {
     return WriteRegistryDword(kFirstRunSystemAuthPromptedValue, prompted ? 1 : 0);
+}
+
+std::unordered_map<std::string, std::unordered_map<uint32_t, int>> Config::LoadPortHostOverrides()
+{
+    EnsureLegacyRegistryMigrated();
+    std::unordered_map<std::string, std::unordered_map<uint32_t, int>> result;
+    auto raw = ReadRegistryString(kPortHostOverridesJsonValue);
+    if (!raw || raw->empty()) return result;
+
+    auto parsed = PeerProtocol::Json::Parse(Util::WideToUtf8(*raw));
+    if (!parsed) return result;
+    auto const* rootObj = parsed->AsObject();
+    if (!rootObj) return result;
+
+    for (auto const& [displayKey, portsVal] : *rootObj)
+    {
+        if (displayKey.empty()) continue;
+        auto const* portsObj = portsVal.AsObject();
+        if (!portsObj) continue;
+        std::unordered_map<uint32_t, int> portMap;
+        for (auto const& [portKey, hostVal] : *portsObj)
+        {
+            if (portKey.empty() || !hostVal.IsNumber()) continue;
+            uint64_t codeAcc = 0;
+            bool validCode = true;
+            for (char ch : portKey)
+            {
+                if (ch < '0' || ch > '9') { validCode = false; break; }
+                codeAcc = codeAcc * 10u + static_cast<uint64_t>(ch - '0');
+                if (codeAcc > 0xFFFFFFFFu) { validCode = false; break; }
+            }
+            if (!validCode || codeAcc == 0u) continue;
+            int const host = static_cast<int>(hostVal.AsInt64(-2));
+            if (host == -1 || host == 0 || host == 1)
+            {
+                portMap[static_cast<uint32_t>(codeAcc)] = host;
+            }
+        }
+        if (!portMap.empty())
+        {
+            result.emplace(displayKey, std::move(portMap));
+        }
+    }
+    return result;
+}
+
+bool Config::SavePortHostOverrides(
+    std::unordered_map<std::string, std::unordered_map<uint32_t, int>> const& overrides)
+{
+    PeerProtocol::Json::Object root;
+    for (auto const& [displayKey, portMap] : overrides)
+    {
+        if (displayKey.empty() || portMap.empty()) continue;
+        PeerProtocol::Json::Object portsObj;
+        for (auto const& [portCode, host] : portMap)
+        {
+            if (portCode == 0u || (host != -1 && host != 0 && host != 1)) continue;
+            portsObj[std::to_string(portCode)] = PeerProtocol::Json::Value(host);
+        }
+        if (!portsObj.empty())
+        {
+            root[displayKey] = PeerProtocol::Json::Value(std::move(portsObj));
+        }
+    }
+    if (root.empty())
+    {
+        return WriteRegistryString(kPortHostOverridesJsonValue, std::nullopt);
+    }
+    std::string const encoded = PeerProtocol::Json::Stringify(PeerProtocol::Json::Value(std::move(root)));
+    return WriteRegistryString(kPortHostOverridesJsonValue, Util::Utf8ToWide(encoded));
+}
+
+std::unordered_map<std::string, std::string> Config::LoadDisplayAliases()
+{
+    EnsureLegacyRegistryMigrated();
+    std::unordered_map<std::string, std::string> result;
+    auto raw = ReadRegistryString(kDisplayAliasesJsonValue);
+    if (!raw || raw->empty()) return result;
+
+    auto parsed = PeerProtocol::Json::Parse(Util::WideToUtf8(*raw));
+    if (!parsed) return result;
+    auto const* rootObj = parsed->AsObject();
+    if (!rootObj) return result;
+
+    for (auto const& [displayKey, nameVal] : *rootObj)
+    {
+        if (displayKey.empty() || !nameVal.IsString()) continue;
+        std::string alias = nameVal.AsString();
+        if (!alias.empty())
+        {
+            result.emplace(displayKey, std::move(alias));
+        }
+    }
+    return result;
+}
+
+bool Config::SaveDisplayAliases(std::unordered_map<std::string, std::string> const& aliases)
+{
+    PeerProtocol::Json::Object root;
+    for (auto const& [displayKey, alias] : aliases)
+    {
+        if (displayKey.empty() || alias.empty()) continue;
+        root[displayKey] = PeerProtocol::Json::Value(alias);
+    }
+    if (root.empty())
+    {
+        return WriteRegistryString(kDisplayAliasesJsonValue, std::nullopt);
+    }
+    std::string const encoded = PeerProtocol::Json::Stringify(PeerProtocol::Json::Value(std::move(root)));
+    return WriteRegistryString(kDisplayAliasesJsonValue, Util::Utf8ToWide(encoded));
 }

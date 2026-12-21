@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -915,4 +916,15 @@ namespace Config
     {
         return DetailP1::WriteWide(DetailP1::kAudioSessionMuteRecoveryVal, L"");
     }
+
+    // 端口主机归属用户覆盖表（HKCU\Software\Wuhan\MiDisplay\PortHostOverridesJson）
+    // stableKey -> (portCode -> host: 0 = Win, 1 = Mac)
+    std::unordered_map<std::string, std::unordered_map<uint32_t, int>> LoadPortHostOverrides();
+    bool SavePortHostOverrides(
+        std::unordered_map<std::string, std::unordered_map<uint32_t, int>> const& overrides);
+
+    // 非智能外接屏 / 内置屏自定义显示名称覆盖表（HKCU\Software\Wuhan\MiDisplay\DisplayAliasesJson）
+    // stableKey -> UTF-8 显示名称
+    std::unordered_map<std::string, std::string> LoadDisplayAliases();
+    bool SaveDisplayAliases(std::unordered_map<std::string, std::string> const& aliases);
 }

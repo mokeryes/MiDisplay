@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -51,6 +52,38 @@ public:
     AppState& operator=(AppState const&) = delete;
 
     TrayProtocol::Snapshot Snapshot() const;
+
+    // 全部显示器独立详情（端口列表/归属/画面模式/控光/状态摘要，不再局限于当前选中屏）
+    struct MonitorDetailItem
+    {
+        int slotIndex{ -1 };
+        std::string monitorId;
+        std::wstring stableKey;
+        bool isSmart{ false };
+        bool isDdc{ false };
+        bool online{ false };
+        bool ddcBlindWrite{ false };
+        bool ddcProbing{ false };
+        bool supportsDdcInput{ false };
+        bool supportsContrast{ false };
+        int contrast{ 50 };
+        uint16_t anchoredLocalInputCode{ 0 };
+        uint16_t peerAnchoredInputCode{ 0 };
+        bool hasPeerDdcMatch{ false };
+        uint32_t activeDdcInputEncoded{ 0 };
+        std::vector<TrayProtocol::DdcInputItem> ddcInputs;
+        std::array<int, 4> portHostOs{ 0, 0, 0, 0 };
+        int pictureMode{ -1 };
+        int localDimming{ -1 };
+        bool isHdrActive{ false };
+        std::wstring statusSummary;
+        bool canRepairBleViaAdb{ false };
+        bool bleRepairing{ false };
+        std::wstring bleRepairMessage;
+        bool canRelayPullBackToLocal{ false };
+    };
+    std::vector<MonitorDetailItem> GetAllMonitorDetails() const;
+
     void CancelDrags();
 
     // 退出 / 崩溃安全兜底：还原全部 Gamma 消隐，并尽力恢复本会话软熄屏显示器的背光（幂等，析构中自动兜底调用）
@@ -138,6 +171,39 @@ public:
     void SetAudioMicExpanded(bool expanded);
     void RescanVirtualMic();
 
+    // 声学 Log-Chirp 标定与音频同步 / 核心引擎真实遥测
+    struct AcousticCalibrationPollResult
+    {
+        int state{ -1 };   // 0 = 进行中, 1 = 完成, -1 = 失败
+        int32_t delayUs{ 0 };
+        float snrDb{ 0.0f };
+    };
+    struct AudioSyncTelemetry
+    {
+        std::string backend{ "rustSyncV3" };
+        std::string mode{ "bypass" };
+        std::string codec{ "idle" };
+        bool secure{ false };
+        bool clockSynced{ false };
+        int64_t clockOffsetUs{ 0 };
+        int32_t syncErrorUs{ 0 };
+    };
+    struct EngineDiagnostics
+    {
+        uint32_t coreAbiVersion{ 0 };
+        bool audioRustV3{ true };
+        bool kvmRustV3{ true };
+        bool transferRustV3{ true };
+        bool transferProtocolV3{ false };
+        uint32_t kvmPollingHz{ 0 };
+        bool peerConnected{ false };
+        int32_t peerRttUs{ -1 };
+    };
+    bool StartAcousticChirpCalibration(std::string const& outputGlobalId);
+    AcousticCalibrationPollResult PollAcousticChirpCalibration();
+    AudioSyncTelemetry GetAudioSyncTelemetry() const;
+    EngineDiagnostics GetEngineDiagnostics() const;
+
     void SwitchSource(int sourceId);
     void SwitchDdcInput(DdcProtocol::DdcInputPortSpec spec);
     void SwitchDdcInput(uint16_t inputCode) { SwitchDdcInput(DdcProtocol::DdcInputPortSpec::Standard(inputCode)); }
@@ -210,16 +276,22 @@ public:
     void ResumeFileTransfer(uint32_t slotId = 0);
     void CancelFileTransfer(uint32_t slotId = 0);
     void DismissTransferCapsule(uint32_t slotId = 0);
+    std::vector<ClipboardAndFileSync::ClipboardHistorySummary> GetClipboardHistorySummaries() const;
+    bool CopyClipboardHistoryEntry(uint32_t entryId);
+    void ClearClipboardHistory();
+    void SetClipboardHistoryChangedCallback(std::function<void()> cb);
 
     // —— 跨屏键鼠共享 (Soft KVM Symmetric v2) ——
     void StartSoftKvm();
     void ReloadSoftKvmConfig();
+    void SetSoftKvmHotkeySuspended(bool suspended);
     bool KvmEngineV3Enabled() const noexcept { return m_kvmEngineV3Enabled; }
     void SetKvmEngineV3Enabled(bool enabled);
     void SetElevatedStartupTaskEnabled(bool enabled);
     void SetInputServiceEnabled(bool enabled);
     void UpdateInputService();
     void AllowFirewallRules();
+    void RefreshSystemPermissionsAsync();
     void ToggleKvmCrossing();
     void ToggleKvmCursorLock();
     void ReclaimKvmCursor();
@@ -640,8 +712,10 @@ private:
     std::unique_ptr<DdcMonitor::Manager> m_ddcManager;
     std::unique_ptr<PeerLink::Manager> m_peerLink;
     std::unique_ptr<ClipboardAndFileSync::Manager> m_clipSync;
+    std::function<void()> m_onClipboardHistoryChanged;
     std::unique_ptr<SoftKvm::Engine> m_softKvm;
     SoftKvm::SoftKvmConfig m_softKvmConfig{};
+    bool m_softKvmHotkeySuspended{ false };
     bool m_kvmEngineV3Enabled{ true };
 
     // —— 方案 #1 实屏校准会话状态（托盘线程真值 + 原子/叶子锁热路径镜像）——
@@ -791,9 +865,13 @@ private:
     bool m_inputServiceBusy{ false };
     bool m_firewallAllowed{ false };
     bool m_firewallBusy{ false };
+    std::atomic<bool> m_permissionsProbeInFlight{ false };
 
     // —— Phase 5 跨设备三栏音频混合器状态（托盘守护进程驻留）——
     std::unique_ptr<AudioMixer::AudioMixerEngine> m_audioEngine;
+    bool m_peerAudioSecureMediaActive{ false };
+    bool m_peerAudioOpusCapable{ false };
+    std::string m_calibratingAudioEndpointId;
     AudioMixer::DistributedAudioMixerState m_audioState{};
     AudioMixer::AudioCatalogSyncPacket m_localAudioCatalog{};
     std::map<std::string, AudioMixer::AudioCatalogSyncPacket> m_remoteAudioCatalogs;
