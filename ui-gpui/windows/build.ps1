@@ -171,7 +171,7 @@ try {
 
     $log = Join-Path $objDir 'rustc.txt'
     $messages = Join-Path $objDir 'cargo.jsonl'
-    $rustcArgs = @('rustc', '--message-format=json-render-diagnostics', '--lib', '--release', '--locked', '--target', $target, '--', '--print', 'native-static-libs')
+    $rustcArgs = @('rustc', '--color=never', '--message-format=json-render-diagnostics', '--lib', '--release', '--locked', '--target', $target, '--', '--print', 'native-static-libs')
     if ($hasPinnedToolchain) {
         $buildExe = $rustupCmd.Source
         $buildArgs = @('run', '1.100.1', 'cargo') + $rustcArgs
@@ -191,7 +191,8 @@ try {
 
     $line = Get-Content -LiteralPath $log | Where-Object { $_ -match 'native-static-libs: ' } | Select-Object -Last 1
     if (-not $line) { throw "No native library list in $log" }
-    $libs = ($line -replace '^.*native-static-libs: ', '').Trim() -split '\s+'
+    $cleanLine = ($line -replace "$([char]27)\[[0-9;]*[A-Za-z]", '')
+    $libs = @(($cleanLine -replace '^.*native-static-libs:\s*', '').Trim() -split '\s+' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
 
     # native-static-libs omits Cargo's search paths. Resolve gpui.lib from this build.
     $search = @()

@@ -1,7 +1,13 @@
 // Production GPUI Win32 host (`MiDisplayUI.exe`) + G2 smoke harness compatibility.
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
+#ifndef UNICODE
 #define UNICODE
+#endif
+#ifndef _UNICODE
 #define _UNICODE
+#endif
 #include "../probe.h"
 #include "ipc_protocol.hpp"
 #include "native_dialogs_win32.hpp"
