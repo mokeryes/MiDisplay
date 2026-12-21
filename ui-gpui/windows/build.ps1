@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 $oldTarget = $env:CARGO_TARGET_DIR
 Push-Location "$PSScriptRoot/.."
 try {
-    $dir = [IO.Path]::GetFullPath("$PWD/../build/g1-windows")
+    $dir = [IO.Path]::GetFullPath("$PWD/../build/g2-windows")
     New-Item -ItemType Directory -Force $dir | Out-Null
     $env:CARGO_TARGET_DIR = "$dir/target"
     $target = 'x86_64-pc-windows-msvc'
@@ -22,10 +22,10 @@ try {
     if (!$line) { throw "No native library list in $log" }
     $libs = ($line -replace '^.*native-static-libs: ', '').Trim() -split '\s+'
     $lib = "$dir/target/$target/release/midisplay_gpui.lib"
-    & cl.exe @flags windows/host.cpp "/Fo$dir/host.obj" "/Fe$dir/G1.exe" /link /MACHINE:X64 $lib @libs user32.lib psapi.lib
-    if ($LASTEXITCODE) { throw 'G1 host link failed' }
+    & cl.exe @flags windows/host.cpp "/Fo$dir/host.obj" "/Fe$dir/G2.exe" /link /MACHINE:X64 $lib @libs user32.lib psapi.lib shell32.lib advapi32.lib
+    if ($LASTEXITCODE) { throw 'G2 host link failed' }
     if ($Smoke) {
-        & "$dir/G1.exe" --smoke
+        & "$dir/G2.exe" --smoke
         if ($LASTEXITCODE) { throw "Dual-screen smoke failed ($LASTEXITCODE)" }
     }
 } finally {

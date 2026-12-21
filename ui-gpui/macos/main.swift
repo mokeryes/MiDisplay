@@ -4,7 +4,7 @@ import AppKit
 let start = DispatchTime.now().uptimeNanoseconds
 func log(_ text: String) {
   FileHandle.standardError.write(
-    Data("G1 \((DispatchTime.now().uptimeNanoseconds-start)/1000)us \(text)\n".utf8))
+    Data("G2 \((DispatchTime.now().uptimeNanoseconds-start)/1000)us \(text)\n".utf8))
 }
 func send(_ command: UInt32, _ argument: UInt32 = 0) {
   if !md_request(command, argument) { log("rejected \(command)") }
@@ -13,8 +13,13 @@ func later(_ delay: Double, _ f: @escaping () -> Void) {
   DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: f)
 }
 let mode = CommandLine.arguments.dropFirst().first ?? "--manual"
-let automatic = mode != "--manual"
-guard ["--manual", "--bench", "--cold", "--smoke", "--idle", "--cycles"].contains(mode) else {
+let automatic = mode != "--manual" && mode != "--showcase" && mode != "--exercise"
+guard
+  [
+    "--manual", "--showcase", "--exercise", "--bench", "--cold", "--smoke", "--idle", "--cycles",
+    "--gallery",
+  ].contains(mode)
+else {
   exit(2)
 }
 final class Host: NSObject {
@@ -38,14 +43,112 @@ final class Host: NSObject {
     if !ok { failures += 1 }
     log("\(ok ? "pass" : "FAIL") \(label)")
   }
+  let prefs = UserDefaults.standard
+  func updateIcon(_ value: UInt32) {
+    let states = ["在线", "传输中", "已暂停", "跨屏控制", "已锁定"]
+    let names = ["display", "arrow.down.circle", "pause.circle", "arrow.left.and.right", "lock"]
+    let i = Int(value)
+    guard states.indices.contains(i), let b = status?.button else { return }
+    b.title = " G2"
+    b.imagePosition = .imageLeft
+    b.image = NSImage(systemSymbolName: names[i], accessibilityDescription: states[i])
+    b.toolTip = "MiDisplay G2 · 模拟设备 · " + states[i]
+  }
+  func entry(_ label: String, _ selector: Selector, _ key: String = "", tag: Int = 0) -> NSMenuItem
+  {
+    let i = NSMenuItem(title: label, action: selector, keyEquivalent: key)
+    i.target = self
+    i.tag = tag
+    return i
+  }
+  @objc func route(_ sender: NSMenuItem) {
+    outside()
+    send(12, UInt32(sender.tag))
+    send(2)
+  }
+  @objc func quitPreview() { send(6) }
+  @objc func fallback() {
+    let url = URL(fileURLWithPath: "/Applications/MiDisplay.app")
+    if NSWorkspace.shared.runningApplications.contains(where: { $0.bundleURL == url }) {
+      send(6)
+      return
+    }
+    NSWorkspace.shared.openApplication(at: url, configuration: .init()) { app, error in
+      DispatchQueue.main.async { if app != nil { send(6) } else { NSSound.beep() } }
+    }
+  }
+  func contextMenu() -> NSMenu {
+    let menu = NSMenu(title: "MiDisplay G2")
+    menu.autoenablesItems = false
+    menu.addItem(entry("快捷面板", #selector(toggle), "1"))
+    menu.addItem(entry("控制中心", #selector(route(_:)), ","))
+    menu.addItem(entry("外观与主题", #selector(route(_:)), tag: 8))
+    menu.addItem(entry("关于 MiDisplay", #selector(route(_:)), tag: 11))
+    menu.addItem(.separator())
+    menu.addItem(entry("返回已安装版本", #selector(fallback)))
+    menu.addItem(entry("退出 MiDisplay G2", #selector(quitPreview), "q"))
+    return menu
+  }
+  @objc func editAction(_ sender: NSMenuItem) {
+    let actions = ["copy:", "paste:", "selectAll:"]
+    NSApp.keyWindow?.firstResponder?.tryToPerform(Selector(actions[sender.tag]), with: sender)
+  }
+  @objc func closeCurrent() {
+    if panel?.isKeyWindow == true { outside() } else { center?.performClose(nil) }
+  }
+  @objc func minimizeCenter() { center?.performMiniaturize(nil) }
+  func configureMenu() {
+    // Untargeted menu items can reenter GPUI's menu validator with no registered action.
+
+    let bar = NSMenu()
+    bar.autoenablesItems = false
+    let appItem = NSMenuItem()
+    bar.addItem(appItem)
+    appItem.submenu = contextMenu()
+    let edit = NSMenu(title: "编辑")
+    edit.autoenablesItems = false
+    for (tag, pair) in [("复制", "c"), ("粘贴", "v"), ("全选", "a")].enumerated() {
+      edit.addItem(entry(pair.0, #selector(editAction(_:)), pair.1, tag: tag))
+    }
+    let editItem = NSMenuItem()
+    bar.addItem(editItem)
+    editItem.submenu = edit
+    let windows = NSMenu(title: "窗口")
+    windows.autoenablesItems = false
+    windows.addItem(entry("最小化", #selector(minimizeCenter), "m"))
+    windows.addItem(entry("关闭", #selector(closeCurrent), "w"))
+    let item = NSMenuItem()
+    bar.addItem(item)
+    item.submenu = windows
+    NSApp.mainMenu = bar
+
+  }
+  @objc func clickStatus() {
+    if let e = NSApp.currentEvent, e.type == .rightMouseUp || e.modifierFlags.contains(.control) {
+      outside()
+      if let b = status?.button {
+        contextMenu().popUp(positioning: nil, at: NSPoint(x: 0, y: b.bounds.maxY), in: b)
+      }
+    } else {
+      toggle()
+    }
+  }
   func startHost(_ count: Int) {
     expected = count
     if !automatic || mode == "--smoke" || mode == "--idle" {
       let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
       status = item
-      item.button?.title = "G1"
+      updateIcon(1)
+      if !automatic {
+        if let url = Bundle.main.url(forResource: "AppLogo-Mac", withExtension: "png") {
+          NSApp.applicationIconImage = NSImage(contentsOf: url)
+        }
+        configureMenu()
+        if let v = prefs.object(forKey: "appearance-v1") as? NSNumber { send(13, v.uint32Value) }
+      }
+      item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
       item.button?.target = self
-      item.button?.action = #selector(toggle)
+      item.button?.action = #selector(clickStatus)
       if !automatic,
         let m = NSEvent.addGlobalMonitorForEvents(
           matching: [.leftMouseDown, .rightMouseDown],
@@ -60,6 +163,10 @@ final class Host: NSObject {
         handler: { [weak self] e in
           guard let self else { return e }
           if e.type == .keyDown {
+            if e.modifierFlags.contains(.command) && e.charactersIgnoringModifiers == "1" {
+              self.toggle()
+              return nil
+            }
             if e.keyCode == 53 {
               self.outside()
               send(9)
@@ -89,7 +196,7 @@ final class Host: NSObject {
       send(1)
       return
     }
-    send(mode == "--smoke" ? 2 : 1)
+    send(["--smoke", "--gallery", "--showcase", "--exercise"].contains(mode) ? 2 : 1)
   }
   @objc func suspend() {
     hudToken += 1
@@ -114,7 +221,7 @@ final class Host: NSObject {
     case 1:
       panel = win
       if let safe = win.screen?.visibleFrame {
-        win.setContentSize(NSSize(width: min(388, safe.width), height: min(620, safe.height)))
+        win.setContentSize(NSSize(width: min(388, safe.width), height: min(620, safe.height - 4)))
       }
       if let button = status?.button, let anchor = button.window, let screen = anchor.screen {
         let r = anchor.convertToScreen(button.convert(button.bounds, to: nil))
@@ -124,7 +231,16 @@ final class Host: NSObject {
             x: max(safe.minX, min(safe.maxX - win.frame.width, r.midX - win.frame.width / 2)),
             y: safe.maxY - 4))
       }
-    case 2: center = win
+    case 2:
+      center = win
+      win.minSize = NSSize(width: 962, height: 570)
+      if !automatic {
+        outside()
+        NSApp.setActivationPolicy(.regular)
+        win.titlebarAppearsTransparent = true
+        win.titleVisibility = .hidden
+        if win.isMiniaturized { win.deminiaturize(nil) }
+      }
     case 3:
       hud = win
       win.ignoresMouseEvents = true
@@ -143,17 +259,75 @@ final class Host: NSObject {
       if !automatic { later(10) { [weak win] in if win?.isVisible == true { send(9) } } }
     default: break
     }
-    if !automatic && role == 2 {
+    if !automatic && (role == 2 || role == 1) {
       NSApp.activate(ignoringOtherApps: true)
       win.makeKeyAndOrderFront(nil)
-    } else if mode != "--bench" && mode != "--cold" && mode != "--cycles" {
+    } else if mode != "--bench" && mode != "--cold" && mode != "--cycles" && mode != "--gallery" {
       win.orderFrontRegardless()
     }
     log(
       "window=\(role) size=\(win.frame.size) scale=\(win.backingScaleFactor) visible=\(win.isVisible) key=\(win.isKeyWindow) passthrough=\(win.ignoresMouseEvents)"
     )
   }
+  func capture() {
+    let n = UInt32(loops)
+    if n == 5 { send(15) }
+    send(12, n % 12)
+    send(14, n % 3)
+    send(13, 60 | (15 << 9) | ((n % 4) << 7))
+    later(0.18) { send(10, n + 1) }
+  }
+  var activeTab: UInt32 = 0
+  func testKey(_ key: String, _ code: UInt16) {
+    guard let panel else { return }
+    for kind in [NSEvent.EventType.keyDown, .keyUp] {
+      if let e = NSEvent.keyEvent(
+        with: kind, location: .zero, modifierFlags: [],
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+        context: nil, characters: key, charactersIgnoringModifiers: key, isARepeat: false,
+        keyCode: code)
+      {
+        panel.sendEvent(e)
+      }
+    }
+  }
   func groupReady(_ role: UInt32) {
+    if mode == "--showcase" && role == 2 && loops == 0 {
+      loops += 1
+      log("showcase ready")
+    }
+    if mode == "--exercise" {
+      later(0.25) { [self] in
+        if role == 2 {
+          check(center?.isVisible == true, "center visible")
+          check(NSApp.mainMenu?.items.count ?? 0 >= 3, "application menu")
+          check(status?.button?.toolTip?.contains("传输中") == true, "status label")
+          status?.button?.performClick(nil)
+        } else {
+          check(panel?.isVisible == true, "status opens panel")
+          check(panel?.isKeyWindow == true, "panel accepts keyboard")
+          testKey("\t", 48)
+          later(0.08) { [self] in testKey("\t", 48) }
+          later(0.16) { [self] in testKey("\r", 36) }
+          later(0.32) { [self] in
+            check(activeTab == 1, "keyboard selects collaboration")
+            let saved = center
+            route(contextMenu().items[2])
+            later(0.35) { [self] in
+              check(
+                center === saved && center?.isVisible == true && panel?.isVisible != true,
+                "menu route reuses center")
+              send(6)
+            }
+          }
+        }
+      }
+      return
+    }
+    if mode == "--gallery" {
+      if role == 2 { send(1) } else { capture() }
+      return
+    }
     if mode == "--idle" {
       send(7)
       later(0.25) { log("hidden begin") }
@@ -249,7 +423,16 @@ final class Host: NSObject {
           send(6)
         }
       }
+    case 106:
+      if !automatic { prefs.set(Int(value), forKey: "appearance-v1") }
+    case 107: updateIcon(value)
+    case 108: activeTab = value
     case 103:
+      if mode == "--gallery" {
+        loops += 1
+        if loops < 12 { capture() } else { send(6) }
+        return
+      }
       send(9)
       send(7)
       later(1.65) { [self] in
@@ -280,7 +463,7 @@ func bridge(_ event: UInt32, _ raw: UInt, _ value: UInt32) {
 }
 
 log("start \(mode)")
-if automatic {
+if automatic || mode == "--exercise" {
   later(mode == "--idle" ? 605 : 40) {
     host.check(false, "watchdog")
     send(6)

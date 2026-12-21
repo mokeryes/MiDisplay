@@ -1,14 +1,14 @@
 ﻿基线编号,原能力,主验收阶段,拟迁移位置,处理建议,Mac 旧行为与入口 @41f2883,Windows 旧行为与入口 @41f2883,回归线索，冲突按新计划裁决,Mac 状态,Windows 状态,证据或差异说明
-E01,呼出与收起,G2,桌面外壳与快捷面板,按定稿迁移并复测旧行为,点击菜单栏图标，点外部收起 〔macos/Sources/App/MenuBarController.swift#L224〕,托盘左键或键盘激活，双击去重 〔windows/TrayIcon.cpp#L568〕,菜单条代替系统图标，补键盘激活、双击去重与外点收起,未执行,未执行,
-E02,右键菜单,G2,桌面外壳与快捷面板,按定稿迁移并复测旧行为,右键或 Control 点按，与主面板原位切换 〔macos/Sources/App/MenuBarController.swift#L242〕,右键菜单及原生菜单路径 〔windows/TrayIcon.cpp#L593〕,右键缺恢复跨屏和校准完成，按会话切换动作,未执行,未执行,
-E03,常驻状态,G2,桌面外壳与快捷面板,按定稿迁移并复测旧行为,图标及提示反映传输、暂停、跨屏与锁定 〔macos/Sources/App/MenuBarController.swift#L128〕,图标反映在线、传输和跨屏，箭头闪烁 〔windows/TrayIcon.cpp#L287〕,固定图标，补在线、传输、暂停和锁定状态,未执行,未执行,
-E04,独立主窗口与应用菜单,G2,桌面外壳与快捷面板,保留能力，按定稿重新安排入口,Dock 重开、显示主窗口、编辑、窗口、关于等命令 〔macos/Sources/App/MonitorSwitchApp.swift#L101〕,旧表未列，需复核,顶部按钮不覆盖 Dock 重开及应用菜单,未执行,未执行,
+E01,呼出与收起,G2,桌面外壳与快捷面板,按定稿迁移并复测旧行为,点击菜单栏图标，点外部收起 〔macos/Sources/App/MenuBarController.swift#L224〕,托盘左键或键盘激活，双击去重 〔windows/TrayIcon.cpp#L568〕,菜单条代替系统图标，补键盘激活、双击去重与外点收起,样件部分验证,受阻,docs/gpui/G2.md
+E02,右键菜单,G2,桌面外壳与快捷面板,按定稿迁移并复测旧行为,右键或 Control 点按，与主面板原位切换 〔macos/Sources/App/MenuBarController.swift#L242〕,右键菜单及原生菜单路径 〔windows/TrayIcon.cpp#L593〕,右键缺恢复跨屏和校准完成，按会话切换动作,样件部分验证,受阻,docs/gpui/G2.md
+E03,常驻状态,G2,桌面外壳与快捷面板,按定稿迁移并复测旧行为,图标及提示反映传输、暂停、跨屏与锁定 〔macos/Sources/App/MenuBarController.swift#L128〕,图标反映在线、传输和跨屏，箭头闪烁 〔windows/TrayIcon.cpp#L287〕,固定图标，补在线、传输、暂停和锁定状态,样件部分验证,受阻,docs/gpui/G2.md
+E04,独立主窗口与应用菜单,G2,桌面外壳与快捷面板,保留能力，按定稿重新安排入口,Dock 重开、显示主窗口、编辑、窗口、关于等命令 〔macos/Sources/App/MonitorSwitchApp.swift#L101〕,旧表未列，需复核,顶部按钮不覆盖 Dock 重开及应用菜单,样件部分验证,受阻,docs/gpui/G2.md
 E05,主面板头部,G3,快捷面板与屏幕管理,保留能力，按定稿重新安排入口,当前屏、数量、连接信息、测速刷新、设置 〔macos/Sources/App/PanelContent.swift#L207〕,标题、连接摘要、测速刷新、设置 〔windows/MainWindow.cpp#L584〕,三标签固定，设置在左下、退出在右下，刷新与连接详情移至控制中心,未执行,未执行,
 E06,无外接屏,G3,快捷面板与屏幕管理,按定稿迁移并复测旧行为,显示设置、权限引导入口 〔macos/Sources/App/PanelContent.swift#L1040〕,空态卡、打开设置 〔windows/MainWindow.cpp#L662〕,固定三屏，补无外屏、全离线及权限恢复,未执行,未执行,
-E07,面板模块开关,G2,桌面外壳与快捷面板,保留能力，按定稿重新安排入口,画面与控光、音频路由、屏幕开关、显示拓扑 〔macos/Sources/App/MenuBarController.swift#L761〕,画面与控光、物理屏幕对应、音频路由 〔windows/ContextMenuWindow.cpp#L374〕,Windows 复用屏幕开关文案，按实际物理屏对应能力分流,未执行,未执行,
+E07,面板模块开关,G2,桌面外壳与快捷面板,保留能力，按定稿重新安排入口,画面与控光、音频路由、屏幕开关、显示拓扑 〔macos/Sources/App/MenuBarController.swift#L761〕,画面与控光、物理屏幕对应、音频路由 〔windows/ContextMenuWindow.cpp#L374〕,Windows 复用屏幕开关文案，按实际物理屏对应能力分流,样件部分验证,受阻,docs/gpui/G2.md
 E08,设置导航,G3,快捷面板与屏幕管理,按定稿迁移并复测旧行为,四页签，按指定页打开 〔macos/Sources/App/SettingsView.swift#L5〕,四页签，支持协同与音频直达 〔windows/SettingsWindow.cpp#L637〕,12 个页键加分段，补全 15 个可寻址目标和来源,未执行,未执行,
-E09,面板尺寸与定位,G2,桌面外壳与快捷面板,按定稿迁移并复测旧行为,按可用高度滚动，弹窗跟随菜单栏 〔macos/Sources/App/MenuBarController.swift#L606〕,高度上限、缩放与锚点定位 〔windows/MainWindow.cpp#L4141〕,需验证真实工作区边界、锚点和混合 DPI,未执行,未执行,
-E10,退出和恢复,G2,桌面外壳与快捷面板,按定稿迁移并复测旧行为,退出前恢复屏幕与色彩曲线 〔macos/Sources/App/MonitorSwitchApp.swift#L53〕,退出命令和托盘宿主清理，另有崩溃恢复路径 〔windows/TrayHost.cpp#L167〕,退出直接改模拟电源，验证软关闭与色彩曲线实际恢复,未执行,未执行,
+E09,面板尺寸与定位,G2,桌面外壳与快捷面板,按定稿迁移并复测旧行为,按可用高度滚动，弹窗跟随菜单栏 〔macos/Sources/App/MenuBarController.swift#L606〕,高度上限、缩放与锚点定位 〔windows/MainWindow.cpp#L4141〕,需验证真实工作区边界、锚点和混合 DPI,样件部分验证,受阻,docs/gpui/G2.md
+E10,退出和恢复,G2,桌面外壳与快捷面板,按定稿迁移并复测旧行为,退出前恢复屏幕与色彩曲线 〔macos/Sources/App/MonitorSwitchApp.swift#L53〕,退出命令和托盘宿主清理，另有崩溃恢复路径 〔windows/TrayHost.cpp#L167〕,退出直接改模拟电源，验证软关闭与色彩曲线实际恢复,样件部分验证,受阻,docs/gpui/G2.md
 D01,选择显示器,G3,快捷面板与屏幕管理,按定稿迁移并复测旧行为,智能屏、普通外接屏与内置屏分支 〔macos/Sources/App/PanelContent.swift#L296〕,外接屏切换，内置亮度独立显示 〔windows/MainWindow.cpp#L2098〕,三个固定下标改为稳定屏幕身份，保留系统能力分支,未执行,未执行,
 D02,内置屏亮度,G3,快捷面板与屏幕管理,按定稿迁移并复测旧行为,原生亮度滑块 〔macos/Sources/App/PanelContent.swift#L1865〕,WMI 亮度卡，设置列表内置行只读 〔windows/MainWindow.cpp#L384〕,用内置样例替代原生亮度与 WMI，复核 Windows 只读列表,未执行,未执行,
 D03,外接亮度与背光,G3,快捷面板与屏幕管理,按定稿迁移并复测旧行为,智能屏背光及普通屏硬件或软件亮度 〔macos/Sources/App/PanelContent.swift#L1215〕,按控制通道显示背光、亮度与软件标记 〔windows/MainWindow.cpp#L2054〕,数值立即生效，补通道、失败、拔屏及迟到回报,未执行,未执行,

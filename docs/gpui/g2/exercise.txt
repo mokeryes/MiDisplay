@@ -1,0 +1,15 @@
+G2 65us start --exercise
+G2 214628us ready displays=2 main=true
+draw role=2 index=0 scale=2 cpu_us=56295
+G2 284312us window=2 size=(1110.0, 776.0) scale=2.0 visible=true key=false passthrough=false
+G2 538925us pass center visible
+G2 538946us pass application menu
+G2 538985us pass status label
+draw role=1 index=0 scale=2 cpu_us=24766
+G2 671749us window=1 size=(388.0, 620.0) scale=2.0 visible=true key=true passthrough=false
+G2 933584us pass status opens panel
+G2 933597us pass panel accepts keyboard
+G2 1271081us pass keyboard selects collaboration
+G2 1279131us window=2 size=(1110.0, 776.0) scale=2.0 visible=true key=true passthrough=false
+G2 1636031us pass menu route reuses center
+G2 1638888us quit failures=0

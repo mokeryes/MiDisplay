@@ -1,6 +1,6 @@
-# MiDisplay GPUI G1
+# MiDisplay GPUI G2
 
-独立技术样件。现装软件继续运行，G1 的退出按钮只结束样件。参阅 [G1 验收记录](../docs/gpui/G1.md)。
+独立技术样件。现装软件继续运行，G2 的退出按钮只结束样件。参阅 [G2 验收记录](../docs/gpui/G2.md)。
 
 ## Mac 开发与测试
 
@@ -15,7 +15,7 @@ ui-gpui/macos/build.sh
 ui-gpui/macos/launch.sh --gpui
 ```
 
-菜单栏 G1 呼出和收起面板。可从面板打开控制中心、亮度浮层和标尺。手动标尺覆盖屏幕，可拖动验证定位，点击退出或等待 10 秒即可收起。退出样件后 `ui-gpui/macos/launch.sh --native` 选择已安装的 MiDisplay。默认路径也是原生应用。
+菜单栏 G2 呼出和收起面板。可从面板打开控制中心、亮度浮层和标尺。手动标尺覆盖屏幕，可拖动验证定位，点击退出或等待 10 秒即可收起。退出样件后 `ui-gpui/macos/launch.sh --native` 选择已安装的 MiDisplay。默认路径也是原生应用。
 
 在双屏桌面执行以下命令。冒烟测试会短暂显示测试窗口，只截取样件内容。可加 `--idle` 观察 10 分钟。构建与 verify.py 同时使用 `--stage` 可将包输出到 build/stage，避免改动正在采样的包。
 
@@ -35,7 +35,7 @@ cargo test --release --locked --target aarch64-apple-darwin --lib --features sna
 
 ## Windows x64
 
-在安装 Windows SDK、fxc.exe、MSVC 和 rustup 的 VS x64 Developer PowerShell 执行。两块屏幕需处于扩展模式，测试期间保持前台窗口不变。脚本在 build/g1-windows 构建独立程序，不修改生产托盘。去掉 -Smoke 仍会编译并运行协议测试。
+在安装 Windows SDK、fxc.exe、MSVC 和 rustup 的 VS x64 Developer PowerShell 执行。两块屏幕需处于扩展模式，测试期间保持前台窗口不变。脚本在 build/g2-windows 构建独立程序，不修改生产托盘。去掉 -Smoke 仍会编译并运行协议测试。
 
 ```powershell
 rustup toolchain install 1.100.1 --profile minimal --target x86_64-pc-windows-msvc
@@ -43,3 +43,5 @@ rustup toolchain install 1.100.1 --profile minimal --target x86_64-pc-windows-ms
 ```
 
 验收时记录两次 UI 会话的 PID、各窗客户区和 DPI、颜色与透明效果、HUD 点击透传、标尺覆盖、驻留内存和退出状态。若任一会话报错或合计超标，保留原生入口，记录诊断。跨平台 Rust 检查无法验证 Windows 图形运行时。
+
+G2 的 --showcase 参数从桌面概览打开。菜单栏左键或应用内 ⌘1 切换快捷面板，右键或 Control 点按打开预览菜单。Tab 与 Shift + Tab 移动焦点，空格或回车执行。状态菜单可返回现装版本。verify.py 还会生成 24 张渲染图，并在本进程窗口中执行按键测试。Windows 在编译后运行 build/g2-windows/G2.exe --preview 可进入独立托盘试验，退出后继续使用现装版本。

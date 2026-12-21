@@ -7,8 +7,8 @@ import time
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[2]
-binary = root / "build/MiDisplay-G1.app/Contents/MacOS/MiDisplay-G1"
-log = root / "build/g1-measure.log"
+binary = root / "build/MiDisplay-G2.app/Contents/MacOS/MiDisplay-G2"
+log = root / "build/g2-measure.log"
 def run(mode, output):
     start = time.perf_counter_ns()
     samples = []
@@ -20,7 +20,7 @@ def run(mode, output):
             if match:
                 samples.append((end-start)/1e6 if mode=="--cold" else int(match[1])/1000)
         if p.wait() or len(samples)!=(1 if mode=="--cold" else 100):
-            raise RuntimeError("probe failed, see build/g1-measure.log")
+            raise RuntimeError("probe failed, see build/g2-measure.log")
     return samples
 
 def summary(times):

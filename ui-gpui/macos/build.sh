@@ -19,14 +19,15 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 codesign -d --extract-certificates="$tmp/cert" "$base" 2>/dev/null
 identity=$(shasum -a 1 "$tmp/cert0" | awk '{print $1}')
-app="$tmp/MiDisplay-G1.app"
-mkdir -p "$app/Contents/MacOS"
+app="$tmp/MiDisplay-G2.app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp assets/AppLogo-Mac.png "$app/Contents/Resources/AppLogo-Mac.png"
 cat >"$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>com.midisplay.app.g1</string>
-<key>CFBundleName</key><string>MiDisplay G1</string>
-<key>CFBundleExecutable</key><string>MiDisplay-G1</string>
+<key>CFBundleIdentifier</key><string>com.midisplay.app.g2</string>
+<key>CFBundleName</key><string>MiDisplay G2</string>
+<key>CFBundleExecutable</key><string>MiDisplay-G2</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
@@ -35,24 +36,24 @@ cat >"$app/Contents/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 cargo build --locked --lib --release --features snapshots --target aarch64-apple-darwin
-bin="$app/Contents/MacOS/MiDisplay-G1"
+bin="$app/Contents/MacOS/MiDisplay-G2"
 swiftc -O -swift-version 5 -target arm64-apple-macos13.0 -import-objc-header probe.h macos/main.swift \
  "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/libmidisplay_gpui.a" \
  -framework ApplicationServices -framework CoreVideo -framework Carbon -framework AppKit \
  -framework CoreText -framework Security -framework UserNotifications -framework QuartzCore \
  -framework CoreGraphics -framework UniformTypeIdentifiers -framework Metal -liconv -o "$bin"
 [[ $(lipo -archs "$bin") == arm64 ]]
-codesign --force --sign "$identity" -r="${dr/com.midisplay.app/com.midisplay.app.g1}" "$app"
+codesign --force --sign "$identity" -r="${dr/com.midisplay.app/com.midisplay.app.g2}" "$app"
 codesign --verify --deep --strict "$app"
 req=$(codesign -dr - "$app" 2>&1)
-[[ "$req" != *cdhash* && "$req" == *com.midisplay.app.g1* ]]
+[[ "$req" != *cdhash* && "$req" == *com.midisplay.app.g2* ]]
 if [[ "${1:-}" == --stage ]]; then
   out="$out/stage"
   mkdir -p "$out"
 fi
-dest="$out/MiDisplay-G1.app"
-if pgrep -f "^$dest/Contents/MacOS/MiDisplay-G1( |$)" >/dev/null; then
-  echo "Close the running G1 probe before replacing it." >&2
+dest="$out/MiDisplay-G2.app"
+if pgrep -f "^$dest/Contents/MacOS/MiDisplay-G2( |$)" >/dev/null; then
+  echo "Close the running G2 probe before replacing it." >&2
   exit 1
 fi
 ditto "$app" "$dest"

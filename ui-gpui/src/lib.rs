@@ -1,8 +1,26 @@
-//! G1 only. Host commands cross a bounded queue and never reenter GPUI.
+//! G2 preview. Host commands cross a bounded queue and never reenter GPUI.
 use gpui::{prelude::*, *};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{sync::OnceLock, time::Instant};
+mod center;
+mod icons;
+mod kit;
+mod model;
+mod panel;
 mod scene;
+use model::{Action, Model};
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Message {
+    Host(u32, u32),
+    Ui(Action),
+}
+fn dispatch(a: Action) {
+    if let Action::Window(code) = a {
+        md_request(code, 0);
+    } else if let Some(tx) = TX.get() {
+        let _ = tx.try_send(Message::Ui(a));
+    }
+}
 use scene::Surface;
 
 pub const PANEL: u32 = 1;
@@ -17,14 +35,14 @@ const HIDE_RULERS: u32 = 9;
 const SNAPSHOT: u32 = 10;
 const BRIGHTNESS: u32 = 11;
 type Event = extern "C" fn(u32, usize, u32);
-static TX: OnceLock<async_channel::Sender<(u32, u32)>> = OnceLock::new();
+static TX: OnceLock<async_channel::Sender<Message>> = OnceLock::new();
 
 #[unsafe(no_mangle)]
 pub extern "C" fn md_request(code: u32, value: u32) -> bool {
-    (1..=11).contains(&code)
+    (1..=15).contains(&code)
         && TX
             .get()
-            .is_some_and(|tx| tx.try_send((code, value)).is_ok())
+            .is_some_and(|tx| tx.try_send(Message::Host(code, value)).is_ok())
 }
 
 fn native(window: &Window) -> usize {
@@ -50,22 +68,29 @@ fn close_matching(windows: &mut Vec<Opened>, role: u32, cx: &mut App) {
 }
 
 #[cfg(feature = "snapshots")]
-fn snapshot(windows: &[Opened], cx: &mut App) {
-    let Some(path) = std::env::var_os("MIDISPLAY_G1_SNAPSHOTS") else {
+fn snapshot(index: u32, windows: &[Opened], cx: &mut App) {
+    let Some(path) = std::env::var_os("MIDISPLAY_G2_SNAPSHOTS") else {
         return;
     };
     for (i, w) in windows.iter().enumerate() {
-        let file = std::path::Path::new(&path).join(format!("{}-{}.png", w.role, i));
-        let _ = w
-            .handle
-            .update(cx, |_, win, _| match win.render_to_image() {
+        let prefix = if index == 0 {
+            String::new()
+        } else {
+            format!("{index}-")
+        };
+        let file = std::path::Path::new(&path).join(format!("{prefix}{}-{}.png", w.role, i));
+        let _ = cx.update_window(w.handle.into(), |_, win, cx| {
+            win.refresh();
+            win.draw(cx).clear(cx);
+            match win.render_to_image() {
                 Ok(img) => {
                     if let Err(e) = img.save(file) {
                         eprintln!("capture {e}")
                     }
                 }
                 Err(e) => eprintln!("render_to_image {e}"),
-            });
+            }
+        });
     }
 }
 
@@ -87,8 +112,8 @@ fn options(role: u32, display: &dyn PlatformDisplay) -> WindowOptions {
         _ => Bounds::centered_at(
             safe.center(),
             size(
-                px(760.).min(safe.size.width),
-                px(480.).min(safe.size.height),
+                px(1110.).min(safe.size.width),
+                px(744.).min(safe.size.height),
             ),
         ),
     };
@@ -133,6 +158,17 @@ pub extern "C" fn md_run(callback: Event) {
         md_request(CENTER, 0);
     });
     app.run(move |cx| {
+        cx.intercept_keystrokes(|e, w, cx| {
+            if e.keystroke.key == "tab" {
+                if e.keystroke.modifiers.shift {
+                    w.focus_prev(cx)
+                } else {
+                    w.focus_next(cx)
+                }
+                cx.stop_propagation()
+            }
+        })
+        .detach();
         cx.on_app_quit(move |_| {
             callback(101, 0, 0);
             async {}
@@ -145,8 +181,42 @@ pub extern "C" fn md_run(callback: Event) {
         .detach();
         cx.spawn(async move |cx| {
             let mut windows: Vec<Opened> = vec![];
-            let mut brightness = 72;
-            while let Ok((cmd, arg)) = rx.recv().await {
+            let mut model = Model::default();
+            while let Ok(msg) = rx.recv().await {
+                let cmd = match msg {
+                    Message::Host(code, _) if code < BRIGHTNESS => code,
+                    _ => {
+                        let a = match msg {
+                            Message::Ui(a) => a,
+                            Message::Host(BRIGHTNESS, v) => Action::Light(v),
+                            Message::Host(12, v) => Action::Page(v as usize),
+                            Message::Host(13, v) => Action::Restore(v),
+                            Message::Host(14, v) => Action::Tab(v as usize),
+                            Message::Host(15, _) => Action::Dial,
+                            _ => continue,
+                        };
+                        let old = model;
+                        model.apply(a);
+                        if old.prefs() != model.prefs() {
+                            callback(106, 0, model.prefs());
+                        }
+                        if old.tab != model.tab {
+                            callback(108, 0, model.tab as u32);
+                        }
+                        if old.status != model.status {
+                            callback(107, 0, model.status as u32);
+                        }
+                        cx.update(|cx| {
+                            for item in &windows {
+                                let _ = item.handle.update(cx, |s, _, cx| {
+                                    s.model = model;
+                                    cx.notify()
+                                });
+                            }
+                        });
+                        continue;
+                    }
+                };
                 let start = Instant::now();
                 if cmd == QUIT {
                     cx.update(|cx| {
@@ -157,20 +227,10 @@ pub extern "C" fn md_run(callback: Event) {
                 }
                 if cmd == SNAPSHOT {
                     #[cfg(feature = "snapshots")]
-                    cx.update(|cx| snapshot(&windows, cx));
+                    if let Message::Host(_, index) = msg {
+                        cx.update(|cx| snapshot(index, &windows, cx));
+                    }
                     callback(103, 0, 0);
-                    continue;
-                }
-                if cmd == BRIGHTNESS {
-                    brightness = arg.min(100);
-                    cx.update(|cx| {
-                        for item in &windows {
-                            let _ = item.handle.update(cx, |s, _, cx| {
-                                s.light = brightness;
-                                cx.notify()
-                            });
-                        }
-                    });
                     continue;
                 }
                 let role = match cmd {
@@ -209,12 +269,12 @@ pub extern "C" fn md_run(callback: Event) {
                     let result = cx
                         .open_window(opts, move |w, cx| {
                             if role == CENTER {
-                                w.set_window_title("MiDisplay · GPUI G1");
+                                w.set_window_title("MiDisplay · GPUI G2");
                             }
                             cx.new(|_| Surface {
                                 role,
                                 index,
-                                light: brightness,
+                                model,
                                 offset: 0.,
                             })
                         })
@@ -249,7 +309,7 @@ pub extern "C" fn md_run(callback: Event) {
 
 #[cfg(test)]
 mod tests {
-    use super::{BRIGHTNESS, CLEAR, PANEL, QUIT, TX, md_request};
+    use super::{BRIGHTNESS, CLEAR, Message, PANEL, QUIT, TX, md_request};
 
     #[test]
     fn abi_rejects_early_calls_invalid_commands_and_backpressure() {
@@ -257,12 +317,12 @@ mod tests {
         let (tx, rx) = async_channel::bounded(1);
         TX.set(tx).unwrap();
         assert!(!md_request(0, 0));
-        assert!(!md_request(12, 0));
+        assert!(!md_request(16, 0));
         assert!(md_request(BRIGHTNESS, 63));
         assert!(!md_request(PANEL, 0));
-        assert_eq!(rx.try_recv(), Ok((BRIGHTNESS, 63)));
+        assert_eq!(rx.try_recv(), Ok(Message::Host(BRIGHTNESS, 63)));
         assert!(md_request(CLEAR, 0));
-        assert_eq!(rx.try_recv(), Ok((CLEAR, 0)));
+        assert_eq!(rx.try_recv(), Ok(Message::Host(CLEAR, 0)));
         drop(rx);
         assert!(!md_request(QUIT, 0));
     }

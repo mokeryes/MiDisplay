@@ -1,4 +1,4 @@
-"""Exercise the isolated G1 bundle. Only GPUI surfaces are captured."""
+"""Exercise the isolated G2 bundle. Only GPUI surfaces are captured."""
 import argparse
 from pathlib import Path
 import os
@@ -13,11 +13,11 @@ parser.add_argument("--stage", action="store_true")
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[2]
 out = root / "build"
-app = (out / "stage" if args.stage else out) / "MiDisplay-G1.app"
-binary = app / "Contents/MacOS/MiDisplay-G1"
+app = (out / "stage" if args.stage else out) / "MiDisplay-G2.app"
+binary = app / "Contents/MacOS/MiDisplay-G2"
 sp.run(["codesign", "--verify", "--deep", "--strict", app], check=True)
 dr = sp.check_output(["codesign", "-dr", "-", app], stderr=sp.STDOUT, text=True)
-assert 'identifier "com.midisplay.app.g1"' in dr and "cdhash" not in dr
+assert 'identifier "com.midisplay.app.g2"' in dr and "cdhash" not in dr
 assert sp.check_output(["lipo", "-archs", binary], text=True).strip() == "arm64"
 
 
@@ -29,8 +29,8 @@ def sample(pid):
 
 with tempfile.TemporaryDirectory(dir=out) as temp:
     run = sp.run([binary, "--smoke"], timeout=45, check=True, text=True,
-                 env=dict(os.environ, MIDISPLAY_G1_SNAPSHOTS=temp), stderr=sp.PIPE)
-    (out / "g1-smoke.log").write_text(run.stderr)
+                 env=dict(os.environ, MIDISPLAY_G2_SNAPSHOTS=temp), stderr=sp.PIPE)
+    (out / "g2-smoke.log").write_text(run.stderr)
     print(run.stderr)
     assert "smoke failures=0" in run.stderr and "quit failures=0" in run.stderr
     assert "FAIL" not in run.stderr and "rejected" not in run.stderr
@@ -58,6 +58,25 @@ with sp.Popen([binary, "--cycles"], stderr=sp.PIPE, text=True) as process:
     assert process.wait() == 0 and len(rows) == 4
     print(*rows, sep="\n")
     (out / "cycles.txt").write_text("\n".join(rows) + "\n")
+
+with tempfile.TemporaryDirectory(dir=out) as temp:
+    gallery = sp.run([binary, "--gallery"], timeout=45, check=True, text=True,
+                     env=dict(os.environ, MIDISPLAY_G2_SNAPSHOTS=temp), stderr=sp.PIPE)
+    assert "quit failures=0" in gallery.stderr and "FAIL" not in gallery.stderr
+    dest = out / "gallery"
+    dest.mkdir(exist_ok=True)
+    for suffix in ["1-1", "2-0"]:
+        frames = [Path(temp) / f"{i}-{suffix}.png" for i in range(1, 13)]
+        assert len({path.read_bytes() for path in frames}) == 12, "stale or missing frames"
+        for path in frames:
+            path.replace(dest / path.name)
+    print("24 panel and center renders passed")
+
+exercise = sp.run([binary, "--exercise"], timeout=12, check=True, text=True, stderr=sp.PIPE)
+(out / "exercise.log").write_text(exercise.stderr)
+assert "pass keyboard selects collaboration" in exercise.stderr
+assert "pass menu route reuses center" in exercise.stderr and "quit failures=0" in exercise.stderr
+print("AppKit menu, keyboard and single-window checks passed")
 
 if args.idle:
     with (out / "idle.log").open("w") as log, sp.Popen([binary, "--idle"], stderr=log) as process:
