@@ -50,6 +50,8 @@ pub struct Snapshot {
     overflow: bool,
     ack: u64,
     result: String,
+    #[serde(default)]
+    collaboration: Option<center::collaboration::Peers>,
 }
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -95,6 +97,9 @@ pub struct State {
 thread_local! {static LIVE:RefCell<Option<State>>=const { RefCell::new(None) };}
 pub fn with<T>(f: impl FnOnce(&State) -> T) -> Option<T> {
     LIVE.with(|l| l.borrow().as_ref().map(f))
+}
+pub(crate) fn peers<T>(f: impl FnOnce(&center::collaboration::Peers) -> T) -> Option<T> {
+    with(|s| s.snapshot.collaboration.as_ref().map(f)).flatten()
 }
 pub fn enabled() -> bool {
     with(|_| ()).is_some()
@@ -172,7 +177,7 @@ impl State {
                 "blind" => "此屏仅支持写入，无法回读",
                 "protected" => "请保留至少一块开启的屏幕",
                 "mismatch" => "亮度与请求不同，已显示回读值",
-                "stale" => "显示器连接已变化，请重试",
+                "stale" => "设备状态已变化，请重试",
                 "unconfirmed" => "设备未确认，请刷新核对",
                 _ => "操作失败，请检查连接与权限",
             };

@@ -262,6 +262,9 @@ impl Kit {
         body
     }
     fn sync_page(&self) -> Div {
+        if let Some(view) = live::peers(|c| self.peer_panel(c)) {
+            return view;
+        }
         col()
             .gap(px(10.))
             .child(

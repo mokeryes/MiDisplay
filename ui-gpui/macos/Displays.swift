@@ -17,7 +17,7 @@ import Combine
   struct Snapshot: Encodable {
     let version = 1
     let session: UInt32, generation: UInt32, displays: [Screen], overflow: Bool
-    let ack: UInt64, result: String
+    let ack: UInt64, result: String, collaboration: Collaboration
   }
   struct Command: Decodable {
     let version: Int, session: UInt32, generation: UInt32, key: UInt32, request: UInt64
@@ -77,9 +77,16 @@ import Combine
   var lastRequest = [UInt32: UInt64]()
   var targetScreen: CGDirectDisplayID?
   var signals = [DispatchSourceSignal]()
+  var lastCollaboration: Collaboration?
+  var clips = [Received]()
+  var finished = [TransferProgressSnapshot]()
+  var historyOwner: String?
+  var recording: NSObjectProtocol?
+  var recordingHint = ""
   var lastOverflow = false
 
   func start() {
+    bindCollaboration()
     for sig in [SIGINT, SIGTERM, SIGHUP] {
       signal(sig, SIG_IGN)
       let channel = DispatchSource.makeSignalSource(signal: sig, queue: .main)
@@ -105,6 +112,9 @@ import Combine
       }.store(in: &self.observers)
     }
     watch(state.objectWillChange)
+    watch(state.peerLink.objectWillChange)
+    watch(state.softKvm.objectWillChange)
+    watch(state.clipboardSync.objectWillChange)
     for item in state.controllers { watch(item.objectWillChange) }
     for item in state.externalControllers { watch(item.objectWillChange) }
   }
@@ -217,7 +227,8 @@ import Combine
       profiles != newProfiles || bindings != newBindings || ids != map
       || last.map(\.key) != rows.map(\.key)
       || last.map { $0.ports.map(\.code) } != rows.map { $0.ports.map(\.code) }
-    guard force || topology || last != rows || ack != 0 || lastOverflow != overflow else { return }
+    let peers = collaboration()
+    guard peers != lastCollaboration || force || topology || last != rows || ack != 0 || lastOverflow != overflow else { return }
     if topology || generation == 0 {
       jobs.values.forEach { $0.cancel() }
       if ids != map || bindings != newBindings {
@@ -233,7 +244,8 @@ import Combine
     lastOverflow = overflow
     let snapshot = Snapshot(
       session: session, generation: generation, displays: rows, overflow: overflow, ack: ack,
-      result: result)
+      result: result, collaboration: peers)
+    lastCollaboration = peers
     guard let data = try? JSONEncoder().encode(snapshot) else { return }
     let sent = data.withUnsafeBytes { raw in
       md_live_snapshot(raw.bindMemory(to: UInt8.self).baseAddress, UInt(raw.count))
@@ -245,7 +257,7 @@ import Combine
     }
     if topology || force || ack != 0 {
       log(
-        "G4 generation=\(generation) displays=\(rows.count) channels=\(rows.map(\.channel)) levels=\(rows.map(\.light)) ack=\(ack) result=\(result)"
+        "G5 generation=\(generation) displays=\(rows.count) channels=\(rows.map(\.channel)) levels=\(rows.map(\.light)) ack=\(ack) result=\(result)"
       )
     }
   }
@@ -277,6 +289,10 @@ import Combine
         publish(c.request, "denied")
         return
       }
+    }
+    if c.op.hasPrefix("peer.") {
+      publish(c.request, routePeer(c) ? "ok" : "stale")
+      return
     }
     if manage(c) { return }
     if c.op == "all" {
@@ -398,6 +414,7 @@ import Combine
   }
   func stop() {
     stopped = true
+    endRecording()
     state.stopBleDiscovery()
     signals.forEach { $0.cancel() }
     observers.removeAll()

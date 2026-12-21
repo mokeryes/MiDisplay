@@ -1,3 +1,4 @@
+pub(crate) mod collaboration;
 use super::{
     kit::*,
     model::{Action::*, *},
@@ -67,7 +68,10 @@ impl Kit {
     }
     fn switch(&self, i: usize) -> Button {
         let on = self.m.on(i);
-        act(&format!("toggle{i}"), Switch(i))
+        self.live_switch(&format!("toggle{i}"), on, Switch(i))
+    }
+    fn live_switch(&self, id: &str, on: bool, a: Action) -> Button {
+        act(id, a)
             .w(px(39.))
             .h(px(23.))
             .rounded_full()
@@ -251,8 +255,11 @@ impl Kit {
             .pb(px(13.))
             .flex_1()
             .child(title("已连接设备", 3, "管理设备"))
-            .child(self.device(0, true))
-            .child(self.device(1, true));
+            .child(live::peers(|c| self.peer_summary(c)).unwrap_or_else(|| {
+                col()
+                    .child(self.device(0, true))
+                    .child(self.device(1, true))
+            }));
         let mut audio = self
             .sheet()
             .pb(px(13.))
@@ -524,6 +531,9 @@ impl Kit {
             )
     }
     fn records(&self, files: bool) -> Div {
+        if let Some(view) = live::peers(|c| self.peer_records(c, files)) {
+            return view;
+        }
         let m = self.m;
         let filter = self.track().h(px(38.)).my(px(15.)).children(
             ["全部", DEV[0], DEV[1]].iter().enumerate().map(|(i, n)| {
@@ -621,6 +631,9 @@ impl Kit {
             }))
     }
     fn collaboration(&self) -> Div {
+        if let Some(view) = live::peers(|c| self.peer_list(c)) {
+            return view;
+        }
         col()
             .gap(px(16.))
             .child(
@@ -651,6 +664,9 @@ impl Kit {
             )
     }
     fn kvm(&self) -> Div {
+        if let Some(view) = live::peers(|c| self.peer_keyboard(c)) {
+            return view;
+        }
         self.sheet()
             .child(
                 row()
@@ -1384,7 +1400,9 @@ impl Kit {
             .child(
                 self.btn(
                     "refresh",
-                    if live::enabled() {
+                    if live::enabled() && (3..=6).contains(&m.page) {
+                        Device(live::Op::Setting(0, "peer.scan", 0))
+                    } else if live::enabled() {
                         Device(live::Op::Refresh)
                     } else {
                         Toast("已刷新 · 2 台电脑，3 台外接显示器")
