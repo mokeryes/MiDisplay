@@ -1,5 +1,7 @@
 # MiDisplay GPUI
 
+macOS 和 Windows 的 GPUI 开发统一使用 `codex/gpui-ui`。两端开始工作前先同步 `origin/codex/gpui-ui`，跨平台改动在此分支集成。验收通过后按项目流程合入 `dev`。
+
 ## G9 Mac 开发版
 
 仅供 Apple Silicon 实机验证。退出其他 MiDisplay 实例后再运行，操作会影响真实设备和偏好设置。构建前按下文安装工具链并准备稳定签名的 arm64 基线。
