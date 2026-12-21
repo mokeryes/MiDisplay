@@ -841,6 +841,111 @@ impl Kit {
                     Device(live::Op::Setting(0, "audio.master", 0)),
                     "",
                 ));
+            let sync_card = a.sync.as_ref().map(|sync| {
+                let mode_label = match sync.mode.as_str() {
+                    "bypass" => "直通",
+                    "solo" => "Solo 零延迟",
+                    "sync" => "Sync 跨端同步",
+                    other if other.is_empty() => "未知模式",
+                    other => other,
+                };
+                let backend_label = if sync.backend.is_empty() {
+                    "未知后端"
+                } else {
+                    sync.backend.as_str()
+                };
+                let codec_label = match sync.codec.as_str() {
+                    "pcm16" => "PCM16 无损",
+                    "opus" => "Opus 5ms CELT",
+                    "idle" => "空闲",
+                    other if other.is_empty() => "空闲",
+                    other => other,
+                };
+                let clock_detail = if sync.clock_synced {
+                    let offset_ms = sync.clock_offset_us as f64 / 1000.0;
+                    let offset_text = if offset_ms.abs() < 0.05 {
+                        "±0.0 ms".to_owned()
+                    } else {
+                        format!("{offset_ms:+.1} ms")
+                    };
+                    let err_ms = (sync.sync_error_us as f64).abs() / 1000.0;
+                    format!("时钟已锁定 · 偏移 {offset_text} · 同步误差 ±{err_ms:.1} ms")
+                } else {
+                    "未锁定".to_owned()
+                };
+                let calibrating = sync.calibration == "running";
+                let cal_detail = match sync.calibration.as_str() {
+                    "" | "idle" => "未校准".to_owned(),
+                    "running" => "校准中…".to_owned(),
+                    "failed" => "校准失败".to_owned(),
+                    other => match other.strip_prefix("ok:") {
+                        Some(offset) => format!("已校准 {offset}"),
+                        None => other.to_owned(),
+                    },
+                };
+                let target_id = a
+                    .outputs
+                    .iter()
+                    .find(|o| o.active)
+                    .or_else(|| a.outputs.first())
+                    .map_or(0, |o| o.id);
+                let cal_button = if calibrating {
+                    row()
+                        .h(ui(34.))
+                        .px(ui(12.))
+                        .rounded_full()
+                        .bg(self.pad)
+                        .opacity(0.56)
+                        .text_color(self.sub)
+                        .flex_none()
+                        .child(txt("校准中…", 12.).font_weight(FontWeight::MEDIUM))
+                        .into_any_element()
+                } else {
+                    self.pill(
+                        "声学延迟校准",
+                        Device(live::Op::Setting(target_id, "audio.calibrate", 0)),
+                        "",
+                    )
+                    .flex_none()
+                    .into_any_element()
+                };
+                self.group("同步状态")
+                    .child(self.item(60., false).child(self.line(
+                        "运行模式",
+                        &format!("{mode_label} · {backend_label}"),
+                    )))
+                    .child(
+                        self.item(60., true)
+                            .child(self.line("编码与加密", codec_label))
+                            .when(sync.secure, |r| {
+                                r.child(
+                                    row()
+                                        .h(ui(22.))
+                                        .px(ui(8.))
+                                        .rounded_full()
+                                        .bg(self.pad)
+                                        .border_1()
+                                        .border_color(self.line)
+                                        .flex_none()
+                                        .child(bold("AEAD 加密", 12.).text_color(self.ink)),
+                                )
+                            }),
+                    )
+                    .child(
+                        col()
+                            .gap(ui(3.))
+                            .py(ui(12.))
+                            .border_t_1()
+                            .border_color(self.line)
+                            .child(bold("时钟同步", 15.))
+                            .child(txt(clock_detail, 12.).whitespace_normal().text_color(self.sub)),
+                    )
+                    .child(
+                        self.item(66., true)
+                            .child(self.line("校准状态", &cal_detail))
+                            .child(cal_button),
+                    )
+            });
             return row()
                 .items_start()
                 .gap(ui(16.))
@@ -850,6 +955,7 @@ impl Kit {
                         .w(ui(351.))
                         .gap(ui(16.))
                         .child(devices.child(master))
+                        .children(sync_card)
                         .child(settings)
                         .child(editor),
                 );

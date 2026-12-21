@@ -1,4 +1,8 @@
 use super::{kit::*, model::*, *};
+#[cfg(all(target_os = "macos", not(feature = "snapshots")))]
+pub const UI_FONT: &str = ".AppleSystemUIFont";
+#[cfg(not(all(target_os = "macos", not(feature = "snapshots"))))]
+pub const UI_FONT: &str = "Noto Sans SC";
 static TRACE: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| std::env::var_os("MIDISPLAY_PROFILE").is_some());
 pub struct Surface {
@@ -16,7 +20,7 @@ impl Render for Surface {
         let mut k = Kit::new(self.model);
         *k.motion.get_mut() = std::mem::take(&mut self.motion);
         let root = col()
-            .font_family("Noto Sans SC")
+            .font_family(UI_FONT)
             .size_full()
             .text_color(k.ink)
             .text_size(px(14.))
@@ -26,13 +30,13 @@ impl Render for Surface {
             PANEL => k
                 .panel()
                 .children(live::confirm(&k))
-                .font_family("Noto Sans SC")
+                .font_family(UI_FONT)
                 .into_any_element(),
             CENTER => k
                 .center(w)
                 .children(live::options(&k))
                 .children(live::confirm(&k))
-                .font_family("Noto Sans SC")
+                .font_family(UI_FONT)
                 .into_any_element(),
             HUD => root
                 .items_center()
@@ -49,7 +53,7 @@ impl Render for Surface {
                 .into_any_element(),
             RULERS => k
                 .ruler(self.index, w.viewport_size())
-                .font_family("Noto Sans SC")
+                .font_family(UI_FONT)
                 .into_any_element(),
             _ => root.into_any_element(),
         };
