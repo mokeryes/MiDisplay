@@ -32,8 +32,13 @@ import Combine
   var toolTasks = Set<UInt32>()
   var profiles = [UInt32: UUID]()
   var bindings = [UInt32: UUID]()
-  var mappings =
-    UserDefaults.standard.dictionary(forKey: "g4-display-maps") as? [String: [String: Int]] ?? [:]
+  var mappings: [String: [String: Int]] = {
+    guard
+      let raw = UserDefaults.standard.dictionary(forKey: "g4-display-maps")
+        as? [String: [String: Int]]
+    else { return [:] }
+    return raw.mapValues { $0.filter { (-1...1).contains($0.value) } }
+  }()
   let session = UInt32.random(in: 1...UInt32.max)
   var handles = [String: UInt32]()
   var aliases =
@@ -219,13 +224,15 @@ import Combine
     var writable = false
     if d.isBuiltin {
       channel = "内置亮度"
-      if !off, let value = state.builtinBrightnessByDisplayId[d.id] { light = value }
+      if !off, let value = state.builtinBrightnessByDisplayId[d.id] {
+        light = min(100, max(0, value))
+      }
     } else if let smart = state.resolvedMonitor(for: d.id) {
       channel = "智能背光"
-      light = smart.online ? Int(smart.backlight.rounded()) : -1
+      light = smart.online ? min(100, max(0, Int(smart.backlight.rounded()))) : -1
       input = UInt32(clamping: smart.currentSource ?? 0)
       writable = smart.online
-      for item in smart.availableSourceItems {
+      for item in smart.availableSourceItems.filter({ $0.id > 0 }).prefix(32) {
         let host = smart.portHosts[item.id]
         ports.append(
           Port(
@@ -241,7 +248,7 @@ import Combine
       case .alphaOverlay: channel = "软件亮度 · 遮罩"
       case .smartMonitor: channel = "智能背光"
       }
-      if ext.hasProbedOnce && !off { light = Int(ext.brightness.rounded()) }
+      if ext.hasProbedOnce && !off { light = min(100, max(0, Int(ext.brightness.rounded()))) }
       if ext.controlTier == .hardwareDdc && ext.capabilities.supportsInputSwitch {
         input = ext.currentInputSpec.map(code) ?? 0
         let peer = state.peerLink.peerMatch(forDisplayKey: ext.displayKey)
@@ -254,7 +261,11 @@ import Combine
         }
       }
     }
-    if let r = readback[key], r.expected == light { light = r.value } else { readback[key] = nil }
+    if let r = readback[key], r.expected == light {
+      light = r.value >= 0 ? min(100, max(0, r.value)) : -1
+    } else {
+      readback[key] = nil
+    }
     if let r = inputReads[key], r.expected == input {
       input = r.value
     } else {
@@ -264,10 +275,12 @@ import Combine
     let w = mode?.pixelWidth ?? d.width
     let h = mode?.pixelHeight ?? d.height
     let token = handles.first(where: { $0.value == key })?.key ?? ""
+    let rawName =
+      aliases[token] ?? state.externalController(forDisplayId: d.id)?.displayName
+      ?? state.resolvedDisplayName(for: d)
     return Screen(
       key: key,
-      name: aliases[token] ?? state.externalController(forDisplayId: d.id)?.displayName
-        ?? state.resolvedDisplayName(for: d), builtin: d.isBuiltin, width: w, height: h,
+      name: String(rawName.prefix(256)), builtin: d.isBuiltin, width: w, height: h,
       hz: d.refreshRateHz ?? 0,
       mmW: Int(d.widthMm.rounded()), mmH: Int(d.heightMm.rounded()), channel: channel, light: light,
       off: off,

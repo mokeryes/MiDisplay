@@ -104,6 +104,7 @@ pub struct State {
     tools: Option<u32>,
     options: Option<(u32, Option<u32>)>,
     error: &'static str,
+    timed_out_req: u64,
 }
 thread_local! {static LIVE:RefCell<Option<State>>=const { RefCell::new(None) };}
 pub fn with<T>(f: impl FnOnce(&State) -> T) -> Option<T> {
@@ -159,20 +160,43 @@ impl Snapshot {
 /// data must be readable for len bytes during this call. No pointers are retained.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn md_live_snapshot(data: *const u8, len: usize) -> bool {
-    if data.is_null() || len == 0 || len > 524288 {
-        return false;
-    }
-    let Ok(s) =
-        serde_json::from_slice::<Snapshot>(unsafe { std::slice::from_raw_parts(data, len) })
-    else {
-        return false;
-    };
-    s.valid()
-        && TX
-            .get()
-            .is_some_and(|tx| tx.try_send(Message::Snapshot(Box::new(s))).is_ok())
+    crate::ffi_guard(false, || {
+        if data.is_null() || len == 0 || len > 524288 {
+            return false;
+        }
+        let Ok(s) =
+            serde_json::from_slice::<Snapshot>(unsafe { std::slice::from_raw_parts(data, len) })
+        else {
+            return false;
+        };
+        s.valid()
+            && TX
+                .get()
+                .is_some_and(|tx| tx.try_send(Message::Snapshot(Box::new(s))).is_ok())
+    })
 }
 impl State {
+    fn ack_error(result: &str) -> &'static str {
+        match result {
+            "ok" | "software" | "restore" => "",
+            "refresh" => "已刷新",
+            "copied" => "已复制脱敏兼容性报告",
+            "blind" => "此屏仅支持写入，无法回读",
+            "protected" => "请保留至少一块开启的屏幕",
+            "mismatch" => "亮度与请求不同，已显示回读值",
+            "layoutDenied" => "屏幕重叠或布局不可用，已保留原排列",
+            "stale" => "设备状态已变化，请重试",
+            "unconfirmed" => "设备未确认，请刷新核对",
+            _ => "操作失败，请检查连接与权限",
+        }
+    }
+    fn timeout(&mut self, k: u32, id: u64) {
+        if self.pending.get(&k).is_some_and(|r| r.request == id) {
+            self.pending.remove(&k);
+            self.timed_out_req = id;
+            self.error = "设备未确认，请刷新核对";
+        }
+    }
     fn screen(&self, k: u32) -> Option<&Screen> {
         self.snapshot.displays.iter().find(|s| s.key == k)
     }
@@ -186,6 +210,7 @@ impl State {
             self.options = None;
             self.confirm = None;
             self.queued.clear();
+            self.timed_out_req = 0;
             self.error = if self.pending.is_empty() {
                 ""
             } else {
@@ -193,26 +218,22 @@ impl State {
             };
             self.pending.clear();
         }
-        if s.ack != 0
-            && let Some(k) = self
+        if s.ack != 0 {
+            if let Some(k) = self
                 .pending
                 .values()
                 .find(|r| r.request == s.ack)
                 .map(|r| r.key)
-        {
-            self.pending.remove(&k);
-            self.error = match s.result.as_str() {
-                "ok" | "software" | "restore" => "",
-                "refresh" => "已刷新",
-                "copied" => "已复制脱敏兼容性报告",
-                "blind" => "此屏仅支持写入，无法回读",
-                "protected" => "请保留至少一块开启的屏幕",
-                "mismatch" => "亮度与请求不同，已显示回读值",
-                "layoutDenied" => "屏幕重叠或布局不可用，已保留原排列",
-                "stale" => "设备状态已变化，请重试",
-                "unconfirmed" => "设备未确认，请刷新核对",
-                _ => "操作失败，请检查连接与权限",
-            };
+            {
+                self.pending.remove(&k);
+                if self.timed_out_req == s.ack {
+                    self.timed_out_req = 0;
+                }
+                self.error = Self::ack_error(&s.result);
+            } else if s.ack == self.timed_out_req {
+                self.timed_out_req = 0;
+                self.error = Self::ack_error(&s.result);
+            }
         }
         if self.snapshot.layout != s.layout {
             self.motion = None;
@@ -366,10 +387,7 @@ impl State {
             }
             Op::Sync | Op::Confirm => return,
             Op::Timeout(k, id) => {
-                if self.pending.get(&k).is_some_and(|r| r.request == id) {
-                    self.pending.remove(&k);
-                    self.error = "设备未确认，请刷新核对";
-                }
+                self.timeout(k, id);
                 return;
             }
             Op::Flush(k, id) => {
@@ -1086,7 +1104,7 @@ pub fn confirm(k: &Kit) -> Option<Div> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Request, Screen, Snapshot, State};
+    use super::{Request, Screen, Snapshot, State, md_live_snapshot};
     fn snapshot(count: u32) -> Snapshot {
         Snapshot {
             session: 9,
@@ -1265,5 +1283,70 @@ mod tests {
             encoded,
             r#"{"version":1,"session":4242,"generation":7,"key":3,"request":99,"op":"peer.connect","value":1}"#
         );
+    }
+    #[test]
+    fn md_live_snapshot_rejects_null_and_oversized() {
+        let sample = b"{}";
+        assert!(!unsafe { md_live_snapshot(std::ptr::null(), 10) });
+        assert!(!unsafe { md_live_snapshot(sample.as_ptr(), 0) });
+        assert!(!unsafe { md_live_snapshot(sample.as_ptr(), 524289) });
+    }
+    #[test]
+    fn late_ack_clears_or_updates_timed_out_error() {
+        let mut state = State::default();
+        state.apply(snapshot(1));
+        state.pending.insert(
+            1,
+            Request {
+                version: 1,
+                session: 9,
+                generation: 1,
+                key: 1,
+                request: 7,
+                op: "light",
+                value: 50,
+            },
+        );
+        state.timeout(1, 7);
+        assert!(state.pending.is_empty());
+        assert_eq!(state.timed_out_req, 7);
+        assert_eq!(state.error, "设备未确认，请刷新核对");
+
+        // Mismatched ack leaves timeout state intact.
+        let mut wrong = snapshot(1);
+        wrong.ack = 6;
+        wrong.result = "ok".into();
+        state.apply(wrong);
+        assert_eq!(state.timed_out_req, 7);
+        assert_eq!(state.error, "设备未确认，请刷新核对");
+
+        // Late ok ack clears timeout error and resets timed_out_req.
+        let mut late_ok = snapshot(1);
+        late_ok.ack = 7;
+        late_ok.result = "ok".into();
+        state.apply(late_ok);
+        assert_eq!(state.timed_out_req, 0);
+        assert_eq!(state.error, "");
+
+        // Late error ack replaces timeout error with the real outcome.
+        state.pending.insert(
+            1,
+            Request {
+                version: 1,
+                session: 9,
+                generation: 1,
+                key: 1,
+                request: 8,
+                op: "power",
+                value: 0,
+            },
+        );
+        state.timeout(1, 8);
+        let mut late_err = snapshot(1);
+        late_err.ack = 8;
+        late_err.result = "protected".into();
+        state.apply(late_err);
+        assert_eq!(state.timed_out_req, 0);
+        assert_eq!(state.error, "请保留至少一块开启的屏幕");
     }
 }

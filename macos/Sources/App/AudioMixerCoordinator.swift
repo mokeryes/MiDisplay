@@ -139,6 +139,7 @@ final class AudioMixerCoordinator: ObservableObject {
     private final class PumpBox: @unchecked Sendable {
         let stopFlag: UnsafeMutablePointer<Int32>
         let calibrationActiveFlag: UnsafeMutablePointer<Int32>
+        let calibrationOnlyMicFlag: UnsafeMutablePointer<Int32>
         let lock = NSLock()
         let wakeCondition = NSCondition()
         private var pendingWake: Bool = false
@@ -202,16 +203,21 @@ final class AudioMixerCoordinator: ObservableObject {
             stopFlag.initialize(to: 0)
             calibrationActiveFlag = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
             calibrationActiveFlag.initialize(to: 0)
+            calibrationOnlyMicFlag = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
+            calibrationOnlyMicFlag.initialize(to: 0)
         }
 
         deinit {
             stopFlag.pointee = 1
             calibrationActiveFlag.pointee = 0
+            calibrationOnlyMicFlag.pointee = 0
             OSMemoryBarrier()
             stopFlag.deinitialize(count: 1)
             stopFlag.deallocate()
             calibrationActiveFlag.deinitialize(count: 1)
             calibrationActiveFlag.deallocate()
+            calibrationOnlyMicFlag.deinitialize(count: 1)
+            calibrationOnlyMicFlag.deallocate()
         }
     }
 
@@ -377,6 +383,7 @@ final class AudioMixerCoordinator: ObservableObject {
     private var diagTimer: Timer?
     private var calibrationPollTimer: Timer?
     private var calibrationStartedAt: Date?
+    private var calibratingOutputGlobalId: String?
     private var hasCompletedInitialCatalogProbe: Bool = false
 
     private var localHostId: String {
@@ -467,7 +474,10 @@ final class AudioMixerCoordinator: ObservableObject {
 
         self.micCaptureEngine.aec = aecEngine
         let micBridge = self.virtualMicBridge
+        let calibMicBox = self.pumpBox
         self.micCaptureEngine.onProcessedMicFrame = { monoPtr, frameCount in
+            OSMemoryBarrier()
+            guard calibMicBox.calibrationOnlyMicFlag.pointee == 0 else { return }
             _ = micBridge.writeMonoMicFrame(monoPtr, frameCount: frameCount)
             if frameCount == AudioUdpMediaEngine.micAudioFrameSamples {
                 let buf = Array(UnsafeBufferPointer(start: monoPtr, count: frameCount))
@@ -582,6 +592,7 @@ final class AudioMixerCoordinator: ObservableObject {
         }
         pumpBox.stopFlag.pointee = 1
         pumpBox.calibrationActiveFlag.pointee = 0
+        pumpBox.calibrationOnlyMicFlag.pointee = 0
         OSMemoryBarrier()
         pumpBox.signalWake()
         let sinksToStop = Array(localOutputSinks.values)
@@ -653,6 +664,7 @@ final class AudioMixerCoordinator: ObservableObject {
         calibrationPollTimer?.invalidate()
         calibrationPollTimer = nil
         calibrationStartedAt = nil
+        calibratingOutputGlobalId = nil
         calibrationStatus = "idle"
         cancelTelemetryHeartbeatTimer()
         lastTelemetryHeartbeatSnapshot = nil
@@ -686,6 +698,7 @@ final class AudioMixerCoordinator: ObservableObject {
         degradedOutputGlobalIds.removeAll()
         failureBackoff.resetAll()
         pumpBox.calibrationActiveFlag.pointee = 0
+        pumpBox.calibrationOnlyMicFlag.pointee = 0
         OSMemoryBarrier()
         pumpBox.lock.lock()
         pumpBox.sinks = []
@@ -774,6 +787,7 @@ final class AudioMixerCoordinator: ObservableObject {
     func pollAcousticChirpCalibration() -> RustCalibrationPollResult {
         guard let rustRuntime else {
             pumpBox.calibrationActiveFlag.pointee = 0
+            pumpBox.calibrationOnlyMicFlag.pointee = 0
             OSMemoryBarrier()
             return .failed
         }
@@ -783,6 +797,7 @@ final class AudioMixerCoordinator: ObservableObject {
             break
         case .completed, .failed:
             pumpBox.calibrationActiveFlag.pointee = 0
+            pumpBox.calibrationOnlyMicFlag.pointee = 0
             OSMemoryBarrier()
         }
         return result
@@ -827,12 +842,8 @@ final class AudioMixerCoordinator: ObservableObject {
 
         let clockSynced: Bool
         let clockOffsetUs: Int64
-        if let rt = rustRuntime,
-           let (unifiedUs, uncertaintyUs) = try? rt.nowUnifiedUs(),
-           uncertaintyUs > 0, uncertaintyUs < 500_000 {
-            clockSynced = true
-            clockOffsetUs = unifiedUs &- RustAudioSyncRuntime.currentMonoMicros()
-        } else if let peerClock = peerLink?.clockSyncSnapshot, peerLink?.isConnected == true {
+        if let link = peerLink, link.isConnected {
+            let peerClock = link.clockSyncSnapshot
             clockSynced = peerClock.isSynchronized || !mediaClockPeers.isEmpty
             clockOffsetUs = peerClock.isSynchronized ? peerClock.peerMinusLocalOffsetUs : 0
         } else {
@@ -858,11 +869,26 @@ final class AudioMixerCoordinator: ObservableObject {
         calibrationPollTimer?.invalidate()
         calibrationPollTimer = nil
         calibrationStartedAt = nil
+        calibratingOutputGlobalId = nil
+        pumpBox.calibrationActiveFlag.pointee = 0
+        pumpBox.calibrationOnlyMicFlag.pointee = 0
+        OSMemoryBarrier()
 
+        let defaultGlobalId = audioOutputMonitor.cachedDefaultOutputDeviceUid.map {
+            AudioEndpointDescriptor.makeGlobalId(hostId: localHostId, platformUid: $0)
+        }
         let resolvedOutputId: String? = {
             if let explicit = outputGlobalId?.trimmingCharacters(in: .whitespacesAndNewlines),
                !explicit.isEmpty {
                 return explicit
+            }
+            if !focusedOutputId.isEmpty,
+               outputs.contains(where: { $0.globalId == focusedOutputId && $0.isLocal && $0.isOnline }) {
+                return focusedOutputId
+            }
+            if let defaultGlobalId,
+               outputs.contains(where: { $0.globalId == defaultGlobalId && $0.isLocal && $0.isOnline }) {
+                return defaultGlobalId
             }
             if let activeLocal = outputs.first(where: { $0.isLocal && $0.isOnline && !$0.muted && !$0.routedHostIds.isEmpty }) {
                 return activeLocal.globalId
@@ -871,6 +897,7 @@ final class AudioMixerCoordinator: ObservableObject {
         }()
 
         guard let targetId = resolvedOutputId else {
+            reconcileAudioPipeline()
             calibrationStatus = "failed"
             objectWillChange.send()
             return
@@ -880,13 +907,16 @@ final class AudioMixerCoordinator: ObservableObject {
             try startAcousticChirpCalibration(outputGlobalId: targetId)
         } catch {
             AudioDiagnosticsLog.warn("rustAudioSync triggerAcousticChirpCalibration failed globalId=\(targetId) err=\(error)")
+            reconcileAudioPipeline()
             calibrationStatus = "failed"
             objectWillChange.send()
             return
         }
 
+        calibratingOutputGlobalId = targetId
         calibrationStatus = "running"
         calibrationStartedAt = Date()
+        reconcileAudioPipeline()
         objectWillChange.send()
 
         let timer = Timer(timeInterval: 0.15, repeats: true) { [weak self] _ in
@@ -907,8 +937,11 @@ final class AudioMixerCoordinator: ObservableObject {
                 calibrationPollTimer?.invalidate()
                 calibrationPollTimer = nil
                 calibrationStartedAt = nil
+                calibratingOutputGlobalId = nil
                 pumpBox.calibrationActiveFlag.pointee = 0
+                pumpBox.calibrationOnlyMicFlag.pointee = 0
                 OSMemoryBarrier()
+                reconcileAudioPipeline()
                 calibrationStatus = "failed"
                 objectWillChange.send()
             }
@@ -916,13 +949,27 @@ final class AudioMixerCoordinator: ObservableObject {
             calibrationPollTimer?.invalidate()
             calibrationPollTimer = nil
             calibrationStartedAt = nil
+            let targetId = calibratingOutputGlobalId
+            calibratingOutputGlobalId = nil
+            pumpBox.calibrationActiveFlag.pointee = 0
+            pumpBox.calibrationOnlyMicFlag.pointee = 0
+            OSMemoryBarrier()
             let delayMs = Double(delayUs) / 1000.0
+            if let targetId {
+                setUserAcousticOffsetMs(outputGlobalId: targetId, offsetMs: delayMs)
+            }
+            reconcileAudioPipeline()
             calibrationStatus = String(format: "ok:%+.1fms", delayMs)
             objectWillChange.send()
         case .failed:
             calibrationPollTimer?.invalidate()
             calibrationPollTimer = nil
             calibrationStartedAt = nil
+            calibratingOutputGlobalId = nil
+            pumpBox.calibrationActiveFlag.pointee = 0
+            pumpBox.calibrationOnlyMicFlag.pointee = 0
+            OSMemoryBarrier()
+            reconcileAudioPipeline()
             calibrationStatus = "failed"
             objectWillChange.send()
         }
@@ -3731,6 +3778,8 @@ final class AudioMixerCoordinator: ObservableObject {
 
         guard let activeMicId = mixerState.activeMicGlobalId,
               let micDesc = allEndpointsCatalog.first(where: { $0.globalId == activeMicId && $0.isInput }) else {
+            pumpBox.calibrationOnlyMicFlag.pointee = 0
+            OSMemoryBarrier()
             detachRemoteMicRing()
             return MicPipelinePlan(
                 wantLocalMicCapture: false,
@@ -3745,12 +3794,19 @@ final class AudioMixerCoordinator: ObservableObject {
         let peerConnected = (peerLink?.isConnected == true)
         let isLocalMic = (micDesc.hostId == hostId)
         let remoteWantsMic = peerConnected && peerSubscriptionByHostId.values.contains { $0.wantActiveMic }
-        let needMicCapture: Bool
+        let normalNeedMicCapture: Bool
         if !peerConnected && !localReceivesMic {
-            needMicCapture = false
+            normalNeedMicCapture = false
         } else {
-            needMicCapture = isLocalMic && !micMuted && (remoteWantsMic || (localReceivesMic && bridgeAvailable))
+            normalNeedMicCapture = isLocalMic && !micMuted && (remoteWantsMic || (localReceivesMic && bridgeAvailable))
         }
+        OSMemoryBarrier()
+        let isCalibrating = (pumpBox.calibrationActiveFlag.pointee != 0)
+        let needCalibrationMic = isCalibrating && isLocalMic
+        let needMicCapture = normalNeedMicCapture || needCalibrationMic
+        let calibrationOnlyMic = needCalibrationMic && !normalNeedMicCapture
+        pumpBox.calibrationOnlyMicFlag.pointee = calibrationOnlyMic ? 1 : 0
+        OSMemoryBarrier()
 
         let localMicEp = isLocalMic
             ? localEndpointsRaw.first(where: { $0.deviceUid == micDesc.platformUid && $0.isInput })
@@ -3765,7 +3821,7 @@ final class AudioMixerCoordinator: ObservableObject {
                     wantLocalMicCapture: true,
                     localMicDeviceId: ep.deviceId,
                     localMicDeviceUid: ep.deviceUid,
-                    wantVirtualMicBridge: localReceivesMic && bridgeAvailable,
+                    wantVirtualMicBridge: normalNeedMicCapture && localReceivesMic && bridgeAvailable,
                     virtualMicDeviceUid: bridgeUid,
                     needRemoteMicPump: false
                 )

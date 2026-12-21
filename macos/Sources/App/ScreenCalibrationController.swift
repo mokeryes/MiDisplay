@@ -310,8 +310,8 @@ final class ScreenCalibrationController: ObservableObject {
         )
     }
 
-    /// 单按 `ESC` 优雅退出校准：若正在拖蓝边未松手，先放弃半成品草稿并恢复光标（保留之前每次松手已提交的成果），
-    /// 随后按正常提交路径持久化 `.permanently`、广播 `0x11`、发 `0x14(user_commit)` 并结束会话。
+    /// 单按 `ESC` 安全退出校准：若正在拖蓝边未松手，先放弃半成品草稿并恢复光标，
+    /// 随后执行整轮校准回滚（`restoreDraftOrigin` + `abort_safety`），同步对端并结束会话。
     func handleSingleEscapeExit() {
         guard isActive else { return }
         if let drag = activeSeamDrag {

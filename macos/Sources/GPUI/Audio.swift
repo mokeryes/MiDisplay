@@ -40,8 +40,8 @@ extension DisplaySession {
       processing: a.aecCurrentlyActive, keys: state.captureVolumeKeys, tap: state.volumeTapActive,
       bridge: a.virtualMicStatus.deviceName,
       master: Track(
-        id: 0, name: a.collapsedMasterTargetTitle, icon: "sound", volume: summary.volume,
-        muted: summary.muted),
+        id: 0, name: a.collapsedMasterTargetTitle, icon: "sound",
+        volume: min(100, max(0, summary.volume)), muted: summary.muted),
       sync: syncDTO)
     let hosts = [a.hosts.first { !$0.isLocal }, a.hosts.first { $0.isLocal }]
     var receivers = 0
@@ -50,7 +50,8 @@ extension DisplaySession {
       if host.receivesActiveMic { receivers |= 1 << i }
       model.hosts[i] = Track(
         id: audioID("h/" + host.hostId), name: host.name,
-        icon: host.osLabel.contains("Win") ? "win" : "mac", volume: host.volume, muted: host.muted,
+        icon: host.osLabel.contains("Win") ? "win" : "mac",
+        volume: min(100, max(0, host.volume)), muted: host.muted,
         hint: host.captureUnavailableHint ?? host.osLabel)
     }
     for o in a.outputs.filter({ $0.isOnline }).prefix(30) {
@@ -59,7 +60,8 @@ extension DisplaySession {
         icon: o.kind == .headphones
           ? "ear"
           : o.kind == .displaySpeaker
-            ? "monitor" : o.kind == .builtInSpeaker ? "laptop" : "speaker", volume: o.volume,
+            ? "monitor" : o.kind == .builtInSpeaker ? "laptop" : "speaker",
+        volume: min(100, max(0, o.volume)),
         muted: o.muted, active: a.focusedOutputId == o.globalId,
         hint: o.isSuspendedByDisconnect ? "耳机断连保护" : o.hostShortName)
       for (i, h) in hosts.enumerated() {
@@ -74,7 +76,7 @@ extension DisplaySession {
       model.inputs.append(
         Track(
           id: audioID("m/" + m.globalId), name: String(m.displayName.prefix(100)), icon: "mic",
-          volume: active ? a.micVolume : 0, muted: active && a.micMuted,
+          volume: min(100, max(0, active ? a.micVolume : 0)), muted: active && a.micMuted,
           bits: active ? receivers : 0, active: active, hint: m.hostShortName))
     }
     return model
@@ -97,8 +99,9 @@ extension DisplaySession {
       a.refreshDisplaysBinding()
       state.refreshVolumeKeyCapture()
     case "audio.calibrate":
-      let globalId: String? = (c.key != 0) ? out?.globalId : nil
-      a.triggerAcousticChirpCalibration(outputGlobalId: globalId)
+      guard c.value == 0 else { return false }
+      if c.key != 0 && out == nil { return false }
+      a.triggerAcousticChirpCalibration(outputGlobalId: out?.globalId)
     case "audio.disconnect":
       guard let out, !out.routedHostIds.isEmpty else { return false }
       a.disconnectAllOutputRoutes(outputGlobalId: out.globalId)
