@@ -22,6 +22,8 @@ identity=$(shasum -a 1 "$tmp/cert0" | awk '{print $1}')
 app="$tmp/MiDisplay-G2.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp assets/AppLogo-Mac.png "$app/Contents/Resources/AppLogo-Mac.png"
+cp assets/fonts/OFL.txt "$app/Contents/Resources/NotoSansSC-OFL.txt"
+cp assets/fonts/NotoSansSC-400.ttf "$app/Contents/Resources/"
 cat >"$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>

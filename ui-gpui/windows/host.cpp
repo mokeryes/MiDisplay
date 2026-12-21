@@ -126,10 +126,13 @@ void configure(HWND win, unsigned role)
     }
     if (role == 3 || role == 4)
     {
-        auto style = GetWindowLongPtrW(win, GWL_EXSTYLE);
-        SetWindowLongPtrW(win, GWL_EXSTYLE, style | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED);
-        if (!SetLayeredWindowAttributes(win, 0, 255, LWA_ALPHA))
-            return fail();
+        if (role == 3 || !preview)
+        {
+            auto style = GetWindowLongPtrW(win, GWL_EXSTYLE);
+            SetWindowLongPtrW(win, GWL_EXSTYLE, style | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED);
+            if (!SetLayeredWindowAttributes(win, 0, 255, LWA_ALPHA))
+                return fail();
+        }
         if (role == 4)
         {
             screens.insert(monitor);
@@ -146,10 +149,10 @@ void configure(HWND win, unsigned role)
     {
         if (role == 2 && IsWindowVisible(panel))
             issue(7);
-        if (role < 3)
+        if (role < 3 || role == 4)
             SetForegroundWindow(win);
-        if (role == 3 || role == 4)
-            SetTimer(endpoint, role, role == 3 ? 1550 : 10000, nullptr);
+        if (role == 3 || role == 16)
+            SetTimer(endpoint, role, role == 3 ? 1550 : 4800, nullptr);
     }
     GetClientRect(win, &rect);
     auto dpi = GetDpiForWindow(win);
@@ -242,10 +245,10 @@ LRESULT CALLBACK receive(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
             issue(12, static_cast<unsigned>(w));
             return 0;
         }
-        if (preview && msg == WM_TIMER && (w == 3 || w == 4))
+        if (preview && msg == WM_TIMER && (w == 3 || w == 16))
         {
             KillTimer(hwnd, w);
-            issue(w == 3 ? 8 : 9);
+            issue(w == 3 ? 8 : 17);
             return 0;
         }
         if (preview && msg == WM_ACTIVATEAPP && !w && IsWindowVisible(panel))
@@ -361,7 +364,7 @@ void events(uint32_t code, uintptr_t raw, uint32_t value)
             !ok)
             fail();
     }
-    else if (code >= 1 && code <= 4)
+    else if ((code >= 1 && code <= 4) || code == 16)
         PostMessageW(endpoint, Configure, code, static_cast<LPARAM>(raw));
     else if (code == 105)
         PostMessageW(endpoint, Group, value, static_cast<LPARAM>(raw));

@@ -17,7 +17,8 @@ pub const CLIPS: [&str; 4] = [
     "设计稿 v3",
 ];
 const FILES: [&str; 3] = ["项目素材.zip", "会议记录.pdf", "界面预览.png"];
-const SIZE: [(i32, i32); 5] = [(600, 338), (600, 338), (540, 304), (356, 222), (310, 194)];
+pub(crate) const SIZE: [(i32, i32); 5] =
+    [(600, 338), (600, 338), (540, 304), (356, 222), (310, 194)];
 impl Kit {
     fn sheet(&self) -> Div {
         self.card().px(px(22.)).py(px(20.))
@@ -798,7 +799,7 @@ impl Kit {
             .p(px(18.))
             .gap(px(16.))
             .child(head)
-            .child(stage)
+            .child(stage.child(self.seams(z)))
             .child(
                 row()
                     .h(px(32.))
@@ -809,7 +810,7 @@ impl Kit {
                     )
                     .child(
                         row()
-                            .child(div().w(px(14.)).h(px(4.)).bg(rgb(0x2aa89a)))
+                            .child(div().w(px(14.)).h(px(4.)).bg(rgb(0x34d399)))
                             .child(txt("可跨接缝", 12.)),
                     )
                     .child(
@@ -828,27 +829,91 @@ impl Kit {
                     ),
             )
     }
-    pub fn notice_box(&self) -> Button {
+    pub fn notice_box(&self, floating: bool) -> Button {
         let i = self.m.notice;
+        let ink = if self.m.dark {
+            rgb(0xf3f5f9)
+        } else {
+            rgb(0x1d222a)
+        };
+        let sub = if self.m.dark {
+            rgb(0xc5cbd6)
+        } else {
+            rgb(0x4e5662)
+        };
         act("open-notice", Page([6, 3, 1][i]))
+            .relative()
             .justify_start()
-            .w(px(346.))
-            .h(px(76.))
-            .px(px(15.))
-            .gap(px(14.))
-            .bg(self.face.opacity(0.83))
+            .w(px(347.))
+            .h(px(77.))
+            .pl(px(14.))
+            .pr(px(32.))
+            .gap(px(13.))
+            .bg(rgba(if self.m.dark { 0x242831df } else { 0xf8fafdcc }))
+            .border_1()
+            .border_color(rgba(if self.m.dark { 0xffffff24 } else { 0xffffffdb }))
             .rounded(px(21.))
-            .shadow_lg()
-            .child(art(5).size(px(42.)))
-            .child(self.line(
-                ["已收到文件", "设计主机已连接", "信号源切换失败"][i],
-                [
-                    "会议记录.pdf · 来自办公笔记本",
-                    "Windows · 有线连接",
-                    "4K 主屏 · 已保留原信号源",
-                ][i],
-            ))
-            .child(self.icon("x", 14.))
+            .shadow(haze())
+            .child(
+                div()
+                    .relative()
+                    .size(px(43.))
+                    .child(art(5).size_full())
+                    .child(
+                        row()
+                            .absolute()
+                            .right(px(-4.))
+                            .bottom(px(-3.))
+                            .size(px(21.))
+                            .rounded_full()
+                            .border_2()
+                            .border_color(self.face)
+                            .bg(if i == 2 { rgb(0xae4836) } else { ink })
+                            .justify_center()
+                            .child(
+                                icon(["folder", "link", "monitor"][i], 12.).text_color(self.face),
+                            ),
+                    ),
+            )
+            .child(
+                col()
+                    .gap(px(3.))
+                    .child(
+                        bold(["已收到文件", "设计主机已连接", "信号源切换失败"][i], 14.)
+                            .text_color(ink),
+                    )
+                    .child(
+                        txt(
+                            [
+                                "会议记录.pdf · 来自办公笔记本",
+                                "Windows · 有线连接",
+                                "4K 主屏 · 已保留原信号源",
+                            ][i],
+                            12.,
+                        )
+                        .text_color(sub),
+                    ),
+            )
+            .child(
+                row()
+                    .id("dismiss-notice")
+                    .absolute()
+                    .top(px(8.))
+                    .right(px(7.))
+                    .size(px(23.))
+                    .rounded_full()
+                    .justify_center()
+                    .hover(|d| d.bg(self.line))
+                    .child(icon("x", 14.).text_color(sub))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        if floating {
+                            md_request(17, 0);
+                        } else {
+                            dispatch(DismissNotice)
+                        }
+                    }),
+            )
     }
     pub fn indicator(&self) -> Div {
         let m = self.m;
@@ -862,23 +927,31 @@ impl Kit {
         row()
             .w(px(316.))
             .h(px(68.))
-            .px(px(15.))
-            .gap(px(13.))
+            .pl(px(13.))
+            .pr(px(22.))
+            .gap(px(14.))
             .rounded_full()
-            .bg(self.face.opacity(0.86))
-            .shadow_lg()
-            .child(self.bubble(42.).rounded_full().child(self.icon(
-                if vol {
-                    if m.muted { "silent" } else { "sound" }
-                } else {
-                    "sun"
-                },
-                21.,
-            )))
+            .bg(rgba(if m.dark { 0x242831df } else { 0xf8fafdcc }))
+            .border_1()
+            .border_color(rgba(if m.dark { 0xffffff24 } else { 0xffffffdb }))
+            .shadow(haze())
+            .child(
+                self.bubble(42.)
+                    .bg(rgba(if m.dark { 0xffffff24 } else { 0xffffffdb }))
+                    .rounded_full()
+                    .child(self.icon(
+                        if vol {
+                            if m.muted { "silent" } else { "sound" }
+                        } else {
+                            "sun"
+                        },
+                        21.,
+                    )),
+            )
             .child(
                 col()
                     .flex_1()
-                    .gap(px(7.))
+                    .gap(px(8.))
                     .child(
                         row()
                             .justify_between()
@@ -896,17 +969,21 @@ impl Kit {
                                 } else {
                                     format!("{v}%")
                                 },
-                                13.,
+                                14.,
                             )),
                     )
                     .child(
-                        div().rounded_full().bg(self.line).h(px(6.)).child(
-                            div()
-                                .rounded_full()
-                                .bg(self.ink)
-                                .w(relative(v as f32 / 100.))
-                                .h_full(),
-                        ),
+                        div()
+                            .rounded_full()
+                            .bg(rgba(if m.dark { 0xffffff30 } else { 0x171e2b28 }))
+                            .h(px(6.))
+                            .child(
+                                div()
+                                    .rounded_full()
+                                    .bg(self.ink)
+                                    .w(relative(v as f32 / 100.))
+                                    .h_full(),
+                            ),
                     ),
             )
     }
@@ -932,7 +1009,7 @@ impl Kit {
                     .justify_between()
                     .items_start()
                     .child(self.btn("expand", Modal(90), "expand", "全屏预览", true))
-                    .child(self.notice_box()),
+                    .when(!m.dismissed, |d| d.child(self.notice_box(false))),
             )
             .child(row().justify_center().mb(px(10.)).child(self.indicator()));
         let notice = self
@@ -1005,14 +1082,95 @@ impl Kit {
             .child(stage)
             .child(row().gap(px(16.)).child(notice).child(hud))
     }
+    fn identify(&self, width: f32) -> Div {
+        let m = self.m;
+        let i = m.focus_screen;
+        let s = m.screens[i];
+        let glass = || {
+            col()
+                .bg(rgba(0x141519d9))
+                .border_1()
+                .border_color(rgba(0xffffff35))
+                .shadow(vec![shade(10., 60., 0x00000022)])
+        };
+        col()
+            .absolute()
+            .inset_0()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .occlude()
+            .bg(rgb(0x393c43))
+            .text_color(rgb(0xffffff))
+            .child(
+                div()
+                    .absolute()
+                    .size_full()
+                    .opacity(0.64)
+                    .child(art(i).size_full().object_fit(ObjectFit::Cover))
+                    .on_mouse_down(MouseButton::Left, |_, _, _| dispatch(Modal(0))),
+            )
+            .child(
+                glass()
+                    .rounded(px(36.))
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(56.))
+                    .py(px(36.))
+                    .child(logo(s.host, 60.).text_color(rgb(0xffffff)))
+                    .child(bold(s.label(), (width * 0.04).clamp(22., 56.)))
+                    .child(
+                        txt(format!("{} · {}", HOSTS[s.host], s.spec()), 16.)
+                            .text_color(rgb(0xdddddd)),
+                    ),
+            )
+            .child(
+                glass()
+                    .absolute()
+                    .bottom(relative(0.06))
+                    .rounded(px(28.))
+                    .p(px(6.))
+                    .flex_row()
+                    .gap(px(3.))
+                    .children(
+                        m.screens
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, s)| !s.off)
+                            .map(|(j, t)| {
+                                act(&format!("identify{j}"), Identify(j))
+                                    .px(px(14.))
+                                    .h(px(36.))
+                                    .rounded_full()
+                                    .when(i == j, |d| d.bg(rgb(0xffffff)).text_color(rgb(0x18191d)))
+                                    .child(txt(t.label(), 13.).max_w(px(130.)).truncate())
+                            }),
+                    )
+                    .child(
+                        act("exit-identify", Modal(0))
+                            .w(px(42.))
+                            .h(px(36.))
+                            .child(icon("x", 16.).text_color(rgb(0xffffff))),
+                    ),
+            )
+    }
     fn dialog(&self) -> Div {
         let m = self.m;
         let n = m.modal;
-        let mut content = self.card().p(px(24.)).gap(px(12.)).w(px(392.)).shadow_xl();
+        let mut content = col()
+            .bg(self.bg)
+            .border_1()
+            .border_color(self.line)
+            .rounded(px(28.))
+            .p(px(20.))
+            .gap(px(12.))
+            .w(px(438.))
+            .shadow(vec![shade(30., 80., 0x10122130)])
+            .on_mouse_down_out(|_, _, _| dispatch(Modal(0)));
         let title = match n {
             1 | 2 => DEV[n - 1],
             8 => "监听延迟",
-            9 => "识别屏幕",
+
             11 | 12 => "文件详情",
             20..=22 => "录制快捷键",
             23 => "诊断摘要",
@@ -1024,7 +1182,7 @@ impl Kit {
         content = content.child(
             row().justify_between().child(bold(title, 18.)).child(
                 self.btn("cancel", Modal(0), "x", "", false)
-                    .size(px(30.))
+                    .size(px(32.))
                     .p_0(),
             ),
         );
@@ -1060,14 +1218,25 @@ impl Kit {
                     content = content.child(self.btn(v, Latency(i), "", v, m.latency == i))
                 }
             }
-            9 => {
-                for (i, s) in m.screens.iter().enumerate() {
-                    content = content.child(row().child(self.logo(s.host, 24.)).child(format!(
-                        "{}    {}",
-                        i + 1,
-                        s.name
-                    )))
-                }
+            30 => {
+                content = content.child(
+                    row()
+                        .h(px(40.))
+                        .gap(px(10.))
+                        .child(
+                            row()
+                                .flex_1()
+                                .h_full()
+                                .rounded(px(12.))
+                                .bg(self.pad)
+                                .shadow(self.shadow(true))
+                                .px(px(14.))
+                                .when(cfg!(not(target_os = "macos")), |d| {
+                                    d.child(txt(m.current().label(), 14.))
+                                }),
+                        )
+                        .child(self.btn("save-name", SaveName, "", "保存", true).w(px(72.))),
+                );
             }
             11 | 12 => {
                 content = content.child(FILES[n - 10]).child(if n == 11 {
@@ -1110,12 +1279,12 @@ impl Kit {
             .absolute()
             .inset_0()
             .size_full()
-            .bg(rgba(0x10121a44))
+            .bg(rgba(0x10111828))
             .justify_center()
             .occlude()
             .child(content)
     }
-    pub fn center(&self) -> Div {
+    pub fn center(&self, width: f32) -> Div {
         let m = self.m;
         let mut nav = col()
             .id("nav")
@@ -1256,7 +1425,8 @@ impl Kit {
                         .child(body.flex_none()),
                 ),
             )
-            .when(m.modal > 0 && m.modal != 90 && m.modal != 30, |d| {
+            .when(m.modal == 9, |d| d.child(self.identify(width)))
+            .when(m.modal > 0 && m.modal != 90 && m.modal != 9, |d| {
                 d.child(self.dialog())
             })
             .when(m.modal == 90, |d| {
@@ -1312,7 +1482,7 @@ impl Kit {
                                     true,
                                 ))
                                 .child(div().flex_1())
-                                .child(self.notice_box()),
+                                .when(!m.dismissed, |d| d.child(self.notice_box(false))),
                         )
                         .child(
                             col().items_center().gap_4().child(self.indicator()).child(

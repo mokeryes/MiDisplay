@@ -9,6 +9,18 @@ use std::{
     sync::{Arc, LazyLock},
 };
 pub type Button = Stateful<Div>;
+pub fn shade(y: f32, blur: f32, color: u32) -> BoxShadow {
+    BoxShadow {
+        color: rgba(color).into(),
+        offset: point(px(0.), px(y)),
+        blur_radius: px(blur),
+        spread_radius: px(0.),
+        inset: false,
+    }
+}
+pub fn haze() -> Vec<BoxShadow> {
+    vec![shade(9., 32., 0x0a112232), shade(1., 4., 0x0a112215)]
+}
 pub fn row() -> Div {
     div().flex().items_center().gap(px(8.))
 }
@@ -38,7 +50,7 @@ pub fn logo(h: usize, w: f32) -> Svg {
     svg().data(data).w(px(w)).h(px(w * 0.75)).flex_none()
 }
 static IMAGES: LazyLock<Vec<Arc<Image>>> = LazyLock::new(|| {
-    let assets: [&[u8]; 10] = [
+    let assets: [&[u8]; 11] = [
         include_bytes!("../assets/wall0.png"),
         include_bytes!("../assets/wall1.png"),
         include_bytes!("../assets/wall2.png"),
@@ -52,6 +64,7 @@ static IMAGES: LazyLock<Vec<Arc<Image>>> = LazyLock::new(|| {
         include_bytes!("../assets/v25-bg.png"),
         include_bytes!("../assets/v2-bg.png"),
         include_bytes!("../assets/stand.png"),
+        include_bytes!("../assets/dial-metal.png"),
     ];
     assets
         .iter()
@@ -126,9 +139,9 @@ impl Kit {
     pub fn new(m: Model) -> Self {
         let [ink, sub, bg, pad, face, line] = match (m.dark, m.soft) {
             (false, false) => [0x18191d, 0x686b74, 0xf3f4f6, 0xf2f3f6, 0xffffff, 0xe8e9ec],
-            (false, true) => [0x20252e, 0x586271, 0xe9edf2, 0xdfe5ec, 0xe9edf2, 0xd6dce6],
-            (true, false) => [0xf4f5f7, 0xb1b6c0, 0x17181c, 0x323339, 0x25262c, 0x393a40],
-            (true, true) => [0xf2f4f9, 0xb4bdc9, 0x252932, 0x22262f, 0x2c313b, 0x383e49],
+            (false, true) => [0x222931, 0x596574, 0xe9edf2, 0xdfe5ec, 0xe9edf2, 0xd6dce6],
+            (true, false) => [0xf9f9fa, 0xb2b4bc, 0x1d1f23, 0x383b41, 0x292b30, 0x393a40],
+            (true, true) => [0xf0f4f9, 0xb7c1cd, 0x292e36, 0x22272e, 0x292e36, 0x383e49],
         }
         .map(rgb);
         Self {
@@ -142,33 +155,57 @@ impl Kit {
         }
     }
     pub fn shadow(&self, inset: bool) -> Vec<BoxShadow> {
-        let z = if self.m.soft {
-            self.m.depth as f32 / 100.
-        } else {
-            0.
-        };
-        if z == 0. {
+        self.relief(inset, false)
+    }
+    fn relief(&self, inset: bool, lift: bool) -> Vec<BoxShadow> {
+        let z = self.m.depth as f32 / 100.;
+        if !self.m.soft || z == 0. {
             return vec![];
         }
-        [
-            (1., if self.m.dark { 0x03060baf } else { 0x7789a373 }),
-            (-1., if self.m.dark { 0x646d8155 } else { 0xffffffff }),
+        let (a, b, c) = if inset {
+            (2., 3., 5.)
+        } else if lift {
+            (5., 6., 12.)
+        } else {
+            (3., 4., 7.)
+        };
+        let (low, high, rim) = if self.m.dark {
+            (0x070b1199, 0x393f49ff, 0xffffff16)
+        } else {
+            (0x96a4b575, 0xffffffff, 0xffffffcc)
+        };
+        vec![
+            BoxShadow {
+                offset: point(px(a * z), px(b * z)),
+                inset,
+                ..shade(0., c * z, low)
+            },
+            BoxShadow {
+                offset: point(px(-a * z), px(-a * z)),
+                inset,
+                ..shade(0., c * z, high)
+            },
+            BoxShadow {
+                offset: point(px(if inset { 0. } else { 1. }), px(1.)),
+                inset: !inset,
+                ..shade(0., 1., rim)
+            },
         ]
-        .map(|(v, c)| BoxShadow {
-            color: rgba(c).opacity(z).into(),
-            offset: point(px(v * 6. * z), px(v * 6. * z)),
-            blur_radius: px(if inset { 7. * z } else { 13. * z }),
-            spread_radius: px(0.),
-            inset,
-        })
-        .to_vec()
     }
     pub fn card(&self) -> Div {
         col()
             .flex_none()
             .rounded(px(24.))
             .bg(self.face)
-            .shadow(self.shadow(false))
+            .shadow(if self.m.soft {
+                self.relief(false, true)
+            } else {
+                vec![shade(
+                    2.,
+                    5.,
+                    if self.m.dark { 0x10111622 } else { 0x181e2c0b },
+                )]
+            })
     }
     pub fn track(&self) -> Div {
         row()
@@ -200,7 +237,13 @@ impl Kit {
             .h_full()
             .rounded_full()
             .text_color(if on { self.ink } else { self.sub })
-            .when(on, |s| s.bg(self.face).shadow_sm())
+            .when(on, |s| {
+                s.bg(self.face).shadow(if self.m.soft {
+                    self.shadow(false)
+                } else {
+                    vec![shade(1., 4., 0x181e2c1c)]
+                })
+            })
     }
     pub fn slider(
         &self,
@@ -210,7 +253,9 @@ impl Kit {
     ) -> Button {
         let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
         let track = bounds.clone();
-        let (thumb, height) = if id == "brightness" {
+        let (thumb, height) = if self.m.soft && id != "brightness" {
+            (20., 8.)
+        } else if id == "brightness" {
             (22., 9.)
         } else {
             (17., 6.)
@@ -340,8 +385,10 @@ impl Kit {
                 col()
                     .size(px(128.))
                     .rounded_full()
-                    .bg(self.pad)
-                    .shadow_md()
+                    .relative()
+                    .text_color(rgb(0x18191d))
+                    .shadow(vec![shade(4., 8., 0x20233222), shade(0., 1., 0x11111424)])
+                    .child(art(10).absolute().inset_0().size_full().rounded_full())
                     .items_center()
                     .justify_center()
                     .child(
@@ -353,7 +400,7 @@ impl Kit {
                     )
                     .child(
                         txt(label.to_owned(), 12.)
-                            .text_color(self.sub)
+                            .text_color(rgb(0x5a5a63))
                             .max_w(px(105.))
                             .truncate(),
                     ),

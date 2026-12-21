@@ -1,18 +1,26 @@
-G2 86us start --exercise
-G2 247198us ready displays=2 main=true
-draw role=2 index=0 scale=2 cpu_us=64826
-G2 351426us window=2 size=(1110.0, 776.0) scale=2.0 visible=true key=false passthrough=false
-G2 458365us integrated=true content=(1110.0, 776.0) lights=["29.0,25.0", "49.0,25.0", "69.0,25.0"]
-G2 605666us pass center visible
-G2 605697us pass application menu
-G2 605745us pass status label
-draw role=1 index=0 scale=2 cpu_us=17355
-G2 738770us window=1 size=(388.0, 620.0) scale=2.0 visible=true key=true passthrough=false
-G2 1000986us pass status opens panel
-G2 1001000us pass panel accepts keyboard
-G2 1336884us pass keyboard selects collaboration
-G2 1343061us window=2 size=(1110.0, 776.0) scale=2.0 visible=true key=true passthrough=false
-G2 1464061us integrated=true content=(1110.0, 776.0) lights=["29.0,25.0", "49.0,25.0", "69.0,25.0"]
-G2 1703053us pass menu route reuses center
-G2 1895012us pass integrated traffic lights after resize
-G2 1903447us quit failures=0
+G2 107us start --exercise
+G2 241775us ready displays=2 main=true
+draw role=2 index=0 scale=2 cpu_us=52040
+G2 309415us window=2 size=(1110.0, 776.0) scale=2.0 visible=true key=false passthrough=false
+G2 422234us integrated=true content=(1110.0, 776.0) lights=["29.0,25.0", "49.0,25.0", "69.0,25.0"]
+G2 560019us pass center visible
+G2 560050us pass application menu
+G2 560095us pass status label
+draw role=1 index=0 scale=2 cpu_us=19824
+G2 701419us window=1 size=(388.0, 620.0) scale=2.0 visible=true key=true passthrough=false
+G2 962150us pass status opens panel
+G2 962164us pass panel accepts keyboard
+G2 1302171us pass keyboard selects collaboration
+G2 1309028us window=2 size=(1110.0, 776.0) scale=2.0 visible=true key=true passthrough=false
+G2 1433390us integrated=true content=(1110.0, 776.0) lights=["29.0,25.0", "49.0,25.0", "69.0,25.0"]
+G2 1668665us pass menu route reuses center
+G2 1860351us pass integrated traffic lights after resize
+draw role=4 index=0 scale=2 cpu_us=14871
+G2 1875536us pass edge bounds
+G2 1876541us window=4 size=(1512.0, 982.0) scale=2.0 visible=true key=true passthrough=false
+draw role=4 index=1 scale=2 cpu_us=42831
+G2 1917704us pass edge bounds
+G2 1918597us window=4 size=(2560.0, 1440.0) scale=2.0 visible=true key=true passthrough=false
+G2 2517114us pass edge grip drag updates shared layout
+G2 2747821us pass calibration closed
+G2 2751312us quit failures=0

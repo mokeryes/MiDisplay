@@ -24,6 +24,7 @@ try {
     $lib = "$dir/target/$target/release/midisplay_gpui.lib"
     & cl.exe @flags windows/host.cpp "/Fo$dir/host.obj" "/Fe$dir/G2.exe" /link /MACHINE:X64 $lib @libs user32.lib psapi.lib shell32.lib advapi32.lib
     if ($LASTEXITCODE) { throw 'G2 host link failed' }
+    Copy-Item -Path "assets/fonts/OFL.txt" -Destination "$dir/NotoSansSC-OFL.txt"
     if ($Smoke) {
         & "$dir/G2.exe" --smoke
         if ($LASTEXITCODE) { throw "Dual-screen smoke failed ($LASTEXITCODE)" }

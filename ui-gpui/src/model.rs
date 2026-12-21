@@ -97,12 +97,14 @@ pub struct Model {
     pub volume: u32,
     pub volume_hud: bool,
     pub muted: bool,
+    pub cal: super::calibration::Session,
     pub offsets: [(i32, i32); 5],
     pub undo: Option<[(i32, i32); 5]>,
     pub zoom: i32,
     pub focus_screen: usize,
     pub pending: [Option<usize>; 5],
     pub drag: Option<(usize, i32, i32)>,
+    pub dismissed: bool,
     pub toast: &'static str,
     pub reversed: [bool; 5],
 }
@@ -182,12 +184,14 @@ impl Default for Model {
             volume: 70,
             volume_hud: false,
             muted: false,
+            cal: Default::default(),
             offsets: [(0, 0); 5],
             undo: None,
             zoom: 100,
             focus_screen: 0,
             pending: [None; 5],
             drag: None,
+            dismissed: false,
             toast: "",
             reversed: [false; 5],
         }
@@ -195,6 +199,10 @@ impl Default for Model {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    Cal(super::calibration::Op),
+    DismissNotice,
+    Identify(usize),
+    SaveName,
     Window(u32),
     Page(usize),
     Tab(usize),
@@ -299,6 +307,13 @@ impl Model {
         }
     }
     pub fn apply(&mut self, a: Action) {
+        if let Action::Cal(op) = a {
+            self.calibrate(op);
+            return;
+        }
+        if matches!(a, Action::Page(_) | Action::Modal(90)) {
+            self.dismissed = false;
+        }
         let screens = self.screens;
         let can_off = self.screens.iter().filter(|s| !s.off).count() > 1;
         use Action::*;
@@ -308,6 +323,7 @@ impl Model {
             .find(|s| s.id == self.selected)
             .unwrap();
         match a {
+            DismissNotice => self.dismissed = true,
             Page(n) if n < NAV.len() => {
                 if self.page != n {
                     self.page = n
@@ -315,12 +331,24 @@ impl Model {
                 self.modal = 0
             }
             Switch(i) if i < 13 => self.flags ^= 1 << i,
+            Modal(9) => {
+                self.focus_screen = if self.current().off {
+                    screens.iter().position(|s| !s.off).unwrap_or(0)
+                } else {
+                    self.selected as usize
+                };
+                self.modal = 9;
+            }
+            Identify(i) if i < 5 && !screens[i].off => self.focus_screen = i,
             Modal(i) => self.modal = i,
             Latency(i) => {
                 self.latency = i;
                 self.modal = 0
             }
-            Notice(i) => self.notice = i,
+            Notice(i) => {
+                self.dismissed = false;
+                self.notice = i
+            }
             Volume(v) => {
                 self.volume = v.min(100);
                 self.volume_hud = true;

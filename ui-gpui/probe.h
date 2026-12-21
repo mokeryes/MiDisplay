@@ -11,6 +11,7 @@ extern "C" {
 // 103 capture ended, 104 error, 105 group opened, 106 save preferences, 107 status, 108 active tab.
 // 16/17 show/hide notification, 18 modal, 19 toggle module.
 // Events 109 borrowed UTF-8 display name (copy before return), 110 fullscreen, 111 modal.
+// 112 calibration changed on release, 113 commit the name editor.
 void md_name(uint32_t index, const uint8_t *data, uintptr_t length);
 typedef void (*MDProbeEvent)(uint32_t, uintptr_t, uint32_t);
 void md_run(MDProbeEvent callback);

@@ -2,6 +2,7 @@
 use gpui::{prelude::*, *};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{sync::OnceLock, time::Instant};
+mod calibration;
 mod center;
 mod icons;
 mod kit;
@@ -113,12 +114,12 @@ fn options(role: u32, display: &dyn PlatformDisplay) -> WindowOptions {
     let mut rect = match role {
         RULERS => display.bounds(),
         NOTICE => Bounds::centered_at(
-            point(safe.right() - px(198.), safe.top() + px(65.)),
-            size(px(374.), px(100.)),
+            point(safe.right() - px(212.), safe.top() + px(77.)),
+            size(px(423.), px(154.)),
         ),
         HUD => Bounds::centered_at(
             point(safe.center().x, safe.bottom() - px(108.)),
-            size(px(342.), px(90.)),
+            size(px(392.), px(144.)),
         ),
         PANEL => Bounds::centered_at(
             safe.center(),
@@ -185,10 +186,39 @@ pub extern "C" fn md_run(callback: Event) {
         md_request(CENTER, 0);
     });
     app.run(move |cx| {
+        cx.text_system()
+            .add_fonts(vec![
+                std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/NotoSansSC-400.ttf")),
+                std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/NotoSansSC-500.ttf")),
+                std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/NotoSansSC-600.ttf")),
+            ])
+            .expect("embedded Noto Sans SC");
+        let calibrating = std::rc::Rc::new(std::cell::Cell::new(false));
+        let keys = calibrating.clone();
         let active = std::rc::Rc::new(std::cell::Cell::new(0usize));
         let keyboard = active.clone();
         cx.intercept_keystrokes(move |e, w, cx| {
             let key = e.keystroke.key.as_str();
+            if keys.get() {
+                match key {
+                    "escape" => dispatch(Action::Cal(calibration::Op::Finish(false))),
+                    "enter" => dispatch(Action::Cal(calibration::Op::Finish(true))),
+                    "left" | "right" | "up" | "down" => {
+                        let step = if e.keystroke.modifiers.shift { 100 } else { 10 };
+                        dispatch(Action::Cal(calibration::Op::Nudge(
+                            matches!(key, "left" | "right"),
+                            if matches!(key, "left" | "up") {
+                                -step
+                            } else {
+                                step
+                            },
+                        )));
+                    }
+                    _ => return,
+                }
+                cx.stop_propagation();
+                return;
+            }
             if (20..=22).contains(&keyboard.get()) && key != "escape" {
                 let md = e.keystroke.modifiers;
                 let k = format!(
@@ -245,6 +275,9 @@ pub extern "C" fn md_run(callback: Event) {
         cx.spawn(async move |cx| {
             let mut windows: Vec<Opened> = vec![];
             let mut model = Model::default();
+            let identify_timer = std::rc::Rc::new(std::cell::Cell::new(0u64));
+            let activity = std::rc::Rc::new(std::cell::Cell::new(Instant::now()));
+            let session = std::rc::Rc::new(std::cell::Cell::new(0u64));
             while let Ok(msg) = rx.recv().await {
                 let cmd = match msg {
                     Message::Host(code, _) if code < BRIGHTNESS || code == NOTICE || code == 17 => {
@@ -274,14 +307,47 @@ pub extern "C" fn md_run(callback: Event) {
                             }
                             other => other,
                         };
+                        if let Action::Cal(op) = a
+                            && op != calibration::Op::Idle
+                        {
+                            activity.set(Instant::now());
+                        }
+                        if let Action::SaveName = a {
+                            callback(113, 0, 0);
+                            continue;
+                        }
                         model.apply(a);
+                        if old.modal == 9 || model.modal == 9 {
+                            let handle = identify_timer.clone();
+                            let token = handle.get() + 1;
+                            if old.modal != model.modal || matches!(a, Action::Identify(_)) {
+                                handle.set(token);
+                                if model.modal == 9 {
+                                    cx.spawn(async move |cx| {
+                                        cx.background_executor()
+                                            .timer(std::time::Duration::from_secs(4))
+                                            .await;
+                                        if handle.get() == token {
+                                            dispatch(Action::Modal(0));
+                                        }
+                                    })
+                                    .detach();
+                                }
+                            }
+                        }
+                        if matches!(a, Action::Cal(calibration::Op::Release)) && old.cal.active {
+                            callback(112, 0, u32::from(old.cal.changed()));
+                        }
+                        if old.cal.active && !model.cal.active {
+                            md_request(HIDE_RULERS, 0);
+                        }
                         if let Action::Modal(30) = a {
                             let name = model.current().label();
                             let c = std::ffi::CString::new(name).unwrap();
                             callback(109, c.as_ptr() as usize, model.selected as u32);
                         }
-                        if (old.modal == 90) != (model.modal == 90) {
-                            callback(110, 0, (model.modal == 90) as u32);
+                        if matches!(old.modal, 90 | 9) != matches!(model.modal, 90 | 9) {
+                            callback(110, 0, matches!(model.modal, 90 | 9) as u32);
                         }
                         if model.modal != old.modal {
                             active.set(model.modal);
@@ -371,6 +437,56 @@ pub extern "C" fn md_run(callback: Event) {
                     callback(103, 0, 0);
                     continue;
                 }
+                if cmd == RULERS {
+                    if model.cal.active {
+                        continue;
+                    }
+                    if model.screens.iter().filter(|s| !s.off).count() < 2 {
+                        dispatch(Action::Toast("至少需要两块活跃屏幕"));
+                        continue;
+                    }
+                    if model.pending.iter().any(Option::is_some) {
+                        dispatch(Action::Toast("请等待信号源切换完成"));
+                        continue;
+                    }
+                    model.begin_calibration();
+                    calibrating.set(true);
+                    activity.set(Instant::now());
+                    session.set(session.get() + 1);
+                    let token = session.get();
+                    let serial = session.clone();
+                    let time = activity.clone();
+                    let visible = calibrating.clone();
+                    cx.spawn(async move |cx| {
+                        let mut hidden = None;
+                        while visible.get() && serial.get() == token {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(200))
+                                .await;
+                            if !visible.get() || serial.get() != token {
+                                break;
+                            }
+                            if time.get().elapsed().as_secs() >= 600 {
+                                dispatch(Action::Cal(calibration::Op::Finish(false)));
+                                break;
+                            }
+                            if time.get().elapsed().as_millis() >= 3200
+                                && hidden != Some(time.get())
+                            {
+                                hidden = Some(time.get());
+                                dispatch(Action::Cal(calibration::Op::Idle));
+                            }
+                        }
+                    })
+                    .detach();
+                } else if matches!(cmd, HIDE_RULERS | CLEAR) && calibrating.replace(false) {
+                    if model.cal.active {
+                        model.apply(Action::Cal(calibration::Op::Finish(false)));
+                    }
+                    let message = model.toast;
+                    model.toast = "";
+                    dispatch(Action::Toast(message));
+                }
                 let role = match cmd {
                     HIDE_PANEL => PANEL,
                     HIDE_HUD => HUD,
@@ -398,7 +514,9 @@ pub extern "C" fn md_run(callback: Event) {
                 }
                 let displays = cx.update(|cx| {
                     if role == RULERS {
-                        cx.displays()
+                        let mut physical = cx.displays();
+                        physical.sort_by_key(|d| (d.bounds().left(), d.bounds().top()));
+                        physical
                     } else {
                         cx.primary_display().into_iter().collect()
                     }
@@ -410,12 +528,7 @@ pub extern "C" fn md_run(callback: Event) {
                             if role == CENTER {
                                 w.set_window_title("MiDisplay · GPUI G2");
                             }
-                            cx.new(|_| Surface {
-                                role,
-                                index,
-                                model,
-                                offset: 0.,
-                            })
+                            cx.new(|_| Surface { role, index, model })
                         })
                         .await;
                     match result {

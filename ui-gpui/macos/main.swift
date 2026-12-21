@@ -27,6 +27,8 @@ final class Host: NSObject {
   weak var panel: NSWindow?
   weak var center: NSWindow?
   weak var hud: NSWindow?
+  weak var firstRuler: NSWindow?
+  var dragObserved = false
   let owned = NSHashTable<NSWindow>.weakObjects()
   var monitors = [Any]()
   var modal: UInt32 = 0
@@ -146,6 +148,9 @@ final class Host: NSObject {
         if let url = Bundle.main.url(forResource: "AppLogo-Mac", withExtension: "png") {
           NSApp.applicationIconImage = NSImage(contentsOf: url)
         }
+        if let url = Bundle.main.url(forResource: "NotoSansSC-400", withExtension: "ttf") {
+          CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
+        }
         configureMenu()
         if let v = prefs.object(forKey: "appearance-v1") as? NSNumber { send(13, v.uint32Value) }
       }
@@ -170,7 +175,7 @@ final class Host: NSObject {
               self.toggle()
               return nil
             }
-            if e.keyCode == 53 && self.modal == 30 { return e }
+            if e.keyCode == 53 && self.modal == 30 { send(18,0); return nil }
             if e.keyCode == 53 {
               send(18, 0)
               self.outside()
@@ -209,27 +214,36 @@ final class Host: NSObject {
   }
   func outside() { if panel?.isVisible == true { send(7) } }
   @objc func toggle() { if panel?.isVisible == true { outside() } else { send(1) } }
+  var editor: NSTextField?
+  var editingScreen: UInt32 = 0
   func rename(_ name: String, _ i: UInt32) {
-    guard let win = center else { return }
-    let alert = NSAlert()
-    alert.messageText = "重命名显示器"
-    alert.addButton(withTitle: "保存")
-    alert.addButton(withTitle: "取消")
-    let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 28))
+    guard let win = center, let parent = win.contentView else { return }
+    editor?.removeFromSuperview()
+    let field = NSTextField(frame: NSRect(x: parent.bounds.midX - 184, y: parent.bounds.midY - 35,
+                                         width: 286, height: 26))
+    field.autoresizingMask = [.minXMargin, .maxXMargin, .minYMargin, .maxYMargin]
+    field.isBordered = false
+    field.drawsBackground = false
+    field.focusRingType = .none
+    field.usesSingleLineMode = true
+    field.font = NSFont(name: "NotoSansSC-Regular", size: 14) ?? .systemFont(ofSize:14)
+    field.textColor = (prefs.integer(forKey: "appearance-v1") & 256) != 0 ? .white : .black
     field.stringValue = name
-    alert.accessoryView = field
-    alert.window.initialFirstResponder = field
-    alert.beginSheetModal(for: win) { result in
-      send(18, 0)
-      if result == .alertFirstButtonReturn {
-        let value = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty && value.count <= 16 && value.utf8.count <= 64 else {
-          NSSound.beep()
-          return
-        }
-        Array(value.utf8).withUnsafeBufferPointer { md_name(i, $0.baseAddress, UInt($0.count)) }
-      }
+    field.target = self
+    field.action = #selector(saveName)
+    editingScreen = i
+    editor = field
+    parent.addSubview(field)
+    win.makeFirstResponder(field)
+    field.selectText(nil)
+  }
+  @objc func saveName() {
+    guard let field = editor else { return }
+    let value = field.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
+    guard !value.isEmpty && value.count <= 16 && value.utf8.count <= 64 else {
+      NSSound.beep(); field.selectText(nil); return
     }
+    Array(value.utf8).withUnsafeBufferPointer { md_name(editingScreen, $0.baseAddress, UInt($0.count)) }
   }
   @objc func syncLights() {
     guard let win = center, !win.styleMask.contains(.fullScreen) else { return }
@@ -240,7 +254,7 @@ final class Host: NSObject {
       b.setFrameOrigin(NSPoint(x: pos.x - b.frame.width / 2, y: pos.y - b.frame.height / 2))
     }
   }
-  func configure(_ role: UInt32, _ view: NSView) {
+  func configure(_ role: UInt32, _ view: NSView, _ index: UInt32) {
     guard let win = view.window else {
       check(false, "native view detached")
       return
@@ -252,6 +266,21 @@ final class Host: NSObject {
       win.hasShadow = role == 1
       win.hidesOnDeactivate = false
       win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+    }
+    if (role == 3 || role == 16), let parent = view.superview,
+       !parent.subviews.contains(where: { $0.identifier?.rawValue == "MiDisplayGlass" }) {
+      let size = role == 3 ? NSSize(width: 316, height: 68) : NSSize(width: 347, height: 77)
+      let blur = NSVisualEffectView(frame: NSRect(x: view.frame.midX - size.width / 2,
+        y: view.frame.midY - size.height / 2, width: size.width, height: size.height))
+      blur.identifier = NSUserInterfaceItemIdentifier("MiDisplayGlass")
+      blur.material = role == 3 ? .hudWindow : .popover
+      blur.blendingMode = .behindWindow
+      blur.state = .active
+      blur.wantsLayer = true
+      blur.layer?.cornerRadius = role == 3 ? 34 : 21
+      blur.layer?.masksToBounds = true
+      parent.addSubview(blur, positioned: .below, relativeTo: view)
+      log("glass role=\(role) size=\(size)")
     }
     switch role {
     case 1:
@@ -308,6 +337,7 @@ final class Host: NSObject {
       let token = hudToken
       later(1.55) { [weak self] in if self?.hudToken == token { send(8) } }
     case 4:
+      if index == 0 { firstRuler = win }
       win.ignoresMouseEvents = automatic
       if let screen = win.screen,
         let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
@@ -316,7 +346,10 @@ final class Host: NSObject {
         win.setFrame(screen.frame, display: true)
         check(win.frame.equalTo(screen.frame), "edge bounds")
       }
-      if !automatic { later(10) { [weak win] in if win?.isVisible == true { send(9) } } }
+      if !automatic {
+        win.level = mode == "--exercise" ? .floating : .screenSaver
+        win.makeKeyAndOrderFront(nil)
+      }
     default: break
     }
     if !automatic && (role == 2 || role == 1) {
@@ -355,11 +388,34 @@ final class Host: NSObject {
   func groupReady(_ role: UInt32) {
     if mode == "--showcase" && role == 2 && loops == 0 {
       loops += 1
+      if CommandLine.arguments.contains("--listen") { send(12, 7); send(15) }
       log("showcase ready")
     }
     if mode == "--exercise" {
       later(0.25) { [self] in
-        if role == 2 {
+        if role == 4 {
+          guard let window = firstRuler else { check(false,"first ruler");send(6);return }
+          let box = window.frame
+          func mouse(_ type: NSEvent.EventType, _ dy: CGFloat) {
+            let p = NSPoint(x: box.width - 29, y: box.height / 2 - dy)
+            if let event = NSEvent.mouseEvent(with: type, location: p, modifierFlags: [],
+              timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+              context: nil, eventNumber: 1, clickCount: 1, pressure: 1) {
+              window.sendEvent(event)
+            }
+          }
+          mouse(.leftMouseDown,0)
+          later(0.08) { mouse(.leftMouseDragged,48) }
+          later(0.16) { mouse(.leftMouseUp,48) }
+          later(0.32) { [self] in
+            check(dragObserved,"edge grip drag updates shared layout")
+            send(9)
+            later(0.22) { [self] in
+              check(firstRuler?.isVisible != true && center?.isVisible == true,"calibration closed")
+              send(6)
+            }
+          }
+        } else if role == 2 {
           check(center?.isVisible == true, "center visible")
           check(NSApp.mainMenu?.items.count ?? 0 >= 3, "application menu")
           check(status?.button?.toolTip?.contains("传输中") == true, "status label")
@@ -391,7 +447,7 @@ final class Host: NSObject {
                 check(buttons.count == 3 && aligned && window.titlebarAppearsTransparent
                   && window.contentView?.bounds.size == window.frame.size,
                   "integrated traffic lights after resize")
-                send(6)
+                send(4)
               }
             }
           }
@@ -468,6 +524,7 @@ final class Host: NSObject {
       if let status { NSStatusBar.system.removeStatusItem(status) }
       log("quit failures=\(failures)")
     case 102:
+      if value == 9 && !automatic { center?.makeKeyAndOrderFront(nil) }
       if mode == "--cycles" && value == 7 {
         if loops % 25 == 0 {
           later(1) { [self] in
@@ -509,7 +566,15 @@ final class Host: NSObject {
           if win.styleMask.contains(.fullScreen) { win.toggleFullScreen(nil) }
         }
       }
-    case 111: modal = value
+    case 112: dragObserved = value != 0
+    case 113: saveName()
+    case 111:
+      modal = value
+      if value != 30, let field = editor {
+        field.removeFromSuperview()
+        editor = nil
+        center?.makeFirstResponder(center?.contentView?.subviews.first)
+      }
     case 106:
       if !automatic { prefs.set(Int(value), forKey: "appearance-v1") }
     case 107: updateIcon(value)
@@ -546,7 +611,7 @@ func bridge(_ event: UInt32, _ raw: UInt, _ value: UInt32) {
   if (1...4).contains(event) || event == 16, let ptr = UnsafeRawPointer(bitPattern: raw) {
     let view = Unmanaged<NSView>.fromOpaque(ptr).takeUnretainedValue()
     // Window operations may synchronously dispatch events. Defer out of Rust's App borrow.
-    DispatchQueue.main.async { host.configure(event, view) }
+    DispatchQueue.main.async { host.configure(event, view, value) }
   } else if event == 101 {
     host.event(event, raw, value)
   } else {

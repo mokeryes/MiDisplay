@@ -74,6 +74,8 @@ with tempfile.TemporaryDirectory(dir=out) as temp:
 
 exercise = sp.run([binary, "--exercise"], timeout=12, check=True, text=True, stderr=sp.PIPE)
 (out / "exercise.log").write_text(exercise.stderr)
+assert "pass edge grip drag updates shared layout" in exercise.stderr
+assert "pass calibration closed" in exercise.stderr
 assert "pass keyboard selects collaboration" in exercise.stderr
 assert "pass menu route reuses center" in exercise.stderr and "quit failures=0" in exercise.stderr
 print("AppKit menu, keyboard and single-window checks passed")

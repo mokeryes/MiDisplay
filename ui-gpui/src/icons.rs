@@ -37,6 +37,7 @@ pub fn path(name: &str) -> &'static str {
         "text" => "M5 6h14M5 12h14M5 18h8",
         "right" => "M10 7l5 5-5 5",
         "up" => "M12 17V3m-6 6 6-6 6 6M4 20h16",
+        "chevron-down" => "M6 9l6 6 6-6",
         "down" => "M12 3v14m-6-6 6 6 6-6M4 20h16",
         "pause" => "M9 5v14m6-14v14",
         "play" => "M7 4l12 8-12 8z",
