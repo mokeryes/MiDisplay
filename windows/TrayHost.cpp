@@ -1114,7 +1114,7 @@ namespace
                     {
                         return FALSE;
                     }
-                    if (cds->cbData == 0 || cds->cbData > kMaxGpuiCommandJsonBytes)
+                    if (cds->cbData == 0 || cds->cbData > MiDisplay::GpuiIpc::kMaxGpuiCommandJsonBytes)
                     {
                         return FALSE;
                     }
@@ -1800,6 +1800,7 @@ namespace
             {
                 TrayHost& host;
                 AppState& app;
+                WindowsGpuiBackend(TrayHost& h, AppState& a) : host(h), app(a) {}
 
                 bool SelectDisplay(int monitorSlot) override
                 {
@@ -1881,6 +1882,7 @@ namespace
                     {
                         TrayHost& host;
                         AppState& app;
+                        HostAdapter(TrayHost& h, AppState& a) : host(h), app(a) {}
                         bool IdentifyAllScreens() override
                         {
                             auto snap = app.Snapshot();
@@ -1973,6 +1975,8 @@ namespace
                         TrayHost& host;
                         AppState& app;
                         TrayProtocol::Snapshot snap;
+                        CollabAdapter(TrayHost& h, AppState& a, TrayProtocol::Snapshot s)
+                            : host(h), app(a), snap(std::move(s)) {}
 
                         bool ScanPeers() override { app.ScanPeersNow(); return true; }
                         bool ConnectManualIp(std::string_view ip) override
@@ -2160,6 +2164,7 @@ namespace
                     {
                         TrayHost& host;
                         AppState& app;
+                        AudioAdapter(TrayHost& h, AppState& a) : host(h), app(a) {}
 
                         static AudioMixerCommandPayload MakePayload(
                             AudioUiOp op, int val = 0, std::string_view t1 = {}, std::string_view t2 = {})
@@ -2297,6 +2302,7 @@ namespace
                     {
                         TrayHost& host;
                         AppState& app;
+                        PrefsAdapter(TrayHost& h, AppState& a) : host(h), app(a) {}
 
                         bool RefreshSystemStatus() override
                         {
