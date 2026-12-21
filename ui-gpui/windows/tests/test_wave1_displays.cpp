@@ -852,6 +852,7 @@ void TestCatalogOverflowAndTrayToolsMapping()
     std::wcsncpy(s.ddcInputs[0].label, L"DP", 23);
     std::wcsncpy(s.physicalDisplays[1].stableKey, L"D1", 95);
     s.physicalDisplays[1].manualDiagonalInches = 27.5;
+    s.source = -1;
 
     auto adapted = BuildFromTraySnapshot(s, 99u);
     assert(adapted.has_value());
@@ -862,6 +863,29 @@ void TestCatalogOverflowAndTrayToolsMapping()
     assert(adapted->displays[1].detail.tools.inches == "27.5");
     assert(adapted->displays[1].detail.tools.ports.size() == 1u);
     assert(adapted->displays[1].detail.tools.ports[0].label.find("本机") != std::string::npos);
+    // P1-2: DDC dto.input resolves local anchored encoded port when rawInput <= 0.
+    assert(adapted->displays[1].input == ((0x60u << 16) | 0x0Fu));
+
+    // P1-2: rawInput matching a port's code takes precedence over isLocalAnchored.
+    s.ddcInputCount = 3;
+    s.ddcInputs[1].vcpOpcode = 0x60;
+    s.ddcInputs[1].code = 0x11;
+    s.ddcInputs[1].isLocalAnchored = false;
+    std::wcsncpy(s.ddcInputs[1].label, L"HDMI 1", 23);
+    s.ddcInputs[2].vcpOpcode = 0xF4;
+    s.ddcInputs[2].code = 0x90;
+    s.ddcInputs[2].isLocalAnchored = false;
+    std::wcsncpy(s.ddcInputs[2].label, L"Custom", 23);
+    s.source = 0x11;
+    auto adaptedByCode = BuildFromTraySnapshot(s, 99u);
+    assert(adaptedByCode.has_value());
+    assert(adaptedByCode->displays[1].input == ((0x60u << 16) | 0x11u));
+
+    // P1-2: exact encoded rawInput match selects custom VCP opcode port.
+    s.source = static_cast<int>((0xF4u << 16) | 0x90u);
+    auto adaptedByExact = BuildFromTraySnapshot(s, 99u);
+    assert(adaptedByExact.has_value());
+    assert(adaptedByExact->displays[1].input == ((0xF4u << 16) | 0x90u));
 }
 
 } // namespace

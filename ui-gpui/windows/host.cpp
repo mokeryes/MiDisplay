@@ -14,6 +14,7 @@
 #include "snapshot.hpp"
 #include <algorithm>
 #include <cmath>
+#include <commctrl.h>
 #include <cstdio>
 #include <cwchar>
 #include <deque>
@@ -49,10 +50,22 @@ std::optional<PendingRenamePrompt> pendingRenamePrompt;
 uint64_t lastSnapshotSession{ 0u };
 uint32_t lastSnapshotGeneration{ 0u };
 
+constexpr UINT_PTR kPanelSubclassId = 0x4D440001u;
+constexpr UINT_PTR kCenterSubclassId = 0x4D440002u;
+
 HWND endpoint{}, peer{}, foreground{};
 HWND panel{}, centerWin{};
 DWORD peerPid{};
+int modalDialogDepth{};
 bool child{}, liveMode{}, failed{}, complete{}, preview{};
+
+struct ModalDialogGuard
+{
+    ModalDialogGuard() noexcept { ++modalDialogDepth; }
+    ~ModalDialogGuard() noexcept { --modalDialogDepth; }
+    ModalDialogGuard(const ModalDialogGuard&) = delete;
+    ModalDialogGuard& operator=(const ModalDialogGuard&) = delete;
+};
 unsigned light{}, expected{}, stage{};
 std::set<HMONITOR> screens;
 NOTIFYICONDATAW tray{};
@@ -159,6 +172,50 @@ std::string MakeCancelledCommandJson(const MiDisplay::GpuiIpc::CommandJson& orig
     return built.value_or(std::string{});
 }
 
+struct HotkeySuspendGuard
+{
+    HWND trayWindow{};
+    HWND senderWindow{};
+    bool active{ false };
+
+    HotkeySuspendGuard(HWND targetTray, HWND sender) noexcept
+        : trayWindow(targetTray), senderWindow(sender)
+    {
+        if (matches(trayWindow, peerPid) && senderWindow)
+        {
+            DWORD_PTR ignored{};
+            SendMessageTimeoutW(
+                trayWindow,
+                static_cast<UINT>(Command::SetHotkeysSuspended),
+                reinterpret_cast<WPARAM>(senderWindow),
+                static_cast<LPARAM>(1),
+                SMTO_ABORTIFHUNG,
+                500,
+                &ignored);
+            active = true;
+        }
+    }
+
+    ~HotkeySuspendGuard() noexcept
+    {
+        if (active && matches(trayWindow, peerPid) && senderWindow)
+        {
+            DWORD_PTR ignored{};
+            SendMessageTimeoutW(
+                trayWindow,
+                static_cast<UINT>(Command::SetHotkeysSuspended),
+                reinterpret_cast<WPARAM>(senderWindow),
+                static_cast<LPARAM>(0),
+                SMTO_ABORTIFHUNG,
+                500,
+                &ignored);
+        }
+    }
+
+    HotkeySuspendGuard(const HotkeySuspendGuard&) = delete;
+    HotkeySuspendGuard& operator=(const HotkeySuspendGuard&) = delete;
+};
+
 // Intercepts interactive UI ops on the Win32 UI thread (never inside MDProbeEvent!)
 // and enriches the CommandJson with user input before forwarding to MiDisplay.exe.
 std::string ProcessInteractiveCommand(HWND ownerHwnd, const std::string& rawJson)
@@ -171,10 +228,12 @@ std::string ProcessInteractiveCommand(HWND ownerHwnd, const std::string& rawJson
     const std::string& op = parsed->op;
     HWND const dialogOwner = (centerWin && IsWindowVisible(centerWin)) ? centerWin : ownerHwnd;
 
-    // 1. Confirmation dialogs for destructive or disruptive ops
-    if (op == "forget" || op == "rebuild" || op == "swap" || op == "learn" ||
+    // 1. Confirmation dialogs for destructive or disruptive ops ("swap"/"rebuild" already confirmed in GPUI live::confirm)
+    if (op == "forget" || op == "learn" ||
+        op == "portRemove" || op == "portReset" || op == "unbind" || op == "restart" ||
         op == "peer.forget" || op == "pref.clear" || op == "pref.install")
     {
+        ModalDialogGuard modalGuard;
         MiDisplay::Win32Dialogs::PromptRequest req{};
         req.kind = MiDisplay::Win32Dialogs::PromptKind::Confirm;
         if (op == "forget")
@@ -182,20 +241,30 @@ std::string ProcessInteractiveCommand(HWND ownerHwnd, const std::string& rawJson
             req.title = L"删除离线配置";
             req.message = L"确定删除此离线显示器的保存配置吗？";
         }
-        else if (op == "rebuild")
-        {
-            req.title = L"重建显示拓扑";
-            req.message = L"确定重新枚举并恢复显示拓扑吗？";
-        }
-        else if (op == "swap")
-        {
-            req.title = L"互换屏幕对应关系";
-            req.message = L"确定互换两台外接显示器的绑定关系吗？";
-        }
         else if (op == "learn")
         {
             req.title = L"试切输入端口";
             req.message = L"即将向显示器发送切源指令。请确认可以使用显示器按键切回当前画面。";
+        }
+        else if (op == "portRemove")
+        {
+            req.title = L"移除输入端口";
+            req.message = L"确定移除此自定义输入端口吗？";
+        }
+        else if (op == "portReset")
+        {
+            req.title = L"还原默认端口";
+            req.message = L"确定将输入端口列表还原为默认值吗？";
+        }
+        else if (op == "unbind")
+        {
+            req.title = L"解绑显示器";
+            req.message = L"确定解除此显示器与当前设备的绑定关系吗？";
+        }
+        else if (op == "restart")
+        {
+            req.title = L"重启 ADB 服务";
+            req.message = L"确定重启 ADB 服务吗？重启期间无线控制会短暂中断。";
         }
         else if (op == "peer.forget")
         {
@@ -224,6 +293,7 @@ std::string ProcessInteractiveCommand(HWND ownerHwnd, const std::string& rawJson
         {
             return rawJson;
         }
+        ModalDialogGuard modalGuard;
         MiDisplay::Win32Dialogs::PromptRequest req{};
         req.kind = MiDisplay::Win32Dialogs::PromptKind::Text;
         if (op == "address")
@@ -271,23 +341,52 @@ std::string ProcessInteractiveCommand(HWND ownerHwnd, const std::string& rawJson
         return updated.value_or(MakeCancelledCommandJson(*parsed));
     }
 
-    // 3. BLE pairing dual-field prompt (Device ID + masked Secret Token; zeroed in memory after send)
-    if (op == "pair" && parsed->value == 0u && parsed->text2.empty())
+    // 3. BLE pairing token prompt (manual value == 0: dual-field; discovered device value != 0: SecretToken)
+    if (op == "pair" && parsed->text2.empty())
     {
-        MiDisplay::Win32Dialogs::DualFieldRequest req{};
-        req.title = L"手动蓝牙配对";
-        req.label1 = L"设备短 ID（8 位十六进制，可留空自动识别）：";
-        req.label2 = L"配对密钥 Token：";
-        req.maskField2 = true;
-        auto res = MiDisplay::Win32Dialogs::ShowDualFieldPrompt(dialogOwner, req);
+        ModalDialogGuard modalGuard;
+        if (parsed->value == 0u)
+        {
+            MiDisplay::Win32Dialogs::DualFieldRequest req{};
+            req.title = L"手动蓝牙配对";
+            req.label1 = L"设备短 ID（8 位十六进制，可留空自动识别）：";
+            req.label2 = L"配对密钥 Token：";
+            req.maskField2 = true;
+            auto res = MiDisplay::Win32Dialogs::ShowDualFieldPrompt(dialogOwner, req);
+            if (!res.confirmed)
+            {
+                if (!res.utf8Value2.empty())
+                {
+                    SecureZeroMemory(res.utf8Value2.data(), res.utf8Value2.size());
+                }
+                return MakeCancelledCommandJson(*parsed);
+            }
+            auto updated = MiDisplay::GpuiIpc::AppendTextFieldsToCommandJson(rawJson, res.utf8Value1, res.utf8Value2);
+            if (!res.utf8Value2.empty())
+            {
+                SecureZeroMemory(res.utf8Value2.data(), res.utf8Value2.size());
+            }
+            return updated.value_or(MakeCancelledCommandJson(*parsed));
+        }
+
+        MiDisplay::Win32Dialogs::PromptRequest req{};
+        req.kind = MiDisplay::Win32Dialogs::PromptKind::SecretToken;
+        req.title = L"蓝牙配对密钥";
+        req.message = L"请输入该蓝牙设备的配对密钥 Token：";
+        req.maxChars = 64u;
+        auto res = MiDisplay::Win32Dialogs::ShowNativePrompt(dialogOwner, req);
         if (!res.confirmed)
         {
+            if (!res.utf8Value.empty())
+            {
+                SecureZeroMemory(res.utf8Value.data(), res.utf8Value.size());
+            }
             return MakeCancelledCommandJson(*parsed);
         }
-        auto updated = MiDisplay::GpuiIpc::AppendTextFieldsToCommandJson(rawJson, res.utf8Value1, res.utf8Value2);
-        if (!res.utf8Value2.empty())
+        auto updated = MiDisplay::GpuiIpc::AppendTextFieldsToCommandJson(rawJson, parsed->text, res.utf8Value);
+        if (!res.utf8Value.empty())
         {
-            SecureZeroMemory(res.utf8Value2.data(), res.utf8Value2.size());
+            SecureZeroMemory(res.utf8Value.data(), res.utf8Value.size());
         }
         return updated.value_or(MakeCancelledCommandJson(*parsed));
     }
@@ -295,6 +394,7 @@ std::string ProcessInteractiveCommand(HWND ownerHwnd, const std::string& rawJson
     // 4. Folder picker for default receive directory
     if (op == "peer.choose" && parsed->text.empty())
     {
+        ModalDialogGuard modalGuard;
         auto res = MiDisplay::Win32Dialogs::ShowFolderPickerDialog(dialogOwner, L"选择默认接收目录");
         if (!res.confirmed || res.utf8Value.empty())
         {
@@ -307,6 +407,7 @@ std::string ProcessInteractiveCommand(HWND ownerHwnd, const std::string& rawJson
     // 5. Save file dialog for exporting diagnostic logs
     if (op == "pref.export" && parsed->text.empty())
     {
+        ModalDialogGuard modalGuard;
         auto res = MiDisplay::Win32Dialogs::ShowSaveLogFileDialog(dialogOwner);
         if (!res.confirmed || res.utf8Value.empty())
         {
@@ -316,16 +417,19 @@ std::string ProcessInteractiveCommand(HWND ownerHwnd, const std::string& rawJson
         return updated.value_or(MakeCancelledCommandJson(*parsed));
     }
 
-    // 6. Hotkey capture dialogs (Soft KVM toggle + S05 brightness up/down)
+    // 6. Hotkey capture dialogs (Soft KVM toggle F1-F12 + S05 brightness up/down F1-F24)
     if ((op == "peer.record" || op == "pref.recordBrightnessUp" || op == "pref.recordBrightnessDown") &&
         parsed->text.empty())
     {
+        ModalDialogGuard modalGuard;
+        HotkeySuspendGuard suspendGuard(peer, ownerHwnd);
         std::wstring_view title = L"录制快捷键";
+        bool const allowF13ToF24 = (op != "peer.record");
         if (op == "peer.record") title = L"录制跨屏快捷键";
         else if (op == "pref.recordBrightnessUp") title = L"录制增加亮度快捷键";
         else if (op == "pref.recordBrightnessDown") title = L"录制降低亮度快捷键";
 
-        auto res = MiDisplay::Win32Dialogs::ShowHotkeyCaptureDialog(dialogOwner, title);
+        auto res = MiDisplay::Win32Dialogs::ShowHotkeyCaptureDialog(dialogOwner, title, allowF13ToF24);
         if (!res.confirmed || res.spec.empty())
         {
             return MakeCancelledCommandJson(*parsed);
@@ -427,10 +531,57 @@ bool clipPopup(HWND win, unsigned role)
     return false;
 }
 
+LRESULT CALLBACK WindowActivateSubclassProc(
+    HWND hwnd,
+    UINT msg,
+    WPARAM wParam,
+    LPARAM lParam,
+    UINT_PTR subclassId,
+    DWORD_PTR)
+{
+    if (msg == WM_ACTIVATE && preview)
+    {
+        WORD const activeState = LOWORD(wParam);
+        if (subclassId == kCenterSubclassId && activeState != WA_INACTIVE)
+        {
+            if (panel && IsWindow(panel) && IsWindowVisible(panel))
+            {
+                issue(7);
+            }
+        }
+        else if (subclassId == kPanelSubclassId && activeState == WA_INACTIVE)
+        {
+            if (modalDialogDepth == 0 && !KeepPanelVisibleOnDeactivate() &&
+                panel == hwnd && IsWindowVisible(hwnd))
+            {
+                issue(7);
+            }
+        }
+    }
+    else if (msg == WM_NCDESTROY)
+    {
+        if (subclassId == kPanelSubclassId && panel == hwnd)
+        {
+            panel = nullptr;
+        }
+        else if (subclassId == kCenterSubclassId && centerWin == hwnd)
+        {
+            centerWin = nullptr;
+        }
+        RemoveWindowSubclass(hwnd, WindowActivateSubclassProc, subclassId);
+    }
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
 void configure(HWND win, unsigned role)
 {
     if (!matches(win, GetCurrentProcessId()))
         return fail();
+    if (!IsWindow(win))
+    {
+        if (preview) return;
+        return fail();
+    }
     UINT flags = SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE;
     RECT rect{};
     GetWindowRect(win, &rect);
@@ -445,6 +596,7 @@ void configure(HWND win, unsigned role)
     if (role == 1)
     {
         panel = win;
+        SetWindowSubclass(win, WindowActivateSubclassProc, kPanelSubclassId, 0);
         SetWindowTextW(win, L"MiDisplay Panel");
         if (!clipPopup(win, role))
             std::fprintf(stderr, "Could not clip the shortcut panel\n");
@@ -459,6 +611,7 @@ void configure(HWND win, unsigned role)
     else if (role == 2)
     {
         centerWin = win;
+        SetWindowSubclass(win, WindowActivateSubclassProc, kCenterSubclassId, 0);
         SetWindowTextW(win, L"MiDisplay");
     }
     else if (role == 3)
@@ -496,7 +649,7 @@ void configure(HWND win, unsigned role)
 
     if (preview)
     {
-        if (role == 2 && panel && IsWindowVisible(panel))
+        if (role == 2 && panel && IsWindow(panel) && IsWindowVisible(panel))
             issue(7);
         if (role < 3 || role == 4)
             SetForegroundWindow(win);
@@ -629,6 +782,7 @@ LRESULT CALLBACK receive(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
             promptReq.message = L"请输入新的显示器名称：";
             promptReq.initialValue = MiDisplay::Win32Dialogs::Utf8ToWide(reqInfo.currentName);
             promptReq.maxChars = 64u;
+            ModalDialogGuard modalGuard;
             auto res = MiDisplay::Win32Dialogs::ShowNativePrompt(dialogOwner, promptReq);
             if (res.confirmed && !res.utf8Value.empty())
             {
@@ -672,7 +826,8 @@ LRESULT CALLBACK receive(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
             issue(w == 3 ? 8 : 17);
             return 0;
         }
-        if (preview && msg == WM_ACTIVATEAPP && !w && panel && IsWindowVisible(panel) && !KeepPanelVisibleOnDeactivate())
+        if (preview && msg == WM_ACTIVATEAPP && !w && modalDialogDepth == 0 &&
+            panel && IsWindow(panel) && IsWindowVisible(panel) && !KeepPanelVisibleOnDeactivate())
             issue(7);
         if (msg == WM_COPYDATA)
         {
@@ -709,7 +864,7 @@ LRESULT CALLBACK receive(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
             switch (static_cast<View>(w))
             {
             case View::TogglePanel:
-                issue((panel && IsWindowVisible(panel)) ? 7 : 1);
+                issue((panel && IsWindow(panel) && IsWindowVisible(panel)) ? 7 : 1);
                 break;
             case View::Panel:
             case View::ContextMenu:
@@ -853,8 +1008,15 @@ void events(uint32_t code, uintptr_t raw, uint32_t value)
     }
     else if (code == 107 && preview && !liveMode)
         PostMessageW(peer, TrayState, value, 0);
-    else if (code == 102 && value == 5 && !preview)
-        PostMessageW(peer, Retire, reinterpret_cast<WPARAM>(endpoint), 0);
+    else if (code == 102)
+    {
+        if (value == 5 || value == 7)
+            panel = nullptr;
+        if (value == 5)
+            centerWin = nullptr;
+        if (value == 5 && !preview)
+            PostMessageW(peer, Retire, reinterpret_cast<WPARAM>(endpoint), 0);
+    }
     else if (code == 104)
         fail();
 }
