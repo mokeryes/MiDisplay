@@ -11,7 +11,7 @@ LEGACY_DEST="/Applications/MonitorSwitch.app"
 # 始终重新构建，避免 build/ 里残留旧产物时跳过更新
 ./build.sh
 
-# 优雅通知正在运行的实例退出（触发 applicationWillTerminate 恢复软关闭显示器）
+# 优雅通知正在运行的实例退出（触发 Displays.swift SIGTERM -> send(6) 恢复软关闭显示器）
 pkill -TERM -x MiDisplay 2>/dev/null || true
 pkill -TERM -x MonitorSwitch 2>/dev/null || true
 
