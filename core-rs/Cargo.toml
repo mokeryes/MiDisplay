@@ -1,0 +1,74 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/midisplay-proto",
+    "crates/midisplay-crypto",
+    "crates/midisplay-clock",
+    "crates/midisplay-net",
+    "crates/midisplay-audio",
+    "crates/midisplay-display-sync",
+    "crates/midisplay-synergy",
+    "crates/midisplay-runtime",
+    "crates/midisplay-ffi-c",
+    "crates/midisplay-sim",
+]
+exclude = [
+    "crates/midisplay-ffi-ohos",
+    "crates/midisplay-mcp",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.81"
+publish = false
+
+[workspace.dependencies]
+aes-gcm = "0.10"
+arc-swap = "1"
+base64 = "0.22"
+bitflags = "2"
+blake3 = { version = "1", default-features = false }
+cargo_metadata = "0.19"
+cbindgen = "0.28"
+cc = "1"
+chacha20poly1305 = "0.10"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+getrandom = "0.2"
+hkdf = "0.12"
+hmac = "0.12"
+lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode", "frame"] }
+mio = { version = "1", features = ["os-poll", "net"] }
+p256 = { version = "0.13", features = ["ecdsa", "ecdh"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+serde = { version = "1", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+sha2 = "0.10"
+snow = { version = "0.9", default-features = false, features = ["default-resolver"] }
+socket2 = { version = "0.5", features = ["all"] }
+subtle = "2"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+zeroize = { version = "1", features = ["derive"] }
+
+midisplay-proto = { path = "crates/midisplay-proto" }
+midisplay-crypto = { path = "crates/midisplay-crypto" }
+midisplay-clock = { path = "crates/midisplay-clock" }
+midisplay-net = { path = "crates/midisplay-net" }
+midisplay-audio = { path = "crates/midisplay-audio" }
+midisplay-display-sync = { path = "crates/midisplay-display-sync" }
+midisplay-synergy = { path = "crates/midisplay-synergy" }
+midisplay-runtime = { path = "crates/midisplay-runtime" }
+midisplay-ffi-c = { path = "crates/midisplay-ffi-c" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+strip = "debuginfo"

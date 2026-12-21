@@ -46,6 +46,104 @@ public enum CoreAudioDirectedRendererError: AudioOSStatusError, Equatable, Custo
     }
 }
 
+/// 纯策略选择器：将多声道（如 HDMI 8ch LPCM）或非 LPCM 物理输出流安全协商为立体声 2ch LPCM。
+///
+/// 实机诊断证实：部分 HDMI 2.1 / AppleDCP 外接显示器默认以 `8ch 24-bit 48kHz LPCM` 物理流格式上线，
+/// 导致 `coreaudiod` 启动 IO 时等待 10s 无法建立硬件时间线并返回 `OSStatus=0x73746F70 ('stop')`；
+/// 将其输出流 `kAudioStreamPropertyPhysicalFormat` 切换至 `2ch 48kHz LPCM` 后 AUHAL 可在 ~20ms 内稳定启动。
+public enum CoreAudioPhysicalFormatSelector {
+    public static func selectPreferredStereoPhysicalFormat(
+        current: AudioStreamBasicDescription,
+        available: [AudioStreamRangedDescription],
+        targetSampleRate: Double = 48_000.0,
+        prefer16Bit: Bool = false
+    ) -> AudioStreamBasicDescription? {
+        if !prefer16Bit,
+           current.mFormatID == kAudioFormatLinearPCM,
+           current.mChannelsPerFrame >= 1,
+           current.mChannelsPerFrame <= 2 {
+            return nil
+        }
+
+        var bestFormat: AudioStreamBasicDescription?
+        var bestScore = Int.min
+
+        for ranged in available {
+            var candidate = ranged.mFormat
+            guard candidate.mFormatID == kAudioFormatLinearPCM,
+                  candidate.mChannelsPerFrame == 2 else {
+                continue
+            }
+
+            let minRate = ranged.mSampleRateRange.mMinimum
+            let maxRate = ranged.mSampleRateRange.mMaximum
+            let rangeCoversTarget = minRate > 0 && maxRate >= minRate
+                && targetSampleRate >= (minRate - 1.0)
+                && targetSampleRate <= (maxRate + 1.0)
+            let exactTarget = abs(candidate.mSampleRate - targetSampleRate) < 1.0
+
+            if candidate.mSampleRate <= 0 {
+                if rangeCoversTarget {
+                    candidate.mSampleRate = targetSampleRate
+                } else if minRate > 0 {
+                    candidate.mSampleRate = minRate
+                } else {
+                    continue
+                }
+            } else if !exactTarget && rangeCoversTarget {
+                candidate.mSampleRate = targetSampleRate
+            }
+
+            let isSameAsCurrent = abs(candidate.mSampleRate - current.mSampleRate) < 1.0
+                && candidate.mFormatID == current.mFormatID
+                && candidate.mFormatFlags == current.mFormatFlags
+                && candidate.mChannelsPerFrame == current.mChannelsPerFrame
+                && candidate.mBitsPerChannel == current.mBitsPerChannel
+            if isSameAsCurrent {
+                continue
+            }
+
+            var score = 0
+            if abs(candidate.mSampleRate - targetSampleRate) < 1.0 {
+                score += 300
+            } else if current.mSampleRate > 0 && abs(candidate.mSampleRate - current.mSampleRate) < 1.0 {
+                score += 200
+            } else if abs(candidate.mSampleRate - 44_100.0) < 1.0 {
+                score += 100
+            }
+
+            if prefer16Bit {
+                switch candidate.mBitsPerChannel {
+                case 16: score += 40
+                case 24: score += 30
+                case 20: score += 20
+                case 32: score += 10
+                default: break
+                }
+            } else {
+                switch candidate.mBitsPerChannel {
+                case 24: score += 40
+                case 32: score += 30
+                case 16: score += 20
+                case 20: score += 10
+                default: break
+                }
+            }
+
+            if candidate.mFormatFlags == current.mFormatFlags {
+                score += 5
+            }
+
+            if score > bestScore {
+                bestScore = score
+                bestFormat = candidate
+            }
+        }
+
+        return bestFormat
+    }
+}
+
 // MARK: - RT-Safe Preallocated Render Slot & Context (Zero Locks, Zero Allocations, Zero ObjC)
 
 private struct DirectedRenderSlot {
@@ -67,6 +165,7 @@ private struct DirectedOutputRenderContext {
     var outputChannels: Int32
     var isLoudspeaker: Int32
     var hasAecRefBuffer: Int32
+    var rustRenderBox: UnsafeMutablePointer<RustRtRenderBox>
     var slotCount: Int
     var slots: UnsafeMutablePointer<DirectedRenderSlot>
     var maxFramesPerChunk: Int
@@ -100,6 +199,8 @@ private func renderDirectedOutputChunk(
     let isActive = ctx.pointee.active != 0
     let outCh = Int(ctx.pointee.outputChannels)
     let mirrorToAec = (ctx.pointee.isLoudspeaker != 0) && (ctx.pointee.hasAecRefBuffer != 0)
+    let rustBox = ctx.pointee.rustRenderBox
+    let useRustRender = rustBox.pointee.enabled != 0
 
     var offset = 0
     var hadAnySlotUnderrun = false
@@ -118,61 +219,70 @@ private func renderDirectedOutputChunk(
             continue
         }
 
-        mixBuf.update(repeating: 0.0, count: stereoFloats)
-
-        for s in 0..<slotCount {
-            let slotPtr = slots.advanced(by: s)
-            OSMemoryBarrier()
-            guard slotPtr.pointee.enabled != 0 else { continue }
-
-            let targetGain = Float(bitPattern: slotPtr.pointee.targetGainBits)
-            let targetLevelMs = Double(Float(bitPattern: slotPtr.pointee.targetLevelMsBits))
-            let clampedLevelMs = max(2.0, targetLevelMs.isFinite ? targetLevelMs : 10.0)
-            let freeze = slotPtr.pointee.freezeAsrc != 0
-            let dtxSleeping = slotPtr.pointee.dtxSleeping != 0
-            let ring = slotPtr.pointee.ringBufferRef.takeUnretainedValue()
-            let asrc = slotPtr.pointee.asrcRef.takeUnretainedValue()
-
-            let desiredResetEpoch = slotPtr.pointee.resetEpoch
-            if desiredResetEpoch != slotPtr.pointee.appliedResetEpoch {
-                let drainTarget = slotPtr.pointee.drainToWriteCursor
-                slotPtr.pointee.appliedResetEpoch = desiredResetEpoch
-                ring.advanceReadCursorAtLeast(to: drainTarget)
-                asrc.targetLevelMs = clampedLevelMs
-                asrc.reset()
-                slotPtr.pointee.gainRamp.setImmediate(targetGain)
-            } else {
-                if abs(asrc.targetLevelMs - clampedLevelMs) > 1e-4 {
-                    asrc.targetLevelMs = clampedLevelMs
-                }
-                if abs(slotPtr.pointee.gainRamp.targetGain - targetGain) > 1e-6 {
-                    slotPtr.pointee.gainRamp.setTarget(targetGain)
-                }
-            }
-
-            if dtxSleeping && ring.availableToReadFrames == 0 {
-                continue
-            }
-
-            let underrunsBefore = asrc.underrunCount
-            asrc.process(
-                from: ring,
-                into: slotBuf,
-                outputFrameCount: count,
-                freezeIntegrator: freeze
-            )
-            if targetGain > 1e-6 && !freeze && !dtxSleeping && asrc.isPrimed && asrc.underrunCount != underrunsBefore {
+        if useRustRender {
+            // Strictly RT-safe pure-C path into Rust `md_audio_render_mix_f32`:
+            // zero locks, zero heap allocations, zero Swift retain/release, zero ObjC/logs.
+            let res = rustRtRenderMixInterleavedF32(rustBox, outInterleavedLR: mixBuf, frameCount: UInt32(count))
+            if res.underrun_occurred != 0 {
                 hadAnySlotUnderrun = true
             }
-            slotPtr.pointee.gainRamp.apply(to: slotBuf, frameCount: count, channels: 2)
+        } else {
+            mixBuf.update(repeating: 0.0, count: stereoFloats)
 
-            for i in 0..<stereoFloats {
-                mixBuf[i] += slotBuf[i]
+            for s in 0..<slotCount {
+                let slotPtr = slots.advanced(by: s)
+                OSMemoryBarrier()
+                guard slotPtr.pointee.enabled != 0 else { continue }
+
+                let targetGain = Float(bitPattern: slotPtr.pointee.targetGainBits)
+                let targetLevelMs = Double(Float(bitPattern: slotPtr.pointee.targetLevelMsBits))
+                let clampedLevelMs = max(2.0, targetLevelMs.isFinite ? targetLevelMs : 10.0)
+                let freeze = slotPtr.pointee.freezeAsrc != 0
+                let dtxSleeping = slotPtr.pointee.dtxSleeping != 0
+                let ring = slotPtr.pointee.ringBufferRef.takeUnretainedValue()
+                let asrc = slotPtr.pointee.asrcRef.takeUnretainedValue()
+
+                let desiredResetEpoch = slotPtr.pointee.resetEpoch
+                if desiredResetEpoch != slotPtr.pointee.appliedResetEpoch {
+                    let drainTarget = slotPtr.pointee.drainToWriteCursor
+                    slotPtr.pointee.appliedResetEpoch = desiredResetEpoch
+                    ring.advanceReadCursorAtLeast(to: drainTarget)
+                    asrc.targetLevelMs = clampedLevelMs
+                    asrc.reset()
+                    slotPtr.pointee.gainRamp.setImmediate(targetGain)
+                } else {
+                    if abs(asrc.targetLevelMs - clampedLevelMs) > 1e-4 {
+                        asrc.targetLevelMs = clampedLevelMs
+                    }
+                    if abs(slotPtr.pointee.gainRamp.targetGain - targetGain) > 1e-6 {
+                        slotPtr.pointee.gainRamp.setTarget(targetGain)
+                    }
+                }
+
+                if dtxSleeping && ring.availableToReadFrames == 0 {
+                    continue
+                }
+
+                let underrunsBefore = asrc.underrunCount
+                asrc.process(
+                    from: ring,
+                    into: slotBuf,
+                    outputFrameCount: count,
+                    freezeIntegrator: freeze
+                )
+                if targetGain > 1e-6 && !freeze && !dtxSleeping && asrc.isPrimed && asrc.underrunCount != underrunsBefore {
+                    hadAnySlotUnderrun = true
+                }
+                slotPtr.pointee.gainRamp.apply(to: slotBuf, frameCount: count, channels: 2)
+
+                for i in 0..<stereoFloats {
+                    mixBuf[i] += slotBuf[i]
+                }
             }
-        }
 
-        // Soft-knee limiter protects against multi-source +6 dBFS clipping without hard distortion
-        ctx.pointee.softLimiter.process(buffer: mixBuf, frameCount: count, channels: 2)
+            // Soft-knee limiter protects against multi-source +6 dBFS clipping without hard distortion
+            ctx.pointee.softLimiter.process(buffer: mixBuf, frameCount: count, channels: 2)
+        }
 
         // Write to device output buffers (2ch non-interleaved, 2ch interleaved, or 1ch equal-power mono downmix)
         if let interleaved = interleavedOut {
@@ -269,6 +379,7 @@ public final class CoreAudioDirectedOutputSink {
     private let mixScratchPtr: UnsafeMutablePointer<Float>
     private let slotScratchPtr: UnsafeMutablePointer<Float>
     private let aecRefScratchPtr: UnsafeMutablePointer<Float>
+    private let rustRenderBoxPtr: UnsafeMutablePointer<RustRtRenderBox>
     private let contextPtr: UnsafeMutablePointer<DirectedOutputRenderContext>
 
     private var sourceIdToSlot: [String: Int] = [:]
@@ -282,6 +393,7 @@ public final class CoreAudioDirectedOutputSink {
     private var _reconfigureCount: Int = 0
     private var _onDeviceInvalidated: ((String) -> Void)?
     private var _onFormatReconfigured: ((_ channelCount: Int, _ nominalSampleRate: Double) -> Void)?
+    private var _onLatencyChanged: ((_ deviceId: AudioDeviceID, _ measurement: CoreAudioLatencyMeasurement) -> Void)?
 
     public var isRunning: Bool {
         stateLock.lock()
@@ -341,6 +453,34 @@ public final class CoreAudioDirectedOutputSink {
             _onFormatReconfigured = newValue
             stateLock.unlock()
         }
+    }
+
+    public var onLatencyChanged: ((_ deviceId: AudioDeviceID, _ measurement: CoreAudioLatencyMeasurement) -> Void)? {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _onLatencyChanged
+        }
+        set {
+            stateLock.lock()
+            _onLatencyChanged = newValue
+            stateLock.unlock()
+        }
+    }
+
+    public var rustLastSyncErrorUs: Int32 {
+        OSMemoryBarrier()
+        return rustRenderBoxPtr.pointee.lastSyncErrorUs
+    }
+
+    public var rustLastSyncModeActive: Bool {
+        OSMemoryBarrier()
+        return rustRenderBoxPtr.pointee.lastSyncModeActive != 0
+    }
+
+    public var isRustRenderAttached: Bool {
+        OSMemoryBarrier()
+        return rustRenderBoxPtr.pointee.enabled != 0 && rustRenderBoxPtr.pointee.renderContext != nil
     }
 
     public init(
@@ -408,12 +548,21 @@ public final class CoreAudioDirectedOutputSink {
         self.aecRefScratchPtr = UnsafeMutablePointer<Float>.allocate(capacity: Self.maxFramesPerChunk)
         self.aecRefScratchPtr.initialize(repeating: 0.0, count: Self.maxFramesPerChunk)
 
+        self.rustRenderBoxPtr = UnsafeMutablePointer<RustRtRenderBox>.allocate(capacity: 1)
+        self.rustRenderBoxPtr.initialize(to: RustRtRenderBox(
+            enabled: 0,
+            endpointSlot: 0,
+            hwLatencyUs: 0,
+            renderContext: nil
+        ))
+
         self.contextPtr = UnsafeMutablePointer<DirectedOutputRenderContext>.allocate(capacity: 1)
         self.contextPtr.initialize(to: DirectedOutputRenderContext(
             active: 0,
             outputChannels: Int32(clampedCh),
             isLoudspeaker: isLoudspeaker ? 1 : 0,
             hasAecRefBuffer: isLoudspeaker ? 1 : 0,
+            rustRenderBox: self.rustRenderBoxPtr,
             slotCount: Self.maxSourceSlots,
             slots: self.slotsPtr,
             maxFramesPerChunk: Self.maxFramesPerChunk,
@@ -431,6 +580,8 @@ public final class CoreAudioDirectedOutputSink {
         stop()
         contextPtr.deinitialize(count: 1)
         contextPtr.deallocate()
+        rustRenderBoxPtr.deinitialize(count: 1)
+        rustRenderBoxPtr.deallocate()
         slotsPtr.deinitialize(count: Self.maxSourceSlots)
         slotsPtr.deallocate()
         mixScratchPtr.deinitialize(count: Self.maxFramesPerChunk * 2)
@@ -439,6 +590,42 @@ public final class CoreAudioDirectedOutputSink {
         slotScratchPtr.deallocate()
         aecRefScratchPtr.deinitialize(count: Self.maxFramesPerChunk)
         aecRefScratchPtr.deallocate()
+    }
+
+    // MARK: Rust RT Render Attachment (Control Plane Only)
+
+    /// 绑定 Rust `MdAudioRenderContext` 与槽位号，AUHAL 回调将零锁直调 `md_audio_render_mix_f32`。
+    public func attachRustRenderContext(
+        _ renderContext: OpaquePointer?,
+        endpointSlot: UInt32,
+        hwLatencyUs: UInt32
+    ) {
+        if let renderContext {
+            rustRenderBoxPtr.pointee.enabled = 0
+            OSMemoryBarrier()
+            rustRenderBoxPtr.pointee.renderContext = renderContext
+            rustRenderBoxPtr.pointee.endpointSlot = endpointSlot
+            rustRenderBoxPtr.pointee.hwLatencyUs = hwLatencyUs
+            rustRenderBoxPtr.pointee.lastSyncErrorUs = 0
+            rustRenderBoxPtr.pointee.lastSyncModeActive = 0
+            OSMemoryBarrier()
+            rustRenderBoxPtr.pointee.enabled = 1
+            OSMemoryBarrier()
+        } else {
+            detachRustRenderContext()
+        }
+    }
+
+    public func updateRustHardwareLatencyUs(_ hwLatencyUs: UInt32) {
+        rustRenderBoxPtr.pointee.hwLatencyUs = hwLatencyUs
+        OSMemoryBarrier()
+    }
+
+    public func detachRustRenderContext() {
+        rustRenderBoxPtr.pointee.enabled = 0
+        OSMemoryBarrier()
+        rustRenderBoxPtr.pointee.renderContext = nil
+        OSMemoryBarrier()
     }
 
     // MARK: Source Slot Management (Control Plane -> Lock-Free Atomics)
@@ -591,43 +778,180 @@ public final class CoreAudioDirectedOutputSink {
             throw CoreAudioDirectedRendererError.deviceNotAvailable
         }
 
-        let unit: AudioComponentInstance
-        do {
-            unit = try createAndConfigureAudioUnitLocked()
-        } catch {
-            let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
-            AudioDiagnosticsLog.error("sink configure/init failed deviceID=\(deviceId) uid=\(deviceUid) elapsed=\(ms)ms err=\(AudioHalStatusFormatter.describeError(error))")
-            throw error
-        }
-        audioUnit = unit
+        // 启动 AUHAL 前先协商多声道 HDMI/DP 外接屏物理输出流至 2ch 48kHz LPCM，规避 Apple Silicon HDMI 8ch 10s 'stop' 超时
+        _ = negotiateStereoPhysicalFormatIfNeededLocked(prefer16Bit: false)
 
-        contextPtr.pointee.active = 1
-        OSMemoryBarrier()
+        let stopTimeoutStatus: OSStatus = 0x7374_6F70 // 'stop' (kAudioHardwareNotRunningError)
+        var didRetry16Bit = false
 
-        let startStatus = AudioOutputUnitStart(unit)
-        guard startStatus == noErr else {
+        while true {
+            let unit: AudioComponentInstance
+            do {
+                unit = try createAndConfigureAudioUnitLocked()
+            } catch {
+                let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
+                AudioDiagnosticsLog.error("sink configure/init failed deviceID=\(deviceId) uid=\(deviceUid) elapsed=\(ms)ms err=\(AudioHalStatusFormatter.describeError(error))")
+                throw error
+            }
+            audioUnit = unit
+
+            contextPtr.pointee.active = 1
+            OSMemoryBarrier()
+
+            let startStatus = AudioOutputUnitStart(unit)
+            if startStatus == noErr {
+                break
+            }
+
             contextPtr.pointee.active = 0
             OSMemoryBarrier()
             AudioUnitUninitialize(unit)
             AudioComponentInstanceDispose(unit)
             audioUnit = nil
+
+            if startStatus == stopTimeoutStatus,
+               !didRetry16Bit,
+               negotiateStereoPhysicalFormatIfNeededLocked(prefer16Bit: true) {
+                didRetry16Bit = true
+                AudioDiagnosticsLog.warn("sink start hit 'stop' -> retrying once with negotiated 2ch 16-bit physical format deviceID=\(deviceId) uid=\(deviceUid)")
+                continue
+            }
+
             let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
             let err = CoreAudioDirectedRendererError.failedToStartAudioUnit(startStatus)
             AudioDiagnosticsLog.error("sink start failed deviceID=\(deviceId) uid=\(deviceUid) elapsed=\(ms)ms err=\(AudioHalStatusFormatter.describeError(err))")
             throw err
         }
 
+        let initialLatency = CoreAudioLatencyProbe.probe(deviceId: deviceId, isInput: false)
+        rustRenderBoxPtr.pointee.hwLatencyUs = initialLatency.totalLatencyUs
+        OSMemoryBarrier()
+
         installDeviceListenersLocked()
 
         stateLock.lock()
         _isRunning = true
         _isInvalidated = false
+        let latencyCb = _onLatencyChanged
         stateLock.unlock()
+
+        latencyCb?(deviceId, initialLatency)
 
         let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
         let ch = contextPtr.pointee.outputChannels
         let loudspeaker = contextPtr.pointee.isLoudspeaker != 0
-        AudioDiagnosticsLog.info("sink start ok deviceID=\(deviceId) uid=\(deviceUid) ch=\(ch) loudspeaker=\(loudspeaker) elapsed=\(ms)ms")
+        AudioDiagnosticsLog.info("sink start ok deviceID=\(deviceId) uid=\(deviceUid) ch=\(ch) loudspeaker=\(loudspeaker) hwLatUs=\(initialLatency.totalLatencyUs) elapsed=\(ms)ms")
+    }
+
+    /// 将非虚拟多声道（如 HDMI 8ch）输出设备的物理流格式切换为立体声 2ch 48kHz LPCM。
+    /// 若当前已为 1ch/2ch LPCM（且 `prefer16Bit == false`）则零副作用直接跳过。
+    private func negotiateStereoPhysicalFormatIfNeededLocked(prefer16Bit: Bool) -> Bool {
+        var transAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var transportType: UInt32 = 0
+        var transSize = UInt32(MemoryLayout<UInt32>.size)
+        if AudioObjectGetPropertyData(deviceId, &transAddr, 0, nil, &transSize, &transportType) == noErr {
+            if transportType == kAudioDeviceTransportTypeVirtual
+                || transportType == kAudioDeviceTransportTypeAggregate {
+                return false
+            }
+        }
+
+        var streamsAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreams,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var streamsSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(deviceId, &streamsAddr, 0, nil, &streamsSize) == noErr,
+              streamsSize >= UInt32(MemoryLayout<AudioStreamID>.size) else {
+            return false
+        }
+        let streamCount = Int(streamsSize) / MemoryLayout<AudioStreamID>.size
+        var streamIds = [AudioStreamID](repeating: 0, count: streamCount)
+        guard AudioObjectGetPropertyData(deviceId, &streamsAddr, 0, nil, &streamsSize, &streamIds) == noErr else {
+            return false
+        }
+
+        var changedAny = false
+        for streamId in streamIds {
+            var physAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioStreamPropertyPhysicalFormat,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var currentFmt = AudioStreamBasicDescription()
+            var physSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+            guard AudioObjectGetPropertyData(streamId, &physAddr, 0, nil, &physSize, &currentFmt) == noErr else {
+                continue
+            }
+
+            var availAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioStreamPropertyAvailablePhysicalFormats,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var availSize: UInt32 = 0
+            guard AudioObjectGetPropertyDataSize(streamId, &availAddr, 0, nil, &availSize) == noErr,
+                  availSize >= UInt32(MemoryLayout<AudioStreamRangedDescription>.size) else {
+                continue
+            }
+            let availCount = Int(availSize) / MemoryLayout<AudioStreamRangedDescription>.size
+            var available = [AudioStreamRangedDescription](repeating: AudioStreamRangedDescription(), count: availCount)
+            guard AudioObjectGetPropertyData(streamId, &availAddr, 0, nil, &availSize, &available) == noErr else {
+                continue
+            }
+
+            guard var targetFmt = CoreAudioPhysicalFormatSelector.selectPreferredStereoPhysicalFormat(
+                current: currentFmt,
+                available: available,
+                targetSampleRate: Self.sampleRate,
+                prefer16Bit: prefer16Bit
+            ) else {
+                continue
+            }
+
+            var settable: DarwinBoolean = false
+            guard AudioObjectIsPropertySettable(streamId, &physAddr, &settable) == noErr,
+                  settable.boolValue else {
+                continue
+            }
+
+            let setStatus = AudioObjectSetPropertyData(
+                streamId,
+                &physAddr,
+                0,
+                nil,
+                UInt32(MemoryLayout<AudioStreamBasicDescription>.size),
+                &targetFmt
+            )
+            guard setStatus == noErr else {
+                AudioDiagnosticsLog.warn(
+                    "negotiate output physical format failed deviceID=\(deviceId) uid=\(deviceUid) stream=\(streamId) status=\(AudioHalStatusFormatter.formatOSStatus(setStatus))"
+                )
+                continue
+            }
+
+            var appliedFmt = currentFmt
+            for _ in 0..<10 {
+                usleep(15_000)
+                var checkSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+                if AudioObjectGetPropertyData(streamId, &physAddr, 0, nil, &checkSize, &appliedFmt) == noErr,
+                   appliedFmt.mChannelsPerFrame == targetFmt.mChannelsPerFrame,
+                   appliedFmt.mBitsPerChannel == targetFmt.mBitsPerChannel {
+                    break
+                }
+            }
+            usleep(30_000)
+            changedAny = true
+            AudioDiagnosticsLog.info(
+                "negotiated output physical format deviceID=\(deviceId) uid=\(deviceUid) stream=\(streamId) \(currentFmt.mChannelsPerFrame)ch/\(currentFmt.mBitsPerChannel)bit/\(Int(currentFmt.mSampleRate))Hz -> \(appliedFmt.mChannelsPerFrame)ch/\(appliedFmt.mBitsPerChannel)bit/\(Int(appliedFmt.mSampleRate))Hz"
+            )
+        }
+        return changedAny
     }
 
     private func stopLocked() {
@@ -787,6 +1111,16 @@ public final class CoreAudioDirectedOutputSink {
                 mElement: kAudioObjectPropertyElementMain
             ),
             AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyBufferFrameSize,
+                mScope: kAudioObjectPropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            ),
+            AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyLatency,
+                mScope: kAudioObjectPropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            ),
+            AudioObjectPropertyAddress(
                 mSelector: kAudioDevicePropertyDeviceIsAlive,
                 mScope: kAudioObjectPropertyScopeGlobal,
                 mElement: kAudioObjectPropertyElementMain
@@ -797,6 +1131,7 @@ public final class CoreAudioDirectedOutputSink {
             guard let self else { return }
             var aliveChanged = false
             var formatChanged = false
+            var latencyChanged = false
             for i in 0..<Int(numAddresses) {
                 let sel = addressesPtr[i].mSelector
                 if sel == kAudioDevicePropertyDeviceIsAlive {
@@ -804,6 +1139,10 @@ public final class CoreAudioDirectedOutputSink {
                 } else if sel == kAudioDevicePropertyNominalSampleRate
                     || sel == kAudioDevicePropertyStreamConfiguration {
                     formatChanged = true
+                    latencyChanged = true
+                } else if sel == kAudioDevicePropertyBufferFrameSize
+                    || sel == kAudioDevicePropertyLatency {
+                    latencyChanged = true
                 }
             }
 
@@ -814,6 +1153,15 @@ public final class CoreAudioDirectedOutputSink {
             }
             if formatChanged {
                 self.reconfigureForDeviceFormatChangeLocked()
+            }
+            if latencyChanged && Self.isDeviceAlive(self.deviceId) {
+                let measurement = CoreAudioLatencyProbe.probe(deviceId: self.deviceId, isInput: false)
+                self.rustRenderBoxPtr.pointee.hwLatencyUs = measurement.totalLatencyUs
+                OSMemoryBarrier()
+                self.stateLock.lock()
+                let latencyCb = self._onLatencyChanged
+                self.stateLock.unlock()
+                latencyCb?(self.deviceId, measurement)
             }
         }
 
@@ -854,6 +1202,8 @@ public final class CoreAudioDirectedOutputSink {
 
         _ = AudioOutputUnitStop(unit)
         _ = AudioUnitUninitialize(unit)
+
+        _ = negotiateStereoPhysicalFormatIfNeededLocked(prefer16Bit: false)
 
         let newChannels = max(
             1,
@@ -938,6 +1288,10 @@ private struct MicCaptureIoContext {
     var inputBufferListPtr: UnsafeMutablePointer<AudioBufferList>
     var monoScratch: UnsafeMutablePointer<Float>
     var ringBufferRef: Unmanaged<LockFreeAudioRingBuffer>
+    var rustCaptureBox: UnsafeMutablePointer<RustRtCaptureBox>
+    var captureSampleRateHz: Double
+    var inputHwLatencyUs: Int64
+    var latestBlockEndMonoUs: Int64
     var capturedFrames: UInt64
     var droppedFrames: UInt64
     var renderErrorCount: UInt64
@@ -982,9 +1336,22 @@ private func micCaptureInputCallback(
 
     let src = dataRaw.assumingMemoryBound(to: Float.self)
     let ring = ctx.pointee.ringBufferRef.takeUnretainedValue()
+    let rustBox = ctx.pointee.rustCaptureBox
+
+    let firstSampleMonoUs: Int64 = {
+        let hostUs = rustRtHostTimeToMonotonicMicros(
+            hostTime: inTimeStamp.pointee.mHostTime,
+            numer: rustBox.pointee.timebaseNumer,
+            denom: rustBox.pointee.timebaseDenom
+        )
+        return hostUs &- ctx.pointee.inputHwLatencyUs
+    }()
 
     let written: Int
     if ch == 1 {
+        if rustBox.pointee.enabled != 0 {
+            _ = rustRtPushCaptureInterleavedF32(rustBox, samples: src, frameCount: UInt32(frameCount))
+        }
         written = ring.write(from: src, frameCount: frameCount)
     } else {
         let mono = ctx.pointee.monoScratch
@@ -997,9 +1364,18 @@ private func micCaptureInputCallback(
             }
             mono[f] = sum * invCh
         }
+        if rustBox.pointee.enabled != 0 {
+            _ = rustRtPushCaptureInterleavedF32(rustBox, samples: mono, frameCount: UInt32(frameCount))
+        }
         written = ring.write(from: mono, frameCount: frameCount)
     }
 
+    if written > 0 {
+        let rate = ctx.pointee.captureSampleRateHz > 1.0 ? ctx.pointee.captureSampleRateHz : 48_000.0
+        let blockDurUs = Int64((Double(written) * 1_000_000.0 / rate).rounded())
+        ctx.pointee.latestBlockEndMonoUs = firstSampleMonoUs &+ blockDurUs
+        OSMemoryBarrier()
+    }
     ctx.pointee.capturedFrames &+= UInt64(written)
     if written < frameCount {
         ctx.pointee.droppedFrames &+= UInt64(frameCount - written)
@@ -1077,6 +1453,7 @@ public final class CoreAudioMicCaptureEngine {
     private let rawRenderBuffer: UnsafeMutablePointer<Float>
     private let monoScratch: UnsafeMutablePointer<Float>
     private let inputBufferListPtr: UnsafeMutablePointer<AudioBufferList>
+    private let rustCaptureBoxPtr: UnsafeMutablePointer<RustRtCaptureBox>
     private let ioContextPtr: UnsafeMutablePointer<MicCaptureIoContext>
 
     private var audioUnit: AudioComponentInstance?
@@ -1098,6 +1475,7 @@ public final class CoreAudioMicCaptureEngine {
 
     private var _aec: AcousticEchoCanceller?
     private var _onProcessedMicFrame: ((UnsafePointer<Float>, Int) -> Void)?
+    private var _onRaw48kMicFrameForCalibration: ((UnsafePointer<Float>, Int, Int64) -> Void)?
     private var _onDeviceInvalidated: ((AudioDeviceID) -> Void)?
     private var _isRunning: Bool = false
     private var _currentDeviceId: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
@@ -1149,6 +1527,20 @@ public final class CoreAudioMicCaptureEngine {
         }
     }
 
+    /// 非 RT 48 kHz 原始单声道麦帧回调（在 AEC3 之前触发），供 20 ms Log-Chirp 声学延迟标定采集使用。
+    public var onRaw48kMicFrameForCalibration: ((UnsafePointer<Float>, Int, Int64) -> Void)? {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _onRaw48kMicFrameForCalibration
+        }
+        set {
+            stateLock.lock()
+            _onRaw48kMicFrameForCalibration = newValue
+            stateLock.unlock()
+        }
+    }
+
     public var onDeviceInvalidated: ((AudioDeviceID) -> Void)? {
         get {
             stateLock.lock()
@@ -1186,6 +1578,9 @@ public final class CoreAudioMicCaptureEngine {
             )
         ))
 
+        self.rustCaptureBoxPtr = UnsafeMutablePointer<RustRtCaptureBox>.allocate(capacity: 1)
+        self.rustCaptureBoxPtr.initialize(to: RustRtCaptureBox(enabled: 0, isMic: 1, captureRing: nil))
+
         self.ioContextPtr = UnsafeMutablePointer<MicCaptureIoContext>.allocate(capacity: 1)
         self.ioContextPtr.initialize(to: MicCaptureIoContext(
             active: 0,
@@ -1196,6 +1591,10 @@ public final class CoreAudioMicCaptureEngine {
             inputBufferListPtr: self.inputBufferListPtr,
             monoScratch: self.monoScratch,
             ringBufferRef: Unmanaged.passUnretained(self.rawCaptureRingBuffer),
+            rustCaptureBox: self.rustCaptureBoxPtr,
+            captureSampleRateHz: Self.sampleRate,
+            inputHwLatencyUs: 0,
+            latestBlockEndMonoUs: 0,
             capturedFrames: 0,
             droppedFrames: 0,
             renderErrorCount: 0,
@@ -1216,6 +1615,8 @@ public final class CoreAudioMicCaptureEngine {
         stop()
         ioContextPtr.deinitialize(count: 1)
         ioContextPtr.deallocate()
+        rustCaptureBoxPtr.deinitialize(count: 1)
+        rustCaptureBoxPtr.deallocate()
         inputBufferListPtr.deinitialize(count: 1)
         inputBufferListPtr.deallocate()
         rawRenderBuffer.deinitialize(count: Self.maxFramesPerSlice * 2)
@@ -1228,6 +1629,26 @@ public final class CoreAudioMicCaptureEngine {
         gainTargetBits.deallocate()
         globalMuteFlag.deinitialize(count: 1)
         globalMuteFlag.deallocate()
+    }
+
+    /// 绑定或解绑 Rust `MdAudioCaptureRing` 麦克风采集环（非 RT 控制面调用，RT 回调零锁推送 `md_audio_push_mic_capture_f32`）。
+    public func attachRustMicCaptureRing(_ captureRing: OpaquePointer?) {
+        if let captureRing {
+            rustCaptureBoxPtr.pointee.enabled = 0
+            OSMemoryBarrier()
+            rustCaptureBoxPtr.pointee.captureRing = captureRing
+            rustCaptureBoxPtr.pointee.isMic = 1
+            rustCaptureBoxPtr.pointee.pushedFrames = 0
+            rustCaptureBoxPtr.pointee.overrunFrames = 0
+            OSMemoryBarrier()
+            rustCaptureBoxPtr.pointee.enabled = 1
+            OSMemoryBarrier()
+        } else {
+            rustCaptureBoxPtr.pointee.enabled = 0
+            OSMemoryBarrier()
+            rustCaptureBoxPtr.pointee.captureRing = nil
+            OSMemoryBarrier()
+        }
     }
 
     /// 设置软件麦克风采集增益（0...100%）与全局软件闭麦标志（绝不触碰物理麦克风硬件 ADC 静音位）。
@@ -1622,6 +2043,11 @@ public final class CoreAudioMicCaptureEngine {
         OSMemoryBarrier()
 
         let effectiveCapRate = captureSampleRate > 0 ? captureSampleRate : Self.sampleRate
+        let inputProbe = CoreAudioLatencyProbe.probe(deviceId: deviceId, isInput: true)
+        ioContextPtr.pointee.captureSampleRateHz = effectiveCapRate
+        ioContextPtr.pointee.inputHwLatencyUs = Int64(inputProbe.totalLatencyUs)
+        ioContextPtr.pointee.latestBlockEndMonoUs = 0
+        OSMemoryBarrier()
         let needsResample = abs(effectiveCapRate - Self.sampleRate) > 1.0
         let resampleStep = effectiveCapRate / Self.sampleRate
 
@@ -1727,6 +2153,27 @@ public final class CoreAudioMicCaptureEngine {
                                 }
                             }
                         }
+                    }
+
+                    self.stateLock.lock()
+                    let calibHandler = self._onRaw48kMicFrameForCalibration
+                    self.stateLock.unlock()
+                    if let calibHandler {
+                        OSMemoryBarrier()
+                        let latestEndUs = self.ioContextPtr.pointee.latestBlockEndMonoUs
+                        let blockFirstSampleMonoUs: Int64
+                        if latestEndUs > 0 {
+                            // 精确扣除：当前尚留在 rawRing 与 resampleInBuf 中尚未消费的样本 + 本次 10ms 帧对应的原始采集样本数
+                            let remInRing = Double(self.rawCaptureRingBuffer.availableToReadFrames)
+                            let remInResample = needsResample ? max(0.0, Double(bufferedCount) - readPos) : 0.0
+                            let thisFrameRawSamples = Double(Self.dspFrameSamples) * (needsResample ? resampleStep : 1.0)
+                            let lagUs = Int64(((remInRing + remInResample + thisFrameRawSamples) * 1_000_000.0 / effectiveCapRate).rounded())
+                            blockFirstSampleMonoUs = latestEndUs &- lagUs
+                        } else {
+                            let fallbackFrameUs = Int64(Self.dspFrameSamples) * 1_000_000 / Int64(Self.sampleRate)
+                            blockFirstSampleMonoUs = RustAudioSyncRuntime.currentMonoMicros() &- fallbackFrameUs &- self.ioContextPtr.pointee.inputHwLatencyUs
+                        }
+                        calibHandler(UnsafePointer(frameBuf), Self.dspFrameSamples, blockFirstSampleMonoUs)
                     }
 
                     self.processMicDspFrameInPlace(frameBuf, frameCount: Self.dspFrameSamples)

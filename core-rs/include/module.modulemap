@@ -1,0 +1,4 @@
+module MiDisplayCoreFFI [system] {
+    header "midisplay_core.h"
+    export *
+}

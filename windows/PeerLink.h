@@ -10,6 +10,7 @@
 #include "ClipboardSyncProtocol.h"
 #include "PeerLayout.h"
 #include "PeerProtocol.h"
+#include "RustSynergyBridge.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -138,6 +139,8 @@ namespace PeerLink
         bool paired{ false };
         bool controlConnected{ false };
         bool bulkConnected{ false };
+        // 单调递增的 Control TCP 会话代际（静默换链时即使 controlConnected 始终为 true 也会递增，用于触发音频 0x40 重握手）
+        uint64_t controlSessionGeneration{ 0 };
         bool activeIsLinkLocal{ false };
         bool activeIsWired{ false };
         bool isScanning{ false };
@@ -267,6 +270,9 @@ namespace PeerLink
         void SetClockSyncHighRate(bool pooledActive) noexcept;
 
         StateSnapshot GetStateSnapshot() const;
+
+        // Phase 3 Rust core-rs 协同桥接挂载点（非拥有指针；调用方须在销毁 Bridge 前先传入 nullptr 解绑）
+        void AttachSynergyBridge(MiDisplay::Synergy::RustSynergyBridge* bridge) noexcept;
 
     private:
         struct Impl;

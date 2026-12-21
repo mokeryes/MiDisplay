@@ -664,6 +664,9 @@ func runAudioHalLifecycleAndLoggingTests() {
     testWave10IndependentMicUdpTelemetryAndDefaultInputRead()
     testBluetoothHfpMicFormatPriorityAndLinearResampling()
     testBluetoothHfpZeroStallDetectorAndRearmPolicy()
+    testPerDeviceHalExecutorIsolationDoesNotBlockHealthyDevice()
+    testSameModelDualDisplayAudioDisambiguationAndSoftDisconnectSuppression()
+    testHdmiMultiChannelPhysicalFormatStereoNegotiation()
 
     print("✅ 全部 20 项 AudioHalLifecycleAndLoggingTests 单元测试通过")
 }
@@ -1696,4 +1699,222 @@ private func testBluetoothHfpZeroStallDetectorAndRearmPolicy() {
     halAssert(resumed.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == 1, "Fresh eSCO drop must recover at attempt #1")
 
     print("  ✓ [AirPods TiPi] 蓝牙 HFP 精确零帧死锁自愈策略（静音豁免、60/150/300 退避上限 3 次、有声自动重置）")
+}
+
+private func testPerDeviceHalExecutorIsolationDoesNotBlockHealthyDevice() {
+    let executor = AudioHalLifecycleExecutor(label: "com.midisplay.test.per-device-isolation")
+    let hdmiEntered = DispatchSemaphore(value: 0)
+    let releaseHdmi = DispatchSemaphore(value: 0)
+    let healthyDone = DispatchSemaphore(value: 0)
+    let globalDone = DispatchSemaphore(value: 0)
+
+    let hdmiGen = executor.enqueueDeviceLatest(deviceKey: "61A9B327-0000-0000-2D23-0103803C2278") { _, isCurrent in
+        hdmiEntered.signal()
+        _ = releaseHdmi.wait(timeout: .now() + 2.0)
+        // Must observe cancellation after cancelDevice() was called while blocked
+        halAssert(!isCurrent(), "Cancelled HDMI device start must observe isDeviceCurrent() == false")
+    }
+    halAssert(hdmiEntered.wait(timeout: .now() + 1.0) == .success, "HDMI device start should enter its device queue")
+
+    // While HDMI device is blocked inside simulated 10s AudioOutputUnitStart, BOTH global queue AND another device queue MUST finish immediately!
+    let t0 = DispatchTime.now().uptimeNanoseconds
+    _ = executor.enqueueLatest { _, _ in
+        globalDone.signal()
+    }
+    _ = executor.enqueueDeviceLatest(deviceKey: "BuiltInSpeakerDevice") { _, isCurrent in
+        halAssert(isCurrent(), "Healthy BuiltInSpeakerDevice start must stay current")
+        healthyDone.signal()
+    }
+    halAssert(globalDone.wait(timeout: .now() + 0.5) == .success, "Global HAL queue must NOT be blocked by slow HDMI device")
+    halAssert(healthyDone.wait(timeout: .now() + 0.5) == .success, "Healthy speaker queue must NOT be blocked by slow HDMI device")
+    let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
+    halAssert(elapsedMs < 300.0, "Healthy HAL ops took too long while HDMI stalled: \(elapsedMs)ms")
+
+    // Cancel slow HDMI device and release semaphore
+    let nextGen = executor.cancelDevice(deviceKey: "61A9B327-0000-0000-2D23-0103803C2278")
+    halAssert(nextGen > hdmiGen, "cancelDevice must advance per-device generation")
+    releaseHdmi.signal()
+    halAssert(executor.waitUntilIdle(timeout: 2.0), "Executor idle wait failed")
+
+    print("  ✓ [HAL 隔离] 故障 HDMI 设备阻塞 AudioOutputUnitStart 时不卡死全局队列与其他健康扬声器")
+}
+
+private func testSameModelDualDisplayAudioDisambiguationAndSoftDisconnectSuppression() {
+    let portraitId = UUID()
+    let landscapeId = UUID()
+
+    // 真实双机场景：两台同型号 0x61A9:0x27B3 (Redmi G Pro 27U)：
+    // - 竖屏 (id=2, DP, 2025 W19 = 0x1323) 已 Off-Host 自动软断连
+    // - 横屏 (id=3, HDMI, 2025 W45 = 0x2D23) 活跃在线
+    let candidates: [SmartDisplayAudioCandidate] = [
+        SmartDisplayAudioCandidate(
+            id: portraitId,
+            displayName: "竖屏",
+            linkedDisplayId: 2,
+            linkedDisplayName: "Mi Monitor",
+            linkedVendorId: 0x61A9,
+            linkedModelId: 0x27B3,
+            linkedManufactureWeek: 19,
+            linkedManufactureYear: 2025,
+            linkedTransportIsHdmi: false,
+            isAutoSoftDisconnected: true,
+            online: true,
+            hasKnownVolume: true
+        ),
+        SmartDisplayAudioCandidate(
+            id: landscapeId,
+            displayName: "横屏",
+            linkedDisplayId: 3,
+            linkedDisplayName: "Mi Monitor",
+            linkedVendorId: 0x61A9,
+            linkedModelId: 0x27B3,
+            linkedManufactureWeek: 45,
+            linkedManufactureYear: 2025,
+            linkedTransportIsHdmi: true,
+            isAutoSoftDisconnected: false,
+            online: true,
+            hasKnownVolume: true
+        ),
+    ]
+
+    let dpEndpoint = LocalAudioEndpointSnapshot(
+        deviceId: 104,
+        deviceUid: "61A9B327-0000-0000-1323-0104B53C2278",
+        name: "Mi Monitor",
+        isInput: false,
+        isOutput: true,
+        transport: .displayPort,
+        outputChannelCount: 2
+    )
+    let hdmiEndpoint = LocalAudioEndpointSnapshot(
+        deviceId: 119,
+        deviceUid: "61A9B327-0000-0000-2D23-0103803C2278",
+        name: "Mi Monitor",
+        isInput: false,
+        isOutput: true,
+        transport: .hdmi,
+        outputChannelCount: 8
+    )
+
+    // 1. EDID 生产周/年解码校验
+    halAssert(
+        DisplayAudioControllerMatcher.edidDateMatchesDeviceUid(week: 19, year: 2025, deviceUid: dpEndpoint.deviceUid) == true,
+        "2025 W19 must match 1323 UID"
+    )
+    halAssert(
+        DisplayAudioControllerMatcher.edidDateMatchesDeviceUid(week: 45, year: 2025, deviceUid: dpEndpoint.deviceUid) == false,
+        "2025 W45 must conflict with 1323 UID"
+    )
+    halAssert(
+        DisplayAudioControllerMatcher.edidDateMatchesDeviceUid(week: 45, year: 2025, deviceUid: hdmiEndpoint.deviceUid) == true,
+        "2025 W45 must match 2D23 UID"
+    )
+
+    // 2. DP 端点（属于已软断连的竖屏）必须命中 matchSoftDisconnectedSmartDisplay，且绝不能被活跃的 HDMI 横屏劫持！
+    let softMatch = DisplayAudioControllerMatcher.matchSoftDisconnectedSmartDisplay(
+        for: dpEndpoint,
+        candidates: candidates
+    )
+    halAssert(softMatch?.id == portraitId, "DP 1323 endpoint must map to soft-disconnected portrait monitor")
+    halAssert(
+        DisplayAudioControllerMatcher.matchSmartDisplay(for: dpEndpoint, candidates: candidates) == nil,
+        "DP 1323 endpoint must NEVER be misbound to active HDMI landscape monitor"
+    )
+
+    // 3. HDMI 端点（属于活跃横屏）必须精准匹配到横屏，且不命中软断连匹配器
+    halAssert(
+        DisplayAudioControllerMatcher.matchSoftDisconnectedSmartDisplay(for: hdmiEndpoint, candidates: candidates) == nil,
+        "Active HDMI 2D23 endpoint must NOT match soft-disconnected portrait monitor"
+    )
+    let activeMatch = DisplayAudioControllerMatcher.matchSmartDisplay(
+        for: hdmiEndpoint,
+        candidates: candidates
+    )
+    halAssert(activeMatch?.id == landscapeId, "HDMI 2D23 endpoint must accurately bind to active landscape monitor")
+
+    print("  ✓ [同型号双屏音频精准匹配] EDID 周/年 + HDMI/DP 区分双 0x61A9:0x27B3，杜绝软断连屏端点张冠李戴")
+}
+
+private func testHdmiMultiChannelPhysicalFormatStereoNegotiation() {
+    func makeDesc(
+        sr: Double,
+        fmt: AudioFormatID = kAudioFormatLinearPCM,
+        ch: UInt32,
+        bits: UInt32,
+        flags: UInt32 = 0x4
+    ) -> AudioStreamBasicDescription {
+        AudioStreamBasicDescription(
+            mSampleRate: sr,
+            mFormatID: fmt,
+            mFormatFlags: flags,
+            mBytesPerPacket: (bits / 8) * ch,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: (bits / 8) * ch,
+            mChannelsPerFrame: ch,
+            mBitsPerChannel: bits,
+            mReserved: 0
+        )
+    }
+    func ranged(_ d: AudioStreamBasicDescription) -> AudioStreamRangedDescription {
+        AudioStreamRangedDescription(
+            mFormat: d,
+            mSampleRateRange: AudioValueRange(mMinimum: d.mSampleRate, mMaximum: d.mSampleRate)
+        )
+    }
+
+    let hdmi8ch24 = makeDesc(sr: 48_000, ch: 8, bits: 24)
+    let avail: [AudioStreamRangedDescription] = [
+        ranged(makeDesc(sr: 192_000, ch: 2, bits: 24)),
+        ranged(makeDesc(sr: 48_000, ch: 8, bits: 24)),
+        ranged(makeDesc(sr: 48_000, ch: 2, bits: 24)),
+        ranged(makeDesc(sr: 48_000, ch: 2, bits: 16)),
+        ranged(makeDesc(sr: 44_100, ch: 2, bits: 24)),
+        ranged(makeDesc(sr: 48_000, fmt: kAudioFormatAC3, ch: 2, bits: 16)),
+    ]
+
+    // 1. 8ch 24-bit 48kHz HDMI -> 优先协商为 2ch 24-bit 48kHz LPCM
+    let negotiated = CoreAudioPhysicalFormatSelector.selectPreferredStereoPhysicalFormat(
+        current: hdmi8ch24,
+        available: avail,
+        targetSampleRate: 48_000.0,
+        prefer16Bit: false
+    )
+    halAssert(negotiated != nil, "8ch HDMI stream must negotiate down to 2ch LPCM")
+    halAssert(negotiated?.mFormatID == kAudioFormatLinearPCM, "selected format must be LPCM")
+    halAssert(negotiated?.mChannelsPerFrame == 2, "selected channel count must be 2")
+    halAssert(negotiated?.mBitsPerChannel == 24, "should prefer 24-bit stereo over 16-bit by default")
+    halAssert(abs((negotiated?.mSampleRate ?? 0) - 48_000.0) < 1.0, "selected sample rate must be 48kHz")
+
+    // 2. 已是 2ch LPCM（如内置扬声器 / DP 2ch 屏）-> 返回 nil（零副作用）
+    let stereo24 = makeDesc(sr: 48_000, ch: 2, bits: 24)
+    halAssert(
+        CoreAudioPhysicalFormatSelector.selectPreferredStereoPhysicalFormat(
+            current: stereo24,
+            available: avail,
+            targetSampleRate: 48_000.0,
+            prefer16Bit: false
+        ) == nil,
+        "already-2ch LPCM device must remain untouched"
+    )
+
+    // 3. 遇 'stop' 兜底切 16-bit 重试时，应从 2ch 24-bit 切到 2ch 16-bit 48kHz LPCM
+    let fallback16 = CoreAudioPhysicalFormatSelector.selectPreferredStereoPhysicalFormat(
+        current: stereo24,
+        available: avail,
+        targetSampleRate: 48_000.0,
+        prefer16Bit: true
+    )
+    halAssert(fallback16?.mChannelsPerFrame == 2 && fallback16?.mBitsPerChannel == 16, "prefer16Bit fallback must pick 2ch 16-bit")
+
+    // 4. 若当前已是 2ch 16-bit，不再重复切换
+    let stereo16 = makeDesc(sr: 48_000, ch: 2, bits: 16)
+    let noOp = CoreAudioPhysicalFormatSelector.selectPreferredStereoPhysicalFormat(
+        current: stereo16,
+        available: [ranged(stereo16)],
+        targetSampleRate: 48_000.0,
+        prefer16Bit: true
+    )
+    halAssert(noOp == nil, "identical format must return nil")
+
+    print("  ✓ [HDMI 多声道物理流 2ch 协商] 8ch 24-bit HDMI 自动降维至 2ch 48kHz LPCM，2ch 设备零副作用且支持 16-bit 兜底")
 }

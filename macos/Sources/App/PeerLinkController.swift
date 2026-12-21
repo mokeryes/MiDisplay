@@ -45,6 +45,9 @@ final class PeerLinkController: ObservableObject {
     var onPeerTopologyOrLinkChanged: (() -> Void)?
     /// 控制链路诊断快照变化时回调（供 `SoftKvmController` 更新全自动三档回报率输入）
     var onLinkDiagnosticsUpdated: ((PeerLinkDiagnosticReport) -> Void)?
+    /// Phase 3 RustSynergyBridge 共享弱引用（由 `AppState` 注入，避免重复创建 `MdCoreRuntime`）
+    weak var synergyBridge: RustSynergyBridge?
+    private var lastRegisteredRustPeerHostId: String?
     /// 收到对端音频混合器控制面消息（0x40..0x46）时回调
     var onIncomingAudioControlMessage: ((PeerMessageType, Data) -> Void)?
     /// 对端连接就绪或断开时通知音频混合器协调器
@@ -78,6 +81,7 @@ final class PeerLinkController: ObservableObject {
     private var lastConnectedRemoteIP: String?
     private var lastConnectedLocalInterface: String?
     private var lastConnectedDialTarget: String?
+    private var lastConnectedControlGeneration: UInt64 = 0
     private var peerReportedTransport: PeerTransportKind = .unknown
     private var peerReportedLinkLocal: Bool = false
     private var lastSentTransportKey: String?
@@ -544,6 +548,10 @@ final class PeerLinkController: ObservableObject {
     }
 
     private func clearLocalPairedState() {
+        if let prevPeer = lastRegisteredRustPeerHostId {
+            synergyBridge?.unregisterPeer(hostId: prevPeer)
+            lastRegisteredRustPeerHostId = nil
+        }
         let nowMs = canonicalNowMs()
         let stripped = PeerLayoutEngine.stripRemotePeerDisplaysOnUnpair(
             from: unifiedLayout ?? identityStore.unifiedLayout,
@@ -688,7 +696,9 @@ final class PeerLinkController: ObservableObject {
         )
 
         let topologyChanged = (topology != localTopology)
-        localTopology = topology
+        if topologyChanged {
+            localTopology = topology
+        }
         rebuildLocalDdcIdentitiesAndMatch()
 
         let boundsSignature = Self.activeBoundsSignature(for: descriptors)
@@ -778,6 +788,7 @@ final class PeerLinkController: ObservableObject {
                 unifiedLayout = reconciled
                 // 无论是否配对，单机/双机多屏拓扑收敛一律永久落盘至独立 DisplayWorkspaceStore
                 identityStore.saveUnifiedLayout(reconciled)
+                syncTopologyToRustBridge()
             }
             if isConnected {
                 if topologyChanged || wasDeferredPartial {
@@ -804,6 +815,7 @@ final class PeerLinkController: ObservableObject {
         )
         unifiedLayout = stamped
         identityStore.saveUnifiedLayout(stamped)
+        syncTopologyToRustBridge()
         if isConnected {
             _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: stamped)
         }
@@ -814,6 +826,7 @@ final class PeerLinkController: ObservableObject {
     func commitCalibrationUnifiedLayout(_ layout: UnifiedWorkspaceLayout, broadcastToPeer: Bool) {
         unifiedLayout = layout
         identityStore.saveUnifiedLayout(layout)
+        syncTopologyToRustBridge()
         if broadcastToPeer && isConnected {
             _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: layout)
         }
@@ -1136,11 +1149,14 @@ final class PeerLinkController: ObservableObject {
         let currentRemoteIP = connection.activeControlRemoteIP
         let currentLocalIface = connection.activeControlLocalInterface
         let currentDialTarget = connection.activeControlDialTarget
+        let currentControlGen = connection.activeControlSessionGeneration
+        var controlSessionReplaced = false
 
         if isConnected && !wasConnected {
             lastConnectedRemoteIP = currentRemoteIP
             lastConnectedLocalInterface = currentLocalIface
             lastConnectedDialTarget = currentDialTarget
+            lastConnectedControlGeneration = currentControlGen
             peerReportedTransport = .unknown
             peerReportedLinkLocal = false
             lastSentTransportKey = nil
@@ -1154,10 +1170,26 @@ final class PeerLinkController: ObservableObject {
             refreshLinkDiagnostics()
             startLinkDiagTimer()
         } else if isConnected && wasConnected {
-            // 无缝链路切换（如 Wi-Fi 升轨到有线直连）时立即刷新诊断、补发最新 localTransport 并热更新音频 UDP 目标
-            if currentRemoteIP != lastConnectedRemoteIP
+            // 1) 对端重启并快速重连导致 Control TCP 会话被原地静默替换（connected 始终为 true）：
+            //    必须重新发送拓扑/布局并触发完整音频 0x40 握手，杜绝新对端陷入 peers=0 半开状态。
+            if currentControlGen != 0 && currentControlGen != lastConnectedControlGeneration {
+                controlSessionReplaced = true
+                lastConnectedControlGeneration = currentControlGen
+                lastConnectedRemoteIP = currentRemoteIP
+                lastConnectedLocalInterface = currentLocalIface
+                lastConnectedDialTarget = currentDialTarget
+                peerReportedTransport = .unknown
+                peerReportedLinkLocal = false
+                lastSentTransportKey = nil
+                rttTracker.reset()
+                lastLoggedAdvisoryTag = ""
+                recomputeLinkDiagnostics()
+                onSessionAuthenticated()
+                refreshLinkDiagnostics()
+            } else if currentRemoteIP != lastConnectedRemoteIP
                 || currentLocalIface != lastConnectedLocalInterface
                 || currentDialTarget != lastConnectedDialTarget {
+                // 2) 同会话或无缝链路切换（如 Wi-Fi 升轨到有线直连）时立即刷新诊断、补发最新 localTransport 并热更新音频 UDP 目标
                 lastConnectedRemoteIP = currentRemoteIP
                 lastConnectedLocalInterface = currentLocalIface
                 lastConnectedDialTarget = currentDialTarget
@@ -1175,6 +1207,7 @@ final class PeerLinkController: ObservableObject {
             lastConnectedRemoteIP = nil
             lastConnectedLocalInterface = nil
             lastConnectedDialTarget = nil
+            lastConnectedControlGeneration = 0
             peerReportedTransport = .unknown
             peerReportedLinkLocal = false
             lastSentTransportKey = nil
@@ -1184,10 +1217,102 @@ final class PeerLinkController: ObservableObject {
             linkDiagTimer = nil
             recomputeLinkDiagnostics()
         }
-        if isConnected != wasConnected {
+        if isConnected != wasConnected || controlSessionReplaced {
+            syncPeerAndTelemetryToRustBridge()
             onPeerTopologyOrLinkChanged?()
             onAudioPeerLinkStateChanged?(isConnected)
         }
+    }
+
+    // MARK: - Phase 3 RustSynergyBridge 拓扑 / 对端 / RTT 同步
+
+    func wireSynergyBridge(_ bridge: RustSynergyBridge?) {
+        synergyBridge = bridge
+        lastRegisteredRustPeerHostId = nil
+        syncPeerAndTelemetryToRustBridge()
+        syncTopologyToRustBridge()
+    }
+
+    private func syncPeerAndTelemetryToRustBridge() {
+        guard let bridge = synergyBridge else { return }
+        if isConnected, let peerId = connectedPeerHostId, !peerId.isEmpty {
+            if lastRegisteredRustPeerHostId != peerId {
+                if let prev = lastRegisteredRustPeerHostId {
+                    bridge.unregisterPeer(hostId: prev)
+                }
+                let osTag = connectedPeerOs ?? "windows"
+                bridge.registerPeer(hostId: peerId, osKind: KvmHostOsKind.from(osTag: osTag))
+                lastRegisteredRustPeerHostId = peerId
+            }
+            if linkDiagnostics.rttStats.sampleCount > 0 {
+                let rttMs = max(0, linkDiagnostics.rttStats.latestMs)
+                let rttUs = UInt32(min(rttMs * 1_000, Int(UInt32.max)))
+                bridge.updatePeerRtt(
+                    hostId: peerId,
+                    rttUs: rttUs,
+                    wired: linkDiagnostics.transport == .wired,
+                    lossPermille: 0
+                )
+            }
+        } else if let prev = lastRegisteredRustPeerHostId {
+            bridge.unregisterPeer(hostId: prev)
+            lastRegisteredRustPeerHostId = nil
+        }
+    }
+
+    func syncTopologyToRustBridge() {
+        guard let bridge = synergyBridge, let layout = unifiedLayout, !layout.displays.isEmpty else {
+            return
+        }
+        var descriptorByKey: [String: PeerDisplayDescriptor] = [:]
+        if let localTopo = localTopology {
+            for d in localTopo.displays {
+                descriptorByKey["\(localTopo.hostId)#\(d.displayKey)"] = d
+            }
+        }
+        if let peerTopo = peerTopology {
+            for d in peerTopo.displays {
+                descriptorByKey["\(peerTopo.hostId)#\(d.displayKey)"] = d
+            }
+        }
+        let nodes: [RustUnifiedDisplayNode] = layout.displays.compactMap { p in
+            let desc = descriptorByKey["\(p.hostId)#\(p.displayKey)"]
+            let pnpBytes = Array((desc?.pnpId ?? "UNK").uppercased().utf8.prefix(3))
+            let paddedPnp = pnpBytes.count == 3 ? pnpBytes : [0x55, 0x4E, 0x4B]
+            let bounds = RustRectF64(
+                x: desc?.boundsX ?? 0.0,
+                y: desc?.boundsY ?? 0.0,
+                width: desc?.boundsW ?? Double(max(desc?.pixelWidth ?? 1920, 1)),
+                height: desc?.boundsH ?? Double(max(desc?.pixelHeight ?? 1080, 1))
+            )
+            let wMm = p.widthMm > 0 ? p.widthMm : (desc?.orientedWidthMm ?? 600.0)
+            let hMm = p.heightMm > 0 ? p.heightMm : (desc?.orientedHeightMm ?? 340.0)
+            guard wMm > 0, hMm > 0 else { return nil }
+            return RustUnifiedDisplayNode(
+                hostId: p.hostId,
+                displayKey: p.displayKey,
+                edidPnpId: paddedPnp,
+                edidSerial: desc?.serialNumber ?? 0,
+                widthMm: wMm,
+                heightMm: hMm,
+                xMm: p.xMm,
+                yMm: p.yMm,
+                boundsOs: bounds,
+                pixelWidth: UInt32(max(desc?.pixelWidth ?? 0, 0)),
+                pixelHeight: UInt32(max(desc?.pixelHeight ?? 0, 0)),
+                rotationDeg: UInt16(max(desc?.rotationDegrees ?? 0, 0)),
+                anchoredVcp60: desc?.anchoredVcp60,
+                isActive: desc?.isActive ?? true
+            )
+        }
+        guard !nodes.isEmpty else { return }
+        let rustLayout = RustUnifiedWorkspaceLayout(
+            layoutRevision: UInt64(max(layout.updatedAtMs, 1)),
+            originHostId: layout.updatedByHostId.isEmpty ? localHostId : layout.updatedByHostId,
+            updatedAtMs: layout.updatedAtMs,
+            nodes: nodes
+        )
+        _ = bridge.applyTopology(layout: rustLayout, mergeLww: false)
     }
 
     func refreshLinkDiagnostics() {
@@ -1292,6 +1417,7 @@ final class PeerLinkController: ObservableObject {
         let previousTransport = linkDiagnostics.transport
         if report != linkDiagnostics {
             linkDiagnostics = report
+            syncPeerAndTelemetryToRustBridge()
             onLinkDiagnosticsUpdated?(report)
             if isConnected && report.transport != previousTransport
                 && (previousTransport == .wired || report.transport == .wired) {
@@ -1355,7 +1481,9 @@ final class PeerLinkController: ObservableObject {
             advertisedEndpoints: endpoints,
             smartPortClaims: current.smartPortClaims
         )
-        localTopology = updated
+        if updated != localTopology {
+            localTopology = updated
+        }
         if isConnected {
             _ = connection.sendControlJSON(msgType: .topologyHello, value: updated)
             lastSentTransportKey = "\(linkDiagnostics.transport.rawValue)|\(linkDiagnostics.isLinkLocal)"
@@ -1967,6 +2095,7 @@ final class PeerLinkController: ObservableObject {
             if reconciled != unifiedLayout {
                 unifiedLayout = reconciled
                 identityStore.saveUnifiedLayout(reconciled)
+                syncTopologyToRustBridge()
                 if !hadPeerDisplays && isConnected {
                     _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: reconciled)
                 }

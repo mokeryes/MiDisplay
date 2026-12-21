@@ -1,6 +1,7 @@
 #include "pch.h"
 
 #include "AppState.h"
+#include "RustAudioSyncBridge.h"
 #include "Adb.h"
 #include "AppLogger.h"
 #include "Config.h"
@@ -397,11 +398,13 @@ AppState::AppState(Dispatch dispatch) : m_dispatch(std::move(dispatch))
     m_offHostAutoDisconnectEnabled = true;
     m_audioRoutingMode = Config::GetAudioVolumeRoutingMode();
     m_localSeamWarpEnabled = Config::LocalSeamWarpEnabled();
+    m_kvmEngineV3Enabled = MiDisplay::Synergy::LoadPersistedKvmEngineV3Enabled(true);
     m_manualDiagonalInchesByKey = Config::LoadManualDiagonalInchesMap();
     m_forceAlphaOverlayKeys = Config::LoadForceAlphaOverlaySet();
     m_trustedPeerSlots = Config::LoadTrustedPeerSlots();
     m_calibrationOverlay = std::make_unique<Calibration::ScreenCalibrationOverlay>();
     m_displays = EnumerateSortedDisplays();
+    RefreshDdcDisplayKeyMap();
     RefreshInactiveAvailableDisplays();
     ReloadProfiles();
     UpdateLocalSeamWarpTopology();
@@ -436,8 +439,13 @@ AppState::~AppState()
     {
         m_clipSync->Stop();
     }
+    if (m_peerLink)
+    {
+        m_peerLink->AttachSynergyBridge(nullptr);
+    }
     if (m_softKvm)
     {
+        m_softKvm->SetRustDdcExecuteCallback({});
         m_softKvm->Stop();
     }
     SoftKvm::Engine::EmergencyUnlockCursorAtomic();
@@ -1789,6 +1797,26 @@ void AppState::ReloadProfiles()
         }
         ReconcileOffHostDisconnect();
     }
+}
+
+void AppState::RefreshDdcDisplayKeyMap()
+{
+    std::unordered_map<std::wstring, std::wstring> next;
+    next.reserve(m_displays.size());
+    for (auto const& disp : m_displays)
+    {
+        if (disp.stableKey.empty() || disp.gdiDeviceName.empty())
+        {
+            continue;
+        }
+        std::wstring normKey = OffHostDisconnect::Detail::NormalizeDisplayKey(disp.stableKey);
+        if (!normKey.empty())
+        {
+            next.insert_or_assign(std::move(normKey), disp.gdiDeviceName);
+        }
+    }
+    std::lock_guard<std::mutex> lk(m_ddcDisplayKeyMapMutex);
+    m_ddcDisplayKeyMap.swap(next);
 }
 
 void AppState::EnsureDdcManager()
@@ -4860,6 +4888,7 @@ void AppState::RefreshPhysicalDisplays()
         m_ddcManager->InvalidateTopology();
     }
     m_displays = std::move(displays);
+    RefreshDdcDisplayKeyMap();
     if (displaysChanged)
     {
         ClearCalibrationDragTopologyCache();
@@ -5702,8 +5731,16 @@ void AppState::UpdateRuntimeDiagnosticSummary() const
     uint64_t const wakeGraceRemainingMs =
         (nowMs < m_wakeUnplugGraceUntilMs) ? (m_wakeUnplugGraceUntilMs - nowMs) : 0ULL;
 
+    char const* kvmBackendTag = "uninitialized";
+    if (m_softKvm)
+    {
+        kvmBackendTag = (m_softKvm->ActiveBackend() == MiDisplay::Synergy::KvmEngineBackend::RustCoreV3)
+            ? "rustCoreV3"
+            : "legacy";
+    }
     std::ostringstream oss;
-    oss << "OffHostAutoDisconnect: " << (m_offHostAutoDisconnectEnabled ? "on" : "off")
+    oss << "KvmBackend: " << kvmBackendTag
+        << " | OffHostAutoDisconnect: " << (m_offHostAutoDisconnectEnabled ? "on" : "off")
         << " | SoftDisconnectedCount: " << softDisconnectedCount
         << " | CcdTrackedCount: " << ccdTrackedCount
         << " | SystemSuspended: " << (m_systemSuspended ? 1 : 0)
@@ -6937,6 +6974,8 @@ void AppState::ReconcileOffHostDisconnect()
         m_displays,
         inputs);
 
+    SyncRustDisplaySyncDiagnostics(inputs, nowMs);
+
     bool topologyMutated = false;
     bool reconnectedAny = false;
     bool stateChanged = false;
@@ -7084,6 +7123,7 @@ void AppState::ReconcileOffHostDisconnect()
                 if (!liveDisplays.empty())
                 {
                     m_displays = std::move(liveDisplays);
+                    RefreshDdcDisplayKeyMap();
                     ClearCalibrationDragTopologyCache();
                 }
                 RefreshInactiveAvailableDisplays();
@@ -7147,6 +7187,7 @@ void AppState::ReconcileOffHostDisconnect()
         if (!liveDisplays.empty())
         {
             m_displays = std::move(liveDisplays);
+            RefreshDdcDisplayKeyMap();
             ClearCalibrationDragTopologyCache();
         }
         RefreshInactiveAvailableDisplays();
@@ -7263,8 +7304,13 @@ void AppState::PrepareForShutdown()
     {
         m_clipSync->Stop();
     }
+    if (m_peerLink)
+    {
+        m_peerLink->AttachSynergyBridge(nullptr);
+    }
     if (m_softKvm)
     {
+        m_softKvm->SetRustDdcExecuteCallback({});
         m_softKvm->Stop();
     }
     SoftKvm::Engine::EmergencyUnlockCursorAtomic();
@@ -7593,6 +7639,13 @@ void AppState::StartPeerLink()
 
     std::string hostName = Config::LocalComputerNameUtf8();
     m_peerLink->Start(m_peerConfig, hostName, std::move(cbs));
+    if (m_softKvm)
+    {
+        m_peerLink->AttachSynergyBridge(
+            m_softKvm->ActiveBackend() == MiDisplay::Synergy::KvmEngineBackend::RustCoreV3
+                ? m_softKvm->SynergyBridge()
+                : nullptr);
+    }
     m_peerState = m_peerLink->GetStateSnapshot();
 }
 
@@ -7971,19 +8024,32 @@ void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
 {
     bool justConnected = (!m_wasPeerControlConnected && snap.controlConnected);
     bool justDisconnected = (m_wasPeerControlConnected && !snap.controlConnected);
+    // 对端重启并快速重连导致 Control TCP 会话被原地静默替换时，controlConnected 保持 true 但 controlSessionGeneration 递增：
+    // 必须重新派发拓扑与音频 0x40 握手，防止对端长期停留在 peers=0 半开状态。
+    bool const controlSessionReplaced = m_wasPeerControlConnected && snap.controlConnected
+        && snap.controlSessionGeneration != 0u
+        && snap.controlSessionGeneration != m_lastPeerControlSessionGen;
     std::string prevPeerHostName = m_peerState.peerHostName;
     // 已连接期间无缝切网（有线 <-> 无线 / 对端或本机 IP / IPv6 scope_id 变化）需把最新介质补发给对端并同步音频目标
     bool const linkMediumChanged = m_wasPeerControlConnected && snap.controlConnected
+        && !controlSessionReplaced
         && (m_peerState.activePeerIp != snap.activePeerIp
             || m_peerState.activePeerScopeId != snap.activePeerScopeId
             || m_peerState.activeLocalIp != snap.activeLocalIp
             || m_peerState.activeLocalTransport != snap.activeLocalTransport
             || m_peerState.activeIsLinkLocal != snap.activeIsLinkLocal);
     m_wasPeerControlConnected = snap.controlConnected;
+    m_lastPeerControlSessionGen = snap.controlConnected ? snap.controlSessionGeneration : 0u;
     m_peerControlConnectedAtomic.store(snap.controlConnected, std::memory_order_release);
     m_peerState = snap;
+    if (m_audioEngine && snap.controlConnected)
+    {
+        m_audioEngine->UpdateMediaClock(snap.peerHostId, AudioMixer::MediaClockOffset(
+            LocalAudioHostId(), snap.peerHostId, snap.peerOs,
+            snap.clockSynchronized, snap.clockPeerMinusLocalOffsetUs));
+    }
 
-    if (justConnected)
+    if (justConnected || controlSessionReplaced)
     {
         if (m_softKvm)
         {
@@ -8047,6 +8113,9 @@ void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
         }
         m_remoteAudioCatalogs.clear();
         m_remoteAudioSubscriptions.clear();
+        m_pendingPeerAudioHello.reset();
+        m_peerAudioHelloFingerprints.clear();
+        m_lastAudioHelloSelfHealMs = 0u;
         m_hasSentAudioSubscription = false;
         m_lastSentWantSystemAudio = false;
         m_lastSentWantActiveMic = false;
@@ -9150,7 +9219,70 @@ void AppState::StartSoftKvm()
         });
     }
 
+    RefreshDdcDisplayKeyMap();
+    m_softKvm->SetBackendPreference(m_kvmEngineV3Enabled);
+    m_softKvm->SetRustDdcExecuteCallback(
+        [weakSelf, dispatch](
+            std::string_view displayKey,
+            uint8_t vcpCode,
+            uint16_t value,
+            std::string& outError) -> bool {
+            if (displayKey.empty() || vcpCode == 0u)
+            {
+                outError = "invalid_ddc_arg";
+                return false;
+            }
+            if (!dispatch)
+            {
+                outError = "dispatch_unavailable";
+                return false;
+            }
+            auto self = weakSelf.lock();
+            if (!self)
+            {
+                outError = "app_state_destroyed";
+                return false;
+            }
+            std::wstring const keyW = Util::Utf8ToWide(std::string(displayKey));
+            std::wstring const normKey = OffHostDisconnect::Detail::NormalizeDisplayKey(keyW);
+            bool displayExists = false;
+            {
+                std::lock_guard<std::mutex> lk(self->m_ddcDisplayKeyMapMutex);
+                auto it = self->m_ddcDisplayKeyMap.find(normKey);
+                displayExists = (it != self->m_ddcDisplayKeyMap.end() && !it->second.empty());
+            }
+            if (!displayExists)
+            {
+                outError = "display_not_found";
+                return false;
+            }
+            dispatch([weakSelf, keyW, vcpCode, value]() {
+                auto lockedSelf = weakSelf.lock();
+                if (!lockedSelf) return;
+                std::wstring gdi;
+                for (auto const& disp : lockedSelf->m_displays)
+                {
+                    if (OffHostDisconnect::Detail::DisplayKeysEqual(disp.stableKey, keyW))
+                    {
+                        gdi = disp.gdiDeviceName;
+                        break;
+                    }
+                }
+                if (gdi.empty()) return;
+                lockedSelf->EnsureDdcManager();
+                lockedSelf->m_ddcManager->WriteVcpAsync(keyW, gdi, vcpCode, static_cast<uint32_t>(value), {});
+            });
+            return true;
+        });
+
     m_softKvm->Start(m_softKvmConfig, m_peerConfig.localHostId, std::move(cbs));
+    if (m_peerLink)
+    {
+        m_peerLink->AttachSynergyBridge(
+            m_softKvm->ActiveBackend() == MiDisplay::Synergy::KvmEngineBackend::RustCoreV3
+                ? m_softKvm->SynergyBridge()
+                : nullptr);
+    }
     SyncSoftKvmContext();
     Notify();
     MaybePromptFirstRunSystemAuth();
@@ -9500,11 +9632,144 @@ void AppState::MaybeNotifySoftKvmAfterSwitchAway(MonitorEntry const& entry, int 
 void AppState::ReloadSoftKvmConfig()
 {
     m_softKvmConfig = Config::LoadSoftKvmConfig();
+    m_kvmEngineV3Enabled = MiDisplay::Synergy::LoadPersistedKvmEngineV3Enabled(true);
     if (m_softKvm)
     {
+        m_softKvm->SetBackendPreference(m_kvmEngineV3Enabled);
+        if (m_peerLink)
+        {
+            m_peerLink->AttachSynergyBridge(
+                m_softKvm->ActiveBackend() == MiDisplay::Synergy::KvmEngineBackend::RustCoreV3
+                    ? m_softKvm->SynergyBridge()
+                    : nullptr);
+        }
         m_softKvm->UpdateConfig(m_softKvmConfig);
     }
     Notify();
+}
+
+void AppState::SetKvmEngineV3Enabled(bool enabled)
+{
+    m_kvmEngineV3Enabled = enabled;
+    (void)MiDisplay::Synergy::SavePersistedKvmEngineV3Enabled(enabled);
+    if (m_softKvm)
+    {
+        m_softKvm->SetBackendPreference(enabled);
+        if (m_peerLink)
+        {
+            m_peerLink->AttachSynergyBridge(
+                m_softKvm->ActiveBackend() == MiDisplay::Synergy::KvmEngineBackend::RustCoreV3
+                    ? m_softKvm->SynergyBridge()
+                    : nullptr);
+        }
+    }
+    Notify();
+}
+
+void AppState::SyncRustDisplaySyncDiagnostics(
+    std::vector<OffHostDisconnect::MonitorEvaluationInput> const& inputs,
+    uint64_t nowMs)
+{
+    if (!m_softKvm
+        || m_softKvm->ActiveBackend() != MiDisplay::Synergy::KvmEngineBackend::RustCoreV3)
+    {
+        return;
+    }
+    auto* bridge = m_softKvm->SynergyBridge();
+    if (!bridge || !bridge->IsInitialized())
+    {
+        return;
+    }
+
+    auto escapeJson = [](std::string_view src) -> std::string {
+        std::string out;
+        out.reserve(src.size() + 4u);
+        for (char ch : src)
+        {
+            unsigned char const uc = static_cast<unsigned char>(ch);
+            if (ch == '"' || ch == '\\') { out.push_back('\\'); out.push_back(ch); }
+            else if (ch == '\n') out.append("\\n");
+            else if (ch == '\r') out.append("\\r");
+            else if (ch == '\t') out.append("\\t");
+            else if (uc < 0x20u)
+            {
+                char buf[8]{};
+                std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(uc));
+                out.append(buf);
+            }
+            else out.push_back(ch);
+        }
+        return out;
+    };
+
+    auto findDisplayId = [this](std::wstring const& key) -> std::optional<uint32_t> {
+        if (key.empty()) return std::nullopt;
+        for (size_t i = 0; i < m_displays.size(); ++i)
+        {
+            if (OffHostDisconnect::Detail::DisplayKeysEqual(m_displays[i].stableKey, key))
+            {
+                return static_cast<uint32_t>(i + 1u);
+            }
+        }
+        return std::nullopt;
+    };
+
+    std::string req;
+    req.reserve(512u);
+    req.append("{\"cmd\":\"off_host_eval\",\"feature_enabled\":");
+    req.append(m_offHostAutoDisconnectEnabled ? "true" : "false");
+    req.append(",\"is_topology_rebuild_active\":false,\"current_displays\":[");
+    for (size_t i = 0; i < m_displays.size(); ++i)
+    {
+        if (i > 0u) req.push_back(',');
+        req.append("{\"display_id\":");
+        req.append(std::to_string(static_cast<uint32_t>(i + 1u)));
+        req.append(",\"is_active\":true,\"is_physical\":true,\"is_builtin\":");
+        req.append(m_displays[i].isBuiltin ? "true" : "false");
+        req.push_back('}');
+    }
+    req.append("],\"monitors\":[");
+    auto appendOptU16 = [&req](std::optional<int> const& opt) {
+        if (opt.has_value() && *opt >= 0 && *opt <= 65535)
+        {
+            req.append(std::to_string(*opt));
+        }
+        else
+        {
+            req.append("null");
+        }
+    };
+
+    for (size_t i = 0; i < inputs.size(); ++i)
+    {
+        auto const& in = inputs[i];
+        if (i > 0u) req.push_back(',');
+        req.append("{\"monitor_id\":\"");
+        req.append(escapeJson(in.monitorId));
+        req.append("\",\"linked_display_id\":");
+        std::optional<uint32_t> const did = findDisplayId(
+            in.hasPhysicalDisplay ? in.physicalDisplayKey : in.pinnedDisplayKey);
+        req.append(did.has_value() ? std::to_string(*did) : std::string("null"));
+        req.append(",\"is_online\":");
+        req.append(in.isOnline ? "true" : "false");
+        req.append(",\"current_source\":");
+        appendOptU16(in.currentSource);
+        req.append(",\"pending_local_switch_target\":");
+        appendOptU16(in.pendingLocalSwitchTarget);
+        req.append(",\"locked_local_port\":");
+        appendOptU16(in.lockedLocalPort);
+        req.append(",\"pinned_local_port\":");
+        appendOptU16(in.pinnedLocalPort);
+        req.append(",\"peer_confirmed_active_on_peer\":");
+        req.append(in.peerConfirmedActiveOnPeer ? "true" : "false");
+        req.push_back('}');
+    }
+    req.append("],\"now_ms\":");
+    req.append(std::to_string(static_cast<int64_t>(nowMs)));
+    req.push_back('}');
+
+    std::string resp;
+    (void)bridge->DisplayCommandJson(req, resp);
 }
 
 void AppState::SetElevatedStartupTaskEnabled(bool enabled)
@@ -12008,6 +12273,16 @@ void AppState::StartAudioMixer()
                 AudioMixer::SerializeAudioDiagnosticStats(stats));
         });
     };
+    cbs.onUnknownPeerUdpPacket = [weakSelf, dispatch](uint32_t peerShortId) {
+        dispatch([weakSelf, peerShortId]() {
+            if (auto self = weakSelf.lock())
+            {
+                char buf[48]{};
+                std::snprintf(buf, sizeof(buf), "unknown_peer_udp(0x%08X)", static_cast<unsigned int>(peerShortId));
+                self->MaybeSelfHealMissingPeerAudioSession(buf);
+            }
+        });
+    };
 
     m_audioEngine->SetLocalSessionKey(m_localAudioSessionKey);
     if (m_audioEngine->Start(LocalAudioHostId(), LocalAudioHostShortName(), std::move(cbs)))
@@ -12018,6 +12293,38 @@ void AppState::StartAudioMixer()
             oss << "[Audio] StartAudioMixer ok hostId=" << LocalAudioHostId()
                 << " udpPort=" << m_audioEngine->GetBoundUdpPort();
             MiDisplay::AppLogger::Shared().Info(oss.str(), MiDisplay::LogCategory::App);
+        }
+        // 重放引擎就绪前已抵达的早期对端 0x40 Hello（防止启动竞态永久丢失会话）
+        if (m_pendingPeerAudioHello.has_value())
+        {
+            AudioMixer::AudioSessionHelloPacket pending = std::move(*m_pendingPeerAudioHello);
+            m_pendingPeerAudioHello.reset();
+            std::array<uint8_t, AudioMixer::kSessionKeyBytes> key16{};
+            if (HexToBytes16(pending.sessionKeyHex, key16))
+            {
+                uint32_t const resolvedShortId = pending.hostShortId != 0u
+                    ? pending.hostShortId
+                    : AudioMixer::DeriveHostShortId(pending.hostId);
+                m_peerAudioHelloFingerprints[pending.hostId] = AudioMixer::PeerAudioHelloFingerprint{
+                    pending.sessionKeyHex,
+                    pending.udpMediaPort,
+                    resolvedShortId
+                };
+                m_audioEngine->ConfigurePeerSession(
+                    pending.hostId,
+                    resolvedShortId,
+                    FormatPeerUdpTarget(m_peerState),
+                    pending.udpMediaPort,
+                    key16,
+                    AudioMixer::MediaPeerPublicHex(pending.capabilities),
+                    std::find(pending.capabilities.begin(), pending.capabilities.end(), "m2-udp-v1") != pending.capabilities.end());
+                m_audioEngine->UpdateMediaClock(pending.hostId, AudioMixer::MediaClockOffset(
+                    LocalAudioHostId(), pending.hostId, m_peerState.peerOs,
+                    m_peerState.clockSynchronized, m_peerState.clockPeerMinusLocalOffsetUs));
+                MiDisplay::AppLogger::Shared().Info(
+                    "[Audio] replayed early 0x40 hello hostId=" + pending.hostId,
+                    MiDisplay::LogCategory::App);
+            }
         }
         EnsureAudioMixerDefaults();
         if (m_peerState.controlConnected)
@@ -12937,6 +13244,61 @@ void AppState::RescanVirtualMic()
     }
 }
 
+void AppState::SendLocalAudioHelloOnlyToPeer(bool requestReply, char const* reason)
+{
+    if (!m_peerLink || !m_peerState.controlConnected) return;
+    if (!m_audioEngine || !m_audioEngine->IsRunning()) return;
+
+    AudioMixer::AudioSessionHelloPacket hello{};
+    hello.v = 1;
+    hello.hostId = LocalAudioHostId();
+    hello.hostShortId = AudioMixer::DeriveHostShortId(hello.hostId);
+    hello.udpMediaPort = m_audioEngine->GetBoundUdpPort();
+    hello.sessionKeyHex = m_localAudioSessionKeyHex;
+    hello.capabilities = { "pcm16_5ms", "dtx", "aec3" };
+    if (m_audioEngine->GetAudioEngineBackend() == AudioMixer::AudioEngineBackend::RustSyncV3)
+    {
+        std::array<uint8_t, 32> key{};
+        if (md_media_public_key(key.data()) == 0)
+        {
+            hello.capabilities.emplace_back("mda2-aead-v1:" + BytesToLowerHex(key.data(), key.size()));
+            hello.capabilities.emplace_back("m2-udp-v1");
+        }
+    }
+    hello.osVersion = "Windows";
+    hello.requestReply = requestReply;
+    m_peerLink->SendControlJson(
+        PeerProtocol::PeerMessageType::AudioSessionHello,
+        AudioMixer::SerializeAudioSessionHello(hello));
+    {
+        std::ostringstream oss;
+        oss << "[Audio] ctrl tx 0x40 hello hostId=" << hello.hostId
+            << " shortId=0x" << std::hex << std::uppercase << std::setw(8) << std::setfill('0') << hello.hostShortId
+            << std::dec << " udpPort=" << hello.udpMediaPort
+            << " reqReply=" << (hello.requestReply ? 1 : 0)
+            << " reason=" << (reason ? reason : "handshake");
+        MiDisplay::AppLogger::Shared().Info(oss.str(), MiDisplay::LogCategory::App);
+    }
+}
+
+void AppState::MaybeSelfHealMissingPeerAudioSession(std::string const& reason)
+{
+    if (!m_peerLink || !m_peerState.controlConnected) return;
+    if (!m_audioEngine || !m_audioEngine->IsRunning()) return;
+    if (!m_peerState.peerHostId.empty() && m_audioEngine->HasPeerSession(m_peerState.peerHostId))
+    {
+        return;
+    }
+    uint64_t const nowMs = MonotonicNowMs();
+    if (!AudioMixer::ShouldSendSelfHealAudioHello(nowMs, m_lastAudioHelloSelfHealMs))
+    {
+        return;
+    }
+    m_lastAudioHelloSelfHealMs = nowMs;
+    std::string const fullReason = "self_heal:" + reason;
+    SendLocalAudioHelloOnlyToPeer(/*requestReply=*/true, fullReason.c_str());
+}
+
 void AppState::SendAudioSessionHandshakeToPeer()
 {
     if (!m_peerLink || !m_peerState.controlConnected) return;
@@ -12946,24 +13308,7 @@ void AppState::SendAudioSessionHandshakeToPeer()
         return;
     }
 
-    AudioMixer::AudioSessionHelloPacket hello{};
-    hello.v = 1;
-    hello.hostId = LocalAudioHostId();
-    hello.hostShortId = AudioMixer::DeriveHostShortId(hello.hostId);
-    hello.udpMediaPort = m_audioEngine ? m_audioEngine->GetBoundUdpPort() : PeerProtocol::kUdpAudioMediaPort;
-    hello.sessionKeyHex = m_localAudioSessionKeyHex;
-    hello.capabilities = { "pcm16_5ms", "dtx", "aec3" };
-    hello.osVersion = "Windows";
-    m_peerLink->SendControlJson(
-        PeerProtocol::PeerMessageType::AudioSessionHello,
-        AudioMixer::SerializeAudioSessionHello(hello));
-    {
-        std::ostringstream oss;
-        oss << "[Audio] ctrl tx 0x40 hello hostId=" << hello.hostId
-            << " shortId=0x" << std::hex << std::uppercase << std::setw(8) << std::setfill('0') << hello.hostShortId
-            << std::dec << " udpPort=" << hello.udpMediaPort;
-        MiDisplay::AppLogger::Shared().Info(oss.str(), MiDisplay::LogCategory::App);
-    }
+    SendLocalAudioHelloOnlyToPeer(/*requestReply=*/false, "peer_connected");
 
     // 发完 0x40 时重置 0x41/0x45 去重缓存，确保新会话必发一次
     m_hasSentAudioSubscription = false;
@@ -13212,24 +13557,53 @@ void AppState::HandlePeerAudioControlMessage(PeerProtocol::PeerMessageType msgTy
                 std::ostringstream oss;
                 oss << "[Audio] ctrl rx 0x40 hello hostId=" << pkt->hostId
                     << " shortId=0x" << std::hex << std::uppercase << std::setw(8) << std::setfill('0') << resolvedShortId
-                    << std::dec << " udpPort=" << pkt->udpMediaPort;
+                    << std::dec << " udpPort=" << pkt->udpMediaPort
+                    << " reqReply=" << (pkt->requestReply ? 1 : 0);
                 MiDisplay::AppLogger::Shared().Info(oss.str(), MiDisplay::LogCategory::App);
             }
             std::array<uint8_t, AudioMixer::kSessionKeyBytes> key16{};
-            if (!m_audioEngine)
+            if (!m_audioEngine || !m_audioEngine->IsRunning())
             {
+                m_pendingPeerAudioHello = *pkt;
                 std::ostringstream oss;
-                oss << "[Audio] ctrl key warn msg=0x40 hostId=" << pkt->hostId << " reason=engine_unavailable";
-                MiDisplay::AppLogger::Shared().Warn(oss.str(), MiDisplay::LogCategory::App);
+                oss << "[Audio] ctrl rx 0x40 cached_until_engine_ready hostId=" << pkt->hostId;
+                MiDisplay::AppLogger::Shared().Info(oss.str(), MiDisplay::LogCategory::App);
             }
             else if (HexToBytes16(pkt->sessionKeyHex, key16))
             {
+                std::optional<AudioMixer::PeerAudioHelloFingerprint> prevFp;
+                if (auto fpIt = m_peerAudioHelloFingerprints.find(pkt->hostId); fpIt != m_peerAudioHelloFingerprints.end())
+                {
+                    prevFp = fpIt->second;
+                }
+                AudioMixer::PeerAudioHelloFingerprint const incomingFp{
+                    pkt->sessionKeyHex,
+                    pkt->udpMediaPort,
+                    resolvedShortId
+                };
+                bool const shouldReplyHello = AudioMixer::ShouldReplyToAudioSessionHello(
+                    prevFp,
+                    incomingFp,
+                    pkt->requestReply);
+                m_peerAudioHelloFingerprints[pkt->hostId] = incomingFp;
+
                 m_audioEngine->ConfigurePeerSession(
                     pkt->hostId,
                     resolvedShortId,
                     FormatPeerUdpTarget(m_peerState),
                     pkt->udpMediaPort,
-                    key16);
+                    key16,
+                    AudioMixer::MediaPeerPublicHex(pkt->capabilities),
+                    std::find(pkt->capabilities.begin(), pkt->capabilities.end(), "m2-udp-v1") != pkt->capabilities.end());
+                m_audioEngine->UpdateMediaClock(pkt->hostId, AudioMixer::MediaClockOffset(
+                    LocalAudioHostId(), pkt->hostId, m_peerState.peerOs,
+                    m_peerState.clockSynchronized, m_peerState.clockPeerMinusLocalOffsetUs));
+                if (shouldReplyHello)
+                {
+                    SendLocalAudioHelloOnlyToPeer(
+                        /*requestReply=*/false,
+                        pkt->requestReply ? "reply_requested" : "peer_hello_changed");
+                }
                 SyncAudioMixerRoutingAndHardware();
             }
             else
@@ -13365,6 +13739,10 @@ void AppState::HandlePeerAudioControlMessage(PeerProtocol::PeerMessageType msgTy
                 MiDisplay::AppLogger::Shared().Info(oss.str(), MiDisplay::LogCategory::App);
             }
             m_remoteAudioSubscriptions[pkt->subscriberHostId] = *pkt;
+            if (m_audioEngine && !m_audioEngine->HasPeerSession(pkt->subscriberHostId))
+            {
+                MaybeSelfHealMissingPeerAudioSession("rx_0x45_missing_session");
+            }
             SyncAudioMixerRoutingAndHardware();
         }
         else

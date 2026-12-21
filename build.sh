@@ -31,7 +31,7 @@ fi
 
 ROOT_DIR="$PWD"
 # 通用二进制（Apple Silicon + Intel）。只想快速出本机架构时可用 ARCHS=arm64 ./build.sh
-ARCHS="${ARCHS:-arm64 x86_64}" "${ROOT_DIR}/scripts/build-aec3-macos.sh"
+ARCHS="${ARCHS:-arm64 x86_64}" "${ROOT_DIR}/scripts/build-rust-core-macos.sh"
 ARCHS=(${=ARCHS:-arm64 x86_64})
 CORE_SOURCES=("${(@f)$(find macos/Sources/Core -name '*.swift' | sort)}")
 APP_SOURCES=("${(@f)$(find macos/Sources/App -name '*.swift' | sort)}")
@@ -43,8 +43,9 @@ for arch in "${ARCHS[@]}"; do
     "${SDK_ARGS[@]}" \
     -target "${arch}-apple-macos13.0" \
     -I "${ROOT_DIR}/third_party/webrtc_aec3/include" \
-    -L "${ROOT_DIR}/build/aec3" \
-    -lmidisplay_aec3_${arch} \
+    -I "${ROOT_DIR}/core-rs/include" \
+    -L "${ROOT_DIR}/build/rust-core" \
+    -lmidisplay_core \
     -lc++ \
     "${CORE_SOURCES[@]}" \
     "${APP_SOURCES[@]}" \

@@ -20,6 +20,9 @@ final class ClipboardSyncController: ObservableObject {
             guard isEnabled != oldValue else { return }
             Config.clipboardSyncEnabled = isEnabled
             engine.isEnabled = isEnabled
+            if transferEngineBackend == .rustCoreV3 {
+                rustBridge?.setClipboardSyncEnabled(isEnabled)
+            }
             reconcilePasteboardTimer()
             reconcileCmdVInterception()
             AppLogger.shared.info("双机剪贴板与跨机文件粘贴同步已\(isEnabled ? "开启" : "关闭")", category: .peer)
@@ -38,6 +41,8 @@ final class ClipboardSyncController: ObservableObject {
     @Published private(set) var activeTransfer: TransferProgressSnapshot?
     @Published private(set) var isMenuBarTransferIndicatorActive: Bool = false
     @Published private(set) var menuBarTransferProgress: Double?
+    @Published private(set) var transferEngineBackend: TransferEngineBackend
+    @Published private(set) var negotiatedTransferProtocol: NegotiatedTransferProtocol
 
     var runningTransferCount: Int {
         transfers.filter { $0.phase.isRunning }.count
@@ -79,9 +84,12 @@ final class ClipboardSyncController: ObservableObject {
     var onReverseDragSyncReceived: (@MainActor (DragSessionSyncPayload) -> Void)?
 
     let engine: ClipboardSyncEngine
+    let rustBridge: RustClipboardFileBridge?
     private unowned let peerLink: PeerLinkController
     private let capsuleController = TransferCapsuleController()
     private var activeInboundDragSession: DragSessionSyncPayload?
+    private var rustTransferNumericIds: [String: UInt64] = [:]
+    private var nextRustTransferNumericId: UInt64 = 1
 
     private var pasteboardTimer: Timer?
     private var peerLinkCancellable: AnyCancellable?
@@ -119,11 +127,36 @@ final class ClipboardSyncController: ObservableObject {
         self.defaultPasteDirectoryPath = Config.defaultPasteDirectoryPath
         self.lastObservedChangeCount = NSPasteboard.general.changeCount
 
+        let initialBackend = TransferEngineBackend.resolve()
+        let initializedBridge: RustClipboardFileBridge?
+        if initialBackend == .rustCoreV3 {
+            initializedBridge = RustClipboardFileBridge(
+                hostId: peerLink.localHostId,
+                hostName: Host.current().localizedName ?? "MiDisplay-Mac",
+                osTag: "macos",
+                transferEngineV3Enabled: true
+            )
+            initializedBridge?.setClipboardSyncEnabled(initialEnabled)
+        } else {
+            initializedBridge = nil
+        }
+        self.rustBridge = initializedBridge
+        self.transferEngineBackend = (initializedBridge != nil) ? .rustCoreV3 : .legacy
+        self.negotiatedTransferProtocol = .v2Legacy
+
         let transport = PeerConnectionSynergyTransport(engine: peerLink.connection)
         self.engine = ClipboardSyncEngine(
             localHostId: peerLink.localHostId,
             transport: transport
         )
+        self.engine.fileStream.supportsRustChunks = { [weak initializedBridge] in
+            initializedBridge?.negotiateProtocol(peerCapabilityFlags: CAP_FILE_PULL_STREAM) == .v3RustBlake3Lz4
+        }
+        self.engine.fileStream.onChunkProtocol = { [weak self] selected in
+            DispatchQueue.main.async { [weak self] in
+                self?.negotiatePeerTransferProtocol(peerCapabilities: selected ? CAP_FILE_PULL_STREAM : 0)
+            }
+        }
         self.engine.isEnabled = initialEnabled
 
         wireEngineCallbacks()
@@ -170,6 +203,43 @@ final class ClipboardSyncController: ObservableObject {
         }
         capsuleController.hide()
         clearInboundDragSession()
+        rustBridge?.clearRemoteFileIndex()
+        rustBridge?.revokeDrag(dragId: nil)
+    }
+
+    // MARK: - TransferEngineV3 灰度切换与对端协议协商
+
+    /// 运行时灰度切换 `TransferEngineV3`（保持 `Config.transferEngineV3Enabled` 与 `rustBridge` 状态同步）。
+    func setTransferEngineV3Enabled(_ enabled: Bool) {
+        Config.transferEngineV3Enabled = enabled
+        rustBridge?.setTransferEngineV3Enabled(enabled)
+        if enabled, let rustBridge, rustBridge.isTransferEngineV3Enabled() {
+            transferEngineBackend = .rustCoreV3
+            rustBridge.setClipboardSyncEnabled(isEnabled)
+            if let armed = armedRemoteFileIndex {
+                mirrorRemoteFileIndexToRust(armed)
+            }
+            negotiatedTransferProtocol = .v2Legacy
+        } else {
+            transferEngineBackend = .legacy
+            negotiatedTransferProtocol = .v2Legacy
+        }
+        AppLogger.shared.info(
+            "文件传输引擎后端已切换为 \(transferEngineBackend.rawValue) (protocol=\(negotiatedTransferProtocol.rawValue))",
+            category: .peer
+        )
+    }
+
+    /// 对端能力协商：旧对端缺失 `CAP_FILE_PULL_STREAM` 时自动降级为 `v2Legacy`。
+    @discardableResult
+    func negotiatePeerTransferProtocol(peerCapabilities: UInt64) -> NegotiatedTransferProtocol {
+        guard transferEngineBackend == .rustCoreV3, let rustBridge else {
+            negotiatedTransferProtocol = .v2Legacy
+            return .v2Legacy
+        }
+        let negotiated = rustBridge.negotiateProtocol(peerCapabilityFlags: peerCapabilities)
+        negotiatedTransferProtocol = negotiated
+        return negotiated
     }
 
     // MARK: - 方案 #2/#4 跨设备文件拖拽令牌授权与 0x2B/0x2C 独立通道（绝不触碰 ClipboardSyncEngine 时钟与剪贴板）
@@ -499,6 +569,9 @@ final class ClipboardSyncController: ObservableObject {
     }
 
     func cancelTransfer(transferId: String) {
+        if transferEngineBackend == .rustCoreV3, let numericId = rustTransferNumericIds.removeValue(forKey: transferId) {
+            rustBridge?.cancelTransfer(transferId: numericId)
+        }
         let didCancel = engine.fileStream.cancelTransfer(
             transferId: transferId,
             reason: FileTransferControlPayload.reasonUserCancelled
@@ -602,6 +675,9 @@ final class ClipboardSyncController: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.armedRemoteFileIndex = index
+                if self.transferEngineBackend == .rustCoreV3 {
+                    self.mirrorRemoteFileIndexToRust(index)
+                }
                 self.syncRemoteFileIndexToSystemPasteboard(index)
                 self.reconcileCmdVInterception()
             }
@@ -649,6 +725,10 @@ final class ClipboardSyncController: ObservableObject {
                     if !self.peerLink.isConnected {
                         self.engine.handleTransportDisconnected()
                         self.clearInboundDragSession()
+                        if self.transferEngineBackend == .rustCoreV3 {
+                            self.rustBridge?.clearRemoteFileIndex()
+                            self.rustBridge?.revokeDrag(dragId: nil)
+                        }
                     }
                 }
             }
@@ -1027,6 +1107,7 @@ final class ClipboardSyncController: ObservableObject {
                 transferOrderById[id] = nextTransferOrder
             }
             transfersById[id] = effectiveSnapshot
+            mirrorTransferSummaryToRust(effectiveSnapshot)
             rebuildPublishedTransfersAndSyncUI()
 
         case .paused:
@@ -1037,10 +1118,12 @@ final class ClipboardSyncController: ObservableObject {
                 transferOrderById[id] = nextTransferOrder
             }
             transfersById[id] = effectiveSnapshot
+            mirrorTransferSummaryToRust(effectiveSnapshot)
             rebuildPublishedTransfersAndSyncUI()
 
         case .completed:
             terminatedTransferIds[id] = now
+            removeTransferSummaryFromRust(transferId: id)
             let elapsed = now - effectiveSnapshot.startedAtUptime
             let isFast = elapsed <= TransferCapsuleVisibilityStateMachine.fastTransferThresholdSeconds
 
@@ -1071,6 +1154,7 @@ final class ClipboardSyncController: ObservableObject {
 
         case .failed:
             terminatedTransferIds[id] = now
+            removeTransferSummaryFromRust(transferId: id)
             pendingPullContexts.removeValue(forKey: id)
             if transferOrderById[id] == nil {
                 nextTransferOrder &+= 1
@@ -1082,6 +1166,7 @@ final class ClipboardSyncController: ObservableObject {
 
         case .cancelled:
             terminatedTransferIds[id] = now
+            removeTransferSummaryFromRust(transferId: id)
             pendingPullContexts.removeValue(forKey: id)
             removeTransferFromUI(transferId: id)
         }
@@ -1228,6 +1313,61 @@ final class ClipboardSyncController: ObservableObject {
         }
         replayRearmWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
+    }
+
+    private func mirrorRemoteFileIndexToRust(_ index: RemoteFileIndexPayload?) {
+        guard let rustBridge else { return }
+        guard let index, !index.cleared, !index.items.isEmpty, !index.token.isEmpty else {
+            rustBridge.clearRemoteFileIndex()
+            return
+        }
+        let nowUs = RustClipboardFileBridge.currentMonotonicUs()
+        let items = index.items.map { item in
+            RustFileIndexItem(
+                name: item.name,
+                sizeBytes: item.isDir ? nil : item.sizeBytes,
+                isDir: item.isDir
+            )
+        }
+        _ = rustBridge.ingestRemoteClipboard(
+            .fileIndex(
+                originHostId: index.originHostId,
+                logicalClock: index.clock,
+                tokenHex: index.token,
+                itemCount: UInt32(max(0, index.itemCount)),
+                totalKnownBytes: index.knownBytes,
+                items: items,
+                issuedMonoUs: nowUs,
+                expiresMonoUs: nowUs &+ 600_000_000
+            ),
+            nowMonoUs: nowUs
+        )
+    }
+
+    private func rustNumericTransferId(for transferId: String) -> UInt64 {
+        if let existing = rustTransferNumericIds[transferId] {
+            return existing
+        }
+        let assigned = nextRustTransferNumericId
+        nextRustTransferNumericId &+= 1
+        rustTransferNumericIds[transferId] = assigned
+        return assigned
+    }
+
+    private func mirrorTransferSummaryToRust(_ snapshot: TransferProgressSnapshot) {
+        guard transferEngineBackend == .rustCoreV3, let rustBridge else { return }
+        let numericId = rustNumericTransferId(for: snapshot.transferId)
+        rustBridge.upsertTransferSummary(
+            transferId: numericId,
+            itemCount: UInt32(max(0, snapshot.itemCount)),
+            transferredBytes: snapshot.bytesDone,
+            totalBytes: snapshot.totalBytes
+        )
+    }
+
+    private func removeTransferSummaryFromRust(transferId: String) {
+        guard let numericId = rustTransferNumericIds.removeValue(forKey: transferId) else { return }
+        rustBridge?.removeTransferSummary(transferId: numericId)
     }
 
     private func resurfaceCapsuleForCapacityLimit() {

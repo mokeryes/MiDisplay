@@ -623,6 +623,7 @@ namespace ClipboardAndFileSync
     {
         struct SendSession
         {
+            bool rustChunks{ false };
             std::string transferId;
             uint16_t streamId{ 0 };
             uint32_t slotId{ 0 };
@@ -651,6 +652,8 @@ namespace ClipboardAndFileSync
 
         struct ReceiveSession
         {
+            bool offeredRustChunks{ false };
+            std::optional<bool> rustChunks;
             std::string transferId;
             uint16_t streamId{ 0 };
             uint32_t slotId{ 0 };
@@ -690,6 +693,15 @@ namespace ClipboardAndFileSync
         Callbacks callbacks;
 
         ClipboardSync::ClipboardStateMachine stateMachine;
+
+#ifndef MIDISPLAY_DISABLE_RUST_CLIPBOARD_BRIDGE
+        // Phase 2 core-rs M6 薄壳桥接（严格叶子锁 rustBridgeMutex，绝不在其内部获取其他锁）
+        mutable std::mutex rustBridgeMutex;
+        TransferEngineBackend transferEngineBackend{ ResolveTransferEngineBackendFromEnv() };
+        std::atomic<bool> rustEnabledState{ true };
+        std::string localHostIdUtf8;
+        RustClipboardFileBridge rustBridge;
+#endif
 
         // 多槽传输状态与终态墓碑表（叶子锁 trackerMutex，确保 UI 快照读取 100% 线程安全）
         mutable std::mutex trackerMutex;
@@ -765,6 +777,201 @@ namespace ClipboardAndFileSync
                 callbacks.dispatchToTray(std::move(fn));
             }
         }
+
+#ifndef MIDISPLAY_DISABLE_RUST_CLIPBOARD_BRIDGE
+        static uint64_t TransferIdToNumeric(std::string_view transferId) noexcept
+        {
+            uint64_t hash = 14695981039346656037ull;
+            for (unsigned char ch : transferId)
+            {
+                hash ^= static_cast<uint64_t>(ch);
+                hash *= 1099511628211ull;
+            }
+            return (hash == 0ull) ? 1ull : hash;
+        }
+
+        void EnsureRustBridgeInitializedLocked() noexcept
+        {
+            if (transferEngineBackend != TransferEngineBackend::RustCoreV3 || rustBridge.IsInitialized())
+            {
+                return;
+            }
+            try
+            {
+                std::string const hostId = localHostIdUtf8.empty() ? std::string("windows-local") : localHostIdUtf8;
+                if (rustBridge.Initialize(hostId, "MiDisplay-Windows", "windows", true))
+                {
+                    (void)rustBridge.SetClipboardSyncEnabled(rustEnabledState.load(std::memory_order_acquire));
+                }
+            }
+            catch (...)
+            {
+            }
+        }
+
+        void ShutdownRustBridge() noexcept
+        {
+            try
+            {
+                std::lock_guard<std::mutex> lock(rustBridgeMutex);
+                rustBridge.Shutdown();
+            }
+            catch (...)
+            {
+            }
+        }
+
+        void SyncRustClipboardEnabled(bool isEnabled) noexcept
+        {
+            rustEnabledState.store(isEnabled, std::memory_order_release);
+            try
+            {
+                std::lock_guard<std::mutex> lock(rustBridgeMutex);
+                if (transferEngineBackend != TransferEngineBackend::RustCoreV3) return;
+                EnsureRustBridgeInitializedLocked();
+                if (rustBridge.IsInitialized())
+                {
+                    (void)rustBridge.SetClipboardSyncEnabled(isEnabled);
+                }
+            }
+            catch (...)
+            {
+            }
+        }
+
+        void SyncRustClearRemoteFileIndex() noexcept
+        {
+            try
+            {
+                std::lock_guard<std::mutex> lock(rustBridgeMutex);
+                if (transferEngineBackend != TransferEngineBackend::RustCoreV3 || !rustBridge.IsInitialized())
+                {
+                    return;
+                }
+                (void)rustBridge.ClearRemoteFileIndex();
+            }
+            catch (...)
+            {
+            }
+        }
+
+        void SyncRustArmRemoteFileIndex(ClipboardSync::RemoteFileIndexPayload const& pkt) noexcept
+        {
+            try
+            {
+                std::lock_guard<std::mutex> lock(rustBridgeMutex);
+                if (transferEngineBackend != TransferEngineBackend::RustCoreV3) return;
+                EnsureRustBridgeInitializedLocked();
+                if (!rustBridge.IsInitialized()) return;
+
+                int64_t const nowUs = RustClipboardFileBridge::CurrentMonotonicUs();
+                int64_t const expiresUs = nowUs + 600000000LL;
+                uint32_t const itemCount = pkt.itemCount > 0 ? static_cast<uint32_t>(pkt.itemCount) : 0u;
+
+                std::string json;
+                json.reserve(256u + pkt.token.size() + pkt.originHostId.size());
+                json.append("{\"kind\":\"file_index\",\"origin_host_id\":\"");
+                json.append(RustClipboardFileBridge::EscapeJsonString(pkt.originHostId));
+                json.append("\",\"logical_clock\":");
+                json.append(std::to_string(pkt.clock));
+                json.append(",\"token_hex\":\"");
+                json.append(RustClipboardFileBridge::EscapeJsonString(pkt.token));
+                json.append("\",\"item_count\":");
+                json.append(std::to_string(itemCount));
+                json.append(",\"total_known_bytes\":");
+                json.append(std::to_string(pkt.knownBytes));
+                json.append(",\"items\":[");
+                for (size_t i = 0; i < pkt.items.size(); ++i)
+                {
+                    auto const& item = pkt.items[i];
+                    if (i > 0u) json.push_back(',');
+                    json.append("{\"name\":\"");
+                    json.append(RustClipboardFileBridge::EscapeJsonString(item.name));
+                    json.append("\",\"size_bytes\":");
+                    json.append(item.isDir ? "null" : std::to_string(item.sizeBytes));
+                    json.append(",\"is_dir\":");
+                    json.append(item.isDir ? "true" : "false");
+                    json.push_back('}');
+                }
+                json.append("],\"issued_mono_us\":");
+                json.append(std::to_string(nowUs));
+                json.append(",\"expires_mono_us\":");
+                json.append(std::to_string(expiresUs));
+                json.push_back('}');
+
+                (void)rustBridge.IngestRemoteClipboardJson(json, nowUs);
+            }
+            catch (...)
+            {
+            }
+        }
+
+        void SyncRustUpsertTransfer(
+            std::string_view transferId,
+            uint32_t itemCount,
+            uint64_t bytesDone,
+            uint64_t totalBytes) noexcept
+        {
+            if (transferId.empty()) return;
+            try
+            {
+                std::lock_guard<std::mutex> lock(rustBridgeMutex);
+                if (transferEngineBackend != TransferEngineBackend::RustCoreV3) return;
+                EnsureRustBridgeInitializedLocked();
+                if (!rustBridge.IsInitialized()) return;
+                (void)rustBridge.UpsertTransferSummary(
+                    TransferIdToNumeric(transferId),
+                    itemCount,
+                    bytesDone,
+                    totalBytes);
+            }
+            catch (...)
+            {
+            }
+        }
+
+        void SyncRustRemoveTransfer(std::string_view transferId) noexcept
+        {
+            if (transferId.empty()) return;
+            try
+            {
+                std::lock_guard<std::mutex> lock(rustBridgeMutex);
+                if (transferEngineBackend != TransferEngineBackend::RustCoreV3 || !rustBridge.IsInitialized())
+                {
+                    return;
+                }
+                (void)rustBridge.RemoveTransferSummary(TransferIdToNumeric(transferId));
+            }
+            catch (...)
+            {
+            }
+        }
+
+        void SyncRustCancelTransfer(std::string_view transferId) noexcept
+        {
+            if (transferId.empty()) return;
+            try
+            {
+                std::lock_guard<std::mutex> lock(rustBridgeMutex);
+                if (transferEngineBackend != TransferEngineBackend::RustCoreV3 || !rustBridge.IsInitialized())
+                {
+                    return;
+                }
+                (void)rustBridge.CancelTransfer(TransferIdToNumeric(transferId));
+            }
+            catch (...)
+            {
+            }
+        }
+#else
+        static void ShutdownRustBridge() noexcept {}
+        static void SyncRustClipboardEnabled(bool) noexcept {}
+        static void SyncRustClearRemoteFileIndex() noexcept {}
+        static void SyncRustArmRemoteFileIndex(ClipboardSync::RemoteFileIndexPayload const&) noexcept {}
+        static void SyncRustUpsertTransfer(std::string_view, uint32_t, uint64_t, uint64_t) noexcept {}
+        static void SyncRustRemoveTransfer(std::string_view) noexcept {}
+        static void SyncRustCancelTransfer(std::string_view) noexcept {}
+#endif
 
         void NotifyUi()
         {
@@ -1383,6 +1590,7 @@ namespace ClipboardAndFileSync
                         std::lock_guard<std::mutex> lock(trackerMutex);
                         updated = multiTracker.MarkFailed(tid, now, displayErr);
                     }
+                    SyncRustRemoveTransfer(tid);
                     if (updated) NotifyUi();
                 });
             };
@@ -1420,6 +1628,15 @@ namespace ClipboardAndFileSync
                     std::string_view json(reinterpret_cast<char const*>(item.payload.data()), item.payload.size());
                     auto mf = ClipboardSync::ParseFileStreamManifest(json);
                     if (!mf) continue;
+                    bool const v3 = mf->fileChunkVersion == 3;
+                    if ((v3 && !session->offeredRustChunks) || (session->rustChunks && *session->rustChunks != v3))
+                    {
+                        failAndNotify("invalid_chunk_version");
+                        break;
+                    }
+                    session->rustChunks = v3;
+                    MiDisplay::AppLogger::Shared().Info("[XFER #" + tid + "] rx fileChunkVersion=" +
+                        std::to_string(mf->fileChunkVersion), MiDisplay::LogCategory::Peer);
                     if (!session->receiver->OnManifest(*mf))
                     {
                         std::string reason = session->receiver->ErrorReason();
@@ -1471,6 +1688,23 @@ namespace ClipboardAndFileSync
                 if (item.msgType == PeerProtocol::PeerMessageType::FileChunkData)
                 {
                     // 暂停期间到达的 1~2 个在途分片照常写入 .midisplay-part 并累加 SHA-256（绝不丢片、绝不把状态改回 Running）
+                    if (!session->rustChunks.has_value())
+                    {
+                        failAndNotify("missing_manifest");
+                        break;
+                    }
+#ifndef MIDISPLAY_DISABLE_RUST_CLIPBOARD_BRIDGE
+                    if (*session->rustChunks)
+                    {
+                        std::vector<uint8_t> decoded;
+                        if (!TransformRustFileChunk(item.payload, true, decoded))
+                        {
+                            failAndNotify("invalid_chunk");
+                            break;
+                        }
+                        item.payload.swap(decoded);
+                    }
+#endif
                     if (!session->receiver->OnChunkData(item.payload.data(), item.payload.size()))
                     {
                         std::string reason = session->receiver->ErrorReason();
@@ -1514,7 +1748,11 @@ namespace ClipboardAndFileSync
                                 std::lock_guard<std::mutex> lock(trackerMutex);
                                 updated = multiTracker.Update(tid, now, done, tot, filesDone, totalFiles, mfFinal);
                             }
-                            if (updated) NotifyUi();
+                            if (updated)
+                            {
+                                SyncRustUpsertTransfer(tid, totalFiles > 0 ? static_cast<uint32_t>(totalFiles) : 1u, done, tot);
+                                NotifyUi();
+                            }
                         });
                     }
                     else if (now >= session->lastProgressFeedbackMs
@@ -1535,7 +1773,11 @@ namespace ClipboardAndFileSync
                                 std::lock_guard<std::mutex> lock(trackerMutex);
                                 updated = multiTracker.Update(tid, now, done, tot, filesDone, totalFiles, mfFinal);
                             }
-                            if (updated) NotifyUi();
+                            if (updated)
+                            {
+                                SyncRustUpsertTransfer(tid, totalFiles > 0 ? static_cast<uint32_t>(totalFiles) : 1u, done, tot);
+                                NotifyUi();
+                            }
                         });
                     }
                     continue;
@@ -1596,6 +1838,7 @@ namespace ClipboardAndFileSync
                             }
                             if (marked)
                             {
+                                SyncRustRemoveTransfer(tid);
                                 // 每路独立 < 250ms 小文件直贴聊天/任意应用（仅常规 Ctrl+V；跨设备拖拽绝不篡改系统剪贴板）
                                 if (!isDragDrop && targetKind == ClipboardSync::PasteTargetKind::OtherApp && under250 && !finalized.empty())
                                 {
@@ -1675,6 +1918,11 @@ namespace ClipboardAndFileSync
                     isDragDrop);
             }
             if (slotId == 0) return false;
+            SyncRustUpsertTransfer(
+                transferId,
+                static_cast<uint32_t>((std::max)(1, initialItemCount)),
+                0u,
+                knownBytes);
 
             std::error_code dirEc;
             std::filesystem::create_directories(std::filesystem::path(destDir), dirEc);
@@ -1683,6 +1931,14 @@ namespace ClipboardAndFileSync
             session->transferId = transferId;
             session->streamId = streamId;
             session->slotId = slotId;
+#ifndef MIDISPLAY_DISABLE_RUST_CLIPBOARD_BRIDGE
+            {
+                std::lock_guard<std::mutex> lock(rustBridgeMutex);
+                session->offeredRustChunks = transferEngineBackend == TransferEngineBackend::RustCoreV3
+                    && rustBridge.IsInitialized()
+                    && rustBridge.NegotiateProtocol(kCapFilePullStream) == NegotiatedTransferProtocol::V3RustBlake3Lz4;
+            }
+#endif
             session->targetKind = pasteKind;
             session->isDragDrop = isDragDrop;
             session->isDropFallbackToDefault = isFallbackDefault;
@@ -1720,6 +1976,7 @@ namespace ClipboardAndFileSync
             req.token = token;
             req.streamId = streamId;
             req.targetOs = "windows";
+            req.fileChunkVersion = session->offeredRustChunks ? 3 : 2;
             bool sent = false;
             if (callbacks.sendControlJson)
             {
@@ -1739,6 +1996,7 @@ namespace ClipboardAndFileSync
                     std::lock_guard<std::mutex> lock(trackerMutex);
                     multiTracker.MarkFailed(transferId, NowSteadyMs(), "无法发送文件拉取请求");
                 }
+                SyncRustRemoveTransfer(transferId);
                 NotifyUi();
                 return false;
             }
@@ -2040,6 +2298,7 @@ namespace ClipboardAndFileSync
                     multiTracker.MarkCancelled(transferId, now);
                 }
             }
+            SyncRustCancelTransfer(transferId);
 
             std::string const safeReason = reason.empty() ? "user_cancelled" : reason;
             bool const isFailureReason = !notifyPeer && !reason.empty()
@@ -2071,7 +2330,15 @@ namespace ClipboardAndFileSync
         m_impl->enabled = enabled;
         m_impl->defaultPasteDir = defaultPasteDir.empty() ? DefaultPasteDirectoryPath() : std::move(defaultPasteDir);
         m_impl->callbacks = std::move(callbacks);
+#ifndef MIDISPLAY_DISABLE_RUST_CLIPBOARD_BRIDGE
+        {
+            std::lock_guard<std::mutex> lock(m_impl->rustBridgeMutex);
+            m_impl->transferEngineBackend = ResolveTransferEngineBackendFromEnv();
+            m_impl->localHostIdUtf8 = localHostId;
+        }
+#endif
         m_impl->stateMachine.SetLocalHostId(std::move(localHostId));
+        m_impl->SyncRustClipboardEnabled(m_impl->enabled);
 
         if (m_impl->listenerHwnd && !m_impl->listenerRegistered)
         {
@@ -2108,6 +2375,7 @@ namespace ClipboardAndFileSync
             std::lock_guard<std::mutex> lock(m_impl->trackerMutex);
             m_impl->multiTracker.ClearAll();
         }
+        m_impl->ShutdownRustBridge();
         if (m_impl->activeRemoteDrag.has_value())
         {
             m_impl->activeRemoteDrag.reset();
@@ -2133,9 +2401,11 @@ namespace ClipboardAndFileSync
     {
         if (m_impl->enabled == enabled) return;
         m_impl->enabled = enabled;
+        m_impl->SyncRustClipboardEnabled(enabled);
         if (!enabled)
         {
             m_impl->stateMachine.DisarmRemoteIndex();
+            m_impl->SyncRustClearRemoteFileIndex();
             auto snaps = GetTransferSnapshots();
             for (auto const& s : snaps)
             {
@@ -2178,10 +2448,15 @@ namespace ClipboardAndFileSync
                 m_impl->blobReceiver.Reset();
             }
             size_t ongoingCount = 0;
+            std::vector<std::string> failedTransfers;
             {
                 std::lock_guard<std::mutex> lock(m_impl->trackerMutex);
                 ongoingCount = m_impl->multiTracker.OngoingCount();
-                (void)m_impl->multiTracker.FailAllOngoing(now, displayErr);
+                failedTransfers = m_impl->multiTracker.FailAllOngoing(now, displayErr);
+            }
+            for (auto const& tid : failedTransfers)
+            {
+                m_impl->SyncRustRemoveTransfer(tid);
             }
             if (ongoingCount > 0)
             {
@@ -2194,6 +2469,7 @@ namespace ClipboardAndFileSync
         if (ctrlDropped)
         {
             m_impl->stateMachine.DisarmRemoteIndex();
+            m_impl->SyncRustClearRemoteFileIndex();
             {
                 std::lock_guard<std::mutex> lock(m_impl->tokenMutex);
                 m_impl->dragFileToken.Revoke();
@@ -2282,6 +2558,7 @@ namespace ClipboardAndFileSync
             if (hadArmed)
             {
                 m_impl->stateMachine.OnLocalNonSyncCopy();
+                m_impl->SyncRustClearRemoteFileIndex();
                 m_impl->SyncPasteHotkey();
                 m_impl->NotifyUi();
             }
@@ -2300,6 +2577,7 @@ namespace ClipboardAndFileSync
         {
             CloseClipboard();
             m_impl->stateMachine.OnLocalNonSyncCopy();
+            m_impl->SyncRustClearRemoteFileIndex();
             m_impl->SyncPasteHotkey();
             if (hadArmed) m_impl->NotifyUi();
             return;
@@ -2320,6 +2598,7 @@ namespace ClipboardAndFileSync
             {
                 CloseClipboard();
                 m_impl->stateMachine.OnLocalNonSyncCopy();
+                m_impl->SyncRustClearRemoteFileIndex();
                 m_impl->SyncPasteHotkey();
                 if (hadArmed) m_impl->NotifyUi();
                 return;
@@ -2354,6 +2633,7 @@ namespace ClipboardAndFileSync
             if (paths.empty())
             {
                 m_impl->stateMachine.OnLocalNonSyncCopy();
+                m_impl->SyncRustClearRemoteFileIndex();
                 m_impl->SyncPasteHotkey();
                 if (hadArmed) m_impl->NotifyUi();
                 return;
@@ -2368,6 +2648,7 @@ namespace ClipboardAndFileSync
 
             std::string token = ClipboardSync::GenerateCapabilityToken();
             uint64_t clock = m_impl->stateMachine.OnLocalCopyFiles(token, paths);
+            if (hadArmed) m_impl->SyncRustClearRemoteFileIndex();
             {
                 std::lock_guard<std::mutex> lock(m_impl->tokenMutex);
                 m_impl->fileTokenTable.Authorize(
@@ -2443,6 +2724,7 @@ namespace ClipboardAndFileSync
                 m_impl->stateMachine.ClearSelfWriteHashOnly();
 
                 uint64_t clock = m_impl->stateMachine.OnLocalCopyBlob();
+                if (hadArmed) m_impl->SyncRustClearRemoteFileIndex();
                 m_impl->SyncPasteHotkey();
                 m_impl->StartBlobSendAsync(clock, "image/png", std::move(*pngBytes));
                 if (hadArmed) m_impl->NotifyUi();
@@ -2476,6 +2758,7 @@ namespace ClipboardAndFileSync
                 if (hadArmed)
                 {
                     m_impl->stateMachine.OnLocalNonSyncCopy();
+                    m_impl->SyncRustClearRemoteFileIndex();
                     m_impl->SyncPasteHotkey();
                     m_impl->NotifyUi();
                 }
@@ -2487,6 +2770,7 @@ namespace ClipboardAndFileSync
             m_impl->stateMachine.ClearSelfWriteHashOnly();
 
             uint64_t clock = m_impl->stateMachine.OnLocalCopyText();
+            if (hadArmed) m_impl->SyncRustClearRemoteFileIndex();
             m_impl->SyncPasteHotkey();
 
             if (utf8.size() <= ClipboardSync::kInlineTextLimitBytes)
@@ -2511,6 +2795,7 @@ namespace ClipboardAndFileSync
 
         CloseClipboard();
         m_impl->stateMachine.OnLocalNonSyncCopy();
+        m_impl->SyncRustClearRemoteFileIndex();
         m_impl->SyncPasteHotkey();
         if (hadArmed) m_impl->NotifyUi();
     }
@@ -2556,6 +2841,7 @@ namespace ClipboardAndFileSync
                 }
             }
             m_impl->SignalReceiveAborted(sess, "manifest_timeout");
+            m_impl->SyncRustCancelTransfer(tid);
             m_impl->SendTransferControl(tid, "cancel", "manifest_timeout", 0, 0);
         }
 
@@ -2575,12 +2861,14 @@ namespace ClipboardAndFileSync
                 }
             }
             m_impl->SignalReceiveAborted(sess, "receive_timeout");
+            m_impl->SyncRustCancelTransfer(tid);
             m_impl->SendTransferControl(tid, "cancel", "receive_timeout", 0, 0);
         }
 
         // 发送端 15s complete_ack 保底超时 -> 从 sendSessions 摘除
         for (auto const& tid : outcome.ackTimeoutSends)
         {
+            m_impl->SyncRustRemoveTransfer(tid);
             m_impl->RetireSendSession(tid);
         }
 
@@ -2623,6 +2911,14 @@ namespace ClipboardAndFileSync
             if (!pkt) return;
             if (m_impl->stateMachine.OnRemoteFileIndex(*pkt))
             {
+                if (pkt->cleared)
+                {
+                    m_impl->SyncRustClearRemoteFileIndex();
+                }
+                else
+                {
+                    m_impl->SyncRustArmRemoteFileIndex(*pkt);
+                }
                 m_impl->SyncPasteHotkey();
                 m_impl->NotifyUi();
             }
@@ -2694,7 +2990,16 @@ namespace ClipboardAndFileSync
             session->slotId = slotId;
             session->sourcePaths = std::move(paths);
             session->targetOs = req.targetOs;
+#ifndef MIDISPLAY_DISABLE_RUST_CLIPBOARD_BRIDGE
+            session->rustChunks = req.fileChunkVersion == 3
+                && NegotiatePeerTransferProtocol(kCapFilePullStream) == NegotiatedTransferProtocol::V3RustBlake3Lz4;
+#endif
             session->startedAtTick = nowMs;
+            m_impl->SyncRustUpsertTransfer(
+                req.transferId,
+                idx.itemCount > 0 ? static_cast<uint32_t>(idx.itemCount) : 1u,
+                0u,
+                idx.knownBytes);
 
             MiDisplay::AppLogger::Shared().Info(
                 "[XFER #" + req.transferId + "] start dir=tx items=" + std::to_string(idx.itemCount)
@@ -2750,10 +3055,43 @@ namespace ClipboardAndFileSync
                         }
                     }
 
+                    // Arm before enqueue so a fast ACK cannot outrun the tray callback.
+                    if (type == PeerProtocol::PeerMessageType::FileStreamEnd)
+                    {
+                        auto end = ClipboardSync::ParseFileStreamEnd(
+                            std::string_view(reinterpret_cast<char const*>(data.data()), data.size()));
+                        if (!end) return false;
+                        if (end->scope == "transfer" && end->ok)
+                        {
+                            std::lock_guard<std::mutex> lock(m_impl->trackerMutex);
+                            if (!m_impl->multiTracker.MarkSendStreamEndSent(
+                                session->transferId, NowSteadyMs(), end->totalBytes, end->totalFiles)) return false;
+                        }
+                    }
+                    // Purged frames above are already encoded. Only transform new frames.
+                    auto const* wire = &data;
+#ifndef MIDISPLAY_DISABLE_RUST_CLIPBOARD_BRIDGE
+                    std::vector<uint8_t> encoded;
+                    if (session->rustChunks && type == PeerProtocol::PeerMessageType::FileStreamManifest)
+                    {
+                        auto mf = ClipboardSync::ParseFileStreamManifest(
+                            std::string_view(reinterpret_cast<char const*>(data.data()), data.size()));
+                        if (!mf) return false;
+                        mf->fileChunkVersion = 3;
+                        auto json = ClipboardSync::SerializeFileStreamManifest(*mf);
+                        encoded.assign(json.begin(), json.end());
+                        wire = &encoded;
+                    }
+                    else if (session->rustChunks && type == PeerProtocol::PeerMessageType::FileChunkData)
+                    {
+                        if (!TransformRustFileChunk(data, false, encoded)) return false;
+                        wire = &encoded;
+                    }
+#endif
                     return m_impl->EmitBulkRaw(
                         type,
-                        data.data(),
-                        data.size(),
+                        wire->data(),
+                        wire->size(),
                         session->streamId,
                         ClipboardSync::BulkPriority::Auto);
                 };
@@ -2812,7 +3150,15 @@ namespace ClipboardAndFileSync
                             updated = m_impl->multiTracker.Update(
                                 transferId, now, bytesSent, totalBytes, filesSent, totalFiles, manifestFinal);
                         }
-                        if (updated) m_impl->NotifyUi();
+                        if (updated)
+                        {
+                            m_impl->SyncRustUpsertTransfer(
+                                transferId,
+                                totalFiles > 0 ? static_cast<uint32_t>(totalFiles) : 1u,
+                                bytesSent,
+                                totalBytes);
+                            m_impl->NotifyUi();
+                        }
                     });
                 };
 
@@ -2877,6 +3223,7 @@ namespace ClipboardAndFileSync
                     }
                     if (!res.ok)
                     {
+                        m_impl->SyncRustRemoveTransfer(tid);
                         m_impl->RetireSendSession(tid);
                     }
                     if (updated) m_impl->NotifyUi();
@@ -2909,6 +3256,9 @@ namespace ClipboardAndFileSync
             {
                 uint64_t now = NowSteadyMs();
                 bool updated = false;
+                uint32_t ctrlItemCount = 1u;
+                uint64_t ctrlMergedBytes = 0u;
+                uint64_t ctrlMergedTotal = 0u;
                 {
                     std::lock_guard<std::mutex> lock(m_impl->trackerMutex);
                     auto snapOpt = m_impl->multiTracker.FindSnapshot(ctrl.transferId);
@@ -2918,6 +3268,9 @@ namespace ClipboardAndFileSync
                     {
                         uint64_t mergedBytes = (std::max)(snapOpt->bytesDone, ctrl.bytesDone);
                         uint64_t mergedTotal = ctrl.totalBytes > 0 ? ctrl.totalBytes : snapOpt->totalBytes;
+                        ctrlItemCount = snapOpt->totalFiles > 0 ? static_cast<uint32_t>(snapOpt->totalFiles) : 1u;
+                        ctrlMergedBytes = mergedBytes;
+                        ctrlMergedTotal = mergedTotal;
                         updated = m_impl->multiTracker.Update(
                             ctrl.transferId,
                             now,
@@ -2928,7 +3281,15 @@ namespace ClipboardAndFileSync
                             snapOpt->manifestFinal);
                     }
                 }
-                if (updated) m_impl->NotifyUi();
+                if (updated)
+                {
+                    m_impl->SyncRustUpsertTransfer(
+                        ctrl.transferId,
+                        ctrlItemCount,
+                        ctrlMergedBytes,
+                        ctrlMergedTotal);
+                    m_impl->NotifyUi();
+                }
             }
             else if (ctrl.action == "complete_ack")
             {
@@ -2937,17 +3298,8 @@ namespace ClipboardAndFileSync
                 {
                     std::lock_guard<std::mutex> lock(m_impl->trackerMutex);
                     auto snapOpt = m_impl->multiTracker.FindSnapshot(ctrl.transferId);
-                    if (snapOpt
-                        && snapOpt->direction == ClipboardSync::TransferDirection::Sending
-                        && ClipboardSync::IsOngoing(snapOpt->phase))
+                    if (snapOpt && m_impl->multiTracker.AcceptsAck(ctrl.transferId, ctrl.bytesDone, ctrl.totalBytes))
                     {
-                        if (ctrl.totalBytes > 0 || ctrl.bytesDone > 0)
-                        {
-                            uint64_t doneBytes = (std::max)(snapOpt->bytesDone, (std::max)(ctrl.bytesDone, ctrl.totalBytes));
-                            uint64_t totalBytes = (std::max)(doneBytes, ctrl.totalBytes > 0 ? ctrl.totalBytes : snapOpt->totalBytes);
-                            m_impl->multiTracker.Update(
-                                ctrl.transferId, now, doneBytes, totalBytes, snapOpt->totalFiles, snapOpt->totalFiles, true);
-                        }
                         completed = m_impl->multiTracker.MarkCompleted(ctrl.transferId, now);
                     }
                 }
@@ -2986,6 +3338,7 @@ namespace ClipboardAndFileSync
                         + " avg=" + ClipboardSync::FormatTransferMbps(doneBytes, elapsedMs) + "MB/s"
                         + " renames=0 exts=" + topExts,
                         MiDisplay::LogCategory::Peer);
+                    m_impl->SyncRustRemoveTransfer(ctrl.transferId);
                     m_impl->RetireSendSession(ctrl.transferId);
                     m_impl->NotifyUi();
                 }
@@ -3169,6 +3522,7 @@ namespace ClipboardAndFileSync
     void Manager::DismissPendingRemoteIndex()
     {
         m_impl->stateMachine.DisarmRemoteIndex();
+        m_impl->SyncRustClearRemoteFileIndex();
         m_impl->SyncPasteHotkey();
         m_impl->NotifyUi();
     }
@@ -3292,6 +3646,51 @@ namespace ClipboardAndFileSync
             && out.transfer.fallbackDefaultNotice;
         return out;
     }
+
+    TransferEngineBackend Manager::GetTransferEngineBackend() const noexcept
+    {
+#ifndef MIDISPLAY_DISABLE_RUST_CLIPBOARD_BRIDGE
+        if (!m_impl) return TransferEngineBackend::Legacy;
+        try
+        {
+            std::lock_guard<std::mutex> lock(m_impl->rustBridgeMutex);
+            return m_impl->transferEngineBackend;
+        }
+        catch (...)
+        {
+            return TransferEngineBackend::Legacy;
+        }
+#else
+        return TransferEngineBackend::Legacy;
+#endif
+    }
+
+    NegotiatedTransferProtocol Manager::NegotiatePeerTransferProtocol(uint64_t peerCapabilityFlags) const noexcept
+    {
+#ifndef MIDISPLAY_DISABLE_RUST_CLIPBOARD_BRIDGE
+        if (!m_impl) return NegotiatedTransferProtocol::V2Legacy;
+        try
+        {
+            std::lock_guard<std::mutex> lock(m_impl->rustBridgeMutex);
+            if (m_impl->transferEngineBackend != TransferEngineBackend::RustCoreV3)
+            {
+                return NegotiatedTransferProtocol::V2Legacy;
+            }
+            if (m_impl->rustBridge.IsInitialized())
+            {
+                return m_impl->rustBridge.NegotiateProtocol(peerCapabilityFlags);
+            }
+            return NegotiatedTransferProtocol::V2Legacy;
+        }
+        catch (...)
+        {
+            return NegotiatedTransferProtocol::V2Legacy;
+        }
+#else
+        (void)peerCapabilityFlags;
+        return NegotiatedTransferProtocol::V2Legacy;
+#endif
+    }
 } // namespace ClipboardAndFileSync
 
 #else // Non-Windows host stub
@@ -3305,6 +3704,29 @@ namespace ClipboardAndFileSync
     void Manager::SetEnabled(bool) {}
     void Manager::SetDefaultPasteDirectory(std::wstring) {}
     void Manager::SetPeerConnectionState(bool, bool, std::string) {}
+    TransferEngineBackend Manager::GetTransferEngineBackend() const noexcept
+    {
+#ifndef MIDISPLAY_DISABLE_RUST_CLIPBOARD_BRIDGE
+        return ResolveTransferEngineBackendFromEnv();
+#else
+        return TransferEngineBackend::Legacy;
+#endif
+    }
+    NegotiatedTransferProtocol Manager::NegotiatePeerTransferProtocol(uint64_t peerCapabilityFlags) const noexcept
+    {
+#ifndef MIDISPLAY_DISABLE_RUST_CLIPBOARD_BRIDGE
+        if (ResolveTransferEngineBackendFromEnv() != TransferEngineBackend::RustCoreV3)
+        {
+            return NegotiatedTransferProtocol::V2Legacy;
+        }
+        return (peerCapabilityFlags & kCapFilePullStream) != 0ull
+            ? NegotiatedTransferProtocol::V3RustBlake3Lz4
+            : NegotiatedTransferProtocol::V2Legacy;
+#else
+        (void)peerCapabilityFlags;
+        return NegotiatedTransferProtocol::V2Legacy;
+#endif
+    }
     void Manager::AuthorizeDragToken(std::string const&, std::string const&, std::vector<std::filesystem::path> const&) {}
     void Manager::RevokeDragToken(std::string const&) {}
     void Manager::ClearRemoteDragSession() {}

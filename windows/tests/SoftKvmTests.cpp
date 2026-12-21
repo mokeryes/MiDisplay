@@ -5194,6 +5194,18 @@ namespace
     }
 
     // 62. Symmetric KVM v2 (§3.1 & §8.3.4): MotionLeaseArbiter 0ms 获锁、飞行 RTT 抢占、150ms 互斥与拖拽永不过期
+    void TestRustLeaseReconciliation()
+    {
+        SoftKvm::MotionLeaseArbiter lease;
+        lease.InheritLease("win", "windows", 1000, 1000, 3);
+        EXPECT_EQ(lease.ApplyRemoteLeaseSync("WIN", "windows", 1000, 1200, 1000, 6000), 0);
+        EXPECT_EQ(lease.HolderButtonsMask(), 3);
+        EXPECT_EQ(lease.ApplyRemoteLeaseSync("mac", "macos", 1100, 1300, 1000, 6000), 3);
+        EXPECT_EQ(lease.HolderHostId(), std::string("mac"));
+        EXPECT_EQ(lease.ApplyRemoteLeaseSync("win", "windows", 500, 9000, 1000, 6000), 0);
+        EXPECT_EQ(lease.HolderHostId(), std::string("mac"));
+    }
+
     void TestSymmetricV2MotionLeaseArbiterPreemptionAndDragHold()
     {
         SoftKvm::MotionLeaseArbiter arb;
@@ -6336,6 +6348,7 @@ int main()
     RunTest("Symmetric v2: Golden Vectors 1-3 byte-exact codecs, v1 compat & 0x01/0x02 timing", TestSymmetricV2GoldenVectorsAndLegacyCompat);
     RunTest("Symmetric v2: PeerClockSync 16-sample min-RTT filter, 3-tier epsilon & unified timeline", TestSymmetricV2PeerClockSyncMinRttFilterAndTimeline);
     RunTest("Symmetric v2: UnifiedEventPrecedence Mac-First, homogeneous hostId & 500x strict total order", TestSymmetricV2UnifiedEventPrecedenceAndStrictTotalOrder);
+    RunTest("Rust lease sync preserves drag and reports release mask", TestRustLeaseReconciliation);
     RunTest("Symmetric v2: MotionLeaseArbiter 0ms acquire, RTT preemption, 150ms mutex & drag hold", TestSymmetricV2MotionLeaseArbiterPreemptionAndDragHold);
     RunTest("Symmetric v2: UnifiedKeyMergeQueue 500ms fast-path/co-active & PerSourceKeyTracker OR-Gate", TestSymmetricV2KeyMergeQueueAndPerSourceKeyTracker);
     RunTest("Symmetric v2: Pooled LWW tie, 0x30 Glare convergence, calibration & 2x2 0x2B drag routing", TestSymmetricV2PooledLwwGlareAndFourQuadrantDragRouting);

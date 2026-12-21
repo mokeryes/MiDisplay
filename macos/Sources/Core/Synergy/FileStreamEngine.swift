@@ -1,6 +1,48 @@
 import CryptoKit
 import Darwin
 import Foundation
+import MiDisplayCoreFFI
+
+// Owned by the session under stateLock. A paused transfer retains its stage.
+struct RustTransferState {
+    enum Event: UInt8 {
+        case complete = 2, fail, cancel, pause, openReceiver, end, resume, manifest, ack
+    }
+    private var value: UInt8
+    init(receiving: Bool) { value = md_transfer_step(0, receiving ? 6 : 1) }
+    var paused: Bool { value == 5 || value == 8 || value == 9 }
+    var terminal: Bool { (2...4).contains(value) }
+    var cancelled: Bool { value == 4 }
+    var preparing: Bool { value == 6 || value == 8 }
+
+    @discardableResult mutating func apply(_ event: Event) -> Bool {
+        let next = md_transfer_step(value, event.rawValue)
+        guard next != 0 else { return false }
+        value = next
+        return true
+    }
+}
+
+enum RustFileChunk {
+    static func transform(_ frame: Data, decode: Bool) -> Data? {
+        guard frame.count <= 262144 + 41 else { return nil }
+        var result = Data(count: decode ? 262144 + 4 : frame.count + 37)
+        let n = frame.withUnsafeBytes { src in result.withUnsafeMutableBytes { dst in
+            md_file_chunk_v3(src.bindMemory(to: UInt8.self).baseAddress, src.count,
+                             dst.bindMemory(to: UInt8.self).baseAddress, dst.count, decode ? 1 : 0)
+        }}
+        guard n > 0 else { return nil }
+        result.count = n
+        return result
+    }
+
+    static func logicalBytes(_ frame: Data, v3: Bool) -> UInt64 {
+        if v3 && frame.count >= 8 {
+            return frame.dropFirst(4).prefix(4).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+        }
+        return UInt64(max(0, frame.count - FileChunkCodec.headerSize))
+    }
+}
 
 // MARK: - 多流并行文件与递归目录流式传输引擎（0x25..0x2A，支持双向暂停/继续、多 Token TTL、M1-M3 闭环）
 
@@ -84,7 +126,13 @@ final class FileStreamEngine {
 
     // MARK: - 内部会话状态模型
 
+    // Capture negotiation per transfer, so changing the rollout switch never
+    // changes the framing of an in-flight or paused stream.
+    var supportsRustChunks: () -> Bool = { false }
+    var onChunkProtocol: ((Bool) -> Void)?
+
     private final class SendSession {
+        var rustChunks = false
         let transferId: String
         let streamId: UInt16
         let title: String
@@ -98,9 +146,11 @@ final class FileStreamEngine {
         var enqueuedChunkBytes: UInt64 = 0
         var purgedChunkBytes: UInt64 = 0
         var completedFiles: Int = 0
-        var isPaused = false
-        var isCancelled = false
-        var isFinished = false
+        var lifecycle = RustTransferState(receiving: false)
+        var isPaused: Bool { lifecycle.paused }
+        var isCancelled: Bool { lifecycle.cancelled }
+        var isFinished: Bool { lifecycle.terminal }
+        var ackBytes: UInt64?
         var pendingSuspendCount = 0
         var lastProgressEmitTime: TimeInterval = 0
         var lastThroughputLogTime: TimeInterval
@@ -175,6 +225,8 @@ final class FileStreamEngine {
     }
 
     private final class ReceiveSession {
+        var offeredRustChunks = false
+        var rustChunks: Bool?
         let transferId: String
         let streamId: UInt16
         let destinationDir: URL
@@ -187,7 +239,7 @@ final class FileStreamEngine {
 
         var preparingAnchorAt: TimeInterval
         var lastActivityAt: TimeInterval
-        var receivedManifest: Bool = false
+        var receivedManifest: Bool { !lifecycle.preparing }
         var totalFiles: Int
         var totalBytes: UInt64
         var manifestFinal: Bool
@@ -195,8 +247,9 @@ final class FileStreamEngine {
         var enqueuedChunkBytes: UInt64 = 0
         var purgedChunkBytes: UInt64 = 0
         var completedFiles: Int = 0
-        var isPaused = false
-        var isTerminated = false
+        var lifecycle = RustTransferState(receiving: true)
+        var isPaused: Bool { lifecycle.paused }
+        var isTerminated: Bool { lifecycle.terminal }
         var lastProgressEmitTime: TimeInterval = 0
         var lastThroughputLogTime: TimeInterval
         var estimator = TransferSpeedEstimator()
@@ -279,14 +332,13 @@ final class FileStreamEngine {
         // 确保析构时唤醒任何阻塞在 pauseCondition 的工作线程
         stateLock.lock()
         let sends = Array(sendSessions.values)
+        for tx in sends { tx.lifecycle.apply(.cancel) }
         sendSessions.removeAll()
         receiveSessions.removeAll()
         streamIdToSendId.removeAll()
         streamIdToReceiveId.removeAll()
         stateLock.unlock()
         for tx in sends {
-            tx.isCancelled = true
-            tx.isFinished = true
             tx.pauseCondition.lock()
             tx.pauseCondition.broadcast()
             tx.pauseCondition.unlock()
@@ -324,7 +376,6 @@ final class FileStreamEngine {
         let now = clockProvider()
         var timedOutReceives: [(transferId: String, reason: String)] = []
         var timedOutSends: [SendSession] = []
-        var fallbackCompletedSends: [(snap: TransferProgressSnapshot, logMsg: String)] = []
 
         stateLock.lock()
         for rx in receiveSessions.values {
@@ -350,43 +401,17 @@ final class FileStreamEngine {
                 // 暂停态豁免超时看门狗
                 continue
             }
-            if let endSentAt = tx.transferEndSentAt {
-                if now - endSentAt >= 15.0 {
-                    tx.isFinished = true
-                    removeSendSessionLocked(tx)
-                    let snap = makeSendSnapshotLocked(
-                        tx,
-                        phase: .completed,
-                        speed: tx.estimator.ewmaBytesPerSec,
-                        eta: 0
-                    )
-                    let logMsg = Self.formatCompleteLog(
-                        transferId: tx.transferId,
-                        dir: "tx",
-                        files: tx.completedFiles,
-                        dirs: tx.sentDirs,
-                        bytes: tx.bytesDone,
-                        elapsedSeconds: now - tx.startedAt,
-                        renames: 0,
-                        extCounts: tx.extensionCounts
-                    )
-                    fallbackCompletedSends.append((snap, logMsg))
-                }
-            } else if now - tx.lastActivityAt >= activeStallTimeoutSeconds {
-                tx.isCancelled = true
-                tx.isFinished = true
+            let expired = tx.transferEndSentAt.map { now - $0 >= 15 } ??
+                (now - tx.lastActivityAt >= activeStallTimeoutSeconds)
+            if expired && tx.lifecycle.apply(.fail) {
                 removeSendSessionLocked(tx)
                 timedOutSends.append(tx)
             }
         }
         stateLock.unlock()
 
-        for item in fallbackCompletedSends {
-            logXfer(.info, item.logMsg)
-            emitSnapshot(item.snap)
-        }
-
         for tx in timedOutSends {
+            let reason = tx.transferEndSentAt == nil ? "stall_timeout" : "ack_timeout"
             transport.purgeBulkStream(streamId: tx.streamId)
             tx.pauseCondition.lock()
             tx.pauseCondition.broadcast()
@@ -397,7 +422,7 @@ final class FileStreamEngine {
                 value: FileTransferControlPayload(
                     transferId: tx.transferId,
                     action: "cancel",
-                    reason: "stall_timeout",
+                    reason: reason,
                     bytesDone: tx.bytesDone,
                     totalBytes: tx.totalBytes
                 )
@@ -407,12 +432,12 @@ final class FileStreamEngine {
             let total = tx.totalBytes
             let snap = makeSendSnapshotLocked(
                 tx,
-                phase: .failed(Self.localizedErrorReason("stall_timeout")),
+                phase: .failed(reason == "ack_timeout" ? "等待接收端确认超时" : Self.localizedErrorReason(reason)),
                 speed: 0,
                 eta: nil
             )
             stateLock.unlock()
-            logXfer(.warning, "[XFER #\(tx.transferId)] fail dir=tx reason=stall_timeout done=\(done)/\(total) elapsed_ms=\(Self.elapsedMs(since: tx.startedAt, now: now))")
+            logXfer(.warning, "[XFER #\(tx.transferId)] fail dir=tx reason=\(reason) done=\(done)/\(total) elapsed_ms=\(Self.elapsedMs(since: tx.startedAt, now: now))")
             emitSnapshot(snap)
         }
 
@@ -687,6 +712,7 @@ final class FileStreamEngine {
             startedAt: now,
             onTerminal: onTerminal
         )
+        rx.offeredRustChunks = supportsRustChunks()
         receiveSessions[transferId] = rx
         streamIdToReceiveId[streamId] = transferId
         let prepSnap = makeReceiveSnapshotLocked(rx, phase: .preparing, speed: 0, eta: nil, finalizedURLs: [])
@@ -699,7 +725,8 @@ final class FileStreamEngine {
             transferId: transferId,
             token: index.token,
             streamId: streamId,
-            targetOs: targetOs
+            targetOs: targetOs,
+            fileChunkVersion: rx.offeredRustChunks ? 3 : nil
         )
         guard transport.sendControlJSON(msgType: .filePullRequest, streamId: 0, value: req) else {
             terminateReceiveSynchronously(
@@ -777,9 +804,7 @@ final class FileStreamEngine {
         var recvFailPayloads: [(rx: ReceiveSession, snap: TransferProgressSnapshot, cb: ((TransferProgressSnapshot) -> Void)?, logMsg: String)] = []
 
         for tx in sends where !tx.isCancelled && !tx.isFinished {
-            tx.isCancelled = true
-            tx.isFinished = true
-            tx.isPaused = false
+            tx.lifecycle.apply(.fail)
             removeSendSessionLocked(tx)
             let snap = makeSendSnapshotLocked(tx, phase: .failed(disconnectMsg), speed: 0, eta: nil)
             let logMsg = "[XFER #\(tx.transferId)] fail dir=tx reason=bulk_disconnected done=\(tx.bytesDone)/\(tx.totalBytes) elapsed_ms=\(Self.elapsedMs(since: tx.startedAt, now: now))"
@@ -787,8 +812,7 @@ final class FileStreamEngine {
         }
 
         for rx in receives where !rx.isTerminated {
-            rx.isTerminated = true
-            rx.isPaused = false
+            rx.lifecycle.apply(.fail)
             removeReceiveSessionLocked(rx)
             let cb = rx.onTerminal
             rx.onTerminal = nil
@@ -828,12 +852,10 @@ final class FileStreamEngine {
         var recvPauseCtrl: FileTransferControlPayload?
 
         stateLock.lock()
-        if let tx = sendSessions[transferId], !tx.isCancelled, !tx.isFinished, !tx.isPaused {
-            tx.isPaused = true
+        if let tx = sendSessions[transferId], !tx.isCancelled, !tx.isFinished, tx.lifecycle.apply(.pause) {
             tx.pendingSuspendCount += 1
             matchedSend = tx
-        } else if let rx = receiveSessions[transferId], !rx.isTerminated, !rx.isPaused {
-            rx.isPaused = true
+        } else if let rx = receiveSessions[transferId], !rx.isTerminated, rx.lifecycle.apply(.pause) {
             recvPauseSnap = makeReceiveSnapshotLocked(rx, phase: .paused, speed: 0, eta: nil, finalizedURLs: [])
             if notifyPeer {
                 recvPauseCtrl = FileTransferControlPayload(
@@ -852,7 +874,7 @@ final class FileStreamEngine {
             let purged = transport.suspendBulkStream(streamId: tx.streamId)
             let purgedChunkBytes: UInt64 = purged.reduce(0) { acc, frame in
                 guard frame.msgType == .fileChunkData else { return acc }
-                return acc &+ UInt64(max(0, frame.payload.count - FileChunkCodec.headerSize))
+                return acc &+ RustFileChunk.logicalBytes(frame.payload, v3: tx.rustChunks)
             }
 
             tx.pauseCondition.lock()
@@ -920,8 +942,8 @@ final class FileStreamEngine {
         var resumeCtrl: FileTransferControlPayload?
 
         stateLock.lock()
-        if let tx = sendSessions[transferId], !tx.isCancelled, !tx.isFinished, tx.isPaused {
-            tx.isPaused = false
+        if let tx = sendSessions[transferId], !tx.isCancelled, !tx.isFinished, tx.lifecycle.apply(.resume) {
+            if tx.transferEndSentAt != nil { tx.transferEndSentAt = now }
             tx.estimator.reset()
             tx.lastActivityAt = now
             matchedSend = tx
@@ -935,8 +957,7 @@ final class FileStreamEngine {
                     totalBytes: tx.totalBytes
                 )
             }
-        } else if let rx = receiveSessions[transferId], !rx.isTerminated, rx.isPaused {
-            rx.isPaused = false
+        } else if let rx = receiveSessions[transferId], !rx.isTerminated, rx.lifecycle.apply(.resume) {
             rx.estimator.reset()
             rx.lastActivityAt = now
             if !rx.receivedManifest {
@@ -989,9 +1010,6 @@ final class FileStreamEngine {
 
         stateLock.lock()
         if let tx = sendSessions[transferId], !tx.isCancelled, !tx.isFinished {
-            tx.isCancelled = true
-            tx.isFinished = true
-            tx.isPaused = false
             removeSendSessionLocked(tx)
             matchedSend = tx
             let resolvedPhase: TransferPhase
@@ -1004,6 +1022,7 @@ final class FileStreamEngine {
             } else {
                 resolvedPhase = .failed(Self.localizedErrorReason(reason))
             }
+            tx.lifecycle.apply(resolvedPhase == .cancelled ? .cancel : .fail)
             cancelSnap = makeSendSnapshotLocked(tx, phase: resolvedPhase, speed: 0, eta: nil)
             let safeReason = reason.isEmpty ? "user_cancelled" : reason
             let eventTag = (resolvedPhase == .cancelled) ? "cancel" : "fail"
@@ -1078,10 +1097,16 @@ final class FileStreamEngine {
             }
 
         case .fileChunkData:
-            guard let chunk = FileChunkCodec.decode(payload) else { return }
             guard let rx = activeReceiveMatching(transferId: nil, streamId: streamId) else { return }
             enqueueReceiveWork(for: rx) { [weak self] in
-                self?.handleIncomingChunk(rx: rx, entryId: chunk.entryId, data: chunk.bytes)
+                guard let self, !self.isReceiveTerminated(rx) else { return }
+                guard let v3 = rx.rustChunks,
+                      let frame = v3 ? RustFileChunk.transform(payload, decode: true) : payload,
+                      let chunk = FileChunkCodec.decode(frame) else {
+                    self.failChunk(rx)
+                    return
+                }
+                self.handleIncomingChunk(rx: rx, entryId: chunk.entryId, data: chunk.bytes)
             }
 
         case .fileStreamEnd:
@@ -1173,6 +1198,7 @@ final class FileStreamEngine {
             startedAt: now
         )
 
+        tx.rustChunks = req.fileChunkVersion == 3 && supportsRustChunks()
         var startSnap: TransferProgressSnapshot?
         stateLock.lock()
         let runningSends = activeRunningSendCountLocked()
@@ -1193,13 +1219,16 @@ final class FileStreamEngine {
         }
 
         // 0ms 立即发送初始 0x26 Manifest（P0 优先级）
+        onChunkProtocol?(tx.rustChunks)
+        logXfer(.info, "[XFER #\(tx.transferId)] tx fileChunkVersion=\(tx.rustChunks ? 3 : 2)")
         let initialManifest = FileStreamManifestPayload(
             transferId: req.transferId,
             ok: true,
             error: "",
             manifestFinal: !hasDirectories,
             totalFiles: roots.count,
-            totalBytes: knownBytes
+            totalBytes: knownBytes,
+            fileChunkVersion: tx.rustChunks ? 3 : nil
         )
         guard transport.sendBulkJSON(
             msgType: .fileStreamManifest,
@@ -1259,7 +1288,8 @@ final class FileStreamEngine {
                     error: "",
                     manifestFinal: true,
                     totalFiles: stats.totalFiles,
-                    totalBytes: stats.totalBytes
+                    totalBytes: stats.totalBytes,
+                    fileChunkVersion: tx.rustChunks ? 3 : nil
                 )
                 _ = self.transport.sendBulkJSON(
                     msgType: .fileStreamManifest,
@@ -1392,7 +1422,7 @@ final class FileStreamEngine {
                     switch res {
                     case .enqueued:
                         if replayFrame.msgType == .fileChunkData {
-                            let dataLen = UInt64(max(0, replayFrame.payload.count - FileChunkCodec.headerSize))
+                            let dataLen = RustFileChunk.logicalBytes(replayFrame.payload, v3: tx.rustChunks)
                             let now = clockProvider()
                             stateLock.lock()
                             if !tx.isCancelled && !tx.isFinished {
@@ -1561,7 +1591,12 @@ final class FileStreamEngine {
                 }
 
                 let prio = self.currentChunkPriority(for: tx, streamedBytes: streamedBytes)
-                let framePayload = FileChunkCodec.encode(entryId: entryId, data: chunkData)
+                let rawFrame = FileChunkCodec.encode(entryId: entryId, data: chunkData)
+                guard let framePayload = tx.rustChunks ? RustFileChunk.transform(rawFrame, decode: false) : rawFrame else {
+                    streamFailedMessage = "文件分块编码失败"
+                    streamFailedReasonCode = "invalid_chunk"
+                    return false
+                }
 
                 switch self.sendStreamFrame(
                     tx: tx,
@@ -1680,6 +1715,12 @@ final class FileStreamEngine {
             totalBytes: streamedBytes,
             totalFiles: streamedFiles
         )
+        // Arm before enqueue. A loopback peer may ACK synchronously.
+        stateLock.lock()
+        let canEnd = tx.lifecycle.apply(.end)
+        tx.ackBytes = streamedBytes
+        stateLock.unlock()
+        guard canEnd else { return }
         switch sendStreamJSON(
             tx: tx,
             msgType: .fileStreamEnd,
@@ -1696,7 +1737,7 @@ final class FileStreamEngine {
             return
         }
 
-        // 等待接收端落盘校验后回传 complete_ack 再切 .completed（看门狗含 15s 兜底收尾）
+        // 等待接收端落盘校验后回传 complete_ack 再切 .completed（15s 未确认则失败）
         let endNow = clockProvider()
         var activeSnap: TransferProgressSnapshot?
         stateLock.lock()
@@ -1746,8 +1787,7 @@ final class FileStreamEngine {
             stateLock.unlock()
             return
         }
-        tx.isFinished = true
-        tx.isPaused = false
+        tx.lifecycle.apply(.fail)
         removeSendSessionLocked(tx)
         let bytesDone = tx.bytesDone
         let totalBytes = tx.totalBytes
@@ -1851,8 +1891,11 @@ final class FileStreamEngine {
                 stateLock.unlock()
                 return
             }
-            tx.isFinished = true
-            tx.isPaused = false
+            guard tx.ackBytes == ctrl.totalBytes, ctrl.bytesDone == ctrl.totalBytes,
+                  tx.lifecycle.apply(.ack) else {
+                stateLock.unlock()
+                return
+            }
             if ctrl.totalBytes > 0 {
                 tx.bytesDone = ctrl.totalBytes
                 tx.totalBytes = ctrl.totalBytes
@@ -1885,6 +1928,11 @@ final class FileStreamEngine {
 
     // MARK: - 目标端流式接收实现（每路独立写盘队列 + 同名锁 + 暂停态在途分片无损吸收）
 
+    private func failChunk(_ rx: ReceiveSession) {
+        terminateReceiveSynchronously(transferId: rx.transferId, phase: .failed("文件分块校验失败"),
+            notifyPeerReason: "invalid_chunk", alreadyOnWriteQueue: true, logReasonCode: "invalid_chunk")
+    }
+
     private func handleIncomingManifest(_ manifest: FileStreamManifestPayload, rx: ReceiveSession) {
         guard !isReceiveTerminated(rx) else { return }
         guard manifest.ok else {
@@ -1897,6 +1945,17 @@ final class FileStreamEngine {
                 logReasonCode: errCode
             )
             return
+        }
+
+        let selected = manifest.fileChunkVersion == 3
+        guard (!selected || rx.offeredRustChunks), rx.rustChunks == nil || rx.rustChunks == selected else {
+            failChunk(rx)
+            return
+        }
+        if rx.rustChunks == nil {
+            rx.rustChunks = selected
+            onChunkProtocol?(selected)
+            logXfer(.info, "[XFER #\(rx.transferId)] rx fileChunkVersion=\(selected ? 3 : 2)")
         }
 
         // 磁盘可用空间预检（剩余所需字节 + 16MB 安全余量）
@@ -1924,7 +1983,7 @@ final class FileStreamEngine {
             stateLock.unlock()
             return
         }
-        rx.receivedManifest = true
+        rx.lifecycle.apply(.manifest)
         rx.lastActivityAt = now
         if manifest.manifestFinal {
             rx.totalFiles = manifest.totalFiles
@@ -2229,7 +2288,8 @@ final class FileStreamEngine {
 
     private func handleIncomingChunk(rx: ReceiveSession, entryId: UInt32, data: Data) {
         guard !isReceiveTerminated(rx) else { return }
-        guard let openFile = rx.openFiles[entryId] else {
+        guard let openFile = rx.openFiles[entryId],
+              md_transfer_accept_chunk(openFile.bytesWritten, UInt64(data.count), openFile.expectedSize) != 0 else {
             terminateReceiveSynchronously(
                 transferId: rx.transferId,
                 phase: .failed(Self.localizedErrorReason("unexpected_chunk_entry")),
@@ -2321,9 +2381,13 @@ final class FileStreamEngine {
                 )
                 return
             }
-            try? openFile.fileHandle.close()
-
-            guard end.ok else {
+            do { try openFile.fileHandle.close() } catch {
+                terminateReceiveSynchronously(transferId: rx.transferId,
+                    phase: .failed(Self.localizedErrorReason("write_failed")),
+                    notifyPeerReason: "write_failed", alreadyOnWriteQueue: true)
+                return
+            }
+            guard end.ok, openFile.bytesWritten == openFile.expectedSize, end.totalBytes == openFile.bytesWritten else {
                 terminateReceiveSynchronously(
                     transferId: rx.transferId,
                     phase: .failed(Self.localizedErrorReason("source_file_error")),
@@ -2364,7 +2428,12 @@ final class FileStreamEngine {
         }
 
         if end.scope == "transfer" {
-            guard end.ok, rx.openFiles.isEmpty else {
+            stateLock.lock()
+            let consistent = rx.receivedManifest && md_transfer_validate_end(
+                rx.bytesDone, Int64(rx.completedFiles), end.totalBytes, Int64(end.totalFiles),
+                rx.totalBytes, Int64(rx.totalFiles), rx.manifestFinal ? 1 : 0) != 0
+            stateLock.unlock()
+            guard end.ok, consistent, rx.openFiles.isEmpty else {
                 terminateReceiveSynchronously(
                     transferId: rx.transferId,
                     phase: .failed(Self.localizedErrorReason("incomplete_transfer")),
@@ -2414,8 +2483,7 @@ final class FileStreamEngine {
                 stateLock.unlock()
                 return
             }
-            rx.isTerminated = true
-            rx.isPaused = false
+            rx.lifecycle.apply(.complete)
             rx.manifestFinal = true
             if end.totalFiles > 0 { rx.totalFiles = end.totalFiles }
             if end.totalBytes > 0 {
@@ -2524,8 +2592,7 @@ final class FileStreamEngine {
 
         stateLock.lock()
         if let rx = receiveSessions[transferId], !rx.isTerminated {
-            rx.isTerminated = true
-            rx.isPaused = false
+            rx.lifecycle.apply(phase == .cancelled ? .cancel : .fail)
             removeReceiveSessionLocked(rx)
             matchedRx = rx
             terminalCb = rx.onTerminal

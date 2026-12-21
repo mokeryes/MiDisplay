@@ -100,6 +100,7 @@ struct FilePullRequestPayload: Codable, Equatable, Sendable {
     let token: String
     let streamId: UInt16
     let targetOs: String
+    var fileChunkVersion: Int? = nil
 }
 
 struct FileStreamManifestPayload: Codable, Equatable, Sendable {
@@ -109,6 +110,7 @@ struct FileStreamManifestPayload: Codable, Equatable, Sendable {
     let manifestFinal: Bool
     let totalFiles: Int
     let totalBytes: UInt64
+    var fileChunkVersion: Int? = nil
 }
 
 struct FileTreeEntryPayload: Codable, Equatable, Sendable {
