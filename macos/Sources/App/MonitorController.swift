@@ -2448,7 +2448,6 @@ final class MonitorController: ObservableObject, Identifiable {
     }
 }
 
-#if GPUI_G3
 extension MonitorController {
     // A UI prediction or the last cached value must never acknowledge a hardware command.
     func gpuiObservedValue(source: Bool) async -> Int? {
@@ -2466,4 +2465,3 @@ extension MonitorController {
         }.value
     }
 }
-#endif
