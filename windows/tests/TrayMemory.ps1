@@ -3,8 +3,13 @@ param([Parameter(Mandatory)] [string]$Executable)
 
 $ErrorActionPreference = 'Stop'
 $exe = (Get-Item -LiteralPath $Executable).FullName
+$uiExe = Join-Path (Split-Path -Parent $exe) 'MiDisplayUI.exe'
+if (-not (Test-Path -LiteralPath $uiExe -PathType Leaf)) {
+    throw "Missing sibling GPUI executable: $uiExe"
+}
 
-if (Get-Process -Name MiDisplay -ErrorAction SilentlyContinue) {
+if ((Get-Process -Name MiDisplay -ErrorAction SilentlyContinue) -or
+    (Get-Process -Name MiDisplayUI -ErrorAction SilentlyContinue)) {
     throw 'Close the running copy before starting this lifecycle test.'
 }
 if (-not (Get-ItemPropertyValue 'HKCU:\Software\Wuhan\MiDisplay' DeviceAddress -ErrorAction SilentlyContinue)) {
@@ -57,8 +62,12 @@ namespace MonitorSwitch.Tests
 }
 '@
 
-function Get-AppProcesses {
+function Get-TrayProcesses {
     Get-Process -Name MiDisplay -ErrorAction SilentlyContinue | Where-Object Path -eq $exe
+}
+
+function Get-UiProcesses {
+    Get-Process -Name MiDisplayUI -ErrorAction SilentlyContinue | Where-Object Path -eq $uiExe
 }
 
 function Wait-Until([scriptblock]$Check, [string]$Failure) {
@@ -95,7 +104,10 @@ function Invoke-PanelToggle {
 }
 
 function Wait-ForUi([Diagnostics.Process]$Tray) {
-    $ui = Wait-Until { Get-AppProcesses | Where-Object Id -ne $Tray.Id | Select-Object -First 1 } 'The WinUI process did not launch.'
+    $ui = Wait-Until {
+        if ($Tray.HasExited) { throw "Tray process exited before MiDisplayUI.exe launched (exit code $($Tray.ExitCode))." }
+        Get-UiProcesses | Select-Object -First 1
+    } 'The GPUI UI process (MiDisplayUI.exe) did not launch.'
     # Keep a process handle so ExitCode remains available after the process exits.
     $null = $ui.SafeHandle
     return $ui
@@ -108,10 +120,12 @@ function Wait-ForWindow([Diagnostics.Process]$Ui, [string]$Title) {
     } "The '$Title' window did not become visible."
 }
 
-function Assert-TrayHealthy([Diagnostics.Process]$Tray, [string]$Phase, [int[]]$AllowedProcessCounts = @(1, 2)) {
-    $count = @(Get-AppProcesses).Count
-    if ($Tray.HasExited -or ($count -notin $AllowedProcessCounts)) {
-        throw "$Phase left unexpected process state (tray exited=$($Tray.HasExited), count=$count)."
+function Assert-TrayHealthy([Diagnostics.Process]$Tray, [string]$Phase, [int[]]$AllowedUiCounts = @(0, 1)) {
+    $trayCount = @(Get-TrayProcesses).Count
+    $uiProcs = @(Get-UiProcesses)
+    $uiCount = $uiProcs.Count
+    if ($Tray.HasExited -or $trayCount -ne 1 -or ($uiCount -notin $AllowedUiCounts)) {
+        throw "$Phase left unexpected process state (tray exited=$($Tray.HasExited), tray count=$trayCount, ui count=$uiCount)."
     }
     $Tray.Refresh()
     $loaded = $Tray.Modules.ModuleName
@@ -125,19 +139,26 @@ function Assert-TrayHealthy([Diagnostics.Process]$Tray, [string]$Phase, [int[]]$
     Write-Host ('{0}: tray private working set {1:N2} MiB, total working set {2:N2} MiB, private commit {3:N2} MiB' -f
         $Phase, ($sample.WorkingSetPrivate / 1MB), ($sample.WorkingSet / 1MB), ($sample.PrivateBytes / 1MB))
     if ($sample.WorkingSetPrivate -ge 15MB) { throw "$Phase exceeded the 15 MiB tray private working set budget." }
+    foreach ($uiProc in $uiProcs) {
+        $uiPerf = Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -Filter "IDProcess = $($uiProc.Id)" -ErrorAction SilentlyContinue
+        if ($uiPerf -and $uiPerf.WorkingSetPrivate) {
+            Write-Host ('{0}: MiDisplayUI (PID {1}) private working set {2:N2} MiB, total working set {3:N2} MiB, private commit {4:N2} MiB' -f
+                $Phase, $uiProc.Id, ($uiPerf.WorkingSetPrivate / 1MB), ($uiPerf.WorkingSet / 1MB), ($uiPerf.PrivateBytes / 1MB))
+        }
+    }
 }
 
 function Assert-ResidentUiAlive([Diagnostics.Process]$Tray, [Diagnostics.Process]$Ui, [int]$ExpectedUiPid, [string]$Phase) {
-    # Wait past the legacy 1s retire window to confirm the WinUI child stays resident hidden.
+    # Wait past the legacy 1s retire window to confirm the GPUI UI child stays resident hidden.
     Start-Sleep -Milliseconds 1500
     if ($Ui.HasExited) {
-        throw "$Phase unexpectedly terminated the resident WinUI process (exit code $($Ui.ExitCode))."
+        throw "$Phase unexpectedly terminated the resident GPUI UI process (exit code $($Ui.ExitCode))."
     }
-    $currentUi = @(Get-AppProcesses | Where-Object Id -ne $Tray.Id)
+    $currentUi = @(Get-UiProcesses)
     if ($currentUi.Count -ne 1 -or $currentUi[0].Id -ne $ExpectedUiPid) {
-        throw "$Phase did not preserve the single resident WinUI process (expected PID $ExpectedUiPid)."
+        throw "$Phase did not preserve the single resident GPUI UI process (expected PID $ExpectedUiPid)."
     }
-    Assert-TrayHealthy $Tray $Phase @(2)
+    Assert-TrayHealthy $Tray $Phase @(1)
 }
 
 function Assert-GracefulTrayExit([Diagnostics.Process]$Tray, [Diagnostics.Process]$Ui, [string]$Phase) {
@@ -148,10 +169,10 @@ function Assert-GracefulTrayExit([Diagnostics.Process]$Tray, [Diagnostics.Proces
         throw "$Phase tray process did not exit cleanly within 5s after CloseTray."
     }
     if ($Ui -and -not $Ui.WaitForExit(5000)) {
-        throw "$Phase resident WinUI child process did not exit cleanly within 5s after CloseTray."
+        throw "$Phase resident GPUI UI child process did not exit cleanly within 5s after CloseTray."
     }
-    $null = Wait-Until { @(Get-AppProcesses).Count -eq 0 } "$Phase left residual MiDisplay processes after CloseTray."
-    Write-Host "${Phase}: tray and resident WinUI exited cleanly with zero leftovers."
+    $null = Wait-Until { (@(Get-TrayProcesses).Count -eq 0) -and (@(Get-UiProcesses).Count -eq 0) } "$Phase left residual MiDisplay or MiDisplayUI processes after CloseTray."
+    Write-Host "${Phase}: tray and resident GPUI UI exited cleanly with zero leftovers."
 }
 
 function Stop-TestTray([Diagnostics.Process]$Tray) {
@@ -162,8 +183,8 @@ function Stop-TestTray([Diagnostics.Process]$Tray) {
                 $Tray.WaitForExit()
             }
         }
-        # Keep the next phase isolated even if a regression left an orphaned UI.
-        foreach ($orphan in @(Get-AppProcesses)) {
+        # Keep the next phase isolated even if a regression left an orphaned tray or UI process.
+        foreach ($orphan in @(@(Get-TrayProcesses) + @(Get-UiProcesses))) {
             if (-not $orphan.HasExited) { $orphan.Kill($true); $orphan.WaitForExit() }
             $orphan.Dispose()
         }
@@ -171,12 +192,12 @@ function Stop-TestTray([Diagnostics.Process]$Tray) {
     finally { $Tray.Dispose() }
 }
 
-# Phase 1: Cold start + repeated panel open/close reuse the SAME resident WinUI PID + clean CloseTray exit.
+# Phase 1: Cold start + repeated panel open/close reuse the SAME resident GPUI UI PID + clean CloseTray exit.
 $tray = Start-App
 $residentUi = $null
 try {
     Start-Sleep -Seconds 2
-    Assert-TrayHealthy $tray 'Cold start' @(1, 2)
+    Assert-TrayHealthy $tray 'Cold start' @(0, 1)
     $residentUiPid = $null
     foreach ($cycle in 1..3) {
         Invoke-PanelToggle
@@ -188,11 +209,11 @@ try {
         else {
             if ($ui.Id -ne $residentUiPid) {
                 $ui.Dispose()
-                throw "Panel cycle $cycle spawned a new WinUI PID $($ui.Id) instead of reusing resident PID $residentUiPid."
+                throw "Panel cycle $cycle spawned a new GPUI UI PID $($ui.Id) instead of reusing resident PID $residentUiPid."
             }
             $ui.Dispose()
         }
-        $window = Wait-ForWindow $residentUi 'MiDisplay'
+        $window = Wait-ForWindow $residentUi 'MiDisplay Panel'
         if ($cycle -eq 1) { Invoke-PanelToggle }
         elseif (-not [MonitorSwitch.Tests.Windows]::CloseWindow($window)) { throw 'Could not close the panel.' }
         $null = Wait-Until { -not [MonitorSwitch.Tests.Windows]::IsWindowVisible($window) } "Panel cycle $cycle window did not hide."
@@ -205,7 +226,7 @@ finally {
     Stop-TestTray $tray
 }
 
-# Phase 2: Timed volume HUD (alone and alongside settings) keeps resident WinUI alive and exits cleanly on CloseTray.
+# Phase 2: Timed volume HUD (alone and alongside settings) keeps resident GPUI UI alive and exits cleanly on CloseTray.
 foreach ($withSettings in @($false, $true)) {
     $tray = Start-App -HudPreview '2' -SettingsPreview:$withSettings
     $ui = $null
@@ -214,7 +235,7 @@ foreach ($withSettings in @($false, $true)) {
         $hud = Wait-ForWindow $ui 'MiDisplay HUD'
         $phase = 'Timed volume HUD'
         if ($withSettings) {
-            $settings = Wait-ForWindow $ui 'MiDisplay — 显示器设置'
+            $settings = Wait-ForWindow $ui 'MiDisplay'
             $null = Wait-Until { -not [MonitorSwitch.Tests.Windows]::IsWindowVisible($hud) } 'The volume HUD did not hide.'
             Start-Sleep -Milliseconds 2000
             if ($ui.HasExited -or -not [MonitorSwitch.Tests.Windows]::IsWindowVisible($settings)) {
@@ -236,12 +257,12 @@ foreach ($withSettings in @($false, $true)) {
     }
 }
 
-# Phase 3: Unexpected tray exit still cleans up the resident WinUI child process.
+# Phase 3: Unexpected tray exit still cleans up the resident GPUI UI child process.
 $tray = Start-App -SettingsPreview
 try {
     $ui = Wait-ForUi $tray
     try {
-        $null = Wait-ForWindow $ui 'MiDisplay — 显示器设置'
+        $null = Wait-ForWindow $ui 'MiDisplay'
         $tray.Kill()
         if (-not $ui.WaitForExit(5000) -or $ui.ExitCode -ne 0) {
             throw 'An unexpected tray exit left its renderer running or failed to stop it cleanly.'

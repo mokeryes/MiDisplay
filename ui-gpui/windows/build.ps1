@@ -1,34 +1,199 @@
-# Run in an x64 VS Developer PowerShell with Windows SDK and rustup.
-param([switch]$Smoke,[switch]$Live)
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Build the production GPUI UI executable (MiDisplayUI.exe) and run pure C++20 bridge tests.
+#>
+param(
+    [string]$OutputDir,
+    [switch]$SkipTests,
+    [switch]$RunTests
+)
+
 $ErrorActionPreference = 'Stop'
+
+if ($SkipTests -and $RunTests) {
+    throw 'Do not specify both -SkipTests and -RunTests.'
+}
+
+$uiGpuiRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+$repoRoot = [IO.Path]::GetFullPath((Join-Path $uiGpuiRoot '..'))
+if ([string]::IsNullOrWhiteSpace($OutputDir)) {
+    $OutputDir = Join-Path $repoRoot 'windows\build\Release'
+}
+$OutputDir = [IO.Path]::GetFullPath($OutputDir)
+$objDir = Join-Path $repoRoot 'windows\obj\gpui-ui'
+$testObjDir = Join-Path $objDir 'tests'
+
+function Import-VcVars64 {
+    if (Get-Command cl.exe -ErrorAction SilentlyContinue) {
+        return
+    }
+    $vswhere = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) {
+        throw "cl.exe not found in PATH and vswhere.exe was not found at: $vswhere"
+    }
+    $vsPath = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($vsPath)) {
+        throw 'Visual Studio with VC x64 build tools was not found via vswhere.exe.'
+    }
+    $vcvars = Join-Path $vsPath.Trim() 'VC\Auxiliary\Build\vcvars64.bat'
+    if (-not (Test-Path -LiteralPath $vcvars -PathType Leaf)) {
+        throw "vcvars64.bat not found at: $vcvars"
+    }
+    Write-Host "Importing MSVC x64 environment from: $vcvars"
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = 'cmd.exe'
+    $psi.Arguments = "/d /s /c `"`"$vcvars`" >nul && set`""
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    try {
+        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
+        $proc.WaitForExit()
+        $stdout = $stdoutTask.GetAwaiter().GetResult()
+        $stderr = $stderrTask.GetAwaiter().GetResult()
+        if ($proc.ExitCode -ne 0) {
+            if ($stderr) { Write-Host $stderr }
+            throw "Failed to initialize MSVC x64 environment from $vcvars (exit code $($proc.ExitCode))."
+        }
+    }
+    finally {
+        $proc.Dispose()
+    }
+    foreach ($line in ($stdout -split "`r?`n")) {
+        if ($line -match '^([^=]+)=(.*)$') {
+            [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
+        }
+    }
+    if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
+        throw 'cl.exe is still not available in PATH after importing vcvars64.bat.'
+    }
+}
+
+function Find-FxcExe {
+    $cmd = Get-Command fxc.exe -ErrorAction SilentlyContinue
+    if ($cmd -and (Test-Path -LiteralPath $cmd.Source -PathType Leaf)) {
+        return $cmd.Source
+    }
+    $sdkBinCandidates = @()
+    if ($env:WindowsSdkDir -and $env:WindowsSDKVersion) {
+        $sdkVer = $env:WindowsSDKVersion.TrimEnd('\')
+        $sdkBinCandidates += (Join-Path $env:WindowsSdkDir "bin\$sdkVer\x64\fxc.exe")
+    }
+    $kitsBin = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Windows Kits\10\bin'
+    if (Test-Path -LiteralPath $kitsBin -PathType Container) {
+        $sdkDirs = Get-ChildItem -LiteralPath $kitsBin -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^10\.\d+\.\d+\.\d+$' } |
+            Sort-Object { [version]$_.Name } -Descending
+        foreach ($d in $sdkDirs) {
+            $sdkBinCandidates += (Join-Path $d.FullName 'x64\fxc.exe')
+        }
+    }
+    foreach ($cand in $sdkBinCandidates) {
+        if (Test-Path -LiteralPath $cand -PathType Leaf) {
+            return $cand
+        }
+    }
+    return $null
+}
+
+Import-VcVars64
+
+$fxcPath = Find-FxcExe
+if ($fxcPath) {
+    Write-Host "Found fxc.exe: $fxcPath"
+    if (-not (Get-Command fxc.exe -ErrorAction SilentlyContinue)) {
+        $env:PATH = "$(Split-Path -Parent $fxcPath);$env:PATH"
+    }
+}
+else {
+    Write-Warning 'fxc.exe (Windows SDK shader compiler) was not found in PATH or Windows Kits\10\bin.'
+}
+
 $oldTarget = $env:CARGO_TARGET_DIR
-Push-Location "$PSScriptRoot/.."
+Push-Location -LiteralPath $uiGpuiRoot
 try {
-    $dir = [IO.Path]::GetFullPath("$PWD/../build/g2-windows")
-    New-Item -ItemType Directory -Force $dir | Out-Null
-    $env:CARGO_TARGET_DIR = "$dir/target"
+    New-Item -ItemType Directory -Force -Path $OutputDir, $objDir | Out-Null
+
+    if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
+        $env:CARGO_TARGET_DIR = Join-Path $uiGpuiRoot 'target'
+    }
+    $targetDir = [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR)
     $target = 'x86_64-pc-windows-msvc'
-    $flags = @('/nologo','/std:c++20','/EHsc','/utf-8','/MD','/W4','/O2')
-    if ($Live) { $flags += "/DMIDISPLAY_GPUI_G3"; if ($Smoke) { throw "Run -Smoke separately from -Live" } }
-    & cl.exe @flags windows/test.cpp "/Fo$dir/test.obj" "/Fe$dir/test.exe"
-    if ($LASTEXITCODE) { throw 'Snapshot test compilation failed' }
-    & "$dir/test.exe"
-    if ($LASTEXITCODE) { throw 'Snapshot tests failed' }
-    & cl.exe @flags "/Iwindows" windows/tests/bridge_protocol_tests.cpp "/Fo$dir/bridge_protocol_tests.obj" "/Fe$dir/bridge_protocol_tests.exe"
-    if ($LASTEXITCODE) { throw 'Bridge protocol test compilation failed' }
-    & "$dir/bridge_protocol_tests.exe"
-    if ($LASTEXITCODE) { throw 'Bridge protocol tests failed' }
-    # Ask rustc for the system link inputs of this exact graph, including GPUI.
-    $log = "$dir/rustc.txt"
-    $messages = "$dir/cargo.jsonl"
-    $argsList = @('rustc','--message-format=json-render-diagnostics','--lib','--release','--locked','--target',$target,'--','--print','native-static-libs')
-    $proc = Start-Process cargo.exe -ArgumentList $argsList -WorkingDirectory $PWD.Path -Wait -PassThru -NoNewWindow -RedirectStandardError $log -RedirectStandardOutput $messages
-    if ($proc.ExitCode) { Get-Content $log -Tail 40; throw 'Rust build failed' }
-    $line = Get-Content $log | Where-Object { $_ -match 'native-static-libs: ' } | Select-Object -Last 1
-    if (!$line) { throw "No native library list in $log" }
+    $includeUi = "/I$uiGpuiRoot\windows"
+    $includeWin = "/I$repoRoot\windows"
+    $commonFlags = @('/nologo', '/std:c++20', '/EHsc', '/utf-8', '/MD', '/W4', '/O2', '/DUNICODE', '/D_UNICODE', '/DNOMINMAX', '/DWIN32_LEAN_AND_MEAN', $includeUi, $includeWin)
+
+    if (-not $SkipTests) {
+        New-Item -ItemType Directory -Force -Path $testObjDir | Out-Null
+        $bridgeTestsDir = Join-Path $uiGpuiRoot 'windows\tests'
+        $testFiles = @(
+            (Join-Path $uiGpuiRoot 'windows\test.cpp'),
+            (Join-Path $bridgeTestsDir 'bridge_protocol_tests.cpp')
+        )
+        $testFiles += @(
+            Get-ChildItem -LiteralPath $bridgeTestsDir -Filter 'test_wave*.cpp' -File |
+                Sort-Object Name |
+                ForEach-Object { $_.FullName }
+        )
+        foreach ($testFile in $testFiles) {
+            if (-not (Test-Path -LiteralPath $testFile -PathType Leaf)) {
+                throw "Missing GPUI bridge test source: $testFile"
+            }
+            $testName = [IO.Path]::GetFileNameWithoutExtension($testFile)
+            $testObj = Join-Path $testObjDir "$testName.obj"
+            $testExe = Join-Path $testObjDir "$testName.exe"
+            Write-Host "Compiling GPUI bridge test: $testName"
+            & cl.exe @commonFlags $testFile "/Fo$testObj" "/Fe$testExe"
+            if ($LASTEXITCODE -ne 0) {
+                throw "GPUI bridge test compilation failed: $testName (exit code $LASTEXITCODE)"
+            }
+            Write-Host "Running GPUI bridge test: $testName"
+            & $testExe
+            if ($LASTEXITCODE -ne 0) {
+                throw "GPUI bridge test failed: $testName (exit code $LASTEXITCODE)"
+            }
+        }
+    }
+
+    # Resolve pinned Rust 1.100.1 toolchain if installed via rustup; otherwise rely on ui-gpui/rust-toolchain.toml.
+    $rustupCmd = Get-Command rustup.exe -ErrorAction SilentlyContinue
+    $hasPinnedToolchain = $false
+    if ($rustupCmd) {
+        $toolchains = (& $rustupCmd.Source toolchain list 2>$null) -join "`n"
+        if ($toolchains -match '(?m)^1\.100\.1(?:-|\s|$)') {
+            $hasPinnedToolchain = $true
+        }
+    }
+
+    $log = Join-Path $objDir 'rustc.txt'
+    $messages = Join-Path $objDir 'cargo.jsonl'
+    $rustcArgs = @('rustc', '--message-format=json-render-diagnostics', '--lib', '--release', '--locked', '--target', $target, '--', '--print', 'native-static-libs')
+    if ($hasPinnedToolchain) {
+        $buildExe = $rustupCmd.Source
+        $buildArgs = @('run', '1.100.1', 'cargo') + $rustcArgs
+        Write-Host "Building ui-gpui staticlib with Rust 1.100.1 (CARGO_TARGET_DIR=$targetDir)..."
+    }
+    else {
+        $buildExe = (Get-Command cargo.exe -ErrorAction Stop).Source
+        $buildArgs = $rustcArgs
+        Write-Host "Building ui-gpui staticlib with cargo (CARGO_TARGET_DIR=$targetDir)..."
+    }
+
+    $proc = Start-Process -FilePath $buildExe -ArgumentList $buildArgs -WorkingDirectory $uiGpuiRoot -Wait -PassThru -NoNewWindow -RedirectStandardError $log -RedirectStandardOutput $messages
+    if ($proc.ExitCode -ne 0) {
+        if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 40 }
+        throw "Rust ui-gpui build failed (exit code $($proc.ExitCode))."
+    }
+
+    $line = Get-Content -LiteralPath $log | Where-Object { $_ -match 'native-static-libs: ' } | Select-Object -Last 1
+    if (-not $line) { throw "No native library list in $log" }
     $libs = ($line -replace '^.*native-static-libs: ', '').Trim() -split '\s+'
-    # native-static-libs omits Cargo's search paths. Resolve the exact resource
-    # from this build, including cached builds with multiple profile hashes.
+
+    # native-static-libs omits Cargo's search paths. Resolve gpui.lib from this build.
     $search = @()
     $resource = $null
     foreach ($record in [IO.File]::ReadLines($messages)) {
@@ -36,7 +201,7 @@ try {
         $entry = $record | ConvertFrom-Json
         foreach ($path in $entry.linked_paths) {
             $native = $path -replace '^(native|all)=', ''
-            if (!(Test-Path -LiteralPath $native -PathType Container)) { continue }
+            if (-not (Test-Path -LiteralPath $native -PathType Container)) { continue }
             $search += "/LIBPATH:$native"
             if ($entry.linked_libs -contains 'dylib=gpui') {
                 $candidate = Join-Path $native 'gpui.lib'
@@ -44,24 +209,57 @@ try {
             }
         }
     }
+
     $linkOptions = @($search | Select-Object -Unique)
     if ($libs -contains 'gpui.lib') {
-        if (!$resource) { throw "Missing GPUI manifest resource. Check $messages and $log" }
+        if (-not $resource) { throw "Missing GPUI manifest resource. Check $messages and $log" }
         Write-Host "GPUI resource: $resource"
         $libs = @($libs | Where-Object { $_ -ne 'gpui.lib' })
         # gpui.lib is an MSVC resource with RT_MANIFEST #1, not a COFF archive.
         $linkOptions += @('/MANIFEST:NO', $resource)
     }
-    $lib = "$dir/target/$target/release/midisplay_gpui.lib"
-    $exe = if ($Live) { "MiDisplay-G3.exe" } else { "G2.exe" }
-    & cl.exe @flags windows/host.cpp "/Fo$dir/host.obj" "/Fe$dir/$exe" /link /MACHINE:X64 @linkOptions $lib @libs user32.lib gdi32.lib psapi.lib shell32.lib advapi32.lib
-    if ($LASTEXITCODE) { throw "$exe link failed ($LASTEXITCODE)" }
-    Copy-Item -Path "assets/fonts/OFL.txt" -Destination "$dir/NotoSansSC-OFL.txt"
-    if ($Smoke) {
-        & "$dir/G2.exe" --smoke
-        if ($LASTEXITCODE) { throw "Dual-screen smoke failed ($LASTEXITCODE)" }
+
+    $lib = Join-Path $targetDir "$target\release\midisplay_gpui.lib"
+    if (-not (Test-Path -LiteralPath $lib -PathType Leaf)) {
+        throw "Missing Rust static library: $lib"
     }
-} finally {
+
+    $hostSource = Join-Path $uiGpuiRoot 'windows\host.cpp'
+    $hostObj = Join-Path $objDir 'host.obj'
+    $outputExe = Join-Path $OutputDir 'MiDisplayUI.exe'
+    $hostFlags = $commonFlags + @('/DMIDISPLAY_GPUI_G3')
+    $hostContent = Get-Content -LiteralPath $hostSource -Raw -Encoding UTF8
+    $entryArgs = @()
+    if ($hostContent -match '(?m)^\s*(?:int|INT)\s+wmain\s*\(' -and
+        $hostContent -notmatch '(?m)^\s*(?:int|INT)\s+(?:WINAPI|APIENTRY|__stdcall)?\s*w?WinMain\s*\(') {
+        $entryArgs += '/ENTRY:wmainCRTStartup'
+    }
+    $sysLibs = @(
+        'user32.lib', 'gdi32.lib', 'psapi.lib', 'shell32.lib', 'advapi32.lib',
+        'ole32.lib', 'comdlg32.lib', 'comctl32.lib', 'dwmapi.lib', 'uuid.lib', 'shlwapi.lib'
+    )
+
+    Write-Host "Linking MiDisplayUI.exe -> $outputExe"
+    & cl.exe @hostFlags $hostSource "/Fo$hostObj" "/Fe$outputExe" /link /SUBSYSTEM:WINDOWS @entryArgs /MACHINE:X64 @linkOptions $lib @libs @sysLibs
+    if ($LASTEXITCODE -ne 0) {
+        throw "MiDisplayUI.exe link failed ($LASTEXITCODE)"
+    }
+
+    $oflSource = Join-Path $uiGpuiRoot 'assets\fonts\OFL.txt'
+    $oflDest = Join-Path $OutputDir 'NotoSansSC-OFL.txt'
+    if (-not (Test-Path -LiteralPath $oflSource -PathType Leaf)) {
+        throw "Missing Noto Sans SC OFL license: $oflSource"
+    }
+    Copy-Item -LiteralPath $oflSource -Destination $oflDest -Force
+
+    foreach ($artifact in @($outputExe, $oflDest)) {
+        if (-not (Test-Path -LiteralPath $artifact -PathType Leaf) -or (Get-Item -LiteralPath $artifact).Length -le 0) {
+            throw "Expected GPUI output missing or empty: $artifact"
+        }
+    }
+    Write-Host "GPUI UI build complete: $outputExe" -ForegroundColor Green
+}
+finally {
     $env:CARGO_TARGET_DIR = $oldTarget
     Pop-Location
 }

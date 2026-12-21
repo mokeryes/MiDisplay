@@ -1,7 +1,7 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    构建 MiDisplay（Windows / C++ + WinUI 3）。
+    构建 MiDisplay（Windows / C++ + GPUI）。
 #>
 param(
     [ValidateSet("Debug", "Release")]
@@ -10,7 +10,8 @@ param(
     [string]$Platform = "x64",
     [ValidatePattern('^10[.]0[.][0-9]+[.]0$')]
     [string]$SdkVersion,
-    [switch]$SkipRustCore
+    [switch]$SkipRustCore,
+    [switch]$SkipGpuiUi
 )
 
 $ErrorActionPreference = "Stop"
@@ -105,16 +106,16 @@ if (-not $msbuild -or -not (Test-Path $msbuild)) {
 
 $outDir = Join-Path $root "build\$Configuration"
 
-# 编译前自动释放本构建目录下的 MiDisplay.exe / MiDisplayInputService.exe 与后台驻留 adb.exe 文件锁（仅限本构建目录，绝不误杀 Program Files 下的已安装服务）
+# 编译前自动释放本构建目录下的 MiDisplay.exe / MiDisplayUI.exe / MiDisplayInputService.exe 与后台驻留 adb.exe 文件锁（仅限本构建目录，绝不误杀 Program Files 下的已安装服务）
 if (Test-Path -LiteralPath $outDir) {
     $resolvedOutDir = (Resolve-Path -LiteralPath $outDir).Path
     $resolvedOutDirPrefix = $resolvedOutDir.TrimEnd('\') + '\'
     $localAdb = Join-Path $resolvedOutDir "adb.exe"
-    $runningLocalProcs = @(Get-Process -Name "MiDisplay", "MiDisplayInputService", "adb" -ErrorAction SilentlyContinue | Where-Object {
+    $runningLocalProcs = @(Get-Process -Name "MiDisplay", "MiDisplayUI", "MiDisplayInputService", "adb" -ErrorAction SilentlyContinue | Where-Object {
         $_.Path -and $_.Path.StartsWith($resolvedOutDirPrefix, [System.StringComparison]::OrdinalIgnoreCase)
     })
     if ($runningLocalProcs.Count -gt 0) {
-        Write-Host "检测到构建目录内有正在运行的 MiDisplay / MiDisplayInputService / adb 进程，正在自动释放文件锁..."
+        Write-Host "检测到构建目录内有正在运行的 MiDisplay / MiDisplayUI / MiDisplayInputService / adb 进程，正在自动释放文件锁..."
         if (Test-Path -LiteralPath $localAdb) {
             try { & $localAdb kill-server *> $null } catch {}
         }
@@ -189,6 +190,28 @@ if (-not (Test-Path -LiteralPath $serviceExe)) {
 
 & (Join-Path $root "scripts\fetch-bundled-tools.ps1") -TargetDir $outDir
 
+if (-not $SkipGpuiUi) {
+    $gpuiBuildScript = Join-Path $repoRoot "ui-gpui\windows\build.ps1"
+    if (-not (Test-Path -LiteralPath $gpuiBuildScript -PathType Leaf)) {
+        throw "未找到 GPUI 构建脚本: $gpuiBuildScript"
+    }
+    Write-Host "构建 GPUI UI (MiDisplayUI.exe)..."
+    $global:LASTEXITCODE = 0
+    & $gpuiBuildScript -OutputDir $outDir
+    if ($LASTEXITCODE -ne 0) {
+        throw "GPUI UI 构建失败，退出码 $LASTEXITCODE"
+    }
+    foreach ($gpuiArtifact in @("MiDisplayUI.exe", "NotoSansSC-OFL.txt")) {
+        $gpuiPath = Join-Path $outDir $gpuiArtifact
+        if (-not (Test-Path -LiteralPath $gpuiPath -PathType Leaf)) {
+            throw "未生成 $gpuiPath"
+        }
+    }
+}
+else {
+    Write-Host "跳过 GPUI UI 构建（-SkipGpuiUi）"
+}
+
 # 通知 Windows 资源管理器刷新图标缓存，避免原地覆盖编译后仍显示旧缩略图
 try {
     if (-not ("MiDisplayShellIconRefresh" -as [type])) {
@@ -206,3 +229,6 @@ public static class MiDisplayShellIconRefresh {
 
 Write-Host ""
 Write-Host "构建完成: $exe" -ForegroundColor Green
+if (-not $SkipGpuiUi) {
+    Write-Host "GPUI UI: $(Join-Path $outDir 'MiDisplayUI.exe')" -ForegroundColor Green
+}

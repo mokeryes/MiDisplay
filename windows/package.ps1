@@ -18,7 +18,8 @@ $programFilesX86 = [Environment]::GetFolderPath('ProgramFilesX86')
 $programFiles = [Environment]::GetFolderPath('ProgramFiles')
 $localPrograms = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs'
 
-if (-not (Test-Path -LiteralPath (Join-Path $buildDir 'MiDisplay.exe'))) {
+if (-not (Test-Path -LiteralPath (Join-Path $buildDir 'MiDisplay.exe')) -or
+    -not (Test-Path -LiteralPath (Join-Path $buildDir 'MiDisplayUI.exe'))) {
     throw 'Build Release x64 with windows/build.ps1 before packaging.'
 }
 
@@ -74,7 +75,8 @@ if (Test-Path -LiteralPath (Join-Path $repoRoot 'THIRD_PARTY_LICENSES.md')) {
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.md') -Destination (Join-Path $stageDir 'README-Windows.md')
 
 foreach ($required in @(
-    'MiDisplay.exe', 'MiDisplayInputService.exe', 'Microsoft.ui.xaml.dll', 'Microsoft.UI.Xaml.Controls.pri',
+    'MiDisplay.exe', 'MiDisplayUI.exe', 'MiDisplayInputService.exe',
+    'NotoSansSC-OFL.txt', 'LICENSE', 'THIRD_PARTY_LICENSES.md',
     'adb.exe', 'AdbWinApi.dll', 'AdbWinUsbApi.dll',
     'MtkDirectTool.jar', 'VolDirectTool.jar', 'HpdDirectTool.jar',
     'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'

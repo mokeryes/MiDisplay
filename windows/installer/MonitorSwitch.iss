@@ -88,6 +88,29 @@ LaunchProgram=运行 %1
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
+[InstallDelete]
+Type: files; Name: "{app}\Microsoft.ui.xaml*.dll"
+Type: files; Name: "{app}\Microsoft.UI.*.dll"
+Type: files; Name: "{app}\Microsoft.WindowsAppRuntime*.dll"
+Type: files; Name: "{app}\Microsoft.Windows.ApplicationModel*.dll"
+Type: files; Name: "{app}\Microsoft.Graphics.*.dll"
+Type: files; Name: "{app}\Microsoft.InputStateManager.dll"
+Type: files; Name: "{app}\Microsoft.DirectManipulation.dll"
+Type: files; Name: "{app}\Microsoft.Internal.FrameworkUdk.dll"
+Type: files; Name: "{app}\Microsoft.Web.WebView2.*.dll"
+Type: files; Name: "{app}\WebView2Loader.dll"
+Type: files; Name: "{app}\dcompi.dll"
+Type: files; Name: "{app}\dwmcorei.dll"
+Type: files; Name: "{app}\wuceffectsi.dll"
+Type: files; Name: "{app}\CoreMessagingXP.dll"
+Type: files; Name: "{app}\MRM.dll"
+Type: files; Name: "{app}\marshal.dll"
+Type: files; Name: "{app}\PushNotificationsLongRunningTask.*.dll"
+Type: files; Name: "{app}\*.pri"
+Type: files; Name: "{app}\*.xbf"
+Type: filesandordirs; Name: "{app}\Microsoft.UI.Xaml"
+Type: filesandordirs; Name: "{app}\Microsoft.WindowsAppRuntime"
+
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
