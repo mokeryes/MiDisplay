@@ -1404,7 +1404,7 @@ private struct KvmToggleHotkeyControlRow: View {
 
     private func handleRecordedKeyDown(_ event: NSEvent) {
         let keyCode = event.keyCode
-        let cgFlags = Self.cgEventFlags(from: event.modifierFlags)
+        let cgFlags = KvmShortcutRules.cgEventFlags(from: event.modifierFlags)
         let validation = SoftKvmToggleHotkeyConfig.validate(
             keyCode: keyCode,
             modifierFlagsRaw: cgFlags.rawValue
@@ -1418,7 +1418,7 @@ private struct KvmToggleHotkeyControlRow: View {
             keyCode: keyCode,
             modifierFlagsRaw: cgFlags.rawValue
         )
-        if let conflictMessage = Self.detectConflict(for: candidate) {
+        if let conflictMessage = KvmShortcutRules.detectConflict(for: candidate) {
             validationHint = conflictMessage
             return
         }
@@ -1428,7 +1428,10 @@ private struct KvmToggleHotkeyControlRow: View {
         stopRecording(clearHint: false)
     }
 
-    private static func cgEventFlags(from flags: NSEvent.ModifierFlags) -> CGEventFlags {
+}
+
+enum KvmShortcutRules {
+    static func cgEventFlags(from flags: NSEvent.ModifierFlags) -> CGEventFlags {
         let relevant = flags.intersection(.deviceIndependentFlagsMask)
         var out: CGEventFlags = []
         if relevant.contains(.control) { out.insert(.maskControl) }
@@ -1438,7 +1441,7 @@ private struct KvmToggleHotkeyControlRow: View {
         return out
     }
 
-    private static func detectConflict(for candidate: SoftKvmToggleHotkeyConfig) -> String? {
+    static func detectConflict(for candidate: SoftKvmToggleHotkeyConfig) -> String? {
         let mods = CGEventFlags(rawValue: candidate.modifierFlagsRaw)
         let onlyCmd = (mods == .maskCommand)
         let reservedCmdKeyCodes: Set<UInt16> = [
@@ -1463,7 +1466,7 @@ private struct KvmToggleHotkeyControlRow: View {
         return nil
     }
 
-    private static func carbonModifiers(from flags: CGEventFlags) -> UInt32 {
+    static func carbonModifiers(from flags: CGEventFlags) -> UInt32 {
         var mask: UInt32 = 0
         if flags.contains(.maskControl) { mask |= HotkeyBinding.controlMask }
         if flags.contains(.maskAlternate) { mask |= HotkeyBinding.optionMask }

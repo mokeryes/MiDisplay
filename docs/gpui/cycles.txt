@@ -1,0 +1,4 @@
+G1 1513621us settled cycles=25 retained=0 00:01  86464   1.5   0:00.33
+G1 3167303us settled cycles=50 retained=0 00:03  86272   1.0   0:00.60
+G1 4800582us settled cycles=75 retained=0 00:05  86976   0.9   0:00.85
+G1 6449156us settled cycles=100 retained=0 00:06  87168   0.9   0:01.10

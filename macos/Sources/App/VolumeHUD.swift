@@ -228,6 +228,9 @@ final class VolumeHUDController {
     }
 
     func hideImmediately() {
+        #if GPUI_G3
+        if let hardware { hardware.dismissLevel(); return }
+        #endif
         fadeGeneration &+= 1
         hideWorkItem?.cancel()
         hideWorkItem = nil
@@ -239,6 +242,15 @@ final class VolumeHUDController {
         autoHide: Bool = true,
         autoHideDelay: TimeInterval = 1.15
     ) {
+        #if GPUI_G3
+        if let hardware {
+            let hold = model.mode == .brightnessHoldToOff
+            let label = hold ? "\(model.holdRemainingSeconds) 秒后熄屏" : model.monitorName
+            let percent = hold ? Int(model.holdProgress * 100) : model.value * 100 / max(1, model.maxValue)
+            hardware.presentLevel(label, percent, model.mode == .volume, model.isMuted, targetDisplayId)
+            return
+        }
+        #endif
         let panel = ensurePanel()
         position(panel, targetDisplayId: targetDisplayId)
 

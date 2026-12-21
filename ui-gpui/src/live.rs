@@ -1,0 +1,1269 @@
+use crate::layout::ui;
+// Versioned display bridge. The session owns opaque handles, not rows in the UI.
+use super::{
+    kit::*,
+    model::Action::{self, Device, Page},
+    *,
+};
+use serde::{Deserialize, Serialize};
+mod arrangement;
+pub(crate) mod audio;
+mod management;
+mod tools;
+pub(crate) use management::options;
+const LOCAL: usize = if cfg!(target_os = "windows") { 0 } else { 1 };
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+};
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+struct Port {
+    code: u32,
+    label: String,
+    host: i32,
+}
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct Screen {
+    key: u32,
+    name: String,
+    builtin: bool,
+    width: u32,
+    height: u32,
+    hz: u32,
+    mm_w: u32,
+    mm_h: u32,
+    channel: String,
+    light: i32,
+    off: bool,
+    can_off: bool,
+    ports: Vec<Port>,
+    input: u32,
+    writable: bool,
+    #[serde(default)]
+    detail: management::Detail,
+}
+#[derive(Debug, Deserialize, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    version: u32,
+    session: u32,
+    generation: u32,
+    displays: Vec<Screen>,
+    overflow: bool,
+    ack: u64,
+    result: String,
+    #[serde(default)]
+    collaboration: Option<center::collaboration::Peers>,
+    #[serde(default)]
+    pub(crate) audio: Option<audio::Mixer>,
+    #[serde(default)]
+    layout: Option<arrangement::Layout>,
+    #[serde(default)]
+    preferences: Option<center::preferences::Preferences>,
+}
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Op {
+    Arrange(arrangement::Drag),
+    Select(u32),
+    Options(u32, Option<u32>),
+    Setting(u32, &'static str, u32),
+    Host(usize),
+    Light(u32, u32),
+    Power(u32, bool),
+    Input(u32, u32),
+    All,
+    Refresh,
+    Confirm,
+    Cancel,
+    Flush(u32, u64),
+    Timeout(u32, u64),
+    Sync,
+}
+#[derive(Debug, Clone, Copy, Serialize)]
+struct Request {
+    version: u32,
+    session: u32,
+    generation: u32,
+    key: u32,
+    request: u64,
+    op: &'static str,
+    value: u32,
+}
+#[derive(Default)]
+pub struct State {
+    pub(crate) snapshot: Snapshot,
+    motion: Option<arrangement::Motion>,
+    selected: u32,
+    remote: bool,
+    hud: u32,
+    seq: u64,
+    pending: HashMap<u32, Request>,
+    queued: HashMap<u32, u64>,
+    confirm: Option<Op>,
+    tools: Option<u32>,
+    options: Option<(u32, Option<u32>)>,
+    error: &'static str,
+}
+thread_local! {static LIVE:RefCell<Option<State>>=const { RefCell::new(None) };}
+pub fn with<T>(f: impl FnOnce(&State) -> T) -> Option<T> {
+    LIVE.with(|l| l.borrow().as_ref().map(f))
+}
+pub(crate) fn peers<T>(f: impl FnOnce(&center::collaboration::Peers) -> T) -> Option<T> {
+    with(|s| s.snapshot.collaboration.as_ref().map(f)).flatten()
+}
+pub(crate) fn prefs<T>(f: impl FnOnce(&center::preferences::Preferences) -> T) -> Option<T> {
+    with(|s| s.snapshot.preferences.as_ref().map(f)).flatten()
+}
+pub(crate) fn sync_preferences(m: &mut model::Model) {
+    prefs(|p| {
+        for (index, on) in [(6, p.files), (7, p.devices), (9, p.hud)] {
+            m.flags = (m.flags & !(1 << index)) | ((on as u32) << index);
+        }
+    });
+}
+pub fn has_layout() -> bool {
+    with(|s| s.snapshot.layout.is_some()).unwrap_or(false)
+}
+pub fn enabled() -> bool {
+    with(|_| ()).is_some()
+}
+
+impl Snapshot {
+    // Catalogue-only entries remain available in display management.
+    // The active input does not determine which cables are attached.
+    fn attached_screens(&self, remote: bool) -> impl Iterator<Item = &Screen> {
+        self.displays.iter().filter(move |s| s.attached(remote))
+    }
+    fn valid(&self) -> bool {
+        let mut ids = HashSet::new();
+        self.version == 1
+            && self.generation != 0
+            && self.session != 0
+            && self.layout.as_ref().is_none_or(arrangement::Layout::valid)
+            && self.audio.as_ref().is_none_or(audio::Mixer::valid)
+            && self.displays.len() <= 16
+            && self.displays.iter().all(|s| {
+                s.key != 0
+                    && ids.insert(s.key)
+                    && s.name.len() <= 1024
+                    && (-1..=100).contains(&s.light)
+                    && s.ports.len() <= 32
+                    && s.ports
+                        .iter()
+                        .all(|p| p.code != 0 && (-1..=1).contains(&p.host))
+            })
+    }
+}
+/// # Safety
+/// data must be readable for len bytes during this call. No pointers are retained.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn md_live_snapshot(data: *const u8, len: usize) -> bool {
+    if data.is_null() || len == 0 || len > 524288 {
+        return false;
+    }
+    let Ok(s) =
+        serde_json::from_slice::<Snapshot>(unsafe { std::slice::from_raw_parts(data, len) })
+    else {
+        return false;
+    };
+    s.valid()
+        && TX
+            .get()
+            .is_some_and(|tx| tx.try_send(Message::Snapshot(Box::new(s))).is_ok())
+}
+impl State {
+    fn screen(&self, k: u32) -> Option<&Screen> {
+        self.snapshot.displays.iter().find(|s| s.key == k)
+    }
+    fn apply(&mut self, s: Snapshot) {
+        if self.snapshot.session != 0
+            && (s.session != self.snapshot.session || s.generation < self.snapshot.generation)
+        {
+            return;
+        }
+        if self.snapshot.generation != s.generation {
+            self.options = None;
+            self.confirm = None;
+            self.queued.clear();
+            self.error = if self.pending.is_empty() {
+                ""
+            } else {
+                "连接已改变，请核对显示器状态"
+            };
+            self.pending.clear();
+        }
+        if s.ack != 0
+            && let Some(k) = self
+                .pending
+                .values()
+                .find(|r| r.request == s.ack)
+                .map(|r| r.key)
+        {
+            self.pending.remove(&k);
+            self.error = match s.result.as_str() {
+                "ok" | "software" | "restore" => "",
+                "refresh" => "已刷新",
+                "copied" => "已复制脱敏兼容性报告",
+                "blind" => "此屏仅支持写入，无法回读",
+                "protected" => "请保留至少一块开启的屏幕",
+                "mismatch" => "亮度与请求不同，已显示回读值",
+                "layoutDenied" => "屏幕重叠或布局不可用，已保留原排列",
+                "stale" => "设备状态已变化，请重试",
+                "unconfirmed" => "设备未确认，请刷新核对",
+                _ => "操作失败，请检查连接与权限",
+            };
+        }
+        if self.snapshot.layout != s.layout {
+            self.motion = None;
+        }
+        self.snapshot = s;
+        if let Some(k) = self.tools {
+            self.tools = self.editor_target(k);
+        }
+        if !self
+            .screen(self.selected)
+            .is_some_and(|s| !self.remote || s.attached(true))
+        {
+            self.remote = false;
+            self.selected = self
+                .snapshot
+                .displays
+                .iter()
+                .find(|s| s.physical() && !s.off)
+                .or_else(|| self.snapshot.displays.first())
+                .map_or(0, |s| s.key)
+        }
+    }
+    fn light(&self, s: &Screen) -> i32 {
+        self.pending
+            .get(&s.key)
+            .filter(|p| p.op == "light")
+            .map_or(s.light, |p| p.value as i32)
+    }
+    fn send(&self, req: Request, callback: Event, cx: &mut AsyncApp) {
+        if let Ok(bytes) = serde_json::to_vec(&req) {
+            callback(120, bytes.as_ptr() as usize, bytes.len() as u32);
+        }
+        if req.op == "select" {
+            return;
+        }
+        cx.spawn(async move |cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(9))
+                .await;
+            dispatch(Device(Op::Timeout(req.key, req.request)));
+        })
+        .detach();
+    }
+    fn command(&mut self, op: Op, callback: Event, cx: &mut AsyncApp, model: &mut model::Model) {
+        let confirmed = op == Op::Confirm;
+        let op = if confirmed {
+            let Some(next) = self.confirm.take() else {
+                return;
+            };
+            next
+        } else {
+            op
+        };
+        let (key, kind, value) = match op {
+            Op::Arrange(d) => {
+                let Some(v) = self.motion(d) else { return };
+                v
+            }
+            Op::Setting(k, "tools", _) => {
+                self.options = None;
+                self.confirm = None;
+                self.tools = Some(self.editor_target(k).unwrap_or(0));
+                self.error = "";
+                return;
+            }
+            Op::Options(k, port) => {
+                self.tools = None;
+                let id = if k == 0 { self.selected } else { k };
+                if self.screen(id).is_some() {
+                    self.options = Some((id, port));
+                    self.error = "";
+                }
+                return;
+            }
+            Op::Setting(k, op, v) => {
+                if op == "pref.preview" {
+                    self.hud = 0;
+                }
+                if !confirmed && matches!(op, "swap" | "rebuild") {
+                    self.confirm = Some(Op::Setting(k, op, v));
+                    self.options = None;
+                    return;
+                }
+                if matches!(op, "mac" | "win" | "auto" | "identify") {
+                    self.options = None;
+                }
+                (k, op, v)
+            }
+            Op::Host(h) => {
+                if let Some(s) = self
+                    .snapshot
+                    .displays
+                    .iter()
+                    .filter(|s| s.attached(h != LOCAL))
+                    .max_by_key(|s| (s.key == self.selected, !s.off))
+                {
+                    let key = s.key;
+                    self.remote = h != LOCAL;
+                    if self.snapshot.preferences.is_some() {
+                        self.command(Op::Select(key), callback, cx, model);
+                    } else {
+                        self.selected = key;
+                    }
+                    self.error = "";
+                }
+                return;
+            }
+            Op::Select(k) => {
+                if let Some(s) = self.screen(k) {
+                    let sync_target = if self.snapshot.preferences.is_some() {
+                        s.physical()
+                    } else {
+                        !s.builtin
+                    };
+                    self.remote &= s.attached(true);
+                    self.selected = k;
+                    if sync_target {
+                        self.seq += 1;
+                        self.send(
+                            Request {
+                                version: 1,
+                                session: self.snapshot.session,
+                                generation: self.snapshot.generation,
+                                key: k,
+                                request: self.seq,
+                                op: "select",
+                                value: 0,
+                            },
+                            callback,
+                            cx,
+                        );
+                    }
+                    self.error = ""
+                }
+                return;
+            }
+            Op::Cancel => {
+                self.options = None;
+                self.confirm = None;
+                if self.tools.take().is_some()
+                    && self
+                        .snapshot
+                        .displays
+                        .iter()
+                        .any(|s| s.detail.tools.searching)
+                {
+                    (0, "endDiscovery", 0)
+                } else {
+                    return;
+                }
+            }
+            Op::Sync | Op::Confirm => return,
+            Op::Timeout(k, id) => {
+                if self.pending.get(&k).is_some_and(|r| r.request == id) {
+                    self.pending.remove(&k);
+                    self.error = "设备未确认，请刷新核对";
+                }
+                return;
+            }
+            Op::Flush(k, id) => {
+                if self.queued.get(&k) == Some(&id) {
+                    self.queued.remove(&k);
+                    if let Some(&r) = self.pending.get(&k)
+                        && matches!(r.op, "light" | "contrast" | "audio.volume")
+                    {
+                        self.send(r, callback, cx);
+                        if r.op == "light" && model.on(9) && self.snapshot.preferences.is_none() {
+                            md_request(HUD, 0);
+                        }
+                    }
+                }
+                return;
+            }
+            Op::Light(k, v) => (k, "light", v.clamp(1, 100)),
+            Op::Input(k, v) => (k, "input", v),
+            Op::Power(k, on) => (k, "power", u32::from(on)),
+            Op::Refresh => (0, "refresh", 0),
+            Op::All => (0, "all", 0),
+        };
+        if key != 0 && kind != "layout.move" && !kind.starts_with("audio.") {
+            let Some(s) = self.screen(key) else { return };
+            if self.pending.get(&key).is_some_and(|r| {
+                r.op != kind || !matches!(kind, "light" | "contrast" | "audio.volume")
+            }) {
+                self.error = "请等待当前操作完成";
+                return;
+            }
+            if kind == "power" && value == 0 && !s.can_off {
+                self.error = "请保留至少一块开启的屏幕";
+                return;
+            }
+            if !confirmed && (kind == "input" || (kind == "power" && value == 0)) {
+                self.confirm = Some(op);
+                return;
+            }
+        }
+        self.error = "";
+        self.seq += 1;
+        let req = Request {
+            version: 1,
+            session: self.snapshot.session,
+            generation: self.snapshot.generation,
+            key,
+            request: self.seq,
+            op: kind,
+            value,
+        };
+        self.pending.insert(key, req);
+        if matches!(kind, "light" | "contrast" | "audio.volume") {
+            if kind == "light" {
+                self.hud = key;
+                model.volume_hud = false;
+            }
+            if let std::collections::hash_map::Entry::Vacant(e) = self.queued.entry(key) {
+                e.insert(req.request);
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(45))
+                        .await;
+                    dispatch(Device(Op::Flush(key, req.request)));
+                })
+                .detach();
+            }
+        } else {
+            self.send(req, callback, cx)
+        }
+    }
+}
+pub fn receive(s: Snapshot) {
+    LIVE.with(|l| l.borrow_mut().get_or_insert_with(State::default).apply(s))
+}
+pub fn command(op: Op, callback: Event, cx: &mut AsyncApp, m: &mut model::Model) {
+    LIVE.with(|l| {
+        if let Some(s) = l.borrow_mut().as_mut() {
+            s.command(op, callback, cx, m)
+        }
+    })
+}
+impl State {
+    fn rebuild_target(&self) -> Option<u32> {
+        self.snapshot
+            .displays
+            .iter()
+            .filter(|d| d.detail.rebuild && d.physical())
+            .max_by_key(|d| (d.key == self.selected, !d.builtin))
+            .map(|d| d.key)
+    }
+}
+pub fn rebuild_target() -> Option<u32> {
+    with(State::rebuild_target).flatten()
+}
+pub fn selected_name() -> Option<(String, u32)> {
+    with(|l| l.screen(l.selected).map(|s| (s.name.clone(), s.key))).flatten()
+}
+pub fn hud() -> Option<(String, u32)> {
+    with(|l| {
+        l.screen(l.hud)
+            .map(|s| (s.name.clone(), l.light(s).max(0) as u32))
+    })
+    .flatten()
+}
+impl Screen {
+    fn attached(&self, remote: bool) -> bool {
+        self.physical() && (!remote || self.ports.iter().any(|p| p.host == (1 - LOCAL) as i32))
+    }
+    fn has_mode(&self) -> bool {
+        // A detached display may retain a 1 × 1 placeholder mode.
+        self.width > 1 && self.height > 1
+    }
+    fn spec(&self) -> String {
+        if !self.has_mode() {
+            return if self.off {
+                "已软关闭".into()
+            } else {
+                "—".into()
+            };
+        }
+        let mut name = format!("{} × {}", self.width, self.height);
+        if self.hz > 0 {
+            name.push_str(&format!(" · {} Hz", self.hz))
+        }
+        name
+    }
+    fn power(&self) -> &'static str {
+        if self.off {
+            "唤醒屏幕"
+        } else {
+            "软关闭屏幕"
+        }
+    }
+}
+const SLIDERS: [&str; 16] = [
+    "live0", "live1", "live2", "live3", "live4", "live5", "live6", "live7", "live8", "live9",
+    "live10", "live11", "live12", "live13", "live14", "live15",
+];
+impl Kit {
+    fn live_image(&self, s: &Screen, index: usize, w: f32) -> Div {
+        let mut skin = self.m.screens[if s.builtin { 4 } else { index % 3 }];
+        skin.off = s.off;
+        self.monitor(skin, w)
+    }
+    fn live_ports(&self, l: &State, s: &Screen, quick: bool) -> Div {
+        let h = if quick { 40. } else { 38. };
+        let base = row().h(ui(h)).justify_center();
+        if s.builtin {
+            return base
+                .child(self.logo(LOCAL, 20.))
+                .child(bold(model::HOSTS[LOCAL], 13.));
+        }
+        let pending = l
+            .pending
+            .get(&s.key)
+            .filter(|r| r.op == "input")
+            .map(|r| r.value);
+        if s.ports.is_empty() {
+            return base.child(
+                txt(
+                    if s.off {
+                        "已软关闭"
+                    } else {
+                        "无可切换信号源"
+                    },
+                    13.,
+                )
+                .text_color(self.sub),
+            );
+        }
+        self.track().h(ui(h)).child(
+            row()
+                .id(("live-ports", s.key as usize))
+                .overflow_x_scroll()
+                .gap_0()
+                .size_full()
+                .children(s.ports.iter().map(|p| {
+                    let active = pending.unwrap_or(s.input) == p.code;
+                    let action = if pending.is_none() && s.writable && !active {
+                        Op::Input(s.key, p.code)
+                    } else {
+                        Op::Sync
+                    };
+                    self.segment(
+                        &format!("ports-{}", s.key),
+                        &format!("in{}-{}", s.key, p.code),
+                        Device(action),
+                        active,
+                    )
+                    .min_w(ui(if p.host >= 0 { 78. } else { 54. }))
+                    .gap(ui(6.))
+                    .when(p.host >= 0, |b| {
+                        b.child(self.logo(p.host as usize, 20.).text_color(if active {
+                            self.ink
+                        } else {
+                            self.sub
+                        }))
+                    })
+                    .child(txt(p.label.clone(), if quick { 13. } else { 12. }).truncate())
+                })),
+        )
+    }
+    fn live_meter(&self, l: &State, s: &Screen, i: usize, quick: bool) -> Div {
+        let v = l.light(s);
+        let key = s.key;
+        let title = match s.channel.as_str() {
+            "智能背光" => "背光",
+            "软件亮度 · Gamma" | "软件亮度 · 遮罩" => "亮度 · 软件",
+            _ => "亮度",
+        };
+        if s.off || v < 0 {
+            return row().h(ui(42.)).justify_center().child(
+                txt(
+                    if s.off {
+                        "已关闭 · 唤醒后可调整亮度"
+                    } else {
+                        "亮度暂不可用"
+                    },
+                    13.,
+                )
+                .text_color(self.sub),
+            );
+        }
+        let slider = self.slider(
+            if quick { "brightness" } else { SLIDERS[i] },
+            v as u32,
+            move |n| Device(Op::Light(key, n)),
+        );
+        if quick {
+            col()
+                .gap(ui(5.))
+                .child(
+                    row()
+                        .child(self.icon("sun", 19.))
+                        .child(bold(title, 14.))
+                        .child(div().flex_1())
+                        .child(bold(format!("{v}%"), 15.)),
+                )
+                .child(slider)
+        } else {
+            row()
+                .gap(ui(10.))
+                .h(ui(24.))
+                .child(self.icon("sun", 18.))
+                .child(slider)
+                .child(bold(format!("{v}%"), 13.).w(ui(38.)).text_right())
+        }
+    }
+    fn live_status(&self, l: &State) -> Div {
+        let label = if l.pending.values().any(|r| r.op == "input") {
+            "正在切换信号源…"
+        } else if l.snapshot.overflow {
+            "仅显示前 16 块屏幕"
+        } else {
+            l.error
+        };
+        col().when(!label.is_empty(), |d| {
+            d.child(txt(label, 12.).text_center().text_color(self.sub))
+        })
+    }
+    pub fn live_panel(&self, l: &State) -> Div {
+        let screens: Vec<_> = l.snapshot.attached_screens(l.remote).collect();
+        let Some(s) = screens
+            .iter()
+            .copied()
+            .find(|s| s.key == l.selected)
+            .or_else(|| screens.first().copied())
+        else {
+            return self
+                .card()
+                .p(ui(20.))
+                .gap(ui(12.))
+                .child(bold("暂无可用显示器", 15.))
+                .child(self.btn("rescan", Device(Op::Refresh), "reset", "刷新", false));
+        };
+        let top = self.track().h(ui(42.)).children((0..2).map(|h| {
+            self.segment(
+                "hosts",
+                &format!("host{h}"),
+                Device(Op::Host(h)),
+                (h != LOCAL) == l.remote,
+            )
+            .child(self.logo(h, 32.).text_color(if (h != LOCAL) == l.remote {
+                self.ink
+            } else {
+                self.sub
+            }))
+            .when(
+                h != LOCAL && !l.snapshot.displays.iter().any(|x| x.attached(true)),
+                |d| d.opacity(0.45).cursor_default(),
+            )
+        }));
+        let thumbs = row()
+            .id("live-thumbs")
+            .w_full()
+            .overflow_x_scroll()
+            .h(ui(78.))
+            .gap(ui(8.))
+            .when(screens.len() <= 4, |d| d.justify_center())
+            .children(screens.iter().copied().filter(|x| x.key != s.key).map(|x| {
+                act(&format!("thumb{}", x.key), Device(Op::Select(x.key)))
+                    .w(ui(102.))
+                    .flex_none()
+                    .flex_col()
+                    .gap(ui(2.))
+                    .child(self.display_mark(x.builtin, x.off))
+                    .child(bold(x.name.clone(), 12.).max_w(ui(100.)).truncate())
+                    .child(
+                        txt(
+                            if x.builtin {
+                                model::HOSTS[LOCAL].into()
+                            } else {
+                                x.ports
+                                    .iter()
+                                    .find(|p| {
+                                        p.host
+                                            == if l.remote {
+                                                1 - LOCAL as i32
+                                            } else {
+                                                LOCAL as i32
+                                            }
+                                    })
+                                    .or_else(|| x.ports.iter().find(|p| p.code == x.input))
+                                    .map_or_else(|| x.channel.clone(), |p| p.label.clone())
+                            },
+                            11.,
+                        )
+                        .max_w(ui(102.))
+                        .truncate()
+                        .text_color(self.sub),
+                    )
+            }));
+        let body = self
+            .card()
+            .min_h(ui(338.))
+            .p(ui(12.))
+            .justify_between()
+            .child(top)
+            .when(screens.len() > 1, |d| d.child(thumbs))
+            .child(
+                col()
+                    .items_center()
+                    .gap(ui(2.))
+                    .child(self.live_image(s, 0, 122.))
+                    .child(
+                        bold(s.name.clone(), 15.)
+                            .mt(ui(4.))
+                            .max_w(ui(310.))
+                            .truncate(),
+                    )
+                    .child(txt(s.spec(), 12.).text_color(self.sub)),
+            )
+            .child(self.live_ports(l, s, true));
+        col()
+            .gap(ui(10.))
+            .child(body)
+            .when(self.m.enabled(0), |d| {
+                d.child(
+                    self.card()
+                        .h(ui(81.))
+                        .px(ui(18.))
+                        .justify_center()
+                        .child(self.live_meter(l, s, 0, true)),
+                )
+            })
+            .when(self.m.enabled(2), |d| {
+                d.child(
+                    self.btn(
+                        "power",
+                        Device(Op::Power(s.key, s.off)),
+                        "power",
+                        s.power(),
+                        false,
+                    )
+                    .h(ui(42.))
+                    .bg(self.face),
+                )
+            })
+            .when(l.snapshot.layout.is_some(), |d| {
+                d.child(self.pill(
+                    "校准屏幕",
+                    Device(Op::Setting(0, "layout.start", 0)),
+                    "layout",
+                ))
+            })
+            .child(self.live_status(l))
+    }
+    pub fn live_overview(&self, l: &State) -> Div {
+        let screens: Vec<_> = l.snapshot.attached_screens(false).collect();
+        let count = screens.len();
+        let head = row()
+            .h(ui(36.))
+            .child(bold("本机显示器", 17.))
+            .child(self.count(count))
+            .child(div().flex_1())
+            .child(self.pill("屏幕排列", Page(2), "layout"))
+            .child(
+                self.btn(
+                    "cal",
+                    if l.snapshot.layout.is_some() {
+                        Device(Op::Setting(0, "layout.start", 0))
+                    } else {
+                        Action::Window(RULERS)
+                    },
+                    "",
+                    "校准屏幕",
+                    true,
+                )
+                .h(ui(36.)),
+            );
+        let mut wall = self.sheet().pb(ui(25.)).child(head);
+        if count == 0 {
+            wall = wall.child(
+                txt("未检测到物理显示器", 14.)
+                    .text_center()
+                    .text_color(self.sub)
+                    .my(ui(16.)),
+            )
+        }
+        let mut group = row().gap_0().mt(ui(18.)).items_stretch().justify_center();
+        for (i, s) in screens.iter().enumerate() {
+            let k = s.key;
+            let j = i % 3;
+            let id = format!("stand{k}");
+            let machine = act(&id, Device(Op::Select(k)))
+                .on_mouse_down(MouseButton::Right, move |_, _, _| {
+                    dispatch(Device(Op::Options(k, None)))
+                })
+                .on_click(|_, _, _| dispatch(Page(1)))
+                .h(ui(157.))
+                .child(self.live_image(s, i, if s.builtin { 190. } else { 211. }));
+            let power = self
+                .btn(
+                    &format!("power{k}"),
+                    Device(Op::Power(k, s.off)),
+                    "power",
+                    "",
+                    false,
+                )
+                .absolute()
+                .right_0()
+                .top_0()
+                .size(ui(32.))
+                .p_0()
+                .bg(self.face)
+                .opacity(if s.off { 1. } else { 0. })
+                .group_hover(id.clone(), |d| d.opacity(1.))
+                .focus_visible(|d| d.opacity(1.));
+            group = group.child(
+                col()
+                    .w(relative(1. / count.min(3) as f32))
+                    .flex_none()
+                    .pl(ui(if count < 3 { 24. } else { [4., 19., 33.][j] }))
+                    .pr(ui(if count < 3 { 24. } else { [32., 18., 4.][j] }))
+                    .when(j > 0, |d| d.border_l_1().border_color(self.line))
+                    .child(
+                        row()
+                            .group(id)
+                            .relative()
+                            .justify_center()
+                            .child(machine)
+                            .child(power),
+                    )
+                    .child(
+                        act(&format!("label{k}"), Device(Op::Select(k)))
+                            .on_click(|_, _, _| dispatch(Page(1)))
+                            .mt(ui(14.))
+                            .h(ui(26.))
+                            .child(bold(s.name.clone(), 15.).truncate()),
+                    )
+                    .child(txt(s.spec(), 12.).text_center().text_color(self.sub))
+                    .child(div().mt(ui(17.)).child(self.live_ports(l, s, false)))
+                    .child(div().mt(ui(17.)).child(self.live_meter(l, s, i, false))),
+            );
+            if j == 2 || i + 1 == screens.len() {
+                wall = wall.child(group);
+                group = row().gap_0().mt(ui(18.)).items_stretch().justify_center()
+            }
+        }
+        wall.child(self.live_status(l))
+    }
+    pub fn live_manage(&self, l: &State) -> Div {
+        let Some(s) = l.screen(l.selected) else {
+            return self.live_overview(l);
+        };
+        let chooser = row()
+            .id("chooser")
+            .overflow_x_scroll()
+            .gap(ui(8.))
+            .children(l.snapshot.displays.iter().enumerate().map(|(j, t)| {
+                let on = s.key == t.key;
+                let key = t.key;
+                act(&format!("select{}", t.key), Device(Op::Select(t.key)))
+                    .on_mouse_down(MouseButton::Right, move |_, _, _| {
+                        dispatch(Device(Op::Options(key, None)))
+                    })
+                    .flex_1()
+                    .min_w(ui(140.))
+                    .flex_col()
+                    .gap(ui(10.))
+                    .h(ui(128.))
+                    .rounded(ui(16.))
+                    .border_1()
+                    .border_color(if on { self.ink } else { self.face })
+                    .when(on, |d| d.bg(self.pad))
+                    .child(self.live_image(t, j, if t.builtin { 84. } else { 102. }))
+                    .child(bold(t.name.clone(), 13.).max_w(ui(138.)).truncate())
+            }));
+        if !s.physical() {
+            let more = if s.detail.kind == "offline" {
+                self.pill(
+                    "连接与修复",
+                    Device(Op::Setting(s.key, "tools", 0)),
+                    "right",
+                )
+            } else {
+                self.pill("刷新", Device(Op::Refresh), "reset")
+            };
+            return col()
+                .gap(ui(16.))
+                .child(self.card().p(ui(14.)).child(chooser))
+                .child(
+                    self.sheet()
+                        .child(
+                            row()
+                                .child(bold(s.name.clone(), 20.))
+                                .child(div().flex_1())
+                                .child(more),
+                        )
+                        .child(
+                            txt(
+                                format!(
+                                    "{} · {}",
+                                    s.channel,
+                                    if s.detail.kind == "offline" {
+                                        s.detail.status.clone()
+                                    } else {
+                                        s.spec()
+                                    }
+                                ),
+                                14.,
+                            )
+                            .text_color(self.sub),
+                        ),
+                );
+        }
+        let ctrl = self
+            .sheet()
+            .child(
+                row()
+                    .h(ui(34.))
+                    .child(bold(s.name.clone(), 20.).truncate())
+                    .child(
+                        act("rename", Action::Modal(30))
+                            .size(ui(28.))
+                            .child(self.icon("pencil", 16.)),
+                    )
+                    .child(div().flex_1())
+                    .when(
+                        l.snapshot.displays.iter().any(|d| d.off && d.physical()),
+                        |d| d.child(self.pill("全部开启", Device(Op::All), "power")),
+                    )
+                    .child(self.pill(s.power(), Device(Op::Power(s.key, s.off)), "power")),
+            )
+            .child(
+                self.item(56., false)
+                    .mt(ui(10.))
+                    .justify_between()
+                    .child(txt(
+                        if s.builtin {
+                            "所属设备"
+                        } else {
+                            "信号源"
+                        },
+                        14.,
+                    ))
+                    .child(div().w(ui(380.)).child(self.live_ports(l, s, false))),
+            )
+            .child(
+                self.item(56., true)
+                    .justify_between()
+                    .child(txt(
+                        if s.channel == "智能背光" {
+                            "背光"
+                        } else {
+                            "亮度"
+                        },
+                        14.,
+                    ))
+                    .child(div().w(ui(380.)).child(self.live_meter(l, s, 0, false))),
+            )
+            .child(self.live_status(l));
+        let mut info = self.group("显示器信息").flex_1().gap_0();
+        for (j, (label, value)) in [
+            (
+                "分辨率",
+                if !s.has_mode() {
+                    "—".into()
+                } else {
+                    format!("{} × {}", s.width, s.height)
+                },
+            ),
+            (
+                "刷新率",
+                if !s.has_mode() || s.hz == 0 {
+                    "—".into()
+                } else {
+                    format!("{} Hz", s.hz)
+                },
+            ),
+            (
+                "物理尺寸",
+                if s.mm_w == 0 {
+                    "—".into()
+                } else {
+                    format!("{} × {} mm", s.mm_w, s.mm_h)
+                },
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            info = info.child(
+                self.item(48., j > 0)
+                    .justify_between()
+                    .child(txt(label, 14.).text_color(self.sub))
+                    .child(bold(value, 14.)),
+            );
+        }
+        col()
+            .gap(ui(16.))
+            .child(self.card().p(ui(14.)).child(chooser))
+            .child(ctrl)
+            .child(
+                row()
+                    .items_stretch()
+                    .gap(ui(16.))
+                    .child(info)
+                    .child(self.mapping(s)),
+            )
+    }
+}
+pub fn confirm(k: &Kit) -> Option<Div> {
+    with(|s| {
+        let (key, action) = match s.confirm? {
+            Op::Setting(id, "swap", _) => (id, "互换物理屏幕对应关系".into()),
+            Op::Setting(id, "rebuild", _) => (id, "重建显示拓扑".into()),
+            Op::Power(id, false) => (id, "软关闭屏幕".to_string()),
+            Op::Input(id, v) => (
+                id,
+                format!(
+                    "切换至 {}",
+                    s.screen(id)?.ports.iter().find(|p| p.code == v)?.label
+                ),
+            ),
+            _ => return None,
+        };
+        let d = s.screen(key)?;
+        Some(
+            row()
+                .absolute()
+                .inset_0()
+                .size_full()
+                .bg(rgba(0x10111828))
+                .justify_center()
+                .occlude()
+                .child(
+                    col()
+                        .bg(k.bg)
+                        .border_1()
+                        .border_color(k.line)
+                        .rounded(ui(28.))
+                        .p(ui(20.))
+                        .gap(ui(12.))
+                        .w(ui(350.))
+                        .shadow(vec![shade(30., 80., 0x10122130)])
+                        .child(
+                            row()
+                                .child(bold(format!("{action}？"), 17.))
+                                .child(div().flex_1())
+                                .child(
+                                    k.btn("cancel-live", Device(Op::Cancel), "x", "", false)
+                                        .size(ui(32.))
+                                        .p_0(),
+                                ),
+                        )
+                        .child(txt(d.name.clone(), 14.).truncate())
+                        .child(
+                            txt(
+                                if matches!(s.confirm, Some(Op::Setting(_, "swap", _))) {
+                                    "两台显示器的控制目标将互换。"
+                                } else if matches!(s.confirm, Some(Op::Setting(_, "rebuild", _))) {
+                                    "会重新协商外接显示器连接，画面可能暂时中断。"
+                                } else if matches!(s.confirm, Some(Op::Input(..)))
+                                    && d.detail.sync
+                                    && d.detail.multi
+                                {
+                                    "已开启多屏同步切源，其他在线屏幕也可能切换。"
+                                } else if matches!(s.confirm, Some(Op::Input(..))) {
+                                    "切换后，本机画面可能暂时不可见。"
+                                } else {
+                                    "可在屏幕管理中重新唤醒。"
+                                },
+                                13.,
+                            )
+                            .text_color(k.sub),
+                        )
+                        .child(k.btn("confirm-live", Device(Op::Confirm), "", &action, true)),
+                ),
+        )
+    })
+    .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Request, Screen, Snapshot, State};
+    fn snapshot(count: u32) -> Snapshot {
+        Snapshot {
+            session: 9,
+            generation: 1,
+            version: 1,
+            displays: (1..=count)
+                .map(|key| Screen {
+                    key,
+                    name: "同型号".into(),
+                    builtin: false,
+                    width: 5120,
+                    height: 2880,
+                    hz: 120,
+                    mm_w: 600,
+                    mm_h: 338,
+                    channel: "DDC/CI".into(),
+                    light: 42,
+                    off: false,
+                    can_off: count > 1,
+                    ports: vec![],
+                    input: 0,
+                    writable: false,
+                    detail: Default::default(),
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn topology_shortcut_requires_a_capable_physical_screen() {
+        let mut state = State::default();
+        state.apply(snapshot(2));
+        assert_eq!(state.rebuild_target(), None);
+        state.snapshot.displays[1].detail.rebuild = true;
+        assert_eq!(state.rebuild_target(), Some(2));
+        state.snapshot.displays[1].detail.kind = "offline".into();
+        assert_eq!(state.rebuild_target(), None);
+    }
+    #[test]
+    fn placeholder_mode_is_not_a_resolution() {
+        let mut s = snapshot(1);
+        let d = &mut s.displays[0];
+        assert_eq!(d.spec(), "5120 × 2880 · 120 Hz");
+        d.width = 1;
+        d.height = 1;
+        d.off = true;
+        assert_eq!(d.spec(), "已软关闭");
+    }
+    #[test]
+    fn bounds_and_duplicates() {
+        assert!(snapshot(0).valid());
+        assert!(snapshot(16).valid());
+        assert!(!snapshot(17).valid());
+        let mut s = snapshot(2);
+        s.displays[0].key = 2;
+        assert!(!s.valid());
+        let mut s = snapshot(1);
+        s.displays[0].light = 101;
+        assert!(!s.valid());
+    }
+    #[test]
+    fn hotplug_and_delayed_ack() {
+        let mut state = State::default();
+        state.apply(snapshot(2));
+        state.selected = 2;
+        let mut s = snapshot(2);
+        s.generation = 2;
+        s.displays.reverse();
+        state.apply(s);
+        assert_eq!(state.selected, 2);
+        state.pending.insert(
+            2,
+            Request {
+                session: 9,
+                generation: 2,
+                key: 2,
+                op: "light",
+                value: 62,
+                request: 5,
+                version: 1,
+            },
+        );
+        let mut s = snapshot(2);
+        s.generation = 2;
+        s.ack = 4;
+        state.apply(s);
+        assert_eq!(state.light(state.screen(2).unwrap()), 62);
+        let mut s = snapshot(1);
+        s.generation = 3;
+        state.apply(s);
+        state.apply(snapshot(2));
+        assert!(state.pending.is_empty());
+        assert_eq!(state.selected, 1);
+        assert!(state.screen(2).is_none());
+    }
+    #[test]
+    fn physical_list_keeps_builtin_and_sleeping_monitors_without_catalogue_entries() {
+        let mut snapshot = snapshot(5);
+        let d = &mut snapshot.displays;
+        d[0].builtin = true;
+        d[1].off = true;
+        d[1].width = 0;
+        d[2].ports.push(super::Port {
+            host: 1 - super::LOCAL as i32,
+            code: 17,
+            label: "HDMI 1".into(),
+        });
+        d[2].input = 17;
+        d[3].detail.kind = "virtual".into();
+        d[4].detail.kind = "offline".into();
+        let ids = |remote| {
+            snapshot
+                .attached_screens(remote)
+                .map(|s| s.key)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(false), vec![1, 2, 3]);
+        assert_eq!(ids(true), vec![3]);
+    }
+    #[test]
+    fn catalogue_entries_never_become_panel_targets() {
+        let mut s = snapshot(3);
+        s.displays[0].detail.kind = "offline".into();
+        s.displays[1].detail.kind = "virtual".into();
+        let mut state = State::default();
+        state.apply(s);
+        assert_eq!(state.selected, 3);
+        for id in [1, 2] {
+            let d = state.screen(id).unwrap();
+            assert!(!d.attached(false) && !d.attached(true));
+        }
+    }
+    #[test]
+    fn rebinding_dismisses_stale_dialogs() {
+        let mut state = State::default();
+        state.apply(snapshot(2));
+        state.options = Some((2, Some(23)));
+        state.confirm = Some(super::Op::Setting(2, "swap", 0));
+        let mut changed = snapshot(2);
+        changed.generation = 2;
+        state.apply(changed);
+        assert!(state.options.is_none() && state.confirm.is_none());
+    }
+    #[test]
+    fn legacy_payload_has_no_management_dependency() {
+        let screen: Screen=serde_json::from_str(r#"{"key":2,"name":"test","builtin":false,"width":1,"height":1,"hz":0,"mmW":0,"mmH":0,"channel":"DDC","light":0,"off":true,"canOff":false,"ports":[],"input":0,"writable":false}"#).unwrap();
+        assert!(screen.physical());
+    }
+    #[test]
+    fn disconnected_and_unavailable() {
+        let mut state = State::default();
+        let mut s = snapshot(2);
+        s.displays[0].off = true;
+        s.displays[0].width = 0;
+        state.apply(s);
+        assert_eq!(state.selected, 2);
+        assert!(!state.screen(1).unwrap().spec().contains("0 ×"));
+        let mut s = snapshot(0);
+        s.generation = 2;
+        state.apply(s);
+        assert_eq!(state.selected, 0);
+    }
+    #[test]
+    fn request_serializes_isomorphic_json_envelope() {
+        let req = Request {
+            version: 1,
+            session: 4242,
+            generation: 7,
+            key: 3,
+            request: 99,
+            op: "peer.connect",
+            value: 1,
+        };
+        let encoded = serde_json::to_string(&req).unwrap();
+        assert_eq!(
+            encoded,
+            r#"{"version":1,"session":4242,"generation":7,"key":3,"request":99,"op":"peer.connect","value":1}"#
+        );
+    }
+}

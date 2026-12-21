@@ -12,6 +12,7 @@ using ULONG_PTR = uintptr_t;
 struct RECT { long left; long top; long right; long bottom; };
 #endif
 
+#include <cstddef>
 #include <cstdint>
 #include <type_traits>
 
@@ -27,6 +28,10 @@ namespace TrayProtocol
     constexpr ULONG_PTR PeerConnectIpId = 2;
     constexpr ULONG_PTR PeerApplyLayoutId = 3;
     inline constexpr ULONG_PTR AudioMixerCommandId = 4;
+    inline constexpr ULONG_PTR GpuiSnapshotJsonId = 0x47505501u;
+    inline constexpr ULONG_PTR GpuiCommandJsonId  = 0x47505502u;
+    inline constexpr size_t kMaxGpuiSnapshotJsonBytes = 131072u; // 128 KiB
+    inline constexpr size_t kMaxGpuiCommandJsonBytes  = 4096u;   // 4 KiB
     constexpr int MaxMonitors = 8;
     constexpr int MaxDdcInputs = 8;
     constexpr int MaxPeerDiscoveredHosts = 6;
@@ -383,6 +388,10 @@ namespace TrayProtocol
 
     struct MonitorTabItem
     {
+#ifdef MIDISPLAY_GPUI_G3
+        int liveLight{-1};
+        int liveInput{-1};
+#endif
         char id[40]{};
         wchar_t name[40]{};
         bool online{};

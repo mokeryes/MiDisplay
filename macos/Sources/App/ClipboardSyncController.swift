@@ -662,12 +662,18 @@ final class ClipboardSyncController: ObservableObject {
         engine.onApplyRemoteText = { [weak self] text in
             Task { @MainActor [weak self] in
                 self?.applyRemoteTextToPasteboard(text)
+                #if GPUI_G3
+                self?.receivedContent?(text, nil)
+                #endif
             }
         }
 
         engine.onApplyRemoteImage = { [weak self] pngData in
             Task { @MainActor [weak self] in
                 self?.applyRemoteImageToPasteboard(pngData)
+                #if GPUI_G3
+                self?.receivedContent?(nil, pngData)
+                #endif
             }
         }
 
@@ -710,7 +716,12 @@ final class ClipboardSyncController: ObservableObject {
             self?.dismissTransfer(transferId: transferId)
         }
         capsuleController.onOpenPanel = {
+            #if GPUI_G3
+            send(12, 6)
+            send(2)
+            #else
             MenuBarController.shared?.openMainPanel()
+            #endif
         }
     }
 
@@ -822,6 +833,14 @@ final class ClipboardSyncController: ObservableObject {
     }
 
     // MARK: - 远端内容写入本地剪贴板（标记自写防回环）
+
+    #if GPUI_G3
+    var receivedContent: ((String?, Data?) -> Void)?
+    func copyReceived(_ text: String?, _ png: Data?) {
+        if let text { applyRemoteTextToPasteboard(text) }
+        else if let png { applyRemoteImageToPasteboard(png) }
+    }
+    #endif
 
     private func applyRemoteTextToPasteboard(_ text: String) {
         let pb = NSPasteboard.general
