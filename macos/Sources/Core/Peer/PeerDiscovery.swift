@@ -87,26 +87,54 @@ enum PeerNetworkInterfaces {
         }
     }
 
+    private static let interfaceCacheLock = NSLock()
+    private static var cachedWiredHints: [String: Bool] = [:]
+    private static var cachedWiredHintsUptime: TimeInterval = -1000
+    private static var cachedActiveInterfaces: [PeerInterfaceInfo] = []
+    private static var cachedActiveInterfacesUptime: TimeInterval = -1000
+
     private static func wiredInterfaceHints() -> [String: Bool] {
+        let now = ProcessInfo.processInfo.systemUptime
+        interfaceCacheLock.lock()
+        if now - cachedWiredHintsUptime < 15.0 {
+            let hit = cachedWiredHints
+            interfaceCacheLock.unlock()
+            return hit
+        }
+        interfaceCacheLock.unlock()
+
         var map: [String: Bool] = [:]
-        guard let list = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] else {
-            return map
-        }
-        for iface in list {
-            guard let bsdName = SCNetworkInterfaceGetBSDName(iface) as String?,
-                  let type = SCNetworkInterfaceGetInterfaceType(iface) as String? else {
-                continue
+        if let list = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] {
+            for iface in list {
+                guard let bsdName = SCNetworkInterfaceGetBSDName(iface) as String?,
+                      let type = SCNetworkInterfaceGetInterfaceType(iface) as String? else {
+                    continue
+                }
+                if type == (kSCNetworkInterfaceTypeIEEE80211 as String) {
+                    map[bsdName] = false
+                } else if type == (kSCNetworkInterfaceTypeEthernet as String) {
+                    map[bsdName] = true
+                }
             }
-            if type == (kSCNetworkInterfaceTypeIEEE80211 as String) {
-                map[bsdName] = false
-            } else if type == (kSCNetworkInterfaceTypeEthernet as String) {
-                map[bsdName] = true
-            }
         }
+
+        interfaceCacheLock.lock()
+        cachedWiredHints = map
+        cachedWiredHintsUptime = now
+        interfaceCacheLock.unlock()
         return map
     }
 
     static func activeEligibleInterfaces() -> [PeerInterfaceInfo] {
+        let now = ProcessInfo.processInfo.systemUptime
+        interfaceCacheLock.lock()
+        if now - cachedActiveInterfacesUptime < 3.0 {
+            let hit = cachedActiveInterfaces
+            interfaceCacheLock.unlock()
+            return hit
+        }
+        interfaceCacheLock.unlock()
+
         var firstAddr: UnsafeMutablePointer<ifaddrs>?
         guard Darwin.getifaddrs(&firstAddr) == 0, let head = firstAddr else {
             return []
@@ -158,7 +186,12 @@ enum PeerNetworkInterfaces {
             ))
         }
 
-        return filterEligibleInterfaces(rawCandidates)
+        let filtered = filterEligibleInterfaces(rawCandidates)
+        interfaceCacheLock.lock()
+        cachedActiveInterfaces = filtered
+        cachedActiveInterfacesUptime = now
+        interfaceCacheLock.unlock()
+        return filtered
     }
 }
 
@@ -744,7 +777,7 @@ final class PeerDiscoveryService {
     private func startBeaconTimerLocked() {
         guard isRunning, timerSource == nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + .milliseconds(150), repeating: .seconds(2), leeway: .milliseconds(100))
+        timer.schedule(deadline: .now() + .milliseconds(150), repeating: .seconds(2), leeway: .milliseconds(500))
         timer.setEventHandler { [weak self] in
             self?.tickLocked()
         }

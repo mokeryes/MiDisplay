@@ -13,7 +13,12 @@ import SwiftUI
 /// - 保留 `connection` 属性以便 Wave 3（剪贴板/文件流）与 Wave 4（软 KVM）直接挂载处理器。
 @MainActor
 final class PeerLinkController: ObservableObject {
-    @Published private(set) var linkStatus: PeerLinkStatus = .unpaired
+    @Published private(set) var linkStatus: PeerLinkStatus = .unpaired {
+        didSet {
+            guard linkStatus != oldValue else { return }
+            reconcileDiscoveryBeaconPolicy()
+        }
+    }
     @Published private(set) var pairedPeer: TrustedPeerRecord? {
         didSet {
             guard pairedPeer?.peerHostId != oldValue?.peerHostId else { return }
@@ -22,7 +27,12 @@ final class PeerLinkController: ObservableObject {
         }
     }
     @Published private(set) var discoveredHosts: [PeerDiscoveredHost] = []
-    @Published private(set) var isScanning = false
+    @Published private(set) var isScanning = false {
+        didSet {
+            guard isScanning != oldValue else { return }
+            reconcileDiscoveryBeaconPolicy()
+        }
+    }
     @Published private(set) var isConnecting = false
     @Published private(set) var connectionError: String?
     @Published private(set) var pendingTrustRequest: PendingTrustRequest?
@@ -358,7 +368,8 @@ final class PeerLinkController: ObservableObject {
     }
 
     private func reconcileDiscoveryBeaconPolicy() {
-        let shouldBroadcast = (pairedPeer != nil) || isDiscoveryActiveForUi || isScanning
+        let alreadyOnWiredLink = isConnected && isWiredLink
+        let shouldBroadcast = isDiscoveryActiveForUi || isScanning || (pairedPeer != nil && !alreadyOnWiredLink)
         discovery.setBeaconBroadcastEnabled(shouldBroadcast)
     }
 

@@ -389,6 +389,7 @@ final class SoftKvmController: ObservableObject {
     private var coalesceTimer: DispatchSourceTimer?
     private var coalesceTimerDeadlineMs: Double?
     private var heartbeatTimer: DispatchSourceTimer?
+    private var heartbeatTimerIntervalMs: Int = 0
     private var backgroundKeepaliveTimer: DispatchSourceTimer?
     private let keepalivePumpQueue = DispatchQueue(label: "com.midisplay.softkvm.keepalive", qos: .userInteractive)
     private let keepalivePumpBox: OutboundKeepalivePumpBox
@@ -4798,7 +4799,7 @@ final class SoftKvmController: ObservableObject {
             currentState = newState
             AppLogger.shared.info("Soft KVM 状态切换: \(oldState.logLabel) -> \(newState.logLabel)", category: .peer)
         }
-        let targetPooledHighRate = newState.isPooled
+        let targetPooledHighRate = newState.isCrossedToPeer || newState.isControlledByPeer
         if targetPooledHighRate != lastBroadcastedPooledHighRate {
             lastBroadcastedPooledHighRate = targetPooledHighRate
             peerLink.setClockSyncHighRate(targetPooledHighRate)
@@ -5215,16 +5216,28 @@ final class SoftKvmController: ObservableObject {
 
     private func reconcileActiveSessionTimers() {
         let needsCoalesce = stateMachine.state.isCrossedToPeer
-        let needsHeartbeat = (stateMachine.state != .locked)
+        let needsFastHeartbeat = stateMachine.state.isCrossedToPeer
+            || stateMachine.state.isControlledByPeer
+            || stateMachine.remoteSessionWatchdogArmed
             || suspendedReverseSourceDragSM.isSuspended
             || reverseInboundDragSM.hasPendingSession
+        let desiredHeartbeatIntervalMs: Int
+        if needsFastHeartbeat {
+            desiredHeartbeatIntervalMs = 50
+        } else if stateMachine.state != .locked {
+            // 空闲 .armedLocal 态（未跨屏、无远端控制/看门狗、无拖拽）：断连与拓扑变更均为事件驱动，
+            // 降频为可合并的 2s 轻巡检并释放 .latencyCritical，避免静置期产生 20Hz 严格定时器中断唤醒。
+            desiredHeartbeatIntervalMs = 2_000
+        } else {
+            desiredHeartbeatIntervalMs = 0
+        }
 
-        if needsHeartbeat && sessionActivityToken == nil {
+        if needsFastHeartbeat && sessionActivityToken == nil {
             sessionActivityToken = ProcessInfo.processInfo.beginActivity(
                 options: [.userInitiated, .latencyCritical],
                 reason: "MiDisplay Soft KVM Active Session"
             )
-        } else if !needsHeartbeat, let token = sessionActivityToken {
+        } else if !needsFastHeartbeat, let token = sessionActivityToken {
             ProcessInfo.processInfo.endActivity(token)
             sessionActivityToken = nil
         }
@@ -5250,19 +5263,27 @@ final class SoftKvmController: ObservableObject {
             backgroundKeepaliveTimer = nil
         }
 
-        if needsHeartbeat && heartbeatTimer == nil {
-            let timer = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
-            timer.schedule(deadline: .now() + .milliseconds(50), repeating: .milliseconds(50), leeway: .milliseconds(5))
-            timer.setEventHandler { [weak self] in
-                MainActor.assumeIsolated {
-                    self?.handleSessionHeartbeatTick()
-                }
-            }
-            timer.resume()
-            heartbeatTimer = timer
-        } else if !needsHeartbeat, let timer = heartbeatTimer {
-            timer.cancel()
+        if desiredHeartbeatIntervalMs != heartbeatTimerIntervalMs {
+            heartbeatTimer?.cancel()
             heartbeatTimer = nil
+            heartbeatTimerIntervalMs = desiredHeartbeatIntervalMs
+            if desiredHeartbeatIntervalMs > 0 {
+                let flags: DispatchSource.TimerFlags = desiredHeartbeatIntervalMs <= 50 ? .strict : []
+                let leewayMs = desiredHeartbeatIntervalMs <= 50 ? 5 : 500
+                let timer = DispatchSource.makeTimerSource(flags: flags, queue: .main)
+                timer.schedule(
+                    deadline: .now() + .milliseconds(desiredHeartbeatIntervalMs),
+                    repeating: .milliseconds(desiredHeartbeatIntervalMs),
+                    leeway: .milliseconds(leewayMs)
+                )
+                timer.setEventHandler { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.handleSessionHeartbeatTick()
+                    }
+                }
+                timer.resume()
+                heartbeatTimer = timer
+            }
         }
     }
 
@@ -5278,6 +5299,7 @@ final class SoftKvmController: ObservableObject {
         backgroundKeepaliveTimer = nil
         heartbeatTimer?.cancel()
         heartbeatTimer = nil
+        heartbeatTimerIntervalMs = 0
         if let token = sessionActivityToken {
             ProcessInfo.processInfo.endActivity(token)
             sessionActivityToken = nil

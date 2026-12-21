@@ -751,12 +751,12 @@ final class ClipboardSyncController: ObservableObject {
         if shouldPoll {
             if pasteboardTimer == nil {
                 lastObservedChangeCount = NSPasteboard.general.changeCount
-                let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+                let timer = Timer(timeInterval: 0.8, repeats: true) { [weak self] _ in
                     Task { @MainActor [weak self] in
                         self?.pollPasteboardIfNeeded()
                     }
                 }
-                timer.tolerance = 0.1
+                timer.tolerance = 0.35
                 RunLoop.main.add(timer, forMode: .common)
                 pasteboardTimer = timer
             }
