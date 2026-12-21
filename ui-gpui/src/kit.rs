@@ -88,6 +88,9 @@ pub fn act(id: &str, a: Action) -> Button {
         .on_click(move |_, _, _| dispatch(a))
 }
 pub struct Kit {
+    rails: std::cell::RefCell<
+        std::collections::HashMap<String, Rc<std::cell::RefCell<crate::motion::Rail>>>,
+    >,
     pub motion: std::cell::RefCell<crate::motion::Motion>,
     now: std::time::Instant,
     pub ink: Rgba,
@@ -147,6 +150,7 @@ impl Kit {
         }
         .map(rgb);
         Self {
+            rails: Default::default(),
             motion: Default::default(),
             now: std::time::Instant::now(),
             ink,
@@ -234,17 +238,19 @@ impl Kit {
             .h(ui(38.))
             .px(ui(14.))
             .rounded_full()
-            .bg(crate::motion::mix(
-                if tab { self.face } else { self.pad },
-                self.ink,
-                t,
-            ))
+            .when_else(
+                tab,
+                |d| self.thumb(d, "panel-tabs", t, self.ink, self.shadow(true)),
+                |d| {
+                    d.bg(crate::motion::mix(self.pad, self.ink, t))
+                        .shadow(self.shadow(active))
+                },
+            )
             .text_color(crate::motion::mix(
                 if tab { self.sub } else { self.ink },
                 self.bg,
                 t,
-            ))
-            .shadow(self.shadow(active));
+            ));
         if !symbol.is_empty() {
             b = b.child(icon(symbol, 17.).text_color(fg))
         }
@@ -253,22 +259,62 @@ impl Kit {
         }
         b
     }
-    #[track_caller]
-    pub fn segment(&self, id: &str, a: Action, on: bool) -> Button {
-        let t = self.selection(id, on);
-        act(id, a)
+    // Paint once behind the labels. Each group is scoped to this render and window.
+    pub fn thumb(
+        &self,
+        button: Button,
+        group: &str,
+        t: f32,
+        color: Rgba,
+        shadows: Vec<BoxShadow>,
+    ) -> Button {
+        let rail = self
+            .rails
+            .borrow_mut()
+            .entry(group.to_owned())
+            .or_default()
+            .clone();
+        let measure = rail.clone();
+        let radius = match group {
+            "endpoints" => Some(12.),
+            "peers" => Some(13.),
+            _ => None,
+        };
+        button.relative().child(
+            canvas(
+                move |bounds, _, _| measure.borrow_mut().measure(bounds, t),
+                move |_, _, window, _| {
+                    let Some((bounds, alpha)) = rail.borrow_mut().thumb() else {
+                        return;
+                    };
+                    let r = radius.map_or(bounds.size.height * 0.5, |r| {
+                        px(r * crate::layout::scale(window))
+                    });
+                    let corners = Corners::all(r);
+                    window.paint_drop_shadows(bounds, corners, &shadows);
+                    window.paint_quad(fill(bounds, color.opacity(alpha)).corner_radii(corners));
+                    window.paint_inset_shadows(bounds, corners, &shadows);
+                },
+            )
+            .absolute()
+            .inset_0()
+            .size_full(),
+        )
+    }
+
+    pub fn segment(&self, group: &str, id: &str, a: Action, on: bool) -> Button {
+        let t = self.selection(&format!("{group}/{id}"), on);
+        let button = act(id, a)
             .flex_1()
             .h_full()
             .rounded_full()
-            .text_color(crate::motion::mix(self.sub, self.ink, t))
-            .bg(self.face.opacity(t))
-            .when(on, |s| {
-                s.shadow(if self.m.soft {
-                    self.shadow(false)
-                } else {
-                    vec![shade(1., 4., 0x181e2c1c)]
-                })
-            })
+            .text_color(crate::motion::mix(self.sub, self.ink, t));
+        let shadows = if self.m.soft {
+            self.shadow(false)
+        } else {
+            vec![shade(1., 4., 0x181e2c1c)]
+        };
+        self.thumb(button, group, t, self.face, shadows)
     }
     pub fn slider(
         &self,

@@ -83,6 +83,7 @@ impl Kit {
             .h(ui(34.))
             .children(["关", "开"].into_iter().enumerate().map(|(i, label)| {
                 self.segment(
+                    op,
                     &format!("{op}{i}"),
                     Device(Op::Setting(key, op, i as u32)),
                     on == (i == 1),
@@ -117,6 +118,7 @@ impl Kit {
                         .enumerate()
                         .map(|(i, label)| {
                             self.segment(
+                                "backend",
                                 label,
                                 Device(Op::Setting(key, "backend", i as u32)),
                                 mode == i,

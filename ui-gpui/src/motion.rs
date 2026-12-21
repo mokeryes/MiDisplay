@@ -57,9 +57,63 @@ pub fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
     }
 }
 
+use gpui::{Bounds, Pixels, point, px, size};
+
+// All members measure in prepaint before any member paints. Blending their
+// current bounds keeps the thumb attached even during scrolling or resizing.
+#[derive(Default)]
+pub struct Rail {
+    geometry: [f32; 4],
+    weight: f32,
+    painted: bool,
+}
+
+impl Rail {
+    pub fn measure(&mut self, bounds: Bounds<Pixels>, weight: f32) {
+        if weight <= 0. {
+            return;
+        }
+        let values = [
+            bounds.origin.x,
+            bounds.origin.y,
+            bounds.size.width,
+            bounds.size.height,
+        ];
+        self.weight += weight;
+        for (sum, value) in self.geometry.iter_mut().zip(values) {
+            *sum += f32::from(value) * weight;
+        }
+    }
+
+    pub fn thumb(&mut self) -> Option<(Bounds<Pixels>, f32)> {
+        if self.painted || self.weight <= 0. {
+            return None;
+        }
+        self.painted = true;
+        let [x, y, w, h] = self.geometry.map(|sum| px(sum / self.weight));
+        Some((Bounds::new(point(x, y), size(w, h)), self.weight.min(1.)))
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn one_thumb_travels_between_unequal_items() {
+        let mut rail = Rail::default();
+        rail.measure(
+            Bounds::new(point(px(12.), px(30.)), size(px(54.), px(36.))),
+            0.5,
+        );
+        rail.measure(
+            Bounds::new(point(px(144.), px(30.)), size(px(78.), px(36.))),
+            0.5,
+        );
+        let (bounds, opacity) = rail.thumb().unwrap();
+        assert_eq!(bounds.origin.x, px(78.));
+        assert_eq!(bounds.size.width, px(66.));
+        assert_eq!(opacity, 1.);
+        assert!(rail.thumb().is_none());
+    }
     #[test]
     fn transitions_reverse_settle_and_respect_reduced_motion() {
         let mut m = Motion::default();

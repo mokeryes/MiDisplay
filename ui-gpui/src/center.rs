@@ -133,13 +133,10 @@ impl Kit {
         let m = self.m;
         let s = m.screens[i];
         let height = if quick || m.soft { 40. } else { 38. };
-        if s.off || s.internal() || s.ports.contains(&None) || m.pending[i].is_some() {
+        if s.off || s.internal() || s.ports.contains(&None) {
             let mut r = row().h(ui(height)).justify_center();
             if s.off {
                 return r.child(txt("已软关闭", 13.));
-            }
-            if let Some(h) = m.pending[i] {
-                return r.child(txt(format!("正在切换到 {}", s.ports[h].unwrap_or("")), 12.));
             }
             if s.internal() && quick {
                 return r;
@@ -147,20 +144,23 @@ impl Kit {
             r = r.child(self.logo(s.host, 20.)).child(bold(s.port(), 13.));
             return r;
         }
+        let selected = m.pending[i].unwrap_or(s.host);
         let order = if m.reversed[i] { [0, 1] } else { [1, 0] };
         self.track()
             .h(ui(height))
             .children(order.into_iter().map(|h| {
                 self.segment(
+                    &format!("ports-{i}"),
                     &format!("input{i}-{h}"),
                     BeginInput(i, h, quick),
-                    h == s.host,
+                    h == selected,
                 )
                 .gap(ui(6.))
-                .child(
-                    self.logo(h, 20.)
-                        .text_color(if h == s.host { self.ink } else { self.sub }),
-                )
+                .child(self.logo(h, 20.).text_color(if h == selected {
+                    self.ink
+                } else {
+                    self.sub
+                }))
                 .child(
                     txt(s.ports[h].unwrap(), if quick { 13. } else { 12. })
                         .font_weight(FontWeight::MEDIUM),
@@ -482,7 +482,7 @@ impl Kit {
                 .h(ui(39.))
                 .w(ui(300.))
                 .children(["浅色", "深色"].iter().enumerate().map(|(h, t)| {
-                    self.segment(t, Dark(h == 1), m.dark == (h == 1))
+                    self.segment("theme", t, Dark(h == 1), m.dark == (h == 1))
                         .child(self.icon(if h == 0 { "sun" } else { "moon" }, 17.))
                         .child(txt(*t, 13.))
                 }));
@@ -566,8 +566,13 @@ impl Kit {
         let m = self.m;
         let filter = self.track().h(ui(38.)).my(ui(15.)).children(
             ["全部", DEV[0], DEV[1]].iter().enumerate().map(|(i, n)| {
-                self.segment(n, Filter((i + 2) % 3), m.peer.unwrap_or(2) == (i + 2) % 3)
-                    .child(txt(*n, 13.))
+                self.segment(
+                    "filter",
+                    n,
+                    Filter((i + 2) % 3),
+                    m.peer.unwrap_or(2) == (i + 2) % 3,
+                )
+                .child(txt(*n, 13.))
             }),
         );
         let mut list = self
@@ -1267,7 +1272,10 @@ impl Kit {
                     ["文件送达", "设备连接", "切换失败"]
                         .into_iter()
                         .enumerate()
-                        .map(|(j, n)| self.segment(n, Notice(j), j == m.notice).child(txt(n, 12.))),
+                        .map(|(j, n)| {
+                            self.segment("notice", n, Notice(j), j == m.notice)
+                                .child(txt(n, 12.))
+                        }),
                 ),
             )
             .child(
@@ -1634,9 +1642,8 @@ impl Kit {
                     .rounded_full()
                     .flex_none()
                     .h(ui(if i >= 8 { 39. } else { 42. }))
-                    .bg(self.ink.opacity(t))
+                    .map(|d| self.thumb(d, "sidebar", t, self.ink, vec![shade(1., 2., 0x0000000d)]))
                     .text_color(fg)
-                    .when(on, |d| d.shadow_sm())
                     .child(self.icon(sym, 19.).text_color(fg))
                     .child(txt(*n, 14.).font_weight(FontWeight::MEDIUM)),
             );

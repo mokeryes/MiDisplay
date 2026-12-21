@@ -310,7 +310,7 @@ impl Kit {
         if let Some(e) = active {
             let h = e.host as usize;
             devices = devices.child(
-                self.segment("connected-peer", Peer(h), self.m.peer == Some(h))
+                self.segment("peers", "connected-peer", Peer(h), self.m.peer == Some(h))
                     .rounded(ui(13.))
                     .child(self.logo(h, 28.))
                     .child(

@@ -550,9 +550,11 @@ impl Kit {
                 .child(self.logo(LOCAL, 20.))
                 .child(bold(model::HOSTS[LOCAL], 13.));
         }
-        if l.pending.get(&s.key).is_some_and(|r| r.op == "input") {
-            return base.child(txt("正在切换信号源…", 13.));
-        }
+        let pending = l
+            .pending
+            .get(&s.key)
+            .filter(|r| r.op == "input")
+            .map(|r| r.value);
         if s.ports.is_empty() {
             return base.child(
                 txt(
@@ -573,23 +575,28 @@ impl Kit {
                 .gap_0()
                 .size_full()
                 .children(s.ports.iter().map(|p| {
-                    let active = s.input == p.code;
-                    let action = if s.writable && !active {
+                    let active = pending.unwrap_or(s.input) == p.code;
+                    let action = if pending.is_none() && s.writable && !active {
                         Op::Input(s.key, p.code)
                     } else {
                         Op::Sync
                     };
-                    self.segment(&format!("in{}-{}", s.key, p.code), Device(action), active)
-                        .min_w(ui(if p.host >= 0 { 78. } else { 54. }))
-                        .gap(ui(6.))
-                        .when(p.host >= 0, |b| {
-                            b.child(self.logo(p.host as usize, 20.).text_color(if active {
-                                self.ink
-                            } else {
-                                self.sub
-                            }))
-                        })
-                        .child(txt(p.label.clone(), if quick { 13. } else { 12. }).truncate())
+                    self.segment(
+                        &format!("ports-{}", s.key),
+                        &format!("in{}-{}", s.key, p.code),
+                        Device(action),
+                        active,
+                    )
+                    .min_w(ui(if p.host >= 0 { 78. } else { 54. }))
+                    .gap(ui(6.))
+                    .when(p.host >= 0, |b| {
+                        b.child(self.logo(p.host as usize, 20.).text_color(if active {
+                            self.ink
+                        } else {
+                            self.sub
+                        }))
+                    })
+                    .child(txt(p.label.clone(), if quick { 13. } else { 12. }).truncate())
                 })),
         )
     }
@@ -640,7 +647,9 @@ impl Kit {
         }
     }
     fn live_status(&self, l: &State) -> Div {
-        let label = if l.snapshot.overflow {
+        let label = if l.pending.values().any(|r| r.op == "input") {
+            "正在切换信号源…"
+        } else if l.snapshot.overflow {
             "仅显示前 16 块屏幕"
         } else {
             l.error
@@ -664,6 +673,7 @@ impl Kit {
         };
         let top = self.track().h(ui(42.)).children((0..2).map(|h| {
             self.segment(
+                "hosts",
                 &format!("host{h}"),
                 Device(Op::Host(h)),
                 (h != LOCAL) == l.remote,

@@ -121,6 +121,7 @@ impl Kit {
                     .child(txt(format!("{} · {}", s.name, p.label), 14.).text_color(self.sub))
                     .child(self.track().h(ui(42.)).children((0..2).map(|h| {
                         self.segment(
+                            "mapping",
                             model::HOSTS[h],
                             set(if h == 0 { "win" } else { "mac" }, code),
                             p.host == h as i32,
@@ -168,7 +169,7 @@ impl Kit {
                             .w(ui(232.))
                             .h(ui(36.))
                             .children(items.iter().enumerate().map(|(j, name)| {
-                                self.segment(name, set(op, j as u32), active == j as i32)
+                                self.segment(op, name, set(op, j as u32), active == j as i32)
                                     .child(txt(*name, 13.))
                             })),
                     ),
@@ -217,10 +218,13 @@ impl Kit {
                         .w(ui(128.))
                         .h(ui(34.))
                         .child(
-                            self.segment("sync-off", set("sync", 0), !d.sync)
+                            self.segment("sync", "sync-off", set("sync", 0), !d.sync)
                                 .child("关"),
                         )
-                        .child(self.segment("sync-on", set("sync", 1), d.sync).child("开")),
+                        .child(
+                            self.segment("sync", "sync-on", set("sync", 1), d.sync)
+                                .child("开"),
+                        ),
                 ),
             );
         }

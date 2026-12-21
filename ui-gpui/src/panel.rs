@@ -130,7 +130,7 @@ impl Kit {
             .into_iter()
             .filter(|x| x.ports[m.host].is_some() && x.id != s.id);
         let top = self.track().h(ui(42.)).children((0..2).map(|h| {
-            self.segment(&format!("host{h}"), Host(h), m.host == h)
+            self.segment("hosts", &format!("host{h}"), Host(h), m.host == h)
                 .child(
                     self.logo(h, 32.)
                         .text_color(if m.host == h { self.ink } else { self.sub }),
@@ -198,7 +198,7 @@ impl Kit {
             .rounded(ui(16.))
             .h(ui(62.))
             .children((0..2).map(|h| {
-                self.segment(DEV[h], Peer(h), self.m.peer == Some(h))
+                self.segment("peers", DEV[h], Peer(h), self.m.peer == Some(h))
                     .rounded(ui(13.))
                     .child(self.logo(h, 28.))
                     .child(
@@ -521,7 +521,7 @@ impl Kit {
                         .into_iter()
                         .enumerate()
                         .map(|(i, n)| {
-                            self.segment(n, Mic(i), i == mic)
+                            self.segment("mic", n, Mic(i), i == mic)
                                 .child(self.icon(if i == 0 { "sound" } else { "mic" }, 16.))
                                 .child(bold(n, 13.))
                         }),
@@ -672,7 +672,7 @@ impl Kit {
                     d.child(act("prev", First(start.saturating_sub(1))).child("‹"))
                 })
                 .children((start..(start + 4).min(names.len())).map(|i| {
-                    self.segment(&format!("endpoint-{i}"), Endpoint(i), ep == i)
+                    self.segment("endpoints", &format!("endpoint-{i}"), Endpoint(i), ep == i)
                         .min_w_0()
                         .flex_col()
                         .gap_0()
