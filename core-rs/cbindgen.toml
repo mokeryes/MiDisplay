@@ -48,6 +48,8 @@ include = [
     "MdCoreSnapshotHeader",
     "MdCoreSnapshotPod",
     "MdIntent",
+    "MdV2Record",
+    "MdV2Batch",
 ]
 exclude = [
     "MachTimebaseInfo",
