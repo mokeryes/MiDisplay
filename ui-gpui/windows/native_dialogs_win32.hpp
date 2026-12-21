@@ -135,6 +135,7 @@ struct HotkeyDialogContext
     HWND dlg{ nullptr };
     uint32_t modMask{ 0u };
     uint32_t vk{ 0u };
+    bool allowF13ToF24{ true };
     bool captured{ false };
 };
 
@@ -364,11 +365,18 @@ inline LRESULT CALLBACK HotkeyKeyboardHookProc(int code, WPARAM wParam, LPARAM l
                 if (GetAsyncKeyState(VK_SHIFT) & 0x8000) mods |= MOD_SHIFT;
                 if ((GetAsyncKeyState(VK_LWIN) & 0x8000) || (GetAsyncKeyState(VK_RWIN) & 0x8000)) mods |= MOD_WIN;
 
-                bool const isFunctionKey = (vk >= VK_F1 && vk <= VK_F24);
+                bool const isFunctionKey = g_activeHotkeyCtx->allowF13ToF24
+                    ? (vk >= VK_F1 && vk <= VK_F24)
+                    : (vk >= VK_F1 && vk <= VK_F12);
                 bool const hasPrimaryMod = (mods & (MOD_CONTROL | MOD_ALT | MOD_WIN)) != 0u;
                 if (!hasPrimaryMod && !isFunctionKey)
                 {
-                    SetDlgItemTextW(g_activeHotkeyCtx->dlg, kCtrlHotkeyDisplay, L"请至少按住 Ctrl / Alt / Win 组合键，或使用 F1–F24");
+                    SetDlgItemTextW(
+                        g_activeHotkeyCtx->dlg,
+                        kCtrlHotkeyDisplay,
+                        g_activeHotkeyCtx->allowF13ToF24
+                            ? L"请至少按住 Ctrl / Alt / Win 组合键，或使用 F1–F24"
+                            : L"请至少按住 Ctrl / Alt / Win 组合键，或使用 F1–F12");
                     return 1;
                 }
                 g_activeHotkeyCtx->modMask = mods;
@@ -551,7 +559,10 @@ inline DualFieldResult ShowDualFieldPrompt(HWND owner, const DualFieldRequest& r
 }
 
 // Native Win32 modal hotkey capture dialog: captures key + modifiers, Esc cancels, returns "<win32ModMask>:<vk>".
-inline HotkeyCaptureResult ShowHotkeyCaptureDialog(HWND owner, std::wstring_view title)
+inline HotkeyCaptureResult ShowHotkeyCaptureDialog(
+    HWND owner,
+    std::wstring_view title,
+    bool allowF13ToF24 = true)
 {
     HotkeyCaptureResult result{};
     std::vector<uint8_t> mem;
@@ -590,6 +601,7 @@ inline HotkeyCaptureResult ShowHotkeyCaptureDialog(HWND owner, std::wstring_view
         L"取消");
 
     detail::HotkeyDialogContext ctx{};
+    ctx.allowF13ToF24 = allowF13ToF24;
     INT_PTR const ret = DialogBoxIndirectParamW(
         GetModuleHandleW(nullptr),
         reinterpret_cast<LPCDLGTEMPLATEW>(mem.data()),

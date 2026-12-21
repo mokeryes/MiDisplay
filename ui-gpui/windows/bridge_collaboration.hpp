@@ -1234,7 +1234,7 @@ public:
             if (op == "choose") return backend.ChooseDefaultDirectory(cmd.text) ? "ok" : "denied";
             break;
         case EntryGroup::Clipboard:
-            if (op == "copy") return backend.CopyClipboardHistory(b.historyId) ? "copied" : "denied";
+            if (op == "copy") return backend.CopyClipboardHistory(b.historyId) ? "ok" : "denied";
             break;
         case EntryGroup::Transfer:
             if (op == "pause") return backend.PauseTransfer(b.originalId) ? "ok" : "denied";

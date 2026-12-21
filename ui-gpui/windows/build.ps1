@@ -159,6 +159,25 @@ try {
         }
     }
 
+    # CRT /MD invariant: refuse static CRT (+crt-static) so midisplay_gpui.lib never
+    # mixes /MT with MiDisplayUI.exe's /MD runtime libraries.
+    $targetEnvKey = "CARGO_TARGET_$($target.ToUpperInvariant().Replace('-', '_'))_RUSTFLAGS"
+    $rustflagsCandidates = [System.Collections.Generic.List[string]]::new()
+    $rustflagsCandidates.Add('RUSTFLAGS')
+    $rustflagsCandidates.Add('CARGO_ENCODED_RUSTFLAGS')
+    $rustflagsCandidates.Add($targetEnvKey)
+    foreach ($envItem in Get-ChildItem -Path Env: -ErrorAction SilentlyContinue) {
+        if ($envItem.Name -like 'CARGO_TARGET_*_RUSTFLAGS' -and -not $rustflagsCandidates.Contains($envItem.Name)) {
+            $rustflagsCandidates.Add($envItem.Name)
+        }
+    }
+    foreach ($varName in $rustflagsCandidates) {
+        $value = [Environment]::GetEnvironmentVariable($varName, 'Process')
+        if (-not [string]::IsNullOrWhiteSpace($value) -and $value -match '\+crt-static') {
+            throw "Forbidden +crt-static detected in $varName='$value'. MiDisplay Windows builds require dynamic CRT (/MD); remove +crt-static and retry."
+        }
+    }
+
     # Resolve pinned Rust 1.100.1 toolchain if installed via rustup; otherwise rely on ui-gpui/rust-toolchain.toml.
     $rustupCmd = Get-Command rustup.exe -ErrorAction SilentlyContinue
     $hasPinnedToolchain = $false
