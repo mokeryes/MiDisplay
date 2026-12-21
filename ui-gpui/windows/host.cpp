@@ -5,8 +5,10 @@
 #include "../probe.h"
 #include "snapshot.hpp"
 #ifdef MIDISPLAY_GPUI_G3
-#include "g3_ui.hpp"
+#include "ipc_protocol.hpp"
+#include "native_dialogs_win32.hpp"
 #include <deque>
+#include <optional>
 #endif
 #include <algorithm>
 #include <cmath>
@@ -24,9 +26,15 @@ namespace
 constexpr UINT Publish = WM_APP + 200, Configure = Publish + 1, Group = Publish + 2;
 constexpr UINT Finish = Publish + 3, Edges = Publish + 4;
 #ifdef MIDISPLAY_GPUI_G3
-G3::Adapter adapter;
-std::deque<G3::Request> requests;
-constexpr UINT Submit = WM_APP+231;
+std::deque<std::string> pendingJsonCommands;
+struct PendingRenamePrompt
+{
+    uint32_t screenKey{ 0u };
+    std::string currentName;
+};
+std::optional<PendingRenamePrompt> pendingRenamePrompt;
+constexpr UINT SubmitJson = WM_APP + 231;
+constexpr UINT OpenRenamePrompt = WM_APP + 232;
 #endif
 HWND endpoint{}, peer{}, foreground{};
 DWORD peerPid{};
@@ -286,11 +294,57 @@ LRESULT CALLBACK receive(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
     else
     {
 #ifdef MIDISPLAY_GPUI_G3
-        if (msg == Submit) {
-            if (requests.empty()) return 0;
-            auto request=requests.front();
-            requests.pop_front();
-            if (matches(peer,peerPid)) adapter.submit(request,hwnd,peer);
+        if (msg == SubmitJson)
+        {
+            if (pendingJsonCommands.empty())
+                return 0;
+            std::string payload = std::move(pendingJsonCommands.front());
+            pendingJsonCommands.pop_front();
+            if (matches(peer, peerPid) && !payload.empty() &&
+                payload.size() <= MiDisplay::GpuiIpc::kMaxGpuiCommandJsonBytes)
+            {
+                COPYDATASTRUCT packet{
+                    GpuiCommandJsonId,
+                    static_cast<DWORD>(payload.size()),
+                    payload.data()
+                };
+                DWORD_PTR ok{};
+                SendMessageTimeoutW(
+                    peer,
+                    WM_COPYDATA,
+                    reinterpret_cast<WPARAM>(hwnd),
+                    reinterpret_cast<LPARAM>(&packet),
+                    SMTO_ABORTIFHUNG,
+                    1200,
+                    &ok);
+            }
+            if (!pendingJsonCommands.empty())
+            {
+                PostMessageW(hwnd, SubmitJson, 0, 0);
+            }
+            return 0;
+        }
+        if (msg == OpenRenamePrompt)
+        {
+            if (!pendingRenamePrompt.has_value())
+                return 0;
+            auto reqInfo = std::move(*pendingRenamePrompt);
+            pendingRenamePrompt.reset();
+            MiDisplay::Win32Dialogs::PromptRequest promptReq{};
+            promptReq.kind = MiDisplay::Win32Dialogs::PromptKind::Text;
+            promptReq.title = L"重命名显示器";
+            promptReq.message = L"请输入新的显示器名称：";
+            promptReq.initialValue = MiDisplay::Win32Dialogs::Utf8ToWide(reqInfo.currentName);
+            promptReq.maxChars = 64u;
+            auto res = MiDisplay::Win32Dialogs::ShowNativePrompt(nullptr, promptReq);
+            if (res.confirmed && !res.utf8Value.empty())
+            {
+                const size_t clamped = (std::min)(res.utf8Value.size(), size_t(64u));
+                md_name(
+                    reqInfo.screenKey,
+                    reinterpret_cast<const uint8_t*>(res.utf8Value.data()),
+                    clamped);
+            }
             return 0;
         }
 #endif
@@ -317,12 +371,21 @@ LRESULT CALLBACK receive(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
             auto data = reinterpret_cast<const COPYDATASTRUCT *>(l);
             if (!data || sender != peer || !matches(sender, peerPid))
                 return FALSE;
+#ifdef MIDISPLAY_GPUI_G3
+            if (data->dwData != GpuiSnapshotJsonId ||
+                data->lpData == nullptr ||
+                data->cbData == 0 ||
+                data->cbData > kMaxGpuiSnapshotJsonBytes)
+            {
+                return FALSE;
+            }
+            return md_live_snapshot(
+                static_cast<const uint8_t *>(data->lpData),
+                static_cast<uintptr_t>(data->cbData)) ? TRUE : FALSE;
+#else
             auto value = brightness(data->dwData, data->lpData, data->cbData);
             if (!value)
                 return FALSE;
-#ifdef MIDISPLAY_GPUI_G3
-            return adapter.update(data->lpData);
-#else
             light = *value;
             return PostMessageW(hwnd, StateChanged, 0, 0);
 #endif
@@ -415,15 +478,27 @@ LRESULT CALLBACK receive(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
 void events(uint32_t code, uintptr_t raw, uint32_t value)
 {
 #ifdef MIDISPLAY_GPUI_G3
-    if (code == 121 && raw && value==sizeof(G3::Request)) {
-        if (requests.size() >= 64) return;
-        G3::Request r{};
-        std::memcpy(&r,reinterpret_cast<const void*>(raw),sizeof r);
-        requests.push_back(r);
-        if(!PostMessageW(endpoint, Submit, 0,0)) requests.pop_back();
+    if (code == 120 && raw && value > 0 && value <= MiDisplay::GpuiIpc::kMaxGpuiCommandJsonBytes)
+    {
+        if (pendingJsonCommands.size() >= MiDisplay::GpuiIpc::kMaxPendingCommandQueue)
+        {
+            pendingJsonCommands.pop_front();
+        }
+        pendingJsonCommands.emplace_back(reinterpret_cast<const char *>(raw), value);
+        PostMessageW(endpoint, SubmitJson, 0, 0);
         return;
     }
-    if(code==101&&matches(peer,peerPid))PostMessageW(peer,UINT(Command::Exit),reinterpret_cast<WPARAM>(endpoint),0);
+    if (code == 109 && raw)
+    {
+        pendingRenamePrompt = PendingRenamePrompt{
+            value,
+            std::string(reinterpret_cast<const char *>(raw))
+        };
+        PostMessageW(endpoint, OpenRenamePrompt, 0, 0);
+        return;
+    }
+    if (code == 101 && matches(peer, peerPid))
+        PostMessageW(peer, UINT(Command::Exit), reinterpret_cast<WPARAM>(endpoint), 0);
 #endif
     if (code == 100)
     {

@@ -14,6 +14,10 @@ try {
     if ($LASTEXITCODE) { throw 'Snapshot test compilation failed' }
     & "$dir/test.exe"
     if ($LASTEXITCODE) { throw 'Snapshot tests failed' }
+    & cl.exe @flags "/Iwindows" windows/tests/bridge_protocol_tests.cpp "/Fo$dir/bridge_protocol_tests.obj" "/Fe$dir/bridge_protocol_tests.exe"
+    if ($LASTEXITCODE) { throw 'Bridge protocol test compilation failed' }
+    & "$dir/bridge_protocol_tests.exe"
+    if ($LASTEXITCODE) { throw 'Bridge protocol tests failed' }
     # Ask rustc for the system link inputs of this exact graph, including GPUI.
     $log = "$dir/rustc.txt"
     $messages = "$dir/cargo.jsonl"
