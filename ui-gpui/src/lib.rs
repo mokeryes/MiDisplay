@@ -9,6 +9,7 @@ mod kit;
 mod layout;
 mod live;
 mod model;
+mod motion;
 mod panel;
 mod scene;
 use model::{Action, Model};
@@ -143,8 +144,8 @@ fn options(role: u32, display: &dyn PlatformDisplay) -> WindowOptions {
         PANEL => Bounds::centered_at(
             safe.center(),
             size(
-                px(388. * factor).min(safe.size.width),
-                px(620. * factor).min(safe.size.height),
+                px(layout::PANEL_WIDTH * factor).min(safe.size.width),
+                px(layout::PANEL_HEIGHT * factor).min(safe.size.height),
             ),
         ),
         _ => Bounds::centered_at(
@@ -612,7 +613,12 @@ pub extern "C" fn md_run(callback: Event) {
                                     "MiDisplay · GPUI G2"
                                 });
                             }
-                            cx.new(|_| Surface { role, index, model })
+                            cx.new(|_| Surface {
+                                role,
+                                index,
+                                model,
+                                motion: Default::default(),
+                            })
                         })
                         .await;
                     match result {

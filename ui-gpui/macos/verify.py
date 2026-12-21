@@ -42,7 +42,7 @@ with tempfile.TemporaryDirectory(dir=out) as temp:
         width, height = struct.unpack(">II", path.read_bytes()[16:24])
         if path.name.startswith("1-"):
             scale = float(re.search(r"window=1 .*?scale=([0-9.]+)", run.stderr)[1])
-            assert (width, height) == (388 * scale, 620 * scale)
+            assert (width, height) == (348 * scale, 556 * scale)
         print(path.name, width, height)
         path.replace(captures / path.name)
 

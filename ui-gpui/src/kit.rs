@@ -87,8 +87,9 @@ pub fn act(id: &str, a: Action) -> Button {
         .active(|s| s.opacity(0.56))
         .on_click(move |_, _, _| dispatch(a))
 }
-#[derive(Clone, Copy)]
 pub struct Kit {
+    pub motion: std::cell::RefCell<crate::motion::Motion>,
+    now: std::time::Instant,
     pub ink: Rgba,
     pub sub: Rgba,
     pub bg: Rgba,
@@ -146,6 +147,8 @@ impl Kit {
         }
         .map(rgb);
         Self {
+            motion: Default::default(),
+            now: std::time::Instant::now(),
             ink,
             sub,
             bg,
@@ -216,30 +219,51 @@ impl Kit {
             .bg(self.pad)
             .shadow(self.shadow(true))
     }
+    #[track_caller]
+    pub fn selection(&self, id: &str, on: bool) -> f32 {
+        self.motion
+            .borrow_mut()
+            .select(id, on, self.m.on(12), self.now)
+    }
+    #[track_caller]
     pub fn btn(&self, id: &str, a: Action, symbol: &str, label: &str, active: bool) -> Button {
+        let t = self.selection(id, active);
+        let tab = matches!(a, Action::Tab(_));
+        let fg = crate::motion::mix(self.ink, self.bg, t);
         let mut b = act(id, a)
             .h(ui(38.))
             .px(ui(14.))
             .rounded_full()
-            .bg(if active { self.ink } else { self.pad })
-            .text_color(if active { self.bg } else { self.ink })
+            .bg(crate::motion::mix(
+                if tab { self.face } else { self.pad },
+                self.ink,
+                t,
+            ))
+            .text_color(crate::motion::mix(
+                if tab { self.sub } else { self.ink },
+                self.bg,
+                t,
+            ))
             .shadow(self.shadow(active));
         if !symbol.is_empty() {
-            b = b.child(icon(symbol, 17.).text_color(if active { self.bg } else { self.ink }))
+            b = b.child(icon(symbol, 17.).text_color(fg))
         }
         if !label.is_empty() {
             b = b.child(bold(label.to_owned(), 13.))
         }
         b
     }
+    #[track_caller]
     pub fn segment(&self, id: &str, a: Action, on: bool) -> Button {
+        let t = self.selection(id, on);
         act(id, a)
             .flex_1()
             .h_full()
             .rounded_full()
-            .text_color(if on { self.ink } else { self.sub })
+            .text_color(crate::motion::mix(self.sub, self.ink, t))
+            .bg(self.face.opacity(t))
             .when(on, |s| {
-                s.bg(self.face).shadow(if self.m.soft {
+                s.shadow(if self.m.soft {
                     self.shadow(false)
                 } else {
                     vec![shade(1., 4., 0x181e2c1c)]

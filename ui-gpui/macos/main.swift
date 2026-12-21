@@ -400,7 +400,7 @@ final class GPUIHost: NSObject {
     case 1:
       panel = win
       if let safe = win.screen?.visibleFrame {
-        win.setContentSize(NSSize(width: min(388, safe.width), height: min(620, safe.height - 4)))
+        win.setContentSize(NSSize(width: min(348, safe.width), height: min(556, safe.height - 4)))
       }
       if let button = status?.button, let anchor = button.window, let screen = anchor.screen {
         let r = anchor.convertToScreen(button.convert(button.bounds, to: nil))
@@ -633,7 +633,7 @@ final class GPUIHost: NSObject {
         outside()
         return
       }
-      check(panel?.contentView?.bounds.size == NSSize(width: 388, height: 620), "panel dimensions")
+      check(panel?.contentView?.bounds.size == NSSize(width: 348, height: 556), "panel dimensions")
       send(3)
     case 3:
       check(hud?.ignoresMouseEvents == true && hud?.isKeyWindow == false, "HUD passthrough")

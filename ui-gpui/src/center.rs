@@ -73,19 +73,22 @@ impl Kit {
         self.live_switch(&format!("toggle{i}"), on, Switch(i))
     }
     pub(crate) fn live_switch(&self, id: &str, on: bool, a: Action) -> Button {
+        let t = self.selection(id, on);
         act(id, a)
             .w(ui(39.))
             .h(ui(23.))
             .rounded_full()
             .p(ui(3.))
-            .bg(if on { self.ink } else { rgb(0xc7c9cf) })
-            .when(on, |s| s.justify_end())
-            .when(!on, |s| s.justify_start())
-            .child(div().size(ui(17.)).rounded_full().shadow_sm().bg(if on {
-                self.face
-            } else {
-                rgb(0xffffff)
-            }))
+            .bg(motion::mix(rgb(0xc7c9cf), self.ink, t))
+            .justify_start()
+            .child(
+                div()
+                    .ml(ui(t * 16.))
+                    .size(ui(17.))
+                    .rounded_full()
+                    .shadow_sm()
+                    .bg(motion::mix(rgb(0xffffff), self.face, t)),
+            )
     }
     fn setting(&self, i: usize, n: &str, sub: &str, b: bool) -> Div {
         self.item(73., b)
@@ -1621,6 +1624,8 @@ impl Kit {
                     .child(div().h(ui(1.)).bg(self.line).mb(ui(9.)).flex_none())
             }
             let on = m.page == i;
+            let t = self.selection(n, on);
+            let fg = motion::mix(self.ink, self.bg, t);
             nav = nav.child(
                 act(n, Page(i))
                     .justify_start()
@@ -1629,11 +1634,10 @@ impl Kit {
                     .rounded_full()
                     .flex_none()
                     .h(ui(if i >= 8 { 39. } else { 42. }))
-                    .when(on, |d| d.bg(self.ink).text_color(self.bg).shadow_sm())
-                    .child(
-                        self.icon(sym, 19.)
-                            .text_color(if on { self.bg } else { self.ink }),
-                    )
+                    .bg(self.ink.opacity(t))
+                    .text_color(fg)
+                    .when(on, |d| d.shadow_sm())
+                    .child(self.icon(sym, 19.).text_color(fg))
                     .child(txt(*n, 14.).font_weight(FontWeight::MEDIUM)),
             );
         }

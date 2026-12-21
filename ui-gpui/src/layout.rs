@@ -1,20 +1,19 @@
-// Shared design units are pixels on macOS and window-relative rems on Windows.
 use gpui::*;
-
-#[cfg(windows)]
+pub const PANEL_WIDTH: f32 = if cfg!(target_os = "macos") {
+    348.
+} else {
+    388.
+};
+pub const PANEL_HEIGHT: f32 = if cfg!(target_os = "macos") {
+    556.
+} else {
+    620.
+};
 pub fn ui(value: f32) -> Rems {
     rems(value / 16.)
 }
-
-#[cfg(not(windows))]
-pub use gpui::px as ui;
-
 pub fn scale(window: &Window) -> f32 {
-    if cfg!(windows) {
-        f32::from(window.rem_size()) / 16.
-    } else {
-        1.
-    }
+    f32::from(window.rem_size()) / 16.
 }
 
 // Allow room for the taskbar, title bar and desktop. Below the readability
@@ -25,11 +24,10 @@ pub extern "C" fn md_layout_scale(width: f32, height: f32) -> f32 {
     (width / 1480.).min(height / 840.).clamp(0.8, 1.)
 }
 
-#[cfg(windows)]
 pub fn fit(role: u32, viewport: Size<Pixels>) -> f32 {
     let width = f32::from(viewport.width);
     match role {
-        crate::CENTER => (width / 1110.).clamp(0.75, 1.),
+        crate::CENTER if cfg!(windows) => (width / 1110.).clamp(0.75, 1.),
         crate::PANEL => (width / 388.).clamp(0.75, 1.),
         _ => 1.,
     }

@@ -6,7 +6,48 @@ use super::{
 use crate::layout::ui;
 pub const CORNER_RADIUS: f32 = 31.;
 
+struct TopologyTip(&'static str);
+impl Render for TopologyTip {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+        txt(self.0, 13.)
+            .px(ui(10.))
+            .py(ui(6.))
+            .rounded(ui(9.))
+            .bg(rgb(0x28292d))
+            .text_color(rgb(0xffffff))
+    }
+}
+
 impl Kit {
+    fn topology_button(&self) -> Button {
+        let target = live::rebuild_target();
+        let hint = if target.is_some() {
+            "重建显示拓扑"
+        } else {
+            "重建显示拓扑 · 当前不可用"
+        };
+        let button = if let Some(key) = target {
+            act(
+                "rebuild-topology",
+                Device(live::Op::Setting(key, "rebuild", 0)),
+            )
+        } else {
+            row()
+                .id("rebuild-topology")
+                .justify_center()
+                .cursor_default()
+        };
+        button
+            .size(ui(40.))
+            .flex_none()
+            .rounded_full()
+            .bg(self.face)
+            .shadow_sm()
+            .child(self.icon("topology", 20.))
+            .when(target.is_none(), |d| d.opacity(0.45))
+            .tooltip(move |_, cx| cx.new(|_| TopologyTip(hint)).into())
+    }
+
     pub fn monitor(&self, s: Screen, w: f32) -> Div {
         let i = if w == 122. {
             6
@@ -388,14 +429,15 @@ impl Kit {
                 && !m.cut(m.endpoint + 2)
                 && m.raw(m.endpoint + 2) > 0
                 && (m.mic == 1 || (!muted && value > 0));
-            let fg = if on { self.bg } else { self.ink };
+            let t = self.selection(&format!("dial-host-{i}"), on);
+            let fg = motion::mix(self.ink, self.bg, t);
             return button
                 .flex_1()
                 .h_full()
                 .px(ui(10.))
                 .gap(ui(8.))
                 .text_color(fg)
-                .bg(if on { self.ink } else { self.pad })
+                .bg(motion::mix(self.pad, self.ink, t))
                 .when(on, |d| d.child(self.signal(fg)))
                 .when(!on, |d| d.child(self.icon("silent", 18.)))
                 .child(self.logo(i, 24.).text_color(fg))
@@ -530,11 +572,13 @@ impl Kit {
                     .bg(self.pad)
                     .child(txt("离线", 12.).text_color(self.sub));
             }
-            act(&format!("route{i}-{h}"), Route(i, h))
+            let id = format!("route{i}-{h}");
+            let t = self.selection(&id, on);
+            act(&id, Route(i, h))
                 .flex_1()
                 .rounded(ui(13.))
                 .h_full()
-                .bg(if on { self.ink } else { self.pad })
+                .bg(motion::mix(self.pad, self.ink, t))
                 .text_color(if on { self.bg } else { self.sub })
                 .shadow(self.shadow(on))
                 .relative()
@@ -807,7 +851,6 @@ impl Kit {
                         self.btn(name, Tab(i), sym, name, m.tab == i)
                             .flex_1()
                             .h_full()
-                            .when(m.tab != i, |d| d.bg(self.face).text_color(self.sub))
                     }),
             );
         let page = match m.tab {
@@ -848,11 +891,16 @@ impl Kit {
                     .flex_none()
                     .justify_between()
                     .child(
-                        self.btn("settings", Action::Window(CENTER), "settings", "", false)
-                            .bg(self.face)
-                            .size(ui(40.))
-                            .p_0()
-                            .shadow_sm(),
+                        row()
+                            .gap(ui(8.))
+                            .child(
+                                self.btn("settings", Action::Window(CENTER), "settings", "", false)
+                                    .bg(self.face)
+                                    .size(ui(40.))
+                                    .p_0()
+                                    .shadow_sm(),
+                            )
+                            .child(self.topology_button()),
                     )
                     .child(
                         self.btn(

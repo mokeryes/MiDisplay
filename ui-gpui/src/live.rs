@@ -479,6 +479,19 @@ pub fn command(op: Op, callback: Event, cx: &mut AsyncApp, m: &mut model::Model)
         }
     })
 }
+impl State {
+    fn rebuild_target(&self) -> Option<u32> {
+        self.snapshot
+            .displays
+            .iter()
+            .filter(|d| d.detail.rebuild && d.physical())
+            .max_by_key(|d| (d.key == self.selected, !d.builtin))
+            .map(|d| d.key)
+    }
+}
+pub fn rebuild_target() -> Option<u32> {
+    with(State::rebuild_target).flatten()
+}
 pub fn selected_name() -> Option<(String, u32)> {
     with(|l| l.screen(l.selected).map(|s| (s.name.clone(), s.key))).flatten()
 }
@@ -1159,6 +1172,16 @@ mod tests {
                 .collect(),
             ..Default::default()
         }
+    }
+    #[test]
+    fn topology_shortcut_requires_a_capable_physical_screen() {
+        let mut state = State::default();
+        state.apply(snapshot(2));
+        assert_eq!(state.rebuild_target(), None);
+        state.snapshot.displays[1].detail.rebuild = true;
+        assert_eq!(state.rebuild_target(), Some(2));
+        state.snapshot.displays[1].detail.kind = "offline".into();
+        assert_eq!(state.rebuild_target(), None);
     }
     #[test]
     fn placeholder_mode_is_not_a_resolution() {

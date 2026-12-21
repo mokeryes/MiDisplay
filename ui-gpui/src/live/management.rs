@@ -18,7 +18,7 @@ pub(super) struct Detail {
     pub sync: bool,
     pub multi: bool,
     swap: bool,
-    rebuild: bool,
+    pub(super) rebuild: bool,
     pub phase: String,
 }
 

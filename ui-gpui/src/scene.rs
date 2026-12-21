@@ -5,15 +5,16 @@ pub struct Surface {
     pub role: u32,
     pub index: usize,
     pub model: Model,
+    pub motion: motion::Motion,
 }
 impl Render for Surface {
     fn render(&mut self, w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         if *TRACE {
             eprintln!("profile render role={}", self.role);
         }
-        #[cfg(windows)]
         w.set_rem_size(px(16. * layout::fit(self.role, w.viewport_size())));
-        let k = Kit::new(self.model);
+        let mut k = Kit::new(self.model);
+        *k.motion.get_mut() = std::mem::take(&mut self.motion);
         let root = col()
             .font_family("Noto Sans SC")
             .size_full()
@@ -21,7 +22,7 @@ impl Render for Surface {
             .text_size(px(14.))
             .line_height(px(20.));
 
-        match self.role {
+        let view = match self.role {
             PANEL => k
                 .panel()
                 .children(live::confirm(&k))
@@ -51,6 +52,11 @@ impl Render for Surface {
                 .font_family("Noto Sans SC")
                 .into_any_element(),
             _ => root.into_any_element(),
+        };
+        self.motion = k.motion.into_inner();
+        if self.motion.finish() {
+            w.request_animation_frame();
         }
+        view
     }
 }
