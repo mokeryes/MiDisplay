@@ -13,9 +13,7 @@
 #include "ClipboardSyncProtocol.h"
 #include "PeerProtocol.h"
 
-#ifndef MIDISPLAY_DISABLE_RUST_CLIPBOARD_BRIDGE
 #include "RustClipboardFileBridge.h"
-#endif
 
 #include <algorithm>
 #include <cstdint>

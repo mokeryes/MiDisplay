@@ -146,6 +146,9 @@ foreach ($envName in @('LIB', 'LIBPATH')) {
 }
 
 if (-not $SkipRustCore) {
+    if ($Configuration -eq "Debug") {
+        throw "midisplay_core.lib 使用 Release /MD（_ITERATOR_DEBUG_LEVEL=0）构建，与 Debug|x64（/MDd，_ITERATOR_DEBUG_LEVEL=2）链接会触发 LNK2038。请改用 -Configuration Release，或仅在单独调试且自行处理 CRT 匹配后传 -SkipRustCore。"
+    }
     Write-Host "构建 Rust core（默认 features=bundled-aec3,bundled-opus，CRT=/MD）..."
     $global:LASTEXITCODE = 0
     & (Join-Path $PSScriptRoot "..\scripts\build-rust-core-windows.ps1")

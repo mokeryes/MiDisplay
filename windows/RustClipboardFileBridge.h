@@ -40,6 +40,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -294,8 +295,9 @@ namespace ClipboardAndFileSync
         RustClipboardFileBridge& operator=(RustClipboardFileBridge const&) = delete;
 
         RustClipboardFileBridge(RustClipboardFileBridge&& other) noexcept
-            : m_handle(other.m_handle)
         {
+            std::lock_guard<std::mutex> lock(other.m_mutex);
+            m_handle = other.m_handle;
             other.m_handle = nullptr;
         }
 
@@ -303,7 +305,8 @@ namespace ClipboardAndFileSync
         {
             if (this != &other)
             {
-                Shutdown();
+                std::scoped_lock lock(m_mutex, other.m_mutex);
+                ShutdownLocked();
                 m_handle = other.m_handle;
                 other.m_handle = nullptr;
             }
@@ -338,7 +341,8 @@ namespace ClipboardAndFileSync
             std::string const& osTag = "windows",
             bool v3Enabled = true) noexcept
         {
-            Shutdown();
+            std::lock_guard<std::mutex> lock(m_mutex);
+            ShutdownLocked();
 
             MdCoreConfig cfg{};
             cfg.abi_version = MD_CORE_ABI_VERSION;
@@ -373,31 +377,39 @@ namespace ClipboardAndFileSync
 
         void Shutdown() noexcept
         {
-            if (m_handle != nullptr)
-            {
-                (void)md_core_shutdown(m_handle);
-                md_core_destroy(m_handle);
-                m_handle = nullptr;
-            }
+            std::lock_guard<std::mutex> lock(m_mutex);
+            ShutdownLocked();
         }
 
-        bool IsInitialized() const noexcept { return m_handle != nullptr; }
-        MdCoreRuntime* RawHandle() const noexcept { return m_handle; }
+        bool IsInitialized() const noexcept
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            return m_handle != nullptr;
+        }
+
+        MdCoreRuntime* RawHandle() const noexcept
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            return m_handle;
+        }
 
         bool SetTransferEngineV3Enabled(bool enabled) noexcept
         {
+            std::lock_guard<std::mutex> lock(m_mutex);
             if (m_handle == nullptr) return false;
             return md_transfer_set_v3_enabled(m_handle, enabled ? 1u : 0u) == MD_OK;
         }
 
         bool IsTransferEngineV3Enabled() const noexcept
         {
+            std::lock_guard<std::mutex> lock(m_mutex);
             if (m_handle == nullptr) return false;
             return md_transfer_is_v3_enabled(m_handle) != 0u;
         }
 
         NegotiatedTransferProtocol NegotiateProtocol(uint64_t peerCapabilityFlags) const noexcept
         {
+            std::lock_guard<std::mutex> lock(m_mutex);
             if (m_handle == nullptr)
             {
                 return NegotiatedTransferProtocol::Unknown;
@@ -410,6 +422,7 @@ namespace ClipboardAndFileSync
 
         bool SetClipboardSyncEnabled(bool enabled) noexcept
         {
+            std::lock_guard<std::mutex> lock(m_mutex);
             if (m_handle == nullptr) return false;
             MdIntent intent{};
             intent.kind = static_cast<uint32_t>(MD_INTENT_CLIPBOARD_SET_ENABLED);
@@ -423,6 +436,7 @@ namespace ClipboardAndFileSync
 
         bool CancelTransfer(uint64_t transferId) noexcept
         {
+            std::lock_guard<std::mutex> lock(m_mutex);
             if (m_handle == nullptr) return false;
             MdIntent intent{};
             intent.kind = static_cast<uint32_t>(MD_INTENT_FILE_TRANSFER_CANCEL);
@@ -438,9 +452,11 @@ namespace ClipboardAndFileSync
             std::string_view reqJson,
             int64_t nowMonoUs) noexcept
         {
-            if (m_handle == nullptr || reqJson.empty()) return std::nullopt;
+            if (reqJson.empty()) return std::nullopt;
             try
             {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (m_handle == nullptr) return std::nullopt;
                 MdByteSliceGuard outGuard;
                 MdStatus const st = md_clipboard_observe_local_json(
                     m_handle,
@@ -505,9 +521,11 @@ namespace ClipboardAndFileSync
             std::string_view reqJson,
             int64_t nowMonoUs) noexcept
         {
-            if (m_handle == nullptr || reqJson.empty()) return std::nullopt;
+            if (reqJson.empty()) return std::nullopt;
             try
             {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (m_handle == nullptr) return std::nullopt;
                 MdByteSliceGuard outGuard;
                 MdStatus const st = md_clipboard_ingest_remote_json(
                     m_handle,
@@ -561,6 +579,7 @@ namespace ClipboardAndFileSync
 
         bool ClearRemoteFileIndex() noexcept
         {
+            std::lock_guard<std::mutex> lock(m_mutex);
             if (m_handle == nullptr) return false;
             return md_clipboard_clear_remote_file_index(m_handle) == MD_OK;
         }
@@ -569,9 +588,11 @@ namespace ClipboardAndFileSync
             std::string_view tokenHex,
             int64_t nowMonoUs) noexcept
         {
-            if (m_handle == nullptr || tokenHex.empty()) return std::nullopt;
+            if (tokenHex.empty()) return std::nullopt;
             try
             {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (m_handle == nullptr) return std::nullopt;
                 MdByteSliceGuard outGuard;
                 MdStatus const st = md_clipboard_validate_file_token(
                     m_handle,
@@ -595,9 +616,11 @@ namespace ClipboardAndFileSync
             std::string_view reqJson,
             int64_t nowMonoUs) noexcept
         {
-            if (m_handle == nullptr || reqJson.empty()) return std::nullopt;
+            if (reqJson.empty()) return std::nullopt;
             try
             {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (m_handle == nullptr) return std::nullopt;
                 MdByteSliceGuard outGuard;
                 MdStatus const st = md_drag_authorize_outbound_json(
                     m_handle,
@@ -621,9 +644,11 @@ namespace ClipboardAndFileSync
             std::string_view tokenHex,
             int64_t nowMonoUs) noexcept
         {
-            if (m_handle == nullptr || tokenHex.empty()) return std::nullopt;
+            if (tokenHex.empty()) return std::nullopt;
             try
             {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (m_handle == nullptr) return std::nullopt;
                 MdByteSliceGuard outGuard;
                 MdStatus const st = md_drag_validate_and_consume_token(
                     m_handle,
@@ -645,6 +670,7 @@ namespace ClipboardAndFileSync
 
         bool RevokeDrag(std::string_view dragId = {}) noexcept
         {
+            std::lock_guard<std::mutex> lock(m_mutex);
             if (m_handle == nullptr) return false;
             uint8_t const* ptr = dragId.empty()
                 ? nullptr
@@ -658,6 +684,7 @@ namespace ClipboardAndFileSync
             uint64_t transferredBytes,
             uint64_t totalBytes) noexcept
         {
+            std::lock_guard<std::mutex> lock(m_mutex);
             if (m_handle == nullptr) return false;
             return md_transfer_upsert_summary(
                 m_handle,
@@ -669,6 +696,7 @@ namespace ClipboardAndFileSync
 
         bool RemoveTransferSummary(uint64_t transferId) noexcept
         {
+            std::lock_guard<std::mutex> lock(m_mutex);
             if (m_handle == nullptr) return false;
             return md_transfer_remove_summary(m_handle, transferId) == MD_OK;
         }
@@ -691,16 +719,18 @@ namespace ClipboardAndFileSync
             uint8_t const* dataPtr,
             size_t dataLen) noexcept
         {
-            if (m_handle == nullptr) return false;
             if (dataLen > 0u && dataPtr == nullptr) return false;
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_handle == nullptr) return false;
             return md_transfer_drr_enqueue(m_handle, priority, flowId, dataPtr, dataLen) == MD_OK;
         }
 
         std::optional<DrrFrame> DequeueDrrBulk() noexcept
         {
-            if (m_handle == nullptr) return std::nullopt;
             try
             {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (m_handle == nullptr) return std::nullopt;
                 uint8_t priority = 0u;
                 uint32_t flowId = 0u;
                 MdByteSliceGuard dataGuard;
@@ -730,12 +760,14 @@ namespace ClipboardAndFileSync
 
         bool CancelDrrFlow(uint32_t flowId) noexcept
         {
+            std::lock_guard<std::mutex> lock(m_mutex);
             if (m_handle == nullptr) return false;
             return md_transfer_drr_cancel_flow(m_handle, flowId) == MD_OK;
         }
 
         std::optional<MdCoreSnapshotPod> ReadSnapshotPod() const noexcept
         {
+            std::lock_guard<std::mutex> lock(m_mutex);
             if (m_handle == nullptr) return std::nullopt;
             MdCoreSnapshotPod pod{};
             if (md_core_read_snapshot_pod(m_handle, &pod) != MD_OK)
@@ -834,6 +866,17 @@ namespace ClipboardAndFileSync
         }
 
     private:
+        void ShutdownLocked() noexcept
+        {
+            if (m_handle != nullptr)
+            {
+                (void)md_core_shutdown(m_handle);
+                md_core_destroy(m_handle);
+                m_handle = nullptr;
+            }
+        }
+
+        mutable std::mutex m_mutex;
         MdCoreRuntime* m_handle{ nullptr };
     };
 } // namespace ClipboardAndFileSync

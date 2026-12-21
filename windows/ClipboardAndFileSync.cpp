@@ -694,14 +694,12 @@ namespace ClipboardAndFileSync
 
         ClipboardSync::ClipboardStateMachine stateMachine;
 
-#ifndef MIDISPLAY_DISABLE_RUST_CLIPBOARD_BRIDGE
         // Phase 2 core-rs M6 薄壳桥接（严格叶子锁 rustBridgeMutex，绝不在其内部获取其他锁）
         mutable std::mutex rustBridgeMutex;
         TransferEngineBackend transferEngineBackend{ ResolveTransferEngineBackendFromEnv() };
         std::atomic<bool> rustEnabledState{ true };
         std::string localHostIdUtf8;
         RustClipboardFileBridge rustBridge;
-#endif
 
         // 多槽传输状态与终态墓碑表（叶子锁 trackerMutex，确保 UI 快照读取 100% 线程安全）
         mutable std::mutex trackerMutex;
@@ -778,7 +776,6 @@ namespace ClipboardAndFileSync
             }
         }
 
-#ifndef MIDISPLAY_DISABLE_RUST_CLIPBOARD_BRIDGE
         static uint64_t TransferIdToNumeric(std::string_view transferId) noexcept
         {
             uint64_t hash = 14695981039346656037ull;
@@ -963,15 +960,6 @@ namespace ClipboardAndFileSync
             {
             }
         }
-#else
-        static void ShutdownRustBridge() noexcept {}
-        static void SyncRustClipboardEnabled(bool) noexcept {}
-        static void SyncRustClearRemoteFileIndex() noexcept {}
-        static void SyncRustArmRemoteFileIndex(ClipboardSync::RemoteFileIndexPayload const&) noexcept {}
-        static void SyncRustUpsertTransfer(std::string_view, uint32_t, uint64_t, uint64_t) noexcept {}
-        static void SyncRustRemoveTransfer(std::string_view) noexcept {}
-        static void SyncRustCancelTransfer(std::string_view) noexcept {}
-#endif
 
         void NotifyUi()
         {
@@ -1693,7 +1681,6 @@ namespace ClipboardAndFileSync
                         failAndNotify("missing_manifest");
                         break;
                     }
-#ifndef MIDISPLAY_DISABLE_RUST_CLIPBOARD_BRIDGE
                     if (*session->rustChunks)
                     {
                         std::vector<uint8_t> decoded;
@@ -1704,7 +1691,6 @@ namespace ClipboardAndFileSync
                         }
                         item.payload.swap(decoded);
                     }
-#endif
                     if (!session->receiver->OnChunkData(item.payload.data(), item.payload.size()))
                     {
                         std::string reason = session->receiver->ErrorReason();
@@ -1931,14 +1917,12 @@ namespace ClipboardAndFileSync
             session->transferId = transferId;
             session->streamId = streamId;
             session->slotId = slotId;
-#ifndef MIDISPLAY_DISABLE_RUST_CLIPBOARD_BRIDGE
             {
                 std::lock_guard<std::mutex> lock(rustBridgeMutex);
                 session->offeredRustChunks = transferEngineBackend == TransferEngineBackend::RustCoreV3
                     && rustBridge.IsInitialized()
                     && rustBridge.NegotiateProtocol(kCapFilePullStream) == NegotiatedTransferProtocol::V3RustBlake3Lz4;
             }
-#endif
             session->targetKind = pasteKind;
             session->isDragDrop = isDragDrop;
             session->isDropFallbackToDefault = isFallbackDefault;
@@ -2330,13 +2314,11 @@ namespace ClipboardAndFileSync
         m_impl->enabled = enabled;
         m_impl->defaultPasteDir = defaultPasteDir.empty() ? DefaultPasteDirectoryPath() : std::move(defaultPasteDir);
         m_impl->callbacks = std::move(callbacks);
-#ifndef MIDISPLAY_DISABLE_RUST_CLIPBOARD_BRIDGE
         {
             std::lock_guard<std::mutex> lock(m_impl->rustBridgeMutex);
             m_impl->transferEngineBackend = ResolveTransferEngineBackendFromEnv();
             m_impl->localHostIdUtf8 = localHostId;
         }
-#endif
         m_impl->stateMachine.SetLocalHostId(std::move(localHostId));
         m_impl->SyncRustClipboardEnabled(m_impl->enabled);
 
@@ -2990,10 +2972,8 @@ namespace ClipboardAndFileSync
             session->slotId = slotId;
             session->sourcePaths = std::move(paths);
             session->targetOs = req.targetOs;
-#ifndef MIDISPLAY_DISABLE_RUST_CLIPBOARD_BRIDGE
             session->rustChunks = req.fileChunkVersion == 3
                 && NegotiatePeerTransferProtocol(kCapFilePullStream) == NegotiatedTransferProtocol::V3RustBlake3Lz4;
-#endif
             session->startedAtTick = nowMs;
             m_impl->SyncRustUpsertTransfer(
                 req.transferId,
@@ -3070,7 +3050,6 @@ namespace ClipboardAndFileSync
                     }
                     // Purged frames above are already encoded. Only transform new frames.
                     auto const* wire = &data;
-#ifndef MIDISPLAY_DISABLE_RUST_CLIPBOARD_BRIDGE
                     std::vector<uint8_t> encoded;
                     if (session->rustChunks && type == PeerProtocol::PeerMessageType::FileStreamManifest)
                     {
@@ -3087,7 +3066,6 @@ namespace ClipboardAndFileSync
                         if (!TransformRustFileChunk(data, false, encoded)) return false;
                         wire = &encoded;
                     }
-#endif
                     return m_impl->EmitBulkRaw(
                         type,
                         wire->data(),
@@ -3649,7 +3627,6 @@ namespace ClipboardAndFileSync
 
     TransferEngineBackend Manager::GetTransferEngineBackend() const noexcept
     {
-#ifndef MIDISPLAY_DISABLE_RUST_CLIPBOARD_BRIDGE
         if (!m_impl) return TransferEngineBackend::Legacy;
         try
         {
@@ -3660,14 +3637,10 @@ namespace ClipboardAndFileSync
         {
             return TransferEngineBackend::Legacy;
         }
-#else
-        return TransferEngineBackend::Legacy;
-#endif
     }
 
     NegotiatedTransferProtocol Manager::NegotiatePeerTransferProtocol(uint64_t peerCapabilityFlags) const noexcept
     {
-#ifndef MIDISPLAY_DISABLE_RUST_CLIPBOARD_BRIDGE
         if (!m_impl) return NegotiatedTransferProtocol::V2Legacy;
         try
         {
@@ -3686,10 +3659,6 @@ namespace ClipboardAndFileSync
         {
             return NegotiatedTransferProtocol::V2Legacy;
         }
-#else
-        (void)peerCapabilityFlags;
-        return NegotiatedTransferProtocol::V2Legacy;
-#endif
     }
 } // namespace ClipboardAndFileSync
 
@@ -3706,15 +3675,10 @@ namespace ClipboardAndFileSync
     void Manager::SetPeerConnectionState(bool, bool, std::string) {}
     TransferEngineBackend Manager::GetTransferEngineBackend() const noexcept
     {
-#ifndef MIDISPLAY_DISABLE_RUST_CLIPBOARD_BRIDGE
         return ResolveTransferEngineBackendFromEnv();
-#else
-        return TransferEngineBackend::Legacy;
-#endif
     }
     NegotiatedTransferProtocol Manager::NegotiatePeerTransferProtocol(uint64_t peerCapabilityFlags) const noexcept
     {
-#ifndef MIDISPLAY_DISABLE_RUST_CLIPBOARD_BRIDGE
         if (ResolveTransferEngineBackendFromEnv() != TransferEngineBackend::RustCoreV3)
         {
             return NegotiatedTransferProtocol::V2Legacy;
@@ -3722,10 +3686,6 @@ namespace ClipboardAndFileSync
         return (peerCapabilityFlags & kCapFilePullStream) != 0ull
             ? NegotiatedTransferProtocol::V3RustBlake3Lz4
             : NegotiatedTransferProtocol::V2Legacy;
-#else
-        (void)peerCapabilityFlags;
-        return NegotiatedTransferProtocol::V2Legacy;
-#endif
     }
     void Manager::AuthorizeDragToken(std::string const&, std::string const&, std::vector<std::filesystem::path> const&) {}
     void Manager::RevokeDragToken(std::string const&) {}
