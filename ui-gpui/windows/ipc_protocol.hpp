@@ -368,6 +368,8 @@ struct CommandJson
     uint64_t request{ 0 };
     std::string op;
     uint32_t value{ 0 };
+    std::string text;
+    std::string text2;
 };
 
 namespace detail
@@ -562,6 +564,8 @@ inline std::optional<CommandJson> ParseCommandJson(std::string_view raw)
     constexpr uint32_t kBitRequest = 1u << 4;
     constexpr uint32_t kBitOp = 1u << 5;
     constexpr uint32_t kBitValue = 1u << 6;
+    constexpr uint32_t kBitText = 1u << 7;
+    constexpr uint32_t kBitText2 = 1u << 8;
     constexpr uint32_t kAllRequired =
         kBitVersion | kBitSession | kBitGeneration | kBitKey | kBitRequest | kBitOp | kBitValue;
 
@@ -637,6 +641,22 @@ inline std::optional<CommandJson> ParseCommandJson(std::string_view raw)
             cmd.value = *v;
             seenMask |= kBitValue;
         }
+        else if (field == "text")
+        {
+            if (seenMask & kBitText) return std::nullopt;
+            auto v = detail::ParseJsonString(raw, pos);
+            if (!v || v->size() > kMaxGpuiCommandJsonBytes) return std::nullopt;
+            cmd.text = std::move(*v);
+            seenMask |= kBitText;
+        }
+        else if (field == "text2")
+        {
+            if (seenMask & kBitText2) return std::nullopt;
+            auto v = detail::ParseJsonString(raw, pos);
+            if (!v || v->size() > kMaxGpuiCommandJsonBytes) return std::nullopt;
+            cmd.text2 = std::move(*v);
+            seenMask |= kBitText2;
+        }
         else
         {
             return std::nullopt;
@@ -662,11 +682,69 @@ inline std::optional<CommandJson> ParseCommandJson(std::string_view raw)
     }
 
     detail::SkipWs(raw, pos);
-    if (pos != raw.size() || seenMask != kAllRequired)
+    if (pos != raw.size() || (seenMask & kAllRequired) != kAllRequired)
+    {
+        return std::nullopt;
+    }
+    if (cmd.text.size() > kMaxGpuiCommandJsonBytes - cmd.text2.size())
     {
         return std::nullopt;
     }
     return cmd;
+}
+
+inline std::optional<std::string> BuildCommandJson(const CommandJson& cmd)
+{
+    if (cmd.op.empty() || cmd.op.size() > kMaxCommandOpBytes)
+    {
+        return std::nullopt;
+    }
+    if (cmd.text.size() > kMaxGpuiCommandJsonBytes ||
+        cmd.text2.size() > kMaxGpuiCommandJsonBytes ||
+        cmd.text.size() > kMaxGpuiCommandJsonBytes - cmd.text2.size())
+    {
+        return std::nullopt;
+    }
+    JsonWriter w;
+    w.Reserve(256u + cmd.op.size() + cmd.text.size() + cmd.text2.size());
+    w.BeginObject();
+    w.KeyUint("version", cmd.version);
+    w.KeyUint("session", cmd.session);
+    w.KeyUint("generation", cmd.generation);
+    w.KeyUint("key", cmd.key);
+    w.KeyUint("request", cmd.request);
+    w.KeyString("op", cmd.op);
+    w.KeyUint("value", cmd.value);
+    if (!cmd.text.empty())
+    {
+        w.KeyString("text", cmd.text);
+    }
+    if (!cmd.text2.empty())
+    {
+        w.KeyString("text2", cmd.text2);
+    }
+    w.EndObject();
+    std::string json = w.Take();
+    if (json.size() > kMaxGpuiCommandJsonBytes)
+    {
+        return std::nullopt;
+    }
+    return json;
+}
+
+inline std::optional<std::string> AppendTextFieldsToCommandJson(
+    std::string_view rawCommandJson,
+    std::string_view text,
+    std::string_view text2 = {})
+{
+    auto parsed = ParseCommandJson(rawCommandJson);
+    if (!parsed)
+    {
+        return std::nullopt;
+    }
+    parsed->text.assign(text);
+    parsed->text2.assign(text2);
+    return BuildCommandJson(*parsed);
 }
 
 enum class EnvelopeStatus : uint8_t

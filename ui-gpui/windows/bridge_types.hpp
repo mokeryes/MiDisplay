@@ -23,6 +23,36 @@ struct PortDto
     int host{ -1 }; // -1 = unassigned, 0 = Windows, 1 = Mac
 };
 
+struct ToolChoiceDto
+{
+    uint32_t id{ 0u };
+    std::string label;
+};
+
+struct DisplayToolsDto
+{
+    std::string address;
+    std::string feedback;
+    std::string backend;
+    std::string capabilities;
+    std::string inches;
+    bool ble{ false };
+    bool paired{ false };
+    bool adb{ false };
+    bool scanning{ false };
+    bool searching{ false };
+    bool busy{ false };
+    bool available{ false };
+    bool repair{ false };
+    bool gamma{ false };
+    bool alpha{ false };
+    bool peer{ false };
+    std::vector<ToolChoiceDto> addresses;
+    std::vector<ToolChoiceDto> devices;
+    std::vector<ToolChoiceDto> ports;
+    std::vector<ToolChoiceDto> candidates;
+};
+
 struct DisplayDetailDto
 {
     std::string kind{ "display" }; // "display" | "virtual" | "offline"
@@ -41,6 +71,22 @@ struct DisplayDetailDto
     bool swap{ false };
     bool rebuild{ false };
     std::string phase;
+    bool hasTools{ false };
+    DisplayToolsDto tools;
+};
+
+struct DisplayTargetRef
+{
+    uint32_t key{ 0u };
+    int slotIndex{ -1 };
+    std::string stableId;
+    std::string monitorId;
+    std::string kind{ "display" };
+    bool builtin{ false };
+    bool online{ false };
+    bool off{ false };
+    bool smart{ false };
+    bool ddc{ false };
 };
 
 struct DisplayDto
@@ -88,7 +134,9 @@ struct SnapshotSections
 
 struct CommandResult
 {
-    std::string status{ "denied" }; // "ok" | "denied" | "stale" | "protected"
+    // "ok" | "copied" | "software" | "restore" | "refresh" | "blind" |
+    // "protected" | "mismatch" | "layoutDenied" | "stale" | "unconfirmed" | "denied"
+    std::string status{ "denied" };
     uint64_t ack{ 0u };
 
     bool Accepted() const noexcept { return status == "ok"; }
@@ -109,11 +157,38 @@ public:
     virtual bool RefreshDisplays() = 0;
     virtual bool WakeAllDisplays() = 0;
 
-    // Reserved M3-Win module command hooks
+    // G4 display management and tools operations (target is nullptr for global ops with key == 0).
+    virtual std::string DispatchDisplayManagementCommand(
+        const DisplayTargetRef* target,
+        const CommandJson& cmd)
+    {
+        (void)target;
+        (void)cmd;
+        return "denied";
+    }
+
+    // Reserved M3-Win module command hooks (bool legacy API + rich GPUI result wrappers).
     virtual bool DispatchArrangementCommand(const CommandJson&) { return false; }
     virtual bool DispatchCollaborationCommand(const CommandJson&) { return false; }
     virtual bool DispatchAudioCommand(const CommandJson&) { return false; }
     virtual bool DispatchPreferencesCommand(const CommandJson&) { return false; }
+
+    virtual std::string DispatchArrangementCommandResult(const CommandJson& cmd)
+    {
+        return DispatchArrangementCommand(cmd) ? "ok" : "denied";
+    }
+    virtual std::string DispatchCollaborationCommandResult(const CommandJson& cmd)
+    {
+        return DispatchCollaborationCommand(cmd) ? "ok" : "denied";
+    }
+    virtual std::string DispatchAudioCommandResult(const CommandJson& cmd)
+    {
+        return DispatchAudioCommand(cmd) ? "ok" : "denied";
+    }
+    virtual std::string DispatchPreferencesCommandResult(const CommandJson& cmd)
+    {
+        return DispatchPreferencesCommand(cmd) ? "ok" : "denied";
+    }
 };
 
 } // namespace MiDisplay::GpuiIpc
