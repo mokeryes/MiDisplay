@@ -6,6 +6,8 @@ on:
     tags: ['v*', 'windows-v*']
     paths:
       - 'windows/**'
+      - 'core-rs/**'
+      - 'scripts/build-rust-core-windows.ps1'
       - 'third_party/**'
       - 'android/**'
       - 'Assets/**'
@@ -15,6 +17,8 @@ on:
   pull_request:
     paths:
       - 'windows/**'
+      - 'core-rs/**'
+      - 'scripts/build-rust-core-windows.ps1'
       - 'third_party/**'
       - 'android/**'
       - 'Assets/**'
@@ -132,6 +136,16 @@ jobs:
             throw 'Missing windows/Assets/MiDisplayBLE.apk after artifact download.'
           }
 
+      - name: Set up Rust toolchain (MSVC x64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core-rs -> target
+
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@v2
 
@@ -177,6 +191,29 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'InputService tests failed to build.' }
           & './windows/build/tests/input_service/InputServiceTests.exe'
           if ($LASTEXITCODE -ne 0) { throw 'InputService tests failed.' }
+
+      - name: Test Rust core C ABI lifecycle and snapshot smoke tests
+        shell: pwsh
+        run: |
+          msbuild windows/tests/RustCoreSmokeTests.vcxproj /m /nologo /p:Configuration=Release /p:Platform=x64 /v:minimal
+          if ($LASTEXITCODE -ne 0) { throw 'RustCoreSmokeTests failed to build.' }
+          & './windows/build/tests/rust_core_smoke/Release/RustCoreSmokeTests.exe'
+          if ($LASTEXITCODE -ne 0) { throw 'RustCoreSmokeTests failed.' }
+
+      - name: Test Rust clipboard/file and synergy bridge unit tests (MSVC)
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%I in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%I"
+          if not defined VSINSTALL (
+            echo ::error::Failed to locate Visual Studio with VC x64 tools via vswhere.exe
+            exit /b 1
+          )
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          if not exist "windows\build\tests\rust_bridges" mkdir "windows\build\tests\rust_bridges" || exit /b 1
+          cl.exe /nologo /std:c++20 /EHsc /utf-8 /MD /O2 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /Icore-rs\include /Iwindows windows\tests\RustClipboardFileBridgeTests.cpp /Fo"windows\build\tests\rust_bridges\RustClipboardFileBridgeTests.obj" /Fe"windows\build\tests\rust_bridges\RustClipboardFileBridgeTests.exe" /link core-rs\target\x86_64-pc-windows-msvc\release\midisplay_core.lib ws2_32.lib bcrypt.lib userenv.lib ntdll.lib advapi32.lib synchronization.lib || exit /b 1
+          cl.exe /nologo /std:c++20 /EHsc /utf-8 /MD /O2 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /Icore-rs\include /Iwindows windows\tests\RustSynergyBridgeTests.cpp /Fo"windows\build\tests\rust_bridges\RustSynergyBridgeTests.obj" /Fe"windows\build\tests\rust_bridges\RustSynergyBridgeTests.exe" /link core-rs\target\x86_64-pc-windows-msvc\release\midisplay_core.lib ws2_32.lib bcrypt.lib userenv.lib ntdll.lib advapi32.lib synchronization.lib || exit /b 1
+          "windows\build\tests\rust_bridges\RustClipboardFileBridgeTests.exe" || exit /b 1
+          "windows\build\tests\rust_bridges\RustSynergyBridgeTests.exe" || exit /b 1
 
       - name: Package installer and portable ZIP
         shell: pwsh

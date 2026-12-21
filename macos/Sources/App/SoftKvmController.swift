@@ -4,6 +4,7 @@ import Carbon.HIToolbox
 import Combine
 import CoreGraphics
 import Foundation
+import MiDisplayCoreFFI
 
 // MARK: - macOS Toggle 模式 Soft KVM 主控器（CGEventTap 全态快捷键拦截 + 三档自适应回报率 + 窄带近边辉光 + 120Hz 拖拽随行徽标）
 
@@ -63,6 +64,16 @@ final class SoftKvmController: ObservableObject {
     @Published private(set) var isAccessibilityTrusted: Bool = AXIsProcessTrusted()
     @Published private(set) var isTapActive: Bool = false
     @Published private(set) var lastStatusNotice: String?
+    @Published private(set) var kvmEngineBackend: KvmEngineBackend = .legacy
+
+    /// 运行时切换后端（`.legacy` ↔ `.rustCoreV3`）时触发，通知 `AppState` 重新接线或解绑 DDC / PeerLink / 校准控制器。
+    var onSynergyBridgeChanged: ((RustSynergyBridge?) -> Void)?
+    private(set) var rustSynergyBridge: RustSynergyBridge?
+    private var lastSecureEventInputEnabled: Bool = false
+    private var lastSyncedRustPoolMode: UInt8 = KvmPoolModeCode.locked
+    private var lastSyncedRustFocusHostId: String = ""
+    private var lastSyncedRustPollingHz: UInt16 = 0
+    private var lastRegisteredRustPeerHostId: String?
 
     var lockedPeerDisplayName: String {
         peerLink.peerTopology?.hostName ?? peerLink.pairedPeer?.peerHostName ?? "对端设备"
@@ -484,6 +495,24 @@ final class SoftKvmController: ObservableObject {
         self.switchFocusFollow = Config.softKvmSwitchFocusFollow
         self.isAccessibilityTrusted = AXIsProcessTrusted()
 
+        let resolvedBackend = KvmEngineBackend.resolve()
+        if resolvedBackend == .rustCoreV3,
+           let bridge = RustSynergyBridge(
+               hostId: peerLink.localHostId,
+               hostName: Host.current().localizedName ?? "MiDisplay-Mac",
+               osTag: "macos",
+               engineV3Enabled: true
+           ) {
+            self.rustSynergyBridge = bridge
+            self.kvmEngineBackend = .rustCoreV3
+        } else {
+            self.rustSynergyBridge = nil
+            self.kvmEngineBackend = .legacy
+            if resolvedBackend == .rustCoreV3 {
+                AppLogger.shared.warning("RustSynergyBridge 初始化失败，自动回退至 legacy 后端", category: .peer)
+            }
+        }
+
         injectedEventSource?.localEventsSuppressionInterval = 0
         combinedSessionEventSource?.localEventsSuppressionInterval = 0
         hidSystemEventSource?.localEventsSuppressionInterval = 0
@@ -514,10 +543,276 @@ final class SoftKvmController: ObservableObject {
         wirePeerLinkObservers()
         wireSystemLifecycleObservers()
         wireDragMonitorCallbacks()
+        wireRustSynergyBridgeCallbacks()
         refreshCachedDisplayRects()
         reconcileEventTap()
         startPermissionRefreshTimer()
         evaluateAutoPoolIfNeeded(trigger: "init")
+    }
+
+    // MARK: - Phase 3 RustSynergyBridge 薄壳集成（保留完整 .legacy 回退）
+
+    /// 运行时灰度切换 `KvmEngineV3` 后端（支持 AB 对比与一键回退 `.legacy`）。
+    func setKvmEngineV3Enabled(_ enabled: Bool) {
+        let previousBackend = kvmEngineBackend
+        Config.kvmEngineV3Enabled = enabled
+        if enabled {
+            if rustSynergyBridge == nil,
+               let bridge = RustSynergyBridge(
+                   hostId: peerLink.localHostId,
+                   hostName: Host.current().localizedName ?? "MiDisplay-Mac",
+                   osTag: "macos",
+                   engineV3Enabled: true
+               ) {
+                rustSynergyBridge = bridge
+                wireRustSynergyBridgeCallbacks()
+            }
+            if let bridge = rustSynergyBridge, bridge.setEngineV3Enabled(true) {
+                kvmEngineBackend = .rustCoreV3
+                syncPeerRegistrationToRustBridge(connected: peerLink.isConnected)
+                syncPoolAndFocusToRustBridge(force: true)
+                syncSecureEventInputBoundary(forceNotify: true)
+            } else {
+                kvmEngineBackend = .legacy
+            }
+        } else {
+            rustSynergyBridge?.setEngineV3Enabled(false)
+            kvmEngineBackend = .legacy
+        }
+        if kvmEngineBackend != previousBackend {
+            onSynergyBridgeChanged?(kvmEngineBackend == .rustCoreV3 ? rustSynergyBridge : nil)
+        }
+        AppLogger.shared.info("Soft KVM / DisplaySync 引擎后端已切换为 \(kvmEngineBackend.rawValue)", category: .peer)
+    }
+
+    private func wireRustSynergyBridgeCallbacks() {
+        rustSynergyBridge?.onInjectReady = { [weak self] in
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.drainRustInjectBatch()
+                }
+            }
+        }
+    }
+
+    private func syncPeerRegistrationToRustBridge(connected: Bool) {
+        guard kvmEngineBackend == .rustCoreV3, let bridge = rustSynergyBridge else { return }
+        if connected {
+            let pId = peerHostId
+            guard !pId.isEmpty else { return }
+            if lastRegisteredRustPeerHostId != pId {
+                if let prev = lastRegisteredRustPeerHostId {
+                    bridge.unregisterPeer(hostId: prev)
+                }
+                bridge.registerPeer(hostId: pId, osKind: KvmHostOsKind.from(osTag: peerOsTag))
+                lastRegisteredRustPeerHostId = pId
+            }
+        } else if let prev = lastRegisteredRustPeerHostId {
+            bridge.unregisterPeer(hostId: prev)
+            lastRegisteredRustPeerHostId = nil
+        }
+    }
+
+    private func syncPoolAndFocusToRustBridge(force: Bool = false) {
+        guard kvmEngineBackend == .rustCoreV3, let bridge = rustSynergyBridge else { return }
+        let mode = stateMachine.ledger.poolMode.rawValue
+        if force || mode != lastSyncedRustPoolMode {
+            if bridge.setPoolMode(mode) {
+                lastSyncedRustPoolMode = mode
+            }
+        }
+        let focus = stateMachine.ledger.activeFocusHostId.isEmpty ? localHostId : stateMachine.ledger.activeFocusHostId
+        if force || focus != lastSyncedRustFocusHostId {
+            if bridge.focusHost(focus) {
+                lastSyncedRustFocusHostId = focus
+            }
+        }
+    }
+
+    private func syncSecureEventInputBoundary(forceNotify: Bool = false) {
+        guard kvmEngineBackend == .rustCoreV3, let bridge = rustSynergyBridge else { return }
+        let isSecure = IsSecureEventInputEnabled()
+        guard forceNotify || isSecure != lastSecureEventInputEnabled else { return }
+        lastSecureEventInputEnabled = isSecure
+        let kind = isSecure ? MdSensitiveBoundaryKind.secureEventInput : MdSensitiveBoundaryKind.cleared
+        let detail = isSecure ? "IsSecureEventInputEnabled=true" : "IsSecureEventInputEnabled=false"
+        bridge.notifySensitiveBoundary(kind: kind, detail: detail, nowMonoUs: PeerClockSync.monotonicNowUs())
+    }
+
+    private func makeLocalHidEvent(type: CGEventType, event: CGEvent) -> MdLocalHidEvent? {
+        let userData = event.getIntegerValueField(.eventSourceUserData)
+        let isSelf = (userData == SoftKvmWireConstants.selfInjectedMagicTag)
+        let monoUs = PeerClockSync.monotonicNowUs()
+        switch type {
+        case .flagsChanged:
+            let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+            guard let usage = HidKeyMap.hidUsage(for: keyCode),
+                  let isDown = HidKeyMap.modifierIsPressed(for: keyCode, flags: event.flags) else {
+                return nil
+            }
+            return MdLocalHidEvent(
+                kind: isDown ? MdLocalHidKind.keyDown : MdLocalHidKind.keyUp,
+                actor_kind: 0,
+                hid_usage: usage,
+                x: 0, y: 0, dx: 0, dy: 0,
+                flags: isSelf ? MdLocalHidFlag.selfInjectedMagic : 0,
+                host_mono_us: monoUs
+            )
+        case .keyDown, .keyUp:
+            let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+            guard let usage = HidKeyMap.hidUsage(for: keyCode) else { return nil }
+            let isRepeat = (type == .keyDown) && (event.getIntegerValueField(.keyboardEventAutorepeat) != 0)
+            var flags: UInt32 = isSelf ? MdLocalHidFlag.selfInjectedMagic : 0
+            if !isSelf && isRepeat {
+                flags |= MdLocalHidFlag.keyRepeat
+            }
+            return MdLocalHidEvent(
+                kind: type == .keyDown ? MdLocalHidKind.keyDown : MdLocalHidKind.keyUp,
+                actor_kind: 0,
+                hid_usage: usage,
+                x: 0, y: 0, dx: 0, dy: 0,
+                flags: flags,
+                host_mono_us: monoUs
+            )
+        case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            let loc = event.location
+            let dx = Int32(clamping: event.getIntegerValueField(.mouseEventDeltaX))
+            let dy = Int32(clamping: event.getIntegerValueField(.mouseEventDeltaY))
+            return MdLocalHidEvent(
+                kind: MdLocalHidKind.mouseMoveRel,
+                actor_kind: 0,
+                hid_usage: 0,
+                x: Int32(loc.x.rounded()),
+                y: Int32(loc.y.rounded()),
+                dx: dx,
+                dy: dy,
+                flags: isSelf ? MdLocalHidFlag.selfInjectedMagic : 0,
+                host_mono_us: monoUs
+            )
+        case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp:
+            let btn: UInt16
+            let isDown: Int32
+            switch type {
+            case .leftMouseDown: btn = 1; isDown = 1
+            case .leftMouseUp: btn = 1; isDown = 0
+            case .rightMouseDown: btn = 2; isDown = 1
+            case .rightMouseUp: btn = 2; isDown = 0
+            default:
+                let num = event.getIntegerValueField(.mouseEventButtonNumber)
+                btn = (num == 3) ? 4 : ((num == 4) ? 5 : 3)
+                isDown = (type == .otherMouseDown) ? 1 : 0
+            }
+            return MdLocalHidEvent(
+                kind: MdLocalHidKind.mouseButton,
+                actor_kind: 0,
+                hid_usage: btn,
+                x: isDown, y: 0, dx: 0, dy: 0,
+                flags: isSelf ? MdLocalHidFlag.selfInjectedMagic : 0,
+                host_mono_us: monoUs
+            )
+        case .scrollWheel:
+            let isContinuous = event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
+            let dxField: CGEventField = isContinuous ? .scrollWheelEventPointDeltaAxis2 : .scrollWheelEventDeltaAxis2
+            let dyField: CGEventField = isContinuous ? .scrollWheelEventPointDeltaAxis1 : .scrollWheelEventDeltaAxis1
+            let dx = Int32(clamping: event.getIntegerValueField(dxField))
+            let dy = Int32(clamping: event.getIntegerValueField(dyField))
+            var flags: UInt32 = isSelf ? MdLocalHidFlag.selfInjectedMagic : 0
+            if !isSelf && isContinuous {
+                flags |= MdLocalHidFlag.touchpadSmooth
+            }
+            return MdLocalHidEvent(
+                kind: MdLocalHidKind.wheel,
+                actor_kind: 0,
+                hid_usage: 0,
+                x: dx, y: dy, dx: 0, dy: 0,
+                flags: flags,
+                host_mono_us: monoUs
+            )
+        default:
+            return nil
+        }
+    }
+
+    private func drainRustInjectBatch() {
+        guard kvmEngineBackend == .rustCoreV3, let bridge = rustSynergyBridge else { return }
+        let batch = bridge.popInjectBatch(maxCount: 128)
+        guard !batch.isEmpty else { return }
+        let aiActorKind = UInt8(MD_ACTOR_AI_AGENT.rawValue)
+        for ev in batch {
+            // Legacy Swift 仍托管人类 KVM 路由与 KeyUp sweep；此处仅注入 AI Agent 事件/清理，防止退回 Locked 时双重 KeyUp
+            guard ev.actor_kind == aiActorKind else { continue }
+            switch ev.kind {
+            case MdInjectKind.keyHid:
+                let isDown = (ev.param1 != 0)
+                if !isDown {
+                    postKeyUpEvents(for: [ev.hid_usage], clearAllTrackers: false)
+                } else if let keyCode = HidKeyMap.cgKeyCode(for: ev.hid_usage),
+                          let cg = CGEvent(keyboardEventSource: injectedEventSource, virtualKey: keyCode, keyDown: true) {
+                    cg.setIntegerValueField(.eventSourceUserData, value: SoftKvmWireConstants.selfInjectedMagicTag)
+                    cg.post(tap: .cghidEventTap)
+                }
+            case MdInjectKind.keyUpSweep:
+                executeLocalKeyUpSweep(keys: [], buttons: [])
+            case MdInjectKind.moveRel:
+                let nextPos = clampToActiveLocalDisplays(CGPoint(
+                    x: injectedCursorPos.x + CGFloat(ev.param1),
+                    y: injectedCursorPos.y + CGFloat(ev.param2)
+                ))
+                injectedCursorPos = nextPos
+                lastLocalCursorPoint = nextPos
+                if let cg = CGEvent(
+                    mouseEventSource: injectedEventSource,
+                    mouseType: .mouseMoved,
+                    mouseCursorPosition: nextPos,
+                    mouseButton: .left
+                ) {
+                    cg.setIntegerValueField(.mouseEventDeltaX, value: Int64(ev.param1))
+                    cg.setIntegerValueField(.mouseEventDeltaY, value: Int64(ev.param2))
+                    cg.setIntegerValueField(.eventSourceUserData, value: SoftKvmWireConstants.selfInjectedMagicTag)
+                    cg.post(tap: .cghidEventTap)
+                }
+            case MdInjectKind.moveAbsWarp:
+                let target = clampToActiveLocalDisplays(CGPoint(x: CGFloat(ev.param1), y: CGFloat(ev.param2)))
+                injectedCursorPos = target
+                lastLocalCursorPoint = target
+                MacBackgroundCursorBridge.clearLocalEventSuppressionInterval()
+                CGWarpMouseCursorPosition(target)
+            case MdInjectKind.mouseButton:
+                guard let button = KvmMouseButton(rawValue: ev.hid_usage) else { continue }
+                let isDown = (ev.param1 != 0)
+                let evType: CGEventType
+                switch button {
+                case .left: evType = isDown ? .leftMouseDown : .leftMouseUp
+                case .right: evType = isDown ? .rightMouseDown : .rightMouseUp
+                case .middle, .back, .forward: evType = isDown ? .otherMouseDown : .otherMouseUp
+                }
+                if let cg = CGEvent(
+                    mouseEventSource: injectedEventSource,
+                    mouseType: evType,
+                    mouseCursorPosition: injectedCursorPos,
+                    mouseButton: button.cgMouseButton
+                ) {
+                    cg.setIntegerValueField(.mouseEventButtonNumber, value: button.cgButtonNumber)
+                    cg.setIntegerValueField(.eventSourceUserData, value: SoftKvmWireConstants.selfInjectedMagicTag)
+                    cg.post(tap: .cghidEventTap)
+                }
+            case MdInjectKind.wheel:
+                let isSmooth = (ev.flags & MdLocalHidFlag.touchpadSmooth) != 0
+                if let cg = CGEvent(
+                    scrollWheelEvent2Source: injectedEventSource,
+                    units: isSmooth ? .pixel : .line,
+                    wheelCount: 2,
+                    wheel1: ev.param2,
+                    wheel2: ev.param1,
+                    wheel3: 0
+                ) {
+                    cg.setIntegerValueField(.eventSourceUserData, value: SoftKvmWireConstants.selfInjectedMagicTag)
+                    cg.post(tap: .cghidEventTap)
+                }
+            default:
+                break
+            }
+        }
     }
 
     private func wireDragMonitorCallbacks() {
@@ -696,6 +991,9 @@ final class SoftKvmController: ObservableObject {
     }
 
     deinit {
+        rustSynergyBridge?.onInjectReady = nil
+        rustSynergyBridge?.ddcExecute = nil
+        rustSynergyBridge?.shutdown()
         cursorReassertWorkItem?.cancel()
         calibrationEscPendingUpFallbackWorkItem?.cancel()
         statusNoticeClearWorkItem?.cancel()
@@ -1076,11 +1374,13 @@ final class SoftKvmController: ObservableObject {
         }
 
         peerLink.connection.registerControlHandler(for: .kvmInputBatch) { [weak self] _, payload in
-            guard let batch = try? KvmInputBatchCodec.decode(payload) else { return }
+            guard (8...(28 + 16 * SoftKvmWireConstants.maxBatchEvents)).contains(payload.count) else { return }
             DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated {
-                    self?.handleIncomingInputBatch(batch)
-                }
+                guard let self else { return }
+                let decoded = self.kvmEngineBackend == .rustCoreV3
+                    ? RustNativeKvmBatch.decode(payload)
+                    : try? KvmInputBatchCodec.decode(payload)
+                if let decoded { self.handleIncomingInputBatch(decoded) }
             }
         }
 
@@ -1116,6 +1416,7 @@ final class SoftKvmController: ObservableObject {
                     if newlyConnected {
                         self.stateMachine.clearEmergencyReclaimPause()
                         self.autoPoolBackoffUntilMs = 0
+                        self.syncPeerRegistrationToRustBridge(connected: true)
                         self.syncEffectivePollingHzAndBroadcastIfNeeded(forceBroadcast: false, fromEventTap: false)
                     }
                     self.evaluateAutoPoolIfNeeded(trigger: newlyConnected ? "peer_connected" : "peer_status")
@@ -1127,6 +1428,7 @@ final class SoftKvmController: ObservableObject {
                     self.remoteAuthoritativePollingHz = nil
                     self.lastBroadcastControllerPollingHz = 0
                     self.mouseCoalescer.setWindowMs(self.pollingController.activeWindowMs)
+                    self.syncPeerRegistrationToRustBridge(connected: false)
                     self.syncEffectivePollingHzAndBroadcastIfNeeded(forceBroadcast: false, fromEventTap: false)
                     self.cachedActiveSeams = []
                     self.resetAndHideEdgeGlow(fromEventTap: false, immediateHide: true)
@@ -1192,7 +1494,15 @@ final class SoftKvmController: ObservableObject {
         for name in sleepNames {
             let obs = wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.emergencyReleaseAndReset(reason: "system_sleep")
+                    guard let self else { return }
+                    if self.kvmEngineBackend == .rustCoreV3 {
+                        self.rustSynergyBridge?.notifySensitiveBoundary(
+                            kind: MdSensitiveBoundaryKind.sessionLocked,
+                            detail: name.rawValue,
+                            nowMonoUs: PeerClockSync.monotonicNowUs()
+                        )
+                    }
+                    self.emergencyReleaseAndReset(reason: "system_sleep")
                 }
             }
             workspaceObservers.append(obs)
@@ -1228,10 +1538,29 @@ final class SoftKvmController: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.emergencyReleaseAndReset(reason: "screen_locked")
+                guard let self else { return }
+                if self.kvmEngineBackend == .rustCoreV3 {
+                    self.rustSynergyBridge?.notifySensitiveBoundary(
+                        kind: MdSensitiveBoundaryKind.sessionLocked,
+                        detail: "com.apple.screenIsLocked",
+                        nowMonoUs: PeerClockSync.monotonicNowUs()
+                    )
+                }
+                self.emergencyReleaseAndReset(reason: "screen_locked")
             }
         }
         distributedObservers.append(lockObs)
+
+        let unlockObs = DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.syncSecureEventInputBoundary(forceNotify: true)
+            }
+        }
+        distributedObservers.append(unlockObs)
 
         screenParametersObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
@@ -1245,6 +1574,8 @@ final class SoftKvmController: ObservableObject {
     }
 
     private func handleWorkspaceContextChange(reason: String, detail: String?) {
+        // 应用切换 / 空间切换时低频同步 SecureEventInput 敏感边界（绝不在 1000Hz 鼠标热路径同步调 Carbon IPC）
+        syncSecureEventInputBoundary()
         guard case .crossedToPeer(let sessionId) = stateMachine.state else {
             return
         }
@@ -1398,7 +1729,9 @@ final class SoftKvmController: ObservableObject {
     }
 
     private func handleLocalDisplayTopologyChanged(trigger: String) {
+        let previousActiveRects = cachedActiveDisplayRects
         refreshCachedDisplayRects()
+        let activeDisplayGeometryChanged = (cachedActiveDisplayRects != previousActiveRects)
         if let tap = eventTap, !CGEvent.tapIsEnabled(tap: tap) {
             CGEvent.tapEnable(tap: tap, enable: true)
         }
@@ -1411,7 +1744,10 @@ final class SoftKvmController: ObservableObject {
             evaluateAutoPoolIfNeeded(trigger: trigger)
         }
 
-        if case .crossedToPeer(let sessionId) = stateMachine.state {
+        // 仅当本机活跃屏幕几何真正变化（或系统显式派发 screen_parameters）时才重申跨屏光标捕获；
+        // 纯端口声明/传输元数据刷新不应在跨屏态反复调用 CGAssociateMouseAndMouseCursorPosition(false) 诱发 WindowServer 输入停顿。
+        if case .crossedToPeer(let sessionId) = stateMachine.state,
+           (activeDisplayGeometryChanged || trigger == "screen_parameters") {
             capturedAnchorCenter = clampToActiveLocalDisplays(capturedAnchorCenter)
             lastLocalCursorPoint = capturedAnchorCenter
             let hiddenParkingPoint: CGPoint
@@ -1768,6 +2104,18 @@ final class SoftKvmController: ObservableObject {
 
         guard effectiveEnabled, !isRecordingCustomTrigger else {
             return Unmanaged.passUnretained(event)
+        }
+
+        // Phase 3 RustSynergyBridge: 转发真实物理 HID 事件至 Rust 对称引擎（置于校准 ESC 拦截与录制门禁之后，杜绝误触发 3×Esc）。
+        // 严禁在 1000Hz 鼠标移动/滚轮回调内同步调用 Carbon IPC `IsSecureEventInputEnabled()`（会阻塞 CGEventTap 导致 tapQ 飙高与对端 recv burst）；
+        // 仅在键盘/修饰键事件、应用切换与锁屏解锁时检测安全输入边界。
+        if kvmEngineBackend == .rustCoreV3, let bridge = rustSynergyBridge {
+            if type == .keyDown || type == .keyUp || type == .flagsChanged {
+                syncSecureEventInputBoundary()
+            }
+            if let localHid = makeLocalHidEvent(type: type, event: event) {
+                _ = bridge.onLocalHidEvent(localHid)
+            }
         }
 
         // 全对称顶层快捷键与紧急退出拦截（方案 A：单快捷键锁屏，隐藏 3×Esc 紧急收回）：
@@ -4049,6 +4397,7 @@ final class SoftKvmController: ObservableObject {
 
         if stateChanged {
             lastObservedState = newState
+            syncPoolAndFocusToRustBridge()
             let exitedLocalFocus = oldState.isPooledLocalFocus && !newState.isPooledLocalFocus
             let exitedPooled = oldState.isPooled && !newState.isPooled
             if exitedLocalFocus {
@@ -5228,6 +5577,14 @@ final class SoftKvmController: ObservableObject {
             guard let self else { return }
             if self.effectiveMousePollingHz != displayHz {
                 self.effectiveMousePollingHz = displayHz
+            }
+            if self.kvmEngineBackend == .rustCoreV3,
+               let bridge = self.rustSynergyBridge,
+               UInt16(clamping: displayHz) != self.lastSyncedRustPollingHz {
+                let targetHz = UInt16(clamping: displayHz)
+                if bridge.setPollingRateHz(targetHz) {
+                    self.lastSyncedRustPollingHz = targetHz
+                }
             }
             if shouldBroadcast {
                 self.lastBroadcastControllerPollingHz = localHz

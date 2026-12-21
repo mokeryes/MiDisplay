@@ -9,6 +9,7 @@
 #include "ClipboardSyncProtocol.h"
 #include "CursorPortalOverlay.h"
 #include "PeerProtocol.h"
+#include "RustSynergyBridge.h"
 #include "ScreenCalibrationOverlay.h"
 #include "SoftKvmProtocol.h"
 
@@ -193,6 +194,13 @@ namespace SoftKvm
 
         InputServiceStatus GetInputServiceStatus() const;
         void RefreshInputServiceConnection();
+
+        // Phase 3 Rust core-rs 协同后端切换（默认 RustCoreV3，可经环境变量 MIDISPLAY_KVM_BACKEND 或持久化开关回退 Legacy）
+        void SetBackendPreference(bool persistedV3Enabled) noexcept;
+        MiDisplay::Synergy::KvmEngineBackend ActiveBackend() const noexcept;
+        MiDisplay::Synergy::RustSynergyBridge* SynergyBridge() noexcept;
+        MiDisplay::Synergy::RustSynergyBridge const* SynergyBridge() const noexcept;
+        void SetRustDdcExecuteCallback(MiDisplay::Synergy::RustSynergyBridge::DdcExecuteFn cb);
 
     private:
         struct Impl;

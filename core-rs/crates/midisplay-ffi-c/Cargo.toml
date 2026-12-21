@@ -1,0 +1,27 @@
+[package]
+name = "midisplay-ffi-c"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "midisplay_core"
+crate-type = ["staticlib", "rlib"]
+
+[features]
+default = []
+bundled-aec3 = ["midisplay-runtime/bundled-aec3"]
+bundled-opus = ["midisplay-runtime/bundled-opus"]
+
+[dependencies]
+midisplay-clock.workspace = true
+midisplay-proto.workspace = true
+midisplay-runtime.workspace = true
+
+[build-dependencies]
+cbindgen.workspace = true

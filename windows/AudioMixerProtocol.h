@@ -32,6 +32,35 @@ namespace AudioMixer
     inline constexpr uint16_t kDefaultFrameSamples5ms = 240;
     inline constexpr uint16_t kDefaultFrameSamples10ms = 480;
 
+    // The 0x35 clock uses QPC on Windows and continuous time on macOS.
+    // Use the existing canonical axis on the wire, and local time for the
+    // Rust renderer. Only translate before sealing or after authentication.
+    inline std::optional<int64_t> MediaClockOffset(
+        std::string_view localId, std::string_view peerId, std::string_view peerOs,
+        bool synchronized, int64_t peerMinusLocalUs) noexcept
+    {
+        if (peerOs.empty() || peerId.empty()) return std::nullopt;
+        if (PeerProtocol::PeerClockSync::IsLocalCanonicalTimelineAnchor(
+                "windows", peerOs, localId, peerId)) return 0;
+        if (!synchronized) return std::nullopt;
+        return peerMinusLocalUs;
+    }
+
+    inline void MapMediaTimestamp(uint8_t* packet, std::optional<int64_t> offset,
+                                  bool outbound, int64_t arrivalUs = 0) noexcept
+    {
+        // No common clock yet. Disable absolute PTS priming until warmup.
+        if (!offset)
+        {
+            PeerProtocol::WriteBe32(packet + 24, 0);
+            if (!outbound) PeerProtocol::WriteBeInt64(packet + 16, arrivalUs);
+            return;
+        }
+        auto const ts = PeerProtocol::ReadBe64(packet + 16);
+        auto const delta = static_cast<uint64_t>(*offset);
+        PeerProtocol::WriteBe64(packet + 16, outbound ? ts + delta : ts - delta);
+    }
+
     inline constexpr int kDefaultMicRestoreVolume = 70;
     inline constexpr int kDefaultHostRestoreVolume = 60;
     inline constexpr int kDefaultOutputRestoreVolume = 40;
@@ -448,9 +477,52 @@ namespace AudioMixer
         std::string sessionKeyHex;
         std::vector<std::string> capabilities;
         std::string osVersion;
+        // 可选单向回握请求标记（旧版自动忽略）：对端缺失本端会话时置 true，收到后回发一次本端 0x40（requestReply=false），严格 1-RTT 收敛零循环
+        bool requestReply{ false };
 
         bool operator==(AudioSessionHelloPacket const&) const = default;
     };
+
+    struct PeerAudioHelloFingerprint
+    {
+        std::string sessionKeyHex;
+        uint16_t udpMediaPort{ 0 };
+        uint32_t hostShortId{ 0 };
+
+        bool operator==(PeerAudioHelloFingerprint const&) const = default;
+    };
+
+    inline constexpr uint64_t kAudioHelloSelfHealCooldownMs = 3000u;
+
+    // 收到对端 0x40 AudioSessionHello 时，判定是否应回发一次本端既有密钥 0x40（requestReply=false）
+    inline bool ShouldReplyToAudioSessionHello(
+        std::optional<PeerAudioHelloFingerprint> const& previous,
+        PeerAudioHelloFingerprint const& incoming,
+        bool incomingRequestReply) noexcept
+    {
+        if (incomingRequestReply)
+        {
+            return true;
+        }
+        if (!previous.has_value())
+        {
+            return true;
+        }
+        return *previous != incoming;
+    }
+
+    // 缺失对端音频会话时的运行期自愈限频门控（默认 3000ms 冷却）
+    inline bool ShouldSendSelfHealAudioHello(
+        uint64_t nowMs,
+        uint64_t lastAttemptMs,
+        uint64_t cooldownMs = kAudioHelloSelfHealCooldownMs) noexcept
+    {
+        if (lastAttemptMs == 0u)
+        {
+            return true;
+        }
+        return nowMs >= lastAttemptMs && (nowMs - lastAttemptMs) >= cooldownMs;
+    }
 
     struct AudioCatalogSyncPacket
     {
@@ -1178,6 +1250,10 @@ namespace AudioMixer
         for (auto const& c : pkt.capabilities) caps.push_back(Value(c));
         obj["capabilities"] = Value(std::move(caps));
         obj["osVersion"] = Value(pkt.osVersion);
+        if (pkt.requestReply)
+        {
+            obj["requestReply"] = Value(true);
+        }
         return Stringify(Value(std::move(obj)));
     }
 
@@ -1200,6 +1276,7 @@ namespace AudioMixer
             }
         }
         if (auto const* f = root->Get("osVersion")) pkt.osVersion = f->AsString();
+        if (auto const* f = root->Get("requestReply")) pkt.requestReply = f->AsBool(false);
         return pkt;
     }
 

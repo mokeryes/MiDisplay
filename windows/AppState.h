@@ -212,6 +212,8 @@ public:
     // —— 跨屏键鼠共享 (Soft KVM Symmetric v2) ——
     void StartSoftKvm();
     void ReloadSoftKvmConfig();
+    bool KvmEngineV3Enabled() const noexcept { return m_kvmEngineV3Enabled; }
+    void SetKvmEngineV3Enabled(bool enabled);
     void SetElevatedStartupTaskEnabled(bool enabled);
     void SetInputServiceEnabled(bool enabled);
     void UpdateInputService();
@@ -404,6 +406,7 @@ private:
     void StartEntry(std::shared_ptr<MonitorEntry> const& entry);
     void StopEntry(std::shared_ptr<MonitorEntry> const& entry);
     void EnsureBleManager();
+    void RefreshDdcDisplayKeyMap();
     void EnsureDdcManager();
     void ProbeDdcForEntry(std::shared_ptr<MonitorEntry> const& entry);
     void RefreshDdcResolvedInputs(MonitorEntry& entry) const;
@@ -478,6 +481,9 @@ private:
     void TryBackgroundUpgradeMonitorApk(std::shared_ptr<MonitorEntry> const& entry);
     bool IsSmartMonitorConfirmedActiveOnPeer(MonitorEntry const& entry) const;
     void ReconcileOffHostDisconnect();
+    void SyncRustDisplaySyncDiagnostics(
+        std::vector<OffHostDisconnect::MonitorEvaluationInput> const& inputs,
+        uint64_t nowMs);
     static void ClearEntrySoftDisconnectPin(MonitorEntry& entry) noexcept;
     uint64_t MonotonicNowMs() const noexcept;
     void FillHudTarget(HudPayload& hud, MonitorEntry const* entry, std::optional<SystemDisplay::DisplayInfo> const& display) const;
@@ -582,6 +588,8 @@ private:
     std::vector<AudioMixer::AudioEndpointDescriptor> BuildCombinedAudioCatalog() const;
     void EnsureAudioMixerDefaults();
     void SyncAudioMixerRoutingAndHardware();
+    void SendLocalAudioHelloOnlyToPeer(bool requestReply, char const* reason);
+    void MaybeSelfHealMissingPeerAudioSession(std::string const& reason);
     void SendAudioSessionHandshakeToPeer();
     void SendAudioCatalogSyncToPeer(bool force = false);
     void SendAudioStateSyncToPeer();
@@ -614,6 +622,7 @@ private:
     std::unique_ptr<ClipboardAndFileSync::Manager> m_clipSync;
     std::unique_ptr<SoftKvm::Engine> m_softKvm;
     SoftKvm::SoftKvmConfig m_softKvmConfig{};
+    bool m_kvmEngineV3Enabled{ true };
 
     // —— 方案 #1 实屏校准会话状态（托盘线程真值 + 原子/叶子锁热路径镜像）——
     static constexpr uint64_t kCalibrationIdleTimeoutMs = 10ULL * 60ULL * 1000ULL;
@@ -658,6 +667,7 @@ private:
     std::wstring m_diagnosticFeedback;
     uint64_t m_ddcRelayReqSeq{ 0 };
     bool m_wasPeerControlConnected{ false };
+    uint64_t m_lastPeerControlSessionGen{ 0 };
     uint64_t m_suppressOsLayoutCallbackUntilMs{ 0 };
     uint64_t m_suppressOsLayoutPushUntilMs{ 0 };
     std::string m_hostId;
@@ -685,6 +695,8 @@ private:
     std::chrono::steady_clock::time_point m_monotonicEpoch{ std::chrono::steady_clock::now() };
 
     std::vector<SystemDisplay::DisplayInfo> m_displays;
+    mutable std::mutex m_ddcDisplayKeyMapMutex;
+    std::unordered_map<std::wstring, std::wstring> m_ddcDisplayKeyMap;
     std::vector<SystemDisplay::InactiveAvailableDisplay> m_inactiveAvailableDisplays;
     bool m_lastInactiveDisplayQueryOk{ true };
     int32_t m_lastInactiveDisplayQueryStatus{ 0 };
@@ -764,6 +776,9 @@ private:
     AudioMixer::AudioCatalogSyncPacket m_localAudioCatalog{};
     std::map<std::string, AudioMixer::AudioCatalogSyncPacket> m_remoteAudioCatalogs;
     std::map<std::string, AudioMixer::AudioStreamSubscriptionPacket> m_remoteAudioSubscriptions;
+    std::optional<AudioMixer::AudioSessionHelloPacket> m_pendingPeerAudioHello;
+    std::map<std::string, AudioMixer::PeerAudioHelloFingerprint> m_peerAudioHelloFingerprints;
+    uint64_t m_lastAudioHelloSelfHealMs{ 0 };
     std::array<uint8_t, AudioMixer::kSessionKeyBytes> m_localAudioSessionKey{};
     std::string m_localAudioSessionKeyHex;
     uint64_t m_audioLamportClock{ 1 };

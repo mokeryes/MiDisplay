@@ -70,7 +70,7 @@
     <ClCompile>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
-      <AdditionalIncludeDirectories>$(ProjectDir);$(ProjectDir)..\third_party\webrtc_aec3\include;$(GeneratedFilesDir);$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir);$(ProjectDir)..\third_party\webrtc_aec3\include;$(ProjectDir)..\core-rs\include;$(GeneratedFilesDir);$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <AdditionalOptions>/utf-8 /permissive- %(AdditionalOptions)</AdditionalOptions>
       <LanguageStandard>stdcpp20</LanguageStandard>
       <ConformanceMode>true</ConformanceMode>
@@ -83,7 +83,8 @@
       <SubSystem>Windows</SubSystem>
       <DelayLoadDLLs>dbghelp.dll;d2d1.dll;dwrite.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>windowsapp.lib;d2d1.lib;dwrite.lib;gdi32.lib;gdiplus.lib;dwmapi.lib;shell32.lib;shlwapi.lib;advapi32.lib;user32.lib;comctl32.lib;bcrypt.lib;ws2_32.lib;iphlpapi.lib;ole32.lib;oleaut32.lib;uuid.lib;mmdevapi.lib;avrt.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalLibraryDirectories>$(ProjectDir)..\core-rs\target\x86_64-pc-windows-msvc\release;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>windowsapp.lib;d2d1.lib;dwrite.lib;gdi32.lib;gdiplus.lib;dwmapi.lib;shell32.lib;shlwapi.lib;advapi32.lib;user32.lib;comctl32.lib;bcrypt.lib;ws2_32.lib;iphlpapi.lib;ole32.lib;oleaut32.lib;uuid.lib;mmdevapi.lib;avrt.lib;midisplay_core.lib;userenv.lib;ntdll.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <Manifest>
       <AdditionalManifestFiles>app.manifest</AdditionalManifestFiles>
@@ -98,6 +99,10 @@
       <Optimization>Disabled</Optimization>
       <RuntimeLibrary>MultiThreadedDebugDLL</RuntimeLibrary>
     </ClCompile>
+    <Link>
+      <!-- Release midisplay_core.lib links /MD (msvcrt.lib); suppress it under Debug (/MDd) to avoid LNK4098 without switching to /MT. -->
+      <IgnoreSpecificDefaultLibraries>msvcrt.lib;%(IgnoreSpecificDefaultLibraries)</IgnoreSpecificDefaultLibraries>
+    </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
     <ClCompile>
@@ -163,10 +168,14 @@
     <ClInclude Include="PeerLink.h" />
     <ClInclude Include="PeerProtocol.h" />
     <ClInclude Include="PortHostSync.h" />
+    <ClInclude Include="RustAudioSyncBridge.h" />
+    <ClInclude Include="RustClipboardFileBridge.h" />
+    <ClInclude Include="RustSynergyBridge.h" />
     <ClInclude Include="ScreenCalibrationOverlay.h" />
     <ClInclude Include="ScreenIpBinding.h" />
     <ClInclude Include="SoftKvmEngine.h" />
     <ClInclude Include="SoftKvmProtocol.h" />
+    <ClInclude Include="RustKvmBatch.h" />
     <ClInclude Include="SystemDisplay.h" />
     <ClInclude Include="TransferCapsuleHud.h" />
     <ClInclude Include="TrayIcon.h" />
@@ -205,9 +214,6 @@
     </ClCompile>
     <ClCompile Include="AppState.cpp" />
     <ClCompile Include="AudioMixerEngine.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-    </ClCompile>
-    <ClCompile Include="..\third_party\webrtc_aec3\src\midisplay_aec3.cc">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="BleClient.cpp" />

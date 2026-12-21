@@ -1042,6 +1042,34 @@ namespace
         EXPECT_EQ(sched.QueuedCountForStream(10), 1u);
     }
 
+    void TestRustTransferTerminals()
+    {
+        ClipboardAndFileSync::MultiTransferTracker mt;
+        EXPECT_TRUE(mt.Begin("ack", ClipboardSync::TransferDirection::Sending, "Test",
+            ClipboardSync::PasteTargetKind::OtherApp, "", 1, 1, 200, true));
+        EXPECT_TRUE(!mt.AcceptsAck("ack", 200, 200));
+        EXPECT_TRUE(!mt.MarkCompleted("ack", 2));
+        EXPECT_TRUE(mt.MarkSendStreamEndSent("ack", 3, 200, 1));
+        EXPECT_TRUE(!mt.AcceptsAck("ack", 199, 200));
+        EXPECT_TRUE(!mt.AcceptsAck("ack", 201, 201));
+        EXPECT_TRUE(mt.AcceptsAck("ack", 200, 200));
+        EXPECT_TRUE(mt.Pause("ack", 10));
+        EXPECT_TRUE(mt.Tick(30000).ackTimeoutSends.empty());
+        EXPECT_TRUE(mt.Resume("ack", 30000));
+        EXPECT_TRUE(mt.Tick(44999).ackTimeoutSends.empty());
+        EXPECT_EQ(mt.Tick(45000).ackTimeoutSends.size(), 1u);
+        EXPECT_EQ(mt.FindSnapshot("ack")->phase, ClipboardSync::TransferPhase::Failed);
+        EXPECT_TRUE(!mt.AcceptsAck("ack", 200, 200));
+        EXPECT_TRUE(!mt.MarkCompleted("ack", 45001));
+
+        ScopedTempDir dst("rust_totals");
+        ClipboardSync::FileTransferReceiver rx("bad", dst.path, true);
+        EXPECT_TRUE(rx.OnManifest({ "bad", true, "", true, 1, 30 }));
+        EXPECT_TRUE(!rx.OnStreamEnd({ "bad", "transfer", 0, true, "", 30, 1 }));
+        EXPECT_TRUE(rx.IsAborted() && !rx.IsCompleted());
+        EXPECT_TRUE(!md_transfer_accept_chunk(UINT64_MAX, 1, UINT64_MAX));
+    }
+
     // 12. 多槽 MultiTransferTracker：独立 slotId、单调 seq、4 活跃+暂停豁免+8 总上限、墓碑防复活、W1 全中止
     void TestMultiTransferTrackerTombstoneAndConcurrency()
     {
@@ -1854,7 +1882,7 @@ namespace
         std::string const tid = "tr-col-001";
         ClipboardSync::FileTransferReceiver rx(tid, dst.path, /*sanitizeForWindows=*/true);
 
-        ClipboardSync::FileStreamManifestPayload mf{ tid, true, "", true, 10, 0 };
+        ClipboardSync::FileStreamManifestPayload mf{ tid, true, "", true, 10, 84 };
         EXPECT_TRUE(rx.OnManifest(mf));
 
         auto feedFile = [&](uint32_t entryId, std::string const& relPath, std::string const& content) {
@@ -1896,7 +1924,7 @@ namespace
         feedDir(13, "Project/dir?a");
         feedFile(14, "Project/dir?a/y.txt", "DIR_B_Y");
 
-        ClipboardSync::FileStreamEndPayload tend{ tid, "transfer", 0, true, "", 0, 10 };
+        ClipboardSync::FileStreamEndPayload tend{ tid, "transfer", 0, true, "", 84, 10 };
         EXPECT_TRUE(rx.OnStreamEnd(tend));
         EXPECT_TRUE(rx.IsCompleted());
         EXPECT_EQ(rx.FilesDone(), 10);
@@ -2156,6 +2184,7 @@ int main()
     RunTest("Fallback-Default 6.0s Amber Capsule Notice & Path Summary", TestFallbackDefaultCapsuleNoticeAndPathSummary);
     RunTest("0x2A Pause/Resume Codec Round-Trip & TransferPhase::Paused(5) Helpers", TestPauseResumeControlCodecAndPhaseEnum);
     RunTest("BulkFrameScheduler P0/P1/P2 + DRR + 64KB/256KB + 2-Frame Quota + PurgeStream", TestBulkFrameSchedulerPriorityDrrAndPurge);
+    RunTest("Rust transfer ACK, pause deadline, terminal and size guards", TestRustTransferTerminals);
     RunTest("MultiTransferTracker Concurrency(4/8), Paused Quota Exemption & Tombstone Guard", TestMultiTransferTrackerTombstoneAndConcurrency);
     RunTest("Paused In-Flight Chunk Absorption, Zero-Loss Resume SHA-256 & W3 Cancel", TestPauseInFlightAbsorptionZeroLossResumeAndCancelNoStreamEnd);
     RunTest("16-Slot FileTokenTable (10min TTL) & W1/W2 Watchdog Timeouts (Paused Exempt)", TestFileTokenTableAndWatchdogTimeouts);

@@ -1,0 +1,25 @@
+[package]
+name = "midisplay-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Phase 1+ opt-in bundled C++17 WebRTC AEC3 compilation (off in Phase 0).
+bundled-aec3 = []
+# Phase 1.5 opt-in bundled pure C99 libopus 5 ms CELT static compilation.
+bundled-opus = []
+
+[dependencies]
+midisplay-clock.workspace = true
+midisplay-proto.workspace = true
+serde.workspace = true
+
+[build-dependencies]
+cc.workspace = true

@@ -37,6 +37,9 @@ final class ScreenCalibrationController: ObservableObject {
 
     /// 由 `AppState` 注入：原地刷新 `systemDisplays` 与 `peerLink.localTopology`（防回环）
     var onRefreshLocalDisplays: (() -> Void)?
+    /// Phase 3 RustSynergyBridge 共享弱引用（由 `AppState` 注入）
+    weak var synergyBridge: RustSynergyBridge?
+    private var lastSyncedRustDeltaMm: Double = 0.0
 
     private unowned let peerLink: PeerLinkController
     private unowned let softKvm: SoftKvmController
@@ -244,6 +247,7 @@ final class ScreenCalibrationController: ObservableObject {
         softKvm.enterCalibrationSession(asDriver: activeDriverHostId == localHostId)
         installDirectEventMonitorsIfNeeded()
         renderOverlayNow(preferredInitiatorScreenPoint: currentCursorCGPoint())
+        syncRustCalibrationStart(driverHostId: activeDriverHostId, nowMs: tsMs)
         if let cursorPt = currentCursorCGPoint() {
             updateGuidesAndBroadcastCursor(cgPoint: cursorPt, dragging: false, forceSend: true)
         }
@@ -329,7 +333,8 @@ final class ScreenCalibrationController: ObservableObject {
             peerLink.sendCalibrationStateSync(payload)
         }
 
-        teardownCalibrationSession(logReason: logReason, preserveKvmSession: true)
+        syncRustCalibrationConfirm(nowMs: peerLink.canonicalNowMs())
+        teardownCalibrationSession(logReason: logReason, preserveKvmSession: true, skipRustCancel: true)
     }
 
     func abortCalibration(reason: String, notifyPeer: Bool) {
@@ -689,6 +694,7 @@ final class ScreenCalibrationController: ObservableObject {
         softKvm.enterCalibrationSession(asDriver: localIsDriver)
         installDirectEventMonitorsIfNeeded()
         renderOverlayNow(preferredInitiatorScreenPoint: localIsInitiator ? currentCursorCGPoint() : nil)
+        syncRustCalibrationStart(driverHostId: activeDriverHostId, nowMs: payload.tsMs)
         resetInactivityTimer()
 
         AppLogger.shared.info(
@@ -747,7 +753,11 @@ final class ScreenCalibrationController: ObservableObject {
 
     // MARK: - 5. 内部渲染、几何判定、坐标补偿与观察者接线
 
-    private func teardownCalibrationSession(logReason: String, preserveKvmSession: Bool) {
+    private func teardownCalibrationSession(
+        logReason: String,
+        preserveKvmSession: Bool,
+        skipRustCancel: Bool = false
+    ) {
         inactivityTimer?.invalidate()
         inactivityTimer = nil
         stopDragRenderTimer()
@@ -776,9 +786,56 @@ final class ScreenCalibrationController: ObservableObject {
         }
 
         overlay.hideAll()
+        if !skipRustCancel {
+            let cancelReason: RustCalibrationReason =
+                (!logReason.hasPrefix("user_commit") && (logReason.contains("abort") || logReason.contains("esc")))
+                ? .abortSafety
+                : .userCancel
+            syncRustCalibrationCancel(
+                reason: cancelReason,
+                nowMs: peerLink.canonicalNowMs()
+            )
+        }
         softKvm.exitCalibrationSession(preserveActiveSession: preserveKvmSession)
 
         AppLogger.shared.info("实屏校准已结束 (reason=\(logReason), preserveKvm=\(preserveKvmSession))", category: .peer)
+    }
+
+    // MARK: - Phase 3 RustSynergyBridge 校准状态同步
+
+    private func syncRustCalibrationActiveIntent(_ active: Bool) {
+        synergyBridge?.setCalibrationActive(active)
+    }
+
+    private func syncRustCalibrationStart(driverHostId: String, nowMs: Int64) {
+        lastSyncedRustDeltaMm = 0.0
+        syncRustCalibrationActiveIntent(true)
+        guard let bridge = synergyBridge,
+              let firstSeamId = currentResolution.seams.first?.seamId ?? activeSeamDrag?.seam.seamId else {
+            return
+        }
+        _ = bridge.calibration(.start(
+            calibrationId: calibrationId,
+            activeDriverHostId: driverHostId,
+            seamId: firstSeamId,
+            nowMs: nowMs
+        ))
+    }
+
+    private func syncRustCalibrationConfirm(nowMs: Int64) {
+        if let bridge = synergyBridge {
+            _ = bridge.calibration(.confirm(nowMs: nowMs))
+        }
+        syncRustCalibrationActiveIntent(false)
+        lastSyncedRustDeltaMm = 0.0
+    }
+
+    private func syncRustCalibrationCancel(reason: RustCalibrationReason, nowMs: Int64) {
+        if let bridge = synergyBridge {
+            _ = bridge.calibration(.cancel(reason: reason, nowMs: nowMs))
+        }
+        syncRustCalibrationActiveIntent(false)
+        lastSyncedRustDeltaMm = 0.0
     }
 
     private func effectiveCurrentLayout() -> UnifiedWorkspaceLayout? {
@@ -855,6 +912,11 @@ final class ScreenCalibrationController: ObservableObject {
         drag.draftLayout = nextDraft
         drag.lastDeltaMm = displayReadoutMm
         activeSeamDrag = drag
+        let deltaDiff = displayReadoutMm - lastSyncedRustDeltaMm
+        if abs(deltaDiff) >= 0.5, let bridge = synergyBridge {
+            _ = bridge.calibration(.adjustOffset(deltaMm: deltaDiff))
+            lastSyncedRustDeltaMm = displayReadoutMm
+        }
         return drag
     }
 

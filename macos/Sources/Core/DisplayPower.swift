@@ -79,6 +79,10 @@ struct SystemDisplayInfo: Identifiable, Equatable {
     let vendorId: UInt32
     let modelId: UInt32
     let serialNumber: UInt32
+    /// EDID 生产周（`DisplayWeekManufacture`，1..54；不可用时为 nil，用于区分同型号多屏 HDMI/DP 音频端点）
+    let manufactureWeek: Int?
+    /// EDID 生产年（`DisplayYearManufacture`，如 2025；不可用时为 nil）
+    let manufactureYear: Int?
     /// 规范化（大写）的 CoreGraphics 显示器 UUID，跨插拔 / 重启稳定
     let displayUUID: String?
     /// 视频链路族（HDMI / DP），无法判定时为 nil
@@ -113,6 +117,8 @@ struct SystemDisplayInfo: Identifiable, Equatable {
         vendorId: UInt32 = 0,
         modelId: UInt32 = 0,
         serialNumber: UInt32 = 0,
+        manufactureWeek: Int? = nil,
+        manufactureYear: Int? = nil,
         displayUUID: String? = nil,
         transportFamily: DisplayTransportFamily? = nil,
         isConfirmedDpDownstream: Bool = false,
@@ -140,6 +146,8 @@ struct SystemDisplayInfo: Identifiable, Equatable {
         self.vendorId = vendorId
         self.modelId = modelId
         self.serialNumber = serialNumber
+        self.manufactureWeek = manufactureWeek
+        self.manufactureYear = manufactureYear
         let trimmedUUID = displayUUID?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         self.displayUUID = (trimmedUUID?.isEmpty ?? true) ? nil : trimmedUUID
         self.transportFamily = transportFamily
@@ -1270,6 +1278,8 @@ final class SystemDisplayManager {
     private var cachedVendorIds: [CGDirectDisplayID: UInt32] = [:]
     private var cachedModelIds: [CGDirectDisplayID: UInt32] = [:]
     private var cachedSerialNumbers: [CGDirectDisplayID: UInt32] = [:]
+    private var cachedManufactureWeeks: [CGDirectDisplayID: Int] = [:]
+    private var cachedManufactureYears: [CGDirectDisplayID: Int] = [:]
     /// 记录已观测到的内置显示器 ID（同步落盘），防止重启/更新或极端 macOS 版本软关闭内置屏后 `CGSGetDisplayList` 临时漏返该 ID
     private(set) var knownBuiltinDisplayIds: Set<CGDirectDisplayID> = [] {
         didSet {
@@ -1516,9 +1526,35 @@ final class SystemDisplayManager {
                 }
             }
             if displayUUID == nil { displayUUID = cachedUUIDs[id] }
+            if !isBuiltin, transportFamily == nil, let dict = infoDict {
+                let transportInfo = Self.resolveTransportInfo(infoDict: dict)
+                transportFamily = transportInfo.family
+                isConfirmedDpDownstream = transportInfo.confirmedDpDownstream
+                if let transportFamily {
+                    cachedTransports[id] = transportFamily
+                    cachedConfirmedDpDownstream[id] = isConfirmedDpDownstream
+                }
+            }
             if !isBuiltin, !isActive, transportFamily == nil {
                 transportFamily = cachedTransports[id]
                 isConfirmedDpDownstream = cachedConfirmedDpDownstream[id] ?? false
+            }
+
+            let rawWeek = (infoDict?["DisplayWeekManufacture"] as? NSNumber)?.intValue
+            let rawYear = (infoDict?["DisplayYearManufacture"] as? NSNumber)?.intValue
+            let manufactureWeek: Int?
+            if let w = rawWeek, w > 0, w <= 54 {
+                cachedManufactureWeeks[id] = w
+                manufactureWeek = w
+            } else {
+                manufactureWeek = cachedManufactureWeeks[id]
+            }
+            let manufactureYear: Int?
+            if let y = rawYear, y >= 1990, y <= 2245 {
+                cachedManufactureYears[id] = y
+                manufactureYear = y
+            } else {
+                manufactureYear = cachedManufactureYears[id]
             }
 
             let screenSizeMm: CGSize
@@ -1554,6 +1590,8 @@ final class SystemDisplayManager {
                     vendorId: vendorId,
                     modelId: modelId,
                     serialNumber: serialNumber,
+                    manufactureWeek: manufactureWeek,
+                    manufactureYear: manufactureYear,
                     displayUUID: displayUUID,
                     transportFamily: transportFamily,
                     isConfirmedDpDownstream: isConfirmedDpDownstream,
@@ -1577,6 +1615,8 @@ final class SystemDisplayManager {
         cachedVendorIds = cachedVendorIds.filter { retainedIds.contains($0.key) }
         cachedModelIds = cachedModelIds.filter { retainedIds.contains($0.key) }
         cachedSerialNumbers = cachedSerialNumbers.filter { retainedIds.contains($0.key) }
+        cachedManufactureWeeks = cachedManufactureWeeks.filter { retainedIds.contains($0.key) }
+        cachedManufactureYears = cachedManufactureYears.filter { retainedIds.contains($0.key) }
 
         return DisplayPowerPolicy.sorted(results)
     }

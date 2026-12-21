@@ -31,6 +31,15 @@
 
 namespace AudioMixer
 {
+#ifndef MIDISPLAY_AUDIO_ENGINE_BACKEND_DEFINED
+#define MIDISPLAY_AUDIO_ENGINE_BACKEND_DEFINED
+    enum class AudioEngineBackend : uint8_t
+    {
+        Legacy = 0,
+        RustSyncV3 = 1,
+    };
+#endif
+
     // =========================================================================
     // 1. 三级本机闭嘴状态与纯逻辑分类器（跨平台可单测）
     // =========================================================================
@@ -1177,6 +1186,9 @@ namespace AudioMixer
 
         // 周期诊断遥测（活跃流期间每 5000ms 上报一次）
         std::function<void(AudioDiagnosticStatsPacket const&)> onDiagnosticsUpdated;
+
+        // 收到未登记对端 shortId 的音频 UDP 包时触发（供 AppState 自愈补发 0x40 握手）
+        std::function<void(uint32_t /*peerShortId*/)> onUnknownPeerUdpPacket;
     };
 
     struct LocalEndpointOsState
@@ -1230,13 +1242,18 @@ namespace AudioMixer
             uint32_t peerHostShortId,
             std::string const& peerIp,
             uint16_t peerUdpPort,
-            std::array<uint8_t, kSessionKeyBytes> const& sessionKey16);
+            std::array<uint8_t, kSessionKeyBytes> const& sessionKey16,
+            std::string const& peerPublicHex = {}, bool syncClock = false);
+
+        void UpdateMediaClock(std::string const& peerHostId, std::optional<int64_t> offsetUs);
 
         void UpdatePeerEndpoint(
             std::string const& peerHostId,
             std::string const& peerIp);
 
         void RemovePeerSession(std::string const& peerHostId);
+
+        bool HasPeerSession(std::string const& peerHostId) const;
 
         std::optional<PeerSessionTargetInfo> GetPeerSessionTarget(std::string const& peerHostId) const;
 
@@ -1262,6 +1279,13 @@ namespace AudioMixer
         bool IsRunning() const noexcept;
         bool IsDirectHardwareBypass() const noexcept;
         LocalSilenceLevel CurrentSilenceLevel() const noexcept;
+
+        // Phase 1 Rust Core (M7 零回声同步音频) 后端切换、声学偏移与 Log-Chirp 标定接口
+        void SetAudioEngineBackend(AudioEngineBackend backend);
+        AudioEngineBackend GetAudioEngineBackend() const noexcept;
+        bool SetEndpointUserAcousticOffsetMs(std::string const& endpointId, double offsetMs);
+        bool StartAcousticChirpCalibration(std::string const& endpointId);
+        int PollAcousticChirpCalibration(double& outDelayMs, float& outSnrDb);
 
     private:
         struct Impl;
