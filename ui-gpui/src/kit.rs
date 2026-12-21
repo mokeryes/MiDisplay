@@ -2,6 +2,7 @@ use super::{
     dispatch, icons,
     model::{Action, Model},
 };
+use crate::layout::ui;
 use gpui::{prelude::*, *};
 use std::{
     cell::Cell,
@@ -22,15 +23,15 @@ pub fn haze() -> Vec<BoxShadow> {
     vec![shade(9., 32., 0x0a112232), shade(1., 4., 0x0a112215)]
 }
 pub fn row() -> Div {
-    div().flex().items_center().gap(px(8.))
+    div().flex().items_center().gap(ui(8.))
 }
 pub fn col() -> Div {
     div().flex().flex_col()
 }
 pub fn txt(s: impl Into<SharedString>, size: f32) -> Div {
     div()
-        .text_size(px(size))
-        .line_height(px(size * 1.4))
+        .text_size(ui(size))
+        .line_height(ui(size * 1.4))
         .whitespace_nowrap()
         .child(s.into())
 }
@@ -39,7 +40,7 @@ pub fn bold(s: impl Into<SharedString>, size: f32) -> Div {
 }
 pub fn icon(name: &str, size: f32) -> Svg {
     let path = icons::path(name);
-    svg().data(format!(r#"<svg width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="{path}" stroke="white" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>"#).as_bytes()).size(px(size)).flex_none()
+    svg().data(format!(r#"<svg width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="{path}" stroke="white" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>"#).as_bytes()).size(ui(size)).flex_none()
 }
 pub fn logo(h: usize, w: f32) -> Svg {
     let data: &[u8] = if h == 0 {
@@ -47,7 +48,7 @@ pub fn logo(h: usize, w: f32) -> Svg {
     } else {
         include_bytes!("../assets/mac-silhouette.svg")
     };
-    svg().data(data).w(px(w)).h(px(w * 0.75)).flex_none()
+    svg().data(data).w(ui(w)).h(ui(w * 0.75)).flex_none()
 }
 static IMAGES: LazyLock<Vec<Arc<Image>>> = LazyLock::new(|| {
     let assets: [&[u8]; 11] = [
@@ -106,19 +107,19 @@ impl Kit {
     pub fn signal(&self, fg: Rgba) -> Div {
         let moving = !self.m.on(12);
         row()
-            .gap(px(2.))
+            .gap(ui(2.))
             .children(
                 [6., 13., 18., 8., 15., 9.]
                     .into_iter()
                     .enumerate()
                     .map(|(j, h)| {
-                        let b = div().h(px(h)).w(px(2.)).rounded_full().bg(fg);
+                        let b = div().h(ui(h)).w(ui(2.)).rounded_full().bg(fg);
                         if moving {
                             b.with_animation(
                                 ("level", j),
                                 Animation::new(std::time::Duration::from_millis(880)).repeat(),
                                 move |d, v| {
-                                    d.h(px(h
+                                    d.h(ui(h
                                         * (0.72
                                             + 0.28 * (v * std::f32::consts::TAU + j as f32).cos())))
                                 },
@@ -195,7 +196,7 @@ impl Kit {
     pub fn card(&self) -> Div {
         col()
             .flex_none()
-            .rounded(px(24.))
+            .rounded(ui(24.))
             .bg(self.face)
             .shadow(if self.m.soft {
                 self.relief(false, true)
@@ -211,14 +212,14 @@ impl Kit {
         row()
             .gap_0()
             .rounded_full()
-            .p(px(3.))
+            .p(ui(3.))
             .bg(self.pad)
             .shadow(self.shadow(true))
     }
     pub fn btn(&self, id: &str, a: Action, symbol: &str, label: &str, active: bool) -> Button {
         let mut b = act(id, a)
-            .h(px(38.))
-            .px(px(14.))
+            .h(ui(38.))
+            .px(ui(14.))
             .rounded_full()
             .bg(if active { self.ink } else { self.pad })
             .text_color(if active { self.bg } else { self.ink })
@@ -260,7 +261,8 @@ impl Kit {
         } else {
             (17., 6.)
         };
-        let set = move |x: Pixels| {
+        let set = move |x: Pixels, w: &Window| {
+            let thumb = thumb * crate::layout::scale(w);
             let b = bounds.get();
             if b.size.width > px(thumb) {
                 dispatch(f(
@@ -276,7 +278,7 @@ impl Kit {
             .focusable()
             .tab_stop(true)
             .focus_visible(|s| s.border_1().border_color(self.sub))
-            .h(px(26.))
+            .h(ui(26.))
             .relative()
             .cursor_pointer()
             .flex_1()
@@ -288,7 +290,7 @@ impl Kit {
             .child(
                 div()
                     .w_full()
-                    .h(px(height))
+                    .h(ui(height))
                     .rounded_full()
                     .bg(self.line)
                     .shadow(self.shadow(true))
@@ -304,18 +306,18 @@ impl Kit {
                 div()
                     .absolute()
                     .left(relative(v as f32 / 100.))
-                    .ml(px(-thumb * v as f32 / 100.))
-                    .size(px(thumb))
+                    .ml(ui(-thumb * v as f32 / 100.))
+                    .size(ui(thumb))
                     .rounded_full()
                     .bg(rgb(0xffffff))
                     .shadow_md()
                     .border_1()
                     .border_color(rgb(0xdedfe4)),
             )
-            .on_mouse_down(MouseButton::Left, move |e, _, _| down(e.position.x))
-            .on_mouse_move(move |e, _, _| {
+            .on_mouse_down(MouseButton::Left, move |e, w, _| down(e.position.x, w))
+            .on_mouse_move(move |e, w, _| {
                 if e.pressed_button == Some(MouseButton::Left) {
-                    set(e.position.x)
+                    set(e.position.x, w)
                 }
             })
             .on_key_down(move |e, _, cx| {
@@ -341,8 +343,8 @@ impl Kit {
     pub fn knob(&self, v: u32, label: &str) -> Button {
         let center = Rc::new(Cell::new(Point::<Pixels>::default()));
         let c = center.clone();
-        let move_to = move |p: Point<Pixels>| {
-            let d = p - center.get();
+        let move_to = move |p: Point<Pixels>, w: &Window| {
+            let d = (p - center.get()) / crate::layout::scale(w);
             if let Some(level) = dial_value(d.x.into(), d.y.into()) {
                 dispatch(Action::Gain(level))
             }
@@ -368,7 +370,7 @@ impl Kit {
         );
         row()
             .id("gain-dial")
-            .size(px(174.))
+            .size(ui(174.))
             .relative()
             .justify_center()
             .cursor_pointer()
@@ -383,7 +385,7 @@ impl Kit {
             )
             .child(
                 col()
-                    .size(px(128.))
+                    .size(ui(128.))
                     .rounded_full()
                     .relative()
                     .text_color(rgb(0x18191d))
@@ -393,7 +395,7 @@ impl Kit {
                     .justify_center()
                     .child(
                         row()
-                            .gap(px(2.))
+                            .gap(ui(2.))
                             .items_baseline()
                             .child(bold(v.to_string(), 32.))
                             .child(bold("%", 16.)),
@@ -401,7 +403,7 @@ impl Kit {
                     .child(
                         txt(label.to_owned(), 12.)
                             .text_color(rgb(0x5a5a63))
-                            .max_w(px(105.))
+                            .max_w(ui(105.))
                             .truncate(),
                     ),
             )
@@ -412,10 +414,10 @@ impl Kit {
                     .absolute()
                     .size_full(),
             )
-            .on_mouse_down(MouseButton::Left, move |e, _, _| down(e.position))
-            .on_mouse_move(move |e, _, _| {
+            .on_mouse_down(MouseButton::Left, move |e, w, _| down(e.position, w))
+            .on_mouse_move(move |e, w, _| {
                 if e.pressed_button == Some(MouseButton::Left) {
-                    move_to(e.position)
+                    move_to(e.position, w)
                 }
             })
             .on_scroll(move |e, _, cx| {

@@ -95,7 +95,7 @@ impl Kit {
             .child(
                 row()
                     .flex_wrap()
-                    .gap(px(8.))
+                    .gap(ui(8.))
                     .children(p.targets.iter().enumerate().map(|(i, t)| {
                         self.btn(
                             &format!("target-{i}"),
@@ -140,7 +140,7 @@ impl Kit {
             );
         }
         col()
-            .gap(px(16.))
+            .gap(ui(16.))
             .child(general)
             .child(keys)
             .child(permissions)
@@ -156,7 +156,7 @@ impl Kit {
             ))
             .child(
                 row()
-                    .gap(px(8.))
+                    .gap(ui(8.))
                     .child(self.pill("打开目录", pref("pref.logs", 0), "folder"))
                     .child(self.pill("导出诊断日志", pref("pref.export", 0), "up"))
                     .child(self.pill("清空日志", pref("pref.clear", 0), "")),
@@ -176,14 +176,14 @@ impl Kit {
             update = update.child(self.pill(label, pref(op, 0), ""))
         }
         col()
-            .gap(px(16.))
+            .gap(ui(16.))
             .child(
                 self.sheet()
                     .child(
                         row()
-                            .h(px(84.))
-                            .gap(px(14.))
-                            .child(art(5).size(px(42.)))
+                            .h(ui(84.))
+                            .gap(ui(14.))
+                            .child(art(5).size(ui(42.)))
                             .child(self.line(
                                 "MiDisplay",
                                 &format!("版本 {} · GPUI · Apple Silicon", p.version),

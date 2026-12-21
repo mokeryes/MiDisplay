@@ -11,6 +11,8 @@ impl Render for Surface {
         if *TRACE {
             eprintln!("profile render role={}", self.role);
         }
+        #[cfg(windows)]
+        w.set_rem_size(px(16. * layout::fit(self.role, w.viewport_size())));
         let k = Kit::new(self.model);
         let root = col()
             .font_family("Noto Sans SC")
@@ -26,7 +28,7 @@ impl Render for Surface {
                 .font_family("Noto Sans SC")
                 .into_any_element(),
             CENTER => k
-                .center(f32::from(w.viewport_size().width))
+                .center(w)
                 .children(live::options(&k))
                 .children(live::confirm(&k))
                 .font_family("Noto Sans SC")

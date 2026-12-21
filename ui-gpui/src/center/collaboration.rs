@@ -102,15 +102,15 @@ impl Kit {
                     self.live_switch(&id, on, action)
                 } else {
                     self.btn(&id, action, "", "", false)
-                        .h(px(34.))
-                        .px(px(12.))
+                        .h(ui(34.))
+                        .px(ui(12.))
                         .child(txt(label, 12.))
                 });
             }
         }
         if let Some(v) = e.progress {
             col().child(r).child(
-                div().bg(self.pad).rounded_full().h(px(3.)).child(
+                div().bg(self.pad).rounded_full().h(ui(3.)).child(
                     div()
                         .rounded_full()
                         .bg(self.ink)
@@ -151,7 +151,7 @@ impl Kit {
         }
     }
     pub(super) fn peer_list(&self, c: &Peers) -> Div {
-        let mut body = col().gap(px(16.));
+        let mut body = col().gap(ui(16.));
         if !c.pending.is_empty() {
             body = body.child(
                 self.group("连接请求")
@@ -162,7 +162,7 @@ impl Kit {
             self.sheet()
                 .child(
                     row()
-                        .gap(px(8.))
+                        .gap(ui(8.))
                         .child(bold("已连接设备", 17.))
                         .child(self.count(usize::from(c.connected().is_some())))
                         .child(div().flex_1())
@@ -220,15 +220,15 @@ impl Kit {
         }];
         remote.off = active.is_none();
         let diagram = row()
-            .h(px(255.))
-            .rounded(px(19.))
+            .h(ui(255.))
+            .rounded(ui(19.))
             .bg(self.pad)
-            .my(px(18.))
-            .gap(px(44.))
+            .my(ui(18.))
+            .gap(ui(44.))
             .justify_center()
             .child(
                 col()
-                    .gap(px(10.))
+                    .gap(ui(10.))
                     .items_center()
                     .child(self.monitor(remote, 202.))
                     .child(
@@ -236,26 +236,26 @@ impl Kit {
                             active.map_or("未连接", |e| e.title.as_str()).to_owned(),
                             13.,
                         )
-                        .max_w(px(220.))
+                        .max_w(ui(220.))
                         .truncate(),
                     ),
             )
             .child(self.icon(if linked { "transfer" } else { "x" }, 32.))
             .child(
                 col()
-                    .gap(px(10.))
+                    .gap(ui(10.))
                     .items_center()
                     .child(self.monitor(self.m.screens[4], 202.))
                     .child(txt("本机", 13.)),
             );
         col()
-            .gap(px(16.))
+            .gap(ui(16.))
             .child(
                 self.sheet()
                     .child(
                         row()
                             .justify_between()
-                            .h(px(32.))
+                            .h(ui(32.))
                             .child(bold("跨设备控制", 17.))
                             .child(self.jump(2, "排列与校准")),
                     )
@@ -270,7 +270,7 @@ impl Kit {
             )
     }
     pub(super) fn peer_records(&self, c: &Peers, files: bool) -> Div {
-        let mut body = col().gap(px(16.)).child(
+        let mut body = col().gap(ui(16.)).child(
             self.group("共享功能")
                 .child(self.peer_rows(&c.sharing, "", false)),
         );
@@ -306,12 +306,12 @@ impl Kit {
     }
     pub(crate) fn peer_panel(&self, c: &Peers) -> Div {
         let active = c.connected();
-        let mut devices = self.track().rounded(px(16.)).h(px(62.));
+        let mut devices = self.track().rounded(ui(16.)).h(ui(62.));
         if let Some(e) = active {
             let h = e.host as usize;
             devices = devices.child(
                 self.segment("connected-peer", Peer(h), self.m.peer == Some(h))
-                    .rounded(px(13.))
+                    .rounded(ui(13.))
                     .child(self.logo(h, 28.))
                     .child(
                         col()
@@ -323,10 +323,10 @@ impl Kit {
         } else {
             devices = devices.justify_center().child(self.go(3, "连接设备"))
         }
-        let mut body = col().gap(px(10.)).child(
+        let mut body = col().gap(ui(10.)).child(
             self.card()
-                .p(px(16.))
-                .gap(px(9.))
+                .p(ui(16.))
+                .gap(ui(9.))
                 .child(
                     row()
                         .justify_between()
@@ -344,9 +344,9 @@ impl Kit {
         ] {
             body = body.child(
                 self.card()
-                    .min_h(px(if page == 6 { 174. } else { 164. }))
-                    .p(px(16.))
-                    .gap(px(6.))
+                    .min_h(ui(if page == 6 { 174. } else { 164. }))
+                    .p(ui(16.))
+                    .gap(ui(6.))
                     .child(
                         row()
                             .justify_between()

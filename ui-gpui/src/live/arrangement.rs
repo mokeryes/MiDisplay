@@ -99,8 +99,8 @@ impl Kit {
     }
     fn arrangement(&self, l: &Layout, drag: Option<Motion>, width: f32) -> Div {
         let mut head = row()
-            .h(px(32.))
-            .gap(px(8.))
+            .h(ui(32.))
+            .gap(ui(8.))
             .child(bold("屏幕排列", 17.))
             .child(self.count(l.tiles.len()))
             .child(div().flex_1());
@@ -168,15 +168,15 @@ impl Kit {
         };
         let mut stage = div()
             .id("stage")
-            .h(px(505.))
+            .h(ui(505.))
             .flex_none()
             .bg(self.pad)
-            .rounded(px(19.))
+            .rounded(ui(19.))
             .relative()
             .overflow_hidden()
-            .on_mouse_move(move |e, _, _| {
+            .on_mouse_move(move |e, window, _| {
                 if drag.is_some() && e.pressed_button == Some(MouseButton::Left) {
-                    let (x, y) = point(e.position);
+                    let (x, y) = point(e.position / crate::layout::scale(window));
                     dispatch(Device(Op::Arrange(Drag::Move(x, y))))
                 }
             })
@@ -209,22 +209,22 @@ impl Kit {
                     .absolute()
                     .items_center()
                     .justify_center()
-                    .gap(px(2.))
+                    .gap(ui(2.))
                     .left(relative(x / width))
-                    .top(px(y))
+                    .top(ui(y))
                     .w(relative(w / width))
-                    .h(px(h))
+                    .h(ui(h))
                     .overflow_hidden()
                     .bg(self.face)
-                    .rounded(px(9.))
+                    .rounded(ui(9.))
                     .border_1()
                     .border_color(self.sub.opacity(0.65))
                     .child(self.logo(t.host, 32.))
                     .child(bold(t.name.clone(), 13.).truncate())
                     .when(!l.active, |d| {
                         d.cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, move |e, _, _| {
-                                let (x, y) = point(e.position);
+                            .on_mouse_down(MouseButton::Left, move |e, window, _| {
+                                let (x, y) = point(e.position / crate::layout::scale(window));
                                 dispatch(Device(Op::Arrange(Drag::Start(id, x, y))))
                             })
                     })
@@ -243,16 +243,16 @@ impl Kit {
                 if (x + w - a).abs() < 1. && dy > 5. {
                     stage = stage.child(
                         seam.left(relative(a / width))
-                            .top(px(top))
-                            .w(px(3.))
-                            .h(px(dy)),
+                            .top(ui(top))
+                            .w(ui(3.))
+                            .h(ui(dy)),
                     )
                 } else if (y + h - b).abs() < 1. && dx > 5. {
                     stage = stage.child(
                         seam.left(relative(left / width))
-                            .top(px(b))
+                            .top(ui(b))
                             .w(relative(dx / width))
-                            .h(px(3.)),
+                            .h(ui(3.)),
                     )
                 }
             }
@@ -275,9 +275,9 @@ impl Kit {
                         stage = stage.child(
                             div()
                                 .absolute()
-                                .left(px(fixed))
+                                .left(ui(fixed))
                                 .h_full()
-                                .w(px(1.))
+                                .w(ui(1.))
                                 .bg(self.ink.opacity(0.4)),
                         )
                     }
@@ -293,9 +293,9 @@ impl Kit {
                         stage = stage.child(
                             div()
                                 .absolute()
-                                .top(px(fixed))
+                                .top(ui(fixed))
                                 .w_full()
-                                .h(px(1.))
+                                .h(ui(1.))
                                 .bg(self.ink.opacity(0.4)),
                         )
                     }
@@ -310,13 +310,13 @@ impl Kit {
                 .child(txt("暂无活跃显示器", 14.))
         }
         self.card()
-            .p(px(18.))
-            .gap(px(16.))
+            .p(ui(18.))
+            .gap(ui(16.))
             .child(head)
             .child(stage)
             .child(
                 row()
-                    .h(px(32.))
+                    .h(ui(32.))
                     .justify_between()
                     .child(
                         txt("拖动屏幕调整位置，靠近边缘或中心线时自动吸附。", 12.)
@@ -324,7 +324,7 @@ impl Kit {
                     )
                     .child(
                         row()
-                            .child(div().w(px(14.)).h(px(4.)).bg(rgb(0x34d399)))
+                            .child(div().w(ui(14.)).h(ui(4.)).bg(rgb(0x34d399)))
                             .child(txt("可跨接缝", 12.)),
                     )
                     .child(

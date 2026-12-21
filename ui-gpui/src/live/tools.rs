@@ -41,8 +41,8 @@ impl Render for Binding {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         bold(self.label.clone(), 13.)
             .rounded_full()
-            .px(px(16.))
-            .py(px(8.))
+            .px(ui(16.))
+            .py(ui(8.))
             .bg(rgb(0x202124))
             .text_color(rgb(0xffffff))
     }
@@ -74,13 +74,13 @@ impl Kit {
             label,
             false,
         )
-        .h(px(32.))
-        .px(px(12.))
+        .h(ui(32.))
+        .px(ui(12.))
     }
     fn tool_switch(&self, key: u32, op: &'static str, on: bool) -> Div {
         self.track()
-            .w(px(116.))
-            .h(px(34.))
+            .w(ui(116.))
+            .h(ui(34.))
             .children(["关", "开"].into_iter().enumerate().map(|(i, label)| {
                 self.segment(
                     &format!("{op}{i}"),
@@ -102,7 +102,7 @@ impl Kit {
             0
         };
         let mut items = col()
-            .gap(px(12.))
+            .gap(ui(12.))
             .child(
                 row()
                     .child(bold(t.backend.clone(), 15.))
@@ -111,7 +111,7 @@ impl Kit {
             )
             .child(txt(t.capabilities.clone(), 13.).text_color(self.sub))
             .child(
-                self.track().h(px(38.)).children(
+                self.track().h(ui(38.)).children(
                     ["自动", "Gamma", "遮罩"]
                         .into_iter()
                         .enumerate()
@@ -160,7 +160,7 @@ impl Kit {
                 );
             }
             if !t.candidates.is_empty() {
-                items = items.child(bold("端口学习", 15.).mt(px(8.))).child(
+                items = items.child(bold("端口学习", 15.).mt(ui(8.))).child(
                     txt(
                         "已排除本机锚定端口。试切前请确认可以用显示器按键切回。",
                         12.,
@@ -186,7 +186,7 @@ impl Kit {
         let generation = l.snapshot.generation;
         let b = |name: &str, op, v| self.tool_btn(key, name, op, v);
         let mut items = col()
-            .gap(px(12.))
+            .gap(ui(12.))
             .child(txt(s.detail.status.clone(), 13.).text_color(self.sub))
             .child(
                 row()
@@ -297,7 +297,7 @@ impl Kit {
         items
     }
     fn tool_content(&self, l: &State, key: u32) -> Div {
-        let mut body = col().gap(px(14.));
+        let mut body = col().gap(ui(14.));
         let Some(s) = l.screen(key) else {
             return body.child(txt("未发现可配置的外接屏", 14.));
         };
@@ -355,10 +355,10 @@ pub(super) fn editor(k: &Kit, l: &State, key: u32) -> Div {
                 .bg(k.bg)
                 .border_1()
                 .border_color(k.line)
-                .rounded(px(28.))
-                .p(px(22.))
-                .gap(px(14.))
-                .w(px(542.))
+                .rounded(ui(28.))
+                .p(ui(22.))
+                .gap(ui(14.))
+                .w(ui(542.))
                 .max_w(relative(0.94))
                 .max_h(relative(0.9))
                 .shadow(vec![shade(30., 80., 0x10122130)])
@@ -375,7 +375,7 @@ pub(super) fn editor(k: &Kit, l: &State, key: u32) -> Div {
                         .child(div().flex_1())
                         .child(
                             k.btn("close-tools", Device(Op::Cancel), "x", "", false)
-                                .size(px(32.))
+                                .size(ui(32.))
                                 .p_0(),
                         ),
                 )

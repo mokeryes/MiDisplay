@@ -47,7 +47,7 @@ impl Kit {
                 "信号源映射"
             })
             .flex_1()
-            .min_h(px(217.));
+            .min_h(ui(217.));
         if s.builtin {
             map = map.child(
                 self.item(48., false)
@@ -68,7 +68,7 @@ impl Kit {
                 self.item(48., false)
                     .child(txt(p.label.clone(), 13.).truncate().text_color(self.sub))
                     .when(!s.off && p.code == s.input, |d| {
-                        d.child(div().size(px(6.)).rounded_full().bg(rgb(0x15996a)))
+                        d.child(div().size(ui(6.)).rounded_full().bg(rgb(0x15996a)))
                     })
                     .child(div().flex_1())
                     .when(h >= 0, |d| d.child(self.logo(h as usize, 20.)))
@@ -80,8 +80,8 @@ impl Kit {
                             "",
                             false,
                         )
-                        .h(px(34.))
-                        .px(px(12.))
+                        .h(ui(34.))
+                        .px(ui(12.))
                         .child(txt(name, 12.))
                         .child(self.icon("swap", 13.)),
                     ),
@@ -100,7 +100,7 @@ impl Kit {
                 },
                 12.,
             )
-            .mt(px(12.))
+            .mt(ui(12.))
             .text_color(self.sub),
         )
     }
@@ -114,12 +114,12 @@ impl Kit {
         let key = s.key;
         let set = move |name, value| Device(Op::Setting(key, name, value));
         let d = &s.detail;
-        let mut body = col().gap(px(6.)).min_w_0();
+        let mut body = col().gap(ui(6.)).min_w_0();
         if let Some(code) = port {
             if let Some(p) = s.ports.iter().find(|p| p.code == code) {
                 body = body
                     .child(txt(format!("{} · {}", s.name, p.label), 14.).text_color(self.sub))
-                    .child(self.track().h(px(42.)).children((0..2).map(|h| {
+                    .child(self.track().h(ui(42.)).children((0..2).map(|h| {
                         self.segment(
                             model::HOSTS[h],
                             set(if h == 0 { "win" } else { "mac" }, code),
@@ -165,8 +165,8 @@ impl Kit {
                     self.option_row(
                         label,
                         self.track()
-                            .w(px(232.))
-                            .h(px(36.))
+                            .w(ui(232.))
+                            .h(ui(36.))
                             .children(items.iter().enumerate().map(|(j, name)| {
                                 self.segment(name, set(op, j as u32), active == j as i32)
                                     .child(txt(*name, 13.))
@@ -186,7 +186,7 @@ impl Kit {
                     self.option_row(
                         "对比度",
                         row()
-                            .w(px(232.))
+                            .w(ui(232.))
                             .child(self.slider("contrast", v, move |v| set("contrast", v)))
                             .child(txt(format!("{v}%"), 13.)),
                     ),
@@ -214,8 +214,8 @@ impl Kit {
                 self.option_row(
                     "多屏同步切源",
                     self.track()
-                        .w(px(128.))
-                        .h(px(34.))
+                        .w(ui(128.))
+                        .h(ui(34.))
                         .child(
                             self.segment("sync-off", set("sync", 0), !d.sync)
                                 .child("关"),
@@ -227,7 +227,7 @@ impl Kit {
         if !d.phase.is_empty() {
             body = body.child(txt(d.phase.clone(), 13.).text_color(self.sub));
         }
-        let mut actions = row().flex_wrap().gap(px(8.)).mt(px(6.));
+        let mut actions = row().flex_wrap().gap(ui(8.)).mt(ui(6.));
         if s.physical() && !s.off {
             actions = actions
                 .child(self.pill("识别屏幕", set("identify", 0), "monitor"))
@@ -281,10 +281,10 @@ pub(crate) fn options(k: &Kit) -> Option<Div> {
                         .bg(k.bg)
                         .border_1()
                         .border_color(k.line)
-                        .rounded(px(28.))
-                        .p(px(20.))
-                        .gap(px(12.))
-                        .w(px(446.))
+                        .rounded(ui(28.))
+                        .p(ui(20.))
+                        .gap(ui(12.))
+                        .w(ui(446.))
                         .max_h(relative(0.94))
                         .shadow(vec![shade(30., 80., 0x10122130)])
                         .child(
@@ -303,7 +303,7 @@ pub(crate) fn options(k: &Kit) -> Option<Div> {
                                 .child(div().flex_1())
                                 .child(
                                     k.btn("close-options", Device(Op::Cancel), "x", "", false)
-                                        .size(px(32.))
+                                        .size(ui(32.))
                                         .p_0(),
                                 ),
                         )
