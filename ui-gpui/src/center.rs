@@ -70,7 +70,7 @@ impl Kit {
         let on = self.m.on(i);
         self.live_switch(&format!("toggle{i}"), on, Switch(i))
     }
-    fn live_switch(&self, id: &str, on: bool, a: Action) -> Button {
+    pub(crate) fn live_switch(&self, id: &str, on: bool, a: Action) -> Button {
         act(id, a)
             .w(px(39.))
             .h(px(23.))
@@ -840,6 +840,9 @@ impl Kit {
         self.sheet().child(row().h(px(84.)).pl(px(8.)).child(art(5).size(px(34.))).child(bold("MiDisplay",20.))).child(txt("控制中心 · 内置主题预览",14.)).child(self.item(73.,false).child(self.line("模拟环境","2 台电脑、3 台外接显示器、2 块内置屏幕"))).child(div().text_size(px(12.)).text_color(self.sub).child("本页面不会操作真实设备或修改系统配置。主题、明暗模式与浮雕强度保存在当前预览，设备模拟数据会在重启后重置。剪贴板页的复制按钮会复制所选示例文本。"))
     }
     fn layout(&self) -> Div {
+        if let Some(d) = self.physical_layout() {
+            return d;
+        }
         let m = self.m;
         let head = row()
             .h(px(32.))
@@ -1090,7 +1093,17 @@ impl Kit {
                             .justify_between()
                             .child(bold(
                                 if vol {
-                                    NAMES[m.endpoint].to_owned()
+                                    live::audio::mixer()
+                                        .and_then(|a| {
+                                            a.list(m.mic).get(m.endpoint).map(|t| t.name.clone())
+                                        })
+                                        .unwrap_or_else(|| {
+                                            NAMES
+                                                .get(m.endpoint)
+                                                .copied()
+                                                .unwrap_or("音量")
+                                                .to_owned()
+                                        })
                                 } else {
                                     reading.map_or_else(|| s.label(), |r| r.0)
                                 },

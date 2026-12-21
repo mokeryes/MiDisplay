@@ -470,6 +470,10 @@ pub extern "C" fn md_run(callback: Event) {
                     callback(103, 0, 0);
                     continue;
                 }
+                if cmd == RULERS && live::has_layout() {
+                    dispatch(Action::Device(live::Op::Setting(0, "layout.start", 0)));
+                    continue;
+                }
                 if cmd == RULERS {
                     if model.cal.active {
                         continue;
@@ -561,7 +565,7 @@ pub extern "C" fn md_run(callback: Event) {
                             if role == CENTER {
                                 w.set_window_title(if live::enabled() {
                                     if cfg!(target_os = "macos") {
-                                        "MiDisplay · GPUI G6"
+                                        "MiDisplay · GPUI G7"
                                     } else {
                                         "MiDisplay · GPUI G3"
                                     }

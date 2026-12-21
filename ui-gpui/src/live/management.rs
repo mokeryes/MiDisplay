@@ -229,7 +229,15 @@ impl Kit {
         }
         let mut actions = row().flex_wrap().gap(px(8.)).mt(px(6.));
         if s.physical() && !s.off {
-            actions = actions.child(self.pill("识别屏幕", set("identify", 0), "monitor"));
+            actions = actions
+                .child(self.pill("识别屏幕", set("identify", 0), "monitor"))
+                .when(l.snapshot.layout.is_some(), |d| {
+                    d.child(self.pill(
+                        "校准屏幕",
+                        Device(Op::Setting(0, "layout.start", 0)),
+                        "layout",
+                    ))
+                });
         }
         if d.swap {
             actions = actions.child(self.pill("互换对应", set("swap", 0), "swap"));

@@ -198,6 +198,11 @@ impl Kit {
         body.child(
             self.group("共享功能")
                 .child(
+                    self.item(65., false)
+                        .child(self.line("屏幕排列", "调整跨屏位置与接缝"))
+                        .child(self.jump(2, "前往排列")),
+                )
+                .child(
                     self.item(73., false)
                         .child(self.line("键鼠共享", "在相邻屏幕间移动指针"))
                         .child(self.jump(4, "管理")),

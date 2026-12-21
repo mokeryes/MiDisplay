@@ -15,7 +15,7 @@ sources=(macos/Sources/{Core,App}/**/*.swift)
 sources=(${sources:#*/MonitorSwitchApp.swift})
 flags=(-swift-version 5 -target arm64-apple-macos13.0 "${sdk[@]}" -DGPUI_G3 -I third_party/webrtc_aec3/include -import-objc-header ui-gpui/probe.h)
 if [[ "${1:-}" != --link ]];then
-  swiftc -Onone -whole-module-optimization -emit-object -module-name MiDisplayG4 "${flags[@]}" "${sources[@]}" ui-gpui/macos/{Displays,Management,Tools,Collaboration,Audio,main}.swift -o build/g4/host.o
+  swiftc -Onone -whole-module-optimization -emit-object -module-name MiDisplayG4 "${flags[@]}" "${sources[@]}" ui-gpui/macos/{Displays,Management,Tools,Collaboration,Audio,Arrangement,main}.swift -o build/g4/host.o
 fi
 [[ "${1:-}" != --host ]] || exit 0
 codesign --verify --deep --strict "$base"

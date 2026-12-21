@@ -5,6 +5,7 @@ use super::{
     *,
 };
 use serde::{Deserialize, Serialize};
+mod arrangement;
 pub(crate) mod audio;
 mod management;
 mod tools;
@@ -55,9 +56,12 @@ pub struct Snapshot {
     collaboration: Option<center::collaboration::Peers>,
     #[serde(default)]
     pub(crate) audio: Option<audio::Mixer>,
+    #[serde(default)]
+    layout: Option<arrangement::Layout>,
 }
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Op {
+    Arrange(arrangement::Drag),
     Select(u32),
     Options(u32, Option<u32>),
     Setting(u32, &'static str, u32),
@@ -86,6 +90,7 @@ struct Request {
 #[derive(Default)]
 pub struct State {
     pub(crate) snapshot: Snapshot,
+    motion: Option<arrangement::Motion>,
     selected: u32,
     remote: bool,
     hud: u32,
@@ -103,6 +108,9 @@ pub fn with<T>(f: impl FnOnce(&State) -> T) -> Option<T> {
 }
 pub(crate) fn peers<T>(f: impl FnOnce(&center::collaboration::Peers) -> T) -> Option<T> {
     with(|s| s.snapshot.collaboration.as_ref().map(f)).flatten()
+}
+pub fn has_layout() -> bool {
+    with(|s| s.snapshot.layout.is_some()).unwrap_or(false)
 }
 pub fn enabled() -> bool {
     with(|_| ()).is_some()
@@ -181,10 +189,14 @@ impl State {
                 "blind" => "此屏仅支持写入，无法回读",
                 "protected" => "请保留至少一块开启的屏幕",
                 "mismatch" => "亮度与请求不同，已显示回读值",
+                "layoutDenied" => "屏幕重叠或布局不可用，已保留原排列",
                 "stale" => "设备状态已变化，请重试",
                 "unconfirmed" => "设备未确认，请刷新核对",
                 _ => "操作失败，请检查连接与权限",
             };
+        }
+        if self.snapshot.layout != s.layout {
+            self.motion = None;
         }
         self.snapshot = s;
         if let Some(k) = self.tools {
@@ -266,6 +278,10 @@ impl State {
             op
         };
         let (key, kind, value) = match op {
+            Op::Arrange(d) => {
+                let Some(v) = self.motion(d) else { return };
+                v
+            }
             Op::Setting(k, "tools", _) => {
                 self.options = None;
                 self.confirm = None;
@@ -377,7 +393,7 @@ impl State {
             Op::Refresh => (0, "refresh", 0),
             Op::All => (0, "all", 0),
         };
-        if key != 0 && !kind.starts_with("audio.") {
+        if key != 0 && kind != "layout.move" && !kind.starts_with("audio.") {
             let Some(s) = self.screen(key) else { return };
             if self.pending.get(&key).is_some_and(|r| {
                 r.op != kind || !matches!(kind, "light" | "contrast" | "audio.volume")
@@ -714,6 +730,13 @@ impl Kit {
                     .bg(self.face),
                 )
             })
+            .when(l.snapshot.layout.is_some(), |d| {
+                d.child(self.pill(
+                    "校准屏幕",
+                    Device(Op::Setting(0, "layout.start", 0)),
+                    "layout",
+                ))
+            })
             .child(self.live_status(l))
     }
     pub fn live_overview(&self, l: &State) -> Div {
@@ -731,8 +754,14 @@ impl Kit {
             .child(div().flex_1())
             .child(self.pill("屏幕排列", Page(2), "layout"))
             .child(
-                self.btn("cal", Action::Window(RULERS), "", "校准屏幕", true)
-                    .h(px(36.)),
+                self.btn(
+                    "cal",
+                    Device(Op::Setting(0, "layout.start", 0)),
+                    "",
+                    "校准屏幕",
+                    true,
+                )
+                .h(px(36.)),
             );
         let mut wall = self.sheet().pb(px(25.)).child(head);
         if count == 0 {
