@@ -30,6 +30,8 @@ use scene::Surface;
 pub const PANEL: u32 = 1;
 pub const CENTER: u32 = 2;
 pub const HUD: u32 = 3;
+const HUD_WIDTH: f32 = 316.;
+const HUD_HEIGHT: f32 = 68.;
 pub const RULERS: u32 = 4;
 pub const NOTICE: u32 = 16;
 const CLEAR: u32 = 5;
@@ -131,7 +133,12 @@ fn options(role: u32, display: &dyn PlatformDisplay) -> WindowOptions {
         ),
         HUD => Bounds::centered_at(
             point(safe.center().x, safe.bottom() - px(108.)),
-            size(px(392.), px(144.)),
+            // Windows composites the whole popup backdrop, including shadow padding.
+            if cfg!(windows) {
+                size(px(HUD_WIDTH), px(HUD_HEIGHT))
+            } else {
+                size(px(392.), px(144.))
+            },
         ),
         PANEL => Bounds::centered_at(
             safe.center(),

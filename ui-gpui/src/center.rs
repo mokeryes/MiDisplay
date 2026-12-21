@@ -1130,8 +1130,8 @@ impl Kit {
             reading.as_ref().map_or(s.light, |r| r.1)
         };
         row()
-            .w(ui(316.))
-            .h(ui(68.))
+            .w(ui(HUD_WIDTH))
+            .h(ui(HUD_HEIGHT))
             .pl(ui(13.))
             .pr(ui(22.))
             .gap(ui(14.))
@@ -1139,7 +1139,7 @@ impl Kit {
             .bg(rgba(if m.dark { 0x242831df } else { 0xf8fafdcc }))
             .border_1()
             .border_color(rgba(if m.dark { 0xffffff24 } else { 0xffffffdb }))
-            .shadow(haze())
+            .when(!cfg!(windows) || !hardware, |d| d.shadow(haze()))
             .child(
                 self.bubble(42.)
                     .bg(rgba(if m.dark { 0xffffff24 } else { 0xffffffdb }))
@@ -1707,7 +1707,12 @@ impl Kit {
             .border_color(self.face.opacity(0.7))
             .bg(self.bg)
             .when(!m.soft && !m.dark, |d| {
-                d.child(art(8).absolute().inset_0().size_full())
+                // The Windows client has a different aspect ratio from the Mac artwork.
+                // Stretch only the gradient so both edge colors stay visible on resize.
+                let backdrop = art(8).absolute().inset_0().size_full();
+                #[cfg(windows)]
+                let backdrop = backdrop.object_fit(ObjectFit::Fill);
+                d.child(backdrop)
             })
             .text_color(self.ink)
             .text_size(ui(14.))

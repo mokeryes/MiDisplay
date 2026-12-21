@@ -112,14 +112,15 @@ void issue(unsigned code, unsigned arg = 0)
 }
 // The Windows backdrop can show through the transparent GPUI corners.
 // Clip to the client area, excluding any non-client frame and corner hit targets.
-bool clipPanel(HWND win)
+bool clipPopup(HWND win, unsigned role)
 {
     RECT frame{}, client{};
     POINT origin{};
     const auto dpi = GetDpiForWindow(win);
     if (!dpi || !GetWindowRect(win, &frame) || !GetClientRect(win, &client) || !ClientToScreen(win, &origin))
         return false;
-    const int diameter = 2 * md_panel_radius(client.right, dpi);
+    // The HUD client fits the capsule. Use its actual height at the current DPI.
+    const int diameter = role == 3 ? client.bottom : 2 * md_panel_radius(client.right, dpi);
     OffsetRect(&client, origin.x - frame.left, origin.y - frame.top);
     // CreateRoundRectRgn excludes the bottom and right edges.
     HRGN region = CreateRoundRectRgn(client.left, client.top, client.right + 1, client.bottom + 1, diameter, diameter);
@@ -147,7 +148,7 @@ void configure(HWND win, unsigned role)
     if (role == 1)
     {
         panel = win;
-        if (!clipPanel(win))
+        if (!clipPopup(win, role))
             std::fprintf(stderr, "Could not clip the shortcut panel\n");
         // Anchor to the work area adjacent to the primary taskbar.
         x = info.rcWork.right - width;
@@ -166,6 +167,8 @@ void configure(HWND win, unsigned role)
             SetWindowLongPtrW(win, GWL_EXSTYLE, style | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED);
             if (!SetLayeredWindowAttributes(win, 0, 255, LWA_ALPHA))
                 return fail();
+            if (role == 3 && !clipPopup(win, role))
+                std::fprintf(stderr, "Could not clip the HUD\n");
         }
         if (role == 4)
         {
