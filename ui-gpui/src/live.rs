@@ -5,6 +5,8 @@ use super::{
     *,
 };
 use serde::{Deserialize, Serialize};
+mod management;
+pub(crate) use management::options;
 const LOCAL: usize = if cfg!(target_os = "windows") { 0 } else { 1 };
 use std::{
     cell::RefCell,
@@ -35,6 +37,8 @@ struct Screen {
     ports: Vec<Port>,
     input: u32,
     writable: bool,
+    #[serde(default)]
+    detail: management::Detail,
 }
 #[derive(Debug, Deserialize, Default, PartialEq, Eq)]
 pub struct Snapshot {
@@ -49,6 +53,8 @@ pub struct Snapshot {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Op {
     Select(u32),
+    Options(u32, Option<u32>),
+    Setting(u32, &'static str, u32),
     Host(usize),
     Light(u32, u32),
     Power(u32, bool),
@@ -81,6 +87,7 @@ pub struct State {
     pending: HashMap<u32, Request>,
     queued: HashMap<u32, u64>,
     confirm: Option<Op>,
+    options: Option<(u32, Option<u32>)>,
     error: &'static str,
 }
 thread_local! {static LIVE:RefCell<Option<State>>=const { RefCell::new(None) };}
@@ -138,6 +145,7 @@ impl State {
             return;
         }
         if self.snapshot.generation != s.generation {
+            self.options = None;
             self.confirm = None;
             self.queued.clear();
             self.error = if self.pending.is_empty() {
@@ -158,6 +166,7 @@ impl State {
             self.error = match s.result.as_str() {
                 "ok" | "software" | "restore" => "",
                 "refresh" => "已刷新",
+                "copied" => "已复制脱敏兼容性报告",
                 "blind" => "此屏仅支持写入，无法回读",
                 "protected" => "请保留至少一块开启的屏幕",
                 "mismatch" => "亮度与请求不同，已显示回读值",
@@ -169,14 +178,14 @@ impl State {
         self.snapshot = s;
         if !self
             .screen(self.selected)
-            .is_some_and(|s| s.attached(self.remote))
+            .is_some_and(|s| !self.remote || s.attached(true))
         {
             self.remote = false;
             self.selected = self
                 .snapshot
                 .displays
                 .iter()
-                .find(|s| !s.off)
+                .find(|s| s.physical() && !s.off)
                 .or_else(|| self.snapshot.displays.first())
                 .map_or(0, |s| s.key)
         }
@@ -243,6 +252,25 @@ impl State {
             op
         };
         let (key, kind, value) = match op {
+            Op::Options(k, port) => {
+                let id = if k == 0 { self.selected } else { k };
+                if self.screen(id).is_some() {
+                    self.options = Some((id, port));
+                    self.error = "";
+                }
+                return;
+            }
+            Op::Setting(k, op, v) => {
+                if !confirmed && matches!(op, "swap" | "rebuild") {
+                    self.confirm = Some(Op::Setting(k, op, v));
+                    self.options = None;
+                    return;
+                }
+                if matches!(op, "tools" | "mac" | "win" | "auto" | "identify") {
+                    self.options = None;
+                }
+                (k, op, v)
+            }
             Op::Host(h) => {
                 if let Some(s) = self
                     .snapshot
@@ -285,6 +313,7 @@ impl State {
                 return;
             }
             Op::Cancel => {
+                self.options = None;
                 self.confirm = None;
                 return;
             }
@@ -300,10 +329,10 @@ impl State {
                 if self.queued.get(&k) == Some(&id) {
                     self.queued.remove(&k);
                     if let Some(&r) = self.pending.get(&k)
-                        && r.op == "light"
+                        && matches!(r.op, "light" | "contrast")
                     {
                         self.send(r, callback, cx);
-                        if model.on(9) {
+                        if r.op == "light" && model.on(9) {
                             md_request(HUD, 0);
                         }
                     }
@@ -321,7 +350,7 @@ impl State {
             if self
                 .pending
                 .get(&key)
-                .is_some_and(|r| r.op != "light" || kind != "light")
+                .is_some_and(|r| r.op != kind || !matches!(kind, "light" | "contrast"))
             {
                 self.error = "请等待当前操作完成";
                 return;
@@ -347,9 +376,11 @@ impl State {
             value,
         };
         self.pending.insert(key, req);
-        if kind == "light" {
-            self.hud = key;
-            model.volume_hud = false;
+        if matches!(kind, "light" | "contrast") {
+            if kind == "light" {
+                self.hud = key;
+                model.volume_hud = false;
+            }
             if let std::collections::hash_map::Entry::Vacant(e) = self.queued.entry(key) {
                 e.insert(req.request);
                 cx.spawn(async move |cx| {
@@ -387,7 +418,7 @@ pub fn hud() -> Option<(String, u32)> {
 }
 impl Screen {
     fn attached(&self, remote: bool) -> bool {
-        !remote || self.ports.iter().any(|p| p.host == (1 - LOCAL) as i32)
+        self.physical() && (!remote || self.ports.iter().any(|p| p.host == (1 - LOCAL) as i32))
     }
     fn has_mode(&self) -> bool {
         // A detached display may retain a 1 × 1 placeholder mode.
@@ -533,7 +564,11 @@ impl Kit {
         })
     }
     pub fn live_panel(&self, l: &State) -> Div {
-        let Some(s) = l.screen(l.selected) else {
+        let Some(s) = l
+            .screen(l.selected)
+            .filter(|s| s.physical())
+            .or_else(|| l.snapshot.displays.iter().find(|s| s.physical()))
+        else {
             return self
                 .card()
                 .p(px(20.))
@@ -652,7 +687,12 @@ impl Kit {
             .child(self.live_status(l))
     }
     pub fn live_overview(&self, l: &State) -> Div {
-        let screens: Vec<_> = l.snapshot.displays.iter().filter(|s| !s.builtin).collect();
+        let screens: Vec<_> = l
+            .snapshot
+            .displays
+            .iter()
+            .filter(|s| s.physical() && !s.builtin)
+            .collect();
         let count = screens.len();
         let head = row()
             .h(px(36.))
@@ -679,6 +719,11 @@ impl Kit {
             let j = i % 3;
             let id = format!("stand{k}");
             let machine = act(&id, Device(Op::Select(k)))
+                .when(cfg!(target_os = "macos"), |d| {
+                    d.on_mouse_down(MouseButton::Right, move |_, _, _| {
+                        dispatch(Device(Op::Options(k, None)))
+                    })
+                })
                 .on_click(|_, _, _| dispatch(Page(1)))
                 .h(px(157.))
                 .child(self.live_image(s, i, 211.));
@@ -742,7 +787,13 @@ impl Kit {
             .gap(px(8.))
             .children(l.snapshot.displays.iter().enumerate().map(|(j, t)| {
                 let on = s.key == t.key;
+                let key = t.key;
                 act(&format!("select{}", t.key), Device(Op::Select(t.key)))
+                    .when(cfg!(target_os = "macos"), |d| {
+                        d.on_mouse_down(MouseButton::Right, move |_, _, _| {
+                            dispatch(Device(Op::Options(key, None)))
+                        })
+                    })
                     .flex_1()
                     .min_w(px(140.))
                     .flex_col()
@@ -755,6 +806,44 @@ impl Kit {
                     .child(self.live_image(t, j, if t.builtin { 84. } else { 102. }))
                     .child(bold(t.name.clone(), 13.).max_w(px(138.)).truncate())
             }));
+        if !s.physical() {
+            let more = if s.detail.kind == "offline" {
+                self.pill(
+                    "连接与修复",
+                    Device(Op::Setting(s.key, "tools", 0)),
+                    "right",
+                )
+            } else {
+                self.pill("刷新", Device(Op::Refresh), "reset")
+            };
+            return col()
+                .gap(px(16.))
+                .child(self.card().p(px(14.)).child(chooser))
+                .child(
+                    self.sheet()
+                        .child(
+                            row()
+                                .child(bold(s.name.clone(), 20.))
+                                .child(div().flex_1())
+                                .child(more),
+                        )
+                        .child(
+                            txt(
+                                format!(
+                                    "{} · {}",
+                                    s.channel,
+                                    if s.detail.kind == "offline" {
+                                        s.detail.status.clone()
+                                    } else {
+                                        s.spec()
+                                    }
+                                ),
+                                14.,
+                            )
+                            .text_color(self.sub),
+                        ),
+                );
+        }
         let ctrl = self
             .sheet()
             .child(
@@ -769,9 +858,10 @@ impl Kit {
                         )
                     })
                     .child(div().flex_1())
-                    .when(l.snapshot.displays.iter().any(|d| d.off), |d| {
-                        d.child(self.pill("全部开启", Device(Op::All), "power"))
-                    })
+                    .when(
+                        l.snapshot.displays.iter().any(|d| d.off && d.physical()),
+                        |d| d.child(self.pill("全部开启", Device(Op::All), "power")),
+                    )
                     .child(self.pill(s.power(), Device(Op::Power(s.key, s.off)), "power")),
             )
             .child(
@@ -802,7 +892,11 @@ impl Kit {
                     .child(div().w(px(380.)).child(self.live_meter(l, s, 0, false))),
             )
             .child(self.live_status(l));
-        let mut info = self.sheet().flex_1().child(bold("显示器信息", 16.));
+        let mut info = if cfg!(target_os = "macos") {
+            self.group("显示器信息").flex_1().gap_0()
+        } else {
+            self.sheet().flex_1().child(bold("显示器信息", 16.))
+        };
         for (j, (label, value)) in [
             (
                 "分辨率",
@@ -839,6 +933,19 @@ impl Kit {
                     .child(bold(value, 14.)),
             );
         }
+        if cfg!(target_os = "macos") {
+            return col()
+                .gap(px(16.))
+                .child(self.card().p(px(14.)).child(chooser))
+                .child(ctrl)
+                .child(
+                    row()
+                        .items_stretch()
+                        .gap(px(16.))
+                        .child(info)
+                        .child(self.mapping(s)),
+                );
+        }
         let map = self
             .sheet()
             .flex_1()
@@ -863,6 +970,8 @@ impl Kit {
 pub fn confirm(k: &Kit) -> Option<Div> {
     with(|s| {
         let (key, action) = match s.confirm? {
+            Op::Setting(id, "swap", _) => (id, "互换物理屏幕对应关系".into()),
+            Op::Setting(id, "rebuild", _) => (id, "重建显示拓扑".into()),
             Op::Power(id, false) => (id, "软关闭屏幕".to_string()),
             Op::Input(id, v) => (
                 id,
@@ -905,7 +1014,16 @@ pub fn confirm(k: &Kit) -> Option<Div> {
                         .child(txt(d.name.clone(), 14.).truncate())
                         .child(
                             txt(
-                                if matches!(s.confirm, Some(Op::Input(..))) {
+                                if matches!(s.confirm, Some(Op::Setting(_, "swap", _))) {
+                                    "两台显示器的控制目标将互换。"
+                                } else if matches!(s.confirm, Some(Op::Setting(_, "rebuild", _))) {
+                                    "会重新协商外接显示器连接，画面可能暂时中断。"
+                                } else if matches!(s.confirm, Some(Op::Input(..)))
+                                    && d.detail.sync
+                                    && d.detail.multi
+                                {
+                                    "已开启多屏同步切源，其他在线屏幕也可能切换。"
+                                } else if matches!(s.confirm, Some(Op::Input(..))) {
                                     "切换后，本机画面可能暂时不可见。"
                                 } else {
                                     "可在屏幕管理中重新唤醒。"
@@ -946,6 +1064,7 @@ mod tests {
                     ports: vec![],
                     input: 0,
                     writable: false,
+                    detail: Default::default(),
                 })
                 .collect(),
             ..Default::default()
@@ -1007,6 +1126,35 @@ mod tests {
         assert!(state.pending.is_empty());
         assert_eq!(state.selected, 1);
         assert!(state.screen(2).is_none());
+    }
+    #[test]
+    fn catalogue_entries_never_become_panel_targets() {
+        let mut s = snapshot(3);
+        s.displays[0].detail.kind = "offline".into();
+        s.displays[1].detail.kind = "virtual".into();
+        let mut state = State::default();
+        state.apply(s);
+        assert_eq!(state.selected, 3);
+        for id in [1, 2] {
+            let d = state.screen(id).unwrap();
+            assert!(!d.attached(false) && !d.attached(true));
+        }
+    }
+    #[test]
+    fn rebinding_dismisses_stale_dialogs() {
+        let mut state = State::default();
+        state.apply(snapshot(2));
+        state.options = Some((2, Some(23)));
+        state.confirm = Some(super::Op::Setting(2, "swap", 0));
+        let mut changed = snapshot(2);
+        changed.generation = 2;
+        state.apply(changed);
+        assert!(state.options.is_none() && state.confirm.is_none());
+    }
+    #[test]
+    fn legacy_payload_has_no_management_dependency() {
+        let screen: Screen=serde_json::from_str(r#"{"key":2,"name":"test","builtin":false,"width":1,"height":1,"hz":0,"mmW":0,"mmH":0,"channel":"DDC","light":0,"off":true,"canOff":false,"ports":[],"input":0,"writable":false}"#).unwrap();
+        assert!(screen.physical());
     }
     #[test]
     fn disconnected_and_unavailable() {

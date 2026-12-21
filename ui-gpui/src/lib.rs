@@ -43,7 +43,12 @@ static TX: OnceLock<async_channel::Sender<Message>> = OnceLock::new();
 
 #[unsafe(no_mangle)]
 pub extern "C" fn md_request(code: u32, value: u32) -> bool {
-    ((1..=15).contains(&code) || code == NOTICE || code == 17 || code == 18 || code == 19)
+    ((1..=15).contains(&code)
+        || code == NOTICE
+        || code == 17
+        || code == 18
+        || code == 19
+        || (cfg!(target_os = "macos") && code == 21))
         && TX
             .get()
             .is_some_and(|tx| tx.try_send(Message::Host(code, value)).is_ok())
@@ -184,7 +189,14 @@ pub extern "C" fn md_run(callback: Event) {
     app.on_reopen(|_| {
         md_request(CENTER, 0);
     });
-    app.on_open_urls(|_| {
+    app.on_open_urls(move |urls| {
+        if cfg!(target_os = "macos") {
+            for url in urls {
+                if url.len() <= 8192 {
+                    callback(122, url.as_ptr() as usize, url.len() as u32);
+                }
+            }
+        }
         md_request(CENTER, 0);
     });
     app.run(move |cx| {
@@ -298,6 +310,7 @@ pub extern "C" fn md_run(callback: Event) {
                             Message::Host(14, v) => Action::Tab(v as usize),
                             Message::Host(15, _) => Action::Dial,
                             Message::Host(18, v) => Action::Modal(v as usize),
+                            Message::Host(21, _) => Action::Device(live::Op::Options(0, None)),
                             Message::Host(19, v) => Action::Module(v as usize),
                             _ => continue,
                         };
@@ -541,7 +554,11 @@ pub extern "C" fn md_run(callback: Event) {
                         .open_window(opts, move |w, cx| {
                             if role == CENTER {
                                 w.set_window_title(if live::enabled() {
-                                    "MiDisplay · GPUI G3"
+                                    if cfg!(target_os = "macos") {
+                                        "MiDisplay · GPUI G4"
+                                    } else {
+                                        "MiDisplay · GPUI G3"
+                                    }
                                 } else {
                                     "MiDisplay · GPUI G2"
                                 });

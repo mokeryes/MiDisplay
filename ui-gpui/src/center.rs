@@ -23,7 +23,7 @@ impl Kit {
     pub(super) fn sheet(&self) -> Div {
         self.card().px(px(22.)).py(px(20.))
     }
-    fn group(&self, title: &str) -> Div {
+    pub(super) fn group(&self, title: &str) -> Div {
         self.sheet().child(bold(title.to_owned(), 17.).h(px(25.)))
     }
     pub(super) fn count(&self, n: usize) -> Div {

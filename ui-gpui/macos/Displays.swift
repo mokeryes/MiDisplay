@@ -12,6 +12,7 @@ import Combine
     let key: UInt32, name: String, builtin: Bool, width: Int, height: Int, hz: Int
     let mmW: Int, mmH: Int, channel: String, light: Int, off: Bool, canOff: Bool
     let ports: [Port], input: UInt32, writable: Bool
+    let detail: Detail
   }
   struct Snapshot: Encodable {
     let version = 1
@@ -23,6 +24,11 @@ import Combine
     let op: String, value: UInt32
   }
   let state = AppState()
+  let editor = ConnectionEditor()
+  var profiles = [UInt32: UUID]()
+  var bindings = [UInt32: UUID]()
+  var mappings =
+    UserDefaults.standard.dictionary(forKey: "g4-display-maps") as? [String: [String: Int]] ?? [:]
   let session = UInt32.random(in: 1...UInt32.max)
   var handles = [String: UInt32]()
   var aliases =
@@ -32,7 +38,23 @@ import Combine
       !last.contains(where: { $0.key != key && $0.name == name }),
       name.rangeOfCharacter(from: CharacterSet(charactersIn: "<>&\"'")) == nil
     else { return false }
-    aliases[token] = name
+    guard let id = ids[key], let d = state.systemDisplays.first(where: { $0.id == id }) else {
+      return false
+    }
+    if let smart = state.resolvedMonitor(for: id) {
+      var profile = smart.profile
+      profile.name = name
+      state.updateMonitor(profile)
+      aliases[token] = nil
+    } else if let ext = state.externalController(forDisplayId: id) {
+      ext.setCustomName(name)
+      aliases[token] = nil
+    } else if d.isSmartMonitor {
+      state.upsertProfile(for: d) { $0.name = name }
+      aliases[token] = nil
+    } else {
+      aliases[token] = name
+    }
     UserDefaults.standard.set(aliases, forKey: "g3-display-aliases")
     publish(force: true)
     return true
@@ -148,14 +170,16 @@ import Combine
     let mode = CGDisplayCopyDisplayMode(d.id)
     let w = mode?.pixelWidth ?? d.width
     let h = mode?.pixelHeight ?? d.height
+    let token = handles.first(where: { $0.value == key })?.key ?? ""
     return Screen(
       key: key,
-      name: aliases[handles.first(where: { $0.value == key })?.key ?? ""]
+      name: aliases[token] ?? state.externalController(forDisplayId: d.id)?.displayName
         ?? state.resolvedDisplayName(for: d), builtin: d.isBuiltin, width: w, height: h,
       hz: d.refreshRateHz ?? 0,
       mmW: Int(d.widthMm.rounded()), mmH: Int(d.heightMm.rounded()), channel: channel, light: light,
       off: off,
-      canOff: state.canDisableSystemDisplay(d.id), ports: ports, input: input, writable: writable)
+      canOff: state.canDisableSystemDisplay(d.id), ports: mapped(ports, token), input: input,
+      writable: writable, detail: detail(d))
   }
   func publish(_ ack: UInt64 = 0, _ result: String = "", force: Bool = false) {
     guard !stopped else { return }
@@ -182,18 +206,26 @@ import Combine
       map[key] = d.id
       rows.append(describe(d, key: key))
     }
-    let overflow = all.count > 16
+    let newProfiles = catalogue(rows: &rows)
+    let newBindings = map.compactMapValues { state.resolvedMonitor(for: $0)?.id }
+    let overflow =
+      all.count + state.offlineControllers.count
+      + state.systemDisplays.filter({ !$0.isPhysical }).count > 16
     let topology =
-      ids != map || last.map(\.key) != rows.map(\.key)
+      profiles != newProfiles || bindings != newBindings || ids != map
+      || last.map(\.key) != rows.map(\.key)
       || last.map { $0.ports.map(\.code) } != rows.map { $0.ports.map(\.code) }
     guard force || topology || last != rows || ack != 0 || lastOverflow != overflow else { return }
     if topology || generation == 0 {
-      if ids != map {
+      jobs.values.forEach { $0.cancel() }
+      if ids != map || bindings != newBindings {
         readback.removeAll()
         inputReads.removeAll()
       }
       generation &+= 1
     }
+    profiles = newProfiles
+    bindings = newBindings
     ids = map
     last = rows
     lastOverflow = overflow
@@ -211,7 +243,7 @@ import Combine
     }
     if topology || force || ack != 0 {
       log(
-        "G3 generation=\(generation) displays=\(rows.count) channels=\(rows.map(\.channel)) levels=\(rows.map(\.light)) ack=\(ack) result=\(result)"
+        "G4 generation=\(generation) displays=\(rows.count) channels=\(rows.map(\.channel)) levels=\(rows.map(\.light)) ack=\(ack) result=\(result)"
       )
     }
   }
@@ -238,6 +270,13 @@ import Combine
       publish(c.request, "stale")
       return
     }
+    if c.op == "swap" || c.op == "rebuild" {
+      guard switching.isEmpty && !state.isTopologyRebuildBusy else {
+        publish(c.request, "denied")
+        return
+      }
+    }
+    if manage(c) { return }
     if c.op == "all" {
       state.enableAllSystemDisplays()
       publish(c.request, "restore")
@@ -312,7 +351,11 @@ import Combine
       {
         state.setInputFromPanel(input, for: smart)
       } else if let ext, let option = ext.inputOptions.first(where: { code($0.spec) == c.value }) {
-        state.switchExternalDisplayInput(ext, to: option.spec)
+        if state.syncInputSwitchInPanel && state.canSyncSwitchAllDisplays {
+          state.syncSwitchAllDisplays(initiatedBy: ext, to: option.spec)
+        } else {
+          state.switchExternalDisplayInput(ext, to: option.spec)
+        }
       } else {
         publish(c.request, "denied")
         return
@@ -353,6 +396,7 @@ import Combine
   }
   func stop() {
     stopped = true
+    editor.close()
     signals.forEach { $0.cancel() }
     observers.removeAll()
     jobs.values.forEach { $0.cancel() }

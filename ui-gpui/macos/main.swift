@@ -4,7 +4,7 @@ import AppKit
 let start = DispatchTime.now().uptimeNanoseconds
 func log(_ text: String) {
   FileHandle.standardError.write(
-    Data("\(g3 ? "G3" : "G2") \((DispatchTime.now().uptimeNanoseconds-start)/1000)us \(text)\n".utf8))
+    Data("\(g3 ? "G4" : "G2") \((DispatchTime.now().uptimeNanoseconds-start)/1000)us \(text)\n".utf8))
 }
 func send(_ command: UInt32, _ argument: UInt32 = 0) {
   if !md_request(command, argument) { log("rejected \(command)") }
@@ -39,6 +39,7 @@ final class GPUIHost: NSObject {
   let owned = NSHashTable<NSWindow>.weakObjects()
   var monitors = [Any]()
   var modal: UInt32 = 0
+  var editingGeneration: UInt32?
   var enteredFull = false
   var noticeToken = 0
   var hudToken = 0
@@ -61,10 +62,10 @@ final class GPUIHost: NSObject {
     let names = ["display", "arrow.down.circle", "pause.circle", "arrow.left.and.right", "lock"]
     let i = Int(value)
     guard states.indices.contains(i), let b = status?.button else { return }
-    b.title = g3 ? " G3" : " G2"
+    b.title = g3 ? " G4" : " G2"
     b.imagePosition = .imageLeft
     b.image = NSImage(systemSymbolName: names[i], accessibilityDescription: states[i])
-    b.toolTip = g3 ? "MiDisplay G3" : "MiDisplay G2 · 模拟设备 · " + states[i]
+    b.toolTip = g3 ? "MiDisplay G4" : "MiDisplay G2 · 模拟设备 · " + states[i]
   }
   func entry(_ label: String, _ selector: Selector, _ key: String = "", tag: Int = 0) -> NSMenuItem
   {
@@ -98,7 +99,7 @@ final class GPUIHost: NSObject {
     #endif
   }
   func contextMenu() -> NSMenu {
-    let menu = NSMenu(title: g3 ? "MiDisplay G3" : "MiDisplay G2")
+    let menu = NSMenu(title: g3 ? "MiDisplay G4" : "MiDisplay G2")
     menu.autoenablesItems = false
     menu.addItem(entry("快捷面板", #selector(toggle), "1"))
     menu.addItem(entry("控制中心", #selector(route(_:)), ","))
@@ -106,7 +107,7 @@ final class GPUIHost: NSObject {
     menu.addItem(entry("关于 MiDisplay", #selector(route(_:)), tag: 11))
     menu.addItem(.separator())
     menu.addItem(entry("返回已安装版本", #selector(fallback)))
-    menu.addItem(entry(g3 ? "退出 MiDisplay G3" : "退出 MiDisplay G2", #selector(quitPreview), "q"))
+    menu.addItem(entry(g3 ? "退出 MiDisplay G4" : "退出 MiDisplay G2", #selector(quitPreview), "q"))
     return menu
   }
   @objc func editAction(_ sender: NSMenuItem) {
@@ -114,7 +115,7 @@ final class GPUIHost: NSObject {
     NSApp.keyWindow?.firstResponder?.tryToPerform(Selector(actions[sender.tag]), with: sender)
   }
   @objc func closeCurrent() {
-    if panel?.isKeyWindow == true { outside() } else { center?.performClose(nil) }
+    if panel?.isKeyWindow == true { outside() } else { (NSApp.keyWindow ?? center)?.performClose(nil) }
   }
   @objc func minimizeCenter() { center?.performMiniaturize(nil) }
   func configureMenu() {
@@ -133,6 +134,16 @@ final class GPUIHost: NSObject {
     let editItem = NSMenuItem()
     bar.addItem(editItem)
     editItem.submenu = edit
+    #if GPUI_G3
+    let screens = NSMenu(title: "屏幕")
+    screens.autoenablesItems = false
+    screens.addItem(entry("显示器选项…", #selector(displayOptions), "d"))
+    screens.addItem(entry("连接与修复…", #selector(connectionTools)))
+    screens.addItem(entry("复制兼容性报告", #selector(copyDisplayReport)))
+    let screensItem = NSMenuItem()
+    bar.addItem(screensItem)
+    screensItem.submenu = screens
+    #endif
     let windows = NSMenu(title: "窗口")
     windows.autoenablesItems = false
     windows.addItem(entry("最小化", #selector(minimizeCenter), "m"))
@@ -143,6 +154,19 @@ final class GPUIHost: NSObject {
     NSApp.mainMenu = bar
 
   }
+  #if GPUI_G3
+  @MainActor @objc func connectionTools() {
+    hardware.map { $0.editor.open($0.state, display:nil, offline:nil) }
+  }
+  @MainActor @objc func copyDisplayReport() {
+    _ = hardware?.state.copySanitizedCompatibilityReportToPasteboard()
+  }
+  @objc func displayOptions() {
+    outside()
+    send(2)
+    send(21)
+  }
+  #endif
   @objc func clickStatus() {
     if let e = NSApp.currentEvent, e.type == .rightMouseUp || e.modifierFlags.contains(.control) {
       outside()
@@ -192,6 +216,9 @@ final class GPUIHost: NSObject {
         handler: { [weak self] e in
           guard let self else { return e }
           if e.type == .keyDown {
+            if let window = e.window, window != self.center && window != self.panel && !self.owned.contains(window) {
+              return e
+            }
             if e.modifierFlags.contains(.command) && e.charactersIgnoringModifiers == "1" {
               self.toggle()
               return nil
@@ -252,6 +279,9 @@ final class GPUIHost: NSObject {
     field.stringValue = name
     field.target = self
     field.action = #selector(saveName)
+    #if GPUI_G3
+    editingGeneration = MainActor.assumeIsolated { hardware?.generation }
+    #endif
     editingScreen = i
     editor = field
     parent.addSubview(field)
@@ -265,7 +295,7 @@ final class GPUIHost: NSObject {
       NSSound.beep(); field.selectText(nil); return
     }
     #if GPUI_G3
-    if MainActor.assumeIsolated({ hardware?.rename(editingScreen, value) == true }) {
+    if MainActor.assumeIsolated({ editingGeneration == hardware?.generation && hardware?.rename(editingScreen, value) == true }) {
       send(18, 0)
     } else {
       NSSound.beep()
@@ -647,6 +677,15 @@ let host = GPUIHost()
 func bridge(_ event: UInt32, _ raw: UInt, _ value: UInt32) {
   precondition(Thread.isMainThread)
   #if GPUI_G3
+  if event == 122, value > 0, value <= 8192, let p = UnsafeRawPointer(bitPattern:raw) {
+    let data = Data(bytes:p,count:Int(value))
+    DispatchQueue.main.async {
+      guard let s = String(data:data,encoding:.utf8), let url = URL(string:s),
+        let scheme = url.scheme?.lowercased(), ["midisplay","monitorswitch"].contains(scheme) else { return }
+      hardware?.state.handleOpenURL(url)
+    }
+    return
+  }
   if event == 120, value > 0, value <= 4096, let p = UnsafeRawPointer(bitPattern: raw) {
     let payload = Data(bytes:p,count:Int(value))
     DispatchQueue.main.async {hardware?.accept(payload)}

@@ -22,6 +22,7 @@ impl Render for Surface {
                 .into_any_element(),
             CENTER => k
                 .center(f32::from(w.viewport_size().width))
+                .children(live::options(&k))
                 .children(live::confirm(&k))
                 .font_family("Noto Sans SC")
                 .into_any_element(),
