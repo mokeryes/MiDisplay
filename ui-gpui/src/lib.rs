@@ -27,6 +27,7 @@ pub const PANEL: u32 = 1;
 pub const CENTER: u32 = 2;
 pub const HUD: u32 = 3;
 pub const RULERS: u32 = 4;
+pub const NOTICE: u32 = 16;
 const CLEAR: u32 = 5;
 const QUIT: u32 = 6;
 const HIDE_PANEL: u32 = 7;
@@ -39,10 +40,23 @@ static TX: OnceLock<async_channel::Sender<Message>> = OnceLock::new();
 
 #[unsafe(no_mangle)]
 pub extern "C" fn md_request(code: u32, value: u32) -> bool {
-    (1..=15).contains(&code)
+    ((1..=15).contains(&code) || code == NOTICE || code == 17 || code == 18 || code == 19)
         && TX
             .get()
             .is_some_and(|tx| tx.try_send(Message::Host(code, value)).is_ok())
+}
+
+// Input is synchronously copied from the AppKit text field.
+/// # Safety
+/// The host provides len readable bytes for this call only.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn md_name(i: u32, data: *const u8, len: usize) {
+    if data.is_null() || len == 0 || len > 64 || i >= 5 {
+        return;
+    }
+    let mut name = [0; 64];
+    name[..len].copy_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
+    dispatch(Action::Rename(i as usize, name));
 }
 
 fn native(window: &Window) -> usize {
@@ -98,6 +112,10 @@ fn options(role: u32, display: &dyn PlatformDisplay) -> WindowOptions {
     let safe = display.visible_bounds();
     let mut rect = match role {
         RULERS => display.bounds(),
+        NOTICE => Bounds::centered_at(
+            point(safe.right() - px(198.), safe.top() + px(65.)),
+            size(px(374.), px(100.)),
+        ),
         HUD => Bounds::centered_at(
             point(safe.center().x, safe.bottom() - px(108.)),
             size(px(342.), px(90.)),
@@ -113,7 +131,12 @@ fn options(role: u32, display: &dyn PlatformDisplay) -> WindowOptions {
             safe.center(),
             size(
                 px(1110.).min(safe.size.width),
-                px(744.).min(safe.size.height),
+                px(if cfg!(target_os = "macos") {
+                    776.
+                } else {
+                    744.
+                })
+                .min(safe.size.height),
             ),
         ),
     };
@@ -123,7 +146,11 @@ fn options(role: u32, display: &dyn PlatformDisplay) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(rect)),
         display_id: Some(display.id()),
-        titlebar: (role == CENTER).then(TitlebarOptions::default),
+        titlebar: (role == CENTER).then(|| TitlebarOptions {
+            appears_transparent: cfg!(target_os = "macos"),
+            traffic_light_position: cfg!(target_os = "macos").then(|| point(px(22.), px(18.))),
+            ..Default::default()
+        }),
         kind: if role == CENTER {
             WindowKind::Normal
         } else {
@@ -158,7 +185,43 @@ pub extern "C" fn md_run(callback: Event) {
         md_request(CENTER, 0);
     });
     app.run(move |cx| {
-        cx.intercept_keystrokes(|e, w, cx| {
+        let active = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let keyboard = active.clone();
+        cx.intercept_keystrokes(move |e, w, cx| {
+            let key = e.keystroke.key.as_str();
+            if (20..=22).contains(&keyboard.get()) && key != "escape" {
+                let md = e.keystroke.modifiers;
+                let k = format!(
+                    "{}{}{}{} {}",
+                    if md.control { "⌃" } else { "" },
+                    if md.alt { "⌥" } else { "" },
+                    if md.shift { "⇧" } else { "" },
+                    if md.platform { "⌘" } else { "" },
+                    key.to_uppercase()
+                );
+                if k.len() <= 40 && e.keystroke.modifiers.modified() {
+                    let mut bytes = [0; 40];
+                    bytes[..k.len()].copy_from_slice(k.as_bytes());
+                    dispatch(Action::Shortcut(keyboard.get() - 20, bytes));
+                }
+                cx.stop_propagation();
+                return;
+            }
+            if keyboard.get() == 90 && matches!(key, "left" | "right" | "up" | "down") {
+                let d = if e.keystroke.modifiers.shift { 10 } else { 1 };
+                dispatch(Action::Step(if matches!(key, "up" | "right") {
+                    d
+                } else {
+                    -d
+                }));
+                cx.stop_propagation();
+                return;
+            }
+            if e.keystroke.key == "escape" {
+                dispatch(Action::Modal(0));
+                md_request(7, 0);
+                md_request(9, 0);
+            }
             if e.keystroke.key == "tab" {
                 if e.keystroke.modifiers.shift {
                     w.focus_prev(cx)
@@ -184,7 +247,9 @@ pub extern "C" fn md_run(callback: Event) {
             let mut model = Model::default();
             while let Ok(msg) = rx.recv().await {
                 let cmd = match msg {
-                    Message::Host(code, _) if code < BRIGHTNESS => code,
+                    Message::Host(code, _) if code < BRIGHTNESS || code == NOTICE || code == 17 => {
+                        code
+                    }
                     _ => {
                         let a = match msg {
                             Message::Ui(a) => a,
@@ -193,10 +258,71 @@ pub extern "C" fn md_run(callback: Event) {
                             Message::Host(13, v) => Action::Restore(v),
                             Message::Host(14, v) => Action::Tab(v as usize),
                             Message::Host(15, _) => Action::Dial,
+                            Message::Host(18, v) => Action::Modal(v as usize),
+                            Message::Host(19, v) => Action::Module(v as usize),
                             _ => continue,
                         };
                         let old = model;
+                        let a = match a {
+                            Action::Copy(i) if i < 4 => {
+                                cx.update(|cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        center::CLIPS[i].to_owned(),
+                                    ))
+                                });
+                                Action::Toast("已复制")
+                            }
+                            other => other,
+                        };
                         model.apply(a);
+                        if let Action::Modal(30) = a {
+                            let name = model.current().label();
+                            let c = std::ffi::CString::new(name).unwrap();
+                            callback(109, c.as_ptr() as usize, model.selected as u32);
+                        }
+                        if (old.modal == 90) != (model.modal == 90) {
+                            callback(110, 0, (model.modal == 90) as u32);
+                        }
+                        if model.modal != old.modal {
+                            active.set(model.modal);
+                            callback(111, 0, model.modal as u32);
+                        }
+                        if matches!(
+                            a,
+                            Action::Volume(_)
+                                | Action::ScreenLight(..)
+                                | Action::Mute
+                                | Action::Light(_)
+                        ) && model.modal != 90
+                            && model.on(9)
+                            && old != model
+                        {
+                            md_request(HUD, 0);
+                        }
+
+                        if old.pending != model.pending
+                            && let Action::BeginInput(i, h, quick) = a
+                        {
+                            cx.spawn(async move |cx| {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_millis(750))
+                                    .await;
+                                dispatch(Action::ScreenInput(i, h));
+                                if quick {
+                                    dispatch(Action::Host(h))
+                                }
+                            })
+                            .detach();
+                        }
+                        if !model.toast.is_empty() && old.toast != model.toast {
+                            cx.spawn(async move |cx| {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_millis(1850))
+                                    .await;
+                                dispatch(Action::Toast(""));
+                            })
+                            .detach();
+                        }
                         if old.prefs() != model.prefs() {
                             callback(106, 0, model.prefs());
                         }
@@ -228,6 +354,18 @@ pub extern "C" fn md_run(callback: Event) {
                 if cmd == SNAPSHOT {
                     #[cfg(feature = "snapshots")]
                     if let Message::Host(_, index) = msg {
+                        // Hidden gallery windows need a draw to start decoding newly visible images.
+                        cx.update(|cx| {
+                            for w in &windows {
+                                let _ = cx.update_window(w.handle.into(), |_, win, cx| {
+                                    win.refresh();
+                                    win.draw(cx).clear(cx);
+                                });
+                            }
+                        });
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(100))
+                            .await;
                         cx.update(|cx| snapshot(index, &windows, cx));
                     }
                     callback(103, 0, 0);
@@ -236,16 +374,17 @@ pub extern "C" fn md_run(callback: Event) {
                 let role = match cmd {
                     HIDE_PANEL => PANEL,
                     HIDE_HUD => HUD,
+                    17 => NOTICE,
                     HIDE_RULERS => RULERS,
                     CLEAR => 0,
                     _ => cmd,
                 };
-                if cmd == CENTER
+                if matches!(cmd, CENTER | HUD | NOTICE)
                     && cx.update(|cx| {
                         windows.iter().any(|w| {
-                            w.role == CENTER
+                            w.role == cmd
                                 && w.handle
-                                    .update(cx, |_, win, _| callback(CENTER, native(win), 0))
+                                    .update(cx, |_, win, _| callback(cmd, native(win), 0))
                                     .is_ok()
                         })
                     })
@@ -253,7 +392,7 @@ pub extern "C" fn md_run(callback: Event) {
                     continue;
                 }
                 cx.update(|cx| close_matching(&mut windows, role, cx));
-                if cmd >= CLEAR {
+                if cmd >= CLEAR && cmd != NOTICE {
                     callback(102, 0, cmd);
                     continue;
                 }
@@ -317,7 +456,7 @@ mod tests {
         let (tx, rx) = async_channel::bounded(1);
         TX.set(tx).unwrap();
         assert!(!md_request(0, 0));
-        assert!(!md_request(16, 0));
+        assert!(!md_request(20, 0));
         assert!(md_request(BRIGHTNESS, 63));
         assert!(!md_request(PANEL, 0));
         assert_eq!(rx.try_recv(), Ok(Message::Host(BRIGHTNESS, 63)));

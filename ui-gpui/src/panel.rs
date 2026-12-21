@@ -5,21 +5,28 @@ use super::{
 };
 impl Kit {
     pub fn monitor(&self, s: Screen, w: f32) -> Div {
-        let i = self.m.screens.iter().position(|x| x.id == s.id).unwrap();
+        let i = if w == 122. {
+            6
+        } else {
+            self.m.screens.iter().position(|x| x.id == s.id).unwrap()
+        };
         col()
             .items_center()
             .child(
                 div()
                     .w(px(w))
-                    .h(px(w * 0.57))
-                    .p(px(3.))
-                    .bg(rgb(0x17191c))
-                    .rounded(px(5.))
-                    .shadow_lg()
-                    .when(!s.off, |d| d.child(art(i).size_full().rounded(px(2.)))),
+                    .h(px(w * 0.5625))
+                    .p(px(if i == 6 { 3.66 } else { 4. }))
+                    .bg(rgb(0x1c1d21))
+                    .rounded(px(7.))
+                    .shadow_md()
+                    .when(!s.off, |d| d.child(art(i).size_full().rounded(px(3.)))),
             )
-            .when(!s.internal(), |d| {
-                d.child(div().w(px(w * 0.16)).h(px(w * 0.075)).bg(linear_gradient(
+            .when(!s.internal() && i != 6, |d| {
+                d.child(art(9).w(px(w * 0.24)).h(px(w * 0.15)))
+            })
+            .when(!s.internal() && i == 6, |d| {
+                d.child(div().w(px(w * 0.16)).h(px(w * 0.112)).bg(linear_gradient(
                     180.,
                     linear_color_stop(rgb(0x76787e), 0.),
                     linear_color_stop(rgb(0xc9cbcd), 1.),
@@ -27,23 +34,22 @@ impl Kit {
             })
             .child(
                 div()
-                    .w(px(w * if s.internal() { 1.1 } else { 0.42 }))
+                    .w(px(w * if s.internal() {
+                        1.1
+                    } else if i == 6 {
+                        0.42
+                    } else {
+                        0.34
+                    }))
                     .h(px(3.))
                     .rounded_full()
-                    .bg(rgb(0x8b8e96)),
+                    .shadow_sm()
+                    .bg(linear_gradient(
+                        180.,
+                        linear_color_stop(rgb(0xe2e5e7), 0.),
+                        linear_color_stop(rgb(0x888c91), 1.),
+                    )),
             )
-    }
-    pub fn sources(&self) -> Div {
-        let s = self.m.current();
-        self.track()
-            .h(px(40.))
-            .children([1, 0].into_iter().filter_map(|h| {
-                s.ports[h].map(|port| {
-                    self.segment(&format!("port{h}"), Input(h), s.host == h)
-                        .child(self.logo(h, 20.))
-                        .child(bold(port, 13.))
-                })
-            }))
     }
     pub fn light(&self) -> Div {
         let s = self.m.current();
@@ -70,20 +76,32 @@ impl Kit {
             .filter(|x| x.ports[m.host].is_some() && x.id != s.id);
         let top = self.track().h(px(42.)).children((0..2).map(|h| {
             self.segment(&format!("host{h}"), Host(h), m.host == h)
-                .child(self.logo(h, 32.))
+                .child(
+                    self.logo(h, 32.)
+                        .text_color(if m.host == h { self.ink } else { self.sub }),
+                )
         }));
         let thumbs = row()
             .h(px(78.))
             .gap(px(8.))
             .justify_center()
             .children(others.map(|x| {
+                let base = if x.internal() {"M1.5 34h45"} else {"M24 31v6m-8 0h16"};
+                let mark = svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="40" viewBox="0 0 48 40" fill="none" stroke="white" stroke-width="2.6" stroke-linecap="round"><rect x="3" y="3" width="42" height="27" rx="5"/><path d="{base}"/></svg>"#).as_bytes()).w(px(39.)).h(px(32.)).text_color(self.ink.opacity(if x.off {0.38} else {1.}));
                 act(x.name, Select(x.id))
                     .w(px(102.))
                     .flex_col()
                     .gap(px(1.))
-                    .child(self.icon(if x.internal() { "laptop" } else { "monitor" }, 36.))
-                    .child(bold(if x.internal() { "内置屏幕" } else { x.name }, 12.))
-                    .child(txt(x.port(), 11.).text_color(self.sub))
+                    .child(mark.mb(px(4.)))
+                    .child(bold(
+                        if x.internal() {
+                            "内置屏幕".to_string()
+                        } else {
+                            x.label()
+                        },
+                        12.,
+                    ))
+                    .child(txt(x.ports[m.host].unwrap_or_default(), 11.).text_color(self.sub))
             }));
         let body = self
             .card()
@@ -97,10 +115,10 @@ impl Kit {
                     .items_center()
                     .gap(px(2.))
                     .child(self.monitor(s, 122.))
-                    .child(bold(s.name, 15.).mt(px(4.)))
+                    .child(bold(s.label(), 15.).mt(px(4.)))
                     .child(txt(s.spec(), 12.).text_color(self.sub)),
             )
-            .child(self.sources());
+            .child(self.ports(s.id as usize, true));
         col()
             .gap(px(10.))
             .child(body)
@@ -201,6 +219,23 @@ impl Kit {
                     .p_0(),
                 );
             }
+            if !files {
+                r = r.child(
+                    act(title, Copy(i))
+                        .size(px(26.))
+                        .child(self.icon("right", 16.)),
+                );
+            } else if i == 1 {
+                r = r.child(
+                    act(title, Modal(11))
+                        .on_click(|_, _, _| {
+                            dispatch(Page(6));
+                            dispatch(Modal(11));
+                            md_request(CENTER, 0);
+                        })
+                        .child(self.icon("folder", 16.)),
+                );
+            }
             body = body.child(r);
             if i == 0 {
                 body = body.child(
@@ -234,12 +269,141 @@ impl Kit {
             .child(self.history(false, true))
             .child(self.history(true, true))
     }
-    pub fn audio(&self) -> Div {
+    fn audio_gain(&self, i: usize, name: &str, ic: &str, wide: bool) -> Button {
         let m = self.m;
-        let ep = m.endpoint;
+        let value = m.raw(i);
+        let muted = m.cut(i);
+        let bg = div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .h_full()
+            .w(relative(value as f32 / 100.))
+            .bg(
+                if m.dial && i < 2 && m.routes[m.mic][m.endpoint] & (1 << i) != 0 && !muted {
+                    self.bg.opacity(0.10)
+                } else {
+                    self.ink.opacity(if muted { 0.02 } else { 0.08 })
+                },
+            );
+        let mut button = row()
+            .id(("volume", i))
+            .focusable()
+            .tab_stop(true)
+            .cursor_pointer()
+            .rounded(px(12.))
+            .relative()
+            .overflow_hidden()
+            .bg(self.pad)
+            .focus_visible(|d| d.border_1().border_color(self.sub))
+            .child(bg)
+            .on_mouse_down(MouseButton::Left, move |e, _, _| {
+                dispatch(BeginGain(i, f32::from(e.position.x) as i32))
+            })
+            .on_mouse_move(move |e, _, _| {
+                if e.pressed_button == Some(MouseButton::Left) && m.gain_drag.is_some() {
+                    dispatch(DragGain(f32::from(e.position.x) as i32))
+                }
+            })
+            .on_mouse_up(MouseButton::Left, move |e, _, _| {
+                if let Some((_, start, _)) = m.gain_drag
+                    && (start - f32::from(e.position.x) as i32).abs() < 3
+                {
+                    if i < 2 && m.dial {
+                        dispatch(Route(m.endpoint, i))
+                    } else {
+                        dispatch(ToggleGain(i))
+                    }
+                }
+                dispatch(EndGain)
+            })
+            .on_mouse_up_out(MouseButton::Left, |_, _, _| dispatch(EndGain))
+            .on_scroll(move |e, _, cx| {
+                dispatch(AdjustGain(
+                    i,
+                    if e.delta.pixel_delta(px(10.)).y > px(0.) {
+                        2
+                    } else {
+                        -2
+                    },
+                ));
+                cx.stop_propagation()
+            })
+            .on_key_down(move |e, _, cx| {
+                match e.keystroke.key.as_str() {
+                    "left" | "down" => dispatch(AdjustGain(i, -1)),
+                    "right" | "up" => dispatch(AdjustGain(i, 1)),
+                    "space" | "enter" if i < 2 && m.dial => dispatch(Route(m.endpoint, i)),
+                    "space" | "enter" => dispatch(ToggleGain(i)),
+                    _ => return,
+                }
+                cx.stop_propagation()
+            });
+        let label = if muted {
+            "静音".to_owned()
+        } else {
+            format!("{value}%")
+        };
+        if i < 2 && m.dial {
+            let on = m.routes[m.mic][m.endpoint] & (1 << i) != 0 && !muted;
+            let fg = if on { self.bg } else { self.ink };
+            return button
+                .flex_1()
+                .h_full()
+                .px(px(10.))
+                .gap(px(8.))
+                .text_color(fg)
+                .bg(if on { self.ink } else { self.pad })
+                .when(on, |d| d.child(self.signal(fg)))
+                .when(!on, |d| d.child(self.icon("silent", 18.)))
+                .child(self.logo(i, 24.).text_color(fg))
+                .child(div().flex_1())
+                .child(bold(format!("{value}%"), 15.));
+        }
+        if i < 2 {
+            button = button
+                .flex_1()
+                .flex_col()
+                .h_full()
+                .gap_0()
+                .justify_center()
+                .child(self.logo(i, 24.))
+                .child(bold(label, 15.))
+        } else {
+            let title = bold(name.to_owned(), 12.);
+            let caption = if name.chars().count() > 13 && !wide && !m.on(12) {
+                title
+                    .with_animation(
+                        "ticker",
+                        Animation::new(std::time::Duration::from_secs(6)).repeat(),
+                        |d, t| d.ml(px(-48. * (1. - (2. * t - 1.).abs()))),
+                    )
+                    .into_any_element()
+            } else {
+                title.truncate().into_any_element()
+            };
+            button = button
+                .h_full()
+                .w(px(if wide { 185. } else { 144. }))
+                .px(px(8.))
+                .child(self.icon(if muted { "silent" } else { ic }, 18.))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(caption)
+                        .child(txt(label, 12.).text_color(self.sub)),
+                )
+        }
+        button
+    }
+    pub fn audio_sized(&self, wide: bool) -> Div {
+        let m = self.m;
         let mic = m.mic;
-        let names = if mic == 0 {
-            [
+        let ep = m.endpoint;
+        let names: &[&str] = if mic == 0 {
+            &[
                 "墨客儿的 AirPods Pro",
                 "桌面音响",
                 "Redmi 27U",
@@ -247,13 +411,14 @@ impl Kit {
                 "录音室耳机",
             ]
         } else {
-            [
-                "内置麦克风",
-                "USB 麦克风",
-                "AirPods Pro",
-                "录音室麦克风",
-                "耳机麦克风",
-            ]
+            &["MacBook 麦克风", "墨客儿的 AirPods Pro", "USB 麦克风"]
+        };
+        let symbol = |i: usize| {
+            if mic == 1 {
+                "mic"
+            } else {
+                ["ear", "speaker", "monitor", "laptop", "ear"][i]
+            }
         };
         let top = row()
             .child(
@@ -289,139 +454,210 @@ impl Kit {
                 .bg(if on { self.ink } else { self.pad })
                 .text_color(if on { self.bg } else { self.sub })
                 .shadow(self.shadow(on))
-                .child(
-                    self.icon(
-                        if on {
-                            "wave"
-                        } else if m.dial {
-                            "silent"
-                        } else {
-                            "plus"
-                        },
-                        if on { 23. } else { 15. },
-                    )
-                    .text_color(if on { self.bg } else { self.sub }),
-                )
-                .when(m.dial, |d| {
-                    d.child(
-                        self.logo(h, 22.)
-                            .text_color(if on { self.bg } else { self.sub }),
-                    )
-                    .child(bold(if h == 0 { "80%" } else { "65%" }, 13.))
+                .relative()
+                .when(on, |d| {
+                    d.child(self.signal(self.bg))
+                        .when(!m.cut(i + 2) && !m.cut(h), |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .right(px(9.))
+                                    .top(px(9.))
+                                    .size(px(5.))
+                                    .rounded_full()
+                                    .bg(rgb(0x16a57b)),
+                            )
+                        })
+                })
+                .when(!on, |d| {
+                    d.child(self.icon("plus", 16.).text_color(self.sub))
                 })
         };
-        let mut body = self.card().p(px(12.)).gap(px(6.)).h(px(330.));
+        let mut body = self
+            .card()
+            .p(px(12.))
+            .gap(px(6.))
+            .h(px(if wide { 397. } else { 330. }));
         if !m.dial {
             body = body.child(
                 row()
                     .gap(px(6.))
                     .h(px(44.))
-                    .child(div().w(px(144.)))
+                    .child(div().w(px(if wide { 185. } else { 144. })))
                     .children((0..2).map(|h| {
-                        col()
-                            .flex_1()
-                            .items_center()
-                            .bg(self.pad)
-                            .rounded(px(12.))
-                            .child(self.logo(h, 24.))
-                            .child(bold(if h == 0 { "80%" } else { "65%" }, 15.))
+                        if mic == 0 {
+                            self.audio_gain(h, "", "", wide).into_any_element()
+                        } else {
+                            col()
+                                .flex_1()
+                                .items_center()
+                                .child(self.logo(h, 24.))
+                                .child(txt("接收端", 11.))
+                                .into_any_element()
+                        }
                     })),
             );
             for (i, name) in names.iter().enumerate() {
                 body = body.child(
                     row()
-                        .h(px(47.))
+                        .flex_1()
+                        .min_h_0()
                         .gap(px(6.))
-                        .child(
-                            act(name, Endpoint(i))
-                                .on_click(|_, _, _| dispatch(Dial))
-                                .bg(self.pad)
-                                .w(px(144.))
-                                .h_full()
-                                .px(px(8.))
-                                .rounded(px(12.))
-                                .child(self.icon(
-                                    if mic == 1 {
-                                        "mic"
-                                    } else {
-                                        ["sound", "sound", "monitor", "laptop", "sound"][i]
-                                    },
-                                    18.,
-                                ))
-                                .child(
-                                    col()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(bold(*name, 12.).truncate())
-                                        .child(
-                                            txt(format!("{}%", m.gains[mic][i]), 12.)
-                                                .text_color(self.sub),
-                                        ),
-                                ),
-                        )
+                        .child(self.audio_gain(i + 2, name, symbol(i), wide))
                         .child(route(i, 0))
                         .child(route(i, 1)),
-                );
+                )
             }
         } else {
             let v = m.gains[mic][ep];
-            let start = usize::from(ep >= 4);
+            let start = if mic == 0 { m.first } else { 0 };
             let strip = self
                 .track()
                 .rounded(px(14.))
                 .h(px(56.))
-                .child(act("prev", Endpoint((ep + 4) % 5)).child("‹"))
-                .children((start..start + 4).map(|i| {
+                .when(mic == 0, |d| d.child(act("prev", First(0)).child("‹")))
+                .children((start..(start + 4).min(names.len())).map(|i| {
                     self.segment(names[i], Endpoint(i), ep == i)
                         .min_w_0()
                         .flex_col()
                         .gap_0()
                         .rounded(px(12.))
-                        .child(self.icon(if mic == 1 { "mic" } else { "sound" }, 16.))
-                        .child(txt(names[i], 11.).max_w(px(64.)).truncate())
+                        .child(self.icon(symbol(i), 16.))
+                        .relative()
+                        .when(m.routes[mic][i] != 0 && !m.cut(i + 2), |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .right(px(7.))
+                                    .top(px(6.))
+                                    .size(px(5.))
+                                    .rounded_full()
+                                    .bg(rgb(0x16a57b)),
+                            )
+                        })
+                        .child(div().w(px(62.)).overflow_hidden().child({
+                            let title = txt(names[i], 11.);
+                            if names[i].chars().count() > 10 && !m.on(12) {
+                                title
+                                    .with_animation(
+                                        "endpoint-ticker",
+                                        Animation::new(std::time::Duration::from_secs(6)).repeat(),
+                                        |d, t| d.ml(px(-55. * (1. - (2. * t - 1.).abs()))),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                title.text_center().truncate().into_any_element()
+                            }
+                        }))
                 }))
-                .child(act("next", Endpoint((ep + 1) % 5)).child("›"));
+                .when(mic == 0, |d| d.child(act("next", First(1)).child("›")));
             body = body
                 .justify_between()
                 .child(strip)
                 .child(
                     row()
                         .justify_around()
-                        .child(self.btn("minus", Gain(v.saturating_sub(5)), "minus", "", false))
+                        .child(
+                            self.btn("minus", Gain(v.saturating_sub(1)), "minus", "", false)
+                                .size(px(34.))
+                                .px_0()
+                                .bg(self.face)
+                                .border_1()
+                                .border_color(self.line),
+                        )
                         .child(self.knob(v, names[ep]))
-                        .child(self.btn("plus", Gain(v + 5), "plus", "", false)),
+                        .child(
+                            self.btn("plus", Gain(v + 1), "plus", "", false)
+                                .size(px(34.))
+                                .px_0()
+                                .bg(self.face)
+                                .border_1()
+                                .border_color(self.line),
+                        ),
                 )
-                .child(row().h(px(46.)).child(route(ep, 0)).child(route(ep, 1)));
+                .child(
+                    row()
+                        .h(px(46.))
+                        .child(self.audio_gain(0, "", "", wide))
+                        .child(self.audio_gain(1, "", "", wide)),
+                );
         }
-        let mut live = self.card().p(px(14.)).gap(px(5.)).child(bold(
-            if mic == 0 {
-                "实时输出"
-            } else {
-                "实时输入"
-            },
-            13.,
-        ));
-        let mut count = 0;
-        for (i, name) in names.iter().enumerate() {
-            for h in 0..2 {
-                if m.routes[mic][i] & (1 << h) != 0 {
-                    count += 1;
-                    live = live.child(
+        let mut live = self.card().p(px(14.)).gap(px(5.));
+        if mic == 1 {
+            let bits = m.routes[1][ep];
+            live = live
+                .child(
+                    row()
+                        .justify_between()
+                        .child(bold("麦克风分发", 13.))
+                        .child(txt(
+                            if bits == 0 {
+                                "未分发"
+                            } else if m.cut(ep + 2) {
+                                "已静音"
+                            } else {
+                                "正在分发"
+                            },
+                            12.,
+                        )),
+                )
+                .child(
+                    row()
+                        .child(txt(names[ep], 12.))
+                        .child(div().flex_1())
+                        .children(
+                            (0..2)
+                                .filter(|h| bits & (1 << h) != 0)
+                                .map(|h| self.logo(h, 19.)),
+                        ),
+                )
+        } else {
+            live = live.child(row().justify_between().child(bold("实时输出", 13.)).when(
+                m.on(11)
+                    && m.routes[1].iter().any(|x| *x != 0)
+                    && m.routes[0][1..4].iter().any(|x| *x != 0),
+                |d| {
+                    d.child(
                         row()
-                            .child(div().size(px(6.)).rounded_full().bg(rgb(0x17a479)))
-                            .child(txt(*name, 12.))
-                            .child(div().flex_1())
-                            .child(self.logo(h, 18.))
-                            .child(bold(
-                                format!("{}%", (m.gains[mic][i] * [80, 65][h] + 50) / 100),
-                                12.,
-                            )),
-                    );
+                            .child(self.icon("wave", 14.))
+                            .child(txt("回声消除 · AEC", 11.).text_color(self.sub)),
+                    )
+                },
+            ));
+            for (i, name) in names.iter().enumerate() {
+                if m.routes[0][i] == 0 {
+                    continue;
                 }
+                let mut r = row()
+                    .gap(px(5.))
+                    .child(div().size(px(6.)).rounded_full().bg(rgb(0x17a479)))
+                    .child(txt(*name, 12.))
+                    .child(div().flex_1());
+                for h in 0..2 {
+                    if m.routes[0][i] & (1 << h) != 0 {
+                        let muted = m.cut(h) || m.cut(i + 2);
+                        r = r.child(self.logo(h, 18.)).child(
+                            bold(
+                                if muted {
+                                    "静音".into()
+                                } else {
+                                    format!("{}%", (m.raw(i + 2) * m.raw(h) + 50) / 100)
+                                },
+                                12.,
+                            )
+                            .text_color(if muted {
+                                self.sub
+                            } else {
+                                rgb(0x129d70)
+                            }),
+                        )
+                    }
+                }
+                live = live.child(r)
             }
-        }
-        if count == 0 {
-            live = live.child(txt("暂无活动路由", 12.))
+            if m.routes[0] == [0; 5] {
+                live = live.child(txt("暂无连接", 12.))
+            }
         }
         col().gap(px(10.)).child(top).child(body).child(live)
     }
@@ -448,7 +684,7 @@ impl Kit {
             );
         let page = match m.tab {
             1 => self.sync_page(),
-            2 => self.audio(),
+            2 => self.audio_sized(false),
             _ => self.screen(),
         };
         col()
@@ -459,6 +695,10 @@ impl Kit {
             .text_color(self.ink)
             .p(px(15.))
             .gap(px(10.))
+            .relative()
+            .when(!m.dark && !m.soft, |d| {
+                d.child(art(7).absolute().inset_0().size_full().rounded(px(31.)))
+            })
             .child(tabs)
             .child(
                 col()

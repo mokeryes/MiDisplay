@@ -38,7 +38,7 @@ pub fn logo(h: usize, w: f32) -> Svg {
     svg().data(data).w(px(w)).h(px(w * 0.75)).flex_none()
 }
 static IMAGES: LazyLock<Vec<Arc<Image>>> = LazyLock::new(|| {
-    let assets: [&[u8]; 6] = [
+    let assets: [&[u8]; 10] = [
         include_bytes!("../assets/wall0.png"),
         include_bytes!("../assets/wall1.png"),
         include_bytes!("../assets/wall2.png"),
@@ -48,6 +48,10 @@ static IMAGES: LazyLock<Vec<Arc<Image>>> = LazyLock::new(|| {
         include_bytes!("../assets/AppLogo-Mac.png"),
         #[cfg(not(target_os = "macos"))]
         include_bytes!("../assets/AppLogo-Windows.png"),
+        include_bytes!("../assets/v25-wall.png"),
+        include_bytes!("../assets/v25-bg.png"),
+        include_bytes!("../assets/v2-bg.png"),
+        include_bytes!("../assets/stand.png"),
     ];
     assets
         .iter()
@@ -80,6 +84,39 @@ pub struct Kit {
     pub m: Model,
 }
 impl Kit {
+    pub fn wave(&self, playing: bool) -> Div {
+        if !playing {
+            return row().child(self.icon("silent", 16.));
+        }
+        self.signal(self.ink)
+    }
+    pub fn signal(&self, fg: Rgba) -> Div {
+        let moving = !self.m.on(12);
+        row()
+            .gap(px(2.))
+            .children(
+                [6., 13., 18., 8., 15., 9.]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(j, h)| {
+                        let b = div().h(px(h)).w(px(2.)).rounded_full().bg(fg);
+                        if moving {
+                            b.with_animation(
+                                ("level", j),
+                                Animation::new(std::time::Duration::from_millis(880)).repeat(),
+                                move |d, v| {
+                                    d.h(px(h
+                                        * (0.72
+                                            + 0.28 * (v * std::f32::consts::TAU + j as f32).cos())))
+                                },
+                            )
+                            .into_any_element()
+                        } else {
+                            b.into_any_element()
+                        }
+                    }),
+            )
+    }
     pub fn icon(&self, name: &str, w: f32) -> Svg {
         icon(name, w).text_color(self.ink)
     }
@@ -88,8 +125,8 @@ impl Kit {
     }
     pub fn new(m: Model) -> Self {
         let [ink, sub, bg, pad, face, line] = match (m.dark, m.soft) {
-            (false, false) => [0x1d1e22, 0x5e626e, 0xeff1f4, 0xf0f1f4, 0xffffff, 0xe6e8ec],
-            (false, true) => [0x242a33, 0x565f70, 0xe9edf3, 0xe3e8f0, 0xedf1f7, 0xd6dce6],
+            (false, false) => [0x18191d, 0x686b74, 0xf3f4f6, 0xf2f3f6, 0xffffff, 0xe8e9ec],
+            (false, true) => [0x20252e, 0x586271, 0xe9edf2, 0xdfe5ec, 0xe9edf2, 0xd6dce6],
             (true, false) => [0xf4f5f7, 0xb1b6c0, 0x17181c, 0x323339, 0x25262c, 0x393a40],
             (true, true) => [0xf2f4f9, 0xb4bdc9, 0x252932, 0x22262f, 0x2c313b, 0x383e49],
         }
@@ -114,13 +151,13 @@ impl Kit {
             return vec![];
         }
         [
-            (1., if self.m.dark { 0x03060baf } else { 0x7987a088 }),
+            (1., if self.m.dark { 0x03060baf } else { 0x7789a373 }),
             (-1., if self.m.dark { 0x646d8155 } else { 0xffffffff }),
         ]
         .map(|(v, c)| BoxShadow {
             color: rgba(c).opacity(z).into(),
             offset: point(px(v * 6. * z), px(v * 6. * z)),
-            blur_radius: px(14. * z),
+            blur_radius: px(if inset { 7. * z } else { 13. * z }),
             spread_radius: px(0.),
             inset,
         })
@@ -129,7 +166,7 @@ impl Kit {
     pub fn card(&self) -> Div {
         col()
             .flex_none()
-            .rounded(px(23.))
+            .rounded(px(24.))
             .bg(self.face)
             .shadow(self.shadow(false))
     }
@@ -165,14 +202,26 @@ impl Kit {
             .text_color(if on { self.ink } else { self.sub })
             .when(on, |s| s.bg(self.face).shadow_sm())
     }
-    pub fn slider(&self, id: &'static str, v: u32, f: fn(u32) -> Action) -> Button {
+    pub fn slider(
+        &self,
+        id: &'static str,
+        v: u32,
+        f: impl Fn(u32) -> Action + Copy + 'static,
+    ) -> Button {
         let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
         let track = bounds.clone();
+        let (thumb, height) = if id == "brightness" {
+            (22., 9.)
+        } else {
+            (17., 6.)
+        };
         let set = move |x: Pixels| {
             let b = bounds.get();
-            if b.size.width > px(0.) {
+            if b.size.width > px(thumb) {
                 dispatch(f(
-                    (((x - b.origin.x) / b.size.width).clamp(0., 1.) * 100.).round() as u32,
+                    (((x - b.origin.x - px(thumb / 2.)) / (b.size.width - px(thumb))).clamp(0., 1.)
+                        * 100.)
+                        .round() as u32,
                 ))
             }
         };
@@ -194,7 +243,7 @@ impl Kit {
             .child(
                 div()
                     .w_full()
-                    .h(px(7.))
+                    .h(px(height))
                     .rounded_full()
                     .bg(self.line)
                     .shadow(self.shadow(true))
@@ -210,8 +259,8 @@ impl Kit {
                 div()
                     .absolute()
                     .left(relative(v as f32 / 100.))
-                    .ml(px(-10.))
-                    .size(px(20.))
+                    .ml(px(-thumb * v as f32 / 100.))
+                    .size(px(thumb))
                     .rounded_full()
                     .bg(rgb(0xffffff))
                     .shadow_md()
@@ -255,28 +304,26 @@ impl Kit {
         };
         let down = move_to.clone();
         let mut ticks = String::new();
-        for i in 0..=60 {
-            let a = (-140. + 280. * i as f32 / 60.).to_radians();
-            let r = if i % 5 == 0 { 70. } else { 76. };
+        let muted = self.m.cut(self.m.endpoint + 2);
+        for i in 0..=70 {
+            let a = i * 4 - 140;
+            let (len, weight) = if i % 5 == 0 { (11, 2.2) } else { (6, 1.4) };
+            let alpha = if !muted && i * 10 <= v as i32 * 7 {
+                1.
+            } else {
+                0.22
+            };
             ticks += &format!(
-                "M{} {}L{} {} ",
-                84. + a.sin() * r,
-                84. - a.cos() * r,
-                84. + a.sin() * 82.,
-                84. - a.cos() * 82.
+                r#"<path transform="rotate({a} 87 87)" d="M87 3v{len}" opacity="{alpha}" stroke-width="{weight}"/>"#
             );
         }
-        let a = (-140. + 2.8 * v as f32).to_radians();
+        let a = -140. + 2.8 * v as f32;
         let path = format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="168" height="168" viewBox="0 0 168 168"><path stroke="white" stroke-width="1.6" d="{ticks}"/><path stroke="white" stroke-width="3" stroke-linecap="round" d="M{} {}L{} {}"/></svg>"#,
-            84. + a.sin() * 50.,
-            84. - a.cos() * 50.,
-            84. + a.sin() * 58.,
-            84. - a.cos() * 58.
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="174" height="174" viewBox="0 0 174 174" stroke="white" stroke-linecap="round">{ticks}<path transform="rotate({a} 87 87)" stroke-width="3" d="M87 29v8"/></svg>"#
         );
         row()
             .id("gain-dial")
-            .size(px(168.))
+            .size(px(174.))
             .relative()
             .justify_center()
             .cursor_pointer()
@@ -297,8 +344,19 @@ impl Kit {
                     .shadow_md()
                     .items_center()
                     .justify_center()
-                    .child(bold(format!("{v}%"), 30.))
-                    .child(txt(label.to_owned(), 11.).max_w(px(105.)).truncate()),
+                    .child(
+                        row()
+                            .gap(px(2.))
+                            .items_baseline()
+                            .child(bold(v.to_string(), 32.))
+                            .child(bold("%", 16.)),
+                    )
+                    .child(
+                        txt(label.to_owned(), 12.)
+                            .text_color(self.sub)
+                            .max_w(px(105.))
+                            .truncate(),
+                    ),
             )
             .child(
                 svg()
@@ -317,9 +375,9 @@ impl Kit {
                 let delta = e.delta.pixel_delta(px(10.)).y;
                 if delta != px(0.) {
                     dispatch(Action::Gain(if delta > px(0.) {
-                        v + 2
+                        v + 1
                     } else {
-                        v.saturating_sub(2)
+                        v.saturating_sub(1)
                     }));
                     cx.stop_propagation()
                 }

@@ -1,15 +1,18 @@
-G2 65us start --exercise
-G2 214628us ready displays=2 main=true
-draw role=2 index=0 scale=2 cpu_us=56295
-G2 284312us window=2 size=(1110.0, 776.0) scale=2.0 visible=true key=false passthrough=false
-G2 538925us pass center visible
-G2 538946us pass application menu
-G2 538985us pass status label
-draw role=1 index=0 scale=2 cpu_us=24766
-G2 671749us window=1 size=(388.0, 620.0) scale=2.0 visible=true key=true passthrough=false
-G2 933584us pass status opens panel
-G2 933597us pass panel accepts keyboard
-G2 1271081us pass keyboard selects collaboration
-G2 1279131us window=2 size=(1110.0, 776.0) scale=2.0 visible=true key=true passthrough=false
-G2 1636031us pass menu route reuses center
-G2 1638888us quit failures=0
+G2 86us start --exercise
+G2 247198us ready displays=2 main=true
+draw role=2 index=0 scale=2 cpu_us=64826
+G2 351426us window=2 size=(1110.0, 776.0) scale=2.0 visible=true key=false passthrough=false
+G2 458365us integrated=true content=(1110.0, 776.0) lights=["29.0,25.0", "49.0,25.0", "69.0,25.0"]
+G2 605666us pass center visible
+G2 605697us pass application menu
+G2 605745us pass status label
+draw role=1 index=0 scale=2 cpu_us=17355
+G2 738770us window=1 size=(388.0, 620.0) scale=2.0 visible=true key=true passthrough=false
+G2 1000986us pass status opens panel
+G2 1001000us pass panel accepts keyboard
+G2 1336884us pass keyboard selects collaboration
+G2 1343061us window=2 size=(1110.0, 776.0) scale=2.0 visible=true key=true passthrough=false
+G2 1464061us integrated=true content=(1110.0, 776.0) lights=["29.0,25.0", "49.0,25.0", "69.0,25.0"]
+G2 1703053us pass menu route reuses center
+G2 1895012us pass integrated traffic lights after resize
+G2 1903447us quit failures=0

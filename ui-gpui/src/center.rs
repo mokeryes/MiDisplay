@@ -3,297 +3,1117 @@ use super::{
     model::{Action::*, *},
     *,
 };
+const NAMES: [&str; 5] = [
+    "墨客儿的 AirPods Pro",
+    "桌面音响",
+    "Redmi 27U",
+    "本机扬声器",
+    "录音室耳机",
+];
+pub const CLIPS: [&str; 4] = [
+    "周五 14:00 产品评审",
+    "https://gpui.rs/",
+    "会议记录已同步至共享目录",
+    "设计稿 v3",
+];
+const FILES: [&str; 3] = ["项目素材.zip", "会议记录.pdf", "界面预览.png"];
+const SIZE: [(i32, i32); 5] = [(600, 338), (600, 338), (540, 304), (356, 222), (310, 194)];
 impl Kit {
-    fn section(&self, title: &str) -> Div {
-        self.card()
-            .p(px(22.))
-            .gap(px(16.))
-            .child(bold(title.to_owned(), 17.))
+    fn sheet(&self) -> Div {
+        self.card().px(px(22.)).py(px(20.))
     }
-    fn line(&self, label: &str, value: &str) -> Div {
+    fn group(&self, title: &str) -> Div {
+        self.sheet().child(bold(title.to_owned(), 17.).h(px(25.)))
+    }
+    fn count(&self, n: usize) -> Div {
         row()
-            .justify_between()
+            .h(px(21.))
+            .px(px(8.))
+            .rounded_full()
+            .bg(self.pad)
+            .child(bold(n.to_string(), 12.).text_color(self.sub))
+    }
+    fn jump(&self, i: usize, n: &str) -> Button {
+        act(n, Page(i))
+            .gap(px(5.))
+            .text_color(self.sub)
+            .child(bold(n.to_owned(), 12.))
+            .child(self.icon("right", 14.).text_color(self.sub))
+    }
+    fn pill(&self, n: &str, a: Action, ic: &str) -> Button {
+        self.btn(n, a, ic, "", false)
             .h(px(34.))
-            .child(txt(label.to_owned(), 14.).text_color(self.sub))
-            .child(bold(value.to_owned(), 14.))
+            .px(px(12.))
+            .gap(px(7.))
+            .child(txt(n.to_owned(), 12.).font_weight(FontWeight::MEDIUM))
     }
-    fn machines(&self, overview: bool) -> Div {
-        let m = self.m;
-        row().justify_around().children(
-            m.screens
-                .into_iter()
-                .take(if overview { 3 } else { 5 })
-                .enumerate()
-                .map(|(i, s)| {
-                    let selected = !overview && s.id == m.selected;
-                    act(s.name, Select(s.id))
-                        .flex_1()
-                        .flex_col()
-                        .gap(px(10.))
-                        .rounded(px(17.))
-                        .h(px(if overview { 195. } else { 128. }))
-                        .border_2()
-                        .border_color(if selected { self.ink } else { self.face })
-                        .when(selected, |d| d.bg(self.pad))
-                        .child(self.monitor(
-                            s,
-                            if overview {
-                                [182., 154., 148.][i]
-                            } else if i >= 3 {
-                                83.
-                            } else {
-                                100.
-                            },
-                        ))
-                        .child(bold(s.name, 13.))
-                        .when(overview, |d| {
-                            d.on_click(|_, _, _| dispatch(Page(1))).child(
-                                row().child(self.logo(s.host, 18.)).child(
-                                    txt(if s.off { "已关闭" } else { s.port() }, 12.)
-                                        .text_color(self.sub),
-                                ),
-                            )
-                        })
-                }),
-        )
-    }
-    fn overview(&self) -> Div {
-        let m = self.m;
-        let mut hosts = row().items_stretch().gap(px(16.));
-        for h in 0..2 {
-            let mut card = self.card().p(px(21.)).gap(px(12.)).flex_1().child(
-                row()
-                    .child(self.logo(h, 27.))
-                    .child(bold(DEV[h], 16.))
-                    .child(div().flex_1())
-                    .child(self.icon(if h == 0 { "ethernet" } else { "wifi" }, 18.)),
-            );
-            for s in m.screens.into_iter().filter(|s| s.ports[h].is_some()) {
-                card = card.child(
-                    act(&format!("{}-{h}", s.name), Select(s.id))
-                        .on_click(|_, _, _| dispatch(Page(1)))
-                        .h(px(31.))
-                        .child(self.icon(if s.internal() { "laptop" } else { "monitor" }, 19.))
-                        .child(txt(s.name, 13.))
-                        .child(div().flex_1())
-                        .child(txt(s.ports[h].unwrap(), 12.).text_color(self.sub))
-                        .child(self.icon("right", 14.)),
-                );
-            }
-            hosts = hosts.child(card);
-        }
+    fn line(&self, title: &str, sub: &str) -> Div {
         col()
-            .gap(px(16.))
-            .child(
-                self.card()
-                    .p(px(22.))
-                    .gap(px(12.))
-                    .child(
-                        row()
-                            .child(bold("外接显示器", 18.))
-                            .child(txt("3", 14.).text_color(self.sub))
-                            .child(div().flex_1())
-                            .child(self.btn("layout", Page(2), "layout", "屏幕排列", false))
-                            .child(self.btn(
-                                "calibrate",
-                                Action::Window(RULERS),
-                                "",
-                                "校准屏幕",
-                                true,
-                            )),
-                    )
-                    .child(self.machines(true)),
-            )
-            .child(hosts)
-    }
-    fn manage(&self) -> Div {
-        let s = self.m.current();
-        let info = self
-            .section("显示器信息")
+            .gap(px(3.))
             .flex_1()
-            .child(self.line("分辨率", s.res))
-            .child(self.line("刷新率", &format!("{} Hz", s.hz)))
-            .child(self.line("状态", if s.off { "已关闭" } else { "已连接" }));
-        let mut ports = self.section("信号源映射").flex_1();
-        for h in [1, 0] {
-            if let Some(port) = s.ports[h] {
-                ports = ports.child(
-                    row()
-                        .h(px(34.))
-                        .child(txt(port, 14.))
-                        .when(s.host == h, |d| {
-                            d.child(div().size(px(6.)).rounded_full().bg(rgb(0x10a473)))
-                        })
-                        .child(div().flex_1())
-                        .child(self.logo(h, 21.))
-                        .child(bold(HOSTS[h], 14.)),
-                )
-            }
-        }
-        col()
-            .gap(px(16.))
-            .child(self.card().p(px(14.)).child(self.machines(false)))
+            .min_w_0()
+            .child(bold(title.to_owned(), 15.).truncate())
+            .when(!sub.is_empty(), |d| {
+                d.child(txt(sub.to_owned(), 12.).text_color(self.sub).truncate())
+            })
+    }
+    fn item(&self, h: f32, b: bool) -> Div {
+        row()
+            .gap(px(13.))
+            .h(px(h))
+            .flex_none()
+            .when(b, |d| d.border_t_1().border_color(self.line))
+    }
+    fn switch(&self, i: usize) -> Button {
+        let on = self.m.on(i);
+        act(&format!("toggle{i}"), Switch(i))
+            .w(px(39.))
+            .h(px(23.))
+            .rounded_full()
+            .p(px(3.))
+            .bg(if on { self.ink } else { rgb(0xc7c9cf) })
+            .when(on, |s| s.justify_end())
+            .when(!on, |s| s.justify_start())
+            .child(div().size(px(17.)).rounded_full().shadow_sm().bg(if on {
+                self.face
+            } else {
+                rgb(0xffffff)
+            }))
+    }
+    fn setting(&self, i: usize, n: &str, sub: &str, b: bool) -> Div {
+        self.item(73., b)
+            .child(self.line(n, sub))
+            .child(self.switch(i))
+    }
+    fn bubble(&self, w: f32) -> Div {
+        row()
+            .size(px(w))
+            .rounded(px(15.))
+            .justify_center()
+            .bg(self.pad)
+            .shadow(self.shadow(false))
+    }
+    fn device(&self, h: usize, summary: bool) -> Button {
+        act(DEV[h], Modal(1 + h))
+            .h(px(if summary { 78. } else { 73. }))
+            .px(px(if summary { 6. } else { 0. }))
+            .gap(px(13.))
+            .when(h > 0, |d| d.border_t_1().border_color(self.line))
+            .child(self.bubble(46.).child(self.logo(h, 27.)))
             .child(
-                self.card()
-                    .p(px(22.))
-                    .gap(px(14.))
+                col()
+                    .flex_1()
+                    .gap(px(3.))
+                    .child(bold(DEV[h], if summary { 14. } else { 15. }))
                     .child(
                         row()
-                            .justify_between()
-                            .child(bold(s.name, 20.))
-                            .child(self.btn("power", Power, "power", self.m.power_label(), false)),
-                    )
-                    .child(
-                        row()
-                            .justify_between()
-                            .child(txt("信号源", 14.))
-                            .child(div().w(px(380.)).child(self.sources())),
-                    )
-                    .child(
-                        row().justify_between().child(txt("亮度", 14.)).child(
-                            row()
-                                .w(px(380.))
-                                .gap(px(14.))
-                                .child(self.icon("sun", 18.))
-                                .when(!s.off, |d| {
-                                    d.child(self.slider("brightness", s.light, Light))
-                                        .child(bold(format!("{}%", s.light), 14.))
-                                })
-                                .when(s.off, |d| d.child(txt("已关闭", 14.))),
-                        ),
+                            .gap(px(5.))
+                            .child(div().size(px(6.)).rounded_full().bg(rgb(0x15996a)))
+                            .child(txt(format!("{} · 已连接", HOSTS[h]), 12.).text_color(self.sub)),
                     ),
             )
             .child(
-                row()
-                    .gap(px(16.))
-                    .items_start()
-                    .child(info)
-                    .child(ports.min_h(px(212.))),
+                self.icon(if h == 0 { "ethernet" } else { "wifi" }, 16.)
+                    .text_color(self.sub),
             )
+            .child(txt(if h == 0 { "有线" } else { "Wi-Fi" }, 12.).text_color(self.sub))
+            .child(self.icon("right", 15.).text_color(self.sub))
+    }
+    pub fn ports(&self, i: usize, quick: bool) -> Div {
+        let m = self.m;
+        let s = m.screens[i];
+        let height = if quick || m.soft { 40. } else { 38. };
+        if s.off || s.internal() || s.ports.contains(&None) || m.pending[i].is_some() {
+            let mut r = row().h(px(height)).justify_center();
+            if s.off {
+                return r.child(txt("已软关闭", 13.));
+            }
+            if let Some(h) = m.pending[i] {
+                return r.child(txt(format!("正在切换到 {}", s.ports[h].unwrap_or("")), 12.));
+            }
+            if s.internal() && quick {
+                return r;
+            }
+            r = r.child(self.logo(s.host, 20.)).child(bold(s.port(), 13.));
+            return r;
+        }
+        let order = if m.reversed[i] { [0, 1] } else { [1, 0] };
+        self.track()
+            .h(px(height))
+            .children(order.into_iter().map(|h| {
+                self.segment(
+                    &format!("input{i}-{h}"),
+                    BeginInput(i, h, quick),
+                    h == s.host,
+                )
+                .gap(px(6.))
+                .child(
+                    self.logo(h, 20.)
+                        .text_color(if h == s.host { self.ink } else { self.sub }),
+                )
+                .child(
+                    txt(s.ports[h].unwrap(), if quick { 13. } else { 12. })
+                        .font_weight(FontWeight::MEDIUM),
+                )
+            }))
+    }
+    fn meter(&self, i: usize) -> Div {
+        let s = self.m.screens[i];
+        row()
+            .gap(px(10.))
+            .h(px(24.))
+            .when(s.off, |d| d.opacity(0.4))
+            .child(self.icon("sun", 18.))
+            .child(
+                self.slider(["m0", "m1", "m2", "m3", "m4"][i], s.light, move |v| {
+                    ScreenLight(i, v)
+                }),
+            )
+            .child(bold(format!("{}%", s.light), 13.).w(px(35.)).text_right())
+    }
+    fn panorama(&self) -> Div {
+        let m = self.m;
+        let head = row()
+            .h(px(36.))
+            .child(bold("外接显示器", 17.))
+            .child(self.count(3))
+            .child(div().flex_1())
+            .child(self.pill("屏幕排列", Page(2), "layout"))
+            .child(
+                self.btn("cal", Action::Window(RULERS), "", "校准屏幕", true)
+                    .h(px(36.)),
+            );
+        let mut displays = row().gap_0().mt(px(18.)).items_stretch();
+        let mut order = [0usize, 1, 2];
+        order.sort_by_key(|i| 600 * (*i as i32) + m.offsets[*i].0);
+        for (j, i) in order.into_iter().enumerate() {
+            let s = m.screens[i];
+            let id = format!("stand{i}");
+            let machine = act(s.name, Select(s.id))
+                .on_click(|_, _, _| dispatch(Page(1)))
+                .h(px(157.))
+                .child(self.monitor(s, 211.));
+            let power = self
+                .btn(&format!("power{i}"), ScreenPower(i), "power", "", false)
+                .absolute()
+                .right_0()
+                .top_0()
+                .size(px(32.))
+                .p_0()
+                .bg(self.face)
+                .opacity(if s.off { 1. } else { 0. })
+                .group_hover(id.clone(), |d| d.opacity(1.))
+                .focus_visible(|d| d.opacity(1.));
+            displays = displays.child(
+                col()
+                    .w(relative(1. / 3.))
+                    .flex_none()
+                    .pl(px([4., 19., 33.][j]))
+                    .pr(px([32., 18., 4.][j]))
+                    .when(j > 0, |d| d.border_l_1().border_color(self.line))
+                    .child(
+                        row()
+                            .group(id)
+                            .relative()
+                            .justify_center()
+                            .child(machine)
+                            .child(power),
+                    )
+                    .child(
+                        act(&format!("label{i}"), Select(s.id))
+                            .on_click(|_, _, _| dispatch(Page(1)))
+                            .mt(px(14.))
+                            .h(px(26.))
+                            .child(bold(s.label(), 15.)),
+                    )
+                    .child(txt(s.spec(), 12.).text_center().text_color(self.sub))
+                    .child(div().mt(px(17.)).child(self.ports(i, false)))
+                    .child(div().mt(px(17.)).child(self.meter(i))),
+            );
+        }
+        self.sheet().pb(px(25.)).child(head).child(displays)
+    }
+    fn overview(&self) -> Div {
+        let title = |s: &str, i, n: &str| {
+            row()
+                .justify_between()
+                .h(px(32.))
+                .mb(px(5.))
+                .child(bold(s.to_owned(), 17.))
+                .child(self.jump(i, n))
+        };
+        let devices = self
+            .sheet()
+            .pb(px(13.))
+            .flex_1()
+            .child(title("已连接设备", 3, "管理设备"))
+            .child(self.device(0, true))
+            .child(self.device(1, true));
+        let mut audio = self
+            .sheet()
+            .pb(px(13.))
+            .flex_1()
+            .child(title("音频路由", 7, "混音器"));
+        let mut count = 0;
+        for (i, r) in self.m.routes[0].iter().copied().enumerate() {
+            if r == 0 {
+                continue;
+            }
+            let gain = self.m.gains[0][i];
+            audio =
+                audio.child(
+                    act(NAMES[i], Page(7))
+                        .h(px(78.))
+                        .px(px(6.))
+                        .gap(px(13.))
+                        .when(count > 0, |d| d.border_t_1().border_color(self.line))
+                        .child(self.bubble(46.).child(
+                            self.icon(["ear", "speaker", "monitor", "laptop", "ear"][i], 23.),
+                        ))
+                        .child(
+                            col().flex_1().gap(px(3.)).child(bold(NAMES[i], 14.)).child(
+                                txt(
+                                    format!(
+                                        "{} · {}",
+                                        ["", "Windows", "Mac", "Windows + Mac"][r as usize],
+                                        if gain == 0 { "静音" } else { "播放中" }
+                                    ),
+                                    12.,
+                                )
+                                .text_color(self.sub),
+                            ),
+                        )
+                        .child(self.wave(gain > 0))
+                        .child(bold(format!("{gain}%"), 13.)),
+                );
+            count += 1;
+        }
+        if count == 0 {
+            audio = audio.child(self.jump(7, "暂无音频路由"))
+        }
+        col().gap(px(16.)).child(self.panorama()).child(
+            row()
+                .items_stretch()
+                .gap(px(16.))
+                .child(devices)
+                .child(audio),
+        )
+    }
+    fn manage(&self) -> Div {
+        let m = self.m;
+        let s = m.current();
+        let i = s.id as usize;
+        let chooser = row()
+            .gap(px(8.))
+            .children(m.screens.iter().enumerate().map(|(j, t)| {
+                act(t.name, Select(t.id))
+                    .flex_1()
+                    .flex_col()
+                    .gap(px(10.))
+                    .h(px(128.))
+                    .rounded(px(16.))
+                    .border_1()
+                    .border_color(if i == j { self.ink } else { self.face })
+                    .when(i == j, |d| d.bg(self.pad))
+                    .child(self.monitor(*t, if j > 2 { 84. } else { 102. }))
+                    .child(bold(t.label(), 13.))
+            }));
+        let ctrl = self
+            .sheet()
+            .child(
+                row()
+                    .h(px(34.))
+                    .child(bold(s.label(), 20.))
+                    .child(
+                        act("rename", Modal(30))
+                            .size(px(28.))
+                            .child(self.icon("pencil", 16.)),
+                    )
+                    .child(div().flex_1())
+                    .child(self.pill(m.power_label(), ScreenPower(i), "power")),
+            )
+            .child(
+                self.item(56., false)
+                    .mt(px(10.))
+                    .justify_between()
+                    .child(txt(
+                        if s.internal() {
+                            "所属设备"
+                        } else {
+                            "信号源"
+                        },
+                        14.,
+                    ))
+                    .child(div().w(px(380.)).child(self.ports(i, false))),
+            )
+            .child(
+                self.item(56., true)
+                    .justify_between()
+                    .child(txt("亮度", 14.))
+                    .child(div().w(px(380.)).child(self.meter(i))),
+            );
+        let mut info = self.group("显示器信息").flex_1().gap_0();
+        for (j, (k, v)) in [
+            ("分辨率", s.res.to_owned()),
+            ("刷新率", format!("{} Hz", s.hz)),
+            ("物理尺寸", format!("{} × {} mm", SIZE[i].0, SIZE[i].1)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            info = info.child(
+                self.item(48., j > 0)
+                    .when(j == 0, |d| d.mt(px(8.)))
+                    .justify_between()
+                    .child(txt(k, 14.).text_color(self.sub))
+                    .child(bold(v, 14.)),
+            )
+        }
+        let mut map = self
+            .group(if s.internal() {
+                "内置屏幕"
+            } else {
+                "信号源映射"
+            })
+            .flex_1()
+            .min_h(px(217.));
+        for h in if m.reversed[i] { [0, 1] } else { [1, 0] } {
+            if let Some(port) = s.ports[h] {
+                map = map.child(
+                    self.item(48., false)
+                        .child(
+                            txt(if s.internal() { "所属设备" } else { port }, 13.)
+                                .text_color(self.sub),
+                        )
+                        .when(s.host == h && !s.off && !s.internal(), |d| {
+                            d.child(div().size(px(6.)).rounded_full().bg(rgb(0x15996a)))
+                        })
+                        .child(div().flex_1())
+                        .child(self.logo(h, 20.))
+                        .when_else(
+                            s.internal(),
+                            |d| d.child(HOSTS[h]),
+                            |d| {
+                                d.child(
+                                    self.pill(HOSTS[h], Modal(40 + h), "")
+                                        .child(self.icon("swap", 13.)),
+                                )
+                            },
+                        ),
+                );
+            }
+        }
+        map = map.child(
+            txt(
+                if s.internal() {
+                    "内置屏幕由所属设备直接驱动。"
+                } else if s.ports.contains(&None) {
+                    "仅连接一个信号源。"
+                } else {
+                    "更换设备时，两个接口的归属将互换。"
+                },
+                12.,
+            )
+            .mt(px(12.))
+            .text_color(self.sub),
+        );
+        col()
+            .gap(px(16.))
+            .child(self.card().p(px(14.)).child(chooser))
+            .child(ctrl)
+            .child(row().gap(px(16.)).items_stretch().child(info).child(map))
     }
     fn themes(&self) -> Div {
         let m = self.m;
-        let choices = row()
-            .gap(px(18.))
-            .children([false, true].into_iter().map(|soft| {
-                let preview = Kit::new(Model {
-                    soft,
-                    depth: 60,
-                    ..m
-                });
-                let name = if soft {
-                    "混合新拟态"
-                } else {
-                    "Liquid Glass"
-                };
-                act(name, Soft(soft))
-                    .flex_col()
-                    .gap(px(16.))
-                    .flex_1()
-                    .rounded(px(18.))
-                    .p(px(18.))
-                    .bg(preview.bg)
-                    .border_2()
-                    .border_color(if m.soft == soft { self.ink } else { self.line })
-                    .child(
-                        preview
-                            .card()
-                            .w(px(226.))
-                            .p(px(16.))
-                            .gap(px(14.))
-                            .child(
-                                preview
-                                    .track()
-                                    .h(px(36.))
-                                    .child(
-                                        row()
-                                            .flex_1()
-                                            .h_full()
-                                            .rounded_full()
-                                            .bg(preview.face)
-                                            .justify_center()
-                                            .child(self.logo(0, 21.)),
-                                    )
-                                    .child(
-                                        row().flex_1().justify_center().child(self.logo(1, 21.)),
-                                    ),
-                            )
-                            .child(row().child(self.icon("sun", 16.)).child(
-                                div().flex_1().h(px(6.)).rounded_full().bg(self.line).child(
-                                    div().w(relative(0.7)).h_full().bg(self.ink).rounded_full(),
-                                ),
-                            )),
-                    )
-                    .child(
-                        row()
-                            .child(bold(name, 15.))
-                            .when(m.soft == soft, |d| d.child(self.icon("check", 16.))),
-                    )
-            }));
-        let colors = self
-            .track()
-            .w(px(240.))
-            .h(px(40.))
-            .child(self.segment("light", Dark(false), !m.dark).child("浅色"))
-            .child(self.segment("dark", Dark(true), m.dark).child("深色"));
+        let cards=row().gap(px(22.)).mt(px(18.)).children([false,true].map(|soft|{
+ let name=if soft{"混合新拟态"}else{"Liquid Glass"};let on=m.soft==soft;
+ let k=Kit::new(Model{soft,depth:60,..m});
+ let mut ticks=String::new();
+ for i in 0..=36{let a=(-135.+7.5*i as f32).to_radians();ticks+=&format!("M{} {}L{} {} ",60.+a.sin()*54.,60.-a.cos()*54.,60.+a.sin()*59.,60.-a.cos()*59.);}
+ let gauge=format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><path stroke="white" d="{ticks}"/><path stroke="white" stroke-width="3" stroke-linecap="round" d="M90 40L96 36"/></svg>"#);
+ let dial=row().size(px(120.)).relative().justify_center().child(row().gap_0().justify_center().rounded_full().size(px(98.)).bg(k.face).shadow(k.shadow(false)).child(bold("72",29.)).child(bold("%",15.).mt(px(10.)))).child(svg().data(gauge.as_bytes()).text_color(k.ink).size_full().absolute());
+ let buttons=row().justify_between().children([false,true].map(|a|row().size(px(56.)).justify_center().rounded_full().bg(if a{k.ink}else{k.face}).shadow(k.shadow(false)).child(k.icon(if a{"wave"}else{"sun"},24.).text_color(if a{k.face}else{k.ink}))));
+ let bar=div().h(px(9.)).bg(k.line).rounded_full().shadow(k.shadow(true)).child(div().w(relative(0.64)).h_full().rounded_full().bg(k.ink).relative().child(div().absolute().right(px(-9.)).top(px(-5.)).size(px(19.)).rounded_full().bg(k.face).shadow_md()));
+ let swatch=row().bg(k.bg).when(!soft&&!m.dark,|d|d.bg(linear_gradient(120.,linear_color_stop(rgb(0xd9e5f4),0.),linear_color_stop(rgb(0xf1e6dc),1.)))).h(px(174.)).w_full().justify_around().rounded(px(14.)).shadow(k.shadow(true)).child(dial).child(col().w(px(134.)).gap(px(22.)).child(buttons).child(bar));
+ act(name,Soft(soft)).flex_1().flex_col().p(px(11.)).gap(px(13.)).justify_start().h(px(237.)).rounded(px(20.)).bg(self.pad).shadow(self.shadow(on)).border_1().border_color(if on{self.ink}else{self.pad}).child(swatch).child(row().px(px(6.)).w_full().justify_between().child(bold(name,15.)).child(row().justify_center().size(px(18.)).rounded_full().border_1().border_color(self.sub).when(on,|d|d.bg(self.ink).child(self.icon("check",12.).text_color(self.bg)))))
+ }));
+        let colors =
+            self.track()
+                .h(px(39.))
+                .w(px(300.))
+                .children(["浅色", "深色"].iter().enumerate().map(|(h, t)| {
+                    self.segment(t, Dark(h == 1), m.dark == (h == 1))
+                        .child(self.icon(if h == 0 { "sun" } else { "moon" }, 17.))
+                        .child(txt(*t, 13.))
+                }));
         col()
             .gap(px(16.))
-            .child(self.section("内置主题").child(choices))
+            .child(self.group("内置主题").pb(px(23.)).child(cards))
             .child(
-                self.section("显示效果")
+                self.sheet()
                     .child(
-                        row()
+                        self.item(76., false)
                             .justify_between()
-                            .child(txt("外观", 14.))
+                            .child(bold("外观模式", 15.))
                             .child(colors),
                     )
                     .when(m.soft, |d| {
                         d.child(
-                            row()
-                                .gap(px(25.))
-                                .child(txt("浮雕强度", 14.))
-                                .child(self.slider("depth", m.depth, Depth))
-                                .child(bold(format!("{}%", m.depth), 14.)),
+                            self.item(76., true)
+                                .child(self.line("浮雕强度", "调整按钮、旋钮和滑轨的阴影深浅"))
+                                .child(
+                                    row()
+                                        .w(px(300.))
+                                        .child(self.slider("depth", m.depth, Depth))
+                                        .child(bold(format!("{}%", m.depth), 13.)),
+                                ),
                         )
-                    }),
+                    })
+                    .child(
+                        self.setting(12, "减少动态效果", "停用页面过渡和电平动画", true)
+                            .h(px(76.)),
+                    ),
             )
     }
     fn general(&self) -> Div {
         let m = self.m;
+        let keys = self.group("快捷键").children(
+            ["打开快捷面板", "切换显示器输入源", "锁定键鼠共享"]
+                .iter()
+                .enumerate()
+                .map(|(i, n)| {
+                    self.item(73., i > 0)
+                        .justify_between()
+                        .child(bold(*n, 15.))
+                        .child(self.pill(&m.key_name(i), Modal(20 + i), ""))
+                }),
+        );
         col()
             .gap(px(16.))
             .child(
-                self.section("快捷面板")
-                    .children(MODULES.iter().enumerate().map(|(i, n)| {
-                        row().justify_between().child(txt(*n, 14.)).child(self.btn(
-                            n,
-                            Module(i),
-                            "",
-                            if m.enabled(i) {
-                                "已开启"
-                            } else {
-                                "已关闭"
-                            },
-                            m.enabled(i),
-                        ))
-                    })),
+                self.group("通用")
+                    .child(self.setting(4, "登录时启动", "自动启动 MiDisplay 并驻留菜单栏", false))
+                    .child(self.setting(6, "传输通知", "文件送达后显示提醒", true))
+                    .child(self.setting(5, "自动检查更新", "定期检查可用版本", true)),
+            )
+            .child(keys)
+            .child(
+                self.group("系统与诊断")
+                    .child(
+                        self.item(73., false)
+                            .justify_between()
+                            .child(bold("设备控制和数据访问", 15.))
+                            .child(txt("模拟已授权", 12.).text_color(self.sub)),
+                    )
+                    .child(
+                        act("diagnose", Modal(23))
+                            .h(px(73.))
+                            .border_t_1()
+                            .border_color(self.line)
+                            .justify_between()
+                            .child("查看诊断摘要")
+                            .child(self.icon("right", 16.)),
+                    ),
+            )
+    }
+    fn records(&self, files: bool) -> Div {
+        let m = self.m;
+        let filter = self.track().h(px(38.)).my(px(15.)).children(
+            ["全部", DEV[0], DEV[1]].iter().enumerate().map(|(i, n)| {
+                self.segment(n, Filter((i + 2) % 3), m.peer.unwrap_or(2) == (i + 2) % 3)
+                    .child(txt(*n, 13.))
+            }),
+        );
+        let mut list = self
+            .sheet()
+            .child(row().h(px(32.)).child(bold(
+                if files {
+                    "传输记录"
+                } else {
+                    "剪贴板历史"
+                },
+                17.,
+            )))
+            .child(filter);
+        for (i, &name) in (if files {
+            FILES.as_slice()
+        } else {
+            CLIPS.as_slice()
+        })
+        .iter()
+        .enumerate()
+        {
+            let h = i % 2;
+            if m.peer.is_some_and(|p| p != h) {
+                continue;
+            }
+            let pause = m.status == 2;
+            let sub = if files {
+                [
+                    if pause {
+                        "已暂停 · 37%"
+                    } else {
+                        "接收中 · 37%"
+                    },
+                    "已发送 · 2.4 MB",
+                    "已接收 · 860 KB",
+                ][i]
+            } else {
+                ["刚刚", "5 分钟前", "12 分钟前", "25 分钟前"][i]
+            };
+            let current = files && i == 0;
+            let action = if current {
+                Status(if pause { 1 } else { 2 })
+            } else if files {
+                Modal(10 + i)
+            } else {
+                Copy(i)
+            };
+            let ic = if current {
+                if pause { "play" } else { "pause" }
+            } else if files {
+                "folder"
+            } else {
+                "copy"
+            };
+            list = list.child(
+                self.item(73., i > 0)
+                    .child(
+                        self.bubble(46.)
+                            .child(self.icon(if files { "folder" } else { "text" }, 20.)),
+                    )
+                    .child(
+                        self.line(name, &format!("{} · {sub}", DEV[h]))
+                            .when(current, |d| {
+                                d.child(
+                                    div()
+                                        .h(px(4.))
+                                        .rounded_full()
+                                        .mt(px(4.))
+                                        .bg(self.line)
+                                        .child(
+                                            div()
+                                                .rounded_full()
+                                                .h_full()
+                                                .bg(self.ink)
+                                                .w(relative(0.37)),
+                                        ),
+                                )
+                            }),
+                    )
+                    .child(self.btn(name, action, ic, "", false).size(px(40.)).p_0()),
+            );
+        }
+        col()
+            .gap(px(16.))
+            .child(list)
+            .child(self.sheet().child(if files {
+                self.setting(10, "接收前确认", "收到新文件时询问是否接收", false)
+            } else {
+                self.setting(1, "剪贴板同步", "同步连接设备间复制的内容", false)
+            }))
+    }
+    fn collaboration(&self) -> Div {
+        col()
+            .gap(px(16.))
+            .child(
+                self.sheet()
+                    .child(
+                        row()
+                            .child(bold("已连接设备", 17.))
+                            .child(self.count(2))
+                            .child(div().flex_1())
+                            .child(self.pill(
+                                "重新扫描",
+                                Toast("已刷新 · 2 台电脑，3 台外接显示器"),
+                                "reset",
+                            )),
+                    )
+                    .child(self.device(0, false))
+                    .child(self.device(1, false)),
             )
             .child(
-                self.section("菜单栏状态预览").child(
-                    row().children(
-                        STATUS
-                            .iter()
-                            .enumerate()
-                            .map(|(i, n)| self.btn(n, Status(i), "", n, m.status == i)),
+                self.group("共享功能")
+                    .child(self.setting(0, "键鼠共享", "在相邻屏幕间移动指针", false))
+                    .child(self.setting(1, "剪贴板同步", "两台电脑共享复制的内容", true))
+                    .child(self.setting(2, "文件传输", "通过局域网发送和接收文件", true)),
+            )
+    }
+    fn kvm(&self) -> Div {
+        self.sheet()
+            .child(
+                row()
+                    .justify_between()
+                    .h(px(32.))
+                    .child(bold("跨设备控制", 17.))
+                    .child(self.jump(2, "排列与校准")),
+            )
+            .child(
+                row()
+                    .h(px(255.))
+                    .rounded(px(19.))
+                    .bg(self.pad)
+                    .my(px(18.))
+                    .gap(px(44.))
+                    .justify_center()
+                    .child(self.monitor(self.m.screens[3], 202.))
+                    .child(self.icon(
+                        if self.m.on(0) && !self.m.on(3) {
+                            "transfer"
+                        } else {
+                            "x"
+                        },
+                        32.,
+                    ))
+                    .child(self.monitor(self.m.screens[4], 202.)),
+            )
+            .child(self.setting(0, "启用键鼠共享", "将鼠标移至屏幕边缘以切换电脑", false))
+            .child(self.setting(3, "锁定当前电脑", "暂时阻止指针跨越设备边界", true))
+    }
+    fn audio_page(&self) -> Div {
+        let devices = self.group("音频设备").children((0..2).map(|i| {
+            self.item(66., i > 0)
+                .child(self.bubble(46.).child(self.logo(i, 27.)))
+                .child(self.line(DEV[i], &format!("{} · 48 kHz", HOSTS[i])))
+        }));
+        let settings = self
+            .group("音频设置")
+            .child(
+                self.setting(11, "回声消除", "使用外放和麦克风时自动介入", false)
+                    .h(px(66.)),
+            )
+            .child(
+                self.item(66., true)
+                    .justify_between()
+                    .child(bold("监听延迟", 15.))
+                    .child(
+                        self.pill(["自动", "低延迟", "稳定优先"][self.m.latency], Modal(8), "")
+                            .child(self.icon("swap", 13.)),
                     ),
+            );
+        row()
+            .items_start()
+            .gap(px(16.))
+            .child(self.audio_sized(true).flex_1())
+            .child(
+                col()
+                    .w(px(351.))
+                    .gap(px(16.))
+                    .child(devices)
+                    .child(settings),
+            )
+    }
+    fn about(&self) -> Div {
+        self.sheet().child(row().h(px(84.)).pl(px(8.)).child(art(5).size(px(34.))).child(bold("MiDisplay",20.))).child(txt("控制中心 · 内置主题预览",14.)).child(self.item(73.,false).child(self.line("模拟环境","2 台电脑、3 台外接显示器、2 块内置屏幕"))).child(div().text_size(px(12.)).text_color(self.sub).child("本页面不会操作真实设备或修改系统配置。主题、明暗模式与浮雕强度保存在当前预览，设备模拟数据会在重启后重置。剪贴板页的复制按钮会复制所选示例文本。"))
+    }
+    fn layout(&self) -> Div {
+        let m = self.m;
+        let head = row()
+            .h(px(32.))
+            .child(bold("屏幕排列", 17.))
+            .child(
+                txt(
+                    format!("{} 块屏幕", m.screens.iter().filter(|s| !s.off).count()),
+                    12.,
+                )
+                .rounded_full()
+                .bg(self.pad)
+                .px_2(),
+            )
+            .child(div().flex_1())
+            .child(
+                self.pill("撤销", Undo, "reset")
+                    .when(m.undo.is_none(), |d| d.opacity(0.36)),
+            )
+            .child(self.pill("识别屏幕", Modal(9), "monitor"))
+            .child(
+                self.btn("calibrate", Action::Window(RULERS), "", "校准屏幕", true)
+                    .h(px(32.)),
+            );
+        let z = m.zoom as f32 / 100.;
+        let mut stage = div()
+            .id("stage")
+            .h(px(505.))
+            .bg(self.pad)
+            .rounded(px(19.))
+            .relative()
+            .overflow_hidden()
+            .on_mouse_move(move |e, _, _| {
+                if e.pressed_button == Some(MouseButton::Left)
+                    && let Some((i, x, y)) = m.drag
+                {
+                    dispatch(Move(
+                        i,
+                        ((f32::from(e.position.x) - x as f32) / z) as i32,
+                        ((f32::from(e.position.y) - y as f32) / z) as i32,
+                    ))
+                }
+            })
+            .on_mouse_up(MouseButton::Left, |_, _, _| dispatch(End))
+            .on_mouse_up_out(MouseButton::Left, |_, _, _| dispatch(End));
+        let mut dots = String::new();
+        for y in 0..32 {
+            for x in 0..51 {
+                dots.push_str(&format!("M{} {}h1", 8 + 16 * x, 8 + 16 * y));
+            }
+        }
+        stage=stage.child(svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="804" height="505"><path d="{dots}" stroke="white" /></svg>"#).as_bytes()).text_color(self.sub.opacity(0.3)).absolute().size_full());
+        for (i, s) in m.screens.iter().enumerate().filter(|(_, s)| !s.off) {
+            let (x, y) = [(0, 0), (600, 0), (1200, 0), (122, 338), (745, 338)][i];
+            let (w, h) = SIZE[i];
+            let (dx, dy) = m.offsets[i];
+            let scale = 0.43;
+            let left = 0.5 + ((x as f32 - 870.) * scale + dx as f32) * z / 804.;
+            let top = 0.5 + ((y as f32 - 280.) * scale + dy as f32) * z / 505.;
+            stage = stage.child(
+                act(s.name, Select(s.id))
+                    .absolute()
+                    .flex_col()
+                    .gap(px(2.))
+                    .left(relative(left))
+                    .top(relative(top))
+                    .w(relative(w as f32 * scale * z / 804.))
+                    .h(relative(h as f32 * scale * z / 505.))
+                    .bg(self.face)
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(self.sub.opacity(0.65))
+                    .child(self.logo(s.host, 32.))
+                    .child(bold(s.label(), 13.))
+                    .on_mouse_down(MouseButton::Left, move |e, _, _| {
+                        dispatch(Start(
+                            i,
+                            (f32::from(e.position.x) - dx as f32 * z) as i32,
+                            (f32::from(e.position.y) - dy as f32 * z) as i32,
+                        ))
+                    })
+                    .on_click(move |e, _, _| {
+                        if e.click_count() == 2 {
+                            dispatch(Page(1))
+                        }
+                    }),
+            );
+        }
+        self.card()
+            .p(px(18.))
+            .gap(px(16.))
+            .child(head)
+            .child(stage)
+            .child(
+                row()
+                    .h(px(32.))
+                    .justify_between()
+                    .child(
+                        txt("拖动屏幕调整位置，靠近边缘或中心线时自动吸附。", 12.)
+                            .text_color(self.sub),
+                    )
+                    .child(
+                        row()
+                            .child(div().w(px(14.)).h(px(4.)).bg(rgb(0x2aa89a)))
+                            .child(txt("可跨接缝", 12.)),
+                    )
+                    .child(
+                        row()
+                            .child(self.pill("−", Zoom(m.zoom - 10), ""))
+                            .child(self.pill(
+                                &if m.zoom == 100 {
+                                    "适应画布".into()
+                                } else {
+                                    format!("{}%", m.zoom)
+                                },
+                                Zoom(100),
+                                "",
+                            ))
+                            .child(self.pill("+", Zoom(m.zoom + 10), "")),
+                    ),
+            )
+    }
+    pub fn notice_box(&self) -> Button {
+        let i = self.m.notice;
+        act("open-notice", Page([6, 3, 1][i]))
+            .justify_start()
+            .w(px(346.))
+            .h(px(76.))
+            .px(px(15.))
+            .gap(px(14.))
+            .bg(self.face.opacity(0.83))
+            .rounded(px(21.))
+            .shadow_lg()
+            .child(art(5).size(px(42.)))
+            .child(self.line(
+                ["已收到文件", "设计主机已连接", "信号源切换失败"][i],
+                [
+                    "会议记录.pdf · 来自办公笔记本",
+                    "Windows · 有线连接",
+                    "4K 主屏 · 已保留原信号源",
+                ][i],
+            ))
+            .child(self.icon("x", 14.))
+    }
+    pub fn indicator(&self) -> Div {
+        let m = self.m;
+        let s = m.current();
+        let vol = m.volume_hud;
+        let v = if vol {
+            if m.muted { 0 } else { m.volume }
+        } else {
+            s.light
+        };
+        row()
+            .w(px(316.))
+            .h(px(68.))
+            .px(px(15.))
+            .gap(px(13.))
+            .rounded_full()
+            .bg(self.face.opacity(0.86))
+            .shadow_lg()
+            .child(self.bubble(42.).rounded_full().child(self.icon(
+                if vol {
+                    if m.muted { "silent" } else { "sound" }
+                } else {
+                    "sun"
+                },
+                21.,
+            )))
+            .child(
+                col()
+                    .flex_1()
+                    .gap(px(7.))
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(bold(
+                                if vol {
+                                    NAMES[m.endpoint].to_owned()
+                                } else {
+                                    s.label()
+                                },
+                                13.,
+                            ))
+                            .child(bold(
+                                if vol && m.muted {
+                                    "静音".into()
+                                } else {
+                                    format!("{v}%")
+                                },
+                                13.,
+                            )),
+                    )
+                    .child(
+                        div().rounded_full().bg(self.line).h(px(6.)).child(
+                            div()
+                                .rounded_full()
+                                .bg(self.ink)
+                                .w(relative(v as f32 / 100.))
+                                .h_full(),
+                        ),
+                    ),
+            )
+    }
+    fn notices(&self) -> Div {
+        let m = self.m;
+        let i = m.selected as usize;
+        let stage = col()
+            .h(px(339.))
+            .relative()
+            .rounded(px(24.))
+            .overflow_hidden()
+            .justify_between()
+            .p(px(16.))
+            .child(
+                art(1)
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .object_fit(ObjectFit::Cover),
+            )
+            .child(
+                row()
+                    .justify_between()
+                    .items_start()
+                    .child(self.btn("expand", Modal(90), "expand", "全屏预览", true))
+                    .child(self.notice_box()),
+            )
+            .child(row().justify_center().mb(px(10.)).child(self.indicator()));
+        let notice = self
+            .sheet()
+            .flex_1()
+            .h(px(297.))
+            .justify_between()
+            .child(
+                row()
+                    .justify_between()
+                    .child(bold("桌面通知", 17.))
+                    .child(self.pill("发送测试", Action::Window(NOTICE), "bell")),
+            )
+            .child(
+                self.track().h(px(38.)).children(
+                    ["文件送达", "设备连接", "切换失败"]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(j, n)| self.segment(n, Notice(j), j == m.notice).child(txt(n, 12.))),
                 ),
             )
             .child(
-                self.section("键盘导航")
-                    .child(self.line("切换焦点", "Tab  /  Shift + Tab"))
-                    .child(self.line("调整数值", "方向键  ·  Shift 加速"))
-                    .child(self.line("收起快捷面板", "Esc")),
+                txt(
+                    [
+                        "文件送达后，点击通知查看传输记录。",
+                        "设备连接后，点击通知查看连接方式和设备详情。",
+                        "切换失败时保留原信号源，点击通知检查接口映射。",
+                    ][m.notice],
+                    12.,
+                )
+                .text_color(self.sub),
             )
+            .child(self.setting(6, "文件送达通知", "", false).h(px(46.)))
+            .child(self.setting(7, "设备连接通知", "", true).h(px(49.)));
+        let hud = self
+            .sheet()
+            .flex_1()
+            .h(px(297.))
+            .justify_between()
+            .child(
+                row()
+                    .justify_between()
+                    .child(bold("亮度与音量", 17.))
+                    .child(self.pill("播放预览", Action::Window(HUD), "")),
+            )
+            .child(
+                row()
+                    .child(
+                        act("light", ScreenLight(i, m.current().light))
+                            .child(self.icon("sun", 17.))
+                            .child(bold("亮度", 13.)),
+                    )
+                    .child(self.slider("tune", m.current().light, move |v| ScreenLight(i, v)))
+                    .child(bold(format!("{}%", m.current().light), 13.)),
+            )
+            .child(
+                row()
+                    .child(
+                        act("mute", Mute)
+                            .child(self.icon(if m.muted { "silent" } else { "sound" }, 17.))
+                            .child(bold("音量", 13.)),
+                    )
+                    .child(self.slider("vol", m.volume, Volume))
+                    .child(bold(format!("{}%", m.volume), 13.)),
+            )
+            .child(txt("拖动滑块预览，点击喇叭切换静音。", 12.).text_color(self.sub))
+            .child(self.setting(9, "调节时显示浮层", "", true).h(px(49.)));
+        col()
+            .gap(px(16.))
+            .child(stage)
+            .child(row().gap(px(16.)).child(notice).child(hud))
+    }
+    fn dialog(&self) -> Div {
+        let m = self.m;
+        let n = m.modal;
+        let mut content = self.card().p(px(24.)).gap(px(12.)).w(px(392.)).shadow_xl();
+        let title = match n {
+            1 | 2 => DEV[n - 1],
+            8 => "监听延迟",
+            9 => "识别屏幕",
+            11 | 12 => "文件详情",
+            20..=22 => "录制快捷键",
+            23 => "诊断摘要",
+            30 => "重命名显示器",
+            40 | 41 => "信号源映射",
+            50..=54 => "软关闭屏幕？",
+            _ => "MiDisplay",
+        };
+        content = content.child(
+            row().justify_between().child(bold(title, 18.)).child(
+                self.btn("cancel", Modal(0), "x", "", false)
+                    .size(px(30.))
+                    .p_0(),
+            ),
+        );
+        match n {
+            1 | 2 => {
+                let h = n - 1;
+                content = content.child(row().child(self.logo(h, 23.)).child(if h == 0 {
+                    "Windows · 有线"
+                } else {
+                    "Mac · Wi-Fi"
+                }));
+                for s in m.screens.iter().filter(|s| s.ports[h].is_some()) {
+                    content = content.child(
+                        act(s.name, Select(s.id))
+                            .on_click(|_, _, _| dispatch(Page(1)))
+                            .h(px(42.))
+                            .justify_start()
+                            .child(self.icon("monitor", 18.))
+                            .child(s.label())
+                            .child(div().flex_1())
+                            .child(s.ports[h].unwrap()),
+                    )
+                }
+                for i in [5, 6] {
+                    content = content.child(
+                        self.btn(NAV[i].1, Filter(h), NAV[i].0, NAV[i].1, false)
+                            .on_click(move |_, _, _| dispatch(Page(i))),
+                    )
+                }
+            }
+            8 => {
+                for (i, v) in ["自动", "低延迟", "稳定优先"].into_iter().enumerate() {
+                    content = content.child(self.btn(v, Latency(i), "", v, m.latency == i))
+                }
+            }
+            9 => {
+                for (i, s) in m.screens.iter().enumerate() {
+                    content = content.child(row().child(self.logo(s.host, 24.)).child(format!(
+                        "{}    {}",
+                        i + 1,
+                        s.name
+                    )))
+                }
+            }
+            11 | 12 => {
+                content = content.child(FILES[n - 10]).child(if n == 11 {
+                    "已发送 · 2.4 MB"
+                } else {
+                    "已接收 · 860 KB"
+                })
+            }
+            20..=22 => content = content.child("按下新的组合键，按 Esc 取消。"),
+            23 => content = content.child("2 台电脑 · 5 块屏幕 · 设备控制和数据访问已授权"),
+            40 | 41 => {
+                for (h, host) in HOSTS.iter().enumerate() {
+                    content = content.child(
+                        self.btn(
+                            host,
+                            if h == n - 40 { Modal(0) } else { Map(h) },
+                            "",
+                            host,
+                            h == n - 40,
+                        )
+                        .child(
+                            self.logo(h, 20.).text_color(if h == n - 40 {
+                                self.bg
+                            } else {
+                                self.ink
+                            }),
+                        ),
+                    )
+                }
+            }
+            50..=54 => {
+                content = content
+                    .child(m.screens[n - 50].name)
+                    .child("可在屏幕管理中重新唤醒。")
+                    .child(self.btn("confirm", ScreenPower(n - 50), "power", "确认关闭", true))
+            }
+            _ => {}
+        }
+        row()
+            .absolute()
+            .inset_0()
+            .size_full()
+            .bg(rgba(0x10121a44))
+            .justify_center()
+            .occlude()
+            .child(content)
     }
     pub fn center(&self) -> Div {
         let m = self.m;
@@ -303,17 +1123,28 @@ impl Kit {
             .w(px(216.))
             .flex_none()
             .h_full()
-            .p(px(15.))
+            .px(px(14.))
+            .pb(px(18.))
             .gap(px(2.))
             .border_r_1()
             .border_color(self.line)
+            .when(!m.soft, |d| {
+                d.bg(if m.dark {
+                    rgba(0xffffff06)
+                } else {
+                    rgba(0xffffff55)
+                })
+            })
             .child(
                 row()
-                    .h(px(54.))
+                    .h(px(84.))
+                    .pt(px(28.))
                     .flex_none()
                     .pl(px(8.))
+                    .gap(px(9.))
+                    .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_move())
                     .child(art(5).size(px(29.)))
-                    .child(bold("MiDisplay", 19.)),
+                    .child(bold("MiDisplay", 18.).font_weight(FontWeight::BOLD)),
             );
         for (i, (sym, n)) in NAV.iter().enumerate() {
             if let Some(g) = match i {
@@ -324,121 +1155,193 @@ impl Kit {
             } {
                 nav = nav.child(
                     txt(g, 11.)
+                        .h(px(39.))
                         .text_color(self.sub)
-                        .ml(px(15.))
-                        .mt(px(12.))
-                        .mb(px(4.))
+                        .ml(px(16.))
+                        .pt(px(18.))
                         .flex_none(),
                 )
             }
             if i == 8 {
                 nav = nav
-                    .child(div().flex_1().min_h(px(10.)))
-                    .child(div().h(px(1.)).bg(self.line).my(px(6.)))
+                    .child(div().flex_1().min_h(px(5.)))
+                    .child(div().h(px(1.)).bg(self.line).mb(px(9.)).flex_none())
             }
+            let on = m.page == i;
             nav = nav.child(
-                self.btn(n, Page(i), sym, n, m.page == i)
+                act(n, Page(i))
                     .justify_start()
                     .gap(px(13.))
+                    .pl(px(15.))
+                    .rounded_full()
                     .flex_none()
-                    .h(px(39.))
-                    .when(m.page != i, |d| d.bg(self.bg).shadow(vec![])),
+                    .h(px(if i >= 8 { 39. } else { 42. }))
+                    .when(on, |d| d.bg(self.ink).text_color(self.bg).shadow_sm())
+                    .child(
+                        self.icon(sym, 19.)
+                            .text_color(if on { self.bg } else { self.ink }),
+                    )
+                    .child(txt(*n, 14.).font_weight(FontWeight::MEDIUM)),
             );
         }
         let head = row()
-            .h(px(46.))
+            .h(px(84.))
+            .px(px(28.))
+            .gap(px(10.))
             .flex_none()
-            .child(bold(NAV[m.page].1, 25.))
-            .child(div().flex_1())
             .child(
-                self.btn("reset", Reset, "reset", "", false)
-                    .size(px(40.))
-                    .p_0()
-                    .bg(self.face),
+                row()
+                    .h_full()
+                    .flex_1()
+                    .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_move())
+                    .child(bold(NAV[m.page].1, 26.)),
+            )
+            .child(
+                self.btn(
+                    "refresh",
+                    Toast("已刷新 · 2 台电脑，3 台外接显示器"),
+                    "reset",
+                    "",
+                    false,
+                )
+                .size(px(40.))
+                .p_0()
+                .bg(self.face.opacity(0.76))
+                .shadow_sm(),
             )
             .child(
                 self.btn("panel", Action::Window(PANEL), "center", "快捷面板", false)
-                    .bg(self.face),
+                    .h(px(40.))
+                    .w(px(111.))
+                    .bg(self.face.opacity(0.76))
+                    .shadow_sm(),
             );
         let body = match m.page {
             0 => self.overview(),
             1 => self.manage(),
-            2 => self.section("屏幕排列").child(self.machines(true)).child(
-                row()
-                    .justify_between()
-                    .child(
-                        txt("在两块屏幕边缘预览标尺，10 秒后自动收起。", 13.).text_color(self.sub),
-                    )
-                    .child(self.btn(
-                        "calibrate",
-                        Action::Window(RULERS),
-                        "layout",
-                        "校准屏幕",
-                        true,
-                    )),
-            ),
-            3 => self
-                .section("已连接设备")
-                .child(self.devices())
-                .child(self.line(DEV[0], "Windows · 有线"))
-                .child(self.line(DEV[1], "Mac · Wi-Fi")),
-            4 => self
-                .section("跨设备控制")
-                .child(self.line("键鼠共享", "默认开启"))
-                .child(self.line("剪贴板同步", "默认开启"))
-                .child(self.line("当前状态", STATUS[m.status])),
-            5 | 6 => col()
-                .gap(px(16.))
-                .child(self.devices())
-                .child(self.history(m.page == 6, false)),
-            7 => col().items_center().child(self.audio().w(px(358.))),
+            2 => self.layout(),
+            3 => self.collaboration(),
+            4 => self.kvm(),
+            5 | 6 => self.records(m.page == 6),
+            7 => self.audio_page(),
             8 => self.themes(),
-            9 => self
-                .section("通知与浮层")
-                .child(self.line("文件送达", "项目素材.zip  ·  2.4 MB"))
-                .child(self.line("设备连接", "办公笔记本已连接"))
-                .child(
-                    row()
-                        .justify_between()
-                        .child(txt("亮度浮层", 14.))
-                        .child(self.btn("hud", Action::Window(HUD), "sun", "播放预览", false)),
-                ),
+            9 => self.notices(),
             10 => self.general(),
-            _ => self
-                .card()
-                .items_center()
-                .p(px(54.))
-                .gap(px(18.))
-                .child(art(5).size(px(96.)))
-                .child(bold("MiDisplay", 26.))
-                .child(txt("GPUI  ·  G2  ·  模拟设备预览", 14.))
-                .child(txt("设置仅用于预览，不会更改实际设备。", 13.).text_color(self.sub)),
+            _ => self.about(),
         };
         row()
+            .relative()
             .size_full()
             .gap_0()
+            .border_1()
+            .border_color(self.face.opacity(0.7))
             .bg(self.bg)
+            .when(!m.soft && !m.dark, |d| {
+                d.child(art(8).absolute().inset_0().size_full())
+            })
             .text_color(self.ink)
             .text_size(px(14.))
             .line_height(px(20.))
             .child(nav)
             .child(
-                col()
-                    .h_full()
-                    .flex_1()
-                    .min_w_0()
-                    .px(px(26.))
-                    .py(px(18.))
-                    .gap(px(17.))
-                    .child(head)
-                    .child(
-                        col()
-                            .id(("page", m.page))
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .child(body.flex_none()),
-                    ),
+                col().h_full().flex_1().min_w_0().child(head).child(
+                    col()
+                        .id(("page", m.page))
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .px(px(26.))
+                        .pt(px(if m.soft { 10. } else { 0. }))
+                        .pb(px(24.))
+                        .child(body.flex_none()),
+                ),
             )
+            .when(m.modal > 0 && m.modal != 90 && m.modal != 30, |d| {
+                d.child(self.dialog())
+            })
+            .when(m.modal == 90, |d| {
+                d.child(
+                    col()
+                        .id("full-demo")
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .occlude()
+                        .justify_between()
+                        .bg(self.bg)
+                        .p_8()
+                        .on_scroll(|e, _, cx| {
+                            let d = if e.modifiers.shift { 10 } else { 1 };
+                            dispatch(Step(if e.delta.pixel_delta(px(10.)).y > px(0.) {
+                                d
+                            } else {
+                                -d
+                            }));
+                            cx.stop_propagation()
+                        })
+                        .child(
+                            art(1)
+                                .absolute()
+                                .inset_0()
+                                .size_full()
+                                .object_fit(ObjectFit::Cover),
+                        )
+                        .child(
+                            row()
+                                .items_start()
+                                .child(self.btn("close-full", Modal(0), "expand", "退出全屏", true))
+                                .child(self.btn(
+                                    "cycle",
+                                    Notice((m.notice + 1) % 3),
+                                    "bell",
+                                    "切换通知",
+                                    true,
+                                ))
+                                .child(self.btn(
+                                    "demo-light",
+                                    ScreenLight(m.selected as usize, m.current().light),
+                                    "sun",
+                                    "亮度",
+                                    true,
+                                ))
+                                .child(self.btn(
+                                    "demo-sound",
+                                    Volume(m.volume),
+                                    "sound",
+                                    "音量",
+                                    true,
+                                ))
+                                .child(div().flex_1())
+                                .child(self.notice_box()),
+                        )
+                        .child(
+                            col().items_center().gap_4().child(self.indicator()).child(
+                                txt("滚轮或方向键调节 · Shift 加速 · Esc 退出", 13.)
+                                    .text_color(rgb(0xffffff))
+                                    .bg(rgba(0x101217aa))
+                                    .rounded_full()
+                                    .py_2()
+                                    .px_4(),
+                            ),
+                        ),
+                )
+            })
+            .when(!m.toast.is_empty(), |d| {
+                d.child(
+                    row()
+                        .absolute()
+                        .bottom(px(25.))
+                        .w_full()
+                        .justify_center()
+                        .child(
+                            txt(m.toast, 13.)
+                                .rounded_full()
+                                .px_5()
+                                .py_3()
+                                .bg(self.ink)
+                                .text_color(self.bg),
+                        ),
+                )
+            })
     }
 }

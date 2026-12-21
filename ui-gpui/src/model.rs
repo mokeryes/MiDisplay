@@ -10,6 +10,7 @@ pub enum Id {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Screen {
     pub id: Id,
+    pub alias: [u8; 64],
     pub name: &'static str,
     pub res: &'static str,
     pub hz: u16,
@@ -19,6 +20,15 @@ pub struct Screen {
     pub off: bool,
 }
 impl Screen {
+    pub fn label(&self) -> String {
+        if self.alias[0] == 0 {
+            return self.name.to_owned();
+        }
+        String::from_utf8_lossy(&self.alias)
+            .trim_end_matches(char::from(0))
+            .to_owned()
+    }
+
     pub fn internal(self) -> bool {
         matches!(self.id, Id::Laptop | Id::Book)
     }
@@ -72,9 +82,29 @@ pub struct Model {
     pub mic: usize,
     pub dial: bool,
     pub endpoint: usize,
+    pub muted_tracks: u16,
+    pub gain_drag: Option<(usize, i32, u32)>,
     pub routes: [[u32; 5]; 2],
     pub gains: [[u32; 5]; 2],
     pub generation: u64,
+    pub shortcuts: [[u8; 40]; 3],
+    pub host_gain: [u32; 2],
+    pub first: usize,
+    pub flags: u32,
+    pub modal: usize,
+    pub latency: usize,
+    pub notice: usize,
+    pub volume: u32,
+    pub volume_hud: bool,
+    pub muted: bool,
+    pub offsets: [(i32, i32); 5],
+    pub undo: Option<[(i32, i32); 5]>,
+    pub zoom: i32,
+    pub focus_screen: usize,
+    pub pending: [Option<usize>; 5],
+    pub drag: Option<(usize, i32, i32)>,
+    pub toast: &'static str,
+    pub reversed: [bool; 5],
 }
 impl Default for Model {
     fn default() -> Self {
@@ -89,9 +119,9 @@ impl Default for Model {
                 144,
                 [None, Some("DP")],
                 1,
-                63,
+                80,
             ),
-            (Qhd, "2K 显示器", "2560 × 1440", 144, hd, 0, 58),
+            (Qhd, "2K 显示器", "2560 × 1440", 144, hd, 1, 55),
             (
                 Laptop,
                 "Windows 内置屏",
@@ -99,7 +129,7 @@ impl Default for Model {
                 120,
                 [Some("Windows"), None],
                 0,
-                80,
+                68,
             ),
             (
                 Book,
@@ -108,11 +138,12 @@ impl Default for Model {
                 60,
                 [None, Some("Mac")],
                 1,
-                85,
+                62,
             ),
         ]
         .map(|(id, name, res, hz, ports, host, light)| Screen {
             id,
+            alias: [0; 64],
             name,
             res,
             hz,
@@ -136,9 +167,29 @@ impl Default for Model {
             mic: 0,
             dial: false,
             endpoint: 0,
-            routes: [[2, 1, 0, 0, 0], [1, 0, 2, 0, 0]],
-            gains: [[70, 50, 35, 40, 60], [75, 64, 55, 80, 45]],
+            muted_tracks: 0,
+            gain_drag: None,
+            routes: [[2, 1, 0, 0, 0], [2, 0, 0, 0, 0]],
+            gains: [[70, 50, 35, 40, 60], [75, 60, 85, 0, 0]],
             generation: 0,
+            shortcuts: [[0; 40]; 3],
+            host_gain: [80, 65],
+            first: 0,
+            flags: 0b111111010111,
+            modal: 0,
+            latency: 0,
+            notice: 0,
+            volume: 70,
+            volume_hud: false,
+            muted: false,
+            offsets: [(0, 0); 5],
+            undo: None,
+            zoom: 100,
+            focus_screen: 0,
+            pending: [None; 5],
+            drag: None,
+            toast: "",
+            reversed: [false; 5],
         }
     }
 }
@@ -149,7 +200,14 @@ pub enum Action {
     Tab(usize),
     Select(Id),
     Host(usize),
-    Input(usize),
+    Rename(usize, [u8; 64]),
+    Shortcut(usize, [u8; 40]),
+    BeginGain(usize, i32),
+    DragGain(i32),
+    EndGain,
+    ToggleGain(usize),
+    AdjustGain(usize, i32),
+    First(usize),
     Power,
     Light(u32),
     Soft(bool),
@@ -164,9 +222,39 @@ pub enum Action {
     Route(usize, usize),
     Gain(u32),
     Restore(u32),
-    Reset,
+    Switch(usize),
+    Modal(usize),
+    Latency(usize),
+    Notice(usize),
+    Volume(u32),
+    Mute,
+    Step(i32),
+    ScreenLight(usize, u32),
+    ScreenInput(usize, usize),
+    ScreenPower(usize),
+    Map(usize),
+    BeginInput(usize, usize, bool),
+    Copy(usize),
+    Toast(&'static str),
+    Start(usize, i32, i32),
+    End,
+    Move(usize, i32, i32),
+    Undo,
+    Zoom(i32),
+    Filter(usize),
 }
 impl Model {
+    pub fn on(&self, i: usize) -> bool {
+        self.flags & (1 << i) != 0
+    }
+    pub fn key_name(&self, i: usize) -> String {
+        if self.shortcuts[i][0] == 0 {
+            return ["⌥ Space", "⌥ D", "⌥ K"][i].to_owned();
+        }
+        String::from_utf8_lossy(&self.shortcuts[i])
+            .trim_end_matches(char::from(0))
+            .to_owned()
+    }
     pub fn current(&self) -> Screen {
         *self.screens.iter().find(|s| s.id == self.selected).unwrap()
     }
@@ -174,7 +262,11 @@ impl Model {
         self.modules & (1 << i) != 0
     }
     pub fn prefs(self) -> u32 {
-        self.depth | (self.soft as u32) << 7 | (self.dark as u32) << 8 | self.modules << 9
+        self.depth
+            | (self.soft as u32) << 7
+            | (self.dark as u32) << 8
+            | self.modules << 9
+            | (self.flags & (1 << 12)) << 1
     }
     pub fn power_label(&self) -> &'static str {
         if self.current().off {
@@ -185,7 +277,29 @@ impl Model {
             "软关闭屏幕"
         }
     }
+    pub fn raw(&self, i: usize) -> u32 {
+        if i < 2 {
+            self.host_gain[i]
+        } else {
+            self.gains[self.mic][i - 2]
+        }
+    }
+    pub fn cut(&self, i: usize) -> bool {
+        self.muted_tracks & (1 << self.track(i)) != 0
+    }
+    fn track(&self, i: usize) -> usize {
+        if i < 2 { i } else { i + self.mic * 5 }
+    }
+    fn gain(&mut self, i: usize, v: u32) {
+        self.muted_tracks &= !(1 << self.track(i));
+        if i < 2 {
+            self.host_gain[i] = v.min(100)
+        } else {
+            self.gains[self.mic][i - 2] = v.min(100)
+        }
+    }
     pub fn apply(&mut self, a: Action) {
+        let screens = self.screens;
         let can_off = self.screens.iter().filter(|s| !s.off).count() > 1;
         use Action::*;
         let m = self
@@ -194,7 +308,140 @@ impl Model {
             .find(|s| s.id == self.selected)
             .unwrap();
         match a {
-            Page(n) if n < NAV.len() => self.page = n,
+            Page(n) if n < NAV.len() => {
+                if self.page != n {
+                    self.page = n
+                };
+                self.modal = 0
+            }
+            Switch(i) if i < 13 => self.flags ^= 1 << i,
+            Modal(i) => self.modal = i,
+            Latency(i) => {
+                self.latency = i;
+                self.modal = 0
+            }
+            Notice(i) => self.notice = i,
+            Volume(v) => {
+                self.volume = v.min(100);
+                self.volume_hud = true;
+                self.muted = false
+            }
+            Step(d) => {
+                if self.volume_hud {
+                    self.volume = (self.volume as i32 + d).clamp(0, 100) as u32;
+                    self.muted = false
+                } else if !m.off {
+                    m.light = (m.light as i32 + d).clamp(0, 100) as u32
+                }
+            }
+            Mute => {
+                self.muted = !self.muted;
+                self.volume_hud = true
+            }
+            ScreenLight(i, v) if i < 5 && !screens[i].off => {
+                self.screens[i].light = v.min(100);
+                self.volume_hud = false
+            }
+            ScreenPower(i) if i < 5 => {
+                if self.screens[i].off {
+                    self.screens[i].off = false
+                } else if !can_off {
+                    self.toast = "请保留至少一块开启的屏幕"
+                } else if self.modal == 50 + i {
+                    self.screens[i].off = true;
+                    self.modal = 0
+                } else {
+                    self.modal = 50 + i
+                }
+            }
+            ScreenInput(i, h) if i < 5 && h < 2 => {
+                self.pending[i] = None;
+                if !self.screens[i].off && screens[i].ports[h].is_some() {
+                    self.screens[i].host = h
+                }
+            }
+            Map(h) if h < 2 => {
+                let i = m.id as usize;
+                if m.ports[h].is_none() {
+                    m.ports.swap(0, 1);
+                    m.host = h;
+                } else if m.ports.iter().all(Option::is_some) {
+                    m.ports.swap(0, 1);
+                    m.host = 1 - m.host;
+                    self.reversed[i] = !self.reversed[i]
+                };
+                self.host = m.host;
+                self.modal = 0
+            }
+            Toast(t) => self.toast = t,
+            BeginInput(i, h, _)
+                if i < 5
+                    && h < 2
+                    && screens[i].host != h
+                    && !screens[i].off
+                    && screens[i].ports[h].is_some()
+                    && self.pending[i].is_none() =>
+            {
+                self.pending[i] = Some(h)
+            }
+            End => {
+                if let Some((i, _, _)) = self.drag.take() {
+                    let rects = [
+                        (0, 0, 258, 145),
+                        (258, 0, 258, 145),
+                        (516, 0, 232, 131),
+                        (52, 145, 153, 95),
+                        (320, 145, 133, 83),
+                    ];
+                    let (x, y, w, h) = rects[i];
+                    let (dx, dy) = self.offsets[i];
+                    let (mut a, mut b) = (x + dx, y + dy);
+                    for (j, (l, t, r, u)) in rects.iter().copied().enumerate() {
+                        if i == j || screens[j].off {
+                            continue;
+                        }
+                        let (left, top) = (l + self.offsets[j].0, t + self.offsets[j].1);
+                        for x in [left - w, left, left + r, left + (r - w) / 2, left + r - w] {
+                            if (a - x).abs() < 7 {
+                                a = x
+                            }
+                        }
+                        for y in [top - h, top, top + u, top + (u - h) / 2, top + u - h] {
+                            if (b - y).abs() < 7 {
+                                b = y
+                            }
+                        }
+                    }
+                    let clashes = rects.iter().enumerate().any(|(j, &(l, t, r, u))| {
+                        let (l, t) = (l + self.offsets[j].0, t + self.offsets[j].1);
+                        i != j
+                            && !screens[j].off
+                            && a < l + r
+                            && a + w > l
+                            && b < t + u
+                            && b + h > t
+                    });
+                    self.offsets[i] = if clashes {
+                        self.undo.unwrap_or(self.offsets)[i]
+                    } else {
+                        (a - x, b - y)
+                    };
+                }
+            }
+            Start(i, x, y) if i < 5 => {
+                self.drag = Some((i, x, y));
+                self.focus_screen = i;
+                self.undo = Some(self.offsets)
+            }
+            Move(i, x, y) if i < 5 => self.offsets[i] = (x.clamp(-640, 640), y.clamp(-350, 350)),
+            Undo => {
+                if let Some(pos) = self.undo.take() {
+                    self.offsets = pos
+                }
+            }
+            Zoom(v) => self.zoom = v.clamp(65, 160),
+
+            Filter(i) => self.peer = if i < 2 { Some(i) } else { None },
             Tab(n) if n < TABS.len() && (n != 2 || self.modules & 2 != 0) => self.tab = n,
             Select(id) => {
                 self.selected = id;
@@ -213,37 +460,79 @@ impl Model {
                         .id
                 }
             }
-            Input(h) if !m.off && h < 2 && m.ports[h].is_some() => {
-                m.host = h;
-                self.host = h
+            Rename(i, name) if i < 5 => {
+                let val = String::from_utf8_lossy(&name);
+                let value = val.trim_end_matches(char::from(0)).trim();
+                if value.is_empty()
+                    || value.chars().count() > 16
+                    || value.contains(['<', '>', '&', '"', '\''])
+                    || screens
+                        .iter()
+                        .any(|s| s.id as usize != i && s.label() == value)
+                {
+                    self.toast = "请使用唯一名称，避免特殊符号"
+                } else {
+                    self.screens[i].alias = name;
+                    self.modal = 0;
+                }
             }
+            Shortcut(i, k) if i < 3 => {
+                self.shortcuts[i] = k;
+                self.modal = 0
+            }
+            BeginGain(i, x) if i < 7 => self.gain_drag = Some((i, x, self.raw(i))),
+            ToggleGain(i) if i < 7 => self.muted_tracks ^= 1 << self.track(i),
+            DragGain(x) => {
+                if let Some((i, start, v)) = self.gain_drag {
+                    self.gain(i, (v as i32 + x - start).clamp(0, 100) as u32)
+                }
+            }
+            EndGain => self.gain_drag = None,
+            AdjustGain(i, d) if i < 7 => {
+                self.gain(i, (self.raw(i) as i32 + d).clamp(0, 100) as u32)
+            }
+            First(i) => self.first = i.min(1),
             Power if m.off || can_off => m.off = !m.off,
             Light(v) if !m.off => m.light = v.min(100),
             Soft(v) => self.soft = v,
             Dark(v) => self.dark = v,
             Depth(v) => self.depth = v.min(100),
             Module(i) if i < MODULES.len() => self.modules ^= 1 << i,
-            Restore(v) if v < 8192 => {
+            Restore(v) if v < 16384 => {
                 self.depth = (v & 127).min(100);
                 self.soft = v & 128 != 0;
                 self.dark = v & 256 != 0;
-                self.modules = v >> 9
+                self.modules = (v >> 9) & 15;
+                self.flags = self.flags & !(1 << 12) | ((v >> 1) & (1 << 12))
             }
             Status(i) if i < STATUS.len() => self.status = i,
             Peer(i) if i < 2 => self.peer = if self.peer == Some(i) { None } else { Some(i) },
-            Mic(i) if i < 2 => self.mic = i,
+            Mic(i) if i < 2 => {
+                self.mic = i;
+                self.first = 0;
+                self.endpoint = 0
+            }
             Dial => self.dial = !self.dial,
-            Endpoint(i) if i < 5 => self.endpoint = i,
-            Route(i, h) if i < 5 && h < 2 => self.routes[self.mic][i] ^= 1 << h,
-            Gain(v) => self.gains[self.mic][self.endpoint] = v.min(100),
-            Reset => {
-                let old = *self;
-                *self = Self {
-                    page: old.page,
-                    generation: old.generation,
-                    ..Self::default()
+            Endpoint(i) if i < if self.mic == 1 { 3 } else { 5 } => {
+                if self.mic == 1 && self.endpoint != i {
+                    self.routes[1] = [0; 5]
+                }
+                self.endpoint = i
+            }
+            Route(i, h) if i < (if self.mic == 1 { 3 } else { 5 }) && h < 2 => {
+                if self.mic == 1 && self.endpoint != i {
+                    self.routes[1] = [0; 5];
+                    self.endpoint = i
+                }
+                self.endpoint = i;
+                if self.dial && self.cut(h) {
+                    self.muted_tracks &= !(1 << h);
+                    self.routes[self.mic][i] |= 1 << h;
+                } else {
+                    self.routes[self.mic][i] ^= 1 << h;
                 }
             }
+            Gain(v) => self.gain(2 + self.endpoint, v),
             _ => return,
         }
         if !self.enabled(1) && self.tab == 2 {
@@ -255,6 +544,44 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::{Action::*, Id::*, Model};
+    #[test]
+    fn preview_actions() {
+        let mut m = Model::default();
+        m.apply(ScreenLight(1, 17));
+        assert_eq!(m.current().light, 72);
+        assert_eq!(m.screens[1].light, 17);
+        m.apply(BeginInput(0, 1, false));
+        assert_eq!(m.screens[0].host, 0);
+        assert_eq!(m.pending[0], Some(1));
+        m.apply(ScreenInput(0, 1));
+        assert_eq!(m.screens[0].host, 1);
+        m.apply(ScreenPower(0));
+        assert_eq!(m.modal, 50);
+        assert!(!m.screens[0].off);
+        m.apply(ScreenPower(0));
+        assert!(m.screens[0].off);
+        m.apply(ScreenPower(0));
+        assert!(!m.screens[0].off);
+        m.apply(Switch(12));
+        let mut n = Model::default();
+        n.apply(Restore(m.prefs()));
+        assert!(n.on(12));
+        m.apply(BeginGain(0, 100));
+        m.apply(DragGain(115));
+        m.apply(EndGain);
+        assert_eq!(m.host_gain[0], 95);
+        m.apply(ToggleGain(0));
+        assert!(m.cut(0));
+        m.apply(AdjustGain(0, -20));
+        assert_eq!(m.raw(0), 75);
+        assert!(!m.cut(0));
+        m.apply(Start(2, 0, 0));
+        m.apply(Move(2, 0, -80));
+        m.apply(End);
+        assert_eq!(m.offsets[2], (0, -80));
+        m.apply(Undo);
+        assert_eq!(m.offsets[2], (0, 0));
+    }
     #[test]
     fn protect_last() {
         let mut m = Model::default();
@@ -275,11 +602,11 @@ mod tests {
         assert_eq!(m.screens.iter().flat_map(|s| s.ports).flatten().count(), 7);
         m.apply(Host(1));
         assert_eq!(m.current().port(), "HDMI 2");
-        m.apply(Input(1));
+        m.apply(ScreenInput(0, 1));
         assert_eq!(m.current().port(), "HDMI 1");
         m.apply(Light(81));
         m.apply(Select(Aux));
-        m.apply(Input(0));
+        m.apply(ScreenInput(1, 0));
         assert_eq!(m.current().port(), "DP");
         m.apply(Host(0));
         assert_eq!(m.current().light, 81);
@@ -303,7 +630,7 @@ mod tests {
         m.apply(Dial);
         assert_eq!(m.routes[0][0], 3);
         m.apply(Mic(1));
-        assert_eq!(m.routes[1][0], 1);
+        assert_eq!(m.routes[1][0], 2);
         m.apply(Endpoint(9));
         assert_eq!(m.endpoint, 0);
     }

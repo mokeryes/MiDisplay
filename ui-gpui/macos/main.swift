@@ -29,6 +29,9 @@ final class Host: NSObject {
   weak var hud: NSWindow?
   let owned = NSHashTable<NSWindow>.weakObjects()
   var monitors = [Any]()
+  var modal: UInt32 = 0
+  var enteredFull = false
+  var noticeToken = 0
   var hudToken = 0
   let lifecycle = mode == "--smoke" ? NotificationCenter() : NSWorkspace.shared.notificationCenter
   var resumed = false
@@ -167,7 +170,9 @@ final class Host: NSObject {
               self.toggle()
               return nil
             }
+            if e.keyCode == 53 && self.modal == 30 { return e }
             if e.keyCode == 53 {
+              send(18, 0)
               self.outside()
               send(9)
               return nil
@@ -204,6 +209,37 @@ final class Host: NSObject {
   }
   func outside() { if panel?.isVisible == true { send(7) } }
   @objc func toggle() { if panel?.isVisible == true { outside() } else { send(1) } }
+  func rename(_ name: String, _ i: UInt32) {
+    guard let win = center else { return }
+    let alert = NSAlert()
+    alert.messageText = "重命名显示器"
+    alert.addButton(withTitle: "保存")
+    alert.addButton(withTitle: "取消")
+    let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 28))
+    field.stringValue = name
+    alert.accessoryView = field
+    alert.window.initialFirstResponder = field
+    alert.beginSheetModal(for: win) { result in
+      send(18, 0)
+      if result == .alertFirstButtonReturn {
+        let value = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty && value.count <= 16 && value.utf8.count <= 64 else {
+          NSSound.beep()
+          return
+        }
+        Array(value.utf8).withUnsafeBufferPointer { md_name(i, $0.baseAddress, UInt($0.count)) }
+      }
+    }
+  }
+  @objc func syncLights() {
+    guard let win = center, !win.styleMask.contains(.fullScreen) else { return }
+    for (i, t) in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton].enumerated() {
+      guard let b = win.standardWindowButton(t), let parent = b.superview else { continue }
+      let pos = parent.convert(
+        NSPoint(x: CGFloat(29 + 20 * i), y: win.frame.height - 25), from: nil)
+      b.setFrameOrigin(NSPoint(x: pos.x - b.frame.width / 2, y: pos.y - b.frame.height / 2))
+    }
+  }
   func configure(_ role: UInt32, _ view: NSView) {
     guard let win = view.window else {
       check(false, "native view detached")
@@ -232,7 +268,27 @@ final class Host: NSObject {
             y: safe.maxY - 4))
       }
     case 2:
+      if center !== win {
+        NotificationCenter.default.addObserver(
+          self, selector: #selector(syncLights), name: NSWindow.didResizeNotification, object: win)
+      }
       center = win
+      syncLights()
+      win.titlebarAppearsTransparent = true
+      win.titleVisibility = .hidden
+      win.titlebarSeparatorStyle = .none
+      later(0.12) { [weak win] in
+        guard let win, let content = win.contentView else { return }
+        self.syncLights()
+        let buttons = [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton].compactMap
+        { win.standardWindowButton($0) }.map { v -> String in
+          let rect = v.convert(v.bounds, to: nil)
+          return String(format: "%.1f,%.1f", rect.midX, win.frame.height - rect.midY)
+        }
+        log(
+          "integrated=\(win.styleMask.contains(.fullSizeContentView)) content=\(content.bounds.size) lights=\(buttons)"
+        )
+      }
       win.minSize = NSSize(width: 962, height: 570)
       if !automatic {
         outside()
@@ -241,6 +297,10 @@ final class Host: NSObject {
         win.titleVisibility = .hidden
         if win.isMiniaturized { win.deminiaturize(nil) }
       }
+    case 16:
+      noticeToken += 1
+      let token = noticeToken
+      later(4.8) { [weak self] in if self?.noticeToken == token { send(17) } }
     case 3:
       hud = win
       win.ignoresMouseEvents = true
@@ -271,10 +331,11 @@ final class Host: NSObject {
   }
   func capture() {
     let n = UInt32(loops)
-    if n == 5 { send(15) }
+    let flat = ProcessInfo.processInfo.environment["MIDISPLAY_G2_FLAT"] == "1"
+    if n == 5 || (flat && n == 6) { send(15) }
     send(12, n % 12)
     send(14, n % 3)
-    send(13, 60 | (15 << 9) | ((n % 4) << 7))
+    send(13, 60 | (15 << 9) | (flat ? 0 : ((n % 4) << 7)))
     later(0.18) { send(10, n + 1) }
   }
   var activeTab: UInt32 = 0
@@ -317,7 +378,21 @@ final class Host: NSObject {
               check(
                 center === saved && center?.isVisible == true && panel?.isVisible != true,
                 "menu route reuses center")
-              send(6)
+              guard let window = center else { send(6); return }
+              window.setContentSize(NSSize(width: 1000, height: 700))
+              later(0.18) { [self] in
+                let buttons = [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton]
+                  .compactMap { window.standardWindowButton($0) }
+                let aligned = buttons.enumerated().allSatisfy { index, button in
+                  let r = button.convert(button.bounds, to: nil)
+                  return abs(r.midX - CGFloat(29 + 20 * index)) < 0.5
+                    && abs(window.frame.height - r.midY - 25) < 0.5
+                }
+                check(buttons.count == 3 && aligned && window.titlebarAppearsTransparent
+                  && window.contentView?.bounds.size == window.frame.size,
+                  "integrated traffic lights after resize")
+                send(6)
+              }
             }
           }
         }
@@ -423,6 +498,18 @@ final class Host: NSObject {
           send(6)
         }
       }
+    case 110:
+      if let win = center {
+        if value == 1 && !win.styleMask.contains(.fullScreen) {
+          enteredFull = true
+          win.toggleFullScreen(nil)
+        }
+        if value == 0 && enteredFull {
+          enteredFull = false
+          if win.styleMask.contains(.fullScreen) { win.toggleFullScreen(nil) }
+        }
+      }
+    case 111: modal = value
     case 106:
       if !automatic { prefs.set(Int(value), forKey: "appearance-v1") }
     case 107: updateIcon(value)
@@ -451,7 +538,12 @@ final class Host: NSObject {
 let host = Host()
 func bridge(_ event: UInt32, _ raw: UInt, _ value: UInt32) {
   precondition(Thread.isMainThread)
-  if (1...4).contains(event), let ptr = UnsafeRawPointer(bitPattern: raw) {
+  if event == 109, let ptr = UnsafePointer<CChar>(bitPattern: raw) {
+    let name = String(cString: ptr)
+    DispatchQueue.main.async { host.rename(name, value) }
+    return
+  }
+  if (1...4).contains(event) || event == 16, let ptr = UnsafeRawPointer(bitPattern: raw) {
     let view = Unmanaged<NSView>.fromOpaque(ptr).takeUnretainedValue()
     // Window operations may synchronously dispatch events. Defer out of Rust's App borrow.
     DispatchQueue.main.async { host.configure(event, view) }

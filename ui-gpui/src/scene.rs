@@ -1,8 +1,4 @@
-use super::{
-    kit::*,
-    model::{Action::Light, *},
-    *,
-};
+use super::{kit::*, model::*, *};
 pub struct Surface {
     pub role: u32,
     pub index: usize,
@@ -17,24 +13,22 @@ impl Render for Surface {
             .text_color(k.ink)
             .text_size(px(14.))
             .line_height(px(20.));
-        let s = self.model.current();
+
         match self.role {
             PANEL => k.panel().into_any_element(),
             CENTER => k.center().into_any_element(),
             HUD => root
-                .p_2()
-                .child(
-                    row()
-                        .h_full()
-                        .rounded_full()
-                        .bg(k.face)
-                        .shadow_md()
-                        .px_4()
-                        .child(k.icon("sun", 18.))
-                        .child(s.name)
-                        .child(k.slider("hud", s.light, Light))
-                        .child(format!("{}%", s.light)),
-                )
+                .items_center()
+                .justify_center()
+                .child(k.indicator())
+                .into_any_element(),
+            NOTICE => root
+                .items_center()
+                .justify_center()
+                .child(k.notice_box().on_click(|_, _, _| {
+                    md_request(17, 0);
+                    md_request(2, 0);
+                }))
                 .into_any_element(),
             RULERS => {
                 let h = f32::from(w.viewport_size().height);

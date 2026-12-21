@@ -1,6 +1,14 @@
 // V25 / V2 vector paths.
 pub fn path(name: &str) -> &'static str {
     match name {
+        "ear" => "M3 16v-5a9 9 0 0 1 18 0v5M3 12h4v9H5q-2 0-2-2zM21 12h-4v9h2q2 0 2-2z",
+        "speaker" => {
+            "M6 2h12q2 0 2 2v16q0 2-2 2H6q-2 0-2-2V4q0-2 2-2M13 7a1 1 0 1 1-2 0a1 1 0 1 1 2 0M16 15a4 4 0 1 1-8 0a4 4 0 1 1 8 0"
+        }
+        "pencil" => "M4 16L16 4q2-2 4 0t0 4L8 20l-5 1zM14 6l4 4",
+        "moon" => "M20 14A9 9 0 1 1 10 3a8 8 0 0 0 10 11Z",
+        "transfer" => "M2 8h19l-4-4M22 16H3l4 4",
+
         "bell" => "M4 17h16l-2-3V9a6 6 0 0 0-12 0v5zM10 20q2 2 4 0M12 2v1",
         "expand" => "M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6",
         "quiet" => "M3 9h4l5-4v14l-5-4H3zM16 8a6 6 0 0 1 0 8",
