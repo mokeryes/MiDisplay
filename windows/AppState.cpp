@@ -6,10 +6,12 @@
 #include "AppLogger.h"
 #include "Config.h"
 #include "Device.h"
+#include "FirewallHelper.h"
 #include "LanScanner.h"
 #include "TransferCapsuleHud.h"
 #include "Util.h"
 #include "Version.h"
+#include "midisplay_core.h"
 
 #include <algorithm>
 #include <chrono>
@@ -8209,6 +8211,8 @@ void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
         m_remoteAudioSubscriptions.clear();
         m_pendingPeerAudioHello.reset();
         m_peerAudioHelloFingerprints.clear();
+        m_peerAudioSecureMediaActive = false;
+        m_peerAudioOpusCapable = false;
         m_lastAudioHelloSelfHealMs = 0u;
         m_hasSentAudioSubscription = false;
         m_lastSentWantSystemAudio = false;
@@ -8233,6 +8237,7 @@ void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
     if (m_clipSync)
     {
         m_clipSync->SetPeerConnectionState(snap.controlConnected, snap.bulkConnected, snap.peerOs);
+        m_clipSync->SyncClipboardHistoryOwner(snap.peerHostId, Config::ClipboardSyncEnabled());
     }
     SyncSoftKvmContext();
     Notify();
@@ -8865,6 +8870,19 @@ void AppState::StartClipboardAndFileSync(HWND listenerHwnd)
             }
         }
     };
+    cbs.onHistoryChanged = [weakSelf]() {
+        if (auto self = weakSelf.lock())
+        {
+            if (self->m_onClipboardHistoryChanged)
+            {
+                self->m_onClipboardHistoryChanged();
+            }
+            else
+            {
+                self->Notify();
+            }
+        }
+    };
 
     m_clipSync->Start(
         listenerHwnd,
@@ -8873,6 +8891,7 @@ void AppState::StartClipboardAndFileSync(HWND listenerHwnd)
         Config::DefaultPasteDirectory(),
         std::move(cbs));
     m_clipSync->SetPeerConnectionState(m_peerState.controlConnected, m_peerState.bulkConnected, m_peerState.peerOs);
+    m_clipSync->SyncClipboardHistoryOwner(m_peerState.peerHostId, Config::ClipboardSyncEnabled());
     Notify();
 }
 
@@ -8894,18 +8913,52 @@ void AppState::TickClipboardTransfer()
 void AppState::SetClipboardSyncEnabled(bool enabled)
 {
     Config::SetClipboardSyncEnabled(enabled);
-    if (m_clipSync) m_clipSync->SetEnabled(enabled);
-    else Notify();
+    if (m_clipSync)
+    {
+        m_clipSync->SetEnabled(enabled);
+        m_clipSync->SyncClipboardHistoryOwner(m_peerState.peerHostId, enabled);
+    }
+    else
+    {
+        Notify();
+    }
 }
 
 void AppState::ReloadClipboardSyncPrefs()
 {
     if (m_clipSync)
     {
-        m_clipSync->SetEnabled(Config::ClipboardSyncEnabled());
+        bool const enabled = Config::ClipboardSyncEnabled();
+        m_clipSync->SetEnabled(enabled);
         m_clipSync->SetDefaultPasteDirectory(Config::DefaultPasteDirectory());
+        m_clipSync->SyncClipboardHistoryOwner(m_peerState.peerHostId, enabled);
     }
     Notify();
+}
+
+std::vector<ClipboardAndFileSync::ClipboardHistorySummary> AppState::GetClipboardHistorySummaries() const
+{
+    return m_clipSync
+        ? m_clipSync->GetClipboardHistorySummaries()
+        : std::vector<ClipboardAndFileSync::ClipboardHistorySummary>{};
+}
+
+bool AppState::CopyClipboardHistoryEntry(uint32_t entryId)
+{
+    return m_clipSync && m_clipSync->CopyClipboardHistoryEntry(entryId);
+}
+
+void AppState::ClearClipboardHistory()
+{
+    if (m_clipSync)
+    {
+        m_clipSync->ClearClipboardHistory();
+    }
+}
+
+void AppState::SetClipboardHistoryChangedCallback(std::function<void()> cb)
+{
+    m_onClipboardHistoryChanged = std::move(cb);
 }
 
 void AppState::PasteRemoteFilesToDefault()
@@ -9737,9 +9790,32 @@ void AppState::ReloadSoftKvmConfig()
                     ? m_softKvm->SynergyBridge()
                     : nullptr);
         }
-        m_softKvm->UpdateConfig(m_softKvmConfig);
+        SoftKvm::SoftKvmConfig effective = m_softKvmConfig;
+        if (m_softKvmHotkeySuspended)
+        {
+            effective.enabled = false;
+        }
+        m_softKvm->UpdateConfig(effective);
     }
     Notify();
+}
+
+void AppState::SetSoftKvmHotkeySuspended(bool suspended)
+{
+    if (m_softKvmHotkeySuspended == suspended)
+    {
+        return;
+    }
+    m_softKvmHotkeySuspended = suspended;
+    if (m_softKvm)
+    {
+        SoftKvm::SoftKvmConfig effective = m_softKvmConfig;
+        if (m_softKvmHotkeySuspended)
+        {
+            effective.enabled = false;
+        }
+        m_softKvm->UpdateConfig(effective);
+    }
 }
 
 void AppState::SetKvmEngineV3Enabled(bool enabled)
@@ -10055,6 +10131,361 @@ void AppState::AllowFirewallRules()
         m_firewallBusy = false;
         Notify();
     }
+}
+
+void AppState::RefreshSystemPermissionsAsync()
+{
+    if (m_permissionsProbeInFlight.exchange(true))
+    {
+        return;
+    }
+    auto weakSelf = weak_from_this();
+    auto dispatch = m_dispatch;
+    try
+    {
+        std::thread([weakSelf, dispatch]() {
+            SoftKvm::InputServiceStatus const queried = SoftKvm::QueryInputServiceStatus();
+            bool const fwAllowed = MiDisplay::Firewall::AreMiDisplayFirewallRulesAllowed();
+            if (dispatch)
+            {
+                dispatch([weakSelf, queried, fwAllowed]() {
+                    if (auto self = weakSelf.lock())
+                    {
+                        self->m_permissionsProbeInFlight.store(false);
+                        if (self->m_softKvm)
+                        {
+                            self->m_softKvm->RefreshInputServiceConnection();
+                            auto engineStatus = self->m_softKvm->GetInputServiceStatus();
+                            self->m_inputServiceStatus = engineStatus.connected ? engineStatus : queried;
+                        }
+                        else
+                        {
+                            self->m_inputServiceStatus = queried;
+                        }
+                        self->m_firewallAllowed = fwAllowed;
+                        self->Notify();
+                    }
+                });
+            }
+            else if (auto self = weakSelf.lock())
+            {
+                self->m_permissionsProbeInFlight.store(false);
+            }
+        }).detach();
+    }
+    catch (...)
+    {
+        m_permissionsProbeInFlight.store(false);
+    }
+}
+
+std::vector<AppState::MonitorDetailItem> AppState::GetAllMonitorDetails() const
+{
+    std::vector<MonitorDetailItem> out;
+    int const count = std::min(static_cast<int>(m_monitors.size()), TrayProtocol::MaxMonitors);
+    out.reserve(static_cast<size_t>(count));
+
+    for (int i = 0; i < count; ++i)
+    {
+        auto const& entry = m_monitors[static_cast<size_t>(i)];
+        if (!entry) continue;
+
+        MonitorDetailItem item{};
+        item.slotIndex = i;
+        item.monitorId = entry->profile.id;
+        item.stableKey = !entry->physicalDisplayKey.empty()
+            ? entry->physicalDisplayKey
+            : entry->pinnedDisplayKey;
+        item.isSmart = (entry->backendKind == SystemDisplay::DisplayBackendKind::Smart);
+        item.isDdc = (entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc);
+        item.online = IsEntryOnline(*entry);
+        item.ddcBlindWrite = (entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc
+            && entry->ddcBrightness.writeOnlyBlindFallback);
+        item.ddcProbing = entry->ddcProbing;
+        item.supportsDdcInput = (entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc
+            && entry->ddcInputSupported);
+        item.supportsContrast = (entry->controlTier == SystemDisplay::DisplayControlTier::Tier2Ddc
+            && entry->ddcContrast.supported);
+        item.contrast = entry->ddcContrast.cachedPercent;
+        item.anchoredLocalInputCode = entry->extPref.anchoredLocalInputCode.value_or(0);
+        item.pictureMode = entry->pictureMode;
+        item.localDimming = entry->localDimming;
+        item.isHdrActive = item.isSmart ? entry->isHdr : entry->hdrActive;
+        item.statusSummary = FormatStatusSummary(*entry);
+        item.canRepairBleViaAdb = !entry->bleRepairing
+            && entry->bleStatus == BleStatus::AuthFailed
+            && entry->profile.HasValidAdb();
+        item.bleRepairing = entry->bleRepairing;
+        item.bleRepairMessage = entry->bleRepairMessage;
+        item.canRelayPullBackToLocal = FindRelayPullBackCandidate(i).has_value();
+
+        if (item.isSmart)
+        {
+            for (size_t k = 0; k < kSourceCount && k < item.portHostOs.size(); ++k)
+            {
+                auto it = entry->portHosts.find(kSourceItems[k].id);
+                item.portHostOs[k] = (it != entry->portHosts.end())
+                    ? static_cast<int>(it->second)
+                    : static_cast<int>(BleProtocol::ConnectedHostOS::None);
+            }
+        }
+        else if (item.isDdc)
+        {
+            auto peerIt = m_peerLearnedInputByDisplayKey.find(entry->physicalDisplayKey);
+            uint16_t const peerAnchoredCode = (peerIt != m_peerLearnedInputByDisplayKey.end()) ? peerIt->second : 0;
+            item.hasPeerDdcMatch = (peerAnchoredCode != 0);
+            item.peerAnchoredInputCode = peerAnchoredCode;
+
+            int const ddcCount = std::min(static_cast<int>(entry->ddcResolvedInputs.size()), TrayProtocol::MaxDdcInputs);
+            item.ddcInputs.reserve(static_cast<size_t>(ddcCount));
+            uint32_t anchoredFromResolved = 0u;
+            for (int k = 0; k < ddcCount; ++k)
+            {
+                auto const& port = entry->ddcResolvedInputs[static_cast<size_t>(k)];
+                TrayProtocol::DdcInputItem di{};
+                di.code = port.code;
+                di.vcpOpcode = port.vcpOpcode;
+                di.isCustom = port.isCustom;
+                di.isLocalAnchored = port.isLocalAnchored;
+                di.isPeerAnchored = (peerAnchoredCode != 0
+                    && port.vcpOpcode == DdcProtocol::kVcpInputSource
+                    && port.code == peerAnchoredCode);
+                CopyWideTruncated(di.label, std::size(di.label), port.label);
+                if (port.isLocalAnchored && anchoredFromResolved == 0u)
+                {
+                    anchoredFromResolved = (static_cast<uint32_t>(port.vcpOpcode) << 16) | static_cast<uint32_t>(port.code);
+                }
+                item.ddcInputs.push_back(di);
+            }
+
+            if (entry->anchoredLocalInputSpec.has_value() && entry->anchoredLocalInputSpec->IsValid())
+            {
+                item.activeDdcInputEncoded =
+                    (static_cast<uint32_t>(entry->anchoredLocalInputSpec->vcpOpcode) << 16)
+                    | static_cast<uint32_t>(entry->anchoredLocalInputSpec->value);
+            }
+            else if (item.anchoredLocalInputCode != 0u)
+            {
+                item.activeDdcInputEncoded =
+                    (static_cast<uint32_t>(DdcProtocol::kVcpInputSource) << 16)
+                    | static_cast<uint32_t>(item.anchoredLocalInputCode);
+            }
+            else
+            {
+                item.activeDdcInputEncoded = anchoredFromResolved;
+            }
+        }
+
+        out.push_back(std::move(item));
+    }
+
+    return out;
+}
+
+bool AppState::StartAcousticChirpCalibration(std::string const& outputGlobalId)
+{
+    if (!m_audioEngine || !m_audioEngine->IsRunning())
+    {
+        return false;
+    }
+
+    std::string targetId = outputGlobalId;
+    std::string const localHost = LocalAudioHostId();
+    auto isLocalEndpointId = [&](std::string const& id) -> bool {
+        if (id.empty()) return false;
+        auto sep = id.find("::");
+        if (sep == std::string::npos) return true;
+        return !localHost.empty() && id.compare(0, sep, localHost) == 0;
+    };
+
+    if (!isLocalEndpointId(targetId))
+    {
+        if (isLocalEndpointId(m_audioFocusedOutputId))
+        {
+            targetId = m_audioFocusedOutputId;
+        }
+        else
+        {
+            targetId = m_audioEngine->GetDefaultRenderPlatformUid();
+            if (targetId.empty())
+            {
+                for (auto const& outEp : m_localAudioCatalog.outputs)
+                {
+                    if (outEp.isOnline && !outEp.globalId.empty())
+                    {
+                        targetId = outEp.globalId;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (targetId.empty())
+    {
+        return false;
+    }
+    if (!m_audioEngine->StartAcousticChirpCalibration(targetId))
+    {
+        return false;
+    }
+    m_calibratingAudioEndpointId = targetId;
+    return true;
+}
+
+AppState::AcousticCalibrationPollResult AppState::PollAcousticChirpCalibration()
+{
+    AcousticCalibrationPollResult res{};
+    if (!m_audioEngine)
+    {
+        res.state = -1;
+        return res;
+    }
+    double delayMs = 0.0;
+    float snrDb = 0.0f;
+    int const rc = m_audioEngine->PollAcousticChirpCalibration(delayMs, snrDb);
+    res.state = rc;
+    res.snrDb = snrDb;
+    if (rc == 1)
+    {
+        if (std::isfinite(delayMs))
+        {
+            res.delayUs = static_cast<int32_t>(std::llround(delayMs * 1000.0));
+            if (!m_calibratingAudioEndpointId.empty())
+            {
+                (void)m_audioEngine->SetEndpointUserAcousticOffsetMs(m_calibratingAudioEndpointId, delayMs);
+            }
+        }
+    }
+    return res;
+}
+
+AppState::AudioSyncTelemetry AppState::GetAudioSyncTelemetry() const
+{
+    AudioSyncTelemetry t{};
+    AudioMixer::AudioEngineBackend const backend = m_audioEngine
+        ? m_audioEngine->GetAudioEngineBackend()
+        : AudioMixer::ResolveAudioEngineBackendFromEnv();
+    t.backend = (backend == AudioMixer::AudioEngineBackend::RustSyncV3) ? "rustSyncV3" : "legacy";
+
+    MdCoreSnapshotPod pod{};
+    bool const hasPod = m_softKvm
+        && m_softKvm->SynergyBridge()
+        && m_softKvm->SynergyBridge()->ReadSnapshotPod(pod);
+
+    int routedOutputCount = 0;
+    for (auto const& kv : m_audioState.outputRoutes)
+    {
+        if (!kv.second.empty())
+        {
+            ++routedOutputCount;
+        }
+    }
+
+    bool const engineRunning = m_audioEngine && m_audioEngine->IsRunning();
+    bool const directBypass = !engineRunning || m_audioEngine->IsDirectHardwareBypass();
+    if (directBypass)
+    {
+        t.mode = "bypass";
+    }
+    else if ((hasPod && pod.header.audio_sync_group_active != 0u)
+        || routedOutputCount >= 2
+        || (m_peerState.controlConnected && routedOutputCount >= 1))
+    {
+        t.mode = "sync";
+    }
+    else
+    {
+        t.mode = "solo";
+    }
+
+    if (directBypass || (!m_peerState.controlConnected && routedOutputCount == 0))
+    {
+        t.codec = "idle";
+    }
+    else if (m_peerState.controlConnected && backend == AudioMixer::AudioEngineBackend::RustSyncV3)
+    {
+        auto const diag = m_audioEngine->GetDiagnostics();
+        bool const opusActive = AudioMixer::RustAudioSyncBridge::IsBundledOpusEnabled()
+            && AudioMixer::ResolveAudioOpusFallbackEnabled()
+            && m_peerAudioOpusCapable
+            && diag.packetLossPermille >= 20;
+        t.codec = opusActive ? "opus" : "pcm16";
+    }
+    else if (routedOutputCount > 0)
+    {
+        t.codec = "pcm16";
+    }
+    else
+    {
+        t.codec = "idle";
+    }
+
+    t.secure = m_peerState.controlConnected
+        && m_peerAudioSecureMediaActive
+        && (backend == AudioMixer::AudioEngineBackend::RustSyncV3);
+    t.clockSynced = m_peerState.controlConnected && m_peerState.clockSynchronized;
+    t.clockOffsetUs = t.clockSynced ? m_peerState.clockPeerMinusLocalOffsetUs : 0;
+    t.syncErrorUs = (hasPod && m_peerState.controlConnected)
+        ? pod.header.worst_audio_sync_err_us
+        : 0;
+    return t;
+}
+
+AppState::EngineDiagnostics AppState::GetEngineDiagnostics() const
+{
+    EngineDiagnostics d{};
+    d.coreAbiVersion = md_core_abi_version();
+
+    AudioMixer::AudioEngineBackend const audioBackend = m_audioEngine
+        ? m_audioEngine->GetAudioEngineBackend()
+        : AudioMixer::ResolveAudioEngineBackendFromEnv();
+    d.audioRustV3 = (audioBackend == AudioMixer::AudioEngineBackend::RustSyncV3);
+
+    d.kvmRustV3 = m_softKvm
+        ? (m_softKvm->ActiveBackend() == MiDisplay::Synergy::KvmEngineBackend::RustCoreV3)
+        : m_kvmEngineV3Enabled;
+
+    d.transferRustV3 = m_clipSync
+        ? (m_clipSync->GetTransferEngineBackend() == ClipboardAndFileSync::TransferEngineBackend::RustCoreV3)
+        : (ClipboardAndFileSync::ResolveTransferEngineBackendFromEnv() == ClipboardAndFileSync::TransferEngineBackend::RustCoreV3);
+
+    d.transferProtocolV3 = m_peerState.controlConnected
+        && m_clipSync
+        && (m_clipSync->NegotiatePeerTransferProtocol(ClipboardAndFileSync::kCapFilePullStream)
+            == ClipboardAndFileSync::NegotiatedTransferProtocol::V3RustBlake3Lz4);
+
+    MdCoreSnapshotPod pod{};
+    bool const hasPod = m_softKvm
+        && m_softKvm->SynergyBridge()
+        && m_softKvm->SynergyBridge()->ReadSnapshotPod(pod);
+
+    d.kvmPollingHz = (hasPod && pod.header.kvm_polling_rate_hz > 0u)
+        ? static_cast<uint32_t>(pod.header.kvm_polling_rate_hz)
+        : (m_peerState.controlConnected ? static_cast<uint32_t>((std::max)(0, KvmPollingRateHz())) : 0u);
+
+    d.peerConnected = m_peerState.controlConnected;
+    if (!m_peerState.controlConnected)
+    {
+        d.peerRttUs = -1;
+    }
+    else if (hasPod && pod.header.min_peer_rtt_us > 0)
+    {
+        d.peerRttUs = pod.header.min_peer_rtt_us;
+    }
+    else if (m_peerState.clockSynchronized && m_peerState.clockMinRttUs > 0)
+    {
+        d.peerRttUs = static_cast<int32_t>((std::min<int64_t>)(m_peerState.clockMinRttUs, INT32_MAX));
+    }
+    else if (m_peerState.activeRttMs >= 0)
+    {
+        d.peerRttUs = m_peerState.activeRttMs * 1000;
+    }
+    else
+    {
+        d.peerRttUs = -1;
+    }
+    return d;
 }
 
 void AppState::MaybePromptFirstRunSystemAuth()
@@ -12628,13 +13059,18 @@ void AppState::StartAudioMixer()
                     pending.udpMediaPort,
                     resolvedShortId
                 };
+                std::string const pendingPeerPubHex = AudioMixer::MediaPeerPublicHex(pending.capabilities);
+                m_peerAudioSecureMediaActive = !pendingPeerPubHex.empty();
+                m_peerAudioOpusCapable =
+                    std::find(pending.capabilities.begin(), pending.capabilities.end(), "opus-48k") != pending.capabilities.end()
+                    || std::find(pending.capabilities.begin(), pending.capabilities.end(), "opus") != pending.capabilities.end();
                 m_audioEngine->ConfigurePeerSession(
                     pending.hostId,
                     resolvedShortId,
                     FormatPeerUdpTarget(m_peerState),
                     pending.udpMediaPort,
                     key16,
-                    AudioMixer::MediaPeerPublicHex(pending.capabilities),
+                    pendingPeerPubHex,
                     std::find(pending.capabilities.begin(), pending.capabilities.end(), "m2-udp-v1") != pending.capabilities.end());
                 m_audioEngine->UpdateMediaClock(pending.hostId, AudioMixer::MediaClockOffset(
                     LocalAudioHostId(), pending.hostId, m_peerState.peerOs,
@@ -13905,13 +14341,18 @@ void AppState::HandlePeerAudioControlMessage(PeerProtocol::PeerMessageType msgTy
                     pkt->requestReply);
                 m_peerAudioHelloFingerprints[pkt->hostId] = incomingFp;
 
+                std::string const peerPubHex = AudioMixer::MediaPeerPublicHex(pkt->capabilities);
+                m_peerAudioSecureMediaActive = !peerPubHex.empty();
+                m_peerAudioOpusCapable =
+                    std::find(pkt->capabilities.begin(), pkt->capabilities.end(), "opus-48k") != pkt->capabilities.end()
+                    || std::find(pkt->capabilities.begin(), pkt->capabilities.end(), "opus") != pkt->capabilities.end();
                 m_audioEngine->ConfigurePeerSession(
                     pkt->hostId,
                     resolvedShortId,
                     FormatPeerUdpTarget(m_peerState),
                     pkt->udpMediaPort,
                     key16,
-                    AudioMixer::MediaPeerPublicHex(pkt->capabilities),
+                    peerPubHex,
                     std::find(pkt->capabilities.begin(), pkt->capabilities.end(), "m2-udp-v1") != pkt->capabilities.end());
                 m_audioEngine->UpdateMediaClock(pkt->hostId, AudioMixer::MediaClockOffset(
                     LocalAudioHostId(), pkt->hostId, m_peerState.peerOs,

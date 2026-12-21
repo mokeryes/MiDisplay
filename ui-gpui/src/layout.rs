@@ -16,12 +16,20 @@ pub fn scale(window: &Window) -> f32 {
     f32::from(window.rem_size()) / 16.
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn layout_scale(width: f32, height: f32) -> f32 {
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return 1.0;
+    }
+    (width / 1480.).min(height / 840.).clamp(0.8, 1.)
+}
+
 // Allow room for the taskbar, title bar and desktop. Below the readability
 // floor, keep the existing vertical scroll areas instead of shrinking text.
 #[cfg(windows)]
 #[unsafe(no_mangle)]
 pub extern "C" fn md_layout_scale(width: f32, height: f32) -> f32 {
-    (width / 1480.).min(height / 840.).clamp(0.8, 1.)
+    crate::ffi_guard(1.0, || layout_scale(width, height))
 }
 
 pub fn fit(role: u32, viewport: Size<Pixels>) -> f32 {
@@ -37,9 +45,34 @@ pub fn fit(role: u32, viewport: Size<Pixels>) -> f32 {
 #[cfg(windows)]
 #[unsafe(no_mangle)]
 pub extern "C" fn md_panel_radius(client_width: u32, dpi: u32) -> i32 {
-    let scale = dpi.max(1) as f32 / 96.;
-    let viewport = size(px(client_width as f32 / scale), px(0.));
-    (crate::panel::CORNER_RADIUS * fit(crate::PANEL, viewport) * scale).ceil() as i32
+    crate::ffi_guard(31, || {
+        let scale = dpi.max(1) as f32 / 96.;
+        let viewport = size(px(client_width as f32 / scale), px(0.));
+        (crate::panel::CORNER_RADIUS * fit(crate::PANEL, viewport) * scale).ceil() as i32
+    })
+}
+
+#[cfg(test)]
+mod scale_tests {
+    use super::layout_scale;
+
+    #[test]
+    fn layout_scale_returns_one_for_non_finite_and_non_positive_inputs() {
+        for (w, h) in [
+            (f32::NAN, 1080.0),
+            (1920.0, f32::NAN),
+            (f32::INFINITY, 1080.0),
+            (1920.0, f32::NEG_INFINITY),
+            (0.0, 1080.0),
+            (1920.0, 0.0),
+            (-1280.0, 720.0),
+            (1280.0, -720.0),
+        ] {
+            assert_eq!(layout_scale(w, h), 1.0, "w={w} h={h}");
+        }
+        assert_eq!(layout_scale(1920.0, 1032.0), 1.0);
+        assert_eq!(layout_scale(1280.0, 630.0), 0.8);
+    }
 }
 
 #[cfg(all(test, windows))]

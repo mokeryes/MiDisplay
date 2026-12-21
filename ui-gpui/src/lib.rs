@@ -45,17 +45,32 @@ const BRIGHTNESS: u32 = 11;
 type Event = extern "C" fn(u32, usize, u32);
 static TX: OnceLock<async_channel::Sender<Message>> = OnceLock::new();
 
+pub(crate) fn ffi_guard<T>(fallback: T, f: impl FnOnce() -> T + std::panic::UnwindSafe) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(fallback)
+}
+
+fn parse_name(i: u32, bytes: &[u8]) -> Option<[u8; 64]> {
+    if bytes.is_empty() || bytes.len() > 64 || i >= 5 || std::str::from_utf8(bytes).is_err() {
+        return None;
+    }
+    let mut name = [0; 64];
+    name[..bytes.len()].copy_from_slice(bytes);
+    Some(name)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn md_request(code: u32, value: u32) -> bool {
-    ((1..=15).contains(&code)
-        || code == NOTICE
-        || code == 17
-        || code == 18
-        || code == 19
-        || matches!(code, 21 | 22))
-        && TX
-            .get()
-            .is_some_and(|tx| tx.try_send(Message::Host(code, value)).is_ok())
+    ffi_guard(false, || {
+        ((1..=15).contains(&code)
+            || code == NOTICE
+            || code == 17
+            || code == 18
+            || code == 19
+            || matches!(code, 21 | 22))
+            && TX
+                .get()
+                .is_some_and(|tx| tx.try_send(Message::Host(code, value)).is_ok())
+    })
 }
 
 // Input is synchronously copied from the AppKit text field.
@@ -63,12 +78,15 @@ pub extern "C" fn md_request(code: u32, value: u32) -> bool {
 /// The host provides len readable bytes for this call only.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn md_name(i: u32, data: *const u8, len: usize) {
-    if data.is_null() || len == 0 || len > 64 || i >= 5 {
-        return;
-    }
-    let mut name = [0; 64];
-    name[..len].copy_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
-    dispatch(Action::Rename(i as usize, name));
+    ffi_guard((), || {
+        if data.is_null() || len == 0 || len > 64 || i >= 5 {
+            return;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+        if let Some(name) = parse_name(i, bytes) {
+            dispatch(Action::Rename(i as usize, name));
+        }
+    });
 }
 
 fn native(window: &Window) -> usize {
@@ -203,6 +221,12 @@ fn options(role: u32, display: &dyn PlatformDisplay) -> WindowOptions {
 /// The callback must remain valid until shutdown. Native handles are borrowed.
 #[unsafe(no_mangle)]
 pub extern "C" fn md_run(callback: Event) {
+    ffi_guard((), || {
+        md_run_inner(callback);
+    });
+}
+
+fn md_run_inner(callback: Event) {
     let (tx, rx) = async_channel::bounded(64);
     if TX.set(tx).is_err() {
         return;
@@ -653,7 +677,31 @@ pub extern "C" fn md_run(callback: Event) {
 
 #[cfg(test)]
 mod tests {
-    use super::{BRIGHTNESS, CLEAR, Message, PANEL, QUIT, TX, md_request};
+    use super::{BRIGHTNESS, CLEAR, Message, PANEL, QUIT, TX, ffi_guard, md_name, md_request, parse_name};
+
+    #[test]
+    fn ffi_guard_catches_panics_and_returns_fallback() {
+        assert_eq!(ffi_guard(false, || panic!("boom")), false);
+        assert_eq!(ffi_guard(42, || 7), 7);
+    }
+
+    #[test]
+    fn md_name_rejects_invalid_utf8_and_bounds() {
+        let invalid = [0xffu8, 0xfe, 0x80];
+        assert!(parse_name(0, &invalid).is_none());
+        assert!(parse_name(0, &[]).is_none());
+        assert!(parse_name(0, &[b'a'; 65]).is_none());
+        assert!(parse_name(5, b"Main").is_none());
+        // Must safely ignore invalid UTF-8 / null pointers across the extern "C" boundary.
+        unsafe {
+            md_name(0, std::ptr::null(), 4);
+            md_name(0, invalid.as_ptr(), invalid.len());
+            md_name(0, b"Main".as_ptr(), 65);
+        }
+        let valid = parse_name(1, "主屏".as_bytes()).expect("valid UTF-8 name");
+        assert_eq!(&valid[.."主屏".len()], "主屏".as_bytes());
+        assert!(valid["主屏".len()..].iter().all(|&b| b == 0));
+    }
 
     #[test]
     fn abi_rejects_early_calls_invalid_commands_and_backpressure() {

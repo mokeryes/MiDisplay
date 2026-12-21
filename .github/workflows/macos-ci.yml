@@ -28,6 +28,11 @@ jobs:
           xcodebuild -version
           xcrun --sdk macosx --show-sdk-version
 
+      - name: Install Rust 1.100.1 toolchain (arm64 + x86_64)
+        shell: bash
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --target aarch64-apple-darwin --target x86_64-apple-darwin --no-self-update
+
       - name: Run macOS Core unit tests
         run: ./test.sh
 

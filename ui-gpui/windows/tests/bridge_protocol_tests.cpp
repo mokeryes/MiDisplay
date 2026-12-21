@@ -574,7 +574,7 @@ void TestG3EndToEndCommandsReplayProtectionAndAck()
     // 5) refresh & 6) all
     auto rRefresh = bridge.HandleCommandJson(
         MakeCmd(1, kSession, gen1, 0, 10, "refresh", 0), backend, kSession);
-    assert(rRefresh.status == "ok" && rRefresh.ack == 10u && backend.refreshCount == 1);
+    assert(rRefresh.status == "refresh" && rRefresh.ack == 10u && backend.refreshCount == 1);
 
     auto rAll = bridge.HandleCommandJson(
         MakeCmd(1, kSession, gen1, 0, 11, "all", 0), backend, kSession);
@@ -587,22 +587,85 @@ void TestG3EndToEndCommandsReplayProtectionAndAck()
     bridge.ClearPendingAck();
     assert(bridge.PendingAck() == 0u);
 
+    // Per-key replay watermark (P0-1): cross-key out-of-order requests from 45ms queues succeed,
+    // while same-key stale/duplicate requests are rejected.
+    auto rKeyBHigh = bridge.HandleCommandJson(
+        MakeCmd(1, kSession, gen1, keyBuiltin, 50, "light", 60), backend, kSession);
+    assert(rKeyBHigh.status == "ok" && rKeyBHigh.ack == 50u);
+    assert(bridge.LastRequestId() == 50u);
+    assert(bridge.LastRequestIdForKey(keyBuiltin) == 50u);
+
+    auto rKeyALower = bridge.HandleCommandJson(
+        MakeCmd(1, kSession, gen1, keySmart, 20, "light", 44), backend, kSession);
+    assert(rKeyALower.status == "ok" && rKeyALower.ack == 20u);
+    assert(backend.lastBrightSlot == 0 && backend.lastBrightValue == 44);
+    assert(bridge.LastRequestId() == 50u);
+    assert(bridge.LastRequestIdForKey(keySmart) == 20u);
+
+    auto rKeyAReplay = bridge.HandleCommandJson(
+        MakeCmd(1, kSession, gen1, keySmart, 20, "light", 11), backend, kSession);
+    assert(rKeyAReplay.status == "denied" && rKeyAReplay.ack == 20u);
+    auto rKeyAOld = bridge.HandleCommandJson(
+        MakeCmd(1, kSession, gen1, keySmart, 19, "light", 12), backend, kSession);
+    assert(rKeyAOld.status == "denied" && rKeyAOld.ack == 19u);
+    auto rKeyBReplay = bridge.HandleCommandJson(
+        MakeCmd(1, kSession, gen1, keyBuiltin, 50, "light", 13), backend, kSession);
+    assert(rKeyBReplay.status == "denied" && rKeyBReplay.ack == 50u);
+    auto rKeyANext = bridge.HandleCommandJson(
+        MakeCmd(1, kSession, gen1, keySmart, 21, "light", 52), backend, kSession);
+    assert(rKeyANext.status == "ok" && rKeyANext.ack == 21u);
+    assert(bridge.LastRequestIdForKey(keySmart) == 21u);
+
     // Topology change bumps generation -> old generation command returns "stale"
     input.displays.pop_back(); // remove builtin
     bridge.UpdateState(input);
     assert(bridge.Generation() == gen1 + 1u);
     auto rStale = bridge.HandleCommandJson(
-        MakeCmd(1, kSession, gen1, keySmart, 12, "light", 30), backend, kSession);
-    assert(rStale.status == "stale" && rStale.ack == 12u);
+        MakeCmd(1, kSession, gen1, keySmart, 22, "light", 30), backend, kSession);
+    assert(rStale.status == "stale" && rStale.ack == 22u);
     auto snapStale = bridge.BuildSnapshotJson();
     assert(snapStale.has_value() && IsValidJson(*snapStale));
-    assert(snapStale->find(R"("ack":12,"result":"stale")") != std::string::npos);
+    assert(snapStale->find(R"("ack":22,"result":"stale")") != std::string::npos);
+
+    // P2-1: stale refresh with key==0 and fresh request (12 > key0's 11, even though keySmart is at 22)
+    // still executes and returns "refresh"
+    const int refreshBefore = backend.refreshCount;
+    auto rStaleRefresh = bridge.HandleCommandJson(
+        MakeCmd(1, kSession, gen1, 0, 12, "refresh", 0), backend, kSession);
+    assert(rStaleRefresh.status == "refresh" && rStaleRefresh.ack == 12u);
+    assert(backend.refreshCount == refreshBefore + 1);
+    auto rStaleRefreshReplay = bridge.HandleCommandJson(
+        MakeCmd(1, kSession, gen1, 0, 12, "refresh", 0), backend, kSession);
+    assert(rStaleRefreshReplay.status == "denied");
+    assert(backend.refreshCount == refreshBefore + 1);
+    auto rStaleRefreshNonZeroKey = bridge.HandleCommandJson(
+        MakeCmd(1, kSession, gen1, keySmart, 23, "refresh", 0), backend, kSession);
+    assert(rStaleRefreshNonZeroKey.status == "stale" && rStaleRefreshNonZeroKey.ack == 23u);
+    assert(backend.refreshCount == refreshBefore + 1);
+
+    // P1-4: sessions above UINT32_MAX must be rejected by envelope validator and serializer
+    constexpr uint64_t kOverU32Session = 0x1'0000'0000ULL;
+    CommandJson overSessionCmd{ 1u, kOverU32Session, bridge.Generation(), 0u, 1u, "refresh", 0u, {}, {} };
+    assert(ValidateCommandEnvelope(overSessionCmd, kOverU32Session, bridge.Generation(), 0u).status ==
+           EnvelopeStatus::Denied);
+    assert(!SnapshotSerializer::Serialize(kOverU32Session, 1u, bridge.Displays(), false, 0u, "ok").has_value());
+
+    // Verify SecureWipeString clears sensitive buffer in place.
+    std::string secretToken = "ble-secret-token-value";
+    SecureWipeString(secretToken);
+    for (char ch : secretToken)
+    {
+        assert(ch == '\0');
+    }
 
     // Session restart resets replay window so request=1 works again.
     bridge.ResetSessionReplayWindow();
+    assert(bridge.LastRequestId() == 0u);
+    assert(bridge.LastRequestIdForKey(keySmart) == 0u);
+    assert(bridge.LastRequestIdForKey(keyBuiltin) == 0u);
     auto rAfterReset = bridge.HandleCommandJson(
         MakeCmd(1, kSession, bridge.Generation(), 0, 1, "refresh", 0), backend, kSession);
-    assert(rAfterReset.status == "ok" && rAfterReset.ack == 1u);
+    assert(rAfterReset.status == "refresh" && rAfterReset.ack == 1u);
 }
 
 void TestOverflowGracefulTrimmingAndHardCap()

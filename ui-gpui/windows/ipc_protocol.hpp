@@ -1,5 +1,15 @@
 #pragma once
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -359,6 +369,23 @@ private:
     std::vector<Frame> stack_;
 };
 
+inline void SecureWipeString(std::string& s) noexcept
+{
+    if (s.empty())
+    {
+        return;
+    }
+#ifdef _WIN32
+    SecureZeroMemory(s.data(), s.size());
+#else
+    volatile char* p = s.data();
+    for (size_t i = 0; i < s.size(); ++i)
+    {
+        p[i] = '\0';
+    }
+#endif
+}
+
 struct CommandJson
 {
     uint32_t version{ 0 };
@@ -370,6 +397,37 @@ struct CommandJson
     uint32_t value{ 0 };
     std::string text;
     std::string text2;
+
+    CommandJson() = default;
+    CommandJson(
+        uint32_t versionIn,
+        uint64_t sessionIn,
+        uint32_t generationIn,
+        uint32_t keyIn,
+        uint64_t requestIn,
+        std::string opIn,
+        uint32_t valueIn,
+        std::string textIn = {},
+        std::string text2In = {})
+        : version(versionIn)
+        , session(sessionIn)
+        , generation(generationIn)
+        , key(keyIn)
+        , request(requestIn)
+        , op(std::move(opIn))
+        , value(valueIn)
+        , text(std::move(textIn))
+        , text2(std::move(text2In))
+    {
+    }
+    CommandJson(const CommandJson&) = default;
+    CommandJson& operator=(const CommandJson&) = default;
+    CommandJson(CommandJson&&) = default;
+    CommandJson& operator=(CommandJson&&) = default;
+    ~CommandJson() noexcept
+    {
+        SecureWipeString(text2);
+    }
 };
 
 namespace detail
@@ -766,11 +824,13 @@ inline EnvelopeCheck ValidateCommandEnvelope(
     uint32_t currentGeneration,
     uint64_t lastRequestId) noexcept
 {
+    constexpr uint64_t kMaxSessionId = (std::numeric_limits<uint32_t>::max)();
     if (cmd.version != kProtocolVersion)
     {
         return { EnvelopeStatus::Denied, "denied" };
     }
-    if (expectedSession == 0u || cmd.session != expectedSession)
+    if (expectedSession == 0u || expectedSession > kMaxSessionId ||
+        cmd.session > kMaxSessionId || cmd.session != expectedSession)
     {
         return { EnvelopeStatus::Denied, "denied" };
     }

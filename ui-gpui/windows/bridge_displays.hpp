@@ -6,9 +6,11 @@
 #include <algorithm>
 #include <cstdint>
 #include <cwchar>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -363,6 +365,9 @@ inline std::optional<SnapshotBuildInput> BuildFromTraySnapshot(
         }
         else if (selected && tab.supportsDdcInput)
         {
+            uint32_t matchedExact = 0u;
+            uint32_t matchedCode = 0u;
+            uint32_t localAnchored = 0u;
             for (int j = 0; j < s.ddcInputCount; ++j)
             {
                 const auto& di = s.ddcInputs[j];
@@ -375,7 +380,26 @@ inline std::optional<SnapshotBuildInput> BuildFromTraySnapshot(
                     encoded,
                     di.isLocalAnchored ? (label + " · 本机") : label
                 });
+                if (rawInput > 0)
+                {
+                    uint32_t const rawU = static_cast<uint32_t>(rawInput);
+                    if (matchedExact == 0u && rawU == encoded)
+                    {
+                        matchedExact = encoded;
+                    }
+                    else if (matchedCode == 0u && rawU == static_cast<uint32_t>(di.code))
+                    {
+                        matchedCode = encoded;
+                    }
+                }
+                if (localAnchored == 0u && di.isLocalAnchored)
+                {
+                    localAnchored = encoded;
+                }
             }
+            dto.input = (matchedExact != 0u) ? matchedExact
+                      : (matchedCode != 0u)  ? matchedCode
+                                             : localAnchored;
         }
 
         dto.detail.kind = "display";
@@ -504,7 +528,8 @@ public:
         std::string_view result,
         const SnapshotSections& sections = {})
     {
-        if (session == 0u || generation == 0u)
+        constexpr uint64_t kMaxSessionId = (std::numeric_limits<uint32_t>::max)();
+        if (session == 0u || session > kMaxSessionId || generation == 0u)
         {
             return std::nullopt;
         }
@@ -669,25 +694,37 @@ public:
         }
         const CommandJson& cmd = *parsed;
 
-        const auto env = ValidateCommandEnvelope(cmd, expectedSession, generation_, lastRequestId_);
+        const uint64_t lastForKey = LastRequestIdForKey(cmd.key);
+        const auto env = ValidateCommandEnvelope(cmd, expectedSession, generation_, lastForKey);
         if (env.status == EnvelopeStatus::Stale)
         {
-            lastRequestId_ = cmd.request;
+            lastRequestByKey_[cmd.key] = cmd.request;
+            maxRequestId_ = (std::max)(maxRequestId_, cmd.request);
+            if (cmd.op == "refresh" && cmd.key == 0u)
+            {
+                CommandResult res{ backend.RefreshDisplays() ? "refresh" : "denied", cmd.request };
+                pendingAck_ = cmd.request;
+                pendingResult_ = res.status;
+                return res;
+            }
             pendingAck_ = cmd.request;
             pendingResult_ = "stale";
             return CommandResult{ "stale", cmd.request };
         }
         if (env.status == EnvelopeStatus::Denied)
         {
-            // Untrusted session/version or replay attack: do not advance lastRequestId_.
-            if (cmd.version == kProtocolVersion && cmd.session == expectedSession && cmd.request != 0u)
+            // Untrusted session/version or replay attack: do not advance replay watermarks.
+            constexpr uint64_t kMaxSessionId = (std::numeric_limits<uint32_t>::max)();
+            if (cmd.version == kProtocolVersion && expectedSession != 0u &&
+                expectedSession <= kMaxSessionId && cmd.session == expectedSession && cmd.request != 0u)
             {
                 return CommandResult{ "denied", cmd.request };
             }
             return CommandResult{ "denied", 0u };
         }
 
-        lastRequestId_ = cmd.request;
+        lastRequestByKey_[cmd.key] = cmd.request;
+        maxRequestId_ = (std::max)(maxRequestId_, cmd.request);
         CommandResult res = DispatchValidCommand(cmd, backend);
         pendingAck_ = cmd.request;
         pendingResult_ = res.status;
@@ -702,14 +739,20 @@ public:
 
     void ResetSessionReplayWindow() noexcept
     {
-        lastRequestId_ = 0u;
+        lastRequestByKey_.clear();
+        maxRequestId_ = 0u;
         pendingAck_ = 0u;
         pendingResult_.clear();
     }
 
     uint32_t Generation() const noexcept { return generation_; }
     uint64_t Session() const noexcept { return session_; }
-    uint64_t LastRequestId() const noexcept { return lastRequestId_; }
+    uint64_t LastRequestId() const noexcept { return maxRequestId_; }
+    uint64_t LastRequestIdForKey(uint32_t key) const noexcept
+    {
+        auto it = lastRequestByKey_.find(key);
+        return it == lastRequestByKey_.end() ? 0u : it->second;
+    }
     uint64_t PendingAck() const noexcept { return pendingAck_; }
     const std::string& PendingResult() const noexcept { return pendingResult_; }
     const std::vector<BoundDisplay>& Displays() const noexcept { return displays_; }
@@ -760,7 +803,7 @@ private:
         if (cmd.op == "refresh")
         {
             if (cmd.key != 0u) return { "denied", reqId };
-            return { backend.RefreshDisplays() ? "ok" : "denied", reqId };
+            return { backend.RefreshDisplays() ? "refresh" : "denied", reqId };
         }
         if (cmd.op == "all")
         {
@@ -1044,7 +1087,8 @@ private:
     StableIdTable idTable_;
     uint32_t generation_{ 0u };
     uint64_t session_{ 0u };
-    uint64_t lastRequestId_{ 0u };
+    std::unordered_map<uint32_t, uint64_t> lastRequestByKey_;
+    uint64_t maxRequestId_{ 0u };
     uint64_t pendingAck_{ 0u };
     std::string pendingResult_;
     bool baseOverflow_{ false };

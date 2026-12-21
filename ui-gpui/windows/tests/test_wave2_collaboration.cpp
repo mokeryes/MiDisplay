@@ -938,7 +938,7 @@ void TestStrictActionAllowlistAndBackendDispatch()
     assert(controller.HandleCommand(MakePeerCmd("peer.open", dirRow->id), backend) == "ok");
     assert(controller.HandleCommand(MakePeerCmd("peer.choose", dirRow->id, R"(D:\Recv)"), backend) == "ok");
     assert(backend.lastArg == R"(D:\Recv)");
-    assert(controller.HandleCommand(MakePeerCmd("peer.copy", clip0->id), backend) == "copied");
+    assert(controller.HandleCommand(MakePeerCmd("peer.copy", clip0->id), backend) == "ok");
     assert(backend.lastHistoryId == 501u);
     backend.copyResult = false;
     assert(controller.HandleCommand(MakePeerCmd("peer.copy", clip0->id), backend) == "denied");
@@ -968,7 +968,7 @@ void TestStrictActionAllowlistAndBackendDispatch()
     assert(controller.HandleCommand(MakePeerCmd("peer.stopKey", shortcutRec->id), backend) == "ok");
     assert(controller.HandleCommand(MakePeerCmd("peer.unlock", cursorLocked->id), backend) == "ok");
 
-    // 5. Integration through DisplayBridge -> returns "copied" cleanly!
+    // 5. Integration through DisplayBridge -> returns "ok" cleanly (P0-4 parity with Mac)!
     DisplayBridge displayBridge;
     SnapshotBuildInput dispIn{};
     dispIn.session = 42u;
@@ -986,7 +986,7 @@ void TestStrictActionAllowlistAndBackendDispatch()
     cmdW.KeyUint("value", clip0->id);
     cmdW.EndObject();
     const auto res = displayBridge.HandleCommandJson(cmdW.Take(), adapter, 42u);
-    assert(res.status == "copied" && res.ack == 1u);
+    assert(res.status == "ok" && res.ack == 1u);
     assert(backend.lastHistoryId == 501u);
 }
 
