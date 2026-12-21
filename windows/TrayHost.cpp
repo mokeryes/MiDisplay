@@ -46,7 +46,9 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <future>
 #include <optional>
@@ -72,6 +74,9 @@ namespace
     constexpr UINT_PTR DisplayChangeTimer = 6;
     constexpr UINT_PTR OffHostDisconnectTimer = 7;
     constexpr UINT_PTR TransferTickTimer = 8;
+    constexpr UINT_PTR AudioCalibrateTimer = 9;
+    constexpr UINT_PTR HudAutoHideTimer = 10;
+    constexpr UINT_PTR NoticeAutoHideTimer = 11;
     constexpr ULONGLONG UiStartupTimeoutMs = 15000;
     constexpr ULONGLONG UiResidentMinUptimeMs = 5000;
 
@@ -154,53 +159,53 @@ namespace
         dst[n] = '\0';
     }
 
-    bool WriteUtf8ToSystemClipboard(std::string_view utf8)
+    std::string FormatLocalTimeHHMM(uint64_t epochSec)
     {
-        std::wstring wide = Util::Utf8ToWide(utf8);
-        if (wide.empty()) return false;
-        if (!OpenClipboard(nullptr)) return false;
-        EmptyClipboard();
-        size_t const bytes = (wide.size() + 1u) * sizeof(wchar_t);
-        HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-        if (!mem)
-        {
-            CloseClipboard();
-            return false;
-        }
-        if (void* ptr = GlobalLock(mem))
-        {
-            std::memcpy(ptr, wide.c_str(), bytes);
-            GlobalUnlock(mem);
-        }
-        if (!SetClipboardData(CF_UNICODETEXT, mem))
-        {
-            GlobalFree(mem);
-            CloseClipboard();
-            return false;
-        }
-        CloseClipboard();
-        return true;
+        if (epochSec == 0u) return {};
+        std::time_t const t = static_cast<std::time_t>(epochSec);
+        std::tm localTm{};
+        if (localtime_s(&localTm, &t) != 0) return {};
+        char buf[16]{};
+        std::snprintf(buf, sizeof(buf), "%02d:%02d", localTm.tm_hour, localTm.tm_min);
+        return std::string(buf);
     }
 
-    std::optional<std::string> ReadUtf8FromSystemClipboard()
+    size_t CountUtf8CodePoints(std::string_view s) noexcept
     {
-        if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) return std::nullopt;
-        if (!OpenClipboard(nullptr)) return std::nullopt;
-        std::optional<std::string> out;
-        if (HANDLE h = GetClipboardData(CF_UNICODETEXT))
+        size_t count = 0u;
+        for (unsigned char ch : s)
         {
-            if (auto const* wide = static_cast<wchar_t const*>(GlobalLock(h)))
+            if ((ch & 0xC0u) != 0x80u)
             {
-                size_t len = wcsnlen(wide, 65536u);
-                if (len > 0)
-                {
-                    out = Util::WideToUtf8(std::wstring_view(wide, len));
-                }
-                GlobalUnlock(h);
+                ++count;
             }
         }
-        CloseClipboard();
-        return out;
+        return count;
+    }
+
+    bool ContainsForbiddenDisplayNameChar(std::string_view s) noexcept
+    {
+        for (char ch : s)
+        {
+            if (ch == '<' || ch == '>' || ch == '&' || ch == '"' || ch == '\'')
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool IsOsReservedBrightnessHotkey(uint32_t win32Mods, uint32_t vk) noexcept
+    {
+        if (win32Mods == Hotkeys::kModControl)
+        {
+            return vk == 'C' || vk == 'V' || vk == 'X' || vk == 'A' || vk == 'Z';
+        }
+        if (win32Mods == Hotkeys::kModAlt)
+        {
+            return vk == VK_F4;
+        }
+        return false;
     }
 
     std::string FormatTransferSizeUtf8(uint64_t bytesDone, uint64_t totalBytes)
@@ -474,7 +479,7 @@ namespace
         }
     };
 
-    class TrayHost
+    class TrayHost : public std::enable_shared_from_this<TrayHost>
     {
     public:
         int Run()
@@ -483,17 +488,23 @@ namespace
             filesNoticeEnabled_ = ReadRegBool(kPrefFilesNoticeVal, true);
             devicesNoticeEnabled_ = ReadRegBool(kPrefDevicesNoticeVal, true);
 
+            auto weakSelf = weak_from_this();
+
             // Native Win32 tray context menu (no WinUI context menu handler)
-            if (!tray.Install([this] { Show(View::TogglePanel); }, [this](int command) {
+            if (!tray.Install([weakSelf] {
+                if (auto self = weakSelf.lock()) self->Show(View::TogglePanel);
+            }, [weakSelf](int command) {
+                auto self = weakSelf.lock();
+                if (!self) return;
                 switch (command)
                 {
-                case 1: Show(View::Panel); break;
-                case 2: state->Refresh(); break;
-                case 3: Show(View::Settings); break;
+                case 1: self->Show(View::Panel); break;
+                case 2: if (self->state) self->state->Refresh(); break;
+                case 3: self->Show(View::Settings); break;
                 case 4: PostQuitMessage(0); break;
-                case 5: state->ToggleKvmCrossing(); break;
-                case 6: state->ToggleKvmCursorLock(); break;
-                case 7: state->FinishScreenCalibration(); break;
+                case 5: if (self->state) self->state->ToggleKvmCrossing(); break;
+                case 6: if (self->state) self->state->ToggleKvmCursorLock(); break;
+                case 7: if (self->state) self->state->FinishScreenCalibration(); break;
                 }
             })) return 1;
 
@@ -502,36 +513,45 @@ namespace
 
             callbacks->window = tray.Window();
             state = std::make_shared<AppState>([queue = callbacks](auto callback) { queue->Post(std::move(callback)); });
-            state->AddChangeHandler([this] { Changed(); });
-            state->OnHudFeedback = [this] { HandleHudFeedback(); };
-            state->OnScheduleOffHostTimer = [this](std::optional<uint32_t> delayMs) {
-                if (!tray.Window()) return;
+            state->AddChangeHandler([weakSelf] {
+                if (auto self = weakSelf.lock()) self->Changed();
+            });
+            state->OnHudFeedback = [weakSelf] {
+                if (auto self = weakSelf.lock()) self->HandleHudFeedback();
+            };
+            state->OnScheduleOffHostTimer = [weakSelf](std::optional<uint32_t> delayMs) {
+                auto self = weakSelf.lock();
+                if (!self || !self->tray.Window()) return;
                 if (delayMs.has_value())
                 {
                     UINT elapse = std::max<UINT>(15u, static_cast<UINT>(std::min<uint32_t>(*delayMs, 60000u)));
-                    SetTimer(tray.Window(), OffHostDisconnectTimer, elapse, nullptr);
+                    SetTimer(self->tray.Window(), OffHostDisconnectTimer, elapse, nullptr);
                 }
                 else
                 {
-                    KillTimer(tray.Window(), OffHostDisconnectTimer);
+                    KillTimer(self->tray.Window(), OffHostDisconnectTimer);
                 }
             };
-            state->OnTransferTimerNeeded = [this](bool active) {
-                if (!tray.Window()) return;
+            state->OnTransferTimerNeeded = [weakSelf](bool active) {
+                auto self = weakSelf.lock();
+                if (!self || !self->tray.Window()) return;
                 if (active)
                 {
-                    if (!transferTimerActive)
+                    if (!self->transferTimerActive)
                     {
-                        SetTimer(tray.Window(), TransferTickTimer, 150, nullptr);
-                        transferTimerActive = true;
+                        SetTimer(self->tray.Window(), TransferTickTimer, 150, nullptr);
+                        self->transferTimerActive = true;
                     }
                 }
-                else if (transferTimerActive)
+                else if (self->transferTimerActive)
                 {
-                    KillTimer(tray.Window(), TransferTickTimer);
-                    transferTimerActive = false;
+                    KillTimer(self->tray.Window(), TransferTickTimer);
+                    self->transferTimerActive = false;
                 }
             };
+            state->SetClipboardHistoryChangedCallback([weakSelf] {
+                if (auto self = weakSelf.lock()) self->QueuePublish();
+            });
 
             state->StartPeerLink();
             state->StartAudioMixer();
@@ -579,8 +599,14 @@ namespace
             }
             Log::Line(L"tray exiting");
 
-            updateCancelFlag_.store(true);
+            if (updateCancelFlag_) updateCancelFlag_->store(true);
             StopBleDiscovery();
+            if (tray.Window())
+            {
+                KillTimer(tray.Window(), AudioCalibrateTimer);
+                KillTimer(tray.Window(), HudAutoHideTimer);
+                KillTimer(tray.Window(), NoticeAutoHideTimer);
+            }
             if (transferCapsule_)
             {
                 transferCapsule_->HideImmediately();
@@ -610,17 +636,22 @@ namespace
                 child.close();
             }
 
-            std::thread([] {
-                Sleep(1500);
-                TerminateProcess(GetCurrentProcess(), 0);
-            }).detach();
-
-            hotkeys.Stop();
-            keys.Stop();
+            // 1. 优先恢复全部软断开显示器、Gamma/Alpha 遮罩与光标解锁（0~10ms 内完成）
             if (state)
             {
                 state->PrepareForShutdown();
             }
+
+            // 2. 随后启动 1500ms 兜底看门狗，并在强制终止前再次执行原子应急恢复
+            std::thread([] {
+                Sleep(1500);
+                EmergencyRestoreDisplaysOnCrash();
+                TerminateProcess(GetCurrentProcess(), 0);
+            }).detach();
+
+            // 3. 最后释放全局热键、音量钩子与 AppState
+            hotkeys.Stop();
+            keys.Stop();
             state.reset();
             return 0;
         }
@@ -645,14 +676,17 @@ namespace
         void RefreshBluetoothRadioAsync()
         {
             if (btProbeInFlight_.exchange(true)) return;
-            std::thread([queue = callbacks, this]() {
+            auto weak = weak_from_this();
+            std::thread([queue = callbacks, weak]() {
                 bool const ready = ProbeBluetoothRadioReady();
-                queue->Post([this, ready]() {
-                    btProbeInFlight_.store(false);
-                    if (bluetoothRadioReady_ != ready)
+                queue->Post([weak, ready]() {
+                    auto self = weak.lock();
+                    if (!self) return;
+                    self->btProbeInFlight_.store(false);
+                    if (self->bluetoothRadioReady_ != ready)
                     {
-                        bluetoothRadioReady_ = ready;
-                        QueuePublish();
+                        self->bluetoothRadioReady_ = ready;
+                        self->QueuePublish();
                     }
                 });
             }).detach();
@@ -672,12 +706,15 @@ namespace
         {
             if (!bleDiscoveryManager_)
             {
+                auto weak = weak_from_this();
                 bleDiscoveryManager_ = std::make_unique<BleManager>();
                 bleDiscoveryManager_->OnDiscoveryUpdate =
-                    [queue = callbacks, this](std::vector<BleProtocol::DiscoveredBleDevice> const& devices) {
-                        queue->Post([this, devices]() {
-                            discoveredBleDevices_ = devices;
-                            QueuePublish();
+                    [queue = callbacks, weak](std::vector<BleProtocol::DiscoveredBleDevice> const& devices) {
+                        queue->Post([weak, devices]() {
+                            auto self = weak.lock();
+                            if (!self) return;
+                            self->discoveredBleDevices_ = devices;
+                            self->QueuePublish();
                         });
                     };
             }
@@ -756,24 +793,25 @@ namespace
 
             if (!transferCapsule_)
             {
+                auto weak = weak_from_this();
                 transferCapsule_ = std::make_unique<TransferHud::TransferCapsuleHud>();
-                transferCapsule_->OnPause = [this](uint32_t slotId) {
-                    if (state) state->PauseFileTransfer(slotId);
+                transferCapsule_->OnPause = [weak](uint32_t slotId) {
+                    if (auto self = weak.lock(); self && self->state) self->state->PauseFileTransfer(slotId);
                 };
-                transferCapsule_->OnResume = [this](uint32_t slotId) {
-                    if (state) state->ResumeFileTransfer(slotId);
+                transferCapsule_->OnResume = [weak](uint32_t slotId) {
+                    if (auto self = weak.lock(); self && self->state) self->state->ResumeFileTransfer(slotId);
                 };
-                transferCapsule_->OnCancel = [this](uint32_t slotId) {
-                    if (state) state->CancelFileTransfer(slotId);
+                transferCapsule_->OnCancel = [weak](uint32_t slotId) {
+                    if (auto self = weak.lock(); self && self->state) self->state->CancelFileTransfer(slotId);
                 };
-                transferCapsule_->OnDismiss = [this](uint32_t slotId) {
-                    if (state) state->DismissTransferCapsule(slotId);
+                transferCapsule_->OnDismiss = [weak](uint32_t slotId) {
+                    if (auto self = weak.lock(); self && self->state) self->state->DismissTransferCapsule(slotId);
                 };
                 transferCapsule_->OnOpenFolder = [](uint32_t, std::wstring const& firstPath, std::wstring const& destDir) {
                     ClipboardAndFileSync::OpenFolderAndSelectPath(firstPath, destDir);
                 };
-                transferCapsule_->OnOpenMainWindow = [this] {
-                    Show(View::SettingsSynergy);
+                transferCapsule_->OnOpenMainWindow = [weak] {
+                    if (auto self = weak.lock()) self->Show(View::SettingsSynergy);
                 };
             }
 
@@ -859,6 +897,7 @@ namespace
                         sessionLocked_,
                         hudEnabled_))
                 {
+                    if (tray.Window()) SetTimer(tray.Window(), HudAutoHideTimer, 1700, nullptr);
                     QueuePublish();
                     Show(View::Hud);
                 }
@@ -881,6 +920,7 @@ namespace
                         filesNoticeEnabled_,
                         devicesNoticeEnabled_))
                 {
+                    if (tray.Window()) SetTimer(tray.Window(), NoticeAutoHideTimer, 5000, nullptr);
                     QueuePublish();
                     Show(View::Notice);
                 }
@@ -907,6 +947,7 @@ namespace
                         filesNoticeEnabled_,
                         devicesNoticeEnabled_))
                 {
+                    if (tray.Window()) SetTimer(tray.Window(), NoticeAutoHideTimer, 5000, nullptr);
                     Show(View::Notice);
                 }
             }
@@ -938,6 +979,7 @@ namespace
                             filesNoticeEnabled_,
                             devicesNoticeEnabled_))
                     {
+                        if (tray.Window()) SetTimer(tray.Window(), NoticeAutoHideTimer, 5000, nullptr);
                         Show(View::Notice);
                     }
                 }
@@ -947,6 +989,7 @@ namespace
             {
                 if (prefsCtrl_.FlushDeferredBanner(UptimeSec(), sessionLocked_))
                 {
+                    if (tray.Window()) SetTimer(tray.Window(), NoticeAutoHideTimer, 5000, nullptr);
                     Show(View::Notice);
                 }
             }
@@ -1027,24 +1070,50 @@ namespace
                 if (host.state) host.state->TickClipboardTransfer();
                 return 0;
             }
+            if (msg == WM_TIMER && w == AudioCalibrateTimer)
+            {
+                if (!host.state)
+                {
+                    KillTimer(hwnd, AudioCalibrateTimer);
+                    return 0;
+                }
+                auto const poll = host.state->PollAcousticChirpCalibration();
+                if (poll.state == 1)
+                {
+                    KillTimer(hwnd, AudioCalibrateTimer);
+                    char buf[32]{};
+                    double const delayMs = static_cast<double>(poll.delayUs) / 1000.0;
+                    std::snprintf(buf, sizeof(buf), "ok:%+.1fms", delayMs);
+                    host.audioCalibrationStatus_ = buf;
+                    host.QueuePublish();
+                }
+                else if (poll.state < 0 || (GetTickCount64() - host.audioCalibrationStartedAt_) >= 4000u)
+                {
+                    KillTimer(hwnd, AudioCalibrateTimer);
+                    host.audioCalibrationStatus_ = "failed";
+                    host.QueuePublish();
+                }
+                return 0;
+            }
+            if (msg == WM_TIMER && w == HudAutoHideTimer)
+            {
+                KillTimer(hwnd, HudAutoHideTimer);
+                host.prefsCtrl_.DismissLevel();
+                host.QueuePublish();
+                return 0;
+            }
+            if (msg == WM_TIMER && w == NoticeAutoHideTimer)
+            {
+                KillTimer(hwnd, NoticeAutoHideTimer);
+                host.prefsCtrl_.DismissBanner();
+                host.QueuePublish();
+                return 0;
+            }
             if (msg == WM_CLIPBOARDUPDATE)
             {
                 if (host.state)
                 {
                     host.state->HandleClipboardUpdate();
-                    auto snap = host.state->Snapshot();
-                    if (snap.clipboardSyncEnabled)
-                    {
-                        std::string owner = BoundedAsciiString(snap.peerHostId);
-                        std::string peerName = Util::WideToUtf8(snap.peerHostName);
-                        if (auto text = ReadUtf8FromSystemClipboard(); text && !text->empty())
-                        {
-                            auto const nowSec = static_cast<uint64_t>(
-                                std::chrono::duration_cast<std::chrono::seconds>(
-                                    std::chrono::system_clock::now().time_since_epoch()).count());
-                            host.clipHistoryStore_.RecordText(*text, owner, peerName, nowSec);
-                        }
-                    }
                 }
                 return 0;
             }
@@ -1151,6 +1220,9 @@ namespace
             auto const persistedMonitors = Config::LoadMonitors();
             auto const extPrefs = Config::LoadExternalDisplayPrefs();
             auto const manualInches = Config::LoadManualDiagonalInchesMap();
+            auto const portHostOverrides = Config::LoadPortHostOverrides();
+            auto const displayAliases = Config::LoadDisplayAliases();
+            auto const allMonitorDetails = state->GetAllMonitorDetails();
             bool const canRebuild = state->CanRebuildDisplayTopology();
             bool const apkAvailable = BleProvisioner::BundledApkPath().has_value();
 
@@ -1158,6 +1230,11 @@ namespace
             for (auto const& p : persistedMonitors)
             {
                 if (!p.id.empty()) profileById.emplace(p.id, &p);
+            }
+            std::unordered_map<int, AppState::MonitorDetailItem const*> detailBySlot;
+            for (auto const& d : allMonitorDetails)
+            {
+                if (d.slotIndex >= 0) detailBySlot.emplace(d.slotIndex, &d);
             }
             std::unordered_map<std::wstring, DdcProtocol::ExternalDisplayPref const*> extPrefByKey;
             for (auto const& ep : extPrefs)
@@ -1203,10 +1280,10 @@ namespace
                 dto.detail.rebuild = canRebuild;
                 if (!dto.monitorId.empty()) attachedProfileIds.insert(dto.monitorId);
 
-                // Enrich refresh rate (Hz) from cached SystemDisplay enumeration
+                std::wstring stableKeyW;
                 if (dto.slotIndex >= 0 && dto.slotIndex < snapshot.monitorCount)
                 {
-                    std::wstring stableKeyW(snapshot.monitors[dto.slotIndex].stableKey);
+                    stableKeyW = snapshot.monitors[dto.slotIndex].stableKey;
                     if (auto it = sysDispByKey.find(stableKeyW); it != sysDispByKey.end())
                     {
                         dto.hz = static_cast<uint32_t>((std::max)(0, it->second->refreshRateHz));
@@ -1224,10 +1301,61 @@ namespace
                     }
                 }
 
+                std::string const stableKeyUtf8 = Util::WideToUtf8(stableKeyW);
+                std::string const aliasKey = dto.builtin
+                    ? std::string("builtin")
+                    : (!stableKeyUtf8.empty() ? stableKeyUtf8 : dto.stableId);
+                if (auto alIt = displayAliases.find(aliasKey); alIt != displayAliases.end() && !alIt->second.empty())
+                {
+                    dto.name = alIt->second;
+                }
+
                 if (dto.builtin) continue;
+
+                AppState::MonitorDetailItem const* monDetail = nullptr;
+                if (auto mdIt = detailBySlot.find(dto.slotIndex); mdIt != detailBySlot.end())
+                {
+                    monDetail = mdIt->second;
+                }
+
+                if (monDetail)
+                {
+                    dto.detail.status = Util::WideToUtf8(monDetail->statusSummary);
+                    dto.detail.picture = monDetail->pictureMode;
+                    dto.detail.dimming = monDetail->localDimming;
+                    dto.detail.hdr = dto.detail.hdr || monDetail->isHdrActive;
+                    dto.detail.probing = monDetail->ddcProbing;
+                    if (monDetail->supportsContrast)
+                    {
+                        dto.detail.contrast = std::clamp(monDetail->contrast, 0, 100);
+                    }
+                }
 
                 if (dto.detail.smart)
                 {
+                    if (monDetail && dto.slotIndex >= 0 && dto.slotIndex < snapshot.monitorCount)
+                    {
+                        auto const& tab = snapshot.monitors[dto.slotIndex];
+                        dto.ports.clear();
+                        constexpr uint32_t kCodes[4] = { 29u, 23u, 24u, 30u };
+                        constexpr const char* kNames[4] = { "DP", "HDMI 1", "HDMI 2", "USB-C" };
+                        for (int j = 0; j < 4; ++j)
+                        {
+                            if ((tab.supportedInputsMask & (1u << j)) != 0u)
+                            {
+                                int const os = monDetail->portHostOs[static_cast<size_t>(j)];
+                                int const host = (os == 1) ? 1 : (os == 2) ? 0 : -1;
+                                dto.ports.push_back(PortDto{ kCodes[j], kNames[j], host });
+                            }
+                        }
+                        dto.detail.tools.repair = monDetail->canRepairBleViaAdb;
+                        dto.detail.tools.busy = monDetail->bleRepairing;
+                        if (!monDetail->bleRepairMessage.empty())
+                        {
+                            dto.detail.tools.feedback = Util::WideToUtf8(monDetail->bleRepairMessage);
+                        }
+                    }
+
                     if (auto it = profileById.find(dto.monitorId); it != profileById.end())
                     {
                         auto const& prof = *it->second;
@@ -1260,7 +1388,6 @@ namespace
                     if (dto.slotIndex >= 0 && dto.slotIndex < snapshot.monitorCount)
                     {
                         auto const& tab = snapshot.monitors[dto.slotIndex];
-                        std::wstring stableKeyW(tab.stableKey);
                         switch (tab.controlTier)
                         {
                         case DisplayControlTier::Tier2Ddc:
@@ -1283,14 +1410,39 @@ namespace
                             dto.detail.tools.inches = MiDisplay::GpuiIpc::detail::FormatTenths(inIt->second);
                         }
 
+                        if (monDetail)
+                        {
+                            dto.detail.tools.peer = monDetail->canRelayPullBackToLocal;
+                            if (monDetail->supportsDdcInput)
+                            {
+                                dto.ports.clear();
+                                dto.detail.tools.ports.clear();
+                                for (auto const& di : monDetail->ddcInputs)
+                                {
+                                    uint32_t const encoded = (static_cast<uint32_t>(di.vcpOpcode) << 16) | static_cast<uint32_t>(di.code);
+                                    if (encoded == 0u) continue;
+                                    int const host = di.isLocalAnchored ? 0 : (di.isPeerAnchored ? 1 : -1);
+                                    std::string label = Util::WideToUtf8(di.label);
+                                    dto.ports.push_back(PortDto{ encoded, label, host });
+                                    dto.detail.tools.ports.push_back(ToolChoiceDto{
+                                        encoded,
+                                        di.isLocalAnchored ? (label + " · 本机") : label
+                                    });
+                                }
+                                dto.input = monDetail->activeDdcInputEncoded;
+                            }
+                        }
+
                         std::vector<std::string> caps;
                         if (tab.controlTier == DisplayControlTier::Tier2Ddc) caps.push_back("硬件亮度");
                         else caps.push_back("软件亮度");
                         if (tab.supportsDdcContrast) caps.push_back("对比度");
                         if (tab.supportsDdcVolume) caps.push_back("扬声器音量");
                         if (tab.supportsDdcInput) caps.push_back("切源");
-                        if (dto.slotIndex == snapshot.selectedMonitor && snapshot.selectedDdcBlindWrite)
-                            caps.push_back("仅写入模式");
+                        bool const blindWrite = monDetail
+                            ? monDetail->ddcBlindWrite
+                            : (dto.slotIndex == snapshot.selectedMonitor && snapshot.selectedDdcBlindWrite);
+                        if (blindWrite) caps.push_back("仅写入模式");
                         std::string capsJoined;
                         for (size_t k = 0; k < caps.size(); ++k)
                         {
@@ -1299,10 +1451,10 @@ namespace
                         }
                         dto.detail.tools.capabilities = std::move(capsJoined);
 
-                        // Candidate input codes for learning (exclude local anchored port)
-                        uint16_t const anchored = (dto.slotIndex == snapshot.selectedMonitor)
-                            ? snapshot.selectedAnchoredInputCode
-                            : 0u;
+                        // Candidate input codes for learning (exclude this monitor's local anchored port)
+                        uint16_t const anchored = monDetail
+                            ? monDetail->anchoredLocalInputCode
+                            : ((dto.slotIndex == snapshot.selectedMonitor) ? snapshot.selectedAnchoredInputCode : 0u);
                         constexpr uint16_t kCandidates[] = { 0x0Fu, 0x10u, 0x11u, 0x12u, 0x19u, 0x1Bu, 0xD0u };
                         for (uint16_t code : kCandidates)
                         {
@@ -1318,6 +1470,19 @@ namespace
                     if (!toolFeedback_.empty() && dto.detail.tools.feedback.empty())
                     {
                         dto.detail.tools.feedback = toolFeedback_;
+                    }
+                }
+
+                // Overlay user port-host overrides (0=Win, 1=Mac, -1=cleared) for both smart and DDC displays
+                std::string const overrideKey = !stableKeyUtf8.empty() ? stableKeyUtf8 : dto.stableId;
+                if (auto ovIt = portHostOverrides.find(overrideKey); ovIt != portHostOverrides.end())
+                {
+                    for (auto& port : dto.ports)
+                    {
+                        if (auto pIt = ovIt->second.find(port.code); pIt != ovIt->second.end())
+                        {
+                            port.host = pIt->second;
+                        }
                     }
                 }
             }
@@ -1512,7 +1677,9 @@ namespace
                 if (rd.displayName.empty()) rd.displayName = Util::WideToUtf8(snapshot.selectedName);
                 rd.peerHostName = Util::WideToUtf8(snapshot.peerHostName);
                 rd.canPullBack = snapshot.canRelayPullBackToLocal;
-                rd.canPushToPeer = false;
+                rd.canPushToPeer = snapshot.selectedHasPeerDdcMatch
+                    && snapshot.selectedPeerAnchoredInputCode != 0u
+                    && !snapshot.selectedSoftDisconnected;
                 collabIn.relay.push_back(std::move(rd));
             }
 
@@ -1541,17 +1708,28 @@ namespace
             collabIn.clipboardAndSharing.armedItemCount = static_cast<uint32_t>((std::max)(0, snapshot.remoteFileItemCount));
             collabIn.clipboardAndSharing.defaultDirectoryDisplay = Util::WideToUtf8(Config::DefaultPasteDirectory());
 
-            clipHistoryStore_.SyncOwner(collabIn.peerOwnerId, snapshot.clipboardSyncEnabled);
-            for (auto const& h : clipHistoryStore_.Summaries())
+            for (auto const& h : state->GetClipboardHistorySummaries())
             {
                 ClipboardHistorySummaryInput ci{};
                 ci.historyId = h.id;
                 ci.isImage = h.isImage;
                 ci.textPreview = h.textPreview;
                 ci.peerName = h.peerName;
+                ci.timeLabel = FormatLocalTimeHHMM(h.receivedEpochSec);
                 collabIn.clipboardAndSharing.clipboardHistory.push_back(std::move(ci));
             }
 
+            if (transferHistoryOwnerId_ != collabIn.peerOwnerId || !snapshot.clipboardSyncEnabled)
+            {
+                transferHistoryOwnerId_ = collabIn.peerOwnerId;
+                finishedTransfers_.clear();
+            }
+
+            auto const nowEpochSec = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count());
+            std::string const activePeerNameUtf8 = Util::WideToUtf8(snapshot.peerHostName);
+            std::unordered_set<std::string> activeTransferIds;
             transferPathsById_.clear();
             int const trCount = (std::min)(snapshot.transferCount, MaxTransferSlots);
             for (int i = 0; i < trCount; ++i)
@@ -1581,9 +1759,52 @@ namespace
                 {
                     ft.fallbackPathSummary = Util::WideToUtf8(TransferHud::FormatFallbackPathSummaryW(s.destDir));
                 }
+                ft.peerName = activePeerNameUtf8;
                 ft.canReveal = (s.firstPath[0] != L'\0' || s.destDir[0] != L'\0');
-                transferPathsById_[ft.transferId] = { std::wstring(s.firstPath), std::wstring(s.destDir) };
-                collabIn.clipboardAndSharing.transfers.push_back(std::move(ft));
+                std::wstring firstPathW(s.firstPath);
+                std::wstring destDirW(s.destDir);
+
+                bool const isTerminal = (s.phase == 2 || s.phase == 3 || s.phase == 4);
+                if (isTerminal)
+                {
+                    auto archIt = std::find_if(finishedTransfers_.begin(), finishedTransfers_.end(),
+                        [&](ArchivedTransferEntry const& e) { return e.input.transferId == ft.transferId; });
+                    if (archIt != finishedTransfers_.end())
+                    {
+                        std::string existingTime = archIt->input.timeLabel;
+                        archIt->input = ft;
+                        archIt->input.timeLabel = !existingTime.empty() ? existingTime : FormatLocalTimeHHMM(nowEpochSec);
+                        if (!firstPathW.empty() || !destDirW.empty())
+                        {
+                            archIt->firstPath = std::move(firstPathW);
+                            archIt->destDir = std::move(destDirW);
+                        }
+                    }
+                    else
+                    {
+                        ft.timeLabel = FormatLocalTimeHHMM(nowEpochSec);
+                        finishedTransfers_.insert(
+                            finishedTransfers_.begin(),
+                            ArchivedTransferEntry{ std::move(ft), std::move(firstPathW), std::move(destDirW) });
+                        if (finishedTransfers_.size() > kMaxFinishedTransferHistory)
+                        {
+                            finishedTransfers_.resize(kMaxFinishedTransferHistory);
+                        }
+                    }
+                }
+                else
+                {
+                    activeTransferIds.insert(ft.transferId);
+                    transferPathsById_[ft.transferId] = { std::move(firstPathW), std::move(destDirW) };
+                    collabIn.clipboardAndSharing.transfers.push_back(std::move(ft));
+                }
+            }
+
+            for (auto const& arch : finishedTransfers_)
+            {
+                if (activeTransferIds.contains(arch.input.transferId)) continue;
+                transferPathsById_[arch.input.transferId] = { arch.firstPath, arch.destDir };
+                collabIn.clipboardAndSharing.transfers.push_back(arch.input);
             }
 
             outCollaboration = collabCtrl_.BuildState(collabIn, gpuiBridge_.IdTable());
@@ -1618,7 +1839,6 @@ namespace
 
             std::string const focusedOutId = BoundedAsciiString(snapshot.audioFocusedOutputId);
             int const oCount = (std::min)(snapshot.audioOutputCount, MaxAudioOutputs);
-            int routedOutputCount = 0;
             bool masterSet = false;
             for (int i = 0; i < oCount; ++i)
             {
@@ -1646,7 +1866,6 @@ namespace
                         oi.effectiveVolumeByHostId.emplace_back(slotHostIds[static_cast<size_t>(h)], eff);
                     }
                 }
-                if (!oi.routedHostIds.empty()) ++routedOutputCount;
 
                 if (os.online && (!masterSet || oi.focused || os.isDefaultSystemOutput))
                 {
@@ -1676,18 +1895,15 @@ namespace
                 audioIn.inputs.push_back(std::move(mi));
             }
 
+            auto const audioSync = state->GetAudioSyncTelemetry();
             AudioSyncInput syncIn{};
-            bool const audioRustV3 =
-                (AudioMixer::ResolveAudioEngineBackendFromEnv() == AudioMixer::AudioEngineBackend::RustSyncV3);
-            syncIn.backend = audioRustV3 ? "rustSyncV3" : "legacy";
-            syncIn.mode = (routedOutputCount >= 2 || (snapshot.peerControlConnected && routedOutputCount >= 1))
-                ? "sync"
-                : (routedOutputCount == 1 ? "solo" : "bypass");
-            syncIn.codec = (snapshot.peerControlConnected && routedOutputCount >= 1) ? "pcm16" : "idle";
-            syncIn.secure = snapshot.peerControlConnected;
-            syncIn.clockSynced = snapshot.peerControlConnected && snapshot.peerRttMs >= 0;
-            syncIn.clockOffsetUs = 0;
-            syncIn.syncErrorUs = 0;
+            syncIn.backend = audioSync.backend;
+            syncIn.mode = audioSync.mode;
+            syncIn.codec = audioSync.codec;
+            syncIn.secure = audioSync.secure;
+            syncIn.clockSynced = audioSync.clockSynced;
+            syncIn.clockOffsetUs = audioSync.clockOffsetUs;
+            syncIn.syncErrorUs = audioSync.syncErrorUs;
             syncIn.calibration = audioCalibrationStatus_;
             audioIn.sync = std::move(syncIn);
 
@@ -1703,8 +1919,10 @@ namespace
             auto const regStatus = hotkeys.RegistrationStatus();
             auto const upBinding = hkCfg.Binding(Hotkeys::HotkeyAction::BrightnessUp);
             auto const downBinding = hkCfg.Binding(Hotkeys::HotkeyAction::BrightnessDown);
+            bool const hasAnyBrightnessBinding = upBinding.has_value() || downBinding.has_value();
             prefsIn.brightnessEnabled = brightnessKeysEnabled_;
             prefsIn.brightnessHookActive = brightnessKeysEnabled_ && hotkeys.IsRunning()
+                && hasAnyBrightnessBinding
                 && (!upBinding.has_value() || regStatus[Hotkeys::HotkeyActionIndex(Hotkeys::HotkeyAction::BrightnessUp)])
                 && (!downBinding.has_value() || regStatus[Hotkeys::HotkeyActionIndex(Hotkeys::HotkeyAction::BrightnessDown)]);
             prefsIn.brightnessUpKey = upBinding ? upBinding->DisplayStringUtf8() : std::string{};
@@ -1742,17 +1960,16 @@ namespace
             prefsIn.feedback = prefsFeedback_;
             prefsIn.update = updateState_;
 
+            auto const engDiag = state->GetEngineDiagnostics();
             EngineDiagnosticsInput eng{};
-            eng.coreAbiVersion = md_core_abi_version();
-            eng.audioRustV3 = audioRustV3;
-            eng.kvmRustV3 = state->KvmEngineV3Enabled();
-            eng.transferRustV3 = true;
-            eng.transferProtocolV3 = snapshot.peerControlConnected;
-            eng.kvmPollingHz = static_cast<uint32_t>((std::max)(0, snapshot.kvmPollingRateHz));
-            eng.peerConnected = snapshot.peerControlConnected;
-            eng.peerRttUs = (snapshot.peerControlConnected && snapshot.peerRttMs >= 0)
-                ? (snapshot.peerRttMs * 1000)
-                : -1;
+            eng.coreAbiVersion = engDiag.coreAbiVersion;
+            eng.audioRustV3 = engDiag.audioRustV3;
+            eng.kvmRustV3 = engDiag.kvmRustV3;
+            eng.transferRustV3 = engDiag.transferRustV3;
+            eng.transferProtocolV3 = engDiag.transferProtocolV3;
+            eng.kvmPollingHz = engDiag.kvmPollingHz;
+            eng.peerConnected = engDiag.peerConnected;
+            eng.peerRttUs = engDiag.peerRttUs;
             prefsIn.engine = eng;
 
             (void)prefsCtrl_.BuildState(prefsIn, gpuiBridge_.IdTable());
@@ -1828,9 +2045,18 @@ namespace
                 {
                     if (monitorSlot < 0 || monitorSlot >= MaxMonitors) return false;
                     app.SelectMonitor(monitorSlot);
-                    host.CommandFromUi(
-                        isSmart ? Command::SwitchSource : Command::SwitchDdcInput,
-                        static_cast<LPARAM>(portCode));
+                    if (app.SyncInputSwitch())
+                    {
+                        host.CommandFromUi(
+                            Command::SwitchAllDisplaysInput,
+                            static_cast<LPARAM>(portCode));
+                    }
+                    else
+                    {
+                        host.CommandFromUi(
+                            isSmart ? Command::SwitchSource : Command::SwitchDdcInput,
+                            static_cast<LPARAM>(portCode));
+                    }
                     return true;
                 }
 
@@ -1978,7 +2204,12 @@ namespace
                         CollabAdapter(TrayHost& h, AppState& a, TrayProtocol::Snapshot s)
                             : host(h), app(a), snap(std::move(s)) {}
 
-                        bool ScanPeers() override { app.ScanPeersNow(); return true; }
+                        bool ScanPeers() override
+                        {
+                            app.RefreshSystemPermissionsAsync();
+                            app.ScanPeersNow();
+                            return true;
+                        }
                         bool ConnectManualIp(std::string_view ip) override
                         {
                             std::string trimmed = TrimUtf8(ip);
@@ -1987,7 +2218,7 @@ namespace
                             return true;
                         }
                         bool AllowFirewallRules() override { app.AllowFirewallRules(); return true; }
-                        bool ClearClipboardHistory() override { host.clipHistoryStore_.Clear(); return true; }
+                        bool ClearClipboardHistory() override { app.ClearClipboardHistory(); return true; }
                         bool ConnectNearbyPeer(std::string_view hostId) override
                         {
                             int const n = (std::min)(snap.peerDiscoveredCount, MaxPeerDiscoveredHosts);
@@ -2038,7 +2269,15 @@ namespace
                             return false;
                         }
                         bool PullRelayDisplay(std::string_view) override { app.RelayDdcBackToLocal(-1); return true; }
-                        bool PushRelayDisplay(std::string_view) override { return false; }
+                        bool PushRelayDisplay(std::string_view) override
+                        {
+                            if (!snap.selectedHasPeerDdcMatch || snap.selectedPeerAnchoredInputCode == 0u)
+                            {
+                                return false;
+                            }
+                            app.SwitchDdcInput(DdcProtocol::DdcInputPortSpec::Standard(snap.selectedPeerAnchoredInputCode));
+                            return true;
+                        }
                         bool ToggleKvmCrossing() override { app.ToggleKvmCrossing(); return true; }
                         bool LockKvmCursor() override
                         {
@@ -2088,7 +2327,12 @@ namespace
                             else app.SetInputServiceEnabled(true);
                             return true;
                         }
-                        bool RefreshInputService() override { app.Refresh(); return true; }
+                        bool RefreshInputService() override
+                        {
+                            app.RefreshSystemPermissionsAsync();
+                            app.Refresh();
+                            return true;
+                        }
                         bool ToggleClipboardSync() override
                         {
                             app.SetClipboardSyncEnabled(!snap.clipboardSyncEnabled);
@@ -2111,9 +2355,7 @@ namespace
                         }
                         bool CopyClipboardHistory(uint32_t historyId) override
                         {
-                            auto payload = host.clipHistoryStore_.FindPayload(historyId);
-                            if (!payload || payload->isImage || payload->utf8Text.empty()) return false;
-                            return WriteUtf8ToSystemClipboard(payload->utf8Text);
+                            return app.CopyClipboardHistoryEntry(historyId);
                         }
                         static uint32_t ParseSlotId(std::string_view transferId) noexcept
                         {
@@ -2143,6 +2385,11 @@ namespace
                         }
                         bool DismissTransfer(std::string_view transferId) override
                         {
+                            host.finishedTransfers_.erase(
+                                std::remove_if(host.finishedTransfers_.begin(), host.finishedTransfers_.end(),
+                                    [&](ArchivedTransferEntry const& e) { return e.input.transferId == transferId; }),
+                                host.finishedTransfers_.end());
+                            host.transferPathsById_.erase(std::string(transferId));
                             app.DismissTransferCapsule(ParseSlotId(transferId));
                             return true;
                         }
@@ -2202,17 +2449,22 @@ namespace
                             app.RescanVirtualMic();
                             return true;
                         }
-                        bool StartAcousticChirpCalibration(std::optional<std::string>) override
+                        bool StartAcousticChirpCalibration(std::optional<std::string> outputGlobalId) override
                         {
+                            std::string const target = outputGlobalId.value_or(std::string{});
+                            if (!app.StartAcousticChirpCalibration(target))
+                            {
+                                host.audioCalibrationStatus_ = "failed";
+                                host.QueuePublish();
+                                return false;
+                            }
                             host.audioCalibrationStatus_ = "running";
+                            host.audioCalibrationStartedAt_ = GetTickCount64();
+                            if (host.tray.Window())
+                            {
+                                SetTimer(host.tray.Window(), AudioCalibrateTimer, 150, nullptr);
+                            }
                             host.QueuePublish();
-                            std::thread([queue = host.callbacks, &host = this->host]() {
-                                Sleep(600);
-                                queue->Post([&host]() {
-                                    host.audioCalibrationStatus_ = "ok:+0.0ms";
-                                    host.QueuePublish();
-                                });
-                            }).detach();
                             return true;
                         }
                         bool DisconnectAllOutputRoutes(std::string const& outputGlobalId) override
@@ -2307,6 +2559,7 @@ namespace
                         bool RefreshSystemStatus() override
                         {
                             host.RefreshBluetoothRadioAsync();
+                            app.RefreshSystemPermissionsAsync();
                             app.Refresh();
                             return true;
                         }
@@ -2361,19 +2614,65 @@ namespace
                         bool RecordBrightnessHotkey(bool isUp, std::string_view capturedSpec) override
                         {
                             uint32_t win32Mods = 0u, vk = 0u;
-                            if (!ParseHotkeySpec(capturedSpec, win32Mods, vk)) return false;
+                            if (!ParseHotkeySpec(capturedSpec, win32Mods, vk))
+                            {
+                                host.prefsFeedback_ = "快捷键格式无效";
+                                return false;
+                            }
                             auto binding = Hotkeys::HotkeyBinding::MakeValid(vk, win32Mods);
-                            if (!binding) return false;
-                            auto cfg = app.HotkeyConfig();
+                            if (!binding)
+                            {
+                                host.prefsFeedback_ = "不支持的快捷键组合";
+                                return false;
+                            }
+                            if (IsOsReservedBrightnessHotkey(win32Mods, vk))
+                            {
+                                host.prefsFeedback_ = "该快捷键为系统保留组合，请选择其他快捷键";
+                                return false;
+                            }
+                            auto const kvmCfg = Config::LoadSoftKvmConfig();
+                            if (Win32ModsToSoftKvmMods(win32Mods) == kvmCfg.toggleModMask
+                                && static_cast<uint16_t>(vk) == kvmCfg.toggleVk)
+                            {
+                                host.prefsFeedback_ = "与跨屏切换快捷键冲突，请选择其他快捷键";
+                                return false;
+                            }
+
+                            auto const prevCfg = app.HotkeyConfig();
+                            bool const prevEnabled = host.brightnessKeysEnabled_;
+                            auto cfg = prevCfg;
                             auto const action = isUp
                                 ? Hotkeys::HotkeyAction::BrightnessUp
                                 : Hotkeys::HotkeyAction::BrightnessDown;
-                            if (!cfg.SetBinding(action, binding)) return false;
-                            if (!Config::SaveHotkeys(cfg)) return false;
+                            if (!cfg.SetBinding(action, binding))
+                            {
+                                host.prefsFeedback_ = "与已有亮度快捷键冲突";
+                                return false;
+                            }
+                            if (!Config::SaveHotkeys(cfg))
+                            {
+                                host.prefsFeedback_ = "保存快捷键配置失败";
+                                return false;
+                            }
                             host.brightnessKeysEnabled_ = true;
                             WriteRegBool(kPrefBrightnessEnabledVal, true);
+                            app.SetSoftKvmHotkeySuspended(false);
+                            (void)host.hotkeys.Resume();
                             app.ReloadHotkeyConfig();
                             host.ApplyActiveHotkeys();
+
+                            auto const reg = host.hotkeys.RegistrationStatus();
+                            if (host.hotkeys.IsRunning() && !reg[Hotkeys::HotkeyActionIndex(action)])
+                            {
+                                Config::SaveHotkeys(prevCfg);
+                                host.brightnessKeysEnabled_ = prevEnabled;
+                                WriteRegBool(kPrefBrightnessEnabledVal, prevEnabled);
+                                app.ReloadHotkeyConfig();
+                                host.ApplyActiveHotkeys();
+                                host.prefsFeedback_ = "快捷键已被其他应用占用，已恢复原绑定";
+                                return false;
+                            }
+                            host.prefsFeedback_.clear();
                             return true;
                         }
                         bool ClearBrightnessHotkey(bool isUp) override
@@ -2458,7 +2757,7 @@ namespace
                         }
                         bool CancelUpdateDownload() override
                         {
-                            host.updateCancelFlag_.store(true);
+                            if (host.updateCancelFlag_) host.updateCancelFlag_->store(true);
                             return true;
                         }
                         bool PreviewHud() override
@@ -2468,21 +2767,10 @@ namespace
                         }
                         bool PreviewNotice() override
                         {
-                            if (host.prefsCtrl_.NotifyBanner(
-                                    0u,
-                                    "文件传输完成",
-                                    "这是 MiDisplay 通知横幅预览",
-                                    6u,
-                                    0u,
-                                    UptimeSec(),
-                                    false,
-                                    false,
-                                    true,
-                                    true))
-                            {
-                                host.QueuePublish();
-                                host.Show(View::Notice);
-                            }
+                            if (host.tray.Window()) KillTimer(host.tray.Window(), NoticeAutoHideTimer);
+                            host.prefsCtrl_.DismissBanner();
+                            host.QueuePublish();
+                            host.Show(View::Notice);
                             return true;
                         }
                     };
@@ -2535,12 +2823,15 @@ namespace
             if (cmd.op == "restart")
             {
                 toolFeedback_ = "正在重启 ADB 服务…";
-                std::thread([queue = callbacks, this]() {
+                auto weak = weak_from_this();
+                std::thread([queue = callbacks, weak]() {
                     Adb::RestartServer();
-                    queue->Post([this]() {
-                        toolFeedback_ = "ADB 服务已重启";
-                        if (state) state->Refresh();
-                        QueuePublish();
+                    queue->Post([weak]() {
+                        auto self = weak.lock();
+                        if (!self) return;
+                        self->toolFeedback_ = "ADB 服务已重启";
+                        if (self->state) self->state->Refresh();
+                        self->QueuePublish();
                     });
                 }).detach();
                 return "ok";
@@ -2551,32 +2842,35 @@ namespace
                 lanScanning_ = true;
                 toolFeedback_ = "正在扫描局域网显示器…";
                 QueuePublish();
-                std::thread([queue = callbacks, this]() {
+                auto weak = weak_from_this();
+                std::thread([queue = callbacks, weak]() {
                     auto foundW = LanScanner::ScanAdbMonitors();
                     std::vector<std::string> foundUtf8;
                     foundUtf8.reserve(foundW.size());
                     for (auto const& w : foundW) foundUtf8.push_back(Util::WideToUtf8(w));
-                    queue->Post([this, found = std::move(foundUtf8)]() {
-                        lanScanning_ = false;
-                        RefreshCachedPhysicalDisplays();
+                    queue->Post([weak, found = std::move(foundUtf8)]() {
+                        auto self = weak.lock();
+                        if (!self) return;
+                        self->lanScanning_ = false;
+                        self->RefreshCachedPhysicalDisplays();
                         auto prev = Config::LoadMonitors();
                         auto rec = ScreenIpBinding::ReconcileDiscoveredIps(
                             found,
-                            cachedDisplays_,
+                            self->cachedDisplays_,
                             ToBindableProfiles(prev),
-                            unassignedDiscoveredIps_,
-                            explicitlyUnboundIps_,
+                            self->unassignedDiscoveredIps_,
+                            self->explicitlyUnboundIps_,
                             &Config::GenerateId);
-                        unassignedDiscoveredIps_ = std::move(rec.unassignedIps);
+                        self->unassignedDiscoveredIps_ = std::move(rec.unassignedIps);
                         if (rec.changed)
                         {
                             Config::SaveMonitors(FromBindableProfiles(rec.profiles, prev));
-                            if (state) state->DeviceChanged();
+                            if (self->state) self->state->DeviceChanged();
                         }
-                        toolFeedback_ = found.empty()
+                        self->toolFeedback_ = found.empty()
                             ? "未发现局域网 ADB 显示器"
                             : ("发现 " + std::to_string(found.size()) + " 台设备");
-                        QueuePublish();
+                        self->QueuePublish();
                     });
                 }).detach();
                 return "ok";
@@ -2650,12 +2944,68 @@ namespace
 
             if (cmd.op == "mac" || cmd.op == "win" || cmd.op == "auto")
             {
+                std::string const overrideKey = !stableKeyW.empty()
+                    ? Util::WideToUtf8(stableKeyW)
+                    : target->stableId;
+                if (overrideKey.empty()) return "denied";
+
+                auto overrides = Config::LoadPortHostOverrides();
+                if (cmd.op == "auto")
+                {
+                    overrides.erase(overrideKey);
+                    Config::SavePortHostOverrides(overrides);
+                }
+                else
+                {
+                    int const desiredHost = (cmd.op == "mac") ? 1 : 0;
+                    int prevHost = -1;
+                    const auto* bound = gpuiBridge_.FindByKey(target->key);
+                    if (bound)
+                    {
+                        for (auto const& p : bound->dto.ports)
+                        {
+                            if (p.code == cmd.value)
+                            {
+                                prevHost = p.host;
+                                break;
+                            }
+                        }
+                    }
+                    auto& portMap = overrides[overrideKey];
+                    if (bound && prevHost != desiredHost)
+                    {
+                        for (auto const& p : bound->dto.ports)
+                        {
+                            if (p.code != cmd.value && p.host == desiredHost)
+                            {
+                                // 自动互换冲突端口的归属标记；若当前端口原本未分配，则清空冲突端口标记
+                                portMap[p.code] = (prevHost == 0 || prevHost == 1) ? prevHost : -1;
+                            }
+                        }
+                    }
+                    portMap[cmd.value] = desiredHost;
+                    Config::SavePortHostOverrides(overrides);
+                }
+
                 if (!target->smart && !stableKeyW.empty())
                 {
                     auto pref = Config::LoadExternalDisplayPref(stableKeyW);
                     pref.displayKey = Util::WideToUtf8(stableKeyW);
-                    if (cmd.op == "win") pref.anchoredLocalInputCode = static_cast<uint16_t>(cmd.value & 0xFFFFu);
-                    else if (cmd.op == "auto") pref.anchoredLocalInputCode.reset();
+                    uint16_t const code16 = static_cast<uint16_t>(cmd.value & 0xFFFFu);
+                    if (cmd.op == "win")
+                    {
+                        pref.anchoredLocalInputCode = code16;
+                    }
+                    else if (cmd.op == "auto")
+                    {
+                        pref.anchoredLocalInputCode.reset();
+                    }
+                    else if (cmd.op == "mac"
+                        && pref.anchoredLocalInputCode.has_value()
+                        && *pref.anchoredLocalInputCode == code16)
+                    {
+                        pref.anchoredLocalInputCode.reset();
+                    }
                     Config::UpsertExternalDisplayPref(pref);
                     state->ReloadExternalDisplayPrefs();
                     return "ok";
@@ -2667,8 +3017,20 @@ namespace
                     {
                         if (m.id == target->monitorId)
                         {
-                            if (cmd.op == "win") m.lastKnownLocalPort = static_cast<int>(cmd.value);
-                            else if (cmd.op == "auto") m.lastKnownLocalPort.reset();
+                            if (cmd.op == "win")
+                            {
+                                m.lastKnownLocalPort = static_cast<int>(cmd.value);
+                            }
+                            else if (cmd.op == "auto")
+                            {
+                                m.lastKnownLocalPort.reset();
+                            }
+                            else if (cmd.op == "mac"
+                                && m.lastKnownLocalPort.has_value()
+                                && *m.lastKnownLocalPort == static_cast<int>(cmd.value))
+                            {
+                                m.lastKnownLocalPort.reset();
+                            }
                             break;
                         }
                     }
@@ -2676,7 +3038,8 @@ namespace
                     state->Refresh();
                     return "ok";
                 }
-                return "denied";
+                QueuePublish();
+                return "ok";
             }
 
             // DDC tools ops
@@ -2818,15 +3181,42 @@ namespace
             if (cmd.op == "profileName")
             {
                 std::string nextName = TrimUtf8(cmd.text);
-                if (nextName.empty()) return "denied";
+                if (nextName.empty()
+                    || CountUtf8CodePoints(nextName) > 16u
+                    || ContainsForbiddenDisplayNameChar(nextName))
+                {
+                    return "denied";
+                }
+                for (auto const& d : gpuiBridge_.Displays())
+                {
+                    if (d.key != target->key && d.dto.online && d.dto.name == nextName)
+                    {
+                        return "denied";
+                    }
+                }
+                std::string const stableKeyUtf8 = Util::WideToUtf8(stableKeyW);
+                std::string const aliasKey = target->builtin
+                    ? std::string("builtin")
+                    : (!stableKeyUtf8.empty() ? stableKeyUtf8 : target->stableId);
+
                 if (auto* prof = findProfile())
                 {
                     prof->name = Util::Utf8ToWide(nextName);
                     Config::SaveMonitors(monitors);
+                    auto aliases = Config::LoadDisplayAliases();
+                    if (aliases.erase(aliasKey) > 0u)
+                    {
+                        Config::SaveDisplayAliases(aliases);
+                    }
                     state->DeviceChanged();
                     return "ok";
                 }
-                return "denied";
+                if (aliasKey.empty()) return "denied";
+                auto aliases = Config::LoadDisplayAliases();
+                aliases[aliasKey] = nextName;
+                if (!Config::SaveDisplayAliases(aliases)) return "denied";
+                QueuePublish();
+                return "ok";
             }
             if (cmd.op == "forget")
             {
@@ -2902,20 +3292,23 @@ namespace
                 if (!addr) return "denied";
                 toolFeedback_ = "正在测试 ADB 连接…";
                 QueuePublish();
-                std::thread([queue = callbacks, this, a = *addr]() {
+                auto weak = weak_from_this();
+                std::thread([queue = callbacks, weak, a = *addr]() {
                     auto res = Adb::Probe(a);
-                    queue->Post([this, res]() {
+                    queue->Post([weak, res]() {
+                        auto self = weak.lock();
+                        if (!self) return;
                         if (res.online)
                         {
-                            toolFeedback_ = "ADB 连接正常"
+                            self->toolFeedback_ = "ADB 连接正常"
                                 + (res.latencyMs ? (" · " + std::to_string(*res.latencyMs) + " ms") : std::string{});
                         }
                         else
                         {
                             std::string err = Util::WideToUtf8(res.errorDetail);
-                            toolFeedback_ = err.empty() ? "ADB 连接失败" : ("ADB 连接失败：" + err);
+                            self->toolFeedback_ = err.empty() ? "ADB 连接失败" : ("ADB 连接失败：" + err);
                         }
-                        QueuePublish();
+                        self->QueuePublish();
                     });
                 }).detach();
                 return "ok";
@@ -2989,12 +3382,31 @@ namespace
                 {
                     auto it = bleDeviceByChoiceId_.find(cmd.value);
                     if (it == bleDeviceByChoiceId_.end()) return "denied";
+                    std::string incomingToken = TrimUtf8(cmd.text2);
+                    std::string const existingToken = TrimUtf8(prof->bleToken);
+                    bool const hasValidSavedToken = !existingToken.empty()
+                        && existingToken != BleProtocol::kDefaultBleToken
+                        && BleProtocol::IsValidToken(existingToken);
+                    if (!incomingToken.empty())
+                    {
+                        if (!BleProtocol::IsValidToken(incomingToken))
+                        {
+                            SecureZeroMemory(incomingToken.data(), incomingToken.size());
+                            toolFeedback_ = "蓝牙配对失败：Token 格式无效";
+                            QueuePublish();
+                            return "denied";
+                        }
+                        prof->bleToken = incomingToken;
+                        SecureZeroMemory(incomingToken.data(), incomingToken.size());
+                    }
+                    else if (!hasValidSavedToken)
+                    {
+                        toolFeedback_ = "蓝牙配对失败：请先输入有效的蓝牙配对 Token";
+                        QueuePublish();
+                        return "denied";
+                    }
                     if (it->second.deviceId) prof->bleDeviceId = *it->second.deviceId;
                     prof->bleAddress = it->second.AddressString();
-                    if (!cmd.text2.empty() && BleProtocol::IsValidToken(cmd.text2))
-                    {
-                        prof->bleToken = cmd.text2;
-                    }
                     prof->bleEnabled = true;
                     Config::SaveMonitors(monitors);
                     StopBleDiscovery();
@@ -3007,6 +3419,8 @@ namespace
                 if (!tokenOk)
                 {
                     if (!token.empty()) SecureZeroMemory(token.data(), token.size());
+                    toolFeedback_ = "蓝牙配对失败：Token 为空或格式无效";
+                    QueuePublish();
                     return "denied";
                 }
                 if (auto normId = BleProtocol::NormalizeDeviceId(devId)) prof->bleDeviceId = *normId;
@@ -3030,16 +3444,21 @@ namespace
                 std::string const existingToken = prof->bleToken;
                 toolFeedback_ = "正在部署蓝牙服务…";
                 QueuePublish();
-                std::thread([queue = callbacks, this, a = *addr, monId, existingToken]() {
+                auto weak = weak_from_this();
+                std::thread([queue = callbacks, weak, a = *addr, monId, existingToken]() {
                     auto outcome = BleProvisioner::ProvisionViaAdb(a, existingToken,
-                        [queue, this](std::wstring const& msg) {
-                            queue->Post([this, m = Util::WideToUtf8(msg)]() {
-                                toolFeedback_ = m;
-                                QueuePublish();
+                        [queue, weak](std::wstring const& msg) {
+                            queue->Post([weak, m = Util::WideToUtf8(msg)]() {
+                                auto self = weak.lock();
+                                if (!self) return;
+                                self->toolFeedback_ = m;
+                                self->QueuePublish();
                             });
                         });
-                    queue->Post([this, monId, outcome = std::move(outcome)]() {
-                        bleProvisioningBusy_ = false;
+                    queue->Post([weak, monId, outcome = std::move(outcome)]() {
+                        auto self = weak.lock();
+                        if (!self) return;
+                        self->bleProvisioningBusy_ = false;
                         if (outcome.ok)
                         {
                             auto list = Config::LoadMonitors();
@@ -3054,15 +3473,15 @@ namespace
                                 }
                             }
                             Config::SaveMonitors(list);
-                            toolFeedback_ = "蓝牙服务部署完成";
-                            if (state) state->DeviceChanged();
+                            self->toolFeedback_ = "蓝牙服务部署完成";
+                            if (self->state) self->state->DeviceChanged();
                         }
                         else
                         {
-                            toolFeedback_ = Util::WideToUtf8(outcome.errorMessage);
-                            if (toolFeedback_.empty()) toolFeedback_ = "蓝牙服务部署失败";
+                            self->toolFeedback_ = Util::WideToUtf8(outcome.errorMessage);
+                            if (self->toolFeedback_.empty()) self->toolFeedback_ = "蓝牙服务部署失败";
                         }
-                        QueuePublish();
+                        self->QueuePublish();
                     });
                 }).detach();
                 return "ok";
@@ -3076,32 +3495,35 @@ namespace
             if (PreferencesController::IsUpdateBusy(updateState_.phase)) return;
             updateState_ = UpdateStateInput{ UpdatePhase::Checking, {}, 0.0, {} };
             QueuePublish();
-            std::thread([queue = callbacks, this]() {
+            auto weak = weak_from_this();
+            std::thread([queue = callbacks, weak]() {
                 auto outcome = MiDisplay::Updater::CheckForUpdates(MIDISPLAY_VERSION_STR);
-                queue->Post([this, outcome = std::move(outcome)]() {
+                queue->Post([weak, outcome = std::move(outcome)]() {
+                    auto self = weak.lock();
+                    if (!self) return;
                     if (!outcome.error.ok())
                     {
-                        updateState_.phase = UpdatePhase::Failed;
-                        updateState_.errorMessage = outcome.error.message.empty()
+                        self->updateState_.phase = UpdatePhase::Failed;
+                        self->updateState_.errorMessage = outcome.error.message.empty()
                             ? "检查更新失败"
                             : outcome.error.message;
                     }
                     else if (outcome.result.status == MiDisplay::Updater::UpdateStatus::Available)
                     {
-                        latestRelease_ = outcome.result.release;
-                        updateState_.phase = UpdatePhase::Available;
-                        updateState_.version = outcome.result.release.version.ToString();
-                        updateState_.progress = 0.0;
-                        updateState_.errorMessage.clear();
+                        self->latestRelease_ = outcome.result.release;
+                        self->updateState_.phase = UpdatePhase::Available;
+                        self->updateState_.version = outcome.result.release.version.ToString();
+                        self->updateState_.progress = 0.0;
+                        self->updateState_.errorMessage.clear();
                     }
                     else
                     {
-                        latestRelease_.reset();
-                        updateState_.phase = UpdatePhase::UpToDate;
-                        updateState_.version = MIDISPLAY_VERSION_STR;
-                        updateState_.errorMessage.clear();
+                        self->latestRelease_.reset();
+                        self->updateState_.phase = UpdatePhase::UpToDate;
+                        self->updateState_.version = MIDISPLAY_VERSION_STR;
+                        self->updateState_.errorMessage.clear();
                     }
-                    QueuePublish();
+                    self->QueuePublish();
                 });
             }).detach();
         }
@@ -3109,7 +3531,8 @@ namespace
         void StartUpdateDownloadAndInstall()
         {
             if (!latestRelease_ || PreferencesController::IsUpdateBusy(updateState_.phase)) return;
-            updateCancelFlag_.store(false);
+            auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
+            updateCancelFlag_ = cancelFlag;
             auto release = *latestRelease_;
             updateState_.phase = UpdatePhase::Downloading;
             updateState_.version = release.version.ToString();
@@ -3117,52 +3540,57 @@ namespace
             updateState_.errorMessage.clear();
             QueuePublish();
 
-            std::thread([queue = callbacks, this, release]() {
+            auto weak = weak_from_this();
+            std::thread([queue = callbacks, weak, release, cancelFlag]() {
                 auto dl = MiDisplay::Updater::DownloadAndVerifyUpdate(
                     release,
-                    updateCancelFlag_,
-                    [queue, this](std::uint64_t done, std::uint64_t total, int pct) {
+                    *cancelFlag,
+                    [queue, weak](std::uint64_t done, std::uint64_t total, int pct) {
                         double frac = (pct >= 0)
                             ? (static_cast<double>(pct) / 100.0)
                             : (total > 0 ? static_cast<double>(done) / static_cast<double>(total) : 0.0);
-                        queue->Post([this, frac]() {
-                            if (updateState_.phase == UpdatePhase::Downloading)
+                        queue->Post([weak, frac]() {
+                            auto self = weak.lock();
+                            if (!self) return;
+                            if (self->updateState_.phase == UpdatePhase::Downloading)
                             {
-                                updateState_.progress = std::clamp(frac, 0.0, 1.0);
-                                QueuePublish();
+                                self->updateState_.progress = std::clamp(frac, 0.0, 1.0);
+                                self->QueuePublish();
                             }
                         });
                     });
-                queue->Post([this, dl = std::move(dl)]() {
+                queue->Post([weak, dl = std::move(dl)]() {
+                    auto self = weak.lock();
+                    if (!self) return;
                     if (!dl.ok())
                     {
                         if (dl.error.code == MiDisplay::Updater::UpdateErrorCode::Cancelled)
                         {
-                            updateState_.phase = UpdatePhase::Available;
-                            updateState_.progress = 0.0;
+                            self->updateState_.phase = UpdatePhase::Available;
+                            self->updateState_.progress = 0.0;
                         }
                         else
                         {
-                            updateState_.phase = UpdatePhase::Failed;
-                            updateState_.errorMessage = dl.error.message.empty()
+                            self->updateState_.phase = UpdatePhase::Failed;
+                            self->updateState_.errorMessage = dl.error.message.empty()
                                 ? "下载或校验失败"
                                 : dl.error.message;
                         }
-                        QueuePublish();
+                        self->QueuePublish();
                         return;
                     }
-                    updateState_.phase = UpdatePhase::Installing;
-                    QueuePublish();
+                    self->updateState_.phase = UpdatePhase::Installing;
+                    self->QueuePublish();
                     auto err = MiDisplay::Updater::LaunchSilentUpgradeAndExit(
                         dl.installerPath,
-                        [this]() {
-                            if (state) state->PrepareForShutdown();
+                        [weak]() {
+                            if (auto s = weak.lock(); s && s->state) s->state->PrepareForShutdown();
                         });
                     if (!err.ok())
                     {
-                        updateState_.phase = UpdatePhase::Failed;
-                        updateState_.errorMessage = err.message.empty() ? "启动安装程序失败" : err.message;
-                        QueuePublish();
+                        self->updateState_.phase = UpdatePhase::Failed;
+                        self->updateState_.errorMessage = err.message.empty() ? "启动安装程序失败" : err.message;
+                        self->QueuePublish();
                     }
                 });
             }).detach();
@@ -3195,8 +3623,16 @@ namespace
             case Command::SetShowPictureControls: state->SetShowPictureControls(value != 0); break;
             case Command::SetShowDisplayCard: state->SetShowDisplayCard(value != 0); break;
             case Command::SetHotkeysSuspended:
-                if (value != 0) hotkeys.Suspend();
-                else LogHotkeyStatus(hotkeys.Resume());
+                if (value != 0)
+                {
+                    hotkeys.Suspend();
+                    if (state) state->SetSoftKvmHotkeySuspended(true);
+                }
+                else
+                {
+                    if (state) state->SetSoftKvmHotkeySuspended(false);
+                    LogHotkeyStatus(hotkeys.Resume());
+                }
                 break;
             case Command::ReloadHotkeys:
                 state->ReloadHotkeyConfig();
@@ -3275,9 +3711,13 @@ namespace
 
         bool SetCapture(bool enabled)
         {
+            auto weak = weak_from_this();
             if (enabled && !keys.Start(
-                [this, queue = callbacks](VolumeKeyAction action) {
-                    queue->Post([this, action] { if (capture) state->HandleVolumeKey(action); });
+                [weak, queue = callbacks](VolumeKeyAction action) {
+                    queue->Post([weak, action] {
+                        auto self = weak.lock();
+                        if (self && self->capture && self->state) self->state->HandleVolumeKey(action);
+                    });
                 },
                 [st = state](POINT pt) {
                     return st ? st->EvaluateVolumeCaptureAtPoint(pt) : AppState::VolumeHookEvalResult{};
@@ -3320,12 +3760,23 @@ namespace
 
         void StartHotkeys()
         {
+            auto weak = weak_from_this();
             GlobalHotkeyCallbacks callbacksTable;
-            callbacksTable.onBrightnessUpDown = [this](bool isRepeat) { state->HandleBrightnessKeyDown(1, isRepeat); };
-            callbacksTable.onBrightnessUpUp = [this] { state->HandleBrightnessKeyUp(1); };
-            callbacksTable.onBrightnessDownDown = [this](bool isRepeat) { state->HandleBrightnessKeyDown(-1, isRepeat); };
-            callbacksTable.onBrightnessDownUp = [this] { state->HandleBrightnessKeyUp(-1); };
-            callbacksTable.onBrightnessHoldPoll = [this](uint64_t elapsedMs) { state->HandleBrightnessHoldPoll(elapsedMs); };
+            callbacksTable.onBrightnessUpDown = [weak](bool isRepeat) {
+                if (auto self = weak.lock(); self && self->state) self->state->HandleBrightnessKeyDown(1, isRepeat);
+            };
+            callbacksTable.onBrightnessUpUp = [weak] {
+                if (auto self = weak.lock(); self && self->state) self->state->HandleBrightnessKeyUp(1);
+            };
+            callbacksTable.onBrightnessDownDown = [weak](bool isRepeat) {
+                if (auto self = weak.lock(); self && self->state) self->state->HandleBrightnessKeyDown(-1, isRepeat);
+            };
+            callbacksTable.onBrightnessDownUp = [weak] {
+                if (auto self = weak.lock(); self && self->state) self->state->HandleBrightnessKeyUp(-1);
+            };
+            callbacksTable.onBrightnessHoldPoll = [weak](uint64_t elapsedMs) {
+                if (auto self = weak.lock(); self && self->state) self->state->HandleBrightnessHoldPoll(elapsedMs);
+            };
             if (!hotkeys.Start(std::move(callbacksTable)))
             {
                 Log::Line(L"Global hotkeys could not start");
@@ -3544,11 +3995,20 @@ namespace
         std::unique_ptr<TransferHud::TransferCapsuleHud> transferCapsule_;
         std::unique_ptr<VolumeHud> nativeHud_;
 
+        struct ArchivedTransferEntry
+        {
+            FileTransferInput input;
+            std::wstring firstPath;
+            std::wstring destDir;
+        };
+        static constexpr size_t kMaxFinishedTransferHistory = 20u;
+
         // Transient host state for tools, dialogs, banners, and updates
         std::vector<SystemDisplay::DisplayInfo> cachedDisplays_;
         std::unordered_map<std::string, PeerProtocol::UnifiedDisplayPlacement> layoutMetaByKey_;
         std::unordered_map<std::string, std::pair<std::wstring, std::wstring>> transferPathsById_;
-        ClipboardAndFileSync::ClipboardHistoryStore clipHistoryStore_;
+        std::string transferHistoryOwnerId_;
+        std::vector<ArchivedTransferEntry> finishedTransfers_;
 
         std::vector<std::string> unassignedDiscoveredIps_;
         std::unordered_set<std::string> explicitlyUnboundIps_;
@@ -3563,6 +4023,7 @@ namespace
         std::string toolFeedback_;
 
         std::string audioCalibrationStatus_{ "idle" };
+        ULONGLONG audioCalibrationStartedAt_{ 0 };
 
         bool brightnessKeysEnabled_{ false };
         bool hudEnabled_{ true };
@@ -3576,7 +4037,7 @@ namespace
 
         UpdateStateInput updateState_{};
         std::optional<MiDisplay::Updater::ReleaseAssetInfo> latestRelease_;
-        std::atomic<bool> updateCancelFlag_{ false };
+        std::shared_ptr<std::atomic<bool>> updateCancelFlag_ = std::make_shared<std::atomic<bool>>(false);
 
         bool lastPeerControlConnected_{ false };
         bool lastCalibrationActive_{ false };
@@ -3624,7 +4085,8 @@ int RunTray()
         MiDisplay::AppLogger::BuildStartupFingerprintHeader(),
         MiDisplay::LogCategory::App);
     Crash::SetEmergencyCleanup(&EmergencyRestoreDisplaysOnCrash);
-    int result = TrayHost().Run();
+    auto host = std::make_shared<TrayHost>();
+    int result = host->Run();
     CloseHandle(instance);
     return result;
 }
