@@ -625,7 +625,8 @@ void TestSerializeArrangementSectionMatchesRustSchema()
     assert(StrictJsonValidator(json).Validate());
     assert(json.find(R"("tiles":[)") != std::string::npos);
     assert(json.find(R"("host":0,"x":-600,"y":30,"w":600,"h":338)") != std::string::npos);
-    assert(json.find(R"("name":"Mac \"Pro\"\nStudio","host":1,"x":0,"y":0,"w":1,"h":1)") != std::string::npos);
+    const std::string_view expectedMacTile = R"("name":"Mac \"Pro\"\nStudio","host":1,"x":0,"y":0,"w":1,"h":1)";
+    assert(json.find(expectedMacTile) != std::string::npos);
     assert(json.find(R"("warp":true,"recommended":true,"active":false,"initiator":false,"available":true,"undo":false)") != std::string::npos);
 
     // Invalid incoming layout clears tiles and forces available=false
