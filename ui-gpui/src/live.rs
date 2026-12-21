@@ -6,6 +6,7 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 mod management;
+mod tools;
 pub(crate) use management::options;
 const LOCAL: usize = if cfg!(target_os = "windows") { 0 } else { 1 };
 use std::{
@@ -87,6 +88,7 @@ pub struct State {
     pending: HashMap<u32, Request>,
     queued: HashMap<u32, u64>,
     confirm: Option<Op>,
+    tools: Option<u32>,
     options: Option<(u32, Option<u32>)>,
     error: &'static str,
 }
@@ -176,6 +178,9 @@ impl State {
             };
         }
         self.snapshot = s;
+        if let Some(k) = self.tools {
+            self.tools = self.editor_target(k);
+        }
         if !self
             .screen(self.selected)
             .is_some_and(|s| !self.remote || s.attached(true))
@@ -252,7 +257,15 @@ impl State {
             op
         };
         let (key, kind, value) = match op {
+            Op::Setting(k, "tools", _) => {
+                self.options = None;
+                self.confirm = None;
+                self.tools = Some(self.editor_target(k).unwrap_or(0));
+                self.error = "";
+                return;
+            }
             Op::Options(k, port) => {
+                self.tools = None;
                 let id = if k == 0 { self.selected } else { k };
                 if self.screen(id).is_some() {
                     self.options = Some((id, port));
@@ -266,7 +279,7 @@ impl State {
                     self.options = None;
                     return;
                 }
-                if matches!(op, "tools" | "mac" | "win" | "auto" | "identify") {
+                if matches!(op, "mac" | "win" | "auto" | "identify") {
                     self.options = None;
                 }
                 (k, op, v)
@@ -315,7 +328,17 @@ impl State {
             Op::Cancel => {
                 self.options = None;
                 self.confirm = None;
-                return;
+                if self.tools.take().is_some()
+                    && self
+                        .snapshot
+                        .displays
+                        .iter()
+                        .any(|s| s.detail.tools.searching)
+                {
+                    (0, "endDiscovery", 0)
+                } else {
+                    return;
+                }
             }
             Op::Sync | Op::Confirm => return,
             Op::Timeout(k, id) => {

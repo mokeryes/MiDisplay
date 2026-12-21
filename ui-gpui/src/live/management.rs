@@ -4,8 +4,10 @@ use super::*;
 pub(super) struct Detail {
     pub kind: String,
     main: bool,
-    smart: bool,
-    ddc: bool,
+    pub(super) smart: bool,
+    #[serde(default)]
+    pub(super) tools: tools::Tools,
+    pub(super) ddc: bool,
     connected: bool,
     pub status: String,
     picture: i32,
@@ -102,7 +104,7 @@ impl Kit {
             .text_color(self.sub),
         )
     }
-    fn option_row(&self, title: &str, body: impl IntoElement) -> Div {
+    pub(super) fn option_row(&self, title: &str, body: impl IntoElement) -> Div {
         self.item(50., true)
             .child(txt(title.to_owned(), 14.))
             .child(div().flex_1())
@@ -253,6 +255,9 @@ impl Kit {
 
 pub(crate) fn options(k: &Kit) -> Option<Div> {
     with(|l| {
+        if let Some(key) = l.tools {
+            return Some(tools::editor(k, l, key));
+        }
         let (key, port) = l.options?;
         let s = l.screen(key)?;
         Some(

@@ -15,7 +15,7 @@ sources=(macos/Sources/{Core,App}/**/*.swift)
 sources=(${sources:#*/MonitorSwitchApp.swift})
 flags=(-swift-version 5 -target arm64-apple-macos13.0 "${sdk[@]}" -DGPUI_G3 -I third_party/webrtc_aec3/include -import-objc-header ui-gpui/probe.h)
 if [[ "${1:-}" != --link ]];then
-  swiftc -Onone -whole-module-optimization -emit-object -module-name MiDisplayG4 "${flags[@]}" "${sources[@]}" ui-gpui/macos/{Displays,Management,main}.swift -o build/g4/host.o
+  swiftc -Onone -whole-module-optimization -emit-object -module-name MiDisplayG4 "${flags[@]}" "${sources[@]}" ui-gpui/macos/{Displays,Management,Tools,main}.swift -o build/g4/host.o
 fi
 [[ "${1:-}" != --host ]] || exit 0
 codesign --verify --deep --strict "$base"
@@ -28,6 +28,7 @@ codesign -d --extract-certificates="$tmp/cert" "$base" 2>/dev/null
 identity=$(shasum -a 1 "$tmp/cert0" | awk '{print $1}')
 app="$tmp/MiDisplay.app"
 ditto "$base" "$app"
+if [[ -f android/build/MiDisplayBLE.apk ]]; then cp android/build/MiDisplayBLE.apk "$app/Contents/Resources/"; fi
 bin="$app/Contents/MacOS/MiDisplay"
 rm "$bin"
 cp ui-gpui/assets/AppLogo-Mac.png ui-gpui/assets/fonts/NotoSansSC-400.ttf "$app/Contents/Resources/"

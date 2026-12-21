@@ -212,23 +212,7 @@ struct SettingsView: View {
         return nil
     }
 
-    #if GPUI_G3
-    var connectionTarget: (display: CGDirectDisplayID?, offline: UUID?)? = nil
-    #endif
-
-    @ViewBuilder var body: some View {
-        #if GPUI_G3
-        if let target = connectionTarget {
-            connectionTools(displayID: target.display, offlineID: target.offline)
-        } else {
-            settingsBody
-        }
-        #else
-        settingsBody
-        #endif
-    }
-
-    private var settingsBody: some View {
+    var body: some View {
         ZStack {
             AirBackdrop(showAmbientGlow: false, ignoresSafeArea: true)
 
@@ -341,84 +325,50 @@ struct SettingsView: View {
 
                 localSeamWarpCard
 
-                monitorEditors
+                HStack(alignment: .top, spacing: 14) {
+                    screenSidebarCard
+                        .frame(width: 272)
+
+                    Group {
+                        if let display = selectedExternalDisplay {
+                            detailStack(for: display)
+                        } else if let ddcController = selectedDdcExternalController {
+                            ExternalDisplaySettingsDetailView(
+                                controller: ddcController,
+                                peerMatch: state.peerLink.peerMatch(forDisplayKey: ddcController.displayKey),
+                                peerConnected: state.peerLink.isConnected,
+                                manualDiagonalInches: state.manualDiagonalInches(forDisplayKey: ddcController.displayKey),
+                                onUpdateManualDiagonalInches: { inches in
+                                    state.setManualDiagonalInches(inches, forDisplayKey: ddcController.displayKey)
+                                },
+                                onSwitchInput: { code in
+                                    state.switchExternalDisplayInput(ddcController, to: code)
+                                },
+                                onSwitchInputSpec: { spec in
+                                    state.switchExternalDisplayInput(ddcController, to: spec)
+                                },
+                                onPullBackViaPeer: { match in
+                                    state.pullBackDdcMonitorFromPeer(match)
+                                },
+                                onCopyDiagnosticReport: {
+                                    _ = state.copySanitizedCompatibilityReportToPasteboard()
+                                }
+                            )
+                            .id(ddcController.id)
+                        } else if let offline = selectedOfflineController {
+                            offlineMonitorDetailStack(for: offline)
+                        } else {
+                            noExternalDisplayCard
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                }
             }
             .padding(.horizontal, 20)
             .padding(.bottom, 22)
         }
         .softTopScrollEdge()
     }
-
-    private var monitorEditors: some View {
-        HStack(alignment: .top, spacing: 14) {
-            screenSidebarCard
-                .frame(width: 272)
-
-            Group {
-                if let display = selectedExternalDisplay {
-                    detailStack(for: display)
-                } else if let ddcController = selectedDdcExternalController {
-                    ExternalDisplaySettingsDetailView(
-                        controller: ddcController,
-                        peerMatch: state.peerLink.peerMatch(forDisplayKey: ddcController.displayKey),
-                        peerConnected: state.peerLink.isConnected,
-                        manualDiagonalInches: state.manualDiagonalInches(forDisplayKey: ddcController.displayKey),
-                        onUpdateManualDiagonalInches: { inches in
-                            state.setManualDiagonalInches(inches, forDisplayKey: ddcController.displayKey)
-                        },
-                        onSwitchInput: { code in
-                            state.switchExternalDisplayInput(ddcController, to: code)
-                        },
-                        onSwitchInputSpec: { spec in
-                            state.switchExternalDisplayInput(ddcController, to: spec)
-                        },
-                        onPullBackViaPeer: { match in
-                            state.pullBackDdcMonitorFromPeer(match)
-                        },
-                        onCopyDiagnosticReport: {
-                            _ = state.copySanitizedCompatibilityReportToPasteboard()
-                        }
-                    )
-                    .id(ddcController.id)
-                } else if let offline = selectedOfflineController {
-                    offlineMonitorDetailStack(for: offline)
-                } else {
-                    noExternalDisplayCard
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .topLeading)
-        }
-    }
-
-    #if GPUI_G3
-    // The GPUI window owns navigation. Only host the original transport and
-    // DDC editors here, retaining their drag providers and secure text inputs.
-    private func connectionTools(displayID: CGDirectDisplayID?, offlineID: UUID?) -> some View {
-        ScrollView {
-            monitorEditors.padding(20)
-        }
-        .tint(palette.ink)
-        .onAppear {
-            if let offlineID {
-                selection = .offlineMonitor(offlineID)
-            } else if let displayID {
-                selection = configurableExternalDisplays.contains(where: { $0.id == displayID })
-                    ? .display(displayID) : .ddcDisplay(displayID)
-            }
-            syncDraftsAndSelection(reconcileDiscovered: false)
-            if !configurableExternalDisplays.isEmpty || !state.offlineControllers.isEmpty {
-                state.refreshAdbDevices()
-            }
-        }
-        .onChange(of: state.systemDisplays) { _ in syncDraftsAndSelection(reconcileDiscovered: false) }
-        .onChange(of: mergedDiscoveredAdbAddresses) { _ in reconcileDiscoveredIpsIntoDrafts() }
-        .onChange(of: state.controllers.count) { _ in syncDraftsAndSelection(reconcileDiscovered: false) }
-        .onDisappear {
-            flushUnsavedDrafts()
-            state.stopBleDiscovery()
-        }
-    }
-    #endif
 
     private var localSeamWarpCard: some View {
         let p = palette

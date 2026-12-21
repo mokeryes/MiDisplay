@@ -48,7 +48,7 @@ pub extern "C" fn md_request(code: u32, value: u32) -> bool {
         || code == 17
         || code == 18
         || code == 19
-        || (cfg!(target_os = "macos") && code == 21))
+        || (cfg!(target_os = "macos") && matches!(code, 21 | 22)))
         && TX
             .get()
             .is_some_and(|tx| tx.try_send(Message::Host(code, value)).is_ok())
@@ -310,6 +310,9 @@ pub extern "C" fn md_run(callback: Event) {
                             Message::Host(14, v) => Action::Tab(v as usize),
                             Message::Host(15, _) => Action::Dial,
                             Message::Host(18, v) => Action::Modal(v as usize),
+                            Message::Host(22, _) => {
+                                Action::Device(live::Op::Setting(0, "tools", 0))
+                            }
                             Message::Host(21, _) => Action::Device(live::Op::Options(0, None)),
                             Message::Host(19, v) => Action::Module(v as usize),
                             _ => continue,

@@ -1,33 +1,8 @@
 import AppKit
-import SwiftUI
-
-// Transport credentials and LAN addresses stay inside the native editor.
-@MainActor final class ConnectionEditor: NSObject, NSWindowDelegate {
-  private var window: NSWindow?
-  func open(_ state: AppState, display: CGDirectDisplayID?, offline: UUID?) {
-    window?.close()
-    let editor = SettingsView(state: state, onPaneChange: { _ in }, connectionTarget: (display, offline))
-    let w = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 856, height: 620),
-      styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
-    w.title = "连接与修复"
-    w.isReleasedWhenClosed = false
-    w.minSize = NSSize(width: 780, height: 450)
-    w.contentView = NSHostingView(rootView: editor)
-    w.delegate = self
-    window = w
-    w.center()
-    w.makeKeyAndOrderFront(nil)
-  }
-  func close() { window?.close() }
-  func windowWillClose(_ notification: Notification) {
-    window?.contentView = nil
-    window = nil
-  }
-}
 
 extension DisplaySession {
   struct Detail: Codable, Equatable {
+    var tools = Tools()
     var kind = "display"
     var main = false
     var smart = false
@@ -45,7 +20,7 @@ extension DisplaySession {
     var rebuild = false
     var phase = ""
   }
-  func detail(_ d: SystemDisplayInfo) -> Detail {
+  func detail(_ d: SystemDisplayInfo, _ key: UInt32) -> Detail {
     var x = Detail()
     x.main = d.isMain
     x.sync = state.syncInputSwitchInPanel
@@ -66,6 +41,10 @@ extension DisplaySession {
       x.contrast = c.supportsContrast ? Int(c.contrast.rounded()) : -1
       x.probing = c.isProbing
       x.status = c.isProbing ? "正在检测…" : c.displayName
+    }
+    if x.smart || x.ddc {
+      x.tools = toolData(
+        key, state.resolvedMonitor(for: d.id), state.externalController(forDisplayId: d.id))
     }
     return x
   }
@@ -122,7 +101,9 @@ extension DisplaySession {
           hz: 0,
           mmW: 0, mmH: 0, channel: "未接视频线", light: -1, off: true, canOff: false, ports: [],
           input: 0, writable: false,
-          detail: Detail(kind: "offline", smart: true, connected: m.online, status: m.statusSummary)
+          detail: Detail(
+            tools: toolData(k, m, nil), kind: "offline", smart: true, connected: m.online,
+            status: m.statusSummary)
         ))
     }
     return profiles
@@ -135,8 +116,7 @@ extension DisplaySession {
     let ext = id.flatMap { state.externalController(forDisplayId: $0) }
     var result = "ok"
     switch c.op {
-    case "tools" where c.key == 0 || id != nil || profiles[c.key] != nil:
-      editor.open(state, display: id, offline: profiles[c.key])
+    case "endDiscovery": state.stopBleDiscovery()
     case "report":
       _ = state.copySanitizedCompatibilityReportToPasteboard()
       result = "copied"
@@ -164,7 +144,16 @@ extension DisplaySession {
         publish(c.request, "stale")
         return true
       }
-    default: return false
+    default:
+      if let ext, ddcAction(c, ext) {
+      } else if row?.detail.smart == true,
+        smartAction(
+          c, m ?? state.offlineControllers.first(where: { $0.id == profiles[c.key] }),
+          state.systemDisplays.first(where: { $0.id == id }))
+      {
+      } else {
+        return false
+      }
     }
     publish(c.request, result)
     return true

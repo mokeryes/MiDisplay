@@ -24,7 +24,9 @@ import Combine
     let op: String, value: UInt32
   }
   let state = AppState()
-  let editor = ConnectionEditor()
+  var toolTokens = [String:UInt32]()
+  var feedback = [UInt32:String]()
+  var toolTasks = Set<UInt32>()
   var profiles = [UInt32: UUID]()
   var bindings = [UInt32: UUID]()
   var mappings =
@@ -179,7 +181,7 @@ import Combine
       mmW: Int(d.widthMm.rounded()), mmH: Int(d.heightMm.rounded()), channel: channel, light: light,
       off: off,
       canOff: state.canDisableSystemDisplay(d.id), ports: mapped(ports, token), input: input,
-      writable: writable, detail: detail(d))
+      writable: writable, detail: detail(d,key))
   }
   func publish(_ ack: UInt64 = 0, _ result: String = "", force: Bool = false) {
     guard !stopped else { return }
@@ -396,7 +398,7 @@ import Combine
   }
   func stop() {
     stopped = true
-    editor.close()
+    state.stopBleDiscovery()
     signals.forEach { $0.cancel() }
     observers.removeAll()
     jobs.values.forEach { $0.cancel() }

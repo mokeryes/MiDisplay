@@ -156,7 +156,9 @@ final class GPUIHost: NSObject {
   }
   #if GPUI_G3
   @MainActor @objc func connectionTools() {
-    hardware.map { $0.editor.open($0.state, display:nil, offline:nil) }
+    outside()
+    send(2)
+    send(22)
   }
   @MainActor @objc func copyDisplayReport() {
     _ = hardware?.state.copySanitizedCompatibilityReportToPasteboard()
