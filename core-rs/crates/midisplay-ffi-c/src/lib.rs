@@ -3290,6 +3290,9 @@ pub struct MdV2Record {
     pub offset_us: u32,
 }
 
+const _: () = assert!(core::mem::size_of::<MdV2Record>() == 16);
+const _: () = assert!(core::mem::size_of::<MdV2Batch>() == 32);
+
 /// Decode the native v2 0x32 layout, distinct from the v3 agent format.
 /// # Safety
 /// Input is readable for len bytes. Header and records are nonoverlapping

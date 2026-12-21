@@ -22,6 +22,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.81"
 publish = false
+license-file = "../LICENSE"
 
 [workspace.dependencies]
 aes-gcm = "0.10"

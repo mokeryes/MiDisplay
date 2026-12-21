@@ -8,9 +8,12 @@ static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1)
 
 #[no_mangle]
 pub extern "C" fn md_media_next_sequence() -> u32 {
-    use std::sync::atomic::Ordering::Relaxed;
-    NEXT.fetch_update(Relaxed, Relaxed, |n| (n < 1 << 31).then_some(n + 1))
-        .unwrap_or(0)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        use std::sync::atomic::Ordering::Relaxed;
+        NEXT.fetch_update(Relaxed, Relaxed, |n| (n < 1 << 31).then_some(n + 1))
+            .unwrap_or(0)
+    }))
+    .unwrap_or(0)
 }
 
 /// # Safety
@@ -71,10 +74,12 @@ pub unsafe extern "C" fn md_media_create(
 /// Null or a live session returned by md_media_create, consumed exactly once.
 #[no_mangle]
 pub unsafe extern "C" fn md_media_destroy(session: *mut MdMediaSession) {
-    if !session.is_null() {
-        // SAFETY: ownership transferred by the caller.
-        drop(unsafe { Box::from_raw(session) });
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !session.is_null() {
+            // SAFETY: ownership transferred by the caller.
+            drop(unsafe { Box::from_raw(session) });
+        }
+    }));
 }
 
 /// # Safety
@@ -143,10 +148,12 @@ pub unsafe extern "C" fn md_media_clock_create(
 /// Null or exclusively owned live clock, consumed exactly once.
 #[no_mangle]
 pub unsafe extern "C" fn md_media_clock_destroy(clock: *mut MdMediaClock) {
-    if !clock.is_null() {
-        // SAFETY: caller relinquishes the owned box.
-        drop(unsafe { Box::from_raw(clock) })
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !clock.is_null() {
+            // SAFETY: caller relinquishes the owned box.
+            drop(unsafe { Box::from_raw(clock) });
+        }
+    }));
 }
 
 /// Opens one authenticated M2-capable datagram. Negative: discard. Bit 0:

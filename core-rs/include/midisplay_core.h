@@ -1368,6 +1368,8 @@ _Static_assert(sizeof(MdRenderResult) == 12, "MdRenderResult ABI size drift");
 _Static_assert(sizeof(MdActiveAgentSessionSummary) == 152, "MdActiveAgentSessionSummary ABI size drift");
 _Static_assert(sizeof(MdCoreSnapshotHeader) == 32, "MdCoreSnapshotHeader ABI size drift");
 _Static_assert(sizeof(MdCoreSnapshotPod) == 240, "MdCoreSnapshotPod ABI size drift");
+_Static_assert(sizeof(MdV2Record) == 16, "MdV2Record ABI size drift");
+_Static_assert(sizeof(MdV2Batch) == 32, "MdV2Batch ABI size drift");
 #elif defined(__cplusplus)
 static_assert(sizeof(MdLocalHidEvent) == 32, "MdLocalHidEvent ABI size drift");
 static_assert(sizeof(MdInjectEvent) == 32, "MdInjectEvent ABI size drift");
@@ -1375,6 +1377,8 @@ static_assert(sizeof(MdRenderResult) == 12, "MdRenderResult ABI size drift");
 static_assert(sizeof(MdActiveAgentSessionSummary) == 152, "MdActiveAgentSessionSummary ABI size drift");
 static_assert(sizeof(MdCoreSnapshotHeader) == 32, "MdCoreSnapshotHeader ABI size drift");
 static_assert(sizeof(MdCoreSnapshotPod) == 240, "MdCoreSnapshotPod ABI size drift");
+static_assert(sizeof(MdV2Record) == 16, "MdV2Record ABI size drift");
+static_assert(sizeof(MdV2Batch) == 32, "MdV2Batch ABI size drift");
 #endif
 
 #endif  /* MIDISPLAY_CORE_H */
