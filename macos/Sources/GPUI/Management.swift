@@ -54,7 +54,8 @@ extension DisplaySession {
   func mapped(_ ports: [Port], _ token: String) -> [Port] {
     guard let saved = mappings[token] else { return ports }
     return ports.map { p in
-      Port(code: p.code, label: p.label, host: saved[String(p.code)] ?? p.host)
+      let host = saved[String(p.code)].flatMap { (-1...1).contains($0) ? $0 : nil } ?? p.host
+      return Port(code: p.code, label: p.label, host: host)
     }
   }
   func mapPort(_ row: Screen, code: UInt32, host: Int) -> Bool {
@@ -86,7 +87,7 @@ extension DisplaySession {
       let k = handle("virtual-" + String(d.id))
       rows.append(
         Screen(
-          key: k, name: d.name, builtin: false, width: d.width, height: d.height,
+          key: k, name: String(d.name.prefix(256)), builtin: false, width: d.width, height: d.height,
           hz: d.refreshRateHz ?? 0,
           mmW: 0, mmH: 0, channel: d.isAirPlay ? "随航 / AirPlay" : "虚拟显示器", light: -1, off: false,
           canOff: false, ports: [], input: 0, writable: false,
@@ -97,7 +98,8 @@ extension DisplaySession {
       profiles[k] = m.id
       rows.append(
         Screen(
-          key: k, name: state.resolvedMonitorName(for: m), builtin: false, width: 0, height: 0,
+          key: k, name: String(state.resolvedMonitorName(for: m).prefix(256)), builtin: false,
+          width: 0, height: 0,
           hz: 0,
           mmW: 0, mmH: 0, channel: "未接视频线", light: -1, off: true, canOff: false, ports: [],
           input: 0, writable: false,

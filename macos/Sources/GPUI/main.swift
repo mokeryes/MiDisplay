@@ -16,7 +16,16 @@ func send(_ command: UInt32, _ argument: UInt32 = 0) {
       MainActor.assumeIsolated { hardware?.publishIfPending() }
     }
   }
-  if !md_request(command, argument) { log("rejected \(command)") }
+  if !md_request(command, argument) {
+    log("rejected \(command)")
+    if command == 6 {
+      DispatchQueue.main.async {
+        if !md_request(6, 0) {
+          NSApp.terminate(nil)
+        }
+      }
+    }
+  }
 }
 func later(_ delay: Double, _ f: @escaping () -> Void) {
   DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: f)
@@ -937,6 +946,7 @@ final class GPUIHost: NSObject {
     }
   }
 }
+private let maxCommandJsonBytes: UInt32 = 4096
 let host = GPUIHost()
 func bridge(_ event: UInt32, _ raw: UInt, _ value: UInt32) {
   precondition(Thread.isMainThread)
@@ -950,7 +960,7 @@ func bridge(_ event: UInt32, _ raw: UInt, _ value: UInt32) {
     }
     return
   }
-  if event == 120, value > 0, value <= 4096, let p = UnsafeRawPointer(bitPattern: raw) {
+  if event == 120, value > 0, value <= maxCommandJsonBytes, let p = UnsafeRawPointer(bitPattern: raw) {
     let payload = Data(bytes: p, count: Int(value))
     DispatchQueue.main.async { hardware?.accept(payload) }
     return
