@@ -1,5 +1,5 @@
 # Run in an x64 VS Developer PowerShell with Windows SDK and rustup.
-param([switch]$Smoke)
+param([switch]$Smoke,[switch]$Live)
 $ErrorActionPreference = 'Stop'
 $oldTarget = $env:CARGO_TARGET_DIR
 Push-Location "$PSScriptRoot/.."
@@ -9,6 +9,7 @@ try {
     $env:CARGO_TARGET_DIR = "$dir/target"
     $target = 'x86_64-pc-windows-msvc'
     $flags = @('/nologo','/std:c++20','/EHsc','/utf-8','/MD','/W4','/O2')
+    if ($Live) { $flags += "/DMIDISPLAY_GPUI_G3"; if ($Smoke) { throw "Run -Smoke separately from -Live" } }
     & cl.exe @flags windows/test.cpp "/Fo$dir/test.obj" "/Fe$dir/test.exe"
     if ($LASTEXITCODE) { throw 'Snapshot test compilation failed' }
     & "$dir/test.exe"
@@ -22,7 +23,8 @@ try {
     if (!$line) { throw "No native library list in $log" }
     $libs = ($line -replace '^.*native-static-libs: ', '').Trim() -split '\s+'
     $lib = "$dir/target/$target/release/midisplay_gpui.lib"
-    & cl.exe @flags windows/host.cpp "/Fo$dir/host.obj" "/Fe$dir/G2.exe" /link /MACHINE:X64 $lib @libs user32.lib psapi.lib shell32.lib advapi32.lib
+    $exe = if ($Live) { "MiDisplay-G3.exe" } else { "G2.exe" }
+    & cl.exe @flags windows/host.cpp "/Fo$dir/host.obj" "/Fe$dir/$exe" /link /MACHINE:X64 $lib @libs user32.lib psapi.lib shell32.lib advapi32.lib
     if ($LASTEXITCODE) { throw 'G2 host link failed' }
     Copy-Item -Path "assets/fonts/OFL.txt" -Destination "$dir/NotoSansSC-OFL.txt"
     if ($Smoke) {

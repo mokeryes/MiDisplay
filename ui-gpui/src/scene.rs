@@ -15,15 +15,20 @@ impl Render for Surface {
             .line_height(px(20.));
 
         match self.role {
-            PANEL => k.panel().font_family("Noto Sans SC").into_any_element(),
+            PANEL => k
+                .panel()
+                .children(live::confirm(&k))
+                .font_family("Noto Sans SC")
+                .into_any_element(),
             CENTER => k
                 .center(f32::from(w.viewport_size().width))
+                .children(live::confirm(&k))
                 .font_family("Noto Sans SC")
                 .into_any_element(),
             HUD => root
                 .items_center()
                 .justify_center()
-                .child(k.indicator())
+                .child(k.indicator(true))
                 .into_any_element(),
             NOTICE => root
                 .items_center()

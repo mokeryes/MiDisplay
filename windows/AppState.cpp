@@ -1022,6 +1022,10 @@ TrayProtocol::Snapshot AppState::Snapshot() const
             std::size(snap.monitors[i].name),
             EntryName(*mon));
         snap.monitors[i].online = IsEntryOnline(*mon);
+#ifdef MIDISPLAY_GPUI_G3
+        snap.monitors[i].liveLight = static_cast<int>(std::lround(mon->backlight));
+        snap.monitors[i].liveInput = mon->currentSource.value_or(-1);
+#endif
         snap.monitors[i].bleOnline = mon->bleHealth.online;
         snap.monitors[i].adbOnline = mon->adbHealth.online;
         snap.monitors[i].supportedInputsMask = mon->supportedInputsMask;

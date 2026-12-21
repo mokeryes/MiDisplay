@@ -199,6 +199,7 @@ impl Default for Model {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    Device(super::live::Op),
     Cal(super::calibration::Op),
     DismissNotice,
     Identify(usize),

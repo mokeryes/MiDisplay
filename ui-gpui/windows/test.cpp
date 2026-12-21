@@ -1,3 +1,4 @@
+#include "g3.hpp"
 #include "snapshot.hpp"
 #include <cassert>
 int main()
@@ -23,4 +24,13 @@ int main()
     assert(!read());
     s.monitorCount = -1;
     assert(!read());
+    s.monitorCount = 1;
+    s.monitors[0].online = true;
+    s.physicalDisplayCount = 1;
+    assert(!G3::allowed({1, 1, 1, G3::Power, 0}, s));
+    s.physicalDisplayCount = 2;
+    assert(G3::allowed({1, 1, 1, G3::Power, 0}, s));
+    assert(!G3::allowed({1, 1, 1, G3::Light, 101}, s));
+    assert(!G3::allowed({1, 2, 1, G3::Light, 50}, s));
+    assert(G3::allowed({1, 1, 1, G3::Light, 50}, s));
 }

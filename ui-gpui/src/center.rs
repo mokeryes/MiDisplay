@@ -20,13 +20,13 @@ const FILES: [&str; 3] = ["项目素材.zip", "会议记录.pdf", "界面预览.
 pub(crate) const SIZE: [(i32, i32); 5] =
     [(600, 338), (600, 338), (540, 304), (356, 222), (310, 194)];
 impl Kit {
-    fn sheet(&self) -> Div {
+    pub(super) fn sheet(&self) -> Div {
         self.card().px(px(22.)).py(px(20.))
     }
     fn group(&self, title: &str) -> Div {
         self.sheet().child(bold(title.to_owned(), 17.).h(px(25.)))
     }
-    fn count(&self, n: usize) -> Div {
+    pub(super) fn count(&self, n: usize) -> Div {
         row()
             .h(px(21.))
             .px(px(8.))
@@ -41,7 +41,7 @@ impl Kit {
             .child(bold(n.to_owned(), 12.))
             .child(self.icon("right", 14.).text_color(self.sub))
     }
-    fn pill(&self, n: &str, a: Action, ic: &str) -> Button {
+    pub(super) fn pill(&self, n: &str, a: Action, ic: &str) -> Button {
         self.btn(n, a, ic, "", false)
             .h(px(34.))
             .px(px(12.))
@@ -58,7 +58,7 @@ impl Kit {
                 d.child(txt(sub.to_owned(), 12.).text_color(self.sub).truncate())
             })
     }
-    fn item(&self, h: f32, b: bool) -> Div {
+    pub(super) fn item(&self, h: f32, b: bool) -> Div {
         row()
             .gap(px(13.))
             .h(px(h))
@@ -173,6 +173,9 @@ impl Kit {
             .child(bold(format!("{}%", s.light), 13.).w(px(35.)).text_right())
     }
     fn panorama(&self) -> Div {
+        if let Some(view) = live::with(|s| self.live_overview(s)) {
+            return view;
+        }
         let m = self.m;
         let head = row()
             .h(px(36.))
@@ -301,6 +304,9 @@ impl Kit {
         )
     }
     fn manage(&self) -> Div {
+        if let Some(view) = live::with(|s| self.live_manage(s)) {
+            return view;
+        }
         let m = self.m;
         let s = m.current();
         let i = s.id as usize;
@@ -626,7 +632,11 @@ impl Kit {
                             .child(div().flex_1())
                             .child(self.pill(
                                 "重新扫描",
-                                Toast("已刷新 · 2 台电脑，3 台外接显示器"),
+                                if live::enabled() {
+                                    Device(live::Op::Refresh)
+                                } else {
+                                    Toast("已刷新 · 2 台电脑，3 台外接显示器")
+                                },
                                 "reset",
                             )),
                     )
@@ -915,14 +925,15 @@ impl Kit {
                     }),
             )
     }
-    pub fn indicator(&self) -> Div {
+    pub fn indicator(&self, hardware: bool) -> Div {
+        let reading = hardware.then(live::hud).flatten();
         let m = self.m;
         let s = m.current();
-        let vol = m.volume_hud;
+        let vol = m.volume_hud && reading.is_none();
         let v = if vol {
             if m.muted { 0 } else { m.volume }
         } else {
-            s.light
+            reading.as_ref().map_or(s.light, |r| r.1)
         };
         row()
             .w(px(316.))
@@ -959,7 +970,7 @@ impl Kit {
                                 if vol {
                                     NAMES[m.endpoint].to_owned()
                                 } else {
-                                    s.label()
+                                    reading.map_or_else(|| s.label(), |r| r.0)
                                 },
                                 13.,
                             ))
@@ -1011,7 +1022,12 @@ impl Kit {
                     .child(self.btn("expand", Modal(90), "expand", "全屏预览", true))
                     .when(!m.dismissed, |d| d.child(self.notice_box(false))),
             )
-            .child(row().justify_center().mb(px(10.)).child(self.indicator()));
+            .child(
+                row()
+                    .justify_center()
+                    .mb(px(10.))
+                    .child(self.indicator(false)),
+            );
         let notice = self
             .sheet()
             .flex_1()
@@ -1368,7 +1384,11 @@ impl Kit {
             .child(
                 self.btn(
                     "refresh",
-                    Toast("已刷新 · 2 台电脑，3 台外接显示器"),
+                    if live::enabled() {
+                        Device(live::Op::Refresh)
+                    } else {
+                        Toast("已刷新 · 2 台电脑，3 台外接显示器")
+                    },
                     "reset",
                     "",
                     false,
@@ -1485,14 +1505,18 @@ impl Kit {
                                 .when(!m.dismissed, |d| d.child(self.notice_box(false))),
                         )
                         .child(
-                            col().items_center().gap_4().child(self.indicator()).child(
-                                txt("滚轮或方向键调节 · Shift 加速 · Esc 退出", 13.)
-                                    .text_color(rgb(0xffffff))
-                                    .bg(rgba(0x101217aa))
-                                    .rounded_full()
-                                    .py_2()
-                                    .px_4(),
-                            ),
+                            col()
+                                .items_center()
+                                .gap_4()
+                                .child(self.indicator(false))
+                                .child(
+                                    txt("滚轮或方向键调节 · Shift 加速 · Esc 退出", 13.)
+                                        .text_color(rgb(0xffffff))
+                                        .bg(rgba(0x101217aa))
+                                        .rounded_full()
+                                        .py_2()
+                                        .px_4(),
+                                ),
                         ),
                 )
             })

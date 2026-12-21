@@ -12,6 +12,9 @@
 #include "SystemDisplay.h"
 #include "TrayIcon.h"
 #include "TrayProtocol.h"
+#ifdef MIDISPLAY_GPUI_G3
+#include "../ui-gpui/windows/g3.hpp"
+#endif
 #include "Util.h"
 #include "VolumeKeyPolicy.h"
 #include <commctrl.h>
@@ -470,6 +473,39 @@ namespace
                 {
                     return FALSE;
                 }
+#ifdef MIDISPLAY_GPUI_G3
+                if (cds->dwData == G3::DisplayCommandId && cds->cbData == sizeof(G3::CommandPacket)) {
+                    G3::CommandPacket packet{};
+                    std::memcpy(&packet, cds->lpData, sizeof packet);
+                    const auto& request = packet.req;
+                    auto snapshot = host.state->Snapshot();
+                    if (!G3::allowed(request, snapshot)) return FALSE;
+                    if (request.op == G3::Refresh) host.state->Refresh();
+                    else if (request.op == G3::All) {
+                        for (int j = snapshot.monitorCount - 1; j >= 0; --j) {
+                            auto current = host.state->Snapshot();
+                            if (j < current.monitorCount && G3::disconnected(current.monitors[j])
+                                && !std::memcmp(snapshot.monitors[j].id, current.monitors[j].id, sizeof packet.id))
+                                host.state->ToggleDisplaySoftDisconnect(j);
+                        }
+                    } else if (request.key == MaxMonitors + 1) host.state->SetBuiltinBrightness(int(request.value));
+                    else {
+                        int slot = int(request.key) - 1;
+                        auto const& tab = snapshot.monitors[slot];
+                        if (!G3::matches(packet, tab)) return FALSE;
+                        if (request.op == G3::Power) host.state->ToggleDisplaySoftDisconnect(slot);
+                        else {
+                            host.state->SelectMonitor(slot);
+                            if (request.op == G3::Light) host.state->SetBacklight(int(request.value));
+                            if (request.op == G3::Input) host.CommandFromUi(
+                                tab.backend == DisplayBackend::Smart ? Command::SwitchSource : Command::SwitchDdcInput,
+                                request.value);
+                        }
+                    }
+                    host.QueuePublish();
+                    return TRUE;
+                }
+#endif
                 if (cds->dwData == PeerConnectIpId && cds->cbData == sizeof(PeerConnectIpPayload))
                 {
                     PeerConnectIpPayload payload{};
@@ -808,7 +844,16 @@ namespace
             wchar_t path[32768]{};
             auto length = GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
             if (!length || length >= std::size(path)) return false;
+#ifdef MIDISPLAY_GPUI_G3
+            std::wstring childPath(path, length);
+            childPath.resize(childPath.find_last_of(L"\\/") + 1);
+            childPath += L"MiDisplay-G3.exe";
+            if (wcscpy_s(path, std::size(path), childPath.c_str()) != 0) return false;
+            std::wstring args = L"\"" + childPath + L"\" --g3 " + std::to_wstring(GetCurrentProcessId())
+                + L" " + std::to_wstring(reinterpret_cast<uintptr_t>(tray.Window()));
+#else
             std::wstring args = L"\"" + std::wstring(path, length) + L"\" --ui " + std::to_wstring(GetCurrentProcessId());
+#endif
             STARTUPINFOW startup{ sizeof(startup) };
             PROCESS_INFORMATION info{};
             if (!CreateProcessW(path, args.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &info))

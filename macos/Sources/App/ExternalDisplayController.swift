@@ -1123,3 +1123,16 @@ final class ExternalDisplayController: ObservableObject, Identifiable {
         ))
     }
 }
+
+#if GPUI_G3
+extension ExternalDisplayController {
+    // Serialized behind existing writes. Never issue a second independent I²C transaction.
+    func gpuiRead(_ opcode: UInt8) async -> (raw: UInt16, percent: Int)? {
+        guard let queue = ddcQueue else { return nil }
+        return await Task.detached(priority: .utility) {
+            guard case .reading(let reading) = queue.readVcpSync(code: opcode) else { return nil }
+            return (reading.currentValue, reading.normalizedPercent)
+        }.value
+    }
+}
+#endif

@@ -4,6 +4,10 @@
 #define _UNICODE
 #include "../probe.h"
 #include "snapshot.hpp"
+#ifdef MIDISPLAY_GPUI_G3
+#include "g3_ui.hpp"
+#include <deque>
+#endif
 #include <cstdio>
 #include <memory>
 #include <psapi.h>
@@ -17,6 +21,11 @@ namespace
 {
 constexpr UINT Publish = WM_APP + 200, Configure = Publish + 1, Group = Publish + 2;
 constexpr UINT Finish = Publish + 3, Edges = Publish + 4;
+#ifdef MIDISPLAY_GPUI_G3
+G3::Adapter adapter;
+std::deque<G3::Request> requests;
+constexpr UINT Submit = WM_APP+231;
+#endif
 HWND endpoint{}, peer{}, foreground{};
 DWORD peerPid{};
 bool child{}, failed{}, complete{}, preview{};
@@ -235,6 +244,15 @@ LRESULT CALLBACK receive(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
     }
     else
     {
+#ifdef MIDISPLAY_GPUI_G3
+        if (msg == Submit) {
+            if (requests.empty()) return 0;
+            auto request=requests.front();
+            requests.pop_front();
+            if (matches(peer,peerPid)) adapter.submit(request,hwnd,peer);
+            return 0;
+        }
+#endif
         if (preview && msg == Dismiss)
         {
             issue(7);
@@ -261,8 +279,12 @@ LRESULT CALLBACK receive(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
             auto value = brightness(data->dwData, data->lpData, data->cbData);
             if (!value)
                 return FALSE;
+#ifdef MIDISPLAY_GPUI_G3
+            return adapter.update(data->lpData);
+#else
             light = *value;
             return PostMessageW(hwnd, StateChanged, 0, 0);
+#endif
         }
         if (msg == StateChanged)
         {
@@ -279,6 +301,9 @@ LRESULT CALLBACK receive(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
             case View::Panel:
                 issue(1);
                 break;
+            case View::SettingsAudio: issue(12,7);issue(2);break;
+            case View::SettingsSynergy: issue(12,3);issue(2);break;
+            case View::ContextMenu: issue(1);break;
             case View::Settings:
                 issue(2);
                 break;
@@ -348,6 +373,17 @@ LRESULT CALLBACK receive(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
 }
 void events(uint32_t code, uintptr_t raw, uint32_t value)
 {
+#ifdef MIDISPLAY_GPUI_G3
+    if (code == 121 && raw && value==sizeof(G3::Request)) {
+        if (requests.size() >= 64) return;
+        G3::Request r{};
+        std::memcpy(&r,reinterpret_cast<const void*>(raw),sizeof r);
+        requests.push_back(r);
+        if(!PostMessageW(endpoint, Submit, 0,0)) requests.pop_back();
+        return;
+    }
+    if(code==101&&matches(peer,peerPid))PostMessageW(peer,UINT(Command::Exit),reinterpret_cast<WPARAM>(endpoint),0);
+#endif
     if (code == 100)
     {
         expected = value;
@@ -383,10 +419,15 @@ void events(uint32_t code, uintptr_t raw, uint32_t value)
 int wmain(int argc, wchar_t **argv)
 {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+#ifdef MIDISPLAY_GPUI_G3
+    if(argc!=4||wcscmp(argv[1],L"--g3"))return 2;
+    child=true;preview=true;
+#else
     preview = (argc == 2 && !wcscmp(argv[1], L"--preview")) || (argc == 5 && !wcscmp(argv[4], L"--preview"));
     child = (argc == 4 || (argc == 5 && preview)) && !wcscmp(argv[1], L"--ui");
     if (!child && (argc != 2 || (!preview && wcscmp(argv[1], L"--smoke"))))
         return 2;
+    #endif
     WNDCLASSW wc{};
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpfnWndProc = receive;

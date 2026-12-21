@@ -4,7 +4,7 @@ import AppKit
 let start = DispatchTime.now().uptimeNanoseconds
 func log(_ text: String) {
   FileHandle.standardError.write(
-    Data("G2 \((DispatchTime.now().uptimeNanoseconds-start)/1000)us \(text)\n".utf8))
+    Data("\(g3 ? "G3" : "G2") \((DispatchTime.now().uptimeNanoseconds-start)/1000)us \(text)\n".utf8))
 }
 func send(_ command: UInt32, _ argument: UInt32 = 0) {
   if !md_request(command, argument) { log("rejected \(command)") }
@@ -12,7 +12,14 @@ func send(_ command: UInt32, _ argument: UInt32 = 0) {
 func later(_ delay: Double, _ f: @escaping () -> Void) {
   DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: f)
 }
+#if GPUI_G3
+let mode = "--showcase"
+let g3 = true
+@MainActor var hardware: DisplaySession?
+#else
+let g3 = false
 let mode = CommandLine.arguments.dropFirst().first ?? "--manual"
+#endif
 let automatic = mode != "--manual" && mode != "--showcase" && mode != "--exercise"
 guard
   [
@@ -22,7 +29,7 @@ guard
 else {
   exit(2)
 }
-final class Host: NSObject {
+final class GPUIHost: NSObject {
   var status: NSStatusItem?
   weak var panel: NSWindow?
   weak var center: NSWindow?
@@ -54,10 +61,10 @@ final class Host: NSObject {
     let names = ["display", "arrow.down.circle", "pause.circle", "arrow.left.and.right", "lock"]
     let i = Int(value)
     guard states.indices.contains(i), let b = status?.button else { return }
-    b.title = " G2"
+    b.title = g3 ? " G3" : " G2"
     b.imagePosition = .imageLeft
     b.image = NSImage(systemSymbolName: names[i], accessibilityDescription: states[i])
-    b.toolTip = "MiDisplay G2 · 模拟设备 · " + states[i]
+    b.toolTip = g3 ? "MiDisplay G3" : "MiDisplay G2 · 模拟设备 · " + states[i]
   }
   func entry(_ label: String, _ selector: Selector, _ key: String = "", tag: Int = 0) -> NSMenuItem
   {
@@ -73,6 +80,13 @@ final class Host: NSObject {
   }
   @objc func quitPreview() { send(6) }
   @objc func fallback() {
+    #if GPUI_G3
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath:"/bin/sh")
+    proc.arguments = ["-c","while kill -0 $1 2>/dev/null; do sleep .2; done; /usr/bin/open /Applications/MiDisplay.app","fallback",String(getpid())]
+    do { try proc.run(); send(6) } catch { NSSound.beep() }
+    return
+    #else
     let url = URL(fileURLWithPath: "/Applications/MiDisplay.app")
     if NSWorkspace.shared.runningApplications.contains(where: { $0.bundleURL == url }) {
       send(6)
@@ -81,9 +95,10 @@ final class Host: NSObject {
     NSWorkspace.shared.openApplication(at: url, configuration: .init()) { app, error in
       DispatchQueue.main.async { if app != nil { send(6) } else { NSSound.beep() } }
     }
+    #endif
   }
   func contextMenu() -> NSMenu {
-    let menu = NSMenu(title: "MiDisplay G2")
+    let menu = NSMenu(title: g3 ? "MiDisplay G3" : "MiDisplay G2")
     menu.autoenablesItems = false
     menu.addItem(entry("快捷面板", #selector(toggle), "1"))
     menu.addItem(entry("控制中心", #selector(route(_:)), ","))
@@ -91,7 +106,7 @@ final class Host: NSObject {
     menu.addItem(entry("关于 MiDisplay", #selector(route(_:)), tag: 11))
     menu.addItem(.separator())
     menu.addItem(entry("返回已安装版本", #selector(fallback)))
-    menu.addItem(entry("退出 MiDisplay G2", #selector(quitPreview), "q"))
+    menu.addItem(entry(g3 ? "退出 MiDisplay G3" : "退出 MiDisplay G2", #selector(quitPreview), "q"))
     return menu
   }
   @objc func editAction(_ sender: NSMenuItem) {
@@ -140,10 +155,16 @@ final class Host: NSObject {
   }
   func startHost(_ count: Int) {
     expected = count
+    #if GPUI_G3
+    MainActor.assumeIsolated {
+      hardware = DisplaySession()
+      hardware?.start()
+    }
+    #endif
     if !automatic || mode == "--smoke" || mode == "--idle" {
       let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
       status = item
-      updateIcon(1)
+      updateIcon(g3 ? 0 : 1)
       if !automatic {
         if let url = Bundle.main.url(forResource: "AppLogo-Mac", withExtension: "png") {
           NSApp.applicationIconImage = NSImage(contentsOf: url)
@@ -243,7 +264,16 @@ final class Host: NSObject {
     guard !value.isEmpty && value.count <= 16 && value.utf8.count <= 64 else {
       NSSound.beep(); field.selectText(nil); return
     }
+    #if GPUI_G3
+    if MainActor.assumeIsolated({ hardware?.rename(editingScreen, value) == true }) {
+      send(18, 0)
+    } else {
+      NSSound.beep()
+      field.selectText(nil)
+    }
+    #else
     Array(value.utf8).withUnsafeBufferPointer { md_name(editingScreen, $0.baseAddress, UInt($0.count)) }
+    #endif
   }
   @objc func syncLights() {
     guard let win = center, !win.styleMask.contains(.fullScreen) else { return }
@@ -331,6 +361,16 @@ final class Host: NSObject {
       let token = noticeToken
       later(4.8) { [weak self] in if self?.noticeToken == token { send(17) } }
     case 3:
+      #if GPUI_G3
+      MainActor.assumeIsolated {
+        if let id=hardware?.targetScreen, let screen=NSScreen.screens.first(where:{
+          ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value==id
+        }) {
+          let frame=screen.visibleFrame
+          win.setFrameOrigin(NSPoint(x:frame.midX-win.frame.width/2,y:frame.minY+108-win.frame.height/2))
+        }
+      }
+      #endif
       hud = win
       win.ignoresMouseEvents = true
       hudToken += 1
@@ -519,6 +559,9 @@ final class Host: NSObject {
     switch event {
     case 100: startHost(Int(value))
     case 101:
+      #if GPUI_G3
+      MainActor.assumeIsolated {hardware?.stop();hardware=nil}
+      #endif
       lifecycle.removeObserver(self)
       monitors.forEach(NSEvent.removeMonitor)
       if let status { NSStatusBar.system.removeStatusItem(status) }
@@ -600,9 +643,16 @@ final class Host: NSObject {
     }
   }
 }
-let host = Host()
+let host = GPUIHost()
 func bridge(_ event: UInt32, _ raw: UInt, _ value: UInt32) {
   precondition(Thread.isMainThread)
+  #if GPUI_G3
+  if event == 120, value > 0, value <= 4096, let p = UnsafeRawPointer(bitPattern: raw) {
+    let payload = Data(bytes:p,count:Int(value))
+    DispatchQueue.main.async {hardware?.accept(payload)}
+    return
+  }
+  #endif
   if event == 109, let ptr = UnsafePointer<CChar>(bitPattern: raw) {
     let name = String(cString: ptr)
     DispatchQueue.main.async { host.rename(name, value) }
@@ -619,6 +669,14 @@ func bridge(_ event: UInt32, _ raw: UInt, _ value: UInt32) {
   }
 }
 
+#if GPUI_G3
+if let identifier = Bundle.main.bundleIdentifier,
+   let existing = NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
+    .first(where: { $0.processIdentifier != getpid() && !$0.isTerminated }) {
+    existing.activate(options: [.activateIgnoringOtherApps])
+    exit(0)
+}
+#endif
 log("start \(mode)")
 if automatic || mode == "--exercise" {
   later(mode == "--idle" ? 605 : 40) {

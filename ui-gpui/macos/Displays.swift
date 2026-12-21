@@ -1,0 +1,362 @@
+import AppKit
+import Combine
+
+/// One native owner. The UI only sees session-scoped numeric handles, never addresses or serials.
+@MainActor final class DisplaySession {
+  struct Port: Codable, Equatable {
+    let code: UInt32
+    let label: String
+    let host: Int
+  }
+  struct Screen: Codable, Equatable {
+    let key: UInt32, name: String, builtin: Bool, width: Int, height: Int, hz: Int
+    let mmW: Int, mmH: Int, channel: String, light: Int, off: Bool, canOff: Bool
+    let ports: [Port], input: UInt32, writable: Bool
+  }
+  struct Snapshot: Encodable {
+    let version = 1
+    let session: UInt32, generation: UInt32, displays: [Screen], overflow: Bool
+    let ack: UInt64, result: String
+  }
+  struct Command: Decodable {
+    let version: Int, session: UInt32, generation: UInt32, key: UInt32, request: UInt64
+    let op: String, value: UInt32
+  }
+  let state = AppState()
+  let session = UInt32.random(in: 1...UInt32.max)
+  var handles = [String: UInt32]()
+  var aliases =
+    UserDefaults.standard.dictionary(forKey: "g3-display-aliases") as? [String: String] ?? [:]
+  func rename(_ key: UInt32, _ name: String) -> Bool {
+    guard ids[key] != nil, let token = handles.first(where: { $0.value == key })?.key,
+      !last.contains(where: { $0.key != key && $0.name == name }),
+      name.rangeOfCharacter(from: CharacterSet(charactersIn: "<>&\"'")) == nil
+    else { return false }
+    aliases[token] = name
+    UserDefaults.standard.set(aliases, forKey: "g3-display-aliases")
+    publish(force: true)
+    return true
+  }
+  var next: UInt32 = 1
+  var generation: UInt32 = 0
+  var ids = [UInt32: CGDirectDisplayID]()
+  var last = [Screen]()
+  var observers = Set<AnyCancellable>()
+  var observed = [ObjectIdentifier]()
+  var scheduled = false
+  var stopped = false
+  var newest = [UInt32: UInt64]()
+  var switching = Set<UInt32>()
+  var jobs = [UInt32: Task<Void, Never>]()
+  var readback = [UInt32: (value: Int, expected: Int)]()
+  var inputReads = [UInt32: (value: UInt32, expected: UInt32)]()
+  var lastRequest = [UInt32: UInt64]()
+  var targetScreen: CGDirectDisplayID?
+  var signals = [DispatchSourceSignal]()
+  var lastOverflow = false
+
+  func start() {
+    for sig in [SIGINT, SIGTERM, SIGHUP] {
+      signal(sig, SIG_IGN)
+      let channel = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+      channel.setEventHandler { send(6) }
+      channel.resume()
+      signals.append(channel)
+    }
+    state.refreshBuiltinDisplayBrightness()
+    publish(force: true)
+  }
+
+  func observe() {
+    let objects =
+      state.controllers.map(ObjectIdentifier.init)
+      + state.externalControllers.map(ObjectIdentifier.init)
+    if observed == objects && !observers.isEmpty { return }
+    observed = objects
+    observers.removeAll()
+    let watch: (ObservableObjectPublisher) -> Void = { [weak self] pub in
+      guard let self else { return }
+      pub.sink { [weak self] in
+        DispatchQueue.main.async { self?.schedule() }
+      }.store(in: &self.observers)
+    }
+    watch(state.objectWillChange)
+    for item in state.controllers { watch(item.objectWillChange) }
+    for item in state.externalControllers { watch(item.objectWillChange) }
+  }
+  func schedule() {
+    guard !scheduled && !stopped else { return }
+    scheduled = true
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) { [weak self] in
+      self?.scheduled = false
+      self?.publish()
+    }
+  }
+  func code(_ spec: DdcInputPortSpec) -> UInt32 {
+    UInt32(spec.vcpOpcode) << 16 | UInt32(spec.value)
+  }
+  func describe(_ d: SystemDisplayInfo, key: UInt32) -> Screen {
+    let off = state.displayManager.isTrackedDisabled(d.id) || !d.isActive
+    var channel = "不可用"
+    var light = -1
+    var ports = [Port]()
+    var input: UInt32 = 0
+    var writable = false
+    if d.isBuiltin {
+      channel = "内置亮度"
+      if !off, let value = state.builtinBrightnessByDisplayId[d.id] { light = value }
+    } else if let smart = state.resolvedMonitor(for: d.id) {
+      channel = "智能背光"
+      light = smart.online ? Int(smart.backlight.rounded()) : -1
+      input = UInt32(clamping: smart.currentSource ?? 0)
+      writable = smart.online
+      for item in smart.availableSourceItems {
+        let host = smart.portHosts[item.id]
+        ports.append(
+          Port(
+            code: UInt32(item.id), label: item.name,
+            host: host == .win ? 0 : (host == .mac || smart.effectiveLocalPort == item.id ? 1 : -1))
+        )
+      }
+    } else if let ext = state.externalController(forDisplayId: d.id) {
+      switch ext.controlTier {
+      case .builtinDisplayServices: channel = "原生亮度"
+      case .hardwareDdc: channel = ext.capabilities.isBrightnessReadable ? "DDC/CI" : "DDC/CI · 仅写"
+      case .softwareGamma: channel = "软件亮度 · Gamma"
+      case .alphaOverlay: channel = "软件亮度 · 遮罩"
+      case .smartMonitor: channel = "智能背光"
+      }
+      if ext.hasProbedOnce && !off { light = Int(ext.brightness.rounded()) }
+      if ext.controlTier == .hardwareDdc && ext.capabilities.supportsInputSwitch {
+        input = ext.currentInputSpec.map(code) ?? 0
+        let peer = state.peerLink.peerMatch(forDisplayKey: ext.displayKey)
+        writable = d.isActive || peer != nil
+        ports = ext.inputOptions.prefix(32).map {
+          Port(
+            code: code($0.spec), label: $0.label,
+            host: $0.isAnchoredLocal
+              ? 1 : ($0.spec.isStandardInputVcp && peer?.peerAnchoredVcp60 == $0.code ? 0 : -1))
+        }
+      }
+    }
+    if let r = readback[key], r.expected == light { light = r.value } else { readback[key] = nil }
+    if let r = inputReads[key], r.expected == input {
+      input = r.value
+    } else {
+      inputReads[key] = nil
+    }
+    let mode = CGDisplayCopyDisplayMode(d.id)
+    let w = mode?.pixelWidth ?? d.width
+    let h = mode?.pixelHeight ?? d.height
+    return Screen(
+      key: key,
+      name: aliases[handles.first(where: { $0.value == key })?.key ?? ""]
+        ?? state.resolvedDisplayName(for: d), builtin: d.isBuiltin, width: w, height: h,
+      hz: d.refreshRateHz ?? 0,
+      mmW: Int(d.widthMm.rounded()), mmH: Int(d.heightMm.rounded()), channel: channel, light: light,
+      off: off,
+      canOff: state.canDisableSystemDisplay(d.id), ports: ports, input: input, writable: writable)
+  }
+  func publish(_ ack: UInt64 = 0, _ result: String = "", force: Bool = false) {
+    guard !stopped else { return }
+    observe()
+    let all = state.systemDisplays.filter {
+      $0.isPhysical && ($0.isActive || $0.isOnline || state.displayManager.isTrackedDisabled($0.id))
+    }
+    .sorted { a, b in
+      a.isBuiltin != b.isBuiltin
+        ? !a.isBuiltin
+        : a.bounds.minX != b.bounds.minX ? a.bounds.minX < b.bounds.minX : a.id < b.id
+    }
+    var map = [UInt32: CGDirectDisplayID]()
+    var rows = [Screen]()
+    for d in all.prefix(16) {
+      let identity = d.displayUUID ?? d.stableSettingsKey
+      let unique = all.filter { ($0.displayUUID ?? $0.stableSettingsKey) == identity }.count == 1
+      let token = unique ? identity : identity + "-" + String(d.id)
+      if handles[token] == nil {
+        handles[token] = next
+        next += 1
+      }
+      guard let key = handles[token] else { continue }
+      map[key] = d.id
+      rows.append(describe(d, key: key))
+    }
+    let overflow = all.count > 16
+    let topology =
+      ids != map || last.map(\.key) != rows.map(\.key)
+      || last.map { $0.ports.map(\.code) } != rows.map { $0.ports.map(\.code) }
+    guard force || topology || last != rows || ack != 0 || lastOverflow != overflow else { return }
+    if topology || generation == 0 {
+      if ids != map {
+        readback.removeAll()
+        inputReads.removeAll()
+      }
+      generation &+= 1
+    }
+    ids = map
+    last = rows
+    lastOverflow = overflow
+    let snapshot = Snapshot(
+      session: session, generation: generation, displays: rows, overflow: overflow, ack: ack,
+      result: result)
+    guard let data = try? JSONEncoder().encode(snapshot) else { return }
+    let sent = data.withUnsafeBytes { raw in
+      md_live_snapshot(raw.bindMemory(to: UInt8.self).baseAddress, UInt(raw.count))
+    }
+    if !sent && data.count <= 131072 {
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) { [weak self] in
+        self?.publish(ack, result, force: true)
+      }
+    }
+    if topology || force || ack != 0 {
+      log(
+        "G3 generation=\(generation) displays=\(rows.count) channels=\(rows.map(\.channel)) levels=\(rows.map(\.light)) ack=\(ack) result=\(result)"
+      )
+    }
+  }
+  func valid(_ c: Command) -> Bool {
+    !stopped && newest[c.key] == c.request && c.generation == generation && ids[c.key] != nil
+  }
+  func accept(_ data: Data) {
+    guard !stopped, let c = try? JSONDecoder().decode(Command.self, from: data),
+      c.version == 1, c.session == session, c.request > (lastRequest[c.key] ?? 0)
+    else { return }
+    lastRequest[c.key] = c.request
+    publish()
+    if c.op == "refresh" {
+      readback.removeAll()
+      inputReads.removeAll()
+      state.refreshSystemDisplays()
+      state.refreshBuiltinDisplayBrightness()
+      state.externalControllers.forEach { $0.refresh() }
+      state.controllers.forEach { $0.refresh() }
+      publish(c.request, "refresh")
+      return
+    }
+    guard c.generation == generation else {
+      publish(c.request, "stale")
+      return
+    }
+    if c.op == "all" {
+      state.enableAllSystemDisplays()
+      publish(c.request, "restore")
+      return
+    }
+    guard let id = ids[c.key], let row = last.first(where: { $0.key == c.key }),
+      !switching.contains(c.key)
+    else {
+      publish(c.request, "stale")
+      return
+    }
+    let smart = state.resolvedMonitor(for: id)
+    let ext = state.externalController(forDisplayId: id)
+    newest[c.key] = c.request
+    jobs[c.key]?.cancel()
+    switch c.op {
+    case "light" where c.value <= 100 && !row.off && row.light >= 0:
+      let v = max(1, Int(c.value))
+      targetScreen = id
+      readback[c.key] = nil
+      if row.builtin {
+        state.setBuiltinDisplayBrightness(v, for: id)
+      } else if let smart, smart.online {
+        smart.setBacklight(v)
+      } else if let ext {
+        ext.setBrightness(v)
+      } else {
+        publish(c.request, "denied")
+        return
+      }
+      jobs[c.key] = Task { [weak self] in
+        try? await Task.sleep(nanoseconds: row.builtin ? 120_000_000 : 750_000_000)
+        guard let self, !Task.isCancelled, self.valid(c) else { return }
+        var got: Int?
+        if row.builtin || ext?.controlTier == .builtinDisplayServices {
+          got = BuiltinDisplayServicesDriver.shared.readBrightnessPercent(for: id)
+          if row.builtin { self.state.refreshBuiltinDisplayBrightness() }
+        } else if let smart {
+          for _ in 0..<4 {
+            guard !Task.isCancelled, self.valid(c) else { return }
+            got = await smart.gpuiObservedValue(source: false)
+            if got == v { break }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+          }
+        } else if let ext, ext.controlTier == .hardwareDdc {
+          guard ext.capabilities.isBrightnessReadable else {
+            self.publish(c.request, "blind")
+            return
+          }
+          got = await ext.gpuiRead(DdcVcpCode.luminance)?.percent
+        } else if let ext {
+          self.publish(c.request, ext.lastError == nil ? "software" : "failed")
+          return
+        }
+        guard !Task.isCancelled, self.valid(c) else { return }
+        if let got { self.readback[c.key] = (got, Int(ext?.brightness.rounded() ?? Double(v))) }
+        self.publish(c.request, got.map { abs($0 - v) <= 1 ? "ok" : "mismatch" } ?? "unconfirmed")
+      }
+    case "power" where c.value <= 1:
+      let enable = c.value == 1
+      guard row.off == enable, enable || state.canDisableSystemDisplay(id) else {
+        publish(c.request, "protected")
+        return
+      }
+      state.setSystemDisplayEnabled(id, enabled: enable)
+      state.refreshSystemDisplays()
+      publish(c.request, state.displayPowerError == nil ? "ok" : "failed")
+    case "input" where row.writable && row.ports.contains(where: { $0.code == c.value }):
+      inputReads[c.key] = nil
+      if let smart, smart.online,
+        let input = InputSource.allCases.first(where: { $0.sourceId == Int(c.value) })
+      {
+        state.setInputFromPanel(input, for: smart)
+      } else if let ext, let option = ext.inputOptions.first(where: { code($0.spec) == c.value }) {
+        state.switchExternalDisplayInput(ext, to: option.spec)
+      } else {
+        publish(c.request, "denied")
+        return
+      }
+      switching.insert(c.key)
+      jobs[c.key] = Task { [weak self] in
+        guard let self else { return }
+        defer { self.switching.remove(c.key) }
+        for _ in 0..<4 {
+          try? await Task.sleep(nanoseconds: 1_200_000_000)
+          guard !Task.isCancelled, self.valid(c) else {
+            self.publish(c.request, "stale")
+            return
+          }
+          if let smart {
+            if let observed = await smart.gpuiObservedValue(source: true), self.valid(c) {
+              self.inputReads[c.key] = (
+                UInt32(clamping: observed), UInt32(clamping: smart.currentSource ?? 0)
+              )
+              if observed == Int(c.value) {
+                self.publish(c.request, "ok")
+                return
+              }
+            }
+          } else if let ext, let reading = await ext.gpuiRead(UInt8(c.value >> 16)), self.valid(c) {
+            let observed = (c.value & 0xff0000) | UInt32(reading.raw)
+            self.inputReads[c.key] = (observed, ext.currentInputSpec.map(self.code) ?? 0)
+            if observed == c.value {
+              self.publish(c.request, "ok")
+              return
+            }
+          }
+        }
+        self.publish(c.request, "unconfirmed")
+      }
+    default: publish(c.request, "denied")
+    }
+  }
+  func stop() {
+    stopped = true
+    signals.forEach { $0.cancel() }
+    observers.removeAll()
+    jobs.values.forEach { $0.cancel() }
+    state.restoreSystemDisplaysBeforeExit()
+    AppLogger.shared.flush()
+  }
+}

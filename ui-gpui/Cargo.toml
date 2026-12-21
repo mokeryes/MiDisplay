@@ -11,6 +11,8 @@ name = "midisplay_gpui"
 crate-type = ["staticlib","rlib"]
 
 [dependencies]
+serde = { version="1", features=["derive"] }
+serde_json = "1"
 gpui = {version="=0.3.0",default-features=false}
 gpui_platform = {version="=0.3.0",default-features=false,features=["runtime_shaders","font-kit"]}
 raw-window-handle = "0.6"

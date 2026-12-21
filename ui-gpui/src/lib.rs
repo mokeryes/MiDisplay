@@ -6,12 +6,14 @@ mod calibration;
 mod center;
 mod icons;
 mod kit;
+mod live;
 mod model;
 mod panel;
 mod scene;
 use model::{Action, Model};
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum Message {
+    Snapshot(Box<live::Snapshot>),
     Host(u32, u32),
     Ui(Action),
 }
@@ -285,6 +287,10 @@ pub extern "C" fn md_run(callback: Event) {
                     }
                     _ => {
                         let a = match msg {
+                            Message::Snapshot(s) => {
+                                live::receive(*s);
+                                Action::Device(live::Op::Sync)
+                            }
                             Message::Ui(a) => a,
                             Message::Host(BRIGHTNESS, v) => Action::Light(v),
                             Message::Host(12, v) => Action::Page(v as usize),
@@ -316,6 +322,12 @@ pub extern "C" fn md_run(callback: Event) {
                             callback(113, 0, 0);
                             continue;
                         }
+                        if let Action::Device(op) = a {
+                            live::command(op, callback, cx, &mut model);
+                        }
+                        if matches!(a, Action::Modal(0)) {
+                            live::command(live::Op::Cancel, callback, cx, &mut model);
+                        }
                         model.apply(a);
                         if old.modal == 9 || model.modal == 9 {
                             let handle = identify_timer.clone();
@@ -342,9 +354,11 @@ pub extern "C" fn md_run(callback: Event) {
                             md_request(HIDE_RULERS, 0);
                         }
                         if let Action::Modal(30) = a {
-                            let name = model.current().label();
+                            let (name, key) = live::selected_name().unwrap_or_else(|| {
+                                (model.current().label(), model.selected as u32)
+                            });
                             let c = std::ffi::CString::new(name).unwrap();
-                            callback(109, c.as_ptr() as usize, model.selected as u32);
+                            callback(109, c.as_ptr() as usize, key);
                         }
                         if matches!(old.modal, 90 | 9) != matches!(model.modal, 90 | 9) {
                             callback(110, 0, matches!(model.modal, 90 | 9) as u32);
@@ -526,7 +540,11 @@ pub extern "C" fn md_run(callback: Event) {
                     let result = cx
                         .open_window(opts, move |w, cx| {
                             if role == CENTER {
-                                w.set_window_title("MiDisplay · GPUI G2");
+                                w.set_window_title(if live::enabled() {
+                                    "MiDisplay · GPUI G3"
+                                } else {
+                                    "MiDisplay · GPUI G2"
+                                });
                             }
                             cx.new(|_| Surface { role, index, model })
                         })

@@ -67,7 +67,18 @@ impl Kit {
             )
             .child(self.slider("brightness", s.light, Light))
     }
+    pub fn display_mark(&self, internal: bool, off: bool) -> Svg {
+        let base = if internal {
+            "M1.5 34h45"
+        } else {
+            "M24 31v6m-8 0h16"
+        };
+        svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="40" viewBox="0 0 48 40" fill="none" stroke="white" stroke-width="2.6" stroke-linecap="round"><rect x="3" y="3" width="42" height="27" rx="5"/><path d="{base}"/></svg>"#).as_bytes()).w(px(39.)).h(px(32.)).text_color(self.ink.opacity(if off {0.38} else {1.}))
+    }
     fn screen(&self) -> Div {
+        if let Some(view) = live::with(|s| self.live_panel(s)) {
+            return view;
+        }
         let m = self.m;
         let s = m.current();
         let others = m
@@ -86,8 +97,7 @@ impl Kit {
             .gap(px(8.))
             .justify_center()
             .children(others.map(|x| {
-                let base = if x.internal() {"M1.5 34h45"} else {"M24 31v6m-8 0h16"};
-                let mark = svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="40" viewBox="0 0 48 40" fill="none" stroke="white" stroke-width="2.6" stroke-linecap="round"><rect x="3" y="3" width="42" height="27" rx="5"/><path d="{base}"/></svg>"#).as_bytes()).w(px(39.)).h(px(32.)).text_color(self.ink.opacity(if x.off {0.38} else {1.}));
+                let mark = self.display_mark(x.internal(), x.off);
                 act(x.name, Select(x.id))
                     .w(px(102.))
                     .flex_col()
