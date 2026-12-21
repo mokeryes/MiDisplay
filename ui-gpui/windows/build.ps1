@@ -50,7 +50,7 @@ try {
     }
     $lib = "$dir/target/$target/release/midisplay_gpui.lib"
     $exe = if ($Live) { "MiDisplay-G3.exe" } else { "G2.exe" }
-    & cl.exe @flags windows/host.cpp "/Fo$dir/host.obj" "/Fe$dir/$exe" /link /MACHINE:X64 @linkOptions $lib @libs user32.lib psapi.lib shell32.lib advapi32.lib
+    & cl.exe @flags windows/host.cpp "/Fo$dir/host.obj" "/Fe$dir/$exe" /link /MACHINE:X64 @linkOptions $lib @libs user32.lib gdi32.lib psapi.lib shell32.lib advapi32.lib
     if ($LASTEXITCODE) { throw "$exe link failed ($LASTEXITCODE)" }
     Copy-Item -Path "assets/fonts/OFL.txt" -Destination "$dir/NotoSansSC-OFL.txt"
     if ($Smoke) {

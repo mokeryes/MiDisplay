@@ -6,6 +6,7 @@ mod calibration;
 mod center;
 mod icons;
 mod kit;
+mod layout;
 mod live;
 mod model;
 mod panel;
@@ -113,6 +114,10 @@ fn snapshot(index: u32, windows: &[Opened], cx: &mut App) {
 
 fn options(role: u32, display: &dyn PlatformDisplay) -> WindowOptions {
     let safe = display.visible_bounds();
+    #[cfg(windows)]
+    let factor = layout::md_layout_scale(safe.size.width.into(), safe.size.height.into());
+    #[cfg(not(windows))]
+    let factor = 1.;
     let mut rect = match role {
         RULERS => display.bounds(),
         NOTICE => Bounds::centered_at(
@@ -126,23 +131,30 @@ fn options(role: u32, display: &dyn PlatformDisplay) -> WindowOptions {
         PANEL => Bounds::centered_at(
             safe.center(),
             size(
-                px(388.).min(safe.size.width),
-                px(620.).min(safe.size.height),
+                px(388. * factor).min(safe.size.width),
+                px(620. * factor).min(safe.size.height),
             ),
         ),
         _ => Bounds::centered_at(
             safe.center(),
             size(
-                px(1110.).min(safe.size.width),
+                px(1110. * factor).min(safe.size.width),
                 px(if cfg!(target_os = "macos") {
                     776.
                 } else {
-                    744.
+                    744. * factor
                 })
                 .min(safe.size.height),
             ),
         ),
     };
+    #[cfg(windows)]
+    if role == PANEL {
+        rect.origin = point(
+            safe.right() - rect.size.width,
+            safe.bottom() - rect.size.height,
+        );
+    }
     // AppKit rounds opposite sides independently for half-point origins.
     rect.origin.x = rect.origin.x.floor();
     rect.origin.y = rect.origin.y.floor();
@@ -150,7 +162,7 @@ fn options(role: u32, display: &dyn PlatformDisplay) -> WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(rect)),
         display_id: Some(display.id()),
         titlebar: (role == CENTER).then(|| TitlebarOptions {
-            appears_transparent: cfg!(target_os = "macos"),
+            appears_transparent: cfg!(any(windows, target_os = "macos")),
             traffic_light_position: cfg!(target_os = "macos").then(|| point(px(22.), px(18.))),
             ..Default::default()
         }),
@@ -164,7 +176,9 @@ fn options(role: u32, display: &dyn PlatformDisplay) -> WindowOptions {
             _ => WindowBackgroundAppearance::Transparent,
         },
         focus: false,
-        show: false,
+        // Windows only applies initial bounds on show. The native host uses
+        // SetWindowPos, which bypasses GPUI's deferred placement for hidden windows.
+        show: cfg!(windows),
         is_resizable: role == CENTER,
         is_movable: role == CENTER,
         is_minimizable: role == CENTER,

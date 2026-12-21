@@ -3,6 +3,7 @@ use super::{
     model::{Action::*, *},
     *,
 };
+use crate::layout::ui;
 const NAMES: [&str; 5] = [
     "墨客儿的 AirPods Pro",
     "桌面音响",
@@ -21,36 +22,36 @@ pub(crate) const SIZE: [(i32, i32); 5] =
     [(600, 338), (600, 338), (540, 304), (356, 222), (310, 194)];
 impl Kit {
     pub(super) fn sheet(&self) -> Div {
-        self.card().px(px(22.)).py(px(20.))
+        self.card().px(ui(22.)).py(ui(20.))
     }
     fn group(&self, title: &str) -> Div {
-        self.sheet().child(bold(title.to_owned(), 17.).h(px(25.)))
+        self.sheet().child(bold(title.to_owned(), 17.).h(ui(25.)))
     }
     pub(super) fn count(&self, n: usize) -> Div {
         row()
-            .h(px(21.))
-            .px(px(8.))
+            .h(ui(21.))
+            .px(ui(8.))
             .rounded_full()
             .bg(self.pad)
             .child(bold(n.to_string(), 12.).text_color(self.sub))
     }
     fn jump(&self, i: usize, n: &str) -> Button {
         act(n, Page(i))
-            .gap(px(5.))
+            .gap(ui(5.))
             .text_color(self.sub)
             .child(bold(n.to_owned(), 12.))
             .child(self.icon("right", 14.).text_color(self.sub))
     }
     pub(super) fn pill(&self, n: &str, a: Action, ic: &str) -> Button {
         self.btn(n, a, ic, "", false)
-            .h(px(34.))
-            .px(px(12.))
-            .gap(px(7.))
+            .h(ui(34.))
+            .px(ui(12.))
+            .gap(ui(7.))
             .child(txt(n.to_owned(), 12.).font_weight(FontWeight::MEDIUM))
     }
     fn line(&self, title: &str, sub: &str) -> Div {
         col()
-            .gap(px(3.))
+            .gap(ui(3.))
             .flex_1()
             .min_w_0()
             .child(bold(title.to_owned(), 15.).truncate())
@@ -60,22 +61,22 @@ impl Kit {
     }
     pub(super) fn item(&self, h: f32, b: bool) -> Div {
         row()
-            .gap(px(13.))
-            .h(px(h))
+            .gap(ui(13.))
+            .h(ui(h))
             .flex_none()
             .when(b, |d| d.border_t_1().border_color(self.line))
     }
     fn switch(&self, i: usize) -> Button {
         let on = self.m.on(i);
         act(&format!("toggle{i}"), Switch(i))
-            .w(px(39.))
-            .h(px(23.))
+            .w(ui(39.))
+            .h(ui(23.))
             .rounded_full()
-            .p(px(3.))
+            .p(ui(3.))
             .bg(if on { self.ink } else { rgb(0xc7c9cf) })
             .when(on, |s| s.justify_end())
             .when(!on, |s| s.justify_start())
-            .child(div().size(px(17.)).rounded_full().shadow_sm().bg(if on {
+            .child(div().size(ui(17.)).rounded_full().shadow_sm().bg(if on {
                 self.face
             } else {
                 rgb(0xffffff)
@@ -88,28 +89,28 @@ impl Kit {
     }
     fn bubble(&self, w: f32) -> Div {
         row()
-            .size(px(w))
-            .rounded(px(15.))
+            .size(ui(w))
+            .rounded(ui(15.))
             .justify_center()
             .bg(self.pad)
             .shadow(self.shadow(false))
     }
     fn device(&self, h: usize, summary: bool) -> Button {
         act(DEV[h], Modal(1 + h))
-            .h(px(if summary { 78. } else { 73. }))
-            .px(px(if summary { 6. } else { 0. }))
-            .gap(px(13.))
+            .h(ui(if summary { 78. } else { 73. }))
+            .px(ui(if summary { 6. } else { 0. }))
+            .gap(ui(13.))
             .when(h > 0, |d| d.border_t_1().border_color(self.line))
             .child(self.bubble(46.).child(self.logo(h, 27.)))
             .child(
                 col()
                     .flex_1()
-                    .gap(px(3.))
+                    .gap(ui(3.))
                     .child(bold(DEV[h], if summary { 14. } else { 15. }))
                     .child(
                         row()
-                            .gap(px(5.))
-                            .child(div().size(px(6.)).rounded_full().bg(rgb(0x15996a)))
+                            .gap(ui(5.))
+                            .child(div().size(ui(6.)).rounded_full().bg(rgb(0x15996a)))
                             .child(txt(format!("{} · 已连接", HOSTS[h]), 12.).text_color(self.sub)),
                     ),
             )
@@ -125,7 +126,7 @@ impl Kit {
         let s = m.screens[i];
         let height = if quick || m.soft { 40. } else { 38. };
         if s.off || s.internal() || s.ports.contains(&None) || m.pending[i].is_some() {
-            let mut r = row().h(px(height)).justify_center();
+            let mut r = row().h(ui(height)).justify_center();
             if s.off {
                 return r.child(txt("已软关闭", 13.));
             }
@@ -140,14 +141,14 @@ impl Kit {
         }
         let order = if m.reversed[i] { [0, 1] } else { [1, 0] };
         self.track()
-            .h(px(height))
+            .h(ui(height))
             .children(order.into_iter().map(|h| {
                 self.segment(
                     &format!("input{i}-{h}"),
                     BeginInput(i, h, quick),
                     h == s.host,
                 )
-                .gap(px(6.))
+                .gap(ui(6.))
                 .child(
                     self.logo(h, 20.)
                         .text_color(if h == s.host { self.ink } else { self.sub }),
@@ -161,8 +162,8 @@ impl Kit {
     fn meter(&self, i: usize) -> Div {
         let s = self.m.screens[i];
         row()
-            .gap(px(10.))
-            .h(px(24.))
+            .gap(ui(10.))
+            .h(ui(24.))
             .when(s.off, |d| d.opacity(0.4))
             .child(self.icon("sun", 18.))
             .child(
@@ -170,7 +171,7 @@ impl Kit {
                     ScreenLight(i, v)
                 }),
             )
-            .child(bold(format!("{}%", s.light), 13.).w(px(35.)).text_right())
+            .child(bold(format!("{}%", s.light), 13.).w(ui(35.)).text_right())
     }
     fn panorama(&self) -> Div {
         if let Some(view) = live::with(|s| self.live_overview(s)) {
@@ -178,16 +179,16 @@ impl Kit {
         }
         let m = self.m;
         let head = row()
-            .h(px(36.))
+            .h(ui(36.))
             .child(bold("外接显示器", 17.))
             .child(self.count(3))
             .child(div().flex_1())
             .child(self.pill("屏幕排列", Page(2), "layout"))
             .child(
                 self.btn("cal", Action::Window(RULERS), "", "校准屏幕", true)
-                    .h(px(36.)),
+                    .h(ui(36.)),
             );
-        let mut displays = row().gap_0().mt(px(18.)).items_stretch();
+        let mut displays = row().gap_0().mt(ui(18.)).items_stretch();
         let mut order = [0usize, 1, 2];
         order.sort_by_key(|i| 600 * (*i as i32) + m.offsets[*i].0);
         for (j, i) in order.into_iter().enumerate() {
@@ -195,14 +196,14 @@ impl Kit {
             let id = format!("stand{i}");
             let machine = act(s.name, Select(s.id))
                 .on_click(|_, _, _| dispatch(Page(1)))
-                .h(px(157.))
+                .h(ui(157.))
                 .child(self.monitor(s, 211.));
             let power = self
                 .btn(&format!("power{i}"), ScreenPower(i), "power", "", false)
                 .absolute()
                 .right_0()
                 .top_0()
-                .size(px(32.))
+                .size(ui(32.))
                 .p_0()
                 .bg(self.face)
                 .opacity(if s.off { 1. } else { 0. })
@@ -212,8 +213,8 @@ impl Kit {
                 col()
                     .w(relative(1. / 3.))
                     .flex_none()
-                    .pl(px([4., 19., 33.][j]))
-                    .pr(px([32., 18., 4.][j]))
+                    .pl(ui([4., 19., 33.][j]))
+                    .pr(ui([32., 18., 4.][j]))
                     .when(j > 0, |d| d.border_l_1().border_color(self.line))
                     .child(
                         row()
@@ -226,36 +227,36 @@ impl Kit {
                     .child(
                         act(&format!("label{i}"), Select(s.id))
                             .on_click(|_, _, _| dispatch(Page(1)))
-                            .mt(px(14.))
-                            .h(px(26.))
+                            .mt(ui(14.))
+                            .h(ui(26.))
                             .child(bold(s.label(), 15.)),
                     )
                     .child(txt(s.spec(), 12.).text_center().text_color(self.sub))
-                    .child(div().mt(px(17.)).child(self.ports(i, false)))
-                    .child(div().mt(px(17.)).child(self.meter(i))),
+                    .child(div().mt(ui(17.)).child(self.ports(i, false)))
+                    .child(div().mt(ui(17.)).child(self.meter(i))),
             );
         }
-        self.sheet().pb(px(25.)).child(head).child(displays)
+        self.sheet().pb(ui(25.)).child(head).child(displays)
     }
     fn overview(&self) -> Div {
         let title = |s: &str, i, n: &str| {
             row()
                 .justify_between()
-                .h(px(32.))
-                .mb(px(5.))
+                .h(ui(32.))
+                .mb(ui(5.))
                 .child(bold(s.to_owned(), 17.))
                 .child(self.jump(i, n))
         };
         let devices = self
             .sheet()
-            .pb(px(13.))
+            .pb(ui(13.))
             .flex_1()
             .child(title("已连接设备", 3, "管理设备"))
             .child(self.device(0, true))
             .child(self.device(1, true));
         let mut audio = self
             .sheet()
-            .pb(px(13.))
+            .pb(ui(13.))
             .flex_1()
             .child(title("音频路由", 7, "混音器"));
         let mut count = 0;
@@ -267,15 +268,15 @@ impl Kit {
             audio =
                 audio.child(
                     act(NAMES[i], Page(7))
-                        .h(px(78.))
-                        .px(px(6.))
-                        .gap(px(13.))
+                        .h(ui(78.))
+                        .px(ui(6.))
+                        .gap(ui(13.))
                         .when(count > 0, |d| d.border_t_1().border_color(self.line))
                         .child(self.bubble(46.).child(
                             self.icon(["ear", "speaker", "monitor", "laptop", "ear"][i], 23.),
                         ))
                         .child(
-                            col().flex_1().gap(px(3.)).child(bold(NAMES[i], 14.)).child(
+                            col().flex_1().gap(ui(3.)).child(bold(NAMES[i], 14.)).child(
                                 txt(
                                     format!(
                                         "{} · {}",
@@ -295,10 +296,10 @@ impl Kit {
         if count == 0 {
             audio = audio.child(self.jump(7, "暂无音频路由"))
         }
-        col().gap(px(16.)).child(self.panorama()).child(
+        col().gap(ui(16.)).child(self.panorama()).child(
             row()
                 .items_stretch()
-                .gap(px(16.))
+                .gap(ui(16.))
                 .child(devices)
                 .child(audio),
         )
@@ -311,14 +312,14 @@ impl Kit {
         let s = m.current();
         let i = s.id as usize;
         let chooser = row()
-            .gap(px(8.))
+            .gap(ui(8.))
             .children(m.screens.iter().enumerate().map(|(j, t)| {
                 act(t.name, Select(t.id))
                     .flex_1()
                     .flex_col()
-                    .gap(px(10.))
-                    .h(px(128.))
-                    .rounded(px(16.))
+                    .gap(ui(10.))
+                    .h(ui(128.))
+                    .rounded(ui(16.))
                     .border_1()
                     .border_color(if i == j { self.ink } else { self.face })
                     .when(i == j, |d| d.bg(self.pad))
@@ -329,11 +330,11 @@ impl Kit {
             .sheet()
             .child(
                 row()
-                    .h(px(34.))
+                    .h(ui(34.))
                     .child(bold(s.label(), 20.))
                     .child(
                         act("rename", Modal(30))
-                            .size(px(28.))
+                            .size(ui(28.))
                             .child(self.icon("pencil", 16.)),
                     )
                     .child(div().flex_1())
@@ -341,7 +342,7 @@ impl Kit {
             )
             .child(
                 self.item(56., false)
-                    .mt(px(10.))
+                    .mt(ui(10.))
                     .justify_between()
                     .child(txt(
                         if s.internal() {
@@ -351,13 +352,13 @@ impl Kit {
                         },
                         14.,
                     ))
-                    .child(div().w(px(380.)).child(self.ports(i, false))),
+                    .child(div().w(ui(380.)).child(self.ports(i, false))),
             )
             .child(
                 self.item(56., true)
                     .justify_between()
                     .child(txt("亮度", 14.))
-                    .child(div().w(px(380.)).child(self.meter(i))),
+                    .child(div().w(ui(380.)).child(self.meter(i))),
             );
         let mut info = self.group("显示器信息").flex_1().gap_0();
         for (j, (k, v)) in [
@@ -370,7 +371,7 @@ impl Kit {
         {
             info = info.child(
                 self.item(48., j > 0)
-                    .when(j == 0, |d| d.mt(px(8.)))
+                    .when(j == 0, |d| d.mt(ui(8.)))
                     .justify_between()
                     .child(txt(k, 14.).text_color(self.sub))
                     .child(bold(v, 14.)),
@@ -383,7 +384,7 @@ impl Kit {
                 "信号源映射"
             })
             .flex_1()
-            .min_h(px(217.));
+            .min_h(ui(217.));
         for h in if m.reversed[i] { [0, 1] } else { [1, 0] } {
             if let Some(port) = s.ports[h] {
                 map = map.child(
@@ -393,7 +394,7 @@ impl Kit {
                                 .text_color(self.sub),
                         )
                         .when(s.host == h && !s.off && !s.internal(), |d| {
-                            d.child(div().size(px(6.)).rounded_full().bg(rgb(0x15996a)))
+                            d.child(div().size(ui(6.)).rounded_full().bg(rgb(0x15996a)))
                         })
                         .child(div().flex_1())
                         .child(self.logo(h, 20.))
@@ -421,41 +422,41 @@ impl Kit {
                 },
                 12.,
             )
-            .mt(px(12.))
+            .mt(ui(12.))
             .text_color(self.sub),
         );
         col()
-            .gap(px(16.))
-            .child(self.card().p(px(14.)).child(chooser))
+            .gap(ui(16.))
+            .child(self.card().p(ui(14.)).child(chooser))
             .child(ctrl)
-            .child(row().gap(px(16.)).items_stretch().child(info).child(map))
+            .child(row().gap(ui(16.)).items_stretch().child(info).child(map))
     }
     fn themes(&self) -> Div {
         let m = self.m;
-        let cards=row().gap(px(22.)).mt(px(18.)).children([false,true].map(|soft|{
+        let cards=row().gap(ui(22.)).mt(ui(18.)).children([false,true].map(|soft|{
  let name=if soft{"混合新拟态"}else{"Liquid Glass"};let on=m.soft==soft;
  let k=Kit::new(Model{soft,depth:60,..m});
  let mut ticks=String::new();
  for i in 0..=36{let a=(-135.+7.5*i as f32).to_radians();ticks+=&format!("M{} {}L{} {} ",60.+a.sin()*54.,60.-a.cos()*54.,60.+a.sin()*59.,60.-a.cos()*59.);}
  let gauge=format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><path stroke="white" d="{ticks}"/><path stroke="white" stroke-width="3" stroke-linecap="round" d="M90 40L96 36"/></svg>"#);
- let dial=row().size(px(120.)).relative().justify_center().child(row().gap_0().justify_center().rounded_full().size(px(98.)).bg(k.face).shadow(k.shadow(false)).child(bold("72",29.)).child(bold("%",15.).mt(px(10.)))).child(svg().data(gauge.as_bytes()).text_color(k.ink).size_full().absolute());
- let buttons=row().justify_between().children([false,true].map(|a|row().size(px(56.)).justify_center().rounded_full().bg(if a{k.ink}else{k.face}).shadow(k.shadow(false)).child(k.icon(if a{"wave"}else{"sun"},24.).text_color(if a{k.face}else{k.ink}))));
- let bar=div().h(px(9.)).bg(k.line).rounded_full().shadow(k.shadow(true)).child(div().w(relative(0.64)).h_full().rounded_full().bg(k.ink).relative().child(div().absolute().right(px(-9.)).top(px(-5.)).size(px(19.)).rounded_full().bg(k.face).shadow_md()));
- let swatch=row().bg(k.bg).when(!soft&&!m.dark,|d|d.bg(linear_gradient(120.,linear_color_stop(rgb(0xd9e5f4),0.),linear_color_stop(rgb(0xf1e6dc),1.)))).h(px(174.)).w_full().justify_around().rounded(px(14.)).shadow(k.shadow(true)).child(dial).child(col().w(px(134.)).gap(px(22.)).child(buttons).child(bar));
- act(name,Soft(soft)).flex_1().flex_col().p(px(11.)).gap(px(13.)).justify_start().h(px(237.)).rounded(px(20.)).bg(self.pad).shadow(self.shadow(on)).border_1().border_color(if on{self.ink}else{self.pad}).child(swatch).child(row().px(px(6.)).w_full().justify_between().child(bold(name,15.)).child(row().justify_center().size(px(18.)).rounded_full().border_1().border_color(self.sub).when(on,|d|d.bg(self.ink).child(self.icon("check",12.).text_color(self.bg)))))
+ let dial=row().size(ui(120.)).relative().justify_center().child(row().gap_0().justify_center().rounded_full().size(ui(98.)).bg(k.face).shadow(k.shadow(false)).child(bold("72",29.)).child(bold("%",15.).mt(ui(10.)))).child(svg().data(gauge.as_bytes()).text_color(k.ink).size_full().absolute());
+ let buttons=row().justify_between().children([false,true].map(|a|row().size(ui(56.)).justify_center().rounded_full().bg(if a{k.ink}else{k.face}).shadow(k.shadow(false)).child(k.icon(if a{"wave"}else{"sun"},24.).text_color(if a{k.face}else{k.ink}))));
+ let bar=div().h(ui(9.)).bg(k.line).rounded_full().shadow(k.shadow(true)).child(div().w(relative(0.64)).h_full().rounded_full().bg(k.ink).relative().child(div().absolute().right(ui(-9.)).top(ui(-5.)).size(ui(19.)).rounded_full().bg(k.face).shadow_md()));
+ let swatch=row().bg(k.bg).when(!soft&&!m.dark,|d|d.bg(linear_gradient(120.,linear_color_stop(rgb(0xd9e5f4),0.),linear_color_stop(rgb(0xf1e6dc),1.)))).h(ui(174.)).w_full().justify_around().rounded(ui(14.)).shadow(k.shadow(true)).child(dial).child(col().w(ui(134.)).gap(ui(22.)).child(buttons).child(bar));
+ act(name,Soft(soft)).flex_1().flex_col().p(ui(11.)).gap(ui(13.)).justify_start().h(ui(237.)).rounded(ui(20.)).bg(self.pad).shadow(self.shadow(on)).border_1().border_color(if on{self.ink}else{self.pad}).child(swatch).child(row().px(ui(6.)).w_full().justify_between().child(bold(name,15.)).child(row().justify_center().size(ui(18.)).rounded_full().border_1().border_color(self.sub).when(on,|d|d.bg(self.ink).child(self.icon("check",12.).text_color(self.bg)))))
  }));
         let colors =
             self.track()
-                .h(px(39.))
-                .w(px(300.))
+                .h(ui(39.))
+                .w(ui(300.))
                 .children(["浅色", "深色"].iter().enumerate().map(|(h, t)| {
                     self.segment(t, Dark(h == 1), m.dark == (h == 1))
                         .child(self.icon(if h == 0 { "sun" } else { "moon" }, 17.))
                         .child(txt(*t, 13.))
                 }));
         col()
-            .gap(px(16.))
-            .child(self.group("内置主题").pb(px(23.)).child(cards))
+            .gap(ui(16.))
+            .child(self.group("内置主题").pb(ui(23.)).child(cards))
             .child(
                 self.sheet()
                     .child(
@@ -470,7 +471,7 @@ impl Kit {
                                 .child(self.line("浮雕强度", "调整按钮、旋钮和滑轨的阴影深浅"))
                                 .child(
                                     row()
-                                        .w(px(300.))
+                                        .w(ui(300.))
                                         .child(self.slider("depth", m.depth, Depth))
                                         .child(bold(format!("{}%", m.depth), 13.)),
                                 ),
@@ -478,7 +479,7 @@ impl Kit {
                     })
                     .child(
                         self.setting(12, "减少动态效果", "停用页面过渡和电平动画", true)
-                            .h(px(76.)),
+                            .h(ui(76.)),
                     ),
             )
     }
@@ -496,7 +497,7 @@ impl Kit {
                 }),
         );
         col()
-            .gap(px(16.))
+            .gap(ui(16.))
             .child(
                 self.group("通用")
                     .child(self.setting(4, "登录时启动", "自动启动 MiDisplay 并驻留菜单栏", false))
@@ -514,7 +515,7 @@ impl Kit {
                     )
                     .child(
                         act("diagnose", Modal(23))
-                            .h(px(73.))
+                            .h(ui(73.))
                             .border_t_1()
                             .border_color(self.line)
                             .justify_between()
@@ -525,7 +526,7 @@ impl Kit {
     }
     fn records(&self, files: bool) -> Div {
         let m = self.m;
-        let filter = self.track().h(px(38.)).my(px(15.)).children(
+        let filter = self.track().h(ui(38.)).my(ui(15.)).children(
             ["全部", DEV[0], DEV[1]].iter().enumerate().map(|(i, n)| {
                 self.segment(n, Filter((i + 2) % 3), m.peer.unwrap_or(2) == (i + 2) % 3)
                     .child(txt(*n, 13.))
@@ -533,7 +534,7 @@ impl Kit {
         );
         let mut list = self
             .sheet()
-            .child(row().h(px(32.)).child(bold(
+            .child(row().h(ui(32.)).child(bold(
                 if files {
                     "传输记录"
                 } else {
@@ -594,9 +595,9 @@ impl Kit {
                             .when(current, |d| {
                                 d.child(
                                     div()
-                                        .h(px(4.))
+                                        .h(ui(4.))
                                         .rounded_full()
-                                        .mt(px(4.))
+                                        .mt(ui(4.))
                                         .bg(self.line)
                                         .child(
                                             div()
@@ -608,11 +609,11 @@ impl Kit {
                                 )
                             }),
                     )
-                    .child(self.btn(name, action, ic, "", false).size(px(40.)).p_0()),
+                    .child(self.btn(name, action, ic, "", false).size(ui(40.)).p_0()),
             );
         }
         col()
-            .gap(px(16.))
+            .gap(ui(16.))
             .child(list)
             .child(self.sheet().child(if files {
                 self.setting(10, "接收前确认", "收到新文件时询问是否接收", false)
@@ -622,7 +623,7 @@ impl Kit {
     }
     fn collaboration(&self) -> Div {
         col()
-            .gap(px(16.))
+            .gap(ui(16.))
             .child(
                 self.sheet()
                     .child(
@@ -655,17 +656,17 @@ impl Kit {
             .child(
                 row()
                     .justify_between()
-                    .h(px(32.))
+                    .h(ui(32.))
                     .child(bold("跨设备控制", 17.))
                     .child(self.jump(2, "排列与校准")),
             )
             .child(
                 row()
-                    .h(px(255.))
-                    .rounded(px(19.))
+                    .h(ui(255.))
+                    .rounded(ui(19.))
                     .bg(self.pad)
-                    .my(px(18.))
-                    .gap(px(44.))
+                    .my(ui(18.))
+                    .gap(ui(44.))
                     .justify_center()
                     .child(self.monitor(self.m.screens[3], 202.))
                     .child(self.icon(
@@ -691,7 +692,7 @@ impl Kit {
             .group("音频设置")
             .child(
                 self.setting(11, "回声消除", "使用外放和麦克风时自动介入", false)
-                    .h(px(66.)),
+                    .h(ui(66.)),
             )
             .child(
                 self.item(66., true)
@@ -704,23 +705,23 @@ impl Kit {
             );
         row()
             .items_start()
-            .gap(px(16.))
+            .gap(ui(16.))
             .child(self.audio_sized(true).flex_1())
             .child(
                 col()
-                    .w(px(351.))
-                    .gap(px(16.))
+                    .w(ui(351.))
+                    .gap(ui(16.))
                     .child(devices)
                     .child(settings),
             )
     }
     fn about(&self) -> Div {
-        self.sheet().child(row().h(px(84.)).pl(px(8.)).child(art(5).size(px(34.))).child(bold("MiDisplay",20.))).child(txt("控制中心 · 内置主题预览",14.)).child(self.item(73.,false).child(self.line("模拟环境","2 台电脑、3 台外接显示器、2 块内置屏幕"))).child(div().text_size(px(12.)).text_color(self.sub).child("本页面不会操作真实设备或修改系统配置。主题、明暗模式与浮雕强度保存在当前预览，设备模拟数据会在重启后重置。剪贴板页的复制按钮会复制所选示例文本。"))
+        self.sheet().child(row().h(ui(84.)).pl(ui(8.)).child(art(5).size(ui(34.))).child(bold("MiDisplay",20.))).child(txt("控制中心 · 内置主题预览",14.)).child(self.item(73.,false).child(self.line("模拟环境","2 台电脑、3 台外接显示器、2 块内置屏幕"))).child(div().text_size(ui(12.)).text_color(self.sub).child("本页面不会操作真实设备或修改系统配置。主题、明暗模式与浮雕强度保存在当前预览，设备模拟数据会在重启后重置。剪贴板页的复制按钮会复制所选示例文本。"))
     }
     fn layout(&self) -> Div {
         let m = self.m;
         let head = row()
-            .h(px(32.))
+            .h(ui(32.))
             .child(bold("屏幕排列", 17.))
             .child(
                 txt(
@@ -739,24 +740,24 @@ impl Kit {
             .child(self.pill("识别屏幕", Modal(9), "monitor"))
             .child(
                 self.btn("calibrate", Action::Window(RULERS), "", "校准屏幕", true)
-                    .h(px(32.)),
+                    .h(ui(32.)),
             );
         let z = m.zoom as f32 / 100.;
         let mut stage = div()
             .id("stage")
-            .h(px(505.))
+            .h(ui(505.))
             .bg(self.pad)
-            .rounded(px(19.))
+            .rounded(ui(19.))
             .relative()
             .overflow_hidden()
-            .on_mouse_move(move |e, _, _| {
+            .on_mouse_move(move |e, window, _| {
                 if e.pressed_button == Some(MouseButton::Left)
                     && let Some((i, x, y)) = m.drag
                 {
                     dispatch(Move(
                         i,
-                        ((f32::from(e.position.x) - x as f32) / z) as i32,
-                        ((f32::from(e.position.y) - y as f32) / z) as i32,
+                        (((f32::from(e.position.x) / layout::scale(window)) - x as f32) / z) as i32,
+                        (((f32::from(e.position.y) / layout::scale(window)) - y as f32) / z) as i32,
                     ))
                 }
             })
@@ -780,22 +781,24 @@ impl Kit {
                 act(s.name, Select(s.id))
                     .absolute()
                     .flex_col()
-                    .gap(px(2.))
+                    .gap(ui(2.))
                     .left(relative(left))
                     .top(relative(top))
                     .w(relative(w as f32 * scale * z / 804.))
                     .h(relative(h as f32 * scale * z / 505.))
                     .bg(self.face)
-                    .rounded(px(9.))
+                    .rounded(ui(9.))
                     .border_1()
                     .border_color(self.sub.opacity(0.65))
                     .child(self.logo(s.host, 32.))
                     .child(bold(s.label(), 13.))
-                    .on_mouse_down(MouseButton::Left, move |e, _, _| {
+                    .on_mouse_down(MouseButton::Left, move |e, window, _| {
                         dispatch(Start(
                             i,
-                            (f32::from(e.position.x) - dx as f32 * z) as i32,
-                            (f32::from(e.position.y) - dy as f32 * z) as i32,
+                            ((f32::from(e.position.x) / layout::scale(window)) - dx as f32 * z)
+                                as i32,
+                            ((f32::from(e.position.y) / layout::scale(window)) - dy as f32 * z)
+                                as i32,
                         ))
                     })
                     .on_click(move |e, _, _| {
@@ -806,13 +809,13 @@ impl Kit {
             );
         }
         self.card()
-            .p(px(18.))
-            .gap(px(16.))
+            .p(ui(18.))
+            .gap(ui(16.))
             .child(head)
             .child(stage.child(self.seams(z)))
             .child(
                 row()
-                    .h(px(32.))
+                    .h(ui(32.))
                     .justify_between()
                     .child(
                         txt("拖动屏幕调整位置，靠近边缘或中心线时自动吸附。", 12.)
@@ -820,7 +823,7 @@ impl Kit {
                     )
                     .child(
                         row()
-                            .child(div().w(px(14.)).h(px(4.)).bg(rgb(0x34d399)))
+                            .child(div().w(ui(14.)).h(ui(4.)).bg(rgb(0x34d399)))
                             .child(txt("可跨接缝", 12.)),
                     )
                     .child(
@@ -854,27 +857,27 @@ impl Kit {
         act("open-notice", Page([6, 3, 1][i]))
             .relative()
             .justify_start()
-            .w(px(347.))
-            .h(px(77.))
-            .pl(px(14.))
-            .pr(px(32.))
-            .gap(px(13.))
+            .w(ui(347.))
+            .h(ui(77.))
+            .pl(ui(14.))
+            .pr(ui(32.))
+            .gap(ui(13.))
             .bg(rgba(if self.m.dark { 0x242831df } else { 0xf8fafdcc }))
             .border_1()
             .border_color(rgba(if self.m.dark { 0xffffff24 } else { 0xffffffdb }))
-            .rounded(px(21.))
+            .rounded(ui(21.))
             .shadow(haze())
             .child(
                 div()
                     .relative()
-                    .size(px(43.))
+                    .size(ui(43.))
                     .child(art(5).size_full())
                     .child(
                         row()
                             .absolute()
-                            .right(px(-4.))
-                            .bottom(px(-3.))
-                            .size(px(21.))
+                            .right(ui(-4.))
+                            .bottom(ui(-3.))
+                            .size(ui(21.))
                             .rounded_full()
                             .border_2()
                             .border_color(self.face)
@@ -887,7 +890,7 @@ impl Kit {
             )
             .child(
                 col()
-                    .gap(px(3.))
+                    .gap(ui(3.))
                     .child(
                         bold(["已收到文件", "设计主机已连接", "信号源切换失败"][i], 14.)
                             .text_color(ink),
@@ -908,9 +911,9 @@ impl Kit {
                 row()
                     .id("dismiss-notice")
                     .absolute()
-                    .top(px(8.))
-                    .right(px(7.))
-                    .size(px(23.))
+                    .top(ui(8.))
+                    .right(ui(7.))
+                    .size(ui(23.))
                     .rounded_full()
                     .justify_center()
                     .hover(|d| d.bg(self.line))
@@ -936,11 +939,11 @@ impl Kit {
             reading.as_ref().map_or(s.light, |r| r.1)
         };
         row()
-            .w(px(316.))
-            .h(px(68.))
-            .pl(px(13.))
-            .pr(px(22.))
-            .gap(px(14.))
+            .w(ui(316.))
+            .h(ui(68.))
+            .pl(ui(13.))
+            .pr(ui(22.))
+            .gap(ui(14.))
             .rounded_full()
             .bg(rgba(if m.dark { 0x242831df } else { 0xf8fafdcc }))
             .border_1()
@@ -962,7 +965,7 @@ impl Kit {
             .child(
                 col()
                     .flex_1()
-                    .gap(px(8.))
+                    .gap(ui(8.))
                     .child(
                         row()
                             .justify_between()
@@ -987,7 +990,7 @@ impl Kit {
                         div()
                             .rounded_full()
                             .bg(rgba(if m.dark { 0xffffff30 } else { 0x171e2b28 }))
-                            .h(px(6.))
+                            .h(ui(6.))
                             .child(
                                 div()
                                     .rounded_full()
@@ -1002,12 +1005,12 @@ impl Kit {
         let m = self.m;
         let i = m.selected as usize;
         let stage = col()
-            .h(px(339.))
+            .h(ui(339.))
             .relative()
-            .rounded(px(24.))
+            .rounded(ui(24.))
             .overflow_hidden()
             .justify_between()
-            .p(px(16.))
+            .p(ui(16.))
             .child(
                 art(1)
                     .absolute()
@@ -1025,13 +1028,13 @@ impl Kit {
             .child(
                 row()
                     .justify_center()
-                    .mb(px(10.))
+                    .mb(ui(10.))
                     .child(self.indicator(false)),
             );
         let notice = self
             .sheet()
             .flex_1()
-            .h(px(297.))
+            .h(ui(297.))
             .justify_between()
             .child(
                 row()
@@ -1040,7 +1043,7 @@ impl Kit {
                     .child(self.pill("发送测试", Action::Window(NOTICE), "bell")),
             )
             .child(
-                self.track().h(px(38.)).children(
+                self.track().h(ui(38.)).children(
                     ["文件送达", "设备连接", "切换失败"]
                         .into_iter()
                         .enumerate()
@@ -1058,12 +1061,12 @@ impl Kit {
                 )
                 .text_color(self.sub),
             )
-            .child(self.setting(6, "文件送达通知", "", false).h(px(46.)))
-            .child(self.setting(7, "设备连接通知", "", true).h(px(49.)));
+            .child(self.setting(6, "文件送达通知", "", false).h(ui(46.)))
+            .child(self.setting(7, "设备连接通知", "", true).h(ui(49.)));
         let hud = self
             .sheet()
             .flex_1()
-            .h(px(297.))
+            .h(ui(297.))
             .justify_between()
             .child(
                 row()
@@ -1092,11 +1095,11 @@ impl Kit {
                     .child(bold(format!("{}%", m.volume), 13.)),
             )
             .child(txt("拖动滑块预览，点击喇叭切换静音。", 12.).text_color(self.sub))
-            .child(self.setting(9, "调节时显示浮层", "", true).h(px(49.)));
+            .child(self.setting(9, "调节时显示浮层", "", true).h(ui(49.)));
         col()
-            .gap(px(16.))
+            .gap(ui(16.))
             .child(stage)
-            .child(row().gap(px(16.)).child(notice).child(hud))
+            .child(row().gap(ui(16.)).child(notice).child(hud))
     }
     fn identify(&self, width: f32) -> Div {
         let m = self.m;
@@ -1128,11 +1131,11 @@ impl Kit {
             )
             .child(
                 glass()
-                    .rounded(px(36.))
+                    .rounded(ui(36.))
                     .items_center()
-                    .gap(px(10.))
-                    .px(px(56.))
-                    .py(px(36.))
+                    .gap(ui(10.))
+                    .px(ui(56.))
+                    .py(ui(36.))
                     .child(logo(s.host, 60.).text_color(rgb(0xffffff)))
                     .child(bold(s.label(), (width * 0.04).clamp(22., 56.)))
                     .child(
@@ -1144,10 +1147,10 @@ impl Kit {
                 glass()
                     .absolute()
                     .bottom(relative(0.06))
-                    .rounded(px(28.))
-                    .p(px(6.))
+                    .rounded(ui(28.))
+                    .p(ui(6.))
                     .flex_row()
-                    .gap(px(3.))
+                    .gap(ui(3.))
                     .children(
                         m.screens
                             .iter()
@@ -1155,17 +1158,17 @@ impl Kit {
                             .filter(|(_, s)| !s.off)
                             .map(|(j, t)| {
                                 act(&format!("identify{j}"), Identify(j))
-                                    .px(px(14.))
-                                    .h(px(36.))
+                                    .px(ui(14.))
+                                    .h(ui(36.))
                                     .rounded_full()
                                     .when(i == j, |d| d.bg(rgb(0xffffff)).text_color(rgb(0x18191d)))
-                                    .child(txt(t.label(), 13.).max_w(px(130.)).truncate())
+                                    .child(txt(t.label(), 13.).max_w(ui(130.)).truncate())
                             }),
                     )
                     .child(
                         act("exit-identify", Modal(0))
-                            .w(px(42.))
-                            .h(px(36.))
+                            .w(ui(42.))
+                            .h(ui(36.))
                             .child(icon("x", 16.).text_color(rgb(0xffffff))),
                     ),
             )
@@ -1177,10 +1180,10 @@ impl Kit {
             .bg(self.bg)
             .border_1()
             .border_color(self.line)
-            .rounded(px(28.))
-            .p(px(20.))
-            .gap(px(12.))
-            .w(px(438.))
+            .rounded(ui(28.))
+            .p(ui(20.))
+            .gap(ui(12.))
+            .w(ui(438.))
             .shadow(vec![shade(30., 80., 0x10122130)])
             .on_mouse_down_out(|_, _, _| dispatch(Modal(0)));
         let title = match n {
@@ -1198,7 +1201,7 @@ impl Kit {
         content = content.child(
             row().justify_between().child(bold(title, 18.)).child(
                 self.btn("cancel", Modal(0), "x", "", false)
-                    .size(px(32.))
+                    .size(ui(32.))
                     .p_0(),
             ),
         );
@@ -1214,7 +1217,7 @@ impl Kit {
                     content = content.child(
                         act(s.name, Select(s.id))
                             .on_click(|_, _, _| dispatch(Page(1)))
-                            .h(px(42.))
+                            .h(ui(42.))
                             .justify_start()
                             .child(self.icon("monitor", 18.))
                             .child(s.label())
@@ -1237,21 +1240,21 @@ impl Kit {
             30 => {
                 content = content.child(
                     row()
-                        .h(px(40.))
-                        .gap(px(10.))
+                        .h(ui(40.))
+                        .gap(ui(10.))
                         .child(
                             row()
                                 .flex_1()
                                 .h_full()
-                                .rounded(px(12.))
+                                .rounded(ui(12.))
                                 .bg(self.pad)
                                 .shadow(self.shadow(true))
-                                .px(px(14.))
+                                .px(ui(14.))
                                 .when(cfg!(not(target_os = "macos")), |d| {
                                     d.child(txt(m.current().label(), 14.))
                                 }),
                         )
-                        .child(self.btn("save-name", SaveName, "", "保存", true).w(px(72.))),
+                        .child(self.btn("save-name", SaveName, "", "保存", true).w(ui(72.))),
                 );
             }
             11 | 12 => {
@@ -1300,17 +1303,52 @@ impl Kit {
             .occlude()
             .child(content)
     }
-    pub fn center(&self, width: f32) -> Div {
+    #[cfg(windows)]
+    fn caption_buttons(&self, maximized: bool) -> Div {
+        use WindowControlArea::{Close, Max, Min};
+        let zoom = if maximized { "win-restore" } else { "win-max" };
+        let ink = self.ink;
+        row()
+            .gap_0()
+            .flex_none()
+            .child(div().w(ui(1.)).h(ui(22.)).mx(ui(12.)).bg(ink.opacity(0.16)))
+            .children(
+                [("minus", Min), (zoom, Max), ("win-close", Close)]
+                    .into_iter()
+                    .map(|(symbol, area)| {
+                        // GPUI maps these regions to native non-client hit tests on Windows.
+                        row()
+                            .id(symbol)
+                            .window_control_area(area)
+                            .w(ui(42.))
+                            .h(ui(38.))
+                            .justify_center()
+                            .rounded(ui(11.))
+                            .text_color(ink)
+                            .hover(move |d| {
+                                if symbol == "win-close" {
+                                    d.bg(ink.opacity(0.18))
+                                } else {
+                                    d.bg(ink.opacity(0.09))
+                                }
+                            })
+                            .child(self.icon(symbol, 18.))
+                    }),
+            )
+    }
+
+    pub fn center(&self, window: &gpui::Window) -> Div {
+        let width = f32::from(window.viewport_size().width) / layout::scale(window);
         let m = self.m;
         let mut nav = col()
             .id("nav")
             .overflow_y_scroll()
-            .w(px(216.))
+            .w(ui(216.))
             .flex_none()
             .h_full()
-            .px(px(14.))
-            .pb(px(18.))
-            .gap(px(2.))
+            .px(ui(14.))
+            .pb(ui(18.))
+            .gap(ui(2.))
             .border_r_1()
             .border_color(self.line)
             .when(!m.soft, |d| {
@@ -1322,13 +1360,18 @@ impl Kit {
             })
             .child(
                 row()
-                    .h(px(84.))
-                    .pt(px(28.))
+                    .h(ui(84.))
+                    .pt(ui(if cfg!(windows) { 0. } else { 28. }))
                     .flex_none()
-                    .pl(px(8.))
-                    .gap(px(9.))
-                    .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_move())
-                    .child(art(5).size(px(29.)))
+                    .pl(ui(8.))
+                    .gap(ui(9.))
+                    .when(cfg!(windows), |d| {
+                        d.window_control_area(WindowControlArea::Drag)
+                    })
+                    .when(!cfg!(windows), |d| {
+                        d.on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_move())
+                    })
+                    .child(art(5).size(ui(29.)))
                     .child(bold("MiDisplay", 18.).font_weight(FontWeight::BOLD)),
             );
         for (i, (sym, n)) in NAV.iter().enumerate() {
@@ -1340,27 +1383,27 @@ impl Kit {
             } {
                 nav = nav.child(
                     txt(g, 11.)
-                        .h(px(39.))
+                        .h(ui(39.))
                         .text_color(self.sub)
-                        .ml(px(16.))
-                        .pt(px(18.))
+                        .ml(ui(16.))
+                        .pt(ui(18.))
                         .flex_none(),
                 )
             }
             if i == 8 {
                 nav = nav
-                    .child(div().flex_1().min_h(px(5.)))
-                    .child(div().h(px(1.)).bg(self.line).mb(px(9.)).flex_none())
+                    .child(div().flex_1().min_h(ui(5.)))
+                    .child(div().h(ui(1.)).bg(self.line).mb(ui(9.)).flex_none())
             }
             let on = m.page == i;
             nav = nav.child(
                 act(n, Page(i))
                     .justify_start()
-                    .gap(px(13.))
-                    .pl(px(15.))
+                    .gap(ui(13.))
+                    .pl(ui(15.))
                     .rounded_full()
                     .flex_none()
-                    .h(px(if i >= 8 { 39. } else { 42. }))
+                    .h(ui(if i >= 8 { 39. } else { 42. }))
                     .when(on, |d| d.bg(self.ink).text_color(self.bg).shadow_sm())
                     .child(
                         self.icon(sym, 19.)
@@ -1370,15 +1413,20 @@ impl Kit {
             );
         }
         let head = row()
-            .h(px(84.))
-            .px(px(28.))
-            .gap(px(10.))
+            .h(ui(84.))
+            .px(ui(28.))
+            .gap(ui(10.))
             .flex_none()
             .child(
                 row()
                     .h_full()
                     .flex_1()
-                    .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_move())
+                    .when(cfg!(windows), |d| {
+                        d.window_control_area(WindowControlArea::Drag)
+                    })
+                    .when(!cfg!(windows), |d| {
+                        d.on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_move())
+                    })
                     .child(bold(NAV[m.page].1, 26.)),
             )
             .child(
@@ -1393,18 +1441,20 @@ impl Kit {
                     "",
                     false,
                 )
-                .size(px(40.))
+                .size(ui(40.))
                 .p_0()
                 .bg(self.face.opacity(0.76))
                 .shadow_sm(),
             )
             .child(
                 self.btn("panel", Action::Window(PANEL), "center", "快捷面板", false)
-                    .h(px(40.))
-                    .w(px(111.))
+                    .h(ui(40.))
+                    .w(ui(111.))
                     .bg(self.face.opacity(0.76))
                     .shadow_sm(),
             );
+        #[cfg(windows)]
+        let head = head.child(self.caption_buttons(window.is_maximized()));
         let body = match m.page {
             0 => self.overview(),
             1 => self.manage(),
@@ -1429,8 +1479,8 @@ impl Kit {
                 d.child(art(8).absolute().inset_0().size_full())
             })
             .text_color(self.ink)
-            .text_size(px(14.))
-            .line_height(px(20.))
+            .text_size(ui(14.))
+            .line_height(ui(20.))
             .child(nav)
             .child(
                 col().h_full().flex_1().min_w_0().child(head).child(
@@ -1439,9 +1489,9 @@ impl Kit {
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
-                        .px(px(26.))
-                        .pt(px(if m.soft { 10. } else { 0. }))
-                        .pb(px(24.))
+                        .px(ui(26.))
+                        .pt(ui(if m.soft { 10. } else { 0. }))
+                        .pb(ui(24.))
                         .child(body.flex_none()),
                 ),
             )
@@ -1524,7 +1574,7 @@ impl Kit {
                 d.child(
                     row()
                         .absolute()
-                        .bottom(px(25.))
+                        .bottom(ui(25.))
                         .w_full()
                         .justify_center()
                         .child(

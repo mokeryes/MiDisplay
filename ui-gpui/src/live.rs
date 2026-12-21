@@ -1,3 +1,4 @@
+use crate::layout::ui;
 // Versioned display bridge. The session owns opaque handles, not rows in the UI.
 use super::{
     kit::*,
@@ -427,7 +428,7 @@ impl Kit {
     }
     fn live_ports(&self, l: &State, s: &Screen, quick: bool) -> Div {
         let h = if quick { 40. } else { 38. };
-        let base = row().h(px(h)).justify_center();
+        let base = row().h(ui(h)).justify_center();
         if s.builtin {
             return base
                 .child(self.logo(LOCAL, 20.))
@@ -449,7 +450,7 @@ impl Kit {
                 .text_color(self.sub),
             );
         }
-        self.track().h(px(h)).child(
+        self.track().h(ui(h)).child(
             row()
                 .id(("live-ports", s.key as usize))
                 .overflow_x_scroll()
@@ -463,8 +464,8 @@ impl Kit {
                         Op::Sync
                     };
                     self.segment(&format!("in{}-{}", s.key, p.code), Device(action), active)
-                        .min_w(px(if p.host >= 0 { 78. } else { 54. }))
-                        .gap(px(6.))
+                        .min_w(ui(if p.host >= 0 { 78. } else { 54. }))
+                        .gap(ui(6.))
                         .when(p.host >= 0, |b| {
                             b.child(self.logo(p.host as usize, 20.).text_color(if active {
                                 self.ink
@@ -485,7 +486,7 @@ impl Kit {
             _ => "亮度",
         };
         if s.off || v < 0 {
-            return row().h(px(42.)).justify_center().child(
+            return row().h(ui(42.)).justify_center().child(
                 txt(
                     if s.off {
                         "已关闭 · 唤醒后可调整亮度"
@@ -504,7 +505,7 @@ impl Kit {
         );
         if quick {
             col()
-                .gap(px(5.))
+                .gap(ui(5.))
                 .child(
                     row()
                         .child(self.icon("sun", 19.))
@@ -515,11 +516,11 @@ impl Kit {
                 .child(slider)
         } else {
             row()
-                .gap(px(10.))
-                .h(px(24.))
+                .gap(ui(10.))
+                .h(ui(24.))
                 .child(self.icon("sun", 18.))
                 .child(slider)
-                .child(bold(format!("{v}%"), 13.).w(px(38.)).text_right())
+                .child(bold(format!("{v}%"), 13.).w(ui(38.)).text_right())
         }
     }
     fn live_status(&self, l: &State) -> Div {
@@ -536,12 +537,12 @@ impl Kit {
         let Some(s) = l.screen(l.selected) else {
             return self
                 .card()
-                .p(px(20.))
-                .gap(px(12.))
+                .p(ui(20.))
+                .gap(ui(12.))
                 .child(bold("暂无可用显示器", 15.))
                 .child(self.btn("rescan", Device(Op::Refresh), "reset", "刷新", false));
         };
-        let top = self.track().h(px(42.)).children((0..2).map(|h| {
+        let top = self.track().h(ui(42.)).children((0..2).map(|h| {
             self.segment(
                 &format!("host{h}"),
                 Device(Op::Host(h)),
@@ -561,8 +562,8 @@ impl Kit {
             .id("live-thumbs")
             .w_full()
             .overflow_x_scroll()
-            .h(px(78.))
-            .gap(px(8.))
+            .h(ui(78.))
+            .gap(ui(8.))
             .when(l.snapshot.displays.len() <= 4, |d| d.justify_center())
             .children(
                 l.snapshot
@@ -571,12 +572,12 @@ impl Kit {
                     .filter(|x| x.key != s.key && x.attached(l.remote))
                     .map(|x| {
                         act(&format!("thumb{}", x.key), Device(Op::Select(x.key)))
-                            .w(px(102.))
+                            .w(ui(102.))
                             .flex_none()
                             .flex_col()
-                            .gap(px(2.))
+                            .gap(ui(2.))
                             .child(self.display_mark(x.builtin, x.off))
-                            .child(bold(x.name.clone(), 12.).max_w(px(100.)).truncate())
+                            .child(bold(x.name.clone(), 12.).max_w(ui(100.)).truncate())
                             .child(
                                 txt(
                                     if x.builtin {
@@ -597,7 +598,7 @@ impl Kit {
                                     },
                                     11.,
                                 )
-                                .max_w(px(102.))
+                                .max_w(ui(102.))
                                 .truncate()
                                 .text_color(self.sub),
                             )
@@ -605,33 +606,33 @@ impl Kit {
             );
         let body = self
             .card()
-            .min_h(px(338.))
-            .p(px(12.))
+            .min_h(ui(338.))
+            .p(ui(12.))
             .justify_between()
             .child(top)
             .when(self.m.enabled(3), |d| d.child(thumbs))
             .child(
                 col()
                     .items_center()
-                    .gap(px(2.))
+                    .gap(ui(2.))
                     .child(self.live_image(s, 0, 122.))
                     .child(
                         bold(s.name.clone(), 15.)
-                            .mt(px(4.))
-                            .max_w(px(310.))
+                            .mt(ui(4.))
+                            .max_w(ui(310.))
                             .truncate(),
                     )
                     .child(txt(s.spec(), 12.).text_color(self.sub)),
             )
             .child(self.live_ports(l, s, true));
         col()
-            .gap(px(10.))
+            .gap(ui(10.))
             .child(body)
             .when(self.m.enabled(0), |d| {
                 d.child(
                     self.card()
-                        .h(px(81.))
-                        .px(px(18.))
+                        .h(ui(81.))
+                        .px(ui(18.))
                         .justify_center()
                         .child(self.live_meter(l, s, 0, true)),
                 )
@@ -645,7 +646,7 @@ impl Kit {
                         s.power(),
                         false,
                     )
-                    .h(px(42.))
+                    .h(ui(42.))
                     .bg(self.face),
                 )
             })
@@ -655,32 +656,32 @@ impl Kit {
         let screens: Vec<_> = l.snapshot.displays.iter().filter(|s| !s.builtin).collect();
         let count = screens.len();
         let head = row()
-            .h(px(36.))
+            .h(ui(36.))
             .child(bold("外接显示器", 17.))
             .child(self.count(count))
             .child(div().flex_1())
             .child(self.pill("屏幕排列", Page(2), "layout"))
             .child(
                 self.btn("cal", Action::Window(RULERS), "", "校准屏幕", true)
-                    .h(px(36.)),
+                    .h(ui(36.)),
             );
-        let mut wall = self.sheet().pb(px(25.)).child(head);
+        let mut wall = self.sheet().pb(ui(25.)).child(head);
         if count == 0 {
             wall = wall.child(
                 txt("未连接外接显示器", 14.)
                     .text_center()
                     .text_color(self.sub)
-                    .my(px(16.)),
+                    .my(ui(16.)),
             )
         }
-        let mut group = row().gap_0().mt(px(18.)).items_stretch().justify_center();
+        let mut group = row().gap_0().mt(ui(18.)).items_stretch().justify_center();
         for (i, s) in screens.iter().enumerate() {
             let k = s.key;
             let j = i % 3;
             let id = format!("stand{k}");
             let machine = act(&id, Device(Op::Select(k)))
                 .on_click(|_, _, _| dispatch(Page(1)))
-                .h(px(157.))
+                .h(ui(157.))
                 .child(self.live_image(s, i, 211.));
             let power = self
                 .btn(
@@ -693,7 +694,7 @@ impl Kit {
                 .absolute()
                 .right_0()
                 .top_0()
-                .size(px(32.))
+                .size(ui(32.))
                 .p_0()
                 .bg(self.face)
                 .opacity(if s.off { 1. } else { 0. })
@@ -703,8 +704,8 @@ impl Kit {
                 col()
                     .w(relative(1. / count.min(3) as f32))
                     .flex_none()
-                    .pl(px(if count < 3 { 24. } else { [4., 19., 33.][j] }))
-                    .pr(px(if count < 3 { 24. } else { [32., 18., 4.][j] }))
+                    .pl(ui(if count < 3 { 24. } else { [4., 19., 33.][j] }))
+                    .pr(ui(if count < 3 { 24. } else { [32., 18., 4.][j] }))
                     .when(j > 0, |d| d.border_l_1().border_color(self.line))
                     .child(
                         row()
@@ -717,17 +718,17 @@ impl Kit {
                     .child(
                         act(&format!("label{k}"), Device(Op::Select(k)))
                             .on_click(|_, _, _| dispatch(Page(1)))
-                            .mt(px(14.))
-                            .h(px(26.))
+                            .mt(ui(14.))
+                            .h(ui(26.))
                             .child(bold(s.name.clone(), 15.).truncate()),
                     )
                     .child(txt(s.spec(), 12.).text_center().text_color(self.sub))
-                    .child(div().mt(px(17.)).child(self.live_ports(l, s, false)))
-                    .child(div().mt(px(17.)).child(self.live_meter(l, s, i, false))),
+                    .child(div().mt(ui(17.)).child(self.live_ports(l, s, false)))
+                    .child(div().mt(ui(17.)).child(self.live_meter(l, s, i, false))),
             );
             if j == 2 || i + 1 == screens.len() {
                 wall = wall.child(group);
-                group = row().gap_0().mt(px(18.)).items_stretch().justify_center()
+                group = row().gap_0().mt(ui(18.)).items_stretch().justify_center()
             }
         }
         wall.child(self.live_status(l))
@@ -739,32 +740,32 @@ impl Kit {
         let chooser = row()
             .id("chooser")
             .overflow_x_scroll()
-            .gap(px(8.))
+            .gap(ui(8.))
             .children(l.snapshot.displays.iter().enumerate().map(|(j, t)| {
                 let on = s.key == t.key;
                 act(&format!("select{}", t.key), Device(Op::Select(t.key)))
                     .flex_1()
-                    .min_w(px(140.))
+                    .min_w(ui(140.))
                     .flex_col()
-                    .gap(px(10.))
-                    .h(px(128.))
-                    .rounded(px(16.))
+                    .gap(ui(10.))
+                    .h(ui(128.))
+                    .rounded(ui(16.))
                     .border_1()
                     .border_color(if on { self.ink } else { self.face })
                     .when(on, |d| d.bg(self.pad))
                     .child(self.live_image(t, j, if t.builtin { 84. } else { 102. }))
-                    .child(bold(t.name.clone(), 13.).max_w(px(138.)).truncate())
+                    .child(bold(t.name.clone(), 13.).max_w(ui(138.)).truncate())
             }));
         let ctrl = self
             .sheet()
             .child(
                 row()
-                    .h(px(34.))
+                    .h(ui(34.))
                     .child(bold(s.name.clone(), 20.).truncate())
                     .when(cfg!(target_os = "macos"), |d| {
                         d.child(
                             act("rename", Action::Modal(30))
-                                .size(px(28.))
+                                .size(ui(28.))
                                 .child(self.icon("pencil", 16.)),
                         )
                     })
@@ -776,7 +777,7 @@ impl Kit {
             )
             .child(
                 self.item(56., false)
-                    .mt(px(10.))
+                    .mt(ui(10.))
                     .justify_between()
                     .child(txt(
                         if s.builtin {
@@ -786,7 +787,7 @@ impl Kit {
                         },
                         14.,
                     ))
-                    .child(div().w(px(380.)).child(self.live_ports(l, s, false))),
+                    .child(div().w(ui(380.)).child(self.live_ports(l, s, false))),
             )
             .child(
                 self.item(56., true)
@@ -799,7 +800,7 @@ impl Kit {
                         },
                         14.,
                     ))
-                    .child(div().w(px(380.)).child(self.live_meter(l, s, 0, false))),
+                    .child(div().w(ui(380.)).child(self.live_meter(l, s, 0, false))),
             )
             .child(self.live_status(l));
         let mut info = self.sheet().flex_1().child(bold("显示器信息", 16.));
@@ -854,10 +855,10 @@ impl Kit {
             }))
             .child(txt(s.channel.clone(), 13.).text_color(self.sub));
         col()
-            .gap(px(16.))
+            .gap(ui(16.))
             .child(self.sheet().child(chooser))
             .child(ctrl)
-            .child(row().items_stretch().gap(px(16.)).child(info).child(map))
+            .child(row().items_stretch().gap(ui(16.)).child(info).child(map))
     }
 }
 pub fn confirm(k: &Kit) -> Option<Div> {
@@ -887,10 +888,10 @@ pub fn confirm(k: &Kit) -> Option<Div> {
                         .bg(k.bg)
                         .border_1()
                         .border_color(k.line)
-                        .rounded(px(28.))
-                        .p(px(20.))
-                        .gap(px(12.))
-                        .w(px(350.))
+                        .rounded(ui(28.))
+                        .p(ui(20.))
+                        .gap(ui(12.))
+                        .w(ui(350.))
                         .shadow(vec![shade(30., 80., 0x10122130)])
                         .child(
                             row()
@@ -898,7 +899,7 @@ pub fn confirm(k: &Kit) -> Option<Div> {
                                 .child(div().flex_1())
                                 .child(
                                     k.btn("cancel-live", Device(Op::Cancel), "x", "", false)
-                                        .size(px(32.))
+                                        .size(ui(32.))
                                         .p_0(),
                                 ),
                         )

@@ -3,6 +3,9 @@ use super::{
     model::{Action::*, *},
     *,
 };
+use crate::layout::ui;
+pub const CORNER_RADIUS: f32 = 31.;
+
 impl Kit {
     pub fn monitor(&self, s: Screen, w: f32) -> Div {
         let i = if w == 122. {
@@ -14,19 +17,19 @@ impl Kit {
             .items_center()
             .child(
                 div()
-                    .w(px(w))
-                    .h(px(w * 0.5625))
-                    .p(px(if i == 6 { 3.66 } else { 4. }))
+                    .w(ui(w))
+                    .h(ui(w * 0.5625))
+                    .p(ui(if i == 6 { 3.66 } else { 4. }))
                     .bg(rgb(0x1c1d21))
-                    .rounded(px(7.))
+                    .rounded(ui(7.))
                     .shadow_md()
-                    .when(!s.off, |d| d.child(art(i).size_full().rounded(px(3.)))),
+                    .when(!s.off, |d| d.child(art(i).size_full().rounded(ui(3.)))),
             )
             .when(!s.internal() && i != 6, |d| {
-                d.child(art(9).w(px(w * 0.24)).h(px(w * 0.15)))
+                d.child(art(9).w(ui(w * 0.24)).h(ui(w * 0.15)))
             })
             .when(!s.internal() && i == 6, |d| {
-                d.child(div().w(px(w * 0.16)).h(px(w * 0.112)).bg(linear_gradient(
+                d.child(div().w(ui(w * 0.16)).h(ui(w * 0.112)).bg(linear_gradient(
                     180.,
                     linear_color_stop(rgb(0x76787e), 0.),
                     linear_color_stop(rgb(0xc9cbcd), 1.),
@@ -34,14 +37,14 @@ impl Kit {
             })
             .child(
                 div()
-                    .w(px(w * if s.internal() {
+                    .w(ui(w * if s.internal() {
                         1.1
                     } else if i == 6 {
                         0.42
                     } else {
                         0.34
                     }))
-                    .h(px(3.))
+                    .h(ui(3.))
                     .rounded_full()
                     .shadow_sm()
                     .bg(linear_gradient(
@@ -57,7 +60,7 @@ impl Kit {
             return col().child(txt("已关闭 · 唤醒后可调整亮度", 13.).text_color(self.sub));
         }
         col()
-            .gap(px(5.))
+            .gap(ui(5.))
             .child(
                 row()
                     .child(self.icon("sun", 19.))
@@ -73,7 +76,7 @@ impl Kit {
         } else {
             "M24 31v6m-8 0h16"
         };
-        svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="40" viewBox="0 0 48 40" fill="none" stroke="white" stroke-width="2.6" stroke-linecap="round"><rect x="3" y="3" width="42" height="27" rx="5"/><path d="{base}"/></svg>"#).as_bytes()).w(px(39.)).h(px(32.)).text_color(self.ink.opacity(if off {0.38} else {1.}))
+        svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="40" viewBox="0 0 48 40" fill="none" stroke="white" stroke-width="2.6" stroke-linecap="round"><rect x="3" y="3" width="42" height="27" rx="5"/><path d="{base}"/></svg>"#).as_bytes()).w(ui(39.)).h(ui(32.)).text_color(self.ink.opacity(if off {0.38} else {1.}))
     }
     fn screen(&self) -> Div {
         if let Some(view) = live::with(|s| self.live_panel(s)) {
@@ -85,7 +88,7 @@ impl Kit {
             .screens
             .into_iter()
             .filter(|x| x.ports[m.host].is_some() && x.id != s.id);
-        let top = self.track().h(px(42.)).children((0..2).map(|h| {
+        let top = self.track().h(ui(42.)).children((0..2).map(|h| {
             self.segment(&format!("host{h}"), Host(h), m.host == h)
                 .child(
                     self.logo(h, 32.)
@@ -93,16 +96,16 @@ impl Kit {
                 )
         }));
         let thumbs = row()
-            .h(px(78.))
-            .gap(px(8.))
+            .h(ui(78.))
+            .gap(ui(8.))
             .justify_center()
             .children(others.map(|x| {
                 let mark = self.display_mark(x.internal(), x.off);
                 act(x.name, Select(x.id))
-                    .w(px(102.))
+                    .w(ui(102.))
                     .flex_col()
-                    .gap(px(1.))
-                    .child(mark.mb(px(4.)))
+                    .gap(ui(1.))
+                    .child(mark.mb(ui(4.)))
                     .child(bold(
                         if x.internal() {
                             "内置屏幕".to_string()
@@ -115,28 +118,28 @@ impl Kit {
             }));
         let body = self
             .card()
-            .min_h(px(338.))
-            .p(px(12.))
+            .min_h(ui(338.))
+            .p(ui(12.))
             .justify_between()
             .child(top)
             .when(m.enabled(3), |d| d.child(thumbs))
             .child(
                 col()
                     .items_center()
-                    .gap(px(2.))
+                    .gap(ui(2.))
                     .child(self.monitor(s, 122.))
-                    .child(bold(s.label(), 15.).mt(px(4.)))
+                    .child(bold(s.label(), 15.).mt(ui(4.)))
                     .child(txt(s.spec(), 12.).text_color(self.sub)),
             )
             .child(self.ports(s.id as usize, true));
         col()
-            .gap(px(10.))
+            .gap(ui(10.))
             .child(body)
             .when(m.enabled(0), |d| {
                 d.child(
                     self.card()
-                        .h(px(81.))
-                        .px(px(18.))
+                        .h(ui(81.))
+                        .px(ui(18.))
                         .justify_center()
                         .child(self.light()),
                 )
@@ -144,18 +147,18 @@ impl Kit {
             .when(m.enabled(2), |d| {
                 d.child(
                     self.btn("power", Power, "power", m.power_label(), false)
-                        .h(px(42.))
+                        .h(ui(42.))
                         .bg(self.face),
                 )
             })
     }
     pub fn devices(&self) -> Div {
         self.track()
-            .rounded(px(16.))
-            .h(px(62.))
+            .rounded(ui(16.))
+            .h(ui(62.))
             .children((0..2).map(|h| {
                 self.segment(DEV[h], Peer(h), self.m.peer == Some(h))
-                    .rounded(px(13.))
+                    .rounded(ui(13.))
                     .child(self.logo(h, 28.))
                     .child(
                         col()
@@ -200,17 +203,17 @@ impl Kit {
         }
         let mut body = self
             .card()
-            .min_h(px(if files { 174. } else { 164. }))
-            .p(px(16.))
-            .gap(px(6.))
+            .min_h(ui(if files { 174. } else { 164. }))
+            .p(ui(16.))
+            .gap(ui(6.))
             .child(heading);
         for (i, (symbol, title, sub)) in data.into_iter().enumerate() {
             if self.m.peer.is_some_and(|v| v != i) {
                 continue;
             }
-            let mut r = row().h(px(48.)).child(self.icon(symbol, 17.)).child(
+            let mut r = row().h(ui(48.)).child(self.icon(symbol, 17.)).child(
                 col()
-                    .gap(px(3.))
+                    .gap(ui(3.))
                     .flex_1()
                     .child(txt(title, 13.))
                     .child(txt(sub, 11.).text_color(self.sub)),
@@ -225,14 +228,14 @@ impl Kit {
                         "",
                         false,
                     )
-                    .size(px(32.))
+                    .size(ui(32.))
                     .p_0(),
                 );
             }
             if !files {
                 r = r.child(
                     act(title, Copy(i))
-                        .size(px(26.))
+                        .size(ui(26.))
                         .child(self.icon("right", 16.)),
                 );
             } else if i == 1 {
@@ -250,7 +253,7 @@ impl Kit {
             if i == 0 {
                 body = body.child(
                     div()
-                        .h(px(if files { 4. } else { 1. }))
+                        .h(ui(if files { 4. } else { 1. }))
                         .rounded_full()
                         .bg(self.line)
                         .when(files, |d| {
@@ -263,11 +266,11 @@ impl Kit {
     }
     fn sync_page(&self) -> Div {
         col()
-            .gap(px(10.))
+            .gap(ui(10.))
             .child(
                 self.card()
-                    .p(px(16.))
-                    .gap(px(9.))
+                    .p(ui(16.))
+                    .gap(ui(9.))
                     .child(
                         row()
                             .justify_between()
@@ -301,23 +304,28 @@ impl Kit {
             .focusable()
             .tab_stop(true)
             .cursor_pointer()
-            .rounded(px(12.))
+            .rounded(ui(12.))
             .relative()
             .overflow_hidden()
             .bg(self.pad)
             .focus_visible(|d| d.border_1().border_color(self.sub))
             .child(bg)
-            .on_mouse_down(MouseButton::Left, move |e, _, _| {
-                dispatch(BeginGain(i, f32::from(e.position.x) as i32))
+            .on_mouse_down(MouseButton::Left, move |e, window, _| {
+                dispatch(BeginGain(
+                    i,
+                    (f32::from(e.position.x) / layout::scale(window)) as i32,
+                ))
             })
-            .on_mouse_move(move |e, _, _| {
+            .on_mouse_move(move |e, window, _| {
                 if e.pressed_button == Some(MouseButton::Left) && m.gain_drag.is_some() {
-                    dispatch(DragGain(f32::from(e.position.x) as i32))
+                    dispatch(DragGain(
+                        (f32::from(e.position.x) / layout::scale(window)) as i32,
+                    ))
                 }
             })
-            .on_mouse_up(MouseButton::Left, move |e, _, _| {
+            .on_mouse_up(MouseButton::Left, move |e, window, _| {
                 if let Some((_, start, _)) = m.gain_drag
-                    && (start - f32::from(e.position.x) as i32).abs() < 3
+                    && (start - (f32::from(e.position.x) / layout::scale(window)) as i32).abs() < 3
                 {
                     if i < 2 && m.dial {
                         dispatch(Route(m.endpoint, i))
@@ -360,8 +368,8 @@ impl Kit {
             return button
                 .flex_1()
                 .h_full()
-                .px(px(10.))
-                .gap(px(8.))
+                .px(ui(10.))
+                .gap(ui(8.))
                 .text_color(fg)
                 .bg(if on { self.ink } else { self.pad })
                 .when(on, |d| d.child(self.signal(fg)))
@@ -386,7 +394,7 @@ impl Kit {
                     .with_animation(
                         "ticker",
                         Animation::new(std::time::Duration::from_secs(6)).repeat(),
-                        |d, t| d.ml(px(-48. * (1. - (2. * t - 1.).abs()))),
+                        |d, t| d.ml(ui(-48. * (1. - (2. * t - 1.).abs()))),
                     )
                     .into_any_element()
             } else {
@@ -394,8 +402,8 @@ impl Kit {
             };
             button = button
                 .h_full()
-                .w(px(if wide { 185. } else { 144. }))
-                .px(px(8.))
+                .w(ui(if wide { 185. } else { 144. }))
+                .px(ui(8.))
                 .child(self.icon(if muted { "silent" } else { ic }, 18.))
                 .child(
                     col()
@@ -432,7 +440,7 @@ impl Kit {
         };
         let top = row()
             .child(
-                self.track().h(px(40.)).flex_1().children(
+                self.track().h(ui(40.)).flex_1().children(
                     ["输出设备", "麦克风"]
                         .into_iter()
                         .enumerate()
@@ -452,14 +460,14 @@ impl Kit {
                     false,
                 )
                 .bg(self.face)
-                .size(px(40.))
+                .size(ui(40.))
                 .p_0(),
             );
         let route = |i: usize, h: usize| {
             let on = m.routes[mic][i] & (1 << h) != 0;
             act(&format!("route{i}-{h}"), Route(i, h))
                 .flex_1()
-                .rounded(px(13.))
+                .rounded(ui(13.))
                 .h_full()
                 .bg(if on { self.ink } else { self.pad })
                 .text_color(if on { self.bg } else { self.sub })
@@ -471,9 +479,9 @@ impl Kit {
                             d.child(
                                 div()
                                     .absolute()
-                                    .right(px(9.))
-                                    .top(px(9.))
-                                    .size(px(5.))
+                                    .right(ui(9.))
+                                    .top(ui(9.))
+                                    .size(ui(5.))
                                     .rounded_full()
                                     .bg(rgb(0x16a57b)),
                             )
@@ -485,15 +493,15 @@ impl Kit {
         };
         let mut body = self
             .card()
-            .p(px(12.))
-            .gap(px(6.))
-            .h(px(if wide { 397. } else { 330. }));
+            .p(ui(12.))
+            .gap(ui(6.))
+            .h(ui(if wide { 397. } else { 330. }));
         if !m.dial {
             body = body.child(
                 row()
-                    .gap(px(6.))
-                    .h(px(44.))
-                    .child(div().w(px(if wide { 185. } else { 144. })))
+                    .gap(ui(6.))
+                    .h(ui(44.))
+                    .child(div().w(ui(if wide { 185. } else { 144. })))
                     .children((0..2).map(|h| {
                         if mic == 0 {
                             self.audio_gain(h, "", "", wide).into_any_element()
@@ -512,7 +520,7 @@ impl Kit {
                     row()
                         .flex_1()
                         .min_h_0()
-                        .gap(px(6.))
+                        .gap(ui(6.))
                         .child(self.audio_gain(i + 2, name, symbol(i), wide))
                         .child(route(i, 0))
                         .child(route(i, 1)),
@@ -523,36 +531,36 @@ impl Kit {
             let start = if mic == 0 { m.first } else { 0 };
             let strip = self
                 .track()
-                .rounded(px(14.))
-                .h(px(56.))
+                .rounded(ui(14.))
+                .h(ui(56.))
                 .when(mic == 0, |d| d.child(act("prev", First(0)).child("‹")))
                 .children((start..(start + 4).min(names.len())).map(|i| {
                     self.segment(names[i], Endpoint(i), ep == i)
                         .min_w_0()
                         .flex_col()
                         .gap_0()
-                        .rounded(px(12.))
+                        .rounded(ui(12.))
                         .child(self.icon(symbol(i), 16.))
                         .relative()
                         .when(m.routes[mic][i] != 0 && !m.cut(i + 2), |d| {
                             d.child(
                                 div()
                                     .absolute()
-                                    .right(px(7.))
-                                    .top(px(6.))
-                                    .size(px(5.))
+                                    .right(ui(7.))
+                                    .top(ui(6.))
+                                    .size(ui(5.))
                                     .rounded_full()
                                     .bg(rgb(0x16a57b)),
                             )
                         })
-                        .child(div().w(px(62.)).overflow_hidden().child({
+                        .child(div().w(ui(62.)).overflow_hidden().child({
                             let title = txt(names[i], 11.);
                             if names[i].chars().count() > 10 && !m.on(12) {
                                 title
                                     .with_animation(
                                         "endpoint-ticker",
                                         Animation::new(std::time::Duration::from_secs(6)).repeat(),
-                                        |d, t| d.ml(px(-55. * (1. - (2. * t - 1.).abs()))),
+                                        |d, t| d.ml(ui(-55. * (1. - (2. * t - 1.).abs()))),
                                     )
                                     .into_any_element()
                             } else {
@@ -569,7 +577,7 @@ impl Kit {
                         .justify_around()
                         .child(
                             self.btn("minus", Gain(v.saturating_sub(1)), "minus", "", false)
-                                .size(px(34.))
+                                .size(ui(34.))
                                 .px_0()
                                 .bg(self.face)
                                 .border_1()
@@ -578,7 +586,7 @@ impl Kit {
                         .child(self.knob(v, names[ep]))
                         .child(
                             self.btn("plus", Gain(v + 1), "plus", "", false)
-                                .size(px(34.))
+                                .size(ui(34.))
                                 .px_0()
                                 .bg(self.face)
                                 .border_1()
@@ -587,12 +595,12 @@ impl Kit {
                 )
                 .child(
                     row()
-                        .h(px(46.))
+                        .h(ui(46.))
                         .child(self.audio_gain(0, "", "", wide))
                         .child(self.audio_gain(1, "", "", wide)),
                 );
         }
-        let mut live = self.card().p(px(14.)).gap(px(5.));
+        let mut live = self.card().p(ui(14.)).gap(ui(5.));
         if mic == 1 {
             let bits = m.routes[1][ep];
             live = live
@@ -639,8 +647,8 @@ impl Kit {
                     continue;
                 }
                 let mut r = row()
-                    .gap(px(5.))
-                    .child(div().size(px(6.)).rounded_full().bg(rgb(0x17a479)))
+                    .gap(ui(5.))
+                    .child(div().size(ui(6.)).rounded_full().bg(rgb(0x17a479)))
                     .child(txt(*name, 12.))
                     .child(div().flex_1());
                 for h in 0..2 {
@@ -669,14 +677,14 @@ impl Kit {
                 live = live.child(txt("暂无连接", 12.))
             }
         }
-        col().gap(px(10.)).child(top).child(body).child(live)
+        col().gap(ui(10.)).child(top).child(body).child(live)
     }
     pub fn panel(&self) -> Div {
         let m = self.m;
         let tabs = row()
-            .h(px(48.))
+            .h(ui(48.))
             .flex_none()
-            .p(px(4.))
+            .p(ui(4.))
             .gap_0()
             .rounded_full()
             .bg(self.face)
@@ -699,15 +707,21 @@ impl Kit {
         };
         col()
             .size_full()
-            .rounded(px(31.))
+            .rounded(ui(CORNER_RADIUS))
             .overflow_hidden()
             .bg(self.bg)
             .text_color(self.ink)
-            .p(px(15.))
-            .gap(px(10.))
+            .p(ui(15.))
+            .gap(ui(10.))
             .relative()
             .when(!m.dark && !m.soft, |d| {
-                d.child(art(7).absolute().inset_0().size_full().rounded(px(31.)))
+                d.child(
+                    art(7)
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .rounded(ui(CORNER_RADIUS)),
+                )
             })
             .child(tabs)
             .child(
@@ -720,13 +734,13 @@ impl Kit {
             )
             .child(
                 row()
-                    .h(px(40.))
+                    .h(ui(40.))
                     .flex_none()
                     .justify_between()
                     .child(
                         self.btn("settings", Action::Window(CENTER), "settings", "", false)
                             .bg(self.face)
-                            .size(px(40.))
+                            .size(ui(40.))
                             .p_0()
                             .shadow_sm(),
                     )

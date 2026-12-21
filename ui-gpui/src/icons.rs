@@ -62,6 +62,9 @@ pub fn path(name: &str) -> &'static str {
         "palette" => "M12 3a9 9 0 0 0 0 18q3 0 2-3t3-3q5 0 4-5T12 3M7 10h1M11 7h1M16 9h1",
         "dial" => "M4 19a10 10 0 1 1 16 0M12 13l5-6M13 13a1 1 0 1 1-2 0a1 1 0 1 1 2 0",
         "plus" => "M5 12h14M12 5v14",
+        "win-max" => "M5 5h14v14H5z",
+        "win-restore" => "M4 8h12v12H4zM8 8V4h12v12h-4",
+        "win-close" => "M5 5l14 14M19 5L5 19",
         "minus" => "M5 12h14",
         _ => "",
     }

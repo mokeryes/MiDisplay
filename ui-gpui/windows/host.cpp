@@ -8,6 +8,8 @@
 #include "g3_ui.hpp"
 #include <deque>
 #endif
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <memory>
 #include <psapi.h>
@@ -108,6 +110,27 @@ void issue(unsigned code, unsigned arg = 0)
     if (!md_request(code, arg))
         fail();
 }
+// The Windows backdrop can show through the transparent GPUI corners.
+// Clip to the client area, excluding any non-client frame and corner hit targets.
+bool clipPanel(HWND win)
+{
+    RECT frame{}, client{};
+    POINT origin{};
+    const auto dpi = GetDpiForWindow(win);
+    if (!dpi || !GetWindowRect(win, &frame) || !GetClientRect(win, &client) || !ClientToScreen(win, &origin))
+        return false;
+    const int diameter = 2 * md_panel_radius(client.right, dpi);
+    OffsetRect(&client, origin.x - frame.left, origin.y - frame.top);
+    // CreateRoundRectRgn excludes the bottom and right edges.
+    HRGN region = CreateRoundRectRgn(client.left, client.top, client.right + 1, client.bottom + 1, diameter, diameter);
+    if (!region)
+        return false;
+    if (SetWindowRgn(win, region, TRUE))
+        return true; // Windows now owns the region.
+    DeleteObject(region);
+    return false;
+}
+
 void configure(HWND win, unsigned role)
 {
     if (!matches(win, GetCurrentProcessId()))
@@ -124,6 +147,8 @@ void configure(HWND win, unsigned role)
     if (role == 1)
     {
         panel = win;
+        if (!clipPanel(win))
+            std::fprintf(stderr, "Could not clip the shortcut panel\n");
         // Anchor to the work area adjacent to the primary taskbar.
         x = info.rcWork.right - width;
         y = info.rcWork.bottom - height;
@@ -168,8 +193,19 @@ void configure(HWND win, unsigned role)
     std::printf("role=%u dpi=%u client=%ldx%ld\n", role, dpi, rect.right, rect.bottom);
     // Exact dimensions belong to the dual-screen smoke test. A smaller work
     // area or fractional DPI must never terminate an interactive session.
-    if (!preview && role == 1 && (!dpi || MulDiv(rect.right, 96, dpi) != 388 || MulDiv(rect.bottom, 96, dpi) != 620))
-        fail();
+    if (!preview && role == 1)
+    {
+        if (!dpi)
+            return fail();
+        const float scale = dpi / 96.f;
+        const auto work = info.rcWork;
+        const float workWidth = (work.right - work.left) / scale;
+        const float workHeight = (work.bottom - work.top) / scale;
+        const float zoom = md_layout_scale(workWidth, workHeight);
+        if (std::abs(rect.right - std::min(workWidth, 388.f * zoom) * scale) > 1.f ||
+            std::abs(rect.bottom - std::min(workHeight, 620.f * zoom) * scale) > 1.f)
+            fail();
+    }
 }
 LRESULT CALLBACK receive(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
 {
