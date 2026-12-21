@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -818,6 +819,286 @@ namespace ClipboardAndFileSync
         std::unordered_map<std::string, uint64_t> m_tombstones;
     };
 
+    inline constexpr size_t kMaxClipboardHistoryEntries = 10u;
+    inline constexpr size_t kMaxClipboardHistoryPayloadBytes = 2u * 1024u * 1024u;
+
+    struct ClipboardHistorySummary
+    {
+        uint32_t id{ 0u };
+        bool isImage{ false };
+        std::string textPreview;
+        std::string peerName;
+        uint64_t receivedEpochSec{ 0u };
+    };
+
+    // 将换行符规范化为空格，并在完整 UTF-8 码点边界上安全截断（同时满足 <= maxCodepoints 与 <= maxBytes）
+    inline std::string BuildClipboardHistoryTextPreview(
+        std::string_view utf8Text,
+        size_t maxCodepoints = 96u,
+        size_t maxBytes = 96u)
+    {
+        std::string out;
+        out.reserve((std::min)(utf8Text.size(), maxBytes));
+        size_t codepoints = 0u;
+        size_t i = 0u;
+        size_t const n = utf8Text.size();
+
+        while (i < n && codepoints < maxCodepoints && out.size() < maxBytes)
+        {
+            unsigned char const c = static_cast<unsigned char>(utf8Text[i]);
+            if (c < 0x80u)
+            {
+                if (c == '\r')
+                {
+                    if (n - i >= 2u && utf8Text[i + 1u] == '\n')
+                    {
+                        i += 2u;
+                    }
+                    else
+                    {
+                        i += 1u;
+                    }
+                    out.push_back(' ');
+                }
+                else if (c == '\n')
+                {
+                    i += 1u;
+                    out.push_back(' ');
+                }
+                else
+                {
+                    i += 1u;
+                    out.push_back(static_cast<char>(c));
+                }
+                ++codepoints;
+                continue;
+            }
+
+            size_t seqLen = 0u;
+            bool valid = false;
+            if ((c & 0xE0u) == 0xC0u)
+            {
+                seqLen = 2u;
+                if (c >= 0xC2u && n - i >= 2u)
+                {
+                    unsigned char const b1 = static_cast<unsigned char>(utf8Text[i + 1u]);
+                    valid = (b1 & 0xC0u) == 0x80u;
+                }
+            }
+            else if ((c & 0xF0u) == 0xE0u)
+            {
+                seqLen = 3u;
+                if (n - i >= 3u)
+                {
+                    unsigned char const b1 = static_cast<unsigned char>(utf8Text[i + 1u]);
+                    unsigned char const b2 = static_cast<unsigned char>(utf8Text[i + 2u]);
+                    valid = (b1 & 0xC0u) == 0x80u
+                        && (b2 & 0xC0u) == 0x80u
+                        && !(c == 0xE0u && b1 < 0xA0u)
+                        && !(c == 0xEDu && b1 >= 0xA0u);
+                }
+            }
+            else if ((c & 0xF8u) == 0xF0u)
+            {
+                seqLen = 4u;
+                if (c <= 0xF4u && n - i >= 4u)
+                {
+                    unsigned char const b1 = static_cast<unsigned char>(utf8Text[i + 1u]);
+                    unsigned char const b2 = static_cast<unsigned char>(utf8Text[i + 2u]);
+                    unsigned char const b3 = static_cast<unsigned char>(utf8Text[i + 3u]);
+                    valid = (b1 & 0xC0u) == 0x80u
+                        && (b2 & 0xC0u) == 0x80u
+                        && (b3 & 0xC0u) == 0x80u
+                        && !(c == 0xF0u && b1 < 0x90u)
+                        && !(c == 0xF4u && b1 >= 0x90u);
+                }
+            }
+
+            if (!valid)
+            {
+                ++i;
+                continue;
+            }
+            if (out.size() + seqLen > maxBytes)
+            {
+                break;
+            }
+            out.append(utf8Text.data() + i, seqLen);
+            i += seqLen;
+            ++codepoints;
+        }
+        return out;
+    }
+
+    // 线程安全最近 10 条接收剪贴板历史环形缓冲区（纯 C++20，零 Win32 依赖）
+    // - 单条上限 2 MiB（对齐 Mac 端 Collaboration.swift）
+    // - 对端 owner 变更或 syncEnabled=false 时自动清空历史，防止跨对端串号泄露
+    // - ClipboardHistorySummary 绝不暴露原始 PNG 字节
+    class ClipboardHistoryStore
+    {
+    public:
+        struct HistoryPayload
+        {
+            bool isImage{ false };
+            std::string utf8Text;
+            std::vector<uint8_t> pngBytes;
+        };
+
+        uint32_t RecordText(
+            std::string const& utf8Text,
+            std::string const& peerHostId,
+            std::string const& peerName,
+            uint64_t epochSec)
+        {
+            if (utf8Text.empty() || utf8Text.size() > kMaxClipboardHistoryPayloadBytes)
+            {
+                return 0u;
+            }
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (peerHostId != m_currentOwnerHostId)
+            {
+                m_entries.clear();
+                m_currentOwnerHostId = peerHostId;
+            }
+            Entry entry{};
+            entry.id = AllocateIdLocked();
+            entry.isImage = false;
+            entry.textPreview = BuildClipboardHistoryTextPreview(utf8Text);
+            entry.peerName = peerName;
+            entry.receivedEpochSec = epochSec;
+            entry.utf8Text = utf8Text;
+            m_entries.push_front(std::move(entry));
+            while (m_entries.size() > kMaxClipboardHistoryEntries)
+            {
+                m_entries.pop_back();
+            }
+            return m_entries.front().id;
+        }
+
+        uint32_t RecordImagePng(
+            std::vector<uint8_t> pngBytes,
+            std::string const& peerHostId,
+            std::string const& peerName,
+            uint64_t epochSec)
+        {
+            if (pngBytes.empty() || pngBytes.size() > kMaxClipboardHistoryPayloadBytes)
+            {
+                return 0u;
+            }
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (peerHostId != m_currentOwnerHostId)
+            {
+                m_entries.clear();
+                m_currentOwnerHostId = peerHostId;
+            }
+            Entry entry{};
+            entry.id = AllocateIdLocked();
+            entry.isImage = true;
+            entry.textPreview = "\xE5\x9B\xBE\xE7\x89\x87"; // "图片"
+            entry.peerName = peerName;
+            entry.receivedEpochSec = epochSec;
+            entry.pngBytes = std::move(pngBytes);
+            m_entries.push_front(std::move(entry));
+            while (m_entries.size() > kMaxClipboardHistoryEntries)
+            {
+                m_entries.pop_back();
+            }
+            return m_entries.front().id;
+        }
+
+        void SyncOwner(std::string const& peerHostId, bool syncEnabled)
+        {
+            (void)SyncOwnerInternal(peerHostId, syncEnabled);
+        }
+
+        void Clear()
+        {
+            (void)ClearInternal();
+        }
+
+        std::vector<ClipboardHistorySummary> Summaries() const
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            std::vector<ClipboardHistorySummary> out;
+            out.reserve(m_entries.size());
+            for (auto const& entry : m_entries)
+            {
+                out.push_back(ClipboardHistorySummary{
+                    entry.id,
+                    entry.isImage,
+                    entry.textPreview,
+                    entry.peerName,
+                    entry.receivedEpochSec,
+                });
+            }
+            return out;
+        }
+
+        std::optional<HistoryPayload> FindPayload(uint32_t id) const
+        {
+            if (id == 0u) return std::nullopt;
+            std::lock_guard<std::mutex> lock(m_mutex);
+            for (auto const& entry : m_entries)
+            {
+                if (entry.id == id)
+                {
+                    return HistoryPayload{ entry.isImage, entry.utf8Text, entry.pngBytes };
+                }
+            }
+            return std::nullopt;
+        }
+
+    private:
+        friend class Manager;
+
+        struct Entry
+        {
+            uint32_t id{ 0u };
+            bool isImage{ false };
+            std::string textPreview;
+            std::string peerName;
+            uint64_t receivedEpochSec{ 0u };
+            std::string utf8Text;
+            std::vector<uint8_t> pngBytes;
+        };
+
+        uint32_t AllocateIdLocked() noexcept
+        {
+            uint32_t id = m_nextId++;
+            if (id == 0u)
+            {
+                id = m_nextId++;
+            }
+            return id;
+        }
+
+        bool SyncOwnerInternal(std::string const& peerHostId, bool syncEnabled)
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (!syncEnabled || peerHostId != m_currentOwnerHostId)
+            {
+                bool const hadEntries = !m_entries.empty();
+                m_entries.clear();
+                m_currentOwnerHostId = peerHostId;
+                return hadEntries;
+            }
+            return false;
+        }
+
+        bool ClearInternal()
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            bool const hadEntries = !m_entries.empty();
+            m_entries.clear();
+            return hadEntries;
+        }
+
+        mutable std::mutex m_mutex;
+        std::string m_currentOwnerHostId;
+        uint32_t m_nextId{ 1u };
+        std::deque<Entry> m_entries;
+    };
+
     struct PendingRemoteFileSummary
     {
         bool armed{ false };
@@ -841,6 +1122,7 @@ namespace ClipboardAndFileSync
         std::function<bool(PeerProtocol::PeerMessageType, std::string_view /*json*/, uint16_t /*streamId*/)> sendControlJson;
         std::function<bool(PeerProtocol::PeerMessageType, uint8_t const*, size_t, uint16_t /*streamId*/)> sendBulkMessage;
         std::function<void()> onStateChanged;
+        std::function<void()> onHistoryChanged;
         std::function<void(bool /*active*/)> onTransferTimerNeeded;
         // 目标端收到 0x2B(enter/cancel) 或 0x2C 提交后，同步点亮/熄灭对端光标旁 10 类 Direct2D 拖拽文件浮标
         std::function<void(bool /*active*/, ClipboardSync::DragFileIconKind, int /*itemCount*/)> onRemoteDragVisualChanged;
@@ -936,6 +1218,12 @@ namespace ClipboardAndFileSync
         bool ResumeTransferBySlot(uint32_t slotId, std::string const& reason = "user_resumed");
         bool CancelTransferBySlot(uint32_t slotId, std::string const& reason = "user_cancelled");
         void DismissTransferBySlot(uint32_t slotId);
+
+        // 最近 10 条接收剪贴板历史接口（线程安全）
+        std::vector<ClipboardHistorySummary> GetClipboardHistorySummaries() const;
+        bool CopyClipboardHistoryEntry(uint32_t id);
+        void ClearClipboardHistory();
+        void SyncClipboardHistoryOwner(std::string const& peerHostId, bool syncEnabled);
 
         UiSnapshot GetUiSnapshot() const;
 
