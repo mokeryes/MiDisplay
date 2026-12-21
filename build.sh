@@ -160,6 +160,14 @@ else
   fi
 fi
 
+# 随包分发许可证与第三方开源声明（满足 libopus / webrtc_aec3 BSD-3-Clause 二进制分发条款）
+mkdir -p "$APP/Contents/Resources"
+for doc in LICENSE THIRD_PARTY_LICENSES.md; do
+  if [ -f "$doc" ]; then
+    cp "$doc" "$APP/Contents/Resources/$doc"
+  fi
+done
+
 KEYCHAIN_ARGS=()
 if [[ -n "${CODESIGN_KEYCHAIN:-}" ]]; then
   KEYCHAIN_ARGS=(--keychain "$CODESIGN_KEYCHAIN")
