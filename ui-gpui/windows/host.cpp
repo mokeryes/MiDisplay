@@ -166,7 +166,9 @@ void configure(HWND win, unsigned role)
     GetClientRect(win, &rect);
     auto dpi = GetDpiForWindow(win);
     std::printf("role=%u dpi=%u client=%ldx%ld\n", role, dpi, rect.right, rect.bottom);
-    if (role == 1 && (!dpi || MulDiv(rect.right, 96, dpi) != 388 || MulDiv(rect.bottom, 96, dpi) != 620))
+    // Exact dimensions belong to the dual-screen smoke test. A smaller work
+    // area or fractional DPI must never terminate an interactive session.
+    if (!preview && role == 1 && (!dpi || MulDiv(rect.right, 96, dpi) != 388 || MulDiv(rect.bottom, 96, dpi) != 620))
         fail();
 }
 LRESULT CALLBACK receive(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
