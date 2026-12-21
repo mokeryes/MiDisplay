@@ -12,6 +12,18 @@ pub(crate) struct Track {
     pub effective: Vec<u32>,
     pub hint: String,
 }
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct AudioSyncTelemetry {
+    pub backend: String,        // "rustSyncV3" | "legacy"
+    pub mode: String,           // "bypass" | "solo" | "sync"
+    pub codec: String,          // "pcm16" | "opus" | "idle"
+    pub secure: bool,           // Phase 3.5 mda2-aead-v1 AEAD 激活态
+    pub clock_synced: bool,     // M2 凸包媒体时钟锁定态
+    pub clock_offset_us: i64,   // 对端 - 本机时钟偏移 (us)
+    pub sync_error_us: i32,     // worst_audio_sync_err_us / RenderResult.sync_error_us
+    pub calibration: String,    // "idle" | "running" | "ok:+12.4ms" | "failed"
+}
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub(crate) struct Mixer {
     pub hosts: [Option<Track>; 2],
@@ -25,6 +37,8 @@ pub(crate) struct Mixer {
     pub tap: bool,
     pub bridge: String,
     pub master: Track,
+    #[serde(default)]
+    pub sync: Option<AudioSyncTelemetry>,
 }
 pub(crate) fn mixer() -> Option<Mixer> {
     with(|s| s.snapshot.audio.clone()).flatten()
@@ -166,7 +180,7 @@ pub(crate) fn update(a: Action, old: &Model, m: &mut Model) -> Option<Op> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, Mixer, Model, Op, State, Track};
+    use super::{Action, AudioSyncTelemetry, Mixer, Model, Op, State, Track};
     fn track(id: u32) -> Track {
         Track {
             id,
@@ -193,6 +207,7 @@ mod tests {
             tap: false,
             bridge: String::new(),
             master: track(0),
+            sync: None,
         }
     }
     #[test]
@@ -229,5 +244,31 @@ mod tests {
         assert!(mix.valid());
         mix.inputs.push(track(2));
         assert!(!mix.valid());
+    }
+    #[test]
+    fn mixer_sync_telemetry_is_backward_compatible() {
+        let legacy: Mixer = serde_json::from_str(
+            r#"{"hosts":[null,null],"outputs":[],"inputs":[],"dial":false,"visible":true,"aec":false,"processing":false,"keys":false,"tap":false,"bridge":"","master":{"id":0,"name":"主音量","icon":"speaker","volume":50,"muted":false,"bits":0,"active":false,"effective":[],"hint":""}}"#,
+        )
+        .unwrap();
+        assert!(legacy.sync.is_none());
+
+        let with_sync: Mixer = serde_json::from_str(
+            r#"{"hosts":[null,null],"outputs":[],"inputs":[],"dial":false,"visible":true,"aec":true,"processing":true,"keys":false,"tap":false,"bridge":"","master":{"id":0,"name":"主音量","icon":"speaker","volume":50,"muted":false,"bits":0,"active":false,"effective":[],"hint":""},"sync":{"backend":"rustSyncV3","mode":"sync","codec":"opus","secure":true,"clockSynced":true,"clockOffsetUs":-12400,"syncErrorUs":350,"calibration":"ok:+12.4ms"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            with_sync.sync,
+            Some(AudioSyncTelemetry {
+                backend: "rustSyncV3".into(),
+                mode: "sync".into(),
+                codec: "opus".into(),
+                secure: true,
+                clock_synced: true,
+                clock_offset_us: -12_400,
+                sync_error_us: 350,
+                calibration: "ok:+12.4ms".into(),
+            })
+        );
     }
 }
