@@ -215,7 +215,6 @@ final class InputSwitchHUD {
         duration: TimeInterval,
         targetDisplayId: CGDirectDisplayID?
     ) {
-        #if GPUI_G3
         if let hardware {
             if case .kvmBidirectionalArrow = iconMode {
                 hardware.notify(1, title, subtitle ?? "", page: 4)
@@ -224,7 +223,6 @@ final class InputSwitchHUD {
             }
             return
         }
-        #endif
         model.iconMode = iconMode
         model.title = title
         model.subtitle = subtitle

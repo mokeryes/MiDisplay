@@ -49,7 +49,6 @@ final class ScreenCalibrationController: ObservableObject {
     private var sessionTsMs: Int64 = 0
     private var startedWithConnectedPeer: Bool = false
     private var currentResolution = WorkspaceSeamResolution(seams: [], borders: [])
-    #if GPUI_G3
     private var initialLayout: UnifiedWorkspaceLayout?
     private var initialOrigins: [(key: String, id: CGDirectDisplayID, bounds: CGRect)] = []
     private var initialCursor: CGPoint?
@@ -100,7 +99,6 @@ final class ScreenCalibrationController: ObservableObject {
         peerLink.commitCalibrationUnifiedLayout(layout, broadcastToPeer: broadcast && peerLink.isConnected)
         onRefreshLocalDisplays?()
     }
-    #endif
     private var lastCommittedLayout: UnifiedWorkspaceLayout?
     private var lastCursorSyncSentMs: Int64 = 0
     private var lastLocalCursorMm: CGPoint?
@@ -282,9 +280,7 @@ final class ScreenCalibrationController: ObservableObject {
         activeSeamDrag = nil
         liveDraftDisplays = nil
         lastCommittedLayout = effectiveCurrentLayout()
-        #if GPUI_G3
         captureBaseline()
-        #endif
         lastCursorSyncSentMs = 0
 
         if peerHasActiveDisplays {
@@ -326,11 +322,7 @@ final class ScreenCalibrationController: ObservableObject {
             overlay.hideDragReadout()
             softKvm.finishCalibrationSeamDragVisualIfNeeded(warpTo: nil, isRemoteInjected: drag.isRemoteInjected)
         }
-        #if GPUI_G3
         abortCalibration(reason: "abort_safety", notifyPeer: true)
-        #else
-        commitAndFinishCalibration(logReason: "user_commit_esc")
-        #endif
     }
 
     func commitAndFinishCalibration(logReason: String = "user_commit") {
@@ -339,13 +331,11 @@ final class ScreenCalibrationController: ObservableObject {
         let finalId = calibrationId
         let finalInitiator = initiatorHostId
         let finalDriver = activeDriverHostId
-        #if GPUI_G3
         guard baselineIsCurrent() else {
             reportLayoutFailure()
             abortCalibration(reason: "abort_safety", notifyPeer: true)
             return
         }
-        #endif
         let hadIntraChanges = hasIntraHostOriginChanges
 
         // 若仍在拖蓝边时被外部按钮触发完成，先计算并落盘草稿
@@ -376,7 +366,6 @@ final class ScreenCalibrationController: ObservableObject {
                     suppressWindowMs: Self.calibrationSuppressWindowMs,
                     forceApplyEvenIfUnchanged: true
                 )
-                #if GPUI_G3
                 guard let confirmed = changes, confirmed.allSatisfy({ item in
                     let point = CGDisplayBounds(item.displayId).origin
                     return abs(point.x - item.newOrigin.x) <= 1 && abs(point.y - item.newOrigin.y) <= 1
@@ -385,7 +374,6 @@ final class ScreenCalibrationController: ObservableObject {
                     abortCalibration(reason: "abort_safety", notifyPeer: true)
                     return
                 }
-                #endif
                 if let changes, !changes.isEmpty {
                     onRefreshLocalDisplays?()
                     if let cursorBefore {
@@ -419,9 +407,7 @@ final class ScreenCalibrationController: ObservableObject {
         let finalInitiator = initiatorHostId
         let finalDriver = activeDriverHostId
 
-        #if GPUI_G3
         restoreDraftOrigin(broadcast: notifyPeer && startedWithConnectedPeer)
-        #endif
         if notifyPeer && startedWithConnectedPeer && peerLink.isConnected {
             let payload = CalibrationStateSyncPayload(
                 calibrationId: finalId,
@@ -645,15 +631,11 @@ final class ScreenCalibrationController: ObservableObject {
         }
 
         let capturedSessionId = calibrationId
-        #if GPUI_G3
         if localIntraChanged { hasIntraHostOriginChanges = true }
-        #endif
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            #if GPUI_G3
             guard self.isActive, self.calibrationId == capturedSessionId,
                   stampedLayout == nil || stampedLayout == self.lastCommittedLayout else { return }
-            #endif
             if let stamped = stampedLayout {
                 if localIntraChanged {
                     let changes = self.peerLink.applyUnifiedLayoutToLocalSystem(
@@ -744,9 +726,7 @@ final class ScreenCalibrationController: ObservableObject {
 
             // 若对端发起方正式点击「完成」，且本机期间存在同机多屏改动，则补提一次 `.permanently` 落盘并立即刷新本地拓扑
             let isNormalCommit = (payload.reason == "user_commit")
-            #if GPUI_G3
             if !isNormalCommit { restoreDraftOrigin(broadcast: false) }
-            #endif
             if isNormalCommit, hasIntraHostOriginChanges, let layout = effectiveCurrentLayout() {
                 let changes = peerLink.applyUnifiedLayoutToLocalSystem(
                     layout,
@@ -778,9 +758,7 @@ final class ScreenCalibrationController: ObservableObject {
         activeSeamDrag = nil
         liveDraftDisplays = nil
         lastCommittedLayout = effectiveCurrentLayout()
-        #if GPUI_G3
         captureBaseline()
-        #endif
         lastCursorSyncSentMs = 0
 
         softKvm.enterCalibrationSession(asDriver: localIsDriver)
@@ -860,11 +838,9 @@ final class ScreenCalibrationController: ObservableObject {
         pendingRefreshHoveredSeamId = nil
         activeSeamDrag = nil
         liveDraftDisplays = nil
-        #if GPUI_G3
         initialLayout = nil
         initialOrigins.removeAll()
         initialCursor = nil
-        #endif
         lastCommittedLayout = nil
         lastLocalCursorMm = nil
         currentResolution = WorkspaceSeamResolution(seams: [], borders: [])

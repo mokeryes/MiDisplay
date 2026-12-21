@@ -1,12 +1,7 @@
 import AppKit
 
 private func calibrationAccent(_ active: Bool, _ alpha: CGFloat) -> NSColor {
-    #if GPUI_G3
     return NSColor(srgbRed: 52/255, green: 211/255, blue: 153/255, alpha: alpha)
-    #else
-    return NSColor(srgbRed: active ? 94/255 : 42/255, green: active ? 234/255 : 168/255,
-                   blue: active ? 212/255 : 154/255, alpha: alpha)
-    #endif
 }
 import CoreGraphics
 import Foundation
@@ -1196,11 +1191,7 @@ private final class CalibrationDonePillView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    #if GPUI_G3
     private static let hintText = "可跨接缝 · 拖动滑块对齐 · Esc 取消"
-    #else
-    private static let hintText = "可跨接缝 · 拖动滑块对齐"
-    #endif
     private static let doneText = "完成"
 
     // 方案 C 熏黑曜石 + 双色图例色板
