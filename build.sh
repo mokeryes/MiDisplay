@@ -31,24 +31,39 @@ fi
 
 ROOT_DIR="$PWD"
 # 通用二进制（Apple Silicon + Intel）。只想快速出本机架构时可用 ARCHS=arm64 ./build.sh
-ARCHS="${ARCHS:-arm64 x86_64}" "${ROOT_DIR}/scripts/build-rust-core-macos.sh"
+ARCHS="${ARCHS:-arm64 x86_64}" "${ROOT_DIR}/scripts/build-rust-mac-bundle.sh"
 ARCHS=(${=ARCHS:-arm64 x86_64})
 CORE_SOURCES=("${(@f)$(find macos/Sources/Core -name '*.swift' | sort)}")
 APP_SOURCES=("${(@f)$(find macos/Sources/App -name '*.swift' | sort)}")
+GPUI_SOURCES=("${(@f)$(find macos/Sources/GPUI -name '*.swift' | sort)}")
 SLICE_DIR="$(mktemp -d build/slices.XXXXXX)"
 trap 'rm -rf "$SLICE_DIR"' EXIT
 SLICES=()
 for arch in "${ARCHS[@]}"; do
-  swiftc -O -swift-version 5 -parse-as-library \
+  swiftc -O -whole-module-optimization -swift-version 5 \
+    -module-name MiDisplay \
     "${SDK_ARGS[@]}" \
     -target "${arch}-apple-macos13.0" \
     -I "${ROOT_DIR}/third_party/webrtc_aec3/include" \
     -I "${ROOT_DIR}/core-rs/include" \
-    -L "${ROOT_DIR}/build/rust-core" \
-    -lmidisplay_core \
-    -lc++ \
+    -import-objc-header "${ROOT_DIR}/macos/Sources/GPUI/midisplay_mac_bridge.h" \
+    -L "${ROOT_DIR}/build/rust-mac" \
+    -lmidisplay_mac \
+    -lc++ -liconv \
+    -framework ApplicationServices \
+    -framework CoreVideo \
+    -framework Carbon \
+    -framework AppKit \
+    -framework CoreText \
+    -framework Security \
+    -framework UserNotifications \
+    -framework QuartzCore \
+    -framework CoreGraphics \
+    -framework UniformTypeIdentifiers \
+    -framework Metal \
     "${CORE_SOURCES[@]}" \
     "${APP_SOURCES[@]}" \
+    "${GPUI_SOURCES[@]}" \
     -o "$SLICE_DIR/MiDisplay-$arch"
   SLICES+=("$SLICE_DIR/MiDisplay-$arch")
 done

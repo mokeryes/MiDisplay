@@ -11,10 +11,9 @@ base="$PWD/build/MiDisplay.app"
 if [[ ! -d $base ]];then ARCHS=arm64 ./build.sh;fi
 mkdir -p build/g4
 sources=(macos/Sources/{Core,App}/**/*.swift)
-sources=(${sources:#*/MonitorSwitchApp.swift})
-flags=(-swift-version 5 -target arm64-apple-macos13.0 "${sdk[@]}" -DGPUI_G3 -I core-rs/include -I third_party/webrtc_aec3/include -import-objc-header ui-gpui/probe.h)
+flags=(-swift-version 5 -target arm64-apple-macos13.0 "${sdk[@]}" -I core-rs/include -I third_party/webrtc_aec3/include -import-objc-header macos/Sources/GPUI/midisplay_mac_bridge.h)
 if [[ "${1:-}" != --link ]];then
-  swiftc -O -whole-module-optimization -emit-object -module-name MiDisplayGPUI "${flags[@]}" "${sources[@]}" ui-gpui/macos/{Displays,Management,Tools,Collaboration,Audio,Arrangement,Preferences,main}.swift -o build/g4/host.o
+  swiftc -O -whole-module-optimization -emit-object -module-name MiDisplayGPUI "${flags[@]}" "${sources[@]}" macos/Sources/GPUI/*.swift -o build/g4/host.o
 fi
 [[ "${1:-}" != --host ]] || exit 0
 codesign --verify --deep --strict "$base"
@@ -30,8 +29,6 @@ ditto "$base" "$app"
 if [[ -f android/build/MiDisplayBLE.apk ]]; then cp android/build/MiDisplayBLE.apk "$app/Contents/Resources/"; fi
 bin="$app/Contents/MacOS/MiDisplay"
 rm "$bin"
-cp ui-gpui/assets/AppLogo-Mac.png ui-gpui/assets/fonts/NotoSansSC-400.ttf "$app/Contents/Resources/"
-cp ui-gpui/assets/fonts/OFL.txt "$app/Contents/Resources/NotoSansSC-OFL.txt"
 "$PWD/scripts/build-rust-mac-bundle.sh" arm64
 swiftc "${sdk[@]}" -target arm64-apple-macos13.0 build/g4/host.o "$PWD/build/rust-mac/libmidisplay_mac.a" -lc++ \
  -framework ApplicationServices -framework CoreVideo -framework Carbon -framework AppKit -framework CoreText -framework Security -framework UserNotifications -framework QuartzCore -framework CoreGraphics -framework UniformTypeIdentifiers -framework Metal -liconv -o "$bin"
