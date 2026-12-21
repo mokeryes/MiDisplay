@@ -242,39 +242,6 @@ impl State {
             .map_or(s.light, |p| p.value as i32)
     }
     fn send(&self, req: Request, callback: Event, cx: &mut AsyncApp) {
-        #[cfg(target_os = "windows")]
-        {
-            #[repr(C)]
-            struct WinRequest {
-                serial: u64,
-                key: u32,
-                generation: u32,
-                op: u32,
-                value: u32,
-            }
-            let op = match req.op {
-                "select" => 1,
-                "light" => 2,
-                "input" => 3,
-                "power" => 4,
-                "refresh" => 5,
-                "all" => 6,
-                _ => return,
-            };
-            let wire = WinRequest {
-                serial: req.request,
-                key: req.key,
-                generation: req.generation,
-                op,
-                value: req.value,
-            };
-            callback(
-                121,
-                (&wire as *const WinRequest) as usize,
-                std::mem::size_of::<WinRequest>() as u32,
-            );
-        }
-        #[cfg(not(target_os = "windows"))]
         if let Ok(bytes) = serde_json::to_vec(&req) {
             callback(120, bytes.as_ptr() as usize, bytes.len() as u32);
         }
@@ -355,10 +322,10 @@ impl State {
             }
             Op::Select(k) => {
                 if let Some(s) = self.screen(k) {
-                    let sync_target = if cfg!(target_os = "windows") {
-                        !s.builtin
+                    let sync_target = if self.snapshot.preferences.is_some() {
+                        s.physical()
                     } else {
-                        self.snapshot.preferences.is_some() && s.physical()
+                        !s.builtin
                     };
                     self.remote &= s.attached(true);
                     self.selected = k;
@@ -800,18 +767,18 @@ impl Kit {
             .child(div().flex_1())
             .child(self.pill("屏幕排列", Page(2), "layout"))
             .child(
-                #[cfg(not(windows))]
                 self.btn(
                     "cal",
-                    Device(Op::Setting(0, "layout.start", 0)),
+                    if l.snapshot.layout.is_some() {
+                        Device(Op::Setting(0, "layout.start", 0))
+                    } else {
+                        Action::Window(RULERS)
+                    },
                     "",
                     "校准屏幕",
                     true,
                 )
                 .h(ui(36.)),
-                #[cfg(windows)]
-                self.btn("cal", Action::Window(RULERS), "", "校准屏幕", true)
-                    .h(ui(36.)),
             );
         let mut wall = self.sheet().pb(ui(25.)).child(head);
         if count == 0 {
@@ -828,10 +795,8 @@ impl Kit {
             let j = i % 3;
             let id = format!("stand{k}");
             let machine = act(&id, Device(Op::Select(k)))
-                .when(cfg!(target_os = "macos"), |d| {
-                    d.on_mouse_down(MouseButton::Right, move |_, _, _| {
-                        dispatch(Device(Op::Options(k, None)))
-                    })
+                .on_mouse_down(MouseButton::Right, move |_, _, _| {
+                    dispatch(Device(Op::Options(k, None)))
                 })
                 .on_click(|_, _, _| dispatch(Page(1)))
                 .h(ui(157.))
@@ -898,10 +863,8 @@ impl Kit {
                 let on = s.key == t.key;
                 let key = t.key;
                 act(&format!("select{}", t.key), Device(Op::Select(t.key)))
-                    .when(cfg!(target_os = "macos"), |d| {
-                        d.on_mouse_down(MouseButton::Right, move |_, _, _| {
-                            dispatch(Device(Op::Options(key, None)))
-                        })
+                    .on_mouse_down(MouseButton::Right, move |_, _, _| {
+                        dispatch(Device(Op::Options(key, None)))
                     })
                     .flex_1()
                     .min_w(ui(140.))
@@ -959,13 +922,11 @@ impl Kit {
                 row()
                     .h(ui(34.))
                     .child(bold(s.name.clone(), 20.).truncate())
-                    .when(cfg!(target_os = "macos"), |d| {
-                        d.child(
-                            act("rename", Action::Modal(30))
-                                .size(ui(28.))
-                                .child(self.icon("pencil", 16.)),
-                        )
-                    })
+                    .child(
+                        act("rename", Action::Modal(30))
+                            .size(ui(28.))
+                            .child(self.icon("pencil", 16.)),
+                    )
                     .child(div().flex_1())
                     .when(
                         l.snapshot.displays.iter().any(|d| d.off && d.physical()),
@@ -1001,11 +962,7 @@ impl Kit {
                     .child(div().w(ui(380.)).child(self.live_meter(l, s, 0, false))),
             )
             .child(self.live_status(l));
-        let mut info = if cfg!(target_os = "macos") {
-            self.group("显示器信息").flex_1().gap_0()
-        } else {
-            self.sheet().flex_1().child(bold("显示器信息", 16.))
-        };
+        let mut info = self.group("显示器信息").flex_1().gap_0();
         for (j, (label, value)) in [
             (
                 "分辨率",
@@ -1042,38 +999,17 @@ impl Kit {
                     .child(bold(value, 14.)),
             );
         }
-        if cfg!(target_os = "macos") {
-            return col()
-                .gap(ui(16.))
-                .child(self.card().p(ui(14.)).child(chooser))
-                .child(ctrl)
-                .child(
-                    row()
-                        .items_stretch()
-                        .gap(ui(16.))
-                        .child(info)
-                        .child(self.mapping(s)),
-                );
-        }
-        let map = self
-            .sheet()
-            .flex_1()
-            .child(bold("信号源映射", 16.))
-            .children(s.ports.iter().map(|p| {
-                self.item(48., true)
-                    .child(txt(p.label.clone(), 14.))
-                    .child(div().flex_1())
-                    .when(p.host >= 0, |d| {
-                        d.child(self.logo(p.host as usize, 20.))
-                            .child(txt(model::HOSTS[p.host as usize], 13.))
-                    })
-            }))
-            .child(txt(s.channel.clone(), 13.).text_color(self.sub));
         col()
             .gap(ui(16.))
-            .child(self.sheet().child(chooser))
+            .child(self.card().p(ui(14.)).child(chooser))
             .child(ctrl)
-            .child(row().items_stretch().gap(ui(16.)).child(info).child(map))
+            .child(
+                row()
+                    .items_stretch()
+                    .gap(ui(16.))
+                    .child(info)
+                    .child(self.mapping(s)),
+            )
     }
 }
 pub fn confirm(k: &Kit) -> Option<Div> {
@@ -1312,5 +1248,22 @@ mod tests {
         s.generation = 2;
         state.apply(s);
         assert_eq!(state.selected, 0);
+    }
+    #[test]
+    fn request_serializes_isomorphic_json_envelope() {
+        let req = Request {
+            version: 1,
+            session: 4242,
+            generation: 7,
+            key: 3,
+            request: 99,
+            op: "peer.connect",
+            value: 1,
+        };
+        let encoded = serde_json::to_string(&req).unwrap();
+        assert_eq!(
+            encoded,
+            r#"{"version":1,"session":4242,"generation":7,"key":3,"request":99,"op":"peer.connect","value":1}"#
+        );
     }
 }

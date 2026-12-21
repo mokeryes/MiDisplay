@@ -52,7 +52,7 @@ pub extern "C" fn md_request(code: u32, value: u32) -> bool {
         || code == 17
         || code == 18
         || code == 19
-        || (cfg!(target_os = "macos") && matches!(code, 21 | 22)))
+        || matches!(code, 21 | 22))
         && TX
             .get()
             .is_some_and(|tx| tx.try_send(Message::Host(code, value)).is_ok())
@@ -416,8 +416,13 @@ pub extern "C" fn md_run(callback: Event) {
                             let (name, key) = live::selected_name().unwrap_or_else(|| {
                                 (model.current().label(), model.selected as u32)
                             });
-                            let c = std::ffi::CString::new(name).unwrap();
+                            let c = std::ffi::CString::new(name.as_str()).unwrap_or_else(|_| {
+                                std::ffi::CString::new(name.replace('\0', "")).unwrap()
+                            });
                             callback(109, c.as_ptr() as usize, key);
+                            if cfg!(windows) {
+                                model.modal = 0;
+                            }
                         }
                         if matches!(old.modal, 90 | 9) != matches!(model.modal, 90 | 9) {
                             callback(110, 0, matches!(model.modal, 90 | 9) as u32);
@@ -665,6 +670,10 @@ mod tests {
         assert_eq!(rx.try_recv(), Ok(Message::Host(BRIGHTNESS, 63)));
         assert!(md_request(CLEAR, 0));
         assert_eq!(rx.try_recv(), Ok(Message::Host(CLEAR, 0)));
+        assert!(md_request(21, 0));
+        assert_eq!(rx.try_recv(), Ok(Message::Host(21, 0)));
+        assert!(md_request(22, 0));
+        assert_eq!(rx.try_recv(), Ok(Message::Host(22, 0)));
         drop(rx);
         assert!(!md_request(QUIT, 0));
     }

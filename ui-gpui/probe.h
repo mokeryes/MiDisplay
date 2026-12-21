@@ -12,7 +12,7 @@ extern "C" {
 // 16/17 show/hide notification, 18 modal, 19 toggle module.
 // Events 109 borrowed UTF-8 display name (copy before return), 110 fullscreen, 111 modal.
 // 112 calibration changed on release, 113 commit the name editor.
-// G3 v1. JSON UTF-8, capped at 128 KiB. Both ends copy before returning.
+// G3 v1. JSON UTF-8, capped at 512 KiB. Both ends copy before returning.
 // 120 borrows a display command, raw = bytes, value = length.
 bool md_live_snapshot(const uint8_t *data, uintptr_t length);
 void md_name(uint32_t index, const uint8_t *data, uintptr_t length);

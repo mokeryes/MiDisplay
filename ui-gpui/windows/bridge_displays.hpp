@@ -1,0 +1,659 @@
+#pragma once
+
+#include "../../windows/TrayProtocol.h"
+#include "bridge_types.hpp"
+#include "ipc_protocol.hpp"
+#include <algorithm>
+#include <cstdint>
+#include <cwchar>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace MiDisplay::GpuiIpc
+{
+
+struct BoundDisplay
+{
+    uint32_t key{ 0u };
+    DisplayDto dto;
+};
+
+namespace detail
+{
+
+inline bool WidePrefixEquals(const wchar_t* a, const wchar_t* b, size_t maxLen) noexcept
+{
+    if (!a || !b) return false;
+    for (size_t i = 0; i < maxLen; ++i)
+    {
+        if (a[i] != b[i]) return false;
+        if (a[i] == L'\0') return true;
+    }
+    return true;
+}
+
+inline void WriteDisplayDetail(JsonWriter& w, const DisplayDetailDto& d)
+{
+    w.BeginObject();
+    w.KeyString("kind", d.kind);
+    w.KeyBool("main", d.main);
+    w.KeyBool("smart", d.smart);
+    w.KeyBool("ddc", d.ddc);
+    w.KeyBool("connected", d.connected);
+    w.KeyString("status", d.status);
+    w.KeyInt("picture", d.picture);
+    w.KeyBool("hdr", d.hdr);
+    w.KeyInt("dimming", d.dimming);
+    w.KeyInt("contrast", d.contrast);
+    w.KeyBool("probing", d.probing);
+    w.KeyBool("sync", d.sync);
+    w.KeyBool("multi", d.multi);
+    w.KeyBool("swap", d.swap);
+    w.KeyBool("rebuild", d.rebuild);
+    w.KeyString("phase", d.phase);
+    w.EndObject();
+}
+
+inline void WriteBoundDisplay(JsonWriter& w, const BoundDisplay& b)
+{
+    const auto& d = b.dto;
+    w.BeginObject();
+    w.KeyUint("key", b.key);
+    w.KeyString("name", d.name);
+    w.KeyBool("builtin", d.builtin);
+    w.KeyUint("width", d.width);
+    w.KeyUint("height", d.height);
+    w.KeyUint("hz", d.hz);
+    w.KeyUint("mmW", d.mmW);
+    w.KeyUint("mmH", d.mmH);
+    w.KeyString("channel", d.channel);
+    w.KeyInt("light", std::clamp(d.light, -1, 100));
+    w.KeyBool("off", d.off);
+    w.KeyBool("canOff", d.canOff);
+    w.Key("ports");
+    w.BeginArray();
+    const size_t portLimit = (std::min)(d.ports.size(), size_t(32u));
+    for (size_t i = 0; i < portLimit; ++i)
+    {
+        const auto& p = d.ports[i];
+        if (p.code == 0u) continue;
+        w.BeginObject();
+        w.KeyUint("code", p.code);
+        w.KeyString("label", p.label);
+        w.KeyInt("host", std::clamp(p.host, -1, 1));
+        w.EndObject();
+    }
+    w.EndArray();
+    w.KeyUint("input", d.input);
+    w.KeyBool("writable", d.writable);
+    w.Key("detail");
+    WriteDisplayDetail(w, d.detail);
+    w.EndObject();
+}
+
+} // namespace detail
+
+// Converts a TrayProtocol::Snapshot POD into pure C++20 SnapshotBuildInput (zero Win32 API dependency).
+inline std::optional<SnapshotBuildInput> BuildFromTraySnapshot(
+    const TrayProtocol::Snapshot& s,
+    uint64_t session)
+{
+    using namespace TrayProtocol;
+    if (session == 0u ||
+        s.monitorCount < 0 || s.monitorCount > MaxMonitors ||
+        s.physicalDisplayCount < 0 || s.physicalDisplayCount > MaxMonitors ||
+        s.ddcInputCount < 0 || s.ddcInputCount > MaxDdcInputs)
+    {
+        return std::nullopt;
+    }
+
+    SnapshotBuildInput out{};
+    out.session = session;
+    out.selectedSlot = s.selectedMonitor;
+    out.physicalDisplayCount = s.physicalDisplayCount;
+
+    const int totalCount = s.monitorCount + (s.hasBuiltinDisplay ? 1 : 0);
+    out.displays.reserve(static_cast<size_t>(totalCount));
+
+    for (int i = 0; i < totalCount; ++i)
+    {
+        const bool builtin = (i == s.monitorCount);
+        DisplayDto dto{};
+        dto.builtin = builtin;
+        dto.slotIndex = builtin ? -1 : i;
+
+        if (builtin)
+        {
+            dto.stableId = "builtin";
+            dto.name = WideToUtf8(s.builtinDisplayName);
+            if (dto.name.empty())
+            {
+                dto.name = "内置显示器";
+            }
+            dto.channel = "内置亮度";
+            dto.light = s.builtinBrightnessSupported ? std::clamp(s.builtinBrightness, 0, 100) : -1;
+            dto.off = false;
+            dto.canOff = false;
+            dto.input = 0u;
+            dto.writable = false;
+            dto.online = true;
+            dto.isSmart = false;
+            dto.supportsDdcInput = false;
+
+            for (int j = 0; j < s.physicalDisplayCount; ++j)
+            {
+                const auto& pd = s.physicalDisplays[j];
+                if (pd.isBuiltin)
+                {
+                    dto.width = static_cast<uint32_t>((std::max)(0L, pd.bounds.right - pd.bounds.left));
+                    dto.height = static_cast<uint32_t>((std::max)(0L, pd.bounds.bottom - pd.bounds.top));
+                    dto.mmW = static_cast<uint32_t>((std::max)(0, static_cast<int>(pd.orientedWidthMm)));
+                    dto.mmH = static_cast<uint32_t>((std::max)(0, static_cast<int>(pd.orientedHeightMm)));
+                    dto.detail.main = pd.isPrimary;
+                    break;
+                }
+            }
+            dto.detail.kind = "display";
+            dto.detail.connected = true;
+            out.displays.push_back(std::move(dto));
+            continue;
+        }
+
+        const auto& tab = s.monitors[i];
+        const bool selected = (i == s.selectedMonitor);
+        const bool disconnected = tab.isManualSoftDisconnected || tab.isAutoSoftDisconnected;
+        const bool smart = (tab.backend == DisplayBackend::Smart);
+        const bool ddc = (tab.backend == DisplayBackend::Ddc);
+        const std::string tabId = BoundedAsciiString(tab.id);
+        const std::string tabStableKey = WideToUtf8(tab.stableKey);
+
+        dto.monitorId = tabId;
+        dto.stableId = tabId + ":" + tabStableKey;
+        if (dto.stableId == ":")
+        {
+            dto.stableId = "slot:" + std::to_string(i);
+        }
+        dto.name = WideToUtf8(tab.name);
+        if (dto.name.empty())
+        {
+            dto.name = "显示器 " + std::to_string(i + 1);
+        }
+        dto.online = tab.online;
+        dto.isSmart = smart;
+        dto.supportsDdcInput = tab.supportsDdcInput;
+        dto.off = disconnected || (selected && s.selectedSoftDisconnected);
+        dto.canOff = selected ? s.selectedCanSoftDisconnect : (s.physicalDisplayCount >= 2);
+        dto.writable = tab.online;
+
+        if (smart)
+        {
+            dto.channel = "智能背光";
+        }
+        else if (ddc)
+        {
+            dto.channel = "DDC/CI";
+        }
+        else if (tab.forceAlphaOverlay || tab.controlTier == DisplayControlTier::Tier4AlphaOverlay)
+        {
+            dto.channel = "软件亮度 · 遮罩";
+        }
+        else
+        {
+            dto.channel = "软件亮度 · Gamma";
+        }
+
+#ifdef MIDISPLAY_GPUI_G3
+        const int rawLight = tab.liveLight;
+        const int rawInput = tab.liveInput;
+#else
+        const int rawLight = selected ? s.backlight : -1;
+        const int rawInput = selected ? s.source : -1;
+#endif
+        dto.light = tab.online ? std::clamp(rawLight, -1, 100) : -1;
+        dto.input = smart ? static_cast<uint32_t>((std::max)(0, rawInput)) : 0u;
+
+        for (int j = 0; j < s.physicalDisplayCount; ++j)
+        {
+            const auto& pd = s.physicalDisplays[j];
+            if (tab.stableKey[0] != L'\0' && detail::WidePrefixEquals(tab.stableKey, pd.stableKey, 96u))
+            {
+                dto.width = static_cast<uint32_t>((std::max)(0L, pd.bounds.right - pd.bounds.left));
+                dto.height = static_cast<uint32_t>((std::max)(0L, pd.bounds.bottom - pd.bounds.top));
+                dto.mmW = static_cast<uint32_t>((std::max)(0, static_cast<int>(pd.orientedWidthMm)));
+                dto.mmH = static_cast<uint32_t>((std::max)(0, static_cast<int>(pd.orientedHeightMm)));
+                dto.detail.main = pd.isPrimary;
+                dto.detail.hdr = pd.isHdrActive;
+                if (pd.ddcContrastSupported)
+                {
+                    dto.detail.contrast = std::clamp(pd.ddcContrast, 0, 100);
+                }
+                break;
+            }
+        }
+
+        if (smart)
+        {
+            constexpr uint32_t kCodes[4] = { 29u, 23u, 24u, 30u };
+            constexpr const char* kNames[4] = { "DP", "HDMI 1", "HDMI 2", "USB-C" };
+            for (int j = 0; j < 4; ++j)
+            {
+                if ((tab.supportedInputsMask & (1u << j)) != 0u)
+                {
+                    int const os = selected ? s.portHostOs[j] : 0;
+                    int const host = (os == 1) ? 1 : (os == 2) ? 0 : -1;
+                    dto.ports.push_back(PortDto{ kCodes[j], kNames[j], host });
+                }
+            }
+        }
+        else if (selected && tab.supportsDdcInput)
+        {
+            for (int j = 0; j < s.ddcInputCount; ++j)
+            {
+                const auto& di = s.ddcInputs[j];
+                uint32_t const encoded = (static_cast<uint32_t>(di.vcpOpcode) << 16) | static_cast<uint32_t>(di.code);
+                if (encoded == 0u) continue;
+                int const host = di.isLocalAnchored ? 0 : (di.isPeerAnchored ? 1 : -1);
+                dto.ports.push_back(PortDto{ encoded, WideToUtf8(di.label), host });
+            }
+        }
+
+        dto.detail.kind = "display";
+        dto.detail.smart = smart;
+        dto.detail.ddc = ddc;
+        dto.detail.connected = tab.online;
+        dto.detail.sync = s.syncInputSwitch;
+        dto.detail.multi = (s.monitorCount >= 2);
+        dto.detail.swap = s.canSwapDisplayBindings;
+        if (selected)
+        {
+            dto.detail.picture = s.pictureMode;
+            dto.detail.dimming = s.localDimming;
+            dto.detail.hdr = dto.detail.hdr || s.isHdr || s.selectedHdrActive;
+            if (s.selectedSupportsContrast)
+            {
+                dto.detail.contrast = std::clamp(s.selectedContrast, 0, 100);
+            }
+        }
+
+        out.displays.push_back(std::move(dto));
+    }
+
+    return out;
+}
+
+// Serializes full GPUI JSON Snapshot with <= 128 KiB graceful degradation and overflow signaling.
+class SnapshotSerializer
+{
+public:
+    static std::optional<std::string> Serialize(
+        uint64_t session,
+        uint32_t generation,
+        const std::vector<BoundDisplay>& displays,
+        bool baseOverflow,
+        uint64_t ack,
+        std::string_view result,
+        const SnapshotSections& sections = {})
+    {
+        if (session == 0u || generation == 0u)
+        {
+            return std::nullopt;
+        }
+
+        const bool displayTruncated = displays.size() > kMaxGpuiDisplays;
+        const size_t emitDisplays = (std::min)(displays.size(), kMaxGpuiDisplays);
+
+        constexpr SnapshotTrimLevel kLevels[3] = {
+            SnapshotTrimLevel::Full,
+            SnapshotTrimLevel::TrimInactiveTransfers,
+            SnapshotTrimLevel::TrimInactiveTransfersAndClipboard,
+        };
+
+        for (SnapshotTrimLevel level : kLevels)
+        {
+            const bool forceOverflow = baseOverflow || displayTruncated || (level != SnapshotTrimLevel::Full);
+            std::string json = EncodePass(
+                session,
+                generation,
+                displays,
+                emitDisplays,
+                forceOverflow,
+                ack,
+                result,
+                sections,
+                level);
+            if (json.size() <= kMaxGpuiSnapshotJsonBytes)
+            {
+                return json;
+            }
+        }
+
+        // Still over 128 KiB even after all trim levels: refuse to send truncated half-JSON.
+        return std::nullopt;
+    }
+
+private:
+    static std::string EncodePass(
+        uint64_t session,
+        uint32_t generation,
+        const std::vector<BoundDisplay>& displays,
+        size_t emitDisplays,
+        bool overflowFlag,
+        uint64_t ack,
+        std::string_view result,
+        const SnapshotSections& sections,
+        SnapshotTrimLevel trimLevel)
+    {
+        JsonWriter w;
+        w.Reserve(4096u);
+        w.BeginObject();
+        w.KeyUint("version", kProtocolVersion);
+        w.KeyUint("session", session);
+        w.KeyUint("generation", generation);
+        w.Key("displays");
+        w.BeginArray();
+        for (size_t i = 0; i < emitDisplays; ++i)
+        {
+            detail::WriteBoundDisplay(w, displays[i]);
+        }
+        w.EndArray();
+
+        bool trimmed = false;
+        // Write optional sections first into a temporary writer only if we need to detect overflow?
+        // Even simpler: for Full pass overflowFlag is baseOverflow||displayTruncated; for trim passes
+        // overflowFlag is already true, so we can stream directly in one pass!
+        w.KeyBool("overflow", overflowFlag);
+        w.KeyUint("ack", ack);
+        w.KeyString("result", result);
+
+        if (sections.collaboration)
+        {
+            w.Key("collaboration");
+            trimmed = sections.collaboration(w, trimLevel) || trimmed;
+        }
+        if (sections.audio)
+        {
+            w.Key("audio");
+            trimmed = sections.audio(w, trimLevel) || trimmed;
+        }
+        if (sections.layout)
+        {
+            w.Key("layout");
+            trimmed = sections.layout(w, trimLevel) || trimmed;
+        }
+        if (sections.preferences)
+        {
+            w.Key("preferences");
+            trimmed = sections.preferences(w, trimLevel) || trimmed;
+        }
+
+        (void)trimmed;
+        w.EndObject();
+        return w.Take();
+    }
+};
+
+// Pure C++20 G3 display bridge state machine: generation tracking, stable keys, anti-replay, and ack/result.
+class DisplayBridge
+{
+public:
+    void UpdateState(const SnapshotBuildInput& input)
+    {
+        session_ = input.session;
+        baseOverflow_ = input.overflow;
+
+        std::vector<BoundDisplay> nextDisplays;
+        nextDisplays.reserve(input.displays.size());
+        std::vector<TopologyEntry> nextTopology;
+        nextTopology.reserve(input.displays.size());
+        std::unordered_set<uint32_t> seenKeys;
+
+        for (size_t i = 0; i < input.displays.size(); ++i)
+        {
+            const auto& dto = input.displays[i];
+            std::string stable = dto.stableId.empty()
+                ? ("display-index:" + std::to_string(i))
+                : dto.stableId;
+            uint32_t key = idTable_.Intern(stable);
+            if (key == 0u || !seenKeys.insert(key).second)
+            {
+                // Ensure unique non-zero key even if caller passed duplicate stableId.
+                key = idTable_.Intern(stable + "#" + std::to_string(i));
+                if (key == 0u || !seenKeys.insert(key).second)
+                {
+                    continue;
+                }
+            }
+            nextDisplays.push_back(BoundDisplay{ key, dto });
+            nextTopology.push_back(TopologyEntry{ key, dto.slotIndex, dto.builtin, dto.monitorId });
+        }
+
+        if (generation_ == 0u || topology_ != nextTopology)
+        {
+            ++generation_;
+            topology_ = std::move(nextTopology);
+        }
+        displays_ = std::move(nextDisplays);
+    }
+
+    std::optional<std::string> BuildSnapshotJson(const SnapshotSections& sections = {}) const
+    {
+        return SnapshotSerializer::Serialize(
+            session_,
+            generation_,
+            displays_,
+            baseOverflow_,
+            pendingAck_,
+            pendingResult_,
+            sections);
+    }
+
+    CommandResult HandleCommandJson(
+        std::string_view rawJson,
+        IHostBackend& backend,
+        uint64_t expectedSession)
+    {
+        auto parsed = ParseCommandJson(rawJson);
+        if (!parsed)
+        {
+            return CommandResult{ "denied", 0u };
+        }
+        const CommandJson& cmd = *parsed;
+
+        const auto env = ValidateCommandEnvelope(cmd, expectedSession, generation_, lastRequestId_);
+        if (env.status == EnvelopeStatus::Stale)
+        {
+            lastRequestId_ = cmd.request;
+            pendingAck_ = cmd.request;
+            pendingResult_ = "stale";
+            return CommandResult{ "stale", cmd.request };
+        }
+        if (env.status == EnvelopeStatus::Denied)
+        {
+            // Untrusted session/version or replay attack: do not advance lastRequestId_.
+            if (cmd.version == kProtocolVersion && cmd.session == expectedSession && cmd.request != 0u)
+            {
+                return CommandResult{ "denied", cmd.request };
+            }
+            return CommandResult{ "denied", 0u };
+        }
+
+        lastRequestId_ = cmd.request;
+        CommandResult res = DispatchValidCommand(cmd, backend);
+        pendingAck_ = cmd.request;
+        pendingResult_ = res.status;
+        return res;
+    }
+
+    void ClearPendingAck()
+    {
+        pendingAck_ = 0u;
+        pendingResult_.clear();
+    }
+
+    void ResetSessionReplayWindow() noexcept
+    {
+        lastRequestId_ = 0u;
+        pendingAck_ = 0u;
+        pendingResult_.clear();
+    }
+
+    uint32_t Generation() const noexcept { return generation_; }
+    uint64_t Session() const noexcept { return session_; }
+    uint64_t LastRequestId() const noexcept { return lastRequestId_; }
+    uint64_t PendingAck() const noexcept { return pendingAck_; }
+    const std::string& PendingResult() const noexcept { return pendingResult_; }
+    const std::vector<BoundDisplay>& Displays() const noexcept { return displays_; }
+    StableIdTable& IdTable() noexcept { return idTable_; }
+    const StableIdTable& IdTable() const noexcept { return idTable_; }
+
+    const BoundDisplay* FindByKey(uint32_t key) const noexcept
+    {
+        for (const auto& d : displays_)
+        {
+            if (d.key == key)
+            {
+                return &d;
+            }
+        }
+        return nullptr;
+    }
+
+private:
+    struct TopologyEntry
+    {
+        uint32_t key{ 0u };
+        int slotIndex{ -1 };
+        bool builtin{ false };
+        std::string monitorId;
+
+        bool operator==(const TopologyEntry& other) const noexcept = default;
+    };
+
+    CommandResult DispatchValidCommand(const CommandJson& cmd, IHostBackend& backend)
+    {
+        const uint64_t reqId = cmd.request;
+        if (cmd.op == "refresh")
+        {
+            if (cmd.key != 0u) return { "denied", reqId };
+            return { backend.RefreshDisplays() ? "ok" : "denied", reqId };
+        }
+        if (cmd.op == "all")
+        {
+            if (cmd.key != 0u) return { "denied", reqId };
+            return { backend.WakeAllDisplays() ? "ok" : "denied", reqId };
+        }
+        if (cmd.op == "select")
+        {
+            const auto* target = FindByKey(cmd.key);
+            if (!target) return { "denied", reqId };
+            if (target->dto.builtin) return { "ok", reqId };
+            return { backend.SelectDisplay(target->dto.slotIndex) ? "ok" : "denied", reqId };
+        }
+        if (cmd.op == "light")
+        {
+            if (cmd.value > 100u) return { "denied", reqId };
+            const auto* target = FindByKey(cmd.key);
+            if (!target) return { "denied", reqId };
+            if (target->dto.builtin)
+            {
+                if (target->dto.light < 0) return { "denied", reqId };
+                return { backend.SetBuiltinBrightness(static_cast<int>(cmd.value)) ? "ok" : "denied", reqId };
+            }
+            if (!target->dto.online || target->dto.off)
+            {
+                return { "denied", reqId };
+            }
+            return { backend.SetBrightness(target->dto.slotIndex, static_cast<int>(cmd.value)) ? "ok" : "denied", reqId };
+        }
+        if (cmd.op == "input")
+        {
+            const auto* target = FindByKey(cmd.key);
+            if (!target || target->dto.builtin || !target->dto.online || !target->dto.writable)
+            {
+                return { "denied", reqId };
+            }
+            bool portAllowed = false;
+            for (const auto& p : target->dto.ports)
+            {
+                if (p.code == cmd.value)
+                {
+                    portAllowed = true;
+                    break;
+                }
+            }
+            if (!portAllowed)
+            {
+                return { "denied", reqId };
+            }
+            return {
+                backend.SwitchInput(target->dto.slotIndex, target->dto.isSmart, cmd.value) ? "ok" : "denied",
+                reqId
+            };
+        }
+        if (cmd.op == "power")
+        {
+            if (cmd.value > 1u) return { "denied", reqId };
+            const auto* target = FindByKey(cmd.key);
+            if (!target || target->dto.builtin)
+            {
+                return { "denied", reqId };
+            }
+            const bool wantOn = (cmd.value == 1u);
+            if (!wantOn)
+            {
+                if (!target->dto.canOff)
+                {
+                    return { "protected", reqId };
+                }
+                if (target->dto.off)
+                {
+                    return { "denied", reqId };
+                }
+            }
+            else
+            {
+                if (!target->dto.off)
+                {
+                    return { "denied", reqId };
+                }
+            }
+            return { backend.SetDisplayPower(target->dto.slotIndex, wantOn) ? "ok" : "denied", reqId };
+        }
+
+        // Forward modular prefixes for M3-Win Waves 1-3.
+        if (cmd.op.rfind("layout.", 0) == 0)
+        {
+            return { backend.DispatchArrangementCommand(cmd) ? "ok" : "denied", reqId };
+        }
+        if (cmd.op.rfind("peer.", 0) == 0)
+        {
+            return { backend.DispatchCollaborationCommand(cmd) ? "ok" : "denied", reqId };
+        }
+        if (cmd.op.rfind("audio.", 0) == 0)
+        {
+            return { backend.DispatchAudioCommand(cmd) ? "ok" : "denied", reqId };
+        }
+        if (cmd.op.rfind("pref.", 0) == 0)
+        {
+            return { backend.DispatchPreferencesCommand(cmd) ? "ok" : "denied", reqId };
+        }
+
+        return { "denied", reqId };
+    }
+
+    StableIdTable idTable_;
+    uint32_t generation_{ 0u };
+    uint64_t session_{ 0u };
+    uint64_t lastRequestId_{ 0u };
+    uint64_t pendingAck_{ 0u };
+    std::string pendingResult_;
+    bool baseOverflow_{ false };
+    std::vector<BoundDisplay> displays_;
+    std::vector<TopologyEntry> topology_;
+};
+
+} // namespace MiDisplay::GpuiIpc

@@ -1,9 +1,14 @@
 #include "g3.hpp"
+#include "ipc_protocol.hpp"
 #include "snapshot.hpp"
 #include <cassert>
 int main()
 {
     using namespace TrayProtocol;
+    static_assert(GpuiSnapshotJsonId == MiDisplay::GpuiIpc::kGpuiSnapshotJsonId);
+    static_assert(GpuiCommandJsonId == MiDisplay::GpuiIpc::kGpuiCommandJsonId);
+    static_assert(kMaxGpuiSnapshotJsonBytes == MiDisplay::GpuiIpc::kMaxGpuiSnapshotJsonBytes);
+    static_assert(kMaxGpuiCommandJsonBytes == MiDisplay::GpuiIpc::kMaxGpuiCommandJsonBytes);
     static Snapshot s{};
     auto read = [] { return brightness(SnapshotId, &s, sizeof s); };
     assert(!brightness(SnapshotId, nullptr, sizeof s));

@@ -13,7 +13,8 @@
 #include "TrayIcon.h"
 #include "TrayProtocol.h"
 #ifdef MIDISPLAY_GPUI_G3
-#include "../ui-gpui/windows/g3.hpp"
+#include "../ui-gpui/windows/ipc_protocol.hpp"
+#include "../ui-gpui/windows/bridge_displays.hpp"
 #endif
 #include "Util.h"
 #include "VolumeKeyPolicy.h"
@@ -472,6 +473,7 @@ namespace
                 host.endpoint = sender;
                 host.childReady = true;
 #ifdef MIDISPLAY_GPUI_G3
+                host.gpuiBridge.ResetSessionReplayWindow();
                 Log::Line(L"G3 UI ready pid=" + std::to_wstring(pid));
 #endif
                 // Finish the synchronous handshake before sending any state or views.
@@ -492,35 +494,99 @@ namespace
                     return FALSE;
                 }
 #ifdef MIDISPLAY_GPUI_G3
-                if (cds->dwData == G3::DisplayCommandId && cds->cbData == sizeof(G3::CommandPacket)) {
-                    G3::CommandPacket packet{};
-                    std::memcpy(&packet, cds->lpData, sizeof packet);
-                    const auto& request = packet.req;
-                    auto snapshot = host.state->Snapshot();
-                    if (!G3::allowed(request, snapshot)) return FALSE;
-                    if (request.op == G3::Refresh) host.state->Refresh();
-                    else if (request.op == G3::All) {
-                        for (int j = snapshot.monitorCount - 1; j >= 0; --j) {
-                            auto current = host.state->Snapshot();
-                            if (j < current.monitorCount && G3::disconnected(current.monitors[j])
-                                && !std::memcmp(snapshot.monitors[j].id, current.monitors[j].id, sizeof packet.id))
-                                host.state->ToggleDisplaySoftDisconnect(j);
-                        }
-                    } else if (request.key == MaxMonitors + 1) host.state->SetBuiltinBrightness(int(request.value));
-                    else {
-                        int slot = int(request.key) - 1;
-                        auto const& tab = snapshot.monitors[slot];
-                        if (!G3::matches(packet, tab)) return FALSE;
-                        if (request.op == G3::Power) host.state->ToggleDisplaySoftDisconnect(slot);
-                        else {
-                            host.state->SelectMonitor(slot);
-                            if (request.op == G3::Light) host.state->SetBacklight(int(request.value));
-                            if (request.op == G3::Input) host.CommandFromUi(
-                                tab.backend == DisplayBackend::Smart ? Command::SwitchSource : Command::SwitchDdcInput,
-                                request.value);
+                if (cds->dwData == GpuiCommandJsonId)
+                {
+                    DWORD senderPid{};
+                    GetWindowThreadProcessId(senderHwnd, &senderPid);
+                    if (!host.child || senderPid == 0 || senderPid != GetProcessId(host.child.get()))
+                    {
+                        return FALSE;
+                    }
+                    if (cds->cbData == 0 || cds->cbData > kMaxGpuiCommandJsonBytes)
+                    {
+                        return FALSE;
+                    }
+                    if (host.gpuiBridge.Generation() == 0u)
+                    {
+                        auto initialSnap = host.state->Snapshot();
+                        if (auto input = MiDisplay::GpuiIpc::BuildFromTraySnapshot(
+                                initialSnap, static_cast<uint64_t>(GetCurrentProcessId())))
+                        {
+                            host.gpuiBridge.UpdateState(*input);
                         }
                     }
-                    host.QueuePublish();
+                    struct TrayAppStateBackend final : MiDisplay::GpuiIpc::IHostBackend
+                    {
+                        AppState& appState;
+                        TrayHost& trayHost;
+                        bool SelectDisplay(int monitorSlot) override
+                        {
+                            if (monitorSlot < 0 || monitorSlot >= MaxMonitors) return false;
+                            appState.SelectMonitor(monitorSlot);
+                            return true;
+                        }
+                        bool SetBrightness(int monitorSlot, int value) override
+                        {
+                            if (monitorSlot < 0 || monitorSlot >= MaxMonitors || value < 0 || value > 100) return false;
+                            appState.SelectMonitor(monitorSlot);
+                            appState.SetBacklight(value);
+                            return true;
+                        }
+                        bool SetBuiltinBrightness(int value) override
+                        {
+                            if (value < 0 || value > 100) return false;
+                            appState.SetBuiltinBrightness(value);
+                            return true;
+                        }
+                        bool SwitchInput(int monitorSlot, bool isSmart, uint32_t portCode) override
+                        {
+                            if (monitorSlot < 0 || monitorSlot >= MaxMonitors) return false;
+                            appState.SelectMonitor(monitorSlot);
+                            trayHost.CommandFromUi(
+                                isSmart ? Command::SwitchSource : Command::SwitchDdcInput,
+                                static_cast<LPARAM>(portCode));
+                            return true;
+                        }
+                        bool SetDisplayPower(int monitorSlot, bool powerOn) override
+                        {
+                            if (monitorSlot < 0 || monitorSlot >= MaxMonitors) return false;
+                            auto current = appState.Snapshot();
+                            if (monitorSlot >= current.monitorCount) return false;
+                            auto const& tab = current.monitors[monitorSlot];
+                            bool const isOff = tab.isManualSoftDisconnected || tab.isAutoSoftDisconnected;
+                            if (powerOn != isOff) return false;
+                            appState.ToggleDisplaySoftDisconnect(monitorSlot);
+                            return true;
+                        }
+                        bool RefreshDisplays() override
+                        {
+                            appState.Refresh();
+                            return true;
+                        }
+                        bool WakeAllDisplays() override
+                        {
+                            auto snap = appState.Snapshot();
+                            for (int j = snap.monitorCount - 1; j >= 0; --j)
+                            {
+                                auto current = appState.Snapshot();
+                                if (j < current.monitorCount &&
+                                    (current.monitors[j].isManualSoftDisconnected || current.monitors[j].isAutoSoftDisconnected) &&
+                                    std::memcmp(snap.monitors[j].id, current.monitors[j].id, sizeof(snap.monitors[j].id)) == 0)
+                                {
+                                    appState.ToggleDisplaySoftDisconnect(j);
+                                }
+                            }
+                            return true;
+                        }
+                    };
+                    TrayAppStateBackend backend{ *host.state, host };
+                    std::string_view raw(static_cast<const char*>(cds->lpData), cds->cbData);
+                    auto res = host.gpuiBridge.HandleCommandJson(
+                        raw, backend, static_cast<uint64_t>(GetCurrentProcessId()));
+                    if (res.ack != 0u)
+                    {
+                        host.QueuePublish();
+                    }
                     return TRUE;
                 }
 #endif
@@ -810,12 +876,48 @@ namespace
                 AllowSetForegroundWindow(GetProcessId(child.get()));
             }
             lastSnapshotPendingTrust = snapshot.hasPendingTrust;
+#ifdef MIDISPLAY_GPUI_G3
+            auto input = MiDisplay::GpuiIpc::BuildFromTraySnapshot(
+                snapshot, static_cast<uint64_t>(GetCurrentProcessId()));
+            if (!input)
+            {
+                Log::Line(L"G3 JSON snapshot build failed: invalid TrayProtocol::Snapshot bounds");
+                return false;
+            }
+            gpuiBridge.UpdateState(*input);
+            auto json = gpuiBridge.BuildSnapshotJson();
+            if (!json)
+            {
+                Log::Line(L"G3 JSON snapshot exceeded 128 KiB limit; refusing to send truncated frame");
+                return false;
+            }
+            COPYDATASTRUCT data{
+                GpuiSnapshotJsonId,
+                static_cast<DWORD>(json->size()),
+                json->data()
+            };
+            DWORD_PTR result{};
+            bool const delivered = SendMessageTimeoutW(
+                endpoint,
+                WM_COPYDATA,
+                reinterpret_cast<WPARAM>(tray.Window()),
+                reinterpret_cast<LPARAM>(&data),
+                SMTO_ABORTIFHUNG,
+                150,
+                &result) != FALSE && result != 0;
+            if (delivered)
+            {
+                gpuiBridge.ClearPendingAck();
+            }
+            return delivered;
+#else
             COPYDATASTRUCT data{ SnapshotId, sizeof(snapshot), &snapshot };
             // The receiving procedure only copies this POD, then posts its XAML
             // update. A stuck renderer must not hold the keyboard or device queue.
             DWORD_PTR result{};
             return SendMessageTimeoutW(endpoint, WM_COPYDATA, reinterpret_cast<WPARAM>(tray.Window()),
                 reinterpret_cast<LPARAM>(&data), SMTO_ABORTIFHUNG, 150, &result) && result;
+#endif
         }
 
         bool StopUi(DWORD exitCode)
@@ -921,6 +1023,7 @@ namespace
         bool childReady{};
 #ifdef MIDISPLAY_GPUI_G3
         bool snapshotDelayed{};
+        MiDisplay::GpuiIpc::DisplayBridge gpuiBridge;
 #endif
         winrt::handle child;
         HWND endpoint{};
