@@ -5,6 +5,7 @@ use super::{
     *,
 };
 use serde::{Deserialize, Serialize};
+pub(crate) mod audio;
 mod management;
 mod tools;
 pub(crate) use management::options;
@@ -52,6 +53,8 @@ pub struct Snapshot {
     result: String,
     #[serde(default)]
     collaboration: Option<center::collaboration::Peers>,
+    #[serde(default)]
+    pub(crate) audio: Option<audio::Mixer>,
 }
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -82,7 +85,7 @@ struct Request {
 }
 #[derive(Default)]
 pub struct State {
-    snapshot: Snapshot,
+    pub(crate) snapshot: Snapshot,
     selected: u32,
     remote: bool,
     hud: u32,
@@ -111,6 +114,7 @@ impl Snapshot {
         self.version == 1
             && self.generation != 0
             && self.session != 0
+            && self.audio.as_ref().is_none_or(audio::Mixer::valid)
             && self.displays.len() <= 16
             && self.displays.iter().all(|s| {
                 s.key != 0
@@ -357,7 +361,7 @@ impl State {
                 if self.queued.get(&k) == Some(&id) {
                     self.queued.remove(&k);
                     if let Some(&r) = self.pending.get(&k)
-                        && matches!(r.op, "light" | "contrast")
+                        && matches!(r.op, "light" | "contrast" | "audio.volume")
                     {
                         self.send(r, callback, cx);
                         if r.op == "light" && model.on(9) {
@@ -373,13 +377,11 @@ impl State {
             Op::Refresh => (0, "refresh", 0),
             Op::All => (0, "all", 0),
         };
-        if key != 0 {
+        if key != 0 && !kind.starts_with("audio.") {
             let Some(s) = self.screen(key) else { return };
-            if self
-                .pending
-                .get(&key)
-                .is_some_and(|r| r.op != kind || !matches!(kind, "light" | "contrast"))
-            {
+            if self.pending.get(&key).is_some_and(|r| {
+                r.op != kind || !matches!(kind, "light" | "contrast" | "audio.volume")
+            }) {
                 self.error = "请等待当前操作完成";
                 return;
             }
@@ -404,7 +406,7 @@ impl State {
             value,
         };
         self.pending.insert(key, req);
-        if matches!(kind, "light" | "contrast") {
+        if matches!(kind, "light" | "contrast" | "audio.volume") {
             if kind == "light" {
                 self.hud = key;
                 model.volume_hud = false;

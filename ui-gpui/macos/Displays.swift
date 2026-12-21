@@ -17,7 +17,7 @@ import Combine
   struct Snapshot: Encodable {
     let version = 1
     let session: UInt32, generation: UInt32, displays: [Screen], overflow: Bool
-    let ack: UInt64, result: String, collaboration: Collaboration
+    let ack: UInt64, result: String, collaboration: Collaboration, audio: Audio
   }
   struct Command: Decodable {
     let version: Int, session: UInt32, generation: UInt32, key: UInt32, request: UInt64
@@ -77,6 +77,7 @@ import Combine
   var lastRequest = [UInt32: UInt64]()
   var targetScreen: CGDirectDisplayID?
   var signals = [DispatchSourceSignal]()
+  var lastAudio: Audio?
   var lastCollaboration: Collaboration?
   var clips = [Received]()
   var finished = [TransferProgressSnapshot]()
@@ -112,6 +113,7 @@ import Combine
       }.store(in: &self.observers)
     }
     watch(state.objectWillChange)
+    watch(state.audioMixer.objectWillChange)
     watch(state.peerLink.objectWillChange)
     watch(state.softKvm.objectWillChange)
     watch(state.clipboardSync.objectWillChange)
@@ -228,7 +230,8 @@ import Combine
       || last.map(\.key) != rows.map(\.key)
       || last.map { $0.ports.map(\.code) } != rows.map { $0.ports.map(\.code) }
     let peers = collaboration()
-    guard peers != lastCollaboration || force || topology || last != rows || ack != 0 || lastOverflow != overflow else { return }
+    let audio = audioSnapshot()
+    guard audio != lastAudio || peers != lastCollaboration || force || topology || last != rows || ack != 0 || lastOverflow != overflow else { return }
     if topology || generation == 0 {
       jobs.values.forEach { $0.cancel() }
       if ids != map || bindings != newBindings {
@@ -244,7 +247,8 @@ import Combine
     lastOverflow = overflow
     let snapshot = Snapshot(
       session: session, generation: generation, displays: rows, overflow: overflow, ack: ack,
-      result: result, collaboration: peers)
+      result: result, collaboration: peers, audio: audio)
+    lastAudio = audio
     lastCollaboration = peers
     guard let data = try? JSONEncoder().encode(snapshot) else { return }
     let sent = data.withUnsafeBytes { raw in
@@ -257,7 +261,7 @@ import Combine
     }
     if topology || force || ack != 0 {
       log(
-        "G5 generation=\(generation) displays=\(rows.count) channels=\(rows.map(\.channel)) levels=\(rows.map(\.light)) ack=\(ack) result=\(result)"
+        "G6 generation=\(generation) displays=\(rows.count) channels=\(rows.map(\.channel)) levels=\(rows.map(\.light)) ack=\(ack) result=\(result)"
       )
     }
   }
@@ -289,6 +293,10 @@ import Combine
         publish(c.request, "denied")
         return
       }
+    }
+    if c.op.hasPrefix("audio.") {
+      publish(c.request, routeAudio(c) ? "ok" : "stale")
+      return
     }
     if c.op.hasPrefix("peer.") {
       publish(c.request, routePeer(c) ? "ok" : "stale")

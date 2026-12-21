@@ -82,10 +82,12 @@ pub struct Model {
     pub mic: usize,
     pub dial: bool,
     pub endpoint: usize,
-    pub muted_tracks: u16,
+    pub muted_tracks: u64,
+    pub audio_count: [usize; 2],
+    pub drag_track: Option<u32>,
     pub gain_drag: Option<(usize, i32, u32)>,
-    pub routes: [[u32; 5]; 2],
-    pub gains: [[u32; 5]; 2],
+    pub routes: [[u32; 30]; 2],
+    pub gains: [[u32; 30]; 2],
     pub generation: u64,
     pub shortcuts: [[u8; 40]; 3],
     pub host_gain: [u32; 2],
@@ -111,6 +113,11 @@ pub struct Model {
 impl Default for Model {
     fn default() -> Self {
         use Id::*;
+        let audio = |data: [u32; 5]| {
+            let mut a = [0; 30];
+            a[..5].copy_from_slice(&data);
+            a
+        };
         let hd = [Some("HDMI 2"), Some("HDMI 1")];
         let screens = [
             (Main, "4K 主屏", "3840 × 2160", 144, hd, 0, 72),
@@ -171,8 +178,10 @@ impl Default for Model {
             endpoint: 0,
             muted_tracks: 0,
             gain_drag: None,
-            routes: [[2, 1, 0, 0, 0], [2, 0, 0, 0, 0]],
-            gains: [[70, 50, 35, 40, 60], [75, 60, 85, 0, 0]],
+            audio_count: [5, 3],
+            drag_track: None,
+            routes: [audio([2, 1, 0, 0, 0]), audio([2, 0, 0, 0, 0])],
+            gains: [audio([70, 50, 35, 40, 60]), audio([75, 60, 85, 0, 0])],
             generation: 0,
             shortcuts: [[0; 40]; 3],
             host_gain: [80, 65],
@@ -297,7 +306,7 @@ impl Model {
         self.muted_tracks & (1 << self.track(i)) != 0
     }
     fn track(&self, i: usize) -> usize {
-        if i < 2 { i } else { i + self.mic * 5 }
+        if i < 2 { i } else { i + self.mic * 30 }
     }
     fn gain(&mut self, i: usize, v: u32) {
         self.muted_tracks &= !(1 << self.track(i));
@@ -509,18 +518,22 @@ impl Model {
                 self.shortcuts[i] = k;
                 self.modal = 0
             }
-            BeginGain(i, x) if i < 7 => self.gain_drag = Some((i, x, self.raw(i))),
-            ToggleGain(i) if i < 7 => self.muted_tracks ^= 1 << self.track(i),
+            BeginGain(i, x) if i < 2 + self.audio_count[self.mic] => {
+                self.gain_drag = Some((i, x, self.raw(i)))
+            }
+            ToggleGain(i) if i < 2 + self.audio_count[self.mic] => {
+                self.muted_tracks ^= 1 << self.track(i)
+            }
             DragGain(x) => {
                 if let Some((i, start, v)) = self.gain_drag {
                     self.gain(i, (v as i32 + x - start).clamp(0, 100) as u32)
                 }
             }
             EndGain => self.gain_drag = None,
-            AdjustGain(i, d) if i < 7 => {
+            AdjustGain(i, d) if i < 2 + self.audio_count[self.mic] => {
                 self.gain(i, (self.raw(i) as i32 + d).clamp(0, 100) as u32)
             }
-            First(i) => self.first = i.min(1),
+            First(i) => self.first = i.min(self.audio_count[self.mic].saturating_sub(4)),
             Power if m.off || can_off => m.off = !m.off,
             Light(v) if !m.off => m.light = v.min(100),
             Soft(v) => self.soft = v,
@@ -542,15 +555,15 @@ impl Model {
                 self.endpoint = 0
             }
             Dial => self.dial = !self.dial,
-            Endpoint(i) if i < if self.mic == 1 { 3 } else { 5 } => {
+            Endpoint(i) if i < self.audio_count[self.mic] => {
                 if self.mic == 1 && self.endpoint != i {
-                    self.routes[1] = [0; 5]
+                    self.routes[1] = [0; 30]
                 }
                 self.endpoint = i
             }
-            Route(i, h) if i < (if self.mic == 1 { 3 } else { 5 }) && h < 2 => {
+            Route(i, h) if i < self.audio_count[self.mic] && h < 2 => {
                 if self.mic == 1 && self.endpoint != i {
-                    self.routes[1] = [0; 5];
+                    self.routes[1] = [0; 30];
                     self.endpoint = i
                 }
                 self.endpoint = i;

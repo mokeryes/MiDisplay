@@ -265,24 +265,45 @@ impl Kit {
             .pb(px(13.))
             .flex_1()
             .child(title("音频路由", 7, "混音器"));
+        let mix = live::audio::mixer();
         let mut count = 0;
         for (i, r) in self.m.routes[0].iter().copied().enumerate() {
             if r == 0 {
                 continue;
             }
-            let gain = self.m.gains[0][i];
-            audio =
-                audio.child(
-                    act(NAMES[i], Page(7))
-                        .h(px(78.))
-                        .px(px(6.))
-                        .gap(px(13.))
-                        .when(count > 0, |d| d.border_t_1().border_color(self.line))
-                        .child(self.bubble(46.).child(
-                            self.icon(["ear", "speaker", "monitor", "laptop", "ear"][i], 23.),
-                        ))
-                        .child(
-                            col().flex_1().gap(px(3.)).child(bold(NAMES[i], 14.)).child(
+            if count == 2 {
+                break;
+            }
+            let track = mix.as_ref().and_then(|a| a.outputs.get(i));
+            let name = track
+                .map(|t| t.name.as_str())
+                .unwrap_or_else(|| NAMES.get(i).copied().unwrap_or(""));
+            let gain = if track.is_some_and(|t| t.muted) {
+                0
+            } else {
+                self.m.gains[0][i]
+            };
+            audio = audio.child(
+                act(&format!("audio-{i}"), Page(7))
+                    .h(px(78.))
+                    .px(px(6.))
+                    .gap(px(13.))
+                    .when(count > 0, |d| d.border_t_1().border_color(self.line))
+                    .child(self.bubble(46.).child(self.icon(
+                        track.map(|t| t.icon.as_str()).unwrap_or_else(|| {
+                            ["ear", "speaker", "monitor", "laptop", "ear"]
+                                .get(i)
+                                .copied()
+                                .unwrap_or("speaker")
+                        }),
+                        23.,
+                    )))
+                    .child(
+                        col()
+                            .flex_1()
+                            .gap(px(3.))
+                            .child(bold(name.to_owned(), 14.).truncate())
+                            .child(
                                 txt(
                                     format!(
                                         "{} · {}",
@@ -293,10 +314,10 @@ impl Kit {
                                 )
                                 .text_color(self.sub),
                             ),
-                        )
-                        .child(self.wave(gain > 0))
-                        .child(bold(format!("{gain}%"), 13.)),
-                );
+                    )
+                    .child(self.wave(gain > 0))
+                    .child(bold(format!("{gain}%"), 13.)),
+            );
             count += 1;
         }
         if count == 0 {
@@ -698,6 +719,91 @@ impl Kit {
             .child(self.setting(3, "锁定当前电脑", "暂时阻止指针跨越设备边界", true))
     }
     fn audio_page(&self) -> Div {
+        if let Some(a) = live::audio::mixer() {
+            let devices = self
+                .group("音频设备")
+                .children(a.hosts.iter().flatten().map(|h| {
+                    self.item(66., false)
+                        .child(
+                            self.bubble(46.)
+                                .child(self.logo(usize::from(h.icon == "mac"), 27.)),
+                        )
+                        .child(self.line(&h.name, &h.hint))
+                }));
+            let mut settings = self.group("音频设置");
+            for (op, title, detail, on) in [
+                (
+                    "audio.aec",
+                    "回声消除",
+                    if a.processing {
+                        "处理中"
+                    } else {
+                        "使用外放和麦克风时自动介入"
+                    },
+                    a.aec,
+                ),
+                (
+                    "audio.keys",
+                    "接管音量键",
+                    if a.keys && !a.tap {
+                        "需要设备控制和数据访问权限"
+                    } else {
+                        "控制当前音频路由"
+                    },
+                    a.keys,
+                ),
+                (
+                    "audio.show",
+                    "在托盘显示音频",
+                    "打开快捷面板中的混音器",
+                    a.visible,
+                ),
+            ] {
+                settings =
+                    settings.child(self.item(66., true).child(self.line(title, detail)).child(
+                        self.live_switch(op, on, Device(live::Op::Setting(0, op, u32::from(!on)))),
+                    ));
+            }
+            settings = settings.child(
+                self.item(66., true)
+                    .child(self.line(
+                        "虚拟麦克风",
+                        if a.bridge.is_empty() {
+                            "未检测到环回设备"
+                        } else {
+                            &a.bridge
+                        },
+                    ))
+                    .child(self.pill(
+                        "重扫",
+                        Device(live::Op::Setting(0, "audio.rescan", 0)),
+                        "reset",
+                    )),
+            );
+            let master = self
+                .item(66., true)
+                .child(self.line(&a.master.name, &format!("{}%", a.master.volume)))
+                .child(self.pill(
+                    if a.master.muted {
+                        "取消静音"
+                    } else {
+                        "静音"
+                    },
+                    Device(live::Op::Setting(0, "audio.master", 0)),
+                    "",
+                ));
+            return row()
+                .items_start()
+                .gap(px(16.))
+                .child(self.audio_sized(true).min_w_0().flex_1())
+                .child(
+                    col()
+                        .w(px(351.))
+                        .gap(px(16.))
+                        .child(devices.child(master))
+                        .child(settings),
+                );
+        }
         let devices = self.group("音频设备").children((0..2).map(|i| {
             self.item(66., i > 0)
                 .child(self.bubble(46.).child(self.logo(i, 27.)))

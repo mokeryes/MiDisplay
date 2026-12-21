@@ -345,6 +345,9 @@ pub extern "C" fn md_run(callback: Event) {
                             live::command(live::Op::Cancel, callback, cx, &mut model);
                         }
                         model.apply(a);
+                        if let Some(op) = live::audio::update(a, &old, &mut model) {
+                            live::command(op, callback, cx, &mut model);
+                        }
                         if old.modal == 9 || model.modal == 9 {
                             let handle = identify_timer.clone();
                             let token = handle.get() + 1;
@@ -558,7 +561,7 @@ pub extern "C" fn md_run(callback: Event) {
                             if role == CENTER {
                                 w.set_window_title(if live::enabled() {
                                     if cfg!(target_os = "macos") {
-                                        "MiDisplay · GPUI G5"
+                                        "MiDisplay · GPUI G6"
                                     } else {
                                         "MiDisplay · GPUI G3"
                                     }

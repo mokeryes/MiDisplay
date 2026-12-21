@@ -4,7 +4,7 @@ import AppKit
 let start = DispatchTime.now().uptimeNanoseconds
 func log(_ text: String) {
   FileHandle.standardError.write(
-    Data("\(g3 ? "G5" : "G2") \((DispatchTime.now().uptimeNanoseconds-start)/1000)us \(text)\n".utf8))
+    Data("\(g3 ? "G6" : "G2") \((DispatchTime.now().uptimeNanoseconds-start)/1000)us \(text)\n".utf8))
 }
 func send(_ command: UInt32, _ argument: UInt32 = 0) {
   if !md_request(command, argument) { log("rejected \(command)") }
@@ -62,10 +62,10 @@ final class GPUIHost: NSObject {
     let names = ["display", "arrow.down.circle", "pause.circle", "arrow.left.and.right", "lock"]
     let i = Int(value)
     guard states.indices.contains(i), let b = status?.button else { return }
-    b.title = g3 ? " G5" : " G2"
+    b.title = g3 ? " G6" : " G2"
     b.imagePosition = .imageLeft
     b.image = NSImage(systemSymbolName: names[i], accessibilityDescription: states[i])
-    b.toolTip = g3 ? "MiDisplay G5" : "MiDisplay G2 · 模拟设备 · " + states[i]
+    b.toolTip = g3 ? "MiDisplay G6" : "MiDisplay G2 · 模拟设备 · " + states[i]
   }
   func entry(_ label: String, _ selector: Selector, _ key: String = "", tag: Int = 0) -> NSMenuItem
   {
@@ -99,7 +99,7 @@ final class GPUIHost: NSObject {
     #endif
   }
   func contextMenu() -> NSMenu {
-    let menu = NSMenu(title: g3 ? "MiDisplay G5" : "MiDisplay G2")
+    let menu = NSMenu(title: g3 ? "MiDisplay G6" : "MiDisplay G2")
     menu.autoenablesItems = false
     menu.addItem(entry("快捷面板", #selector(toggle), "1"))
     menu.addItem(entry("控制中心", #selector(route(_:)), ","))
@@ -107,7 +107,7 @@ final class GPUIHost: NSObject {
     menu.addItem(entry("关于 MiDisplay", #selector(route(_:)), tag: 11))
     menu.addItem(.separator())
     menu.addItem(entry("返回已安装版本", #selector(fallback)))
-    menu.addItem(entry(g3 ? "退出 MiDisplay G5" : "退出 MiDisplay G2", #selector(quitPreview), "q"))
+    menu.addItem(entry(g3 ? "退出 MiDisplay G6" : "退出 MiDisplay G2", #selector(quitPreview), "q"))
     return menu
   }
   @objc func editAction(_ sender: NSMenuItem) {

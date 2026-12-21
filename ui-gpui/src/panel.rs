@@ -284,6 +284,24 @@ impl Kit {
     }
     fn audio_gain(&self, i: usize, name: &str, ic: &str, wide: bool) -> Button {
         let m = self.m;
+        if i < 2
+            && live::with(|s| {
+                s.snapshot
+                    .audio
+                    .as_ref()
+                    .is_some_and(|a| a.hosts[i].is_none())
+            })
+            .unwrap_or(false)
+        {
+            return row()
+                .id(("offline-host", i))
+                .flex_1()
+                .h_full()
+                .justify_center()
+                .gap(px(6.))
+                .child(self.logo(i, 22.))
+                .child(txt("离线", 11.).text_color(self.sub));
+        }
         let value = m.raw(i);
         let muted = m.cut(i);
         let bg = div()
@@ -415,7 +433,14 @@ impl Kit {
         let m = self.m;
         let mic = m.mic;
         let ep = m.endpoint;
-        let names: &[&str] = if mic == 0 {
+        let mix = live::audio::mixer();
+        let real: Vec<&str> = mix
+            .as_ref()
+            .map(|a| a.list(mic).iter().map(|t| t.name.as_str()).collect())
+            .unwrap_or_default();
+        let names: &[&str] = if mix.is_some() {
+            &real
+        } else if mic == 0 {
             &[
                 "墨客儿的 AirPods Pro",
                 "桌面音响",
@@ -427,6 +452,9 @@ impl Kit {
             &["MacBook 麦克风", "墨客儿的 AirPods Pro", "USB 麦克风"]
         };
         let symbol = |i: usize| {
+            if let Some(a) = &mix {
+                return a.list(mic)[i].icon.as_str();
+            }
             if mic == 1 {
                 "mic"
             } else {
@@ -458,8 +486,37 @@ impl Kit {
                 .size(px(40.))
                 .p_0(),
             );
+        if names.is_empty() {
+            return col().gap(px(10.)).child(top).child(
+                self.card()
+                    .h(px(330.))
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        txt(
+                            if mic == 0 {
+                                "暂无在线输出设备"
+                            } else {
+                                "暂无在线麦克风"
+                            },
+                            14.,
+                        )
+                        .text_color(self.sub),
+                    ),
+            );
+        }
         let route = |i: usize, h: usize| {
             let on = m.routes[mic][i] & (1 << h) != 0;
+            if mix.as_ref().is_some_and(|a| a.hosts[h].is_none()) {
+                return row()
+                    .id(("offline", i * 2 + h))
+                    .flex_1()
+                    .h_full()
+                    .justify_center()
+                    .rounded(px(13.))
+                    .bg(self.pad)
+                    .child(txt("离线", 12.).text_color(self.sub));
+            }
             act(&format!("route{i}-{h}"), Route(i, h))
                 .flex_1()
                 .rounded(px(13.))
@@ -510,7 +567,29 @@ impl Kit {
                         }
                     })),
             );
-            for (i, name) in names.iter().enumerate() {
+            if names.len() > 5 {
+                body = body.child(
+                    row()
+                        .justify_between()
+                        .child(act("prev", First(m.first.saturating_sub(4))).child("‹"))
+                        .child(txt(
+                            format!(
+                                "{} – {} / {}",
+                                m.first + 1,
+                                (m.first + 5).min(names.len()),
+                                names.len()
+                            ),
+                            12.,
+                        ))
+                        .child(act("more", First((m.first + 4).min(names.len() - 5))).child("›")),
+                );
+            }
+            for (i, name) in names
+                .iter()
+                .enumerate()
+                .skip(m.first.min(names.len().saturating_sub(5)))
+                .take(5)
+            {
                 body = body.child(
                     row()
                         .flex_1()
@@ -523,14 +602,16 @@ impl Kit {
             }
         } else {
             let v = m.gains[mic][ep];
-            let start = if mic == 0 { m.first } else { 0 };
+            let start = m.first.min(names.len().saturating_sub(4));
             let strip = self
                 .track()
                 .rounded(px(14.))
                 .h(px(56.))
-                .when(mic == 0, |d| d.child(act("prev", First(0)).child("‹")))
+                .when(names.len() > 4, |d| {
+                    d.child(act("prev", First(start.saturating_sub(1))).child("‹"))
+                })
                 .children((start..(start + 4).min(names.len())).map(|i| {
-                    self.segment(names[i], Endpoint(i), ep == i)
+                    self.segment(&format!("endpoint-{i}"), Endpoint(i), ep == i)
                         .min_w_0()
                         .flex_col()
                         .gap_0()
@@ -549,7 +630,7 @@ impl Kit {
                             )
                         })
                         .child(div().w(px(62.)).overflow_hidden().child({
-                            let title = txt(names[i], 11.);
+                            let title = txt(names[i].to_owned(), 11.);
                             if names[i].chars().count() > 10 && !m.on(12) {
                                 title
                                     .with_animation(
@@ -563,7 +644,9 @@ impl Kit {
                             }
                         }))
                 }))
-                .when(mic == 0, |d| d.child(act("next", First(1)).child("›")));
+                .when(names.len() > 4, |d| {
+                    d.child(act("next", First(start + 1)).child("›"))
+                });
             body = body
                 .justify_between()
                 .child(strip)
@@ -616,7 +699,7 @@ impl Kit {
                 )
                 .child(
                     row()
-                        .child(txt(names[ep], 12.))
+                        .child(txt(names[ep].to_owned(), 12.))
                         .child(div().flex_1())
                         .children(
                             (0..2)
@@ -626,9 +709,14 @@ impl Kit {
                 )
         } else {
             live = live.child(row().justify_between().child(bold("实时输出", 13.)).when(
-                m.on(11)
-                    && m.routes[1].iter().any(|x| *x != 0)
-                    && m.routes[0][1..4].iter().any(|x| *x != 0),
+                mix.as_ref().map_or_else(
+                    || {
+                        m.on(11)
+                            && m.routes[1].iter().any(|x| *x != 0)
+                            && m.routes[0][1..4].iter().any(|x| *x != 0)
+                    },
+                    |a| a.processing,
+                ),
                 |d| {
                     d.child(
                         row()
@@ -644,7 +732,7 @@ impl Kit {
                 let mut r = row()
                     .gap(px(5.))
                     .child(div().size(px(6.)).rounded_full().bg(rgb(0x17a479)))
-                    .child(txt(*name, 12.))
+                    .child(txt((*name).to_owned(), 12.).truncate())
                     .child(div().flex_1());
                 for h in 0..2 {
                     if m.routes[0][i] & (1 << h) != 0 {
@@ -654,7 +742,12 @@ impl Kit {
                                 if muted {
                                     "静音".into()
                                 } else {
-                                    format!("{}%", (m.raw(i + 2) * m.raw(h) + 50) / 100)
+                                    format!(
+                                        "{}%",
+                                        mix.as_ref()
+                                            .and_then(|a| a.outputs[i].effective.get(h).copied())
+                                            .unwrap_or((m.raw(i + 2) * m.raw(h) + 50) / 100)
+                                    )
                                 },
                                 12.,
                             )
@@ -668,7 +761,7 @@ impl Kit {
                 }
                 live = live.child(r)
             }
-            if m.routes[0] == [0; 5] {
+            if m.routes[0] == [0; 30] {
                 live = live.child(txt("暂无连接", 12.))
             }
         }
