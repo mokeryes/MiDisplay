@@ -229,7 +229,15 @@ impl Kit {
                     |r| r.child(txt("正在扫描…", 13.)),
                     |r| r.child(b("扫描局域网", "scan", 0)),
                 )
-                .child(b("本地网络权限", "permissions", 0))
+                .child(b(
+                    if cfg!(windows) {
+                        "放行防火墙端口"
+                    } else {
+                        "本地网络权限"
+                    },
+                    "permissions",
+                    0,
+                ))
                 .child(b("重启 ADB", "restart", 0)),
         );
         if s.physical() {
