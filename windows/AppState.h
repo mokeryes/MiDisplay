@@ -108,6 +108,8 @@ public:
     void RefreshPhysicalDisplays();
     bool CanSwapDisplayBindings() const;
     void SwapDisplayBindings();
+    bool CanRebuildDisplayTopology() const;
+    bool RebuildDisplayTopology();
     // index < 100：显示器索引；index >= 100：物理屏幕索引（index - 100），在对应物理屏幕正中央弹出识别卡片
     void IdentifyMonitor(int index);
 
@@ -231,7 +233,14 @@ public:
     // —— 方案 #1 实屏红/蓝光晕物理校准与画布粗排统一会话 ——
     void SetScreenCalibration(bool active);
     void FinishScreenCalibration();
+    void CancelScreenCalibration(std::string const& reason = "user_cancel", bool notifyPeer = true);
     void AbortScreenCalibration(std::string const& reason, bool notifyPeer, bool preserveActiveSession = false);
+    bool CanStartScreenCalibration() const;
+    bool IsLocalSeamWarpEnabled() const;
+    bool IsLocalSeamWarpRecommended() const;
+    std::optional<PeerProtocol::UnifiedWorkspaceLayout> CurrentUnifiedLayout() const;
+    std::string LocalPeerHostId() const;
+    bool IsPeerControlConnected() const;
     bool IsScreenCalibrationActive() const noexcept { return m_calibrationActive; }
     bool IsScreenCalibrationInitiator() const noexcept
     {
@@ -570,6 +579,17 @@ private:
     void HandleCalibrationSeamDragEnd(std::string const& seamId, double finalDeltaMm);
     void HandleCalibrationEscExit();
     void ClearCalibrationDragTopologyCache() noexcept;
+    void CaptureCalibrationBaseline();
+    bool IsCalibrationBaselineTopologyCurrent() const;
+    void ClearCalibrationBaseline() noexcept;
+    bool RestoreCalibrationEntryBaseline(
+        std::optional<PeerProtocol::UnifiedWorkspaceLayout> const& entryLayout,
+        bool topoCurrent,
+        bool hadIntraHostOriginChanges,
+        bool notifyPeer);
+    void SyncRustCalibrationStart();
+    void SyncRustCalibrationConfirm();
+    void SyncRustCalibrationCancel(std::string const& reason);
     void CheckCalibrationIdleTimeout();
     void TouchCalibrationActivity() noexcept;
     void HandlePeerStateChanged(PeerLink::StateSnapshot const& snap);
@@ -638,6 +658,8 @@ private:
     uint64_t m_calibrationLastActivityMs{ 0 };
     std::wstring m_calibrationInitiatorGdiDeviceName;
     std::optional<PeerProtocol::UnifiedWorkspaceLayout> m_calibrationDragBaseLayout;
+    std::optional<PeerProtocol::UnifiedWorkspaceLayout> m_calibrationEntryLayout;
+    std::vector<std::wstring> m_calibrationEntryDisplayKeys;
     std::optional<PeerProtocol::PeerHostTopology> m_calibrationDragCachedLocalTopo;
     std::unordered_map<std::wstring, double> m_calibrationDragCachedDpiByDevice;
     std::string m_calibrationHoveredSeamId;
