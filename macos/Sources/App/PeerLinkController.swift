@@ -14,7 +14,13 @@ import SwiftUI
 @MainActor
 final class PeerLinkController: ObservableObject {
     @Published private(set) var linkStatus: PeerLinkStatus = .unpaired
-    @Published private(set) var pairedPeer: TrustedPeerRecord?
+    @Published private(set) var pairedPeer: TrustedPeerRecord? {
+        didSet {
+            guard pairedPeer?.peerHostId != oldValue?.peerHostId else { return }
+            reconcileDiscoveryBeaconPolicy()
+            reconcileAutoReconnectTimer(resetBackoff: true)
+        }
+    }
     @Published private(set) var discoveredHosts: [PeerDiscoveredHost] = []
     @Published private(set) var isScanning = false
     @Published private(set) var isConnecting = false
@@ -31,6 +37,8 @@ final class PeerLinkController: ObservableObject {
 
     /// 收到对端 `DdcRelayRequest`（0x12）时由 `AppState` 执行本机 DDC 切源并返回 `DdcRelayAck`（0x13）
     var onIncomingDdcRelayRequest: ((DdcRelayRequest) -> DdcRelayAck)?
+    /// 由宿主注入：当前协同设置页是否处于前台可见状态（替代已退役的旧设置窗口标题检测）
+    var isSynergyPageVisibleProvider: (() -> Bool)?
     /// 将投影后的本机显示器原点提交至 macOS CoreGraphics（由 `AppState` 注入 `displayManager.applyDisplayOrigins`）
     var onApplyLocalDisplayOrigins: (([(displayId: CGDirectDisplayID, x: Int32, y: Int32)], CGConfigureOption) -> Bool)?
     /// 实屏校准会话是否处于激活态（用于延长防回环抑制与拦截入站 0x11 的即时系统提交）
@@ -72,7 +80,10 @@ final class PeerLinkController: ObservableObject {
     private var lastLocalOsBoundsSignature: String = ""
     private var hasInitializedLocalOsBoundsSignature: Bool = false
 
+    private static let autoReconnectBackoffIntervals: [TimeInterval] = [2.5, 5.0, 10.0, 15.0]
     private var autoReconnectTimer: Timer?
+    private var autoReconnectBackoffIndex: Int = 0
+    private var isDiscoveryActiveForUi: Bool = false
     private var linkDiagTimer: Timer?
     private var startupScanWorkItem: DispatchWorkItem?
     private var relayNoticeClearWorkItem: DispatchWorkItem?
@@ -155,6 +166,7 @@ final class PeerLinkController: ObservableObject {
         self.linkStatus = identityStore.pairedPeer == nil ? .unpaired : .disconnected
 
         wireCallbacks()
+        reconcileDiscoveryBeaconPolicy()
     }
 
     deinit {
@@ -339,12 +351,24 @@ final class PeerLinkController: ObservableObject {
         discovery.broadcastBeaconNow()
     }
 
+    func setDiscoveryActiveForUi(_ active: Bool) {
+        guard isDiscoveryActiveForUi != active else { return }
+        isDiscoveryActiveForUi = active
+        reconcileDiscoveryBeaconPolicy()
+    }
+
+    private func reconcileDiscoveryBeaconPolicy() {
+        let shouldBroadcast = (pairedPeer != nil) || isDiscoveryActiveForUi || isScanning
+        discovery.setBeaconBroadcastEnabled(shouldBroadcast)
+    }
+
     func scanNow() {
         if !isStarted {
             isStarted = true
             registerWorkspaceSleepWakeObservers()
         }
         activateLanNetworkingIfNeeded(authorizeUserFlag: true, triggerInitialScan: false)
+        discovery.setBeaconBroadcastEnabled(true)
         discovery.scanNow()
     }
 
@@ -359,9 +383,10 @@ final class PeerLinkController: ObservableObject {
         } catch {
             AppLogger.shared.warning("PeerLink 默认端口监听失败 (\(error))，仍保持发现服务运行", category: .peer)
         }
+        reconcileDiscoveryBeaconPolicy()
         discovery.start()
         startNetworkPathMonitor()
-        startAutoReconnectTimer()
+        reconcileAutoReconnectTimer(resetBackoff: true)
 
         if triggerInitialScan {
             // 启动 500ms 后自动触发一次主动子网扫描与 UDP discover 查询
@@ -532,6 +557,7 @@ final class PeerLinkController: ObservableObject {
     }
 
     func reconnectNow() {
+        reconcileAutoReconnectTimer(resetBackoff: true)
         if let host = pairedDiscoveredHost {
             let (_, scope) = LanScanner.splitScopedIP(host.activeEndpoint.ip)
             dialKnownPeer(to: host.activeEndpoint, hostId: host.hostId, boundInterfaceName: scope)
@@ -972,7 +998,9 @@ final class PeerLinkController: ObservableObject {
 
         discovery.onScanningChanged = { [weak self] scanning in
             Task { @MainActor [weak self] in
-                self?.isScanning = scanning
+                guard let self else { return }
+                self.isScanning = scanning
+                self.reconcileDiscoveryBeaconPolicy()
             }
         }
 
@@ -1128,10 +1156,8 @@ final class PeerLinkController: ObservableObject {
             trustPromptPanel.dismiss()
             return
         }
-        // 若设置窗口未处于前置可见状态，弹出极简非阻塞置顶审批浮窗，避免用户错过请求
-        let synergySettingsFrontmost = NSApp.isActive && NSApp.windows.contains { win in
-            win.isVisible && win.isKeyWindow && win.title == SettingsPane.synergy.windowTitle
-        }
+        // 若协同设置页未处于前台可见状态，弹出极简非阻塞置顶审批浮窗，避免用户错过请求
+        let synergySettingsFrontmost = isSynergyPageVisibleProvider?() ?? false
         if !synergySettingsFrontmost {
             trustPromptPanel.show(
                 request: request,
@@ -1218,6 +1244,7 @@ final class PeerLinkController: ObservableObject {
             recomputeLinkDiagnostics()
         }
         if isConnected != wasConnected || controlSessionReplaced {
+            reconcileAutoReconnectTimer(resetBackoff: true)
             syncPeerAndTelemetryToRustBridge()
             onPeerTopologyOrLinkChanged?()
             onAudioPeerLinkStateChanged?(isConnected)
@@ -1890,6 +1917,7 @@ final class PeerLinkController: ObservableObject {
         AppLogger.shared.info("PeerLink 检测到系统物理网卡变化，刷新端点并重置升轨退避", category: .peer)
         wiredUpgradeFailureCount = 0
         nextWiredUpgradeAllowedAt = .distantPast
+        reconcileAutoReconnectTimer(resetBackoff: true)
         discovery.broadcastBeaconNow()
 
         if isConnected {
@@ -2229,15 +2257,52 @@ final class PeerLinkController: ObservableObject {
     }
 
     private func startAutoReconnectTimer() {
+        reconcileAutoReconnectTimer(resetBackoff: true)
+    }
+
+    private func reconcileAutoReconnectTimer(resetBackoff: Bool) {
         autoReconnectTimer?.invalidate()
-        let timer = Timer(timeInterval: 2.5, repeats: true) { [weak self] _ in
+        autoReconnectTimer = nil
+        if resetBackoff {
+            autoReconnectBackoffIndex = 0
+        }
+        guard isStarted, isLanDiscoveryActivated, pairedPeer != nil else {
+            return
+        }
+        let interval: TimeInterval
+        if isConnected {
+            autoReconnectBackoffIndex = 0
+            interval = (currentActiveTransportTier() == 0) ? 15.0 : 5.0
+        } else {
+            let clampedIndex = min(max(autoReconnectBackoffIndex, 0), Self.autoReconnectBackoffIntervals.count - 1)
+            interval = Self.autoReconnectBackoffIntervals[clampedIndex]
+        }
+        let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.maybeAutoConnectPairedPeer()
-                self?.maybeUpgradeActiveEndpoint()
+                self?.handleAutoReconnectTimerFired()
             }
         }
+        timer.tolerance = 1.0
         RunLoop.main.add(timer, forMode: .common)
         autoReconnectTimer = timer
+    }
+
+    private func handleAutoReconnectTimerFired() {
+        autoReconnectTimer = nil
+        guard isStarted, isLanDiscoveryActivated, pairedPeer != nil else {
+            return
+        }
+        if isConnected {
+            maybeUpgradeActiveEndpoint()
+            reconcileAutoReconnectTimer(resetBackoff: true)
+        } else {
+            maybeAutoConnectPairedPeer()
+            autoReconnectBackoffIndex = min(
+                autoReconnectBackoffIndex + 1,
+                Self.autoReconnectBackoffIntervals.count - 1
+            )
+            reconcileAutoReconnectTimer(resetBackoff: false)
+        }
     }
 
     private func showRelayNotice(_ text: String, isError: Bool) {

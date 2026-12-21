@@ -595,20 +595,25 @@ func runAudioMixerStateAndGainTests() {
     }
 
     check("Wave 10: micReceivers 默认值统一与 mergeRemoteState 无 stamp 兜底合并") {
-        // 1. 缺失 hostId 一律默认返回 true
+        // 1. 缺失 hostId 一律默认返回 false（仅用户显式开启才为 true，防止单机空闲误启 AUHAL/虚拟麦）
         try amsExpectEqual(
             AudioMixerStateReducer.resolveMicReceiveEnabled(micReceivers: [:], hostId: "mac-host"),
-            true,
-            "missing localHostId must default to true"
+            false,
+            "missing localHostId must default to false"
         )
         try amsExpectEqual(
             AudioMixerStateReducer.resolveMicReceiveEnabled(micReceivers: ["mac-host": false], hostId: "mac-host"),
             false
         )
         try amsExpectEqual(
-            AudioMixerStateReducer.resolveMicReceiveEnabled(micReceivers: ["mac-host": false], hostId: "win-host"),
+            AudioMixerStateReducer.resolveMicReceiveEnabled(micReceivers: ["mac-host": true], hostId: "mac-host"),
             true,
-            "missing remoteHostId must also default to true"
+            "explicitly enabled localHostId must return true"
+        )
+        try amsExpectEqual(
+            AudioMixerStateReducer.resolveMicReceiveEnabled(micReceivers: ["mac-host": true], hostId: "win-host"),
+            false,
+            "missing remoteHostId must also default to false"
         )
 
         // 2. mergeRemoteState 无 stamp 远端接收状态兜底合并（仅本地 nil 时接纳，不覆盖本地已有值）
