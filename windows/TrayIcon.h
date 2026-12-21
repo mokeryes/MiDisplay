@@ -45,7 +45,9 @@ public:
         bool crossingActive,
         bool cursorLockedOnPeer,
         std::wstring const& lockedPeerName);
-    // 设置后右键 / 菜单键直接唤出自定义（WinUI Liquid Glass）浮层；未设置时回退原生弹出菜单
+    // 同步实屏校准会话状态（为 true 时在原生托盘菜单显示「完成屏幕校准」）
+    void SetCalibrationActive(bool active);
+    // 设置后右键 / 菜单键直接唤出自定义浮层；未设置时使用原生弹出菜单
     void SetContextMenuHandler(std::function<void()> onContextMenu);
     HWND Window() const { return m_window; }
     static bool GetIconRect(HWND window, RECT& rect);
@@ -83,6 +85,7 @@ private:
     int m_transferProgressPercent{ -1 };
     bool m_kvmCanToggle{ false };
     bool m_kvmCursorLockedOnPeer{ false };
+    bool m_calibrationActive{ false };
     std::wstring m_kvmLockedPeerName;
     std::function<void()> m_onActivate;
     std::function<void()> m_onContextMenu;

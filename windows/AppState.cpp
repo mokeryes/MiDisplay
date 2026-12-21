@@ -7289,6 +7289,95 @@ void AppState::ReconcileOffHostDisconnect()
     m_reconcileOffHostPending = false;
 }
 
+bool AppState::CanRebuildDisplayTopology() const
+{
+    return SystemDisplay::CcdSoftDisconnectManager::Instance().TrackedCount() > 0
+        || !m_manualSoftDisconnectedKeys.empty()
+        || !m_inactiveAvailableDisplays.empty();
+}
+
+bool AppState::RebuildDisplayTopology()
+{
+    auto& ccd = SystemDisplay::CcdSoftDisconnectManager::Instance();
+    ccd.RestoreAll();
+    LONG const status = ::SetDisplayConfig(
+        0, nullptr, 0, nullptr, SDC_APPLY | SDC_USE_DATABASE_CURRENT);
+    bool const ok = (status == ERROR_SUCCESS);
+    for (auto it = m_manualSoftDisconnectedKeys.begin(); it != m_manualSoftDisconnectedKeys.end(); )
+    {
+        if (ok || !ccd.IsSoftDisconnected(*it))
+        {
+            m_manualSoftDisconnectedNames.erase(*it);
+            it = m_manualSoftDisconnectedKeys.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+    m_lastSoftReconnectAtMs = MonotonicNowMs();
+    MiDisplay::AppLogger::Shared().Info(
+        "RebuildDisplayTopology: SetDisplayConfig(SDC_USE_DATABASE_CURRENT) status="
+            + std::to_string(status),
+        MiDisplay::LogCategory::Topology);
+    RefreshPhysicalDisplays();
+    Notify();
+    return ok;
+}
+
+bool AppState::CanStartScreenCalibration() const
+{
+    if (m_displays.size() >= 2)
+    {
+        return true;
+    }
+    if (!m_peerState.controlConnected)
+    {
+        return false;
+    }
+    return m_peerConfig.unifiedLayout.displays.size() >= 2;
+}
+
+bool AppState::IsLocalSeamWarpEnabled() const
+{
+    return m_localSeamWarpEnabled;
+}
+
+bool AppState::IsLocalSeamWarpRecommended() const
+{
+    return m_localSeamWarpRecommended;
+}
+
+std::optional<PeerProtocol::UnifiedWorkspaceLayout> AppState::CurrentUnifiedLayout() const
+{
+    if (!m_peerConfig.unifiedLayout.IsEmpty())
+    {
+        return m_peerConfig.unifiedLayout;
+    }
+    if (m_displays.empty())
+    {
+        return std::nullopt;
+    }
+    auto localTopo = BuildLocalPeerTopology();
+    auto synthesized = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+        std::nullopt, localTopo, m_peerTopology, 0, true, &m_peerConfig.rememberedDisplayOrigins);
+    if (synthesized.IsEmpty())
+    {
+        return std::nullopt;
+    }
+    return synthesized;
+}
+
+std::string AppState::LocalPeerHostId() const
+{
+    return !m_peerConfig.localHostId.empty() ? m_peerConfig.localHostId : m_hostId;
+}
+
+bool AppState::IsPeerControlConnected() const
+{
+    return m_peerState.controlConnected;
+}
+
 void AppState::PrepareForShutdown()
 {
     if (m_shutdownPrepared) return;
@@ -7296,6 +7385,7 @@ void AppState::PrepareForShutdown()
 
     m_calibrationActive = false;
     m_calibrationActiveAtomic.store(false, std::memory_order_release);
+    ClearCalibrationBaseline();
 
     // 1. 0~10ms 内优先无条件解锁光标并还原所有 Gamma 消隐、Tier 4 Alpha 遮罩与 CCD 软断开显示拓扑，
     //    绝不让任何后续停流卡顿或看门狗强杀把黑屏/锁光标残留给用户
@@ -10483,6 +10573,7 @@ void AppState::SetScreenCalibration(bool active)
     m_calibrationHasIntraHostOriginChanges = false;
     m_calibrationDragBaseLayout.reset();
     ClearCalibrationDragTopologyCache();
+    CaptureCalibrationBaseline();
     m_calibrationHoveredSeamId.clear();
     m_calibrationDraggingSeamId.clear();
     m_calibrationDraggingDeltaMm = 0.0;
@@ -10506,6 +10597,7 @@ void AppState::SetScreenCalibration(bool active)
     SyncSoftKvmContext();
     SyncSoftKvmCalibrationSession(/*preserveActiveSession=*/false);
     RefreshCalibrationOverlayAndKvm();
+    SyncRustCalibrationStart();
 
     POINT cur{};
     if (GetCursorPos(&cur) != FALSE)
@@ -10521,19 +10613,219 @@ void AppState::ClearCalibrationDragTopologyCache() noexcept
     m_calibrationDragCachedDpiByDevice.clear();
 }
 
+void AppState::CaptureCalibrationBaseline()
+{
+    if (!m_peerConfig.unifiedLayout.IsEmpty())
+    {
+        m_calibrationEntryLayout = m_peerConfig.unifiedLayout;
+    }
+    else
+    {
+        m_calibrationEntryLayout.reset();
+    }
+
+    m_calibrationEntryDisplayKeys.clear();
+    m_calibrationEntryDisplayKeys.reserve(m_displays.size());
+    for (auto const& d : m_displays)
+    {
+        if (!d.stableKey.empty())
+        {
+            m_calibrationEntryDisplayKeys.push_back(d.stableKey);
+        }
+    }
+    std::sort(m_calibrationEntryDisplayKeys.begin(), m_calibrationEntryDisplayKeys.end());
+}
+
+bool AppState::IsCalibrationBaselineTopologyCurrent() const
+{
+    std::vector<std::wstring> currentKeys;
+    currentKeys.reserve(m_displays.size());
+    for (auto const& d : m_displays)
+    {
+        if (!d.stableKey.empty())
+        {
+            currentKeys.push_back(d.stableKey);
+        }
+    }
+    std::sort(currentKeys.begin(), currentKeys.end());
+    return currentKeys == m_calibrationEntryDisplayKeys;
+}
+
+void AppState::ClearCalibrationBaseline() noexcept
+{
+    m_calibrationEntryLayout.reset();
+    m_calibrationEntryDisplayKeys.clear();
+}
+
+bool AppState::RestoreCalibrationEntryBaseline(
+    std::optional<PeerProtocol::UnifiedWorkspaceLayout> const& entryLayout,
+    bool topoCurrent,
+    bool hadIntraHostOriginChanges,
+    bool notifyPeer)
+{
+    if (!entryLayout.has_value())
+    {
+        return false;
+    }
+    if (!topoCurrent)
+    {
+        MiDisplay::AppLogger::Shared().Warn(
+            "Screen calibration rollback skipped: display topology changed during session",
+            MiDisplay::LogCategory::Topology);
+        return false;
+    }
+    bool const layoutChanged = !(m_peerConfig.unifiedLayout.displays == entryLayout->displays);
+    if (!layoutChanged && !hadIntraHostOriginChanges)
+    {
+        return false;
+    }
+
+    PeerProtocol::UnifiedWorkspaceLayout restored = *entryLayout;
+    restored.v = PeerProtocol::kProtocolVersion;
+    restored.updatedAtMs = (std::max)(m_peerConfig.unifiedLayout.updatedAtMs + 1, CanonicalNowMs());
+    restored.updatedByHostId = LocalPeerHostId();
+    restored.applyToSystem = false;
+
+    bool const peerIntraChanged = DidPeerIntraHostOriginsChange(m_peerConfig.unifiedLayout, restored);
+    m_peerConfig.unifiedLayout = std::move(restored);
+    PeerProtocol::RecordRememberedDisplayOrigins(m_peerConfig.rememberedDisplayOrigins, m_peerConfig.unifiedLayout);
+    Config::SavePeerUnifiedLayout(m_peerConfig.unifiedLayout);
+
+    if (m_displays.size() > 1)
+    {
+        ApplyUnifiedLayoutToLocalSystem(
+            m_peerConfig.unifiedLayout,
+            /*useCcd=*/true,
+            /*saveToDatabase=*/true,
+            kCalibrationCcdSuppressMs,
+            /*forcePersist=*/hadIntraHostOriginChanges);
+    }
+    if (notifyPeer)
+    {
+        SendPeerLayoutIfConnected(peerIntraChanged);
+    }
+    MiDisplay::AppLogger::Shared().Info(
+        "Screen calibration rolled back to entry baseline",
+        MiDisplay::LogCategory::Topology);
+    return true;
+}
+
+void AppState::SyncRustCalibrationStart()
+{
+    if (!m_softKvm
+        || m_softKvm->ActiveBackend() != MiDisplay::Synergy::KvmEngineBackend::RustCoreV3)
+    {
+        return;
+    }
+    auto* bridge = m_softKvm->SynergyBridge();
+    if (!bridge || !bridge->IsInitialized())
+    {
+        return;
+    }
+    (void)bridge->DispatchIntent(
+        MD_INTENT_DISPLAY_SET_CALIBRATION_ACTIVE,
+        static_cast<uint32_t>(MD_INTENT_ORIGIN_LOCAL_UI),
+        {},
+        1,
+        0);
+    auto const scene = BuildCalibrationOverlayScene(m_peerConfig.unifiedLayout);
+    if (scene.seams.empty())
+    {
+        return;
+    }
+    PeerProtocol::Json::Object obj;
+    obj["cmd"] = "calibration";
+    obj["action"] = "start";
+    obj["calibration_id"] = static_cast<int64_t>(m_calibrationId);
+    obj["active_driver_host_id"] = MiDisplay::Synergy::CanonicalizeHostId(m_calibrationActiveDriverHostId);
+    obj["seam_id"] = scene.seams.front().seamId;
+    obj["now_ms"] = CanonicalNowMs();
+    std::string outJson;
+    (void)bridge->DisplayCommandJson(
+        PeerProtocol::Json::Stringify(PeerProtocol::Json::Value(std::move(obj))),
+        outJson);
+}
+
+void AppState::SyncRustCalibrationConfirm()
+{
+    if (!m_softKvm
+        || m_softKvm->ActiveBackend() != MiDisplay::Synergy::KvmEngineBackend::RustCoreV3)
+    {
+        return;
+    }
+    auto* bridge = m_softKvm->SynergyBridge();
+    if (!bridge || !bridge->IsInitialized())
+    {
+        return;
+    }
+    PeerProtocol::Json::Object obj;
+    obj["cmd"] = "calibration";
+    obj["action"] = "confirm";
+    obj["now_ms"] = CanonicalNowMs();
+    std::string outJson;
+    (void)bridge->DisplayCommandJson(
+        PeerProtocol::Json::Stringify(PeerProtocol::Json::Value(std::move(obj))),
+        outJson);
+    (void)bridge->DispatchIntent(
+        MD_INTENT_DISPLAY_SET_CALIBRATION_ACTIVE,
+        static_cast<uint32_t>(MD_INTENT_ORIGIN_LOCAL_UI),
+        {},
+        0,
+        0);
+}
+
+void AppState::SyncRustCalibrationCancel(std::string const& reason)
+{
+    if (!m_softKvm
+        || m_softKvm->ActiveBackend() != MiDisplay::Synergy::KvmEngineBackend::RustCoreV3)
+    {
+        return;
+    }
+    auto* bridge = m_softKvm->SynergyBridge();
+    if (!bridge || !bridge->IsInitialized())
+    {
+        return;
+    }
+    std::string const rustReason = (reason == "user_cancel" || reason == "peer_user_cancel")
+        ? "user_cancel"
+        : "abort_safety";
+    PeerProtocol::Json::Object obj;
+    obj["cmd"] = "calibration";
+    obj["action"] = "cancel";
+    obj["reason"] = rustReason;
+    obj["now_ms"] = CanonicalNowMs();
+    std::string outJson;
+    (void)bridge->DisplayCommandJson(
+        PeerProtocol::Json::Stringify(PeerProtocol::Json::Value(std::move(obj))),
+        outJson);
+    (void)bridge->DispatchIntent(
+        MD_INTENT_DISPLAY_SET_CALIBRATION_ACTIVE,
+        static_cast<uint32_t>(MD_INTENT_ORIGIN_LOCAL_UI),
+        {},
+        0,
+        0);
+}
+
 void AppState::HandleCalibrationEscExit()
 {
     if (!m_calibrationActive)
     {
         return;
     }
-    // 若存在未松手的蓝缝拖拽草稿，先清空草稿（不提交半成品位移，保留历次松手已提交布局）
-    m_calibrationDragBaseLayout.reset();
-    ClearCalibrationDragTopologyCache();
-    m_calibrationHoveredSeamId.clear();
-    m_calibrationDraggingSeamId.clear();
-    m_calibrationDraggingDeltaMm = 0.0;
-    FinishScreenCalibration();
+    // L08: 单按 Esc 取消整轮校准，丢弃草稿并回滚至进入校准前的初始布局基线
+    CancelScreenCalibration("abort_safety", /*notifyPeer=*/true);
+}
+
+void AppState::CancelScreenCalibration(std::string const& reason, bool notifyPeer)
+{
+    if (!m_calibrationActive)
+    {
+        return;
+    }
+    AbortScreenCalibration(
+        reason.empty() ? "user_cancel" : reason,
+        notifyPeer,
+        /*preserveActiveSession=*/false);
 }
 
 void AppState::FinishScreenCalibration()
@@ -10545,6 +10837,7 @@ void AppState::FinishScreenCalibration()
 
     m_calibrationDragBaseLayout.reset();
     ClearCalibrationDragTopologyCache();
+    ClearCalibrationBaseline();
     m_calibrationHoveredSeamId.clear();
     m_calibrationDraggingSeamId.clear();
     m_calibrationDraggingDeltaMm = 0.0;
@@ -10561,6 +10854,7 @@ void AppState::FinishScreenCalibration()
     Config::SavePeerUnifiedLayout(m_peerConfig.unifiedLayout);
     SendPeerLayoutIfConnected(/*applyToSystem=*/false);
     SendCalibrationStateSyncIfConnected(false, "user_commit");
+    SyncRustCalibrationConfirm();
 
     MiDisplay::AppLogger::Shared().Info(
         "Screen calibration committed (#" + std::to_string(m_calibrationId) + ")",
@@ -10591,15 +10885,12 @@ void AppState::AbortScreenCalibration(std::string const& reason, bool notifyPeer
         return;
     }
 
-    if (notifyPeer)
-    {
-        SendCalibrationStateSyncIfConnected(false, reason);
-    }
+    auto entryLayout = std::move(m_calibrationEntryLayout);
+    bool const topoCurrent = IsCalibrationBaselineTopologyCurrent();
+    bool const hadIntraHostOriginChanges = m_calibrationHasIntraHostOriginChanges;
+    uint32_t const finishedId = m_calibrationId;
 
-    MiDisplay::AppLogger::Shared().Info(
-        "Screen calibration exited (#" + std::to_string(m_calibrationId) + ", reason=" + reason + ")",
-        MiDisplay::LogCategory::Topology);
-
+    ClearCalibrationBaseline();
     m_calibrationActive = false;
     m_calibrationHasIntraHostOriginChanges = false;
     m_calibrationDragBaseLayout.reset();
@@ -10619,6 +10910,27 @@ void AppState::AbortScreenCalibration(std::string const& reason, bool notifyPeer
     {
         m_calibrationOverlay->Hide();
     }
+
+    bool const isCommitReason = (reason == "commit" || reason == "user_commit" || reason == "peer_user_commit");
+    if (!isCommitReason)
+    {
+        RestoreCalibrationEntryBaseline(entryLayout, topoCurrent, hadIntraHostOriginChanges, notifyPeer);
+        SyncRustCalibrationCancel(reason);
+    }
+    else
+    {
+        SyncRustCalibrationConfirm();
+    }
+
+    if (notifyPeer)
+    {
+        SendCalibrationStateSyncIfConnected(false, reason);
+    }
+
+    MiDisplay::AppLogger::Shared().Info(
+        "Screen calibration exited (#" + std::to_string(finishedId) + ", reason=" + reason + ")",
+        MiDisplay::LogCategory::Topology);
+
     SyncSoftKvmCalibrationSession(preserveActiveSession);
     Notify();
 }
@@ -10667,6 +10979,7 @@ void AppState::HandleCalibrationStateSyncMessage(std::string_view json)
         m_calibrationHasIntraHostOriginChanges = false;
         m_calibrationDragBaseLayout.reset();
         ClearCalibrationDragTopologyCache();
+        CaptureCalibrationBaseline();
         m_calibrationHoveredSeamId.clear();
         m_calibrationDraggingSeamId.clear();
         m_calibrationDraggingDeltaMm = 0.0;
@@ -10688,6 +11001,7 @@ void AppState::HandleCalibrationStateSyncMessage(std::string_view json)
         SyncSoftKvmContext();
         SyncSoftKvmCalibrationSession(/*preserveActiveSession=*/false);
         RefreshCalibrationOverlayAndKvm();
+        SyncRustCalibrationStart();
         Notify();
     }
     else

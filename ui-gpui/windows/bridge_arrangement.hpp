@@ -3,19 +3,25 @@
 #include "bridge_types.hpp"
 #include "ipc_protocol.hpp"
 #include <algorithm>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 namespace MiDisplay::GpuiIpc
 {
 
-// M2 skeleton for G7 display arrangement.
-// TODO(M3-Win Wave 1): Populate 12.0 mm edge/centerline snapping, overlap rejection ("layoutDenied"),
-// and single-step undo stack in ArrangementBridge.
-
 inline constexpr double kArrangementSnapThresholdMm = 12.0;
+inline constexpr double kArrangementOverlapEpsilonMm = 0.01;
+inline constexpr size_t kMaxArrangementTiles = 32u;
+inline constexpr size_t kMaxArrangementNameCodePoints = 64u;
+inline constexpr double kMaxArrangementCoordMm = 1000000.0;
+inline constexpr double kMaxArrangementExtentMm = 100000.0;
 
 struct LayoutTileDto
 {
@@ -40,6 +46,293 @@ struct ArrangementStateDto
     bool undo{ false };
 };
 
+// Floating-point millimeter placement used for G7 geometry, snapping, overlap rejection, and undo.
+struct LayoutPlacementMm
+{
+    std::string id;
+    std::string hostId;
+    std::string name;
+    uint32_t host{ 0u }; // 0 = Windows, 1 = Mac
+    double xMm{ 0.0 };
+    double yMm{ 0.0 };
+    double widthMm{ 1.0 };
+    double heightMm{ 1.0 };
+
+    double MaxX() const noexcept { return xMm + widthMm; }
+    double MaxY() const noexcept { return yMm + heightMm; }
+    double MidX() const noexcept { return xMm + widthMm * 0.5; }
+    double MidY() const noexcept { return yMm + heightMm * 0.5; }
+
+    bool operator==(const LayoutPlacementMm&) const = default;
+};
+
+struct IArrangementHost
+{
+    virtual ~IArrangementHost() = default;
+
+    virtual bool IdentifyAllScreens() = 0;
+    virtual bool SetLocalSeamWarp(bool enabled) = 0;
+    virtual bool StartCalibration() = 0;
+    virtual bool FinishCalibration() = 0;
+    virtual bool CancelCalibration() = 0;
+    virtual bool IsPeerConnected() const = 0;
+    virtual std::string LocalHostId() const = 0;
+    virtual bool CanStartCalibration() const = 0;
+    virtual bool IsCalibrationActive() const = 0;
+    virtual bool IsCalibrationInitiator() const = 0;
+    virtual bool ApplyAndCommitLayout(
+        const std::vector<LayoutPlacementMm>& nextLayout,
+        bool applyLocalSystem,
+        bool broadcastToPeer) = 0;
+};
+
+namespace detail
+{
+
+inline std::string TruncateUtf8CodePoints(std::string_view src, size_t maxCodePoints)
+{
+    std::string out;
+    out.reserve((std::min)(src.size(), maxCodePoints * 4u));
+    size_t i = 0u;
+    size_t count = 0u;
+    const size_t n = src.size();
+    while (i < n && count < maxCodePoints)
+    {
+        unsigned char const b0 = static_cast<unsigned char>(src[i]);
+        size_t seqLen = 1u;
+        if (b0 < 0x80u)
+        {
+            seqLen = 1u;
+        }
+        else if ((b0 & 0xE0u) == 0xC0u && i + 1u < n &&
+                 (static_cast<unsigned char>(src[i + 1u]) & 0xC0u) == 0x80u)
+        {
+            unsigned char const b1 = static_cast<unsigned char>(src[i + 1u]);
+            uint32_t const cp = ((b0 & 0x1Fu) << 6) | (b1 & 0x3Fu);
+            if (cp >= 0x80u)
+            {
+                seqLen = 2u;
+            }
+            else
+            {
+                out.append("\xEF\xBF\xBD");
+                ++i;
+                ++count;
+                continue;
+            }
+        }
+        else if ((b0 & 0xF0u) == 0xE0u && i + 2u < n &&
+                 (static_cast<unsigned char>(src[i + 1u]) & 0xC0u) == 0x80u &&
+                 (static_cast<unsigned char>(src[i + 2u]) & 0xC0u) == 0x80u)
+        {
+            unsigned char const b1 = static_cast<unsigned char>(src[i + 1u]);
+            unsigned char const b2 = static_cast<unsigned char>(src[i + 2u]);
+            uint32_t const cp = ((b0 & 0x0Fu) << 12) | ((b1 & 0x3Fu) << 6) | (b2 & 0x3Fu);
+            if (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu))
+            {
+                seqLen = 3u;
+            }
+            else
+            {
+                out.append("\xEF\xBF\xBD");
+                ++i;
+                ++count;
+                continue;
+            }
+        }
+        else if ((b0 & 0xF8u) == 0xF0u && i + 3u < n &&
+                 (static_cast<unsigned char>(src[i + 1u]) & 0xC0u) == 0x80u &&
+                 (static_cast<unsigned char>(src[i + 2u]) & 0xC0u) == 0x80u &&
+                 (static_cast<unsigned char>(src[i + 3u]) & 0xC0u) == 0x80u)
+        {
+            unsigned char const b1 = static_cast<unsigned char>(src[i + 1u]);
+            unsigned char const b2 = static_cast<unsigned char>(src[i + 2u]);
+            unsigned char const b3 = static_cast<unsigned char>(src[i + 3u]);
+            uint32_t const cp = ((b0 & 0x07u) << 18) | ((b1 & 0x3Fu) << 12) |
+                                ((b2 & 0x3Fu) << 6) | (b3 & 0x3Fu);
+            if (cp >= 0x10000u && cp <= 0x10FFFFu)
+            {
+                seqLen = 4u;
+            }
+            else
+            {
+                out.append("\xEF\xBF\xBD");
+                ++i;
+                ++count;
+                continue;
+            }
+        }
+        else
+        {
+            out.append("\xEF\xBF\xBD");
+            ++i;
+            ++count;
+            continue;
+        }
+        out.append(src.data() + i, seqLen);
+        i += seqLen;
+        ++count;
+    }
+    return out;
+}
+
+inline bool PlacementListMatchesForHost(
+    const std::vector<LayoutPlacementMm>& lhs,
+    const std::vector<LayoutPlacementMm>& rhs,
+    std::string_view hostId)
+{
+    size_t j = 0u;
+    for (size_t i = 0u; i < lhs.size(); ++i)
+    {
+        if (lhs[i].hostId != hostId)
+        {
+            continue;
+        }
+        while (j < rhs.size() && rhs[j].hostId != hostId)
+        {
+            ++j;
+        }
+        if (j >= rhs.size() || !(lhs[i] == rhs[j]))
+        {
+            return false;
+        }
+        ++j;
+    }
+    while (j < rhs.size() && rhs[j].hostId != hostId)
+    {
+        ++j;
+    }
+    return j == rhs.size();
+}
+
+} // namespace detail
+
+inline bool ValidatePlacements(const std::vector<LayoutPlacementMm>& list) noexcept
+{
+    if (list.size() > kMaxArrangementTiles)
+    {
+        return false;
+    }
+    for (const auto& p : list)
+    {
+        if (!std::isfinite(p.xMm) || !std::isfinite(p.yMm) ||
+            !std::isfinite(p.widthMm) || !std::isfinite(p.heightMm))
+        {
+            return false;
+        }
+        if (std::abs(p.xMm) > kMaxArrangementCoordMm ||
+            std::abs(p.yMm) > kMaxArrangementCoordMm ||
+            p.widthMm < 0.0 || p.widthMm > kMaxArrangementExtentMm ||
+            p.heightMm < 0.0 || p.heightMm > kMaxArrangementExtentMm)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Applies (dxMm, dyMm) to list[index] with 12.0 mm edge/centerline snapping against all neighbors.
+// Rejects without mutating list if any neighbor overlaps by > overlapEpsilonMm on both axes.
+inline bool TryMovePlacementWithSnap(
+    std::vector<LayoutPlacementMm>& list,
+    size_t index,
+    double dxMm,
+    double dyMm,
+    double snapThresholdMm = kArrangementSnapThresholdMm,
+    double overlapEpsilonMm = kArrangementOverlapEpsilonMm) noexcept
+{
+    if (index >= list.size() ||
+        !std::isfinite(dxMm) || !std::isfinite(dyMm) ||
+        !std::isfinite(snapThresholdMm) || !std::isfinite(overlapEpsilonMm) ||
+        snapThresholdMm < 0.0 || overlapEpsilonMm < 0.0 ||
+        !ValidatePlacements(list))
+    {
+        return false;
+    }
+
+    LayoutPlacementMm d = list[index];
+    d.xMm += dxMm;
+    d.yMm += dyMm;
+    if (!std::isfinite(d.xMm) || !std::isfinite(d.yMm))
+    {
+        return false;
+    }
+
+    double bestDx = snapThresholdMm;
+    double bestDy = snapThresholdMm;
+    double snappedX = d.xMm;
+    double snappedY = d.yMm;
+
+    for (size_t i = 0u; i < list.size(); ++i)
+    {
+        if (i == index)
+        {
+            continue;
+        }
+        const auto& n = list[i];
+        const double xCandidates[5] = {
+            n.MaxX(),
+            n.xMm - d.widthMm,
+            n.xMm,
+            n.MaxX() - d.widthMm,
+            n.MidX() - d.widthMm * 0.5,
+        };
+        for (double target : xCandidates)
+        {
+            const double dist = std::abs(target - d.xMm);
+            if (dist < bestDx)
+            {
+                bestDx = dist;
+                snappedX = target;
+            }
+        }
+
+        const double yCandidates[5] = {
+            n.MaxY(),
+            n.yMm - d.heightMm,
+            n.yMm,
+            n.MaxY() - d.heightMm,
+            n.MidY() - d.heightMm * 0.5,
+        };
+        for (double target : yCandidates)
+        {
+            const double dist = std::abs(target - d.yMm);
+            if (dist < bestDy)
+            {
+                bestDy = dist;
+                snappedY = target;
+            }
+        }
+    }
+
+    d.xMm = snappedX;
+    d.yMm = snappedY;
+    if (!std::isfinite(d.xMm) || !std::isfinite(d.yMm) ||
+        std::abs(d.xMm) > kMaxArrangementCoordMm ||
+        std::abs(d.yMm) > kMaxArrangementCoordMm)
+    {
+        return false;
+    }
+
+    for (size_t i = 0u; i < list.size(); ++i)
+    {
+        if (i == index)
+        {
+            continue;
+        }
+        const auto& n = list[i];
+        const double overlapX = (std::min)(d.MaxX(), n.MaxX()) - (std::max)(d.xMm, n.xMm);
+        const double overlapY = (std::min)(d.MaxY(), n.MaxY()) - (std::max)(d.yMm, n.yMm);
+        if (overlapX > overlapEpsilonMm && overlapY > overlapEpsilonMm)
+        {
+            return false;
+        }
+    }
+
+    list[index] = d;
+    return true;
+}
+
 inline std::pair<int16_t, int16_t> UnpackLayoutMoveDelta(uint32_t packed) noexcept
 {
     int16_t const dx = static_cast<int16_t>((packed >> 16) & 0xFFFFu);
@@ -55,7 +348,7 @@ inline bool SerializeArrangementSection(
     w.BeginObject();
     w.Key("tiles");
     w.BeginArray();
-    const size_t limit = (std::min)(state.tiles.size(), size_t(32u));
+    const size_t limit = (std::min)(state.tiles.size(), kMaxArrangementTiles);
     for (size_t i = 0; i < limit; ++i)
     {
         const auto& t = state.tiles[i];
@@ -70,7 +363,7 @@ inline bool SerializeArrangementSection(
         }
         w.BeginObject();
         w.KeyUint("id", id);
-        w.KeyString("name", t.name);
+        w.KeyString("name", detail::TruncateUtf8CodePoints(t.name, kMaxArrangementNameCodePoints));
         w.KeyUint("host", (std::min)(t.host, 1u));
         w.KeyInt("x", std::clamp(t.x, -1000000, 1000000));
         w.KeyInt("y", std::clamp(t.y, -1000000, 1000000));
@@ -86,8 +379,222 @@ inline bool SerializeArrangementSection(
     w.KeyBool("available", state.available);
     w.KeyBool("undo", state.undo);
     w.EndObject();
-    return state.tiles.size() > 32u;
+    return state.tiles.size() > kMaxArrangementTiles;
 }
+
+class ArrangementController
+{
+public:
+    ArrangementStateDto SyncFromHost(
+        const std::vector<LayoutPlacementMm>& incoming,
+        bool warp,
+        bool recommended,
+        bool calibrationActive,
+        bool calibrationInitiator,
+        bool calibrationAvailable)
+    {
+        const bool valid = ValidatePlacements(incoming);
+        const std::vector<LayoutPlacementMm> empty;
+        const auto& list = valid ? incoming : empty;
+
+        if (placements_ != list)
+        {
+            placements_ = list;
+            tileIds_.clear();
+            tileIds_.reserve(list.size());
+            for (size_t i = 0u; i < list.size(); ++i)
+            {
+                tileIds_.push_back(AllocateTileId());
+            }
+            if (!undoAfter_.has_value() || *undoAfter_ != list)
+            {
+                undoBefore_.reset();
+                undoAfter_.reset();
+            }
+        }
+
+        ArrangementStateDto dto{};
+        dto.tiles.reserve(placements_.size());
+        for (size_t i = 0u; i < placements_.size() && i < kMaxArrangementTiles; ++i)
+        {
+            const auto& p = placements_[i];
+            LayoutTileDto tile{};
+            tile.id = (i < tileIds_.size() && tileIds_[i] != 0u)
+                ? tileIds_[i]
+                : static_cast<uint32_t>(i + 1u);
+            tile.stableKey = p.id;
+            tile.name = detail::TruncateUtf8CodePoints(p.name, kMaxArrangementNameCodePoints);
+            tile.host = (std::min)(p.host, 1u);
+            tile.x = std::clamp(static_cast<int32_t>(std::llround(p.xMm)), -1000000, 1000000);
+            tile.y = std::clamp(static_cast<int32_t>(std::llround(p.yMm)), -1000000, 1000000);
+            tile.w = std::clamp((std::max)(1, static_cast<int32_t>(std::llround(p.widthMm))), 1, 100000);
+            tile.h = std::clamp((std::max)(1, static_cast<int32_t>(std::llround(p.heightMm))), 1, 100000);
+            dto.tiles.push_back(std::move(tile));
+        }
+
+        dto.warp = warp;
+        dto.recommended = recommended;
+        dto.active = calibrationActive;
+        dto.initiator = calibrationInitiator;
+        dto.available = valid && calibrationAvailable;
+        dto.undo = undoBefore_.has_value();
+        return dto;
+    }
+
+    std::string HandleCommand(const CommandJson& cmd, IArrangementHost& host)
+    {
+        if (cmd.op == "layout.identify")
+        {
+            return host.IdentifyAllScreens() ? "ok" : "denied";
+        }
+        if (cmd.op == "layout.warp")
+        {
+            return (cmd.value <= 1u && host.SetLocalSeamWarp(cmd.value == 1u)) ? "ok" : "denied";
+        }
+        if (cmd.op == "layout.start")
+        {
+            if (host.IsCalibrationActive() || !host.CanStartCalibration())
+            {
+                return "denied";
+            }
+            return host.StartCalibration() ? "ok" : "denied";
+        }
+        if (cmd.op == "layout.finish")
+        {
+            if (!host.IsCalibrationActive() || !host.IsCalibrationInitiator())
+            {
+                return "denied";
+            }
+            return host.FinishCalibration() ? "ok" : "denied";
+        }
+        if (cmd.op == "layout.cancel")
+        {
+            if (!host.IsCalibrationActive() || !host.IsCalibrationInitiator())
+            {
+                return "denied";
+            }
+            return host.CancelCalibration() ? "ok" : "denied";
+        }
+        if (cmd.op == "layout.move")
+        {
+            if (host.IsCalibrationActive())
+            {
+                return "layoutDenied";
+            }
+            auto it = std::find(tileIds_.begin(), tileIds_.end(), cmd.key);
+            if (it == tileIds_.end())
+            {
+                return "layoutDenied";
+            }
+            const size_t index = static_cast<size_t>(std::distance(tileIds_.begin(), it));
+            if (index >= placements_.size())
+            {
+                return "layoutDenied";
+            }
+            const auto [dx, dy] = UnpackLayoutMoveDelta(cmd.value);
+            std::vector<LayoutPlacementMm> next = placements_;
+            if (!TryMovePlacementWithSnap(
+                    next,
+                    index,
+                    static_cast<double>(dx),
+                    static_cast<double>(dy),
+                    kArrangementSnapThresholdMm,
+                    kArrangementOverlapEpsilonMm))
+            {
+                return "layoutDenied";
+            }
+            return CommitLayoutChange(std::move(next), /*isUndo=*/false, host);
+        }
+        if (cmd.op == "layout.undo")
+        {
+            if (host.IsCalibrationActive() ||
+                !undoBefore_.has_value() ||
+                !undoAfter_.has_value() ||
+                *undoAfter_ != placements_)
+            {
+                return "layoutDenied";
+            }
+            std::vector<LayoutPlacementMm> next = *undoBefore_;
+            return CommitLayoutChange(std::move(next), /*isUndo=*/true, host);
+        }
+        return "denied";
+    }
+
+    const std::vector<LayoutPlacementMm>& Placements() const noexcept { return placements_; }
+    const std::vector<uint32_t>& TileIds() const noexcept { return tileIds_; }
+    bool CanUndo() const noexcept
+    {
+        return undoBefore_.has_value() && undoAfter_.has_value() && *undoAfter_ == placements_;
+    }
+
+    void Reset()
+    {
+        placements_.clear();
+        tileIds_.clear();
+        undoBefore_.reset();
+        undoAfter_.reset();
+        nextTileId_ = 1u;
+    }
+
+private:
+    uint32_t AllocateTileId() noexcept
+    {
+        if (nextTileId_ == 0u)
+        {
+            nextTileId_ = 1u;
+        }
+        return nextTileId_++;
+    }
+
+    std::string CommitLayoutChange(
+        std::vector<LayoutPlacementMm> next,
+        bool isUndo,
+        IArrangementHost& host)
+    {
+        if (next == placements_)
+        {
+            return "ok";
+        }
+        const std::string localHostId = host.LocalHostId();
+        size_t localCount = 0u;
+        for (const auto& p : next)
+        {
+            if (p.hostId == localHostId)
+            {
+                ++localCount;
+            }
+        }
+        const bool peerConnected = host.IsPeerConnected();
+        if (localCount != next.size() && !peerConnected)
+        {
+            return "layoutDenied";
+        }
+        const bool localDisplaysChanged =
+            !detail::PlacementListMatchesForHost(placements_, next, localHostId);
+        const bool applyLocalSystem = (localCount > 1u && localDisplaysChanged);
+        if (!host.ApplyAndCommitLayout(next, applyLocalSystem, peerConnected))
+        {
+            return "layoutDenied";
+        }
+        if (isUndo)
+        {
+            undoBefore_.reset();
+        }
+        else
+        {
+            undoBefore_ = placements_;
+        }
+        undoAfter_ = next;
+        placements_ = std::move(next);
+        return "ok";
+    }
+
+    std::vector<LayoutPlacementMm> placements_;
+    std::vector<uint32_t> tileIds_;
+    std::optional<std::vector<LayoutPlacementMm>> undoBefore_;
+    std::optional<std::vector<LayoutPlacementMm>> undoAfter_;
+    uint32_t nextTileId_{ 1u };
+};
 
 class ArrangementBridge
 {
@@ -103,7 +610,6 @@ public:
         {
             return false;
         }
-        // TODO(M3-Win Wave 1): Enforce 12mm snap, overlap check ("layoutDenied"), and undo stack before commit.
         return backend.DispatchArrangementCommand(cmd);
     }
 

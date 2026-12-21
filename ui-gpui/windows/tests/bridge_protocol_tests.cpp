@@ -832,10 +832,10 @@ void TestModularBridgesAudioHostInvariantAndTrayAdapter()
     assert(displayBridge.HandleCommandJson(MakeCmd(1, 555u, gen, 0, 4, "pref.recordBrightnessUp", 0), backend, 555u).Accepted());
     assert(backend.moduleDispatches.size() == 4u);
 
-    CommandJson cLayout{ 1u, 555u, gen, 0u, 5u, "layout.undo", 0u };
-    CommandJson cPeer{ 1u, 555u, gen, 0u, 6u, "peer.connect", 1u };
-    CommandJson cAudio{ 1u, 555u, gen, 10u, 7u, "audio.route", 1u };
-    CommandJson cPref{ 1u, 555u, gen, 0u, 8u, "pref.refresh", 0u };
+    CommandJson cLayout{ 1u, 555u, gen, 0u, 5u, "layout.undo", 0u, {}, {} };
+    CommandJson cPeer{ 1u, 555u, gen, 0u, 6u, "peer.connect", 1u, {}, {} };
+    CommandJson cAudio{ 1u, 555u, gen, 10u, 7u, "audio.route", 1u, {}, {} };
+    CommandJson cPref{ 1u, 555u, gen, 0u, 8u, "pref.refresh", 0u, {}, {} };
     assert(arrangementBridge.TryDispatchArrangementCommand(cLayout, backend));
     assert(!arrangementBridge.TryDispatchArrangementCommand(cPeer, backend));
     assert(collaborationBridge.TryDispatchCollaborationCommand(cPeer, backend));

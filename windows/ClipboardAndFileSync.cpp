@@ -50,6 +50,14 @@ namespace ClipboardAndFileSync
                     std::chrono::steady_clock::now().time_since_epoch()).count());
         }
 
+        uint64_t NowEpochSec() noexcept
+        {
+            auto const now = std::chrono::system_clock::now().time_since_epoch();
+            if (now.count() <= 0) return 0u;
+            return static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::seconds>(now).count());
+        }
+
         struct ScopedComApt
         {
             bool initialized{ false };
@@ -727,6 +735,9 @@ namespace ClipboardAndFileSync
         std::unordered_map<std::string, std::shared_ptr<ReceiveSession>> receiveSessionsByTransfer;
         std::vector<std::shared_ptr<ReceiveSession>> retiringReceiveSessions;
 
+        // 最近 10 条接收剪贴板历史环形缓冲区（叶子锁在 ClipboardHistoryStore 内部）
+        ClipboardHistoryStore historyStore;
+
         // 剪贴板二进制 Blob 接收（叶子锁 blobMutex，独立于文件接收会话）
         std::mutex blobMutex;
         ClipboardSync::ClipboardBlobReceiver blobReceiver;
@@ -968,6 +979,14 @@ namespace ClipboardAndFileSync
                 callbacks.onStateChanged();
             }
             UpdateTimerNeed();
+        }
+
+        void NotifyHistoryChanged()
+        {
+            if (callbacks.onHistoryChanged)
+            {
+                callbacks.onHistoryChanged();
+            }
         }
 
         void UpdateTimerNeed()
@@ -2357,6 +2376,7 @@ namespace ClipboardAndFileSync
             std::lock_guard<std::mutex> lock(m_impl->trackerMutex);
             m_impl->multiTracker.ClearAll();
         }
+        m_impl->historyStore.SyncOwner(std::string{}, false);
         m_impl->ShutdownRustBridge();
         if (m_impl->activeRemoteDrag.has_value())
         {
@@ -2388,6 +2408,10 @@ namespace ClipboardAndFileSync
         {
             m_impl->stateMachine.DisarmRemoteIndex();
             m_impl->SyncRustClearRemoteFileIndex();
+            if (m_impl->historyStore.SyncOwnerInternal(std::string{}, false))
+            {
+                m_impl->NotifyHistoryChanged();
+            }
             auto snaps = GetTransferSnapshots();
             for (auto const& s : snaps)
             {
@@ -2452,6 +2476,10 @@ namespace ClipboardAndFileSync
         {
             m_impl->stateMachine.DisarmRemoteIndex();
             m_impl->SyncRustClearRemoteFileIndex();
+            if (m_impl->historyStore.SyncOwnerInternal(std::string{}, false))
+            {
+                m_impl->NotifyHistoryChanged();
+            }
             {
                 std::lock_guard<std::mutex> lock(m_impl->tokenMutex);
                 m_impl->dragFileToken.Revoke();
@@ -2881,7 +2909,19 @@ namespace ClipboardAndFileSync
             if (m_impl->stateMachine.OnRemoteText(*pkt))
             {
                 m_impl->SyncPasteHotkey();
-                m_impl->WriteUnicodeTextToClipboard(Util::Utf8ToWide(pkt->text), ClipboardSync::Sha256Hex(pkt->text));
+                if (m_impl->WriteUnicodeTextToClipboard(
+                        Util::Utf8ToWide(pkt->text),
+                        ClipboardSync::Sha256Hex(pkt->text)))
+                {
+                    if (m_impl->historyStore.RecordText(
+                            pkt->text,
+                            pkt->originHostId,
+                            std::string{},
+                            NowEpochSec()) != 0u)
+                    {
+                        m_impl->NotifyHistoryChanged();
+                    }
+                }
                 m_impl->NotifyUi();
             }
             break;
@@ -3434,11 +3474,35 @@ namespace ClipboardAndFileSync
                     if (blob->meta.mime == "text/plain")
                     {
                         std::string_view utf8(reinterpret_cast<char const*>(blob->bytes.data()), blob->bytes.size());
-                        m_impl->WriteUnicodeTextToClipboard(Util::Utf8ToWide(utf8), blob->meta.sha256);
+                        if (m_impl->WriteUnicodeTextToClipboard(Util::Utf8ToWide(utf8), blob->meta.sha256)
+                            && !blob->bytes.empty()
+                            && blob->bytes.size() <= kMaxClipboardHistoryPayloadBytes)
+                        {
+                            if (m_impl->historyStore.RecordText(
+                                    std::string(utf8),
+                                    blob->meta.originHostId,
+                                    std::string{},
+                                    NowEpochSec()) != 0u)
+                            {
+                                m_impl->NotifyHistoryChanged();
+                            }
+                        }
                     }
                     else if (blob->meta.mime == "image/png")
                     {
-                        m_impl->WritePngToClipboard(blob->bytes, blob->meta.sha256);
+                        if (m_impl->WritePngToClipboard(blob->bytes, blob->meta.sha256)
+                            && !blob->bytes.empty()
+                            && blob->bytes.size() <= kMaxClipboardHistoryPayloadBytes)
+                        {
+                            if (m_impl->historyStore.RecordImagePng(
+                                    std::move(blob->bytes),
+                                    blob->meta.originHostId,
+                                    std::string{},
+                                    NowEpochSec()) != 0u)
+                            {
+                                m_impl->NotifyHistoryChanged();
+                            }
+                        }
                     }
                     m_impl->NotifyUi();
                 });
@@ -3603,6 +3667,46 @@ namespace ClipboardAndFileSync
         }
     }
 
+    std::vector<ClipboardHistorySummary> Manager::GetClipboardHistorySummaries() const
+    {
+        if (!m_impl) return {};
+        return m_impl->historyStore.Summaries();
+    }
+
+    bool Manager::CopyClipboardHistoryEntry(uint32_t id)
+    {
+        if (!m_impl) return false;
+        auto payload = m_impl->historyStore.FindPayload(id);
+        if (!payload) return false;
+        if (payload->isImage)
+        {
+            std::string sha = ClipboardSync::Sha256Hex(payload->pngBytes.data(), payload->pngBytes.size());
+            return m_impl->WritePngToClipboard(payload->pngBytes, sha);
+        }
+        std::string sha = ClipboardSync::Sha256Hex(payload->utf8Text);
+        return m_impl->WriteUnicodeTextToClipboard(Util::Utf8ToWide(payload->utf8Text), sha);
+    }
+
+    void Manager::ClearClipboardHistory()
+    {
+        if (!m_impl) return;
+        if (m_impl->historyStore.ClearInternal())
+        {
+            m_impl->NotifyHistoryChanged();
+            m_impl->NotifyUi();
+        }
+    }
+
+    void Manager::SyncClipboardHistoryOwner(std::string const& peerHostId, bool syncEnabled)
+    {
+        if (!m_impl) return;
+        if (m_impl->historyStore.SyncOwnerInternal(peerHostId, syncEnabled))
+        {
+            m_impl->NotifyHistoryChanged();
+            m_impl->NotifyUi();
+        }
+    }
+
     UiSnapshot Manager::GetUiSnapshot() const
     {
         UiSnapshot out{};
@@ -3666,7 +3770,10 @@ namespace ClipboardAndFileSync
 
 namespace ClipboardAndFileSync
 {
-    struct Manager::Impl {};
+    struct Manager::Impl
+    {
+        ClipboardHistoryStore historyStore;
+    };
     Manager::Manager() : m_impl(std::make_unique<Impl>()) {}
     Manager::~Manager() = default;
     void Manager::Stop() {}
@@ -3709,6 +3816,20 @@ namespace ClipboardAndFileSync
     bool Manager::ResumeTransferBySlot(uint32_t, std::string const&) { return false; }
     bool Manager::CancelTransferBySlot(uint32_t, std::string const&) { return false; }
     void Manager::DismissTransferBySlot(uint32_t) {}
+    std::vector<ClipboardHistorySummary> Manager::GetClipboardHistorySummaries() const
+    {
+        if (!m_impl) return {};
+        return m_impl->historyStore.Summaries();
+    }
+    bool Manager::CopyClipboardHistoryEntry(uint32_t) { return false; }
+    void Manager::ClearClipboardHistory()
+    {
+        if (m_impl) m_impl->historyStore.Clear();
+    }
+    void Manager::SyncClipboardHistoryOwner(std::string const& peerHostId, bool syncEnabled)
+    {
+        if (m_impl) m_impl->historyStore.SyncOwner(peerHostId, syncEnabled);
+    }
     UiSnapshot Manager::GetUiSnapshot() const { return {}; }
     void OpenFolderAndSelectPath(std::wstring const&, std::wstring const&) {}
     std::optional<std::wstring> PickFolderDialog(void*, std::wstring const&) { return std::nullopt; }

@@ -1,0 +1,877 @@
+#include "bridge_displays.hpp"
+#include "bridge_types.hpp"
+#include "ipc_protocol.hpp"
+
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <cwchar>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace
+{
+
+using namespace MiDisplay::GpuiIpc;
+
+class StrictJsonValidator
+{
+public:
+    explicit StrictJsonValidator(std::string_view input) : s_(input) {}
+
+    bool Validate()
+    {
+        SkipWs();
+        if (!ParseValue(0)) return false;
+        SkipWs();
+        return pos_ == s_.size();
+    }
+
+private:
+    void SkipWs()
+    {
+        while (pos_ < s_.size() && (s_[pos_] == ' ' || s_[pos_] == '\t' || s_[pos_] == '\r' || s_[pos_] == '\n'))
+        {
+            ++pos_;
+        }
+    }
+
+    bool ParseValue(int depth)
+    {
+        if (depth > 64 || pos_ >= s_.size()) return false;
+        char const c = s_[pos_];
+        if (c == '{') return ParseObject(depth + 1);
+        if (c == '[') return ParseArray(depth + 1);
+        if (c == '"') return ParseString();
+        if (c == 't') return Consume("true");
+        if (c == 'f') return Consume("false");
+        if (c == 'n') return Consume("null");
+        if (c == '-' || (c >= '0' && c <= '9')) return ParseNumber();
+        return false;
+    }
+
+    bool Consume(std::string_view lit)
+    {
+        if (s_.substr(pos_, lit.size()) != lit) return false;
+        pos_ += lit.size();
+        return true;
+    }
+
+    bool ParseString()
+    {
+        if (pos_ >= s_.size() || s_[pos_] != '"') return false;
+        ++pos_;
+        while (pos_ < s_.size())
+        {
+            unsigned char const ch = static_cast<unsigned char>(s_[pos_++]);
+            if (ch == '"') return true;
+            if (ch < 0x20u) return false;
+            if (ch == '\\')
+            {
+                if (pos_ >= s_.size()) return false;
+                char const esc = s_[pos_++];
+                switch (esc)
+                {
+                case '"':
+                case '\\':
+                case '/':
+                case 'b':
+                case 'f':
+                case 'n':
+                case 'r':
+                case 't':
+                    break;
+                case 'u':
+                    if (pos_ + 4 > s_.size()) return false;
+                    for (int i = 0; i < 4; ++i)
+                    {
+                        if (detail::HexDigit(s_[pos_++]) < 0) return false;
+                    }
+                    break;
+                default:
+                    return false;
+                }
+            }
+        }
+        return false;
+    }
+
+    bool ParseNumber()
+    {
+        if (pos_ < s_.size() && s_[pos_] == '-') ++pos_;
+        if (pos_ >= s_.size()) return false;
+        if (s_[pos_] == '0')
+        {
+            ++pos_;
+        }
+        else if (s_[pos_] >= '1' && s_[pos_] <= '9')
+        {
+            while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') ++pos_;
+        }
+        else
+        {
+            return false;
+        }
+        if (pos_ < s_.size() && s_[pos_] == '.')
+        {
+            ++pos_;
+            if (pos_ >= s_.size() || s_[pos_] < '0' || s_[pos_] > '9') return false;
+            while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') ++pos_;
+        }
+        if (pos_ < s_.size() && (s_[pos_] == 'e' || s_[pos_] == 'E'))
+        {
+            ++pos_;
+            if (pos_ < s_.size() && (s_[pos_] == '+' || s_[pos_] == '-')) ++pos_;
+            if (pos_ >= s_.size() || s_[pos_] < '0' || s_[pos_] > '9') return false;
+            while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') ++pos_;
+        }
+        return true;
+    }
+
+    bool ParseArray(int depth)
+    {
+        ++pos_;
+        SkipWs();
+        if (pos_ < s_.size() && s_[pos_] == ']')
+        {
+            ++pos_;
+            return true;
+        }
+        while (true)
+        {
+            if (!ParseValue(depth)) return false;
+            SkipWs();
+            if (pos_ >= s_.size()) return false;
+            if (s_[pos_] == ',')
+            {
+                ++pos_;
+                SkipWs();
+                continue;
+            }
+            if (s_[pos_] == ']')
+            {
+                ++pos_;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    bool ParseObject(int depth)
+    {
+        ++pos_;
+        SkipWs();
+        if (pos_ < s_.size() && s_[pos_] == '}')
+        {
+            ++pos_;
+            return true;
+        }
+        while (true)
+        {
+            if (!ParseString()) return false;
+            SkipWs();
+            if (pos_ >= s_.size() || s_[pos_] != ':') return false;
+            ++pos_;
+            SkipWs();
+            if (!ParseValue(depth)) return false;
+            SkipWs();
+            if (pos_ >= s_.size()) return false;
+            if (s_[pos_] == ',')
+            {
+                ++pos_;
+                SkipWs();
+                continue;
+            }
+            if (s_[pos_] == '}')
+            {
+                ++pos_;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    std::string_view s_;
+    size_t pos_{ 0u };
+};
+
+bool IsValidJson(std::string_view json)
+{
+    return StrictJsonValidator(json).Validate();
+}
+
+std::string MakeCmd(
+    uint32_t version,
+    uint64_t session,
+    uint32_t generation,
+    uint32_t key,
+    uint64_t request,
+    std::string_view op,
+    uint32_t value,
+    std::string_view text = {},
+    std::string_view text2 = {})
+{
+    CommandJson cmd{};
+    cmd.version = version;
+    cmd.session = session;
+    cmd.generation = generation;
+    cmd.key = key;
+    cmd.request = request;
+    cmd.op = std::string(op);
+    cmd.value = value;
+    cmd.text = std::string(text);
+    cmd.text2 = std::string(text2);
+    auto json = BuildCommandJson(cmd);
+    assert(json.has_value());
+    return *json;
+}
+
+struct RecordedDispatch
+{
+    bool hasTarget{ false };
+    DisplayTargetRef target{};
+    CommandJson cmd{};
+};
+
+struct Wave1MockBackend final : IHostBackend
+{
+    int selectCalls{ 0 };
+    std::vector<RecordedDispatch> displayOps;
+    std::string nextDisplayResult{ "ok" };
+    std::string nextLayoutResult{ "layoutDenied" };
+    std::string nextPeerResult{ "copied" };
+    std::string nextAudioResult{ "unconfirmed" };
+    std::string nextPrefResult{ "refresh" };
+
+    bool SelectDisplay(int) override
+    {
+        ++selectCalls;
+        return true;
+    }
+    bool SetBrightness(int, int) override { return true; }
+    bool SetBuiltinBrightness(int) override { return true; }
+    bool SwitchInput(int, bool, uint32_t) override { return true; }
+    bool SetDisplayPower(int, bool) override { return true; }
+    bool RefreshDisplays() override { return true; }
+    bool WakeAllDisplays() override { return true; }
+
+    std::string DispatchDisplayManagementCommand(
+        const DisplayTargetRef* target,
+        const CommandJson& cmd) override
+    {
+        RecordedDispatch rec{};
+        rec.hasTarget = (target != nullptr);
+        if (target)
+        {
+            rec.target = *target;
+        }
+        rec.cmd = cmd;
+        displayOps.push_back(std::move(rec));
+        if (cmd.op == "report" && nextDisplayResult == "ok")
+        {
+            return "copied";
+        }
+        return nextDisplayResult;
+    }
+
+    std::string DispatchArrangementCommandResult(const CommandJson&) override
+    {
+        return nextLayoutResult;
+    }
+    std::string DispatchCollaborationCommandResult(const CommandJson&) override
+    {
+        return nextPeerResult;
+    }
+    std::string DispatchAudioCommandResult(const CommandJson&) override
+    {
+        return nextAudioResult;
+    }
+    std::string DispatchPreferencesCommandResult(const CommandJson&) override
+    {
+        return nextPrefResult;
+    }
+};
+
+struct LegacyBoolOnlyBackend final : IHostBackend
+{
+    bool SelectDisplay(int) override { return true; }
+    bool SetBrightness(int, int) override { return true; }
+    bool SetBuiltinBrightness(int) override { return true; }
+    bool SwitchInput(int, bool, uint32_t) override { return true; }
+    bool SetDisplayPower(int, bool) override { return true; }
+    bool RefreshDisplays() override { return true; }
+    bool WakeAllDisplays() override { return true; }
+    bool DispatchArrangementCommand(const CommandJson&) override { return true; }
+    bool DispatchCollaborationCommand(const CommandJson&) override { return false; }
+};
+
+SnapshotBuildInput MakeWave1Fixture(uint64_t session)
+{
+    SnapshotBuildInput base{};
+    base.session = session;
+    base.selectedSlot = 0;
+    base.physicalDisplayCount = 4;
+
+    // 0: smart online display A
+    DisplayDto smartA{};
+    smartA.stableId = "smart-a";
+    smartA.slotIndex = 0;
+    smartA.monitorId = "m-smart-a";
+    smartA.name = "Smart A";
+    smartA.width = 3840;
+    smartA.height = 2160;
+    smartA.hz = 160;
+    smartA.online = true;
+    smartA.isSmart = true;
+    smartA.writable = true;
+    smartA.canOff = true;
+    smartA.ports = { PortDto{ 29u, "DP", 0 }, PortDto{ 23u, "HDMI 1", 1 } };
+    smartA.detail.kind = "display";
+    smartA.detail.smart = true;
+    smartA.detail.connected = true;
+    smartA.detail.hasTools = true;
+    smartA.detail.tools.address = "192.168.1.50:5555";
+    smartA.detail.tools.adb = true;
+    smartA.detail.tools.ble = true;
+    smartA.detail.tools.paired = true;
+    smartA.detail.tools.searching = true;
+    smartA.detail.tools.addresses = { ToolChoiceDto{ 101u, "192.168.1.60:5555" } };
+    smartA.detail.tools.devices = { ToolChoiceDto{ 201u, "BLE-Mon · -55 dBm" } };
+    base.displays.push_back(smartA);
+
+    // 1: smart online display B (move target)
+    DisplayDto smartB{};
+    smartB.stableId = "smart-b";
+    smartB.slotIndex = 1;
+    smartB.monitorId = "m-smart-b";
+    smartB.name = "Smart B";
+    smartB.width = 3840;
+    smartB.height = 2160;
+    smartB.online = true;
+    smartB.isSmart = true;
+    smartB.writable = true;
+    smartB.ports = { PortDto{ 24u, "HDMI 2", 0 } };
+    smartB.detail.kind = "display";
+    smartB.detail.smart = true;
+    smartB.detail.connected = true;
+    base.displays.push_back(smartB);
+
+    // 2: DDC display
+    DisplayDto ddc{};
+    ddc.stableId = "ddc-1";
+    ddc.slotIndex = 2;
+    ddc.monitorId = "m-ddc-1";
+    ddc.name = "Studio DDC";
+    ddc.width = 5120;
+    ddc.height = 2880;
+    ddc.online = true;
+    ddc.supportsDdcInput = true;
+    ddc.writable = true;
+    ddc.ports = { PortDto{ (0x60u << 16) | 0x0Fu, "DP", 0 }, PortDto{ (0x60u << 16) | 0x11u, "HDMI 1", 1 } };
+    ddc.detail.kind = "display";
+    ddc.detail.ddc = true;
+    ddc.detail.connected = true;
+    ddc.detail.contrast = 70;
+    ddc.detail.tools.backend = "DDC/CI";
+    ddc.detail.tools.capabilities = "亮度 · 对比度 · 切源";
+    ddc.detail.tools.inches = "27.0";
+    ddc.detail.tools.feedback = "ok";
+    ddc.detail.tools.gamma = true;
+    ddc.detail.tools.peer = true;
+    ddc.detail.tools.ports = { ToolChoiceDto{ 15u, "DP · 0x0F · 本机" }, ToolChoiceDto{ 17u, "HDMI 1 · 0x11" } };
+    ddc.detail.tools.candidates = { ToolChoiceDto{ 18u, "HDMI 2 · 0x12" } };
+    base.displays.push_back(ddc);
+
+    // 3: Smart soft-off display (to test off gating)
+    DisplayDto smartOff{};
+    smartOff.stableId = "smart-off";
+    smartOff.slotIndex = 3;
+    smartOff.monitorId = "m-smart-off";
+    smartOff.name = "Smart Off";
+    smartOff.online = true;
+    smartOff.off = true;
+    smartOff.isSmart = true;
+    smartOff.detail.kind = "display";
+    smartOff.detail.smart = true;
+    smartOff.detail.connected = true;
+    base.displays.push_back(smartOff);
+
+    // 4: Built-in display
+    DisplayDto builtin{};
+    builtin.stableId = "builtin";
+    builtin.slotIndex = -1;
+    builtin.name = "Built-in Panel";
+    builtin.builtin = true;
+    builtin.light = 80;
+    builtin.online = true;
+    builtin.detail.kind = "display";
+    builtin.detail.main = true;
+    builtin.detail.connected = true;
+    base.displays.push_back(builtin);
+
+    // Merge virtual + offline catalogue entries via BuildDisplayCatalogInput
+    DisplayDto virt{};
+    virt.stableId = "virtual-1";
+    virt.name = "Virtual Sidecar";
+    virt.width = 1920;
+    virt.height = 1080;
+    virt.detail.connected = true;
+    virt.detail.smart = true; // Should be cleared by helper
+
+    DisplayDto offline{};
+    offline.stableId = "offline-1";
+    offline.name = "Saved Smart Profile";
+    offline.detail.tools.address = "10.0.0.8:5555";
+    offline.detail.connected = false;
+    offline.detail.status = "离线";
+
+    return BuildDisplayCatalogInput(base, { virt }, { offline });
+}
+
+void TestCommandJsonTextFieldsAndBounds()
+{
+    // Legacy payload without text/text2 parses identically with empty strings.
+    auto legacy = ParseCommandJson(
+        R"({"version":1,"session":10,"generation":2,"key":3,"request":4,"op":"light","value":50})");
+    assert(legacy.has_value());
+    assert(legacy->text.empty() && legacy->text2.empty());
+
+    // Aggregate initialization with trailing text fields defaulted.
+    CommandJson agg{ 1u, 10u, 2u, 3u, 4u, "address", 0u, {}, {} };
+    assert(agg.text.empty() && agg.text2.empty());
+
+    // Parsing text + text2 with quotes, backslashes, newline, Unicode escapes, surrogate pair (emoji).
+    auto parsed = ParseCommandJson(
+        R"({"version":1,"session":10,"generation":2,"key":3,"request":5,"op":"portAdd","value":0,"text":"0xF4:0x0090","text2":"Line1\n\"Quote\"\\\u4e2d\u6587\uD83D\uDE00"})");
+    assert(parsed.has_value());
+    assert(parsed->text == "0xF4:0x0090");
+    assert(parsed->text2 == "Line1\n\"Quote\"\\中文\xF0\x9F\x98\x80");
+
+    // AppendTextFieldsToCommandJson round-trip + valid JSON.
+    const std::string raw = R"({"version":1,"session":99,"generation":3,"key":7,"request":8,"op":"pair","value":0})";
+    auto attached = AppendTextFieldsToCommandJson(raw, "DEV-001", "tok-\"secret\"\\1\n2");
+    assert(attached.has_value());
+    assert(attached->size() <= kMaxGpuiCommandJsonBytes);
+    assert(IsValidJson(*attached));
+    auto reparsed = ParseCommandJson(*attached);
+    assert(reparsed.has_value());
+    assert(reparsed->op == "pair");
+    assert(reparsed->text == "DEV-001");
+    assert(reparsed->text2 == "tok-\"secret\"\\1\n2");
+
+    // Replacing existing text fields also clears stale text2 when omitted.
+    auto replaced = AppendTextFieldsToCommandJson(*attached, "192.168.1.9:5555");
+    assert(replaced.has_value());
+    assert(replaced->find("\"text2\"") == std::string::npos);
+    auto reparsedReplaced = ParseCommandJson(*replaced);
+    assert(reparsedReplaced.has_value());
+    assert(reparsedReplaced->text == "192.168.1.9:5555");
+    assert(reparsedReplaced->text2.empty());
+
+    // Invalid types, duplicate text keys, and over-4KiB payloads must be rejected.
+    assert(!ParseCommandJson(
+        R"({"version":1,"session":1,"generation":1,"key":1,"request":1,"op":"address","value":0,"text":123})").has_value());
+    assert(!ParseCommandJson(
+        R"({"version":1,"session":1,"generation":1,"key":1,"request":1,"op":"address","value":0,"text2":null})").has_value());
+    assert(!ParseCommandJson(
+        R"({"version":1,"session":1,"generation":1,"key":1,"request":1,"op":"address","value":0,"text":"a","text":"b"})").has_value());
+    assert(!ParseCommandJson(
+        R"({"version":1,"session":1,"generation":1,"key":1,"request":1,"op":"address","value":0,"text2":"a","text2":"b"})").has_value());
+
+    // Over 4 KiB raw payload rejected by ParseCommandJson and AppendTextFieldsToCommandJson.
+    std::string bigText(kMaxGpuiCommandJsonBytes, 'A');
+    assert(!AppendTextFieldsToCommandJson(raw, bigText).has_value());
+    std::string escapedBoom(1000u, '"'); // Expands to 2000 bytes; paired with 2200 -> > 4 KiB
+    assert(!AppendTextFieldsToCommandJson(raw, escapedBoom, std::string(1200u, '"')).has_value());
+    std::string overRaw = R"({"version":1,"session":1,"generation":1,"key":1,"request":1,"op":"address","value":0,"text":")" +
+        std::string(kMaxGpuiCommandJsonBytes, 'x') + R"("})";
+    assert(!ParseCommandJson(overRaw).has_value());
+
+    // Exact boundary: serialized JSON of length <= 4096 accepted, 4097 rejected.
+    const std::string baseJson = MakeCmd(1, 1, 1, 1, 1, "address", 0);
+    const size_t overhead = baseJson.size() + std::string_view(R"(,"text":"")").size();
+    const std::string exactFit(kMaxGpuiCommandJsonBytes - overhead, 'z');
+    auto fitJson = AppendTextFieldsToCommandJson(baseJson, exactFit);
+    assert(fitJson.has_value() && fitJson->size() == kMaxGpuiCommandJsonBytes);
+    assert(ParseCommandJson(*fitJson).has_value());
+    auto oneTooLong = AppendTextFieldsToCommandJson(baseJson, exactFit + "z");
+    assert(!oneTooLong.has_value());
+}
+
+void TestToolsSerializationAll20FieldsAndCaps()
+{
+    DisplayBridge bridge;
+    DisplayDto ddc{};
+    ddc.stableId = "ddc-full";
+    ddc.slotIndex = 0;
+    ddc.name = "Full Tools";
+    ddc.online = true;
+    ddc.detail.kind = "display";
+    ddc.detail.ddc = true;
+    ddc.detail.connected = true;
+    ddc.detail.hasTools = true;
+    auto& t = ddc.detail.tools;
+    t.address = "192.168.0.2:5555";
+    t.feedback = "已连接";
+    t.backend = "DDC/CI";
+    t.capabilities = "亮度 · 对比度";
+    t.inches = "31.5";
+    t.ble = true;
+    t.paired = true;
+    t.adb = true;
+    t.scanning = true;
+    t.searching = true;
+    t.busy = true;
+    t.available = true;
+    t.repair = true;
+    t.gamma = true;
+    t.alpha = true;
+    t.peer = true;
+    for (uint32_t i = 0; i < 80u; ++i)
+    {
+        t.addresses.push_back(ToolChoiceDto{ i, "addr-" + std::to_string(i) }); // i=0 skipped, 1..63 kept (63 items)
+        t.devices.push_back(ToolChoiceDto{ i + 1u, "dev-" + std::to_string(i + 1u) });
+        t.ports.push_back(ToolChoiceDto{ i + 1u, "port-" + std::to_string(i + 1u) });
+        t.candidates.push_back(ToolChoiceDto{ i + 1u, "cand-" + std::to_string(i + 1u) });
+    }
+
+    // Also include a non-smart, non-DDC display without hasTools to verify "tools" is omitted there.
+    DisplayDto plain{};
+    plain.stableId = "plain-builtin";
+    plain.builtin = true;
+    plain.name = "Plain";
+    plain.detail.kind = "display";
+
+    SnapshotBuildInput in{};
+    in.session = 42u;
+    in.displays = { ddc, plain };
+    bridge.UpdateState(in);
+
+    auto jsonOpt = bridge.BuildSnapshotJson();
+    assert(jsonOpt.has_value());
+    const std::string& json = *jsonOpt;
+    assert(json.size() <= kMaxGpuiSnapshotJsonBytes);
+    assert(IsValidJson(json));
+
+    // Verify all 20 exact camelCase keys exist inside "tools"
+    const char* requiredKeys[] = {
+        R"("tools":{)",
+        R"("address":"192.168.0.2:5555")",
+        R"("feedback":"已连接")",
+        R"("backend":"DDC/CI")",
+        R"("capabilities":"亮度 · 对比度")",
+        R"("inches":"31.5")",
+        R"("ble":true)",
+        R"("paired":true)",
+        R"("adb":true)",
+        R"("scanning":true)",
+        R"("searching":true)",
+        R"("busy":true)",
+        R"("available":true)",
+        R"("repair":true)",
+        R"("gamma":true)",
+        R"("alpha":true)",
+        R"("peer":true)",
+        R"("addresses":[)",
+        R"("devices":[)",
+        R"("ports":[)",
+        R"("candidates":[)",
+    };
+    for (const char* k : requiredKeys)
+    {
+        assert(json.find(k) != std::string::npos);
+    }
+
+    // Verify capping at 64 entries and skipping id==0 in addresses
+    assert(json.find(R"("label":"addr-0")") == std::string::npos);
+    assert(json.find(R"("label":"addr-63")") != std::string::npos);
+    assert(json.find(R"("label":"addr-64")") == std::string::npos);
+    assert(json.find(R"("label":"port-64")") != std::string::npos);
+    assert(json.find(R"("label":"port-65")") == std::string::npos);
+    assert(json.find(R"("label":"dev-64")") != std::string::npos);
+    assert(json.find(R"("label":"dev-65")") == std::string::npos);
+    assert(json.find(R"("label":"cand-64")") != std::string::npos);
+    assert(json.find(R"("label":"cand-65")") == std::string::npos);
+
+    // Exactly one "tools" object (omitted for plain builtin)
+    size_t first = json.find(R"("tools":)");
+    assert(first != std::string::npos);
+    assert(json.find(R"("tools":)", first + 1u) == std::string::npos);
+}
+
+void TestCatalogueAndAllG4Ops()
+{
+    constexpr uint64_t kSession = 2026u;
+    DisplayBridge bridge;
+    Wave1MockBackend backend;
+
+    auto input = MakeWave1Fixture(kSession);
+    bridge.UpdateState(input);
+    const uint32_t gen = bridge.Generation();
+    assert(bridge.Displays().size() == 7u);
+
+    const uint32_t kSmartA = bridge.Displays()[0].key;
+    const uint32_t kSmartB = bridge.Displays()[1].key;
+    const uint32_t kDdc = bridge.Displays()[2].key;
+    const uint32_t kSmartOff = bridge.Displays()[3].key;
+    const uint32_t kBuiltin = bridge.Displays()[4].key;
+    const uint32_t kVirtual = bridge.Displays()[5].key;
+    const uint32_t kOffline = bridge.Displays()[6].key;
+
+    // Catalogue invariants enforced by BuildDisplayCatalogInput
+    assert(bridge.Displays()[5].dto.detail.kind == "virtual");
+    assert(!bridge.Displays()[5].dto.detail.smart);
+    assert(!bridge.Displays()[5].dto.detail.hasTools);
+    assert(bridge.Displays()[6].dto.detail.kind == "offline");
+    assert(bridge.Displays()[6].dto.detail.smart);
+    assert(bridge.Displays()[6].dto.off);
+    assert(bridge.Displays()[6].dto.channel == "未接视频线");
+    assert(bridge.Displays()[6].dto.detail.hasTools);
+
+    auto snap = bridge.BuildSnapshotJson();
+    assert(snap.has_value() && IsValidJson(*snap));
+    assert(snap->find(R"("kind":"virtual")") != std::string::npos);
+    assert(snap->find(R"("kind":"offline")") != std::string::npos);
+
+    uint64_t req = 1u;
+    auto send = [&](uint32_t key, std::string_view op, uint32_t val, std::string_view t1 = {}, std::string_view t2 = {}) {
+        return bridge.HandleCommandJson(MakeCmd(1, kSession, gen, key, req++, op, val, t1, t2), backend, kSession);
+    };
+
+    // select must succeed for virtual and offline catalogue items without invoking SelectDisplay(-1)
+    assert(send(kVirtual, "select", 0).status == "ok");
+    assert(send(kOffline, "select", 0).status == "ok");
+    assert(backend.selectCalls == 0);
+
+    // 1. Global / target-optional ops
+    assert(send(0, "sync", 1).status == "ok");
+    assert(!backend.displayOps.back().hasTarget);
+    assert(send(kSmartA, "sync", 0).status == "ok");
+    assert(backend.displayOps.back().hasTarget && backend.displayOps.back().target.key == kSmartA);
+    assert(send(0, "sync", 2).status == "denied");
+    assert(send(99999, "sync", 0).status == "denied");
+
+    assert(send(0, "swap", 0).status == "ok");
+    assert(send(0, "swap", 1).status == "denied");
+    assert(send(0, "rebuild", 0).status == "ok");
+    assert(send(0, "endDiscovery", 0).status == "ok");
+    assert(send(0, "report", 0).status == "copied");
+    assert(bridge.BuildSnapshotJson()->find(R"("result":"copied")") != std::string::npos);
+    assert(send(kSmartA, "report", 0).status == "copied");
+    assert(send(0, "scan", 0).status == "ok");
+    assert(send(kSmartA, "permissions", 0).status == "ok");
+    assert(send(0, "restart", 0).status == "ok");
+    assert(send(0, "restart", 2).status == "denied");
+
+    // 2. Display-targeted management ops
+    assert(send(kSmartA, "picture", 2).status == "ok");
+    assert(send(kSmartA, "picture", 3).status == "denied");
+    assert(send(kSmartOff, "picture", 1).status == "denied");
+    assert(send(kDdc, "picture", 1).status == "denied");
+    assert(send(kOffline, "picture", 1).status == "denied");
+
+    assert(send(kSmartA, "dimming", 3).status == "ok");
+    assert(send(kSmartA, "dimming", 4).status == "denied");
+    assert(send(kSmartOff, "dimming", 1).status == "denied");
+
+    assert(send(kDdc, "contrast", 85).status == "ok");
+    assert(send(kDdc, "contrast", 101).status == "denied");
+    assert(send(kSmartA, "contrast", 50).status == "denied");
+
+    assert(send(kDdc, "probe", 0).status == "ok");
+    assert(send(kBuiltin, "probe", 0).status == "denied");
+    assert(send(kVirtual, "probe", 0).status == "denied");
+
+    assert(send(kBuiltin, "identify", 0).status == "ok");
+    assert(send(kDdc, "identify", 0).status == "ok");
+    assert(send(kVirtual, "identify", 0).status == "denied");
+    assert(send(kOffline, "identify", 0).status == "denied");
+
+    assert(send(kSmartA, "mac", 23).status == "ok");
+    assert(send(kSmartA, "win", 29).status == "ok");
+    assert(send(kSmartA, "auto", 23).status == "ok");
+    assert(send(kSmartA, "mac", 999).status == "denied");
+    assert(send(kSmartA, "mac", 0).status == "denied");
+    assert(send(kBuiltin, "win", 29).status == "denied");
+    assert(send(kOffline, "auto", 29).status == "denied");
+
+    // 3. DDC tools ops
+    assert(send(kDdc, "backend", 0).status == "ok");
+    assert(send(kDdc, "backend", 1).status == "ok");
+    assert(send(kDdc, "backend", 2).status == "ok");
+    assert(send(kDdc, "backend", 3).status == "denied");
+    assert(send(kBuiltin, "backend", 0).status == "denied");
+    assert(send(kVirtual, "backend", 0).status == "denied");
+
+    assert(send(kDdc, "inches", 0, "27.0").status == "ok");
+    assert(backend.displayOps.back().cmd.text == "27.0");
+    assert(send(kOffline, "inches", 0, "27.0").status == "denied");
+    assert(send(kDdc, "portAdd", 0, "0x1B", "USB-C").status == "ok");
+    assert(backend.displayOps.back().cmd.text == "0x1B");
+    assert(backend.displayOps.back().cmd.text2 == "USB-C");
+    assert(send(kDdc, "portEdit", (0x60u << 16) | 0x0Fu, "Main DP").status == "ok");
+    assert(send(kDdc, "portRemove", (0x60u << 16) | 0x11u).status == "ok");
+    assert(send(kDdc, "portReset", 0).status == "ok");
+    assert(send(kDdc, "learn", 18).status == "ok");
+    assert(send(kDdc, "savePort", 18).status == "ok");
+    assert(send(kDdc, "pull", 0).status == "ok");
+    assert(send(kBuiltin, "pull", 0).status == "denied");
+
+    // 4. Smart tools ops
+    assert(send(kSmartA, "test", 0).status == "ok");
+    assert(send(kSmartA, "address", 0, "192.168.1.99:5555").status == "ok");
+    assert(backend.displayOps.back().cmd.text == "192.168.1.99:5555");
+    assert(send(kSmartA, "bind", 101).status == "ok");
+    assert(send(kSmartB, "move", kSmartA).status == "ok");
+    assert(send(kSmartA, "move", kSmartA).status == "denied"); // self-move rejected
+    assert(send(kSmartA, "move", 0).status == "denied");
+    assert(send(kSmartA, "move", 88888).status == "denied");
+    assert(send(kSmartA, "move", kBuiltin).status == "denied");
+    assert(send(kSmartA, "move", kOffline).status == "denied");
+    assert(send(kOffline, "move", kSmartA).status == "denied");
+    assert(send(kSmartA, "unbind", 0).status == "ok");
+    assert(send(kSmartA, "adb", 0).status == "ok");
+    assert(send(kSmartA, "adb", 1).status == "ok");
+    assert(send(kSmartA, "adb", 2).status == "denied");
+    assert(send(kSmartA, "ble", 0).status == "ok");
+    assert(send(kSmartA, "ble", 1).status == "ok");
+    assert(send(kSmartA, "ble", 2).status == "denied");
+    assert(send(kSmartA, "discover", 0).status == "ok");
+    assert(send(kSmartA, "pair", 201, "DEV-X", "TOK-Y").status == "ok");
+    assert(send(kSmartA, "deploy", 0).status == "ok");
+    assert(send(kSmartA, "repair", 0).status == "ok");
+    assert(send(kOffline, "profileName", 0, "Living Room").status == "ok");
+    assert(send(kBuiltin, "address", 0, "1.2.3.4").status == "denied");
+
+    // forget allowed ONLY on kind == "offline"
+    assert(send(kSmartA, "forget", 0).status == "denied");
+    assert(send(kVirtual, "forget", 0).status == "denied");
+    assert(send(kBuiltin, "forget", 0).status == "denied");
+    assert(send(kOffline, "forget", 0).status == "ok");
+
+    // Backend empty/invalid result normalizes to "denied"
+    backend.nextDisplayResult = "";
+    assert(send(kSmartA, "test", 0).status == "denied");
+    backend.nextDisplayResult = "notARealToken";
+    assert(send(kSmartA, "test", 0).status == "denied");
+    backend.nextDisplayResult = "blind";
+    assert(send(kSmartA, "test", 0).status == "blind");
+    backend.nextDisplayResult = "mismatch";
+    assert(send(kSmartA, "test", 0).status == "mismatch");
+    backend.nextDisplayResult = "software";
+    assert(send(kSmartA, "test", 0).status == "software");
+    backend.nextDisplayResult = "restore";
+    assert(send(kSmartA, "test", 0).status == "restore");
+
+    // 5. Rich domain result propagation for layout.*, peer.*, audio.*, pref.*
+    auto rLayout = send(0, "layout.apply", 0);
+    assert(rLayout.status == "layoutDenied");
+    assert(bridge.BuildSnapshotJson()->find(R"("result":"layoutDenied")") != std::string::npos);
+
+    auto rPeer = send(0, "peer.report", 0);
+    assert(rPeer.status == "copied");
+    assert(bridge.BuildSnapshotJson()->find(R"("result":"copied")") != std::string::npos);
+
+    auto rAudio = send(0, "audio.mute", 0);
+    assert(rAudio.status == "unconfirmed");
+
+    auto rPref = send(0, "pref.refresh", 0);
+    assert(rPref.status == "refresh");
+
+    // Legacy bool-only backend fallback compatibility
+    LegacyBoolOnlyBackend legacyBackend;
+    assert(bridge.HandleCommandJson(MakeCmd(1, kSession, gen, 0, req++, "layout.start", 0), legacyBackend, kSession).status == "ok");
+    assert(bridge.HandleCommandJson(MakeCmd(1, kSession, gen, 0, req++, "peer.scan", 0), legacyBackend, kSession).status == "denied");
+
+    // Changing a display's kind bumps generation so stale dialogs invalidate.
+    input.displays[0].detail.kind = "offline";
+    bridge.UpdateState(input);
+    assert(bridge.Generation() == gen + 1u);
+}
+
+void TestCatalogOverflowAndTrayToolsMapping()
+{
+    SnapshotBuildInput base{};
+    base.session = 88u;
+    for (int i = 0; i < 15; ++i)
+    {
+        DisplayDto d{};
+        d.stableId = "d-" + std::to_string(i);
+        d.slotIndex = i;
+        d.name = "D" + std::to_string(i);
+        d.detail.kind = "display";
+        base.displays.push_back(std::move(d));
+    }
+    DisplayDto v{};
+    v.stableId = "v-1";
+    v.name = "V1";
+    DisplayDto o1{};
+    o1.stableId = "o-1";
+    o1.name = "O1";
+    auto merged = BuildDisplayCatalogInput(base, { v }, { o1 });
+    assert(merged.displays.size() == kMaxGpuiDisplays);
+    assert(merged.overflow);
+
+    // TrayProtocol::Snapshot populates smart/ddc tools fields accurately.
+    TrayProtocol::Snapshot s{};
+    s.monitorCount = 2;
+    s.selectedMonitor = 1;
+    s.physicalDisplayCount = 2;
+    std::memcpy(s.monitors[0].id, "smart0", 7);
+    std::wcsncpy(s.monitors[0].name, L"Smart0", 39);
+    std::wcsncpy(s.monitors[0].stableKey, L"S0", 95);
+    s.monitors[0].backend = TrayProtocol::DisplayBackend::Smart;
+    s.monitors[0].online = true;
+    s.selectedMonitor = 0;
+    s.canRepairBleViaAdb = true;
+    s.bleRepairing = true;
+    std::wcsncpy(s.bleRepairMessage, L"Repairing", 95);
+
+    auto adaptedSmart = BuildFromTraySnapshot(s, 99u);
+    assert(adaptedSmart.has_value());
+    assert(adaptedSmart->displays[0].detail.hasTools);
+    assert(adaptedSmart->displays[0].detail.tools.repair);
+    assert(adaptedSmart->displays[0].detail.tools.busy);
+    assert(adaptedSmart->displays[0].detail.tools.feedback == "Repairing");
+
+    s.selectedMonitor = 1;
+
+    std::memcpy(s.monitors[1].id, "ddc1", 5);
+    std::wcsncpy(s.monitors[1].name, L"Ddc1", 39);
+    std::wcsncpy(s.monitors[1].stableKey, L"D1", 95);
+    s.monitors[1].backend = TrayProtocol::DisplayBackend::Ddc;
+    s.monitors[1].online = true;
+    s.monitors[1].supportsDdcInput = true;
+    s.monitors[1].forceAlphaOverlay = true;
+    s.canRelayPullBackToLocal = true;
+    s.ddcInputCount = 1;
+    s.ddcInputs[0].vcpOpcode = 0x60;
+    s.ddcInputs[0].code = 0x0F;
+    s.ddcInputs[0].isLocalAnchored = true;
+    std::wcsncpy(s.ddcInputs[0].label, L"DP", 23);
+    std::wcsncpy(s.physicalDisplays[1].stableKey, L"D1", 95);
+    s.physicalDisplays[1].manualDiagonalInches = 27.5;
+
+    auto adapted = BuildFromTraySnapshot(s, 99u);
+    assert(adapted.has_value());
+    assert(adapted->displays.size() == 2u);
+    assert(adapted->displays[1].detail.hasTools);
+    assert(adapted->displays[1].detail.tools.alpha);
+    assert(adapted->displays[1].detail.tools.peer);
+    assert(adapted->displays[1].detail.tools.inches == "27.5");
+    assert(adapted->displays[1].detail.tools.ports.size() == 1u);
+    assert(adapted->displays[1].detail.tools.ports[0].label.find("本机") != std::string::npos);
+}
+
+} // namespace
+
+int main()
+{
+    TestCommandJsonTextFieldsAndBounds();
+    TestToolsSerializationAll20FieldsAndCaps();
+    TestCatalogueAndAllG4Ops();
+    TestCatalogOverflowAndTrayToolsMapping();
+    std::printf("test_wave1_displays: all 4 suites passed\n");
+    return 0;
+}

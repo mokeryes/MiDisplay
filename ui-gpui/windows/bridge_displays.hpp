@@ -36,6 +36,109 @@ inline bool WidePrefixEquals(const wchar_t* a, const wchar_t* b, size_t maxLen) 
     return true;
 }
 
+inline bool IsPhysicalDisplay(const DisplayDto& d) noexcept
+{
+    return d.detail.kind != "virtual" && d.detail.kind != "offline";
+}
+
+inline DisplayTargetRef MakeTargetRef(const BoundDisplay& b)
+{
+    DisplayTargetRef ref{};
+    ref.key = b.key;
+    ref.slotIndex = b.dto.slotIndex;
+    ref.stableId = b.dto.stableId;
+    ref.monitorId = b.dto.monitorId;
+    ref.kind = b.dto.detail.kind;
+    ref.builtin = b.dto.builtin;
+    ref.online = b.dto.online;
+    ref.off = b.dto.off;
+    ref.smart = b.dto.detail.smart;
+    ref.ddc = b.dto.detail.ddc;
+    return ref;
+}
+
+inline bool IsValidGpuiResultToken(std::string_view token) noexcept
+{
+    return token == "ok" ||
+           token == "copied" ||
+           token == "software" ||
+           token == "restore" ||
+           token == "refresh" ||
+           token == "blind" ||
+           token == "protected" ||
+           token == "mismatch" ||
+           token == "layoutDenied" ||
+           token == "stale" ||
+           token == "unconfirmed" ||
+           token == "denied";
+}
+
+inline std::string NormalizeGpuiResult(std::string_view raw)
+{
+    if (IsValidGpuiResultToken(raw))
+    {
+        return std::string(raw);
+    }
+    return "denied";
+}
+
+inline std::string FormatTenths(double value)
+{
+    if (!(value >= 5.0 && value <= 200.0))
+    {
+        return {};
+    }
+    const long long tenths = static_cast<long long>(value * 10.0 + 0.5);
+    return std::to_string(tenths / 10) + "." + std::to_string(tenths % 10);
+}
+
+inline void WriteToolChoices(
+    JsonWriter& w,
+    std::string_view key,
+    const std::vector<ToolChoiceDto>& choices,
+    size_t maxItems = 64u)
+{
+    w.Key(key);
+    w.BeginArray();
+    const size_t limit = (std::min)(choices.size(), maxItems);
+    for (size_t i = 0; i < limit; ++i)
+    {
+        const auto& c = choices[i];
+        if (c.id == 0u) continue;
+        w.BeginObject();
+        w.KeyUint("id", c.id);
+        w.KeyString("label", c.label);
+        w.EndObject();
+    }
+    w.EndArray();
+}
+
+inline void WriteDisplayTools(JsonWriter& w, const DisplayToolsDto& t)
+{
+    w.BeginObject();
+    w.KeyString("address", t.address);
+    w.KeyString("feedback", t.feedback);
+    w.KeyString("backend", t.backend);
+    w.KeyString("capabilities", t.capabilities);
+    w.KeyString("inches", t.inches);
+    w.KeyBool("ble", t.ble);
+    w.KeyBool("paired", t.paired);
+    w.KeyBool("adb", t.adb);
+    w.KeyBool("scanning", t.scanning);
+    w.KeyBool("searching", t.searching);
+    w.KeyBool("busy", t.busy);
+    w.KeyBool("available", t.available);
+    w.KeyBool("repair", t.repair);
+    w.KeyBool("gamma", t.gamma);
+    w.KeyBool("alpha", t.alpha);
+    w.KeyBool("peer", t.peer);
+    WriteToolChoices(w, "addresses", t.addresses, 64u);
+    WriteToolChoices(w, "devices", t.devices, 64u);
+    WriteToolChoices(w, "ports", t.ports, 64u);
+    WriteToolChoices(w, "candidates", t.candidates, 64u);
+    w.EndObject();
+}
+
 inline void WriteDisplayDetail(JsonWriter& w, const DisplayDetailDto& d)
 {
     w.BeginObject();
@@ -55,6 +158,11 @@ inline void WriteDisplayDetail(JsonWriter& w, const DisplayDetailDto& d)
     w.KeyBool("swap", d.swap);
     w.KeyBool("rebuild", d.rebuild);
     w.KeyString("phase", d.phase);
+    if (d.hasTools || d.smart || d.ddc)
+    {
+        w.Key("tools");
+        WriteDisplayTools(w, d.tools);
+    }
     w.EndObject();
 }
 
@@ -231,6 +339,10 @@ inline std::optional<SnapshotBuildInput> BuildFromTraySnapshot(
                 {
                     dto.detail.contrast = std::clamp(pd.ddcContrast, 0, 100);
                 }
+                if (ddc && pd.manualDiagonalInches >= 5.0 && pd.manualDiagonalInches <= 200.0)
+                {
+                    dto.detail.tools.inches = detail::FormatTenths(pd.manualDiagonalInches);
+                }
                 break;
             }
         }
@@ -257,7 +369,12 @@ inline std::optional<SnapshotBuildInput> BuildFromTraySnapshot(
                 uint32_t const encoded = (static_cast<uint32_t>(di.vcpOpcode) << 16) | static_cast<uint32_t>(di.code);
                 if (encoded == 0u) continue;
                 int const host = di.isLocalAnchored ? 0 : (di.isPeerAnchored ? 1 : -1);
-                dto.ports.push_back(PortDto{ encoded, WideToUtf8(di.label), host });
+                std::string label = WideToUtf8(di.label);
+                dto.ports.push_back(PortDto{ encoded, label, host });
+                dto.detail.tools.ports.push_back(ToolChoiceDto{
+                    encoded,
+                    di.isLocalAnchored ? (label + " · 本机") : label
+                });
             }
         }
 
@@ -268,8 +385,24 @@ inline std::optional<SnapshotBuildInput> BuildFromTraySnapshot(
         dto.detail.sync = s.syncInputSwitch;
         dto.detail.multi = (s.monitorCount >= 2);
         dto.detail.swap = s.canSwapDisplayBindings;
+        dto.detail.hasTools = smart || ddc;
+        if (smart)
+        {
+            dto.detail.tools.repair = selected && s.canRepairBleViaAdb;
+            dto.detail.tools.busy = selected && s.bleRepairing;
+            if (selected)
+            {
+                dto.detail.tools.feedback = WideToUtf8(s.bleRepairMessage);
+            }
+        }
+        else if (ddc)
+        {
+            dto.detail.tools.alpha = tab.forceAlphaOverlay;
+            dto.detail.tools.peer = selected && s.canRelayPullBackToLocal;
+        }
         if (selected)
         {
+            dto.detail.status = WideToUtf8(s.statusSummary);
             dto.detail.picture = s.pictureMode;
             dto.detail.dimming = s.localDimming;
             dto.detail.hdr = dto.detail.hdr || s.isHdr || s.selectedHdrActive;
@@ -283,6 +416,79 @@ inline std::optional<SnapshotBuildInput> BuildFromTraySnapshot(
     }
 
     return out;
+}
+
+// Merges catalogue-only virtual displays and offline smart-monitor profiles into a snapshot input
+// while enforcing the 16-display hard cap and setting overflow if entries were trimmed.
+inline SnapshotBuildInput BuildDisplayCatalogInput(
+    SnapshotBuildInput base,
+    const std::vector<DisplayDto>& virtualDisplays,
+    const std::vector<DisplayDto>& offlineProfiles)
+{
+    auto appendEntry = [&](DisplayDto dto, bool isOffline) {
+        if (base.displays.size() >= kMaxGpuiDisplays)
+        {
+            base.overflow = true;
+            return;
+        }
+        dto.builtin = false;
+        dto.slotIndex = -1;
+        dto.ports.clear();
+        dto.input = 0u;
+        dto.light = -1;
+        dto.canOff = false;
+        dto.writable = false;
+        if (isOffline)
+        {
+            dto.width = 0u;
+            dto.height = 0u;
+            dto.hz = 0u;
+            dto.mmW = 0u;
+            dto.mmH = 0u;
+            if (dto.channel.empty())
+            {
+                dto.channel = "未接视频线";
+            }
+            dto.off = true;
+            dto.online = false;
+            dto.isSmart = true;
+            dto.supportsDdcInput = false;
+            dto.detail.kind = "offline";
+            dto.detail.smart = true;
+            dto.detail.ddc = false;
+            dto.detail.hasTools = true;
+        }
+        else
+        {
+            if (dto.channel.empty())
+            {
+                dto.channel = "虚拟显示器";
+            }
+            dto.off = false;
+            dto.isSmart = false;
+            dto.supportsDdcInput = false;
+            dto.detail.kind = "virtual";
+            dto.detail.smart = false;
+            dto.detail.ddc = false;
+            dto.detail.hasTools = false;
+        }
+        base.displays.push_back(std::move(dto));
+    };
+
+    for (const auto& v : virtualDisplays)
+    {
+        appendEntry(v, false);
+    }
+    for (const auto& o : offlineProfiles)
+    {
+        appendEntry(o, true);
+    }
+    if (base.displays.size() > kMaxGpuiDisplays)
+    {
+        base.displays.resize(kMaxGpuiDisplays);
+        base.overflow = true;
+    }
+    return base;
 }
 
 // Serializes full GPUI JSON Snapshot with <= 128 KiB graceful degradation and overflow signaling.
@@ -428,7 +634,7 @@ public:
                 }
             }
             nextDisplays.push_back(BoundDisplay{ key, dto });
-            nextTopology.push_back(TopologyEntry{ key, dto.slotIndex, dto.builtin, dto.monitorId });
+            nextTopology.push_back(TopologyEntry{ key, dto.slotIndex, dto.builtin, dto.monitorId, dto.detail.kind });
         }
 
         if (generation_ == 0u || topology_ != nextTopology)
@@ -529,9 +735,24 @@ private:
         int slotIndex{ -1 };
         bool builtin{ false };
         std::string monitorId;
+        std::string kind;
 
         bool operator==(const TopologyEntry& other) const noexcept = default;
     };
+
+    static CommandResult DispatchDisplayManagement(
+        const BoundDisplay* target,
+        const CommandJson& cmd,
+        IHostBackend& backend)
+    {
+        const uint64_t reqId = cmd.request;
+        if (!target)
+        {
+            return { detail::NormalizeGpuiResult(backend.DispatchDisplayManagementCommand(nullptr, cmd)), reqId };
+        }
+        const DisplayTargetRef ref = detail::MakeTargetRef(*target);
+        return { detail::NormalizeGpuiResult(backend.DispatchDisplayManagementCommand(&ref, cmd)), reqId };
+    }
 
     CommandResult DispatchValidCommand(const CommandJson& cmd, IHostBackend& backend)
     {
@@ -550,7 +771,10 @@ private:
         {
             const auto* target = FindByKey(cmd.key);
             if (!target) return { "denied", reqId };
-            if (target->dto.builtin) return { "ok", reqId };
+            if (target->dto.builtin || !detail::IsPhysicalDisplay(target->dto))
+            {
+                return { "ok", reqId };
+            }
             return { backend.SelectDisplay(target->dto.slotIndex) ? "ok" : "denied", reqId };
         }
         if (cmd.op == "light")
@@ -624,22 +848,194 @@ private:
             return { backend.SetDisplayPower(target->dto.slotIndex, wantOn) ? "ok" : "denied", reqId };
         }
 
-        // Forward modular prefixes for M3-Win Waves 1-3.
+        // G4 global / target-optional display management ops
+        if (cmd.op == "sync" ||
+            cmd.op == "swap" ||
+            cmd.op == "rebuild" ||
+            cmd.op == "endDiscovery" ||
+            cmd.op == "report" ||
+            cmd.op == "scan" ||
+            cmd.op == "permissions" ||
+            cmd.op == "restart")
+        {
+            if (cmd.op == "sync")
+            {
+                if (cmd.value > 1u) return { "denied", reqId };
+            }
+            else if (cmd.value != 0u)
+            {
+                return { "denied", reqId };
+            }
+            const BoundDisplay* target = nullptr;
+            if (cmd.key != 0u)
+            {
+                target = FindByKey(cmd.key);
+                if (!target) return { "denied", reqId };
+            }
+            return DispatchDisplayManagement(target, cmd, backend);
+        }
+
+        // G4 display-targeted management ops
+        if (cmd.op == "picture")
+        {
+            if (cmd.value > 2u) return { "denied", reqId };
+            const auto* target = FindByKey(cmd.key);
+            if (!target || !target->dto.detail.smart || !target->dto.detail.connected ||
+                !detail::IsPhysicalDisplay(target->dto) || target->dto.off)
+            {
+                return { "denied", reqId };
+            }
+            return DispatchDisplayManagement(target, cmd, backend);
+        }
+        if (cmd.op == "dimming")
+        {
+            if (cmd.value > 3u) return { "denied", reqId };
+            const auto* target = FindByKey(cmd.key);
+            if (!target || !target->dto.detail.smart || !target->dto.detail.connected ||
+                !detail::IsPhysicalDisplay(target->dto) || target->dto.off)
+            {
+                return { "denied", reqId };
+            }
+            return DispatchDisplayManagement(target, cmd, backend);
+        }
+        if (cmd.op == "contrast")
+        {
+            if (cmd.value > 100u) return { "denied", reqId };
+            const auto* target = FindByKey(cmd.key);
+            if (!target || !target->dto.detail.ddc ||
+                !detail::IsPhysicalDisplay(target->dto) || target->dto.off)
+            {
+                return { "denied", reqId };
+            }
+            return DispatchDisplayManagement(target, cmd, backend);
+        }
+        if (cmd.op == "probe")
+        {
+            const auto* target = FindByKey(cmd.key);
+            if (!target || !detail::IsPhysicalDisplay(target->dto) || target->dto.builtin)
+            {
+                return { "denied", reqId };
+            }
+            return DispatchDisplayManagement(target, cmd, backend);
+        }
+        if (cmd.op == "identify")
+        {
+            const auto* target = FindByKey(cmd.key);
+            if (!target || !detail::IsPhysicalDisplay(target->dto))
+            {
+                return { "denied", reqId };
+            }
+            return DispatchDisplayManagement(target, cmd, backend);
+        }
+        if (cmd.op == "mac" || cmd.op == "win" || cmd.op == "auto")
+        {
+            if (cmd.value == 0u) return { "denied", reqId };
+            const auto* target = FindByKey(cmd.key);
+            if (!target || target->dto.builtin || !detail::IsPhysicalDisplay(target->dto))
+            {
+                return { "denied", reqId };
+            }
+            bool portMatched = false;
+            for (const auto& p : target->dto.ports)
+            {
+                if (p.code == cmd.value)
+                {
+                    portMatched = true;
+                    break;
+                }
+            }
+            if (!portMatched)
+            {
+                return { "denied", reqId };
+            }
+            return DispatchDisplayManagement(target, cmd, backend);
+        }
+
+        // G4 DDC tools ops (must resolve non-builtin physical display)
+        if (cmd.op == "backend" ||
+            cmd.op == "inches" ||
+            cmd.op == "portAdd" ||
+            cmd.op == "portEdit" ||
+            cmd.op == "portRemove" ||
+            cmd.op == "portReset" ||
+            cmd.op == "learn" ||
+            cmd.op == "savePort" ||
+            cmd.op == "pull")
+        {
+            if (cmd.op == "backend" && cmd.value > 2u)
+            {
+                return { "denied", reqId };
+            }
+            const auto* target = FindByKey(cmd.key);
+            if (!target || target->dto.builtin || !detail::IsPhysicalDisplay(target->dto))
+            {
+                return { "denied", reqId };
+            }
+            return DispatchDisplayManagement(target, cmd, backend);
+        }
+
+        // G4 Smart tools ops
+        if (cmd.op == "test" ||
+            cmd.op == "address" ||
+            cmd.op == "bind" ||
+            cmd.op == "move" ||
+            cmd.op == "unbind" ||
+            cmd.op == "adb" ||
+            cmd.op == "ble" ||
+            cmd.op == "discover" ||
+            cmd.op == "pair" ||
+            cmd.op == "deploy" ||
+            cmd.op == "repair" ||
+            cmd.op == "profileName" ||
+            cmd.op == "forget")
+        {
+            const auto* target = FindByKey(cmd.key);
+            if (!target || target->dto.builtin)
+            {
+                return { "denied", reqId };
+            }
+            if (cmd.op == "adb" || cmd.op == "ble")
+            {
+                if (cmd.value > 1u) return { "denied", reqId };
+            }
+            else if (cmd.op == "move")
+            {
+                if (cmd.value == 0u || cmd.value == cmd.key || !detail::IsPhysicalDisplay(target->dto))
+                {
+                    return { "denied", reqId };
+                }
+                const auto* source = FindByKey(cmd.value);
+                if (!source || source->dto.builtin || !detail::IsPhysicalDisplay(source->dto))
+                {
+                    return { "denied", reqId };
+                }
+            }
+            else if (cmd.op == "forget")
+            {
+                if (target->dto.detail.kind != "offline")
+                {
+                    return { "denied", reqId };
+                }
+            }
+            return DispatchDisplayManagement(target, cmd, backend);
+        }
+
+        // Forward modular prefixes for M3-Win Waves 1-3 with rich GPUI result propagation.
         if (cmd.op.rfind("layout.", 0) == 0)
         {
-            return { backend.DispatchArrangementCommand(cmd) ? "ok" : "denied", reqId };
+            return { detail::NormalizeGpuiResult(backend.DispatchArrangementCommandResult(cmd)), reqId };
         }
         if (cmd.op.rfind("peer.", 0) == 0)
         {
-            return { backend.DispatchCollaborationCommand(cmd) ? "ok" : "denied", reqId };
+            return { detail::NormalizeGpuiResult(backend.DispatchCollaborationCommandResult(cmd)), reqId };
         }
         if (cmd.op.rfind("audio.", 0) == 0)
         {
-            return { backend.DispatchAudioCommand(cmd) ? "ok" : "denied", reqId };
+            return { detail::NormalizeGpuiResult(backend.DispatchAudioCommandResult(cmd)), reqId };
         }
         if (cmd.op.rfind("pref.", 0) == 0)
         {
-            return { backend.DispatchPreferencesCommand(cmd) ? "ok" : "denied", reqId };
+            return { detail::NormalizeGpuiResult(backend.DispatchPreferencesCommandResult(cmd)), reqId };
         }
 
         return { "denied", reqId };

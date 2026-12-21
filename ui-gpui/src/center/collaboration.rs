@@ -199,7 +199,15 @@ impl Kit {
                     self.group(name)
                         .child(self.peer_rows(entries, "未发现附近设备", false))
                         .when(name == "附近设备", |d| {
-                            d.child(self.pill("本地网络权限", command("peer.network", 0), ""))
+                            d.child(self.pill(
+                                if cfg!(windows) {
+                                    "放行防火墙端口"
+                                } else {
+                                    "本地网络权限"
+                                },
+                                command("peer.network", 0),
+                                "",
+                            ))
                         }),
                 )
             }

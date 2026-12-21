@@ -82,7 +82,11 @@ impl Kit {
             .child(self.pref_row(
                 "登录时启动",
                 if p.login_error.is_empty() {
-                    "自动启动 MiDisplay 并驻留菜单栏"
+                    if cfg!(windows) {
+                        "自动启动 MiDisplay 并驻留系统托盘"
+                    } else {
+                        "自动启动 MiDisplay 并驻留菜单栏"
+                    }
                 } else {
                     &p.login_error
                 },
@@ -110,7 +114,11 @@ impl Kit {
             .child(self.pref_row(
                 "接管亮度键",
                 if p.brightness && !p.tap {
-                    "需要设备控制和数据访问权限"
+                    if cfg!(windows) {
+                        "全局亮度快捷键未就绪，请检查按键冲突"
+                    } else {
+                        "需要设备控制和数据访问权限"
+                    }
                 } else {
                     "亮度为 1 时再次长按减亮键熄屏"
                 },
@@ -163,7 +171,14 @@ impl Kit {
         };
         let keys = keys.child(
             self.item(73., false)
-                .child(self.line("打开快捷面板", "⌘ 1 · MiDisplay 窗口内"))
+                .child(self.line(
+                    "打开快捷面板",
+                    if cfg!(windows) {
+                        "Ctrl + 1 · MiDisplay 窗口内"
+                    } else {
+                        "⌘ 1 · MiDisplay 窗口内"
+                    },
+                ))
                 .child(self.jump(4, "跨屏快捷键")),
         );
         let mut permissions = self.group("系统权限");
@@ -347,7 +362,31 @@ mod tests {
         let prefs:Preferences=serde_json::from_str(r#"{"login":false,"dock":true,"brightness":false,"debug":false,"hud":true,"files":true,"devices":true,"approval":false,"loginError":"","access":false,"bluetooth":false,"network":"检测中","tap":false,"version":"0","update":"","action":"check","size":"","feedback":"","targets":[{"id":42,"label":"跟随鼠标"}],"selected":42}"#).unwrap();
         assert!(prefs.banner.is_none() && prefs.level.is_none());
         assert!(prefs.brightness_up_key.is_empty() && prefs.brightness_down_key.is_empty());
+        assert!(prefs.engine.is_none());
         assert_eq!(prefs.selected, prefs.targets[0].id);
+    }
+    #[test]
+    fn windows_hotkeys_and_engine_diagnostics_deserialize_together_or_omit() {
+        let omitted: Preferences = serde_json::from_str(r#"{"login":false,"dock":true,"brightness":false,"debug":false,"hud":true,"files":true,"devices":true,"approval":false,"loginError":"","access":false,"bluetooth":false,"network":"检测中","tap":false,"version":"2.0.0","update":"","action":"check","size":"","feedback":"","targets":[],"selected":0}"#).unwrap();
+        assert!(omitted.brightness_up_key.is_empty());
+        assert!(omitted.brightness_down_key.is_empty());
+        assert!(omitted.engine.is_none());
+
+        let full: Preferences = serde_json::from_str(r#"{"login":true,"dock":false,"brightness":true,"debug":true,"hud":true,"files":true,"devices":true,"approval":false,"loginError":"","access":true,"bluetooth":true,"network":"已放行","tap":true,"version":"2.0.0","update":"","action":"check","size":"8 KB","feedback":"","targets":[],"selected":0,"brightnessUpKey":"Ctrl+Alt+F12","brightnessDownKey":"Ctrl+Alt+F11","engine":{"abiVersion":"1.0 (0x00010000)","audioBackend":"rustSyncV3","kvmBackend":"rustCoreV3","transferBackend":"rustCoreV3","transferProtocol":"v3-blake3-lz4","kvmPollingHz":500,"peerRttUs":-1}}"#).unwrap();
+        assert_eq!(full.brightness_up_key, "Ctrl+Alt+F12");
+        assert_eq!(full.brightness_down_key, "Ctrl+Alt+F11");
+        assert_eq!(
+            full.engine,
+            Some(EngineDiagnostics {
+                abi_version: "1.0 (0x00010000)".into(),
+                audio_backend: "rustSyncV3".into(),
+                kvm_backend: "rustCoreV3".into(),
+                transfer_backend: "rustCoreV3".into(),
+                transfer_protocol: "v3-blake3-lz4".into(),
+                kvm_polling_hz: 500,
+                peer_rtt_us: -1,
+            })
+        );
     }
     #[test]
     fn brightness_hotkey_fields_deserialize_camel_case() {

@@ -62,7 +62,7 @@ namespace TrayProtocol
         return static_cast<uint16_t>(static_cast<uint32_t>(param) & 0xFFFFu);
     }
 
-    enum class View { TogglePanel, Panel, ContextMenu, Settings, SettingsSynergy, SettingsAudio, Hud, PreviewHud };
+    enum class View { TogglePanel, Panel, ContextMenu, Settings, SettingsSynergy, SettingsAudio, Hud, PreviewHud, Notice };
 
     // 托盘跨机音频路由视图模式（与 macOS AudioRouterViewMode 一一对应）
     enum class AudioRouterViewMode : int
@@ -388,10 +388,8 @@ namespace TrayProtocol
 
     struct MonitorTabItem
     {
-#ifdef MIDISPLAY_GPUI_G3
         int liveLight{-1};
         int liveInput{-1};
-#endif
         char id[40]{};
         wchar_t name[40]{};
         bool online{};

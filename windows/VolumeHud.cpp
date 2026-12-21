@@ -1,4 +1,3 @@
-#include "pch.h"
 #include "VolumeHud.h"
 
 #include <algorithm>
@@ -56,7 +55,7 @@ namespace
                badge.find(L"错误") != std::wstring::npos;
     }
 
-    D2D1_COLOR_F ToD2DColor(winrt::Windows::UI::Color const& c, float extraAlphaScale = 1.0f) noexcept
+    D2D1_COLOR_F ToD2DColor(UiColor const& c, float extraAlphaScale = 1.0f) noexcept
     {
         float a = (static_cast<float>(c.A) / 255.0f) * std::clamp(extraAlphaScale, 0.0f, 1.0f);
         return D2D1::ColorF(
