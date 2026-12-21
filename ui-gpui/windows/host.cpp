@@ -1,23 +1,23 @@
-// Isolated, read-only G2 harness. No TrayHost, global hotkeys or device services.
+// Production GPUI Win32 host (`MiDisplayUI.exe`) + G2 smoke harness compatibility.
 #define NOMINMAX
 #define UNICODE
 #define _UNICODE
 #include "../probe.h"
-#include "snapshot.hpp"
-#ifdef MIDISPLAY_GPUI_G3
 #include "ipc_protocol.hpp"
 #include "native_dialogs_win32.hpp"
-#include <deque>
-#include <optional>
-#endif
+#include "snapshot.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cwchar>
+#include <deque>
 #include <memory>
+#include <optional>
 #include <psapi.h>
 #include <set>
 #include <shellapi.h>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace TrayProtocol;
@@ -25,40 +25,330 @@ namespace
 {
 constexpr UINT Publish = WM_APP + 200, Configure = Publish + 1, Group = Publish + 2;
 constexpr UINT Finish = Publish + 3, Edges = Publish + 4;
-#ifdef MIDISPLAY_GPUI_G3
-std::deque<std::string> pendingJsonCommands;
+constexpr UINT SubmitJson = WM_APP + 231;
+constexpr UINT OpenRenamePrompt = WM_APP + 232;
+constexpr UINT TrayEvent = WM_APP + 215, TrayState = WM_APP + 216, Dismiss = WM_APP + 217;
+
+constexpr wchar_t kPrefsRegSubkey[] = L"Software\\Wuhan\\MiDisplay";
+constexpr wchar_t kPrefsRegValue[] = L"GpuiPreferences";
+
 struct PendingRenamePrompt
 {
     uint32_t screenKey{ 0u };
     std::string currentName;
 };
+
+std::deque<std::string> pendingJsonCommands;
 std::optional<PendingRenamePrompt> pendingRenamePrompt;
-constexpr UINT SubmitJson = WM_APP + 231;
-constexpr UINT OpenRenamePrompt = WM_APP + 232;
-#endif
+uint64_t lastSnapshotSession{ 0u };
+uint32_t lastSnapshotGeneration{ 0u };
+
 HWND endpoint{}, peer{}, foreground{};
+HWND panel{}, centerWin{};
 DWORD peerPid{};
-bool child{}, failed{}, complete{}, preview{};
-constexpr UINT TrayEvent = WM_APP + 215, TrayState = WM_APP + 216, Dismiss = WM_APP + 217;
-HWND panel{};
+bool child{}, liveMode{}, failed{}, complete{}, preview{};
+unsigned light{}, expected{}, stage{};
+std::set<HMONITOR> screens;
 NOTIFYICONDATAW tray{};
+
+bool EnvEquals(wchar_t const* name, wchar_t expectedChar)
+{
+    wchar_t value[8]{};
+    return GetEnvironmentVariableW(name, value, 8) == 1 && value[0] == expectedChar;
+}
+
+bool KeepHudPreviewVisible()
+{
+    return EnvEquals(L"MIDISPLAY_PREVIEW_HUD", L'1') || EnvEquals(L"MONITORSWITCH_PREVIEW_HUD", L'1');
+}
+
+bool KeepPanelVisibleOnDeactivate()
+{
+    return EnvEquals(L"MIDISPLAY_NO_AUTO_HIDE", L'1') || EnvEquals(L"MONITORSWITCH_NO_AUTO_HIDE", L'1');
+}
+
+void CALLBACK OnTrayExit(PTP_CALLBACK_INSTANCE, void*, PTP_WAIT, TP_WAIT_RESULT)
+{
+    TerminateProcess(GetCurrentProcess(), 0);
+}
+
+void CloseTrayWatch(PTP_WAIT wait)
+{
+    if (!wait) return;
+    SetThreadpoolWait(wait, nullptr, nullptr);
+    WaitForThreadpoolWaitCallbacks(wait, TRUE);
+    CloseThreadpoolWait(wait);
+}
+
+bool ExtractUintField(std::string_view json, std::string_view keyPattern, uint64_t& out) noexcept
+{
+    size_t const pos = json.find(keyPattern);
+    if (pos == std::string_view::npos) return false;
+    size_t i = pos + keyPattern.size();
+    while (i < json.size() && (json[i] == ' ' || json[i] == '\t')) ++i;
+    if (i >= json.size() || json[i] < '0' || json[i] > '9') return false;
+    uint64_t val = 0;
+    while (i < json.size() && json[i] >= '0' && json[i] <= '9')
+    {
+        val = val * 10u + static_cast<uint64_t>(json[i] - '0');
+        ++i;
+    }
+    out = val;
+    return true;
+}
+
+void TrackSnapshotMeta(const char* data, size_t len) noexcept
+{
+    if (!data || len == 0) return;
+    std::string_view head(data, (std::min)(len, size_t(256u)));
+    uint64_t sess = 0u;
+    uint64_t gen = 0u;
+    if (ExtractUintField(head, "\"session\":", sess) && sess > 0u)
+    {
+        lastSnapshotSession = sess;
+    }
+    if (ExtractUintField(head, "\"generation\":", gen) && gen > 0u && gen <= 0xFFFFFFFFu)
+    {
+        lastSnapshotGeneration = static_cast<uint32_t>(gen);
+    }
+}
+
+bool matches(HWND hwnd, DWORD pid)
+{
+    DWORD owner{};
+    return pid && GetWindowThreadProcessId(hwnd, &owner) && owner == pid;
+}
+
+void SendJsonToTray(HWND senderHwnd, const std::string& payload)
+{
+    if (!matches(peer, peerPid) || payload.empty() ||
+        payload.size() > MiDisplay::GpuiIpc::kMaxGpuiCommandJsonBytes)
+    {
+        return;
+    }
+    COPYDATASTRUCT packet{
+        GpuiCommandJsonId,
+        static_cast<DWORD>(payload.size()),
+        const_cast<char*>(payload.data())
+    };
+    DWORD_PTR ok{};
+    SendMessageTimeoutW(
+        peer,
+        WM_COPYDATA,
+        reinterpret_cast<WPARAM>(senderHwnd),
+        reinterpret_cast<LPARAM>(&packet),
+        SMTO_ABORTIFHUNG,
+        1200,
+        &ok);
+}
+
+std::string MakeCancelledCommandJson(const MiDisplay::GpuiIpc::CommandJson& orig)
+{
+    MiDisplay::GpuiIpc::CommandJson c = orig;
+    c.op = "pref.cancelled";
+    c.value = 0u;
+    c.text.clear();
+    c.text2.clear();
+    auto built = MiDisplay::GpuiIpc::BuildCommandJson(c);
+    return built.value_or(std::string{});
+}
+
+// Intercepts interactive UI ops on the Win32 UI thread (never inside MDProbeEvent!)
+// and enriches the CommandJson with user input before forwarding to MiDisplay.exe.
+std::string ProcessInteractiveCommand(HWND ownerHwnd, const std::string& rawJson)
+{
+    auto parsed = MiDisplay::GpuiIpc::ParseCommandJson(rawJson);
+    if (!parsed)
+    {
+        return rawJson;
+    }
+    const std::string& op = parsed->op;
+    HWND const dialogOwner = (centerWin && IsWindowVisible(centerWin)) ? centerWin : ownerHwnd;
+
+    // 1. Confirmation dialogs for destructive or disruptive ops
+    if (op == "forget" || op == "rebuild" || op == "swap" || op == "learn" ||
+        op == "peer.forget" || op == "pref.clear" || op == "pref.install")
+    {
+        MiDisplay::Win32Dialogs::PromptRequest req{};
+        req.kind = MiDisplay::Win32Dialogs::PromptKind::Confirm;
+        if (op == "forget")
+        {
+            req.title = L"删除离线配置";
+            req.message = L"确定删除此离线显示器的保存配置吗？";
+        }
+        else if (op == "rebuild")
+        {
+            req.title = L"重建显示拓扑";
+            req.message = L"确定重新枚举并恢复显示拓扑吗？";
+        }
+        else if (op == "swap")
+        {
+            req.title = L"互换屏幕对应关系";
+            req.message = L"确定互换两台外接显示器的绑定关系吗？";
+        }
+        else if (op == "learn")
+        {
+            req.title = L"试切输入端口";
+            req.message = L"即将向显示器发送切源指令。请确认可以使用显示器按键切回当前画面。";
+        }
+        else if (op == "peer.forget")
+        {
+            req.title = L"移除已信任设备";
+            req.message = L"确定从信任列表中移除该设备吗？";
+        }
+        else if (op == "pref.clear")
+        {
+            req.title = L"清空诊断日志";
+            req.message = L"确定清空本地保存的所有诊断日志吗？";
+        }
+        else
+        {
+            req.title = L"下载并安装更新";
+            req.message = L"即将下载、校验并静默覆盖升级 MiDisplay，安装期间应用将自动重启。是否继续？";
+        }
+        auto res = MiDisplay::Win32Dialogs::ShowNativePrompt(dialogOwner, req);
+        return res.confirmed ? rawJson : MakeCancelledCommandJson(*parsed);
+    }
+
+    // 2. Single-field text prompts
+    if (op == "address" || op == "inches" || op == "portAdd" || op == "portEdit" ||
+        op == "peer.manual" || op == "profileName")
+    {
+        if (!parsed->text.empty())
+        {
+            return rawJson;
+        }
+        MiDisplay::Win32Dialogs::PromptRequest req{};
+        req.kind = MiDisplay::Win32Dialogs::PromptKind::Text;
+        if (op == "address")
+        {
+            req.title = L"输入无线 ADB 地址";
+            req.message = L"请输入显示器 IP 或 IP:端口（如 192.168.1.50:5555）：";
+            req.maxChars = 64u;
+        }
+        else if (op == "inches")
+        {
+            req.title = L"设置屏幕对角线尺寸";
+            req.message = L"请输入对角线英寸（5.0–200.0，留空恢复自动检测）：";
+            req.maxChars = 16u;
+        }
+        else if (op == "portAdd")
+        {
+            req.title = L"添加自定义输入端口";
+            req.message = L"请输入名称与端口码（例如：USB-C=0x1B 或 0x11）：";
+            req.maxChars = 64u;
+        }
+        else if (op == "portEdit")
+        {
+            req.title = L"编辑端口名称";
+            req.message = L"请输入新的输入端口显示名称：";
+            req.maxChars = 48u;
+        }
+        else if (op == "peer.manual")
+        {
+            req.title = L"手动连接协同设备";
+            req.message = L"请输入对端电脑的局域网 IP 地址：";
+            req.maxChars = 64u;
+        }
+        else
+        {
+            req.title = L"重命名显示器";
+            req.message = L"请输入新的显示器名称：";
+            req.maxChars = 64u;
+        }
+        auto res = MiDisplay::Win32Dialogs::ShowNativePrompt(dialogOwner, req);
+        if (!res.confirmed)
+        {
+            return MakeCancelledCommandJson(*parsed);
+        }
+        auto updated = MiDisplay::GpuiIpc::AppendTextFieldsToCommandJson(rawJson, res.utf8Value);
+        return updated.value_or(MakeCancelledCommandJson(*parsed));
+    }
+
+    // 3. BLE pairing dual-field prompt (Device ID + masked Secret Token; zeroed in memory after send)
+    if (op == "pair" && parsed->value == 0u && parsed->text2.empty())
+    {
+        MiDisplay::Win32Dialogs::DualFieldRequest req{};
+        req.title = L"手动蓝牙配对";
+        req.label1 = L"设备短 ID（8 位十六进制，可留空自动识别）：";
+        req.label2 = L"配对密钥 Token：";
+        req.maskField2 = true;
+        auto res = MiDisplay::Win32Dialogs::ShowDualFieldPrompt(dialogOwner, req);
+        if (!res.confirmed)
+        {
+            return MakeCancelledCommandJson(*parsed);
+        }
+        auto updated = MiDisplay::GpuiIpc::AppendTextFieldsToCommandJson(rawJson, res.utf8Value1, res.utf8Value2);
+        if (!res.utf8Value2.empty())
+        {
+            SecureZeroMemory(res.utf8Value2.data(), res.utf8Value2.size());
+        }
+        return updated.value_or(MakeCancelledCommandJson(*parsed));
+    }
+
+    // 4. Folder picker for default receive directory
+    if (op == "peer.choose" && parsed->text.empty())
+    {
+        auto res = MiDisplay::Win32Dialogs::ShowFolderPickerDialog(dialogOwner, L"选择默认接收目录");
+        if (!res.confirmed || res.utf8Value.empty())
+        {
+            return MakeCancelledCommandJson(*parsed);
+        }
+        auto updated = MiDisplay::GpuiIpc::AppendTextFieldsToCommandJson(rawJson, res.utf8Value);
+        return updated.value_or(MakeCancelledCommandJson(*parsed));
+    }
+
+    // 5. Save file dialog for exporting diagnostic logs
+    if (op == "pref.export" && parsed->text.empty())
+    {
+        auto res = MiDisplay::Win32Dialogs::ShowSaveLogFileDialog(dialogOwner);
+        if (!res.confirmed || res.utf8Value.empty())
+        {
+            return MakeCancelledCommandJson(*parsed);
+        }
+        auto updated = MiDisplay::GpuiIpc::AppendTextFieldsToCommandJson(rawJson, res.utf8Value);
+        return updated.value_or(MakeCancelledCommandJson(*parsed));
+    }
+
+    // 6. Hotkey capture dialogs (Soft KVM toggle + S05 brightness up/down)
+    if ((op == "peer.record" || op == "pref.recordBrightnessUp" || op == "pref.recordBrightnessDown") &&
+        parsed->text.empty())
+    {
+        std::wstring_view title = L"录制快捷键";
+        if (op == "peer.record") title = L"录制跨屏快捷键";
+        else if (op == "pref.recordBrightnessUp") title = L"录制增加亮度快捷键";
+        else if (op == "pref.recordBrightnessDown") title = L"录制降低亮度快捷键";
+
+        auto res = MiDisplay::Win32Dialogs::ShowHotkeyCaptureDialog(dialogOwner, title);
+        if (!res.confirmed || res.spec.empty())
+        {
+            return MakeCancelledCommandJson(*parsed);
+        }
+        auto updated = MiDisplay::GpuiIpc::AppendTextFieldsToCommandJson(rawJson, res.spec);
+        return updated.value_or(MakeCancelledCommandJson(*parsed));
+    }
+
+    return rawJson;
+}
+
 void updateTray(unsigned status)
 {
     constexpr const wchar_t *states[] = {L"在线", L"传输中", L"已暂停", L"跨屏控制", L"已锁定"};
     if (status >= 5)
         return;
-    auto text = std::wstring(L"MiDisplay G2 · ") + states[status];
+    auto text = std::wstring(L"MiDisplay · ") + states[status];
     lstrcpynW(tray.szTip, text.c_str(), 128);
     tray.hIcon = LoadIconW(nullptr, status == 2 ? IDI_WARNING : IDI_APPLICATION);
     Shell_NotifyIconW(NIM_MODIFY, &tray);
 }
+
 void menu()
 {
     HMENU list = CreatePopupMenu();
     AppendMenuW(list, MF_STRING, 1, L"快捷面板");
     AppendMenuW(list, MF_STRING, 2, L"控制中心");
     AppendMenuW(list, MF_STRING, 3, L"外观与主题");
-    AppendMenuW(list, MF_STRING, 4, L"退出 MiDisplay G2");
+    AppendMenuW(list, MF_STRING, 4, L"退出 MiDisplay");
     POINT at{};
     GetCursorPos(&at);
     SetForegroundWindow(endpoint);
@@ -74,10 +364,7 @@ void menu()
         PostMessageW(peer, Present, static_cast<WPARAM>(cmd == 1 ? View::Panel : View::Settings), 0);
     }
 }
-unsigned light{}, expected{}, stage{};
-std::set<HMONITOR> screens;
-// Count resident, non-shareable pages as an early indicator. The production
-// TrayMemory PerfMon gate still applies to the real TrayHost separately.
+
 std::optional<size_t> privateBytes(HANDLE process)
 {
     SYSTEM_INFO info{};
@@ -100,11 +387,7 @@ std::optional<size_t> privateBytes(HANDLE process)
     }
     return {};
 }
-bool matches(HWND hwnd, DWORD pid)
-{
-    DWORD owner{};
-    return pid && GetWindowThreadProcessId(hwnd, &owner) && owner == pid;
-}
+
 void fail()
 {
     failed = true;
@@ -113,13 +396,13 @@ void fail()
     else
         PostQuitMessage(1);
 }
+
 void issue(unsigned code, unsigned arg = 0)
 {
     if (!md_request(code, arg))
         fail();
 }
-// The Windows backdrop can show through the transparent GPUI corners.
-// Clip to the client area, excluding any non-client frame and corner hit targets.
+
 bool clipPopup(HWND win, unsigned role)
 {
     RECT frame{}, client{};
@@ -127,15 +410,13 @@ bool clipPopup(HWND win, unsigned role)
     const auto dpi = GetDpiForWindow(win);
     if (!dpi || !GetWindowRect(win, &frame) || !GetClientRect(win, &client) || !ClientToScreen(win, &origin))
         return false;
-    // The HUD client fits the capsule. Use its actual height at the current DPI.
     const int diameter = role == 3 ? client.bottom : 2 * md_panel_radius(client.right, dpi);
     OffsetRect(&client, origin.x - frame.left, origin.y - frame.top);
-    // CreateRoundRectRgn excludes the bottom and right edges.
     HRGN region = CreateRoundRectRgn(client.left, client.top, client.right + 1, client.bottom + 1, diameter, diameter);
     if (!region)
         return false;
     if (SetWindowRgn(win, region, TRUE))
-        return true; // Windows now owns the region.
+        return true;
     DeleteObject(region);
     return false;
 }
@@ -153,12 +434,14 @@ void configure(HWND win, unsigned role)
     auto monitor = MonitorFromWindow(win, MONITOR_DEFAULTTONEAREST);
     if (!GetMonitorInfoW(monitor, &info))
         return fail();
+
+    // Deterministic window titles (contract with TrayMemory.ps1 & accessibility)
     if (role == 1)
     {
         panel = win;
+        SetWindowTextW(win, L"MiDisplay Panel");
         if (!clipPopup(win, role))
             std::fprintf(stderr, "Could not clip the shortcut panel\n");
-        // Anchor to the work area adjacent to the primary taskbar.
         x = info.rcWork.right - width;
         y = info.rcWork.bottom - height;
         if (info.rcWork.top > info.rcMonitor.top)
@@ -167,6 +450,20 @@ void configure(HWND win, unsigned role)
             x = info.rcWork.left;
         flags &= ~SWP_NOMOVE;
     }
+    else if (role == 2)
+    {
+        centerWin = win;
+        SetWindowTextW(win, L"MiDisplay");
+    }
+    else if (role == 3)
+    {
+        SetWindowTextW(win, L"MiDisplay HUD");
+    }
+    else if (role == 16)
+    {
+        SetWindowTextW(win, L"MiDisplay Notice");
+    }
+
     if (role == 3 || role == 4)
     {
         if (role == 3 || !preview)
@@ -190,20 +487,21 @@ void configure(HWND win, unsigned role)
     }
     if (!SetWindowPos(win, role == 2 ? HWND_NOTOPMOST : HWND_TOPMOST, x, y, width, height, flags))
         return fail();
+
     if (preview)
     {
-        if (role == 2 && IsWindowVisible(panel))
+        if (role == 2 && panel && IsWindowVisible(panel))
             issue(7);
         if (role < 3 || role == 4)
             SetForegroundWindow(win);
-        if (role == 3 || role == 16)
-            SetTimer(endpoint, role, role == 3 ? 1550 : 4800, nullptr);
+        if (role == 3 && !KeepHudPreviewVisible())
+            SetTimer(endpoint, role, 1550, nullptr);
+        if (role == 16)
+            SetTimer(endpoint, role, 4800, nullptr);
     }
+
     GetClientRect(win, &rect);
     auto dpi = GetDpiForWindow(win);
-    std::printf("role=%u dpi=%u client=%ldx%ld\n", role, dpi, rect.right, rect.bottom);
-    // Exact dimensions belong to the dual-screen smoke test. A smaller work
-    // area or fractional DPI must never terminate an interactive session.
     if (!preview && role == 1)
     {
         if (!dpi)
@@ -218,6 +516,7 @@ void configure(HWND win, unsigned role)
             fail();
     }
 }
+
 LRESULT CALLBACK receive(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
 {
     auto sender = reinterpret_cast<HWND>(w);
@@ -269,7 +568,6 @@ LRESULT CALLBACK receive(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
         }
         if (msg == Retire && sender == peer && matches(peer, peerPid))
         {
-            // Keep the same UI alive after dismissal, then test an explicit exit.
             SetTimer(hwnd, Finish, 1500, nullptr);
             return 1;
         }
@@ -293,30 +591,18 @@ LRESULT CALLBACK receive(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
     }
     else
     {
-#ifdef MIDISPLAY_GPUI_G3
-        if (msg == SubmitJson)
+        if (liveMode && msg == SubmitJson)
         {
             if (pendingJsonCommands.empty())
                 return 0;
-            std::string payload = std::move(pendingJsonCommands.front());
+            std::string rawPayload = std::move(pendingJsonCommands.front());
             pendingJsonCommands.pop_front();
-            if (matches(peer, peerPid) && !payload.empty() &&
-                payload.size() <= MiDisplay::GpuiIpc::kMaxGpuiCommandJsonBytes)
+            std::string finalPayload = ProcessInteractiveCommand(hwnd, rawPayload);
+            SendJsonToTray(hwnd, finalPayload);
+            if (!finalPayload.empty())
             {
-                COPYDATASTRUCT packet{
-                    GpuiCommandJsonId,
-                    static_cast<DWORD>(payload.size()),
-                    payload.data()
-                };
-                DWORD_PTR ok{};
-                SendMessageTimeoutW(
-                    peer,
-                    WM_COPYDATA,
-                    reinterpret_cast<WPARAM>(hwnd),
-                    reinterpret_cast<LPARAM>(&packet),
-                    SMTO_ABORTIFHUNG,
-                    1200,
-                    &ok);
+                // Wipe transient buffer in case it carried a BLE secret token.
+                SecureZeroMemory(finalPayload.data(), finalPayload.size());
             }
             if (!pendingJsonCommands.empty())
             {
@@ -324,21 +610,38 @@ LRESULT CALLBACK receive(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
             }
             return 0;
         }
-        if (msg == OpenRenamePrompt)
+        if (liveMode && msg == OpenRenamePrompt)
         {
             if (!pendingRenamePrompt.has_value())
                 return 0;
             auto reqInfo = std::move(*pendingRenamePrompt);
             pendingRenamePrompt.reset();
+            HWND const dialogOwner = (centerWin && IsWindowVisible(centerWin)) ? centerWin : hwnd;
             MiDisplay::Win32Dialogs::PromptRequest promptReq{};
             promptReq.kind = MiDisplay::Win32Dialogs::PromptKind::Text;
             promptReq.title = L"重命名显示器";
             promptReq.message = L"请输入新的显示器名称：";
             promptReq.initialValue = MiDisplay::Win32Dialogs::Utf8ToWide(reqInfo.currentName);
             promptReq.maxChars = 64u;
-            auto res = MiDisplay::Win32Dialogs::ShowNativePrompt(nullptr, promptReq);
+            auto res = MiDisplay::Win32Dialogs::ShowNativePrompt(dialogOwner, promptReq);
             if (res.confirmed && !res.utf8Value.empty())
             {
+                if (lastSnapshotSession != 0u && lastSnapshotGeneration != 0u)
+                {
+                    MiDisplay::GpuiIpc::CommandJson cmd{};
+                    cmd.version = MiDisplay::GpuiIpc::kProtocolVersion;
+                    cmd.session = lastSnapshotSession;
+                    cmd.generation = lastSnapshotGeneration;
+                    cmd.key = reqInfo.screenKey;
+                    cmd.request = 0u; // Synthetic online rename: does not advance GPUI seq counter
+                    cmd.op = "profileName";
+                    cmd.value = 0u;
+                    cmd.text = res.utf8Value;
+                    if (auto json = MiDisplay::GpuiIpc::BuildCommandJson(cmd))
+                    {
+                        SendJsonToTray(hwnd, *json);
+                    }
+                }
                 const size_t clamped = (std::min)(res.utf8Value.size(), size_t(64u));
                 md_name(
                     reqInfo.screenKey,
@@ -347,7 +650,6 @@ LRESULT CALLBACK receive(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
             }
             return 0;
         }
-#endif
         if (preview && msg == Dismiss)
         {
             issue(7);
@@ -364,31 +666,32 @@ LRESULT CALLBACK receive(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
             issue(w == 3 ? 8 : 17);
             return 0;
         }
-        if (preview && msg == WM_ACTIVATEAPP && !w && IsWindowVisible(panel))
+        if (preview && msg == WM_ACTIVATEAPP && !w && panel && IsWindowVisible(panel) && !KeepPanelVisibleOnDeactivate())
             issue(7);
         if (msg == WM_COPYDATA)
         {
             auto data = reinterpret_cast<const COPYDATASTRUCT *>(l);
             if (!data || sender != peer || !matches(sender, peerPid))
                 return FALSE;
-#ifdef MIDISPLAY_GPUI_G3
-            if (data->dwData != GpuiSnapshotJsonId ||
-                data->lpData == nullptr ||
-                data->cbData == 0 ||
-                data->cbData > kMaxGpuiSnapshotJsonBytes)
+            if (liveMode)
             {
-                return FALSE;
+                if (data->dwData != GpuiSnapshotJsonId ||
+                    data->lpData == nullptr ||
+                    data->cbData == 0 ||
+                    data->cbData > kMaxGpuiSnapshotJsonBytes)
+                {
+                    return FALSE;
+                }
+                TrackSnapshotMeta(static_cast<const char *>(data->lpData), static_cast<size_t>(data->cbData));
+                return md_live_snapshot(
+                    static_cast<const uint8_t *>(data->lpData),
+                    static_cast<uintptr_t>(data->cbData)) ? TRUE : FALSE;
             }
-            return md_live_snapshot(
-                static_cast<const uint8_t *>(data->lpData),
-                static_cast<uintptr_t>(data->cbData)) ? TRUE : FALSE;
-#else
             auto value = brightness(data->dwData, data->lpData, data->cbData);
             if (!value)
                 return FALSE;
             light = *value;
             return PostMessageW(hwnd, StateChanged, 0, 0);
-#endif
         }
         if (msg == StateChanged)
         {
@@ -400,19 +703,29 @@ LRESULT CALLBACK receive(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
             switch (static_cast<View>(w))
             {
             case View::TogglePanel:
-                issue(IsWindowVisible(panel) ? 7 : 1);
+                issue((panel && IsWindowVisible(panel)) ? 7 : 1);
                 break;
             case View::Panel:
+            case View::ContextMenu:
                 issue(1);
                 break;
-            case View::SettingsAudio: issue(12,7);issue(2);break;
-            case View::SettingsSynergy: issue(12,3);issue(2);break;
-            case View::ContextMenu: issue(1);break;
             case View::Settings:
                 issue(2);
                 break;
+            case View::SettingsSynergy:
+                issue(12, 3);
+                issue(2);
+                break;
+            case View::SettingsAudio:
+                issue(12, 7);
+                issue(2);
+                break;
             case View::Hud:
+            case View::PreviewHud:
                 issue(3);
+                break;
+            case View::Notice:
+                issue(16);
                 break;
             default:
                 return FALSE;
@@ -475,40 +788,48 @@ LRESULT CALLBACK receive(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
     }
     return DefWindowProcW(hwnd, msg, w, l);
 }
+
 void events(uint32_t code, uintptr_t raw, uint32_t value)
 {
-#ifdef MIDISPLAY_GPUI_G3
-    if (code == 120 && raw && value > 0 && value <= MiDisplay::GpuiIpc::kMaxGpuiCommandJsonBytes)
+    if (liveMode)
     {
-        if (pendingJsonCommands.size() >= MiDisplay::GpuiIpc::kMaxPendingCommandQueue)
+        if (code == 120 && raw && value > 0 && value <= MiDisplay::GpuiIpc::kMaxGpuiCommandJsonBytes)
         {
-            pendingJsonCommands.pop_front();
+            if (pendingJsonCommands.size() >= MiDisplay::GpuiIpc::kMaxPendingCommandQueue)
+            {
+                pendingJsonCommands.pop_front();
+            }
+            pendingJsonCommands.emplace_back(reinterpret_cast<const char *>(raw), value);
+            PostMessageW(endpoint, SubmitJson, 0, 0);
+            return;
         }
-        pendingJsonCommands.emplace_back(reinterpret_cast<const char *>(raw), value);
-        PostMessageW(endpoint, SubmitJson, 0, 0);
-        return;
+        if (code == 109 && raw)
+        {
+            pendingRenamePrompt = PendingRenamePrompt{
+                value,
+                std::string(reinterpret_cast<const char *>(raw))
+            };
+            PostMessageW(endpoint, OpenRenamePrompt, 0, 0);
+            return;
+        }
+        if (code == 101 && matches(peer, peerPid))
+        {
+            PostMessageW(peer, UINT(Command::Exit), reinterpret_cast<WPARAM>(endpoint), 0);
+            return;
+        }
     }
-    if (code == 109 && raw)
-    {
-        pendingRenamePrompt = PendingRenamePrompt{
-            value,
-            std::string(reinterpret_cast<const char *>(raw))
-        };
-        PostMessageW(endpoint, OpenRenamePrompt, 0, 0);
-        return;
-    }
-    if (code == 101 && matches(peer, peerPid))
-        PostMessageW(peer, UINT(Command::Exit), reinterpret_cast<WPARAM>(endpoint), 0);
-#endif
+
     if (code == 100)
     {
         expected = value;
         if (preview)
         {
             DWORD data{}, size = sizeof data;
-            if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\MiDisplayG2", L"Preferences", RRF_RT_REG_DWORD, nullptr,
+            if (RegGetValueW(HKEY_CURRENT_USER, kPrefsRegSubkey, kPrefsRegValue, RRF_RT_REG_DWORD, nullptr,
                              &data, &size) == ERROR_SUCCESS)
+            {
                 issue(13, data);
+            }
         }
         foreground = GetForegroundWindow();
         DWORD_PTR ok{};
@@ -522,46 +843,77 @@ void events(uint32_t code, uintptr_t raw, uint32_t value)
         PostMessageW(endpoint, Group, value, static_cast<LPARAM>(raw));
     else if (code == 106 && preview)
     {
-        RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\MiDisplayG2", L"Preferences", REG_DWORD, &value, sizeof value);
+        RegSetKeyValueW(HKEY_CURRENT_USER, kPrefsRegSubkey, kPrefsRegValue, REG_DWORD, &value, sizeof value);
     }
-    else if (code == 107 && preview)
+    else if (code == 107 && preview && !liveMode)
         PostMessageW(peer, TrayState, value, 0);
     else if (code == 102 && value == 5 && !preview)
         PostMessageW(peer, Retire, reinterpret_cast<WPARAM>(endpoint), 0);
     else if (code == 104)
         fail();
 }
-} // namespace
-int wmain(int argc, wchar_t **argv)
+
+int RunHost(int argc, wchar_t **argv)
 {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-#ifdef MIDISPLAY_GPUI_G3
-    if(argc!=4||wcscmp(argv[1],L"--g3"))return 2;
-    child=true;preview=true;
-#else
-    preview = (argc == 2 && !wcscmp(argv[1], L"--preview")) || (argc == 5 && !wcscmp(argv[4], L"--preview"));
-    child = (argc == 4 || (argc == 5 && preview)) && !wcscmp(argv[1], L"--ui");
-    if (!child && (argc != 2 || (!preview && wcscmp(argv[1], L"--smoke"))))
-        return 2;
-    #endif
+
+    if (argc == 4 && (wcscmp(argv[1], L"--gpui") == 0 || wcscmp(argv[1], L"--g3") == 0))
+    {
+        child = true;
+        liveMode = true;
+        preview = true;
+    }
+    else
+    {
+        preview = (argc == 2 && !wcscmp(argv[1], L"--preview")) || (argc == 5 && !wcscmp(argv[4], L"--preview"));
+        child = (argc == 4 || (argc == 5 && preview)) && !wcscmp(argv[1], L"--ui");
+        if (!child && (argc != 2 || (!preview && wcscmp(argv[1], L"--smoke"))))
+            return 2;
+    }
+
     WNDCLASSW wc{};
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpfnWndProc = receive;
-    wc.lpszClassName = L"MiDisplayG2Probe";
+    wc.lpszClassName = L"MiDisplayGpuiEndpoint";
     if (!RegisterClassW(&wc))
         return 3;
     endpoint = CreateWindowW(wc.lpszClassName, L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, wc.hInstance, nullptr);
     if (!endpoint || !SetTimer(endpoint, 1, 500, nullptr) || (!preview && !SetTimer(endpoint, 2, 30000, nullptr)))
         return 4;
+
     if (child)
     {
         peerPid = wcstoul(argv[2], nullptr, 10);
         peer = reinterpret_cast<HWND>(wcstoull(argv[3], nullptr, 10));
         if (!matches(peer, peerPid))
             return 5;
+
+        // Watch parent MiDisplay.exe process independently of GPUI's event loop so an unexpected
+        // tray crash/kill exits MiDisplayUI.exe cleanly with exit code 0 within milliseconds.
+        HANDLE parentProc = nullptr;
+        std::unique_ptr<TP_WAIT, decltype(&CloseTrayWatch)> trayWatch{ nullptr, CloseTrayWatch };
+        if (liveMode)
+        {
+            parentProc = OpenProcess(SYNCHRONIZE, FALSE, peerPid);
+            if (!parentProc)
+                return 5;
+            trayWatch.reset(CreateThreadpoolWait(OnTrayExit, nullptr, nullptr));
+            if (!trayWatch)
+            {
+                CloseHandle(parentProc);
+                return 5;
+            }
+            SetThreadpoolWait(trayWatch.get(), parentProc, nullptr);
+        }
+
         md_run(events);
+
+        trayWatch.reset();
+        if (parentProc)
+            CloseHandle(parentProc);
         return failed || (!preview && !complete);
     }
+
     wchar_t exe[32768]{};
     if (!GetModuleFileNameW(nullptr, exe, 32768))
         return 6;
@@ -580,7 +932,6 @@ int wmain(int argc, wchar_t **argv)
             return 9;
         updateTray(1);
     }
-    // Reconnect with a new PID and a fresh Ready/Snapshot after the first UI exits.
     for (int cycle = 0; cycle < (preview ? 1 : 2); ++cycle)
     {
         complete = false;
@@ -611,4 +962,16 @@ int wmain(int argc, wchar_t **argv)
         std::printf("UI session %d passed\n", cycle + 1);
     }
     return 0;
+}
+} // namespace
+
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
+{
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv)
+        return 2;
+    int const rc = RunHost(argc, argv);
+    LocalFree(argv);
+    return rc;
 }
