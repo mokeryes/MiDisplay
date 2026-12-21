@@ -222,6 +222,7 @@ pub extern "C" fn md_run(callback: Event) {
         md_request(CENTER, 0);
     });
     app.run(move |cx| {
+        #[cfg(any(not(target_os = "macos"), feature = "snapshots"))]
         cx.text_system()
             .add_fonts(vec![
                 std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/NotoSansSC-400.ttf")),
@@ -610,7 +611,7 @@ pub extern "C" fn md_run(callback: Event) {
                             if role == CENTER {
                                 w.set_window_title(if live::enabled() {
                                     if cfg!(target_os = "macos") {
-                                        "MiDisplay · GPUI G9"
+                                        "MiDisplay"
                                     } else {
                                         "MiDisplay · GPUI G3"
                                     }

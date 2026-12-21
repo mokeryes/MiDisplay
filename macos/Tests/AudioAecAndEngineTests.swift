@@ -1164,6 +1164,48 @@ func runAudioAecAndEngineTests() {
         try aaeExpect(abs(cPost1000 - expectedC1000) < 0.015, "sinkC after releasing host-mac must keep 1000Hz at \(expectedC1000), got \(cPost1000)")
     }
 
+    check("M3-Mac: AudioUdpMediaEngine 阻塞式唤醒管道启停与 hasActiveSecureMedia 遥测属性") {
+        let engine = AudioUdpMediaEngine(localHostId: "11111111-1111-1111-1111-111111111111")
+        try aaeExpectEqual(engine.hasActiveSecureMedia, false, "initial hasActiveSecureMedia must be false")
+
+        let port = try engine.start(preferredPort: 59_670)
+        try aaeExpect(port >= 59_670, "udpEngine must bind a valid port")
+        try aaeExpectEqual(engine.isRunning, true)
+
+        let localKey = Data((0..<16).map { UInt8($0 + 1) })
+        let peerKey = Data((0..<16).map { UInt8($0 + 65) })
+        guard let cap = RustMediaSession.capability, cap.hasPrefix(RustMediaSession.prefix) else {
+            throw NSError(domain: "AudioAecAndEngineTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "RustMediaSession.capability unavailable"])
+        }
+        let peerPubHex = String(cap.dropFirst(RustMediaSession.prefix.count))
+        try aaeExpectEqual(peerPubHex.count, 64, "peerPubHex must be 64 hex chars")
+
+        let session = AudioUdpPeerSession(
+            hostId: "22222222-2222-2222-2222-222222222222",
+            hostShortId: AudioHostShortId.derive(from: "22222222-2222-2222-2222-222222222222"),
+            sessionKey: peerKey,
+            isWiredLink: true
+        )
+        try engine.registerPeerSession(session, secureLocalKey: localKey, peerPublicHex: peerPubHex, syncClock: true)
+        try aaeExpectEqual(engine.hasActiveSecureMedia, true, "hasActiveSecureMedia must become true after secure peer registration")
+
+        // Clearing secure params must turn hasActiveSecureMedia back to false
+        try engine.registerPeerSession(session, secureLocalKey: nil, peerPublicHex: nil, syncClock: false)
+        try aaeExpectEqual(engine.hasActiveSecureMedia, false, "hasActiveSecureMedia must return to false after clearing secure media")
+
+        let stopStart = DispatchTime.now().uptimeNanoseconds
+        engine.stop()
+        let stopElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - stopStart) / 1_000_000.0
+        try aaeExpectEqual(engine.isRunning, false)
+        try aaeExpect(stopElapsedMs < 250.0, "wake-pipe stop must exit promptly without blocking, took \(stopElapsedMs)ms")
+
+        // CoreAudioMicCaptureEngine init/stop lifecycle (verifies wake-pipe creation & cleanup without hardware)
+        let micEngine = CoreAudioMicCaptureEngine()
+        try aaeExpectEqual(micEngine.isRunning, false)
+        micEngine.stop()
+        try aaeExpectEqual(micEngine.isRunning, false)
+    }
+
     if failed > 0 {
         fputs("❌ AudioAecAndEngineTests: \(passed) passed, \(failed) failed\n", stderr)
         exit(1)

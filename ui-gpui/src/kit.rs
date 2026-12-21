@@ -7,7 +7,7 @@ use gpui::{prelude::*, *};
 use std::{
     cell::Cell,
     rc::Rc,
-    sync::{Arc, LazyLock},
+    sync::{Arc, OnceLock},
 };
 pub type Button = Stateful<Div>;
 pub fn shade(y: f32, blur: f32, color: u32) -> BoxShadow {
@@ -50,30 +50,30 @@ pub fn logo(h: usize, w: f32) -> Svg {
     };
     svg().data(data).w(ui(w)).h(ui(w * 0.75)).flex_none()
 }
-static IMAGES: LazyLock<Vec<Arc<Image>>> = LazyLock::new(|| {
-    let assets: [&[u8]; 11] = [
-        include_bytes!("../assets/wall0.png"),
-        include_bytes!("../assets/wall1.png"),
-        include_bytes!("../assets/wall2.png"),
-        include_bytes!("../assets/wall3.png"),
-        include_bytes!("../assets/wall4.png"),
+fn asset_bytes(i: usize) -> &'static [u8] {
+    match i {
+        0 => include_bytes!("../assets/wall0.png"),
+        1 => include_bytes!("../assets/wall1.png"),
+        2 => include_bytes!("../assets/wall2.png"),
+        3 => include_bytes!("../assets/wall3.png"),
+        4 => include_bytes!("../assets/wall4.png"),
         #[cfg(target_os = "macos")]
-        include_bytes!("../assets/AppLogo-Mac.png"),
+        5 => include_bytes!("../assets/AppLogo-Mac.png"),
         #[cfg(not(target_os = "macos"))]
-        include_bytes!("../assets/AppLogo-Windows.png"),
-        include_bytes!("../assets/v25-wall.png"),
-        include_bytes!("../assets/v25-bg.png"),
-        include_bytes!("../assets/v2-bg.png"),
-        include_bytes!("../assets/stand.png"),
-        include_bytes!("../assets/dial-metal.png"),
-    ];
-    assets
-        .iter()
-        .map(|b| Arc::new(Image::from_bytes(ImageFormat::Png, b.to_vec())))
-        .collect()
-});
+        5 => include_bytes!("../assets/AppLogo-Windows.png"),
+        6 => include_bytes!("../assets/v25-wall.png"),
+        7 => include_bytes!("../assets/v25-bg.png"),
+        8 => include_bytes!("../assets/v2-bg.png"),
+        9 => include_bytes!("../assets/stand.png"),
+        10 => include_bytes!("../assets/dial-metal.png"),
+        _ => panic!("image slot out of bounds: {i}"),
+    }
+}
+static IMAGES: [OnceLock<Arc<Image>>; 11] = [const { OnceLock::new() }; 11];
 pub fn art(i: usize) -> Img {
-    img(IMAGES[i].clone())
+    img(IMAGES[i]
+        .get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::Png, asset_bytes(i).to_vec())))
+        .clone())
 }
 pub fn act(id: &str, a: Action) -> Button {
     row()

@@ -144,7 +144,7 @@ final class AppState: ObservableObject {
             AppLogger.shared.info("详细调试日志已\(debugLoggingEnabled ? "开启" : "关闭")", category: .app)
         }
     }
-    @Published var logSizeDescription: String = AppLogger.formattedByteSize(AppLogger.shared.totalLogSizeBytes())
+    @Published var logSizeDescription: String = ""
     @Published var diagnosticLogNotice: String?
     @Published var diagnosticLogNoticeIsError = false
     private var diagnosticNoticeClearWorkItem: DispatchWorkItem?
@@ -268,6 +268,13 @@ final class AppState: ObservableObject {
     private var localSeamGlobalMouseMonitor: Any?
     private var localSeamLocalMouseMonitor: Any?
     private var localNetworkRecoveryGate = LocalNetworkAdbRecoveryGate()
+    /// GPUI 宿主注入的界面导航与优雅退出回调（替代旧版 SwiftUI 窗口控制器）
+    var onOpenControlCenterPage: ((Int) -> Void)?
+    var onDismissQuickPanel: (() -> Void)?
+    var onRequestGracefulQuit: (() -> Void)?
+    private let deferStartupServices: Bool
+    private var hasStartedDeferredServices = false
+
     private var isOnboardingVisible = false
     private var isSettingsVisible = false
     private var permissionPollTimer: Timer?
@@ -316,7 +323,8 @@ final class AppState: ObservableObject {
     private var lastAudioSmartDisplaysSignature: String = ""
     private var lastAudioExternalDisplaysSignature: String = ""
 
-    init() {
+    init(deferStartupServices: Bool = false) {
+        self.deferStartupServices = deferStartupServices
         // 首次从旧版 com.wuhan.monitorswitch 升级至 com.midisplay.app 时无损迁入全部已有配置与快捷键
         Config.migrateLegacyDomainIfNeeded()
         // 首次启动预设键盘音量/亮度键接管偏好为开启（已有用户显式偏好绝不覆盖）
@@ -351,7 +359,7 @@ final class AppState: ObservableObject {
             bluetooth: bleManager.authorizationState,
             accessibility: initialAX
         )
-        self.launchAtLoginStatus = LaunchAtLogin.currentStatus()
+        self.launchAtLoginStatus = deferStartupServices ? .notRegistered : LaunchAtLogin.currentStatus()
         let peerLinkController = PeerLinkController()
         let softKvmController = SoftKvmController(peerLink: peerLinkController)
         self.peerLink = peerLinkController
@@ -433,8 +441,12 @@ final class AppState: ObservableObject {
         for controller in controllers {
             controller.start()
         }
-        peerLink.start()
-        audioMixer.start()
+        if !deferStartupServices {
+            hasStartedDeferredServices = true
+            refreshLogSize()
+            peerLink.start()
+            audioMixer.start()
+        }
         syncTrustedPeerSlotsFromPeerLink()
         syncPeerLinkTopology()
 
@@ -600,7 +612,9 @@ final class AppState: ObservableObject {
                     self?.syncPeerLinkTopology()
                     self?.refreshAudioDisplaysBindingIfChanged()
                 }
-                created.startProbe(force: false)
+                if !deferStartupServices || hasStartedDeferredServices {
+                    created.startProbe(force: false)
+                }
                 nextControllers.append(created)
                 retainedIds.insert(created.id)
             }
@@ -3246,23 +3260,35 @@ final class AppState: ObservableObject {
         }
     }
 
+    func startDeferredServices() {
+        guard !hasStartedDeferredServices else { return }
+        hasStartedDeferredServices = true
+        refreshLogSize()
+        refreshLaunchAtLoginStatus()
+        peerLink.start()
+        audioMixer.start()
+        for controller in externalControllers {
+            controller.startProbe(force: false)
+        }
+    }
+
     func openMainWindowOrOnboarding() {
-        MenuBarController.shared?.closePanel()
         if controllers.isEmpty && externalControllers.isEmpty {
-            openSettings(pane: .monitors)
+            openSettings(page: 1)
         } else {
-            MainWindowController.shared.show(state: self)
+            onDismissQuickPanel?()
+            onOpenControlCenterPage?(0)
         }
     }
 
     func openOnboarding() {
-        MenuBarController.shared?.closePanel()
+        onDismissQuickPanel?()
         setOnboardingVisible(true)
         refreshSystemDisplays()
         if !controllers.isEmpty || systemDisplays.contains(where: \.isSmartMonitor) {
             refreshAdbDevices()
         }
-        OnboardingPanelController.shared.show(state: self)
+        onOpenControlCenterPage?(0)
     }
 
     func setOnboardingVisible(_ visible: Bool) {
@@ -3281,11 +3307,8 @@ final class AppState: ObservableObject {
         updatePermissionPollingState()
     }
 
-    func openSettings(pane: SettingsPane? = nil) {
-        MenuBarController.shared?.closePanel()
-        if let pane {
-            UserDefaults.standard.set(pane.rawValue, forKey: "MonitorSwitch.lastSettingsPane")
-        }
+    func openSettings(page: Int = 10) {
+        onDismissQuickPanel?()
         setSettingsVisible(true)
         refreshVolumeKeyCapture()
         refreshSystemDisplays()
@@ -3293,7 +3316,7 @@ final class AppState: ObservableObject {
             refreshAdbDevices()
         }
         refreshLaunchAtLoginStatus()
-        SettingsPanelController.shared.show(state: self)
+        onOpenControlCenterPage?(page)
     }
 
     var wantsMediaKeyTap: Bool {
@@ -3457,9 +3480,13 @@ final class AppState: ObservableObject {
                 AppLogger.shared.info("校验通过，启动脱离进程的更新脚本覆盖安装 v\(target.version)", category: .updater)
                 try AppUpdater.launchInstallerHelper(for: prepared)
 
-                // 给 UI 一帧刷新时间后优雅退出，确保 applicationWillTerminate 正常恢复软关闭屏幕
+                // 给 UI 一帧刷新时间后优雅退出，确保退出流程正常恢复软关闭屏幕
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                    NSApp.terminate(nil)
+                    if let quit = self.onRequestGracefulQuit {
+                        quit()
+                    } else {
+                        NSApp.terminate(nil)
+                    }
                 }
             } catch let updateError as AppUpdateError {
                 guard let self else { return }

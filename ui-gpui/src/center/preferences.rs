@@ -21,6 +21,17 @@ pub(super) struct Banner {
     #[serde(default)]
     pub screen: u32,
 }
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct EngineDiagnostics {
+    pub abi_version: String,        // "1.0 (0x00010000)"
+    pub audio_backend: String,      // "rustSyncV3" | "legacy"
+    pub kvm_backend: String,        // "rustCoreV3" | "legacy"
+    pub transfer_backend: String,   // "rustCoreV3" | "legacy"
+    pub transfer_protocol: String,  // "v3-blake3-lz4" | "v2-legacy"
+    pub kvm_polling_hz: u32,        // 0 | 250 | 500 | 1000
+    pub peer_rtt_us: i32,           // min_peer_rtt_us (-1 为未连接)
+}
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Preferences {
@@ -53,6 +64,8 @@ pub(crate) struct Preferences {
     pub brightness_down_key: String,
     pub(super) level: Option<Level>,
     pub(super) banner: Option<Banner>,
+    #[serde(default)]
+    pub engine: Option<EngineDiagnostics>,
 }
 pub(super) fn pref(op: &'static str, v: u32) -> Action {
     Device(live::Op::Setting(0, op, v))
@@ -214,7 +227,64 @@ impl Kit {
             .child(self.diagnostics(p))
     }
     fn diagnostics(&self, p: &Preferences) -> Div {
+        fn field(v: &str) -> &str {
+            if v.is_empty() { "—" } else { v }
+        }
         self.group("诊断日志")
+            .when_some(p.engine.as_ref(), |d, eng| {
+                let rtt = if eng.peer_rtt_us < 0 {
+                    "未连接".to_owned()
+                } else {
+                    format!("{:.1} ms", eng.peer_rtt_us as f64 / 1000.0)
+                };
+                d.child(
+                    col()
+                        .mt(ui(10.))
+                        .mb(ui(12.))
+                        .px(ui(14.))
+                        .py(ui(12.))
+                        .gap(ui(6.))
+                        .rounded(ui(14.))
+                        .bg(self.pad)
+                        .border_1()
+                        .border_color(self.line)
+                        .child(
+                            row()
+                                .justify_between()
+                                .child(bold("Rust Core ABI", 12.))
+                                .child(txt(field(&eng.abi_version).to_owned(), 12.).text_color(self.sub)),
+                        )
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .justify_between()
+                                .gap(ui(8.))
+                                .child(
+                                    txt(
+                                        format!(
+                                            "音频 {} · KVM {} · 传输 {} ({})",
+                                            field(&eng.audio_backend),
+                                            field(&eng.kvm_backend),
+                                            field(&eng.transfer_backend),
+                                            field(&eng.transfer_protocol),
+                                        ),
+                                        12.,
+                                    )
+                                    .text_color(self.sub),
+                                )
+                                .child(
+                                    txt(
+                                        format!(
+                                            "KVM 轮询 {} Hz · RTT {rtt}",
+                                            eng.kvm_polling_hz
+                                        ),
+                                        12.,
+                                    )
+                                    .text_color(self.sub),
+                                ),
+                        ),
+                )
+            })
             .child(self.pref_row(
                 "详细调试日志",
                 &format!("已记录 {} · 自动轮转脱敏", p.size),
@@ -271,7 +341,7 @@ impl Kit {
 
 #[cfg(test)]
 mod tests {
-    use super::{Banner, Level, Preferences};
+    use super::{Banner, EngineDiagnostics, Level, Preferences};
     #[test]
     fn native_optional_fields_are_not_required() {
         let prefs:Preferences=serde_json::from_str(r#"{"login":false,"dock":true,"brightness":false,"debug":false,"hud":true,"files":true,"devices":true,"approval":false,"loginError":"","access":false,"bluetooth":false,"network":"检测中","tap":false,"version":"0","update":"","action":"check","size":"","feedback":"","targets":[{"id":42,"label":"跟随鼠标"}],"selected":42}"#).unwrap();
@@ -284,6 +354,25 @@ mod tests {
         let prefs:Preferences=serde_json::from_str(r#"{"login":false,"dock":false,"brightness":true,"debug":false,"hud":true,"files":true,"devices":true,"approval":false,"loginError":"","access":true,"bluetooth":true,"network":"已放行","tap":true,"version":"2.0.0","update":"","action":"check","size":"","feedback":"","targets":[],"selected":0,"brightnessUpKey":"Ctrl+Alt+Up","brightnessDownKey":"Ctrl+Alt+Down"}"#).unwrap();
         assert_eq!(prefs.brightness_up_key, "Ctrl+Alt+Up");
         assert_eq!(prefs.brightness_down_key, "Ctrl+Alt+Down");
+    }
+    #[test]
+    fn engine_diagnostics_is_optional_and_camel_case() {
+        let legacy: Preferences = serde_json::from_str(r#"{"login":false,"dock":true,"brightness":false,"debug":false,"hud":true,"files":true,"devices":true,"approval":false,"loginError":"","access":false,"bluetooth":false,"network":"检测中","tap":false,"version":"0","update":"","action":"check","size":"","feedback":"","targets":[],"selected":0}"#).unwrap();
+        assert!(legacy.engine.is_none());
+
+        let with_engine: Preferences = serde_json::from_str(r#"{"login":false,"dock":true,"brightness":false,"debug":false,"hud":true,"files":true,"devices":true,"approval":false,"loginError":"","access":true,"bluetooth":true,"network":"已放行","tap":true,"version":"2.0.0","update":"","action":"check","size":"12 KB","feedback":"","targets":[],"selected":0,"engine":{"abiVersion":"1.0 (0x00010000)","audioBackend":"rustSyncV3","kvmBackend":"rustCoreV3","transferBackend":"rustCoreV3","transferProtocol":"v3-blake3-lz4","kvmPollingHz":1000,"peerRttUs":1250}}"#).unwrap();
+        assert_eq!(
+            with_engine.engine,
+            Some(EngineDiagnostics {
+                abi_version: "1.0 (0x00010000)".into(),
+                audio_backend: "rustSyncV3".into(),
+                kvm_backend: "rustCoreV3".into(),
+                transfer_backend: "rustCoreV3".into(),
+                transfer_protocol: "v3-blake3-lz4".into(),
+                kvm_polling_hz: 1000,
+                peer_rtt_us: 1250,
+            })
+        );
     }
     #[test]
     fn notice_and_hud_are_independent() {

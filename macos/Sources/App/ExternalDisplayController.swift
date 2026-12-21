@@ -1127,7 +1127,6 @@ final class ExternalDisplayController: ObservableObject, Identifiable {
     }
 }
 
-#if GPUI_G3
 extension ExternalDisplayController {
     // Serialized behind existing writes. Never issue a second independent I²C transaction.
     func gpuiRead(_ opcode: UInt8) async -> (raw: UInt16, percent: Int)? {
@@ -1138,4 +1137,3 @@ extension ExternalDisplayController {
         }.value
     }
 }
-#endif

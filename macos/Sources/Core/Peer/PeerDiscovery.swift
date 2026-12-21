@@ -87,26 +87,54 @@ enum PeerNetworkInterfaces {
         }
     }
 
+    private static let interfaceCacheLock = NSLock()
+    private static var cachedWiredHints: [String: Bool] = [:]
+    private static var cachedWiredHintsUptime: TimeInterval = -1000
+    private static var cachedActiveInterfaces: [PeerInterfaceInfo] = []
+    private static var cachedActiveInterfacesUptime: TimeInterval = -1000
+
     private static func wiredInterfaceHints() -> [String: Bool] {
+        let now = ProcessInfo.processInfo.systemUptime
+        interfaceCacheLock.lock()
+        if now - cachedWiredHintsUptime < 15.0 {
+            let hit = cachedWiredHints
+            interfaceCacheLock.unlock()
+            return hit
+        }
+        interfaceCacheLock.unlock()
+
         var map: [String: Bool] = [:]
-        guard let list = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] else {
-            return map
-        }
-        for iface in list {
-            guard let bsdName = SCNetworkInterfaceGetBSDName(iface) as String?,
-                  let type = SCNetworkInterfaceGetInterfaceType(iface) as String? else {
-                continue
+        if let list = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] {
+            for iface in list {
+                guard let bsdName = SCNetworkInterfaceGetBSDName(iface) as String?,
+                      let type = SCNetworkInterfaceGetInterfaceType(iface) as String? else {
+                    continue
+                }
+                if type == (kSCNetworkInterfaceTypeIEEE80211 as String) {
+                    map[bsdName] = false
+                } else if type == (kSCNetworkInterfaceTypeEthernet as String) {
+                    map[bsdName] = true
+                }
             }
-            if type == (kSCNetworkInterfaceTypeIEEE80211 as String) {
-                map[bsdName] = false
-            } else if type == (kSCNetworkInterfaceTypeEthernet as String) {
-                map[bsdName] = true
-            }
         }
+
+        interfaceCacheLock.lock()
+        cachedWiredHints = map
+        cachedWiredHintsUptime = now
+        interfaceCacheLock.unlock()
         return map
     }
 
     static func activeEligibleInterfaces() -> [PeerInterfaceInfo] {
+        let now = ProcessInfo.processInfo.systemUptime
+        interfaceCacheLock.lock()
+        if now - cachedActiveInterfacesUptime < 3.0 {
+            let hit = cachedActiveInterfaces
+            interfaceCacheLock.unlock()
+            return hit
+        }
+        interfaceCacheLock.unlock()
+
         var firstAddr: UnsafeMutablePointer<ifaddrs>?
         guard Darwin.getifaddrs(&firstAddr) == 0, let head = firstAddr else {
             return []
@@ -158,7 +186,12 @@ enum PeerNetworkInterfaces {
             ))
         }
 
-        return filterEligibleInterfaces(rawCandidates)
+        let filtered = filterEligibleInterfaces(rawCandidates)
+        interfaceCacheLock.lock()
+        cachedActiveInterfaces = filtered
+        cachedActiveInterfacesUptime = now
+        interfaceCacheLock.unlock()
+        return filtered
     }
 }
 
@@ -498,6 +531,7 @@ final class PeerDiscoveryService {
     private var readSourceV6: DispatchSourceRead?
     private var joinedV6MulticastIfIndices = Set<UInt32>()
     private var timerSource: DispatchSourceTimer?
+    private var beaconBroadcastEnabled = true
     private var isRunning = false
     private var isScanning = false
     private var probeSeq: UInt32 = 0
@@ -542,6 +576,19 @@ final class PeerDiscoveryService {
         queue.async { [weak self] in
             self?.sendBeaconsLocked(kind: "beacon")
         }
+    }
+
+    /// 线程安全控制周期性 2s UDP 广播开关：关闭时取消 `timerSource` 仅保留被动 UDP 监听（0 Hz 定时器唤醒），
+    /// 开启时立即补发一次 beacon 并恢复 2s 周期。
+    func setBeaconBroadcastEnabled(_ enabled: Bool) {
+        queue.async { [weak self] in
+            self?.setBeaconBroadcastEnabledLocked(enabled)
+        }
+    }
+
+    /// 只读查询当前周期性广播开关状态（供测试与诊断使用）。
+    var isBeaconBroadcastEnabled: Bool {
+        queue.sync { beaconBroadcastEnabled }
     }
 
     /// 主动发现：同时发送 UDP `"discover"` 广播（含 `169.254.255.255:49527`）与 32 并发 `/24` TCP `49528` 快速扫描。
@@ -720,15 +767,37 @@ final class PeerDiscoveryService {
 
         startIPv6MulticastSocketLocked()
 
+        if beaconBroadcastEnabled {
+            startBeaconTimerLocked()
+        }
+
+        AppLogger.shared.info("PeerDiscovery v2 已启动，监听 UDP:\(udpPort) (IPv4 + IPv6 ff02::1, beaconTimer=\(beaconBroadcastEnabled))", category: .peer)
+    }
+
+    private func startBeaconTimerLocked() {
+        guard isRunning, timerSource == nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + .milliseconds(150), repeating: .seconds(2), leeway: .milliseconds(100))
+        timer.schedule(deadline: .now() + .milliseconds(150), repeating: .seconds(2), leeway: .milliseconds(500))
         timer.setEventHandler { [weak self] in
             self?.tickLocked()
         }
         timer.resume()
         timerSource = timer
+    }
 
-        AppLogger.shared.info("PeerDiscovery v2 已启动，监听 UDP:\(udpPort) (IPv4 + IPv6 ff02::1)", category: .peer)
+    private func setBeaconBroadcastEnabledLocked(_ enabled: Bool) {
+        let wasEnabled = beaconBroadcastEnabled
+        beaconBroadcastEnabled = enabled
+        guard isRunning else { return }
+        if enabled {
+            startBeaconTimerLocked()
+            if !wasEnabled {
+                sendBeaconsLocked(kind: "beacon")
+            }
+        } else {
+            timerSource?.cancel()
+            timerSource = nil
+        }
     }
 
     private func startIPv6MulticastSocketLocked() {

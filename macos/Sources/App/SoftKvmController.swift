@@ -389,6 +389,7 @@ final class SoftKvmController: ObservableObject {
     private var coalesceTimer: DispatchSourceTimer?
     private var coalesceTimerDeadlineMs: Double?
     private var heartbeatTimer: DispatchSourceTimer?
+    private var heartbeatTimerIntervalMs: Int = 0
     private var backgroundKeepaliveTimer: DispatchSourceTimer?
     private let keepalivePumpQueue = DispatchQueue(label: "com.midisplay.softkvm.keepalive", qos: .userInteractive)
     private let keepalivePumpBox: OutboundKeepalivePumpBox
@@ -477,6 +478,7 @@ final class SoftKvmController: ObservableObject {
     private var cachedNaturalScrolling: Bool = SoftKvmController.queryNaturalScrollingSetting()
     private var lastNaturalScrollingRefreshMs: Int64 = 0
     private var defaultsObserver: NSObjectProtocol?
+    private var appDidBecomeActiveObserver: NSObjectProtocol?
     private var injectedCursorPos: CGPoint = CGPoint(x: 640, y: 360)
     private var heldRemoteHidModifiers: Set<UInt16> = []
     private var heldRemoteMouseButtons: Set<KvmMouseButton> = []
@@ -1000,6 +1002,9 @@ final class SoftKvmController: ObservableObject {
         if let obs = defaultsObserver {
             NotificationCenter.default.removeObserver(obs)
         }
+        if let obs = appDidBecomeActiveObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
         if let obs = screenParametersObserver {
             NotificationCenter.default.removeObserver(obs)
         }
@@ -1139,15 +1144,24 @@ final class SoftKvmController: ObservableObject {
         }
     }
 
+    func readCoreSnapshotPod() -> MdCoreSnapshotPod? {
+        rustSynergyBridge?.readSnapshotPod()
+    }
+
     func refreshAccessibilityStatus() {
+        recheckAccessibilityStatus(trigger: "manual_refresh")
+    }
+
+    private func recheckAccessibilityStatus(trigger: String) {
         let trusted = AXIsProcessTrusted()
         let newlyTrusted = trusted && !isAccessibilityTrusted
         if trusted != isAccessibilityTrusted {
             isAccessibilityTrusted = trusted
         }
+        reconcilePermissionRefreshTimer()
         reconcileEventTap()
-        if newlyTrusted {
-            evaluateAutoPoolIfNeeded(trigger: "ax_granted")
+        if trusted && (newlyTrusted || desiredTapMode != currentTapMode) {
+            evaluateAutoPoolIfNeeded(trigger: newlyTrusted ? "ax_granted" : trigger)
         }
     }
 
@@ -1335,6 +1349,10 @@ final class SoftKvmController: ObservableObject {
         if let obs = screenParametersObserver {
             NotificationCenter.default.removeObserver(obs)
             screenParametersObserver = nil
+        }
+        if let obs = appDidBecomeActiveObserver {
+            NotificationCenter.default.removeObserver(obs)
+            appDidBecomeActiveObserver = nil
         }
         for obs in workspaceObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
@@ -1569,6 +1587,16 @@ final class SoftKvmController: ObservableObject {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.handleLocalDisplayTopologyChanged(trigger: "screen_parameters")
+            }
+        }
+
+        appDidBecomeActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.recheckAccessibilityStatus(trigger: "app_became_active")
             }
         }
     }
@@ -1859,16 +1887,29 @@ final class SoftKvmController: ObservableObject {
     }
 
     private func startPermissionRefreshTimer() {
-        permissionPollTimer?.invalidate()
-        permissionPollTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+        reconcilePermissionRefreshTimer()
+    }
+
+    private func reconcilePermissionRefreshTimer() {
+        // 一旦辅助功能已授权，立即停掉 3s 轮询定时器（0 Hz 后台唤醒）；
+        // 后续由 NSApplication.didBecomeActiveNotification 与 CGEvent.tapCreate 失败按需复核。
+        if isAccessibilityTrusted {
+            permissionPollTimer?.invalidate()
+            permissionPollTimer = nil
+            return
+        }
+        guard permissionPollTimer == nil else { return }
+        let timer = Timer(timeInterval: 3.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let trusted = AXIsProcessTrusted()
                 let newlyTrusted = trusted && !self.isAccessibilityTrusted
                 if trusted != self.isAccessibilityTrusted {
                     self.isAccessibilityTrusted = trusted
+                    self.reconcilePermissionRefreshTimer()
                     self.reconcileEventTap()
                 } else if trusted && self.desiredTapMode != self.currentTapMode {
+                    self.reconcilePermissionRefreshTimer()
                     self.reconcileEventTap()
                 }
                 if trusted {
@@ -1876,6 +1917,9 @@ final class SoftKvmController: ObservableObject {
                 }
             }
         }
+        timer.tolerance = 0.5
+        RunLoop.main.add(timer, forMode: .common)
+        permissionPollTimer = timer
     }
 
     // MARK: - 全对称 CGEventTap 启停（Locked 态仅键盘热键 0 鼠标开销；合体态双端全量 .cghidEventTap）
@@ -1983,7 +2027,12 @@ final class SoftKvmController: ObservableObject {
         guard let tap = createdTap else {
             isTapActive = false
             currentTapMode = .none
-            AppLogger.shared.warning("Soft KVM CGEventTap 创建失败（mode=\(modeLabel)，返回 nil）", category: .peer)
+            let trustedNow = AXIsProcessTrusted()
+            if trustedNow != isAccessibilityTrusted {
+                isAccessibilityTrusted = trustedNow
+            }
+            reconcilePermissionRefreshTimer()
+            AppLogger.shared.warning("Soft KVM CGEventTap 创建失败（mode=\(modeLabel)，返回 nil，axTrusted=\(trustedNow)）", category: .peer)
             return
         }
 
@@ -4750,7 +4799,7 @@ final class SoftKvmController: ObservableObject {
             currentState = newState
             AppLogger.shared.info("Soft KVM 状态切换: \(oldState.logLabel) -> \(newState.logLabel)", category: .peer)
         }
-        let targetPooledHighRate = newState.isPooled
+        let targetPooledHighRate = newState.isCrossedToPeer || newState.isControlledByPeer
         if targetPooledHighRate != lastBroadcastedPooledHighRate {
             lastBroadcastedPooledHighRate = targetPooledHighRate
             peerLink.setClockSyncHighRate(targetPooledHighRate)
@@ -5167,16 +5216,28 @@ final class SoftKvmController: ObservableObject {
 
     private func reconcileActiveSessionTimers() {
         let needsCoalesce = stateMachine.state.isCrossedToPeer
-        let needsHeartbeat = (stateMachine.state != .locked)
+        let needsFastHeartbeat = stateMachine.state.isCrossedToPeer
+            || stateMachine.state.isControlledByPeer
+            || stateMachine.remoteSessionWatchdogArmed
             || suspendedReverseSourceDragSM.isSuspended
             || reverseInboundDragSM.hasPendingSession
+        let desiredHeartbeatIntervalMs: Int
+        if needsFastHeartbeat {
+            desiredHeartbeatIntervalMs = 50
+        } else if stateMachine.state != .locked {
+            // 空闲 .armedLocal 态（未跨屏、无远端控制/看门狗、无拖拽）：断连与拓扑变更均为事件驱动，
+            // 降频为可合并的 2s 轻巡检并释放 .latencyCritical，避免静置期产生 20Hz 严格定时器中断唤醒。
+            desiredHeartbeatIntervalMs = 2_000
+        } else {
+            desiredHeartbeatIntervalMs = 0
+        }
 
-        if needsHeartbeat && sessionActivityToken == nil {
+        if needsFastHeartbeat && sessionActivityToken == nil {
             sessionActivityToken = ProcessInfo.processInfo.beginActivity(
                 options: [.userInitiated, .latencyCritical],
                 reason: "MiDisplay Soft KVM Active Session"
             )
-        } else if !needsHeartbeat, let token = sessionActivityToken {
+        } else if !needsFastHeartbeat, let token = sessionActivityToken {
             ProcessInfo.processInfo.endActivity(token)
             sessionActivityToken = nil
         }
@@ -5202,19 +5263,27 @@ final class SoftKvmController: ObservableObject {
             backgroundKeepaliveTimer = nil
         }
 
-        if needsHeartbeat && heartbeatTimer == nil {
-            let timer = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
-            timer.schedule(deadline: .now() + .milliseconds(50), repeating: .milliseconds(50), leeway: .milliseconds(5))
-            timer.setEventHandler { [weak self] in
-                MainActor.assumeIsolated {
-                    self?.handleSessionHeartbeatTick()
-                }
-            }
-            timer.resume()
-            heartbeatTimer = timer
-        } else if !needsHeartbeat, let timer = heartbeatTimer {
-            timer.cancel()
+        if desiredHeartbeatIntervalMs != heartbeatTimerIntervalMs {
+            heartbeatTimer?.cancel()
             heartbeatTimer = nil
+            heartbeatTimerIntervalMs = desiredHeartbeatIntervalMs
+            if desiredHeartbeatIntervalMs > 0 {
+                let flags: DispatchSource.TimerFlags = desiredHeartbeatIntervalMs <= 50 ? .strict : []
+                let leewayMs = desiredHeartbeatIntervalMs <= 50 ? 5 : 500
+                let timer = DispatchSource.makeTimerSource(flags: flags, queue: .main)
+                timer.schedule(
+                    deadline: .now() + .milliseconds(desiredHeartbeatIntervalMs),
+                    repeating: .milliseconds(desiredHeartbeatIntervalMs),
+                    leeway: .milliseconds(leewayMs)
+                )
+                timer.setEventHandler { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.handleSessionHeartbeatTick()
+                    }
+                }
+                timer.resume()
+                heartbeatTimer = timer
+            }
         }
     }
 
@@ -5230,6 +5299,7 @@ final class SoftKvmController: ObservableObject {
         backgroundKeepaliveTimer = nil
         heartbeatTimer?.cancel()
         heartbeatTimer = nil
+        heartbeatTimerIntervalMs = 0
         if let token = sessionActivityToken {
             ProcessInfo.processInfo.endActivity(token)
             sessionActivityToken = nil
@@ -6315,5 +6385,51 @@ private enum MacBackgroundCursorBridge {
         if let suppFn = symbols.setSuppressionInterval {
             _ = suppFn(0.0)
         }
+    }
+}
+
+enum KvmShortcutRules {
+    static func cgEventFlags(from flags: NSEvent.ModifierFlags) -> CGEventFlags {
+        let relevant = flags.intersection(.deviceIndependentFlagsMask)
+        var out: CGEventFlags = []
+        if relevant.contains(.control) { out.insert(.maskControl) }
+        if relevant.contains(.option) { out.insert(.maskAlternate) }
+        if relevant.contains(.shift) { out.insert(.maskShift) }
+        if relevant.contains(.command) { out.insert(.maskCommand) }
+        return out
+    }
+
+    static func detectConflict(for candidate: SoftKvmToggleHotkeyConfig) -> String? {
+        let mods = CGEventFlags(rawValue: candidate.modifierFlagsRaw)
+        let onlyCmd = (mods == .maskCommand)
+        let reservedCmdKeyCodes: Set<UInt16> = [
+            UInt16(kVK_ANSI_Q),
+            UInt16(kVK_ANSI_W),
+            UInt16(kVK_ANSI_H),
+            UInt16(kVK_ANSI_M),
+            UInt16(kVK_Tab),
+            UInt16(kVK_Space),
+        ]
+        if onlyCmd && reservedCmdKeyCodes.contains(candidate.keyCode) {
+            return "与系统常用快捷键 \(candidate.displayString) 冲突，请更换组合"
+        }
+
+        let carbonMods = carbonModifiers(from: mods)
+        let inputBindings = InputHotkeyStore().allBindings()
+        for (source, binding) in inputBindings {
+            if binding.keyCode == UInt32(candidate.keyCode) && binding.carbonModifiers == carbonMods {
+                return "与切源快捷键（\(source.displayName)）冲突，请更换组合"
+            }
+        }
+        return nil
+    }
+
+    static func carbonModifiers(from flags: CGEventFlags) -> UInt32 {
+        var mask: UInt32 = 0
+        if flags.contains(.maskControl) { mask |= HotkeyBinding.controlMask }
+        if flags.contains(.maskAlternate) { mask |= HotkeyBinding.optionMask }
+        if flags.contains(.maskShift) { mask |= HotkeyBinding.shiftMask }
+        if flags.contains(.maskCommand) { mask |= HotkeyBinding.commandMask }
+        return mask
     }
 }

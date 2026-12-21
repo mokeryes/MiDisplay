@@ -2,7 +2,21 @@ import AppKit
 import CoreAudio
 import CoreGraphics
 import Foundation
+import MiDisplayCoreFFI
 import Security
+
+// MARK: - GPUI Telemetry Snapshot
+
+struct AudioSyncTelemetrySnapshot: Equatable {
+    let backend: String
+    let mode: String
+    let codec: String
+    let secure: Bool
+    let clockSynced: Bool
+    let clockOffsetUs: Int64
+    let syncErrorUs: Int32
+    let calibration: String
+}
 
 // MARK: - View-Facing Row Models
 
@@ -102,6 +116,7 @@ final class AudioMixerCoordinator: ObservableObject {
     @Published private(set) var virtualMicStatus: VirtualMicBridgeStatus = .notInstalled
     @Published private(set) var systemCaptureCapability: SystemCaptureCapability = .unsupportedRequiresMacOS14_2
     @Published private(set) var isDirectHardwareBypass: Bool = true
+    @Published private(set) var calibrationStatus: String = "idle"
 
     // MARK: External Dependencies
 
@@ -125,6 +140,8 @@ final class AudioMixerCoordinator: ObservableObject {
         let stopFlag: UnsafeMutablePointer<Int32>
         let calibrationActiveFlag: UnsafeMutablePointer<Int32>
         let lock = NSLock()
+        let wakeCondition = NSCondition()
+        private var pendingWake: Bool = false
         let audioBackend: AudioEngineBackend
         let rustRuntime: RustAudioSyncRuntime?
         let processTapCapture: CoreAudioProcessTapCapture
@@ -142,7 +159,28 @@ final class AudioMixerCoordinator: ObservableObject {
         var remotePeerAecWeight: Float = 0.0
         var remoteLocalHostAecWeight: Float = 0.0
         var remoteMicRing: LockFreeAudioRingBuffer?
-        var localReceivesMic: Bool = true
+        var localReceivesMic: Bool = false
+        var lastActiveCodec: String = "idle"
+
+        func signalWake() {
+            wakeCondition.lock()
+            pendingWake = true
+            wakeCondition.broadcast()
+            wakeCondition.unlock()
+        }
+
+        func waitForWorkOrStop() {
+            wakeCondition.lock()
+            defer { wakeCondition.unlock() }
+            while !pendingWake {
+                OSMemoryBarrier()
+                if stopFlag.pointee != 0 {
+                    break
+                }
+                wakeCondition.wait()
+            }
+            pendingWake = false
+        }
 
         init(
             audioBackend: AudioEngineBackend,
@@ -337,6 +375,9 @@ final class AudioMixerCoordinator: ObservableObject {
     private var telemetryHeartbeatTimer: DispatchSourceTimer?
     private var lastTelemetryHeartbeatSnapshot: AudioTelemetryHeartbeatSnapshot?
     private var diagTimer: Timer?
+    private var calibrationPollTimer: Timer?
+    private var calibrationStartedAt: Date?
+    private var hasCompletedInitialCatalogProbe: Bool = false
 
     private var localHostId: String {
         peerLink?.localHostId ?? Config.hostId
@@ -467,6 +508,7 @@ final class AudioMixerCoordinator: ObservableObject {
             }
         }
         udp.onFrameDecoded = { key, _, _ in
+            dtxBox.signalWake()
             guard key.streamKind == .hostSystemAudio else { return }
             dtxBox.lock.lock()
             let peerHostId = dtxBox.peerHostIdByShortId[key.sourceHostShortId]
@@ -484,18 +526,23 @@ final class AudioMixerCoordinator: ObservableObject {
         }
         if let rt = createdRustRuntime {
             udp.onVerifiedDatagramReceived = { datagram, sourceShortId, streamKind, arrivalMonoUs in
+                dtxBox.signalWake()
                 guard streamKind == .hostSystemAudio else { return }
                 dtxBox.lock.lock()
                 let slots = dtxBox.rustRenderSlotsByPeerShortId[sourceShortId] ?? []
+                dtxBox.lastActiveCodec = "pcm16"
                 dtxBox.lock.unlock()
                 for slot in slots {
                     try? rt.ingestRemotePacket(renderSlot: slot, bytes: datagram, nowMonoUs: arrivalMonoUs)
                 }
             }
             udp.onRawMda2DatagramReceived = { datagram, sourceShortId, arrivalMonoUs in
+                let codecLabel = (datagram.count >= 40 && (datagram[4] & 0x03) == 1) ? "opus" : "pcm16"
                 dtxBox.lock.lock()
                 let slots = dtxBox.rustRenderSlotsByPeerShortId[sourceShortId] ?? []
+                dtxBox.lastActiveCodec = codecLabel
                 dtxBox.lock.unlock()
+                dtxBox.signalWake()
                 for slot in slots {
                     try? rt.ingestRemotePacket(renderSlot: slot, bytes: datagram, nowMonoUs: arrivalMonoUs)
                 }
@@ -503,14 +550,27 @@ final class AudioMixerCoordinator: ObservableObject {
         }
 
         wireCallbacks()
-        refreshLocalCatalogAndState(
-            broadcastToPeer: false,
-            preloadedEndpoints: audioOutputMonitor.cachedAllEndpoints,
-            preloadedDefaultOutputUid: audioOutputMonitor.cachedDefaultOutputDeviceUid
-        )
+        let initialEndpoints = audioOutputMonitor.cachedAllEndpoints
+        let initialDefaultUid = audioOutputMonitor.cachedDefaultOutputDeviceUid
+        if !initialEndpoints.isEmpty || initialDefaultUid != nil {
+            hasCompletedInitialCatalogProbe = true
+            refreshLocalCatalogAndState(
+                broadcastToPeer: false,
+                preloadedEndpoints: initialEndpoints,
+                preloadedDefaultOutputUid: initialDefaultUid
+            )
+        } else {
+            // 冷启尚未完成首次默认输出端点探测前，仅初始化 UI 状态，绝不因空目录误判 bypass=false 创建 CATap
+            refreshLocalCatalogAndState(
+                broadcastToPeer: false,
+                preloadedEndpoints: initialEndpoints,
+                preloadedDefaultOutputUid: initialDefaultUid
+            )
+        }
     }
 
     deinit {
+        calibrationPollTimer?.invalidate()
         telemetryHeartbeatTimer?.setEventHandler {}
         telemetryHeartbeatTimer?.cancel()
         backoffRetryTimer?.setEventHandler {}
@@ -523,6 +583,7 @@ final class AudioMixerCoordinator: ObservableObject {
         pumpBox.stopFlag.pointee = 1
         pumpBox.calibrationActiveFlag.pointee = 0
         OSMemoryBarrier()
+        pumpBox.signalWake()
         let sinksToStop = Array(localOutputSinks.values)
         let registry = halSinkRegistry
         let tap = processTapCapture
@@ -555,12 +616,30 @@ final class AudioMixerCoordinator: ObservableObject {
         installWakeObserversIfNeeded()
         startTelemetryHeartbeatTimerIfNeeded()
         AudioDiagnosticsLog.info("coordinator start (hostId=\(localHostId))")
-        refreshLocalCatalogAndState(
-            broadcastToPeer: false,
-            preloadedEndpoints: audioOutputMonitor.cachedAllEndpoints,
-            preloadedDefaultOutputUid: audioOutputMonitor.cachedDefaultOutputDeviceUid
-        )
-        audioOutputMonitor.refreshCatalogAsync(notifyIfChanged: true)
+        let preloaded = audioOutputMonitor.cachedAllEndpoints
+        let preloadedDefault = audioOutputMonitor.cachedDefaultOutputDeviceUid
+        if !preloaded.isEmpty || preloadedDefault != nil {
+            hasCompletedInitialCatalogProbe = true
+            refreshLocalCatalogAndState(
+                broadcastToPeer: false,
+                preloadedEndpoints: preloaded,
+                preloadedDefaultOutputUid: preloadedDefault
+            )
+        }
+        audioOutputMonitor.refreshCatalogAsync(notifyIfChanged: true) { [weak self] allRaw, defaultUid in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let wasUnprobed = !self.hasCompletedInitialCatalogProbe
+                self.hasCompletedInitialCatalogProbe = true
+                if wasUnprobed {
+                    self.refreshLocalCatalogAndState(
+                        broadcastToPeer: self.peerLink?.isConnected == true,
+                        preloadedEndpoints: allRaw,
+                        preloadedDefaultOutputUid: defaultUid
+                    )
+                }
+            }
+        }
         if peerLink?.isConnected == true {
             handlePeerConnected()
         }
@@ -571,6 +650,10 @@ final class AudioMixerCoordinator: ObservableObject {
         peerSessionGeneration &+= 1
         diagTimer?.invalidate()
         diagTimer = nil
+        calibrationPollTimer?.invalidate()
+        calibrationPollTimer = nil
+        calibrationStartedAt = nil
+        calibrationStatus = "idle"
         cancelTelemetryHeartbeatTimer()
         lastTelemetryHeartbeatSnapshot = nil
         lastLoggedRoutingSummary = nil
@@ -615,7 +698,9 @@ final class AudioMixerCoordinator: ObservableObject {
         pumpBox.remotePeerAecWeight = 0.0
         pumpBox.remoteLocalHostAecWeight = 0.0
         pumpBox.remoteMicRing = nil
+        pumpBox.lastActiveCodec = "idle"
         pumpBox.lock.unlock()
+        pumpBox.signalWake()
         aecEngine.setEngaged(false)
 
         let registry = halSinkRegistry
@@ -701,6 +786,146 @@ final class AudioMixerCoordinator: ObservableObject {
             OSMemoryBarrier()
         }
         return result
+    }
+
+    // MARK: GPUI & Core Snapshot Telemetry APIs
+
+    func readCoreSnapshotPod() -> MdCoreSnapshotPod? {
+        try? rustRuntime?.readSnapshotPod()
+    }
+
+    func currentSyncTelemetry() -> AudioSyncTelemetrySnapshot {
+        let pod = readCoreSnapshotPod()
+        let backendLabel = (audioBackend == .rustSyncV3) ? "rustSyncV3" : "legacy"
+        let mode: String
+        if isDirectHardwareBypass {
+            mode = "bypass"
+        } else if let pod, pod.header.audio_sync_group_active != 0 {
+            mode = "sync"
+        } else if audioBackend == .legacy
+            && outputs.filter({ $0.isOnline && !$0.muted && !$0.routedHostIds.isEmpty }).count >= 2 {
+            mode = "sync"
+        } else {
+            mode = "solo"
+        }
+
+        let codec: String
+        if isDirectHardwareBypass {
+            codec = "idle"
+        } else {
+            pumpBox.lock.lock()
+            let observedCodec = pumpBox.lastActiveCodec
+            pumpBox.lock.unlock()
+            if observedCodec != "idle" {
+                codec = observedCodec
+            } else if processTapCapture.isRunning || !localOutputSinks.isEmpty {
+                codec = "pcm16"
+            } else {
+                codec = "idle"
+            }
+        }
+
+        let clockSynced: Bool
+        let clockOffsetUs: Int64
+        if let rt = rustRuntime,
+           let (unifiedUs, uncertaintyUs) = try? rt.nowUnifiedUs(),
+           uncertaintyUs > 0, uncertaintyUs < 500_000 {
+            clockSynced = true
+            clockOffsetUs = unifiedUs &- RustAudioSyncRuntime.currentMonoMicros()
+        } else if let peerClock = peerLink?.clockSyncSnapshot, peerLink?.isConnected == true {
+            clockSynced = peerClock.isSynchronized || !mediaClockPeers.isEmpty
+            clockOffsetUs = peerClock.isSynchronized ? peerClock.peerMinusLocalOffsetUs : 0
+        } else {
+            clockSynced = false
+            clockOffsetUs = 0
+        }
+
+        return AudioSyncTelemetrySnapshot(
+            backend: backendLabel,
+            mode: mode,
+            codec: codec,
+            secure: udpEngine.hasActiveSecureMedia,
+            clockSynced: clockSynced,
+            clockOffsetUs: clockOffsetUs,
+            syncErrorUs: pod?.header.worst_audio_sync_err_us ?? 0,
+            calibration: calibrationStatus
+        )
+    }
+
+    /// GPUI 宿主触发 20 ms Log-Chirp 声学延迟标定：通过短周期非永久定时器轮询直到产出结果或超时后立即停表并通知 UI。
+    @MainActor
+    func triggerAcousticChirpCalibration(outputGlobalId: String?) {
+        calibrationPollTimer?.invalidate()
+        calibrationPollTimer = nil
+        calibrationStartedAt = nil
+
+        let resolvedOutputId: String? = {
+            if let explicit = outputGlobalId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !explicit.isEmpty {
+                return explicit
+            }
+            if let activeLocal = outputs.first(where: { $0.isLocal && $0.isOnline && !$0.muted && !$0.routedHostIds.isEmpty }) {
+                return activeLocal.globalId
+            }
+            return outputs.first(where: { $0.isLocal && $0.isOnline })?.globalId
+        }()
+
+        guard let targetId = resolvedOutputId else {
+            calibrationStatus = "failed"
+            objectWillChange.send()
+            return
+        }
+
+        do {
+            try startAcousticChirpCalibration(outputGlobalId: targetId)
+        } catch {
+            AudioDiagnosticsLog.warn("rustAudioSync triggerAcousticChirpCalibration failed globalId=\(targetId) err=\(error)")
+            calibrationStatus = "failed"
+            objectWillChange.send()
+            return
+        }
+
+        calibrationStatus = "running"
+        calibrationStartedAt = Date()
+        objectWillChange.send()
+
+        let timer = Timer(timeInterval: 0.15, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.stepAcousticChirpCalibrationPoll()
+            }
+        }
+        timer.tolerance = 0.05
+        RunLoop.main.add(timer, forMode: .common)
+        calibrationPollTimer = timer
+    }
+
+    private func stepAcousticChirpCalibrationPoll() {
+        let result = pollAcousticChirpCalibration()
+        switch result {
+        case .inProgress:
+            if let started = calibrationStartedAt, Date().timeIntervalSince(started) >= 4.0 {
+                calibrationPollTimer?.invalidate()
+                calibrationPollTimer = nil
+                calibrationStartedAt = nil
+                pumpBox.calibrationActiveFlag.pointee = 0
+                OSMemoryBarrier()
+                calibrationStatus = "failed"
+                objectWillChange.send()
+            }
+        case .completed(let delayUs, _):
+            calibrationPollTimer?.invalidate()
+            calibrationPollTimer = nil
+            calibrationStartedAt = nil
+            let delayMs = Double(delayUs) / 1000.0
+            calibrationStatus = String(format: "ok:%+.1fms", delayMs)
+            objectWillChange.send()
+        case .failed:
+            calibrationPollTimer?.invalidate()
+            calibrationPollTimer = nil
+            calibrationStartedAt = nil
+            calibrationStatus = "failed"
+            objectWillChange.send()
+        }
     }
 
     func rescanVirtualMic() {
@@ -1482,6 +1707,9 @@ final class AudioMixerCoordinator: ObservableObject {
         virtualMicStatus = virtualMicBridge.rescan(endpoints: allRaw, restartIfNeeded: false)
 
         let defaultOutputUid = preloadedDefaultOutputUid ?? audioOutputMonitor.cachedDefaultOutputDeviceUid
+        if !allRaw.isEmpty || defaultOutputUid != nil {
+            hasCompletedInitialCatalogProbe = true
+        }
         let hostId = localHostId
         let hostShort = localHostShortName
 
@@ -1705,7 +1933,7 @@ final class AudioMixerCoordinator: ObservableObject {
             )
         }
         if mixerState.micReceivers[hostId] == nil {
-            mixerState.micReceivers[hostId] = true
+            mixerState.micReceivers[hostId] = false
             if mixerState.micReceiverStamps[hostId] == nil {
                 mixerState.micReceiverStamps[hostId] = nextStamp()
             }
@@ -1749,7 +1977,9 @@ final class AudioMixerCoordinator: ObservableObject {
         if activeMicAutoFallbacked {
             applyLocalActiveMicHardware(selectAsSystemDefault: true)
         }
-        reconcileAudioPipeline()
+        if hasCompletedInitialCatalogProbe {
+            reconcileAudioPipeline()
+        }
 
         if broadcastToPeer && peerLink?.isConnected == true {
             sendLocalCatalogSync()
@@ -2338,6 +2568,12 @@ final class AudioMixerCoordinator: ObservableObject {
     // MARK: Pipeline Reconciliation (DirectHardwareBypass / ManagedMixerGraph / AEC3 / Subscriptions)
 
     private func reconcileAudioPipeline(forceHalReconcile: Bool = false) {
+        // 冷启首次默认输出端点探测完成前，禁止因空目录误判 bypass=false 而创建/销毁 CATap 聚合设备
+        guard hasCompletedInitialCatalogProbe
+            || !localEndpointsRaw.isEmpty
+            || audioOutputMonitor.cachedDefaultOutputDeviceUid != nil else {
+            return
+        }
         syncUdpSubscribersFromCachedSubscriptions()
 
         let hostId = localHostId
@@ -2786,7 +3022,11 @@ final class AudioMixerCoordinator: ObservableObject {
         }
         pumpBox.remoteMicRing = remoteMicAttachment?.ring
         pumpBox.localReceivesMic = localReceivesMic
+        if bypass == true {
+            pumpBox.lastActiveCodec = "idle"
+        }
         pumpBox.lock.unlock()
+        pumpBox.signalWake()
     }
 
     private func scheduleAsyncHalReconcile(
@@ -2800,6 +3040,7 @@ final class AudioMixerCoordinator: ObservableObject {
         let executor = halExecutor
         let registry = halSinkRegistry
         let rustRt = rustRuntime
+        let wakePumpBox = pumpBox
         let savedOffsetsByGlobalId = Dictionary(
             uniqueKeysWithValues: plan.desiredSinks.map { ($0.globalId, userAcousticOffsetMs(for: $0.globalId)) }
         )
@@ -2831,8 +3072,10 @@ final class AudioMixerCoordinator: ObservableObject {
                     do {
                         if !tap.isRunning {
                             try tap.start(suppressNativeDirectOutput: plan.suppressNativeDirectOut)
+                            wakePumpBox.signalWake()
                         } else if tap.suppressNativeDirectOutput != plan.suppressNativeDirectOut {
                             try tap.setSuppressNativeDirectOutput(plan.suppressNativeDirectOut)
+                            wakePumpBox.signalWake()
                         }
                         if !isCurrent() {
                             AudioDiagnosticsLog.info("discarding stale processTap start gen=\(gen)")
@@ -3499,9 +3742,15 @@ final class AudioMixerCoordinator: ObservableObject {
             )
         }
 
+        let peerConnected = (peerLink?.isConnected == true)
         let isLocalMic = (micDesc.hostId == hostId)
-        let remoteWantsMic = peerSubscriptionByHostId.values.contains { $0.wantActiveMic }
-        let needMicCapture = isLocalMic && !micMuted && (remoteWantsMic || (localReceivesMic && bridgeAvailable))
+        let remoteWantsMic = peerConnected && peerSubscriptionByHostId.values.contains { $0.wantActiveMic }
+        let needMicCapture: Bool
+        if !peerConnected && !localReceivesMic {
+            needMicCapture = false
+        } else {
+            needMicCapture = isLocalMic && !micMuted && (remoteWantsMic || (localReceivesMic && bridgeAvailable))
+        }
 
         let localMicEp = isLocalMic
             ? localEndpointsRaw.first(where: { $0.deviceUid == micDesc.platformUid && $0.isInput })
@@ -3586,6 +3835,7 @@ final class AudioMixerCoordinator: ObservableObject {
     private func detachAudioPumpThreadForAsyncStop() -> Thread? {
         pumpBox.stopFlag.pointee = 1
         OSMemoryBarrier()
+        pumpBox.signalWake()
         let thread = pumpThread
         pumpThread = nil
         return thread
@@ -3615,6 +3865,14 @@ final class AudioMixerCoordinator: ObservableObject {
         var remoteMicMonoBuf = [Float](repeating: 0.0, count: micChunkFrames)
         let silenceMonoBuf = [Float](repeating: 0.0, count: micChunkFrames)
 
+        var timebase = mach_timebase_info_data_t()
+        let tbStatus = mach_timebase_info(&timebase)
+        let tbNumer: UInt64 = (tbStatus == KERN_SUCCESS && timebase.numer > 0) ? UInt64(timebase.numer) : 1
+        let tbDenom: UInt64 = (tbStatus == KERN_SUCCESS && timebase.denom > 0) ? UInt64(timebase.denom) : 1
+        // 5ms frame cadence in Mach absolute ticks: 5_000_000 ns * denom / numer
+        let framePeriodTicks: UInt64 = max(1, (5_000_000 &* tbDenom) / tbNumer)
+        var nextDeadlineTicks: UInt64 = 0
+
         while true {
             OSMemoryBarrier()
             if box.stopFlag.pointee != 0 { break }
@@ -3639,6 +3897,12 @@ final class AudioMixerCoordinator: ObservableObject {
                     if let datagrams = try? rt.pumpSystemDatagrams(localRenderSlotMask: rustLocalRenderSlotMask,
                         scratch: &mda2ScratchBuf, lengths: &packetLengths), !datagrams.isEmpty {
                         didWork = true
+                        if let firstPkt = datagrams.first, firstPkt.count >= 40 {
+                            let codecLabel = ((firstPkt[4] & 0x03) == 1) ? "opus" : "pcm16"
+                            box.lock.lock()
+                            box.lastActiveCodec = codecLabel
+                            box.lock.unlock()
+                        }
                         _ = udpEngine.sendSystemMda2Datagrams(datagrams)
                         let needsLegacy = udpEngine.needsLegacySystemAudio
                         // Decode PCM16 payload for legacy MDA1 peers and/or cross-host AEC3 reference
@@ -3666,6 +3930,9 @@ final class AudioMixerCoordinator: ObservableObject {
                 if read == frameSamples {
                     didWork = true
                     readLocalTapFrame = true
+                    box.lock.lock()
+                    box.lastActiveCodec = "pcm16"
+                    box.lock.unlock()
                     _ = udpEngine.sendSystemAudioFrame(interleavedStereo240: stereoBuf)
                     for ring in localHostFeedRings {
                         _ = ring.write(interleavedSamples: stereoBuf)
@@ -3762,7 +4029,20 @@ final class AudioMixerCoordinator: ObservableObject {
             }
 
             if !didWork {
-                usleep(2_000)
+                let hasRealtimeHalSource = processTapCapture.isRunning || (aecOn && !sinks.isEmpty)
+                if !hasRealtimeHalSource {
+                    // 待机无本地实时采集/无活跃路由（或仅由 UDP 回调唤醒的远端流）时挂起条件变量（0 Hz 唤醒）
+                    nextDeadlineTicks = 0
+                    box.waitForWorkOrStop()
+                } else {
+                    // 存在活跃实时采集/AEC 参考流时，使用 mach_wait_until 对齐精确 5ms 帧节拍
+                    let nowTicks = mach_absolute_time()
+                    if nextDeadlineTicks == 0 || nextDeadlineTicks <= nowTicks {
+                        nextDeadlineTicks = nowTicks &+ framePeriodTicks
+                    }
+                    mach_wait_until(nextDeadlineTicks)
+                    nextDeadlineTicks &+= framePeriodTicks
+                }
             }
         }
     }

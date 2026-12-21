@@ -1289,6 +1289,8 @@ private struct MicCaptureIoContext {
     var monoScratch: UnsafeMutablePointer<Float>
     var ringBufferRef: Unmanaged<LockFreeAudioRingBuffer>
     var rustCaptureBox: UnsafeMutablePointer<RustRtCaptureBox>
+    var wakeWriteFd: Int32
+    var consumerSleeping: Int32
     var captureSampleRateHz: Double
     var inputHwLatencyUs: Int64
     var latestBlockEndMonoUs: Int64
@@ -1375,6 +1377,13 @@ private func micCaptureInputCallback(
         let blockDurUs = Int64((Double(written) * 1_000_000.0 / rate).rounded())
         ctx.pointee.latestBlockEndMonoUs = firstSampleMonoUs &+ blockDurUs
         OSMemoryBarrier()
+        if ctx.pointee.consumerSleeping != 0 {
+            let wfd = ctx.pointee.wakeWriteFd
+            if wfd >= 0 {
+                var wakeByte: UInt8 = 1
+                _ = Darwin.write(wfd, &wakeByte, 1)
+            }
+        }
     }
     ctx.pointee.capturedFrames &+= UInt64(written)
     if written < frameCount {
@@ -1469,6 +1478,8 @@ public final class CoreAudioMicCaptureEngine {
     private let dspRunningFlag: UnsafeMutablePointer<Int32>
     private let gainTargetBits: UnsafeMutablePointer<UInt32>
     private let globalMuteFlag: UnsafeMutablePointer<Int32>
+    private var wakeReadFd: Int32 = -1
+    private var wakeWriteFd: Int32 = -1
 
     private var gainRamp = LinearGainRamp(initialGain: 0.7)
     private var softLimiter = SoftKneeLimiter(sampleRate: CoreAudioMicCaptureEngine.sampleRate)
@@ -1581,6 +1592,18 @@ public final class CoreAudioMicCaptureEngine {
         self.rustCaptureBoxPtr = UnsafeMutablePointer<RustRtCaptureBox>.allocate(capacity: 1)
         self.rustCaptureBoxPtr.initialize(to: RustRtCaptureBox(enabled: 0, isMic: 1, captureRing: nil))
 
+        var pipeFds: [Int32] = [-1, -1]
+        if Darwin.pipe(&pipeFds) == 0 {
+            for fd in pipeFds {
+                let fl = Darwin.fcntl(fd, F_GETFL, 0)
+                if fl >= 0 { _ = Darwin.fcntl(fd, F_SETFL, fl | O_NONBLOCK) }
+                let fdFlags = Darwin.fcntl(fd, F_GETFD, 0)
+                if fdFlags >= 0 { _ = Darwin.fcntl(fd, F_SETFD, fdFlags | FD_CLOEXEC) }
+            }
+            self.wakeReadFd = pipeFds[0]
+            self.wakeWriteFd = pipeFds[1]
+        }
+
         self.ioContextPtr = UnsafeMutablePointer<MicCaptureIoContext>.allocate(capacity: 1)
         self.ioContextPtr.initialize(to: MicCaptureIoContext(
             active: 0,
@@ -1592,6 +1615,8 @@ public final class CoreAudioMicCaptureEngine {
             monoScratch: self.monoScratch,
             ringBufferRef: Unmanaged.passUnretained(self.rawCaptureRingBuffer),
             rustCaptureBox: self.rustCaptureBoxPtr,
+            wakeWriteFd: self.wakeWriteFd,
+            consumerSleeping: 0,
             captureSampleRateHz: Self.sampleRate,
             inputHwLatencyUs: 0,
             latestBlockEndMonoUs: 0,
@@ -1613,6 +1638,16 @@ public final class CoreAudioMicCaptureEngine {
 
     deinit {
         stop()
+        ioContextPtr.pointee.wakeWriteFd = -1
+        OSMemoryBarrier()
+        if wakeReadFd >= 0 {
+            Darwin.close(wakeReadFd)
+            wakeReadFd = -1
+        }
+        if wakeWriteFd >= 0 {
+            Darwin.close(wakeWriteFd)
+            wakeWriteFd = -1
+        }
         ioContextPtr.deinitialize(count: 1)
         ioContextPtr.deallocate()
         rustCaptureBoxPtr.deinitialize(count: 1)
@@ -2039,6 +2074,11 @@ public final class CoreAudioMicCaptureEngine {
         initialRearmAttempts: Int
     ) {
         stopDspConsumerThreadLocked()
+        if wakeReadFd >= 0 {
+            var stale = [UInt8](repeating: 0, count: 64)
+            while Darwin.read(wakeReadFd, &stale, stale.count) > 0 {}
+        }
+        ioContextPtr.pointee.consumerSleeping = 0
         dspRunningFlag.pointee = 1
         OSMemoryBarrier()
 
@@ -2050,6 +2090,7 @@ public final class CoreAudioMicCaptureEngine {
         OSMemoryBarrier()
         let needsResample = abs(effectiveCapRate - Self.sampleRate) > 1.0
         let resampleStep = effectiveCapRate / Self.sampleRate
+        let wakeFd = wakeReadFd
 
         let thread = Thread { [weak self] in
             guard let self else { return }
@@ -2058,11 +2099,18 @@ public final class CoreAudioMicCaptureEngine {
             let resampleInCapacity = 4096
             let resampleInBuf = UnsafeMutablePointer<Float>.allocate(capacity: resampleInCapacity)
             resampleInBuf.initialize(repeating: 0.0, count: resampleInCapacity)
+            let wakeDrainCapacity = 64
+            let wakeDrainBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: wakeDrainCapacity)
+            wakeDrainBuf.initialize(repeating: 0, count: wakeDrainCapacity)
             defer {
+                self.ioContextPtr.pointee.consumerSleeping = 0
+                OSMemoryBarrier()
                 frameBuf.deinitialize(count: Self.dspFrameSamples)
                 frameBuf.deallocate()
                 resampleInBuf.deinitialize(count: resampleInCapacity)
                 resampleInBuf.deallocate()
+                wakeDrainBuf.deinitialize(count: wakeDrainCapacity)
+                wakeDrainBuf.deallocate()
             }
 
             var bufferedCount = 0
@@ -2192,8 +2240,40 @@ public final class CoreAudioMicCaptureEngine {
                     self.stateLock.unlock()
                     handler?(UnsafePointer(frameBuf), Self.dspFrameSamples)
                 } else {
-                    // Sleep 2ms between polls to stay well below 10ms frame cadence with minimal CPU
-                    usleep(2_000)
+                    // Event-driven wait on wake pipe (zero busy-wait wakeups; RT callback writes 1 byte on frame arrival)
+                    if wakeFd >= 0 {
+                        self.ioContextPtr.pointee.consumerSleeping = 1
+                        OSMemoryBarrier()
+                        if self.dspRunningFlag.pointee == 0 {
+                            self.ioContextPtr.pointee.consumerSleeping = 0
+                            OSMemoryBarrier()
+                            break
+                        }
+                        let hasNewSamples = needsResample
+                            ? (self.rawCaptureRingBuffer.availableToReadFrames > 0)
+                            : (self.rawCaptureRingBuffer.availableToReadFrames >= Self.dspFrameSamples)
+                        if hasNewSamples {
+                            self.ioContextPtr.pointee.consumerSleeping = 0
+                            OSMemoryBarrier()
+                            continue
+                        }
+                        var wakePfd = pollfd(fd: wakeFd, events: Int16(POLLIN), revents: 0)
+                        let pollRc = Darwin.poll(&wakePfd, 1, -1)
+                        self.ioContextPtr.pointee.consumerSleeping = 0
+                        OSMemoryBarrier()
+                        if pollRc < 0 && errno != EINTR {
+                            break
+                        }
+                        if (wakePfd.revents & Int16(POLLNVAL | POLLERR | POLLHUP)) != 0 {
+                            break
+                        }
+                        if (wakePfd.revents & Int16(POLLIN)) != 0 {
+                            while Darwin.read(wakeFd, wakeDrainBuf, wakeDrainCapacity) > 0 {}
+                        }
+                    } else {
+                        // Pipe creation fallback (unreachable under normal fd limits)
+                        usleep(10_000)
+                    }
                 }
             }
         }
@@ -2206,6 +2286,10 @@ public final class CoreAudioMicCaptureEngine {
     private func stopDspConsumerThreadLocked() {
         dspRunningFlag.pointee = 0
         OSMemoryBarrier()
+        if wakeWriteFd >= 0 {
+            var wakeByte: UInt8 = 1
+            _ = Darwin.write(wakeWriteFd, &wakeByte, 1)
+        }
         if let thread = dspThread {
             let deadline = Date().addingTimeInterval(0.3)
             while !thread.isFinished && Date() < deadline {
