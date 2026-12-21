@@ -7,7 +7,9 @@ param(
     [ValidateSet("Debug", "Release")]
     [string]$Configuration = "Release",
     [ValidateSet("x64")]
-    [string]$Platform = "x64"
+    [string]$Platform = "x64",
+    [ValidatePattern('^10[.]0[.][0-9]+[.]0$')]
+    [string]$SdkVersion
 )
 
 $ErrorActionPreference = "Stop"
@@ -146,7 +148,9 @@ foreach ($envName in @('LIB', 'LIBPATH')) {
 
 # MiDisplayGitSha.h 统一由 MonitorSwitch.vcxproj 的 GenerateGitShaHeader Target (WriteOnlyWhenDifferent) 按需生成，避免重复写入
 Write-Host "MSBuild: $msbuild (git=$gitSha)"
-& $msbuild $project /restore /m /nologo "/p:Configuration=$Configuration" "/p:Platform=$Platform" "/p:MiDisplayGitSha=$gitSha" /v:minimal
+$sdkArgs = @()
+if ($SdkVersion) { $sdkArgs += "/p:WindowsTargetPlatformVersion=$SdkVersion" }
+& $msbuild $project @sdkArgs /restore /m /nologo "/p:Configuration=$Configuration" "/p:Platform=$Platform" "/p:MiDisplayGitSha=$gitSha" /v:minimal
 if ($LASTEXITCODE -ne 0) {
     throw "构建失败，退出码 $LASTEXITCODE"
 }
@@ -157,7 +161,7 @@ if (-not (Test-Path $exe)) {
 }
 
 Write-Host "MSBuild (InputService): $serviceProject"
-& $msbuild $serviceProject /m /nologo "/p:Configuration=$Configuration" "/p:Platform=$Platform" /v:minimal
+& $msbuild $serviceProject @sdkArgs /m /nologo "/p:Configuration=$Configuration" "/p:Platform=$Platform" /v:minimal
 if ($LASTEXITCODE -ne 0) {
     throw "MiDisplayInputService 构建失败，退出码 $LASTEXITCODE"
 }
