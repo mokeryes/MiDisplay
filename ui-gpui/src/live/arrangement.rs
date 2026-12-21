@@ -38,6 +38,21 @@ pub(super) struct Motion {
 fn pack(dx: i32, dy: i32) -> u32 {
     ((dx.clamp(-32767, 32767) as u16 as u32) << 16) | dy.clamp(-32767, 32767) as u16 as u32
 }
+impl Layout {
+    pub(super) fn valid(&self) -> bool {
+        let mut ids = HashSet::new();
+        self.tiles.len() <= 32
+            && self.tiles.iter().all(|t| {
+                t.id > 0
+                    && ids.insert(t.id)
+                    && t.host <= 1
+                    && t.x.unsigned_abs() <= 1_000_000
+                    && t.y.unsigned_abs() <= 1_000_000
+                    && (1..=100_000).contains(&t.w)
+                    && (1..=100_000).contains(&t.h)
+            })
+    }
+}
 impl State {
     pub(super) fn motion(&mut self, drag: Drag) -> Option<(u32, &'static str, u32)> {
         let l = self.snapshot.layout.as_ref()?;
@@ -73,16 +88,16 @@ fn op(name: &'static str) -> Action {
     Device(Op::Setting(0, name, 0))
 }
 impl Kit {
-    pub(crate) fn physical_layout(&self) -> Option<Div> {
+    pub(crate) fn physical_layout(&self, width: f32) -> Option<Div> {
         with(|s| {
             s.snapshot
                 .layout
                 .as_ref()
-                .map(|l| self.arrangement(l, s.motion))
+                .map(|l| self.arrangement(l, s.motion, width))
         })
         .flatten()
     }
-    fn arrangement(&self, l: &Layout, drag: Option<Motion>) -> Div {
+    fn arrangement(&self, l: &Layout, drag: Option<Motion>, width: f32) -> Div {
         let mut head = row()
             .h(px(32.))
             .gap(px(8.))
@@ -100,13 +115,31 @@ impl Kit {
         } else {
             head = head
                 .child(
-                    self.pill("撤销", op("layout.undo"), "reset")
-                        .when(!l.undo, |d| d.opacity(0.36)),
+                    self.pill(
+                        "撤销",
+                        if l.undo {
+                            op("layout.undo")
+                        } else {
+                            Device(Op::Sync)
+                        },
+                        "reset",
+                    )
+                    .when(!l.undo, |d| d.opacity(0.36)),
                 )
                 .child(self.pill("识别屏幕", op("layout.identify"), "monitor"))
                 .child(
-                    self.btn("start", op("layout.start"), "", "校准屏幕", true)
-                        .when(!l.available, |d| d.opacity(0.36)),
+                    self.btn(
+                        "start",
+                        if l.available {
+                            op("layout.start")
+                        } else {
+                            Device(Op::Sync)
+                        },
+                        "",
+                        "校准屏幕",
+                        true,
+                    )
+                    .when(!l.available, |d| d.opacity(0.36)),
                 )
         }
         let minx = l.tiles.iter().map(|t| t.x).min().unwrap_or(0);
@@ -126,7 +159,7 @@ impl Kit {
             .unwrap_or(1)
             .max(1) as f32;
         let zoom = self.m.zoom;
-        let scale = (714. / w).min(420. / h) * zoom as f32 / 100.;
+        let scale = ((width - 90.) / w).min(420. / h) * zoom as f32 / 100.;
         let point = move |p: Point<Pixels>| {
             (
                 (f32::from(p.x) / scale).round() as i32,
@@ -155,15 +188,15 @@ impl Kit {
             });
         let mut dots = String::new();
         for y in 0..32 {
-            for x in 0..51 {
+            for x in 0..(width / 16.).ceil() as i32 {
                 dots.push_str(&format!("M{} {}h1", 8 + 16 * x, 8 + 16 * y))
             }
         }
-        stage=stage.child(svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="804" height="505"><path d="{dots}" stroke="white"/></svg>"#).as_bytes()).text_color(self.sub.opacity(0.3)).absolute().size_full());
+        stage=stage.child(svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="505"><path d="{dots}" stroke="white"/></svg>"#).as_bytes()).text_color(self.sub.opacity(0.3)).absolute().size_full());
         let mut tiles = Vec::new();
         for t in &l.tiles {
             let d = drag.filter(|d| d.key == t.id).unwrap_or_default();
-            let x = ((t.x + d.dx - minx) as f32 - w / 2.) * scale + 402.;
+            let x = ((t.x + d.dx - minx) as f32 - w / 2.) * scale + width / 2.;
             let y = ((t.y + d.dy - miny) as f32 - h / 2.) * scale + 252.5;
             tiles.push((t, x, y, t.w as f32 * scale, t.h as f32 * scale));
         }
@@ -177,9 +210,9 @@ impl Kit {
                     .items_center()
                     .justify_center()
                     .gap(px(2.))
-                    .left(relative(x / 804.))
+                    .left(relative(x / width))
                     .top(px(y))
-                    .w(relative(w / 804.))
+                    .w(relative(w / width))
                     .h(px(h))
                     .overflow_hidden()
                     .bg(self.face)
@@ -209,18 +242,63 @@ impl Kit {
                     .shadow(vec![shade(0., 8., 0x34d399aa)]);
                 if (x + w - a).abs() < 1. && dy > 5. {
                     stage = stage.child(
-                        seam.left(relative(a / 804.))
+                        seam.left(relative(a / width))
                             .top(px(top))
                             .w(px(3.))
                             .h(px(dy)),
                     )
                 } else if (y + h - b).abs() < 1. && dx > 5. {
                     stage = stage.child(
-                        seam.left(relative(left / 804.))
+                        seam.left(relative(left / width))
                             .top(px(b))
-                            .w(relative(dx / 804.))
+                            .w(relative(dx / width))
                             .h(px(3.)),
                     )
+                }
+            }
+        }
+        if let Some(d) = drag
+            && let Some(&(_, x, y, w, h)) = tiles.iter().find(|(t, ..)| t.id == d.key)
+        {
+            for &(other, a, b, c, e) in &tiles {
+                if other.id == d.key {
+                    continue;
+                }
+                for (moving, fixed) in [
+                    (x, a),
+                    (x + w, a + c),
+                    (x + w, a),
+                    (x, a + c),
+                    (x + w / 2., a + c / 2.),
+                ] {
+                    if (moving - fixed).abs() < 12. * scale {
+                        stage = stage.child(
+                            div()
+                                .absolute()
+                                .left(px(fixed))
+                                .h_full()
+                                .w(px(1.))
+                                .bg(self.ink.opacity(0.4)),
+                        )
+                    }
+                }
+                for (moving, fixed) in [
+                    (y, b),
+                    (y + h, b + e),
+                    (y + h, b),
+                    (y, b + e),
+                    (y + h / 2., b + e / 2.),
+                ] {
+                    if (moving - fixed).abs() < 12. * scale {
+                        stage = stage.child(
+                            div()
+                                .absolute()
+                                .top(px(fixed))
+                                .w_full()
+                                .h(px(1.))
+                                .bg(self.ink.opacity(0.4)),
+                        )
+                    }
                 }
             }
         }
@@ -282,7 +360,49 @@ impl Kit {
 }
 #[cfg(test)]
 mod tests {
-    use super::pack;
+    use super::{Drag, Layout, State, pack};
+    fn session() -> State {
+        let mut s = State::default();
+        s.snapshot.layout=Some(serde_json::from_str::<Layout>(r#"{"tiles":[{"id":7,"name":"外接","host":1,"x":-600,"y":30,"w":600,"h":338}],"warp":true,"recommended":false,"active":false,"initiator":false,"available":false,"undo":false}"#).unwrap());
+        s
+    }
+    #[test]
+    fn layout_drag_submits_once_and_only_on_release() {
+        let mut s = session();
+        assert!(s.motion(Drag::Start(7, 15, 45)).is_none());
+        assert!(s.motion(Drag::Move(22, 33)).is_none());
+        assert_eq!(s.motion(Drag::Drop), Some((7, "layout.move", pack(7, -12))));
+        assert!(s.motion(Drag::Drop).is_none());
+    }
+    #[test]
+    fn layout_drop_after_hotplug_or_cancel_never_submits() {
+        let mut s = session();
+        for i in 0..3 {
+            s.motion(Drag::Start(7, 0, 0));
+            s.motion(Drag::Move(8, 20));
+            if i == 0 {
+                s.motion(Drag::Cancel);
+            } else if i == 1 {
+                s.snapshot.layout.as_mut().unwrap().tiles[0].id = 12;
+            } else {
+                let l = s.snapshot.layout.as_mut().unwrap();
+                l.tiles[0].id = 7;
+                l.active = true;
+            }
+            assert!(s.motion(Drag::Drop).is_none());
+        }
+    }
+    #[test]
+    fn layout_bounds_are_checked_before_geometry_math() {
+        let s = session();
+        let mut l = s.snapshot.layout.unwrap();
+        assert!(l.valid());
+        l.tiles[0].x = i32::MIN;
+        assert!(!l.valid());
+        l.tiles[0].x = 0;
+        l.tiles[0].h = 0;
+        assert!(!l.valid());
+    }
     #[test]
     fn signed_offsets_roundtrip() {
         for (x, y) in [(-123, 456), (123, -456), (-100, -100)] {

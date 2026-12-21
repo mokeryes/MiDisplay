@@ -18,6 +18,8 @@ pub(super) struct Banner {
     pub title: String,
     pub detail: String,
     pub page: usize,
+    #[serde(default)]
+    pub screen: u32,
 }
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

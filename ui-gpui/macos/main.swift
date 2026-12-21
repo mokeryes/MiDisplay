@@ -4,7 +4,7 @@ import AppKit
 let start = DispatchTime.now().uptimeNanoseconds
 func log(_ text: String) {
   FileHandle.standardError.write(
-    Data("\(g3 ? "G8" : "G2") \((DispatchTime.now().uptimeNanoseconds-start)/1000)us \(text)\n".utf8))
+    Data("\(g3 ? "G9" : "G2") \((DispatchTime.now().uptimeNanoseconds-start)/1000)us \(text)\n".utf8))
 }
 func send(_ command: UInt32, _ argument: UInt32 = 0) {
   if !md_request(command, argument) { log("rejected \(command)") }
@@ -13,7 +13,11 @@ func later(_ delay: Double, _ f: @escaping () -> Void) {
   DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: f)
 }
 #if GPUI_G3
-let mode = "--showcase"
+let mode: String = {
+  let profile = ProcessInfo.processInfo.environment["MIDISPLAY_PROFILE"] ?? ""
+  return ["cold","bench","cycles","idle"].contains(profile) ? "--" + profile : "--showcase"
+}()
+let bootKey = "gpui.arm64.unfinishedLaunch"
 let g3 = true
 @MainActor var hardware: DisplaySession?
 #else
@@ -34,6 +38,24 @@ final class GPUIHost: NSObject {
   weak var panel: NSWindow?
   weak var center: NSWindow?
   weak var hud: NSWindow?
+  weak var noticeWindow:NSWindow?
+  func placeNotice(){
+    guard let win=noticeWindow,let screen=win.screen ?? NSScreen.main else{return}
+    let safe=screen.visibleFrame
+    var x=safe.maxX-win.frame.width
+    var y=safe.maxY-win.frame.height
+    if let panel, panel.isVisible,panel.screen==screen, panel.frame.intersects(NSRect(x:x,y:y,width:win.frame.width,height:win.frame.height)){
+      if panel.frame.minX>=safe.minX+win.frame.width{x=panel.frame.minX-win.frame.width}
+      else{y=max(safe.minY,panel.frame.minY-win.frame.height)}
+    }
+    win.setFrameOrigin(NSPoint(x:x,y:y))
+  }
+  func retireNotice(_ token:Int){
+    guard token==noticeToken,let win=noticeWindow,win.isVisible else{return}
+    if win.isKeyWindow || win.frame.insetBy(dx:38,dy:38).contains(NSEvent.mouseLocation) {
+      later(0.5){[weak self] in self?.retireNotice(token)}
+    }else{send(17)}
+  }
   weak var firstRuler: NSWindow?
   var dragObserved = false
   let owned = NSHashTable<NSWindow>.weakObjects()
@@ -62,10 +84,10 @@ final class GPUIHost: NSObject {
     let names = ["display", "arrow.down.circle", "pause.circle", "arrow.left.and.right", "lock"]
     let i = Int(value)
     guard states.indices.contains(i), let b = status?.button else { return }
-    b.title = g3 ? " G8" : " G2"
+    b.title = g3 ? " G9" : " G2"
     b.imagePosition = .imageLeft
     b.image = NSImage(systemSymbolName: names[i], accessibilityDescription: states[i])
-    b.toolTip = g3 ? "MiDisplay G8" : "MiDisplay G2 · 模拟设备 · " + states[i]
+    b.toolTip = g3 ? "MiDisplay G9" : "MiDisplay G2 · 模拟设备 · " + states[i]
   }
   func entry(_ label: String, _ selector: Selector, _ key: String = "", tag: Int = 0) -> NSMenuItem
   {
@@ -99,7 +121,7 @@ final class GPUIHost: NSObject {
     #endif
   }
   func contextMenu() -> NSMenu {
-    let menu = NSMenu(title: g3 ? "MiDisplay G8" : "MiDisplay G2")
+    let menu = NSMenu(title: g3 ? "MiDisplay G9" : "MiDisplay G2")
     menu.autoenablesItems = false
     menu.addItem(entry("快捷面板", #selector(toggle), "1"))
     menu.addItem(entry("控制中心", #selector(route(_:)), ","))
@@ -107,7 +129,7 @@ final class GPUIHost: NSObject {
     menu.addItem(entry("关于 MiDisplay", #selector(route(_:)), tag: 11))
     menu.addItem(.separator())
     menu.addItem(entry("返回已安装版本", #selector(fallback)))
-    menu.addItem(entry(g3 ? "退出 MiDisplay G8" : "退出 MiDisplay G2", #selector(quitPreview), "q"))
+    menu.addItem(entry(g3 ? "退出 MiDisplay G9" : "退出 MiDisplay G2", #selector(quitPreview), "q"))
     return menu
   }
   @objc func editAction(_ sender: NSMenuItem) {
@@ -423,9 +445,11 @@ final class GPUIHost: NSObject {
         if win.isMiniaturized { win.deminiaturize(nil) }
       }
     case 16:
+      noticeWindow=win
+      placeNotice()
       noticeToken += 1
       let token = noticeToken
-      later(4.8) { [weak self] in if self?.noticeToken == token { send(17) } }
+      later(4.8) { [weak self] in self?.retireNotice(token) }
     case 3:
       #if GPUI_G3
       MainActor.assumeIsolated {
@@ -461,6 +485,7 @@ final class GPUIHost: NSObject {
     if !automatic && (role == 2 || role == 1) {
       NSApp.activate(ignoringOtherApps: true)
       win.makeKeyAndOrderFront(nil)
+      if role==1 {placeNotice()}
     } else if mode != "--bench" && mode != "--cold" && mode != "--cycles" && mode != "--gallery" {
       win.orderFrontRegardless()
     }
@@ -495,6 +520,9 @@ final class GPUIHost: NSObject {
     if mode == "--showcase" && role == 2 && loops == 0 {
       loops += 1
       if CommandLine.arguments.contains("--listen") { send(12, 7); send(15) }
+      #if GPUI_G3
+      prefs.removeObject(forKey: bootKey)
+      #endif
       log("showcase ready")
     }
     if mode == "--exercise" {
@@ -565,7 +593,7 @@ final class GPUIHost: NSObject {
       if role == 2 { send(1) } else { capture() }
       return
     }
-    if mode == "--idle" {
+    if mode == "--idle" && role == 1 {
       send(7)
       later(0.25) { log("hidden begin") }
       later(601) {
@@ -574,12 +602,12 @@ final class GPUIHost: NSObject {
       }
       return
     }
-    if mode == "--cycles" {
+    if mode == "--cycles" && role == 1 {
       loops += 1
       send(7)
       return
     }
-    if mode == "--bench" || mode == "--cold" {
+    if role == 1 && (mode == "--bench" || mode == "--cold") {
       loops += 1
       if loops < (mode == "--cold" ? 1 : 100) {
         send(7)
@@ -750,6 +778,22 @@ if let identifier = Bundle.main.bundleIdentifier,
     .first(where: { $0.processIdentifier != getpid() && !$0.isTerminated }) {
     existing.activate(options: [.activateIgnoringOtherApps])
     exit(0)
+}
+if !automatic {
+  let defaults = UserDefaults.standard
+  let attempts = defaults.integer(forKey: bootKey)
+  let installed = URL(fileURLWithPath: "/Applications/MiDisplay.app")
+  if attempts >= 2, Bundle.main.bundleURL.standardizedFileURL != installed.standardizedFileURL,
+     FileManager.default.isExecutableFile(atPath: installed.appendingPathComponent("Contents/MacOS/MiDisplay").path) {
+    defaults.removeObject(forKey: bootKey)
+    log("safe startup after two interrupted launches")
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+    proc.arguments = ["-c","while kill -0 $1 2>/dev/null; do sleep .2; done; /usr/bin/open /Applications/MiDisplay.app","fallback",String(getpid())]
+    try proc.run()
+    exit(0)
+  }
+  defaults.set(attempts+1,forKey:bootKey)
 }
 #endif
 log("start \(mode)")

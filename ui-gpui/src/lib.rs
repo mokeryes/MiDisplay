@@ -583,7 +583,7 @@ pub extern "C" fn md_run(callback: Event) {
                             if role == CENTER {
                                 w.set_window_title(if live::enabled() {
                                     if cfg!(target_os = "macos") {
-                                        "MiDisplay · GPUI G8"
+                                        "MiDisplay · GPUI G9"
                                     } else {
                                         "MiDisplay · GPUI G3"
                                     }

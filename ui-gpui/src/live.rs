@@ -134,6 +134,7 @@ impl Snapshot {
         self.version == 1
             && self.generation != 0
             && self.session != 0
+            && self.layout.as_ref().is_none_or(arrangement::Layout::valid)
             && self.audio.as_ref().is_none_or(audio::Mixer::valid)
             && self.displays.len() <= 16
             && self.displays.iter().all(|s| {
@@ -152,7 +153,7 @@ impl Snapshot {
 /// data must be readable for len bytes during this call. No pointers are retained.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn md_live_snapshot(data: *const u8, len: usize) -> bool {
-    if data.is_null() || len == 0 || len > 131072 {
+    if data.is_null() || len == 0 || len > 524288 {
         return false;
     }
     let Ok(s) =
@@ -271,6 +272,9 @@ impl State {
         if let Ok(bytes) = serde_json::to_vec(&req) {
             callback(120, bytes.as_ptr() as usize, bytes.len() as u32);
         }
+        if req.op == "select" {
+            return;
+        }
         cx.spawn(async move |cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_secs(9))
@@ -332,20 +336,27 @@ impl State {
                     .filter(|s| s.attached(h != LOCAL))
                     .max_by_key(|s| (s.key == self.selected, !s.off))
                 {
-                    self.selected = s.key;
+                    let key = s.key;
                     self.remote = h != LOCAL;
+                    if self.snapshot.preferences.is_some() {
+                        self.command(Op::Select(key), callback, cx, model);
+                    } else {
+                        self.selected = key;
+                    }
                     self.error = "";
                 }
                 return;
             }
             Op::Select(k) => {
                 if let Some(s) = self.screen(k) {
-                    #[cfg(target_os = "windows")]
-                    let builtin = s.builtin;
+                    let sync_target = if cfg!(target_os = "windows") {
+                        !s.builtin
+                    } else {
+                        self.snapshot.preferences.is_some() && s.physical()
+                    };
                     self.remote &= s.attached(true);
                     self.selected = k;
-                    #[cfg(target_os = "windows")]
-                    if !builtin {
+                    if sync_target {
                         self.seq += 1;
                         self.send(
                             Request {

@@ -5,7 +5,7 @@ extension DisplaySession {
     let label: String, value: Int, volume: Bool, muted: Bool
   }
   struct Banner: Encodable, Equatable {
-    let kind: Int, title: String, detail: String, page: Int
+    let kind: Int, title: String, detail: String, page: Int, screen: UInt32
   }
   struct Preferences: Encodable, Equatable {
     let login: Bool, dock: Bool, brightness: Bool, debug: Bool, hud: Bool, files: Bool,
@@ -22,7 +22,7 @@ extension DisplaySession {
   func presentLevel(
     _ label: String, _ value: Int, _ volume: Bool, _ muted: Bool, _ screen: CGDirectDisplayID?
   ) {
-    guard state.showMonitorVolumeOsd else { return }
+    guard !state.screenCalibration.isActive, !locked, state.showMonitorVolumeOsd else { return }
     displayPreview(label, value, volume, muted, screen)
   }
   func displayPreview(
@@ -39,11 +39,21 @@ extension DisplaySession {
     level = nil
     publish()
   }
-  func notify(_ kind: Int, _ title: String, _ detail: String, page: Int) {
-    guard !stopped, (kind != 0 || preference("files")) && (kind != 1 || preference("devices"))
+  func notify(_ kind: Int, _ title: String, _ detail: String, page: Int, screen: UInt32 = 0) {
+    guard !locked, !stopped,
+      (kind != 0 || preference("files")) && (kind != 1 || preference("devices"))
     else { return }
-    banner = Banner(
-      kind: kind, title: String(title.prefix(96)), detail: String(detail.prefix(128)), page: page)
+    let next = Banner(
+      kind: kind, title: String(title.unicodeScalars.prefix(96)),
+      detail: String(detail.unicodeScalars.prefix(128)), page: page, screen: screen)
+    if state.screenCalibration.isActive {
+      deferredNotice = next
+      return
+    }
+    let now = ProcessInfo.processInfo.systemUptime
+    if banner == next && now - noticeTime < 1.0 { return }
+    banner = next
+    noticeTime = now
     publish(force: true)
     send(16)
   }

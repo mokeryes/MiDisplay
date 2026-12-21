@@ -17,15 +17,18 @@ import Combine
   struct Snapshot: Encodable {
     let version = 1
     let session: UInt32, generation: UInt32, displays: [Screen], overflow: Bool
-    let ack: UInt64, result: String, collaboration: Collaboration, audio: Audio, layout: Arrangement, preferences: Preferences
+    let ack: UInt64, result: String, collaboration: Collaboration, audio: Audio,
+      layout: Arrangement, preferences: Preferences
   }
   struct Command: Decodable {
     let version: Int, session: UInt32, generation: UInt32, key: UInt32, request: UInt64
     let op: String, value: UInt32
   }
   let state = AppState()
-  var toolTokens = [String:UInt32]()
-  var feedback = [UInt32:String]()
+  var peerHandles = [String: UInt32]()
+  var peerKeys = Set<String>()
+  var toolTokens = [String: UInt32]()
+  var feedback = [UInt32: String]()
   var toolTasks = Set<UInt32>()
   var profiles = [UInt32: UUID]()
   var bindings = [UInt32: UUID]()
@@ -84,6 +87,10 @@ import Combine
   var lastPreferences: Preferences?
   var level: Level?
   var banner: Banner?
+  var deferredNotice: Banner?
+  var noticeTime: TimeInterval = 0
+  var locked = false
+  var lockObservers = [NSObjectProtocol]()
   var lastAudio: Audio?
   var lastCollaboration: Collaboration?
   var clips = [Received]()
@@ -95,6 +102,26 @@ import Combine
 
   func start() {
     bindCollaboration()
+    for name in ["com.apple.screenIsLocked", "com.apple.screenIsUnlocked"] {
+      let token = DistributedNotificationCenter.default().addObserver(
+        forName: Notification.Name(name), object: nil, queue: .main
+      ) { [weak self] _ in
+        MainActor.assumeIsolated {
+          guard let self else { return }
+          self.locked = name.hasSuffix("Locked")
+          if self.locked {
+            self.banner = nil
+            self.level = nil
+            self.deferredNotice = nil
+            send(17)
+            send(8)
+            send(7)
+          }
+          self.schedule()
+        }
+      }
+      lockObservers.append(token)
+    }
     for sig in [SIGINT, SIGTERM, SIGHUP] {
       signal(sig, SIG_IGN)
       let channel = DispatchSource.makeSignalSource(signal: sig, queue: .main)
@@ -200,9 +227,9 @@ import Combine
       mmW: Int(d.widthMm.rounded()), mmH: Int(d.heightMm.rounded()), channel: channel, light: light,
       off: off,
       canOff: state.canDisableSystemDisplay(d.id), ports: mapped(ports, token), input: input,
-      writable: writable, detail: detail(d,key))
+      writable: writable, detail: detail(d, key))
   }
-  func publish(_ ack: UInt64 = 0, _ result: String = "", force: Bool = false) {
+  func publish(_ ack: UInt64 = 0, _ result: String = "", force: Bool = false, retry: Int = 0) {
     guard !stopped else { return }
     observe()
     let all = state.systemDisplays.filter {
@@ -236,11 +263,29 @@ import Combine
       profiles != newProfiles || bindings != newBindings || ids != map
       || last.map(\.key) != rows.map(\.key)
       || last.map { $0.ports.map(\.code) } != rows.map { $0.ports.map(\.code) }
+    peerKeys.removeAll(keepingCapacity: true)
     let peers = collaboration()
+    if peerHandles.count > peerKeys.count + 32 {
+      peerHandles = peerHandles.filter { peerKeys.contains($0.key) }
+    }
     let audio = audioSnapshot()
     let layout = arrangement()
-    let pref=preferences()
-    guard pref != lastPreferences || layout != lastLayout || audio != lastAudio || peers != lastCollaboration || force || topology || last != rows || ack != 0 || lastOverflow != overflow else { return }
+    if layout.active && lastLayout?.active != true {
+      send(7)
+      send(8)
+      send(17)
+    } else if !layout.active, let event = deferredNotice {
+      deferredNotice = nil
+      later(0) { [weak self] in
+        self?.notify(event.kind, event.title, event.detail, page: event.page, screen: event.screen)
+      }
+    }
+    let pref = preferences()
+    guard
+      pref != lastPreferences || layout != lastLayout || audio != lastAudio
+        || peers != lastCollaboration || force || topology || last != rows || ack != 0
+        || lastOverflow != overflow
+    else { return }
     if topology || generation == 0 {
       jobs.values.forEach { $0.cancel() }
       if ids != map || bindings != newBindings {
@@ -266,14 +311,17 @@ import Combine
     let sent = data.withUnsafeBytes { raw in
       md_live_snapshot(raw.bindMemory(to: UInt8.self).baseAddress, UInt(raw.count))
     }
-    if !sent && data.count <= 131072 {
+    if !sent && data.count <= 524288 && retry < 5 {
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) { [weak self] in
-        self?.publish(ack, result, force: true)
+        self?.publish(ack, result, force: true, retry: retry + 1)
       }
+    }
+    if !sent && (retry == 5 || data.count > 524288) {
+      log("snapshot delivery failed bytes=\(data.count)")
     }
     if topology || force || ack != 0 {
       log(
-        "G8 generation=\(generation) displays=\(rows.count) tiles=\(layout.tiles.count) outputs=\(audio.outputs.count) inputs=\(audio.inputs.count) channels=\(rows.map(\.channel)) levels=\(rows.map(\.light)) ack=\(ack) result=\(result)"
+        "G9 generation=\(generation) displays=\(rows.count) tiles=\(layout.tiles.count) outputs=\(audio.outputs.count) inputs=\(audio.inputs.count) channels=\(rows.map(\.channel)) levels=\(rows.map(\.light)) ack=\(ack) result=\(result)"
       )
     }
   }
@@ -438,13 +486,14 @@ import Combine
           }
         }
         self.publish(c.request, "unconfirmed")
-        self.notify(2, "信号源尚未确认", row.name + " · 请检查接口映射", page: 1)
+        self.notify(2, "信号源尚未确认", row.name + " · 请检查接口映射", page: 1, screen: c.key)
       }
     default: publish(c.request, "denied")
     }
   }
   func stop() {
     stopped = true
+    lockObservers.forEach { DistributedNotificationCenter.default().removeObserver($0) }
     endRecording()
     state.stopBleDiscovery()
     signals.forEach { $0.cancel() }

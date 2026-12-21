@@ -10,6 +10,7 @@ case "${1:---native}" in
       exit 0
     fi
     exec open -g "$app" ;;
-  --gpui) exec open "${0:A:h}/../../build/MiDisplay-G2.app" ;;
-  *) echo "usage: launch.sh [--native | --gpui]" >&2; exit 2 ;;
+  --gpui) exec open "${0:A:h}/../../build/g4/MiDisplay.app" ;;
+  --preview) exec open "${0:A:h}/../../build/MiDisplay-G2.app" ;;
+  *) echo "usage: launch.sh [--native | --gpui | --preview]" >&2; exit 2 ;;
 esac

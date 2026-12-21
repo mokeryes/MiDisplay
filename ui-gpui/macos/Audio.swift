@@ -74,6 +74,9 @@ extension DisplaySession {
       a.rescanVirtualMic()
       a.refreshDisplaysBinding()
       state.refreshVolumeKeyCapture()
+    case "audio.disconnect":
+      guard let out, !out.routedHostIds.isEmpty else { return false }
+      a.disconnectAllOutputRoutes(outputGlobalId: out.globalId)
     case "audio.master": a.toggleCollapsedMasterMute()
     case "audio.focus":
       if let out {

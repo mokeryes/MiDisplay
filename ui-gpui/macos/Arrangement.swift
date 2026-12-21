@@ -11,7 +11,14 @@ extension DisplaySession {
   func arrangement() -> Arrangement {
     let p = state.peerLink
     let cal = state.screenCalibration
-    let list = p.unifiedLayout?.displays ?? []
+    let incoming = p.unifiedLayout?.displays ?? []
+    let valid =
+      incoming.count <= 32
+      && incoming.allSatisfy {
+        abs($0.xMm) <= 1_000_000 && abs($0.yMm) <= 1_000_000
+          && (0...100_000).contains($0.widthMm) && (0...100_000).contains($0.heightMm)
+      }
+    let list = valid ? incoming : []
     if placements != list {
       placements = list
       tileIDs = list.map { _ in
@@ -32,7 +39,7 @@ extension DisplaySession {
     }
     return Arrangement(
       tiles: tiles, warp: state.localSeamWarpEnabled, recommended: state.isLocalSeamWarpRecommended,
-      active: cal.isActive, initiator: cal.isInitiator, available: cal.canStartCalibration,
+      active: cal.isActive, initiator: cal.isInitiator, available: valid && cal.canStartCalibration,
       undo: undoBefore != nil)
   }
   func routeLayout(_ c: Command) -> Bool {

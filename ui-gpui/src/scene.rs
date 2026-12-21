@@ -1,4 +1,6 @@
 use super::{kit::*, model::*, *};
+static TRACE: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var_os("MIDISPLAY_PROFILE").is_some());
 pub struct Surface {
     pub role: u32,
     pub index: usize,
@@ -6,6 +8,9 @@ pub struct Surface {
 }
 impl Render for Surface {
     fn render(&mut self, w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        if *TRACE {
+            eprintln!("profile render role={}", self.role);
+        }
         let k = Kit::new(self.model);
         let root = col()
             .font_family("Noto Sans SC")

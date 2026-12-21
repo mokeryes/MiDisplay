@@ -37,7 +37,14 @@ extension DisplaySession {
       historyOwner = owner
     }
   }
-  func peerID(_ token: String) -> UInt32 { choice("peer/" + token, "").id }
+  func peerID(_ token: String) -> UInt32 {
+    peerKeys.insert(token)
+    if let id = peerHandles[token] { return id }
+    let id = next
+    next += 1
+    peerHandles[token] = id
+    return id
+  }
   func collaboration() -> Collaboration {
     syncOwner()
     let p = state.peerLink
@@ -63,7 +70,9 @@ extension DisplaySession {
       model.active.append(
         row(
           "active/" + owner, a.peerHostName,
-          p.isConnected ? (p.linkDiagnostics.connectionMetadataLine ?? p.connectionStatusText) : p.connectionStatusText,
+          p.isConnected
+            ? (p.linkDiagnostics.connectionMetadataLine ?? p.connectionStatusText)
+            : p.connectionStatusText,
           p.isConnected ? ["disconnect"] : ["reconnect", "disconnect"], a.peerOs,
           p.isConnected ? (link == .wired ? "ethernet" : link == .wifi ? "wifi" : "unknown") : ""))
     }
@@ -128,7 +137,8 @@ extension DisplaySession {
       model.clipboard.append(
         PeerRow(
           id: clip.id, title: clip.text.map { String($0.unicodeScalars.prefix(96)) } ?? "图片",
-          detail: clip.time.formatted(date: .omitted, time: .shortened), host: -1, link: "",
+          detail: (p.pairedPeer?.peerHostName ?? "") + " · "
+            + clip.time.formatted(date: .omitted, time: .shortened), host: -1, link: "",
           actions: ["copy"]))
     }
     for t in c.transfers where t.phase.isTerminal && c.isEnabled {
@@ -151,6 +161,11 @@ extension DisplaySession {
       case .cancelled: info.append("已取消")
       }
       if t.isDropFallbackToDefault { info.insert(t.fallbackNoticePathSummary ?? "已回退到默认目录", at: 0) }
+      let started = Date(
+        timeIntervalSinceNow: t.startedAtUptime - ProcessInfo.processInfo.systemUptime)
+      info.append(
+        (p.pairedPeer?.peerHostName ?? "") + " · "
+          + started.formatted(date: .omitted, time: .shortened))
       var item = row(
         "file/" + t.transferId, t.displayTitleWithCount, info.joined(separator: " · "), actions)
       if t.phase.isOngoing { item.progress = t.percentageInt }

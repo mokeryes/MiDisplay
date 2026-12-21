@@ -1,4 +1,17 @@
-# MiDisplay GPUI G2
+# MiDisplay GPUI
+
+## G9 Mac 开发版
+
+仅供 Apple Silicon 实机验证。退出其他 MiDisplay 实例后再运行，操作会影响真实设备和偏好设置。构建前按下文安装工具链并准备稳定签名的 arm64 基线。
+
+```sh
+ui-gpui/macos/g4.sh
+ui-gpui/macos/launch.sh --gpui
+```
+
+开发包沿用 `build/g4/MiDisplay.app` 路径。退出后可用 `ui-gpui/macos/launch.sh --native` 返回已安装版本。见 [G9 验收记录](../docs/gpui/G9.md)。
+
+## G2 视觉样件
 
 独立技术样件。现装软件继续运行，G2 的退出按钮只结束样件。参阅 [G2 验收记录](../docs/gpui/G2.md)。
 
@@ -12,7 +25,7 @@ python3 docs/gpui/check.py
 TEST_ARCH=arm64 ./test.sh
 ARCHS=arm64 ./build.sh
 ui-gpui/macos/build.sh
-ui-gpui/macos/launch.sh --gpui
+ui-gpui/macos/launch.sh --preview
 ```
 
 菜单栏 G2 呼出和收起面板。可从面板打开控制中心、亮度浮层和标尺。手动标尺覆盖屏幕，可拖动验证定位，点击退出或等待 10 秒即可收起。退出样件后 `ui-gpui/macos/launch.sh --native` 选择已安装的 MiDisplay。默认路径也是原生应用。

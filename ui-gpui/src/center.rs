@@ -784,6 +784,32 @@ impl Kit {
                         "reset",
                     )),
             );
+            let mut editor = self.group("输出线路").child(
+                txt(
+                    format!(
+                        "{} 台正在使用 · {} 台在线",
+                        a.outputs.iter().filter(|o| o.bits != 0).count(),
+                        a.outputs.len()
+                    ),
+                    12.,
+                )
+                .text_color(self.sub),
+            );
+            for o in &a.outputs {
+                editor = editor.child(
+                    self.item(66., true)
+                        .child(self.line(&o.name, if o.bits == 0 { "未使用" } else { &o.hint }))
+                        .when(o.bits != 0, |r| {
+                            r.child(self.btn(
+                                &format!("disconnect-{}", o.id),
+                                Device(live::Op::Setting(o.id, "audio.disconnect", 0)),
+                                "",
+                                "断开全部",
+                                false,
+                            ))
+                        }),
+                );
+            }
             let master = self
                 .item(66., true)
                 .child(self.line(&a.master.name, &format!("{}%", a.master.volume)))
@@ -805,7 +831,8 @@ impl Kit {
                         .w(px(351.))
                         .gap(px(16.))
                         .child(devices.child(master))
-                        .child(settings),
+                        .child(settings)
+                        .child(editor),
                 );
         }
         let devices = self.group("音频设备").children((0..2).map(|i| {
@@ -846,8 +873,8 @@ impl Kit {
         }
         self.sheet().child(row().h(px(84.)).pl(px(8.)).child(art(5).size(px(34.))).child(bold("MiDisplay",20.))).child(txt("控制中心 · 内置主题预览",14.)).child(self.item(73.,false).child(self.line("模拟环境","2 台电脑、3 台外接显示器、2 块内置屏幕"))).child(div().text_size(px(12.)).text_color(self.sub).child("本页面不会操作真实设备或修改系统配置。主题、明暗模式与浮雕强度保存在当前预览，设备模拟数据会在重启后重置。剪贴板页的复制按钮会复制所选示例文本。"))
     }
-    fn layout(&self) -> Div {
-        if let Some(d) = self.physical_layout() {
+    fn layout(&self, width: f32) -> Div {
+        if let Some(d) = self.physical_layout((width - 306.).max(320.)) {
             return d;
         }
         let m = self.m;
@@ -988,6 +1015,10 @@ impl Kit {
             rgb(0x4e5662)
         };
         act("open-notice", Page(page))
+            .when_some(
+                banner.as_ref().map(|b| b.screen).filter(|id| *id != 0),
+                |d, id| d.on_click(move |_, _, _| dispatch(Device(live::Op::Select(id)))),
+            )
             .relative()
             .justify_start()
             .w(px(347.))
@@ -1608,7 +1639,7 @@ impl Kit {
         let body = match m.page {
             0 => self.overview(),
             1 => self.manage(),
-            2 => self.layout(),
+            2 => self.layout(width),
             3 => self.collaboration(),
             4 => self.kvm(),
             5 | 6 => self.records(m.page == 6),

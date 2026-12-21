@@ -211,10 +211,55 @@ impl Kit {
         )
     }
     pub(super) fn peer_keyboard(&self, c: &Peers) -> Div {
+        let active = c.connected();
+        let linked = active.is_some() && c.keyboard.first().and_then(|e| e.enabled) == Some(true);
+        let mut remote = self.m.screens[if active.is_some_and(|h| h.host == 1) {
+            4
+        } else {
+            3
+        }];
+        remote.off = active.is_none();
+        let diagram = row()
+            .h(px(255.))
+            .rounded(px(19.))
+            .bg(self.pad)
+            .my(px(18.))
+            .gap(px(44.))
+            .justify_center()
+            .child(
+                col()
+                    .gap(px(10.))
+                    .items_center()
+                    .child(self.monitor(remote, 202.))
+                    .child(
+                        txt(
+                            active.map_or("未连接", |e| e.title.as_str()).to_owned(),
+                            13.,
+                        )
+                        .max_w(px(220.))
+                        .truncate(),
+                    ),
+            )
+            .child(self.icon(if linked { "transfer" } else { "x" }, 32.))
+            .child(
+                col()
+                    .gap(px(10.))
+                    .items_center()
+                    .child(self.monitor(self.m.screens[4], 202.))
+                    .child(txt("本机", 13.)),
+            );
         col()
             .gap(px(16.))
             .child(
-                self.group("键鼠共享")
+                self.sheet()
+                    .child(
+                        row()
+                            .justify_between()
+                            .h(px(32.))
+                            .child(bold("跨设备控制", 17.))
+                            .child(self.jump(2, "排列与校准")),
+                    )
+                    .child(diagram)
                     .child(self.peer_rows(&c.keyboard, "", false)),
             )
             .child(

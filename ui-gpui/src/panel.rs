@@ -376,7 +376,10 @@ impl Kit {
             format!("{value}%")
         };
         if i < 2 && m.dial {
-            let on = m.routes[m.mic][m.endpoint] & (1 << i) != 0 && !muted;
+            let on = m.routes[m.mic][m.endpoint] & (1 << i) != 0
+                && !m.cut(m.endpoint + 2)
+                && m.raw(m.endpoint + 2) > 0
+                && (m.mic == 1 || (!muted && value > 0));
             let fg = if on { self.bg } else { self.ink };
             return button
                 .flex_1()
@@ -507,6 +510,8 @@ impl Kit {
         }
         let route = |i: usize, h: usize| {
             let on = m.routes[mic][i] & (1 << h) != 0;
+            let audible =
+                !m.cut(i + 2) && m.raw(i + 2) > 0 && (mic == 1 || (!m.cut(h) && m.raw(h) > 0));
             if mix.as_ref().is_some_and(|a| a.hosts[h].is_none()) {
                 return row()
                     .id(("offline", i * 2 + h))
@@ -526,18 +531,22 @@ impl Kit {
                 .shadow(self.shadow(on))
                 .relative()
                 .when(on, |d| {
-                    d.child(self.signal(self.bg))
-                        .when(!m.cut(i + 2) && !m.cut(h), |d| {
-                            d.child(
-                                div()
-                                    .absolute()
-                                    .right(px(9.))
-                                    .top(px(9.))
-                                    .size(px(5.))
-                                    .rounded_full()
-                                    .bg(rgb(0x16a57b)),
-                            )
-                        })
+                    d.when_else(
+                        audible,
+                        |d| d.child(self.signal(self.bg)),
+                        |d| d.child(self.icon("silent", 18.).text_color(self.bg)),
+                    )
+                    .when(audible, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .right(px(9.))
+                                .top(px(9.))
+                                .size(px(5.))
+                                .rounded_full()
+                                .bg(rgb(0x16a57b)),
+                        )
+                    })
                 })
                 .when(!on, |d| {
                     d.child(self.icon("plus", 16.).text_color(self.sub))
@@ -631,12 +640,17 @@ impl Kit {
                         })
                         .child(div().w(px(62.)).overflow_hidden().child({
                             let title = txt(names[i].to_owned(), 11.);
-                            if names[i].chars().count() > 10 && !m.on(12) {
+                            let extra = names[i]
+                                .chars()
+                                .map(|c| if c.is_ascii() { 6.4 } else { 11. })
+                                .sum::<f32>()
+                                - 60.;
+                            if extra > 0. && !m.on(12) {
                                 title
                                     .with_animation(
                                         "endpoint-ticker",
                                         Animation::new(std::time::Duration::from_secs(6)).repeat(),
-                                        |d, t| d.ml(px(-55. * (1. - (2. * t - 1.).abs()))),
+                                        move |d, t| d.ml(px(-extra * (1. - (2. * t - 1.).abs()))),
                                     )
                                     .into_any_element()
                             } else {

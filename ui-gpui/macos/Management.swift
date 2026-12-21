@@ -116,6 +116,16 @@ extension DisplaySession {
     let ext = id.flatMap { state.externalController(forDisplayId: $0) }
     var result = "ok"
     switch c.op {
+    case "select":
+      guard let id else { return true }
+      if let m {
+        state.selectPanelMonitor(.smart(m.id))
+      } else if let ext {
+        state.selectPanelMonitor(.external(ext.displayId))
+      } else if row?.builtin == true {
+        state.selectPanelMonitor(.builtin(id))
+      }
+      return true
     case "endDiscovery": state.stopBleDiscovery()
     case "report":
       _ = state.copySanitizedCompatibilityReportToPasteboard()
