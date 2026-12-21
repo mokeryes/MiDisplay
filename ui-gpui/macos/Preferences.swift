@@ -1,0 +1,181 @@
+import AppKit
+
+extension DisplaySession {
+  struct Level: Encodable, Equatable {
+    let label: String, value: Int, volume: Bool, muted: Bool
+  }
+  struct Banner: Encodable, Equatable {
+    let kind: Int, title: String, detail: String, page: Int, screen: UInt32
+  }
+  struct Preferences: Encodable, Equatable {
+    let login: Bool, dock: Bool, brightness: Bool, debug: Bool, hud: Bool, files: Bool,
+      devices: Bool
+    let approval: Bool, loginError: String, access: Bool, bluetooth: Bool, network: String,
+      tap: Bool
+    let version: String, update: String, action: String, size: String, feedback: String
+    let targets: [Choice], selected: UInt32
+    let level: Level?, banner: Banner?
+  }
+  func preference(_ name: String) -> Bool {
+    UserDefaults.standard.object(forKey: "gpui." + name) as? Bool ?? true
+  }
+  func presentLevel(
+    _ label: String, _ value: Int, _ volume: Bool, _ muted: Bool, _ screen: CGDirectDisplayID?
+  ) {
+    guard !state.screenCalibration.isActive, !locked, state.showMonitorVolumeOsd else { return }
+    displayPreview(label, value, volume, muted, screen)
+  }
+  func displayPreview(
+    _ label: String, _ value: Int, _ volume: Bool, _ muted: Bool, _ screen: CGDirectDisplayID?
+  ) {
+    guard !stopped else { return }
+    targetScreen = screen
+    level = Level(label: label, value: min(100, max(0, value)), volume: volume, muted: muted)
+    publish(force: true)
+    send(3)
+  }
+  func dismissLevel() {
+    send(8)
+    level = nil
+    publish()
+  }
+  func notify(_ kind: Int, _ title: String, _ detail: String, page: Int, screen: UInt32 = 0) {
+    guard !locked, !stopped,
+      (kind != 0 || preference("files")) && (kind != 1 || preference("devices"))
+    else { return }
+    let next = Banner(
+      kind: kind, title: String(title.unicodeScalars.prefix(96)),
+      detail: String(detail.unicodeScalars.prefix(128)), page: page, screen: screen)
+    if state.screenCalibration.isActive {
+      deferredNotice = next
+      return
+    }
+    let now = ProcessInfo.processInfo.systemUptime
+    if banner == next && now - noticeTime < 1.0 { return }
+    banner = next
+    noticeTime = now
+    publish(force: true)
+    send(16)
+  }
+  func detectEvents(_ peers: Collaboration) {
+    guard let previous = lastCollaboration else { return }
+    if let active = peers.active.first, !active.link.isEmpty,
+      previous.active.first?.id != active.id || previous.active.first?.link.isEmpty == true
+    {
+      later(0) { [weak self] in self?.notify(1, active.title + " 已连接", active.detail, page: 3) }
+    }
+    for t in peers.transfers
+    where t.actions.contains("reveal")
+      && !previous.transfers.contains(where: { $0.id == t.id && $0.actions.contains("reveal") })
+    {
+      later(0) { [weak self] in self?.notify(0, "已收到文件", t.title, page: 6) }
+      break
+    }
+  }
+  var brightnessTargets: [(UUID, String)] {
+    state.controllers.map { ($0.id, state.resolvedMonitorName(for: $0)) }
+      + state.externalControllers.map { ($0.id, $0.displayName) }
+  }
+  func preferences() -> Preferences {
+    let permission = state.permissionSnapshot
+    var action = "check"
+    var update = "检查是否有新版本"
+    switch state.updateState {
+    case .idle: break
+    case .checking:
+      update = "正在检查更新"
+      action = ""
+    case .upToDate(let version): update = "已是最新版本 · " + version
+    case .available(let version, _, _, _, _):
+      update = "可用版本 · " + version
+      action = "install"
+    case .downloading(let version, let progress):
+      update = "正在下载 \(version) · \(Int(progress*100))%"
+      action = "cancel"
+    case .verifying(let version):
+      update = "正在校验 " + version
+      action = ""
+    case .installing(let version):
+      update = "正在安装 " + version
+      action = ""
+    case .failed(let message, _): update = message
+    }
+    var targets = [choice("target/cursor", "跟随鼠标"), choice("target/selected", "跟随面板")]
+    targets += brightnessTargets.map { choice("target/" + $0.0.uuidString, $0.1) }
+    let selected: UInt32
+    switch state.brightnessKeyTarget {
+    case .cursor: selected = targets[0].id
+    case .selected: selected = targets[1].id
+    case .monitor(let id): selected = choice("target/" + id.uuidString, "").id
+    }
+    return Preferences(
+      login: state.launchAtLoginEnabled, dock: state.showDockIcon,
+      brightness: state.captureBrightnessKeys, debug: state.debugLoggingEnabled,
+      hud: state.showMonitorVolumeOsd, files: preference("files"), devices: preference("devices"),
+      approval: state.launchAtLoginStatus.requiresApproval,
+      loginError: state.launchAtLoginError ?? "", access: permission.accessibility,
+      bluetooth: permission.bluetooth == .allowed,
+      network: permission.localNetwork == .granted
+        ? "已授权" : permission.localNetwork == .checking ? "检测中" : "需要授权", tap: state.volumeTapActive,
+      version: state.currentAppVersion, update: update, action: action,
+      size: state.logSizeDescription, feedback: state.diagnosticLogNotice ?? "", targets: targets,
+      selected: selected, level: level, banner: banner)
+  }
+  func configure(_ cmd: Command) -> Bool {
+    let on = cmd.value == 1
+    switch cmd.op {
+    case "pref.refresh":
+      state.refreshSystemPermissions(reprobeLocalNetwork: true)
+      state.refreshLaunchAtLoginStatus()
+      state.refreshLogSize()
+      state.refreshVolumeKeyCapture()
+    case "pref.login": state.setLaunchAtLogin(on)
+    case "pref.approval": state.openLoginItemsSettings()
+    case "pref.dock": state.showDockIcon = on
+    case "pref.brightness": state.captureBrightnessKeys = on
+    case "pref.target":
+      if cmd.value == choice("target/cursor", "").id {
+        state.brightnessKeyTarget = .cursor
+      } else if cmd.value == choice("target/selected", "").id {
+        state.brightnessKeyTarget = .selected
+      } else if let t = brightnessTargets.first(where: {
+        choice("target/" + $0.0.uuidString, "").id == cmd.value
+      }) {
+        state.brightnessKeyTarget = .monitor(t.0)
+      } else {
+        return false
+      }
+    case "pref.hud": state.showMonitorVolumeOsd = on
+    case "pref.files", "pref.devices":
+      UserDefaults.standard.set(on, forKey: "gpui." + cmd.op.dropFirst(5))
+    case "pref.access": state.openAccessibilitySettings()
+    case "pref.bluetooth": state.openBluetoothSettings()
+    case "pref.network": state.openLocalNetworkSettings()
+    case "pref.debug": state.debugLoggingEnabled = on
+    case "pref.logs": state.openLogsInFinder()
+    case "pref.export": state.exportDiagnosticLog()
+    case "pref.clear":
+      if NativePrompt.ask("清空诊断日志", "清空后无法恢复。", accept: "清空") != nil { state.clearLogs() }
+    case "pref.check": if !state.isUpdateBusy { state.checkForUpdates() }
+    case "pref.install":
+      guard case .available(let version, _, _, _, _) = state.updateState else { return false }
+      if NativePrompt.ask("下载并安装 " + version, "将替换当前测试应用，并在完成校验后重新启动。", accept: "继续") != nil,
+        case .available(let current, _, _, _, _) = state.updateState, current == version
+      {
+        state.installAvailableUpdate()
+      }
+    case "pref.cancel": state.cancelUpdateDownload()
+    case "pref.preview":
+      targetScreen = nil
+      level = nil
+      publish(force: true)
+      send(3)
+    case "pref.test":
+      banner = nil
+      publish(force: true)
+      send(16)
+    default: return false
+    }
+    return true
+  }
+}

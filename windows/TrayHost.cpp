@@ -12,6 +12,9 @@
 #include "SystemDisplay.h"
 #include "TrayIcon.h"
 #include "TrayProtocol.h"
+#ifdef MIDISPLAY_GPUI_G3
+#include "../ui-gpui/windows/g3.hpp"
+#endif
 #include "Util.h"
 #include "VolumeKeyPolicy.h"
 #include <commctrl.h>
@@ -274,14 +277,21 @@ namespace
             StartHotkeys();
             Changed();
             SetTimer(tray.Window(), PollTimer, 10000, nullptr);
+#ifndef MIDISPLAY_GPUI_G3
             if (!state->Configured()) SetTimer(tray.Window(), FirstRunTimer, 800, nullptr);
+#endif
             state->Refresh();
             Log::Line(L"tray installed");
             // 常驻隐藏预启动 WinUI 进程：之后任何时候点击托盘都是 0ms 瞬时弹出
             if (!StartUi()) Log::Line(L"Resident WinUI process could not be pre-started");
 
             if (PreviewEnabled(L"MIDISPLAY_NO_AUTO_HIDE") || PreviewEnabled(L"MONITORSWITCH_NO_AUTO_HIDE")) Show(View::Panel);
+#ifdef MIDISPLAY_GPUI_G3
+            // The test build should show its first window even for an existing profile.
+            if (child && pendingViews.empty()) Show(View::Settings);
+#else
             if (PreviewEnabled(L"MIDISPLAY_PREVIEW_SETTINGS") || PreviewEnabled(L"MONITORSWITCH_PREVIEW_SETTINGS")) Show(View::Settings);
+#endif
             if (PreviewEnabled(L"MIDISPLAY_PREVIEW_HUD") || PreviewEnabled(L"MIDISPLAY_PREVIEW_HUD", L'2')
                 || PreviewEnabled(L"MONITORSWITCH_PREVIEW_HUD") || PreviewEnabled(L"MONITORSWITCH_PREVIEW_HUD", L'2'))
                 Show(View::PreviewHud);
@@ -343,9 +353,17 @@ namespace
                 if (!host.endpoint) return 0;
                 if (!host.SendSnapshot())
                 {
+#ifdef MIDISPLAY_GPUI_G3
+                    if (!host.snapshotDelayed) Log::Line(L"G3 snapshot delivery delayed");
+                    host.snapshotDelayed = true;
+#endif
                     SetTimer(hwnd, PublishRetryTimer, 500, nullptr);
                     return 0;
                 }
+#ifdef MIDISPLAY_GPUI_G3
+                if (host.snapshotDelayed) Log::Line(L"G3 snapshot delivery resumed");
+                host.snapshotDelayed = false;
+#endif
                 size_t sent = 0;
                 while (sent < host.pendingViews.size() && host.Deliver(host.pendingViews[sent])) ++sent;
                 host.pendingViews.erase(host.pendingViews.begin(), host.pendingViews.begin() + sent);
@@ -453,6 +471,9 @@ namespace
                 if (!host.child || host.retiring || pid != GetProcessId(host.child.get()) || host.endpoint) return 0;
                 host.endpoint = sender;
                 host.childReady = true;
+#ifdef MIDISPLAY_GPUI_G3
+                Log::Line(L"G3 UI ready pid=" + std::to_wstring(pid));
+#endif
                 // Finish the synchronous handshake before sending any state or views.
                 host.QueuePublish();
                 return 1;
@@ -470,6 +491,39 @@ namespace
                 {
                     return FALSE;
                 }
+#ifdef MIDISPLAY_GPUI_G3
+                if (cds->dwData == G3::DisplayCommandId && cds->cbData == sizeof(G3::CommandPacket)) {
+                    G3::CommandPacket packet{};
+                    std::memcpy(&packet, cds->lpData, sizeof packet);
+                    const auto& request = packet.req;
+                    auto snapshot = host.state->Snapshot();
+                    if (!G3::allowed(request, snapshot)) return FALSE;
+                    if (request.op == G3::Refresh) host.state->Refresh();
+                    else if (request.op == G3::All) {
+                        for (int j = snapshot.monitorCount - 1; j >= 0; --j) {
+                            auto current = host.state->Snapshot();
+                            if (j < current.monitorCount && G3::disconnected(current.monitors[j])
+                                && !std::memcmp(snapshot.monitors[j].id, current.monitors[j].id, sizeof packet.id))
+                                host.state->ToggleDisplaySoftDisconnect(j);
+                        }
+                    } else if (request.key == MaxMonitors + 1) host.state->SetBuiltinBrightness(int(request.value));
+                    else {
+                        int slot = int(request.key) - 1;
+                        auto const& tab = snapshot.monitors[slot];
+                        if (!G3::matches(packet, tab)) return FALSE;
+                        if (request.op == G3::Power) host.state->ToggleDisplaySoftDisconnect(slot);
+                        else {
+                            host.state->SelectMonitor(slot);
+                            if (request.op == G3::Light) host.state->SetBacklight(int(request.value));
+                            if (request.op == G3::Input) host.CommandFromUi(
+                                tab.backend == DisplayBackend::Smart ? Command::SwitchSource : Command::SwitchDdcInput,
+                                request.value);
+                        }
+                    }
+                    host.QueuePublish();
+                    return TRUE;
+                }
+#endif
                 if (cds->dwData == PeerConnectIpId && cds->cbData == sizeof(PeerConnectIpPayload))
                 {
                     PeerConnectIpPayload payload{};
@@ -781,6 +835,12 @@ namespace
         void CollectUi()
         {
             if (!child || WaitForSingleObject(child.get(), 0) != WAIT_OBJECT_0) return;
+#ifdef MIDISPLAY_GPUI_G3
+            DWORD status{};
+            if (GetExitCodeProcess(child.get(), &status))
+                Log::Line(L"G3 UI exit pid=" + std::to_wstring(GetProcessId(child.get())) +
+                    L" status=" + std::to_wstring(status) + L" ready=" + std::to_wstring(int(childReady)));
+#endif
             bool wasReady = childReady;
             bool livedLongEnough = GetTickCount64() - uiStartedAt >= UiResidentMinUptimeMs;
             child.close();
@@ -808,16 +868,33 @@ namespace
             wchar_t path[32768]{};
             auto length = GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
             if (!length || length >= std::size(path)) return false;
+#ifdef MIDISPLAY_GPUI_G3
+            std::wstring childPath(path, length);
+            childPath.resize(childPath.find_last_of(L"\\/") + 1);
+            childPath += L"MiDisplay-G3.exe";
+            if (wcscpy_s(path, std::size(path), childPath.c_str()) != 0) return false;
+            std::wstring args = L"\"" + childPath + L"\" --g3 " + std::to_wstring(GetCurrentProcessId())
+                + L" " + std::to_wstring(reinterpret_cast<uintptr_t>(tray.Window()));
+#else
             std::wstring args = L"\"" + std::wstring(path, length) + L"\" --ui " + std::to_wstring(GetCurrentProcessId());
+#endif
             STARTUPINFOW startup{ sizeof(startup) };
             PROCESS_INFORMATION info{};
-            if (!CreateProcessW(path, args.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &info))
+#ifdef MIDISPLAY_GPUI_G3
+            constexpr DWORD creationFlags = CREATE_NO_WINDOW;
+#else
+            constexpr DWORD creationFlags = 0;
+#endif
+            if (!CreateProcessW(path, args.data(), nullptr, nullptr, FALSE, creationFlags, nullptr, nullptr, &startup, &info))
             {
                 Log::Line(L"Unable to start WinUI process: " + std::to_wstring(GetLastError()));
                 return false;
             }
             CloseHandle(info.hThread);
             child.attach(info.hProcess);
+#ifdef MIDISPLAY_GPUI_G3
+            Log::Line(L"G3 UI started pid=" + std::to_wstring(info.dwProcessId));
+#endif
             uiStartedAt = GetTickCount64();
             childReady = false;
             return true;
@@ -842,6 +919,9 @@ namespace
         bool capture{};
         bool transferTimerActive{};
         bool childReady{};
+#ifdef MIDISPLAY_GPUI_G3
+        bool snapshotDelayed{};
+#endif
         winrt::handle child;
         HWND endpoint{};
         UINT_PTR serial{};

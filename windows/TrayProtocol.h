@@ -383,6 +383,10 @@ namespace TrayProtocol
 
     struct MonitorTabItem
     {
+#ifdef MIDISPLAY_GPUI_G3
+        int liveLight{-1};
+        int liveInput{-1};
+#endif
         char id[40]{};
         wchar_t name[40]{};
         bool online{};

@@ -1,0 +1,233 @@
+use super::*;
+use model::{Action::*, Model};
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub(crate) struct Track {
+    pub id: u32,
+    pub name: String,
+    pub icon: String,
+    pub volume: u32,
+    pub muted: bool,
+    pub bits: u32,
+    pub active: bool,
+    pub effective: Vec<u32>,
+    pub hint: String,
+}
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub(crate) struct Mixer {
+    pub hosts: [Option<Track>; 2],
+    pub outputs: Vec<Track>,
+    pub inputs: Vec<Track>,
+    pub dial: bool,
+    pub visible: bool,
+    pub aec: bool,
+    pub processing: bool,
+    pub keys: bool,
+    pub tap: bool,
+    pub bridge: String,
+    pub master: Track,
+}
+pub(crate) fn mixer() -> Option<Mixer> {
+    with(|s| s.snapshot.audio.clone()).flatten()
+}
+impl Mixer {
+    pub fn list(&self, mic: usize) -> &[Track] {
+        if mic == 0 {
+            &self.outputs
+        } else {
+            &self.inputs
+        }
+    }
+    pub fn valid(&self) -> bool {
+        let mut ids = HashSet::new();
+        self.outputs.len() <= 30
+            && self.inputs.len() <= 30
+            && self
+                .hosts
+                .iter()
+                .flatten()
+                .chain(&self.outputs)
+                .chain(&self.inputs)
+                .all(|t| t.id != 0 && ids.insert(t.id) && t.bits <= 3 && t.volume <= 100)
+    }
+    fn restore(&self, m: &mut Model, s: &State) {
+        m.dial = self.dial;
+        m.modules = (m.modules & !2) | ((self.visible as u32) << 1);
+        if !self.visible && m.tab == 2 {
+            m.tab = 0
+        }
+        m.muted_tracks = 0;
+        m.host_gain = [0; 2];
+        m.routes = [[0; 30]; 2];
+        m.gains = [[0; 30]; 2];
+        let volume = |t: &Track| {
+            s.pending
+                .get(&t.id)
+                .filter(|p| p.op == "audio.volume")
+                .map_or(t.volume, |p| p.value)
+        };
+        for (i, t) in self.hosts.iter().enumerate() {
+            m.host_gain[i] = t.as_ref().map_or(0, volume);
+            if t.as_ref().is_none_or(|v| v.muted) {
+                m.muted_tracks |= 1 << i
+            }
+        }
+        for j in 0..2 {
+            let list = self.list(j);
+            m.audio_count[j] = list.len();
+            for (i, t) in list.iter().enumerate() {
+                m.gains[j][i] = volume(t);
+                m.routes[j][i] = t.bits;
+                if t.muted {
+                    m.muted_tracks |= 1 << (2 + j * 30 + i)
+                }
+            }
+        }
+        let list = self.list(m.mic);
+        let id = list.iter().position(|e| e.active).unwrap_or(0);
+        if m.endpoint != id {
+            m.first = id.saturating_sub(3)
+        }
+        m.endpoint = id;
+        m.first = m.first.min(list.len().saturating_sub(4));
+        if let Some((i, _, _)) = m.gain_drag
+            && self.track(m, i).map(|t| t.id) != m.drag_track
+        {
+            m.gain_drag = None;
+            m.drag_track = None;
+        }
+    }
+    fn track(&self, m: &Model, i: usize) -> Option<&Track> {
+        if i < 2 {
+            self.hosts[i].as_ref()
+        } else {
+            self.list(m.mic).get(i - 2)
+        }
+    }
+    fn event(&self, a: Action, old: &Model, m: &mut Model) -> Option<Op> {
+        let list = self.list(m.mic);
+        let volume = |i| {
+            self.track(m, i)
+                .map(|t| Op::Setting(t.id, "audio.volume", m.raw(i)))
+        };
+        match a {
+            BeginGain(i, _) => {
+                m.drag_track = self.track(m, i).map(|t| t.id);
+                None
+            }
+            EndGain => {
+                m.drag_track = None;
+                None
+            }
+            Dial => Some(Op::Setting(0, "audio.dial", m.dial as u32)),
+            Mic(_) => {
+                m.endpoint = list.iter().position(|t| t.active).unwrap_or(0);
+                m.first = m.endpoint.saturating_sub(3);
+                None
+            }
+            Endpoint(i) => Some(Op::Setting(list.get(i)?.id, "audio.focus", 0)),
+            Route(i, h) => Some(Op::Setting(
+                list.get(i)?.id,
+                if old.dial && old.cut(h) && old.mic == 0 {
+                    "audio.enable"
+                } else {
+                    "audio.route"
+                },
+                self.hosts.get(h)?.as_ref()?.id,
+            )),
+            ToggleGain(i) => Some(Op::Setting(self.track(m, i)?.id, "audio.mute", 0)),
+            AdjustGain(i, _) => volume(i),
+            DragGain(_) => volume(m.gain_drag?.0),
+            Gain(_) => volume(m.endpoint + 2),
+            Module(1) => Some(Op::Setting(0, "audio.show", u32::from(m.enabled(1)))),
+            _ => None,
+        }
+    }
+}
+pub(crate) fn update(a: Action, old: &Model, m: &mut Model) -> Option<Op> {
+    with(|s| {
+        let mix = s.snapshot.audio.as_ref()?;
+        if matches!(a, Device(Op::Sync)) {
+            mix.restore(m, s);
+            return None;
+        }
+        let op = mix.event(a, old, m);
+        if op.is_none()
+            && matches!(
+                a,
+                Route(..) | ToggleGain(_) | AdjustGain(..) | Gain(_) | DragGain(_)
+            )
+        {
+            mix.restore(m, s)
+        }
+        op
+    })
+    .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Action, Mixer, Model, Op, State, Track};
+    fn track(id: u32) -> Track {
+        Track {
+            id,
+            name: "同名".into(),
+            icon: "mic".into(),
+            volume: 55,
+            muted: false,
+            bits: 0,
+            active: false,
+            effective: vec![],
+            hint: String::new(),
+        }
+    }
+    fn mixer() -> Mixer {
+        Mixer {
+            hosts: [None, Some(track(1))],
+            outputs: vec![track(2)],
+            inputs: (3..11).map(track).collect(),
+            dial: true,
+            visible: true,
+            aec: false,
+            processing: false,
+            keys: false,
+            tap: false,
+            bridge: String::new(),
+            master: track(0),
+        }
+    }
+    #[test]
+    fn audio_hotplug_cancels_drag() {
+        let mut mix = mixer();
+        let mut m = Model::default();
+        let state = State::default();
+        mix.restore(&mut m, &state);
+        let a = Action::BeginGain(2, 50);
+        let old = m;
+        m.apply(a);
+        mix.event(a, &old, &mut m);
+        assert_eq!(m.drag_track, Some(2));
+        mix.outputs[0] = track(20);
+        mix.restore(&mut m, &state);
+        assert!(m.gain_drag.is_none());
+    }
+    #[test]
+    fn audio_late_microphone_routes_by_id() {
+        let mut mix = mixer();
+        let mut m = Model {
+            mic: 1,
+            ..Default::default()
+        };
+        mix.inputs[7].active = true;
+        mix.restore(&mut m, &State::default());
+        assert_eq!((m.endpoint, m.first), (7, 4));
+        let old = m;
+        assert_eq!(
+            mix.event(Action::Route(7, 1), &old, &mut m),
+            Some(Op::Setting(10, "audio.route", 1))
+        );
+        assert_eq!(mix.event(Action::Route(7, 0), &old, &mut m), None);
+        assert!(mix.valid());
+        mix.inputs.push(track(2));
+        assert!(!mix.valid());
+    }
+}
