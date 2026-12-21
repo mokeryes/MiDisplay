@@ -3320,6 +3320,22 @@ func runPeerTests() {
         try peerExpectEqual(outMacToMac.portHosts[29], .mac)
     }
 
+    test("M3-Mac: PeerDiscoveryService setBeaconBroadcastEnabled 线程安全启停控制") {
+        let discovery = PeerDiscoveryService(
+            localHostId: "test-local-host-id",
+            localHostNameProvider: { "TestMac" },
+            ctrlPortProvider: { 49528 },
+            bulkPortProvider: { 49529 },
+            udpPort: 0
+        )
+        try peerExpectEqual(discovery.isBeaconBroadcastEnabled, true, "default beacon broadcast should be enabled")
+        discovery.setBeaconBroadcastEnabled(false)
+        try peerExpectEqual(discovery.isBeaconBroadcastEnabled, false, "setBeaconBroadcastEnabled(false) should pause broadcast flag")
+        discovery.setBeaconBroadcastEnabled(true)
+        try peerExpectEqual(discovery.isBeaconBroadcastEnabled, true, "setBeaconBroadcastEnabled(true) should re-enable broadcast flag")
+        discovery.stop()
+    }
+
     if failed > 0 {
         fputs("❌ Peer Synergy v2 Core 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)

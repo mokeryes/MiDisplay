@@ -446,12 +446,13 @@ public enum AudioMixerStateReducer {
         return true
     }
 
-    /// 统一解析指定主机是否接收全局麦克风：缺失一律默认 `true`，避免各调用点 `?? false` / `?? true` 语义分裂。
+    /// 统一解析指定主机是否接收全局麦克风：缺失一律默认 `false`（仅当用户在矩阵/转盘显式开启本机接收麦克风时才为 `true`），
+    /// 避免单机空闲时误启麦克风采集与虚拟麦桥接。
     public static func resolveMicReceiveEnabled(
         micReceivers: [String: Bool],
         hostId: String
     ) -> Bool {
-        micReceivers[hostId] ?? true
+        micReceivers[hostId] ?? false
     }
 
     /// 判定是否应对本机物理麦克风施加硬件静音：

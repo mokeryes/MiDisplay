@@ -527,7 +527,7 @@ final class ClipboardSyncController: ObservableObject {
         handleTransferProgress(failedSnapshot)
     }
 
-    // MARK: - 用户操作 API（供 PanelContent / PeerSettingsView / MenuBarController 调用）
+    // MARK: - 用户操作 API（供宿主控制中心与胶囊浮层调用）
 
     func pasteArmedFilesToDefaultDirectory() {
         guard let idx = armedRemoteFileIndex else { return }
@@ -662,18 +662,14 @@ final class ClipboardSyncController: ObservableObject {
         engine.onApplyRemoteText = { [weak self] text in
             Task { @MainActor [weak self] in
                 self?.applyRemoteTextToPasteboard(text)
-                #if GPUI_G3
                 self?.receivedContent?(text, nil)
-                #endif
             }
         }
 
         engine.onApplyRemoteImage = { [weak self] pngData in
             Task { @MainActor [weak self] in
                 self?.applyRemoteImageToPasteboard(pngData)
-                #if GPUI_G3
                 self?.receivedContent?(nil, pngData)
-                #endif
             }
         }
 
@@ -715,13 +711,8 @@ final class ClipboardSyncController: ObservableObject {
         capsuleController.onDismiss = { [weak self] transferId in
             self?.dismissTransfer(transferId: transferId)
         }
-        capsuleController.onOpenPanel = {
-            #if GPUI_G3
-            send(12, 6)
-            send(2)
-            #else
-            MenuBarController.shared?.openMainPanel()
-            #endif
+        capsuleController.onOpenPanel = { [weak self] in
+            self?.onOpenFilesPanel?()
         }
     }
 
@@ -756,7 +747,7 @@ final class ClipboardSyncController: ObservableObject {
     // MARK: - NSPasteboard 250ms 轻量轮询
 
     private func reconcilePasteboardTimer() {
-        let shouldPoll = isEnabled && (peerLink.pairedPeer != nil)
+        let shouldPoll = isEnabled && peerLink.isConnected
         if shouldPoll {
             if pasteboardTimer == nil {
                 lastObservedChangeCount = NSPasteboard.general.changeCount
@@ -765,6 +756,7 @@ final class ClipboardSyncController: ObservableObject {
                         self?.pollPasteboardIfNeeded()
                     }
                 }
+                timer.tolerance = 0.1
                 RunLoop.main.add(timer, forMode: .common)
                 pasteboardTimer = timer
             }
@@ -834,13 +826,12 @@ final class ClipboardSyncController: ObservableObject {
 
     // MARK: - 远端内容写入本地剪贴板（标记自写防回环）
 
-    #if GPUI_G3
+    var onOpenFilesPanel: (() -> Void)?
     var receivedContent: ((String?, Data?) -> Void)?
     func copyReceived(_ text: String?, _ png: Data?) {
         if let text { applyRemoteTextToPasteboard(text) }
         else if let png { applyRemoteImageToPasteboard(png) }
     }
-    #endif
 
     private func applyRemoteTextToPasteboard(_ text: String) {
         let pb = NSPasteboard.general

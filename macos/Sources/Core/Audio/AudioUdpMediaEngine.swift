@@ -638,6 +638,8 @@ public final class AudioUdpMediaEngine {
 
     private let lock = NSLock()
     private var socketFd: Int32 = -1
+    private var wakePipeReadFd: Int32 = -1
+    private var wakePipeWriteFd: Int32 = -1
     private var isDualStackIPv6: Bool = false
     private var _boundPort: UInt16 = 0
     private var _isRunning: Bool = false
@@ -709,6 +711,13 @@ public final class AudioUdpMediaEngine {
         lock.lock()
         defer { lock.unlock() }
         return _isRunning
+    }
+
+    /// 线程安全只读属性：是否已与对端协商并激活 `mda2-aead-v1` 安全媒体会话。
+    public var hasActiveSecureMedia: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !secureMedia.isEmpty
     }
 
     public var onHeartbeatReceived: ((AudioStreamKey, UInt32) -> Void)? {
@@ -820,8 +829,20 @@ public final class AudioUdpMediaEngine {
             throw error
         }
 
+        var pipeFds: [Int32] = [-1, -1]
+        if Darwin.pipe(&pipeFds) == 0 {
+            for pfd in pipeFds {
+                let fl = Darwin.fcntl(pfd, F_GETFL, 0)
+                if fl >= 0 { _ = Darwin.fcntl(pfd, F_SETFL, fl | O_NONBLOCK) }
+                let fdFlags = Darwin.fcntl(pfd, F_GETFD, 0)
+                if fdFlags >= 0 { _ = Darwin.fcntl(pfd, F_SETFD, fdFlags | FD_CLOEXEC) }
+            }
+        }
+
         lock.lock()
         socketFd = fd
+        wakePipeReadFd = pipeFds[0]
+        wakePipeWriteFd = pipeFds[1]
         _boundPort = actualPort
         isDualStackIPv6 = dualStack
         _isRunning = true
@@ -832,8 +853,9 @@ public final class AudioUdpMediaEngine {
         stopFlag.pointee = 0
         OSMemoryBarrier()
 
+        let wakeReadFd = pipeFds[0]
         let thread = Thread { [weak self] in
-            self?.receiveLoop(fd: fd)
+            self?.receiveLoop(fd: fd, wakeReadFd: wakeReadFd)
         }
         thread.name = "com.midisplay.audio-udp-rx.\(actualPort)"
         thread.qualityOfService = .userInteractive
@@ -849,7 +871,7 @@ public final class AudioUdpMediaEngine {
     public func stop() {
         let startNs = DispatchTime.now().uptimeNanoseconds
         lock.lock()
-        guard _isRunning || socketFd >= 0 else {
+        guard _isRunning || socketFd >= 0 || wakePipeReadFd >= 0 || wakePipeWriteFd >= 0 else {
             lock.unlock()
             return
         }
@@ -858,11 +880,20 @@ public final class AudioUdpMediaEngine {
         OSMemoryBarrier()
         let fd = socketFd
         socketFd = -1
+        let wakeRead = wakePipeReadFd
+        let wakeWrite = wakePipeWriteFd
+        wakePipeReadFd = -1
+        wakePipeWriteFd = -1
         let prevPort = _boundPort
         _boundPort = 0
         let thread = receiveThread
         receiveThread = nil
         lock.unlock()
+
+        if wakeWrite >= 0 {
+            var wakeByte: UInt8 = 1
+            _ = Darwin.write(wakeWrite, &wakeByte, 1)
+        }
 
         if fd >= 0 {
             Darwin.shutdown(fd, SHUT_RDWR)
@@ -874,6 +905,13 @@ public final class AudioUdpMediaEngine {
             while !thread.isFinished && Date() < deadline {
                 usleep(2_000)
             }
+        }
+
+        if wakeWrite >= 0 {
+            Darwin.close(wakeWrite)
+        }
+        if wakeRead >= 0 {
+            Darwin.close(wakeRead)
         }
         let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
         AudioDiagnosticsLog.info("udpEngine stop ok prevPort=\(prevPort) elapsed=\(ms)ms")
@@ -1362,14 +1400,21 @@ public final class AudioUdpMediaEngine {
 
     // MARK: High-Priority Receive Loop
 
-    private func receiveLoop(fd: Int32) {
+    private func receiveLoop(fd: Int32, wakeReadFd: Int32) {
         let id = RustAudioSyncRuntime.canonicalizeHostId(localHostId)
         let clock = Array(id.utf8).withUnsafeBufferPointer {
             md_media_clock_create($0.baseAddress, localHostShortId, 0)
         }
         defer { md_media_clock_destroy(clock) }
         var recvBuf = [UInt8](repeating: 0, count: Self.maxDatagramBytes)
-        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        var wakeDrainBuf = [UInt8](repeating: 0, count: 64)
+        var pfds: [pollfd] = wakeReadFd >= 0
+            ? [
+                pollfd(fd: fd, events: Int16(POLLIN), revents: 0),
+                pollfd(fd: wakeReadFd, events: Int16(POLLIN), revents: 0),
+            ]
+            : [pollfd(fd: fd, events: Int16(POLLIN), revents: 0)]
+        let timeoutMs: Int32 = wakeReadFd >= 0 ? -1 : 15
 
         while true {
             OSMemoryBarrier()
@@ -1377,18 +1422,30 @@ public final class AudioUdpMediaEngine {
                 break
             }
 
-            pfd.revents = 0
-            let pollRc = Darwin.poll(&pfd, 1, 15)
+            pfds[0].revents = 0
+            if pfds.count > 1 {
+                pfds[1].revents = 0
+            }
+            let pollRc = Darwin.poll(&pfds, nfds_t(pfds.count), timeoutMs)
             if pollRc <= 0 {
                 if pollRc < 0 && errno != EINTR {
                     break
                 }
                 continue
             }
-            if (pfd.revents & Int16(POLLNVAL | POLLERR | POLLHUP)) != 0 {
+            if pfds.count > 1 && (pfds[1].revents & Int16(POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                if (pfds[1].revents & Int16(POLLIN)) != 0 {
+                    while Darwin.read(wakeReadFd, &wakeDrainBuf, wakeDrainBuf.count) > 0 {}
+                }
+                OSMemoryBarrier()
+                if stopFlag.pointee != 0 {
+                    break
+                }
+            }
+            if (pfds[0].revents & Int16(POLLNVAL | POLLERR | POLLHUP)) != 0 {
                 break
             }
-            guard (pfd.revents & Int16(POLLIN)) != 0 else { continue }
+            guard (pfds[0].revents & Int16(POLLIN)) != 0 else { continue }
 
             while true {
                 OSMemoryBarrier()
