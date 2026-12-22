@@ -97,12 +97,27 @@ impl Mixer {
             }
         }
         let list = self.list(m.mic);
-        let id = list.iter().position(|e| e.active).unwrap_or(0);
-        if m.endpoint != id {
-            m.first = id.saturating_sub(3)
+        let active = list.iter().enumerate().find(|(_, e)| e.active);
+        let active_id = active.map(|(_, e)| e.id);
+        let active_changed = active_id != m.active_track[m.mic];
+        m.active_track[m.mic] = active_id;
+        let window = m.audio_page_size();
+        let max_first = m.max_audio_first(list.len());
+        if let Some((id, _)) = active {
+            if active_changed {
+                m.endpoint = id;
+                if id < m.first {
+                    m.first = id;
+                } else if id >= m.first + window {
+                    m.first = id.saturating_sub(window - 1);
+                }
+            } else if m.endpoint >= list.len() {
+                m.endpoint = id;
+            }
+        } else if m.endpoint >= list.len() {
+            m.endpoint = 0;
         }
-        m.endpoint = id;
-        m.first = m.first.min(list.len().saturating_sub(4));
+        m.first = m.first.min(max_first);
         if let Some((i, _, _)) = m.gain_drag
             && self.track(m, i).map(|t| t.id) != m.drag_track
         {
@@ -134,20 +149,33 @@ impl Mixer {
             }
             Dial => Some(Op::Setting(0, "audio.dial", m.dial as u32)),
             Mic(_) => {
-                m.endpoint = list.iter().position(|t| t.active).unwrap_or(0);
-                m.first = m.endpoint.saturating_sub(3);
+                let active = list.iter().enumerate().find(|(_, t)| t.active);
+                m.active_track[m.mic] = active.map(|(_, t)| t.id);
+                m.endpoint = active.map_or(0, |(idx, _)| idx);
+                let window = m.audio_page_size();
+                m.first = m
+                    .endpoint
+                    .saturating_sub(window - 1)
+                    .min(m.max_audio_first(list.len()));
                 None
             }
             Endpoint(i) => Some(Op::Setting(list.get(i)?.id, "audio.focus", 0)),
-            Route(i, h) => Some(Op::Setting(
-                list.get(i)?.id,
-                if old.dial && old.cut(h) && old.mic == 0 {
-                    "audio.enable"
-                } else {
-                    "audio.route"
-                },
-                self.hosts.get(h)?.as_ref()?.id,
-            )),
+            Route(i, h) => {
+                let target = list.get(i)?;
+                let host = self.hosts.get(h)?.as_ref()?;
+                if m.mic == 0 && !target.active {
+                    dispatch(Device(Op::Setting(target.id, "audio.focus", 0)));
+                }
+                Some(Op::Setting(
+                    target.id,
+                    if old.dial && old.cut(h) && old.mic == 0 {
+                        "audio.enable"
+                    } else {
+                        "audio.route"
+                    },
+                    host.id,
+                ))
+            }
             ToggleGain(i) => Some(Op::Setting(self.track(m, i)?.id, "audio.mute", 0)),
             AdjustGain(i, _) => volume(i),
             DragGain(_) => volume(m.gain_drag?.0),
@@ -244,6 +272,75 @@ mod tests {
         assert!(mix.valid());
         mix.inputs.push(track(2));
         assert!(!mix.valid());
+    }
+    #[test]
+    fn route_on_page_two_does_not_snap_back_on_stale_or_missing_focus() {
+        for dial in [false, true] {
+            let mut mix = Mixer {
+                hosts: [Some(track(1)), Some(track(2))],
+                outputs: (10..18).map(track).collect(),
+                inputs: vec![],
+                dial,
+                visible: true,
+                aec: false,
+                processing: false,
+                keys: false,
+                tap: false,
+                bridge: String::new(),
+                master: track(0),
+                sync: None,
+            };
+            mix.outputs[0].active = true;
+            let mut m = Model::default();
+            let state = State::default();
+            mix.restore(&mut m, &state);
+            assert_eq!((m.endpoint, m.first, m.active_track[0]), (0, 0, Some(10)));
+
+            let page_two = if dial { 4 } else { 3 };
+            m.apply(Action::First(page_two));
+            assert_eq!(m.first, page_two);
+
+            let old = m;
+            m.apply(Action::Route(5, 0));
+            assert_eq!(
+                mix.event(Action::Route(5, 0), &old, &mut m),
+                Some(Op::Setting(15, "audio.route", 1))
+            );
+            assert_eq!(m.endpoint, 5);
+
+            // Stale backend snapshot still reports output 0 as active.
+            mix.outputs[5].bits = 1;
+            mix.restore(&mut m, &state);
+            assert_eq!(m.first, page_two);
+            assert_eq!(m.endpoint, 5);
+
+            // Snapshot with no active focus also preserves user's page.
+            mix.outputs[0].active = false;
+            mix.restore(&mut m, &state);
+            assert_eq!(m.first, page_two);
+            assert_eq!(m.endpoint, 5);
+
+            // Real backend focus change to an off-page output scrolls minimally.
+            mix.outputs[0].active = true;
+            mix.restore(&mut m, &state);
+            assert_eq!(m.endpoint, 0);
+            assert_eq!(m.first, 0);
+
+            // Shrinking the output list clamps pagination and endpoint safely.
+            m.apply(Action::First(page_two));
+            assert_eq!(m.first, page_two);
+            mix.outputs.truncate(6);
+            mix.outputs[0].active = false;
+            m.endpoint = 7;
+            mix.restore(&mut m, &state);
+            assert_eq!(m.first, if dial { 2 } else { 1 });
+            assert_eq!(m.endpoint, 0);
+
+            mix.outputs.truncate(3);
+            mix.restore(&mut m, &state);
+            assert_eq!(m.first, 0);
+            assert_eq!(m.endpoint, 0);
+        }
     }
     #[test]
     fn mixer_sync_telemetry_is_backward_compatible() {

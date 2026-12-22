@@ -326,7 +326,7 @@ impl Kit {
             .child(self.history(false, true))
             .child(self.history(true, true))
     }
-    fn audio_gain(&self, i: usize, name: &str, ic: &str, wide: bool) -> Button {
+    fn audio_gain(&self, i: usize, name: &str, hint: &str, ic: &str, wide: bool) -> Button {
         let m = self.m;
         if i < 2
             && live::with(|s| {
@@ -477,7 +477,22 @@ impl Kit {
                         .min_w_0()
                         .overflow_hidden()
                         .child(caption)
-                        .child(txt(label, 12.).text_color(self.sub)),
+                        .child(
+                            row()
+                                .w_full()
+                                .min_w_0()
+                                .gap(ui(4.))
+                                .child(txt(label, 12.).text_color(self.sub).flex_none())
+                                .when(!hint.is_empty(), |r| {
+                                    r.child(
+                                        txt(format!("· {hint}"), 11.)
+                                            .text_color(self.sub)
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate(),
+                                    )
+                                }),
+                        ),
                 )
         }
         button
@@ -491,6 +506,11 @@ impl Kit {
             .as_ref()
             .map(|a| a.list(mic).iter().map(|t| t.name.as_str()).collect())
             .unwrap_or_default();
+        let hints: Vec<&str> = mix
+            .as_ref()
+            .map(|a| a.list(mic).iter().map(|t| t.hint.as_str()).collect())
+            .unwrap_or_default();
+        let hint_at = |i: usize| hints.get(i).copied().unwrap_or("");
         let names: &[&str] = if mix.is_some() {
             &real
         } else if mic == 0 {
@@ -617,7 +637,7 @@ impl Kit {
                     .child(div().w(ui(if wide { 185. } else { 144. })))
                     .children((0..2).map(|h| {
                         if mic == 0 {
-                            self.audio_gain(h, "", "", wide).into_any_element()
+                            self.audio_gain(h, "", "", "", wide).into_any_element()
                         } else {
                             col()
                                 .flex_1()
@@ -628,35 +648,31 @@ impl Kit {
                         }
                     })),
             );
+            let start = m.first.min(names.len().saturating_sub(5));
             if names.len() > 5 {
                 body = body.child(
                     row()
                         .justify_between()
-                        .child(act("prev", First(m.first.saturating_sub(4))).child("‹"))
+                        .child(act("prev", First(start.saturating_sub(4))).child("‹"))
                         .child(txt(
                             format!(
                                 "{} – {} / {}",
-                                m.first + 1,
-                                (m.first + 5).min(names.len()),
+                                start + 1,
+                                (start + 5).min(names.len()),
                                 names.len()
                             ),
                             12.,
                         ))
-                        .child(act("more", First((m.first + 4).min(names.len() - 5))).child("›")),
+                        .child(act("more", First((start + 4).min(names.len() - 5))).child("›")),
                 );
             }
-            for (i, name) in names
-                .iter()
-                .enumerate()
-                .skip(m.first.min(names.len().saturating_sub(5)))
-                .take(5)
-            {
+            for (i, name) in names.iter().enumerate().skip(start).take(5) {
                 body = body.child(
                     row()
                         .flex_1()
                         .min_h_0()
                         .gap(ui(6.))
-                        .child(self.audio_gain(i + 2, name, symbol(i), wide))
+                        .child(self.audio_gain(i + 2, name, hint_at(i), symbol(i), wide))
                         .child(route(i, 0))
                         .child(route(i, 1)),
                 )
@@ -672,6 +688,8 @@ impl Kit {
                     d.child(act("prev", First(start.saturating_sub(1))).child("‹"))
                 })
                 .children((start..(start + 4).min(names.len())).map(|i| {
+                    let item_hint = hint_at(i);
+                    let show_hint = !item_hint.is_empty();
                     self.segment("endpoints", &format!("endpoint-{i}"), Endpoint(i), ep == i)
                         .min_w_0()
                         .flex_col()
@@ -691,7 +709,8 @@ impl Kit {
                             )
                         })
                         .child(div().w(ui(62.)).overflow_hidden().child({
-                            let title = txt(names[i].to_owned(), 11.);
+                            let title = txt(names[i].to_owned(), 11.)
+                                .when(show_hint, |d| d.line_height(ui(13.)));
                             let extra = names[i]
                                 .chars()
                                 .map(|c| if c.is_ascii() { 6.4 } else { 11. })
@@ -709,9 +728,18 @@ impl Kit {
                                 title.text_center().truncate().into_any_element()
                             }
                         }))
+                        .when(show_hint, |d| {
+                            d.child(
+                                txt(item_hint.to_owned(), 11.)
+                                    .line_height(ui(13.))
+                                    .text_color(self.sub)
+                                    .max_w(ui(62.))
+                                    .truncate(),
+                            )
+                        })
                 }))
                 .when(names.len() > 4, |d| {
-                    d.child(act("next", First(start + 1)).child("›"))
+                    d.child(act("next", First((start + 1).min(names.len() - 4))).child("›"))
                 });
             body = body
                 .justify_between()
@@ -740,8 +768,8 @@ impl Kit {
                 .child(
                     row()
                         .h(ui(46.))
-                        .child(self.audio_gain(0, "", "", wide))
-                        .child(self.audio_gain(1, "", "", wide)),
+                        .child(self.audio_gain(0, "", "", "", wide))
+                        .child(self.audio_gain(1, "", "", "", wide)),
                 );
         }
         let mut live = self.card().p(ui(14.)).gap(ui(5.));
@@ -765,8 +793,23 @@ impl Kit {
                 )
                 .child(
                     row()
-                        .child(txt(names[ep].to_owned(), 12.))
-                        .child(div().flex_1())
+                        .gap(ui(4.))
+                        .child(
+                            row()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(ui(4.))
+                                .child(txt(names[ep].to_owned(), 12.).min_w_0().truncate())
+                                .when(!hint_at(ep).is_empty(), |r| {
+                                    r.child(
+                                        txt(format!("· {}", hint_at(ep)), 11.)
+                                            .text_color(self.sub)
+                                            .flex_none()
+                                            .max_w(ui(108.))
+                                            .truncate(),
+                                    )
+                                }),
+                        )
                         .children(
                             (0..2)
                                 .filter(|h| bits & (1 << h) != 0)
@@ -795,11 +838,26 @@ impl Kit {
                 if m.routes[0][i] == 0 {
                     continue;
                 }
+                let item_hint = hint_at(i);
                 let mut r = row()
                     .gap(ui(5.))
                     .child(div().size(ui(6.)).rounded_full().bg(rgb(0x17a479)))
-                    .child(txt((*name).to_owned(), 12.).truncate())
-                    .child(div().flex_1());
+                    .child(
+                        row()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(ui(4.))
+                            .child(txt((*name).to_owned(), 12.).min_w_0().truncate())
+                            .when(!item_hint.is_empty(), |d| {
+                                d.child(
+                                    txt(format!("· {item_hint}"), 11.)
+                                        .text_color(self.sub)
+                                        .flex_none()
+                                        .max_w(ui(108.))
+                                        .truncate(),
+                                )
+                            }),
+                    );
                 for h in 0..2 {
                     if m.routes[0][i] & (1 << h) != 0 {
                         let muted = m.cut(h) || m.cut(i + 2);

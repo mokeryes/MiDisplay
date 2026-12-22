@@ -82,6 +82,7 @@ pub struct Model {
     pub mic: usize,
     pub dial: bool,
     pub endpoint: usize,
+    pub active_track: [Option<u32>; 2],
     pub muted_tracks: u64,
     pub audio_count: [usize; 2],
     pub drag_track: Option<u32>,
@@ -176,6 +177,7 @@ impl Default for Model {
             mic: 0,
             dial: false,
             endpoint: 0,
+            active_track: [None; 2],
             muted_tracks: 0,
             gain_drag: None,
             audio_count: [5, 3],
@@ -294,6 +296,12 @@ impl Model {
         } else {
             "软关闭屏幕"
         }
+    }
+    pub fn audio_page_size(&self) -> usize {
+        if self.dial { 4 } else { 5 }
+    }
+    pub fn max_audio_first(&self, count: usize) -> usize {
+        count.saturating_sub(self.audio_page_size())
     }
     pub fn raw(&self, i: usize) -> u32 {
         if i < 2 {
@@ -533,7 +541,7 @@ impl Model {
             AdjustGain(i, d) if i < 2 + self.audio_count[self.mic] => {
                 self.gain(i, (self.raw(i) as i32 + d).clamp(0, 100) as u32)
             }
-            First(i) => self.first = i.min(self.audio_count[self.mic].saturating_sub(4)),
+            First(i) => self.first = i.min(self.max_audio_first(self.audio_count[self.mic])),
             Power if m.off || can_off => m.off = !m.off,
             Light(v) if !m.off => m.light = v.min(100),
             Soft(v) => self.soft = v,
@@ -554,7 +562,10 @@ impl Model {
                 self.first = 0;
                 self.endpoint = 0
             }
-            Dial => self.dial = !self.dial,
+            Dial => {
+                self.dial = !self.dial;
+                self.first = self.first.min(self.max_audio_first(self.audio_count[self.mic]));
+            }
             Endpoint(i) if i < self.audio_count[self.mic] => {
                 if self.mic == 1 && self.endpoint != i {
                     self.routes[1] = [0; 30]
@@ -675,5 +686,27 @@ mod tests {
         assert_eq!(m.routes[1][0], 2);
         m.apply(Endpoint(9));
         assert_eq!(m.endpoint, 0);
+    }
+    #[test]
+    fn audio_pagination_bounds() {
+        let mut m = Model {
+            audio_count: [8, 3],
+            dial: false,
+            ..Default::default()
+        };
+        assert_eq!(m.audio_page_size(), 5);
+        assert_eq!(m.max_audio_first(8), 3);
+        m.apply(First(9));
+        assert_eq!(m.first, 3);
+        m.apply(Dial);
+        assert_eq!(m.audio_page_size(), 4);
+        assert_eq!(m.max_audio_first(8), 4);
+        m.apply(First(9));
+        assert_eq!(m.first, 4);
+        m.apply(Dial);
+        assert_eq!(m.first, 3);
+        m.audio_count[0] = 2;
+        m.apply(First(5));
+        assert_eq!(m.first, 0);
     }
 }
