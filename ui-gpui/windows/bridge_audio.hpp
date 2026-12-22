@@ -755,6 +755,7 @@ public:
                     {
                         return "denied";
                     }
+                    (void)backend.FocusOutput(out.globalId);
                     if (unmuteHostIfMuted)
                     {
                         host.muted = false;
@@ -767,6 +768,7 @@ public:
                 {
                     return "denied";
                 }
+                (void)backend.FocusOutput(out.globalId);
                 if ((out.bits & host.slotBit) != 0u)
                 {
                     out.bits &= ~host.slotBit;

@@ -1328,6 +1328,7 @@ namespace AudioMixer
         std::atomic<double> diagRingLevelMs{ 0.0 };
         std::atomic<int> diagAecDelayMs{ 0 };
         std::atomic<double> diagAecErleDb{ 0.0 };
+        std::atomic<int32_t> diagSyncErrorUs{ 0 };
 
         // 运行态可观测性计数与首包里程碑（RT 线程仅做 atomic 写入，由控制线程统一输出日志）
         std::atomic<uint64_t> diagTxPackets{ 0u };
@@ -1342,6 +1343,9 @@ namespace AudioMixer
         std::atomic<uint64_t> diagRxAuthDrops{ 0u };
         std::atomic<uint64_t> diagRxUnknownPeerDrops{ 0u };
         std::atomic<uint64_t> diagPlcFrames{ 0u };
+        std::atomic<uint64_t> diagLateDrops{ 0u };
+        uint64_t lastRustPlcFrames{ 0u };
+        uint64_t lastRustLateDrops{ 0u };
         std::atomic<uint64_t> diagLoopbackCallbacks{ 0u };
         std::atomic<uint64_t> diagLoopbackNonZeroCallbacks{ 0u };
         std::atomic<uint64_t> diagRenderUnderruns{ 0u };
@@ -1633,6 +1637,130 @@ namespace AudioMixer
             }
         }
 
+        // 调用方已持有 rustBridgeMutex；汇总 Rust 活跃输出端点的真实 PLC / late_drops / jitter / sync_error
+        void RefreshRustTelemetryLocked() noexcept
+        {
+            if (!IsRustBackendActive() || !rustBridge.IsValid())
+            {
+                return;
+            }
+            MdAudioEndpointTelemetry tel{};
+            if (rustBridge.ReadEndpointTelemetry(UINT32_MAX, tel) != MD_OK)
+            {
+                return;
+            }
+            if (tel.plc_frames >= lastRustPlcFrames)
+            {
+                uint64_t const deltaPlc = tel.plc_frames - lastRustPlcFrames;
+                if (deltaPlc > 0u)
+                {
+                    diagPlcFrames.fetch_add(deltaPlc, std::memory_order_relaxed);
+                }
+            }
+            lastRustPlcFrames = tel.plc_frames;
+
+            if (tel.late_drops >= lastRustLateDrops)
+            {
+                uint64_t const deltaLate = tel.late_drops - lastRustLateDrops;
+                if (deltaLate > 0u)
+                {
+                    diagLateDrops.fetch_add(deltaLate, std::memory_order_relaxed);
+                }
+            }
+            lastRustLateDrops = tel.late_drops;
+
+            if (tel.jitter_us > 0u || tel.rx_packets > 0u)
+            {
+                diagJitterMs.store(static_cast<double>(tel.jitter_us) / 1000.0, std::memory_order_relaxed);
+            }
+            uint64_t const totalPkts = tel.rx_packets + tel.lost_packets;
+            if (totalPkts > 0u)
+            {
+                int const lossPermille = static_cast<int>(
+                    std::clamp<uint64_t>((tel.lost_packets * 1000u) / totalPkts, 0u, 1000u));
+                diagPacketLossPermille.store(lossPermille, std::memory_order_relaxed);
+            }
+            if (tel.sync_error_us != 0 || tel.rendered_frames > 0u)
+            {
+                diagSyncErrorUs.store(tel.sync_error_us, std::memory_order_relaxed);
+            }
+            if (tel.active_buffered_frames > 0u)
+            {
+                diagRingLevelMs.store(
+                    (static_cast<double>(tel.active_buffered_frames) * 1000.0)
+                        / static_cast<double>(kDefaultSampleRateHz),
+                    std::memory_order_relaxed);
+            }
+        }
+
+        void RefreshRustTelemetryNonRt() noexcept
+        {
+            std::lock_guard<std::mutex> lock(rustBridgeMutex);
+            RefreshRustTelemetryLocked();
+        }
+
+        // 渲染线程已完全退出后调用：先折叠槽位遥测、再释放 Rust 端点槽位并清空 C++ 渲染上下文
+        void ReleaseRustRenderSlotNonRt(size_t idx) noexcept
+        {
+            if (idx >= kMaxActiveRenderers || !renderSlots[idx])
+            {
+                return;
+            }
+            RenderSlot& slot = *renderSlots[idx];
+            slot.rustRenderReady.store(false, std::memory_order_release);
+            slot.rustRenderCtx.ctx = nullptr;
+            slot.rustRenderCtx.endpointSlot = 0u;
+            slot.rustRenderCtx.hwLatencyUs.store(0u, std::memory_order_relaxed);
+            slot.lastReportedRustLatencyUs = 0u;
+
+            std::lock_guard<std::mutex> lock(rustBridgeMutex);
+            if (rustBridge.IsValid())
+            {
+                RefreshRustTelemetryLocked();
+                (void)rustBridge.ReleaseLocalEndpoint(kRustRenderSlotBase + static_cast<uint32_t>(idx));
+                MdAudioEndpointTelemetry postTel{};
+                if (rustBridge.ReadEndpointTelemetry(UINT32_MAX, postTel) == MD_OK)
+                {
+                    lastRustPlcFrames = postTel.plc_frames;
+                    lastRustLateDrops = postTel.late_drops;
+                }
+            }
+        }
+
+        AudioTelemetrySnapshot BuildTelemetrySnapshotNonRt() noexcept
+        {
+            RefreshRustTelemetryNonRt();
+            uint32_t activeSinks = 0u;
+            for (size_t i = 0u; i < kMaxActiveRenderers; ++i)
+            {
+                if (renderSlots[i] && renderSlots[i]->inUse.load(std::memory_order_acquire))
+                {
+                    ++activeSinks;
+                }
+            }
+            AudioTelemetrySnapshot snap{};
+            snap.isDirectBypass = directHardwareBypass.load(std::memory_order_relaxed);
+            snap.silenceLevel = silenceLevel.load(std::memory_order_relaxed);
+            snap.udpPort = boundUdpPort.load(std::memory_order_relaxed);
+            snap.activeRenderSlots = activeSinks;
+            snap.txPackets = diagTxPackets.load(std::memory_order_relaxed);
+            snap.rxPackets = diagRxPackets.load(std::memory_order_relaxed);
+            snap.txDtxHeartbeats = diagTxDtxHeartbeats.load(std::memory_order_relaxed);
+            snap.rxAuthDrops = diagRxAuthDrops.load(std::memory_order_relaxed);
+            snap.rxUnknownPeerDrops = diagRxUnknownPeerDrops.load(std::memory_order_relaxed);
+            snap.plcFrames = diagPlcFrames.load(std::memory_order_relaxed);
+            snap.lateDrops = diagLateDrops.load(std::memory_order_relaxed);
+            snap.jitterMs = diagJitterMs.load(std::memory_order_relaxed);
+            snap.loopbackCallbacks = diagLoopbackCallbacks.load(std::memory_order_relaxed);
+            snap.loopbackNonZeroCallbacks = diagLoopbackNonZeroCallbacks.load(std::memory_order_relaxed);
+            snap.renderUnderruns = diagRenderUnderruns.load(std::memory_order_relaxed);
+            snap.aecActive = aecActive.load(std::memory_order_relaxed);
+            snap.txMicPackets = diagTxMicPackets.load(std::memory_order_relaxed);
+            snap.rxMicPackets = diagRxMicPackets.load(std::memory_order_relaxed);
+            snap.virtualMicNonZeroFrames = diagVirtualMicNonZeroFrames.load(std::memory_order_relaxed);
+            return snap;
+        }
+
         void SyncRustDynamicLatenciesNonRt() noexcept
         {
             if (!IsRustBackendActive())
@@ -1763,6 +1891,7 @@ namespace AudioMixer
             {
                 slot.worker.join();
             }
+            ReleaseRustRenderSlotNonRt(idx);
             slot.workerExited.store(false, std::memory_order_relaxed);
             slot.voluntaryStop.store(false, std::memory_order_relaxed);
             slot.stopRequested.store(false, std::memory_order_relaxed);
@@ -4016,7 +4145,7 @@ namespace AudioMixer
         // 非 RT 初始化阶段探测 IAudioClient3 / WASAPI 采集端硬件延迟并上报 Rust Core
         UINT32 loopbackBufferFrames = 0u;
         (void)audioClient->GetBufferSize(&loopbackBufferFrames);
-        WasapiLatencyProbeResult const latencyProbe = ProbeWasapiEndpointLatencyWin32(
+        WasapiLatencyProbeResult latencyProbe = ProbeWasapiEndpointLatencyWin32(
             audioClient.Get(),
             wf.Format.nSamplesPerSec,
             loopbackBufferFrames);
@@ -4030,18 +4159,33 @@ namespace AudioMixer
             return;
         }
         {
+            // 部分 WASAPI 共享模式驱动在 Start() 前 GetStreamLatency 返回 0 或占位值，启动后立即重探刷新
+            WasapiLatencyProbeResult const postStartProbe = ProbeWasapiEndpointLatencyWin32(
+                audioClient.Get(),
+                wf.Format.nSamplesPerSec,
+                loopbackBufferFrames);
+            if (postStartProbe.streamLatencyUs > 0u || postStartProbe.totalHwLatencyUs != latencyProbe.totalHwLatencyUs)
+            {
+                latencyProbe = postStartProbe;
+                rustSysCaptureCtx.hwLatencyUs.store(latencyProbe.totalHwLatencyUs, std::memory_order_relaxed);
+                UpdateRustEndpointLatencyNonRt(kRustSysCaptureSlot, latencyProbe.totalHwLatencyUs);
+            }
+        }
+        {
             uint64_t const startedNowMs = SteadyNowMs();
             uint64_t const elapsedMs = (startedNowMs >= startBeginMs) ? (startedNowMs - startBeginMs) : 0u;
             LogAudioInfo("[Audio] loopback start ok sr=" + std::to_string(wf.Format.nSamplesPerSec)
                 + " ch=" + std::to_string(wf.Format.nChannels)
                 + " iaudioClient3=" + (latencyProbe.usedAudioClient3 ? "1" : "0")
                 + " hwLatencyUs=" + std::to_string(latencyProbe.totalHwLatencyUs)
+                + " streamLatencyUs=" + std::to_string(latencyProbe.streamLatencyUs)
                 + " elapsed=" + std::to_string(elapsedMs) + "ms");
         }
 
         // RT 循环内零堆分配预分配缓冲
         std::array<float, 1920 * 2> silenceBuf{};
         std::array<float, 1920> aecRefMonoBuf{};
+        int64_t lastSysCaptureMonoUs = 0;
         HANDLE const loopWaits[2] = { loopbackStopEvent.Get(), sampleEvent.Get() };
 
         while (!loopbackStop.load(std::memory_order_acquire) && running.load(std::memory_order_acquire))
@@ -4076,7 +4220,8 @@ namespace AudioMixer
                 BYTE* pData = nullptr;
                 UINT32 numFrames = 0;
                 DWORD flags = 0;
-                hr = captureClient->GetBuffer(&pData, &numFrames, &flags, nullptr, nullptr);
+                UINT64 qpcPos100ns = 0u;
+                hr = captureClient->GetBuffer(&pData, &numFrames, &flags, nullptr, &qpcPos100ns);
                 if (FAILED(hr))
                 {
                     exitGuard.SetHr(hr);
@@ -4114,10 +4259,16 @@ namespace AudioMixer
                         diagLoopbackNonZeroCallbacks.fetch_add(1u, std::memory_order_relaxed);
                     }
 
-                    // 0. Rust Sync v3 无锁 RT 采集推流（严格零锁零堆分配，送入非 RT PumpLocalCapture -> LocalSyncDelayLine）
+                    // 0. Rust Sync v3 无锁 RT 采集推流（严格零锁零堆分配，使用经校验的硬件 QPC 时间戳）
                     if (IsRustBackendActive() && rustSysCaptureReady.load(std::memory_order_acquire))
                     {
-                        int64_t const captureMonoUs = NowHostMonoUs();
+                        int64_t const captureMonoUs = ResolveWasapiCaptureMonoUs(
+                            qpcPos100ns,
+                            NowHostMonoUs(),
+                            lastSysCaptureMonoUs,
+                            static_cast<uint32_t>(clampedFrames),
+                            wf.Format.nSamplesPerSec);
+                        lastSysCaptureMonoUs = captureMonoUs;
                         (void)RustAudioSyncBridge::PushSysCaptureRt(
                             rustSysCaptureCtx.ring,
                             samples,
@@ -4308,7 +4459,7 @@ namespace AudioMixer
             }
 
             // 非 RT 初始化阶段探测 IAudioClient3 / WASAPI 渲染硬件周期与管线延迟，并上报 Rust Core
-            WasapiLatencyProbeResult const latencyProbe = ProbeWasapiEndpointLatencyWin32(
+            WasapiLatencyProbeResult latencyProbe = ProbeWasapiEndpointLatencyWin32(
                 audioClient.Get(),
                 wf.Format.nSamplesPerSec,
                 bufferFrames);
@@ -4353,6 +4504,21 @@ namespace AudioMixer
             {
                 exitGuard.SetHr(hr);
                 break;
+            }
+            {
+                // 部分 WASAPI 共享模式驱动在 Start() 前 GetStreamLatency 返回 0 或占位值，启动后立即重探刷新
+                WasapiLatencyProbeResult const postStartProbe = ProbeWasapiEndpointLatencyWin32(
+                    audioClient.Get(),
+                    wf.Format.nSamplesPerSec,
+                    bufferFrames);
+                if (postStartProbe.streamLatencyUs > 0u || postStartProbe.totalHwLatencyUs != latencyProbe.totalHwLatencyUs)
+                {
+                    latencyProbe = postStartProbe;
+                    slot.rustRenderCtx.hwLatencyUs.store(latencyProbe.totalHwLatencyUs, std::memory_order_relaxed);
+                    UpdateRustEndpointLatencyNonRt(
+                        kRustRenderSlotBase + static_cast<uint32_t>(slotIndex),
+                        latencyProbe.totalHwLatencyUs);
+                }
             }
             {
                 uint64_t const startedNowMs = SteadyNowMs();
@@ -4442,6 +4608,7 @@ namespace AudioMixer
                         mixBuf.data(),
                         toRender,
                         dacOutputMonoUs);
+                    diagSyncErrorUs.store(rr.sync_error_us, std::memory_order_relaxed);
                     if (rr.underrun_occurred != 0u)
                     {
                         diagRenderUnderruns.fetch_add(1u, std::memory_order_relaxed);
@@ -4731,6 +4898,8 @@ namespace AudioMixer
         std::array<float, kAecFrameSamples> zeroBlock{};
         size_t blockFill = 0u;
         int64_t currentBlockStartMonoUs = 0;
+        int64_t lastMicPacketMonoUs = 0;
+        int64_t lastRustMicPushMonoUs = 0;
         LinearGainRamp micGainRamp(activeMicMuted.load(std::memory_order_relaxed) ? 0.0f : activeMicGain.load(std::memory_order_relaxed), kAecFrameSamples);
         SoftKneeLimiter micLimiter(static_cast<double>(kDefaultSampleRateHz));
         HANDLE const loopWaits[2] = { micStopEvent.Get(), capEvent.Get() };
@@ -4776,12 +4945,17 @@ namespace AudioMixer
                     break;
                 }
 
-                // WASAPI pu64QPCPosition 为 100ns QPC 单位，代表本包首样本被硬件采集的时刻（与 NowHostMonoUs 同源）
-                int64_t const packetFirstSampleMonoUs = (qpcPos100ns > 0u)
-                    ? (static_cast<int64_t>(qpcPos100ns / 10u) - micInputLatencyUs)
-                    : (NowHostMonoUs()
-                        - static_cast<int64_t>((static_cast<uint64_t>(numFrames) * 1'000'000ull) / kDefaultSampleRateHz)
-                        - micInputLatencyUs);
+                // WASAPI pu64QPCPosition 为 100ns QPC 单位，经 500ms 合理窗口校验与严格单调推进
+                int64_t const fallbackPacketUs = NowHostMonoUs()
+                    - static_cast<int64_t>((static_cast<uint64_t>(numFrames) * 1'000'000ull) / kDefaultSampleRateHz);
+                int64_t const validatedPacketUs = ResolveWasapiCaptureMonoUs(
+                    qpcPos100ns,
+                    fallbackPacketUs,
+                    lastMicPacketMonoUs,
+                    numFrames,
+                    kDefaultSampleRateHz);
+                lastMicPacketMonoUs = validatedPacketUs;
+                int64_t const packetFirstSampleMonoUs = validatedPacketUs - micInputLatencyUs;
 
                 bool const isSilent = ((flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0u) || (pData == nullptr);
                 float const* src = reinterpret_cast<float const*>(pData);
@@ -4849,14 +5023,20 @@ namespace AudioMixer
                         micGainRamp.ProcessInPlace(blockBuf.data(), kAecFrameSamples, 1u);
                         micLimiter.ProcessInPlace(blockBuf.data(), kAecFrameSamples, 1u);
 
-                        // 2.5 Rust Sync v3 无锁 RT 麦克风采集推流（零锁零堆分配）
+                        // 2.5 Rust Sync v3 无锁 RT 麦克风采集推流（零锁零堆分配，采用经校验的硬件 QPC 时间戳）
                         if (IsRustBackendActive() && rustMicCaptureReady.load(std::memory_order_acquire))
                         {
+                            constexpr int64_t kMicBlockDurationUs =
+                                static_cast<int64_t>((static_cast<uint64_t>(kAecFrameSamples) * 1'000'000ull) / kDefaultSampleRateHz);
+                            int64_t const micPushMonoUs = (lastRustMicPushMonoUs > 0LL && currentBlockStartMonoUs <= lastRustMicPushMonoUs)
+                                ? (lastRustMicPushMonoUs + kMicBlockDurationUs)
+                                : currentBlockStartMonoUs;
+                            lastRustMicPushMonoUs = micPushMonoUs;
                             (void)RustAudioSyncBridge::PushMicCaptureRt(
                                 rustMicCaptureCtx.ring,
                                 blockBuf.data(),
                                 static_cast<uint32_t>(kAecFrameSamples),
-                                NowHostMonoUs());
+                                micPushMonoUs);
                         }
 
                         // 3. 按需推送给对端 UDP 订阅者
@@ -5984,6 +6164,7 @@ namespace AudioMixer
                     }
                     diagRxPackets.fetch_add(1u, std::memory_order_release);
                     if (!matchedPeer->syncClock) MapMediaTimestamp(pktBuf.data(), matchedPeer->mediaOffsetUs, false, ingestMonoUs);
+                    bool anySlotIngested = false;
                     for (size_t i = 0; i < kMaxActiveRenderers; ++i)
                     {
                         RenderSlot* slot = renderSlots[i].get();
@@ -6012,8 +6193,13 @@ namespace AudioMixer
                                     pktBuf.data(),
                                     static_cast<size_t>(n),
                                     ingestMonoUs);
+                                anySlotIngested = true;
                             }
                         }
+                    }
+                    if (anySlotIngested)
+                    {
+                        RefreshRustTelemetryNonRt();
                     }
                 }
                 continue;
@@ -6255,6 +6441,7 @@ namespace AudioMixer
                         std::this_thread::yield();
                     }
                     slot.worker.join();
+                    ReleaseRustRenderSlotNonRt(i);
                     slot.workerExited.store(false, std::memory_order_relaxed);
                     slot.voluntaryStop.store(false, std::memory_order_relaxed);
                     slot.stopRequested.store(false, std::memory_order_relaxed);
@@ -6676,17 +6863,43 @@ namespace AudioMixer
             && defaultOutputRoutedLocal
             && !localHostMuted
             && IsLoudspeakerOutput(defRenderKindCopy);
-        // 计算多机同步组活跃输出数量 |G|（用于 Rust Sync v3 零回声本地接管与 D_group 同步延迟计算）
+        // 按源计算多机同步组活跃输出数量 |G(S_m)|（用于 Rust Sync v3 零回声本地接管与 D_group 同步延迟计算）
         bool const useRustBackend = IsRustBackendActive();
-        uint32_t activeLocalSyncCount = 0u;
-        for (auto const& d : activeLocalOutputs)
+        OutputGainControlMode defOutputGainMode = OutputGainControlMode::OsEndpointHardware;
+        for (auto const& d : allCatalog)
         {
-            if (transientDegradedOutputs.find(d.platformUid) == transientDegradedOutputs.end())
+            if (!d.isInput && d.hostId == myHostId && !defRenderUid.empty() && d.platformUid == defRenderUid)
             {
-                ++activeLocalSyncCount;
+                defOutputGainMode = d.gainMode;
+                break;
             }
         }
-        uint32_t activeRemoteSyncCount = 0u;
+        int desiredDefaultOutVol = 50;
+        if (!defGlobalId.empty())
+        {
+            if (auto oIt = stateCopy.outputDevices.find(defGlobalId); oIt != stateCopy.outputDevices.end())
+            {
+                desiredDefaultOutVol = std::clamp(oIt->second.volume, 0, 100);
+            }
+        }
+
+        std::map<std::string, uint32_t> outputsPerSource;
+        std::map<std::string, uint32_t> remoteOutputsPerSource;
+        for (auto const& d : activeLocalOutputs)
+        {
+            if (transientDegradedOutputs.find(d.platformUid) != transientDegradedOutputs.end())
+            {
+                continue;
+            }
+            auto const& routed = routedHostsByOutput[d.globalId];
+            for (auto const& srcHostId : routed)
+            {
+                if (isHostAudible(srcHostId))
+                {
+                    ++outputsPerSource[srcHostId];
+                }
+            }
+        }
         for (auto const& desc : allCatalog)
         {
             if (desc.isInput || desc.hostId == myHostId || !desc.isOnline || desc.isSuspendedByDisconnect)
@@ -6699,23 +6912,51 @@ namespace AudioMixer
                 continue;
             }
             auto const routed = StateReducer::ResolveEffectiveRoutedHosts(stateCopy, desc.globalId, onlineHostIds);
-            if (!routed.empty())
+            for (auto const& srcHostId : routed)
             {
-                ++activeRemoteSyncCount;
+                if (isHostAudible(srcHostId))
+                {
+                    ++outputsPerSource[srcHostId];
+                    ++remoteOutputsPerSource[srcHostId];
+                }
             }
         }
-        if (remoteSubscribesLocalSys && activeRemoteSyncCount == 0u)
+        if (remoteSubscribesLocalSys && remoteOutputsPerSource[myHostId] == 0u && isHostAudible(myHostId))
         {
-            activeRemoteSyncCount = 1u;
+            ++outputsPerSource[myHostId];
+            ++remoteOutputsPerSource[myHostId];
         }
-        uint32_t const totalSyncOutputs = activeLocalSyncCount + activeRemoteSyncCount;
+
+        uint32_t maxOutputsPerSource = 0u;
+        bool hasRemoteInSharedSyncGroup = false;
+        for (auto const& [srcHostId, cnt] : outputsPerSource)
+        {
+            if (cnt > maxOutputsPerSource)
+            {
+                maxOutputsPerSource = cnt;
+            }
+            if (cnt >= 2u)
+            {
+                auto rIt = remoteOutputsPerSource.find(srcHostId);
+                if ((rIt != remoteOutputsPerSource.end() && rIt->second > 0u) || srcHostId != myHostId)
+                {
+                    hasRemoteInSharedSyncGroup = true;
+                }
+            }
+        }
+        uint32_t const localSourceFanout = outputsPerSource[myHostId];
         bool const localHostEffectivelySilent = localHostMuted || (localHostVol <= 0);
-        // Rust Sync v3 多机同步组（|G| >= 2）且本机默认输出接入本机音源时，启用 Per-Session Mute + WAL 本地同步接管路径
+        bool const defaultNeedsSoftwareDigitalGain =
+            (defOutputGainMode == OutputGainControlMode::PureSoftwareDigital) && (desiredDefaultOutVol < 100);
+        // 仅当本机音源自身被多输出共享（|G(localHost)| >= 2）或默认输出需混入远端/AEC/纯软件增益时才接管默认输出
         bool const rustLocalSyncTakeover = useRustBackend
-            && (totalSyncOutputs >= 2u)
             && defaultOutputRoutedLocal
             && !localHostEffectivelySilent
-            && !defRenderUid.empty();
+            && !defRenderUid.empty()
+            && (localSourceFanout >= 2u
+                || defaultOutputHasActiveRemote
+                || needDefaultAecLoopback
+                || defaultNeedsSoftwareDigitalGain);
 
         bool const bypass = StateReducer::ShouldUseDirectHardwareBypass(
             hasInboundRemoteAudio,
@@ -6723,7 +6964,9 @@ namespace AudioMixer
             activeLocalOutputGlobalIds,
             defGlobalId,
             localHostVol,
-            localHostMuted)
+            localHostMuted,
+            defOutputGainMode,
+            desiredDefaultOutVol)
             && defaultOnlyRoutedLocal
             && !needDefaultAecLoopback
             && !rustLocalSyncTakeover
@@ -6731,14 +6974,6 @@ namespace AudioMixer
         directHardwareBypass.store(bypass, std::memory_order_release);
 
         // 2. 管理 Process Loopback 与定向渲染槽（使用 4 组合零回声纯策略函数 + Rust Sync v3 同步组接管）
-        int desiredDefaultOutVol = 50;
-        if (!defGlobalId.empty())
-        {
-            if (auto oIt = stateCopy.outputDevices.find(defGlobalId); oIt != stateCopy.outputDevices.end())
-            {
-                desiredDefaultOutVol = std::clamp(oIt->second.volume, 0, 100);
-            }
-        }
         int const effectiveDefaultHwVol = (defaultOutputRoutedLocal && !defaultOutputHasActiveRemote && !localHostMuted)
             ? std::clamp(
                 static_cast<int>(std::lround(
@@ -6804,14 +7039,14 @@ namespace AudioMixer
         // 同步 Rust Core 控制面状态（延迟注册端点，空闲时零额外环形缓冲开销）
         if (useRustBackend && EnsureRustBridgeCreated(myHostId, myHostShortName))
         {
-            uint32_t const maxRemoteBudgetUs = (totalSyncOutputs >= 2u)
-                ? (wired ? 35000u : 55000u)
+            uint32_t const maxRemoteBudgetUs = (maxOutputsPerSource >= 2u && hasRemoteInSharedSyncGroup)
+                ? (wired ? 25000u : 45000u)
                 : 0u;
             {
                 std::lock_guard<std::mutex> bridgeLock(rustBridgeMutex);
                 if (rustBridge.IsValid())
                 {
-                    (void)rustBridge.SetSyncGroup(totalSyncOutputs, maxRemoteBudgetUs, !wired);
+                    (void)rustBridge.SetSyncGroup(maxOutputsPerSource, maxRemoteBudgetUs, !wired);
                 }
             }
             if (needLoopback)
@@ -7527,6 +7762,7 @@ namespace AudioMixer
                 && (nowMs - lastDiagEmitMs) >= kDiagnosticIntervalMs)
             {
                 lastDiagEmitMs = nowMs;
+                RefreshRustTelemetryNonRt();
                 AudioDiagnosticStatsPacket diag{};
                 std::function<void(AudioDiagnosticStatsPacket const&)> cb;
                 {
@@ -7686,33 +7922,7 @@ namespace AudioMixer
             if (nowMs >= lastTelemetryEmitMs && (nowMs - lastTelemetryEmitMs) >= kTelemetryHeartbeatIntervalMs)
             {
                 lastTelemetryEmitMs = nowMs;
-                uint32_t activeSinks = 0u;
-                for (size_t i = 0; i < kMaxActiveRenderers; ++i)
-                {
-                    if (renderSlots[i] && renderSlots[i]->inUse.load(std::memory_order_acquire))
-                    {
-                        ++activeSinks;
-                    }
-                }
-                AudioTelemetrySnapshot snap{};
-                snap.isDirectBypass = directHardwareBypass.load(std::memory_order_relaxed);
-                snap.silenceLevel = silenceLevel.load(std::memory_order_relaxed);
-                snap.udpPort = boundUdpPort.load(std::memory_order_relaxed);
-                snap.activeRenderSlots = activeSinks;
-                snap.txPackets = diagTxPackets.load(std::memory_order_relaxed);
-                snap.rxPackets = diagRxPackets.load(std::memory_order_relaxed);
-                snap.txDtxHeartbeats = diagTxDtxHeartbeats.load(std::memory_order_relaxed);
-                snap.rxAuthDrops = diagRxAuthDrops.load(std::memory_order_relaxed);
-                snap.rxUnknownPeerDrops = diagRxUnknownPeerDrops.load(std::memory_order_relaxed);
-                snap.plcFrames = diagPlcFrames.load(std::memory_order_relaxed);
-                snap.jitterMs = diagJitterMs.load(std::memory_order_relaxed);
-                snap.loopbackCallbacks = diagLoopbackCallbacks.load(std::memory_order_relaxed);
-                snap.loopbackNonZeroCallbacks = diagLoopbackNonZeroCallbacks.load(std::memory_order_relaxed);
-                snap.renderUnderruns = diagRenderUnderruns.load(std::memory_order_relaxed);
-                snap.aecActive = aecActive.load(std::memory_order_relaxed);
-                snap.txMicPackets = diagTxMicPackets.load(std::memory_order_relaxed);
-                snap.rxMicPackets = diagRxMicPackets.load(std::memory_order_relaxed);
-                snap.virtualMicNonZeroFrames = diagVirtualMicNonZeroFrames.load(std::memory_order_relaxed);
+                AudioTelemetrySnapshot const snap = BuildTelemetrySnapshotNonRt();
                 if (auto line = telemetryFormatter.FormatIfActive(snap))
                 {
                     LogAudioInfo(*line);
@@ -7803,6 +8013,13 @@ namespace AudioMixer
         m_impl->diagRxAuthDrops.store(0u, std::memory_order_relaxed);
         m_impl->diagRxUnknownPeerDrops.store(0u, std::memory_order_relaxed);
         m_impl->diagPlcFrames.store(0u, std::memory_order_relaxed);
+        m_impl->diagLateDrops.store(0u, std::memory_order_relaxed);
+        m_impl->diagSyncErrorUs.store(0, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> bridgeLock(m_impl->rustBridgeMutex);
+            m_impl->lastRustPlcFrames = 0u;
+            m_impl->lastRustLateDrops = 0u;
+        }
         m_impl->diagLoopbackCallbacks.store(0u, std::memory_order_relaxed);
         m_impl->diagLoopbackNonZeroCallbacks.store(0u, std::memory_order_relaxed);
         m_impl->diagRenderUnderruns.store(0u, std::memory_order_relaxed);
@@ -7998,16 +8215,13 @@ namespace AudioMixer
             m_impl->chirpCalibrationActive.store(false, std::memory_order_release);
             for (size_t i = 0; i < kMaxActiveRenderers; ++i)
             {
-                if (m_impl->renderSlots[i])
-                {
-                    m_impl->renderSlots[i]->rustRenderReady.store(false, std::memory_order_release);
-                    m_impl->renderSlots[i]->rustRenderCtx.ctx = nullptr;
-                    m_impl->renderSlots[i]->lastReportedRustLatencyUs = 0u;
-                }
+                m_impl->ReleaseRustRenderSlotNonRt(i);
             }
             {
                 std::lock_guard<std::mutex> bridgeLock(m_impl->rustBridgeMutex);
                 m_impl->rustBridge.Reset();
+                m_impl->lastRustPlcFrames = 0u;
+                m_impl->lastRustLateDrops = 0u;
             }
             m_impl->rustSysCaptureCtx.ring = nullptr;
             m_impl->rustMicCaptureCtx.ring = nullptr;
@@ -8048,16 +8262,13 @@ namespace AudioMixer
         m_impl->chirpCalibrationActive.store(false, std::memory_order_release);
         for (size_t i = 0; i < kMaxActiveRenderers; ++i)
         {
-            if (m_impl->renderSlots[i])
-            {
-                m_impl->renderSlots[i]->rustRenderReady.store(false, std::memory_order_release);
-                m_impl->renderSlots[i]->rustRenderCtx.ctx = nullptr;
-                m_impl->renderSlots[i]->lastReportedRustLatencyUs = 0u;
-            }
+            m_impl->ReleaseRustRenderSlotNonRt(i);
         }
         {
             std::lock_guard<std::mutex> bridgeLock(m_impl->rustBridgeMutex);
             m_impl->rustBridge.Reset();
+            m_impl->lastRustPlcFrames = 0u;
+            m_impl->lastRustLateDrops = 0u;
         }
         m_impl->rustSysCaptureCtx.ring = nullptr;
         m_impl->rustMicCaptureCtx.ring = nullptr;
@@ -8221,13 +8432,37 @@ namespace AudioMixer
                 localHostVol = hIt->second.volume;
                 localHostMuted = hIt->second.muted;
             }
+            OutputGainControlMode defOutputGainMode = OutputGainControlMode::OsEndpointHardware;
+            for (auto const& out : m_impl->localCatalog.outputs)
+            {
+                if (!m_impl->defaultRenderPlatformUid.empty() && out.platformUid == m_impl->defaultRenderPlatformUid)
+                {
+                    defOutputGainMode = out.gainMode;
+                    break;
+                }
+            }
+            int defOutVol = 50;
+            if (!defGid.empty())
+            {
+                if (auto oIt = state.outputDevices.find(defGid); oIt != state.outputDevices.end())
+                {
+                    defOutVol = std::clamp(oIt->second.volume, 0, 100);
+                }
+            }
             bool const defaultOnlyRoutedLocal = activeLocalOutIds.empty()
                 || (activeLocalOutIds.size() == 1u
                     && activeLocalOutIds[0] == defGid
                     && defRoutedLocal
                     && !defHasActiveRemote);
             computedBypass = StateReducer::ShouldUseDirectHardwareBypass(
-                hasInboundRemote, anyPeerSubSys, activeLocalOutIds, defGid, localHostVol, localHostMuted)
+                hasInboundRemote,
+                anyPeerSubSys,
+                activeLocalOutIds,
+                defGid,
+                localHostVol,
+                localHostMuted,
+                defOutputGainMode,
+                defOutVol)
                 && defaultOnlyRoutedLocal;
 
 #ifndef _WIN32
@@ -8503,6 +8738,7 @@ namespace AudioMixer
     {
         AudioDiagnosticStatsPacket pkt{};
         if (!m_impl) return pkt;
+        m_impl->RefreshRustTelemetryNonRt();
         {
             std::lock_guard<std::mutex> lock(m_impl->stateMutex);
             pkt.hostId = m_impl->localHostId;
@@ -8514,6 +8750,12 @@ namespace AudioMixer
         pkt.aecDelayMs = m_impl->diagAecDelayMs.load(std::memory_order_relaxed);
         pkt.aecErleDb = m_impl->diagAecErleDb.load(std::memory_order_relaxed);
         return pkt;
+    }
+
+    AudioTelemetrySnapshot AudioMixerEngine::GetTelemetrySnapshot() const
+    {
+        if (!m_impl) return {};
+        return m_impl->BuildTelemetrySnapshotNonRt();
     }
 
     uint16_t AudioMixerEngine::GetBoundUdpPort() const noexcept

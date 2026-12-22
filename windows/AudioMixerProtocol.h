@@ -937,6 +937,111 @@ namespace AudioMixer
             }
             return false;
         }
+        inline std::string ExtractDisplayInterfaceTag(std::string_view rawName)
+        {
+            std::string const lower = ToAsciiLower(rawName);
+            if (lower.find("thunderbolt") != std::string::npos)
+            {
+                return "TB";
+            }
+            if (lower.find("usb-c") != std::string::npos || lower.find("type-c") != std::string::npos)
+            {
+                return "USB-C";
+            }
+            if (lower.find("displayport") != std::string::npos
+                || lower.find("dp audio") != std::string::npos
+                || lower.find("(dp") != std::string::npos
+                || lower.find(" dp)") != std::string::npos
+                || lower.find("-dp") != std::string::npos
+                || lower.find("_dp") != std::string::npos)
+            {
+                return "DP";
+            }
+            if (lower.find("hdmi") != std::string::npos)
+            {
+                return "HDMI";
+            }
+            return {};
+        }
+
+        inline void DisambiguateDuplicateDisplaySpeakerNames(
+            std::vector<AudioEndpointDescriptor>& localOutputs,
+            std::vector<std::string> const& originalNames)
+        {
+            std::map<std::string, std::vector<size_t>> groupsByLowerName;
+            for (size_t i = 0u; i < localOutputs.size(); ++i)
+            {
+                auto const& ep = localOutputs[i];
+                if (ep.isInput || ep.kind != AudioEndpointKind::DisplaySpeaker || ep.displayName.empty())
+                {
+                    continue;
+                }
+                groupsByLowerName[ToAsciiLower(ep.displayName)].push_back(i);
+            }
+
+            for (auto& [lowerKey, indices] : groupsByLowerName)
+            {
+                (void)lowerKey;
+                if (indices.size() < 2u)
+                {
+                    continue;
+                }
+
+                // 尝试使用简洁接口标签（HDMI / DP / USB-C / TB）区分；仅当全部非空且两两唯一时采用
+                std::vector<std::string> tags;
+                tags.reserve(indices.size());
+                bool allTagsDistinct = true;
+                for (size_t idx : indices)
+                {
+                    std::string tag = (idx < originalNames.size())
+                        ? ExtractDisplayInterfaceTag(originalNames[idx])
+                        : std::string{};
+                    if (tag.empty() && localOutputs[idx].linkedDisplayKey.has_value())
+                    {
+                        tag = ExtractDisplayInterfaceTag(*localOutputs[idx].linkedDisplayKey);
+                    }
+                    if (tag.empty())
+                    {
+                        allTagsDistinct = false;
+                        break;
+                    }
+                    if (std::find(tags.begin(), tags.end(), tag) != tags.end())
+                    {
+                        allTagsDistinct = false;
+                        break;
+                    }
+                    tags.push_back(std::move(tag));
+                }
+
+                if (allTagsDistinct)
+                {
+                    for (size_t k = 0u; k < indices.size(); ++k)
+                    {
+                        localOutputs[indices[k]].displayName += " (" + tags[k] + ")";
+                    }
+                    continue;
+                }
+
+                // 否则按稳定标识排序附加极简序号 #1 / #2 ...（严格单色纯文本，无 Emoji）
+                std::sort(indices.begin(), indices.end(), [&](size_t a, size_t b) noexcept {
+                    auto const& ea = localOutputs[a];
+                    auto const& eb = localOutputs[b];
+                    std::string_view const ka = ea.linkedDisplayKey.has_value()
+                        ? std::string_view(*ea.linkedDisplayKey)
+                        : std::string_view{};
+                    std::string_view const kb = eb.linkedDisplayKey.has_value()
+                        ? std::string_view(*eb.linkedDisplayKey)
+                        : std::string_view{};
+                    if (ka != kb) return ka < kb;
+                    if (ea.platformUid != eb.platformUid) return ea.platformUid < eb.platformUid;
+                    return ea.globalId < eb.globalId;
+                });
+                for (size_t k = 0u; k < indices.size(); ++k)
+                {
+                    localOutputs[indices[k]].displayName += " #" + std::to_string(k + 1u);
+                }
+            }
+        }
     } // namespace CatalogMatchDetail
 
     // 原地将真实本地 WASAPI .DisplaySpeaker 端点与在线外接屏配对（对齐 macOS AudioMixerCoordinator）：
@@ -945,8 +1050,21 @@ namespace AudioMixer
         std::vector<AudioEndpointDescriptor>& localOutputs,
         std::vector<OnlineDisplaySpeakerTarget> const& onlineDisplays)
     {
-        if (localOutputs.empty() || onlineDisplays.empty())
+        if (localOutputs.empty())
         {
+            return 0u;
+        }
+
+        std::vector<std::string> originalNames;
+        originalNames.reserve(localOutputs.size());
+        for (auto const& ep : localOutputs)
+        {
+            originalNames.push_back(ep.displayName);
+        }
+
+        if (onlineDisplays.empty())
+        {
+            CatalogMatchDetail::DisambiguateDuplicateDisplaySpeakerNames(localOutputs, originalNames);
             return 0u;
         }
 
@@ -965,6 +1083,7 @@ namespace AudioMixer
         }
         if (physicalCount == 0u)
         {
+            CatalogMatchDetail::DisambiguateDuplicateDisplaySpeakerNames(localOutputs, originalNames);
             return 0u;
         }
 
@@ -1065,6 +1184,7 @@ namespace AudioMixer
             }
             ++boundCount;
         }
+        CatalogMatchDetail::DisambiguateDuplicateDisplaySpeakerNames(localOutputs, originalNames);
         return boundCount;
     }
 
@@ -2336,13 +2456,20 @@ namespace AudioMixer
             std::vector<std::string> const& activeLocalOutputGlobalIds,
             std::string_view systemDefaultOutputGlobalId,
             int localHostVolume,
-            bool localHostMuted) noexcept
+            bool localHostMuted,
+            OutputGainControlMode defaultOutputGainMode = OutputGainControlMode::OsEndpointHardware,
+            int defaultOutputVolume = 100) noexcept
         {
             if (hasInboundRemoteStream || hasRemoteSubscriberToLocal)
             {
                 return false;
             }
             if (localHostMuted || localHostVolume != 100)
+            {
+                return false;
+            }
+            if (defaultOutputGainMode == OutputGainControlMode::PureSoftwareDigital
+                && defaultOutputVolume < 100)
             {
                 return false;
             }
