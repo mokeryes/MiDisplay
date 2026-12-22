@@ -733,6 +733,11 @@ final class PeerLinkController: ObservableObject {
             let mfgWeek = display.manufactureWeek ?? cached?.manufactureWeek
             let mfgYear = display.manufactureYear ?? cached?.manufactureYear
             let transport = display.transportFamily?.rawValue ?? cached?.transportFamily
+            let refreshRateHz: Int? = {
+                if let hz = display.refreshRateHz, hz > 0 { return hz }
+                if let cachedHz = cached?.refreshRateHz, cachedHz > 0 { return cachedHz }
+                return nil
+            }()
             let orientedW = display.orientedWidthMm > 0 ? display.orientedWidthMm : (cached?.orientedWidthMm ?? 508.0)
             let orientedH = display.orientedHeightMm > 0 ? display.orientedHeightMm : (cached?.orientedHeightMm ?? 285.75)
 
@@ -760,7 +765,8 @@ final class PeerLinkController: ObservableObject {
                 smartMonitorId: binding?.smartMonitorId ?? cached?.smartMonitorId,
                 manufactureWeek: mfgWeek,
                 manufactureYear: mfgYear,
-                transportFamily: transport
+                transportFamily: transport,
+                refreshRateHz: refreshRateHz
             )
             if display.isActive {
                 cachedLocalDisplayMetadata[display.stableSettingsKey] = descriptor
