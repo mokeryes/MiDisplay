@@ -1,0 +1,1399 @@
+import CoreGraphics
+import Foundation
+
+// MARK: - Physical Display Topology Config (Wire 0x11 + Local Persistence, CONTRACT.md §2)
+
+struct PhysicalPortEntry: Codable, Equatable, Sendable {
+    var portId: String
+    var kind: String            // "dp" | "hdmi" | "usbc" | "other"
+    var label: String
+    var hostId: String?
+    var endpointKey: String?
+    var confirmed: Bool
+    var detected: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case portId
+        case kind
+        case label
+        case hostId
+        case endpointKey
+        case confirmed
+        case detected
+    }
+
+    init(
+        portId: String,
+        kind: String,
+        label: String,
+        hostId: String? = nil,
+        endpointKey: String? = nil,
+        confirmed: Bool = false,
+        detected: Bool = false
+    ) {
+        self.portId = portId
+        self.kind = Self.normalizeKind(kind)
+        self.label = Self.truncate(label, maxCodePoints: 32)
+        self.hostId = Self.normalizeOptionalString(hostId)
+        self.endpointKey = Self.normalizeOptionalString(endpointKey)
+        self.confirmed = confirmed
+        self.detected = detected
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.portId = try c.decodeIfPresent(String.self, forKey: .portId) ?? UUID().uuidString.lowercased()
+        let rawKind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "other"
+        self.kind = Self.normalizeKind(rawKind)
+        let rawLabel = try c.decodeIfPresent(String.self, forKey: .label) ?? Self.defaultLabel(forKind: self.kind)
+        self.label = Self.truncate(rawLabel, maxCodePoints: 32)
+        self.hostId = Self.normalizeOptionalString(try c.decodeIfPresent(String.self, forKey: .hostId))
+        self.endpointKey = Self.normalizeOptionalString(try c.decodeIfPresent(String.self, forKey: .endpointKey))
+        self.confirmed = try c.decodeIfPresent(Bool.self, forKey: .confirmed) ?? false
+        self.detected = try c.decodeIfPresent(Bool.self, forKey: .detected) ?? false
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(portId, forKey: .portId)
+        try c.encode(Self.normalizeKind(kind), forKey: .kind)
+        try c.encode(Self.truncate(label, maxCodePoints: 32), forKey: .label)
+        try c.encodeIfPresent(Self.normalizeOptionalString(hostId), forKey: .hostId)
+        try c.encodeIfPresent(Self.normalizeOptionalString(endpointKey), forKey: .endpointKey)
+        try c.encode(confirmed, forKey: .confirmed)
+        try c.encode(detected, forKey: .detected)
+    }
+
+    static func normalizeKind(_ raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "dp", "displayport":
+            return "dp"
+        case "hdmi":
+            return "hdmi"
+        case "usbc", "usb-c", "typec", "type-c":
+            return "usbc"
+        default:
+            return "other"
+        }
+    }
+
+    static func defaultLabel(forKind kind: String) -> String {
+        switch normalizeKind(kind) {
+        case "dp": return "DP"
+        case "hdmi": return "HDMI"
+        case "usbc": return "USB-C"
+        default: return "信号口"
+        }
+    }
+
+    static func normalizeOptionalString(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    static func truncate(_ raw: String, maxCodePoints: Int) -> String {
+        guard maxCodePoints > 0 else { return "" }
+        if raw.unicodeScalars.count <= maxCodePoints {
+            return raw
+        }
+        return String(String.UnicodeScalarView(raw.unicodeScalars.prefix(maxCodePoints)))
+    }
+}
+
+struct PhysicalMergedGroup: Codable, Equatable, Sendable {
+    var groupId: String
+    var endpointKeys: [String]
+    var activePortId: String?
+    var ports: [PhysicalPortEntry]
+
+    enum CodingKeys: String, CodingKey {
+        case groupId
+        case endpointKeys
+        case activePortId
+        case ports
+    }
+
+    init(
+        groupId: String,
+        endpointKeys: [String],
+        activePortId: String? = nil,
+        ports: [PhysicalPortEntry] = []
+    ) {
+        self.groupId = groupId
+        self.endpointKeys = endpointKeys
+        self.activePortId = PhysicalPortEntry.normalizeOptionalString(activePortId)
+        self.ports = Array(ports.prefix(8))
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.groupId = try c.decodeIfPresent(String.self, forKey: .groupId) ?? "grp-\(UUID().uuidString.prefix(8).lowercased())"
+        self.endpointKeys = try c.decodeIfPresent([String].self, forKey: .endpointKeys) ?? []
+        self.activePortId = PhysicalPortEntry.normalizeOptionalString(try c.decodeIfPresent(String.self, forKey: .activePortId))
+        self.ports = Array((try c.decodeIfPresent([PhysicalPortEntry].self, forKey: .ports) ?? []).prefix(8))
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(groupId, forKey: .groupId)
+        try c.encode(endpointKeys, forKey: .endpointKeys)
+        try c.encodeIfPresent(PhysicalPortEntry.normalizeOptionalString(activePortId), forKey: .activePortId)
+        try c.encode(Array(ports.prefix(8)), forKey: .ports)
+    }
+}
+
+struct PhysicalStandaloneOverride: Codable, Equatable, Sendable {
+    var endpointKey: String
+    var activePortId: String?
+    var ports: [PhysicalPortEntry]
+
+    enum CodingKeys: String, CodingKey {
+        case endpointKey
+        case activePortId
+        case ports
+    }
+
+    init(
+        endpointKey: String,
+        activePortId: String? = nil,
+        ports: [PhysicalPortEntry] = []
+    ) {
+        self.endpointKey = endpointKey
+        self.activePortId = PhysicalPortEntry.normalizeOptionalString(activePortId)
+        self.ports = Array(ports.prefix(8))
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.endpointKey = try c.decode(String.self, forKey: .endpointKey)
+        self.activePortId = PhysicalPortEntry.normalizeOptionalString(try c.decodeIfPresent(String.self, forKey: .activePortId))
+        self.ports = Array((try c.decodeIfPresent([PhysicalPortEntry].self, forKey: .ports) ?? []).prefix(8))
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(endpointKey, forKey: .endpointKey)
+        try c.encodeIfPresent(PhysicalPortEntry.normalizeOptionalString(activePortId), forKey: .activePortId)
+        try c.encode(Array(ports.prefix(8)), forKey: .ports)
+    }
+}
+
+struct PhysicalTopologyConfig: Codable, Equatable, Sendable {
+    var revision: UInt64
+    var updatedAtMs: Int64
+    var originHostId: String
+    var mergedGroups: [PhysicalMergedGroup]
+    var standaloneOverrides: [PhysicalStandaloneOverride]
+    var splitPairs: [String]
+
+    static let empty = PhysicalTopologyConfig()
+
+    var isDefaultEmpty: Bool {
+        revision == 0 && mergedGroups.isEmpty && standaloneOverrides.isEmpty && splitPairs.isEmpty
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case revision
+        case updatedAtMs
+        case originHostId
+        case mergedGroups
+        case standaloneOverrides
+        case splitPairs
+    }
+
+    init(
+        revision: UInt64 = 0,
+        updatedAtMs: Int64 = 0,
+        originHostId: String = "",
+        mergedGroups: [PhysicalMergedGroup] = [],
+        standaloneOverrides: [PhysicalStandaloneOverride] = [],
+        splitPairs: [String] = []
+    ) {
+        self.revision = revision
+        self.updatedAtMs = updatedAtMs
+        self.originHostId = originHostId
+        self.mergedGroups = mergedGroups
+        self.standaloneOverrides = standaloneOverrides
+        self.splitPairs = Self.canonicalizeSplitPairs(splitPairs)
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.revision = try c.decodeIfPresent(UInt64.self, forKey: .revision) ?? 0
+        self.updatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .updatedAtMs) ?? 0
+        self.originHostId = try c.decodeIfPresent(String.self, forKey: .originHostId) ?? ""
+        self.mergedGroups = try c.decodeIfPresent([PhysicalMergedGroup].self, forKey: .mergedGroups) ?? []
+        self.standaloneOverrides = try c.decodeIfPresent([PhysicalStandaloneOverride].self, forKey: .standaloneOverrides) ?? []
+        self.splitPairs = Self.canonicalizeSplitPairs(try c.decodeIfPresent([String].self, forKey: .splitPairs) ?? [])
+    }
+
+    // MARK: - Canonical Keys & LWW Rules (CONTRACT.md §2)
+
+    static func endpointKey(hostId: String, displayKey: String) -> String {
+        "\(hostId)|\(displayKey)"
+    }
+
+    static func parseEndpointKey(_ key: String) -> (hostId: String, displayKey: String)? {
+        guard let sep = key.firstIndex(of: "|") else { return nil }
+        let hostId = String(key[..<sep])
+        let displayKey = String(key[key.index(after: sep)...])
+        guard !hostId.isEmpty, !displayKey.isEmpty else { return nil }
+        return (hostId, displayKey)
+    }
+
+    static func asciiLessThan(_ lhs: String, _ rhs: String) -> Bool {
+        lhs.utf8.lexicographicallyPrecedes(rhs.utf8)
+    }
+
+    static func canonicalSplitPairKey(_ a: String, _ b: String) -> String {
+        if asciiLessThan(a, b) || a == b {
+            return "\(a)+\(b)"
+        }
+        return "\(b)+\(a)"
+    }
+
+    static func canonicalizeSplitPairs(_ pairs: [String]) -> [String] {
+        var set = Set<String>()
+        set.reserveCapacity(pairs.count)
+        for p in pairs {
+            let trimmed = p.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            set.insert(trimmed)
+        }
+        return set.sorted(by: asciiLessThan)
+    }
+
+    /// 严格 LWW 仲裁（CONTRACT.md §2）：
+    /// 1. `incoming.revision > current.revision`
+    /// 2. `revision` 相等且 `incoming.updatedAtMs > current.updatedAtMs`
+    /// 3. `revision` 与 `updatedAtMs` 均相等且 `incoming.originHostId > current.originHostId`（ASCII 字典序）
+    static func shouldAccept(incoming: PhysicalTopologyConfig, over current: PhysicalTopologyConfig) -> Bool {
+        if incoming.revision != current.revision {
+            return incoming.revision > current.revision
+        }
+        if incoming.updatedAtMs != current.updatedAtMs {
+            return incoming.updatedAtMs > current.updatedAtMs
+        }
+        return asciiLessThan(current.originHostId, incoming.originHostId)
+    }
+
+    func containsSplitPair(_ epA: String, _ epB: String) -> Bool {
+        let key = Self.canonicalSplitPairKey(epA, epB)
+        return splitPairs.contains(key)
+    }
+
+    func mergedGroup(containingEndpointA epA: String, endpointB epB: String) -> PhysicalMergedGroup? {
+        mergedGroups.first { group in
+            group.endpointKeys.contains(epA) && group.endpointKeys.contains(epB)
+        }
+    }
+
+    func mergedGroup(containingEndpoint ep: String) -> PhysicalMergedGroup? {
+        mergedGroups.first { $0.endpointKeys.contains(ep) }
+    }
+}
+
+// MARK: - Resolved View-Model & OS Action Types
+
+struct ResolvedPhysicalHost: Equatable, Sendable {
+    let id: UInt32          // 0 = Windows, 1 = Mac
+    let hostId: String
+    let name: String
+    let local: Bool
+    let online: Bool
+}
+
+struct ResolvedPhysicalPort: Equatable, Sendable {
+    let portId: String
+    let monitorKey: String
+    let label: String
+    let kind: String        // "dp" | "hdmi" | "usbc" | "other"
+    let host: Int32         // -1 = unwired, 0 = Windows, 1 = Mac
+    let hostId: String?
+    let endpointKey: String?
+    let confirmed: Bool
+    let active: Bool
+    let detected: Bool
+    let canActivate: Bool
+}
+
+struct ResolvedPhysicalMonitor: Equatable, Sendable {
+    let stableKey: String
+    let groupId: String?
+    let endpointKeys: [String]
+    let name: String
+    let pnp: String
+    let week: UInt32
+    let year: UInt32
+    let mmW: UInt32
+    let mmH: UInt32
+    let pxW: UInt32
+    let pxH: UInt32
+    let portrait: Bool
+    let builtin: Bool
+    let merged: Bool
+    let suspectGroup: UInt32
+    let suspectHint: String
+    let ports: [ResolvedPhysicalPort]
+}
+
+struct ResolvedPhysicalTopology: Equatable, Sendable {
+    let monitors: [ResolvedPhysicalMonitor]
+    let hosts: [ResolvedPhysicalHost]
+    let suspectCount: UInt32
+}
+
+enum PhysicalPortOsAction: Equatable, Sendable {
+    case enable(displayId: CGDirectDisplayID, displayKey: String)
+    case disable(displayId: CGDirectDisplayID, displayKey: String)
+}
+
+enum PhysicalTopologyActivateOutcome: Equatable, Sendable {
+    case applied
+    case protected
+    case denied
+}
+
+// MARK: - Pure Physical Topology Engine (Deterministic Grouping, Suspected-Duplicate Heuristic & Mutations)
+
+enum PhysicalTopologyEngine {
+    static let maxMonitors = 32
+    static let maxPortsPerMonitor = 8
+    static let maxHosts = 4
+    static let unwireHostValue: UInt32 = 0xFFFF
+
+    static func presetPortLabel(for value: UInt32) -> String? {
+        switch value {
+        case 1: return "DP"
+        case 2: return "HDMI"
+        case 3: return "USB-C"
+        case 4: return "HDMI 1"
+        case 5: return "HDMI 2"
+        case 6: return "DP 1"
+        case 7: return "DP 2"
+        default: return nil
+        }
+    }
+
+    static func manualPortSpec(for kindCode: UInt32) -> (kind: String, label: String)? {
+        switch kindCode {
+        case 1: return ("dp", "DP")
+        case 2: return ("hdmi", "HDMI")
+        case 3: return ("usbc", "USB-C")
+        default: return nil
+        }
+    }
+
+    private struct LiveEndpoint {
+        let endpointKey: String
+        let hostId: String
+        let hostUiId: Int32
+        let isLocal: Bool
+        let descriptor: PeerDisplayDescriptor
+        let normalizedPnp: String
+        let manufactureYear: Int
+        let manufactureWeek: Int
+        let transport: String?
+        let isPortrait: Bool
+    }
+
+    static func resolve(
+        localTopology: PeerHostTopology?,
+        peerTopology: PeerHostTopology?,
+        localHostId: String,
+        localHostName: String,
+        peerHostId: String?,
+        peerHostName: String?,
+        peerOs: String? = "windows",
+        peerOnline: Bool,
+        config: PhysicalTopologyConfig,
+        activeLocalPhysicalCount: Int
+    ) -> ResolvedPhysicalTopology {
+        _ = activeLocalPhysicalCount
+
+        let resolvedPeerHostId: String? = {
+            if let id = peerTopology?.hostId, !id.isEmpty { return id }
+            if let id = peerHostId, !id.isEmpty { return id }
+            return nil
+        }()
+        let resolvedPeerOs = PeerWireConstants.normalizeOsTag(peerTopology?.os ?? peerOs) ?? "windows"
+        let localUiHostId: Int32 = 1 // macOS is always 1 (Mac)
+        let peerUiHostId: Int32 = (resolvedPeerOs == "windows") ? 0 : 0
+
+        var hosts: [ResolvedPhysicalHost] = []
+        if let pId = resolvedPeerHostId {
+            let pName = PhysicalPortEntry.truncate(
+                (peerTopology?.hostName.isEmpty == false ? peerTopology!.hostName : (peerHostName ?? "Windows")),
+                maxCodePoints: 64
+            )
+            hosts.append(ResolvedPhysicalHost(
+                id: UInt32(peerUiHostId),
+                hostId: pId,
+                name: pName.isEmpty ? "Windows" : pName,
+                local: false,
+                online: peerOnline
+            ))
+        }
+        let lName = PhysicalPortEntry.truncate(localHostName.isEmpty ? "Mac" : localHostName, maxCodePoints: 64)
+        hosts.append(ResolvedPhysicalHost(
+            id: UInt32(localUiHostId),
+            hostId: localHostId,
+            name: lName,
+            local: true,
+            online: true
+        ))
+        hosts.sort { $0.id < $1.id }
+        if hosts.count > maxHosts {
+            hosts = Array(hosts.prefix(maxHosts))
+        }
+
+        func uiHostId(for hostId: String?) -> Int32 {
+            guard let hostId, !hostId.isEmpty else { return -1 }
+            if hostId == localHostId { return localUiHostId }
+            if let pId = resolvedPeerHostId, hostId == pId { return peerUiHostId }
+            return -1
+        }
+
+        // Collect all live endpoints across local + peer topologies
+        var endpointsByKey: [String: LiveEndpoint] = [:]
+        var orderedEndpoints: [LiveEndpoint] = []
+
+        func appendTopology(_ topo: PeerHostTopology?, isLocal: Bool) {
+            guard let topo else { return }
+            let hUi: Int32 = isLocal ? localUiHostId : peerUiHostId
+            for desc in topo.displays {
+                let epKey = PhysicalTopologyConfig.endpointKey(hostId: topo.hostId, displayKey: desc.displayKey)
+                guard endpointsByKey[epKey] == nil else { continue }
+                let pnp = desc.pnpId.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                let year = (desc.manufactureYear.flatMap { (1990...2245).contains($0) ? $0 : nil }) ?? 0
+                let week = (desc.manufactureWeek.flatMap { (1...54).contains($0) ? $0 : nil }) ?? 0
+                let transport = PeerDisplayDescriptor.normalizeTransportFamily(desc.transportFamily)
+                let portrait: Bool = !desc.isBuiltin && (
+                    desc.rotationDegrees == 90 || desc.rotationDegrees == 270
+                    || (desc.pixelWidth > 0 && desc.pixelHeight > desc.pixelWidth)
+                    || (desc.orientedHeightMm > desc.orientedWidthMm + 1.0)
+                )
+                let ep = LiveEndpoint(
+                    endpointKey: epKey,
+                    hostId: topo.hostId,
+                    hostUiId: hUi,
+                    isLocal: isLocal,
+                    descriptor: desc,
+                    normalizedPnp: pnp,
+                    manufactureYear: year,
+                    manufactureWeek: week,
+                    transport: transport,
+                    isPortrait: portrait
+                )
+                endpointsByKey[epKey] = ep
+                orderedEndpoints.append(ep)
+            }
+        }
+
+        appendTopology(localTopology, isLocal: true)
+        appendTopology(peerTopology, isLocal: false)
+
+        let splitPairSet = Set(config.splitPairs)
+        var assignedEndpoints = Set<String>()
+        var monitors: [ResolvedPhysicalMonitor] = []
+
+        // Helper: resolve ports + metadata for a merged group
+        func buildMergedMonitor(
+            stableKey: String,
+            groupId: String,
+            endpointKeys: [String],
+            persistedPorts: [PhysicalPortEntry],
+            activePortId: String?,
+            defaultConfirmed: Bool
+        ) -> ResolvedPhysicalMonitor? {
+            let liveEps = endpointKeys.compactMap { endpointsByKey[$0] }
+            guard !liveEps.isEmpty else { return nil }
+
+            // Representative display: prefer active local, then any active, then local, then first
+            let rep = liveEps.first(where: { $0.isLocal && $0.descriptor.isActive })
+                ?? liveEps.first(where: { $0.descriptor.isActive })
+                ?? liveEps.first(where: { $0.isLocal })
+                ?? liveEps[0]
+
+            // Build port list from persistedPorts + synthesize any missing live endpoints
+            var workingPorts: [PhysicalPortEntry] = []
+            var seenEndpointKeys = Set<String>()
+            for var port in persistedPorts {
+                if let epKey = port.endpointKey {
+                    seenEndpointKeys.insert(epKey)
+                    if endpointsByKey[epKey] != nil {
+                        port.detected = true
+                    }
+                }
+                workingPorts.append(port)
+            }
+            for ep in liveEps where !seenEndpointKeys.contains(ep.endpointKey) {
+                let kind = ep.transport ?? "other"
+                workingPorts.append(PhysicalPortEntry(
+                    portId: "det:\(ep.endpointKey)",
+                    kind: kind,
+                    label: PhysicalPortEntry.defaultLabel(forKind: kind),
+                    hostId: ep.hostId,
+                    endpointKey: ep.endpointKey,
+                    confirmed: defaultConfirmed,
+                    detected: true
+                ))
+                seenEndpointKeys.insert(ep.endpointKey)
+            }
+            if workingPorts.count > maxPortsPerMonitor {
+                workingPorts = Array(workingPorts.prefix(maxPortsPerMonitor))
+            }
+
+            let liveActiveCount = workingPorts.filter { port in
+                guard let epKey = port.endpointKey, let ep = endpointsByKey[epKey] else { return false }
+                return ep.descriptor.isActive
+            }.count
+
+            let resolvedPorts: [ResolvedPhysicalPort] = workingPorts.map { port in
+                let hostUi = uiHostId(for: port.hostId)
+                let active: Bool
+                if let epKey = port.endpointKey, let ep = endpointsByKey[epKey] {
+                    if !ep.descriptor.isActive {
+                        active = false
+                    } else if liveActiveCount > 1, let activePortId {
+                        active = (port.portId == activePortId)
+                    } else {
+                        active = true
+                    }
+                } else {
+                    active = (activePortId != nil && port.portId == activePortId && hostUi >= 0)
+                }
+                let canActivate = hostUi >= 0 && (workingPorts.count >= 2 || true)
+                return ResolvedPhysicalPort(
+                    portId: port.portId,
+                    monitorKey: stableKey,
+                    label: PhysicalPortEntry.truncate(port.label, maxCodePoints: 32),
+                    kind: PhysicalPortEntry.normalizeKind(port.kind),
+                    host: hostUi,
+                    hostId: port.hostId,
+                    endpointKey: port.endpointKey,
+                    confirmed: port.confirmed,
+                    active: active,
+                    detected: port.detected,
+                    canActivate: canActivate
+                )
+            }
+
+            let repPnp = liveEps.first(where: { !$0.normalizedPnp.isEmpty })?.normalizedPnp ?? rep.normalizedPnp
+            let repWeek = liveEps.first(where: { $0.manufactureWeek > 0 })?.manufactureWeek ?? 0
+            let repYear = liveEps.first(where: { $0.manufactureYear > 0 })?.manufactureYear ?? 0
+
+            return ResolvedPhysicalMonitor(
+                stableKey: stableKey,
+                groupId: groupId,
+                endpointKeys: endpointKeys,
+                name: PhysicalPortEntry.truncate(rep.descriptor.name, maxCodePoints: 64),
+                pnp: PhysicalPortEntry.truncate(repPnp, maxCodePoints: 16),
+                week: UInt32(max(0, repWeek)),
+                year: UInt32(max(0, repYear)),
+                mmW: UInt32(max(0, Int(rep.descriptor.orientedWidthMm.rounded()))),
+                mmH: UInt32(max(0, Int(rep.descriptor.orientedHeightMm.rounded()))),
+                pxW: UInt32(max(0, rep.descriptor.pixelWidth)),
+                pxH: UInt32(max(0, rep.descriptor.pixelHeight)),
+                portrait: rep.isPortrait,
+                builtin: rep.descriptor.isBuiltin,
+                merged: true,
+                suspectGroup: 0,
+                suspectHint: "",
+                ports: resolvedPorts
+            )
+        }
+
+        // 1. Authoritative persisted mergedGroups
+        for group in config.mergedGroups {
+            let groupLive = group.endpointKeys.filter { endpointsByKey[$0] != nil && !assignedEndpoints.contains($0) }
+            guard !groupLive.isEmpty else { continue }
+            let stableKey = "grp:\(group.groupId)"
+            if let mon = buildMergedMonitor(
+                stableKey: stableKey,
+                groupId: group.groupId,
+                endpointKeys: group.endpointKeys,
+                persistedPorts: group.ports,
+                activePortId: group.activePortId,
+                defaultConfirmed: true
+            ) {
+                monitors.append(mon)
+                for epKey in group.endpointKeys {
+                    assignedEndpoints.insert(epKey)
+                }
+            }
+        }
+
+        // 2. Hard Confirmed Match (same smartMonitorId, OR same 7-char pnpId + non-zero serialNumber, not in splitPairs)
+        let remainingAfterExplicit = orderedEndpoints
+            .filter { !assignedEndpoints.contains($0.endpointKey) && !$0.descriptor.isBuiltin }
+            .sorted { PhysicalTopologyConfig.asciiLessThan($0.endpointKey, $1.endpointKey) }
+
+        var hardCandidates: [(LiveEndpoint, LiveEndpoint, String)] = []
+        for i in 0..<remainingAfterExplicit.count {
+            let a = remainingAfterExplicit[i]
+            for j in (i + 1)..<remainingAfterExplicit.count {
+                let b = remainingAfterExplicit[j]
+                guard a.hostId != b.hostId else { continue }
+                let pairKey = PhysicalTopologyConfig.canonicalSplitPairKey(a.endpointKey, b.endpointKey)
+                guard !splitPairSet.contains(pairKey) else { continue }
+                if isHardConfirmedMatch(a, b) {
+                    hardCandidates.append((a, b, pairKey))
+                }
+            }
+        }
+        hardCandidates.sort { PhysicalTopologyConfig.asciiLessThan($0.2, $1.2) }
+        for (a, b, pairKey) in hardCandidates {
+            guard !assignedEndpoints.contains(a.endpointKey),
+                  !assignedEndpoints.contains(b.endpointKey) else { continue }
+            let stableKey = "hard:\(pairKey)"
+            let eps = [a.endpointKey, b.endpointKey].sorted(by: PhysicalTopologyConfig.asciiLessThan)
+            if let mon = buildMergedMonitor(
+                stableKey: stableKey,
+                groupId: stableKey,
+                endpointKeys: eps,
+                persistedPorts: [],
+                activePortId: nil,
+                defaultConfirmed: true
+            ) {
+                monitors.append(mon)
+                assignedEndpoints.insert(a.endpointKey)
+                assignedEndpoints.insert(b.endpointKey)
+            }
+        }
+
+        // 3. Suspected Same-Physical-Monitor Pairing (deterministic 1-to-1 greedy matching per CONTRACT.md §2)
+        let remainingForSuspect = orderedEndpoints
+            .filter { !assignedEndpoints.contains($0.endpointKey) && !$0.descriptor.isBuiltin }
+            .sorted { PhysicalTopologyConfig.asciiLessThan($0.endpointKey, $1.endpointKey) }
+
+        struct SuspectCandidate {
+            let a: LiveEndpoint
+            let b: LiveEndpoint
+            let sameOrientation: Bool
+            let mmDiff: Double
+            let minEp: String
+            let maxEp: String
+        }
+
+        var suspectCandidates: [SuspectCandidate] = []
+        for i in 0..<remainingForSuspect.count {
+            let a = remainingForSuspect[i]
+            for j in (i + 1)..<remainingForSuspect.count {
+                let b = remainingForSuspect[j]
+                guard a.hostId != b.hostId else { continue }
+                let pairKey = PhysicalTopologyConfig.canonicalSplitPairKey(a.endpointKey, b.endpointKey)
+                guard !splitPairSet.contains(pairKey) else { continue }
+                // Same non-empty 7-char pnpId (case-insensitive)
+                guard a.normalizedPnp.count == 7, a.normalizedPnp == b.normalizedPnp else { continue }
+                // Same valid manufactureYear (1990..2245) AND same valid manufactureWeek (1..54)
+                guard (1990...2245).contains(a.manufactureYear),
+                      a.manufactureYear == b.manufactureYear,
+                      (1...54).contains(a.manufactureWeek),
+                      a.manufactureWeek == b.manufactureWeek else { continue }
+                // Complementary transport family: DP <-> HDMI
+                let complementary = (a.transport == "dp" && b.transport == "hdmi")
+                    || (a.transport == "hdmi" && b.transport == "dp")
+                guard complementary else { continue }
+
+                let sameOrientation = (a.isPortrait == b.isPortrait)
+                let mmDiff = abs(a.descriptor.orientedWidthMm - b.descriptor.orientedWidthMm)
+                    + abs(a.descriptor.orientedHeightMm - b.descriptor.orientedHeightMm)
+                let minEp = PhysicalTopologyConfig.asciiLessThan(a.endpointKey, b.endpointKey) ? a.endpointKey : b.endpointKey
+                let maxEp = minEp == a.endpointKey ? b.endpointKey : a.endpointKey
+                suspectCandidates.append(SuspectCandidate(
+                    a: a,
+                    b: b,
+                    sameOrientation: sameOrientation,
+                    mmDiff: mmDiff,
+                    minEp: minEp,
+                    maxEp: maxEp
+                ))
+            }
+        }
+
+        suspectCandidates.sort { lhs, rhs in
+            if lhs.sameOrientation != rhs.sameOrientation {
+                return lhs.sameOrientation && !rhs.sameOrientation
+            }
+            if abs(lhs.mmDiff - rhs.mmDiff) > 1e-6 {
+                return lhs.mmDiff < rhs.mmDiff
+            }
+            if lhs.minEp != rhs.minEp {
+                return PhysicalTopologyConfig.asciiLessThan(lhs.minEp, rhs.minEp)
+            }
+            return PhysicalTopologyConfig.asciiLessThan(lhs.maxEp, rhs.maxEp)
+        }
+
+        var suspectGroupByEndpoint: [String: (group: UInt32, hint: String)] = [:]
+        var nextSuspectGroup: UInt32 = 1
+        var matchedSuspectEndpoints = Set<String>()
+        for cand in suspectCandidates {
+            guard !matchedSuspectEndpoints.contains(cand.a.endpointKey),
+                  !matchedSuspectEndpoints.contains(cand.b.endpointKey) else { continue }
+            let hint = "同型号 · \(cand.a.manufactureYear)W\(cand.a.manufactureWeek) · DP/HDMI"
+            suspectGroupByEndpoint[cand.a.endpointKey] = (nextSuspectGroup, hint)
+            suspectGroupByEndpoint[cand.b.endpointKey] = (nextSuspectGroup, hint)
+            matchedSuspectEndpoints.insert(cand.a.endpointKey)
+            matchedSuspectEndpoints.insert(cand.b.endpointKey)
+            nextSuspectGroup += 1
+        }
+        let suspectCount = nextSuspectGroup - 1
+
+        // 4. Standalone monitors (all remaining unassigned endpoints, including builtin & suspected)
+        let standaloneOverridesByKey = Dictionary(
+            config.standaloneOverrides.map { ($0.endpointKey, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        for ep in orderedEndpoints where !assignedEndpoints.contains(ep.endpointKey) {
+            let stableKey = "ep:\(ep.endpointKey)"
+            let override = standaloneOverridesByKey[ep.endpointKey]
+            var workingPorts: [PhysicalPortEntry] = []
+            var hasDetected = false
+            if let override {
+                for var port in override.ports {
+                    if port.endpointKey == ep.endpointKey {
+                        hasDetected = true
+                        port.detected = true
+                    }
+                    workingPorts.append(port)
+                }
+            }
+            if !hasDetected {
+                let kind = ep.descriptor.isBuiltin ? "other" : (ep.transport ?? "other")
+                let defaultLabel: String
+                if ep.descriptor.isBuiltin {
+                    defaultLabel = "内建"
+                } else if kind == "dp" || kind == "hdmi" || kind == "usbc" {
+                    defaultLabel = PhysicalPortEntry.defaultLabel(forKind: kind)
+                } else {
+                    defaultLabel = "信号口"
+                }
+                workingPorts.insert(PhysicalPortEntry(
+                    portId: "det:\(ep.endpointKey)",
+                    kind: kind,
+                    label: defaultLabel,
+                    hostId: ep.hostId,
+                    endpointKey: ep.endpointKey,
+                    confirmed: false,
+                    detected: true
+                ), at: 0)
+            }
+            if workingPorts.count > maxPortsPerMonitor {
+                workingPorts = Array(workingPorts.prefix(maxPortsPerMonitor))
+            }
+
+            let resolvedPorts: [ResolvedPhysicalPort] = workingPorts.map { port in
+                let hostUi = uiHostId(for: port.hostId)
+                let active: Bool
+                if port.endpointKey == ep.endpointKey {
+                    active = ep.descriptor.isActive
+                } else {
+                    active = (override?.activePortId == port.portId && hostUi >= 0)
+                }
+                let canActivate = hostUi >= 0 && (workingPorts.count >= 2 || !active)
+                return ResolvedPhysicalPort(
+                    portId: port.portId,
+                    monitorKey: stableKey,
+                    label: PhysicalPortEntry.truncate(port.label, maxCodePoints: 32),
+                    kind: PhysicalPortEntry.normalizeKind(port.kind),
+                    host: hostUi,
+                    hostId: port.hostId,
+                    endpointKey: port.endpointKey,
+                    confirmed: port.confirmed,
+                    active: active,
+                    detected: port.detected,
+                    canActivate: canActivate
+                )
+            }
+
+            let suspect = suspectGroupByEndpoint[ep.endpointKey]
+            monitors.append(ResolvedPhysicalMonitor(
+                stableKey: stableKey,
+                groupId: nil,
+                endpointKeys: [ep.endpointKey],
+                name: PhysicalPortEntry.truncate(ep.descriptor.name, maxCodePoints: 64),
+                pnp: PhysicalPortEntry.truncate(ep.normalizedPnp, maxCodePoints: 16),
+                week: UInt32(max(0, ep.manufactureWeek)),
+                year: UInt32(max(0, ep.manufactureYear)),
+                mmW: UInt32(max(0, Int(ep.descriptor.orientedWidthMm.rounded()))),
+                mmH: UInt32(max(0, Int(ep.descriptor.orientedHeightMm.rounded()))),
+                pxW: UInt32(max(0, ep.descriptor.pixelWidth)),
+                pxH: UInt32(max(0, ep.descriptor.pixelHeight)),
+                portrait: ep.isPortrait,
+                builtin: ep.descriptor.isBuiltin,
+                merged: false,
+                suspectGroup: suspect?.group ?? 0,
+                suspectHint: PhysicalPortEntry.truncate(suspect?.hint ?? "", maxCodePoints: 64),
+                ports: resolvedPorts
+            ))
+            assignedEndpoints.insert(ep.endpointKey)
+        }
+
+        // Deterministic monitor ordering:
+        // 1) External merged monitors
+        // 2) Suspected pairs grouped by suspectGroup
+        // 3) Unmerged external monitors
+        // 4) Builtin monitors
+        monitors.sort { lhs, rhs in
+            if lhs.builtin != rhs.builtin { return !lhs.builtin && rhs.builtin }
+            if lhs.merged != rhs.merged { return lhs.merged && !rhs.merged }
+            let lhsSuspect = lhs.suspectGroup > 0
+            let rhsSuspect = rhs.suspectGroup > 0
+            if lhsSuspect != rhsSuspect { return lhsSuspect && !rhsSuspect }
+            if lhs.suspectGroup != rhs.suspectGroup { return lhs.suspectGroup < rhs.suspectGroup }
+            return PhysicalTopologyConfig.asciiLessThan(lhs.stableKey, rhs.stableKey)
+        }
+        if monitors.count > maxMonitors {
+            monitors = Array(monitors.prefix(maxMonitors))
+        }
+
+        return ResolvedPhysicalTopology(
+            monitors: monitors,
+            hosts: hosts,
+            suspectCount: suspectCount
+        )
+    }
+
+    private static func isHardConfirmedMatch(_ a: LiveEndpoint, _ b: LiveEndpoint) -> Bool {
+        if let idA = Config.normalizeDeviceId(a.descriptor.smartMonitorId),
+           let idB = Config.normalizeDeviceId(b.descriptor.smartMonitorId),
+           idA.caseInsensitiveCompare(idB) == .orderedSame {
+            return true
+        }
+        if a.normalizedPnp.count == 7,
+           a.normalizedPnp == b.normalizedPnp,
+           a.descriptor.serialNumber != 0,
+           a.descriptor.serialNumber == b.descriptor.serialNumber {
+            return true
+        }
+        return false
+    }
+
+    // MARK: - Config Mutations (Pure Functions Bumping Revision + Timestamp)
+
+    static func mergeSuspectGroup(
+        suspectGroupId: UInt32,
+        in config: PhysicalTopologyConfig,
+        resolved: ResolvedPhysicalTopology,
+        localHostId: String,
+        nowMs: Int64
+    ) -> PhysicalTopologyConfig? {
+        guard suspectGroupId > 0 else { return nil }
+        let pair = resolved.monitors.filter { $0.suspectGroup == suspectGroupId && !$0.merged && !$0.builtin }
+        guard pair.count >= 2 else { return nil }
+        return mergeMonitors(
+            monitorKeyA: pair[0].stableKey,
+            monitorKeyB: pair[1].stableKey,
+            in: config,
+            resolved: resolved,
+            localHostId: localHostId,
+            nowMs: nowMs
+        )
+    }
+
+    static func mergeMonitors(
+        monitorKeyA: String,
+        monitorKeyB: String,
+        in config: PhysicalTopologyConfig,
+        resolved: ResolvedPhysicalTopology,
+        localHostId: String,
+        nowMs: Int64
+    ) -> PhysicalTopologyConfig? {
+        guard monitorKeyA != monitorKeyB,
+              let monA = resolved.monitors.first(where: { $0.stableKey == monitorKeyA }),
+              let monB = resolved.monitors.first(where: { $0.stableKey == monitorKeyB }),
+              !monA.merged, !monB.merged,
+              !monA.builtin, !monB.builtin else {
+            return nil
+        }
+
+        let endpointKeys = Array(Set(monA.endpointKeys + monB.endpointKeys))
+            .sorted(by: PhysicalTopologyConfig.asciiLessThan)
+        guard endpointKeys.count >= 2 else { return nil }
+
+        var ports: [PhysicalPortEntry] = []
+        var seenPortIds = Set<String>()
+        for mon in [monA, monB] {
+            for p in mon.ports {
+                guard seenPortIds.insert(p.portId).inserted else { continue }
+                ports.append(PhysicalPortEntry(
+                    portId: p.portId,
+                    kind: p.kind,
+                    label: p.label,
+                    hostId: p.hostId,
+                    endpointKey: p.endpointKey,
+                    confirmed: p.detected ? true : p.confirmed,
+                    detected: p.detected
+                ))
+            }
+        }
+        if ports.count > maxPortsPerMonitor {
+            ports = Array(ports.prefix(maxPortsPerMonitor))
+        }
+
+        // Choose activePortId: prefer currently active local port, then any active port
+        let activePortId = (monA.ports + monB.ports)
+            .first(where: { $0.active && $0.hostId == localHostId })?.portId
+            ?? (monA.ports + monB.ports).first(where: { $0.active })?.portId
+
+        var next = config
+        let epSet = Set(endpointKeys)
+        next.standaloneOverrides.removeAll { epSet.contains($0.endpointKey) }
+        next.mergedGroups.removeAll { group in
+            group.endpointKeys.contains(where: { epSet.contains($0) })
+        }
+        // Remove splitPairs between these endpoints since user explicitly merged them
+        var pairKeysToRemove = Set<String>()
+        for i in 0..<endpointKeys.count {
+            for j in (i + 1)..<endpointKeys.count {
+                pairKeysToRemove.insert(PhysicalTopologyConfig.canonicalSplitPairKey(endpointKeys[i], endpointKeys[j]))
+            }
+        }
+        next.splitPairs.removeAll { pairKeysToRemove.contains($0) }
+
+        let groupId = "grp-\(UUID().uuidString.prefix(8).lowercased())"
+        next.mergedGroups.append(PhysicalMergedGroup(
+            groupId: groupId,
+            endpointKeys: endpointKeys,
+            activePortId: activePortId,
+            ports: ports
+        ))
+        return bumpRevision(next, localHostId: localHostId, nowMs: nowMs)
+    }
+
+    static func splitGroup(
+        monitorKey: String,
+        in config: PhysicalTopologyConfig,
+        resolved: ResolvedPhysicalTopology,
+        localHostId: String,
+        nowMs: Int64
+    ) -> PhysicalTopologyConfig? {
+        guard let mon = resolved.monitors.first(where: { $0.stableKey == monitorKey }),
+              mon.merged,
+              mon.endpointKeys.count >= 2 else {
+            return nil
+        }
+
+        var next = config
+        let epSet = Set(mon.endpointKeys)
+        next.mergedGroups.removeAll { group in
+            group.groupId == mon.groupId || group.endpointKeys.contains(where: { epSet.contains($0) })
+        }
+        var pairs = next.splitPairs
+        for i in 0..<mon.endpointKeys.count {
+            for j in (i + 1)..<mon.endpointKeys.count {
+                pairs.append(PhysicalTopologyConfig.canonicalSplitPairKey(mon.endpointKeys[i], mon.endpointKeys[j]))
+            }
+        }
+        next.splitPairs = PhysicalTopologyConfig.canonicalizeSplitPairs(pairs)
+        return bumpRevision(next, localHostId: localHostId, nowMs: nowMs)
+    }
+
+    static func wirePort(
+        monitorKey: String,
+        portId: String,
+        targetHostUiId: UInt32,
+        in config: PhysicalTopologyConfig,
+        resolved: ResolvedPhysicalTopology,
+        localHostId: String,
+        nowMs: Int64
+    ) -> PhysicalTopologyConfig? {
+        guard let mon = resolved.monitors.first(where: { $0.stableKey == monitorKey }),
+              mon.ports.contains(where: { $0.portId == portId }) else {
+            return nil
+        }
+
+        let newHostId: String?
+        let newConfirmed: Bool
+        if targetHostUiId == unwireHostValue {
+            newHostId = nil
+            newConfirmed = false
+        } else {
+            guard let host = resolved.hosts.first(where: { $0.id == targetHostUiId }) else {
+                return nil
+            }
+            newHostId = host.hostId
+            newConfirmed = true
+        }
+
+        var next = config
+        let ok = mutateMonitorPorts(for: mon, in: &next) { ports, activePortId in
+            guard let idx = ports.firstIndex(where: { $0.portId == portId }) else { return false }
+            ports[idx].hostId = newHostId
+            ports[idx].confirmed = newConfirmed
+            if newHostId == nil && activePortId == portId {
+                activePortId = nil
+            }
+            return true
+        }
+        guard ok else { return nil }
+        return bumpRevision(next, localHostId: localHostId, nowMs: nowMs)
+    }
+
+    static func activatePort(
+        monitorKey: String,
+        portId: String,
+        in config: PhysicalTopologyConfig,
+        resolved: ResolvedPhysicalTopology,
+        localHostId: String,
+        nowMs: Int64
+    ) -> (config: PhysicalTopologyConfig, materializedGroup: PhysicalMergedGroup?, targetStandaloneEndpointKey: String?)? {
+        guard let mon = resolved.monitors.first(where: { $0.stableKey == monitorKey }),
+              let port = mon.ports.first(where: { $0.portId == portId }),
+              port.host >= 0,
+              port.hostId != nil,
+              port.canActivate else {
+            return nil
+        }
+
+        var next = config
+        var resultingGroup: PhysicalMergedGroup?
+        var standaloneEp: String?
+        let ok = mutateMonitorPorts(for: mon, in: &next) { _, activePortId in
+            activePortId = portId
+            return true
+        }
+        guard ok else { return nil }
+
+        if mon.merged {
+            resultingGroup = next.mergedGroups.first { group in
+                group.groupId == mon.groupId || group.endpointKeys.contains(where: { mon.endpointKeys.contains($0) })
+            }
+        } else {
+            standaloneEp = port.endpointKey ?? mon.endpointKeys.first
+        }
+
+        return (
+            config: bumpRevision(next, localHostId: localHostId, nowMs: nowMs),
+            materializedGroup: resultingGroup,
+            targetStandaloneEndpointKey: standaloneEp
+        )
+    }
+
+    static func setPortLabel(
+        monitorKey: String,
+        portId: String,
+        label: String,
+        in config: PhysicalTopologyConfig,
+        resolved: ResolvedPhysicalTopology,
+        localHostId: String,
+        nowMs: Int64
+    ) -> PhysicalTopologyConfig? {
+        let trimmed = PhysicalPortEntry.truncate(
+            label.trimmingCharacters(in: .whitespacesAndNewlines),
+            maxCodePoints: 32
+        )
+        guard !trimmed.isEmpty,
+              let mon = resolved.monitors.first(where: { $0.stableKey == monitorKey }),
+              mon.ports.contains(where: { $0.portId == portId }) else {
+            return nil
+        }
+
+        var next = config
+        let ok = mutateMonitorPorts(for: mon, in: &next) { ports, _ in
+            guard let idx = ports.firstIndex(where: { $0.portId == portId }) else { return false }
+            ports[idx].label = trimmed
+            return true
+        }
+        guard ok else { return nil }
+        return bumpRevision(next, localHostId: localHostId, nowMs: nowMs)
+    }
+
+    static func addManualPort(
+        monitorKey: String,
+        kindCode: UInt32,
+        in config: PhysicalTopologyConfig,
+        resolved: ResolvedPhysicalTopology,
+        localHostId: String,
+        nowMs: Int64
+    ) -> PhysicalTopologyConfig? {
+        guard let spec = manualPortSpec(for: kindCode),
+              let mon = resolved.monitors.first(where: { $0.stableKey == monitorKey }),
+              mon.ports.count < maxPortsPerMonitor else {
+            return nil
+        }
+
+        var next = config
+        let ok = mutateMonitorPorts(for: mon, in: &next) { ports, _ in
+            guard ports.count < maxPortsPerMonitor else { return false }
+            let portId = "man-\(UUID().uuidString.prefix(8).lowercased())"
+            ports.append(PhysicalPortEntry(
+                portId: portId,
+                kind: spec.kind,
+                label: spec.label,
+                hostId: nil,
+                endpointKey: nil,
+                confirmed: false,
+                detected: false
+            ))
+            return true
+        }
+        guard ok else { return nil }
+        return bumpRevision(next, localHostId: localHostId, nowMs: nowMs)
+    }
+
+    static func removeManualPort(
+        monitorKey: String,
+        portId: String,
+        in config: PhysicalTopologyConfig,
+        resolved: ResolvedPhysicalTopology,
+        localHostId: String,
+        nowMs: Int64
+    ) -> PhysicalTopologyConfig? {
+        guard let mon = resolved.monitors.first(where: { $0.stableKey == monitorKey }),
+              let target = mon.ports.first(where: { $0.portId == portId }),
+              !target.detected else {
+            return nil
+        }
+
+        var next = config
+        let ok = mutateMonitorPorts(for: mon, in: &next) { ports, activePortId in
+            guard let idx = ports.firstIndex(where: { $0.portId == portId }),
+                  !ports[idx].detected else { return false }
+            ports.remove(at: idx)
+            if activePortId == portId {
+                activePortId = nil
+            }
+            return true
+        }
+        guard ok else { return nil }
+        return bumpRevision(next, localHostId: localHostId, nowMs: nowMs)
+    }
+
+    // MARK: - Active-Port OS Soft-Disconnect Closed Loop Helpers
+
+    /// 找出在 `oldConfig` → `newConfig` 变更中，`activePortId` 发生变化的已合并物理屏组。
+    static func changedActivePortGroups(
+        from oldConfig: PhysicalTopologyConfig,
+        to newConfig: PhysicalTopologyConfig
+    ) -> [PhysicalMergedGroup] {
+        var oldActiveByGroupId: [String: String?] = [:]
+        var oldActiveByEndpointSet: [Set<String>: String?] = [:]
+        for g in oldConfig.mergedGroups {
+            oldActiveByGroupId[g.groupId] = g.activePortId
+            oldActiveByEndpointSet[Set(g.endpointKeys)] = g.activePortId
+        }
+
+        var changed: [PhysicalMergedGroup] = []
+        for g in newConfig.mergedGroups {
+            guard let newActive = g.activePortId, !newActive.isEmpty else { continue }
+            let prev: String?
+            if let byId = oldActiveByGroupId[g.groupId] {
+                prev = byId
+            } else if let bySet = oldActiveByEndpointSet[Set(g.endpointKeys)] {
+                prev = bySet
+            } else {
+                prev = nil
+            }
+            if prev != newActive {
+                changed.append(g)
+            }
+        }
+        return changed
+    }
+
+    /// 针对 `activePortId` 变化的合并组（或单屏唤醒目标），计算本机需要执行的 OS 软重连 / 软断开动作（enable 在前，disable 在后）。
+    static func computeActivePortOsActions(
+        changedMergedGroups: [PhysicalMergedGroup],
+        targetStandaloneEndpointKey: String? = nil,
+        localHostId: String,
+        localDisplays: [SystemDisplayInfo],
+        isTrackedDisabled: (CGDirectDisplayID) -> Bool
+    ) -> [PhysicalPortOsAction] {
+        let displayByKey = Dictionary(
+            localDisplays.map { ($0.stableSettingsKey, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let displayByLowerKey = Dictionary(
+            localDisplays.map { ($0.stableSettingsKey.lowercased(), $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        func findLocalDisplay(_ key: String) -> SystemDisplayInfo? {
+            displayByKey[key] ?? displayByLowerKey[key.lowercased()]
+        }
+
+        var enables: [PhysicalPortOsAction] = []
+        var disables: [PhysicalPortOsAction] = []
+        var seenEnableIds = Set<CGDirectDisplayID>()
+        var seenDisableIds = Set<CGDirectDisplayID>()
+
+        for group in changedMergedGroups {
+            guard let activePortId = group.activePortId,
+                  let activePort = group.ports.first(where: { $0.portId == activePortId }),
+                  activePort.hostId != nil else {
+                continue
+            }
+
+            // Collect all local endpointKeys associated with this merged physical monitor
+            var localEndpoints = Set<String>()
+            for ep in group.endpointKeys {
+                if let parsed = PhysicalTopologyConfig.parseEndpointKey(ep), parsed.hostId == localHostId {
+                    localEndpoints.insert(ep)
+                }
+            }
+            for port in group.ports {
+                if let ep = port.endpointKey,
+                   let parsed = PhysicalTopologyConfig.parseEndpointKey(ep),
+                   parsed.hostId == localHostId {
+                    localEndpoints.insert(ep)
+                }
+            }
+
+            for ep in localEndpoints.sorted(by: PhysicalTopologyConfig.asciiLessThan) {
+                guard let parsed = PhysicalTopologyConfig.parseEndpointKey(ep),
+                      let disp = findLocalDisplay(parsed.displayKey) else {
+                    continue
+                }
+                let isTargetPort = (activePort.endpointKey == ep)
+                    || (activePort.endpointKey == nil && activePort.hostId == localHostId && localEndpoints.count == 1)
+
+                if isTargetPort {
+                    if !disp.isActive || isTrackedDisabled(disp.id) {
+                        if seenEnableIds.insert(disp.id).inserted {
+                            enables.append(.enable(displayId: disp.id, displayKey: parsed.displayKey))
+                        }
+                    }
+                } else {
+                    if disp.isActive && !isTrackedDisabled(disp.id) {
+                        if seenDisableIds.insert(disp.id).inserted {
+                            disables.append(.disable(displayId: disp.id, displayKey: parsed.displayKey))
+                        }
+                    }
+                }
+            }
+        }
+
+        // Single-display wake-up from topology tab when user clicks activate on a soft-disconnected local display
+        if let standaloneEp = targetStandaloneEndpointKey,
+           let parsed = PhysicalTopologyConfig.parseEndpointKey(standaloneEp),
+           parsed.hostId == localHostId,
+           let disp = findLocalDisplay(parsed.displayKey),
+           (!disp.isActive || isTrackedDisabled(disp.id)),
+           seenEnableIds.insert(disp.id).inserted {
+            enables.append(.enable(displayId: disp.id, displayKey: parsed.displayKey))
+        }
+
+        // Always enable before disable so active display count rises before checking anti-headless guard
+        return enables + disables
+    }
+
+    // MARK: - Internal Helpers
+
+    private static func bumpRevision(
+        _ config: PhysicalTopologyConfig,
+        localHostId: String,
+        nowMs: Int64
+    ) -> PhysicalTopologyConfig {
+        var copy = config
+        copy.revision = config.revision &+ 1
+        copy.updatedAtMs = max(nowMs, config.updatedAtMs + 1)
+        copy.originHostId = localHostId
+        return copy
+    }
+
+    /// 将当前解析后的显示器条目（包含隐式硬匹配合并组或单屏默认端口）物化进 `config` 并执行端口变更闭包。
+    private static func mutateMonitorPorts(
+        for mon: ResolvedPhysicalMonitor,
+        in config: inout PhysicalTopologyConfig,
+        body: (inout [PhysicalPortEntry], inout String?) -> Bool
+    ) -> Bool {
+        if mon.merged {
+            let groupIdx: Int
+            if let existing = config.mergedGroups.firstIndex(where: {
+                $0.groupId == mon.groupId || $0.endpointKeys.contains(where: { mon.endpointKeys.contains($0) })
+            }) {
+                groupIdx = existing
+                // Ensure all currently resolved ports are materialized so portId edits always find them
+                var mergedPorts = config.mergedGroups[groupIdx].ports
+                let existingIds = Set(mergedPorts.map(\.portId))
+                for p in mon.ports where !existingIds.contains(p.portId) {
+                    mergedPorts.append(PhysicalPortEntry(
+                        portId: p.portId,
+                        kind: p.kind,
+                        label: p.label,
+                        hostId: p.hostId,
+                        endpointKey: p.endpointKey,
+                        confirmed: p.confirmed,
+                        detected: p.detected
+                    ))
+                }
+                config.mergedGroups[groupIdx].ports = Array(mergedPorts.prefix(maxPortsPerMonitor))
+            } else {
+                let materializedPorts = mon.ports.map { p in
+                    PhysicalPortEntry(
+                        portId: p.portId,
+                        kind: p.kind,
+                        label: p.label,
+                        hostId: p.hostId,
+                        endpointKey: p.endpointKey,
+                        confirmed: p.confirmed,
+                        detected: p.detected
+                    )
+                }
+                let activeId = mon.ports.first(where: \.active)?.portId
+                let newGroup = PhysicalMergedGroup(
+                    groupId: mon.groupId ?? "grp-\(UUID().uuidString.prefix(8).lowercased())",
+                    endpointKeys: mon.endpointKeys,
+                    activePortId: activeId,
+                    ports: materializedPorts
+                )
+                config.mergedGroups.append(newGroup)
+                groupIdx = config.mergedGroups.count - 1
+            }
+            var ports = config.mergedGroups[groupIdx].ports
+            var activePortId = config.mergedGroups[groupIdx].activePortId
+            guard body(&ports, &activePortId) else { return false }
+            config.mergedGroups[groupIdx].ports = Array(ports.prefix(maxPortsPerMonitor))
+            config.mergedGroups[groupIdx].activePortId = activePortId
+            return true
+        } else {
+            guard let epKey = mon.endpointKeys.first else { return false }
+            let overrideIdx: Int
+            if let existing = config.standaloneOverrides.firstIndex(where: { $0.endpointKey == epKey }) {
+                overrideIdx = existing
+                var existingPorts = config.standaloneOverrides[overrideIdx].ports
+                let existingIds = Set(existingPorts.map(\.portId))
+                for p in mon.ports where !existingIds.contains(p.portId) {
+                    existingPorts.append(PhysicalPortEntry(
+                        portId: p.portId,
+                        kind: p.kind,
+                        label: p.label,
+                        hostId: p.hostId,
+                        endpointKey: p.endpointKey,
+                        confirmed: p.confirmed,
+                        detected: p.detected
+                    ))
+                }
+                config.standaloneOverrides[overrideIdx].ports = Array(existingPorts.prefix(maxPortsPerMonitor))
+            } else {
+                let materializedPorts = mon.ports.map { p in
+                    PhysicalPortEntry(
+                        portId: p.portId,
+                        kind: p.kind,
+                        label: p.label,
+                        hostId: p.hostId,
+                        endpointKey: p.endpointKey,
+                        confirmed: p.confirmed,
+                        detected: p.detected
+                    )
+                }
+                let activeId = mon.ports.first(where: \.active)?.portId
+                config.standaloneOverrides.append(PhysicalStandaloneOverride(
+                    endpointKey: epKey,
+                    activePortId: activeId,
+                    ports: materializedPorts
+                ))
+                overrideIdx = config.standaloneOverrides.count - 1
+            }
+            var ports = config.standaloneOverrides[overrideIdx].ports
+            var activePortId = config.standaloneOverrides[overrideIdx].activePortId
+            guard body(&ports, &activePortId) else { return false }
+            config.standaloneOverrides[overrideIdx].ports = Array(ports.prefix(maxPortsPerMonitor))
+            config.standaloneOverrides[overrideIdx].activePortId = activePortId
+            return true
+        }
+    }
+}

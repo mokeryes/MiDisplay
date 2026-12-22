@@ -32,12 +32,25 @@ fi
 # 同卷暂存 + 原子替换（失败自动回滚，无需用户先卸载旧软件）
 STAGING="/Applications/.MiDisplay.app.staging.$$"
 BACKUP="/Applications/.MiDisplay.app.backup.$$"
+safe_remove_path() {
+  local target="$1"
+  [[ -e "$target" || -L "$target" ]] || return 0
+  if rm -rf "$target" 2>/dev/null; then
+    return 0
+  fi
+  if sudo -n rm -rf "$target" 2>/dev/null; then
+    return 0
+  fi
+  echo "⚠️ 无法自动清理旧路径（可能由 root 拥有）：$target（不影响新版运行，可稍后手动执行 sudo rm -rf \"$target\"）" >&2
+  return 0
+}
 cleanup() {
   rm -rf "$STAGING"
 }
 trap cleanup EXIT
 
-rm -rf "$STAGING" "$BACKUP"
+rm -rf "$STAGING"
+safe_remove_path "$BACKUP"
 ditto "$SRC" "$STAGING"
 xattr -dr com.apple.quarantine "$STAGING" 2>/dev/null || true
 
@@ -46,7 +59,8 @@ if [[ -e "$DEST" ]]; then
 fi
 
 if mv "$STAGING" "$DEST"; then
-  rm -rf "$BACKUP" "$LEGACY_DEST"
+  safe_remove_path "$BACKUP"
+  safe_remove_path "$LEGACY_DEST"
 else
   echo "❌ 覆盖安装失败，正在自动回滚旧版本…" >&2
   if [[ -e "$BACKUP" ]]; then

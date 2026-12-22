@@ -6584,6 +6584,130 @@ func runSoftKvmTests() {
         )
     }
 
+    // Fix 3 (P1): Lock / SecureEventInput / Recent-Unlock 2000ms Local Focus Gate
+    test("Fix 3 (P1): 锁屏、SecureEventInput 与解锁后 2000ms 本地焦点保护窗拦截对端 auto_pool（防 entry=nil 吞光标）") {
+        // 1) Auto-pool blocking while locked/inactive or SecureEventInput enabled in .locked state
+        try kvmExpectEqual(
+            SoftKvmSessionUnlockGate.shouldBlockAutoPool(
+                isScreenLockedOrSessionInactive: true,
+                isSecureEventInputEnabled: false,
+                isStateLocked: true
+            ),
+            true,
+            "screen locked/session inactive must block auto-pool"
+        )
+        try kvmExpectEqual(
+            SoftKvmSessionUnlockGate.shouldBlockAutoPool(
+                isScreenLockedOrSessionInactive: false,
+                isSecureEventInputEnabled: true,
+                isStateLocked: true
+            ),
+            true,
+            "IsSecureEventInputEnabled while .locked must block auto-pool"
+        )
+        try kvmExpectEqual(
+            SoftKvmSessionUnlockGate.shouldBlockAutoPool(
+                isScreenLockedOrSessionInactive: false,
+                isSecureEventInputEnabled: false,
+                isStateLocked: true
+            ),
+            false
+        )
+
+        // 2) Incoming crossing_mode_sync(active=true) rejected while screen is locked or SecureEventInput active
+        try kvmExpectEqual(
+            SoftKvmSessionUnlockGate.evaluateIncomingCrossingModeSync(
+                crossingActive: true,
+                isStateLocked: true,
+                isScreenLockedOrSessionInactive: true,
+                isSecureEventInputEnabled: false,
+                nowMs: 10_000,
+                recentUnlockLocalFocusUntilMs: 0,
+                localHostId: "MAC-1",
+                activeFocusHostId: "WIN-1",
+                reason: "auto_pool"
+            ),
+            .reject(wireReason: "screen_locked", diagnosticReason: "screen_locked_or_session_inactive")
+        )
+        try kvmExpectEqual(
+            SoftKvmSessionUnlockGate.evaluateIncomingCrossingModeSync(
+                crossingActive: true,
+                isStateLocked: true,
+                isScreenLockedOrSessionInactive: false,
+                isSecureEventInputEnabled: true,
+                nowMs: 10_000,
+                recentUnlockLocalFocusUntilMs: 0,
+                localHostId: "MAC-1",
+                activeFocusHostId: "WIN-1",
+                reason: "auto_pool"
+            ),
+            .reject(wireReason: "secure_input", diagnosticReason: "secure_event_input_enabled")
+        )
+
+        // 3) Within 2000ms after unlock, unsolicited peer auto_pool with activeFocusHostId=peer MUST be rejected
+        let unlockAtMs: Int64 = 50_000
+        let guardUntilMs = unlockAtMs + SoftKvmSessionUnlockGate.defaultRecentUnlockLocalFocusWindowMs
+        try kvmExpectEqual(guardUntilMs, 52_000)
+        try kvmExpectEqual(
+            SoftKvmSessionUnlockGate.evaluateIncomingCrossingModeSync(
+                crossingActive: true,
+                isStateLocked: true,
+                isScreenLockedOrSessionInactive: false,
+                isSecureEventInputEnabled: false,
+                nowMs: 50_150,
+                recentUnlockLocalFocusUntilMs: guardUntilMs,
+                localHostId: "MAC-1",
+                activeFocusHostId: "WIN-1",
+                reason: "auto_pool"
+            ),
+            .reject(wireReason: "recent_unlock_local_focus", diagnosticReason: "recent_unlock_local_focus_guard")
+        )
+
+        // 4) Sync claiming focus for local Mac (or crossingActive=false, or after 2000ms window expires) MUST be allowed
+        try kvmExpectEqual(
+            SoftKvmSessionUnlockGate.evaluateIncomingCrossingModeSync(
+                crossingActive: true,
+                isStateLocked: true,
+                isScreenLockedOrSessionInactive: false,
+                isSecureEventInputEnabled: false,
+                nowMs: 50_150,
+                recentUnlockLocalFocusUntilMs: guardUntilMs,
+                localHostId: "MAC-1",
+                activeFocusHostId: "MAC-1",
+                reason: "auto_pool"
+            ),
+            .allow
+        )
+        try kvmExpectEqual(
+            SoftKvmSessionUnlockGate.evaluateIncomingCrossingModeSync(
+                crossingActive: false,
+                isStateLocked: true,
+                isScreenLockedOrSessionInactive: true,
+                isSecureEventInputEnabled: true,
+                nowMs: 50_150,
+                recentUnlockLocalFocusUntilMs: guardUntilMs,
+                localHostId: "MAC-1",
+                activeFocusHostId: "WIN-1",
+                reason: "auto_pool"
+            ),
+            .allow
+        )
+        try kvmExpectEqual(
+            SoftKvmSessionUnlockGate.evaluateIncomingCrossingModeSync(
+                crossingActive: true,
+                isStateLocked: true,
+                isScreenLockedOrSessionInactive: false,
+                isSecureEventInputEnabled: false,
+                nowMs: 52_000,
+                recentUnlockLocalFocusUntilMs: guardUntilMs,
+                localHostId: "MAC-1",
+                activeFocusHostId: "WIN-1",
+                reason: "auto_pool"
+            ),
+            .allow
+        )
+    }
+
     if failed > 0 {
         fputs("❌ Soft KVM 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)
