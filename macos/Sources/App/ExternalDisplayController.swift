@@ -280,7 +280,8 @@ final class ExternalDisplayController: ObservableObject, Identifiable {
             userForceAlphaOverlay: settings.forceAlphaOverlay,
             maximumEdrComponentValue: edrHeadroom,
             gammaWriteFailed: false,
-            displayServicesAvailable: displayServicesAvailable
+            displayServicesAvailable: displayServicesAvailable,
+            allowSmartFallback: true
         )
         controlTier = resolvedTier
         backendKind = resolvedTier.legacyBackendKind ?? .softwareGamma
