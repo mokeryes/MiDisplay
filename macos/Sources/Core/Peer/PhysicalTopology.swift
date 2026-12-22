@@ -558,9 +558,10 @@ enum PhysicalTopologyEngine {
                       uiHostId(for: ap.hostId) >= 0 else {
                     return false
                 }
-                if liveActiveCount > 1,
-                   let epKey = ap.endpointKey,
-                   let ep = endpointsByKey[epKey] {
+                if liveActiveCount > 1 {
+                    guard let epKey = ap.endpointKey, let ep = endpointsByKey[epKey] else {
+                        return false
+                    }
                     return ep.descriptor.isActive
                 }
                 return true

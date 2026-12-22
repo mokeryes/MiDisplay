@@ -61,7 +61,7 @@ if ($Branch -or $Pull) {
     }
 
     $global:LASTEXITCODE = 0
-    $dirtyLines = @(& git -C $repoRoot status --porcelain --untracked-files=no 2>&1)
+    $dirtyLines = @(& git -C $repoRoot status --porcelain --untracked-files=no)
     if ($LASTEXITCODE -ne 0) {
         throw "检查 Git 工作区状态失败，退出码 $LASTEXITCODE"
     }
@@ -105,12 +105,13 @@ Write-Host "当前仓库状态: $curBranch ($curCommit)" -ForegroundColor Cyan
 
 if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     $localProgramsDir = Join-Path $env:LOCALAPPDATA "Programs\MiDisplay"
+    $localProgramsExe = Join-Path $localProgramsDir "MiDisplay.exe"
     $programFilesDir = "C:\Program Files\MiDisplay"
     $programFilesExe = Join-Path $programFilesDir "MiDisplay.exe"
-    if (Test-Path -LiteralPath $localProgramsDir) {
+    if (Test-Path -LiteralPath $localProgramsExe -PathType Leaf) {
         $InstallDir = $localProgramsDir
     }
-    elseif (Test-Path -LiteralPath $programFilesExe) {
+    elseif (Test-Path -LiteralPath $programFilesExe -PathType Leaf) {
         $InstallDir = $programFilesDir
     }
     else {
@@ -146,6 +147,19 @@ if (-not (Test-Path -LiteralPath $srcMainExe -PathType Leaf)) {
 }
 if (-not (Test-Path -LiteralPath $srcUiExe -PathType Leaf)) {
     throw "未找到构建产物: $srcUiExe"
+}
+
+# 停止运行中实例前先校验目标目录可创建且具备写入权限，避免无权限时白白关掉现有进程
+try {
+    if (-not (Test-Path -LiteralPath $InstallDir)) {
+        New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+    }
+    $probeFile = Join-Path $InstallDir ".midisplay-write-probe-$PID.tmp"
+    [System.IO.File]::WriteAllText($probeFile, "ok")
+    Remove-Item -LiteralPath $probeFile -Force -ErrorAction SilentlyContinue
+}
+catch {
+    throw "目标安装目录无写入权限 ($InstallDir)，请以管理员身份运行或通过 -InstallDir 指定用户目录: $($_.Exception.Message)"
 }
 
 # 优雅退出正在运行的 MiDisplay 与 MiDisplayUI（严禁触碰 MiDisplayInputService）

@@ -1243,7 +1243,12 @@ impl Kit {
                         .focus_visible(|s| s.border_color(self.ink))
                         .hover(|s| s.bg(self.ink).border_color(self.ink).text_color(self.bg))
                         .active(|s| s.opacity(0.72))
-                        .child(txt(label, 11.).font_weight(FontWeight::MEDIUM))
+                        .child(
+                            txt(label, 11.)
+                                .font_weight(FontWeight::MEDIUM)
+                                .max_w(ui(180.))
+                                .truncate(),
+                        )
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
@@ -1554,9 +1559,9 @@ pub(crate) fn menu_overlay(k: &Kit, window: &Window) -> Option<Stateful<Div>> {
             (x as f32, y as f32, items)
         }
         TopoMenu::Port(port_id, x, y) => {
-            let (_, port) = find_port(&live_topo, port_id)?;
+            let (mon, port) = find_port(&live_topo, port_id)?;
             let mut items = Vec::new();
-            if port.can_activate && port.host >= 0 && !port.active {
+            if is_port_switchable(mon, port) {
                 items.push(
                     menu_row(
                         k,

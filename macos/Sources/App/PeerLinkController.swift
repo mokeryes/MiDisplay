@@ -2452,7 +2452,7 @@ final class PeerLinkController: ObservableObject {
                 physicalTopology = incomingTopo
                 identityStore.workspaceStore.savePhysicalTopology(incomingTopo)
                 physicalTopologyAccepted = true
-                if incomingTopo.revision > lastReconciledTopologyRevision {
+                if incomingTopo.revision >= lastReconciledTopologyRevision {
                     pendingChangedActiveGroups = PhysicalTopologyEngine.changedActivePortGroups(
                         from: prevTopo,
                         to: incomingTopo

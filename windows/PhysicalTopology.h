@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -741,7 +742,7 @@ namespace PhysicalTopology
                         Detail::LiveEndpoint const* apEp = (ap.endpointKey.has_value() && !ap.endpointKey->empty())
                             ? findLiveEndpoint(*ap.endpointKey)
                             : nullptr;
-                        hasValidActiveChoice = (apEp == nullptr || apEp->descriptor.isActive);
+                        hasValidActiveChoice = (apEp != nullptr && apEp->descriptor.isActive);
                     }
                     else
                     {

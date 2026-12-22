@@ -8759,7 +8759,7 @@ void AppState::HandlePeerControlMessage(
                     m_physicalTopology = *remote->physicalTopology;
                     m_peerConfig.physicalTopology = m_physicalTopology;
                     physicalTopologyAccepted = true;
-                    if (m_physicalTopology.revision > m_lastReconciledTopologyRevision)
+                    if (m_physicalTopology.revision >= m_lastReconciledTopologyRevision)
                     {
                         m_lastReconciledTopologyRevision = m_physicalTopology.revision;
                         shouldReconcileActivePorts = true;
