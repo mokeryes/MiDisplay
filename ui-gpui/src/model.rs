@@ -72,11 +72,25 @@ pub enum TopoMenu {
     Port(u32, i32, i32),
 }
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct QuickCard {
+    pub name: &'static str,
+    pub spec: &'static str,
+    pub portrait: bool,
+    pub builtin: bool,
+    pub host_badge: &'static str,
+    pub ports: [Option<(&'static str, &'static str)>; 2],
+    pub active: usize,
+    pub light: u32,
+    pub off: bool,
+}
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Model {
     pub tab: usize,
     pub page: usize,
     pub layout_tab: usize,
     pub topo_menu: Option<TopoMenu>,
+    pub quick_cards: [QuickCard; 3],
+    pub quick_confirm: Option<usize>,
     pub selected: Id,
     pub host: usize,
     pub screens: [Screen; 5],
@@ -174,6 +188,42 @@ impl Default for Model {
             page: 0,
             layout_tab: 0,
             topo_menu: None,
+            quick_cards: [
+                QuickCard {
+                    name: "Mi Monitor (1)",
+                    spec: "2880 × 5120 · 120 Hz",
+                    portrait: true,
+                    builtin: false,
+                    host_badge: "",
+                    ports: [Some(("Mac", "USB-C")), Some(("Windows", "DP 1"))],
+                    active: 0,
+                    light: 72,
+                    off: false,
+                },
+                QuickCard {
+                    name: "Mi Monitor (2)",
+                    spec: "3840 × 2160 · 144 Hz",
+                    portrait: false,
+                    builtin: false,
+                    host_badge: "",
+                    ports: [Some(("Mac", "HDMI 1")), Some(("Windows", "DP 1"))],
+                    active: 1,
+                    light: 48,
+                    off: false,
+                },
+                QuickCard {
+                    name: "内置显示器",
+                    spec: "3024 × 1964 · 120 Hz",
+                    portrait: false,
+                    builtin: true,
+                    host_badge: "Mac",
+                    ports: [Some(("Mac", "内置")), None],
+                    active: 0,
+                    light: 60,
+                    off: false,
+                },
+            ],
+            quick_confirm: None,
             selected: Main,
             host: 0,
             screens,
@@ -239,6 +289,7 @@ pub enum Action {
     ToggleGain(usize),
     AdjustGain(usize, i32),
     First(usize),
+    #[allow(dead_code)]
     Power,
     Light(u32),
     Soft(bool),
@@ -263,6 +314,11 @@ pub enum Action {
     ScreenLight(usize, u32),
     ScreenInput(usize, usize),
     ScreenPower(usize),
+    QuickRoute(usize, usize),
+    QuickLight(usize, u32),
+    QuickPower(usize),
+    QuickConfirmOff,
+    QuickCancelOff,
     Map(usize),
     BeginInput(usize, usize, bool),
     Copy(usize),
@@ -380,6 +436,7 @@ impl Model {
             Modal(0) => {
                 self.modal = 0;
                 self.topo_menu = None;
+                self.quick_confirm = None;
             }
             Identify(i) if i < 5 && !screens[i].off => self.focus_screen = i,
             Modal(i) => self.modal = i,
@@ -430,6 +487,39 @@ impl Model {
                     self.screens[i].host = h
                 }
             }
+            QuickRoute(i, j) if i < 3 && j < 2 => {
+                if !self.quick_cards[i].off
+                    && !self.quick_cards[i].builtin
+                    && self.quick_cards[i].ports[j].is_some()
+                {
+                    self.quick_cards[i].active = j;
+                }
+            }
+            QuickLight(i, v) if i < 3 => {
+                if !self.quick_cards[i].off {
+                    self.quick_cards[i].light = v.min(100);
+                    self.volume_hud = false;
+                }
+            }
+            QuickPower(i) if i < 3 => {
+                if self.quick_cards[i].off {
+                    self.quick_cards[i].off = false;
+                    self.quick_confirm = None;
+                } else if self.quick_cards.iter().filter(|c| !c.off).count() <= 1 {
+                    self.toast = "请保留至少一块开启的屏幕";
+                } else {
+                    self.quick_confirm = Some(i);
+                }
+            }
+            QuickConfirmOff => {
+                if let Some(i) = self.quick_confirm.take()
+                    && i < 3
+                    && self.quick_cards.iter().filter(|c| !c.off).count() > 1
+                {
+                    self.quick_cards[i].off = true;
+                }
+            }
+            QuickCancelOff => self.quick_confirm = None,
             Map(h) if h < 2 => {
                 let i = m.id as usize;
                 if m.ports[h].is_none() {
@@ -512,7 +602,10 @@ impl Model {
             Zoom(v) => self.zoom = v.clamp(65, 160),
 
             Filter(i) => self.peer = if i < 2 { Some(i) } else { None },
-            Tab(n) if n < TABS.len() && (n != 2 || self.modules & 2 != 0) => self.tab = n,
+            Tab(n) if n < TABS.len() && (n != 2 || self.modules & 2 != 0) => {
+                self.tab = n;
+                self.quick_confirm = None;
+            }
             Select(id) => {
                 self.selected = id;
                 if self.current().ports[self.host].is_none() {

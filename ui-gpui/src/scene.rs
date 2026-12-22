@@ -29,7 +29,7 @@ impl Render for Surface {
         let view = match self.role {
             PANEL => k
                 .panel()
-                .children(live::confirm(&k))
+                .children(live::confirm(&k).or_else(|| k.preview_confirm()))
                 .font_family(UI_FONT)
                 .into_any_element(),
             CENTER => k
