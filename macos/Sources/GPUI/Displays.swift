@@ -87,6 +87,10 @@ import Combine
   var signals = [DispatchSourceSignal]()
   var placements = [UnifiedDisplayPlacement]()
   var tileIDs = [UInt32]()
+  var topoMonitorHandles = [String: UInt32]()
+  var topoPortHandles = [String: UInt32]()
+  var topoMonitorKeyById = [UInt32: String]()
+  var topoPortRefById = [UInt32: (monitorKey: String, portId: String, label: String)]()
   var undoBefore: [UnifiedDisplayPlacement]?, undoAfter: [UnifiedDisplayPlacement]?
   var lastLayout: Arrangement?
   var lastPreferences: Preferences?
@@ -422,7 +426,7 @@ import Combine
       return
     }
     if c.op.hasPrefix("layout.") {
-      publish(c.request, routeLayout(c) ? "ok" : "layoutDenied")
+      publish(c.request, routeLayout(c))
       return
     }
     if c.op.hasPrefix("audio.") {

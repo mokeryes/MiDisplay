@@ -171,6 +171,8 @@ final class SoftKvmController: ObservableObject {
     private var autoPoolBackoffUntilMs: Int64 = 0
     private var calibrationAbortCooldownUntilMs: Int64 = 0
     private var calibrationAbortReevalWorkItem: DispatchWorkItem?
+    private var isScreenLockedOrSessionInactive: Bool = false
+    private var recentUnlockLocalFocusUntilMs: Int64 = 0
     private var isInCursorSafetyFallback: Bool = false
     private var lastPooledAxCheckUptime: TimeInterval = 0
     private var hasActiveCrossDeviceDrag: Bool {
@@ -1557,6 +1559,8 @@ final class SoftKvmController: ObservableObject {
             let obs = wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
+                    self.isScreenLockedOrSessionInactive = true
+                    self.clearLocalHeldInputState()
                     if self.kvmEngineBackend == .rustCoreV3 {
                         self.rustSynergyBridge?.notifySensitiveBoundary(
                             kind: MdSensitiveBoundaryKind.sessionLocked,
@@ -1565,6 +1569,20 @@ final class SoftKvmController: ObservableObject {
                         )
                     }
                     self.emergencyReleaseAndReset(reason: "system_sleep")
+                }
+            }
+            workspaceObservers.append(obs)
+        }
+
+        let wakeNames: [(NSNotification.Name, String)] = [
+            (NSWorkspace.screensDidWakeNotification, "screens_did_wake"),
+            (NSWorkspace.didWakeNotification, "system_did_wake"),
+            (NSWorkspace.sessionDidBecomeActiveNotification, "session_did_become_active"),
+        ]
+        for (name, trigger) in wakeNames {
+            let obs = wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleSessionUnlockedOrWoke(trigger: trigger)
                 }
             }
             workspaceObservers.append(obs)
@@ -1601,6 +1619,8 @@ final class SoftKvmController: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.isScreenLockedOrSessionInactive = true
+                self.clearLocalHeldInputState()
                 if self.kvmEngineBackend == .rustCoreV3 {
                     self.rustSynergyBridge?.notifySensitiveBoundary(
                         kind: MdSensitiveBoundaryKind.sessionLocked,
@@ -1619,7 +1639,7 @@ final class SoftKvmController: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.syncSecureEventInputBoundary(forceNotify: true)
+                self?.handleSessionUnlockedOrWoke(trigger: "screen_unlocked")
             }
         }
         distributedObservers.append(unlockObs)
@@ -1951,6 +1971,17 @@ final class SoftKvmController: ObservableObject {
         }
     }
 
+    private func handleSessionUnlockedOrWoke(trigger: String) {
+        isScreenLockedOrSessionInactive = false
+        syncSecureEventInputBoundary(forceNotify: true)
+        restoreLocalCursorSafely(warpTo: nil)
+        clearLocalHeldInputState()
+        let nowMs = currentStateMachineNowMs()
+        recentUnlockLocalFocusUntilMs = nowMs + SoftKvmSessionUnlockGate.defaultRecentUnlockLocalFocusWindowMs
+        reconcileEventTap()
+        evaluateAutoPoolIfNeeded(trigger: trigger)
+    }
+
     private func evaluateAutoPoolIfNeeded(trigger: String) {
         guard !isCalibrationSessionActive,
               !isRecordingCustomTrigger,
@@ -1959,6 +1990,13 @@ final class SoftKvmController: ObservableObject {
               AXIsProcessTrusted(),
               stateMachine.state == .locked,
               !stateMachine.emergencyReclaimPausedAutoPool else {
+            return
+        }
+        if SoftKvmSessionUnlockGate.shouldBlockAutoPool(
+            isScreenLockedOrSessionInactive: isScreenLockedOrSessionInactive,
+            isSecureEventInputEnabled: IsSecureEventInputEnabled(),
+            isStateLocked: stateMachine.state == .locked
+        ) {
             return
         }
         let nowMs = currentStateMachineNowMs()
@@ -4230,6 +4268,43 @@ final class SoftKvmController: ObservableObject {
                 )
                 return
             }
+
+            // Fix 3 (P1)：锁屏 / 会话非活跃 / SecureEventInput / 刚解锁 2000ms 本地焦点保护窗拦截，
+            // 防止解锁瞬间被对端 unsolicited auto_pool 强行带入 .pooledRemoteFocus 并在 entry=nil 处吞没本地光标
+            if case .reject(let wireReason, let diagnosticReason) = SoftKvmSessionUnlockGate.evaluateIncomingCrossingModeSync(
+                crossingActive: true,
+                isStateLocked: stateMachine.state == .locked,
+                isScreenLockedOrSessionInactive: isScreenLockedOrSessionInactive,
+                isSecureEventInputEnabled: IsSecureEventInputEnabled(),
+                nowMs: nowMs,
+                recentUnlockLocalFocusUntilMs: recentUnlockLocalFocusUntilMs,
+                localHostId: localHostId,
+                activeFocusHostId: payload.activeFocusHostId,
+                reason: payload.reason
+            ) {
+                AppLogger.shared.info(
+                    "Soft KVM 拦截入站 crossing_mode_sync(active=true): diagnosticReason=\(diagnosticReason), wireReason=\(wireReason)",
+                    category: .peer
+                )
+                enqueueOutboundControlJSON(
+                    msgType: .kvmControlSync,
+                    value: KvmControlSyncPayload(
+                        sessionId: payload.sessionId,
+                        action: KvmControlSyncPayload.actionCrossingModeReject,
+                        targetDisplayKey: "",
+                        crossingActive: false,
+                        cursorLockedOnPeer: false,
+                        reason: wireReason,
+                        epochMs: payload.epochMs,
+                        kvmSymVer: 2,
+                        writerHostId: localHostId
+                    )
+                )
+                if wireReason == "recent_unlock_local_focus" {
+                    evaluateAutoPoolIfNeeded(trigger: "screen_unlocked_reclaim")
+                }
+                return
+            }
         }
         let prevArmedOnRemote = stateMachine.isCrossingArmedOnRemote
         let ctx = buildContext()
@@ -4648,6 +4723,10 @@ final class SoftKvmController: ObservableObject {
         let stateChanged = (oldState != newState)
         let enteredCrossed = !oldState.isCrossedToPeer && newState.isCrossedToPeer
         let exitedCrossed = oldState.isCrossedToPeer && !newState.isCrossedToPeer
+
+        if enteredCrossed || exitedCrossed || newState != oldState {
+            reconcileStaleHeldKeyCodes()
+        }
 
         if enteredCrossed || exitedCrossed {
             recentlyAppearedLocalDisplayKeyInCrossed = nil
@@ -5211,6 +5290,7 @@ final class SoftKvmController: ObservableObject {
         disarmCoalesceTimer()
         suppressedToggleKeyCodes.removeAll()
         forwardedRemoteKeyCodes.removeAll()
+        reconcileStaleHeldKeyCodes()
         if !preservingActiveLocalDrag {
             localDragStartPoint = nil
             localDragThresholdMet = false
@@ -5241,11 +5321,44 @@ final class SoftKvmController: ObservableObject {
         }
     }
 
+    private func clearLocalHeldInputState() {
+        localHeldKeyCodes.removeAll()
+        localModifierFlags = []
+        keysPassedToLocalOs.removeAll()
+        localHeldMouseButtons.removeAll()
+        suppressedToggleKeyCodes.removeAll()
+        forwardedRemoteKeyCodes.removeAll()
+    }
+
+    /// 以 `.combinedSessionState` 实时硬件按键状态清理已抬起但漏掉 keyUp 的陈旧按住键码，消除 `heldKeys=1` 泄漏。
+    private func reconcileStaleHeldKeyCodes() {
+        guard !localHeldKeyCodes.isEmpty || !keysPassedToLocalOs.isEmpty else { return }
+        if !localHeldKeyCodes.isEmpty {
+            let staleHeld = localHeldKeyCodes.filter { code in
+                !CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(code))
+            }
+            for code in staleHeld {
+                localHeldKeyCodes.remove(code)
+                keysPassedToLocalOs.remove(code)
+                forwardedRemoteKeyCodes.remove(code)
+            }
+        }
+        if !keysPassedToLocalOs.isEmpty {
+            let stalePassed = keysPassedToLocalOs.filter { code in
+                !CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(code))
+            }
+            for code in stalePassed {
+                keysPassedToLocalOs.remove(code)
+            }
+        }
+    }
+
     private func emergencyReleaseAndReset(reason: String) {
         pendingSwitchFocusHandoff = nil
         abortActiveOutboundDragIfNeeded(fromEventTap: false, synchronous: reason == "app_terminate")
         abortActiveReverseInboundDragIfNeeded(fromEventTap: false)
         abortSuspendedReverseSourceDragIfNeeded(fromEventTap: false, synchronous: reason == "app_terminate")
+        clearLocalHeldInputState()
         keyMergeQueue.reset()
         disarmKeyMergeTimer()
         if perSourceKeys.hasAnyHeldKeys {
@@ -6116,6 +6229,7 @@ final class SoftKvmController: ObservableObject {
         let sessionFlags = CGEventSource.flagsState(.combinedSessionState)
         let cursor = stateMachine.state.isCrossedToPeer ? capturedAnchorCenter : currentCursorCGPoint()
         reconcileModifiers(against: sessionFlags, cursor: cursor, fromEventTap: true)
+        reconcileStaleHeldKeyCodes()
     }
 
     private func reconcileModifiers(against referenceFlags: CGEventFlags, cursor _: CGPoint, fromEventTap _: Bool) {

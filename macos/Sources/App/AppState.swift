@@ -1072,6 +1072,15 @@ final class AppState: ObservableObject {
             }
             self.evaluateOffHostDisconnect()
         }
+        peerLink.onPhysicalTopologyActivePortChanged = { [weak self] config, changedGroups, targetStandaloneEndpointKey, isLocalInitiated in
+            guard let self else { return .denied }
+            return self.reconcilePhysicalTopologyActivePorts(
+                config: config,
+                changedGroups: changedGroups,
+                targetStandaloneEndpointKey: targetStandaloneEndpointKey,
+                isLocalInitiated: isLocalInitiated
+            )
+        }
 
         // Phase 3: 将 SoftKvmController 持有的唯一 RustSynergyBridge 共享注入 PeerLink 与校准控制器，并支持运行时切换热重连/解绑
         softKvm.onSynergyBridgeChanged = { [weak self] bridge in
@@ -2130,6 +2139,59 @@ final class AppState: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
             self?.refreshSystemDisplays()
         }
+    }
+
+    func reconcilePhysicalTopologyActivePorts(
+        config: PhysicalTopologyConfig,
+        changedGroups: [PhysicalMergedGroup],
+        targetStandaloneEndpointKey: String?,
+        isLocalInitiated: Bool
+    ) -> PhysicalTopologyActivateOutcome {
+        let actions = PhysicalTopologyEngine.computeActivePortOsActions(
+            changedMergedGroups: changedGroups,
+            targetStandaloneEndpointKey: targetStandaloneEndpointKey,
+            localHostId: peerLink.localHostId,
+            localDisplays: systemDisplays,
+            isTrackedDisabled: { [weak self] id in
+                self?.displayManager.isTrackedDisabled(id) ?? false
+            }
+        )
+        guard !actions.isEmpty else {
+            return .applied
+        }
+
+        var blockedByAntiHeadless = false
+        var performedAny = false
+        for action in actions {
+            switch action {
+            case .enable(let displayId, _):
+                peerLink.suppressOsLayoutPush(for: 3.0)
+                setSystemDisplayEnabled(displayId, enabled: true)
+                performedAny = true
+            case .disable(let displayId, _):
+                if performedAny {
+                    refreshSystemDisplays()
+                }
+                guard canDisableSystemDisplay(displayId) else {
+                    blockedByAntiHeadless = true
+                    AppLogger.shared.warning(
+                        "PhysicalTopology activePortId (rev=\(config.revision)) 软断开 displayId=\(displayId) 触发防全黑保护，已跳过",
+                        category: .displayPower
+                    )
+                    continue
+                }
+                peerLink.suppressOsLayoutPush(for: 3.0)
+                setSystemDisplayEnabled(displayId, enabled: false)
+                performedAny = true
+            }
+        }
+        if performedAny {
+            refreshSystemDisplays()
+        }
+        if blockedByAntiHeadless && isLocalInitiated {
+            return .protected
+        }
+        return .applied
     }
 
     // MARK: - 异机分屏自动软断开与立即重连调度

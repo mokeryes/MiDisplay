@@ -8,17 +8,20 @@ struct PersistedDisplayWorkspace: Codable, Equatable, Sendable {
     var unifiedLayout: UnifiedWorkspaceLayout?
     var rememberedDisplayOrigins: [String: PeerRememberedOrigin]
     var manualDiagonalInches: [String: Double]
+    var physicalTopology: PhysicalTopologyConfig?
 
     init(
         version: Int = 1,
         unifiedLayout: UnifiedWorkspaceLayout? = nil,
         rememberedDisplayOrigins: [String: PeerRememberedOrigin] = [:],
-        manualDiagonalInches: [String: Double] = [:]
+        manualDiagonalInches: [String: Double] = [:],
+        physicalTopology: PhysicalTopologyConfig? = nil
     ) {
         self.version = version
         self.unifiedLayout = unifiedLayout
         self.rememberedDisplayOrigins = rememberedDisplayOrigins
         self.manualDiagonalInches = manualDiagonalInches
+        self.physicalTopology = (physicalTopology?.isDefaultEmpty ?? true) ? nil : physicalTopology
     }
 
     init(from decoder: Decoder) throws {
@@ -27,6 +30,8 @@ struct PersistedDisplayWorkspace: Codable, Equatable, Sendable {
         self.unifiedLayout = try? c.decodeIfPresent(UnifiedWorkspaceLayout.self, forKey: .unifiedLayout)
         self.rememberedDisplayOrigins = (try? c.decodeIfPresent([String: PeerRememberedOrigin].self, forKey: .rememberedDisplayOrigins)) ?? [:]
         self.manualDiagonalInches = (try? c.decodeIfPresent([String: Double].self, forKey: .manualDiagonalInches)) ?? [:]
+        let decodedTopo = try? c.decodeIfPresent(PhysicalTopologyConfig.self, forKey: .physicalTopology)
+        self.physicalTopology = (decodedTopo?.isDefaultEmpty ?? true) ? nil : decodedTopo
     }
 }
 
@@ -108,6 +113,12 @@ final class DisplayWorkspaceStore {
         return workspace.manualDiagonalInches
     }
 
+    var physicalTopology: PhysicalTopologyConfig? {
+        lock.lock()
+        defer { lock.unlock() }
+        return workspace.physicalTopology
+    }
+
     /// 加载独立工作区；若 `display_workspace.json` 尚不存在且旧版 `peer_identity.json`（或传入的 `legacyConfig`）
     /// 中包含非空的 `unifiedLayout` 或 `rememberedDisplayOrigins`，则无损幂等自动迁移并原子落盘。
     @discardableResult
@@ -175,8 +186,35 @@ final class DisplayWorkspaceStore {
     func saveUnifiedLayout(_ layout: UnifiedWorkspaceLayout?) -> Bool {
         lock.lock()
         workspace.unifiedLayout = layout
+        if let topo = layout?.physicalTopology, !topo.isDefaultEmpty {
+            if let existing = workspace.physicalTopology {
+                if PhysicalTopologyConfig.shouldAccept(incoming: topo, over: existing) {
+                    workspace.physicalTopology = topo
+                }
+            } else {
+                workspace.physicalTopology = topo
+            }
+        }
         if let layout {
             Self.mergeRememberedOrigins(from: layout, into: &workspace.rememberedDisplayOrigins)
+        }
+        let snapshot = workspace
+        lock.unlock()
+        let ok = Self.writeWorkspaceAtomically(snapshot, to: storageURL)
+        lock.lock()
+        persistedOnDisk = ok
+        lock.unlock()
+        return ok
+    }
+
+    @discardableResult
+    func savePhysicalTopology(_ config: PhysicalTopologyConfig?) -> Bool {
+        lock.lock()
+        let normalized = (config?.isDefaultEmpty ?? true) ? nil : config
+        workspace.physicalTopology = normalized
+        if var layout = workspace.unifiedLayout {
+            layout.physicalTopology = normalized
+            workspace.unifiedLayout = layout
         }
         let snapshot = workspace
         lock.unlock()
