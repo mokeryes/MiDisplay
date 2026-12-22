@@ -58,6 +58,7 @@ struct TopoMonitorDto
     bool portrait{ false };
     bool builtin{ false };
     bool merged{ false };
+    bool needsActiveChoice{ false };
     uint32_t suspectGroup{ 0u };
     std::string suspectHint;
     std::vector<TopoPortDto> ports;
@@ -530,6 +531,7 @@ inline bool SerializeArrangementSection(
             w.KeyBool("portrait", m.portrait);
             w.KeyBool("builtin", m.builtin);
             w.KeyBool("merged", m.merged);
+            w.KeyBool("needsActiveChoice", m.needsActiveChoice);
             w.KeyUint("suspectGroup", m.suspectGroup);
             w.KeyString("suspectHint", detail::TruncateUtf8CodePoints(m.suspectHint, kMaxArrangementNameCodePoints));
 

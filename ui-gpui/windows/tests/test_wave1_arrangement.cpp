@@ -1013,6 +1013,7 @@ void TestTopologyBridgeSerializationCommandsAndSizeBudget()
         m.portrait = (i % 2u == 0u);
         m.builtin = (i == 8u);
         m.merged = (i == 1u);
+        m.needsActiveChoice = (i == 1u);
         m.suspectGroup = (i == 2u || i == 3u) ? 1u : 0u;
         m.suspectHint = (m.suspectGroup > 0u) ? "同型号 · 2025W19 · DP/HDMI" : "";
         for (int p = 0; p < 4; ++p)
@@ -1045,6 +1046,8 @@ void TestTopologyBridgeSerializationCommandsAndSizeBudget()
     assert(fullSnap->size() < 16384u); // Well under 128 KiB
     assert(StrictJsonValidator(*fullSnap).Validate());
     assert(fullSnap->find(R"("topology":{"monitors":[)") != std::string::npos);
+    assert(fullSnap->find(R"("merged":true,"needsActiveChoice":true)") != std::string::npos);
+    assert(fullSnap->find(R"("merged":false,"needsActiveChoice":false)") != std::string::npos);
     assert(fullSnap->find(R"("suspectGroup":1,"suspectHint":"同型号 · 2025W19 · DP/HDMI")") != std::string::npos);
     assert(fullSnap->find(R"("canActivate":true)") != std::string::npos);
     assert(fullSnap->find(R"("hosts":[{"id":0,"name":"Windows","local":true,"online":true},{"id":1,"name":"Mac","local":false,"online":true}],"suspectCount":1)") != std::string::npos);
@@ -1141,6 +1144,273 @@ void TestTopologyBridgeSerializationCommandsAndSizeBudget()
     host.nextActivateProtected = false;
 }
 
+void TestPhysicalTopologyDualActiveNeedsChoiceAndManualToggleSync()
+{
+    auto makeDesc = [](
+        std::string key,
+        std::string name,
+        std::string pnp,
+        uint32_t serial,
+        int week,
+        int year,
+        std::string transport,
+        double wMm,
+        double hMm,
+        int pxW,
+        int pxH,
+        bool active = true,
+        bool builtin = false)
+    {
+        PeerProtocol::PeerDisplayDescriptor d{};
+        d.displayKey = std::move(key);
+        d.name = std::move(name);
+        d.pnpId = std::move(pnp);
+        d.serialNumber = serial;
+        d.manufactureWeek = week;
+        d.manufactureYear = year;
+        d.transportFamily = std::move(transport);
+        d.orientedWidthMm = wMm;
+        d.orientedHeightMm = hMm;
+        d.boundsW = static_cast<double>(pxW);
+        d.boundsH = static_cast<double>(pxH);
+        d.pixelWidth = pxW;
+        d.pixelHeight = pxH;
+        d.isActive = active;
+        d.isBuiltin = builtin;
+        return d;
+    };
+
+    // 1. Dual-active merge (liveActiveCount == 2) -> activePortId == nullopt, needsActiveChoice == true,
+    //    BOTH ports resolve active == false and canActivate == true.
+    PeerProtocol::PeerHostTopology winTopo{};
+    winTopo.hostId = "win-1";
+    winTopo.hostName = "Windows PC";
+    winTopo.os = "windows";
+    winTopo.displays = {
+        makeDesc("WinDisp-A", "Mi 27U", "XMI27B3", 0, 19, 2025, "hdmi", 597, 336, 3840, 2160, true, false),
+    };
+
+    PeerProtocol::PeerHostTopology macTopo{};
+    macTopo.hostId = "mac-1";
+    macTopo.hostName = "MacBook";
+    macTopo.os = "macos";
+    macTopo.displays = {
+        makeDesc("MacDisp-A", "Mi 27U", "XMI27B3", 0, 19, 2025, "dp", 597, 336, 3840, 2160, true, false),
+    };
+
+    PeerProtocol::PhysicalTopologyConfig emptyCfg{};
+    auto resInitial = PhysicalTopology::ResolvePhysicalTopology(
+        winTopo, macTopo, "win-1", "Windows PC", "mac-1", "MacBook", "macos", true, emptyCfg, "windows");
+    assert(resInitial.monitors.size() == 2u);
+    assert(!resInitial.monitors[0].needsActiveChoice);
+    assert(!resInitial.monitors[1].needsActiveChoice);
+    assert(resInitial.suspectCount == 1u);
+
+    auto dualMergedOpt = PhysicalTopology::MergeSuspectGroup(1u, emptyCfg, resInitial, "win-1", 1000);
+    assert(dualMergedOpt.has_value());
+    assert(dualMergedOpt->mergedGroups.size() == 1u);
+    assert(!dualMergedOpt->mergedGroups[0].activePortId.has_value());
+
+    auto resDualMerged = PhysicalTopology::ResolvePhysicalTopology(
+        winTopo, macTopo, "win-1", "Windows PC", "mac-1", "MacBook", "macos", true, *dualMergedOpt, "windows");
+    assert(resDualMerged.monitors.size() == 1u);
+    auto const& dualMon = resDualMerged.monitors[0];
+    assert(dualMon.merged);
+    assert(dualMon.needsActiveChoice);
+    assert(dualMon.ports.size() == 2u);
+    std::string winPortId, macPortId;
+    for (auto const& p : dualMon.ports)
+    {
+        assert(!p.active);
+        assert(p.canActivate);
+        if (p.host == 0) winPortId = p.portId;
+        if (p.host == 1) macPortId = p.portId;
+    }
+    assert(!winPortId.empty() && !macPortId.empty());
+
+    // 2. Single-active merge (liveActiveCount == 1) -> activePortId set to uniquely active port, needsActiveChoice == false.
+    PeerProtocol::PeerHostTopology winInactiveTopo = winTopo;
+    winInactiveTopo.displays[0].isActive = false;
+    auto resSingleInit = PhysicalTopology::ResolvePhysicalTopology(
+        winInactiveTopo, macTopo, "win-1", "Windows PC", "mac-1", "MacBook", "macos", true, emptyCfg, "windows");
+    auto singleMergedOpt = PhysicalTopology::MergeSuspectGroup(1u, emptyCfg, resSingleInit, "win-1", 1100);
+    assert(singleMergedOpt.has_value());
+    assert(singleMergedOpt->mergedGroups.size() == 1u);
+    assert(singleMergedOpt->mergedGroups[0].activePortId.has_value());
+    assert(*singleMergedOpt->mergedGroups[0].activePortId == "det:mac-1|MacDisp-A");
+
+    auto resSingleMerged = PhysicalTopology::ResolvePhysicalTopology(
+        winInactiveTopo, macTopo, "win-1", "Windows PC", "mac-1", "MacBook", "macos", true, *singleMergedOpt, "windows");
+    assert(resSingleMerged.monitors.size() == 1u);
+    assert(resSingleMerged.monitors[0].merged);
+    assert(!resSingleMerged.monitors[0].needsActiveChoice);
+    for (auto const& p : resSingleMerged.monitors[0].ports)
+    {
+        if (p.host == 1) assert(p.active);
+        if (p.host == 0) assert(!p.active);
+    }
+
+    // 3. MutateMonitorPorts materializing a hard-matched dual-active group keeps activePortId == nullopt.
+    PeerProtocol::PeerHostTopology hardWinTopo = winTopo;
+    hardWinTopo.displays[0].serialNumber = 987654u;
+    PeerProtocol::PeerHostTopology hardMacTopo = macTopo;
+    hardMacTopo.displays[0].serialNumber = 987654u;
+    auto resHard = PhysicalTopology::ResolvePhysicalTopology(
+        hardWinTopo, hardMacTopo, "win-1", "Windows PC", "mac-1", "MacBook", "macos", true, emptyCfg, "windows");
+    assert(resHard.monitors.size() == 1u);
+    assert(resHard.monitors[0].merged);
+    assert(resHard.monitors[0].needsActiveChoice);
+    for (auto const& p : resHard.monitors[0].ports)
+    {
+        assert(!p.active && p.canActivate);
+    }
+    auto materializedHardOpt = PhysicalTopology::SetPortLabel(
+        resHard.monitors[0].stableKey,
+        resHard.monitors[0].ports[0].portId,
+        "HDMI 1",
+        emptyCfg,
+        resHard,
+        "win-1",
+        1200);
+    assert(materializedHardOpt.has_value());
+    assert(materializedHardOpt->mergedGroups.size() == 1u);
+    assert(!materializedHardOpt->mergedGroups[0].activePortId.has_value());
+
+    // 4. ActivatePort on a needsActiveChoice monitor transitions nullopt -> macPortId,
+    //    ChangedActivePortGroups includes it, ComputeActivePortOsActions disconnects local port,
+    //    and re-resolve yields needsActiveChoice == false with chosen port active == true.
+    auto actOpt = PhysicalTopology::ActivatePort(
+        dualMon.stableKey, macPortId, *dualMergedOpt, resDualMerged, "win-1", 1300);
+    assert(actOpt.has_value());
+    assert(actOpt->config.mergedGroups[0].activePortId.has_value());
+    assert(*actOpt->config.mergedGroups[0].activePortId == macPortId);
+
+    auto changedGroups = PhysicalTopology::ChangedActivePortGroups(*dualMergedOpt, actOpt->config);
+    assert(changedGroups.size() == 1u);
+    assert(changedGroups[0].activePortId.has_value() && *changedGroups[0].activePortId == macPortId);
+
+    auto osActions = PhysicalTopology::ComputeActivePortOsActions(
+        *dualMergedOpt, actOpt->config, "win-1", winTopo);
+    assert(osActions.reconnectDisplayKeys.empty());
+    assert(osActions.disconnectDisplayKeys.size() == 1u);
+    assert(osActions.disconnectDisplayKeys[0] == "WinDisp-A");
+
+    auto resAfterAct = PhysicalTopology::ResolvePhysicalTopology(
+        winTopo, macTopo, "win-1", "Windows PC", "mac-1", "MacBook", "macos", true, actOpt->config, "windows");
+    assert(resAfterAct.monitors.size() == 1u);
+    assert(!resAfterAct.monitors[0].needsActiveChoice);
+    for (auto const& p : resAfterAct.monitors[0].ports)
+    {
+        if (p.portId == macPortId) assert(p.active);
+        if (p.portId == winPortId) assert(!p.active);
+    }
+
+    // Also verify missing group in prevConfig (hard-matched -> ActivatePort materializes group) triggers ChangedActivePortGroups
+    std::string hardMacPortId;
+    for (auto const& p : resHard.monitors[0].ports)
+    {
+        if (p.host == 1) hardMacPortId = p.portId;
+    }
+    auto hardActOpt = PhysicalTopology::ActivatePort(
+        resHard.monitors[0].stableKey, hardMacPortId, emptyCfg, resHard, "win-1", 1350);
+    assert(hardActOpt.has_value());
+    auto hardChanged = PhysicalTopology::ChangedActivePortGroups(emptyCfg, hardActOpt->config);
+    assert(hardChanged.size() == 1u);
+    auto hardActions = PhysicalTopology::ComputeActivePortOsActions(
+        emptyCfg, hardActOpt->config, "win-1", hardWinTopo);
+    assert(hardActions.disconnectDisplayKeys.size() == 1u);
+    assert(hardActions.disconnectDisplayKeys[0] == "WinDisp-A");
+
+    // 5. DeduplicateSharedPeerDisplays keeps BOTH local & peer placements when mergedGroup.activePortId == nullopt
+    //    (even when PNP+serial would otherwise match SamePhysicalMonitor!), and drops inactive side once set.
+    {
+        PeerProtocol::UnifiedDisplayPlacement localPl{};
+        localPl.hostId = "win-1";
+        localPl.displayKey = "WinDisp-A";
+        localPl.pnpId = "XMI27B3";
+        localPl.serialNumber = 987654u;
+
+        PeerProtocol::UnifiedDisplayPlacement peerPl{};
+        peerPl.hostId = "mac-1";
+        peerPl.displayKey = "MacDisp-A";
+        peerPl.pnpId = "XMI27B3";
+        peerPl.serialNumber = 987654u;
+
+        std::vector<PeerProtocol::UnifiedDisplayPlacement> locals = { localPl };
+        std::vector<PeerProtocol::UnifiedDisplayPlacement> peers = { peerPl };
+        PeerLayout::DeduplicateSharedPeerDisplays(locals, peers, &(*dualMergedOpt));
+        assert(locals.size() == 1u);
+        assert(peers.size() == 1u);
+
+        // Once activePortId == macPortId -> drops local, keeps peer
+        PeerLayout::DeduplicateSharedPeerDisplays(locals, peers, &actOpt->config);
+        assert(locals.empty());
+        assert(peers.size() == 1u);
+
+        // Once activePortId == winPortId -> drops peer, keeps local
+        auto actWinOpt = PhysicalTopology::ActivatePort(
+            dualMon.stableKey, winPortId, *dualMergedOpt, resDualMerged, "win-1", 1380);
+        assert(actWinOpt.has_value());
+        locals = { localPl };
+        peers = { peerPl };
+        PeerLayout::DeduplicateSharedPeerDisplays(locals, peers, &actWinOpt->config);
+        assert(locals.size() == 1u);
+        assert(peers.empty());
+    }
+
+    // 6. SyncManualDisplayToggle: enable & disable transitions + no-op cases + case-insensitive key matching.
+    {
+        // 6a. Enable from nullopt -> sets local port
+        auto syncEnFromNull = PhysicalTopology::SyncManualDisplayToggle(
+            "win-1", "windisp-a", /*enabled=*/true, *dualMergedOpt, winTopo, macTopo, 2000);
+        assert(syncEnFromNull.has_value());
+        assert(syncEnFromNull->changedGroups.size() == 1u);
+        assert(syncEnFromNull->config.revision == dualMergedOpt->revision + 1u);
+        assert(syncEnFromNull->config.originHostId == "win-1");
+        assert(syncEnFromNull->config.mergedGroups[0].activePortId.has_value());
+        assert(*syncEnFromNull->config.mergedGroups[0].activePortId == winPortId);
+
+        // 6b. Enable when already local -> no-op (nullopt)
+        auto syncEnNoop = PhysicalTopology::SyncManualDisplayToggle(
+            "win-1", "WinDisp-A", /*enabled=*/true, syncEnFromNull->config, winTopo, macTopo, 2100);
+        assert(!syncEnNoop.has_value());
+
+        // 6c. Enable from peer -> switches to local
+        auto syncEnFromPeer = PhysicalTopology::SyncManualDisplayToggle(
+            "win-1", "WinDisp-A", /*enabled=*/true, actOpt->config, winTopo, macTopo, 2200);
+        assert(syncEnFromPeer.has_value());
+        assert(*syncEnFromPeer->config.mergedGroups[0].activePortId == winPortId);
+
+        // 6d. Disable when activePortId == local and single active peer exists -> switches to peer
+        auto syncDisToPeer = PhysicalTopology::SyncManualDisplayToggle(
+            "win-1", "WinDisp-A", /*enabled=*/false, syncEnFromPeer->config, winInactiveTopo, macTopo, 2300);
+        assert(syncDisToPeer.has_value());
+        assert(syncDisToPeer->changedGroups.size() == 1u);
+        assert(syncDisToPeer->config.mergedGroups[0].activePortId.has_value());
+        assert(*syncDisToPeer->config.mergedGroups[0].activePortId == macPortId);
+
+        // 6e. Disable when activePortId == nullopt and single active peer exists -> switches to peer
+        auto syncDisFromNullToPeer = PhysicalTopology::SyncManualDisplayToggle(
+            "win-1", "WinDisp-A", /*enabled=*/false, *dualMergedOpt, winInactiveTopo, macTopo, 2400);
+        assert(syncDisFromNullToPeer.has_value());
+        assert(syncDisFromNullToPeer->config.mergedGroups[0].activePortId.has_value());
+        assert(*syncDisFromNullToPeer->config.mergedGroups[0].activePortId == macPortId);
+
+        // 6f. Disable when activePortId == local and NO active alternative (peer inactive) -> clears to nullopt
+        PeerProtocol::PeerHostTopology macInactiveTopo = macTopo;
+        macInactiveTopo.displays[0].isActive = false;
+        auto syncDisToNull = PhysicalTopology::SyncManualDisplayToggle(
+            "win-1", "WinDisp-A", /*enabled=*/false, syncEnFromPeer->config, winInactiveTopo, macInactiveTopo, 2500);
+        assert(syncDisToNull.has_value());
+        assert(!syncDisToNull->config.mergedGroups[0].activePortId.has_value());
+
+        // 6g. Disable when activePortId == nullopt and NO active alternative -> no-op
+        auto syncDisNullNoop = PhysicalTopology::SyncManualDisplayToggle(
+            "win-1", "WinDisp-A", /*enabled=*/false, *dualMergedOpt, winInactiveTopo, macInactiveTopo, 2600);
+        assert(!syncDisNullNoop.has_value());
+    }
+}
+
 } // namespace
 
 int main()
@@ -1153,6 +1423,7 @@ int main()
     TestPeerProtocolEdidAndPhysicalTopologyRoundTrip();
     TestPhysicalTopologyEngineAndPeerLayoutDedup();
     TestTopologyBridgeSerializationCommandsAndSizeBudget();
+    TestPhysicalTopologyDualActiveNeedsChoiceAndManualToggleSync();
     std::printf("ALL test_wave1_arrangement tests passed!\n");
     return 0;
 }

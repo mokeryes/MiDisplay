@@ -227,7 +227,10 @@ public:
     };
     void ToggleDisplaySoftDisconnect(int index);
     bool ToggleDisplaySoftDisconnectByKey(std::wstring const& stableKey);
-    SoftDisconnectResult SetDisplaySoftDisconnectedByKey(std::wstring const& stableKey, bool disconnect);
+    SoftDisconnectResult SetDisplaySoftDisconnectedByKey(
+        std::wstring const& stableKey,
+        bool disconnect,
+        bool syncTopologyActivePort = true);
     void SetLocalSeamWarpEnabled(bool enabled);
     void SwitchToTrustedPeerSlot(int slotIndex);
     void RemoveTrustedPeerSlot(int slotIndex);
@@ -708,6 +711,7 @@ private:
     void HandlePeerRemoteUnpaired();
     void ReconcilePeerDdcMatches();
     void CommitPhysicalTopology(PeerProtocol::PhysicalTopologyConfig next, bool broadcastToPeer = true);
+    void SyncManualDisplayToggleToPhysicalTopology(std::string const& displayKey, bool enabled);
     PhysicalTopologyActivateOutcome ReconcilePhysicalTopologyActivePorts(
         PeerProtocol::PhysicalTopologyConfig const& prevConfig,
         PeerProtocol::PhysicalTopologyConfig const& nextConfig,
