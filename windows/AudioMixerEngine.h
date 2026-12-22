@@ -1043,6 +1043,64 @@ namespace AudioMixer
         std::string m_lastValue;
     };
 
+    // WASAPI 100ns 硬件 QPC 捕获时间戳换算、合理性窗口校验与严格单调推进（纯 C++20 可单测）
+    inline int64_t ResolveWasapiCaptureMonoUs(
+        uint64_t qpcPos100ns,
+        int64_t fallbackNowUs,
+        int64_t lastCaptureMonoUs,
+        uint32_t frames,
+        uint32_t sampleRateHz = kDefaultSampleRateHz) noexcept
+    {
+        constexpr int64_t kMaxValidDriftUs = 500000LL; // 500 ms 合理窗口
+        int64_t const frameDurationUs = (frames > 0u && sampleRateHz > 0u)
+            ? static_cast<int64_t>(
+                (static_cast<uint64_t>(frames) * 1000000ULL) / static_cast<uint64_t>(sampleRateHz))
+            : 0LL;
+
+        int64_t candidateUs = fallbackNowUs;
+        if (qpcPos100ns != 0u)
+        {
+            int64_t const qpcMonoUs = static_cast<int64_t>(qpcPos100ns / 10ULL);
+            int64_t const diffUs = (qpcMonoUs >= fallbackNowUs)
+                ? (qpcMonoUs - fallbackNowUs)
+                : (fallbackNowUs - qpcMonoUs);
+            if (diffUs <= kMaxValidDriftUs)
+            {
+                candidateUs = qpcMonoUs;
+            }
+            else if (lastCaptureMonoUs > 0LL && frameDurationUs > 0LL)
+            {
+                int64_t const advancedUs = lastCaptureMonoUs + frameDurationUs;
+                int64_t const advDiffUs = (advancedUs >= fallbackNowUs)
+                    ? (advancedUs - fallbackNowUs)
+                    : (fallbackNowUs - advancedUs);
+                if (advDiffUs <= kMaxValidDriftUs)
+                {
+                    candidateUs = advancedUs;
+                }
+            }
+        }
+        else if (lastCaptureMonoUs > 0LL && frameDurationUs > 0LL)
+        {
+            int64_t const advancedUs = lastCaptureMonoUs + frameDurationUs;
+            int64_t const advDiffUs = (advancedUs >= fallbackNowUs)
+                ? (advancedUs - fallbackNowUs)
+                : (fallbackNowUs - advancedUs);
+            if (advDiffUs <= kMaxValidDriftUs && advancedUs > (fallbackNowUs - 20000LL))
+            {
+                candidateUs = advancedUs;
+            }
+        }
+
+        // 防止同一次循环连续排空双包打完全相同或倒退的时间戳（保持严格单调推进）
+        if (lastCaptureMonoUs > 0LL && candidateUs <= lastCaptureMonoUs)
+        {
+            int64_t const stepUs = (frameDurationUs > 0LL) ? frameDurationUs : 1LL;
+            candidateUs = lastCaptureMonoUs + stepUs;
+        }
+        return candidateUs;
+    }
+
     // 活跃期 30s 运行态遥测快照与格式化器（空闲零噪音，纯 C++20 可单测）
     struct AudioTelemetrySnapshot
     {
@@ -1056,6 +1114,7 @@ namespace AudioMixer
         uint64_t rxAuthDrops{ 0 };
         uint64_t rxUnknownPeerDrops{ 0 };
         uint64_t plcFrames{ 0 };
+        uint64_t lateDrops{ 0 };
         double jitterMs{ 0.0 };
         uint64_t loopbackCallbacks{ 0 };
         uint64_t loopbackNonZeroCallbacks{ 0 };
@@ -1080,6 +1139,7 @@ namespace AudioMixer
             uint64_t const deltaDtx = calcDelta(current.txDtxHeartbeats, m_last.txDtxHeartbeats);
             uint64_t const deltaAuthDrop = calcDelta(current.rxAuthDrops, m_last.rxAuthDrops);
             uint64_t const deltaUnknownDrop = calcDelta(current.rxUnknownPeerDrops, m_last.rxUnknownPeerDrops);
+            uint64_t const deltaLateDrop = calcDelta(current.lateDrops, m_last.lateDrops);
             uint64_t const deltaTxMic = calcDelta(current.txMicPackets, m_last.txMicPackets);
             uint64_t const deltaRxMic = calcDelta(current.rxMicPackets, m_last.rxMicPackets);
             uint64_t const deltaVmicNonZero = calcDelta(current.virtualMicNonZeroFrames, m_last.virtualMicNonZeroFrames);
@@ -1093,6 +1153,7 @@ namespace AudioMixer
                 && deltaDtx == 0u
                 && deltaAuthDrop == 0u
                 && deltaUnknownDrop == 0u
+                && deltaLateDrop == 0u
                 && deltaTxMic == 0u
                 && deltaRxMic == 0u
                 && deltaVmicNonZero == 0u)
@@ -1104,7 +1165,7 @@ namespace AudioMixer
             std::snprintf(jitterBuf, sizeof(jitterBuf), "%.2f", current.jitterMs);
 
             std::string out;
-            out.reserve(320u);
+            out.reserve(352u);
             out.append("[Audio] telemetry 30s: mode=");
             out.append(current.isDirectBypass ? "bypass" : "managed");
             out.append(" silenceLv=");
@@ -1129,6 +1190,8 @@ namespace AudioMixer
             out.append(std::to_string(current.rxUnknownPeerDrops));
             out.append(" plc=");
             out.append(std::to_string(current.plcFrames));
+            out.append(" lateDrop=");
+            out.append(std::to_string(current.lateDrops));
             out.append(" jitterMs=");
             out.append(jitterBuf);
             out.append(" loopbackNonZero=");
@@ -1271,6 +1334,7 @@ namespace AudioMixer
         std::optional<LocalEndpointOsState> GetLocalOutputOsState(std::string const& endpointUid) const;
         std::optional<LocalEndpointOsState> GetLocalMicOsState(std::string const& endpointUid) const;
         AudioDiagnosticStatsPacket GetDiagnostics() const;
+        AudioTelemetrySnapshot GetTelemetrySnapshot() const;
         uint16_t GetBoundUdpPort() const noexcept;
         bool IsAecCurrentlyActive() const noexcept;
         bool NeedsVirtualSinkHint() const noexcept;
