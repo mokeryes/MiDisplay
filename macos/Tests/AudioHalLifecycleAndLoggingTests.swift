@@ -667,8 +667,9 @@ func runAudioHalLifecycleAndLoggingTests() {
     testPerDeviceHalExecutorIsolationDoesNotBlockHealthyDevice()
     testSameModelDualDisplayAudioDisambiguationAndSoftDisconnectSuppression()
     testHdmiMultiChannelPhysicalFormatStereoNegotiation()
+    testProcessTapSuppressionPolicyAndTopologySignatureConsistency()
 
-    print("✅ 全部 20 项 AudioHalLifecycleAndLoggingTests 单元测试通过")
+    print("✅ 全部 21 项 AudioHalLifecycleAndLoggingTests 单元测试通过")
 }
 
 private func testTelemetryHeartbeatSilentWhenIdleAndLogsDeltasWhenActive() {
@@ -1917,4 +1918,51 @@ private func testHdmiMultiChannelPhysicalFormatStereoNegotiation() {
     halAssert(noOp == nil, "identical format must return nil")
 
     print("  ✓ [HDMI 多声道物理流 2ch 协商] 8ch 24-bit HDMI 自动降维至 2ch 48kHz LPCM，2ch 设备零副作用且支持 16-bit 兜底")
+}
+
+private func testProcessTapSuppressionPolicyAndTopologySignatureConsistency() {
+    // 1. healthyActiveLocalOutputs 为空且 !needSilenceSuppressionTap -> suppress=false（绝不静音 Mac 本机直出）
+    let suppressWhenRemoteOnlyNoLocalSink = AudioProcessTapPolicy.shouldSuppressNativeDirectOutput(
+        defaultOutputIsHealthyActiveLocalSink: false,
+        needSilenceSuppressionTap: false
+    )
+    halAssert(!suppressWhenRemoteOnlyNoLocalSink, "Empty healthyActiveLocalOutputs without silence suppression must NOT suppress native direct output")
+
+    let sigNoSuppress = AudioHalTopologySignature(
+        bypass: false,
+        wantProcessTap: true,
+        suppressNativeDirectOut: suppressWhenRemoteOnlyNoLocalSink,
+        targetSinks: [],
+        wantLocalMicCapture: false,
+        localMicDeviceId: nil,
+        wantVirtualMicBridge: false,
+        virtualMicDeviceUid: nil
+    )
+
+    // 2. 当需要静音抑制（或默认输出由本地 AUHAL sink 接管）时 -> suppress=true 且拓扑签名必然变化，驱动 HAL 动态更新
+    let suppressWhenSilenceRequired = AudioProcessTapPolicy.shouldSuppressNativeDirectOutput(
+        defaultOutputIsHealthyActiveLocalSink: false,
+        needSilenceSuppressionTap: true
+    )
+    halAssert(suppressWhenSilenceRequired, "needSilenceSuppressionTap=true must suppress native direct output")
+
+    let sigWithSuppress = AudioHalTopologySignature(
+        bypass: false,
+        wantProcessTap: true,
+        suppressNativeDirectOut: suppressWhenSilenceRequired,
+        targetSinks: [],
+        wantLocalMicCapture: false,
+        localMicDeviceId: nil,
+        wantVirtualMicBridge: false,
+        virtualMicDeviceUid: nil
+    )
+    halAssert(sigNoSuppress != sigWithSuppress, "Toggling suppressNativeDirectOut must change AudioHalTopologySignature so HAL reconfigures tap")
+
+    let suppressWhenLocalSinkActive = AudioProcessTapPolicy.shouldSuppressNativeDirectOutput(
+        defaultOutputIsHealthyActiveLocalSink: true,
+        needSilenceSuppressionTap: false
+    )
+    halAssert(suppressWhenLocalSinkActive, "Healthy active local AUHAL sink on default output must suppress native direct output to avoid double playback")
+
+    print("  ✓ [Fix 4 processTap 静音保护] 无本地活跃 sink 且无需抑制时 suppress=false，且与 AudioHalTopologySignature 严格联动")
 }

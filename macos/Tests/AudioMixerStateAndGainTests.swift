@@ -1602,6 +1602,252 @@ func runAudioMixerStateAndGainTests() {
         try amsExpectEqual(decodedReq.requestReply, true)
     }
 
+    check("Fix 4: AudioStreamSubscriptionPolicy 对称空载防误触与跨机路由/开麦外放真值表") {
+        // 1. 纯布尔策略真值表
+        // 空载（装有虚拟麦导致 captureLocalMic=true、AEC3 开启、对端有外放，但无跨机输出路由且对端未订阅本机麦）-> false
+        try amsExpectEqual(
+            AudioStreamSubscriptionPolicy.shouldSubscribeRemoteSystemAudio(
+                peerSourceUnmuted: true,
+                anyActiveLocalOutputRoutesPeer: false,
+                aecEnabled: true,
+                captureLocalMic: true,
+                anyPeerWantsMic: false,
+                anyActiveRemoteLoudspeakerRoutesPeer: true
+            ),
+            false,
+            "idle host with virtual mic and no cross-host audio must NOT subscribe to peer system audio"
+        )
+        // 正常跨机播音 -> true
+        try amsExpectEqual(
+            AudioStreamSubscriptionPolicy.shouldSubscribeRemoteSystemAudio(
+                peerSourceUnmuted: true,
+                anyActiveLocalOutputRoutesPeer: true,
+                aecEnabled: false,
+                captureLocalMic: false,
+                anyPeerWantsMic: false,
+                anyActiveRemoteLoudspeakerRoutesPeer: false
+            ),
+            true
+        )
+        // 对端音源静音 -> 恒 false
+        try amsExpectEqual(
+            AudioStreamSubscriptionPolicy.shouldSubscribeRemoteSystemAudio(
+                peerSourceUnmuted: false,
+                anyActiveLocalOutputRoutesPeer: true,
+                aecEnabled: true,
+                captureLocalMic: true,
+                anyPeerWantsMic: true,
+                anyActiveRemoteLoudspeakerRoutesPeer: true
+            ),
+            false
+        )
+        // 跨机开麦外放（对端订阅本机麦 + 采麦 + AEC3 开启 + 对端活跃外放路由对端）-> true
+        try amsExpectEqual(
+            AudioStreamSubscriptionPolicy.shouldSubscribeRemoteSystemAudio(
+                peerSourceUnmuted: true,
+                anyActiveLocalOutputRoutesPeer: false,
+                aecEnabled: true,
+                captureLocalMic: true,
+                anyPeerWantsMic: true,
+                anyActiveRemoteLoudspeakerRoutesPeer: true
+            ),
+            true
+        )
+
+        // 2. 完整状态与目录评估
+        let macMic = AudioEndpointDescriptor(hostId: "mac", hostShortName: "Mac", platformUid: "mic", displayName: "Mac Mic", isInput: true, kind: .builtInMic)
+        let macSpk = AudioEndpointDescriptor(hostId: "mac", hostShortName: "Mac", platformUid: "spk", displayName: "Mac Speakers", isInput: false, kind: .builtInSpeaker)
+        let winSpk = AudioEndpointDescriptor(hostId: "win", hostShortName: "Win", platformUid: "spk", displayName: "Win Speakers", isInput: false, kind: .builtInSpeaker)
+        let winHp = AudioEndpointDescriptor(hostId: "win", hostShortName: "Win", platformUid: "hp", displayName: "Win Headphones", isInput: false, kind: .headphones)
+        let catalog = [macMic, macSpk, winSpk, winHp]
+
+        var base = DistributedAudioMixerState()
+        base.activeMicGlobalId = macMic.globalId
+        base.micStates[macMic.globalId] = VolumeMuteState(volume: 80, muted: false)
+        base.micReceivers["mac"] = true
+        base.micReceivers["win"] = true
+        base.hostSources["mac"] = VolumeMuteState(volume: 100, muted: false)
+        base.hostSources["win"] = VolumeMuteState(volume: 100, muted: false)
+        base.outputDevices[macSpk.globalId] = VolumeMuteState(volume: 50, muted: false)
+        base.outputDevices[winSpk.globalId] = VolumeMuteState(volume: 50, muted: false)
+        base.outputDevices[winHp.globalId] = VolumeMuteState(volume: 50, muted: false)
+        base.outputRoutes[macSpk.globalId] = ["mac"]
+        base.outputRoutes[winSpk.globalId] = ["win"]
+        base.outputRoutes[winHp.globalId] = []
+
+        // 空载（无论是否安装虚拟麦）-> false
+        try amsExpectEqual(
+            AudioStreamSubscriptionPolicy.shouldSubscribeRemoteSystemAudio(
+                state: base,
+                catalog: catalog,
+                onlineHostIds: ["mac", "win"],
+                localHostId: "mac",
+                peerHostId: "win",
+                anyPeerWantsMic: false,
+                localHasVirtualMicSink: true,
+                autoSpeakerAecEnabled: true
+            ),
+            false
+        )
+        try amsExpectEqual(
+            AudioStreamSubscriptionPolicy.shouldSubscribeRemoteSystemAudio(
+                state: base,
+                catalog: catalog,
+                onlineHostIds: ["mac", "win"],
+                localHostId: "mac",
+                peerHostId: "win",
+                anyPeerWantsMic: false,
+                localHasVirtualMicSink: false,
+                autoSpeakerAecEnabled: true
+            ),
+            false
+        )
+
+        // 跨机播音（Mac 扬声器路由 Win）-> true；若该输出处于瞬态降级则 false
+        var crossPlay = base
+        crossPlay.outputRoutes[macSpk.globalId] = ["mac", "win"]
+        try amsExpectEqual(
+            AudioStreamSubscriptionPolicy.shouldSubscribeRemoteSystemAudio(
+                state: crossPlay,
+                catalog: catalog,
+                onlineHostIds: ["mac", "win"],
+                localHostId: "mac",
+                peerHostId: "win",
+                anyPeerWantsMic: false,
+                localHasVirtualMicSink: false,
+                autoSpeakerAecEnabled: false
+            ),
+            true
+        )
+        try amsExpectEqual(
+            AudioStreamSubscriptionPolicy.shouldSubscribeRemoteSystemAudio(
+                state: crossPlay,
+                catalog: catalog,
+                onlineHostIds: ["mac", "win"],
+                localHostId: "mac",
+                peerHostId: "win",
+                anyPeerWantsMic: false,
+                localHasVirtualMicSink: false,
+                autoSpeakerAecEnabled: false,
+                degradedOutputGlobalIds: [macSpk.globalId]
+            ),
+            false
+        )
+
+        // 跨机开麦外放（Win 订阅 Mac 麦 + Win 外放路由 Win + AEC3 开启）-> true
+        try amsExpectEqual(
+            AudioStreamSubscriptionPolicy.shouldSubscribeRemoteSystemAudio(
+                state: base,
+                catalog: catalog,
+                onlineHostIds: ["mac", "win"],
+                localHostId: "mac",
+                peerHostId: "win",
+                anyPeerWantsMic: true,
+                localHasVirtualMicSink: false,
+                autoSpeakerAecEnabled: true
+            ),
+            true
+        )
+
+        // 对端扬声器静音 / 0% 音量 / 离线 / 仅耳机发声 -> false
+        var winMuted = base
+        winMuted.outputDevices[winSpk.globalId]?.muted = true
+        try amsExpectEqual(
+            AudioStreamSubscriptionPolicy.shouldSubscribeRemoteSystemAudio(
+                state: winMuted,
+                catalog: catalog,
+                onlineHostIds: ["mac", "win"],
+                localHostId: "mac",
+                peerHostId: "win",
+                anyPeerWantsMic: true,
+                localHasVirtualMicSink: true,
+                autoSpeakerAecEnabled: true
+            ),
+            false
+        )
+        var winZero = base
+        winZero.outputDevices[winSpk.globalId]?.volume = 0
+        try amsExpectEqual(
+            AudioStreamSubscriptionPolicy.shouldSubscribeRemoteSystemAudio(
+                state: winZero,
+                catalog: catalog,
+                onlineHostIds: ["mac", "win"],
+                localHostId: "mac",
+                peerHostId: "win",
+                anyPeerWantsMic: true,
+                localHasVirtualMicSink: true,
+                autoSpeakerAecEnabled: true
+            ),
+            false
+        )
+        var winOfflineCat = catalog
+        winOfflineCat[2].isOnline = false
+        try amsExpectEqual(
+            AudioStreamSubscriptionPolicy.shouldSubscribeRemoteSystemAudio(
+                state: base,
+                catalog: winOfflineCat,
+                onlineHostIds: ["mac", "win"],
+                localHostId: "mac",
+                peerHostId: "win",
+                anyPeerWantsMic: true,
+                localHasVirtualMicSink: true,
+                autoSpeakerAecEnabled: true
+            ),
+            false
+        )
+        var winHpOnly = base
+        winHpOnly.outputRoutes[winSpk.globalId] = []
+        winHpOnly.outputRoutes[winHp.globalId] = ["win"]
+        try amsExpectEqual(
+            AudioStreamSubscriptionPolicy.shouldSubscribeRemoteSystemAudio(
+                state: winHpOnly,
+                catalog: catalog,
+                onlineHostIds: ["mac", "win"],
+                localHostId: "mac",
+                peerHostId: "win",
+                anyPeerWantsMic: true,
+                localHasVirtualMicSink: true,
+                autoSpeakerAecEnabled: true
+            ),
+            false
+        )
+    }
+
+    check("Fix 4: AudioProcessTapPolicy.shouldSuppressNativeDirectOutput 4 组合静音保护真值表") {
+        // healthyActiveLocalOutputs 不包含默认输出（含为空）且无需静音抑制 -> 绝不可静音 Mac 本机直出
+        try amsExpectEqual(
+            AudioProcessTapPolicy.shouldSuppressNativeDirectOutput(
+                defaultOutputIsHealthyActiveLocalSink: false,
+                needSilenceSuppressionTap: false
+            ),
+            false
+        )
+        // 本机默认输出由健康本地 AUHAL sink 接管渲染 -> 阻断直出防双重回放
+        try amsExpectEqual(
+            AudioProcessTapPolicy.shouldSuppressNativeDirectOutput(
+                defaultOutputIsHealthyActiveLocalSink: true,
+                needSilenceSuppressionTap: false
+            ),
+            true
+        )
+        // needSilenceSuppressionTap=true（如无硬件静音的未激活默认输出或瞬态降级）-> 阻断直出
+        try amsExpectEqual(
+            AudioProcessTapPolicy.shouldSuppressNativeDirectOutput(
+                defaultOutputIsHealthyActiveLocalSink: false,
+                needSilenceSuppressionTap: true
+            ),
+            true
+        )
+        // 默认输出仅路由远端且由本地 sink 渲染 -> 阻断直出
+        try amsExpectEqual(
+            AudioProcessTapPolicy.shouldSuppressNativeDirectOutput(
+                defaultOutputIsHealthyActiveLocalSink: true,
+                needSilenceSuppressionTap: true
+            ),
+            true
+        )
+    }
+
     if failed > 0 {
         fputs("❌ AudioMixerStateAndGainTests: \(failed)/\(passed + failed) 项测试失败\n", stderr)
         exit(1)
