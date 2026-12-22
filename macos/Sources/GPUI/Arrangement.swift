@@ -362,6 +362,9 @@ extension DisplaySession {
       case .applied:
         return "ok"
       case .protected:
+        later(0) { [weak self] in
+          self?.notify(2, "无法切换输入源", "仅剩此活跃屏幕，无法关闭最后一块显示", page: 1)
+        }
         return "protected"
       case .denied:
         return "layoutDenied"

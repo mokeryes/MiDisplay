@@ -124,6 +124,7 @@ final class AudioMixerCoordinator: ObservableObject {
     private let audioOutputMonitor: SystemAudioOutputMonitor
     var smartControllersProvider: () -> [MonitorController] = { [] }
     var externalControllersProvider: () -> [ExternalDisplayController] = { [] }
+    var systemDisplaysProvider: () -> [SystemDisplayInfo] = { [] }
 
     // MARK: Underlying Wave 2 & Phase 1 Rust Sync Engines
 
@@ -355,6 +356,7 @@ final class AudioMixerCoordinator: ObservableObject {
     private var localOutputs: [AudioEndpointDescriptor] = []
     private var remoteCatalogsByHostId: [String: AudioCatalogSyncPacket] = [:]
     private var allEndpointsCatalog: [AudioEndpointDescriptor] = []
+    private var topologyTransferTracker = PhysicalTopologyAudioTransferTracker()
 
     private var lastActiveOutputSet: [String] = []
     private var masterDragStartVolumes: [String: Int] = [:]
@@ -691,6 +693,7 @@ final class AudioMixerCoordinator: ObservableObject {
         lastTrackedBackoffKeys.removeAll()
         lastLocalMicHwAppliedState = nil
         wasWantingLocalMicCapture = false
+        topologyTransferTracker.reset()
 
         for item in pendingThrottleWorkItems.values {
             item.cancel()
@@ -1073,6 +1076,96 @@ final class AudioMixerCoordinator: ObservableObject {
 
         peerLink?.onAudioPeerEndpointChanged = { [weak self] in
             self?.handlePeerEndpointChanged()
+        }
+
+        peerLink?.onAudioPhysicalTopologyChanged = { [weak self] in
+            self?.reconcilePhysicalTopologyAudio()
+        }
+    }
+
+    // MARK: Physical Topology Audio Normalization & Single-Writer Route Transfer
+
+    private func currentResolvedPhysicalTopology() -> ResolvedPhysicalTopology? {
+        guard let peerLink else { return nil }
+        guard peerLink.localTopology != nil || peerLink.peerTopology != nil else { return nil }
+        let activeLocalPhysicalCount = systemDisplaysProvider().filter { $0.isPhysical && $0.isActive }.count
+        return peerLink.resolvedPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
+    }
+
+    func reconcilePhysicalTopologyAudio() {
+        guard let resolved = currentResolvedPhysicalTopology() else {
+            publishViewState()
+            return
+        }
+        let plan = topologyTransferTracker.reconcile(
+            resolved: resolved,
+            catalog: allEndpointsCatalog,
+            localHostId: localHostId,
+            effectiveRoutedHosts: { [weak self] gid in
+                self?.effectiveRoutedHosts(for: gid) ?? []
+            },
+            focusedOutputId: focusedOutputId,
+            now: Date()
+        )
+
+        var stateChanged = false
+        var didResetBackoff = false
+
+        // 1. 旧主机自动去活：仅清空路由并停止 AUHAL sink，铁律严禁对共享物理显示器调用 BLE/ADB/DDC 硬件静音
+        for deact in plan.localDeactivations {
+            let stamp = nextStamp()
+            AudioMixerStateReducer.disconnectAllOutputRoutes(
+                state: &mixerState,
+                outputGlobalId: deact.outputGlobalId,
+                nowStamp: stamp
+            )
+            sendOutputRouteMutationImmediately(
+                outputGlobalId: deact.outputGlobalId,
+                routedHostIds: [],
+                stamp: stamp
+            )
+            stateChanged = true
+            AudioDiagnosticsLog.info(
+                "topology audio deactivated local display speaker globalId=\(deact.outputGlobalId) ep=\(deact.endpointKey) clearedRoutes=\(deact.savedRoutedHostIds) (hwMuteSkipped=true)"
+            )
+        }
+
+        // 2. 新主机单写者立即承接（新端点已在线）
+        for transfer in plan.immediateTransfers {
+            let stamp = nextStamp()
+            mixerState.outputRoutes[transfer.outputGlobalId] = transfer.routedHostIds
+            mixerState.outputRouteStamps[transfer.outputGlobalId] = stamp
+            if transfer.wasFocused {
+                focusedOutputId = transfer.outputGlobalId
+            }
+            if !transfer.routedHostIds.isEmpty {
+                if resetOutputBackoffIfNeeded(forGlobalId: transfer.outputGlobalId) {
+                    didResetBackoff = true
+                }
+                if let st = mixerState.outputDevices[transfer.outputGlobalId], !st.muted {
+                    applyOutputGainAndMute(globalId: transfer.outputGlobalId, state: st)
+                }
+            }
+            sendOutputRouteMutationImmediately(
+                outputGlobalId: transfer.outputGlobalId,
+                routedHostIds: transfer.routedHostIds,
+                stamp: stamp
+            )
+            stateChanged = true
+            AudioDiagnosticsLog.info(
+                "topology audio transferred immediately globalId=\(transfer.outputGlobalId) ep=\(transfer.targetEndpointKey) routes=\(transfer.routedHostIds) wasFocused=\(transfer.wasFocused)"
+            )
+        }
+
+        for pending in plan.queuedPendingTransfers {
+            AudioDiagnosticsLog.info(
+                "topology audio queued 10s hotplug transfer targetEp=\(pending.targetEndpointKey) routes=\(pending.routedHostIds.sorted()) wasFocused=\(pending.wasFocused)"
+            )
+        }
+
+        publishViewState()
+        if hasCompletedInitialCatalogProbe {
+            reconcileAudioPipeline(forceHalReconcile: didResetBackoff || stateChanged)
         }
     }
 
@@ -1728,7 +1821,7 @@ final class AudioMixerCoordinator: ObservableObject {
 
         if ids.count == 1, let onlyId = ids.first,
            let desc = allEndpointsCatalog.first(where: { $0.globalId == onlyId }) {
-            title = desc.displayName
+            title = outputs.first(where: { $0.globalId == onlyId })?.displayName ?? desc.displayName
             iconName = Self.hudIconName(for: desc.kind)
         } else if ids.count >= 2 {
             title = "混合输出 · \(ids.count) 路"
@@ -1777,9 +1870,11 @@ final class AudioMixerCoordinator: ObservableObject {
 
         let smartControllers = smartControllersProvider()
         let externalControllers = externalControllersProvider()
+        let systemDisplays = systemDisplaysProvider()
         let prevOutputGainModes = Dictionary(uniqueKeysWithValues: localOutputs.map { ($0.globalId, $0.gainMode) })
         var usedSmartControllerIds = Set<UUID>()
         var usedExternalDisplayKeys = Set<String>()
+        var usedPhysicalDisplayKeys = Set<String>()
 
         var builtMics: [AudioEndpointDescriptor] = []
         var builtOutputs: [AudioEndpointDescriptor] = []
@@ -1805,8 +1900,8 @@ final class AudioMixerCoordinator: ObservableObject {
             if let baseOut = outOpt {
                 var resolvedGainMode = baseOut.gainMode
                 var resolvedLinkedKey = baseOut.linkedDisplayKey
+                var resolvedPhysicalDisplayKey: String? = nil
                 var resolvedName = baseOut.displayName
-                var resolvedSuspendedByDisconnect = false
                 var resolvedInterfaceLabel: String? = Self.interfaceLabel(for: ep.transport)
                 var resolvedOrientation: DisplayAudioOrientation? = nil
 
@@ -1824,14 +1919,23 @@ final class AudioMixerCoordinator: ObservableObject {
                         if !softDiscMatch.profile.displayName.isEmpty {
                             resolvedName = softDiscMatch.profile.displayName
                         }
-                        resolvedSuspendedByDisconnect = true
                         let linkedInfo = softDiscMatch.resolveLinkedSmartDisplay?()
-                        if resolvedInterfaceLabel == nil, let family = linkedInfo?.transportFamily {
+                        let fallbackDisplay = linkedInfo ?? DisplayAudioControllerMatcher.matchSystemDisplay(
+                            for: ep,
+                            systemDisplays: systemDisplays,
+                            excluding: usedPhysicalDisplayKeys
+                        )
+                        resolvedPhysicalDisplayKey = fallbackDisplay?.stableSettingsKey
+                            ?? softDiscMatch.profile.linkedDisplayUUID
+                        if let pk = resolvedPhysicalDisplayKey {
+                            usedPhysicalDisplayKeys.insert(pk)
+                        }
+                        if resolvedInterfaceLabel == nil, let family = fallbackDisplay?.transportFamily {
                             resolvedInterfaceLabel = Self.interfaceLabel(for: family)
                         }
                         resolvedOrientation = Self.resolveDisplayOrientation(
-                            displayId: softDiscMatch.resolveLinkedDisplayId?(),
-                            info: linkedInfo
+                            displayId: softDiscMatch.resolveLinkedDisplayId?() ?? fallbackDisplay?.id,
+                            info: fallbackDisplay
                         )
                     } else if let smartMatch = matchSmartMonitorController(
                         for: ep,
@@ -1847,12 +1951,22 @@ final class AudioMixerCoordinator: ObservableObject {
                             resolvedName = smartMatch.profile.displayName
                         }
                         let linkedInfo = smartMatch.resolveLinkedSmartDisplay?()
-                        if resolvedInterfaceLabel == nil, let family = linkedInfo?.transportFamily {
+                        let fallbackDisplay = linkedInfo ?? DisplayAudioControllerMatcher.matchSystemDisplay(
+                            for: ep,
+                            systemDisplays: systemDisplays,
+                            excluding: usedPhysicalDisplayKeys
+                        )
+                        resolvedPhysicalDisplayKey = fallbackDisplay?.stableSettingsKey
+                            ?? smartMatch.profile.linkedDisplayUUID
+                        if let pk = resolvedPhysicalDisplayKey {
+                            usedPhysicalDisplayKeys.insert(pk)
+                        }
+                        if resolvedInterfaceLabel == nil, let family = fallbackDisplay?.transportFamily {
                             resolvedInterfaceLabel = Self.interfaceLabel(for: family)
                         }
                         resolvedOrientation = Self.resolveDisplayOrientation(
-                            displayId: smartMatch.resolveLinkedDisplayId?(),
-                            info: linkedInfo
+                            displayId: smartMatch.resolveLinkedDisplayId?() ?? fallbackDisplay?.id,
+                            info: fallbackDisplay
                         )
                     } else if let extMatch = matchExternalDisplayController(
                         for: ep,
@@ -1860,6 +1974,8 @@ final class AudioMixerCoordinator: ObservableObject {
                         excluding: usedExternalDisplayKeys
                     ) {
                         usedExternalDisplayKeys.insert(extMatch.displayKey)
+                        resolvedPhysicalDisplayKey = extMatch.displayKey
+                        usedPhysicalDisplayKeys.insert(extMatch.displayKey)
                         if extMatch.backendKind == .ddc && extMatch.capabilities.supportsVolume {
                             resolvedGainMode = .ddcHardwareVcp62
                             resolvedLinkedKey = extMatch.displayKey
@@ -1877,8 +1993,25 @@ final class AudioMixerCoordinator: ObservableObject {
                             displayId: extMatch.displayId,
                             info: extMatch.display
                         )
-                    } else if !ep.supportsHardwareVolume {
-                        resolvedGainMode = .pureSoftwareDigital
+                    } else {
+                        if let matchedSysDisplay = DisplayAudioControllerMatcher.matchSystemDisplay(
+                            for: ep,
+                            systemDisplays: systemDisplays,
+                            excluding: usedPhysicalDisplayKeys
+                        ) {
+                            usedPhysicalDisplayKeys.insert(matchedSysDisplay.stableSettingsKey)
+                            resolvedPhysicalDisplayKey = matchedSysDisplay.stableSettingsKey
+                            if resolvedInterfaceLabel == nil, let family = matchedSysDisplay.transportFamily {
+                                resolvedInterfaceLabel = Self.interfaceLabel(for: family)
+                            }
+                            resolvedOrientation = Self.resolveDisplayOrientation(
+                                displayId: matchedSysDisplay.id,
+                                info: matchedSysDisplay
+                            )
+                        }
+                        if !ep.supportsHardwareVolume {
+                            resolvedGainMode = .pureSoftwareDigital
+                        }
                     }
 
                     displayDisambiguationMeta[baseOut.globalId] = DisplayAudioDisambiguationMeta(
@@ -1887,6 +2020,7 @@ final class AudioMixerCoordinator: ObservableObject {
                     )
                 }
 
+                // 铁律：严禁给 .displaySpeaker 设置 isSuspendedByDisconnect = true（专用于耳机断连防社死保护）
                 let descriptor = AudioEndpointDescriptor(
                     globalId: baseOut.globalId,
                     hostId: hostId,
@@ -1897,8 +2031,9 @@ final class AudioMixerCoordinator: ObservableObject {
                     kind: baseOut.kind,
                     gainMode: resolvedGainMode,
                     linkedDisplayKey: resolvedLinkedKey,
+                    physicalDisplayKey: resolvedPhysicalDisplayKey,
                     isOnline: true,
-                    isSuspendedByDisconnect: resolvedSuspendedByDisconnect
+                    isSuspendedByDisconnect: false
                 )
                 builtOutputs.append(descriptor)
 
@@ -1966,17 +2101,41 @@ final class AudioMixerCoordinator: ObservableObject {
 
         // Preserve any disconnected-suspended local headphones in catalog so UI displays "已断连挂起"
         let currentLocalOutIds = Set(builtOutputs.map(\.globalId))
-        for prev in localOutputs where prev.isSuspendedByDisconnect && !currentLocalOutIds.contains(prev.globalId) {
+        for prev in localOutputs where prev.kind.isPersonalHeadphoneOutput && prev.isSuspendedByDisconnect && !currentLocalOutIds.contains(prev.globalId) {
             builtOutputs.append(prev)
         }
 
         localMics = builtMics
         localOutputs = builtOutputs
 
+        // 10s 热插拔路由承接优先于默认路由播种：即使 savedRoutes 为空也要显式写 []，绝不误开音频
+        let transferNow = Date()
+        let resolvedTopology = currentResolvedPhysicalTopology()
+        var pendingTransferMutations: [(globalId: String, routes: [String], stamp: EntityVersionStamp)] = []
+        for desc in builtOutputs where desc.hostId == hostId && desc.kind == .displaySpeaker && desc.isOnline {
+            if let transfer = topologyTransferTracker.consumePendingTransfer(for: desc, now: transferNow) {
+                let normalizedRoutes = AudioMixerStateReducer.normalizeRoutedHostIds(Array(transfer.routedHostIds))
+                let stamp = nextStamp()
+                mixerState.outputRoutes[desc.globalId] = normalizedRoutes
+                mixerState.outputRouteStamps[desc.globalId] = stamp
+                pendingTransferMutations.append((desc.globalId, normalizedRoutes, stamp))
+                if transfer.wasFocused {
+                    focusedOutputId = desc.globalId
+                }
+                AudioDiagnosticsLog.info(
+                    "topology audio hotplug transfer applied globalId=\(desc.globalId) ep=\(transfer.targetEndpointKey) routes=\(normalizedRoutes) wasFocused=\(transfer.wasFocused)"
+                )
+            }
+        }
+
         // Owner-Authoritative 默认路由播种：
         // 仅对本机归属输出（desc.hostId == hostId）且 outputRouteStamps 缺失时播种；
-        // 本机默认输出播种 [hostId] + nextStamp()，本机其余输出播种 [] + .zero（绝不覆盖对端历史用户路由）。
-        let onlineLocalOutputs = builtOutputs.filter { $0.isOnline && !$0.isSuspendedByDisconnect }
+        // 跳过物理拓扑中已判定为 inactive 的显示器扬声器，本机默认活跃输出播种 [hostId] + nextStamp()，其余播种 [] + .zero。
+        let onlineLocalOutputs = builtOutputs.filter {
+            $0.isOnline
+                && !$0.isSuspendedByDisconnect
+                && !PhysicalTopologyAudioResolver.isEndpointInactive($0, in: resolvedTopology)
+        }
         let defaultLocalGlobalId: String? = {
             if let defaultOutputUid,
                let match = onlineLocalOutputs.first(where: { $0.platformUid == defaultOutputUid }) {
@@ -2073,15 +2232,28 @@ final class AudioMixerCoordinator: ObservableObject {
         }
 
         publishViewState()
+        for item in pendingTransferMutations where !item.routes.isEmpty {
+            _ = resetOutputBackoffIfNeeded(forGlobalId: item.globalId)
+            if let st = mixerState.outputDevices[item.globalId], !st.muted {
+                applyOutputGainAndMute(globalId: item.globalId, state: st)
+            }
+        }
         if activeMicAutoFallbacked {
             applyLocalActiveMicHardware(selectAsSystemDefault: true)
         }
         if hasCompletedInitialCatalogProbe {
-            reconcileAudioPipeline()
+            reconcileAudioPipeline(forceHalReconcile: !pendingTransferMutations.isEmpty)
         }
 
         if broadcastToPeer && peerLink?.isConnected == true {
             sendLocalCatalogSync()
+        }
+        for item in pendingTransferMutations {
+            sendOutputRouteMutationImmediately(
+                outputGlobalId: item.globalId,
+                routedHostIds: item.routes,
+                stamp: item.stamp
+            )
         }
         if activeMicAutoFallbacked && peerLink?.isConnected == true {
             broadcastFullMixerState()
@@ -2130,6 +2302,8 @@ final class AudioMixerCoordinator: ObservableObject {
             let vendorId = linkedInfo?.vendorId ?? (linkedDid.map { CGDisplayVendorNumber($0) } ?? 0)
             let modelId = linkedInfo?.modelId ?? (linkedDid.map { CGDisplayModelNumber($0) } ?? 0)
             let transportIsHdmi: Bool? = linkedInfo?.transportFamily.map { $0 == .hdmi }
+            let isSoftDisconnected = ctrl.isAutoSoftDisconnected
+                || (linkedInfo != nil && !linkedInfo!.isActive)
             return SmartDisplayAudioCandidate(
                 id: ctrl.id,
                 displayName: ctrl.profile.displayName,
@@ -2141,6 +2315,7 @@ final class AudioMixerCoordinator: ObservableObject {
                 linkedManufactureYear: linkedInfo?.manufactureYear,
                 linkedTransportIsHdmi: transportIsHdmi,
                 isAutoSoftDisconnected: ctrl.isAutoSoftDisconnected,
+                isSoftDisconnected: isSoftDisconnected,
                 online: ctrl.online,
                 hasKnownVolume: ctrl.hasKnownVolume
             )
@@ -2281,10 +2456,15 @@ final class AudioMixerCoordinator: ObservableObject {
         }
         hosts = hostRows
 
-        // 3. Outputs (fixed physical-host grouping & stable sort; never reorders on mute/volume toggle)
+        // 3. Outputs (physical topology dedup + M.name projection + fixed physical-host grouping & stable sort)
         let onlineHostIds = currentOnlineHostIds()
-        let rawOutputRows: [AudioMixerOutputRow] = allEndpointsCatalog
-            .filter { !$0.isInput }
+        let resolvedTopology = currentResolvedPhysicalTopology()
+        let visibleOutputDescriptors = PhysicalTopologyAudioResolver.resolveOutputs(
+            allEndpointsCatalog.filter { !$0.isInput },
+            topology: resolvedTopology,
+            localHostId: hostId
+        )
+        let rawOutputRows: [AudioMixerOutputRow] = visibleOutputDescriptors
             .map { desc in
                 let st = mixerState.outputDevices[desc.globalId] ?? VolumeMuteState(
                     volume: AudioMixerStateReducer.outputDefaultVolume,
@@ -2323,6 +2503,15 @@ final class AudioMixerCoordinator: ObservableObject {
         }
         guard desc.hostId == localHostId else {
             return // Remote host applies its own hardware gain
+        }
+
+        // 铁律：共享物理显示器转为非活跃端口时绝对禁止调用 BLE/ADB/DDC 或系统硬件静音/改音量
+        if PhysicalTopologyAudioResolver.shouldSkipHardwareMute(
+            for: desc,
+            resolvedTopology: currentResolvedPhysicalTopology()
+        ) {
+            applyDigitalGainsToLocalSinks()
+            return
         }
 
         // 防社死硬件静音守护门控：R(O) 为空时严禁主动解除硬件静音
@@ -2682,13 +2871,16 @@ final class AudioMixerCoordinator: ObservableObject {
         let defaultGlobalId = defaultUid.map { AudioEndpointDescriptor.makeGlobalId(hostId: hostId, platformUid: $0) }
         let peerId = (peerLink?.isConnected == true) ? peerLink?.connectedPeerHostId : nil
         let onlineHostIds = currentOnlineHostIds()
+        let resolvedTopology = currentResolvedPhysicalTopology()
+        let topologyIndex = resolvedTopology.map { PhysicalTopologyAudioResolver.buildIndex(resolved: $0) } ?? [:]
 
-        // 仅当输出在线、未断连挂起、未静音且 effectiveRoutedHosts 非空时视为活跃输出
+        // 仅当输出在线、未断连挂起、在物理拓扑下处于活跃端口、未静音且 effectiveRoutedHosts 非空时视为活跃输出
         let activeLocalOutputs = allEndpointsCatalog.filter { desc in
             !desc.isInput
                 && desc.hostId == hostId
                 && desc.isOnline
                 && !desc.isSuspendedByDisconnect
+                && !PhysicalTopologyAudioResolver.isEndpointInactive(desc, in: topologyIndex)
                 && (mixerState.outputDevices[desc.globalId]?.muted == false)
                 && !effectiveRoutedHosts(for: desc.globalId).isEmpty
         }
@@ -2708,6 +2900,7 @@ final class AudioMixerCoordinator: ObservableObject {
             !desc.isInput
                 && desc.isOnline
                 && !desc.isSuspendedByDisconnect
+                && !PhysicalTopologyAudioResolver.isEndpointInactive(desc, in: topologyIndex)
                 && onlineHostIds.contains(desc.hostId)
                 && (mixerState.outputDevices[desc.globalId]?.muted == false)
                 && ((mixerState.outputDevices[desc.globalId]?.volume ?? 0) > 0)
@@ -4460,9 +4653,8 @@ final class AudioMixerCoordinator: ObservableObject {
         }
 
         rebuildMergedCatalog()
-        publishViewState()
+        reconcilePhysicalTopologyAudio()
         applyLocalActiveMicHardware(selectAsSystemDefault: false)
-        reconcileAudioPipeline()
     }
 
     private func handlePeerEndpointChanged() {
@@ -5133,10 +5325,15 @@ final class AudioMixerCoordinator: ObservableObject {
         defaultSilencedByProcessTap: Bool = false
     ) {
         let hostId = localHostId
+        let resolvedTopology = currentResolvedPhysicalTopology()
         var uidsToMute: [String] = []
         var seenUids: Set<String> = []
 
         for desc in localOutputs where desc.isOnline && desc.gainMode == .osEndpointHardware {
+            // 铁律：共享物理显示器非活跃端口严禁硬件静音
+            if PhysicalTopologyAudioResolver.shouldSkipHardwareMute(for: desc, resolvedTopology: resolvedTopology) {
+                continue
+            }
             // 仅对已在 mixerState 纳管的输出执行硬件静音守护，避免未播种/未静音默认扬声器在空载时被误静音
             guard let outState = mixerState.outputDevices[desc.globalId] else { continue }
             let isExplicitlyUnrouted = (mixerState.outputRoutes[desc.globalId] != nil)
@@ -5162,7 +5359,10 @@ final class AudioMixerCoordinator: ObservableObject {
            seenUids.insert(defaultUid).inserted,
            localEndpointsRaw.contains(where: { $0.deviceUid == defaultUid && $0.isOutput && $0.supportsHardwareVolume }) {
             let gid = AudioEndpointDescriptor.makeGlobalId(hostId: hostId, platformUid: defaultUid)
-            if let outState = mixerState.outputDevices[gid] {
+            let skipSharedDisplayMute = localOutputs
+                .first(where: { $0.platformUid == defaultUid })
+                .map { PhysicalTopologyAudioResolver.shouldSkipHardwareMute(for: $0, resolvedTopology: resolvedTopology) } ?? false
+            if !skipSharedDisplayMute, let outState = mixerState.outputDevices[gid] {
                 let isExplicitlyUnrouted = (mixerState.outputRoutes[gid] != nil)
                     && effectiveRoutedHosts(for: gid).isEmpty
                 let shouldGuardDefault = outState.muted
@@ -5316,11 +5516,15 @@ final class AudioMixerCoordinator: ObservableObject {
     }
 
     private func currentActiveOutputIds() -> [String] {
-        allEndpointsCatalog
+        let topologyIndex = currentResolvedPhysicalTopology().map {
+            PhysicalTopologyAudioResolver.buildIndex(resolved: $0)
+        } ?? [:]
+        return allEndpointsCatalog
             .filter { desc in
                 !desc.isInput
                     && desc.isOnline
                     && !desc.isSuspendedByDisconnect
+                    && !PhysicalTopologyAudioResolver.isEndpointInactive(desc, in: topologyIndex)
                     && (mixerState.outputDevices[desc.globalId]?.muted == false)
                     && !effectiveRoutedHosts(for: desc.globalId).isEmpty
             }

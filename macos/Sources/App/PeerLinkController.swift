@@ -64,6 +64,8 @@ final class PeerLinkController: ObservableObject {
     var onPeerTopologyOrLinkChanged: (() -> Void)?
     /// 物理拓扑 `activePortId` 变更时回调（供 `AppState` 执行本机 OS 软重连 / 防全黑软断开闭环）
     var onPhysicalTopologyActivePortChanged: ((PhysicalTopologyConfig, [PhysicalMergedGroup], String?, Bool) -> PhysicalTopologyActivateOutcome)?
+    /// 物理拓扑（本机/对端拓扑、合并组或活跃端口）变化后回调（供音频协调器动态归一、去活与 10s 路由承接）
+    var onAudioPhysicalTopologyChanged: (() -> Void)?
     /// 控制链路诊断快照变化时回调（供 `SoftKvmController` 更新全自动三档回报率输入）
     var onLinkDiagnosticsUpdated: ((PeerLinkDiagnosticReport) -> Void)?
     /// Phase 3 RustSynergyBridge 共享弱引用（由 `AppState` 注入，避免重复创建 `MdCoreRuntime`）
@@ -119,6 +121,7 @@ final class PeerLinkController: ObservableObject {
     private var cachedLocalDisplayMetadata: [String: PeerDisplayDescriptor] = [:]
     private var lastReconciledTopologyRevision: UInt64 = 0
     private var lastMergedPhysicalGroupId: String? = nil
+    private var suppressAudioTopologyCallbackDuringActivation: Bool = false
     private var rttTracker = PeerRttTracker()
     private var lastClockDiagRefreshUptime: TimeInterval = 0
     private var lastWifiSnapshot: PeerWifiSnapshot?
@@ -649,6 +652,7 @@ final class PeerLinkController: ObservableObject {
             unifiedLayout = nil
         }
         onPeerTopologyOrLinkChanged?()
+        notifyAudioPhysicalTopologyChanged()
     }
 
     /// 异机分屏自动软断开/恢复及其随后异步到达的系统显示重配置回调窗口内，
@@ -894,6 +898,14 @@ final class PeerLinkController: ObservableObject {
                 }
             }
         }
+        if topologyChanged {
+            notifyAudioPhysicalTopologyChanged()
+        }
+    }
+
+    private func notifyAudioPhysicalTopologyChanged() {
+        guard !suppressAudioTopologyCallbackDuringActivation else { return }
+        onAudioPhysicalTopologyChanged?()
     }
 
     /// 用户在 MiDisplay 画布中拖动任意屏幕并点击「应用」时调用：
@@ -1001,6 +1013,7 @@ final class PeerLinkController: ObservableObject {
         if broadcastToPeer && isConnected {
             _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: layoutToSync)
         }
+        notifyAudioPhysicalTopologyChanged()
     }
 
     func mergePhysicalTopologySuspect(suspectGroupId: UInt32, activeLocalPhysicalCount: Int) -> Bool {
@@ -1171,25 +1184,43 @@ final class PeerLinkController: ObservableObject {
         activeLocalPhysicalCount: Int
     ) -> PhysicalTopologyActivateOutcome {
         let resolved = resolvedPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
+        let prevConfig = physicalTopology
+        let prevReconciledRevision = lastReconciledTopologyRevision
         guard let result = PhysicalTopologyEngine.activatePort(
             monitorKey: monitorKey,
             portId: portId,
-            in: physicalTopology,
+            in: prevConfig,
             resolved: resolved,
             localHostId: identityStore.hostId,
             nowMs: canonicalNowMs()
         ) else {
             return .denied
         }
-        commitPhysicalTopology(result.config)
-        lastReconciledTopologyRevision = result.config.revision
+
         let groups = result.materializedGroup.map { [$0] } ?? []
-        return onPhysicalTopologyActivePortChanged?(
+        suppressAudioTopologyCallbackDuringActivation = true
+        physicalTopology = result.config
+        let outcome = onPhysicalTopologyActivePortChanged?(
             result.config,
             groups,
             result.targetStandaloneEndpointKey,
             true
         ) ?? .applied
+        suppressAudioTopologyCallbackDuringActivation = false
+
+        if outcome == .protected {
+            physicalTopology = prevConfig
+            lastReconciledTopologyRevision = prevReconciledRevision
+            AppLogger.shared.warning(
+                "PeerLink 物理拓扑切源命中防全黑保护且无硬件切源，已原子回滚至原活跃端口 (monitor=\(monitorKey), port=\(portId), keptRev=\(prevConfig.revision))",
+                category: .peer
+            )
+            return .protected
+        }
+
+        lastReconciledTopologyRevision = result.config.revision
+        commitPhysicalTopology(result.config, broadcastToPeer: true)
+        return outcome
     }
 
     func noteManualLocalDisplayPowerChanged(displayKey: String, enabled: Bool) {
@@ -2497,6 +2528,7 @@ final class PeerLinkController: ObservableObject {
             }
         }
         onPeerTopologyOrLinkChanged?()
+        notifyAudioPhysicalTopologyChanged()
     }
 
     private func handleIncomingUnifiedLayout(_ remote: UnifiedWorkspaceLayout) {
@@ -2597,7 +2629,7 @@ final class PeerLinkController: ObservableObject {
             }
         }
 
-        // 3. 若远端推来更新的 revision 且合并屏 activePortId 变化，触发本机 OS 软断开/重连闭环
+        // 3. 若远端推来更新的 revision 且合并屏 activePortId 变化，触发本机硬件切源 / OS 软断开重连闭环
         if !pendingChangedActiveGroups.isEmpty {
             _ = onPhysicalTopologyActivePortChanged?(
                 physicalTopology,
@@ -2605,6 +2637,9 @@ final class PeerLinkController: ObservableObject {
                 nil,
                 false
             )
+        }
+        if physicalTopologyAccepted || !pendingChangedActiveGroups.isEmpty {
+            notifyAudioPhysicalTopologyChanged()
         }
     }
 
