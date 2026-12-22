@@ -579,6 +579,7 @@ private:
 
     // 端口-主机 OS 租约同步（BLE PORT_HOST 优先，旧 APK / 无 BLE 回退 ADB Settings.Global）
     void RefreshInactiveAvailableDisplays();
+    bool ShouldRetainInactiveDisplay(SystemDisplay::InactiveAvailableDisplay const& inact) const;
     SystemDisplay::InactiveAvailableDisplay const* FindMatchedInactiveDisplay(MonitorEntry const& entry) const;
     std::vector<PeerProtocol::PeerSmartPortClaim> FindPeerSmartPortClaimsForEntry(MonitorEntry const& entry) const;
     std::string PeerSyntheticPortHostToken() const;
