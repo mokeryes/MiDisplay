@@ -463,6 +463,48 @@ namespace SystemDisplay
         return std::nullopt;
     }
 
+    // 规范化 Windows PnP / WASAPI ContainerID GUID：去空白与大括号、统一小写，过滤全零 GUID。
+    inline std::wstring NormalizeContainerId(std::wstring_view raw)
+    {
+        auto isTrimChar = [](wchar_t ch) noexcept {
+            return ch == L' ' || ch == L'\t' || ch == L'\r' || ch == L'\n' || ch == L'\0';
+        };
+        size_t begin = 0;
+        size_t end = raw.size();
+        while (begin < end && isTrimChar(raw[begin])) ++begin;
+        while (end > begin && isTrimChar(raw[end - 1])) --end;
+        if (begin < end && raw[begin] == L'{') ++begin;
+        if (end > begin && raw[end - 1] == L'}') --end;
+        while (begin < end && isTrimChar(raw[begin])) ++begin;
+        while (end > begin && isTrimChar(raw[end - 1])) --end;
+        if (begin >= end)
+        {
+            return {};
+        }
+
+        std::wstring out;
+        out.reserve(end - begin);
+        bool hasNonZeroChar = false;
+        for (size_t i = begin; i < end; ++i)
+        {
+            wchar_t ch = raw[i];
+            if (ch >= L'A' && ch <= L'Z')
+            {
+                ch = static_cast<wchar_t>(ch - L'A' + L'a');
+            }
+            if (ch != L'0' && ch != L'-')
+            {
+                hasNonZeroChar = true;
+            }
+            out.push_back(ch);
+        }
+        if (!hasNonZeroChar)
+        {
+            return {};
+        }
+        return out;
+    }
+
     struct DisplayInfo
     {
         std::wstring stableKey;      // EDID monitorDevicePath 或 GDI deviceName 兜底
@@ -486,6 +528,7 @@ namespace SystemDisplay
         uint32_t edidSerialNumber{ 0 };
         int manufactureWeek{ 0 };
         int manufactureYear{ 0 };
+        std::wstring containerId;    // 规范化小写 GUID（无大括号，过滤全零 GUID），供 WASAPI ContainerID 精确绑定
 
         std::pair<double, double> EffectiveOrientedSizeMm() const noexcept
         {
@@ -1454,6 +1497,7 @@ namespace SystemDisplay
         int manufactureYear{ 0 };
         double widthMm{ 0.0 };
         double heightMm{ 0.0 };
+        std::wstring containerId; // 规范化小写 GUID（无大括号，过滤全零 GUID）
         bool operator==(InactiveAvailableDisplay const&) const = default;
     };
 

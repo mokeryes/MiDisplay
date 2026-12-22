@@ -1324,6 +1324,55 @@ namespace SystemDisplay
             return parsed;
         }
 
+        std::wstring ReadDisplayContainerIdFromRegistry(std::wstring_view stableKey)
+        {
+            auto parts = ExtractDisplayRegistryPathParts(stableKey);
+            if (!parts.has_value())
+            {
+                return {};
+            }
+
+            std::wstring subKey = L"SYSTEM\\CurrentControlSet\\Enum\\DISPLAY\\"
+                + parts->first + L"\\" + parts->second;
+
+            HKEY hKey = nullptr;
+            if (::RegOpenKeyExW(HKEY_LOCAL_MACHINE, subKey.c_str(), 0, KEY_READ, &hKey) != ERROR_SUCCESS)
+            {
+                return {};
+            }
+
+            DWORD type = 0;
+            DWORD size = 0;
+            LSTATUS status = ::RegQueryValueExW(hKey, L"ContainerID", nullptr, &type, nullptr, &size);
+            std::wstring normalized;
+            if (status == ERROR_SUCCESS
+                && (type == REG_SZ || type == REG_EXPAND_SZ)
+                && size >= sizeof(wchar_t)
+                && size <= 512u)
+            {
+                std::wstring buf((size + sizeof(wchar_t) - 1u) / sizeof(wchar_t), L'\0');
+                DWORD readSize = static_cast<DWORD>(buf.size() * sizeof(wchar_t));
+                if (::RegQueryValueExW(
+                        hKey,
+                        L"ContainerID",
+                        nullptr,
+                        &type,
+                        reinterpret_cast<LPBYTE>(buf.data()),
+                        &readSize) == ERROR_SUCCESS)
+                {
+                    size_t const charCount = (std::min)(buf.size(), static_cast<size_t>(readSize / sizeof(wchar_t)));
+                    buf.resize(charCount);
+                    while (!buf.empty() && buf.back() == L'\0')
+                    {
+                        buf.pop_back();
+                    }
+                    normalized = NormalizeContainerId(buf);
+                }
+            }
+            ::RegCloseKey(hKey);
+            return normalized;
+        }
+
         void QueryMonitorEffectiveDpi(HMONITOR hMonitor, UINT& outDpiX, UINT& outDpiY) noexcept
         {
             outDpiX = 96;
@@ -1434,11 +1483,12 @@ namespace SystemDisplay
                     : info.gdiDeviceName;
             }
 
-            // 读取物理尺寸（mm）、EDID 32-bit 序列号与出厂周/年：EDID 注册表优先 -> GDI HORZSIZE/VERTSIZE -> 96 DPI 兜底
+            // 读取物理尺寸（mm）、EDID 32-bit 序列号、出厂周/年与 PnP ContainerID：EDID 注册表优先 -> GDI HORZSIZE/VERTSIZE -> 96 DPI 兜底
             auto edidMeta = ReadEdidPhysicalInfoFromRegistry(info.stableKey);
             info.edidSerialNumber = edidMeta.serialNumber;
             info.manufactureWeek = edidMeta.manufactureWeek;
             info.manufactureYear = edidMeta.manufactureYear;
+            info.containerId = ReadDisplayContainerIdFromRegistry(info.stableKey);
             double rawW = edidMeta.widthMm;
             double rawH = edidMeta.heightMm;
             if (!(rawW > 0.0 && rawH > 0.0))
@@ -1639,6 +1689,7 @@ namespace SystemDisplay
             item.manufactureYear = edidMeta.manufactureYear;
             item.widthMm = edidMeta.widthMm;
             item.heightMm = edidMeta.heightMm;
+            item.containerId = ReadDisplayContainerIdFromRegistry(item.stableKey);
             result.push_back(std::move(item));
         }
 

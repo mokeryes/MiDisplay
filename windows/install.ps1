@@ -208,6 +208,42 @@ if (Test-Path -LiteralPath $srcFontLicense -PathType Leaf) {
     Copy-ArtifactWithRetry -SourcePath $srcFontLicense -DestPath (Join-Path $InstallDir "NotoSansSC-OFL.txt")
 }
 
+$bundledTools = @(
+    "MiDisplayBLE.apk",
+    "adb.exe",
+    "AdbWinApi.dll",
+    "AdbWinUsbApi.dll",
+    "NOTICE-adb.txt",
+    "MtkDirectTool.jar",
+    "VolDirectTool.jar",
+    "HpdDirectTool.jar",
+    "MiDisplayInputService.exe"
+)
+$copiedTools = @()
+$missingTools = @()
+foreach ($toolName in $bundledTools) {
+    $srcTool = Join-Path $outDir $toolName
+    if (Test-Path -LiteralPath $srcTool -PathType Leaf) {
+        $dstTool = Join-Path $InstallDir $toolName
+        try {
+            Copy-ArtifactWithRetry -SourcePath $srcTool -DestPath $dstTool
+            $copiedTools += $toolName
+        }
+        catch {
+            Write-Host "跳过占用中的可选配套工具 $toolName : $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    }
+    else {
+        $missingTools += $toolName
+    }
+}
+if ($copiedTools.Count -gt 0) {
+    Write-Host "已复制内置配套工具: $($copiedTools -join ', ')" -ForegroundColor Cyan
+}
+if ($missingTools.Count -gt 0) {
+    Write-Host "未在构建目录发现的可选配套工具（已跳过）: $($missingTools -join ', ')" -ForegroundColor DarkGray
+}
+
 $installedExe = Join-Path $InstallDir "MiDisplay.exe"
 if (-not $NoLaunch) {
     Write-Host "正在启动 MiDisplay..." -ForegroundColor Cyan

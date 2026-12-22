@@ -1300,7 +1300,8 @@ namespace AudioMixer
             std::map<std::string, AudioStreamSubscriptionPacket> const& subscriptions,
             bool autoSpeakerAecEnabled,
             bool isWiredLink,
-            std::vector<AudioEndpointDescriptor> const& localOutputBindings = {});
+            std::vector<AudioEndpointDescriptor> const& localOutputBindings = {},
+            std::vector<std::string> const& blockDisplayHardwareMuteGlobalIds = {});
 
         // 系统睡眠唤醒通知：清空指数退避计数并异步触发目录重枚举与重协调
         void NotifySystemWake();
@@ -1338,6 +1339,7 @@ namespace AudioMixer
         void EngageAntiEmbarrassmentMuteGuard();
 
         AudioCatalogSyncPacket GetLocalCatalog() const;
+        std::map<std::string, LocalSpeakerHardwareHint> GetLocalOutputHardwareHints() const;
         std::string GetDefaultRenderPlatformUid() const;
         std::optional<LocalEndpointOsState> GetLocalOutputOsState(std::string const& endpointUid) const;
         std::optional<LocalEndpointOsState> GetLocalMicOsState(std::string const& endpointUid) const;

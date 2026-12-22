@@ -1766,14 +1766,21 @@ TrayProtocol::Snapshot AppState::Snapshot() const
     }
     snap.audioHostCount = hostIdx;
 
-    // 3. 发声设备列表（按物理连接归属主机固定分组与固定设备序，彻底取消开启置顶避免点击跳动）
+    // 3. 发声设备列表（物理拓扑动态归一：隐藏非活跃共享/关闭端口，按物理显示器投影展示名，按物理连接归属主机固定分组与排序）
+    auto const resolvedTopoForAudio = BuildResolvedPhysicalTopology();
+    auto const topoAudioProj = AudioMixer::ResolvePhysicalTopologyAudioVisibility(
+        combinedCatalog,
+        resolvedTopoForAudio);
     std::vector<AudioMixer::AudioEndpointDescriptor> outputs;
     outputs.reserve(combinedCatalog.size());
     for (auto const& d : combinedCatalog)
     {
         if (d.isInput) continue;
         if (!d.isOnline && !d.isSuspendedByDisconnect) continue;
-        outputs.push_back(d);
+        if (!topoAudioProj.IsEndpointVisible(d.globalId)) continue;
+        AudioMixer::AudioEndpointDescriptor projected = d;
+        projected.displayName = topoAudioProj.ProjectedNameFor(d);
+        outputs.push_back(std::move(projected));
     }
     AudioMixer::SortEndpointsByPhysicalHostStable(outputs, localHostId);
 
@@ -1789,7 +1796,7 @@ TrayProtocol::Snapshot AppState::Snapshot() const
         slot.kind = static_cast<int>(d.kind);
         slot.gainMode = static_cast<int>(d.gainMode);
         slot.online = d.isOnline;
-        slot.suspendedByDisconnect = d.isSuspendedByDisconnect;
+        slot.suspendedByDisconnect = d.isSuspendedByDisconnect && AudioMixer::IsPersonalHeadphoneOutput(d.kind);
         slot.isDefaultSystemOutput = (d.hostId == localHostId && !defaultRenderUid.empty() && d.platformUid == defaultRenderUid);
         auto const routedHosts = AudioMixer::StateReducer::ResolveEffectiveRoutedHosts(
             m_audioState, d.globalId, onlineHostIds);
@@ -3030,8 +3037,14 @@ void AppState::HandleSystemWake()
 
 void AppState::SwitchDdcInput(DdcProtocol::DdcInputPortSpec spec)
 {
+    SwitchDdcInputForEntry(ActiveEntryShared(), spec);
+}
+
+void AppState::SwitchDdcInputForEntry(
+    std::shared_ptr<MonitorEntry> const& entry,
+    DdcProtocol::DdcInputPortSpec spec)
+{
     if (!spec.IsValid()) return;
-    auto entry = ActiveEntryShared();
     if (!entry || entry->backendKind != SystemDisplay::DisplayBackendKind::Ddc
         || !entry->hasPhysicalDisplay || entry->gdiDeviceName.empty())
     {
@@ -5157,6 +5170,7 @@ void AppState::RefreshPhysicalDisplays()
             {
                 ReconcileAllPortHosts(false);
                 ReconcileOffHostDisconnect();
+                ReconcilePhysicalTopologyAudio();
                 SyncAudioMixerRoutingAndHardware();
                 SendAudioCatalogSyncToPeer();
             }
@@ -5189,6 +5203,8 @@ void AppState::RefreshPhysicalDisplays()
         UpdateRuntimeDiagnosticSummary();
         if (inactiveChanged)
         {
+            ReconcilePhysicalTopologyAudio();
+            SendAudioCatalogSyncToPeer();
             SendPeerTopologyIfConnected();
             Notify();
         }
@@ -8985,6 +9001,7 @@ void AppState::HandlePeerControlMessage(
             {
                 RefreshCalibrationOverlayAndKvm();
             }
+            ReconcilePhysicalTopologyAudio();
             Notify();
         }
         break;
@@ -9021,7 +9038,9 @@ void AppState::HandlePeerControlMessage(
                         }
                     }
                     physicalTopologyAccepted = true;
-                    if (m_physicalTopology.revision >= m_lastReconciledTopologyRevision)
+                    if (PhysicalTopology::ShouldReconcileIncomingTopologyRevision(
+                            m_physicalTopology.revision,
+                            m_lastReconciledTopologyRevision))
                     {
                         m_lastReconciledTopologyRevision = m_physicalTopology.revision;
                         shouldReconcileActivePorts = true;
@@ -9121,12 +9140,19 @@ void AppState::HandlePeerControlMessage(
 
             if (shouldReconcileActivePorts)
             {
+                CaptureMonitorAudioTransferOnConfigChange(prevPhysicalTopology, m_physicalTopology);
                 ReconcilePhysicalTopologyActivePorts(
                     prevPhysicalTopology,
                     m_physicalTopology,
                     std::nullopt,
                     std::nullopt,
                     /*isLocalInitiated=*/false);
+                needNotify = true;
+            }
+            else if (physicalTopologyAccepted)
+            {
+                CaptureMonitorAudioTransferOnConfigChange(prevPhysicalTopology, m_physicalTopology);
+                ReconcilePhysicalTopologyAudio();
                 needNotify = true;
             }
             if (shouldEchoNewerLocalPhysicalTopology && !echoedLayout)
@@ -13028,7 +13054,9 @@ void AppState::PruneStaleUndoMergeGroupId(PhysicalTopology::ResolvedPhysicalTopo
 
 void AppState::CommitPhysicalTopology(PeerProtocol::PhysicalTopologyConfig next, bool broadcastToPeer)
 {
+    auto const prevConfig = m_physicalTopology;
     m_physicalTopology = std::move(next);
+    CaptureMonitorAudioTransferOnConfigChange(prevConfig, m_physicalTopology);
     if (m_lastMergedTopologyGroupId.has_value())
     {
         bool const stillInConfig = std::any_of(
@@ -13078,6 +13106,7 @@ void AppState::CommitPhysicalTopology(PeerProtocol::PhysicalTopologyConfig next,
 
     Config::SavePeerLinkConfig(m_peerConfig);
     SyncSoftKvmContext();
+    ReconcilePhysicalTopologyAudio();
     if (broadcastToPeer)
     {
         SendPeerLayoutIfConnected(false);
@@ -13113,13 +13142,371 @@ void AppState::SyncManualDisplayToggleToPhysicalTopology(std::string const& disp
     CommitPhysicalTopology(std::move(result->config), /*broadcastToPeer=*/true);
 }
 
+bool AppState::TryHardwareSwitchForPhysicalPort(
+    std::vector<std::string> const& monitorEndpointKeys,
+    std::string const& localDisplayKeyHint,
+    std::string_view portKind,
+    std::string_view portLabel,
+    std::optional<std::string> const& targetHostId)
+{
+    std::string const localHostId = LocalPeerHostId();
+    std::vector<std::wstring> localDisplayKeysW;
+    std::string peerDisplayKey;
+    auto pushLocalKeyW = [&](std::wstring const& keyW) {
+        if (keyW.empty()) return;
+        for (auto const& existing : localDisplayKeysW)
+        {
+            if (OffHostDisconnect::Detail::DisplayKeysEqual(existing, keyW)) return;
+        }
+        localDisplayKeysW.push_back(keyW);
+    };
+
+    if (!localDisplayKeyHint.empty())
+    {
+        pushLocalKeyW(Util::Utf8ToWide(localDisplayKeyHint));
+    }
+    for (auto const& ep : monitorEndpointKeys)
+    {
+        auto parsed = PhysicalTopology::ParseEndpointKey(ep);
+        if (!parsed.has_value()) continue;
+        if (!localHostId.empty() && parsed->first == localHostId)
+        {
+            pushLocalKeyW(Util::Utf8ToWide(parsed->second));
+        }
+        else if (peerDisplayKey.empty())
+        {
+            peerDisplayKey = parsed->second;
+        }
+    }
+
+    auto matchesAnyLocalKey = [&](std::wstring const& candidateW) -> bool {
+        if (candidateW.empty()) return false;
+        for (auto const& lk : localDisplayKeysW)
+        {
+            if (OffHostDisconnect::Detail::DisplayKeysEqual(candidateW, lk))
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // 在 m_monitors 中定位关联该物理显示器的智能屏或 DDC 外接屏条目
+    std::shared_ptr<MonitorEntry> matchedSmart;
+    std::shared_ptr<MonitorEntry> matchedDdc;
+    for (auto const& entry : m_monitors)
+    {
+        if (!entry) continue;
+        bool const matched = matchesAnyLocalKey(entry->physicalDisplayKey)
+            || matchesAnyLocalKey(entry->pinnedDisplayKey)
+            || matchesAnyLocalKey(entry->profile.linkedDisplayKey);
+        if (!matched) continue;
+        if (entry->backendKind == SystemDisplay::DisplayBackendKind::Smart && !matchedSmart)
+        {
+            matchedSmart = entry;
+        }
+        else if (entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc && !matchedDdc)
+        {
+            matchedDdc = entry;
+        }
+    }
+    if (!matchedSmart)
+    {
+        // 若智能屏已切走且未持久化 linkedDisplayKey，尝试通过 peerTopology/localTopology 中的 smartMonitorId 精确反查
+        std::unordered_set<std::string> smartIds;
+        auto collectSmartId = [&](std::optional<PeerProtocol::PeerHostTopology> const& topoOpt) {
+            if (!topoOpt.has_value()) return;
+            for (auto const& d : topoOpt->displays)
+            {
+                if (d.smartMonitorId.empty()) continue;
+                std::string const epKey = PhysicalTopology::MakeEndpointKey(topoOpt->hostId, d.displayKey);
+                if (std::find(monitorEndpointKeys.begin(), monitorEndpointKeys.end(), epKey) != monitorEndpointKeys.end())
+                {
+                    if (auto norm = BleProtocol::NormalizeDeviceId(d.smartMonitorId))
+                    {
+                        smartIds.insert(*norm);
+                    }
+                }
+            }
+        };
+        collectSmartId(BuildLocalPeerTopology());
+        collectSmartId(m_peerTopology);
+        if (!smartIds.empty())
+        {
+            for (auto const& entry : m_monitors)
+            {
+                if (!entry || entry->backendKind != SystemDisplay::DisplayBackendKind::Smart) continue;
+                if (auto norm = BleProtocol::NormalizeDeviceId(entry->profile.bleDeviceId);
+                    norm.has_value() && smartIds.contains(*norm))
+                {
+                    matchedSmart = entry;
+                    break;
+                }
+            }
+        }
+    }
+
+    bool const switchingToLocal = targetHostId.has_value()
+        && !localHostId.empty()
+        && (*targetHostId == localHostId);
+
+    // Tier 1：已配对/在线智能屏（BLE 或无线 ADB）
+    if (matchedSmart && matchedSmart->selection.primary.has_value())
+    {
+        std::optional<int> knownSourceForHost;
+        if (switchingToLocal)
+        {
+            if (matchedSmart->lockedLocalPort.has_value())
+            {
+                knownSourceForHost = matchedSmart->lockedLocalPort;
+            }
+            else if (matchedSmart->pinnedLocalPort.has_value())
+            {
+                knownSourceForHost = matchedSmart->pinnedLocalPort;
+            }
+            else
+            {
+                for (auto const& [portId, os] : matchedSmart->portHosts)
+                {
+                    if (os == BleProtocol::ConnectedHostOS::Win)
+                    {
+                        knownSourceForHost = portId;
+                        break;
+                    }
+                }
+            }
+        }
+        else
+        {
+            for (auto const& [portId, os] : matchedSmart->portHosts)
+            {
+                if (os == BleProtocol::ConnectedHostOS::Mac)
+                {
+                    knownSourceForHost = portId;
+                    break;
+                }
+            }
+            if (!knownSourceForHost.has_value() && !matchedSmart->peerClaimedPorts.empty())
+            {
+                knownSourceForHost = *matchedSmart->peerClaimedPorts.begin();
+            }
+        }
+
+        if (auto srcOpt = PhysicalTopology::ResolveSmartInputSourceId(
+                portKind,
+                portLabel,
+                matchedSmart->supportedInputsMask,
+                knownSourceForHost))
+        {
+            SwitchSourceForEntry(matchedSmart, *srcOpt);
+            MiDisplay::AppLogger::Shared().Info(
+                "PhysicalTopology hardware switch Tier1 Smart monitor=" + matchedSmart->profile.id
+                    + " source=" + std::to_string(*srcOpt)
+                    + " kind=" + std::string(portKind)
+                    + " label=" + std::string(portLabel),
+                MiDisplay::LogCategory::Topology);
+            return true;
+        }
+    }
+
+    // Tier 2a：本机 DDC/CI VCP 0x60 在线切源（使用 SwitchDdcInputForEntry 精确切目标屏）
+    if (matchedDdc
+        && matchedDdc->hasPhysicalDisplay
+        && !matchedDdc->gdiDeviceName.empty()
+        && matchedDdc->ddcInputSupported)
+    {
+        std::optional<DdcProtocol::DdcInputPortSpec> resolvedSpec;
+        std::string const labelLower = PhysicalTopology::Detail::ToAsciiLower(
+            BleProtocol::Detail::TrimAscii(portLabel));
+        if (!labelLower.empty())
+        {
+            for (auto const& opt : matchedDdc->ddcResolvedInputs)
+            {
+                std::string const optLower = PhysicalTopology::Detail::ToAsciiLower(
+                    BleProtocol::Detail::TrimAscii(Util::WideToUtf8(opt.label)));
+                if (!optLower.empty() && optLower == labelLower)
+                {
+                    resolvedSpec = DdcProtocol::DdcInputPortSpec{ opt.vcpOpcode, opt.code };
+                    break;
+                }
+            }
+        }
+        if (!resolvedSpec.has_value())
+        {
+            std::optional<uint16_t> preferredAnchored;
+            if (switchingToLocal && matchedDdc->anchoredLocalInputSpec.has_value())
+            {
+                preferredAnchored = matchedDdc->anchoredLocalInputSpec->value;
+            }
+            else if (!switchingToLocal)
+            {
+                if (auto it = m_peerLearnedInputByDisplayKey.find(matchedDdc->physicalDisplayKey);
+                    it != m_peerLearnedInputByDisplayKey.end())
+                {
+                    preferredAnchored = it->second;
+                }
+            }
+            if (auto codeOpt = PhysicalTopology::ResolveDdcInputCode(portKind, portLabel, preferredAnchored))
+            {
+                resolvedSpec = DdcProtocol::DdcInputPortSpec::Standard(*codeOpt);
+            }
+        }
+        if (resolvedSpec.has_value() && resolvedSpec->IsValid())
+        {
+            SwitchDdcInputForEntry(matchedDdc, *resolvedSpec);
+            MiDisplay::AppLogger::Shared().Info(
+                "PhysicalTopology hardware switch Tier2 DDC monitor=" + matchedDdc->profile.id
+                    + " opcode=" + std::to_string(resolvedSpec->vcpOpcode)
+                    + " code=" + std::to_string(resolvedSpec->value)
+                    + " kind=" + std::string(portKind)
+                    + " label=" + std::string(portLabel),
+                MiDisplay::LogCategory::Topology);
+            return true;
+        }
+    }
+
+    // Tier 2b：从对端切回本机且本机 DDC 当前不在线 -> 通过协同对端 DDC Relay 中继切回本机端口
+    if (switchingToLocal && m_peerState.controlConnected)
+    {
+        std::string pnpId;
+        uint32_t serialNum = 0u;
+        if (m_peerTopology.has_value() && !peerDisplayKey.empty())
+        {
+            for (auto const& pd : m_peerTopology->displays)
+            {
+                if (pd.displayKey == peerDisplayKey)
+                {
+                    pnpId = pd.pnpId;
+                    serialNum = pd.serialNumber;
+                    break;
+                }
+            }
+        }
+        if (pnpId.empty())
+        {
+            for (auto const& lk : localDisplayKeysW)
+            {
+                if (auto const* d = FindCachedDisplay(lk))
+                {
+                    pnpId = Util::WideToUtf8(SystemDisplay::SmartMonitorCatalog::ExtractEdidHardwareId(d->stableKey));
+                    if (serialNum == 0u) serialNum = d->edidSerialNumber;
+                    break;
+                }
+                for (auto const& inact : m_inactiveAvailableDisplays)
+                {
+                    if (OffHostDisconnect::Detail::DisplayKeysEqual(inact.stableKey, lk))
+                    {
+                        pnpId = Util::WideToUtf8(SystemDisplay::SmartMonitorCatalog::ExtractEdidHardwareId(inact.stableKey));
+                        if (serialNum == 0u) serialNum = inact.edidSerialNumber;
+                        break;
+                    }
+                }
+                if (!pnpId.empty()) break;
+            }
+        }
+
+        std::optional<uint16_t> anchoredLocalCode;
+        if (matchedDdc && matchedDdc->anchoredLocalInputSpec.has_value()
+            && matchedDdc->anchoredLocalInputSpec->vcpOpcode == DdcProtocol::kVcpInputSource
+            && matchedDdc->anchoredLocalInputSpec->value <= 0xFFu)
+        {
+            anchoredLocalCode = matchedDdc->anchoredLocalInputSpec->value;
+        }
+        else if (matchedDdc && matchedDdc->extPref.anchoredLocalInputCode.has_value()
+            && *matchedDdc->extPref.anchoredLocalInputCode > 0u
+            && *matchedDdc->extPref.anchoredLocalInputCode <= 0xFFu)
+        {
+            anchoredLocalCode = *matchedDdc->extPref.anchoredLocalInputCode;
+        }
+        else if (!localDisplayKeysW.empty())
+        {
+            std::wstring const edidW = SystemDisplay::SmartMonitorCatalog::ExtractEdidHardwareId(localDisplayKeysW.front());
+            auto const pref = Config::LoadExternalDisplayPref(localDisplayKeysW.front(), edidW);
+            if (pref.anchoredLocalInputCode.has_value()
+                && *pref.anchoredLocalInputCode > 0u
+                && *pref.anchoredLocalInputCode <= 0xFFu)
+            {
+                anchoredLocalCode = *pref.anchoredLocalInputCode;
+            }
+        }
+
+        auto const codeOpt = PhysicalTopology::ResolveDdcInputCode(portKind, portLabel, anchoredLocalCode);
+        if (codeOpt.has_value()
+            && *codeOpt > 0u
+            && *codeOpt <= 0xFFu
+            && (!pnpId.empty() || !peerDisplayKey.empty()))
+        {
+            if (SendDdcRelayToPeer(pnpId, serialNum, peerDisplayKey, static_cast<uint8_t>(*codeOpt)))
+            {
+                MiDisplay::AppLogger::Shared().Info(
+                    "PhysicalTopology hardware switch Tier2 DDC-Relay back to local pnp=" + pnpId
+                        + " peerKey=" + peerDisplayKey
+                        + " code=" + std::to_string(*codeOpt),
+                    MiDisplay::LogCategory::Topology);
+                return true;
+            }
+        }
+    }
+
+    MiDisplay::AppLogger::Shared().Info(
+        "PhysicalTopology activate has no hardware switch (unpaired/ddc=0), relying on OS soft-disconnect"
+            " kind=" + std::string(portKind)
+            + " label=" + std::string(portLabel),
+        MiDisplay::LogCategory::Topology);
+    return false;
+}
+
 AppState::PhysicalTopologyActivateOutcome AppState::ReconcilePhysicalTopologyActivePorts(
     PeerProtocol::PhysicalTopologyConfig const& prevConfig,
     PeerProtocol::PhysicalTopologyConfig const& nextConfig,
     std::optional<std::string> const& forceGroupId,
     std::optional<std::string> const& targetStandaloneEndpointKey,
-    bool isLocalInitiated)
+    bool isLocalInitiated,
+    bool hardwareAlreadyAttempted,
+    bool hardwareAlreadySwitched)
 {
+    bool hardwareSwitched = hardwareAlreadySwitched;
+    if (!hardwareAlreadyAttempted)
+    {
+        std::vector<PeerProtocol::PhysicalMergedGroup> targetGroups;
+        if (forceGroupId.has_value() && !forceGroupId->empty())
+        {
+            for (auto const& g : nextConfig.mergedGroups)
+            {
+                if (g.groupId == *forceGroupId)
+                {
+                    targetGroups.push_back(g);
+                    break;
+                }
+            }
+        }
+        else
+        {
+            targetGroups = PhysicalTopology::ChangedActivePortGroups(prevConfig, nextConfig);
+        }
+
+        for (auto const& group : targetGroups)
+        {
+            if (!group.activePortId.has_value() || group.activePortId->empty()) continue;
+            for (auto const& p : group.ports)
+            {
+                if (p.portId == *group.activePortId)
+                {
+                    if (TryHardwareSwitchForPhysicalPort(
+                            group.endpointKeys,
+                            "",
+                            p.kind,
+                            p.label,
+                            p.hostId))
+                    {
+                        hardwareSwitched = true;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
     auto const localTopo = BuildLocalPeerTopology();
     auto const actions = PhysicalTopology::ComputeActivePortOsActions(
         prevConfig,
@@ -13130,6 +13517,7 @@ AppState::PhysicalTopologyActivateOutcome AppState::ReconcilePhysicalTopologyAct
         targetStandaloneEndpointKey);
     if (actions.IsEmpty())
     {
+        ReconcilePhysicalTopologyAudio();
         return PhysicalTopologyActivateOutcome::Applied;
     }
 
@@ -13144,21 +13532,64 @@ AppState::PhysicalTopologyActivateOutcome AppState::ReconcilePhysicalTopologyAct
     }
     for (auto const& keyUtf8 : actions.disconnectDisplayKeys)
     {
+        if (hardwareSwitched && m_displays.size() < 2u)
+        {
+            MiDisplay::AppLogger::Shared().Info(
+                "PhysicalTopology hardware switch succeeded on single-screen Windows (rev="
+                    + std::to_string(nextConfig.revision)
+                    + "); skipping OS soft-disconnect to respect anti-headless guard without rollback",
+                MiDisplay::LogCategory::Topology);
+            continue;
+        }
         auto const res = SetDisplaySoftDisconnectedByKey(
             Util::Utf8ToWide(keyUtf8),
             /*disconnect=*/true,
             /*syncTopologyActivePort=*/false);
         if (res == SoftDisconnectResult::Protected)
         {
-            blockedByAntiHeadless = true;
-            MiDisplay::AppLogger::Shared().Warn(
-                "PhysicalTopology activePortId (rev=" + std::to_string(nextConfig.revision)
-                    + ") soft-disconnect blocked by anti-headless guard",
-                MiDisplay::LogCategory::Topology);
+            if (hardwareSwitched)
+            {
+                MiDisplay::AppLogger::Shared().Info(
+                    "PhysicalTopology hardware switch succeeded (rev=" + std::to_string(nextConfig.revision)
+                        + "); ignoring OS soft-disconnect anti-headless Protected result",
+                    MiDisplay::LogCategory::Topology);
+            }
+            else
+            {
+                blockedByAntiHeadless = true;
+                MiDisplay::AppLogger::Shared().Warn(
+                    "PhysicalTopology activePortId (rev=" + std::to_string(nextConfig.revision)
+                        + ") soft-disconnect blocked by anti-headless guard (no hardware switch)",
+                    MiDisplay::LogCategory::Topology);
+            }
         }
     }
 
-    if (blockedByAntiHeadless && isLocalInitiated)
+    auto const decision = PhysicalTopology::EvaluateActivatePortGuardAndRollback(
+        prevConfig,
+        nextConfig,
+        LocalPeerHostId(),
+        CanonicalNowMs(),
+        hardwareSwitched,
+        blockedByAntiHeadless,
+        isLocalInitiated,
+        m_lastReconciledTopologyRevision);
+    m_lastReconciledTopologyRevision = decision.nextLastReconciledRevision;
+
+    if (decision.shouldRollback && decision.rollbackConfig.has_value())
+    {
+        MiDisplay::AppLogger::Shared().Warn(
+            "PhysicalTopology activePortId anti-headless rollback -> rev="
+                + std::to_string(decision.rollbackConfig->revision),
+            MiDisplay::LogCategory::Topology);
+        CommitPhysicalTopology(*decision.rollbackConfig, /*broadcastToPeer=*/true);
+    }
+    else
+    {
+        ReconcilePhysicalTopologyAudio();
+    }
+
+    if (decision.shouldReturnProtected)
     {
         return PhysicalTopologyActivateOutcome::Protected;
     }
@@ -13277,20 +13708,71 @@ AppState::PhysicalTopologyActivateOutcome AppState::HandlePhysicalTopologyActiva
         return PhysicalTopologyActivateOutcome::Denied;
     }
 
-    auto const nextConfig = actOpt->config;
-    CommitPhysicalTopology(nextConfig, /*broadcastToPeer=*/true);
-    m_lastReconciledTopologyRevision = nextConfig.revision;
+    PhysicalTopology::ResolvedPhysicalMonitor const* targetMon = nullptr;
+    PhysicalTopology::ResolvedPhysicalPort const* targetPort = nullptr;
+    for (auto const& m : resolved.monitors)
+    {
+        if (m.stableKey == monitorKey)
+        {
+            targetMon = &m;
+            for (auto const& p : m.ports)
+            {
+                if (p.portId == portId)
+                {
+                    targetPort = &p;
+                    break;
+                }
+            }
+            break;
+        }
+    }
+
+    bool hardwareSwitched = false;
+    if (targetMon && targetPort)
+    {
+        hardwareSwitched = TryHardwareSwitchForPhysicalPort(
+            targetMon->endpointKeys,
+            targetMon->localDisplayKey,
+            targetPort->kind,
+            targetPort->label,
+            targetPort->hostId);
+    }
+
     std::optional<std::string> forceGroupId;
     if (actOpt->materializedGroup.has_value())
     {
         forceGroupId = actOpt->materializedGroup->groupId;
     }
+
+    // 若无硬件切源且本机纯 OS 软断开必然命中盒盖单屏防全黑守卫，直接拒绝不污染远端、不假高亮！
+    auto const localTopo = BuildLocalPeerTopology();
+    auto const previewActions = PhysicalTopology::ComputeActivePortOsActions(
+        prevConfig,
+        actOpt->config,
+        LocalPeerHostId(),
+        localTopo,
+        forceGroupId,
+        actOpt->targetStandaloneEndpointKey);
+    if (!hardwareSwitched
+        && PhysicalTopology::WillOsSoftDisconnectHitAntiHeadless(localTopo, previewActions))
+    {
+        MiDisplay::AppLogger::Shared().Warn(
+            "PhysicalTopology activate rejected before commit: Windows single active display anti-headless protection (no hardware switch)",
+            MiDisplay::LogCategory::Topology);
+        return PhysicalTopologyActivateOutcome::Protected;
+    }
+
+    auto const nextConfig = actOpt->config;
+    m_lastReconciledTopologyRevision = nextConfig.revision;
+    CommitPhysicalTopology(nextConfig, /*broadcastToPeer=*/true);
     return ReconcilePhysicalTopologyActivePorts(
         prevConfig,
         nextConfig,
         forceGroupId,
         actOpt->targetStandaloneEndpointKey,
-        /*isLocalInitiated=*/true);
+        /*isLocalInitiated=*/true,
+        /*hardwareAlreadyAttempted=*/true,
+        /*hardwareAlreadySwitched=*/hardwareSwitched);
 }
 
 bool AppState::HandlePhysicalTopologyPortLabel(
@@ -14046,6 +14528,13 @@ void AppState::ExportDiagnosticReportToFile()
     Notify();
 }
 
+void AppState::SetDiagnosticFeedback(std::wstring const& message)
+{
+    if (m_diagnosticFeedback == message) return;
+    m_diagnosticFeedback = message;
+    Notify();
+}
+
 // =============================================================================
 // Phase 5 跨设备三栏音频混合器协调器（守护进程内驻留）
 // =============================================================================
@@ -14216,6 +14705,7 @@ void AppState::StartAudioMixer()
             }
             self->m_lastRequestedHwVolumeByUid = std::move(nextHwCache);
             self->EnsureAudioMixerDefaults();
+            self->ReconcilePhysicalTopologyAudio();
             self->SyncAudioMixerRoutingAndHardware();
             self->SendAudioCatalogSyncToPeer();
             self->Notify();
@@ -14246,12 +14736,42 @@ void AppState::StartAudioMixer()
         });
     };
     cbs.onDisplayHardwareMuteRequested = [weakSelf, dispatch](
-                                             std::string const& /*endpointGlobalId*/,
+                                             std::string const& endpointGlobalId,
                                              std::string const& linkedDisplayKey,
                                              bool mute) {
-        dispatch([weakSelf, linkedDisplayKey, mute]() {
+        dispatch([weakSelf, endpointGlobalId, linkedDisplayKey, mute]() {
             auto self = weakSelf.lock();
             if (!self) return;
+            // 铁律：严禁对非活跃（已切走）共享物理显示器下发 BLE/ADB 或 DDC 硬件静音！
+            if (mute)
+            {
+                auto const resolved = self->BuildResolvedPhysicalTopology();
+                auto const catalog = self->BuildCombinedAudioCatalog();
+                auto const proj = AudioMixer::ResolvePhysicalTopologyAudioVisibility(catalog, resolved);
+                bool blocked = (!endpointGlobalId.empty() && proj.ShouldBlockDisplayHardwareMute(endpointGlobalId));
+                if (!blocked && !linkedDisplayKey.empty())
+                {
+                    for (auto const& ep : catalog)
+                    {
+                        if (!ep.isInput
+                            && ep.linkedDisplayKey.has_value()
+                            && *ep.linkedDisplayKey == linkedDisplayKey
+                            && proj.ShouldBlockDisplayHardwareMute(ep.globalId))
+                        {
+                            blocked = true;
+                            break;
+                        }
+                    }
+                }
+                if (blocked)
+                {
+                    MiDisplay::AppLogger::Shared().Info(
+                        "[Audio] blocked display hardware mute for inactive shared physical monitor endpoint="
+                            + endpointGlobalId + " key=" + linkedDisplayKey,
+                        MiDisplay::LogCategory::App);
+                    return;
+                }
+            }
             for (auto const& entry : self->m_monitors)
             {
                 if (!entry) continue;
@@ -14351,6 +14871,7 @@ void AppState::StartAudioMixer()
             }
         }
         EnsureAudioMixerDefaults();
+        ReconcilePhysicalTopologyAudio();
         if (m_peerState.controlConnected)
         {
             // 确保 0x40 AudioSessionHello 严格先于 SyncAudioMixerRoutingAndHardware（0x45）发送
@@ -14374,11 +14895,33 @@ std::vector<AudioMixer::AudioEndpointDescriptor> AppState::BuildCombinedAudioCat
 
     for (auto const& m : m_localAudioCatalog.mics) out.push_back(m);
 
-    // 原地将真实本地 WASAPI .DisplaySpeaker 端点与在线外接屏配对（对齐 macOS AudioMixerCoordinator）：
-    // 更新 linkedDisplayKey、gainMode 与友好名称，绝不额外合成 "display:<id>" 幽灵端点
+    // 原地将真实本地 WASAPI .DisplaySpeaker 端点与在线/软断开外接屏配对（对齐 macOS AudioMixerCoordinator）：
+    // 结合 ContainerID / IKsJackSinkInformation (HDMI vs DP) / DeviceDesc 精确写入 physicalDisplayKey、linkedDisplayKey 与 gainMode
+    auto transportFamilyToStr = [](SystemDisplay::DisplayTransportFamily fam) -> std::string {
+        switch (fam)
+        {
+        case SystemDisplay::DisplayTransportFamily::Hdmi: return "hdmi";
+        case SystemDisplay::DisplayTransportFamily::Dp: return "dp";
+        default: return {};
+        }
+    };
+
     std::vector<AudioMixer::AudioEndpointDescriptor> localOutputs = m_localAudioCatalog.outputs;
     std::vector<AudioMixer::OnlineDisplaySpeakerTarget> onlineDisplays;
-    onlineDisplays.reserve(m_monitors.size());
+    onlineDisplays.reserve(m_monitors.size() + m_displays.size() + m_inactiveAvailableDisplays.size());
+    std::unordered_set<std::string> seenPhysicalKeysLower;
+
+    auto markPhysicalKeySeen = [&](std::string const& keyUtf8) {
+        if (!keyUtf8.empty())
+        {
+            seenPhysicalKeysLower.insert(AudioMixer::CatalogMatchDetail::ToAsciiLower(keyUtf8));
+        }
+    };
+    auto isPhysicalKeySeen = [&](std::string const& keyUtf8) -> bool {
+        if (keyUtf8.empty()) return false;
+        return seenPhysicalKeysLower.contains(AudioMixer::CatalogMatchDetail::ToAsciiLower(keyUtf8));
+    };
+
     for (auto const& entry : m_monitors)
     {
         if (!entry || !entry->hasPhysicalDisplay || entry->isAutoSoftDisconnected) continue;
@@ -14391,9 +14934,61 @@ std::vector<AudioMixer::AudioEndpointDescriptor> AppState::BuildCombinedAudioCat
         target.supportsDdc = (entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc
             && entry->ddcVolume.supported);
         target.hasPhysicalDisplay = true;
+        target.physicalDisplayKey = Util::WideToUtf8(entry->physicalDisplayKey);
+        target.transportFamily = transportFamilyToStr(entry->physicalTransportFamily);
+        if (auto const* disp = FindCachedDisplay(entry->physicalDisplayKey))
+        {
+            target.containerId = Util::WideToUtf8(disp->containerId);
+            if (target.transportFamily.empty())
+            {
+                target.transportFamily = transportFamilyToStr(disp->transportFamily);
+            }
+        }
+        target.isInactive = false;
+        markPhysicalKeySeen(target.physicalDisplayKey);
         onlineDisplays.push_back(std::move(target));
     }
-    (void)AudioMixer::BindDisplaySpeakersInPlace(localOutputs, onlineDisplays);
+
+    // 补充未归入 m_monitors 的在位外接物理屏（确保其也获得 physicalDisplayKey 供物理拓扑去重）
+    for (auto const& disp : m_displays)
+    {
+        if (disp.isBuiltin || disp.stableKey.empty()) continue;
+        std::string const physKey = Util::WideToUtf8(disp.stableKey);
+        if (isPhysicalKeySeen(physKey)) continue;
+        AudioMixer::OnlineDisplaySpeakerTarget target{};
+        target.friendlyName = Util::WideToUtf8(disp.friendlyName);
+        target.hasPhysicalDisplay = true;
+        target.containerId = Util::WideToUtf8(disp.containerId);
+        target.transportFamily = transportFamilyToStr(disp.transportFamily);
+        target.physicalDisplayKey = physKey;
+        target.isInactive = false;
+        markPhysicalKeySeen(physKey);
+        onlineDisplays.push_back(std::move(target));
+    }
+
+    // 补充软断开/非活跃但物理在线的显示器，避免软断开屏丢失 physicalDisplayKey 导致拓扑无法隐藏
+    for (auto const& inact : m_inactiveAvailableDisplays)
+    {
+        if (inact.isBuiltin || inact.stableKey.empty()) continue;
+        std::string const physKey = Util::WideToUtf8(inact.stableKey);
+        if (isPhysicalKeySeen(physKey)) continue;
+        AudioMixer::OnlineDisplaySpeakerTarget target{};
+        target.friendlyName = Util::WideToUtf8(inact.friendlyName);
+        target.supportsBleOrAdb = false;
+        target.supportsDdc = false;
+        target.hasPhysicalDisplay = true;
+        target.containerId = Util::WideToUtf8(inact.containerId);
+        target.transportFamily = transportFamilyToStr(inact.transportFamily);
+        target.physicalDisplayKey = physKey;
+        target.isInactive = true;
+        markPhysicalKeySeen(physKey);
+        onlineDisplays.push_back(std::move(target));
+    }
+
+    auto const hwHints = m_audioEngine
+        ? m_audioEngine->GetLocalOutputHardwareHints()
+        : std::map<std::string, AudioMixer::LocalSpeakerHardwareHint>{};
+    (void)AudioMixer::BindDisplaySpeakersInPlace(localOutputs, onlineDisplays, hwHints);
     for (auto& o : localOutputs) out.push_back(std::move(o));
 
     for (auto const& [peerId, cat] : m_remoteAudioCatalogs)
@@ -14500,10 +15095,15 @@ void AppState::EnsureAudioMixerDefaults()
         return std::nullopt;
     };
 
+    auto const resolvedTopo = BuildResolvedPhysicalTopology();
+    auto const topoAudioProj = AudioMixer::ResolvePhysicalTopologyAudioVisibility(catalog, resolvedTopo);
+    uint64_t const nowMs = MonotonicNowMs();
+
     std::string localDefaultOutputGlobalId;
     for (auto const& d : catalog)
     {
         if (d.isInput || !d.isOnline || d.isSuspendedByDisconnect || d.hostId != localHostId) continue;
+        if (!topoAudioProj.IsEndpointVisible(d.globalId)) continue;
         if (!defaultRenderUid.empty() && d.platformUid == defaultRenderUid)
         {
             localDefaultOutputGlobalId = d.globalId;
@@ -14515,6 +15115,7 @@ void AppState::EnsureAudioMixerDefaults()
         for (auto const& d : catalog)
         {
             if (d.isInput || !d.isOnline || d.isSuspendedByDisconnect || d.hostId != localHostId) continue;
+            if (!topoAudioProj.IsEndpointVisible(d.globalId)) continue;
             localDefaultOutputGlobalId = d.globalId;
             break;
         }
@@ -14544,8 +15145,20 @@ void AppState::EnsureAudioMixerDefaults()
             }
         }
 
-        // 2. Owner-Authoritative 默认路由播种：严禁为远端设备写本地 outputRouteStamps！
+        // 2. Owner-Authoritative 默认路由播种：严禁为远端设备、非活跃共享端口或等待 10s 路由承接的端点写入默认路由！
         if (d.hostId != localHostId || d.isSuspendedByDisconnect)
+        {
+            continue;
+        }
+        if (!topoAudioProj.IsEndpointVisible(d.globalId))
+        {
+            continue;
+        }
+        if (d.physicalDisplayKey.has_value()
+            && !d.physicalDisplayKey->empty()
+            && m_monitorAudioTransfers.HasPendingForEndpointKey(
+                PhysicalTopology::MakeEndpointKey(d.hostId, *d.physicalDisplayKey),
+                nowMs))
         {
             continue;
         }
@@ -14566,6 +15179,263 @@ void AppState::EnsureAudioMixerDefaults()
     }
 }
 
+void AppState::CaptureMonitorAudioTransferOnConfigChange(
+    PeerProtocol::PhysicalTopologyConfig const& prevConfig,
+    PeerProtocol::PhysicalTopologyConfig const& nextConfig)
+{
+    std::string const localHostId = LocalAudioHostId();
+    if (localHostId.empty()) return;
+
+    auto const changedGroups = PhysicalTopology::ChangedActivePortGroups(prevConfig, nextConfig);
+    if (changedGroups.empty()) return;
+
+    auto const catalog = BuildCombinedAudioCatalog();
+    std::unordered_map<std::string, std::string> globalIdByNormEp;
+    for (auto const& ep : catalog)
+    {
+        if (ep.isInput || ep.kind != AudioMixer::AudioEndpointKind::DisplaySpeaker) continue;
+        if (!ep.physicalDisplayKey.has_value() || ep.physicalDisplayKey->empty()) continue;
+        std::string const normEp = AudioMixer::NormalizeTopologyEndpointKey(
+            PhysicalTopology::MakeEndpointKey(ep.hostId, *ep.physicalDisplayKey));
+        globalIdByNormEp[normEp] = ep.globalId;
+        m_lastAudioGlobalIdByNormEndpointKey[normEp] = ep.globalId;
+    }
+
+    auto resolveGlobalId = [&](std::string const& epKey) -> std::string {
+        std::string const normEp = AudioMixer::NormalizeTopologyEndpointKey(epKey);
+        if (auto it = globalIdByNormEp.find(normEp); it != globalIdByNormEp.end())
+        {
+            return it->second;
+        }
+        if (auto it2 = m_lastAudioGlobalIdByNormEndpointKey.find(normEp);
+            it2 != m_lastAudioGlobalIdByNormEndpointKey.end())
+        {
+            return it2->second;
+        }
+        return {};
+    };
+
+    uint64_t const nowMs = MonotonicNowMs();
+    for (auto const& grp : changedGroups)
+    {
+        if (!grp.activePortId.has_value() || grp.activePortId->empty()) continue;
+        PeerProtocol::PhysicalPortEntry const* targetPort = nullptr;
+        for (auto const& p : grp.ports)
+        {
+            if (p.portId == *grp.activePortId)
+            {
+                targetPort = &p;
+                break;
+            }
+        }
+        if (!targetPort || !targetPort->endpointKey.has_value() || targetPort->endpointKey->empty()) continue;
+        auto parsedTarget = PhysicalTopology::ParseEndpointKey(*targetPort->endpointKey);
+        if (!parsedTarget.has_value() || parsedTarget->first != localHostId) continue;
+
+        std::string const targetNormEp = AudioMixer::NormalizeTopologyEndpointKey(*targetPort->endpointKey);
+        std::string const monKey = "grp:" + grp.groupId;
+
+        // 定位切换前的旧活跃端点（优先前版配置 activePortId -> 上次投影缓存 -> 同组其余端点）
+        std::string prevEpKey;
+        for (auto const& pg : prevConfig.mergedGroups)
+        {
+            if (pg.groupId != grp.groupId) continue;
+            if (pg.activePortId.has_value() && !pg.activePortId->empty())
+            {
+                for (auto const& pp : pg.ports)
+                {
+                    if (pp.portId == *pg.activePortId && pp.endpointKey.has_value() && !pp.endpointKey->empty())
+                    {
+                        prevEpKey = *pp.endpointKey;
+                        break;
+                    }
+                }
+            }
+            break;
+        }
+        if (prevEpKey.empty())
+        {
+            if (auto it = m_lastTopoActiveEndpointByMonitor.find(monKey);
+                it != m_lastTopoActiveEndpointByMonitor.end())
+            {
+                prevEpKey = it->second;
+            }
+        }
+        if (prevEpKey.empty() || AudioMixer::NormalizeTopologyEndpointKey(prevEpKey) == targetNormEp)
+        {
+            for (auto const& ep : grp.endpointKeys)
+            {
+                if (AudioMixer::NormalizeTopologyEndpointKey(ep) != targetNormEp)
+                {
+                    prevEpKey = ep;
+                    break;
+                }
+            }
+        }
+        if (prevEpKey.empty() || AudioMixer::NormalizeTopologyEndpointKey(prevEpKey) == targetNormEp)
+        {
+            continue;
+        }
+
+        std::string const oldGlobalId = resolveGlobalId(prevEpKey);
+        std::vector<std::string> savedRoutes;
+        bool wasFocused = false;
+        if (!oldGlobalId.empty())
+        {
+            if (auto rIt = m_audioState.outputRoutes.find(oldGlobalId); rIt != m_audioState.outputRoutes.end())
+            {
+                savedRoutes = AudioMixer::NormalizeRoutedHostIds(rIt->second);
+            }
+            wasFocused = (!m_audioFocusedOutputId.empty() && m_audioFocusedOutputId == oldGlobalId);
+        }
+        m_monitorAudioTransfers.Register(monKey, *targetPort->endpointKey, savedRoutes, wasFocused, nowMs);
+    }
+}
+
+void AppState::ReconcilePhysicalTopologyAudio()
+{
+    if (!m_audioEngine && m_localAudioCatalog.outputs.empty() && m_remoteAudioCatalogs.empty())
+    {
+        return;
+    }
+
+    std::string const localHostId = LocalAudioHostId();
+    if (localHostId.empty())
+    {
+        return;
+    }
+
+    auto const catalog = BuildCombinedAudioCatalog();
+    auto const resolved = BuildResolvedPhysicalTopology();
+    auto const proj = AudioMixer::ResolvePhysicalTopologyAudioVisibility(catalog, resolved);
+    uint64_t const nowMs = MonotonicNowMs();
+
+    // 记录端点键 -> 最近 globalId 映射，供切源瞬间原对端端点已下线时仍可捕获其切换前路由与焦点
+    std::unordered_map<std::string, std::string> liveGlobalIdByNormEp;
+    for (auto const& ep : catalog)
+    {
+        if (ep.isInput || ep.kind != AudioMixer::AudioEndpointKind::DisplaySpeaker) continue;
+        if (!ep.physicalDisplayKey.has_value() || ep.physicalDisplayKey->empty()) continue;
+        std::string const normEp = AudioMixer::NormalizeTopologyEndpointKey(
+            PhysicalTopology::MakeEndpointKey(ep.hostId, *ep.physicalDisplayKey));
+        liveGlobalIdByNormEp[normEp] = ep.globalId;
+        m_lastAudioGlobalIdByNormEndpointKey[normEp] = ep.globalId;
+    }
+
+    // 1. 侦测共享物理显示器活跃端点切入本机 -> 捕获切换前旧活跃端点路由与焦点并登记 10s 路由承接窗口
+    for (auto const& [monKey, newActiveEpKey] : proj.activeEndpointKeyByMonitor)
+    {
+        auto prevIt = m_lastTopoActiveEndpointByMonitor.find(monKey);
+        if (prevIt == m_lastTopoActiveEndpointByMonitor.end()) continue;
+        std::string const normPrev = AudioMixer::NormalizeTopologyEndpointKey(prevIt->second);
+        std::string const normNew = AudioMixer::NormalizeTopologyEndpointKey(newActiveEpKey);
+        if (normPrev.empty() || normNew.empty() || normPrev == normNew) continue;
+
+        auto parsedNew = PhysicalTopology::ParseEndpointKey(newActiveEpKey);
+        if (!parsedNew.has_value() || parsedNew->first != localHostId) continue;
+
+        std::string oldGlobalId;
+        if (auto it = liveGlobalIdByNormEp.find(normPrev); it != liveGlobalIdByNormEp.end())
+        {
+            oldGlobalId = it->second;
+        }
+        else if (auto it2 = m_lastAudioGlobalIdByNormEndpointKey.find(normPrev);
+                 it2 != m_lastAudioGlobalIdByNormEndpointKey.end())
+        {
+            oldGlobalId = it2->second;
+        }
+
+        std::vector<std::string> savedRoutes;
+        bool wasFocused = false;
+        if (!oldGlobalId.empty())
+        {
+            if (auto rIt = m_audioState.outputRoutes.find(oldGlobalId); rIt != m_audioState.outputRoutes.end())
+            {
+                savedRoutes = AudioMixer::NormalizeRoutedHostIds(rIt->second);
+            }
+            wasFocused = (!m_audioFocusedOutputId.empty() && m_audioFocusedOutputId == oldGlobalId);
+        }
+        if (!m_monitorAudioTransfers.HasPendingForEndpointKey(newActiveEpKey, nowMs))
+        {
+            m_monitorAudioTransfers.Register(monKey, newActiveEpKey, savedRoutes, wasFocused, nowMs);
+            MiDisplay::AppLogger::Shared().Info(
+                "[Audio] registered 10s topology audio transfer monitor=" + monKey
+                    + " target=" + newActiveEpKey
+                    + " routes=" + std::to_string(savedRoutes.size())
+                    + " wasFocused=" + (wasFocused ? "1" : "0"),
+                MiDisplay::LogCategory::App);
+        }
+    }
+
+    bool routingChanged = false;
+
+    // 2. 本机非活跃 DisplaySpeaker 自动去活：清空 outputRoutes 并广播 0x43，严禁静音共享显示器功放！
+    for (auto const& ep : catalog)
+    {
+        if (ep.isInput || ep.hostId != localHostId || ep.kind != AudioMixer::AudioEndpointKind::DisplaySpeaker)
+        {
+            continue;
+        }
+        if (!proj.IsEndpointInactive(ep.globalId))
+        {
+            continue;
+        }
+        auto rIt = m_audioState.outputRoutes.find(ep.globalId);
+        if (rIt != m_audioState.outputRoutes.end() && !rIt->second.empty())
+        {
+            auto const stamp = NextAudioStamp();
+            AudioMixer::StateReducer::DisconnectAllOutputRoutes(m_audioState, ep.globalId, stamp);
+            AudioMixer::AudioTileMutationPacket mut{};
+            mut.entityKind = "outputRoute";
+            mut.entityId = ep.globalId;
+            mut.volume = 0;
+            mut.preMuteVolume = 0;
+            mut.muted = true;
+            mut.enabled = false;
+            mut.routedHostIds = std::vector<std::string>{};
+            mut.lamportSeq = stamp.lamportSeq;
+            mut.writerHostId = stamp.writerHostId;
+            SendAudioTileMutationToPeer(mut);
+            routingChanged = true;
+            MiDisplay::AppLogger::Shared().Info(
+                "[Audio] deactivated inactive topology DisplaySpeaker endpoint=" + ep.globalId
+                    + " (shared amp hardware mute suppressed)",
+                MiDisplay::LogCategory::App);
+        }
+    }
+
+    // 3. 消费 10s 路由承接窗口（立即生效或在热插拔上线绑定到目标 endpointKey 时承接）
+    auto consumed = m_monitorAudioTransfers.TryConsumeForCatalog(
+        m_audioState,
+        catalog,
+        localHostId,
+        nowMs,
+        [this]() { return NextAudioStamp(); });
+    for (auto& mut : consumed.mutations)
+    {
+        mut.muted = (!mut.routedHostIds.has_value() || mut.routedHostIds->empty());
+        mut.enabled = !mut.muted;
+        SendAudioTileMutationToPeer(mut);
+        routingChanged = true;
+    }
+    if (consumed.newFocusedOutputId.has_value() && !consumed.newFocusedOutputId->empty())
+    {
+        std::string const sanitized = Config::SanitizeAudioFocusedOutputId(*consumed.newFocusedOutputId);
+        if (!sanitized.empty() && sanitized != m_audioFocusedOutputId)
+        {
+            m_audioFocusedOutputId = sanitized;
+            Config::SetAudioFocusedOutputId(m_audioFocusedOutputId);
+        }
+    }
+
+    m_lastTopoActiveEndpointByMonitor = proj.activeEndpointKeyByMonitor;
+
+    if (routingChanged && m_audioEngine)
+    {
+        SyncAudioMixerRoutingAndHardware();
+    }
+}
+
 void AppState::SyncAudioMixerRoutingAndHardware()
 {
     if (!m_audioEngine) return;
@@ -14581,8 +15451,12 @@ void AppState::SyncAudioMixerRoutingAndHardware()
     }
 
     auto const catalog = BuildCombinedAudioCatalog();
+    auto const resolvedTopo = BuildResolvedPhysicalTopology();
+    auto const topoAudioProj = AudioMixer::ResolvePhysicalTopologyAudioVisibility(catalog, resolvedTopo);
+
     std::vector<AudioMixer::AudioEndpointDescriptor> remoteEndpoints;
     std::vector<AudioMixer::AudioEndpointDescriptor> localOutputBindings;
+    std::vector<std::string> blockedDisplayHardwareMuteIds;
     for (auto const& d : catalog)
     {
         if (d.hostId != localHostId)
@@ -14592,11 +15466,15 @@ void AppState::SyncAudioMixerRoutingAndHardware()
         else if (!d.isInput)
         {
             localOutputBindings.push_back(d);
+            if (topoAudioProj.ShouldBlockDisplayHardwareMute(d.globalId))
+            {
+                blockedDisplayHardwareMuteIds.push_back(d.globalId);
+            }
         }
     }
 
-    // 先由引擎执行异步路由对账并同步原地外接屏绑定元数据（确保 EvaluateThreeLevelSilenceWin32 读到非空 linkedDisplayKey，
-    // 打通二级显示器功放静音，且绝不阻塞 Tray 线程）
+    // 先由引擎执行异步路由对账并同步原地外接屏绑定元数据（确保 EvaluateThreeLevelSilenceWin32 读到非空 linkedDisplayKey
+    // 以及共享非活跃显示器禁静音守卫清单，且绝不阻塞 Tray 线程）
     bool const isWired = (m_peerState.activeLocalTransport == PeerLink::TransportKind::Wired
         || m_peerState.activeIsLinkLocal);
     m_audioEngine->ApplyDesiredRouting(
@@ -14605,7 +15483,8 @@ void AppState::SyncAudioMixerRoutingAndHardware()
         m_remoteAudioSubscriptions,
         m_autoSpeakerAecEnabled,
         isWired,
-        localOutputBindings);
+        localOutputBindings,
+        blockedDisplayHardwareMuteIds);
 
     std::string const defaultRenderUid = m_audioEngine->GetDefaultRenderPlatformUid();
 
@@ -14626,6 +15505,13 @@ void AppState::SyncAudioMixerRoutingAndHardware()
     for (auto const& d : catalog)
     {
         if (d.hostId != localHostId || d.isInput || !d.isOnline) continue;
+
+        // 铁律：非活跃（已切走）共享显示器端点绝不下发 BLE/ADB 或 DDC 硬件音量/静音！
+        if (topoAudioProj.IsEndpointInactive(d.globalId)
+            || topoAudioProj.ShouldBlockDisplayHardwareMute(d.globalId))
+        {
+            continue;
+        }
 
         auto stIt = m_audioState.outputDevices.find(d.globalId);
         int const outVol = (stIt != m_audioState.outputDevices.end()) ? stIt->second.volume : 50;
@@ -14865,11 +15751,14 @@ void AppState::HandleAudioMixerCommand(TrayProtocol::AudioMixerCommandPayload co
             ? m_audioEngine->GetDefaultRenderPlatformUid()
             : std::string{};
 
+        auto const resolvedTopo = BuildResolvedPhysicalTopology();
+        auto const topoAudioProj = AudioMixer::ResolvePhysicalTopologyAudioVisibility(combinedCatalog, resolvedTopo);
         std::vector<AudioMixer::AudioEndpointDescriptor> onlineOutputs;
         onlineOutputs.reserve(combinedCatalog.size());
         for (auto const& d : combinedCatalog)
         {
             if (d.isInput || !d.isOnline || d.isSuspendedByDisconnect) continue;
+            if (!topoAudioProj.IsEndpointVisible(d.globalId)) continue;
             onlineOutputs.push_back(d);
         }
         AudioMixer::SortEndpointsByPhysicalHostStable(onlineOutputs, localHostId);
@@ -15458,6 +16347,8 @@ void AppState::SendAudioCatalogSyncToPeer(bool force)
         sig.push_back(':');
         sig.append(o.linkedDisplayKey.value_or(""));
         sig.push_back(':');
+        sig.append(o.physicalDisplayKey.value_or(""));
+        sig.push_back(':');
         sig.push_back(o.isOnline ? '1' : '0');
         sig.push_back(',');
     }
@@ -15701,6 +16592,7 @@ void AppState::HandlePeerAudioControlMessage(PeerProtocol::PeerMessageType msgTy
             }
             m_remoteAudioCatalogs[pkt->hostId] = std::move(*pkt);
             EnsureAudioMixerDefaults();
+            ReconcilePhysicalTopologyAudio();
             SyncAudioMixerRoutingAndHardware();
             Notify();
         }

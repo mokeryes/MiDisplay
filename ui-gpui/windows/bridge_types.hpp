@@ -32,6 +32,7 @@ struct ToolChoiceDto
 struct DisplayToolsDto
 {
     std::string address;
+    std::string deviceId;
     std::string feedback;
     std::string backend;
     std::string capabilities;
