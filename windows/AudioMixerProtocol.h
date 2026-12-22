@@ -792,9 +792,12 @@ namespace AudioMixer
     }
 
     // 计算 Windows 系统默认渲染端点的 OS 硬件音量目标值（防 localHostVol² 二次衰减）：
-    // - 当默认输出处于纯硬件直通本机音（未启用软件/Rust 本地源数字增益，且非 PureSoftwareDigital，且无远端混入）时，
-    //   由硬件端应用 round(localHostVol * outVol / 100)；
-    // - 当默认输出由软件/Rust 已施加本地源数字增益或为 PureSoftwareDigital 时，严禁再把 localHostVol 乘进硬件目标！
+    // - 在 Windows 上，AudioDG 原生支持对 HDMI/DP 端点（PureSoftwareDigital）应用 IAudioEndpointVolume 标量音量：
+    //   当默认输出未走 MiDisplay/Rust 软件本地增益（!defaultLocalUsesSoftwareGain）时，
+    //   PureSoftwareDigital 按 OsEndpointHardware 语义由 OS 端点控制音量（纯本机时 round(localHostVol * outVol / 100)，
+    //   混入远端时为 outVol）；
+    // - 仅当软件/Rust 实际接管了默认输出本地源增益（defaultLocalUsesSoftwareGain == true）时，
+    //   才避免把 localHostVol 重复乘进 OS 硬件目标（PureSoftwareDigital 此时保持 100%，其余保持 split.hardwareTargetPercent）。
     inline int ComputeWindowsDefaultHardwareTargetPercent(
         int localHostVol,
         bool localHostMuted,
@@ -805,12 +808,16 @@ namespace AudioMixer
         bool hasActiveRemoteOnOut,
         bool defaultLocalUsesSoftwareGain) noexcept
     {
-        auto const split = ComputeCascadeGainSplit(localHostVol, localHostMuted, outputVol, outputMuted, gainMode);
+        auto const effectiveMode =
+            (gainMode == OutputGainControlMode::PureSoftwareDigital && !defaultLocalUsesSoftwareGain)
+            ? OutputGainControlMode::OsEndpointHardware
+            : gainMode;
+        auto const split = ComputeCascadeGainSplit(localHostVol, localHostMuted, outputVol, outputMuted, effectiveMode);
         bool const applyCascadeInHardware = !outputMuted
             && routesLocal
             && !hasActiveRemoteOnOut
             && !localHostMuted
-            && (gainMode != OutputGainControlMode::PureSoftwareDigital)
+            && (effectiveMode != OutputGainControlMode::PureSoftwareDigital)
             && !defaultLocalUsesSoftwareGain;
         if (!applyCascadeInHardware)
         {

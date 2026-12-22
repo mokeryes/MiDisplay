@@ -6443,12 +6443,25 @@ namespace AudioMixer
 
             if (isMda2)
             {
+                if (!matchedPeer->media)
+                {
+                    lastAuthDropPeerShortId.store(srcShortId, std::memory_order_relaxed);
+                    diagRxAuthDrops.fetch_add(1u, std::memory_order_release);
+                    continue;
+                }
                 int64_t const ingestMonoUs = NowHostMonoUs();
                 std::array<uint8_t, 100> response;
-                int const status = matchedPeer->syncClock
-                    ? md_media_receive(mediaClock.get(), matchedPeer->media.get(), pktBuf.data(),
-                        static_cast<size_t>(n), ingestMonoUs, response.data())
-                    : (md_media_packet(matchedPeer->media.get(), pktBuf.data(), static_cast<size_t>(n), 0u) == 0 ? 1 : -7);
+                int status = -7;
+                if (matchedPeer->syncClock)
+                {
+                    status = md_media_receive(mediaClock.get(), matchedPeer->media.get(), pktBuf.data(),
+                        static_cast<size_t>(n), ingestMonoUs, response.data());
+                }
+                else
+                {
+                    int const rc = md_media_packet(matchedPeer->media.get(), pktBuf.data(), static_cast<size_t>(n), 0u);
+                    status = (rc == 0) ? 1 : rc;
+                }
                 if (status == -7)
                 {
                     lastAuthDropPeerShortId.store(srcShortId, std::memory_order_relaxed);
@@ -6457,7 +6470,7 @@ namespace AudioMixer
                 }
                 if (status < 0)
                 {
-                    // 非鉴权丢包（如 -2 时钟探测丢弃、-1 非法帧长、-3 封包失败）：严禁误记为 auth_failed
+                    // 非鉴权丢包（如 -2 畸形帧/非法探测头、-1 非法帧长、-3 封包失败）：严禁误记为 auth_failed
                     lastNonAuthDropPeerShortId.store(srcShortId, std::memory_order_relaxed);
                     lastNonAuthDropStatus.store(status, std::memory_order_relaxed);
                     diagRxNonAuthDrops.fetch_add(1u, std::memory_order_release);
@@ -6541,14 +6554,15 @@ namespace AudioMixer
             {
                 if (matchedPeer->secureMedia)
                 {
+                    lastAuthDropPeerShortId.store(srcShortId, std::memory_order_relaxed);
                     diagRxAuthDrops.fetch_add(1u, std::memory_order_release);
                     continue;
                 }
-                selfHealPeerTxEndpointIfNeeded(matchedPeer, from, fromLen);
                 if (!matchedPeer->sysJitter.PushPacket(hdr, payloadPtr, payloadLen, nowUs))
                 {
                     continue;
                 }
+                selfHealPeerTxEndpointIfNeeded(matchedPeer, from, fromLen);
                 if (!firstSysRxCaptured.load(std::memory_order_relaxed))
                 {
                     firstSysRxPeerShortId.store(srcShortId, std::memory_order_relaxed);
@@ -6652,11 +6666,11 @@ namespace AudioMixer
             }
             else if (hdr.streamKind == AudioStreamKind::GlobalActiveMic && hdr.channels == 1u)
             {
-                selfHealPeerTxEndpointIfNeeded(matchedPeer, from, fromLen);
                 if (!matchedPeer->micJitter.PushPacket(hdr, payloadPtr, payloadLen, nowUs))
                 {
                     continue;
                 }
+                selfHealPeerTxEndpointIfNeeded(matchedPeer, from, fromLen);
                 if (!firstMicRxCaptured.load(std::memory_order_relaxed))
                 {
                     firstMicRxPeerShortId.store(srcShortId, std::memory_order_relaxed);
@@ -7263,9 +7277,14 @@ namespace AudioMixer
         }
         uint32_t const localSourceFanout = outputsPerSource[myHostId];
         bool const localHostEffectivelySilent = localHostMuted || (localHostVol <= 0);
-        bool const defaultNeedsSoftwareDigitalGain =
-            (defOutputGainMode == OutputGainControlMode::PureSoftwareDigital) && (desiredDefaultOutVol < 100);
-        // 仅当本机音源自身被多输出共享（|G(localHost)| >= 2）或默认输出需混入远端/AEC/纯软件增益时才接管默认输出
+        // 在无 Level-3 虚拟声卡隔离时，Windows 系统默认输出上的 HDMI/DP（PureSoftwareDigital）直接由
+        // OS AudioDG IAudioEndpointVolume 承担硬件标量音量，无需强退 bypass 或无谓接管。
+        bool const defaultNeedsSoftwareDigitalGain = false;
+        auto const defEffectiveBypassGainMode =
+            (defOutputGainMode == OutputGainControlMode::PureSoftwareDigital)
+            ? OutputGainControlMode::OsEndpointHardware
+            : defOutputGainMode;
+        // 仅当本机音源自身被多输出共享（|G(localHost)| >= 2）或默认输出需混入远端/AEC 时才接管默认输出
         bool const rustLocalSyncTakeover = useRustBackend
             && defaultOutputRoutedLocal
             && !localHostEffectivelySilent
@@ -7282,7 +7301,7 @@ namespace AudioMixer
             defGlobalId,
             localHostVol,
             localHostMuted,
-            defOutputGainMode,
+            defEffectiveBypassGainMode,
             desiredDefaultOutVol)
             && defaultOnlyRoutedLocal
             && !needDefaultAecLoopback
@@ -7306,15 +7325,22 @@ namespace AudioMixer
             defaultPolicy.defaultSlotUsesLocalLoopback,
             std::memory_order_release);
 
-        int const effectiveDefaultHwVol = ComputeWindowsDefaultHardwareTargetPercent(
-            localHostVol,
-            localHostMuted,
-            desiredDefaultOutVol,
-            false,
-            defOutputGainMode,
-            defaultOutputRoutedLocal,
-            defaultOutputHasActiveRemote,
-            defaultPolicy.defaultSlotUsesLocalLoopback);
+        // SmartMonitorBleAdb / DdcHardwareVcp62 的物理音量由显示器功放承担，OS IAudioEndpointVolume 固定保持 100%，
+        // 避免 Level-1 静音恢复时误将 OS 端点拉低叠加功放造成二次衰减。
+        bool const defUsesExternalDisplayAmp =
+            (defOutputGainMode == OutputGainControlMode::SmartMonitorBleAdb
+                || defOutputGainMode == OutputGainControlMode::DdcHardwareVcp62);
+        int const effectiveDefaultHwVol = defUsesExternalDisplayAmp
+            ? 100
+            : ComputeWindowsDefaultHardwareTargetPercent(
+                localHostVol,
+                localHostMuted,
+                desiredDefaultOutVol,
+                false,
+                defOutputGainMode,
+                defaultOutputRoutedLocal,
+                defaultOutputHasActiveRemote,
+                defaultPolicy.defaultSlotUsesLocalLoopback);
 
         std::vector<AudioEndpointDescriptor> desiredRenderOutputs;
         desiredRenderOutputs.reserve(activeLocalOutputs.size());
@@ -7607,7 +7633,13 @@ namespace AudioMixer
                     bool const hMuted = (hIt != stateCopy.hostSources.end()) ? hIt->second.muted : false;
                     if (hMuted || hVol <= 0) continue;
 
-                    auto const split = ComputeCascadeGainSplit(hVol, hMuted, outVol, outMuted, outDesc.gainMode);
+                    auto const effectiveRemoteSlotGainMode =
+                        (isDefaultRenderSlot
+                            && !defaultPolicy.defaultSlotUsesLocalLoopback
+                            && outDesc.gainMode == OutputGainControlMode::PureSoftwareDigital)
+                        ? OutputGainControlMode::OsEndpointHardware
+                        : outDesc.gainMode;
+                    auto const split = ComputeCascadeGainSplit(hVol, hMuted, outVol, outMuted, effectiveRemoteSlotGainMode);
                     auto& rSrc = slot.sources[remoteIdx];
                     bool const wasActive = rSrc.active.load(std::memory_order_relaxed);
                     uint32_t const prevShortId = rSrc.sourceHostShortId.load(std::memory_order_relaxed);
@@ -7658,7 +7690,8 @@ namespace AudioMixer
                     }
                     if (EnsureRustRenderRegistered(slotIdx, outDesc.globalId, curHwLat, userOffsetMs))
                     {
-                        bool const hwVolControlled = (outDesc.gainMode != OutputGainControlMode::PureSoftwareDigital);
+                        bool const hwVolControlled = (outDesc.gainMode != OutputGainControlMode::PureSoftwareDigital)
+                            || (isDefaultRenderSlot && !defaultPolicy.defaultSlotUsesLocalLoopback);
                         bool const slotUsesLocal = outRoutesLocal
                             && (!isDefaultRenderSlot || defaultPolicy.defaultSlotUsesLocalLoopback)
                             && !localHostMuted && localHostVol > 0 && !outMuted;
@@ -8244,7 +8277,7 @@ namespace AudioMixer
                     int const dropStatus = lastNonAuthDropStatus.load(std::memory_order_relaxed);
                     char peerHex[16]{};
                     std::snprintf(peerHex, sizeof(peerHex), "0x%08X", static_cast<unsigned int>(shortId));
-                    char const* reasonTag = (dropStatus == -2) ? "clock_probe_drop" : "invalid_frame";
+                    char const* reasonTag = (dropStatus == -2) ? "malformed_frame" : "invalid_frame";
                     std::string const keyTag = std::string(peerHex) + ":" + std::to_string(dropStatus);
                     auto const dec = logThrottler.ShouldLog(std::string("udp_drop::") + reasonTag, keyTag, nowMs);
                     if (dec.shouldEmit)

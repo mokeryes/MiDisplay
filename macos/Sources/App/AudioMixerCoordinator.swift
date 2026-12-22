@@ -4599,6 +4599,7 @@ final class AudioMixerCoordinator: ObservableObject {
                     )
                 }
             }
+            syncUdpSubscribersFromCachedSubscriptions()
             reconcileAudioPipeline()
 
         case .audioCatalogSync:

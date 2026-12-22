@@ -2746,11 +2746,21 @@ namespace
                 AudioMixer::OutputGainControlMode::OsEndpointHardware,
                 true, false, /*defaultLocalUsesSoftwareGain=*/true), 80);
 
-            // PureSoftwareDigital 模式：OS 硬件始终保持 100%
+            // PureSoftwareDigital 模式作为默认输出且未走软件本地增益（Windows AudioDG OS 端点控制）：
+            // 纯本机直出由 OS 端点承担 round(50 * 60 / 100) = 30，混入远端时 OS 端点承担 outVol = 60；
+            // 仅当软件/Rust 实际接管默认输出本地源增益时 OS 硬件才保持 100%。
             EXPECT_EQ(AudioMixer::ComputeWindowsDefaultHardwareTargetPercent(
                 50, false, 60, false,
                 AudioMixer::OutputGainControlMode::PureSoftwareDigital,
-                true, false, /*defaultLocalUsesSoftwareGain=*/false), 100);
+                true, false, /*defaultLocalUsesSoftwareGain=*/false), 30);
+            EXPECT_EQ(AudioMixer::ComputeWindowsDefaultHardwareTargetPercent(
+                50, false, 60, false,
+                AudioMixer::OutputGainControlMode::PureSoftwareDigital,
+                true, true, /*defaultLocalUsesSoftwareGain=*/false), 60);
+            EXPECT_EQ(AudioMixer::ComputeWindowsDefaultHardwareTargetPercent(
+                50, false, 60, false,
+                AudioMixer::OutputGainControlMode::PureSoftwareDigital,
+                true, false, /*defaultLocalUsesSoftwareGain=*/true), 100);
 
             // 默认输出同时混入远端音：硬件只设 outVol=80，避免把 localHostVol 误乘到远端音上
             EXPECT_EQ(AudioMixer::ComputeWindowsDefaultHardwareTargetPercent(

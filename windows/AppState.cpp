@@ -14663,11 +14663,11 @@ void AppState::SyncAudioMixerRoutingAndHardware()
         bool const hasAnyActiveSourceOnOut = hasActiveLocalOnOut || hasActiveRemoteOnOut;
 
         // 严格执行乘法级联硬件/数字防双重衰减拆分：
-        // 若默认输出已由软件/Rust 施加本地源增益（或为 PureSoftwareDigital），严禁再把 localHostVol 乘进 OS 硬件音量
+        // 仅以引擎真实状态判断默认输出是否走软件/Rust 本地源增益；若为纯本机直出（含 PureSoftwareDigital 默认屏），
+        // 交由 OS IAudioEndpointVolume 或显示器 BLE/DDC 精准承担音量控制，避免满幅失控或 localHostVol² 二次衰减。
         auto const split = AudioMixer::ComputeCascadeGainSplit(
             localHostVol, localHostMuted, outVol, outMuted, d.gainMode);
-        bool const defaultLocalUsesSoftwareGain = (d.gainMode == AudioMixer::OutputGainControlMode::PureSoftwareDigital)
-            || m_audioEngine->IsDefaultOutputSoftwareLocalGainActive();
+        bool const defaultLocalUsesSoftwareGain = m_audioEngine->IsDefaultOutputSoftwareLocalGainActive();
         int const hwTargetPercent = isDefaultRender
             ? AudioMixer::ComputeWindowsDefaultHardwareTargetPercent(
                 localHostVol,
@@ -14736,9 +14736,24 @@ void AppState::SyncAudioMixerRoutingAndHardware()
                     break;
                 }
             }
-            // 活跃的非默认外接显示器端点（BLE/ADB/DDC）必须确保 Windows OS 端点本身未静音且满幅 100%，
-            // 杜绝系统音量合成器残留静音导致 renderSink start ok 却完全无声。
-            if (!isDefaultRender && !outMuted && hasAnyActiveSourceOnOut)
+            // 外接显示器端点（BLE/ADB/DDC）自身硬件功放承担音量控制，必须确保 Windows OS 端点本身未静音且满幅 100%，
+            // 杜绝系统音量合成器残留静音或非满幅音量导致无声或 OS_vol * BLE/DDC_vol 双重衰减。
+            if (isDefaultRender)
+            {
+                bool const defaultRoutedLocal = !outMuted && routesLocal;
+                bool const defaultHasActiveRemote = !outMuted && hasActiveRemoteOnOut;
+                bool const localHostEffectivelySilent = localHostMuted || (localHostVol <= 0);
+                bool const engineSilencesDefault = !defaultHasActiveRemote && (!defaultRoutedLocal || localHostEffectivelySilent);
+                if (engineSilencesDefault)
+                {
+                    m_lastRequestedHwVolumeByUid.erase(d.platformUid);
+                }
+                else
+                {
+                    writeHwVolumeIfDirty(d, 100, false);
+                }
+            }
+            else if (!outMuted && hasAnyActiveSourceOnOut)
             {
                 writeHwVolumeIfDirty(d, 100, false);
             }
@@ -14757,12 +14772,12 @@ void AppState::SyncAudioMixerRoutingAndHardware()
                 }
                 else
                 {
-                    writeHwVolumeIfDirty(d, 100, false);
+                    writeHwVolumeIfDirty(d, hwTargetPercent, false);
                 }
             }
             else if (!outMuted && hasAnyActiveSourceOnOut)
             {
-                // 纯软件数字增益 HDMI/DP 显示器输出：显式解除 Windows OS 端点主静音并置满 100%，
+                // 非默认纯软件数字增益 HDMI/DP 显示器输出：显式解除 Windows OS 端点主静音并置满 100%，
                 // 具体用户音量由软件数字增益精确控制。
                 writeHwVolumeIfDirty(d, 100, false);
             }
