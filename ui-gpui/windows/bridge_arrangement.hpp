@@ -10,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -22,6 +23,66 @@ inline constexpr size_t kMaxArrangementTiles = 32u;
 inline constexpr size_t kMaxArrangementNameCodePoints = 64u;
 inline constexpr double kMaxArrangementCoordMm = 1000000.0;
 inline constexpr double kMaxArrangementExtentMm = 100000.0;
+inline constexpr size_t kMaxTopologyMonitors = 32u;
+inline constexpr size_t kMaxTopologyPortsPerMonitor = 8u;
+inline constexpr size_t kMaxTopologyHosts = 4u;
+inline constexpr size_t kMaxTopologyLabelCodePoints = 32u;
+inline constexpr size_t kMaxTopologyPnpCodePoints = 16u;
+inline constexpr uint32_t kTopologyUnwireHostValue = 0xFFFFu;
+
+struct TopoPortDto
+{
+    uint32_t id{ 0u };
+    std::string label;
+    std::string kind{ "other" }; // "dp" | "hdmi" | "usbc" | "other"
+    int32_t host{ -1 };          // -1 = unwired, 0 = Windows, 1 = Mac
+    bool confirmed{ false };
+    bool active{ false };
+    bool detected{ false };
+    bool canActivate{ false };
+
+    bool operator==(const TopoPortDto&) const = default;
+};
+
+struct TopoMonitorDto
+{
+    uint32_t id{ 0u };
+    std::string name;
+    std::string pnp;
+    uint32_t week{ 0u };
+    uint32_t year{ 0u };
+    uint32_t mmW{ 0u };
+    uint32_t mmH{ 0u };
+    uint32_t pxW{ 0u };
+    uint32_t pxH{ 0u };
+    bool portrait{ false };
+    bool builtin{ false };
+    bool merged{ false };
+    uint32_t suspectGroup{ 0u };
+    std::string suspectHint;
+    std::vector<TopoPortDto> ports;
+
+    bool operator==(const TopoMonitorDto&) const = default;
+};
+
+struct TopoHostDto
+{
+    uint32_t id{ 0u }; // 0 = Windows, 1 = Mac
+    std::string name;
+    bool local{ false };
+    bool online{ false };
+
+    bool operator==(const TopoHostDto&) const = default;
+};
+
+struct TopologyStateDto
+{
+    std::vector<TopoMonitorDto> monitors;
+    std::vector<TopoHostDto> hosts;
+    uint32_t suspectCount{ 0u };
+
+    bool operator==(const TopologyStateDto&) const = default;
+};
 
 struct LayoutTileDto
 {
@@ -44,6 +105,7 @@ struct ArrangementStateDto
     bool initiator{ false };
     bool available{ false };
     bool undo{ false };
+    std::optional<TopologyStateDto> topology;
 };
 
 // Floating-point millimeter placement used for G7 geometry, snapping, overlap rejection, and undo.
@@ -84,6 +146,49 @@ struct IArrangementHost
         const std::vector<LayoutPlacementMm>& nextLayout,
         bool applyLocalSystem,
         bool broadcastToPeer) = 0;
+
+    // Physical Topology commands (CONTRACT.md §4): default false so legacy mock hosts remain compatible.
+    virtual bool TopologyMerge(uint32_t key, uint32_t value)
+    {
+        (void)key;
+        (void)value;
+        return false;
+    }
+    virtual bool TopologySplit(uint32_t monitorId)
+    {
+        (void)monitorId;
+        return false;
+    }
+    virtual bool TopologyWire(uint32_t portId, uint32_t hostValue)
+    {
+        (void)portId;
+        (void)hostValue;
+        return false;
+    }
+    virtual bool TopologyActivate(uint32_t portId, bool& outProtected)
+    {
+        (void)portId;
+        outProtected = false;
+        return false;
+    }
+    virtual bool TopologyPortLabel(uint32_t portId, uint32_t presetCode, std::string_view customText)
+    {
+        (void)portId;
+        (void)presetCode;
+        (void)customText;
+        return false;
+    }
+    virtual bool TopologyPortAdd(uint32_t monitorId, uint32_t presetCode)
+    {
+        (void)monitorId;
+        (void)presetCode;
+        return false;
+    }
+    virtual bool TopologyPortRemove(uint32_t portId)
+    {
+        (void)portId;
+        return false;
+    }
 };
 
 namespace detail
@@ -378,8 +483,128 @@ inline bool SerializeArrangementSection(
     w.KeyBool("initiator", state.initiator);
     w.KeyBool("available", state.available);
     w.KeyBool("undo", state.undo);
+
+    bool truncated = state.tiles.size() > kMaxArrangementTiles;
+    if (state.topology.has_value())
+    {
+        const auto& topo = *state.topology;
+        w.Key("topology");
+        w.BeginObject();
+
+        w.Key("monitors");
+        w.BeginArray();
+        const size_t monLimit = (std::min)(topo.monitors.size(), kMaxTopologyMonitors);
+        if (topo.monitors.size() > kMaxTopologyMonitors)
+        {
+            truncated = true;
+        }
+        std::unordered_set<uint32_t> usedMonIds;
+        std::unordered_set<uint32_t> usedPortIds;
+        uint32_t nextFallbackMonId = 1u;
+        uint32_t nextFallbackPortId = 1001u;
+
+        for (size_t i = 0u; i < monLimit; ++i)
+        {
+            const auto& m = topo.monitors[i];
+            uint32_t monId = m.id;
+            if (monId == 0u || usedMonIds.contains(monId))
+            {
+                while (nextFallbackMonId == 0u || usedMonIds.contains(nextFallbackMonId))
+                {
+                    ++nextFallbackMonId;
+                }
+                monId = nextFallbackMonId++;
+            }
+            usedMonIds.insert(monId);
+
+            w.BeginObject();
+            w.KeyUint("id", monId);
+            w.KeyString("name", detail::TruncateUtf8CodePoints(m.name, kMaxArrangementNameCodePoints));
+            w.KeyString("pnp", detail::TruncateUtf8CodePoints(m.pnp, kMaxTopologyPnpCodePoints));
+            w.KeyUint("week", (m.week >= 1u && m.week <= 54u) ? m.week : 0u);
+            w.KeyUint("year", (m.year >= 1990u && m.year <= 2245u) ? m.year : 0u);
+            w.KeyUint("mmW", m.mmW);
+            w.KeyUint("mmH", m.mmH);
+            w.KeyUint("pxW", m.pxW);
+            w.KeyUint("pxH", m.pxH);
+            w.KeyBool("portrait", m.portrait);
+            w.KeyBool("builtin", m.builtin);
+            w.KeyBool("merged", m.merged);
+            w.KeyUint("suspectGroup", m.suspectGroup);
+            w.KeyString("suspectHint", detail::TruncateUtf8CodePoints(m.suspectHint, kMaxArrangementNameCodePoints));
+
+            w.Key("ports");
+            w.BeginArray();
+            const size_t portLimit = (std::min)(m.ports.size(), kMaxTopologyPortsPerMonitor);
+            if (m.ports.size() > kMaxTopologyPortsPerMonitor)
+            {
+                truncated = true;
+            }
+            for (size_t j = 0u; j < portLimit; ++j)
+            {
+                const auto& p = m.ports[j];
+                uint32_t portId = p.id;
+                if (portId == 0u || usedPortIds.contains(portId))
+                {
+                    while (nextFallbackPortId == 0u || usedPortIds.contains(nextFallbackPortId))
+                    {
+                        ++nextFallbackPortId;
+                    }
+                    portId = nextFallbackPortId++;
+                }
+                usedPortIds.insert(portId);
+
+                std::string_view const normKind =
+                    (p.kind == "dp" || p.kind == "hdmi" || p.kind == "usbc" || p.kind == "other")
+                        ? std::string_view(p.kind)
+                        : std::string_view("other");
+
+                w.BeginObject();
+                w.KeyUint("id", portId);
+                w.KeyString("label", detail::TruncateUtf8CodePoints(p.label, kMaxTopologyLabelCodePoints));
+                w.KeyString("kind", normKind);
+                w.KeyInt("host", std::clamp<int32_t>(p.host, -1, 1));
+                w.KeyBool("confirmed", p.confirmed);
+                w.KeyBool("active", p.active);
+                w.KeyBool("detected", p.detected);
+                w.KeyBool("canActivate", p.canActivate);
+                w.EndObject();
+            }
+            w.EndArray();
+            w.EndObject();
+        }
+        w.EndArray();
+
+        w.Key("hosts");
+        w.BeginArray();
+        const size_t hostLimit = (std::min)(topo.hosts.size(), kMaxTopologyHosts);
+        if (topo.hosts.size() > kMaxTopologyHosts)
+        {
+            truncated = true;
+        }
+        std::unordered_set<uint32_t> usedHostIds;
+        for (size_t i = 0u; i < hostLimit; ++i)
+        {
+            const auto& h = topo.hosts[i];
+            if (h.id > 1u || !usedHostIds.insert(h.id).second)
+            {
+                continue;
+            }
+            w.BeginObject();
+            w.KeyUint("id", h.id);
+            w.KeyString("name", detail::TruncateUtf8CodePoints(h.name, kMaxArrangementNameCodePoints));
+            w.KeyBool("local", h.local);
+            w.KeyBool("online", h.online);
+            w.EndObject();
+        }
+        w.EndArray();
+
+        w.KeyUint("suspectCount", topo.suspectCount);
+        w.EndObject();
+    }
+
     w.EndObject();
-    return state.tiles.size() > kMaxArrangementTiles;
+    return truncated;
 }
 
 class ArrangementController
@@ -391,7 +616,8 @@ public:
         bool recommended,
         bool calibrationActive,
         bool calibrationInitiator,
-        bool calibrationAvailable)
+        bool calibrationAvailable,
+        std::optional<TopologyStateDto> topology = std::nullopt)
     {
         const bool valid = ValidatePlacements(incoming);
         const std::vector<LayoutPlacementMm> empty;
@@ -438,6 +664,7 @@ public:
         dto.initiator = calibrationInitiator;
         dto.available = valid && calibrationAvailable;
         dto.undo = undoBefore_.has_value();
+        dto.topology = std::move(topology);
         return dto;
     }
 
@@ -516,6 +743,71 @@ public:
             }
             std::vector<LayoutPlacementMm> next = *undoBefore_;
             return CommitLayoutChange(std::move(next), /*isUndo=*/true, host);
+        }
+        if (cmd.op == "layout.topo.merge")
+        {
+            if (cmd.key == 0u)
+            {
+                return "layoutDenied";
+            }
+            return host.TopologyMerge(cmd.key, cmd.value) ? "ok" : "layoutDenied";
+        }
+        if (cmd.op == "layout.topo.split")
+        {
+            if (cmd.key == 0u)
+            {
+                return "layoutDenied";
+            }
+            return host.TopologySplit(cmd.key) ? "ok" : "layoutDenied";
+        }
+        if (cmd.op == "layout.topo.wire")
+        {
+            if (cmd.key == 0u || (cmd.value > 1u && cmd.value != kTopologyUnwireHostValue))
+            {
+                return "layoutDenied";
+            }
+            return host.TopologyWire(cmd.key, cmd.value) ? "ok" : "layoutDenied";
+        }
+        if (cmd.op == "layout.topo.activate")
+        {
+            if (cmd.key == 0u || cmd.value != 1u)
+            {
+                return "layoutDenied";
+            }
+            bool isProtected = false;
+            if (host.TopologyActivate(cmd.key, isProtected))
+            {
+                return "ok";
+            }
+            return isProtected ? "protected" : "layoutDenied";
+        }
+        if (cmd.op == "layout.topo.portLabel")
+        {
+            if (cmd.key == 0u || cmd.value > 7u)
+            {
+                return "layoutDenied";
+            }
+            if (cmd.value == 0u && cmd.text.empty())
+            {
+                return "layoutDenied";
+            }
+            return host.TopologyPortLabel(cmd.key, cmd.value, cmd.text) ? "ok" : "layoutDenied";
+        }
+        if (cmd.op == "layout.topo.portAdd")
+        {
+            if (cmd.key == 0u || cmd.value < 1u || cmd.value > 3u)
+            {
+                return "layoutDenied";
+            }
+            return host.TopologyPortAdd(cmd.key, cmd.value) ? "ok" : "layoutDenied";
+        }
+        if (cmd.op == "layout.topo.portRemove")
+        {
+            if (cmd.key == 0u)
+            {
+                return "layoutDenied";
+            }
+            return host.TopologyPortRemove(cmd.key) ? "ok" : "layoutDenied";
         }
         return "denied";
     }

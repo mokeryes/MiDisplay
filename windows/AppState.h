@@ -29,6 +29,7 @@
 #include "PeerLayout.h"
 #include "PeerLink.h"
 #include "PeerProtocol.h"
+#include "PhysicalTopology.h"
 #include "PortHostSync.h"
 #include "ScreenCalibrationOverlay.h"
 #include "SoftKvmEngine.h"
@@ -217,7 +218,16 @@ public:
     void SetContrast(int target);
     void SetBuiltinBrightness(int target);
     void SetForceAlphaOverlay(bool enabled);
+    enum class SoftDisconnectResult
+    {
+        Ok = 0,
+        Protected = 1,
+        NotFound = 2,
+        Failed = 3,
+    };
     void ToggleDisplaySoftDisconnect(int index);
+    bool ToggleDisplaySoftDisconnectByKey(std::wstring const& stableKey);
+    SoftDisconnectResult SetDisplaySoftDisconnectedByKey(std::wstring const& stableKey, bool disconnect);
     void SetLocalSeamWarpEnabled(bool enabled);
     void SwitchToTrustedPeerSlot(int slotIndex);
     void RemoveTrustedPeerSlot(int slotIndex);
@@ -262,6 +272,33 @@ public:
         bool applyToSystem);
     void ReloadAndSyncPeerLayout();
     void RelayDdcBackToLocal(int monitorIndex = -1);
+
+    // —— 物理连接拓扑（0x10/0x11 同步、疑似同屏合并、端口连线与活跃端口软断开闭环）——
+    enum class PhysicalTopologyActivateOutcome
+    {
+        Applied = 0,
+        Protected = 1,
+        Denied = 2,
+    };
+    PhysicalTopology::ResolvedPhysicalTopology BuildResolvedPhysicalTopology() const;
+    bool HandlePhysicalTopologyMerge(
+        uint32_t suspectGroupId,
+        std::string const& monitorKeyA,
+        std::string const& monitorKeyB);
+    bool HandlePhysicalTopologySplit(std::string const& monitorKey);
+    bool HandlePhysicalTopologyWire(
+        std::string const& monitorKey,
+        std::string const& portId,
+        uint32_t targetHostUiId);
+    PhysicalTopologyActivateOutcome HandlePhysicalTopologyActivate(
+        std::string const& monitorKey,
+        std::string const& portId);
+    bool HandlePhysicalTopologyPortLabel(
+        std::string const& monitorKey,
+        std::string const& portId,
+        std::string const& label);
+    bool HandlePhysicalTopologyPortAdd(std::string const& monitorKey, uint32_t kindCode);
+    bool HandlePhysicalTopologyPortRemove(std::string const& monitorKey, std::string const& portId);
 
     // —— 统一剪贴板与无限大小跨机文件/文件夹流式传输 ——
     void StartClipboardAndFileSync(HWND listenerHwnd);
@@ -670,6 +707,13 @@ private:
     void HandlePeerPairingFailed(std::string const& error);
     void HandlePeerRemoteUnpaired();
     void ReconcilePeerDdcMatches();
+    void CommitPhysicalTopology(PeerProtocol::PhysicalTopologyConfig next, bool broadcastToPeer = true);
+    PhysicalTopologyActivateOutcome ReconcilePhysicalTopologyActivePorts(
+        PeerProtocol::PhysicalTopologyConfig const& prevConfig,
+        PeerProtocol::PhysicalTopologyConfig const& nextConfig,
+        std::optional<std::string> const& forceGroupId,
+        std::optional<std::string> const& targetStandaloneEndpointKey,
+        bool isLocalInitiated);
 
     // —— Phase 5 跨设备音频混合器内部协调 ——
     static std::string FormatPeerUdpTarget(PeerLink::StateSnapshot const& snap);
@@ -755,6 +799,8 @@ private:
     bool m_processElevated{ false };
     bool m_elevatedTaskInstalled{ false };
     PeerProtocol::PeerLinkConfig m_peerConfig{};
+    PeerProtocol::PhysicalTopologyConfig m_physicalTopology{};
+    uint64_t m_lastReconciledTopologyRevision{ 0 };
     PeerLink::StateSnapshot m_peerState{};
     std::optional<PeerProtocol::PeerHostTopology> m_peerTopology;
     std::string m_lastPublishedPeerTopologySig;
@@ -851,6 +897,7 @@ private:
     // 手动单屏物理软断开账本 & 手动对角线覆盖缓存
     std::unordered_set<std::wstring> m_manualSoftDisconnectedKeys;
     std::unordered_map<std::wstring, std::wstring> m_manualSoftDisconnectedNames;
+    std::unordered_map<std::wstring, SystemDisplay::DisplayInfo> m_cachedDisplayMetaByKey;
     std::unordered_map<std::wstring, double> m_manualDiagonalInchesByKey;
     std::unordered_set<std::wstring> m_forceAlphaOverlayKeys;
 

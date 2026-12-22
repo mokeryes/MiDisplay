@@ -226,6 +226,15 @@ inline std::optional<SnapshotBuildInput> BuildFromTraySnapshot(
     out.selectedSlot = s.selectedMonitor;
     out.physicalDisplayCount = s.physicalDisplayCount;
 
+    int activePhysicalCount = 0;
+    for (int j = 0; j < s.physicalDisplayCount; ++j)
+    {
+        if (!s.physicalDisplays[j].isSoftDisconnected)
+        {
+            ++activePhysicalCount;
+        }
+    }
+
     const int totalCount = s.monitorCount + (s.hasBuiltinDisplay ? 1 : 0);
     out.displays.reserve(static_cast<size_t>(totalCount + s.physicalDisplayCount));
 
@@ -306,7 +315,9 @@ inline std::optional<SnapshotBuildInput> BuildFromTraySnapshot(
         dto.isSmart = smart;
         dto.supportsDdcInput = tab.supportsDdcInput;
         dto.off = disconnected || (selected && s.selectedSoftDisconnected);
-        dto.canOff = selected ? s.selectedCanSoftDisconnect : (s.physicalDisplayCount >= 2);
+        dto.canOff = dto.off || (s.physicalDisplayCount > 0
+            ? (activePhysicalCount >= 2)
+            : (selected ? s.selectedCanSoftDisconnect : false));
         dto.writable = tab.online;
 
         if (smart)
@@ -488,7 +499,7 @@ inline std::optional<SnapshotBuildInput> BuildFromTraySnapshot(
         dto.light = -1;
         dto.input = 0u;
         dto.off = pd.isSoftDisconnected;
-        dto.canOff = (s.physicalDisplayCount >= 2);
+        dto.canOff = dto.off || (activePhysicalCount >= 2);
         dto.writable = false;
         dto.online = false;
         dto.isSmart = pd.isSmartMonitor;
@@ -505,7 +516,9 @@ inline std::optional<SnapshotBuildInput> BuildFromTraySnapshot(
         dto.detail.multi = (s.monitorCount >= 2);
         dto.detail.swap = s.canSwapDisplayBindings;
         dto.detail.hasTools = true;
-        dto.detail.status = pd.isSmartMonitor ? "未配对 · 请连接蓝牙或无线 ADB" : "未就绪";
+        dto.detail.status = pd.isSoftDisconnected
+            ? "已软断开 · 点击可恢复连接"
+            : (pd.isSmartMonitor ? "未配对 · 请连接蓝牙或无线 ADB" : "未就绪");
         if (pd.manualDiagonalInches >= 5.0 && pd.manualDiagonalInches <= 200.0)
         {
             dto.detail.tools.inches = detail::FormatTenths(pd.manualDiagonalInches);

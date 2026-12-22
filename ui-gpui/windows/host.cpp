@@ -285,9 +285,10 @@ std::string ProcessInteractiveCommand(HWND ownerHwnd, const std::string& rawJson
         return res.confirmed ? rawJson : MakeCancelledCommandJson(*parsed);
     }
 
-    // 2. Single-field text prompts
+    // 2. Single-field text prompts (layout.topo.portLabel ONLY prompts when value == 0 && text.empty(); presets 1..7 pass through)
     if (op == "address" || op == "inches" || op == "portAdd" || op == "portEdit" ||
-        op == "peer.manual" || op == "profileName")
+        op == "peer.manual" || op == "profileName" ||
+        (op == "layout.topo.portLabel" && parsed->value == 0u))
     {
         if (!parsed->text.empty())
         {
@@ -325,6 +326,12 @@ std::string ProcessInteractiveCommand(HWND ownerHwnd, const std::string& rawJson
             req.title = L"手动连接协同设备";
             req.message = L"请输入对端电脑的局域网 IP 地址：";
             req.maxChars = 64u;
+        }
+        else if (op == "layout.topo.portLabel")
+        {
+            req.title = L"编辑接口标签";
+            req.message = L"请输入接口显示名称（如 DP 1、HDMI 2、USB-C）：";
+            req.maxChars = 32u;
         }
         else
         {
