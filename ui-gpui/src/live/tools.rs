@@ -13,8 +13,10 @@ pub(super) struct Tools {
     backend: String,
     capabilities: String,
     inches: String,
+    #[serde(default)]
+    device_id: String,
     ble: bool,
-    paired: bool,
+    pub(super) paired: bool,
     adb: bool,
     scanning: bool,
     pub searching: bool,
@@ -28,6 +30,47 @@ pub(super) struct Tools {
     devices: Vec<Choice>,
     ports: Vec<Choice>,
     candidates: Vec<Choice>,
+}
+
+pub(super) fn bluetooth_status_subtitle(t: &Tools) -> Option<String> {
+    if !t.paired {
+        return None;
+    }
+    if !t.device_id.is_empty() {
+        Some(format!("已完成 · 设备 ID: {}", t.device_id))
+    } else {
+        Some("已完成配对".to_owned())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SmartDeployPlan {
+    Busy,
+    Ready {
+        button_label: &'static str,
+    },
+    NeedsAddress {
+        guidance: &'static str,
+        show_scan: bool,
+    },
+    Unavailable,
+}
+
+pub(super) fn smart_deploy_plan(t: &Tools) -> SmartDeployPlan {
+    if t.busy {
+        SmartDeployPlan::Busy
+    } else if t.address.is_empty() {
+        SmartDeployPlan::NeedsAddress {
+            guidance: "绑定上方无线 ADB 地址后，即可使用「通过 ADB 一键配置（推荐）」自动安装蓝牙服务并完成配对",
+            show_scan: !t.scanning,
+        }
+    } else if t.available {
+        SmartDeployPlan::Ready {
+            button_label: "通过 ADB 一键配置（推荐）",
+        }
+    } else {
+        SmartDeployPlan::Unavailable
+    }
 }
 
 #[derive(Clone)]
@@ -261,19 +304,93 @@ impl Kit {
                 );
             }
         }
+        let ble_title = col()
+            .gap(ui(2.))
+            .flex_1()
+            .min_w_0()
+            .child(bold("蓝牙", 15.))
+            .when_some(bluetooth_status_subtitle(t), |c, sub| {
+                c.child(txt(sub, 12.).text_color(self.sub).truncate())
+            });
         items = items.child(
-            self.item(50., true)
-                .child(bold("蓝牙", 15.))
-                .child(div().flex_1())
+            row()
+                .gap(ui(13.))
+                .min_h(ui(50.))
+                .py(ui(8.))
+                .flex_none()
+                .border_t_1()
+                .border_color(self.line)
+                .child(ble_title)
                 .when(t.paired, |r| r.child(self.tool_switch(key, "ble", t.ble))),
         );
+        let deploy_plan = smart_deploy_plan(t);
+        if let SmartDeployPlan::NeedsAddress {
+            guidance,
+            show_scan,
+        } = deploy_plan
+        {
+            items = items.child(
+                col()
+                    .rounded(ui(14.))
+                    .bg(self.pad)
+                    .p(ui(12.))
+                    .gap(ui(10.))
+                    .child(txt(guidance, 12.).text_color(self.sub))
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap(ui(8.))
+                            .child(
+                                self.btn(
+                                    &format!("tool-ble-guide-{key}-address"),
+                                    Device(Op::Setting(key, "address", 0)),
+                                    "",
+                                    "输入地址",
+                                    true,
+                                )
+                                .h(ui(32.))
+                                .px(ui(12.)),
+                            )
+                            .when(show_scan, |r| {
+                                r.child(
+                                    self.btn(
+                                        &format!("tool-ble-guide-{key}-scan"),
+                                        Device(Op::Setting(key, "scan", 0)),
+                                        "",
+                                        "扫描局域网",
+                                        false,
+                                    )
+                                    .h(ui(32.))
+                                    .px(ui(12.)),
+                                )
+                            }),
+                    ),
+            );
+        }
         if !t.busy {
             items = items.child(
                 row()
                     .flex_wrap()
-                    .when(t.available && !t.address.is_empty(), |r| {
-                        r.child(b("一键部署", "deploy", 0))
-                    })
+                    .gap(ui(8.))
+                    .when_some(
+                        match deploy_plan {
+                            SmartDeployPlan::Ready { button_label } => Some(button_label),
+                            _ => None,
+                        },
+                        |r, label| {
+                            r.child(
+                                self.btn(
+                                    &format!("tool-{key}-deploy-0"),
+                                    Device(Op::Setting(key, "deploy", 0)),
+                                    "",
+                                    label,
+                                    true,
+                                )
+                                .h(ui(32.))
+                                .px(ui(14.)),
+                            )
+                        },
+                    )
                     .when(t.repair, |r| r.child(b("修复鉴权", "repair", 0)))
                     .child(b(
                         if t.searching {
@@ -394,7 +511,10 @@ pub(super) fn editor(k: &Kit, l: &State, key: u32) -> Div {
 }
 #[cfg(test)]
 mod tests {
-    use super::Binding;
+    use super::{
+        Binding, SmartDeployPlan, Tools, bluetooth_status_subtitle, smart_deploy_plan,
+    };
+
     #[test]
     fn binding_cannot_cross_generations_or_drop_on_itself() {
         let d = Binding {
@@ -406,5 +526,128 @@ mod tests {
         assert!(d.action(5, 3).is_none());
         assert!(d.action(4, 2).is_none());
         assert!(d.action(4, 3).is_some());
+    }
+
+    #[test]
+    fn tools_json_deserializes_with_and_without_device_id() {
+        let legacy = r#"{
+            "address": "192.168.1.50:5555",
+            "feedback": "",
+            "backend": "",
+            "capabilities": "",
+            "inches": "",
+            "ble": true,
+            "paired": true,
+            "adb": true,
+            "scanning": false,
+            "searching": false,
+            "busy": false,
+            "available": true,
+            "repair": false,
+            "gamma": false,
+            "alpha": false,
+            "peer": false,
+            "addresses": [],
+            "devices": [],
+            "ports": [],
+            "candidates": []
+        }"#;
+        let parsed_legacy: Tools = serde_json::from_str(legacy).unwrap();
+        assert!(parsed_legacy.paired);
+        assert_eq!(parsed_legacy.device_id, "");
+        assert_eq!(
+            bluetooth_status_subtitle(&parsed_legacy).as_deref(),
+            Some("已完成配对")
+        );
+
+        let with_device_id = r#"{
+            "address": "192.168.1.50:5555",
+            "feedback": "",
+            "backend": "",
+            "capabilities": "",
+            "inches": "",
+            "device_id": "XMI-27U-A1B2",
+            "ble": true,
+            "paired": true,
+            "adb": true,
+            "scanning": false,
+            "searching": false,
+            "busy": false,
+            "available": true,
+            "repair": false,
+            "gamma": false,
+            "alpha": false,
+            "peer": false,
+            "addresses": [],
+            "devices": [],
+            "ports": [],
+            "candidates": []
+        }"#;
+        let parsed_new: Tools = serde_json::from_str(with_device_id).unwrap();
+        assert_eq!(parsed_new.device_id, "XMI-27U-A1B2");
+        assert_eq!(
+            bluetooth_status_subtitle(&parsed_new).as_deref(),
+            Some("已完成 · 设备 ID: XMI-27U-A1B2")
+        );
+    }
+
+    #[test]
+    fn smart_deploy_plan_and_bluetooth_subtitle_cover_all_states() {
+        let mut t = Tools::default();
+        assert_eq!(bluetooth_status_subtitle(&t), None);
+
+        // Unbound address & not scanning => guidance + quick scan button
+        match smart_deploy_plan(&t) {
+            SmartDeployPlan::NeedsAddress {
+                guidance,
+                show_scan,
+            } => {
+                assert!(guidance.contains("通过 ADB 一键配置（推荐）"));
+                assert!(show_scan);
+            }
+            other => panic!("expected NeedsAddress, got {other:?}"),
+        }
+
+        // Unbound address while LAN scan is running => hide duplicate scan button
+        t.scanning = true;
+        assert!(matches!(
+            smart_deploy_plan(&t),
+            SmartDeployPlan::NeedsAddress {
+                show_scan: false,
+                ..
+            }
+        ));
+        t.scanning = false;
+
+        // Bound address + available => prominent one-click deploy button
+        t.address = "192.168.1.88:5555".into();
+        t.available = true;
+        assert_eq!(
+            smart_deploy_plan(&t),
+            SmartDeployPlan::Ready {
+                button_label: "通过 ADB 一键配置（推荐）",
+            }
+        );
+
+        // Bound address + unavailable => no deploy button
+        t.available = false;
+        assert_eq!(smart_deploy_plan(&t), SmartDeployPlan::Unavailable);
+
+        // Busy suppresses deploy & guidance
+        t.available = true;
+        t.busy = true;
+        assert_eq!(smart_deploy_plan(&t), SmartDeployPlan::Busy);
+
+        // Paired status subtitle with and without device_id
+        t.paired = true;
+        assert_eq!(
+            bluetooth_status_subtitle(&t).as_deref(),
+            Some("已完成配对")
+        );
+        t.device_id = "BLE-9F02".into();
+        assert_eq!(
+            bluetooth_status_subtitle(&t).as_deref(),
+            Some("已完成 · 设备 ID: BLE-9F02")
+        );
     }
 }
