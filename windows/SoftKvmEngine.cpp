@@ -709,6 +709,10 @@ namespace SoftKvm
         bool calibrationActiveFlag{ false };
         bool calibrationLocalIsDriver{ true };
         std::optional<KvmRole> calibrationRoleOverride;
+        uint64_t autoPoolBackoffUntilMs{ 0ULL };
+        uint64_t calibrationAbortCooldownUntilMs{ 0ULL };
+        uint64_t pendingCalibrationAutoPoolReevalAtMs{ 0ULL };
+        std::atomic<uint64_t> atomicPendingCalibrationAutoPoolReevalAtMs{ 0ULL };
         std::string localHostId;
         SoftKvmStateMachine sm;
         // Symmetric KVM v2 双鼠 MotionLease 仲裁器 + 双盘微滑窗定序队列 + 双源修饰键并集追踪器（受 stateMutex 保护）
@@ -860,6 +864,7 @@ namespace SoftKvm
 
         bool localCursorLocked{ false };
         POINT lockAnchorPt{ 0, 0 };
+        std::optional<PeerProtocol::PeerDisplayDescriptor> pendingParkSourceDisplay;
         ParkSnapFilter parkSnapFilter{};
         uint64_t lastParkSpikeLogMs{ 0 };
         uint64_t lastParkFilteredLogMs{ 0 };
@@ -2257,7 +2262,8 @@ namespace SoftKvm
             uint64_t nowMs,
             char const* kind = "abs",
             int32_t rawDx = 0,
-            int32_t rawDy = 0)
+            int32_t rawDy = 0,
+            bool suppressed = false)
         {
             int64_t const maxAbs = (std::max)(
                 std::llabs(static_cast<int64_t>(dx)),
@@ -2276,7 +2282,8 @@ namespace SoftKvm
                 + " anchor=(" + std::to_string(anchor.x) + "," + std::to_string(anchor.y) + ")"
                 + " raw=(" + std::to_string(rawDx) + "," + std::to_string(rawDy) + ")"
                 + " d=(" + std::to_string(dx) + "," + std::to_string(dy) + ")"
-                + " awaiting=" + (wasAwaiting ? "1" : "0") + "->" + (nowAwaiting ? "1" : "0"));
+                + " awaiting=" + (wasAwaiting ? "1" : "0") + "->" + (nowAwaiting ? "1" : "0")
+                + " suppressed=" + (suppressed ? "1" : "0"));
         }
 
         void MaybeLogParkFilteredLocked(
@@ -2380,10 +2387,25 @@ namespace SoftKvm
             }
         }
 
-        static POINT ComputeSafeParkCornerForPoint(POINT cur) noexcept
+        static POINT ComputeSafeParkCornerForPoint(
+            POINT cur,
+            std::optional<PeerProtocol::PeerDisplayDescriptor> const& sourceDisplayRect = std::nullopt) noexcept
         {
             POINT safePt = cur;
-            HMONITOR mon = MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST);
+            HMONITOR mon = nullptr;
+            if (sourceDisplayRect.has_value()
+                && sourceDisplayRect->boundsW > 0.0
+                && sourceDisplayRect->boundsH > 0.0)
+            {
+                POINT centerPt{};
+                centerPt.x = static_cast<LONG>(std::lround(sourceDisplayRect->boundsX + sourceDisplayRect->boundsW * 0.5));
+                centerPt.y = static_cast<LONG>(std::lround(sourceDisplayRect->boundsY + sourceDisplayRect->boundsH * 0.5));
+                mon = MonitorFromPoint(centerPt, MONITOR_DEFAULTTONULL);
+            }
+            if (!mon)
+            {
+                mon = MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST);
+            }
             MONITORINFO mi{};
             mi.cbSize = sizeof(mi);
             if (mon && GetMonitorInfoW(mon, &mi) != FALSE)
@@ -3615,6 +3637,14 @@ namespace SoftKvm
                 : fx.setLocalCursorLocked;
             if (effectiveLock.has_value())
             {
+                if (*effectiveLock)
+                {
+                    pendingParkSourceDisplay = fx.parkSourceDisplay;
+                }
+                else
+                {
+                    pendingParkSourceDisplay.reset();
+                }
                 pendingLockState.store(*effectiveLock, std::memory_order_release);
                 if (!(*effectiveLock) && !reverseSourceCursorParked)
                 {
@@ -5074,7 +5104,8 @@ namespace SoftKvm
             bool lock,
             bool parkAtSafeCorner = false,
             bool restorePrePark = false,
-            POINT const* initialHookPt = nullptr) noexcept
+            POINT const* initialHookPt = nullptr,
+            std::optional<PeerProtocol::PeerDisplayDescriptor> const& sourceDisplayRect = std::nullopt) noexcept
         {
             (void)parkAtSafeCorner;
             if (lock)
@@ -5106,11 +5137,13 @@ namespace SoftKvm
                     hasPreParkCursorPt = true;
                 }
 
-                POINT const parkBasisPt = hasCur ? cur : (initialHookPt != nullptr ? *initialHookPt : cur);
-                POINT const parkPt = ComputeSafeParkCornerForPoint(parkBasisPt);
-                lockAnchorPt = parkPt;
                 bool const hasInitPt = (initialHookPt != nullptr) || hasCur;
                 POINT const initPt = (initialHookPt != nullptr) ? *initialHookPt : cur;
+                POINT const parkBasisPt = initPt;
+                std::optional<PeerProtocol::PeerDisplayDescriptor> const& effectiveSourceDisplay =
+                    sourceDisplayRect.has_value() ? sourceDisplayRect : pendingParkSourceDisplay;
+                POINT const parkPt = ComputeSafeParkCornerForPoint(parkBasisPt, effectiveSourceDisplay);
+                lockAnchorPt = parkPt;
                 parkSnapFilter.Arm(hasInitPt, static_cast<int32_t>(initPt.x), static_cast<int32_t>(initPt.y));
 
                 if (cursorShieldHwnd != nullptr)
@@ -5143,6 +5176,7 @@ namespace SoftKvm
             else
             {
                 localCursorLocked = false;
+                pendingParkSourceDisplay.reset();
                 parkSnapFilter.Reset();
                 DisarmCoalesceTimerOnWorkerThread();
                 if (cursorShieldHwnd != nullptr)
@@ -6087,7 +6121,7 @@ namespace SoftKvm
                                         }
                                         else
                                         {
-                                            self->ApplyCursorLockOnWorkerThread(true);
+                                            self->ApplyCursorLockOnWorkerThread(true, false, false, &ms.pt, fx.parkSourceDisplay);
                                         }
                                         consume = true;
                                     }
@@ -6125,7 +6159,7 @@ namespace SoftKvm
                     {
                         if (!self->localCursorLocked)
                         {
-                            self->ApplyCursorLockOnWorkerThread(true, self->dragCoordinator.IsCrossedDragActive());
+                            self->ApplyCursorLockOnWorkerThread(true, self->dragCoordinator.IsCrossedDragActive(), false, &ms.pt);
                         }
                         bool leftButtonPassedUpToLocal = false;
                         bool suppressRemoteLeftEvent = false;
@@ -6175,6 +6209,11 @@ namespace SoftKvm
                                 static_cast<int32_t>(self->lockAnchorPt.y));
                             moveDx = delta.first;
                             moveDy = delta.second;
+                            int64_t const maxAbsDelta = (std::max)(
+                                std::llabs(static_cast<int64_t>(moveDx)),
+                                std::llabs(static_cast<int64_t>(moveDy)));
+                            bool const suppressParkSpike = (wasAwaitingPark || self->parkSnapFilter.awaitingParkSnap)
+                                && maxAbsDelta >= 150;
                             self->MaybeLogParkSpikeLocked(
                                 "hook",
                                 ms.pt,
@@ -6183,7 +6222,16 @@ namespace SoftKvm
                                 moveDy,
                                 wasAwaitingPark,
                                 self->parkSnapFilter.awaitingParkSnap,
-                                nowMs);
+                                nowMs,
+                                "abs",
+                                0,
+                                0,
+                                suppressParkSpike);
+                            if (suppressParkSpike)
+                            {
+                                moveDx = 0;
+                                moveDy = 0;
+                            }
                         }
                         bool const isPhysicalAction = (moveDx != 0 || moveDy != 0)
                             || (isMouseBtnDown && !suppressRemoteLeftEvent)
@@ -6752,7 +6800,7 @@ namespace SoftKvm
                                         }
                                         else
                                         {
-                                            ApplyCursorLockOnWorkerThread(true, false, false, &pt);
+                                            ApplyCursorLockOnWorkerThread(true, false, false, &pt, fx.parkSourceDisplay);
                                         }
                                         policyMayHaveChanged = true;
                                     }
@@ -6801,8 +6849,13 @@ namespace SoftKvm
                                 static_cast<int32_t>(pt.y),
                                 static_cast<int32_t>(lockAnchorPt.x),
                                 static_cast<int32_t>(lockAnchorPt.y));
-                            int32_t const dx = delta.first;
-                            int32_t const dy = delta.second;
+                            int32_t dx = delta.first;
+                            int32_t dy = delta.second;
+                            int64_t const maxAbsDelta = (std::max)(
+                                std::llabs(static_cast<int64_t>(dx)),
+                                std::llabs(static_cast<int64_t>(dy)));
+                            bool const suppressParkSpike = (wasAwaitingPark || parkSnapFilter.awaitingParkSnap)
+                                && maxAbsDelta >= 150;
                             if (ev.kind == HookEventKind::MouseMoveRel)
                             {
                                 MaybeLogParkFilteredLocked(
@@ -6812,8 +6865,8 @@ namespace SoftKvm
                                     lockAnchorPt,
                                     rawDx,
                                     rawDy,
-                                    dx,
-                                    dy,
+                                    suppressParkSpike ? 0 : dx,
+                                    suppressParkSpike ? 0 : dy,
                                     wasAwaitingPark,
                                     parkSnapFilter.awaitingParkSnap,
                                     nowMs);
@@ -6829,7 +6882,13 @@ namespace SoftKvm
                                 nowMs,
                                 kindStr,
                                 rawDx,
-                                rawDy);
+                                rawDy,
+                                suppressParkSpike);
+                            if (suppressParkSpike)
+                            {
+                                dx = 0;
+                                dy = 0;
+                            }
                             if (dx != 0 || dy != 0)
                             {
                                 auto const clk = CurrentClockSync();
@@ -7320,7 +7379,7 @@ namespace SoftKvm
                     && (self->sm.State() == KvmState::PooledRemoteFocus);
                 bool parkSafe = (wParam == 2) || self->dragCoordinator.IsCrossedDragActive();
                 bool restorePrePark = (!wantLock) && (wParam == 3);
-                self->ApplyCursorLockOnWorkerThread(wantLock, parkSafe, restorePrePark);
+                self->ApplyCursorLockOnWorkerThread(wantLock, parkSafe, restorePrePark, nullptr, self->pendingParkSourceDisplay);
                 return 0;
             }
             case kMsgDragProbeReady:
@@ -7541,10 +7600,15 @@ namespace SoftKvm
                 {
                     return 0;
                 }
-                if (wParam == kTimerWatchdog
-                    && !IsLocalFocusReceivableState(static_cast<KvmState>(self->atomicState.load(std::memory_order_acquire))))
+                if (wParam == kTimerWatchdog)
                 {
-                    return 0;
+                    bool const localReceivable = IsLocalFocusReceivableState(
+                        static_cast<KvmState>(self->atomicState.load(std::memory_order_acquire)));
+                    uint64_t const reevalAt = self->atomicPendingCalibrationAutoPoolReevalAtMs.load(std::memory_order_acquire);
+                    if (!localReceivable && (reevalAt == 0ULL || MonotonicNowMs() < reevalAt))
+                    {
+                        return 0;
+                    }
                 }
                 OutboundNetworkBatch out{};
                 std::vector<PendingInjectOp> mergeInjectOps;
@@ -7634,11 +7698,12 @@ namespace SoftKvm
                     }
                     else if (wParam == kTimerWatchdog)
                     {
+                        uint64_t const nowMonoMs = MonotonicNowMs();
                         KvmState prev = self->sm.State();
                         if (IsLocalFocusReceivableState(prev))
                         {
                             uint32_t expiredSid = self->sm.ActiveSessionId();
-                            auto fx = self->sm.TickWatchdog(MonotonicNowMs());
+                            auto fx = self->sm.TickWatchdog(nowMonoMs);
                             self->ExecuteEffectsLocked(fx, /*deferNetworkSend=*/true);
                             if (prev != self->sm.State())
                             {
@@ -7677,13 +7742,13 @@ namespace SoftKvm
                                             KvmState::ControlledByPeer,
                                             cursorOk,
                                             deskOk,
-                                            MonotonicNowMs()))
+                                            nowMonoMs))
                                     {
                                         KvmState const prevEsc = self->sm.State();
                                         self->AbortSuspendedReverseSourceDragLocked("secure_desktop_uac", /*deferNetworkSend=*/true);
                                         auto escFx = self->sm.OnControlledDesktopInaccessible(
                                             static_cast<uint64_t>(WallClockNowMs()),
-                                            MonotonicNowMs(),
+                                            nowMonoMs,
                                             "secure_desktop_uac");
                                         self->QueueAsyncLogLocked(
                                             MiDisplay::LogLevel::Warn,
@@ -7698,14 +7763,43 @@ namespace SoftKvm
                                     }
                                 }
                             }
-                            if (!self->pendingControlJsonQueue.empty()
-                                || !self->pendingLogQueue.empty()
-                                || !self->pendingDragTokenRevokes.empty()
-                                || !self->pendingSafeCancels.empty()
-                                || self->pendingClearRemoteDragSession)
+                        }
+                        if (self->pendingCalibrationAutoPoolReevalAtMs > 0ULL
+                            && nowMonoMs >= self->pendingCalibrationAutoPoolReevalAtMs)
+                        {
+                            self->pendingCalibrationAutoPoolReevalAtMs = 0ULL;
+                            self->atomicPendingCalibrationAutoPoolReevalAtMs.store(0ULL, std::memory_order_release);
+                            if (!self->calibrationActiveFlag
+                                && self->config.enabled
+                                && self->sm.State() == KvmState::Locked
+                                && nowMonoMs >= self->autoPoolBackoffUntilMs)
                             {
-                                out = self->CollectOutboundPayloadsLocked(false);
+                                KvmState const beforeReeval = self->sm.State();
+                                auto autoFx = self->sm.ReconcileAutoPool(WallClockNowMs());
+                                if (Impl::HasStateMachineEffects(autoFx, beforeReeval != self->sm.State()))
+                                {
+                                    self->QueueAsyncLogLocked(
+                                        MiDisplay::LogLevel::Info,
+                                        "Soft KVM 实屏校准冷却结束，已重新自动进入共享池");
+                                    self->ExecuteEffectsLocked(autoFx, /*deferNetworkSend=*/true);
+                                    self->OnSessionTransitionLocked(beforeReeval, self->sm.State());
+                                    if (beforeReeval != self->sm.State())
+                                    {
+                                        stateChanged = true;
+                                        nextState = self->sm.State();
+                                    }
+                                }
                             }
+                        }
+                        if (!self->pendingControlJsonQueue.empty()
+                            || !self->pendingLogQueue.empty()
+                            || !self->pendingDragTokenRevokes.empty()
+                            || !self->pendingSafeCancels.empty()
+                            || self->pendingClearRemoteDragSession
+                            || self->pendingCrossingModeNotify
+                            || self->pendingPooledClockRateNotify)
+                        {
+                            out = self->CollectOutboundPayloadsLocked(false);
                         }
                     }
                 }
@@ -7987,10 +8081,14 @@ namespace SoftKvm
 
         void ReconcileActiveTopologyLocked(KvmState prev, OutboundNetworkBatch& out)
         {
-            auto fx = sm.ReconcileActiveTopology(MonotonicNowMs(), WallClockNowMs());
+            uint64_t const nowMonoMs = MonotonicNowMs();
+            auto fx = sm.ReconcileActiveTopology(nowMonoMs, WallClockNowMs());
             bool hasEffects = HasStateMachineEffects(fx, prev != sm.State());
             bool autoPooled = false;
-            if (!hasEffects && !calibrationActiveFlag && sm.State() == KvmState::Locked)
+            if (!hasEffects
+                && !calibrationActiveFlag
+                && sm.State() == KvmState::Locked
+                && nowMonoMs >= autoPoolBackoffUntilMs)
             {
                 fx = sm.ReconcileAutoPool(WallClockNowMs());
                 hasEffects = HasStateMachineEffects(fx, prev != sm.State());
@@ -8056,7 +8154,9 @@ namespace SoftKvm
                 OnSessionTransitionLocked(prev, sm.State());
                 NotifyStateChangedIfNeeded(prev, sm.State());
             }
-            else if (!calibrationActiveFlag && sm.State() == KvmState::Locked)
+            else if (!calibrationActiveFlag
+                && sm.State() == KvmState::Locked
+                && MonotonicNowMs() >= autoPoolBackoffUntilMs)
             {
                 KvmState prev = sm.State();
                 auto fx = sm.ReconcileAutoPool(WallClockNowMs());
@@ -8465,6 +8565,10 @@ namespace SoftKvm
             m_impl->atomicHasSlowSendStreak.store(false, std::memory_order_release);
             m_impl->calibrationActiveFlag = false;
             m_impl->calibrationRoleOverride.reset();
+            m_impl->autoPoolBackoffUntilMs = 0ULL;
+            m_impl->calibrationAbortCooldownUntilMs = 0ULL;
+            m_impl->pendingCalibrationAutoPoolReevalAtMs = 0ULL;
+            m_impl->atomicPendingCalibrationAutoPoolReevalAtMs.store(0ULL, std::memory_order_release);
             m_impl->atomicCalibrationActive.store(false, std::memory_order_release);
             m_impl->localSeamDrag = {};
             m_impl->localHoveredSeamId.clear();
@@ -8493,6 +8597,7 @@ namespace SoftKvm
             m_impl->pendingOutboundLeaseClaim = false;
             m_impl->pendingOutboundLeaseStartTsUs = 0;
             m_impl->localCursorLocked = false;
+            m_impl->pendingParkSourceDisplay.reset();
             m_impl->parkSnapFilter.Reset();
             m_impl->lastParkSpikeLogMs = 0;
             m_impl->lastParkFilteredLogMs = 0;
@@ -9104,6 +9209,23 @@ namespace SoftKvm
                 std::string_view json(reinterpret_cast<char const*>(payload.data()), payload.size());
                 if (auto msg = ParseKvmCrossEnter(json))
                 {
+                    if (ShouldSuppressIncomingPoolSyncDuringAbortCooldown(
+                            /*crossingActive=*/true,
+                            nowMs,
+                            m_impl->calibrationAbortCooldownUntilMs))
+                    {
+                        m_impl->QueueAsyncLogLocked(
+                            MiDisplay::LogLevel::Info,
+                            "Soft KVM 校准异常退出冷却期内拒收并发滞后远端跨入 (#"
+                            + std::to_string(msg->sessionId)
+                            + ", remainingMs=" + std::to_string(m_impl->calibrationAbortCooldownUntilMs - nowMs)
+                            + ")，回发 emergency_reclaim 收敛");
+                        auto reclaimMsg = MakeEmergencyReclaimMessage(msg->sessionId, "calibration_end");
+                        m_impl->pendingControlJsonQueue.emplace_back(
+                            PeerProtocol::PeerMessageType::KvmControlSync,
+                            SerializeKvmControlSync(reclaimMsg));
+                        break;
+                    }
                     std::string fallbackOs;
                     if (m_impl->peerOs.empty())
                     {
@@ -9551,6 +9673,22 @@ namespace SoftKvm
                             PeerProtocol::PeerMessageType::KvmControlSync,
                             SerializeKvmControlSync(rejectMsg));
                     }
+                    else if (msg->action == kControlActionCrossingModeSync
+                        && ShouldSuppressIncomingPoolSyncDuringAbortCooldown(
+                            msg->crossingActive.value_or(false),
+                            nowMs,
+                            m_impl->calibrationAbortCooldownUntilMs))
+                    {
+                        m_impl->QueueAsyncLogLocked(
+                            MiDisplay::LogLevel::Info,
+                            "Soft KVM 实屏校准异常退出冷却期内抑制并发滞后 crossing_mode_sync(active=true) (remainingMs="
+                            + std::to_string(m_impl->calibrationAbortCooldownUntilMs - nowMs)
+                            + ")，回发 emergency_reclaim 收敛对端");
+                        auto reclaimMsg = MakeEmergencyReclaimMessage(msg->sessionId, "calibration_end");
+                        m_impl->pendingControlJsonQueue.emplace_back(
+                            PeerProtocol::PeerMessageType::KvmControlSync,
+                            SerializeKvmControlSync(reclaimMsg));
+                    }
                     else if (msg->action == "emergency_reclaim")
                     {
                         bool const isUserEmergency = !IsInternalEmergencyReclaimReason(msg->reason);
@@ -9881,6 +10019,7 @@ namespace SoftKvm
 
         KvmState prev = KvmState::Locked;
         KvmState cur = KvmState::Locked;
+        std::string abortCooldownLog;
         {
             std::lock_guard<std::mutex> lock(m_impl->stateMutex);
             prev = m_impl->sm.State();
@@ -9893,7 +10032,38 @@ namespace SoftKvm
             m_impl->calibrationRoleOverride.reset();
             m_impl->atomicCalibrationActive.store(active, std::memory_order_release);
 
+            uint64_t const nowMs = MonotonicNowMs();
             SoftKvmConfig eff = m_impl->ComputeEffectiveConfigLocked();
+            CalibrationExitPoolPlan const exitPlan = !active
+                ? ResolveCalibrationExitPoolPlan(preserveActiveSession, eff.enabled)
+                : CalibrationExitPoolPlan{};
+
+            if (active)
+            {
+                m_impl->calibrationAbortCooldownUntilMs = 0ULL;
+                m_impl->pendingCalibrationAutoPoolReevalAtMs = 0ULL;
+                m_impl->atomicPendingCalibrationAutoPoolReevalAtMs.store(0ULL, std::memory_order_release);
+            }
+            else if (!exitPlan.shouldReconcileAutoPoolImmediately && exitPlan.autoPoolBackoffMs > 0ULL)
+            {
+                m_impl->autoPoolBackoffUntilMs = (std::max)(
+                    m_impl->autoPoolBackoffUntilMs,
+                    nowMs + exitPlan.autoPoolBackoffMs);
+                m_impl->calibrationAbortCooldownUntilMs = (std::max)(
+                    m_impl->calibrationAbortCooldownUntilMs,
+                    nowMs + exitPlan.incomingSyncCooldownMs);
+                uint64_t const reevalAt = nowMs + exitPlan.autoPoolBackoffMs + 50ULL;
+                m_impl->pendingCalibrationAutoPoolReevalAtMs = reevalAt;
+                m_impl->atomicPendingCalibrationAutoPoolReevalAtMs.store(reevalAt, std::memory_order_release);
+                abortCooldownLog = "Soft KVM 实屏校准异常退出，已禁止立即重入自动合池并设置 "
+                    + std::to_string(exitPlan.autoPoolBackoffMs) + "ms 冷却窗口";
+            }
+            else
+            {
+                m_impl->pendingCalibrationAutoPoolReevalAtMs = 0ULL;
+                m_impl->atomicPendingCalibrationAutoPoolReevalAtMs.store(0ULL, std::memory_order_release);
+            }
+
             bool const shouldAbort = !active && prevActive && (!preserveActiveSession || !eff.enabled);
             if (shouldAbort && (m_impl->sm.State() != KvmState::Locked
                 || m_impl->reverseSourceCoordinator.IsActive()
@@ -9918,7 +10088,7 @@ namespace SoftKvm
 
             KvmState const beforeFreeCross = m_impl->sm.State();
             bool const prevArmedRemote = m_impl->sm.CrossingArmedOnRemote();
-            auto fx = m_impl->sm.SetCalibrationFreeCross(active, MonotonicNowMs());
+            auto fx = m_impl->sm.SetCalibrationFreeCross(active, nowMs);
             m_impl->ExecuteEffectsLocked(fx);
             m_impl->OnSessionTransitionLocked(beforeFreeCross, m_impl->sm.State());
             if (m_impl->sm.State() == KvmState::PooledRemoteFocus
@@ -9926,7 +10096,11 @@ namespace SoftKvm
             {
                 m_impl->ScheduleAsyncFlushLocked(/*forceKeepalive=*/true);
             }
-            if (!active && !m_impl->calibrationActiveFlag && m_impl->sm.State() == KvmState::Locked)
+            if (!active
+                && exitPlan.shouldReconcileAutoPoolImmediately
+                && !m_impl->calibrationActiveFlag
+                && m_impl->sm.State() == KvmState::Locked
+                && nowMs >= m_impl->autoPoolBackoffUntilMs)
             {
                 KvmState const beforeAutoPool = m_impl->sm.State();
                 auto autoFx = m_impl->sm.ReconcileAutoPool(WallClockNowMs());
@@ -9943,6 +10117,10 @@ namespace SoftKvm
                 PostMessageW(m_impl->workerHwnd, kMsgRefreshHooks, 0, 0);
                 PostMessageW(m_impl->workerHwnd, kMsgApplyVisual, 0, 0);
             }
+        }
+        if (!abortCooldownLog.empty())
+        {
+            MiDisplay::AppLogger::Shared().Info(abortCooldownLog, MiDisplay::LogCategory::Input);
         }
         m_impl->NotifyStateChangedIfNeeded(prev, cur);
     }

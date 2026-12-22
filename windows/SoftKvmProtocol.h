@@ -501,8 +501,19 @@ namespace SoftKvm
                     int32_t dy = 0;
                     if (hasLastHookPt)
                     {
-                        dx = static_cast<int32_t>(static_cast<int64_t>(ptX) - static_cast<int64_t>(lastHookX));
-                        dy = static_cast<int32_t>(static_cast<int64_t>(ptY) - static_cast<int64_t>(lastHookY));
+                        int64_t const stepX = static_cast<int64_t>(ptX) - static_cast<int64_t>(lastHookX);
+                        int64_t const stepY = static_cast<int64_t>(ptY) - static_cast<int64_t>(lastHookY);
+                        int64_t const maxStep = (std::max)(std::llabs(stepX), std::llabs(stepY));
+                        if (maxStep > static_cast<int64_t>(rearmDist))
+                        {
+                            // 等待停泊期间出现跨屏/陈旧帧巨幅跳变：重新对齐基线并吞掉瞬移帧
+                            lastHookX = ptX;
+                            lastHookY = ptY;
+                            hasLastHookPt = true;
+                            return { 0, 0 };
+                        }
+                        dx = static_cast<int32_t>(stepX);
+                        dy = static_cast<int32_t>(stepY);
                     }
                     lastHookX = ptX;
                     lastHookY = ptY;
@@ -4339,16 +4350,57 @@ namespace SoftKvm
         std::optional<bool> crossingActiveChanged;
         // Symmetric KVM v2 扩展副作用
         std::optional<bool> hideAndParkLocalCursor;
+        std::optional<PeerProtocol::PeerDisplayDescriptor> parkSourceDisplay;
         std::optional<std::string> inheritedLeaseOwnerHostId;
         std::optional<uint8_t> inheritedHeldButtonsMask;
         bool glareRejectedRemoteEnter{ false };
     };
+
+    // 实屏校准异常退出（preserveRequested == false / abort_safety）后的自动入池退避与入站同步冷却窗口（2.0s）
+    inline constexpr uint64_t kCalibrationAbortExitAutoPoolBackoffMs = 2000ULL;
+
+    struct CalibrationExitPoolPlan
+    {
+        bool shouldReconcileAutoPoolImmediately{ false };
+        uint64_t autoPoolBackoffMs{ 0ULL };
+        uint64_t incomingSyncCooldownMs{ 0ULL };
+
+        bool operator==(CalibrationExitPoolPlan const&) const = default;
+    };
+
+    inline constexpr CalibrationExitPoolPlan ResolveCalibrationExitPoolPlan(
+        bool preserveRequested,
+        bool isKvmEnabled) noexcept
+    {
+        if (!isKvmEnabled)
+        {
+            return CalibrationExitPoolPlan{ false, 0ULL, 0ULL };
+        }
+        if (preserveRequested)
+        {
+            return CalibrationExitPoolPlan{ true, 0ULL, 0ULL };
+        }
+        return CalibrationExitPoolPlan{
+            false,
+            kCalibrationAbortExitAutoPoolBackoffMs,
+            kCalibrationAbortExitAutoPoolBackoffMs
+        };
+    }
+
+    inline constexpr bool ShouldSuppressIncomingPoolSyncDuringAbortCooldown(
+        bool crossingActive,
+        uint64_t nowMs,
+        uint64_t cooldownUntilMs) noexcept
+    {
+        return crossingActive && cooldownUntilMs > 0ULL && nowMs < cooldownUntilMs;
+    }
 
     class SoftKvmStateMachine
     {
     public:
         static constexpr int64_t kGlareWindowUs = 25'000LL;
         static constexpr uint64_t kGlareLocalMaxWindowMs = 25ULL;
+        bool IsEnabled() const noexcept { return m_config.enabled; }
         void Configure(
             SoftKvmConfig const& config,
             std::string localHostId,
@@ -5046,6 +5098,7 @@ namespace SoftKvm
                     fx.sendCrossEnter = std::move(enter);
                     fx.setLocalCursorLocked = true;
                     fx.hideAndParkLocalCursor = true;
+                    fx.parkSourceDisplay = geom.localDisplay;
                     SetVisual(fx, MakeHiddenVisual());
                     crossed = true;
                     break;
@@ -5921,6 +5974,7 @@ namespace SoftKvm
                     fx.sendCrossEnter = std::move(enter);
                     fx.setLocalCursorLocked = true;
                     fx.hideAndParkLocalCursor = true;
+                    fx.parkSourceDisplay = m_geometry.localDisplay;
                     SetVisual(fx, MakeHiddenVisual());
                 }
             }

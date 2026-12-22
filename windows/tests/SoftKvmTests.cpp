@@ -5,6 +5,7 @@
 #include "PeerLayout.h"
 #include "PeerProtocol.h"
 #include "SoftKvmProtocol.h"
+#include "SystemDisplay.h"
 #include "WinDragSessionMonitor.h"
 
 #include <chrono>
@@ -6282,6 +6283,255 @@ namespace
         EXPECT_TRUE(!appTermFx.notifyCrossing.has_value());
         EXPECT_TRUE(!winSm.EmergencyReclaimPausedAutoPool());
     }
+
+    // 74. EDID 出厂周/年（bytes[16..17]）解析与边界值校验
+    void TestEdidManufactureWeekYearParsing()
+    {
+        auto makeBaseEdid = []() {
+            std::array<uint8_t, 128> edid{};
+            edid[0] = 0x00;
+            edid[1] = 0xFF;
+            edid[2] = 0xFF;
+            edid[3] = 0xFF;
+            edid[4] = 0xFF;
+            edid[5] = 0xFF;
+            edid[6] = 0xFF;
+            edid[7] = 0x00;
+            // serialNumber = 0x01020304 (LE)
+            edid[12] = 0x04;
+            edid[13] = 0x03;
+            edid[14] = 0x02;
+            edid[15] = 0x01;
+            // basic cm fallback: 60cm x 34cm -> 600mm x 340mm
+            edid[21] = 60;
+            edid[22] = 34;
+            return edid;
+        };
+
+        // 1) 有效周/年（week=19, year=1990+35=2025）+ DTD1 提前返回路径也必须完整填充
+        auto edidDtd = makeBaseEdid();
+        edidDtd[16] = 19;
+        edidDtd[17] = 35;
+        // DTD #1 pixel clock != 0, hMm = 597 (0x255), vMm = 336 (0x150)
+        edidDtd[54] = 0x02;
+        edidDtd[55] = 0x3A;
+        edidDtd[66] = 0x55;
+        edidDtd[67] = 0x50;
+        edidDtd[68] = 0x21;
+        auto infoDtd = SystemDisplay::ParseEdidPhysicalInfo(edidDtd.data(), edidDtd.size());
+        EXPECT_EQ(infoDtd.serialNumber, 0x01020304u);
+        EXPECT_EQ(infoDtd.manufactureWeek, 19);
+        EXPECT_EQ(infoDtd.manufactureYear, 2025);
+        EXPECT_NEAR(infoDtd.widthMm, 597.0, 0.01);
+        EXPECT_NEAR(infoDtd.heightMm, 336.0, 0.01);
+
+        // 2) 基本参数 cm 回退路径（无 DTD1）同样解析周/年
+        auto edidCm = makeBaseEdid();
+        edidCm[16] = 1;
+        edidCm[17] = 0; // 1990
+        auto infoCm = SystemDisplay::ParseEdidPhysicalInfo(edidCm.data(), edidCm.size());
+        EXPECT_EQ(infoCm.manufactureWeek, 1);
+        EXPECT_EQ(infoCm.manufactureYear, 1990);
+        EXPECT_NEAR(infoCm.widthMm, 600.0, 0.01);
+
+        // 3) edid[16]=0 / 0xFF / 55 -> manufactureWeek=0；edid[16]=54 合法边界；edid[17]=255 -> 2245
+        auto edidZeroWeek = makeBaseEdid();
+        edidZeroWeek[16] = 0;
+        edidZeroWeek[17] = 35;
+        auto infoZero = SystemDisplay::ParseEdidPhysicalInfo(edidZeroWeek.data(), edidZeroWeek.size());
+        EXPECT_EQ(infoZero.manufactureWeek, 0);
+        EXPECT_EQ(infoZero.manufactureYear, 2025);
+
+        auto edidModelYear = makeBaseEdid();
+        edidModelYear[16] = 0xFF;
+        edidModelYear[17] = 36;
+        auto infoModelYear = SystemDisplay::ParseEdidPhysicalInfo(edidModelYear.data(), edidModelYear.size());
+        EXPECT_EQ(infoModelYear.manufactureWeek, 0);
+        EXPECT_EQ(infoModelYear.manufactureYear, 2026);
+
+        auto edidOutOfRangeWeek = makeBaseEdid();
+        edidOutOfRangeWeek[16] = 55;
+        edidOutOfRangeWeek[17] = 255;
+        auto infoOor = SystemDisplay::ParseEdidPhysicalInfo(edidOutOfRangeWeek.data(), edidOutOfRangeWeek.size());
+        EXPECT_EQ(infoOor.manufactureWeek, 0);
+        EXPECT_EQ(infoOor.manufactureYear, 2245);
+
+        auto edidMaxWeek = makeBaseEdid();
+        edidMaxWeek[16] = 54;
+        edidMaxWeek[17] = 35;
+        auto infoMaxWeek = SystemDisplay::ParseEdidPhysicalInfo(edidMaxWeek.data(), edidMaxWeek.size());
+        EXPECT_EQ(infoMaxWeek.manufactureWeek, 54);
+        EXPECT_EQ(infoMaxWeek.manufactureYear, 2025);
+
+        SystemDisplay::DisplayInfo defaultDisp{};
+        EXPECT_EQ(defaultDisp.manufactureWeek, 0);
+        EXPECT_EQ(defaultDisp.manufactureYear, 0);
+    }
+
+    // 75. P0 ParkSnapFilter: awaitingParkSnap 期间 (+2167, -689) 跨屏/陈旧帧巨幅跳变必须归零并重对齐，微移与停泊抵达不受影响
+    void TestParkSnapFilterAwaitingParkDiscontinuitySuppression()
+    {
+        SoftKvm::ParkSnapFilter filter;
+        // 停泊目标在副屏右上安全角 (4478, 1)，跨出瞬间 armed 于 (0, 690)
+        filter.Arm(true, 0, 690);
+        EXPECT_TRUE(filter.awaitingParkSnap);
+        EXPECT_TRUE(filter.hasLastHookPt);
+        EXPECT_EQ(filter.lastHookX, 0);
+        EXPECT_EQ(filter.lastHookY, 690);
+
+        // 停泊未完成时突发 (+2167, -689) 跨屏/陈旧帧跳变至 (2167, 1)（仍远大于 maxSnapDist=32）
+        auto dSpike = filter.ComputeDelta(2167, 1, 4478, 1);
+        EXPECT_EQ(dSpike.first, 0);
+        EXPECT_EQ(dSpike.second, 0);
+        EXPECT_TRUE(filter.awaitingParkSnap);
+        EXPECT_TRUE(filter.hasLastHookPt);
+        EXPECT_EQ(filter.lastHookX, 2167);
+        EXPECT_EQ(filter.lastHookY, 1);
+
+        // 重对齐后紧随的 1-4px 真实微移必须精确输出 {dx, dy}
+        auto dMicro1 = filter.ComputeDelta(2169, 2, 4478, 1);
+        EXPECT_EQ(dMicro1.first, 2);
+        EXPECT_EQ(dMicro1.second, 1);
+        EXPECT_TRUE(filter.awaitingParkSnap);
+
+        auto dMicro2 = filter.ComputeDelta(2166, 6, 4478, 1);
+        EXPECT_EQ(dMicro2.first, -3);
+        EXPECT_EQ(dMicro2.second, 4);
+        EXPECT_TRUE(filter.awaitingParkSnap);
+
+        // 抵达真正停泊角 (4478, 1)（<= maxSnapDist）后正常结束 awaitingParkSnap
+        auto dSnap = filter.ComputeDelta(4478, 1, 4478, 1);
+        EXPECT_EQ(dSnap.first, 0);
+        EXPECT_EQ(dSnap.second, 0);
+        EXPECT_TRUE(!filter.awaitingParkSnap);
+
+        // 停泊完成后锚点相对增量正常工作
+        auto dAfter = filter.ComputeDelta(4480, 3, 4478, 1);
+        EXPECT_EQ(dAfter.first, 2);
+        EXPECT_EQ(dAfter.second, 2);
+    }
+
+    // 76. P0 StateMachineEffects::parkSourceDisplay: 接缝跨出时必须携带源显示器描述符供安全停泊角解析
+    void TestStateMachineEffectsParkSourceDisplayPropagation()
+    {
+        PeerProtocol::PeerDisplayDescriptor winLeft{};
+        winLeft.displayKey = "win-disp-left";
+        winLeft.name = "Win Left";
+        winLeft.boundsX = 0.0;
+        winLeft.boundsY = 0.0;
+        winLeft.boundsW = 2560.0;
+        winLeft.boundsH = 1440.0;
+        winLeft.pixelWidth = 2560;
+        winLeft.pixelHeight = 1440;
+        winLeft.orientedWidthMm = 597.0;
+        winLeft.orientedHeightMm = 336.0;
+        winLeft.isActive = true;
+        winLeft.isPrimary = true;
+
+        PeerProtocol::PeerDisplayDescriptor winRight{};
+        winRight.displayKey = "win-disp-right";
+        winRight.name = "Win Right";
+        winRight.boundsX = 2560.0;
+        winRight.boundsY = 0.0;
+        winRight.boundsW = 1920.0;
+        winRight.boundsH = 1080.0;
+        winRight.pixelWidth = 1920;
+        winRight.pixelHeight = 1080;
+        winRight.orientedWidthMm = 527.0;
+        winRight.orientedHeightMm = 296.0;
+        winRight.isActive = true;
+
+        PeerProtocol::PeerDisplayDescriptor macDisp{};
+        macDisp.displayKey = "mac-disp-1";
+        macDisp.name = "Mac Main";
+        macDisp.boundsX = 0.0;
+        macDisp.boundsY = 0.0;
+        macDisp.boundsW = 1920.0;
+        macDisp.boundsH = 1080.0;
+        macDisp.pixelWidth = 1920;
+        macDisp.pixelHeight = 1080;
+        macDisp.orientedWidthMm = 527.0;
+        macDisp.orientedHeightMm = 296.0;
+        macDisp.isActive = true;
+        macDisp.isPrimary = true;
+
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-host";
+        winTopo.os = "windows";
+        winTopo.activeDisplayCount = 2;
+        winTopo.displays = { winLeft, winRight };
+
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-host";
+        macTopo.os = "macos";
+        macTopo.activeDisplayCount = 1;
+        macTopo.displays = { macDisp };
+
+        PeerProtocol::SharedPeerLayout sharedLayout =
+            PeerLayout::MakeDefaultLayout("win-host", winRight, "mac-host", macDisp, 1000);
+        sharedLayout.adjacency.edgeOnAnchor = "right";
+        sharedLayout.adjacency.offsetMm = 0.0;
+
+        SoftKvm::SoftKvmStateMachine sm;
+        SoftKvm::SoftKvmConfig cfg{};
+        cfg.enabled = true;
+        sm.Configure(cfg, "win-host", "windows");
+        sm.UpdateContext(true, winTopo, macTopo, sharedLayout);
+
+        auto toggleFx = sm.ToggleCrossingMode(1000);
+        EXPECT_TRUE(toggleFx.sendControlSync.has_value());
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::PooledLocalFocus);
+
+        // 从 win-disp-right 右边界 (4479, 540) 向右跨出到 mac-disp-1
+        (void)sm.OnLocalCursorAt(4470.0, 540.0, 0, 0, 1005, 1005);
+        auto crossFx = sm.OnLocalCursorAt(4479.0, 540.0, 12, 0, 1010, 1010);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::PooledRemoteFocus);
+        EXPECT_TRUE(crossFx.hideAndParkLocalCursor.value_or(false));
+        EXPECT_TRUE(crossFx.parkSourceDisplay.has_value());
+        EXPECT_EQ(crossFx.parkSourceDisplay->displayKey, std::string("win-disp-right"));
+        EXPECT_NEAR(crossFx.parkSourceDisplay->boundsX, 2560.0, 0.01);
+        EXPECT_NEAR(crossFx.parkSourceDisplay->boundsY, 0.0, 0.01);
+        EXPECT_NEAR(crossFx.parkSourceDisplay->boundsW, 1920.0, 0.01);
+        EXPECT_NEAR(crossFx.parkSourceDisplay->boundsH, 1080.0, 0.01);
+    }
+
+    // 77. P1 校准异常退出 2000ms abort_safety 冷却计划与入站同步抑制策略
+    void TestCalibrationExitPoolPlanAndAbortCooldownSuppression()
+    {
+        EXPECT_EQ(SoftKvm::kCalibrationAbortExitAutoPoolBackoffMs, 2000ULL);
+
+        // 1) abort_safety / preserveRequested=false 且 KVM 启用 -> 禁止立即重入并挂 2000ms 退避与入站冷却
+        auto const abortPlan = SoftKvm::ResolveCalibrationExitPoolPlan(/*preserveRequested=*/false, /*isKvmEnabled=*/true);
+        EXPECT_TRUE(!abortPlan.shouldReconcileAutoPoolImmediately);
+        EXPECT_EQ(abortPlan.autoPoolBackoffMs, 2000ULL);
+        EXPECT_EQ(abortPlan.incomingSyncCooldownMs, 2000ULL);
+
+        // 2) 正常提交 preserveRequested=true 且 KVM 启用 -> 允许立即自动入池且无退避
+        auto const commitPlan = SoftKvm::ResolveCalibrationExitPoolPlan(/*preserveRequested=*/true, /*isKvmEnabled=*/true);
+        EXPECT_TRUE(commitPlan.shouldReconcileAutoPoolImmediately);
+        EXPECT_EQ(commitPlan.autoPoolBackoffMs, 0ULL);
+        EXPECT_EQ(commitPlan.incomingSyncCooldownMs, 0ULL);
+
+        // 3) KVM 禁用时无论 preserveRequested 如何均不立即入池、无退避
+        auto const disabledAbort = SoftKvm::ResolveCalibrationExitPoolPlan(/*preserveRequested=*/false, /*isKvmEnabled=*/false);
+        EXPECT_TRUE(!disabledAbort.shouldReconcileAutoPoolImmediately);
+        EXPECT_EQ(disabledAbort.autoPoolBackoffMs, 0ULL);
+        EXPECT_EQ(disabledAbort.incomingSyncCooldownMs, 0ULL);
+
+        auto const disabledCommit = SoftKvm::ResolveCalibrationExitPoolPlan(/*preserveRequested=*/true, /*isKvmEnabled=*/false);
+        EXPECT_TRUE(!disabledCommit.shouldReconcileAutoPoolImmediately);
+        EXPECT_EQ(disabledCommit.autoPoolBackoffMs, 0ULL);
+        EXPECT_EQ(disabledCommit.incomingSyncCooldownMs, 0ULL);
+
+        // 4) 入站同步抑制窗口边界：冷却内抑制 crossingActive=true，到期后放行，且始终放行 crossingActive=false
+        uint64_t const cooldownUntil = 1000ULL + abortPlan.incomingSyncCooldownMs;
+        EXPECT_TRUE(SoftKvm::ShouldSuppressIncomingPoolSyncDuringAbortCooldown(true, 1003ULL, cooldownUntil));
+        EXPECT_TRUE(SoftKvm::ShouldSuppressIncomingPoolSyncDuringAbortCooldown(true, 2999ULL, cooldownUntil));
+        EXPECT_TRUE(!SoftKvm::ShouldSuppressIncomingPoolSyncDuringAbortCooldown(true, 3000ULL, cooldownUntil));
+        EXPECT_TRUE(!SoftKvm::ShouldSuppressIncomingPoolSyncDuringAbortCooldown(true, 3500ULL, cooldownUntil));
+        EXPECT_TRUE(!SoftKvm::ShouldSuppressIncomingPoolSyncDuringAbortCooldown(false, 1003ULL, cooldownUntil));
+        EXPECT_TRUE(!SoftKvm::ShouldSuppressIncomingPoolSyncDuringAbortCooldown(true, 1003ULL, 0ULL));
+    }
 } // namespace
 
 int main()
@@ -6362,6 +6612,10 @@ int main()
     RunTest("win-kvm-v3: Option A cursor-lock hotkey preserves activeFocusHostId & sessionId", TestOptionACursorLockHotkeyPreservesFocusAndSession);
     RunTest("win-kvm-v3: 0x34 emergency_reclaim initiatorOs/cancelledItems codec & legacy compat", TestEmergencyReclaimWireCodecAndLegacyCompat);
     RunTest("win-kvm-v3: PooledLocalFocus(sid==0) emergency_reclaim accept, merge & notify", TestPooledLocalFocusZeroSidReceivesEmergencyReclaimAndMergesItems);
+    RunTest("M5-W1: ParseEdidPhysicalInfo manufactureWeek/manufactureYear parsing & edge cases", TestEdidManufactureWeekYearParsing);
+    RunTest("M5-W1: ParkSnapFilter awaitingParkSnap (+2167,-689) discontinuity suppression & micro-moves", TestParkSnapFilterAwaitingParkDiscontinuitySuppression);
+    RunTest("M5-W1: StateMachineEffects::parkSourceDisplay propagation on seam crossing", TestStateMachineEffectsParkSourceDisplayPropagation);
+    RunTest("M5-W1: ResolveCalibrationExitPoolPlan & ShouldSuppressIncomingPoolSyncDuringAbortCooldown", TestCalibrationExitPoolPlanAndAbortCooldownSuppression);
 
     std::cout << "SoftKvmTests summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;

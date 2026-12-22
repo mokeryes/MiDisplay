@@ -1424,9 +1424,11 @@ namespace SystemDisplay
                     : info.gdiDeviceName;
             }
 
-            // 读取物理尺寸（mm）与 EDID 32-bit 序列号：EDID 注册表优先 -> GDI HORZSIZE/VERTSIZE -> 96 DPI 兜底
+            // 读取物理尺寸（mm）、EDID 32-bit 序列号与出厂周/年：EDID 注册表优先 -> GDI HORZSIZE/VERTSIZE -> 96 DPI 兜底
             auto edidMeta = ReadEdidPhysicalInfoFromRegistry(info.stableKey);
             info.edidSerialNumber = edidMeta.serialNumber;
+            info.manufactureWeek = edidMeta.manufactureWeek;
+            info.manufactureYear = edidMeta.manufactureYear;
             double rawW = edidMeta.widthMm;
             double rawH = edidMeta.heightMm;
             if (!(rawW > 0.0 && rawH > 0.0))

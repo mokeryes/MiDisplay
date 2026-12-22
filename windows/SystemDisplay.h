@@ -262,9 +262,11 @@ namespace SystemDisplay
         double widthMm{ 0.0 };
         double heightMm{ 0.0 };
         uint32_t serialNumber{ 0 };
+        int manufactureWeek{ 0 };
+        int manufactureYear{ 0 };
     };
 
-    // 解析标准 128B+ EDID 二进制块，提取 32-bit 小端序列号（bytes[12..15]）与物理尺寸（mm）。
+    // 解析标准 128B+ EDID 二进制块，提取 32-bit 小端序列号（bytes[12..15]）、出厂周/年（bytes[16..17]）与物理尺寸（mm）。
     // 优先读取 DTD1 12-bit 精确毫米尺寸（bytes[66..68]），若无效回退基本参数厘米值（bytes[21..22] * 10）。
     inline EdidPhysicalInfo ParseEdidPhysicalInfo(uint8_t const* edid, size_t len) noexcept
     {
@@ -294,6 +296,16 @@ namespace SystemDisplay
             | (static_cast<uint32_t>(edid[13]) << 8)
             | (static_cast<uint32_t>(edid[14]) << 16)
             | (static_cast<uint32_t>(edid[15]) << 24);
+
+        if (edid[16] >= 1u && edid[16] <= 54u)
+        {
+            out.manufactureWeek = static_cast<int>(edid[16]);
+        }
+        int const year = 1990 + static_cast<int>(edid[17]);
+        if (year >= 1990 && year <= 2245)
+        {
+            out.manufactureYear = year;
+        }
 
         // DTD #1 (bytes 54..71): pixel clock != 0 表示有效详细时序描述符
         uint16_t pixelClock = static_cast<uint16_t>(edid[54]) | (static_cast<uint16_t>(edid[55]) << 8);
@@ -436,6 +448,8 @@ namespace SystemDisplay
         double orientedWidthMm{ 0.0 };
         double orientedHeightMm{ 0.0 };
         uint32_t edidSerialNumber{ 0 };
+        int manufactureWeek{ 0 };
+        int manufactureYear{ 0 };
 
         std::pair<double, double> EffectiveOrientedSizeMm() const noexcept
         {
