@@ -815,9 +815,10 @@ impl Kit {
                 .text_color(self.sub),
             );
             for o in &a.outputs {
+                let subtitle = output_subtitle(o.bits, &o.hint);
                 editor = editor.child(
                     self.item(66., true)
-                        .child(self.line(&o.name, if o.bits == 0 { "未使用" } else { &o.hint }))
+                        .child(self.line(&o.name, &subtitle))
                         .when(o.bits != 0, |r| {
                             r.child(self.btn(
                                 &format!("disconnect-{}", o.id),
@@ -1950,5 +1951,31 @@ impl Kit {
                         ),
                 )
             })
+    }
+}
+
+fn output_subtitle(bits: u32, hint: &str) -> String {
+    if bits == 0 {
+        if hint.is_empty() {
+            "未使用".to_owned()
+        } else {
+            format!("未使用 · {hint}")
+        }
+    } else {
+        hint.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::output_subtitle;
+
+    #[test]
+    fn output_subtitle_preserves_hint_when_unused() {
+        assert_eq!(output_subtitle(0, ""), "未使用");
+        assert_eq!(output_subtitle(0, "Mac"), "未使用 · Mac");
+        assert_eq!(output_subtitle(0, "耳机断连保护"), "未使用 · 耳机断连保护");
+        assert_eq!(output_subtitle(1, "Win"), "Win");
+        assert_eq!(output_subtitle(2, ""), "");
     }
 }
