@@ -4262,12 +4262,18 @@ namespace AudioMixer
                     // 0. Rust Sync v3 无锁 RT 采集推流（严格零锁零堆分配，使用经校验的硬件 QPC 时间戳）
                     if (IsRustBackendActive() && rustSysCaptureReady.load(std::memory_order_acquire))
                     {
+                        uint32_t const safeRateHz = (wf.Format.nSamplesPerSec > 0u)
+                            ? wf.Format.nSamplesPerSec
+                            : kDefaultSampleRateHz;
+                        int64_t const packetDurationUs = static_cast<int64_t>(
+                            (static_cast<uint64_t>(clampedFrames) * 1000000ULL) / static_cast<uint64_t>(safeRateHz));
+                        int64_t const fallbackFirstFrameUs = NowHostMonoUs() - packetDurationUs;
                         int64_t const captureMonoUs = ResolveWasapiCaptureMonoUs(
                             qpcPos100ns,
-                            NowHostMonoUs(),
+                            fallbackFirstFrameUs,
                             lastSysCaptureMonoUs,
                             static_cast<uint32_t>(clampedFrames),
-                            wf.Format.nSamplesPerSec);
+                            safeRateHz);
                         lastSysCaptureMonoUs = captureMonoUs;
                         (void)RustAudioSyncBridge::PushSysCaptureRt(
                             rustSysCaptureCtx.ring,

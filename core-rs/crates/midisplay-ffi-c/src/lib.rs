@@ -715,8 +715,31 @@ pub unsafe extern "C" fn md_audio_render_mix_f32(
                 d.state.drain_local(&mut d.local);
                 d.state.drain_remote(&mut d.remote);
                 let clock = d.clock.snapshot();
-                d.state
-                    .render(&mut *out, n, &clock, dac_output_mono_us, &d.atomics)
+                let res = d.state.render_with_reset_control(
+                    &mut *out,
+                    n,
+                    &clock,
+                    dac_output_mono_us,
+                    &d.atomics,
+                    false,
+                );
+                // If control plane released or rebound this slot concurrently while we were
+                // rendering, finish draining/resetting immediately and scrub any telemetry
+                // written back during the obsolete callback so the next session starts clean.
+                if d.atomics.take_pending_reset() {
+                    d.state.discard_ring(&mut d.local);
+                    d.state.discard_ring(&mut d.remote);
+                    d.state.reset();
+                    d.atomics.clear_telemetry_for_reset();
+                    out.fill(0.0);
+                    return midisplay_runtime::RtRenderOutcome {
+                        frames_written: frames,
+                        sync_error_us: 0,
+                        sync_mode_active: false,
+                        underrun: false,
+                    };
+                }
+                res
             })
         });
         match outcome {

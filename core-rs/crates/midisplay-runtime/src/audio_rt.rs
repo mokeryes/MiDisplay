@@ -223,6 +223,19 @@ impl RtEndpointAtomics {
         a
     }
 
+    /// Resets only RT-written telemetry counters (used when a mid-callback reset raced with render).
+    #[inline]
+    pub fn clear_telemetry_for_reset(&self) {
+        self.sync_error_us.store(0, Ordering::Relaxed);
+        self.underrun_callbacks.store(0, Ordering::Relaxed);
+        self.rendered_frames.store(0, Ordering::Relaxed);
+        self.plc_frames.store(0, Ordering::Relaxed);
+        self.late_drops.store(0, Ordering::Relaxed);
+        self.overrun_drops.store(0, Ordering::Relaxed);
+        self.remote_enqueue_rejects.store(0, Ordering::Relaxed);
+        self.active_buffered_frames.store(0, Ordering::Relaxed);
+    }
+
     /// Consumes and clears the `pending_reset` flag (called on the RT render path).
     #[inline]
     pub fn take_pending_reset(&self) -> bool {
@@ -577,11 +590,27 @@ impl RtRenderState {
         dac_output_mono_us: i64,
         at: &RtEndpointAtomics,
     ) -> RtRenderOutcome {
+        self.render_with_reset_control(out, frames, clock, dac_output_mono_us, at, true)
+    }
+
+    /// Renders `frames` stereo frames with explicit control over whether `pending_reset` is
+    /// consumed inside `render`. FFI callers that also own the SPSC ring consumers pass
+    /// `consume_pending_reset = false` and handle `take_pending_reset()` before draining and
+    /// after rendering so SPSC rings and telemetry are never left partially reset.
+    pub fn render_with_reset_control(
+        &mut self,
+        out: &mut [f32],
+        frames: usize,
+        clock: &ClockSnapshot,
+        dac_output_mono_us: i64,
+        at: &RtEndpointAtomics,
+        consume_pending_reset: bool,
+    ) -> RtRenderOutcome {
         let frames = frames.min(out.len() / 2);
         if frames == 0 {
             return RtRenderOutcome::default();
         }
-        if at.take_pending_reset() {
+        if consume_pending_reset && at.take_pending_reset() {
             self.reset();
         }
         let params = at.load_params();

@@ -1104,6 +1104,53 @@ func runRustAudioSyncTests() {
                 try rustSyncExpect(peakAbs(cleanBuf) <= 1e-6, "re-registered slot must render silence without stale audio, peak=\(peakAbs(cleanBuf))")
             }
         }
+
+        // ------------------------------------------------------------------
+        // Case 9: L4 P0-1 & P1-2 回归 — postHostTimeLatencyUs 不双倍叠加 buffer+safetyOffset，且 hostTime 漂移窗口受保护
+        // ------------------------------------------------------------------
+        check("L4 P0-1/P1-2: postHostTimeLatencyUs 分离与 hostTime ±500ms 窗口校验") {
+            let m = CoreAudioLatencyMeasurement(
+                deviceId: 102,
+                isInput: false,
+                deviceLatencyFrames: 480,  // 10 ms
+                streamLatencyFrames: 144,  // 3 ms
+                safetyOffsetFrames: 96,    // 2 ms
+                bufferFrameSize: 512,      // 10.67 ms
+                sampleRateHz: 48_000.0
+            )
+            // totalLatencyUs = (480 + 144 + 96 + 512) / 48000 * 1e6 = 25667 us
+            try rustSyncExpectEqual(m.totalLatencyUs, 25_667, "totalLatencyUs should include all 4 terms")
+            // postHostTimeLatencyUs = (480 + 144) / 48000 * 1e6 = 13000 us (excludes safetyOffset + bufferFrameSize)
+            try rustSyncExpectEqual(m.postHostTimeLatencyUs, 13_000, "postHostTimeLatencyUs must exclude safetyOffset and bufferFrameSize")
+
+            let tb = rustRtQueryMachTimebase()
+            let nowContUs = rustRtNowMonotonicMicros(numer: tb.numer, denom: tb.denom)
+            let nowHost = mach_absolute_time()
+            let valid = rustRtResolveValidatedHostMonoUs(
+                hostTime: nowHost,
+                nowContUs: nowContUs,
+                numer: tb.numer,
+                denom: tb.denom
+            )
+            try rustSyncExpect(valid != nil, "fresh mach_absolute_time must pass ±500ms window")
+
+            let zero = rustRtResolveValidatedHostMonoUs(
+                hostTime: 0,
+                nowContUs: nowContUs,
+                numer: tb.numer,
+                denom: tb.denom
+            )
+            try rustSyncExpect(zero == nil, "zero hostTime must return nil for fallback")
+
+            // 模拟第三方虚拟声卡返回远超 500ms 的陈旧 hostTime（1 ticks）
+            let stale = rustRtResolveValidatedHostMonoUs(
+                hostTime: 1,
+                nowContUs: nowContUs,
+                numer: tb.numer,
+                denom: tb.denom
+            )
+            try rustSyncExpect(stale == nil, "stale hostTime far outside ±500ms window must be rejected")
+        }
     }
 
     if failed == 0 {

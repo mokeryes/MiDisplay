@@ -356,7 +356,9 @@ private func processTapAudioDeviceIOProc(
 
     let bytesPerSample = MemoryLayout<Float>.size
     let firstCh = max(1, Int(firstBuf.mNumberChannels))
-    let inputHostTime = inInputTime.pointee.mHostTime
+    let inputHostTime: UInt64 = (inInputTime.pointee.mFlags.rawValue & AudioTimeStampFlags.hostTimeValid.rawValue) != 0
+        ? inInputTime.pointee.mHostTime
+        : 0
     let currentRate = Double(bitPattern: ctx.pointee.inputSampleRateBits)
     let numer = ctx.pointee.rustCaptureBox.pointee.timebaseNumer
     let denom = ctx.pointee.rustCaptureBox.pointee.timebaseDenom

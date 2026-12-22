@@ -3394,7 +3394,8 @@ final class AudioMixerCoordinator: ObservableObject {
                             sink.attachRustRenderContext(
                                 handles.renderContext,
                                 endpointSlot: handles.endpointSlot,
-                                hwLatencyUs: initialLatency.totalLatencyUs
+                                hwLatencyUs: initialLatency.totalLatencyUs,
+                                postHostTimeLatencyUs: initialLatency.postHostTimeLatencyUs
                             )
                             assignedRustSlot = handles.endpointSlot
                             let boundSlot = handles.endpointSlot

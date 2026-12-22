@@ -391,7 +391,9 @@ private func directedOutputRenderCallback(
         return noErr
     }
 
-    let hostTime = inTimeStamp.pointee.mHostTime
+    let hostTime: UInt64 = (inTimeStamp.pointee.mFlags.rawValue & AudioTimeStampFlags.hostTimeValid.rawValue) != 0
+        ? inTimeStamp.pointee.mHostTime
+        : 0
     if buffers.count >= 2, let secondRaw = buffers[1].mData {
         let left = firstRaw.assumingMemoryBound(to: Float.self)
         let right = secondRaw.assumingMemoryBound(to: Float.self)
@@ -652,7 +654,8 @@ public final class CoreAudioDirectedOutputSink {
     public func attachRustRenderContext(
         _ renderContext: OpaquePointer?,
         endpointSlot: UInt32,
-        hwLatencyUs: UInt32
+        hwLatencyUs: UInt32,
+        postHostTimeLatencyUs: UInt32 = 0
     ) {
         if let renderContext {
             rustRenderBoxPtr.pointee.enabled = 0
@@ -660,6 +663,7 @@ public final class CoreAudioDirectedOutputSink {
             rustRenderBoxPtr.pointee.renderContext = renderContext
             rustRenderBoxPtr.pointee.endpointSlot = endpointSlot
             rustRenderBoxPtr.pointee.hwLatencyUs = hwLatencyUs
+            rustRenderBoxPtr.pointee.postHostTimeLatencyUs = postHostTimeLatencyUs
             rustRenderBoxPtr.pointee.lastSyncErrorUs = 0
             rustRenderBoxPtr.pointee.lastSyncModeActive = 0
             OSMemoryBarrier()
@@ -670,8 +674,11 @@ public final class CoreAudioDirectedOutputSink {
         }
     }
 
-    public func updateRustHardwareLatencyUs(_ hwLatencyUs: UInt32) {
+    public func updateRustHardwareLatencyUs(_ hwLatencyUs: UInt32, postHostTimeLatencyUs: UInt32? = nil) {
         rustRenderBoxPtr.pointee.hwLatencyUs = hwLatencyUs
+        if let postHostTimeLatencyUs {
+            rustRenderBoxPtr.pointee.postHostTimeLatencyUs = postHostTimeLatencyUs
+        }
         OSMemoryBarrier()
     }
 
@@ -883,6 +890,7 @@ public final class CoreAudioDirectedOutputSink {
 
         let initialLatency = CoreAudioLatencyProbe.probe(deviceId: deviceId, isInput: false)
         rustRenderBoxPtr.pointee.hwLatencyUs = initialLatency.totalLatencyUs
+        rustRenderBoxPtr.pointee.postHostTimeLatencyUs = initialLatency.postHostTimeLatencyUs
         OSMemoryBarrier()
 
         installDeviceListenersLocked()
@@ -1226,6 +1234,7 @@ public final class CoreAudioDirectedOutputSink {
             if latencyChanged && Self.isDeviceAlive(self.deviceId) {
                 let measurement = CoreAudioLatencyProbe.probe(deviceId: self.deviceId, isInput: false)
                 self.rustRenderBoxPtr.pointee.hwLatencyUs = measurement.totalLatencyUs
+                self.rustRenderBoxPtr.pointee.postHostTimeLatencyUs = measurement.postHostTimeLatencyUs
                 OSMemoryBarrier()
                 self.stateLock.lock()
                 let latencyCb = self._onLatencyChanged
@@ -1429,16 +1438,24 @@ private func micCaptureInputCallback(
     let ring = ctx.pointee.ringBufferRef.takeUnretainedValue()
     let rustBox = ctx.pointee.rustCaptureBox
 
+    let hostTime: UInt64 = (inTimeStamp.pointee.mFlags.rawValue & AudioTimeStampFlags.hostTimeValid.rawValue) != 0
+        ? inTimeStamp.pointee.mHostTime
+        : 0
+
     let firstSampleMonoUs: Int64 = {
-        let hostUs = rustRtHostTimeToMonotonicMicros(
-            hostTime: inTimeStamp.pointee.mHostTime,
+        let nowContUs = rustRtNowMonotonicMicros(
             numer: rustBox.pointee.timebaseNumer,
             denom: rustBox.pointee.timebaseDenom
         )
+        let hostUs = rustRtResolveValidatedHostMonoUs(
+            hostTime: hostTime,
+            nowContUs: nowContUs,
+            numer: rustBox.pointee.timebaseNumer,
+            denom: rustBox.pointee.timebaseDenom
+        ) ?? nowContUs
         return hostUs &- ctx.pointee.inputHwLatencyUs
     }()
 
-    let hostTime = inTimeStamp.pointee.mHostTime
     let written: Int
     if ch == 1 {
         if rustBox.pointee.enabled != 0 {
