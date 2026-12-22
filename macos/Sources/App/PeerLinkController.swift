@@ -42,6 +42,7 @@ final class PeerLinkController: ObservableObject {
     @Published private(set) var localTopology: PeerHostTopology?
     @Published private(set) var peerTopology: PeerHostTopology?
     @Published private(set) var unifiedLayout: UnifiedWorkspaceLayout?
+    @Published private(set) var physicalTopology: PhysicalTopologyConfig = .empty
     @Published private(set) var matchedDdcMonitors: [PeerMatchedDdcMonitor] = []
     @Published private(set) var linkDiagnostics: PeerLinkDiagnosticReport = .empty
 
@@ -61,6 +62,8 @@ final class PeerLinkController: ObservableObject {
     var onIncomingCalibrationLayoutApplied: ((UnifiedWorkspaceLayout, Bool) -> Void)?
     /// 对端拓扑更新或连接状态变化时回调（供 `AppState` 立即复评被对端佐证暂缓的异机离线逃生阀）
     var onPeerTopologyOrLinkChanged: (() -> Void)?
+    /// 物理拓扑 `activePortId` 变更时回调（供 `AppState` 执行本机 OS 软重连 / 防全黑软断开闭环）
+    var onPhysicalTopologyActivePortChanged: ((PhysicalTopologyConfig, [PhysicalMergedGroup], String?, Bool) -> PhysicalTopologyActivateOutcome)?
     /// 控制链路诊断快照变化时回调（供 `SoftKvmController` 更新全自动三档回报率输入）
     var onLinkDiagnosticsUpdated: ((PeerLinkDiagnosticReport) -> Void)?
     /// Phase 3 RustSynergyBridge 共享弱引用（由 `AppState` 注入，避免重复创建 `MdCoreRuntime`）
@@ -113,6 +116,8 @@ final class PeerLinkController: ObservableObject {
     private var lastExternalControllersSnapshot: [ExternalDisplayController] = []
     private var lastSmartMonitorBindingsSnapshot: [PeerSmartMonitorBinding] = []
     private var lastSmartPortClaimsSnapshot: [PeerSmartPortClaim] = []
+    private var cachedLocalDisplayMetadata: [String: PeerDisplayDescriptor] = [:]
+    private var lastReconciledTopologyRevision: UInt64 = 0
     private var rttTracker = PeerRttTracker()
     private var lastClockDiagRefreshUptime: TimeInterval = 0
     private var lastWifiSnapshot: PeerWifiSnapshot?
@@ -173,6 +178,11 @@ final class PeerLinkController: ObservableObject {
 
         self.pairedPeer = identityStore.pairedPeer
         self.unifiedLayout = identityStore.unifiedLayout
+        let restoredPhysicalTopology = identityStore.workspaceStore.physicalTopology
+            ?? identityStore.unifiedLayout?.physicalTopology
+            ?? .empty
+        self.physicalTopology = restoredPhysicalTopology
+        self.lastReconciledTopologyRevision = restoredPhysicalTopology.revision
         self.linkStatus = identityStore.pairedPeer == nil ? .unpaired : .disconnected
 
         wireCallbacks()
@@ -686,20 +696,46 @@ final class PeerLinkController: ObservableObject {
         for display in workspaceDisplays {
             let ext = extByDisplayId[display.id]
             let binding = bindingByDisplayId[display.id]
-            let boundsW = display.bounds.width > 0 ? Double(display.bounds.width) : Double(max(display.width, 1))
-            let boundsH = display.bounds.height > 0 ? Double(display.bounds.height) : Double(max(display.height, 1))
-            let pixelW = display.width > 0 ? display.width : Int(boundsW.rounded())
-            let pixelH = display.height > 0 ? display.height : Int(boundsH.rounded())
-            let scale = boundsW > 0 ? max(1.0, (Double(pixelW) / boundsW * 100.0).rounded() / 100.0) : 1.0
-            let supportsDdc = ext.map { $0.backendKind == .ddc && $0.capabilities.supportsInputSwitch } ?? false
-            let anchoredCode = ext?.anchoredLocalInputCode ?? 0
+            let cached = cachedLocalDisplayMetadata[display.stableSettingsKey]
+            let boundsW: Double = {
+                if display.bounds.width > 0 { return Double(display.bounds.width) }
+                if display.width > 0 { return Double(display.width) }
+                if let c = cached, c.boundsW > 0 { return c.boundsW }
+                return 1.0
+            }()
+            let boundsH: Double = {
+                if display.bounds.height > 0 { return Double(display.bounds.height) }
+                if display.height > 0 { return Double(display.height) }
+                if let c = cached, c.boundsH > 0 { return c.boundsH }
+                return 1.0
+            }()
+            let pixelW: Int = {
+                if display.width > 0 { return display.width }
+                if let c = cached, c.pixelWidth > 0 { return c.pixelWidth }
+                return Int(boundsW.rounded())
+            }()
+            let pixelH: Int = {
+                if display.height > 0 { return display.height }
+                if let c = cached, c.pixelHeight > 0 { return c.pixelHeight }
+                return Int(boundsH.rounded())
+            }()
+            let scale = boundsW > 0 ? max(1.0, (Double(pixelW) / boundsW * 100.0).rounded() / 100.0) : (cached?.scaleFactor ?? 1.0)
+            let supportsDdc = ext.map { $0.backendKind == .ddc && $0.capabilities.supportsInputSwitch } ?? (cached?.supportsDdcInput ?? false)
+            let anchoredCode = ext?.anchoredLocalInputCode ?? (cached?.anchoredVcp60 ?? 0)
             let isVisiblyActive = display.isActive && !(binding?.isVisiblyOnOtherHost ?? false)
+            let pnpId = !display.pnpHardwareId.isEmpty ? display.pnpHardwareId : (cached?.pnpId ?? "")
+            let serial = display.serialNumber != 0 ? display.serialNumber : (cached?.serialNumber ?? 0)
+            let mfgWeek = display.manufactureWeek ?? cached?.manufactureWeek
+            let mfgYear = display.manufactureYear ?? cached?.manufactureYear
+            let transport = display.transportFamily?.rawValue ?? cached?.transportFamily
+            let orientedW = display.orientedWidthMm > 0 ? display.orientedWidthMm : (cached?.orientedWidthMm ?? 508.0)
+            let orientedH = display.orientedHeightMm > 0 ? display.orientedHeightMm : (cached?.orientedHeightMm ?? 285.75)
 
-            descriptors.append(PeerDisplayDescriptor(
+            let descriptor = PeerDisplayDescriptor(
                 displayKey: display.stableSettingsKey,
                 name: ext?.displayName ?? display.name,
-                pnpId: display.pnpHardwareId,
-                serialNumber: display.serialNumber,
+                pnpId: pnpId,
+                serialNumber: serial,
                 boundsX: Double(display.bounds.origin.x),
                 boundsY: Double(display.bounds.origin.y),
                 boundsW: boundsW,
@@ -708,16 +744,23 @@ final class PeerLinkController: ObservableObject {
                 pixelHeight: pixelH,
                 scaleFactor: scale,
                 rotationDegrees: display.rotationDegrees,
-                orientedWidthMm: display.orientedWidthMm,
-                orientedHeightMm: display.orientedHeightMm,
+                orientedWidthMm: orientedW,
+                orientedHeightMm: orientedH,
                 isActive: isVisiblyActive,
                 isBuiltin: display.isBuiltin,
                 isPrimary: display.isMain,
                 isSmartMonitor: display.isSmartMonitor,
                 supportsDdcInput: supportsDdc,
                 anchoredVcp60: anchoredCode,
-                smartMonitorId: binding?.smartMonitorId
-            ))
+                smartMonitorId: binding?.smartMonitorId ?? cached?.smartMonitorId,
+                manufactureWeek: mfgWeek,
+                manufactureYear: mfgYear,
+                transportFamily: transport
+            )
+            if display.isActive {
+                cachedLocalDisplayMetadata[display.stableSettingsKey] = descriptor
+            }
+            descriptors.append(descriptor)
         }
 
         let topology = PeerHostTopology(
@@ -778,7 +821,8 @@ final class PeerLinkController: ObservableObject {
                 localTopology: topology,
                 peerTopology: peerTopology,
                 updatedAtMs: canonicalNowMs(),
-                rememberedOrigins: rememberedOrigins
+                rememberedOrigins: rememberedOrigins,
+                physicalTopology: physicalTopology
             )
             unifiedLayout = updated
             identityStore.saveUnifiedLayout(updated)
@@ -818,7 +862,8 @@ final class PeerLinkController: ObservableObject {
                 peerTopology: peerTopology,
                 updatedByHostId: existingBy,
                 updatedAtMs: existingStamp,
-                rememberedOrigins: rememberedOrigins
+                rememberedOrigins: rememberedOrigins,
+                physicalTopology: physicalTopology
             )
             let reconciledChanged = (reconciled != unifiedLayout)
             if reconciledChanged {
@@ -848,7 +893,8 @@ final class PeerLinkController: ObservableObject {
             updatedAtMs: canonicalNowMs(),
             updatedByHostId: identityStore.hostId,
             applyToSystem: true,
-            displays: displays
+            displays: displays,
+            physicalTopology: physicalTopology
         )
         unifiedLayout = stamped
         identityStore.saveUnifiedLayout(stamped)
@@ -861,12 +907,231 @@ final class PeerLinkController: ObservableObject {
 
     /// 实屏校准期间更新统一布局、持久化并按需广播 `0x11`（不自动触发 `.permanently` OS 写回，由校准控制器按分级策略提交）
     func commitCalibrationUnifiedLayout(_ layout: UnifiedWorkspaceLayout, broadcastToPeer: Bool) {
-        unifiedLayout = layout
-        identityStore.saveUnifiedLayout(layout)
+        var stamped = layout
+        if stamped.physicalTopology == nil && !physicalTopology.isDefaultEmpty {
+            stamped.physicalTopology = physicalTopology
+        }
+        unifiedLayout = stamped
+        identityStore.saveUnifiedLayout(stamped)
         syncTopologyToRustBridge()
         if broadcastToPeer && isConnected {
-            _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: layout)
+            _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: stamped)
         }
+    }
+
+    // MARK: - 物理显示器连接拓扑（PhysicalTopologyConfig）解析、变更与 0x11 同步
+
+    func resolvedPhysicalTopology(activeLocalPhysicalCount: Int) -> ResolvedPhysicalTopology {
+        PhysicalTopologyEngine.resolve(
+            localTopology: localTopology,
+            peerTopology: peerTopology,
+            localHostId: identityStore.hostId,
+            localHostName: localHostName,
+            peerHostId: peerTopology?.hostId ?? pairedPeer?.peerHostId,
+            peerHostName: peerTopology?.hostName ?? pairedPeer?.peerHostName,
+            peerOs: peerTopology?.os ?? pairedPeer?.peerOs,
+            peerOnline: isConnected,
+            config: physicalTopology,
+            activeLocalPhysicalCount: activeLocalPhysicalCount
+        )
+    }
+
+    func commitPhysicalTopology(_ nextConfig: PhysicalTopologyConfig, broadcastToPeer: Bool = true) {
+        physicalTopology = nextConfig
+        identityStore.workspaceStore.savePhysicalTopology(nextConfig)
+
+        let stamp = canonicalNowMs()
+        var layoutToSync: UnifiedWorkspaceLayout
+        if let localTopo = localTopology {
+            layoutToSync = PeerLayoutEngine.reconcileUnifiedLayout(
+                existingLayout: unifiedLayout,
+                localTopology: localTopo,
+                peerTopology: peerTopology,
+                updatedByHostId: identityStore.hostId,
+                updatedAtMs: stamp,
+                rememberedOrigins: identityStore.rememberedDisplayOrigins,
+                physicalTopology: nextConfig
+            )
+        } else if var existing = unifiedLayout {
+            existing.updatedAtMs = stamp
+            existing.updatedByHostId = identityStore.hostId
+            existing.applyToSystem = false
+            existing.physicalTopology = nextConfig.isDefaultEmpty ? nil : nextConfig
+            layoutToSync = existing
+        } else {
+            layoutToSync = UnifiedWorkspaceLayout(
+                v: PeerWireConstants.protocolVersion,
+                updatedAtMs: stamp,
+                updatedByHostId: identityStore.hostId,
+                applyToSystem: false,
+                displays: [],
+                physicalTopology: nextConfig
+            )
+        }
+        layoutToSync.applyToSystem = false
+        unifiedLayout = layoutToSync
+        identityStore.saveUnifiedLayout(layoutToSync)
+        syncTopologyToRustBridge()
+        if broadcastToPeer && isConnected {
+            _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: layoutToSync)
+        }
+    }
+
+    func mergePhysicalTopologySuspect(suspectGroupId: UInt32, activeLocalPhysicalCount: Int) -> Bool {
+        let resolved = resolvedPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
+        guard let next = PhysicalTopologyEngine.mergeSuspectGroup(
+            suspectGroupId: suspectGroupId,
+            in: physicalTopology,
+            resolved: resolved,
+            localHostId: identityStore.hostId,
+            nowMs: canonicalNowMs()
+        ) else {
+            return false
+        }
+        commitPhysicalTopology(next)
+        return true
+    }
+
+    func mergePhysicalTopologyMonitors(monitorKeyA: String, monitorKeyB: String, activeLocalPhysicalCount: Int) -> Bool {
+        let resolved = resolvedPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
+        guard let next = PhysicalTopologyEngine.mergeMonitors(
+            monitorKeyA: monitorKeyA,
+            monitorKeyB: monitorKeyB,
+            in: physicalTopology,
+            resolved: resolved,
+            localHostId: identityStore.hostId,
+            nowMs: canonicalNowMs()
+        ) else {
+            return false
+        }
+        commitPhysicalTopology(next)
+        return true
+    }
+
+    func splitPhysicalTopologyMonitor(monitorKey: String, activeLocalPhysicalCount: Int) -> Bool {
+        let resolved = resolvedPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
+        guard let next = PhysicalTopologyEngine.splitGroup(
+            monitorKey: monitorKey,
+            in: physicalTopology,
+            resolved: resolved,
+            localHostId: identityStore.hostId,
+            nowMs: canonicalNowMs()
+        ) else {
+            return false
+        }
+        commitPhysicalTopology(next)
+        return true
+    }
+
+    func wirePhysicalTopologyPort(
+        monitorKey: String,
+        portId: String,
+        targetHostUiId: UInt32,
+        activeLocalPhysicalCount: Int
+    ) -> Bool {
+        let resolved = resolvedPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
+        guard let next = PhysicalTopologyEngine.wirePort(
+            monitorKey: monitorKey,
+            portId: portId,
+            targetHostUiId: targetHostUiId,
+            in: physicalTopology,
+            resolved: resolved,
+            localHostId: identityStore.hostId,
+            nowMs: canonicalNowMs()
+        ) else {
+            return false
+        }
+        commitPhysicalTopology(next)
+        return true
+    }
+
+    func setPhysicalTopologyPortLabel(
+        monitorKey: String,
+        portId: String,
+        label: String,
+        activeLocalPhysicalCount: Int
+    ) -> Bool {
+        let resolved = resolvedPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
+        guard let next = PhysicalTopologyEngine.setPortLabel(
+            monitorKey: monitorKey,
+            portId: portId,
+            label: label,
+            in: physicalTopology,
+            resolved: resolved,
+            localHostId: identityStore.hostId,
+            nowMs: canonicalNowMs()
+        ) else {
+            return false
+        }
+        commitPhysicalTopology(next)
+        return true
+    }
+
+    func addPhysicalTopologyManualPort(
+        monitorKey: String,
+        kindCode: UInt32,
+        activeLocalPhysicalCount: Int
+    ) -> Bool {
+        let resolved = resolvedPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
+        guard let next = PhysicalTopologyEngine.addManualPort(
+            monitorKey: monitorKey,
+            kindCode: kindCode,
+            in: physicalTopology,
+            resolved: resolved,
+            localHostId: identityStore.hostId,
+            nowMs: canonicalNowMs()
+        ) else {
+            return false
+        }
+        commitPhysicalTopology(next)
+        return true
+    }
+
+    func removePhysicalTopologyManualPort(
+        monitorKey: String,
+        portId: String,
+        activeLocalPhysicalCount: Int
+    ) -> Bool {
+        let resolved = resolvedPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
+        guard let next = PhysicalTopologyEngine.removeManualPort(
+            monitorKey: monitorKey,
+            portId: portId,
+            in: physicalTopology,
+            resolved: resolved,
+            localHostId: identityStore.hostId,
+            nowMs: canonicalNowMs()
+        ) else {
+            return false
+        }
+        commitPhysicalTopology(next)
+        return true
+    }
+
+    func activatePhysicalTopologyPort(
+        monitorKey: String,
+        portId: String,
+        activeLocalPhysicalCount: Int
+    ) -> PhysicalTopologyActivateOutcome {
+        let resolved = resolvedPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
+        guard let result = PhysicalTopologyEngine.activatePort(
+            monitorKey: monitorKey,
+            portId: portId,
+            in: physicalTopology,
+            resolved: resolved,
+            localHostId: identityStore.hostId,
+            nowMs: canonicalNowMs()
+        ) else {
+            return .denied
+        }
+        commitPhysicalTopology(result.config)
+        lastReconciledTopologyRevision = result.config.revision
+        let groups = result.materializedGroup.map { [$0] } ?? []
+        return onPhysicalTopologyActivePortChanged?(
+            result.config,
+            groups,
+            result.targetStandaloneEndpointKey,
+            true
+        ) ?? .applied
     }
 
     func sendCalibrationStateSync(_ payload: CalibrationStateSyncPayload) {
@@ -1541,7 +1806,8 @@ final class PeerLinkController: ObservableObject {
                 peerTopology: peerTopology,
                 updatedByHostId: existingBy,
                 updatedAtMs: existingStamp,
-                rememberedOrigins: identityStore.rememberedDisplayOrigins
+                rememberedOrigins: identityStore.rememberedDisplayOrigins,
+                physicalTopology: physicalTopology
             )
             if cleaned != unifiedLayout {
                 unifiedLayout = cleaned
@@ -1550,10 +1816,20 @@ final class PeerLinkController: ObservableObject {
         }
 
         sendLocalTopologyWithCurrentTransport()
-        if let layout = unifiedLayout, !layout.displays.isEmpty {
-            var syncCopy = layout
-            syncCopy.applyToSystem = false
-            _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: syncCopy)
+        if var layout = unifiedLayout, (!layout.displays.isEmpty || !physicalTopology.isDefaultEmpty) {
+            layout.applyToSystem = false
+            layout.physicalTopology = physicalTopology.isDefaultEmpty ? nil : physicalTopology
+            _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: layout)
+        } else if !physicalTopology.isDefaultEmpty {
+            let topoOnly = UnifiedWorkspaceLayout(
+                v: PeerWireConstants.protocolVersion,
+                updatedAtMs: canonicalNowMs(),
+                updatedByHostId: identityStore.hostId,
+                applyToSystem: false,
+                displays: [],
+                physicalTopology: physicalTopology
+            )
+            _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: topoOnly)
         }
     }
 
@@ -2129,7 +2405,8 @@ final class PeerLinkController: ObservableObject {
                 peerTopology: topo,
                 updatedByHostId: unifiedLayout?.updatedByHostId ?? identityStore.hostId,
                 updatedAtMs: hadPeerDisplays ? (unifiedLayout?.updatedAtMs ?? canonicalNowMs()) : canonicalNowMs(),
-                rememberedOrigins: identityStore.rememberedDisplayOrigins
+                rememberedOrigins: identityStore.rememberedDisplayOrigins,
+                physicalTopology: physicalTopology
             )
             if reconciled != unifiedLayout {
                 unifiedLayout = reconciled
@@ -2144,6 +2421,31 @@ final class PeerLinkController: ObservableObject {
     }
 
     private func handleIncomingUnifiedLayout(_ remote: UnifiedWorkspaceLayout) {
+        // 1. 独立执行 PhysicalTopologyConfig 的 LWW 仲裁（不受 UnifiedWorkspaceLayout.updatedAtMs 胜负影响）
+        var physicalTopologyAccepted = false
+        var shouldEchoNewerLocalPhysicalTopology = false
+        var pendingChangedActiveGroups: [PhysicalMergedGroup] = []
+        if let incomingTopo = remote.physicalTopology, !incomingTopo.isDefaultEmpty {
+            if PhysicalTopologyConfig.shouldAccept(incoming: incomingTopo, over: physicalTopology) {
+                let prevTopo = physicalTopology
+                physicalTopology = incomingTopo
+                identityStore.workspaceStore.savePhysicalTopology(incomingTopo)
+                physicalTopologyAccepted = true
+                if incomingTopo.revision > lastReconciledTopologyRevision {
+                    pendingChangedActiveGroups = PhysicalTopologyEngine.changedActivePortGroups(
+                        from: prevTopo,
+                        to: incomingTopo
+                    )
+                    lastReconciledTopologyRevision = incomingTopo.revision
+                }
+            } else if PhysicalTopologyConfig.shouldAccept(incoming: physicalTopology, over: incomingTopo) {
+                shouldEchoNewerLocalPhysicalTopology = true
+            }
+        } else if !physicalTopology.isDefaultEmpty {
+            shouldEchoNewerLocalPhysicalTopology = true
+        }
+
+        // 2. 执行 UnifiedWorkspaceLayout 坐标 LWW 仲裁与去重
         let localBefore = unifiedLayout
         let resolved = PeerLayoutEngine.resolveConflict(local: localBefore, remote: remote)
         if resolved == remote {
@@ -2156,7 +2458,8 @@ final class PeerLinkController: ObservableObject {
                     peerTopology: peerTopology,
                     updatedByHostId: remote.updatedByHostId,
                     updatedAtMs: remote.updatedAtMs,
-                    rememberedOrigins: identityStore.rememberedDisplayOrigins
+                    rememberedOrigins: identityStore.rememberedDisplayOrigins,
+                    physicalTopology: physicalTopology
                 )
                 stored.applyToSystem = remote.applyToSystem
             } else if let peerTopo = peerTopology {
@@ -2165,8 +2468,10 @@ final class PeerLinkController: ObservableObject {
                 stored.displays = remote.displays.filter {
                     $0.hostId != peerTopo.hostId || activePeerKeys.contains($0.displayKey)
                 }
+                stored.physicalTopology = physicalTopology.isDefaultEmpty ? nil : physicalTopology
             } else {
                 stored = remote
+                stored.physicalTopology = physicalTopology.isDefaultEmpty ? nil : physicalTopology
             }
             unifiedLayout = stored
             identityStore.saveUnifiedLayout(stored)
@@ -2175,23 +2480,48 @@ final class PeerLinkController: ObservableObject {
             } else if remote.applyToSystem {
                 applyUnifiedLayoutToLocalSystem(stored)
             }
-        } else if let local = localBefore, local.updatedAtMs > remote.updatedAtMs, isConnected {
-            // 本机拥有更新时间戳 -> 先按活跃拓扑清洗后回推本机布局覆盖对端陈旧副本
-            var pushCopy: UnifiedWorkspaceLayout
+            if shouldEchoNewerLocalPhysicalTopology && isConnected {
+                var echoCopy = stored
+                echoCopy.applyToSystem = false
+                echoCopy.physicalTopology = physicalTopology.isDefaultEmpty ? nil : physicalTopology
+                _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: echoCopy)
+            }
+        } else if let local = localBefore {
+            var updatedLocal: UnifiedWorkspaceLayout
             if let localTopo = localTopology {
-                pushCopy = PeerLayoutEngine.reconcileUnifiedLayout(
+                updatedLocal = PeerLayoutEngine.reconcileUnifiedLayout(
                     existingLayout: local,
                     localTopology: localTopo,
                     peerTopology: peerTopology,
                     updatedByHostId: local.updatedByHostId,
                     updatedAtMs: local.updatedAtMs,
-                    rememberedOrigins: identityStore.rememberedDisplayOrigins
+                    rememberedOrigins: identityStore.rememberedDisplayOrigins,
+                    physicalTopology: physicalTopology
                 )
             } else {
-                pushCopy = local
+                updatedLocal = local
+                updatedLocal.physicalTopology = physicalTopology.isDefaultEmpty ? nil : physicalTopology
             }
-            pushCopy.applyToSystem = false
-            _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: pushCopy)
+            if physicalTopologyAccepted && updatedLocal != unifiedLayout {
+                unifiedLayout = updatedLocal
+                identityStore.saveUnifiedLayout(updatedLocal)
+            }
+            if (local.updatedAtMs > remote.updatedAtMs || shouldEchoNewerLocalPhysicalTopology) && isConnected {
+                var pushCopy = updatedLocal
+                pushCopy.applyToSystem = false
+                pushCopy.physicalTopology = physicalTopology.isDefaultEmpty ? nil : physicalTopology
+                _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: pushCopy)
+            }
+        }
+
+        // 3. 若远端推来更新的 revision 且合并屏 activePortId 变化，触发本机 OS 软断开/重连闭环
+        if !pendingChangedActiveGroups.isEmpty {
+            _ = onPhysicalTopologyActivePortChanged?(
+                physicalTopology,
+                pendingChangedActiveGroups,
+                nil,
+                false
+            )
         }
     }
 

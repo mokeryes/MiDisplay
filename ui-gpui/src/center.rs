@@ -1004,8 +1004,13 @@ impl Kit {
             return d;
         }
         let m = self.m;
+        let preview_topo = live::topology::preview_topology();
+        if m.layout_tab == 1 {
+            return self.topology_view(&preview_topo, false);
+        }
         let head = row()
-            .h(ui(32.))
+            .h(ui(34.))
+            .gap(ui(8.))
             .child(bold("屏幕排列", 17.))
             .child(
                 txt(
@@ -1016,6 +1021,7 @@ impl Kit {
                 .bg(self.pad)
                 .px_2(),
             )
+            .child(self.layout_tabs(preview_topo.suspect_count))
             .child(div().flex_1())
             .child(
                 self.pill("撤销", Undo, "reset")

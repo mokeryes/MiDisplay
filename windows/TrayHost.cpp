@@ -842,16 +842,19 @@ namespace
             {
                 if (!nativeHud_) nativeHud_ = std::make_unique<VolumeHud>();
                 int const count = (std::min)(snap.physicalDisplayCount, TrayProtocol::MaxMonitors);
+                int shownIndex = 0;
                 for (int i = 0; i < count; ++i)
                 {
                     auto const& slot = snap.physicalDisplays[i];
+                    if (slot.isSoftDisconnected) continue;
+                    ++shownIndex;
                     wchar_t const* slotBadge = slot.isBuiltin
                         ? L"内置屏"
                         : (slot.boundMonitorName[0] != L'\0'
                             ? slot.boundMonitorName
                             : (slot.isPrimary ? L"主屏幕" : L"外接屏"));
                     nativeHud_->ShowDisplayIdentify(
-                        i + 1,
+                        shownIndex,
                         slot.title[0] != L'\0' ? slot.title : L"显示器",
                         slot.subtitle,
                         slotBadge,
@@ -1582,7 +1585,7 @@ namespace
                     p.id = d.hostId + "|" + d.displayKey;
                     p.hostId = d.hostId;
                     p.name = d.name.empty() ? d.displayKey : d.name;
-                    p.host = (PeerProtocol::NormalizeOsTag(d.hostOs) == "mac") ? 1u : 0u;
+                    p.host = PhysicalTopology::Detail::IsMacOsTag(d.hostOs) ? 1u : 0u;
                     p.xMm = d.xMm;
                     p.yMm = d.yMm;
                     p.widthMm = (std::max)(1.0, d.widthMm);
@@ -1620,7 +1623,7 @@ namespace
                     p.id = meta.hostId + "|" + meta.displayKey;
                     p.hostId = meta.hostId;
                     p.name = meta.name.empty() ? meta.displayKey : meta.name;
-                    p.host = (meta.hostOs == "mac") ? 1u : 0u;
+                    p.host = PhysicalTopology::Detail::IsMacOsTag(meta.hostOs) ? 1u : 0u;
                     p.xMm = meta.xMm;
                     p.yMm = meta.yMm;
                     p.widthMm = (std::max)(1.0, meta.widthMm);
@@ -1629,13 +1632,15 @@ namespace
                     placements.push_back(std::move(p));
                 }
             }
+            auto topologyDto = BuildTopologyDto(*state);
             outArrangement = arrangementCtrl_.SyncFromHost(
                 placements,
                 state->IsLocalSeamWarpEnabled(),
                 state->IsLocalSeamWarpRecommended(),
                 state->IsScreenCalibrationActive(),
                 state->IsScreenCalibrationInitiator(),
-                state->CanStartScreenCalibration());
+                state->CanStartScreenCalibration(),
+                std::move(topologyDto));
 
             // 3. Collaboration section
             CollaborationHostSnapshot collabIn{};
@@ -1736,7 +1741,7 @@ namespace
             collabIn.kvm.pollingHz = static_cast<uint32_t>((std::max)(0, snapshot.kvmPollingRateHz));
             collabIn.kvm.hotkeyDisplay = SoftKvm::FormatToggleHotkeyUtf8(snapshot.kvmToggleModMask, snapshot.kvmToggleVk);
             collabIn.kvm.autoFollowDisplaySwitch = kvmCfg.followFocusOnInputSwitch;
-            collabIn.kvm.peerIsMac = (PeerProtocol::NormalizeOsTag(BoundedAsciiString(snapshot.peerOs)) == "mac");
+            collabIn.kvm.peerIsMac = PhysicalTopology::Detail::IsMacOsTag(BoundedAsciiString(snapshot.peerOs));
             collabIn.kvm.serviceInstalled = snapshot.kvmInputServiceInstalled;
             collabIn.kvm.serviceRunning = snapshot.kvmInputServiceRunning;
             collabIn.kvm.serviceConnected = snapshot.kvmInputServiceConnected;
@@ -2114,6 +2119,11 @@ namespace
                     auto const& tab = current.monitors[monitorSlot];
                     bool const isOff = tab.isManualSoftDisconnected || tab.isAutoSoftDisconnected;
                     if (powerOn != isOff) return false;
+                    if (tab.stableKey[0] != L'\0')
+                    {
+                        return app.SetDisplaySoftDisconnectedByKey(tab.stableKey, !powerOn)
+                            == AppState::SoftDisconnectResult::Ok;
+                    }
                     app.ToggleDisplaySoftDisconnect(monitorSlot);
                     return true;
                 }
@@ -2164,23 +2174,26 @@ namespace
                             auto snap = app.Snapshot();
                             if (!host.nativeHud_) host.nativeHud_ = std::make_unique<VolumeHud>();
                             int const count = (std::min)(snap.physicalDisplayCount, MaxMonitors);
+                            int shownCount = 0;
                             for (int i = 0; i < count; ++i)
                             {
                                 auto const& slot = snap.physicalDisplays[i];
+                                if (slot.isSoftDisconnected) continue;
+                                ++shownCount;
                                 wchar_t const* badge = slot.isBuiltin
                                     ? L"内置屏"
                                     : (slot.boundMonitorName[0] != L'\0'
                                         ? slot.boundMonitorName
                                         : (slot.isPrimary ? L"主屏幕" : L"外接屏"));
                                 host.nativeHud_->ShowDisplayIdentify(
-                                    i + 1,
+                                    shownCount,
                                     slot.title[0] != L'\0' ? slot.title : L"显示器",
                                     slot.subtitle,
                                     badge,
                                     slot.isPortrait,
                                     &slot.bounds);
                             }
-                            return count > 0;
+                            return shownCount > 0;
                         }
                         bool SetLocalSeamWarp(bool enabled) override
                         {
@@ -2238,6 +2251,75 @@ namespace
                             if (edited.empty()) return false;
                             app.ApplyCanvasUnifiedLayout(edited, applyLocalSystem);
                             return true;
+                        }
+                        bool TopologyMerge(uint32_t key, uint32_t value) override
+                        {
+                            if (value == 0u)
+                            {
+                                return app.HandlePhysicalTopologyMerge(key, {}, {});
+                            }
+                            auto itA = host.topoMonitorKeyById_.find(key);
+                            auto itB = host.topoMonitorKeyById_.find(value);
+                            if (itA == host.topoMonitorKeyById_.end() || itB == host.topoMonitorKeyById_.end())
+                            {
+                                return false;
+                            }
+                            return app.HandlePhysicalTopologyMerge(0u, itA->second, itB->second);
+                        }
+                        bool TopologySplit(uint32_t monitorId) override
+                        {
+                            auto it = host.topoMonitorKeyById_.find(monitorId);
+                            if (it == host.topoMonitorKeyById_.end()) return false;
+                            return app.HandlePhysicalTopologySplit(it->second);
+                        }
+                        bool TopologyWire(uint32_t portId, uint32_t hostValue) override
+                        {
+                            auto it = host.topoPortRefById_.find(portId);
+                            if (it == host.topoPortRefById_.end()) return false;
+                            return app.HandlePhysicalTopologyWire(it->second.monitorKey, it->second.portId, hostValue);
+                        }
+                        bool TopologyActivate(uint32_t portId, bool& outProtected) override
+                        {
+                            outProtected = false;
+                            auto it = host.topoPortRefById_.find(portId);
+                            if (it == host.topoPortRefById_.end()) return false;
+                            auto const outcome = app.HandlePhysicalTopologyActivate(it->second.monitorKey, it->second.portId);
+                            if (outcome == AppState::PhysicalTopologyActivateOutcome::Applied)
+                            {
+                                return true;
+                            }
+                            outProtected = (outcome == AppState::PhysicalTopologyActivateOutcome::Protected);
+                            return false;
+                        }
+                        bool TopologyPortLabel(uint32_t portId, uint32_t presetCode, std::string_view customText) override
+                        {
+                            auto it = host.topoPortRefById_.find(portId);
+                            if (it == host.topoPortRefById_.end()) return false;
+                            std::string label;
+                            if (presetCode == 0u)
+                            {
+                                label = std::string(customText);
+                            }
+                            else
+                            {
+                                auto preset = PhysicalTopology::PresetPortLabel(presetCode);
+                                if (!preset.has_value()) return false;
+                                label = std::move(*preset);
+                            }
+                            if (label.empty()) return false;
+                            return app.HandlePhysicalTopologyPortLabel(it->second.monitorKey, it->second.portId, label);
+                        }
+                        bool TopologyPortAdd(uint32_t monitorId, uint32_t presetCode) override
+                        {
+                            auto it = host.topoMonitorKeyById_.find(monitorId);
+                            if (it == host.topoMonitorKeyById_.end()) return false;
+                            return app.HandlePhysicalTopologyPortAdd(it->second, presetCode);
+                        }
+                        bool TopologyPortRemove(uint32_t portId) override
+                        {
+                            auto it = host.topoPortRefById_.find(portId);
+                            if (it == host.topoPortRefById_.end()) return false;
+                            return app.HandlePhysicalTopologyPortRemove(it->second.monitorKey, it->second.portId);
                         }
                     };
                     HostAdapter adapter{ host, app };
@@ -2972,12 +3054,13 @@ namespace
             }
             if (cmd.op == "identify")
             {
+                if (target->off) return "denied";
                 if (target->builtin)
                 {
                     auto snap = state->Snapshot();
                     for (int i = 0; i < snap.physicalDisplayCount && i < MaxMonitors; ++i)
                     {
-                        if (snap.physicalDisplays[i].isBuiltin)
+                        if (snap.physicalDisplays[i].isBuiltin && !snap.physicalDisplays[i].isSoftDisconnected)
                         {
                             state->IdentifyMonitor(100 + i);
                             return "ok";
@@ -2994,6 +3077,7 @@ namespace
                         if (MiDisplay::GpuiIpc::detail::WidePrefixEquals(
                                 stableKeyW.c_str(), snap.physicalDisplays[i].stableKey, 96u))
                         {
+                            if (snap.physicalDisplays[i].isSoftDisconnected) return "denied";
                             state->IdentifyMonitor(100 + i);
                             return "ok";
                         }
@@ -3009,6 +3093,14 @@ namespace
                 bool const wantOn = (cmd.value == 1u);
                 auto snap = state->Snapshot();
                 int const physCount = (std::min)(snap.physicalDisplayCount, MaxMonitors);
+                int activePhysCount = 0;
+                for (int k = 0; k < physCount; ++k)
+                {
+                    if (!snap.physicalDisplays[k].isSoftDisconnected)
+                    {
+                        ++activePhysCount;
+                    }
+                }
                 for (int i = 0; i < physCount; ++i)
                 {
                     if (MiDisplay::GpuiIpc::detail::WidePrefixEquals(
@@ -3016,14 +3108,21 @@ namespace
                     {
                         bool const isOff = snap.physicalDisplays[i].isSoftDisconnected;
                         if (wantOn != isOff) return "denied";
-                        if (!wantOn && snap.physicalDisplayCount < 2) return "protected";
-                        state->ToggleDisplaySoftDisconnect(100 + i);
-                        return "ok";
+                        if (!wantOn && activePhysCount < 2) return "protected";
+                        auto const res = state->SetDisplaySoftDisconnectedByKey(stableKeyW, !wantOn);
+                        if (res == AppState::SoftDisconnectResult::Ok) return "ok";
+                        if (res == AppState::SoftDisconnectResult::Protected) return "protected";
+                        return "denied";
                     }
                 }
-                if (wantOn && state->CanRebuildDisplayTopology())
+                if (wantOn)
                 {
-                    return state->RebuildDisplayTopology() ? "ok" : "denied";
+                    auto const res = state->SetDisplaySoftDisconnectedByKey(stableKeyW, false);
+                    if (res == AppState::SoftDisconnectResult::Ok) return "ok";
+                    if (state->CanRebuildDisplayTopology())
+                    {
+                        return state->RebuildDisplayTopology() ? "ok" : "denied";
+                    }
                 }
                 return "denied";
             }
@@ -4172,7 +4271,133 @@ namespace
         };
         static constexpr size_t kMaxFinishedTransferHistory = 20u;
 
+        struct TopoPortRef
+        {
+            std::string monitorKey;
+            std::string portId;
+            std::string label;
+        };
+
+        uint32_t InternTopoMonitorId(std::string const& stableKey)
+        {
+            if (auto it = topoMonitorHandles_.find(stableKey); it != topoMonitorHandles_.end())
+            {
+                return it->second;
+            }
+            if (nextTopoId_ == 0u) nextTopoId_ = 1u;
+            uint32_t const allocated = nextTopoId_++;
+            topoMonitorHandles_[stableKey] = allocated;
+            return allocated;
+        }
+
+        uint32_t InternTopoPortId(std::string const& monitorKey, std::string const& portId)
+        {
+            std::string const composite = monitorKey + "#" + portId;
+            if (auto it = topoPortHandles_.find(composite); it != topoPortHandles_.end())
+            {
+                return it->second;
+            }
+            if (nextTopoId_ == 0u) nextTopoId_ = 1u;
+            uint32_t const allocated = nextTopoId_++;
+            topoPortHandles_[composite] = allocated;
+            return allocated;
+        }
+
+        TopologyStateDto BuildTopologyDto(AppState const& app)
+        {
+            auto const resolved = app.BuildResolvedPhysicalTopology();
+            TopologyStateDto out{};
+            out.suspectCount = resolved.suspectCount;
+
+            std::unordered_map<uint32_t, std::string> monKeyById;
+            std::unordered_map<uint32_t, TopoPortRef> portRefById;
+            std::unordered_set<std::string> activeMonKeys;
+            std::unordered_set<std::string> activePortKeys;
+
+            size_t const monCount = (std::min)(resolved.monitors.size(), kMaxTopologyMonitors);
+            out.monitors.reserve(monCount);
+            for (size_t i = 0; i < monCount; ++i)
+            {
+                auto const& m = resolved.monitors[i];
+                activeMonKeys.insert(m.stableKey);
+                uint32_t const monId = InternTopoMonitorId(m.stableKey);
+                monKeyById[monId] = m.stableKey;
+
+                TopoMonitorDto md{};
+                md.id = monId;
+                md.name = m.name;
+                md.pnp = m.pnp;
+                md.week = m.week;
+                md.year = m.year;
+                md.mmW = m.mmW;
+                md.mmH = m.mmH;
+                md.pxW = m.pxW;
+                md.pxH = m.pxH;
+                md.portrait = m.portrait;
+                md.builtin = m.builtin;
+                md.merged = m.merged;
+                md.suspectGroup = m.suspectGroup;
+                md.suspectHint = m.suspectHint;
+
+                size_t const portCount = (std::min)(m.ports.size(), kMaxTopologyPortsPerMonitor);
+                md.ports.reserve(portCount);
+                for (size_t j = 0; j < portCount; ++j)
+                {
+                    auto const& p = m.ports[j];
+                    std::string const composite = m.stableKey + "#" + p.portId;
+                    activePortKeys.insert(composite);
+                    uint32_t const pId = InternTopoPortId(m.stableKey, p.portId);
+                    portRefById[pId] = TopoPortRef{ m.stableKey, p.portId, p.label };
+
+                    TopoPortDto pd{};
+                    pd.id = pId;
+                    pd.label = p.label;
+                    pd.kind = p.kind;
+                    pd.host = p.host;
+                    pd.confirmed = p.confirmed;
+                    pd.active = p.active;
+                    pd.detected = p.detected;
+                    pd.canActivate = p.canActivate;
+                    md.ports.push_back(std::move(pd));
+                }
+                out.monitors.push_back(std::move(md));
+            }
+
+            topoMonitorKeyById_ = std::move(monKeyById);
+            topoPortRefById_ = std::move(portRefById);
+            if (topoMonitorHandles_.size() > activeMonKeys.size() + 64u)
+            {
+                for (auto it = topoMonitorHandles_.begin(); it != topoMonitorHandles_.end(); )
+                {
+                    if (!activeMonKeys.contains(it->first)) it = topoMonitorHandles_.erase(it);
+                    else ++it;
+                }
+            }
+            if (topoPortHandles_.size() > activePortKeys.size() + 128u)
+            {
+                for (auto it = topoPortHandles_.begin(); it != topoPortHandles_.end(); )
+                {
+                    if (!activePortKeys.contains(it->first)) it = topoPortHandles_.erase(it);
+                    else ++it;
+                }
+            }
+
+            size_t const hostCount = (std::min)(resolved.hosts.size(), kMaxTopologyHosts);
+            out.hosts.reserve(hostCount);
+            for (size_t i = 0; i < hostCount; ++i)
+            {
+                auto const& h = resolved.hosts[i];
+                out.hosts.push_back(TopoHostDto{ h.id, h.name, h.local, h.online });
+            }
+            return out;
+        }
+
         // Transient host state for tools, dialogs, banners, and updates
+        uint32_t nextTopoId_{ 1u };
+        std::unordered_map<std::string, uint32_t> topoMonitorHandles_;
+        std::unordered_map<std::string, uint32_t> topoPortHandles_;
+        std::unordered_map<uint32_t, std::string> topoMonitorKeyById_;
+        std::unordered_map<uint32_t, TopoPortRef> topoPortRefById_;
         std::vector<SystemDisplay::DisplayInfo> cachedDisplays_;
         std::unordered_map<std::string, PeerProtocol::UnifiedDisplayPlacement> layoutMetaByKey_;
         std::unordered_map<std::string, std::pair<std::wstring, std::wstring>> transferPathsById_;

@@ -4,6 +4,7 @@
 // 100% 便携式 C++20，零 Win32 依赖，可在 macOS (clang++ -std=c++20) 与 Windows (MSVC v143) 直接编译和单元测试。
 
 #include "PeerProtocol.h"
+#include "PhysicalTopology.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1174,6 +1175,105 @@ namespace PeerLayout
         return placed;
     }
 
+    // 跨主机共享物理显示器去重（尊重权威 physicalTopology.mergedGroups 与 activePortId，以及 splitPairs 拆分声明）
+    inline void DeduplicateSharedPeerDisplays(
+        std::vector<PeerProtocol::UnifiedDisplayPlacement>& localPlacements,
+        std::vector<PeerProtocol::UnifiedDisplayPlacement>& peerPlacements,
+        PeerProtocol::PhysicalTopologyConfig const* physicalTopology = nullptr)
+    {
+        if (localPlacements.empty() || peerPlacements.empty())
+        {
+            return;
+        }
+        std::unordered_set<size_t> droppedLocals;
+        std::unordered_set<size_t> droppedPeers;
+
+        for (size_t pi = 0; pi < peerPlacements.size(); ++pi)
+        {
+            auto const& peerDisp = peerPlacements[pi];
+            std::string const peerEp = PhysicalTopology::MakeEndpointKey(peerDisp.hostId, peerDisp.displayKey);
+            for (size_t li = 0; li < localPlacements.size(); ++li)
+            {
+                if (droppedLocals.contains(li)) continue;
+                auto const& localDisp = localPlacements[li];
+                std::string const localEp = PhysicalTopology::MakeEndpointKey(localDisp.hostId, localDisp.displayKey);
+
+                if (physicalTopology != nullptr)
+                {
+                    if (auto const* mergedGroup = PhysicalTopology::FindMergedGroupContainingBoth(*physicalTopology, localEp, peerEp))
+                    {
+                        PeerProtocol::PhysicalPortEntry const* activePort = nullptr;
+                        if (mergedGroup->activePortId.has_value() && !mergedGroup->activePortId->empty())
+                        {
+                            for (auto const& port : mergedGroup->ports)
+                            {
+                                if (port.portId == *mergedGroup->activePortId)
+                                {
+                                    activePort = &port;
+                                    break;
+                                }
+                            }
+                        }
+                        bool peerIsPreferredActive = false;
+                        if (activePort != nullptr)
+                        {
+                            if (activePort->endpointKey.has_value())
+                            {
+                                peerIsPreferredActive = (*activePort->endpointKey == peerEp);
+                            }
+                            else if (activePort->hostId.has_value())
+                            {
+                                peerIsPreferredActive = (*activePort->hostId == peerDisp.hostId);
+                            }
+                        }
+                        if (peerIsPreferredActive)
+                        {
+                            droppedLocals.insert(li);
+                        }
+                        else
+                        {
+                            droppedPeers.insert(pi);
+                        }
+                        break;
+                    }
+                }
+
+                if (UnifiedDetail::SamePhysicalMonitor(
+                        localDisp.smartMonitorId, localDisp.pnpId, localDisp.serialNumber,
+                        peerDisp.smartMonitorId, peerDisp.pnpId, peerDisp.serialNumber))
+                {
+                    if (physicalTopology != nullptr && PhysicalTopology::ContainsSplitPair(*physicalTopology, localEp, peerEp))
+                    {
+                        continue;
+                    }
+                    droppedPeers.insert(pi);
+                    break;
+                }
+            }
+        }
+
+        if (!droppedLocals.empty())
+        {
+            std::vector<PeerProtocol::UnifiedDisplayPlacement> kept;
+            kept.reserve(localPlacements.size() - droppedLocals.size());
+            for (size_t i = 0; i < localPlacements.size(); ++i)
+            {
+                if (!droppedLocals.contains(i)) kept.push_back(std::move(localPlacements[i]));
+            }
+            localPlacements = std::move(kept);
+        }
+        if (!droppedPeers.empty())
+        {
+            std::vector<PeerProtocol::UnifiedDisplayPlacement> kept;
+            kept.reserve(peerPlacements.size() - droppedPeers.size());
+            for (size_t i = 0; i < peerPlacements.size(); ++i)
+            {
+                if (!droppedPeers.contains(i)) kept.push_back(std::move(peerPlacements[i]));
+            }
+            peerPlacements = std::move(kept);
+        }
+    }
+
     // Section 3.2 & 3.3: 合成或合并多主机 UnifiedWorkspaceLayout
     // - refreshLocalPositionsFromOs == true: 本地 OS 显示设置变更，用 BFS 重新生成本地屏幕坐标，保留对端屏幕并在重叠时推离
     // - refreshLocalPositionsFromOs == false: 连接/重连时保留已有坐标，仅补全缺失主机/屏幕并按活跃占用去重共享外接屏
@@ -1183,13 +1283,28 @@ namespace PeerLayout
         std::optional<PeerProtocol::PeerHostTopology> const& peerTopo,
         int64_t canonicalNowMs,
         bool refreshLocalPositionsFromOs,
-        std::unordered_map<std::string, PeerProtocol::UnifiedDisplayOriginMm> const* rememberedOrigins = nullptr)
+        std::unordered_map<std::string, PeerProtocol::UnifiedDisplayOriginMm> const* rememberedOrigins = nullptr,
+        PeerProtocol::PhysicalTopologyConfig const* physicalTopology = nullptr)
     {
+        PeerProtocol::PhysicalTopologyConfig const* effectivePhysicalTopology = nullptr;
+        if (physicalTopology != nullptr && !physicalTopology->IsEmpty())
+        {
+            effectivePhysicalTopology = physicalTopology;
+        }
+        else if (existing.has_value() && existing->physicalTopology.has_value() && !existing->physicalTopology->IsEmpty())
+        {
+            effectivePhysicalTopology = &(*existing->physicalTopology);
+        }
+
         PeerProtocol::UnifiedWorkspaceLayout out{};
         out.v = PeerProtocol::kProtocolVersion;
         out.updatedAtMs = canonicalNowMs;
         out.updatedByHostId = localTopo.hostId;
         out.applyToSystem = false;
+        if (effectivePhysicalTopology != nullptr)
+        {
+            out.physicalTopology = *effectivePhysicalTopology;
+        }
 
         auto findExisting = [&](std::string const& hostId, std::string const& displayKey)
             -> PeerProtocol::UnifiedDisplayPlacement const* {
@@ -1279,12 +1394,17 @@ namespace PeerLayout
         UnifiedDetail::ApplyShiftRounded(rawLocals, localShiftX, localShiftY);
 
         std::vector<bool> isNewLocal(rawLocals.size(), false);
+        std::unordered_set<std::string> newLocalDisplayKeys;
         if (refreshLocalPositionsFromOs || !existing || existing->displays.empty() || !localRefShift.has_value())
         {
             localPlacements = std::move(rawLocals);
             if (!refreshLocalPositionsFromOs && existing && !existing->displays.empty() && !localRefShift.has_value())
             {
                 std::fill(isNewLocal.begin(), isNewLocal.end(), true);
+                for (auto const& lp : localPlacements)
+                {
+                    newLocalDisplayKeys.insert(lp.displayKey);
+                }
             }
         }
         else
@@ -1302,6 +1422,7 @@ namespace PeerLayout
                 else
                 {
                     isNewLocal[i] = true;
+                    newLocalDisplayKeys.insert(p.displayKey);
                 }
                 localPlacements.push_back(std::move(p));
             }
@@ -1330,33 +1451,13 @@ namespace PeerLayout
             }
         }
 
-        // 2. 构造对端活跃屏幕集合（含双输入共享显示器去重）
+        // 2. 构造对端活跃屏幕集合（含权威物理拓扑合并组与双输入共享显示器去重）
         std::vector<PeerProtocol::UnifiedDisplayPlacement> peerPlacements;
-        auto isDuplicateOfLocal = [&](PeerProtocol::UnifiedDisplayPlacement const& cand) {
-            for (auto const& lp : localPlacements)
-            {
-                if (UnifiedDetail::SamePhysicalMonitor(
-                        lp.smartMonitorId, lp.pnpId, lp.serialNumber,
-                        cand.smartMonitorId, cand.pnpId, cand.serialNumber))
-                {
-                    return true;
-                }
-            }
-            return false;
-        };
 
         if (peerTopo.has_value())
         {
-            auto osPeerAll = ConvertHostTopologyToMmPlacements(*peerTopo, 0.0, 0.0);
-            std::vector<PeerProtocol::UnifiedDisplayPlacement> rawPeers;
-            rawPeers.reserve(osPeerAll.size());
-            for (auto& p : osPeerAll)
-            {
-                if (!isDuplicateOfLocal(p))
-                {
-                    rawPeers.push_back(std::move(p));
-                }
-            }
+            auto rawPeers = ConvertHostTopologyToMmPlacements(*peerTopo, 0.0, 0.0);
+            DeduplicateSharedPeerDisplays(localPlacements, rawPeers, effectivePhysicalTopology);
 
             auto peerRefShift = UnifiedDetail::ComputeSurvivingReferenceShift(rawPeers, findExisting);
             if (peerRefShift.has_value())
@@ -1500,13 +1601,13 @@ namespace PeerLayout
         }
         else if (existing)
         {
-            // 对端当前离线：保留已有对端屏幕记录（过滤与当前本地活跃屏同 SmartMonitorId / PnP+Serial 的共享屏）
+            // 对端当前离线：保留已有对端屏幕记录（按权威物理拓扑合并组 / SmartMonitorId / PnP+Serial 去重）
             for (auto const& d : existing->displays)
             {
                 if (d.hostId == localTopo.hostId) continue;
-                if (isDuplicateOfLocal(d)) continue;
                 peerPlacements.push_back(d);
             }
+            DeduplicateSharedPeerDisplays(localPlacements, peerPlacements, effectivePhysicalTopology);
         }
 
         // 3. 若本机集群刚从 rememberedOrigins 恢复且与既有对端屏重叠 (> 1 mm)，向外推离恢复的本机屏
@@ -1536,7 +1637,7 @@ namespace PeerLayout
         {
             for (size_t i = 0; i < localPlacements.size(); ++i)
             {
-                if (i >= isNewLocal.size() || !isNewLocal[i]) continue;
+                if (!newLocalDisplayKeys.contains(localPlacements[i].displayKey)) continue;
                 auto& cand = localPlacements[i];
                 for (int iter = 0; iter < 16; ++iter)
                 {
@@ -1554,7 +1655,7 @@ namespace PeerLayout
                     for (size_t j = 0; j < localPlacements.size(); ++j)
                     {
                         if (j == i) continue;
-                        if (j < isNewLocal.size() && isNewLocal[j] && j > i) continue;
+                        if (newLocalDisplayKeys.contains(localPlacements[j].displayKey) && j > i) continue;
                         if (UnifiedDetail::RectsOverlapByMoreThan(cand, localPlacements[j], 1.0))
                         {
                             UnifiedDetail::PushPeerOutOfLocalOverlap(cand, localPlacements[j]);

@@ -10,6 +10,7 @@ mod arrangement;
 pub(crate) mod audio;
 mod management;
 mod tools;
+pub(crate) mod topology;
 pub(crate) use management::options;
 const LOCAL: usize = if cfg!(target_os = "windows") { 0 } else { 1 };
 use std::{
@@ -410,35 +411,9 @@ impl State {
             Op::Refresh => (0, "refresh", 0),
             Op::All => (0, "all", 0),
         };
-        if key != 0 && kind != "layout.move" && !kind.starts_with("audio.") {
-            let Some(s) = self.screen(key) else { return };
-            if self.pending.get(&key).is_some_and(|r| {
-                r.op != kind || !matches!(kind, "light" | "contrast" | "audio.volume")
-            }) {
-                self.error = "请等待当前操作完成";
-                return;
-            }
-            if kind == "power" && value == 0 && !s.can_off {
-                self.error = "请保留至少一块开启的屏幕";
-                return;
-            }
-            if !confirmed && (kind == "input" || (kind == "power" && value == 0)) {
-                self.confirm = Some(op);
-                return;
-            }
-        }
-        self.error = "";
-        self.seq += 1;
-        let req = Request {
-            version: 1,
-            session: self.snapshot.session,
-            generation: self.snapshot.generation,
-            key,
-            request: self.seq,
-            op: kind,
-            value,
+        let Some(req) = self.resolve_device_request(key, kind, value, op, confirmed) else {
+            return;
         };
-        self.pending.insert(key, req);
         if matches!(kind, "light" | "contrast" | "audio.volume") {
             if kind == "light" {
                 self.hud = key;
@@ -457,6 +432,48 @@ impl State {
         } else {
             self.send(req, callback, cx)
         }
+    }
+    fn requires_screen(key: u32, kind: &str) -> bool {
+        key != 0 && !kind.starts_with("layout.") && !kind.starts_with("audio.")
+    }
+    fn resolve_device_request(
+        &mut self,
+        key: u32,
+        kind: &'static str,
+        value: u32,
+        op: Op,
+        confirmed: bool,
+    ) -> Option<Request> {
+        if Self::requires_screen(key, kind) {
+            let s = self.screen(key)?;
+            if self.pending.get(&key).is_some_and(|r| {
+                r.op != kind || !matches!(kind, "light" | "contrast" | "audio.volume")
+            }) {
+                self.error = "请等待当前操作完成";
+                return None;
+            }
+            if kind == "power" && value == 0 && !s.can_off {
+                self.error = "请保留至少一块开启的屏幕";
+                return None;
+            }
+            if !confirmed && (kind == "input" || (kind == "power" && value == 0)) {
+                self.confirm = Some(op);
+                return None;
+            }
+        }
+        self.error = "";
+        self.seq += 1;
+        let req = Request {
+            version: 1,
+            session: self.snapshot.session,
+            generation: self.snapshot.generation,
+            key,
+            request: self.seq,
+            op: kind,
+            value,
+        };
+        self.pending.insert(key, req);
+        Some(req)
     }
 }
 pub fn receive(s: Snapshot) {
@@ -1348,5 +1365,103 @@ mod tests {
         state.apply(late_err);
         assert_eq!(state.timed_out_req, 0);
         assert_eq!(state.error, "请保留至少一块开启的屏幕");
+    }
+
+    #[test]
+    fn layout_topo_commands_bypass_screen_lookup_with_nonzero_key() {
+        let mut state = State::default();
+        // Empty displays list guarantees self.screen(key) is always None.
+        state.apply(snapshot(0));
+        assert!(state.snapshot.displays.is_empty());
+
+        for (key, op, value) in [
+            (1u32, "layout.topo.merge", 0u32),
+            (10, "layout.topo.merge", 20),
+            (10, "layout.topo.split", 0),
+            (101, "layout.topo.wire", 1),
+            (101, "layout.topo.wire", 0xFFFF),
+            (101, "layout.topo.activate", 1),
+            (101, "layout.topo.portLabel", 2),
+            (10, "layout.topo.portAdd", 3),
+            (101, "layout.topo.portRemove", 0),
+        ] {
+            let req = state
+                .resolve_device_request(key, op, value, super::Op::Setting(key, op, value), false)
+                .unwrap_or_else(|| panic!("{op} with key={key} should dispatch without screen"));
+            assert_eq!(req.key, key);
+            assert_eq!(req.op, op);
+            assert_eq!(req.value, value);
+            assert_eq!(state.pending.get(&key).map(|r| r.op), Some(op));
+        }
+
+        // Non-layout, non-audio commands with unknown key are still rejected.
+        assert!(
+            state
+                .resolve_device_request(999, "light", 50, super::Op::Light(999, 50), false)
+                .is_none()
+        );
+        assert!(
+            state
+                .resolve_device_request(999, "power", 0, super::Op::Power(999, false), false)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn snapshot_deserializes_with_and_without_layout_topology() {
+        let legacy = r#"{
+            "version": 1, "session": 9, "generation": 1, "displays": [],
+            "overflow": false, "ack": 0, "result": "",
+            "layout": {
+                "tiles": [{"id": 1, "name": "Main", "host": 1, "x": 0, "y": 0, "w": 600, "h": 338}],
+                "warp": true, "recommended": false, "active": false,
+                "initiator": false, "available": true, "undo": false
+            }
+        }"#;
+        let parsed_legacy: Snapshot = serde_json::from_str(legacy).unwrap();
+        assert!(parsed_legacy.valid());
+        assert!(parsed_legacy.layout.as_ref().unwrap().topology.is_none());
+
+        let with_topo = r#"{
+            "version": 1, "session": 9, "generation": 2, "displays": [],
+            "overflow": false, "ack": 0, "result": "",
+            "layout": {
+                "tiles": [{"id": 1, "name": "Mi Monitor", "host": 1, "x": 0, "y": 0, "w": 336, "h": 597}],
+                "warp": false, "recommended": false, "active": false,
+                "initiator": false, "available": true, "undo": false,
+                "topology": {
+                    "monitors": [{
+                        "id": 1, "name": "Mi Monitor", "pnp": "XMI27B3",
+                        "week": 19, "year": 2025, "mmW": 336, "mmH": 597,
+                        "pxW": 2160, "pxH": 3840, "portrait": true,
+                        "builtin": false, "merged": false,
+                        "suspectGroup": 1, "suspectHint": "同型号 · 2025W19 · DP/HDMI",
+                        "ports": [{
+                            "id": 101, "label": "DP", "kind": "dp", "host": 1,
+                            "confirmed": false, "active": true, "detected": true,
+                            "canActivate": true
+                        }]
+                    }],
+                    "hosts": [
+                        {"id": 0, "name": "Windows", "local": false, "online": true},
+                        {"id": 1, "name": "Mac", "local": true, "online": true}
+                    ],
+                    "suspectCount": 1
+                }
+            }
+        }"#;
+        let parsed: Snapshot = serde_json::from_str(with_topo).unwrap();
+        assert!(parsed.valid());
+        let topo = parsed.layout.as_ref().unwrap().topology.as_ref().unwrap();
+        assert_eq!(topo.suspect_count, 1);
+        assert_eq!(topo.monitors.len(), 1);
+        assert_eq!(topo.monitors[0].pnp, "XMI27B3");
+        assert_eq!(topo.monitors[0].mm_w, 336);
+        assert_eq!(topo.monitors[0].mm_h, 597);
+        assert_eq!(topo.monitors[0].px_w, 2160);
+        assert_eq!(topo.monitors[0].px_h, 3840);
+        assert_eq!(topo.monitors[0].suspect_group, 1);
+        assert_eq!(topo.monitors[0].ports[0].can_activate, true);
+        assert_eq!(topo.hosts.len(), 2);
     }
 }

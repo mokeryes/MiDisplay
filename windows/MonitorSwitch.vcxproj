@@ -154,6 +154,7 @@
     <ClInclude Include="PeerLayout.h" />
     <ClInclude Include="PeerLink.h" />
     <ClInclude Include="PeerProtocol.h" />
+    <ClInclude Include="PhysicalTopology.h" />
     <ClInclude Include="PortHostSync.h" />
     <ClInclude Include="RustAudioSyncBridge.h" />
     <ClInclude Include="RustClipboardFileBridge.h" />
