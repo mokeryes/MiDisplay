@@ -465,6 +465,398 @@ func runPhysicalTopologyTests() {
                             "activePortId=port-mac must keep mac-ext and drop win-ext")
     }
 
+    // 7. Dual-active merge vs single-active merge & needsActiveChoice resolution
+    test("双活合并保持 activePortId=nil 且 needsActiveChoice=true（双口均不伪标 active），单活合并精确预填唯一活跃口") {
+        let macActive = makeTopoDisplay(
+            key: "mac-dp", pnpId: "XMI27B3", isActive: true,
+            manufactureWeek: 19, manufactureYear: 2025, transportFamily: "dp"
+        )
+        let winActive = makeTopoDisplay(
+            key: "win-hdmi", pnpId: "XMI27B3", isActive: true,
+            manufactureWeek: 19, manufactureYear: 2025, transportFamily: "hdmi"
+        )
+        let winInactive = makeTopoDisplay(
+            key: "win-hdmi", pnpId: "XMI27B3", isActive: false,
+            manufactureWeek: 19, manufactureYear: 2025, transportFamily: "hdmi"
+        )
+
+        // 7a) Dual-active merge (liveActiveCount == 2)
+        let localDual = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macActive])
+        let peerDual = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winActive])
+        let initialDual = PhysicalTopologyEngine.resolve(
+            localTopology: localDual, peerTopology: peerDual,
+            localHostId: "MAC", localHostName: "Mac",
+            peerHostId: "WIN", peerHostName: "Win",
+            peerOnline: true, config: .empty, activeLocalPhysicalCount: 1
+        )
+        try topoExpectEqual(initialDual.monitors.allSatisfy { !$0.needsActiveChoice }, true, "standalone monitors must have needsActiveChoice == false")
+
+        let dualMergedCfg = try topoUnwrap(PhysicalTopologyEngine.mergeSuspectGroup(
+            suspectGroupId: 1, in: .empty, resolved: initialDual, localHostId: "MAC", nowMs: 100
+        ))
+        try topoExpectEqual(dualMergedCfg.mergedGroups.count, 1)
+        try topoExpectEqual(dualMergedCfg.mergedGroups[0].activePortId, nil, "dual-active merge must NOT guess activePortId")
+
+        let dualResolved = PhysicalTopologyEngine.resolve(
+            localTopology: localDual, peerTopology: peerDual,
+            localHostId: "MAC", localHostName: "Mac",
+            peerHostId: "WIN", peerHostName: "Win",
+            peerOnline: true, config: dualMergedCfg, activeLocalPhysicalCount: 1
+        )
+        try topoExpectEqual(dualResolved.monitors.count, 1)
+        let dualMon = dualResolved.monitors[0]
+        try topoExpectEqual(dualMon.merged, true)
+        try topoExpectEqual(dualMon.needsActiveChoice, true)
+        try topoExpectEqual(dualMon.ports.count, 2)
+        for p in dualMon.ports {
+            try topoExpectEqual(p.active, false, "dual-active unconfirmed port must not fake active=true")
+            try topoExpectEqual(p.canActivate, true, "both ports must remain activatable")
+        }
+
+        // 7b) Single-active merge (liveActiveCount == 1)
+        let peerSingle = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 0, displays: [winInactive])
+        let initialSingle = PhysicalTopologyEngine.resolve(
+            localTopology: localDual, peerTopology: peerSingle,
+            localHostId: "MAC", localHostName: "Mac",
+            peerHostId: "WIN", peerHostName: "Win",
+            peerOnline: true, config: .empty, activeLocalPhysicalCount: 1
+        )
+        let singleMergedCfg = try topoUnwrap(PhysicalTopologyEngine.mergeSuspectGroup(
+            suspectGroupId: 1, in: .empty, resolved: initialSingle, localHostId: "MAC", nowMs: 200
+        ))
+        try topoExpectEqual(singleMergedCfg.mergedGroups[0].activePortId, "det:MAC|mac-dp")
+
+        let singleResolved = PhysicalTopologyEngine.resolve(
+            localTopology: localDual, peerTopology: peerSingle,
+            localHostId: "MAC", localHostName: "Mac",
+            peerHostId: "WIN", peerHostName: "Win",
+            peerOnline: true, config: singleMergedCfg, activeLocalPhysicalCount: 1
+        )
+        let singleMon = singleResolved.monitors[0]
+        try topoExpectEqual(singleMon.needsActiveChoice, false)
+        let macPort = try topoUnwrap(singleMon.ports.first(where: { $0.endpointKey == "MAC|mac-dp" }))
+        let winPort = try topoUnwrap(singleMon.ports.first(where: { $0.endpointKey == "WIN|win-hdmi" }))
+        try topoExpectEqual(macPort.active, true)
+        try topoExpectEqual(winPort.active, false)
+    }
+
+    // 8. mutateMonitorPorts materializing hard-matched dual-active vs single-active group
+    test("mutateMonitorPorts 物化硬匹配合并组：双活保持 activePortId=nil，仅单活时预填唯一活跃口") {
+        let macHardActive = makeTopoDisplay(
+            key: "mac-hard", pnpId: "XMI27B3", serialNumber: 987654, isActive: true, transportFamily: "dp"
+        )
+        let winHardActive = makeTopoDisplay(
+            key: "win-hard", pnpId: "XMI27B3", serialNumber: 987654, isActive: true, transportFamily: "hdmi"
+        )
+        let winHardInactive = makeTopoDisplay(
+            key: "win-hard", pnpId: "XMI27B3", serialNumber: 987654, isActive: false, transportFamily: "hdmi"
+        )
+
+        // Dual-active hard match -> edit port label triggers mutateMonitorPorts materialization
+        let dualRes = PhysicalTopologyEngine.resolve(
+            localTopology: PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macHardActive]),
+            peerTopology: PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winHardActive]),
+            localHostId: "MAC", localHostName: "Mac",
+            peerHostId: "WIN", peerHostName: "Win",
+            peerOnline: true, config: .empty, activeLocalPhysicalCount: 1
+        )
+        try topoExpectEqual(dualRes.monitors.count, 1)
+        try topoExpectEqual(dualRes.monitors[0].merged, true)
+        try topoExpectEqual(dualRes.monitors[0].needsActiveChoice, true)
+        let dualMatCfg = try topoUnwrap(PhysicalTopologyEngine.setPortLabel(
+            monitorKey: dualRes.monitors[0].stableKey,
+            portId: dualRes.monitors[0].ports[0].portId,
+            label: "DP 1",
+            in: .empty,
+            resolved: dualRes,
+            localHostId: "MAC",
+            nowMs: 100
+        ))
+        try topoExpectEqual(dualMatCfg.mergedGroups.count, 1)
+        try topoExpectEqual(dualMatCfg.mergedGroups[0].activePortId, nil, "materializing dual-active hard group must keep activePortId=nil")
+
+        // Single-active hard match -> edit port label prefills the uniquely active port
+        let singleRes = PhysicalTopologyEngine.resolve(
+            localTopology: PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macHardActive]),
+            peerTopology: PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 0, displays: [winHardInactive]),
+            localHostId: "MAC", localHostName: "Mac",
+            peerHostId: "WIN", peerHostName: "Win",
+            peerOnline: true, config: .empty, activeLocalPhysicalCount: 1
+        )
+        try topoExpectEqual(singleRes.monitors[0].needsActiveChoice, false)
+        let singleMatCfg = try topoUnwrap(PhysicalTopologyEngine.setPortLabel(
+            monitorKey: singleRes.monitors[0].stableKey,
+            portId: singleRes.monitors[0].ports[0].portId,
+            label: "DP 1",
+            in: .empty,
+            resolved: singleRes,
+            localHostId: "MAC",
+            nowMs: 200
+        ))
+        try topoExpectEqual(singleMatCfg.mergedGroups[0].activePortId, "det:MAC|mac-hard")
+    }
+
+    // 9. activatePort on needsActiveChoice monitor: nil -> portX, changedActivePortGroups, OS disable, re-resolve
+    test("needsActiveChoice 状态下点击激活目标端口：activePortId nil->portX，触发 OS 软断开并解除待选择态") {
+        let macDisp = makeTopoDisplay(
+            key: "mac-1", pnpId: "XMI27B3", isActive: true,
+            manufactureWeek: 19, manufactureYear: 2025, transportFamily: "dp"
+        )
+        let winDisp = makeTopoDisplay(
+            key: "win-1", pnpId: "XMI27B3", isActive: true,
+            manufactureWeek: 19, manufactureYear: 2025, transportFamily: "hdmi"
+        )
+        let localTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let peerTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+
+        let initial = PhysicalTopologyEngine.resolve(
+            localTopology: localTopo, peerTopology: peerTopo,
+            localHostId: "MAC", localHostName: "Mac",
+            peerHostId: "WIN", peerHostName: "Win",
+            peerOnline: true, config: .empty, activeLocalPhysicalCount: 1
+        )
+        let mergedCfg = try topoUnwrap(PhysicalTopologyEngine.mergeSuspectGroup(
+            suspectGroupId: 1, in: .empty, resolved: initial, localHostId: "MAC", nowMs: 100
+        ))
+        try topoExpectEqual(mergedCfg.mergedGroups[0].activePortId, nil)
+
+        let beforeAct = PhysicalTopologyEngine.resolve(
+            localTopology: localTopo, peerTopology: peerTopo,
+            localHostId: "MAC", localHostName: "Mac",
+            peerHostId: "WIN", peerHostName: "Win",
+            peerOnline: true, config: mergedCfg, activeLocalPhysicalCount: 1
+        )
+        let mon = beforeAct.monitors[0]
+        try topoExpectEqual(mon.needsActiveChoice, true)
+        let winPort = try topoUnwrap(mon.ports.first(where: { $0.endpointKey == "WIN|win-1" }))
+
+        let actResult = try topoUnwrap(PhysicalTopologyEngine.activatePort(
+            monitorKey: mon.stableKey,
+            portId: winPort.portId,
+            in: mergedCfg,
+            resolved: beforeAct,
+            localHostId: "MAC",
+            nowMs: 200
+        ))
+        try topoExpectEqual(actResult.config.mergedGroups[0].activePortId, winPort.portId)
+
+        let changed = PhysicalTopologyEngine.changedActivePortGroups(from: mergedCfg, to: actResult.config)
+        try topoExpectEqual(changed.count, 1)
+        try topoExpectEqual(changed[0].activePortId, winPort.portId)
+
+        let localMacSys = SystemDisplayInfo(
+            id: 77, name: "Mi Monitor", isBuiltin: false, isActive: true, isOnline: true, isMain: false,
+            width: 3840, height: 2160, displayUUID: "mac-1"
+        )
+        let osActions = PhysicalTopologyEngine.computeActivePortOsActions(
+            changedMergedGroups: changed,
+            localHostId: "MAC",
+            localDisplays: [localMacSys],
+            isTrackedDisabled: { _ in false }
+        )
+        try topoExpectEqual(osActions, [.disable(displayId: 77, displayKey: "mac-1")])
+
+        // Re-resolve even while both OSes still report active -> needsActiveChoice becomes false and chosen port is active
+        let afterAct = PhysicalTopologyEngine.resolve(
+            localTopology: localTopo, peerTopology: peerTopo,
+            localHostId: "MAC", localHostName: "Mac",
+            peerHostId: "WIN", peerHostName: "Win",
+            peerOnline: true, config: actResult.config, activeLocalPhysicalCount: 1
+        )
+        try topoExpectEqual(afterAct.monitors[0].needsActiveChoice, false)
+        try topoExpectEqual(afterAct.monitors[0].ports.first(where: { $0.portId == winPort.portId })?.active, true)
+        try topoExpectEqual(afterAct.monitors[0].ports.first(where: { $0.endpointKey == "MAC|mac-1" })?.active, false)
+    }
+
+    // 10. deduplicateSharedPeerDisplays keeps BOTH displays when mergedGroup.activePortId == nil
+    test("deduplicateSharedPeerDisplays 在 mergedGroup.activePortId=nil 时双端均保留不误删，选定后才去重") {
+        // Use identical pnpId + non-zero serialNumber so isSamePhysicalDisplay would match if wrongly fallen through!
+        let macShared = makeTopoDisplay(
+            key: "mac-ext", name: "Mi Monitor", pnpId: "XMI27B3", serialNumber: 123456, isActive: true
+        )
+        let winShared = makeTopoDisplay(
+            key: "win-ext", name: "Mi Monitor", pnpId: "XMI27B3", serialNumber: 123456, isActive: true
+        )
+        let localTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macShared])
+        let peerTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winShared])
+
+        var topoCfg = PhysicalTopologyConfig(
+            revision: 1,
+            updatedAtMs: 1000,
+            originHostId: "MAC",
+            mergedGroups: [
+                PhysicalMergedGroup(
+                    groupId: "grp-dual",
+                    endpointKeys: ["MAC|mac-ext", "WIN|win-ext"],
+                    activePortId: nil,
+                    ports: [
+                        PhysicalPortEntry(portId: "port-mac", kind: "dp", label: "DP", hostId: "MAC", endpointKey: "MAC|mac-ext", confirmed: true, detected: true),
+                        PhysicalPortEntry(portId: "port-win", kind: "hdmi", label: "HDMI", hostId: "WIN", endpointKey: "WIN|win-ext", confirmed: true, detected: true),
+                    ]
+                )
+            ]
+        )
+
+        let layoutUnconfirmed = PeerLayoutEngine.reconcileUnifiedLayout(
+            existingLayout: nil,
+            localTopology: localTopo,
+            peerTopology: peerTopo,
+            updatedByHostId: "MAC",
+            updatedAtMs: 1000,
+            physicalTopology: topoCfg
+        )
+        try topoExpectEqual(
+            Set(layoutUnconfirmed.displays.map(\.id)),
+            Set(["MAC#mac-ext", "WIN#win-ext"]),
+            "activePortId=nil must keep BOTH local and peer displays without falling through to isSamePhysicalDisplay"
+        )
+
+        // Once activePortId is set to port-win -> drops local, keeps peer
+        topoCfg.mergedGroups[0].activePortId = "port-win"
+        let layoutWin = PeerLayoutEngine.reconcileUnifiedLayout(
+            existingLayout: nil,
+            localTopology: localTopo,
+            peerTopology: peerTopo,
+            updatedByHostId: "MAC",
+            updatedAtMs: 1001,
+            physicalTopology: topoCfg
+        )
+        try topoExpectEqual(Set(layoutWin.displays.map(\.id)), Set(["WIN#win-ext"]))
+
+        // Once activePortId is set to port-mac -> drops peer, keeps local
+        topoCfg.mergedGroups[0].activePortId = "port-mac"
+        let layoutMac = PeerLayoutEngine.reconcileUnifiedLayout(
+            existingLayout: nil,
+            localTopology: localTopo,
+            peerTopology: peerTopo,
+            updatedByHostId: "MAC",
+            updatedAtMs: 1002,
+            physicalTopology: topoCfg
+        )
+        try topoExpectEqual(Set(layoutMac.displays.map(\.id)), Set(["MAC#mac-ext"]))
+    }
+
+    // 11. syncManualDisplayToggle covers enable, no-op enable, disable with 1 active peer, disable with 0 active peers
+    test("syncManualDisplayToggle：手动开关本机屏幕精确同步合并组 activePortId 与 revision") {
+        let macDisp = makeTopoDisplay(key: "mac-ext", pnpId: "XMI27B3", isActive: true, transportFamily: "dp")
+        let winDispActive = makeTopoDisplay(key: "win-ext", pnpId: "XMI27B3", isActive: true, transportFamily: "hdmi")
+        let winDispInactive = makeTopoDisplay(key: "win-ext", pnpId: "XMI27B3", isActive: false, transportFamily: "hdmi")
+
+        let localTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let peerActiveTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDispActive])
+        let peerInactiveTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 0, displays: [winDispInactive])
+
+        let baseNilCfg = PhysicalTopologyConfig(
+            revision: 3,
+            updatedAtMs: 1000,
+            originHostId: "WIN",
+            mergedGroups: [
+                PhysicalMergedGroup(
+                    groupId: "grp-1",
+                    endpointKeys: ["MAC|mac-ext", "WIN|win-ext"],
+                    activePortId: nil,
+                    ports: [
+                        PhysicalPortEntry(portId: "port-mac", kind: "dp", label: "DP", hostId: "MAC", endpointKey: "MAC|mac-ext", confirmed: true, detected: true),
+                        PhysicalPortEntry(portId: "port-win", kind: "hdmi", label: "HDMI", hostId: "WIN", endpointKey: "WIN|win-ext", confirmed: true, detected: true),
+                    ]
+                )
+            ]
+        )
+
+        // 11a) enabled=true from nil -> sets activePortId to port-mac & bumps revision
+        let enabledFromNil = try topoUnwrap(PhysicalTopologyEngine.syncManualDisplayToggle(
+            localHostId: "MAC",
+            displayKey: "mac-ext",
+            enabled: true,
+            in: baseNilCfg,
+            localTopology: localTopo,
+            peerTopology: peerActiveTopo,
+            nowMs: 2000
+        ))
+        try topoExpectEqual(enabledFromNil.config.revision, 4)
+        try topoExpectEqual(enabledFromNil.config.originHostId, "MAC")
+        try topoExpectEqual(enabledFromNil.config.mergedGroups[0].activePortId, "port-mac")
+        try topoExpectEqual(enabledFromNil.changedGroups.count, 1)
+
+        // 11b) enabled=true when already active -> no-op (nil)
+        let enabledNoOp = PhysicalTopologyEngine.syncManualDisplayToggle(
+            localHostId: "MAC",
+            displayKey: "mac-ext",
+            enabled: true,
+            in: enabledFromNil.config,
+            localTopology: localTopo,
+            peerTopology: peerActiveTopo,
+            nowMs: 2100
+        )
+        try topoExpectEqual(enabledNoOp == nil, true, "enabling already-active local port must be a no-op")
+
+        // 11c) enabled=true from peer active -> switches to port-mac
+        var peerOwnedCfg = baseNilCfg
+        peerOwnedCfg.mergedGroups[0].activePortId = "port-win"
+        let enabledFromPeer = try topoUnwrap(PhysicalTopologyEngine.syncManualDisplayToggle(
+            localHostId: "MAC",
+            displayKey: "MAC-EXT", // case-insensitive displayKey match
+            enabled: true,
+            in: peerOwnedCfg,
+            localTopology: localTopo,
+            peerTopology: peerActiveTopo,
+            nowMs: 2200
+        ))
+        try topoExpectEqual(enabledFromPeer.config.revision, 4)
+        try topoExpectEqual(enabledFromPeer.config.mergedGroups[0].activePortId, "port-mac")
+
+        // 11d) enabled=false from nil with 1 active peer alternative -> switches to port-win
+        let disabledFromNilWithPeer = try topoUnwrap(PhysicalTopologyEngine.syncManualDisplayToggle(
+            localHostId: "MAC",
+            displayKey: "mac-ext",
+            enabled: false,
+            in: baseNilCfg,
+            localTopology: localTopo,
+            peerTopology: peerActiveTopo,
+            nowMs: 2300
+        ))
+        try topoExpectEqual(disabledFromNilWithPeer.config.revision, 4)
+        try topoExpectEqual(disabledFromNilWithPeer.config.mergedGroups[0].activePortId, "port-win")
+
+        // 11e) enabled=false from localPort with 1 active peer alternative -> switches to port-win
+        let disabledFromLocalWithPeer = try topoUnwrap(PhysicalTopologyEngine.syncManualDisplayToggle(
+            localHostId: "MAC",
+            displayKey: "mac-ext",
+            enabled: false,
+            in: enabledFromNil.config,
+            localTopology: localTopo,
+            peerTopology: peerActiveTopo,
+            nowMs: 2400
+        ))
+        try topoExpectEqual(disabledFromLocalWithPeer.config.revision, 5)
+        try topoExpectEqual(disabledFromLocalWithPeer.config.mergedGroups[0].activePortId, "port-win")
+
+        // 11f) enabled=false from localPort with 0 active alternatives -> clears activePortId to nil
+        let disabledFromLocalNoPeer = try topoUnwrap(PhysicalTopologyEngine.syncManualDisplayToggle(
+            localHostId: "MAC",
+            displayKey: "mac-ext",
+            enabled: false,
+            in: enabledFromNil.config,
+            localTopology: localTopo,
+            peerTopology: peerInactiveTopo,
+            nowMs: 2500
+        ))
+        try topoExpectEqual(disabledFromLocalNoPeer.config.revision, 5)
+        try topoExpectEqual(disabledFromLocalNoPeer.config.mergedGroups[0].activePortId, nil)
+
+        // 11g) enabled=false when peer port is already active -> no-op (nil)
+        let disabledPeerOwnedNoOp = PhysicalTopologyEngine.syncManualDisplayToggle(
+            localHostId: "MAC",
+            displayKey: "mac-ext",
+            enabled: false,
+            in: peerOwnedCfg,
+            localTopology: localTopo,
+            peerTopology: peerActiveTopo,
+            nowMs: 2600
+        )
+        try topoExpectEqual(disabledPeerOwnedNoOp == nil, true, "disabling local port when peer port is already active must be a no-op")
+    }
+
     if failed > 0 {
         fputs("❌ PhysicalTopology 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)

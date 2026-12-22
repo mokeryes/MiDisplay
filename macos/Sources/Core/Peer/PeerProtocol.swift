@@ -2307,21 +2307,28 @@ enum PeerLayoutEngine {
             for localDisp in localPlacements {
                 let localEp = PhysicalTopologyConfig.endpointKey(hostId: localDisp.hostId, displayKey: localDisp.displayKey)
                 if let mergedGroup = physicalTopology?.mergedGroup(containingEndpointA: localEp, endpointB: peerEp) {
-                    // Authoritative merged group: prefer the endpoint bound to activePortId; fallback to local
-                    let activePort = mergedGroup.activePortId.flatMap { activeId in
-                        mergedGroup.ports.first(where: { $0.portId == activeId })
-                    }
-                    let peerIsPreferredActive: Bool = {
-                        guard let activePort else { return false }
-                        if let ep = activePort.endpointKey {
-                            return ep == peerEp
+                    // Authoritative merged group:
+                    // When activePortId is nil/empty (unconfirmed dual-active), keep BOTH displays
+                    // and do NOT fall through to isSamePhysicalDisplay.
+                    if let activeId = mergedGroup.activePortId, !activeId.isEmpty,
+                       let activePort = mergedGroup.ports.first(where: { $0.portId == activeId }) {
+                        let bindsPeer: Bool = {
+                            if let ep = activePort.endpointKey, !ep.isEmpty {
+                                return ep == peerEp
+                            }
+                            return activePort.hostId == peerDisp.hostId
+                        }()
+                        let bindsLocal: Bool = {
+                            if let ep = activePort.endpointKey, !ep.isEmpty {
+                                return ep == localEp
+                            }
+                            return activePort.hostId == localDisp.hostId
+                        }()
+                        if bindsPeer {
+                            droppedLocalIds.insert(localDisp.id)
+                        } else if bindsLocal {
+                            droppedPeerIds.insert(peerDisp.id)
                         }
-                        return activePort.hostId == peerDisp.hostId
-                    }()
-                    if peerIsPreferredActive {
-                        droppedLocalIds.insert(localDisp.id)
-                    } else {
-                        droppedPeerIds.insert(peerDisp.id)
                     }
                     break
                 } else if isSamePhysicalDisplay(localDisp, peerDisp) {

@@ -2077,7 +2077,11 @@ final class AppState: ObservableObject {
         DisplayPowerPolicy.canDisable(displayId: displayId, among: systemDisplays)
     }
 
-    func setSystemDisplayEnabled(_ displayId: CGDirectDisplayID, enabled: Bool) {
+    func setSystemDisplayEnabled(
+        _ displayId: CGDirectDisplayID,
+        enabled: Bool,
+        syncTopologyActivePort: Bool = true
+    ) {
         displayPowerError = nil
         AppLogger.shared.info("用户操作屏幕开关: displayId=\(displayId) enabled=\(enabled)", category: .displayPower)
         if !enabled && !canDisableSystemDisplay(displayId) {
@@ -2086,6 +2090,7 @@ final class AppState: ObservableObject {
             return
         }
         let targetController = resolvedMonitor(for: displayId)
+        let displayKeyBefore = systemDisplays.first(where: { $0.id == displayId })?.stableSettingsKey
         let ok = displayManager.setDisplayEnabled(displayId, enabled: enabled, currentDisplays: systemDisplays)
         if ok {
             if enabled {
@@ -2131,6 +2136,13 @@ final class AppState: ObservableObject {
                 }
                 targetController.autoSoftDisconnectPin = nil
             }
+            if syncTopologyActivePort {
+                let resolvedKey = displayKeyBefore
+                    ?? systemDisplays.first(where: { $0.id == displayId })?.stableSettingsKey
+                if let key = resolvedKey, !key.isEmpty {
+                    peerLink.noteManualLocalDisplayPowerChanged(displayKey: key, enabled: enabled)
+                }
+            }
         } else {
             displayPowerError = enabled ? "无法开启该显示器（请确认物理连接或是否处于合盖状态）" : "无法关闭该显示器"
             AppLogger.shared.warning("屏幕开关执行失败: displayId=\(displayId) enabled=\(enabled)", category: .displayPower)
@@ -2166,7 +2178,7 @@ final class AppState: ObservableObject {
             switch action {
             case .enable(let displayId, _):
                 peerLink.suppressOsLayoutPush(for: 3.0)
-                setSystemDisplayEnabled(displayId, enabled: true)
+                setSystemDisplayEnabled(displayId, enabled: true, syncTopologyActivePort: false)
                 performedAny = true
             case .disable(let displayId, _):
                 if performedAny {
@@ -2181,7 +2193,7 @@ final class AppState: ObservableObject {
                     continue
                 }
                 peerLink.suppressOsLayoutPush(for: 3.0)
-                setSystemDisplayEnabled(displayId, enabled: false)
+                setSystemDisplayEnabled(displayId, enabled: false, syncTopologyActivePort: false)
                 performedAny = true
             }
         }
