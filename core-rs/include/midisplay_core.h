@@ -280,6 +280,24 @@ typedef struct {
 } MdCoreCallbacks;
 
 /**
+ * Real-time + network audio endpoint telemetry snapshot (80 bytes).
+ */
+typedef struct {
+  uint64_t rendered_frames;
+  uint64_t underrun_callbacks;
+  uint64_t plc_frames;
+  uint64_t late_drops;
+  uint64_t overrun_drops;
+  uint64_t remote_enqueue_rejects;
+  uint32_t jitter_us;
+  uint32_t net_p99_us;
+  int32_t sync_error_us;
+  uint32_t active_buffered_frames;
+  uint64_t rx_packets;
+  uint64_t lost_packets;
+} MdAudioEndpointTelemetry;
+
+/**
  * Result returned by lock-free RT audio render mixer (12 bytes).
  */
 typedef struct {
@@ -444,6 +462,26 @@ MdStatus md_audio_register_local_endpoint(MdCoreRuntime *handle,
                                           const char *global_id_utf8,
                                           const MdAudioCaptureRing **out_capture_ring,
                                           const MdAudioRenderContext **out_render_ctx);
+
+/**
+ * Releases a registered local audio endpoint slot, clearing its control-plane RX pipelines,
+ * pumps, and RT render/buffer state without freeing the underlying SPSC rings (RT-safe).
+ *
+ * # Safety
+ * `handle` must be a live `MdCoreRuntime` handle if non-null.
+ */
+MdStatus md_audio_release_local_endpoint(MdCoreRuntime *handle, uint32_t endpoint_slot);
+
+/**
+ * Reads lock-free RT + network telemetry for a specific active audio endpoint slot, or
+ * aggregates across all active output endpoints when `endpoint_slot == UINT32_MAX`.
+ *
+ * # Safety
+ * `handle` must be a live `MdCoreRuntime` handle and `out_telemetry` must be writable.
+ */
+MdStatus md_audio_read_endpoint_telemetry(MdCoreRuntime *handle,
+                                          uint32_t endpoint_slot,
+                                          MdAudioEndpointTelemetry *out_telemetry);
 
 /**
  * Updates hardware pipeline latency (in microseconds) for a registered endpoint.

@@ -1250,3 +1250,208 @@ fn muted_unrouted_and_dtx_sources_never_report_false_underruns() {
         "unrouted local + DTX remote reported {false_underruns} false underruns"
     );
 }
+
+#[test]
+fn ffi_endpoint_release_reuse_resets_state_and_telemetry_reports_live_counters() {
+    let t0 = 40_000_000i64;
+    let mut a = Node::new(HOST_A, t0);
+    let mut b = Node::new(HOST_B, t0);
+    let cap_a = a.register(0, 1, 2, 0);
+    b.register(1, 0, 2, 10_000);
+    b.register(2, 0, 2, 12_000);
+
+    let short_a = midisplay_proto::HostId::parse(HOST_A)
+        .unwrap()
+        .short_id()
+        .get();
+    let short_b = midisplay_proto::HostId::parse(HOST_B)
+        .unwrap()
+        .short_id()
+        .get();
+    // SAFETY: Live handles and registered output slots 1 & 2.
+    unsafe {
+        // Mute local host B on slots 1 & 2 so only remote host A renders.
+        assert_eq!(
+            md_audio_set_route_gain(b.handle, short_b, 1, 100, 1, 100, 0, 0),
+            MdStatus::MdOk
+        );
+        assert_eq!(
+            md_audio_set_route_gain(b.handle, short_b, 2, 100, 1, 100, 0, 0),
+            MdStatus::MdOk
+        );
+        assert_eq!(
+            md_audio_set_route_gain(b.handle, short_a, 1, 100, 0, 100, 0, 0),
+            MdStatus::MdOk
+        );
+        assert_eq!(
+            md_audio_set_route_gain(b.handle, short_a, 2, 100, 0, 100, 0, 0),
+            MdStatus::MdOk
+        );
+        // Set SyncGroup on A so packets carry group_playout_delay_us > 0 (precise PTS alignment).
+        assert_eq!(
+            md_audio_set_sync_group(a.handle, 2, 30_000, 0),
+            MdStatus::MdOk
+        );
+    }
+
+    // 1. Produce 8 packets from A and ingest into B slots 1 & 2 with varying arrival latency (jitter > 0).
+    let mut pkts: Vec<Vec<u8>> = Vec::new();
+    for i in 0..8i64 {
+        let now = t0 + i * 5_000;
+        a.set_time(now + 5_000);
+        let pcm = [0.5f32; 240 * 2];
+        let mut buf = vec![0u8; 4096];
+        let mut len = 0usize;
+        // SAFETY: Live handles/ring and valid stack buffers.
+        unsafe {
+            assert_eq!(
+                md_audio_push_sys_capture_f32(cap_a, pcm.as_ptr(), 240, now),
+                240
+            );
+            assert_eq!(
+                md_audio_pump_local_capture(a.handle, 0, NO_SLOT, buf.as_mut_ptr(), buf.len(), &mut len),
+                MdStatus::MdOk
+            );
+        }
+        buf.truncate(len);
+        let jitter_extra = if i % 2 == 0 { 2_000 } else { 9_000 };
+        let arrival = now + 5_000 + jitter_extra;
+        b.set_time(arrival);
+        // SAFETY: Live handle and readable packet slice.
+        unsafe {
+            assert_eq!(
+                md_audio_ingest_remote_packet(b.handle, 1, buf.as_ptr(), buf.len(), arrival),
+                MdStatus::MdOk
+            );
+            assert_eq!(
+                md_audio_ingest_remote_packet(b.handle, 2, buf.as_ptr(), buf.len(), arrival),
+                MdStatus::MdOk
+            );
+        }
+        pkts.push(buf);
+    }
+
+    // 2. Render slot 1 through active playback + 2 empty blocks (triggers PLC > 0 while keeping consumed_pts_us).
+    let d_group = 5_000 + 30_000 + 4_000;
+    let mut out = vec![0.0f32; 240 * 2];
+    for step in 0..11i64 {
+        let dac = t0 + i64::from(d_group) + step * 5_000;
+        let _ = b.render(1, 240, dac, &mut out);
+        let _ = b.render(2, 240, dac, &mut out);
+    }
+
+    // 3. Inject an older-PTS packet (with a newer seq_num so AdaptiveAudioRx accepts it, while
+    //    SyncJitterPlayoutBuffer rejects it via Zero-Ratchet -> late_drops > 0 & remote_enqueue_rejects > 0!).
+    let mut late_pkt = pkts[0].clone();
+    late_pkt[12..16].copy_from_slice(&99u32.to_be_bytes()); // seq = 99 > 7
+    let late_now = t0 + 100_000;
+    b.set_time(late_now);
+    // SAFETY: Live handle and valid packet slice.
+    unsafe {
+        assert_eq!(
+            md_audio_ingest_remote_packet(b.handle, 1, late_pkt.as_ptr(), late_pkt.len(), late_now),
+            MdStatus::MdOk
+        );
+    }
+    let _ = b.render(1, 240, t0 + i64::from(d_group) + 11 * 5_000, &mut out);
+
+    // 4. Verify single-slot and u32::MAX aggregate telemetry!
+    let mut t1 = MdAudioEndpointTelemetry::default();
+    let mut tall = MdAudioEndpointTelemetry::default();
+    // SAFETY: Live handle and writable telemetry structs.
+    unsafe {
+        assert_eq!(
+            md_audio_read_endpoint_telemetry(b.handle, 1, &mut t1),
+            MdStatus::MdOk
+        );
+        assert_eq!(
+            md_audio_read_endpoint_telemetry(b.handle, u32::MAX, &mut tall),
+            MdStatus::MdOk
+        );
+    }
+    assert!(t1.rendered_frames > 0, "rendered_frames must be > 0");
+    assert!(t1.plc_frames > 0, "plc_frames must be > 0, got {}", t1.plc_frames);
+    assert!(t1.late_drops > 0, "late_drops must be > 0, got {}", t1.late_drops);
+    assert!(
+        t1.remote_enqueue_rejects > 0,
+        "remote_enqueue_rejects must be > 0"
+    );
+    assert!(t1.jitter_us > 0, "jitter_us must be > 0, got {}", t1.jitter_us);
+    assert!(t1.net_p99_us > 0, "net_p99_us must be > 0");
+    assert!(t1.rx_packets >= 8, "rx_packets must be >= 8");
+
+    assert!(tall.rendered_frames >= t1.rendered_frames * 2 - 240);
+    assert!(tall.plc_frames >= t1.plc_frames);
+    assert_eq!(tall.late_drops, t1.late_drops);
+    assert!(tall.jitter_us >= t1.jitter_us);
+    assert!(tall.rx_packets > t1.rx_packets);
+
+    // 5. Release slot 1 -> telemetry query for released slot returns error; slot 2 still readable.
+    // SAFETY: Live handle.
+    unsafe {
+        assert_eq!(md_audio_release_local_endpoint(b.handle, 1), MdStatus::MdOk);
+        assert_eq!(
+            md_audio_read_endpoint_telemetry(b.handle, 1, &mut t1),
+            MdStatus::MdErrInvalidArg
+        );
+        let mut t2 = MdAudioEndpointTelemetry::default();
+        assert_eq!(
+            md_audio_read_endpoint_telemetry(b.handle, 2, &mut t2),
+            MdStatus::MdOk
+        );
+        assert!(t2.rendered_frames > 0);
+    }
+
+    // 6. Re-register slot 1 with a new device global_id -> all counters, buffers, and rx_pipelines are clean!
+    let new_id = CString::new("ep-1-reassigned").unwrap();
+    let mut cap_ring: *const MdAudioCaptureRing = core::ptr::null();
+    let mut render_ctx: *const MdAudioRenderContext = core::ptr::null();
+    // SAFETY: Live handle, valid C string, and writable out pointers.
+    unsafe {
+        assert_eq!(
+            md_audio_register_local_endpoint(
+                b.handle,
+                1,
+                0,
+                48_000,
+                2,
+                15_000,
+                new_id.as_ptr(),
+                &mut cap_ring,
+                &mut render_ctx
+            ),
+            MdStatus::MdOk
+        );
+    }
+    let mut t1_clean = MdAudioEndpointTelemetry::default();
+    // SAFETY: Live handle and writable telemetry struct.
+    unsafe {
+        assert_eq!(
+            md_audio_read_endpoint_telemetry(b.handle, 1, &mut t1_clean),
+            MdStatus::MdOk
+        );
+    }
+    assert_eq!(t1_clean, MdAudioEndpointTelemetry::default());
+
+    // Rendering immediately after reuse emits pure silence (no stale buffered audio).
+    out.fill(1.0);
+    let r_clean = b.render(1, 240, t0 + 200_000, &mut out);
+    assert_eq!(r_clean.underrun_occurred, 0);
+    assert!(out.iter().all(|&s| s == 0.0));
+
+    // Old rx_pipelines was cleared, so re-ingesting seq=0 (earlier than old seq=99) succeeds!
+    // SAFETY: Live handle and valid packet slice.
+    unsafe {
+        assert_eq!(
+            md_audio_ingest_remote_packet(b.handle, 1, pkts[0].as_ptr(), pkts[0].len(), t0 + 205_000),
+            MdStatus::MdOk
+        );
+        assert_eq!(
+            md_audio_read_endpoint_telemetry(b.handle, 1, &mut t1_clean),
+            MdStatus::MdOk
+        );
+    }
+    assert_eq!(t1_clean.rx_packets, 1);
+    assert_eq!(t1_clean.plc_frames, 0);
+    assert_eq!(t1_clean.late_drops, 0);
+}
