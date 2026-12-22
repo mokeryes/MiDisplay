@@ -284,11 +284,13 @@ public:
         Denied = 2,
     };
     PhysicalTopology::ResolvedPhysicalTopology BuildResolvedPhysicalTopology() const;
+    std::optional<std::string> LastMergedTopologyGroupId() const { return m_lastMergedTopologyGroupId; }
     bool HandlePhysicalTopologyMerge(
         uint32_t suspectGroupId,
         std::string const& monitorKeyA,
         std::string const& monitorKeyB);
     bool HandlePhysicalTopologySplit(std::string const& monitorKey);
+    bool HandlePhysicalTopologySeparate(uint32_t suspectGroupId);
     bool HandlePhysicalTopologyWire(
         std::string const& monitorKey,
         std::string const& portId,
@@ -805,6 +807,7 @@ private:
     PeerProtocol::PeerLinkConfig m_peerConfig{};
     PeerProtocol::PhysicalTopologyConfig m_physicalTopology{};
     uint64_t m_lastReconciledTopologyRevision{ 0 };
+    std::optional<std::string> m_lastMergedTopologyGroupId;
     PeerLink::StateSnapshot m_peerState{};
     std::optional<PeerProtocol::PeerHostTopology> m_peerTopology;
     std::string m_lastPublishedPeerTopologySig;
