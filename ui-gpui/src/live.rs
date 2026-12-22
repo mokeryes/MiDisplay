@@ -765,7 +765,7 @@ fn resolve_topo_routes(
                     .to_owned(),
                 label: p.label.clone(),
                 active: p.active,
-                action: (!p.active || mon.needs_active_choice)
+                action: ((!p.active || mon.needs_active_choice) && p.can_activate)
                     .then_some(Device(Op::Setting(p.id, "layout.topo.activate", 1))),
             })
             .collect();
@@ -821,7 +821,7 @@ fn resolve_topo_brightness(
         && let Some(s) = local_screen
     {
         let light = l.light(s);
-        if light >= 0 && (mon.active_on_local || s.detail.smart) {
+        if light >= 0 && ((mon.active_on_local && !s.off) || (s.detail.smart && s.detail.connected)) {
             return panel::V27Brightness::Available {
                 slider_id: format!("lum-{}", mon.id),
                 value: light as u32,
@@ -2815,6 +2815,7 @@ mod tests {
         snap.displays[0].light = 72;
         snap.displays[1].light = 48;
         snap.displays[1].detail.smart = true;
+        snap.displays[1].detail.connected = true;
         snap.displays[2].light = 60;
         snap.displays[2].builtin = true;
         snap.displays[3].light = -1; // brightness unavailable
@@ -3349,5 +3350,78 @@ mod tests {
                 ("物理尺寸", "—".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn unpaired_smart_fallback_hides_brightness_when_off_host_or_soft_off_and_routes_respect_can_activate() {
+        let mut s_unpaired = snapshot(1).displays.pop().unwrap();
+        s_unpaired.key = 10;
+        s_unpaired.light = 70;
+        s_unpaired.off = false;
+        s_unpaired.detail.smart = true;
+        s_unpaired.detail.connected = false;
+
+        let mut s_paired = s_unpaired.clone();
+        s_paired.key = 11;
+        s_paired.detail.connected = true;
+
+        let mut snap = snapshot(1);
+        snap.displays = vec![s_unpaired.clone(), s_paired.clone()];
+        let mut state = State::default();
+        state.apply(snap);
+
+        // Unpaired smart monitor active locally -> Available
+        let mut mon = v27_topo_monitor(1, "Unpaired Smart");
+        mon.display_key = 10;
+        mon.active_on_local = true;
+        assert!(matches!(
+            super::resolve_topo_brightness(&state, &mon, state.screen(10), true),
+            crate::panel::V27Brightness::Available { value: 70, .. }
+        ));
+
+        // Unpaired smart monitor off-host -> Unavailable (local Gamma/Alpha cannot dim peer signal)
+        mon.active_on_local = false;
+        assert_eq!(
+            super::resolve_topo_brightness(&state, &mon, state.screen(10), true),
+            crate::panel::V27Brightness::Unavailable
+        );
+
+        // Unpaired smart monitor soft-off -> Unavailable
+        let mut s_soft_off = s_unpaired.clone();
+        s_soft_off.off = true;
+        mon.active_on_local = true;
+        assert_eq!(
+            super::resolve_topo_brightness(&state, &mon, Some(&s_soft_off), true),
+            crate::panel::V27Brightness::Unavailable
+        );
+
+        // Paired smart monitor (detail.connected == true) off-host -> still Available via BLE/ADB
+        mon.display_key = 11;
+        mon.active_on_local = false;
+        assert!(matches!(
+            super::resolve_topo_brightness(&state, &mon, state.screen(11), true),
+            crate::panel::V27Brightness::Available { value: 70, .. }
+        ));
+
+        // resolve_topo_routes respects TopoPort.can_activate
+        let topo = super::topology::Topology {
+            monitors: vec![],
+            hosts: v27_hosts(),
+            suspect_count: 0,
+            undo_merge_id: 0,
+        };
+        let mut p0 = v27_topo_port(201, 0, "DP", true);
+        p0.can_activate = true;
+        let mut p1 = v27_topo_port(202, 1, "USB-C", false);
+        p1.can_activate = false;
+        mon.ports = vec![p0, p1];
+        match super::resolve_topo_routes(&mon, &topo, None, None) {
+            crate::panel::V27Routes::Switch(items) => {
+                assert_eq!(items.len(), 2);
+                assert!(items[0].action.is_none());
+                assert!(items[1].action.is_none());
+            }
+            other => panic!("expected Switch, got {other:?}"),
+        }
     }
 }

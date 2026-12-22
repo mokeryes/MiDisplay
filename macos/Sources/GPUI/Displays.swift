@@ -253,7 +253,7 @@ import Combine
       case .smartMonitor: channel = "智能背光"
       }
       if ext.hasProbedOnce && !off { light = min(100, max(0, Int(ext.brightness.rounded()))) }
-      if ext.controlTier == .hardwareDdc && ext.capabilities.supportsInputSwitch {
+      if !d.isSmartMonitor && ext.controlTier == .hardwareDdc && ext.capabilities.supportsInputSwitch {
         input = ext.currentInputSpec.map(code) ?? 0
         let peer = state.peerLink.peerMatch(forDisplayKey: ext.displayKey)
         writable = d.isActive || peer != nil
@@ -343,7 +343,9 @@ import Combine
       peerHandles = peerHandles.filter { peerKeys.contains($0.key) }
     }
     let audio = audioSnapshot()
-    let layout = arrangement(localDisplayKeys: localDisplayKeys)
+    let localDisplayNames = Dictionary(uniqueKeysWithValues: rows.map { ($0.key, $0.name) })
+    let layout = arrangement(
+      localDisplayKeys: localDisplayKeys, localDisplayNames: localDisplayNames)
     if layout.active && lastLayout?.active != true {
       send(7)
       send(8)

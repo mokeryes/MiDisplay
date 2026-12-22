@@ -345,7 +345,7 @@ inline std::optional<SnapshotBuildInput> BuildFromTraySnapshot(
         const int rawLight = selected ? s.backlight : -1;
         const int rawInput = selected ? s.source : -1;
 #endif
-        dto.light = tab.online ? std::clamp(rawLight, -1, 100) : -1;
+        dto.light = (tab.online && (smart || !dto.off)) ? std::clamp(rawLight, -1, 100) : -1;
         dto.input = smart ? static_cast<uint32_t>((std::max)(0, rawInput)) : 0u;
 
         bool matchedPhysicalIsSmart = false;

@@ -1341,6 +1341,7 @@ void TestUnpairedSmartMonitorSoftwareFallback()
     const auto& d2 = adapted->displays[2];
     assert(!d2.isSmart);
     assert(d2.off);
+    assert(d2.light == -1);
     assert(d2.channel == "软件亮度 · 遮罩");
     assert(d2.detail.smart);
     assert(!d2.detail.ddc);

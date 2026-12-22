@@ -881,6 +881,7 @@ final class AppState: ObservableObject {
         Config.onboardingCompleted = true
         persistMonitors()
         syncExternalDisplayControllers()
+        syncPeerLinkTopology()
         evaluateOffHostDisconnect()
         objectWillChange.send()
     }
@@ -1349,7 +1350,8 @@ final class AppState: ObservableObject {
             bindings.append(PeerSmartMonitorBinding(
                 displayId: displayId,
                 smartMonitorId: smartMonitorId,
-                isVisiblyOnOtherHost: isVisiblyOnOtherHost
+                isVisiblyOnOtherHost: isVisiblyOnOtherHost,
+                displayName: controller.profile.displayName
             ))
         }
         return bindings
@@ -3901,8 +3903,11 @@ final class AppState: ObservableObject {
         }
 
         clearConflictingLinkedDisplay(display.id, excluding: nil)
+        let preservedCustomName = externalController(forDisplayId: display.id)?
+            .settings.customName
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         var profile = MonitorProfile(
-            name: "",
+            name: preservedCustomName,
             bluetooth: BluetoothConfig(enabled: false),
             adb: AdbConfig(enabled: false),
             linkedDisplayId: display.id,

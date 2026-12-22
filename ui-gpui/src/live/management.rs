@@ -8,7 +8,7 @@ pub(super) struct Detail {
     #[serde(default)]
     pub(super) tools: tools::Tools,
     pub(super) ddc: bool,
-    connected: bool,
+    pub(super) connected: bool,
     pub status: String,
     picture: i32,
     hdr: bool,

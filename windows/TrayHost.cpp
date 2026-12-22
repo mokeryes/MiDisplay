@@ -4465,6 +4465,17 @@ namespace
                 md.suspectHint = m.suspectHint;
                 md.hz = m.hz;
                 md.displayKey = resolveDisplayKey(m);
+                if (md.displayKey > 0u)
+                {
+                    for (auto const& d : boundDisplays)
+                    {
+                        if (d.key == md.displayKey && !d.dto.name.empty())
+                        {
+                            md.name = d.dto.name;
+                            break;
+                        }
+                    }
+                }
                 md.off = m.off;
                 md.offline = m.offline;
                 md.activeOnLocal = m.activeOnLocal;
