@@ -227,7 +227,17 @@ inline std::optional<SnapshotBuildInput> BuildFromTraySnapshot(
     out.physicalDisplayCount = s.physicalDisplayCount;
 
     const int totalCount = s.monitorCount + (s.hasBuiltinDisplay ? 1 : 0);
-    out.displays.reserve(static_cast<size_t>(totalCount));
+    out.displays.reserve(static_cast<size_t>(totalCount + s.physicalDisplayCount));
+
+    std::vector<const wchar_t*> seenStableKeys;
+    seenStableKeys.reserve(static_cast<size_t>(s.monitorCount + s.physicalDisplayCount));
+    for (int i = 0; i < s.monitorCount; ++i)
+    {
+        if (s.monitors[i].stableKey[0] != L'\0')
+        {
+            seenStableKeys.push_back(s.monitors[i].stableKey);
+        }
+    }
 
     for (int i = 0; i < totalCount; ++i)
     {
@@ -434,6 +444,75 @@ inline std::optional<SnapshotBuildInput> BuildFromTraySnapshot(
             {
                 dto.detail.contrast = std::clamp(s.selectedContrast, 0, 100);
             }
+        }
+
+        out.displays.push_back(std::move(dto));
+    }
+
+    // Surface physical displays not yet bound to any s.monitors[] profile (e.g. unpaired smart monitors on fresh install).
+    for (int j = 0; j < s.physicalDisplayCount; ++j)
+    {
+        const auto& pd = s.physicalDisplays[j];
+        if (pd.stableKey[0] == L'\0' || pd.isBuiltin)
+        {
+            continue;
+        }
+        bool alreadySeen = false;
+        for (const wchar_t* key : seenStableKeys)
+        {
+            if (detail::WidePrefixEquals(key, pd.stableKey, 96u))
+            {
+                alreadySeen = true;
+                break;
+            }
+        }
+        if (alreadySeen)
+        {
+            continue;
+        }
+        seenStableKeys.push_back(pd.stableKey);
+
+        DisplayDto dto{};
+        dto.slotIndex = -1;
+        dto.builtin = false;
+        dto.stableId = "phys:" + WideToUtf8(pd.stableKey);
+        dto.name = WideToUtf8(pd.title);
+        if (dto.name.empty())
+        {
+            dto.name = "外接显示器";
+        }
+        dto.width = static_cast<uint32_t>((std::max)(0L, pd.bounds.right - pd.bounds.left));
+        dto.height = static_cast<uint32_t>((std::max)(0L, pd.bounds.bottom - pd.bounds.top));
+        dto.mmW = static_cast<uint32_t>((std::max)(0, static_cast<int>(pd.orientedWidthMm)));
+        dto.mmH = static_cast<uint32_t>((std::max)(0, static_cast<int>(pd.orientedHeightMm)));
+        dto.light = -1;
+        dto.input = 0u;
+        dto.off = pd.isSoftDisconnected;
+        dto.canOff = (s.physicalDisplayCount >= 2);
+        dto.writable = false;
+        dto.online = false;
+        dto.isSmart = pd.isSmartMonitor;
+        dto.supportsDdcInput = false;
+        dto.channel = pd.isSmartMonitor ? "智能背光 · 未配对" : "外接显示器";
+
+        dto.detail.kind = "display";
+        dto.detail.main = pd.isPrimary;
+        dto.detail.smart = pd.isSmartMonitor;
+        dto.detail.ddc = !pd.isSmartMonitor;
+        dto.detail.connected = false;
+        dto.detail.hdr = pd.isHdrActive;
+        dto.detail.sync = s.syncInputSwitch;
+        dto.detail.multi = (s.monitorCount >= 2);
+        dto.detail.swap = s.canSwapDisplayBindings;
+        dto.detail.hasTools = true;
+        dto.detail.status = pd.isSmartMonitor ? "未配对 · 请连接蓝牙或无线 ADB" : "未就绪";
+        if (pd.manualDiagonalInches >= 5.0 && pd.manualDiagonalInches <= 200.0)
+        {
+            dto.detail.tools.inches = detail::FormatTenths(pd.manualDiagonalInches);
+        }
+        if (!pd.isSmartMonitor)
+        {
+            dto.detail.tools.alpha = pd.forceAlphaOverlay;
         }
 
         out.displays.push_back(std::move(dto));
@@ -814,7 +893,7 @@ private:
         {
             const auto* target = FindByKey(cmd.key);
             if (!target) return { "denied", reqId };
-            if (target->dto.builtin || !detail::IsPhysicalDisplay(target->dto))
+            if (target->dto.builtin || target->dto.slotIndex < 0 || !detail::IsPhysicalDisplay(target->dto))
             {
                 return { "ok", reqId };
             }
@@ -887,6 +966,10 @@ private:
                 {
                     return { "denied", reqId };
                 }
+            }
+            if (target->dto.slotIndex < 0)
+            {
+                return DispatchDisplayManagement(target, cmd, backend);
             }
             return { backend.SetDisplayPower(target->dto.slotIndex, wantOn) ? "ok" : "denied", reqId };
         }
