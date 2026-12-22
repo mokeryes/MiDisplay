@@ -1077,6 +1077,74 @@ void TestAllThirteenAudioCommands()
     assert(ctrl.HandleCommand(MakeAudioCmd("audio.disconnect", hpId, 0u), backend) == "ok");
 }
 
+void TestPageTwoOutputRouteAndEnableUpdateFocusNoSnapback()
+{
+    StableIdTable ids;
+    AudioController ctrl;
+    MockAudioBackend backend;
+
+    AudioHostSnapshot snap = MakeBaseSnapshot();
+    // Append 4 more outputs so indices 4 and 5 reside on page 2 (4 outputs per page).
+    for (int i = 0; i < 4; ++i)
+    {
+        AudioOutputInput extra{};
+        extra.globalId = "out-p2-" + std::to_string(i);
+        extra.displayName = "Page2 Output " + std::to_string(i);
+        extra.kind = "displaySpeaker";
+        extra.online = true;
+        extra.volume = 60u;
+        extra.muted = false;
+        extra.focused = false;
+        extra.hostShortName = "Win";
+        snap.outputs.push_back(extra);
+    }
+
+    auto applyFocusToSnapshot = [&snap](std::string const& focusedGlobalId) {
+        for (auto& out : snap.outputs)
+        {
+            out.focused = (out.globalId == focusedGlobalId);
+        }
+    };
+
+    auto dto = ctrl.BuildState(snap, ids);
+    assert(dto.outputs.size() == 6u);
+    assert(dto.outputs[0].active);
+    assert(!dto.outputs[4].active);
+    assert(!dto.outputs[5].active);
+
+    uint32_t const winId = dto.hosts[kWindowsHostIndex]->id;
+    uint32_t const macId = dto.hosts[kMacHostIndex]->id;
+    uint32_t const page2Out0Id = dto.outputs[4].id;
+    uint32_t const page2Out1Id = dto.outputs[5].id;
+
+    // 1. audio.route on page-2 output must focus that output so rebuilt snapshot keeps page 2 active.
+    backend.focusedOutput.clear();
+    assert(ctrl.HandleCommand(MakeAudioCmd("audio.route", page2Out0Id, winId), backend) == "ok");
+    assert(backend.lastRouteOutput == "out-p2-2");
+    assert(backend.focusedOutput == "out-p2-2");
+    applyFocusToSnapshot(backend.focusedOutput);
+    auto dtoAfterRoute = ctrl.BuildState(snap, ids);
+    assert(!dtoAfterRoute.outputs[0].active);
+    assert(dtoAfterRoute.outputs[4].active);
+
+    // 2. audio.enable on another page-2 output must also focus that output.
+    backend.focusedOutput.clear();
+    assert(ctrl.HandleCommand(MakeAudioCmd("audio.enable", page2Out1Id, macId), backend) == "ok");
+    assert(backend.lastRouteOutput == "out-p2-3");
+    assert(backend.focusedOutput == "out-p2-3");
+    applyFocusToSnapshot(backend.focusedOutput);
+    auto dtoAfterEnable = ctrl.BuildState(snap, ids);
+    assert(!dtoAfterEnable.outputs[4].active);
+    assert(dtoAfterEnable.outputs[5].active);
+
+    // 3. Failed route toggle must not spuriously invoke FocusOutput.
+    backend.focusedOutput.clear();
+    backend.failOp = "ToggleOutputHostRoute";
+    assert(ctrl.HandleCommand(MakeAudioCmd("audio.route", page2Out0Id, winId), backend) == "denied");
+    assert(backend.focusedOutput.empty());
+    backend.failOp.clear();
+}
+
 } // namespace
 
 int main()
@@ -1085,6 +1153,7 @@ int main()
     TestMaxCapacityDeduplicationAndUtf8Truncation();
     TestRouterModesTapAndSyncTelemetry();
     TestAllThirteenAudioCommands();
-    std::printf("test_wave3_audio: all 4 suites passed\n");
+    TestPageTwoOutputRouteAndEnableUpdateFocusNoSnapback();
+    std::printf("test_wave3_audio: all 5 suites passed\n");
     return 0;
 }

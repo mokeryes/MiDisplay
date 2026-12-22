@@ -2489,6 +2489,174 @@ namespace
                 macHpOnly, catalog, onlineHosts, "win", "mac", true, true, true));
         }
     }
+
+    // 39. PureSoftwareDigital 直通旁路、同名外接多屏极简后缀、WASAPI QPC 捕获时间戳与 Rust 槽位释放/遥测
+    void TestDirectBypassPureSoftwareDuplicateDisplaysQpcAndRustTelemetry()
+    {
+        // 1. ShouldUseDirectHardwareBypass: PureSoftwareDigital 音量 < 100 必须返回 false，== 100 返回 true
+        std::vector<std::string> const defaultOnly = { "win::def-display" };
+        EXPECT_TRUE(!AudioMixer::StateReducer::ShouldUseDirectHardwareBypass(
+            false, false, defaultOnly, "win::def-display", 100, false,
+            AudioMixer::OutputGainControlMode::PureSoftwareDigital, 99));
+        EXPECT_TRUE(!AudioMixer::StateReducer::ShouldUseDirectHardwareBypass(
+            false, false, defaultOnly, "win::def-display", 100, false,
+            AudioMixer::OutputGainControlMode::PureSoftwareDigital, 50));
+        EXPECT_TRUE(AudioMixer::StateReducer::ShouldUseDirectHardwareBypass(
+            false, false, defaultOnly, "win::def-display", 100, false,
+            AudioMixer::OutputGainControlMode::PureSoftwareDigital, 100));
+        // 硬件可调端点在输出音量 < 100 时仍允许满幅直通
+        EXPECT_TRUE(AudioMixer::StateReducer::ShouldUseDirectHardwareBypass(
+            false, false, defaultOnly, "win::def-display", 100, false,
+            AudioMixer::OutputGainControlMode::OsEndpointHardware, 45));
+
+        auto hasEmojiByte = [](std::string const& s) noexcept -> bool {
+            for (unsigned char c : s)
+            {
+                if (c >= 0xF0u) return true; // 4-byte UTF-8 (Emoji plane)
+            }
+            return false;
+        };
+
+        // 2A. BindDisplaySpeakersInPlace: 两台同名外接屏（接口不同 HDMI vs DP）-> 附加简洁接口后缀，无 Emoji
+        {
+            AudioMixer::AudioEndpointDescriptor d1{};
+            d1.globalId = "win::wasapi-hdmi";
+            d1.hostId = "win";
+            d1.platformUid = "wasapi-hdmi";
+            d1.displayName = "Redmi G Pro 27U (HDMI Audio)";
+            d1.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+
+            AudioMixer::AudioEndpointDescriptor d2{};
+            d2.globalId = "win::wasapi-dp";
+            d2.hostId = "win";
+            d2.platformUid = "wasapi-dp";
+            d2.displayName = "Redmi G Pro 27U (DisplayPort Audio)";
+            d2.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+
+            std::vector<AudioMixer::AudioEndpointDescriptor> outs = { d1, d2 };
+            std::vector<AudioMixer::OnlineDisplaySpeakerTarget> displays = {
+                { "XMI-1", "Redmi G Pro 27U", true, false, true },
+                { "XMI-2", "Redmi G Pro 27U", true, false, true },
+            };
+            EXPECT_EQ(AudioMixer::BindDisplaySpeakersInPlace(outs, displays), 2u);
+            EXPECT_TRUE(outs[0].displayName != outs[1].displayName);
+            EXPECT_EQ(outs[0].displayName, "Redmi G Pro 27U (HDMI)");
+            EXPECT_EQ(outs[1].displayName, "Redmi G Pro 27U (DP)");
+            EXPECT_TRUE(!hasEmojiByte(outs[0].displayName));
+            EXPECT_TRUE(!hasEmojiByte(outs[1].displayName));
+        }
+
+        // 2B. BindDisplaySpeakersInPlace: 两台同名外接屏（无区分接口信息）-> 附加稳定序号 #1 / #2，无 Emoji
+        {
+            AudioMixer::AudioEndpointDescriptor d1{};
+            d1.globalId = "win::mon-b";
+            d1.hostId = "win";
+            d1.platformUid = "mon-b";
+            d1.displayName = "Studio Monitor (NVIDIA High Definition Audio)";
+            d1.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+
+            AudioMixer::AudioEndpointDescriptor d2{};
+            d2.globalId = "win::mon-a";
+            d2.hostId = "win";
+            d2.platformUid = "mon-a";
+            d2.displayName = "Studio Monitor (AMD High Definition Audio)";
+            d2.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+
+            std::vector<AudioMixer::AudioEndpointDescriptor> outs = { d1, d2 };
+            std::vector<AudioMixer::OnlineDisplaySpeakerTarget> displays = {
+                { "MON-2", "Studio Monitor", false, true, true },
+                { "MON-1", "Studio Monitor", false, true, true },
+            };
+            EXPECT_EQ(AudioMixer::BindDisplaySpeakersInPlace(outs, displays), 2u);
+            EXPECT_TRUE(outs[0].displayName != outs[1].displayName);
+            EXPECT_EQ(outs[1].displayName, "Studio Monitor #1");
+            EXPECT_EQ(outs[0].displayName, "Studio Monitor #2");
+            EXPECT_TRUE(!hasEmojiByte(outs[0].displayName));
+            EXPECT_TRUE(!hasEmojiByte(outs[1].displayName));
+        }
+
+        // 3. WASAPI 硬件 QPC 捕获时间戳换算、500ms 异常窗口兜底与双包单调推进
+        {
+            // 正常 100ns QPC 在 500ms 窗口内 -> 采用硬件 QPC
+            int64_t const ts1 = AudioMixer::ResolveWasapiCaptureMonoUs(
+                100000000ULL, /*fallbackNowUs=*/10005000LL, /*lastCaptureMonoUs=*/0LL, 480u, 48000u);
+            EXPECT_EQ(ts1, 10000000LL);
+
+            // 连续下一包硬件 QPC 正常推进 10ms
+            int64_t const ts2 = AudioMixer::ResolveWasapiCaptureMonoUs(
+                100100000ULL, 10015000LL, ts1, 480u, 48000u);
+            EXPECT_EQ(ts2, 10010000LL);
+
+            // 同一次循环连续排空双包打相同 QPC -> 强制严格单调推进 +10ms
+            int64_t const tsDup = AudioMixer::ResolveWasapiCaptureMonoUs(
+                100100000ULL, 10015000LL, ts2, 480u, 48000u);
+            EXPECT_EQ(tsDup, ts2 + 10000LL);
+
+            // 越界异常 QPC（偏离 fallback > 500ms）且无历史基准 -> 回落 fallbackNowUs
+            int64_t const tsOutOfWindow = AudioMixer::ResolveWasapiCaptureMonoUs(
+                999000000000ULL, 20000000LL, 0LL, 480u, 48000u);
+            EXPECT_EQ(tsOutOfWindow, 20000000LL);
+
+            // qpcPos100ns == 0 连续双包在相同 fallbackNowUs 排空 -> 严格单调递增不撞车
+            int64_t const tsZero1 = AudioMixer::ResolveWasapiCaptureMonoUs(
+                0ULL, 30000000LL, 0LL, 240u, 48000u);
+            int64_t const tsZero2 = AudioMixer::ResolveWasapiCaptureMonoUs(
+                0ULL, 30000000LL, tsZero1, 240u, 48000u);
+            EXPECT_EQ(tsZero1, 30000000LL);
+            EXPECT_EQ(tsZero2, 30005000LL);
+        }
+
+        // 4. RustAudioSyncBridge::ReleaseLocalEndpoint & ReadEndpointTelemetry（含 UINT32_MAX 汇总与未初始化守卫）
+        {
+            AudioMixer::RustAudioSyncBridge uninitBridge;
+            MdAudioEndpointTelemetry tel{};
+            EXPECT_EQ(uninitBridge.ReleaseLocalEndpoint(2u), MD_ERR_NOT_INITIALIZED);
+            EXPECT_EQ(uninitBridge.ReadEndpointTelemetry(UINT32_MAX, tel), MD_ERR_NOT_INITIALIZED);
+
+            AudioMixer::RustAudioSyncBridge bridge;
+            EXPECT_EQ(bridge.Create("11111111-2222-3333-4444-555555555555", "WinTest", "windows"), MD_OK);
+            const MdAudioRenderContext* renderCtx = nullptr;
+            EXPECT_EQ(bridge.RegisterLocalEndpoint(
+                2u, false, 48000u, 2u, 10000u, "win::spk-test", nullptr, &renderCtx), MD_OK);
+            EXPECT_TRUE(renderCtx != nullptr);
+
+            // 渲染 240 帧后读取单槽与全活跃端点汇总遥测
+            std::vector<float> renderOut(240u * 2u, 0.0f);
+            MdRenderResult const rr = AudioMixer::RustAudioSyncBridge::RenderMixRt(
+                renderCtx, 2u, renderOut.data(), 240u, AudioMixer::NowHostMonoUs() + 10000LL);
+            EXPECT_EQ(rr.frames_written, 240u);
+
+            MdAudioEndpointTelemetry slotTel{};
+            EXPECT_EQ(bridge.ReadEndpointTelemetry(2u, slotTel), MD_OK);
+            EXPECT_TRUE(slotTel.rendered_frames >= 240u);
+
+            MdAudioEndpointTelemetry aggTel{};
+            EXPECT_EQ(bridge.ReadEndpointTelemetry(UINT32_MAX, aggTel), MD_OK);
+            EXPECT_TRUE(aggTel.rendered_frames >= 240u);
+
+            // 释放端点槽位后重注册同一槽位应成功且无旧遥测残余
+            EXPECT_EQ(bridge.ReleaseLocalEndpoint(2u), MD_OK);
+            const MdAudioRenderContext* renderCtx2 = nullptr;
+            EXPECT_EQ(bridge.RegisterLocalEndpoint(
+                2u, false, 48000u, 2u, 12000u, "win::spk-reused", nullptr, &renderCtx2), MD_OK);
+            EXPECT_TRUE(renderCtx2 != nullptr);
+            MdAudioEndpointTelemetry freshTel{};
+            EXPECT_EQ(bridge.ReadEndpointTelemetry(2u, freshTel), MD_OK);
+            EXPECT_EQ(freshTel.rendered_frames, 0u);
+        }
+
+        // 5. AudioTelemetrySnapshot::lateDrops 在 30s 遥测心跳中完整透传
+        {
+            AudioMixer::AudioTelemetryHeartbeatFormatter formatter;
+            AudioMixer::AudioTelemetrySnapshot snap{};
+            snap.isDirectBypass = true;
+            snap.activeRenderSlots = 0u;
+            snap.lateDrops = 7u;
+            auto const line = formatter.FormatIfActive(snap);
+            EXPECT_TRUE(line.has_value());
+            EXPECT_TRUE(line->find("lateDrop=7") != std::string::npos);
+        }
+    }
 } // namespace
 
 int main()
@@ -2533,6 +2701,7 @@ int main()
     RunTest("MediaClockMapping", TestMediaClockMapping);
     RunTest("AudioSessionHelloAntiLossAndSelfHealPolicy", TestAudioSessionHelloAntiLossAndSelfHealPolicy);
     RunTest("RemoteSystemAudioSubscriptionPolicyAndIdleGuard", TestRemoteSystemAudioSubscriptionPolicyAndIdleGuard);
+    RunTest("DirectBypassPureSoftwareDuplicateDisplaysQpcAndRustTelemetry", TestDirectBypassPureSoftwareDuplicateDisplaysQpcAndRustTelemetry);
 
     std::cout << "Summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;

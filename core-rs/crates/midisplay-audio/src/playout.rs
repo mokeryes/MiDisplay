@@ -6,7 +6,9 @@
 #![forbid(unsafe_code)]
 
 use crate::asrc::{AsrcControlAction, AsrcInterpolationMode, PiAsrcV2Resampler};
-use crate::codec::{flush_denormal, SAMPLE_RATE_HZ, SYNC_FLAG_STEP_CROSSFADE};
+use crate::codec::{
+    flush_denormal, SAMPLE_RATE_HZ, SYNC_FLAG_CLOCK_JUMP, SYNC_FLAG_STEP_CROSSFADE,
+};
 use crate::sync_fsm::{EqualPowerCrossfade, PHASE_SNAP_CROSSFADE_FRAMES_5MS};
 use core::f32::consts::FRAC_PI_2;
 use midisplay_clock::{ClockSnapshot, UnifiedTimestampUs};
@@ -521,6 +523,186 @@ pub enum EnqueueOutcome {
     InvalidPacket,
 }
 
+/// Phase-aligned waveform-extrapolating PLC state with exponential decay (zero heap).
+struct PlcState {
+    history: [[f32; 2]; PLC_MEMORY_FRAMES],
+    write_pos: usize,
+    filled: usize,
+    /// Current read position expressed as frames-ago (`0` = newest written frame).
+    pos_ago: usize,
+    /// Matched pitch period length for forward looping (`>= 1`).
+    loop_len: usize,
+    /// When no close pitch period fits in `PLC_MEMORY_FRAMES`, smoothly ping-pong backwards
+    /// from the most recent sample so the first PLC frame is C0-continuous with normal PCM.
+    ping_pong: bool,
+    going_back: bool,
+    decay_gain: f32,
+    in_plc: bool,
+}
+
+impl PlcState {
+    fn new() -> Self {
+        Self {
+            history: [[0.0; 2]; PLC_MEMORY_FRAMES],
+            write_pos: 0,
+            filled: 0,
+            pos_ago: 0,
+            loop_len: 1,
+            ping_pong: false,
+            going_back: true,
+            decay_gain: 1.0,
+            in_plc: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.history = [[0.0; 2]; PLC_MEMORY_FRAMES];
+        self.write_pos = 0;
+        self.filled = 0;
+        self.pos_ago = 0;
+        self.loop_len = 1;
+        self.ping_pong = false;
+        self.going_back = true;
+        self.decay_gain = 1.0;
+        self.in_plc = false;
+    }
+
+    #[inline]
+    fn reset_active(&mut self) {
+        self.in_plc = false;
+        self.decay_gain = 1.0;
+    }
+
+    #[inline]
+    fn has_history(&self) -> bool {
+        self.filled > 0
+    }
+
+    #[inline]
+    fn is_faded_out(&self) -> bool {
+        self.filled == 0 || self.decay_gain < 1e-5
+    }
+
+    #[inline]
+    fn idx_ago(&self, k: usize) -> usize {
+        (self.write_pos + PLC_MEMORY_FRAMES - 1 - k) % PLC_MEMORY_FRAMES
+    }
+
+    #[inline]
+    fn record_frame(&mut self, frame: [f32; 2]) {
+        self.history[self.write_pos] = frame;
+        self.write_pos = (self.write_pos + 1) % PLC_MEMORY_FRAMES;
+        if self.filled < PLC_MEMORY_FRAMES {
+            self.filled += 1;
+        }
+        self.in_plc = false;
+        self.decay_gain = 1.0;
+    }
+
+    /// Aligns PLC read cursor on entry from normal playback to avoid phase-step clicks.
+    fn enter_plc(&mut self) {
+        self.in_plc = true;
+        self.decay_gain = 1.0;
+        if self.filled == 0 {
+            self.pos_ago = 0;
+            self.loop_len = 1;
+            self.ping_pong = false;
+            return;
+        }
+        if self.filled < 18 {
+            self.pos_ago = 0;
+            self.ping_pong = true;
+            self.going_back = true;
+            return;
+        }
+
+        let last = self.history[self.idx_ago(0)];
+        let prev = self.history[self.idx_ago(1)];
+        let slope = [last[0] - prev[0], last[1] - prev[1]];
+        let expected_next = [last[0] + slope[0], last[1] + slope[1]];
+
+        let mut best_k: Option<usize> = None;
+        let mut best_cost = f32::INFINITY;
+        // Search lags k in [16, filled - 1) for a sample matching both value and slope.
+        for k in 16..(self.filled - 1) {
+            let cur = self.history[self.idx_ago(k)];
+            let cur_prev = self.history[self.idx_ago(k + 1)];
+            let cur_slope = [cur[0] - cur_prev[0], cur[1] - cur_prev[1]];
+            let val_err = (cur[0] - last[0]).abs() + (cur[1] - last[1]).abs();
+            let slope_err = (cur_slope[0] - slope[0]).abs() + (cur_slope[1] - slope[1]).abs();
+            let cost = val_err + 2.0 * slope_err;
+            if cost < best_cost {
+                best_cost = cost;
+                best_k = Some(k);
+            }
+        }
+
+        if let Some(k) = best_k {
+            let cand_first = self.history[self.idx_ago(k - 1)];
+            let jump = (cand_first[0] - expected_next[0])
+                .abs()
+                .max((cand_first[1] - expected_next[1]).abs());
+            if best_cost < 0.15 && jump < 0.05 {
+                self.pos_ago = k - 1;
+                self.loop_len = k;
+                self.ping_pong = false;
+                return;
+            }
+        }
+
+        // Low-frequency / non-periodic fallback: mirror backwards starting at the newest frame
+        // so the very first PLC frame has zero amplitude step from the last normal frame.
+        self.pos_ago = 0;
+        self.ping_pong = true;
+        self.going_back = true;
+    }
+
+    #[inline]
+    fn next_frame_raw(&mut self) -> [f32; 2] {
+        if !self.in_plc {
+            self.enter_plc();
+        }
+        if self.filled == 0 || self.decay_gain < 1e-5 {
+            return [0.0, 0.0];
+        }
+        let base = self.history[self.idx_ago(self.pos_ago)];
+        if self.ping_pong {
+            if self.going_back {
+                if self.pos_ago + 1 < self.filled {
+                    self.pos_ago += 1;
+                } else {
+                    self.going_back = false;
+                    self.pos_ago = self.pos_ago.saturating_sub(1);
+                }
+            } else if self.pos_ago > 0 {
+                self.pos_ago -= 1;
+            } else {
+                self.going_back = true;
+                if self.filled > 1 {
+                    self.pos_ago = 1;
+                }
+            }
+        } else if self.pos_ago == 0 {
+            self.pos_ago = self.loop_len.saturating_sub(1);
+        } else {
+            self.pos_ago -= 1;
+        }
+        // ~10 ms smooth exponential decay (0.994^480 ≈ 0.055) prevents hard-zero click.
+        let out = [
+            flush_denormal(base[0] * self.decay_gain),
+            flush_denormal(base[1] * self.decay_gain),
+        ];
+        self.decay_gain = flush_denormal(self.decay_gain * 0.994);
+        out
+    }
+
+    #[inline]
+    fn next_frame(&mut self, plc_counter: &mut u64) -> [f32; 2] {
+        *plc_counter = plc_counter.saturating_add(1);
+        self.next_frame_raw()
+    }
+}
+
 /// Pre-allocated, RT-safe, PTS-ordered jitter & playout buffer with Zero-Ratchet
 /// late-packet drop, `PrimingUntilPts` gate, waveform-extrapolating PLC, and `PiAsrcV2`.
 pub struct SyncJitterPlayoutBuffer {
@@ -537,18 +719,19 @@ pub struct SyncJitterPlayoutBuffer {
     primed: bool,
     /// Intentional remote DTX silence flag (suppresses false underrun counting & disarms prime when drained).
     dtx_sleeping: bool,
-    /// Solo mode minimum priming frames (e.g. `384` = 8 ms wired, `864` = 18 ms Wi-Fi).
+    /// Consecutive empty render blocks while primed (auto-disarms priming after `> 5` blocks).
+    consecutive_empty_blocks: u32,
+    /// Solo mode minimum priming frames (default `960` = 20 ms wired @ 48 kHz, `1536` = 32 ms Wi-Fi).
     solo_target_frames: usize,
     /// Virtual consumed unified acoustic PTS cursor for Zero-Ratchet late drops.
     consumed_pts_us: Option<i64>,
     last_sync_epoch: u16,
+    last_enqueued_sync_epoch: Option<u16>,
+    last_is_sync_mode: Option<bool>,
     resampler: PiAsrcV2Resampler,
     step_crossfade: EqualPowerCrossfade,
-    /// Last valid stereo tail stored for smooth PLC concealment.
-    plc_history: [[f32; 2]; PLC_MEMORY_FRAMES],
-    plc_history_valid: usize,
-    plc_read_cursor: usize,
-    plc_decay_gain: f32,
+    /// Phase-aligned PLC history & concealment state.
+    plc: PlcState,
     last_phase_error_us: i32,
     stats: PlayoutBufferStats,
 }
@@ -562,27 +745,29 @@ impl SyncJitterPlayoutBuffer {
         interpolation: AsrcInterpolationMode,
     ) -> Self {
         let ch = channels.clamp(1, 2);
+        let sr = sample_rate_hz.max(8_000);
         let slots = pool_slots.max(8);
         let pool = vec![JitterPacketSlot::default(); slots].into_boxed_slice();
         let order = vec![0usize; slots].into_boxed_slice();
+        let default_solo_target_frames = (((20.0_f32 * 1e-3) * (sr as f32)).round() as usize).max(96);
         Self {
             channels: ch,
-            sample_rate_hz: sample_rate_hz.max(8_000),
+            sample_rate_hz: sr,
             pool,
             order,
             count: 0,
             head_frame_offset: 0,
             primed: false,
             dtx_sleeping: false,
-            solo_target_frames: 384, // 8 ms @ 48 kHz wired default
+            consecutive_empty_blocks: 0,
+            solo_target_frames: default_solo_target_frames,
             consumed_pts_us: None,
             last_sync_epoch: 0,
-            resampler: PiAsrcV2Resampler::new(ch, sample_rate_hz, interpolation),
+            last_enqueued_sync_epoch: None,
+            last_is_sync_mode: None,
+            resampler: PiAsrcV2Resampler::new(ch, sr, interpolation),
             step_crossfade: EqualPowerCrossfade::new(),
-            plc_history: [[0.0; 2]; PLC_MEMORY_FRAMES],
-            plc_history_valid: 0,
-            plc_read_cursor: 0,
-            plc_decay_gain: 1.0,
+            plc: PlcState::new(),
             last_phase_error_us: 0,
             stats: PlayoutBufferStats::default(),
         }
@@ -647,22 +832,30 @@ impl SyncJitterPlayoutBuffer {
         total
     }
 
-    pub fn reset(&mut self) {
+    fn clear_queued_packets(&mut self) {
         for slot in self.pool.iter_mut() {
             slot.occupied = false;
         }
         self.count = 0;
         self.head_frame_offset = 0;
+    }
+
+    pub fn clear_stats(&mut self) {
+        self.stats = PlayoutBufferStats::default();
+    }
+
+    pub fn reset(&mut self) {
+        self.clear_queued_packets();
         self.primed = false;
         self.dtx_sleeping = false;
+        self.consecutive_empty_blocks = 0;
         self.consumed_pts_us = None;
         self.last_sync_epoch = 0;
+        self.last_enqueued_sync_epoch = None;
+        self.last_is_sync_mode = None;
         self.resampler.reset();
         self.step_crossfade = EqualPowerCrossfade::new();
-        self.plc_history = [[0.0; 2]; PLC_MEMORY_FRAMES];
-        self.plc_history_valid = 0;
-        self.plc_read_cursor = 0;
-        self.plc_decay_gain = 1.0;
+        self.plc.reset();
         self.last_phase_error_us = 0;
     }
 
@@ -689,13 +882,51 @@ impl SyncJitterPlayoutBuffer {
         }
 
         let acoustic_pts_us = unified_capture_ts_us.saturating_add(i64::from(group_playout_delay_us));
+        let is_sync_mode = group_playout_delay_us > 0;
+        let mode_switched = self
+            .last_is_sync_mode
+            .is_some_and(|prev| prev != is_sync_mode);
+        let epoch_switched = self
+            .last_enqueued_sync_epoch
+            .is_some_and(|prev| prev != sync_epoch);
+        let flag_jump = (sync_flags & SYNC_FLAG_CLOCK_JUMP) != 0;
+        let timeline_switch = mode_switched || epoch_switched || flag_jump;
 
-        // Zero-Ratchet late packet discard invariant (§5.5.1).
+        // Zero-Ratchet late packet discard invariant (§5.5.1), with smooth timeline-switch bypass
+        // for legitimate mode/epoch/clock-convergence transitions so they never lock into silence.
+        let mut reset_for_timeline_switch = false;
         if let Some(consumed) = self.consumed_pts_us {
             if acoustic_pts_us.saturating_add(ZERO_RATCHET_LATE_DROP_US) < consumed {
-                self.stats.late_drops = self.stats.late_drops.saturating_add(1);
-                return EnqueueOutcome::DroppedLateZeroRatchet;
+                if timeline_switch {
+                    reset_for_timeline_switch = true;
+                } else {
+                    self.stats.late_drops = self.stats.late_drops.saturating_add(1);
+                    return EnqueueOutcome::DroppedLateZeroRatchet;
+                }
             }
+        } else if (mode_switched || (sync_flags & SYNC_FLAG_CLOCK_JUMP) != 0) && self.count > 0 {
+            let tail_pts = self.pool[self.order[self.count - 1]].acoustic_pts_us;
+            if acoustic_pts_us < tail_pts {
+                reset_for_timeline_switch = true;
+            }
+        }
+
+        if reset_for_timeline_switch {
+            self.clear_queued_packets();
+            if self.primed && self.plc.has_history() && !self.step_crossfade.is_active() {
+                if (sync_flags & SYNC_FLAG_STEP_CROSSFADE) != 0 {
+                    self.step_crossfade.start_80ms();
+                    self.stats.step_crossfade_count =
+                        self.stats.step_crossfade_count.saturating_add(1);
+                    self.last_sync_epoch = sync_epoch;
+                } else {
+                    self.step_crossfade.start_5ms();
+                }
+            }
+            self.consumed_pts_us = None;
+            self.primed = false;
+            self.resampler.reset();
+            self.consecutive_empty_blocks = 0;
         }
 
         // Duplicate rejection (same seq & acoustic PTS).
@@ -750,6 +981,9 @@ impl SyncJitterPlayoutBuffer {
 
         self.stats.enqueued_packets = self.stats.enqueued_packets.saturating_add(1);
         self.dtx_sleeping = false;
+        self.consecutive_empty_blocks = 0;
+        self.last_is_sync_mode = Some(is_sync_mode);
+        self.last_enqueued_sync_epoch = Some(sync_epoch);
         EnqueueOutcome::Accepted
     }
 
@@ -787,8 +1021,7 @@ impl SyncJitterPlayoutBuffer {
                 if self.head_frame_offset >= pkt.frames {
                     self.release_head_packet();
                 }
-                self.record_plc_frame([l, r]);
-                self.plc_decay_gain = 1.0;
+                self.plc.record_frame([l, r]);
                 return Some([l, r]);
             }
             self.release_head_packet();
@@ -810,31 +1043,22 @@ impl SyncJitterPlayoutBuffer {
         self.head_frame_offset = 0;
     }
 
-    #[inline]
-    fn record_plc_frame(&mut self, frame: [f32; 2]) {
-        let pos = self.plc_history_valid % PLC_MEMORY_FRAMES;
-        self.plc_history[pos] = frame;
-        self.plc_history_valid = self.plc_history_valid.saturating_add(1);
-    }
-
-    /// Generates one PLC concealment frame using smooth waveform extrapolation + exponential decay.
-    #[inline]
-    fn next_plc_frame(&mut self) -> [f32; 2] {
-        self.stats.plc_frames_generated = self.stats.plc_frames_generated.saturating_add(1);
-        if self.plc_history_valid == 0 || self.plc_decay_gain < 1e-5 {
-            return [0.0, 0.0];
-        }
-        let avail = self.plc_history_valid.min(PLC_MEMORY_FRAMES);
-        let idx = self.plc_read_cursor % avail;
-        self.plc_read_cursor = self.plc_read_cursor.wrapping_add(1);
-        let base = self.plc_history[idx];
-        // ~10 ms smooth exponential decay (0.995^480 ≈ 0.09) prevents hard-zero click.
-        let out = [
-            flush_denormal(base[0] * self.plc_decay_gain),
-            flush_denormal(base[1] * self.plc_decay_gain),
-        ];
-        self.plc_decay_gain = flush_denormal(self.plc_decay_gain * 0.994);
-        out
+    /// Renders PLC concealment frames through the resampler's sliding window so the
+    /// normal-playback -> PLC transition is 100% phase-continuous without skipping lookahead taps.
+    fn render_plc_through_resampler(&mut self, out_interleaved: &mut [f32], count_plc: bool) {
+        let Self {
+            resampler,
+            plc,
+            stats,
+            ..
+        } = self;
+        let _ = resampler.process_pull(out_interleaved, 1.0, || {
+            if count_plc {
+                Some(plc.next_frame(&mut stats.plc_frames_generated))
+            } else {
+                Some(plc.next_frame_raw())
+            }
+        });
     }
 
     /// Discards up to `skip_frames` from the head of the buffer (used by Zone C phase-snap).
@@ -886,47 +1110,51 @@ impl SyncJitterPlayoutBuffer {
             if self.dtx_sleeping {
                 // Intentional DTX silence: fade out any residual tail smoothly and disarm priming
                 // without counting a false underrun/PLC starvation event.
-                if self.plc_history_valid == 0 || self.plc_decay_gain < 1e-5 {
+                if self.plc.is_faded_out() {
                     out_interleaved.fill(0.0);
                     self.primed = false;
                     self.consumed_pts_us = None;
+                    self.consecutive_empty_blocks = 0;
                     self.resampler.reset();
+                    self.plc.reset_active();
                 } else {
-                    for f in 0..out_frames {
-                        let avail = self.plc_history_valid.min(PLC_MEMORY_FRAMES);
-                        let idx = self.plc_read_cursor % avail;
-                        self.plc_read_cursor = self.plc_read_cursor.wrapping_add(1);
-                        let base = self.plc_history[idx];
-                        out_interleaved[f * ch] = flush_denormal(base[0] * self.plc_decay_gain);
-                        if ch == 2 {
-                            out_interleaved[f * ch + 1] =
-                                flush_denormal(base[1] * self.plc_decay_gain);
-                        }
-                        self.plc_decay_gain = flush_denormal(self.plc_decay_gain * 0.994);
-                    }
-                    if self.plc_decay_gain < 1e-5 {
+                    self.render_plc_through_resampler(out_interleaved, false);
+                    if self.plc.is_faded_out() {
                         self.primed = false;
                         self.consumed_pts_us = None;
+                        self.consecutive_empty_blocks = 0;
                         self.resampler.reset();
+                        self.plc.reset_active();
                     }
                 }
                 return false;
             }
-            // Buffer empty while primed -> smooth PLC + advance consumed_pts_us (Zero-Ratchet).
-            for f in 0..out_frames {
-                let plc = self.next_plc_frame();
-                out_interleaved[f * ch] = plc[0];
-                if ch == 2 {
-                    out_interleaved[f * ch + 1] = plc[1];
-                }
+            self.consecutive_empty_blocks = self.consecutive_empty_blocks.saturating_add(1);
+            if self.consecutive_empty_blocks > 5 {
+                // Sustained empty queue (> 5 blocks / ~30-50 ms): disarm priming and clear
+                // `consumed_pts_us` so resumed/re-timed packets never hit a permanent Zero-Ratchet
+                // silence black hole.
+                out_interleaved.fill(0.0);
+                self.primed = false;
+                self.consumed_pts_us = None;
+                self.resampler.reset();
+                self.consecutive_empty_blocks = 0;
+                self.plc.reset_active();
+                return false;
             }
+            // Transient 1..=5 empty blocks while primed -> smooth PLC through resampler + advance consumed_pts_us.
+            self.render_plc_through_resampler(out_interleaved, true);
             if let Some(c) = self.consumed_pts_us.as_mut() {
                 *c = c.saturating_add(cb_duration_us);
             }
             return true;
         };
+        self.consecutive_empty_blocks = 0;
 
         let is_sync_mode = group_delay_us > 0;
+        let effective_solo_target = self
+            .solo_target_frames
+            .max(out_frames.saturating_add(480).saturating_add(48));
         let target_local_dac_us = clock
             .unified_to_local_us(UnifiedTimestampUs(head_pts_us))
             .saturating_sub(i64::from(calibrated_offset_us));
@@ -936,7 +1164,7 @@ impl SyncJitterPlayoutBuffer {
             let ready = if is_sync_mode {
                 target_local_dac_us <= dac_output_mono_us.saturating_add(cb_duration_us / 2)
             } else {
-                self.buffered_frames() >= self.solo_target_frames
+                self.buffered_frames() >= effective_solo_target.max(out_frames.saturating_add(4))
             };
             if !ready {
                 out_interleaved.fill(0.0);
@@ -964,13 +1192,7 @@ impl SyncJitterPlayoutBuffer {
             // early! Hold it in the queue, emit smooth PLC for this missing slot, and advance
             // `consumed_pts_us` so the future packet plays at its exact target acoustic time.
             if target_local_dac_us > dac_output_mono_us.saturating_add(cb_duration_us) {
-                for f in 0..out_frames {
-                    let plc = self.next_plc_frame();
-                    out_interleaved[f * ch] = plc[0];
-                    if ch == 2 {
-                        out_interleaved[f * ch + 1] = plc[1];
-                    }
-                }
+                self.render_plc_through_resampler(out_interleaved, true);
                 let next_pts = self
                     .consumed_pts_us
                     .unwrap_or(head_pts_us)
@@ -980,7 +1202,7 @@ impl SyncJitterPlayoutBuffer {
             }
             (err_us as f64) * 1e-3
         } else {
-            let err_frames = (self.buffered_frames() as f64) - (self.solo_target_frames as f64);
+            let err_frames = (self.buffered_frames() as f64) - (effective_solo_target as f64);
             let err_ms = err_frames * 1e3 / (self.sample_rate_hz as f64);
             self.last_phase_error_us = (err_ms * 1e3).round() as i32;
             err_ms
@@ -994,14 +1216,10 @@ impl SyncJitterPlayoutBuffer {
                     // Playback is too early (head frame is > 25 ms in the future):
                     // DO NOT drain forward; hold queue intact, fade smoothly, and re-prime
                     // until `target_local_dac_us` catches up to `dac_output_mono_us`.
-                    for f in 0..out_frames {
-                        let plc = self.next_plc_frame();
-                        out_interleaved[f * ch] = plc[0];
-                        if ch == 2 {
-                            out_interleaved[f * ch + 1] = plc[1];
-                        }
-                    }
+                    self.render_plc_through_resampler(out_interleaved, true);
                     self.primed = false;
+                    self.consumed_pts_us = None;
+                    self.consecutive_empty_blocks = 0;
                     self.resampler.reset();
                     return false;
                 }
@@ -1040,35 +1258,19 @@ impl SyncJitterPlayoutBuffer {
             head_frame_offset,
             resampler,
             step_crossfade,
-            plc_history,
-            plc_history_valid,
-            plc_read_cursor,
-            plc_decay_gain,
+            plc,
             stats,
             ..
         } = self;
 
-        // If 80 ms step crossfade is active, snapshot decaying old tail before blending.
+        // If 80 ms / 5 ms step crossfade is active, snapshot decaying old tail before blending.
         // Avoid allocating/zeroing a 16 KiB stack buffer on the 99.9% steady-state path!
         let apply_step_xf =
             step_crossfade.is_active() && out_interleaved.len() <= DEFAULT_MIXER_MAX_BLOCK_FRAMES * 2;
         if apply_step_xf {
             let mut old_tail_buf = [0.0f32; DEFAULT_MIXER_MAX_BLOCK_FRAMES * 2];
             for f in 0..out_frames {
-                let frame = if *plc_history_valid == 0 || *plc_decay_gain < 1e-5 {
-                    [0.0, 0.0]
-                } else {
-                    let avail = (*plc_history_valid).min(PLC_MEMORY_FRAMES);
-                    let idx = *plc_read_cursor % avail;
-                    *plc_read_cursor = plc_read_cursor.wrapping_add(1);
-                    let base = plc_history[idx];
-                    let out = [
-                        flush_denormal(base[0] * *plc_decay_gain),
-                        flush_denormal(base[1] * *plc_decay_gain),
-                    ];
-                    *plc_decay_gain = flush_denormal(*plc_decay_gain * 0.994);
-                    out
-                };
+                let frame = plc.next_frame_raw();
                 old_tail_buf[f * ch] = frame[0];
                 if ch == 2 {
                     old_tail_buf[f * ch + 1] = frame[1];
@@ -1096,10 +1298,7 @@ impl SyncJitterPlayoutBuffer {
                             *count -= 1;
                             *head_frame_offset = 0;
                         }
-                        let pos = *plc_history_valid % PLC_MEMORY_FRAMES;
-                        plc_history[pos] = [l, r];
-                        *plc_history_valid = plc_history_valid.saturating_add(1);
-                        *plc_decay_gain = 1.0;
+                        plc.record_frame([l, r]);
                         return Some([l, r]);
                     }
                     pool[head_idx].occupied = false;
@@ -1110,20 +1309,7 @@ impl SyncJitterPlayoutBuffer {
                     *head_frame_offset = 0;
                 }
                 underrun = true;
-                stats.plc_frames_generated = stats.plc_frames_generated.saturating_add(1);
-                if *plc_history_valid == 0 || *plc_decay_gain < 1e-5 {
-                    return Some([0.0, 0.0]);
-                }
-                let avail = (*plc_history_valid).min(PLC_MEMORY_FRAMES);
-                let idx = *plc_read_cursor % avail;
-                *plc_read_cursor = plc_read_cursor.wrapping_add(1);
-                let base = plc_history[idx];
-                let out = [
-                    flush_denormal(base[0] * *plc_decay_gain),
-                    flush_denormal(base[1] * *plc_decay_gain),
-                ];
-                *plc_decay_gain = flush_denormal(*plc_decay_gain * 0.994);
-                Some(out)
+                Some(plc.next_frame(&mut stats.plc_frames_generated))
             });
             underrun |= resamp_under;
 
@@ -1158,10 +1344,7 @@ impl SyncJitterPlayoutBuffer {
                             *count -= 1;
                             *head_frame_offset = 0;
                         }
-                        let pos = *plc_history_valid % PLC_MEMORY_FRAMES;
-                        plc_history[pos] = [l, r];
-                        *plc_history_valid = plc_history_valid.saturating_add(1);
-                        *plc_decay_gain = 1.0;
+                        plc.record_frame([l, r]);
                         return Some([l, r]);
                     }
                     pool[head_idx].occupied = false;
@@ -1171,22 +1354,9 @@ impl SyncJitterPlayoutBuffer {
                     *count -= 1;
                     *head_frame_offset = 0;
                 }
-                // Pool genuinely ran dry -> seamless PLC concealment.
+                // Pool genuinely ran dry -> seamless phase-aligned PLC concealment.
                 underrun = true;
-                stats.plc_frames_generated = stats.plc_frames_generated.saturating_add(1);
-                if *plc_history_valid == 0 || *plc_decay_gain < 1e-5 {
-                    return Some([0.0, 0.0]);
-                }
-                let avail = (*plc_history_valid).min(PLC_MEMORY_FRAMES);
-                let idx = *plc_read_cursor % avail;
-                *plc_read_cursor = plc_read_cursor.wrapping_add(1);
-                let base = plc_history[idx];
-                let out = [
-                    flush_denormal(base[0] * *plc_decay_gain),
-                    flush_denormal(base[1] * *plc_decay_gain),
-                ];
-                *plc_decay_gain = flush_denormal(*plc_decay_gain * 0.994);
-                Some(out)
+                Some(plc.next_frame(&mut stats.plc_frames_generated))
             });
             underrun |= resamp_under;
         }
@@ -1287,6 +1457,11 @@ impl LocalSyncDelayLine {
         self.step_crossfade = EqualPowerCrossfade::new();
         self.xf_old_read_cursor = 0;
         self.last_phase_error_us = 0;
+    }
+
+    #[inline]
+    pub fn clear_stats(&mut self) {
+        self.overrun_drops = 0;
     }
 
     /// Computes exact hold duration `Delta_hold` (RUST_CORE_SPEC §5.2.2):
@@ -1758,6 +1933,25 @@ impl SyncAudioEndpointMixer {
     pub fn remote_buffer_mut(&mut self, slot: usize) -> Option<&mut SyncJitterPlayoutBuffer> {
         slot.checked_sub(1)
             .and_then(|idx| self.remote_buffers.get_mut(idx))
+    }
+
+    /// Resets all mixer buffers, statistics, gains, ramps, and limiter state (RT-safe, zero heap).
+    pub fn reset(&mut self) {
+        self.output_vol_percent = 100;
+        self.output_muted = false;
+        self.hw_latency_us = 0;
+        self.calibrated_offset_us = 0;
+        self.headphone_guard =
+            HeadphoneSafetyGuard::new(self.headphone_guard.is_personal_headphone_output);
+        self.local_delay_line.reset();
+        self.local_delay_line.clear_stats();
+        for buf in self.remote_buffers.iter_mut() {
+            buf.reset();
+            buf.clear_stats();
+        }
+        self.source_cfgs = [MixerSourceConfig::default(); MAX_MIXER_SOURCES];
+        self.source_ramps = [LinearGainRamp::new(0.0, DEFAULT_GAIN_RAMP_FRAMES); MAX_MIXER_SOURCES];
+        self.limiter.reset();
     }
 
     /// Executes the 6-step lock-free, zero-heap RT render pipeline (RUST_CORE_SPEC §5.6.1):

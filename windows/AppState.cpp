@@ -13707,6 +13707,12 @@ void AppState::HandleAudioMixerCommand(TrayProtocol::AudioMixerCommandPayload co
     case TrayProtocol::AudioUiOp::ToggleOutputHostRoute:
         if (!targetId.empty() && !secondaryId.empty())
         {
+            std::string const focusedId = Config::SanitizeAudioFocusedOutputId(targetId);
+            if (!focusedId.empty() && focusedId != m_audioFocusedOutputId)
+            {
+                m_audioFocusedOutputId = focusedId;
+                Config::SetAudioFocusedOutputId(m_audioFocusedOutputId);
+            }
             auto const nextHosts = AudioMixer::StateReducer::ToggleOutputHostRoute(
                 m_audioState, targetId, secondaryId, stamp);
             mut.entityKind = "outputRoute";
@@ -13722,6 +13728,12 @@ void AppState::HandleAudioMixerCommand(TrayProtocol::AudioMixerCommandPayload co
     case TrayProtocol::AudioUiOp::SetOutputHostRoute:
         if (!targetId.empty() && !secondaryId.empty())
         {
+            std::string const focusedId = Config::SanitizeAudioFocusedOutputId(targetId);
+            if (!focusedId.empty() && focusedId != m_audioFocusedOutputId)
+            {
+                m_audioFocusedOutputId = focusedId;
+                Config::SetAudioFocusedOutputId(m_audioFocusedOutputId);
+            }
             auto const nextHosts = AudioMixer::StateReducer::SetOutputHostRoute(
                 m_audioState, targetId, secondaryId, payload.value != 0, stamp);
             mut.entityKind = "outputRoute";
@@ -13737,6 +13749,12 @@ void AppState::HandleAudioMixerCommand(TrayProtocol::AudioMixerCommandPayload co
     case TrayProtocol::AudioUiOp::DisconnectAllOutputRoutes:
         if (!targetId.empty())
         {
+            std::string const focusedId = Config::SanitizeAudioFocusedOutputId(targetId);
+            if (!focusedId.empty() && focusedId != m_audioFocusedOutputId)
+            {
+                m_audioFocusedOutputId = focusedId;
+                Config::SetAudioFocusedOutputId(m_audioFocusedOutputId);
+            }
             AudioMixer::StateReducer::DisconnectAllOutputRoutes(m_audioState, targetId, stamp);
             mut.entityKind = "outputRoute";
             mut.entityId = targetId;

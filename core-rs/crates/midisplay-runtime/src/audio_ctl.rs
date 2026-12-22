@@ -12,6 +12,7 @@ use crate::audio_rt::{
     RT_MAX_PACKET_FRAMES, RT_SOURCE_SLOTS, SOURCE_KIND_UNBOUND,
 };
 use crate::{CoreRuntime, MdSpscAudioRing, RuntimeError, RuntimeInner};
+use midisplay_audio::sync_fsm::{MARGIN_WIFI_US, MARGIN_WIRED_US, MAX_SYNC_GROUP_DELAY_US};
 use midisplay_audio::{
     compute_bus_digital_gain, compute_effective_gain, decode_mda1_pcm16_packet,
     decode_mda2_pcm16_packet, encode_mda2_pcm16_packet, AcousticCalibrator, ActiveAudioCodec,
@@ -36,7 +37,7 @@ pub const LOCAL_CAPTURE_LATENCY_US: u32 = 5_000;
 /// Total size of an `MDC1` datagram (`"MDC1" || body(25) || Tag64(8)`).
 pub const MDC1_FRAME_LEN: usize = MDC1_FRAME_SIZE;
 /// Extra margin added to the local hardware latency when no sync group is active (Solo).
-const SOLO_LOCAL_MARGIN_US: u32 = 2_000;
+const SOLO_LOCAL_MARGIN_US: u32 = 18_000;
 /// Maximum ring chunks drained per `pump_local_capture` call.
 const PUMP_MAX_CHUNKS: usize = 64;
 /// Maximum pump chunk frames popped per iteration.
@@ -67,8 +68,27 @@ pub struct EndpointRegistration {
     pub atomics: Arc<RtEndpointAtomics>,
     /// `true` if this call created the endpoint (rather than idempotently re-registering it).
     pub newly_created: bool,
+    /// `true` if a previously released or reassigned slot requires an RT render-state reset.
+    pub needs_rt_reset: bool,
     /// Snapshot generation after registration.
     pub generation: u64,
+}
+
+/// Aggregated RT + network telemetry snapshot for one audio endpoint (or all active outputs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AudioEndpointTelemetry {
+    pub rendered_frames: u64,
+    pub underrun_callbacks: u64,
+    pub plc_frames: u64,
+    pub late_drops: u64,
+    pub overrun_drops: u64,
+    pub remote_enqueue_rejects: u64,
+    pub jitter_us: u32,
+    pub net_p99_us: u32,
+    pub sync_error_us: i32,
+    pub active_buffered_frames: u32,
+    pub rx_packets: u64,
+    pub lost_packets: u64,
 }
 
 /// Per-render-slot observed remote network statistics (reported back to the source host).
@@ -121,6 +141,10 @@ impl RemoteNetStats {
                     if diff > 1 {
                         self.lost_packets = self.lost_packets.saturating_add((diff - 1) as u64);
                     }
+                    self.last_seq = Some(seq_num);
+                } else if diff < -64 || (seq_num < 32 && prev > 64) {
+                    // Peer restarted its sequence counter from 0 on a new session.
+                    self.expected_packets = self.expected_packets.saturating_add(1);
                     self.last_seq = Some(seq_num);
                 }
             }
@@ -290,6 +314,19 @@ impl AudioControlState {
     pub(crate) fn chirp_reference(&self) -> &[f32] {
         self.calibrator.reference_chirp()
     }
+
+    /// Clears control-plane RX pipelines, capture pumps, and calibration sessions tied to `endpoint_slot`.
+    pub(crate) fn clear_endpoint_state(&mut self, endpoint_slot: u32, is_input: bool) {
+        self.rx_pipelines
+            .retain(|&(render_slot, _, _), _| render_slot != endpoint_slot);
+        if is_input {
+            self.pumps.remove(&endpoint_slot);
+        }
+        if self.calib.active && self.calib.slot == endpoint_slot {
+            self.calib.active = false;
+            self.calib.result = Some(CalibrationPoll::Failed);
+        }
+    }
 }
 
 /// Computes the legacy `MDA1` `AuthTag64 = HMAC-SHA256(key, hdr[0..24] || payload)[0..8]`.
@@ -392,7 +429,7 @@ impl CoreRuntime {
         if guard.state.shutdown {
             return Err(RuntimeError::NotInitialized);
         }
-        let Some(ep) = guard.endpoints.get(&endpoint_slot) else {
+        let Some(ep) = guard.endpoints.get(&endpoint_slot).filter(|e| e.active) else {
             return Err(RuntimeError::InvalidArg("unknown endpoint_slot".into()));
         };
         ep.atomics.user_offset_us.store(clamped, Ordering::Release);
@@ -428,7 +465,7 @@ impl CoreRuntime {
         if guard.state.shutdown {
             return Err(RuntimeError::NotInitialized);
         }
-        let Some(ep) = guard.endpoints.get_mut(&endpoint_slot) else {
+        let Some(ep) = guard.endpoints.get_mut(&endpoint_slot).filter(|e| e.active) else {
             return Err(RuntimeError::InvalidArg("unknown endpoint_slot".into()));
         };
         if ep.is_input {
@@ -540,10 +577,83 @@ impl CoreRuntime {
             .unwrap_or(SyncPlayoutMode::DirectHardwareBypass)
     }
 
-    /// Observed remote network statistics for an output endpoint.
+    /// Observed remote network statistics for an active output endpoint.
     pub fn remote_net_stats(&self, render_slot: u32) -> Option<RemoteNetStats> {
         let guard = self.inner.lock().ok()?;
-        guard.endpoints.get(&render_slot).map(|e| e.net_stats)
+        guard
+            .endpoints
+            .get(&render_slot)
+            .filter(|e| e.active)
+            .map(|e| e.net_stats)
+    }
+
+    /// Reads RT + network telemetry for a specific active endpoint slot, or aggregates across
+    /// all active output endpoints when `endpoint_slot == u32::MAX`.
+    pub fn read_audio_endpoint_telemetry(
+        &self,
+        endpoint_slot: u32,
+    ) -> Result<AudioEndpointTelemetry, RuntimeError> {
+        let guard = self.inner.lock().map_err(|_| lock_err())?;
+        if guard.state.shutdown {
+            return Err(RuntimeError::NotInitialized);
+        }
+        if endpoint_slot == u32::MAX {
+            let mut out = AudioEndpointTelemetry::default();
+            for ep in guard.endpoints.values().filter(|e| e.active && !e.is_input) {
+                let at = &ep.atomics;
+                out.rendered_frames = out
+                    .rendered_frames
+                    .saturating_add(at.rendered_frames.load(Ordering::Relaxed));
+                out.underrun_callbacks = out
+                    .underrun_callbacks
+                    .saturating_add(at.underrun_callbacks.load(Ordering::Relaxed));
+                out.plc_frames = out
+                    .plc_frames
+                    .saturating_add(at.plc_frames.load(Ordering::Relaxed));
+                out.late_drops = out
+                    .late_drops
+                    .saturating_add(at.late_drops.load(Ordering::Relaxed));
+                out.overrun_drops = out
+                    .overrun_drops
+                    .saturating_add(at.overrun_drops.load(Ordering::Relaxed));
+                out.remote_enqueue_rejects = out
+                    .remote_enqueue_rejects
+                    .saturating_add(at.remote_enqueue_rejects.load(Ordering::Relaxed));
+                out.jitter_us = out.jitter_us.max(ep.net_stats.jitter_us);
+                out.net_p99_us = out.net_p99_us.max(ep.net_stats.p99_us);
+                let e = at.sync_error_us.load(Ordering::Relaxed);
+                if e.unsigned_abs() > out.sync_error_us.unsigned_abs() {
+                    out.sync_error_us = e;
+                }
+                out.active_buffered_frames = out
+                    .active_buffered_frames
+                    .max(at.active_buffered_frames.load(Ordering::Relaxed));
+                out.rx_packets = out.rx_packets.saturating_add(ep.net_stats.packets);
+                out.lost_packets = out.lost_packets.saturating_add(ep.net_stats.lost_packets);
+            }
+            return Ok(out);
+        }
+
+        let Some(ep) = guard.endpoints.get(&endpoint_slot).filter(|e| e.active) else {
+            return Err(RuntimeError::InvalidArg(
+                "unknown or inactive endpoint_slot".into(),
+            ));
+        };
+        let at = &ep.atomics;
+        Ok(AudioEndpointTelemetry {
+            rendered_frames: at.rendered_frames.load(Ordering::Relaxed),
+            underrun_callbacks: at.underrun_callbacks.load(Ordering::Relaxed),
+            plc_frames: at.plc_frames.load(Ordering::Relaxed),
+            late_drops: at.late_drops.load(Ordering::Relaxed),
+            overrun_drops: at.overrun_drops.load(Ordering::Relaxed),
+            remote_enqueue_rejects: at.remote_enqueue_rejects.load(Ordering::Relaxed),
+            jitter_us: ep.net_stats.jitter_us,
+            net_p99_us: ep.net_stats.p99_us,
+            sync_error_us: at.sync_error_us.load(Ordering::Relaxed),
+            active_buffered_frames: at.active_buffered_frames.load(Ordering::Relaxed),
+            rx_packets: ep.net_stats.packets,
+            lost_packets: ep.net_stats.lost_packets,
+        })
     }
 
     /// Feeds receiver network telemetry (`peer_cap_opus`, `loss_pct`, `jitter_us`, `now_mono_us`)
@@ -561,7 +671,11 @@ impl CoreRuntime {
         if guard.state.shutdown {
             return Err(RuntimeError::NotInitialized);
         }
-        if !guard.endpoints.contains_key(&source_slot) {
+        if !guard
+            .endpoints
+            .get(&source_slot)
+            .is_some_and(|e| e.active)
+        {
             return Err(RuntimeError::InvalidArg("unknown source_slot".into()));
         }
         let fallback_enabled = guard.audio.opus_fallback_enabled;
@@ -585,7 +699,11 @@ impl CoreRuntime {
     /// Active adaptive TX codec for `source_slot` (defaults to `Pcm16Le` if not yet initialized).
     pub fn active_audio_codec(&self, source_slot: u32) -> Option<ActiveAudioCodec> {
         let guard = self.inner.lock().ok()?;
-        if !guard.endpoints.contains_key(&source_slot) {
+        if !guard
+            .endpoints
+            .get(&source_slot)
+            .is_some_and(|e| e.active)
+        {
             return None;
         }
         Some(
@@ -617,7 +735,7 @@ impl CoreRuntime {
     pub(crate) fn refresh_audio_snapshot_fields(inner: &mut RuntimeInner) -> bool {
         let mut worst = 0i32;
         let mut any_group = false;
-        for ep in inner.endpoints.values().filter(|e| !e.is_input) {
+        for ep in inner.endpoints.values().filter(|e| e.active && !e.is_input) {
             let e = ep.atomics.sync_error_us.load(Ordering::Relaxed);
             if e.unsigned_abs() > worst.unsigned_abs() {
                 worst = e;
@@ -634,7 +752,7 @@ impl CoreRuntime {
         changed
     }
 
-    /// Recomputes `D_group` / FSM mode and stores them into every output endpoint's atomics.
+    /// Recomputes `D_group` / FSM mode and stores them into every active output endpoint's atomics.
     pub(crate) fn update_group_delay_locked(&self, inner: &mut RuntimeInner, now_us: i64) {
         let cfg = inner.audio.sync_cfg;
         let capture_latency_us =
@@ -642,7 +760,13 @@ impl CoreRuntime {
         let mut budgets: Vec<SyncEndpointBudget> = Vec::with_capacity(RT_SOURCE_SLOTS + 8);
         let mut first_local = true;
         let mut max_phase_err: u32 = 0;
-        for ep in inner.endpoints.values().filter(|e| !e.is_input) {
+        let mut max_active_local_hw_us: u32 = 0;
+        for ep in inner.endpoints.values().filter(|e| e.active && !e.is_input) {
+            let muted = ep.atomics.muted.load(Ordering::Relaxed) != 0;
+            let hw_us = ep.atomics.hw_latency_us.load(Ordering::Relaxed);
+            if !muted {
+                max_active_local_hw_us = max_active_local_hw_us.max(hw_us);
+            }
             max_phase_err = max_phase_err.max(
                 ep.atomics
                     .sync_error_us
@@ -657,12 +781,12 @@ impl CoreRuntime {
                 is_local: true,
                 is_default_local_output: first_local,
                 is_wifi: false,
-                muted: ep.atomics.muted.load(Ordering::Relaxed) != 0,
+                muted,
                 online: true,
                 capture_latency_us,
                 net_p99_us: 0,
                 jitter_us: 0,
-                hw_latency_us: ep.atomics.hw_latency_us.load(Ordering::Relaxed),
+                hw_latency_us: hw_us,
                 calibrated_offset_us: ep.atomics.user_offset_us.load(Ordering::Relaxed),
             });
             first_local = false;
@@ -685,25 +809,41 @@ impl CoreRuntime {
             remote_count += 1;
         }
         let clock_sync = (self.clock_reader.snapshot().flags & ClockSnapshot::SYNCHRONIZED) != 0;
-        let out = inner.audio.fsm.update(
+        let mut out = inner.audio.fsm.update(
             &budgets,
             remote_count > 0,
             clock_sync,
             max_phase_err,
             now_us,
         );
+        if out.group_delay_us > 0 && max_active_local_hw_us > 0 {
+            let safety_margin = if cfg.is_wifi {
+                MARGIN_WIFI_US
+            } else {
+                MARGIN_WIRED_US
+            };
+            let floor_us = max_active_local_hw_us
+                .saturating_add(capture_latency_us)
+                .saturating_add(safety_margin)
+                .min(MAX_SYNC_GROUP_DELAY_US);
+            out.group_delay_us = inner.audio.fsm.enforce_group_delay_floor_us(floor_us);
+        }
         inner.audio.last_fsm = Some(out);
         let group_active = matches!(
             out.mode,
             SyncPlayoutMode::SyncGroupTransitioning | SyncPlayoutMode::SyncPlayoutLocked
         );
-        for ep in inner.endpoints.values() {
+        let solo_target_ms_x10: u16 = if cfg.is_wifi { 320 } else { 200 };
+        for ep in inner.endpoints.values().filter(|e| e.active) {
             ep.atomics
                 .group_playout_delay_us
                 .store(out.group_delay_us, Ordering::Release);
             ep.atomics
                 .sync_group_active
                 .store(u8::from(group_active), Ordering::Release);
+            ep.atomics
+                .solo_target_ms_x10
+                .store(solo_target_ms_x10, Ordering::Relaxed);
         }
     }
 
@@ -826,7 +966,7 @@ impl CoreRuntime {
             return Err(RuntimeError::NotInitialized);
         }
         match guard.endpoints.get(&slot) {
-            Some(ep) if !ep.is_input => Ok(()),
+            Some(ep) if ep.active && !ep.is_input => Ok(()),
             _ => Err(RuntimeError::InvalidArg(
                 "local_render_slot is not a registered output endpoint".into(),
             )),
@@ -845,13 +985,17 @@ impl CoreRuntime {
         if guard.state.shutdown {
             return Err(RuntimeError::NotInitialized);
         }
-        if !guard.endpoints.contains_key(&source_slot) {
+        if !guard
+            .endpoints
+            .get(&source_slot)
+            .is_some_and(|e| e.active)
+        {
             return Err(RuntimeError::InvalidArg("unknown source_slot".into()));
         }
         let mut max_local_hw_us: Option<u32> = None;
         for (slot, _) in local_sinks.iter() {
             match guard.endpoints.get(slot) {
-                Some(ep) if !ep.is_input => {
+                Some(ep) if ep.active && !ep.is_input => {
                     let hw = ep.atomics.hw_latency_us.load(Ordering::Relaxed);
                     max_local_hw_us = Some(max_local_hw_us.map_or(hw, |cur| cur.max(hw)));
                 }
@@ -892,11 +1036,18 @@ impl CoreRuntime {
             sync_flags |= SYNC_FLAG_SYNC_VALID;
         }
         let clk_low8 = (clk.epoch_id & 0xFF) as u8;
-        // Solo: floor the local acoustic target to the slowest active local speaker so every
-        // fanned-out LocalSyncDelayLine plays sample-aligned and never races ahead/behind.
+        // Solo: floor the local acoustic target to `max_hw + SOLO_LOCAL_MARGIN_US` (18 ms).
+        // SyncGroup: guarantee `d_local >= max_hw + capture + wired_margin` (capped at 350 ms).
         let d_local = match max_local_hw_us {
             Some(max_hw) if d_group == 0 => max_hw.saturating_add(SOLO_LOCAL_MARGIN_US),
-            _ => d_group,
+            Some(max_hw) => d_group
+                .max(
+                    max_hw
+                        .saturating_add(LOCAL_CAPTURE_LATENCY_US)
+                        .saturating_add(MARGIN_WIRED_US),
+                )
+                .min(MAX_SYNC_GROUP_DELAY_US),
+            None => d_group,
         };
 
         let local_short = self.local_short_id.get();
@@ -935,7 +1086,7 @@ impl CoreRuntime {
                 None if st.have_next => st.next_ts_us,
                 None => unified_now,
             };
-            if meta.anchor.is_some() && st.staged_frames > 0 && (ts - st.next_ts_us).abs() > 1_000 {
+            if meta.anchor.is_some() && st.staged_frames > 0 && (ts - st.next_ts_us).abs() > 5_000 {
                 // Capture discontinuity (xrun / device switch): drop the partial packet.
                 st.dropped_staged_frames += st.staged_frames as u64;
                 st.staging.clear();
@@ -1182,13 +1333,13 @@ impl CoreRuntime {
                     return Err(RuntimeError::NotInitialized);
                 }
                 match guard.endpoints.get(&render_slot) {
-                    Some(ep) if !ep.is_input => {}
-                    Some(_) => {
+                    Some(ep) if ep.active && !ep.is_input => {}
+                    Some(ep) if ep.active => {
                         return Err(RuntimeError::InvalidArg(
                             "render_slot is not an output".into(),
                         ))
                     }
-                    None => return Err(RuntimeError::InvalidArg("unknown render_slot".into())),
+                    _ => return Err(RuntimeError::InvalidArg("unknown render_slot".into())),
                 }
 
                 let inner = &mut *guard;
@@ -1363,7 +1514,7 @@ impl CoreRuntime {
                 .and_then(|id| guard.clock_engine.peer_to_unified_us(id, d.peer_mono_us))
                 .map_or(unified_now, |u| u.0),
         };
-        let Some(ep) = guard.endpoints.get_mut(&render_slot) else {
+        let Some(ep) = guard.endpoints.get_mut(&render_slot).filter(|e| e.active) else {
             return Err(RuntimeError::InvalidArg("unknown render_slot".into()));
         };
         if ep.is_input {
@@ -1424,7 +1575,7 @@ impl CoreRuntime {
         if guard.state.shutdown {
             return Err(RuntimeError::NotInitialized);
         }
-        let Some(ep) = guard.endpoints.get(&render_slot) else {
+        let Some(ep) = guard.endpoints.get(&render_slot).filter(|e| e.active) else {
             return Err(RuntimeError::InvalidArg("unknown render_slot".into()));
         };
         if ep.is_input {
@@ -1479,7 +1630,7 @@ impl CoreRuntime {
         if !inner.audio.calib.active {
             return inner.audio.calib.result.unwrap_or(CalibrationPoll::Failed);
         }
-        let Some(ep) = inner.endpoints.get(&inner.audio.calib.slot) else {
+        let Some(ep) = inner.endpoints.get(&inner.audio.calib.slot).filter(|e| e.active) else {
             inner.audio.calib.active = false;
             return CalibrationPoll::Failed;
         };

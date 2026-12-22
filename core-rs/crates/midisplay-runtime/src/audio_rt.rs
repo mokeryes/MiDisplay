@@ -17,13 +17,16 @@
 //! 1. no `Mutex` / `RwLock`; 2. no heap allocation (`Vec::new`, `format!`, `Box::new`);
 //! 3. no syscalls; 4. no logging callbacks; 5. bounded work per callback.
 
+use midisplay_audio::codec::SYNC_FLAG_CLOCK_JUMP;
 use midisplay_audio::playout::DEFAULT_MIXER_MAX_BLOCK_FRAMES;
 use midisplay_audio::{
     AsrcInterpolationMode, HardwareVolumeMode, MixerSourceConfig, SyncAudioEndpointMixer,
     TimestampedRingAnchor,
 };
 use midisplay_clock::ClockSnapshot;
-use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicI64, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering,
+};
 
 /// Number of mixer source slots per output endpoint (slot 0 = local capture, 1..=7 = remote).
 pub const RT_SOURCE_SLOTS: usize = 8;
@@ -103,6 +106,7 @@ pub struct RtParams {
     pub out_vol_pct: u8,
     pub out_muted: bool,
     pub hw_vol_controlled: bool,
+    pub solo_target_ms_x10: u16,
     pub source_active: [bool; RT_SOURCE_SLOTS],
     pub source_host_vol_pct: [u8; RT_SOURCE_SLOTS],
     pub source_host_muted: [bool; RT_SOURCE_SLOTS],
@@ -115,6 +119,7 @@ pub struct RtParams {
 /// perform only `Relaxed`/`Acquire` loads here and `Relaxed`/`Release` stores for telemetry.
 #[derive(Debug)]
 pub struct RtEndpointAtomics {
+    local_host_short_id: u32,
     /// Endpoint hardware pipeline latency `L_hw` (µs).
     pub hw_latency_us: AtomicU32,
     /// Acoustic calibration offset `L_cal` (µs, ±250 ms).
@@ -123,6 +128,10 @@ pub struct RtEndpointAtomics {
     pub group_playout_delay_us: AtomicU32,
     /// `1` if this endpoint currently participates in a multi-endpoint sync group.
     pub sync_group_active: AtomicU8,
+    /// Solo mode remote jitter buffer target in tenths of a millisecond (`200` = 20.0 ms wired, `320` = 32.0 ms Wi-Fi).
+    pub solo_target_ms_x10: AtomicU16,
+    /// `true` when the control plane released/reassigned this slot and the RT engine must reset.
+    pub pending_reset: AtomicBool,
     /// `f32` bits of the endpoint effective acoustic gain (`host * out`, informational).
     pub effective_gain_bits: AtomicU32,
     /// `1` if the output endpoint is muted.
@@ -153,6 +162,16 @@ pub struct RtEndpointAtomics {
     pub underrun_callbacks: AtomicU64,
     /// Cumulative number of rendered frames.
     pub rendered_frames: AtomicU64,
+    /// Cumulative PLC concealment frames generated across all remote jitter buffers.
+    pub plc_frames: AtomicU64,
+    /// Cumulative Zero-Ratchet late packet drops across all remote jitter buffers.
+    pub late_drops: AtomicU64,
+    /// Cumulative overrun drops across local delay line and remote jitter buffers.
+    pub overrun_drops: AtomicU64,
+    /// Cumulative remote jitter-buffer enqueue rejections observed by RT drain.
+    pub remote_enqueue_rejects: AtomicU64,
+    /// Maximum buffered unread frames across active sources in the last render callback.
+    pub active_buffered_frames: AtomicU32,
     /// DAC timestamp (local mono µs) of the first sample of the most recent chirp.
     pub chirp_tx_dac_us: AtomicI64,
     /// Incremented each time a chirp starts playing (published after `chirp_tx_dac_us`).
@@ -165,10 +184,13 @@ impl RtEndpointAtomics {
     /// Creates a parameter block with slot 0 bound to the local host (`100 %`, unmuted).
     pub fn new(local_host_short_id: u32, hw_latency_us: u32) -> Self {
         let a = Self {
+            local_host_short_id,
             hw_latency_us: AtomicU32::new(hw_latency_us),
             user_offset_us: AtomicI32::new(0),
             group_playout_delay_us: AtomicU32::new(0),
             sync_group_active: AtomicU8::new(0),
+            solo_target_ms_x10: AtomicU16::new(200),
+            pending_reset: AtomicBool::new(false),
             effective_gain_bits: AtomicU32::new(1.0f32.to_bits()),
             muted: AtomicU8::new(0),
             chirp_active: AtomicU8::new(0),
@@ -183,6 +205,11 @@ impl RtEndpointAtomics {
             sync_error_us: AtomicI32::new(0),
             underrun_callbacks: AtomicU64::new(0),
             rendered_frames: AtomicU64::new(0),
+            plc_frames: AtomicU64::new(0),
+            late_drops: AtomicU64::new(0),
+            overrun_drops: AtomicU64::new(0),
+            remote_enqueue_rejects: AtomicU64::new(0),
+            active_buffered_frames: AtomicU32::new(0),
             chirp_tx_dac_us: AtomicI64::new(0),
             chirp_tx_seq: AtomicU32::new(0),
             reentrant_skips: AtomicU64::new(0),
@@ -194,6 +221,72 @@ impl RtEndpointAtomics {
         );
         a.source_active[0].store(1, Ordering::Relaxed);
         a
+    }
+
+    /// Resets only RT-written telemetry counters (used when a mid-callback reset raced with render).
+    #[inline]
+    pub fn clear_telemetry_for_reset(&self) {
+        self.sync_error_us.store(0, Ordering::Relaxed);
+        self.underrun_callbacks.store(0, Ordering::Relaxed);
+        self.rendered_frames.store(0, Ordering::Relaxed);
+        self.plc_frames.store(0, Ordering::Relaxed);
+        self.late_drops.store(0, Ordering::Relaxed);
+        self.overrun_drops.store(0, Ordering::Relaxed);
+        self.remote_enqueue_rejects.store(0, Ordering::Relaxed);
+        self.active_buffered_frames.store(0, Ordering::Relaxed);
+    }
+
+    /// Consumes and clears the `pending_reset` flag (called on the RT render path).
+    #[inline]
+    pub fn take_pending_reset(&self) -> bool {
+        self.pending_reset.swap(false, Ordering::AcqRel)
+    }
+
+    /// Resets all routing, gain, latency, and telemetry atomics for slot release/reuse
+    /// and sets `pending_reset = true` so the RT render state resets before rendering again.
+    pub fn reset_for_reuse(&self) {
+        self.hw_latency_us.store(0, Ordering::Relaxed);
+        self.user_offset_us.store(0, Ordering::Relaxed);
+        self.group_playout_delay_us.store(0, Ordering::Relaxed);
+        self.sync_group_active.store(0, Ordering::Relaxed);
+        self.solo_target_ms_x10.store(200, Ordering::Relaxed);
+        self.effective_gain_bits
+            .store(1.0f32.to_bits(), Ordering::Relaxed);
+        self.muted.store(0, Ordering::Relaxed);
+        self.chirp_active.store(0, Ordering::Relaxed);
+        self.out_vol_pct.store(100, Ordering::Relaxed);
+        self.hw_vol_controlled.store(0, Ordering::Relaxed);
+        for i in 0..RT_SOURCE_SLOTS {
+            let is_local = i == 0;
+            self.source_ids[i].store(
+                if is_local { self.local_host_short_id } else { 0 },
+                Ordering::Relaxed,
+            );
+            self.source_kinds[i].store(
+                if is_local {
+                    midisplay_audio::STREAM_KIND_HOST_SYSTEM_AUDIO
+                } else {
+                    SOURCE_KIND_UNBOUND
+                },
+                Ordering::Relaxed,
+            );
+            self.source_host_vol_pct[i].store(100, Ordering::Relaxed);
+            self.source_host_muted[i].store(0, Ordering::Relaxed);
+            self.source_dtx_sleeping[i].store(0, Ordering::Relaxed);
+            self.source_active[i].store(u8::from(is_local), Ordering::Release);
+        }
+        self.sync_error_us.store(0, Ordering::Relaxed);
+        self.underrun_callbacks.store(0, Ordering::Relaxed);
+        self.rendered_frames.store(0, Ordering::Relaxed);
+        self.plc_frames.store(0, Ordering::Relaxed);
+        self.late_drops.store(0, Ordering::Relaxed);
+        self.overrun_drops.store(0, Ordering::Relaxed);
+        self.remote_enqueue_rejects.store(0, Ordering::Relaxed);
+        self.active_buffered_frames.store(0, Ordering::Relaxed);
+        self.chirp_tx_dac_us.store(0, Ordering::Relaxed);
+        self.chirp_tx_seq.store(0, Ordering::Relaxed);
+        self.reentrant_skips.store(0, Ordering::Relaxed);
+        self.pending_reset.store(true, Ordering::Release);
     }
 
     /// RT-safe snapshot of all control parameters (`Relaxed`/`Acquire` loads only).
@@ -215,6 +308,7 @@ impl RtEndpointAtomics {
             out_vol_pct: self.out_vol_pct.load(Ordering::Relaxed),
             out_muted: self.muted.load(Ordering::Acquire) != 0,
             hw_vol_controlled: self.hw_vol_controlled.load(Ordering::Relaxed) != 0,
+            solo_target_ms_x10: self.solo_target_ms_x10.load(Ordering::Relaxed),
             source_active,
             source_host_vol_pct,
             source_host_muted,
@@ -265,6 +359,7 @@ pub struct RtRenderState {
     remote_next_seq: [u32; RT_SOURCE_SLOTS],
     remote_epoch_flags: [u32; RT_SOURCE_SLOTS],
     remote_group_delay_us: [u32; RT_SOURCE_SLOTS],
+    last_remote_clk_epoch: [Option<u8>; RT_SOURCE_SLOTS],
     last_remote_slot: usize,
     /// Cumulative jitter-buffer enqueue rejections (late/dup/pool-full).
     pub remote_enqueue_rejects: u64,
@@ -294,8 +389,39 @@ impl RtRenderState {
             remote_next_seq: [0; RT_SOURCE_SLOTS],
             remote_epoch_flags: [0; RT_SOURCE_SLOTS],
             remote_group_delay_us: [0; RT_SOURCE_SLOTS],
+            last_remote_clk_epoch: [None; RT_SOURCE_SLOTS],
             last_remote_slot: 1,
             remote_enqueue_rejects: 0,
+        }
+    }
+
+    /// Resets all mixer, chirp, cursor, and counter state for slot release/reuse (RT-safe, zero heap).
+    pub fn reset(&mut self) {
+        self.mixer.reset();
+        self.applied = None;
+        self.chirp_pos = self.chirp.len();
+        self.local_next_pts_us = 0;
+        self.local_has_pts = false;
+        self.remote_next_pts_us = [0; RT_SOURCE_SLOTS];
+        self.remote_next_seq = [0; RT_SOURCE_SLOTS];
+        self.remote_epoch_flags = [0; RT_SOURCE_SLOTS];
+        self.remote_group_delay_us = [0; RT_SOURCE_SLOTS];
+        self.last_remote_clk_epoch = [None; RT_SOURCE_SLOTS];
+        self.last_remote_slot = 1;
+        self.remote_enqueue_rejects = 0;
+    }
+
+    /// Drains and discards any stale chunks queued in `src` (bounded, RT-safe, zero heap).
+    pub fn discard_ring<S: PcmChunkSource>(&mut self, src: &mut S) {
+        let ch = src.channels().max(1) as usize;
+        let max_frames = (self.scratch.len() / ch) as u32;
+        if max_frames == 0 {
+            return;
+        }
+        for _ in 0..512 {
+            if src.pop_chunk(&mut self.scratch, max_frames).is_none() {
+                break;
+            }
         }
     }
 
@@ -382,7 +508,13 @@ impl RtRenderState {
                     )
                 }
             };
-            let (epoch, flags, _clk) = unpack_sync_epoch_flags(epoch_flags);
+            let (epoch, mut flags, clk) = unpack_sync_epoch_flags(epoch_flags);
+            if meta.anchor.is_some() {
+                if self.last_remote_clk_epoch[slot].is_some_and(|prev| prev != clk) {
+                    flags |= SYNC_FLAG_CLOCK_JUMP;
+                }
+                self.last_remote_clk_epoch[slot] = Some(clk);
+            }
             let mut off = 0usize;
             let mut cur_ts = ts;
             let mut cur_seq = seq;
@@ -403,6 +535,7 @@ impl RtRenderState {
                 if outcome != midisplay_audio::EnqueueOutcome::Accepted {
                     self.remote_enqueue_rejects = self.remote_enqueue_rejects.saturating_add(1);
                 }
+                flags &= !SYNC_FLAG_CLOCK_JUMP;
                 cur_ts = cur_ts.saturating_add(self.frames_to_us(n as u32));
                 cur_seq = cur_seq.wrapping_add(1);
                 off += n;
@@ -422,6 +555,7 @@ impl RtRenderState {
             p.out_vol_pct
         };
         self.mixer.set_output_volume(out_vol, p.out_muted);
+        let solo_target_ms = (p.solo_target_ms_x10.max(20) as f32) * 0.1;
         for slot in 0..RT_SOURCE_SLOTS {
             self.mixer.set_source_config(
                 slot,
@@ -434,6 +568,9 @@ impl RtRenderState {
             if slot >= 1 {
                 self.mixer
                     .set_source_dtx_sleeping(slot, p.source_dtx_sleeping[slot]);
+                if let Some(buf) = self.mixer.remote_buffer_mut(slot) {
+                    buf.set_solo_target_ms(solo_target_ms);
+                }
             }
         }
         self.applied = Some(*p);
@@ -453,9 +590,28 @@ impl RtRenderState {
         dac_output_mono_us: i64,
         at: &RtEndpointAtomics,
     ) -> RtRenderOutcome {
+        self.render_with_reset_control(out, frames, clock, dac_output_mono_us, at, true)
+    }
+
+    /// Renders `frames` stereo frames with explicit control over whether `pending_reset` is
+    /// consumed inside `render`. FFI callers that also own the SPSC ring consumers pass
+    /// `consume_pending_reset = false` and handle `take_pending_reset()` before draining and
+    /// after rendering so SPSC rings and telemetry are never left partially reset.
+    pub fn render_with_reset_control(
+        &mut self,
+        out: &mut [f32],
+        frames: usize,
+        clock: &ClockSnapshot,
+        dac_output_mono_us: i64,
+        at: &RtEndpointAtomics,
+        consume_pending_reset: bool,
+    ) -> RtRenderOutcome {
         let frames = frames.min(out.len() / 2);
         if frames == 0 {
             return RtRenderOutcome::default();
+        }
+        if consume_pending_reset && at.take_pending_reset() {
+            self.reset();
         }
         let params = at.load_params();
         if self.applied != Some(params) {
@@ -497,22 +653,32 @@ impl RtRenderState {
             done += n;
         }
 
-        // Worst signed phase error across active, unmuted, primed sources.
+        // Worst signed phase error & lock-free RT telemetry aggregation across sources.
         let mut worst: i32 = 0;
-        if params.source_active[0]
-            && !params.source_host_muted[0]
-            && self.mixer.local_delay_line().available_frames() > 0
-        {
-            worst = self.mixer.local_delay_line().last_phase_error_us();
+        let mut total_plc_frames: u64 = 0;
+        let mut total_late_drops: u64 = 0;
+        let mut total_overrun_drops: u64 = self.mixer.local_delay_line().overrun_drops();
+        let mut max_buffered: usize = 0;
+        if params.source_active[0] && !params.source_host_muted[0] {
+            let local_avail = self.mixer.local_delay_line().available_frames();
+            max_buffered = max_buffered.max(local_avail);
+            if local_avail > 0 {
+                worst = self.mixer.local_delay_line().last_phase_error_us();
+            }
         }
         for slot in 1..RT_SOURCE_SLOTS {
-            if !params.source_active[slot]
-                || params.source_host_muted[slot]
-                || params.source_dtx_sleeping[slot]
-            {
-                continue;
-            }
             if let Some(buf) = self.mixer.remote_buffer(slot) {
+                let st = buf.stats();
+                total_plc_frames = total_plc_frames.saturating_add(st.plc_frames_generated);
+                total_late_drops = total_late_drops.saturating_add(st.late_drops);
+                total_overrun_drops = total_overrun_drops.saturating_add(st.overrun_drops);
+                if !params.source_active[slot]
+                    || params.source_host_muted[slot]
+                    || params.source_dtx_sleeping[slot]
+                {
+                    continue;
+                }
+                max_buffered = max_buffered.max(buf.buffered_frames());
                 if buf.is_primed() {
                     let e = buf.last_phase_error_us();
                     if e.unsigned_abs() > worst.unsigned_abs() {
@@ -523,6 +689,14 @@ impl RtRenderState {
         }
         let sync_active = at.sync_group_active.load(Ordering::Relaxed) != 0;
         at.sync_error_us.store(worst, Ordering::Relaxed);
+        at.plc_frames.store(total_plc_frames, Ordering::Relaxed);
+        at.late_drops.store(total_late_drops, Ordering::Relaxed);
+        at.overrun_drops
+            .store(total_overrun_drops, Ordering::Relaxed);
+        at.remote_enqueue_rejects
+            .store(self.remote_enqueue_rejects, Ordering::Relaxed);
+        at.active_buffered_frames
+            .store(max_buffered.min(u32::MAX as usize) as u32, Ordering::Relaxed);
         at.rendered_frames
             .fetch_add(frames as u64, Ordering::Relaxed);
         if underrun {

@@ -19,6 +19,8 @@ struct Path {
     node: Option<NodeClockDescriptor>,
     offset: i64,
     slope: f64,
+    was_measured: Option<bool>,
+    clock_gen: u8,
 }
 impl Path {
     fn sample(&mut self, sample: ProbeSample) -> Option<u32> {
@@ -156,7 +158,17 @@ impl MediaClock {
         }
         let leader = self.election.current_leader_id() == src;
         let path = self.paths.entry(src).or_default();
-        let ts = path.map(read(p, 16), arrival).unwrap_or_else(|| {
+        let mapped = path.map(read(p, 16), arrival);
+        let is_measured = mapped.is_some();
+        if path.was_measured.is_some_and(|prev| prev != is_measured) {
+            path.clock_gen = path.clock_gen.wrapping_add(1);
+            p[30] |= midisplay_audio::codec::SYNC_FLAG_CLOCK_JUMP;
+        } else {
+            p[30] &= !midisplay_audio::codec::SYNC_FLAG_CLOCK_JUMP;
+        }
+        path.was_measured = Some(is_measured);
+        p[31] = path.clock_gen;
+        let ts = mapped.unwrap_or_else(|| {
             p[24..28].fill(0); // No absolute priming on an unmeasured or stale path.
             arrival
         });

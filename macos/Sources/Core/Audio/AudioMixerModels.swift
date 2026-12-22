@@ -1269,9 +1269,14 @@ public enum AudioBypassPolicy {
         hasTransientDegradedOutputs: Bool = false,
         localHostId: String? = nil,
         defaultOutputEffectiveRoutedHosts: [String]? = nil,
-        shouldActivateAec3: Bool = false
+        shouldActivateAec3: Bool = false,
+        defaultOutputGainMode: OutputGainControlMode? = nil,
+        defaultOutputVolume: Int = 100
     ) -> Bool {
         guard !shouldActivateAec3 else {
+            return false
+        }
+        if defaultOutputGainMode == .pureSoftwareDigital && defaultOutputVolume < 100 {
             return false
         }
         guard !hasIncomingRemoteStreams && !hasRemoteSubscribersToLocalSystemAudio else {
@@ -1301,6 +1306,194 @@ public enum AudioBypassPolicy {
         }
         return true
     }
+}
+
+// MARK: - Per-Source SyncGroup Evaluation Policy
+
+public struct AudioSyncGroupEvaluation: Equatable, Sendable {
+    public let maxOutputsPerSource: UInt32
+    public let hasRemoteInSyncGroup: Bool
+    public let maxRemoteBudgetUs: UInt32
+
+    public init(
+        maxOutputsPerSource: UInt32,
+        hasRemoteInSyncGroup: Bool,
+        maxRemoteBudgetUs: UInt32
+    ) {
+        self.maxOutputsPerSource = maxOutputsPerSource
+        self.hasRemoteInSyncGroup = hasRemoteInSyncGroup
+        self.maxRemoteBudgetUs = maxRemoteBudgetUs
+    }
+}
+
+public enum AudioSyncGroupPolicy {
+    public static let wiredRemoteBudgetUs: UInt32 = 25_000
+    public static let wifiRemoteBudgetUs: UInt32 = 45_000
+
+    /// 按单音源主机 `S_m` 独立计算其有效路由目标数 `|G(S_m)|`，避免将无关主机的独立本地输出混算误触发 SyncGroup。
+    public static func evaluate(
+        state: DistributedAudioMixerState,
+        activeOutputs: [AudioEndpointDescriptor],
+        onlineHostIds: Set<String>,
+        localHostId: String,
+        hasRemoteSubscription: Bool,
+        isWifi: Bool
+    ) -> AudioSyncGroupEvaluation {
+        var maxOutputsPerSource: UInt32 = 0
+        var hasRemoteInAnyMultiOutputSource = false
+        var hasCrossHostRoute = false
+
+        for sourceHostId in onlineHostIds {
+            let srcState = state.hostSources[sourceHostId]
+            let srcLive = !(srcState?.muted ?? false) && (srcState?.volume ?? 100) > 0
+            guard srcLive else { continue }
+
+            var targetCount: UInt32 = 0
+            var crossesHost = false
+            for out in activeOutputs {
+                let routed = AudioMixerStateReducer.resolveEffectiveRoutedHosts(
+                    state: state,
+                    outputGlobalId: out.globalId,
+                    onlineHostIds: onlineHostIds
+                )
+                guard routed.contains(sourceHostId) else { continue }
+                targetCount &+= 1
+                if out.hostId != sourceHostId {
+                    crossesHost = true
+                }
+            }
+            if targetCount > maxOutputsPerSource {
+                maxOutputsPerSource = targetCount
+            }
+            if crossesHost {
+                hasCrossHostRoute = true
+                if targetCount >= 2 {
+                    hasRemoteInAnyMultiOutputSource = true
+                }
+            }
+        }
+
+        let needsRemoteBudget = hasRemoteInAnyMultiOutputSource || hasCrossHostRoute || hasRemoteSubscription
+        let remoteBudgetUs: UInt32 = needsRemoteBudget
+            ? (isWifi ? wifiRemoteBudgetUs : wiredRemoteBudgetUs)
+            : 0
+        return AudioSyncGroupEvaluation(
+            maxOutputsPerSource: maxOutputsPerSource,
+            hasRemoteInSyncGroup: needsRemoteBudget,
+            maxRemoteBudgetUs: remoteBudgetUs
+        )
+    }
+}
+
+// MARK: - Duplicate External Display Audio Name Disambiguation (Monochrome, Zero Emoji)
+
+public enum DisplayAudioOrientation: String, Equatable, Sendable {
+    case landscape = "横屏"
+    case portrait = "竖屏"
+}
+
+public struct DisplayAudioDisambiguationMeta: Equatable, Sendable {
+    public let interfaceLabel: String?
+    public let orientation: DisplayAudioOrientation?
+
+    public init(interfaceLabel: String? = nil, orientation: DisplayAudioOrientation? = nil) {
+        self.interfaceLabel = interfaceLabel
+        self.orientation = orientation
+    }
+}
+
+/// 当本机存在多个相同 `displayName` 的外接显示器音频输出时，按接口类型（`DP` / `HDMI` / `USB-C`）与屏幕方向（`竖屏` / `横屏`）
+/// 生成简洁单色区分后缀；若接口与方向仍无法唯一区分，则按 `platformUid` 稳定顺序附加 `#1` / `#2`。
+/// 严格遵循 DESIGN.md 规范，严禁任何 Emoji。
+public func disambiguateDuplicateDisplayAudioNames(
+    _ outputs: [AudioEndpointDescriptor],
+    metadataByGlobalId: [String: DisplayAudioDisambiguationMeta]
+) -> [AudioEndpointDescriptor] {
+    var displayIndicesByName: [String: [Int]] = [:]
+    for (idx, desc) in outputs.enumerated() where !desc.isInput && desc.kind == .displaySpeaker {
+        let baseName = desc.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !baseName.isEmpty else { continue }
+        displayIndicesByName[baseName, default: []].append(idx)
+    }
+
+    var result = outputs
+    for (baseName, indices) in displayIndicesByName where indices.count >= 2 {
+        let metas: [(idx: Int, iface: String, orient: String)] = indices.map { idx in
+            let gid = outputs[idx].globalId
+            let m = metadataByGlobalId[gid]
+            let iface = (m?.interfaceLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let orient = m?.orientation?.rawValue ?? ""
+            return (idx: idx, iface: iface, orient: orient)
+        }
+
+        let distinctIfaces = Set(metas.map(\.iface).filter { !$0.isEmpty })
+        let distinctOrients = Set(metas.map(\.orient).filter { !$0.isEmpty })
+        let includeIface = !distinctIfaces.isEmpty
+            && (distinctIfaces.count > 1 || distinctOrients.count <= 1)
+        let includeOrient = !distinctOrients.isEmpty && distinctOrients.count > 1
+
+        var baseTagByIndex: [Int: String] = [:]
+        var indicesByTag: [String: [Int]] = [:]
+        for item in metas {
+            var parts: [String] = []
+            if includeIface && !item.iface.isEmpty {
+                parts.append(item.iface)
+            }
+            if includeOrient && !item.orient.isEmpty {
+                parts.append(item.orient)
+            }
+            let tag = parts.joined(separator: " ")
+            baseTagByIndex[item.idx] = tag
+            indicesByTag[tag, default: []].append(item.idx)
+        }
+
+        for (tag, collidingIndices) in indicesByTag {
+            if collidingIndices.count == 1, let onlyIdx = collidingIndices.first {
+                let d = result[onlyIdx]
+                let newName = tag.isEmpty ? baseName : "\(baseName) (\(tag))"
+                result[onlyIdx] = AudioEndpointDescriptor(
+                    globalId: d.globalId,
+                    hostId: d.hostId,
+                    hostShortName: d.hostShortName,
+                    platformUid: d.platformUid,
+                    displayName: newName,
+                    isInput: d.isInput,
+                    kind: d.kind,
+                    gainMode: d.gainMode,
+                    linkedDisplayKey: d.linkedDisplayKey,
+                    isOnline: d.isOnline,
+                    isSuspendedByDisconnect: d.isSuspendedByDisconnect
+                )
+            } else {
+                let ordered = collidingIndices.sorted { a, b in
+                    if outputs[a].platformUid != outputs[b].platformUid {
+                        return outputs[a].platformUid < outputs[b].platformUid
+                    }
+                    return outputs[a].globalId < outputs[b].globalId
+                }
+                for (seqIdx, targetIdx) in ordered.enumerated() {
+                    let d = result[targetIdx]
+                    let ordinal = "#\(seqIdx + 1)"
+                    let newName = tag.isEmpty ? "\(baseName) \(ordinal)" : "\(baseName) (\(tag) \(ordinal))"
+                    result[targetIdx] = AudioEndpointDescriptor(
+                        globalId: d.globalId,
+                        hostId: d.hostId,
+                        hostShortName: d.hostShortName,
+                        platformUid: d.platformUid,
+                        displayName: newName,
+                        isInput: d.isInput,
+                        kind: d.kind,
+                        gainMode: d.gainMode,
+                        linkedDisplayKey: d.linkedDisplayKey,
+                        isOnline: d.isOnline,
+                        isSuspendedByDisconnect: d.isSuspendedByDisconnect
+                    )
+                }
+            }
+        }
+    }
+
+    return result
 }
 
 // MARK: - 0x42 State Sync Lamport Sequence Helper (XPLAT-P0-1)
