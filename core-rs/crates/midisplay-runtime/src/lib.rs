@@ -19,8 +19,8 @@ pub use agent_gate::{
 };
 use arc_swap::ArcSwap;
 pub use audio_ctl::{
-    compute_mda1_tag64, CalibrationPoll, EndpointRegistration, IngestReport, PumpReport,
-    RemoteNetStats, LOCAL_CAPTURE_LATENCY_US, MDC1_FRAME_LEN,
+    compute_mda1_tag64, AudioEndpointTelemetry, CalibrationPoll, EndpointRegistration,
+    IngestReport, PumpReport, RemoteNetStats, LOCAL_CAPTURE_LATENCY_US, MDC1_FRAME_LEN,
 };
 pub use audio_rt::{
     pack_remote_tag, pack_sync_epoch_flags, unpack_remote_tag, unpack_sync_epoch_flags, ChunkMeta,
@@ -288,6 +288,7 @@ pub struct CoreStateSnapshot {
 
 /// One registered local audio endpoint with all heap-stable, pre-allocated RT resources.
 struct RegisteredEndpoint {
+    active: bool,
     info: AudioEndpointInfo,
     is_input: bool,
     /// Host capture/push ring (`MdAudioCaptureRing`), producer = host RT capture thread.
@@ -575,13 +576,30 @@ impl CoreRuntime {
                     "endpoint_slot already registered with different parameters".into(),
                 ));
             }
+            let needs_reset = !existing.active || existing.info.global_id != global_id;
+            let latency_changed = existing.info.hw_latency_us != initial_hw_latency_us;
+            existing.active = true;
             existing.info.global_id = global_id;
             existing.info.hw_latency_us = initial_hw_latency_us;
+            if needs_reset {
+                existing.info.gain_percent = 100;
+                existing.info.muted = false;
+                existing.net_stats = RemoteNetStats::default();
+                existing.atomics.reset_for_reuse();
+            }
             existing
                 .atomics
                 .hw_latency_us
                 .store(initial_hw_latency_us, std::sync::atomic::Ordering::Release);
-            let reg = Self::registration_of(existing, false);
+            let reg = Self::registration_of(existing, false, needs_reset);
+            if needs_reset {
+                guard.audio.clear_endpoint_state(endpoint_slot, is_input);
+            }
+            if needs_reset || latency_changed {
+                let now = self.clock_source.now_us();
+                self.update_group_delay_locked(&mut guard, now);
+                Self::refresh_audio_snapshot_fields(&mut guard);
+            }
             Self::sync_endpoints_and_publish(&self.snapshot_store, &mut guard);
             return Ok(EndpointRegistration {
                 generation: guard.state.generation,
@@ -613,6 +631,7 @@ impl CoreRuntime {
             muted: false,
         };
         let ep = RegisteredEndpoint {
+            active: true,
             info,
             is_input,
             capture_ring,
@@ -621,8 +640,11 @@ impl CoreRuntime {
             atomics,
             net_stats: RemoteNetStats::default(),
         };
-        let reg = Self::registration_of(&ep, true);
+        let reg = Self::registration_of(&ep, true, false);
         guard.endpoints.insert(endpoint_slot, ep);
+        let now = self.clock_source.now_us();
+        self.update_group_delay_locked(&mut guard, now);
+        Self::refresh_audio_snapshot_fields(&mut guard);
         Self::sync_endpoints_and_publish(&self.snapshot_store, &mut guard);
         Ok(EndpointRegistration {
             generation: guard.state.generation,
@@ -630,7 +652,41 @@ impl CoreRuntime {
         })
     }
 
-    fn registration_of(ep: &RegisteredEndpoint, newly_created: bool) -> EndpointRegistration {
+    /// Releases a registered local audio endpoint slot without dropping its underlying SPSC
+    /// rings (preserving RT memory safety). Clears RX pipelines, pumps, network stats, and
+    /// marks the RT atomics with `pending_reset = true` so subsequent reuse starts clean.
+    pub fn release_local_audio_endpoint(&self, endpoint_slot: u32) -> Result<(), RuntimeError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| RuntimeError::Io("runtime mutex poisoned".into()))?;
+        if guard.state.shutdown {
+            return Err(RuntimeError::NotInitialized);
+        }
+        let Some(ep) = guard.endpoints.get_mut(&endpoint_slot).filter(|e| e.active) else {
+            return Err(RuntimeError::InvalidArg(
+                "unknown or already released endpoint_slot".into(),
+            ));
+        };
+        let is_input = ep.is_input;
+        ep.active = false;
+        ep.info.gain_percent = 100;
+        ep.info.muted = false;
+        ep.net_stats = RemoteNetStats::default();
+        ep.atomics.reset_for_reuse();
+        guard.audio.clear_endpoint_state(endpoint_slot, is_input);
+        let now = self.clock_source.now_us();
+        self.update_group_delay_locked(&mut guard, now);
+        Self::refresh_audio_snapshot_fields(&mut guard);
+        Self::sync_endpoints_and_publish(&self.snapshot_store, &mut guard);
+        Ok(())
+    }
+
+    fn registration_of(
+        ep: &RegisteredEndpoint,
+        newly_created: bool,
+        needs_rt_reset: bool,
+    ) -> EndpointRegistration {
         EndpointRegistration {
             endpoint_slot: ep.info.endpoint_slot,
             is_input: ep.is_input,
@@ -641,17 +697,19 @@ impl CoreRuntime {
             remote_ring: ep.remote_ring.as_ref().map(OwnedSpscAudioRing::header_ptr),
             atomics: Arc::clone(&ep.atomics),
             newly_created,
+            needs_rt_reset,
             generation: 0,
         }
     }
 
-    /// Looks up the (stable) RT resources of an already registered endpoint.
+    /// Looks up the (stable) RT resources of an already registered active endpoint.
     pub fn endpoint_registration(&self, endpoint_slot: u32) -> Option<EndpointRegistration> {
         let guard = self.inner.lock().ok()?;
         guard
             .endpoints
             .get(&endpoint_slot)
-            .map(|ep| Self::registration_of(ep, false))
+            .filter(|ep| ep.active)
+            .map(|ep| Self::registration_of(ep, false, false))
     }
 
     /// Local host short id (`SourceHostShortId` of locally produced audio).
@@ -697,7 +755,7 @@ impl CoreRuntime {
         Ok(guard.state.generation)
     }
 
-    /// Updates reported hardware latency for a registered audio endpoint.
+    /// Updates reported hardware latency for a registered active audio endpoint and refreshes `D_group`.
     pub fn update_audio_endpoint_latency(
         &self,
         endpoint_slot: u32,
@@ -710,13 +768,19 @@ impl CoreRuntime {
         if guard.state.shutdown {
             return Err(RuntimeError::NotInitialized);
         }
-        let Some(ep) = guard.endpoints.get_mut(&endpoint_slot) else {
+        let Some(ep) = guard.endpoints.get_mut(&endpoint_slot).filter(|e| e.active) else {
             return Err(RuntimeError::InvalidArg("unknown endpoint_slot".into()));
         };
+        let changed = ep.info.hw_latency_us != hw_latency_us;
         ep.info.hw_latency_us = hw_latency_us;
         ep.atomics
             .hw_latency_us
             .store(hw_latency_us, std::sync::atomic::Ordering::Release);
+        if changed {
+            let now = self.clock_source.now_us();
+            self.update_group_delay_locked(&mut guard, now);
+            Self::refresh_audio_snapshot_fields(&mut guard);
+        }
         Self::sync_endpoints_and_publish(&self.snapshot_store, &mut guard);
         Ok(guard.state.generation)
     }
@@ -848,27 +912,35 @@ impl CoreRuntime {
                 let slot = u32::try_from(intent.int_arg0)
                     .map_err(|_| RuntimeError::InvalidArg("negative endpoint slot".into()))?;
                 let gain = intent.int_arg1.clamp(0, 100) as u8;
-                if let Some(ep) = guard.endpoints.get_mut(&slot) {
+                if let Some(ep) = guard.endpoints.get_mut(&slot).filter(|e| e.active) {
                     ep.info.gain_percent = gain;
                     ep.atomics
                         .out_vol_pct
                         .store(gain, std::sync::atomic::Ordering::Relaxed);
                 }
-                guard.state.audio.endpoints =
-                    guard.endpoints.values().map(|e| e.info.clone()).collect();
+                guard.state.audio.endpoints = guard
+                    .endpoints
+                    .values()
+                    .filter(|e| e.active)
+                    .map(|e| e.info.clone())
+                    .collect();
             }
             MdIntentKind::AudioSetEndpointMute => {
                 let slot = u32::try_from(intent.int_arg0)
                     .map_err(|_| RuntimeError::InvalidArg("negative endpoint slot".into()))?;
                 let muted = intent.int_arg1 != 0;
-                if let Some(ep) = guard.endpoints.get_mut(&slot) {
+                if let Some(ep) = guard.endpoints.get_mut(&slot).filter(|e| e.active) {
                     ep.info.muted = muted;
                     ep.atomics
                         .muted
                         .store(u8::from(muted), std::sync::atomic::Ordering::Release);
                 }
-                guard.state.audio.endpoints =
-                    guard.endpoints.values().map(|e| e.info.clone()).collect();
+                guard.state.audio.endpoints = guard
+                    .endpoints
+                    .values()
+                    .filter(|e| e.active)
+                    .map(|e| e.info.clone())
+                    .collect();
             }
             MdIntentKind::AudioSetCalibratedOffset => {
                 let clamped = intent.int_arg0.clamp(-250_000, 250_000) as i32;
@@ -1899,7 +1971,12 @@ impl CoreRuntime {
     }
 
     fn sync_endpoints_and_publish(store: &ArcSwap<CoreStateSnapshot>, inner: &mut RuntimeInner) {
-        inner.state.audio.endpoints = inner.endpoints.values().map(|e| e.info.clone()).collect();
+        inner.state.audio.endpoints = inner
+            .endpoints
+            .values()
+            .filter(|e| e.active)
+            .map(|e| e.info.clone())
+            .collect();
         Self::publish(store, inner);
     }
 

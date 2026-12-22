@@ -480,6 +480,8 @@ pub unsafe extern "C" fn md_audio_register_local_endpoint(
                     remote: remote_c,
                     clock: core.runtime.clock_reader().clone(),
                 });
+            } else if reg.needs_rt_reset {
+                let _ = slot.try_reset_if_idle();
             }
         }
 
@@ -497,6 +499,87 @@ pub unsafe extern "C" fn md_audio_register_local_endpoint(
         }
         notify_snapshot(&core.callbacks, new_gen);
         MdStatus::MdOk
+    })
+}
+
+/// Releases a registered local audio endpoint slot, clearing its control-plane RX pipelines,
+/// pumps, and RT render/buffer state without freeing the underlying SPSC rings (RT-safe).
+///
+/// # Safety
+/// `handle` must be a live `MdCoreRuntime` handle if non-null.
+#[no_mangle]
+pub unsafe extern "C" fn md_audio_release_local_endpoint(
+    handle: *mut MdCoreRuntime,
+    endpoint_slot: u32,
+) -> MdStatus {
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        let gen_before = core.runtime.snapshot().generation;
+        let res = core.runtime.release_local_audio_endpoint(endpoint_slot);
+        if res.is_ok() {
+            if let Some(slot) = core.render_ctx.slots.get(endpoint_slot) {
+                let _ = slot.try_reset_if_idle();
+            }
+        }
+        notify_if_changed(core, gen_before);
+        match res {
+            Ok(()) => MdStatus::MdOk,
+            Err(e) => map_runtime_error(&e),
+        }
+    })
+}
+
+/// Reads lock-free RT + network telemetry for a specific active audio endpoint slot, or
+/// aggregates across all active output endpoints when `endpoint_slot == UINT32_MAX`.
+///
+/// # Safety
+/// `handle` must be a live `MdCoreRuntime` handle and `out_telemetry` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn md_audio_read_endpoint_telemetry(
+    handle: *mut MdCoreRuntime,
+    endpoint_slot: u32,
+    out_telemetry: *mut MdAudioEndpointTelemetry,
+) -> MdStatus {
+    if !out_telemetry.is_null() {
+        // SAFETY: Caller guarantees non-null `out_telemetry` is writable.
+        unsafe {
+            *out_telemetry = MdAudioEndpointTelemetry::default();
+        }
+    }
+    // SAFETY: Caller passes a live handle or null.
+    let Some(core) = (unsafe { core_ref(handle) }) else {
+        return MdStatus::MdErrInvalidArg;
+    };
+    if out_telemetry.is_null() {
+        return MdStatus::MdErrInvalidArg;
+    }
+    ffi_guard!(Some(&core.callbacks), MdStatus::MdErrInternalPanic, {
+        match core.runtime.read_audio_endpoint_telemetry(endpoint_slot) {
+            Ok(t) => {
+                // SAFETY: `out_telemetry` was validated non-null above.
+                unsafe {
+                    *out_telemetry = MdAudioEndpointTelemetry {
+                        rendered_frames: t.rendered_frames,
+                        underrun_callbacks: t.underrun_callbacks,
+                        plc_frames: t.plc_frames,
+                        late_drops: t.late_drops,
+                        overrun_drops: t.overrun_drops,
+                        remote_enqueue_rejects: t.remote_enqueue_rejects,
+                        jitter_us: t.jitter_us,
+                        net_p99_us: t.net_p99_us,
+                        sync_error_us: t.sync_error_us,
+                        active_buffered_frames: t.active_buffered_frames,
+                        rx_packets: t.rx_packets,
+                        lost_packets: t.lost_packets,
+                    };
+                }
+                MdStatus::MdOk
+            }
+            Err(e) => map_runtime_error(&e),
+        }
     })
 }
 
@@ -624,6 +707,11 @@ pub unsafe extern "C" fn md_audio_render_mix_f32(
         let ctx = unsafe { &*ctx };
         let outcome = ctx.slots.get(endpoint_slot).and_then(|slot| {
             slot.try_enter_rt(|d| {
+                if d.atomics.take_pending_reset() {
+                    d.state.discard_ring(&mut d.local);
+                    d.state.discard_ring(&mut d.remote);
+                    d.state.reset();
+                }
                 d.state.drain_local(&mut d.local);
                 d.state.drain_remote(&mut d.remote);
                 let clock = d.clock.snapshot();

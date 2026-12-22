@@ -1127,3 +1127,268 @@ fn l4_regression_multi_output_render_slot_fanout_does_not_dedup_second_slot() {
         assert!(o1.frames > 0, "render_slot 1 must receive Opus frame independently");
     }
 }
+
+#[test]
+fn media_clock_convergence_15ms_backjump_never_blackholes_playout() {
+    use midisplay_audio::encode_mda2_pcm16_packet;
+    use midisplay_runtime::media_clock::{MediaClock, SIZE};
+
+    let t0 = 80_000_000i64;
+    let clock = Arc::new(VClock(AtomicI64::new(t0)));
+    let rt_sink = make_rt(HOST_B, &clock);
+    rt_sink
+        .register_local_audio_endpoint_ex(0, false, 48_000, 2, 10_000, "b::spk".into())
+        .unwrap();
+
+    let mut mc_sink = MediaClock::new(
+        HOST_B,
+        HostId::parse(HOST_B).unwrap().short_id().get(),
+        0,
+    )
+    .unwrap();
+    let mut mc_src = MediaClock::new(
+        HOST_A,
+        HostId::parse(HOST_A).unwrap().short_id().get(),
+        1,
+    )
+    .unwrap();
+    let src_short = HostId::parse(HOST_A).unwrap().short_id().get();
+
+    let mut remote_ring = MockRing::new(2);
+    let mut state = RtRenderState::new(48_000, &rt_sink.chirp_reference());
+    let reg = rt_sink.endpoint_registration(0).unwrap();
+    let mut out = vec![0.0f32; 240 * 2];
+
+    let vfc = VerFlagsCodec {
+        version: 2,
+        dtx: false,
+        encrypted: true,
+        channels: 2,
+        codec_id: CODEC_ID_PCM16LE,
+    };
+    let mut pkt = [0u8; 40 + 960];
+    let mut probe_req = [0u8; SIZE];
+    let mut probe_reply = [0u8; SIZE];
+    let peer_clock_delta = 50_000_000i64; // peer monotonic clock is +50s ahead of sink
+    let net_one_way_us = 15_000i64; // 15 ms network latency -> arrival is 15ms ahead of mapped capture_ts!
+
+    // Phase 1: 12 packets arrive while MediaClock path is unmeasured -> stamped with `arrival`!
+    // Packet 0 triggers probe_req; we intentionally withhold probe_reply until packet 12 so
+    // the playout buffer primes and renders on the unmeasured `arrival` timeline first!
+    let mut pending_probe = false;
+    let mut probe_sent_t = 0i64;
+    for seq in 0..12u32 {
+        let capture_local_us = t0 + i64::from(seq) * 5_000;
+        let arrival_us = capture_local_us + net_one_way_us;
+        clock.set(arrival_us);
+        let hdr = Mda2FrameHeader {
+            ver_flags_codec: vfc.to_byte(),
+            stream_kind: STREAM_KIND_HOST_SYSTEM_AUDIO,
+            frame_samples: 240,
+            source_host_short_id: src_short,
+            seq_num: seq,
+            unified_capture_ts_us: capture_local_us + peer_clock_delta,
+            group_playout_delay_us: 0,
+            sync_epoch: 1,
+            sync_flags: 0,
+            clk_epoch_low8: 0,
+            auth_tag64: [0; 8],
+        };
+        let len = encode_mda2_pcm16_packet(&hdr, &[0.4f32; 480], &mut pkt).unwrap();
+        let rc = mc_sink.receive(&mut pkt[..len], arrival_us, arrival_us, &mut probe_req);
+        if rc == Some(3) && !pending_probe {
+            pending_probe = true;
+            probe_sent_t = arrival_us;
+        }
+        rt_sink
+            .ingest_remote_audio_packet(0, &pkt[..len], arrival_us, &mut remote_ring)
+            .unwrap();
+        state.drain_remote(&mut remote_ring);
+        let snap = rt_sink.clock_reader().snapshot();
+        state.render(&mut out, 240, &snap, arrival_us + 10_000, &reg.atomics);
+    }
+    assert!(pending_probe);
+    assert!(state.mixer().remote_buffer(1).unwrap().is_primed());
+
+    // Complete probe exchange so MediaClock path transitions `unmeasured -> measured`!
+    assert_eq!(
+        mc_src.receive(
+            &mut probe_req,
+            probe_sent_t + peer_clock_delta + 100,
+            probe_sent_t + peer_clock_delta + 110,
+            &mut probe_reply
+        ),
+        Some(2)
+    );
+    assert_eq!(
+        mc_sink.receive(&mut probe_reply, probe_sent_t + 210, probe_sent_t + 210, &mut probe_req),
+        Some(0)
+    );
+
+    // Phase 2: Next 20 packets now map to `capture_local_us` = `arrival_us - 15_000` (15 ms back-jump!).
+    let mut post_conv_peak = 0.0f32;
+    for seq in 12..32u32 {
+        let capture_local_us = t0 + i64::from(seq) * 5_000;
+        let arrival_us = capture_local_us + net_one_way_us;
+        clock.set(arrival_us);
+        let hdr = Mda2FrameHeader {
+            ver_flags_codec: vfc.to_byte(),
+            stream_kind: STREAM_KIND_HOST_SYSTEM_AUDIO,
+            frame_samples: 240,
+            source_host_short_id: src_short,
+            seq_num: seq,
+            unified_capture_ts_us: capture_local_us + peer_clock_delta,
+            group_playout_delay_us: 0,
+            sync_epoch: 1,
+            sync_flags: 0,
+            clk_epoch_low8: 0,
+            auth_tag64: [0; 8],
+        };
+        let len = encode_mda2_pcm16_packet(&hdr, &[0.6f32; 480], &mut pkt).unwrap();
+        let rc = mc_sink.receive(&mut pkt[..len], arrival_us, arrival_us, &mut probe_req);
+        assert!(matches!(rc, Some(1) | Some(3)));
+        rt_sink
+            .ingest_remote_audio_packet(0, &pkt[..len], arrival_us, &mut remote_ring)
+            .unwrap();
+        state.drain_remote(&mut remote_ring);
+        let snap = rt_sink.clock_reader().snapshot();
+        state.render(&mut out, 240, &snap, arrival_us + 10_000, &reg.atomics);
+        if seq >= 20 {
+            for &s in &out {
+                post_conv_peak = post_conv_peak.max(s.abs());
+            }
+        }
+    }
+    assert_eq!(
+        state.mixer().remote_buffer(1).unwrap().stats().late_drops,
+        0,
+        "MediaClock unmeasured->measured 15ms back-jump must NOT trigger Zero-Ratchet late drops"
+    );
+    assert!(
+        post_conv_peak > 0.3,
+        "playback must remain audible after MediaClock convergence (peak={post_conv_peak})"
+    );
+}
+
+#[test]
+fn local_512_frame_24_67ms_hw_latency_solo_and_sync_group_floor_zero_underrun() {
+    use midisplay_audio::sync_fsm::MARGIN_WIRED_US;
+
+    let t0 = 90_000_000i64;
+    let clock = Arc::new(VClock(AtomicI64::new(t0)));
+    let rt = make_rt(HOST_A, &clock);
+
+    // Slot 0: local capture; Slot 1: builtin speaker (10 ms); Slot 2: external monitor (24.67 ms).
+    rt.register_local_audio_endpoint_ex(0, true, 48_000, 2, 0, "cap".into())
+        .unwrap();
+    rt.register_local_audio_endpoint_ex(1, false, 48_000, 2, 10_000, "builtin".into())
+        .unwrap();
+    rt.register_local_audio_endpoint_ex(2, false, 48_000, 2, 24_667, "ext-monitor".into())
+        .unwrap();
+
+    // 1. Solo mode: 512-frame callbacks with 5 ms capture cadence on 24.67 ms external monitor -> zero underrun!
+    let mut cap_ring = MockRing::new(2);
+    let mut local_ring_2 = MockRing::new(2);
+    let mut state = RtRenderState::new(48_000, &rt.chirp_reference());
+    let reg2 = rt.endpoint_registration(2).unwrap();
+    let mut out512 = vec![0.0f32; 512 * 2];
+    let mut next_cap_idx = 0i64;
+    let mut solo_underruns = 0u32;
+    let mut solo_peak = 0.0f32;
+
+    for cb in 0..60i64 {
+        let now_us = t0 + (cb * 512 * 1_000_000) / 48_000;
+        while t0 + next_cap_idx * 5_000 <= now_us {
+            let cap_ts = t0 + next_cap_idx * 5_000;
+            clock.set(cap_ts + 5_000);
+            assert!(cap_ring.push_chunk(
+                &stereo_block(0.45, 240),
+                240,
+                TimestampedRingAnchor {
+                    unified_capture_ts_us: cap_ts,
+                    ..Default::default()
+                }
+            ));
+            let mut mda2 = [0u8; 4096];
+            rt.pump_local_capture(0, Some(2), &mut cap_ring, Some(&mut local_ring_2), &mut mda2)
+                .unwrap();
+            next_cap_idx += 1;
+        }
+        state.drain_local(&mut local_ring_2);
+        let snap = rt.clock_reader().snapshot();
+        let res = state.render(&mut out512, 512, &snap, now_us + 24_667, &reg2.atomics);
+        if res.underrun {
+            solo_underruns += 1;
+        }
+        for &s in &out512 {
+            solo_peak = solo_peak.max(s.abs());
+        }
+    }
+    assert_eq!(solo_underruns, 0, "Solo 512-frame playback on 24.67ms hw must have zero underruns");
+    assert!(solo_peak > 0.25, "Solo playback must be audible");
+
+    // 2. SyncGroup mode with small remote budget (15 ms) and active_output_count=2:
+    // Previously truncated slot 2 and gave D_group = 24,000 us < 24,667 us!
+    // Must enforce D_group >= 24_667 + LOCAL_CAPTURE_LATENCY_US + MARGIN_WIRED_US = 33_667 us!
+    rt.set_sync_group(2, 15_000, false).unwrap();
+    let expected_floor = 24_667 + LOCAL_CAPTURE_LATENCY_US + MARGIN_WIRED_US;
+    assert!(
+        rt.group_playout_delay_us() >= expected_floor,
+        "D_group {} must be >= hw_latency + capture + margin ({expected_floor})",
+        rt.group_playout_delay_us()
+    );
+
+    // Updating external monitor hw_latency_us dynamically refreshes D_group immediately!
+    rt.update_audio_endpoint_latency(2, 30_000).unwrap();
+    let updated_floor = 30_000 + LOCAL_CAPTURE_LATENCY_US + MARGIN_WIRED_US;
+    assert!(
+        rt.group_playout_delay_us() >= updated_floor,
+        "D_group {} must refresh after update_audio_endpoint_latency ({updated_floor})",
+        rt.group_playout_delay_us()
+    );
+
+    // Render 512-frame callbacks in SyncGroup mode on slot 2 -> zero underrun and audible!
+    let mut cap_ring_sg = MockRing::new(2);
+    let mut local_ring_sg = MockRing::new(2);
+    let mut state_sg = RtRenderState::new(48_000, &rt.chirp_reference());
+    let mut next_sg_cap = 0i64;
+    let t_sg0 = t0 + 2_000_000;
+    let mut sg_underruns = 0u32;
+    let mut sg_peak = 0.0f32;
+    for cb in 0..60i64 {
+        let now_us = t_sg0 + (cb * 512 * 1_000_000) / 48_000;
+        while t_sg0 + next_sg_cap * 5_000 <= now_us {
+            let cap_ts = t_sg0 + next_sg_cap * 5_000;
+            clock.set(cap_ts + 5_000);
+            assert!(cap_ring_sg.push_chunk(
+                &stereo_block(0.5, 240),
+                240,
+                TimestampedRingAnchor {
+                    unified_capture_ts_us: cap_ts,
+                    ..Default::default()
+                }
+            ));
+            let mut mda2 = [0u8; 4096];
+            rt.pump_local_capture(
+                0,
+                Some(2),
+                &mut cap_ring_sg,
+                Some(&mut local_ring_sg),
+                &mut mda2,
+            )
+            .unwrap();
+            next_sg_cap += 1;
+        }
+        state_sg.drain_local(&mut local_ring_sg);
+        let snap = rt.clock_reader().snapshot();
+        let res = state_sg.render(&mut out512, 512, &snap, now_us + 30_000, &reg2.atomics);
+        if res.underrun {
+            sg_underruns += 1;
+        }
+        for &s in &out512 {
+            sg_peak = sg_peak.max(s.abs());
+        }
+    }
+    assert_eq!(sg_underruns, 0, "SyncGroup 512-frame playback on 30ms hw must have zero underruns");
+    assert!(sg_peak > 0.25, "SyncGroup playback must be audible");
+}
