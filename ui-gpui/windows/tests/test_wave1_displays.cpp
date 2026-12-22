@@ -920,6 +920,7 @@ void TestUnpairedPhysicalDisplaysAndRouting()
     s.physicalDisplays[0].isHdrActive = true;
     s.physicalDisplays[0].isSoftDisconnected = false;
     s.physicalDisplays[0].manualDiagonalInches = 27.0;
+    s.physicalDisplays[0].refreshRateHz = 160;
 
     std::wcsncpy(s.physicalDisplays[1].stableKey, L"PHYS_SMART_2", 95);
     std::wcsncpy(s.physicalDisplays[1].title, L"", 47); // empty title fallback check
@@ -930,6 +931,7 @@ void TestUnpairedPhysicalDisplaysAndRouting()
     s.physicalDisplays[1].isBuiltin = false;
     s.physicalDisplays[1].isSmartMonitor = true;
     s.physicalDisplays[1].isSoftDisconnected = true;
+    s.physicalDisplays[1].refreshRateHz = 144;
 
     auto adapted = BuildFromTraySnapshot(s, kSession);
     assert(adapted.has_value());
@@ -943,6 +945,7 @@ void TestUnpairedPhysicalDisplaysAndRouting()
     assert(d0.stableId == "phys:PHYS_SMART_1");
     assert(d0.name == "Redmi G Pro 27U");
     assert(d0.width == 3840u && d0.height == 2160u);
+    assert(d0.hz == 160u);
     assert(d0.mmW == 597u && d0.mmH == 336u);
     assert(d0.light == -1 && d0.input == 0u);
     assert(!d0.off && !d0.canOff);
@@ -960,6 +963,7 @@ void TestUnpairedPhysicalDisplaysAndRouting()
     assert(d1.stableId == "phys:PHYS_SMART_2");
     assert(d1.name == "外接显示器");
     assert(d1.width == 0u && d1.height == 1080u);
+    assert(d1.hz == 144u);
     assert(d1.off && d1.canOff);
     assert(d1.detail.smart && d1.detail.hasTools);
     assert(d1.detail.status == "已软断开 · 点击可恢复连接");
@@ -1109,6 +1113,71 @@ void TestUnpairedPhysicalDisplaysAndRouting()
     assert(dedupAdapted->displays[3].detail.smart && !dedupAdapted->displays[3].detail.ddc);
 }
 
+void TestPhysicalDisplaySlotRefreshRatePropagation()
+{
+    TrayProtocol::Snapshot s{};
+    s.monitorCount = 2;
+    s.hasBuiltinDisplay = true;
+    std::wcsncpy(s.builtinDisplayName, L"Laptop OLED", 47);
+
+    std::memcpy(s.monitors[0].id, "smart-1", 8);
+    std::wcsncpy(s.monitors[0].name, L"Redmi 27U", 39);
+    std::wcsncpy(s.monitors[0].stableKey, L"KEY_BOUND_ACTIVE", 95);
+    s.monitors[0].backend = TrayProtocol::DisplayBackend::Smart;
+    s.monitors[0].online = true;
+
+    std::memcpy(s.monitors[1].id, "ddc-2", 6);
+    std::wcsncpy(s.monitors[1].name, L"Dell SoftOff", 39);
+    std::wcsncpy(s.monitors[1].stableKey, L"KEY_BOUND_OFF", 95);
+    s.monitors[1].backend = TrayProtocol::DisplayBackend::Ddc;
+    s.monitors[1].online = false;
+    s.monitors[1].isManualSoftDisconnected = true;
+
+    s.physicalDisplayCount = 5;
+    // Built-in panel with 120 Hz
+    std::wcsncpy(s.physicalDisplays[0].stableKey, L"KEY_BUILTIN", 95);
+    s.physicalDisplays[0].isBuiltin = true;
+    s.physicalDisplays[0].refreshRateHz = 120;
+    // Bound active monitor with 160 Hz
+    std::wcsncpy(s.physicalDisplays[1].stableKey, L"KEY_BOUND_ACTIVE", 95);
+    s.physicalDisplays[1].refreshRateHz = 160;
+    // Bound soft-disconnected monitor with cached 165 Hz
+    std::wcsncpy(s.physicalDisplays[2].stableKey, L"KEY_BOUND_OFF", 95);
+    s.physicalDisplays[2].isSoftDisconnected = true;
+    s.physicalDisplays[2].refreshRateHz = 165;
+    // Unpaired soft-disconnected physical display with cached 240 Hz
+    std::wcsncpy(s.physicalDisplays[3].stableKey, L"KEY_UNPAIRED_OFF", 95);
+    std::wcsncpy(s.physicalDisplays[3].title, L"Unpaired Off", 47);
+    s.physicalDisplays[3].isSoftDisconnected = true;
+    s.physicalDisplays[3].refreshRateHz = 240;
+    // Unpaired physical display with negative / unknown refreshRateHz -> stays 0
+    std::wcsncpy(s.physicalDisplays[4].stableKey, L"KEY_UNKNOWN_HZ", 95);
+    std::wcsncpy(s.physicalDisplays[4].title, L"Unknown Hz", 47);
+    s.physicalDisplays[4].refreshRateHz = -1;
+
+    auto adapted = BuildFromTraySnapshot(s, 555u);
+    assert(adapted.has_value());
+    assert(adapted->displays.size() == 5u);
+
+    // 0: bound active monitor
+    assert(adapted->displays[0].slotIndex == 0);
+    assert(adapted->displays[0].hz == 160u);
+    // 1: bound soft-disconnected monitor
+    assert(adapted->displays[1].slotIndex == 1);
+    assert(adapted->displays[1].off);
+    assert(adapted->displays[1].hz == 165u);
+    // 2: built-in display
+    assert(adapted->displays[2].builtin);
+    assert(adapted->displays[2].hz == 120u);
+    // 3: unpaired soft-disconnected physical display
+    assert(adapted->displays[3].stableId == "phys:KEY_UNPAIRED_OFF");
+    assert(adapted->displays[3].off);
+    assert(adapted->displays[3].hz == 240u);
+    // 4: negative refreshRateHz clamped to 0
+    assert(adapted->displays[4].stableId == "phys:KEY_UNKNOWN_HZ");
+    assert(adapted->displays[4].hz == 0u);
+}
+
 } // namespace
 
 int main()
@@ -1118,6 +1187,7 @@ int main()
     TestCatalogueAndAllG4Ops();
     TestCatalogOverflowAndTrayToolsMapping();
     TestUnpairedPhysicalDisplaysAndRouting();
-    std::printf("test_wave1_displays: all 5 suites passed\n");
+    TestPhysicalDisplaySlotRefreshRatePropagation();
+    std::printf("test_wave1_displays: all 6 suites passed\n");
     return 0;
 }

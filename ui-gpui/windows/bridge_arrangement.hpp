@@ -62,6 +62,11 @@ struct TopoMonitorDto
     uint32_t suspectGroup{ 0u };
     std::string suspectHint;
     std::vector<TopoPortDto> ports;
+    uint32_t hz{ 0 };
+    uint32_t displayKey{ 0 };
+    bool off{ false };
+    bool offline{ false };
+    bool activeOnLocal{ false };
 
     bool operator==(const TopoMonitorDto&) const = default;
 };
@@ -540,6 +545,11 @@ inline bool SerializeArrangementSection(
             w.KeyBool("needsActiveChoice", m.needsActiveChoice);
             w.KeyUint("suspectGroup", m.suspectGroup);
             w.KeyString("suspectHint", detail::TruncateUtf8CodePoints(m.suspectHint, kMaxArrangementNameCodePoints));
+            w.KeyUint("hz", m.hz);
+            w.KeyUint("displayKey", m.displayKey);
+            w.KeyBool("off", m.off);
+            w.KeyBool("offline", m.offline);
+            w.KeyBool("activeOnLocal", m.activeOnLocal);
 
             w.Key("ports");
             w.BeginArray();
