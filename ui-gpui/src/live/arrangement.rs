@@ -19,6 +19,8 @@ pub(super) struct Layout {
     initiator: bool,
     available: bool,
     undo: bool,
+    #[serde(default)]
+    pub(super) topology: Option<super::topology::Topology>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Drag {
@@ -42,6 +44,10 @@ impl Layout {
     pub(super) fn valid(&self) -> bool {
         let mut ids = HashSet::new();
         self.tiles.len() <= 32
+            && self
+                .topology
+                .as_ref()
+                .is_none_or(super::topology::Topology::valid)
             && self.tiles.iter().all(|t| {
                 t.id > 0
                     && ids.insert(t.id)
@@ -127,19 +133,27 @@ fn cross_host_seams(tiles: &[(&Tile, f32, f32, f32, f32)]) -> Vec<Seam> {
 impl Kit {
     pub(crate) fn physical_layout(&self, width: f32) -> Option<Div> {
         with(|s| {
-            s.snapshot
-                .layout
-                .as_ref()
-                .map(|l| self.arrangement(l, s.motion, width))
+            s.snapshot.layout.as_ref().map(|l| {
+                if self.m.layout_tab == 1 {
+                    match l.topology.as_ref() {
+                        Some(topo) => self.topology_view(topo, true),
+                        None => self.topology_empty(),
+                    }
+                } else {
+                    self.arrangement(l, s.motion, width)
+                }
+            })
         })
         .flatten()
     }
     fn arrangement(&self, l: &Layout, drag: Option<Motion>, width: f32) -> Div {
+        let suspect_count = l.topology.as_ref().map_or(0, |t| t.suspect_count);
         let mut head = row()
-            .h(ui(32.))
+            .h(ui(34.))
             .gap(ui(8.))
             .child(bold("屏幕排列", 17.))
             .child(self.count(l.tiles.len()))
+            .child(self.layout_tabs(suspect_count))
             .child(div().flex_1());
         if l.active {
             if l.initiator {
