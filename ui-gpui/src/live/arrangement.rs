@@ -87,6 +87,43 @@ impl State {
 fn op(name: &'static str) -> Action {
     Device(Op::Setting(0, name, 0))
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Seam {
+    Vertical { x: f32, top: f32, height: f32 },
+    Horizontal { left: f32, y: f32, width: f32 },
+}
+fn host_label(host: usize) -> &'static str {
+    crate::model::HOSTS.get(host).copied().unwrap_or("")
+}
+fn is_cross_host_seam(a: &Tile, b: &Tile) -> bool {
+    a.host != b.host
+}
+fn cross_host_seams(tiles: &[(&Tile, f32, f32, f32, f32)]) -> Vec<Seam> {
+    let mut seams = Vec::new();
+    for &(t1, x, y, w, h) in tiles {
+        for &(t2, a, b, c, d) in tiles {
+            if !is_cross_host_seam(t1, t2) {
+                continue;
+            }
+            let (left, top) = (x.max(a), y.max(b));
+            let (dx, dy) = ((x + w).min(a + c) - left, (y + h).min(b + d) - top);
+            if (x + w - a).abs() < 1. && dy > 5. {
+                seams.push(Seam::Vertical {
+                    x: a,
+                    top,
+                    height: dy,
+                });
+            } else if (y + h - b).abs() < 1. && dx > 5. {
+                seams.push(Seam::Horizontal {
+                    left,
+                    y: b,
+                    width: dx,
+                });
+            }
+        }
+    }
+    seams
+}
 impl Kit {
     pub(crate) fn physical_layout(&self, width: f32) -> Option<Div> {
         with(|s| {
@@ -203,6 +240,32 @@ impl Kit {
         tiles.sort_by_key(|(t, ..)| drag.is_some_and(|d| d.key == t.id));
         for &(t, x, y, w, h) in &tiles {
             let id = t.id;
+            let host = host_label(t.host);
+            let badge = if host.is_empty() || w < 56. || h < 68. {
+                None
+            } else if w >= 88. && h >= 82. {
+                Some(
+                    row()
+                        .flex_none()
+                        .max_w_full()
+                        .justify_center()
+                        .mt(ui(2.))
+                        .px(ui(8.))
+                        .py(ui(1.))
+                        .rounded_full()
+                        .bg(self.pad)
+                        .child(txt(host, 11.).text_color(self.sub).max_w_full().truncate())
+                        .into_any_element(),
+                )
+            } else {
+                Some(
+                    txt(host, 11.)
+                        .text_color(self.sub)
+                        .max_w_full()
+                        .truncate()
+                        .into_any_element(),
+                )
+            };
             stage = stage.child(
                 col()
                     .id(("layout", id as usize))
@@ -210,6 +273,7 @@ impl Kit {
                     .items_center()
                     .justify_center()
                     .gap(ui(2.))
+                    .px(ui(6.))
                     .left(relative(x / width))
                     .top(ui(y))
                     .w(relative(w / width))
@@ -220,7 +284,8 @@ impl Kit {
                     .border_1()
                     .border_color(self.sub.opacity(0.65))
                     .child(self.logo(t.host, 32.))
-                    .child(bold(t.name.clone(), 13.).truncate())
+                    .child(bold(t.name.clone(), 13.).max_w_full().truncate())
+                    .when_some(badge, |d, b| d.child(b))
                     .when(!l.active, |d| {
                         d.cursor_pointer()
                             .on_mouse_down(MouseButton::Left, move |e, window, _| {
@@ -231,31 +296,24 @@ impl Kit {
                     .on_mouse_down(MouseButton::Right, |_, _, _| dispatch(op("layout.start"))),
             );
         }
-        for &(_, x, y, w, h) in &tiles {
-            for &(_, a, b, c, d) in &tiles {
-                let (left, top) = (x.max(a), y.max(b));
-                let (dx, dy) = ((x + w).min(a + c) - left, (y + h).min(b + d) - top);
-                let seam = div()
-                    .absolute()
-                    .bg(rgb(0x34d399))
-                    .rounded_full()
-                    .shadow(vec![shade(0., 8., 0x34d399aa)]);
-                if (x + w - a).abs() < 1. && dy > 5. {
-                    stage = stage.child(
-                        seam.left(relative(a / width))
-                            .top(ui(top))
-                            .w(ui(3.))
-                            .h(ui(dy)),
-                    )
-                } else if (y + h - b).abs() < 1. && dx > 5. {
-                    stage = stage.child(
-                        seam.left(relative(left / width))
-                            .top(ui(b))
-                            .w(relative(dx / width))
-                            .h(ui(3.)),
-                    )
-                }
-            }
+        for seam_geom in cross_host_seams(&tiles) {
+            let seam = div()
+                .absolute()
+                .bg(rgb(0x34d399))
+                .rounded_full()
+                .shadow(vec![shade(0., 8., 0x34d399aa)]);
+            stage = stage.child(match seam_geom {
+                Seam::Vertical { x, top, height } => seam
+                    .left(relative(x / width))
+                    .top(ui(top))
+                    .w(ui(3.))
+                    .h(ui(height)),
+                Seam::Horizontal { left, y, width: sw } => seam
+                    .left(relative(left / width))
+                    .top(ui(y))
+                    .w(relative(sw / width))
+                    .h(ui(3.)),
+            });
         }
         if let Some(d) = drag
             && let Some(&(_, x, y, w, h)) = tiles.iter().find(|(t, ..)| t.id == d.key)
@@ -360,7 +418,20 @@ impl Kit {
 }
 #[cfg(test)]
 mod tests {
-    use super::{Drag, Layout, State, pack};
+    use super::{
+        Drag, Layout, Seam, State, Tile, cross_host_seams, host_label, is_cross_host_seam, pack,
+    };
+    fn tile(id: u32, host: usize) -> Tile {
+        Tile {
+            id,
+            name: "Mi Monitor".to_owned(),
+            host,
+            x: 0,
+            y: 0,
+            w: 100,
+            h: 100,
+        }
+    }
     fn session() -> State {
         let mut s = State::default();
         s.snapshot.layout=Some(serde_json::from_str::<Layout>(r#"{"tiles":[{"id":7,"name":"外接","host":1,"x":-600,"y":30,"w":600,"h":338}],"warp":true,"recommended":false,"active":false,"initiator":false,"available":false,"undo":false}"#).unwrap());
@@ -409,5 +480,80 @@ mod tests {
             let p = pack(x, y);
             assert_eq!(((p >> 16) as i16 as i32, p as i16 as i32), (x, y));
         }
+    }
+    #[test]
+    fn host_label_matches_shared_host_names() {
+        assert_eq!(host_label(0), "Windows");
+        assert_eq!(host_label(1), "Mac");
+        assert_eq!(host_label(2), "");
+    }
+    #[test]
+    fn same_host_adjacent_tiles_produce_no_seams() {
+        let win_a = tile(1, 0);
+        let win_b = tile(2, 0);
+        let mac_a = tile(3, 1);
+        let mac_b = tile(4, 1);
+        assert!(!is_cross_host_seam(&win_a, &win_b));
+        assert!(!is_cross_host_seam(&mac_a, &mac_b));
+        assert!(is_cross_host_seam(&win_a, &mac_a));
+        assert!(is_cross_host_seam(&mac_a, &win_a));
+        assert!(
+            cross_host_seams(&[
+                (&win_a, 0., 0., 100., 100.),
+                (&win_b, 100., 0., 100., 100.),
+                (&mac_a, 0., 200., 100., 100.),
+                (&mac_b, 0., 300., 100., 100.),
+            ])
+            .is_empty()
+        );
+    }
+    #[test]
+    fn cross_host_adjacent_tiles_require_overlap_over_five() {
+        let win = tile(1, 0);
+        let mac = tile(2, 1);
+        assert_eq!(
+            cross_host_seams(&[(&win, 0., 0., 100., 100.), (&mac, 100., 20., 100., 100.)]),
+            vec![Seam::Vertical {
+                x: 100.,
+                top: 20.,
+                height: 80.,
+            }]
+        );
+        assert_eq!(
+            cross_host_seams(&[(&win, 0., 0., 100., 100.), (&mac, 40., 100., 100., 100.)]),
+            vec![Seam::Horizontal {
+                left: 40.,
+                y: 100.,
+                width: 60.,
+            }]
+        );
+        assert!(
+            cross_host_seams(&[(&win, 0., 0., 100., 100.), (&mac, 100., 95., 100., 100.)])
+                .is_empty()
+        );
+        assert!(
+            cross_host_seams(&[(&win, 0., 0., 100., 100.), (&mac, 95., 100., 100., 100.)])
+                .is_empty()
+        );
+    }
+    #[test]
+    fn mixed_four_tile_row_only_marks_host_boundary() {
+        let w1 = tile(1, 0);
+        let w2 = tile(2, 0);
+        let m1 = tile(3, 1);
+        let m2 = tile(4, 1);
+        assert_eq!(
+            cross_host_seams(&[
+                (&w1, 0., 0., 100., 60.),
+                (&w2, 100., 0., 100., 60.),
+                (&m1, 200., 0., 100., 60.),
+                (&m2, 300., 0., 100., 60.),
+            ]),
+            vec![Seam::Vertical {
+                x: 200.,
+                top: 0.,
+                height: 60.,
+            }]
+        );
     }
 }
