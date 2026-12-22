@@ -1006,7 +1006,7 @@ impl Kit {
         let m = self.m;
         let preview_topo = live::topology::preview_topology();
         if m.layout_tab == 1 {
-            return self.topology_view(&preview_topo, false);
+            return self.topology_view(&preview_topo, false, (width - 266.).max(320.));
         }
         let head = row()
             .h(ui(34.))

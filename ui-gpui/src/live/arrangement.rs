@@ -136,7 +136,7 @@ impl Kit {
             s.snapshot.layout.as_ref().map(|l| {
                 if self.m.layout_tab == 1 {
                     match l.topology.as_ref() {
-                        Some(topo) => self.topology_view(topo, true),
+                        Some(topo) => self.topology_view(topo, true, width + 40.),
                         None => self.topology_empty(),
                     }
                 } else {
