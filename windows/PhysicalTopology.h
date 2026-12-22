@@ -204,6 +204,7 @@ namespace PhysicalTopology
         bool portrait{ false };
         bool builtin{ false };
         bool merged{ false };
+        bool isHardMatch{ false };
         bool needsActiveChoice{ false };
         uint32_t suspectGroup{ 0u };
         std::string suspectHint;
@@ -818,6 +819,23 @@ namespace PhysicalTopology
                 if (ep->manufactureYear > 0) { repYear = ep->manufactureYear; break; }
             }
 
+            bool isHardMatch = (stableKey.rfind("hard:", 0) == 0);
+            if (!isHardMatch)
+            {
+                for (size_t i = 0; i < liveEps.size() && !isHardMatch; ++i)
+                {
+                    for (size_t j = i + 1; j < liveEps.size(); ++j)
+                    {
+                        if (liveEps[i]->hostId != liveEps[j]->hostId
+                            && Detail::IsHardConfirmedMatch(*liveEps[i], *liveEps[j]))
+                        {
+                            isHardMatch = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
             ResolvedPhysicalMonitor mon{};
             mon.stableKey = stableKey;
             mon.groupId = groupId;
@@ -833,6 +851,7 @@ namespace PhysicalTopology
             mon.portrait = rep->isPortrait;
             mon.builtin = rep->descriptor.isBuiltin;
             mon.merged = true;
+            mon.isHardMatch = isHardMatch;
             mon.needsActiveChoice = needsActiveChoice;
             mon.suspectGroup = 0u;
             mon.suspectHint.clear();
@@ -1134,6 +1153,7 @@ namespace PhysicalTopology
             mon.portrait = ep.isPortrait;
             mon.builtin = ep.descriptor.isBuiltin;
             mon.merged = false;
+            mon.isHardMatch = false;
             mon.needsActiveChoice = false;
             mon.suspectGroup = suspectGroup;
             mon.suspectHint = std::move(suspectHint);
@@ -1312,12 +1332,67 @@ namespace PhysicalTopology
                 }),
             next.mergedGroups.end());
 
-        auto pairs = next.splitPairs;
-        for (size_t i = 0; i < mon->endpointKeys.size(); ++i)
+        if (mon->isHardMatch)
         {
-            for (size_t j = i + 1; j < mon->endpointKeys.size(); ++j)
+            auto pairs = next.splitPairs;
+            for (size_t i = 0; i < mon->endpointKeys.size(); ++i)
             {
-                pairs.push_back(CanonicalSplitPairKey(mon->endpointKeys[i], mon->endpointKeys[j]));
+                for (size_t j = i + 1; j < mon->endpointKeys.size(); ++j)
+                {
+                    pairs.push_back(CanonicalSplitPairKey(mon->endpointKeys[i], mon->endpointKeys[j]));
+                }
+            }
+            next.splitPairs = PeerProtocol::CanonicalizePhysicalSplitPairs(pairs);
+        }
+        else
+        {
+            std::unordered_set<std::string> pairKeysToRemove;
+            for (size_t i = 0; i < mon->endpointKeys.size(); ++i)
+            {
+                for (size_t j = i + 1; j < mon->endpointKeys.size(); ++j)
+                {
+                    pairKeysToRemove.insert(CanonicalSplitPairKey(mon->endpointKeys[i], mon->endpointKeys[j]));
+                }
+            }
+            next.splitPairs.erase(
+                std::remove_if(next.splitPairs.begin(), next.splitPairs.end(),
+                    [&](std::string const& sp) { return pairKeysToRemove.contains(sp); }),
+                next.splitPairs.end());
+        }
+        return Detail::BumpRevision(std::move(next), localHostId, nowMs);
+    }
+
+    inline std::optional<PeerProtocol::PhysicalTopologyConfig> SeparateSuspectGroup(
+        uint32_t suspectGroupId,
+        PeerProtocol::PhysicalTopologyConfig const& config,
+        ResolvedPhysicalTopology const& resolved,
+        std::string const& localHostId,
+        int64_t nowMs)
+    {
+        if (suspectGroupId == 0u) return std::nullopt;
+        std::vector<ResolvedPhysicalMonitor const*> pair;
+        for (auto const& m : resolved.monitors)
+        {
+            if (m.suspectGroup == suspectGroupId && !m.merged && !m.builtin)
+            {
+                pair.push_back(&m);
+            }
+        }
+        if (pair.size() < 2u) return std::nullopt;
+
+        std::set<std::string> epSet;
+        for (auto const& ep : pair[0]->endpointKeys) epSet.insert(ep);
+        for (auto const& ep : pair[1]->endpointKeys) epSet.insert(ep);
+        if (epSet.size() < 2u) return std::nullopt;
+        std::vector<std::string> endpointKeys(epSet.begin(), epSet.end());
+
+        PeerProtocol::PhysicalTopologyConfig next = config;
+        auto pairs = next.splitPairs;
+        for (size_t i = 0; i < endpointKeys.size(); ++i)
+        {
+            for (size_t j = i + 1; j < endpointKeys.size(); ++j)
+            {
+                pairs.push_back(CanonicalSplitPairKey(endpointKeys[i], endpointKeys[j]));
             }
         }
         next.splitPairs = PeerProtocol::CanonicalizePhysicalSplitPairs(pairs);

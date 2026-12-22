@@ -8758,6 +8758,22 @@ void AppState::HandlePeerControlMessage(
                 {
                     m_physicalTopology = *remote->physicalTopology;
                     m_peerConfig.physicalTopology = m_physicalTopology;
+                    if (m_lastMergedTopologyGroupId.has_value())
+                    {
+                        bool stillPresent = false;
+                        for (auto const& g : m_physicalTopology.mergedGroups)
+                        {
+                            if (g.groupId == *m_lastMergedTopologyGroupId)
+                            {
+                                stillPresent = true;
+                                break;
+                            }
+                        }
+                        if (!stillPresent)
+                        {
+                            m_lastMergedTopologyGroupId.reset();
+                        }
+                    }
                     physicalTopologyAccepted = true;
                     if (m_physicalTopology.revision >= m_lastReconciledTopologyRevision)
                     {
@@ -12857,6 +12873,12 @@ bool AppState::HandlePhysicalTopologyMerge(
     std::string const& monitorKeyB)
 {
     auto const resolved = BuildResolvedPhysicalTopology();
+    std::unordered_set<std::string> prevGroupIds;
+    prevGroupIds.reserve(m_physicalTopology.mergedGroups.size());
+    for (auto const& g : m_physicalTopology.mergedGroups)
+    {
+        prevGroupIds.insert(g.groupId);
+    }
     std::optional<PeerProtocol::PhysicalTopologyConfig> next;
     if (suspectGroupId > 0u)
     {
@@ -12869,6 +12891,19 @@ bool AppState::HandlePhysicalTopologyMerge(
             monitorKeyA, monitorKeyB, m_physicalTopology, resolved, LocalPeerHostId(), CanonicalNowMs());
     }
     if (!next.has_value()) return false;
+    std::optional<std::string> addedGroupId;
+    for (auto const& g : next->mergedGroups)
+    {
+        if (!prevGroupIds.contains(g.groupId))
+        {
+            addedGroupId = g.groupId;
+        }
+    }
+    if (!addedGroupId.has_value() && !next->mergedGroups.empty())
+    {
+        addedGroupId = next->mergedGroups.back().groupId;
+    }
+    m_lastMergedTopologyGroupId = std::move(addedGroupId);
     CommitPhysicalTopology(std::move(*next), /*broadcastToPeer=*/true);
     return true;
 }
@@ -12876,8 +12911,43 @@ bool AppState::HandlePhysicalTopologyMerge(
 bool AppState::HandlePhysicalTopologySplit(std::string const& monitorKey)
 {
     auto const resolved = BuildResolvedPhysicalTopology();
+    std::optional<std::string> splitGroupId;
+    for (auto const& m : resolved.monitors)
+    {
+        if (m.stableKey == monitorKey)
+        {
+            splitGroupId = m.groupId;
+            break;
+        }
+    }
     auto next = PhysicalTopology::SplitGroup(
         monitorKey, m_physicalTopology, resolved, LocalPeerHostId(), CanonicalNowMs());
+    if (!next.has_value()) return false;
+    if (m_lastMergedTopologyGroupId.has_value())
+    {
+        bool stillPresent = false;
+        for (auto const& g : next->mergedGroups)
+        {
+            if (g.groupId == *m_lastMergedTopologyGroupId)
+            {
+                stillPresent = true;
+                break;
+            }
+        }
+        if (!stillPresent || (splitGroupId.has_value() && *splitGroupId == *m_lastMergedTopologyGroupId))
+        {
+            m_lastMergedTopologyGroupId.reset();
+        }
+    }
+    CommitPhysicalTopology(std::move(*next), /*broadcastToPeer=*/true);
+    return true;
+}
+
+bool AppState::HandlePhysicalTopologySeparate(uint32_t suspectGroupId)
+{
+    auto const resolved = BuildResolvedPhysicalTopology();
+    auto next = PhysicalTopology::SeparateSuspectGroup(
+        suspectGroupId, m_physicalTopology, resolved, LocalPeerHostId(), CanonicalNowMs());
     if (!next.has_value()) return false;
     CommitPhysicalTopology(std::move(*next), /*broadcastToPeer=*/true);
     return true;
