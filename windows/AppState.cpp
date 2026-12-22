@@ -8780,8 +8780,18 @@ void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
         {
             SendPeerLayoutIfConnected(false);
         }
+        // 无论首次建连还是切网静默换链（controlSessionReplaced），只要已有音频引擎与有效对端 IP，
+        // 必须无条件刷新对端 UDP 端点（避免被 !controlSessionReplaced 门控锁死导致 TX 卡死在旧网卡地址）。
+        if (m_audioEngine && !snap.peerHostId.empty() && !snap.activePeerIp.empty())
+        {
+            m_audioEngine->UpdatePeerEndpoint(snap.peerHostId, FormatPeerUdpTarget(snap));
+        }
         // Phase 5 音频混合器握手（0x40 Hello + 0x41 Catalog + 0x42 StateSync）
         SendAudioSessionHandshakeToPeer();
+        if (controlSessionReplaced && m_audioEngine)
+        {
+            SyncAudioMixerRoutingAndHardware();
+        }
     }
     else if (linkMediumChanged)
     {
@@ -14323,17 +14333,18 @@ void AppState::StartAudioMixer()
                 m_peerAudioOpusCapable =
                     std::find(pending.capabilities.begin(), pending.capabilities.end(), "opus-48k") != pending.capabilities.end()
                     || std::find(pending.capabilities.begin(), pending.capabilities.end(), "opus") != pending.capabilities.end();
+                PeerLink::StateSnapshot const liveSnap = m_peerLink ? m_peerLink->GetStateSnapshot() : m_peerState;
                 m_audioEngine->ConfigurePeerSession(
                     pending.hostId,
                     resolvedShortId,
-                    FormatPeerUdpTarget(m_peerState),
+                    FormatPeerUdpTarget(liveSnap),
                     pending.udpMediaPort,
                     key16,
                     pendingPeerPubHex,
                     std::find(pending.capabilities.begin(), pending.capabilities.end(), "m2-udp-v1") != pending.capabilities.end());
                 m_audioEngine->UpdateMediaClock(pending.hostId, AudioMixer::MediaClockOffset(
-                    LocalAudioHostId(), pending.hostId, m_peerState.peerOs,
-                    m_peerState.clockSynchronized, m_peerState.clockPeerMinusLocalOffsetUs));
+                    LocalAudioHostId(), pending.hostId, liveSnap.peerOs,
+                    liveSnap.clockSynchronized, liveSnap.clockPeerMinusLocalOffsetUs));
                 MiDisplay::AppLogger::Shared().Info(
                     "[Audio] replayed early 0x40 hello hostId=" + pending.hostId,
                     MiDisplay::LogCategory::App);
@@ -14403,7 +14414,8 @@ void AppState::EnsureAudioMixerDefaults()
     }
     if (m_audioState.micReceivers.find(localHostId) == m_audioState.micReceivers.end())
     {
-        m_audioState.micReceivers[localHostId] = true;
+        // 与 macOS 一致按需开启麦克风接收，杜绝空闲单机/bypass 场景下 24/7 空转物理麦与虚拟麦
+        m_audioState.micReceivers[localHostId] = false;
     }
     if (m_audioState.micReceiverStamps.find(localHostId) == m_audioState.micReceiverStamps.end())
     {
@@ -14647,16 +14659,25 @@ void AppState::SyncAudioMixerRoutingAndHardware()
             }
         }
 
-        // 严格执行乘法级联硬件/数字防双重衰减拆分
+        bool const hasActiveLocalOnOut = routesLocal && !localHostMuted && (localHostVol > 0);
+        bool const hasAnyActiveSourceOnOut = hasActiveLocalOnOut || hasActiveRemoteOnOut;
+
+        // 严格执行乘法级联硬件/数字防双重衰减拆分：
+        // 若默认输出已由软件/Rust 施加本地源增益（或为 PureSoftwareDigital），严禁再把 localHostVol 乘进 OS 硬件音量
         auto const split = AudioMixer::ComputeCascadeGainSplit(
             localHostVol, localHostMuted, outVol, outMuted, d.gainMode);
-        bool const defaultOnlyLocalAudible = isDefaultRender && !outMuted && routesLocal && !hasActiveRemoteOnOut && !localHostMuted;
-        int const hwTargetPercent = defaultOnlyLocalAudible
-            ? std::clamp(
-                static_cast<int>(std::lround(
-                    static_cast<double>(std::clamp(localHostVol, 0, 100))
-                    * static_cast<double>(std::clamp(outVol, 0, 100)) / 100.0)),
-                0, 100)
+        bool const defaultLocalUsesSoftwareGain = (d.gainMode == AudioMixer::OutputGainControlMode::PureSoftwareDigital)
+            || m_audioEngine->IsDefaultOutputSoftwareLocalGainActive();
+        int const hwTargetPercent = isDefaultRender
+            ? AudioMixer::ComputeWindowsDefaultHardwareTargetPercent(
+                localHostVol,
+                localHostMuted,
+                outVol,
+                outMuted,
+                d.gainMode,
+                routesLocal,
+                hasActiveRemoteOnOut,
+                defaultLocalUsesSoftwareGain)
             : split.hardwareTargetPercent;
 
         if (d.gainMode == AudioMixer::OutputGainControlMode::SmartMonitorBleAdb
@@ -14715,13 +14736,43 @@ void AppState::SyncAudioMixerRoutingAndHardware()
                     break;
                 }
             }
+            // 活跃的非默认外接显示器端点（BLE/ADB/DDC）必须确保 Windows OS 端点本身未静音且满幅 100%，
+            // 杜绝系统音量合成器残留静音导致 renderSink start ok 却完全无声。
+            if (!isDefaultRender && !outMuted && hasAnyActiveSourceOnOut)
+            {
+                writeHwVolumeIfDirty(d, 100, false);
+            }
+        }
+        else if (d.gainMode == AudioMixer::OutputGainControlMode::PureSoftwareDigital)
+        {
+            if (isDefaultRender)
+            {
+                bool const defaultRoutedLocal = !outMuted && routesLocal;
+                bool const defaultHasActiveRemote = !outMuted && hasActiveRemoteOnOut;
+                bool const localHostEffectivelySilent = localHostMuted || (localHostVol <= 0);
+                bool const engineSilencesDefault = !defaultHasActiveRemote && (!defaultRoutedLocal || localHostEffectivelySilent);
+                if (engineSilencesDefault)
+                {
+                    m_lastRequestedHwVolumeByUid.erase(d.platformUid);
+                }
+                else
+                {
+                    writeHwVolumeIfDirty(d, 100, false);
+                }
+            }
+            else if (!outMuted && hasAnyActiveSourceOnOut)
+            {
+                // 纯软件数字增益 HDMI/DP 显示器输出：显式解除 Windows OS 端点主静音并置满 100%，
+                // 具体用户音量由软件数字增益精确控制。
+                writeHwVolumeIfDirty(d, 100, false);
+            }
         }
         else if (d.gainMode == AudioMixer::OutputGainControlMode::OsEndpointHardware)
         {
             if (isDefaultRender)
             {
                 // 系统默认渲染端点的静音态由 AudioMixerEngine 独占权威管理；
-                // 默认输出仅接入本机时按级联音量 round(localVol * outVol / 100) 写入硬件音量。
+                // 仅当默认输出处于纯硬件直通本机音（未启用软件本地增益）时按 round(localVol * outVol / 100) 写入硬件音量。
                 bool const defaultRoutedLocal = !outMuted && routesLocal;
                 bool const defaultHasActiveRemote = !outMuted && hasActiveRemoteOnOut;
                 bool const localHostEffectivelySilent = localHostMuted || (localHostVol <= 0);
@@ -15580,17 +15631,18 @@ void AppState::HandlePeerAudioControlMessage(PeerProtocol::PeerMessageType msgTy
                 m_peerAudioOpusCapable =
                     std::find(pkt->capabilities.begin(), pkt->capabilities.end(), "opus-48k") != pkt->capabilities.end()
                     || std::find(pkt->capabilities.begin(), pkt->capabilities.end(), "opus") != pkt->capabilities.end();
+                PeerLink::StateSnapshot const liveSnap = m_peerLink ? m_peerLink->GetStateSnapshot() : m_peerState;
                 m_audioEngine->ConfigurePeerSession(
                     pkt->hostId,
                     resolvedShortId,
-                    FormatPeerUdpTarget(m_peerState),
+                    FormatPeerUdpTarget(liveSnap),
                     pkt->udpMediaPort,
                     key16,
                     peerPubHex,
                     std::find(pkt->capabilities.begin(), pkt->capabilities.end(), "m2-udp-v1") != pkt->capabilities.end());
                 m_audioEngine->UpdateMediaClock(pkt->hostId, AudioMixer::MediaClockOffset(
-                    LocalAudioHostId(), pkt->hostId, m_peerState.peerOs,
-                    m_peerState.clockSynchronized, m_peerState.clockPeerMinusLocalOffsetUs));
+                    LocalAudioHostId(), pkt->hostId, liveSnap.peerOs,
+                    liveSnap.clockSynchronized, liveSnap.clockPeerMinusLocalOffsetUs));
                 if (shouldReplyHello)
                 {
                     SendLocalAudioHelloOnlyToPeer(

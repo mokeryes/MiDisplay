@@ -2657,6 +2657,187 @@ namespace
             EXPECT_TRUE(line->find("lateDrop=7") != std::string::npos);
         }
     }
+
+    // 40. M5 实机音频修复：P0-3 Loopback/Session 互斥硬不变量、P0-4 默认输出防二次衰减、P1-5 探针前置信号门控与 bypass 虚拟麦停转
+    void TestM5RealDeviceAudioInvariantsAndGuards()
+    {
+        // 1. P0-3 硬不变量：穷举全部 512 种组合，严禁同时出现 needLoopback && shouldSuppressNonSelfDefaultSessions
+        for (int mask = 0; mask < (1 << 9); ++mask)
+        {
+            bool const bypass = (mask & (1 << 0)) != 0;
+            bool const defRoutedLocal = (mask & (1 << 1)) != 0;
+            bool const defHasRemote = (mask & (1 << 2)) != 0;
+            bool const otherNeedLb = (mask & (1 << 3)) != 0;
+            bool const remoteSubSys = (mask & (1 << 4)) != 0;
+            bool const localMuted = (mask & (1 << 5)) != 0;
+            bool const wantAec = (mask & (1 << 6)) != 0;
+            bool const defIsSpk = (mask & (1 << 7)) != 0;
+            bool const rustTakeover = (mask & (1 << 8)) != 0;
+
+            auto const d = AudioMixer::ResolveWindowsDefaultOutputPolicyWithRustTakeover(
+                bypass, defRoutedLocal, defHasRemote, otherNeedLb, remoteSubSys,
+                localMuted, wantAec, defIsSpk, rustTakeover);
+
+            EXPECT_TRUE(!(d.needLoopback && d.shouldSuppressNonSelfDefaultSessions));
+            EXPECT_TRUE(!d.defaultSlotUsesLocalLoopback);
+        }
+
+        // 1a. 多屏扇出（默认 + 副屏同时播本机音，rustLocalSyncTakeover=true）：
+        //     必须开 Loopback、绝不静音非本进程会话、绝不空建默认槽位、绝不重复回放本机音
+        {
+            auto const d = AudioMixer::ResolveWindowsDefaultOutputPolicyWithRustTakeover(
+                /*bypass=*/false, /*defLocal=*/true, /*defRemote=*/false,
+                /*otherNeedLb=*/true, /*remoteSubSys=*/false, /*localMuted=*/false,
+                /*wantAec=*/false, /*defIsSpk=*/true, /*rustTakeover=*/true);
+            EXPECT_TRUE(d.needLoopback);
+            EXPECT_TRUE(!d.shouldSuppressNonSelfDefaultSessions);
+            EXPECT_TRUE(!d.defaultSlotUsesLocalLoopback);
+            EXPECT_TRUE(!d.needDefaultRenderSlot);
+            EXPECT_TRUE(!d.shouldSilenceDefault);
+        }
+
+        // 1b. 默认 + 远端混音（rustLocalSyncTakeover=true）：
+        //     需要默认槽位播远端音，本机直出不抑制会话、不在默认槽位重复播本机音
+        {
+            auto const d = AudioMixer::ResolveWindowsDefaultOutputPolicyWithRustTakeover(
+                /*bypass=*/false, /*defLocal=*/true, /*defRemote=*/true,
+                /*otherNeedLb=*/false, /*remoteSubSys=*/true, /*localMuted=*/false,
+                /*wantAec=*/false, /*defIsSpk=*/true, /*rustTakeover=*/true);
+            EXPECT_TRUE(d.needLoopback);
+            EXPECT_TRUE(d.needDefaultRenderSlot);
+            EXPECT_TRUE(!d.defaultSlotUsesLocalLoopback);
+            EXPECT_TRUE(!d.shouldSuppressNonSelfDefaultSessions);
+        }
+
+        // 1c. 默认仅播远端 Mac 音源且无需本机 Loopback -> 允许抑制非本进程会话防串音
+        {
+            auto const d = AudioMixer::ResolveWindowsDefaultOutputPolicyWithRustTakeover(
+                /*bypass=*/false, /*defLocal=*/false, /*defRemote=*/true,
+                /*otherNeedLb=*/false, /*remoteSubSys=*/false, /*localMuted=*/false,
+                /*wantAec=*/false, /*defIsSpk=*/true, /*rustTakeover=*/false);
+            EXPECT_TRUE(!d.needLoopback);
+            EXPECT_TRUE(d.needDefaultRenderSlot);
+            EXPECT_TRUE(d.shouldSuppressNonSelfDefaultSessions);
+        }
+
+        // 1d. 软增益默认输出（PureSoftwareDigital, rustLocalSyncTakeover=true）：
+        //     不静音非本进程会话，不空建默认槽位重复播本机音
+        {
+            auto const d = AudioMixer::ResolveWindowsDefaultOutputPolicyWithRustTakeover(
+                /*bypass=*/false, /*defLocal=*/true, /*defRemote=*/false,
+                /*otherNeedLb=*/false, /*remoteSubSys=*/false, /*localMuted=*/false,
+                /*wantAec=*/false, /*defIsSpk=*/true, /*rustTakeover=*/true);
+            EXPECT_TRUE(!d.shouldSuppressNonSelfDefaultSessions);
+            EXPECT_TRUE(!d.defaultSlotUsesLocalLoopback);
+            EXPECT_TRUE(!d.needDefaultRenderSlot);
+        }
+
+        // 2. P0-4 默认输出防 localHostVol² 二次衰减验证
+        {
+            // 纯硬件直通本机音：硬件承担 round(50 * 80 / 100) = 40
+            EXPECT_EQ(AudioMixer::ComputeWindowsDefaultHardwareTargetPercent(
+                50, false, 80, false,
+                AudioMixer::OutputGainControlMode::OsEndpointHardware,
+                true, false, /*defaultLocalUsesSoftwareGain=*/false), 40);
+
+            // 若软件/Rust 已施加本地源数字增益：硬件只设 outVol=80，绝不再乘 localHostVol
+            EXPECT_EQ(AudioMixer::ComputeWindowsDefaultHardwareTargetPercent(
+                50, false, 80, false,
+                AudioMixer::OutputGainControlMode::OsEndpointHardware,
+                true, false, /*defaultLocalUsesSoftwareGain=*/true), 80);
+
+            // PureSoftwareDigital 模式：OS 硬件始终保持 100%
+            EXPECT_EQ(AudioMixer::ComputeWindowsDefaultHardwareTargetPercent(
+                50, false, 60, false,
+                AudioMixer::OutputGainControlMode::PureSoftwareDigital,
+                true, false, /*defaultLocalUsesSoftwareGain=*/false), 100);
+
+            // 默认输出同时混入远端音：硬件只设 outVol=80，避免把 localHostVol 误乘到远端音上
+            EXPECT_EQ(AudioMixer::ComputeWindowsDefaultHardwareTargetPercent(
+                50, false, 80, false,
+                AudioMixer::OutputGainControlMode::OsEndpointHardware,
+                true, true, /*defaultLocalUsesSoftwareGain=*/false), 80);
+        }
+
+        // 3. P1-5 Level-1 静音存活探针：无前置信号（<= 1e-4f）时严禁激活，超时 60ms 绝不得误判为 Survived
+        {
+            AudioMixer::LoopbackMuteSurvivabilityProbe probe;
+            probe.Begin(1000u, 0.0f);
+            EXPECT_TRUE(!probe.IsActive());
+            EXPECT_TRUE(!probe.HadPreMuteSignal());
+            EXPECT_EQ(probe.ObserveSample(1030u, 0.0f), AudioMixer::LoopbackMuteSurvivabilityProbe::Verdict::Pending);
+            EXPECT_EQ(probe.ObserveSample(1100u, 0.0f), AudioMixer::LoopbackMuteSurvivabilityProbe::Verdict::Pending);
+            EXPECT_EQ(probe.CurrentVerdict(), AudioMixer::LoopbackMuteSurvivabilityProbe::Verdict::Pending);
+
+            // 略低于阈值（1e-4f）同样不得激活或误判 Survived
+            probe.Begin(2000u, 1e-4f);
+            EXPECT_TRUE(!probe.IsActive());
+            EXPECT_EQ(probe.ObserveSample(2100u, 0.0f), AudioMixer::LoopbackMuteSurvivabilityProbe::Verdict::Pending);
+
+            // 有真实前置信号（> 1e-4f）且静音后 60ms 能量归零 -> 准确判定 KilledByDriver
+            probe.Begin(3000u, 0.05f);
+            EXPECT_TRUE(probe.IsActive());
+            EXPECT_TRUE(probe.HadPreMuteSignal());
+            EXPECT_EQ(probe.ObserveSample(3059u, 0.0f), AudioMixer::LoopbackMuteSurvivabilityProbe::Verdict::Pending);
+            EXPECT_EQ(probe.ObserveSample(3060u, 0.0f), AudioMixer::LoopbackMuteSurvivabilityProbe::Verdict::KilledByDriver);
+            EXPECT_TRUE(!probe.IsActive());
+
+            // 有真实前置信号且静音后仍观测到非零能量 -> 判定 Survived
+            probe.Begin(4000u, 0.05f);
+            EXPECT_TRUE(probe.IsActive());
+            EXPECT_EQ(probe.ObserveSample(4020u, 0.02f), AudioMixer::LoopbackMuteSurvivabilityProbe::Verdict::Survived);
+            EXPECT_TRUE(!probe.IsActive());
+            EXPECT_TRUE(probe.HadPreMuteSignal());
+        }
+
+        // 4. P1-5 bypass 模式下停止物理麦与虚拟麦 24/7 空转，同时保留跨机共享/来流/校准路径
+        {
+            // 纯单机 bypass 空闲（即使存在虚拟麦驱动且 localRecvMic 误为 true）：物理麦与虚拟麦必须全部停转
+            auto const idleBypass = AudioMixer::ComputeWindowsMicPipelinePolicy(
+                /*bypass=*/true, /*hasLocalMicUid=*/true, /*micMutedNow=*/false,
+                /*calibrating=*/false, /*hasRemoteMicSub=*/false, /*hasRemoteMicReceiver=*/false,
+                /*hasIncomingRemoteMic=*/false, /*explicitLocalMicSharingNeeded=*/false,
+                /*localRecvMic=*/true, /*hasVirtualMicSink=*/true, /*hasActiveMicGlobalId=*/true);
+            EXPECT_TRUE(!idleBypass.needMicCapture);
+            EXPECT_TRUE(!idleBypass.needVirtualMicRender);
+
+            // 跨机远端订阅本机麦克风（即使系统音仍在 bypass）：物理麦必须正常拉起
+            auto const remoteSub = AudioMixer::ComputeWindowsMicPipelinePolicy(
+                /*bypass=*/true, /*hasLocalMicUid=*/true, /*micMutedNow=*/false,
+                /*calibrating=*/false, /*hasRemoteMicSub=*/true, /*hasRemoteMicReceiver=*/true,
+                /*hasIncomingRemoteMic=*/false, /*explicitLocalMicSharingNeeded=*/false,
+                /*localRecvMic=*/false, /*hasVirtualMicSink=*/true, /*hasActiveMicGlobalId=*/true);
+            EXPECT_TRUE(remoteSub.needMicCapture);
+            EXPECT_TRUE(!remoteSub.needVirtualMicRender);
+
+            // 接收对端远端主麦（即使系统音在 bypass）：虚拟麦必须正常拉起
+            auto const incomingRemote = AudioMixer::ComputeWindowsMicPipelinePolicy(
+                /*bypass=*/true, /*hasLocalMicUid=*/false, /*micMutedNow=*/false,
+                /*calibrating=*/false, /*hasRemoteMicSub=*/false, /*hasRemoteMicReceiver=*/false,
+                /*hasIncomingRemoteMic=*/true, /*explicitLocalMicSharingNeeded=*/false,
+                /*localRecvMic=*/true, /*hasVirtualMicSink=*/true, /*hasActiveMicGlobalId=*/true);
+            EXPECT_TRUE(!incomingRemote.needMicCapture);
+            EXPECT_TRUE(incomingRemote.needVirtualMicRender);
+
+            // 声学 Chirp 标定进行中：即使闭麦且 bypass 也必须拉起物理麦
+            auto const calMic = AudioMixer::ComputeWindowsMicPipelinePolicy(
+                /*bypass=*/true, /*hasLocalMicUid=*/true, /*micMutedNow=*/true,
+                /*calibrating=*/true, /*hasRemoteMicSub=*/false, /*hasRemoteMicReceiver=*/false,
+                /*hasIncomingRemoteMic=*/false, /*explicitLocalMicSharingNeeded=*/false,
+                /*localRecvMic=*/false, /*hasVirtualMicSink=*/true, /*hasActiveMicGlobalId=*/true);
+            EXPECT_TRUE(calMic.needMicCapture);
+            EXPECT_TRUE(!calMic.needVirtualMicRender);
+
+            // 显式跨机互享（已连接对端且用户显式打开本机接收）：物理麦与虚拟麦均正常拉起
+            auto const explicitShare = AudioMixer::ComputeWindowsMicPipelinePolicy(
+                /*bypass=*/true, /*hasLocalMicUid=*/true, /*micMutedNow=*/false,
+                /*calibrating=*/false, /*hasRemoteMicSub=*/false, /*hasRemoteMicReceiver=*/false,
+                /*hasIncomingRemoteMic=*/false, /*explicitLocalMicSharingNeeded=*/true,
+                /*localRecvMic=*/true, /*hasVirtualMicSink=*/true, /*hasActiveMicGlobalId=*/true);
+            EXPECT_TRUE(explicitShare.needMicCapture);
+            EXPECT_TRUE(explicitShare.needVirtualMicRender);
+        }
+    }
 } // namespace
 
 int main()
@@ -2702,6 +2883,7 @@ int main()
     RunTest("AudioSessionHelloAntiLossAndSelfHealPolicy", TestAudioSessionHelloAntiLossAndSelfHealPolicy);
     RunTest("RemoteSystemAudioSubscriptionPolicyAndIdleGuard", TestRemoteSystemAudioSubscriptionPolicyAndIdleGuard);
     RunTest("DirectBypassPureSoftwareDuplicateDisplaysQpcAndRustTelemetry", TestDirectBypassPureSoftwareDuplicateDisplaysQpcAndRustTelemetry);
+    RunTest("M5RealDeviceAudioInvariantsAndGuards", TestM5RealDeviceAudioInvariantsAndGuards);
 
     std::cout << "Summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;
