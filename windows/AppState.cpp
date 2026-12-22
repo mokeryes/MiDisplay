@@ -14179,56 +14179,8 @@ void AppState::SendAudioStreamSubscriptionToPeer()
     auto const onlineHostIds = OnlineAudioHostIds();
     auto const catalog = BuildCombinedAudioCatalog();
 
-    // 1. 精确门控 0x45 wantSystemAudio：
-    // (!peerHostMuted && peerHostVolume > 0) && (anyActiveLocalOutputRoutesPeer || (shouldAec && isLocalActiveMic && anyActiveRemoteLoudspeakerRoutesPeer))
-    bool anyActiveLocalOutputRoutesPeer = false;
-    bool anyActiveRemoteLoudspeakerRoutesPeer = false;
-    for (auto const& d : catalog)
-    {
-        if (d.isInput || !d.isOnline || d.isSuspendedByDisconnect) continue;
-        auto it = m_audioState.outputDevices.find(d.globalId);
-        if (it == m_audioState.outputDevices.end() || it->second.muted || it->second.volume <= 0)
-        {
-            continue;
-        }
-        auto const routed = AudioMixer::StateReducer::ResolveEffectiveRoutedHosts(
-            m_audioState, d.globalId, onlineHostIds);
-        if (std::find(routed.begin(), routed.end(), peerHostId) == routed.end())
-        {
-            continue;
-        }
-        if (d.hostId == localHostId)
-        {
-            anyActiveLocalOutputRoutesPeer = true;
-        }
-        else if (AudioMixer::IsLoudspeakerOutput(d.kind))
-        {
-            anyActiveRemoteLoudspeakerRoutesPeer = true;
-        }
-    }
-    bool peerSourceUnmuted = true;
-    if (auto it = m_audioState.hostSources.find(peerHostId); it != m_audioState.hostSources.end())
-    {
-        peerSourceUnmuted = (!it->second.muted && it->second.volume > 0);
-    }
-
-    bool activeMicOnLocal = false;
-    bool activeMicMuted = false;
-    if (m_audioState.activeMicGlobalId.has_value() && !m_audioState.activeMicGlobalId->empty())
-    {
-        for (auto const& d : catalog)
-        {
-            if (d.isInput && d.globalId == *m_audioState.activeMicGlobalId && d.hostId == localHostId && d.isOnline)
-            {
-                activeMicOnLocal = true;
-                break;
-            }
-        }
-        if (auto it = m_audioState.micStates.find(*m_audioState.activeMicGlobalId); it != m_audioState.micStates.end())
-        {
-            activeMicMuted = it->second.muted || it->second.volume <= 0;
-        }
-    }
+    // 1. 精确门控 0x45 wantSystemAudio（统一委托 AudioMixer::StateReducer::ShouldSubscribeRemoteSystemAudio）：
+    //    严禁在无跨机输出路由且对端未订阅本机麦的空载状态下，仅因本机装有 VB-Cable 虚拟麦就发 wantSys=1 把对端拉出 bypass。
     bool anyPeerWantsMic = false;
     for (auto const& [pid, sub] : m_remoteAudioSubscriptions)
     {
@@ -14239,28 +14191,33 @@ void AppState::SendAudioStreamSubscriptionToPeer()
             break;
         }
     }
-    bool const localReceivesMic = AudioMixer::ResolveMicReceiveEnabled(m_audioState.micReceivers, localHostId);
-    bool const captureLocalMic = activeMicOnLocal
-        && !activeMicMuted
-        && (anyPeerWantsMic || (localReceivesMic && m_localAudioCatalog.hasVirtualMicSink));
-    bool const aecEnabled = AudioMixer::StateReducer::ShouldActivateAec3(
+    bool const wantSysAudio = AudioMixer::StateReducer::ShouldSubscribeRemoteSystemAudio(
         m_audioState,
         catalog,
         onlineHostIds,
+        localHostId,
+        peerHostId,
+        anyPeerWantsMic,
+        m_localAudioCatalog.hasVirtualMicSink,
         m_autoSpeakerAecEnabled);
 
-    bool const wantSysAudio = peerSourceUnmuted
-        && (anyActiveLocalOutputRoutesPeer
-            || (aecEnabled && captureLocalMic && anyActiveRemoteLoudspeakerRoutesPeer));
-
-    // 2. 是否需要拉取对端激活麦克风：当前唯一主麦归属对端、未闭麦、本机勾选接收收音，且本机已安装虚拟麦桥接（修复 H9）
+    // 2. 是否需要拉取对端激活麦克风：当前唯一主麦归属对端、在线、未闭麦、本机勾选接收收音，且本机已安装虚拟麦桥接（修复 H9）
+    bool activeMicMuted = false;
+    if (m_audioState.activeMicGlobalId.has_value() && !m_audioState.activeMicGlobalId->empty())
+    {
+        if (auto it = m_audioState.micStates.find(*m_audioState.activeMicGlobalId); it != m_audioState.micStates.end())
+        {
+            activeMicMuted = it->second.muted || it->second.volume <= 0;
+        }
+    }
+    bool const localReceivesMic = AudioMixer::ResolveMicReceiveEnabled(m_audioState.micReceivers, localHostId);
     bool wantActiveMic = false;
     if (m_audioState.activeMicGlobalId.has_value())
     {
         bool micOnPeer = false;
         for (auto const& d : catalog)
         {
-            if (d.isInput && d.globalId == *m_audioState.activeMicGlobalId && d.hostId == m_peerState.peerHostId)
+            if (d.isInput && d.isOnline && d.globalId == *m_audioState.activeMicGlobalId && d.hostId == peerHostId)
             {
                 micOnPeer = true;
                 break;

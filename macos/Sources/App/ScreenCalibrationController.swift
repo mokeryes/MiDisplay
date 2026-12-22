@@ -869,7 +869,7 @@ final class ScreenCalibrationController: ObservableObject {
                 nowMs: peerLink.canonicalNowMs()
             )
         }
-        softKvm.exitCalibrationSession(preserveActiveSession: preserveKvmSession)
+        softKvm.exitCalibrationSession(preserveActiveSession: preserveKvmSession, reason: logReason)
 
         AppLogger.shared.info("实屏校准已结束 (reason=\(logReason), preserveKvm=\(preserveKvmSession))", category: .peer)
     }

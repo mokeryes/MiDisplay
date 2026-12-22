@@ -2326,6 +2326,169 @@ namespace
         engine.RemovePeerSession("mac-peer");
         EXPECT_TRUE(!engine.HasPeerSession("mac-peer"));
     }
+
+    // 38. Fix 4: 0x45 远端系统音频订阅空载防误触（VB-Cable 空转不发 wantSys=1）与跨机播音/开麦外放真值表
+    void TestRemoteSystemAudioSubscriptionPolicyAndIdleGuard()
+    {
+        // 1. 纯布尔策略真值表
+        // 空载（装有虚拟麦导致 captureLocalMic=true、AEC 开启、对端有外放，但无跨机输出路由且对端未订阅本机麦）-> 必须 false！
+        EXPECT_TRUE(!AudioMixer::StateReducer::ShouldSubscribeRemoteSystemAudio(
+            /*peerSourceUnmuted=*/true,
+            /*anyActiveLocalOutputRoutesPeer=*/false,
+            /*aecEnabled=*/true,
+            /*captureLocalMic=*/true,
+            /*anyPeerWantsMic=*/false,
+            /*anyActiveRemoteLoudspeakerRoutesPeer=*/true));
+
+        // 正常跨机播音（本机输出路由对端且对端源未静音）-> 必须 true
+        EXPECT_TRUE(AudioMixer::StateReducer::ShouldSubscribeRemoteSystemAudio(
+            true, true, false, false, false, false));
+
+        // 对端源静音 -> 无论何种路由均必须 false
+        EXPECT_TRUE(!AudioMixer::StateReducer::ShouldSubscribeRemoteSystemAudio(
+            false, true, true, true, true, true));
+
+        // 跨机开麦外放（无跨机输出路由，但对端订阅本机麦 + 本机采麦 + AEC3 开启 + 对端活跃外放路由对端）-> 必须 true
+        EXPECT_TRUE(AudioMixer::StateReducer::ShouldSubscribeRemoteSystemAudio(
+            true, false, true, true, true, true));
+
+        // 对端订阅麦但对端无活跃外放（或 AEC 关闭 / 未采麦）-> 必须 false
+        EXPECT_TRUE(!AudioMixer::StateReducer::ShouldSubscribeRemoteSystemAudio(
+            true, false, true, true, true, false));
+        EXPECT_TRUE(!AudioMixer::StateReducer::ShouldSubscribeRemoteSystemAudio(
+            true, false, false, true, true, true));
+        EXPECT_TRUE(!AudioMixer::StateReducer::ShouldSubscribeRemoteSystemAudio(
+            true, false, true, false, true, true));
+
+        // 2. 完整状态与目录评估：还原真机实测空载场景
+        AudioMixer::AudioEndpointDescriptor winMic{};
+        winMic.globalId = "win::mic";
+        winMic.hostId = "win";
+        winMic.isInput = true;
+        winMic.kind = AudioMixer::AudioEndpointKind::ExternalMic;
+        winMic.isOnline = true;
+
+        AudioMixer::AudioEndpointDescriptor winSpk{};
+        winSpk.globalId = "win::spk";
+        winSpk.hostId = "win";
+        winSpk.isInput = false;
+        winSpk.kind = AudioMixer::AudioEndpointKind::BuiltInSpeaker;
+        winSpk.isOnline = true;
+
+        AudioMixer::AudioEndpointDescriptor macSpk{};
+        macSpk.globalId = "mac::spk";
+        macSpk.hostId = "mac";
+        macSpk.isInput = false;
+        macSpk.kind = AudioMixer::AudioEndpointKind::BuiltInSpeaker;
+        macSpk.isOnline = true;
+
+        AudioMixer::AudioEndpointDescriptor macHp{};
+        macHp.globalId = "mac::hp";
+        macHp.hostId = "mac";
+        macHp.isInput = false;
+        macHp.kind = AudioMixer::AudioEndpointKind::Headphones;
+        macHp.isOnline = true;
+
+        std::vector<AudioMixer::AudioEndpointDescriptor> catalog = { winMic, winSpk, macSpk, macHp };
+        std::vector<std::string> const onlineHosts = { "win", "mac" };
+
+        AudioMixer::DistributedAudioMixerState st{};
+        st.activeMicGlobalId = "win::mic";
+        st.micStates["win::mic"] = { 80, 80, false, { 1, "win" } };
+        st.micReceivers["win"] = true;
+        st.micReceivers["mac"] = true;
+        st.hostSources["win"] = { 100, 100, false, { 1, "win" } };
+        st.hostSources["mac"] = { 100, 100, false, { 1, "mac" } };
+        st.outputDevices["win::spk"] = { 60, 60, false, { 1, "win" } };
+        st.outputDevices["mac::spk"] = { 50, 50, false, { 1, "mac" } };
+        st.outputDevices["mac::hp"] = { 50, 50, false, { 1, "mac" } };
+        // 空载：Windows 扬声器只播 Windows，Mac 扬声器只播 Mac（无任何跨机输出路由）
+        st.outputRoutes["win::spk"] = { "win" };
+        st.outputRoutes["mac::spk"] = { "mac" };
+        st.outputRoutes["mac::hp"] = {};
+
+        // ① 空载 + Windows 装有 VB-Cable（hasVirtualMicSink=true）+ 自动 AEC3 开启 + Mac wantMic=false -> 严禁发 wantSys=1！
+        EXPECT_TRUE(!AudioMixer::StateReducer::ShouldSubscribeRemoteSystemAudio(
+            st, catalog, onlineHosts, "win", "mac",
+            /*anyPeerWantsMic=*/false,
+            /*localHasVirtualMicSink=*/true,
+            /*autoSpeakerAecEnabled=*/true));
+
+        // ② 正常跨机播音：Windows 扬声器路由包含 Mac -> 必须发 wantSys=1
+        {
+            auto crossPlay = st;
+            crossPlay.outputRoutes["win::spk"] = { "win", "mac" };
+            EXPECT_TRUE(AudioMixer::StateReducer::ShouldSubscribeRemoteSystemAudio(
+                crossPlay, catalog, onlineHosts, "win", "mac",
+                false, false, false));
+
+            // 若 Mac 主机静音或音量为 0 -> 不订阅
+            crossPlay.hostSources["mac"].muted = true;
+            EXPECT_TRUE(!AudioMixer::StateReducer::ShouldSubscribeRemoteSystemAudio(
+                crossPlay, catalog, onlineHosts, "win", "mac",
+                false, false, false));
+            crossPlay.hostSources["mac"].muted = false;
+            crossPlay.hostSources["mac"].volume = 0;
+            EXPECT_TRUE(!AudioMixer::StateReducer::ShouldSubscribeRemoteSystemAudio(
+                crossPlay, catalog, onlineHosts, "win", "mac",
+                false, false, false));
+        }
+
+        // ③ 跨机开麦外放：Mac 订阅本机麦（anyPeerWantsMic=true）+ Mac 外放活跃路由 Mac + AEC3 开启 -> 必须发 wantSys=1
+        EXPECT_TRUE(AudioMixer::StateReducer::ShouldSubscribeRemoteSystemAudio(
+            st, catalog, onlineHosts, "win", "mac",
+            /*anyPeerWantsMic=*/true,
+            /*localHasVirtualMicSink=*/false,
+            /*autoSpeakerAecEnabled=*/true));
+
+        // 关闭自动 AEC3 -> 不因 AEC3 订阅
+        EXPECT_TRUE(!AudioMixer::StateReducer::ShouldSubscribeRemoteSystemAudio(
+            st, catalog, onlineHosts, "win", "mac",
+            true, true, false));
+
+        // 本机麦静音 -> 不因 AEC3 订阅
+        {
+            auto micMuted = st;
+            micMuted.micStates["win::mic"].muted = true;
+            EXPECT_TRUE(!AudioMixer::StateReducer::ShouldSubscribeRemoteSystemAudio(
+                micMuted, catalog, onlineHosts, "win", "mac",
+                true, true, true));
+        }
+
+        // ④ 对端扬声器已静音 / 音量为 0 / 离线 / 断连挂起 / 仅耳机发声 -> 均不得触发 AEC3 订阅
+        {
+            auto macMuted = st;
+            macMuted.outputDevices["mac::spk"].muted = true;
+            EXPECT_TRUE(!AudioMixer::StateReducer::ShouldSubscribeRemoteSystemAudio(
+                macMuted, catalog, onlineHosts, "win", "mac", true, true, true));
+
+            auto macZeroVol = st;
+            macZeroVol.outputDevices["mac::spk"].volume = 0;
+            EXPECT_TRUE(!AudioMixer::StateReducer::ShouldSubscribeRemoteSystemAudio(
+                macZeroVol, catalog, onlineHosts, "win", "mac", true, true, true));
+
+            auto catOffline = catalog;
+            catOffline[2].isOnline = false;
+            EXPECT_TRUE(!AudioMixer::StateReducer::ShouldSubscribeRemoteSystemAudio(
+                st, catOffline, onlineHosts, "win", "mac", true, true, true));
+
+            auto catSuspended = catalog;
+            catSuspended[2].isSuspendedByDisconnect = true;
+            EXPECT_TRUE(!AudioMixer::StateReducer::ShouldSubscribeRemoteSystemAudio(
+                st, catSuspended, onlineHosts, "win", "mac", true, true, true));
+
+            // 对端主机不在 onlineHosts 中 -> 不订阅
+            EXPECT_TRUE(!AudioMixer::StateReducer::ShouldSubscribeRemoteSystemAudio(
+                st, catalog, { "win" }, "win", "mac", true, true, true));
+
+            // 对端仅个人耳机路由 Mac（无外放扬声器）-> 不触发 AEC3 订阅
+            auto macHpOnly = st;
+            macHpOnly.outputRoutes["mac::spk"] = {};
+            macHpOnly.outputRoutes["mac::hp"] = { "mac" };
+            EXPECT_TRUE(!AudioMixer::StateReducer::ShouldSubscribeRemoteSystemAudio(
+                macHpOnly, catalog, onlineHosts, "win", "mac", true, true, true));
+        }
+    }
 } // namespace
 
 int main()
@@ -2369,6 +2532,7 @@ int main()
     RunTest("AudioMixerEngineRustBackendAndCalibrationApi", TestAudioMixerEngineRustBackendAndCalibrationApi);
     RunTest("MediaClockMapping", TestMediaClockMapping);
     RunTest("AudioSessionHelloAntiLossAndSelfHealPolicy", TestAudioSessionHelloAntiLossAndSelfHealPolicy);
+    RunTest("RemoteSystemAudioSubscriptionPolicyAndIdleGuard", TestRemoteSystemAudioSubscriptionPolicyAndIdleGuard);
 
     std::cout << "Summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;

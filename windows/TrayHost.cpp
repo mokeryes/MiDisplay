@@ -1300,6 +1300,16 @@ namespace
                         }
                     }
                 }
+                else if (dto.slotIndex < 0
+                    && dto.detail.kind == "display"
+                    && dto.stableId.rfind("phys:", 0) == 0)
+                {
+                    stableKeyW = Util::Utf8ToWide(dto.stableId.substr(5));
+                    if (auto it = sysDispByKey.find(stableKeyW); it != sysDispByKey.end())
+                    {
+                        dto.hz = static_cast<uint32_t>((std::max)(0, it->second->refreshRateHz));
+                    }
+                }
 
                 std::string const stableKeyUtf8 = Util::WideToUtf8(stableKeyW);
                 std::string const aliasKey = dto.builtin
@@ -1368,6 +1378,13 @@ namespace
                         bp.bleToken = prof.bleToken;
                         bp.bleAddress = prof.bleAddress;
                         dto.detail.tools.paired = bp.HasPairedBleCredentials();
+                    }
+                    if (!stableKeyW.empty())
+                    {
+                        if (auto inIt = manualInches.find(stableKeyW); inIt != manualInches.end())
+                        {
+                            dto.detail.tools.inches = MiDisplay::GpuiIpc::detail::FormatTenths(inIt->second);
+                        }
                     }
                     dto.detail.tools.available = apkAvailable;
                     dto.detail.tools.scanning = lanScanning_;
@@ -1465,6 +1482,35 @@ namespace
                                 encoded,
                                 Util::WideToUtf8(lblW) + " (" + DdcProtocol::Detail::FormatHexByte(code) + ")"
                             });
+                        }
+                    }
+                    else if (!stableKeyW.empty())
+                    {
+                        dto.detail.tools.backend = "软件调光 · Gamma";
+                        if (auto epIt = extPrefByKey.find(stableKeyW); epIt != extPrefByKey.end())
+                        {
+                            dto.detail.tools.gamma = epIt->second->forceSoftwareGamma;
+                        }
+                        if (auto inIt = manualInches.find(stableKeyW); inIt != manualInches.end())
+                        {
+                            dto.detail.tools.inches = MiDisplay::GpuiIpc::detail::FormatTenths(inIt->second);
+                        }
+                        for (int j = 0; j < snapshot.physicalDisplayCount && j < MaxMonitors; ++j)
+                        {
+                            auto const& pd = snapshot.physicalDisplays[j];
+                            if (MiDisplay::GpuiIpc::detail::WidePrefixEquals(stableKeyW.c_str(), pd.stableKey, 96u))
+                            {
+                                dto.detail.tools.alpha = pd.forceAlphaOverlay;
+                                if (pd.forceAlphaOverlay)
+                                {
+                                    dto.detail.tools.backend = "软件调光 · Alpha 遮罩";
+                                }
+                                else if (pd.controlTier == DisplayControlTier::Tier2Ddc)
+                                {
+                                    dto.detail.tools.backend = "DDC/CI 硬件控制";
+                                }
+                                break;
+                            }
                         }
                     }
                     if (!toolFeedback_.empty() && dto.detail.tools.feedback.empty())
@@ -2091,6 +2137,10 @@ namespace
                         {
                             app.ToggleDisplaySoftDisconnect(j);
                         }
+                    }
+                    if (app.CanRebuildDisplayTopology())
+                    {
+                        app.RebuildDisplayTopology();
                     }
                     return true;
                 }
@@ -2878,26 +2928,45 @@ namespace
 
             if (!target) return "denied";
 
+            // Resolve physical stableKey for target slot (or unpaired "phys:..." physical display) if available
+            std::wstring stableKeyW;
+            if (target->slotIndex >= 0 && target->slotIndex < MaxMonitors)
+            {
+                auto snap = state->Snapshot();
+                if (target->slotIndex < snap.monitorCount)
+                {
+                    stableKeyW = snap.monitors[target->slotIndex].stableKey;
+                }
+            }
+            else if (target->stableId.rfind("phys:", 0) == 0)
+            {
+                stableKeyW = Util::Utf8ToWide(target->stableId.substr(5));
+            }
+
             if (cmd.op == "picture")
             {
+                if (target->slotIndex < 0) return "denied";
                 state->SelectMonitor(target->slotIndex);
                 state->SetPictureMode(static_cast<int>(cmd.value));
                 return "ok";
             }
             if (cmd.op == "dimming")
             {
+                if (target->slotIndex < 0) return "denied";
                 state->SelectMonitor(target->slotIndex);
                 state->SetLocalDimming(static_cast<int>(cmd.value));
                 return "ok";
             }
             if (cmd.op == "contrast")
             {
+                if (target->slotIndex < 0) return "denied";
                 state->SelectMonitor(target->slotIndex);
                 state->SetContrast(static_cast<int>(cmd.value));
                 return "ok";
             }
             if (cmd.op == "probe")
             {
+                if (target->slotIndex < 0) return "denied";
                 state->ReprobeDdc(target->slotIndex);
                 return "ok";
             }
@@ -2916,30 +2985,60 @@ namespace
                     }
                     return "denied";
                 }
+                if (target->slotIndex < 0)
+                {
+                    if (stableKeyW.empty()) return "denied";
+                    auto snap = state->Snapshot();
+                    for (int i = 0; i < snap.physicalDisplayCount && i < MaxMonitors; ++i)
+                    {
+                        if (MiDisplay::GpuiIpc::detail::WidePrefixEquals(
+                                stableKeyW.c_str(), snap.physicalDisplays[i].stableKey, 96u))
+                        {
+                            state->IdentifyMonitor(100 + i);
+                            return "ok";
+                        }
+                    }
+                    return "denied";
+                }
                 state->IdentifyMonitor(target->slotIndex);
                 return "ok";
             }
+            if (cmd.op == "power")
+            {
+                if (cmd.value > 1u || target->builtin || stableKeyW.empty()) return "denied";
+                bool const wantOn = (cmd.value == 1u);
+                auto snap = state->Snapshot();
+                int const physCount = (std::min)(snap.physicalDisplayCount, MaxMonitors);
+                for (int i = 0; i < physCount; ++i)
+                {
+                    if (MiDisplay::GpuiIpc::detail::WidePrefixEquals(
+                            stableKeyW.c_str(), snap.physicalDisplays[i].stableKey, 96u))
+                    {
+                        bool const isOff = snap.physicalDisplays[i].isSoftDisconnected;
+                        if (wantOn != isOff) return "denied";
+                        if (!wantOn && snap.physicalDisplayCount < 2) return "protected";
+                        state->ToggleDisplaySoftDisconnect(100 + i);
+                        return "ok";
+                    }
+                }
+                if (wantOn && state->CanRebuildDisplayTopology())
+                {
+                    return state->RebuildDisplayTopology() ? "ok" : "denied";
+                }
+                return "denied";
+            }
             if (cmd.op == "pull")
             {
+                if (target->slotIndex < 0) return "denied";
                 state->RelayDdcBackToLocal(target->slotIndex);
                 return "ok";
             }
             if (cmd.op == "repair")
             {
+                if (target->slotIndex < 0) return "denied";
                 state->SelectMonitor(target->slotIndex);
                 state->RepairBleAuthViaAdb();
                 return "ok";
-            }
-
-            // Resolve physical stableKey for target slot if available
-            std::wstring stableKeyW;
-            if (target->slotIndex >= 0 && target->slotIndex < MaxMonitors)
-            {
-                auto snap = state->Snapshot();
-                if (target->slotIndex < snap.monitorCount)
-                {
-                    stableKeyW = snap.monitors[target->slotIndex].stableKey;
-                }
             }
 
             if (cmd.op == "mac" || cmd.op == "win" || cmd.op == "auto")
@@ -3075,6 +3174,7 @@ namespace
                 }
                 if (cmd.op == "learn")
                 {
+                    if (target->slotIndex < 0) return "denied";
                     DdcProtocol::DdcInputPortSpec spec{};
                     spec.vcpOpcode = DecodeDdcInputCommandOpcode(static_cast<int>(cmd.value));
                     spec.value = DecodeDdcInputCommandCode(static_cast<int>(cmd.value));
@@ -3258,6 +3358,7 @@ namespace
                 if (!normalized) return "denied";
                 if (auto* prof = findProfile())
                 {
+                    explicitlyUnboundIps_.erase(Util::WideToUtf8(*normalized));
                     prof->adbAddress = *normalized;
                     prof->adbEnabled = true;
                     Config::SaveMonitors(monitors);
@@ -3267,9 +3368,11 @@ namespace
                 if (!stableKeyW.empty())
                 {
                     RefreshCachedPhysicalDisplays();
+                    std::string const normalizedUtf8 = Util::WideToUtf8(*normalized);
+                    explicitlyUnboundIps_.erase(normalizedUtf8);
                     auto rec = ScreenIpBinding::BindIpToScreen(
                         stableKeyW,
-                        Util::WideToUtf8(*normalized),
+                        normalizedUtf8,
                         cachedDisplays_,
                         ToBindableProfiles(monitors),
                         unassignedDiscoveredIps_,
@@ -3279,6 +3382,26 @@ namespace
                     {
                         Config::SaveMonitors(FromBindableProfiles(rec.profiles, monitors));
                         state->DeviceChanged();
+                        toolFeedback_ = "已绑定地址，正在探测 ADB 连接…";
+                        auto weak = weak_from_this();
+                        std::thread([queue = callbacks, weak, a = *normalized]() {
+                            auto res = Adb::Probe(a);
+                            queue->Post([weak, res]() {
+                                auto self = weak.lock();
+                                if (!self) return;
+                                if (res.online)
+                                {
+                                    self->toolFeedback_ = "ADB 连接正常"
+                                        + (res.latencyMs ? (" · " + std::to_string(*res.latencyMs) + " ms") : std::string{});
+                                }
+                                else
+                                {
+                                    std::string err = Util::WideToUtf8(res.errorDetail);
+                                    self->toolFeedback_ = err.empty() ? "ADB 连接失败" : ("ADB 连接失败：" + err);
+                                }
+                                self->QueuePublish();
+                            });
+                        }).detach();
                         return "ok";
                     }
                 }
@@ -3377,13 +3500,54 @@ namespace
             if (cmd.op == "pair")
             {
                 auto* prof = findProfile();
-                if (!prof) return "denied";
+                if (!prof && (!target->smart || stableKeyW.empty())) return "denied";
+                auto ensureProfile = [&]() -> Config::MonitorProfile& {
+                    if (prof) return *prof;
+                    for (auto& m : monitors)
+                    {
+                        if (m.linkedDisplayKey == stableKeyW)
+                        {
+                            prof = &m;
+                            return *prof;
+                        }
+                    }
+                    Config::MonitorProfile created{};
+                    created.id = Config::GenerateId();
+                    created.linkedDisplayKey = stableKeyW;
+                    created.adbEnabled = false;
+                    created.bleEnabled = true;
+                    std::wstring displayName = L"Redmi G Pro 27U";
+                    if (auto const* bound = gpuiBridge_.FindByKey(target->key);
+                        bound && !bound->dto.name.empty())
+                    {
+                        displayName = Util::Utf8ToWide(bound->dto.name);
+                    }
+                    else
+                    {
+                        auto snap = state->Snapshot();
+                        int const physCount = (std::min)(snap.physicalDisplayCount, MaxMonitors);
+                        for (int i = 0; i < physCount; ++i)
+                        {
+                            if (MiDisplay::GpuiIpc::detail::WidePrefixEquals(
+                                    stableKeyW.c_str(), snap.physicalDisplays[i].stableKey, 96u)
+                                && snap.physicalDisplays[i].title[0] != L'\0')
+                            {
+                                displayName = snap.physicalDisplays[i].title;
+                                break;
+                            }
+                        }
+                    }
+                    created.name = std::move(displayName);
+                    monitors.push_back(std::move(created));
+                    prof = &monitors.back();
+                    return *prof;
+                };
                 if (cmd.value != 0u)
                 {
                     auto it = bleDeviceByChoiceId_.find(cmd.value);
                     if (it == bleDeviceByChoiceId_.end()) return "denied";
                     std::string incomingToken = TrimUtf8(cmd.text2);
-                    std::string const existingToken = TrimUtf8(prof->bleToken);
+                    std::string const existingToken = prof ? TrimUtf8(prof->bleToken) : std::string{};
                     bool const hasValidSavedToken = !existingToken.empty()
                         && existingToken != BleProtocol::kDefaultBleToken
                         && BleProtocol::IsValidToken(existingToken);
@@ -3396,8 +3560,6 @@ namespace
                             QueuePublish();
                             return "denied";
                         }
-                        prof->bleToken = incomingToken;
-                        SecureZeroMemory(incomingToken.data(), incomingToken.size());
                     }
                     else if (!hasValidSavedToken)
                     {
@@ -3405,9 +3567,15 @@ namespace
                         QueuePublish();
                         return "denied";
                     }
-                    if (it->second.deviceId) prof->bleDeviceId = *it->second.deviceId;
-                    prof->bleAddress = it->second.AddressString();
-                    prof->bleEnabled = true;
+                    auto& targetProf = ensureProfile();
+                    if (!incomingToken.empty())
+                    {
+                        targetProf.bleToken = incomingToken;
+                        SecureZeroMemory(incomingToken.data(), incomingToken.size());
+                    }
+                    if (it->second.deviceId) targetProf.bleDeviceId = *it->second.deviceId;
+                    targetProf.bleAddress = it->second.AddressString();
+                    targetProf.bleEnabled = true;
                     Config::SaveMonitors(monitors);
                     StopBleDiscovery();
                     state->DeviceChanged();
@@ -3423,10 +3591,11 @@ namespace
                     QueuePublish();
                     return "denied";
                 }
-                if (auto normId = BleProtocol::NormalizeDeviceId(devId)) prof->bleDeviceId = *normId;
-                else if (!devId.empty()) prof->bleDeviceId = devId;
-                prof->bleToken = token;
-                prof->bleEnabled = true;
+                auto& targetProf = ensureProfile();
+                if (auto normId = BleProtocol::NormalizeDeviceId(devId)) targetProf.bleDeviceId = *normId;
+                else if (!devId.empty()) targetProf.bleDeviceId = devId;
+                targetProf.bleToken = token;
+                targetProf.bleEnabled = true;
                 SecureZeroMemory(token.data(), token.size());
                 Config::SaveMonitors(monitors);
                 state->DeviceChanged();

@@ -2110,11 +2110,23 @@ namespace AudioMixer
                 return false;
             }
 
-            // 1. 激活主麦必须在线且未静音且音量 > 0
+            auto const normalizedOnline = NormalizeRoutedHostIds(onlineHostIds);
+            if (normalizedOnline.empty())
+            {
+                return false;
+            }
+            auto const isOnlineHost = [&](std::string const& hostId) -> bool {
+                return std::find(normalizedOnline.begin(), normalizedOnline.end(), hostId) != normalizedOnline.end();
+            };
+
+            // 1. 激活主麦必须在线、归属在线主机且未静音且音量 > 0
             bool activeMicOnline = false;
             for (auto const& desc : catalog)
             {
-                if (desc.isInput && desc.isOnline && desc.globalId == *state.activeMicGlobalId)
+                if (desc.isInput
+                    && desc.isOnline
+                    && desc.globalId == *state.activeMicGlobalId
+                    && isOnlineHost(desc.hostId))
                 {
                     activeMicOnline = true;
                     break;
@@ -2133,7 +2145,6 @@ namespace AudioMixer
             }
 
             // 2. 至少 1 台在线主机接收麦克风
-            auto const normalizedOnline = NormalizeRoutedHostIds(onlineHostIds);
             bool anyHostReceivesMic = false;
             for (auto const& hid : normalizedOnline)
             {
@@ -2148,10 +2159,13 @@ namespace AudioMixer
                 return false;
             }
 
-            // 3. 至少 1 台在线未挂起非耳机外放扬声器具备有效发声路由
+            // 3. 至少 1 台归属在线主机的在线未挂起非耳机外放扬声器具备有效发声路由
             for (auto const& desc : catalog)
             {
-                if (desc.isInput || !desc.isOnline || desc.isSuspendedByDisconnect)
+                if (desc.isInput
+                    || !desc.isOnline
+                    || desc.isSuspendedByDisconnect
+                    || !isOnlineHost(desc.hostId))
                 {
                     continue;
                 }
@@ -2177,6 +2191,142 @@ namespace AudioMixer
                 }
             }
             return false;
+        }
+
+        // 0x45 远端系统音频订阅（wantSystemAudio）纯策略判定（与 macOS AudioStreamSubscriptionPolicy 严格对称）：
+        // - 对端音源静音或音量为 0 时恒不订阅；
+        // - 本机存在活跃输出路由对端时必须订阅；
+        // - 否则仅在存在真实跨机音频关联（对端正订阅本机主麦 `anyPeerWantsMic`）
+        //   且本机正采集主麦、AEC3 已启用、对端存在在线未静音未挂起外放扬声器正在路由对端音频时，
+        //   才为了 AEC3 远端参考订阅对端系统音频；
+        //   严禁在无任何跨机输出路由且对端未订阅本机麦的空载状态下，仅因本机装有虚拟麦（VB-Cable）就发 wantSys=1 把对端拉出 DirectHardwareBypass。
+        static bool ShouldSubscribeRemoteSystemAudio(
+            bool peerSourceUnmuted,
+            bool anyActiveLocalOutputRoutesPeer,
+            bool aecEnabled,
+            bool captureLocalMic,
+            bool anyPeerWantsMic,
+            bool anyActiveRemoteLoudspeakerRoutesPeer) noexcept
+        {
+            if (!peerSourceUnmuted)
+            {
+                return false;
+            }
+            if (anyActiveLocalOutputRoutesPeer)
+            {
+                return true;
+            }
+            return aecEnabled
+                && captureLocalMic
+                && anyPeerWantsMic
+                && anyActiveRemoteLoudspeakerRoutesPeer;
+        }
+
+        // 基于完整混音状态与端点目录的 0x45 wantSystemAudio 订阅决策（供 AppState 与单测共用）
+        static bool ShouldSubscribeRemoteSystemAudio(
+            DistributedAudioMixerState const& state,
+            std::vector<AudioEndpointDescriptor> const& catalog,
+            std::vector<std::string> const& onlineHostIds,
+            std::string_view localHostId,
+            std::string_view peerHostId,
+            bool anyPeerWantsMic,
+            bool localHasVirtualMicSink,
+            bool autoSpeakerAecEnabled)
+        {
+            if (localHostId.empty() || peerHostId.empty())
+            {
+                return false;
+            }
+            auto const normalizedOnline = NormalizeRoutedHostIds(onlineHostIds);
+            std::string const localHostStr(localHostId);
+            std::string const peerHostStr(peerHostId);
+            auto const isOnlineHost = [&](std::string const& hostId) -> bool {
+                return std::find(normalizedOnline.begin(), normalizedOnline.end(), hostId) != normalizedOnline.end();
+            };
+            if (!isOnlineHost(peerHostStr))
+            {
+                return false;
+            }
+
+            bool peerSourceUnmuted = true;
+            if (auto it = state.hostSources.find(peerHostStr); it != state.hostSources.end())
+            {
+                peerSourceUnmuted = (!it->second.muted && it->second.volume > 0);
+            }
+            if (!peerSourceUnmuted)
+            {
+                return false;
+            }
+
+            bool anyActiveLocalOutputRoutesPeer = false;
+            bool anyActiveRemoteLoudspeakerRoutesPeer = false;
+            for (auto const& d : catalog)
+            {
+                if (d.isInput
+                    || !d.isOnline
+                    || d.isSuspendedByDisconnect
+                    || !isOnlineHost(d.hostId))
+                {
+                    continue;
+                }
+                auto it = state.outputDevices.find(d.globalId);
+                if (it == state.outputDevices.end() || it->second.muted || it->second.volume <= 0)
+                {
+                    continue;
+                }
+                auto const routed = ResolveEffectiveRoutedHosts(state, d.globalId, normalizedOnline);
+                if (std::find(routed.begin(), routed.end(), peerHostStr) == routed.end())
+                {
+                    continue;
+                }
+                if (d.hostId == localHostStr)
+                {
+                    anyActiveLocalOutputRoutesPeer = true;
+                }
+                else if (IsLoudspeakerOutput(d.kind))
+                {
+                    anyActiveRemoteLoudspeakerRoutesPeer = true;
+                }
+            }
+
+            bool activeMicOnLocal = false;
+            bool activeMicMuted = false;
+            if (state.activeMicGlobalId.has_value() && !state.activeMicGlobalId->empty())
+            {
+                for (auto const& d : catalog)
+                {
+                    if (d.isInput
+                        && d.globalId == *state.activeMicGlobalId
+                        && d.hostId == localHostStr
+                        && d.isOnline)
+                    {
+                        activeMicOnLocal = true;
+                        break;
+                    }
+                }
+                if (auto it = state.micStates.find(*state.activeMicGlobalId); it != state.micStates.end())
+                {
+                    activeMicMuted = it->second.muted || it->second.volume <= 0;
+                }
+            }
+
+            bool const localReceivesMic = ResolveMicReceiveEnabled(state.micReceivers, localHostStr);
+            bool const captureLocalMic = activeMicOnLocal
+                && !activeMicMuted
+                && (anyPeerWantsMic || (localReceivesMic && localHasVirtualMicSink));
+            bool const aecEnabled = ShouldActivateAec3(
+                state,
+                catalog,
+                normalizedOnline,
+                autoSpeakerAecEnabled);
+
+            return ShouldSubscribeRemoteSystemAudio(
+                peerSourceUnmuted,
+                anyActiveLocalOutputRoutesPeer,
+                aecEnabled,
+                captureLocalMic,
+                anyPeerWantsMic,
+                anyActiveRemoteLoudspeakerRoutesPeer);
         }
 
         // 单机离线 / 本机单路满幅直通快径判定（§3.3.3）

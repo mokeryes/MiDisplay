@@ -2654,7 +2654,9 @@ final class AudioMixerCoordinator: ObservableObject {
             !desc.isInput
                 && desc.isOnline
                 && !desc.isSuspendedByDisconnect
+                && onlineHostIds.contains(desc.hostId)
                 && (mixerState.outputDevices[desc.globalId]?.muted == false)
+                && ((mixerState.outputDevices[desc.globalId]?.volume ?? 0) > 0)
                 && !degradedOutputGlobalIds.contains(desc.globalId)
                 && !effectiveRoutedHosts(for: desc.globalId).isEmpty
         }
@@ -2674,7 +2676,7 @@ final class AudioMixerCoordinator: ObservableObject {
                   let micDesc = allEndpointsCatalog.first(where: { $0.globalId == micId && $0.isInput }) else {
                 return false
             }
-            return micDesc.hostId == hostId
+            return micDesc.hostId == hostId && micDesc.isOnline
         }()
 
         let localHostState = mixerState.hostSources[hostId] ?? VolumeMuteState(volume: 100, muted: false)
@@ -2693,20 +2695,18 @@ final class AudioMixerCoordinator: ObservableObject {
         }
 
         let hasRemoteSubscribersToLocalSystemAudio = peerSubscriptionByHostId.values.contains { $0.wantSystemAudio }
-        let anyActiveLocalOutputRoutesPeer: Bool = {
-            guard let peerId else { return false }
-            return healthyActiveLocalOutputs.contains { desc in
-                effectiveRoutedHosts(for: desc.globalId).contains(peerId)
-            }
-        }()
-        let peerHostAudible: Bool = {
-            guard let peerId else { return false }
-            let st = mixerState.hostSources[peerId]
-            return (st?.muted == false) && ((st?.volume ?? 80) > 0)
-        }()
-        let wantRemoteSystemAudio = peerHostAudible && (
-            anyActiveLocalOutputRoutesPeer
-            || (shouldAec && isLocalActiveMic && !remoteActiveLoudspeakersRoutingPeer.isEmpty)
+        let anyPeerWantsMic = (peerLink?.isConnected == true)
+            && peerSubscriptionByHostId.values.contains { $0.wantActiveMic }
+        let wantRemoteSystemAudio = AudioStreamSubscriptionPolicy.shouldSubscribeRemoteSystemAudio(
+            state: mixerState,
+            catalog: allEndpointsCatalog,
+            onlineHostIds: onlineHostIds,
+            localHostId: hostId,
+            peerHostId: peerId,
+            anyPeerWantsMic: anyPeerWantsMic,
+            localHasVirtualMicSink: virtualMicStatus.isAvailable,
+            autoSpeakerAecEnabled: autoSpeakerAec,
+            degradedOutputGlobalIds: degradedOutputGlobalIds
         )
 
         let bypass = AudioBypassPolicy.shouldUseDirectHardwareBypass(
@@ -2739,9 +2739,11 @@ final class AudioMixerCoordinator: ObservableObject {
         var sinksToStop: [CoreAudioDirectedOutputSink] = []
         var desiredSinksToStart: [DesiredSinkSpec] = []
         let wantProcessTap: Bool
+        let suppressNativeDirectOut: Bool
 
         if bypass {
             wantProcessTap = false
+            suppressNativeDirectOut = false
             for (id, sink) in localOutputSinks {
                 detachRemoteRing(forOutputGlobalId: id, sink: sink)
                 sinksToStop.append(sink)
@@ -2764,6 +2766,10 @@ final class AudioMixerCoordinator: ObservableObject {
                 || (shouldAec && !remoteActiveLoudspeakersRoutingLocal.isEmpty)
                 || needSilenceSuppressionTap
             wantProcessTap = needLocalCapture && systemCaptureCapability.isCaptureSupported
+            suppressNativeDirectOut = AudioProcessTapPolicy.shouldSuppressNativeDirectOutput(
+                defaultOutputIsHealthyActiveLocalSink: defaultIsHealthyActive,
+                needSilenceSuppressionTap: needSilenceSuppressionTap
+            )
 
             let (removedSinks, toStartSpecs) = prepareLocalOutputSinksPlan(activeLocalOutputs: activeLocalOutputs)
             sinksToStop.append(contentsOf: removedSinks)
@@ -2771,7 +2777,7 @@ final class AudioMixerCoordinator: ObservableObject {
 
             applyDigitalGainsToLocalSinks()
             reconcileRemoteAecRefRing(
-                shouldAec: shouldAec,
+                shouldAec: shouldAec && wantRemoteSystemAudio,
                 isLocalActiveMic: isLocalActiveMic,
                 peerId: peerId,
                 remoteActiveLoudspeakers: remoteActiveLoudspeakersRoutingPeer
@@ -2795,7 +2801,7 @@ final class AudioMixerCoordinator: ObservableObject {
 
         // Compute cross-host remote loudspeaker AEC3 weights strictly for loudspeakers routing the respective host
         let remotePeerAecWeight: Float = {
-            guard !bypass, shouldAec, isLocalActiveMic,
+            guard !bypass, shouldAec, wantRemoteSystemAudio, isLocalActiveMic,
                   let peerId,
                   !remoteActiveLoudspeakersRoutingPeer.isEmpty else { return 0.0 }
             let peerHostState = mixerState.hostSources[peerId] ?? VolumeMuteState(volume: 80, muted: false)
@@ -2901,7 +2907,7 @@ final class AudioMixerCoordinator: ObservableObject {
         let topologySignature = AudioHalTopologySignature(
             bypass: bypass,
             wantProcessTap: wantProcessTap,
-            suppressNativeDirectOut: true,
+            suppressNativeDirectOut: suppressNativeDirectOut,
             targetSinks: targetSinkTopologySpecs,
             wantLocalMicCapture: micPlan.wantLocalMicCapture,
             localMicDeviceId: micPlan.localMicDeviceId,
@@ -2998,7 +3004,7 @@ final class AudioMixerCoordinator: ObservableObject {
                 localHostId: hostId,
                 bypass: bypass,
                 wantProcessTap: wantProcessTap,
-                suppressNativeDirectOut: true,
+                suppressNativeDirectOut: suppressNativeDirectOut,
                 desiredSinks: pendingSinksToStart,
                 wantLocalMicCapture: micPlan.wantLocalMicCapture,
                 localMicDeviceId: micPlan.localMicDeviceId,
@@ -4905,8 +4911,12 @@ final class AudioMixerCoordinator: ObservableObject {
         var seenUids: Set<String> = []
 
         for desc in localOutputs where desc.isOnline && desc.gainMode == .osEndpointHardware {
-            let isInactiveOrDegraded = (mixerState.outputDevices[desc.globalId]?.muted ?? true)
-                || effectiveRoutedHosts(for: desc.globalId).isEmpty
+            // 仅对已在 mixerState 纳管的输出执行硬件静音守护，避免未播种/未静音默认扬声器在空载时被误静音
+            guard let outState = mixerState.outputDevices[desc.globalId] else { continue }
+            let isExplicitlyUnrouted = (mixerState.outputRoutes[desc.globalId] != nil)
+                && effectiveRoutedHosts(for: desc.globalId).isEmpty
+            let isInactiveOrDegraded = outState.muted
+                || isExplicitlyUnrouted
                 || degradedOutputGlobalIds.contains(desc.globalId)
             guard isInactiveOrDegraded else { continue }
 
@@ -4921,11 +4931,15 @@ final class AudioMixerCoordinator: ObservableObject {
            seenUids.insert(defaultUid).inserted,
            localEndpointsRaw.contains(where: { $0.deviceUid == defaultUid && $0.isOutput && $0.supportsHardwareVolume }) {
             let gid = AudioEndpointDescriptor.makeGlobalId(hostId: hostId, platformUid: defaultUid)
-            let isActiveAndHealthy = (mixerState.outputDevices[gid]?.muted == false)
-                && !effectiveRoutedHosts(for: gid).isEmpty
-                && !degradedOutputGlobalIds.contains(gid)
-            if !isActiveAndHealthy {
-                uidsToMute.append(defaultUid)
+            if let outState = mixerState.outputDevices[gid] {
+                let isExplicitlyUnrouted = (mixerState.outputRoutes[gid] != nil)
+                    && effectiveRoutedHosts(for: gid).isEmpty
+                let shouldGuardDefault = outState.muted
+                    || isExplicitlyUnrouted
+                    || degradedOutputGlobalIds.contains(gid)
+                if shouldGuardDefault {
+                    uidsToMute.append(defaultUid)
+                }
             }
         }
 
