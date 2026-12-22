@@ -1134,6 +1134,27 @@ final class PeerLinkController: ObservableObject {
         ) ?? .applied
     }
 
+    func noteManualLocalDisplayPowerChanged(displayKey: String, enabled: Bool) {
+        guard !displayKey.isEmpty, !physicalTopology.mergedGroups.isEmpty else { return }
+        guard let result = PhysicalTopologyEngine.syncManualDisplayToggle(
+            localHostId: identityStore.hostId,
+            displayKey: displayKey,
+            enabled: enabled,
+            in: physicalTopology,
+            localTopology: localTopology,
+            peerTopology: peerTopology,
+            nowMs: canonicalNowMs()
+        ) else {
+            return
+        }
+        lastReconciledTopologyRevision = result.config.revision
+        commitPhysicalTopology(result.config, broadcastToPeer: true)
+        AppLogger.shared.info(
+            "PeerLink 同步手动屏幕电源切换至物理拓扑 activePortId (displayKey=\(displayKey), enabled=\(enabled), rev=\(result.config.revision))",
+            category: .peer
+        )
+    }
+
     func sendCalibrationStateSync(_ payload: CalibrationStateSyncPayload) {
         guard isConnected else { return }
         _ = connection.sendControlJSON(msgType: .calibrationStateSync, value: payload)
@@ -2431,7 +2452,7 @@ final class PeerLinkController: ObservableObject {
                 physicalTopology = incomingTopo
                 identityStore.workspaceStore.savePhysicalTopology(incomingTopo)
                 physicalTopologyAccepted = true
-                if incomingTopo.revision > lastReconciledTopologyRevision {
+                if incomingTopo.revision >= lastReconciledTopologyRevision {
                     pendingChangedActiveGroups = PhysicalTopologyEngine.changedActivePortGroups(
                         from: prevTopo,
                         to: incomingTopo

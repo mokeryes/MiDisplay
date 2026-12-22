@@ -27,6 +27,7 @@ extension DisplaySession {
     let portrait: Bool
     let builtin: Bool
     let merged: Bool
+    let needsActiveChoice: Bool
     let suspectGroup: UInt32
     let suspectHint: String
     let ports: [TopoPort]
@@ -110,6 +111,7 @@ extension DisplaySession {
         portrait: mon.portrait,
         builtin: mon.builtin,
         merged: mon.merged,
+        needsActiveChoice: mon.needsActiveChoice,
         suspectGroup: mon.suspectGroup,
         suspectHint: mon.suspectHint,
         ports: ports

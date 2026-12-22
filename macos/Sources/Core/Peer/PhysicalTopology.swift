@@ -333,6 +333,7 @@ struct ResolvedPhysicalMonitor: Equatable, Sendable {
     let portrait: Bool
     let builtin: Bool
     let merged: Bool
+    let needsActiveChoice: Bool
     let suspectGroup: UInt32
     let suspectHint: String
     let ports: [ResolvedPhysicalPort]
@@ -550,19 +551,35 @@ enum PhysicalTopologyEngine {
                 return ep.descriptor.isActive
             }.count
 
+            let normalizedActivePortId = PhysicalPortEntry.normalizeOptionalString(activePortId)
+            let hasValidActiveChoice: Bool = {
+                guard let activeId = normalizedActivePortId,
+                      let ap = workingPorts.first(where: { $0.portId == activeId }),
+                      uiHostId(for: ap.hostId) >= 0 else {
+                    return false
+                }
+                if liveActiveCount > 1 {
+                    guard let epKey = ap.endpointKey, let ep = endpointsByKey[epKey] else {
+                        return false
+                    }
+                    return ep.descriptor.isActive
+                }
+                return true
+            }()
+            let needsActiveChoice = (liveActiveCount > 1 && !hasValidActiveChoice)
+
             let resolvedPorts: [ResolvedPhysicalPort] = workingPorts.map { port in
                 let hostUi = uiHostId(for: port.hostId)
+                let boundLiveEp = port.endpointKey.flatMap { endpointsByKey[$0] }
                 let active: Bool
-                if let epKey = port.endpointKey, let ep = endpointsByKey[epKey] {
-                    if !ep.descriptor.isActive {
-                        active = false
-                    } else if liveActiveCount > 1, let activePortId {
-                        active = (port.portId == activePortId)
-                    } else {
-                        active = true
-                    }
+                if let ep = boundLiveEp, !ep.descriptor.isActive {
+                    active = false
+                } else if liveActiveCount > 1 {
+                    active = hasValidActiveChoice && (port.portId == normalizedActivePortId)
+                } else if liveActiveCount == 1 {
+                    active = (boundLiveEp?.descriptor.isActive == true)
                 } else {
-                    active = (activePortId != nil && port.portId == activePortId && hostUi >= 0)
+                    active = false
                 }
                 let hasBoundEndpoint = (port.endpointKey != nil && !port.endpointKey!.isEmpty)
                 let canActivate = hostUi >= 0 && hasBoundEndpoint
@@ -600,6 +617,7 @@ enum PhysicalTopologyEngine {
                 portrait: rep.isPortrait,
                 builtin: rep.descriptor.isBuiltin,
                 merged: true,
+                needsActiveChoice: needsActiveChoice,
                 suspectGroup: 0,
                 suspectHint: "",
                 ports: resolvedPorts
@@ -827,6 +845,7 @@ enum PhysicalTopologyEngine {
                 portrait: ep.isPortrait,
                 builtin: ep.descriptor.isBuiltin,
                 merged: false,
+                needsActiveChoice: false,
                 suspectGroup: suspect?.group ?? 0,
                 suspectHint: PhysicalPortEntry.truncate(suspect?.hint ?? "", maxCodePoints: 64),
                 ports: resolvedPorts
@@ -917,6 +936,7 @@ enum PhysicalTopologyEngine {
         guard endpointKeys.count >= 2 else { return nil }
 
         var ports: [PhysicalPortEntry] = []
+        var mergedResolvedPorts: [ResolvedPhysicalPort] = []
         var seenPortIds = Set<String>()
         for mon in [monA, monB] {
             for p in mon.ports {
@@ -930,16 +950,18 @@ enum PhysicalTopologyEngine {
                     confirmed: p.detected ? true : p.confirmed,
                     detected: p.detected
                 ))
+                mergedResolvedPorts.append(p)
             }
         }
         if ports.count > maxPortsPerMonitor {
             ports = Array(ports.prefix(maxPortsPerMonitor))
+            mergedResolvedPorts = Array(mergedResolvedPorts.prefix(maxPortsPerMonitor))
         }
 
-        // Choose activePortId: prefer currently active local port, then any active port
-        let activePortId = (monA.ports + monB.ports)
-            .first(where: { $0.active && $0.hostId == localHostId })?.portId
-            ?? (monA.ports + monB.ports).first(where: { $0.active })?.portId
+        // Only prefill activePortId when exactly one port is live-active; when both OSes are
+        // active simultaneously (dual-active) or none is active, leave activePortId = nil.
+        let liveActivePorts = mergedResolvedPorts.filter { $0.active }
+        let activePortId: String? = (liveActivePorts.count == 1) ? liveActivePorts[0].portId : nil
 
         var next = config
         let epSet = Set(endpointKeys)
@@ -1285,6 +1307,101 @@ enum PhysicalTopologyEngine {
         return enables + disables
     }
 
+    /// 当用户手动在本机开关某台显示器电源（软重连 / 软断开）时，同步更新包含该端点的合并物理屏 `activePortId` 并递增 revision。
+    static func syncManualDisplayToggle(
+        localHostId: String,
+        displayKey: String,
+        enabled: Bool,
+        in config: PhysicalTopologyConfig,
+        localTopology: PeerHostTopology?,
+        peerTopology: PeerHostTopology?,
+        nowMs: Int64
+    ) -> (config: PhysicalTopologyConfig, changedGroups: [PhysicalMergedGroup])? {
+        guard !localHostId.isEmpty, !displayKey.isEmpty, !config.mergedGroups.isEmpty else {
+            return nil
+        }
+        let localEp = PhysicalTopologyConfig.endpointKey(hostId: localHostId, displayKey: displayKey)
+
+        func endpointMatches(_ a: String, _ b: String) -> Bool {
+            a == b || a.caseInsensitiveCompare(b) == .orderedSame
+        }
+
+        func isEndpointActive(_ epKey: String) -> Bool {
+            guard let parsed = PhysicalTopologyConfig.parseEndpointKey(epKey) else { return false }
+            let topologies: [PeerHostTopology] = [localTopology, peerTopology].compactMap { $0 }
+            for topo in topologies where topo.hostId == parsed.hostId {
+                if let exact = topo.displays.first(where: { $0.displayKey == parsed.displayKey }) {
+                    return exact.isActive
+                }
+                if let ci = topo.displays.first(where: { $0.displayKey.caseInsensitiveCompare(parsed.displayKey) == .orderedSame }) {
+                    return ci.isActive
+                }
+            }
+            return false
+        }
+
+        var next = config
+        var changed: [PhysicalMergedGroup] = []
+
+        for idx in 0..<next.mergedGroups.count {
+            let group = next.mergedGroups[idx]
+            let inEndpointKeys = group.endpointKeys.contains(where: { endpointMatches($0, localEp) })
+            let inPorts = group.ports.contains(where: { port in
+                port.endpointKey.map { endpointMatches($0, localEp) } ?? false
+            })
+            guard inEndpointKeys || inPorts else { continue }
+
+            let localPort: PhysicalPortEntry? = {
+                if let exact = group.ports.first(where: { $0.endpointKey == localEp }) {
+                    return exact
+                }
+                if let ci = group.ports.first(where: { port in
+                    port.endpointKey.map { endpointMatches($0, localEp) } ?? false
+                }) {
+                    return ci
+                }
+                let byHost = group.ports.filter { $0.hostId == localHostId }
+                return byHost.count == 1 ? byHost[0] : nil
+            }()
+            guard let localPort else { continue }
+
+            let currentActive = PhysicalPortEntry.normalizeOptionalString(group.activePortId)
+            if enabled {
+                let newActive = localPort.portId
+                if currentActive != newActive {
+                    next.mergedGroups[idx].activePortId = newActive
+                    changed.append(next.mergedGroups[idx])
+                }
+            } else {
+                guard currentActive == localPort.portId || currentActive == nil else { continue }
+                let activeAlternatives = group.ports.filter { port in
+                    guard port.portId != localPort.portId,
+                          let epKey = port.endpointKey, !epKey.isEmpty,
+                          !endpointMatches(epKey, localEp) else {
+                        return false
+                    }
+                    return isEndpointActive(epKey)
+                }
+                let newActive: String?
+                if activeAlternatives.count == 1 {
+                    newActive = activeAlternatives[0].portId
+                } else if currentActive == localPort.portId {
+                    newActive = nil
+                } else {
+                    newActive = nil
+                }
+                if currentActive != newActive {
+                    next.mergedGroups[idx].activePortId = newActive
+                    changed.append(next.mergedGroups[idx])
+                }
+            }
+        }
+
+        guard !changed.isEmpty else { return nil }
+        let bumped = bumpRevision(next, localHostId: localHostId, nowMs: nowMs)
+        return (config: bumped, changedGroups: changed)
+    }
+
     // MARK: - Internal Helpers
 
     private static func bumpRevision(
@@ -1338,7 +1455,8 @@ enum PhysicalTopologyEngine {
                         detected: p.detected
                     )
                 }
-                let activeId = mon.ports.first(where: \.active)?.portId
+                let activePorts = mon.ports.filter(\.active)
+                let activeId: String? = (activePorts.count == 1) ? activePorts[0].portId : nil
                 let newGroup = PhysicalMergedGroup(
                     groupId: mon.groupId ?? "grp-\(UUID().uuidString.prefix(8).lowercased())",
                     endpointKeys: mon.endpointKeys,
@@ -1385,7 +1503,8 @@ enum PhysicalTopologyEngine {
                         detected: p.detected
                     )
                 }
-                let activeId = mon.ports.first(where: \.active)?.portId
+                let activePorts = mon.ports.filter(\.active)
+                let activeId: String? = (activePorts.count == 1) ? activePorts[0].portId : nil
                 config.standaloneOverrides.append(PhysicalStandaloneOverride(
                     endpointKey: epKey,
                     activePortId: activeId,

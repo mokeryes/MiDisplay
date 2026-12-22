@@ -8759,7 +8759,7 @@ void AppState::HandlePeerControlMessage(
                     m_physicalTopology = *remote->physicalTopology;
                     m_peerConfig.physicalTopology = m_physicalTopology;
                     physicalTopologyAccepted = true;
-                    if (m_physicalTopology.revision > m_lastReconciledTopologyRevision)
+                    if (m_physicalTopology.revision >= m_lastReconciledTopologyRevision)
                     {
                         m_lastReconciledTopologyRevision = m_physicalTopology.revision;
                         shouldReconcileActivePorts = true;
@@ -12460,7 +12460,8 @@ void AppState::SetForceAlphaOverlay(bool enabled)
 
 AppState::SoftDisconnectResult AppState::SetDisplaySoftDisconnectedByKey(
     std::wstring const& stableKey,
-    bool disconnect)
+    bool disconnect,
+    bool syncTopologyActivePort)
 {
     std::wstring trimmed = Util::Trim(stableKey);
     if (trimmed.empty())
@@ -12519,6 +12520,10 @@ AppState::SoftDisconnectResult AppState::SetDisplaySoftDisconnectedByKey(
     {
         if (activeMatch != nullptr && !currentlySoftDisconnected)
         {
+            if (syncTopologyActivePort)
+            {
+                SyncManualDisplayToggleToPhysicalTopology(Util::WideToUtf8(targetKey), /*enabled=*/true);
+            }
             return SoftDisconnectResult::Ok;
         }
         m_suppressOsLayoutPushUntilMs = MonotonicNowMs() + 3000ULL;
@@ -12544,6 +12549,10 @@ AppState::SoftDisconnectResult AppState::SetDisplaySoftDisconnectedByKey(
                 + " ok=" + (ok ? "1" : "0") + " branch=" + diag.branch,
             MiDisplay::LogCategory::Topology);
         RefreshPhysicalDisplays();
+        if (ok && syncTopologyActivePort)
+        {
+            SyncManualDisplayToggleToPhysicalTopology(Util::WideToUtf8(targetKey), /*enabled=*/true);
+        }
         Notify();
         return ok ? SoftDisconnectResult::Ok : SoftDisconnectResult::Failed;
     }
@@ -12551,6 +12560,10 @@ AppState::SoftDisconnectResult AppState::SetDisplaySoftDisconnectedByKey(
     // disconnect == true
     if (currentlySoftDisconnected && activeMatch == nullptr)
     {
+        if (syncTopologyActivePort)
+        {
+            SyncManualDisplayToggleToPhysicalTopology(Util::WideToUtf8(targetKey), /*enabled=*/false);
+        }
         return SoftDisconnectResult::Ok;
     }
     if (activeMatch == nullptr)
@@ -12588,6 +12601,10 @@ AppState::SoftDisconnectResult AppState::SetDisplaySoftDisconnectedByKey(
             + " ok=" + (ok ? "1" : "0") + " branch=" + diag.branch,
         MiDisplay::LogCategory::Topology);
     RefreshPhysicalDisplays();
+    if (ok && syncTopologyActivePort)
+    {
+        SyncManualDisplayToggleToPhysicalTopology(Util::WideToUtf8(targetKey), /*enabled=*/false);
+    }
     Notify();
     return ok ? SoftDisconnectResult::Ok : SoftDisconnectResult::Failed;
 }
@@ -12754,6 +12771,34 @@ void AppState::CommitPhysicalTopology(PeerProtocol::PhysicalTopologyConfig next,
     Notify();
 }
 
+void AppState::SyncManualDisplayToggleToPhysicalTopology(std::string const& displayKey, bool enabled)
+{
+    if (displayKey.empty() || m_physicalTopology.mergedGroups.empty())
+    {
+        return;
+    }
+    std::string const localHostId = LocalPeerHostId();
+    if (localHostId.empty())
+    {
+        return;
+    }
+    auto const localTopo = BuildLocalPeerTopology();
+    auto result = PhysicalTopology::SyncManualDisplayToggle(
+        localHostId,
+        displayKey,
+        enabled,
+        m_physicalTopology,
+        localTopo,
+        m_peerTopology,
+        CanonicalNowMs());
+    if (!result.has_value())
+    {
+        return;
+    }
+    m_lastReconciledTopologyRevision = result->config.revision;
+    CommitPhysicalTopology(std::move(result->config), /*broadcastToPeer=*/true);
+}
+
 AppState::PhysicalTopologyActivateOutcome AppState::ReconcilePhysicalTopologyActivePorts(
     PeerProtocol::PhysicalTopologyConfig const& prevConfig,
     PeerProtocol::PhysicalTopologyConfig const& nextConfig,
@@ -12778,11 +12823,17 @@ AppState::PhysicalTopologyActivateOutcome AppState::ReconcilePhysicalTopologyAct
     // 先执行所有软重连，抬高本机活跃物理屏计数后再执行软断开，避免误触防全黑守卫
     for (auto const& keyUtf8 : actions.reconnectDisplayKeys)
     {
-        SetDisplaySoftDisconnectedByKey(Util::Utf8ToWide(keyUtf8), /*disconnect=*/false);
+        SetDisplaySoftDisconnectedByKey(
+            Util::Utf8ToWide(keyUtf8),
+            /*disconnect=*/false,
+            /*syncTopologyActivePort=*/false);
     }
     for (auto const& keyUtf8 : actions.disconnectDisplayKeys)
     {
-        auto const res = SetDisplaySoftDisconnectedByKey(Util::Utf8ToWide(keyUtf8), /*disconnect=*/true);
+        auto const res = SetDisplaySoftDisconnectedByKey(
+            Util::Utf8ToWide(keyUtf8),
+            /*disconnect=*/true,
+            /*syncTopologyActivePort=*/false);
         if (res == SoftDisconnectResult::Protected)
         {
             blockedByAntiHeadless = true;

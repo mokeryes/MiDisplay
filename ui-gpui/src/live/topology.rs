@@ -43,6 +43,8 @@ pub(super) struct TopoMonitor {
     pub builtin: bool,
     #[serde(default)]
     pub merged: bool,
+    #[serde(rename = "needsActiveChoice", default)]
+    pub needs_active_choice: bool,
     #[serde(rename = "suspectGroup", default)]
     pub suspect_group: u32,
     #[serde(rename = "suspectHint", default)]
@@ -116,6 +118,7 @@ pub(crate) fn preview_topology() -> Topology {
                 portrait: true,
                 builtin: false,
                 merged: false,
+                needs_active_choice: false,
                 suspect_group: 1,
                 suspect_hint: "同型号 · 2025W19 · DP/HDMI".to_owned(),
                 ports: vec![TopoPort {
@@ -142,6 +145,7 @@ pub(crate) fn preview_topology() -> Topology {
                 portrait: true,
                 builtin: false,
                 merged: false,
+                needs_active_choice: false,
                 suspect_group: 1,
                 suspect_hint: "同型号 · 2025W19 · DP/HDMI".to_owned(),
                 ports: vec![TopoPort {
@@ -168,6 +172,7 @@ pub(crate) fn preview_topology() -> Topology {
                 portrait: false,
                 builtin: false,
                 merged: true,
+                needs_active_choice: false,
                 suspect_group: 0,
                 suspect_hint: String::new(),
                 ports: vec![
@@ -206,6 +211,7 @@ pub(crate) fn preview_topology() -> Topology {
                 portrait: false,
                 builtin: true,
                 merged: false,
+                needs_active_choice: false,
                 suspect_group: 0,
                 suspect_hint: String::new(),
                 ports: vec![TopoPort {
@@ -392,6 +398,57 @@ struct WireRef {
     active: bool,
 }
 
+fn needs_active_choice_count(monitors: &[TopoMonitor]) -> usize {
+    monitors.iter().filter(|m| m.needs_active_choice).count()
+}
+
+fn is_port_active_display(mon: &TopoMonitor, port: &TopoPort) -> bool {
+    port.active && port.host >= 0 && !mon.needs_active_choice
+}
+
+fn is_port_switchable(mon: &TopoMonitor, port: &TopoPort) -> bool {
+    port.can_activate && port.host >= 0 && !is_port_active_display(mon, port)
+}
+
+fn port_action_chip_label(mon: &TopoMonitor, port: &TopoPort) -> Option<&'static str> {
+    if !is_port_switchable(mon, port) {
+        None
+    } else if mon.needs_active_choice {
+        Some("设为显示")
+    } else if mon.merged || mon.ports.len() > 1 {
+        Some("切换")
+    } else {
+        None
+    }
+}
+
+fn host_name_for(hosts: &[TopoHost], host_id: i32) -> Option<&str> {
+    if host_id < 0 {
+        return None;
+    }
+    hosts
+        .iter()
+        .find(|h| h.id == host_id as u32)
+        .map(|h| h.name.as_str())
+}
+
+fn port_choice_label(hosts: &[TopoHost], port: &TopoPort) -> String {
+    match host_name_for(hosts, port.host) {
+        Some(name) if !name.is_empty() => format!("{name} · {}", port.label),
+        _ => port.label.clone(),
+    }
+}
+
+fn port_row_max_w(bezel_w: f32, mon: &TopoMonitor) -> f32 {
+    if mon.needs_active_choice {
+        (bezel_w + 150.0).max(320.0).min(460.0)
+    } else if mon.merged || mon.ports.len() > 1 {
+        (bezel_w + 128.0).max(268.0).min(440.0)
+    } else {
+        (bezel_w + 96.0).max(140.0)
+    }
+}
+
 fn collect_wires(topology: &Topology) -> Vec<WireRef> {
     let mut wires = Vec::new();
     for m in &topology.monitors {
@@ -401,7 +458,7 @@ fn collect_wires(topology: &Topology) -> Vec<WireRef> {
                     port_id: p.id,
                     host_id: p.host as u32,
                     confirmed: p.confirmed,
-                    active: p.active,
+                    active: is_port_active_display(m, p),
                 });
             }
         }
@@ -514,6 +571,7 @@ impl Kit {
     pub(crate) fn topology_view(&self, topology: &Topology, is_live: bool) -> Div {
         let jade = self.jade();
         let selected = self.m.topo_selected;
+        let needs_choice_count = needs_active_choice_count(&topology.monitors);
         let sizes = scaled_monitor_sizes(&topology.monitors);
         let port_bounds: Rc<RefCell<HashMap<u32, Bounds<Pixels>>>> =
             Rc::new(RefCell::new(HashMap::new()));
@@ -573,6 +631,36 @@ impl Kit {
                             .h(ui(22.))
                             .rounded_full()
                             .child(bold("取消", 11.).text_color(self.sub)),
+                    ),
+            ),
+            None if needs_choice_count > 0 => Some(
+                row()
+                    .min_h(ui(32.))
+                    .px(ui(12.))
+                    .py(ui(5.))
+                    .rounded(ui(16.))
+                    .bg(self.pad)
+                    .border_1()
+                    .border_color(self.line)
+                    .justify_between()
+                    .child(
+                        row()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(ui(7.))
+                            .child(div().size(ui(6.)).rounded_full().bg(self.ink).flex_none())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(ui(12.))
+                                    .line_height(ui(16.8))
+                                    .text_color(self.ink)
+                                    .child(format!(
+                                        "检测到 {} 块合并屏双端同时在线，请点选当前正在显示的电脑（另一端将自动软断开）",
+                                        needs_choice_count
+                                    )),
+                            ),
                     ),
             ),
             None if topology.suspect_count > 0 => Some(
@@ -657,6 +745,7 @@ impl Kit {
                         let dim = sizes.get(&m.id).copied().unwrap_or((116.0, 66.0));
                         inner = inner.child(self.topology_monitor_column(
                             m,
+                            &topology.hosts,
                             dim,
                             selected,
                             is_live,
@@ -684,6 +773,7 @@ impl Kit {
                             .py(ui(9.))
                             .child(self.topology_monitor_column(
                                 m,
+                                &topology.hosts,
                                 dim,
                                 selected,
                                 is_live,
@@ -962,8 +1052,11 @@ impl Kit {
                     ),
             )
             .child(
-                txt("点击接口与电脑连线，右键可拆分、改标或切换显示", 11.)
-                    .text_color(self.sub),
+                txt(
+                    "点击接口与电脑连线，点击「切换 / 设为显示」切换当前输出，右键可拆分或改标",
+                    11.,
+                )
+                .text_color(self.sub),
             );
 
         self.sheet()
@@ -980,6 +1073,7 @@ impl Kit {
     fn topology_monitor_column(
         &self,
         mon: &TopoMonitor,
+        hosts: &[TopoHost],
         (w, h): (f32, f32),
         selected: Option<TopoNode>,
         is_live: bool,
@@ -993,6 +1087,15 @@ impl Kit {
         let hw = hardware_tag(mon);
         let mm_text = (mon.mm_w > 0 && mon.mm_h > 0)
             .then(|| format!("{}×{} mm", mon.mm_w, mon.mm_h));
+        let row_max_w = port_row_max_w(w, mon);
+        let choice_ports: Vec<&TopoPort> = if mon.needs_active_choice {
+            mon.ports
+                .iter()
+                .filter(|p| is_port_switchable(mon, p))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let bezel = col()
             .id(("topo-mon", mon_id as usize))
@@ -1002,7 +1105,11 @@ impl Kit {
             .rounded(ui(10.))
             .bg(self.face)
             .border_1()
-            .border_color(self.line)
+            .border_color(if mon.needs_active_choice {
+                self.ink.opacity(0.42)
+            } else {
+                self.line
+            })
             .shadow(self.shadow(false))
             .p(ui(5.))
             .items_center()
@@ -1053,7 +1160,7 @@ impl Kit {
             .child(bezel);
 
         let meta_slot = col()
-            .h(ui(56.))
+            .min_h(ui(56.))
             .pt(ui(6.))
             .items_center()
             .justify_start()
@@ -1066,19 +1173,89 @@ impl Kit {
             .when(!hw.is_empty(), |d| {
                 d.child(txt(hw, 10.).text_color(self.sub).max_w(ui(150.)).truncate())
             })
-            .when(mon.merged, |d| {
-                d.child(
-                    txt(format!("已合并 · {} 接口", mon.ports.len()), 10.)
+            .when_else(
+                mon.needs_active_choice,
+                |d| {
+                    d.child(
+                        txt("双端在线 · 待选显示源", 10.)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(self.ink)
+                            .px(ui(8.))
+                            .py(ui(1.))
+                            .rounded_full()
+                            .bg(self.face)
+                            .border_1()
+                            .border_color(self.ink.opacity(0.42)),
+                    )
+                },
+                |d| {
+                    d.when(mon.merged, |d| {
+                        d.child(
+                            txt(format!("已合并 · {} 接口", mon.ports.len()), 10.)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(self.ink)
+                                .px(ui(7.))
+                                .py(ui(1.))
+                                .rounded_full()
+                                .bg(self.face)
+                                .border_1()
+                                .border_color(self.line),
+                        )
+                    })
+                },
+            );
+
+        let choice_bar = (!choice_ports.is_empty()).then(|| {
+            row()
+                .mt(ui(4.))
+                .px(ui(9.))
+                .py(ui(5.))
+                .gap(ui(6.))
+                .flex_wrap()
+                .justify_center()
+                .max_w(ui(row_max_w))
+                .rounded(ui(12.))
+                .bg(self.face.opacity(if self.m.dark { 0.35 } else { 0.55 }))
+                .border_1()
+                .border_color(self.ink.opacity(0.20))
+                .child(
+                    txt("当前由谁显示？", 11.)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(self.ink)
-                        .px(ui(7.))
-                        .py(ui(1.))
+                        .flex_none(),
+                )
+                .children(choice_ports.into_iter().map(|p| {
+                    let port_id = p.id;
+                    let label = port_choice_label(hosts, p);
+                    row()
+                        .id(("topo-choice", port_id as usize))
+                        .focusable()
+                        .tab_stop(true)
+                        .cursor_pointer()
+                        .flex_none()
+                        .h(ui(24.))
+                        .px(ui(9.))
                         .rounded_full()
                         .bg(self.face)
                         .border_1()
-                        .border_color(self.line),
-                )
-            });
+                        .border_color(self.ink.opacity(0.32))
+                        .text_color(self.ink)
+                        .focus_visible(|s| s.border_color(self.ink))
+                        .hover(|s| s.bg(self.ink).border_color(self.ink).text_color(self.bg))
+                        .active(|s| s.opacity(0.72))
+                        .child(
+                            txt(label, 11.)
+                                .font_weight(FontWeight::MEDIUM)
+                                .max_w(ui(180.))
+                                .truncate(),
+                        )
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            dispatch(topo_action(is_live, port_id, "layout.topo.activate", 1));
+                        })
+                }))
+        });
 
         let stem = div().w(ui(1.5)).h(ui(14.)).bg(self.line).flex_none();
 
@@ -1086,7 +1263,7 @@ impl Kit {
             .justify_center()
             .flex_wrap()
             .gap(ui(6.))
-            .max_w(ui((w + 96.).max(140.)))
+            .max_w(ui(row_max_w))
             .children(mon.ports.iter().map(|p| {
                 self.topology_port_pill(mon, p, selected, is_live, jade, port_bounds.clone())
             }))
@@ -1097,6 +1274,7 @@ impl Kit {
                         .focusable()
                         .tab_stop(true)
                         .cursor_pointer()
+                        .flex_none()
                         .size(ui(26.))
                         .justify_center()
                         .rounded_full()
@@ -1119,6 +1297,7 @@ impl Kit {
             .items_center()
             .child(bezel_slot)
             .child(meta_slot)
+            .children(choice_bar)
             .child(stem)
             .child(port_row)
     }
@@ -1134,7 +1313,9 @@ impl Kit {
     ) -> Stateful<Div> {
         let port_id = port.id;
         let is_sel = selected == Some(TopoNode::Port(port_id));
-        let show_active_label = port.active && port.host >= 0 && (mon.merged || mon.ports.len() > 1);
+        let active = is_port_active_display(mon, port);
+        let show_active_label = active && (mon.merged || mon.ports.len() > 1);
+        let action_chip_label = port_action_chip_label(mon, port);
         let pb = port_bounds;
 
         let click_action = match selected {
@@ -1146,10 +1327,10 @@ impl Kit {
         };
 
         let dot: Option<AnyElement> = if port.can_activate && port.host >= 0 {
-            let active = port.active;
             Some(
                 row()
                     .id(("topo-dot", port_id as usize))
+                    .flex_none()
                     .size(ui(14.))
                     .justify_center()
                     .rounded_full()
@@ -1174,7 +1355,7 @@ impl Kit {
                     })
                     .into_any_element(),
             )
-        } else if port.active && port.host >= 0 {
+        } else if active {
             Some(
                 div()
                     .size(ui(6.))
@@ -1187,6 +1368,45 @@ impl Kit {
             None
         };
 
+        let action_chip = action_chip_label.map(|chip_label| {
+            let emphasize = mon.needs_active_choice;
+            row()
+                .id(("topo-act", port_id as usize))
+                .focusable()
+                .tab_stop(true)
+                .cursor_pointer()
+                .flex_none()
+                .px(ui(6.))
+                .py(ui(1.))
+                .rounded_full()
+                .bg(self.pad)
+                .border_1()
+                .border_color(if emphasize {
+                    self.ink.opacity(0.28)
+                } else {
+                    self.line
+                })
+                .focus_visible(|s| s.border_color(self.ink))
+                .hover(|s| {
+                    s.bg(self.line).border_color(self.ink.opacity(if emphasize {
+                        0.45
+                    } else {
+                        0.35
+                    }))
+                })
+                .active(|s| s.opacity(0.65))
+                .child(
+                    txt(chip_label, 10.)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(self.ink),
+                )
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    dispatch(topo_action(is_live, port_id, "layout.topo.activate", 1));
+                })
+        });
+
         row()
             .id(("topo-port", port_id as usize))
             .relative()
@@ -1195,7 +1415,7 @@ impl Kit {
             .cursor_pointer()
             .h(ui(28.))
             .pl(ui(if dot.is_some() { 6. } else { 10. }))
-            .pr(ui(10.))
+            .pr(ui(if action_chip.is_some() { 6. } else { 10. }))
             .gap(ui(5.))
             .rounded_full()
             .bg(self.face)
@@ -1227,9 +1447,11 @@ impl Kit {
                 d.child(
                     txt("显示中", 10.)
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(jade),
+                        .text_color(jade)
+                        .flex_none(),
                 )
             })
+            .children(action_chip)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, move |e, window, cx| {
                 cx.stop_propagation();
@@ -1337,9 +1559,9 @@ pub(crate) fn menu_overlay(k: &Kit, window: &Window) -> Option<Stateful<Div>> {
             (x as f32, y as f32, items)
         }
         TopoMenu::Port(port_id, x, y) => {
-            let (_, port) = find_port(&live_topo, port_id)?;
+            let (mon, port) = find_port(&live_topo, port_id)?;
             let mut items = Vec::new();
-            if port.can_activate && port.host >= 0 && !port.active {
+            if is_port_switchable(mon, port) {
                 items.push(
                     menu_row(
                         k,
@@ -1469,8 +1691,10 @@ pub(crate) fn menu_overlay(k: &Kit, window: &Window) -> Option<Stateful<Div>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        TopoHost, TopoMonitor, TopoPort, Topology, diagonal_inches, group_monitors, hardware_tag,
-        monitor_aspect, preview_topology, scaled_monitor_sizes,
+        TopoHost, TopoMonitor, TopoPort, Topology, collect_wires, diagonal_inches, group_monitors,
+        hardware_tag, is_port_active_display, is_port_switchable, monitor_aspect,
+        needs_active_choice_count, port_action_chip_label, port_choice_label, port_row_max_w,
+        preview_topology, scaled_monitor_sizes,
     };
 
     fn sample_port(id: u32, host: i32) -> TopoPort {
@@ -1500,6 +1724,7 @@ mod tests {
             portrait: false,
             builtin: false,
             merged: false,
+            needs_active_choice: false,
             suspect_group: 0,
             suspect_hint: String::new(),
             ports,
@@ -1667,5 +1892,125 @@ mod tests {
         assert_eq!(hardware_tag(&m), "2025");
         m.year = 0;
         assert_eq!(hardware_tag(&m), "");
+    }
+
+    #[test]
+    fn topo_monitor_needs_active_choice_deserializes_with_default_false() {
+        let omitted: TopoMonitor = serde_json::from_str(r#"{"id":1,"name":"Display A"}"#)
+            .expect("deserialize without needsActiveChoice");
+        assert!(!omitted.needs_active_choice);
+
+        let explicitly_false: TopoMonitor =
+            serde_json::from_str(r#"{"id":2,"name":"Display B","needsActiveChoice":false}"#)
+                .expect("deserialize with needsActiveChoice=false");
+        assert!(!explicitly_false.needs_active_choice);
+
+        let explicitly_true: TopoMonitor =
+            serde_json::from_str(r#"{"id":3,"name":"Display C","needsActiveChoice":true}"#)
+                .expect("deserialize with needsActiveChoice=true");
+        assert!(explicitly_true.needs_active_choice);
+    }
+
+    #[test]
+    fn needs_active_choice_helpers_format_labels_and_gate_actions() {
+        let hosts = vec![
+            TopoHost {
+                id: 0,
+                name: "Windows".to_owned(),
+                local: false,
+                online: true,
+            },
+            TopoHost {
+                id: 1,
+                name: "Mac".to_owned(),
+                local: true,
+                online: true,
+            },
+            TopoHost {
+                id: 2,
+                name: String::new(),
+                local: false,
+                online: false,
+            },
+        ];
+
+        let mut p_win = sample_port(101, 0);
+        p_win.label = "HDMI 1".to_owned();
+        p_win.active = false;
+
+        let mut p_mac = sample_port(102, 1);
+        p_mac.label = "USB-C".to_owned();
+        p_mac.active = true;
+
+        let mut p_unwired = sample_port(103, -1);
+        p_unwired.label = "DP".to_owned();
+        p_unwired.active = false;
+
+        let mut p_locked = sample_port(104, 0);
+        p_locked.label = "Built-in".to_owned();
+        p_locked.active = false;
+        p_locked.can_activate = false;
+
+        let mut p_empty_host = sample_port(105, 2);
+        p_empty_host.label = "DP 2".to_owned();
+        p_empty_host.active = false;
+
+        assert_eq!(port_choice_label(&hosts, &p_win), "Windows · HDMI 1");
+        assert_eq!(port_choice_label(&hosts, &p_mac), "Mac · USB-C");
+        assert_eq!(port_choice_label(&hosts, &p_unwired), "DP");
+        assert_eq!(port_choice_label(&hosts, &p_empty_host), "DP 2");
+
+        let mut pending = sample_monitor(10, vec![p_win.clone(), p_mac.clone(), p_unwired.clone()]);
+        pending.merged = true;
+        pending.needs_active_choice = true;
+
+        let mut resolved = sample_monitor(11, vec![p_win.clone(), p_mac.clone(), p_locked.clone()]);
+        resolved.merged = true;
+        resolved.needs_active_choice = false;
+
+        let mut single_inactive = sample_monitor(12, vec![p_win.clone()]);
+        single_inactive.merged = false;
+        single_inactive.needs_active_choice = false;
+
+        assert_eq!(
+            needs_active_choice_count(&[pending.clone(), resolved.clone(), single_inactive.clone()]),
+            1
+        );
+        assert_eq!(needs_active_choice_count(&[resolved.clone()]), 0);
+
+        // When needs_active_choice is true, neither port (nor its wire) renders as active.
+        assert!(!is_port_active_display(&pending, &p_win));
+        assert!(!is_port_active_display(&pending, &p_mac));
+        assert!(is_port_switchable(&pending, &p_win));
+        assert!(is_port_switchable(&pending, &p_mac));
+        assert!(!is_port_switchable(&pending, &p_unwired));
+        assert_eq!(port_action_chip_label(&pending, &p_win), Some("设为显示"));
+        assert_eq!(port_action_chip_label(&pending, &p_mac), Some("设为显示"));
+        assert_eq!(port_action_chip_label(&pending, &p_unwired), None);
+
+        let wires = collect_wires(&Topology {
+            monitors: vec![pending.clone(), resolved.clone()],
+            hosts: hosts[..2].to_vec(),
+            suspect_count: 0,
+        });
+        assert!(wires.iter().filter(|w| w.port_id == 101 || w.port_id == 102).any(|w| !w.active));
+        assert!(!wires[0].active && !wires[1].active);
+        assert!(!wires[2].active && wires[3].active);
+
+        // On a resolved multi-port monitor, only inactive switchable wired ports show 切换.
+        assert!(!is_port_active_display(&resolved, &p_win));
+        assert!(is_port_active_display(&resolved, &p_mac));
+        assert_eq!(port_action_chip_label(&resolved, &p_win), Some("切换"));
+        assert_eq!(port_action_chip_label(&resolved, &p_mac), None);
+        assert_eq!(port_action_chip_label(&resolved, &p_locked), None);
+
+        // Single-port non-merged monitor does not show 切换.
+        assert_eq!(port_action_chip_label(&single_inactive, &p_win), None);
+
+        // Row width accommodates action chips cleanly without excessive growth.
+        assert!(port_row_max_w(106.0, &pending) >= 320.0);
+        assert!(port_row_max_w(106.0, &resolved) >= 268.0);
+        assert!(port_row_max_w(400.0, &pending) <= 460.0);
+        assert!(port_row_max_w(400.0, &resolved) <= 440.0);
     }
 }
