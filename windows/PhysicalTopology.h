@@ -203,6 +203,7 @@ namespace PhysicalTopology
         bool portrait{ false };
         bool builtin{ false };
         bool merged{ false };
+        bool needsActiveChoice{ false };
         uint32_t suspectGroup{ 0u };
         std::string suspectHint;
         std::vector<ResolvedPhysicalPort> ports;
@@ -237,6 +238,12 @@ namespace PhysicalTopology
         }
 
         bool operator==(ActivePortOsActions const&) const = default;
+    };
+
+    struct ManualDisplayToggleSyncResult
+    {
+        PeerProtocol::PhysicalTopologyConfig config;
+        std::vector<PeerProtocol::PhysicalMergedGroup> changedGroups;
     };
 
     // =========================================================================
@@ -409,14 +416,21 @@ namespace PhysicalTopology
                     PeerProtocol::PhysicalMergedGroup newGroup{};
                     newGroup.groupId = mon.groupId.value_or(GenerateShortId("grp-", cfg.revision, nowMs, mon.stableKey));
                     newGroup.endpointKeys = mon.endpointKeys;
+                    size_t activeCount = 0;
+                    std::optional<std::string> singleActivePortId;
                     for (auto const& p : mon.ports)
                     {
                         if (newGroup.ports.size() >= kMaxPortsPerMonitor) break;
-                        if (!newGroup.activePortId.has_value() && p.active)
+                        if (p.active)
                         {
-                            newGroup.activePortId = p.portId;
+                            ++activeCount;
+                            singleActivePortId = p.portId;
                         }
                         newGroup.ports.push_back(MaterializePort(p));
+                    }
+                    if (activeCount == 1u)
+                    {
+                        newGroup.activePortId = std::move(singleActivePortId);
                     }
                     cfg.mergedGroups.push_back(std::move(newGroup));
                     groupIdx = cfg.mergedGroups.size() - 1;
@@ -461,14 +475,21 @@ namespace PhysicalTopology
                 {
                     PeerProtocol::PhysicalStandaloneOverride ov{};
                     ov.endpointKey = epKey;
+                    size_t activeCount = 0;
+                    std::optional<std::string> singleActivePortId;
                     for (auto const& p : mon.ports)
                     {
                         if (ov.ports.size() >= kMaxPortsPerMonitor) break;
-                        if (!ov.activePortId.has_value() && p.active)
+                        if (p.active)
                         {
-                            ov.activePortId = p.portId;
+                            ++activeCount;
+                            singleActivePortId = p.portId;
                         }
                         ov.ports.push_back(MaterializePort(p));
+                    }
+                    if (activeCount == 1u)
+                    {
+                        ov.activePortId = std::move(singleActivePortId);
                     }
                     cfg.standaloneOverrides.push_back(std::move(ov));
                     ovIdx = cfg.standaloneOverrides.size() - 1;
@@ -698,7 +719,7 @@ namespace PhysicalTopology
             size_t liveActiveCount = 0;
             for (auto const& port : workingPorts)
             {
-                if (port.endpointKey.has_value())
+                if (port.endpointKey.has_value() && !port.endpointKey->empty())
                 {
                     if (auto const* ep = findLiveEndpoint(*port.endpointKey); ep && ep->descriptor.isActive)
                     {
@@ -707,37 +728,61 @@ namespace PhysicalTopology
                 }
             }
 
+            bool hasValidActiveChoice = false;
+            if (activePortId.has_value() && !activePortId->empty())
+            {
+                for (auto const& ap : workingPorts)
+                {
+                    if (ap.portId != *activePortId) continue;
+                    int32_t const apHostUi = uiHostIdFor(ap.hostId);
+                    if (apHostUi < 0) break;
+                    if (liveActiveCount > 1u)
+                    {
+                        Detail::LiveEndpoint const* apEp = (ap.endpointKey.has_value() && !ap.endpointKey->empty())
+                            ? findLiveEndpoint(*ap.endpointKey)
+                            : nullptr;
+                        hasValidActiveChoice = (apEp == nullptr || apEp->descriptor.isActive);
+                    }
+                    else
+                    {
+                        hasValidActiveChoice = true;
+                    }
+                    break;
+                }
+            }
+            bool const needsActiveChoice = (liveActiveCount > 1u && !hasValidActiveChoice);
+
             std::vector<ResolvedPhysicalPort> resolvedPorts;
             resolvedPorts.reserve(workingPorts.size());
             for (auto const& port : workingPorts)
             {
                 int32_t const hostUi = uiHostIdFor(port.hostId);
+                Detail::LiveEndpoint const* ep = (port.endpointKey.has_value() && !port.endpointKey->empty())
+                    ? findLiveEndpoint(*port.endpointKey)
+                    : nullptr;
                 bool active = false;
-                if (port.endpointKey.has_value())
+                if (ep != nullptr && !ep->descriptor.isActive)
                 {
-                    if (auto const* ep = findLiveEndpoint(*port.endpointKey))
+                    active = false;
+                }
+                else if (liveActiveCount > 1u)
+                {
+                    if (hasValidActiveChoice)
                     {
-                        if (!ep->descriptor.isActive)
-                        {
-                            active = false;
-                        }
-                        else if (liveActiveCount > 1 && activePortId.has_value())
-                        {
-                            active = (port.portId == *activePortId);
-                        }
-                        else
-                        {
-                            active = true;
-                        }
+                        active = (port.portId == *activePortId);
                     }
                     else
                     {
-                        active = (activePortId.has_value() && port.portId == *activePortId && hostUi >= 0);
+                        active = false;
                     }
+                }
+                else if (liveActiveCount == 1u)
+                {
+                    active = (ep != nullptr && ep->descriptor.isActive);
                 }
                 else
                 {
-                    active = (activePortId.has_value() && port.portId == *activePortId && hostUi >= 0);
+                    active = false;
                 }
                 bool const hasBoundEndpoint = port.endpointKey.has_value() && !port.endpointKey->empty();
                 bool const canActivate = (hostUi >= 0) && hasBoundEndpoint;
@@ -787,6 +832,7 @@ namespace PhysicalTopology
             mon.portrait = rep->isPortrait;
             mon.builtin = rep->descriptor.isBuiltin;
             mon.merged = true;
+            mon.needsActiveChoice = needsActiveChoice;
             mon.suspectGroup = 0u;
             mon.suspectHint.clear();
             mon.ports = std::move(resolvedPorts);
@@ -1087,6 +1133,7 @@ namespace PhysicalTopology
             mon.portrait = ep.isPortrait;
             mon.builtin = ep.descriptor.isBuiltin;
             mon.merged = false;
+            mon.needsActiveChoice = false;
             mon.suspectGroup = suspectGroup;
             mon.suspectHint = std::move(suspectHint);
             mon.ports = std::move(resolvedPorts);
@@ -1150,11 +1197,18 @@ namespace PhysicalTopology
 
         std::vector<PeerProtocol::PhysicalPortEntry> ports;
         std::unordered_set<std::string> seenPortIds;
+        size_t liveActiveCount = 0;
+        std::optional<std::string> singleActivePortId;
         auto appendPorts = [&](ResolvedPhysicalMonitor const& m) {
             for (auto const& p : m.ports)
             {
                 if (!seenPortIds.insert(p.portId).second) continue;
                 if (ports.size() >= kMaxPortsPerMonitor) break;
+                if (p.active)
+                {
+                    ++liveActiveCount;
+                    singleActivePortId = p.portId;
+                }
                 auto entry = Detail::MaterializePort(p);
                 entry.confirmed = p.detected ? true : p.confirmed;
                 ports.push_back(std::move(entry));
@@ -1164,32 +1218,9 @@ namespace PhysicalTopology
         appendPorts(*monB);
 
         std::optional<std::string> activePortId;
-        for (ResolvedPhysicalMonitor const* m : { monA, monB })
+        if (liveActiveCount == 1u)
         {
-            for (auto const& p : m->ports)
-            {
-                if (p.active && p.hostId.has_value() && *p.hostId == localHostId)
-                {
-                    activePortId = p.portId;
-                    break;
-                }
-            }
-            if (activePortId.has_value()) break;
-        }
-        if (!activePortId.has_value())
-        {
-            for (ResolvedPhysicalMonitor const* m : { monA, monB })
-            {
-                for (auto const& p : m->ports)
-                {
-                    if (p.active)
-                    {
-                        activePortId = p.portId;
-                        break;
-                    }
-                }
-                if (activePortId.has_value()) break;
-            }
+            activePortId = std::move(singleActivePortId);
         }
 
         PeerProtocol::PhysicalTopologyConfig next = config;
@@ -1714,5 +1745,170 @@ namespace PhysicalTopology
         }
 
         return actions;
+    }
+
+    inline std::optional<ManualDisplayToggleSyncResult> SyncManualDisplayToggle(
+        std::string const& localHostId,
+        std::string const& displayKey,
+        bool enabled,
+        PeerProtocol::PhysicalTopologyConfig const& config,
+        std::optional<PeerProtocol::PeerHostTopology> const& localTopology,
+        std::optional<PeerProtocol::PeerHostTopology> const& peerTopology,
+        int64_t nowMs)
+    {
+        if (localHostId.empty() || displayKey.empty() || config.mergedGroups.empty())
+        {
+            return std::nullopt;
+        }
+
+        std::string const localEp = MakeEndpointKey(localHostId, displayKey);
+        std::string const localDisplayKeyLower = Detail::ToAsciiLower(displayKey);
+
+        auto endpointMatchesLocal = [&](std::string_view ep) -> bool {
+            if (ep == localEp) return true;
+            auto parsed = ParseEndpointKey(ep);
+            if (!parsed) return false;
+            return parsed->first == localHostId
+                && Detail::ToAsciiLower(parsed->second) == localDisplayKeyLower;
+        };
+
+        auto isEndpointLiveActiveInTopo = [](
+            std::optional<PeerProtocol::PeerHostTopology> const& topoOpt,
+            std::string_view hostId,
+            std::string_view displayKeyLower) -> std::optional<bool>
+        {
+            if (!topoOpt.has_value() || topoOpt->hostId != hostId) return std::nullopt;
+            for (auto const& d : topoOpt->displays)
+            {
+                if (Detail::ToAsciiLower(d.displayKey) == displayKeyLower)
+                {
+                    return d.isActive;
+                }
+            }
+            return std::nullopt;
+        };
+
+        auto isEndpointLiveActive = [&](std::string_view epKey) -> bool {
+            auto parsed = ParseEndpointKey(epKey);
+            if (!parsed) return false;
+            std::string const dkLower = Detail::ToAsciiLower(parsed->second);
+            if (auto res = isEndpointLiveActiveInTopo(peerTopology, parsed->first, dkLower); res.has_value())
+            {
+                return *res;
+            }
+            if (auto res = isEndpointLiveActiveInTopo(localTopology, parsed->first, dkLower); res.has_value())
+            {
+                return *res;
+            }
+            return false;
+        };
+
+        PeerProtocol::PhysicalTopologyConfig next = config;
+        std::vector<PeerProtocol::PhysicalMergedGroup> changedGroups;
+
+        for (auto& group : next.mergedGroups)
+        {
+            bool groupContainsLocal = false;
+            for (auto const& ep : group.endpointKeys)
+            {
+                if (endpointMatchesLocal(ep))
+                {
+                    groupContainsLocal = true;
+                    break;
+                }
+            }
+            if (!groupContainsLocal)
+            {
+                for (auto const& p : group.ports)
+                {
+                    if (p.endpointKey.has_value() && endpointMatchesLocal(*p.endpointKey))
+                    {
+                        groupContainsLocal = true;
+                        break;
+                    }
+                }
+            }
+            if (!groupContainsLocal) continue;
+
+            PeerProtocol::PhysicalPortEntry const* localPort = nullptr;
+            for (auto const& p : group.ports)
+            {
+                if (p.endpointKey.has_value() && endpointMatchesLocal(*p.endpointKey))
+                {
+                    localPort = &p;
+                    break;
+                }
+            }
+            if (!localPort)
+            {
+                PeerProtocol::PhysicalPortEntry const* uniqueHostPort = nullptr;
+                size_t hostPortCount = 0;
+                for (auto const& p : group.ports)
+                {
+                    if (p.hostId.has_value() && *p.hostId == localHostId)
+                    {
+                        uniqueHostPort = &p;
+                        ++hostPortCount;
+                    }
+                }
+                if (hostPortCount == 1u)
+                {
+                    localPort = uniqueHostPort;
+                }
+            }
+            if (!localPort) continue;
+
+            if (enabled)
+            {
+                if (!group.activePortId.has_value() || *group.activePortId != localPort->portId)
+                {
+                    group.activePortId = localPort->portId;
+                    changedGroups.push_back(group);
+                }
+            }
+            else
+            {
+                bool const currentIsLocal = group.activePortId.has_value() && *group.activePortId == localPort->portId;
+                bool const currentIsUnset = !group.activePortId.has_value() || group.activePortId->empty();
+                if (currentIsLocal || currentIsUnset)
+                {
+                    std::vector<std::string> activeAltPortIds;
+                    for (auto const& p : group.ports)
+                    {
+                        if (p.portId == localPort->portId) continue;
+                        if (!p.endpointKey.has_value() || p.endpointKey->empty()) continue;
+                        if (isEndpointLiveActive(*p.endpointKey))
+                        {
+                            activeAltPortIds.push_back(p.portId);
+                        }
+                    }
+
+                    std::optional<std::string> newActive;
+                    if (activeAltPortIds.size() == 1u)
+                    {
+                        newActive = activeAltPortIds.front();
+                    }
+                    else
+                    {
+                        newActive = std::nullopt;
+                    }
+
+                    auto const normalizedCurrent = PeerProtocol::NormalizeOptionalTrimmedString(group.activePortId);
+                    if (normalizedCurrent != newActive)
+                    {
+                        group.activePortId = std::move(newActive);
+                        changedGroups.push_back(group);
+                    }
+                }
+            }
+        }
+
+        if (changedGroups.empty())
+        {
+            return std::nullopt;
+        }
+
+        next = Detail::BumpRevision(std::move(next), localHostId, nowMs);
+        return ManualDisplayToggleSyncResult{ std::move(next), std::move(changedGroups) };
     }
 } // namespace PhysicalTopology

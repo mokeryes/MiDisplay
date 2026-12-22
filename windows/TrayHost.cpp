@@ -4336,6 +4336,7 @@ namespace
                 md.portrait = m.portrait;
                 md.builtin = m.builtin;
                 md.merged = m.merged;
+                md.needsActiveChoice = m.needsActiveChoice;
                 md.suspectGroup = m.suspectGroup;
                 md.suspectHint = m.suspectHint;
 

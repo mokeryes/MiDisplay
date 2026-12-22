@@ -1202,37 +1202,37 @@ namespace PeerLayout
                 {
                     if (auto const* mergedGroup = PhysicalTopology::FindMergedGroupContainingBoth(*physicalTopology, localEp, peerEp))
                     {
-                        PeerProtocol::PhysicalPortEntry const* activePort = nullptr;
-                        if (mergedGroup->activePortId.has_value() && !mergedGroup->activePortId->empty())
+                        if (!mergedGroup->activePortId.has_value() || mergedGroup->activePortId->empty())
                         {
-                            for (auto const& port : mergedGroup->ports)
+                            break;
+                        }
+                        PeerProtocol::PhysicalPortEntry const* activePort = nullptr;
+                        for (auto const& port : mergedGroup->ports)
+                        {
+                            if (port.portId == *mergedGroup->activePortId)
                             {
-                                if (port.portId == *mergedGroup->activePortId)
-                                {
-                                    activePort = &port;
-                                    break;
-                                }
+                                activePort = &port;
+                                break;
                             }
                         }
-                        bool peerIsPreferredActive = false;
                         if (activePort != nullptr)
                         {
-                            if (activePort->endpointKey.has_value())
+                            bool const hasEpKey = activePort->endpointKey.has_value() && !activePort->endpointKey->empty();
+                            bool const hasHostId = activePort->hostId.has_value() && !activePort->hostId->empty();
+                            bool const peerIsPreferredActive = hasEpKey
+                                ? (*activePort->endpointKey == peerEp)
+                                : (hasHostId && *activePort->hostId == peerDisp.hostId);
+                            bool const localIsPreferredActive = hasEpKey
+                                ? (*activePort->endpointKey == localEp)
+                                : (hasHostId && *activePort->hostId == localDisp.hostId);
+                            if (peerIsPreferredActive)
                             {
-                                peerIsPreferredActive = (*activePort->endpointKey == peerEp);
+                                droppedLocals.insert(li);
                             }
-                            else if (activePort->hostId.has_value())
+                            else if (localIsPreferredActive)
                             {
-                                peerIsPreferredActive = (*activePort->hostId == peerDisp.hostId);
+                                droppedPeers.insert(pi);
                             }
-                        }
-                        if (peerIsPreferredActive)
-                        {
-                            droppedLocals.insert(li);
-                        }
-                        else
-                        {
-                            droppedPeers.insert(pi);
                         }
                         break;
                     }
