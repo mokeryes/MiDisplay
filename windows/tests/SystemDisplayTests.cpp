@@ -1,4 +1,5 @@
 #include "AlphaDimmingOverlay.h"
+#include "PhysicalTopology.h"
 #include "ScreenIpBinding.h"
 #include "SystemDisplay.h"
 #include "WmiBuiltinBrightness.h"
@@ -780,19 +781,19 @@ int main()
         ExpectEqual(emptyInactive.widthMm, 0.0, "默认 widthMm 为 0.0");
         ExpectEqual(emptyInactive.heightMm, 0.0, "默认 heightMm 为 0.0");
 
-        SystemDisplay::InactiveAvailableDisplay orphanDisplay{
-            L"\\\\?\\DISPLAY#XMI27B3#5&1111&0&UID4352#{e6f07b5f}",
-            L"Redmi G Pro 27U",
-            false,
-            true,
-            SystemDisplay::DisplayTransportFamily::Hdmi,
-            true,
-        };
+        SystemDisplay::InactiveAvailableDisplay orphanDisplay{};
+        orphanDisplay.stableKey = L"\\\\?\\DISPLAY#XMI27B3#5&1111&0&UID4352#{e6f07b5f}";
+        orphanDisplay.friendlyName = L"Redmi G Pro 27U";
+        orphanDisplay.isBuiltin = false;
+        orphanDisplay.isSmartMonitor = true;
+        orphanDisplay.transportFamily = SystemDisplay::DisplayTransportFamily::Hdmi;
+        orphanDisplay.activeInDatabase = true;
         orphanDisplay.edidSerialNumber = 0x12345678u;
         orphanDisplay.manufactureWeek = 12;
         orphanDisplay.manufactureYear = 2025;
         orphanDisplay.widthMm = 597.0;
         orphanDisplay.heightMm = 336.0;
+        orphanDisplay.containerId = L"a1b2c3d4-e5f6-7890-abcd-ef0123456789";
         SystemDisplay::InactiveAvailableDisplay orphanCopy = orphanDisplay;
         ExpectEqual(orphanDisplay, orphanCopy, "相同 InactiveAvailableDisplay 应相等");
         orphanCopy.activeInDatabase = false;
@@ -1133,6 +1134,128 @@ int main()
         auto p5 = SystemDisplay::NormalizeOrientedPixelSize(0, 0, 2160, 3840, 90);
         ExpectEqual(p5.first, 0, "无效零宽度原样保留");
         ExpectEqual(p5.second, 0, "无效零高度原样保留");
+    });
+
+    check("NormalizeContainerId 与 DisplayInfo/InactiveAvailableDisplay containerId 契约", [] {
+        ExpectEqual(
+            SystemDisplay::NormalizeContainerId(L"  {A1B2C3D4-E5F6-7890-ABCD-EF0123456789}  "),
+            std::wstring(L"a1b2c3d4-e5f6-7890-abcd-ef0123456789"),
+            "去大括号/空白并小写化");
+        ExpectEqual(
+            SystemDisplay::NormalizeContainerId(L"11111111-2222-3333-4444-555555555555"),
+            std::wstring(L"11111111-2222-3333-4444-555555555555"),
+            "无大括号小写 GUID 原样保留");
+        Expect(SystemDisplay::NormalizeContainerId(L"{00000000-0000-0000-0000-000000000000}").empty(), "全零大括号 GUID 必须过滤");
+        Expect(SystemDisplay::NormalizeContainerId(L"00000000-0000-0000-0000-000000000000").empty(), "全零 GUID 必须过滤");
+        Expect(SystemDisplay::NormalizeContainerId(L"   ").empty(), "纯空白返回空串");
+
+        auto d1 = MakeDisplay(L"KEY1", L"\\\\.\\DISPLAY1", L"Mi Monitor", false, true, 3840, 2160, 160, 0, { 0, 0, 3840, 2160 });
+        d1.containerId = SystemDisplay::NormalizeContainerId(L"{ABCDEF01-2345-6789-ABCD-EF0123456789}");
+        auto d2 = d1;
+        ExpectEqual(d1, d2, "相同 containerId 的 DisplayInfo 应相等");
+        d2.containerId = L"12345678-1234-1234-1234-1234567890ab";
+        Expect(!(d1 == d2), "不同 containerId 的 DisplayInfo 应不等");
+
+        SystemDisplay::InactiveAvailableDisplay in1{};
+        in1.stableKey = L"KEY_OFF";
+        in1.containerId = d1.containerId;
+        auto in2 = in1;
+        ExpectEqual(in1, in2, "相同 containerId 的 InactiveAvailableDisplay 应相等");
+        in2.containerId.clear();
+        Expect(!(in1 == in2), "不同 containerId 的 InactiveAvailableDisplay 应不等");
+    });
+
+    check("PhysicalTopology：硬件切源映射、盒盖防全黑原子回滚与 revision 防 0x11 乒乓决策", [] {
+        // 1. 智能屏端口映射 (DP=29, HDMI1=23, HDMI2=24, USB-C=30)
+        constexpr uint8_t kAllPortsMask = 0x0Fu;
+        ExpectEqual(PhysicalTopology::ResolveSmartInputSourceId("dp", "DP", kAllPortsMask), std::optional<int>(29), "DP -> 29");
+        ExpectEqual(PhysicalTopology::ResolveSmartInputSourceId("hdmi", "HDMI 1", kAllPortsMask), std::optional<int>(23), "HDMI 1 -> 23");
+        ExpectEqual(PhysicalTopology::ResolveSmartInputSourceId("hdmi", "HDMI 2", kAllPortsMask), std::optional<int>(24), "HDMI 2 -> 24");
+        ExpectEqual(PhysicalTopology::ResolveSmartInputSourceId("usbc", "USB-C", kAllPortsMask), std::optional<int>(30), "USB-C -> 30");
+        ExpectEqual(PhysicalTopology::ResolveSmartInputSourceId("hdmi", "HDMI", kAllPortsMask, 24), std::optional<int>(24), "泛化 HDMI 尊重历史端口 24");
+        ExpectEqual(PhysicalTopology::ResolveSmartInputSourceId("hdmi", "HDMI", kAllPortsMask, std::nullopt, 23), std::optional<int>(24), "切往对端泛化 HDMI 时排除本机 HDMI 1 (23) -> HDMI 2 (24)");
+        ExpectEqual(PhysicalTopology::ResolveSmartInputSourceId("hdmi", "HDMI", kAllPortsMask, std::nullopt, 24), std::optional<int>(23), "切往对端泛化 HDMI 时排除本机 HDMI 2 (24) -> HDMI 1 (23)");
+        Expect(!PhysicalTopology::ResolveSmartInputSourceId("usbc", "USB-C", 0x07u).has_value(), "掩码不含 USB-C 时返回 nullopt");
+
+        // 2. DDC VCP 0x60 端口映射
+        ExpectEqual(PhysicalTopology::ResolveDdcInputCode("dp", "DP"), std::optional<uint16_t>(0x0Fu), "DDC DP -> 0x0F");
+        ExpectEqual(PhysicalTopology::ResolveDdcInputCode("dp", "DP", std::nullopt, uint16_t(0x0Fu)), std::optional<uint16_t>(0x10u), "切往对端泛化 DP 排除本机 0x0F -> 0x10");
+        ExpectEqual(PhysicalTopology::ResolveDdcInputCode("dp", "DP 2"), std::optional<uint16_t>(0x10u), "DDC DP 2 -> 0x10");
+        ExpectEqual(PhysicalTopology::ResolveDdcInputCode("hdmi", "HDMI 1"), std::optional<uint16_t>(0x11u), "DDC HDMI 1 -> 0x11");
+        ExpectEqual(PhysicalTopology::ResolveDdcInputCode("hdmi", "HDMI 2"), std::optional<uint16_t>(0x12u), "DDC HDMI 2 -> 0x12");
+        ExpectEqual(PhysicalTopology::ResolveDdcInputCode("hdmi", "HDMI", std::nullopt, uint16_t(0x11u)), std::optional<uint16_t>(0x12u), "切往对端泛化 HDMI 排除本机 0x11 -> 0x12");
+        ExpectEqual(PhysicalTopology::ResolveDdcInputCode("usbc", "USB-C"), std::optional<uint16_t>(0x1Bu), "DDC USB-C -> 0x1B");
+        ExpectEqual(PhysicalTopology::ResolveDdcInputCode("hdmi", "HDMI", uint16_t(0x12u)), std::optional<uint16_t>(0x12u), "DDC 泛化 HDMI 尊重锚定 0x12");
+
+        // 3. 盒盖单屏防全黑预判
+        PeerProtocol::PeerHostTopology clamshellTopo{};
+        clamshellTopo.hostId = "win";
+        PeerProtocol::PeerDisplayDescriptor onlyExt{};
+        onlyExt.displayKey = R"(\\?\DISPLAY#M1)";
+        onlyExt.isActive = true;
+        onlyExt.isBuiltin = false;
+        clamshellTopo.displays.push_back(onlyExt);
+
+        PhysicalTopology::ActivePortOsActions singleDisconnect{};
+        singleDisconnect.disconnectDisplayKeys = { R"(\\?\DISPLAY#M1)" };
+        Expect(PhysicalTopology::WillOsSoftDisconnectHitAntiHeadless(clamshellTopo, singleDisconnect), "盒盖单外接屏软断开必须命中防全黑守卫");
+
+        PeerProtocol::PeerDisplayDescriptor builtinOpen{};
+        builtinOpen.displayKey = R"(\\?\DISPLAY#BUILTIN)";
+        builtinOpen.isActive = true;
+        builtinOpen.isBuiltin = true;
+        clamshellTopo.displays.push_back(builtinOpen);
+        Expect(!PhysicalTopology::WillOsSoftDisconnectHitAntiHeadless(clamshellTopo, singleDisconnect), "开盖双屏断开外接屏不应命中防全黑守卫");
+
+        // 4. 硬件切源成功时即使盒盖单屏命中 Protected 也绝不回滚；无硬件切源且本机发起则原子回滚 + 递增 revision 防乒乓
+        PeerProtocol::PhysicalTopologyConfig prevCfg{};
+        prevCfg.revision = 5u;
+        prevCfg.updatedAtMs = 1000;
+        prevCfg.originHostId = "win";
+        PeerProtocol::PhysicalMergedGroup grpPrev{};
+        grpPrev.groupId = "g1";
+        grpPrev.endpointKeys = { R"(win|\\?\DISPLAY#M1)", "mac|CG-M1" };
+        grpPrev.activePortId = "p-win";
+        prevCfg.mergedGroups.push_back(grpPrev);
+
+        PeerProtocol::PhysicalTopologyConfig nextCfg = prevCfg;
+        nextCfg.revision = 6u;
+        nextCfg.updatedAtMs = 1005;
+        nextCfg.mergedGroups[0].activePortId = "p-mac";
+
+        auto const hwOk = PhysicalTopology::EvaluateActivatePortGuardAndRollback(
+            prevCfg, nextCfg, "win", 1010,
+            /*hardwareSwitched=*/true,
+            /*osSoftDisconnectProtected=*/true,
+            /*isLocalInitiated=*/true,
+            /*lastReconciledRevision=*/6u);
+        Expect(!hwOk.shouldRollback && !hwOk.shouldReturnProtected, "真实硬件切源成功时即使命中防全黑也绝不回滚");
+        ExpectEqual(hwOk.nextLastReconciledRevision, uint64_t(6u), "成功时不额外递增 revision");
+
+        auto const rolledBack = PhysicalTopology::EvaluateActivatePortGuardAndRollback(
+            prevCfg, nextCfg, "win", 1010,
+            /*hardwareSwitched=*/false,
+            /*osSoftDisconnectProtected=*/true,
+            /*isLocalInitiated=*/true,
+            /*lastReconciledRevision=*/6u);
+        Expect(rolledBack.shouldRollback && rolledBack.shouldReturnProtected, "无硬件切源且命中防全黑必须回滚并返回 Protected");
+        Expect(rolledBack.rollbackConfig.has_value(), "必须产出回滚配置");
+        ExpectEqual(rolledBack.rollbackConfig->revision, uint64_t(7u), "回滚 revision 必须严格递增至 7 覆盖失败的 6");
+        ExpectEqual(rolledBack.rollbackConfig->mergedGroups[0].activePortId, std::optional<std::string>("p-win"), "回滚必须恢复原活跃端口 p-win");
+        ExpectEqual(rolledBack.nextLastReconciledRevision, uint64_t(7u), "必须同步推进本地已调和 revision 防 0x11 乒乓");
+        Expect(PhysicalTopology::ShouldAcceptPhysicalTopology(*rolledBack.rollbackConfig, nextCfg), "对端 LWW 必须接受回滚配置");
+        Expect(!PhysicalTopology::ShouldAcceptPhysicalTopology(*rolledBack.rollbackConfig, *rolledBack.rollbackConfig), "同 rev=7 完全回声由 ShouldAcceptPhysicalTopology 拦截杜绝乒乓");
+        Expect(!PhysicalTopology::ShouldReconcileIncomingTopologyRevision(6u, rolledBack.nextLastReconciledRevision), "陈旧 rev=6 绝不得触发再次调和");
+        Expect(PhysicalTopology::ShouldReconcileIncomingTopologyRevision(7u, rolledBack.nextLastReconciledRevision), "同 rev=7 通过 LWW 胜出包必须触发活跃端口调和（与 macOS 对称）");
+        Expect(PhysicalTopology::ShouldReconcileIncomingTopologyRevision(8u, rolledBack.nextLastReconciledRevision), "严格更新 rev=8 正常放行");
+
+        auto const remoteInit = PhysicalTopology::EvaluateActivatePortGuardAndRollback(
+            prevCfg, nextCfg, "win", 1010,
+            /*hardwareSwitched=*/false,
+            /*osSoftDisconnectProtected=*/true,
+            /*isLocalInitiated=*/false,
+            /*lastReconciledRevision=*/6u);
+        Expect(!remoteInit.shouldRollback && !remoteInit.shouldReturnProtected, "远端发起的切源（对端可能已走硬件切源）不由本机盲目回滚");
     });
 
     std::cout << "\n结果: " << (total - failed) << "/" << total << " 通过\n";

@@ -27,6 +27,10 @@
 #include <string_view>
 #include <vector>
 
+#ifndef IDI_APPICON
+#define IDI_APPICON 1
+#endif
+
 using namespace TrayProtocol;
 namespace
 {
@@ -448,6 +452,37 @@ std::string ProcessInteractiveCommand(HWND ownerHwnd, const std::string& rawJson
     return rawJson;
 }
 
+HICON LoadAppIcon(int width, int height)
+{
+    HINSTANCE const hInst = GetModuleHandleW(nullptr);
+    if (!hInst)
+        return nullptr;
+    return static_cast<HICON>(LoadImageW(
+        hInst,
+        MAKEINTRESOURCEW(IDI_APPICON),
+        IMAGE_ICON,
+        width,
+        height,
+        LR_DEFAULTCOLOR | LR_SHARED));
+}
+
+HICON LoadTrayAppIcon()
+{
+    if (HICON const icon = LoadAppIcon(GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON)))
+        return icon;
+    return LoadIconW(nullptr, IDI_APPLICATION);
+}
+
+void ApplyWindowAppIcon(HWND hwnd)
+{
+    if (!hwnd || !IsWindow(hwnd))
+        return;
+    if (HICON const bigIcon = LoadAppIcon(GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON)))
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(bigIcon));
+    if (HICON const smallIcon = LoadAppIcon(GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON)))
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(smallIcon));
+}
+
 void updateTray(unsigned status)
 {
     constexpr const wchar_t *states[] = {L"在线", L"传输中", L"已暂停", L"跨屏控制", L"已锁定"};
@@ -455,7 +490,7 @@ void updateTray(unsigned status)
         return;
     auto text = std::wstring(L"MiDisplay · ") + states[status];
     lstrcpynW(tray.szTip, text.c_str(), 128);
-    tray.hIcon = LoadIconW(nullptr, status == 2 ? IDI_WARNING : IDI_APPLICATION);
+    tray.hIcon = (status == 2) ? LoadIconW(nullptr, IDI_WARNING) : LoadTrayAppIcon();
     Shell_NotifyIconW(NIM_MODIFY, &tray);
 }
 
@@ -620,6 +655,7 @@ void configure(HWND win, unsigned role)
         centerWin = win;
         SetWindowSubclass(win, WindowActivateSubclassProc, kCenterSubclassId, 0);
         SetWindowTextW(win, L"MiDisplay");
+        ApplyWindowAppIcon(win);
     }
     else if (role == 3)
     {
@@ -1049,6 +1085,7 @@ int RunHost(int argc, wchar_t **argv)
     WNDCLASSW wc{};
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpfnWndProc = receive;
+    wc.hIcon = LoadAppIcon(GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON));
     wc.lpszClassName = L"MiDisplayGpuiEndpoint";
     if (!RegisterClassW(&wc))
         return 3;
@@ -1102,7 +1139,7 @@ int RunHost(int argc, wchar_t **argv)
         tray.uID = 1;
         tray.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         tray.uCallbackMessage = TrayEvent;
-        tray.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+        tray.hIcon = LoadTrayAppIcon();
         if (!Shell_NotifyIconW(NIM_ADD, &tray))
             return 9;
         updateTray(1);

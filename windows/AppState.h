@@ -237,6 +237,7 @@ public:
     std::string BuildDiagnosticReportMarkdown() const;
     void CopyDiagnosticReportToClipboard();
     void ExportDiagnosticReportToFile();
+    void SetDiagnosticFeedback(std::wstring const& message);
 
     void BeginVolumeDrag();
     void SetVolume(int target);
@@ -563,6 +564,7 @@ private:
 
     void ProbeAdbForEntry(std::shared_ptr<MonitorEntry> const& entry, bool fullSync);
     void SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, int sourceId);
+    void SwitchDdcInputForEntry(std::shared_ptr<MonitorEntry> const& entry, DdcProtocol::DdcInputPortSpec spec);
     void SwitchSourceViaAdb(std::shared_ptr<MonitorEntry> const& entry, int sourceId, bool allowBleFallback, uint64_t switchGen = 0);
     void SetBacklightViaAdb(std::shared_ptr<MonitorEntry> const& entry, int predicted, bool allowBleFallback);
 
@@ -716,12 +718,20 @@ private:
     void ReconcilePeerDdcMatches();
     void CommitPhysicalTopology(PeerProtocol::PhysicalTopologyConfig next, bool broadcastToPeer = true);
     void SyncManualDisplayToggleToPhysicalTopology(std::string const& displayKey, bool enabled);
+    bool TryHardwareSwitchForPhysicalPort(
+        std::vector<std::string> const& monitorEndpointKeys,
+        std::string const& localDisplayKeyHint,
+        std::string_view portKind,
+        std::string_view portLabel,
+        std::optional<std::string> const& targetHostId);
     PhysicalTopologyActivateOutcome ReconcilePhysicalTopologyActivePorts(
         PeerProtocol::PhysicalTopologyConfig const& prevConfig,
         PeerProtocol::PhysicalTopologyConfig const& nextConfig,
         std::optional<std::string> const& forceGroupId,
         std::optional<std::string> const& targetStandaloneEndpointKey,
-        bool isLocalInitiated);
+        bool isLocalInitiated,
+        bool hardwareAlreadyAttempted = false,
+        bool hardwareAlreadySwitched = false);
 
     // —— Phase 5 跨设备音频混合器内部协调 ——
     static std::string FormatPeerUdpTarget(PeerLink::StateSnapshot const& snap);
@@ -731,6 +741,10 @@ private:
     std::vector<std::string> OnlineAudioHostIds() const;
     std::vector<AudioMixer::AudioEndpointDescriptor> BuildCombinedAudioCatalog() const;
     void EnsureAudioMixerDefaults();
+    void CaptureMonitorAudioTransferOnConfigChange(
+        PeerProtocol::PhysicalTopologyConfig const& prevConfig,
+        PeerProtocol::PhysicalTopologyConfig const& nextConfig);
+    void ReconcilePhysicalTopologyAudio();
     void SyncAudioMixerRoutingAndHardware();
     void SendLocalAudioHelloOnlyToPeer(bool requestReply, char const* reason);
     void MaybeSelfHealMissingPeerAudioSession(std::string const& reason);
@@ -955,4 +969,7 @@ private:
     std::map<std::string, AudioMixer::CoalescedRoutingCoordinator::HwVolumeRequest> m_lastRequestedHwVolumeByUid;
     AudioMixer::AudioEventDedupWindow m_audioStepDedupWindow;
     mutable std::unordered_map<std::string, uint64_t> m_audioOutputSortRank;
+    AudioMixer::MonitorAudioTransferManager m_monitorAudioTransfers;
+    std::map<std::string, std::string> m_lastTopoActiveEndpointByMonitor;
+    std::map<std::string, std::string> m_lastAudioGlobalIdByNormEndpointKey;
 };

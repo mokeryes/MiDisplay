@@ -20,6 +20,7 @@
 #include <objbase.h>
 #include <mmreg.h>
 #include <mmdeviceapi.h>
+#include <devicetopology.h>
 #include <audioclient.h>
 #include <audiopolicy.h>
 #include <audioclientactivationparams.h>
@@ -408,6 +409,37 @@ namespace AudioMixer
             { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } },
             14
         };
+
+        inline constexpr PROPERTYKEY kPkeyDeviceContainerId = {
+            { 0x8c7ed206, 0x3f8a, 0x4827, { 0xb3, 0xab, 0xae, 0x9e, 0x1f, 0xae, 0xfc, 0x6c } },
+            2
+        };
+
+        inline constexpr PROPERTYKEY kPkeyDeviceDeviceDesc = {
+            { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } },
+            2
+        };
+
+        inline std::string FormatGuidNormalizedWin32(GUID const& g)
+        {
+            char buf[40]{};
+            std::snprintf(
+                buf,
+                sizeof(buf),
+                "%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                static_cast<unsigned long>(g.Data1),
+                static_cast<unsigned int>(g.Data2),
+                static_cast<unsigned int>(g.Data3),
+                static_cast<unsigned int>(g.Data4[0]),
+                static_cast<unsigned int>(g.Data4[1]),
+                static_cast<unsigned int>(g.Data4[2]),
+                static_cast<unsigned int>(g.Data4[3]),
+                static_cast<unsigned int>(g.Data4[4]),
+                static_cast<unsigned int>(g.Data4[5]),
+                static_cast<unsigned int>(g.Data4[6]),
+                static_cast<unsigned int>(g.Data4[7]));
+            return NormalizeContainerIdUtf8(buf);
+        }
 
         inline constexpr GUID kSubtypeIeeeFloat = {
             0x00000003u, 0x0000u, 0x0010u, { 0x80u, 0x00u, 0x00u, 0xaau, 0x00u, 0x38u, 0x9bu, 0x71u }
@@ -1445,14 +1477,17 @@ namespace AudioMixer
         std::map<std::string, LocalEndpointOsState> localOutputOsStatesByUid;
         std::map<std::string, LocalEndpointOsState> localMicOsStatesByUid;
         std::map<std::string, bool> localMicHardwareVolumeSupportedByUid;
+        std::map<std::string, LocalSpeakerHardwareHint> localOutputHardwareHintsByUid;
 
         struct LocalOutputBindingOverride
         {
             OutputGainControlMode gainMode{ OutputGainControlMode::OsEndpointHardware };
             std::optional<std::string> linkedDisplayKey;
+            std::optional<std::string> physicalDisplayKey;
             std::string displayName;
         };
         std::map<std::string, LocalOutputBindingOverride> localOutputOverridesByUid;
+        std::set<std::string> blockedDisplayHardwareMuteGlobalIds;
 
         // 异步世代合并、硬件音量写队列、退避追踪与日志节流
         CoalescedRoutingCoordinator routingCoordinator;
@@ -1693,6 +1728,7 @@ namespace AudioMixer
                 if (it == localOutputOverridesByUid.end()) continue;
                 out.gainMode = it->second.gainMode;
                 out.linkedDisplayKey = it->second.linkedDisplayKey;
+                out.physicalDisplayKey = it->second.physicalDisplayKey;
                 if (!it->second.displayName.empty())
                 {
                     out.displayName = it->second.displayName;
@@ -1704,6 +1740,7 @@ namespace AudioMixer
                 if (it == localOutputOverridesByUid.end()) continue;
                 desc.gainMode = it->second.gainMode;
                 desc.linkedDisplayKey = it->second.linkedDisplayKey;
+                desc.physicalDisplayKey = it->second.physicalDisplayKey;
                 if (!it->second.displayName.empty())
                 {
                     desc.displayName = it->second.displayName;
@@ -3517,6 +3554,93 @@ namespace AudioMixer
         std::map<std::string, LocalEndpointOsState> osStatesByUid;
         std::map<std::string, LocalEndpointOsState> micOsStatesByUid;
         std::map<std::string, bool> micHwVolSupportedByUid;
+        std::map<std::string, LocalSpeakerHardwareHint> hwHintsByUid;
+
+        auto probeDisplayJackHints = [](IMMDevice* dev, LocalSpeakerHardwareHint& hint) {
+            if (!dev) return;
+            ComPtr<IDeviceTopology> topo;
+            if (FAILED(dev->Activate(
+                    __uuidof(IDeviceTopology),
+                    CLSCTX_INPROC_SERVER,
+                    nullptr,
+                    reinterpret_cast<void**>(topo.Put())))
+                || !topo)
+            {
+                return;
+            }
+            ComPtr<IConnector> conn;
+            if (FAILED(topo->GetConnector(0, conn.Put())) || !conn)
+            {
+                return;
+            }
+            ComPtr<IConnector> peerConn;
+            if (FAILED(conn->GetConnectedTo(peerConn.Put())) || !peerConn)
+            {
+                return;
+            }
+            ComPtr<IPart> peerPart;
+            if (FAILED(peerConn->QueryInterface(
+                    __uuidof(IPart),
+                    reinterpret_cast<void**>(peerPart.Put())))
+                || !peerPart)
+            {
+                return;
+            }
+
+            // 优先通过 IKsJackSinkInformation 获取精确 HDMI / DisplayPort 接口家族与 EDID SinkDescription
+            ComPtr<IKsJackSinkInformation> sinkInfoIf;
+            if (SUCCEEDED(peerPart->Activate(
+                    CLSCTX_INPROC_SERVER,
+                    __uuidof(IKsJackSinkInformation),
+                    reinterpret_cast<void**>(sinkInfoIf.Put())))
+                && sinkInfoIf)
+            {
+                KSJACK_SINK_INFORMATION sinkInfo{};
+                if (SUCCEEDED(sinkInfoIf->GetJackSinkInformation(&sinkInfo)))
+                {
+                    if (sinkInfo.ConnType == KSJACK_SINK_CONNECTIONTYPE_HDMI)
+                    {
+                        hint.transportFamily = "hdmi";
+                    }
+                    else if (sinkInfo.ConnType == KSJACK_SINK_CONNECTIONTYPE_DISPLAYPORT)
+                    {
+                        hint.transportFamily = "dp";
+                    }
+                    if (hint.deviceDesc.empty() && sinkInfo.SinkDescriptionLength > 0)
+                    {
+                        size_t const maxChars = std::size(sinkInfo.SinkDescription);
+                        size_t len = (std::min)(static_cast<size_t>(sinkInfo.SinkDescriptionLength), maxChars);
+                        while (len > 0u && sinkInfo.SinkDescription[len - 1u] == L'\0')
+                        {
+                            --len;
+                        }
+                        if (len > 0u)
+                        {
+                            hint.deviceDesc = WideToUtf8(std::wstring(sinkInfo.SinkDescription, len));
+                        }
+                    }
+                }
+            }
+
+            // 兜底探活 IKsJackDescription（安全判空、零崩溃）
+            if (hint.transportFamily.empty())
+            {
+                ComPtr<IKsJackDescription> jackDesc;
+                if (SUCCEEDED(peerPart->Activate(
+                        CLSCTX_INPROC_SERVER,
+                        __uuidof(IKsJackDescription),
+                        reinterpret_cast<void**>(jackDesc.Put())))
+                    && jackDesc)
+                {
+                    UINT jackCount = 0u;
+                    if (SUCCEEDED(jackDesc->GetJackCount(&jackCount)) && jackCount > 0u)
+                    {
+                        KSJACK_DESCRIPTION jDesc{};
+                        (void)jackDesc->GetJackDescription(0u, &jDesc);
+                    }
+                }
+            }
+        };
 
         int bestVirtualMicPrio = 999;
         std::string bestVirtualMicUid;
@@ -3546,6 +3670,7 @@ namespace AudioMixer
 
                 std::string friendlyName;
                 uint32_t formFactor = kAudioFormFactorUnknown;
+                LocalSpeakerHardwareHint hwHint{};
                 ComPtr<IPropertyStore> store;
                 if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, store.Put())) && store)
                 {
@@ -3561,6 +3686,28 @@ namespace AudioMixer
                         && pvForm.Value().vt == VT_UI4)
                     {
                         formFactor = pvForm.Value().ulVal;
+                    }
+                    if (!isInput)
+                    {
+                        PropVariantGuard pvContainer;
+                        if (SUCCEEDED(store->GetValue(kPkeyDeviceContainerId, pvContainer.Get())))
+                        {
+                            if (pvContainer.Value().vt == VT_CLSID && pvContainer.Value().puuid != nullptr)
+                            {
+                                hwHint.containerId = FormatGuidNormalizedWin32(*pvContainer.Value().puuid);
+                            }
+                            else if (pvContainer.Value().vt == VT_LPWSTR && pvContainer.Value().pwszVal != nullptr)
+                            {
+                                hwHint.containerId = NormalizeContainerIdUtf8(WideToUtf8(pvContainer.Value().pwszVal));
+                            }
+                        }
+                        PropVariantGuard pvDesc;
+                        if (SUCCEEDED(store->GetValue(kPkeyDeviceDeviceDesc, pvDesc.Get()))
+                            && pvDesc.Value().vt == VT_LPWSTR
+                            && pvDesc.Value().pwszVal != nullptr)
+                        {
+                            hwHint.deviceDesc = WideToUtf8(pvDesc.Value().pwszVal);
+                        }
                     }
                 }
                 if (friendlyName.empty())
@@ -3660,6 +3807,21 @@ namespace AudioMixer
                             osState.muted = (isMuted != FALSE);
                         }
                     }
+                    if (desc.kind == AudioEndpointKind::DisplaySpeaker)
+                    {
+                        probeDisplayJackHints(dev.Get(), hwHint);
+                        if (hwHint.transportFamily.empty())
+                        {
+                            hwHint.transportFamily = NormalizeAudioTransportFamily(
+                                CatalogMatchDetail::ExtractDisplayInterfaceTag(friendlyName));
+                        }
+                        if (hwHint.transportFamily.empty() && !hwHint.deviceDesc.empty())
+                        {
+                            hwHint.transportFamily = NormalizeAudioTransportFamily(
+                                CatalogMatchDetail::ExtractDisplayInterfaceTag(hwHint.deviceDesc));
+                        }
+                    }
+                    hwHintsByUid[uid] = std::move(hwHint);
                     osStatesByUid[uid] = osState;
                     outByUid[uid] = desc;
                     outputs.push_back(std::move(desc));
@@ -3715,6 +3877,7 @@ namespace AudioMixer
             localOutputOsStatesByUid = std::move(osStatesByUid);
             localMicOsStatesByUid = std::move(micOsStatesByUid);
             localMicHardwareVolumeSupportedByUid = std::move(micHwVolSupportedByUid);
+            localOutputHardwareHintsByUid = std::move(hwHintsByUid);
 
             // 保留来自 AppState 的原地外接屏显示绑定（linkedDisplayKey / gainMode / displayName）
             ApplyLocalOutputOverridesLocked();
@@ -4030,6 +4193,7 @@ namespace AudioMixer
         std::string defGlobalId;
         std::string defLinkedDisplayKey;
         std::string virtualSinkUid;
+        bool defBlockDisplayHwMute = false;
         std::function<void(std::string const&, std::string const&, bool)> displayMuteCb;
         {
             std::lock_guard<std::mutex> lock(stateMutex);
@@ -4046,6 +4210,8 @@ namespace AudioMixer
             {
                 defGlobalId = MakeDeviceGlobalId(localHostId, defUid);
             }
+            defBlockDisplayHwMute = !defGlobalId.empty()
+                && (blockedDisplayHardwareMuteGlobalIds.find(defGlobalId) != blockedDisplayHardwareMuteGlobalIds.end());
         }
 
         if (defUid.empty())
@@ -4053,8 +4219,20 @@ namespace AudioMixer
             return;
         }
 
+        // 若该默认端点属于已切走/非活跃的共享物理显示器，严禁触发 Level-2 功放静音（避免静音对端正在使用的共享扬声器）；
+        // 直接跳过 Level-2 走 Level-1 仅静音本机 WASAPI 数字流，并清理可能遗留的 Level-2 标记。
+        if (defBlockDisplayHwMute && level2DisplayMuteEngaged && level2DisplayGlobalId == defGlobalId)
+        {
+            level2DisplayMuteEngaged = false;
+            level2DisplayGlobalId.clear();
+            level2LinkedDisplayKey.clear();
+        }
+
         // 第二级：外接显示器 HDMI/DP 保持数字端点 Unmuted，交由 DDC 0x8D/0x62 或 Redmi BLE 执行功放闭嘴
-        if (defKind == AudioEndpointKind::DisplaySpeaker && displayMuteCb)
+        if (ShouldAllowLevel2DisplayHardwareMute(
+                defKind,
+                static_cast<bool>(displayMuteCb),
+                defBlockDisplayHwMute))
         {
             if (level1MuteEngaged)
             {
@@ -8769,7 +8947,8 @@ namespace AudioMixer
         std::map<std::string, AudioStreamSubscriptionPacket> const& subscriptions,
         bool autoSpeakerAecEnabled,
         bool isWiredLink,
-        std::vector<AudioEndpointDescriptor> const& localOutputBindings)
+        std::vector<AudioEndpointDescriptor> const& localOutputBindings,
+        std::vector<std::string> const& blockDisplayHardwareMuteGlobalIds)
     {
         if (!m_impl) return;
 
@@ -8791,10 +8970,20 @@ namespace AudioMixer
                     Impl::LocalOutputBindingOverride ov{};
                     ov.gainMode = d.gainMode;
                     ov.linkedDisplayKey = d.linkedDisplayKey;
+                    ov.physicalDisplayKey = d.physicalDisplayKey;
                     ov.displayName = d.displayName;
                     m_impl->localOutputOverridesByUid[d.platformUid] = std::move(ov);
                 }
                 m_impl->ApplyLocalOutputOverridesLocked();
+            }
+
+            m_impl->blockedDisplayHardwareMuteGlobalIds.clear();
+            for (auto const& gid : blockDisplayHardwareMuteGlobalIds)
+            {
+                if (!gid.empty())
+                {
+                    m_impl->blockedDisplayHardwareMuteGlobalIds.insert(gid);
+                }
             }
 
             // 检测用户/远端解静音跳变：立即复位对应输出端点的退避计数
@@ -9193,6 +9382,13 @@ namespace AudioMixer
         if (!m_impl) return {};
         std::lock_guard<std::mutex> lock(m_impl->stateMutex);
         return m_impl->localCatalog;
+    }
+
+    std::map<std::string, LocalSpeakerHardwareHint> AudioMixerEngine::GetLocalOutputHardwareHints() const
+    {
+        if (!m_impl) return {};
+        std::lock_guard<std::mutex> lock(m_impl->stateMutex);
+        return m_impl->localOutputHardwareHintsByUid;
     }
 
     std::string AudioMixerEngine::GetDefaultRenderPlatformUid() const

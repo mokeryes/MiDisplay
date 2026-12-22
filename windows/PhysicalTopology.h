@@ -2066,4 +2066,333 @@ namespace PhysicalTopology
         next = Detail::BumpRevision(std::move(next), localHostId, nowMs);
         return ManualDisplayToggleSyncResult{ std::move(next), std::move(changedGroups) };
     }
+
+    // =========================================================================
+    // 7. Hardware Input Mapping & Anti-Headless Rollback / Anti-Ping-Pong Decisions
+    // =========================================================================
+
+    inline std::optional<int> ResolveSmartInputSourceId(
+        std::string_view portKind,
+        std::string_view portLabel,
+        uint8_t supportedInputsMask,
+        std::optional<int> knownSourceForHost = std::nullopt,
+        std::optional<int> excludeSourceId = std::nullopt) noexcept
+    {
+        auto isSupported = [&](int id) noexcept -> bool {
+            return supportedInputsMask == 0u || BleProtocol::IsSourceSupportedByMask(id, supportedInputsMask);
+        };
+
+        std::string const labelLower = Detail::ToAsciiLower(BleProtocol::Detail::TrimAscii(portLabel));
+        std::string const kindLower = Detail::ToAsciiLower(BleProtocol::Detail::TrimAscii(portKind));
+
+        auto resolveGenericHdmi = [&]() noexcept -> std::optional<int> {
+            if (knownSourceForHost.has_value()
+                && (*knownSourceForHost == 23 || *knownSourceForHost == 24)
+                && isSupported(*knownSourceForHost)
+                && (!excludeSourceId.has_value() || *knownSourceForHost != *excludeSourceId))
+            {
+                return *knownSourceForHost;
+            }
+            if (excludeSourceId.has_value())
+            {
+                if (*excludeSourceId == 23 && isSupported(24)) return 24;
+                if (*excludeSourceId == 24 && isSupported(23)) return 23;
+            }
+            if (isSupported(23) && (!excludeSourceId.has_value() || *excludeSourceId != 23)) return 23;
+            if (isSupported(24) && (!excludeSourceId.has_value() || *excludeSourceId != 24)) return 24;
+            if (isSupported(23)) return 23;
+            if (isSupported(24)) return 24;
+            return std::nullopt;
+        };
+
+        // 1. 优先识别显式带编号或明确接口类型的端口标签
+        if (!labelLower.empty())
+        {
+            if (labelLower.find("hdmi 2") != std::string::npos
+                || labelLower.find("hdmi2") != std::string::npos
+                || labelLower.find("hdmi-2") != std::string::npos)
+            {
+                return isSupported(24) ? std::optional<int>(24) : std::nullopt;
+            }
+            if (labelLower.find("hdmi 1") != std::string::npos
+                || labelLower.find("hdmi1") != std::string::npos
+                || labelLower.find("hdmi-1") != std::string::npos)
+            {
+                return isSupported(23) ? std::optional<int>(23) : std::nullopt;
+            }
+            if (labelLower.find("usb-c") != std::string::npos
+                || labelLower.find("usbc") != std::string::npos
+                || labelLower.find("type-c") != std::string::npos
+                || labelLower.find("typec") != std::string::npos
+                || labelLower.find("usb c") != std::string::npos)
+            {
+                return isSupported(30) ? std::optional<int>(30) : std::nullopt;
+            }
+            if (labelLower == "dp"
+                || labelLower.rfind("dp ", 0) == 0
+                || labelLower.rfind("dp1", 0) == 0
+                || labelLower.rfind("dp2", 0) == 0
+                || labelLower.rfind("dp-", 0) == 0
+                || labelLower.find("displayport") != std::string::npos)
+            {
+                return isSupported(29) ? std::optional<int>(29) : std::nullopt;
+            }
+            if (labelLower.find("hdmi") != std::string::npos)
+            {
+                return resolveGenericHdmi();
+            }
+        }
+
+        // 2. 按端口物理接口种类映射
+        if (kindLower == "dp")
+        {
+            return isSupported(29) ? std::optional<int>(29) : std::nullopt;
+        }
+        if (kindLower == "usbc")
+        {
+            return isSupported(30) ? std::optional<int>(30) : std::nullopt;
+        }
+        if (kindLower == "hdmi")
+        {
+            return resolveGenericHdmi();
+        }
+
+        // 3. 兜底：若目标主机已有明确历史绑定端口且受支持（且非排除的本机自身端口），则沿用该端口
+        if (knownSourceForHost.has_value()
+            && isSupported(*knownSourceForHost)
+            && (!excludeSourceId.has_value() || *knownSourceForHost != *excludeSourceId))
+        {
+            return *knownSourceForHost;
+        }
+        return std::nullopt;
+    }
+
+    inline std::optional<uint16_t> ResolveDdcInputCode(
+        std::string_view portKind,
+        std::string_view portLabel,
+        std::optional<uint16_t> preferredAnchoredCode = std::nullopt,
+        std::optional<uint16_t> excludeLocalCode = std::nullopt) noexcept
+    {
+        std::string const labelLower = Detail::ToAsciiLower(BleProtocol::Detail::TrimAscii(portLabel));
+        std::string const kindLower = Detail::ToAsciiLower(BleProtocol::Detail::TrimAscii(portKind));
+
+        auto codeMatchesKind = [](uint16_t code, std::string_view kind) noexcept -> bool {
+            if (kind.empty() || kind == "other") return true;
+            if (kind == "dp") return code == 0x0Fu || code == 0x10u;
+            if (kind == "hdmi") return code == 0x11u || code == 0x12u || code == 0x13u;
+            if (kind == "usbc") return code == 0x1Bu || code == 0x1Au || code == 0xD0u;
+            return true;
+        };
+
+        // 显式编号标签优先于泛化锚点
+        if (!labelLower.empty())
+        {
+            if (labelLower.find("hdmi 2") != std::string::npos
+                || labelLower.find("hdmi2") != std::string::npos
+                || labelLower.find("hdmi-2") != std::string::npos)
+            {
+                return uint16_t{ 0x12u };
+            }
+            if (labelLower.find("hdmi 1") != std::string::npos
+                || labelLower.find("hdmi1") != std::string::npos
+                || labelLower.find("hdmi-1") != std::string::npos)
+            {
+                return uint16_t{ 0x11u };
+            }
+            if (labelLower.find("dp 2") != std::string::npos
+                || labelLower.find("dp2") != std::string::npos
+                || labelLower.find("dp-2") != std::string::npos)
+            {
+                return uint16_t{ 0x10u };
+            }
+            if (labelLower.find("dp 1") != std::string::npos
+                || labelLower.find("dp1") != std::string::npos
+                || labelLower.find("dp-1") != std::string::npos)
+            {
+                return uint16_t{ 0x0Fu };
+            }
+            if (labelLower.find("usb-c") != std::string::npos
+                || labelLower.find("usbc") != std::string::npos
+                || labelLower.find("type-c") != std::string::npos
+                || labelLower.find("typec") != std::string::npos)
+            {
+                if (preferredAnchoredCode.has_value()
+                    && *preferredAnchoredCode != 0u
+                    && codeMatchesKind(*preferredAnchoredCode, "usbc"))
+                {
+                    return *preferredAnchoredCode;
+                }
+                return uint16_t{ 0x1Bu };
+            }
+        }
+
+        if (preferredAnchoredCode.has_value()
+            && *preferredAnchoredCode != 0u
+            && codeMatchesKind(*preferredAnchoredCode, kindLower)
+            && (!excludeLocalCode.has_value() || *preferredAnchoredCode != *excludeLocalCode))
+        {
+            return *preferredAnchoredCode;
+        }
+
+        if (kindLower == "hdmi" || labelLower.find("hdmi") != std::string::npos)
+        {
+            if (excludeLocalCode.has_value())
+            {
+                if (*excludeLocalCode == 0x11u) return uint16_t{ 0x12u };
+                if (*excludeLocalCode == 0x12u) return uint16_t{ 0x11u };
+            }
+            return uint16_t{ 0x11u };
+        }
+        if (kindLower == "dp"
+            || labelLower == "dp"
+            || labelLower.find("displayport") != std::string::npos)
+        {
+            if (excludeLocalCode.has_value())
+            {
+                if (*excludeLocalCode == 0x0Fu) return uint16_t{ 0x10u };
+                if (*excludeLocalCode == 0x10u) return uint16_t{ 0x0Fu };
+            }
+            return uint16_t{ 0x0Fu };
+        }
+        if (kindLower == "usbc")
+        {
+            return uint16_t{ 0x1Bu };
+        }
+        if (preferredAnchoredCode.has_value()
+            && *preferredAnchoredCode != 0u
+            && (!excludeLocalCode.has_value() || *preferredAnchoredCode != *excludeLocalCode))
+        {
+            return *preferredAnchoredCode;
+        }
+        return std::nullopt;
+    }
+
+    // 预判纯 OS 软断开是否必然命中 Windows 盒盖单屏防全黑守卫（至少保留 1 块活跃屏幕且绝不断开内置屏）。
+    inline bool WillOsSoftDisconnectHitAntiHeadless(
+        PeerProtocol::PeerHostTopology const& localTopo,
+        ActivePortOsActions const& actions)
+    {
+        if (actions.disconnectDisplayKeys.empty())
+        {
+            return false;
+        }
+
+        std::unordered_map<std::string, PeerProtocol::PeerDisplayDescriptor const*> dispByLowerKey;
+        size_t activeCount = 0u;
+        for (auto const& d : localTopo.displays)
+        {
+            if (d.displayKey.empty()) continue;
+            dispByLowerKey.emplace(Detail::ToAsciiLower(d.displayKey), &d);
+            if (d.isActive)
+            {
+                ++activeCount;
+            }
+        }
+
+        size_t reconnectInactiveCount = 0u;
+        std::unordered_set<std::string> seenReconnect;
+        for (auto const& rk : actions.reconnectDisplayKeys)
+        {
+            std::string const lk = Detail::ToAsciiLower(rk);
+            if (!seenReconnect.insert(lk).second) continue;
+            if (auto it = dispByLowerKey.find(lk); it != dispByLowerKey.end() && !it->second->isActive)
+            {
+                ++reconnectInactiveCount;
+            }
+        }
+
+        size_t disconnectActiveCount = 0u;
+        std::unordered_set<std::string> seenDisconnect;
+        for (auto const& dk : actions.disconnectDisplayKeys)
+        {
+            std::string const lk = Detail::ToAsciiLower(dk);
+            if (!seenDisconnect.insert(lk).second) continue;
+            auto it = dispByLowerKey.find(lk);
+            if (it == dispByLowerKey.end()) continue;
+            if (it->second->isBuiltin)
+            {
+                return true;
+            }
+            if (it->second->isActive)
+            {
+                ++disconnectActiveCount;
+            }
+        }
+
+        if (disconnectActiveCount == 0u)
+        {
+            return false;
+        }
+        size_t const projectedActive = activeCount + reconnectInactiveCount;
+        return projectedActive <= disconnectActiveCount;
+    }
+
+    // 构造防全黑回滚配置：恢复 prevConfig 活跃端口，但 revision 严格递增于 failedConfig.revision 之上，
+    // 确保通过 LWW 权威覆盖对端且杜绝 0x11 乒乓循环。
+    inline PeerProtocol::PhysicalTopologyConfig BuildAntiHeadlessRollbackConfig(
+        PeerProtocol::PhysicalTopologyConfig const& prevConfig,
+        PeerProtocol::PhysicalTopologyConfig const& failedConfig,
+        std::string const& localHostId,
+        int64_t nowMs)
+    {
+        PeerProtocol::PhysicalTopologyConfig rollback = prevConfig;
+        rollback.revision = (std::max)(prevConfig.revision, failedConfig.revision) + 1ULL;
+        rollback.updatedAtMs = (std::max)({ nowMs, prevConfig.updatedAtMs + 1, failedConfig.updatedAtMs + 1 });
+        rollback.originHostId = localHostId;
+        return rollback;
+    }
+
+    // 已通过 ShouldAcceptPhysicalTopology 严格 LWW 校验（重复回声包与陈旧包已被拦截）后，
+    // 允许 >= 以支持双端同 revision 并发修改时由 LWW 决胜方触发活跃端口调和（与 macOS PeerLinkController 严格对称）。
+    inline constexpr bool ShouldReconcileIncomingTopologyRevision(
+        uint64_t incomingRevision,
+        uint64_t lastReconciledRevision) noexcept
+    {
+        return incomingRevision >= lastReconciledRevision;
+    }
+
+    struct ActivatePortReconcileDecision
+    {
+        bool shouldRollback{ false };
+        bool shouldReturnProtected{ false };
+        uint64_t nextLastReconciledRevision{ 0u };
+        std::optional<PeerProtocol::PhysicalTopologyConfig> rollbackConfig;
+
+        bool operator==(ActivatePortReconcileDecision const&) const = default;
+    };
+
+    // 纯函数判定：硬件切源成功时即使盒盖单屏命中防全黑守卫也绝不回滚；
+    // 无硬件切源且本机发起的 OS 软断开被防全黑拦截时，构造递增 revision 回滚配置并更新本地已调和 revision 防乒乓。
+    inline ActivatePortReconcileDecision EvaluateActivatePortGuardAndRollback(
+        PeerProtocol::PhysicalTopologyConfig const& prevConfig,
+        PeerProtocol::PhysicalTopologyConfig const& nextConfig,
+        std::string const& localHostId,
+        int64_t nowMs,
+        bool hardwareSwitched,
+        bool osSoftDisconnectProtected,
+        bool isLocalInitiated,
+        uint64_t lastReconciledRevision)
+    {
+        ActivatePortReconcileDecision decision{};
+        decision.nextLastReconciledRevision = (std::max)(lastReconciledRevision, nextConfig.revision);
+
+        if (hardwareSwitched)
+        {
+            decision.shouldRollback = false;
+            decision.shouldReturnProtected = false;
+            return decision;
+        }
+
+        if (osSoftDisconnectProtected && isLocalInitiated)
+        {
+            auto rollback = BuildAntiHeadlessRollbackConfig(prevConfig, nextConfig, localHostId, nowMs);
+            decision.shouldRollback = true;
+            decision.shouldReturnProtected = true;
+            decision.nextLastReconciledRevision = rollback.revision;
+            decision.rollbackConfig = std::move(rollback);
+            return decision;
+        }
+
+        return decision;
+    }
 } // namespace PhysicalTopology

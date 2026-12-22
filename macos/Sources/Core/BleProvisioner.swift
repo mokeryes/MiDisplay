@@ -167,6 +167,14 @@ enum BleProvisioner {
         return .installFailed(line)
     }
 
+    /// 解析 `pm path <package>` 输出，判定显示器端是否已安装目标套件。
+    static func isPackageInstalled(pmPathOutput: String) -> Bool {
+        pmPathOutput.components(separatedBy: .newlines).contains { line in
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.hasPrefix("package:") && trimmed.count > "package:".count
+        }
+    }
+
     // MARK: - 执行（阻塞，请在后台队列调用）
 
     private static func waitForService(serial: String, attempts: Int) -> Bool {
@@ -183,7 +191,6 @@ enum BleProvisioner {
         existingToken: String?,
         progress: @escaping (String) -> Void
     ) -> Swift.Result<Result, Failure> {
-        guard let apk = bundledApkPath else { return .failure(.apkMissing) }
         guard Adb.binary() != nil else { return .failure(.adbMissing) }
         guard let serial = Config.normalize(address) else { return .failure(.invalidAddress) }
 
@@ -193,13 +200,21 @@ enum BleProvisioner {
             return .failure(.offline(probe.errorDetail ?? "无法通过 ADB 连接显示器"))
         }
 
-        progress("正在安装显示器端蓝牙服务…")
-        guard let install = Adb.execDetailed(["install", "-r", "-d", apk], address: serial, timeout: 120) else {
-            return .failure(.adbMissing)
-        }
-        let installOutput = install.out + "\n" + install.err
-        guard install.code == 0, installOutput.contains("Success") else {
-            return .failure(classifyInstallFailure(installOutput))
+        if let apk = bundledApkPath {
+            progress("正在安装显示器端蓝牙服务…")
+            guard let install = Adb.execDetailed(["install", "-r", "-d", apk], address: serial, timeout: 120) else {
+                return .failure(.adbMissing)
+            }
+            let installOutput = install.out + "\n" + install.err
+            guard install.code == 0, installOutput.contains("Success") else {
+                return .failure(classifyInstallFailure(installOutput))
+            }
+        } else {
+            progress("正在检测显示器端蓝牙服务…")
+            let pmOutput = Adb.shell("pm path \(package)", address: serial, timeout: 8) ?? ""
+            guard isPackageInstalled(pmPathOutput: pmOutput) else {
+                return .failure(.apkMissing)
+            }
         }
 
         progress("正在授予蓝牙权限并开启保活…")

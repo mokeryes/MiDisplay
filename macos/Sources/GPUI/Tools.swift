@@ -38,7 +38,7 @@ extension DisplaySession {
     let label: String
   }
   struct Tools: Codable, Equatable {
-    var address = "", feedback = "", backend = "", capabilities = "", inches = ""
+    var address = "", feedback = "", backend = "", capabilities = "", inches = "", device_id = ""
     var ble = false, paired = false, adb = false, scanning = false, searching = false, busy = false
     var available = false, repair = false, gamma = false, alpha = false, peer = false
     var addresses = [Choice](), devices = [Choice](), ports = [Choice](), candidates = [Choice]()
@@ -64,7 +64,7 @@ extension DisplaySession {
     var t = Tools()
     t.feedback = feedback[key] ?? ""
     t.busy = toolTasks.contains(key)
-    if let ext {
+    if let ext, m == nil {
       t.backend = ext.statusSummary
       t.gamma = ext.settings.forceSoftwareGamma
       t.alpha = ext.settings.forceAlphaOverlay
@@ -95,6 +95,7 @@ extension DisplaySession {
       t.adb = m?.profile.adb.enabled ?? false
       t.ble = m?.profile.bluetooth.enabled ?? false
       t.paired = m?.profile.bluetooth.hasPairedCredentials ?? false
+      t.device_id = t.paired ? (m?.profile.bluetooth.deviceId ?? "") : ""
       t.searching = state.isScanningBle
       t.scanning = state.isScanningLan
       t.available = state.canProvisionBluetooth
@@ -384,7 +385,17 @@ extension DisplaySession {
               enabled: true, token: pair.token, deviceId: pair.deviceId, peripheralUUID: nil)
             self.state.updateMonitor(p)
             self.finishTool(c, "蓝牙已配置")
-          case .failure: self.finishTool(c, "配置失败，请检查 ADB 和设备授权")
+          case .failure(let err):
+            switch err {
+            case .apkMissing:
+              self.finishTool(c, "未内置显示器端 APK，且显示器尚未安装配套蓝牙服务")
+            case .adbMissing:
+              self.finishTool(c, "未找到可用的 ADB 工具")
+            case .signatureMismatch:
+              self.finishTool(c, "显示器端应用签名不一致，请先在显示器上卸载后重试")
+            default:
+              self.finishTool(c, "配置失败，请检查 ADB 和设备授权")
+            }
           }
         }
       }

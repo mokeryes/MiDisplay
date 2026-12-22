@@ -60,14 +60,36 @@ public struct AudioEndpointDescriptor: Codable, Equatable, Identifiable, Sendabl
     public let kind: AudioEndpointKind
     public let gainMode: OutputGainControlMode
     public let linkedDisplayKey: String?    // Linked PeerDisplayDescriptor.displayKey or SmartMonitor UUID
+    public var physicalDisplayKey: String?  // Canonical PeerDisplayDescriptor.displayKey for physical topology audio dedup
     public var isOnline: Bool
     public var isSuspendedByDisconnect: Bool
 
     public var isPersonalHeadphoneOutput: Bool { kind.isPersonalHeadphoneOutput }
     public var isLoudspeakerOutput: Bool { kind.isLoudspeakerOutput }
 
+    private enum CodingKeys: String, CodingKey {
+        case globalId
+        case hostId
+        case hostShortName
+        case platformUid
+        case displayName
+        case isInput
+        case kind
+        case gainMode
+        case linkedDisplayKey
+        case physicalDisplayKey
+        case isOnline
+        case isSuspendedByDisconnect
+    }
+
     public static func makeGlobalId(hostId: String, platformUid: String) -> String {
         "\(hostId)::\(platformUid)"
+    }
+
+    private static func normalizeOptionalDisplayKey(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     public init(
@@ -80,6 +102,7 @@ public struct AudioEndpointDescriptor: Codable, Equatable, Identifiable, Sendabl
         kind: AudioEndpointKind,
         gainMode: OutputGainControlMode = .osEndpointHardware,
         linkedDisplayKey: String? = nil,
+        physicalDisplayKey: String? = nil,
         isOnline: Bool = true,
         isSuspendedByDisconnect: Bool = false
     ) {
@@ -92,8 +115,46 @@ public struct AudioEndpointDescriptor: Codable, Equatable, Identifiable, Sendabl
         self.kind = kind
         self.gainMode = gainMode
         self.linkedDisplayKey = linkedDisplayKey
+        self.physicalDisplayKey = Self.normalizeOptionalDisplayKey(physicalDisplayKey)
         self.isOnline = isOnline
         self.isSuspendedByDisconnect = isSuspendedByDisconnect
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let hostId = try c.decode(String.self, forKey: .hostId)
+        let platformUid = try c.decode(String.self, forKey: .platformUid)
+        self.globalId = try c.decodeIfPresent(String.self, forKey: .globalId)
+            ?? Self.makeGlobalId(hostId: hostId, platformUid: platformUid)
+        self.hostId = hostId
+        self.hostShortName = try c.decode(String.self, forKey: .hostShortName)
+        self.platformUid = platformUid
+        self.displayName = try c.decode(String.self, forKey: .displayName)
+        self.isInput = try c.decode(Bool.self, forKey: .isInput)
+        self.kind = try c.decode(AudioEndpointKind.self, forKey: .kind)
+        self.gainMode = try c.decodeIfPresent(OutputGainControlMode.self, forKey: .gainMode) ?? .osEndpointHardware
+        self.linkedDisplayKey = try c.decodeIfPresent(String.self, forKey: .linkedDisplayKey)
+        self.physicalDisplayKey = Self.normalizeOptionalDisplayKey(
+            try c.decodeIfPresent(String.self, forKey: .physicalDisplayKey)
+        )
+        self.isOnline = try c.decodeIfPresent(Bool.self, forKey: .isOnline) ?? true
+        self.isSuspendedByDisconnect = try c.decodeIfPresent(Bool.self, forKey: .isSuspendedByDisconnect) ?? false
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(globalId, forKey: .globalId)
+        try c.encode(hostId, forKey: .hostId)
+        try c.encode(hostShortName, forKey: .hostShortName)
+        try c.encode(platformUid, forKey: .platformUid)
+        try c.encode(displayName, forKey: .displayName)
+        try c.encode(isInput, forKey: .isInput)
+        try c.encode(kind, forKey: .kind)
+        try c.encode(gainMode, forKey: .gainMode)
+        try c.encodeIfPresent(linkedDisplayKey, forKey: .linkedDisplayKey)
+        try c.encodeIfPresent(Self.normalizeOptionalDisplayKey(physicalDisplayKey), forKey: .physicalDisplayKey)
+        try c.encode(isOnline, forKey: .isOnline)
+        try c.encode(isSuspendedByDisconnect, forKey: .isSuspendedByDisconnect)
     }
 }
 
@@ -1496,6 +1557,7 @@ public func disambiguateDuplicateDisplayAudioNames(
                     kind: d.kind,
                     gainMode: d.gainMode,
                     linkedDisplayKey: d.linkedDisplayKey,
+                    physicalDisplayKey: d.physicalDisplayKey,
                     isOnline: d.isOnline,
                     isSuspendedByDisconnect: d.isSuspendedByDisconnect
                 )
@@ -1520,6 +1582,7 @@ public func disambiguateDuplicateDisplayAudioNames(
                         kind: d.kind,
                         gainMode: d.gainMode,
                         linkedDisplayKey: d.linkedDisplayKey,
+                        physicalDisplayKey: d.physicalDisplayKey,
                         isOnline: d.isOnline,
                         isSuspendedByDisconnect: d.isSuspendedByDisconnect
                     )
@@ -1881,5 +1944,600 @@ public enum AudioSessionHandshakePolicy {
             return true
         }
         return hasReceivedPeerHello && !peerSupportsMda2
+    }
+}
+
+// MARK: - Physical Topology Audio Normalization & Single-Writer Route Transfer (Pure Core)
+
+struct ResolvedAudioEndpointTopologyMatch: Equatable, Sendable {
+    let monitor: ResolvedPhysicalMonitor
+    let port: ResolvedPhysicalPort?
+    let isActivePort: Bool
+}
+
+public struct PendingMonitorAudioTransfer: Equatable, Sendable {
+    public let targetEndpointKey: String
+    public let routedHostIds: Set<String>
+    public let wasFocused: Bool
+    public let expiresAt: Date
+
+    public init(
+        targetEndpointKey: String,
+        routedHostIds: Set<String>,
+        wasFocused: Bool,
+        expiresAt: Date
+    ) {
+        self.targetEndpointKey = targetEndpointKey
+        self.routedHostIds = routedHostIds
+        self.wasFocused = wasFocused
+        self.expiresAt = expiresAt
+    }
+
+    public func isExpired(at now: Date) -> Bool {
+        now > expiresAt
+    }
+}
+
+public struct TopologyAudioOutputDeactivation: Equatable, Sendable {
+    public let outputGlobalId: String
+    public let endpointKey: String
+    public let savedRoutedHostIds: [String]
+    public let wasFocused: Bool
+
+    public init(
+        outputGlobalId: String,
+        endpointKey: String,
+        savedRoutedHostIds: [String],
+        wasFocused: Bool
+    ) {
+        self.outputGlobalId = outputGlobalId
+        self.endpointKey = endpointKey
+        self.savedRoutedHostIds = savedRoutedHostIds
+        self.wasFocused = wasFocused
+    }
+}
+
+public struct TopologyAudioImmediateTransfer: Equatable, Sendable {
+    public let outputGlobalId: String
+    public let targetEndpointKey: String
+    public let routedHostIds: [String]
+    public let wasFocused: Bool
+
+    public init(
+        outputGlobalId: String,
+        targetEndpointKey: String,
+        routedHostIds: [String],
+        wasFocused: Bool
+    ) {
+        self.outputGlobalId = outputGlobalId
+        self.targetEndpointKey = targetEndpointKey
+        self.routedHostIds = routedHostIds
+        self.wasFocused = wasFocused
+    }
+}
+
+public struct TopologyAudioTransitionPlan: Equatable, Sendable {
+    public let localDeactivations: [TopologyAudioOutputDeactivation]
+    public let immediateTransfers: [TopologyAudioImmediateTransfer]
+    public let queuedPendingTransfers: [PendingMonitorAudioTransfer]
+
+    public init(
+        localDeactivations: [TopologyAudioOutputDeactivation] = [],
+        immediateTransfers: [TopologyAudioImmediateTransfer] = [],
+        queuedPendingTransfers: [PendingMonitorAudioTransfer] = []
+    ) {
+        self.localDeactivations = localDeactivations
+        self.immediateTransfers = immediateTransfers
+        self.queuedPendingTransfers = queuedPendingTransfers
+    }
+}
+
+enum PhysicalTopologyAudioResolver {
+    static func canonicalEndpointKey(_ rawEndpointKey: String) -> String {
+        guard let parsed = PhysicalTopologyConfig.parseEndpointKey(rawEndpointKey) else {
+            return rawEndpointKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+        return canonicalEndpointKey(hostId: parsed.hostId, displayKey: parsed.displayKey)
+    }
+
+    static func canonicalEndpointKey(hostId: String, displayKey: String) -> String {
+        let h = hostId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let d = displayKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return "\(h)|\(d)"
+    }
+
+    static func endpointKey(for descriptor: AudioEndpointDescriptor) -> String? {
+        guard !descriptor.isInput,
+              descriptor.kind == .displaySpeaker,
+              let key = descriptor.physicalDisplayKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !key.isEmpty else {
+            return nil
+        }
+        return PhysicalTopologyConfig.endpointKey(hostId: descriptor.hostId, displayKey: key)
+    }
+
+    /// 构建 `canonical("<hostId>|<displayKey>") -> ResolvedAudioEndpointTopologyMatch` 映射表。
+    static func onlineDisplaySpeakerCanonicalEndpoints(
+        from descriptors: [AudioEndpointDescriptor]
+    ) -> Set<String> {
+        var set = Set<String>()
+        for desc in descriptors where !desc.isInput && desc.isOnline && desc.kind == .displaySpeaker {
+            if let epKey = endpointKey(for: desc) {
+                set.insert(canonicalEndpointKey(epKey))
+            }
+        }
+        return set
+    }
+
+    /// 当合并屏处于 `needsActiveChoice == true`（双端同时在线尚未显式择主）时，
+    /// 按与 Windows `AudioMixerProtocol.h` 完全一致的确定性规则选出唯一胜出活跃端口：
+    /// `inCatalog` 优先 → `confirmed` 优先 → `host` 升序 (`0 < 1`) → `endpointKey` 字典序升序。
+    static func deterministicActivePortForNeedsChoice(
+        monitor: ResolvedPhysicalMonitor,
+        onlineCatalogCanonicalEndpoints: Set<String> = []
+    ) -> (port: ResolvedPhysicalPort, canonicalEndpointKey: String)? {
+        var best: ResolvedPhysicalPort? = nil
+        var bestInCatalog = false
+
+        for port in monitor.ports {
+            guard port.host >= 0, let epKey = port.endpointKey, !epKey.isEmpty else { continue }
+            let canon = canonicalEndpointKey(epKey)
+            let inCat = onlineCatalogCanonicalEndpoints.contains(canon)
+            guard let currentBest = best, let currentBestEp = currentBest.endpointKey else {
+                best = port
+                bestInCatalog = inCat
+                continue
+            }
+            if inCat != bestInCatalog {
+                if inCat {
+                    best = port
+                    bestInCatalog = true
+                }
+                continue
+            }
+            if port.confirmed != currentBest.confirmed {
+                if port.confirmed {
+                    best = port
+                    bestInCatalog = inCat
+                }
+                continue
+            }
+            if port.host != currentBest.host {
+                if port.host < currentBest.host {
+                    best = port
+                    bestInCatalog = inCat
+                }
+                continue
+            }
+            if PhysicalTopologyConfig.asciiLessThan(epKey, currentBestEp) {
+                best = port
+                bestInCatalog = inCat
+            }
+        }
+
+        guard let winner = best, let winnerEp = winner.endpointKey else { return nil }
+        return (winner, canonicalEndpointKey(winnerEp))
+    }
+
+    static func buildIndex(
+        resolved: ResolvedPhysicalTopology,
+        onlineCatalogCanonicalEndpoints: Set<String> = []
+    ) -> [String: ResolvedAudioEndpointTopologyMatch] {
+        var index: [String: ResolvedAudioEndpointTopologyMatch] = [:]
+
+        for monitor in resolved.monitors {
+            if monitor.merged {
+                let anyExplicitActivePort = monitor.ports.contains(where: \.active)
+                let deterministicWinnerCanon: String? = (!anyExplicitActivePort && monitor.needsActiveChoice)
+                    ? deterministicActivePortForNeedsChoice(
+                        monitor: monitor,
+                        onlineCatalogCanonicalEndpoints: onlineCatalogCanonicalEndpoints
+                    )?.canonicalEndpointKey
+                    : nil
+                for port in monitor.ports {
+                    guard let epKey = port.endpointKey, !epKey.isEmpty else { continue }
+                    let canon = canonicalEndpointKey(epKey)
+                    let isActive: Bool
+                    if anyExplicitActivePort {
+                        isActive = port.active
+                    } else if monitor.needsActiveChoice {
+                        isActive = (deterministicWinnerCanon != nil && canon == deterministicWinnerCanon)
+                    } else {
+                        isActive = false
+                    }
+                    if let existing = index[canon] {
+                        if isActive && !existing.isActivePort {
+                            index[canon] = ResolvedAudioEndpointTopologyMatch(
+                                monitor: monitor,
+                                port: port,
+                                isActivePort: true
+                            )
+                        }
+                    } else {
+                        index[canon] = ResolvedAudioEndpointTopologyMatch(
+                            monitor: monitor,
+                            port: port,
+                            isActivePort: isActive
+                        )
+                    }
+                }
+                for epKey in monitor.endpointKeys {
+                    let canon = canonicalEndpointKey(epKey)
+                    if index[canon] == nil {
+                        index[canon] = ResolvedAudioEndpointTopologyMatch(
+                            monitor: monitor,
+                            port: nil,
+                            isActivePort: false
+                        )
+                    }
+                }
+            } else {
+                // Standalone: off == true -> inactive; otherwise active.
+                let isActive = !monitor.off
+                for port in monitor.ports {
+                    guard let epKey = port.endpointKey, !epKey.isEmpty else { continue }
+                    let canon = canonicalEndpointKey(epKey)
+                    index[canon] = ResolvedAudioEndpointTopologyMatch(
+                        monitor: monitor,
+                        port: port,
+                        isActivePort: isActive
+                    )
+                }
+                for epKey in monitor.endpointKeys {
+                    let canon = canonicalEndpointKey(epKey)
+                    if index[canon] == nil {
+                        index[canon] = ResolvedAudioEndpointTopologyMatch(
+                            monitor: monitor,
+                            port: nil,
+                            isActivePort: isActive
+                        )
+                    }
+                }
+            }
+        }
+        return index
+    }
+
+    static func match(
+        for descriptor: AudioEndpointDescriptor,
+        in index: [String: ResolvedAudioEndpointTopologyMatch]
+    ) -> ResolvedAudioEndpointTopologyMatch? {
+        guard let rawKey = endpointKey(for: descriptor) else { return nil }
+        return index[canonicalEndpointKey(rawKey)]
+    }
+
+    static func match(
+        for descriptor: AudioEndpointDescriptor,
+        in resolved: ResolvedPhysicalTopology?,
+        onlineCatalogCanonicalEndpoints: Set<String> = []
+    ) -> ResolvedAudioEndpointTopologyMatch? {
+        guard let resolved else { return nil }
+        return match(
+            for: descriptor,
+            in: buildIndex(resolved: resolved, onlineCatalogCanonicalEndpoints: onlineCatalogCanonicalEndpoints)
+        )
+    }
+
+    /// 判定音频输出端点在当前物理拓扑下是否处于非活跃态（应从展示与路由中隐藏/排除）。
+    /// 未匹配到物理拓扑的端点（耳机、内置扬声器、旧端无 `physicalDisplayKey`）一律返回 `false`。
+    static func isEndpointInactive(
+        _ descriptor: AudioEndpointDescriptor,
+        in resolved: ResolvedPhysicalTopology?,
+        onlineCatalogCanonicalEndpoints: Set<String> = []
+    ) -> Bool {
+        guard let resolved else { return false }
+        return isEndpointInactive(
+            descriptor,
+            in: buildIndex(resolved: resolved, onlineCatalogCanonicalEndpoints: onlineCatalogCanonicalEndpoints)
+        )
+    }
+
+    static func isEndpointInactive(
+        _ descriptor: AudioEndpointDescriptor,
+        in index: [String: ResolvedAudioEndpointTopologyMatch]
+    ) -> Bool {
+        guard let matched = match(for: descriptor, in: index) else { return false }
+        return !matched.isActivePort
+    }
+
+    /// 共享物理显示器功放保护铁律：
+    /// 当目标端点归属已合并的共享物理显示器且当前为非活跃端口时，绝对禁止对其调用 BLE/ADB 或 DDC 硬件静音，
+    /// 防止把正在使用该显示器扬声器的另一台电脑误静音。
+    static func shouldSkipHardwareMute(
+        for descriptor: AudioEndpointDescriptor,
+        resolvedTopology: ResolvedPhysicalTopology?,
+        onlineCatalogCanonicalEndpoints: Set<String> = []
+    ) -> Bool {
+        guard let matched = match(
+            for: descriptor,
+            in: resolvedTopology,
+            onlineCatalogCanonicalEndpoints: onlineCatalogCanonicalEndpoints
+        ) else {
+            return false
+        }
+        return matched.monitor.merged && !matched.isActivePort
+    }
+
+    /// 按当前物理拓扑过滤非活跃显示器扬声器并投影统一物理显示器名称 `M.name`。
+    /// 仅当存在两台**不同活跃**物理显示器拥有相同 `M.name` 时，追加简短接口/序号后缀区分（无 Emoji）。
+    static func resolveOutputs(
+        _ descriptors: [AudioEndpointDescriptor],
+        topology: ResolvedPhysicalTopology?,
+        localHostId: String
+    ) -> [AudioEndpointDescriptor] {
+        _ = localHostId
+        let onlineEps = onlineDisplaySpeakerCanonicalEndpoints(from: descriptors)
+        let index = topology.map {
+            buildIndex(resolved: $0, onlineCatalogCanonicalEndpoints: onlineEps)
+        } ?? [:]
+
+        struct CandidateEntry {
+            let descriptor: AudioEndpointDescriptor
+            let match: ResolvedAudioEndpointTopologyMatch?
+            let baseName: String
+        }
+
+        var visible: [CandidateEntry] = []
+        visible.reserveCapacity(descriptors.count)
+
+        for desc in descriptors where !desc.isInput {
+            if let matched = match(for: desc, in: index) {
+                guard matched.isActivePort else { continue }
+                let monitorName = matched.monitor.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                let baseName = monitorName.isEmpty ? desc.displayName : monitorName
+                visible.append(CandidateEntry(descriptor: desc, match: matched, baseName: baseName))
+            } else {
+                visible.append(CandidateEntry(descriptor: desc, match: nil, baseName: desc.displayName))
+            }
+        }
+
+        // Group matched active display speakers by projected baseName to detect collisions across DISTINCT monitors.
+        var monitorKeysByBaseName: [String: Set<String>] = [:]
+        var visibleIndicesByBaseName: [String: [Int]] = [:]
+        for (idx, entry) in visible.enumerated() {
+            guard let matched = entry.match else { continue }
+            monitorKeysByBaseName[entry.baseName, default: []].insert(matched.monitor.stableKey)
+            visibleIndicesByBaseName[entry.baseName, default: []].append(idx)
+        }
+
+        var projectedNames = visible.map(\.baseName)
+        for (baseName, distinctMonitorKeys) in monitorKeysByBaseName where distinctMonitorKeys.count >= 2 {
+            guard let collidingIndices = visibleIndicesByBaseName[baseName] else { continue }
+            var indicesByPortLabel: [String: [Int]] = [:]
+            for idx in collidingIndices {
+                let label = visible[idx].match?.port?.label.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                indicesByPortLabel[label, default: []].append(idx)
+            }
+            for (portLabel, groupIndices) in indicesByPortLabel {
+                if groupIndices.count == 1, let onlyIdx = groupIndices.first, !portLabel.isEmpty {
+                    projectedNames[onlyIdx] = "\(baseName) (\(portLabel))"
+                } else {
+                    let ordered = groupIndices.sorted { a, b in
+                        let keyA = visible[a].match?.monitor.stableKey ?? visible[a].descriptor.globalId
+                        let keyB = visible[b].match?.monitor.stableKey ?? visible[b].descriptor.globalId
+                        if keyA != keyB {
+                            return PhysicalTopologyConfig.asciiLessThan(keyA, keyB)
+                        }
+                        return PhysicalTopologyConfig.asciiLessThan(
+                            visible[a].descriptor.globalId,
+                            visible[b].descriptor.globalId
+                        )
+                    }
+                    for (seq, idx) in ordered.enumerated() {
+                        let ordinal = "#\(seq + 1)"
+                        projectedNames[idx] = portLabel.isEmpty
+                            ? "\(baseName) \(ordinal)"
+                            : "\(baseName) (\(portLabel) \(ordinal))"
+                    }
+                }
+            }
+        }
+
+        return zip(visible, projectedNames).map { entry, resolvedName in
+            let d = entry.descriptor
+            guard resolvedName != d.displayName else { return d }
+            return AudioEndpointDescriptor(
+                globalId: d.globalId,
+                hostId: d.hostId,
+                hostShortName: d.hostShortName,
+                platformUid: d.platformUid,
+                displayName: resolvedName,
+                isInput: d.isInput,
+                kind: d.kind,
+                gainMode: d.gainMode,
+                linkedDisplayKey: d.linkedDisplayKey,
+                physicalDisplayKey: d.physicalDisplayKey,
+                isOnline: d.isOnline,
+                isSuspendedByDisconnect: d.isSuspendedByDisconnect
+            )
+        }
+    }
+}
+
+/// 物理显示器切源时的音频去活与 10 秒热插拔路由承接单写者状态机（Pure Core，100% 可单测）。
+struct PhysicalTopologyAudioTransferTracker: Equatable, Sendable {
+    static let defaultHotplugWindowSeconds: TimeInterval = 10.0
+
+    private(set) var previousActiveEndpointByMonitorKey: [String: String] = [:]
+    private(set) var previousActiveEndpointKeys: Set<String> = []
+    private(set) var pendingTransfersByCanonicalEndpointKey: [String: PendingMonitorAudioTransfer] = [:]
+
+    mutating func reset() {
+        previousActiveEndpointByMonitorKey.removeAll()
+        previousActiveEndpointKeys.removeAll()
+        pendingTransfersByCanonicalEndpointKey.removeAll()
+    }
+
+    mutating func pruneExpired(now: Date) {
+        pendingTransfersByCanonicalEndpointKey = pendingTransfersByCanonicalEndpointKey.filter {
+            !$0.value.isExpired(at: now)
+        }
+    }
+
+    /// 评估一次物理拓扑快照更新，严格遵循单写者原则：
+    /// - 仅旧主机对转为 `inactive` 的本机 `.displaySpeaker` 生成去活指令（清空路由，不静音共享功放）；
+    /// - 仅新 `activePortId` 归属主机捕获旧端点路由并登记 10s 待转窗口（若新端点已在线则立即消费）。
+    mutating func reconcile(
+        resolved: ResolvedPhysicalTopology,
+        catalog: [AudioEndpointDescriptor],
+        localHostId: String,
+        effectiveRoutedHosts: (String) -> [String],
+        focusedOutputId: String,
+        now: Date = Date(),
+        hotplugWindowSeconds: TimeInterval = PhysicalTopologyAudioTransferTracker.defaultHotplugWindowSeconds
+    ) -> TopologyAudioTransitionPlan {
+        pruneExpired(now: now)
+
+        let onlineEps = PhysicalTopologyAudioResolver.onlineDisplaySpeakerCanonicalEndpoints(from: catalog)
+        let index = PhysicalTopologyAudioResolver.buildIndex(
+            resolved: resolved,
+            onlineCatalogCanonicalEndpoints: onlineEps
+        )
+        var deactivations: [TopologyAudioOutputDeactivation] = []
+        var immediateTransfers: [TopologyAudioImmediateTransfer] = []
+        var newlyQueued: [PendingMonitorAudioTransfer] = []
+
+        // 1. Old host auto-deactivation: any local displaySpeaker that is now inactive with non-empty routes.
+        for desc in catalog where !desc.isInput && desc.kind == .displaySpeaker && desc.hostId == localHostId {
+            guard let epKey = PhysicalTopologyAudioResolver.endpointKey(for: desc) else { continue }
+            guard PhysicalTopologyAudioResolver.isEndpointInactive(desc, in: index) else { continue }
+            let savedRoutes = AudioMixerStateReducer.normalizeRoutedHostIds(effectiveRoutedHosts(desc.globalId))
+            guard !savedRoutes.isEmpty else { continue }
+            deactivations.append(TopologyAudioOutputDeactivation(
+                outputGlobalId: desc.globalId,
+                endpointKey: epKey,
+                savedRoutedHostIds: savedRoutes,
+                wasFocused: (focusedOutputId == desc.globalId)
+            ))
+        }
+
+        // 2. Active-port transition detection for merged (and standalone) monitors.
+        var nextActiveByMonitorKey: [String: String] = [:]
+        var nextActiveEndpointKeys = Set<String>()
+
+        for monitor in resolved.monitors {
+            let currentActiveEp: String?
+            if monitor.merged {
+                if let explicit = monitor.ports.first(where: { $0.active && !($0.endpointKey ?? "").isEmpty })?.endpointKey {
+                    currentActiveEp = explicit
+                } else if monitor.needsActiveChoice {
+                    currentActiveEp = PhysicalTopologyAudioResolver.deterministicActivePortForNeedsChoice(
+                        monitor: monitor,
+                        onlineCatalogCanonicalEndpoints: onlineEps
+                    )?.port.endpointKey
+                } else {
+                    currentActiveEp = nil
+                }
+            } else {
+                currentActiveEp = monitor.off
+                    ? nil
+                    : (monitor.ports.first(where: { !($0.endpointKey ?? "").isEmpty })?.endpointKey ?? monitor.endpointKeys.first)
+            }
+
+            guard let targetEp = currentActiveEp, !targetEp.isEmpty else { continue }
+            let targetCanon = PhysicalTopologyAudioResolver.canonicalEndpointKey(targetEp)
+            nextActiveByMonitorKey[monitor.stableKey] = targetCanon
+            nextActiveEndpointKeys.insert(targetCanon)
+
+            // Resolve previous active endpoint for this monitor (handles hard:... -> grp:... key materialization).
+            let prevCanon: String? = {
+                if let direct = previousActiveEndpointByMonitorKey[monitor.stableKey] {
+                    return direct
+                }
+                // Only infer prior endpoint across key materialization when target itself was NOT already active.
+                guard !previousActiveEndpointKeys.contains(targetCanon) else { return nil }
+                for ep in monitor.endpointKeys {
+                    let c = PhysicalTopologyAudioResolver.canonicalEndpointKey(ep)
+                    if c != targetCanon && previousActiveEndpointKeys.contains(c) {
+                        return c
+                    }
+                }
+                return nil
+            }()
+
+            if let prevCanon, prevCanon != targetCanon,
+               !previousActiveEndpointKeys.contains(targetCanon),
+               let parsedTarget = PhysicalTopologyConfig.parseEndpointKey(targetEp),
+               parsedTarget.hostId == localHostId {
+                // Single-writer rule: ONLY the host owning the new activePortId captures & schedules transfer.
+                let oldOutput = catalog.first { desc in
+                    guard let epKey = PhysicalTopologyAudioResolver.endpointKey(for: desc) else { return false }
+                    return PhysicalTopologyAudioResolver.canonicalEndpointKey(epKey) == prevCanon
+                }
+                let savedRoutes = oldOutput.map { Set(effectiveRoutedHosts($0.globalId)) } ?? []
+                let wasFocused = oldOutput.map { $0.globalId == focusedOutputId } ?? false
+                let transfer = PendingMonitorAudioTransfer(
+                    targetEndpointKey: targetEp,
+                    routedHostIds: savedRoutes,
+                    wasFocused: wasFocused,
+                    expiresAt: now.addingTimeInterval(max(0.1, hotplugWindowSeconds))
+                )
+                pendingTransfersByCanonicalEndpointKey[targetCanon] = transfer
+                newlyQueued.append(transfer)
+            }
+        }
+
+        // 3. Immediately consume any pending transfer whose target local output is already online in catalog.
+        let pendingSnapshot = pendingTransfersByCanonicalEndpointKey
+        for (canonKey, transfer) in pendingSnapshot {
+            if transfer.isExpired(at: now) {
+                pendingTransfersByCanonicalEndpointKey.removeValue(forKey: canonKey)
+                continue
+            }
+            if let outB = catalog.first(where: { desc in
+                guard !desc.isInput,
+                      desc.kind == .displaySpeaker,
+                      desc.hostId == localHostId,
+                      desc.isOnline,
+                      let epKey = PhysicalTopologyAudioResolver.endpointKey(for: desc) else {
+                    return false
+                }
+                return PhysicalTopologyAudioResolver.canonicalEndpointKey(epKey) == canonKey
+            }) {
+                pendingTransfersByCanonicalEndpointKey.removeValue(forKey: canonKey)
+                immediateTransfers.append(TopologyAudioImmediateTransfer(
+                    outputGlobalId: outB.globalId,
+                    targetEndpointKey: transfer.targetEndpointKey,
+                    routedHostIds: AudioMixerStateReducer.normalizeRoutedHostIds(Array(transfer.routedHostIds)),
+                    wasFocused: transfer.wasFocused
+                ))
+            }
+        }
+
+        // Remove newlyQueued entries that were already consumed immediately.
+        let consumedCanons = Set(immediateTransfers.map {
+            PhysicalTopologyAudioResolver.canonicalEndpointKey($0.targetEndpointKey)
+        })
+        let remainingQueued = newlyQueued.filter {
+            !consumedCanons.contains(PhysicalTopologyAudioResolver.canonicalEndpointKey($0.targetEndpointKey))
+        }
+
+        previousActiveEndpointByMonitorKey = nextActiveByMonitorKey
+        previousActiveEndpointKeys = nextActiveEndpointKeys
+
+        return TopologyAudioTransitionPlan(
+            localDeactivations: deactivations,
+            immediateTransfers: immediateTransfers,
+            queuedPendingTransfers: remainingQueued
+        )
+    }
+
+    /// 供本机热插拔目录刷新调用：若 `descriptor` 命中未过期的待转意图，立即消费并返回（覆盖默认播种）。
+    mutating func consumePendingTransfer(
+        for descriptor: AudioEndpointDescriptor,
+        now: Date = Date()
+    ) -> PendingMonitorAudioTransfer? {
+        guard descriptor.isOnline,
+              let epKey = PhysicalTopologyAudioResolver.endpointKey(for: descriptor) else {
+            return nil
+        }
+        let canon = PhysicalTopologyAudioResolver.canonicalEndpointKey(epKey)
+        guard let transfer = pendingTransfersByCanonicalEndpointKey.removeValue(forKey: canon) else {
+            return nil
+        }
+        guard !transfer.isExpired(at: now) else {
+            return nil
+        }
+        return transfer
     }
 }

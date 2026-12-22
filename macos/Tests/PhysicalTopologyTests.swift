@@ -1453,6 +1453,154 @@ func runPhysicalTopologyTests() {
         try topoExpectEqual(mDualPeer.activeOnLocal, false)
     }
 
+    // 19. Hardware switch port mapper (Tier 1 Smart Monitor + Tier 2 DDC VCP 0x60)
+    test("PhysicalTopologyHardwareSwitchMapper：智能屏与 DDC 端口映射覆盖 HDMI1/HDMI2/DP/USB-C 与本机锚定优先") {
+        // Tier 1 Smart Monitor
+        try topoExpectEqual(
+            PhysicalTopologyHardwareSwitchMapper.resolveSmartInputSource(portKind: "dp", label: "DP"),
+            .dp
+        )
+        try topoExpectEqual(
+            PhysicalTopologyHardwareSwitchMapper.resolveSmartInputSource(portKind: "hdmi", label: "HDMI 1"),
+            .hdmi1
+        )
+        try topoExpectEqual(
+            PhysicalTopologyHardwareSwitchMapper.resolveSmartInputSource(portKind: "hdmi", label: "HDMI 2"),
+            .hdmi2
+        )
+        try topoExpectEqual(
+            PhysicalTopologyHardwareSwitchMapper.resolveSmartInputSource(
+                portKind: "usbc",
+                label: "USB-C",
+                supportedSourceIds: Set([29, 23, 24, 30])
+            ),
+            .usbc
+        )
+        // Generic "HDMI" label uses learned localPortSourceId / peerPortSourceIds to disambiguate HDMI 1 vs HDMI 2
+        try topoExpectEqual(
+            PhysicalTopologyHardwareSwitchMapper.resolveSmartInputSource(
+                portKind: "hdmi",
+                label: "HDMI",
+                supportedSourceIds: Set([29, 23, 24]),
+                localPortSourceId: InputSource.hdmi2.sourceId,
+                targetIsLocal: true
+            ),
+            .hdmi2
+        )
+        try topoExpectEqual(
+            PhysicalTopologyHardwareSwitchMapper.resolveSmartInputSource(
+                portKind: "hdmi",
+                label: "HDMI",
+                supportedSourceIds: Set([29, 23, 24]),
+                localPortSourceId: InputSource.hdmi1.sourceId,
+                targetIsLocal: false
+            ),
+            .hdmi2
+        )
+
+        // Tier 2 DDC VCP 0x60 & custom options
+        let options: [DdcInputSourceOption] = [
+            DdcInputSourceOption(code: 0x0F, label: "DP 1", isAnchoredLocal: true, isCustom: false),
+            DdcInputSourceOption(code: 0x11, label: "HDMI 1", isAnchoredLocal: false, isCustom: false),
+            DdcInputSourceOption(code: 0x12, label: "HDMI 2", isAnchoredLocal: false, isCustom: false),
+            DdcInputSourceOption(code: 0x1B, label: "USB-C", isAnchoredLocal: false, isCustom: false),
+        ]
+        try topoExpectEqual(
+            PhysicalTopologyHardwareSwitchMapper.resolveDdcInputSpec(
+                portKind: "hdmi",
+                label: "HDMI 2",
+                availableOptions: options,
+                targetIsLocal: false
+            )?.value,
+            0x12
+        )
+        try topoExpectEqual(
+            PhysicalTopologyHardwareSwitchMapper.resolveDdcInputSpec(
+                portKind: "dp",
+                label: "DP",
+                availableOptions: options,
+                targetIsLocal: true,
+                anchoredLocalCode: 0x0F
+            )?.value,
+            0x0F
+        )
+        try topoExpectEqual(
+            PhysicalTopologyHardwareSwitchMapper.resolveDdcInputSpec(
+                portKind: "usbc",
+                label: "USB-C",
+                availableOptions: [],
+                targetIsLocal: false
+            )?.value,
+            0x1B
+        )
+    }
+
+    // 20. Anti-headless activation outcome & atomic revision-bumped rollback (anti-ping-pong)
+    test("PhysicalTopologyEngine 硬件切源防全黑决策与回滚（有硬件切源不回滚；无硬件切源撞防全黑回滚且递增 revision 防 0x11 乒乓）") {
+        // 1. Hardware switched (Tier 1 BLE/ADB or Tier 2 DDC/Relay) + single-screen anti-headless -> .applied (skip OS disable, do NOT rollback)
+        try topoExpectEqual(
+            PhysicalTopologyEngine.evaluateActivationOutcome(
+                hardwareSwitched: true,
+                blockedByAntiHeadless: true,
+                isLocalInitiated: true
+            ),
+            .applied
+        )
+        // 2. No hardware switch + local initiated + blocked by anti-headless -> .protected (must rollback!)
+        try topoExpectEqual(
+            PhysicalTopologyEngine.evaluateActivationOutcome(
+                hardwareSwitched: false,
+                blockedByAntiHeadless: true,
+                isLocalInitiated: true
+            ),
+            .protected
+        )
+        // 3. Peer initiated + no hardware switch (unpaired ddc=0 smart monitor) + anti-headless -> .applied (log & skip without error)
+        try topoExpectEqual(
+            PhysicalTopologyEngine.evaluateActivationOutcome(
+                hardwareSwitched: false,
+                blockedByAntiHeadless: true,
+                isLocalInitiated: false
+            ),
+            .applied
+        )
+        // 4. Atomic rollback config preserves previous activePortId, strictly beats failed revision in LWW, and prevents 0x11 ping-pong
+        let prev = PhysicalTopologyConfig(
+            revision: 4,
+            updatedAtMs: 10_000,
+            originHostId: "MAC",
+            mergedGroups: [
+                PhysicalMergedGroup(
+                    groupId: "grp-1",
+                    endpointKeys: ["MAC|MAC-1", "WIN|WIN-1"],
+                    activePortId: "port-mac",
+                    ports: [
+                        PhysicalPortEntry(portId: "port-mac", kind: "dp", label: "DP", hostId: "MAC", endpointKey: "MAC|MAC-1", confirmed: true, detected: true),
+                        PhysicalPortEntry(portId: "port-win", kind: "hdmi", label: "HDMI 1", hostId: "WIN", endpointKey: "WIN|WIN-1", confirmed: true, detected: true),
+                    ]
+                )
+            ]
+        )
+        var failed = prev
+        failed.revision = 5
+        failed.updatedAtMs = 11_000
+        failed.mergedGroups[0].activePortId = "port-win"
+
+        let rolledBack = PhysicalTopologyEngine.rollbackFailedActivation(
+            previous: prev,
+            failed: failed,
+            localHostId: "MAC",
+            nowMs: 11_005
+        )
+        try topoExpectEqual(rolledBack.mergedGroups[0].activePortId, "port-mac")
+        try topoExpectEqual(rolledBack.revision, 6)
+        try topoExpectEqual(PhysicalTopologyConfig.shouldAccept(incoming: rolledBack, over: failed), true)
+        try topoExpectEqual(PhysicalTopologyConfig.shouldAccept(incoming: failed, over: rolledBack), false)
+        // Advancing lastReconciledTopologyRevision to rolledBack.revision prevents stale failed rev=5 from re-triggering reconcile
+        let lastReconciledRev = rolledBack.revision
+        try topoExpect(failed.revision < lastReconciledRev, "stale failed revision must stay below lastReconciledTopologyRevision")
+    }
+
     if failed > 0 {
         fputs("❌ PhysicalTopology 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)

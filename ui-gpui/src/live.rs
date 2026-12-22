@@ -751,8 +751,9 @@ fn resolve_topo_routes(
     if mon.builtin {
         return panel::V27Routes::Hidden;
     }
-    let wired: Vec<&topology::TopoPort> = topology::detected_ports(mon)
-        .into_iter()
+    let wired: Vec<&topology::TopoPort> = mon
+        .ports
+        .iter()
         .filter(|p| p.host >= 0)
         .collect();
     if wired.len() > 1 {
@@ -1089,12 +1090,36 @@ enum ManageSelection {
     None,
 }
 
+pub(crate) fn overview_local_monitors(
+    topo: &topology::Topology,
+) -> Vec<&topology::TopoMonitor> {
+    let local_host_id = topo.hosts.iter().find(|h| h.local).map(|h| h.id as i32);
+    topo.monitors
+        .iter()
+        .filter(|mon| {
+            mon.display_key > 0
+                || local_host_id.is_some_and(|lid| mon.ports.iter().any(|p| p.host == lid))
+        })
+        .collect()
+}
+
+pub(crate) fn smart_tools_entry_label(smart: bool, paired: bool) -> Option<&'static str> {
+    if !smart {
+        None
+    } else if paired {
+        Some("连接与配对")
+    } else {
+        Some("通过 ADB 一键配置")
+    }
+}
+
 fn build_manage_chooser(l: &State) -> Vec<ManageChooserItem> {
     let Some(topo) = l.topo() else {
         return Vec::new();
     };
     let mut items = Vec::with_capacity(topo.monitors.len() + l.snapshot.displays.len());
     let mut bound_keys = HashSet::new();
+    // 屏幕管理明确保留 topo.monitors 全部跨机物理屏（不做本机过滤）。
     for mon in &topo.monitors {
         items.push(ManageChooserItem::Topo(mon.id));
         if mon.display_key > 0 {
@@ -1348,15 +1373,11 @@ impl Kit {
     }
 
     fn live_overview_topo(&self, l: &State, topo: &topology::Topology) -> Div {
-        let count = topo.monitors.len();
-        let title = if topo.hosts.len() > 1 {
-            "显示器"
-        } else {
-            "本机显示器"
-        };
+        let local_monitors = overview_local_monitors(topo);
+        let count = local_monitors.len();
         let head = row()
             .h(ui(36.))
-            .child(bold(title, 17.))
+            .child(bold("本机显示器", 17.))
             .child(self.count(count))
             .child(div().flex_1())
             .child(self.pill("屏幕排列", Page(2), "layout"))
@@ -1375,8 +1396,26 @@ impl Kit {
                 .h(ui(36.)),
             );
         let mut wall = self.sheet().pb(ui(25.)).child(head);
+        if local_monitors.is_empty() {
+            wall = wall.child(
+                col()
+                    .mt(ui(18.))
+                    .py(ui(28.))
+                    .px(ui(20.))
+                    .rounded(ui(18.))
+                    .bg(self.pad)
+                    .items_center()
+                    .gap(ui(6.))
+                    .child(bold("当前本机未检测到物理显示器", 14.))
+                    .child(
+                        txt("可在「屏幕管理」中查看全部跨机屏幕或离线配置。", 12.)
+                            .text_color(self.sub),
+                    ),
+            );
+            return wall.child(self.live_status(l));
+        }
         let mut group = row().gap_0().mt(ui(18.)).items_stretch().justify_center();
-        for (i, mon) in topo.monitors.iter().enumerate() {
+        for (i, mon) in local_monitors.iter().copied().enumerate() {
             let j = i % 3;
             let local_screen = (mon.display_key > 0)
                 .then(|| l.screen(mon.display_key))
@@ -1553,6 +1592,7 @@ impl Kit {
             .child(
                 row()
                     .h(ui(34.))
+                    .gap(ui(8.))
                     .child(bold(s.name.clone(), 20.).truncate())
                     .child(
                         act("rename", Action::Modal(30))
@@ -1578,6 +1618,37 @@ impl Kit {
                             .px(ui(12.))
                             .gap(ui(7.))
                             .child(txt(s.power(), 12.).font_weight(FontWeight::MEDIUM)),
+                    )
+                    .when_some(
+                        smart_tools_entry_label(s.detail.smart, s.detail.tools.paired),
+                        |d, label| {
+                            d.child(
+                                self.btn(
+                                    "mg-smart-tools",
+                                    Device(Op::Setting(s.key, "tools", 0)),
+                                    "link",
+                                    "",
+                                    !s.detail.tools.paired && !s.off,
+                                )
+                                .h(ui(34.))
+                                .px(ui(12.))
+                                .gap(ui(7.))
+                                .child(txt(label, 12.).font_weight(FontWeight::MEDIUM)),
+                            )
+                        },
+                    )
+                    .child(
+                        self.btn(
+                            "mg-more-options",
+                            Device(Op::Options(s.key, None)),
+                            "more",
+                            "",
+                            false,
+                        )
+                        .h(ui(34.))
+                        .px(ui(12.))
+                        .gap(ui(7.))
+                        .child(txt("更多设置", 12.).font_weight(FontWeight::MEDIUM)),
                     ),
             )
             .child(
@@ -1819,6 +1890,24 @@ impl Kit {
                                 },
                             )
                             .children(power_el)
+                            .when_some(
+                                smart_tools_entry_label(s.detail.smart, s.detail.tools.paired),
+                                |d, label| {
+                                    d.child(
+                                        self.btn(
+                                            "mg-smart-tools",
+                                            Device(Op::Setting(s.key, "tools", 0)),
+                                            "link",
+                                            "",
+                                            !s.detail.tools.paired && !s.off,
+                                        )
+                                        .h(ui(34.))
+                                        .px(ui(12.))
+                                        .gap(ui(7.))
+                                        .child(txt(label, 12.).font_weight(FontWeight::MEDIUM)),
+                                    )
+                                },
+                            )
                             .child(
                                 self.btn(
                                     "mg-more-options",
@@ -3423,5 +3512,211 @@ mod tests {
             }
             other => panic!("expected Switch, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn overview_local_monitors_filters_remote_builtin_and_preserves_local_and_soft_off() {
+        // 1. Clamshell Windows (host 0 = local Windows, host 1 = remote Mac):
+        //    2 local Mi Monitors + 1 remote Mac builtin -> only the 2 Mi Monitors remain.
+        let win_hosts = vec![
+            super::topology::TopoHost {
+                id: 0,
+                name: "Windows".to_owned(),
+                local: true,
+                online: true,
+            },
+            super::topology::TopoHost {
+                id: 1,
+                name: "Mac".to_owned(),
+                local: false,
+                online: true,
+            },
+        ];
+        let mut mi1 = v27_topo_monitor(1, "Mi Monitor");
+        mi1.display_key = 101;
+        mi1.ports = vec![
+            v27_topo_port(11, 0, "DP 1", true),
+            v27_topo_port(12, 1, "USB-C", false),
+        ];
+        let mut mi2 = v27_topo_monitor(2, "Mi Monitor");
+        mi2.display_key = 102;
+        mi2.ports = vec![v27_topo_port(21, 0, "HDMI 1", true)];
+        let mut mac_builtin = v27_topo_monitor(3, "内置显示器");
+        mac_builtin.builtin = true;
+        mac_builtin.display_key = 0;
+        mac_builtin.active_on_local = false;
+        mac_builtin.ports = vec![v27_topo_port(31, 1, "内置", true)];
+
+        let win_topo = super::topology::Topology {
+            monitors: vec![mi1.clone(), mi2.clone(), mac_builtin.clone()],
+            hosts: win_hosts.clone(),
+            suspect_count: 0,
+            undo_merge_id: 0,
+        };
+        let win_local_ids: Vec<u32> = super::overview_local_monitors(&win_topo)
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(win_local_ids, vec![1, 2]);
+
+        // 2. Open-lid Mac (host 1 = local Mac):
+        //    Mac builtin + 2 Mi Monitors -> all 3 remain.
+        let mut mac_builtin_local = mac_builtin.clone();
+        mac_builtin_local.display_key = 203;
+        mac_builtin_local.active_on_local = true;
+        let mut mi2_mac = mi2.clone();
+        mi2_mac.display_key = 202;
+        mi2_mac.ports.push(v27_topo_port(22, 1, "USB-C", true));
+        let mac_topo = super::topology::Topology {
+            monitors: vec![mi1.clone(), mi2_mac, mac_builtin_local],
+            hosts: v27_hosts(),
+            suspect_count: 0,
+            undo_merge_id: 0,
+        };
+        let mac_local_ids: Vec<u32> = super::overview_local_monitors(&mac_topo)
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(mac_local_ids, vec![1, 2, 3]);
+
+        // 3. Soft-disconnected monitor (display_key == 0 with detected local port) and
+        //    manually wired local port (display_key == 0, detected == false, host == local_host_id)
+        //    stay in overview; unwired manual port (host == -1) + remote-only monitor is excluded.
+        let mut soft_off_local = v27_topo_monitor(4, "Soft-Off Local");
+        soft_off_local.display_key = 0;
+        soft_off_local.off = true;
+        soft_off_local.active_on_local = false;
+        soft_off_local.ports = vec![v27_topo_port(41, 0, "DP 1", false)];
+
+        let mut manual_wired_local = v27_topo_monitor(5, "Manual Wired Local");
+        manual_wired_local.display_key = 0;
+        manual_wired_local.active_on_local = false;
+        let mut p_manual_wired = v27_topo_port(51, 0, "HDMI 2", false);
+        p_manual_wired.detected = false;
+        manual_wired_local.ports = vec![p_manual_wired, v27_topo_port(52, 1, "DP", true)];
+
+        let mut remote_with_unwired_manual = v27_topo_monitor(6, "Remote With Unwired Port");
+        remote_with_unwired_manual.display_key = 0;
+        remote_with_unwired_manual.active_on_local = false;
+        let mut p_unwired = v27_topo_port(61, -1, "HDMI 2", false);
+        p_unwired.detected = false;
+        remote_with_unwired_manual.ports = vec![p_unwired, v27_topo_port(62, 1, "DP", true)];
+
+        let mixed_topo = super::topology::Topology {
+            monitors: vec![
+                soft_off_local,
+                manual_wired_local,
+                remote_with_unwired_manual,
+                mac_builtin,
+            ],
+            hosts: win_hosts.clone(),
+            suspect_count: 0,
+            undo_merge_id: 0,
+        };
+        let mixed_ids: Vec<u32> = super::overview_local_monitors(&mixed_topo)
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(mixed_ids, vec![4, 5]);
+
+        // 4. Empty monitors list is safe and returns empty without panic.
+        let empty_topo = super::topology::Topology {
+            monitors: vec![],
+            hosts: win_hosts,
+            suspect_count: 0,
+            undo_merge_id: 0,
+        };
+        assert!(super::overview_local_monitors(&empty_topo).is_empty());
+    }
+
+    #[test]
+    fn manage_chooser_preserves_all_topology_monitors_at_1_3_and_10_screens() {
+        // Case 1: 1 monitor (remote-only)
+        let mut m1 = v27_topo_monitor(1, "Solo Remote");
+        m1.display_key = 0;
+        m1.active_on_local = false;
+        let mut s1 = State::default();
+        s1.apply(snapshot_with_topology(vec![], vec![m1], v27_hosts()));
+        assert_eq!(
+            super::build_manage_chooser(&s1),
+            vec![super::ManageChooserItem::Topo(1)]
+        );
+
+        // Case 2: 3 monitors (local + remote builtin + remote external) + offline/virtual entries
+        let mut base3 = snapshot(3);
+        base3.displays[1].detail.kind = "offline".into();
+        base3.displays[2].detail.kind = "virtual".into();
+        let mut tm1 = v27_topo_monitor(10, "Local");
+        tm1.display_key = 1;
+        let mut tm2 = v27_topo_monitor(20, "Remote Builtin");
+        tm2.builtin = true;
+        tm2.display_key = 0;
+        tm2.active_on_local = false;
+        let mut tm3 = v27_topo_monitor(30, "Remote External");
+        tm3.display_key = 0;
+        tm3.active_on_local = false;
+        let mut s3 = State::default();
+        s3.apply(snapshot_with_topology(
+            base3.displays,
+            vec![tm1, tm2, tm3],
+            v27_hosts(),
+        ));
+        assert_eq!(
+            super::build_manage_chooser(&s3),
+            vec![
+                super::ManageChooserItem::Topo(10),
+                super::ManageChooserItem::Topo(20),
+                super::ManageChooserItem::Topo(30),
+                super::ManageChooserItem::Catalogue(2),
+                super::ManageChooserItem::Catalogue(3),
+            ]
+        );
+
+        // Case 3: 10 monitors (mix of local, remote builtin, remote external) + offline/virtual
+        let mut base10 = snapshot(5);
+        base10.displays[3].detail.kind = "offline".into();
+        base10.displays[4].detail.kind = "virtual".into();
+        let monitors10: Vec<_> = (1..=10u32)
+            .map(|i| {
+                let mut m = v27_topo_monitor(100 + i, &format!("Monitor {i}"));
+                if i <= 3 {
+                    m.display_key = i;
+                } else {
+                    m.display_key = 0;
+                    m.active_on_local = false;
+                    m.builtin = i == 4;
+                }
+                m
+            })
+            .collect();
+        let mut s10 = State::default();
+        s10.apply(snapshot_with_topology(
+            base10.displays,
+            monitors10,
+            v27_hosts(),
+        ));
+        let chooser10 = super::build_manage_chooser(&s10);
+        let expected10: Vec<_> = (1..=10u32)
+            .map(|i| super::ManageChooserItem::Topo(100 + i))
+            .chain([
+                super::ManageChooserItem::Catalogue(4),
+                super::ManageChooserItem::Catalogue(5),
+            ])
+            .collect();
+        assert_eq!(chooser10, expected10);
+    }
+
+    #[test]
+    fn smart_tools_entry_label_reflects_smart_and_paired_states() {
+        assert_eq!(super::smart_tools_entry_label(false, false), None);
+        assert_eq!(super::smart_tools_entry_label(false, true), None);
+        assert_eq!(
+            super::smart_tools_entry_label(true, false),
+            Some("通过 ADB 一键配置")
+        );
+        assert_eq!(
+            super::smart_tools_entry_label(true, true),
+            Some("连接与配对")
+        );
     }
 }

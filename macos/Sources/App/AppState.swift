@@ -381,6 +381,9 @@ final class AppState: ObservableObject {
         audioMixerCoordinator.externalControllersProvider = { [weak self] in
             self?.externalControllers ?? []
         }
+        audioMixerCoordinator.systemDisplaysProvider = { [weak self] in
+            self?.systemDisplays ?? []
+        }
         self.audioMixerCancellable = audioMixerCoordinator.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
@@ -993,16 +996,23 @@ final class AppState: ObservableObject {
     private func refreshAudioDisplaysBindingIfChanged(force: Bool = false) {
         let smartSig = controllers.map { ctrl -> String in
             let linked = ctrl.resolveLinkedDisplayId?().map(String.init) ?? "none"
-            return "\(ctrl.id.uuidString)|\(linked)|\(ctrl.isAutoSoftDisconnected)|\(ctrl.online)|\(ctrl.hasKnownVolume)|\(ctrl.profile.displayName)"
+            let linkedInfo = ctrl.resolveLinkedSmartDisplay?()
+            let linkedKey = linkedInfo?.stableSettingsKey ?? "none"
+            let linkedActive = linkedInfo?.isActive ?? false
+            return "\(ctrl.id.uuidString)|\(linked)|\(linkedKey)|\(linkedActive)|\(ctrl.isAutoSoftDisconnected)|\(ctrl.online)|\(ctrl.hasKnownVolume)|\(ctrl.profile.displayName)"
         }.joined(separator: ";")
         let extSig = externalControllers.map { ext -> String in
             return "\(ext.id.uuidString)|\(ext.displayKey)|\(ext.display.isActive)|\(ext.display.isOnline)|\(ext.online)|\(ext.backendKind.rawValue)|\(ext.capabilities.supportsVolume)|\(ext.displayName)"
         }.joined(separator: ";")
-        guard force || smartSig != lastAudioSmartDisplaysSignature || extSig != lastAudioExternalDisplaysSignature else {
+        let sysExtSig = systemDisplays.filter(\.isPhysicalExternal).map { d -> String in
+            return "\(d.stableSettingsKey)|\(d.id)|\(d.isActive)|\(d.isOnline)|\(d.transportFamily?.rawValue ?? "")|\(d.manufactureWeek ?? 0)|\(d.manufactureYear ?? 0)"
+        }.joined(separator: ";")
+        let combinedExtSig = extSig + "#" + sysExtSig
+        guard force || smartSig != lastAudioSmartDisplaysSignature || combinedExtSig != lastAudioExternalDisplaysSignature else {
             return
         }
         lastAudioSmartDisplaysSignature = smartSig
-        lastAudioExternalDisplaysSignature = extSig
+        lastAudioExternalDisplaysSignature = combinedExtSig
         audioMixer.refreshDisplaysBinding()
     }
 
@@ -2198,6 +2208,22 @@ final class AppState: ObservableObject {
         targetStandaloneEndpointKey: String?,
         isLocalInitiated: Bool
     ) -> PhysicalTopologyActivateOutcome {
+        var hardwareSwitched = false
+        for group in changedGroups {
+            if attemptHardwareSwitchForMergedGroup(group, isLocalInitiated: isLocalInitiated) {
+                hardwareSwitched = true
+            }
+        }
+        if changedGroups.isEmpty, let standaloneEp = targetStandaloneEndpointKey {
+            if attemptHardwareSwitchForStandaloneEndpoint(
+                standaloneEp,
+                config: config,
+                isLocalInitiated: isLocalInitiated
+            ) {
+                hardwareSwitched = true
+            }
+        }
+
         let actions = PhysicalTopologyEngine.computeActivePortOsActions(
             changedMergedGroups: changedGroups,
             targetStandaloneEndpointKey: targetStandaloneEndpointKey,
@@ -2226,7 +2252,7 @@ final class AppState: ObservableObject {
                 guard canDisableSystemDisplay(displayId) else {
                     blockedByAntiHeadless = true
                     AppLogger.shared.warning(
-                        "PhysicalTopology activePortId (rev=\(config.revision)) 软断开 displayId=\(displayId) 触发防全黑保护，已跳过",
+                        "PhysicalTopology activePortId (rev=\(config.revision)) 软断开 displayId=\(displayId) 触发防全黑保护，已跳过 (hardwareSwitched=\(hardwareSwitched), localInitiated=\(isLocalInitiated))",
                         category: .displayPower
                     )
                     continue
@@ -2239,10 +2265,212 @@ final class AppState: ObservableObject {
         if performedAny {
             refreshSystemDisplays()
         }
-        if blockedByAntiHeadless && isLocalInitiated {
-            return .protected
+        return PhysicalTopologyEngine.evaluateActivationOutcome(
+            hardwareSwitched: hardwareSwitched,
+            blockedByAntiHeadless: blockedByAntiHeadless,
+            isLocalInitiated: isLocalInitiated
+        )
+    }
+
+    private func localDisplayKeys(in group: PhysicalMergedGroup) -> [String] {
+        let localHostId = peerLink.localHostId
+        var seen = Set<String>()
+        var keys: [String] = []
+        let allEndpoints = group.endpointKeys + group.ports.compactMap(\.endpointKey)
+        for ep in allEndpoints {
+            guard let parsed = PhysicalTopologyConfig.parseEndpointKey(ep),
+                  parsed.hostId == localHostId else { continue }
+            let lowered = parsed.displayKey.lowercased()
+            if seen.insert(lowered).inserted {
+                keys.append(parsed.displayKey)
+            }
         }
-        return .applied
+        return keys
+    }
+
+    private func findSmartMonitorController(matchingDisplayKeys localKeys: [String]) -> MonitorController? {
+        guard !localKeys.isEmpty else { return nil }
+        let loweredSet = Set(localKeys.map { $0.lowercased() })
+        let mapping = displayIdentityMapping.displayIdByMonitorId
+        for controller in controllers {
+            if let disp = resolvedSystemDisplay(for: controller),
+               loweredSet.contains(disp.stableSettingsKey.lowercased()) {
+                return controller
+            }
+            if let did = mapping[controller.id],
+               let disp = systemDisplays.first(where: { $0.id == did }),
+               loweredSet.contains(disp.stableSettingsKey.lowercased()) {
+                return controller
+            }
+            if let uuid = controller.profile.linkedDisplayUUID,
+               loweredSet.contains(uuid.lowercased()) {
+                return controller
+            }
+        }
+        return nil
+    }
+
+    private func findExternalDdcController(matchingDisplayKeys localKeys: [String]) -> ExternalDisplayController? {
+        guard !localKeys.isEmpty else { return nil }
+        let loweredSet = Set(localKeys.map { $0.lowercased() })
+        return externalControllers.first { ext in
+            loweredSet.contains(ext.displayKey.lowercased())
+                && ext.backendKind == .ddc
+                && ext.capabilities.supportsInputSwitch
+        }
+    }
+
+    private func attemptHardwareSwitchForMergedGroup(
+        _ group: PhysicalMergedGroup,
+        isLocalInitiated: Bool
+    ) -> Bool {
+        guard let activePortId = group.activePortId,
+              let targetPort = group.ports.first(where: { $0.portId == activePortId }) else {
+            return false
+        }
+        let localKeys = localDisplayKeys(in: group)
+        guard !localKeys.isEmpty else { return false }
+        let targetIsLocal = (targetPort.hostId == peerLink.localHostId)
+
+        // Tier 1: 已配对且在线的智能屏（BLE / ADB 硬件切源）
+        if let smart = findSmartMonitorController(matchingDisplayKeys: localKeys), smart.online {
+            let peerPortIds = smart.portHosts.filter { $0.value == .win }.map(\.key)
+            if let targetSource = PhysicalTopologyHardwareSwitchMapper.resolveSmartInputSource(
+                portKind: targetPort.kind,
+                label: targetPort.label,
+                supportedSourceIds: smart.supportedInputs.map(Set.init),
+                localPortSourceId: smart.effectiveLocalPort ?? smart.lockedLocalPort,
+                peerPortSourceIds: peerPortIds,
+                targetIsLocal: targetIsLocal
+            ) {
+                smart.switchSource(targetSource.sourceId)
+                AppLogger.shared.info(
+                    "PhysicalTopology Tier 1 智能屏硬件切源: [\(smart.profile.displayName)] -> \(targetSource.displayName) (port=\(targetPort.label), localInitiated=\(isLocalInitiated))",
+                    category: .peer
+                )
+                return true
+            }
+        }
+
+        // Tier 2: DDC/CI VCP 0x60 本机直发或 Peer 中继切源
+        let ext = findExternalDdcController(matchingDisplayKeys: localKeys)
+        let peerMatch = localKeys.compactMap { peerLink.peerMatch(forDisplayKey: $0) }.first
+        let spec = PhysicalTopologyHardwareSwitchMapper.resolveDdcInputSpec(
+            portKind: targetPort.kind,
+            label: targetPort.label,
+            availableOptions: ext?.inputOptions ?? [],
+            targetIsLocal: targetIsLocal,
+            anchoredLocalCode: ext?.anchoredLocalInputCode ?? peerMatch?.local.anchoredLocalVcp60,
+            peerAnchoredCode: peerMatch?.peerAnchoredVcp60
+        )
+
+        if let ext, ext.display.isActive, let spec {
+            if ext.switchInputSource(to: spec) {
+                AppLogger.shared.info(
+                    "PhysicalTopology Tier 2 DDC 本机直发切源: [\(ext.displayName)] -> \(spec.displayCodeString) (port=\(targetPort.label), localInitiated=\(isLocalInitiated))",
+                    category: .peer
+                )
+                return true
+            }
+        } else if isLocalInitiated && peerLink.isConnected {
+            if targetIsLocal,
+               let peerMatch,
+               let localAnchored = peerMatch.local.anchoredLocalVcp60,
+               localAnchored != 0 {
+                if peerLink.pullBackMonitorToLocal(peerMatch) {
+                    AppLogger.shared.info(
+                        "PhysicalTopology Tier 2 DDC Peer 接力拉回本机: [\(peerMatch.local.displayName)] -> 0x\(String(format: "%02X", localAnchored))",
+                        category: .peer
+                    )
+                    return true
+                }
+            } else if let spec, spec.value != 0 {
+                let peerEpDisplayKey: String = {
+                    if let peerMatch { return peerMatch.peerDisplay.displayKey }
+                    let peerEps = (group.endpointKeys + group.ports.compactMap(\.endpointKey))
+                        .compactMap { PhysicalTopologyConfig.parseEndpointKey($0) }
+                        .filter { $0.hostId != peerLink.localHostId }
+                    return peerEps.first?.displayKey ?? ""
+                }()
+                let localDisp = systemDisplays.first { disp in
+                    localKeys.contains { $0.caseInsensitiveCompare(disp.stableSettingsKey) == .orderedSame }
+                }
+                let pnpId = peerMatch?.local.pnpId ?? ext?.display.pnpHardwareId ?? localDisp?.pnpHardwareId ?? ""
+                let serial = peerMatch?.local.serialNumber ?? ext?.display.serialNumber ?? localDisp?.serialNumber ?? 0
+                let label = ext?.displayName ?? peerMatch?.local.displayName ?? localDisp?.name ?? "外接显示器"
+                if !pnpId.isEmpty || !peerEpDisplayKey.isEmpty {
+                    if peerLink.requestPeerDdcSwitch(
+                        pnpId: pnpId,
+                        serialNumber: serial,
+                        targetDisplayKey: peerEpDisplayKey,
+                        targetInputCode: spec.value,
+                        displayLabel: label
+                    ) {
+                        AppLogger.shared.info(
+                            "PhysicalTopology Tier 2 DDC Peer 接力切源: [\(label)] -> \(spec.displayCodeString) (port=\(targetPort.label))",
+                            category: .peer
+                        )
+                        return true
+                    }
+                }
+            }
+        }
+
+        if !isLocalInitiated {
+            let localDisp = systemDisplays.first { disp in
+                localKeys.contains { $0.caseInsensitiveCompare(disp.stableSettingsKey) == .orderedSame }
+            }
+            AppLogger.shared.info(
+                "PhysicalTopology 对端发起切源，本机屏幕无可用硬件切源通道 (display=\(localDisp?.name ?? localKeys.first ?? "unknown"), isSmart=\(localDisp?.isSmartMonitor ?? false), ddc=\(ext != nil))，仅尝试 OS 软断开/唤醒",
+                category: .peer
+            )
+        }
+        return false
+    }
+
+    private func attemptHardwareSwitchForStandaloneEndpoint(
+        _ endpointKey: String,
+        config: PhysicalTopologyConfig,
+        isLocalInitiated: Bool
+    ) -> Bool {
+        guard let parsed = PhysicalTopologyConfig.parseEndpointKey(endpointKey),
+              parsed.hostId == peerLink.localHostId else {
+            return false
+        }
+        let localKeys = [parsed.displayKey]
+        let override = config.standaloneOverrides.first(where: { $0.endpointKey == endpointKey })
+        let targetPort = override?.activePortId.flatMap { aid in
+            override?.ports.first(where: { $0.portId == aid })
+        } ?? override?.ports.first(where: { $0.endpointKey == endpointKey })
+
+        if let smart = findSmartMonitorController(matchingDisplayKeys: localKeys), smart.online {
+            let targetSource: InputSource?
+            if let targetPort {
+                targetSource = PhysicalTopologyHardwareSwitchMapper.resolveSmartInputSource(
+                    portKind: targetPort.kind,
+                    label: targetPort.label,
+                    supportedSourceIds: smart.supportedInputs.map(Set.init),
+                    localPortSourceId: smart.effectiveLocalPort ?? smart.lockedLocalPort,
+                    targetIsLocal: true
+                )
+            } else if let localPortId = smart.effectiveLocalPort ?? smart.lockedLocalPort {
+                targetSource = InputSource.from(sourceId: localPortId)
+            } else {
+                targetSource = nil
+            }
+            if let targetSource {
+                smart.switchSource(targetSource.sourceId)
+                return true
+            }
+        }
+
+        if isLocalInitiated && peerLink.isConnected,
+           let peerMatch = peerLink.peerMatch(forDisplayKey: parsed.displayKey),
+           let localAnchored = peerMatch.local.anchoredLocalVcp60,
+           localAnchored != 0 {
+            return peerLink.pullBackMonitorToLocal(peerMatch)
+        }
+        return false
     }
 
     // MARK: - 异机分屏自动软断开与立即重连调度
@@ -3117,7 +3345,9 @@ final class AppState: ObservableObject {
 
     // MARK: - 通过 ADB 一键启用蓝牙
 
-    var canProvisionBluetooth: Bool { BleProvisioner.bundledApkPath != nil }
+    var canProvisionBluetooth: Bool {
+        BleProvisioner.bundledApkPath != nil || Adb.binary() != nil
+    }
 
     /// 后台执行一键配置；progress 与 completion 均回到主线程
     func provisionBluetooth(
@@ -3238,7 +3468,8 @@ final class AppState: ObservableObject {
         NSApp.activate(ignoringOtherApps: true)
 
         guard canProvisionBluetooth else {
-            showAlert(title: "无法一键启用蓝牙", message: BleProvisioner.Failure.apkMissing.message)
+            let msg = Adb.binary() == nil ? BleProvisioner.Failure.adbMissing.message : BleProvisioner.Failure.apkMissing.message
+            showAlert(title: "无法一键启用蓝牙", message: msg)
             return
         }
         let confirm = NSAlert()

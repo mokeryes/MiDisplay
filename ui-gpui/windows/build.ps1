@@ -239,6 +239,43 @@ try {
         $linkOptions += @('/MANIFEST:NO', $resource)
     }
 
+    $appIconPath = Join-Path $repoRoot 'windows\Assets\AppIcon.ico'
+    $uiRc = Join-Path $uiGpuiRoot 'windows\ui.rc'
+    if (-not (Test-Path -LiteralPath $appIconPath -PathType Leaf)) {
+        throw "Missing Windows app icon: $appIconPath"
+    }
+    if (-not (Test-Path -LiteralPath $uiRc -PathType Leaf)) {
+        throw "Missing GPUI resource script: $uiRc"
+    }
+    $rcExe = (Get-Command rc.exe -ErrorAction Stop).Source
+    $uiRes = Join-Path $objDir 'ui.res'
+    $uiResHashFile = Join-Path $objDir 'ui.res.sha256'
+    $rcHash = (Get-FileHash -LiteralPath $uiRc -Algorithm SHA256).Hash
+    $icoHash = (Get-FileHash -LiteralPath $appIconPath -Algorithm SHA256).Hash
+    $expectedUiResSignature = "$rcHash|$icoHash"
+    $cachedUiResSignature = ''
+    if (Test-Path -LiteralPath $uiResHashFile -PathType Leaf) {
+        $rawSig = Get-Content -LiteralPath $uiResHashFile -Raw -Encoding UTF8
+        if ($null -ne $rawSig) {
+            $cachedUiResSignature = $rawSig.Trim()
+        }
+    }
+    if (-not (Test-Path -LiteralPath $uiRes -PathType Leaf) -or $cachedUiResSignature -ne $expectedUiResSignature) {
+        $appIconDir = Split-Path -Parent $appIconPath
+        Write-Host "Compiling GPUI icon resource: $uiRc -> $uiRes (include: $appIconDir)"
+        & $rcExe /nologo /i "$appIconDir" /fo "$uiRes" "$uiRc"
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to compile GPUI icon resource $uiRc (exit code $LASTEXITCODE)"
+        }
+        if (-not (Test-Path -LiteralPath $uiRes -PathType Leaf)) {
+            throw "Compiled GPUI icon resource missing: $uiRes"
+        }
+        Set-Content -LiteralPath $uiResHashFile -Value $expectedUiResSignature -Encoding UTF8 -NoNewline
+    }
+    # Pass raw .res files directly to link.exe (never manual cvtres) so MSVC merges
+    # RT_MANIFEST #1 (gpui.lib) and RT_GROUP_ICON #1 (ui.res) cleanly without LNK1241/CVT1100.
+    $linkOptions += $uiRes
+
     $lib = Join-Path $targetDir "$target\release\midisplay_gpui.lib"
     if (-not (Test-Path -LiteralPath $lib -PathType Leaf)) {
         throw "Missing Rust static library: $lib"
