@@ -1693,22 +1693,27 @@ namespace
         desc.serialNumber = 0;
         desc.isSmartMonitor = true;
         desc.smartMonitorId = "ea46-c887";
+        desc.refreshRateHz = 160;
 
         auto descJson = PeerProtocol::Json::Stringify(PeerProtocol::ToJson(desc));
         EXPECT_TRUE(descJson.find("\"smartMonitorId\":\"EA46C887\"") != std::string::npos);
+        EXPECT_TRUE(descJson.find("\"refreshRateHz\":160") != std::string::npos);
         auto parsedDesc = PeerProtocol::ParsePeerDisplayDescriptor(*PeerProtocol::Json::Parse(descJson));
         EXPECT_TRUE(parsedDesc.has_value());
         EXPECT_EQ(parsedDesc->smartMonitorId, std::string("EA46C887"));
+        EXPECT_EQ(parsedDesc->refreshRateHz, 160);
 
-        // 空 smartMonitorId 不得写入 JSON，旧版缺失该字段解析为空串
+        // 空 smartMonitorId / 0 refreshRateHz 不得写入 JSON，旧版缺失该字段解析为默认值
         PeerProtocol::PeerDisplayDescriptor plainDesc{};
         plainDesc.displayKey = "win-plain";
         plainDesc.name = "Generic";
         auto plainJson = PeerProtocol::Json::Stringify(PeerProtocol::ToJson(plainDesc));
         EXPECT_TRUE(plainJson.find("smartMonitorId") == std::string::npos);
+        EXPECT_TRUE(plainJson.find("refreshRateHz") == std::string::npos);
         auto parsedPlain = PeerProtocol::ParsePeerDisplayDescriptor(*PeerProtocol::Json::Parse(plainJson));
         EXPECT_TRUE(parsedPlain.has_value());
         EXPECT_EQ(parsedPlain->smartMonitorId, std::string(""));
+        EXPECT_EQ(parsedPlain->refreshRateHz, 0);
 
         // 2) UnifiedDisplayPlacement smartMonitorId 归一化与往返
         PeerProtocol::UnifiedDisplayPlacement pl{};

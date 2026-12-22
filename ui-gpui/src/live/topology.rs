@@ -6,7 +6,7 @@ use std::{
 };
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-pub(super) struct TopoPort {
+pub(crate) struct TopoPort {
     pub id: u32,
     pub label: String,
     pub kind: String,
@@ -19,7 +19,7 @@ pub(super) struct TopoPort {
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-pub(super) struct TopoMonitor {
+pub(crate) struct TopoMonitor {
     pub id: u32,
     pub name: String,
     #[serde(default)]
@@ -49,11 +49,21 @@ pub(super) struct TopoMonitor {
     #[serde(rename = "suspectHint", default)]
     pub suspect_hint: String,
     #[serde(default)]
+    pub(crate) hz: u32,
+    #[serde(default, rename = "displayKey")]
+    pub(crate) display_key: u32,
+    #[serde(default)]
+    pub(crate) off: bool,
+    #[serde(default)]
+    pub(crate) offline: bool,
+    #[serde(default, rename = "activeOnLocal")]
+    pub(crate) active_on_local: bool,
+    #[serde(default)]
     pub ports: Vec<TopoPort>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-pub(super) struct TopoHost {
+pub(crate) struct TopoHost {
     pub id: u32,
     pub name: String,
     #[serde(default)]
@@ -122,6 +132,11 @@ pub(crate) fn preview_topology() -> Topology {
                 needs_active_choice: false,
                 suspect_group: 1,
                 suspect_hint: "型号 XMI27B3 · 2025 年第 19 周 · 物理尺寸相同".to_owned(),
+                hz: 120,
+                display_key: if !cfg!(target_os = "windows") { 1 } else { 0 },
+                off: false,
+                offline: false,
+                active_on_local: !cfg!(target_os = "windows"),
                 ports: vec![TopoPort {
                     id: 101,
                     label: "DP".to_owned(),
@@ -149,6 +164,11 @@ pub(crate) fn preview_topology() -> Topology {
                 needs_active_choice: false,
                 suspect_group: 1,
                 suspect_hint: "型号 XMI27B3 · 2025 年第 19 周 · 物理尺寸相同".to_owned(),
+                hz: 120,
+                display_key: if cfg!(target_os = "windows") { 2 } else { 0 },
+                off: false,
+                offline: false,
+                active_on_local: cfg!(target_os = "windows"),
                 ports: vec![TopoPort {
                     id: 102,
                     label: "HDMI 1".to_owned(),
@@ -176,6 +196,11 @@ pub(crate) fn preview_topology() -> Topology {
                 needs_active_choice: false,
                 suspect_group: 0,
                 suspect_hint: String::new(),
+                hz: 144,
+                display_key: 3,
+                off: false,
+                offline: false,
+                active_on_local: !cfg!(target_os = "windows"),
                 ports: vec![
                     TopoPort {
                         id: 103,
@@ -215,6 +240,11 @@ pub(crate) fn preview_topology() -> Topology {
                 needs_active_choice: false,
                 suspect_group: 0,
                 suspect_hint: String::new(),
+                hz: 120,
+                display_key: if !cfg!(target_os = "windows") { 4 } else { 0 },
+                off: false,
+                offline: false,
+                active_on_local: !cfg!(target_os = "windows"),
                 ports: vec![TopoPort {
                     id: 105,
                     label: "内置".to_owned(),
@@ -254,7 +284,7 @@ fn topo_action(is_live: bool, key: u32, op: &'static str, value: u32) -> Action 
     }
 }
 
-fn host_name_for(hosts: &[TopoHost], host_id: i32) -> Option<&str> {
+pub(crate) fn host_name_for(hosts: &[TopoHost], host_id: i32) -> Option<&str> {
     if host_id < 0 {
         return None;
     }
@@ -309,7 +339,7 @@ fn ends_with_numeric_suffix(name: &str) -> bool {
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn display_monitor_name(monitors: &[TopoMonitor], target: &TopoMonitor) -> String {
+pub(crate) fn display_monitor_name(monitors: &[TopoMonitor], target: &TopoMonitor) -> String {
     if ends_with_numeric_suffix(&target.name) {
         return target.name.clone();
     }
@@ -397,7 +427,7 @@ fn panel_art_layout(mon: &TopoMonitor, unified_k: f32) -> Option<PanelArtLayout>
     }
 }
 
-fn detected_ports(mon: &TopoMonitor) -> Vec<&TopoPort> {
+pub(crate) fn detected_ports(mon: &TopoMonitor) -> Vec<&TopoPort> {
     mon.ports.iter().filter(|p| p.detected).collect()
 }
 
@@ -552,7 +582,7 @@ fn encode_panel_film_png() -> Vec<u8> {
 
 static PANEL_FILM: OnceLock<Arc<Image>> = OnceLock::new();
 
-fn panel_film() -> Arc<Image> {
+pub(crate) fn panel_film() -> Arc<Image> {
     PANEL_FILM
         .get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::Png, encode_panel_film_png())))
         .clone()
@@ -1368,6 +1398,11 @@ mod tests {
             needs_active_choice: false,
             suspect_group: 0,
             suspect_hint: String::new(),
+            hz: 144,
+            display_key: id,
+            off: false,
+            offline: false,
+            active_on_local: true,
             ports,
         }
     }
@@ -1719,5 +1754,36 @@ mod tests {
         let all = vec![a.clone(), diff_pnp, same_pnp, merged, builtin];
         let ids: Vec<u32> = merge_candidates(&all, &a).into_iter().map(|m| m.id).collect();
         assert_eq!(ids, vec![3, 2]);
+    }
+
+    #[test]
+    fn topo_monitor_deserializes_v27_fields_and_defaults_when_omitted() {
+        let omitted: TopoMonitor = serde_json::from_str(r#"{"id":1,"name":"Legacy"}"#)
+            .expect("legacy TopoMonitor without v27 fields must deserialize");
+        assert_eq!(omitted.hz, 0);
+        assert_eq!(omitted.display_key, 0);
+        assert!(!omitted.off);
+        assert!(!omitted.offline);
+        assert!(!omitted.active_on_local);
+
+        let full: TopoMonitor = serde_json::from_str(
+            r#"{
+                "id": 2,
+                "name": "Mi Monitor",
+                "pxW": 2880,
+                "pxH": 5120,
+                "hz": 120,
+                "displayKey": 42,
+                "off": true,
+                "offline": false,
+                "activeOnLocal": true
+            }"#,
+        )
+        .expect("TopoMonitor with v27 fields must deserialize");
+        assert_eq!(full.hz, 120);
+        assert_eq!(full.display_key, 42);
+        assert!(full.off);
+        assert!(!full.offline);
+        assert!(full.active_on_local);
     }
 }

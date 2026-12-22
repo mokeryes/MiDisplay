@@ -1287,9 +1287,9 @@ namespace
                 if (dto.slotIndex >= 0 && dto.slotIndex < snapshot.monitorCount)
                 {
                     stableKeyW = snapshot.monitors[dto.slotIndex].stableKey;
-                    if (auto it = sysDispByKey.find(stableKeyW); it != sysDispByKey.end())
+                    if (auto it = sysDispByKey.find(stableKeyW); it != sysDispByKey.end() && it->second->refreshRateHz > 0)
                     {
-                        dto.hz = static_cast<uint32_t>((std::max)(0, it->second->refreshRateHz));
+                        dto.hz = static_cast<uint32_t>(it->second->refreshRateHz);
                     }
                 }
                 else if (dto.builtin)
@@ -1298,7 +1298,10 @@ namespace
                     {
                         if (d.isBuiltin)
                         {
-                            dto.hz = static_cast<uint32_t>((std::max)(0, d.refreshRateHz));
+                            if (d.refreshRateHz > 0)
+                            {
+                                dto.hz = static_cast<uint32_t>(d.refreshRateHz);
+                            }
                             break;
                         }
                     }
@@ -1308,9 +1311,9 @@ namespace
                     && dto.stableId.rfind("phys:", 0) == 0)
                 {
                     stableKeyW = Util::Utf8ToWide(dto.stableId.substr(5));
-                    if (auto it = sysDispByKey.find(stableKeyW); it != sysDispByKey.end())
+                    if (auto it = sysDispByKey.find(stableKeyW); it != sysDispByKey.end() && it->second->refreshRateHz > 0)
                     {
-                        dto.hz = static_cast<uint32_t>((std::max)(0, it->second->refreshRateHz));
+                        dto.hz = static_cast<uint32_t>(it->second->refreshRateHz);
                     }
                 }
 
@@ -1632,7 +1635,7 @@ namespace
                     placements.push_back(std::move(p));
                 }
             }
-            auto topologyDto = BuildTopologyDto(*state);
+            auto topologyDto = BuildTopologyDto(*state, snapshot);
             outArrangement = arrangementCtrl_.SyncFromHost(
                 placements,
                 state->IsLocalSeamWarpEnabled(),
@@ -4307,7 +4310,7 @@ namespace
             return allocated;
         }
 
-        TopologyStateDto BuildTopologyDto(AppState& app)
+        TopologyStateDto BuildTopologyDto(AppState& app, TrayProtocol::Snapshot const& snapshot)
         {
             auto const resolved = app.BuildResolvedPhysicalTopology();
             app.PruneStaleUndoMergeGroupId(resolved);
@@ -4315,6 +4318,76 @@ namespace
             TopologyStateDto out{};
             out.suspectCount = resolved.suspectCount;
             out.undoMergeId = 0u;
+
+            auto asciiKeyMatches = [](std::string_view fullKey, std::string_view slotKey) -> bool {
+                constexpr size_t kTruncatedSlotKeyLen = 95u;
+                std::string_view lhs = fullKey;
+                if (slotKey.size() == kTruncatedSlotKeyLen && fullKey.size() > kTruncatedSlotKeyLen)
+                {
+                    lhs = fullKey.substr(0, kTruncatedSlotKeyLen);
+                }
+                if (lhs.size() != slotKey.size()) return false;
+                for (size_t idx = 0; idx < lhs.size(); ++idx)
+                {
+                    char ca = lhs[idx];
+                    char cb = slotKey[idx];
+                    if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+                    if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
+                    if (ca != cb) return false;
+                }
+                return true;
+            };
+            auto const& boundDisplays = gpuiBridge_.Displays();
+            auto resolveDisplayKey = [&](PhysicalTopology::ResolvedPhysicalMonitor const& mon) -> uint32_t {
+                if (mon.localDisplayKey.empty())
+                {
+                    return 0u;
+                }
+                for (auto const& d : boundDisplays)
+                {
+                    if (d.key == 0u) continue;
+                    if (mon.builtin)
+                    {
+                        if (d.dto.builtin)
+                        {
+                            return d.key;
+                        }
+                        continue;
+                    }
+                    if (d.dto.builtin) continue;
+                    if (d.dto.detail.kind == "virtual" || d.dto.detail.kind == "offline") continue;
+
+                    if (d.dto.slotIndex >= 0 && d.dto.slotIndex < snapshot.monitorCount)
+                    {
+                        std::string const slotKey = Util::WideToUtf8(snapshot.monitors[d.dto.slotIndex].stableKey);
+                        if (!slotKey.empty() && asciiKeyMatches(mon.localDisplayKey, slotKey))
+                        {
+                            return d.key;
+                        }
+                    }
+                    if (d.dto.stableId.rfind("phys:", 0) == 0)
+                    {
+                        std::string_view const physKey = std::string_view(d.dto.stableId).substr(5);
+                        if (!physKey.empty() && asciiKeyMatches(mon.localDisplayKey, physKey))
+                        {
+                            return d.key;
+                        }
+                    }
+                    else if (d.dto.stableId.rfind("slot:", 0) != 0)
+                    {
+                        size_t const colonPos = d.dto.stableId.find(':');
+                        if (colonPos != std::string::npos && colonPos + 1 < d.dto.stableId.size())
+                        {
+                            std::string_view const afterColon = std::string_view(d.dto.stableId).substr(colonPos + 1);
+                            if (!afterColon.empty() && asciiKeyMatches(mon.localDisplayKey, afterColon))
+                            {
+                                return d.key;
+                            }
+                        }
+                    }
+                }
+                return 0u;
+            };
 
             std::unordered_map<uint32_t, std::string> monKeyById;
             std::unordered_map<uint32_t, TopoPortRef> portRefById;
@@ -4351,6 +4424,11 @@ namespace
                 md.needsActiveChoice = m.needsActiveChoice;
                 md.suspectGroup = m.suspectGroup;
                 md.suspectHint = m.suspectHint;
+                md.hz = m.hz;
+                md.displayKey = resolveDisplayKey(m);
+                md.off = m.off;
+                md.offline = m.offline;
+                md.activeOnLocal = m.activeOnLocal;
 
                 size_t const portCount = (std::min)(m.ports.size(), kMaxTopologyPortsPerMonitor);
                 md.ports.reserve(portCount);

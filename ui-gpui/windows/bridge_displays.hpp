@@ -280,6 +280,7 @@ inline std::optional<SnapshotBuildInput> BuildFromTraySnapshot(
                 {
                     dto.width = static_cast<uint32_t>((std::max)(0L, pd.bounds.right - pd.bounds.left));
                     dto.height = static_cast<uint32_t>((std::max)(0L, pd.bounds.bottom - pd.bounds.top));
+                    dto.hz = pd.refreshRateHz > 0 ? static_cast<uint32_t>(pd.refreshRateHz) : dto.hz;
                     dto.mmW = static_cast<uint32_t>((std::max)(0, static_cast<int>(pd.orientedWidthMm)));
                     dto.mmH = static_cast<uint32_t>((std::max)(0, static_cast<int>(pd.orientedHeightMm)));
                     dto.detail.main = pd.isPrimary;
@@ -354,6 +355,10 @@ inline std::optional<SnapshotBuildInput> BuildFromTraySnapshot(
             {
                 dto.width = static_cast<uint32_t>((std::max)(0L, pd.bounds.right - pd.bounds.left));
                 dto.height = static_cast<uint32_t>((std::max)(0L, pd.bounds.bottom - pd.bounds.top));
+                if (pd.refreshRateHz > 0 && dto.hz == 0u)
+                {
+                    dto.hz = static_cast<uint32_t>(pd.refreshRateHz);
+                }
                 dto.mmW = static_cast<uint32_t>((std::max)(0, static_cast<int>(pd.orientedWidthMm)));
                 dto.mmH = static_cast<uint32_t>((std::max)(0, static_cast<int>(pd.orientedHeightMm)));
                 dto.detail.main = pd.isPrimary;
@@ -494,6 +499,7 @@ inline std::optional<SnapshotBuildInput> BuildFromTraySnapshot(
         }
         dto.width = static_cast<uint32_t>((std::max)(0L, pd.bounds.right - pd.bounds.left));
         dto.height = static_cast<uint32_t>((std::max)(0L, pd.bounds.bottom - pd.bounds.top));
+        dto.hz = pd.refreshRateHz > 0 ? static_cast<uint32_t>(pd.refreshRateHz) : dto.hz;
         dto.mmW = static_cast<uint32_t>((std::max)(0, static_cast<int>(pd.orientedWidthMm)));
         dto.mmH = static_cast<uint32_t>((std::max)(0, static_cast<int>(pd.orientedHeightMm)));
         dto.light = -1;
@@ -922,7 +928,7 @@ private:
                 if (target->dto.light < 0) return { "denied", reqId };
                 return { backend.SetBuiltinBrightness(static_cast<int>(cmd.value)) ? "ok" : "denied", reqId };
             }
-            if (!target->dto.online || target->dto.off)
+            if (!target->dto.online || (!target->dto.detail.smart && target->dto.off) || target->dto.slotIndex < 0)
             {
                 return { "denied", reqId };
             }

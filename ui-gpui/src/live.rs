@@ -69,10 +69,12 @@ pub enum Op {
     Select(u32),
     Options(u32, Option<u32>),
     Setting(u32, &'static str, u32),
+    #[allow(dead_code)]
     Host(usize),
     Light(u32, u32),
     Power(u32, bool),
     Input(u32, u32),
+    QuickInput(u32, u32),
     All,
     Refresh,
     Confirm,
@@ -406,7 +408,7 @@ impl State {
                 return;
             }
             Op::Light(k, v) => (k, "light", v.clamp(1, 100)),
-            Op::Input(k, v) => (k, "input", v),
+            Op::Input(k, v) | Op::QuickInput(k, v) => (k, "input", v),
             Op::Power(k, on) => (k, "power", u32::from(on)),
             Op::Refresh => (0, "refresh", 0),
             Op::All => (0, "all", 0),
@@ -456,7 +458,10 @@ impl State {
                 self.error = "请保留至少一块开启的屏幕";
                 return None;
             }
-            if !confirmed && (kind == "input" || (kind == "power" && value == 0)) {
+            if !confirmed
+                && ((kind == "input" && !matches!(op, Op::QuickInput(..)))
+                    || (kind == "power" && value == 0))
+            {
                 self.confirm = Some(op);
                 return None;
             }
@@ -487,6 +492,15 @@ pub fn command(op: Op, callback: Event, cx: &mut AsyncApp, m: &mut model::Model)
     })
 }
 impl State {
+    fn status_label(&self) -> &'static str {
+        if self.pending.values().any(|r| r.op == "input") {
+            "正在切换信号源…"
+        } else if self.snapshot.overflow {
+            "仅显示前 16 块屏幕"
+        } else {
+            self.error
+        }
+    }
     fn rebuild_target(&self) -> Option<u32> {
         self.snapshot
             .displays
@@ -543,6 +557,342 @@ const SLIDERS: [&str; 16] = [
     "live0", "live1", "live2", "live3", "live4", "live5", "live6", "live7", "live8", "live9",
     "live10", "live11", "live12", "live13", "live14", "live15",
 ];
+fn format_topo_subtitle(
+    mon: &topology::TopoMonitor,
+    topo: &topology::Topology,
+    local_screen: Option<&Screen>,
+) -> String {
+    if mon.offline {
+        return "未连接".to_owned();
+    }
+    if mon.off {
+        let wired: Vec<_> = topology::detected_ports(mon)
+            .into_iter()
+            .filter(|p| p.host >= 0)
+            .collect();
+        let last = wired
+            .iter()
+            .copied()
+            .find(|p| p.active)
+            .or_else(|| {
+                wired.iter().copied().find(|p| {
+                    topo.hosts
+                        .iter()
+                        .any(|h| h.local && h.id as i32 == p.host)
+                })
+            })
+            .or_else(|| (wired.len() == 1).then(|| wired[0]));
+        if let Some(p) = last
+            && let Some(host) = topology::host_name_for(&topo.hosts, p.host)
+            && !p.label.is_empty()
+        {
+            return format!("已软关闭 · {host} · {}", p.label);
+        }
+        return "已软关闭".to_owned();
+    }
+    if mon.px_w > 0 && mon.px_h > 0 {
+        let hz = if mon.hz > 0 {
+            mon.hz
+        } else {
+            local_screen.map_or(0, |s| s.hz)
+        };
+        return if hz > 0 {
+            format!("{} × {} · {} Hz", mon.px_w, mon.px_h, hz)
+        } else {
+            format!("{} × {}", mon.px_w, mon.px_h)
+        };
+    }
+    if let Some(s) = local_screen
+        && s.has_mode()
+    {
+        return s.spec();
+    }
+    "分辨率未知".to_owned()
+}
+
+fn resolve_topo_power(mon: &topology::TopoMonitor, local_screen: Option<&Screen>) -> panel::V27Power {
+    if mon.offline {
+        return panel::V27Power::Redetect(Device(Op::Refresh));
+    }
+    if mon.off {
+        let action = (mon.display_key > 0).then_some(Device(Op::Power(mon.display_key, true)));
+        return panel::V27Power::Wake(action);
+    }
+    if mon.display_key > 0 && mon.active_on_local
+        && let Some(s) = local_screen
+    {
+        return if s.can_off {
+            panel::V27Power::Off(Device(Op::Power(mon.display_key, false)))
+        } else {
+            panel::V27Power::Protected(Device(Op::Power(mon.display_key, false)))
+        };
+    }
+    panel::V27Power::RemoteOnly
+}
+
+fn resolve_topo_routes(
+    mon: &topology::TopoMonitor,
+    topo: &topology::Topology,
+    local_screen: Option<&Screen>,
+    pending_input: Option<u32>,
+) -> panel::V27Routes {
+    if mon.builtin {
+        return panel::V27Routes::Hidden;
+    }
+    let wired: Vec<&topology::TopoPort> = topology::detected_ports(mon)
+        .into_iter()
+        .filter(|p| p.host >= 0)
+        .collect();
+    if wired.len() > 1 {
+        let items = wired
+            .into_iter()
+            .map(|p| panel::V27Route {
+                id: format!("route-topo-{}-{}", mon.id, p.id),
+                host: topology::host_name_for(&topo.hosts, p.host)
+                    .unwrap_or("")
+                    .to_owned(),
+                label: p.label.clone(),
+                active: p.active,
+                action: (!p.active || mon.needs_active_choice)
+                    .then_some(Device(Op::Setting(p.id, "layout.topo.activate", 1))),
+            })
+            .collect();
+        return panel::V27Routes::Switch(items);
+    }
+    if !mon.merged
+        && wired.len() <= 1
+        && let Some(s) = local_screen
+        && s.ports.len() > 1
+    {
+        let items = s
+            .ports
+            .iter()
+            .map(|p| {
+                let active = pending_input.unwrap_or(s.input) == p.code;
+                let host = if p.host >= 0 {
+                    topology::host_name_for(&topo.hosts, p.host)
+                        .or_else(|| model::HOSTS.get(p.host as usize).copied())
+                        .unwrap_or("")
+                        .to_owned()
+                } else {
+                    String::new()
+                };
+                panel::V27Route {
+                    id: format!("route-local-{}-{}", s.key, p.code),
+                    host,
+                    label: p.label.clone(),
+                    active,
+                    action: (!active && pending_input.is_none() && s.writable)
+                        .then_some(Device(Op::QuickInput(s.key, p.code))),
+                }
+            })
+            .collect();
+        return panel::V27Routes::Switch(items);
+    }
+    if wired.is_empty() {
+        panel::V27Routes::Unavailable
+    } else {
+        panel::V27Routes::Hidden
+    }
+}
+
+fn resolve_topo_brightness(
+    l: &State,
+    mon: &topology::TopoMonitor,
+    local_screen: Option<&Screen>,
+    enabled: bool,
+) -> panel::V27Brightness {
+    if !enabled {
+        return panel::V27Brightness::Hidden;
+    }
+    if mon.display_key > 0
+        && let Some(s) = local_screen
+    {
+        let light = l.light(s);
+        if light >= 0 && (mon.active_on_local || s.detail.smart) {
+            return panel::V27Brightness::Available {
+                slider_id: format!("lum-{}", mon.id),
+                value: light as u32,
+                target: panel::V27LightTarget::Live(mon.display_key),
+            };
+        }
+    }
+    panel::V27Brightness::Unavailable
+}
+
+fn build_topo_v27_card(
+    l: &State,
+    topo: &topology::Topology,
+    mon: &topology::TopoMonitor,
+    power_enabled: bool,
+    light_enabled: bool,
+) -> panel::V27Card {
+    let local_screen = (mon.display_key > 0)
+        .then(|| l.screen(mon.display_key))
+        .flatten();
+    let pending_input = local_screen.and_then(|s| {
+        l.pending
+            .get(&s.key)
+            .filter(|r| r.op == "input")
+            .map(|r| r.value)
+    });
+    let shape = if mon.builtin {
+        panel::V27Shape::Book
+    } else if mon.portrait {
+        panel::V27Shape::Vertical
+    } else {
+        panel::V27Shape::Wide
+    };
+    let builtin_host = mon.builtin.then(|| {
+        mon.ports
+            .iter()
+            .find(|p| p.host >= 0)
+            .and_then(|p| topology::host_name_for(&topo.hosts, p.host))
+            .or_else(|| topo.hosts.iter().find(|h| h.local).map(|h| h.name.as_str()))
+            .unwrap_or(model::HOSTS[LOCAL])
+            .to_owned()
+    });
+    panel::V27Card {
+        id: format!("topo-{}", mon.id),
+        name: topology::display_monitor_name(&topo.monitors, mon),
+        shape,
+        builtin_host,
+        subtitle: format_topo_subtitle(mon, topo, local_screen),
+        asleep: mon.off || mon.offline,
+        power: power_enabled.then(|| resolve_topo_power(mon, local_screen)),
+        routes: resolve_topo_routes(mon, topo, local_screen, pending_input),
+        brightness: resolve_topo_brightness(l, mon, local_screen, light_enabled),
+    }
+}
+
+fn build_fallback_v27_card(
+    l: &State,
+    s: &Screen,
+    power_enabled: bool,
+    light_enabled: bool,
+) -> panel::V27Card {
+    let pending_input = l
+        .pending
+        .get(&s.key)
+        .filter(|r| r.op == "input")
+        .map(|r| r.value);
+    let shape = if s.builtin {
+        panel::V27Shape::Book
+    } else if s.has_mode() && s.height > s.width {
+        panel::V27Shape::Vertical
+    } else {
+        panel::V27Shape::Wide
+    };
+    let subtitle = if s.off {
+        if let Some(p) = s.ports.iter().find(|p| p.code == s.input)
+            && p.host >= 0
+            && let Some(host) = model::HOSTS.get(p.host as usize)
+            && !p.label.is_empty()
+        {
+            format!("已软关闭 · {host} · {}", p.label)
+        } else {
+            "已软关闭".to_owned()
+        }
+    } else if s.has_mode() {
+        s.spec()
+    } else {
+        "分辨率未知".to_owned()
+    };
+    let power = power_enabled.then(|| {
+        if s.off {
+            panel::V27Power::Wake(Some(Device(Op::Power(s.key, true))))
+        } else if s.can_off {
+            panel::V27Power::Off(Device(Op::Power(s.key, false)))
+        } else {
+            panel::V27Power::Protected(Device(Op::Power(s.key, false)))
+        }
+    });
+    let routes = if s.builtin {
+        panel::V27Routes::Hidden
+    } else if s.ports.len() > 1 {
+        let items = s
+            .ports
+            .iter()
+            .map(|p| {
+                let active = pending_input.unwrap_or(s.input) == p.code;
+                let host = if p.host >= 0 {
+                    model::HOSTS
+                        .get(p.host as usize)
+                        .copied()
+                        .unwrap_or("")
+                        .to_owned()
+                } else {
+                    String::new()
+                };
+                panel::V27Route {
+                    id: format!("route-fb-{}-{}", s.key, p.code),
+                    host,
+                    label: p.label.clone(),
+                    active,
+                    action: (!active && pending_input.is_none() && s.writable)
+                        .then_some(Device(Op::QuickInput(s.key, p.code))),
+                }
+            })
+            .collect();
+        panel::V27Routes::Switch(items)
+    } else if s.ports.is_empty() {
+        panel::V27Routes::Unavailable
+    } else {
+        panel::V27Routes::Hidden
+    };
+    let brightness = if !light_enabled {
+        panel::V27Brightness::Hidden
+    } else {
+        let light = l.light(s);
+        if light >= 0 {
+            panel::V27Brightness::Available {
+                slider_id: format!("lum-fb-{}", s.key),
+                value: light as u32,
+                target: panel::V27LightTarget::Live(s.key),
+            }
+        } else {
+            panel::V27Brightness::Unavailable
+        }
+    };
+    panel::V27Card {
+        id: format!("fb-{}", s.key),
+        name: s.name.clone(),
+        shape,
+        builtin_host: s.builtin.then(|| model::HOSTS[LOCAL].to_owned()),
+        subtitle,
+        asleep: s.off,
+        power,
+        routes,
+        brightness,
+    }
+}
+
+pub(crate) fn build_live_v27_cards(
+    l: &State,
+    power_enabled: bool,
+    light_enabled: bool,
+) -> Vec<panel::V27Card> {
+    if let Some(topo) = l
+        .snapshot
+        .layout
+        .as_ref()
+        .and_then(|lo| lo.topology.as_ref())
+        .filter(|t| !t.monitors.is_empty())
+    {
+        return topo
+            .monitors
+            .iter()
+            .map(|mon| build_topo_v27_card(l, topo, mon, power_enabled, light_enabled))
+            .collect();
+    }
+    l.snapshot
+        .displays
+        .iter()
+        .filter(|s| s.physical())
+        .map(|s| build_fallback_v27_card(l, s, power_enabled, light_enabled))
+        .collect()
+}
+
 impl Kit {
     fn live_image(&self, s: &Screen, index: usize, w: f32) -> Div {
         let mut skin = self.m.screens[if s.builtin { 4 } else { index % 3 }];
@@ -654,143 +1004,29 @@ impl Kit {
         }
     }
     fn live_status(&self, l: &State) -> Div {
-        let label = if l.pending.values().any(|r| r.op == "input") {
-            "正在切换信号源…"
-        } else if l.snapshot.overflow {
-            "仅显示前 16 块屏幕"
-        } else {
-            l.error
-        };
+        let label = l.status_label();
         col().when(!label.is_empty(), |d| {
             d.child(txt(label, 12.).text_center().text_color(self.sub))
         })
     }
     pub fn live_panel(&self, l: &State) -> Div {
-        let screens: Vec<_> = l.snapshot.attached_screens(l.remote).collect();
-        let Some(s) = screens
-            .iter()
-            .copied()
-            .find(|s| s.key == l.selected)
-            .or_else(|| screens.first().copied())
-        else {
+        let cards = build_live_v27_cards(l, self.m.enabled(2), self.m.enabled(0));
+        if cards.is_empty() {
             return self
                 .card()
+                .rounded(ui(22.))
                 .p(ui(20.))
                 .gap(ui(12.))
                 .child(bold("暂无可用显示器", 15.))
                 .child(self.btn("rescan", Device(Op::Refresh), "reset", "刷新", false));
-        };
-        let top = self.track().h(ui(42.)).children((0..2).map(|h| {
-            self.segment(
-                "hosts",
-                &format!("host{h}"),
-                Device(Op::Host(h)),
-                (h != LOCAL) == l.remote,
-            )
-            .child(self.logo(h, 32.).text_color(if (h != LOCAL) == l.remote {
-                self.ink
-            } else {
-                self.sub
-            }))
-            .when(
-                h != LOCAL && !l.snapshot.displays.iter().any(|x| x.attached(true)),
-                |d| d.opacity(0.45).cursor_default(),
-            )
-        }));
-        let thumbs = row()
-            .id("live-thumbs")
-            .w_full()
-            .overflow_x_scroll()
-            .h(ui(78.))
-            .gap(ui(8.))
-            .when(screens.len() <= 4, |d| d.justify_center())
-            .children(screens.iter().copied().filter(|x| x.key != s.key).map(|x| {
-                act(&format!("thumb{}", x.key), Device(Op::Select(x.key)))
-                    .w(ui(102.))
-                    .flex_none()
-                    .flex_col()
-                    .gap(ui(2.))
-                    .child(self.display_mark(x.builtin, x.off))
-                    .child(bold(x.name.clone(), 12.).max_w(ui(100.)).truncate())
-                    .child(
-                        txt(
-                            if x.builtin {
-                                model::HOSTS[LOCAL].into()
-                            } else {
-                                x.ports
-                                    .iter()
-                                    .find(|p| {
-                                        p.host
-                                            == if l.remote {
-                                                1 - LOCAL as i32
-                                            } else {
-                                                LOCAL as i32
-                                            }
-                                    })
-                                    .or_else(|| x.ports.iter().find(|p| p.code == x.input))
-                                    .map_or_else(|| x.channel.clone(), |p| p.label.clone())
-                            },
-                            11.,
-                        )
-                        .max_w(ui(102.))
-                        .truncate()
-                        .text_color(self.sub),
-                    )
-            }));
-        let body = self
-            .card()
-            .min_h(ui(338.))
-            .p(ui(12.))
-            .justify_between()
-            .child(top)
-            .when(screens.len() > 1, |d| d.child(thumbs))
-            .child(
-                col()
-                    .items_center()
-                    .gap(ui(2.))
-                    .child(self.live_image(s, 0, 122.))
-                    .child(
-                        bold(s.name.clone(), 15.)
-                            .mt(ui(4.))
-                            .max_w(ui(310.))
-                            .truncate(),
-                    )
-                    .child(txt(s.spec(), 12.).text_color(self.sub)),
-            )
-            .child(self.live_ports(l, s, true));
+        }
+        let status = l.status_label();
         col()
-            .gap(ui(10.))
-            .child(body)
-            .when(self.m.enabled(0), |d| {
-                d.child(
-                    self.card()
-                        .h(ui(81.))
-                        .px(ui(18.))
-                        .justify_center()
-                        .child(self.live_meter(l, s, 0, true)),
-                )
+            .gap(ui(9.))
+            .children(cards.iter().map(|c| self.v27_card(c)))
+            .when(!status.is_empty(), |d| {
+                d.child(txt(status, 12.).text_center().text_color(self.sub))
             })
-            .when(self.m.enabled(2), |d| {
-                d.child(
-                    self.btn(
-                        "power",
-                        Device(Op::Power(s.key, s.off)),
-                        "power",
-                        s.power(),
-                        false,
-                    )
-                    .h(ui(42.))
-                    .bg(self.face),
-                )
-            })
-            .when(l.snapshot.layout.is_some(), |d| {
-                d.child(self.pill(
-                    "校准屏幕",
-                    Device(Op::Setting(0, "layout.start", 0)),
-                    "layout",
-                ))
-            })
-            .child(self.live_status(l))
     }
     pub fn live_overview(&self, l: &State) -> Div {
         let screens: Vec<_> = l.snapshot.attached_screens(false).collect();
@@ -1049,10 +1285,17 @@ impl Kit {
 }
 pub fn confirm(k: &Kit) -> Option<Div> {
     with(|s| {
+        if let Some(Op::Power(id, false)) = s.confirm {
+            let d = s.screen(id)?;
+            return Some(k.v27_soft_off_modal(
+                &d.name,
+                Device(Op::Confirm),
+                Device(Op::Cancel),
+            ));
+        }
         let (key, action) = match s.confirm? {
             Op::Setting(id, "swap", _) => (id, "互换物理屏幕对应关系".into()),
             Op::Setting(id, "rebuild", _) => (id, "重建显示拓扑".into()),
-            Op::Power(id, false) => (id, "软关闭屏幕".to_string()),
             Op::Input(id, v) => (
                 id,
                 format!(
@@ -1463,5 +1706,366 @@ mod tests {
         assert_eq!(topo.monitors[0].suspect_group, 1);
         assert_eq!(topo.monitors[0].ports[0].can_activate, true);
         assert_eq!(topo.hosts.len(), 2);
+    }
+
+    fn v27_topo_port(id: u32, host: i32, label: &str, active: bool) -> super::topology::TopoPort {
+        super::topology::TopoPort {
+            id,
+            label: label.to_owned(),
+            kind: "dp".to_owned(),
+            host,
+            confirmed: true,
+            active,
+            detected: true,
+            can_activate: true,
+        }
+    }
+
+    fn v27_topo_monitor(id: u32, name: &str) -> super::topology::TopoMonitor {
+        super::topology::TopoMonitor {
+            id,
+            name: name.to_owned(),
+            pnp: "XMI27B3".to_owned(),
+            week: 19,
+            year: 2025,
+            mm_w: 597,
+            mm_h: 336,
+            px_w: 3840,
+            px_h: 2160,
+            portrait: false,
+            builtin: false,
+            merged: false,
+            needs_active_choice: false,
+            suspect_group: 0,
+            suspect_hint: String::new(),
+            hz: 144,
+            display_key: id,
+            off: false,
+            offline: false,
+            active_on_local: true,
+            ports: vec![],
+        }
+    }
+
+    fn v27_hosts() -> Vec<super::topology::TopoHost> {
+        vec![
+            super::topology::TopoHost {
+                id: 0,
+                name: "Windows".to_owned(),
+                local: false,
+                online: true,
+            },
+            super::topology::TopoHost {
+                id: 1,
+                name: "Mac".to_owned(),
+                local: true,
+                online: true,
+            },
+        ]
+    }
+
+    #[test]
+    fn v27_subtitle_formatting_covers_hz_fallback_soft_off_and_offline() {
+        let mut s = snapshot(1);
+        s.displays[0].width = 2560;
+        s.displays[0].height = 1440;
+        s.displays[0].hz = 165;
+        let local = &s.displays[0];
+        let topo = super::topology::Topology {
+            monitors: vec![],
+            hosts: v27_hosts(),
+            suspect_count: 0,
+            undo_merge_id: 0,
+        };
+
+        let mut mon = v27_topo_monitor(1, "Mi Monitor");
+        mon.px_w = 2880;
+        mon.px_h = 5120;
+        mon.hz = 120;
+        assert_eq!(
+            super::format_topo_subtitle(&mon, &topo, Some(local)),
+            "2880 × 5120 · 120 Hz"
+        );
+
+        // hz == 0 and no local_screen => omit Hz
+        mon.px_w = 3840;
+        mon.px_h = 2160;
+        mon.hz = 0;
+        assert_eq!(super::format_topo_subtitle(&mon, &topo, None), "3840 × 2160");
+
+        // Missing topology pixels => fallback to local_screen.spec()
+        mon.px_w = 0;
+        mon.px_h = 0;
+        assert_eq!(
+            super::format_topo_subtitle(&mon, &topo, Some(local)),
+            "2560 × 1440 · 165 Hz"
+        );
+        assert_eq!(super::format_topo_subtitle(&mon, &topo, None), "分辨率未知");
+
+        // Soft-off without and with active port
+        mon.off = true;
+        assert_eq!(super::format_topo_subtitle(&mon, &topo, Some(local)), "已软关闭");
+        mon.ports = vec![v27_topo_port(101, 1, "USB-C", true)];
+        assert_eq!(
+            super::format_topo_subtitle(&mon, &topo, Some(local)),
+            "已软关闭 · Mac · USB-C"
+        );
+
+        // Offline takes precedence
+        mon.offline = true;
+        assert_eq!(super::format_topo_subtitle(&mon, &topo, Some(local)), "未连接");
+    }
+
+    #[test]
+    fn v27_power_state_machine_handles_local_protected_remote_soft_off_and_offline() {
+        use crate::model::Action::Device;
+        use crate::panel::V27Power;
+
+        let mut s = snapshot(2);
+        s.displays[0].can_off = true;
+        s.displays[1].can_off = false;
+
+        let mut mon = v27_topo_monitor(1, "Mi Monitor");
+        mon.display_key = 1;
+        mon.active_on_local = true;
+        assert_eq!(
+            super::resolve_topo_power(&mon, Some(&s.displays[0])),
+            V27Power::Off(Device(super::Op::Power(1, false)))
+        );
+
+        mon.display_key = 2;
+        assert_eq!(
+            super::resolve_topo_power(&mon, Some(&s.displays[1])),
+            V27Power::Protected(Device(super::Op::Power(2, false)))
+        );
+
+        // Remote-only: active_on_local == false or display_key == 0
+        mon.active_on_local = false;
+        assert_eq!(
+            super::resolve_topo_power(&mon, Some(&s.displays[0])),
+            V27Power::RemoteOnly
+        );
+        mon.active_on_local = true;
+        mon.display_key = 0;
+        assert_eq!(super::resolve_topo_power(&mon, None), V27Power::RemoteOnly);
+
+        // Soft-off => 1-click wake (or disabled if display_key == 0)
+        mon.off = true;
+        assert_eq!(super::resolve_topo_power(&mon, None), V27Power::Wake(None));
+        mon.display_key = 1;
+        assert_eq!(
+            super::resolve_topo_power(&mon, Some(&s.displays[0])),
+            V27Power::Wake(Some(Device(super::Op::Power(1, true))))
+        );
+
+        // Offline => re-detect
+        mon.offline = true;
+        assert_eq!(
+            super::resolve_topo_power(&mon, Some(&s.displays[0])),
+            V27Power::Redetect(Device(super::Op::Refresh))
+        );
+    }
+
+    #[test]
+    fn v27_routes_brightness_hints_and_unique_slider_ids() {
+        use crate::model::Action::Device;
+        use crate::panel::{V27Brightness, V27LightTarget, V27Routes, V27Shape, v27_body_hint};
+
+        let mut snap = snapshot(4);
+        snap.displays[0].light = 72;
+        snap.displays[1].light = 48;
+        snap.displays[1].detail.smart = true;
+        snap.displays[2].light = 60;
+        snap.displays[2].builtin = true;
+        snap.displays[3].light = -1; // brightness unavailable
+
+        let mut mon1 = v27_topo_monitor(10, "Mi Monitor");
+        mon1.portrait = true;
+        mon1.display_key = 1;
+        mon1.merged = true;
+        mon1.ports = vec![
+            v27_topo_port(101, 1, "USB-C", true),
+            v27_topo_port(102, 0, "DP 1", false),
+        ];
+
+        // Remote-displayed smart monitor still exposes brightness
+        let mut mon2 = v27_topo_monitor(20, "Mi Monitor");
+        mon2.display_key = 2;
+        mon2.active_on_local = false;
+        mon2.merged = true;
+        mon2.ports = vec![
+            v27_topo_port(201, 1, "HDMI 1", false),
+            v27_topo_port(202, 0, "DP 1", true),
+        ];
+
+        // Builtin monitor hides routes and shows trailing host badge
+        let mut mon3 = v27_topo_monitor(30, "内置显示器");
+        mon3.builtin = true;
+        mon3.display_key = 3;
+        mon3.ports = vec![v27_topo_port(301, 1, "内置", true)];
+
+        // External with 0 ports & unavailable brightness => combined hint
+        let mut mon4 = v27_topo_monitor(40, "Limited");
+        mon4.display_key = 4;
+        mon4.ports = vec![];
+
+        let topo = super::topology::Topology {
+            monitors: vec![mon1, mon2, mon3, mon4],
+            hosts: v27_hosts(),
+            suspect_count: 0,
+            undo_merge_id: 0,
+        };
+        let mut state = State::default();
+        state.apply(snap);
+
+        let cards: Vec<_> = topo
+            .monitors
+            .iter()
+            .map(|m| super::build_topo_v27_card(&state, &topo, m, true, true))
+            .collect();
+
+        // Deduplicated names
+        assert_eq!(cards[0].name, "Mi Monitor (1)");
+        assert_eq!(cards[0].shape, V27Shape::Vertical);
+        assert_eq!(cards[1].name, "Mi Monitor (2)");
+        assert_eq!(cards[1].shape, V27Shape::Wide);
+        assert_eq!(cards[2].name, "内置显示器");
+        assert_eq!(cards[2].shape, V27Shape::Book);
+        assert_eq!(cards[2].builtin_host.as_deref(), Some("Mac"));
+        assert_eq!(cards[2].routes, V27Routes::Hidden);
+
+        // Topology port single-click dispatches layout.topo.activate
+        match &cards[0].routes {
+            V27Routes::Switch(routes) => {
+                assert_eq!(routes.len(), 2);
+                assert!(routes[0].active);
+                assert_eq!(routes[0].action, None);
+                assert!(!routes[1].active);
+                assert_eq!(
+                    routes[1].action,
+                    Some(Device(super::Op::Setting(102, "layout.topo.activate", 1)))
+                );
+            }
+            other => panic!("expected switch routes, got {other:?}"),
+        }
+
+        // Unique lum-{mon.id} slider IDs and smart remote brightness
+        assert_eq!(
+            cards[0].brightness,
+            V27Brightness::Available {
+                slider_id: "lum-10".to_owned(),
+                value: 72,
+                target: V27LightTarget::Live(1),
+            }
+        );
+        assert_eq!(
+            cards[1].brightness,
+            V27Brightness::Available {
+                slider_id: "lum-20".to_owned(),
+                value: 48,
+                target: V27LightTarget::Live(2),
+            }
+        );
+        assert_eq!(
+            cards[2].brightness,
+            V27Brightness::Available {
+                slider_id: "lum-30".to_owned(),
+                value: 60,
+                target: V27LightTarget::Live(3),
+            }
+        );
+
+        // Combined hint when ports empty and brightness unavailable
+        assert_eq!(cards[3].routes, V27Routes::Unavailable);
+        assert_eq!(cards[3].brightness, V27Brightness::Unavailable);
+        assert_eq!(
+            v27_body_hint(&cards[3].routes, &cards[3].brightness),
+            Some("无可切换信号源 · 亮度暂不可用")
+        );
+    }
+
+    #[test]
+    fn quick_input_and_wake_bypass_confirm_while_soft_off_and_input_require_confirm() {
+        let mut state = State::default();
+        let mut snap = snapshot(2);
+        snap.displays[0].can_off = true;
+        snap.displays[0].writable = true;
+        snap.displays[0].ports = vec![
+            super::Port {
+                code: 15,
+                label: "DP 1".into(),
+                host: 0,
+            },
+            super::Port {
+                code: 17,
+                label: "HDMI 1".into(),
+                host: 1,
+            },
+        ];
+        state.apply(snap);
+
+        // QuickInput bypasses confirmation immediately
+        let quick = state.resolve_device_request(
+            1,
+            "input",
+            17,
+            super::Op::QuickInput(1, 17),
+            false,
+        );
+        assert!(quick.is_some());
+        assert_eq!(quick.unwrap().op, "input");
+        assert!(state.confirm.is_none());
+        state.pending.clear();
+
+        // Standard Op::Input still requires confirmation
+        assert!(
+            state
+                .resolve_device_request(1, "input", 15, super::Op::Input(1, 15), false)
+                .is_none()
+        );
+        assert_eq!(state.confirm, Some(super::Op::Input(1, 15)));
+        state.confirm = None;
+
+        // Soft-off Op::Power(_, false) requires confirmation
+        assert!(
+            state
+                .resolve_device_request(1, "power", 0, super::Op::Power(1, false), false)
+                .is_none()
+        );
+        assert_eq!(state.confirm, Some(super::Op::Power(1, false)));
+        state.confirm = None;
+
+        // Wake Op::Power(_, true) bypasses confirmation immediately
+        let wake = state.resolve_device_request(
+            1,
+            "power",
+            1,
+            super::Op::Power(1, true),
+            false,
+        );
+        assert!(wake.is_some());
+        assert_eq!(wake.unwrap().op, "power");
+        assert_eq!(wake.unwrap().value, 1);
+        assert!(state.confirm.is_none());
+    }
+
+    #[test]
+    fn v27_fallback_uses_physical_displays_when_topology_missing() {
+        let mut snap = snapshot(3);
+        snap.displays[0].name = "External".into();
+        snap.displays[0].width = 2160;
+        snap.displays[0].height = 3840;
+        snap.displays[1].name = "MacBook".into();
+        snap.displays[1].builtin = true;
+        snap.displays[2].detail.kind = "virtual".into();
+
+        let mut state = State::default();
+        state.apply(snap);
+        let cards = super::build_live_v27_cards(&state, true, true);
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0].name, "External");
+        assert_eq!(cards[0].shape, crate::panel::V27Shape::Vertical);
+        assert_eq!(cards[1].name, "MacBook");
+        assert_eq!(cards[1].shape, crate::panel::V27Shape::Book);
     }
 }

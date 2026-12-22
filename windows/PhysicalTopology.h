@@ -209,6 +209,11 @@ namespace PhysicalTopology
         uint32_t suspectGroup{ 0u };
         std::string suspectHint;
         std::vector<ResolvedPhysicalPort> ports;
+        uint32_t hz{ 0 };
+        std::string localDisplayKey{};
+        bool off{ false };
+        bool offline{ false };
+        bool activeOnLocal{ false };
 
         bool operator==(ResolvedPhysicalMonitor const&) const = default;
     };
@@ -836,6 +841,57 @@ namespace PhysicalTopology
                 }
             }
 
+            int repHz = (rep->descriptor.refreshRateHz > 0) ? rep->descriptor.refreshRateHz : 0;
+            if (repHz == 0)
+            {
+                for (auto const* ep : liveEps)
+                {
+                    if (ep->descriptor.refreshRateHz > 0)
+                    {
+                        repHz = ep->descriptor.refreshRateHz;
+                        break;
+                    }
+                }
+            }
+
+            Detail::LiveEndpoint const* localEp = nullptr;
+            bool anyEndpointActive = false;
+            bool hasOnlineEndpoint = false;
+            for (auto const* ep : liveEps)
+            {
+                if (ep->isLocal && localEp == nullptr)
+                {
+                    localEp = ep;
+                }
+                if (ep->descriptor.isActive)
+                {
+                    anyEndpointActive = true;
+                }
+                if (ep->isLocal || peerOnline)
+                {
+                    hasOnlineEndpoint = true;
+                }
+            }
+            bool const localSoftDisconnected = (localEp != nullptr && !localEp->descriptor.isActive);
+
+            bool activeOnLocal = false;
+            bool hasActivePort = false;
+            for (auto const& p : resolvedPorts)
+            {
+                if (p.active)
+                {
+                    hasActivePort = true;
+                    if (p.hostId.has_value() && *p.hostId == localHostId)
+                    {
+                        activeOnLocal = true;
+                    }
+                }
+            }
+            if (!hasActivePort && needsActiveChoice)
+            {
+                activeOnLocal = (localEp != nullptr && localEp->descriptor.isActive);
+            }
+
             ResolvedPhysicalMonitor mon{};
             mon.stableKey = stableKey;
             mon.groupId = groupId;
@@ -856,6 +912,11 @@ namespace PhysicalTopology
             mon.suspectGroup = 0u;
             mon.suspectHint.clear();
             mon.ports = std::move(resolvedPorts);
+            mon.hz = static_cast<uint32_t>((std::max)(0, repHz));
+            mon.localDisplayKey = (localEp != nullptr) ? localEp->descriptor.displayKey : std::string{};
+            mon.off = !anyEndpointActive && localSoftDisconnected;
+            mon.offline = !hasOnlineEndpoint;
+            mon.activeOnLocal = activeOnLocal;
             return mon;
         };
 
@@ -1138,6 +1199,19 @@ namespace PhysicalTopology
                 suspectHint = PeerProtocol::TruncateUtf8CodePointsStrict(it->second.second, 64);
             }
 
+            bool activeOnLocal = false;
+            for (auto const& p : resolvedPorts)
+            {
+                if (p.active && p.hostId.has_value() && *p.hostId == localHostId)
+                {
+                    activeOnLocal = true;
+                    break;
+                }
+            }
+            bool const anyEndpointActive = ep.descriptor.isActive;
+            bool const localSoftDisconnected = ep.isLocal && !ep.descriptor.isActive;
+            bool const hasOnlineEndpoint = ep.isLocal || peerOnline;
+
             ResolvedPhysicalMonitor mon{};
             mon.stableKey = stableKey;
             mon.groupId = std::nullopt;
@@ -1158,6 +1232,11 @@ namespace PhysicalTopology
             mon.suspectGroup = suspectGroup;
             mon.suspectHint = std::move(suspectHint);
             mon.ports = std::move(resolvedPorts);
+            mon.hz = ep.descriptor.refreshRateHz > 0 ? static_cast<uint32_t>(ep.descriptor.refreshRateHz) : 0u;
+            mon.localDisplayKey = ep.isLocal ? ep.descriptor.displayKey : std::string{};
+            mon.off = !anyEndpointActive && localSoftDisconnected;
+            mon.offline = !hasOnlineEndpoint;
+            mon.activeOnLocal = activeOnLocal;
             out.monitors.push_back(std::move(mon));
             assignedEndpoints.insert(ep.endpointKey);
         }

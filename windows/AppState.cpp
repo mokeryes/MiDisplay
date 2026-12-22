@@ -965,6 +965,7 @@ TrayProtocol::Snapshot AppState::Snapshot() const
         auto [owMm, ohMm] = EffectiveDisplaySizeMm(display);
         slot.orientedWidthMm = owMm;
         slot.orientedHeightMm = ohMm;
+        slot.refreshRateHz = display.refreshRateHz > 0 ? display.refreshRateHz : 0;
         if (auto diagIt = m_manualDiagonalInchesByKey.find(display.stableKey);
             diagIt != m_manualDiagonalInchesByKey.end())
         {
@@ -1093,6 +1094,7 @@ TrayProtocol::Snapshot AppState::Snapshot() const
                 auto [owMm, ohMm] = EffectiveDisplaySizeMm(*cached);
                 slot.orientedWidthMm = owMm;
                 slot.orientedHeightMm = ohMm;
+                slot.refreshRateHz = cached->refreshRateHz > 0 ? cached->refreshRateHz : 0;
             }
             if (auto diagIt = m_manualDiagonalInchesByKey.find(key);
                 diagIt != m_manualDiagonalInchesByKey.end())
@@ -8022,6 +8024,7 @@ PeerProtocol::PeerHostTopology AppState::BuildLocalPeerTopology() const
         d.boundsH = static_cast<double>((std::max)(1, disp.bounds.Height()));
         d.pixelWidth = disp.pixelWidth > 0 ? disp.pixelWidth : (std::max)(1, disp.bounds.Width());
         d.pixelHeight = disp.pixelHeight > 0 ? disp.pixelHeight : (std::max)(1, disp.bounds.Height());
+        d.refreshRateHz = disp.refreshRateHz > 0 ? disp.refreshRateHz : 0;
         double const ratioScale = (d.boundsW > 0.0 && d.pixelWidth > 0)
             ? (std::max)(1.0, static_cast<double>(d.pixelWidth) / d.boundsW)
             : 1.0;
@@ -8145,6 +8148,7 @@ PeerProtocol::PeerHostTopology AppState::BuildLocalPeerTopology() const
                 d.boundsH = static_cast<double>((std::max)(1, cached->bounds.Height()));
                 d.pixelWidth = cached->pixelWidth > 0 ? cached->pixelWidth : (std::max)(1, cached->bounds.Width());
                 d.pixelHeight = cached->pixelHeight > 0 ? cached->pixelHeight : (std::max)(1, cached->bounds.Height());
+                d.refreshRateHz = cached->refreshRateHz > 0 ? cached->refreshRateHz : 0;
                 d.rotationDegrees = SystemDisplay::NormalizeRotation(cached->rotationDegrees);
                 auto [owMm, ohMm] = EffectiveDisplaySizeMm(*cached);
                 d.orientedWidthMm = owMm;

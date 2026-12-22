@@ -308,6 +308,7 @@ import Combine
         : a.bounds.minX != b.bounds.minX ? a.bounds.minX < b.bounds.minX : a.id < b.id
     }
     var map = [UInt32: CGDirectDisplayID]()
+    var localDisplayKeys = [String: UInt32]()
     var rows = [Screen]()
     for d in all.prefix(16) {
       let identity = d.displayUUID ?? d.stableSettingsKey
@@ -319,6 +320,12 @@ import Combine
       }
       guard let key = handles[token] else { continue }
       map[key] = d.id
+      if localDisplayKeys[d.stableSettingsKey] == nil {
+        localDisplayKeys[d.stableSettingsKey] = key
+      }
+      if let uuid = d.displayUUID?.uppercased(), !uuid.isEmpty, localDisplayKeys[uuid] == nil {
+        localDisplayKeys[uuid] = key
+      }
       rows.append(describe(d, key: key))
     }
     let newProfiles = catalogue(rows: &rows)
@@ -336,7 +343,7 @@ import Combine
       peerHandles = peerHandles.filter { peerKeys.contains($0.key) }
     }
     let audio = audioSnapshot()
-    let layout = arrangement()
+    let layout = arrangement(localDisplayKeys: localDisplayKeys)
     if layout.active && lastLayout?.active != true {
       send(7)
       send(8)
@@ -454,11 +461,11 @@ import Combine
     newest[c.key] = c.request
     jobs[c.key]?.cancel()
     switch c.op {
-    case "light" where c.value <= 100 && !row.off && row.light >= 0:
+    case "light" where c.value <= 100 && (!row.off || smart?.online == true) && row.light >= 0:
       let v = max(1, Int(c.value))
       level = nil
       targetScreen = id
-      if state.showMonitorVolumeOsd { presentLevel(row.name, v, false, false, id) }
+      if state.showMonitorVolumeOsd && !row.off { presentLevel(row.name, v, false, false, id) }
       readback[c.key] = nil
       if row.builtin {
         state.setBuiltinDisplayBrightness(v, for: id)

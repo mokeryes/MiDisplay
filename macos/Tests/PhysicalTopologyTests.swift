@@ -38,7 +38,8 @@ private func makeTopoDisplay(
     smartMonitorId: String? = nil,
     manufactureWeek: Int? = nil,
     manufactureYear: Int? = nil,
-    transportFamily: String? = nil
+    transportFamily: String? = nil,
+    refreshRateHz: Int? = nil
 ) -> PeerDisplayDescriptor {
     PeerDisplayDescriptor(
         displayKey: key,
@@ -64,7 +65,8 @@ private func makeTopoDisplay(
         smartMonitorId: smartMonitorId,
         manufactureWeek: manufactureWeek,
         manufactureYear: manufactureYear,
-        transportFamily: transportFamily
+        transportFamily: transportFamily,
+        refreshRateHz: refreshRateHz
     )
 }
 
@@ -1218,6 +1220,237 @@ func runPhysicalTopologyTests() {
             ),
             0
         )
+    }
+
+    // 17. PeerDisplayDescriptor.refreshRateHz JSON round-trip, omission backward compatibility, and <= 0 normalization
+    test("PeerDisplayDescriptor.refreshRateHz JSON 往返、旧端省略兼容与 <=0 归一化") {
+        let withHz = makeTopoDisplay(key: "disp-hz", refreshRateHz: 160)
+        try topoExpectEqual(withHz.refreshRateHz, 160)
+        let encodedWithHz = try JSONEncoder().encode(withHz)
+        let jsonStrWithHz = String(data: encodedWithHz, encoding: .utf8) ?? ""
+        try topoExpect(jsonStrWithHz.contains("\"refreshRateHz\":160"), "encoded JSON must contain refreshRateHz when > 0")
+        let decodedWithHz = try JSONDecoder().decode(PeerDisplayDescriptor.self, from: encodedWithHz)
+        try topoExpectEqual(decodedWithHz.refreshRateHz, 160)
+        try topoExpectEqual(decodedWithHz, withHz)
+
+        // init normalization for 0 and negative values + omitted on encode
+        let zeroInit = makeTopoDisplay(key: "disp-zero", refreshRateHz: 0)
+        let negInit = makeTopoDisplay(key: "disp-neg", refreshRateHz: -144)
+        let nilInit = makeTopoDisplay(key: "disp-nil", refreshRateHz: nil)
+        try topoExpectEqual(zeroInit.refreshRateHz, nil)
+        try topoExpectEqual(negInit.refreshRateHz, nil)
+        try topoExpectEqual(nilInit.refreshRateHz, nil)
+        let encodedNil = try JSONEncoder().encode(nilInit)
+        let jsonStrNil = String(data: encodedNil, encoding: .utf8) ?? ""
+        try topoExpect(!jsonStrNil.contains("refreshRateHz"), "encoded JSON must omit refreshRateHz when nil")
+
+        // Legacy JSON without refreshRateHz key
+        let legacyJson = """
+        {"displayKey":"old-peer-1","name":"Legacy","pnpId":"DELA1B2","serialNumber":0,
+         "boundsX":0,"boundsY":0,"boundsW":1920,"boundsH":1080,"pixelWidth":1920,"pixelHeight":1080,
+         "scaleFactor":1,"rotationDegrees":0,"orientedWidthMm":597,"orientedHeightMm":336,
+         "isActive":true,"isBuiltin":false,"isPrimary":true,"isSmartMonitor":false,
+         "supportsDdcInput":false,"anchoredVcp60":0}
+        """.data(using: .utf8)!
+        let decodedLegacy = try JSONDecoder().decode(PeerDisplayDescriptor.self, from: legacyJson)
+        try topoExpectEqual(decodedLegacy.refreshRateHz, nil)
+
+        // JSON with 0 or negative refreshRateHz normalizes to nil
+        let zeroJson = """
+        {"displayKey":"zero-hz","name":"ZeroHz","refreshRateHz":0}
+        """.data(using: .utf8)!
+        let negJson = """
+        {"displayKey":"neg-hz","name":"NegHz","refreshRateHz":-60}
+        """.data(using: .utf8)!
+        try topoExpectEqual(try JSONDecoder().decode(PeerDisplayDescriptor.self, from: zeroJson).refreshRateHz, nil)
+        try topoExpectEqual(try JSONDecoder().decode(PeerDisplayDescriptor.self, from: negJson).refreshRateHz, nil)
+    }
+
+    // 18. ResolvedPhysicalMonitor panel control fields (hz, localDisplayKey, off, offline, activeOnLocal) across all 7+ states
+    test("ResolvedPhysicalMonitor 面板状态字段：覆盖全部 7 种主机/软断开/离线/待选状态与 hz 回退") {
+        // State 1 & 2: Local standalone active + Local standalone soft-off
+        let macActive = makeTopoDisplay(
+            key: "MAC-ACTIVE-UUID", name: "Studio Display", pnpId: "APP1111",
+            isActive: true, refreshRateHz: 120
+        )
+        let macSoftOff = makeTopoDisplay(
+            key: "MAC-OFF-UUID", name: "Side Monitor", pnpId: "DEL2222",
+            isActive: false, refreshRateHz: 60
+        )
+        // State 6 & 7: Remote-only monitor (tested online & offline)
+        let winRemoteOnly = makeTopoDisplay(
+            key: "WIN-REMOTE-1", name: "Gaming Monitor", pnpId: "AUS3333",
+            isActive: true, refreshRateHz: 240
+        )
+        let winRemoteInactive = makeTopoDisplay(
+            key: "WIN-REMOTE-2", name: "Sleeping Remote", pnpId: "AUS4444",
+            isActive: false, refreshRateHz: nil
+        )
+
+        let standaloneOnline = PhysicalTopologyEngine.resolve(
+            localTopology: PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macActive, macSoftOff]),
+            peerTopology: PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winRemoteOnly, winRemoteInactive]),
+            localHostId: "MAC", localHostName: "Mac",
+            peerHostId: "WIN", peerHostName: "Win",
+            peerOnline: true, config: .empty, activeLocalPhysicalCount: 1
+        )
+
+        let mMacActive = try topoUnwrap(standaloneOnline.monitors.first(where: { $0.endpointKeys == ["MAC|MAC-ACTIVE-UUID"] }))
+        try topoExpectEqual(mMacActive.hz, 120)
+        try topoExpectEqual(mMacActive.localDisplayKey, "MAC-ACTIVE-UUID")
+        try topoExpectEqual(mMacActive.off, false)
+        try topoExpectEqual(mMacActive.offline, false)
+        try topoExpectEqual(mMacActive.activeOnLocal, true)
+
+        let mMacSoftOff = try topoUnwrap(standaloneOnline.monitors.first(where: { $0.endpointKeys == ["MAC|MAC-OFF-UUID"] }))
+        try topoExpectEqual(mMacSoftOff.hz, 60)
+        try topoExpectEqual(mMacSoftOff.localDisplayKey, "MAC-OFF-UUID")
+        try topoExpectEqual(mMacSoftOff.off, true)
+        try topoExpectEqual(mMacSoftOff.offline, false)
+        try topoExpectEqual(mMacSoftOff.activeOnLocal, false)
+
+        let mWinRemoteOnline = try topoUnwrap(standaloneOnline.monitors.first(where: { $0.endpointKeys == ["WIN|WIN-REMOTE-1"] }))
+        try topoExpectEqual(mWinRemoteOnline.hz, 240)
+        try topoExpectEqual(mWinRemoteOnline.localDisplayKey, nil)
+        try topoExpectEqual(mWinRemoteOnline.off, false)
+        try topoExpectEqual(mWinRemoteOnline.offline, false)
+        try topoExpectEqual(mWinRemoteOnline.activeOnLocal, false)
+
+        let mWinRemoteInactive = try topoUnwrap(standaloneOnline.monitors.first(where: { $0.endpointKeys == ["WIN|WIN-REMOTE-2"] }))
+        try topoExpectEqual(mWinRemoteInactive.hz, 0)
+        try topoExpectEqual(mWinRemoteInactive.localDisplayKey, nil)
+        try topoExpectEqual(mWinRemoteInactive.off, false, "remote-only inactive display must not report local off=true")
+        try topoExpectEqual(mWinRemoteInactive.offline, false)
+        try topoExpectEqual(mWinRemoteInactive.activeOnLocal, false)
+
+        // Remote-only when peerOnline == false -> offline: true, local standalone remains offline: false
+        let standaloneOffline = PhysicalTopologyEngine.resolve(
+            localTopology: PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macActive]),
+            peerTopology: PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winRemoteOnly]),
+            localHostId: "MAC", localHostName: "Mac",
+            peerHostId: "WIN", peerHostName: "Win",
+            peerOnline: false, config: .empty, activeLocalPhysicalCount: 1
+        )
+        let mLocalWithOfflinePeer = try topoUnwrap(standaloneOffline.monitors.first(where: { $0.endpointKeys == ["MAC|MAC-ACTIVE-UUID"] }))
+        try topoExpectEqual(mLocalWithOfflinePeer.offline, false)
+        let mWinRemoteOffline = try topoUnwrap(standaloneOffline.monitors.first(where: { $0.endpointKeys == ["WIN|WIN-REMOTE-1"] }))
+        try topoExpectEqual(mWinRemoteOffline.localDisplayKey, nil)
+        try topoExpectEqual(mWinRemoteOffline.off, false)
+        try topoExpectEqual(mWinRemoteOffline.offline, true)
+        try topoExpectEqual(mWinRemoteOffline.activeOnLocal, false)
+
+        // Merged monitor helper config
+        func makeMergedCfg(activePortId: String?) -> PhysicalTopologyConfig {
+            PhysicalTopologyConfig(
+                revision: 1,
+                updatedAtMs: 1000,
+                originHostId: "MAC",
+                mergedGroups: [
+                    PhysicalMergedGroup(
+                        groupId: "grp-shared",
+                        endpointKeys: ["MAC|MAC-SHARED-UUID", "WIN|WIN-SHARED-KEY"],
+                        activePortId: activePortId,
+                        ports: [
+                            PhysicalPortEntry(portId: "port-mac", kind: "dp", label: "DP", hostId: "MAC", endpointKey: "MAC|MAC-SHARED-UUID", confirmed: true, detected: true),
+                            PhysicalPortEntry(portId: "port-win", kind: "hdmi", label: "HDMI", hostId: "WIN", endpointKey: "WIN|WIN-SHARED-KEY", confirmed: true, detected: true),
+                        ]
+                    )
+                ]
+            )
+        }
+
+        // State 3: Merged active on local (rep has hz=144, peer has hz=160 -> rep wins)
+        let mergedOnLocal = PhysicalTopologyEngine.resolve(
+            localTopology: PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [
+                makeTopoDisplay(key: "MAC-SHARED-UUID", isActive: true, refreshRateHz: 144)
+            ]),
+            peerTopology: PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 0, displays: [
+                makeTopoDisplay(key: "WIN-SHARED-KEY", isActive: false, refreshRateHz: 160)
+            ]),
+            localHostId: "MAC", localHostName: "Mac",
+            peerHostId: "WIN", peerHostName: "Win",
+            peerOnline: true, config: makeMergedCfg(activePortId: "port-mac"), activeLocalPhysicalCount: 1
+        )
+        let mMergedLocal = try topoUnwrap(mergedOnLocal.monitors.first)
+        try topoExpectEqual(mMergedLocal.hz, 144)
+        try topoExpectEqual(mMergedLocal.localDisplayKey, "MAC-SHARED-UUID")
+        try topoExpectEqual(mMergedLocal.off, false)
+        try topoExpectEqual(mMergedLocal.offline, false)
+        try topoExpectEqual(mMergedLocal.activeOnLocal, true)
+
+        // State 4: Merged active on peer (local soft-off) + hz fallback when rep (peer) has nil Hz -> falls back to local's 160Hz
+        let mergedOnPeer = PhysicalTopologyEngine.resolve(
+            localTopology: PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 0, displays: [
+                makeTopoDisplay(key: "MAC-SHARED-UUID", isActive: false, refreshRateHz: 160)
+            ]),
+            peerTopology: PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [
+                makeTopoDisplay(key: "WIN-SHARED-KEY", isActive: true, refreshRateHz: nil)
+            ]),
+            localHostId: "MAC", localHostName: "Mac",
+            peerHostId: "WIN", peerHostName: "Win",
+            peerOnline: true, config: makeMergedCfg(activePortId: "port-win"), activeLocalPhysicalCount: 0
+        )
+        let mMergedPeer = try topoUnwrap(mergedOnPeer.monitors.first)
+        try topoExpectEqual(mMergedPeer.hz, 160, "when representative endpoint has nil refreshRateHz, must fall back to another group endpoint with refreshRateHz > 0")
+        try topoExpectEqual(mMergedPeer.localDisplayKey, "MAC-SHARED-UUID")
+        try topoExpectEqual(mMergedPeer.off, false, "merged monitor active on peer must NOT report off=true even when local endpoint is soft-disconnected")
+        try topoExpectEqual(mMergedPeer.offline, false)
+        try topoExpectEqual(mMergedPeer.activeOnLocal, false)
+
+        // State 5: Merged soft-off on both hosts (even when peer is offline, merged local endpoint keeps offline=false)
+        let mergedBothOff = PhysicalTopologyEngine.resolve(
+            localTopology: PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 0, displays: [
+                makeTopoDisplay(key: "MAC-SHARED-UUID", isActive: false, refreshRateHz: nil)
+            ]),
+            peerTopology: PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 0, displays: [
+                makeTopoDisplay(key: "WIN-SHARED-KEY", isActive: false, refreshRateHz: nil)
+            ]),
+            localHostId: "MAC", localHostName: "Mac",
+            peerHostId: "WIN", peerHostName: "Win",
+            peerOnline: false, config: makeMergedCfg(activePortId: nil), activeLocalPhysicalCount: 0
+        )
+        let mMergedBothOff = try topoUnwrap(mergedBothOff.monitors.first)
+        try topoExpectEqual(mMergedBothOff.hz, 0)
+        try topoExpectEqual(mMergedBothOff.localDisplayKey, "MAC-SHARED-UUID")
+        try topoExpectEqual(mMergedBothOff.off, true)
+        try topoExpectEqual(mMergedBothOff.offline, false)
+        try topoExpectEqual(mMergedBothOff.activeOnLocal, false)
+
+        // Dual-active with needsActiveChoice == true -> activeOnLocal == true (local endpoint is active)
+        let mergedDualNeedsChoice = PhysicalTopologyEngine.resolve(
+            localTopology: PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [
+                makeTopoDisplay(key: "MAC-SHARED-UUID", isActive: true, refreshRateHz: 144)
+            ]),
+            peerTopology: PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [
+                makeTopoDisplay(key: "WIN-SHARED-KEY", isActive: true, refreshRateHz: 144)
+            ]),
+            localHostId: "MAC", localHostName: "Mac",
+            peerHostId: "WIN", peerHostName: "Win",
+            peerOnline: true, config: makeMergedCfg(activePortId: nil), activeLocalPhysicalCount: 1
+        )
+        let mDualChoice = try topoUnwrap(mergedDualNeedsChoice.monitors.first)
+        try topoExpectEqual(mDualChoice.needsActiveChoice, true)
+        try topoExpectEqual(mDualChoice.off, false)
+        try topoExpectEqual(mDualChoice.offline, false)
+        try topoExpectEqual(mDualChoice.activeOnLocal, true)
+
+        // Dual-active with explicit activePortId == "port-win" -> activeOnLocal == false
+        let mergedDualPeerChosen = PhysicalTopologyEngine.resolve(
+            localTopology: PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [
+                makeTopoDisplay(key: "MAC-SHARED-UUID", isActive: true, refreshRateHz: 144)
+            ]),
+            peerTopology: PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [
+                makeTopoDisplay(key: "WIN-SHARED-KEY", isActive: true, refreshRateHz: 144)
+            ]),
+            localHostId: "MAC", localHostName: "Mac",
+            peerHostId: "WIN", peerHostName: "Win",
+            peerOnline: true, config: makeMergedCfg(activePortId: "port-win"), activeLocalPhysicalCount: 1
+        )
+        let mDualPeer = try topoUnwrap(mergedDualPeerChosen.monitors.first)
+        try topoExpectEqual(mDualPeer.needsActiveChoice, false)
+        try topoExpectEqual(mDualPeer.off, false)
+        try topoExpectEqual(mDualPeer.offline, false)
+        try topoExpectEqual(mDualPeer.activeOnLocal, false)
     }
 
     if failed > 0 {

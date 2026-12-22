@@ -6,8 +6,8 @@ use super::{
 use crate::layout::ui;
 pub const CORNER_RADIUS: f32 = 31.;
 
-struct TopologyTip(&'static str);
-impl Render for TopologyTip {
+struct PanelTip(&'static str);
+impl Render for PanelTip {
     fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
         txt(self.0, 13.)
             .px(ui(10.))
@@ -16,6 +16,167 @@ impl Render for TopologyTip {
             .bg(rgb(0x28292d))
             .text_color(rgb(0xffffff))
     }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum V27Shape {
+    Vertical,
+    Wide,
+    Book,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct V27Route {
+    pub id: String,
+    pub host: String,
+    pub label: String,
+    pub active: bool,
+    pub action: Option<Action>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum V27Routes {
+    Hidden,
+    Switch(Vec<V27Route>),
+    Unavailable,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum V27Power {
+    Redetect(Action),
+    Wake(Option<Action>),
+    Off(Action),
+    Protected(Action),
+    RemoteOnly,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum V27LightTarget {
+    Live(u32),
+    Preview(usize),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum V27Brightness {
+    Hidden,
+    Available {
+        slider_id: String,
+        value: u32,
+        target: V27LightTarget,
+    },
+    Unavailable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct V27Card {
+    pub id: String,
+    pub name: String,
+    pub shape: V27Shape,
+    pub builtin_host: Option<String>,
+    pub subtitle: String,
+    pub asleep: bool,
+    pub power: Option<V27Power>,
+    pub routes: V27Routes,
+    pub brightness: V27Brightness,
+}
+
+pub(crate) fn v27_body_hint(
+    routes: &V27Routes,
+    brightness: &V27Brightness,
+) -> Option<&'static str> {
+    match (routes, brightness) {
+        (V27Routes::Unavailable, V27Brightness::Unavailable) => {
+            Some("无可切换信号源 · 亮度暂不可用")
+        }
+        (V27Routes::Unavailable, _) => Some("无可切换信号源"),
+        (_, V27Brightness::Unavailable) => Some("亮度暂不可用"),
+        _ => None,
+    }
+}
+
+pub(crate) fn preview_v27_cards(m: &Model) -> Vec<V27Card> {
+    let awake_count = m.quick_cards.iter().filter(|c| !c.off).count();
+    m.quick_cards
+        .iter()
+        .enumerate()
+        .map(|(idx, c)| {
+            let shape = if c.builtin {
+                V27Shape::Book
+            } else if c.portrait {
+                V27Shape::Vertical
+            } else {
+                V27Shape::Wide
+            };
+            let builtin_host = if c.builtin && !c.host_badge.is_empty() {
+                Some(c.host_badge.to_owned())
+            } else {
+                None
+            };
+            let subtitle = if c.off {
+                if let Some((host, port)) = c.ports.get(c.active).copied().flatten() {
+                    format!("已软关闭 · {host} · {port}")
+                } else {
+                    "已软关闭".to_owned()
+                }
+            } else {
+                c.spec.to_owned()
+            };
+            let power = m.enabled(2).then(|| {
+                if c.off {
+                    V27Power::Wake(Some(QuickPower(idx)))
+                } else if awake_count <= 1 {
+                    V27Power::Protected(QuickPower(idx))
+                } else {
+                    V27Power::Off(QuickPower(idx))
+                }
+            });
+            let routes = if c.builtin {
+                V27Routes::Hidden
+            } else {
+                let items: Vec<V27Route> = c
+                    .ports
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(j, entry)| {
+                        entry.map(|(host, label)| V27Route {
+                            id: format!("route-prev-{idx}-{j}"),
+                            host: host.to_owned(),
+                            label: label.to_owned(),
+                            active: c.active == j,
+                            action: (c.active != j).then_some(QuickRoute(idx, j)),
+                        })
+                    })
+                    .collect();
+                if items.len() > 1 {
+                    V27Routes::Switch(items)
+                } else if items.is_empty() {
+                    V27Routes::Unavailable
+                } else {
+                    V27Routes::Hidden
+                }
+            };
+            let brightness = if m.enabled(0) {
+                V27Brightness::Available {
+                    slider_id: format!("lum-prev-{idx}"),
+                    value: c.light,
+                    target: V27LightTarget::Preview(idx),
+                }
+            } else {
+                V27Brightness::Hidden
+            };
+            V27Card {
+                id: format!("prev-{idx}"),
+                name: c.name.to_owned(),
+                shape,
+                builtin_host,
+                subtitle,
+                asleep: c.off,
+                power,
+                routes,
+                brightness,
+            }
+        })
+        .collect()
 }
 
 impl Kit {
@@ -45,7 +206,7 @@ impl Kit {
             .shadow_sm()
             .child(self.icon("topology", 20.))
             .when(target.is_none(), |d| d.opacity(0.45))
-            .tooltip(move |_, cx| cx.new(|_| TopologyTip(hint)).into())
+            .tooltip(move |_, cx| cx.new(|_| PanelTip(hint)).into())
     }
 
     pub fn monitor(&self, s: Screen, w: f32) -> Div {
@@ -95,6 +256,7 @@ impl Kit {
                     )),
             )
     }
+    #[allow(dead_code)]
     pub fn light(&self) -> Div {
         let s = self.m.current();
         if s.off {
@@ -111,6 +273,7 @@ impl Kit {
             )
             .child(self.slider("brightness", s.light, Light))
     }
+    #[allow(dead_code)]
     pub fn display_mark(&self, internal: bool, off: bool) -> Svg {
         let base = if internal {
             "M1.5 34h45"
@@ -119,78 +282,367 @@ impl Kit {
         };
         svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="40" viewBox="0 0 48 40" fill="none" stroke="white" stroke-width="2.6" stroke-linecap="round"><rect x="3" y="3" width="42" height="27" rx="5"/><path d="{base}"/></svg>"#).as_bytes()).w(ui(39.)).h(ui(32.)).text_color(self.ink.opacity(if off {0.38} else {1.}))
     }
+    fn v27_mini_monitor(&self, shape: V27Shape, asleep: bool) -> Div {
+        let (sw, sh) = match shape {
+            V27Shape::Vertical => (27., 46.),
+            V27Shape::Wide => (52., 31.),
+            V27Shape::Book => (46., 31.),
+        };
+        let screen = div()
+            .w(ui(sw))
+            .h(ui(sh))
+            .rounded(ui(4.))
+            .border_2()
+            .border_color(rgb(0x202126))
+            .overflow_hidden()
+            .shadow(vec![shade(3., 5., 0x11111122)])
+            .when_else(
+                asleep,
+                |d| d.bg(rgb(0x2a2b30)),
+                |d| {
+                    d.bg(rgb(0x16171a)).child(
+                        img(live::topology::panel_film())
+                            .object_fit(ObjectFit::Fill)
+                            .size_full(),
+                    )
+                },
+            );
+        let stand = col().items_center().when_else(
+            shape == V27Shape::Book,
+            |d| {
+                d.child(
+                    div()
+                        .w(ui(54.))
+                        .h(ui(3.))
+                        .rounded_b(ui(5.))
+                        .bg(linear_gradient(
+                            180.,
+                            linear_color_stop(rgb(0x85878e), 0.),
+                            linear_color_stop(rgb(0xd1d2d6), 1.),
+                        )),
+                )
+            },
+            |d| {
+                d.child(div().w(ui(9.)).h(ui(6.)).bg(linear_gradient(
+                    180.,
+                    linear_color_stop(rgb(0x85878e), 0.),
+                    linear_color_stop(rgb(0xd1d2d6), 1.),
+                )))
+                .child(
+                    div()
+                        .w(ui(22.))
+                        .h(ui(2.))
+                        .rounded(ui(3.))
+                        .bg(rgb(0x94969c)),
+                )
+            },
+        );
+        col()
+            .w(ui(54.))
+            .h(ui(56.))
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .child(screen)
+            .child(stand)
+    }
+
+    pub(crate) fn v27_card(&self, card: &V27Card) -> Div {
+        let title_row = row()
+            .gap_0()
+            .items_baseline()
+            .min_w_0()
+            .child(bold(card.name.clone(), 15.).min_w_0().truncate())
+            .children(card.builtin_host.as_ref().map(|host| {
+                txt(host.clone(), 11.)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(self.sub)
+                    .ml(ui(7.))
+                    .max_w(ui(88.))
+                    .truncate()
+                    .flex_none()
+            }));
+        let info = col()
+            .flex_1()
+            .min_w_0()
+            .child(title_row)
+            .child(
+                txt(card.subtitle.clone(), 12.)
+                    .text_color(self.sub)
+                    .mt(ui(3.))
+                    .truncate(),
+            );
+        let power_btn = card.power.map(|p| {
+            let pid = format!("power-{}", card.id);
+            match p {
+                V27Power::Redetect(action) => act(&pid, action)
+                    .flex_none()
+                    .h(ui(34.))
+                    .px(ui(13.))
+                    .rounded(ui(18.))
+                    .bg(self.ink)
+                    .text_color(self.face)
+                    .child(txt("重新检测", 13.).font_weight(FontWeight::MEDIUM)),
+                V27Power::Wake(Some(action)) => act(&pid, action)
+                    .flex_none()
+                    .h(ui(34.))
+                    .px(ui(13.))
+                    .rounded(ui(18.))
+                    .bg(self.ink)
+                    .text_color(self.face)
+                    .child(txt("唤醒", 13.).font_weight(FontWeight::MEDIUM)),
+                V27Power::Wake(None) => row()
+                    .id(SharedString::from(pid))
+                    .flex_none()
+                    .justify_center()
+                    .h(ui(34.))
+                    .px(ui(13.))
+                    .rounded(ui(18.))
+                    .bg(self.ink)
+                    .text_color(self.face)
+                    .opacity(0.45)
+                    .cursor_default()
+                    .child(txt("唤醒", 13.).font_weight(FontWeight::MEDIUM)),
+                V27Power::Off(action) => act(&pid, action)
+                    .flex_none()
+                    .size(ui(34.))
+                    .rounded_full()
+                    .bg(self.pad)
+                    .border_1()
+                    .border_color(rgba(0))
+                    .hover(|s| s.border_color(self.sub))
+                    .when(self.m.soft, |d| d.shadow(self.shadow(false)))
+                    .child(self.icon("power", 17.)),
+                V27Power::Protected(action) => act(&pid, action)
+                    .flex_none()
+                    .size(ui(34.))
+                    .rounded_full()
+                    .bg(self.pad)
+                    .border_1()
+                    .border_color(rgba(0))
+                    .opacity(0.42)
+                    .hover(|s| s.border_color(self.sub))
+                    .child(self.icon("power", 17.))
+                    .tooltip(|_, cx| cx.new(|_| PanelTip("请保留至少一块开启的屏幕")).into()),
+                V27Power::RemoteOnly => row()
+                    .id(SharedString::from(pid))
+                    .flex_none()
+                    .justify_center()
+                    .size(ui(34.))
+                    .rounded_full()
+                    .bg(self.pad)
+                    .opacity(0.38)
+                    .cursor_default()
+                    .child(self.icon("power", 17.))
+                    .tooltip(|_, cx| cx.new(|_| PanelTip("由对端电脑显示中")).into()),
+            }
+        });
+
+        let mut unit = self
+            .card()
+            .rounded(ui(22.))
+            .px(ui(17.))
+            .overflow_hidden()
+            .child(
+                row()
+                    .h(ui(76.))
+                    .gap(ui(11.))
+                    .items_center()
+                    .child(self.v27_mini_monitor(card.shape, card.asleep))
+                    .child(info)
+                    .children(power_btn),
+            );
+
+        if card.asleep {
+            return unit;
+        }
+
+        let has_slider = matches!(card.brightness, V27Brightness::Available { .. });
+        let hint = v27_body_hint(&card.routes, &card.brightness);
+        let has_routes_bar = matches!(card.routes, V27Routes::Switch(_));
+
+        if let V27Routes::Switch(routes) = &card.routes {
+            let routes_bar = row()
+                .rounded(ui(16.))
+                .bg(self.pad)
+                .p(ui(3.))
+                .gap(ui(3.))
+                .when(self.m.soft, |d| d.shadow(self.shadow(true)))
+                .when(!has_slider && hint.is_none(), |d| d.mb(ui(14.)))
+                .children(routes.iter().map(|r| {
+                    let active = r.active;
+                    let btn = if let Some(action) = r.action {
+                        act(&r.id, action)
+                    } else {
+                        row()
+                            .id(SharedString::from(r.id.clone()))
+                            .justify_center()
+                            .cursor_default()
+                    };
+                    btn.flex_1()
+                        .min_w_0()
+                        .h(ui(32.))
+                        .px(ui(6.))
+                        .rounded(ui(15.))
+                        .gap(ui(6.))
+                        .border_1()
+                        .border_color(rgba(0))
+                        .when_else(
+                            active,
+                            |b| b.bg(self.ink).text_color(self.face),
+                            |b| {
+                                b.text_color(self.ink).when(r.action.is_some(), |b| {
+                                    b.hover(|s| s.border_color(self.sub))
+                                })
+                            },
+                        )
+                        .when(!r.host.is_empty(), |b| {
+                            b.child(
+                                txt(r.host.clone(), 13.)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate(),
+                            )
+                        })
+                        .when(!r.label.is_empty(), |b| {
+                            b.child(
+                                txt(r.label.clone(), if r.host.is_empty() { 13. } else { 11. })
+                                    .font_weight(if r.host.is_empty() {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if r.host.is_empty() {
+                                        if active { self.face } else { self.ink }
+                                    } else if active {
+                                        self.face.opacity(0.82)
+                                    } else {
+                                        self.sub
+                                    })
+                                    .truncate(),
+                            )
+                        })
+                }));
+            unit = unit.child(routes_bar);
+        }
+
+        if let Some(hint_text) = hint {
+            unit = unit.child(
+                txt(hint_text, 12.)
+                    .text_color(self.sub)
+                    .when(has_routes_bar, |d| d.mt(ui(10.)))
+                    .mb(ui(if has_slider { 4. } else { 14. })),
+            );
+        }
+
+        if let V27Brightness::Available {
+            slider_id,
+            value,
+            target,
+        } = &card.brightness
+        {
+            let slider = match *target {
+                V27LightTarget::Live(key) => {
+                    self.slider(slider_id.clone(), *value, move |v| {
+                        Device(live::Op::Light(key, v))
+                    })
+                }
+                V27LightTarget::Preview(idx) => {
+                    self.slider(slider_id.clone(), *value, move |v| QuickLight(idx, v))
+                }
+            };
+            unit = unit.child(
+                row()
+                    .h(ui(48.))
+                    .pb(ui(3.))
+                    .gap(ui(11.))
+                    .items_center()
+                    .child(self.icon("sun", 19.))
+                    .child(slider)
+                    .child(
+                        txt(format!("{value}%"), 13.)
+                            .font_weight(FontWeight::MEDIUM)
+                            .w(ui(38.))
+                            .text_right(),
+                    ),
+            );
+        }
+
+        unit
+    }
+
+    pub(crate) fn v27_soft_off_modal(
+        &self,
+        name: &str,
+        confirm_action: Action,
+        cancel_action: Action,
+    ) -> Div {
+        row()
+            .absolute()
+            .inset_0()
+            .size_full()
+            .bg(rgba(0x10111828))
+            .justify_center()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, move |_, _, _| dispatch(cancel_action))
+            .child(
+                col()
+                    .bg(self.face)
+                    .border_1()
+                    .border_color(self.line)
+                    .rounded(ui(24.))
+                    .p(ui(18.))
+                    .gap(ui(12.))
+                    .w(ui(336.))
+                    .shadow(vec![shade(24., 64., 0x10122130)])
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        row()
+                            .justify_between()
+                            .gap(ui(8.))
+                            .child(
+                                bold(format!("软关闭 {name}？"), 16.)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate(),
+                            )
+                            .child(
+                                self.btn("cancel-live", cancel_action, "x", "", false)
+                                    .size(ui(32.))
+                                    .p_0(),
+                            ),
+                    )
+                    .child(txt("可在此处唤醒这块屏幕。", 13.).text_color(self.sub))
+                    .child(
+                        row()
+                            .gap(ui(8.))
+                            .child(
+                                self.btn("confirm-live", confirm_action, "power", "确认关闭", true)
+                                    .flex_1(),
+                            )
+                            .child(
+                                self.btn("cancel-live-btn", cancel_action, "", "取消", false)
+                                    .flex_1(),
+                            ),
+                    ),
+            )
+    }
+
+    pub fn preview_confirm(&self) -> Option<Div> {
+        let idx = self.m.quick_confirm?;
+        let card = self.m.quick_cards.get(idx)?;
+        Some(self.v27_soft_off_modal(card.name, QuickConfirmOff, QuickCancelOff))
+    }
+
     fn screen(&self) -> Div {
         if let Some(view) = live::with(|s| self.live_panel(s)) {
             return view;
         }
-        let m = self.m;
-        let s = m.current();
-        let others = m
-            .screens
-            .into_iter()
-            .filter(|x| x.ports[m.host].is_some() && x.id != s.id);
-        let top = self.track().h(ui(42.)).children((0..2).map(|h| {
-            self.segment("hosts", &format!("host{h}"), Host(h), m.host == h)
-                .child(
-                    self.logo(h, 32.)
-                        .text_color(if m.host == h { self.ink } else { self.sub }),
-                )
-        }));
-        let thumbs = row()
-            .h(ui(78.))
-            .gap(ui(8.))
-            .justify_center()
-            .children(others.map(|x| {
-                let mark = self.display_mark(x.internal(), x.off);
-                act(x.name, Select(x.id))
-                    .w(ui(102.))
-                    .flex_col()
-                    .gap(ui(1.))
-                    .child(mark.mb(ui(4.)))
-                    .child(bold(
-                        if x.internal() {
-                            "内置屏幕".to_string()
-                        } else {
-                            x.label()
-                        },
-                        12.,
-                    ))
-                    .child(txt(x.ports[m.host].unwrap_or_default(), 11.).text_color(self.sub))
-            }));
-        let body = self
-            .card()
-            .min_h(ui(338.))
-            .p(ui(12.))
-            .justify_between()
-            .child(top)
-            .child(thumbs)
-            .child(
-                col()
-                    .items_center()
-                    .gap(ui(2.))
-                    .child(self.monitor(s, 122.))
-                    .child(bold(s.label(), 15.).mt(ui(4.)))
-                    .child(txt(s.spec(), 12.).text_color(self.sub)),
-            )
-            .child(self.ports(s.id as usize, true));
+        let cards = preview_v27_cards(&self.m);
         col()
-            .gap(ui(10.))
-            .child(body)
-            .when(m.enabled(0), |d| {
-                d.child(
-                    self.card()
-                        .h(ui(81.))
-                        .px(ui(18.))
-                        .justify_center()
-                        .child(self.light()),
-                )
-            })
-            .when(m.enabled(2), |d| {
-                d.child(
-                    self.btn("power", Power, "power", m.power_label(), false)
-                        .h(ui(42.))
-                        .bg(self.face),
-                )
+            .gap(ui(9.))
+            .children(cards.iter().map(|c| self.v27_card(c)))
+            .when(!self.m.toast.is_empty(), |d| {
+                d.child(txt(self.m.toast, 12.).text_center().text_color(self.sub))
             })
     }
     pub fn devices(&self) -> Div {
@@ -980,5 +1432,140 @@ impl Kit {
             .child(bold(label.to_owned(), 12.))
             .child(self.icon("right", 14.))
             .on_click(|_, _, _| dispatch(Action::Window(CENTER)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        V27Brightness, V27LightTarget, V27Power, V27Routes, V27Shape, preview_v27_cards,
+        v27_body_hint,
+    };
+    use crate::model::{Action::*, Model};
+    use std::collections::HashSet;
+
+    #[test]
+    fn preview_v27_cards_match_v27_prototype_and_unique_slider_ids() {
+        let m = Model::default();
+        let cards = preview_v27_cards(&m);
+        assert_eq!(cards.len(), 3);
+
+        // Card 1: Mi Monitor (1) portrait
+        assert_eq!(cards[0].name, "Mi Monitor (1)");
+        assert_eq!(cards[0].shape, V27Shape::Vertical);
+        assert_eq!(cards[0].subtitle, "2880 × 5120 · 120 Hz");
+        assert_eq!(cards[0].builtin_host, None);
+        assert!(!cards[0].asleep);
+        assert_eq!(cards[0].power, Some(V27Power::Off(QuickPower(0))));
+        match &cards[0].routes {
+            V27Routes::Switch(routes) => {
+                assert_eq!(routes.len(), 2);
+                assert_eq!((routes[0].host.as_str(), routes[0].label.as_str(), routes[0].active), ("Mac", "USB-C", true));
+                assert_eq!((routes[1].host.as_str(), routes[1].label.as_str(), routes[1].active), ("Windows", "DP 1", false));
+                assert_eq!(routes[1].action, Some(QuickRoute(0, 1)));
+            }
+            other => panic!("expected switch routes, got {other:?}"),
+        }
+        assert_eq!(
+            cards[0].brightness,
+            V27Brightness::Available {
+                slider_id: "lum-prev-0".to_owned(),
+                value: 72,
+                target: V27LightTarget::Preview(0),
+            }
+        );
+
+        // Card 2: Mi Monitor (2) landscape
+        assert_eq!(cards[1].name, "Mi Monitor (2)");
+        assert_eq!(cards[1].shape, V27Shape::Wide);
+        assert_eq!(cards[1].subtitle, "3840 × 2160 · 144 Hz");
+        match &cards[1].routes {
+            V27Routes::Switch(routes) => {
+                assert_eq!(routes.len(), 2);
+                assert_eq!((routes[0].host.as_str(), routes[0].label.as_str(), routes[0].active), ("Mac", "HDMI 1", false));
+                assert_eq!((routes[1].host.as_str(), routes[1].label.as_str(), routes[1].active), ("Windows", "DP 1", true));
+            }
+            other => panic!("expected switch routes, got {other:?}"),
+        }
+
+        // Card 3: Builtin laptop with trailing Mac badge and hidden routes
+        assert_eq!(cards[2].name, "内置显示器");
+        assert_eq!(cards[2].shape, V27Shape::Book);
+        assert_eq!(cards[2].builtin_host.as_deref(), Some("Mac"));
+        assert_eq!(cards[2].subtitle, "3024 × 1964 · 120 Hz");
+        assert_eq!(cards[2].routes, V27Routes::Hidden);
+
+        // Unique lum-* slider IDs across all 3 cards
+        let slider_ids: HashSet<&str> = cards
+            .iter()
+            .filter_map(|c| match &c.brightness {
+                V27Brightness::Available { slider_id, .. } => Some(slider_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(slider_ids.len(), 3);
+        assert!(slider_ids.iter().all(|id| id.starts_with("lum-")));
+    }
+
+    #[test]
+    fn preview_v27_actions_switch_dim_confirm_soft_off_and_wake() {
+        let mut m = Model::default();
+        m.apply(QuickRoute(0, 1));
+        assert_eq!(m.quick_cards[0].active, 1);
+        m.apply(QuickLight(0, 88));
+        assert_eq!(m.quick_cards[0].light, 88);
+
+        // Soft-off requires confirmation
+        m.apply(QuickPower(0));
+        assert_eq!(m.quick_confirm, Some(0));
+        assert!(!m.quick_cards[0].off);
+        m.apply(QuickCancelOff);
+        assert_eq!(m.quick_confirm, None);
+        assert!(!m.quick_cards[0].off);
+
+        m.apply(QuickPower(0));
+        m.apply(QuickConfirmOff);
+        assert_eq!(m.quick_confirm, None);
+        assert!(m.quick_cards[0].off);
+        let cards = preview_v27_cards(&m);
+        assert!(cards[0].asleep);
+        assert_eq!(cards[0].subtitle, "已软关闭 · Windows · DP 1");
+        assert_eq!(cards[0].power, Some(V27Power::Wake(Some(QuickPower(0)))));
+
+        // 1-click wake bypasses confirmation
+        m.apply(QuickPower(0));
+        assert!(!m.quick_cards[0].off);
+        assert_eq!(m.quick_confirm, None);
+
+        // Protect last remaining awake screen
+        m.apply(QuickPower(0));
+        m.apply(QuickConfirmOff);
+        m.apply(QuickPower(1));
+        m.apply(QuickConfirmOff);
+        let cards = preview_v27_cards(&m);
+        assert_eq!(cards[2].power, Some(V27Power::Protected(QuickPower(2))));
+        m.apply(QuickPower(2));
+        assert!(!m.quick_cards[2].off);
+        assert_eq!(m.toast, "请保留至少一块开启的屏幕");
+    }
+
+    #[test]
+    fn v27_body_hint_combines_unavailable_ports_and_brightness() {
+        assert_eq!(
+            v27_body_hint(&V27Routes::Unavailable, &V27Brightness::Unavailable),
+            Some("无可切换信号源 · 亮度暂不可用")
+        );
+        assert_eq!(
+            v27_body_hint(&V27Routes::Unavailable, &V27Brightness::Hidden),
+            Some("无可切换信号源")
+        );
+        assert_eq!(
+            v27_body_hint(&V27Routes::Hidden, &V27Brightness::Unavailable),
+            Some("亮度暂不可用")
+        );
+        assert_eq!(
+            v27_body_hint(&V27Routes::Hidden, &V27Brightness::Hidden),
+            None
+        );
     }
 }

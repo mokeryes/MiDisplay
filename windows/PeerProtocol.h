@@ -1730,6 +1730,7 @@ namespace PeerProtocol
         int manufactureWeek{ 0 }; // 可选：EDID 出厂周 1..54（0 表示未知）
         int manufactureYear{ 0 }; // 可选：EDID 出厂年 1990..2245（0 表示未知）
         std::string transportFamily; // 可选："hdmi" | "dp" | ""
+        int refreshRateHz{ 0 }; // 可选：刷新率 Hz（0 表示未知）
 
         bool operator==(PeerDisplayDescriptor const&) const = default;
     };
@@ -1958,6 +1959,10 @@ namespace PeerProtocol
         {
             obj["transportFamily"] = std::move(normTransport);
         }
+        if (d.refreshRateHz > 0)
+        {
+            obj["refreshRateHz"] = d.refreshRateHz;
+        }
         return Json::Value(std::move(obj));
     }
 
@@ -1999,6 +2004,11 @@ namespace PeerProtocol
         if (auto const* p = v.Get("transportFamily"); p && p->IsString())
         {
             d.transportFamily = NormalizeDisplayTransportFamily(p->AsString());
+        }
+        if (auto const* p = v.Get("refreshRateHz"); p && p->IsNumber())
+        {
+            int64_t const hz = p->AsInt64(0);
+            d.refreshRateHz = hz > 0 ? static_cast<int>((std::min<int64_t>)(hz, 1000000LL)) : 0;
         }
         return d;
     }
