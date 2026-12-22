@@ -170,6 +170,7 @@ final class SoftKvmController: ObservableObject {
     private var lastStateMachineNowMs: Int64 = 0
     private var autoPoolBackoffUntilMs: Int64 = 0
     private var calibrationAbortCooldownUntilMs: Int64 = 0
+    private var calibrationAbortReevalWorkItem: DispatchWorkItem?
     private var isInCursorSafetyFallback: Bool = false
     private var lastPooledAxCheckUptime: TimeInterval = 0
     private var hasActiveCrossDeviceDrag: Bool {
@@ -1002,6 +1003,7 @@ final class SoftKvmController: ObservableObject {
         rustSynergyBridge?.shutdown()
         cursorReassertWorkItem?.cancel()
         calibrationEscPendingUpFallbackWorkItem?.cancel()
+        calibrationAbortReevalWorkItem?.cancel()
         statusNoticeClearWorkItem?.cancel()
         if let obs = defaultsObserver {
             NotificationCenter.default.removeObserver(obs)
@@ -1241,6 +1243,8 @@ final class SoftKvmController: ObservableObject {
         calibrationDonePillMouseDownActive = false
         calibrationEscPendingUpFallbackWorkItem?.cancel()
         calibrationEscPendingUpFallbackWorkItem = nil
+        calibrationAbortReevalWorkItem?.cancel()
+        calibrationAbortReevalWorkItem = nil
         calibrationEscInterceptor.reset()
         overlay.hideAll()
         setCalibrationFreeCrossActive(asDriver)
@@ -1278,6 +1282,8 @@ final class SoftKvmController: ObservableObject {
         if wasActive {
             overlay.hideAll()
         }
+        calibrationAbortReevalWorkItem?.cancel()
+        calibrationAbortReevalWorkItem = nil
         if plan.shouldEvaluateAutoPoolImmediately {
             evaluateAutoPoolIfNeeded(trigger: "calibration_end")
         } else if plan.autoPoolBackoffMs > 0 {
@@ -1285,6 +1291,14 @@ final class SoftKvmController: ObservableObject {
                 "Soft KVM 实屏校准异常退出(\(reason))，已禁止立即重入自动合池并设置 \(plan.autoPoolBackoffMs)ms 冷却窗口",
                 category: .peer
             )
+            let delaySec = Double(plan.autoPoolBackoffMs + 50) / 1000.0
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, !self.isCalibrationSessionActive else { return }
+                self.calibrationAbortReevalWorkItem = nil
+                self.evaluateAutoPoolIfNeeded(trigger: "calibration_abort_backoff_end")
+            }
+            calibrationAbortReevalWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delaySec, execute: work)
         }
     }
 
@@ -1356,6 +1370,8 @@ final class SoftKvmController: ObservableObject {
     func stop() {
         calibrationEscPendingUpFallbackWorkItem?.cancel()
         calibrationEscPendingUpFallbackWorkItem = nil
+        calibrationAbortReevalWorkItem?.cancel()
+        calibrationAbortReevalWorkItem = nil
         calibrationEscInterceptor.reset()
         pendingSwitchFocusHandoff = nil
         finishCalibrationSeamDragVisualIfNeeded(warpTo: nil)
@@ -2195,6 +2211,20 @@ final class SoftKvmController: ObservableObject {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
             let reason = (type == .tapDisabledByTimeout) ? "timeout" : "userInput"
+            let axTrusted = AXIsProcessTrusted()
+            if axTrusted != isAccessibilityTrusted {
+                isAccessibilityTrusted = axTrusted
+            }
+            let tapEnabled = eventTap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false
+            if (!axTrusted || !tapEnabled) && (stateMachine.state.isPooledRemoteFocus || isMouseDissociated) {
+                let fallbackReason = !axTrusted ? "ax_untrusted" : "event_tap_disabled_\(reason)"
+                AppLogger.shared.warning(
+                    "Soft KVM CGEventTap 恢复失败（reason=\(reason), axTrusted=\(axTrusted), tapEnabled=\(tapEnabled)），立即执行光标捕获安全回退",
+                    category: .peer
+                )
+                triggerCursorCaptureSafetyFallback(reason: fallbackReason, fromEventTap: true)
+                return Unmanaged.passUnretained(event)
+            }
             reconcileModifiersAfterTapRecovery()
             AppLogger.shared.warning("Soft KVM CGEventTap 被系统暂停（\(reason)），已自动恢复", category: .peer)
             return Unmanaged.passUnretained(event)
@@ -4186,8 +4216,17 @@ final class SoftKvmController: ObservableObject {
                 cooldownUntilMs: calibrationAbortCooldownUntilMs
             ) {
                 AppLogger.shared.info(
-                    "Soft KVM 实屏校准异常退出冷却期内抑制并发滞后 crossing_mode_sync(active=true) (remainingMs=\(calibrationAbortCooldownUntilMs - nowMs))",
+                    "Soft KVM 实屏校准异常退出冷却期内抑制并发滞后 crossing_mode_sync(active=true) (remainingMs=\(calibrationAbortCooldownUntilMs - nowMs))，回发 emergency_reclaim 收敛对端",
                     category: .peer
+                )
+                enqueueOutboundControlJSON(
+                    msgType: .kvmControlSync,
+                    value: KvmControlSyncPayload(
+                        sessionId: payload.sessionId,
+                        action: KvmControlSyncPayload.actionEmergencyReclaim,
+                        targetDisplayKey: "",
+                        reason: "calibration_end"
+                    )
                 )
                 return
             }
@@ -5661,7 +5700,7 @@ final class SoftKvmController: ObservableObject {
 
     private func handleSessionHeartbeatTick() {
         let nowMs = currentStateMachineNowMs()
-        if stateMachine.state.isPooledRemoteFocus {
+        if stateMachine.state.isPooledRemoteFocus || isMouseDissociated {
             let nowUptime = ProcessInfo.processInfo.systemUptime
             let needsAxCheck = (nowUptime - lastPooledAxCheckUptime) >= 0.5
             let axTrusted = needsAxCheck ? AXIsProcessTrusted() : isAccessibilityTrusted
@@ -5671,13 +5710,14 @@ final class SoftKvmController: ObservableObject {
                     isAccessibilityTrusted = axTrusted
                 }
             }
+            let hasActiveEventTap = eventTap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false
             if !SoftKvmCursorCaptureGate.canCaptureCursor(
                 axTrusted: axTrusted,
-                hasActiveEventTap: eventTap != nil
+                hasActiveEventTap: hasActiveEventTap
             ) {
                 let reason = !axTrusted ? "ax_untrusted" : "event_tap_unavailable"
                 AppLogger.shared.warning(
-                    "Soft KVM 已入池远端焦点态检测到权限或事件钩子失效 (axTrusted=\(axTrusted), hasEventTap=\(eventTap != nil))，立即安全回退恢复光标",
+                    "Soft KVM 跨屏/对端租约态检测到权限或事件钩子失效 (axTrusted=\(axTrusted), hasActiveEventTap=\(hasActiveEventTap), dissociated=\(isMouseDissociated))，立即安全回退恢复光标",
                     category: .peer
                 )
                 triggerCursorCaptureSafetyFallback(reason: reason, fromEventTap: false)

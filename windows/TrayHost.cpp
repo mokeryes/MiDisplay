@@ -2138,6 +2138,10 @@ namespace
                             app.ToggleDisplaySoftDisconnect(j);
                         }
                     }
+                    if (app.CanRebuildDisplayTopology())
+                    {
+                        app.RebuildDisplayTopology();
+                    }
                     return true;
                 }
 
