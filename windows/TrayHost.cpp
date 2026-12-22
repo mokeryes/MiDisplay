@@ -1585,7 +1585,7 @@ namespace
                     p.id = d.hostId + "|" + d.displayKey;
                     p.hostId = d.hostId;
                     p.name = d.name.empty() ? d.displayKey : d.name;
-                    p.host = (PeerProtocol::NormalizeOsTag(d.hostOs) == "mac") ? 1u : 0u;
+                    p.host = PhysicalTopology::Detail::IsMacOsTag(d.hostOs) ? 1u : 0u;
                     p.xMm = d.xMm;
                     p.yMm = d.yMm;
                     p.widthMm = (std::max)(1.0, d.widthMm);
@@ -1623,7 +1623,7 @@ namespace
                     p.id = meta.hostId + "|" + meta.displayKey;
                     p.hostId = meta.hostId;
                     p.name = meta.name.empty() ? meta.displayKey : meta.name;
-                    p.host = (meta.hostOs == "mac") ? 1u : 0u;
+                    p.host = PhysicalTopology::Detail::IsMacOsTag(meta.hostOs) ? 1u : 0u;
                     p.xMm = meta.xMm;
                     p.yMm = meta.yMm;
                     p.widthMm = (std::max)(1.0, meta.widthMm);
@@ -1741,7 +1741,7 @@ namespace
             collabIn.kvm.pollingHz = static_cast<uint32_t>((std::max)(0, snapshot.kvmPollingRateHz));
             collabIn.kvm.hotkeyDisplay = SoftKvm::FormatToggleHotkeyUtf8(snapshot.kvmToggleModMask, snapshot.kvmToggleVk);
             collabIn.kvm.autoFollowDisplaySwitch = kvmCfg.followFocusOnInputSwitch;
-            collabIn.kvm.peerIsMac = (PeerProtocol::NormalizeOsTag(BoundedAsciiString(snapshot.peerOs)) == "mac");
+            collabIn.kvm.peerIsMac = PhysicalTopology::Detail::IsMacOsTag(BoundedAsciiString(snapshot.peerOs));
             collabIn.kvm.serviceInstalled = snapshot.kvmInputServiceInstalled;
             collabIn.kvm.serviceRunning = snapshot.kvmInputServiceRunning;
             collabIn.kvm.serviceConnected = snapshot.kvmInputServiceConnected;

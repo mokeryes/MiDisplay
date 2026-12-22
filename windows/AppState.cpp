@@ -1702,7 +1702,7 @@ TrayProtocol::Snapshot AppState::Snapshot() const
             remoteHasVirtual = it->second.hasVirtualMicSink;
         }
         std::string peerName = m_peerState.peerHostName.empty() ? std::string("Peer") : m_peerState.peerHostName;
-        std::string peerOs = (PeerProtocol::NormalizeOsTag(m_peerState.peerOs) == "mac") ? "macOS" : "Win 11";
+        std::string peerOs = PhysicalTopology::Detail::IsMacOsTag(m_peerState.peerOs) ? "macOS" : "Win 11";
         pushHostSlot(
             m_peerState.peerHostId,
             peerName,
@@ -8094,8 +8094,16 @@ PeerProtocol::PeerHostTopology AppState::BuildLocalPeerTopology() const
     }
     topo.activeDisplayCount = activeCount;
 
-    // 保留本机已软断开的物理显示器（isActive = false + 完整 EDID/物理尺寸元数据），供物理连接拓扑识别与恢复
+    // 保留本机已软断开的物理显示器（isActive = false + 完整 EDID/物理尺寸/DDC 锚定端口元数据），供物理连接拓扑识别与恢复
     {
+        std::unordered_map<std::string, uint8_t> ddcAnchorByKeyLower;
+        for (auto const& pref : Config::LoadExternalDisplayPrefs())
+        {
+            if (pref.displayKey.empty()) continue;
+            if (!pref.anchoredLocalInputCode.has_value() || *pref.anchoredLocalInputCode == 0) continue;
+            ddcAnchorByKeyLower[toLowerAscii(pref.displayKey)] = *pref.anchoredLocalInputCode;
+        }
+
         auto findCachedMeta = [&](std::wstring const& key) -> SystemDisplay::DisplayInfo const* {
             if (auto it = m_cachedDisplayMetaByKey.find(key); it != m_cachedDisplayMetaByKey.end())
             {
@@ -8191,6 +8199,14 @@ PeerProtocol::PeerHostTopology AppState::BuildLocalPeerTopology() const
                     break;
                 }
             }
+            if (!d.isSmartMonitor)
+            {
+                if (auto it = ddcAnchorByKeyLower.find(keyLower); it != ddcAnchorByKeyLower.end() && it->second != 0)
+                {
+                    d.supportsDdcInput = true;
+                    d.anchoredVcp60 = static_cast<int>(it->second);
+                }
+            }
 
             emittedKeys.insert(d.displayKey);
             emittedKeysLower.insert(std::move(keyLower));
@@ -8217,21 +8233,6 @@ PeerProtocol::PeerHostTopology AppState::BuildLocalPeerTopology() const
             if (inact.isBuiltin || !ccd.IsSoftDisconnected(inact.stableKey)) continue;
             appendSoftDisconnectedDesc(inact.stableKey, &inact);
         }
-    }
-
-    // 附带已记忆但当前切走（离线）的外接 DDC 显示器锚定端口，便于对端自动学习本机端口码
-    for (auto const& pref : Config::LoadExternalDisplayPrefs())
-    {
-        if (pref.displayKey.empty() || emittedKeys.count(pref.displayKey) > 0 || emittedKeysLower.contains(toLowerAscii(pref.displayKey))) continue;
-        if (!pref.anchoredLocalInputCode.has_value() || *pref.anchoredLocalInputCode == 0) continue;
-        PeerProtocol::PeerDisplayDescriptor d{};
-        d.displayKey = pref.displayKey;
-        d.name = pref.edidHardwareId.empty() ? pref.displayKey : pref.edidHardwareId;
-        d.pnpId = pref.edidHardwareId;
-        d.isActive = false;
-        d.supportsDdcInput = true;
-        d.anchoredVcp60 = static_cast<int>(*pref.anchoredLocalInputCode);
-        topo.displays.push_back(std::move(d));
     }
 
     // 发布本机智能显示器物理端口声明（含软断开或持久库活跃且端口可信的孤儿屏），供对端 PeerLink 绕过 hw.unplugged 误剪除与异构/同构 Soft KVM 交接

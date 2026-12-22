@@ -564,7 +564,8 @@ enum PhysicalTopologyEngine {
                 } else {
                     active = (activePortId != nil && port.portId == activePortId && hostUi >= 0)
                 }
-                let canActivate = hostUi >= 0 && (workingPorts.count >= 2 || true)
+                let hasBoundEndpoint = (port.endpointKey != nil && !port.endpointKey!.isEmpty)
+                let canActivate = hostUi >= 0 && hasBoundEndpoint
                 return ResolvedPhysicalPort(
                     portId: port.portId,
                     monitorKey: stableKey,
@@ -765,7 +766,7 @@ enum PhysicalTopologyEngine {
                 let kind = ep.descriptor.isBuiltin ? "other" : (ep.transport ?? "other")
                 let defaultLabel: String
                 if ep.descriptor.isBuiltin {
-                    defaultLabel = "内建"
+                    defaultLabel = "内置"
                 } else if kind == "dp" || kind == "hdmi" || kind == "usbc" {
                     defaultLabel = PhysicalPortEntry.defaultLabel(forKind: kind)
                 } else {
@@ -787,13 +788,14 @@ enum PhysicalTopologyEngine {
 
             let resolvedPorts: [ResolvedPhysicalPort] = workingPorts.map { port in
                 let hostUi = uiHostId(for: port.hostId)
+                let hasBoundEndpoint = (port.endpointKey != nil && !port.endpointKey!.isEmpty)
                 let active: Bool
                 if port.endpointKey == ep.endpointKey {
                     active = ep.descriptor.isActive
                 } else {
-                    active = (override?.activePortId == port.portId && hostUi >= 0)
+                    active = false
                 }
-                let canActivate = hostUi >= 0 && (workingPorts.count >= 2 || !active)
+                let canActivate = hostUi >= 0 && hasBoundEndpoint && (workingPorts.count >= 2 || !active)
                 return ResolvedPhysicalPort(
                     portId: port.portId,
                     monitorKey: stableKey,
@@ -1045,6 +1047,8 @@ enum PhysicalTopologyEngine {
               let port = mon.ports.first(where: { $0.portId == portId }),
               port.host >= 0,
               port.hostId != nil,
+              let boundEndpointKey = port.endpointKey,
+              !boundEndpointKey.isEmpty,
               port.canActivate else {
             return nil
         }
@@ -1112,6 +1116,7 @@ enum PhysicalTopologyEngine {
     ) -> PhysicalTopologyConfig? {
         guard let spec = manualPortSpec(for: kindCode),
               let mon = resolved.monitors.first(where: { $0.stableKey == monitorKey }),
+              !mon.builtin,
               mon.ports.count < maxPortsPerMonitor else {
             return nil
         }

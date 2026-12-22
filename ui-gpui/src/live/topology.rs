@@ -1090,28 +1090,30 @@ impl Kit {
             .children(mon.ports.iter().map(|p| {
                 self.topology_port_pill(mon, p, selected, is_live, jade, port_bounds.clone())
             }))
-            .child(
-                row()
-                    .id(("topo-add", mon_id as usize))
-                    .focusable()
-                    .tab_stop(true)
-                    .cursor_pointer()
-                    .size(ui(26.))
-                    .justify_center()
-                    .rounded_full()
-                    .bg(self.face.opacity(0.72))
-                    .border_1()
-                    .border_color(self.line)
-                    .when(mon.ports.len() >= 8, |d| d.opacity(0.42))
-                    .hover(|s| s.opacity(0.78))
-                    .child(self.icon("plus", 12.).text_color(self.sub))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |e, window, cx| {
-                        cx.stop_propagation();
-                        let (x, y) = menu_pos(e.position(), window);
-                        dispatch(Action::TopoMenu(Some(TopoMenu::AddPort(mon_id, x, y))));
-                    }),
-            );
+            .when(!mon.builtin, |d| {
+                d.child(
+                    row()
+                        .id(("topo-add", mon_id as usize))
+                        .focusable()
+                        .tab_stop(true)
+                        .cursor_pointer()
+                        .size(ui(26.))
+                        .justify_center()
+                        .rounded_full()
+                        .bg(self.face.opacity(0.72))
+                        .border_1()
+                        .border_color(self.line)
+                        .when(mon.ports.len() >= 8, |d| d.opacity(0.42))
+                        .hover(|s| s.opacity(0.78))
+                        .child(self.icon("plus", 12.).text_color(self.sub))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |e, window, cx| {
+                            cx.stop_propagation();
+                            let (x, y) = menu_pos(e.position(), window);
+                            dispatch(Action::TopoMenu(Some(TopoMenu::AddPort(mon_id, x, y))));
+                        }),
+                )
+            });
 
         col()
             .items_center()
@@ -1298,29 +1300,39 @@ pub(crate) fn menu_overlay(k: &Kit, window: &Window) -> Option<Stateful<Div>> {
                     }
                 }
             }
-            if !items.is_empty() {
-                items.push(div().h(ui(1.)).bg(k.line).my(ui(3.)).into_any_element());
-            }
-            if mon.ports.len() >= 8 {
+            if !mon.builtin {
+                if !items.is_empty() {
+                    items.push(div().h(ui(1.)).bg(k.line).my(ui(3.)).into_any_element());
+                }
+                if mon.ports.len() >= 8 {
+                    items.push(
+                        row()
+                            .h(ui(28.))
+                            .px(ui(10.))
+                            .child(txt("已达 8 个接口上限", 11.).text_color(k.sub))
+                            .into_any_element(),
+                    );
+                } else {
+                    for (code, label) in [(1u32, "添加 DP 接口"), (2, "添加 HDMI 接口"), (3, "添加 USB-C 接口")] {
+                        items.push(
+                            menu_row(
+                                k,
+                                &format!("tm-add-{mon_id}-{code}"),
+                                label,
+                                topo_action(is_live, mon_id, "layout.topo.portAdd", code),
+                            )
+                            .into_any_element(),
+                        );
+                    }
+                }
+            } else if items.is_empty() {
                 items.push(
                     row()
                         .h(ui(28.))
                         .px(ui(10.))
-                        .child(txt("已达 8 个接口上限", 11.).text_color(k.sub))
+                        .child(txt("内置屏幕不可合并或增删接口", 11.).text_color(k.sub))
                         .into_any_element(),
                 );
-            } else {
-                for (code, label) in [(1u32, "添加 DP 接口"), (2, "添加 HDMI 接口"), (3, "添加 USB-C 接口")] {
-                    items.push(
-                        menu_row(
-                            k,
-                            &format!("tm-add-{mon_id}-{code}"),
-                            label,
-                            topo_action(is_live, mon_id, "layout.topo.portAdd", code),
-                        )
-                        .into_any_element(),
-                    );
-                }
             }
             (x as f32, y as f32, items)
         }

@@ -739,7 +739,8 @@ namespace PhysicalTopology
                 {
                     active = (activePortId.has_value() && port.portId == *activePortId && hostUi >= 0);
                 }
-                bool const canActivate = (hostUi >= 0);
+                bool const hasBoundEndpoint = port.endpointKey.has_value() && !port.endpointKey->empty();
+                bool const canActivate = (hostUi >= 0) && hasBoundEndpoint;
                 resolvedPorts.push_back(ResolvedPhysicalPort{
                     port.portId,
                     stableKey,
@@ -1015,7 +1016,7 @@ namespace PhysicalTopology
                 std::string defaultLabel;
                 if (ep.descriptor.isBuiltin)
                 {
-                    defaultLabel = "\xE5\x86\x85\xE5\xBB\xBA"; // 内建
+                    defaultLabel = "\xE5\x86\x85\xE7\xBD\xAE"; // 内置
                 }
                 else
                 {
@@ -1041,17 +1042,13 @@ namespace PhysicalTopology
             for (auto const& port : workingPorts)
             {
                 int32_t const hostUi = uiHostIdFor(port.hostId);
+                bool const hasBoundEndpoint = port.endpointKey.has_value() && !port.endpointKey->empty();
                 bool active = false;
                 if (port.endpointKey.has_value() && *port.endpointKey == ep.endpointKey)
                 {
                     active = ep.descriptor.isActive;
                 }
-                else
-                {
-                    active = (ov != nullptr && ov->activePortId.has_value()
-                        && *ov->activePortId == port.portId && hostUi >= 0);
-                }
-                bool const canActivate = (hostUi >= 0) && (workingPorts.size() >= 2u || !active);
+                bool const canActivate = (hostUi >= 0) && hasBoundEndpoint && (workingPorts.size() >= 2u || !active);
                 resolvedPorts.push_back(ResolvedPhysicalPort{
                     port.portId,
                     stableKey,
@@ -1380,7 +1377,8 @@ namespace PhysicalTopology
                 break;
             }
         }
-        if (!mon || !port || port->host < 0 || !port->hostId.has_value() || !port->canActivate)
+        if (!mon || !port || port->host < 0 || !port->hostId.has_value()
+            || !port->endpointKey.has_value() || port->endpointKey->empty() || !port->canActivate)
         {
             return std::nullopt;
         }
@@ -1491,7 +1489,7 @@ namespace PhysicalTopology
         {
             if (m.stableKey == monitorKey) { mon = &m; break; }
         }
-        if (!mon || mon->ports.size() >= kMaxPortsPerMonitor) return std::nullopt;
+        if (!mon || mon->builtin || mon->ports.size() >= kMaxPortsPerMonitor) return std::nullopt;
 
         PeerProtocol::PhysicalTopologyConfig next = config;
         bool const ok = Detail::MutateMonitorPorts(*mon, next, nowMs,
