@@ -179,6 +179,76 @@ pub(crate) fn preview_v27_cards(m: &Model) -> Vec<V27Card> {
         .collect()
 }
 
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) struct MonitorArtworkMetrics {
+    pub sw: f32,
+    pub sh: f32,
+    pub bezel: f32,
+    pub outer_r: f32,
+    pub inner_r: f32,
+    pub neck_w: f32,
+    pub neck_h: f32,
+    pub base_w: f32,
+    pub base_h: f32,
+    pub base_r: f32,
+}
+
+pub(crate) fn monitor_artwork_metrics(
+    shape: V27Shape,
+    box_w: f32,
+    box_h: f32,
+) -> MonitorArtworkMetrics {
+    let avail_w = (box_w - 2.0).max(16.0);
+    let avail_h = (box_h - 2.0).max(16.0);
+    let (sw, sh, neck_w, neck_h, base_w, base_h, base_r) = match shape {
+        V27Shape::Book => {
+            let base_h = (box_h * 0.045).clamp(3.0, 6.0);
+            let max_lid_w = (box_w / 1.17).min(avail_w).max(12.0);
+            let max_lid_h = (avail_h - base_h).max(10.0);
+            let s = (max_lid_w / 16.0).min(max_lid_h / 10.0);
+            let sw = s * 16.0;
+            let sh = s * 10.0;
+            let base_w = (sw * 1.17).min(box_w);
+            let base_r = (base_h * 1.4).clamp(3.0, 7.0);
+            (sw, sh, 0.0, 0.0, base_w, base_h, base_r)
+        }
+        V27Shape::Wide | V27Shape::Vertical => {
+            let neck_h = (box_h * 0.11).clamp(6.0, 18.0);
+            let base_h = (box_h * 0.032).clamp(2.0, 5.0);
+            let max_sh = (avail_h - neck_h - base_h).max(12.0);
+            let (aw, ah) = if shape == V27Shape::Wide {
+                (16.0, 9.0)
+            } else {
+                (9.0, 16.0)
+            };
+            let s = (avail_w / aw).min(max_sh / ah);
+            let sw = s * aw;
+            let sh = s * ah;
+            let diag_ref = sw.max(sh);
+            let neck_w = (diag_ref * 0.17).clamp(8.5, 28.0).min(sw * 0.55);
+            let base_w = (diag_ref * 0.42).clamp(21.0, 74.0).min(avail_w * 0.92);
+            let base_r = (base_h * 1.2).clamp(2.0, 4.0);
+            (sw, sh, neck_w, neck_h, base_w, base_h, base_r)
+        }
+    };
+    let min_side = sw.min(sh);
+    let bezel = (min_side * 0.055).clamp(2.0, 5.0);
+    let outer_r = (min_side * 0.10).clamp(4.0, 9.0);
+    let inner_r = (outer_r - bezel).max(1.5);
+    MonitorArtworkMetrics {
+        sw,
+        sh,
+        bezel,
+        outer_r,
+        inner_r,
+        neck_w,
+        neck_h,
+        base_w,
+        base_h,
+        base_r,
+    }
+}
+
 impl Kit {
     fn topology_button(&self) -> Button {
         let target = live::rebuild_target();
@@ -282,20 +352,18 @@ impl Kit {
         };
         svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="40" viewBox="0 0 48 40" fill="none" stroke="white" stroke-width="2.6" stroke-linecap="round"><rect x="3" y="3" width="42" height="27" rx="5"/><path d="{base}"/></svg>"#).as_bytes()).w(ui(39.)).h(ui(32.)).text_color(self.ink.opacity(if off {0.38} else {1.}))
     }
-    fn v27_mini_monitor(&self, shape: V27Shape, asleep: bool) -> Div {
-        let (sw, sh) = match shape {
-            V27Shape::Vertical => (27., 46.),
-            V27Shape::Wide => (52., 31.),
-            V27Shape::Book => (46., 31.),
-        };
-        let screen = div()
-            .w(ui(sw))
-            .h(ui(sh))
-            .rounded(ui(4.))
-            .border_2()
-            .border_color(rgb(0x202126))
+    pub(crate) fn monitor_artwork(
+        &self,
+        shape: V27Shape,
+        asleep: bool,
+        box_w: f32,
+        box_h: f32,
+    ) -> Div {
+        let m = monitor_artwork_metrics(shape, box_w, box_h);
+        let panel = div()
+            .size_full()
+            .rounded(ui(m.inner_r))
             .overflow_hidden()
-            .shadow(vec![shade(3., 5., 0x11111122)])
             .when_else(
                 asleep,
                 |d| d.bg(rgb(0x2a2b30)),
@@ -307,14 +375,23 @@ impl Kit {
                     )
                 },
             );
+        let screen = div()
+            .w(ui(m.sw))
+            .h(ui(m.sh))
+            .rounded(ui(m.outer_r))
+            .p(ui(m.bezel))
+            .bg(rgb(0x202126))
+            .when(self.m.dark, |d| d.border_1().border_color(rgb(0x3b3e46)))
+            .shadow(vec![shade(3., 6., 0x11111122)])
+            .child(panel);
         let stand = col().items_center().when_else(
             shape == V27Shape::Book,
             |d| {
                 d.child(
                     div()
-                        .w(ui(54.))
-                        .h(ui(3.))
-                        .rounded_b(ui(5.))
+                        .w(ui(m.base_w))
+                        .h(ui(m.base_h))
+                        .rounded_b(ui(m.base_r))
                         .bg(linear_gradient(
                             180.,
                             linear_color_stop(rgb(0x85878e), 0.),
@@ -323,28 +400,37 @@ impl Kit {
                 )
             },
             |d| {
-                d.child(div().w(ui(9.)).h(ui(6.)).bg(linear_gradient(
-                    180.,
-                    linear_color_stop(rgb(0x85878e), 0.),
-                    linear_color_stop(rgb(0xd1d2d6), 1.),
-                )))
+                d.child(
+                    div()
+                        .w(ui(m.neck_w))
+                        .h(ui(m.neck_h))
+                        .bg(linear_gradient(
+                            180.,
+                            linear_color_stop(rgb(0x85878e), 0.),
+                            linear_color_stop(rgb(0xd1d2d6), 1.),
+                        )),
+                )
                 .child(
                     div()
-                        .w(ui(22.))
-                        .h(ui(2.))
-                        .rounded(ui(3.))
+                        .w(ui(m.base_w))
+                        .h(ui(m.base_h))
+                        .rounded(ui(m.base_r))
                         .bg(rgb(0x94969c)),
                 )
             },
         );
         col()
-            .w(ui(54.))
-            .h(ui(56.))
+            .w(ui(box_w))
+            .h(ui(box_h))
             .flex_none()
             .items_center()
             .justify_center()
             .child(screen)
             .child(stand)
+    }
+
+    fn v27_mini_monitor(&self, shape: V27Shape, asleep: bool) -> Div {
+        self.monitor_artwork(shape, asleep, 54., 56.)
     }
 
     pub(crate) fn v27_card(&self, card: &V27Card) -> Div {
@@ -1567,5 +1653,33 @@ mod tests {
             v27_body_hint(&V27Routes::Hidden, &V27Brightness::Hidden),
             None
         );
+    }
+
+    #[test]
+    fn monitor_artwork_metrics_scale_proportionally_across_all_shapes_and_sizes() {
+        for (box_w, box_h) in [(54.0, 56.0), (196.0, 157.0), (96.0, 68.0)] {
+            let wide = super::monitor_artwork_metrics(V27Shape::Wide, box_w, box_h);
+            assert!(wide.sw > wide.sh, "wide must be landscape at {box_w}x{box_h}");
+            assert!((wide.sw / wide.sh - 16.0 / 9.0).abs() < 0.02);
+            assert!(wide.neck_w >= 8.5 && wide.neck_h >= 6.0);
+            assert!(wide.base_w >= 21.0 && wide.base_h >= 2.0);
+            assert!(wide.sw <= box_w && wide.sh + wide.neck_h + wide.base_h <= box_h + 0.05);
+            assert!(wide.bezel >= 2.0 && wide.inner_r >= 1.5);
+
+            let vert = super::monitor_artwork_metrics(V27Shape::Vertical, box_w, box_h);
+            assert!(vert.sh > vert.sw, "vertical must be portrait at {box_w}x{box_h}");
+            assert!((vert.sw / vert.sh - 9.0 / 16.0).abs() < 0.02);
+            assert!(vert.neck_w >= 8.5 && vert.neck_h >= 6.0);
+            assert!(vert.base_w >= 21.0 && vert.base_h >= 2.0);
+            assert!(vert.sw <= box_w && vert.sh + vert.neck_h + vert.base_h <= box_h + 0.05);
+
+            let book = super::monitor_artwork_metrics(V27Shape::Book, box_w, box_h);
+            assert!(book.sw > book.sh, "book must be 16:10 at {box_w}x{box_h}");
+            assert!((book.sw / book.sh - 16.0 / 10.0).abs() < 0.02);
+            assert_eq!(book.neck_w, 0.0);
+            assert_eq!(book.neck_h, 0.0);
+            assert!(book.base_w > book.sw && book.base_w <= box_w + 0.05);
+            assert!(book.base_h >= 3.0 && book.sh + book.base_h <= box_h + 0.05);
+        }
     }
 }

@@ -660,9 +660,9 @@ impl Kit {
                 .h_full()
                 .px(ui(12.))
                 .rounded_full()
-                .text_color(fg)
-                .child(txt(label, 12.).font_weight(FontWeight::MEDIUM));
+                .text_color(fg);
             self.thumb(button, "layout-view", t, self.ink, vec![])
+                .child(txt(label, 12.).font_weight(FontWeight::MEDIUM))
         };
         self.track()
             .h(ui(34.))
@@ -1785,5 +1785,27 @@ mod tests {
         assert!(full.off);
         assert!(!full.offline);
         assert!(full.active_on_local);
+    }
+
+    #[test]
+    fn layout_tabs_selected_and_inactive_colors_have_clear_contrast_in_all_presets() {
+        let luma = |c: gpui::Rgba| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+        for (dark, soft) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut m = crate::model::Model::default();
+            m.dark = dark;
+            m.soft = soft;
+            let kit = crate::kit::Kit::new(m);
+            let active_fg = crate::motion::mix(kit.sub, kit.face, 1.0);
+            let active_bg = kit.ink;
+            assert!(
+                (luma(active_fg) - luma(active_bg)).abs() > 0.55,
+                "active layout_tab text vs ink pill lacks contrast for dark={dark}, soft={soft}"
+            );
+            let inactive_fg = crate::motion::mix(kit.sub, kit.face, 0.0);
+            assert!(
+                (luma(inactive_fg) - luma(kit.pad)).abs() > 0.25,
+                "inactive layout_tab text vs pad track lacks contrast for dark={dark}, soft={soft}"
+            );
+        }
     }
 }
