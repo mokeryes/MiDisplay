@@ -274,6 +274,7 @@ final class AppState: ObservableObject {
     var onRequestGracefulQuit: (() -> Void)?
     private let deferStartupServices: Bool
     private var hasStartedDeferredServices = false
+    private var hasLoadedMonitors = false
 
     private var isOnboardingVisible = false
     private var isSettingsVisible = false
@@ -430,6 +431,8 @@ final class AppState: ObservableObject {
         }
         // 启动即把已映射到智能屏的配置固化为 UUID 身份（旧版仅含 DisplayID 的配置在此无损升级）
         syncLinkedDisplayIdentities()
+        hasLoadedMonitors = true
+        syncExternalDisplayControllers()
 
         if let saved = Config.selectedMonitorId, controllers.contains(where: { $0.id == saved }) {
             selectedMonitorId = saved
@@ -585,8 +588,9 @@ final class AppState: ObservableObject {
     }
 
     private func syncExternalDisplayControllers() {
+        guard hasLoadedMonitors else { return }
         let externalDisplays = systemDisplays.filter {
-            $0.isPhysicalExternal && !$0.isSmartMonitor && ($0.isActive || $0.isOnline)
+            $0.isPhysicalExternal && (!$0.isSmartMonitor || resolvedMonitor(for: $0.id) == nil) && ($0.isActive || $0.isOnline)
         }
         var existingByDisplayId = Dictionary(uniqueKeysWithValues: externalControllers.map { ($0.displayId, $0) })
         var existingByKey = Dictionary(uniqueKeysWithValues: externalControllers.map { ($0.displayKey, $0) })
@@ -712,6 +716,12 @@ final class AppState: ObservableObject {
                     guard let fallback = fallbackOnlineController else { return nil }
                     return .smart(fallback, displayId: hudDisplayId(for: fallback, policy: policy))
                 case .offlineOrUnboundSmartMonitor:
+                    if !isVolumeKey,
+                       resolvedMonitor(for: displayId) == nil,
+                       let ext = externalController(forDisplayId: displayId),
+                       ext.canHandleBrightnessKey {
+                        return .external(ext, displayId: displayId)
+                    }
                     guard let fallback = fallbackOnlineController else { return nil }
                     if isVolumeKey && !fallback.canHandleVolumeKey { return nil }
                     return .smart(fallback, displayId: hudDisplayId(for: fallback, policy: policy))
@@ -856,6 +866,7 @@ final class AppState: ObservableObject {
         selectedPanelMonitor = .smart(profile.id)
         Config.onboardingCompleted = true
         persistMonitors()
+        syncExternalDisplayControllers()
         controller.start()
         objectWillChange.send()
         return controller
@@ -869,6 +880,7 @@ final class AppState: ObservableObject {
         controller.updateProfile(profile)
         Config.onboardingCompleted = true
         persistMonitors()
+        syncExternalDisplayControllers()
         evaluateOffHostDisconnect()
         objectWillChange.send()
     }
@@ -912,6 +924,7 @@ final class AppState: ObservableObject {
             brightnessKeyTarget = .cursor
         }
         persistMonitors()
+        syncExternalDisplayControllers()
         evaluateOffHostDisconnect()
         objectWillChange.send()
     }
@@ -3944,6 +3957,7 @@ final class AppState: ObservableObject {
                 sourceController.updateProfile(srcProfile)
                 targetController.updateProfile(dstProfile)
                 persistMonitors()
+                syncExternalDisplayControllers()
                 objectWillChange.send()
             } else if let sourceController {
                 let sourceBluetooth = sourceController.profile.bluetooth
@@ -4091,6 +4105,7 @@ final class AppState: ObservableObject {
         }
         if changed {
             persistMonitors()
+            syncExternalDisplayControllers()
             evaluateOffHostDisconnect()
             objectWillChange.send()
         }
@@ -4143,6 +4158,7 @@ final class AppState: ObservableObject {
             controller.updateProfile(updated)
         }
         persistMonitors()
+        syncExternalDisplayControllers()
         evaluateOffHostDisconnect()
         objectWillChange.send()
 

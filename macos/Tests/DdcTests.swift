@@ -1090,6 +1090,71 @@ func runDdcTests() {
         try ddcExpect(lgCandidates.contains(where: { $0.spec == DdcInputPortSpec(vcpOpcode: 0xF4, value: 0x0090) }), "LG 品牌应提供 0xF4 专有切源候选")
     }
 
+    check("未配对智能屏 allowSmartFallback Tier 降级路由") {
+        let smart = SystemDisplayInfo(
+            id: 30,
+            name: "Redmi G Pro 27U",
+            isBuiltin: false,
+            isActive: true,
+            isOnline: true,
+            isMain: false,
+            width: 3840,
+            height: 2160,
+            vendorId: 0x61A9,
+            modelId: 0x27B3
+        )
+        let anchor = DdcLocalPortAnchor(
+            edidDisplayKey: smart.edidDisplayKey,
+            anchoredLocalInputCode: 0x0F,
+            transportFamily: .dp
+        )
+        let ddcOkProbe = DdcProbeResult(
+            displayId: smart.id,
+            hasI2CTransport: true,
+            capabilities: DdcCapabilitiesSummary(supportsBrightness: true),
+            initialBrightnessPercent: 50,
+            initialVolumePercent: nil,
+            initialMuted: nil,
+            localPortAnchor: anchor
+        )
+        let noDdcProbe = DdcProbeResult(
+            displayId: smart.id,
+            hasI2CTransport: false,
+            capabilities: .none,
+            initialBrightnessPercent: nil,
+            initialVolumePercent: nil,
+            initialMuted: nil,
+            localPortAnchor: anchor
+        )
+
+        // 默认 allowSmartFallback = false 保持既有 .smartMonitor 语义
+        try ddcExpectEqual(
+            DisplayBackendClassifier.classifyTier(display: smart, probeResult: nil),
+            .smartMonitor
+        )
+        // allowSmartFallback = true 时按 DDC / SDR Gamma / EDR·强制·写入失败 Alpha 遮罩降级
+        try ddcExpectEqual(
+            DisplayBackendClassifier.classifyTier(display: smart, probeResult: ddcOkProbe, allowSmartFallback: true),
+            .hardwareDdc
+        )
+        try ddcExpectEqual(
+            DisplayBackendClassifier.classifyTier(display: smart, probeResult: noDdcProbe, allowSmartFallback: true),
+            .softwareGamma
+        )
+        try ddcExpectEqual(
+            DisplayBackendClassifier.classifyTier(display: smart, probeResult: noDdcProbe, maximumEdrComponentValue: 2.0, allowSmartFallback: true),
+            .alphaOverlay
+        )
+        try ddcExpectEqual(
+            DisplayBackendClassifier.classifyTier(display: smart, probeResult: noDdcProbe, userForceAlphaOverlay: true, allowSmartFallback: true),
+            .alphaOverlay
+        )
+        try ddcExpectEqual(
+            DisplayBackendClassifier.classifyTier(display: smart, probeResult: noDdcProbe, gammaWriteFailed: true, allowSmartFallback: true),
+            .alphaOverlay
+        )
+    }
+
     if failed == 0 {
         print("✅ 全部 \(passed) 项 DDC/CI & SoftwareGamma 单元测试通过")
     } else {
