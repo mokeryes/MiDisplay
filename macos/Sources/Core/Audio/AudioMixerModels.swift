@@ -1130,6 +1130,131 @@ public enum AudioAecDecision {
     }
 }
 
+// MARK: - 0x45 Remote System Audio Subscription Policy (Cross-Platform Symmetric)
+
+public enum AudioStreamSubscriptionPolicy {
+    /// 0x45 `wantSystemAudio` 远端系统音频订阅纯策略判定（与 Windows `StateReducer::ShouldSubscribeRemoteSystemAudio` 严格对称）：
+    /// - 对端音源静音或音量为 0 时恒返回 `false`；
+    /// - 本机存在健康活跃输出路由对端时必须返回 `true`；
+    /// - 仅为了 AEC3 远端参考订阅对端系统音频时，必须同时满足：
+    ///   `aecEnabled && captureLocalMic && anyPeerWantsMic && anyActiveRemoteLoudspeakerRoutesPeer`；
+    ///   严禁空载（无跨机输出路由且对端未订阅本机麦）时仅因本机装有虚拟麦就发 `wantSys=1` 把对端拖出 `DirectHardwareBypass`。
+    public static func shouldSubscribeRemoteSystemAudio(
+        peerSourceUnmuted: Bool,
+        anyActiveLocalOutputRoutesPeer: Bool,
+        aecEnabled: Bool,
+        captureLocalMic: Bool,
+        anyPeerWantsMic: Bool,
+        anyActiveRemoteLoudspeakerRoutesPeer: Bool
+    ) -> Bool {
+        guard peerSourceUnmuted else { return false }
+        if anyActiveLocalOutputRoutesPeer { return true }
+        return aecEnabled
+            && captureLocalMic
+            && anyPeerWantsMic
+            && anyActiveRemoteLoudspeakerRoutesPeer
+    }
+
+    /// 基于完整混音状态与端点目录的 `wantSystemAudio` 订阅判定（供 `AudioMixerCoordinator` 与单测共用）。
+    public static func shouldSubscribeRemoteSystemAudio<S: Sequence>(
+        state: DistributedAudioMixerState,
+        catalog: [AudioEndpointDescriptor],
+        onlineHostIds: S,
+        localHostId: String,
+        peerHostId: String?,
+        anyPeerWantsMic: Bool,
+        localHasVirtualMicSink: Bool,
+        autoSpeakerAecEnabled: Bool,
+        degradedOutputGlobalIds: Set<String> = []
+    ) -> Bool where S.Element == String {
+        guard let peerHostId, !peerHostId.isEmpty, !localHostId.isEmpty else { return false }
+        let onlineSet = Set(onlineHostIds)
+        guard onlineSet.contains(peerHostId) else { return false }
+
+        let peerHostState = state.hostSources[peerHostId]
+        let peerSourceUnmuted = !(peerHostState?.muted ?? false) && ((peerHostState?.volume ?? 100) > 0)
+        guard peerSourceUnmuted else { return false }
+
+        var anyActiveLocalOutputRoutesPeer = false
+        var anyActiveRemoteLoudspeakerRoutesPeer = false
+        for desc in catalog {
+            guard !desc.isInput,
+                  desc.isOnline,
+                  !desc.isSuspendedByDisconnect,
+                  onlineSet.contains(desc.hostId),
+                  !degradedOutputGlobalIds.contains(desc.globalId) else {
+                continue
+            }
+            guard let outState = state.outputDevices[desc.globalId],
+                  !outState.muted,
+                  outState.volume > 0 else {
+                continue
+            }
+            let routed = AudioMixerStateReducer.resolveEffectiveRoutedHosts(
+                state: state,
+                outputGlobalId: desc.globalId,
+                onlineHostIds: onlineSet
+            )
+            guard routed.contains(peerHostId) else { continue }
+            if desc.hostId == localHostId {
+                anyActiveLocalOutputRoutesPeer = true
+            } else if desc.isLoudspeakerOutput {
+                anyActiveRemoteLoudspeakerRoutesPeer = true
+            }
+        }
+
+        var activeMicOnLocal = false
+        var activeMicMuted = false
+        if let activeMicId = state.activeMicGlobalId, !activeMicId.isEmpty {
+            activeMicOnLocal = catalog.contains {
+                $0.isInput && $0.globalId == activeMicId && $0.hostId == localHostId && $0.isOnline
+            }
+            if let micState = state.micStates[activeMicId] {
+                activeMicMuted = micState.muted || micState.volume <= 0
+            }
+        }
+        let localReceivesMic = AudioMixerStateReducer.resolveMicReceiveEnabled(
+            micReceivers: state.micReceivers,
+            hostId: localHostId
+        )
+        let captureLocalMic = activeMicOnLocal
+            && !activeMicMuted
+            && (anyPeerWantsMic || (localReceivesMic && localHasVirtualMicSink))
+        let aecEnabled = AudioAecDecision.shouldActivateAec3(
+            state: state,
+            catalog: catalog,
+            onlineHostIds: onlineSet,
+            autoSpeakerAecEnabled: autoSpeakerAecEnabled,
+            degradedOutputGlobalIds: degradedOutputGlobalIds
+        )
+
+        return shouldSubscribeRemoteSystemAudio(
+            peerSourceUnmuted: peerSourceUnmuted,
+            anyActiveLocalOutputRoutesPeer: anyActiveLocalOutputRoutesPeer,
+            aecEnabled: aecEnabled,
+            captureLocalMic: captureLocalMic,
+            anyPeerWantsMic: anyPeerWantsMic,
+            anyActiveRemoteLoudspeakerRoutesPeer: anyActiveRemoteLoudspeakerRoutesPeer
+        )
+    }
+}
+
+// MARK: - ProcessTap Native Direct Output Suppression Policy
+
+public enum AudioProcessTapPolicy {
+    /// 决定 `CoreAudioProcessTapCapture` 是否应开启 `.mutedWhenTapped` 阻断 Mac 本机默认输出直出：
+    /// - 仅当本机默认输出正由健康本地 AUHAL sink 接管渲染（防双重回放）或 `needSilenceSuppressionTap == true`
+    ///   （本机默认输出明确被要求静默，如仅路由远端、存在瞬态降级输出或不支持硬件静音的未激活默认输出）时返回 `true`；
+    /// - 当 `healthyActiveLocalOutputs` 不包含默认输出（含为空）且 `!needSilenceSuppressionTap` 时返回 `false`，
+    ///   避免仅因远端订阅开启 `processTap` 时无条件静音 Mac 本机声音。
+    public static func shouldSuppressNativeDirectOutput(
+        defaultOutputIsHealthyActiveLocalSink: Bool,
+        needSilenceSuppressionTap: Bool
+    ) -> Bool {
+        defaultOutputIsHealthyActiveLocalSink || needSilenceSuppressionTap
+    }
+}
+
 // MARK: - DirectHardwareBypass Zero-Latency Policy (§3.3.3)
 
 public enum AudioBypassPolicy {
