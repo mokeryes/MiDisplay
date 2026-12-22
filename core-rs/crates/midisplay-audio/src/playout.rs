@@ -723,6 +723,10 @@ pub struct SyncJitterPlayoutBuffer {
     consecutive_empty_blocks: u32,
     /// Solo mode minimum priming frames (default `960` = 20 ms wired @ 48 kHz, `1536` = 32 ms Wi-Fi).
     solo_target_frames: usize,
+    /// Recent callback block sizes for spike-resistant steady-state nominal block-size tracking.
+    out_frames_history: [usize; 5],
+    out_frames_history_len: usize,
+    out_frames_history_pos: usize,
     /// Virtual consumed unified acoustic PTS cursor for Zero-Ratchet late drops.
     consumed_pts_us: Option<i64>,
     last_sync_epoch: u16,
@@ -761,6 +765,9 @@ impl SyncJitterPlayoutBuffer {
             dtx_sleeping: false,
             consecutive_empty_blocks: 0,
             solo_target_frames: default_solo_target_frames,
+            out_frames_history: [0; 5],
+            out_frames_history_len: 0,
+            out_frames_history_pos: 0,
             consumed_pts_us: None,
             last_sync_epoch: 0,
             last_enqueued_sync_epoch: None,
@@ -778,6 +785,46 @@ impl SyncJitterPlayoutBuffer {
         let frames = ((target_ms.clamp(2.0, 120.0) * 1e-3) * (self.sample_rate_hz as f32)).round()
             as usize;
         self.solo_target_frames = frames.max(96);
+    }
+
+    #[inline]
+    fn median_out_frames(&self) -> usize {
+        let len = self.out_frames_history_len;
+        if len == 0 {
+            return 0;
+        }
+        let mut sorted = [0usize; 5];
+        sorted[..len].copy_from_slice(&self.out_frames_history[..len]);
+        for i in 1..len {
+            let key = sorted[i];
+            let mut j = i;
+            while j > 0 && sorted[j - 1] > key {
+                sorted[j] = sorted[j - 1];
+                j -= 1;
+            }
+            sorted[j] = key;
+        }
+        sorted[(len - 1) / 2]
+    }
+
+    #[inline]
+    fn observe_nominal_out_frames(&mut self, out_frames: usize) -> usize {
+        self.out_frames_history[self.out_frames_history_pos] = out_frames;
+        self.out_frames_history_pos =
+            (self.out_frames_history_pos + 1) % self.out_frames_history.len();
+        if self.out_frames_history_len < self.out_frames_history.len() {
+            self.out_frames_history_len += 1;
+        }
+        self.median_out_frames()
+    }
+
+    /// Returns the current steady-state Solo mode target depth in frames (protected against
+    /// single-callback block-size spikes).
+    #[inline]
+    pub fn effective_solo_target_frames(&self) -> usize {
+        let nominal = self.median_out_frames();
+        self.solo_target_frames
+            .max(nominal.saturating_add(480).saturating_add(48))
     }
 
     #[inline]
@@ -849,6 +896,9 @@ impl SyncJitterPlayoutBuffer {
         self.primed = false;
         self.dtx_sleeping = false;
         self.consecutive_empty_blocks = 0;
+        self.out_frames_history = [0; 5];
+        self.out_frames_history_len = 0;
+        self.out_frames_history_pos = 0;
         self.consumed_pts_us = None;
         self.last_sync_epoch = 0;
         self.last_enqueued_sync_epoch = None;
@@ -891,9 +941,12 @@ impl SyncJitterPlayoutBuffer {
             .is_some_and(|prev| prev != sync_epoch);
         let flag_jump = (sync_flags & SYNC_FLAG_CLOCK_JUMP) != 0;
         let timeline_switch = mode_switched || epoch_switched || flag_jump;
+        let packet_duration_us = (frames as i64) * 1_000_000 / i64::from(self.sample_rate_hz);
+        let forward_jump_threshold_us = packet_duration_us.saturating_mul(2).max(15_000);
 
         // Zero-Ratchet late packet discard invariant (§5.5.1), with smooth timeline-switch bypass
-        // for legitimate mode/epoch/clock-convergence transitions so they never lock into silence.
+        // for legitimate mode/epoch/clock-convergence transitions (both backward and forward PTS
+        // jumps) so they never lock into silence or trigger false PLC/underrun storms.
         let mut reset_for_timeline_switch = false;
         if let Some(consumed) = self.consumed_pts_us {
             if acoustic_pts_us.saturating_add(ZERO_RATCHET_LATE_DROP_US) < consumed {
@@ -904,10 +957,28 @@ impl SyncJitterPlayoutBuffer {
                     return EnqueueOutcome::DroppedLateZeroRatchet;
                 }
             }
-        } else if (mode_switched || (sync_flags & SYNC_FLAG_CLOCK_JUMP) != 0) && self.count > 0 {
+        } else if timeline_switch && self.count > 0 {
             let tail_pts = self.pool[self.order[self.count - 1]].acoustic_pts_us;
             if acoustic_pts_us < tail_pts {
                 reset_for_timeline_switch = true;
+            }
+        }
+
+        // Forward PTS jump check: strictly gated on `timeline_switch` so normal playback and
+        // ordinary 1-2 packet drops are never misclassified as timeline switches.
+        if !reset_for_timeline_switch && timeline_switch {
+            if self.count > 0 {
+                let tail = &self.pool[self.order[self.count - 1]];
+                let tail_dur_us =
+                    (tail.frames as i64) * 1_000_000 / i64::from(self.sample_rate_hz);
+                let tail_end_pts_us = tail.acoustic_pts_us.saturating_add(tail_dur_us);
+                if acoustic_pts_us.saturating_sub(tail_end_pts_us) > forward_jump_threshold_us {
+                    reset_for_timeline_switch = true;
+                }
+            } else if let Some(consumed) = self.consumed_pts_us {
+                if acoustic_pts_us.saturating_sub(consumed) > forward_jump_threshold_us {
+                    reset_for_timeline_switch = true;
+                }
             }
         }
 
@@ -1098,6 +1169,7 @@ impl SyncJitterPlayoutBuffer {
         if out_frames == 0 {
             return false;
         }
+        let nominal_out_frames = self.observe_nominal_out_frames(out_frames);
         let cb_duration_us = (out_frames as i64) * 1_000_000 / i64::from(self.sample_rate_hz);
         let dt_sec = (out_frames as f64) / (self.sample_rate_hz as f64);
 
@@ -1154,7 +1226,7 @@ impl SyncJitterPlayoutBuffer {
         let is_sync_mode = group_delay_us > 0;
         let effective_solo_target = self
             .solo_target_frames
-            .max(out_frames.saturating_add(480).saturating_add(48));
+            .max(nominal_out_frames.saturating_add(480).saturating_add(48));
         let target_local_dac_us = clock
             .unified_to_local_us(UnifiedTimestampUs(head_pts_us))
             .saturating_sub(i64::from(calibrated_offset_us));
@@ -1202,7 +1274,16 @@ impl SyncJitterPlayoutBuffer {
             }
             (err_us as f64) * 1e-3
         } else {
-            let err_frames = (self.buffered_frames() as f64) - (effective_solo_target as f64);
+            let buffered = self.buffered_frames();
+            // On a transient oversized callback (e.g. WASAPI shared-mode late wakeup jumping from
+            // 480 -> 960/1440 frames), discount the extra frames this single callback is about to
+            // consume so accumulated frames do not trigger a false positive ASRC surge or Zone-C
+            // discard, while preserving steady-state tracking on normal callbacks.
+            let excess_out = out_frames.saturating_sub(nominal_out_frames);
+            let effective_buffered = buffered
+                .saturating_sub(excess_out)
+                .max(buffered.min(effective_solo_target));
+            let err_frames = (effective_buffered as f64) - (effective_solo_target as f64);
             let err_ms = err_frames * 1e3 / (self.sample_rate_hz as f64);
             self.last_phase_error_us = (err_ms * 1e3).round() as i32;
             err_ms
@@ -1580,11 +1661,59 @@ impl LocalSyncDelayLine {
         self.consecutive_empty_blocks = 0;
 
         let mask = self.capacity_frames - 1;
-        let head_slot = (self.read_cursor as usize) & mask;
-        let head_acoustic_pts_us = self.pts_us[head_slot];
         let cb_duration_us = (out_frames as i64) * 1_000_000 / i64::from(self.sample_rate_hz);
         let dt_sec = (out_frames as f64) / (self.sample_rate_hz as f64);
 
+        // Strict `PrimingUntilPts` hold: wait until `Delta_hold <= cb_duration / 2` and enough
+        // frames are buffered for one render block + resampler lookahead & max ratio headroom.
+        // Shed stale pre-start frames (> 25 ms behind DAC) before priming so a capture head-start
+        // never triggers a cold-start Zone-C discard underrun.
+        if !self.primed {
+            let min_prime_frames = out_frames.saturating_add(out_frames / 128 + 8);
+            for _ in 0..8 {
+                if self.available_frames() == 0 {
+                    break;
+                }
+                let head_slot = (self.read_cursor as usize) & mask;
+                let head_pts = self.pts_us[head_slot];
+                let pre_hold_us = Self::compute_hold_duration_us(
+                    clock,
+                    head_pts,
+                    hw_latency_us,
+                    calibrated_offset_us,
+                    now_local_mono_us,
+                );
+                if pre_hold_us < -25_000 {
+                    let skip = (((-pre_hold_us - 5_000) as i128 * i128::from(self.sample_rate_hz))
+                        / 1_000_000)
+                        .clamp(1, self.available_frames() as i128) as u64;
+                    self.read_cursor = self.read_cursor.saturating_add(skip);
+                } else {
+                    break;
+                }
+            }
+            if self.available_frames() < min_prime_frames {
+                out_interleaved.fill(0.0);
+                return false;
+            }
+            let head_slot = (self.read_cursor as usize) & mask;
+            let head_acoustic_pts_us = self.pts_us[head_slot];
+            let pre_hold_us = Self::compute_hold_duration_us(
+                clock,
+                head_acoustic_pts_us,
+                hw_latency_us,
+                calibrated_offset_us,
+                now_local_mono_us,
+            );
+            if pre_hold_us > cb_duration_us / 2 {
+                out_interleaved.fill(0.0);
+                return false;
+            }
+            self.primed = true;
+        }
+
+        let head_slot = (self.read_cursor as usize) & mask;
+        let head_acoustic_pts_us = self.pts_us[head_slot];
         let hold_us = Self::compute_hold_duration_us(
             clock,
             head_acoustic_pts_us,
@@ -1592,18 +1721,6 @@ impl LocalSyncDelayLine {
             calibrated_offset_us,
             now_local_mono_us,
         );
-
-        // Strict `PrimingUntilPts` hold: wait until `Delta_hold <= cb_duration / 2` and at least
-        // one render block + 4-tap Cubic Hermite lookahead frames are buffered (preventing an
-        // immediate first-block resampler starvation on tight Solo margins).
-        if !self.primed {
-            if hold_us > cb_duration_us / 2 || self.available_frames() < out_frames.saturating_add(4)
-            {
-                out_interleaved.fill(0.0);
-                return false;
-            }
-            self.primed = true;
-        }
 
         // Phase error: `Delta_e = -hold_us` (`> 0` means head frame is late -> speed up).
         let phase_err_us = -hold_us;
