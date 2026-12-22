@@ -345,14 +345,16 @@ inline std::optional<SnapshotBuildInput> BuildFromTraySnapshot(
         const int rawLight = selected ? s.backlight : -1;
         const int rawInput = selected ? s.source : -1;
 #endif
-        dto.light = tab.online ? std::clamp(rawLight, -1, 100) : -1;
+        dto.light = (tab.online && (smart || !dto.off)) ? std::clamp(rawLight, -1, 100) : -1;
         dto.input = smart ? static_cast<uint32_t>((std::max)(0, rawInput)) : 0u;
 
+        bool matchedPhysicalIsSmart = false;
         for (int j = 0; j < s.physicalDisplayCount; ++j)
         {
             const auto& pd = s.physicalDisplays[j];
             if (tab.stableKey[0] != L'\0' && detail::WidePrefixEquals(tab.stableKey, pd.stableKey, 96u))
             {
+                matchedPhysicalIsSmart = pd.isSmartMonitor;
                 dto.width = static_cast<uint32_t>((std::max)(0L, pd.bounds.right - pd.bounds.left));
                 dto.height = static_cast<uint32_t>((std::max)(0L, pd.bounds.bottom - pd.bounds.top));
                 if (pd.refreshRateHz > 0 && dto.hz == 0u)
@@ -367,13 +369,16 @@ inline std::optional<SnapshotBuildInput> BuildFromTraySnapshot(
                 {
                     dto.detail.contrast = std::clamp(pd.ddcContrast, 0, 100);
                 }
-                if (ddc && pd.manualDiagonalInches >= 5.0 && pd.manualDiagonalInches <= 200.0)
+                if ((ddc || (!smart && matchedPhysicalIsSmart))
+                    && pd.manualDiagonalInches >= 5.0 && pd.manualDiagonalInches <= 200.0)
                 {
                     dto.detail.tools.inches = detail::FormatTenths(pd.manualDiagonalInches);
                 }
                 break;
             }
         }
+
+        const bool isUnpairedSmartFallback = (!smart && matchedPhysicalIsSmart);
 
         if (smart)
         {
@@ -389,7 +394,7 @@ inline std::optional<SnapshotBuildInput> BuildFromTraySnapshot(
                 }
             }
         }
-        else if (selected && tab.supportsDdcInput)
+        else if (!isUnpairedSmartFallback && selected && tab.supportsDdcInput)
         {
             uint32_t matchedExact = 0u;
             uint32_t matchedCode = 0u;
@@ -429,13 +434,13 @@ inline std::optional<SnapshotBuildInput> BuildFromTraySnapshot(
         }
 
         dto.detail.kind = "display";
-        dto.detail.smart = smart;
-        dto.detail.ddc = ddc;
-        dto.detail.connected = tab.online;
+        dto.detail.smart = smart || isUnpairedSmartFallback;
+        dto.detail.ddc = ddc && !isUnpairedSmartFallback;
+        dto.detail.connected = isUnpairedSmartFallback ? false : tab.online;
         dto.detail.sync = s.syncInputSwitch;
         dto.detail.multi = (s.monitorCount >= 2);
         dto.detail.swap = s.canSwapDisplayBindings;
-        dto.detail.hasTools = smart || ddc;
+        dto.detail.hasTools = smart || ddc || isUnpairedSmartFallback;
         if (smart)
         {
             dto.detail.tools.repair = selected && s.canRepairBleViaAdb;
@@ -445,7 +450,7 @@ inline std::optional<SnapshotBuildInput> BuildFromTraySnapshot(
                 dto.detail.tools.feedback = WideToUtf8(s.bleRepairMessage);
             }
         }
-        else if (ddc)
+        else if (ddc && !isUnpairedSmartFallback)
         {
             dto.detail.tools.alpha = tab.forceAlphaOverlay;
             dto.detail.tools.peer = selected && s.canRelayPullBackToLocal;
@@ -453,8 +458,11 @@ inline std::optional<SnapshotBuildInput> BuildFromTraySnapshot(
         if (selected)
         {
             dto.detail.status = WideToUtf8(s.statusSummary);
-            dto.detail.picture = s.pictureMode;
-            dto.detail.dimming = s.localDimming;
+            if (!isUnpairedSmartFallback)
+            {
+                dto.detail.picture = s.pictureMode;
+                dto.detail.dimming = s.localDimming;
+            }
             dto.detail.hdr = dto.detail.hdr || s.isHdr || s.selectedHdrActive;
             if (s.selectedSupportsContrast)
             {
@@ -928,7 +936,7 @@ private:
                 if (target->dto.light < 0) return { "denied", reqId };
                 return { backend.SetBuiltinBrightness(static_cast<int>(cmd.value)) ? "ok" : "denied", reqId };
             }
-            if (!target->dto.online || (!target->dto.detail.smart && target->dto.off) || target->dto.slotIndex < 0)
+            if (!target->dto.online || (!target->dto.isSmart && target->dto.off) || target->dto.slotIndex < 0)
             {
                 return { "denied", reqId };
             }

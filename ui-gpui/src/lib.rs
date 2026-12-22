@@ -438,14 +438,20 @@ fn md_run_inner(callback: Event) {
                             md_request(HIDE_RULERS, 0);
                         }
                         if let Action::Modal(30) = a {
-                            let (name, key) = live::selected_name().unwrap_or_else(|| {
-                                (model.current().label(), model.selected as u32)
-                            });
-                            let c = std::ffi::CString::new(name.as_str()).unwrap_or_else(|_| {
-                                std::ffi::CString::new(name.replace('\0', "")).unwrap()
-                            });
-                            callback(109, c.as_ptr() as usize, key);
-                            if cfg!(windows) {
+                            let target = if live::enabled() {
+                                live::selected_name()
+                            } else {
+                                Some((model.current().label(), model.selected as u32))
+                            };
+                            if let Some((name, key)) = target {
+                                let c = std::ffi::CString::new(name.as_str()).unwrap_or_else(|_| {
+                                    std::ffi::CString::new(name.replace('\0', "")).unwrap()
+                                });
+                                callback(109, c.as_ptr() as usize, key);
+                                if cfg!(windows) {
+                                    model.modal = 0;
+                                }
+                            } else {
                                 model.modal = 0;
                             }
                         }

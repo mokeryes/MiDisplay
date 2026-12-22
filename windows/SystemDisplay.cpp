@@ -1385,6 +1385,10 @@ namespace SystemDisplay
                     {
                         info.pixelWidth = meta.sourceWidth;
                         info.pixelHeight = meta.sourceHeight;
+                        const auto [normPxW, normPxH] = NormalizeOrientedPixelSize(
+                            info.pixelWidth, info.pixelHeight, info.bounds.Width(), info.bounds.Height(), info.rotationDegrees);
+                        info.pixelWidth = normPxW;
+                        info.pixelHeight = normPxH;
                     }
                 }
             }
@@ -1410,6 +1414,12 @@ namespace SystemDisplay
                 {
                     info.pixelHeight = static_cast<int>(dm.dmPelsHeight);
                 }
+            }
+            {
+                const auto [normPxW, normPxH] = NormalizeOrientedPixelSize(
+                    info.pixelWidth, info.pixelHeight, info.bounds.Width(), info.bounds.Height(), info.rotationDegrees);
+                info.pixelWidth = normPxW;
+                info.pixelHeight = normPxH;
             }
 
             if (info.stableKey.empty())
@@ -1623,6 +1633,12 @@ namespace SystemDisplay
             }
             item.isSmartMonitor = !item.isBuiltin && SmartMonitorCatalog::IsSupportedSmartMonitor(item.stableKey);
             item.activeInDatabase = dbActiveNormKeys.contains(normKey);
+            auto const edidMeta = ReadEdidPhysicalInfoFromRegistry(item.stableKey);
+            item.edidSerialNumber = edidMeta.serialNumber;
+            item.manufactureWeek = edidMeta.manufactureWeek;
+            item.manufactureYear = edidMeta.manufactureYear;
+            item.widthMm = edidMeta.widthMm;
+            item.heightMm = edidMeta.heightMm;
             result.push_back(std::move(item));
         }
 

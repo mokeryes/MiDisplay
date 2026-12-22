@@ -1337,8 +1337,11 @@ namespace
                 if (monDetail)
                 {
                     dto.detail.status = Util::WideToUtf8(monDetail->statusSummary);
-                    dto.detail.picture = monDetail->pictureMode;
-                    dto.detail.dimming = monDetail->localDimming;
+                    if (!dto.detail.smart || dto.isSmart)
+                    {
+                        dto.detail.picture = monDetail->pictureMode;
+                        dto.detail.dimming = monDetail->localDimming;
+                    }
                     dto.detail.hdr = dto.detail.hdr || monDetail->isHdrActive;
                     dto.detail.probing = monDetail->ddcProbing;
                     if (monDetail->supportsContrast)
@@ -1349,7 +1352,7 @@ namespace
 
                 if (dto.detail.smart)
                 {
-                    if (monDetail && dto.slotIndex >= 0 && dto.slotIndex < snapshot.monitorCount)
+                    if (dto.isSmart && monDetail && dto.slotIndex >= 0 && dto.slotIndex < snapshot.monitorCount)
                     {
                         auto const& tab = snapshot.monitors[dto.slotIndex];
                         dto.ports.clear();
@@ -2141,6 +2144,9 @@ namespace
                 bool WakeAllDisplays() override
                 {
                     auto snap = app.Snapshot();
+                    bool hadSoftDisconnected = false;
+                    bool anyWoken = false;
+                    std::vector<std::wstring> wokenKeys;
                     for (int j = snap.monitorCount - 1; j >= 0; --j)
                     {
                         auto current = app.Snapshot();
@@ -2148,14 +2154,47 @@ namespace
                             (current.monitors[j].isManualSoftDisconnected || current.monitors[j].isAutoSoftDisconnected) &&
                             std::memcmp(snap.monitors[j].id, current.monitors[j].id, sizeof(snap.monitors[j].id)) == 0)
                         {
+                            hadSoftDisconnected = true;
+                            if (current.monitors[j].stableKey[0] != L'\0')
+                            {
+                                wokenKeys.emplace_back(current.monitors[j].stableKey);
+                            }
                             app.ToggleDisplaySoftDisconnect(j);
+                            anyWoken = true;
+                        }
+                    }
+                    auto afterMonitors = app.Snapshot();
+                    for (int j = 0; j < afterMonitors.physicalDisplayCount; ++j)
+                    {
+                        auto const& pd = afterMonitors.physicalDisplays[j];
+                        if (!pd.isSoftDisconnected || pd.stableKey[0] == L'\0')
+                        {
+                            continue;
+                        }
+                        std::wstring const key(pd.stableKey);
+                        bool const alreadyWoken = std::any_of(
+                            wokenKeys.begin(),
+                            wokenKeys.end(),
+                            [&](std::wstring const& k) {
+                                return OffHostDisconnect::Detail::DisplayKeysEqual(k, key);
+                            });
+                        if (alreadyWoken)
+                        {
+                            continue;
+                        }
+                        hadSoftDisconnected = true;
+                        wokenKeys.push_back(key);
+                        if (app.SetDisplaySoftDisconnectedByKey(key, false) == AppState::SoftDisconnectResult::Ok)
+                        {
+                            anyWoken = true;
                         }
                     }
                     if (app.CanRebuildDisplayTopology())
                     {
                         app.RebuildDisplayTopology();
+                        anyWoken = true;
                     }
-                    return true;
+                    return hadSoftDisconnected ? anyWoken : true;
                 }
 
                 std::string DispatchDisplayManagementCommand(
@@ -4426,6 +4465,17 @@ namespace
                 md.suspectHint = m.suspectHint;
                 md.hz = m.hz;
                 md.displayKey = resolveDisplayKey(m);
+                if (md.displayKey > 0u)
+                {
+                    for (auto const& d : boundDisplays)
+                    {
+                        if (d.key == md.displayKey && !d.dto.name.empty())
+                        {
+                            md.name = d.dto.name;
+                            break;
+                        }
+                    }
+                }
                 md.off = m.off;
                 md.offline = m.offline;
                 md.activeOnLocal = m.activeOnLocal;

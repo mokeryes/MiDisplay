@@ -382,6 +382,42 @@ namespace SystemDisplay
         return { std::max(w, h), std::min(w, h) };
     }
 
+    // 规范化旋转后的像素分辨率（width / height）：
+    // - 竖屏（boundsH > boundsW，或 bounds 退化且旋转角为 90°/270°）时确保 pixelWidth <= pixelHeight；
+    // - 横屏（boundsW > boundsH）时确保 pixelWidth >= pixelHeight；
+    // - 非正值原样保留，重复调用幂等（避免二次交换）。
+    inline std::pair<int, int> NormalizeOrientedPixelSize(
+        int pixelWidth,
+        int pixelHeight,
+        int boundsW,
+        int boundsH,
+        int rotationDegrees) noexcept
+    {
+        bool isPortrait = false;
+        if (boundsW > 0 && boundsH > 0 && boundsW != boundsH)
+        {
+            isPortrait = (boundsH > boundsW);
+        }
+        else
+        {
+            int const rot = NormalizeRotation(rotationDegrees);
+            isPortrait = (rot == 90 || rot == 270);
+        }
+
+        if (pixelWidth > 0 && pixelHeight > 0)
+        {
+            if (isPortrait && pixelWidth > pixelHeight)
+            {
+                std::swap(pixelWidth, pixelHeight);
+            }
+            else if (!isPortrait && boundsW > boundsH && pixelHeight > pixelWidth)
+            {
+                std::swap(pixelWidth, pixelHeight);
+            }
+        }
+        return { pixelWidth, pixelHeight };
+    }
+
     // 从 Windows PnP monitorDevicePath 提取注册表 Enum\DISPLAY\<HardwareId>\<InstanceId> 两段键名。
     // 例：L"\\\\?\\DISPLAY#DELA1B2#5&1a2b3c&0&UID4352#{e6f07b5f-...}" -> { L"DELA1B2", L"5&1a2b3c&0&UID4352" }
     inline std::optional<std::pair<std::wstring, std::wstring>> ExtractDisplayRegistryPathParts(
@@ -1413,6 +1449,11 @@ namespace SystemDisplay
         bool isSmartMonitor{ false };
         DisplayTransportFamily transportFamily{ DisplayTransportFamily::Unknown };
         bool activeInDatabase{ false }; // QDC_DATABASE_CURRENT 中是否存在对应活跃路径
+        uint32_t edidSerialNumber{ 0 };
+        int manufactureWeek{ 0 };
+        int manufactureYear{ 0 };
+        double widthMm{ 0.0 };
+        double heightMm{ 0.0 };
         bool operator==(InactiveAvailableDisplay const&) const = default;
     };
 

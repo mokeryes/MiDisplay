@@ -75,7 +75,10 @@ extension DisplaySession {
     return allocated
   }
 
-  private func buildTopologySnapshot(localDisplayKeys: [String: UInt32]) -> Topology? {
+  private func buildTopologySnapshot(
+    localDisplayKeys: [String: UInt32],
+    localDisplayNames: [UInt32: String]
+  ) -> Topology? {
     let activeLocalPhysicalCount = state.systemDisplays.filter { $0.isPhysical && $0.isActive }.count
     let resolved = state.peerLink.resolvedPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
 
@@ -118,9 +121,15 @@ extension DisplaySession {
           canActivate: port.canActivate
         )
       }
+      let resolvedName: String = {
+        if displayKey > 0, let localName = localDisplayNames[displayKey], !localName.isEmpty {
+          return localName
+        }
+        return mon.name
+      }()
       return TopoMonitor(
         id: monId,
-        name: mon.name,
+        name: resolvedName,
         pnp: mon.pnp,
         week: mon.week,
         year: mon.year,
@@ -169,7 +178,10 @@ extension DisplaySession {
     )
   }
 
-  func arrangement(localDisplayKeys: [String: UInt32] = [:]) -> Arrangement {
+  func arrangement(
+    localDisplayKeys: [String: UInt32] = [:],
+    localDisplayNames: [UInt32: String] = [:]
+  ) -> Arrangement {
     let p = state.peerLink
     let cal = state.screenCalibration
     var inactiveIds = Set<String>()
@@ -212,7 +224,9 @@ extension DisplaySession {
     return Arrangement(
       tiles: tiles, warp: state.localSeamWarpEnabled, recommended: state.isLocalSeamWarpRecommended,
       active: cal.isActive, initiator: cal.isInitiator, available: valid && cal.canStartCalibration,
-      undo: undoBefore != nil, topology: buildTopologySnapshot(localDisplayKeys: localDisplayKeys))
+      undo: undoBefore != nil,
+      topology: buildTopologySnapshot(
+        localDisplayKeys: localDisplayKeys, localDisplayNames: localDisplayNames))
   }
 
   func routeLayout(_ c: Command) -> String {

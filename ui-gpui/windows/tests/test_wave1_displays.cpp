@@ -860,6 +860,7 @@ void TestCatalogOverflowAndTrayToolsMapping()
     s.ddcInputs[0].isLocalAnchored = true;
     std::wcsncpy(s.ddcInputs[0].label, L"DP", 23);
     std::wcsncpy(s.physicalDisplays[1].stableKey, L"D1", 95);
+    s.physicalDisplays[1].isSmartMonitor = false;
     s.physicalDisplays[1].manualDiagonalInches = 27.5;
     s.source = -1;
 
@@ -1143,6 +1144,7 @@ void TestPhysicalDisplaySlotRefreshRatePropagation()
     s.physicalDisplays[1].refreshRateHz = 160;
     // Bound soft-disconnected monitor with cached 165 Hz
     std::wcsncpy(s.physicalDisplays[2].stableKey, L"KEY_BOUND_OFF", 95);
+    s.physicalDisplays[2].isSmartMonitor = false;
     s.physicalDisplays[2].isSoftDisconnected = true;
     s.physicalDisplays[2].refreshRateHz = 165;
     // Unpaired soft-disconnected physical display with cached 240 Hz
@@ -1190,6 +1192,7 @@ void TestOffHostSmartMonitorBrightnessAllowed()
     smartOffHost.name = "Mi Monitor (2)";
     smartOffHost.online = true;
     smartOffHost.off = true; // Soft-disconnected locally while active on peer host
+    smartOffHost.isSmart = true;
     smartOffHost.light = 48;
     smartOffHost.detail.kind = "display";
     smartOffHost.detail.smart = true;
@@ -1231,6 +1234,164 @@ void TestOffHostSmartMonitorBrightnessAllowed()
     assert(ddcRes.ack == 102u);
 }
 
+void TestUnpairedSmartMonitorSoftwareFallback()
+{
+    constexpr uint64_t kSession = 9902u;
+    TrayProtocol::Snapshot s{};
+    s.monitorCount = 4;
+    s.selectedMonitor = 0;
+    s.backlight = 64;
+    s.pictureMode = 2;
+    s.localDimming = 3;
+    s.ddcInputCount = 1;
+    s.ddcInputs[0].vcpOpcode = 0x60;
+    s.ddcInputs[0].code = 0x0F;
+    std::wcsncpy(s.ddcInputs[0].label, L"DP", 23);
+
+    // 0: Unpaired smart monitor (XMI27B3) running Tier 3 SoftwareGamma fallback
+    std::memcpy(s.monitors[0].id, "ext:XMI_GAMMA", 14);
+    std::wcsncpy(s.monitors[0].name, L"Redmi G Pro 27U", 39);
+    std::wcsncpy(s.monitors[0].stableKey, L"KEY_UNPAIRED_GAMMA", 95);
+    s.monitors[0].online = true;
+    s.monitors[0].liveLight = 64;
+    s.monitors[0].backend = TrayProtocol::DisplayBackend::SoftwareGamma;
+    s.monitors[0].controlTier = TrayProtocol::DisplayControlTier::Tier3SoftwareGamma;
+    s.monitors[0].supportsDdcInput = true;
+
+    // 1: Unpaired smart monitor running Tier 2 DDC/CI fallback (awake)
+    std::memcpy(s.monitors[1].id, "ext:XMI_DDC", 12);
+    std::wcsncpy(s.monitors[1].name, L"Redmi 27U DDC", 39);
+    std::wcsncpy(s.monitors[1].stableKey, L"KEY_UNPAIRED_DDC", 95);
+    s.monitors[1].online = true;
+    s.monitors[1].liveLight = 72;
+    s.monitors[1].backend = TrayProtocol::DisplayBackend::Ddc;
+    s.monitors[1].controlTier = TrayProtocol::DisplayControlTier::Tier2Ddc;
+
+    // 2: Unpaired smart monitor running Tier 4 Alpha fallback, currently soft-off
+    std::memcpy(s.monitors[2].id, "ext:XMI_OFF", 12);
+    std::wcsncpy(s.monitors[2].name, L"Redmi 27U Off", 39);
+    std::wcsncpy(s.monitors[2].stableKey, L"KEY_UNPAIRED_OFF", 95);
+    s.monitors[2].online = true;
+    s.monitors[2].liveLight = 50;
+    s.monitors[2].isManualSoftDisconnected = true;
+    s.monitors[2].forceAlphaOverlay = true;
+    s.monitors[2].backend = TrayProtocol::DisplayBackend::SoftwareGamma;
+    s.monitors[2].controlTier = TrayProtocol::DisplayControlTier::Tier4AlphaOverlay;
+
+    // 3: Paired smart monitor currently off-host (soft-off locally, BLE/ADB online)
+    std::memcpy(s.monitors[3].id, "smart-paired", 13);
+    std::wcsncpy(s.monitors[3].name, L"Paired 27U", 39);
+    std::wcsncpy(s.monitors[3].stableKey, L"KEY_PAIRED_OFFHOST", 95);
+    s.monitors[3].online = true;
+    s.monitors[3].liveLight = 80;
+    s.monitors[3].isAutoSoftDisconnected = true;
+    s.monitors[3].backend = TrayProtocol::DisplayBackend::Smart;
+    s.monitors[3].controlTier = TrayProtocol::DisplayControlTier::Tier1Smart;
+
+    s.physicalDisplayCount = 4;
+    std::wcsncpy(s.physicalDisplays[0].stableKey, L"KEY_UNPAIRED_GAMMA", 95);
+    s.physicalDisplays[0].isSmartMonitor = true;
+    s.physicalDisplays[0].bounds = { 0, 0, 3840, 2160 };
+    s.physicalDisplays[0].manualDiagonalInches = 27.0;
+
+    std::wcsncpy(s.physicalDisplays[1].stableKey, L"KEY_UNPAIRED_DDC", 95);
+    s.physicalDisplays[1].isSmartMonitor = true;
+    s.physicalDisplays[1].bounds = { 3840, 0, 7680, 2160 };
+
+    std::wcsncpy(s.physicalDisplays[2].stableKey, L"KEY_UNPAIRED_OFF", 95);
+    s.physicalDisplays[2].isSmartMonitor = true;
+    s.physicalDisplays[2].isSoftDisconnected = true;
+
+    std::wcsncpy(s.physicalDisplays[3].stableKey, L"KEY_PAIRED_OFFHOST", 95);
+    s.physicalDisplays[3].isSmartMonitor = true;
+    s.physicalDisplays[3].isSoftDisconnected = true;
+
+    auto adapted = BuildFromTraySnapshot(s, kSession);
+    assert(adapted.has_value());
+    assert(adapted->displays.size() == 4u);
+
+    // Verify slot 0: Unpaired smart monitor on SoftwareGamma fallback
+    const auto& d0 = adapted->displays[0];
+    assert(!d0.isSmart);
+    assert(d0.online);
+    assert(!d0.off);
+    assert(d0.slotIndex == 0);
+    assert(d0.light == 64);
+    assert(d0.channel == "软件亮度 · Gamma");
+    assert(d0.detail.smart);
+    assert(!d0.detail.ddc);
+    assert(!d0.detail.connected);
+    assert(d0.detail.hasTools);
+    assert(d0.detail.picture == -1);
+    assert(d0.detail.dimming == -1);
+    assert(d0.detail.tools.ports.empty());
+    assert(d0.detail.tools.inches == "27.0");
+
+    // Verify slot 1: Unpaired smart monitor on DDC/CI fallback
+    const auto& d1 = adapted->displays[1];
+    assert(!d1.isSmart);
+    assert(d1.slotIndex == 1);
+    assert(d1.channel == "DDC/CI");
+    assert(d1.detail.smart);
+    assert(!d1.detail.ddc);
+    assert(!d1.detail.connected);
+    assert(d1.detail.hasTools);
+
+    // Verify slot 2: Unpaired smart monitor on Alpha Overlay fallback, soft-off
+    const auto& d2 = adapted->displays[2];
+    assert(!d2.isSmart);
+    assert(d2.off);
+    assert(d2.light == -1);
+    assert(d2.channel == "软件亮度 · 遮罩");
+    assert(d2.detail.smart);
+    assert(!d2.detail.ddc);
+    assert(!d2.detail.connected);
+
+    // Verify slot 3: Paired off-host smart monitor
+    const auto& d3 = adapted->displays[3];
+    assert(d3.isSmart);
+    assert(d3.online);
+    assert(d3.off);
+    assert(d3.detail.smart);
+    assert(d3.detail.connected);
+
+    DisplayBridge bridge;
+    bridge.UpdateState(*adapted);
+    Wave1MockBackend backend;
+    const uint32_t gen = bridge.Generation();
+
+    // Awake unpaired smart fallback allows light
+    auto resAwake = bridge.HandleCommandJson(
+        MakeCmd(1, kSession, gen, bridge.Displays()[0].key, 201u, "light", 55u),
+        backend,
+        kSession);
+    assert(resAwake.status == "ok");
+    assert(resAwake.ack == 201u);
+
+    // Smart-only picture command is denied on unpaired smart fallback (connected == false)
+    auto resPic = bridge.HandleCommandJson(
+        MakeCmd(1, kSession, gen, bridge.Displays()[0].key, 202u, "picture", 1u),
+        backend,
+        kSession);
+    assert(resPic.status == "denied");
+
+    // Soft-off unpaired smart fallback MUST deny light
+    auto resOff = bridge.HandleCommandJson(
+        MakeCmd(1, kSession, gen, bridge.Displays()[2].key, 203u, "light", 40u),
+        backend,
+        kSession);
+    assert(resOff.status == "denied");
+    assert(resOff.ack == 203u);
+
+    // Paired off-host smart monitor (isSmart == true && off == true) MUST still allow light
+    auto resPaired = bridge.HandleCommandJson(
+        MakeCmd(1, kSession, gen, bridge.Displays()[3].key, 204u, "light", 85u),
+        backend,
+        kSession);
+    assert(resPaired.status == "ok");
+    assert(resPaired.ack == 204u);
+}
+
 } // namespace
 
 int main()
@@ -1242,6 +1403,7 @@ int main()
     TestUnpairedPhysicalDisplaysAndRouting();
     TestPhysicalDisplaySlotRefreshRatePropagation();
     TestOffHostSmartMonitorBrightnessAllowed();
-    std::printf("test_wave1_displays: all 7 suites passed\n");
+    TestUnpairedSmartMonitorSoftwareFallback();
+    std::printf("test_wave1_displays: all 8 suites passed\n");
     return 0;
 }

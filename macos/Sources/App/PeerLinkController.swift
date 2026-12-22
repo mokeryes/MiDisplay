@@ -743,7 +743,7 @@ final class PeerLinkController: ObservableObject {
 
             let descriptor = PeerDisplayDescriptor(
                 displayKey: display.stableSettingsKey,
-                name: ext?.displayName ?? display.name,
+                name: binding?.displayName ?? ext?.displayName ?? display.name,
                 pnpId: pnpId,
                 serialNumber: serial,
                 boundsX: Double(display.bounds.origin.x),

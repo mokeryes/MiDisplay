@@ -99,6 +99,12 @@ extension DisplaySession {
       t.scanning = state.isScanningLan
       t.available = state.canProvisionBluetooth
       if let m { t.repair = state.canRepairBluetoothAuthViaAdb(for: m) }
+      if let id = ids[key], let d = state.systemDisplays.first(where: { $0.id == id }) {
+        t.inches =
+          state.manualDiagonalInches(forDisplayKey: d.stableSettingsKey).map {
+            String(format: "%.1f", $0)
+          } ?? ""
+      }
       t.addresses = freeAddresses.prefix(32).map { choice("ip/" + $0, $0) }
       t.devices = state.discoveredBleMonitors.prefix(24).map {
         choice(

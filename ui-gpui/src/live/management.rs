@@ -8,7 +8,7 @@ pub(super) struct Detail {
     #[serde(default)]
     pub(super) tools: tools::Tools,
     pub(super) ddc: bool,
-    connected: bool,
+    pub(super) connected: bool,
     pub status: String,
     picture: i32,
     hdr: bool,
@@ -97,6 +97,103 @@ impl Kit {
                     "仅连接一个信号源。"
                 } else {
                     "更换设备时，两个接口的归属将互换。"
+                },
+                12.,
+            )
+            .mt(ui(12.))
+            .text_color(self.sub),
+        )
+    }
+    pub(super) fn topo_mapping_card(
+        &self,
+        mon: &topology::TopoMonitor,
+        topo: &topology::Topology,
+        remote_only: bool,
+    ) -> Div {
+        let title = if remote_only && mon.builtin {
+            "内置屏幕"
+        } else {
+            "信号源映射"
+        };
+        let mut header = row()
+            .h(ui(25.))
+            .justify_between()
+            .child(bold(title, 17.));
+        if !remote_only {
+            header = header.child(
+                act("mg-topo-jump", Action::Page(2))
+                    .on_click(|_, _, _| dispatch(Action::LayoutTab(1)))
+                    .h(ui(30.))
+                    .px(ui(10.))
+                    .rounded_full()
+                    .bg(self.pad)
+                    .gap(ui(5.))
+                    .child(self.icon("topology", 14.))
+                    .child(txt("连接拓扑", 12.).font_weight(FontWeight::MEDIUM)),
+            );
+        }
+        let mut card = self.sheet().flex_1().min_h(ui(217.)).child(header);
+        if remote_only && mon.builtin {
+            let (host_id, host_name) = topo_owner_host(mon, topo);
+            card = card.child(
+                self.item(48., false)
+                    .child(txt("所属设备", 13.).text_color(self.sub))
+                    .child(div().flex_1())
+                    .child(self.logo(host_id, 20.))
+                    .child(txt(host_name, 13.).font_weight(FontWeight::MEDIUM)),
+            );
+        } else {
+            let ports = topology::detected_ports(mon);
+            if ports.is_empty() {
+                let (host_id, host_name) = topo_owner_host(mon, topo);
+                card = card.child(
+                    self.item(48., false)
+                        .child(txt("所属设备", 13.).text_color(self.sub))
+                        .child(div().flex_1())
+                        .child(self.logo(host_id, 20.))
+                        .child(txt(host_name, 13.).font_weight(FontWeight::MEDIUM)),
+                );
+            } else {
+                for (idx, p) in ports.into_iter().enumerate() {
+                    let host_badge = if p.host >= 0 {
+                        let hid = (p.host as usize).min(1);
+                        let hname = topology::host_name_for(&topo.hosts, p.host)
+                            .unwrap_or(model::HOSTS[hid])
+                            .to_owned();
+                        row()
+                            .h(ui(28.))
+                            .px(ui(10.))
+                            .rounded_full()
+                            .bg(self.pad)
+                            .gap(ui(6.))
+                            .child(self.logo(hid, 18.))
+                            .child(txt(hname, 12.).font_weight(FontWeight::MEDIUM))
+                    } else {
+                        row()
+                            .h(ui(28.))
+                            .px(ui(10.))
+                            .rounded_full()
+                            .bg(self.pad)
+                            .child(txt("未分配", 12.).text_color(self.sub))
+                    };
+                    card = card.child(
+                        self.item(48., idx > 0)
+                            .child(txt(p.label.clone(), 13.).truncate().text_color(self.sub))
+                            .when(!mon.off && !mon.offline && p.active, |d| {
+                                d.child(div().size(ui(6.)).rounded_full().bg(rgb(0x15996a)))
+                            })
+                            .child(div().flex_1())
+                            .child(host_badge),
+                    );
+                }
+            }
+        }
+        card.child(
+            txt(
+                if remote_only {
+                    "此屏幕连接在对端电脑，由对端系统直接管理。"
+                } else {
+                    "可在「连接拓扑」中管理接口连接与合并关系。"
                 },
                 12.,
             )

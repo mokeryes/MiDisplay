@@ -774,6 +774,11 @@ int main()
         Expect(emptyInactive.friendlyName.empty(), "默认 friendlyName 为空");
         Expect(!emptyInactive.isBuiltin && !emptyInactive.isSmartMonitor && !emptyInactive.activeInDatabase, "默认布尔字段均为 false");
         Expect(emptyInactive.transportFamily == SystemDisplay::DisplayTransportFamily::Unknown, "默认传输族为 Unknown");
+        ExpectEqual(emptyInactive.edidSerialNumber, uint32_t(0), "默认 edidSerialNumber 为 0");
+        ExpectEqual(emptyInactive.manufactureWeek, 0, "默认 manufactureWeek 为 0");
+        ExpectEqual(emptyInactive.manufactureYear, 0, "默认 manufactureYear 为 0");
+        ExpectEqual(emptyInactive.widthMm, 0.0, "默认 widthMm 为 0.0");
+        ExpectEqual(emptyInactive.heightMm, 0.0, "默认 heightMm 为 0.0");
 
         SystemDisplay::InactiveAvailableDisplay orphanDisplay{
             L"\\\\?\\DISPLAY#XMI27B3#5&1111&0&UID4352#{e6f07b5f}",
@@ -783,10 +788,18 @@ int main()
             SystemDisplay::DisplayTransportFamily::Hdmi,
             true,
         };
+        orphanDisplay.edidSerialNumber = 0x12345678u;
+        orphanDisplay.manufactureWeek = 12;
+        orphanDisplay.manufactureYear = 2025;
+        orphanDisplay.widthMm = 597.0;
+        orphanDisplay.heightMm = 336.0;
         SystemDisplay::InactiveAvailableDisplay orphanCopy = orphanDisplay;
         ExpectEqual(orphanDisplay, orphanCopy, "相同 InactiveAvailableDisplay 应相等");
         orphanCopy.activeInDatabase = false;
         Expect(!(orphanDisplay == orphanCopy), "activeInDatabase 不同应不等");
+        orphanCopy = orphanDisplay;
+        orphanCopy.edidSerialNumber = 0x87654321u;
+        Expect(!(orphanDisplay == orphanCopy), "edidSerialNumber 不同应不等");
 
         // 4. CcdOperationDiagnostics 兼容既有 5 字段聚合初始化及新增 targetActiveAfter / queryStatus 字段
         SystemDisplay::CcdOperationDiagnostics legacyInit{ 12ULL, "db_current", 0, 1, 2 };
@@ -1093,6 +1106,33 @@ int main()
         Expect(mgr.SetBrightness(disp1, 100), "SetBrightness(100) 自动隐藏并恢复");
         Expect(!mgr.IsActive(disp1) && !mgr.IsBlanked(disp1), "100% 恢复后遮罩清理");
         ExpectEqual(mgr.CurrentAlphaByte(disp1), uint8_t(0));
+    });
+
+    check("NormalizeOrientedPixelSize：竖屏/横屏像素宽高方向规范化与幂等性", [] {
+        // 1. 竖屏（CCD source 仍为横屏 3840x2160，bounds 为竖屏 2160x3840，rot=90）-> (2160, 3840)
+        auto p1 = SystemDisplay::NormalizeOrientedPixelSize(3840, 2160, 2160, 3840, 90);
+        ExpectEqual(p1.first, 2160, "竖屏未翻转像素宽应交换为 2160");
+        ExpectEqual(p1.second, 3840, "竖屏未翻转像素高应交换为 3840");
+
+        // 2. 幂等性：已为竖屏 (2160, 3840) 时绝不二次交换
+        auto p2 = SystemDisplay::NormalizeOrientedPixelSize(2160, 3840, 2160, 3840, 90);
+        ExpectEqual(p2.first, 2160, "竖屏已规范化像素宽保持 2160");
+        ExpectEqual(p2.second, 3840, "竖屏已规范化像素高保持 3840");
+
+        // 3. 横屏（bounds 3840x2160，rot=0）遇到倒置像素 (2160, 3840) -> (3840, 2160)
+        auto p3 = SystemDisplay::NormalizeOrientedPixelSize(2160, 3840, 3840, 2160, 0);
+        ExpectEqual(p3.first, 3840, "横屏像素宽应规范为 3840");
+        ExpectEqual(p3.second, 2160, "横屏像素高应规范为 2160");
+
+        // 4. bounds 无效 (0, 0) 时按旋转角 rot=270 判定为竖屏 -> (2160, 3840)
+        auto p4 = SystemDisplay::NormalizeOrientedPixelSize(3840, 2160, 0, 0, 270);
+        ExpectEqual(p4.first, 2160, "bounds=0 且 rot=270 应判定竖屏宽 2160");
+        ExpectEqual(p4.second, 3840, "bounds=0 且 rot=270 应判定竖屏高 3840");
+
+        // 5. 无效/零像素尺寸原样保留
+        auto p5 = SystemDisplay::NormalizeOrientedPixelSize(0, 0, 2160, 3840, 90);
+        ExpectEqual(p5.first, 0, "无效零宽度原样保留");
+        ExpectEqual(p5.second, 0, "无效零高度原样保留");
     });
 
     std::cout << "\n结果: " << (total - failed) << "/" << total << " 通过\n";

@@ -576,7 +576,16 @@ void AppState::RecomputeEntryControlTier(MonitorEntry& entry, SystemDisplay::Dis
 
     if (disp != nullptr)
     {
-        entry.controlTier = SystemDisplay::ClassifyDisplayControlTier(*disp, caps);
+        if (entry.isSyntheticExternal)
+        {
+            auto evalDisp = *disp;
+            evalDisp.isSmartMonitor = false;
+            entry.controlTier = SystemDisplay::ClassifyDisplayControlTier(evalDisp, caps);
+        }
+        else
+        {
+            entry.controlTier = SystemDisplay::ClassifyDisplayControlTier(*disp, caps);
+        }
     }
     else
     {
@@ -988,6 +997,27 @@ TrayProtocol::Snapshot AppState::Snapshot() const
         {
             slot.backend = TrayProtocol::DisplayBackend::Smart;
             slot.controlTier = TrayProtocol::DisplayControlTier::Tier1Smart;
+            if (!m_displayMapping.monitorIdByDisplayKey.contains(display.stableKey))
+            {
+                for (auto const& mon : m_monitors)
+                {
+                    if (mon->isSyntheticExternal && mon->physicalDisplayKey == display.stableKey)
+                    {
+                        slot.backend = ToProtocolBackend(mon->backendKind);
+                        slot.controlTier = ToProtocolTier(mon->controlTier);
+                        slot.ddcProbed = mon->ddcProbed;
+                        slot.ddcHardwareSupported = mon->ddcHardwareSupported;
+                        slot.ddcVolumeSupported = mon->ddcVolume.supported;
+                        slot.ddcContrastSupported = mon->ddcContrast.supported;
+                        slot.ddcContrast = mon->ddcContrast.cachedPercent;
+                        slot.isHdrActive = mon->hdrActive;
+                        slot.forceAlphaOverlay = mon->forceAlphaOverlay;
+                        slot.anchoredLocalInputCode = mon->extPref.anchoredLocalInputCode.value_or(0);
+                        CopyWideTruncated(slot.boundMonitorName, std::size(slot.boundMonitorName), EntryName(*mon));
+                        break;
+                    }
+                }
+            }
         }
         else if (display.IsExternalDisplay())
         {
@@ -1096,6 +1126,11 @@ TrayProtocol::Snapshot AppState::Snapshot() const
                 slot.orientedHeightMm = ohMm;
                 slot.refreshRateHz = cached->refreshRateHz > 0 ? cached->refreshRateHz : 0;
             }
+            else if (inactive != nullptr && inactive->widthMm > 0.0 && inactive->heightMm > 0.0)
+            {
+                slot.orientedWidthMm = inactive->widthMm;
+                slot.orientedHeightMm = inactive->heightMm;
+            }
             if (auto diagIt = m_manualDiagonalInchesByKey.find(key);
                 diagIt != m_manualDiagonalInchesByKey.end())
             {
@@ -1130,10 +1165,9 @@ TrayProtocol::Snapshot AppState::Snapshot() const
             appendSoftDisconnectedSlot(key, name, matchedInactive);
         }
 
-        auto& ccd = SystemDisplay::CcdSoftDisconnectManager::Instance();
         for (auto const& inact : m_inactiveAvailableDisplays)
         {
-            if (inact.isBuiltin || !ccd.IsSoftDisconnected(inact.stableKey))
+            if (!ShouldRetainInactiveDisplay(inact))
             {
                 continue;
             }
@@ -1180,11 +1214,17 @@ TrayProtocol::Snapshot AppState::Snapshot() const
         snap.monitors[i].controlTier = ToProtocolTier(mon->controlTier);
         snap.monitors[i].isBuiltin = false;
         auto& ccdMgr = SystemDisplay::CcdSoftDisconnectManager::Instance();
-        bool const linkedSoftDisconnected = !mon->profile.linkedDisplayKey.empty()
-            && (m_manualSoftDisconnectedKeys.contains(mon->profile.linkedDisplayKey)
-                || ccdMgr.IsSoftDisconnected(mon->profile.linkedDisplayKey));
+        auto const* matchedInact = (!mon->isSyntheticExternal && mon->physicalDisplayKey.empty())
+            ? FindMatchedInactiveDisplay(*mon)
+            : nullptr;
+        bool const retainedInactive = (matchedInact != nullptr && ShouldRetainInactiveDisplay(*matchedInact));
+        bool const linkedSoftDisconnected = retainedInactive
+            || (!mon->profile.linkedDisplayKey.empty()
+                && (m_manualSoftDisconnectedKeys.contains(mon->profile.linkedDisplayKey)
+                    || ccdMgr.IsSoftDisconnected(mon->profile.linkedDisplayKey)));
         snap.monitors[i].isManualSoftDisconnected =
-            (!mon->physicalDisplayKey.empty() && m_manualSoftDisconnectedKeys.contains(mon->physicalDisplayKey))
+            retainedInactive
+            || (!mon->physicalDisplayKey.empty() && m_manualSoftDisconnectedKeys.contains(mon->physicalDisplayKey))
             || (!mon->pinnedDisplayKey.empty() && m_manualSoftDisconnectedKeys.contains(mon->pinnedDisplayKey))
             || (!mon->profile.linkedDisplayKey.empty() && m_manualSoftDisconnectedKeys.contains(mon->profile.linkedDisplayKey));
         snap.monitors[i].supportsDdcVolume = (mon->backendKind == SystemDisplay::DisplayBackendKind::Ddc && mon->ddcVolume.supported);
@@ -1199,7 +1239,9 @@ TrayProtocol::Snapshot AppState::Snapshot() const
             : (!mon->pinnedDisplayKey.empty()
                 ? mon->pinnedDisplayKey
                 : ((mon->isAutoSoftDisconnected || linkedSoftDisconnected)
-                    ? mon->profile.linkedDisplayKey
+                    ? (!mon->profile.linkedDisplayKey.empty()
+                        ? mon->profile.linkedDisplayKey
+                        : (matchedInact != nullptr ? matchedInact->stableKey : std::wstring{}))
                     : std::wstring{}));
         CopyWideTruncated(snap.monitors[i].stableKey, std::size(snap.monitors[i].stableKey), monEffectiveKey);
     }
@@ -1232,18 +1274,26 @@ TrayProtocol::Snapshot AppState::Snapshot() const
             && AlphaDimmingOverlay::OverlayManager::Instance().IsActive(entry->gdiDeviceName));
         snap.selectedHdrActive = entry->hdrActive;
         auto& ccdSel = SystemDisplay::CcdSoftDisconnectManager::Instance();
-        bool const selLinkedSoftDisconnected = !entry->profile.linkedDisplayKey.empty()
-            && (m_manualSoftDisconnectedKeys.contains(entry->profile.linkedDisplayKey)
-                || ccdSel.IsSoftDisconnected(entry->profile.linkedDisplayKey));
+        auto const* selMatchedInact = (!entry->isSyntheticExternal && entry->physicalDisplayKey.empty())
+            ? FindMatchedInactiveDisplay(*entry)
+            : nullptr;
+        bool const selRetainedInactive = (selMatchedInact != nullptr && ShouldRetainInactiveDisplay(*selMatchedInact));
+        bool const selLinkedSoftDisconnected = selRetainedInactive
+            || (!entry->profile.linkedDisplayKey.empty()
+                && (m_manualSoftDisconnectedKeys.contains(entry->profile.linkedDisplayKey)
+                    || ccdSel.IsSoftDisconnected(entry->profile.linkedDisplayKey)));
         std::wstring const effectiveKey = !entry->physicalDisplayKey.empty()
             ? entry->physicalDisplayKey
             : (!entry->pinnedDisplayKey.empty()
                 ? entry->pinnedDisplayKey
                 : ((entry->isAutoSoftDisconnected || selLinkedSoftDisconnected)
-                    ? entry->profile.linkedDisplayKey
+                    ? (!entry->profile.linkedDisplayKey.empty()
+                        ? entry->profile.linkedDisplayKey
+                        : (selMatchedInact != nullptr ? selMatchedInact->stableKey : std::wstring{}))
                     : std::wstring{}));
         snap.selectedSoftDisconnected = !effectiveKey.empty()
-            && (ccdSel.IsSoftDisconnected(effectiveKey)
+            && (selRetainedInactive
+                || ccdSel.IsSoftDisconnected(effectiveKey)
                 || m_manualSoftDisconnectedKeys.contains(effectiveKey));
         snap.selectedCanSoftDisconnect = !effectiveKey.empty()
             && (snap.selectedSoftDisconnected || m_displays.size() >= 2);
@@ -4902,11 +4952,28 @@ bool AppState::ApplyDisplayMapping()
         && nowMs >= m_lastSoftReconnectAtMs
         && (nowMs - m_lastSoftReconnectAtMs) < kSoftReconnectSyntheticGraceMs;
 
+    auto isEligibleSyntheticDisplay = [&](SystemDisplay::DisplayInfo const& display) -> bool {
+        if (!SystemDisplay::ShouldSuppressSyntheticExternalDisplay(
+                display, hasUnmatchedConfiguredSmartMonitor, withinSoftReconnectGrace))
+        {
+            return true;
+        }
+        // 未配对智能显示器（如未绑定任何 Smart Profile 的 XMI27B3）：
+        // 允许合成临时外接屏条目，自动按 Tier 2 DDC -> Tier 3 Gamma -> Tier 4 Alpha 兜底调光；
+        // 配对绑定后 monitorIdByDisplayKey 命中，立即移除合成条目并还原 Gamma/Alpha，平滑升级至 Tier 1。
+        if (display.IsConfigurableSmartMonitor()
+            && !m_displayMapping.monitorIdByDisplayKey.contains(display.stableKey)
+            && !SystemDisplay::IsGdiFallbackDisplayKey(display.stableKey, display.gdiDeviceName))
+        {
+            return true;
+        }
+        return false;
+    };
+
     std::unordered_set<std::wstring> activeNonSmartKeys;
     for (auto const& display : m_displays)
     {
-        if (!SystemDisplay::ShouldSuppressSyntheticExternalDisplay(
-                display, hasUnmatchedConfiguredSmartMonitor, withinSoftReconnectGrace))
+        if (isEligibleSyntheticDisplay(display))
         {
             activeNonSmartKeys.insert(display.stableKey);
         }
@@ -4936,8 +5003,7 @@ bool AppState::ApplyDisplayMapping()
     for (size_t i = 0; i < m_displays.size(); ++i)
     {
         auto const& display = m_displays[i];
-        if (SystemDisplay::ShouldSuppressSyntheticExternalDisplay(
-                display, hasUnmatchedConfiguredSmartMonitor, withinSoftReconnectGrace))
+        if (!isEligibleSyntheticDisplay(display))
         {
             continue;
         }
@@ -4962,8 +5028,10 @@ bool AppState::ApplyDisplayMapping()
             entry->profile.id = "ext:" + Util::WideToUtf8(display.stableKey);
             entry->profile.name = display.friendlyName.empty() ? display.gdiDeviceName : display.friendlyName;
             entry->extPref = Config::LoadExternalDisplayPref(display.stableKey, display.EdidHardwareId());
+            auto evalDisp = display;
+            evalDisp.isSmartMonitor = false;
             entry->backendKind = SystemDisplay::ClassifyDisplayBackend(
-                display, false, entry->extPref.forceSoftwareGamma);
+                evalDisp, false, entry->extPref.forceSoftwareGamma);
             entry->volumeMax = 100.0;
             int initGamma = SystemDisplay::GammaBlanker::Instance().CurrentBrightness(display.gdiDeviceName);
             entry->backlight = (entry->backendKind == SystemDisplay::DisplayBackendKind::SoftwareGamma)
@@ -5337,6 +5405,17 @@ AppState::RoutedTarget AppState::ResolveTargetMonitor(Hotkeys::ControlTargetConf
                 }
             }
         }
+        if (result.entries.empty())
+        {
+            for (auto const& entry : m_monitors)
+            {
+                if (entry->isSyntheticExternal && entry->physicalDisplayKey == display->stableKey)
+                {
+                    result.entries.push_back(entry);
+                    break;
+                }
+            }
+        }
         if (result.entries.empty()) result.passThrough = true; // 未绑定任何显示器配置的智能外接屏
         break;
     }
@@ -5678,6 +5757,104 @@ void AppState::RefreshInactiveAvailableDisplays()
     {
         m_inactiveAvailableDisplays = std::move(list);
     }
+}
+
+bool AppState::ShouldRetainInactiveDisplay(SystemDisplay::InactiveAvailableDisplay const& inact) const
+{
+    if (inact.isBuiltin || inact.stableKey.empty())
+    {
+        return false;
+    }
+    if (SystemDisplay::CcdSoftDisconnectManager::Instance().IsSoftDisconnected(inact.stableKey))
+    {
+        return true;
+    }
+    for (auto const& k : m_manualSoftDisconnectedKeys)
+    {
+        if (OffHostDisconnect::Detail::DisplayKeysEqual(k, inact.stableKey))
+        {
+            return true;
+        }
+    }
+    if (inact.activeInDatabase)
+    {
+        return true;
+    }
+
+    std::string const localHostId = LocalPeerHostId();
+    auto matchesLocalEndpoint = [&](std::string_view ep) -> bool {
+        auto parsed = PhysicalTopology::ParseEndpointKey(ep);
+        if (!parsed.has_value())
+        {
+            return false;
+        }
+        if (!localHostId.empty() && parsed->first != localHostId)
+        {
+            return false;
+        }
+        return OffHostDisconnect::Detail::DisplayKeysEqual(
+            Util::Utf8ToWide(parsed->second),
+            inact.stableKey);
+    };
+    auto matchesLocalPort = [&](PeerProtocol::PhysicalPortEntry const& port) -> bool {
+        if (!port.endpointKey.has_value() || port.endpointKey->empty())
+        {
+            return false;
+        }
+        if (matchesLocalEndpoint(*port.endpointKey))
+        {
+            return true;
+        }
+        if (port.hostId.has_value() && (localHostId.empty() || *port.hostId == localHostId))
+        {
+            return OffHostDisconnect::Detail::DisplayKeysEqual(
+                Util::Utf8ToWide(*port.endpointKey),
+                inact.stableKey);
+        }
+        return false;
+    };
+
+    for (auto const& group : m_physicalTopology.mergedGroups)
+    {
+        for (auto const& ep : group.endpointKeys)
+        {
+            if (matchesLocalEndpoint(ep))
+            {
+                return true;
+            }
+        }
+        for (auto const& port : group.ports)
+        {
+            if (matchesLocalPort(port))
+            {
+                return true;
+            }
+        }
+    }
+    for (auto const& ov : m_physicalTopology.standaloneOverrides)
+    {
+        if (matchesLocalEndpoint(ov.endpointKey))
+        {
+            return true;
+        }
+        for (auto const& port : ov.ports)
+        {
+            if (matchesLocalPort(port))
+            {
+                return true;
+            }
+        }
+    }
+    for (auto const& mon : m_monitors)
+    {
+        if (!mon->isSyntheticExternal
+            && !mon->profile.linkedDisplayKey.empty()
+            && OffHostDisconnect::Detail::DisplayKeysEqual(mon->profile.linkedDisplayKey, inact.stableKey))
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 SystemDisplay::InactiveAvailableDisplay const* AppState::FindMatchedInactiveDisplay(MonitorEntry const& entry) const
@@ -8000,6 +8177,30 @@ PeerProtocol::PeerHostTopology AppState::BuildLocalPeerTopology() const
         }
         return out;
     };
+    auto const displayAliases = Config::LoadDisplayAliases();
+    auto resolveAliasName = [&](std::string const& keyUtf8, bool isBuiltin) -> std::string {
+        if (isBuiltin)
+        {
+            if (auto it = displayAliases.find("builtin"); it != displayAliases.end() && !it->second.empty())
+            {
+                return it->second;
+            }
+        }
+        if (keyUtf8.empty()) return {};
+        if (auto it = displayAliases.find(keyUtf8); it != displayAliases.end() && !it->second.empty())
+        {
+            return it->second;
+        }
+        std::string const targetLower = toLowerAscii(keyUtf8);
+        for (auto const& [aliasK, aliasV] : displayAliases)
+        {
+            if (!aliasV.empty() && toLowerAscii(aliasK) == targetLower)
+            {
+                return aliasV;
+            }
+        }
+        return {};
+    };
     auto transportFamilyToWire = [](SystemDisplay::DisplayTransportFamily tf) -> std::string {
         switch (tf)
         {
@@ -8056,6 +8257,11 @@ PeerProtocol::PeerHostTopology AppState::BuildLocalPeerTopology() const
             {
                 matchedSmartMonitor = true;
                 d.isSmartMonitor = true;
+                std::string const customSmartName = Util::WideToUtf8(EntryName(*mon));
+                if (!customSmartName.empty())
+                {
+                    d.name = customSmartName;
+                }
                 d.smartMonitorId = BleProtocol::NormalizeDeviceId(mon->profile.bleDeviceId).value_or("");
 
                 OffHostDisconnect::MonitorEvaluationInput evalIn{};
@@ -8077,6 +8283,10 @@ PeerProtocol::PeerHostTopology AppState::BuildLocalPeerTopology() const
         }
         if (!matchedSmartMonitor)
         {
+            if (std::string const aliasName = resolveAliasName(d.displayKey, d.isBuiltin); !aliasName.empty())
+            {
+                d.name = aliasName;
+            }
             for (auto const& mon : m_monitors)
             {
                 if (mon->isSyntheticExternal && mon->physicalDisplayKey == disp.stableKey)
@@ -8176,6 +8386,14 @@ PeerProtocol::PeerHostTopology AppState::BuildLocalPeerTopology() const
                 d.pnpId = Util::WideToUtf8(SystemDisplay::SmartMonitorCatalog::ExtractEdidHardwareId(key));
                 if (inactive != nullptr)
                 {
+                    d.serialNumber = inactive->edidSerialNumber;
+                    d.manufactureWeek = inactive->manufactureWeek;
+                    d.manufactureYear = inactive->manufactureYear;
+                    if (inactive->widthMm > 0.0 && inactive->heightMm > 0.0)
+                    {
+                        d.orientedWidthMm = inactive->widthMm;
+                        d.orientedHeightMm = inactive->heightMm;
+                    }
                     d.transportFamily = PeerProtocol::NormalizeDisplayTransportFamily(transportFamilyToWire(inactive->transportFamily));
                     d.isBuiltin = inactive->isBuiltin;
                     d.isSmartMonitor = inactive->isSmartMonitor;
@@ -8192,15 +8410,29 @@ PeerProtocol::PeerHostTopology AppState::BuildLocalPeerTopology() const
             d.isActive = false;
             d.isPrimary = false;
 
+            bool matchedSoftSmart = false;
             for (auto const& mon : m_monitors)
             {
                 if (!mon->isSyntheticExternal
                     && (OffHostDisconnect::Detail::DisplayKeysEqual(mon->pinnedDisplayKey, key)
                         || OffHostDisconnect::Detail::DisplayKeysEqual(mon->profile.linkedDisplayKey, key)))
                 {
+                    matchedSoftSmart = true;
                     d.isSmartMonitor = true;
+                    std::string const customSmartName = Util::WideToUtf8(EntryName(*mon));
+                    if (!customSmartName.empty())
+                    {
+                        d.name = customSmartName;
+                    }
                     d.smartMonitorId = BleProtocol::NormalizeDeviceId(mon->profile.bleDeviceId).value_or("");
                     break;
+                }
+            }
+            if (!matchedSoftSmart)
+            {
+                if (std::string const aliasName = resolveAliasName(d.displayKey, d.isBuiltin); !aliasName.empty())
+                {
+                    d.name = aliasName;
                 }
             }
             if (!d.isSmartMonitor)
@@ -8231,10 +8463,9 @@ PeerProtocol::PeerHostTopology AppState::BuildLocalPeerTopology() const
             appendSoftDisconnectedDesc(key, matchedInactive);
         }
 
-        auto& ccd = SystemDisplay::CcdSoftDisconnectManager::Instance();
         for (auto const& inact : m_inactiveAvailableDisplays)
         {
-            if (inact.isBuiltin || !ccd.IsSoftDisconnected(inact.stableKey)) continue;
+            if (!ShouldRetainInactiveDisplay(inact)) continue;
             appendSoftDisconnectedDesc(inact.stableKey, &inact);
         }
     }
@@ -12648,6 +12879,26 @@ bool AppState::ToggleDisplaySoftDisconnectByKey(std::wstring const& stableKey)
             }
         }
     }
+    if (!isOff)
+    {
+        bool const isActive = std::any_of(
+            m_displays.begin(),
+            m_displays.end(),
+            [&](SystemDisplay::DisplayInfo const& d) {
+                return OffHostDisconnect::Detail::DisplayKeysEqual(d.stableKey, trimmed);
+            });
+        if (!isActive)
+        {
+            for (auto const& inact : m_inactiveAvailableDisplays)
+            {
+                if (OffHostDisconnect::Detail::DisplayKeysEqual(inact.stableKey, trimmed))
+                {
+                    isOff = true;
+                    break;
+                }
+            }
+        }
+    }
     return SetDisplaySoftDisconnectedByKey(trimmed, !isOff) == SoftDisconnectResult::Ok;
 }
 
@@ -13140,12 +13391,25 @@ void AppState::RefreshVolumeHookCache()
         {
             if (disp.IsConfigurableSmartMonitor())
             {
+                bool matchedBound = false;
                 auto it = m_displayMapping.monitorIdByDisplayKey.find(disp.stableKey);
                 if (it != m_displayMapping.monitorIdByDisplayKey.end())
                 {
                     for (auto const& entry : m_monitors)
                     {
                         if (!entry->isSyntheticExternal && entry->profile.id == it->second)
+                        {
+                            slot.supportsVolumeCapture = CanEntryCaptureVolumeKeys(*entry);
+                            matchedBound = true;
+                            break;
+                        }
+                    }
+                }
+                if (!matchedBound)
+                {
+                    for (auto const& entry : m_monitors)
+                    {
+                        if (entry->isSyntheticExternal && entry->physicalDisplayKey == disp.stableKey)
                         {
                             slot.supportsVolumeCapture = CanEntryCaptureVolumeKeys(*entry);
                             break;
@@ -13628,6 +13892,25 @@ std::string AppState::BuildDiagnosticReportMarkdown() const
         {
             d.controlTier = DiagnosticReport::ControlTier::Tier1;
             d.capabilitiesNote = "Smart BLE/ADB";
+            if (!m_displayMapping.monitorIdByDisplayKey.contains(disp.stableKey))
+            {
+                for (auto const& mon : m_monitors)
+                {
+                    if (mon->isSyntheticExternal && mon->physicalDisplayKey == disp.stableKey)
+                    {
+                        d.controlTier = MapControlTierForReport(mon->controlTier);
+                        if (mon->ddcBrightness.supported) d.supportedVcpCodes.push_back(DdcProtocol::kVcpBrightness);
+                        if (mon->ddcContrast.supported) d.supportedVcpCodes.push_back(DdcProtocol::kVcpContrast);
+                        if (mon->ddcInputSupported) d.supportedVcpCodes.push_back(DdcProtocol::kVcpInputSource);
+                        if (mon->ddcVolume.supported) d.supportedVcpCodes.push_back(DdcProtocol::kVcpSpeakerVolume);
+                        if (mon->ddcMute.supportsVcpMute) d.supportedVcpCodes.push_back(DdcProtocol::kVcpAudioMute);
+                        if (mon->ddcBrightness.writeOnlyBlindFallback) d.capabilitiesNote = "UnpairedSmartFallback/BlindWrite";
+                        else if (mon->forceAlphaOverlay) d.capabilitiesNote = "UnpairedSmartFallback/ForceAlpha";
+                        else d.capabilitiesNote = "UnpairedSmartFallback";
+                        break;
+                    }
+                }
+            }
         }
         else
         {

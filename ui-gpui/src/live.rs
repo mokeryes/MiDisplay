@@ -67,6 +67,7 @@ pub struct Snapshot {
 pub enum Op {
     Arrange(arrangement::Drag),
     Select(u32),
+    SelectTopo(u32),
     Options(u32, Option<u32>),
     Setting(u32, &'static str, u32),
     #[allow(dead_code)]
@@ -98,6 +99,7 @@ pub struct State {
     pub(crate) snapshot: Snapshot,
     motion: Option<arrangement::Motion>,
     selected: u32,
+    selected_topo: u32,
     remote: bool,
     hud: u32,
     seq: u64,
@@ -203,6 +205,82 @@ impl State {
     fn screen(&self, k: u32) -> Option<&Screen> {
         self.snapshot.displays.iter().find(|s| s.key == k)
     }
+    fn topo(&self) -> Option<&topology::Topology> {
+        self.snapshot
+            .layout
+            .as_ref()
+            .and_then(|lo| lo.topology.as_ref())
+            .filter(|t| !t.monitors.is_empty())
+    }
+    fn topo_monitor(&self, id: u32) -> Option<&topology::TopoMonitor> {
+        self.topo()?.monitors.iter().find(|m| m.id == id)
+    }
+    fn topo_id_for_screen(&self, key: u32) -> u32 {
+        if key == 0 {
+            return 0;
+        }
+        self.topo()
+            .and_then(|t| t.monitors.iter().find(|m| m.display_key == key))
+            .map_or(0, |m| m.id)
+    }
+    fn select_topo_request(&mut self, mon_id: u32) -> Option<Request> {
+        let display_key = self.topo_monitor(mon_id)?.display_key;
+        self.selected_topo = mon_id;
+        self.error = "";
+        if display_key > 0
+            && let Some(s) = self.screen(display_key)
+        {
+            let sync_target = if self.snapshot.preferences.is_some() {
+                s.physical()
+            } else {
+                !s.builtin
+            };
+            self.remote &= s.attached(true);
+            self.selected = display_key;
+            if sync_target {
+                self.seq += 1;
+                return Some(Request {
+                    version: 1,
+                    session: self.snapshot.session,
+                    generation: self.snapshot.generation,
+                    key: display_key,
+                    request: self.seq,
+                    op: "select",
+                    value: 0,
+                });
+            }
+        } else {
+            self.remote = false;
+            self.selected = 0;
+        }
+        None
+    }
+    fn select_screen_request(&mut self, k: u32) -> Option<Request> {
+        let s = self.screen(k)?;
+        let sync_target = if self.snapshot.preferences.is_some() {
+            s.physical()
+        } else {
+            !s.builtin
+        };
+        self.remote &= s.attached(true);
+        self.selected = k;
+        self.selected_topo = self.topo_id_for_screen(k);
+        self.error = "";
+        if sync_target {
+            self.seq += 1;
+            Some(Request {
+                version: 1,
+                session: self.snapshot.session,
+                generation: self.snapshot.generation,
+                key: k,
+                request: self.seq,
+                op: "select",
+                value: 0,
+            })
+        } else {
+            None
+        }
+    }
     fn apply(&mut self, s: Snapshot) {
         if self.snapshot.session != 0
             && (s.session != self.snapshot.session || s.generation < self.snapshot.generation)
@@ -245,18 +323,68 @@ impl State {
         if let Some(k) = self.tools {
             self.tools = self.editor_target(k);
         }
-        if !self
-            .screen(self.selected)
-            .is_some_and(|s| !self.remote || s.attached(true))
-        {
-            self.remote = false;
-            self.selected = self
-                .snapshot
-                .displays
+        if let Some(topo_sel) = self.topo().map(|topo| {
+            if self.selected_topo != 0
+                && let Some(mon) = topo.monitors.iter().find(|m| m.id == self.selected_topo)
+            {
+                return (mon.id, mon.display_key);
+            }
+            if self.selected != 0 && self.screen(self.selected).is_some() {
+                let topo_id = topo
+                    .monitors
+                    .iter()
+                    .find(|m| m.display_key == self.selected)
+                    .map_or(0, |m| m.id);
+                return (topo_id, self.selected);
+            }
+            if let Some(mon) = topo
+                .monitors
                 .iter()
-                .find(|s| s.physical() && !s.off)
-                .or_else(|| self.snapshot.displays.first())
-                .map_or(0, |s| s.key)
+                .find(|m| {
+                    m.display_key > 0
+                        && !m.off
+                        && !m.offline
+                        && self.screen(m.display_key).is_some()
+                })
+                .or_else(|| topo.monitors.first())
+            {
+                return (mon.id, mon.display_key);
+            }
+            (0, 0)
+        }) {
+            let (topo_id, key) = topo_sel;
+            self.selected_topo = topo_id;
+            if key > 0 && self.screen(key).is_some() {
+                self.selected = key;
+                self.remote &= self.screen(key).is_some_and(|s| s.attached(true));
+            } else if topo_id > 0 {
+                self.selected = 0;
+                self.remote = false;
+            } else {
+                self.remote = false;
+                self.selected = self
+                    .snapshot
+                    .displays
+                    .iter()
+                    .find(|s| s.physical() && !s.off)
+                    .or_else(|| self.snapshot.displays.first())
+                    .map_or(0, |s| s.key);
+            }
+        } else {
+            self.selected_topo = 0;
+            if !self
+                .screen(self.selected)
+                .is_some_and(|s| !self.remote || s.attached(true))
+            {
+                self.remote = false;
+                self.selected = self
+                    .snapshot
+                    .displays
+                    .iter()
+                    .find(|s| s.physical() && !s.off)
+                    .or_else(|| self.snapshot.displays.first())
+                    .map_or(0, |s| s.key);
+            }
         }
     }
     fn light(&self, s: &Screen) -> i32 {
@@ -339,37 +467,21 @@ impl State {
                         self.command(Op::Select(key), callback, cx, model);
                     } else {
                         self.selected = key;
+                        self.selected_topo = self.topo_id_for_screen(key);
                     }
                     self.error = "";
                 }
                 return;
             }
             Op::Select(k) => {
-                if let Some(s) = self.screen(k) {
-                    let sync_target = if self.snapshot.preferences.is_some() {
-                        s.physical()
-                    } else {
-                        !s.builtin
-                    };
-                    self.remote &= s.attached(true);
-                    self.selected = k;
-                    if sync_target {
-                        self.seq += 1;
-                        self.send(
-                            Request {
-                                version: 1,
-                                session: self.snapshot.session,
-                                generation: self.snapshot.generation,
-                                key: k,
-                                request: self.seq,
-                                op: "select",
-                                value: 0,
-                            },
-                            callback,
-                            cx,
-                        );
-                    }
-                    self.error = ""
+                if let Some(req) = self.select_screen_request(k) {
+                    self.send(req, callback, cx);
+                }
+                return;
+            }
+            Op::SelectTopo(id) => {
+                if let Some(req) = self.select_topo_request(id) {
+                    self.send(req, callback, cx);
                 }
                 return;
             }
@@ -653,7 +765,7 @@ fn resolve_topo_routes(
                     .to_owned(),
                 label: p.label.clone(),
                 active: p.active,
-                action: (!p.active || mon.needs_active_choice)
+                action: ((!p.active || mon.needs_active_choice) && p.can_activate)
                     .then_some(Device(Op::Setting(p.id, "layout.topo.activate", 1))),
             })
             .collect();
@@ -709,7 +821,7 @@ fn resolve_topo_brightness(
         && let Some(s) = local_screen
     {
         let light = l.light(s);
-        if light >= 0 && (mon.active_on_local || s.detail.smart) {
+        if light >= 0 && ((mon.active_on_local && !s.off) || (s.detail.smart && s.detail.connected)) {
             return panel::V27Brightness::Available {
                 slider_id: format!("lum-{}", mon.id),
                 value: light as u32,
@@ -893,7 +1005,964 @@ pub(crate) fn build_live_v27_cards(
         .collect()
 }
 
+fn topo_monitor_shape(mon: &topology::TopoMonitor) -> panel::V27Shape {
+    if mon.builtin {
+        panel::V27Shape::Book
+    } else if mon.portrait {
+        panel::V27Shape::Vertical
+    } else {
+        panel::V27Shape::Wide
+    }
+}
+
+fn screen_shape(s: &Screen) -> panel::V27Shape {
+    if s.builtin {
+        panel::V27Shape::Book
+    } else if s.has_mode() && s.height > s.width {
+        panel::V27Shape::Vertical
+    } else {
+        panel::V27Shape::Wide
+    }
+}
+
+pub(super) fn topo_owner_host(
+    mon: &topology::TopoMonitor,
+    topo: &topology::Topology,
+) -> (usize, String) {
+    let port = mon
+        .ports
+        .iter()
+        .find(|p| p.detected && p.active && p.host >= 0)
+        .or_else(|| mon.ports.iter().find(|p| p.detected && p.host >= 0))
+        .or_else(|| mon.ports.iter().find(|p| p.host >= 0));
+    if let Some(p) = port {
+        let hid = (p.host as usize).min(1);
+        let name = topology::host_name_for(&topo.hosts, p.host)
+            .unwrap_or(model::HOSTS[hid])
+            .to_owned();
+        return (hid, name);
+    }
+    if let Some(h) = topo.hosts.iter().find(|h| h.local) {
+        let hid = (h.id as usize).min(1);
+        let name = if h.name.is_empty() {
+            model::HOSTS[hid].to_owned()
+        } else {
+            h.name.clone()
+        };
+        return (hid, name);
+    }
+    (LOCAL, model::HOSTS[LOCAL].to_owned())
+}
+
+fn topo_brightness_status(mon: &topology::TopoMonitor) -> &'static str {
+    if mon.offline {
+        "设备离线"
+    } else if mon.off {
+        "已关闭 · 唤醒后可调整亮度"
+    } else if !mon.active_on_local {
+        "由对端电脑显示中"
+    } else {
+        "亮度暂不可用"
+    }
+}
+
+fn light_channel_label(channel: &str) -> &'static str {
+    match channel {
+        "智能背光" => "背光",
+        "软件亮度 · Gamma" | "软件亮度 · 遮罩" => "亮度 · 软件",
+        _ => "亮度",
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManageChooserItem {
+    Topo(u32),
+    Catalogue(u32),
+    OrphanPhysical(u32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManageSelection {
+    TopoLocal { mon_id: u32, screen_key: u32 },
+    TopoRemote { mon_id: u32 },
+    LocalScreen { screen_key: u32 },
+    None,
+}
+
+fn build_manage_chooser(l: &State) -> Vec<ManageChooserItem> {
+    let Some(topo) = l.topo() else {
+        return Vec::new();
+    };
+    let mut items = Vec::with_capacity(topo.monitors.len() + l.snapshot.displays.len());
+    let mut bound_keys = HashSet::new();
+    for mon in &topo.monitors {
+        items.push(ManageChooserItem::Topo(mon.id));
+        if mon.display_key > 0 {
+            bound_keys.insert(mon.display_key);
+        }
+    }
+    for d in &l.snapshot.displays {
+        if !d.physical() {
+            items.push(ManageChooserItem::Catalogue(d.key));
+        }
+    }
+    for d in &l.snapshot.displays {
+        if d.physical() && !bound_keys.contains(&d.key) {
+            items.push(ManageChooserItem::OrphanPhysical(d.key));
+        }
+    }
+    items
+}
+
+fn resolve_manage_selection(l: &State) -> ManageSelection {
+    if let Some(topo) = l.topo() {
+        if l.selected_topo != 0
+            && let Some(mon) = topo.monitors.iter().find(|m| m.id == l.selected_topo)
+        {
+            if mon.display_key > 0 && l.screen(mon.display_key).is_some() {
+                return ManageSelection::TopoLocal {
+                    mon_id: mon.id,
+                    screen_key: mon.display_key,
+                };
+            }
+            return ManageSelection::TopoRemote { mon_id: mon.id };
+        }
+        if l.selected != 0 && l.screen(l.selected).is_some() {
+            return ManageSelection::LocalScreen {
+                screen_key: l.selected,
+            };
+        }
+        return ManageSelection::None;
+    }
+    if l.selected != 0 && l.screen(l.selected).is_some() {
+        ManageSelection::LocalScreen {
+            screen_key: l.selected,
+        }
+    } else {
+        ManageSelection::None
+    }
+}
+
+fn topo_info_rows(
+    mon: &topology::TopoMonitor,
+    local_screen: Option<&Screen>,
+) -> [(&'static str, String); 3] {
+    let res = if mon.px_w > 0 && mon.px_h > 0 {
+        format!("{} × {}", mon.px_w, mon.px_h)
+    } else if let Some(s) = local_screen
+        && s.has_mode()
+    {
+        format!("{} × {}", s.width, s.height)
+    } else {
+        "—".into()
+    };
+    let hz = if mon.hz > 0 {
+        mon.hz
+    } else if let Some(s) = local_screen
+        && s.has_mode()
+    {
+        s.hz
+    } else {
+        0
+    };
+    let hz_str = if hz > 0 {
+        format!("{hz} Hz")
+    } else {
+        "—".into()
+    };
+    let (mm_w, mm_h) = if mon.mm_w > 0 && mon.mm_h > 0 {
+        (mon.mm_w, mon.mm_h)
+    } else if let Some(s) = local_screen
+        && s.mm_w > 0
+        && s.mm_h > 0
+    {
+        (s.mm_w, s.mm_h)
+    } else {
+        (0, 0)
+    };
+    let mm_str = if mm_w > 0 && mm_h > 0 {
+        format!("{mm_w} × {mm_h} mm")
+    } else {
+        "—".into()
+    };
+    [("分辨率", res), ("刷新率", hz_str), ("物理尺寸", mm_str)]
+}
+
 impl Kit {
+    fn live_topo_routes(
+        &self,
+        routes: &panel::V27Routes,
+        mon: &topology::TopoMonitor,
+        topo: &topology::Topology,
+        height: f32,
+    ) -> Div {
+        let base = row().h(ui(height)).justify_center().gap(ui(6.));
+        if mon.builtin {
+            let (host_id, host_name) = topo_owner_host(mon, topo);
+            return base
+                .child(self.logo(host_id, 20.))
+                .child(bold(host_name, 13.).truncate());
+        }
+        if mon.offline {
+            return base.child(txt("未连接", 13.).text_color(self.sub));
+        }
+        match routes {
+            panel::V27Routes::Switch(items) => row()
+                .h(ui(height))
+                .rounded_full()
+                .bg(self.pad)
+                .p(ui(3.))
+                .gap(ui(3.))
+                .when(self.m.soft, |d| d.shadow(self.shadow(true)))
+                .children(items.iter().map(|r| {
+                    let active = r.active;
+                    let btn_id = format!("topo-route-{}-{}", mon.id, r.id);
+                    let btn = if let Some(action) = r.action {
+                        act(&btn_id, action)
+                    } else {
+                        row()
+                            .id(SharedString::from(btn_id))
+                            .justify_center()
+                            .cursor_default()
+                    };
+                    btn.flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .px(ui(8.))
+                        .rounded_full()
+                        .gap(ui(5.))
+                        .border_1()
+                        .border_color(rgba(0))
+                        .when_else(
+                            active,
+                            |b| b.bg(self.ink).text_color(self.face),
+                            |b| {
+                                b.text_color(self.ink).when(r.action.is_some(), |b| {
+                                    b.hover(|s| s.border_color(self.sub))
+                                })
+                            },
+                        )
+                        .when(!r.host.is_empty(), |b| {
+                            b.child(
+                                txt(r.host.clone(), 12.)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate(),
+                            )
+                        })
+                        .when(!r.label.is_empty(), |b| {
+                            b.child(
+                                txt(r.label.clone(), if r.host.is_empty() { 12. } else { 11. })
+                                    .font_weight(if r.host.is_empty() {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if r.host.is_empty() {
+                                        if active { self.face } else { self.ink }
+                                    } else if active {
+                                        self.face.opacity(0.82)
+                                    } else {
+                                        self.sub
+                                    })
+                                    .truncate(),
+                            )
+                        })
+                })),
+            panel::V27Routes::Hidden => {
+                if mon.off {
+                    return base.child(txt("已软关闭", 13.).text_color(self.sub));
+                }
+                if let Some(p) = topology::detected_ports(mon)
+                    .into_iter()
+                    .find(|p| p.host >= 0)
+                {
+                    let hid = (p.host as usize).min(1);
+                    let label = if !p.label.is_empty() {
+                        p.label.clone()
+                    } else {
+                        topology::host_name_for(&topo.hosts, p.host)
+                            .unwrap_or(model::HOSTS[hid])
+                            .to_owned()
+                    };
+                    base.child(self.logo(hid, 20.))
+                        .child(bold(label, 13.).truncate())
+                } else {
+                    base.child(txt("无可切换信号源", 13.).text_color(self.sub))
+                }
+            }
+            panel::V27Routes::Unavailable => {
+                let text = if mon.off {
+                    "已软关闭"
+                } else {
+                    "无可切换信号源"
+                };
+                base.child(txt(text, 13.).text_color(self.sub))
+            }
+        }
+    }
+
+    fn live_topo_meter(
+        &self,
+        l: &State,
+        mon: &topology::TopoMonitor,
+        local_screen: Option<&Screen>,
+        id_prefix: &str,
+    ) -> Div {
+        if !mon.off
+            && !mon.offline
+            && let panel::V27Brightness::Available {
+                value,
+                target: panel::V27LightTarget::Live(key),
+                ..
+            } = resolve_topo_brightness(l, mon, local_screen, true)
+        {
+            let slider_id = format!("{id_prefix}-{}", mon.id);
+            return row()
+                .gap(ui(10.))
+                .h(ui(26.))
+                .child(self.icon("sun", 18.))
+                .child(self.slider(slider_id, value, move |v| Device(Op::Light(key, v))))
+                .child(bold(format!("{value}%"), 13.).w(ui(38.)).text_right());
+        }
+        row()
+            .h(ui(26.))
+            .justify_center()
+            .child(txt(topo_brightness_status(mon), 12.).text_color(self.sub))
+    }
+
+    fn live_topo_info_card(
+        &self,
+        mon: &topology::TopoMonitor,
+        local_screen: Option<&Screen>,
+    ) -> Div {
+        let mut info = self.group("显示器信息").flex_1().gap_0();
+        for (j, (label, value)) in topo_info_rows(mon, local_screen).into_iter().enumerate() {
+            info = info.child(
+                self.item(48., j > 0)
+                    .justify_between()
+                    .child(txt(label, 14.).text_color(self.sub))
+                    .child(bold(value, 14.)),
+            );
+        }
+        info
+    }
+
+    fn live_overview_topo(&self, l: &State, topo: &topology::Topology) -> Div {
+        let count = topo.monitors.len();
+        let title = if topo.hosts.len() > 1 {
+            "显示器"
+        } else {
+            "本机显示器"
+        };
+        let head = row()
+            .h(ui(36.))
+            .child(bold(title, 17.))
+            .child(self.count(count))
+            .child(div().flex_1())
+            .child(self.pill("屏幕排列", Page(2), "layout"))
+            .child(
+                self.btn(
+                    "cal",
+                    if l.snapshot.layout.is_some() {
+                        Device(Op::Setting(0, "layout.start", 0))
+                    } else {
+                        Action::Window(RULERS)
+                    },
+                    "",
+                    "校准屏幕",
+                    true,
+                )
+                .h(ui(36.)),
+            );
+        let mut wall = self.sheet().pb(ui(25.)).child(head);
+        let mut group = row().gap_0().mt(ui(18.)).items_stretch().justify_center();
+        for (i, mon) in topo.monitors.iter().enumerate() {
+            let j = i % 3;
+            let local_screen = (mon.display_key > 0)
+                .then(|| l.screen(mon.display_key))
+                .flatten();
+            let pending_input = local_screen.and_then(|s| {
+                l.pending
+                    .get(&s.key)
+                    .filter(|r| r.op == "input")
+                    .map(|r| r.value)
+            });
+            let shape = topo_monitor_shape(mon);
+            let asleep = mon.off || mon.offline;
+            let stand_id = format!("ov-stand-{}", mon.id);
+            let mut machine = act(&stand_id, Device(Op::SelectTopo(mon.id)))
+                .on_click(|_, _, _| dispatch(Page(1)))
+                .h(ui(157.))
+                .child(self.monitor_artwork(shape, asleep, 196., 157.));
+            if mon.display_key > 0 && local_screen.is_some() {
+                let k = mon.display_key;
+                machine = machine.on_mouse_down(MouseButton::Right, move |_, _, _| {
+                    dispatch(Device(Op::Options(k, None)))
+                });
+            }
+            let pid = format!("ov-pwr-{}", mon.id);
+            let power = match resolve_topo_power(mon, local_screen) {
+                panel::V27Power::Off(a) => Some(
+                    self.btn(&pid, a, "power", "", false)
+                        .absolute()
+                        .right_0()
+                        .top_0()
+                        .size(ui(32.))
+                        .p_0()
+                        .bg(self.face)
+                        .opacity(0.)
+                        .group_hover(stand_id.clone(), |d| d.opacity(1.))
+                        .focus_visible(|d| d.opacity(1.)),
+                ),
+                panel::V27Power::Protected(a) => Some(
+                    self.btn(&pid, a, "power", "", false)
+                        .absolute()
+                        .right_0()
+                        .top_0()
+                        .size(ui(32.))
+                        .p_0()
+                        .bg(self.face)
+                        .opacity(0.38)
+                        .group_hover(stand_id.clone(), |d| d.opacity(0.55))
+                        .focus_visible(|d| d.opacity(0.55)),
+                ),
+                panel::V27Power::Wake(Some(a)) => Some(
+                    act(&pid, a)
+                        .absolute()
+                        .right_0()
+                        .top_0()
+                        .h(ui(28.))
+                        .px(ui(10.))
+                        .rounded_full()
+                        .bg(self.ink)
+                        .text_color(self.face)
+                        .child(txt("唤醒", 12.).font_weight(FontWeight::MEDIUM)),
+                ),
+                panel::V27Power::Redetect(a) => Some(
+                    self.btn(&pid, a, "reset", "", false)
+                        .absolute()
+                        .right_0()
+                        .top_0()
+                        .size(ui(32.))
+                        .p_0()
+                        .bg(self.face),
+                ),
+                panel::V27Power::RemoteOnly | panel::V27Power::Wake(None) => None,
+            };
+            let routes = resolve_topo_routes(mon, topo, local_screen, pending_input);
+            let name = topology::display_monitor_name(&topo.monitors, mon);
+            let subtitle = format_topo_subtitle(mon, topo, local_screen);
+            group = group.child(
+                col()
+                    .w(relative(1. / count.min(3) as f32))
+                    .flex_none()
+                    .pl(ui(if count < 3 { 24. } else { [4., 19., 33.][j] }))
+                    .pr(ui(if count < 3 { 24. } else { [32., 18., 4.][j] }))
+                    .when(j > 0, |d| d.border_l_1().border_color(self.line))
+                    .child(
+                        row()
+                            .group(stand_id)
+                            .relative()
+                            .justify_center()
+                            .child(machine)
+                            .children(power),
+                    )
+                    .child(
+                        act(&format!("ov-label-{}", mon.id), Device(Op::SelectTopo(mon.id)))
+                            .on_click(|_, _, _| dispatch(Page(1)))
+                            .mt(ui(14.))
+                            .h(ui(26.))
+                            .child(bold(name, 15.).truncate()),
+                    )
+                    .child(
+                        txt(subtitle, 12.)
+                            .text_center()
+                            .text_color(self.sub)
+                            .truncate(),
+                    )
+                    .child(
+                        div()
+                            .mt(ui(17.))
+                            .child(self.live_topo_routes(&routes, mon, topo, 38.)),
+                    )
+                    .child(
+                        div()
+                            .mt(ui(17.))
+                            .child(self.live_topo_meter(l, mon, local_screen, "lum-ov")),
+                    ),
+            );
+            if j == 2 || i + 1 == count {
+                wall = wall.child(group);
+                group = row().gap_0().mt(ui(18.)).items_stretch().justify_center();
+            }
+        }
+        wall.child(self.live_status(l))
+    }
+
+    fn live_manage_local_body(&self, l: &State, s: &Screen, chooser: impl IntoElement) -> Div {
+        if !s.physical() {
+            let more = if s.detail.kind == "offline" {
+                self.btn(
+                    "mg-cat-tools",
+                    Device(Op::Setting(s.key, "tools", 0)),
+                    "right",
+                    "",
+                    false,
+                )
+                .h(ui(34.))
+                .px(ui(12.))
+                .gap(ui(7.))
+                .child(txt("连接与修复", 12.).font_weight(FontWeight::MEDIUM))
+            } else {
+                self.btn("mg-cat-refresh", Device(Op::Refresh), "reset", "", false)
+                    .h(ui(34.))
+                    .px(ui(12.))
+                    .gap(ui(7.))
+                    .child(txt("刷新", 12.).font_weight(FontWeight::MEDIUM))
+            };
+            return col()
+                .gap(ui(16.))
+                .child(self.card().p(ui(14.)).child(chooser))
+                .child(
+                    self.sheet()
+                        .child(
+                            row()
+                                .child(bold(s.name.clone(), 20.))
+                                .child(div().flex_1())
+                                .child(more),
+                        )
+                        .child(
+                            txt(
+                                format!(
+                                    "{} · {}",
+                                    s.channel,
+                                    if s.detail.kind == "offline" {
+                                        s.detail.status.clone()
+                                    } else {
+                                        s.spec()
+                                    }
+                                ),
+                                14.,
+                            )
+                            .text_color(self.sub),
+                        ),
+                );
+        }
+        let ctrl = self
+            .sheet()
+            .child(
+                row()
+                    .h(ui(34.))
+                    .child(bold(s.name.clone(), 20.).truncate())
+                    .child(
+                        act("rename", Action::Modal(30))
+                            .size(ui(28.))
+                            .child(self.icon("pencil", 16.)),
+                    )
+                    .child(div().flex_1())
+                    .when(
+                        l.snapshot.displays.iter().any(|d| d.off && d.physical()),
+                        |d| {
+                            d.child(
+                                self.btn("mg-all-on", Device(Op::All), "power", "", false)
+                                    .h(ui(34.))
+                                    .px(ui(12.))
+                                    .gap(ui(7.))
+                                    .child(txt("全部开启", 12.).font_weight(FontWeight::MEDIUM)),
+                            )
+                        },
+                    )
+                    .child(
+                        self.btn("mg-pwr", Device(Op::Power(s.key, s.off)), "power", "", false)
+                            .h(ui(34.))
+                            .px(ui(12.))
+                            .gap(ui(7.))
+                            .child(txt(s.power(), 12.).font_weight(FontWeight::MEDIUM)),
+                    ),
+            )
+            .child(
+                self.item(56., false)
+                    .mt(ui(10.))
+                    .justify_between()
+                    .child(txt(
+                        if s.builtin {
+                            "所属设备"
+                        } else {
+                            "信号源"
+                        },
+                        14.,
+                    ))
+                    .child(div().w(ui(380.)).child(self.live_ports(l, s, false))),
+            )
+            .child(
+                self.item(56., true)
+                    .justify_between()
+                    .child(txt(light_channel_label(&s.channel), 14.))
+                    .child(div().w(ui(380.)).child(self.live_meter(l, s, 0, false))),
+            )
+            .child(self.live_status(l));
+        let mut info = self.group("显示器信息").flex_1().gap_0();
+        for (j, (label, value)) in [
+            (
+                "分辨率",
+                if !s.has_mode() {
+                    "—".into()
+                } else {
+                    format!("{} × {}", s.width, s.height)
+                },
+            ),
+            (
+                "刷新率",
+                if !s.has_mode() || s.hz == 0 {
+                    "—".into()
+                } else {
+                    format!("{} Hz", s.hz)
+                },
+            ),
+            (
+                "物理尺寸",
+                if s.mm_w == 0 {
+                    "—".into()
+                } else {
+                    format!("{} × {} mm", s.mm_w, s.mm_h)
+                },
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            info = info.child(
+                self.item(48., j > 0)
+                    .justify_between()
+                    .child(txt(label, 14.).text_color(self.sub))
+                    .child(bold(value, 14.)),
+            );
+        }
+        col()
+            .gap(ui(16.))
+            .child(self.card().p(ui(14.)).child(chooser))
+            .child(ctrl)
+            .child(
+                row()
+                    .items_stretch()
+                    .gap(ui(16.))
+                    .child(info)
+                    .child(self.mapping(s)),
+            )
+    }
+
+    fn live_manage_topo(&self, l: &State, topo: &topology::Topology) -> Div {
+        let selection = resolve_manage_selection(l);
+        if selection == ManageSelection::None {
+            return self.live_overview(l);
+        }
+        let chooser_items = build_manage_chooser(l);
+        let chooser = row()
+            .id("chooser")
+            .overflow_x_scroll()
+            .gap(ui(8.))
+            .children(chooser_items.into_iter().filter_map(|item| match item {
+                ManageChooserItem::Topo(mon_id) => {
+                    let mon = topo.monitors.iter().find(|m| m.id == mon_id)?;
+                    let on = l.selected_topo == mon.id;
+                    let shape = topo_monitor_shape(mon);
+                    let mut card = act(&format!("mg-topo-{}", mon.id), Device(Op::SelectTopo(mon.id)));
+                    if mon.display_key > 0 && l.screen(mon.display_key).is_some() {
+                        let k = mon.display_key;
+                        card = card.on_mouse_down(MouseButton::Right, move |_, _, _| {
+                            dispatch(Device(Op::Options(k, None)))
+                        });
+                    }
+                    Some(
+                        card.flex_1()
+                            .min_w(ui(140.))
+                            .flex_col()
+                            .gap(ui(8.))
+                            .h(ui(128.))
+                            .rounded(ui(16.))
+                            .border_1()
+                            .border_color(if on { self.ink } else { self.face })
+                            .when(on, |d| d.bg(self.pad))
+                            .child(self.monitor_artwork(shape, mon.off || mon.offline, 96., 68.))
+                            .child(
+                                bold(topology::display_monitor_name(&topo.monitors, mon), 13.)
+                                    .max_w(ui(138.))
+                                    .truncate(),
+                            ),
+                    )
+                }
+                ManageChooserItem::Catalogue(key) | ManageChooserItem::OrphanPhysical(key) => {
+                    let t = l.screen(key)?;
+                    let on = l.selected_topo == 0 && l.selected == t.key;
+                    let shape = screen_shape(t);
+                    Some(
+                        act(&format!("mg-select-{}", t.key), Device(Op::Select(t.key)))
+                            .on_mouse_down(MouseButton::Right, move |_, _, _| {
+                                dispatch(Device(Op::Options(key, None)))
+                            })
+                            .flex_1()
+                            .min_w(ui(140.))
+                            .flex_col()
+                            .gap(ui(8.))
+                            .h(ui(128.))
+                            .rounded(ui(16.))
+                            .border_1()
+                            .border_color(if on { self.ink } else { self.face })
+                            .when(on, |d| d.bg(self.pad))
+                            .child(self.monitor_artwork(shape, t.off || !t.physical(), 96., 68.))
+                            .child(bold(t.name.clone(), 13.).max_w(ui(138.)).truncate()),
+                    )
+                }
+            }));
+
+        match selection {
+            ManageSelection::LocalScreen { screen_key } => {
+                let Some(s) = l.screen(screen_key) else {
+                    return self.live_overview(l);
+                };
+                self.live_manage_local_body(l, s, chooser)
+            }
+            ManageSelection::TopoLocal { mon_id, screen_key } => {
+                let (Some(mon), Some(s)) = (
+                    topo.monitors.iter().find(|m| m.id == mon_id),
+                    l.screen(screen_key),
+                ) else {
+                    return self.live_overview(l);
+                };
+                let pending_input = l
+                    .pending
+                    .get(&s.key)
+                    .filter(|r| r.op == "input")
+                    .map(|r| r.value);
+                let routes = resolve_topo_routes(mon, topo, Some(s), pending_input);
+                let name = topology::display_monitor_name(&topo.monitors, mon);
+                let power_el = match resolve_topo_power(mon, Some(s)) {
+                    panel::V27Power::Off(a) => Some(
+                        self.btn("mg-pwr", a, "power", "", false)
+                            .h(ui(34.))
+                            .px(ui(12.))
+                            .gap(ui(7.))
+                            .child(txt("软关闭屏幕", 12.).font_weight(FontWeight::MEDIUM))
+                            .into_any_element(),
+                    ),
+                    panel::V27Power::Protected(a) => Some(
+                        self.btn("mg-pwr", a, "power", "", false)
+                            .h(ui(34.))
+                            .px(ui(12.))
+                            .gap(ui(7.))
+                            .opacity(0.42)
+                            .child(txt("软关闭屏幕", 12.).font_weight(FontWeight::MEDIUM))
+                            .into_any_element(),
+                    ),
+                    panel::V27Power::Wake(Some(a)) => Some(
+                        self.btn("mg-pwr", a, "power", "", true)
+                            .h(ui(34.))
+                            .px(ui(12.))
+                            .gap(ui(7.))
+                            .child(txt("唤醒屏幕", 12.).font_weight(FontWeight::MEDIUM))
+                            .into_any_element(),
+                    ),
+                    panel::V27Power::Redetect(a) => Some(
+                        self.btn("mg-pwr", a, "reset", "", false)
+                            .h(ui(34.))
+                            .px(ui(12.))
+                            .gap(ui(7.))
+                            .child(txt("重新检测", 12.).font_weight(FontWeight::MEDIUM))
+                            .into_any_element(),
+                    ),
+                    panel::V27Power::RemoteOnly => {
+                        let (hid, hname) = topo_owner_host(mon, topo);
+                        Some(
+                            row()
+                                .h(ui(30.))
+                                .px(ui(12.))
+                                .rounded_full()
+                                .bg(self.pad)
+                                .gap(ui(6.))
+                                .child(self.logo(hid, 16.))
+                                .child(
+                                    txt(format!("由 {hname} 显示中"), 12.)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(self.sub),
+                                )
+                                .into_any_element(),
+                        )
+                    }
+                    panel::V27Power::Wake(None) => None,
+                };
+                let ctrl = self
+                    .sheet()
+                    .child(
+                        row()
+                            .h(ui(34.))
+                            .gap(ui(8.))
+                            .child(bold(name, 20.).truncate())
+                            .child(
+                                act("mg-rename", Action::Modal(30))
+                                    .size(ui(28.))
+                                    .child(self.icon("pencil", 16.)),
+                            )
+                            .child(div().flex_1())
+                            .when(
+                                l.snapshot.displays.iter().any(|d| d.off && d.physical()),
+                                |d| {
+                                    d.child(
+                                        self.btn("mg-all-on", Device(Op::All), "power", "", false)
+                                            .h(ui(34.))
+                                            .px(ui(12.))
+                                            .gap(ui(7.))
+                                            .child(
+                                                txt("全部开启", 12.)
+                                                    .font_weight(FontWeight::MEDIUM),
+                                            ),
+                                    )
+                                },
+                            )
+                            .children(power_el)
+                            .child(
+                                self.btn(
+                                    "mg-more-options",
+                                    Device(Op::Options(s.key, None)),
+                                    "more",
+                                    "",
+                                    false,
+                                )
+                                .h(ui(34.))
+                                .px(ui(12.))
+                                .gap(ui(7.))
+                                .child(txt("更多设置", 12.).font_weight(FontWeight::MEDIUM)),
+                            ),
+                    )
+                    .child(
+                        self.item(56., false)
+                            .mt(ui(10.))
+                            .justify_between()
+                            .child(txt(
+                                if mon.builtin {
+                                    "所属设备"
+                                } else {
+                                    "信号源"
+                                },
+                                14.,
+                            ))
+                            .child(
+                                div()
+                                    .w(ui(380.))
+                                    .child(self.live_topo_routes(&routes, mon, topo, 38.)),
+                            ),
+                    )
+                    .child(
+                        self.item(56., true)
+                            .justify_between()
+                            .child(txt(light_channel_label(&s.channel), 14.))
+                            .child(
+                                div()
+                                    .w(ui(380.))
+                                    .child(self.live_topo_meter(l, mon, Some(s), "lum-mg")),
+                            ),
+                    )
+                    .child(self.live_status(l));
+                let right_card = if mon.merged || topology::detected_ports(mon).len() > 1 {
+                    self.topo_mapping_card(mon, topo, false)
+                } else {
+                    self.mapping(s)
+                };
+                col()
+                    .gap(ui(16.))
+                    .child(self.card().p(ui(14.)).child(chooser))
+                    .child(ctrl)
+                    .child(
+                        row()
+                            .items_stretch()
+                            .gap(ui(16.))
+                            .child(self.live_topo_info_card(mon, Some(s)))
+                            .child(right_card),
+                    )
+            }
+            ManageSelection::TopoRemote { mon_id } => {
+                let Some(mon) = topo.monitors.iter().find(|m| m.id == mon_id) else {
+                    return self.live_overview(l);
+                };
+                let routes = resolve_topo_routes(mon, topo, None, None);
+                let name = topology::display_monitor_name(&topo.monitors, mon);
+                let (hid, hname) = topo_owner_host(mon, topo);
+                let badge = row()
+                    .h(ui(30.))
+                    .px(ui(12.))
+                    .rounded_full()
+                    .bg(self.pad)
+                    .gap(ui(6.))
+                    .when(!mon.offline, |r| r.child(self.logo(hid, 16.)))
+                    .child(
+                        txt(
+                            if mon.offline {
+                                "离线".to_owned()
+                            } else {
+                                format!("由 {hname} 显示中")
+                            },
+                            12.,
+                        )
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(self.sub),
+                    );
+                let ctrl = self
+                    .sheet()
+                    .child(
+                        row()
+                            .h(ui(34.))
+                            .gap(ui(8.))
+                            .child(bold(name, 20.).truncate())
+                            .child(div().flex_1())
+                            .child(badge),
+                    )
+                    .child(
+                        self.item(56., false)
+                            .mt(ui(10.))
+                            .justify_between()
+                            .child(txt(
+                                if mon.builtin {
+                                    "所属设备"
+                                } else {
+                                    "信号源"
+                                },
+                                14.,
+                            ))
+                            .child(
+                                div()
+                                    .w(ui(380.))
+                                    .child(self.live_topo_routes(&routes, mon, topo, 38.)),
+                            ),
+                    )
+                    .child(
+                        self.item(56., true)
+                            .justify_between()
+                            .child(txt("亮度", 14.))
+                            .child(
+                                div().w(ui(380.)).child(
+                                    row().h(ui(26.)).justify_center().child(
+                                        txt("由对端电脑管理，暂不支持跨机调节亮度", 12.)
+                                            .text_color(self.sub),
+                                    ),
+                                ),
+                            ),
+                    )
+                    .child(self.live_status(l));
+                col()
+                    .gap(ui(16.))
+                    .child(self.card().p(ui(14.)).child(chooser))
+                    .child(ctrl)
+                    .child(
+                        row()
+                            .items_stretch()
+                            .gap(ui(16.))
+                            .child(self.live_topo_info_card(mon, None))
+                            .child(self.topo_mapping_card(mon, topo, true)),
+                    )
+            }
+            ManageSelection::None => self.live_overview(l),
+        }
+    }
+
     fn live_image(&self, s: &Screen, index: usize, w: f32) -> Div {
         let mut skin = self.m.screens[if s.builtin { 4 } else { index % 3 }];
         skin.off = s.off;
@@ -960,11 +2029,7 @@ impl Kit {
     fn live_meter(&self, l: &State, s: &Screen, i: usize, quick: bool) -> Div {
         let v = l.light(s);
         let key = s.key;
-        let title = match s.channel.as_str() {
-            "智能背光" => "背光",
-            "软件亮度 · Gamma" | "软件亮度 · 遮罩" => "亮度 · 软件",
-            _ => "亮度",
-        };
+        let title = light_channel_label(&s.channel);
         if s.off || v < 0 {
             return row().h(ui(42.)).justify_center().child(
                 txt(
@@ -1029,6 +2094,9 @@ impl Kit {
             })
     }
     pub fn live_overview(&self, l: &State) -> Div {
+        if let Some(topo) = l.topo() {
+            return self.live_overview_topo(l, topo);
+        }
         let screens: Vec<_> = l.snapshot.attached_screens(false).collect();
         let count = screens.len();
         let head = row()
@@ -1123,6 +2191,9 @@ impl Kit {
         wall.child(self.live_status(l))
     }
     pub fn live_manage(&self, l: &State) -> Div {
+        if let Some(topo) = l.topo() {
+            return self.live_manage_topo(l, topo);
+        }
         let Some(s) = l.screen(l.selected) else {
             return self.live_overview(l);
         };
@@ -1149,138 +2220,7 @@ impl Kit {
                     .child(self.live_image(t, j, if t.builtin { 84. } else { 102. }))
                     .child(bold(t.name.clone(), 13.).max_w(ui(138.)).truncate())
             }));
-        if !s.physical() {
-            let more = if s.detail.kind == "offline" {
-                self.pill(
-                    "连接与修复",
-                    Device(Op::Setting(s.key, "tools", 0)),
-                    "right",
-                )
-            } else {
-                self.pill("刷新", Device(Op::Refresh), "reset")
-            };
-            return col()
-                .gap(ui(16.))
-                .child(self.card().p(ui(14.)).child(chooser))
-                .child(
-                    self.sheet()
-                        .child(
-                            row()
-                                .child(bold(s.name.clone(), 20.))
-                                .child(div().flex_1())
-                                .child(more),
-                        )
-                        .child(
-                            txt(
-                                format!(
-                                    "{} · {}",
-                                    s.channel,
-                                    if s.detail.kind == "offline" {
-                                        s.detail.status.clone()
-                                    } else {
-                                        s.spec()
-                                    }
-                                ),
-                                14.,
-                            )
-                            .text_color(self.sub),
-                        ),
-                );
-        }
-        let ctrl = self
-            .sheet()
-            .child(
-                row()
-                    .h(ui(34.))
-                    .child(bold(s.name.clone(), 20.).truncate())
-                    .child(
-                        act("rename", Action::Modal(30))
-                            .size(ui(28.))
-                            .child(self.icon("pencil", 16.)),
-                    )
-                    .child(div().flex_1())
-                    .when(
-                        l.snapshot.displays.iter().any(|d| d.off && d.physical()),
-                        |d| d.child(self.pill("全部开启", Device(Op::All), "power")),
-                    )
-                    .child(self.pill(s.power(), Device(Op::Power(s.key, s.off)), "power")),
-            )
-            .child(
-                self.item(56., false)
-                    .mt(ui(10.))
-                    .justify_between()
-                    .child(txt(
-                        if s.builtin {
-                            "所属设备"
-                        } else {
-                            "信号源"
-                        },
-                        14.,
-                    ))
-                    .child(div().w(ui(380.)).child(self.live_ports(l, s, false))),
-            )
-            .child(
-                self.item(56., true)
-                    .justify_between()
-                    .child(txt(
-                        if s.channel == "智能背光" {
-                            "背光"
-                        } else {
-                            "亮度"
-                        },
-                        14.,
-                    ))
-                    .child(div().w(ui(380.)).child(self.live_meter(l, s, 0, false))),
-            )
-            .child(self.live_status(l));
-        let mut info = self.group("显示器信息").flex_1().gap_0();
-        for (j, (label, value)) in [
-            (
-                "分辨率",
-                if !s.has_mode() {
-                    "—".into()
-                } else {
-                    format!("{} × {}", s.width, s.height)
-                },
-            ),
-            (
-                "刷新率",
-                if !s.has_mode() || s.hz == 0 {
-                    "—".into()
-                } else {
-                    format!("{} Hz", s.hz)
-                },
-            ),
-            (
-                "物理尺寸",
-                if s.mm_w == 0 {
-                    "—".into()
-                } else {
-                    format!("{} × {} mm", s.mm_w, s.mm_h)
-                },
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            info = info.child(
-                self.item(48., j > 0)
-                    .justify_between()
-                    .child(txt(label, 14.).text_color(self.sub))
-                    .child(bold(value, 14.)),
-            );
-        }
-        col()
-            .gap(ui(16.))
-            .child(self.card().p(ui(14.)).child(chooser))
-            .child(ctrl)
-            .child(
-                row()
-                    .items_stretch()
-                    .gap(ui(16.))
-                    .child(info)
-                    .child(self.mapping(s)),
-            )
+        self.live_manage_local_body(l, s, chooser)
     }
 }
 pub fn confirm(k: &Kit) -> Option<Div> {
@@ -1875,6 +2815,7 @@ mod tests {
         snap.displays[0].light = 72;
         snap.displays[1].light = 48;
         snap.displays[1].detail.smart = true;
+        snap.displays[1].detail.connected = true;
         snap.displays[2].light = 60;
         snap.displays[2].builtin = true;
         snap.displays[3].light = -1; // brightness unavailable
@@ -2067,5 +3008,420 @@ mod tests {
         assert_eq!(cards[0].shape, crate::panel::V27Shape::Vertical);
         assert_eq!(cards[1].name, "MacBook");
         assert_eq!(cards[1].shape, crate::panel::V27Shape::Book);
+    }
+
+    fn snapshot_with_topology(
+        displays: Vec<Screen>,
+        monitors: Vec<super::topology::TopoMonitor>,
+        hosts: Vec<super::topology::TopoHost>,
+    ) -> Snapshot {
+        let mut s = snapshot(0);
+        s.displays = displays;
+        let layout_json = r#"{
+            "tiles": [],
+            "warp": false,
+            "recommended": false,
+            "active": false,
+            "initiator": false,
+            "available": true,
+            "undo": false
+        }"#;
+        let mut layout: super::arrangement::Layout = serde_json::from_str(layout_json).unwrap();
+        layout.topology = Some(super::topology::Topology {
+            monitors,
+            hosts,
+            suspect_count: 0,
+            undo_merge_id: 0,
+        });
+        s.layout = Some(layout);
+        s
+    }
+
+    #[test]
+    fn select_topo_handles_local_bound_remote_only_and_invalid_ids() {
+        let mut base = snapshot(2);
+        base.displays[0].name = "External".into();
+        base.displays[1].name = "Local Builtin".into();
+        base.displays[1].builtin = true;
+
+        let mut m_local = v27_topo_monitor(10, "External");
+        m_local.display_key = 1;
+        let mut m_builtin = v27_topo_monitor(20, "Local Builtin");
+        m_builtin.builtin = true;
+        m_builtin.display_key = 2;
+        let mut m_remote = v27_topo_monitor(30, "Mac Builtin");
+        m_remote.builtin = true;
+        m_remote.display_key = 0;
+        m_remote.active_on_local = false;
+        m_remote.ports = vec![v27_topo_port(301, 1, "内置", true)];
+
+        let mut state = State::default();
+        state.apply(snapshot_with_topology(
+            base.displays,
+            vec![m_local, m_builtin, m_remote],
+            v27_hosts(),
+        ));
+        assert_eq!(state.selected_topo, 10);
+        assert_eq!(state.selected, 1);
+
+        // Select remote-only monitor (display_key == 0): sets selected = 0, emits NO "select" request
+        state.error = "previous error";
+        assert!(state.select_topo_request(30).is_none());
+        assert_eq!(state.selected_topo, 30);
+        assert_eq!(state.selected, 0);
+        assert_eq!(state.error, "");
+        assert!(state.screen(state.selected).is_none());
+        assert_eq!(state.editor_target(0), None);
+
+        // Select local-bound external monitor: updates both selected_topo & selected, emits "select"
+        let req = state.select_topo_request(10).expect("external screen should emit select");
+        assert_eq!(req.op, "select");
+        assert_eq!(req.key, 1);
+        assert_eq!(state.selected_topo, 10);
+        assert_eq!(state.selected, 1);
+
+        // Select local-bound builtin without preferences: updates both, does not emit "select"
+        assert!(state.select_topo_request(20).is_none());
+        assert_eq!(state.selected_topo, 20);
+        assert_eq!(state.selected, 2);
+
+        // Invalid monitor id: no-op
+        assert!(state.select_topo_request(999).is_none());
+        assert_eq!(state.selected_topo, 20);
+        assert_eq!(state.selected, 2);
+    }
+
+    #[test]
+    fn select_screen_syncs_selected_topo_for_bound_and_clears_for_catalogue_items() {
+        let mut base = snapshot(3);
+        base.displays[0].name = "Bound".into();
+        base.displays[1].name = "Offline".into();
+        base.displays[1].detail.kind = "offline".into();
+        base.displays[2].name = "Virtual".into();
+        base.displays[2].detail.kind = "virtual".into();
+
+        let mut m_bound = v27_topo_monitor(10, "Bound");
+        m_bound.display_key = 1;
+
+        let mut state = State::default();
+        state.apply(snapshot_with_topology(
+            base.displays,
+            vec![m_bound],
+            v27_hosts(),
+        ));
+        assert_eq!(state.selected_topo, 10);
+        assert_eq!(state.selected, 1);
+
+        // Selecting catalogue offline entry clears selected_topo to 0
+        let _ = state.select_screen_request(2);
+        assert_eq!(state.selected, 2);
+        assert_eq!(state.selected_topo, 0);
+
+        // Selecting virtual entry keeps selected_topo == 0
+        let _ = state.select_screen_request(3);
+        assert_eq!(state.selected, 3);
+        assert_eq!(state.selected_topo, 0);
+
+        // Selecting bound local display restores selected_topo to 10
+        let req = state.select_screen_request(1).expect("bound external emits select");
+        assert_eq!(req.key, 1);
+        assert_eq!(state.selected, 1);
+        assert_eq!(state.selected_topo, 10);
+    }
+
+    #[test]
+    fn apply_preserves_remote_selection_and_follows_topology_fallback_order() {
+        let mut base = snapshot(3);
+        base.displays[0].off = true;
+        base.displays[1].off = false;
+        base.displays[2].detail.kind = "offline".into();
+
+        let mut m_remote = v27_topo_monitor(10, "Mac Builtin");
+        m_remote.builtin = true;
+        m_remote.display_key = 0;
+        m_remote.active_on_local = false;
+
+        let mut m_local_off = v27_topo_monitor(20, "Sleeping");
+        m_local_off.display_key = 1;
+        m_local_off.off = true;
+
+        let mut m_local_active = v27_topo_monitor(30, "Active");
+        m_local_active.display_key = 2;
+
+        let mut state = State::default();
+        let snap1 = snapshot_with_topology(
+            base.displays.clone(),
+            vec![m_remote.clone(), m_local_off.clone(), m_local_active.clone()],
+            v27_hosts(),
+        );
+        state.apply(snap1);
+
+        // Initial default picks first local active TopoMonitor (id=30, display_key=2)
+        assert_eq!(state.selected_topo, 30);
+        assert_eq!(state.selected, 2);
+
+        // Selecting remote-only monitor is preserved across subsequent snapshot updates
+        state.select_topo_request(10);
+        assert_eq!((state.selected_topo, state.selected), (10, 0));
+
+        let mut snap2 = snapshot_with_topology(
+            base.displays.clone(),
+            vec![m_remote.clone(), m_local_off.clone(), m_local_active.clone()],
+            v27_hosts(),
+        );
+        snap2.generation = 2;
+        state.apply(snap2);
+        assert_eq!((state.selected_topo, state.selected), (10, 0));
+
+        // If selected remote monitor disappears, fallback chooses first local active TopoMonitor
+        let mut snap3 = snapshot_with_topology(
+            base.displays.clone(),
+            vec![m_local_off.clone(), m_local_active.clone()],
+            v27_hosts(),
+        );
+        snap3.generation = 3;
+        state.apply(snap3);
+        assert_eq!((state.selected_topo, state.selected), (30, 2));
+
+        // If previous TopoMonitor disappears while its local screen stays in displays, preserve screen
+        let mut snap4_orphan = snapshot_with_topology(
+            base.displays.clone(),
+            vec![m_remote.clone()],
+            v27_hosts(),
+        );
+        snap4_orphan.generation = 4;
+        state.apply(snap4_orphan);
+        assert_eq!((state.selected_topo, state.selected), (0, 2));
+
+        // If only remote monitor remains and previous selected screen is also gone, fallback to first TopoMonitor
+        let mut snap4 = snapshot_with_topology(
+            vec![base.displays[2].clone()],
+            vec![m_remote.clone()],
+            v27_hosts(),
+        );
+        snap4.generation = 5;
+        state.apply(snap4);
+        assert_eq!((state.selected_topo, state.selected), (10, 0));
+
+        // If catalogue entry is selected while topology is non-empty, apply preserves it
+        let _ = state.select_screen_request(3);
+        assert_eq!((state.selected_topo, state.selected), (0, 3));
+        let mut snap5 = snapshot_with_topology(
+            base.displays.clone(),
+            vec![m_remote, m_local_active],
+            v27_hosts(),
+        );
+        snap5.generation = 6;
+        state.apply(snap5);
+        assert_eq!((state.selected_topo, state.selected), (0, 3));
+
+        // When topology becomes empty, selected_topo resets to 0 and preserves valid screen
+        let mut snap6 = snapshot(2);
+        snap6.generation = 7;
+        state.apply(snap6);
+        assert_eq!(state.selected_topo, 0);
+        assert_eq!(state.selected, 1);
+    }
+
+    #[test]
+    fn manage_chooser_and_selection_classify_topo_catalogue_and_orphan_screens() {
+        let mut base = snapshot(4);
+        base.displays[0].name = "Bound".into();
+        base.displays[1].name = "Orphan Physical".into();
+        base.displays[2].name = "Offline Cat".into();
+        base.displays[2].detail.kind = "offline".into();
+        base.displays[3].name = "Virtual Cat".into();
+        base.displays[3].detail.kind = "virtual".into();
+
+        let mut m_bound = v27_topo_monitor(10, "Bound");
+        m_bound.display_key = 1;
+        let mut m_remote = v27_topo_monitor(20, "Mac Builtin");
+        m_remote.builtin = true;
+        m_remote.display_key = 0;
+        m_remote.active_on_local = false;
+        m_remote.ports = vec![v27_topo_port(201, 1, "内置", true)];
+
+        let mut state = State::default();
+        state.apply(snapshot_with_topology(
+            base.displays,
+            vec![m_bound, m_remote],
+            v27_hosts(),
+        ));
+
+        let chooser = super::build_manage_chooser(&state);
+        assert_eq!(
+            chooser,
+            vec![
+                super::ManageChooserItem::Topo(10),
+                super::ManageChooserItem::Topo(20),
+                super::ManageChooserItem::Catalogue(3),
+                super::ManageChooserItem::Catalogue(4),
+                super::ManageChooserItem::OrphanPhysical(2),
+            ]
+        );
+
+        assert_eq!(
+            super::resolve_manage_selection(&state),
+            super::ManageSelection::TopoLocal {
+                mon_id: 10,
+                screen_key: 1,
+            }
+        );
+
+        state.select_topo_request(20);
+        assert_eq!(
+            super::resolve_manage_selection(&state),
+            super::ManageSelection::TopoRemote { mon_id: 20 }
+        );
+
+        state.select_screen_request(3);
+        assert_eq!(
+            super::resolve_manage_selection(&state),
+            super::ManageSelection::LocalScreen { screen_key: 3 }
+        );
+
+        state.select_screen_request(2);
+        assert_eq!(
+            super::resolve_manage_selection(&state),
+            super::ManageSelection::LocalScreen { screen_key: 2 }
+        );
+    }
+
+    #[test]
+    fn topo_owner_host_brightness_status_and_info_rows_cover_all_states() {
+        let hosts = v27_hosts();
+        let topo = super::topology::Topology {
+            monitors: vec![],
+            hosts,
+            suspect_count: 0,
+            undo_merge_id: 0,
+        };
+        let mut mon = v27_topo_monitor(1, "Merged");
+        mon.merged = true;
+        mon.ports = vec![
+            v27_topo_port(101, 0, "HDMI 1", false),
+            v27_topo_port(102, 1, "USB-C", true),
+        ];
+        assert_eq!(super::topo_owner_host(&mon, &topo), (1, "Mac".to_owned()));
+
+        mon.ports[0].active = true;
+        mon.ports[1].active = false;
+        assert_eq!(super::topo_owner_host(&mon, &topo), (0, "Windows".to_owned()));
+
+        // Brightness status messages
+        mon.active_on_local = true;
+        mon.off = false;
+        mon.offline = false;
+        assert_eq!(super::topo_brightness_status(&mon), "亮度暂不可用");
+        mon.active_on_local = false;
+        assert_eq!(super::topo_brightness_status(&mon), "由对端电脑显示中");
+        mon.off = true;
+        assert_eq!(super::topo_brightness_status(&mon), "已关闭 · 唤醒后可调整亮度");
+        mon.offline = true;
+        assert_eq!(super::topo_brightness_status(&mon), "设备离线");
+
+        // Info rows prefer TopoMonitor fields and fall back to local Screen
+        let mut local = snapshot(1).displays.pop().unwrap();
+        local.width = 2560;
+        local.height = 1440;
+        local.hz = 165;
+        local.mm_w = 597;
+        local.mm_h = 336;
+
+        let mut mon_empty = v27_topo_monitor(2, "Empty");
+        mon_empty.px_w = 0;
+        mon_empty.px_h = 0;
+        mon_empty.hz = 0;
+        mon_empty.mm_w = 0;
+        mon_empty.mm_h = 0;
+        assert_eq!(
+            super::topo_info_rows(&mon_empty, Some(&local)),
+            [
+                ("分辨率", "2560 × 1440".to_owned()),
+                ("刷新率", "165 Hz".to_owned()),
+                ("物理尺寸", "597 × 336 mm".to_owned()),
+            ]
+        );
+        assert_eq!(
+            super::topo_info_rows(&mon_empty, None),
+            [
+                ("分辨率", "—".to_owned()),
+                ("刷新率", "—".to_owned()),
+                ("物理尺寸", "—".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn unpaired_smart_fallback_hides_brightness_when_off_host_or_soft_off_and_routes_respect_can_activate() {
+        let mut s_unpaired = snapshot(1).displays.pop().unwrap();
+        s_unpaired.key = 10;
+        s_unpaired.light = 70;
+        s_unpaired.off = false;
+        s_unpaired.detail.smart = true;
+        s_unpaired.detail.connected = false;
+
+        let mut s_paired = s_unpaired.clone();
+        s_paired.key = 11;
+        s_paired.detail.connected = true;
+
+        let mut snap = snapshot(1);
+        snap.displays = vec![s_unpaired.clone(), s_paired.clone()];
+        let mut state = State::default();
+        state.apply(snap);
+
+        // Unpaired smart monitor active locally -> Available
+        let mut mon = v27_topo_monitor(1, "Unpaired Smart");
+        mon.display_key = 10;
+        mon.active_on_local = true;
+        assert!(matches!(
+            super::resolve_topo_brightness(&state, &mon, state.screen(10), true),
+            crate::panel::V27Brightness::Available { value: 70, .. }
+        ));
+
+        // Unpaired smart monitor off-host -> Unavailable (local Gamma/Alpha cannot dim peer signal)
+        mon.active_on_local = false;
+        assert_eq!(
+            super::resolve_topo_brightness(&state, &mon, state.screen(10), true),
+            crate::panel::V27Brightness::Unavailable
+        );
+
+        // Unpaired smart monitor soft-off -> Unavailable
+        let mut s_soft_off = s_unpaired.clone();
+        s_soft_off.off = true;
+        mon.active_on_local = true;
+        assert_eq!(
+            super::resolve_topo_brightness(&state, &mon, Some(&s_soft_off), true),
+            crate::panel::V27Brightness::Unavailable
+        );
+
+        // Paired smart monitor (detail.connected == true) off-host -> still Available via BLE/ADB
+        mon.display_key = 11;
+        mon.active_on_local = false;
+        assert!(matches!(
+            super::resolve_topo_brightness(&state, &mon, state.screen(11), true),
+            crate::panel::V27Brightness::Available { value: 70, .. }
+        ));
+
+        // resolve_topo_routes respects TopoPort.can_activate
+        let topo = super::topology::Topology {
+            monitors: vec![],
+            hosts: v27_hosts(),
+            suspect_count: 0,
+            undo_merge_id: 0,
+        };
+        let mut p0 = v27_topo_port(201, 0, "DP", true);
+        p0.can_activate = true;
+        let mut p1 = v27_topo_port(202, 1, "USB-C", false);
+        p1.can_activate = false;
+        mon.ports = vec![p0, p1];
+        match super::resolve_topo_routes(&mon, &topo, None, None) {
+            crate::panel::V27Routes::Switch(items) => {
+                assert_eq!(items.len(), 2);
+                assert!(items[0].action.is_none());
+                assert!(items[1].action.is_none());
+            }
+            other => panic!("expected Switch, got {other:?}"),
+        }
     }
 }

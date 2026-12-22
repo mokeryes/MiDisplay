@@ -30,21 +30,28 @@ extension DisplaySession {
     x.phase = state.isPreparingTopologyRebuild ? "正在准备重建…" : state.topologyRebuildPhase.statusText
     x.smart = d.isSmartMonitor
     x.connected = d.isActive
-    if let m = state.resolvedMonitor(for: d.id) {
-      x.connected = m.online
-      x.picture = PictureMode.allCases.firstIndex(where: { $0 == m.pictureMode }) ?? -1
-      x.hdr = m.isHdr
-      x.dimming = m.localDimming?.rawValue ?? -1
-      x.status = m.statusSummary
+    if d.isSmartMonitor {
+      if let m = state.resolvedMonitor(for: d.id) {
+        x.connected = m.online
+        x.picture = PictureMode.allCases.firstIndex(where: { $0 == m.pictureMode }) ?? -1
+        x.hdr = m.isHdr
+        x.dimming = m.localDimming?.rawValue ?? -1
+        x.status = m.statusSummary
+      } else {
+        x.connected = false
+        x.ddc = false
+        if let c = state.externalController(forDisplayId: d.id) {
+          x.probing = c.isProbing
+          x.status = c.isProbing ? "正在检测…" : "未配对 · " + c.statusSummary
+        }
+      }
+      x.tools = toolData(key, state.resolvedMonitor(for: d.id), nil)
     } else if let c = state.externalController(forDisplayId: d.id) {
       x.ddc = true
       x.contrast = c.supportsContrast ? Int(c.contrast.rounded()) : -1
       x.probing = c.isProbing
       x.status = c.isProbing ? "正在检测…" : c.displayName
-    }
-    if x.smart || x.ddc {
-      x.tools = toolData(
-        key, state.resolvedMonitor(for: d.id), state.externalController(forDisplayId: d.id))
+      x.tools = toolData(key, nil, c)
     }
     return x
   }

@@ -752,15 +752,19 @@ struct PeerSmartMonitorBinding: Equatable, Sendable {
     let displayId: CGDirectDisplayID
     let smartMonitorId: String?
     let isVisiblyOnOtherHost: Bool
+    let displayName: String?
 
     init(
         displayId: CGDirectDisplayID,
         smartMonitorId: String? = nil,
-        isVisiblyOnOtherHost: Bool = false
+        isVisiblyOnOtherHost: Bool = false,
+        displayName: String? = nil
     ) {
         self.displayId = displayId
         self.smartMonitorId = Config.normalizeDeviceId(smartMonitorId)
         self.isVisiblyOnOtherHost = isVisiblyOnOtherHost
+        let trimmed = displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.displayName = (trimmed?.isEmpty == false) ? trimmed : nil
     }
 }
 
