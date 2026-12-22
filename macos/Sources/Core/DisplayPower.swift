@@ -71,6 +71,10 @@ struct SystemDisplayInfo: Identifiable, Equatable {
     let isMain: Bool
     let width: Int
     let height: Int
+    /// 屏幕当前显示模式的原生像素宽度（来自 `CGDisplayCopyDisplayMode` 的 `pixelWidth`，Retina 下如 3024/5120；不可用时默认等于 `width`）
+    let nativePixelWidth: Int
+    /// 屏幕当前显示模式的原生像素高度（来自 `CGDisplayCopyDisplayMode` 的 `pixelHeight`，已随系统旋转；不可用时默认等于 `height`）
+    let nativePixelHeight: Int
     let rotationDegrees: Int
     let refreshRateHz: Int?
     let bounds: CGRect
@@ -123,7 +127,9 @@ struct SystemDisplayInfo: Identifiable, Equatable {
         transportFamily: DisplayTransportFamily? = nil,
         isConfirmedDpDownstream: Bool = false,
         widthMm: Double = 0,
-        heightMm: Double = 0
+        heightMm: Double = 0,
+        nativePixelWidth: Int? = nil,
+        nativePixelHeight: Int? = nil
     ) {
         self.id = id
         self.name = name
@@ -133,6 +139,8 @@ struct SystemDisplayInfo: Identifiable, Equatable {
         self.isMain = isMain
         self.width = width
         self.height = height
+        self.nativePixelWidth = nativePixelWidth ?? width
+        self.nativePixelHeight = nativePixelHeight ?? height
         let normalizedRotation = Self.normalizeRotation(rotationDegrees)
         self.rotationDegrees = normalizedRotation
         if let hz = refreshRateHz, hz > 0 {
@@ -1271,6 +1279,7 @@ final class SystemDisplayManager {
     private var cachedRefreshRates: [CGDirectDisplayID: Int] = [:]
     private var cachedBounds: [CGDirectDisplayID: CGRect] = [:]
     private var cachedScreenSizesMm: [CGDirectDisplayID: CGSize] = [:]
+    private var cachedNativePixelSizes: [CGDirectDisplayID: (width: Int, height: Int)] = [:]
     /// 缓存最近一次观测到的显示器 UUID / 视频链路族 / EDID 厂商型号（软关闭或临时离线时仍可保持智能屏身份）
     private var cachedUUIDs: [CGDirectDisplayID: String] = [:]
     private var cachedTransports: [CGDirectDisplayID: DisplayTransportFamily] = [:]
@@ -1425,6 +1434,30 @@ final class SystemDisplayManager {
             let isMain = DisplayPowerPolicy.isCGBooleanTrue(rawMain)
             let width = isActive ? Int(CGDisplayPixelsWide(id)) : 0
             let height = isActive ? Int(CGDisplayPixelsHigh(id)) : 0
+            let nativePixelWidth: Int
+            let nativePixelHeight: Int
+            if isActive {
+                let mode = CGDisplayCopyDisplayMode(id)
+                let rawNativeW = mode?.pixelWidth ?? width
+                let rawNativeH = mode?.pixelHeight ?? height
+                if rawNativeW > 0 && rawNativeH > 0 {
+                    cachedNativePixelSizes[id] = (rawNativeW, rawNativeH)
+                    nativePixelWidth = rawNativeW
+                    nativePixelHeight = rawNativeH
+                } else if let cachedNative = cachedNativePixelSizes[id] {
+                    nativePixelWidth = cachedNative.width
+                    nativePixelHeight = cachedNative.height
+                } else {
+                    nativePixelWidth = width
+                    nativePixelHeight = height
+                }
+            } else if let cachedNative = cachedNativePixelSizes[id] {
+                nativePixelWidth = cachedNative.width
+                nativePixelHeight = cachedNative.height
+            } else {
+                nativePixelWidth = 0
+                nativePixelHeight = 0
+            }
             let sanitizedEdid = DisplayPowerPolicy.sanitizeVendorAndModel(
                 rawCGBuiltin: rawBuiltin,
                 rawCGActive: rawActive,
@@ -1596,7 +1629,9 @@ final class SystemDisplayManager {
                     transportFamily: transportFamily,
                     isConfirmedDpDownstream: isConfirmedDpDownstream,
                     widthMm: Double(screenSizeMm.width),
-                    heightMm: Double(screenSizeMm.height)
+                    heightMm: Double(screenSizeMm.height),
+                    nativePixelWidth: nativePixelWidth,
+                    nativePixelHeight: nativePixelHeight
                 )
             )
         }
@@ -1609,6 +1644,7 @@ final class SystemDisplayManager {
         cachedRefreshRates = cachedRefreshRates.filter { retainedIds.contains($0.key) }
         cachedBounds = cachedBounds.filter { retainedIds.contains($0.key) }
         cachedScreenSizesMm = cachedScreenSizesMm.filter { retainedIds.contains($0.key) }
+        cachedNativePixelSizes = cachedNativePixelSizes.filter { retainedIds.contains($0.key) }
         cachedUUIDs = cachedUUIDs.filter { retainedIds.contains($0.key) }
         cachedTransports = cachedTransports.filter { retainedIds.contains($0.key) }
         cachedConfirmedDpDownstream = cachedConfirmedDpDownstream.filter { retainedIds.contains($0.key) }

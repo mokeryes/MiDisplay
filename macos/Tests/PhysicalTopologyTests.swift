@@ -381,11 +381,20 @@ func runPhysicalTopologyTests() {
         res = resolve(cfg)
         try topoExpectEqual(res.monitors[0].ports.count, 2)
 
-        // 7) Split merged group -> removes from mergedGroups and adds canonical pair to splitPairs
+        // 7) Split merged suspected group -> removes from mergedGroups without adding to splitPairs, restoring suspect prompt
         cfg = try topoUnwrap(PhysicalTopologyEngine.splitGroup(
             monitorKey: monKey, in: cfg, resolved: res, localHostId: "MAC", nowMs: 800
         ))
         try topoExpectEqual(cfg.mergedGroups.isEmpty, true)
+        try topoExpectEqual(cfg.containsSplitPair("MAC|mac-1", "WIN|win-1"), false)
+        res = resolve(cfg)
+        try topoExpectEqual(res.monitors.count, 2)
+        try topoExpectEqual(res.suspectCount, 1)
+
+        // 8) Separate suspect group -> adds canonical pair to splitPairs and clears suspect prompt
+        cfg = try topoUnwrap(PhysicalTopologyEngine.separateSuspectGroup(
+            suspectGroupId: 1, in: cfg, resolved: res, localHostId: "MAC", nowMs: 900
+        ))
         try topoExpect(cfg.containsSplitPair("MAC|mac-1", "WIN|win-1"))
         res = resolve(cfg)
         try topoExpectEqual(res.monitors.count, 2)
@@ -855,6 +864,360 @@ func runPhysicalTopologyTests() {
             nowMs: 2600
         )
         try topoExpectEqual(disabledPeerOwnedNoOp == nil, true, "disabling local port when peer port is already active must be a no-op")
+    }
+
+    // 12. splitGroup on merged suspected pair restores suspect prompt and allows re-merge or separate
+    test("splitGroup 拆分疑似同屏合并组：立即恢复原始疑似同屏虚线分组，splitPairs 为空且可重新合并或选两块屏幕") {
+        let macDisp = makeTopoDisplay(
+            key: "mac-s1", pnpId: "XMI27B3", serialNumber: 0,
+            manufactureWeek: 19, manufactureYear: 2025, transportFamily: "dp"
+        )
+        let winDisp = makeTopoDisplay(
+            key: "win-s1", pnpId: "XMI27B3", serialNumber: 0,
+            manufactureWeek: 19, manufactureYear: 2025, transportFamily: "hdmi"
+        )
+        let localTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let peerTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+
+        func resolve(_ cfg: PhysicalTopologyConfig) -> ResolvedPhysicalTopology {
+            PhysicalTopologyEngine.resolve(
+                localTopology: localTopo, peerTopology: peerTopo,
+                localHostId: "MAC", localHostName: "Mac",
+                peerHostId: "WIN", peerHostName: "Win",
+                peerOnline: true, config: cfg, activeLocalPhysicalCount: 1
+            )
+        }
+
+        let initial = resolve(.empty)
+        try topoExpectEqual(initial.suspectCount, 1)
+
+        // Merge suspect group
+        let mergedCfg = try topoUnwrap(PhysicalTopologyEngine.mergeSuspectGroup(
+            suspectGroupId: 1, in: .empty, resolved: initial, localHostId: "MAC", nowMs: 100
+        ))
+        let mergedRes = resolve(mergedCfg)
+        try topoExpectEqual(mergedRes.monitors.count, 1)
+        try topoExpectEqual(mergedRes.monitors[0].merged, true)
+        try topoExpectEqual(mergedRes.monitors[0].isHardMatch, false)
+        try topoExpectEqual(mergedRes.suspectCount, 0)
+
+        // Split merged suspect group -> restores 2 cards inside suspect group 1, splitPairs stays empty
+        let splitCfg = try topoUnwrap(PhysicalTopologyEngine.splitGroup(
+            monitorKey: mergedRes.monitors[0].stableKey,
+            in: mergedCfg,
+            resolved: mergedRes,
+            localHostId: "MAC",
+            nowMs: 200
+        ))
+        try topoExpectEqual(splitCfg.mergedGroups.isEmpty, true)
+        try topoExpectEqual(splitCfg.splitPairs.isEmpty, true, "splitting a non-hard-match merge must keep splitPairs empty")
+
+        let afterSplit = resolve(splitCfg)
+        try topoExpectEqual(afterSplit.monitors.count, 2)
+        try topoExpectEqual(afterSplit.suspectCount, 1)
+        try topoExpect(afterSplit.monitors.allSatisfy { !$0.merged && $0.suspectGroup > 0 })
+
+        // User can re-merge again
+        let reMergedCfg = try topoUnwrap(PhysicalTopologyEngine.mergeSuspectGroup(
+            suspectGroupId: afterSplit.monitors[0].suspectGroup,
+            in: splitCfg,
+            resolved: afterSplit,
+            localHostId: "MAC",
+            nowMs: 300
+        ))
+        let reMergedRes = resolve(reMergedCfg)
+        try topoExpectEqual(reMergedRes.monitors.count, 1)
+        try topoExpectEqual(reMergedRes.monitors[0].merged, true)
+
+        // Split again, then choose "两块屏幕" (separateSuspectGroup)
+        let splitAgainCfg = try topoUnwrap(PhysicalTopologyEngine.splitGroup(
+            monitorKey: reMergedRes.monitors[0].stableKey,
+            in: reMergedCfg,
+            resolved: reMergedRes,
+            localHostId: "MAC",
+            nowMs: 400
+        ))
+        let splitAgainRes = resolve(splitAgainCfg)
+        try topoExpectEqual(splitAgainRes.suspectCount, 1)
+
+        let separatedCfg = try topoUnwrap(PhysicalTopologyEngine.separateSuspectGroup(
+            suspectGroupId: splitAgainRes.monitors[0].suspectGroup,
+            in: splitAgainCfg,
+            resolved: splitAgainRes,
+            localHostId: "MAC",
+            nowMs: 500
+        ))
+        let separatedRes = resolve(separatedCfg)
+        try topoExpectEqual(separatedRes.suspectCount, 0)
+        try topoExpect(separatedRes.monitors.allSatisfy { !$0.merged && $0.suspectGroup == 0 })
+    }
+
+    // 13. separateSuspectGroup isolates one suspect group while leaving another suspect group untouched
+    test("separateSuspectGroup 仅解除目标疑似分组并写入 splitPairs，不影响其他独立疑似分组") {
+        let macA = makeTopoDisplay(
+            key: "mac-a", name: "Monitor A", pnpId: "XMI27B3", serialNumber: 0,
+            manufactureWeek: 19, manufactureYear: 2025, transportFamily: "dp"
+        )
+        let winA = makeTopoDisplay(
+            key: "win-a", name: "Monitor A", pnpId: "XMI27B3", serialNumber: 0,
+            manufactureWeek: 19, manufactureYear: 2025, transportFamily: "hdmi"
+        )
+        let macB = makeTopoDisplay(
+            key: "mac-b", name: "Monitor B", pnpId: "DELA1B2", serialNumber: 0,
+            manufactureWeek: 42, manufactureYear: 2024, transportFamily: "dp"
+        )
+        let winB = makeTopoDisplay(
+            key: "win-b", name: "Monitor B", pnpId: "DELA1B2", serialNumber: 0,
+            manufactureWeek: 42, manufactureYear: 2024, transportFamily: "hdmi"
+        )
+
+        let localTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 2, displays: [macA, macB])
+        let peerTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 2, displays: [winA, winB])
+
+        func resolve(_ cfg: PhysicalTopologyConfig) -> ResolvedPhysicalTopology {
+            PhysicalTopologyEngine.resolve(
+                localTopology: localTopo, peerTopology: peerTopo,
+                localHostId: "MAC", localHostName: "Mac",
+                peerHostId: "WIN", peerHostName: "Win",
+                peerOnline: true, config: cfg, activeLocalPhysicalCount: 2
+            )
+        }
+
+        let initial = resolve(.empty)
+        try topoExpectEqual(initial.suspectCount, 2)
+        let groupAId = try topoUnwrap(initial.monitors.first(where: { $0.endpointKeys == ["MAC|mac-a"] })?.suspectGroup)
+        let groupBId = try topoUnwrap(initial.monitors.first(where: { $0.endpointKeys == ["MAC|mac-b"] })?.suspectGroup)
+        try topoExpect(groupAId > 0 && groupBId > 0 && groupAId != groupBId)
+
+        // Separate only group A
+        let updatedCfg = try topoUnwrap(PhysicalTopologyEngine.separateSuspectGroup(
+            suspectGroupId: groupAId,
+            in: .empty,
+            resolved: initial,
+            localHostId: "MAC",
+            nowMs: 100
+        ))
+        try topoExpect(updatedCfg.containsSplitPair("MAC|mac-a", "WIN|win-a"))
+        try topoExpectEqual(updatedCfg.containsSplitPair("MAC|mac-b", "WIN|win-b"), false)
+
+        let afterSeparate = resolve(updatedCfg)
+        try topoExpectEqual(afterSeparate.suspectCount, 1)
+        let monMacA = try topoUnwrap(afterSeparate.monitors.first(where: { $0.endpointKeys == ["MAC|mac-a"] }))
+        let monWinA = try topoUnwrap(afterSeparate.monitors.first(where: { $0.endpointKeys == ["WIN|win-a"] }))
+        try topoExpectEqual(monMacA.suspectGroup, 0)
+        try topoExpectEqual(monWinA.suspectGroup, 0)
+
+        let monMacB = try topoUnwrap(afterSeparate.monitors.first(where: { $0.endpointKeys == ["MAC|mac-b"] }))
+        let monWinB = try topoUnwrap(afterSeparate.monitors.first(where: { $0.endpointKeys == ["WIN|win-b"] }))
+        try topoExpect(monMacB.suspectGroup > 0 && monMacB.suspectGroup == monWinB.suspectGroup,
+                       "second suspect group must remain completely untouched")
+
+        // Separating invalid / 0 group id returns nil
+        try topoExpectEqual(
+            PhysicalTopologyEngine.separateSuspectGroup(
+                suspectGroupId: 0, in: updatedCfg, resolved: afterSeparate, localHostId: "MAC", nowMs: 200
+            ),
+            nil
+        )
+    }
+
+    // 14. splitGroup on hard-confirmed match (same pnp + non-zero serialNumber) DOES populate splitPairs
+    test("splitGroup 拆分硬匹配（同 PnP + 非零序列号）写入 splitPairs 防止立刻自动重新合并") {
+        let macHard = makeTopoDisplay(
+            key: "mac-h1", name: "Hard Monitor", pnpId: "XMI27B3", serialNumber: 0x12345678,
+            manufactureWeek: 19, manufactureYear: 2025, transportFamily: "dp"
+        )
+        let winHard = makeTopoDisplay(
+            key: "win-h1", name: "Hard Monitor", pnpId: "XMI27B3", serialNumber: 0x12345678,
+            manufactureWeek: 19, manufactureYear: 2025, transportFamily: "hdmi"
+        )
+        let localTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macHard])
+        let peerTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winHard])
+
+        func resolve(_ cfg: PhysicalTopologyConfig) -> ResolvedPhysicalTopology {
+            PhysicalTopologyEngine.resolve(
+                localTopology: localTopo, peerTopology: peerTopo,
+                localHostId: "MAC", localHostName: "Mac",
+                peerHostId: "WIN", peerHostName: "Win",
+                peerOnline: true, config: cfg, activeLocalPhysicalCount: 1
+            )
+        }
+
+        // 14a) Direct implicit hard match ("hard:...")
+        let hardRes = resolve(.empty)
+        try topoExpectEqual(hardRes.monitors.count, 1)
+        try topoExpectEqual(hardRes.monitors[0].merged, true)
+        try topoExpectEqual(hardRes.monitors[0].isHardMatch, true)
+
+        let splitHardCfg = try topoUnwrap(PhysicalTopologyEngine.splitGroup(
+            monitorKey: hardRes.monitors[0].stableKey,
+            in: .empty,
+            resolved: hardRes,
+            localHostId: "MAC",
+            nowMs: 100
+        ))
+        try topoExpect(splitHardCfg.containsSplitPair("MAC|mac-h1", "WIN|win-h1"))
+        let afterSplitHard = resolve(splitHardCfg)
+        try topoExpectEqual(afterSplitHard.monitors.count, 2)
+        try topoExpect(afterSplitHard.monitors.allSatisfy { !$0.merged && $0.suspectGroup == 0 })
+
+        // 14b) Materialized hard match ("grp:...") after port label edit still retains isHardMatch == true
+        let matCfg = try topoUnwrap(PhysicalTopologyEngine.setPortLabel(
+            monitorKey: hardRes.monitors[0].stableKey,
+            portId: hardRes.monitors[0].ports[0].portId,
+            label: "DP 1",
+            in: .empty,
+            resolved: hardRes,
+            localHostId: "MAC",
+            nowMs: 200
+        ))
+        let matRes = resolve(matCfg)
+        try topoExpectEqual(matRes.monitors.count, 1)
+        try topoExpect(matRes.monitors[0].stableKey.hasPrefix("grp:"))
+        try topoExpectEqual(matRes.monitors[0].isHardMatch, true)
+
+        let splitMatCfg = try topoUnwrap(PhysicalTopologyEngine.splitGroup(
+            monitorKey: matRes.monitors[0].stableKey,
+            in: matCfg,
+            resolved: matRes,
+            localHostId: "MAC",
+            nowMs: 300
+        ))
+        try topoExpect(splitMatCfg.containsSplitPair("MAC|mac-h1", "WIN|win-h1"))
+        let afterSplitMat = resolve(splitMatCfg)
+        try topoExpectEqual(afterSplitMat.monitors.count, 2)
+        try topoExpect(afterSplitMat.monitors.allSatisfy { !$0.merged })
+    }
+
+    // 15. SystemDisplayInfo native Retina pixel resolution defaults & distinct native vs logical sizes
+    test("SystemDisplayInfo 原生像素分辨率：支持独立 Retina 物理像素且省略时兼容默认回退至逻辑宽高") {
+        let defaultDisplay = SystemDisplayInfo(
+            id: 1, name: "Standard 4K", isBuiltin: false, isActive: true, isOnline: true, isMain: false,
+            width: 2560, height: 1440, bounds: CGRect(x: 0, y: 0, width: 2560, height: 1440)
+        )
+        try topoExpectEqual(defaultDisplay.width, 2560)
+        try topoExpectEqual(defaultDisplay.height, 1440)
+        try topoExpectEqual(defaultDisplay.nativePixelWidth, 2560)
+        try topoExpectEqual(defaultDisplay.nativePixelHeight, 1440)
+
+        let retinaBuiltin = SystemDisplayInfo(
+            id: 2, name: "Built-in Retina", isBuiltin: true, isActive: true, isOnline: true, isMain: true,
+            width: 1512, height: 982, bounds: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            widthMm: 302, heightMm: 196,
+            nativePixelWidth: 3024, nativePixelHeight: 1964
+        )
+        try topoExpectEqual(retinaBuiltin.width, 1512)
+        try topoExpectEqual(retinaBuiltin.height, 982)
+        try topoExpectEqual(retinaBuiltin.nativePixelWidth, 3024)
+        try topoExpectEqual(retinaBuiltin.nativePixelHeight, 1964)
+        try topoExpectEqual(retinaBuiltin.bounds, CGRect(x: 0, y: 0, width: 1512, height: 982))
+
+        // Portrait Retina display (rotation already applied in native pixels)
+        let portraitRetina = SystemDisplayInfo(
+            id: 3, name: "Portrait 5K", isBuiltin: false, isActive: true, isOnline: true, isMain: false,
+            width: 1440, height: 2560, rotationDegrees: 90,
+            bounds: CGRect(x: 1512, y: 0, width: 1440, height: 2560),
+            widthMm: 336, heightMm: 597,
+            nativePixelWidth: 2880, nativePixelHeight: 5120
+        )
+        try topoExpectEqual(portraitRetina.nativePixelWidth, 2880)
+        try topoExpectEqual(portraitRetina.nativePixelHeight, 5120)
+        try topoExpectEqual(portraitRetina.isPortrait, true)
+
+        // Inactive soft-disabled display preserving cached native pixel size while logical width/height are 0
+        let cachedInactive = SystemDisplayInfo(
+            id: 4, name: "Soft-Disabled 5K", isBuiltin: false, isActive: false, isOnline: true, isMain: false,
+            width: 0, height: 0,
+            nativePixelWidth: 5120, nativePixelHeight: 2880
+        )
+        try topoExpectEqual(cachedInactive.width, 0)
+        try topoExpectEqual(cachedInactive.height, 0)
+        try topoExpectEqual(cachedInactive.nativePixelWidth, 5120)
+        try topoExpectEqual(cachedInactive.nativePixelHeight, 2880)
+    }
+
+    // 16. Session-level undoMergeId / lastMergedGroupId resolution semantics
+    test("会话级 undoMergeId / lastMergedGroupId 解析语义：合并后返回非零句柄，拆分或消失后归零") {
+        let macDisp = makeTopoDisplay(
+            key: "mac-u1", pnpId: "XMI27B3", serialNumber: 0,
+            manufactureWeek: 19, manufactureYear: 2025, transportFamily: "dp"
+        )
+        let winDisp = makeTopoDisplay(
+            key: "win-u1", pnpId: "XMI27B3", serialNumber: 0,
+            manufactureWeek: 19, manufactureYear: 2025, transportFamily: "hdmi"
+        )
+        let localTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let peerTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+
+        func resolve(_ cfg: PhysicalTopologyConfig) -> ResolvedPhysicalTopology {
+            PhysicalTopologyEngine.resolve(
+                localTopology: localTopo, peerTopology: peerTopo,
+                localHostId: "MAC", localHostName: "Mac",
+                peerHostId: "WIN", peerHostName: "Win",
+                peerOnline: true, config: cfg, activeLocalPhysicalCount: 1
+            )
+        }
+
+        let initial = resolve(.empty)
+        var lastMergedGroupId: String? = nil
+        var handles = [String: UInt32]()
+        var nextHandle: UInt32 = 100
+        func handleFor(_ key: String) -> UInt32 {
+            if let existing = handles[key] { return existing }
+            let allocated = nextHandle
+            nextHandle += 1
+            handles[key] = allocated
+            return allocated
+        }
+
+        // Before merge -> undoMergeId == 0
+        try topoExpectEqual(
+            PhysicalTopologyEngine.resolveUndoMergeMonitorId(
+                lastMergedGroupId: lastMergedGroupId, in: initial, monitorIdForStableKey: handleFor
+            ),
+            0
+        )
+
+        // After merge -> lastMergedGroupId set, undoMergeId resolves to merged monitor's nonzero handle
+        let mergedCfg = try topoUnwrap(PhysicalTopologyEngine.mergeSuspectGroup(
+            suspectGroupId: 1, in: .empty, resolved: initial, localHostId: "MAC", nowMs: 100
+        ))
+        lastMergedGroupId = PhysicalTopologyEngine.newlyMergedGroupId(before: .empty, after: mergedCfg)
+        try topoExpect(lastMergedGroupId != nil)
+
+        let mergedRes = resolve(mergedCfg)
+        let expectedHandle = handleFor(mergedRes.monitors[0].stableKey)
+        try topoExpect(expectedHandle > 0)
+        try topoExpectEqual(
+            PhysicalTopologyEngine.resolveUndoMergeGroupId(lastMergedGroupId: lastMergedGroupId, in: mergedRes),
+            lastMergedGroupId
+        )
+        try topoExpectEqual(
+            PhysicalTopologyEngine.resolveUndoMergeMonitorId(
+                lastMergedGroupId: lastMergedGroupId, in: mergedRes, monitorIdForStableKey: handleFor
+            ),
+            expectedHandle
+        )
+
+        // After split -> resolved monitors no longer contain that groupId -> both helpers return nil / 0
+        let splitCfg = try topoUnwrap(PhysicalTopologyEngine.splitGroup(
+            monitorKey: mergedRes.monitors[0].stableKey,
+            in: mergedCfg,
+            resolved: mergedRes,
+            localHostId: "MAC",
+            nowMs: 200
+        ))
+        let splitRes = resolve(splitCfg)
+        try topoExpectEqual(
+            PhysicalTopologyEngine.resolveUndoMergeGroupId(lastMergedGroupId: lastMergedGroupId, in: splitRes),
+            nil
+        )
+        try topoExpectEqual(
+            PhysicalTopologyEngine.resolveUndoMergeMonitorId(
+                lastMergedGroupId: lastMergedGroupId, in: splitRes, monitorIdForStableKey: handleFor
+            ),
+            0
+        )
     }
 
     if failed > 0 {
