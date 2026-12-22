@@ -1,4 +1,8 @@
+#include "PeerLayout.h"
+#include "PeerProtocol.h"
+#include "PhysicalTopology.h"
 #include "bridge_arrangement.hpp"
+#include "bridge_displays.hpp"
 #include "ipc_protocol.hpp"
 
 #include <cassert>
@@ -245,6 +249,19 @@ struct MockArrangementHost final : IArrangementHost
     bool lastBroadcastToPeer{ false };
     std::vector<LayoutPlacementMm> committedLayout;
 
+    int topoMergeCalls{ 0 };
+    int topoSplitCalls{ 0 };
+    int topoWireCalls{ 0 };
+    int topoActivateCalls{ 0 };
+    int topoLabelCalls{ 0 };
+    int topoAddCalls{ 0 };
+    int topoRemoveCalls{ 0 };
+    uint32_t lastTopoKey{ 0u };
+    uint32_t lastTopoValue{ 0u };
+    std::string lastTopoText;
+    bool nextActivateProtected{ false };
+    bool nextTopoOk{ true };
+
     bool IdentifyAllScreens() override
     {
         ++identifyCalls;
@@ -297,6 +314,59 @@ struct MockArrangementHost final : IArrangementHost
         if (!applyResult) return false;
         committedLayout = nextLayout;
         return true;
+    }
+    bool TopologyMerge(uint32_t key, uint32_t value) override
+    {
+        ++topoMergeCalls;
+        lastTopoKey = key;
+        lastTopoValue = value;
+        return nextTopoOk;
+    }
+    bool TopologySplit(uint32_t monitorId) override
+    {
+        ++topoSplitCalls;
+        lastTopoKey = monitorId;
+        return nextTopoOk;
+    }
+    bool TopologyWire(uint32_t portId, uint32_t hostValue) override
+    {
+        ++topoWireCalls;
+        lastTopoKey = portId;
+        lastTopoValue = hostValue;
+        return nextTopoOk;
+    }
+    bool TopologyActivate(uint32_t portId, bool& outProtected) override
+    {
+        ++topoActivateCalls;
+        lastTopoKey = portId;
+        if (nextActivateProtected)
+        {
+            outProtected = true;
+            return false;
+        }
+        outProtected = false;
+        return nextTopoOk;
+    }
+    bool TopologyPortLabel(uint32_t portId, uint32_t presetCode, std::string_view customText) override
+    {
+        ++topoLabelCalls;
+        lastTopoKey = portId;
+        lastTopoValue = presetCode;
+        lastTopoText = std::string(customText);
+        return nextTopoOk;
+    }
+    bool TopologyPortAdd(uint32_t monitorId, uint32_t presetCode) override
+    {
+        ++topoAddCalls;
+        lastTopoKey = monitorId;
+        lastTopoValue = presetCode;
+        return nextTopoOk;
+    }
+    bool TopologyPortRemove(uint32_t portId) override
+    {
+        ++topoRemoveCalls;
+        lastTopoKey = portId;
+        return nextTopoOk;
     }
 };
 
@@ -637,6 +707,440 @@ void TestSerializeArrangementSectionMatchesRustSchema()
     assert(!dtoInvalid.undo);
 }
 
+void TestPeerProtocolEdidAndPhysicalTopologyRoundTrip()
+{
+    // 1. PeerDisplayDescriptor backward compatibility (0 / empty omitted)
+    PeerProtocol::PeerDisplayDescriptor legacy{};
+    legacy.displayKey = "disp-legacy";
+    legacy.name = "Legacy";
+    legacy.pnpId = "DELA1B2";
+    auto legacyJson = PeerProtocol::Json::Stringify(PeerProtocol::ToJson(legacy));
+    assert(StrictJsonValidator(legacyJson).Validate());
+    assert(legacyJson.find("manufactureWeek") == std::string::npos);
+    assert(legacyJson.find("manufactureYear") == std::string::npos);
+    assert(legacyJson.find("transportFamily") == std::string::npos);
+    auto parsedLegacyVal = PeerProtocol::Json::Parse(legacyJson);
+    assert(parsedLegacyVal.has_value());
+    auto parsedLegacy = PeerProtocol::ParsePeerDisplayDescriptor(*parsedLegacyVal);
+    assert(parsedLegacy.has_value());
+    assert(parsedLegacy->manufactureWeek == 0);
+    assert(parsedLegacy->manufactureYear == 0);
+    assert(parsedLegacy->transportFamily.empty());
+
+    // 2. PeerDisplayDescriptor with EDID week/year/transportFamily normalized
+    PeerProtocol::PeerDisplayDescriptor full = legacy;
+    full.manufactureWeek = 19;
+    full.manufactureYear = 2025;
+    full.transportFamily = "DisplayPort";
+    auto fullJson = PeerProtocol::Json::Stringify(PeerProtocol::ToJson(full));
+    assert(fullJson.find(R"("manufactureWeek":19)") != std::string::npos);
+    assert(fullJson.find(R"("manufactureYear":2025)") != std::string::npos);
+    assert(fullJson.find(R"("transportFamily":"dp")") != std::string::npos);
+    auto parsedFullVal = PeerProtocol::Json::Parse(fullJson);
+    assert(parsedFullVal.has_value());
+    auto parsedFull = PeerProtocol::ParsePeerDisplayDescriptor(*parsedFullVal);
+    assert(parsedFull.has_value());
+    assert(parsedFull->manufactureWeek == 19);
+    assert(parsedFull->manufactureYear == 2025);
+    assert(parsedFull->transportFamily == "dp");
+
+    // 3. UnifiedWorkspaceLayout & PeerLinkConfig omit empty physicalTopology, round-trip non-empty
+    PeerProtocol::UnifiedWorkspaceLayout emptyLayout{};
+    emptyLayout.updatedAtMs = 1000;
+    emptyLayout.updatedByHostId = "win-1";
+    auto emptyLayoutJson = PeerProtocol::SerializeUnifiedWorkspaceLayout(emptyLayout);
+    assert(emptyLayoutJson.find("physicalTopology") == std::string::npos);
+
+    PeerProtocol::PhysicalTopologyConfig topoCfg{};
+    topoCfg.revision = 4;
+    topoCfg.updatedAtMs = 1730000000000LL;
+    topoCfg.originHostId = "win-1";
+    PeerProtocol::PhysicalMergedGroup grp{};
+    grp.groupId = "grp-1";
+    grp.endpointKeys = { "mac-1|d1", "win-1|d2" };
+    grp.activePortId = "port-1";
+    PeerProtocol::PhysicalPortEntry p1{};
+    p1.portId = "port-1";
+    p1.kind = "dp";
+    p1.label = "DP 1";
+    p1.hostId = "win-1";
+    p1.endpointKey = "win-1|d2";
+    p1.confirmed = true;
+    p1.detected = true;
+    grp.ports.push_back(p1);
+    topoCfg.mergedGroups.push_back(grp);
+    topoCfg.splitPairs = { "win-1|b+mac-1|a" };
+
+    PeerProtocol::UnifiedWorkspaceLayout layoutWithTopo = emptyLayout;
+    layoutWithTopo.physicalTopology = topoCfg;
+    auto layoutJson = PeerProtocol::SerializeUnifiedWorkspaceLayout(layoutWithTopo);
+    assert(StrictJsonValidator(layoutJson).Validate());
+    assert(layoutJson.find(R"("physicalTopology":{)") != std::string::npos);
+    auto parsedLayout = PeerProtocol::ParseUnifiedWorkspaceLayout(layoutJson);
+    assert(parsedLayout.has_value() && parsedLayout->physicalTopology.has_value());
+    assert(*parsedLayout->physicalTopology == topoCfg);
+
+    PeerProtocol::PeerLinkConfig cfg{};
+    cfg.localHostId = "win-1";
+    auto cfgEmptyJson = PeerProtocol::SerializePeerLinkConfig(cfg);
+    assert(cfgEmptyJson.find("physicalTopology") == std::string::npos);
+
+    cfg.physicalTopology = topoCfg;
+    auto cfgFullJson = PeerProtocol::SerializePeerLinkConfig(cfg);
+    assert(StrictJsonValidator(cfgFullJson).Validate());
+    assert(cfgFullJson.find(R"("physicalTopology":{)") != std::string::npos);
+    auto parsedCfg = PeerProtocol::ParsePeerLinkConfig(cfgFullJson);
+    assert(parsedCfg.has_value() && parsedCfg->physicalTopology.has_value());
+    assert(*parsedCfg->physicalTopology == topoCfg);
+}
+
+void TestPhysicalTopologyEngineAndPeerLayoutDedup()
+{
+    auto makeDesc = [](
+        std::string key,
+        std::string name,
+        std::string pnp,
+        uint32_t serial,
+        int week,
+        int year,
+        std::string transport,
+        double wMm,
+        double hMm,
+        int pxW,
+        int pxH,
+        bool active = true,
+        bool builtin = false)
+    {
+        PeerProtocol::PeerDisplayDescriptor d{};
+        d.displayKey = std::move(key);
+        d.name = std::move(name);
+        d.pnpId = std::move(pnp);
+        d.serialNumber = serial;
+        d.manufactureWeek = week;
+        d.manufactureYear = year;
+        d.transportFamily = std::move(transport);
+        d.orientedWidthMm = wMm;
+        d.orientedHeightMm = hMm;
+        d.boundsW = static_cast<double>(pxW);
+        d.boundsH = static_cast<double>(pxH);
+        d.pixelWidth = pxW;
+        d.pixelHeight = pxH;
+        d.isActive = active;
+        d.isBuiltin = builtin;
+        return d;
+    };
+
+    // 1. Suspected-duplicate heuristic + orientation & mm tie-breaker
+    PeerProtocol::PeerHostTopology winTopo{};
+    winTopo.hostId = "win-1";
+    winTopo.hostName = "Windows PC";
+    winTopo.os = "windows";
+    winTopo.displays = {
+        makeDesc("w-port", "Mi Portrait", "xmi27b3", 0, 19, 2025, "hdmi", 336, 597, 2160, 3840, true, false),
+        makeDesc("w-land", "Mi Landscape", "XMI27B3", 0, 19, 2025, "hdmi", 597, 336, 3840, 2160, true, false),
+        makeDesc("w-builtin", "Laptop", "BOE0123", 0, 19, 2025, "dp", 302, 196, 2560, 1600, true, true),
+    };
+
+    PeerProtocol::PeerHostTopology macTopo{};
+    macTopo.hostId = "mac-1";
+    macTopo.hostName = "MacBook";
+    macTopo.os = "macos";
+    macTopo.displays = {
+        makeDesc("m-port", "Mi Portrait", "XMI27B3", 0, 19, 2025, "dp", 336, 597, 2160, 3840, true, false),
+        makeDesc("m-land", "Mi Landscape", "XMI27B3", 0, 19, 2025, "dp", 597, 336, 3840, 2160, true, false),
+    };
+
+    PeerProtocol::PhysicalTopologyConfig cfg{};
+    auto resolved = PhysicalTopology::ResolvePhysicalTopology(
+        winTopo, macTopo, "win-1", "Windows PC", "mac-1", "MacBook", "macos", true, cfg, "windows");
+    assert(resolved.hosts.size() == 2u);
+    assert(resolved.hosts[0].id == 0u && resolved.hosts[0].local && resolved.hosts[0].online);
+    assert(resolved.hosts[1].id == 1u && !resolved.hosts[1].local && resolved.hosts[1].online);
+    assert(resolved.suspectCount == 2u);
+
+    // Portrait pair must match portrait-to-portrait, landscape-to-landscape
+    uint32_t wPortGrp = 0u, mPortGrp = 0u, wLandGrp = 0u, mLandGrp = 0u;
+    for (auto const& m : resolved.monitors)
+    {
+        if (m.stableKey == "ep:win-1|w-port") { wPortGrp = m.suspectGroup; assert(m.suspectHint == "同型号 · 2025W19 · DP/HDMI"); }
+        if (m.stableKey == "ep:mac-1|m-port") mPortGrp = m.suspectGroup;
+        if (m.stableKey == "ep:win-1|w-land") wLandGrp = m.suspectGroup;
+        if (m.stableKey == "ep:mac-1|m-land") mLandGrp = m.suspectGroup;
+        if (m.builtin) assert(m.suspectGroup == 0u);
+    }
+    assert(wPortGrp > 0u && wPortGrp == mPortGrp);
+    assert(wLandGrp > 0u && wLandGrp == mLandGrp);
+    assert(wPortGrp != wLandGrp);
+
+    // 2. Merge suspect group -> wire -> portLabel -> portAdd -> portRemove -> activate -> split
+    auto mergedCfgOpt = PhysicalTopology::MergeSuspectGroup(wPortGrp, cfg, resolved, "win-1", 1000);
+    assert(mergedCfgOpt.has_value());
+    assert(mergedCfgOpt->revision == 1u);
+    assert(mergedCfgOpt->mergedGroups.size() == 1u);
+
+    auto resolvedMerged = PhysicalTopology::ResolvePhysicalTopology(
+        winTopo, macTopo, "win-1", "Windows PC", "mac-1", "MacBook", "macos", true, *mergedCfgOpt, "windows");
+    assert(resolvedMerged.suspectCount == 1u);
+    const auto& mergedMon = resolvedMerged.monitors[0];
+    assert(mergedMon.merged && mergedMon.ports.size() == 2u);
+
+    // Add manual USB-C port, relabel it, wire it to Mac (1), unwire it (0xFFFF), remove it
+    auto addedOpt = PhysicalTopology::AddManualPort(mergedMon.stableKey, 3u, *mergedCfgOpt, resolvedMerged, "win-1", 2000);
+    assert(addedOpt.has_value() && addedOpt->revision == 2u);
+    auto resAdded = PhysicalTopology::ResolvePhysicalTopology(
+        winTopo, macTopo, "win-1", "Windows PC", "mac-1", "MacBook", "macos", true, *addedOpt, "windows");
+    assert(resAdded.monitors[0].ports.size() == 3u);
+    std::string manualPortId;
+    std::string detectedPortId;
+    std::string macPortId;
+    for (auto const& p : resAdded.monitors[0].ports)
+    {
+        if (!p.detected) manualPortId = p.portId;
+        else
+        {
+            detectedPortId = p.portId;
+            if (p.host == 1) macPortId = p.portId;
+        }
+    }
+    assert(!manualPortId.empty() && !detectedPortId.empty() && !macPortId.empty());
+
+    // Cannot remove detected port
+    assert(!PhysicalTopology::RemoveManualPort(resAdded.monitors[0].stableKey, detectedPortId, *addedOpt, resAdded, "win-1", 2100).has_value());
+
+    // Relabel & wire & unwire & remove manual port
+    auto labeledOpt = PhysicalTopology::SetPortLabel(resAdded.monitors[0].stableKey, manualPortId, "USB-C Dock", *addedOpt, resAdded, "win-1", 2200);
+    assert(labeledOpt.has_value());
+    auto resLabeled = PhysicalTopology::ResolvePhysicalTopology(
+        winTopo, macTopo, "win-1", "Windows PC", "mac-1", "MacBook", "macos", true, *labeledOpt, "windows");
+    auto wiredOpt = PhysicalTopology::WirePort(resLabeled.monitors[0].stableKey, manualPortId, 1u, *labeledOpt, resLabeled, "win-1", 2300);
+    assert(wiredOpt.has_value());
+    auto resWired = PhysicalTopology::ResolvePhysicalTopology(
+        winTopo, macTopo, "win-1", "Windows PC", "mac-1", "MacBook", "macos", true, *wiredOpt, "windows");
+    for (auto const& p : resWired.monitors[0].ports)
+    {
+        if (p.portId == manualPortId) assert(p.label == "USB-C Dock" && p.host == 1 && p.confirmed);
+    }
+    auto unwiredOpt = PhysicalTopology::WirePort(resWired.monitors[0].stableKey, manualPortId, PhysicalTopology::kUnwireHostValue, *wiredOpt, resWired, "win-1", 2400);
+    assert(unwiredOpt.has_value());
+    auto resUnwired = PhysicalTopology::ResolvePhysicalTopology(
+        winTopo, macTopo, "win-1", "Windows PC", "mac-1", "MacBook", "macos", true, *unwiredOpt, "windows");
+    auto removedOpt = PhysicalTopology::RemoveManualPort(resUnwired.monitors[0].stableKey, manualPortId, *unwiredOpt, resUnwired, "win-1", 2500);
+    assert(removedOpt.has_value());
+
+    // 3. ActivatePort -> macPortId -> ComputeActivePortOsActions disconnects local w-port, PeerLayout dedup keeps mac m-port!
+    auto resBeforeAct = PhysicalTopology::ResolvePhysicalTopology(
+        winTopo, macTopo, "win-1", "Windows PC", "mac-1", "MacBook", "macos", true, *removedOpt, "windows");
+    auto actOpt = PhysicalTopology::ActivatePort(resBeforeAct.monitors[0].stableKey, macPortId, *removedOpt, resBeforeAct, "win-1", 2600);
+    assert(actOpt.has_value());
+    auto osActions = PhysicalTopology::ComputeActivePortOsActions(
+        *removedOpt, actOpt->config, "win-1", winTopo, actOpt->materializedGroup->groupId);
+    assert(osActions.reconnectDisplayKeys.empty());
+    assert(osActions.disconnectDisplayKeys.size() == 1u && osActions.disconnectDisplayKeys[0] == "w-port");
+
+    // PeerLayout merged-group dedup prefers activePortId (mac m-port), and filters !isActive displays out of spatial layout
+    winTopo.displays[0].isActive = true; // Even before OS soft-disconnect completes, activePortId prefers mac m-port!
+    auto unified = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+        std::nullopt, winTopo, macTopo, 2600, true, nullptr, &actOpt->config);
+    bool hasWinPort = false, hasMacPort = false;
+    for (auto const& d : unified.displays)
+    {
+        if (d.hostId == "win-1" && d.displayKey == "w-port") hasWinPort = true;
+        if (d.hostId == "mac-1" && d.displayKey == "m-port") hasMacPort = true;
+    }
+    assert(!hasWinPort && hasMacPort);
+
+    // When w-port is marked !isActive, ComputeActivePortOsActions on switching back to Windows reconnects w-port,
+    // and spatial layout excludes !isActive displays.
+    winTopo.displays[0].isActive = false;
+    auto unifiedInactive = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+        std::nullopt, winTopo, std::nullopt, 2700, true, nullptr, nullptr);
+    for (auto const& d : unifiedInactive.displays)
+    {
+        assert(d.displayKey != "w-port");
+    }
+
+    // 4. SplitGroup adds canonical splitPair so suspect heuristic never re-pairs them
+    auto resAfterAct = PhysicalTopology::ResolvePhysicalTopology(
+        winTopo, macTopo, "win-1", "Windows PC", "mac-1", "MacBook", "macos", true, actOpt->config, "windows");
+    auto splitOpt = PhysicalTopology::SplitGroup(resAfterAct.monitors[0].stableKey, actOpt->config, resAfterAct, "win-1", 2800);
+    assert(splitOpt.has_value());
+    assert(PhysicalTopology::ContainsSplitPair(*splitOpt, "win-1|w-port", "mac-1|m-port"));
+    auto resAfterSplit = PhysicalTopology::ResolvePhysicalTopology(
+        winTopo, macTopo, "win-1", "Windows PC", "mac-1", "MacBook", "macos", true, *splitOpt, "windows");
+    assert(resAfterSplit.suspectCount == 1u); // Only landscape pair remains suspected
+
+    // 5. LWW acceptance rules
+    PeerProtocol::PhysicalTopologyConfig a{};
+    a.revision = 2; a.updatedAtMs = 1000; a.originHostId = "host-a";
+    PeerProtocol::PhysicalTopologyConfig b = a;
+    b.revision = 3;
+    assert(PhysicalTopology::ShouldAcceptPhysicalTopology(b, a));
+    assert(!PhysicalTopology::ShouldAcceptPhysicalTopology(a, b));
+    b.revision = 2; b.updatedAtMs = 1001;
+    assert(PhysicalTopology::ShouldAcceptPhysicalTopology(b, a));
+    b.updatedAtMs = 1000; b.originHostId = "host-b";
+    assert(PhysicalTopology::ShouldAcceptPhysicalTopology(b, a));
+    assert(!PhysicalTopology::ShouldAcceptPhysicalTopology(a, b));
+    assert(!PhysicalTopology::ShouldAcceptPhysicalTopology(a, a));
+}
+
+void TestTopologyBridgeSerializationCommandsAndSizeBudget()
+{
+    ArrangementController ctrl;
+    MockArrangementHost host;
+
+    TopologyStateDto topo{};
+    topo.suspectCount = 1u;
+    topo.hosts = {
+        TopoHostDto{ 0u, "Windows", true, true },
+        TopoHostDto{ 1u, "Mac", false, true },
+    };
+
+    // Build 8 monitors x 4 ports each to verify JSON schema & 128 KiB budget
+    uint32_t nextPortId = 101u;
+    for (uint32_t i = 1u; i <= 8u; ++i)
+    {
+        TopoMonitorDto m{};
+        m.id = i;
+        m.name = "Redmi G Pro 27U #" + std::to_string(i);
+        m.pnp = "XMI27B3";
+        m.week = 19u;
+        m.year = 2025u;
+        m.mmW = (i % 2u == 0u) ? 336u : 597u;
+        m.mmH = (i % 2u == 0u) ? 597u : 336u;
+        m.pxW = (i % 2u == 0u) ? 2160u : 3840u;
+        m.pxH = (i % 2u == 0u) ? 3840u : 2160u;
+        m.portrait = (i % 2u == 0u);
+        m.builtin = (i == 8u);
+        m.merged = (i == 1u);
+        m.suspectGroup = (i == 2u || i == 3u) ? 1u : 0u;
+        m.suspectHint = (m.suspectGroup > 0u) ? "同型号 · 2025W19 · DP/HDMI" : "";
+        for (int p = 0; p < 4; ++p)
+        {
+            TopoPortDto pd{};
+            pd.id = nextPortId++;
+            pd.label = (p == 0) ? "DP 1" : (p == 1) ? "HDMI 1" : (p == 2) ? "USB-C" : "HDMI 2";
+            pd.kind = (p == 0) ? "dp" : (p == 2) ? "usbc" : "hdmi";
+            pd.host = (p == 0) ? 0 : (p == 1) ? 1 : -1;
+            pd.confirmed = (p < 2);
+            pd.active = (p == 0);
+            pd.detected = (p < 2);
+            pd.canActivate = (p < 2);
+            m.ports.push_back(std::move(pd));
+        }
+        topo.monitors.push_back(std::move(m));
+    }
+
+    auto arrDto = ctrl.SyncFromHost(TwoDisplayBase(), false, false, false, false, true, topo);
+    assert(arrDto.topology.has_value());
+
+    // Serialize through full SnapshotSerializer to check schema & < 128 KiB size budget
+    ArrangementBridge arrBridge;
+    SnapshotSections sections{};
+    sections.layout = arrBridge.BindSection(arrDto);
+    std::vector<BoundDisplay> displays;
+    auto fullSnap = SnapshotSerializer::Serialize(1u, 1u, displays, false, 0u, "", sections);
+    assert(fullSnap.has_value());
+    assert(fullSnap->size() < kMaxGpuiSnapshotJsonBytes);
+    assert(fullSnap->size() < 16384u); // Well under 128 KiB
+    assert(StrictJsonValidator(*fullSnap).Validate());
+    assert(fullSnap->find(R"("topology":{"monitors":[)") != std::string::npos);
+    assert(fullSnap->find(R"("suspectGroup":1,"suspectHint":"同型号 · 2025W19 · DP/HDMI")") != std::string::npos);
+    assert(fullSnap->find(R"("canActivate":true)") != std::string::npos);
+    assert(fullSnap->find(R"("hosts":[{"id":0,"name":"Windows","local":true,"online":true},{"id":1,"name":"Mac","local":false,"online":true}],"suspectCount":1)") != std::string::npos);
+
+    // Test all 7 layout.topo.* commands on ArrangementController
+    assert(ctrl.HandleCommand(MakeCmd("layout.topo.merge", 1u, 0u), host) == "ok");
+    assert(host.topoMergeCalls == 1 && host.lastTopoKey == 1u && host.lastTopoValue == 0u);
+    assert(ctrl.HandleCommand(MakeCmd("layout.topo.merge", 2u, 3u), host) == "ok");
+    assert(host.topoMergeCalls == 2 && host.lastTopoKey == 2u && host.lastTopoValue == 3u);
+    assert(ctrl.HandleCommand(MakeCmd("layout.topo.merge", 0u, 0u), host) == "layoutDenied");
+
+    assert(ctrl.HandleCommand(MakeCmd("layout.topo.split", 1u, 0u), host) == "ok");
+    assert(host.topoSplitCalls == 1 && host.lastTopoKey == 1u);
+
+    assert(ctrl.HandleCommand(MakeCmd("layout.topo.wire", 101u, 1u), host) == "ok");
+    assert(host.topoWireCalls == 1 && host.lastTopoValue == 1u);
+    assert(ctrl.HandleCommand(MakeCmd("layout.topo.wire", 101u, 0xFFFFu), host) == "ok");
+    assert(host.topoWireCalls == 2 && host.lastTopoValue == 0xFFFFu);
+    assert(ctrl.HandleCommand(MakeCmd("layout.topo.wire", 101u, 2u), host) == "layoutDenied");
+
+    assert(ctrl.HandleCommand(MakeCmd("layout.topo.activate", 101u, 1u), host) == "ok");
+    assert(host.topoActivateCalls == 1);
+    host.nextActivateProtected = true;
+    assert(ctrl.HandleCommand(MakeCmd("layout.topo.activate", 101u, 1u), host) == "protected");
+    host.nextActivateProtected = false;
+    assert(ctrl.HandleCommand(MakeCmd("layout.topo.activate", 101u, 0u), host) == "layoutDenied");
+
+    // portLabel preset (1..7) and custom (0 + text)
+    assert(ctrl.HandleCommand(MakeCmd("layout.topo.portLabel", 101u, 4u), host) == "ok");
+    assert(host.topoLabelCalls == 1 && host.lastTopoValue == 4u);
+    auto customLabelCmd = MakeCmd("layout.topo.portLabel", 101u, 0u);
+    customLabelCmd.text = "雷电 4";
+    assert(ctrl.HandleCommand(customLabelCmd, host) == "ok");
+    assert(host.topoLabelCalls == 2 && host.lastTopoText == "雷电 4");
+    assert(ctrl.HandleCommand(MakeCmd("layout.topo.portLabel", 101u, 0u), host) == "layoutDenied"); // empty text
+    assert(ctrl.HandleCommand(MakeCmd("layout.topo.portLabel", 101u, 8u), host) == "layoutDenied");
+
+    assert(ctrl.HandleCommand(MakeCmd("layout.topo.portAdd", 1u, 2u), host) == "ok");
+    assert(host.topoAddCalls == 1 && host.lastTopoValue == 2u);
+    assert(ctrl.HandleCommand(MakeCmd("layout.topo.portAdd", 1u, 0u), host) == "layoutDenied");
+    assert(ctrl.HandleCommand(MakeCmd("layout.topo.portAdd", 1u, 4u), host) == "layoutDenied");
+
+    assert(ctrl.HandleCommand(MakeCmd("layout.topo.portRemove", 103u, 0u), host) == "ok");
+    assert(host.topoRemoveCalls == 1 && host.lastTopoKey == 103u);
+
+    // End-to-end forwarding through DisplayBridge::HandleCommandJson with key != 0 & text
+    struct TopoRoutingBackend final : IHostBackend
+    {
+        ArrangementController& ctrl;
+        MockArrangementHost& arrHost;
+        TopoRoutingBackend(ArrangementController& c, MockArrangementHost& h) : ctrl(c), arrHost(h) {}
+        bool SelectDisplay(int) override { return true; }
+        bool SetBrightness(int, int) override { return true; }
+        bool SetBuiltinBrightness(int) override { return true; }
+        bool SwitchInput(int, bool, uint32_t) override { return true; }
+        bool SetDisplayPower(int, bool) override { return true; }
+        bool RefreshDisplays() override { return true; }
+        bool WakeAllDisplays() override { return true; }
+        std::string DispatchArrangementCommandResult(const CommandJson& cmd) override
+        {
+            return ctrl.HandleCommand(cmd, arrHost);
+        }
+    };
+    DisplayBridge dispBridge;
+    SnapshotBuildInput dispIn{};
+    dispIn.session = 55u;
+    dispBridge.UpdateState(dispIn);
+    TopoRoutingBackend routingBackend{ ctrl, host };
+
+    CommandJson wireCmd{};
+    wireCmd.version = kProtocolVersion;
+    wireCmd.session = 55u;
+    wireCmd.generation = dispBridge.Generation();
+    wireCmd.key = 101u;
+    wireCmd.request = 1u;
+    wireCmd.op = "layout.topo.portLabel";
+    wireCmd.value = 0u;
+    wireCmd.text = "USB-C Main";
+    auto wireJson = BuildCommandJson(wireCmd);
+    assert(wireJson.has_value());
+    auto wireRes = dispBridge.HandleCommandJson(*wireJson, routingBackend, 55u);
+    assert(wireRes.status == "ok");
+    assert(host.lastTopoText == "USB-C Main");
+
+    host.nextActivateProtected = true;
+    wireCmd.request = 2u;
+    wireCmd.op = "layout.topo.activate";
+    wireCmd.value = 1u;
+    wireCmd.text.clear();
+    auto actJson = BuildCommandJson(wireCmd);
+    assert(actJson.has_value());
+    auto actRes = dispBridge.HandleCommandJson(*actJson, routingBackend, 55u);
+    assert(actRes.status == "protected");
+    host.nextActivateProtected = false;
+}
+
 } // namespace
 
 int main()
@@ -646,6 +1150,9 @@ int main()
     TestOverlapRejectionAndControllerUndo();
     TestCalibrationGuardsAndMiscCommands();
     TestSerializeArrangementSectionMatchesRustSchema();
+    TestPeerProtocolEdidAndPhysicalTopologyRoundTrip();
+    TestPhysicalTopologyEngineAndPeerLayoutDedup();
+    TestTopologyBridgeSerializationCommandsAndSizeBudget();
     std::printf("ALL test_wave1_arrangement tests passed!\n");
     return 0;
 }

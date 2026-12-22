@@ -901,7 +901,7 @@ void TestUnpairedPhysicalDisplaysAndRouting()
 {
     constexpr uint64_t kSession = 777u;
 
-    // 1. Fresh install: zero configured monitors, no builtin panel, 2 unpaired smart physical displays.
+    // 1. Fresh install: zero configured monitors, no builtin panel, 1 active + 1 soft-disconnected unpaired smart display.
     TrayProtocol::Snapshot s{};
     s.monitorCount = 0;
     s.hasBuiltinDisplay = false;
@@ -935,6 +935,8 @@ void TestUnpairedPhysicalDisplaysAndRouting()
     assert(adapted.has_value());
     assert(adapted->displays.size() == 2u);
 
+    // Fix 2: activePhysicalCount == 1 -> sole remaining active screen has canOff == false,
+    // while soft-disconnected screen STILL has off == true, canOff == true, and recovery status text!
     const auto& d0 = adapted->displays[0];
     assert(d0.slotIndex == -1);
     assert(!d0.builtin);
@@ -943,7 +945,7 @@ void TestUnpairedPhysicalDisplaysAndRouting()
     assert(d0.width == 3840u && d0.height == 2160u);
     assert(d0.mmW == 597u && d0.mmH == 336u);
     assert(d0.light == -1 && d0.input == 0u);
-    assert(!d0.off && d0.canOff);
+    assert(!d0.off && !d0.canOff);
     assert(!d0.writable && !d0.online && d0.isSmart && !d0.supportsDdcInput);
     assert(d0.channel == "智能背光 · 未配对");
     assert(d0.detail.kind == "display");
@@ -960,6 +962,7 @@ void TestUnpairedPhysicalDisplaysAndRouting()
     assert(d1.width == 0u && d1.height == 1080u);
     assert(d1.off && d1.canOff);
     assert(d1.detail.smart && d1.detail.hasTools);
+    assert(d1.detail.status == "已软断开 · 点击可恢复连接");
 
     // 2. Routing commands to slotIndex == -1 targets never calls SelectDisplay(-1) or SetDisplayPower(-1, ...).
     DisplayBridge bridge;
@@ -1000,21 +1003,47 @@ void TestUnpairedPhysicalDisplaysAndRouting()
     assert(backend.displayOps.back().cmd.op == "inches");
     assert(backend.displayOps.back().cmd.text == "32.0");
 
-    // Power off on active screen (canOff == true, slotIndex == -1) routes to DispatchDisplayManagementCommand.
-    assert(send(kPhys1, "power", 0).status == "ok");
+    // Sole active screen (activePhysicalCount == 1): power(0) returns "protected" (anti-headless guard)!
+    assert(send(kPhys1, "power", 0).status == "protected");
     assert(backend.powerCalls == 0);
-    assert(backend.displayOps.back().cmd.op == "power");
-    assert(backend.displayOps.back().cmd.value == 0u);
-    assert(backend.displayOps.back().target.stableId == "phys:PHYS_SMART_1");
     assert(send(kPhys1, "power", 1).status == "denied"); // already awake
 
-    // Power on on soft-disconnected screen (off == true, slotIndex == -1) routes to DispatchDisplayManagementCommand.
+    // Power on on soft-disconnected screen (off == true, canOff == true, slotIndex == -1) routes to DispatchDisplayManagementCommand.
     assert(send(kPhys2, "power", 1).status == "ok");
     assert(backend.powerCalls == 0);
     assert(backend.displayOps.back().cmd.op == "power");
     assert(backend.displayOps.back().cmd.value == 1u);
     assert(backend.displayOps.back().target.stableId == "phys:PHYS_SMART_2");
     assert(send(kPhys2, "power", 0).status == "denied"); // already off
+
+    // 2b. With 2 active + 1 soft-disconnected unpaired displays: active screens have canOff == true and power(0) dispatches.
+    TrayProtocol::Snapshot twoActive = s;
+    twoActive.physicalDisplayCount = 3;
+    std::wcsncpy(twoActive.physicalDisplays[2].stableKey, L"PHYS_DDC_3", 95);
+    std::wcsncpy(twoActive.physicalDisplays[2].title, L"Dell 4K", 47);
+    twoActive.physicalDisplays[2].isSmartMonitor = false;
+    twoActive.physicalDisplays[2].isSoftDisconnected = false;
+    auto twoActiveAdapted = BuildFromTraySnapshot(twoActive, kSession);
+    assert(twoActiveAdapted.has_value());
+    assert(twoActiveAdapted->displays.size() == 3u);
+    assert(!twoActiveAdapted->displays[0].off && twoActiveAdapted->displays[0].canOff);
+    assert(twoActiveAdapted->displays[1].off && twoActiveAdapted->displays[1].canOff);
+    assert(twoActiveAdapted->displays[1].detail.status == "已软断开 · 点击可恢复连接");
+    assert(!twoActiveAdapted->displays[2].off && twoActiveAdapted->displays[2].canOff);
+    assert(twoActiveAdapted->displays[2].detail.status == "未就绪");
+
+    DisplayBridge bridge2;
+    bridge2.UpdateState(*twoActiveAdapted);
+    Wave1MockBackend backend2;
+    auto pOffRes = bridge2.HandleCommandJson(
+        MakeCmd(1, kSession, bridge2.Generation(), bridge2.Displays()[0].key, 1u, "power", 0u),
+        backend2,
+        kSession);
+    assert(pOffRes.status == "ok");
+    assert(backend2.powerCalls == 0);
+    assert(backend2.displayOps.back().cmd.op == "power");
+    assert(backend2.displayOps.back().cmd.value == 0u);
+    assert(backend2.displayOps.back().target.stableId == "phys:PHYS_SMART_1");
 
     // 3. Single unpaired physical display: canOff == false, power(0) returns "protected".
     TrayProtocol::Snapshot single{};

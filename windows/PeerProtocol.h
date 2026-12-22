@@ -1727,9 +1727,26 @@ namespace PeerProtocol
         bool supportsDdcInput{ false };
         int anchoredVcp60{ 0 }; // 0 表示未锚定
         std::string smartMonitorId; // 可选：归一化 8 位大写 hex 蓝牙短 ID（如 "EA46C887"），缺失/非智能屏为空（置于末尾保持聚合初始化兼容）
+        int manufactureWeek{ 0 }; // 可选：EDID 出厂周 1..54（0 表示未知）
+        int manufactureYear{ 0 }; // 可选：EDID 出厂年 1990..2245（0 表示未知）
+        std::string transportFamily; // 可选："hdmi" | "dp" | ""
 
         bool operator==(PeerDisplayDescriptor const&) const = default;
     };
+
+    inline std::string NormalizeDisplayTransportFamily(std::string_view raw)
+    {
+        auto trimmed = BleProtocol::Detail::TrimAscii(raw);
+        std::string lower;
+        lower.reserve(trimmed.size());
+        for (char ch : trimmed)
+        {
+            lower.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch);
+        }
+        if (lower == "hdmi") return "hdmi";
+        if (lower == "dp" || lower == "displayport") return "dp";
+        return {};
+    }
 
     // 带内交换的物理网卡端点（跨平台共享线协议契约，与 macOS 端字节一致）
     struct PeerAdvertisedEndpoint
@@ -1929,6 +1946,18 @@ namespace PeerProtocol
         }
         obj["supportsDdcInput"] = d.supportsDdcInput;
         obj["anchoredVcp60"] = d.anchoredVcp60;
+        if (d.manufactureWeek >= 1 && d.manufactureWeek <= 54)
+        {
+            obj["manufactureWeek"] = d.manufactureWeek;
+        }
+        if (d.manufactureYear >= 1990 && d.manufactureYear <= 2245)
+        {
+            obj["manufactureYear"] = d.manufactureYear;
+        }
+        if (auto normTransport = NormalizeDisplayTransportFamily(d.transportFamily); !normTransport.empty())
+        {
+            obj["transportFamily"] = std::move(normTransport);
+        }
         return Json::Value(std::move(obj));
     }
 
@@ -1957,6 +1986,20 @@ namespace PeerProtocol
         if (auto const* p = v.Get("smartMonitorId")) d.smartMonitorId = BleProtocol::NormalizeDeviceId(p->AsString()).value_or("");
         if (auto const* p = v.Get("supportsDdcInput")) d.supportsDdcInput = p->AsBool();
         if (auto const* p = v.Get("anchoredVcp60")) d.anchoredVcp60 = static_cast<int>(p->AsInt64());
+        if (auto const* p = v.Get("manufactureWeek"); p && p->IsNumber())
+        {
+            int const w = static_cast<int>(p->AsInt64(0));
+            if (w >= 1 && w <= 54) d.manufactureWeek = w;
+        }
+        if (auto const* p = v.Get("manufactureYear"); p && p->IsNumber())
+        {
+            int const y = static_cast<int>(p->AsInt64(0));
+            if (y >= 1990 && y <= 2245) d.manufactureYear = y;
+        }
+        if (auto const* p = v.Get("transportFamily"); p && p->IsString())
+        {
+            d.transportFamily = NormalizeDisplayTransportFamily(p->AsString());
+        }
         return d;
     }
 
@@ -2093,6 +2136,438 @@ namespace PeerProtocol
         return topo;
     }
 
+    // —— Section 3.1b: Physical Display Topology Config (Wire 0x11 + Local Persistence, CONTRACT.md §2) ——
+
+    inline constexpr size_t kMaxPhysicalTopologyPortsPerMonitor = 8;
+
+    inline std::string NormalizePhysicalPortKind(std::string_view raw)
+    {
+        auto trimmed = BleProtocol::Detail::TrimAscii(raw);
+        std::string lower;
+        lower.reserve(trimmed.size());
+        for (char ch : trimmed)
+        {
+            lower.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch);
+        }
+        if (lower == "dp" || lower == "displayport") return "dp";
+        if (lower == "hdmi") return "hdmi";
+        if (lower == "usbc" || lower == "usb-c" || lower == "typec" || lower == "type-c") return "usbc";
+        return "other";
+    }
+
+    inline std::string DefaultPhysicalPortLabel(std::string_view kind)
+    {
+        auto norm = NormalizePhysicalPortKind(kind);
+        if (norm == "dp") return "DP";
+        if (norm == "hdmi") return "HDMI";
+        if (norm == "usbc") return "USB-C";
+        return "\xE4\xBF\xA1\xE5\x8F\xB7\xE5\x8F\xA3"; // 信号口
+    }
+
+    inline std::optional<std::string> NormalizeOptionalTrimmedString(std::optional<std::string> const& raw)
+    {
+        if (!raw.has_value()) return std::nullopt;
+        auto trimmed = BleProtocol::Detail::TrimAscii(*raw);
+        if (trimmed.empty()) return std::nullopt;
+        return std::string(trimmed);
+    }
+
+    inline std::string TruncateUtf8CodePointsStrict(std::string_view src, size_t maxCodePoints)
+    {
+        if (maxCodePoints == 0) return {};
+        std::string out;
+        out.reserve((std::min)(src.size(), maxCodePoints * 4u));
+        size_t i = 0;
+        size_t count = 0;
+        size_t const n = src.size();
+        while (i < n && count < maxCodePoints)
+        {
+            unsigned char const b0 = static_cast<unsigned char>(src[i]);
+            size_t seqLen = 1;
+            if (b0 < 0x80u)
+            {
+                seqLen = 1;
+            }
+            else if ((b0 & 0xE0u) == 0xC0u && i + 1 < n
+                     && (static_cast<unsigned char>(src[i + 1]) & 0xC0u) == 0x80u)
+            {
+                seqLen = 2;
+            }
+            else if ((b0 & 0xF0u) == 0xE0u && i + 2 < n
+                     && (static_cast<unsigned char>(src[i + 1]) & 0xC0u) == 0x80u
+                     && (static_cast<unsigned char>(src[i + 2]) & 0xC0u) == 0x80u)
+            {
+                seqLen = 3;
+            }
+            else if ((b0 & 0xF8u) == 0xF0u && i + 3 < n
+                     && (static_cast<unsigned char>(src[i + 1]) & 0xC0u) == 0x80u
+                     && (static_cast<unsigned char>(src[i + 2]) & 0xC0u) == 0x80u
+                     && (static_cast<unsigned char>(src[i + 3]) & 0xC0u) == 0x80u)
+            {
+                seqLen = 4;
+            }
+            else
+            {
+                out.append("\xEF\xBF\xBD");
+                ++i;
+                ++count;
+                continue;
+            }
+            out.append(src.data() + i, seqLen);
+            i += seqLen;
+            ++count;
+        }
+        return out;
+    }
+
+    inline std::vector<std::string> CanonicalizePhysicalSplitPairs(std::vector<std::string> const& rawPairs)
+    {
+        std::vector<std::string> out;
+        out.reserve(rawPairs.size());
+        for (auto const& p : rawPairs)
+        {
+            auto trimmed = BleProtocol::Detail::TrimAscii(p);
+            if (!trimmed.empty())
+            {
+                out.emplace_back(trimmed);
+            }
+        }
+        std::sort(out.begin(), out.end());
+        out.erase(std::unique(out.begin(), out.end()), out.end());
+        return out;
+    }
+
+    struct PhysicalPortEntry
+    {
+        std::string portId;
+        std::string kind{ "other" }; // "dp" | "hdmi" | "usbc" | "other"
+        std::string label;
+        std::optional<std::string> hostId;
+        std::optional<std::string> endpointKey;
+        bool confirmed{ false };
+        bool detected{ false };
+
+        bool operator==(PhysicalPortEntry const&) const = default;
+    };
+
+    struct PhysicalMergedGroup
+    {
+        std::string groupId;
+        std::vector<std::string> endpointKeys;
+        std::optional<std::string> activePortId;
+        std::vector<PhysicalPortEntry> ports;
+
+        bool operator==(PhysicalMergedGroup const&) const = default;
+    };
+
+    struct PhysicalStandaloneOverride
+    {
+        std::string endpointKey;
+        std::optional<std::string> activePortId;
+        std::vector<PhysicalPortEntry> ports;
+
+        bool operator==(PhysicalStandaloneOverride const&) const = default;
+    };
+
+    struct PhysicalTopologyConfig
+    {
+        uint64_t revision{ 0 };
+        int64_t updatedAtMs{ 0 };
+        std::string originHostId;
+        std::vector<PhysicalMergedGroup> mergedGroups;
+        std::vector<PhysicalStandaloneOverride> standaloneOverrides;
+        std::vector<std::string> splitPairs;
+
+        bool IsEmpty() const noexcept
+        {
+            return revision == 0
+                && mergedGroups.empty()
+                && standaloneOverrides.empty()
+                && splitPairs.empty();
+        }
+
+        bool IsDefaultEmpty() const noexcept { return IsEmpty(); }
+
+        bool operator==(PhysicalTopologyConfig const&) const = default;
+    };
+
+    inline Json::Value ToJson(PhysicalPortEntry const& port)
+    {
+        Json::Object obj;
+        obj["portId"] = port.portId;
+        std::string const normKind = NormalizePhysicalPortKind(port.kind);
+        obj["kind"] = normKind;
+        std::string const lbl = port.label.empty()
+            ? DefaultPhysicalPortLabel(normKind)
+            : TruncateUtf8CodePointsStrict(port.label, 32);
+        obj["label"] = lbl;
+        if (auto h = NormalizeOptionalTrimmedString(port.hostId))
+        {
+            obj["hostId"] = *h;
+        }
+        if (auto ep = NormalizeOptionalTrimmedString(port.endpointKey))
+        {
+            obj["endpointKey"] = *ep;
+        }
+        obj["confirmed"] = port.confirmed;
+        obj["detected"] = port.detected;
+        return Json::Value(std::move(obj));
+    }
+
+    inline std::optional<PhysicalPortEntry> ParsePhysicalPortEntry(Json::Value const& v)
+    {
+        if (!v.IsObject()) return std::nullopt;
+        PhysicalPortEntry out{};
+        if (auto const* p = v.Get("portId"); p && p->IsString())
+        {
+            out.portId = std::string(BleProtocol::Detail::TrimAscii(p->AsString()));
+        }
+        if (out.portId.empty()) return std::nullopt;
+        if (auto const* p = v.Get("kind"); p && p->IsString())
+        {
+            out.kind = NormalizePhysicalPortKind(p->AsString());
+        }
+        else
+        {
+            out.kind = "other";
+        }
+        if (auto const* p = v.Get("label"); p && p->IsString())
+        {
+            out.label = TruncateUtf8CodePointsStrict(p->AsString(), 32);
+        }
+        if (out.label.empty())
+        {
+            out.label = DefaultPhysicalPortLabel(out.kind);
+        }
+        if (auto const* p = v.Get("hostId"); p && p->IsString())
+        {
+            out.hostId = NormalizeOptionalTrimmedString(p->AsString());
+        }
+        if (auto const* p = v.Get("endpointKey"); p && p->IsString())
+        {
+            out.endpointKey = NormalizeOptionalTrimmedString(p->AsString());
+        }
+        if (auto const* p = v.Get("confirmed"); p && p->IsBool())
+        {
+            out.confirmed = p->AsBool(false);
+        }
+        if (auto const* p = v.Get("detected"); p && p->IsBool())
+        {
+            out.detected = p->AsBool(false);
+        }
+        return out;
+    }
+
+    inline Json::Value ToJson(PhysicalMergedGroup const& group)
+    {
+        Json::Object obj;
+        obj["groupId"] = group.groupId;
+        Json::Array eps;
+        eps.reserve(group.endpointKeys.size());
+        for (auto const& ep : group.endpointKeys)
+        {
+            eps.emplace_back(ep);
+        }
+        obj["endpointKeys"] = std::move(eps);
+        if (auto act = NormalizeOptionalTrimmedString(group.activePortId))
+        {
+            obj["activePortId"] = *act;
+        }
+        Json::Array ports;
+        size_t const portCount = (std::min)(group.ports.size(), kMaxPhysicalTopologyPortsPerMonitor);
+        ports.reserve(portCount);
+        for (size_t i = 0; i < portCount; ++i)
+        {
+            ports.push_back(ToJson(group.ports[i]));
+        }
+        obj["ports"] = std::move(ports);
+        return Json::Value(std::move(obj));
+    }
+
+    inline std::optional<PhysicalMergedGroup> ParsePhysicalMergedGroup(Json::Value const& v)
+    {
+        if (!v.IsObject()) return std::nullopt;
+        PhysicalMergedGroup out{};
+        if (auto const* p = v.Get("groupId"); p && p->IsString())
+        {
+            out.groupId = std::string(BleProtocol::Detail::TrimAscii(p->AsString()));
+        }
+        if (out.groupId.empty()) return std::nullopt;
+        if (auto const* p = v.Get("endpointKeys"); p && p->AsArray())
+        {
+            for (auto const& item : *p->AsArray())
+            {
+                if (item.IsString())
+                {
+                    auto trimmed = BleProtocol::Detail::TrimAscii(item.AsString());
+                    if (!trimmed.empty())
+                    {
+                        out.endpointKeys.emplace_back(trimmed);
+                    }
+                }
+            }
+        }
+        if (auto const* p = v.Get("activePortId"); p && p->IsString())
+        {
+            out.activePortId = NormalizeOptionalTrimmedString(p->AsString());
+        }
+        if (auto const* p = v.Get("ports"); p && p->AsArray())
+        {
+            for (auto const& item : *p->AsArray())
+            {
+                if (out.ports.size() >= kMaxPhysicalTopologyPortsPerMonitor) break;
+                if (auto parsed = ParsePhysicalPortEntry(item))
+                {
+                    out.ports.push_back(std::move(*parsed));
+                }
+            }
+        }
+        return out;
+    }
+
+    inline Json::Value ToJson(PhysicalStandaloneOverride const& ov)
+    {
+        Json::Object obj;
+        obj["endpointKey"] = ov.endpointKey;
+        if (auto act = NormalizeOptionalTrimmedString(ov.activePortId))
+        {
+            obj["activePortId"] = *act;
+        }
+        Json::Array ports;
+        size_t const portCount = (std::min)(ov.ports.size(), kMaxPhysicalTopologyPortsPerMonitor);
+        ports.reserve(portCount);
+        for (size_t i = 0; i < portCount; ++i)
+        {
+            ports.push_back(ToJson(ov.ports[i]));
+        }
+        obj["ports"] = std::move(ports);
+        return Json::Value(std::move(obj));
+    }
+
+    inline std::optional<PhysicalStandaloneOverride> ParsePhysicalStandaloneOverride(Json::Value const& v)
+    {
+        if (!v.IsObject()) return std::nullopt;
+        PhysicalStandaloneOverride out{};
+        if (auto const* p = v.Get("endpointKey"); p && p->IsString())
+        {
+            out.endpointKey = std::string(BleProtocol::Detail::TrimAscii(p->AsString()));
+        }
+        if (out.endpointKey.empty()) return std::nullopt;
+        if (auto const* p = v.Get("activePortId"); p && p->IsString())
+        {
+            out.activePortId = NormalizeOptionalTrimmedString(p->AsString());
+        }
+        if (auto const* p = v.Get("ports"); p && p->AsArray())
+        {
+            for (auto const& item : *p->AsArray())
+            {
+                if (out.ports.size() >= kMaxPhysicalTopologyPortsPerMonitor) break;
+                if (auto parsed = ParsePhysicalPortEntry(item))
+                {
+                    out.ports.push_back(std::move(*parsed));
+                }
+            }
+        }
+        return out;
+    }
+
+    inline Json::Value ToJson(PhysicalTopologyConfig const& cfg)
+    {
+        Json::Object obj;
+        obj["revision"] = static_cast<int64_t>(cfg.revision);
+        obj["updatedAtMs"] = cfg.updatedAtMs;
+        obj["originHostId"] = cfg.originHostId;
+        Json::Array groups;
+        groups.reserve(cfg.mergedGroups.size());
+        for (auto const& g : cfg.mergedGroups)
+        {
+            groups.push_back(ToJson(g));
+        }
+        obj["mergedGroups"] = std::move(groups);
+
+        Json::Array overrides;
+        overrides.reserve(cfg.standaloneOverrides.size());
+        for (auto const& ov : cfg.standaloneOverrides)
+        {
+            overrides.push_back(ToJson(ov));
+        }
+        obj["standaloneOverrides"] = std::move(overrides);
+
+        auto canonicalPairs = CanonicalizePhysicalSplitPairs(cfg.splitPairs);
+        Json::Array pairs;
+        pairs.reserve(canonicalPairs.size());
+        for (auto const& sp : canonicalPairs)
+        {
+            pairs.emplace_back(sp);
+        }
+        obj["splitPairs"] = std::move(pairs);
+        return Json::Value(std::move(obj));
+    }
+
+    inline std::optional<PhysicalTopologyConfig> ParsePhysicalTopologyConfigValue(Json::Value const& v)
+    {
+        if (!v.IsObject()) return std::nullopt;
+        PhysicalTopologyConfig out{};
+        if (auto const* p = v.Get("revision"); p && p->IsNumber())
+        {
+            int64_t const rev = p->AsInt64(0);
+            out.revision = rev > 0 ? static_cast<uint64_t>(rev) : 0ULL;
+        }
+        if (auto const* p = v.Get("updatedAtMs"); p && p->IsNumber())
+        {
+            out.updatedAtMs = p->AsInt64(0);
+        }
+        if (auto const* p = v.Get("originHostId"); p && p->IsString())
+        {
+            out.originHostId = p->AsString();
+        }
+        if (auto const* p = v.Get("mergedGroups"); p && p->AsArray())
+        {
+            for (auto const& item : *p->AsArray())
+            {
+                if (auto parsed = ParsePhysicalMergedGroup(item))
+                {
+                    out.mergedGroups.push_back(std::move(*parsed));
+                }
+            }
+        }
+        if (auto const* p = v.Get("standaloneOverrides"); p && p->AsArray())
+        {
+            for (auto const& item : *p->AsArray())
+            {
+                if (auto parsed = ParsePhysicalStandaloneOverride(item))
+                {
+                    out.standaloneOverrides.push_back(std::move(*parsed));
+                }
+            }
+        }
+        if (auto const* p = v.Get("splitPairs"); p && p->AsArray())
+        {
+            std::vector<std::string> rawPairs;
+            for (auto const& item : *p->AsArray())
+            {
+                if (item.IsString())
+                {
+                    rawPairs.push_back(item.AsString());
+                }
+            }
+            out.splitPairs = CanonicalizePhysicalSplitPairs(rawPairs);
+        }
+        return out;
+    }
+
+    inline std::string SerializePhysicalTopologyConfig(PhysicalTopologyConfig const& cfg)
+    {
+        return Json::Stringify(ToJson(cfg));
+    }
+
+    inline std::optional<PhysicalTopologyConfig> ParsePhysicalTopologyConfig(std::string_view json)
+    {
+        auto root = Json::Parse(json);
+        if (!root) return std::nullopt;
+        return ParsePhysicalTopologyConfigValue(*root);
+    }
+
     // —— Section 3.1: UnifiedWorkspaceLayout (0x11 SharedLayoutSync v2) ——
 
     struct UnifiedDisplayPlacement
@@ -2130,6 +2605,7 @@ namespace PeerProtocol
         std::string updatedByHostId;
         bool applyToSystem{ false };
         std::vector<UnifiedDisplayPlacement> displays;
+        std::optional<PhysicalTopologyConfig> physicalTopology;
 
         bool IsEmpty() const noexcept { return displays.empty(); }
 
@@ -2201,6 +2677,10 @@ namespace PeerProtocol
             arr.push_back(ToJson(d));
         }
         obj["displays"] = std::move(arr);
+        if (layout.physicalTopology.has_value() && !layout.physicalTopology->IsEmpty())
+        {
+            obj["physicalTopology"] = ToJson(*layout.physicalTopology);
+        }
         return Json::Value(std::move(obj));
     }
 
@@ -2224,6 +2704,13 @@ namespace PeerProtocol
             if (auto parsed = ParseUnifiedDisplayPlacement(item))
             {
                 out.displays.push_back(std::move(*parsed));
+            }
+        }
+        if (auto const* pt = v.Get("physicalTopology"); pt && pt->IsObject())
+        {
+            if (auto parsedPt = ParsePhysicalTopologyConfigValue(*pt); parsedPt && !parsedPt->IsEmpty())
+            {
+                out.physicalTopology = std::move(*parsedPt);
             }
         }
         return out;
@@ -2988,6 +3475,8 @@ namespace PeerProtocol
         SharedPeerLayout sharedLayout{}; // 可选兼容旧版字段
         // 暂离屏幕坐标记忆：key = hostId + "#" + displayKey，最多持久化 32 条
         std::unordered_map<std::string, UnifiedDisplayOriginMm> rememberedDisplayOrigins;
+        // 物理连接拓扑持久化配置（合并屏组、单屏端口覆盖、显式拆分对）
+        std::optional<PhysicalTopologyConfig> physicalTopology;
 
         bool HasLocalIdentity() const noexcept
         {
@@ -3039,6 +3528,10 @@ namespace PeerProtocol
             {
                 obj["rememberedDisplayOrigins"] = std::move(origins);
             }
+        }
+        if (cfg.physicalTopology.has_value() && !cfg.physicalTopology->IsEmpty())
+        {
+            obj["physicalTopology"] = ToJson(*cfg.physicalTopology);
         }
         return Json::Stringify(Json::Value(std::move(obj)));
     }
@@ -3096,6 +3589,13 @@ namespace PeerProtocol
                     cfg.rememberedDisplayOrigins[k] = UnifiedDisplayOriginMm{ x, y };
                     ++count;
                 }
+            }
+        }
+        if (auto const* pt = root->Get("physicalTopology"); pt && pt->IsObject())
+        {
+            if (auto parsedPt = ParsePhysicalTopologyConfigValue(*pt); parsedPt && !parsedPt->IsEmpty())
+            {
+                cfg.physicalTopology = std::move(*parsedPt);
             }
         }
         return cfg;
