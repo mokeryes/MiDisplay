@@ -318,15 +318,17 @@ impl Kit {
     }
     pub fn slider(
         &self,
-        id: &'static str,
+        id: impl Into<SharedString>,
         v: u32,
         f: impl Fn(u32) -> Action + Copy + 'static,
     ) -> Button {
+        let id: SharedString = id.into();
         let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
         let track = bounds.clone();
-        let (thumb, height) = if self.m.soft && id != "brightness" {
+        let is_brightness = id.as_ref() == "brightness" || id.as_ref().starts_with("lum-");
+        let (thumb, height) = if self.m.soft && !is_brightness {
             (20., 8.)
-        } else if id == "brightness" {
+        } else if is_brightness {
             (22., 9.)
         } else {
             (17., 6.)
