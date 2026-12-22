@@ -63,7 +63,7 @@ extension DisplaySession {
             ? "monitor" : o.kind == .builtInSpeaker ? "laptop" : "speaker",
         volume: min(100, max(0, o.volume)),
         muted: o.muted, active: a.focusedOutputId == o.globalId,
-        hint: o.isSuspendedByDisconnect ? "耳机断连保护" : o.hostShortName)
+        hint: (o.kind != .displaySpeaker && o.isSuspendedByDisconnect) ? "耳机断连保护" : o.hostShortName)
       for (i, h) in hosts.enumerated() {
         if let h, o.routedHostIds.contains(h.hostId) { t.bits |= 1 << i }
         t.effective.append(

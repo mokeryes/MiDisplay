@@ -2183,6 +2183,485 @@ func runAudioMixerStateAndGainTests() {
         try amsExpectEqual(wifiSync.maxRemoteBudgetUs, 45_000, "Wi-Fi remote budget must be 45_000 us")
     }
 
+    check("M5: 0x41 AudioCatalogSync physicalDisplayKey 往返编解码与旧版 JSON 缺省兼容") {
+        let outWithKey = AudioEndpointDescriptor(
+            hostId: "mac-1",
+            hostShortName: "Mac",
+            platformUid: "XMI-HDMI-01",
+            displayName: "Mi Monitor",
+            isInput: false,
+            kind: .displaySpeaker,
+            gainMode: .smartMonitorBleAdb,
+            linkedDisplayKey: "smart-uuid-1",
+            physicalDisplayKey: "37D8832A-2D66-02CA-B9F7-8F30A301B230"
+        )
+        let packet = AudioCatalogSyncPacket(
+            hostId: "mac-1",
+            catalogRev: 7,
+            hasVirtualMicSink: true,
+            virtualMicName: "BlackHole 2ch",
+            mics: [],
+            outputs: [outWithKey]
+        )
+        let encoded = try JSONEncoder().encode(packet)
+        let jsonText = String(data: encoded, encoding: .utf8) ?? ""
+        try amsExpect(
+            jsonText.contains("\"physicalDisplayKey\":\"37D8832A-2D66-02CA-B9F7-8F30A301B230\""),
+            "Encoded 0x41 JSON must contain exact key physicalDisplayKey: \(jsonText)"
+        )
+        let decoded = try JSONDecoder().decode(AudioCatalogSyncPacket.self, from: encoded)
+        try amsExpectEqual(decoded.outputs.count, 1)
+        try amsExpectEqual(decoded.outputs[0].physicalDisplayKey, "37D8832A-2D66-02CA-B9F7-8F30A301B230")
+        try amsExpectEqual(decoded.outputs[0].linkedDisplayKey, "smart-uuid-1")
+
+        // 旧版对端未携带 physicalDisplayKey 字段 -> 必须兼容解码为 nil
+        let legacyJson = """
+        {
+          "hostId": "win-1",
+          "catalogRev": 3,
+          "hasVirtualMicSink": false,
+          "virtualMicName": "",
+          "mics": [],
+          "outputs": [
+            {
+              "globalId": "win-1::{0.0.0.00000000}.{legacy-id}",
+              "hostId": "win-1",
+              "hostShortName": "mpc",
+              "platformUid": "{0.0.0.00000000}.{legacy-id}",
+              "displayName": "Mi Monitor",
+              "isInput": false,
+              "kind": "displaySpeaker",
+              "gainMode": "pureSoftwareDigital",
+              "linkedDisplayKey": "WIN-DISP-1",
+              "isOnline": true,
+              "isSuspendedByDisconnect": false
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+        let decodedLegacy = try JSONDecoder().decode(AudioCatalogSyncPacket.self, from: legacyJson)
+        try amsExpectEqual(decodedLegacy.outputs.count, 1)
+        try amsExpectEqual(decodedLegacy.outputs[0].physicalDisplayKey, nil)
+        try amsExpectEqual(decodedLegacy.outputs[0].linkedDisplayKey, "WIN-DISP-1")
+    }
+
+    check("M5: DisplayAudioControllerMatcher 软断开未配对外接屏 EDID + 生产周 + 接口精确匹配与手动软断连智能屏匹配") {
+        let softPortrait = SystemDisplayInfo(
+            id: 11,
+            name: "Mi Monitor",
+            isBuiltin: false,
+            isActive: false,
+            isOnline: false,
+            isMain: false,
+            width: 1440,
+            height: 2560,
+            rotationDegrees: 90,
+            vendorId: 0x61A9,
+            modelId: 0x27B3,
+            serialNumber: 0,
+            manufactureWeek: 19,
+            manufactureYear: 2025,
+            displayUUID: "UUID-SOFT-DP-W19",
+            transportFamily: .dp
+        )
+        let activeLandscape = SystemDisplayInfo(
+            id: 12,
+            name: "Mi Monitor",
+            isBuiltin: false,
+            isActive: true,
+            isOnline: true,
+            isMain: true,
+            width: 2560,
+            height: 1440,
+            rotationDegrees: 0,
+            vendorId: 0x61A9,
+            modelId: 0x27B3,
+            serialNumber: 0,
+            manufactureWeek: 45,
+            manufactureYear: 2025,
+            displayUUID: "UUID-ACTIVE-HDMI-W45",
+            transportFamily: .hdmi
+        )
+        let builtin = SystemDisplayInfo(
+            id: 1,
+            name: "Built-in Retina Display",
+            isBuiltin: true,
+            isActive: true,
+            isOnline: true,
+            isMain: false,
+            width: 3024,
+            height: 1964
+        )
+
+        // 19 = 0x13, 2025-1990 = 35 = 0x23 -> 1323; 45 = 0x2D -> 2D23
+        let dpSoftEndpoint = LocalAudioEndpointSnapshot(
+            deviceId: 101,
+            deviceUid: "61A9B327-0000-0000-1323-0103803C2278",
+            name: "Mi Monitor",
+            isInput: false,
+            isOutput: true,
+            transport: .displayPort
+        )
+        let hdmiActiveEndpoint = LocalAudioEndpointSnapshot(
+            deviceId: 102,
+            deviceUid: "61A9B327-0000-0000-2D23-0103803C2278",
+            name: "Mi Monitor",
+            isInput: false,
+            isOutput: true,
+            transport: .hdmi
+        )
+
+        let matchedSoft = DisplayAudioControllerMatcher.matchSystemDisplay(
+            for: dpSoftEndpoint,
+            systemDisplays: [builtin, softPortrait, activeLandscape]
+        )
+        try amsExpectEqual(matchedSoft?.stableSettingsKey, "UUID-SOFT-DP-W19")
+
+        let matchedActive = DisplayAudioControllerMatcher.matchSystemDisplay(
+            for: hdmiActiveEndpoint,
+            systemDisplays: [builtin, softPortrait, activeLandscape]
+        )
+        try amsExpectEqual(matchedActive?.stableSettingsKey, "UUID-ACTIVE-HDMI-W45")
+
+        // 手动软断开智能屏（isAutoSoftDisconnected == false, isSoftDisconnected == true）也必须被 matchSoftDisconnectedSmartDisplay 命中
+        let manualSoftId = UUID()
+        let activeSmartId = UUID()
+        let smartCandidates = [
+            SmartDisplayAudioCandidate(
+                id: manualSoftId,
+                displayName: "竖屏",
+                linkedDisplayId: 11,
+                linkedDisplayName: "Mi Monitor",
+                linkedVendorId: 0x61A9,
+                linkedModelId: 0x27B3,
+                linkedManufactureWeek: 19,
+                linkedManufactureYear: 2025,
+                linkedTransportIsHdmi: false,
+                isAutoSoftDisconnected: false,
+                isSoftDisconnected: true,
+                online: true
+            ),
+            SmartDisplayAudioCandidate(
+                id: activeSmartId,
+                displayName: "横屏",
+                linkedDisplayId: 12,
+                linkedDisplayName: "Mi Monitor",
+                linkedVendorId: 0x61A9,
+                linkedModelId: 0x27B3,
+                linkedManufactureWeek: 45,
+                linkedManufactureYear: 2025,
+                linkedTransportIsHdmi: true,
+                isAutoSoftDisconnected: false,
+                isSoftDisconnected: false,
+                online: true
+            ),
+        ]
+        try amsExpectEqual(
+            DisplayAudioControllerMatcher.matchSoftDisconnectedSmartDisplay(for: dpSoftEndpoint, candidates: smartCandidates)?.id,
+            manualSoftId,
+            "Manually soft-disconnected smart display must match matchSoftDisconnectedSmartDisplay"
+        )
+        try amsExpectEqual(
+            DisplayAudioControllerMatcher.matchSmartDisplay(for: dpSoftEndpoint, candidates: smartCandidates),
+            nil,
+            "Manually soft-disconnected endpoint must NOT misbind to active smart monitor"
+        )
+    }
+
+    check("M5: PhysicalTopologyAudioResolver 双机 2 共享屏 + 2 本机设备 6→4 零重复、统一命名 M.name 与共享功放不静音铁律") {
+        let macHost = "MAC-HOST"
+        let winHost = "WIN-HOST"
+
+        let macM1 = PeerDisplayDescriptor(
+            displayKey: "MAC-UUID-1", name: "Mi Monitor", pnpId: "XMI27B3", serialNumber: 1001,
+            boundsX: 0, boundsY: 0, boundsW: 1440, boundsH: 2560, pixelWidth: 1440, pixelHeight: 2560,
+            scaleFactor: 2.0, rotationDegrees: 90, orientedWidthMm: 336, orientedHeightMm: 597,
+            isActive: false, isBuiltin: false, isPrimary: false, isSmartMonitor: true,
+            supportsDdcInput: false, anchoredVcp60: 0, smartMonitorId: "AAAA1111",
+            manufactureWeek: 19, manufactureYear: 2025, transportFamily: "dp"
+        )
+        let macM2 = PeerDisplayDescriptor(
+            displayKey: "MAC-UUID-2", name: "Mi Monitor (2)", pnpId: "XMI27B3", serialNumber: 1002,
+            boundsX: 1440, boundsY: 0, boundsW: 2560, boundsH: 1440, pixelWidth: 2560, pixelHeight: 1440,
+            scaleFactor: 2.0, rotationDegrees: 0, orientedWidthMm: 597, orientedHeightMm: 336,
+            isActive: true, isBuiltin: false, isPrimary: true, isSmartMonitor: true,
+            supportsDdcInput: false, anchoredVcp60: 0, smartMonitorId: "BBBB2222",
+            manufactureWeek: 45, manufactureYear: 2025, transportFamily: "hdmi"
+        )
+        let winM1 = PeerDisplayDescriptor(
+            displayKey: "WIN-DISP-1", name: "Mi Monitor", pnpId: "XMI27B3", serialNumber: 1001,
+            boundsX: 0, boundsY: 0, boundsW: 1440, boundsH: 2560, pixelWidth: 1440, pixelHeight: 2560,
+            scaleFactor: 1.5, rotationDegrees: 90, orientedWidthMm: 336, orientedHeightMm: 597,
+            isActive: true, isBuiltin: false, isPrimary: true, isSmartMonitor: true,
+            supportsDdcInput: false, anchoredVcp60: 0, smartMonitorId: "AAAA1111",
+            manufactureWeek: 19, manufactureYear: 2025, transportFamily: "hdmi"
+        )
+        let winM2 = PeerDisplayDescriptor(
+            displayKey: "WIN-DISP-2", name: "Mi Monitor (2)", pnpId: "XMI27B3", serialNumber: 1002,
+            boundsX: 1440, boundsY: 0, boundsW: 2560, boundsH: 1440, pixelWidth: 2560, pixelHeight: 1440,
+            scaleFactor: 1.5, rotationDegrees: 0, orientedWidthMm: 597, orientedHeightMm: 336,
+            isActive: false, isBuiltin: false, isPrimary: false, isSmartMonitor: true,
+            supportsDdcInput: false, anchoredVcp60: 0, smartMonitorId: "BBBB2222",
+            manufactureWeek: 45, manufactureYear: 2025, transportFamily: "dp"
+        )
+
+        let topoConfig = PhysicalTopologyConfig(
+            revision: 3,
+            updatedAtMs: 5000,
+            originHostId: macHost,
+            mergedGroups: [
+                PhysicalMergedGroup(
+                    groupId: "grp-m1",
+                    endpointKeys: ["\(macHost)|MAC-UUID-1", "\(winHost)|WIN-DISP-1"],
+                    activePortId: "p-win-1",
+                    ports: [
+                        PhysicalPortEntry(portId: "p-mac-1", kind: "dp", label: "DP", hostId: macHost, endpointKey: "\(macHost)|MAC-UUID-1", confirmed: true, detected: true),
+                        PhysicalPortEntry(portId: "p-win-1", kind: "hdmi", label: "HDMI 1", hostId: winHost, endpointKey: "\(winHost)|WIN-DISP-1", confirmed: true, detected: true),
+                    ]
+                ),
+                PhysicalMergedGroup(
+                    groupId: "grp-m2",
+                    endpointKeys: ["\(macHost)|MAC-UUID-2", "\(winHost)|WIN-DISP-2"],
+                    activePortId: "p-mac-2",
+                    ports: [
+                        PhysicalPortEntry(portId: "p-mac-2", kind: "hdmi", label: "HDMI 1", hostId: macHost, endpointKey: "\(macHost)|MAC-UUID-2", confirmed: true, detected: true),
+                        PhysicalPortEntry(portId: "p-win-2", kind: "dp", label: "DP", hostId: winHost, endpointKey: "\(winHost)|WIN-DISP-2", confirmed: true, detected: true),
+                    ]
+                ),
+            ]
+        )
+
+        let resolvedTopo = PhysicalTopologyEngine.resolve(
+            localTopology: PeerHostTopology(hostId: macHost, hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macM1, macM2]),
+            peerTopology: PeerHostTopology(hostId: winHost, hostName: "mpc", os: "windows", activeDisplayCount: 1, displays: [winM1, winM2]),
+            localHostId: macHost,
+            localHostName: "Mac",
+            peerHostId: winHost,
+            peerHostName: "mpc",
+            peerOnline: true,
+            config: topoConfig,
+            activeLocalPhysicalCount: 1
+        )
+
+        // 6 raw endpoints: MacBook Speaker + Mac M1 (inactive) + Mac M2 (active) + Win AirPods + Win M1 (active) + Win M2 (inactive)
+        let macSpk = AudioEndpointDescriptor(hostId: macHost, hostShortName: "Mac", platformUid: "BuiltInSpk", displayName: "MacBook Pro 扬声器", isInput: false, kind: .builtInSpeaker)
+        let macOut1 = AudioEndpointDescriptor(hostId: macHost, hostShortName: "Mac", platformUid: "Mac-DP-M1", displayName: "Mi Monitor (DP 竖屏)", isInput: false, kind: .displaySpeaker, gainMode: .smartMonitorBleAdb, linkedDisplayKey: "smart-1", physicalDisplayKey: "MAC-UUID-1")
+        let macOut2 = AudioEndpointDescriptor(hostId: macHost, hostShortName: "Mac", platformUid: "Mac-HDMI-M2", displayName: "Mi Monitor (HDMI 横屏)", isInput: false, kind: .displaySpeaker, gainMode: .smartMonitorBleAdb, linkedDisplayKey: "smart-2", physicalDisplayKey: "MAC-UUID-2")
+        let winHp = AudioEndpointDescriptor(hostId: winHost, hostShortName: "mpc", platformUid: "Win-Headphones", displayName: "AirPods", isInput: false, kind: .headphones)
+        let winOut1 = AudioEndpointDescriptor(hostId: winHost, hostShortName: "mpc", platformUid: "Win-HDMI-M1", displayName: "Mi Monitor (NVIDIA High Definition Audio)", isInput: false, kind: .displaySpeaker, gainMode: .pureSoftwareDigital, physicalDisplayKey: "WIN-DISP-1")
+        let winOut2 = AudioEndpointDescriptor(hostId: winHost, hostShortName: "mpc", platformUid: "Win-DP-M2", displayName: "Mi Monitor (2) (NVIDIA)", isInput: false, kind: .displaySpeaker, gainMode: .pureSoftwareDigital, physicalDisplayKey: "WIN-DISP-2")
+
+        let allSix = [macSpk, macOut1, macOut2, winHp, winOut1, winOut2]
+        let visible = PhysicalTopologyAudioResolver.resolveOutputs(allSix, topology: resolvedTopo, localHostId: macHost)
+
+        try amsExpectEqual(visible.count, 4, "6 endpoints across 2 shared monitors + 2 local devices must collapse to exact 4 visible outputs")
+        let visibleIds = Set(visible.map(\.globalId))
+        try amsExpect(visibleIds.contains(macSpk.globalId), "MacBook speaker must stay visible")
+        try amsExpect(visibleIds.contains(winHp.globalId), "Win headphones must stay visible")
+        try amsExpect(visibleIds.contains(macOut2.globalId), "Active Mac M2 display speaker must stay visible")
+        try amsExpect(visibleIds.contains(winOut1.globalId), "Active Win M1 display speaker must stay visible")
+        try amsExpect(!visibleIds.contains(macOut1.globalId), "Inactive Mac M1 port must be hidden")
+        try amsExpect(!visibleIds.contains(winOut2.globalId), "Inactive Win M2 port must be hidden")
+
+        // 展示名称必须统一投影为 M.name（无冗余 NVIDIA / 旧后缀）
+        let projectedMacM2 = visible.first(where: { $0.globalId == macOut2.globalId })
+        let projectedWinM1 = visible.first(where: { $0.globalId == winOut1.globalId })
+        try amsExpectEqual(projectedMacM2?.displayName, "Mi Monitor (2)")
+        try amsExpectEqual(projectedMacM2?.hostShortName, "Mac")
+        try amsExpectEqual(projectedWinM1?.displayName, "Mi Monitor")
+        try amsExpectEqual(projectedWinM1?.hostShortName, "mpc")
+
+        // 铁律：共享物理显示器非活跃端口绝对禁止硬件静音；活跃端口与本机设备正常放行
+        try amsExpectEqual(
+            PhysicalTopologyAudioResolver.shouldSkipHardwareMute(for: macOut1, resolvedTopology: resolvedTopo),
+            true,
+            "Inactive port of shared physical monitor MUST skip BLE/ADB/DDC hardware mute"
+        )
+        try amsExpectEqual(
+            PhysicalTopologyAudioResolver.shouldSkipHardwareMute(for: winOut2, resolvedTopology: resolvedTopo),
+            true,
+            "Inactive peer port of shared physical monitor MUST skip hardware mute"
+        )
+        try amsExpectEqual(
+            PhysicalTopologyAudioResolver.shouldSkipHardwareMute(for: macOut2, resolvedTopology: resolvedTopo),
+            false,
+            "Active port of shared physical monitor is allowed to control hardware mute"
+        )
+        try amsExpectEqual(
+            PhysicalTopologyAudioResolver.shouldSkipHardwareMute(for: macSpk, resolvedTopology: resolvedTopo),
+            false,
+            "Non-display speaker is allowed to control hardware mute"
+        )
+    }
+
+    check("M5: PhysicalTopologyAudioTransferTracker 单写者去活、立即承接、10s 热插拔窗口（含空路由不误开）与超时过期") {
+        let macHost = "MAC-HOST"
+        let winHost = "WIN-HOST"
+
+        func makeTopology(activeOnMac: Bool, hardUnmaterialized: Bool = false) -> ResolvedPhysicalTopology {
+            let macDisp = PeerDisplayDescriptor(
+                displayKey: "MAC-UUID-1", name: "Mi Monitor", pnpId: "XMI27B3", serialNumber: 9001,
+                boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440, pixelWidth: 2560, pixelHeight: 1440,
+                scaleFactor: 2.0, rotationDegrees: 0, orientedWidthMm: 597, orientedHeightMm: 336,
+                isActive: activeOnMac, isBuiltin: false, isPrimary: true, isSmartMonitor: true,
+                supportsDdcInput: false, anchoredVcp60: 0, smartMonitorId: "CAFE1234",
+                manufactureWeek: 19, manufactureYear: 2025, transportFamily: "dp"
+            )
+            let winDisp = PeerDisplayDescriptor(
+                displayKey: "WIN-DISP-1", name: "Mi Monitor", pnpId: "XMI27B3", serialNumber: 9001,
+                boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440, pixelWidth: 2560, pixelHeight: 1440,
+                scaleFactor: 1.5, rotationDegrees: 0, orientedWidthMm: 597, orientedHeightMm: 336,
+                isActive: !activeOnMac, isBuiltin: false, isPrimary: true, isSmartMonitor: true,
+                supportsDdcInput: false, anchoredVcp60: 0, smartMonitorId: "CAFE1234",
+                manufactureWeek: 19, manufactureYear: 2025, transportFamily: "hdmi"
+            )
+            let cfg: PhysicalTopologyConfig
+            if hardUnmaterialized {
+                cfg = .empty
+            } else {
+                cfg = PhysicalTopologyConfig(
+                    revision: activeOnMac ? 2 : 1,
+                    updatedAtMs: activeOnMac ? 2000 : 1000,
+                    originHostId: macHost,
+                    mergedGroups: [
+                        PhysicalMergedGroup(
+                            groupId: "grp-shared",
+                            endpointKeys: ["\(macHost)|MAC-UUID-1", "\(winHost)|WIN-DISP-1"],
+                            activePortId: activeOnMac ? "p-mac" : "p-win",
+                            ports: [
+                                PhysicalPortEntry(portId: "p-mac", kind: "dp", label: "DP", hostId: macHost, endpointKey: "\(macHost)|MAC-UUID-1", confirmed: true, detected: true),
+                                PhysicalPortEntry(portId: "p-win", kind: "hdmi", label: "HDMI 1", hostId: winHost, endpointKey: "\(winHost)|WIN-DISP-1", confirmed: true, detected: true),
+                            ]
+                        )
+                    ]
+                )
+            }
+            return PhysicalTopologyEngine.resolve(
+                localTopology: PeerHostTopology(hostId: macHost, hostName: "Mac", os: "macos", activeDisplayCount: activeOnMac ? 1 : 0, displays: [macDisp]),
+                peerTopology: PeerHostTopology(hostId: winHost, hostName: "mpc", os: "windows", activeDisplayCount: activeOnMac ? 0 : 1, displays: [winDisp]),
+                localHostId: macHost, localHostName: "Mac",
+                peerHostId: winHost, peerHostName: "mpc",
+                peerOnline: true, config: cfg, activeLocalPhysicalCount: activeOnMac ? 1 : 0
+            )
+        }
+
+        let macOut = AudioEndpointDescriptor(hostId: macHost, hostShortName: "Mac", platformUid: "Mac-DP", displayName: "Mi Monitor", isInput: false, kind: .displaySpeaker, physicalDisplayKey: "MAC-UUID-1")
+        let winOut = AudioEndpointDescriptor(hostId: winHost, hostShortName: "mpc", platformUid: "Win-HDMI", displayName: "Mi Monitor", isInput: false, kind: .displaySpeaker, physicalDisplayKey: "WIN-DISP-1")
+
+        // 1. 双端单写者验证：从 Win(hard:) -> Mac(grp:)，且 Mac 端点已在线 -> Mac 立即承接，Win 只去活不写新端点
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        var macTracker = PhysicalTopologyAudioTransferTracker()
+        var winTracker = PhysicalTopologyAudioTransferTracker()
+        let routesBefore: [String: [String]] = [winOut.globalId: [macHost, winHost], macOut.globalId: []]
+
+        let topoWinActive = makeTopology(activeOnMac: false, hardUnmaterialized: true)
+        _ = macTracker.reconcile(
+            resolved: topoWinActive,
+            catalog: [macOut, winOut],
+            localHostId: macHost,
+            effectiveRoutedHosts: { routesBefore[$0] ?? [] },
+            focusedOutputId: winOut.globalId,
+            now: t0
+        )
+        _ = winTracker.reconcile(
+            resolved: topoWinActive,
+            catalog: [macOut, winOut],
+            localHostId: winHost,
+            effectiveRoutedHosts: { routesBefore[$0] ?? [] },
+            focusedOutputId: winOut.globalId,
+            now: t0
+        )
+
+        let topoMacActive = makeTopology(activeOnMac: true, hardUnmaterialized: false)
+        let macPlan = macTracker.reconcile(
+            resolved: topoMacActive,
+            catalog: [macOut, winOut],
+            localHostId: macHost,
+            effectiveRoutedHosts: { routesBefore[$0] ?? [] },
+            focusedOutputId: winOut.globalId,
+            now: t0.addingTimeInterval(1.0)
+        )
+        let winPlan = winTracker.reconcile(
+            resolved: topoMacActive,
+            catalog: [macOut, winOut],
+            localHostId: winHost,
+            effectiveRoutedHosts: { routesBefore[$0] ?? [] },
+            focusedOutputId: winOut.globalId,
+            now: t0.addingTimeInterval(1.0)
+        )
+
+        // Mac (new host): immediate transfer only, zero deactivations
+        try amsExpectEqual(macPlan.localDeactivations, [])
+        try amsExpectEqual(macPlan.immediateTransfers.count, 1)
+        try amsExpectEqual(macPlan.immediateTransfers[0].outputGlobalId, macOut.globalId)
+        try amsExpectEqual(macPlan.immediateTransfers[0].routedHostIds, [macHost, winHost])
+        try amsExpectEqual(macPlan.immediateTransfers[0].wasFocused, true)
+
+        // Win (old host): deactivation of winOut only, zero transfers to macOut (single-writer!)
+        try amsExpectEqual(winPlan.localDeactivations.count, 1)
+        try amsExpectEqual(winPlan.localDeactivations[0].outputGlobalId, winOut.globalId)
+        try amsExpectEqual(winPlan.localDeactivations[0].savedRoutedHostIds, [macHost, winHost])
+        try amsExpectEqual(winPlan.immediateTransfers, [])
+        try amsExpectEqual(winPlan.queuedPendingTransfers, [])
+
+        // 2. 延迟热插拔在 10s 内承接（含空路由 [] 显式承接，覆盖默认播种不误开！）
+        var hotplugTracker = PhysicalTopologyAudioTransferTracker()
+        let emptyRoutes: [String: [String]] = [winOut.globalId: []]
+        _ = hotplugTracker.reconcile(
+            resolved: topoWinActive,
+            catalog: [winOut], // macOut 尚未热插拔上线
+            localHostId: macHost,
+            effectiveRoutedHosts: { emptyRoutes[$0] ?? [] },
+            focusedOutputId: winOut.globalId,
+            now: t0
+        )
+        let queuedPlan = hotplugTracker.reconcile(
+            resolved: topoMacActive,
+            catalog: [winOut], // 切源瞬间 macOut 仍未上线
+            localHostId: macHost,
+            effectiveRoutedHosts: { emptyRoutes[$0] ?? [] },
+            focusedOutputId: winOut.globalId,
+            now: t0.addingTimeInterval(1.0)
+        )
+        try amsExpectEqual(queuedPlan.immediateTransfers, [])
+        try amsExpectEqual(queuedPlan.queuedPendingTransfers.count, 1)
+        try amsExpectEqual(queuedPlan.queuedPendingTransfers[0].routedHostIds, [])
+        try amsExpectEqual(queuedPlan.queuedPendingTransfers[0].wasFocused, true)
+
+        // 4s 后在 10s 窗口内热插拔上线 -> 必须命中并显式返回空路由 [] 与 wasFocused=true
+        let consumed = hotplugTracker.consumePendingTransfer(for: macOut, now: t0.addingTimeInterval(5.0))
+        try amsExpect(consumed != nil, "Hotplug within 10s window must consume pending transfer")
+        try amsExpectEqual(consumed?.routedHostIds, [])
+        try amsExpectEqual(consumed?.wasFocused, true)
+
+        // 3. 超过 10s 热插拔窗口 -> 必须过期放弃返回 nil
+        var expiredTracker = PhysicalTopologyAudioTransferTracker()
+        _ = expiredTracker.reconcile(
+            resolved: topoWinActive,
+            catalog: [winOut],
+            localHostId: macHost,
+            effectiveRoutedHosts: { routesBefore[$0] ?? [] },
+            focusedOutputId: "",
+            now: t0
+        )
+        _ = expiredTracker.reconcile(
+            resolved: topoMacActive,
+            catalog: [winOut],
+            localHostId: macHost,
+            effectiveRoutedHosts: { routesBefore[$0] ?? [] },
+            focusedOutputId: "",
+            now: t0.addingTimeInterval(1.0)
+        )
+        let expired = expiredTracker.consumePendingTransfer(for: macOut, now: t0.addingTimeInterval(11.5))
+        try amsExpectEqual(expired, nil, "Pending transfer must expire after 10s window")
+    }
+
+    check("M5: BleProvisioner.isPackageInstalled 解析 pm path 输出") {
+        try amsExpectEqual(BleProvisioner.isPackageInstalled(pmPathOutput: "package:/data/app/com.monitorswitch.ble-1/base.apk\n"), true)
+        try amsExpectEqual(BleProvisioner.isPackageInstalled(pmPathOutput: ""), false)
+        try amsExpectEqual(BleProvisioner.isPackageInstalled(pmPathOutput: "package:"), false)
+    }
+
     if failed > 0 {
         fputs("❌ AudioMixerStateAndGainTests: \(failed)/\(passed + failed) 项测试失败\n", stderr)
         exit(1)
