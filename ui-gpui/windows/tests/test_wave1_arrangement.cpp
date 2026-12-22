@@ -733,16 +733,34 @@ void TestPeerProtocolEdidAndPhysicalTopologyRoundTrip()
     assert(parsedLegacy->manufactureWeek == 0);
     assert(parsedLegacy->manufactureYear == 0);
     assert(parsedLegacy->transportFamily.empty());
+    assert(parsedLegacy->refreshRateHz == 0);
+    assert(legacyJson.find("refreshRateHz") == std::string::npos);
 
-    // 2. PeerDisplayDescriptor with EDID week/year/transportFamily normalized
+    // Negative refreshRateHz must be omitted on encode and clamped to 0 on decode
+    PeerProtocol::PeerDisplayDescriptor negHz = legacy;
+    negHz.refreshRateHz = -60;
+    auto negHzJson = PeerProtocol::Json::Stringify(PeerProtocol::ToJson(negHz));
+    assert(negHzJson.find("refreshRateHz") == std::string::npos);
+    auto negParsedVal = PeerProtocol::Json::Parse(R"({"displayKey":"k","name":"n","refreshRateHz":-120})");
+    assert(negParsedVal.has_value());
+    auto negParsed = PeerProtocol::ParsePeerDisplayDescriptor(*negParsedVal);
+    assert(negParsed.has_value() && negParsed->refreshRateHz == 0);
+    auto zeroParsedVal = PeerProtocol::Json::Parse(R"({"displayKey":"k","name":"n","refreshRateHz":0})");
+    assert(zeroParsedVal.has_value());
+    auto zeroParsed = PeerProtocol::ParsePeerDisplayDescriptor(*zeroParsedVal);
+    assert(zeroParsed.has_value() && zeroParsed->refreshRateHz == 0);
+
+    // 2. PeerDisplayDescriptor with EDID week/year/transportFamily/refreshRateHz normalized
     PeerProtocol::PeerDisplayDescriptor full = legacy;
     full.manufactureWeek = 19;
     full.manufactureYear = 2025;
     full.transportFamily = "DisplayPort";
+    full.refreshRateHz = 160;
     auto fullJson = PeerProtocol::Json::Stringify(PeerProtocol::ToJson(full));
     assert(fullJson.find(R"("manufactureWeek":19)") != std::string::npos);
     assert(fullJson.find(R"("manufactureYear":2025)") != std::string::npos);
     assert(fullJson.find(R"("transportFamily":"dp")") != std::string::npos);
+    assert(fullJson.find(R"("refreshRateHz":160)") != std::string::npos);
     auto parsedFullVal = PeerProtocol::Json::Parse(fullJson);
     assert(parsedFullVal.has_value());
     auto parsedFull = PeerProtocol::ParsePeerDisplayDescriptor(*parsedFullVal);
@@ -750,6 +768,7 @@ void TestPeerProtocolEdidAndPhysicalTopologyRoundTrip()
     assert(parsedFull->manufactureWeek == 19);
     assert(parsedFull->manufactureYear == 2025);
     assert(parsedFull->transportFamily == "dp");
+    assert(parsedFull->refreshRateHz == 160);
 
     // 3. UnifiedWorkspaceLayout & PeerLinkConfig omit empty physicalTopology, round-trip non-empty
     PeerProtocol::UnifiedWorkspaceLayout emptyLayout{};
@@ -1153,6 +1172,11 @@ void TestTopologyBridgeSerializationCommandsAndSizeBudget()
         m.needsActiveChoice = (i == 1u);
         m.suspectGroup = (i == 2u || i == 3u) ? 1u : 0u;
         m.suspectHint = (m.suspectGroup > 0u) ? "同型号 · 2025W19 · DP/HDMI" : "";
+        m.hz = (i == 1u) ? 160u : 60u;
+        m.displayKey = (i == 1u) ? 42u : 0u;
+        m.off = (i == 4u);
+        m.offline = (i == 5u);
+        m.activeOnLocal = (i == 1u);
         for (int p = 0; p < 4; ++p)
         {
             TopoPortDto pd{};
@@ -1186,6 +1210,9 @@ void TestTopologyBridgeSerializationCommandsAndSizeBudget()
     assert(fullSnap->find(R"("merged":true,"needsActiveChoice":true)") != std::string::npos);
     assert(fullSnap->find(R"("merged":false,"needsActiveChoice":false)") != std::string::npos);
     assert(fullSnap->find(R"("suspectGroup":1,"suspectHint":"同型号 · 2025W19 · DP/HDMI")") != std::string::npos);
+    assert(fullSnap->find(R"("hz":160,"displayKey":42,"off":false,"offline":false,"activeOnLocal":true)") != std::string::npos);
+    assert(fullSnap->find(R"("hz":60,"displayKey":0,"off":true,"offline":false,"activeOnLocal":false)") != std::string::npos);
+    assert(fullSnap->find(R"("hz":60,"displayKey":0,"off":false,"offline":true,"activeOnLocal":false)") != std::string::npos);
     assert(fullSnap->find(R"("canActivate":true)") != std::string::npos);
     assert(fullSnap->find(R"("hosts":[{"id":0,"name":"Windows","local":true,"online":true},{"id":1,"name":"Mac","local":false,"online":true}],"suspectCount":1,"undoMergeId":0})") != std::string::npos);
 
@@ -1574,6 +1601,258 @@ void TestPhysicalTopologyDualActiveNeedsChoiceAndManualToggleSync()
     }
 }
 
+void TestPhysicalTopologyPanelControlFieldsAllStates()
+{
+    auto makeDesc = [](
+        std::string key,
+        std::string name,
+        std::string pnp,
+        uint32_t serial,
+        std::string transport,
+        int hz,
+        bool active,
+        bool builtin = false)
+    {
+        PeerProtocol::PeerDisplayDescriptor d{};
+        d.displayKey = std::move(key);
+        d.name = std::move(name);
+        d.pnpId = std::move(pnp);
+        d.serialNumber = serial;
+        d.manufactureWeek = 10;
+        d.manufactureYear = 2025;
+        d.transportFamily = std::move(transport);
+        d.orientedWidthMm = 597.0;
+        d.orientedHeightMm = 336.0;
+        d.boundsW = 3840.0;
+        d.boundsH = 2160.0;
+        d.pixelWidth = 3840;
+        d.pixelHeight = 2160;
+        d.isActive = active;
+        d.isBuiltin = builtin;
+        d.refreshRateHz = hz;
+        return d;
+    };
+
+    auto findMonByKey = [](PhysicalTopology::ResolvedPhysicalTopology const& topo, std::string_view keyPart)
+        -> PhysicalTopology::ResolvedPhysicalMonitor const*
+    {
+        for (auto const& m : topo.monitors)
+        {
+            if (m.stableKey.find(keyPart) != std::string::npos) return &m;
+        }
+        return nullptr;
+    };
+
+    // Case 1 & 2: Standalone local active vs standalone local soft-disconnected
+    {
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-1";
+        winTopo.hostName = "Windows";
+        winTopo.os = "windows";
+        winTopo.displays = {
+            makeDesc("w-active", "Win Active", "DEL0001", 101u, "dp", 144, true, false),
+            makeDesc("w-softoff", "Win SoftOff", "DEL0002", 102u, "hdmi", 120, false, false),
+            makeDesc("w-builtin", "Laptop", "BOE0001", 0u, "dp", 165, true, true),
+        };
+        PeerProtocol::PhysicalTopologyConfig cfg{};
+        auto res = PhysicalTopology::ResolvePhysicalTopology(
+            winTopo, std::nullopt, "win-1", "Windows", std::nullopt, std::nullopt, "macos", false, cfg, "windows");
+
+        auto const* mAct = findMonByKey(res, "w-active");
+        assert(mAct != nullptr);
+        assert(mAct->hz == 144u);
+        assert(mAct->localDisplayKey == "w-active");
+        assert(!mAct->off);
+        assert(!mAct->offline);
+        assert(mAct->activeOnLocal);
+
+        auto const* mOff = findMonByKey(res, "w-softoff");
+        assert(mOff != nullptr);
+        assert(mOff->hz == 120u);
+        assert(mOff->localDisplayKey == "w-softoff");
+        assert(mOff->off);
+        assert(!mOff->offline);
+        assert(!mOff->activeOnLocal);
+
+        auto const* mBuilt = findMonByKey(res, "w-builtin");
+        assert(mBuilt != nullptr);
+        assert(mBuilt->builtin);
+        assert(mBuilt->hz == 165u);
+        assert(mBuilt->localDisplayKey == "w-builtin");
+        assert(!mBuilt->off && !mBuilt->offline && mBuilt->activeOnLocal);
+    }
+
+    // Case 3: Merged shared monitor displaying on peer (peer.isActive == true, local.isActive == false)
+    // CRITICAL invariant: off MUST be false, activeOnLocal MUST be false, localDisplayKey preserved, hz from active rep
+    {
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-1";
+        winTopo.hostName = "Windows";
+        winTopo.os = "windows";
+        winTopo.displays = {
+            makeDesc("w-shared", "Redmi 27U", "XMI27B3", 777u, "hdmi", 144, false, false),
+        };
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-1";
+        macTopo.hostName = "MacBook";
+        macTopo.os = "macos";
+        macTopo.displays = {
+            makeDesc("m-shared", "Redmi 27U", "XMI27B3", 777u, "dp", 160, true, false),
+        };
+        PeerProtocol::PhysicalTopologyConfig cfg{};
+        auto res = PhysicalTopology::ResolvePhysicalTopology(
+            winTopo, macTopo, "win-1", "Windows", "mac-1", "MacBook", "macos", true, cfg, "windows");
+        assert(res.monitors.size() == 1u);
+        auto const& m = res.monitors[0];
+        assert(m.merged);
+        assert(m.hz == 160u); // rep is active peer endpoint (160 Hz)
+        assert(m.localDisplayKey == "w-shared");
+        assert(!m.off); // CRITICAL: active on peer -> NOT off!
+        assert(!m.offline);
+        assert(!m.activeOnLocal);
+    }
+
+    // Case 4: Merged shared monitor active on local, rep.hz == 0 -> falls back to peer endpoint's hz
+    {
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-1";
+        winTopo.hostName = "Windows";
+        winTopo.os = "windows";
+        winTopo.displays = {
+            makeDesc("w-loc", "Studio", "XMI27B3", 888u, "hdmi", 0, true, false),
+        };
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-1";
+        macTopo.hostName = "MacBook";
+        macTopo.os = "macos";
+        macTopo.displays = {
+            makeDesc("m-rem", "Studio", "XMI27B3", 888u, "dp", 120, false, false),
+        };
+        PeerProtocol::PhysicalTopologyConfig cfg{};
+        auto res = PhysicalTopology::ResolvePhysicalTopology(
+            winTopo, macTopo, "win-1", "Windows", "mac-1", "MacBook", "macos", true, cfg, "windows");
+        assert(res.monitors.size() == 1u);
+        auto const& m = res.monitors[0];
+        assert(m.merged);
+        assert(m.hz == 120u); // fallback from non-rep endpoint
+        assert(m.localDisplayKey == "w-loc");
+        assert(!m.off);
+        assert(!m.offline);
+        assert(m.activeOnLocal);
+    }
+
+    // Case 5: Merged shared monitor with BOTH endpoints inactive -> off == true, activeOnLocal == false
+    {
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-1";
+        winTopo.hostName = "Windows";
+        winTopo.os = "windows";
+        winTopo.displays = {
+            makeDesc("w-bothoff", "Redmi", "XMI27B3", 999u, "hdmi", 160, false, false),
+        };
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-1";
+        macTopo.hostName = "MacBook";
+        macTopo.os = "macos";
+        macTopo.displays = {
+            makeDesc("m-bothoff", "Redmi", "XMI27B3", 999u, "dp", 0, false, false),
+        };
+        PeerProtocol::PhysicalTopologyConfig cfg{};
+        auto res = PhysicalTopology::ResolvePhysicalTopology(
+            winTopo, macTopo, "win-1", "Windows", "mac-1", "MacBook", "macos", true, cfg, "windows");
+        assert(res.monitors.size() == 1u);
+        auto const& m = res.monitors[0];
+        assert(m.merged);
+        assert(m.hz == 160u);
+        assert(m.localDisplayKey == "w-bothoff");
+        assert(m.off);
+        assert(!m.offline);
+        assert(!m.activeOnLocal);
+    }
+
+    // Case 6: Merged shared monitor with dual active (needsActiveChoice == true) -> activeOnLocal == true,
+    //         and once peer port is activated -> needsActiveChoice == false && activeOnLocal == false.
+    {
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-1";
+        winTopo.hostName = "Windows";
+        winTopo.os = "windows";
+        winTopo.displays = {
+            makeDesc("w-dual", "Dual", "XMI27B3", 555u, "hdmi", 144, true, false),
+        };
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-1";
+        macTopo.hostName = "MacBook";
+        macTopo.os = "macos";
+        macTopo.displays = {
+            makeDesc("m-dual", "Dual", "XMI27B3", 555u, "dp", 120, true, false),
+        };
+        PeerProtocol::PhysicalTopologyConfig cfg{};
+        auto resDual = PhysicalTopology::ResolvePhysicalTopology(
+            winTopo, macTopo, "win-1", "Windows", "mac-1", "MacBook", "macos", true, cfg, "windows");
+        assert(resDual.monitors.size() == 1u);
+        auto const& mDual = resDual.monitors[0];
+        assert(mDual.merged && mDual.needsActiveChoice);
+        assert(mDual.hz == 144u); // active local rep preferred
+        assert(mDual.localDisplayKey == "w-dual");
+        assert(!mDual.off && !mDual.offline);
+        assert(mDual.activeOnLocal); // needsActiveChoice + localEndpoint->isActive
+
+        // Activate peer port -> activeOnLocal becomes false
+        std::string macPortId;
+        for (auto const& p : mDual.ports)
+        {
+            if (p.host == 1) macPortId = p.portId;
+        }
+        assert(!macPortId.empty());
+        auto actOpt = PhysicalTopology::ActivatePort(mDual.stableKey, macPortId, cfg, resDual, "win-1", 5000);
+        assert(actOpt.has_value());
+        auto resAfter = PhysicalTopology::ResolvePhysicalTopology(
+            winTopo, macTopo, "win-1", "Windows", "mac-1", "MacBook", "macos", true, actOpt->config, "windows");
+        assert(resAfter.monitors.size() == 1u);
+        assert(!resAfter.monitors[0].needsActiveChoice);
+        assert(!resAfter.monitors[0].activeOnLocal);
+        assert(!resAfter.monitors[0].off);
+    }
+
+    // Case 7: Remote-only monitor (peerOnline == true vs peerOnline == false; active vs inactive)
+    {
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-1";
+        macTopo.hostName = "MacBook";
+        macTopo.os = "macos";
+        macTopo.displays = {
+            makeDesc("m-only-act", "Mac Studio", "APP0001", 301u, "dp", 60, true, false),
+            makeDesc("m-only-off", "Mac Off", "APP0002", 302u, "dp", 120, false, false),
+        };
+        PeerProtocol::PhysicalTopologyConfig cfg{};
+
+        auto resOnline = PhysicalTopology::ResolvePhysicalTopology(
+            std::nullopt, macTopo, "win-1", "Windows", "mac-1", "MacBook", "macos", true, cfg, "windows");
+        auto const* mOnlineAct = findMonByKey(resOnline, "m-only-act");
+        assert(mOnlineAct != nullptr);
+        assert(mOnlineAct->hz == 60u);
+        assert(mOnlineAct->localDisplayKey.empty());
+        assert(!mOnlineAct->off && !mOnlineAct->offline && !mOnlineAct->activeOnLocal);
+
+        auto const* mOnlineOff = findMonByKey(resOnline, "m-only-off");
+        assert(mOnlineOff != nullptr);
+        assert(mOnlineOff->hz == 120u);
+        assert(mOnlineOff->localDisplayKey.empty());
+        assert(!mOnlineOff->off); // remote-only inactive is NOT localSoftDisconnected
+        assert(!mOnlineOff->offline && !mOnlineOff->activeOnLocal);
+
+        auto resOffline = PhysicalTopology::ResolvePhysicalTopology(
+            std::nullopt, macTopo, "win-1", "Windows", "mac-1", "MacBook", "macos", false, cfg, "windows");
+        auto const* mOffline = findMonByKey(resOffline, "m-only-act");
+        assert(mOffline != nullptr);
+        assert(mOffline->localDisplayKey.empty());
+        assert(!mOffline->off);
+        assert(mOffline->offline);
+        assert(!mOffline->activeOnLocal);
+    }
+}
+
 } // namespace
 
 int main()
@@ -1587,6 +1866,7 @@ int main()
     TestPhysicalTopologyEngineAndPeerLayoutDedup();
     TestTopologyBridgeSerializationCommandsAndSizeBudget();
     TestPhysicalTopologyDualActiveNeedsChoiceAndManualToggleSync();
+    TestPhysicalTopologyPanelControlFieldsAllStates();
     std::printf("ALL test_wave1_arrangement tests passed!\n");
     return 0;
 }

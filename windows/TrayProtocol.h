@@ -437,6 +437,7 @@ namespace TrayProtocol
         double orientedWidthMm{ 0.0 };
         double orientedHeightMm{ 0.0 };
         double manualDiagonalInches{ 0.0 };
+        int refreshRateHz{ 0 };
     };
 
     // 单条跨机文件传输多槽摘要（严格定长 POD，零动态容器）
