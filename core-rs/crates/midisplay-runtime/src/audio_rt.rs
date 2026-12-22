@@ -736,4 +736,36 @@ mod tests {
         );
         assert_eq!(a.find_source_slot(0, 0), None);
     }
+
+    #[test]
+    fn cold_start_and_reset_for_reuse_never_count_false_underruns_before_first_local_frame() {
+        let a = RtEndpointAtomics::new(0x4679_AD09, 12_000);
+        let mut st = RtRenderState::new(48_000, &[]);
+        let clk = ClockSnapshot {
+            epoch_id: 1,
+            leader_short_id: 0x4679_AD09,
+            flags: ClockSnapshot::SYNCHRONIZED | ClockSnapshot::IS_LEADER,
+            uncertainty_us: 250,
+            local_ref_us: 0,
+            unified_ref_us: 0,
+            skew_ppb: 0,
+            generation: 1,
+        };
+        let mut out = vec![0.0f32; 512 * 2];
+
+        // Cold start: slot 0 is bound/active by default, no local frames have arrived yet.
+        for cb in 0..20i64 {
+            let res = st.render(&mut out, 512, &clk, 10_000_000 + cb * 10_667, &a);
+            assert!(!res.underrun, "cold-start callback {cb} must not report underrun");
+        }
+        assert_eq!(a.underrun_callbacks.load(Ordering::Relaxed), 0);
+
+        // After reset_for_reuse, slot 0 is again active by default; still zero false underruns.
+        a.reset_for_reuse();
+        for cb in 0..20i64 {
+            let res = st.render(&mut out, 512, &clk, 20_000_000 + cb * 10_667, &a);
+            assert!(!res.underrun, "post-reset callback {cb} must not report underrun");
+        }
+        assert_eq!(a.underrun_callbacks.load(Ordering::Relaxed), 0);
+    }
 }
