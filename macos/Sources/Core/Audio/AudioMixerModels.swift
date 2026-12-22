@@ -1128,6 +1128,38 @@ public enum AudioAecDecision {
         guard autoSpeakerAecEnabled else { return false }
         return activeOutputs.contains { !$0.isPersonalHeadphoneOutput }
     }
+
+    /// 区分「全局拓扑是否需要 AEC」与「本机管线是否真的要跑本地 AEC3」：
+    /// 仅当全局需要 AEC 且活跃麦克风归属本机在线时返回 `true`；当活跃麦在远端主机（如 Windows）时返回 `false`，
+    /// 避免纯本机播放被误踢出 `DirectHardwareBypass`。
+    public static func shouldEngageLocalAec3(
+        globalShouldActivateAec3: Bool,
+        isLocalActiveMic: Bool
+    ) -> Bool {
+        globalShouldActivateAec3 && isLocalActiveMic
+    }
+
+    public static func shouldEngageLocalAec3<S: Sequence>(
+        state: DistributedAudioMixerState,
+        catalog: [AudioEndpointDescriptor],
+        onlineHostIds: S,
+        localHostId: String,
+        autoSpeakerAecEnabled: Bool,
+        degradedOutputGlobalIds: Set<String> = []
+    ) -> Bool where S.Element == String {
+        guard let activeMicId = state.activeMicGlobalId, !activeMicId.isEmpty else { return false }
+        let isLocalActiveMic = catalog.contains {
+            $0.globalId == activeMicId && $0.isInput && $0.hostId == localHostId && $0.isOnline
+        }
+        guard isLocalActiveMic else { return false }
+        return shouldActivateAec3(
+            state: state,
+            catalog: catalog,
+            onlineHostIds: onlineHostIds,
+            autoSpeakerAecEnabled: autoSpeakerAecEnabled,
+            degradedOutputGlobalIds: degradedOutputGlobalIds
+        )
+    }
 }
 
 // MARK: - 0x45 Remote System Audio Subscription Policy (Cross-Platform Symmetric)
@@ -1243,15 +1275,18 @@ public enum AudioStreamSubscriptionPolicy {
 
 public enum AudioProcessTapPolicy {
     /// 决定 `CoreAudioProcessTapCapture` 是否应开启 `.mutedWhenTapped` 阻断 Mac 本机默认输出直出：
-    /// - 仅当本机默认输出正由健康本地 AUHAL sink 接管渲染（防双重回放）或 `needSilenceSuppressionTap == true`
-    ///   （本机默认输出明确被要求静默，如仅路由远端、存在瞬态降级输出或不支持硬件静音的未激活默认输出）时返回 `true`；
-    /// - 当 `healthyActiveLocalOutputs` 不包含默认输出（含为空）且 `!needSilenceSuppressionTap` 时返回 `false`，
+    /// - 当本机默认输出正由健康本地 AUHAL sink 接管渲染（防双重回放）、
+    ///   或 `needSilenceSuppressionTap == true`（存在瞬态降级输出或不支持硬件静音的未激活默认输出）、
+    ///   或 macOS 默认输出未路由本机音频（`!defaultOutputRoutesLocalHost`）时返回 `true`，
+    ///   直接在 HAL tap 层干净静默原生直出（避免短暂漏音、也不给菜单栏扬声器图标打静音斜杠）；
+    /// - 当默认输出路由了本机音频且不由健康本地 AUHAL sink 接管、且 `!needSilenceSuppressionTap` 时返回 `false`，
     ///   避免仅因远端订阅开启 `processTap` 时无条件静音 Mac 本机声音。
     public static func shouldSuppressNativeDirectOutput(
         defaultOutputIsHealthyActiveLocalSink: Bool,
-        needSilenceSuppressionTap: Bool
+        needSilenceSuppressionTap: Bool,
+        defaultOutputRoutesLocalHost: Bool = true
     ) -> Bool {
-        defaultOutputIsHealthyActiveLocalSink || needSilenceSuppressionTap
+        defaultOutputIsHealthyActiveLocalSink || needSilenceSuppressionTap || !defaultOutputRoutesLocalHost
     }
 }
 
@@ -1327,7 +1362,7 @@ public struct AudioSyncGroupEvaluation: Equatable, Sendable {
 }
 
 public enum AudioSyncGroupPolicy {
-    public static let wiredRemoteBudgetUs: UInt32 = 25_000
+    public static let wiredRemoteBudgetUs: UInt32 = 36_000
     public static let wifiRemoteBudgetUs: UInt32 = 45_000
 
     /// 按单音源主机 `S_m` 独立计算其有效路由目标数 `|G(S_m)|`，避免将无关主机的独立本地输出混算误触发 SyncGroup。
@@ -1815,5 +1850,36 @@ public enum AudioSessionHandshakePolicy {
             return true
         }
         return (nowUptime - lastAttemptUptime) >= cooldownSeconds
+    }
+
+    /// 判定对端系统音频发送是否允许开启（防止本机支持 MDA2 且尚未完成 `0x40` 握手前收到 `0x45` 时提前发未加密/MDA1 触发对端 `authDrop`）。
+    public static func shouldAllowSystemAudioTx(
+        localSupportsMda2: Bool,
+        hasReceivedPeerHello: Bool,
+        peerSupportsMda2: Bool,
+        hasActiveSecureMedia: Bool
+    ) -> Bool {
+        guard localSupportsMda2 else {
+            return true
+        }
+        guard hasReceivedPeerHello else {
+            return false
+        }
+        if peerSupportsMda2 {
+            return hasActiveSecureMedia
+        }
+        return true
+    }
+
+    /// 判定是否允许对指定订阅端回退发送旧版 MDA1 系统音频包（仅当本机不支持 MDA2，或已收到对端 `0x40` 且确认对端不支持 MDA2 时允许）。
+    public static func shouldAllowLegacyMda1SystemAudioFallback(
+        localSupportsMda2: Bool,
+        hasReceivedPeerHello: Bool,
+        peerSupportsMda2: Bool
+    ) -> Bool {
+        guard localSupportsMda2 else {
+            return true
+        }
+        return hasReceivedPeerHello && !peerSupportsMda2
     }
 }

@@ -2043,15 +2043,76 @@ private func testHdmiDpProactivePacked16BitPhysicalFormatNegotiation() {
     )
     halAssert(builtInPick == nil, "Built-in speaker 2ch/24bit must remain untouched when prefer16Bit=false")
 
-    // 4. HDMI 已处于 2ch/16bit/48kHz 紧缩格式时不再重复切换
-    let alreadyPacked16 = CoreAudioPhysicalFormatSelector.selectPreferredStereoPhysicalFormat(
+    // 4. HDMI 已处于 2ch/16bit/48kHz 紧缩格式时，默认冷启重武装（rearmHdmiDpDifferentFormat=true）必须主动切到 2ch/24bit/48kHz LPCM
+    let rearmTo24 = CoreAudioPhysicalFormatSelector.selectPreferredStereoPhysicalFormat(
         current: packed16,
         available: avail,
         targetSampleRate: 48_000.0,
         prefer16Bit: false,
         transportType: kAudioDeviceTransportTypeHDMI
     )
-    halAssert(alreadyPacked16 == nil, "Already-packed 2ch/16bit/48kHz HDMI stream must return nil")
+    halAssert(rearmTo24 != nil, "Already-packed 2ch/16bit/48kHz HDMI stream must re-arm to another valid 2ch/48kHz format")
+    halAssert(rearmTo24?.mChannelsPerFrame == 2 && rearmTo24?.mBitsPerChannel == 24 && abs((rearmTo24?.mSampleRate ?? 0) - 48_000.0) < 1.0,
+              "HDMI re-arm from 16-bit packed must prefer 2ch/24bit/48kHz LPCM")
+
+    // 4b. DisplayPort 16-bit packed 无 24-bit 时，回退切至其他 2ch/48kHz 合法格式（如 16-bit non-packed）
+    let availNo24 = [
+        ranged(packed16),
+        ranged(nonPacked16),
+        ranged(makeDesc(sr: 44_100, ch: 2, bits: 24, flags: nonPackedFlags)),
+    ]
+    let dpFallbackOther = CoreAudioPhysicalFormatSelector.selectPreferredStereoPhysicalFormat(
+        current: packed16,
+        available: availNo24,
+        targetSampleRate: 48_000.0,
+        prefer16Bit: false,
+        transportType: kAudioDeviceTransportTypeDisplayPort
+    )
+    halAssert(dpFallbackOther != nil && dpFallbackOther?.mFormatFlags == nonPackedFlags && abs((dpFallbackOther?.mSampleRate ?? 0) - 48_000.0) < 1.0,
+              "DP re-arm without 24-bit must select another 2ch/48kHz format rather than 44.1kHz")
+
+    // 4c. 设备仅暴露单一合法 2ch/48kHz LPCM 格式时（即使存在 44.1kHz），安全返回 nil 跳过
+    let single48kOnly = [
+        ranged(packed16),
+        ranged(makeDesc(sr: 44_100, ch: 2, bits: 24, flags: nonPackedFlags)),
+    ]
+    let singleSkip = CoreAudioPhysicalFormatSelector.selectPreferredStereoPhysicalFormat(
+        current: packed16,
+        available: single48kOnly,
+        targetSampleRate: 48_000.0,
+        prefer16Bit: false,
+        transportType: kAudioDeviceTransportTypeHDMI
+    )
+    halAssert(singleSkip == nil, "HDMI device exposing only a single 2ch/48kHz format must safely return nil")
+
+    // 4d. 显式关闭 rearmHdmiDpDifferentFormat=false（如热重配首轮防监听乒乓）时，已处于 16-bit packed 返回 nil
+    let noRearm = CoreAudioPhysicalFormatSelector.selectPreferredStereoPhysicalFormat(
+        current: packed16,
+        available: avail,
+        targetSampleRate: 48_000.0,
+        prefer16Bit: false,
+        transportType: kAudioDeviceTransportTypeHDMI,
+        rearmHdmiDpDifferentFormat: false
+    )
+    halAssert(noRearm == nil, "rearmHdmiDpDifferentFormat=false must skip when already 2ch/16bit packed")
+
+    // 4e. 外部取消回调 shouldAbort 返回 true 时，sink.start 立即返回 .cancelled
+    do {
+        let cancelSink = CoreAudioDirectedOutputSink(
+            deviceId: AudioDeviceID(kAudioObjectUnknown),
+            deviceUid: "test-cancel-sink",
+            isLoudspeaker: false
+        )
+        var gotCancelled = false
+        do {
+            try cancelSink.start(shouldAbort: { true })
+        } catch CoreAudioDirectedRendererError.cancelled {
+            gotCancelled = true
+        } catch {
+            halAssert(false, "Expected .cancelled when shouldAbort returns true, got \(error)")
+        }
+        halAssert(gotCancelled, "sink.start(shouldAbort: { true }) must throw .cancelled immediately")
+    }
 
     // 5. 30s 遥测格式化包含 lateDrop 字段且增量唤醒
     let hbPrev = AudioTelemetryHeartbeatSnapshot(

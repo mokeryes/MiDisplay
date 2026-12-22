@@ -1846,6 +1846,183 @@ func runAudioMixerStateAndGainTests() {
             ),
             true
         )
+        // [P1-3] wantProcessTap=true 且默认输出未路由本机音频（即使无本地 sink 且支持硬件静音）-> 直接在 tap 层 suppress=true
+        try amsExpectEqual(
+            AudioProcessTapPolicy.shouldSuppressNativeDirectOutput(
+                defaultOutputIsHealthyActiveLocalSink: false,
+                needSilenceSuppressionTap: false,
+                defaultOutputRoutesLocalHost: false
+            ),
+            true,
+            "default output not routing local host must enable ProcessTap mute suppression directly"
+        )
+    }
+
+    check("M5-P1-2: 非本机活跃麦（如 Windows 麦）时不拦截 Mac DirectHardwareBypass") {
+        let macSpk = AudioEndpointDescriptor(
+            hostId: "mac", hostShortName: "Mac", platformUid: "spk",
+            displayName: "Mac Speakers", isInput: false, kind: .builtInSpeaker
+        )
+        let winSpk = AudioEndpointDescriptor(
+            hostId: "win", hostShortName: "Win", platformUid: "spk",
+            displayName: "Win Speakers", isInput: false, kind: .builtInSpeaker
+        )
+        let macMic = AudioEndpointDescriptor(
+            hostId: "mac", hostShortName: "Mac", platformUid: "mic",
+            displayName: "Mac Mic", isInput: true, kind: .builtInMic
+        )
+        let winMic = AudioEndpointDescriptor(
+            hostId: "win", hostShortName: "Win", platformUid: "mic",
+            displayName: "Win Mic", isInput: true, kind: .builtInMic
+        )
+        let catalog = [macSpk, winSpk, macMic, winMic]
+
+        var state = DistributedAudioMixerState()
+        state.activeMicGlobalId = winMic.globalId
+        state.micStates[winMic.globalId] = VolumeMuteState(volume: 80, muted: false)
+        state.micStates[macMic.globalId] = VolumeMuteState(volume: 80, muted: false)
+        state.micReceivers["win"] = true
+        state.hostSources["mac"] = VolumeMuteState(volume: 100, muted: false)
+        state.hostSources["win"] = VolumeMuteState(volume: 100, muted: false)
+        state.outputDevices[macSpk.globalId] = VolumeMuteState(volume: 60, muted: false)
+        state.outputDevices[winSpk.globalId] = VolumeMuteState(volume: 60, muted: false)
+        state.outputRoutes[macSpk.globalId] = ["mac"]
+        state.outputRoutes[winSpk.globalId] = ["win"]
+
+        // 全局 AEC 需要开启，但活跃麦在 Windows -> Mac 本地不应启用 AEC，Mac DirectHardwareBypass 必须保持 true
+        let globalAec = AudioAecDecision.shouldActivateAec3(
+            state: state,
+            catalog: catalog,
+            onlineHostIds: ["mac", "win"],
+            autoSpeakerAecEnabled: true
+        )
+        try amsExpectEqual(globalAec, true, "global AEC should be true when win mic + loudspeakers are active")
+
+        let macLocalAec = AudioAecDecision.shouldEngageLocalAec3(
+            state: state,
+            catalog: catalog,
+            onlineHostIds: ["mac", "win"],
+            localHostId: "mac",
+            autoSpeakerAecEnabled: true
+        )
+        try amsExpectEqual(macLocalAec, false, "Mac must NOT engage local AEC when active mic belongs to Windows")
+
+        let macBypassWithWinMic = AudioBypassPolicy.shouldUseDirectHardwareBypass(
+            hasIncomingRemoteStreams: false,
+            hasRemoteSubscribersToLocalSystemAudio: false,
+            activeLocalOutputGlobalIds: [macSpk.globalId],
+            systemDefaultOutputGlobalId: macSpk.globalId,
+            localHostSourceVolume: 100,
+            localHostSourceMuted: false,
+            localHostId: "mac",
+            defaultOutputEffectiveRoutedHosts: ["mac"],
+            shouldActivateAec3: macLocalAec
+        )
+        try amsExpectEqual(macBypassWithWinMic, true, "Mac pure local playback must stay in DirectHardwareBypass when Windows mic is active")
+
+        // 切回 Mac 本机麦 -> Mac 本地 AEC 开启，退出 DirectHardwareBypass
+        state.activeMicGlobalId = macMic.globalId
+        let macLocalAecOn = AudioAecDecision.shouldEngageLocalAec3(
+            state: state,
+            catalog: catalog,
+            onlineHostIds: ["mac", "win"],
+            localHostId: "mac",
+            autoSpeakerAecEnabled: true
+        )
+        try amsExpectEqual(macLocalAecOn, true, "Mac must engage local AEC when Mac mic is active")
+        let macBypassWithMacMic = AudioBypassPolicy.shouldUseDirectHardwareBypass(
+            hasIncomingRemoteStreams: false,
+            hasRemoteSubscribersToLocalSystemAudio: false,
+            activeLocalOutputGlobalIds: [macSpk.globalId],
+            systemDefaultOutputGlobalId: macSpk.globalId,
+            localHostSourceVolume: 100,
+            localHostSourceMuted: false,
+            localHostId: "mac",
+            defaultOutputEffectiveRoutedHosts: ["mac"],
+            shouldActivateAec3: macLocalAecOn
+        )
+        try amsExpectEqual(macBypassWithMacMic, false, "Mac active mic + loudspeaker AEC must exit DirectHardwareBypass")
+    }
+
+    check("M5-P1-4: 0x40 握手完成前收到 0x45 禁止早发 MDA1 系统音频策略真值表") {
+        // 本机支持 MDA2，尚未收到对端 0x40 -> 严禁发系统音频，严禁回退 MDA1
+        try amsExpectEqual(
+            AudioSessionHandshakePolicy.shouldAllowSystemAudioTx(
+                localSupportsMda2: true,
+                hasReceivedPeerHello: false,
+                peerSupportsMda2: false,
+                hasActiveSecureMedia: false
+            ),
+            false
+        )
+        try amsExpectEqual(
+            AudioSessionHandshakePolicy.shouldAllowLegacyMda1SystemAudioFallback(
+                localSupportsMda2: true,
+                hasReceivedPeerHello: false,
+                peerSupportsMda2: false
+            ),
+            false
+        )
+
+        // 本机支持 MDA2，已收到对端 0x40 且对端支持 MDA2，但 secureMedia 尚未就绪 -> 禁发，禁回退 MDA1
+        try amsExpectEqual(
+            AudioSessionHandshakePolicy.shouldAllowSystemAudioTx(
+                localSupportsMda2: true,
+                hasReceivedPeerHello: true,
+                peerSupportsMda2: true,
+                hasActiveSecureMedia: false
+            ),
+            false
+        )
+        try amsExpectEqual(
+            AudioSessionHandshakePolicy.shouldAllowLegacyMda1SystemAudioFallback(
+                localSupportsMda2: true,
+                hasReceivedPeerHello: true,
+                peerSupportsMda2: true
+            ),
+            false
+        )
+
+        // 本机支持 MDA2，已收到对端 0x40 且 secureMedia 已就绪 -> 允许 MDA2 发送，禁 MDA1 回退
+        try amsExpectEqual(
+            AudioSessionHandshakePolicy.shouldAllowSystemAudioTx(
+                localSupportsMda2: true,
+                hasReceivedPeerHello: true,
+                peerSupportsMda2: true,
+                hasActiveSecureMedia: true
+            ),
+            true
+        )
+
+        // 本机支持 MDA2，已收到对端 0x40 且确认对端为纯旧端（不支持 MDA2）-> 允许旧版 MDA1
+        try amsExpectEqual(
+            AudioSessionHandshakePolicy.shouldAllowSystemAudioTx(
+                localSupportsMda2: true,
+                hasReceivedPeerHello: true,
+                peerSupportsMda2: false,
+                hasActiveSecureMedia: false
+            ),
+            true
+        )
+        try amsExpectEqual(
+            AudioSessionHandshakePolicy.shouldAllowLegacyMda1SystemAudioFallback(
+                localSupportsMda2: true,
+                hasReceivedPeerHello: true,
+                peerSupportsMda2: false
+            ),
+            true
+        )
+
+        // 本机 legacy 后端（不支持 MDA2）-> 允许传统发送
+        try amsExpectEqual(
+            AudioSessionHandshakePolicy.shouldAllowSystemAudioTx(
+                localSupportsMda2: false,
+                hasReceivedPeerHello: false,
+                peerSupportsMda2: false,
+                hasActiveSecureMedia: false
+            ),
+            true
+        )
     }
 
     check("M5: AudioBypassPolicy.shouldUseDirectHardwareBypass 保护 pureSoftwareDigital 音量滑块") {
@@ -1981,7 +2158,8 @@ func runAudioMixerStateAndGainTests() {
         try amsExpectEqual(soloEval.maxOutputsPerSource, 1, "Independent local routes must keep maxOutputsPerSource=1")
         try amsExpectEqual(soloEval.maxRemoteBudgetUs, 0, "No cross-host route -> remoteBudgetUs=0")
 
-        // Mac 同时出 Mac + Win -> |G(mac)| == 2 且含远端预算（有线 25ms / Wi-Fi 45ms）
+        // Mac 同时出 Mac + Win -> |G(mac)| == 2 且含远端预算（有线 36ms / Wi-Fi 45ms）
+        try amsExpectEqual(AudioSyncGroupPolicy.wiredRemoteBudgetUs, 36_000, "wiredRemoteBudgetUs constant must be 36_000 us")
         state.outputRoutes[winOut.globalId] = ["mac", "win"]
         let wiredSync = AudioSyncGroupPolicy.evaluate(
             state: state,
@@ -1992,7 +2170,7 @@ func runAudioMixerStateAndGainTests() {
             isWifi: false
         )
         try amsExpectEqual(wiredSync.maxOutputsPerSource, 2, "Mac fanned out to 2 outputs must yield maxOutputsPerSource=2")
-        try amsExpectEqual(wiredSync.maxRemoteBudgetUs, 25_000, "Wired remote budget must be 25_000 us")
+        try amsExpectEqual(wiredSync.maxRemoteBudgetUs, 36_000, "Wired remote budget must be 36_000 us")
 
         let wifiSync = AudioSyncGroupPolicy.evaluate(
             state: state,
