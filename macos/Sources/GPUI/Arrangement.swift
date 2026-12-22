@@ -42,6 +42,7 @@ extension DisplaySession {
     let monitors: [TopoMonitor]
     let hosts: [TopoHost]
     let suspectCount: UInt32
+    let undoMergeId: UInt32
   }
   struct Arrangement: Encodable, Equatable {
     let tiles: [Tile], warp: Bool, recommended: Bool, active: Bool, initiator: Bool,
@@ -74,6 +75,7 @@ extension DisplaySession {
     let resolved = state.peerLink.resolvedPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
 
     var monKeyById = [UInt32: String]()
+    var monIdByKey = [String: UInt32]()
     var portRefById = [UInt32: (monitorKey: String, portId: String, label: String)]()
     var activeMonKeys = Set<String>()
     var activePortKeys = Set<String>()
@@ -82,6 +84,7 @@ extension DisplaySession {
       activeMonKeys.insert(mon.stableKey)
       let monId = internTopoMonitorId(for: mon.stableKey)
       monKeyById[monId] = mon.stableKey
+      monIdByKey[mon.stableKey] = monId
       let ports: [TopoPort] = mon.ports.prefix(PhysicalTopologyEngine.maxPortsPerMonitor).map { port in
         let composite = "\(mon.stableKey)#\(port.portId)"
         activePortKeys.insert(composite)
@@ -127,10 +130,21 @@ extension DisplaySession {
       topoPortHandles = topoPortHandles.filter { activePortKeys.contains($0.key) }
     }
 
+    let undoMergeId = PhysicalTopologyEngine.resolveUndoMergeMonitorId(
+      lastMergedGroupId: state.peerLink.lastMergedTopologyGroupId,
+      in: resolved,
+      monitorIdForStableKey: { monIdByKey[$0] ?? 0 }
+    )
+
     let hosts: [TopoHost] = resolved.hosts.prefix(PhysicalTopologyEngine.maxHosts).map { h in
       TopoHost(id: h.id, name: h.name, local: h.local, online: h.online)
     }
-    return Topology(monitors: monitors, hosts: hosts, suspectCount: resolved.suspectCount)
+    return Topology(
+      monitors: monitors,
+      hosts: hosts,
+      suspectCount: resolved.suspectCount,
+      undoMergeId: undoMergeId
+    )
   }
 
   func arrangement() -> Arrangement {
@@ -275,6 +289,13 @@ extension DisplaySession {
         )
       }
       return ok ? "ok" : "layoutDenied"
+
+    case "layout.topo.separate":
+      guard c.key > 0 else { return "layoutDenied" }
+      return p.separatePhysicalTopologySuspect(
+        suspectGroupId: c.key,
+        activeLocalPhysicalCount: activeLocalPhysicalCount
+      ) ? "ok" : "layoutDenied"
 
     case "layout.topo.split":
       guard let monKey = topoMonitorKeyById[c.key] else { return "layoutDenied" }

@@ -81,6 +81,7 @@ struct TopologyStateDto
     std::vector<TopoMonitorDto> monitors;
     std::vector<TopoHostDto> hosts;
     uint32_t suspectCount{ 0u };
+    uint32_t undoMergeId{ 0u };
 
     bool operator==(const TopologyStateDto&) const = default;
 };
@@ -158,6 +159,11 @@ struct IArrangementHost
     virtual bool TopologySplit(uint32_t monitorId)
     {
         (void)monitorId;
+        return false;
+    }
+    virtual bool TopologySeparate(uint32_t suspectGroupId)
+    {
+        (void)suspectGroupId;
         return false;
     }
     virtual bool TopologyWire(uint32_t portId, uint32_t hostValue)
@@ -602,6 +608,7 @@ inline bool SerializeArrangementSection(
         w.EndArray();
 
         w.KeyUint("suspectCount", topo.suspectCount);
+        w.KeyUint("undoMergeId", topo.undoMergeId);
         w.EndObject();
     }
 
@@ -761,6 +768,14 @@ public:
                 return "layoutDenied";
             }
             return host.TopologySplit(cmd.key) ? "ok" : "layoutDenied";
+        }
+        if (cmd.op == "layout.topo.separate")
+        {
+            if (cmd.key == 0u)
+            {
+                return "layoutDenied";
+            }
+            return host.TopologySeparate(cmd.key) ? "ok" : "layoutDenied";
         }
         if (cmd.op == "layout.topo.wire")
         {

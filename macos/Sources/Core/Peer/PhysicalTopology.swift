@@ -333,10 +333,53 @@ struct ResolvedPhysicalMonitor: Equatable, Sendable {
     let portrait: Bool
     let builtin: Bool
     let merged: Bool
+    let isHardMatch: Bool
     let needsActiveChoice: Bool
     let suspectGroup: UInt32
     let suspectHint: String
     let ports: [ResolvedPhysicalPort]
+
+    init(
+        stableKey: String,
+        groupId: String?,
+        endpointKeys: [String],
+        name: String,
+        pnp: String,
+        week: UInt32,
+        year: UInt32,
+        mmW: UInt32,
+        mmH: UInt32,
+        pxW: UInt32,
+        pxH: UInt32,
+        portrait: Bool,
+        builtin: Bool,
+        merged: Bool,
+        isHardMatch: Bool = false,
+        needsActiveChoice: Bool,
+        suspectGroup: UInt32,
+        suspectHint: String,
+        ports: [ResolvedPhysicalPort]
+    ) {
+        self.stableKey = stableKey
+        self.groupId = groupId
+        self.endpointKeys = endpointKeys
+        self.name = name
+        self.pnp = pnp
+        self.week = week
+        self.year = year
+        self.mmW = mmW
+        self.mmH = mmH
+        self.pxW = pxW
+        self.pxH = pxH
+        self.portrait = portrait
+        self.builtin = builtin
+        self.merged = merged
+        self.isHardMatch = isHardMatch
+        self.needsActiveChoice = needsActiveChoice
+        self.suspectGroup = suspectGroup
+        self.suspectHint = suspectHint
+        self.ports = ports
+    }
 }
 
 struct ResolvedPhysicalTopology: Equatable, Sendable {
@@ -602,6 +645,18 @@ enum PhysicalTopologyEngine {
             let repWeek = liveEps.first(where: { $0.manufactureWeek > 0 })?.manufactureWeek ?? 0
             let repYear = liveEps.first(where: { $0.manufactureYear > 0 })?.manufactureYear ?? 0
 
+            var isHardMatch = stableKey.hasPrefix("hard:")
+            if !isHardMatch && liveEps.count >= 2 {
+                outer: for i in 0..<liveEps.count {
+                    for j in (i + 1)..<liveEps.count {
+                        if liveEps[i].hostId != liveEps[j].hostId && isHardConfirmedMatch(liveEps[i], liveEps[j]) {
+                            isHardMatch = true
+                            break outer
+                        }
+                    }
+                }
+            }
+
             return ResolvedPhysicalMonitor(
                 stableKey: stableKey,
                 groupId: groupId,
@@ -617,6 +672,7 @@ enum PhysicalTopologyEngine {
                 portrait: rep.isPortrait,
                 builtin: rep.descriptor.isBuiltin,
                 merged: true,
+                isHardMatch: isHardMatch,
                 needsActiveChoice: needsActiveChoice,
                 suspectGroup: 0,
                 suspectHint: "",
@@ -845,6 +901,7 @@ enum PhysicalTopologyEngine {
                 portrait: ep.isPortrait,
                 builtin: ep.descriptor.isBuiltin,
                 merged: false,
+                isHardMatch: false,
                 needsActiveChoice: false,
                 suspectGroup: suspect?.group ?? 0,
                 suspectHint: PhysicalPortEntry.truncate(suspect?.hint ?? "", maxCodePoints: 64),
@@ -988,6 +1045,32 @@ enum PhysicalTopologyEngine {
         return bumpRevision(next, localHostId: localHostId, nowMs: nowMs)
     }
 
+    static func separateSuspectGroup(
+        suspectGroupId: UInt32,
+        in config: PhysicalTopologyConfig,
+        resolved: ResolvedPhysicalTopology,
+        localHostId: String,
+        nowMs: Int64
+    ) -> PhysicalTopologyConfig? {
+        guard suspectGroupId > 0 else { return nil }
+        let pair = resolved.monitors.filter { $0.suspectGroup == suspectGroupId && !$0.merged && !$0.builtin }
+        guard pair.count >= 2 else { return nil }
+
+        let endpointKeys = Array(Set(pair[0].endpointKeys + pair[1].endpointKeys))
+            .sorted(by: PhysicalTopologyConfig.asciiLessThan)
+        guard endpointKeys.count >= 2 else { return nil }
+
+        var next = config
+        var pairs = next.splitPairs
+        for i in 0..<endpointKeys.count {
+            for j in (i + 1)..<endpointKeys.count {
+                pairs.append(PhysicalTopologyConfig.canonicalSplitPairKey(endpointKeys[i], endpointKeys[j]))
+            }
+        }
+        next.splitPairs = PhysicalTopologyConfig.canonicalizeSplitPairs(pairs)
+        return bumpRevision(next, localHostId: localHostId, nowMs: nowMs)
+    }
+
     static func splitGroup(
         monitorKey: String,
         in config: PhysicalTopologyConfig,
@@ -1006,14 +1089,50 @@ enum PhysicalTopologyEngine {
         next.mergedGroups.removeAll { group in
             group.groupId == mon.groupId || group.endpointKeys.contains(where: { epSet.contains($0) })
         }
-        var pairs = next.splitPairs
+
+        var pairKeys = Set<String>()
         for i in 0..<mon.endpointKeys.count {
             for j in (i + 1)..<mon.endpointKeys.count {
-                pairs.append(PhysicalTopologyConfig.canonicalSplitPairKey(mon.endpointKeys[i], mon.endpointKeys[j]))
+                pairKeys.insert(PhysicalTopologyConfig.canonicalSplitPairKey(mon.endpointKeys[i], mon.endpointKeys[j]))
             }
         }
-        next.splitPairs = PhysicalTopologyConfig.canonicalizeSplitPairs(pairs)
+        if mon.isHardMatch {
+            var pairs = next.splitPairs
+            pairs.append(contentsOf: pairKeys)
+            next.splitPairs = PhysicalTopologyConfig.canonicalizeSplitPairs(pairs)
+        } else {
+            next.splitPairs.removeAll { pairKeys.contains($0) }
+        }
         return bumpRevision(next, localHostId: localHostId, nowMs: nowMs)
+    }
+
+    static func newlyMergedGroupId(
+        before previous: PhysicalTopologyConfig,
+        after updated: PhysicalTopologyConfig
+    ) -> String? {
+        let prevIds = Set(previous.mergedGroups.map(\.groupId))
+        return updated.mergedGroups.first(where: { !prevIds.contains($0.groupId) })?.groupId
+            ?? updated.mergedGroups.last?.groupId
+    }
+
+    static func resolveUndoMergeGroupId(
+        lastMergedGroupId: String?,
+        in resolved: ResolvedPhysicalTopology
+    ) -> String? {
+        guard let lastId = lastMergedGroupId, !lastId.isEmpty else { return nil }
+        return resolved.monitors.contains(where: { $0.merged && $0.groupId == lastId }) ? lastId : nil
+    }
+
+    static func resolveUndoMergeMonitorId(
+        lastMergedGroupId: String?,
+        in resolved: ResolvedPhysicalTopology,
+        monitorIdForStableKey: (String) -> UInt32
+    ) -> UInt32 {
+        guard let lastId = lastMergedGroupId, !lastId.isEmpty,
+              let mon = resolved.monitors.first(where: { $0.merged && $0.groupId == lastId }) else {
+            return 0
+        }
+        return monitorIdForStableKey(mon.stableKey)
     }
 
     static func wirePort(

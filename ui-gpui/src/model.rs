@@ -67,22 +67,15 @@ pub const DEV: [&str; 2] = ["设计主机", "办公笔记本"];
 pub const MODULES: [&str; 4] = ["画面与控光", "音频路由", "屏幕开关", "显示拓扑"];
 pub const STATUS: [&str; 5] = ["在线", "传输中", "已暂停", "跨屏控制", "已锁定"];
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum TopoNode {
-    Port(u32),
-    Host(u32),
-}
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TopoMenu {
     Monitor(u32, i32, i32),
     Port(u32, i32, i32),
-    AddPort(u32, i32, i32),
 }
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Model {
     pub tab: usize,
     pub page: usize,
     pub layout_tab: usize,
-    pub topo_selected: Option<TopoNode>,
     pub topo_menu: Option<TopoMenu>,
     pub selected: Id,
     pub host: usize,
@@ -180,7 +173,6 @@ impl Default for Model {
             tab: 0,
             page: 0,
             layout_tab: 0,
-            topo_selected: None,
             topo_menu: None,
             selected: Main,
             host: 0,
@@ -235,7 +227,6 @@ pub enum Action {
     Window(u32),
     Page(usize),
     LayoutTab(usize),
-    TopoSelect(Option<TopoNode>),
     TopoMenu(Option<TopoMenu>),
     Tab(usize),
     Select(Id),
@@ -367,31 +358,15 @@ impl Model {
                     self.page = n
                 };
                 self.modal = 0;
-                self.topo_selected = None;
                 self.topo_menu = None;
             }
             LayoutTab(n) if n <= 1 => {
                 self.layout_tab = n;
-                self.topo_selected = None;
-                self.topo_menu = None;
-            }
-            TopoSelect(node) => {
-                self.topo_selected = node;
                 self.topo_menu = None;
             }
             TopoMenu(menu) => self.topo_menu = menu,
             Device(super::live::Op::Setting(_, op, _)) if op.starts_with("layout.topo.") => {
                 self.topo_menu = None;
-                if matches!(
-                    op,
-                    "layout.topo.wire"
-                        | "layout.topo.merge"
-                        | "layout.topo.split"
-                        | "layout.topo.portRemove"
-                        | "layout.topo.activate"
-                ) {
-                    self.topo_selected = None;
-                }
             }
             Switch(i) if i < 13 => self.flags ^= 1 << i,
             Modal(9) => {
@@ -404,7 +379,6 @@ impl Model {
             }
             Modal(0) => {
                 self.modal = 0;
-                self.topo_selected = None;
                 self.topo_menu = None;
             }
             Identify(i) if i < 5 && !screens[i].off => self.focus_screen = i,
@@ -761,10 +735,9 @@ mod tests {
     }
     #[test]
     fn topology_ui_state_transitions_and_clears() {
-        use super::{TopoMenu, TopoNode};
+        use super::TopoMenu;
         let mut m = Model::default();
         assert_eq!(m.layout_tab, 0);
-        assert_eq!(m.topo_selected, None);
         assert_eq!(m.topo_menu, None);
 
         m.apply(LayoutTab(1));
@@ -772,33 +745,25 @@ mod tests {
         m.apply(LayoutTab(2)); // out of bounds ignored
         assert_eq!(m.layout_tab, 1);
 
-        m.apply(TopoSelect(Some(TopoNode::Port(101))));
-        assert_eq!(m.topo_selected, Some(TopoNode::Port(101)));
-
         m.apply(TopoMenu(Some(TopoMenu::Monitor(1, 100, 200))));
         assert_eq!(m.topo_menu, Some(TopoMenu::Monitor(1, 100, 200)));
 
-        // Selecting a node dismisses open menu
-        m.apply(TopoSelect(Some(TopoNode::Host(0))));
-        assert_eq!(m.topo_menu, None);
-        assert_eq!(m.topo_selected, Some(TopoNode::Host(0)));
-
-        // Completing a wire command clears menu & selection
+        // Completing a topology command clears open menu
         m.apply(TopoMenu(Some(TopoMenu::Port(101, 50, 60))));
         m.apply(Device(crate::live::Op::Setting(101, "layout.topo.wire", 0)));
         assert_eq!(m.topo_menu, None);
-        assert_eq!(m.topo_selected, None);
 
-        // Switching layout tab or page clears state
-        m.apply(TopoSelect(Some(TopoNode::Port(102))));
-        m.apply(TopoMenu(Some(TopoMenu::AddPort(1, 10, 20))));
+        // Switching layout tab, page, or closing modal clears open menu
+        m.apply(TopoMenu(Some(TopoMenu::Monitor(2, 10, 20))));
         m.apply(LayoutTab(0));
-        assert_eq!(m.topo_selected, None);
         assert_eq!(m.topo_menu, None);
 
-        m.apply(TopoSelect(Some(TopoNode::Host(1))));
+        m.apply(TopoMenu(Some(TopoMenu::Port(102, 10, 20))));
+        m.apply(Page(1));
+        assert_eq!(m.topo_menu, None);
+
+        m.apply(TopoMenu(Some(TopoMenu::Monitor(1, 10, 20))));
         m.apply(Modal(0));
-        assert_eq!(m.topo_selected, None);
         assert_eq!(m.topo_menu, None);
     }
 }

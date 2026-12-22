@@ -2272,6 +2272,10 @@ namespace
                             if (it == host.topoMonitorKeyById_.end()) return false;
                             return app.HandlePhysicalTopologySplit(it->second);
                         }
+                        bool TopologySeparate(uint32_t suspectGroupId) override
+                        {
+                            return app.HandlePhysicalTopologySeparate(suspectGroupId);
+                        }
                         bool TopologyWire(uint32_t portId, uint32_t hostValue) override
                         {
                             auto it = host.topoPortRefById_.find(portId);
@@ -4303,11 +4307,14 @@ namespace
             return allocated;
         }
 
-        TopologyStateDto BuildTopologyDto(AppState const& app)
+        TopologyStateDto BuildTopologyDto(AppState& app)
         {
             auto const resolved = app.BuildResolvedPhysicalTopology();
+            app.PruneStaleUndoMergeGroupId(resolved);
+            auto const lastMergedGroupId = app.LastMergedTopologyGroupId();
             TopologyStateDto out{};
             out.suspectCount = resolved.suspectCount;
+            out.undoMergeId = 0u;
 
             std::unordered_map<uint32_t, std::string> monKeyById;
             std::unordered_map<uint32_t, TopoPortRef> portRefById;
@@ -4322,6 +4329,11 @@ namespace
                 activeMonKeys.insert(m.stableKey);
                 uint32_t const monId = InternTopoMonitorId(m.stableKey);
                 monKeyById[monId] = m.stableKey;
+                if (m.merged && lastMergedGroupId.has_value() && m.groupId.has_value()
+                    && *m.groupId == *lastMergedGroupId)
+                {
+                    out.undoMergeId = monId;
+                }
 
                 TopoMonitorDto md{};
                 md.id = monId;

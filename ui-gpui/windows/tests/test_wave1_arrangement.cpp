@@ -251,6 +251,7 @@ struct MockArrangementHost final : IArrangementHost
 
     int topoMergeCalls{ 0 };
     int topoSplitCalls{ 0 };
+    int topoSeparateCalls{ 0 };
     int topoWireCalls{ 0 };
     int topoActivateCalls{ 0 };
     int topoLabelCalls{ 0 };
@@ -326,6 +327,12 @@ struct MockArrangementHost final : IArrangementHost
     {
         ++topoSplitCalls;
         lastTopoKey = monitorId;
+        return nextTopoOk;
+    }
+    bool TopologySeparate(uint32_t suspectGroupId) override
+    {
+        ++topoSeparateCalls;
+        lastTopoKey = suspectGroupId;
         return nextTopoOk;
     }
     bool TopologyWire(uint32_t portId, uint32_t hostValue) override
@@ -959,15 +966,145 @@ void TestPhysicalTopologyEngineAndPeerLayoutDedup()
         assert(d.displayKey != "w-port");
     }
 
-    // 4. SplitGroup adds canonical splitPair so suspect heuristic never re-pairs them
+    // 4. SplitGroup on a non-hard-match suspected pair does NOT add splitPairs (and erases any stale ones);
+    //    both monitors immediately return to the dashed suspect prompt so user can re-choose.
+    //    SeparateSuspectGroup populates splitPairs and dismisses only that suspect group.
     auto resAfterAct = PhysicalTopology::ResolvePhysicalTopology(
         winTopo, macTopo, "win-1", "Windows PC", "mac-1", "MacBook", "macos", true, actOpt->config, "windows");
-    auto splitOpt = PhysicalTopology::SplitGroup(resAfterAct.monitors[0].stableKey, actOpt->config, resAfterAct, "win-1", 2800);
+    assert(!resAfterAct.monitors[0].isHardMatch);
+    PeerProtocol::PhysicalTopologyConfig cfgWithStaleSplit = actOpt->config;
+    cfgWithStaleSplit.splitPairs.push_back(PhysicalTopology::CanonicalSplitPairKey("win-1|w-port", "mac-1|m-port"));
+    auto splitOpt = PhysicalTopology::SplitGroup(resAfterAct.monitors[0].stableKey, cfgWithStaleSplit, resAfterAct, "win-1", 2800);
     assert(splitOpt.has_value());
-    assert(PhysicalTopology::ContainsSplitPair(*splitOpt, "win-1|w-port", "mac-1|m-port"));
+    assert(!PhysicalTopology::ContainsSplitPair(*splitOpt, "win-1|w-port", "mac-1|m-port"));
+    assert(splitOpt->splitPairs.empty());
     auto resAfterSplit = PhysicalTopology::ResolvePhysicalTopology(
         winTopo, macTopo, "win-1", "Windows PC", "mac-1", "MacBook", "macos", true, *splitOpt, "windows");
-    assert(resAfterSplit.suspectCount == 1u); // Only landscape pair remains suspected
+    assert(resAfterSplit.suspectCount == 2u); // Both portrait and landscape pairs are suspected again
+
+    uint32_t restoredPortGrp = 0u;
+    uint32_t remainingLandGrp = 0u;
+    for (auto const& m : resAfterSplit.monitors)
+    {
+        if (m.stableKey == "ep:win-1|w-port") restoredPortGrp = m.suspectGroup;
+        if (m.stableKey == "ep:win-1|w-land") remainingLandGrp = m.suspectGroup;
+    }
+    assert(restoredPortGrp > 0u && remainingLandGrp > 0u && restoredPortGrp != remainingLandGrp);
+    assert(!PhysicalTopology::SeparateSuspectGroup(0u, *splitOpt, resAfterSplit, "win-1", 2850).has_value());
+    auto sepOpt = PhysicalTopology::SeparateSuspectGroup(restoredPortGrp, *splitOpt, resAfterSplit, "win-1", 2900);
+    assert(sepOpt.has_value());
+    assert(PhysicalTopology::ContainsSplitPair(*sepOpt, "win-1|w-port", "mac-1|m-port"));
+    auto resAfterSep = PhysicalTopology::ResolvePhysicalTopology(
+        winTopo, macTopo, "win-1", "Windows PC", "mac-1", "MacBook", "macos", true, *sepOpt, "windows");
+    assert(resAfterSep.suspectCount == 1u); // Only landscape pair remains suspected
+    uint32_t secondSuspectGrp = 0u;
+    for (auto const& m : resAfterSep.monitors)
+    {
+        if (m.stableKey == "ep:win-1|w-land") secondSuspectGrp = m.suspectGroup;
+    }
+    assert(secondSuspectGrp == 1u);
+
+    // 4a. SeparateSuspectGroup on 2 independent suspect groups (distinct PNP/week):
+    //     separating group 1 leaves group 2 intact (suspectCount == 1); separating group 2 yields suspectCount == 0.
+    {
+        PeerProtocol::PeerHostTopology indWin{};
+        indWin.hostId = "win-1";
+        indWin.hostName = "Windows PC";
+        indWin.os = "windows";
+        indWin.displays = {
+            makeDesc("w-a", "Monitor A", "XMI27B3", 0, 19, 2025, "hdmi", 597, 336, 3840, 2160, true, false),
+            makeDesc("w-b", "Monitor B", "DEL4099", 0, 12, 2024, "hdmi", 698, 393, 3840, 2160, true, false),
+        };
+        PeerProtocol::PeerHostTopology indMac{};
+        indMac.hostId = "mac-1";
+        indMac.hostName = "MacBook";
+        indMac.os = "macos";
+        indMac.displays = {
+            makeDesc("m-a", "Monitor A", "XMI27B3", 0, 19, 2025, "dp", 597, 336, 3840, 2160, true, false),
+            makeDesc("m-b", "Monitor B", "DEL4099", 0, 12, 2024, "dp", 698, 393, 3840, 2160, true, false),
+        };
+        PeerProtocol::PhysicalTopologyConfig indCfg{};
+        auto r0 = PhysicalTopology::ResolvePhysicalTopology(
+            indWin, indMac, "win-1", "Windows PC", "mac-1", "MacBook", "macos", true, indCfg, "windows");
+        assert(r0.suspectCount == 2u);
+        uint32_t grpA = 0u, grpB = 0u;
+        for (auto const& m : r0.monitors)
+        {
+            if (m.stableKey == "ep:win-1|w-a") grpA = m.suspectGroup;
+            if (m.stableKey == "ep:win-1|w-b") grpB = m.suspectGroup;
+        }
+        assert(grpA > 0u && grpB > 0u && grpA != grpB);
+
+        auto c1 = PhysicalTopology::SeparateSuspectGroup(grpA, indCfg, r0, "win-1", 2910);
+        assert(c1.has_value());
+        assert(PhysicalTopology::ContainsSplitPair(*c1, "win-1|w-a", "mac-1|m-a"));
+        auto r1 = PhysicalTopology::ResolvePhysicalTopology(
+            indWin, indMac, "win-1", "Windows PC", "mac-1", "MacBook", "macos", true, *c1, "windows");
+        assert(r1.suspectCount == 1u);
+        uint32_t remB = 0u;
+        for (auto const& m : r1.monitors)
+        {
+            if (m.stableKey == "ep:win-1|w-a" || m.stableKey == "ep:mac-1|m-a") assert(m.suspectGroup == 0u);
+            if (m.stableKey == "ep:win-1|w-b") remB = m.suspectGroup;
+        }
+        assert(remB == 1u);
+
+        auto c2 = PhysicalTopology::SeparateSuspectGroup(remB, *c1, r1, "win-1", 2920);
+        assert(c2.has_value());
+        assert(PhysicalTopology::ContainsSplitPair(*c2, "win-1|w-b", "mac-1|m-b"));
+        auto r2 = PhysicalTopology::ResolvePhysicalTopology(
+            indWin, indMac, "win-1", "Windows PC", "mac-1", "MacBook", "macos", true, *c2, "windows");
+        assert(r2.suspectCount == 0u);
+    }
+
+    // 4b. SplitGroup on a hard-confirmed match (same pnp + non-zero serialNumber, both unmaterialized "hard:"
+    //     and materialized "grp:") adds to splitPairs so it does NOT auto-re-merge.
+    {
+        PeerProtocol::PeerHostTopology hardWin = winTopo;
+        hardWin.displays = {
+            makeDesc("w-hard", "Mi Hard", "XMI27B3", 424242u, 19, 2025, "hdmi", 597, 336, 3840, 2160, true, false),
+        };
+        PeerProtocol::PeerHostTopology hardMac = macTopo;
+        hardMac.displays = {
+            makeDesc("m-hard", "Mi Hard", "XMI27B3", 424242u, 19, 2025, "dp", 597, 336, 3840, 2160, true, false),
+        };
+        PeerProtocol::PhysicalTopologyConfig emptyCfg{};
+        auto resHard = PhysicalTopology::ResolvePhysicalTopology(
+            hardWin, hardMac, "win-1", "Windows PC", "mac-1", "MacBook", "macos", true, emptyCfg, "windows");
+        assert(resHard.monitors.size() == 1u);
+        assert(resHard.monitors[0].merged);
+        assert(resHard.monitors[0].isHardMatch);
+
+        auto hardSplitOpt = PhysicalTopology::SplitGroup(
+            resHard.monitors[0].stableKey, emptyCfg, resHard, "win-1", 3000);
+        assert(hardSplitOpt.has_value());
+        assert(PhysicalTopology::ContainsSplitPair(*hardSplitOpt, "win-1|w-hard", "mac-1|m-hard"));
+        auto resAfterHardSplit = PhysicalTopology::ResolvePhysicalTopology(
+            hardWin, hardMac, "win-1", "Windows PC", "mac-1", "MacBook", "macos", true, *hardSplitOpt, "windows");
+        assert(resAfterHardSplit.monitors.size() == 2u);
+        assert(!resAfterHardSplit.monitors[0].merged && !resAfterHardSplit.monitors[1].merged);
+        assert(!resAfterHardSplit.monitors[0].isHardMatch && !resAfterHardSplit.monitors[1].isHardMatch);
+        assert(resAfterHardSplit.suspectCount == 0u);
+
+        // Materialized hard-match group ("grp:...") must ALSO detect isHardMatch == true and add splitPairs on split
+        auto matHardOpt = PhysicalTopology::SetPortLabel(
+            resHard.monitors[0].stableKey, resHard.monitors[0].ports[0].portId, "HDMI 1",
+            emptyCfg, resHard, "win-1", 3050);
+        assert(matHardOpt.has_value());
+        auto resMatHard = PhysicalTopology::ResolvePhysicalTopology(
+            hardWin, hardMac, "win-1", "Windows PC", "mac-1", "MacBook", "macos", true, *matHardOpt, "windows");
+        assert(resMatHard.monitors.size() == 1u);
+        assert(resMatHard.monitors[0].stableKey.rfind("grp:", 0) == 0);
+        assert(resMatHard.monitors[0].isHardMatch);
+        auto matHardSplitOpt = PhysicalTopology::SplitGroup(
+            resMatHard.monitors[0].stableKey, *matHardOpt, resMatHard, "win-1", 3100);
+        assert(matHardSplitOpt.has_value());
+        assert(PhysicalTopology::ContainsSplitPair(*matHardSplitOpt, "win-1|w-hard", "mac-1|m-hard"));
+        auto resAfterMatHardSplit = PhysicalTopology::ResolvePhysicalTopology(
+            hardWin, hardMac, "win-1", "Windows PC", "mac-1", "MacBook", "macos", true, *matHardSplitOpt, "windows");
+        assert(resAfterMatHardSplit.monitors.size() == 2u);
+        assert(!resAfterMatHardSplit.monitors[0].merged && !resAfterMatHardSplit.monitors[1].merged);
+    }
 
     // 5. LWW acceptance rules
     PeerProtocol::PhysicalTopologyConfig a{};
@@ -1050,9 +1187,20 @@ void TestTopologyBridgeSerializationCommandsAndSizeBudget()
     assert(fullSnap->find(R"("merged":false,"needsActiveChoice":false)") != std::string::npos);
     assert(fullSnap->find(R"("suspectGroup":1,"suspectHint":"同型号 · 2025W19 · DP/HDMI")") != std::string::npos);
     assert(fullSnap->find(R"("canActivate":true)") != std::string::npos);
-    assert(fullSnap->find(R"("hosts":[{"id":0,"name":"Windows","local":true,"online":true},{"id":1,"name":"Mac","local":false,"online":true}],"suspectCount":1)") != std::string::npos);
+    assert(fullSnap->find(R"("hosts":[{"id":0,"name":"Windows","local":true,"online":true},{"id":1,"name":"Mac","local":false,"online":true}],"suspectCount":1,"undoMergeId":0})") != std::string::npos);
 
-    // Test all 7 layout.topo.* commands on ArrangementController
+    // Also verify nonzero undoMergeId serialization & budget
+    topo.undoMergeId = 1u;
+    auto arrDtoUndo = ctrl.SyncFromHost(TwoDisplayBase(), false, false, false, false, true, topo);
+    sections.layout = arrBridge.BindSection(arrDtoUndo);
+    auto fullSnapUndo = SnapshotSerializer::Serialize(1u, 2u, displays, false, 0u, "", sections);
+    assert(fullSnapUndo.has_value());
+    assert(fullSnapUndo->size() < kMaxGpuiSnapshotJsonBytes);
+    assert(fullSnapUndo->size() < 16384u);
+    assert(StrictJsonValidator(*fullSnapUndo).Validate());
+    assert(fullSnapUndo->find(R"("suspectCount":1,"undoMergeId":1})") != std::string::npos);
+
+    // Test all 8 layout.topo.* commands on ArrangementController
     assert(ctrl.HandleCommand(MakeCmd("layout.topo.merge", 1u, 0u), host) == "ok");
     assert(host.topoMergeCalls == 1 && host.lastTopoKey == 1u && host.lastTopoValue == 0u);
     assert(ctrl.HandleCommand(MakeCmd("layout.topo.merge", 2u, 3u), host) == "ok");
@@ -1061,6 +1209,11 @@ void TestTopologyBridgeSerializationCommandsAndSizeBudget()
 
     assert(ctrl.HandleCommand(MakeCmd("layout.topo.split", 1u, 0u), host) == "ok");
     assert(host.topoSplitCalls == 1 && host.lastTopoKey == 1u);
+
+    assert(ctrl.HandleCommand(MakeCmd("layout.topo.separate", 2u, 0u), host) == "ok");
+    assert(host.topoSeparateCalls == 1 && host.lastTopoKey == 2u);
+    assert(ctrl.HandleCommand(MakeCmd("layout.topo.separate", 0u, 0u), host) == "layoutDenied");
+    assert(host.topoSeparateCalls == 1);
 
     assert(ctrl.HandleCommand(MakeCmd("layout.topo.wire", 101u, 1u), host) == "ok");
     assert(host.topoWireCalls == 1 && host.lastTopoValue == 1u);
@@ -1142,6 +1295,16 @@ void TestTopologyBridgeSerializationCommandsAndSizeBudget()
     auto actRes = dispBridge.HandleCommandJson(*actJson, routingBackend, 55u);
     assert(actRes.status == "protected");
     host.nextActivateProtected = false;
+
+    wireCmd.request = 3u;
+    wireCmd.op = "layout.topo.separate";
+    wireCmd.key = 3u;
+    wireCmd.value = 0u;
+    auto sepJson = BuildCommandJson(wireCmd);
+    assert(sepJson.has_value());
+    auto sepRes = dispBridge.HandleCommandJson(*sepJson, routingBackend, 55u);
+    assert(sepRes.status == "ok");
+    assert(host.topoSeparateCalls == 2 && host.lastTopoKey == 3u);
 }
 
 void TestPhysicalTopologyDualActiveNeedsChoiceAndManualToggleSync()
