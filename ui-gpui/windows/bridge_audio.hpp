@@ -584,7 +584,9 @@ public:
             track.volume = (std::min)(o.volume, 100u);
             track.muted = o.muted;
             track.active = o.focused;
-            track.hint = o.suspendedByDisconnect ? "耳机断连保护" : o.hostShortName;
+            track.hint = (o.suspendedByDisconnect && o.kind == "headphones")
+                ? "耳机断连保护"
+                : o.hostShortName;
 
             CachedOutput cached{};
             cached.globalId = o.globalId;

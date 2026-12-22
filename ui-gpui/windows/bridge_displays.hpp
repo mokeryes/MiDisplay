@@ -119,6 +119,7 @@ inline void WriteDisplayTools(JsonWriter& w, const DisplayToolsDto& t)
 {
     w.BeginObject();
     w.KeyString("address", t.address);
+    w.KeyString("device_id", t.deviceId);
     w.KeyString("feedback", t.feedback);
     w.KeyString("backend", t.backend);
     w.KeyString("capabilities", t.capabilities);

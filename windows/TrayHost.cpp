@@ -1227,7 +1227,8 @@ namespace
             auto const displayAliases = Config::LoadDisplayAliases();
             auto const allMonitorDetails = state->GetAllMonitorDetails();
             bool const canRebuild = state->CanRebuildDisplayTopology();
-            bool const apkAvailable = BleProvisioner::BundledApkPath().has_value();
+            bool const canProvision = BleProvisioner::BundledApkPath().has_value()
+                || Adb::Binary().has_value();
 
             std::unordered_map<std::string, Config::MonitorProfile const*> profileById;
             for (auto const& p : persistedMonitors)
@@ -1375,9 +1376,26 @@ namespace
                         }
                     }
 
+                    Config::MonitorProfile const* matchedProf = nullptr;
                     if (auto it = profileById.find(dto.monitorId); it != profileById.end())
                     {
-                        auto const& prof = *it->second;
+                        matchedProf = it->second;
+                    }
+                    else if (!stableKeyW.empty())
+                    {
+                        for (auto const& p : persistedMonitors)
+                        {
+                            if (!p.linkedDisplayKey.empty()
+                                && OffHostDisconnect::Detail::DisplayKeysEqual(p.linkedDisplayKey, stableKeyW))
+                            {
+                                matchedProf = &p;
+                                break;
+                            }
+                        }
+                    }
+                    if (matchedProf != nullptr)
+                    {
+                        auto const& prof = *matchedProf;
                         dto.detail.tools.address = Util::WideToUtf8(prof.adbAddress);
                         dto.detail.tools.adb = prof.adbEnabled;
                         dto.detail.tools.ble = prof.bleEnabled;
@@ -1387,6 +1405,10 @@ namespace
                         bp.bleToken = prof.bleToken;
                         bp.bleAddress = prof.bleAddress;
                         dto.detail.tools.paired = bp.HasPairedBleCredentials();
+                        if (dto.detail.tools.paired)
+                        {
+                            dto.detail.tools.deviceId = prof.bleDeviceId;
+                        }
                     }
                     if (!stableKeyW.empty())
                     {
@@ -1395,7 +1417,7 @@ namespace
                             dto.detail.tools.inches = MiDisplay::GpuiIpc::detail::FormatTenths(inIt->second);
                         }
                     }
-                    dto.detail.tools.available = apkAvailable;
+                    dto.detail.tools.available = canProvision;
                     dto.detail.tools.scanning = lanScanning_;
                     dto.detail.tools.searching = bleDiscovering_;
                     dto.detail.tools.busy = dto.detail.tools.busy || bleProvisioningBusy_;
@@ -1565,7 +1587,11 @@ namespace
                 bp.bleToken = prof.bleToken;
                 bp.bleAddress = prof.bleAddress;
                 off.detail.tools.paired = bp.HasPairedBleCredentials();
-                off.detail.tools.available = apkAvailable;
+                if (off.detail.tools.paired)
+                {
+                    off.detail.tools.deviceId = prof.bleDeviceId;
+                }
+                off.detail.tools.available = canProvision;
                 off.detail.tools.scanning = lanScanning_;
                 off.detail.tools.searching = bleDiscovering_;
                 off.detail.tools.busy = bleProvisioningBusy_;
@@ -1897,6 +1923,7 @@ namespace
             std::string const focusedOutId = BoundedAsciiString(snapshot.audioFocusedOutputId);
             int const oCount = (std::min)(snapshot.audioOutputCount, MaxAudioOutputs);
             bool masterSet = false;
+            bool masterIsFocused = false;
             for (int i = 0; i < oCount; ++i)
             {
                 auto const& os = snapshot.audioOutputs[i];
@@ -1908,7 +1935,7 @@ namespace
                 oi.volume = static_cast<uint32_t>(std::clamp(os.volume, 0, 100));
                 oi.muted = os.muted;
                 oi.focused = (!focusedOutId.empty() && oi.globalId == focusedOutId);
-                oi.suspendedByDisconnect = os.suspendedByDisconnect;
+                oi.suspendedByDisconnect = os.suspendedByDisconnect && (oi.kind == "headphones");
                 oi.hostShortName = BoundedAsciiString(os.hostShortName);
 
                 for (int h = 0; h < hCount; ++h)
@@ -1924,12 +1951,23 @@ namespace
                     }
                 }
 
-                if (os.online && (!masterSet || oi.focused || os.isDefaultSystemOutput))
+                if (os.online)
                 {
-                    audioIn.masterTitle = oi.displayName;
-                    audioIn.masterVolume = oi.volume;
-                    audioIn.masterMuted = oi.muted;
-                    masterSet = true;
+                    if (oi.focused)
+                    {
+                        audioIn.masterTitle = oi.displayName;
+                        audioIn.masterVolume = oi.volume;
+                        audioIn.masterMuted = oi.muted;
+                        masterSet = true;
+                        masterIsFocused = true;
+                    }
+                    else if (!masterIsFocused && (!masterSet || os.isDefaultSystemOutput))
+                    {
+                        audioIn.masterTitle = oi.displayName;
+                        audioIn.masterVolume = oi.volume;
+                        audioIn.masterMuted = oi.muted;
+                        masterSet = true;
+                    }
                 }
                 audioIn.outputs.push_back(std::move(oi));
             }
@@ -2332,9 +2370,18 @@ namespace
                             auto const outcome = app.HandlePhysicalTopologyActivate(it->second.monitorKey, it->second.portId);
                             if (outcome == AppState::PhysicalTopologyActivateOutcome::Applied)
                             {
+                                if (host.toolFeedback_ == "Windows 仅剩此活跃屏幕，系统防全黑保护无法关闭")
+                                {
+                                    host.toolFeedback_.clear();
+                                }
                                 return true;
                             }
                             outProtected = (outcome == AppState::PhysicalTopologyActivateOutcome::Protected);
+                            if (outProtected)
+                            {
+                                host.toolFeedback_ = "Windows 仅剩此活跃屏幕，系统防全黑保护无法关闭";
+                                app.SetDiagnosticFeedback(L"Windows 仅剩此活跃屏幕，系统防全黑保护无法关闭");
+                            }
                             return false;
                         }
                         bool TopologyPortLabel(uint32_t portId, uint32_t presetCode, std::string_view customText) override
@@ -3419,6 +3466,17 @@ namespace
                 for (auto& m : monitors)
                 {
                     if (!target->monitorId.empty() && m.id == target->monitorId) return &m;
+                }
+                if (!stableKeyW.empty())
+                {
+                    for (auto& m : monitors)
+                    {
+                        if (!m.linkedDisplayKey.empty()
+                            && OffHostDisconnect::Detail::DisplayKeysEqual(m.linkedDisplayKey, stableKeyW))
+                        {
+                            return &m;
+                        }
+                    }
                 }
                 return nullptr;
             };
