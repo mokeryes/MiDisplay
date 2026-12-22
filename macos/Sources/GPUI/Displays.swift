@@ -461,11 +461,11 @@ import Combine
     newest[c.key] = c.request
     jobs[c.key]?.cancel()
     switch c.op {
-    case "light" where c.value <= 100 && !row.off && row.light >= 0:
+    case "light" where c.value <= 100 && (!row.off || smart?.online == true) && row.light >= 0:
       let v = max(1, Int(c.value))
       level = nil
       targetScreen = id
-      if state.showMonitorVolumeOsd { presentLevel(row.name, v, false, false, id) }
+      if state.showMonitorVolumeOsd && !row.off { presentLevel(row.name, v, false, false, id) }
       readback[c.key] = nil
       if row.builtin {
         state.setBuiltinDisplayBrightness(v, for: id)

@@ -4319,12 +4319,18 @@ namespace
             out.suspectCount = resolved.suspectCount;
             out.undoMergeId = 0u;
 
-            auto asciiEqualsIgnoreCase = [](std::string_view a, std::string_view b) -> bool {
-                if (a.size() != b.size()) return false;
-                for (size_t idx = 0; idx < a.size(); ++idx)
+            auto asciiKeyMatches = [](std::string_view fullKey, std::string_view slotKey) -> bool {
+                constexpr size_t kTruncatedSlotKeyLen = 95u;
+                std::string_view lhs = fullKey;
+                if (slotKey.size() == kTruncatedSlotKeyLen && fullKey.size() > kTruncatedSlotKeyLen)
                 {
-                    char ca = a[idx];
-                    char cb = b[idx];
+                    lhs = fullKey.substr(0, kTruncatedSlotKeyLen);
+                }
+                if (lhs.size() != slotKey.size()) return false;
+                for (size_t idx = 0; idx < lhs.size(); ++idx)
+                {
+                    char ca = lhs[idx];
+                    char cb = slotKey[idx];
                     if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
                     if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
                     if (ca != cb) return false;
@@ -4354,7 +4360,7 @@ namespace
                     if (d.dto.slotIndex >= 0 && d.dto.slotIndex < snapshot.monitorCount)
                     {
                         std::string const slotKey = Util::WideToUtf8(snapshot.monitors[d.dto.slotIndex].stableKey);
-                        if (!slotKey.empty() && asciiEqualsIgnoreCase(mon.localDisplayKey, slotKey))
+                        if (!slotKey.empty() && asciiKeyMatches(mon.localDisplayKey, slotKey))
                         {
                             return d.key;
                         }
@@ -4362,7 +4368,7 @@ namespace
                     if (d.dto.stableId.rfind("phys:", 0) == 0)
                     {
                         std::string_view const physKey = std::string_view(d.dto.stableId).substr(5);
-                        if (!physKey.empty() && asciiEqualsIgnoreCase(mon.localDisplayKey, physKey))
+                        if (!physKey.empty() && asciiKeyMatches(mon.localDisplayKey, physKey))
                         {
                             return d.key;
                         }
@@ -4373,7 +4379,7 @@ namespace
                         if (colonPos != std::string::npos && colonPos + 1 < d.dto.stableId.size())
                         {
                             std::string_view const afterColon = std::string_view(d.dto.stableId).substr(colonPos + 1);
-                            if (!afterColon.empty() && asciiEqualsIgnoreCase(mon.localDisplayKey, afterColon))
+                            if (!afterColon.empty() && asciiKeyMatches(mon.localDisplayKey, afterColon))
                             {
                                 return d.key;
                             }

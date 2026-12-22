@@ -1178,6 +1178,59 @@ void TestPhysicalDisplaySlotRefreshRatePropagation()
     assert(adapted->displays[4].hz == 0u);
 }
 
+void TestOffHostSmartMonitorBrightnessAllowed()
+{
+    constexpr uint64_t kSession = 9901u;
+    DisplayBridge bridge;
+    Wave1MockBackend backend;
+
+    DisplayDto smartOffHost{};
+    smartOffHost.stableId = "smart-shared:KEY_SHARED";
+    smartOffHost.slotIndex = 0;
+    smartOffHost.name = "Mi Monitor (2)";
+    smartOffHost.online = true;
+    smartOffHost.off = true; // Soft-disconnected locally while active on peer host
+    smartOffHost.light = 48;
+    smartOffHost.detail.kind = "display";
+    smartOffHost.detail.smart = true;
+
+    DisplayDto ddcSoftOff{};
+    ddcSoftOff.stableId = "ddc-off:KEY_DDC";
+    ddcSoftOff.slotIndex = 1;
+    ddcSoftOff.name = "DDC Monitor";
+    ddcSoftOff.online = true;
+    ddcSoftOff.off = true;
+    ddcSoftOff.light = 50;
+    ddcSoftOff.detail.kind = "display";
+    ddcSoftOff.detail.smart = false;
+    ddcSoftOff.detail.ddc = true;
+
+    SnapshotBuildInput in{};
+    in.session = kSession;
+    in.displays = { smartOffHost, ddcSoftOff };
+    bridge.UpdateState(in);
+
+    const uint32_t gen = bridge.Generation();
+    const uint32_t smartKey = bridge.Displays()[0].key;
+    const uint32_t ddcKey = bridge.Displays()[1].key;
+
+    // Smart monitor off-host (online via BLE/ADB while local video is soft-off) MUST allow brightness
+    auto smartRes = bridge.HandleCommandJson(
+        MakeCmd(1, kSession, gen, smartKey, 101u, "light", 77u),
+        backend,
+        kSession);
+    assert(smartRes.status == "ok");
+    assert(smartRes.ack == 101u);
+
+    // Non-smart DDC monitor that is soft-off MUST still be denied
+    auto ddcRes = bridge.HandleCommandJson(
+        MakeCmd(1, kSession, gen, ddcKey, 102u, "light", 66u),
+        backend,
+        kSession);
+    assert(ddcRes.status == "denied");
+    assert(ddcRes.ack == 102u);
+}
+
 } // namespace
 
 int main()
@@ -1188,6 +1241,7 @@ int main()
     TestCatalogOverflowAndTrayToolsMapping();
     TestUnpairedPhysicalDisplaysAndRouting();
     TestPhysicalDisplaySlotRefreshRatePropagation();
-    std::printf("test_wave1_displays: all 6 suites passed\n");
+    TestOffHostSmartMonitorBrightnessAllowed();
+    std::printf("test_wave1_displays: all 7 suites passed\n");
     return 0;
 }

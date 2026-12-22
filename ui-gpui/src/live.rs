@@ -574,6 +574,13 @@ fn format_topo_subtitle(
             .iter()
             .copied()
             .find(|p| p.active)
+            .or_else(|| {
+                wired.iter().copied().find(|p| {
+                    topo.hosts
+                        .iter()
+                        .any(|h| h.local && h.id as i32 == p.host)
+                })
+            })
             .or_else(|| (wired.len() == 1).then(|| wired[0]));
         if let Some(p) = last
             && let Some(host) = topology::host_name_for(&topo.hosts, p.host)

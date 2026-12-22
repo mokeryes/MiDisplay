@@ -928,7 +928,7 @@ private:
                 if (target->dto.light < 0) return { "denied", reqId };
                 return { backend.SetBuiltinBrightness(static_cast<int>(cmd.value)) ? "ok" : "denied", reqId };
             }
-            if (!target->dto.online || target->dto.off)
+            if (!target->dto.online || (!target->dto.detail.smart && target->dto.off) || target->dto.slotIndex < 0)
             {
                 return { "denied", reqId };
             }

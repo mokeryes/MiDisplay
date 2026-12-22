@@ -358,6 +358,8 @@ impl Kit {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(self.sub)
                     .ml(ui(7.))
+                    .max_w(ui(88.))
+                    .truncate()
                     .flex_none()
             }));
         let info = col()
