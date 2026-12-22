@@ -118,6 +118,7 @@ final class PeerLinkController: ObservableObject {
     private var lastSmartPortClaimsSnapshot: [PeerSmartPortClaim] = []
     private var cachedLocalDisplayMetadata: [String: PeerDisplayDescriptor] = [:]
     private var lastReconciledTopologyRevision: UInt64 = 0
+    private var lastMergedPhysicalGroupId: String? = nil
     private var rttTracker = PeerRttTracker()
     private var lastClockDiagRefreshUptime: TimeInterval = 0
     private var lastWifiSnapshot: PeerWifiSnapshot?
@@ -611,6 +612,7 @@ final class PeerLinkController: ObservableObject {
         pairedPeer = nil
         peerTopology = nil
         matchedDdcMonitors = []
+        lastMergedPhysicalGroupId = nil
         connectionError = nil
         pendingTrustRequest = nil
         linkStatus = .unpaired
@@ -709,16 +711,19 @@ final class PeerLinkController: ObservableObject {
                 if let c = cached, c.boundsH > 0 { return c.boundsH }
                 return 1.0
             }()
-            let pixelW: Int = {
-                if display.width > 0 { return display.width }
-                if let c = cached, c.pixelWidth > 0 { return c.pixelWidth }
-                return Int(boundsW.rounded())
+            let pixelSize: (width: Int, height: Int) = {
+                if display.nativePixelWidth > 0 && display.nativePixelHeight > 0 {
+                    return (display.nativePixelWidth, display.nativePixelHeight)
+                }
+                if let c = cached, c.pixelWidth > 0 && c.pixelHeight > 0 {
+                    return (c.pixelWidth, c.pixelHeight)
+                }
+                let fallbackW = display.width > 0 ? display.width : Int(boundsW.rounded())
+                let fallbackH = display.height > 0 ? display.height : Int(boundsH.rounded())
+                return (fallbackW, fallbackH)
             }()
-            let pixelH: Int = {
-                if display.height > 0 { return display.height }
-                if let c = cached, c.pixelHeight > 0 { return c.pixelHeight }
-                return Int(boundsH.rounded())
-            }()
+            let pixelW = pixelSize.width
+            let pixelH = pixelSize.height
             let scale = boundsW > 0 ? max(1.0, (Double(pixelW) / boundsW * 100.0).rounded() / 100.0) : (cached?.scaleFactor ?? 1.0)
             let supportsDdc = ext.map { $0.backendKind == .ddc && $0.capabilities.supportsInputSwitch } ?? (cached?.supportsDdcInput ?? false)
             let anchoredCode = ext?.anchoredLocalInputCode ?? (cached?.anchoredVcp60 ?? 0)
@@ -921,8 +926,12 @@ final class PeerLinkController: ObservableObject {
 
     // MARK: - 物理显示器连接拓扑（PhysicalTopologyConfig）解析、变更与 0x11 同步
 
+    var lastMergedTopologyGroupId: String? {
+        lastMergedPhysicalGroupId
+    }
+
     func resolvedPhysicalTopology(activeLocalPhysicalCount: Int) -> ResolvedPhysicalTopology {
-        PhysicalTopologyEngine.resolve(
+        let resolved = PhysicalTopologyEngine.resolve(
             localTopology: localTopology,
             peerTopology: peerTopology,
             localHostId: identityStore.hostId,
@@ -934,10 +943,21 @@ final class PeerLinkController: ObservableObject {
             config: physicalTopology,
             activeLocalPhysicalCount: activeLocalPhysicalCount
         )
+        if lastMergedPhysicalGroupId != nil {
+            lastMergedPhysicalGroupId = PhysicalTopologyEngine.resolveUndoMergeGroupId(
+                lastMergedGroupId: lastMergedPhysicalGroupId,
+                in: resolved
+            )
+        }
+        return resolved
     }
 
     func commitPhysicalTopology(_ nextConfig: PhysicalTopologyConfig, broadcastToPeer: Bool = true) {
         physicalTopology = nextConfig
+        if let lastId = lastMergedPhysicalGroupId,
+           !nextConfig.mergedGroups.contains(where: { $0.groupId == lastId }) {
+            lastMergedPhysicalGroupId = nil
+        }
         identityStore.workspaceStore.savePhysicalTopology(nextConfig)
 
         let stamp = canonicalNowMs()
@@ -979,7 +999,29 @@ final class PeerLinkController: ObservableObject {
 
     func mergePhysicalTopologySuspect(suspectGroupId: UInt32, activeLocalPhysicalCount: Int) -> Bool {
         let resolved = resolvedPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
+        let previousConfig = physicalTopology
         guard let next = PhysicalTopologyEngine.mergeSuspectGroup(
+            suspectGroupId: suspectGroupId,
+            in: previousConfig,
+            resolved: resolved,
+            localHostId: identityStore.hostId,
+            nowMs: canonicalNowMs()
+        ) else {
+            return false
+        }
+        lastMergedPhysicalGroupId = PhysicalTopologyEngine.newlyMergedGroupId(
+            before: previousConfig,
+            after: next
+        )
+        commitPhysicalTopology(next)
+        return true
+    }
+
+    @discardableResult
+    func separatePhysicalTopologySuspect(suspectGroupId: UInt32, activeLocalPhysicalCount: Int = 0) -> Bool {
+        guard suspectGroupId > 0 else { return false }
+        let resolved = resolvedPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
+        guard let next = PhysicalTopologyEngine.separateSuspectGroup(
             suspectGroupId: suspectGroupId,
             in: physicalTopology,
             resolved: resolved,
@@ -994,22 +1036,28 @@ final class PeerLinkController: ObservableObject {
 
     func mergePhysicalTopologyMonitors(monitorKeyA: String, monitorKeyB: String, activeLocalPhysicalCount: Int) -> Bool {
         let resolved = resolvedPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
+        let previousConfig = physicalTopology
         guard let next = PhysicalTopologyEngine.mergeMonitors(
             monitorKeyA: monitorKeyA,
             monitorKeyB: monitorKeyB,
-            in: physicalTopology,
+            in: previousConfig,
             resolved: resolved,
             localHostId: identityStore.hostId,
             nowMs: canonicalNowMs()
         ) else {
             return false
         }
+        lastMergedPhysicalGroupId = PhysicalTopologyEngine.newlyMergedGroupId(
+            before: previousConfig,
+            after: next
+        )
         commitPhysicalTopology(next)
         return true
     }
 
     func splitPhysicalTopologyMonitor(monitorKey: String, activeLocalPhysicalCount: Int) -> Bool {
         let resolved = resolvedPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
+        let splitGroupId = resolved.monitors.first(where: { $0.stableKey == monitorKey })?.groupId
         guard let next = PhysicalTopologyEngine.splitGroup(
             monitorKey: monitorKey,
             in: physicalTopology,
@@ -1018,6 +1066,10 @@ final class PeerLinkController: ObservableObject {
             nowMs: canonicalNowMs()
         ) else {
             return false
+        }
+        if let lastId = lastMergedPhysicalGroupId,
+           splitGroupId == lastId || !next.mergedGroups.contains(where: { $0.groupId == lastId }) {
+            lastMergedPhysicalGroupId = nil
         }
         commitPhysicalTopology(next)
         return true
@@ -2450,6 +2502,10 @@ final class PeerLinkController: ObservableObject {
             if PhysicalTopologyConfig.shouldAccept(incoming: incomingTopo, over: physicalTopology) {
                 let prevTopo = physicalTopology
                 physicalTopology = incomingTopo
+                if let lastId = lastMergedPhysicalGroupId,
+                   !incomingTopo.mergedGroups.contains(where: { $0.groupId == lastId }) {
+                    lastMergedPhysicalGroupId = nil
+                }
                 identityStore.workspaceStore.savePhysicalTopology(incomingTopo)
                 physicalTopologyAccepted = true
                 if incomingTopo.revision >= lastReconciledTopologyRevision {
