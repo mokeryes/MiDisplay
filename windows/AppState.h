@@ -285,6 +285,7 @@ public:
     };
     PhysicalTopology::ResolvedPhysicalTopology BuildResolvedPhysicalTopology() const;
     std::optional<std::string> LastMergedTopologyGroupId() const { return m_lastMergedTopologyGroupId; }
+    void PruneStaleUndoMergeGroupId(PhysicalTopology::ResolvedPhysicalTopology const& resolved);
     bool HandlePhysicalTopologyMerge(
         uint32_t suspectGroupId,
         std::string const& monitorKeyA,

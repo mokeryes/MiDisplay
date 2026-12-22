@@ -4307,9 +4307,10 @@ namespace
             return allocated;
         }
 
-        TopologyStateDto BuildTopologyDto(AppState const& app)
+        TopologyStateDto BuildTopologyDto(AppState& app)
         {
             auto const resolved = app.BuildResolvedPhysicalTopology();
+            app.PruneStaleUndoMergeGroupId(resolved);
             auto const lastMergedGroupId = app.LastMergedTopologyGroupId();
             TopologyStateDto out{};
             out.suspectCount = resolved.suspectCount;

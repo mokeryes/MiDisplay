@@ -1438,8 +1438,13 @@ final class SystemDisplayManager {
             let nativePixelHeight: Int
             if isActive {
                 let mode = CGDisplayCopyDisplayMode(id)
-                let rawNativeW = mode?.pixelWidth ?? width
-                let rawNativeH = mode?.pixelHeight ?? height
+                var rawNativeW = mode?.pixelWidth ?? width
+                var rawNativeH = mode?.pixelHeight ?? height
+                if width > 0 && height > 0 && width != height
+                    && rawNativeW > 0 && rawNativeH > 0 && rawNativeW != rawNativeH
+                    && (width < height) != (rawNativeW < rawNativeH) {
+                    swap(&rawNativeW, &rawNativeH)
+                }
                 if rawNativeW > 0 && rawNativeH > 0 {
                     cachedNativePixelSizes[id] = (rawNativeW, rawNativeH)
                     nativePixelWidth = rawNativeW

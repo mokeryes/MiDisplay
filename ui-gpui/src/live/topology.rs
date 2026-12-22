@@ -826,6 +826,7 @@ impl Kit {
                         topology,
                         unified_k,
                         two_cols,
+                        card_w,
                         is_live,
                     ));
 
@@ -838,6 +839,7 @@ impl Kit {
                     topology,
                     unified_k,
                     two_cols,
+                    card_w,
                     is_live,
                 ));
             }
@@ -872,15 +874,22 @@ impl Kit {
         topology: &Topology,
         unified_k: f32,
         two_cols: bool,
+        card_w: f32,
         is_live: bool,
     ) -> Div {
+        let art_w = (if two_cols {
+            card_w * 0.16
+        } else {
+            card_w * 0.34
+        })
+        .clamp(88.0, 144.0);
         let mut grid = col().w_full().gap(ui(10.));
         if two_cols {
             for chunk in monitors.chunks(2) {
                 let mut line = row().w_full().items_stretch().gap(ui(10.));
                 for mon in chunk {
                     line = line.child(
-                        self.physical_monitor_card(mon, topology, unified_k, is_live)
+                        self.physical_monitor_card(mon, topology, unified_k, art_w, is_live)
                             .flex_1()
                             .min_w_0(),
                     );
@@ -893,7 +902,7 @@ impl Kit {
         } else {
             for mon in monitors {
                 grid = grid.child(
-                    self.physical_monitor_card(mon, topology, unified_k, is_live)
+                    self.physical_monitor_card(mon, topology, unified_k, art_w, is_live)
                         .w_full(),
                 );
             }
@@ -906,6 +915,7 @@ impl Kit {
         mon: &TopoMonitor,
         topology: &Topology,
         unified_k: f32,
+        art_w: f32,
         is_live: bool,
     ) -> Div {
         let mon_id = mon.id;
@@ -930,7 +940,7 @@ impl Kit {
                 .focus_visible(|s| s.border_color(self.sub))
                 .hover(|s| s.border_color(self.sub))
                 .active(|s| s.opacity(0.68))
-                .child(bold(display_name, 14.).text_color(self.ink).truncate())
+                .child(bold(display_name, 14.).text_color(self.ink).min_w_0().truncate())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |e, window, cx| {
                     cx.stop_propagation();
@@ -983,25 +993,27 @@ impl Kit {
             .child(txt("·", 12.))
             .child(txt(diag, 12.));
 
+        let art_scale = art_w / 144.0;
+        let art_h = 98.0 * art_scale;
         let art_col = match art {
             Some(layout) => col()
-                .w(ui(144.))
+                .w(ui(art_w))
                 .flex_none()
                 .items_center()
                 .justify_center()
                 .gap(ui(6.))
                 .child(
                     div()
-                        .w(ui(144.))
-                        .h(ui(98.))
+                        .w(ui(art_w))
+                        .h(ui(art_h))
                         .flex()
                         .items_center()
                         .justify_center()
                         .child(
                             div()
-                                .w(ui(layout.width))
-                                .h(ui(layout.height))
-                                .rounded(ui(layout.radius))
+                                .w(ui((layout.width * art_scale).max(6.0)))
+                                .h(ui((layout.height * art_scale).max(6.0)))
+                                .rounded(ui(layout.radius * art_scale))
                                 .border(ui(1.5))
                                 .border_color(rgb(0x19191b))
                                 .overflow_hidden()
@@ -1010,14 +1022,14 @@ impl Kit {
                 )
                 .child(txt(layout.caption, 11.).text_color(self.sub)),
             None => col()
-                .w(ui(144.))
+                .w(ui(art_w))
                 .flex_none()
                 .items_center()
                 .justify_center()
                 .child(
                     div()
-                        .w(ui(144.))
-                        .h(ui(98.))
+                        .w(ui(art_w))
+                        .h(ui(art_h))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1141,6 +1153,7 @@ fn menu_row(k: &Kit, id: &str, label: impl Into<SharedString>, action: Action) -
         .px(ui(10.))
         .rounded(ui(9.))
         .justify_start()
+        .focus_visible(|s| s.bg(k.pad))
         .hover(|s| s.bg(k.pad))
         .child(txt(label, 12.).font_weight(FontWeight::MEDIUM).truncate())
         .on_click(move |_, _, cx| {
