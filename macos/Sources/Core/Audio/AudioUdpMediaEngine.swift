@@ -1152,10 +1152,12 @@ public final class AudioUdpMediaEngine {
         guard !targets.isEmpty else { return 0 }
 
         var sentCount = 0
+        var dtxSentCount = 0
         var sentBytesTotal: UInt64 = 0
         for datagram in datagrams where datagram.count >= 40 {
             let seq = md_media_next_sequence()
             guard seq != 0 else { break }
+            let isDtx = ((datagram[4] >> 5) & 0x01) != 0
             // Hello uses the native short ID, while the capture runtime hashes a canonical UUID.
             var wire = datagram
             withUnsafeBytes(of: localHostShortId.bigEndian) { wire.replaceSubrange(8..<12, with: $0) }
@@ -1163,6 +1165,9 @@ public final class AudioUdpMediaEngine {
                 guard let sealed = media.process(wire, sequence: seq) else { continue }
                 if sendBytes(fd: fd, dualStackIPv6: dualStack, data: sealed, ip: sub.ip, port: sub.port) {
                     sentCount += 1
+                    if isDtx {
+                        dtxSentCount += 1
+                    }
                     sentBytesTotal &+= UInt64(datagram.count)
                 }
             }
@@ -1170,6 +1175,9 @@ public final class AudioUdpMediaEngine {
         if sentCount > 0 {
             lock.lock()
             packetsSent &+= UInt64(sentCount)
+            if dtxSentCount > 0 {
+                heartbeatsSent &+= UInt64(dtxSentCount)
+            }
             bytesSent &+= sentBytesTotal
             lock.unlock()
         }

@@ -46,19 +46,61 @@ public enum CoreAudioDirectedRendererError: AudioOSStatusError, Equatable, Custo
     }
 }
 
-/// 纯策略选择器：将多声道（如 HDMI 8ch LPCM）或非 LPCM 物理输出流安全协商为立体声 2ch LPCM。
+/// 纯策略选择器：将多声道（如 HDMI 8ch LPCM）、非紧缩/24-bit HDMI/DP 或非 LPCM 物理输出流安全协商为立体声 2ch LPCM。
 ///
-/// 实机诊断证实：部分 HDMI 2.1 / AppleDCP 外接显示器默认以 `8ch 24-bit 48kHz LPCM` 物理流格式上线，
-/// 导致 `coreaudiod` 启动 IO 时等待 10s 无法建立硬件时间线并返回 `OSStatus=0x73746F70 ('stop')`；
-/// 将其输出流 `kAudioStreamPropertyPhysicalFormat` 切换至 `2ch 48kHz LPCM` 后 AUHAL 可在 ~20ms 内稳定启动。
+/// 实机诊断证实：部分 HDMI 2.1 / AppleDCP 外接显示器默认以 `8ch 24-bit 48kHz LPCM` 或
+/// `2ch 24-bit 48kHz LPCM (flags=0x4 非紧缩)` 物理流格式上线，导致 `coreaudiod` 启动 IO 时等待 ~10s 无法建立
+/// 硬件时间线并返回 `OSStatus=0x73746F70 ('stop')`；启动前主动切换至 `2ch 16-bit 48kHz` 紧缩 LPCM 后可在 ~9ms 内稳定启动。
 public enum CoreAudioPhysicalFormatSelector {
+    public static func isHdmiOrDisplayPortTransport(_ transportType: UInt32) -> Bool {
+        transportType == kAudioDeviceTransportTypeHDMI
+            || transportType == kAudioDeviceTransportTypeDisplayPort
+    }
+
     public static func selectPreferredStereoPhysicalFormat(
         current: AudioStreamBasicDescription,
         available: [AudioStreamRangedDescription],
         targetSampleRate: Double = 48_000.0,
-        prefer16Bit: Bool = false
+        prefer16Bit: Bool = false,
+        transportType: UInt32 = 0,
+        preferPacked16BitForHdmiDp: Bool = false
     ) -> AudioStreamBasicDescription? {
-        if !prefer16Bit,
+        let isHdmiDp = preferPacked16BitForHdmiDp || isHdmiOrDisplayPortTransport(transportType)
+        let currentIsNonPackedOr24Bit = ((current.mFormatFlags & kAudioFormatFlagIsPacked) == 0)
+            || current.mBitsPerChannel == 24
+
+        let hasPacked16BitTarget: Bool = isHdmiDp && currentIsNonPackedOr24Bit && available.contains { ranged in
+            var candidate = ranged.mFormat
+            guard candidate.mFormatID == kAudioFormatLinearPCM,
+                  candidate.mChannelsPerFrame == 2,
+                  candidate.mBitsPerChannel == 16,
+                  (candidate.mFormatFlags & kAudioFormatFlagIsPacked) != 0 else {
+                return false
+            }
+            let minRate = ranged.mSampleRateRange.mMinimum
+            let maxRate = ranged.mSampleRateRange.mMaximum
+            let rangeCoversTarget = minRate > 0 && maxRate >= minRate
+                && targetSampleRate >= (minRate - 1.0)
+                && targetSampleRate <= (maxRate + 1.0)
+            let exactTarget = abs(candidate.mSampleRate - targetSampleRate) < 1.0
+            if candidate.mSampleRate <= 0 {
+                guard rangeCoversTarget else { return false }
+                candidate.mSampleRate = targetSampleRate
+            } else if !exactTarget {
+                guard rangeCoversTarget else { return false }
+                candidate.mSampleRate = targetSampleRate
+            }
+            let isSameAsCurrent = abs(candidate.mSampleRate - current.mSampleRate) < 1.0
+                && candidate.mFormatID == current.mFormatID
+                && candidate.mFormatFlags == current.mFormatFlags
+                && candidate.mChannelsPerFrame == current.mChannelsPerFrame
+                && candidate.mBitsPerChannel == current.mBitsPerChannel
+            return !isSameAsCurrent
+        }
+
+        let effectivePrefer16Bit = prefer16Bit || hasPacked16BitTarget
+
+        if !effectivePrefer16Bit,
            current.mFormatID == kAudioFormatLinearPCM,
            current.mChannelsPerFrame >= 1,
            current.mChannelsPerFrame <= 2 {
@@ -112,13 +154,16 @@ public enum CoreAudioPhysicalFormatSelector {
                 score += 100
             }
 
-            if prefer16Bit {
+            if effectivePrefer16Bit {
                 switch candidate.mBitsPerChannel {
                 case 16: score += 40
                 case 24: score += 30
                 case 20: score += 20
                 case 32: score += 10
                 default: break
+                }
+                if (candidate.mFormatFlags & kAudioFormatFlagIsPacked) != 0 {
+                    score += 20
                 }
             } else {
                 switch candidate.mBitsPerChannel {
@@ -185,7 +230,8 @@ private func renderDirectedOutputChunk(
     leftOut: UnsafeMutablePointer<Float>,
     rightOut: UnsafeMutablePointer<Float>?,
     interleavedOut: UnsafeMutablePointer<Float>?,
-    frameCount: Int
+    frameCount: Int,
+    hostTime: UInt64 = 0
 ) {
     guard frameCount > 0 else { return }
     let chunkCap = ctx.pointee.maxFramesPerChunk
@@ -222,7 +268,13 @@ private func renderDirectedOutputChunk(
         if useRustRender {
             // Strictly RT-safe pure-C path into Rust `md_audio_render_mix_f32`:
             // zero locks, zero heap allocations, zero Swift retain/release, zero ObjC/logs.
-            let res = rustRtRenderMixInterleavedF32(rustBox, outInterleavedLR: mixBuf, frameCount: UInt32(count))
+            let chunkHostTime: UInt64 = (offset == 0) ? hostTime : 0
+            let res = rustRtRenderMixInterleavedF32(
+                rustBox,
+                outInterleavedLR: mixBuf,
+                frameCount: UInt32(count),
+                hostTime: chunkHostTime
+            )
             if res.underrun_occurred != 0 {
                 hadAnySlotUnderrun = true
             }
@@ -339,16 +391,17 @@ private func directedOutputRenderCallback(
         return noErr
     }
 
+    let hostTime = inTimeStamp.pointee.mHostTime
     if buffers.count >= 2, let secondRaw = buffers[1].mData {
         let left = firstRaw.assumingMemoryBound(to: Float.self)
         let right = secondRaw.assumingMemoryBound(to: Float.self)
-        renderDirectedOutputChunk(ctx, leftOut: left, rightOut: right, interleavedOut: nil, frameCount: frameCount)
+        renderDirectedOutputChunk(ctx, leftOut: left, rightOut: right, interleavedOut: nil, frameCount: frameCount, hostTime: hostTime)
     } else if buffers[0].mNumberChannels >= 2 {
         let interleaved = firstRaw.assumingMemoryBound(to: Float.self)
-        renderDirectedOutputChunk(ctx, leftOut: interleaved, rightOut: nil, interleavedOut: interleaved, frameCount: frameCount)
+        renderDirectedOutputChunk(ctx, leftOut: interleaved, rightOut: nil, interleavedOut: interleaved, frameCount: frameCount, hostTime: hostTime)
     } else {
         let mono = firstRaw.assumingMemoryBound(to: Float.self)
-        renderDirectedOutputChunk(ctx, leftOut: mono, rightOut: nil, interleavedOut: nil, frameCount: frameCount)
+        renderDirectedOutputChunk(ctx, leftOut: mono, rightOut: nil, interleavedOut: nil, frameCount: frameCount, hostTime: hostTime)
     }
     return noErr
 }
@@ -386,6 +439,7 @@ public final class CoreAudioDirectedOutputSink {
     private var audioUnit: AudioComponentInstance?
     private var deviceListenerBlock: AudioObjectPropertyListenerBlock?
     private var registeredListenerAddresses: [AudioObjectPropertyAddress] = []
+    private var preferred16BitNegotiated: Bool = false
 
     private var _isRunning: Bool = false
     private var _isInvalidated: Bool = false
@@ -738,7 +792,8 @@ public final class CoreAudioDirectedOutputSink {
         left: UnsafeMutablePointer<Float>,
         right: UnsafeMutablePointer<Float>?,
         frameCount: Int,
-        outputChannels: Int? = nil
+        outputChannels: Int? = nil,
+        hostTime: UInt64 = 0
     ) {
         if let outputChannels {
             contextPtr.pointee.outputChannels = Int32(max(1, min(2, outputChannels)))
@@ -750,7 +805,8 @@ public final class CoreAudioDirectedOutputSink {
             leftOut: left,
             rightOut: right,
             interleavedOut: nil,
-            frameCount: frameCount
+            frameCount: frameCount,
+            hostTime: hostTime
         )
     }
 
@@ -778,7 +834,9 @@ public final class CoreAudioDirectedOutputSink {
             throw CoreAudioDirectedRendererError.deviceNotAvailable
         }
 
-        // 启动 AUHAL 前先协商多声道 HDMI/DP 外接屏物理输出流至 2ch 48kHz LPCM，规避 Apple Silicon HDMI 8ch 10s 'stop' 超时
+        // 启动 AUHAL 前先协商多声道 / HDMI/DP 24-bit 非紧缩外接屏物理输出流至 2ch 48kHz（HDMI/DP 优先 16-bit 紧缩）LPCM，
+        // 规避 Apple Silicon HDMI/DP 10s 'stop' 超时
+        preferred16BitNegotiated = false
         _ = negotiateStereoPhysicalFormatIfNeededLocked(prefer16Bit: false)
 
         let stopTimeoutStatus: OSStatus = 0x7374_6F70 // 'stop' (kAudioHardwareNotRunningError)
@@ -909,8 +967,16 @@ public final class CoreAudioDirectedOutputSink {
                 current: currentFmt,
                 available: available,
                 targetSampleRate: Self.sampleRate,
-                prefer16Bit: prefer16Bit
+                prefer16Bit: prefer16Bit,
+                transportType: transportType
             ) else {
+                if CoreAudioPhysicalFormatSelector.isHdmiOrDisplayPortTransport(transportType),
+                   currentFmt.mFormatID == kAudioFormatLinearPCM,
+                   currentFmt.mChannelsPerFrame == 2,
+                   currentFmt.mBitsPerChannel == 16,
+                   (currentFmt.mFormatFlags & kAudioFormatFlagIsPacked) != 0 {
+                    preferred16BitNegotiated = true
+                }
                 continue
             }
 
@@ -946,6 +1012,9 @@ public final class CoreAudioDirectedOutputSink {
                 }
             }
             usleep(30_000)
+            if appliedFmt.mBitsPerChannel == 16 || targetFmt.mBitsPerChannel == 16 {
+                preferred16BitNegotiated = true
+            }
             changedAny = true
             AudioDiagnosticsLog.info(
                 "negotiated output physical format deviceID=\(deviceId) uid=\(deviceUid) stream=\(streamId) \(currentFmt.mChannelsPerFrame)ch/\(currentFmt.mBitsPerChannel)bit/\(Int(currentFmt.mSampleRate))Hz -> \(appliedFmt.mChannelsPerFrame)ch/\(appliedFmt.mBitsPerChannel)bit/\(Int(appliedFmt.mSampleRate))Hz"
@@ -1203,37 +1272,57 @@ public final class CoreAudioDirectedOutputSink {
         _ = AudioOutputUnitStop(unit)
         _ = AudioUnitUninitialize(unit)
 
-        _ = negotiateStereoPhysicalFormatIfNeededLocked(prefer16Bit: false)
+        _ = negotiateStereoPhysicalFormatIfNeededLocked(prefer16Bit: preferred16BitNegotiated)
 
-        let newChannels = max(
-            1,
-            min(2, CoreAudioEndpointCatalogReader.readChannelCount(deviceId: deviceId, scope: kAudioObjectPropertyScopeOutput))
-        )
-        let newRate = CoreAudioEndpointCatalogReader.readNominalSampleRate(deviceId: deviceId)
+        let stopTimeoutStatus: OSStatus = 0x7374_6F70 // 'stop' (kAudioHardwareNotRunningError)
+        var didRetry16Bit = false
+        var newChannels = 2
+        var newRate = Self.sampleRate
 
-        do {
-            try applyInputStreamFormatLocked(unit: unit, channelCount: newChannels)
-            let initStatus = AudioUnitInitialize(unit)
-            guard initStatus == noErr else {
-                let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
-                AudioDiagnosticsLog.error("sink reconfig init failed deviceID=\(deviceId) uid=\(deviceUid) ch=\(newChannels) rate=\(Int(newRate)) elapsed=\(ms)ms status=\(AudioHalStatusFormatter.formatOSStatus(initStatus))")
-                handleDeviceInvalidatedLocked()
-                return
-            }
-            contextPtr.pointee.active = 1
-            OSMemoryBarrier()
-            let startStatus = AudioOutputUnitStart(unit)
-            guard startStatus == noErr else {
+        while true {
+            newChannels = max(
+                1,
+                min(2, CoreAudioEndpointCatalogReader.readChannelCount(deviceId: deviceId, scope: kAudioObjectPropertyScopeOutput))
+            )
+            newRate = CoreAudioEndpointCatalogReader.readNominalSampleRate(deviceId: deviceId)
+
+            do {
+                try applyInputStreamFormatLocked(unit: unit, channelCount: newChannels)
+                let initStatus = AudioUnitInitialize(unit)
+                guard initStatus == noErr else {
+                    let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
+                    AudioDiagnosticsLog.error("sink reconfig init failed deviceID=\(deviceId) uid=\(deviceUid) ch=\(newChannels) rate=\(Int(newRate)) elapsed=\(ms)ms status=\(AudioHalStatusFormatter.formatOSStatus(initStatus))")
+                    handleDeviceInvalidatedLocked()
+                    return
+                }
+                contextPtr.pointee.active = 1
+                OSMemoryBarrier()
+                let startStatus = AudioOutputUnitStart(unit)
+                if startStatus == noErr {
+                    break
+                }
+                contextPtr.pointee.active = 0
+                OSMemoryBarrier()
+                _ = AudioUnitUninitialize(unit)
+
+                if startStatus == stopTimeoutStatus,
+                   !didRetry16Bit,
+                   negotiateStereoPhysicalFormatIfNeededLocked(prefer16Bit: true) {
+                    didRetry16Bit = true
+                    AudioDiagnosticsLog.warn("sink reconfig hit 'stop' -> retrying once with negotiated 2ch 16-bit physical format deviceID=\(deviceId) uid=\(deviceUid)")
+                    continue
+                }
+
                 let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
                 AudioDiagnosticsLog.error("sink reconfig start failed deviceID=\(deviceId) uid=\(deviceUid) ch=\(newChannels) rate=\(Int(newRate)) elapsed=\(ms)ms status=\(AudioHalStatusFormatter.formatOSStatus(startStatus))")
                 handleDeviceInvalidatedLocked()
                 return
+            } catch {
+                let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
+                AudioDiagnosticsLog.error("sink reconfig failed deviceID=\(deviceId) uid=\(deviceUid) ch=\(newChannels) rate=\(Int(newRate)) elapsed=\(ms)ms err=\(AudioHalStatusFormatter.describeError(error))")
+                handleDeviceInvalidatedLocked()
+                return
             }
-        } catch {
-            let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
-            AudioDiagnosticsLog.error("sink reconfig failed deviceID=\(deviceId) uid=\(deviceUid) ch=\(newChannels) rate=\(Int(newRate)) elapsed=\(ms)ms err=\(AudioHalStatusFormatter.describeError(error))")
-            handleDeviceInvalidatedLocked()
-            return
         }
 
         let callback: ((Int, Double) -> Void)?
@@ -1349,10 +1438,11 @@ private func micCaptureInputCallback(
         return hostUs &- ctx.pointee.inputHwLatencyUs
     }()
 
+    let hostTime = inTimeStamp.pointee.mHostTime
     let written: Int
     if ch == 1 {
         if rustBox.pointee.enabled != 0 {
-            _ = rustRtPushCaptureInterleavedF32(rustBox, samples: src, frameCount: UInt32(frameCount))
+            _ = rustRtPushCaptureInterleavedF32(rustBox, samples: src, frameCount: UInt32(frameCount), hostTime: hostTime)
         }
         written = ring.write(from: src, frameCount: frameCount)
     } else {
@@ -1367,7 +1457,7 @@ private func micCaptureInputCallback(
             mono[f] = sum * invCh
         }
         if rustBox.pointee.enabled != 0 {
-            _ = rustRtPushCaptureInterleavedF32(rustBox, samples: mono, frameCount: UInt32(frameCount))
+            _ = rustRtPushCaptureInterleavedF32(rustBox, samples: mono, frameCount: UInt32(frameCount), hostTime: hostTime)
         }
         written = ring.write(from: mono, frameCount: frameCount)
     }

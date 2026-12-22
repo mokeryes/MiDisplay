@@ -656,6 +656,7 @@ public struct AudioTelemetryHeartbeatSnapshot: Equatable, Sendable {
     public let rxAuthDrops: UInt64
     public let rxUnknownPeerDrops: UInt64
     public let plcFrames: UInt64
+    public let lateDrops: UInt64
     public let jitterMs: Double
     public let captureCallbacks: UInt64
     public let captureNonZeroCallbacks: UInt64
@@ -688,7 +689,8 @@ public struct AudioTelemetryHeartbeatSnapshot: Equatable, Sendable {
         txMicPackets: UInt64 = 0,
         rxMicPackets: UInt64 = 0,
         micNonZeroFrames: UInt64 = 0,
-        micTotalFrames: UInt64 = 0
+        micTotalFrames: UInt64 = 0,
+        lateDrops: UInt64 = 0
     ) {
         self.mode = mode
         self.boundPort = boundPort
@@ -699,6 +701,7 @@ public struct AudioTelemetryHeartbeatSnapshot: Equatable, Sendable {
         self.rxAuthDrops = rxAuthDrops
         self.rxUnknownPeerDrops = rxUnknownPeerDrops
         self.plcFrames = plcFrames
+        self.lateDrops = lateDrops
         self.jitterMs = jitterMs
         self.captureCallbacks = captureCallbacks
         self.captureNonZeroCallbacks = captureNonZeroCallbacks
@@ -723,6 +726,7 @@ public enum AudioTelemetryHeartbeatFormatter {
         let deltaAuthDrop = counterDelta(current.rxAuthDrops, previous?.rxAuthDrops)
         let deltaUnknownDrop = counterDelta(current.rxUnknownPeerDrops, previous?.rxUnknownPeerDrops)
         let deltaMicFrames = counterDelta(current.micTotalFrames, previous?.micTotalFrames)
+        let deltaLateDrops = counterDelta(current.lateDrops, previous?.lateDrops)
 
         let isActive = current.activeSinkCount > 0
             || deltaTx > 0
@@ -731,11 +735,12 @@ public enum AudioTelemetryHeartbeatFormatter {
             || deltaAuthDrop > 0
             || deltaUnknownDrop > 0
             || deltaMicFrames > 0
+            || deltaLateDrops > 0
             || !current.isBypass
         guard isActive else { return nil }
 
         let jitterText = String(format: "%.2f", current.jitterMs.isFinite ? current.jitterMs : 0.0)
-        return "telemetry 30s: mode=\(current.mode) port=\(current.boundPort) sinks=\(current.activeSinkCount) txPkt=\(current.txPackets)(+\(deltaTx)) rxPkt=\(current.rxPackets)(+\(deltaRx)) dtx=\(current.txDtxHeartbeats) authDrop=\(current.rxAuthDrops) unknownDrop=\(current.rxUnknownPeerDrops) plc=\(current.plcFrames) jitterMs=\(jitterText) capNonZero=\(current.captureNonZeroCallbacks)/\(current.captureCallbacks) sinkUnderrun=\(current.sinkUnderruns) aec=\(current.aecActive) micTx=\(current.txMicPackets) micRx=\(current.rxMicPackets) micNonZero=\(current.micNonZeroFrames)/\(current.micTotalFrames)"
+        return "telemetry 30s: mode=\(current.mode) port=\(current.boundPort) sinks=\(current.activeSinkCount) txPkt=\(current.txPackets)(+\(deltaTx)) rxPkt=\(current.rxPackets)(+\(deltaRx)) dtx=\(current.txDtxHeartbeats) authDrop=\(current.rxAuthDrops) unknownDrop=\(current.rxUnknownPeerDrops) plc=\(current.plcFrames) jitterMs=\(jitterText) lateDrop=\(current.lateDrops) capNonZero=\(current.captureNonZeroCallbacks)/\(current.captureCallbacks) sinkUnderrun=\(current.sinkUnderruns) aec=\(current.aecActive) micTx=\(current.txMicPackets) micRx=\(current.rxMicPackets) micNonZero=\(current.micNonZeroFrames)/\(current.micTotalFrames)"
     }
 
     private static func counterDelta(_ current: UInt64, _ previous: UInt64?) -> UInt64 {

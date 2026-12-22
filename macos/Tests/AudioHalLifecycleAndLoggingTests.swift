@@ -668,8 +668,10 @@ func runAudioHalLifecycleAndLoggingTests() {
     testSameModelDualDisplayAudioDisambiguationAndSoftDisconnectSuppression()
     testHdmiMultiChannelPhysicalFormatStereoNegotiation()
     testProcessTapSuppressionPolicyAndTopologySignatureConsistency()
+    testHdmiDpProactivePacked16BitPhysicalFormatNegotiation()
+    testStereoLinearResamplerZeroAllocAccuracy()
 
-    print("✅ 全部 21 项 AudioHalLifecycleAndLoggingTests 单元测试通过")
+    print("✅ 全部 23 项 AudioHalLifecycleAndLoggingTests 单元测试通过")
 }
 
 private func testTelemetryHeartbeatSilentWhenIdleAndLogsDeltasWhenActive() {
@@ -1965,4 +1967,231 @@ private func testProcessTapSuppressionPolicyAndTopologySignatureConsistency() {
     halAssert(suppressWhenLocalSinkActive, "Healthy active local AUHAL sink on default output must suppress native direct output to avoid double playback")
 
     print("  ✓ [Fix 4 processTap 静音保护] 无本地活跃 sink 且无需抑制时 suppress=false，且与 AudioHalTopologySignature 严格联动")
+}
+
+private func testHdmiDpProactivePacked16BitPhysicalFormatNegotiation() {
+    func makeDesc(
+        sr: Double,
+        ch: UInt32,
+        bits: UInt32,
+        flags: UInt32
+    ) -> AudioStreamBasicDescription {
+        let bytesPerSample: UInt32 = (flags & kAudioFormatFlagIsPacked) != 0 ? (bits / 8) : 4
+        return AudioStreamBasicDescription(
+            mSampleRate: sr,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: flags,
+            mBytesPerPacket: bytesPerSample * ch,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: bytesPerSample * ch,
+            mChannelsPerFrame: ch,
+            mBitsPerChannel: bits,
+            mReserved: 0
+        )
+    }
+    func ranged(_ d: AudioStreamBasicDescription) -> AudioStreamRangedDescription {
+        AudioStreamRangedDescription(
+            mFormat: d,
+            mSampleRateRange: AudioValueRange(mMinimum: d.mSampleRate, mMaximum: d.mSampleRate)
+        )
+    }
+
+    let nonPackedFlags: UInt32 = kAudioFormatFlagIsSignedInteger // 0x4 (非紧缩 24-bit in 32-bit container)
+    let packedFlags: UInt32 = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked // 0xC
+
+    let miMonitorDefault24 = makeDesc(sr: 48_000, ch: 2, bits: 24, flags: nonPackedFlags)
+    let packed16 = makeDesc(sr: 48_000, ch: 2, bits: 16, flags: packedFlags)
+    let nonPacked16 = makeDesc(sr: 48_000, ch: 2, bits: 16, flags: nonPackedFlags)
+    let avail = [
+        ranged(miMonitorDefault24),
+        ranged(nonPacked16),
+        ranged(packed16),
+    ]
+
+    // 1. HDMI 2ch/24bit 非紧缩在 prefer16Bit=false（首次启动前）即主动协商至 2ch/16bit/48kHz 紧缩格式
+    let hdmiPick = CoreAudioPhysicalFormatSelector.selectPreferredStereoPhysicalFormat(
+        current: miMonitorDefault24,
+        available: avail,
+        targetSampleRate: 48_000.0,
+        prefer16Bit: false,
+        transportType: kAudioDeviceTransportTypeHDMI
+    )
+    halAssert(hdmiPick != nil, "HDMI 2ch/24bit non-packed must proactively negotiate to 16-bit packed")
+    halAssert(hdmiPick?.mChannelsPerFrame == 2, "HDMI pick must be 2ch")
+    halAssert(hdmiPick?.mBitsPerChannel == 16, "HDMI pick must be 16-bit")
+    halAssert(((hdmiPick?.mFormatFlags ?? 0) & kAudioFormatFlagIsPacked) != 0, "HDMI pick must be packed LPCM")
+    halAssert(abs((hdmiPick?.mSampleRate ?? 0) - 48_000.0) < 1.0, "HDMI pick must be 48kHz")
+
+    // 2. DisplayPort 2ch/24bit 非紧缩在 prefer16Bit=false 同样主动协商至 2ch/16bit/48kHz 紧缩格式
+    let dpPick = CoreAudioPhysicalFormatSelector.selectPreferredStereoPhysicalFormat(
+        current: miMonitorDefault24,
+        available: avail,
+        targetSampleRate: 48_000.0,
+        prefer16Bit: false,
+        transportType: kAudioDeviceTransportTypeDisplayPort
+    )
+    halAssert(dpPick != nil && dpPick?.mBitsPerChannel == 16 && ((dpPick?.mFormatFlags ?? 0) & kAudioFormatFlagIsPacked) != 0,
+              "DP 2ch/24bit non-packed must proactively negotiate to 16-bit packed")
+
+    // 3. 非 HDMI/DP（如内置扬声器）不受影响，保持 nil 零副作用
+    let builtInPick = CoreAudioPhysicalFormatSelector.selectPreferredStereoPhysicalFormat(
+        current: miMonitorDefault24,
+        available: avail,
+        targetSampleRate: 48_000.0,
+        prefer16Bit: false,
+        transportType: kAudioDeviceTransportTypeBuiltIn
+    )
+    halAssert(builtInPick == nil, "Built-in speaker 2ch/24bit must remain untouched when prefer16Bit=false")
+
+    // 4. HDMI 已处于 2ch/16bit/48kHz 紧缩格式时不再重复切换
+    let alreadyPacked16 = CoreAudioPhysicalFormatSelector.selectPreferredStereoPhysicalFormat(
+        current: packed16,
+        available: avail,
+        targetSampleRate: 48_000.0,
+        prefer16Bit: false,
+        transportType: kAudioDeviceTransportTypeHDMI
+    )
+    halAssert(alreadyPacked16 == nil, "Already-packed 2ch/16bit/48kHz HDMI stream must return nil")
+
+    // 5. 30s 遥测格式化包含 lateDrop 字段且增量唤醒
+    let hbPrev = AudioTelemetryHeartbeatSnapshot(
+        mode: "bypass", boundPort: 49530, activeSinkCount: 0,
+        txPackets: 0, rxPackets: 0, txDtxHeartbeats: 0, rxAuthDrops: 0, rxUnknownPeerDrops: 0,
+        plcFrames: 0, jitterMs: 0.0, captureCallbacks: 0, captureNonZeroCallbacks: 0,
+        sinkUnderruns: 0, aecActive: false, lateDrops: 0
+    )
+    let hbWithLate = AudioTelemetryHeartbeatSnapshot(
+        mode: "bypass", boundPort: 49530, activeSinkCount: 0,
+        txPackets: 0, rxPackets: 0, txDtxHeartbeats: 0, rxAuthDrops: 0, rxUnknownPeerDrops: 0,
+        plcFrames: 3, jitterMs: 2.5, captureCallbacks: 0, captureNonZeroCallbacks: 0,
+        sinkUnderruns: 0, aecActive: false, lateDrops: 5
+    )
+    let formatted = AudioTelemetryHeartbeatFormatter.format(current: hbWithLate, previous: hbPrev)
+    halAssert(formatted != nil && formatted!.contains("lateDrop=5"), "Heartbeat must include lateDrop=5: \(formatted ?? "nil")")
+
+    print("  ✓ [HDMI/DP 16-bit 主动协商] 2ch/24bit 非紧缩启动前即切至 2ch/16bit/48kHz 紧缩，内置扬声器零副作用")
+}
+
+private func testStereoLinearResamplerZeroAllocAccuracy() {
+    // 1. 44.1 kHz -> 48 kHz 流式分块重采样（100 块 * 441 帧 = 1.0 秒）
+    do {
+        var resampler = StereoLinearResampler(inputSampleRate: 44_100.0, outputSampleRate: 48_000.0)
+        halAssert(!resampler.isPassthrough, "44.1k -> 48k must not be passthrough")
+
+        let chunkInFrames = 441
+        let numChunks = 100
+        let freqL = 440.0
+        let freqR = 1_000.0
+        var inBuf = [Float](repeating: 0.0, count: chunkInFrames * 2)
+        var outBuf = [Float](repeating: 0.0, count: 1024 * 2)
+        var allOutL: [Float] = []
+        var allOutR: [Float] = []
+        allOutL.reserveCapacity(48_100)
+        allOutR.reserveCapacity(48_100)
+
+        for c in 0..<numChunks {
+            let baseIdx = c * chunkInFrames
+            for f in 0..<chunkInFrames {
+                let t = Double(baseIdx + f) / 44_100.0
+                inBuf[f * 2] = Float(sin(2.0 * Double.pi * freqL * t))
+                inBuf[f * 2 + 1] = Float(cos(2.0 * Double.pi * freqR * t))
+            }
+            let produced = inBuf.withUnsafeBufferPointer { iPtr in
+                outBuf.withUnsafeMutableBufferPointer { oPtr in
+                    resampler.process(
+                        input: iPtr.baseAddress!,
+                        inputFrameCount: chunkInFrames,
+                        output: oPtr.baseAddress!,
+                        outputCapacityFrames: 1024
+                    )
+                }
+            }
+            for f in 0..<produced {
+                allOutL.append(outBuf[f * 2])
+                allOutR.append(outBuf[f * 2 + 1])
+            }
+        }
+
+        halAssert(abs(allOutL.count - 48_000) <= 2, "44.1k->48k 1s output frames expected ~48000, got \(allOutL.count)")
+        var maxErrL: Float = 0.0
+        var maxErrR: Float = 0.0
+        for f in 10..<(allOutL.count - 10) {
+            let t = Double(f) / 48_000.0
+            let expectedL = Float(sin(2.0 * Double.pi * freqL * t))
+            let expectedR = Float(cos(2.0 * Double.pi * freqR * t))
+            maxErrL = max(maxErrL, fabsf(allOutL[f] - expectedL))
+            maxErrR = max(maxErrR, fabsf(allOutR[f] - expectedR))
+        }
+        halAssert(maxErrL < 0.005, "44.1k->48k L-ch 440Hz waveform error too high: \(maxErrL)")
+        halAssert(maxErrR < 0.015, "44.1k->48k R-ch 1kHz waveform error too high: \(maxErrR)")
+    }
+
+    // 2. 96 kHz -> 48 kHz 流式分块降采样（100 块 * 960 帧 = 1.0 秒）
+    do {
+        var resampler = StereoLinearResampler(inputSampleRate: 96_000.0, outputSampleRate: 48_000.0)
+        halAssert(!resampler.isPassthrough, "96k -> 48k must not be passthrough")
+
+        let chunkInFrames = 960
+        let numChunks = 100
+        let freqL = 500.0
+        let freqR = 1_200.0
+        var inBuf = [Float](repeating: 0.0, count: chunkInFrames * 2)
+        var outBuf = [Float](repeating: 0.0, count: 1024 * 2)
+        var allOutL: [Float] = []
+        var allOutR: [Float] = []
+        allOutL.reserveCapacity(48_100)
+        allOutR.reserveCapacity(48_100)
+
+        for c in 0..<numChunks {
+            let baseIdx = c * chunkInFrames
+            for f in 0..<chunkInFrames {
+                let t = Double(baseIdx + f) / 96_000.0
+                inBuf[f * 2] = Float(sin(2.0 * Double.pi * freqL * t))
+                inBuf[f * 2 + 1] = Float(cos(2.0 * Double.pi * freqR * t))
+            }
+            let produced = inBuf.withUnsafeBufferPointer { iPtr in
+                outBuf.withUnsafeMutableBufferPointer { oPtr in
+                    resampler.process(
+                        input: iPtr.baseAddress!,
+                        inputFrameCount: chunkInFrames,
+                        output: oPtr.baseAddress!,
+                        outputCapacityFrames: 1024
+                    )
+                }
+            }
+            for f in 0..<produced {
+                allOutL.append(outBuf[f * 2])
+                allOutR.append(outBuf[f * 2 + 1])
+            }
+        }
+
+        halAssert(allOutL.count == 48_000, "96k->48k 1s output frames expected exact 48000, got \(allOutL.count)")
+        var maxErrL: Float = 0.0
+        var maxErrR: Float = 0.0
+        for f in 0..<allOutL.count {
+            let t = Double(f) / 48_000.0
+            let expectedL = Float(sin(2.0 * Double.pi * freqL * t))
+            let expectedR = Float(cos(2.0 * Double.pi * freqR * t))
+            maxErrL = max(maxErrL, fabsf(allOutL[f] - expectedL))
+            maxErrR = max(maxErrR, fabsf(allOutR[f] - expectedR))
+        }
+        halAssert(maxErrL < 1e-4, "96k->48k L-ch waveform error too high: \(maxErrL)")
+        halAssert(maxErrR < 1e-4, "96k->48k R-ch waveform error too high: \(maxErrR)")
+    }
+
+    // 3. 48 kHz -> 48 kHz 零拷贝直通判定
+    do {
+        var passthrough = StereoLinearResampler(inputSampleRate: 48_000.0, outputSampleRate: 48_000.0)
+        halAssert(passthrough.isPassthrough, "48k -> 48k must report isPassthrough=true")
+        let input: [Float] = [0.25, -0.5, 0.75, -0.125]
+        var output = [Float](repeating: 0.0, count: 4)
+        let n = input.withUnsafeBufferPointer { iPtr in
+            output.withUnsafeMutableBufferPointer { oPtr in
+                passthrough.process(input: iPtr.baseAddress!, inputFrameCount: 2, output: oPtr.baseAddress!, outputCapacityFrames: 2)
+            }
+        }
+        halAssert(n == 2 && output == input, "48k passthrough must preserve exact samples")
+    }
+
+    print("  ✓ [StereoLinearResampler] 44.1kHz/96kHz -> 48kHz 零分配流式重采样帧数与波形精度验证通过")
 }
