@@ -204,7 +204,8 @@ public struct LocalAudioEndpointSnapshot: Equatable, Sendable {
     public func toEndpointDescriptors(
         hostId: String,
         hostShortName: String,
-        linkedDisplayKey: String? = nil
+        linkedDisplayKey: String? = nil,
+        physicalDisplayKey: String? = nil
     ) -> (mic: AudioEndpointDescriptor?, output: AudioEndpointDescriptor?) {
         guard !isFilteredFromStandardCatalog else { return (nil, nil) }
 
@@ -218,6 +219,7 @@ public struct LocalAudioEndpointSnapshot: Equatable, Sendable {
                 kind: kind,
                 gainMode: .pureSoftwareDigital,
                 linkedDisplayKey: nil,
+                physicalDisplayKey: nil,
                 isOnline: true,
                 isSuspendedByDisconnect: false
             )
@@ -233,6 +235,7 @@ public struct LocalAudioEndpointSnapshot: Equatable, Sendable {
                 kind: kind,
                 gainMode: recommendedOutputGainMode,
                 linkedDisplayKey: kind == .displaySpeaker ? linkedDisplayKey : nil,
+                physicalDisplayKey: kind == .displaySpeaker ? physicalDisplayKey : nil,
                 isOnline: true,
                 isSuspendedByDisconnect: false
             )
@@ -1981,6 +1984,8 @@ public struct SmartDisplayAudioCandidate: Equatable, Sendable {
     /// `true` = HDMI 下游链路，`false` = DisplayPort 下游链路，`nil` = 未知
     public let linkedTransportIsHdmi: Bool?
     public let isAutoSoftDisconnected: Bool
+    /// 包含 Off-Host 自动软断连与用户/拓扑手动软断开两种状态。
+    public let isSoftDisconnected: Bool
     public let online: Bool
     public let hasKnownVolume: Bool
 
@@ -1995,6 +2000,7 @@ public struct SmartDisplayAudioCandidate: Equatable, Sendable {
         linkedManufactureYear: Int? = nil,
         linkedTransportIsHdmi: Bool? = nil,
         isAutoSoftDisconnected: Bool = false,
+        isSoftDisconnected: Bool? = nil,
         online: Bool,
         hasKnownVolume: Bool = true
     ) {
@@ -2008,8 +2014,50 @@ public struct SmartDisplayAudioCandidate: Equatable, Sendable {
         self.linkedManufactureYear = linkedManufactureYear
         self.linkedTransportIsHdmi = linkedTransportIsHdmi
         self.isAutoSoftDisconnected = isAutoSoftDisconnected
+        self.isSoftDisconnected = isSoftDisconnected ?? isAutoSoftDisconnected
         self.online = online
         self.hasKnownVolume = hasKnownVolume
+    }
+}
+
+public struct SystemDisplayAudioCandidate: Equatable, Sendable {
+    public let stableSettingsKey: String
+    public let displayId: UInt32
+    public let name: String
+    public let vendorId: UInt32
+    public let modelId: UInt32
+    public let manufactureWeek: Int?
+    public let manufactureYear: Int?
+    /// `true` = HDMI 下游链路，`false` = DisplayPort 下游链路，`nil` = 未知
+    public let transportIsHdmi: Bool?
+    public let isActive: Bool
+    public let isOnline: Bool
+    public let isPhysicalExternal: Bool
+
+    public init(
+        stableSettingsKey: String,
+        displayId: UInt32,
+        name: String,
+        vendorId: UInt32 = 0,
+        modelId: UInt32 = 0,
+        manufactureWeek: Int? = nil,
+        manufactureYear: Int? = nil,
+        transportIsHdmi: Bool? = nil,
+        isActive: Bool = true,
+        isOnline: Bool = true,
+        isPhysicalExternal: Bool = true
+    ) {
+        self.stableSettingsKey = stableSettingsKey
+        self.displayId = displayId
+        self.name = name
+        self.vendorId = vendorId
+        self.modelId = modelId
+        self.manufactureWeek = manufactureWeek
+        self.manufactureYear = manufactureYear
+        self.transportIsHdmi = transportIsHdmi
+        self.isActive = isActive
+        self.isOnline = isOnline
+        self.isPhysicalExternal = isPhysicalExternal
     }
 }
 
@@ -2150,16 +2198,16 @@ public enum DisplayAudioControllerMatcher {
         return a == b || a.contains(b) || b.contains(a)
     }
 
-    /// 检测某 CoreAudio 外接显示器音频端点是否精确归属于一台已 Off-Host 自动软断连的智能显示器。
+    /// 检测某 CoreAudio 外接显示器音频端点是否精确归属于一台已软断连（自动或手动）的智能显示器。
     /// 用于同型号多屏场景（例如 1 台 DP 竖屏已切至 Windows 软断连 + 1 台 HDMI 横屏在线）：
-    /// 防止软断连屏的残留 CoreAudio 端点被张冠李戴绑定到另一台在线同型号显示器，或作为幽灵设备暴露给用户。
+    /// 防止软断连屏的残留 CoreAudio 端点被张冠李戴绑定到另一台在线同型号显示器。
     public static func matchSoftDisconnectedSmartDisplay(
         for endpoint: LocalAudioEndpointSnapshot,
         candidates allCandidates: [SmartDisplayAudioCandidate],
         excluding usedIds: Set<UUID> = []
     ) -> SmartDisplayAudioCandidate? {
         let softDisconnected = allCandidates.filter {
-            !usedIds.contains($0.id) && $0.linkedDisplayId != nil && $0.isAutoSoftDisconnected
+            !usedIds.contains($0.id) && $0.linkedDisplayId != nil && $0.isSoftDisconnected
         }
         guard !softDisconnected.isEmpty else { return nil }
 
@@ -2211,7 +2259,7 @@ public enum DisplayAudioControllerMatcher {
 
         // 2. 若所有在线活跃智能屏均与该端点存在明确硬件冲突（或已全部被占用），且某软断连屏 EDID 命中且无冲突，也归属该软断连屏
         let activeUnbound = allCandidates.filter {
-            !usedIds.contains($0.id) && $0.linkedDisplayId != nil && !$0.isAutoSoftDisconnected
+            !usedIds.contains($0.id) && $0.linkedDisplayId != nil && !$0.isSoftDisconnected
         }
         let hasCompatibleActive = activeUnbound.contains { cand in
             edidMatchesDeviceUid(
@@ -2256,12 +2304,12 @@ public enum DisplayAudioControllerMatcher {
             return nil
         }
 
-        // Hard filter: strictly physically attached to this Mac, not auto-soft-disconnected, not already bound,
+        // Hard filter: strictly physically attached to this Mac, not soft-disconnected, not already bound,
         // and no explicit EDID date or HDMI/DP transport conflict.
         let candidates = allCandidates.filter {
             !usedIds.contains($0.id)
                 && $0.linkedDisplayId != nil
-                && !$0.isAutoSoftDisconnected
+                && !$0.isSoftDisconnected
                 && !hasExplicitHardwareConflict(
                     endpoint: endpoint,
                     week: $0.linkedManufactureWeek,
@@ -2379,5 +2427,96 @@ public enum DisplayAudioControllerMatcher {
         }
 
         return nil
+    }
+
+    /// 匹配本机缓存的全部外接物理显示器（包含 `isActive == false / isOnline == false` 的未配对或非智能软断开屏）：
+    /// 按 EDID 厂商/型号 + 生产周/年（`WWYY`）+ HDMI/DP 链路族精确匹配出对应 `stableSettingsKey`。
+    public static func matchSystemDisplay(
+        for endpoint: LocalAudioEndpointSnapshot,
+        candidates allCandidates: [SystemDisplayAudioCandidate],
+        excluding usedKeys: Set<String> = []
+    ) -> SystemDisplayAudioCandidate? {
+        let candidates = allCandidates.filter { cand in
+            cand.isPhysicalExternal
+                && !cand.stableSettingsKey.isEmpty
+                && !usedKeys.contains(cand.stableSettingsKey)
+                && !hasExplicitHardwareConflict(
+                    endpoint: endpoint,
+                    week: cand.manufactureWeek,
+                    year: cand.manufactureYear,
+                    transportIsHdmi: cand.transportIsHdmi
+                )
+        }
+        guard !candidates.isEmpty else { return nil }
+
+        let edidOrNameMatches = candidates
+            .filter { cand in
+                edidMatchesDeviceUid(
+                    vendorId: cand.vendorId,
+                    modelId: cand.modelId,
+                    deviceUid: endpoint.deviceUid
+                ) || namesMatch(endpoint.name, cand.name)
+            }
+            .sorted { a, b in
+                let sa = hardwareSpecificityScore(
+                    endpoint: endpoint,
+                    vendorId: a.vendorId,
+                    modelId: a.modelId,
+                    week: a.manufactureWeek,
+                    year: a.manufactureYear,
+                    transportIsHdmi: a.transportIsHdmi
+                )
+                let sb = hardwareSpecificityScore(
+                    endpoint: endpoint,
+                    vendorId: b.vendorId,
+                    modelId: b.modelId,
+                    week: b.manufactureWeek,
+                    year: b.manufactureYear,
+                    transportIsHdmi: b.transportIsHdmi
+                )
+                if sa != sb { return sa > sb }
+                if a.isActive != b.isActive { return a.isActive }
+                if a.isOnline != b.isOnline { return a.isOnline }
+                return a.stableSettingsKey < b.stableSettingsKey
+            }
+        if let best = edidOrNameMatches.first {
+            return best
+        }
+
+        if candidates.count == 1 && (endpoint.outputKind == .displaySpeaker || endpoint.transport.isExternalDisplayAudio) {
+            return candidates[0]
+        }
+
+        return nil
+    }
+
+    static func matchSystemDisplay(
+        for endpoint: LocalAudioEndpointSnapshot,
+        systemDisplays: [SystemDisplayInfo],
+        excluding usedKeys: Set<String> = []
+    ) -> SystemDisplayInfo? {
+        let candidates: [SystemDisplayAudioCandidate] = systemDisplays.map { disp in
+            SystemDisplayAudioCandidate(
+                stableSettingsKey: disp.stableSettingsKey,
+                displayId: disp.id,
+                name: disp.name,
+                vendorId: disp.vendorId,
+                modelId: disp.modelId,
+                manufactureWeek: disp.manufactureWeek,
+                manufactureYear: disp.manufactureYear,
+                transportIsHdmi: disp.transportFamily.map { $0 == .hdmi },
+                isActive: disp.isActive,
+                isOnline: disp.isOnline,
+                isPhysicalExternal: disp.isPhysicalExternal
+            )
+        }
+        guard let matched = matchSystemDisplay(
+            for: endpoint,
+            candidates: candidates,
+            excluding: usedKeys
+        ) else {
+            return nil
+        }
+        return systemDisplays.first(where: { $0.stableSettingsKey == matched.stableSettingsKey })
     }
 }

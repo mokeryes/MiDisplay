@@ -1712,4 +1712,261 @@ enum PhysicalTopologyEngine {
             return true
         }
     }
+
+    // MARK: - Anti-Headless Activation Decision & Atomic Rollback Helpers (Pure Core)
+
+    /// 结合真实硬件切源结果与单屏防全黑保护判定最终 `activatePort` 结果：
+    /// - 若已成功下发真实硬件切源（Tier 1 BLE/ADB 或 Tier 2 DDC/Relay）：即使 OS 软断开被防全黑跳过，仍视为 `.applied` 不回滚；
+    /// - 若无硬件切源且本机发起的 OS 软断开命中防全黑保护：返回 `.protected`，触发回滚；
+    /// - 其余情况（含对端发起且无硬件切源仅靠 OS 软断开的降级场景）：返回 `.applied`。
+    static func evaluateActivationOutcome(
+        hardwareSwitched: Bool,
+        blockedByAntiHeadless: Bool,
+        isLocalInitiated: Bool
+    ) -> PhysicalTopologyActivateOutcome {
+        if hardwareSwitched {
+            return .applied
+        }
+        if blockedByAntiHeadless && isLocalInitiated {
+            return .protected
+        }
+        return .applied
+    }
+
+    /// 若新 `activePortId` 已提交后命中防全黑保护，构造以递增 revision 回滚到 `previous` 内容的新配置，
+    /// 保证 LWW 严格胜出已发出的失败 revision 且 `lastReconciledTopologyRevision` 推进后不产生 `0x11` 乒乓循环。
+    static func rollbackFailedActivation(
+        previous: PhysicalTopologyConfig,
+        failed: PhysicalTopologyConfig,
+        localHostId: String,
+        nowMs: Int64
+    ) -> PhysicalTopologyConfig {
+        let baseRev = max(previous.revision, failed.revision)
+        let baseTs = max(previous.updatedAtMs, failed.updatedAtMs)
+        return PhysicalTopologyConfig(
+            revision: baseRev &+ 1,
+            updatedAtMs: max(nowMs, baseTs + 1),
+            originHostId: localHostId,
+            mergedGroups: previous.mergedGroups,
+            standaloneOverrides: previous.standaloneOverrides,
+            splitPairs: previous.splitPairs
+        )
+    }
+}
+
+// MARK: - Hardware Input Source Mapper for Physical Topology Ports (Pure Core)
+
+enum PhysicalTopologyHardwareSwitchMapper {
+    /// 将物理拓扑端口（`kind` + `label`）映射为智能显示器 `InputSource`（Tier 1 BLE/ADB）。
+    static func resolveSmartInputSource(
+        portKind: String,
+        label: String,
+        supportedSourceIds: Set<Int>? = nil,
+        localPortSourceId: Int? = nil,
+        peerPortSourceIds: [Int] = [],
+        targetIsLocal: Bool = false
+    ) -> InputSource? {
+        let normalizedKind = PhysicalPortEntry.normalizeKind(portKind)
+        let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let compactLabel = trimmedLabel
+            .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: "_", with: "")
+
+        func isSupported(_ source: InputSource) -> Bool {
+            guard let supportedSourceIds, !supportedSourceIds.isEmpty else {
+                return true
+            }
+            return supportedSourceIds.contains(source.sourceId)
+        }
+
+        // 1. Explicit numbered / typed label takes top priority
+        if compactLabel.contains("hdmi2") || (normalizedKind == "hdmi" && trimmedLabel.contains("2")) {
+            return isSupported(.hdmi2) ? .hdmi2 : nil
+        }
+        if compactLabel.contains("hdmi1") || (normalizedKind == "hdmi" && trimmedLabel.contains("1")) {
+            return isSupported(.hdmi1) ? .hdmi1 : nil
+        }
+        if compactLabel.contains("usbc") || compactLabel.contains("typec") || normalizedKind == "usbc" {
+            if isSupported(.usbc) { return .usbc }
+            return nil
+        }
+        if compactLabel.contains("dp") || compactLabel.contains("displayport") || normalizedKind == "dp" {
+            return isSupported(.dp) ? .dp : nil
+        }
+
+        // 2. Generic HDMI label without explicit 1/2: leverage learned host port hints before defaulting to HDMI 1
+        if compactLabel.contains("hdmi") || normalizedKind == "hdmi" {
+            if targetIsLocal,
+               let localId = localPortSourceId,
+               let localSrc = InputSource.from(sourceId: localId),
+               (localSrc == .hdmi1 || localSrc == .hdmi2),
+               isSupported(localSrc) {
+                return localSrc
+            }
+            if !targetIsLocal {
+                if let peerHdmi = peerPortSourceIds
+                    .compactMap({ InputSource.from(sourceId: $0) })
+                    .first(where: { ($0 == .hdmi1 || $0 == .hdmi2) && isSupported($0) }) {
+                    return peerHdmi
+                }
+                if localPortSourceId == InputSource.hdmi1.sourceId && isSupported(.hdmi2) {
+                    return .hdmi2
+                }
+                if localPortSourceId == InputSource.hdmi2.sourceId && isSupported(.hdmi1) {
+                    return .hdmi1
+                }
+            }
+            if isSupported(.hdmi1) { return .hdmi1 }
+            if isSupported(.hdmi2) { return .hdmi2 }
+        }
+        return nil
+    }
+
+    /// 将物理拓扑端口（`kind` + `label`）映射为 DDC/CI `DdcInputPortSpec`（Tier 2 VCP 0x60 / 自定义选项）。
+    static func resolveDdcInputSpec(
+        portKind: String,
+        label: String,
+        availableOptions: [DdcInputSourceOption] = [],
+        targetIsLocal: Bool = false,
+        anchoredLocalCode: UInt16? = nil,
+        peerAnchoredCode: UInt16? = nil
+    ) -> DdcInputPortSpec? {
+        let normalizedKind = PhysicalPortEntry.normalizeKind(portKind)
+        let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let compactLabel = trimmedLabel
+            .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: "_", with: "")
+
+        func compact(_ text: String) -> String {
+            text.trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+                .replacingOccurrences(of: " ", with: "")
+                .replacingOccurrences(of: "-", with: "")
+                .replacingOccurrences(of: "_", with: "")
+        }
+
+        func optionMatchesKind(_ opt: DdcInputSourceOption, kind: String) -> Bool {
+            let optCompact = compact(opt.label)
+            switch kind {
+            case "hdmi":
+                return optCompact.contains("hdmi")
+                    || (opt.spec.isStandardInputVcp && (opt.code == 0x11 || opt.code == 0x12 || opt.code == 0x13))
+            case "dp":
+                return optCompact.contains("dp") || optCompact.contains("displayport")
+                    || (opt.spec.isStandardInputVcp && (opt.code == 0x0F || opt.code == 0x10))
+            case "usbc":
+                return optCompact.contains("usbc") || optCompact.contains("typec")
+                    || (opt.spec.isStandardInputVcp && (opt.code == 0x1B || opt.code == 0x19 || opt.code == 0x1A || opt.code == 0xD0))
+            default:
+                return false
+            }
+        }
+
+        func specMatchesKind(_ code: UInt16, kind: String) -> Bool {
+            switch kind {
+            case "hdmi": return code == 0x11 || code == 0x12 || code == 0x13
+            case "dp": return code == 0x0F || code == 0x10
+            case "usbc": return code == 0x1B || code == 0x19 || code == 0x1A || code == 0xD0
+            default: return true
+            }
+        }
+
+        let explicitIndex: Int? = {
+            if compactLabel.contains("hdmi2") || compactLabel.contains("dp2") || compactLabel.contains("usbc2") {
+                return 2
+            }
+            if compactLabel.contains("hdmi1") || compactLabel.contains("dp1") || compactLabel.contains("usbc1") {
+                return 1
+            }
+            if compactLabel.contains("hdmi3") { return 3 }
+            return nil
+        }()
+
+        // 1. Exact label match in available DDC options (respects custom / 16-bit / LG 0xF4 ports)
+        if !compactLabel.isEmpty,
+           let exact = availableOptions.first(where: { compact($0.label) == compactLabel }) {
+            return exact.spec
+        }
+
+        // 2. Anchor code priority when no explicit conflicting index is requested
+        if explicitIndex == nil {
+            if targetIsLocal, let anchored = anchoredLocalCode, anchored != 0 {
+                if let opt = availableOptions.first(where: { $0.code == anchored }) {
+                    if normalizedKind == "other" || optionMatchesKind(opt, kind: normalizedKind) {
+                        return opt.spec
+                    }
+                } else if normalizedKind == "other" || specMatchesKind(anchored, kind: normalizedKind) {
+                    return DdcInputPortSpec(value: anchored)
+                }
+            }
+            if !targetIsLocal, let peerCode = peerAnchoredCode, peerCode != 0 {
+                if let opt = availableOptions.first(where: { $0.code == peerCode }) {
+                    if normalizedKind == "other" || optionMatchesKind(opt, kind: normalizedKind) {
+                        return opt.spec
+                    }
+                } else if normalizedKind == "other" || specMatchesKind(peerCode, kind: normalizedKind) {
+                    return DdcInputPortSpec(value: peerCode)
+                }
+            }
+        }
+
+        // 3. Kind + optional explicit index match in available DDC options
+        let preferredCodes: [UInt16] = {
+            switch normalizedKind {
+            case "hdmi":
+                switch explicitIndex {
+                case 2: return [0x12]
+                case 3: return [0x13]
+                case 1: return [0x11]
+                default:
+                    if !targetIsLocal && anchoredLocalCode == 0x11 {
+                        return [0x12, 0x11]
+                    }
+                    return [0x11, 0x12]
+                }
+            case "dp":
+                switch explicitIndex {
+                case 2: return [0x10]
+                case 1: return [0x0F]
+                default:
+                    if !targetIsLocal && anchoredLocalCode == 0x0F {
+                        return [0x10, 0x0F]
+                    }
+                    return [0x0F, 0x10]
+                }
+            case "usbc":
+                return [0x1B, 0x19, 0x1A, 0xD0]
+            default:
+                return []
+            }
+        }()
+
+        for code in preferredCodes {
+            if let opt = availableOptions.first(where: { $0.spec.isStandardInputVcp && $0.code == code }) {
+                return opt.spec
+            }
+        }
+
+        let kindMatchedOptions = availableOptions.filter { optionMatchesKind($0, kind: normalizedKind) }
+        if let idx = explicitIndex, idx >= 1, idx <= kindMatchedOptions.count {
+            return kindMatchedOptions[idx - 1].spec
+        }
+        if !targetIsLocal, let nonAnchored = kindMatchedOptions.first(where: { !$0.isAnchoredLocal }) {
+            return nonAnchored.spec
+        }
+        if targetIsLocal, let anchoredOpt = kindMatchedOptions.first(where: { $0.isAnchoredLocal }) {
+            return anchoredOpt.spec
+        }
+        if let firstKind = kindMatchedOptions.first {
+            return firstKind.spec
+        }
+
+        // 4. Standard MCCS VCP 0x60 fallback
+        if let fallbackCode = preferredCodes.first {
+            return DdcInputPortSpec(value: fallbackCode)
+        }
+        return nil
+    }
 }
