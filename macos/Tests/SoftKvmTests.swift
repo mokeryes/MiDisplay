@@ -6321,6 +6321,269 @@ func runSoftKvmTests() {
         )))
     }
 
+    // M5 Fix 1: 无辅助功能权限 crossing_mode_sync 拒绝入池 + 光标捕获安全铁闸
+    test("Fix 1: 无辅助功能权限 crossing_mode_sync(active=true) 拒绝入池且光标捕获铁闸严防无 tap/无权限藏死光标") {
+        // 1) 纯策略光标捕获铁闸：仅 axTrusted && hasActiveEventTap 同时为真时允许捕获
+        try kvmExpectEqual(SoftKvmCursorCaptureGate.canCaptureCursor(axTrusted: false, hasActiveEventTap: false), false)
+        try kvmExpectEqual(SoftKvmCursorCaptureGate.canCaptureCursor(axTrusted: false, hasActiveEventTap: true), false)
+        try kvmExpectEqual(SoftKvmCursorCaptureGate.canCaptureCursor(axTrusted: true, hasActiveEventTap: false), false)
+        try kvmExpectEqual(SoftKvmCursorCaptureGate.canCaptureCursor(axTrusted: true, hasActiveEventTap: true), true)
+
+        // 2) 系统上下文切换门控：系统设置补授权或无权限/无 tap 严禁重申捕获
+        try kvmExpectEqual(
+            SoftKvmCursorCaptureGate.canReassertOnWorkspaceContextChange(
+                axTrusted: false,
+                hasActiveEventTap: true,
+                activatedBundleId: SoftKvmCursorCaptureGate.systemSettingsBundleId
+            ),
+            false
+        )
+        try kvmExpectEqual(
+            SoftKvmCursorCaptureGate.canReassertOnWorkspaceContextChange(
+                axTrusted: true,
+                hasActiveEventTap: false,
+                activatedBundleId: "com.apple.finder"
+            ),
+            false
+        )
+        try kvmExpectEqual(
+            SoftKvmCursorCaptureGate.canReassertOnWorkspaceContextChange(
+                axTrusted: true,
+                hasActiveEventTap: true,
+                activatedBundleId: "com.apple.finder"
+            ),
+            true
+        )
+
+        // 3) 入站 crossing_mode_sync 门控判定：无权限回发 wireReason="peer_disabled" 防 Windows 重试风暴，本地日志诊断为 "ax_untrusted"
+        try kvmExpectEqual(
+            SoftKvmCursorCaptureGate.evaluateIncomingCrossingModeSync(
+                crossingActive: true,
+                effectiveEnabled: true,
+                axTrusted: false
+            ),
+            .reject(wireReason: SoftKvmToggleRejectReason.peerDisabled.rawValue, diagnosticReason: "ax_untrusted")
+        )
+        try kvmExpectEqual(
+            SoftKvmCursorCaptureGate.evaluateIncomingCrossingModeSync(
+                crossingActive: true,
+                effectiveEnabled: false,
+                axTrusted: true
+            ),
+            .reject(wireReason: SoftKvmToggleRejectReason.peerDisabled.rawValue, diagnosticReason: "peer_disabled")
+        )
+        try kvmExpectEqual(
+            SoftKvmCursorCaptureGate.evaluateIncomingCrossingModeSync(
+                crossingActive: false,
+                effectiveEnabled: true,
+                axTrusted: false
+            ),
+            .accept,
+            "crossingActive=false must always be accepted even without AX permission"
+        )
+        try kvmExpectEqual(
+            SoftKvmCursorCaptureGate.evaluateIncomingCrossingModeSync(
+                crossingActive: true,
+                effectiveEnabled: true,
+                axTrusted: true
+            ),
+            .accept
+        )
+
+        // 4) 状态机纵深防御：axTrusted == false 收到对端 v2 crossing_mode_sync(active=true) 停留在 .locked 并回发 peer_disabled
+        let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let macTopo = PeerHostTopology(hostId: "MAC00001", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let winTopo = PeerHostTopology(hostId: "WIN00001", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+        let layout = PeerLayoutEngine.defaultLayout(anchorHostId: "MAC00001", anchorDisplay: macDisp, peerHostId: "WIN00001", peerDisplay: winDisp, updatedAtMs: 1000)
+        let macCtx = SoftKvmContext(isEnabled: true, isPeerConnected: true, role: .controller, localHostId: "MAC00001", peerHostName: "Win", localTopology: macTopo, peerTopology: winTopo, sharedLayout: layout)
+
+        var sm = SoftKvmStateMachine()
+        let incomingPoolOn = KvmControlSyncPayload(
+            sessionId: 77,
+            action: KvmControlSyncPayload.actionCrossingModeSync,
+            targetDisplayKey: "",
+            crossingActive: true,
+            cursorLockedOnPeer: false,
+            reason: "auto_pool",
+            epochMs: 5000,
+            kvmSymVer: 2,
+            writerHostId: "WIN00001",
+            initiatorHostId: "WIN00001",
+            activeFocusHostId: "WIN00001"
+        )
+        let blockedFx = sm.handleIncomingControlSync(
+            incomingPoolOn,
+            context: macCtx,
+            nowMs: 5000,
+            axTrusted: false
+        )
+        try kvmExpectEqual(sm.state, .locked, "untrusted AX must stay in .locked and never enter .pooledRemoteFocus")
+        try kvmExpect(
+            blockedFx.contains {
+                if case .sendControlSync(let p) = $0 {
+                    return p.action == KvmControlSyncPayload.actionCrossingModeReject
+                        && p.reason == SoftKvmToggleRejectReason.peerDisabled.rawValue
+                }
+                return false
+            },
+            "untrusted AX must reply crossing_mode_reject(peer_disabled)"
+        )
+        try kvmExpect(
+            !blockedFx.contains {
+                if case .captureLocalInput = $0 { return true }
+                return false
+            },
+            "untrusted AX must never emit .captureLocalInput"
+        )
+    }
+
+    // M5 Fix 3: 非安全停泊跨入首帧巨幅跳变熔断 + abort_safety 退出退避 + 原地停泊初期惯性零误重申
+    test("Fix 3: 非安全停泊首帧巨幅伪跳变熔断、正常高速手扫零延迟放行、abort_safety 防 3ms 重入与初期惯性零误判") {
+        // 1) 非安全停泊跨入后 dt=+363ms 首帧 (1788, -897) 必须被熔断丢弃
+        let tEnter: UInt64 = 20_000_000_000
+        var spikeFilter = KvmPostWarpDeltaFilter()
+        spikeFilter.armPostEnterSpikeGuard(enterTimestampNs: tEnter)
+        try kvmExpect(!spikeFilter.isArmed, "in-place post-enter guard does not arm pendingWarp")
+        try kvmExpect(spikeFilter.isPostEnterSpikeGuardArmed, "post-enter spike guard must be armed")
+        try kvmExpectEqual(
+            spikeFilter.shouldDrop(dx: 1788, dy: -897, eventTimestampNs: tEnter + 363_000_000),
+            true,
+            "first frame (1788, -897) at dt=+363ms must be dropped"
+        )
+        // 紧随其后的正常手扫立即零延迟放行
+        try kvmExpectEqual(
+            spikeFilter.shouldDrop(dx: -15, dy: 2, eventTimestampNs: tEnter + 367_000_000),
+            false,
+            "normal swipe (-15, 2) immediately after spike drop must pass"
+        )
+        try kvmExpectEqual(
+            spikeFilter.shouldDrop(dx: -60, dy: 10, eventTimestampNs: tEnter + 371_000_000),
+            false,
+            "fast swipe (-60, 10) must pass"
+        )
+
+        // 2) 无伪跳变场景：跨入后正常高速物理手扫（abs <= 120 及边界 250）100% 零延迟放行，超时后自动解防
+        var cleanFilter = KvmPostWarpDeltaFilter()
+        cleanFilter.armPostEnterSpikeGuard(enterTimestampNs: tEnter)
+        let normalSwipes: [(Int32, Int32, UInt64)] = [
+            (-15, 2, 10_000_000),
+            (-60, 10, 18_000_000),
+            (120, -90, 26_000_000),
+            (-250, 250, 34_000_000),
+        ]
+        for (dx, dy, dt) in normalSwipes {
+            try kvmExpectEqual(
+                cleanFilter.shouldDrop(dx: dx, dy: dy, eventTimestampNs: tEnter + dt),
+                false,
+                "normal physical swipe (\(dx),\(dy)) must pass without delay"
+            )
+        }
+        var expiredFilter = KvmPostWarpDeltaFilter()
+        expiredFilter.armPostEnterSpikeGuard(enterTimestampNs: tEnter)
+        try kvmExpectEqual(
+            expiredFilter.shouldDrop(dx: 400, dy: 0, eventTimestampNs: tEnter + 650_000_000),
+            false,
+            "post-enter spike guard must auto-expire after 600ms window"
+        )
+        try kvmExpect(!expiredFilter.isPostEnterSpikeGuardArmed)
+
+        // 3) abort_safety（preserveKvm=false）退出禁止立即重入自动合池，并建立 2.0s 冷却拦截滞后 sync；正常提交无缝续接
+        let abortPlan = SoftKvmCalibrationPolicy.resolveCalibrationExitPoolPlan(
+            preserveRequested: false,
+            isKvmEnabled: true
+        )
+        try kvmExpectEqual(abortPlan.shouldPreserveSession, false)
+        try kvmExpectEqual(abortPlan.shouldEvaluateAutoPoolImmediately, false, "abort_safety must not immediately re-evaluate auto-pool")
+        try kvmExpect(abortPlan.autoPoolBackoffMs >= 1_500 && abortPlan.autoPoolBackoffMs <= 2_500, "abort_safety backoff must be 1.5s-2.5s")
+        try kvmExpectEqual(abortPlan.suppressIncomingPoolSyncMs, abortPlan.autoPoolBackoffMs)
+
+        let cooldownUntil: Int64 = 10_000 + abortPlan.suppressIncomingPoolSyncMs
+        try kvmExpectEqual(
+            SoftKvmCalibrationPolicy.shouldSuppressIncomingPoolSyncDuringAbortCooldown(
+                crossingActive: true,
+                nowMs: 10_003,
+                cooldownUntilMs: cooldownUntil
+            ),
+            true,
+            "stale crossing_mode_sync(active=true) 3ms after abort_safety must be suppressed"
+        )
+        try kvmExpectEqual(
+            SoftKvmCalibrationPolicy.shouldSuppressIncomingPoolSyncDuringAbortCooldown(
+                crossingActive: false,
+                nowMs: 10_003,
+                cooldownUntilMs: cooldownUntil
+            ),
+            false,
+            "crossing_mode_sync(active=false) must never be suppressed"
+        )
+        try kvmExpectEqual(
+            SoftKvmCalibrationPolicy.shouldSuppressIncomingPoolSyncDuringAbortCooldown(
+                crossingActive: true,
+                nowMs: cooldownUntil,
+                cooldownUntilMs: cooldownUntil
+            ),
+            false,
+            "incoming pool sync must recover once cooldown elapses"
+        )
+
+        let commitPlan = SoftKvmCalibrationPolicy.resolveCalibrationExitPoolPlan(
+            preserveRequested: true,
+            isKvmEnabled: true
+        )
+        try kvmExpectEqual(commitPlan.shouldPreserveSession, true)
+        try kvmExpectEqual(commitPlan.shouldEvaluateAutoPoolImmediately, true)
+        try kvmExpectEqual(commitPlan.autoPoolBackoffMs, 0)
+        try kvmExpectEqual(commitPlan.suppressIncomingPoolSyncMs, 0)
+
+        // 4) 原地停泊（非拖拽）跨入初期 <= 150ms 且 2~5pt（<= 16pt）边缘惯性零误重申，超过宽限窗且真正大幅漂移 (> 24pt) 正常触发
+        var drift = KvmCursorDriftGuard()
+        drift.markCaptured(atUptime: 500.0)
+        // t+60ms: 初始停泊边 (-2557, 500)
+        try kvmExpectEqual(
+            drift.shouldReassert(eventLocation: CGPoint(x: -2557.0, y: 500.0), nowUptime: 500.060, hasActiveDeferredDrag: false),
+            false
+        )
+        // t+95ms: WindowServer 残余惯性推到屏边 (-2560, 502)（位移 ~3.6pt <= 16pt）-> 不重申且平滑刷新基准
+        try kvmExpectEqual(
+            drift.shouldReassert(eventLocation: CGPoint(x: -2560.0, y: 502.0), nowUptime: 500.095, hasActiveDeferredDrag: false),
+            false,
+            "60-110ms edge inertia drift of 3.6pt must not trigger reassert"
+        )
+        // t+110ms: 再偏移 2pt 到 (-2560, 504)（距初基准 ~5pt <= 16pt）-> 仍不重申且基准平滑更新
+        try kvmExpectEqual(
+            drift.shouldReassert(eventLocation: CGPoint(x: -2560.0, y: 504.0), nowUptime: 500.110, hasActiveDeferredDrag: false),
+            false,
+            "110ms edge inertia drift of 5pt must not trigger reassert"
+        )
+        try kvmExpectEqual(drift.anchorEventLocation, CGPoint(x: -2560.0, y: 504.0))
+
+        // t+180ms（超过 150ms 宽限窗）：距新基准仅移动 10pt（<= 24pt）-> 不触发
+        try kvmExpectEqual(
+            drift.shouldReassert(eventLocation: CGPoint(x: -2550.0, y: 504.0), nowUptime: 500.180, hasActiveDeferredDrag: false),
+            false,
+            "post-grace <= 24pt drift in in-place parking must not trigger"
+        )
+        // t+210ms（超过 150ms 宽限窗）：真正大幅离开停泊区 30pt（> 24pt）-> 触发一次 mode=onceOnly 重申
+        try kvmExpectEqual(
+            drift.shouldReassert(eventLocation: CGPoint(x: -2530.0, y: 504.0), nowUptime: 500.210, hasActiveDeferredDrag: false),
+            true,
+            "post-grace > 24pt real drift must trigger onceOnly reassert"
+        )
+        // 拖拽停泊模式（hasActiveDeferredDrag: true）仍保留 2.0pt / 80ms 严格保护
+        var dragDrift = KvmCursorDriftGuard()
+        dragDrift.markCaptured(atUptime: 600.0)
+        try kvmExpectEqual(
+            dragDrift.shouldReassert(eventLocation: CGPoint(x: -2558.0, y: 12.0), nowUptime: 600.090, hasActiveDeferredDrag: true),
+            false
+        )
+        try kvmExpectEqual(
+            dragDrift.shouldReassert(eventLocation: CGPoint(x: -2555.0, y: 12.0), nowUptime: 600.100, hasActiveDeferredDrag: true),
+            true,
+            "deferred drag parking must retain strict 2.0pt / 80ms drift protection"
+        )
+    }
+
     if failed > 0 {
         fputs("❌ Soft KVM 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)
