@@ -36,8 +36,9 @@ use std::sync::Arc;
 pub const LOCAL_CAPTURE_LATENCY_US: u32 = 5_000;
 /// Total size of an `MDC1` datagram (`"MDC1" || body(25) || Tag64(8)`).
 pub const MDC1_FRAME_LEN: usize = MDC1_FRAME_SIZE;
-/// Extra margin added to the local hardware latency when no sync group is active (Solo).
-const SOLO_LOCAL_MARGIN_US: u32 = 18_000;
+/// Extra margin added to the local hardware latency when no sync group is active (Solo),
+/// covering macOS ProcessTap 5-10.67 ms aggregate callback + 5 ms pump thread + 512-frame output quantum.
+pub const SOLO_LOCAL_MARGIN_US: u32 = 26_000;
 /// Maximum ring chunks drained per `pump_local_capture` call.
 const PUMP_MAX_CHUNKS: usize = 64;
 /// Maximum pump chunk frames popped per iteration.
@@ -1036,7 +1037,8 @@ impl CoreRuntime {
             sync_flags |= SYNC_FLAG_SYNC_VALID;
         }
         let clk_low8 = (clk.epoch_id & 0xFF) as u8;
-        // Solo: floor the local acoustic target to `max_hw + SOLO_LOCAL_MARGIN_US` (18 ms).
+        // Solo: floor the local acoustic target to `max_hw + SOLO_LOCAL_MARGIN_US` (26 ms,
+        // covering macOS ProcessTap 5-10.67 ms aggregate callback + 5 ms pump + 512-frame quantum).
         // SyncGroup: guarantee `d_local >= max_hw + capture + wired_margin` (capped at 350 ms).
         let d_local = match max_local_hw_us {
             Some(max_hw) if d_group == 0 => max_hw.saturating_add(SOLO_LOCAL_MARGIN_US),

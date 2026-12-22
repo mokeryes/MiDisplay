@@ -1392,3 +1392,155 @@ fn local_512_frame_24_67ms_hw_latency_solo_and_sync_group_floor_zero_underrun() 
     assert_eq!(sg_underruns, 0, "SyncGroup 512-frame playback on 30ms hw must have zero underruns");
     assert!(sg_peak > 0.25, "SyncGroup playback must be audible");
 }
+
+#[test]
+fn solo_local_margin_is_26ms_and_cold_start_or_unrouted_local_never_counts_false_underruns() {
+    use midisplay_runtime::audio_ctl::SOLO_LOCAL_MARGIN_US;
+
+    assert_eq!(SOLO_LOCAL_MARGIN_US, 26_000);
+
+    let t0 = 120_000_000i64;
+    let clock = Arc::new(VClock(AtomicI64::new(t0)));
+    let rt = make_rt(HOST_A, &clock);
+    let local_short = rt.local_host_short_id().get();
+    let hw_us = 12_000u32;
+
+    rt.register_local_audio_endpoint_ex(0, true, 48_000, 2, 0, "cap".into())
+        .unwrap();
+    rt.register_local_audio_endpoint_ex(1, false, 48_000, 2, hw_us, "spk".into())
+        .unwrap();
+
+    let reg = rt.endpoint_registration(1).unwrap();
+    let mut state = RtRenderState::new(48_000, &rt.chirp_reference());
+    let mut cap_ring = MockRing::new(2);
+    let mut local_ring = MockRing::new(2);
+    let mut out512 = vec![0.0f32; 512 * 2];
+
+    // 1. Cold-start window before any local capture frames arrive: zero false underruns.
+    for cb in 0..15i64 {
+        let dac_us = t0 + cb * 10_667 + i64::from(hw_us);
+        let snap = rt.clock_reader().snapshot();
+        let res = state.render(&mut out512, 512, &snap, dac_us, &reg.atomics);
+        assert!(!res.underrun);
+    }
+    assert_eq!(
+        rt.read_audio_endpoint_telemetry(1)
+            .unwrap()
+            .underrun_callbacks,
+        0
+    );
+
+    // 2. Verify Solo local loopback anchor uses `hw_us + SOLO_LOCAL_MARGIN_US` (hw + 26 ms)
+    //    and survives 10.67 ms ProcessTap bursts + 512-frame output callbacks with zero underruns.
+    let t_stream = t0 + 500_000;
+    assert!(cap_ring.push_chunk(
+        &stereo_block(0.4, 512),
+        512,
+        TimestampedRingAnchor {
+            unified_capture_ts_us: t_stream,
+            ..Default::default()
+        }
+    ));
+    clock.set(t_stream + 10_667);
+    let mut mda2 = [0u8; 8192];
+    let rep = rt
+        .pump_local_capture(0, Some(1), &mut cap_ring, Some(&mut local_ring), &mut mda2)
+        .unwrap();
+    assert_eq!(rep.group_playout_delay_us, 0);
+    assert_eq!(rep.local_frames_pushed, 512);
+    assert_eq!(
+        local_ring.q.front().unwrap().1.group_playout_delay_us,
+        hw_us + SOLO_LOCAL_MARGIN_US
+    );
+
+    // Feed 30 bursts (512 frames every 10.67 ms) + render 512-frame callbacks -> 0 underruns.
+    let mut peak = 0.0f32;
+    for cb in 1..30i64 {
+        let cap_ts = t_stream + cb * 10_667;
+        clock.set(cap_ts + 10_667);
+        assert!(cap_ring.push_chunk(
+            &stereo_block(0.4, 512),
+            512,
+            TimestampedRingAnchor {
+                unified_capture_ts_us: cap_ts,
+                ..Default::default()
+            }
+        ));
+        rt.pump_local_capture(0, Some(1), &mut cap_ring, Some(&mut local_ring), &mut mda2)
+            .unwrap();
+        state.drain_local(&mut local_ring);
+        let snap = rt.clock_reader().snapshot();
+        let res = state.render(
+            &mut out512,
+            512,
+            &snap,
+            cap_ts + i64::from(hw_us),
+            &reg.atomics,
+        );
+        assert!(!res.underrun, "Solo 512-frame playback underran at cb {cb}");
+        for &s in &out512 {
+            peak = peak.max(s.abs());
+        }
+    }
+    assert!(peak > 0.25, "Solo playback must be audible");
+
+    // 3. Muting/closing local route via set_route_gain immediately suppresses underrun counting
+    //    and stops mixing after the 5 ms fade-out ramp even when capture stops.
+    rt.set_route_gain(local_short, 1, 100, true, 100, false, false)
+        .unwrap();
+    for cb in 30..45i64 {
+        let cap_ts = t_stream + cb * 10_667;
+        let snap = rt.clock_reader().snapshot();
+        let res = state.render(
+            &mut out512,
+            512,
+            &snap,
+            cap_ts + i64::from(hw_us),
+            &reg.atomics,
+        );
+        assert!(!res.underrun, "muted local route must never report underrun");
+        if cb >= 32 {
+            assert!(
+                out512.iter().all(|&s| s.abs() < 1e-6),
+                "muted local route must be silent after 5 ms fade-out"
+            );
+        }
+    }
+    assert_eq!(
+        rt.read_audio_endpoint_telemetry(1)
+            .unwrap()
+            .underrun_callbacks,
+        0
+    );
+
+    // 4. Stale pre-start local audio (>25 ms behind DAC) on a freshly reset delay line does NOT
+    //    trigger a first-block Zone-C discard false underrun.
+    reg.atomics.reset_for_reuse();
+    let t_stale = t0 + 5_000_000;
+    let mut stale_ring = MockRing::new(2);
+    assert!(stale_ring.push_chunk(
+        &stereo_block(0.5, 512),
+        512,
+        TimestampedRingAnchor {
+            unified_capture_ts_us: t_stale - 60_000,
+            group_playout_delay_us: hw_us + SOLO_LOCAL_MARGIN_US,
+            ..Default::default()
+        }
+    ));
+    let snap = rt.clock_reader().snapshot();
+    // First consume pending_reset, then drain stale chunk and render.
+    assert!(!state.render(&mut out512, 512, &snap, t_stale + i64::from(hw_us), &reg.atomics).underrun);
+    state.drain_local(&mut stale_ring);
+    let res = state.render(
+        &mut out512,
+        512,
+        &snap,
+        t_stale + 20_000 + i64::from(hw_us),
+        &reg.atomics,
+    );
+    assert!(
+        !res.underrun,
+        "stale pre-start local audio must not cause a cold-start false underrun"
+    );
+    assert_eq!(reg.atomics.underrun_callbacks.load(Ordering::Relaxed), 0);
+}

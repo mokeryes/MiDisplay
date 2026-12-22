@@ -21,7 +21,21 @@ fn path_rejects_unmatched_response_and_expires_after_sleep() {
     );
     let mut unmatched = response;
     unmatched[47] ^= 1;
-    assert_eq!(sink.receive(&mut unmatched, 1210, 1210, &mut request), None);
+    // Authenticated probe reply with mismatched pending t1 is ignored routinely (Some(0)),
+    // without consuming pending or calibrating the path.
+    assert_eq!(
+        sink.receive(&mut unmatched, 1210, 1210, &mut request),
+        Some(0)
+    );
+    let mut probe_frame = frame;
+    probe_frame[16..24].copy_from_slice(&52000i64.to_be_bytes());
+    probe_frame[24..28].copy_from_slice(&30000u32.to_be_bytes());
+    assert_eq!(
+        sink.receive(&mut probe_frame, 1215, 1215, &mut request),
+        Some(1)
+    );
+    assert_eq!(&probe_frame[24..28], &[0; 4]);
+    assert_eq!(&probe_frame[16..24], &1215i64.to_be_bytes());
     assert_eq!(
         sink.receive(&mut response, 1210, 1210, &mut request),
         Some(0)

@@ -1007,9 +1007,6 @@ namespace PeerLink
                 }
                 auto& thr = isBulk ? bulkReadThread : ctrlReadThread;
                 oldThread = std::move(thr);
-                thr = std::thread([this, isBulk, ch] {
-                    ChannelReadLoop(isBulk, ch);
-                });
             }
 
             if (oldChannel)
@@ -1047,7 +1044,30 @@ namespace PeerLink
                     }
                 }
             }
+            // 先推送新通道状态快照（保证上层 AppState::HandlePeerStateChanged 严格排在后续新通道首包 0x40 之前）
             NotifyStateChanged();
+
+            std::thread staleReadThread;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                auto& slot = isBulk ? bulkChannel : controlChannel;
+                if (running.load(std::memory_order_acquire) && slot == ch)
+                {
+                    auto& thr = isBulk ? bulkReadThread : ctrlReadThread;
+                    if (thr.joinable())
+                    {
+                        staleReadThread = std::move(thr);
+                    }
+                    thr = std::thread([this, isBulk, ch] {
+                        ChannelReadLoop(isBulk, ch);
+                    });
+                }
+            }
+            if (staleReadThread.joinable())
+            {
+                if (staleReadThread.get_id() == std::this_thread::get_id()) staleReadThread.detach();
+                else staleReadThread.join();
+            }
         }
 
         // Synergy v2 握手后 12B 大端明文二进制帧发送（无密文、无 GCM Tag）

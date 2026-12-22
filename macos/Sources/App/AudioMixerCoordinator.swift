@@ -240,6 +240,15 @@ final class AudioMixerCoordinator: ObservableObject {
         var lastSummary: String?
     }
 
+    private struct InitialRustRouteGainSpec: Sendable {
+        let sourceHostShortId: UInt32
+        let hostVolPct: UInt8
+        let hostMuted: Bool
+        let outVolPct: UInt8
+        let outMuted: Bool
+        let hwVolControlled: Bool
+    }
+
     private struct DesiredSinkSpec: Sendable {
         let globalId: String
         let deviceId: AudioDeviceID
@@ -249,6 +258,7 @@ final class AudioMixerCoordinator: ObservableObject {
         let channelCount: Int
         let wantsLocalSlot: Bool
         let initialLocalGain: Float
+        let initialRustRoutes: [InitialRustRouteGainSpec]
     }
 
     private struct AudioHalReconcilePlan: Sendable {
@@ -359,6 +369,7 @@ final class AudioMixerCoordinator: ObservableObject {
 
     // Peer session state
     private var localSessionKey: Data
+    private var activeConnectedPeerHostId: String?
     private var peerUdpPortByHostId: [String: UInt16] = [:]
     private var peerShortIdByHostId: [String: UInt32] = [:]
     private var peerSessionKeyByHostId: [String: Data] = [:]
@@ -660,6 +671,7 @@ final class AudioMixerCoordinator: ObservableObject {
     func stop() {
         AudioDiagnosticsLog.info("coordinator stop")
         peerSessionGeneration &+= 1
+        activeConnectedPeerHostId = nil
         diagTimer?.invalidate()
         diagTimer = nil
         calibrationPollTimer?.invalidate()
@@ -2723,7 +2735,8 @@ final class AudioMixerCoordinator: ObservableObject {
 
         let localHostState = mixerState.hostSources[hostId] ?? VolumeMuteState(volume: 100, muted: false)
 
-        // AEC3 zero-config decision (Per-Output Routing 感知，严格对齐 Mockup isAecRunning())
+        // AEC3 zero-config decision: 区分全局拓扑是否需要 AEC 与本机管线是否真的需要运行本地 AEC3
+        // 当活跃麦克风位于远端主机（如 Windows 端）时，Mac 本机不跑本地 AEC3，绝不误拦 DirectHardwareBypass
         let shouldAec = AudioAecDecision.shouldActivateAec3(
             state: mixerState,
             catalog: allEndpointsCatalog,
@@ -2731,9 +2744,13 @@ final class AudioMixerCoordinator: ObservableObject {
             autoSpeakerAecEnabled: autoSpeakerAec,
             degradedOutputGlobalIds: degradedOutputGlobalIds
         )
-        aecEngine.setEngaged(shouldAec)
-        if aecCurrentlyActive != shouldAec {
-            aecCurrentlyActive = shouldAec
+        let localShouldEngageAec = AudioAecDecision.shouldEngageLocalAec3(
+            globalShouldActivateAec3: shouldAec,
+            isLocalActiveMic: isLocalActiveMic
+        )
+        aecEngine.setEngaged(localShouldEngageAec)
+        if aecCurrentlyActive != localShouldEngageAec {
+            aecCurrentlyActive = localShouldEngageAec
         }
 
         let hasRemoteSubscribersToLocalSystemAudio = peerSubscriptionByHostId.values.contains { $0.wantSystemAudio }
@@ -2768,20 +2785,15 @@ final class AudioMixerCoordinator: ObservableObject {
             hasTransientDegradedOutputs: hasTransientDegradedOutputs,
             localHostId: hostId,
             defaultOutputEffectiveRoutedHosts: defaultOutputEffectiveRoutedHosts,
-            shouldActivateAec3: shouldAec,
+            shouldActivateAec3: localShouldEngageAec,
             defaultOutputGainMode: defaultOutputGainMode,
             defaultOutputVolume: defaultOutputVolume
         )
 
-        // 无健康激活本地输出或默认输出本身未路由/已静音时，幂等补齐本地静音/未连接扬声器与默认输出硬件静音，严防社死外放
-        if healthyActiveLocalOutputs.isEmpty || !defaultIsHealthyActive {
-            enforceMutedLocalSpeakersHardwareGuard(defaultUid: defaultUid)
-        }
-
         if isDirectHardwareBypass != bypass {
             isDirectHardwareBypass = bypass
             AudioDiagnosticsLog.info(
-                "pipeline mode switched -> \(bypass ? "DirectHardwareBypass" : "ManagedMixerGraph") (healthyLocalOutputs=\(healthyActiveLocalOutputs.count), degradedLocalOutputs=\(degradedOutputGlobalIds.count), defaultRouted=\(defaultOutputEffectiveRoutedHosts), defaultHwMute=\(defaultOutputSupportsHardwareMute), aec=\(shouldAec))"
+                "pipeline mode switched -> \(bypass ? "DirectHardwareBypass" : "ManagedMixerGraph") (healthyLocalOutputs=\(healthyActiveLocalOutputs.count), degradedLocalOutputs=\(degradedOutputGlobalIds.count), defaultRouted=\(defaultOutputEffectiveRoutedHosts), defaultHwMute=\(defaultOutputSupportsHardwareMute), aec=\(localShouldEngageAec))"
             )
             publishViewState()
         }
@@ -2807,20 +2819,22 @@ final class AudioMixerCoordinator: ObservableObject {
             let anyActiveLocalOutputRoutesLocal = healthyActiveLocalOutputs.contains { desc in
                 effectiveRoutedHosts(for: desc.globalId).contains(hostId)
             }
+            let defaultOutputRoutesLocalHost = defaultOutputEffectiveRoutedHosts.contains(hostId)
             // 默认输出仅接入远端 {Remote} 时，强制开启 ProcessTap(suppressNativeDirectOutput: true) 静默 Mac 原生直出（零本机漏音）
             let defaultOutputIsActiveAndRemoteOnly = defaultIsHealthyActive
-                && !defaultOutputEffectiveRoutedHosts.contains(hostId)
+                && !defaultOutputRoutesLocalHost
             let defaultOutputNeedsTapSuppression = !defaultIsHealthyActive
                 && (hasTransientDegradedOutputs || !defaultOutputSupportsHardwareMute)
             let needSilenceSuppressionTap = defaultOutputNeedsTapSuppression || defaultOutputIsActiveAndRemoteOnly
             let needLocalCapture = (!localHostState.muted && (hasRemoteSubscribersToLocalSystemAudio || anyActiveLocalOutputRoutesLocal))
                 || (localHostState.muted && (anyActiveLocalOutputRoutesLocal || !defaultOutputSupportsHardwareMute))
-                || (shouldAec && !remoteActiveLoudspeakersRoutingLocal.isEmpty)
+                || (localShouldEngageAec && !remoteActiveLoudspeakersRoutingLocal.isEmpty)
                 || needSilenceSuppressionTap
             wantProcessTap = needLocalCapture && systemCaptureCapability.isCaptureSupported
             suppressNativeDirectOut = AudioProcessTapPolicy.shouldSuppressNativeDirectOutput(
                 defaultOutputIsHealthyActiveLocalSink: defaultIsHealthyActive,
-                needSilenceSuppressionTap: needSilenceSuppressionTap
+                needSilenceSuppressionTap: needSilenceSuppressionTap,
+                defaultOutputRoutesLocalHost: defaultOutputRoutesLocalHost
             )
 
             let (removedSinks, toStartSpecs) = prepareLocalOutputSinksPlan(activeLocalOutputs: activeLocalOutputs)
@@ -2829,10 +2843,23 @@ final class AudioMixerCoordinator: ObservableObject {
 
             applyDigitalGainsToLocalSinks()
             reconcileRemoteAecRefRing(
-                shouldAec: shouldAec && wantRemoteSystemAudio,
+                shouldAec: localShouldEngageAec && wantRemoteSystemAudio,
                 isLocalActiveMic: isLocalActiveMic,
                 peerId: peerId,
                 remoteActiveLoudspeakers: remoteActiveLoudspeakersRoutingPeer
+            )
+        }
+
+        // 无健康激活本地输出或默认输出本身未路由/已静音时，幂等补齐本地静音/未连接扬声器与默认输出硬件静音，严防社死外放；
+        // 若 ProcessTap 已启用 mutedWhenTapped 干净静默原生直出且未降级失败，则避免多此一举把默认扬声器硬件设为 muted（不污染菜单栏静音图标）
+        if healthyActiveLocalOutputs.isEmpty || !defaultIsHealthyActive {
+            let tapCoversDefaultSilence = !bypass
+                && wantProcessTap
+                && suppressNativeDirectOut
+                && !failureBackoff.isDegraded(key: Self.processTapBackoffKey)
+            enforceMutedLocalSpeakersHardwareGuard(
+                defaultUid: defaultUid,
+                defaultSilencedByProcessTap: tapCoversDefaultSilence
             )
         }
 
@@ -2853,7 +2880,7 @@ final class AudioMixerCoordinator: ObservableObject {
 
         // Compute cross-host remote loudspeaker AEC3 weights strictly for loudspeakers routing the respective host
         let remotePeerAecWeight: Float = {
-            guard !bypass, shouldAec, wantRemoteSystemAudio, isLocalActiveMic,
+            guard !bypass, localShouldEngageAec, wantRemoteSystemAudio, isLocalActiveMic,
                   let peerId,
                   !remoteActiveLoudspeakersRoutingPeer.isEmpty else { return 0.0 }
             let peerHostState = mixerState.hostSources[peerId] ?? VolumeMuteState(volume: 80, muted: false)
@@ -2868,7 +2895,7 @@ final class AudioMixerCoordinator: ObservableObject {
         }()
 
         let remoteLocalHostAecWeight: Float = {
-            guard !bypass, shouldAec, isLocalActiveMic,
+            guard !bypass, localShouldEngageAec, isLocalActiveMic,
                   !localHostState.muted,
                   hasRemoteSubscribersToLocalSystemAudio,
                   !remoteActiveLoudspeakersRoutingLocal.isEmpty else { return 0.0 }
@@ -2883,7 +2910,7 @@ final class AudioMixerCoordinator: ObservableObject {
 
         syncPumpBoxSnapshot(
             bypass: bypass,
-            shouldAec: shouldAec,
+            shouldAec: localShouldEngageAec,
             remotePeerAecWeight: remotePeerAecWeight,
             remoteLocalHostAecWeight: remoteLocalHostAecWeight
         )
@@ -3397,6 +3424,19 @@ final class AudioMixerCoordinator: ObservableObject {
                                 hwLatencyUs: initialLatency.totalLatencyUs,
                                 postHostTimeLatencyUs: initialLatency.postHostTimeLatencyUs
                             )
+                            // Sink 启动前预先对 Rust 输出槽位下发初始路由静音态与数字增益，
+                            // 杜绝 sink.start() 后前几次 RT 回调打空假欠载或混入未授权本地音频
+                            for route in spec.initialRustRoutes {
+                                try? rt.setRouteGain(
+                                    sourceHostShortId: route.sourceHostShortId,
+                                    endpointSlot: handles.endpointSlot,
+                                    hostVolPct: route.hostVolPct,
+                                    hostMuted: route.hostMuted,
+                                    outVolPct: route.outVolPct,
+                                    outMuted: route.outMuted,
+                                    hwVolControlled: route.hwVolControlled
+                                )
+                            }
                             assignedRustSlot = handles.endpointSlot
                             let boundSlot = handles.endpointSlot
                             sink.onLatencyChanged = { [weak self] _, measurement in
@@ -3412,7 +3452,7 @@ final class AudioMixerCoordinator: ObservableObject {
                                 targetLevelMs: 10.0
                             )
                         }
-                        try sink.start()
+                        try sink.start(shouldAbort: { !isDeviceCurrent() })
 
                         guard isDeviceCurrent() else {
                             AudioDiagnosticsLog.info("discarding stale sink start devGen=\(deviceGen) deviceID=\(spec.deviceId) uid=\(spec.deviceUid)")
@@ -3453,6 +3493,16 @@ final class AudioMixerCoordinator: ObservableObject {
                                 committedLatencyUs: committedLatencyUs
                             )
                         }
+                    } catch CoreAudioDirectedRendererError.cancelled {
+                        AudioDiagnosticsLog.info("sink start cancelled (stale) devGen=\(deviceGen) deviceID=\(spec.deviceId) uid=\(spec.deviceUid)")
+                        sink.detachRustRenderContext()
+                        registry.stopAndRemove(sink)
+                        rustRt?.releaseOutputEndpointSlot(globalId: spec.globalId)
+                        Task { @MainActor [weak self] in
+                            if self?.localOutputSinks[spec.globalId] == nil {
+                                self?.rustOutputSlotsByGlobalId.removeValue(forKey: spec.globalId)
+                            }
+                        }
                     } catch {
                         sink.detachRustRenderContext()
                         registry.stopAndRemove(sink)
@@ -3492,6 +3542,12 @@ final class AudioMixerCoordinator: ObservableObject {
     }
 
     private func handleNonSinkHalFailure() {
+        if failureBackoff.isDegraded(key: Self.processTapBackoffKey) {
+            enforceMutedLocalSpeakersHardwareGuard(
+                defaultUid: audioOutputMonitor.cachedDefaultOutputDeviceUid,
+                defaultSilencedByProcessTap: false
+            )
+        }
         scheduleBackoffRetryTimerIfNeeded(for: lastTrackedBackoffKeys)
     }
 
@@ -3582,7 +3638,11 @@ final class AudioMixerCoordinator: ObservableObject {
             // 阶段 1（failureCount < 5，冷却 2s/4s/8s/16s 覆盖 30s 显示器 DP/HDMI 唤醒窗口）：
             // 不修改 mixerState.outputDevices[id].muted，仅标记瞬态降级、加固防社死静音、暂停无效 0x45 订阅并由定时器自动重试。
             degradedOutputGlobalIds.insert(spec.globalId)
-            enforceMutedLocalSpeakersHardwareGuard(defaultUid: audioOutputMonitor.cachedDefaultOutputDeviceUid)
+            let tapSuppressing = processTapCapture.isRunning && processTapCapture.suppressNativeDirectOutput
+            enforceMutedLocalSpeakersHardwareGuard(
+                defaultUid: audioOutputMonitor.cachedDefaultOutputDeviceUid,
+                defaultSilencedByProcessTap: tapSuppressing
+            )
 
             AudioDiagnosticsLog.warn(
                 String(
@@ -3711,7 +3771,8 @@ final class AudioMixerCoordinator: ObservableObject {
                 continue
             }
             let routed = effectiveRoutedHosts(for: desc.globalId)
-            let wantsLocalSlot = routed.contains(localHostId)
+            let routedSet = Set(routed)
+            let wantsLocalSlot = routedSet.contains(localHostId)
             let outState = mixerState.outputDevices[desc.globalId] ?? VolumeMuteState(
                 volume: AudioMixerStateReducer.outputDefaultVolume,
                 muted: false
@@ -3726,6 +3787,35 @@ final class AudioMixerCoordinator: ObservableObject {
                 ).digitalStreamMultiplier
                 : 0.0
 
+            var initialRustRoutes: [InitialRustRouteGainSpec] = []
+            if let rt = rustRuntime {
+                let hwVolControlled = (desc.gainMode != .pureSoftwareDigital)
+                let outVolPct = UInt8(max(0, min(100, outState.volume)))
+                let localShortId = rt.localHostShortId
+                if localShortId != 0 {
+                    initialRustRoutes.append(InitialRustRouteGainSpec(
+                        sourceHostShortId: localShortId,
+                        hostVolPct: UInt8(max(0, min(100, localHostState.volume))),
+                        hostMuted: localHostState.muted || !wantsLocalSlot,
+                        outVolPct: outVolPct,
+                        outMuted: outState.muted,
+                        hwVolControlled: hwVolControlled
+                    ))
+                }
+                for (peerId, peerShortId) in peerShortIdByHostId where peerShortId != 0 {
+                    let peerState = mixerState.hostSources[peerId] ?? VolumeMuteState(volume: 80, muted: false)
+                    let peerRouted = routedSet.contains(peerId)
+                    initialRustRoutes.append(InitialRustRouteGainSpec(
+                        sourceHostShortId: peerShortId,
+                        hostVolPct: UInt8(max(0, min(100, peerState.volume))),
+                        hostMuted: peerState.muted || !peerRouted,
+                        outVolPct: outVolPct,
+                        outMuted: outState.muted,
+                        hwVolControlled: hwVolControlled
+                    ))
+                }
+            }
+
             specsToStart.append(DesiredSinkSpec(
                 globalId: desc.globalId,
                 deviceId: ep.deviceId,
@@ -3734,7 +3824,8 @@ final class AudioMixerCoordinator: ObservableObject {
                 isLoudspeaker: desc.isLoudspeakerOutput,
                 channelCount: max(1, min(2, ep.outputChannelCount)),
                 wantsLocalSlot: wantsLocalSlot,
-                initialLocalGain: initialLocalGain
+                initialLocalGain: initialLocalGain,
+                initialRustRoutes: initialRustRoutes
             ))
         }
 
@@ -4218,8 +4309,9 @@ final class AudioMixerCoordinator: ObservableObject {
     }
 
     private func handlePeerConnected() {
-        localSessionKey = Self.generateSessionKey()
-        refreshPeerMediaKeys()
+        let currentPeerId = peerLink?.connectedPeerHostId
+        let needsKeyRotation = (activeConnectedPeerHostId == nil)
+            || (currentPeerId != nil && activeConnectedPeerHostId != currentPeerId)
         peerSessionGeneration &+= 1
         let myPeerGen = peerSessionGeneration
         let udp = udpEngine
@@ -4229,13 +4321,16 @@ final class AudioMixerCoordinator: ObservableObject {
             let udpKey = Self.udpBackoffKey
             let startNs = DispatchTime.now().uptimeNanoseconds
             let resolvedPort: UInt16
+            let udpStartedOk: Bool
             do {
                 resolvedPort = try udp.start()
+                udpStartedOk = true
                 AudioDiagnosticsLog.resetThrottle(prefix: "fail::\(udpKey)")
                 if backoff.recordSuccess(key: udpKey) {
                     AudioDiagnosticsLog.info("udpEngine recovered port=\(resolvedPort)")
                 }
             } catch {
+                udpStartedOk = false
                 let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
                 let errText = AudioHalStatusFormatter.describeError(error)
                 let statusTag = AudioHalStatusFormatter.statusTag(for: error)
@@ -4256,7 +4351,14 @@ final class AudioMixerCoordinator: ObservableObject {
                       self.peerLink?.isConnected == true else {
                     return
                 }
+                // 仅在真正新会话建立且 udp.start() 成功后、即将发出 0x40 时再原子提交新密钥并刷新 TX 会话，
+                // 最小化对端仍持有旧密钥期间的竞态窗口；同一会话重复触发不无谓轮换密钥
+                if needsKeyRotation && udpStartedOk {
+                    self.localSessionKey = Self.generateSessionKey()
+                }
+                self.activeConnectedPeerHostId = self.peerLink?.connectedPeerHostId
                 self.sendLocalAudioHello(resolvedPort: resolvedPort, requestReply: false, reason: "peer_connected")
+                self.refreshPeerMediaKeys()
                 self.lastSentLocalCatalogSnapshot = nil
                 self.lastSentSubscriptionToPeer = nil
                 self.sendLocalCatalogSync(force: true)
@@ -4320,6 +4422,7 @@ final class AudioMixerCoordinator: ObservableObject {
 
     private func handlePeerDisconnected() {
         peerSessionGeneration &+= 1
+        activeConnectedPeerHostId = nil
         diagTimer?.invalidate()
         diagTimer = nil
 
@@ -4391,17 +4494,33 @@ final class AudioMixerCoordinator: ObservableObject {
 
     private func syncUdpSubscribersFromCachedSubscriptions() {
         guard let ip = peerLink?.connectedPeerUdpTarget, !ip.isEmpty else { return }
+        let localSupportsMda2 = (rustRuntime != nil && RustMediaSession.capability != nil)
         for (hostId, sub) in peerSubscriptionByHostId {
             let port = sub.targetUdpPort > 0
                 ? sub.targetUdpPort
                 : (peerUdpPortByHostId[hostId] ?? AudioUdpMediaEngine.defaultPort)
+            let hasReceivedPeerHello = (peerSessionKeyByHostId[sub.subscriberHostId] != nil)
+            let peerSupportsMda2 = (peerMediaPublicHex[sub.subscriberHostId] != nil)
+            let hasSecureMedia = udpEngine.hasActiveSecureMedia(forHostId: sub.subscriberHostId)
+            let allowSystemAudioTx = AudioSessionHandshakePolicy.shouldAllowSystemAudioTx(
+                localSupportsMda2: localSupportsMda2,
+                hasReceivedPeerHello: hasReceivedPeerHello,
+                peerSupportsMda2: peerSupportsMda2,
+                hasActiveSecureMedia: hasSecureMedia
+            )
+            let allowLegacyFallback = AudioSessionHandshakePolicy.shouldAllowLegacyMda1SystemAudioFallback(
+                localSupportsMda2: localSupportsMda2,
+                hasReceivedPeerHello: hasReceivedPeerHello,
+                peerSupportsMda2: peerSupportsMda2
+            )
             let subscriber = AudioUdpSubscriber(
                 hostId: sub.subscriberHostId,
                 ip: ip,
                 port: port,
                 sessionKey: localSessionKey,
-                wantSystemAudio: sub.wantSystemAudio,
-                wantActiveMic: sub.wantActiveMic
+                wantSystemAudio: sub.wantSystemAudio && allowSystemAudioTx,
+                wantActiveMic: sub.wantActiveMic,
+                allowLegacySystemAudioFallback: allowLegacyFallback
             )
             do {
                 try udpEngine.upsertSubscriber(subscriber)
@@ -4480,6 +4599,7 @@ final class AudioMixerCoordinator: ObservableObject {
                     )
                 }
             }
+            syncUdpSubscribersFromCachedSubscriptions()
             reconcileAudioPipeline()
 
         case .audioCatalogSync:
@@ -5008,7 +5128,10 @@ final class AudioMixerCoordinator: ObservableObject {
         return false
     }
 
-    private func enforceMutedLocalSpeakersHardwareGuard(defaultUid: String?) {
+    private func enforceMutedLocalSpeakersHardwareGuard(
+        defaultUid: String?,
+        defaultSilencedByProcessTap: Bool = false
+    ) {
         let hostId = localHostId
         var uidsToMute: [String] = []
         var seenUids: Set<String> = []
@@ -5025,6 +5148,11 @@ final class AudioMixerCoordinator: ObservableObject {
 
             let isBuiltInSpeaker = (desc.kind == .builtInSpeaker)
             let isCurrentDefault = (defaultUid != nil && desc.platformUid == defaultUid)
+            if isCurrentDefault && defaultSilencedByProcessTap && !outState.muted {
+                // ProcessTap 已通过 mutedWhenTapped 干净静默原生直出且用户未显式静音该默认输出，
+                // 不再将其硬件设为 muted，避免污染系统菜单栏扬声器静音图标
+                continue
+            }
             if (isBuiltInSpeaker || isCurrentDefault) && seenUids.insert(desc.platformUid).inserted {
                 uidsToMute.append(desc.platformUid)
             }
@@ -5040,7 +5168,7 @@ final class AudioMixerCoordinator: ObservableObject {
                 let shouldGuardDefault = outState.muted
                     || isExplicitlyUnrouted
                     || degradedOutputGlobalIds.contains(gid)
-                if shouldGuardDefault {
+                if shouldGuardDefault && !(defaultSilencedByProcessTap && !outState.muted) {
                     uidsToMute.append(defaultUid)
                 }
             }

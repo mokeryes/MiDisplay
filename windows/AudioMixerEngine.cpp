@@ -1100,6 +1100,190 @@ namespace AudioMixer
             return false;
         }
 
+        // 热路径零锁端点主机地址摘要（忽略来源端口，仅比对 IP 族 + IP 字节 + IPv6 sin6_scope_id；
+        // IPv4-mapped IPv6 ::ffff:a.b.c.d 归一化为 AF_INET，避免双栈同址误判抖动）
+        struct PeerHostAddrKey
+        {
+            uint16_t family{ 0u };
+            std::array<uint8_t, 16> bytes{};
+            uint32_t scopeId{ 0u };
+
+            bool IsValid() const noexcept
+            {
+                return family == AF_INET || family == AF_INET6;
+            }
+
+            bool operator==(PeerHostAddrKey const& o) const noexcept
+            {
+                return family == o.family && scopeId == o.scopeId && bytes == o.bytes;
+            }
+
+            bool operator!=(PeerHostAddrKey const& o) const noexcept
+            {
+                return !(*this == o);
+            }
+        };
+
+        bool IsIpv4MappedIpv6Addr(in6_addr const& addr) noexcept
+        {
+            for (size_t i = 0; i < 10u; ++i)
+            {
+                if (addr.u.Byte[i] != 0u) return false;
+            }
+            return addr.u.Byte[10] == 0xFFu && addr.u.Byte[11] == 0xFFu;
+        }
+
+        PeerHostAddrKey ExtractPeerHostAddrKey(sockaddr_storage const& addr, int addrLen) noexcept
+        {
+            PeerHostAddrKey key{};
+            if (addr.ss_family == AF_INET && addrLen >= static_cast<int>(sizeof(sockaddr_in)))
+            {
+                auto const* sin = reinterpret_cast<sockaddr_in const*>(&addr);
+                key.family = AF_INET;
+                std::memcpy(key.bytes.data(), &sin->sin_addr, 4u);
+                key.scopeId = 0u;
+            }
+            else if (addr.ss_family == AF_INET6 && addrLen >= static_cast<int>(sizeof(sockaddr_in6)))
+            {
+                auto const* sin6 = reinterpret_cast<sockaddr_in6 const*>(&addr);
+                if (IsIpv4MappedIpv6Addr(sin6->sin6_addr))
+                {
+                    key.family = AF_INET;
+                    std::memcpy(key.bytes.data(), &sin6->sin6_addr.u.Byte[12], 4u);
+                    key.scopeId = 0u;
+                }
+                else
+                {
+                    key.family = AF_INET6;
+                    std::memcpy(key.bytes.data(), &sin6->sin6_addr, 16u);
+                    key.scopeId = static_cast<uint32_t>(sin6->sin6_scope_id);
+                }
+            }
+            return key;
+        }
+
+        bool IsUnroutableIpv6LinkLocal(sockaddr_storage const& addr, int addrLen) noexcept
+        {
+            if (addr.ss_family == AF_INET6 && addrLen >= static_cast<int>(sizeof(sockaddr_in6)))
+            {
+                auto const* sin6 = reinterpret_cast<sockaddr_in6 const*>(&addr);
+                return IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr) && sin6->sin6_scope_id == 0u;
+            }
+            return false;
+        }
+
+        std::string FormatPeerIpFromSockAddr(sockaddr_storage const& addr, int addrLen)
+        {
+            char buf[INET6_ADDRSTRLEN]{};
+            if (addr.ss_family == AF_INET && addrLen >= static_cast<int>(sizeof(sockaddr_in)))
+            {
+                auto const* sin = reinterpret_cast<sockaddr_in const*>(&addr);
+                if (::inet_ntop(AF_INET, const_cast<in_addr*>(&sin->sin_addr), buf, sizeof(buf)) != nullptr)
+                {
+                    return std::string(buf);
+                }
+            }
+            else if (addr.ss_family == AF_INET6 && addrLen >= static_cast<int>(sizeof(sockaddr_in6)))
+            {
+                auto const* sin6 = reinterpret_cast<sockaddr_in6 const*>(&addr);
+                if (IsIpv4MappedIpv6Addr(sin6->sin6_addr))
+                {
+                    in_addr v4{};
+                    std::memcpy(&v4, &sin6->sin6_addr.u.Byte[12], 4u);
+                    if (::inet_ntop(AF_INET, &v4, buf, sizeof(buf)) != nullptr)
+                    {
+                        return std::string(buf);
+                    }
+                }
+                else if (::inet_ntop(AF_INET6, const_cast<in6_addr*>(&sin6->sin6_addr), buf, sizeof(buf)) != nullptr)
+                {
+                    std::string out(buf);
+                    if (sin6->sin6_scope_id != 0u)
+                    {
+                        out.push_back('%');
+                        out.append(std::to_string(static_cast<uint32_t>(sin6->sin6_scope_id)));
+                    }
+                    return out;
+                }
+            }
+            return {};
+        }
+
+        std::string FormatResolvedSockAddrDetails(sockaddr_storage const& addr, int addrLen)
+        {
+            if (addrLen <= 0)
+            {
+                return "unresolved";
+            }
+            char buf[INET6_ADDRSTRLEN]{};
+            if (addr.ss_family == AF_INET && addrLen >= static_cast<int>(sizeof(sockaddr_in)))
+            {
+                auto const* sin = reinterpret_cast<sockaddr_in const*>(&addr);
+                uint16_t const port = ntohs(sin->sin_port);
+                if (::inet_ntop(AF_INET, const_cast<in_addr*>(&sin->sin_addr), buf, sizeof(buf)) != nullptr)
+                {
+                    return std::string("ip=") + buf + " resolvedPort=" + std::to_string(port);
+                }
+            }
+            else if (addr.ss_family == AF_INET6 && addrLen >= static_cast<int>(sizeof(sockaddr_in6)))
+            {
+                auto const* sin6 = reinterpret_cast<sockaddr_in6 const*>(&addr);
+                uint16_t const port = ntohs(sin6->sin6_port);
+                if (IsIpv4MappedIpv6Addr(sin6->sin6_addr))
+                {
+                    in_addr v4{};
+                    std::memcpy(&v4, &sin6->sin6_addr.u.Byte[12], 4u);
+                    if (::inet_ntop(AF_INET, &v4, buf, sizeof(buf)) != nullptr)
+                    {
+                        return std::string("ip=") + buf + " resolvedPort=" + std::to_string(port);
+                    }
+                }
+                else if (::inet_ntop(AF_INET6, const_cast<in6_addr*>(&sin6->sin6_addr), buf, sizeof(buf)) != nullptr)
+                {
+                    return std::string("ip=") + buf
+                        + " sin6_scope_id=" + std::to_string(static_cast<uint32_t>(sin6->sin6_scope_id))
+                        + " resolvedPort=" + std::to_string(port);
+                }
+            }
+            return "unresolved";
+        }
+
+        bool BuildUpdatedTxSockAddr(
+            sockaddr_storage const& from,
+            int fromLen,
+            uint16_t targetPort,
+            sockaddr_storage& outAddr,
+            int& outLen) noexcept
+        {
+            if (targetPort == 0u || fromLen <= 0 || fromLen > static_cast<int>(sizeof(sockaddr_storage)))
+            {
+                return false;
+            }
+            if (IsUnroutableIpv6LinkLocal(from, fromLen))
+            {
+                return false;
+            }
+            sockaddr_storage copy{};
+            std::memcpy(&copy, &from, static_cast<size_t>(fromLen));
+            if (copy.ss_family == AF_INET && fromLen >= static_cast<int>(sizeof(sockaddr_in)))
+            {
+                auto* sin = reinterpret_cast<sockaddr_in*>(&copy);
+                sin->sin_port = htons(targetPort);
+                outAddr = copy;
+                outLen = static_cast<int>(sizeof(sockaddr_in));
+                return true;
+            }
+            if (copy.ss_family == AF_INET6 && fromLen >= static_cast<int>(sizeof(sockaddr_in6)))
+            {
+                auto* sin6 = reinterpret_cast<sockaddr_in6*>(&copy);
+                sin6->sin6_port = htons(targetPort);
+                outAddr = copy;
+                outLen = static_cast<int>(sizeof(sockaddr_in6));
+                return true;
+            }
+            return false;
+        }
+
 #endif // _WIN32
 
         // 对端会话描述（控制面更新，UDP 线程读快照）
@@ -1177,6 +1361,7 @@ namespace AudioMixer
     {
         std::atomic<bool> running{ false };
         std::atomic<bool> directHardwareBypass{ true };
+        std::atomic<bool> defaultOutputSoftwareLocalGain{ false };
         std::atomic<bool> aecWanted{ false };
         std::atomic<bool> aecActive{ false };
         std::atomic<bool> needsVirtualSinkHint{ false };
@@ -1299,10 +1484,12 @@ namespace AudioMixer
         std::wstring level1MutedEndpointW;
         bool level1OriginalMuted{ false };
         std::string level1ProbeVerifiedUid;
+        bool level1WantLoopbackProbe{ false };
         bool level2DisplayMuteEngaged{ false };
         std::string level2DisplayGlobalId;
         std::string level2LinkedDisplayKey;
         LoopbackMuteSurvivabilityProbe loopbackProbe;
+        std::atomic<bool> loopbackCaptureRunning{ false };
         std::atomic<float> recentLoopbackPeak{ 0.0f };
 
         // 麦克风与外放参考流路由控制原子量
@@ -1341,6 +1528,7 @@ namespace AudioMixer
         std::atomic<int> lastTxSendWsaError{ 0 };
         std::atomic<uint64_t> diagTxUnresolvedDrops{ 0u };
         std::atomic<uint64_t> diagRxAuthDrops{ 0u };
+        std::atomic<uint64_t> diagRxNonAuthDrops{ 0u };
         std::atomic<uint64_t> diagRxUnknownPeerDrops{ 0u };
         std::atomic<uint64_t> diagPlcFrames{ 0u };
         std::atomic<uint64_t> diagLateDrops{ 0u };
@@ -1350,13 +1538,17 @@ namespace AudioMixer
         std::atomic<uint64_t> diagLoopbackNonZeroCallbacks{ 0u };
         std::atomic<uint64_t> diagRenderUnderruns{ 0u };
         std::atomic<uint32_t> lastAuthDropPeerShortId{ 0u };
+        std::atomic<uint32_t> lastNonAuthDropPeerShortId{ 0u };
+        std::atomic<int> lastNonAuthDropStatus{ 0 };
         std::atomic<uint32_t> lastUnknownPeerDropShortId{ 0u };
         std::atomic<bool> firstSysTxCaptured{ false };
         std::atomic<bool> firstSysTxLogged{ false };
         std::atomic<uint16_t> firstSysTxBytes{ 0u };
+        std::string firstSysTxTarget;
         std::atomic<bool> firstMicTxCaptured{ false };
         std::atomic<bool> firstMicTxLogged{ false };
         std::atomic<uint16_t> firstMicTxBytes{ 0u };
+        std::string firstMicTxTarget;
         std::atomic<bool> firstSysRxCaptured{ false };
         std::atomic<bool> firstSysRxLogged{ false };
         std::atomic<uint32_t> firstSysRxPeerShortId{ 0u };
@@ -1925,6 +2117,8 @@ namespace AudioMixer
             {
                 loopbackThread.join();
             }
+            loopbackCaptureRunning.store(false, std::memory_order_release);
+            recentLoopbackPeak.store(0.0f, std::memory_order_relaxed);
             loopbackExited.store(false, std::memory_order_relaxed);
             loopbackVoluntaryStop.store(false, std::memory_order_relaxed);
             loopbackStop.store(false, std::memory_order_relaxed);
@@ -3744,6 +3938,7 @@ namespace AudioMixer
 
         loopbackProbe.Reset();
         level1ProbeVerifiedUid.clear();
+        level1WantLoopbackProbe = false;
         needsVirtualSinkHint.store(false, std::memory_order_release);
         silenceLevel.store(static_cast<int>(LocalSilenceLevel::None), std::memory_order_release);
         RestoreSuppressedDefaultSessionsWin32(true);
@@ -3809,6 +4004,7 @@ namespace AudioMixer
         }
 
         loopbackProbe.Reset();
+        level1WantLoopbackProbe = false;
         needsVirtualSinkHint.store(false, std::memory_order_release);
         silenceLevel.store(static_cast<int>(LocalSilenceLevel::None), std::memory_order_release);
     }
@@ -3878,13 +4074,19 @@ namespace AudioMixer
         }
 
         std::wstring const wDefUid = Utf8ToWide(defUid);
+        bool const lbRunning = loopbackCaptureRunning.load(std::memory_order_acquire);
+        float const preMutePeak = recentLoopbackPeak.load(std::memory_order_relaxed);
+        bool const canArmProbe = armLoopbackProbe
+            && lbRunning
+            && (preMutePeak > LoopbackMuteSurvivabilityProbe::kPreMuteSignalThreshold);
 
         // 若已对当前默认端点开启第一级硬件静音：
         // - 当 armLoopbackProbe == false（例如 Loopback 停止但默认扬声器仍处于关闭态，修复 H4）时，
         //   严禁调用 RestoreAllLocalSilenceWin32()，仅复位探针并保持静音不中断零爆音；
-        // - 当 armLoopbackProbe == true 时推进或按需启动 60ms 存活探针。
+        // - 当 armLoopbackProbe == true 时推进探针，但严格要求异步 loopback 已真正激活运行且观测到非零信号（> 1e-4f）后才启动探针或缓存 level1ProbeVerifiedUid。
         if (level1MuteEngaged && level1MutedEndpointW == wDefUid)
         {
+            level1WantLoopbackProbe = armLoopbackProbe;
             if (!armLoopbackProbe)
             {
                 loopbackProbe.Reset();
@@ -3892,8 +4094,10 @@ namespace AudioMixer
             }
             if (loopbackProbe.IsActive())
             {
-                auto const verdict = loopbackProbe.ObserveSample(SteadyNowMs(), recentLoopbackPeak.load(std::memory_order_relaxed));
-                if (verdict == LoopbackMuteSurvivabilityProbe::Verdict::Survived)
+                auto const verdict = loopbackProbe.ObserveSample(SteadyNowMs(), preMutePeak);
+                if (verdict == LoopbackMuteSurvivabilityProbe::Verdict::Survived
+                    && lbRunning
+                    && loopbackProbe.HadPreMuteSignal())
                 {
                     level1ProbeVerifiedUid = defUid;
                 }
@@ -3916,9 +4120,9 @@ namespace AudioMixer
                 }
                 return;
             }
-            if (level1ProbeVerifiedUid != defUid)
+            if (level1ProbeVerifiedUid != defUid && canArmProbe)
             {
-                loopbackProbe.Begin(SteadyNowMs(), recentLoopbackPeak.load(std::memory_order_relaxed));
+                loopbackProbe.Begin(SteadyNowMs(), preMutePeak);
             }
             return;
         }
@@ -3979,9 +4183,10 @@ namespace AudioMixer
             level1MuteEngaged = true;
             level1MutedEndpointW = wDefUid;
             level1OriginalMuted = (origMuted != FALSE);
-            if (armLoopbackProbe && level1ProbeVerifiedUid != defUid)
+            level1WantLoopbackProbe = armLoopbackProbe;
+            if (canArmProbe && level1ProbeVerifiedUid != defUid)
             {
-                loopbackProbe.Begin(SteadyNowMs(), recentLoopbackPeak.load(std::memory_order_relaxed));
+                loopbackProbe.Begin(SteadyNowMs(), preMutePeak);
             }
             else
             {
@@ -4011,6 +4216,16 @@ namespace AudioMixer
             controlWakeEvent.Get(),
             0u
         };
+        struct LoopbackRunningResetGuard
+        {
+            std::atomic<bool>& flag;
+            std::atomic<float>& peak;
+            ~LoopbackRunningResetGuard() noexcept
+            {
+                flag.store(false, std::memory_order_release);
+                peak.store(0.0f, std::memory_order_relaxed);
+            }
+        } runningGuard{ loopbackCaptureRunning, recentLoopbackPeak };
 
         ScopedComInit com;
         if (!com.Ok())
@@ -4158,6 +4373,7 @@ namespace AudioMixer
             exitGuard.SetHr(hr);
             return;
         }
+        loopbackCaptureRunning.store(true, std::memory_order_release);
         {
             // 部分 WASAPI 共享模式驱动在 Start() 前 GetStreamLatency 返回 0 或占位值，启动后立即重探刷新
             WasapiLatencyProbeResult const postStartProbe = ProbeWasapiEndpointLatencyWin32(
@@ -5758,8 +5974,16 @@ namespace AudioMixer
                                 peer.resolvedAddrLen);
                             if (sent == static_cast<int>(len))
                             {
-                                firstSysTxBytes.store(static_cast<uint16_t>(len), std::memory_order_relaxed);
-                                firstSysTxCaptured.store(true, std::memory_order_release);
+                                if (!firstSysTxCaptured.load(std::memory_order_relaxed))
+                                {
+                                    std::string const txTarget = FormatResolvedSockAddrDetails(peer.resolvedAddr, peer.resolvedAddrLen);
+                                    {
+                                        std::lock_guard<std::mutex> lock(stateMutex);
+                                        firstSysTxTarget = txTarget;
+                                    }
+                                    firstSysTxBytes.store(static_cast<uint16_t>(len), std::memory_order_relaxed);
+                                    firstSysTxCaptured.store(true, std::memory_order_release);
+                                }
                                 diagTxPackets.fetch_add(1u, std::memory_order_release);
                             }
                             else
@@ -5865,6 +6089,11 @@ namespace AudioMixer
                                 {
                                     if (!firstSysTxCaptured.load(std::memory_order_relaxed))
                                     {
+                                        std::string const txTarget = FormatResolvedSockAddrDetails(peer.resolvedAddr, peer.resolvedAddrLen);
+                                        {
+                                            std::lock_guard<std::mutex> lock(stateMutex);
+                                            firstSysTxTarget = txTarget;
+                                        }
                                         firstSysTxBytes.store(static_cast<uint16_t>((std::min<size_t>)(wireLen, 65535u)), std::memory_order_relaxed);
                                         firstSysTxCaptured.store(true, std::memory_order_release);
                                     }
@@ -5950,6 +6179,11 @@ namespace AudioMixer
                                 {
                                     if (!firstMicTxCaptured.load(std::memory_order_relaxed))
                                     {
+                                        std::string const txTarget = FormatResolvedSockAddrDetails(peer.resolvedAddr, peer.resolvedAddrLen);
+                                        {
+                                            std::lock_guard<std::mutex> lock(stateMutex);
+                                            firstMicTxTarget = txTarget;
+                                        }
                                         firstMicTxBytes.store(static_cast<uint16_t>((std::min<size_t>)(wireLen, 65535u)), std::memory_order_relaxed);
                                         firstMicTxCaptured.store(true, std::memory_order_release);
                                     }
@@ -6002,7 +6236,9 @@ namespace AudioMixer
 
         struct RecvPeerState
         {
+            std::string hostId;
             uint32_t hostShortId{ 0 };
+            PeerHostAddrKey txAddrKey{};
             std::array<uint8_t, kSessionKeyBytes> sessionKey{};
             std::shared_ptr<MdMediaSession> media;
             std::optional<int64_t> mediaOffsetUs;
@@ -6013,6 +6249,65 @@ namespace AudioMixer
             uint64_t lastSysPlc{ 0u };
             uint64_t lastMicPlc{ 0u };
             SpscAudioRingBuffer sysTempRing{ 1024u, 2u, static_cast<double>(kDefaultSampleRateHz) };
+        };
+
+        // 入站已通过 AEAD/MAC 鉴权包实收地址自愈（热路径完全无锁比对缓存摘要，仅在地址/scope 真正变化时加 stateMutex 更新 TX 目标）
+        auto selfHealPeerTxEndpointIfNeeded = [&](RecvPeerState* peerState, sockaddr_storage const& fromAddr, int fromAddrLen) {
+            if (!peerState || peerState->hostId.empty())
+            {
+                return;
+            }
+            PeerHostAddrKey const rxKey = ExtractPeerHostAddrKey(fromAddr, fromAddrLen);
+            if (!rxKey.IsValid() || rxKey == peerState->txAddrKey)
+            {
+                return;
+            }
+            if (IsUnroutableIpv6LinkLocal(fromAddr, fromAddrLen))
+            {
+                return;
+            }
+
+            std::string oldDesc;
+            std::string newDesc;
+            bool healed = false;
+            {
+                std::lock_guard<std::mutex> lock(stateMutex);
+                auto it = peerSessions.find(peerState->hostId);
+                if (it != peerSessions.end())
+                {
+                    auto& entry = it->second;
+                    PeerHostAddrKey const curKey = ExtractPeerHostAddrKey(entry.resolvedAddr, entry.resolvedAddrLen);
+                    if (curKey != rxKey)
+                    {
+                        uint16_t const targetPort = (entry.subscribedUdpPort != 0u)
+                            ? entry.subscribedUdpPort
+                            : ((entry.peerUdpPort != 0u) ? entry.peerUdpPort : PeerProtocol::kUdpAudioMediaPort);
+                        sockaddr_storage nextAddr{};
+                        int nextLen = 0;
+                        if (BuildUpdatedTxSockAddr(fromAddr, fromAddrLen, targetPort, nextAddr, nextLen))
+                        {
+                            oldDesc = FormatResolvedSockAddrDetails(entry.resolvedAddr, entry.resolvedAddrLen);
+                            entry.resolvedAddr = nextAddr;
+                            entry.resolvedAddrLen = nextLen;
+                            entry.subscribedUdpPort = targetPort;
+                            std::string const nextIp = FormatPeerIpFromSockAddr(nextAddr, nextLen);
+                            if (!nextIp.empty())
+                            {
+                                entry.peerIp = nextIp;
+                            }
+                            newDesc = FormatResolvedSockAddrDetails(entry.resolvedAddr, entry.resolvedAddrLen);
+                            peerSessionsVersion.fetch_add(1u, std::memory_order_release);
+                            healed = true;
+                        }
+                    }
+                    peerState->txAddrKey = ExtractPeerHostAddrKey(entry.resolvedAddr, entry.resolvedAddrLen);
+                }
+            }
+            if (healed)
+            {
+                LogAudioInfo("[Audio] udp rx self-healed peer endpoint hostId=" + peerState->hostId
+                    + " old=(" + oldDesc + ") new=(" + newDesc + ")");
+            }
         };
 
         std::unique_ptr<MdMediaClock, decltype(&md_media_clock_destroy)> mediaClock(nullptr, md_media_clock_destroy);
@@ -6053,6 +6348,8 @@ namespace AudioMixer
                     {
                         if (old && old->hostShortId == e.peerHostShortId)
                         {
+                            old->hostId = e.peerHostId;
+                            old->txAddrKey = ExtractPeerHostAddrKey(e.resolvedAddr, e.resolvedAddrLen);
                             old->syncClock = e.syncClock;
                             old->mediaOffsetUs = e.mediaOffsetUs;
                             old->media = e.media;
@@ -6068,7 +6365,9 @@ namespace AudioMixer
                     if (!reused)
                     {
                         auto st = std::make_unique<RecvPeerState>();
+                        st->hostId = e.peerHostId;
                         st->hostShortId = e.peerHostShortId;
+                        st->txAddrKey = ExtractPeerHostAddrKey(e.resolvedAddr, e.resolvedAddrLen);
                         st->syncClock = e.syncClock;
                         st->mediaOffsetUs = e.mediaOffsetUs;
                         st->media = e.media;
@@ -6144,22 +6443,45 @@ namespace AudioMixer
 
             if (isMda2)
             {
-                int64_t const ingestMonoUs = NowHostMonoUs();
-                std::array<uint8_t, 100> response;
-                int const status = matchedPeer->syncClock
-                    ? md_media_receive(mediaClock.get(), matchedPeer->media.get(), pktBuf.data(),
-                        static_cast<size_t>(n), ingestMonoUs, response.data())
-                    : (md_media_packet(matchedPeer->media.get(), pktBuf.data(), static_cast<size_t>(n), 0u) == 0 ? 1 : -7);
-                if (status < 0)
+                if (!matchedPeer->media)
                 {
                     lastAuthDropPeerShortId.store(srcShortId, std::memory_order_relaxed);
                     diagRxAuthDrops.fetch_add(1u, std::memory_order_release);
                     continue;
                 }
+                int64_t const ingestMonoUs = NowHostMonoUs();
+                std::array<uint8_t, 100> response;
+                int status = -7;
+                if (matchedPeer->syncClock)
+                {
+                    status = md_media_receive(mediaClock.get(), matchedPeer->media.get(), pktBuf.data(),
+                        static_cast<size_t>(n), ingestMonoUs, response.data());
+                }
+                else
+                {
+                    int const rc = md_media_packet(matchedPeer->media.get(), pktBuf.data(), static_cast<size_t>(n), 0u);
+                    status = (rc == 0) ? 1 : rc;
+                }
+                if (status == -7)
+                {
+                    lastAuthDropPeerShortId.store(srcShortId, std::memory_order_relaxed);
+                    diagRxAuthDrops.fetch_add(1u, std::memory_order_release);
+                    continue;
+                }
+                if (status < 0)
+                {
+                    // 非鉴权丢包（如 -2 畸形帧/非法探测头、-1 非法帧长、-3 封包失败）：严禁误记为 auth_failed
+                    lastNonAuthDropPeerShortId.store(srcShortId, std::memory_order_relaxed);
+                    lastNonAuthDropStatus.store(status, std::memory_order_relaxed);
+                    diagRxNonAuthDrops.fetch_add(1u, std::memory_order_release);
+                    continue;
+                }
                 if ((status & 2) != 0)
                     ::sendto(recvSock, reinterpret_cast<char const*>(response.data()), static_cast<int>(response.size()),
                         0, reinterpret_cast<sockaddr const*>(&from), fromLen);
-                if ((status & 1) == 0) continue;
+                // 已通过 AEAD 鉴权（status >= 0，含 status == 0 的合法 M2 时钟探测回包）：自愈对端 TX 端点地址
+                selfHealPeerTxEndpointIfNeeded(matchedPeer, from, fromLen);
+                if ((status & 1) == 0) continue; // status == 0 静默忽略（合法时钟探测回包已消耗）
                 if (IsRustBackendActive())
                 {
                     if (!firstSysRxCaptured.load(std::memory_order_relaxed))
@@ -6232,6 +6554,7 @@ namespace AudioMixer
             {
                 if (matchedPeer->secureMedia)
                 {
+                    lastAuthDropPeerShortId.store(srcShortId, std::memory_order_relaxed);
                     diagRxAuthDrops.fetch_add(1u, std::memory_order_release);
                     continue;
                 }
@@ -6239,6 +6562,7 @@ namespace AudioMixer
                 {
                     continue;
                 }
+                selfHealPeerTxEndpointIfNeeded(matchedPeer, from, fromLen);
                 if (!firstSysRxCaptured.load(std::memory_order_relaxed))
                 {
                     firstSysRxPeerShortId.store(srcShortId, std::memory_order_relaxed);
@@ -6346,6 +6670,7 @@ namespace AudioMixer
                 {
                     continue;
                 }
+                selfHealPeerTxEndpointIfNeeded(matchedPeer, from, fromLen);
                 if (!firstMicRxCaptured.load(std::memory_order_relaxed))
                 {
                     firstMicRxPeerShortId.store(srcShortId, std::memory_order_relaxed);
@@ -6952,9 +7277,14 @@ namespace AudioMixer
         }
         uint32_t const localSourceFanout = outputsPerSource[myHostId];
         bool const localHostEffectivelySilent = localHostMuted || (localHostVol <= 0);
-        bool const defaultNeedsSoftwareDigitalGain =
-            (defOutputGainMode == OutputGainControlMode::PureSoftwareDigital) && (desiredDefaultOutVol < 100);
-        // 仅当本机音源自身被多输出共享（|G(localHost)| >= 2）或默认输出需混入远端/AEC/纯软件增益时才接管默认输出
+        // 在无 Level-3 虚拟声卡隔离时，Windows 系统默认输出上的 HDMI/DP（PureSoftwareDigital）直接由
+        // OS AudioDG IAudioEndpointVolume 承担硬件标量音量，无需强退 bypass 或无谓接管。
+        bool const defaultNeedsSoftwareDigitalGain = false;
+        auto const defEffectiveBypassGainMode =
+            (defOutputGainMode == OutputGainControlMode::PureSoftwareDigital)
+            ? OutputGainControlMode::OsEndpointHardware
+            : defOutputGainMode;
+        // 仅当本机音源自身被多输出共享（|G(localHost)| >= 2）或默认输出需混入远端/AEC 时才接管默认输出
         bool const rustLocalSyncTakeover = useRustBackend
             && defaultOutputRoutedLocal
             && !localHostEffectivelySilent
@@ -6971,7 +7301,7 @@ namespace AudioMixer
             defGlobalId,
             localHostVol,
             localHostMuted,
-            defOutputGainMode,
+            defEffectiveBypassGainMode,
             desiredDefaultOutVol)
             && defaultOnlyRoutedLocal
             && !needDefaultAecLoopback
@@ -6979,16 +7309,8 @@ namespace AudioMixer
             && transientDegradedOutputs.empty();
         directHardwareBypass.store(bypass, std::memory_order_release);
 
-        // 2. 管理 Process Loopback 与定向渲染槽（使用 4 组合零回声纯策略函数 + Rust Sync v3 同步组接管）
-        int const effectiveDefaultHwVol = (defaultOutputRoutedLocal && !defaultOutputHasActiveRemote && !localHostMuted)
-            ? std::clamp(
-                static_cast<int>(std::lround(
-                    static_cast<double>(std::clamp(localHostVol, 0, 100))
-                    * static_cast<double>(desiredDefaultOutVol) / 100.0)),
-                0, 100)
-            : desiredDefaultOutVol;
-
-        auto defaultPolicy = ComputeWindowsDefaultOutputPolicy(
+        // 2. 管理 Process Loopback 与定向渲染槽（使用 4 组合零回声纯策略函数 + 无虚拟声卡隔离安全修正）
+        auto defaultPolicy = ResolveWindowsDefaultOutputPolicyWithRustTakeover(
             bypass,
             defaultOutputRoutedLocal,
             defaultOutputHasActiveRemote,
@@ -6996,21 +7318,29 @@ namespace AudioMixer
             remoteSubscribesLocalSys,
             localHostEffectivelySilent,
             wantAec,
-            IsLoudspeakerOutput(defRenderKindCopy));
+            IsLoudspeakerOutput(defRenderKindCopy),
+            rustLocalSyncTakeover);
 
-        if (rustLocalSyncTakeover)
-        {
-            // 多机同步组（|G| >= 2）接管本机默认输出：
-            // 1) 通过 Per-Session Mute 静默其他第三方应用的直接本地输出，放行 MiDisplay 自身渲染会话；
-            // 2) 通过 Process Loopback（已排除本进程）采集 -> 无锁 PushSysCaptureRt -> PumpLocalCapture 喂入本机 LocalSyncDelayLine；
-            // 3) RenderWorkerLoopWin32 经无锁 RenderMixRt 按 D_group 精确延迟后输出到本机默认扬声器，彻底消除本机抢跑回声。
-            defaultPolicy.needLoopback = true;
-            defaultPolicy.needDefaultRenderSlot = true;
-            defaultPolicy.defaultSlotUsesLocalLoopback = true;
-            defaultPolicy.shouldSilenceDefault = false;
-            defaultPolicy.armLoopbackProbe = false;
-            defaultPolicy.shouldSuppressNonSelfDefaultSessions = true;
-        }
+        defaultOutputSoftwareLocalGain.store(
+            defaultPolicy.defaultSlotUsesLocalLoopback,
+            std::memory_order_release);
+
+        // SmartMonitorBleAdb / DdcHardwareVcp62 的物理音量由显示器功放承担，OS IAudioEndpointVolume 固定保持 100%，
+        // 避免 Level-1 静音恢复时误将 OS 端点拉低叠加功放造成二次衰减。
+        bool const defUsesExternalDisplayAmp =
+            (defOutputGainMode == OutputGainControlMode::SmartMonitorBleAdb
+                || defOutputGainMode == OutputGainControlMode::DdcHardwareVcp62);
+        int const effectiveDefaultHwVol = defUsesExternalDisplayAmp
+            ? 100
+            : ComputeWindowsDefaultHardwareTargetPercent(
+                localHostVol,
+                localHostMuted,
+                desiredDefaultOutVol,
+                false,
+                defOutputGainMode,
+                defaultOutputRoutedLocal,
+                defaultOutputHasActiveRemote,
+                defaultPolicy.defaultSlotUsesLocalLoopback);
 
         std::vector<AudioEndpointDescriptor> desiredRenderOutputs;
         desiredRenderOutputs.reserve(activeLocalOutputs.size());
@@ -7026,16 +7356,46 @@ namespace AudioMixer
 
         bool const needLoopback = defaultPolicy.needLoopback;
         bool const needManagedRenderers = !bypass && !desiredRenderOutputs.empty();
-        // 修复 H9：闭麦时绝不启动物理麦采集线程（标定进行中时允许采样）
-        bool const needMicCapture = !desiredLocalMicUid.empty()
-            && (!micMutedNow || chirpCalibrationActive.load(std::memory_order_acquire))
-            && (anyPeerWantsActiveMic.load(std::memory_order_acquire)
-                || (localRecvMic && !vMicRenderUid.empty())
-                || chirpCalibrationActive.load(std::memory_order_acquire));
-        bool const needVirtualMicRender = !vMicRenderUid.empty()
-            && localRecvMic
-            && stateCopy.activeMicGlobalId.has_value()
-            && !stateCopy.activeMicGlobalId->empty();
+
+        // 修复 H9 + P1-5：闭麦或纯 bypass 空闲且无跨机/显式共享需求时绝不启动物理麦采集与虚拟麦渲染线程
+        bool const calibrating = chirpCalibrationActive.load(std::memory_order_acquire);
+        bool const hasRemoteMicSub = anyPeerWantsActiveMic.load(std::memory_order_acquire);
+        bool const hasIncomingRemoteMic = localRecvMic
+            && !curActiveMicIsLocal
+            && !curActiveMicId.empty()
+            && !peerShortIds.empty();
+        bool const explicitLocalMicReceiver = [&]() {
+            auto it = stateCopy.micReceivers.find(myHostId);
+            return (it != stateCopy.micReceivers.end()) && it->second;
+        }();
+        bool const hasRemoteMicReceiver = [&]() {
+            for (auto const& [pid, shortId] : peerShortIds)
+            {
+                (void)shortId;
+                auto it = stateCopy.micReceivers.find(pid);
+                if (it != stateCopy.micReceivers.end() && it->second)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }();
+        bool const explicitLocalMicSharingNeeded = explicitLocalMicReceiver
+            && (!peerShortIds.empty() || wantAec);
+        auto const micPolicy = ComputeWindowsMicPipelinePolicy(
+            bypass,
+            !desiredLocalMicUid.empty(),
+            micMutedNow,
+            calibrating,
+            hasRemoteMicSub,
+            hasRemoteMicReceiver,
+            hasIncomingRemoteMic,
+            explicitLocalMicSharingNeeded,
+            localRecvMic,
+            !vMicRenderUid.empty(),
+            stateCopy.activeMicGlobalId.has_value() && !stateCopy.activeMicGlobalId->empty());
+        bool const needMicCapture = micPolicy.needMicCapture;
+        bool const needVirtualMicRender = micPolicy.needVirtualMicRender;
 
         if (needLoopback || needManagedRenderers || needMicCapture || needVirtualMicRender)
         {
@@ -7046,7 +7406,7 @@ namespace AudioMixer
         if (useRustBackend && EnsureRustBridgeCreated(myHostId, myHostShortName))
         {
             uint32_t const maxRemoteBudgetUs = (maxOutputsPerSource >= 2u && hasRemoteInSharedSyncGroup)
-                ? (wired ? 25000u : 45000u)
+                ? (wired ? 36000u : 45000u)
                 : 0u;
             {
                 std::lock_guard<std::mutex> bridgeLock(rustBridgeMutex);
@@ -7142,7 +7502,20 @@ namespace AudioMixer
                 }
             }
 
-            // 为每个需要托管渲染的本地发声设备创建或刷新增益矩阵（严格防双重衰减，受指数退避保护）
+            // 为每个需要托管渲染的本地发声设备创建或刷新增益矩阵（严格防双重衰减，受指数退避保护）：
+            // 两阶段启动：先完成全部槽位源配置、Rust 端点注册、SetRouteGain 与 rustLocalRenderSlotMask 发布，
+            // 再拉起新建 slot.worker 线程，杜绝首帧渲染读到旧掩码/未配置槽位产生假欠载或未授权混音。
+            struct PendingRenderLaunch
+            {
+                size_t slotIdx{ 0u };
+                std::string platformUid;
+                std::string globalId;
+                AudioEndpointKind kind{ AudioEndpointKind::BuiltInSpeaker };
+            };
+            std::vector<PendingRenderLaunch> pendingLaunches;
+            pendingLaunches.reserve(desiredRenderOutputs.size());
+            uint32_t reservedFreshSlotMask = 0u;
+
             for (auto const& outDesc : desiredRenderOutputs)
             {
                 if (isSuperseded()) return;
@@ -7170,6 +7543,10 @@ namespace AudioMixer
                 {
                     for (size_t i = 0; i < kMaxActiveRenderers; ++i)
                     {
+                        if ((reservedFreshSlotMask & (1u << i)) != 0u)
+                        {
+                            continue;
+                        }
                         if (!renderSlots[i])
                         {
                             renderSlots[i] = std::make_unique<RenderSlot>();
@@ -7177,6 +7554,7 @@ namespace AudioMixer
                         if (!renderSlots[i]->inUse.load(std::memory_order_acquire))
                         {
                             slotIdx = i;
+                            reservedFreshSlotMask |= (1u << i);
                             break;
                         }
                     }
@@ -7255,7 +7633,13 @@ namespace AudioMixer
                     bool const hMuted = (hIt != stateCopy.hostSources.end()) ? hIt->second.muted : false;
                     if (hMuted || hVol <= 0) continue;
 
-                    auto const split = ComputeCascadeGainSplit(hVol, hMuted, outVol, outMuted, outDesc.gainMode);
+                    auto const effectiveRemoteSlotGainMode =
+                        (isDefaultRenderSlot
+                            && !defaultPolicy.defaultSlotUsesLocalLoopback
+                            && outDesc.gainMode == OutputGainControlMode::PureSoftwareDigital)
+                        ? OutputGainControlMode::OsEndpointHardware
+                        : outDesc.gainMode;
+                    auto const split = ComputeCascadeGainSplit(hVol, hMuted, outVol, outMuted, effectiveRemoteSlotGainMode);
                     auto& rSrc = slot.sources[remoteIdx];
                     bool const wasActive = rSrc.active.load(std::memory_order_relaxed);
                     uint32_t const prevShortId = rSrc.sourceHostShortId.load(std::memory_order_relaxed);
@@ -7306,7 +7690,8 @@ namespace AudioMixer
                     }
                     if (EnsureRustRenderRegistered(slotIdx, outDesc.globalId, curHwLat, userOffsetMs))
                     {
-                        bool const hwVolControlled = (outDesc.gainMode != OutputGainControlMode::PureSoftwareDigital);
+                        bool const hwVolControlled = (outDesc.gainMode != OutputGainControlMode::PureSoftwareDigital)
+                            || (isDefaultRenderSlot && !defaultPolicy.defaultSlotUsesLocalLoopback);
                         bool const slotUsesLocal = outRoutesLocal
                             && (!isDefaultRenderSlot || defaultPolicy.defaultSlotUsesLocalLoopback)
                             && !localHostMuted && localHostVol > 0 && !outMuted;
@@ -7353,30 +7738,43 @@ namespace AudioMixer
 
                 if (!slot.inUse.load(std::memory_order_acquire))
                 {
-                    {
-                        std::lock_guard<std::mutex> lock(stateMutex);
-                        slot.platformUid = outDesc.platformUid;
-                        slot.globalId = outDesc.globalId;
-                        slot.kind = outDesc.kind;
-                    }
-                    if (slot.stopEvent) ::ResetEvent(slot.stopEvent.Get());
-                    slot.voluntaryStop.store(false, std::memory_order_relaxed);
-                    slot.workerExited.store(false, std::memory_order_relaxed);
-                    slot.lastExitHr.store(0u, std::memory_order_relaxed);
-                    slot.startElapsedMs.store(nowMs, std::memory_order_relaxed);
-                    slot.stopRequested.store(false, std::memory_order_relaxed);
-                    slot.inUse.store(true, std::memory_order_release);
-                    slot.acceptingAudio.store(true, std::memory_order_release);
-                    std::string uidCopy = outDesc.platformUid;
-                    slot.worker = std::thread([this, slotIdx, uidCopy = std::move(uidCopy)]() {
-                        RenderWorkerLoopWin32(slotIdx, uidCopy);
+                    pendingLaunches.push_back(PendingRenderLaunch{
+                        slotIdx,
+                        outDesc.platformUid,
+                        outDesc.globalId,
+                        outDesc.kind
                     });
                 }
             }
 
+            // 先行以 release 语义发布 rustLocalRenderSlotMask（全部初始 SetRouteGain 已落盘），再拉起新建渲染线程
             rustLocalRenderSlotMask.store(
                 useRustBackend ? nextLocalRustSlotMask : 0u,
                 std::memory_order_release);
+
+            for (auto& launch : pendingLaunches)
+            {
+                RenderSlot& slot = *renderSlots[launch.slotIdx];
+                {
+                    std::lock_guard<std::mutex> lock(stateMutex);
+                    slot.platformUid = launch.platformUid;
+                    slot.globalId = launch.globalId;
+                    slot.kind = launch.kind;
+                }
+                if (slot.stopEvent) ::ResetEvent(slot.stopEvent.Get());
+                slot.voluntaryStop.store(false, std::memory_order_relaxed);
+                slot.workerExited.store(false, std::memory_order_relaxed);
+                slot.lastExitHr.store(0u, std::memory_order_relaxed);
+                slot.startElapsedMs.store(nowMs, std::memory_order_relaxed);
+                slot.stopRequested.store(false, std::memory_order_relaxed);
+                slot.inUse.store(true, std::memory_order_release);
+                slot.acceptingAudio.store(true, std::memory_order_release);
+                size_t const launchIdx = launch.slotIdx;
+                std::string uidCopy = std::move(launch.platformUid);
+                slot.worker = std::thread([this, launchIdx, uidCopy = std::move(uidCopy)]() {
+                    RenderWorkerLoopWin32(launchIdx, uidCopy);
+                });
+            }
         }
 
         if (isSuperseded())
@@ -7611,6 +8009,7 @@ namespace AudioMixer
         uint64_t lastTelemetryEmitMs = lastDiagEmitMs;
         uint64_t lastSessionSuppressSweepMs = lastDiagEmitMs;
         uint64_t lastReportedAuthDrops = 0u;
+        uint64_t lastReportedNonAuthDrops = 0u;
         uint64_t lastReportedUnknownPeerDrops = 0u;
         uint64_t lastReportedTxSendErrors = 0u;
         uint64_t lastReportedTxUnresolvedDrops = 0u;
@@ -7754,10 +8153,13 @@ namespace AudioMixer
                 }
             }
 
-            // 8. 推进 60ms 第一级静音探针
+            // 8. 推进 60ms 第一级静音探针（含 loopback 异步激活并观测到非零信号后的延迟启动）
             {
                 std::lock_guard<std::mutex> lifecycleLock(workerLifecycleMutex);
-                if (level1MuteEngaged && loopbackProbe.IsActive())
+                bool const readyToArmProbe = level1WantLoopbackProbe
+                    && loopbackCaptureRunning.load(std::memory_order_acquire)
+                    && (recentLoopbackPeak.load(std::memory_order_relaxed) > LoopbackMuteSurvivabilityProbe::kPreMuteSignalThreshold);
+                if (level1MuteEngaged && (loopbackProbe.IsActive() || readyToArmProbe))
                 {
                     EvaluateThreeLevelSilenceWin32(true, true, 50);
                 }
@@ -7794,20 +8196,32 @@ namespace AudioMixer
             {
                 firstSysTxLogged.store(true, std::memory_order_release);
                 uint16_t const bytes = firstSysTxBytes.load(std::memory_order_relaxed);
+                std::string targetDesc;
+                {
+                    std::lock_guard<std::mutex> lock(stateMutex);
+                    targetDesc = firstSysTxTarget;
+                }
                 LogAudioInfo("[Audio] udp first TX streamKind="
                     + std::to_string(static_cast<uint8_t>(AudioStreamKind::HostSystemAudio))
                     + " bytes=" + std::to_string(bytes)
-                    + " port=" + std::to_string(boundUdpPort.load(std::memory_order_relaxed)));
+                    + " localPort=" + std::to_string(boundUdpPort.load(std::memory_order_relaxed))
+                    + (targetDesc.empty() ? std::string() : (" target=(" + targetDesc + ")")));
             }
             if (!firstMicTxLogged.load(std::memory_order_relaxed)
                 && firstMicTxCaptured.load(std::memory_order_acquire))
             {
                 firstMicTxLogged.store(true, std::memory_order_release);
                 uint16_t const bytes = firstMicTxBytes.load(std::memory_order_relaxed);
+                std::string targetDesc;
+                {
+                    std::lock_guard<std::mutex> lock(stateMutex);
+                    targetDesc = firstMicTxTarget;
+                }
                 LogAudioInfo("[Audio] udp first TX streamKind="
                     + std::to_string(static_cast<uint8_t>(AudioStreamKind::GlobalActiveMic))
                     + " bytes=" + std::to_string(bytes)
-                    + " port=" + std::to_string(boundUdpPort.load(std::memory_order_relaxed)));
+                    + " localPort=" + std::to_string(boundUdpPort.load(std::memory_order_relaxed))
+                    + (targetDesc.empty() ? std::string() : (" target=(" + targetDesc + ")")));
             }
             if (!firstSysRxLogged.load(std::memory_order_relaxed)
                 && firstSysRxCaptured.load(std::memory_order_acquire))
@@ -7846,6 +8260,32 @@ namespace AudioMixer
                     {
                         std::string msg = std::string("[Audio] udp drop reason=auth_failed peerShortId=")
                             + idBuf + " total=" + std::to_string(curAuthDrops);
+                        if (dec.suppressedCount > 0u)
+                        {
+                            msg.append(" suppressed=");
+                            msg.append(std::to_string(dec.suppressedCount));
+                        }
+                        LogAudioWarn(msg);
+                    }
+                }
+
+                uint64_t const curNonAuthDrops = diagRxNonAuthDrops.load(std::memory_order_acquire);
+                if (curNonAuthDrops > lastReportedNonAuthDrops)
+                {
+                    lastReportedNonAuthDrops = curNonAuthDrops;
+                    uint32_t const shortId = lastNonAuthDropPeerShortId.load(std::memory_order_relaxed);
+                    int const dropStatus = lastNonAuthDropStatus.load(std::memory_order_relaxed);
+                    char peerHex[16]{};
+                    std::snprintf(peerHex, sizeof(peerHex), "0x%08X", static_cast<unsigned int>(shortId));
+                    char const* reasonTag = (dropStatus == -2) ? "malformed_frame" : "invalid_frame";
+                    std::string const keyTag = std::string(peerHex) + ":" + std::to_string(dropStatus);
+                    auto const dec = logThrottler.ShouldLog(std::string("udp_drop::") + reasonTag, keyTag, nowMs);
+                    if (dec.shouldEmit)
+                    {
+                        std::string msg = std::string("[Audio] udp drop reason=") + reasonTag
+                            + " status=" + std::to_string(dropStatus)
+                            + " peerShortId=" + peerHex
+                            + " total=" + std::to_string(curNonAuthDrops);
                         if (dec.suppressedCount > 0u)
                         {
                             msg.append(" suppressed=");
@@ -8016,7 +8456,12 @@ namespace AudioMixer
         m_impl->lastTxSendWsaError.store(0, std::memory_order_relaxed);
         m_impl->diagTxUnresolvedDrops.store(0u, std::memory_order_relaxed);
         m_impl->level1ProbeVerifiedUid.clear();
+        m_impl->level1WantLoopbackProbe = false;
+        m_impl->loopbackCaptureRunning.store(false, std::memory_order_relaxed);
+        m_impl->recentLoopbackPeak.store(0.0f, std::memory_order_relaxed);
+        m_impl->defaultOutputSoftwareLocalGain.store(false, std::memory_order_relaxed);
         m_impl->diagRxAuthDrops.store(0u, std::memory_order_relaxed);
+        m_impl->diagRxNonAuthDrops.store(0u, std::memory_order_relaxed);
         m_impl->diagRxUnknownPeerDrops.store(0u, std::memory_order_relaxed);
         m_impl->diagPlcFrames.store(0u, std::memory_order_relaxed);
         m_impl->diagLateDrops.store(0u, std::memory_order_relaxed);
@@ -8030,6 +8475,8 @@ namespace AudioMixer
         m_impl->diagLoopbackNonZeroCallbacks.store(0u, std::memory_order_relaxed);
         m_impl->diagRenderUnderruns.store(0u, std::memory_order_relaxed);
         m_impl->lastAuthDropPeerShortId.store(0u, std::memory_order_relaxed);
+        m_impl->lastNonAuthDropPeerShortId.store(0u, std::memory_order_relaxed);
+        m_impl->lastNonAuthDropStatus.store(0, std::memory_order_relaxed);
         m_impl->lastUnknownPeerDropShortId.store(0u, std::memory_order_relaxed);
         m_impl->firstSysTxCaptured.store(false, std::memory_order_relaxed);
         m_impl->firstSysTxLogged.store(false, std::memory_order_relaxed);
@@ -8037,6 +8484,11 @@ namespace AudioMixer
         m_impl->firstMicTxCaptured.store(false, std::memory_order_relaxed);
         m_impl->firstMicTxLogged.store(false, std::memory_order_relaxed);
         m_impl->firstMicTxBytes.store(0u, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lock(m_impl->stateMutex);
+            m_impl->firstSysTxTarget.clear();
+            m_impl->firstMicTxTarget.clear();
+        }
         m_impl->firstSysRxCaptured.store(false, std::memory_order_relaxed);
         m_impl->firstSysRxLogged.store(false, std::memory_order_relaxed);
         m_impl->firstSysRxPeerShortId.store(0u, std::memory_order_relaxed);
@@ -8481,6 +8933,7 @@ namespace AudioMixer
         }
 
         m_impl->directHardwareBypass.store(computedBypass, std::memory_order_release);
+        m_impl->defaultOutputSoftwareLocalGain.store(false, std::memory_order_release);
         (void)m_impl->routingCoordinator.SubmitRoutingUpdate();
 
 #ifdef _WIN32
@@ -8530,6 +8983,9 @@ namespace AudioMixer
     {
         if (!m_impl || peerHostId.empty()) return;
 
+        std::string resolvedDetails;
+        bool resolvedOk = false;
+        uint16_t resolvedTargetPort = 0u;
         {
             std::lock_guard<std::mutex> lock(m_impl->stateMutex);
             auto& entry = m_impl->peerSessions[peerHostId];
@@ -8548,6 +9004,7 @@ namespace AudioMixer
             {
                 entry.subscribedUdpPort = entry.peerUdpPort;
             }
+            resolvedTargetPort = entry.subscribedUdpPort;
             entry.syncClock = syncClock;
             entry.secureMedia = !peerPublicHex.empty() && m_impl->IsRustBackendActive();
             if (!entry.secureMedia) entry.media.reset();
@@ -8558,10 +9015,23 @@ namespace AudioMixer
             entry.sessionKey = sessionKey16;
 
 #ifdef _WIN32
-            ResolvePeerSockAddr(entry.peerIp, entry.subscribedUdpPort, m_impl->udpSocketIsIpv6, entry.resolvedAddr, entry.resolvedAddrLen);
+            resolvedOk = ResolvePeerSockAddr(entry.peerIp, entry.subscribedUdpPort, m_impl->udpSocketIsIpv6, entry.resolvedAddr, entry.resolvedAddrLen);
+            resolvedDetails = FormatResolvedSockAddrDetails(entry.resolvedAddr, entry.resolvedAddrLen);
 #endif
             m_impl->peerSessionsVersion.fetch_add(1u, std::memory_order_release);
         }
+
+#ifdef _WIN32
+        LogAudioInfo("[Audio] ConfigurePeerSession hostId=" + peerHostId
+            + " inputIp=" + peerIp
+            + " resolved=(" + resolvedDetails + ")"
+            + " targetPort=" + std::to_string(resolvedTargetPort)
+            + " ok=" + (resolvedOk ? "1" : "0"));
+#else
+        (void)resolvedDetails;
+        (void)resolvedOk;
+        (void)resolvedTargetPort;
+#endif
 
         (void)m_impl->routingCoordinator.SubmitRoutingUpdate();
 #ifdef _WIN32
@@ -8588,31 +9058,49 @@ namespace AudioMixer
     {
         if (!m_impl || peerHostId.empty() || peerIp.empty()) return;
 
-        std::lock_guard<std::mutex> lock(m_impl->stateMutex);
-        auto it = m_impl->peerSessions.find(peerHostId);
-        if (it == m_impl->peerSessions.end())
+        std::string resolvedDetails;
+        bool resolvedOk = false;
+        uint16_t targetPort = 0u;
         {
-            return;
-        }
+            std::lock_guard<std::mutex> lock(m_impl->stateMutex);
+            auto it = m_impl->peerSessions.find(peerHostId);
+            if (it == m_impl->peerSessions.end())
+            {
+                return;
+            }
 
-        auto& entry = it->second;
-        entry.peerIp = peerIp;
-        uint16_t targetPort = entry.peerUdpPort;
-        auto sIt = m_impl->subscriptions.find(peerHostId);
-        if (sIt != m_impl->subscriptions.end() && sIt->second.targetUdpPort != 0u)
-        {
-            targetPort = sIt->second.targetUdpPort;
-        }
-        else if (entry.subscribedUdpPort != 0u)
-        {
-            targetPort = entry.subscribedUdpPort;
-        }
-        entry.subscribedUdpPort = targetPort;
+            auto& entry = it->second;
+            entry.peerIp = peerIp;
+            targetPort = entry.peerUdpPort;
+            auto sIt = m_impl->subscriptions.find(peerHostId);
+            if (sIt != m_impl->subscriptions.end() && sIt->second.targetUdpPort != 0u)
+            {
+                targetPort = sIt->second.targetUdpPort;
+            }
+            else if (entry.subscribedUdpPort != 0u)
+            {
+                targetPort = entry.subscribedUdpPort;
+            }
+            entry.subscribedUdpPort = targetPort;
 
 #ifdef _WIN32
-        ResolvePeerSockAddr(entry.peerIp, targetPort, m_impl->udpSocketIsIpv6, entry.resolvedAddr, entry.resolvedAddrLen);
+            resolvedOk = ResolvePeerSockAddr(entry.peerIp, targetPort, m_impl->udpSocketIsIpv6, entry.resolvedAddr, entry.resolvedAddrLen);
+            resolvedDetails = FormatResolvedSockAddrDetails(entry.resolvedAddr, entry.resolvedAddrLen);
 #endif
-        m_impl->peerSessionsVersion.fetch_add(1u, std::memory_order_release);
+            m_impl->peerSessionsVersion.fetch_add(1u, std::memory_order_release);
+        }
+
+#ifdef _WIN32
+        LogAudioInfo("[Audio] UpdatePeerEndpoint hostId=" + peerHostId
+            + " inputIp=" + peerIp
+            + " resolved=(" + resolvedDetails + ")"
+            + " targetPort=" + std::to_string(targetPort)
+            + " ok=" + (resolvedOk ? "1" : "0"));
+#else
+        (void)resolvedDetails;
+        (void)resolvedOk;
+        (void)targetPort;
+#endif
     }
 
     bool AudioMixerEngine::HasPeerSession(std::string const& peerHostId) const
@@ -8787,6 +9275,11 @@ namespace AudioMixer
     bool AudioMixerEngine::IsDirectHardwareBypass() const noexcept
     {
         return !m_impl || m_impl->directHardwareBypass.load(std::memory_order_acquire);
+    }
+
+    bool AudioMixerEngine::IsDefaultOutputSoftwareLocalGainActive() const noexcept
+    {
+        return m_impl && m_impl->defaultOutputSoftwareLocalGain.load(std::memory_order_acquire);
     }
 
     LocalSilenceLevel AudioMixerEngine::CurrentSilenceLevel() const noexcept

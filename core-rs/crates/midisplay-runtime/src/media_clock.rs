@@ -130,13 +130,17 @@ impl MediaClock {
                 return None;
             }
             let node = descriptor(std::str::from_utf8(&p[64..]).ok()?, raw, p[7])?;
-            let path = self.paths.get_mut(&src)?;
-            let uncertainty = path.sample(ProbeSample {
+            let Some(path) = self.paths.get_mut(&src) else {
+                return Some(0);
+            };
+            let Some(uncertainty) = path.sample(ProbeSample {
                 t1_us: t1,
                 t2_us: read(p, 48),
                 t3_us: read(p, 56),
                 t4_us: arrival,
-            })?;
+            }) else {
+                return Some(0);
+            };
             path.node = Some(node);
             self.election.record_peer_uncertainty(src, uncertainty, now);
             let live: Vec<_> = self
@@ -209,7 +213,12 @@ mod tests {
             sink.receive(&mut reply, t + 210, t + 210, &mut req),
             Some(0)
         );
-        assert_eq!(sink.receive(&mut reply, t + 211, t + 211, &mut req), None);
+        // Duplicate / already-consumed probe reply is a routine filter ignore, not malformed.
+        assert_eq!(
+            sink.receive(&mut reply, t + 211, t + 211, &mut req),
+            Some(0)
+        );
+        assert_eq!(sink.paths[&source.me.short_id].last_good, Some(t + 210));
         data[16..24].copy_from_slice(&(t + delta).to_be_bytes());
         assert_eq!(sink.receive(&mut data, t + 500, t + 500, &mut req), Some(1));
         assert_eq!(read(&data, 16), t);
@@ -227,5 +236,96 @@ mod tests {
         }
         assert_eq!(sink.leader(), 2);
         assert_eq!(sink.paths[&a.me.short_id].map(30_000_000, 59_000_000), None);
+    }
+
+    #[test]
+    fn probe_reply_routine_filters_return_some_zero_while_malformed_returns_none() {
+        let (mut sink, mut src) = (node(1, 0), node(2, 1));
+        let mut data = [0u8; 40];
+        data[8..12].copy_from_slice(&src.me.short_id.get().to_be_bytes());
+        let mut req = [0u8; SIZE];
+        let mut reply = [0u8; SIZE];
+        let mut scratch = [0u8; SIZE];
+
+        // 1. Trigger probe request at t0.
+        let t0 = 10_000_000i64;
+        assert_eq!(sink.receive(&mut data, t0, t0, &mut req), Some(3));
+        assert_eq!(
+            src.receive(&mut req, t0 + 100, t0 + 110, &mut reply),
+            Some(2)
+        );
+
+        // 1a. Mismatched pending t1 -> routine ignore Some(0), preserves pending!
+        let mut wrong_t1 = reply;
+        wrong_t1[47] ^= 1;
+        assert_eq!(
+            sink.receive(&mut wrong_t1, t0 + 210, t0 + 210, &mut scratch),
+            Some(0)
+        );
+        assert_eq!(sink.paths[&src.me.short_id].pending, Some(t0));
+        assert_eq!(sink.paths[&src.me.short_id].last_good, None);
+
+        // 1b. validate_sample rejection (RTT > 500 ms bootstrap cap) -> routine ignore Some(0).
+        let mut slow_reply = reply;
+        assert_eq!(
+            sink.receive(&mut slow_reply, t0 + 700_000, t0 + 700_000, &mut scratch),
+            Some(0)
+        );
+        assert_eq!(sink.paths[&src.me.short_id].last_good, None);
+
+        // Valid reply succeeds and establishes low-RTT baseline (~200 us).
+        assert_eq!(
+            sink.receive(&mut reply, t0 + 210, t0 + 210, &mut scratch),
+            Some(0)
+        );
+        assert_eq!(sink.paths[&src.me.short_id].last_good, Some(t0 + 210));
+
+        // 2. Window spike filter (`window.push(point) == true`, RTT = 45 ms >> 1.2 ms threshold)
+        //    returns Some(0) and leaves previous last_good untouched.
+        let t1 = t0 + 200_000;
+        assert_eq!(sink.receive(&mut data, t1, t1, &mut req), Some(3));
+        assert_eq!(
+            src.receive(&mut req, t1 + 1_000, t1 + 1_010, &mut reply),
+            Some(2)
+        );
+        assert_eq!(
+            sink.receive(&mut reply, t1 + 45_010, t1 + 45_010, &mut scratch),
+            Some(0)
+        );
+        assert_eq!(sink.paths[&src.me.short_id].last_good, Some(t0 + 210));
+
+        // 3. HullSolveResult::Discontinuity (sudden +50 ms clock offset jump) returns Some(0)
+        //    and clears window/last_good for re-convergence.
+        let t2 = t1 + 200_000;
+        assert_eq!(sink.receive(&mut data, t2, t2, &mut req), Some(3));
+        assert_eq!(
+            src.receive(&mut req, t2 + 50_000 + 100, t2 + 50_000 + 110, &mut reply),
+            Some(2)
+        );
+        assert_eq!(
+            sink.receive(&mut reply, t2 + 210, t2 + 210, &mut scratch),
+            Some(0)
+        );
+        assert_eq!(sink.paths[&src.me.short_id].last_good, None);
+
+        // 4. Truly malformed probe frames still return None (mapped to -2 in md_media_receive).
+        let mut bad_kind = reply;
+        bad_kind[6] = 3;
+        assert_eq!(
+            sink.receive(&mut bad_kind, t2 + 300, t2 + 300, &mut scratch),
+            None
+        );
+        let mut bad_tier = reply;
+        bad_tier[7] = 4;
+        assert_eq!(
+            sink.receive(&mut bad_tier, t2 + 300, t2 + 300, &mut scratch),
+            None
+        );
+        let mut short_probe = [0u8; 60];
+        short_probe.copy_from_slice(&reply[..60]);
+        assert_eq!(
+            sink.receive(&mut short_probe, t2 + 300, t2 + 300, &mut scratch),
+            None
+        );
     }
 }

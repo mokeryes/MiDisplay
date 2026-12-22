@@ -747,6 +747,134 @@ namespace AudioMixer
         return d;
     }
 
+    // 在无 Level-3 虚拟声卡隔离时，对 ComputeWindowsDefaultOutputPolicy 结果叠加 Rust 同步组策略修正：
+    // 1) 硬不变量：只要 needLoopback == true（PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE），
+    //    严禁将 shouldSuppressNonSelfDefaultSessions 设为 true（否则静音非本进程会话会直接切断 Loopback 采集源！）；
+    // 2) 当默认输出同时播放本机音频且无 Level-3 虚拟声卡隔离时，保持 defaultSlotUsesLocalLoopback = false
+    //    与 shouldSuppressNonSelfDefaultSessions = false（本机应用直接发声到默认扬声器，Loopback 干净采集供多屏/远端/AEC，
+    //    无自断静音、无双倍回声）；
+    // 3) needDefaultRenderSlot 仅在默认输出需混入远端音源时开启，杜绝空建默认槽位重复播本机音。
+    inline WindowsDefaultOutputRoutingDecision ResolveWindowsDefaultOutputPolicyWithRustTakeover(
+        bool bypass,
+        bool defaultOutputRoutedLocal,
+        bool defaultOutputHasActiveRemote,
+        bool otherLocalOutputsNeedLoopback,
+        bool remoteSubscribesLocalSys,
+        bool localHostMuted,
+        bool wantAec,
+        bool defaultIsLoudspeaker,
+        bool rustLocalSyncTakeover) noexcept
+    {
+        auto d = ComputeWindowsDefaultOutputPolicy(
+            bypass,
+            defaultOutputRoutedLocal,
+            defaultOutputHasActiveRemote,
+            otherLocalOutputsNeedLoopback,
+            remoteSubscribesLocalSys,
+            localHostMuted,
+            wantAec,
+            defaultIsLoudspeaker);
+
+        if (rustLocalSyncTakeover)
+        {
+            d.defaultSlotUsesLocalLoopback = false;
+            d.needDefaultRenderSlot = !bypass && defaultOutputHasActiveRemote;
+            d.shouldSilenceDefault = false;
+            d.armLoopbackProbe = false;
+            d.shouldSuppressNonSelfDefaultSessions = false;
+        }
+
+        if (d.needLoopback)
+        {
+            d.shouldSuppressNonSelfDefaultSessions = false;
+        }
+        return d;
+    }
+
+    // 计算 Windows 系统默认渲染端点的 OS 硬件音量目标值（防 localHostVol² 二次衰减）：
+    // - 在 Windows 上，AudioDG 原生支持对 HDMI/DP 端点（PureSoftwareDigital）应用 IAudioEndpointVolume 标量音量：
+    //   当默认输出未走 MiDisplay/Rust 软件本地增益（!defaultLocalUsesSoftwareGain）时，
+    //   PureSoftwareDigital 按 OsEndpointHardware 语义由 OS 端点控制音量（纯本机时 round(localHostVol * outVol / 100)，
+    //   混入远端时为 outVol）；
+    // - 仅当软件/Rust 实际接管了默认输出本地源增益（defaultLocalUsesSoftwareGain == true）时，
+    //   才避免把 localHostVol 重复乘进 OS 硬件目标（PureSoftwareDigital 此时保持 100%，其余保持 split.hardwareTargetPercent）。
+    inline int ComputeWindowsDefaultHardwareTargetPercent(
+        int localHostVol,
+        bool localHostMuted,
+        int outputVol,
+        bool outputMuted,
+        OutputGainControlMode gainMode,
+        bool routesLocal,
+        bool hasActiveRemoteOnOut,
+        bool defaultLocalUsesSoftwareGain) noexcept
+    {
+        auto const effectiveMode =
+            (gainMode == OutputGainControlMode::PureSoftwareDigital && !defaultLocalUsesSoftwareGain)
+            ? OutputGainControlMode::OsEndpointHardware
+            : gainMode;
+        auto const split = ComputeCascadeGainSplit(localHostVol, localHostMuted, outputVol, outputMuted, effectiveMode);
+        bool const applyCascadeInHardware = !outputMuted
+            && routesLocal
+            && !hasActiveRemoteOnOut
+            && !localHostMuted
+            && (effectiveMode != OutputGainControlMode::PureSoftwareDigital)
+            && !defaultLocalUsesSoftwareGain;
+        if (!applyCascadeInHardware)
+        {
+            return split.hardwareTargetPercent;
+        }
+        return std::clamp(
+            static_cast<int>(std::lround(
+                static_cast<double>(std::clamp(localHostVol, 0, 100))
+                * static_cast<double>(std::clamp(outputVol, 0, 100)) / 100.0)),
+            0, 100);
+    }
+
+    struct WindowsMicPipelineDecision
+    {
+        bool needMicCapture{ false };
+        bool needVirtualMicRender{ false };
+
+        bool operator==(WindowsMicPipelineDecision const&) const = default;
+    };
+
+    // Windows 物理麦采集与虚拟麦渲染管线门控策略：
+    // 在 bypass == true 且无远端麦克风订阅/接收、无入站远端主麦、无显式跨机/AEC 本地共享需求且未在声学校准时，
+    // 彻底停用物理麦采集与虚拟麦渲染（杜绝 24/7 vmicNonZero 空转耗电与常亮系统麦克风指示灯）。
+    inline WindowsMicPipelineDecision ComputeWindowsMicPipelinePolicy(
+        bool bypass,
+        bool hasLocalMicUid,
+        bool micMutedNow,
+        bool calibrating,
+        bool hasRemoteMicSub,
+        bool hasRemoteMicReceiver,
+        bool hasIncomingRemoteMic,
+        bool explicitLocalMicSharingNeeded,
+        bool localRecvMic,
+        bool hasVirtualMicSink,
+        bool hasActiveMicGlobalId) noexcept
+    {
+        bool const allowMicPipelines = !bypass
+            || calibrating
+            || hasRemoteMicSub
+            || hasRemoteMicReceiver
+            || hasIncomingRemoteMic
+            || explicitLocalMicSharingNeeded;
+
+        WindowsMicPipelineDecision out{};
+        out.needMicCapture = allowMicPipelines
+            && hasLocalMicUid
+            && (!micMutedNow || calibrating)
+            && (hasRemoteMicSub
+                || (localRecvMic && hasVirtualMicSink)
+                || calibrating);
+        out.needVirtualMicRender = allowMicPipelines
+            && hasVirtualMicSink
+            && localRecvMic
+            && hasActiveMicGlobalId;
+        return out;
+    }
+
     // 折叠态经典主音量条多输出等比联动算法（与 macOS 100% 对称，纯 C++20 可单测）：
     // 以拖拽起始（或当前）各活跃输出音量为基准，按 targetMasterVolume 与均值之差同步平移并夹紧至 [0, 100]，零漂移。
     inline std::vector<int> ComputeProportionalMasterTargets(
