@@ -311,6 +311,7 @@ namespace AudioMixer
     public:
         static constexpr uint64_t kProbeDurationMs = 60u;
         static constexpr float kActiveEnergyThreshold = 0.0005f;
+        static constexpr float kPreMuteSignalThreshold = 1e-4f;
 
         enum class Verdict : int
         {
@@ -321,9 +322,15 @@ namespace AudioMixer
 
         void Begin(uint64_t nowMs, float preMutePeak) noexcept
         {
+            if (preMutePeak <= kPreMuteSignalThreshold)
+            {
+                // 尚未观测到非零静音前信号（> 1e-4f）之前严禁启动探针，防止 60ms 后误判 Survived
+                Reset();
+                return;
+            }
             m_active = true;
             m_startedAtMs = nowMs;
-            m_hadPreMuteSignal = (preMutePeak >= kActiveEnergyThreshold);
+            m_hadPreMuteSignal = true;
             m_postMutePeak = 0.0f;
             m_verdict = Verdict::Pending;
         }
@@ -338,6 +345,7 @@ namespace AudioMixer
         }
 
         bool IsActive() const noexcept { return m_active; }
+        bool HadPreMuteSignal() const noexcept { return m_hadPreMuteSignal; }
         Verdict CurrentVerdict() const noexcept { return m_verdict; }
 
         Verdict ObserveSample(uint64_t nowMs, float blockPeak) noexcept
@@ -358,8 +366,8 @@ namespace AudioMixer
             }
             if (nowMs >= m_startedAtMs + kProbeDurationMs)
             {
-                // 若静音前本身就在播放静音，不做误判（视为存活）；若静音前有声但静音后 60ms 彻底死寂，判定驱动耦合
-                m_verdict = m_hadPreMuteSignal ? Verdict::KilledByDriver : Verdict::Survived;
+                // 若从未观测到前置信号，绝不得在超时 60ms 后误判为 Survived，保持 Pending（未验证）
+                m_verdict = m_hadPreMuteSignal ? Verdict::KilledByDriver : Verdict::Pending;
                 m_active = false;
             }
             return m_verdict;
@@ -1342,6 +1350,7 @@ namespace AudioMixer
         // 附加诊断与状态查询
         bool IsRunning() const noexcept;
         bool IsDirectHardwareBypass() const noexcept;
+        bool IsDefaultOutputSoftwareLocalGainActive() const noexcept;
         LocalSilenceLevel CurrentSilenceLevel() const noexcept;
 
         // Phase 1 Rust Core (M7 零回声同步音频) 后端切换、声学偏移与 Log-Chirp 标定接口
