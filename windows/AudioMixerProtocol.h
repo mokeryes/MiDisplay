@@ -5,16 +5,21 @@
 
 #include "LanScanner.h"
 #include "PeerProtocol.h"
+#include "PhysicalTopology.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -241,6 +246,7 @@ namespace AudioMixer
         AudioEndpointKind kind{ AudioEndpointKind::BuiltInSpeaker };
         OutputGainControlMode gainMode{ OutputGainControlMode::OsEndpointHardware };
         std::optional<std::string> linkedDisplayKey;
+        std::optional<std::string> physicalDisplayKey; // 规范物理拓扑 PeerDisplayDescriptor.displayKey
         bool isOnline{ true };
         bool isSuspendedByDisconnect{ false };
 
@@ -1022,6 +1028,75 @@ namespace AudioMixer
         return static_cast<float>(clamped) / 100.0f;
     }
 
+    // 规范化 UTF-8 ContainerID GUID（去空白与大括号、统一小写、过滤全零 GUID）
+    inline std::string NormalizeContainerIdUtf8(std::string_view raw)
+    {
+        auto isTrim = [](char ch) noexcept {
+            return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\0';
+        };
+        size_t begin = 0u;
+        size_t end = raw.size();
+        while (begin < end && isTrim(raw[begin])) ++begin;
+        while (end > begin && isTrim(raw[end - 1u])) --end;
+        if (begin < end && raw[begin] == '{') ++begin;
+        if (end > begin && raw[end - 1u] == '}') --end;
+        while (begin < end && isTrim(raw[begin])) ++begin;
+        while (end > begin && isTrim(raw[end - 1u])) --end;
+        if (begin >= end)
+        {
+            return {};
+        }
+
+        std::string out;
+        out.reserve(end - begin);
+        bool hasNonZero = false;
+        for (size_t i = begin; i < end; ++i)
+        {
+            char ch = raw[i];
+            if (ch >= 'A' && ch <= 'Z')
+            {
+                ch = static_cast<char>(ch - 'A' + 'a');
+            }
+            if (ch != '0' && ch != '-')
+            {
+                hasNonZero = true;
+            }
+            out.push_back(ch);
+        }
+        return hasNonZero ? out : std::string{};
+    }
+
+    inline std::string NormalizeAudioTransportFamily(std::string_view raw)
+    {
+        std::string lower;
+        lower.reserve(raw.size());
+        for (unsigned char ch : raw)
+        {
+            if (ch >= 'A' && ch <= 'Z')
+            {
+                lower.push_back(static_cast<char>(ch - 'A' + 'a'));
+            }
+            else if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n')
+            {
+                lower.push_back(static_cast<char>(ch));
+            }
+        }
+        if (lower == "hdmi") return "hdmi";
+        if (lower == "dp" || lower == "displayport") return "dp";
+        if (lower == "usbc" || lower == "usb-c" || lower == "type-c" || lower == "typec") return "usbc";
+        return {};
+    }
+
+    // 仅限本机 WASAPI 枚举期携带的显示器硬件关联提示（绝不序列化进 0x41 网络 JSON）
+    struct LocalSpeakerHardwareHint
+    {
+        std::string containerId;
+        std::string transportFamily; // "hdmi" | "dp" | "usbc" | ""
+        std::string deviceDesc;
+
+        bool operator==(LocalSpeakerHardwareHint const&) const = default;
+    };
+
     struct OnlineDisplaySpeakerTarget
     {
         std::string displayId;
@@ -1029,6 +1104,10 @@ namespace AudioMixer
         bool supportsBleOrAdb{ false };
         bool supportsDdc{ false };
         bool hasPhysicalDisplay{ true };
+        std::string containerId;        // 规范化小写 GUID
+        std::string transportFamily;    // "hdmi" | "dp" | "usbc" | ""
+        std::string physicalDisplayKey; // 规范物理拓扑 displayKey（\\?\DISPLAY#...）
+        bool isInactive{ false };       // 软断开非活跃物理屏目标（用于保留 physicalDisplayKey 供拓扑过滤）
     };
 
     namespace CatalogMatchDetail
@@ -1092,9 +1171,19 @@ namespace AudioMixer
             return {};
         }
 
+        inline std::string InterfaceTagFromTransportFamily(std::string_view transportFamily)
+        {
+            std::string const norm = NormalizeAudioTransportFamily(transportFamily);
+            if (norm == "hdmi") return "HDMI";
+            if (norm == "dp") return "DP";
+            if (norm == "usbc") return "USB-C";
+            return {};
+        }
+
         inline void DisambiguateDuplicateDisplaySpeakerNames(
             std::vector<AudioEndpointDescriptor>& localOutputs,
-            std::vector<std::string> const& originalNames)
+            std::vector<std::string> const& originalNames,
+            std::map<std::string, LocalSpeakerHardwareHint> const& hardwareHintsByUid = {})
         {
             std::map<std::string, std::vector<size_t>> groupsByLowerName;
             for (size_t i = 0u; i < localOutputs.size(); ++i)
@@ -1124,6 +1213,22 @@ namespace AudioMixer
                     std::string tag = (idx < originalNames.size())
                         ? ExtractDisplayInterfaceTag(originalNames[idx])
                         : std::string{};
+                    if (tag.empty())
+                    {
+                        auto hIt = hardwareHintsByUid.find(localOutputs[idx].platformUid);
+                        if (hIt == hardwareHintsByUid.end())
+                        {
+                            hIt = hardwareHintsByUid.find(localOutputs[idx].globalId);
+                        }
+                        if (hIt != hardwareHintsByUid.end())
+                        {
+                            tag = InterfaceTagFromTransportFamily(hIt->second.transportFamily);
+                            if (tag.empty())
+                            {
+                                tag = ExtractDisplayInterfaceTag(hIt->second.deviceDesc);
+                            }
+                        }
+                    }
                     if (tag.empty() && localOutputs[idx].linkedDisplayKey.has_value())
                     {
                         tag = ExtractDisplayInterfaceTag(*localOutputs[idx].linkedDisplayKey);
@@ -1154,12 +1259,16 @@ namespace AudioMixer
                 std::sort(indices.begin(), indices.end(), [&](size_t a, size_t b) noexcept {
                     auto const& ea = localOutputs[a];
                     auto const& eb = localOutputs[b];
-                    std::string_view const ka = ea.linkedDisplayKey.has_value()
-                        ? std::string_view(*ea.linkedDisplayKey)
-                        : std::string_view{};
-                    std::string_view const kb = eb.linkedDisplayKey.has_value()
-                        ? std::string_view(*eb.linkedDisplayKey)
-                        : std::string_view{};
+                    std::string_view const ka = ea.physicalDisplayKey.has_value()
+                        ? std::string_view(*ea.physicalDisplayKey)
+                        : (ea.linkedDisplayKey.has_value()
+                            ? std::string_view(*ea.linkedDisplayKey)
+                            : std::string_view{});
+                    std::string_view const kb = eb.physicalDisplayKey.has_value()
+                        ? std::string_view(*eb.physicalDisplayKey)
+                        : (eb.linkedDisplayKey.has_value()
+                            ? std::string_view(*eb.linkedDisplayKey)
+                            : std::string_view{});
                     if (ka != kb) return ka < kb;
                     if (ea.platformUid != eb.platformUid) return ea.platformUid < eb.platformUid;
                     return ea.globalId < eb.globalId;
@@ -1172,11 +1281,13 @@ namespace AudioMixer
         }
     } // namespace CatalogMatchDetail
 
-    // 原地将真实本地 WASAPI .DisplaySpeaker 端点与在线外接屏配对（对齐 macOS AudioMixerCoordinator）：
-    // 更新 linkedDisplayKey、gainMode（BLE/ADB > DDC VCP 0x62 > 纯软件）与友好名，绝不额外合成 "display:<id>" 幽灵端点。
+    // 原地将真实本地 WASAPI .DisplaySpeaker 端点与在线/软断开外接屏配对（对齐 macOS AudioMixerCoordinator）：
+    // 匹配优先级：Tier 1 ContainerID 精确匹配 > Tier 2 transportFamily(HDMI/DP)+型号匹配 > Tier 3 名称/关键字/单屏兜底。
+    // 始终写入 physicalDisplayKey，同时保留 linkedDisplayKey 与 gainMode 原有语义（软断开目标降级 PureSoftwareDigital）。
     inline size_t BindDisplaySpeakersInPlace(
         std::vector<AudioEndpointDescriptor>& localOutputs,
-        std::vector<OnlineDisplaySpeakerTarget> const& onlineDisplays)
+        std::vector<OnlineDisplaySpeakerTarget> const& onlineDisplays,
+        std::map<std::string, LocalSpeakerHardwareHint> const& hardwareHintsByUid = {})
     {
         if (localOutputs.empty())
         {
@@ -1192,75 +1303,215 @@ namespace AudioMixer
 
         if (onlineDisplays.empty())
         {
-            CatalogMatchDetail::DisambiguateDuplicateDisplaySpeakerNames(localOutputs, originalNames);
+            CatalogMatchDetail::DisambiguateDuplicateDisplaySpeakerNames(
+                localOutputs, originalNames, hardwareHintsByUid);
             return 0u;
         }
 
-        size_t physicalCount = 0u;
-        size_t singlePhysicalIdx = 0u;
+        size_t totalPhysicalCount = 0u;
+        size_t singleAnyPhysicalIdx = 0u;
+        size_t activePhysicalCount = 0u;
+        size_t singleActivePhysicalIdx = 0u;
         std::vector<std::string> lowerDisplayNames;
+        std::vector<std::string> targetContainerIds;
+        std::vector<std::string> targetTransports;
         lowerDisplayNames.reserve(onlineDisplays.size());
+        targetContainerIds.reserve(onlineDisplays.size());
+        targetTransports.reserve(onlineDisplays.size());
         for (size_t i = 0u; i < onlineDisplays.size(); ++i)
         {
             lowerDisplayNames.push_back(CatalogMatchDetail::ToAsciiLower(onlineDisplays[i].friendlyName));
+            targetContainerIds.push_back(NormalizeContainerIdUtf8(onlineDisplays[i].containerId));
+            targetTransports.push_back(NormalizeAudioTransportFamily(onlineDisplays[i].transportFamily));
             if (onlineDisplays[i].hasPhysicalDisplay)
             {
-                ++physicalCount;
-                singlePhysicalIdx = i;
+                ++totalPhysicalCount;
+                singleAnyPhysicalIdx = i;
+                if (!onlineDisplays[i].isInactive)
+                {
+                    ++activePhysicalCount;
+                    singleActivePhysicalIdx = i;
+                }
             }
         }
-        if (physicalCount == 0u)
+        if (totalPhysicalCount == 0u)
         {
-            CatalogMatchDetail::DisambiguateDuplicateDisplaySpeakerNames(localOutputs, originalNames);
+            CatalogMatchDetail::DisambiguateDuplicateDisplaySpeakerNames(
+                localOutputs, originalNames, hardwareHintsByUid);
             return 0u;
         }
 
         std::vector<bool> displayBound(onlineDisplays.size(), false);
         size_t boundCount = 0u;
 
-        auto findMatchIndex = [&](std::string const& epLower) -> std::optional<size_t> {
-            // 1. 名称精确/包含匹配（严格限定物理在位目标，优先 BLE/ADB 智能屏，优先尚未配对的显示器）
-            for (int pass = 0; pass < 2; ++pass)
+        auto findHintFor = [&](AudioEndpointDescriptor const& ep) -> LocalSpeakerHardwareHint const* {
+            if (auto it = hardwareHintsByUid.find(ep.platformUid); it != hardwareHintsByUid.end())
             {
-                bool const requireBle = (pass == 0);
+                return &it->second;
+            }
+            if (auto it = hardwareHintsByUid.find(ep.globalId); it != hardwareHintsByUid.end())
+            {
+                return &it->second;
+            }
+            return nullptr;
+        };
+
+        auto findMatchIndex = [&](
+            std::string const& epLower,
+            std::string const& epContainerId,
+            std::string const& epTransport,
+            std::string const& epDescLower) -> std::optional<size_t>
+        {
+            auto nameMatches = [&](size_t i) -> bool {
+                std::string const& dn = lowerDisplayNames[i];
+                if (dn.empty()) return false;
+                if (!epLower.empty()
+                    && (epLower.find(dn) != std::string::npos || dn.find(epLower) != std::string::npos))
+                {
+                    return true;
+                }
+                if (!epDescLower.empty()
+                    && (epDescLower.find(dn) != std::string::npos || dn.find(epDescLower) != std::string::npos))
+                {
+                    return true;
+                }
+                return false;
+            };
+
+            // Tier 1: ContainerID 精确匹配（最高优先级，忽略大小写且已过滤全零 GUID）
+            if (!epContainerId.empty())
+            {
                 for (int unusedPass = 0; unusedPass < 2; ++unusedPass)
                 {
                     bool const onlyUnused = (unusedPass == 0);
-                    for (size_t i = 0u; i < onlineDisplays.size(); ++i)
+                    for (int activePass = 0; activePass < 2; ++activePass)
                     {
-                        if (!onlineDisplays[i].hasPhysicalDisplay) continue;
-                        if (requireBle && !onlineDisplays[i].supportsBleOrAdb) continue;
-                        if (onlyUnused && displayBound[i]) continue;
-                        std::string const& dn = lowerDisplayNames[i];
-                        if (!dn.empty() && !epLower.empty()
-                            && (epLower.find(dn) != std::string::npos || dn.find(epLower) != std::string::npos))
+                        bool const onlyActive = (activePass == 0);
+                        for (size_t i = 0u; i < onlineDisplays.size(); ++i)
                         {
-                            return i;
+                            if (!onlineDisplays[i].hasPhysicalDisplay) continue;
+                            if (onlyUnused && displayBound[i]) continue;
+                            if (onlyActive && onlineDisplays[i].isInactive) continue;
+                            if (!targetContainerIds[i].empty() && targetContainerIds[i] == epContainerId)
+                            {
+                                return i;
+                            }
                         }
                     }
                 }
             }
 
-            // 2. Redmi / Xiaomi 关键字匹配优先绑定物理在位且支持 BLE/ADB 的智能屏
-            if (CatalogMatchDetail::ContainsRedmiKeyword(epLower))
+            // Tier 2: transportFamily (HDMI vs DP) + EDID/型号名匹配；其次唯一同接口未配对目标
+            if (!epTransport.empty())
             {
                 for (int unusedPass = 0; unusedPass < 2; ++unusedPass)
                 {
                     bool const onlyUnused = (unusedPass == 0);
-                    for (size_t i = 0u; i < onlineDisplays.size(); ++i)
+                    for (int activePass = 0; activePass < 2; ++activePass)
                     {
-                        if (!onlineDisplays[i].hasPhysicalDisplay) continue;
-                        if (onlyUnused && displayBound[i]) continue;
-                        if (onlineDisplays[i].supportsBleOrAdb)
+                        bool const onlyActive = (activePass == 0);
+                        for (int blePass = 0; blePass < 2; ++blePass)
                         {
-                            return i;
+                            bool const requireBle = (blePass == 0);
+                            for (size_t i = 0u; i < onlineDisplays.size(); ++i)
+                            {
+                                if (!onlineDisplays[i].hasPhysicalDisplay) continue;
+                                if (onlyUnused && displayBound[i]) continue;
+                                if (onlyActive && onlineDisplays[i].isInactive) continue;
+                                if (requireBle && !onlineDisplays[i].supportsBleOrAdb) continue;
+                                if (targetTransports[i] != epTransport) continue;
+                                bool const modelMatch = nameMatches(i)
+                                    || ((CatalogMatchDetail::ContainsRedmiKeyword(epLower)
+                                            || CatalogMatchDetail::ContainsRedmiKeyword(epDescLower))
+                                        && CatalogMatchDetail::ContainsRedmiKeyword(lowerDisplayNames[i]));
+                                if (modelMatch)
+                                {
+                                    return i;
+                                }
+                            }
                         }
                     }
                 }
-                for (size_t i = 0u; i < onlineDisplays.size(); ++i)
+
+                // 若同接口仅存在唯一未配对的物理目标（如双同名屏幕一走 DP 一走 HDMI，音频名泛化为 GPU High Definition Audio）
+                for (int activePass = 0; activePass < 2; ++activePass)
                 {
-                    if (!onlineDisplays[i].hasPhysicalDisplay) continue;
-                    if (!displayBound[i]) return i;
+                    bool const onlyActive = (activePass == 0);
+                    std::optional<size_t> uniqueIdx;
+                    size_t matchCount = 0u;
+                    for (size_t i = 0u; i < onlineDisplays.size(); ++i)
+                    {
+                        if (!onlineDisplays[i].hasPhysicalDisplay || displayBound[i]) continue;
+                        if (onlyActive && onlineDisplays[i].isInactive) continue;
+                        if (targetTransports[i] == epTransport)
+                        {
+                            uniqueIdx = i;
+                            ++matchCount;
+                        }
+                    }
+                    if (matchCount == 1u && uniqueIdx.has_value())
+                    {
+                        return *uniqueIdx;
+                    }
+                }
+            }
+
+            // Tier 3a: 名称精确/包含匹配（活跃优先，BLE/ADB 优先，尚未配对优先）
+            for (int activePass = 0; activePass < 2; ++activePass)
+            {
+                bool const onlyActive = (activePass == 0);
+                for (int pass = 0; pass < 2; ++pass)
+                {
+                    bool const requireBle = (pass == 0);
+                    for (int unusedPass = 0; unusedPass < 2; ++unusedPass)
+                    {
+                        bool const onlyUnused = (unusedPass == 0);
+                        for (size_t i = 0u; i < onlineDisplays.size(); ++i)
+                        {
+                            if (!onlineDisplays[i].hasPhysicalDisplay) continue;
+                            if (onlyActive && onlineDisplays[i].isInactive) continue;
+                            if (requireBle && !onlineDisplays[i].supportsBleOrAdb) continue;
+                            if (onlyUnused && displayBound[i]) continue;
+                            if (nameMatches(i))
+                            {
+                                return i;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Tier 3b: Redmi / Xiaomi 关键字匹配优先绑定活跃且支持 BLE/ADB 的智能屏
+            if (CatalogMatchDetail::ContainsRedmiKeyword(epLower)
+                || CatalogMatchDetail::ContainsRedmiKeyword(epDescLower))
+            {
+                for (int activePass = 0; activePass < 2; ++activePass)
+                {
+                    bool const onlyActive = (activePass == 0);
+                    for (int unusedPass = 0; unusedPass < 2; ++unusedPass)
+                    {
+                        bool const onlyUnused = (unusedPass == 0);
+                        for (size_t i = 0u; i < onlineDisplays.size(); ++i)
+                        {
+                            if (!onlineDisplays[i].hasPhysicalDisplay) continue;
+                            if (onlyActive && onlineDisplays[i].isInactive) continue;
+                            if (onlyUnused && displayBound[i]) continue;
+                            if (onlineDisplays[i].supportsBleOrAdb)
+                            {
+                                return i;
+                            }
+                        }
+                    }
+                }
+                for (int activePass = 0; activePass < 2; ++activePass)
+                {
+                    bool const onlyActive = (activePass == 0);
+                    for (size_t i = 0u; i < onlineDisplays.size(); ++i)
+                    {
+                        if (!onlineDisplays[i].hasPhysicalDisplay) continue;
+                        if (onlyActive && onlineDisplays[i].isInactive) continue;
+                        if (!displayBound[i]) return i;
+                    }
                 }
                 for (size_t i = 0u; i < onlineDisplays.size(); ++i)
                 {
@@ -1269,10 +1520,14 @@ namespace AudioMixer
                 return std::nullopt;
             }
 
-            // 3. 唯一物理在位外接屏兜底规则
-            if (physicalCount == 1u)
+            // Tier 3c: 唯一物理在位外接屏兜底规则
+            if (activePhysicalCount == 1u)
             {
-                return singlePhysicalIdx;
+                return singleActivePhysicalIdx;
+            }
+            if (activePhysicalCount == 0u && totalPhysicalCount == 1u)
+            {
+                return singleAnyPhysicalIdx;
             }
 
             return std::nullopt;
@@ -1284,8 +1539,21 @@ namespace AudioMixer
             {
                 continue;
             }
+            LocalSpeakerHardwareHint const* hint = findHintFor(ep);
             std::string const epLower = CatalogMatchDetail::ToAsciiLower(ep.displayName);
-            auto const matchIdx = findMatchIndex(epLower);
+            std::string const epContainerId = hint ? NormalizeContainerIdUtf8(hint->containerId) : std::string{};
+            std::string epTransport = hint ? NormalizeAudioTransportFamily(hint->transportFamily) : std::string{};
+            std::string const epDescLower = hint ? CatalogMatchDetail::ToAsciiLower(hint->deviceDesc) : std::string{};
+            if (epTransport.empty())
+            {
+                epTransport = NormalizeAudioTransportFamily(CatalogMatchDetail::ExtractDisplayInterfaceTag(ep.displayName));
+            }
+            if (epTransport.empty() && hint != nullptr)
+            {
+                epTransport = NormalizeAudioTransportFamily(CatalogMatchDetail::ExtractDisplayInterfaceTag(hint->deviceDesc));
+            }
+
+            auto const matchIdx = findMatchIndex(epLower, epContainerId, epTransport, epDescLower);
             if (!matchIdx.has_value())
             {
                 continue;
@@ -1293,12 +1561,19 @@ namespace AudioMixer
 
             auto const& target = onlineDisplays[*matchIdx];
             displayBound[*matchIdx] = true;
-            ep.linkedDisplayKey = target.displayId;
-            if (target.supportsBleOrAdb)
+            if (!target.physicalDisplayKey.empty())
+            {
+                ep.physicalDisplayKey = target.physicalDisplayKey;
+            }
+            if (!target.displayId.empty())
+            {
+                ep.linkedDisplayKey = target.displayId;
+            }
+            if (!target.isInactive && target.supportsBleOrAdb)
             {
                 ep.gainMode = OutputGainControlMode::SmartMonitorBleAdb;
             }
-            else if (target.supportsDdc)
+            else if (!target.isInactive && target.supportsDdc)
             {
                 ep.gainMode = OutputGainControlMode::DdcHardwareVcp62;
             }
@@ -1312,9 +1587,322 @@ namespace AudioMixer
             }
             ++boundCount;
         }
-        CatalogMatchDetail::DisambiguateDuplicateDisplaySpeakerNames(localOutputs, originalNames);
+        CatalogMatchDetail::DisambiguateDuplicateDisplaySpeakerNames(
+            localOutputs, originalNames, hardwareHintsByUid);
         return boundCount;
     }
+
+    // =========================================================================
+    // 3.8 物理拓扑驱动的音频动态归一、禁静音共享功放保护与 10s 路由承接（与 macOS 对称）
+    // =========================================================================
+
+    inline std::string NormalizeTopologyEndpointKey(std::string_view endpointKey)
+    {
+        auto parsed = PhysicalTopology::ParseEndpointKey(endpointKey);
+        if (!parsed.has_value())
+        {
+            return CatalogMatchDetail::ToAsciiLower(endpointKey);
+        }
+        return PhysicalTopology::MakeEndpointKey(
+            parsed->first,
+            CatalogMatchDetail::ToAsciiLower(parsed->second));
+    }
+
+    struct PhysicalTopologyAudioEndpointDecision
+    {
+        bool isVisible{ true };
+        bool isInactiveSharedOrOffDisplay{ false };
+        bool belongsToSharedPhysicalMonitor{ false };
+        std::string projectedDisplayName;
+        std::string monitorStableKey;
+        std::string endpointKey;
+        std::string activePortKind;
+
+        bool operator==(PhysicalTopologyAudioEndpointDecision const&) const = default;
+    };
+
+    struct PhysicalTopologyAudioProjection
+    {
+        std::map<std::string, PhysicalTopologyAudioEndpointDecision> byGlobalId;
+        std::map<std::string, std::string> activeEndpointKeyByMonitor;
+        std::map<std::string, std::string> monitorKeyByNormalizedEndpointKey;
+
+        bool IsEndpointVisible(std::string const& globalId) const noexcept
+        {
+            auto it = byGlobalId.find(globalId);
+            return (it == byGlobalId.end()) ? true : it->second.isVisible;
+        }
+
+        bool IsEndpointInactive(std::string const& globalId) const noexcept
+        {
+            auto it = byGlobalId.find(globalId);
+            return (it != byGlobalId.end()) && it->second.isInactiveSharedOrOffDisplay;
+        }
+
+        // 铁律：共享物理显示器的非活跃（已切走）音频端点严禁触发 BLE/ADB 或 DDC 硬件静音，避免把对端正在听的共享功放静音！
+        bool ShouldBlockDisplayHardwareMute(std::string const& globalId) const noexcept
+        {
+            auto it = byGlobalId.find(globalId);
+            if (it == byGlobalId.end()) return false;
+            return it->second.belongsToSharedPhysicalMonitor && it->second.isInactiveSharedOrOffDisplay;
+        }
+
+        std::string ProjectedNameFor(AudioEndpointDescriptor const& ep) const
+        {
+            auto it = byGlobalId.find(ep.globalId);
+            if (it != byGlobalId.end() && !it->second.projectedDisplayName.empty())
+            {
+                return it->second.projectedDisplayName;
+            }
+            return ep.displayName;
+        }
+    };
+
+    // 纯函数守卫：AudioMixerEngine Level-2 显示器功放静音必须避开被切走的共享物理显示器
+    inline constexpr bool ShouldAllowLevel2DisplayHardwareMute(
+        AudioEndpointKind defaultRenderKind,
+        bool hasDisplayMuteCallback,
+        bool isBlockedSharedDisplay) noexcept
+    {
+        return defaultRenderKind == AudioEndpointKind::DisplaySpeaker
+            && hasDisplayMuteCallback
+            && !isBlockedSharedDisplay;
+    }
+
+    inline PhysicalTopologyAudioProjection ResolvePhysicalTopologyAudioVisibility(
+        std::vector<AudioEndpointDescriptor> const& catalog,
+        PhysicalTopology::ResolvedPhysicalTopology const& topology)
+    {
+        PhysicalTopologyAudioProjection proj{};
+
+        std::unordered_set<std::string> onlineDisplaySpeakerNormEps;
+        onlineDisplaySpeakerNormEps.reserve(catalog.size());
+        for (auto const& ep : catalog)
+        {
+            if (ep.isInput || !ep.isOnline || ep.kind != AudioEndpointKind::DisplaySpeaker) continue;
+            if (!ep.physicalDisplayKey.has_value() || ep.physicalDisplayKey->empty()) continue;
+            onlineDisplaySpeakerNormEps.insert(
+                NormalizeTopologyEndpointKey(PhysicalTopology::MakeEndpointKey(ep.hostId, *ep.physicalDisplayKey)));
+        }
+
+        struct MonitorAudioInfo
+        {
+            PhysicalTopology::ResolvedPhysicalMonitor const* monitor{ nullptr };
+            std::string activeNormEpKey;
+            std::string activeRawEpKey;
+            std::string activePortKind;
+        };
+
+        std::vector<MonitorAudioInfo> monInfos;
+        monInfos.reserve(topology.monitors.size());
+        std::unordered_map<std::string, size_t> monitorInfoIndexByNormEp;
+
+        for (auto const& mon : topology.monitors)
+        {
+            MonitorAudioInfo info{};
+            info.monitor = &mon;
+
+            if (mon.merged)
+            {
+                // 1. 明确 active 端口优先
+                for (auto const& p : mon.ports)
+                {
+                    if (p.active && p.endpointKey.has_value() && !p.endpointKey->empty())
+                    {
+                        info.activeRawEpKey = *p.endpointKey;
+                        info.activeNormEpKey = NormalizeTopologyEndpointKey(*p.endpointKey);
+                        info.activePortKind = p.kind;
+                        break;
+                    }
+                }
+                // 2. needsActiveChoice（双端同时在线尚未择主）时，确定性选择唯一有效活跃端口，杜绝重复与全隐
+                if (info.activeNormEpKey.empty() && mon.needsActiveChoice)
+                {
+                    PhysicalTopology::ResolvedPhysicalPort const* best = nullptr;
+                    bool bestOnlineInCatalog = false;
+                    for (auto const& p : mon.ports)
+                    {
+                        if (p.host < 0 || !p.endpointKey.has_value() || p.endpointKey->empty()) continue;
+                        std::string const normEp = NormalizeTopologyEndpointKey(*p.endpointKey);
+                        bool const inCat = onlineDisplaySpeakerNormEps.contains(normEp);
+                        if (!best)
+                        {
+                            best = &p;
+                            bestOnlineInCatalog = inCat;
+                            continue;
+                        }
+                        if (inCat != bestOnlineInCatalog)
+                        {
+                            if (inCat) { best = &p; bestOnlineInCatalog = true; }
+                            continue;
+                        }
+                        if (p.confirmed != best->confirmed)
+                        {
+                            if (p.confirmed) { best = &p; bestOnlineInCatalog = inCat; }
+                            continue;
+                        }
+                        if (p.host != best->host)
+                        {
+                            if (p.host < best->host) { best = &p; bestOnlineInCatalog = inCat; }
+                            continue;
+                        }
+                        if (*p.endpointKey < *best->endpointKey)
+                        {
+                            best = &p;
+                            bestOnlineInCatalog = inCat;
+                        }
+                    }
+                    if (best != nullptr && best->endpointKey.has_value())
+                    {
+                        info.activeRawEpKey = *best->endpointKey;
+                        info.activeNormEpKey = NormalizeTopologyEndpointKey(*best->endpointKey);
+                        info.activePortKind = best->kind;
+                    }
+                }
+            }
+            else if (!mon.off)
+            {
+                for (auto const& p : mon.ports)
+                {
+                    if (p.active && p.endpointKey.has_value() && !p.endpointKey->empty())
+                    {
+                        info.activeRawEpKey = *p.endpointKey;
+                        info.activeNormEpKey = NormalizeTopologyEndpointKey(*p.endpointKey);
+                        info.activePortKind = p.kind;
+                        break;
+                    }
+                }
+                if (info.activeNormEpKey.empty() && !mon.endpointKeys.empty())
+                {
+                    info.activeRawEpKey = mon.endpointKeys.front();
+                    info.activeNormEpKey = NormalizeTopologyEndpointKey(info.activeRawEpKey);
+                    if (!mon.ports.empty())
+                    {
+                        info.activePortKind = mon.ports.front().kind;
+                    }
+                }
+            }
+
+            size_t const infoIdx = monInfos.size();
+            if (!info.activeRawEpKey.empty())
+            {
+                proj.activeEndpointKeyByMonitor[mon.stableKey] = info.activeRawEpKey;
+            }
+            for (auto const& epKey : mon.endpointKeys)
+            {
+                std::string const normEp = NormalizeTopologyEndpointKey(epKey);
+                monitorInfoIndexByNormEp.emplace(normEp, infoIdx);
+                proj.monitorKeyByNormalizedEndpointKey.emplace(normEp, mon.stableKey);
+            }
+            for (auto const& p : mon.ports)
+            {
+                if (p.endpointKey.has_value() && !p.endpointKey->empty())
+                {
+                    std::string const normEp = NormalizeTopologyEndpointKey(*p.endpointKey);
+                    monitorInfoIndexByNormEp.emplace(normEp, infoIdx);
+                    proj.monitorKeyByNormalizedEndpointKey.emplace(normEp, mon.stableKey);
+                }
+            }
+            monInfos.push_back(std::move(info));
+        }
+
+        // 逐端点判定可见性与物理显示器名称投影
+        std::map<std::string, std::vector<std::string>> visibleDisplaySpeakerGlobalIdsByLowerName;
+        for (auto const& ep : catalog)
+        {
+            if (ep.isInput) continue;
+            PhysicalTopologyAudioEndpointDecision dec{};
+            dec.isVisible = true;
+            dec.isInactiveSharedOrOffDisplay = false;
+            dec.belongsToSharedPhysicalMonitor = false;
+            dec.projectedDisplayName = ep.displayName;
+
+            if (ep.kind == AudioEndpointKind::DisplaySpeaker
+                && ep.physicalDisplayKey.has_value()
+                && !ep.physicalDisplayKey->empty())
+            {
+                std::string const epKey = PhysicalTopology::MakeEndpointKey(ep.hostId, *ep.physicalDisplayKey);
+                std::string const normEpKey = NormalizeTopologyEndpointKey(epKey);
+                dec.endpointKey = epKey;
+                if (auto it = monitorInfoIndexByNormEp.find(normEpKey); it != monitorInfoIndexByNormEp.end())
+                {
+                    auto const& info = monInfos[it->second];
+                    auto const& mon = *info.monitor;
+                    dec.monitorStableKey = mon.stableKey;
+                    dec.belongsToSharedPhysicalMonitor = mon.merged;
+                    bool const isActive = !info.activeNormEpKey.empty() && (normEpKey == info.activeNormEpKey);
+                    dec.isVisible = isActive;
+                    dec.isInactiveSharedOrOffDisplay = !isActive;
+                    dec.activePortKind = info.activePortKind;
+                    if (!mon.name.empty())
+                    {
+                        dec.projectedDisplayName = mon.name;
+                    }
+                    if (isActive && ep.isOnline)
+                    {
+                        visibleDisplaySpeakerGlobalIdsByLowerName[CatalogMatchDetail::ToAsciiLower(dec.projectedDisplayName)]
+                            .push_back(ep.globalId);
+                    }
+                }
+            }
+            proj.byGlobalId[ep.globalId] = std::move(dec);
+        }
+
+        // 仅当两台不同活跃物理显示器投影名完全重名时，追加简短接口/序号后缀
+        for (auto& [lowerName, globalIds] : visibleDisplaySpeakerGlobalIdsByLowerName)
+        {
+            (void)lowerName;
+            if (globalIds.size() < 2u) continue;
+            std::unordered_set<std::string> distinctMonitors;
+            for (auto const& gid : globalIds)
+            {
+                distinctMonitors.insert(proj.byGlobalId[gid].monitorStableKey);
+            }
+            if (distinctMonitors.size() < 2u) continue;
+
+            std::vector<std::string> tags;
+            tags.reserve(globalIds.size());
+            bool allTagsDistinct = true;
+            for (auto const& gid : globalIds)
+            {
+                std::string tag = CatalogMatchDetail::InterfaceTagFromTransportFamily(
+                    proj.byGlobalId[gid].activePortKind);
+                if (tag.empty() || std::find(tags.begin(), tags.end(), tag) != tags.end())
+                {
+                    allTagsDistinct = false;
+                    break;
+                }
+                tags.push_back(std::move(tag));
+            }
+            if (allTagsDistinct)
+            {
+                for (size_t i = 0u; i < globalIds.size(); ++i)
+                {
+                    proj.byGlobalId[globalIds[i]].projectedDisplayName += " (" + tags[i] + ")";
+                }
+            }
+            else
+            {
+                std::sort(globalIds.begin(), globalIds.end(), [&](std::string const& a, std::string const& b) {
+                    auto const& da = proj.byGlobalId[a];
+                    auto const& db = proj.byGlobalId[b];
+                    if (da.monitorStableKey != db.monitorStableKey)
+                    {
+                        return da.monitorStableKey < db.monitorStableKey;
+                    }
+                    return a < b;
+                });
+                for (size_t i = 0u; i < globalIds.size(); ++i)
+                {
+                    proj.byGlobalId[globalIds[i]].projectedDisplayName += " #" + std::to_string(i + 1u);
+                }
+            }
+        }
+
+        return proj;
+    }
+
+    inline constexpr uint64_t kMonitorAudioTransferWindowMs = 10000u;
 
     struct AudioTileMutationPacket
     {
@@ -1329,6 +1917,157 @@ namespace AudioMixer
         std::string writerHostId;
 
         bool operator==(AudioTileMutationPacket const&) const = default;
+    };
+
+    struct PendingMonitorAudioTransfer
+    {
+        std::string monitorStableKey;
+        std::string targetEndpointKey;      // 规范化 "<localHostId>|<lowerDisplayKey>"
+        std::vector<std::string> routedHostIds; // 已归一化（可为空，表示原端点无路由，防止默认播种误开）
+        bool wasFocused{ false };
+        uint64_t expiresAtMs{ 0u };
+
+        bool operator==(PendingMonitorAudioTransfer const&) const = default;
+    };
+
+    struct MonitorAudioTransferConsumeResult
+    {
+        std::vector<AudioTileMutationPacket> mutations;
+        std::optional<std::string> newFocusedOutputId;
+        size_t consumedCount{ 0u };
+    };
+
+    // 10s 热插拔单写者路由承接管理器（覆盖默认路由播种，空路由不误开，超时自动放弃）
+    class MonitorAudioTransferManager
+    {
+    public:
+        void Register(
+            std::string monitorStableKey,
+            std::string_view targetEndpointKey,
+            std::vector<std::string> const& routedHostIds,
+            bool wasFocused,
+            uint64_t nowMs,
+            uint64_t windowMs = kMonitorAudioTransferWindowMs)
+        {
+            std::string const normTarget = NormalizeTopologyEndpointKey(targetEndpointKey);
+            if (normTarget.empty()) return;
+
+            PruneExpired(nowMs);
+            m_pending.erase(
+                std::remove_if(
+                    m_pending.begin(),
+                    m_pending.end(),
+                    [&](PendingMonitorAudioTransfer const& p) {
+                        return p.targetEndpointKey == normTarget
+                            || (!monitorStableKey.empty() && p.monitorStableKey == monitorStableKey);
+                    }),
+                m_pending.end());
+
+            PendingMonitorAudioTransfer entry{};
+            entry.monitorStableKey = std::move(monitorStableKey);
+            entry.targetEndpointKey = normTarget;
+            entry.routedHostIds = NormalizeRoutedHostIds(routedHostIds);
+            entry.wasFocused = wasFocused;
+            entry.expiresAtMs = nowMs + windowMs;
+            m_pending.push_back(std::move(entry));
+        }
+
+        void PruneExpired(uint64_t nowMs)
+        {
+            m_pending.erase(
+                std::remove_if(
+                    m_pending.begin(),
+                    m_pending.end(),
+                    [nowMs](PendingMonitorAudioTransfer const& p) {
+                        return nowMs > p.expiresAtMs;
+                    }),
+                m_pending.end());
+        }
+
+        bool HasPendingForEndpointKey(std::string_view endpointKey, uint64_t nowMs) const
+        {
+            std::string const norm = NormalizeTopologyEndpointKey(endpointKey);
+            for (auto const& p : m_pending)
+            {
+                if (nowMs <= p.expiresAtMs && p.targetEndpointKey == norm)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        size_t PendingCount() const noexcept { return m_pending.size(); }
+
+        void Clear() { m_pending.clear(); }
+
+        template <typename NextStampFn>
+        MonitorAudioTransferConsumeResult TryConsumeForCatalog(
+            DistributedAudioMixerState& state,
+            std::vector<AudioEndpointDescriptor> const& catalog,
+            std::string_view localHostId,
+            uint64_t nowMs,
+            NextStampFn&& nextStamp)
+        {
+            MonitorAudioTransferConsumeResult result{};
+            PruneExpired(nowMs);
+            if (m_pending.empty() || localHostId.empty())
+            {
+                return result;
+            }
+
+            for (auto const& ep : catalog)
+            {
+                if (ep.isInput
+                    || !ep.isOnline
+                    || ep.kind != AudioEndpointKind::DisplaySpeaker
+                    || ep.hostId != localHostId
+                    || !ep.physicalDisplayKey.has_value()
+                    || ep.physicalDisplayKey->empty())
+                {
+                    continue;
+                }
+
+                std::string const normEp = NormalizeTopologyEndpointKey(
+                    PhysicalTopology::MakeEndpointKey(ep.hostId, *ep.physicalDisplayKey));
+                auto it = std::find_if(
+                    m_pending.begin(),
+                    m_pending.end(),
+                    [&](PendingMonitorAudioTransfer const& p) {
+                        return p.targetEndpointKey == normEp && nowMs <= p.expiresAtMs;
+                    });
+                if (it == m_pending.end())
+                {
+                    continue;
+                }
+
+                PendingMonitorAudioTransfer transfer = std::move(*it);
+                m_pending.erase(it);
+
+                auto const normalizedRoutes = NormalizeRoutedHostIds(transfer.routedHostIds);
+                auto const stamp = nextStamp();
+                state.outputRoutes[ep.globalId] = normalizedRoutes;
+                state.outputRouteStamps[ep.globalId] = stamp;
+
+                AudioTileMutationPacket mut{};
+                mut.entityKind = "outputRoute";
+                mut.entityId = ep.globalId;
+                mut.routedHostIds = normalizedRoutes;
+                mut.lamportSeq = stamp.lamportSeq;
+                mut.writerHostId = stamp.writerHostId;
+                result.mutations.push_back(std::move(mut));
+
+                if (transfer.wasFocused)
+                {
+                    result.newFocusedOutputId = ep.globalId;
+                }
+                ++result.consumedCount;
+            }
+            return result;
+        }
+
+    private:
+        std::vector<PendingMonitorAudioTransfer> m_pending;
     };
 
     struct AudioGlobalVolumeStepPacket
@@ -1440,6 +2179,14 @@ namespace AudioMixer
             {
                 obj["linkedDisplayKey"] = Value(nullptr);
             }
+            if (d.physicalDisplayKey.has_value())
+            {
+                obj["physicalDisplayKey"] = Value(*d.physicalDisplayKey);
+            }
+            else
+            {
+                obj["physicalDisplayKey"] = Value(nullptr);
+            }
             obj["isOnline"] = Value(d.isOnline);
             obj["isSuspendedByDisconnect"] = Value(d.isSuspendedByDisconnect);
             return Value(std::move(obj));
@@ -1472,6 +2219,10 @@ namespace AudioMixer
             if (auto const* f = v->Get("linkedDisplayKey"); f && f->IsString())
             {
                 d.linkedDisplayKey = f->AsString();
+            }
+            if (auto const* f = v->Get("physicalDisplayKey"); f && f->IsString() && !f->AsString().empty())
+            {
+                d.physicalDisplayKey = f->AsString();
             }
             if (auto const* f = v->Get("isOnline")) d.isOnline = f->AsBool(true);
             if (auto const* f = v->Get("isSuspendedByDisconnect")) d.isSuspendedByDisconnect = f->AsBool(false);
