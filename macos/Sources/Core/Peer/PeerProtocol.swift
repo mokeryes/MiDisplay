@@ -789,8 +789,14 @@ struct PeerDisplayDescriptor: Codable, Equatable, Identifiable, Sendable {
     var manufactureWeek: Int?
     var manufactureYear: Int?
     var transportFamily: String?
+    let refreshRateHz: Int?
 
     var id: String { displayKey }
+
+    static func normalizeRefreshRateHz(_ raw: Int?) -> Int? {
+        guard let raw, raw > 0 else { return nil }
+        return raw
+    }
 
     static func normalizeManufactureWeek(_ raw: Int?) -> Int? {
         guard let raw, (1...54).contains(raw) else { return nil }
@@ -839,6 +845,7 @@ struct PeerDisplayDescriptor: Codable, Equatable, Identifiable, Sendable {
         case manufactureWeek
         case manufactureYear
         case transportFamily
+        case refreshRateHz
     }
 
     init(
@@ -865,7 +872,8 @@ struct PeerDisplayDescriptor: Codable, Equatable, Identifiable, Sendable {
         smartMonitorId: String? = nil,
         manufactureWeek: Int? = nil,
         manufactureYear: Int? = nil,
-        transportFamily: String? = nil
+        transportFamily: String? = nil,
+        refreshRateHz: Int? = nil
     ) {
         self.displayKey = displayKey
         self.name = name
@@ -891,6 +899,7 @@ struct PeerDisplayDescriptor: Codable, Equatable, Identifiable, Sendable {
         self.manufactureWeek = Self.normalizeManufactureWeek(manufactureWeek)
         self.manufactureYear = Self.normalizeManufactureYear(manufactureYear)
         self.transportFamily = Self.normalizeTransportFamily(transportFamily)
+        self.refreshRateHz = Self.normalizeRefreshRateHz(refreshRateHz)
     }
 
     init(from decoder: Decoder) throws {
@@ -919,6 +928,7 @@ struct PeerDisplayDescriptor: Codable, Equatable, Identifiable, Sendable {
         self.manufactureWeek = Self.normalizeManufactureWeek(try c.decodeIfPresent(Int.self, forKey: .manufactureWeek))
         self.manufactureYear = Self.normalizeManufactureYear(try c.decodeIfPresent(Int.self, forKey: .manufactureYear))
         self.transportFamily = Self.normalizeTransportFamily(try c.decodeIfPresent(String.self, forKey: .transportFamily))
+        self.refreshRateHz = Self.normalizeRefreshRateHz(try c.decodeIfPresent(Int.self, forKey: .refreshRateHz))
     }
 
     func encode(to encoder: Encoder) throws {
@@ -954,6 +964,9 @@ struct PeerDisplayDescriptor: Codable, Equatable, Identifiable, Sendable {
         }
         if let tf = Self.normalizeTransportFamily(transportFamily) {
             try c.encode(tf, forKey: .transportFamily)
+        }
+        if let hz = Self.normalizeRefreshRateHz(refreshRateHz) {
+            try c.encode(hz, forKey: .refreshRateHz)
         }
     }
 }

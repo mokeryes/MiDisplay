@@ -24,10 +24,15 @@ extension DisplaySession {
     let mmH: UInt32
     let pxW: UInt32
     let pxH: UInt32
+    let hz: UInt32
+    let displayKey: UInt32
     let portrait: Bool
     let builtin: Bool
     let merged: Bool
     let needsActiveChoice: Bool
+    let off: Bool
+    let offline: Bool
+    let activeOnLocal: Bool
     let suspectGroup: UInt32
     let suspectHint: String
     let ports: [TopoPort]
@@ -70,9 +75,18 @@ extension DisplaySession {
     return allocated
   }
 
-  private func buildTopologySnapshot() -> Topology? {
+  private func buildTopologySnapshot(localDisplayKeys: [String: UInt32]) -> Topology? {
     let activeLocalPhysicalCount = state.systemDisplays.filter { $0.isPhysical && $0.isActive }.count
     let resolved = state.peerLink.resolvedPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
+
+    var lowerLocalDisplayKeys = [String: UInt32]()
+    lowerLocalDisplayKeys.reserveCapacity(localDisplayKeys.count)
+    for (k, v) in localDisplayKeys {
+      let lower = k.lowercased()
+      if lowerLocalDisplayKeys[lower] == nil {
+        lowerLocalDisplayKeys[lower] = v
+      }
+    }
 
     var monKeyById = [UInt32: String]()
     var monIdByKey = [String: UInt32]()
@@ -85,6 +99,9 @@ extension DisplaySession {
       let monId = internTopoMonitorId(for: mon.stableKey)
       monKeyById[monId] = mon.stableKey
       monIdByKey[mon.stableKey] = monId
+      let displayKey: UInt32 = mon.localDisplayKey.flatMap { rawKey in
+        localDisplayKeys[rawKey] ?? lowerLocalDisplayKeys[rawKey.lowercased()]
+      } ?? 0
       let ports: [TopoPort] = mon.ports.prefix(PhysicalTopologyEngine.maxPortsPerMonitor).map { port in
         let composite = "\(mon.stableKey)#\(port.portId)"
         activePortKeys.insert(composite)
@@ -111,10 +128,15 @@ extension DisplaySession {
         mmH: mon.mmH,
         pxW: mon.pxW,
         pxH: mon.pxH,
+        hz: mon.hz,
+        displayKey: displayKey,
         portrait: mon.portrait,
         builtin: mon.builtin,
         merged: mon.merged,
         needsActiveChoice: mon.needsActiveChoice,
+        off: mon.off,
+        offline: mon.offline,
+        activeOnLocal: mon.activeOnLocal,
         suspectGroup: mon.suspectGroup,
         suspectHint: mon.suspectHint,
         ports: ports
@@ -147,7 +169,7 @@ extension DisplaySession {
     )
   }
 
-  func arrangement() -> Arrangement {
+  func arrangement(localDisplayKeys: [String: UInt32] = [:]) -> Arrangement {
     let p = state.peerLink
     let cal = state.screenCalibration
     var inactiveIds = Set<String>()
@@ -190,7 +212,7 @@ extension DisplaySession {
     return Arrangement(
       tiles: tiles, warp: state.localSeamWarpEnabled, recommended: state.isLocalSeamWarpRecommended,
       active: cal.isActive, initiator: cal.isInitiator, available: valid && cal.canStartCalibration,
-      undo: undoBefore != nil, topology: buildTopologySnapshot())
+      undo: undoBefore != nil, topology: buildTopologySnapshot(localDisplayKeys: localDisplayKeys))
   }
 
   func routeLayout(_ c: Command) -> String {

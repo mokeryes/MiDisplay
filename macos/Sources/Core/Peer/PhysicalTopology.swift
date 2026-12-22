@@ -330,11 +330,16 @@ struct ResolvedPhysicalMonitor: Equatable, Sendable {
     let mmH: UInt32
     let pxW: UInt32
     let pxH: UInt32
+    let hz: UInt32
+    let localDisplayKey: String?
     let portrait: Bool
     let builtin: Bool
     let merged: Bool
     let isHardMatch: Bool
     let needsActiveChoice: Bool
+    let off: Bool
+    let offline: Bool
+    let activeOnLocal: Bool
     let suspectGroup: UInt32
     let suspectHint: String
     let ports: [ResolvedPhysicalPort]
@@ -351,11 +356,16 @@ struct ResolvedPhysicalMonitor: Equatable, Sendable {
         mmH: UInt32,
         pxW: UInt32,
         pxH: UInt32,
+        hz: UInt32 = 0,
+        localDisplayKey: String? = nil,
         portrait: Bool,
         builtin: Bool,
         merged: Bool,
         isHardMatch: Bool = false,
         needsActiveChoice: Bool,
+        off: Bool = false,
+        offline: Bool = false,
+        activeOnLocal: Bool = false,
         suspectGroup: UInt32,
         suspectHint: String,
         ports: [ResolvedPhysicalPort]
@@ -371,11 +381,16 @@ struct ResolvedPhysicalMonitor: Equatable, Sendable {
         self.mmH = mmH
         self.pxW = pxW
         self.pxH = pxH
+        self.hz = hz
+        self.localDisplayKey = localDisplayKey
         self.portrait = portrait
         self.builtin = builtin
         self.merged = merged
         self.isHardMatch = isHardMatch
         self.needsActiveChoice = needsActiveChoice
+        self.off = off
+        self.offline = offline
+        self.activeOnLocal = activeOnLocal
         self.suspectGroup = suspectGroup
         self.suspectHint = suspectHint
         self.ports = ports
@@ -542,6 +557,41 @@ enum PhysicalTopologyEngine {
         var assignedEndpoints = Set<String>()
         var monitors: [ResolvedPhysicalMonitor] = []
 
+        func resolvePanelFields(
+            endpoints: [LiveEndpoint],
+            rep: LiveEndpoint,
+            resolvedPorts: [ResolvedPhysicalPort],
+            needsActiveChoice: Bool
+        ) -> (hz: UInt32, localDisplayKey: String?, off: Bool, offline: Bool, activeOnLocal: Bool) {
+            let rawHz: Int = {
+                if let repHz = rep.descriptor.refreshRateHz, repHz > 0 {
+                    return repHz
+                }
+                return endpoints.compactMap { ep -> Int? in
+                    guard let v = ep.descriptor.refreshRateHz, v > 0 else { return nil }
+                    return v
+                }.first ?? 0
+            }()
+            let hz = UInt32(max(0, rawHz))
+            let localEndpoint = endpoints.first(where: { $0.isLocal })
+            let localDisplayKey = localEndpoint?.descriptor.displayKey
+            let anyEndpointActive = endpoints.contains(where: { $0.descriptor.isActive })
+            let localSoftDisconnected = (localEndpoint != nil && localEndpoint!.descriptor.isActive == false)
+            let off = !anyEndpointActive && localSoftDisconnected
+            let hasOnlineEndpoint = endpoints.contains(where: { $0.isLocal || peerOnline })
+            let offline = !hasOnlineEndpoint
+            let activeOnLocal: Bool = {
+                if let activePort = resolvedPorts.first(where: { $0.active }) {
+                    return activePort.hostId == localHostId
+                }
+                if needsActiveChoice {
+                    return localEndpoint?.descriptor.isActive == true
+                }
+                return false
+            }()
+            return (hz, localDisplayKey, off, offline, activeOnLocal)
+        }
+
         // Helper: resolve ports + metadata for a merged group
         func buildMergedMonitor(
             stableKey: String,
@@ -657,6 +707,13 @@ enum PhysicalTopologyEngine {
                 }
             }
 
+            let panel = resolvePanelFields(
+                endpoints: liveEps,
+                rep: rep,
+                resolvedPorts: resolvedPorts,
+                needsActiveChoice: needsActiveChoice
+            )
+
             return ResolvedPhysicalMonitor(
                 stableKey: stableKey,
                 groupId: groupId,
@@ -669,11 +726,16 @@ enum PhysicalTopologyEngine {
                 mmH: UInt32(max(0, Int(rep.descriptor.orientedHeightMm.rounded()))),
                 pxW: UInt32(max(0, rep.descriptor.pixelWidth)),
                 pxH: UInt32(max(0, rep.descriptor.pixelHeight)),
+                hz: panel.hz,
+                localDisplayKey: panel.localDisplayKey,
                 portrait: rep.isPortrait,
                 builtin: rep.descriptor.isBuiltin,
                 merged: true,
                 isHardMatch: isHardMatch,
                 needsActiveChoice: needsActiveChoice,
+                off: panel.off,
+                offline: panel.offline,
+                activeOnLocal: panel.activeOnLocal,
                 suspectGroup: 0,
                 suspectHint: "",
                 ports: resolvedPorts
@@ -886,6 +948,12 @@ enum PhysicalTopologyEngine {
             }
 
             let suspect = suspectGroupByEndpoint[ep.endpointKey]
+            let panel = resolvePanelFields(
+                endpoints: [ep],
+                rep: ep,
+                resolvedPorts: resolvedPorts,
+                needsActiveChoice: false
+            )
             monitors.append(ResolvedPhysicalMonitor(
                 stableKey: stableKey,
                 groupId: nil,
@@ -898,11 +966,16 @@ enum PhysicalTopologyEngine {
                 mmH: UInt32(max(0, Int(ep.descriptor.orientedHeightMm.rounded()))),
                 pxW: UInt32(max(0, ep.descriptor.pixelWidth)),
                 pxH: UInt32(max(0, ep.descriptor.pixelHeight)),
+                hz: panel.hz,
+                localDisplayKey: panel.localDisplayKey,
                 portrait: ep.isPortrait,
                 builtin: ep.descriptor.isBuiltin,
                 merged: false,
                 isHardMatch: false,
                 needsActiveChoice: false,
+                off: panel.off,
+                offline: panel.offline,
+                activeOnLocal: panel.activeOnLocal,
                 suspectGroup: suspect?.group ?? 0,
                 suspectHint: PhysicalPortEntry.truncate(suspect?.hint ?? "", maxCodePoints: 64),
                 ports: resolvedPorts

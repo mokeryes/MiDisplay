@@ -308,6 +308,7 @@ import Combine
         : a.bounds.minX != b.bounds.minX ? a.bounds.minX < b.bounds.minX : a.id < b.id
     }
     var map = [UInt32: CGDirectDisplayID]()
+    var localDisplayKeys = [String: UInt32]()
     var rows = [Screen]()
     for d in all.prefix(16) {
       let identity = d.displayUUID ?? d.stableSettingsKey
@@ -319,6 +320,12 @@ import Combine
       }
       guard let key = handles[token] else { continue }
       map[key] = d.id
+      if localDisplayKeys[d.stableSettingsKey] == nil {
+        localDisplayKeys[d.stableSettingsKey] = key
+      }
+      if let uuid = d.displayUUID?.uppercased(), !uuid.isEmpty, localDisplayKeys[uuid] == nil {
+        localDisplayKeys[uuid] = key
+      }
       rows.append(describe(d, key: key))
     }
     let newProfiles = catalogue(rows: &rows)
@@ -336,7 +343,7 @@ import Combine
       peerHandles = peerHandles.filter { peerKeys.contains($0.key) }
     }
     let audio = audioSnapshot()
-    let layout = arrangement()
+    let layout = arrangement(localDisplayKeys: localDisplayKeys)
     if layout.active && lastLayout?.active != true {
       send(7)
       send(8)
