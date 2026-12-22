@@ -2045,45 +2045,115 @@ public struct KvmCursorDriftGuard: Equatable, Sendable {
     public let driftThresholdPoints: Double
     public let reassertCooldownSeconds: Double
     public let enterGraceSeconds: Double
+    /// 原地停泊（非拖拽）跨入后的初始短惯性宽限窗（150ms），吸收 WindowServer 残余惯性帧贴边位移
+    public let inPlaceInertiaGraceSeconds: Double
+    /// 原地停泊（非拖拽）初始短惯性宽限窗内允许平滑刷新基准的最大位移（16pt）
+    public let inPlaceInertiaTolerancePoints: Double
+    /// 原地停泊（非拖拽）超过宽限窗后触发单次 `mode=onceOnly` 重申的真实漂移阈值（24pt）
+    public let inPlaceDriftThresholdPoints: Double
 
+    private(set) var capturedAtUptime: Double?
     private(set) var graceUntilUptime: Double?
     private(set) var anchorEventLocation: CGPoint?
+    private(set) var inPlaceBaselineLocation: CGPoint?
     private(set) var lastReassertUptime: Double?
 
     public init(
         driftThresholdPoints: Double = 2.0,
         reassertCooldownSeconds: Double = 0.20,
-        enterGraceSeconds: Double = 0.08
+        enterGraceSeconds: Double = 0.08,
+        inPlaceInertiaGraceSeconds: Double = 0.15,
+        inPlaceInertiaTolerancePoints: Double = 16.0,
+        inPlaceDriftThresholdPoints: Double = 24.0
     ) {
         self.driftThresholdPoints = max(0.0, driftThresholdPoints)
         self.reassertCooldownSeconds = max(0.0, reassertCooldownSeconds)
         self.enterGraceSeconds = max(0.0, enterGraceSeconds)
+        self.inPlaceInertiaGraceSeconds = max(0.0, inPlaceInertiaGraceSeconds)
+        self.inPlaceInertiaTolerancePoints = max(0.0, inPlaceInertiaTolerancePoints)
+        self.inPlaceDriftThresholdPoints = max(0.0, inPlaceDriftThresholdPoints)
     }
 
     public mutating func markCaptured(atUptime nowUptime: Double) {
+        capturedAtUptime = nowUptime
         graceUntilUptime = nowUptime + enterGraceSeconds
         anchorEventLocation = nil
+        inPlaceBaselineLocation = nil
         lastReassertUptime = nil
     }
 
     public mutating func markReasserted(atUptime nowUptime: Double) {
         graceUntilUptime = nowUptime + enterGraceSeconds
         anchorEventLocation = nil
+        inPlaceBaselineLocation = nil
     }
 
     public mutating func reset() {
+        capturedAtUptime = nil
         graceUntilUptime = nil
         anchorEventLocation = nil
+        inPlaceBaselineLocation = nil
         lastReassertUptime = nil
     }
 
+    /// 跨屏态光标漂移判定：
+    /// - `hasActiveDeferredDrag == true`（默认，兼容既有拖拽/安全停泊语义）：保留严格的 `enterGraceSeconds (80ms)` 与 `driftThresholdPoints (2.0pt)` 保护；
+    /// - `hasActiveDeferredDrag == false`（原地停泊非拖拽）：
+    ///   1) 跨入后 `<= 150ms` 短惯性宽限窗内，若距停泊基准位移 `<= 16pt`，绝不触发重申并平滑刷新锚点基准；
+    ///   2) 超过宽限窗后，仅当位移真正持续大幅离开停泊区（`> 24pt`）时才触发一次 `mode=onceOnly` 重申。
     public mutating func shouldReassert(
         eventLocation: CGPoint,
-        nowUptime: Double
+        nowUptime: Double,
+        hasActiveDeferredDrag: Bool = true
     ) -> Bool {
         guard eventLocation.x.isFinite, eventLocation.y.isFinite else {
             return false
         }
+
+        if !hasActiveDeferredDrag {
+            if let capturedAt = capturedAtUptime,
+               (nowUptime - capturedAt) <= inPlaceInertiaGraceSeconds {
+                if inPlaceBaselineLocation == nil {
+                    inPlaceBaselineLocation = eventLocation
+                    anchorEventLocation = eventLocation
+                    return false
+                }
+                if let baseline = inPlaceBaselineLocation {
+                    let inertiaDrift = hypot(
+                        Double(eventLocation.x - baseline.x),
+                        Double(eventLocation.y - baseline.y)
+                    )
+                    if inertiaDrift.isFinite && inertiaDrift <= inPlaceInertiaTolerancePoints {
+                        anchorEventLocation = eventLocation
+                    }
+                }
+                return false
+            }
+
+            if let graceUntil = graceUntilUptime, nowUptime < graceUntil {
+                return false
+            }
+            guard let anchor = anchorEventLocation else {
+                anchorEventLocation = eventLocation
+                if inPlaceBaselineLocation == nil {
+                    inPlaceBaselineLocation = eventLocation
+                }
+                return false
+            }
+            let drift = hypot(Double(eventLocation.x - anchor.x), Double(eventLocation.y - anchor.y))
+            guard drift.isFinite, drift > inPlaceDriftThresholdPoints else {
+                return false
+            }
+            if let lastReassert = lastReassertUptime, (nowUptime - lastReassert) < reassertCooldownSeconds {
+                return false
+            }
+            lastReassertUptime = nowUptime
+            anchorEventLocation = nil
+            inPlaceBaselineLocation = nil
+            graceUntilUptime = nowUptime + enterGraceSeconds
+            return true
+        }
+
         if let graceUntil = graceUntilUptime, nowUptime < graceUntil {
             return false
         }
@@ -2127,11 +2197,12 @@ public struct KvmCursorDriftGuard: Equatable, Sendable {
     }
 }
 
-/// 吸收 macOS `CGWarpMouseCursorPosition` 注入到紧随其后的首帧硬件 `CGEvent` 的虚假位移跳变 `(warpTarget - preWarpPos)`：
+/// 吸收 macOS `CGWarpMouseCursorPosition` 注入到紧随其后的首帧硬件 `CGEvent` 的虚假位移跳变 `(warpTarget - preWarpPos)`，
+/// 以及跨入远端焦点态（含非安全停泊原地隐藏）后 600ms 内 OS 合成的巨幅伪跳变（如 `d=(+1788, -897)`）：
 /// - 实测 macOS 26/27 WindowServer 在后台未真正解耦时调用 `CGWarpMouseCursorPosition(park)`，
 ///   紧接着的首帧硬件鼠标事件（`dt = +0.1..+2.4ms`）会携带 `delta ≈ (park - preWarp) + realDelta`；
-/// - 同时拦截 `eventTimestampNs < warpTimestampNs` 的 Warp 前旧管线残帧；
-/// - 若系统已真解耦未注入跳变（小位移真移动），绝不误杀，最多观察 4 个非零帧或 120ms 后自动解除。
+/// - 非安全停泊跨入后 300~400ms 首帧亦可能收到 OS 合成巨幅伪跳变（单轴 `> 250`），`PendingPostEnterSpikeGuard` 在 600ms 内前若干非零帧执行熔断丢弃；
+/// - 正常高速物理手扫（单轴 `<= 250`，如 `(-15, 2)`、`(-60, 10)`）100% 零延迟放行。
 public struct KvmPostWarpDeltaFilter: Equatable, Sendable {
     public struct PendingWarp: Equatable, Sendable {
         public let expectedDeltaX: Double
@@ -2140,17 +2211,31 @@ public struct KvmPostWarpDeltaFilter: Equatable, Sendable {
         public var observedNonZeroPostFrames: Int
     }
 
+    public struct PendingPostEnterSpikeGuard: Equatable, Sendable {
+        public let enterTimestampNs: UInt64
+        public let maxWindowNs: UInt64
+        public let spikeAxisThreshold: Int32
+        public let maxObservedFrames: Int
+        public var observedNonZeroFrames: Int
+    }
+
     public static let defaultMaxWindowNs: UInt64 = 120_000_000
     public static let defaultMaxObservedFrames: Int = 4
+    public static let defaultPostEnterSpikeWindowNs: UInt64 = 600_000_000
+    public static let defaultPostEnterSpikeThreshold: Int32 = 250
+    public static let defaultPostEnterMaxObservedFrames: Int = 6
 
     public private(set) var pendingWarp: PendingWarp?
+    public private(set) var pendingPostEnterSpike: PendingPostEnterSpikeGuard?
 
     public init() {}
 
     public var isArmed: Bool { pendingWarp != nil }
+    public var isPostEnterSpikeGuardArmed: Bool { pendingPostEnterSpike != nil }
 
     public mutating func reset() {
         pendingWarp = nil
+        pendingPostEnterSpike = nil
     }
 
     public mutating func arm(from preWarpPoint: CGPoint, to targetPoint: CGPoint, warpTimestampNs: UInt64) {
@@ -2172,42 +2257,134 @@ public struct KvmPostWarpDeltaFilter: Equatable, Sendable {
         )
     }
 
-    /// 过滤一帧硬件鼠标位移：返回 `true` 表示该帧为 Warp 前残帧或 Warp 污染跳变帧，应静默丢弃不向对端转发。
+    /// 武装跨入后通用首帧巨幅伪跳变熔断护栏（无论是否菜单栏安全停泊，每次 `captureLocalCursor` 均须武装）。
+    public mutating func armPostEnterSpikeGuard(
+        enterTimestampNs: UInt64,
+        maxWindowNs: UInt64 = defaultPostEnterSpikeWindowNs,
+        spikeAxisThreshold: Int32 = defaultPostEnterSpikeThreshold,
+        maxObservedFrames: Int = defaultPostEnterMaxObservedFrames
+    ) {
+        pendingPostEnterSpike = PendingPostEnterSpikeGuard(
+            enterTimestampNs: enterTimestampNs,
+            maxWindowNs: maxWindowNs,
+            spikeAxisThreshold: max(1, spikeAxisThreshold),
+            maxObservedFrames: max(1, maxObservedFrames),
+            observedNonZeroFrames: 0
+        )
+    }
+
+    /// 过滤一帧硬件鼠标位移：返回 `true` 表示该帧为 Warp 前残帧、Warp 污染跳变帧或跨入首帧 OS 巨幅伪跳变，应静默丢弃不向对端转发。
     public mutating func shouldDrop(dx: Int32, dy: Int32, eventTimestampNs: UInt64) -> Bool {
-        guard var pending = pendingWarp else {
-            return false
-        }
-        if eventTimestampNs > 0 && pending.warpTimestampNs > 0 && eventTimestampNs < pending.warpTimestampNs {
-            return true
-        }
-        if eventTimestampNs > 0 && pending.warpTimestampNs > 0,
-           (eventTimestampNs - pending.warpTimestampNs) > Self.defaultMaxWindowNs {
-            pendingWarp = nil
-            return false
-        }
-        if dx == 0 && dy == 0 {
-            return false
+        if var pending = pendingWarp {
+            if eventTimestampNs > 0 && pending.warpTimestampNs > 0 && eventTimestampNs < pending.warpTimestampNs {
+                return true
+            }
+            if eventTimestampNs > 0 && pending.warpTimestampNs > 0,
+               (eventTimestampNs - pending.warpTimestampNs) > Self.defaultMaxWindowNs {
+                pendingWarp = nil
+            } else if dx != 0 || dy != 0 {
+                let fx = Double(dx)
+                let fy = Double(dy)
+                let warpMag = hypot(pending.expectedDeltaX, pending.expectedDeltaY)
+                let rawMag = hypot(fx, fy)
+                let resMag = hypot(fx - pending.expectedDeltaX, fy - pending.expectedDeltaY)
+                let tol = (warpMag < 20.0) ? min(4.0, warpMag * 0.4) : max(64.0, warpMag * 0.25)
+
+                if rawMag >= max(3.0, warpMag * 0.5) && resMag <= tol && resMag < rawMag * 0.5 {
+                    pendingWarp = nil
+                    return true
+                }
+
+                pending.observedNonZeroPostFrames += 1
+                if pending.observedNonZeroPostFrames >= Self.defaultMaxObservedFrames {
+                    pendingWarp = nil
+                } else {
+                    pendingWarp = pending
+                }
+            }
         }
 
-        let fx = Double(dx)
-        let fy = Double(dy)
-        let warpMag = hypot(pending.expectedDeltaX, pending.expectedDeltaY)
-        let rawMag = hypot(fx, fy)
-        let resMag = hypot(fx - pending.expectedDeltaX, fy - pending.expectedDeltaY)
-        let tol = (warpMag < 20.0) ? min(4.0, warpMag * 0.4) : max(64.0, warpMag * 0.25)
+        if var spike = pendingPostEnterSpike {
+            if eventTimestampNs > 0 && spike.enterTimestampNs > 0 {
+                if eventTimestampNs >= spike.enterTimestampNs,
+                   (eventTimestampNs - spike.enterTimestampNs) > spike.maxWindowNs {
+                    pendingPostEnterSpike = nil
+                    return false
+                }
+            }
+            if dx == 0 && dy == 0 {
+                return false
+            }
 
-        if rawMag >= max(3.0, warpMag * 0.5) && resMag <= tol && resMag < rawMag * 0.5 {
-            pendingWarp = nil
-            return true
+            let threshold = Int64(spike.spikeAxisThreshold)
+            let isSpike = abs(Int64(dx)) > threshold || abs(Int64(dy)) > threshold
+            spike.observedNonZeroFrames += 1
+            if spike.observedNonZeroFrames >= spike.maxObservedFrames {
+                pendingPostEnterSpike = nil
+            } else {
+                pendingPostEnterSpike = spike
+            }
+            if isSpike {
+                return true
+            }
         }
 
-        pending.observedNonZeroPostFrames += 1
-        if pending.observedNonZeroPostFrames >= Self.defaultMaxObservedFrames {
-            pendingWarp = nil
-        } else {
-            pendingWarp = pending
-        }
         return false
+    }
+}
+
+/// Fix 1：macOS 辅助功能权限与 CGEventTap 光标捕获铁闸（纯逻辑策略，供 `SoftKvmController` 与单元测试共享）
+public enum SoftKvmCursorCaptureGate {
+    public enum IncomingCrossingSyncDecision: Equatable, Sendable {
+        case accept
+        /// `wireReason` 务必保持协议兼容（Windows 端仅识别 `"peer_disabled"` 抑制重试风暴），`diagnosticReason` 供本地日志区分具体原因。
+        case reject(wireReason: String, diagnosticReason: String)
+    }
+
+    public static let systemSettingsBundleId = "com.apple.systempreferences"
+
+    /// 绝对安全铁闸：仅当已授予辅助功能权限且存在活跃 `CGEventTap` 时，才允许解耦/隐藏本地系统光标。
+    public static func canCaptureCursor(axTrusted: Bool, hasActiveEventTap: Bool) -> Bool {
+        axTrusted && hasActiveEventTap
+    }
+
+    /// 入站 `crossing_mode_sync` 权限与开关门控：
+    /// - 关闭同步（`crossingActive == false`）始终放行以允许安全收敛回 `.locked`；
+    /// - 开启同步（`crossingActive == true`）要求 `effectiveEnabled && axTrusted`，否则一律回发 `peer_disabled` 阻止对端重试风暴。
+    public static func evaluateIncomingCrossingModeSync(
+        crossingActive: Bool,
+        effectiveEnabled: Bool,
+        axTrusted: Bool
+    ) -> IncomingCrossingSyncDecision {
+        guard crossingActive else {
+            return .accept
+        }
+        if !effectiveEnabled {
+            return .reject(
+                wireReason: SoftKvmToggleRejectReason.peerDisabled.rawValue,
+                diagnosticReason: SoftKvmToggleRejectReason.peerDisabled.rawValue
+            )
+        }
+        if !axTrusted {
+            return .reject(
+                wireReason: SoftKvmToggleRejectReason.peerDisabled.rawValue,
+                diagnosticReason: "ax_untrusted"
+            )
+        }
+        return .accept
+    }
+
+    /// 系统上下文切换（前台应用激活 / 空间切换）重申捕获门控：
+    /// 严禁在权限/事件钩子失效或用户切至系统设置补授权时重申光标捕获。
+    public static func canReassertOnWorkspaceContextChange(
+        axTrusted: Bool,
+        hasActiveEventTap: Bool,
+        activatedBundleId: String?
+    ) -> Bool {
+        if !axTrusted && activatedBundleId == systemSettingsBundleId {
+            return false
+        }
+        return canCaptureCursor(axTrusted: axTrusted, hasActiveEventTap: hasActiveEventTap)
     }
 }
 
@@ -2274,6 +2451,52 @@ enum SoftKvmCalibrationPolicy {
         _ = persistentRole
         _ = calibrationRoleOverride
         return preserveRequested && isKvmEnabled
+    }
+
+    /// Fix 3：退出实屏校准后的自动入池与冷却退避策略（防 `abort_safety` / `preserveKvm=false` 退出 3ms 瞬时重入）
+    struct CalibrationExitPoolPlan: Equatable, Sendable {
+        let shouldPreserveSession: Bool
+        let shouldEvaluateAutoPoolImmediately: Bool
+        let autoPoolBackoffMs: Int64
+        let suppressIncomingPoolSyncMs: Int64
+    }
+
+    /// 异常退出实屏校准（`preserveRequested == false` / `abort_safety`）后的冷却退避窗口（2.0s）
+    static let abortExitAutoPoolBackoffMs: Int64 = 2_000
+
+    static func resolveCalibrationExitPoolPlan(
+        preserveRequested: Bool,
+        isKvmEnabled: Bool
+    ) -> CalibrationExitPoolPlan {
+        let shouldPreserve = shouldPreserveSessionOnCalibrationExit(
+            preserveRequested: preserveRequested,
+            isKvmEnabled: isKvmEnabled
+        )
+        if shouldPreserve {
+            return CalibrationExitPoolPlan(
+                shouldPreserveSession: true,
+                shouldEvaluateAutoPoolImmediately: true,
+                autoPoolBackoffMs: 0,
+                suppressIncomingPoolSyncMs: 0
+            )
+        }
+        let cooldownMs = isKvmEnabled ? abortExitAutoPoolBackoffMs : 0
+        return CalibrationExitPoolPlan(
+            shouldPreserveSession: false,
+            shouldEvaluateAutoPoolImmediately: false,
+            autoPoolBackoffMs: cooldownMs,
+            suppressIncomingPoolSyncMs: cooldownMs
+        )
+    }
+
+    /// 异常退出校准冷却窗口内，判定是否应抑制并发滞后的对端入池包（`crossing_mode_sync(active=true)` / 滞后 `0x30`）
+    static func shouldSuppressIncomingPoolSyncDuringAbortCooldown(
+        crossingActive: Bool,
+        nowMs: Int64,
+        cooldownUntilMs: Int64
+    ) -> Bool {
+        guard crossingActive, cooldownUntilMs > 0 else { return false }
+        return nowMs < cooldownUntilMs
     }
 
     /// 免按键 `.locked` 态收到 `emergency_reclaim` 后的退避冷却窗口（毫秒）
@@ -5182,7 +5405,8 @@ struct SoftKvmStateMachine: Sendable {
         nowMs: Int64,
         preferredReturnPoint: CGPoint? = nil,
         localCursor: CGPoint? = nil,
-        hasActiveDrag: Bool = false
+        hasActiveDrag: Bool = false,
+        axTrusted: Bool = true
     ) -> [SoftKvmEffect] {
         advanceSessionWatermark(payload.sessionId)
         switch payload.action {
@@ -5195,6 +5419,25 @@ struct SoftKvmStateMachine: Sendable {
             return []
 
         case KvmControlSyncPayload.actionCrossingModeSync:
+            if case .reject(let wireReason, _) = SoftKvmCursorCaptureGate.evaluateIncomingCrossingModeSync(
+                crossingActive: payload.crossingActive ?? false,
+                effectiveEnabled: context.isEnabled,
+                axTrusted: axTrusted
+            ) {
+                return [
+                    .sendControlSync(KvmControlSyncPayload(
+                        sessionId: payload.sessionId,
+                        action: KvmControlSyncPayload.actionCrossingModeReject,
+                        targetDisplayKey: "",
+                        crossingActive: false,
+                        cursorLockedOnPeer: false,
+                        reason: wireReason,
+                        epochMs: payload.epochMs ?? nowMs,
+                        kvmSymVer: 2,
+                        writerHostId: context.localHostId
+                    )),
+                ]
+            }
             let peerHostId = payload.writerHostId ?? context.peerTopology?.hostId ?? ""
             let peerOs = context.effectivePeerOs ?? "windows"
 
