@@ -237,6 +237,9 @@ struct RecordedDispatch
 struct Wave1MockBackend final : IHostBackend
 {
     int selectCalls{ 0 };
+    int powerCalls{ 0 };
+    int lastSelectSlot{ -99 };
+    int lastPowerSlot{ -99 };
     std::vector<RecordedDispatch> displayOps;
     std::string nextDisplayResult{ "ok" };
     std::string nextLayoutResult{ "layoutDenied" };
@@ -244,15 +247,21 @@ struct Wave1MockBackend final : IHostBackend
     std::string nextAudioResult{ "unconfirmed" };
     std::string nextPrefResult{ "refresh" };
 
-    bool SelectDisplay(int) override
+    bool SelectDisplay(int slot) override
     {
         ++selectCalls;
+        lastSelectSlot = slot;
         return true;
     }
     bool SetBrightness(int, int) override { return true; }
     bool SetBuiltinBrightness(int) override { return true; }
     bool SwitchInput(int, bool, uint32_t) override { return true; }
-    bool SetDisplayPower(int, bool) override { return true; }
+    bool SetDisplayPower(int slot, bool) override
+    {
+        ++powerCalls;
+        lastPowerSlot = slot;
+        return true;
+    }
     bool RefreshDisplays() override { return true; }
     bool WakeAllDisplays() override { return true; }
 
@@ -888,6 +897,189 @@ void TestCatalogOverflowAndTrayToolsMapping()
     assert(adaptedByExact->displays[1].input == ((0xF4u << 16) | 0x90u));
 }
 
+void TestUnpairedPhysicalDisplaysAndRouting()
+{
+    constexpr uint64_t kSession = 777u;
+
+    // 1. Fresh install: zero configured monitors, no builtin panel, 2 unpaired smart physical displays.
+    TrayProtocol::Snapshot s{};
+    s.monitorCount = 0;
+    s.hasBuiltinDisplay = false;
+    s.physicalDisplayCount = 2;
+    s.syncInputSwitch = true;
+    s.canSwapDisplayBindings = true;
+
+    std::wcsncpy(s.physicalDisplays[0].stableKey, L"PHYS_SMART_1", 95);
+    std::wcsncpy(s.physicalDisplays[0].title, L"Redmi G Pro 27U", 47);
+    s.physicalDisplays[0].bounds = RECT{ 0, 0, 3840, 2160 };
+    s.physicalDisplays[0].orientedWidthMm = 597.0;
+    s.physicalDisplays[0].orientedHeightMm = 336.0;
+    s.physicalDisplays[0].isPrimary = true;
+    s.physicalDisplays[0].isBuiltin = false;
+    s.physicalDisplays[0].isSmartMonitor = true;
+    s.physicalDisplays[0].isHdrActive = true;
+    s.physicalDisplays[0].isSoftDisconnected = false;
+    s.physicalDisplays[0].manualDiagonalInches = 27.0;
+
+    std::wcsncpy(s.physicalDisplays[1].stableKey, L"PHYS_SMART_2", 95);
+    std::wcsncpy(s.physicalDisplays[1].title, L"", 47); // empty title fallback check
+    s.physicalDisplays[1].bounds = RECT{ 3840, 0, 3840 - 10, 1080 }; // negative width clamped to 0
+    s.physicalDisplays[1].orientedWidthMm = 527.0;
+    s.physicalDisplays[1].orientedHeightMm = 296.0;
+    s.physicalDisplays[1].isPrimary = false;
+    s.physicalDisplays[1].isBuiltin = false;
+    s.physicalDisplays[1].isSmartMonitor = true;
+    s.physicalDisplays[1].isSoftDisconnected = true;
+
+    auto adapted = BuildFromTraySnapshot(s, kSession);
+    assert(adapted.has_value());
+    assert(adapted->displays.size() == 2u);
+
+    const auto& d0 = adapted->displays[0];
+    assert(d0.slotIndex == -1);
+    assert(!d0.builtin);
+    assert(d0.stableId == "phys:PHYS_SMART_1");
+    assert(d0.name == "Redmi G Pro 27U");
+    assert(d0.width == 3840u && d0.height == 2160u);
+    assert(d0.mmW == 597u && d0.mmH == 336u);
+    assert(d0.light == -1 && d0.input == 0u);
+    assert(!d0.off && d0.canOff);
+    assert(!d0.writable && !d0.online && d0.isSmart && !d0.supportsDdcInput);
+    assert(d0.channel == "智能背光 · 未配对");
+    assert(d0.detail.kind == "display");
+    assert(d0.detail.main && d0.detail.smart && !d0.detail.ddc && !d0.detail.connected);
+    assert(d0.detail.hdr && d0.detail.hasTools);
+    assert(d0.detail.sync && d0.detail.swap && !d0.detail.multi);
+    assert(d0.detail.status == "未配对 · 请连接蓝牙或无线 ADB");
+    assert(d0.detail.tools.inches == "27.0");
+
+    const auto& d1 = adapted->displays[1];
+    assert(d1.slotIndex == -1);
+    assert(d1.stableId == "phys:PHYS_SMART_2");
+    assert(d1.name == "外接显示器");
+    assert(d1.width == 0u && d1.height == 1080u);
+    assert(d1.off && d1.canOff);
+    assert(d1.detail.smart && d1.detail.hasTools);
+
+    // 2. Routing commands to slotIndex == -1 targets never calls SelectDisplay(-1) or SetDisplayPower(-1, ...).
+    DisplayBridge bridge;
+    bridge.UpdateState(*adapted);
+    const uint32_t gen = bridge.Generation();
+    const uint32_t kPhys1 = bridge.Displays()[0].key;
+    const uint32_t kPhys2 = bridge.Displays()[1].key;
+    Wave1MockBackend backend;
+    uint64_t req = 1u;
+    auto send = [&](uint32_t key, std::string_view op, uint32_t val, std::string_view t1 = {}, std::string_view t2 = {}) {
+        return bridge.HandleCommandJson(MakeCmd(1, kSession, gen, key, req++, op, val, t1, t2), backend, kSession);
+    };
+
+    assert(send(kPhys1, "select", 0).status == "ok");
+    assert(backend.selectCalls == 0);
+
+    assert(send(kPhys1, "scan", 0).status == "ok");
+    assert(backend.displayOps.back().cmd.op == "scan");
+
+    assert(send(kPhys1, "bind", 101).status == "ok");
+    assert(backend.displayOps.back().cmd.op == "bind");
+    assert(backend.displayOps.back().target.slotIndex == -1);
+    assert(backend.displayOps.back().target.stableId == "phys:PHYS_SMART_1");
+
+    assert(send(kPhys1, "pair", 0, "ABCD1234", "secret-token").status == "ok");
+    assert(backend.displayOps.back().cmd.op == "pair");
+    assert(backend.displayOps.back().target.smart);
+
+    assert(send(kPhys1, "identify", 0).status == "ok");
+    assert(backend.displayOps.back().cmd.op == "identify");
+    assert(backend.displayOps.back().target.slotIndex == -1);
+
+    assert(send(kPhys1, "profileName", 0, "Desk Smart").status == "ok");
+    assert(backend.displayOps.back().cmd.op == "profileName");
+    assert(backend.displayOps.back().cmd.text == "Desk Smart");
+
+    assert(send(kPhys1, "inches", 0, "32.0").status == "ok");
+    assert(backend.displayOps.back().cmd.op == "inches");
+    assert(backend.displayOps.back().cmd.text == "32.0");
+
+    // Power off on active screen (canOff == true, slotIndex == -1) routes to DispatchDisplayManagementCommand.
+    assert(send(kPhys1, "power", 0).status == "ok");
+    assert(backend.powerCalls == 0);
+    assert(backend.displayOps.back().cmd.op == "power");
+    assert(backend.displayOps.back().cmd.value == 0u);
+    assert(backend.displayOps.back().target.stableId == "phys:PHYS_SMART_1");
+    assert(send(kPhys1, "power", 1).status == "denied"); // already awake
+
+    // Power on on soft-disconnected screen (off == true, slotIndex == -1) routes to DispatchDisplayManagementCommand.
+    assert(send(kPhys2, "power", 1).status == "ok");
+    assert(backend.powerCalls == 0);
+    assert(backend.displayOps.back().cmd.op == "power");
+    assert(backend.displayOps.back().cmd.value == 1u);
+    assert(backend.displayOps.back().target.stableId == "phys:PHYS_SMART_2");
+    assert(send(kPhys2, "power", 0).status == "denied"); // already off
+
+    // 3. Single unpaired physical display: canOff == false, power(0) returns "protected".
+    TrayProtocol::Snapshot single{};
+    single.monitorCount = 0;
+    single.hasBuiltinDisplay = false;
+    single.physicalDisplayCount = 1;
+    std::wcsncpy(single.physicalDisplays[0].stableKey, L"ONLY_ONE", 95);
+    std::wcsncpy(single.physicalDisplays[0].title, L"Solo Smart", 47);
+    single.physicalDisplays[0].isSmartMonitor = true;
+    auto singleAdapted = BuildFromTraySnapshot(single, kSession);
+    assert(singleAdapted.has_value());
+    assert(singleAdapted->displays.size() == 1u);
+    assert(!singleAdapted->displays[0].canOff);
+
+    DisplayBridge singleBridge;
+    singleBridge.UpdateState(*singleAdapted);
+    Wave1MockBackend singleBackend;
+    auto singleRes = singleBridge.HandleCommandJson(
+        MakeCmd(1, kSession, singleBridge.Generation(), singleBridge.Displays()[0].key, 1u, "power", 0u),
+        singleBackend,
+        kSession);
+    assert(singleRes.status == "protected");
+    assert(singleBackend.powerCalls == 0);
+    assert(singleBackend.displayOps.empty());
+
+    // 4. Deduplication: skip configured monitor stableKey, zero-initialized stableKey, builtin, and duplicates.
+    TrayProtocol::Snapshot dedup{};
+    dedup.monitorCount = 1;
+    dedup.hasBuiltinDisplay = true;
+    std::wcsncpy(dedup.builtinDisplayName, L"Laptop Panel", 47);
+    std::memcpy(dedup.monitors[0].id, "cfg-0", 6);
+    std::wcsncpy(dedup.monitors[0].name, L"Configured", 39);
+    std::wcsncpy(dedup.monitors[0].stableKey, L"BOUND_KEY", 95);
+    dedup.monitors[0].backend = TrayProtocol::DisplayBackend::Smart;
+    dedup.monitors[0].online = true;
+
+    dedup.physicalDisplayCount = 6;
+    std::wcsncpy(dedup.physicalDisplays[0].stableKey, L"BOUND_KEY", 95); // already configured
+    dedup.physicalDisplays[0].isSmartMonitor = true;
+    // physicalDisplays[1] left zero-initialized (empty stableKey)
+    std::wcsncpy(dedup.physicalDisplays[2].stableKey, L"BUILTIN_KEY", 95); // builtin
+    dedup.physicalDisplays[2].isBuiltin = true;
+    std::wcsncpy(dedup.physicalDisplays[3].stableKey, L"FREE_DDC", 95); // non-smart unpaired
+    std::wcsncpy(dedup.physicalDisplays[3].title, L"Dell U2723QE", 47);
+    dedup.physicalDisplays[3].isSmartMonitor = false;
+    dedup.physicalDisplays[3].forceAlphaOverlay = true;
+    std::wcsncpy(dedup.physicalDisplays[4].stableKey, L"FREE_SMART", 95); // smart unpaired
+    dedup.physicalDisplays[4].isSmartMonitor = true;
+    std::wcsncpy(dedup.physicalDisplays[5].stableKey, L"FREE_SMART", 95); // duplicate physical key
+    dedup.physicalDisplays[5].isSmartMonitor = true;
+
+    auto dedupAdapted = BuildFromTraySnapshot(dedup, kSession);
+    assert(dedupAdapted.has_value());
+    assert(dedupAdapted->displays.size() == 4u); // cfg-0, builtin, FREE_DDC, FREE_SMART
+    assert(dedupAdapted->displays[0].slotIndex == 0);
+    assert(dedupAdapted->displays[1].builtin);
+    assert(dedupAdapted->displays[2].stableId == "phys:FREE_DDC");
+    assert(dedupAdapted->displays[2].channel == "外接显示器");
+    assert(!dedupAdapted->displays[2].detail.smart && dedupAdapted->displays[2].detail.ddc);
+    assert(dedupAdapted->displays[2].detail.status == "未就绪");
+    assert(dedupAdapted->displays[2].detail.tools.alpha);
+    assert(dedupAdapted->displays[3].stableId == "phys:FREE_SMART");
+    assert(dedupAdapted->displays[3].detail.smart && !dedupAdapted->displays[3].detail.ddc);
+}
+
 } // namespace
 
 int main()
@@ -896,6 +1088,7 @@ int main()
     TestToolsSerializationAll20FieldsAndCaps();
     TestCatalogueAndAllG4Ops();
     TestCatalogOverflowAndTrayToolsMapping();
-    std::printf("test_wave1_displays: all 4 suites passed\n");
+    TestUnpairedPhysicalDisplaysAndRouting();
+    std::printf("test_wave1_displays: all 5 suites passed\n");
     return 0;
 }
