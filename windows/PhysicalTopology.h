@@ -2075,7 +2075,8 @@ namespace PhysicalTopology
         std::string_view portKind,
         std::string_view portLabel,
         uint8_t supportedInputsMask,
-        std::optional<int> knownSourceForHost = std::nullopt) noexcept
+        std::optional<int> knownSourceForHost = std::nullopt,
+        std::optional<int> excludeSourceId = std::nullopt) noexcept
     {
         auto isSupported = [&](int id) noexcept -> bool {
             return supportedInputsMask == 0u || BleProtocol::IsSourceSupportedByMask(id, supportedInputsMask);
@@ -2087,10 +2088,18 @@ namespace PhysicalTopology
         auto resolveGenericHdmi = [&]() noexcept -> std::optional<int> {
             if (knownSourceForHost.has_value()
                 && (*knownSourceForHost == 23 || *knownSourceForHost == 24)
-                && isSupported(*knownSourceForHost))
+                && isSupported(*knownSourceForHost)
+                && (!excludeSourceId.has_value() || *knownSourceForHost != *excludeSourceId))
             {
                 return *knownSourceForHost;
             }
+            if (excludeSourceId.has_value())
+            {
+                if (*excludeSourceId == 23 && isSupported(24)) return 24;
+                if (*excludeSourceId == 24 && isSupported(23)) return 23;
+            }
+            if (isSupported(23) && (!excludeSourceId.has_value() || *excludeSourceId != 23)) return 23;
+            if (isSupported(24) && (!excludeSourceId.has_value() || *excludeSourceId != 24)) return 24;
             if (isSupported(23)) return 23;
             if (isSupported(24)) return 24;
             return std::nullopt;
@@ -2148,8 +2157,10 @@ namespace PhysicalTopology
             return resolveGenericHdmi();
         }
 
-        // 3. 兜底：若目标主机已有明确历史绑定端口且受支持，则沿用该端口
-        if (knownSourceForHost.has_value() && isSupported(*knownSourceForHost))
+        // 3. 兜底：若目标主机已有明确历史绑定端口且受支持（且非排除的本机自身端口），则沿用该端口
+        if (knownSourceForHost.has_value()
+            && isSupported(*knownSourceForHost)
+            && (!excludeSourceId.has_value() || *knownSourceForHost != *excludeSourceId))
         {
             return *knownSourceForHost;
         }
@@ -2159,7 +2170,8 @@ namespace PhysicalTopology
     inline std::optional<uint16_t> ResolveDdcInputCode(
         std::string_view portKind,
         std::string_view portLabel,
-        std::optional<uint16_t> preferredAnchoredCode = std::nullopt) noexcept
+        std::optional<uint16_t> preferredAnchoredCode = std::nullopt,
+        std::optional<uint16_t> excludeLocalCode = std::nullopt) noexcept
     {
         std::string const labelLower = Detail::ToAsciiLower(BleProtocol::Detail::TrimAscii(portLabel));
         std::string const kindLower = Detail::ToAsciiLower(BleProtocol::Detail::TrimAscii(portKind));
@@ -2216,26 +2228,39 @@ namespace PhysicalTopology
 
         if (preferredAnchoredCode.has_value()
             && *preferredAnchoredCode != 0u
-            && codeMatchesKind(*preferredAnchoredCode, kindLower))
+            && codeMatchesKind(*preferredAnchoredCode, kindLower)
+            && (!excludeLocalCode.has_value() || *preferredAnchoredCode != *excludeLocalCode))
         {
             return *preferredAnchoredCode;
         }
 
         if (kindLower == "hdmi" || labelLower.find("hdmi") != std::string::npos)
         {
+            if (excludeLocalCode.has_value())
+            {
+                if (*excludeLocalCode == 0x11u) return uint16_t{ 0x12u };
+                if (*excludeLocalCode == 0x12u) return uint16_t{ 0x11u };
+            }
             return uint16_t{ 0x11u };
         }
         if (kindLower == "dp"
             || labelLower == "dp"
             || labelLower.find("displayport") != std::string::npos)
         {
+            if (excludeLocalCode.has_value())
+            {
+                if (*excludeLocalCode == 0x0Fu) return uint16_t{ 0x10u };
+                if (*excludeLocalCode == 0x10u) return uint16_t{ 0x0Fu };
+            }
             return uint16_t{ 0x0Fu };
         }
         if (kindLower == "usbc")
         {
             return uint16_t{ 0x1Bu };
         }
-        if (preferredAnchoredCode.has_value() && *preferredAnchoredCode != 0u)
+        if (preferredAnchoredCode.has_value()
+            && *preferredAnchoredCode != 0u
+            && (!excludeLocalCode.has_value() || *preferredAnchoredCode != *excludeLocalCode))
         {
             return *preferredAnchoredCode;
         }
@@ -2317,11 +2342,13 @@ namespace PhysicalTopology
         return rollback;
     }
 
+    // 已通过 ShouldAcceptPhysicalTopology 严格 LWW 校验（重复回声包与陈旧包已被拦截）后，
+    // 允许 >= 以支持双端同 revision 并发修改时由 LWW 决胜方触发活跃端口调和（与 macOS PeerLinkController 严格对称）。
     inline constexpr bool ShouldReconcileIncomingTopologyRevision(
         uint64_t incomingRevision,
         uint64_t lastReconciledRevision) noexcept
     {
-        return incomingRevision > lastReconciledRevision;
+        return incomingRevision >= lastReconciledRevision;
     }
 
     struct ActivatePortReconcileDecision

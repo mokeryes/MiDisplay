@@ -13106,11 +13106,11 @@ void AppState::CommitPhysicalTopology(PeerProtocol::PhysicalTopologyConfig next,
 
     Config::SavePeerLinkConfig(m_peerConfig);
     SyncSoftKvmContext();
-    ReconcilePhysicalTopologyAudio();
     if (broadcastToPeer)
     {
         SendPeerLayoutIfConnected(false);
     }
+    ReconcilePhysicalTopologyAudio();
     Notify();
 }
 
@@ -13253,31 +13253,34 @@ bool AppState::TryHardwareSwitchForPhysicalPort(
     // Tier 1：已配对/在线智能屏（BLE 或无线 ADB）
     if (matchedSmart && matchedSmart->selection.primary.has_value())
     {
-        std::optional<int> knownSourceForHost;
-        if (switchingToLocal)
-        {
+        auto findLocalSmartSourceId = [&]() -> std::optional<int> {
             if (matchedSmart->lockedLocalPort.has_value())
             {
-                knownSourceForHost = matchedSmart->lockedLocalPort;
+                return matchedSmart->lockedLocalPort;
             }
-            else if (matchedSmart->pinnedLocalPort.has_value())
+            if (matchedSmart->pinnedLocalPort.has_value())
             {
-                knownSourceForHost = matchedSmart->pinnedLocalPort;
+                return matchedSmart->pinnedLocalPort;
             }
-            else
+            for (auto const& [portId, os] : matchedSmart->portHosts)
             {
-                for (auto const& [portId, os] : matchedSmart->portHosts)
+                if (os == BleProtocol::ConnectedHostOS::Win)
                 {
-                    if (os == BleProtocol::ConnectedHostOS::Win)
-                    {
-                        knownSourceForHost = portId;
-                        break;
-                    }
+                    return portId;
                 }
             }
+            return std::nullopt;
+        };
+
+        std::optional<int> knownSourceForHost;
+        std::optional<int> excludeLocalSourceId;
+        if (switchingToLocal)
+        {
+            knownSourceForHost = findLocalSmartSourceId();
         }
         else
         {
+            excludeLocalSourceId = findLocalSmartSourceId();
             for (auto const& [portId, os] : matchedSmart->portHosts)
             {
                 if (os == BleProtocol::ConnectedHostOS::Mac)
@@ -13296,7 +13299,8 @@ bool AppState::TryHardwareSwitchForPhysicalPort(
                 portKind,
                 portLabel,
                 matchedSmart->supportedInputsMask,
-                knownSourceForHost))
+                knownSourceForHost,
+                excludeLocalSourceId))
         {
             SwitchSourceForEntry(matchedSmart, *srcOpt);
             MiDisplay::AppLogger::Shared().Info(
@@ -13334,21 +13338,63 @@ bool AppState::TryHardwareSwitchForPhysicalPort(
         if (!resolvedSpec.has_value())
         {
             std::optional<uint16_t> preferredAnchored;
+            std::optional<uint16_t> excludeLocalDdcCode;
             if (switchingToLocal && matchedDdc->anchoredLocalInputSpec.has_value())
             {
                 preferredAnchored = matchedDdc->anchoredLocalInputSpec->value;
             }
             else if (!switchingToLocal)
             {
+                if (matchedDdc->anchoredLocalInputSpec.has_value() && matchedDdc->anchoredLocalInputSpec->IsValid())
+                {
+                    excludeLocalDdcCode = matchedDdc->anchoredLocalInputSpec->value;
+                }
                 if (auto it = m_peerLearnedInputByDisplayKey.find(matchedDdc->physicalDisplayKey);
                     it != m_peerLearnedInputByDisplayKey.end())
                 {
                     preferredAnchored = it->second;
                 }
+                if (!preferredAnchored.has_value() && !peerDisplayKey.empty() && m_peerTopology.has_value())
+                {
+                    for (auto const& pd : m_peerTopology->displays)
+                    {
+                        if (pd.displayKey == peerDisplayKey && pd.anchoredVcp60 > 0u)
+                        {
+                            preferredAnchored = static_cast<uint16_t>(pd.anchoredVcp60);
+                            break;
+                        }
+                    }
+                }
             }
-            if (auto codeOpt = PhysicalTopology::ResolveDdcInputCode(portKind, portLabel, preferredAnchored))
+            if (auto codeOpt = PhysicalTopology::ResolveDdcInputCode(
+                    portKind,
+                    portLabel,
+                    preferredAnchored,
+                    excludeLocalDdcCode))
             {
-                resolvedSpec = DdcProtocol::DdcInputPortSpec::Standard(*codeOpt);
+                // 优先从本机已解析端口或本机锚定口保留自定义 VCP Opcode（如 LG 0xF4），回退标准 0x60
+                if (switchingToLocal
+                    && matchedDdc->anchoredLocalInputSpec.has_value()
+                    && matchedDdc->anchoredLocalInputSpec->IsValid()
+                    && matchedDdc->anchoredLocalInputSpec->value == *codeOpt)
+                {
+                    resolvedSpec = *matchedDdc->anchoredLocalInputSpec;
+                }
+                if (!resolvedSpec.has_value())
+                {
+                    for (auto const& opt : matchedDdc->ddcResolvedInputs)
+                    {
+                        if (opt.code == *codeOpt)
+                        {
+                            resolvedSpec = DdcProtocol::DdcInputPortSpec{ opt.vcpOpcode, opt.code };
+                            break;
+                        }
+                    }
+                }
+                if (!resolvedSpec.has_value())
+                {
+                    resolvedSpec = DdcProtocol::DdcInputPortSpec::Standard(*codeOpt);
+                }
             }
         }
         if (resolvedSpec.has_value() && resolvedSpec->IsValid())
@@ -15215,6 +15261,16 @@ void AppState::CaptureMonitorAudioTransferOnConfigChange(
         return {};
     };
 
+    auto const onlineHostIds = OnlineAudioHostIds();
+    std::unordered_set<std::string> prevActiveNormEps;
+    for (auto const& [k, prevEp] : m_lastTopoActiveEndpointByMonitor)
+    {
+        if (!prevEp.empty())
+        {
+            prevActiveNormEps.insert(AudioMixer::NormalizeTopologyEndpointKey(prevEp));
+        }
+    }
+
     uint64_t const nowMs = MonotonicNowMs();
     for (auto const& grp : changedGroups)
     {
@@ -15235,7 +15291,13 @@ void AppState::CaptureMonitorAudioTransferOnConfigChange(
         std::string const targetNormEp = AudioMixer::NormalizeTopologyEndpointKey(*targetPort->endpointKey);
         std::string const monKey = "grp:" + grp.groupId;
 
-        // 定位切换前的旧活跃端点（优先前版配置 activePortId -> 上次投影缓存 -> 同组其余端点）
+        // 若目标端口此前已经是活跃端口（例如 hard:/ep: -> grp: 首次物化），严禁构造迁移覆写正在播放的本机路由！
+        if (prevActiveNormEps.contains(targetNormEp))
+        {
+            continue;
+        }
+
+        // 定位切换前的旧活跃端点（优先前版配置 activePortId -> 上次投影缓存 -> 同组此前真实活跃过的端点，严禁回退从未活跃过的对端空路由）
         std::string prevEpKey;
         for (auto const& pg : prevConfig.mergedGroups)
         {
@@ -15265,7 +15327,8 @@ void AppState::CaptureMonitorAudioTransferOnConfigChange(
         {
             for (auto const& ep : grp.endpointKeys)
             {
-                if (AudioMixer::NormalizeTopologyEndpointKey(ep) != targetNormEp)
+                std::string const normEp = AudioMixer::NormalizeTopologyEndpointKey(ep);
+                if (normEp != targetNormEp && prevActiveNormEps.contains(normEp))
                 {
                     prevEpKey = ep;
                     break;
@@ -15282,10 +15345,10 @@ void AppState::CaptureMonitorAudioTransferOnConfigChange(
         bool wasFocused = false;
         if (!oldGlobalId.empty())
         {
-            if (auto rIt = m_audioState.outputRoutes.find(oldGlobalId); rIt != m_audioState.outputRoutes.end())
-            {
-                savedRoutes = AudioMixer::NormalizeRoutedHostIds(rIt->second);
-            }
+            savedRoutes = AudioMixer::StateReducer::ResolveEffectiveRoutedHosts(
+                m_audioState,
+                oldGlobalId,
+                onlineHostIds);
             wasFocused = (!m_audioFocusedOutputId.empty() && m_audioFocusedOutputId == oldGlobalId);
         }
         m_monitorAudioTransfers.Register(monKey, *targetPort->endpointKey, savedRoutes, wasFocused, nowMs);
@@ -15322,6 +15385,7 @@ void AppState::ReconcilePhysicalTopologyAudio()
         m_lastAudioGlobalIdByNormEndpointKey[normEp] = ep.globalId;
     }
 
+    auto const onlineHostIds = OnlineAudioHostIds();
     // 1. 侦测共享物理显示器活跃端点切入本机 -> 捕获切换前旧活跃端点路由与焦点并登记 10s 路由承接窗口
     for (auto const& [monKey, newActiveEpKey] : proj.activeEndpointKeyByMonitor)
     {
@@ -15349,10 +15413,10 @@ void AppState::ReconcilePhysicalTopologyAudio()
         bool wasFocused = false;
         if (!oldGlobalId.empty())
         {
-            if (auto rIt = m_audioState.outputRoutes.find(oldGlobalId); rIt != m_audioState.outputRoutes.end())
-            {
-                savedRoutes = AudioMixer::NormalizeRoutedHostIds(rIt->second);
-            }
+            savedRoutes = AudioMixer::StateReducer::ResolveEffectiveRoutedHosts(
+                m_audioState,
+                oldGlobalId,
+                onlineHostIds);
             wasFocused = (!m_audioFocusedOutputId.empty() && m_audioFocusedOutputId == oldGlobalId);
         }
         if (!m_monitorAudioTransfers.HasPendingForEndpointKey(newActiveEpKey, nowMs))

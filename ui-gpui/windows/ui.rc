@@ -1,2 +1,2 @@
-#define IDI_APPICON 101
-IDI_APPICON ICON "..\\..\\windows\\Assets\\AppIcon.ico"
+#define IDI_APPICON 1
+IDI_APPICON ICON "AppIcon.ico"

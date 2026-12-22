@@ -2057,29 +2057,94 @@ enum PhysicalTopologyAudioResolver {
     }
 
     /// 构建 `canonical("<hostId>|<displayKey>") -> ResolvedAudioEndpointTopologyMatch` 映射表。
+    static func onlineDisplaySpeakerCanonicalEndpoints(
+        from descriptors: [AudioEndpointDescriptor]
+    ) -> Set<String> {
+        var set = Set<String>()
+        for desc in descriptors where !desc.isInput && desc.isOnline && desc.kind == .displaySpeaker {
+            if let epKey = endpointKey(for: desc) {
+                set.insert(canonicalEndpointKey(epKey))
+            }
+        }
+        return set
+    }
+
+    /// 当合并屏处于 `needsActiveChoice == true`（双端同时在线尚未显式择主）时，
+    /// 按与 Windows `AudioMixerProtocol.h` 完全一致的确定性规则选出唯一胜出活跃端口：
+    /// `inCatalog` 优先 → `confirmed` 优先 → `host` 升序 (`0 < 1`) → `endpointKey` 字典序升序。
+    static func deterministicActivePortForNeedsChoice(
+        monitor: ResolvedPhysicalMonitor,
+        onlineCatalogCanonicalEndpoints: Set<String> = []
+    ) -> (port: ResolvedPhysicalPort, canonicalEndpointKey: String)? {
+        var best: ResolvedPhysicalPort? = nil
+        var bestInCatalog = false
+
+        for port in monitor.ports {
+            guard port.host >= 0, let epKey = port.endpointKey, !epKey.isEmpty else { continue }
+            let canon = canonicalEndpointKey(epKey)
+            let inCat = onlineCatalogCanonicalEndpoints.contains(canon)
+            guard let currentBest = best, let currentBestEp = currentBest.endpointKey else {
+                best = port
+                bestInCatalog = inCat
+                continue
+            }
+            if inCat != bestInCatalog {
+                if inCat {
+                    best = port
+                    bestInCatalog = true
+                }
+                continue
+            }
+            if port.confirmed != currentBest.confirmed {
+                if port.confirmed {
+                    best = port
+                    bestInCatalog = inCat
+                }
+                continue
+            }
+            if port.host != currentBest.host {
+                if port.host < currentBest.host {
+                    best = port
+                    bestInCatalog = inCat
+                }
+                continue
+            }
+            if PhysicalTopologyConfig.asciiLessThan(epKey, currentBestEp) {
+                best = port
+                bestInCatalog = inCat
+            }
+        }
+
+        guard let winner = best, let winnerEp = winner.endpointKey else { return nil }
+        return (winner, canonicalEndpointKey(winnerEp))
+    }
+
     static func buildIndex(
-        resolved: ResolvedPhysicalTopology
+        resolved: ResolvedPhysicalTopology,
+        onlineCatalogCanonicalEndpoints: Set<String> = []
     ) -> [String: ResolvedAudioEndpointTopologyMatch] {
         var index: [String: ResolvedAudioEndpointTopologyMatch] = [:]
-        let onlineHostIds = Set(resolved.hosts.filter(\.online).map { $0.hostId.lowercased() })
 
         for monitor in resolved.monitors {
             if monitor.merged {
                 let anyExplicitActivePort = monitor.ports.contains(where: \.active)
+                let deterministicWinnerCanon: String? = (!anyExplicitActivePort && monitor.needsActiveChoice)
+                    ? deterministicActivePortForNeedsChoice(
+                        monitor: monitor,
+                        onlineCatalogCanonicalEndpoints: onlineCatalogCanonicalEndpoints
+                    )?.canonicalEndpointKey
+                    : nil
                 for port in monitor.ports {
                     guard let epKey = port.endpointKey, !epKey.isEmpty else { continue }
-                    let isActive: Bool
-                    if monitor.needsActiveChoice {
-                        if anyExplicitActivePort {
-                            isActive = port.active
-                        } else {
-                            let hostOnline = port.hostId.map { onlineHostIds.contains($0.lowercased()) } ?? false
-                            isActive = port.detected && port.host >= 0 && hostOnline
-                        }
-                    } else {
-                        isActive = port.active
-                    }
                     let canon = canonicalEndpointKey(epKey)
+                    let isActive: Bool
+                    if anyExplicitActivePort {
+                        isActive = port.active
+                    } else if monitor.needsActiveChoice {
+                        isActive = (deterministicWinnerCanon != nil && canon == deterministicWinnerCanon)
+                    } else {
+                        isActive = false
+                    }
                     if let existing = index[canon] {
                         if isActive && !existing.isActivePort {
                             index[canon] = ResolvedAudioEndpointTopologyMatch(
@@ -2143,20 +2208,28 @@ enum PhysicalTopologyAudioResolver {
 
     static func match(
         for descriptor: AudioEndpointDescriptor,
-        in resolved: ResolvedPhysicalTopology?
+        in resolved: ResolvedPhysicalTopology?,
+        onlineCatalogCanonicalEndpoints: Set<String> = []
     ) -> ResolvedAudioEndpointTopologyMatch? {
         guard let resolved else { return nil }
-        return match(for: descriptor, in: buildIndex(resolved: resolved))
+        return match(
+            for: descriptor,
+            in: buildIndex(resolved: resolved, onlineCatalogCanonicalEndpoints: onlineCatalogCanonicalEndpoints)
+        )
     }
 
     /// 判定音频输出端点在当前物理拓扑下是否处于非活跃态（应从展示与路由中隐藏/排除）。
     /// 未匹配到物理拓扑的端点（耳机、内置扬声器、旧端无 `physicalDisplayKey`）一律返回 `false`。
     static func isEndpointInactive(
         _ descriptor: AudioEndpointDescriptor,
-        in resolved: ResolvedPhysicalTopology?
+        in resolved: ResolvedPhysicalTopology?,
+        onlineCatalogCanonicalEndpoints: Set<String> = []
     ) -> Bool {
         guard let resolved else { return false }
-        return isEndpointInactive(descriptor, in: buildIndex(resolved: resolved))
+        return isEndpointInactive(
+            descriptor,
+            in: buildIndex(resolved: resolved, onlineCatalogCanonicalEndpoints: onlineCatalogCanonicalEndpoints)
+        )
     }
 
     static func isEndpointInactive(
@@ -2172,9 +2245,14 @@ enum PhysicalTopologyAudioResolver {
     /// 防止把正在使用该显示器扬声器的另一台电脑误静音。
     static func shouldSkipHardwareMute(
         for descriptor: AudioEndpointDescriptor,
-        resolvedTopology: ResolvedPhysicalTopology?
+        resolvedTopology: ResolvedPhysicalTopology?,
+        onlineCatalogCanonicalEndpoints: Set<String> = []
     ) -> Bool {
-        guard let matched = match(for: descriptor, in: resolvedTopology) else {
+        guard let matched = match(
+            for: descriptor,
+            in: resolvedTopology,
+            onlineCatalogCanonicalEndpoints: onlineCatalogCanonicalEndpoints
+        ) else {
             return false
         }
         return matched.monitor.merged && !matched.isActivePort
@@ -2188,7 +2266,10 @@ enum PhysicalTopologyAudioResolver {
         localHostId: String
     ) -> [AudioEndpointDescriptor] {
         _ = localHostId
-        let index = topology.map { buildIndex(resolved: $0) } ?? [:]
+        let onlineEps = onlineDisplaySpeakerCanonicalEndpoints(from: descriptors)
+        let index = topology.map {
+            buildIndex(resolved: $0, onlineCatalogCanonicalEndpoints: onlineEps)
+        } ?? [:]
 
         struct CandidateEntry {
             let descriptor: AudioEndpointDescriptor
@@ -2307,7 +2388,11 @@ struct PhysicalTopologyAudioTransferTracker: Equatable, Sendable {
     ) -> TopologyAudioTransitionPlan {
         pruneExpired(now: now)
 
-        let index = PhysicalTopologyAudioResolver.buildIndex(resolved: resolved)
+        let onlineEps = PhysicalTopologyAudioResolver.onlineDisplaySpeakerCanonicalEndpoints(from: catalog)
+        let index = PhysicalTopologyAudioResolver.buildIndex(
+            resolved: resolved,
+            onlineCatalogCanonicalEndpoints: onlineEps
+        )
         var deactivations: [TopologyAudioOutputDeactivation] = []
         var immediateTransfers: [TopologyAudioImmediateTransfer] = []
         var newlyQueued: [PendingMonitorAudioTransfer] = []
@@ -2333,15 +2418,15 @@ struct PhysicalTopologyAudioTransferTracker: Equatable, Sendable {
         for monitor in resolved.monitors {
             let currentActiveEp: String?
             if monitor.merged {
-                if monitor.needsActiveChoice {
-                    currentActiveEp = nil
-                    for port in monitor.ports where port.detected && port.host >= 0 {
-                        if let epKey = port.endpointKey, !epKey.isEmpty {
-                            nextActiveEndpointKeys.insert(PhysicalTopologyAudioResolver.canonicalEndpointKey(epKey))
-                        }
-                    }
+                if let explicit = monitor.ports.first(where: { $0.active && !($0.endpointKey ?? "").isEmpty })?.endpointKey {
+                    currentActiveEp = explicit
+                } else if monitor.needsActiveChoice {
+                    currentActiveEp = PhysicalTopologyAudioResolver.deterministicActivePortForNeedsChoice(
+                        monitor: monitor,
+                        onlineCatalogCanonicalEndpoints: onlineEps
+                    )?.port.endpointKey
                 } else {
-                    currentActiveEp = monitor.ports.first(where: { $0.active && !($0.endpointKey ?? "").isEmpty })?.endpointKey
+                    currentActiveEp = nil
                 }
             } else {
                 currentActiveEp = monitor.off

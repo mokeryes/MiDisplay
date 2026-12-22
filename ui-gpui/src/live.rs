@@ -751,8 +751,9 @@ fn resolve_topo_routes(
     if mon.builtin {
         return panel::V27Routes::Hidden;
     }
-    let wired: Vec<&topology::TopoPort> = topology::detected_ports(mon)
-        .into_iter()
+    let wired: Vec<&topology::TopoPort> = mon
+        .ports
+        .iter()
         .filter(|p| p.host >= 0)
         .collect();
     if wired.len() > 1 {
@@ -1097,11 +1098,7 @@ pub(crate) fn overview_local_monitors(
         .iter()
         .filter(|mon| {
             mon.display_key > 0
-                || local_host_id.is_some_and(|lid| {
-                    topology::detected_ports(mon)
-                        .iter()
-                        .any(|p| p.host == lid)
-                })
+                || local_host_id.is_some_and(|lid| mon.ports.iter().any(|p| p.host == lid))
         })
         .collect()
 }
@@ -3582,23 +3579,36 @@ mod tests {
             .collect();
         assert_eq!(mac_local_ids, vec![1, 2, 3]);
 
-        // 3. Soft-disconnected monitor (display_key == 0 but detected port on local_host_id)
-        //    stays in overview; remote monitor with undetected local port is excluded.
+        // 3. Soft-disconnected monitor (display_key == 0 with detected local port) and
+        //    manually wired local port (display_key == 0, detected == false, host == local_host_id)
+        //    stay in overview; unwired manual port (host == -1) + remote-only monitor is excluded.
         let mut soft_off_local = v27_topo_monitor(4, "Soft-Off Local");
         soft_off_local.display_key = 0;
         soft_off_local.off = true;
         soft_off_local.active_on_local = false;
         soft_off_local.ports = vec![v27_topo_port(41, 0, "DP 1", false)];
 
-        let mut remote_undetected = v27_topo_monitor(5, "Remote Undetected");
-        remote_undetected.display_key = 0;
-        remote_undetected.active_on_local = false;
-        let mut p_undetected = v27_topo_port(51, 0, "HDMI 2", false);
-        p_undetected.detected = false;
-        remote_undetected.ports = vec![p_undetected, v27_topo_port(52, 1, "DP", true)];
+        let mut manual_wired_local = v27_topo_monitor(5, "Manual Wired Local");
+        manual_wired_local.display_key = 0;
+        manual_wired_local.active_on_local = false;
+        let mut p_manual_wired = v27_topo_port(51, 0, "HDMI 2", false);
+        p_manual_wired.detected = false;
+        manual_wired_local.ports = vec![p_manual_wired, v27_topo_port(52, 1, "DP", true)];
+
+        let mut remote_with_unwired_manual = v27_topo_monitor(6, "Remote With Unwired Port");
+        remote_with_unwired_manual.display_key = 0;
+        remote_with_unwired_manual.active_on_local = false;
+        let mut p_unwired = v27_topo_port(61, -1, "HDMI 2", false);
+        p_unwired.detected = false;
+        remote_with_unwired_manual.ports = vec![p_unwired, v27_topo_port(62, 1, "DP", true)];
 
         let mixed_topo = super::topology::Topology {
-            monitors: vec![soft_off_local, remote_undetected, mac_builtin],
+            monitors: vec![
+                soft_off_local,
+                manual_wired_local,
+                remote_with_unwired_manual,
+                mac_builtin,
+            ],
             hosts: win_hosts.clone(),
             suspect_count: 0,
             undo_merge_id: 0,
@@ -3607,7 +3617,7 @@ mod tests {
             .into_iter()
             .map(|m| m.id)
             .collect();
-        assert_eq!(mixed_ids, vec![4]);
+        assert_eq!(mixed_ids, vec![4, 5]);
 
         // 4. Empty monitors list is safe and returns empty without panic.
         let empty_topo = super::topology::Topology {

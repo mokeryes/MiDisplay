@@ -2131,10 +2131,17 @@ final class AudioMixerCoordinator: ObservableObject {
         // Owner-Authoritative 默认路由播种：
         // 仅对本机归属输出（desc.hostId == hostId）且 outputRouteStamps 缺失时播种；
         // 跳过物理拓扑中已判定为 inactive 的显示器扬声器，本机默认活跃输出播种 [hostId] + nextStamp()，其余播种 [] + .zero。
+        let onlineSpeakerEpsForSeeding = PhysicalTopologyAudioResolver.onlineDisplaySpeakerCanonicalEndpoints(
+            from: builtOutputs + allEndpointsCatalog.filter { $0.hostId != hostId }
+        )
         let onlineLocalOutputs = builtOutputs.filter {
             $0.isOnline
                 && !$0.isSuspendedByDisconnect
-                && !PhysicalTopologyAudioResolver.isEndpointInactive($0, in: resolvedTopology)
+                && !PhysicalTopologyAudioResolver.isEndpointInactive(
+                    $0,
+                    in: resolvedTopology,
+                    onlineCatalogCanonicalEndpoints: onlineSpeakerEpsForSeeding
+                )
         }
         let defaultLocalGlobalId: String? = {
             if let defaultOutputUid,
@@ -2506,9 +2513,13 @@ final class AudioMixerCoordinator: ObservableObject {
         }
 
         // 铁律：共享物理显示器转为非活跃端口时绝对禁止调用 BLE/ADB/DDC 或系统硬件静音/改音量
+        let onlineSpeakerEps = PhysicalTopologyAudioResolver.onlineDisplaySpeakerCanonicalEndpoints(
+            from: allEndpointsCatalog
+        )
         if PhysicalTopologyAudioResolver.shouldSkipHardwareMute(
             for: desc,
-            resolvedTopology: currentResolvedPhysicalTopology()
+            resolvedTopology: currentResolvedPhysicalTopology(),
+            onlineCatalogCanonicalEndpoints: onlineSpeakerEps
         ) {
             applyDigitalGainsToLocalSinks()
             return
@@ -2872,7 +2883,15 @@ final class AudioMixerCoordinator: ObservableObject {
         let peerId = (peerLink?.isConnected == true) ? peerLink?.connectedPeerHostId : nil
         let onlineHostIds = currentOnlineHostIds()
         let resolvedTopology = currentResolvedPhysicalTopology()
-        let topologyIndex = resolvedTopology.map { PhysicalTopologyAudioResolver.buildIndex(resolved: $0) } ?? [:]
+        let onlineSpeakerEps = PhysicalTopologyAudioResolver.onlineDisplaySpeakerCanonicalEndpoints(
+            from: allEndpointsCatalog
+        )
+        let topologyIndex = resolvedTopology.map {
+            PhysicalTopologyAudioResolver.buildIndex(
+                resolved: $0,
+                onlineCatalogCanonicalEndpoints: onlineSpeakerEps
+            )
+        } ?? [:]
 
         // 仅当输出在线、未断连挂起、在物理拓扑下处于活跃端口、未静音且 effectiveRoutedHosts 非空时视为活跃输出
         let activeLocalOutputs = allEndpointsCatalog.filter { desc in
@@ -5326,12 +5345,19 @@ final class AudioMixerCoordinator: ObservableObject {
     ) {
         let hostId = localHostId
         let resolvedTopology = currentResolvedPhysicalTopology()
+        let onlineSpeakerEps = PhysicalTopologyAudioResolver.onlineDisplaySpeakerCanonicalEndpoints(
+            from: allEndpointsCatalog
+        )
         var uidsToMute: [String] = []
         var seenUids: Set<String> = []
 
         for desc in localOutputs where desc.isOnline && desc.gainMode == .osEndpointHardware {
             // 铁律：共享物理显示器非活跃端口严禁硬件静音
-            if PhysicalTopologyAudioResolver.shouldSkipHardwareMute(for: desc, resolvedTopology: resolvedTopology) {
+            if PhysicalTopologyAudioResolver.shouldSkipHardwareMute(
+                for: desc,
+                resolvedTopology: resolvedTopology,
+                onlineCatalogCanonicalEndpoints: onlineSpeakerEps
+            ) {
                 continue
             }
             // 仅对已在 mixerState 纳管的输出执行硬件静音守护，避免未播种/未静音默认扬声器在空载时被误静音
@@ -5361,7 +5387,13 @@ final class AudioMixerCoordinator: ObservableObject {
             let gid = AudioEndpointDescriptor.makeGlobalId(hostId: hostId, platformUid: defaultUid)
             let skipSharedDisplayMute = localOutputs
                 .first(where: { $0.platformUid == defaultUid })
-                .map { PhysicalTopologyAudioResolver.shouldSkipHardwareMute(for: $0, resolvedTopology: resolvedTopology) } ?? false
+                .map {
+                    PhysicalTopologyAudioResolver.shouldSkipHardwareMute(
+                        for: $0,
+                        resolvedTopology: resolvedTopology,
+                        onlineCatalogCanonicalEndpoints: onlineSpeakerEps
+                    )
+                } ?? false
             if !skipSharedDisplayMute, let outState = mixerState.outputDevices[gid] {
                 let isExplicitlyUnrouted = (mixerState.outputRoutes[gid] != nil)
                     && effectiveRoutedHosts(for: gid).isEmpty
@@ -5516,8 +5548,14 @@ final class AudioMixerCoordinator: ObservableObject {
     }
 
     private func currentActiveOutputIds() -> [String] {
+        let onlineSpeakerEps = PhysicalTopologyAudioResolver.onlineDisplaySpeakerCanonicalEndpoints(
+            from: allEndpointsCatalog
+        )
         let topologyIndex = currentResolvedPhysicalTopology().map {
-            PhysicalTopologyAudioResolver.buildIndex(resolved: $0)
+            PhysicalTopologyAudioResolver.buildIndex(
+                resolved: $0,
+                onlineCatalogCanonicalEndpoints: onlineSpeakerEps
+            )
         } ?? [:]
         return allEndpointsCatalog
             .filter { desc in

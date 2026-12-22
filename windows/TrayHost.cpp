@@ -2370,16 +2370,11 @@ namespace
                             auto const outcome = app.HandlePhysicalTopologyActivate(it->second.monitorKey, it->second.portId);
                             if (outcome == AppState::PhysicalTopologyActivateOutcome::Applied)
                             {
-                                if (host.toolFeedback_ == "Windows 仅剩此活跃屏幕，系统防全黑保护无法关闭")
-                                {
-                                    host.toolFeedback_.clear();
-                                }
                                 return true;
                             }
                             outProtected = (outcome == AppState::PhysicalTopologyActivateOutcome::Protected);
                             if (outProtected)
                             {
-                                host.toolFeedback_ = "Windows 仅剩此活跃屏幕，系统防全黑保护无法关闭";
                                 app.SetDiagnosticFeedback(L"Windows 仅剩此活跃屏幕，系统防全黑保护无法关闭");
                             }
                             return false;

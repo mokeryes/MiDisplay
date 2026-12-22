@@ -1173,13 +1173,17 @@ int main()
         ExpectEqual(PhysicalTopology::ResolveSmartInputSourceId("hdmi", "HDMI 2", kAllPortsMask), std::optional<int>(24), "HDMI 2 -> 24");
         ExpectEqual(PhysicalTopology::ResolveSmartInputSourceId("usbc", "USB-C", kAllPortsMask), std::optional<int>(30), "USB-C -> 30");
         ExpectEqual(PhysicalTopology::ResolveSmartInputSourceId("hdmi", "HDMI", kAllPortsMask, 24), std::optional<int>(24), "泛化 HDMI 尊重历史端口 24");
+        ExpectEqual(PhysicalTopology::ResolveSmartInputSourceId("hdmi", "HDMI", kAllPortsMask, std::nullopt, 23), std::optional<int>(24), "切往对端泛化 HDMI 时排除本机 HDMI 1 (23) -> HDMI 2 (24)");
+        ExpectEqual(PhysicalTopology::ResolveSmartInputSourceId("hdmi", "HDMI", kAllPortsMask, std::nullopt, 24), std::optional<int>(23), "切往对端泛化 HDMI 时排除本机 HDMI 2 (24) -> HDMI 1 (23)");
         Expect(!PhysicalTopology::ResolveSmartInputSourceId("usbc", "USB-C", 0x07u).has_value(), "掩码不含 USB-C 时返回 nullopt");
 
         // 2. DDC VCP 0x60 端口映射
         ExpectEqual(PhysicalTopology::ResolveDdcInputCode("dp", "DP"), std::optional<uint16_t>(0x0Fu), "DDC DP -> 0x0F");
+        ExpectEqual(PhysicalTopology::ResolveDdcInputCode("dp", "DP", std::nullopt, uint16_t(0x0Fu)), std::optional<uint16_t>(0x10u), "切往对端泛化 DP 排除本机 0x0F -> 0x10");
         ExpectEqual(PhysicalTopology::ResolveDdcInputCode("dp", "DP 2"), std::optional<uint16_t>(0x10u), "DDC DP 2 -> 0x10");
         ExpectEqual(PhysicalTopology::ResolveDdcInputCode("hdmi", "HDMI 1"), std::optional<uint16_t>(0x11u), "DDC HDMI 1 -> 0x11");
         ExpectEqual(PhysicalTopology::ResolveDdcInputCode("hdmi", "HDMI 2"), std::optional<uint16_t>(0x12u), "DDC HDMI 2 -> 0x12");
+        ExpectEqual(PhysicalTopology::ResolveDdcInputCode("hdmi", "HDMI", std::nullopt, uint16_t(0x11u)), std::optional<uint16_t>(0x12u), "切往对端泛化 HDMI 排除本机 0x11 -> 0x12");
         ExpectEqual(PhysicalTopology::ResolveDdcInputCode("usbc", "USB-C"), std::optional<uint16_t>(0x1Bu), "DDC USB-C -> 0x1B");
         ExpectEqual(PhysicalTopology::ResolveDdcInputCode("hdmi", "HDMI", uint16_t(0x12u)), std::optional<uint16_t>(0x12u), "DDC 泛化 HDMI 尊重锚定 0x12");
 
@@ -1240,8 +1244,9 @@ int main()
         ExpectEqual(rolledBack.rollbackConfig->mergedGroups[0].activePortId, std::optional<std::string>("p-win"), "回滚必须恢复原活跃端口 p-win");
         ExpectEqual(rolledBack.nextLastReconciledRevision, uint64_t(7u), "必须同步推进本地已调和 revision 防 0x11 乒乓");
         Expect(PhysicalTopology::ShouldAcceptPhysicalTopology(*rolledBack.rollbackConfig, nextCfg), "对端 LWW 必须接受回滚配置");
+        Expect(!PhysicalTopology::ShouldAcceptPhysicalTopology(*rolledBack.rollbackConfig, *rolledBack.rollbackConfig), "同 rev=7 完全回声由 ShouldAcceptPhysicalTopology 拦截杜绝乒乓");
         Expect(!PhysicalTopology::ShouldReconcileIncomingTopologyRevision(6u, rolledBack.nextLastReconciledRevision), "陈旧 rev=6 绝不得触发再次调和");
-        Expect(!PhysicalTopology::ShouldReconcileIncomingTopologyRevision(7u, rolledBack.nextLastReconciledRevision), "同 rev=7 回声绝不得触发乒乓调和");
+        Expect(PhysicalTopology::ShouldReconcileIncomingTopologyRevision(7u, rolledBack.nextLastReconciledRevision), "同 rev=7 通过 LWW 胜出包必须触发活跃端口调和（与 macOS 对称）");
         Expect(PhysicalTopology::ShouldReconcileIncomingTopologyRevision(8u, rolledBack.nextLastReconciledRevision), "严格更新 rev=8 正常放行");
 
         auto const remoteInit = PhysicalTopology::EvaluateActivatePortGuardAndRollback(

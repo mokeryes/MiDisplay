@@ -261,8 +261,9 @@ try {
         }
     }
     if (-not (Test-Path -LiteralPath $uiRes -PathType Leaf) -or $cachedUiResSignature -ne $expectedUiResSignature) {
-        Write-Host "Compiling GPUI icon resource: $uiRc -> $uiRes"
-        & $rcExe /nologo /fo "$uiRes" "$uiRc"
+        $appIconDir = Split-Path -Parent $appIconPath
+        Write-Host "Compiling GPUI icon resource: $uiRc -> $uiRes (include: $appIconDir)"
+        & $rcExe /nologo /i "$appIconDir" /fo "$uiRes" "$uiRc"
         if ($LASTEXITCODE -ne 0) {
             throw "Failed to compile GPUI icon resource $uiRc (exit code $LASTEXITCODE)"
         }
@@ -272,7 +273,7 @@ try {
         Set-Content -LiteralPath $uiResHashFile -Value $expectedUiResSignature -Encoding UTF8 -NoNewline
     }
     # Pass raw .res files directly to link.exe (never manual cvtres) so MSVC merges
-    # RT_MANIFEST #1 (gpui.lib) and RT_GROUP_ICON #101 (ui.res) cleanly without LNK1241/CVT1100.
+    # RT_MANIFEST #1 (gpui.lib) and RT_GROUP_ICON #1 (ui.res) cleanly without LNK1241/CVT1100.
     $linkOptions += $uiRes
 
     $lib = Join-Path $targetDir "$target\release\midisplay_gpui.lib"

@@ -28,7 +28,7 @@
 #include <vector>
 
 #ifndef IDI_APPICON
-#define IDI_APPICON 101
+#define IDI_APPICON 1
 #endif
 
 using namespace TrayProtocol;
@@ -1085,6 +1085,7 @@ int RunHost(int argc, wchar_t **argv)
     WNDCLASSW wc{};
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpfnWndProc = receive;
+    wc.hIcon = LoadAppIcon(GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON));
     wc.lpszClassName = L"MiDisplayGpuiEndpoint";
     if (!RegisterClassW(&wc))
         return 3;

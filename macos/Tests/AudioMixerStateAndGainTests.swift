@@ -2656,6 +2656,120 @@ func runAudioMixerStateAndGainTests() {
         try amsExpectEqual(expired, nil, "Pending transfer must expire after 10s window")
     }
 
+    check("M5: needsActiveChoice 双端同时在线确定性单端口归一、共享功放防误静音与首次择主承接路由") {
+        let macHost = "MAC-HOST"
+        let winHost = "WIN-HOST"
+
+        let macDisp = PeerDisplayDescriptor(
+            displayKey: "MAC-UUID-DUAL", name: "Redmi G Pro 27U", pnpId: "XMI27B3", serialNumber: 7777,
+            boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440, pixelWidth: 2560, pixelHeight: 1440,
+            scaleFactor: 2.0, rotationDegrees: 0, orientedWidthMm: 597, orientedHeightMm: 336,
+            isActive: true, isBuiltin: false, isPrimary: true, isSmartMonitor: true,
+            supportsDdcInput: false, anchoredVcp60: 0, smartMonitorId: "DEAD7777",
+            manufactureWeek: 19, manufactureYear: 2025, transportFamily: "dp"
+        )
+        let winDisp = PeerDisplayDescriptor(
+            displayKey: "WIN-DISP-DUAL", name: "Redmi G Pro 27U", pnpId: "XMI27B3", serialNumber: 7777,
+            boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440, pixelWidth: 2560, pixelHeight: 1440,
+            scaleFactor: 1.5, rotationDegrees: 0, orientedWidthMm: 597, orientedHeightMm: 336,
+            isActive: true, isBuiltin: false, isPrimary: true, isSmartMonitor: true,
+            supportsDdcInput: false, anchoredVcp60: 0, smartMonitorId: "DEAD7777",
+            manufactureWeek: 19, manufactureYear: 2025, transportFamily: "hdmi"
+        )
+
+        let topoNeedsChoice = PhysicalTopologyEngine.resolve(
+            localTopology: PeerHostTopology(hostId: macHost, hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp]),
+            peerTopology: PeerHostTopology(hostId: winHost, hostName: "mpc", os: "windows", activeDisplayCount: 1, displays: [winDisp]),
+            localHostId: macHost, localHostName: "Mac",
+            peerHostId: winHost, peerHostName: "mpc",
+            peerOnline: true, config: .empty, activeLocalPhysicalCount: 1
+        )
+        try amsExpectEqual(topoNeedsChoice.monitors.count, 1)
+        try amsExpectEqual(topoNeedsChoice.monitors[0].merged, true)
+        try amsExpectEqual(topoNeedsChoice.monitors[0].needsActiveChoice, true)
+
+        let macOut = AudioEndpointDescriptor(hostId: macHost, hostShortName: "Mac", platformUid: "Mac-DP-Dual", displayName: "Redmi G Pro 27U (DP)", isInput: false, kind: .displaySpeaker, physicalDisplayKey: "MAC-UUID-DUAL")
+        let winOut = AudioEndpointDescriptor(hostId: winHost, hostShortName: "mpc", platformUid: "Win-HDMI-Dual", displayName: "Redmi G Pro 27U (NVIDIA)", isInput: false, kind: .displaySpeaker, physicalDisplayKey: "WIN-DISP-DUAL")
+        let catalog = [macOut, winOut]
+        let onlineEps = PhysicalTopologyAudioResolver.onlineDisplaySpeakerCanonicalEndpoints(from: catalog)
+
+        // 1. 仅唯一确定性端口可见（绝不出现两条同名 "Redmi G Pro 27U"）
+        let visible = PhysicalTopologyAudioResolver.resolveOutputs(catalog, topology: topoNeedsChoice, localHostId: macHost)
+        try amsExpectEqual(visible.count, 1, "needsActiveChoice must collapse merged monitor to a single deterministic speaker")
+        try amsExpectEqual(visible[0].displayName, "Redmi G Pro 27U")
+
+        // 2. 落选端口必须受共享功放禁静音铁律保护
+        let winner = visible[0]
+        let loser = (winner.globalId == macOut.globalId) ? winOut : macOut
+        try amsExpectEqual(
+            PhysicalTopologyAudioResolver.shouldSkipHardwareMute(
+                for: winner,
+                resolvedTopology: topoNeedsChoice,
+                onlineCatalogCanonicalEndpoints: onlineEps
+            ),
+            false
+        )
+        try amsExpectEqual(
+            PhysicalTopologyAudioResolver.shouldSkipHardwareMute(
+                for: loser,
+                resolvedTopology: topoNeedsChoice,
+                onlineCatalogCanonicalEndpoints: onlineEps
+            ),
+            true,
+            "Losing port under needsActiveChoice MUST skip BLE/ADB/DDC hardware mute"
+        )
+
+        // 3. 首次显式择主切向另一端口（例如选 Mac 端口，当先前胜出的是 Win 或反向）：路由承接必须触发
+        let t0 = Date(timeIntervalSince1970: 2_000_000)
+        // 仅 winOut 在目录中 -> needsActiveChoice 胜出者必然是 winOut；随后显式择主切向 Mac -> Mac 必须承接 winOut 的路由！
+        var tracker = PhysicalTopologyAudioTransferTracker()
+        let routesBefore: [String: [String]] = [winOut.globalId: [macHost, winHost]]
+        _ = tracker.reconcile(
+            resolved: topoNeedsChoice,
+            catalog: [winOut],
+            localHostId: macHost,
+            effectiveRoutedHosts: { routesBefore[$0] ?? [] },
+            focusedOutputId: winOut.globalId,
+            now: t0
+        )
+
+        let explicitMacCfg = PhysicalTopologyConfig(
+            revision: 1,
+            updatedAtMs: 1000,
+            originHostId: macHost,
+            mergedGroups: [
+                PhysicalMergedGroup(
+                    groupId: "grp-dual",
+                    endpointKeys: ["\(macHost)|MAC-UUID-DUAL", "\(winHost)|WIN-DISP-DUAL"],
+                    activePortId: "p-mac",
+                    ports: [
+                        PhysicalPortEntry(portId: "p-mac", kind: "dp", label: "DP", hostId: macHost, endpointKey: "\(macHost)|MAC-UUID-DUAL", confirmed: true, detected: true),
+                        PhysicalPortEntry(portId: "p-win", kind: "hdmi", label: "HDMI 1", hostId: winHost, endpointKey: "\(winHost)|WIN-DISP-DUAL", confirmed: true, detected: true),
+                    ]
+                )
+            ]
+        )
+        let topoMacChosen = PhysicalTopologyEngine.resolve(
+            localTopology: PeerHostTopology(hostId: macHost, hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp]),
+            peerTopology: PeerHostTopology(hostId: winHost, hostName: "mpc", os: "windows", activeDisplayCount: 1, displays: [winDisp]),
+            localHostId: macHost, localHostName: "Mac",
+            peerHostId: winHost, peerHostName: "mpc",
+            peerOnline: true, config: explicitMacCfg, activeLocalPhysicalCount: 1
+        )
+        let transferPlan = tracker.reconcile(
+            resolved: topoMacChosen,
+            catalog: [macOut, winOut],
+            localHostId: macHost,
+            effectiveRoutedHosts: { routesBefore[$0] ?? [] },
+            focusedOutputId: winOut.globalId,
+            now: t0.addingTimeInterval(1.0)
+        )
+        try amsExpectEqual(transferPlan.immediateTransfers.count, 1, "First explicit choice from needsActiveChoice MUST transfer routes to newly active host")
+        try amsExpectEqual(transferPlan.immediateTransfers[0].outputGlobalId, macOut.globalId)
+        try amsExpectEqual(transferPlan.immediateTransfers[0].routedHostIds, [macHost, winHost])
+        try amsExpectEqual(transferPlan.immediateTransfers[0].wasFocused, true)
+    }
+
     check("M5: BleProvisioner.isPackageInstalled 解析 pm path 输出") {
         try amsExpectEqual(BleProvisioner.isPackageInstalled(pmPathOutput: "package:/data/app/com.monitorswitch.ble-1/base.apk\n"), true)
         try amsExpectEqual(BleProvisioner.isPackageInstalled(pmPathOutput: ""), false)
