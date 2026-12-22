@@ -1206,6 +1206,96 @@ func runAudioAecAndEngineTests() {
         try aaeExpectEqual(micEngine.isRunning, false)
     }
 
+    check("M5-P0-1: KAME IPv6 Link-Local Scope 规范化、md_media_receive 返回码精确分类与禁发 MDA1 回退") {
+        // 1. KAME embedded IPv6 link-local scope ID normalization (fe80:000e::1, scope_id=0 -> fe80::1, scope_id=14)
+        var storage = sockaddr_storage()
+        var sin6 = sockaddr_in6()
+        sin6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        sin6.sin6_family = sa_family_t(AF_INET6)
+        sin6.sin6_port = UInt16(49530).bigEndian
+        sin6.sin6_scope_id = 0
+        withUnsafeMutableBytes(of: &sin6.sin6_addr) { raw in
+            for i in 0..<16 { raw[i] = 0 }
+            raw[0] = 0xFE
+            raw[1] = 0x80
+            raw[2] = 0x00
+            raw[3] = 0x0E // embedded scope ID = 14
+            raw[15] = 0x01
+        }
+        withUnsafeMutablePointer(to: &storage) { stPtr in
+            stPtr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { p6 in
+                p6.pointee = sin6
+            }
+        }
+        AudioUdpMediaEngine.normalizeKameIPv6Scope(in: &storage)
+        let normalized6 = withUnsafePointer(to: &storage) { stPtr in
+            stPtr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+        }
+        try aaeExpectEqual(normalized6.sin6_scope_id, 14, "embedded KAME scope ID 0x000e must move to sin6_scope_id=14")
+        var addrBytes = [UInt8](repeating: 0, count: 16)
+        withUnsafeBytes(of: normalized6.sin6_addr) { raw in
+            for i in 0..<16 { addrBytes[i] = raw[i] }
+        }
+        try aaeExpectEqual(addrBytes[0], 0xFE)
+        try aaeExpectEqual(addrBytes[1], 0x80)
+        try aaeExpectEqual(addrBytes[2], 0x00, "embedded KAME scope high byte must be cleared")
+        try aaeExpectEqual(addrBytes[3], 0x00, "embedded KAME scope low byte must be cleared")
+        try aaeExpectEqual(addrBytes[15], 0x01)
+
+        // Already-clean fe80::1 with scope_id=9 stays intact
+        var clean6 = normalized6
+        clean6.sin6_scope_id = 9
+        AudioUdpMediaEngine.normalizeKameIPv6Scope(in: &clean6)
+        try aaeExpectEqual(clean6.sin6_scope_id, 9, "existing non-zero sin6_scope_id must be preserved")
+
+        // Global IPv6 address (2001:db8:000e::1) must NOT be modified
+        var global6 = sockaddr_in6()
+        global6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        global6.sin6_family = sa_family_t(AF_INET6)
+        withUnsafeMutableBytes(of: &global6.sin6_addr) { raw in
+            raw[0] = 0x20
+            raw[1] = 0x01
+            raw[2] = 0x0D
+            raw[3] = 0xB8
+            raw[15] = 0x01
+        }
+        AudioUdpMediaEngine.normalizeKameIPv6Scope(in: &global6)
+        try aaeExpectEqual(global6.sin6_scope_id, 0, "global IPv6 must keep scope_id=0")
+        try withUnsafeBytes(of: global6.sin6_addr) { raw in
+            try aaeExpectEqual(raw[2], 0x0D, "global IPv6 byte 2 must remain untouched")
+            try aaeExpectEqual(raw[3], 0xB8, "global IPv6 byte 3 must remain untouched")
+        }
+
+        // 2. md_media_receive return code classification (-7 auth vs -2/-1/-3 protocol vs 0/1/2/3 accepted)
+        try aaeExpectEqual(AudioMda2ReceiveDisposition.classify(status: 0), .accepted(deliverAudio: false))
+        try aaeExpectEqual(AudioMda2ReceiveDisposition.classify(status: 1), .accepted(deliverAudio: true))
+        try aaeExpectEqual(AudioMda2ReceiveDisposition.classify(status: 2), .accepted(deliverAudio: false))
+        try aaeExpectEqual(AudioMda2ReceiveDisposition.classify(status: 3), .accepted(deliverAudio: true))
+        try aaeExpectEqual(AudioMda2ReceiveDisposition.classify(status: -7), .authFailure)
+        try aaeExpectEqual(AudioMda2ReceiveDisposition.classify(status: -2), .protocolError(status: -2))
+        try aaeExpectEqual(AudioMda2ReceiveDisposition.classify(status: -1), .protocolError(status: -1))
+        try aaeExpectEqual(AudioMda2ReceiveDisposition.classify(status: -3), .protocolError(status: -3))
+
+        // 3. allowLegacySystemAudioFallback == false blocks MDA1 system audio TX while awaiting MDA2 handshake
+        let key = Data(repeating: 0xAB, count: 16)
+        let tx = AudioUdpMediaEngine(localHostId: "mac-mda2-gate")
+        _ = try tx.start(preferredPort: 59_710)
+        defer { tx.stop() }
+        try tx.upsertSubscriber(AudioUdpSubscriber(
+            hostId: "win-mda2-peer",
+            ip: "127.0.0.1",
+            port: 59_711,
+            sessionKey: key,
+            wantSystemAudio: true,
+            wantActiveMic: false,
+            allowLegacySystemAudioFallback: false
+        ))
+        try aaeExpectEqual(tx.needsLegacySystemAudio, false, "allowLegacySystemAudioFallback=false must keep needsLegacySystemAudio=false")
+        let stereoFrame = [Float](repeating: 0.25, count: 240 * 2)
+        try aaeExpectEqual(tx.sendSystemAudioFrame(interleavedStereo240: stereoFrame), 0, "MDA1 system audio must NOT be sent when legacy fallback is disabled")
+        try aaeExpectEqual(tx.metricsSnapshot().bytesSent, 0)
+    }
+
     if failed > 0 {
         fputs("❌ AudioAecAndEngineTests: \(passed) passed, \(failed) failed\n", stderr)
         exit(1)
