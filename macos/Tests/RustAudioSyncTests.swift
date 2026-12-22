@@ -1002,6 +1002,108 @@ func runRustAudioSyncTests() {
                 try rustSyncExpect(peak2 > 0.25, "spk2 silent: peak2=\(peak2)")
             }
         }
+
+        // ------------------------------------------------------------------
+        // Case 8: releaseOutputEndpointSlot 调用 md_audio_release_local_endpoint 清零旧状态，且 readEndpointTelemetry 返回有效聚合遥测
+        // ------------------------------------------------------------------
+        check("M5: releaseOutputEndpointSlot 清零底层 Rust 槽位状态且 readEndpointTelemetry 返回有效结构") {
+            let startUs: Int64 = 30_000_000
+            let clock = DeterministicTestClock(startUs: startUs)
+            try withExtendedLifetime(clock) {
+                let clockPtr = Unmanaged.passUnretained(clock).toOpaque()
+                let rt = try RustAudioSyncRuntime(
+                    hostId: "4f2b8c1e-5a7d-4e90-9b3c-6d1f0a2e4b59",
+                    hostName: "Mac-ReleaseTelemetry",
+                    osTag: "macos",
+                    nowMonoUsOverride: rustTestClockOverride,
+                    callbackUserData: clockPtr
+                )
+                defer { rt.shutdown() }
+
+                let cap = try rt.registerLocalEndpoint(
+                    slot: RustAudioSyncRuntime.systemCaptureSlot,
+                    isInput: true,
+                    sampleRate: 48_000,
+                    channels: 2,
+                    initialHwLatencyUs: 0,
+                    globalId: "mac::sys-cap"
+                )
+                let gid1 = "mac::hdmi-display-1"
+                let out1 = try rt.ensureOutputEndpointSlot(
+                    globalId: gid1,
+                    sampleRate: 48_000,
+                    channels: 2,
+                    initialHwLatencyUs: 10_000
+                )
+                let slotIdx = out1.endpointSlot
+                try rt.setRouteGain(
+                    sourceHostShortId: rt.localHostShortId,
+                    endpointSlot: slotIdx,
+                    hostVolPct: 100,
+                    hostMuted: false,
+                    outVolPct: 100,
+                    outMuted: false,
+                    hwVolControlled: false
+                )
+
+                let blockFrames = 240
+                var mda2Buf = [UInt8](repeating: 0, count: 4096)
+                var renderBuf = [Float](repeating: 0.0, count: blockFrames * 2)
+                for i in 0..<12 {
+                    let now = startUs + Int64(i) * 5_000
+                    clock.nowUs = now
+                    let sine = makeStereoSine(freqHz: 440.0, amplitude: 0.6, frames: blockFrames, startFrame: i * blockFrames)
+                    sine.withUnsafeBufferPointer { ptr in
+                        _ = md_audio_push_sys_capture_f32(cap.captureRing, ptr.baseAddress, UInt32(blockFrames), now)
+                    }
+                    _ = try rt.pumpLocalCapture(
+                        sourceSlot: RustAudioSyncRuntime.systemCaptureSlot,
+                        localRenderSlot: slotIdx,
+                        outMda2Buffer: &mda2Buf
+                    )
+                    _ = renderBuf.withUnsafeMutableBufferPointer { ptr in
+                        md_audio_render_mix_f32(out1.renderContext, slotIdx, ptr.baseAddress, UInt32(blockFrames), now + 10_000)
+                    }
+                }
+
+                // 聚合与单槽位遥测均应返回有效结构且 renderedFrames > 0
+                guard let aggBefore = rt.readEndpointTelemetry(slot: UInt32.max),
+                      let slotBefore = rt.readEndpointTelemetry(slot: slotIdx) else {
+                    throw RustAudioSyncTestFailure(description: "readEndpointTelemetry returned nil for active slot")
+                }
+                try rustSyncExpect(aggBefore.renderedFrames >= UInt64(12 * blockFrames),
+                                   "aggregate renderedFrames expected >= \(12 * blockFrames), got \(aggBefore.renderedFrames)")
+                try rustSyncExpectEqual(slotBefore.renderedFrames, aggBefore.renderedFrames,
+                                        "single active slot telemetry should match aggregate")
+
+                // 释放槽位应调用 md_audio_release_local_endpoint 清零旧状态
+                rt.releaseOutputEndpointSlot(globalId: gid1)
+                try rustSyncExpect(rt.outputSlot(forGlobalId: gid1) == nil, "released output slot must be removed from map")
+
+                // 复用同一槽位重新注册新设备后，旧遥测计数与缓冲应已清零且无残留旧音频
+                let gid2 = "mac::hdmi-display-2"
+                let out2 = try rt.ensureOutputEndpointSlot(
+                    globalId: gid2,
+                    sampleRate: 48_000,
+                    channels: 2,
+                    initialHwLatencyUs: 10_000
+                )
+                try rustSyncExpectEqual(out2.endpointSlot, slotIdx, "reused slot index should match released slot")
+
+                guard let slotAfterReset = rt.readEndpointTelemetry(slot: out2.endpointSlot) else {
+                    throw RustAudioSyncTestFailure(description: "readEndpointTelemetry returned nil after re-register")
+                }
+                try rustSyncExpectEqual(slotAfterReset.renderedFrames, 0, "re-registered slot must have zeroed renderedFrames")
+                try rustSyncExpectEqual(slotAfterReset.underrunCallbacks, 0, "re-registered slot must have zeroed underrunCallbacks")
+
+                // 未推入新音频时渲染必须产出干净静音（无上次会话残留样本）
+                var cleanBuf = [Float](repeating: 1.0, count: blockFrames * 2)
+                _ = cleanBuf.withUnsafeMutableBufferPointer { ptr in
+                    md_audio_render_mix_f32(out2.renderContext, out2.endpointSlot, ptr.baseAddress, UInt32(blockFrames), startUs + 80_000)
+                }
+                try rustSyncExpect(peakAbs(cleanBuf) <= 1e-6, "re-registered slot must render silence without stale audio, peak=\(peakAbs(cleanBuf))")
+            }
+        }
     }
 
     if failed == 0 {

@@ -195,13 +195,15 @@ public struct RustRtRenderBox {
 }
 
 /// 严格 RT-safe 采集推送热路径：直接调用 Rust 无锁 SPSC 环写入。
+/// 优先使用 CoreAudio 硬件 `hostTime` 转换单调微秒锚点（`hostTime == 0` 时兜底 `rustRtNowMonotonicMicros`）。
 /// 零锁、零堆分配、零 Swift 对象引用计数、零日志、零 ObjC 消息发送。
 @inline(__always)
 @discardableResult
 public func rustRtPushCaptureInterleavedF32(
     _ box: UnsafeMutablePointer<RustRtCaptureBox>,
     samples: UnsafePointer<Float>,
-    frameCount: UInt32
+    frameCount: UInt32,
+    hostTime: UInt64 = 0
 ) -> UInt32 {
     OSMemoryBarrier()
     guard box.pointee.enabled != 0,
@@ -209,10 +211,16 @@ public func rustRtPushCaptureInterleavedF32(
           let ring = box.pointee.captureRing else {
         return 0
     }
-    let nowMonoUs = rustRtNowMonotonicMicros(
-        numer: box.pointee.timebaseNumer,
-        denom: box.pointee.timebaseDenom
-    )
+    let nowMonoUs: Int64 = hostTime != 0
+        ? rustRtHostTimeToMonotonicMicros(
+            hostTime: hostTime,
+            numer: box.pointee.timebaseNumer,
+            denom: box.pointee.timebaseDenom
+        )
+        : rustRtNowMonotonicMicros(
+            numer: box.pointee.timebaseNumer,
+            denom: box.pointee.timebaseDenom
+        )
     let pushed: UInt32
     if box.pointee.isMic != 0 {
         pushed = md_audio_push_mic_capture_f32(ring, samples, frameCount, nowMonoUs)
@@ -226,14 +234,16 @@ public func rustRtPushCaptureInterleavedF32(
     return pushed
 }
 
-/// 严格 RT-safe 渲染混音热路径：直接调用 Rust `md_audio_render_mix_f32`，以 `now_mono_us + hw_latency_us` 作为 DAC 出音锚点。
+/// 严格 RT-safe 渲染混音热路径：直接调用 Rust `md_audio_render_mix_f32`，以 `anchor_mono_us + hw_latency_us` 作为 DAC 出音锚点。
+/// 优先使用 CoreAudio 硬件 `hostTime` 转换单调微秒锚点（`hostTime == 0` 时兜底 `rustRtNowMonotonicMicros`）。
 /// 零锁、零堆分配、零 Swift 对象引用计数、零日志、零 ObjC 消息发送。
 @inline(__always)
 @discardableResult
 public func rustRtRenderMixInterleavedF32(
     _ box: UnsafeMutablePointer<RustRtRenderBox>,
     outInterleavedLR: UnsafeMutablePointer<Float>,
-    frameCount: UInt32
+    frameCount: UInt32,
+    hostTime: UInt64 = 0
 ) -> MdRenderResult {
     OSMemoryBarrier()
     guard box.pointee.enabled != 0,
@@ -250,10 +260,16 @@ public func rustRtRenderMixInterleavedF32(
             _reserved: 0
         )
     }
-    let nowMonoUs = rustRtNowMonotonicMicros(
-        numer: box.pointee.timebaseNumer,
-        denom: box.pointee.timebaseDenom
-    )
+    let nowMonoUs: Int64 = hostTime != 0
+        ? rustRtHostTimeToMonotonicMicros(
+            hostTime: hostTime,
+            numer: box.pointee.timebaseNumer,
+            denom: box.pointee.timebaseDenom
+        )
+        : rustRtNowMonotonicMicros(
+            numer: box.pointee.timebaseNumer,
+            denom: box.pointee.timebaseDenom
+        )
     let dacOutputMonoUs = nowMonoUs &+ Int64(box.pointee.hwLatencyUs)
     let res = md_audio_render_mix_f32(
         ctx,
@@ -521,6 +537,50 @@ public enum RustCalibrationPollResult: Equatable, Sendable {
     case inProgress
     case completed(delayUs: Int32, snrDb: Float)
     case failed
+}
+
+/// Rust 端实时 + 网络音频端点遥测快照（对应 C ABI `MdAudioEndpointTelemetry`）。
+public struct RustAudioEndpointTelemetry: Equatable, Sendable {
+    public let renderedFrames: UInt64
+    public let underrunCallbacks: UInt64
+    public let plcFrames: UInt64
+    public let lateDrops: UInt64
+    public let overrunDrops: UInt64
+    public let remoteEnqueueRejects: UInt64
+    public let jitterUs: UInt32
+    public let netP99Us: UInt32
+    public let syncErrorUs: Int32
+    public let activeBufferedFrames: UInt32
+    public let rxPackets: UInt64
+    public let lostPackets: UInt64
+
+    public init(
+        renderedFrames: UInt64,
+        underrunCallbacks: UInt64,
+        plcFrames: UInt64,
+        lateDrops: UInt64,
+        overrunDrops: UInt64,
+        remoteEnqueueRejects: UInt64,
+        jitterUs: UInt32,
+        netP99Us: UInt32,
+        syncErrorUs: Int32,
+        activeBufferedFrames: UInt32,
+        rxPackets: UInt64,
+        lostPackets: UInt64
+    ) {
+        self.renderedFrames = renderedFrames
+        self.underrunCallbacks = underrunCallbacks
+        self.plcFrames = plcFrames
+        self.lateDrops = lateDrops
+        self.overrunDrops = overrunDrops
+        self.remoteEnqueueRejects = remoteEnqueueRejects
+        self.jitterUs = jitterUs
+        self.netP99Us = netP99Us
+        self.syncErrorUs = syncErrorUs
+        self.activeBufferedFrames = activeBufferedFrames
+        self.rxPackets = rxPackets
+        self.lostPackets = lostPackets
+    }
 }
 
 // MARK: - RustAudioSyncRuntime (Thread-Safe Control-Plane Facade over MiDisplayCoreFFI)
@@ -829,14 +889,55 @@ public final class RustAudioSyncRuntime: @unchecked Sendable {
         }
     }
 
-    /// 停用并解绑本地输出 Sink 后回收其 Rust 渲染槽位，避免累计热插拔超过 14 个设备后槽位耗尽。
+    /// 停用并解绑本地输出 Sink 后回收其 Rust 渲染槽位，调用底层 `md_audio_release_local_endpoint`
+    /// 安全重置 Rust 侧 `RtRenderState`、双 SPSC 环、`RtEndpointAtomics` 与 `rx_pipelines`。
     /// 必须在对应 AUHAL Sink 已 `detachRustRenderContext()` 且停止后再调用。
     public func releaseOutputEndpointSlot(globalId: String) {
         lock.lock()
         defer { lock.unlock() }
-        if let slot = outputSlotsByGlobalId.removeValue(forKey: globalId) {
-            registeredHandlesBySlot.removeValue(forKey: slot)
+        guard let slot = outputSlotsByGlobalId.removeValue(forKey: globalId) else { return }
+        registeredHandlesBySlot.removeValue(forKey: slot)
+        if let h = handle, !isShutDown {
+            _ = md_audio_release_local_endpoint(h, slot)
         }
+    }
+
+    /// 按槽位号显式释放本地音频端点（同步清理 Swift 映射并调用底层 `md_audio_release_local_endpoint`）。
+    public func releaseLocalEndpoint(slot: UInt32) {
+        lock.lock()
+        defer { lock.unlock() }
+        registeredHandlesBySlot.removeValue(forKey: slot)
+        let matchingIds = outputSlotsByGlobalId.compactMap { $0.value == slot ? $0.key : nil }
+        for gid in matchingIds {
+            outputSlotsByGlobalId.removeValue(forKey: gid)
+        }
+        if let h = handle, !isShutDown {
+            _ = md_audio_release_local_endpoint(h, slot)
+        }
+    }
+
+    /// 读取指定活跃音频端点槽位的无锁 RT + 网络遥测快照；`slot == UInt32.max` 时聚合全部活跃输出端点。
+    public func readEndpointTelemetry(slot: UInt32 = UInt32.max) -> RustAudioEndpointTelemetry? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let h = handle, !isShutDown else { return nil }
+        var raw = MdAudioEndpointTelemetry()
+        let status = md_audio_read_endpoint_telemetry(h, slot, &raw)
+        guard status == Int32(MD_OK.rawValue) else { return nil }
+        return RustAudioEndpointTelemetry(
+            renderedFrames: raw.rendered_frames,
+            underrunCallbacks: raw.underrun_callbacks,
+            plcFrames: raw.plc_frames,
+            lateDrops: raw.late_drops,
+            overrunDrops: raw.overrun_drops,
+            remoteEnqueueRejects: raw.remote_enqueue_rejects,
+            jitterUs: raw.jitter_us,
+            netP99Us: raw.net_p99_us,
+            syncErrorUs: raw.sync_error_us,
+            activeBufferedFrames: raw.active_buffered_frames,
+            rxPackets: raw.rx_packets,
+            lostPackets: raw.lost_packets
+        )
     }
 
     public func outputSlot(forGlobalId globalId: String) -> UInt32? {

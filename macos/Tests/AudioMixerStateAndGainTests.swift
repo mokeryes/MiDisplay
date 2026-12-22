@@ -1848,6 +1848,163 @@ func runAudioMixerStateAndGainTests() {
         )
     }
 
+    check("M5: AudioBypassPolicy.shouldUseDirectHardwareBypass 保护 pureSoftwareDigital 音量滑块") {
+        let localId = "mac-host"
+        let defOut = "\(localId)::hdmi-mi-monitor"
+
+        // pureSoftwareDigital 在 defaultOutputVolume == 60 (< 100) 时必须退出直通旁路，确保软件数字衰减生效
+        try amsExpectEqual(
+            AudioBypassPolicy.shouldUseDirectHardwareBypass(
+                hasIncomingRemoteStreams: false,
+                hasRemoteSubscribersToLocalSystemAudio: false,
+                activeLocalOutputGlobalIds: [defOut],
+                systemDefaultOutputGlobalId: defOut,
+                localHostSourceVolume: 100,
+                localHostSourceMuted: false,
+                defaultOutputSupportsHardwareMute: false,
+                localHostId: localId,
+                defaultOutputEffectiveRoutedHosts: [localId],
+                shouldActivateAec3: false,
+                defaultOutputGainMode: .pureSoftwareDigital,
+                defaultOutputVolume: 60
+            ),
+            false,
+            "pureSoftwareDigital at volume 60 must disable hardware bypass"
+        )
+
+        // pureSoftwareDigital 在 defaultOutputVolume == 100 时可继续零延迟直通
+        try amsExpectEqual(
+            AudioBypassPolicy.shouldUseDirectHardwareBypass(
+                hasIncomingRemoteStreams: false,
+                hasRemoteSubscribersToLocalSystemAudio: false,
+                activeLocalOutputGlobalIds: [defOut],
+                systemDefaultOutputGlobalId: defOut,
+                localHostSourceVolume: 100,
+                localHostSourceMuted: false,
+                defaultOutputSupportsHardwareMute: false,
+                localHostId: localId,
+                defaultOutputEffectiveRoutedHosts: [localId],
+                shouldActivateAec3: false,
+                defaultOutputGainMode: .pureSoftwareDigital,
+                defaultOutputVolume: 100
+            ),
+            true,
+            "pureSoftwareDigital at volume 100 may use direct hardware bypass"
+        )
+    }
+
+    check("M5: 同名外接显示器（两台 Mi Monitor: DP 竖屏 + HDMI 横屏）单色无 Emoji 唯一区分") {
+        let hostId = "mac-host"
+        let miDp = AudioEndpointDescriptor(
+            hostId: hostId,
+            hostShortName: "MacBook",
+            platformUid: "XMI-DP-001",
+            displayName: "Mi Monitor",
+            isInput: false,
+            kind: .displaySpeaker,
+            gainMode: .pureSoftwareDigital
+        )
+        let miHdmi = AudioEndpointDescriptor(
+            hostId: hostId,
+            hostShortName: "MacBook",
+            platformUid: "XMI-HDMI-002",
+            displayName: "Mi Monitor",
+            isInput: false,
+            kind: .displaySpeaker,
+            gainMode: .pureSoftwareDigital
+        )
+        let builtIn = AudioEndpointDescriptor(
+            hostId: hostId,
+            hostShortName: "MacBook",
+            platformUid: "BuiltInSpeaker",
+            displayName: "MacBook Pro Speakers",
+            isInput: false,
+            kind: .builtInSpeaker,
+            gainMode: .osEndpointHardware
+        )
+
+        let meta: [String: DisplayAudioDisambiguationMeta] = [
+            miDp.globalId: DisplayAudioDisambiguationMeta(interfaceLabel: "DP", orientation: .portrait),
+            miHdmi.globalId: DisplayAudioDisambiguationMeta(interfaceLabel: "HDMI", orientation: .landscape),
+        ]
+
+        let resolved = disambiguateDuplicateDisplayAudioNames([miDp, miHdmi, builtIn], metadataByGlobalId: meta)
+        try amsExpectEqual(resolved.count, 3)
+        let nameDp = resolved[0].displayName
+        let nameHdmi = resolved[1].displayName
+        let nameBuiltIn = resolved[2].displayName
+
+        try amsExpect(nameDp != nameHdmi, "Two Mi Monitors must get distinct display names: '\(nameDp)' vs '\(nameHdmi)'")
+        try amsExpect(nameDp.contains("DP") && nameDp.contains("竖屏"), "DP portrait name must contain DP and 竖屏: \(nameDp)")
+        try amsExpect(nameHdmi.contains("HDMI") && nameHdmi.contains("横屏"), "HDMI landscape name must contain HDMI and 横屏: \(nameHdmi)")
+        try amsExpectEqual(nameBuiltIn, "MacBook Pro Speakers", "Non-duplicate / non-display speaker must remain untouched")
+
+        // 严禁任何 Emoji（Unicode Emoji / Presentation 标量）
+        for name in [nameDp, nameHdmi] {
+            let containsEmoji = name.unicodeScalars.contains { scalar in
+                scalar.properties.isEmojiPresentation || (scalar.properties.isEmoji && !scalar.isASCII)
+            }
+            try amsExpect(!containsEmoji, "Disambiguated name must NOT contain Emoji: \(name)")
+        }
+
+        // 若两台同名外接屏接口和方向完全相同，仍须附加稳定序号 #1 / #2 区分
+        let sameMeta: [String: DisplayAudioDisambiguationMeta] = [
+            miDp.globalId: DisplayAudioDisambiguationMeta(interfaceLabel: "HDMI", orientation: .landscape),
+            miHdmi.globalId: DisplayAudioDisambiguationMeta(interfaceLabel: "HDMI", orientation: .landscape),
+        ]
+        let resolvedSame = disambiguateDuplicateDisplayAudioNames([miDp, miHdmi], metadataByGlobalId: sameMeta)
+        try amsExpect(resolvedSame[0].displayName != resolvedSame[1].displayName, "Identical iface+orientation monitors must still disambiguate")
+        try amsExpect(resolvedSame[0].displayName.contains("#1") && resolvedSame[1].displayName.contains("#2"),
+                      "Expected stable #1/#2 ordinals, got '\(resolvedSame[0].displayName)' & '\(resolvedSame[1].displayName)'")
+    }
+
+    check("M5: AudioSyncGroupPolicy 按单音源扇出 |G(S_m)| 计算，独立主机不误触发 SyncGroup") {
+        let macOut = AudioEndpointDescriptor(hostId: "mac", hostShortName: "Mac", platformUid: "spk", displayName: "Mac Spk", isInput: false, kind: .builtInSpeaker)
+        let winOut = AudioEndpointDescriptor(hostId: "win", hostShortName: "Win", platformUid: "spk", displayName: "Win Spk", isInput: false, kind: .builtInSpeaker)
+        var state = DistributedAudioMixerState()
+        state.hostSources["mac"] = VolumeMuteState(volume: 100, muted: false)
+        state.hostSources["win"] = VolumeMuteState(volume: 100, muted: false)
+        state.outputDevices[macOut.globalId] = VolumeMuteState(volume: 80, muted: false)
+        state.outputDevices[winOut.globalId] = VolumeMuteState(volume: 80, muted: false)
+        // Mac 只出 Mac，Win 只出 Win -> 各自 |G(S_m)| == 1，绝不误触发 SyncGroup
+        state.outputRoutes[macOut.globalId] = ["mac"]
+        state.outputRoutes[winOut.globalId] = ["win"]
+
+        let soloEval = AudioSyncGroupPolicy.evaluate(
+            state: state,
+            activeOutputs: [macOut, winOut],
+            onlineHostIds: ["mac", "win"],
+            localHostId: "mac",
+            hasRemoteSubscription: false,
+            isWifi: false
+        )
+        try amsExpectEqual(soloEval.maxOutputsPerSource, 1, "Independent local routes must keep maxOutputsPerSource=1")
+        try amsExpectEqual(soloEval.maxRemoteBudgetUs, 0, "No cross-host route -> remoteBudgetUs=0")
+
+        // Mac 同时出 Mac + Win -> |G(mac)| == 2 且含远端预算（有线 25ms / Wi-Fi 45ms）
+        state.outputRoutes[winOut.globalId] = ["mac", "win"]
+        let wiredSync = AudioSyncGroupPolicy.evaluate(
+            state: state,
+            activeOutputs: [macOut, winOut],
+            onlineHostIds: ["mac", "win"],
+            localHostId: "mac",
+            hasRemoteSubscription: true,
+            isWifi: false
+        )
+        try amsExpectEqual(wiredSync.maxOutputsPerSource, 2, "Mac fanned out to 2 outputs must yield maxOutputsPerSource=2")
+        try amsExpectEqual(wiredSync.maxRemoteBudgetUs, 25_000, "Wired remote budget must be 25_000 us")
+
+        let wifiSync = AudioSyncGroupPolicy.evaluate(
+            state: state,
+            activeOutputs: [macOut, winOut],
+            onlineHostIds: ["mac", "win"],
+            localHostId: "mac",
+            hasRemoteSubscription: true,
+            isWifi: true
+        )
+        try amsExpectEqual(wifiSync.maxRemoteBudgetUs, 45_000, "Wi-Fi remote budget must be 45_000 us")
+    }
+
     if failed > 0 {
         fputs("❌ AudioMixerStateAndGainTests: \(failed)/\(passed + failed) 项测试失败\n", stderr)
         exit(1)
