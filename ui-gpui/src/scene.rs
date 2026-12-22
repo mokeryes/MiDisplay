@@ -36,6 +36,7 @@ impl Render for Surface {
                 .center(w)
                 .children(live::options(&k))
                 .children(live::confirm(&k))
+                .children(live::topology::menu_overlay(&k, w))
                 .font_family(UI_FONT)
                 .into_any_element(),
             HUD => root
