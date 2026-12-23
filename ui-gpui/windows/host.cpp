@@ -743,7 +743,7 @@ void configure(HWND win, unsigned role)
             targetInfo = info;
 
         UINT const targetDpi = GetMonitorDpi(targetMonitor, win);
-        width = MulDiv(316, static_cast<int>(targetDpi), 96);
+        width = MulDiv(356, static_cast<int>(targetDpi), 96);
         height = MulDiv(68, static_cast<int>(targetDpi), 96);
         int const bottomInset = MulDiv(74, static_cast<int>(targetDpi), 96);
         x = targetInfo.rcWork.left + ((targetInfo.rcWork.right - targetInfo.rcWork.left) - width) / 2;

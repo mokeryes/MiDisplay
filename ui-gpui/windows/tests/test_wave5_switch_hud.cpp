@@ -579,7 +579,7 @@ void TestHostCppStaticSourceContract()
     assert(role3Block.find("WS_EX_NOACTIVATE | WS_EX_TRANSPARENT") != std::string_view::npos);
     assert(role3Block.find("MonitorFromRect") != std::string_view::npos);
     assert(role3Block.find("GetCursorPos") != std::string_view::npos);
-    assert(role3Block.find("MulDiv(316,") != std::string_view::npos);
+    assert(role3Block.find("MulDiv(356,") != std::string_view::npos);
     assert(role3Block.find("MulDiv(68,") != std::string_view::npos);
 
     const size_t clipHudPos = cfgBody.find("clipPopup(win, 3)", setPosCall);

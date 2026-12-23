@@ -20,6 +20,7 @@ pub const CLIPS: [&str; 4] = [
     "设计稿 v3",
 ];
 const FILES: [&str; 3] = ["项目素材.zip", "会议记录.pdf", "界面预览.png"];
+pub(crate) const HUD_LABEL_MAX_WIDTH: f32 = 212.;
 pub(crate) const SIZE: [(i32, i32); 5] =
     [(600, 338), (600, 338), (540, 304), (356, 222), (310, 194)];
 impl Kit {
@@ -1241,24 +1242,48 @@ impl Kit {
         let level = hardware
             .then(|| live::prefs(|p| p.level.clone()).flatten())
             .flatten();
-        let vol = level
-            .as_ref()
-            .map_or(m.volume_hud && reading.is_none(), |l| l.volume);
-        let muted = level.as_ref().map_or(m.muted, |l| l.muted);
-        let v = if let Some(l) = &level {
-            if l.muted { 0 } else { l.value }
-        } else if vol {
-            if muted { 0 } else { m.volume }
+        let state = if let Some(l) = &level {
+            resolve_hud_level_state(l)
         } else {
-            reading.as_ref().map_or(s.light, |r| r.1)
+            let vol = m.volume_hud && reading.is_none();
+            let muted = m.muted;
+            let progress = if vol {
+                if muted { 0 } else { m.volume.min(100) }
+            } else {
+                reading.as_ref().map_or(s.light, |r| r.1).min(100)
+            };
+            let icon = if vol {
+                if muted { "silent" } else { "sound" }
+            } else {
+                "sun"
+            };
+            let label = if vol {
+                live::audio::mixer()
+                    .and_then(|a| a.list(m.mic).get(m.endpoint).map(|t| t.name.clone()))
+                    .unwrap_or_else(|| {
+                        NAMES
+                            .get(m.endpoint)
+                            .copied()
+                            .unwrap_or("音量")
+                            .to_owned()
+                    })
+            } else {
+                reading.map_or_else(|| s.label(), |r| r.0)
+            };
+            let readout = if vol && muted {
+                "静音".to_owned()
+            } else {
+                format!("{progress}%")
+            };
+            HudIndicatorState {
+                icon,
+                label,
+                detail: None,
+                readout,
+                progress,
+            }
         };
-        let detail = level
-            .as_ref()
-            .and_then(|l| l.detail.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-        let has_detail = detail.is_some();
+        let has_detail = state.detail.is_some();
         row()
             .w(ui(HUD_WIDTH))
             .h(ui(HUD_HEIGHT))
@@ -1274,14 +1299,7 @@ impl Kit {
                 self.bubble(42.)
                     .bg(rgba(if m.dark { 0xffffff24 } else { 0xffffffdb }))
                     .rounded_full()
-                    .child(self.icon(
-                        if vol {
-                            if muted { "silent" } else { "sound" }
-                        } else {
-                            "sun"
-                        },
-                        21.,
-                    )),
+                    .child(self.icon(state.icon, 21.)),
             )
             .child(
                 col()
@@ -1297,48 +1315,20 @@ impl Kit {
                                     .flex_1()
                                     .gap(ui(1.))
                                     .child(
-                                        bold(
-                                            if let Some(l) = level {
-                                                l.label
-                                            } else if vol {
-                                                live::audio::mixer()
-                                                    .and_then(|a| {
-                                                        a.list(m.mic)
-                                                            .get(m.endpoint)
-                                                            .map(|t| t.name.clone())
-                                                    })
-                                                    .unwrap_or_else(|| {
-                                                        NAMES
-                                                            .get(m.endpoint)
-                                                            .copied()
-                                                            .unwrap_or("音量")
-                                                            .to_owned()
-                                                    })
-                                            } else {
-                                                reading.map_or_else(|| s.label(), |r| r.0)
-                                            },
-                                            13.,
-                                        )
-                                        .max_w(ui(172.))
-                                        .truncate(),
+                                        bold(state.label, 13.)
+                                            .max_w(ui(HUD_LABEL_MAX_WIDTH))
+                                            .truncate(),
                                     )
-                                    .when_some(detail, |d, sub_text| {
+                                    .when_some(state.detail, |d, sub_text| {
                                         d.child(
                                             txt(sub_text, 11.)
                                                 .text_color(self.sub)
-                                                .max_w(ui(172.))
+                                                .max_w(ui(HUD_LABEL_MAX_WIDTH))
                                                 .truncate(),
                                         )
                                     }),
                             )
-                            .child(bold(
-                                if vol && muted {
-                                    "静音".into()
-                                } else {
-                                    format!("{v}%")
-                                },
-                                14.,
-                            )),
+                            .child(bold(state.readout, 14.)),
                     )
                     .child(
                         div()
@@ -1349,7 +1339,7 @@ impl Kit {
                                 div()
                                     .rounded_full()
                                     .bg(self.ink)
-                                    .w(relative(v as f32 / 100.))
+                                    .w(relative(state.progress as f32 / 100.))
                                     .h_full(),
                             ),
                     ),
@@ -1974,6 +1964,46 @@ impl Kit {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct HudIndicatorState {
+    icon: &'static str,
+    label: String,
+    detail: Option<String>,
+    readout: String,
+    progress: u32,
+}
+
+fn resolve_hud_level_state(level: &preferences::Level) -> HudIndicatorState {
+    let progress = if level.muted {
+        0
+    } else {
+        level.value.min(100)
+    };
+    let icon = if level.volume {
+        if level.muted { "silent" } else { "sound" }
+    } else {
+        "sun"
+    };
+    let readout = if level.volume && level.muted {
+        "静音".to_owned()
+    } else {
+        format!("{progress}%")
+    };
+    let detail = level
+        .detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    HudIndicatorState {
+        icon,
+        label: level.label.clone(),
+        detail,
+        readout,
+        progress,
+    }
+}
+
 fn master_subtitle(volume: u32, muted: bool) -> String {
     if muted {
         format!("已静音 · {volume}%")
@@ -1996,7 +2026,112 @@ fn output_subtitle(bits: u32, hint: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{master_subtitle, output_subtitle};
+    use super::{
+        HUD_HEIGHT, HUD_LABEL_MAX_WIDTH, HUD_WIDTH, HudIndicatorState, master_subtitle,
+        output_subtitle, preferences::Level, resolve_hud_level_state,
+    };
+
+    #[test]
+    fn hud_label_max_width_matches_widened_capsule_budget() {
+        assert_eq!(HUD_WIDTH, 356.);
+        assert_eq!(HUD_HEIGHT, 68.);
+        assert_eq!(HUD_LABEL_MAX_WIDTH, 212.);
+        let usable_right = HUD_WIDTH - 13. - 42. - 14. - 22.;
+        assert_eq!(usable_right, 265.);
+        assert!(HUD_LABEL_MAX_WIDTH + 6. + 45. <= usable_right);
+    }
+
+    #[test]
+    fn resolve_hud_level_state_covers_volume_routing_mute_unconnected_and_compact() {
+        // Single-route active volume with optional detail
+        let single: Level = serde_json::from_str(
+            r#"{"label":"MacBook · AirPods Pro","value":68,"volume":true,"muted":false,"detail":"已同步至 Windows"}"#,
+        )
+        .expect("single-route Level JSON");
+        assert_eq!(
+            resolve_hud_level_state(&single),
+            HudIndicatorState {
+                icon: "sound",
+                label: "MacBook · AirPods Pro".to_owned(),
+                detail: Some("已同步至 Windows".to_owned()),
+                readout: "68%".to_owned(),
+                progress: 68,
+            }
+        );
+
+        // Multi-route active volume with detail omitted (compact centered layout)
+        let multi: Level = serde_json::from_str(
+            r#"{"label":"MacBook · AirPods Pro +1","value":82,"volume":true,"muted":false}"#,
+        )
+        .expect("multi-route Level JSON");
+        assert_eq!(
+            resolve_hud_level_state(&multi),
+            HudIndicatorState {
+                icon: "sound",
+                label: "MacBook · AirPods Pro +1".to_owned(),
+                detail: None,
+                readout: "82%".to_owned(),
+                progress: 82,
+            }
+        );
+
+        // Muted volume forces progress to 0, icon to "silent", readout to "静音", trims blank detail
+        let muted = Level {
+            label: "Windows · Mi Monitor (2)".to_owned(),
+            value: 54,
+            volume: true,
+            muted: true,
+            detail: Some("   ".to_owned()),
+        };
+        assert_eq!(
+            resolve_hud_level_state(&muted),
+            HudIndicatorState {
+                icon: "silent",
+                label: "Windows · Mi Monitor (2)".to_owned(),
+                detail: None,
+                readout: "静音".to_owned(),
+                progress: 0,
+            }
+        );
+
+        // Unconnected output (0% non-muted)
+        let unconnected = Level {
+            label: "MacBook · 未连接输出".to_owned(),
+            value: 0,
+            volume: true,
+            muted: false,
+            detail: None,
+        };
+        assert_eq!(
+            resolve_hud_level_state(&unconnected),
+            HudIndicatorState {
+                icon: "sound",
+                label: "MacBook · 未连接输出".to_owned(),
+                detail: None,
+                readout: "0%".to_owned(),
+                progress: 0,
+            }
+        );
+
+        // Brightness HUD with detail: None
+        let brightness = Level {
+            label: "Redmi 27U".to_owned(),
+            value: 72,
+            volume: false,
+            muted: false,
+            detail: None,
+        };
+        assert_eq!(
+            resolve_hud_level_state(&brightness),
+            HudIndicatorState {
+                icon: "sun",
+                label: "Redmi 27U".to_owned(),
+                detail: None,
+                readout: "72%".to_owned(),
+                progress: 72,
+            }
+        );
+    }
 
     #[test]
     fn output_subtitle_preserves_hint_when_unused() {

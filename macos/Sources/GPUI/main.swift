@@ -575,7 +575,7 @@ final class GPUIHost: NSObject {
     }
     if (role == 3 || role == 16), let parent = view.superview,
        !parent.subviews.contains(where: { $0.identifier?.rawValue == "MiDisplayGlass" }) {
-      let size = role == 3 ? NSSize(width: 316, height: 68) : NSSize(width: 347, height: 77)
+      let size = role == 3 ? NSSize(width: 356, height: 68) : NSSize(width: 347, height: 77)
       let blur = NSVisualEffectView(frame: NSRect(x: view.frame.midX - size.width / 2,
         y: view.frame.midY - size.height / 2, width: size.width, height: size.height))
       blur.identifier = NSUserInterfaceItemIdentifier("MiDisplayGlass")
