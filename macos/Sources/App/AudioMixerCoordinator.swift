@@ -1305,7 +1305,7 @@ final class AudioMixerCoordinator: ObservableObject {
             state: &mixerState,
             category: .host,
             entityId: hostId,
-            volume: volume,
+            volume: max(1, volume),
             nowStamp: stamp
         )
         publishViewState()
@@ -1319,7 +1319,7 @@ final class AudioMixerCoordinator: ObservableObject {
             state: &mixerState,
             category: .host,
             entityId: hostId,
-            volume: volume,
+            volume: max(1, volume),
             nowStamp: stamp
         )
         publishViewState()
@@ -1328,28 +1328,26 @@ final class AudioMixerCoordinator: ObservableObject {
     }
 
     func toggleAllHostSources() {
-        let allOn = hosts.allSatisfy { !$0.muted }
-        let targetMute = allOn
+        var targetHostIds = Set(mixerState.hostSources.keys)
         for host in hosts {
+            targetHostIds.insert(host.hostId)
+        }
+        for hostId in currentOnlineHostIds() {
+            targetHostIds.insert(hostId)
+        }
+        let hostVolumeById = Dictionary(uniqueKeysWithValues: hosts.map { ($0.hostId, $0.volume) })
+        for hostId in targetHostIds.sorted() {
             let stamp = nextStamp()
-            let existing = mixerState.hostSources[host.hostId] ?? VolumeMuteState(
-                volume: host.volume,
-                preMuteVolume: host.volume > 0 ? host.volume : AudioMixerStateReducer.hostDefaultVolume,
-                muted: host.muted,
+            let fallbackVol = hostVolumeById[hostId] ?? AudioMixerStateReducer.hostDefaultVolume
+            let existing = mixerState.hostSources[hostId] ?? VolumeMuteState(
+                volume: fallbackVol,
+                preMuteVolume: fallbackVol > 0 ? fallbackVol : AudioMixerStateReducer.hostDefaultVolume,
+                muted: false,
                 stamp: .zero
             )
-            var next = existing
-            if targetMute {
-                if next.volume > 0 { next.preMuteVolume = next.volume }
-                next.muted = true
-            } else {
-                if next.volume == 0 {
-                    next.volume = next.preMuteVolume > 0 ? next.preMuteVolume : AudioMixerStateReducer.hostDefaultVolume
-                }
-                next.muted = false
-            }
-            next.stamp = stamp
-            mixerState.hostSources[host.hostId] = next
+            var normalized = AudioMixerStateReducer.normalizeHostState(existing)
+            normalized.stamp = stamp
+            mixerState.hostSources[hostId] = normalized
         }
         publishViewState()
         reconcileAudioPipeline()
@@ -1659,6 +1657,8 @@ final class AudioMixerCoordinator: ObservableObject {
            allEndpointsCatalog[idx].isSuspendedByDisconnect && !allEndpointsCatalog[idx].isOnline {
             return
         }
+        let trimmedHost = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let wasConnected = effectiveRoutedHosts(for: outputGlobalId).contains(trimmedHost)
         let stamp = nextStamp()
         let updatedHosts = AudioMixerStateReducer.toggleOutputHostRoute(
             state: &mixerState,
@@ -1666,6 +1666,20 @@ final class AudioMixerCoordinator: ObservableObject {
             hostId: hostId,
             nowStamp: stamp
         )
+        let effectiveNow = effectiveRoutedHosts(for: outputGlobalId)
+        if !wasConnected && effectiveNow.contains(trimmedHost),
+           let unmutedOutput = AudioMixerStateReducer.unmuteOutputOnRouteConnectIfNeeded(
+               state: &mixerState,
+               catalog: allEndpointsCatalog,
+               outputGlobalId: outputGlobalId,
+               nowStamp: nextStamp()
+           ) {
+            sendTileMutationImmediately(
+                entityKind: "output",
+                entityId: outputGlobalId,
+                state: unmutedOutput
+            )
+        }
         applyOutputRouteChangeLocallyAndSync(
             outputGlobalId: outputGlobalId,
             routedHostIds: updatedHosts,
@@ -1679,6 +1693,7 @@ final class AudioMixerCoordinator: ObservableObject {
            allEndpointsCatalog[idx].isSuspendedByDisconnect && !allEndpointsCatalog[idx].isOnline {
             return
         }
+        let trimmedHost = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
         let stamp = nextStamp()
         let updatedHosts = AudioMixerStateReducer.setOutputHostRoute(
             state: &mixerState,
@@ -1687,6 +1702,20 @@ final class AudioMixerCoordinator: ObservableObject {
             connected: connected,
             nowStamp: stamp
         )
+        let effectiveNow = effectiveRoutedHosts(for: outputGlobalId)
+        if connected && effectiveNow.contains(trimmedHost),
+           let unmutedOutput = AudioMixerStateReducer.unmuteOutputOnRouteConnectIfNeeded(
+               state: &mixerState,
+               catalog: allEndpointsCatalog,
+               outputGlobalId: outputGlobalId,
+               nowStamp: nextStamp()
+           ) {
+            sendTileMutationImmediately(
+                entityKind: "output",
+                entityId: outputGlobalId,
+                state: unmutedOutput
+            )
+        }
         applyOutputRouteChangeLocallyAndSync(
             outputGlobalId: outputGlobalId,
             routedHostIds: updatedHosts,
@@ -2727,7 +2756,9 @@ final class AudioMixerCoordinator: ObservableObject {
 
         // 2. Hosts (always includes local MacBook + connected peer)
         var hostRows: [AudioMixerHostRow] = []
-        let localSourceState = mixerState.hostSources[hostId] ?? VolumeMuteState(volume: 100, muted: false)
+        let localSourceState = AudioMixerStateReducer.normalizeHostState(
+            mixerState.hostSources[hostId] ?? VolumeMuteState(volume: 100, muted: false)
+        )
         hostRows.append(AudioMixerHostRow(
             hostId: hostId,
             name: localHostName,
@@ -2751,7 +2782,9 @@ final class AudioMixerCoordinator: ObservableObject {
             let remoteShort = Self.deriveShortHostName(from: remoteName, fallback: "Windows")
             let remoteOsRaw = (peer.connectedPeerOs ?? "windows").lowercased()
             let remoteOsLabel = remoteOsRaw.contains("mac") ? "macOS" : "Win 11"
-            let remoteSource = mixerState.hostSources[remoteHostId] ?? VolumeMuteState(volume: 80, muted: false)
+            let remoteSource = AudioMixerStateReducer.normalizeHostState(
+                mixerState.hostSources[remoteHostId] ?? VolumeMuteState(volume: 80, muted: false)
+            )
             let remoteCatalog = remoteCatalogsByHostId[remoteHostId]
 
             hostRows.append(AudioMixerHostRow(

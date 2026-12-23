@@ -255,7 +255,13 @@ public struct DistributedAudioMixerState: Codable, Equatable, Sendable {
         self.micStates = try c.decodeIfPresent([String: VolumeMuteState].self, forKey: .micStates) ?? [:]
         self.micReceivers = try c.decodeIfPresent([String: Bool].self, forKey: .micReceivers) ?? [:]
         self.micReceiverStamps = try c.decodeIfPresent([String: EntityVersionStamp].self, forKey: .micReceiverStamps) ?? [:]
-        self.hostSources = try c.decodeIfPresent([String: VolumeMuteState].self, forKey: .hostSources) ?? [:]
+        let rawHostSources = try c.decodeIfPresent([String: VolumeMuteState].self, forKey: .hostSources) ?? [:]
+        var normalizedHostSources: [String: VolumeMuteState] = [:]
+        normalizedHostSources.reserveCapacity(rawHostSources.count)
+        for (hostId, hostState) in rawHostSources {
+            normalizedHostSources[hostId] = AudioMixerStateReducer.normalizeHostState(hostState)
+        }
+        self.hostSources = normalizedHostSources
         self.outputDevices = try c.decodeIfPresent([String: VolumeMuteState].self, forKey: .outputDevices) ?? [:]
         let rawRoutes = try c.decodeIfPresent([String: [String]].self, forKey: .outputRoutes) ?? [:]
         var normalizedRoutes: [String: [String]] = [:]
@@ -379,6 +385,46 @@ public enum AudioMixerStateReducer {
     public static let hostDefaultVolume: Int = 60
     public static let outputDefaultVolume: Int = 40
 
+    public static func normalizeHostState(_ state: VolumeMuteState) -> VolumeMuteState {
+        let clampedVol = min(100, max(0, state.volume))
+        let clampedPre = min(100, max(0, state.preMuteVolume))
+        let effective = clampedVol > 0 ? clampedVol : (clampedPre > 0 ? clampedPre : hostDefaultVolume)
+        let finalVol = min(100, max(1, effective))
+        return VolumeMuteState(
+            volume: finalVol,
+            preMuteVolume: finalVol,
+            muted: false,
+            stamp: state.stamp
+        )
+    }
+
+    @discardableResult
+    public static func unmuteOutputOnRouteConnectIfNeeded(
+        state: inout DistributedAudioMixerState,
+        catalog: [AudioEndpointDescriptor] = [],
+        outputGlobalId: String,
+        nowStamp: EntityVersionStamp
+    ) -> VolumeMuteState? {
+        if catalog.first(where: { $0.globalId == outputGlobalId })?.isSuspendedByDisconnect == true {
+            return nil
+        }
+        guard let current = state.outputDevices[outputGlobalId], current.muted else {
+            return nil
+        }
+        let restored = current.volume > 0
+            ? current.volume
+            : (current.preMuteVolume > 0 ? current.preMuteVolume : outputDefaultVolume)
+        let clamped = min(100, max(1, restored))
+        let next = VolumeMuteState(
+            volume: clamped,
+            preMuteVolume: clamped,
+            muted: false,
+            stamp: nowStamp
+        )
+        state.outputDevices[outputGlobalId] = next
+        return next
+    }
+
     @discardableResult
     public static func selectActiveMic(
         state: inout DistributedAudioMixerState,
@@ -439,6 +485,20 @@ public enum AudioMixerStateReducer {
         entityId: String,
         nowStamp: EntityVersionStamp
     ) -> VolumeMuteState {
+        if category == .host {
+            let existing = state.hostSources[entityId]
+                ?? VolumeMuteState(
+                    volume: hostDefaultVolume,
+                    preMuteVolume: hostDefaultVolume,
+                    muted: false,
+                    stamp: .zero
+                )
+            var normalized = normalizeHostState(existing)
+            normalized.stamp = nowStamp
+            state.hostSources[entityId] = normalized
+            return normalized
+        }
+
         let fallback = category.defaultRecoveryVolume
         var current = readVolumeState(from: state, category: category, entityId: entityId)
             ?? VolumeMuteState(volume: fallback, preMuteVolume: fallback, muted: true, stamp: .zero)
@@ -473,6 +533,18 @@ public enum AudioMixerStateReducer {
         volume: Int,
         nowStamp: EntityVersionStamp
     ) -> VolumeMuteState {
+        if category == .host {
+            let clamped = max(1, min(100, volume))
+            let updated = VolumeMuteState(
+                volume: clamped,
+                preMuteVolume: clamped,
+                muted: false,
+                stamp: nowStamp
+            )
+            writeVolumeState(updated, into: &state, category: .host, entityId: entityId)
+            return updated
+        }
+
         let clamped = max(0, min(100, volume))
         let existing = readVolumeState(from: state, category: category, entityId: entityId)
         let savedPreMute: Int
@@ -697,16 +769,21 @@ public enum AudioMixerStateReducer {
             return true
 
         case AudioTileMutationPacket.EntityKind.host.rawValue:
-            let localStamp = state.hostSources[mutation.entityId]?.stamp ?? .zero
-            guard state.hostSources[mutation.entityId] == nil || incomingStamp > localStamp else {
+            let existing = state.hostSources[mutation.entityId]
+            let localStamp = existing?.stamp ?? .zero
+            if let existing, existing.muted || existing.volume <= 0 {
+                state.hostSources[mutation.entityId] = normalizeHostState(existing)
+            }
+            guard existing == nil || incomingStamp > localStamp else {
                 return false
             }
-            state.hostSources[mutation.entityId] = VolumeMuteState(
+            let incoming = VolumeMuteState(
                 volume: mutation.volume,
                 preMuteVolume: mutation.preMuteVolume,
                 muted: mutation.muted,
                 stamp: incomingStamp
             )
+            state.hostSources[mutation.entityId] = normalizeHostState(incoming)
             return true
 
         case AudioTileMutationPacket.EntityKind.output.rawValue:
@@ -793,7 +870,16 @@ public enum AudioMixerStateReducer {
             }
         }
 
-        for (key, remoteVal) in remote.hostSources {
+        for (key, localVal) in local.hostSources {
+            let normalizedLocal = normalizeHostState(localVal)
+            if normalizedLocal != localVal {
+                local.hostSources[key] = normalizedLocal
+                changed = true
+            }
+        }
+
+        for (key, rawRemoteVal) in remote.hostSources {
+            let remoteVal = normalizeHostState(rawRemoteVal)
             if let localVal = local.hostSources[key] {
                 if remoteVal.stamp > localVal.stamp {
                     local.hostSources[key] = remoteVal
@@ -882,13 +968,19 @@ public enum AudioMixerStateReducer {
             resolvedRouteStamps = synthStamps
         }
 
+        var normalizedHostStates: [String: VolumeMuteState] = [:]
+        normalizedHostStates.reserveCapacity(packet.hostStates.count)
+        for (hostId, hostState) in packet.hostStates {
+            normalizedHostStates[hostId] = normalizeHostState(hostState)
+        }
+
         var remote = DistributedAudioMixerState(
             activeMicGlobalId: packet.activeMicId,
             activeMicSelectionStamp: packet.activeMicSelectionStamp,
             micStates: packet.micStates,
             micReceivers: packet.micReceivers,
             micReceiverStamps: packet.micReceiverStamps,
-            hostSources: packet.hostStates,
+            hostSources: normalizedHostStates,
             outputDevices: packet.outputStates,
             outputRoutes: resolvedRoutes,
             outputRouteStamps: resolvedRouteStamps
