@@ -3664,17 +3664,20 @@ public struct AudioStreamSubscriptionPacket: Codable, Equatable, Sendable {
     public let wantSystemAudio: Bool
     public let wantActiveMic: Bool
     public let targetUdpPort: UInt16
+    public let maxActiveHwLatencyUs: UInt32?
 
     public init(
         subscriberHostId: String,
         wantSystemAudio: Bool,
         wantActiveMic: Bool,
-        targetUdpPort: UInt16 = 49530
+        targetUdpPort: UInt16 = 49530,
+        maxActiveHwLatencyUs: UInt32? = nil
     ) {
         self.subscriberHostId = subscriberHostId
         self.wantSystemAudio = wantSystemAudio
         self.wantActiveMic = wantActiveMic
         self.targetUdpPort = targetUdpPort
+        self.maxActiveHwLatencyUs = maxActiveHwLatencyUs
     }
 }
 

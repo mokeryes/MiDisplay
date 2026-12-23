@@ -1,5 +1,6 @@
 import CoreAudio
 import Foundation
+import MiDisplayCoreFFI
 
 private struct AudioEngineTestError: Error, CustomStringConvertible {
     let description: String
@@ -40,9 +41,22 @@ private final class MockCatalogReader: SystemAudioCatalogReading, @unchecked Sen
     var defaultUid: String?
     var lastWrittenVolume: (deviceId: AudioDeviceID, volumePercent: Int)?
     var lastWrittenMute: (deviceId: AudioDeviceID, muted: Bool)?
+    var writeHistory: [String] = []
 
     init(endpoints: [LocalAudioEndpointSnapshot]) {
         self._endpoints = endpoints
+    }
+
+    func recordedWriteHistory() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return writeHistory
+    }
+
+    func clearWriteHistory() {
+        lock.lock()
+        writeHistory.removeAll()
+        lock.unlock()
     }
 
     var endpoints: [LocalAudioEndpointSnapshot] {
@@ -76,6 +90,7 @@ private final class MockCatalogReader: SystemAudioCatalogReading, @unchecked Sen
     func writeHardwareVolume(deviceId: AudioDeviceID, volumePercent: Int) -> Bool {
         lock.lock()
         lastWrittenVolume = (deviceId, volumePercent)
+        writeHistory.append("vol(\(deviceId),\(volumePercent))")
         lock.unlock()
         return true
     }
@@ -83,6 +98,7 @@ private final class MockCatalogReader: SystemAudioCatalogReading, @unchecked Sen
     func writeHardwareMute(deviceId: AudioDeviceID, muted: Bool) -> Bool {
         lock.lock()
         lastWrittenMute = (deviceId, muted)
+        writeHistory.append("mute(\(deviceId),\(muted))")
         lock.unlock()
         return true
     }
@@ -1294,6 +1310,298 @@ func runAudioAecAndEngineTests() {
         let stereoFrame = [Float](repeating: 0.25, count: 240 * 2)
         try aaeExpectEqual(tx.sendSystemAudioFrame(interleavedStereo240: stereoFrame), 0, "MDA1 system audio must NOT be sent when legacy fallback is disabled")
         try aaeExpectEqual(tx.metricsSnapshot().bytesSent, 0)
+    }
+
+    check("M5-AudioFix: SelfWriteEchoGuard 蓝牙 650ms/8% 宽容度、解静音过渡期旧音量容错与有线默认行为") {
+        let guardObj = SelfWriteEchoGuard()
+        try aaeExpectEqual(SelfWriteEchoGuard.bluetoothWindowMs, 650)
+        try aaeExpectEqual(SelfWriteEchoGuard.bluetoothTolerancePercent, 8)
+        try aaeExpectEqual(SelfWriteEchoGuard.unmuteTransitionWindowMs, 250)
+
+        // 1. 蓝牙参数（650ms / 8%）
+        guardObj.recordSelfWrite(
+            deviceUid: "bt-1",
+            targetVolumePercent: 60,
+            targetMuted: false,
+            windowMs: SelfWriteEchoGuard.bluetoothWindowMs,
+            tolerancePercent: SelfWriteEchoGuard.bluetoothTolerancePercent,
+            nowMs: 1_000
+        )
+        // 400ms 时 6% 差值（66 与 54）必须被抑制
+        try aaeExpect(guardObj.shouldSuppressNotification(deviceUid: "bt-1", observedVolumePercent: 66, observedMuted: false, nowMs: 1_400))
+        try aaeExpect(guardObj.shouldSuppressNotification(deviceUid: "bt-1", observedVolumePercent: 54, observedMuted: false, nowMs: 1_400))
+        // 650ms 边界仍在窗口内，651ms 超时放行
+        try aaeExpect(guardObj.shouldSuppressNotification(deviceUid: "bt-1", observedVolumePercent: 60, observedMuted: false, nowMs: 1_650))
+        try aaeExpect(!guardObj.shouldSuppressNotification(deviceUid: "bt-1", observedVolumePercent: 60, observedMuted: false, nowMs: 1_651))
+        // 12% 差值（72）超过 8% 容差，必须放行
+        guardObj.recordSelfWrite(
+            deviceUid: "bt-1",
+            targetVolumePercent: 60,
+            targetMuted: false,
+            windowMs: 650,
+            tolerancePercent: 8,
+            nowMs: 2_000
+        )
+        try aaeExpect(!guardObj.shouldSuppressNotification(deviceUid: "bt-1", observedVolumePercent: 72, observedMuted: false, nowMs: 2_400))
+
+        // 2. 解静音过渡期 priorVolumePercent 容错（250ms 内且 muted=false 抑制；超时或 muted=true 放行）
+        guardObj.recordSelfWrite(
+            deviceUid: "bt-2",
+            targetVolumePercent: 75,
+            targetMuted: false,
+            windowMs: 650,
+            tolerancePercent: 8,
+            priorVolumePercent: 30,
+            nowMs: 3_000
+        )
+        // 200ms 内旧音量 30（及误差内 35）+ muted=false 被抑制
+        try aaeExpect(guardObj.shouldSuppressNotification(deviceUid: "bt-2", observedVolumePercent: 30, observedMuted: false, nowMs: 3_200))
+        try aaeExpect(guardObj.shouldSuppressNotification(deviceUid: "bt-2", observedVolumePercent: 35, observedMuted: false, nowMs: 3_200))
+        // muted=true 与预期不符，绝不抑制
+        try aaeExpect(!guardObj.shouldSuppressNotification(deviceUid: "bt-2", observedVolumePercent: 30, observedMuted: true, nowMs: 3_200))
+        // 超过 250ms 过渡期（3251ms）旧音量不再抑制，但目标音量 75 在 650ms 内仍抑制
+        try aaeExpect(!guardObj.shouldSuppressNotification(deviceUid: "bt-2", observedVolumePercent: 30, observedMuted: false, nowMs: 3_251))
+        try aaeExpect(guardObj.shouldSuppressNotification(deviceUid: "bt-2", observedVolumePercent: 78, observedMuted: false, nowMs: 3_400))
+
+        // 3. 默认有线参数（250ms / 2%）保持不变
+        guardObj.recordSelfWrite(deviceUid: "wired-1", targetVolumePercent: 50, targetMuted: false, nowMs: 5_000)
+        try aaeExpect(guardObj.shouldSuppressNotification(deviceUid: "wired-1", observedVolumePercent: 52, observedMuted: false, nowMs: 5_200))
+        try aaeExpect(!guardObj.shouldSuppressNotification(deviceUid: "wired-1", observedVolumePercent: 53, observedMuted: false, nowMs: 5_200))
+        try aaeExpect(!guardObj.shouldSuppressNotification(deviceUid: "wired-1", observedVolumePercent: 50, observedMuted: false, nowMs: 5_251))
+    }
+
+    check("M5-AudioFix: SystemAudioOutputMonitor.setHardwareVolumeAndMute 严格先解静音再写音量与蓝牙回声抑制") {
+        let btHeadset = LocalAudioEndpointSnapshot(
+            deviceId: 42,
+            deviceUid: "bt-airpods-uid",
+            name: "AirPods Pro 2",
+            isInput: true,
+            isOutput: true,
+            transport: .bluetooth,
+            supportsHardwareVolume: true,
+            volumePercent: 30,
+            isMuted: true
+        )
+        let mockCatalog = MockCatalogReader(endpoints: [btHeadset])
+        let monitor = SystemAudioOutputMonitor(
+            reader: MockDefaultOutputReader(),
+            catalogReader: mockCatalog,
+            echoGuard: SelfWriteEchoGuard(),
+            attachCoreAudioCatalogListeners: false
+        )
+
+        var externalEvents: [(String, Int, Bool)] = []
+        monitor.onExternalHardwareVolumeChange = { uid, vol, muted in
+            externalEvents.append((uid, vol, muted))
+        }
+
+        // 1. 解静音写入 72% -> 严格先 writeHardwareMute(false)，再 writeHardwareVolume(72)
+        try aaeExpect(monitor.setHardwareVolumeAndMute(
+            deviceUid: "bt-airpods-uid",
+            volumePercent: 72,
+            muted: false,
+            nowMs: 10_000
+        ))
+        try aaeExpectEqual(
+            mockCatalog.recordedWriteHistory(),
+            ["mute(42,false)", "vol(42,72)"],
+            "Unmute path MUST write mute=false strictly BEFORE volume"
+        )
+
+        // 2. 解静音过渡期（150ms 后 HAL 回告旧音量 30, muted=false）-> 抑制
+        try aaeExpect(!monitor.handleObservedHardwareVolumeChange(
+            deviceUid: "bt-airpods-uid",
+            observedVolumePercent: 30,
+            observedMuted: false,
+            nowMs: 10_150
+        ))
+        // 3. 蓝牙 500ms 后 AVRCP 量化 6% 偏移（78%, muted=false）-> 抑制
+        try aaeExpect(!monitor.handleObservedHardwareVolumeChange(
+            deviceUid: "bt-airpods-uid",
+            observedVolumePercent: 78,
+            observedMuted: false,
+            nowMs: 10_500
+        ))
+        try aaeExpectEqual(externalEvents.count, 0)
+
+        // 4. 超过 650ms 窗口（10_651ms）-> 外部物理变更正常放行
+        try aaeExpect(monitor.handleObservedHardwareVolumeChange(
+            deviceUid: "bt-airpods-uid",
+            observedVolumePercent: 78,
+            observedMuted: false,
+            nowMs: 10_651
+        ))
+        try aaeExpectEqual(externalEvents.count, 1)
+        try aaeExpectEqual(externalEvents[0].1, 78)
+
+        // 5. 静音写入 -> 仅调 writeHardwareMute(true)，不覆盖音量
+        mockCatalog.clearWriteHistory()
+        try aaeExpect(monitor.setHardwareVolumeAndMute(
+            deviceUid: "bt-airpods-uid",
+            volumePercent: 0,
+            muted: true,
+            nowMs: 12_000
+        ))
+        try aaeExpectEqual(
+            mockCatalog.recordedWriteHistory(),
+            ["mute(42,true)"],
+            "Mute path must only call writeHardwareMute(true)"
+        )
+
+        // 6. readCurrentHardwareOutputVolumeAndMute 实时读取底层 HAL 状态
+        mockCatalog.endpoints = [
+            LocalAudioEndpointSnapshot(
+                deviceId: 42,
+                deviceUid: "bt-airpods-uid",
+                name: "AirPods Pro 2",
+                isInput: true,
+                isOutput: true,
+                transport: .bluetooth,
+                supportsHardwareVolume: true,
+                volumePercent: 64,
+                isMuted: false
+            ),
+        ]
+        let liveRead = monitor.readCurrentHardwareOutputVolumeAndMute(deviceUid: "bt-airpods-uid")
+        try aaeExpectEqual(liveRead?.volumePercent, 64)
+        try aaeExpectEqual(liveRead?.isMuted, false)
+    }
+
+    check("M5-AudioFix: AudioUdpMediaEngine 0xfe 主动探针构包、M2/非M2 吸收与无订阅者打洞") {
+        guard let cap = RustMediaSession.capability, cap.hasPrefix(RustMediaSession.prefix) else {
+            throw AudioEngineTestError(description: "RustMediaSession.capability unavailable")
+        }
+        let pubHex = String(cap.dropFirst(RustMediaSession.prefix.count))
+        let saltA = Data(repeating: 0x41, count: 16)
+        let saltB = Data(repeating: 0x42, count: 16)
+        guard let sessA = RustMediaSession(local: saltA, remote: saltB, publicHex: pubHex),
+              let sessB = RustMediaSession(local: saltB, remote: saltA, publicHex: pubHex) else {
+            throw AudioEngineTestError(description: "failed to construct RustMediaSession pair")
+        }
+
+        let hostIdA = "11111111-2222-3333-4444-555555555551"
+        let hostIdB = "11111111-2222-3333-4444-555555555552"
+        let shortIdA: UInt32 = 0x1000_0001
+        let shortIdB: UInt32 = 0x2000_0002
+
+        // 1. makeSignedMediaProbe 生成 100B MDA2 0xfe 密文
+        guard var probe = AudioUdpMediaEngine.makeSignedMediaProbe(
+            session: sessA,
+            localHostId: hostIdA,
+            localHostShortId: shortIdA,
+            osTier: 0
+        ) else {
+            throw AudioEngineTestError(description: "makeSignedMediaProbe returned nil")
+        }
+        try aaeExpectEqual(probe.count, 100, "signed probe must be exactly 100 bytes")
+        try aaeExpectEqual(Array(probe.prefix(4)), [0x4D, 0x44, 0x41, 0x32], "probe magic must be MDA2")
+        try aaeExpectEqual(probe[5], 0xFE, "probe stream kind byte must be 0xFE")
+
+        // 2. 对端 M2 md_media_receive 返回 2（产出 100B reply，不交付音频），回包回到本端返回 0
+        let clockA = Array(hostIdA.utf8).withUnsafeBufferPointer {
+            md_media_clock_create($0.baseAddress, shortIdA, 0)
+        }
+        let clockB = Array(hostIdB.utf8).withUnsafeBufferPointer {
+            md_media_clock_create($0.baseAddress, shortIdB, 1)
+        }
+        defer {
+            md_media_clock_destroy(clockA)
+            md_media_clock_destroy(clockB)
+        }
+        try aaeExpect(clockA != nil && clockB != nil, "media clocks must be created")
+
+        var reply = Data(count: 100)
+        let rcOnB: Int32 = probe.withUnsafeMutableBytes { pRaw in
+            reply.withUnsafeMutableBytes { rRaw in
+                md_media_receive(
+                    clockB,
+                    sessB.handle,
+                    pRaw.bindMemory(to: UInt8.self).baseAddress,
+                    pRaw.count,
+                    2_000_000_000_000,
+                    rRaw.bindMemory(to: UInt8.self).baseAddress
+                )
+            }
+        }
+        try aaeExpectEqual(rcOnB, 2, "M2 peer receiving active 0xfe probe must return 2 (reply ready, no audio)")
+        try aaeExpectEqual(AudioMda2ReceiveDisposition.classify(status: rcOnB), .accepted(deliverAudio: false))
+
+        var scratch = Data(count: 100)
+        let rcReplyOnA: Int32 = reply.withUnsafeMutableBytes { rRaw in
+            scratch.withUnsafeMutableBytes { sRaw in
+                md_media_receive(
+                    clockA,
+                    sessA.handle,
+                    rRaw.bindMemory(to: UInt8.self).baseAddress,
+                    rRaw.count,
+                    2_000_000_001_000,
+                    sRaw.bindMemory(to: UInt8.self).baseAddress
+                )
+            }
+        }
+        try aaeExpectEqual(rcReplyOnA, 0, "reply returned to sender without path clock pending t1 must return 0")
+        try aaeExpectEqual(AudioMda2ReceiveDisposition.classify(status: rcReplyOnA), .accepted(deliverAudio: false))
+
+        // 3. 非 M2 路径 openNonM2MediaPacket 打开 0xfe 探针后返回 status == 0（deliverAudio == false）
+        guard var probeForNonM2 = AudioUdpMediaEngine.makeSignedMediaProbe(
+            session: sessA,
+            localHostId: hostIdA,
+            localHostShortId: shortIdA,
+            osTier: 0
+        ) else {
+            throw AudioEngineTestError(description: "second makeSignedMediaProbe returned nil")
+        }
+        let nonM2Status = AudioUdpMediaEngine.openNonM2MediaPacket(media: sessB, datagram: &probeForNonM2)
+        try aaeExpectEqual(probeForNonM2[5], 0xFE)
+        try aaeExpectEqual(nonM2Status, 0, "non-M2 path must return 0 for authenticated 0xfe probe")
+        try aaeExpectEqual(
+            AudioMda2ReceiveDisposition.classify(status: nonM2Status),
+            .accepted(deliverAudio: false),
+            "non-M2 0xfe probe must never be delivered as audio"
+        )
+
+        // 4. 端到端 UDP 环回验证：无 subscribers 时依赖 peerUdpEndpoints 发送探针，且非 M2 接收端零误报零丢弃
+        let engineA = AudioUdpMediaEngine(localHostId: hostIdA, localHostShortId: shortIdA)
+        let engineB = AudioUdpMediaEngine(localHostId: hostIdB, localHostShortId: shortIdB)
+        let portA = try engineA.start(preferredPort: 59_740)
+        let portB = try engineB.start(preferredPort: portA)
+        defer {
+            engineA.stop()
+            engineB.stop()
+        }
+
+        try engineA.registerPeerSession(
+            AudioUdpPeerSession(hostId: hostIdB, hostShortId: shortIdB, sessionKey: saltB, isWiredLink: true),
+            secureLocalKey: saltA,
+            peerPublicHex: pubHex,
+            syncClock: false,
+            peerIp: "127.0.0.1",
+            peerPort: portB
+        )
+        try engineB.registerPeerSession(
+            AudioUdpPeerSession(hostId: hostIdA, hostShortId: shortIdA, sessionKey: saltA, isWiredLink: true),
+            secureLocalKey: saltB,
+            peerPublicHex: pubHex,
+            syncClock: false,
+            peerIp: "127.0.0.1",
+            peerPort: portA
+        )
+
+        var deliveredAudioCount = 0
+        engineB.onRawMda2DatagramReceived = { _, _, _ in
+            deliveredAudioCount += 1
+        }
+
+        try aaeExpect(engineA.sendMediaProbe(toHostId: hostIdB), "sendMediaProbe must succeed via peerUdpEndpoints even without subscribers")
+        try aaeExpectEqual(engineA.sendMediaProbesToAllSecurePeers(), 1, "sendMediaProbesToAllSecurePeers must send 1 probe")
+
+        usleep(40_000)
+        let bMetrics = engineB.metricsSnapshot()
+        try aaeExpectEqual(deliveredAudioCount, 0, "0xfe probe must not invoke onRawMda2DatagramReceived")
+        try aaeExpectEqual(bMetrics.packetsReceived, 0, "0xfe probe must not count as audio packetsReceived")
+        try aaeExpectEqual(bMetrics.droppedUnknownPeer, 0)
+        try aaeExpectEqual(bMetrics.droppedAuthFailures, 0)
+        try aaeExpectEqual(bMetrics.droppedProtocolErrors, 0)
     }
 
     if failed > 0 {

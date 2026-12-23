@@ -2158,8 +2158,9 @@ func runAudioMixerStateAndGainTests() {
         try amsExpectEqual(soloEval.maxOutputsPerSource, 1, "Independent local routes must keep maxOutputsPerSource=1")
         try amsExpectEqual(soloEval.maxRemoteBudgetUs, 0, "No cross-host route -> remoteBudgetUs=0")
 
-        // Mac 同时出 Mac + Win -> |G(mac)| == 2 且含远端预算（有线 36ms / Wi-Fi 45ms）
-        try amsExpectEqual(AudioSyncGroupPolicy.wiredRemoteBudgetUs, 36_000, "wiredRemoteBudgetUs constant must be 36_000 us")
+        // Mac 同时出 Mac + Win -> |G(mac)| == 2 且含远端预算（有线默认 55ms / Wi-Fi 默认 75ms）
+        try amsExpectEqual(AudioSyncGroupPolicy.wiredRemoteBudgetUs, 55_000, "wiredRemoteBudgetUs constant must be 55_000 us")
+        try amsExpectEqual(AudioSyncGroupPolicy.wifiRemoteBudgetUs, 75_000, "wifiRemoteBudgetUs constant must be 75_000 us")
         state.outputRoutes[winOut.globalId] = ["mac", "win"]
         let wiredSync = AudioSyncGroupPolicy.evaluate(
             state: state,
@@ -2170,7 +2171,7 @@ func runAudioMixerStateAndGainTests() {
             isWifi: false
         )
         try amsExpectEqual(wiredSync.maxOutputsPerSource, 2, "Mac fanned out to 2 outputs must yield maxOutputsPerSource=2")
-        try amsExpectEqual(wiredSync.maxRemoteBudgetUs, 36_000, "Wired remote budget must be 36_000 us")
+        try amsExpectEqual(wiredSync.maxRemoteBudgetUs, 55_000, "Wired remote budget default must be 55_000 us")
 
         let wifiSync = AudioSyncGroupPolicy.evaluate(
             state: state,
@@ -2180,7 +2181,7 @@ func runAudioMixerStateAndGainTests() {
             hasRemoteSubscription: true,
             isWifi: true
         )
-        try amsExpectEqual(wifiSync.maxRemoteBudgetUs, 45_000, "Wi-Fi remote budget must be 45_000 us")
+        try amsExpectEqual(wifiSync.maxRemoteBudgetUs, 75_000, "Wi-Fi remote budget default must be 75_000 us")
     }
 
     check("M5: 0x41 AudioCatalogSync physicalDisplayKey 往返编解码与旧版 JSON 缺省兼容") {
@@ -3123,6 +3124,220 @@ func runAudioMixerStateAndGainTests() {
         try amsExpectEqual(BleProvisioner.isPackageInstalled(pmPathOutput: "package:/data/app/com.monitorswitch.ble-1/base.apk\n"), true)
         try amsExpectEqual(BleProvisioner.isPackageInstalled(pmPathOutput: ""), false)
         try amsExpectEqual(BleProvisioner.isPackageInstalled(pmPathOutput: "package:"), false)
+    }
+
+    check("M5-AudioFix: BluetoothHardwareMuteDebouncePolicy 全 5 分支覆盖") {
+        // 1. 状态无变更去重
+        try amsExpectEqual(
+            BluetoothHardwareMuteDebouncePolicy.evaluate(
+                existingVolume: 65,
+                existingMuted: false,
+                observedVolume: 65,
+                observedMuted: false,
+                isBluetooth: true,
+                isActivelyPlaying: true
+            ),
+            .ignoreNoChange
+        )
+        // 2. 蓝牙活跃播放突发 muted=true && vol>0 (此前非静音) -> 进入 100ms 防抖
+        try amsExpectEqual(
+            BluetoothHardwareMuteDebouncePolicy.evaluate(
+                existingVolume: 65,
+                existingMuted: false,
+                observedVolume: 65,
+                observedMuted: true,
+                isBluetooth: true,
+                isActivelyPlaying: true
+            ),
+            .debounceBluetoothTransientMute(delayMs: 100)
+        )
+        // 3. 蓝牙 vol==0 静音 -> 立即生效并取消待执行防抖
+        try amsExpectEqual(
+            BluetoothHardwareMuteDebouncePolicy.evaluate(
+                existingVolume: 65,
+                existingMuted: false,
+                observedVolume: 0,
+                observedMuted: true,
+                isBluetooth: true,
+                isActivelyPlaying: true
+            ),
+            .applyImmediately(cancelPendingDebounce: true)
+        )
+        // 4. 蓝牙解静音（muted=false）-> 立即生效并取消待执行防抖
+        try amsExpectEqual(
+            BluetoothHardwareMuteDebouncePolicy.evaluate(
+                existingVolume: 65,
+                existingMuted: true,
+                observedVolume: 65,
+                observedMuted: false,
+                isBluetooth: true,
+                isActivelyPlaying: true
+            ),
+            .applyImmediately(cancelPendingDebounce: true)
+        )
+        // 5. 非蓝牙（有线）设备 muted=true, vol>0 -> 立即生效
+        try amsExpectEqual(
+            BluetoothHardwareMuteDebouncePolicy.evaluate(
+                existingVolume: 65,
+                existingMuted: false,
+                observedVolume: 65,
+                observedMuted: true,
+                isBluetooth: false,
+                isActivelyPlaying: true
+            ),
+            .applyImmediately(cancelPendingDebounce: true)
+        )
+        // 6. 蓝牙未活跃播放时 muted=true, vol>0 -> 立即生效
+        try amsExpectEqual(
+            BluetoothHardwareMuteDebouncePolicy.evaluate(
+                existingVolume: 65,
+                existingMuted: false,
+                observedVolume: 65,
+                observedMuted: true,
+                isBluetooth: true,
+                isActivelyPlaying: false
+            ),
+            .applyImmediately(cancelPendingDebounce: true)
+        )
+    }
+
+    check("M5-AudioFix: 0x45 AudioStreamSubscriptionPacket 旧端兼容解码与 maxActiveHwLatencyUs 往返") {
+        let legacyJson = #"{"subscriberHostId":"win-legacy","wantSystemAudio":true,"wantActiveMic":false,"targetUdpPort":49530}"#
+        let decodedLegacy = try JSONDecoder().decode(
+            AudioStreamSubscriptionPacket.self,
+            from: Data(legacyJson.utf8)
+        )
+        try amsExpectEqual(decodedLegacy.subscriberHostId, "win-legacy")
+        try amsExpectEqual(decodedLegacy.wantSystemAudio, true)
+        try amsExpectEqual(decodedLegacy.wantActiveMic, false)
+        try amsExpectEqual(decodedLegacy.targetUdpPort, 49530)
+        try amsExpectEqual(decodedLegacy.maxActiveHwLatencyUs, nil, "Legacy 0x45 JSON without maxActiveHwLatencyUs must decode to nil")
+
+        let modern = AudioStreamSubscriptionPacket(
+            subscriberHostId: "mac-new",
+            wantSystemAudio: true,
+            wantActiveMic: true,
+            targetUdpPort: 49530,
+            maxActiveHwLatencyUs: 215_000
+        )
+        let encoded = try JSONEncoder().encode(modern)
+        let text = String(data: encoded, encoding: .utf8) ?? ""
+        try amsExpect(text.contains("\"maxActiveHwLatencyUs\":215000"), "Encoded JSON must include maxActiveHwLatencyUs: \(text)")
+        let roundTripped = try JSONDecoder().decode(AudioStreamSubscriptionPacket.self, from: encoded)
+        try amsExpectEqual(roundTripped, modern)
+    }
+
+    check("M5-AudioFix: AudioSyncGroupPolicy.quantizeHwLatencyUs 与动态远端延迟预算（蓝牙/Wi-Fi/350ms 上限）") {
+        // 5ms 向上量化与 350ms 上限
+        try amsExpectEqual(AudioSyncGroupPolicy.quantizeHwLatencyUs(0), 0)
+        try amsExpectEqual(AudioSyncGroupPolicy.quantizeHwLatencyUs(1), 5_000)
+        try amsExpectEqual(AudioSyncGroupPolicy.quantizeHwLatencyUs(5_000), 5_000)
+        try amsExpectEqual(AudioSyncGroupPolicy.quantizeHwLatencyUs(19_200), 20_000)
+        try amsExpectEqual(AudioSyncGroupPolicy.quantizeHwLatencyUs(214_800), 215_000)
+        try amsExpectEqual(AudioSyncGroupPolicy.quantizeHwLatencyUs(999_999), 350_000)
+
+        let macOut = AudioEndpointDescriptor(hostId: "mac", hostShortName: "Mac", platformUid: "spk", displayName: "Mac Spk", isInput: false, kind: .builtInSpeaker)
+        let winOut = AudioEndpointDescriptor(hostId: "win", hostShortName: "Win", platformUid: "bt", displayName: "Win AirPods", isInput: false, kind: .headphones)
+        var state = DistributedAudioMixerState()
+        state.hostSources["mac"] = VolumeMuteState(volume: 100, muted: false)
+        state.hostSources["win"] = VolumeMuteState(volume: 100, muted: false)
+        state.outputDevices[macOut.globalId] = VolumeMuteState(volume: 80, muted: false)
+        state.outputDevices[winOut.globalId] = VolumeMuteState(volume: 80, muted: false)
+        state.outputRoutes[macOut.globalId] = ["mac"]
+        state.outputRoutes[winOut.globalId] = ["win"]
+
+        // 1. Solo 无远端 -> 0（即使传 peerMaxActiveHwLatencyUs 也为 0）
+        let soloEval = AudioSyncGroupPolicy.evaluate(
+            state: state,
+            activeOutputs: [macOut, winOut],
+            onlineHostIds: ["mac", "win"],
+            localHostId: "mac",
+            hasRemoteSubscription: false,
+            isWifi: false,
+            peerMaxActiveHwLatencyUs: 215_000
+        )
+        try amsExpectEqual(soloEval.maxRemoteBudgetUs, 0)
+
+        // 开启跨机双发
+        state.outputRoutes[winOut.globalId] = ["mac", "win"]
+
+        // 2. 有线默认（peer=0）-> 55_000；Wi-Fi 默认（peer=0）-> 75_000
+        try amsExpectEqual(
+            AudioSyncGroupPolicy.evaluate(
+                state: state,
+                activeOutputs: [macOut, winOut],
+                onlineHostIds: ["mac", "win"],
+                localHostId: "mac",
+                hasRemoteSubscription: true,
+                isWifi: false,
+                peerMaxActiveHwLatencyUs: 0
+            ).maxRemoteBudgetUs,
+            55_000
+        )
+        try amsExpectEqual(
+            AudioSyncGroupPolicy.evaluate(
+                state: state,
+                activeOutputs: [macOut, winOut],
+                onlineHostIds: ["mac", "win"],
+                localHostId: "mac",
+                hasRemoteSubscription: true,
+                isWifi: true,
+                peerMaxActiveHwLatencyUs: 0
+            ).maxRemoteBudgetUs,
+            75_000
+        )
+
+        // 3. 蓝牙 peer 215_000 µs：有线 -> 250_000 µs（+35ms），Wi-Fi -> 265_000 µs（+50ms）
+        try amsExpectEqual(
+            AudioSyncGroupPolicy.evaluate(
+                state: state,
+                activeOutputs: [macOut, winOut],
+                onlineHostIds: ["mac", "win"],
+                localHostId: "mac",
+                hasRemoteSubscription: true,
+                isWifi: false,
+                peerMaxActiveHwLatencyUs: 215_000
+            ).maxRemoteBudgetUs,
+            250_000
+        )
+        try amsExpectEqual(
+            AudioSyncGroupPolicy.evaluate(
+                state: state,
+                activeOutputs: [macOut, winOut],
+                onlineHostIds: ["mac", "win"],
+                localHostId: "mac",
+                hasRemoteSubscription: true,
+                isWifi: true,
+                peerMaxActiveHwLatencyUs: 215_000
+            ).maxRemoteBudgetUs,
+            265_000
+        )
+
+        // 4. 超高延迟 peer 340_000 µs -> clamp 350_000 µs
+        try amsExpectEqual(
+            AudioSyncGroupPolicy.evaluate(
+                state: state,
+                activeOutputs: [macOut, winOut],
+                onlineHostIds: ["mac", "win"],
+                localHostId: "mac",
+                hasRemoteSubscription: true,
+                isWifi: false,
+                peerMaxActiveHwLatencyUs: 340_000
+            ).maxRemoteBudgetUs,
+            350_000
+        )
+        try amsExpectEqual(
+            AudioSyncGroupPolicy.evaluate(
+                state: state,
+                activeOutputs: [macOut, winOut],
+                onlineHostIds: ["mac", "win"],
+                localHostId: "mac",
+                hasRemoteSubscription: true,
+                isWifi: true,
+                peerMaxActiveHwLatencyUs: 340_000
+            ).maxRemoteBudgetUs,
+            350_000
+        )
     }
 
     if failed > 0 {
