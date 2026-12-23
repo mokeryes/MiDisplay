@@ -2,19 +2,68 @@
 //! offsets from different machines into a single drift estimator.
 use midisplay_clock::{
     election::LeaderElection,
-    hull::{validate_sample, SampleWindow},
+    hull::{validate_sample, SampleWindow, DISCONTINUITY_KEEP_RECENT},
     HullSolveResult, NodeClockDescriptor, ProbeSample, DEFAULT_MAX_VALID_RTT_US,
 };
 use midisplay_proto::{HostId, HostShortId};
 use std::collections::BTreeMap;
+use std::panic::RefUnwindSafe;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::Arc;
 
-const STALE: i64 = 1_500_000;
+/// Holdover window during which `MediaClock` extrapolates along the last converged drift slope (5.0 s).
+pub const STALE_US: i64 = 5_000_000;
+const STALE: i64 = STALE_US;
+/// Active probe liveness window used for `LeaderElection` membership updates (1.5 s).
+const LIVE_MEMBERSHIP_US: i64 = 1_500_000;
+/// Short holdover reconvergence window after `HullSolveResult::Discontinuity` (2.5 s).
+pub const DISCONTINUITY_HOLDOVER_US: i64 = 2_500_000;
+/// Minimum interval between stderr degradation log lines (5.0 s).
+const DEGRADE_LOG_THROTTLE_US: i64 = 5_000_000;
+/// Offset jump threshold after discontinuity reconvergence that raises `SYNC_FLAG_CLOCK_JUMP`.
+const CLOCK_STEP_JUMP_THRESHOLD_US: u64 = 5_000;
 const PROBE: u8 = 0xfe;
 pub const SIZE: usize = 100;
+
+/// Reason why a previously synchronized `MediaClock` path degraded to unmeasured Solo fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaClockDegradeReason {
+    /// No valid probe sample arrived within the 5.0 s holdover window.
+    HoldoverExpired,
+    /// Discontinuity reconvergence did not stabilize within the 2.5 s holdover window.
+    DiscontinuityTimeout,
+    /// Mapped timestamp fell outside the ±2 s arrival sanity window.
+    MappingOutOfRange,
+}
+
+/// Structured diagnostic event emitted when a synchronized `MediaClock` path degrades to Solo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaClockDegradeEvent {
+    pub source_short_id: u32,
+    pub reason: MediaClockDegradeReason,
+    pub now_us: i64,
+    pub age_since_last_good_us: i64,
+    pub cleared_group_delay_us: u32,
+    pub total_degrade_count: u64,
+}
+
+type DegradeHook = Arc<dyn Fn(MediaClockDegradeEvent) + Send + Sync + RefUnwindSafe>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SampleOutcome {
+    Ignored,
+    Spike,
+    Discontinuity,
+    Updated(u32),
+}
+
 #[derive(Default)]
 struct Path {
     pending: Option<i64>,
     last_good: Option<i64>,
+    last_probe_rx: Option<i64>,
+    reconverge_since: Option<i64>,
+    pending_clock_jump: bool,
     window: SampleWindow,
     node: Option<NodeClockDescriptor>,
     offset: i64,
@@ -23,31 +72,84 @@ struct Path {
     clock_gen: u8,
 }
 impl Path {
-    fn sample(&mut self, sample: ProbeSample) -> Option<u32> {
+    fn sample(&mut self, sample: ProbeSample) -> SampleOutcome {
         if self.pending != Some(sample.t1_us) {
-            return None;
+            return SampleOutcome::Ignored;
         }
-        let point = validate_sample(sample, self.window.is_empty(), DEFAULT_MAX_VALID_RTT_US)?;
+        let Some(point) = validate_sample(sample, self.window.is_empty(), DEFAULT_MAX_VALID_RTT_US)
+        else {
+            return SampleOutcome::Ignored;
+        };
         self.pending = None;
         if !self.fresh(sample.t4_us) {
-            self.window.clear()
-        }
-        if self.window.push(point) {
-            return None;
-        }
-        let HullSolveResult::Bounds(bounds) = self.window.solve_hull(sample.t4_us, 0) else {
             self.window.clear();
             self.last_good = None;
-            return None;
+            self.reconverge_since = None;
+        }
+        if self.window.push(point) {
+            return SampleOutcome::Spike;
+        }
+        let bounds = match self.window.solve_hull(sample.t4_us, 0) {
+            HullSolveResult::Bounds(b) => b,
+            HullSolveResult::Discontinuity => {
+                // Retain the most recent samples and attempt immediate recovery before entering
+                // short holdover reconvergence (preserving the last converged offset & slope).
+                self.window.retain_most_recent(DISCONTINUITY_KEEP_RECENT);
+                match self.window.solve_hull(sample.t4_us, 0) {
+                    HullSolveResult::Bounds(b) => b,
+                    HullSolveResult::Discontinuity | HullSolveResult::Empty => {
+                        self.reconverge_since.get_or_insert(sample.t4_us);
+                        self.last_probe_rx = Some(sample.t4_us);
+                        return SampleOutcome::Discontinuity;
+                    }
+                }
+            }
+            HullSolveResult::Empty => {
+                return SampleOutcome::Ignored;
+            }
         };
-        self.offset = ((bounds.theta_lo_us + bounds.theta_hi_us) * 0.5).round() as i64;
+        let new_offset = ((bounds.theta_lo_us + bounds.theta_hi_us) * 0.5).round() as i64;
+        if self.reconverge_since.is_some()
+            && self.last_good.is_some()
+            && new_offset.abs_diff(self.offset) > CLOCK_STEP_JUMP_THRESHOLD_US
+        {
+            self.pending_clock_jump = true;
+        }
+        self.offset = new_offset;
         self.slope = (bounds.alpha_lo_ppm + bounds.alpha_hi_ppm) * 0.5;
         self.last_good = Some(sample.t4_us);
-        Some(bounds.uncertainty_us)
+        self.last_probe_rx = Some(sample.t4_us);
+        self.reconverge_since = None;
+        SampleOutcome::Updated(bounds.uncertainty_us)
     }
     fn fresh(&self, now: i64) -> bool {
+        let Some(last) = self.last_good else {
+            return false;
+        };
+        if !(0..=STALE).contains(&now.saturating_sub(last)) {
+            return false;
+        }
+        if let Some(disc_since) = self.reconverge_since {
+            if !(0..=DISCONTINUITY_HOLDOVER_US).contains(&now.saturating_sub(disc_since)) {
+                return false;
+            }
+        }
+        true
+    }
+    fn is_live_member(&self, now: i64) -> bool {
         self.last_good
-            .is_some_and(|last| (0..STALE).contains(&now.saturating_sub(last)))
+            .is_some_and(|last| (0..LIVE_MEMBERSHIP_US).contains(&now.saturating_sub(last)))
+    }
+    fn degrade_reason(&self, now: i64) -> MediaClockDegradeReason {
+        if let Some(disc_since) = self.reconverge_since {
+            if now.saturating_sub(disc_since) > DISCONTINUITY_HOLDOVER_US {
+                return MediaClockDegradeReason::DiscontinuityTimeout;
+            }
+        }
+        if !self.fresh(now) {
+            return MediaClockDegradeReason::HoldoverExpired;
+        }
+        MediaClockDegradeReason::MappingOutOfRange
     }
     fn map(&self, ts: i64, now: i64) -> Option<i64> {
         if !self.fresh(now) {
@@ -63,6 +165,10 @@ pub struct MediaClock {
     me: NodeClockDescriptor,
     election: LeaderElection,
     paths: BTreeMap<HostShortId, Path>,
+    clock_degrade_count: AtomicU64,
+    discontinuity_count: AtomicU64,
+    last_degrade_log_us: AtomicI64,
+    degrade_hook: Option<DegradeHook>,
 }
 
 fn descriptor(id: &str, short: u32, tier: u8) -> Option<NodeClockDescriptor> {
@@ -117,10 +223,47 @@ impl MediaClock {
             election: LeaderElection::new(me.clone(), 0),
             me,
             paths: BTreeMap::new(),
+            clock_degrade_count: AtomicU64::new(0),
+            discontinuity_count: AtomicU64::new(0),
+            last_degrade_log_us: AtomicI64::new(i64::MIN / 2),
+            degrade_hook: None,
         })
     }
     pub fn leader(&self) -> u32 {
         self.election.current_leader_id().get()
+    }
+    /// Total number of times a previously synchronized source path degraded to Solo fallback.
+    pub fn clock_degrade_count(&self) -> u64 {
+        self.clock_degrade_count.load(Ordering::Relaxed)
+    }
+    /// Total number of hull discontinuity events observed across source paths.
+    pub fn discontinuity_count(&self) -> u64 {
+        self.discontinuity_count.load(Ordering::Relaxed)
+    }
+    /// Installs or clears a diagnostic callback invoked whenever a path degrades to Solo.
+    pub fn set_degrade_hook(&mut self, hook: Option<DegradeHook>) {
+        self.degrade_hook = hook;
+    }
+    fn emit_degrade_diagnostic(&self, event: MediaClockDegradeEvent) {
+        if let Some(hook) = &self.degrade_hook {
+            hook(event);
+        }
+        let prev = self.last_degrade_log_us.load(Ordering::Relaxed);
+        if event.now_us.saturating_sub(prev) >= DEGRADE_LOG_THROTTLE_US
+            && self
+                .last_degrade_log_us
+                .compare_exchange(prev, event.now_us, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            eprintln!(
+                "[MediaClock] degraded src=0x{:08x} reason={:?} age_us={} cleared_d_group_us={} total_degrades={}",
+                event.source_short_id,
+                event.reason,
+                event.age_since_last_good_us,
+                event.cleared_group_delay_us,
+                event.total_degrade_count,
+            );
+        }
     }
     fn packet(&self, out: &mut [u8; SIZE], kind: u8, times: [i64; 3]) {
         write_probe_packet(&self.me, out, kind, times);
@@ -157,20 +300,25 @@ impl MediaClock {
             let Some(path) = self.paths.get_mut(&src) else {
                 return Some(0);
             };
-            let Some(uncertainty) = path.sample(ProbeSample {
+            let uncertainty = match path.sample(ProbeSample {
                 t1_us: t1,
                 t2_us: read(p, 48),
                 t3_us: read(p, 56),
                 t4_us: arrival,
-            }) else {
-                return Some(0);
+            }) {
+                SampleOutcome::Updated(u) => u,
+                SampleOutcome::Discontinuity => {
+                    self.discontinuity_count.fetch_add(1, Ordering::Relaxed);
+                    return Some(0);
+                }
+                SampleOutcome::Ignored | SampleOutcome::Spike => return Some(0),
             };
             path.node = Some(node);
             self.election.record_peer_uncertainty(src, uncertainty, now);
             let live: Vec<_> = self
                 .paths
                 .values()
-                .filter(|x| x.fresh(now))
+                .filter(|x| x.is_live_member(now))
                 .filter_map(|x| x.node.clone())
                 .collect();
             self.election.on_membership(now, &live);
@@ -188,28 +336,57 @@ impl MediaClock {
         let path = self.paths.entry(src).or_default();
         let mapped = path.map(read(p, 16), arrival);
         let is_measured = mapped.is_some();
-        if path.was_measured.is_some_and(|prev| prev != is_measured) {
+        let degraded_now = path.was_measured == Some(true) && !is_measured;
+        let transitioned = path.was_measured.is_some_and(|prev| prev != is_measured);
+        let stepped = is_measured && path.pending_clock_jump;
+        if transitioned || stepped {
             path.clock_gen = path.clock_gen.wrapping_add(1);
+            path.pending_clock_jump = false;
             p[30] |= midisplay_audio::codec::SYNC_FLAG_CLOCK_JUMP;
         } else {
             p[30] &= !midisplay_audio::codec::SYNC_FLAG_CLOCK_JUMP;
         }
         path.was_measured = Some(is_measured);
         p[31] = path.clock_gen;
+        let mut degrade_event: Option<MediaClockDegradeEvent> = None;
         let ts = mapped.unwrap_or_else(|| {
-            p[24..28].fill(0); // No absolute priming on an unmeasured or stale path.
+            let cleared_delay_us = u32::from_be_bytes(p[24..28].try_into().unwrap());
+            p[24..28].fill(0); // No absolute priming on an unmeasured or expired path.
+            if degraded_now {
+                let reason = path.degrade_reason(arrival);
+                let age_us = path
+                    .last_good
+                    .map_or(0, |last| arrival.saturating_sub(last));
+                let total = self.clock_degrade_count.fetch_add(1, Ordering::Relaxed) + 1;
+                degrade_event = Some(MediaClockDegradeEvent {
+                    source_short_id: raw,
+                    reason,
+                    now_us: now,
+                    age_since_last_good_us: age_us,
+                    cleared_group_delay_us: cleared_delay_us,
+                    total_degrade_count: total,
+                });
+            }
             arrival
         });
         p[16..24].copy_from_slice(&ts.to_be_bytes());
-        let interval = if !path.fresh(now) || path.window.len() < 4 {
-            100_000
-        } else if leader {
-            250_000
-        } else {
-            500_000
-        };
-        if now.saturating_sub(path.pending.or(path.last_good).unwrap_or(-interval)) >= interval {
+        let interval =
+            if !path.fresh(now) || path.window.len() < 4 || path.reconverge_since.is_some() {
+                100_000
+            } else if leader {
+                250_000
+            } else {
+                500_000
+            };
+        let last_probe_t = path.pending.or(path.last_probe_rx).or(path.last_good);
+        let send_probe = now.saturating_sub(last_probe_t.unwrap_or(-interval)) >= interval;
+        if send_probe {
             path.pending = Some(now);
+        }
+        if let Some(event) = degrade_event {
+            self.emit_degrade_diagnostic(event);
+        }
+        if send_probe {
             self.packet(out, 1, [now, 0, 0]);
             return Some(3);
         }
@@ -318,8 +495,8 @@ mod tests {
         );
         assert_eq!(sink.paths[&src.me.short_id].last_good, Some(t0 + 210));
 
-        // 3. HullSolveResult::Discontinuity (sudden +50 ms clock offset jump) returns Some(0)
-        //    and clears window/last_good for re-convergence.
+        // 3. HullSolveResult::Discontinuity (sudden +50 ms clock offset jump) returns Some(0),
+        //    retains recent hull samples and preserves holdover (`last_good`) during short reconvergence.
         let t2 = t1 + 200_000;
         assert_eq!(sink.receive(&mut data, t2, t2, &mut req), Some(3));
         assert_eq!(
@@ -330,7 +507,13 @@ mod tests {
             sink.receive(&mut reply, t2 + 210, t2 + 210, &mut scratch),
             Some(0)
         );
-        assert_eq!(sink.paths[&src.me.short_id].last_good, None);
+        assert_eq!(sink.paths[&src.me.short_id].last_good, Some(t0 + 210));
+        assert_eq!(
+            sink.paths[&src.me.short_id].reconverge_since,
+            Some(t2 + 210)
+        );
+        assert_eq!(sink.discontinuity_count(), 1);
+        assert_eq!(sink.clock_degrade_count(), 0);
 
         // 4. Truly malformed probe frames still return None (mapped to -2 in md_media_receive).
         let mut bad_kind = reply;

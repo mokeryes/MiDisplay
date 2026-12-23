@@ -1516,3 +1516,215 @@ fn solo_playout_480_frame_steady_resists_single_960_and_1440_frame_callback_spik
     assert_eq!(buf.stats().plc_frames_generated, 0);
     assert_eq!(buf.stats().phase_snap_count, 0);
 }
+
+#[test]
+fn test_local_sync_delay_line_32768_capacity_and_negative_shift_zero_rewind() {
+    use midisplay_audio::playout::DEFAULT_DELAY_LINE_CAPACITY_FRAMES;
+
+    assert_eq!(DEFAULT_DELAY_LINE_CAPACITY_FRAMES, 32_768);
+
+    let clock = identity_clock();
+    let mut line = LocalSyncDelayLine::new(
+        DEFAULT_DELAY_LINE_CAPACITY_FRAMES,
+        2,
+        SAMPLE_RATE_HZ,
+        AsrcInterpolationMode::CubicHermite4,
+    );
+    assert_eq!(line.capacity_frames(), 32_768);
+
+    // 1. Verify > 350 ms capacity (18_000 frames = 375 ms > old 16_384 cap) buffers with 0 overruns.
+    let fill_block = [0.1f32; 240 * 2];
+    for blk in 0..75u32 {
+        line.push_capture_frames(&fill_block, 1_000_000 + i64::from(blk) * 5_000);
+    }
+    assert_eq!(line.available_frames(), 18_000);
+    assert_eq!(line.overrun_drops(), 0);
+
+    // 2. Step D_group from 30 ms to 260 ms (target_shift_frames < 0) on a strictly monotonically
+    //    increasing sequence: verify smooth fade-out -> silence wait -> strictly monotonic resume
+    //    with ZERO cursor rewind and ZERO repeated historical samples.
+    line.reset();
+    line.clear_stats();
+
+    let t0 = 50_000_000i64;
+    let hw_latency_us = 10_000u32;
+    let mut sample_seq: usize = 0;
+    let mut out = [0.0f32; 240 * 2];
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Phase {
+        InitialPriming,
+        PreStepPlaying,
+        WaitingAfterFadeout,
+        PostStepResumed,
+    }
+    let mut phase = Phase::InitialPriming;
+    let mut max_pre_step_sample = 0.0f32;
+    let mut last_pre_step_sample = 0.0f32;
+    let mut saw_fadeout_block = false;
+    let mut silence_wait_blocks = 0usize;
+    let mut post_step_audible_samples = 0usize;
+    let mut prev_post_sample = 0.0f32;
+
+    for step in 0..140i64 {
+        if step < 120 {
+            let cap_ts = t0 + step * 5_000;
+            let delay_us = if step < 20 { 30_000u32 } else { 260_000u32 };
+            let mut blk = [0.0f32; 240 * 2];
+            for f in 0..240 {
+                sample_seq += 1;
+                let v = (sample_seq as f32) * 1.0e-5;
+                blk[f * 2] = v;
+                blk[f * 2 + 1] = v;
+            }
+            line.push_capture_frames(&blk, cap_ts + i64::from(delay_us));
+        }
+
+        let now_us = t0 + step * 5_000;
+        let cursor_before = line.read_cursor();
+        let was_primed = line.is_primed();
+        let underrun = line.render_aligned(&mut out, &clock, now_us, hw_latency_us, 0);
+        let cursor_after = line.read_cursor();
+
+        // Invariant: read_cursor MUST NEVER rewind under any circumstance.
+        assert!(
+            cursor_after >= cursor_before,
+            "step {step}: read_cursor rewound from {cursor_before} to {cursor_after}!"
+        );
+        assert!(
+            !underrun,
+            "step {step}: negative-shift step and wait must not report underrun"
+        );
+
+        match phase {
+            Phase::InitialPriming => {
+                if line.is_primed() {
+                    phase = Phase::PreStepPlaying;
+                    let mut prev = 0.0f32;
+                    for f in 0..240 {
+                        let s = out[f * 2];
+                        assert!(s >= prev - 1e-7, "step {step} f={f}: pre-step regressed");
+                        prev = s;
+                    }
+                    last_pre_step_sample = out[239 * 2];
+                    max_pre_step_sample = max_pre_step_sample.max(last_pre_step_sample);
+                } else {
+                    assert!(out.iter().all(|&s| s == 0.0));
+                }
+            }
+            Phase::PreStepPlaying => {
+                if was_primed && !line.is_primed() {
+                    // Negative-shift fadeout block! Must keep cursor in place and smoothly decay
+                    // from last_pre_step_sample down to 0.0 without replaying old audio.
+                    assert_eq!(
+                        cursor_after, cursor_before,
+                        "step {step}: negative-shift fadeout must hold read_cursor stationary"
+                    );
+                    let mut prev = last_pre_step_sample;
+                    for f in 0..240 {
+                        let l = out[f * 2];
+                        let r = out[f * 2 + 1];
+                        assert!((l - r).abs() < 1e-6);
+                        assert!(
+                            l <= prev + 1e-6 && l >= 0.0,
+                            "step {step} f={f}: fadeout must decay monotonically ({l} after {prev})"
+                        );
+                        prev = l;
+                    }
+                    assert_eq!(out[239 * 2], 0.0, "fadeout must reach exact 0.0 silence");
+                    saw_fadeout_block = true;
+                    phase = Phase::WaitingAfterFadeout;
+                } else {
+                    let mut prev = last_pre_step_sample;
+                    for f in 0..240 {
+                        let s = out[f * 2];
+                        assert!(
+                            s >= prev - 1e-7,
+                            "step {step} f={f}: pre-step audio regressed ({s} < {prev})"
+                        );
+                        prev = s;
+                    }
+                    last_pre_step_sample = out[239 * 2];
+                    max_pre_step_sample = max_pre_step_sample.max(last_pre_step_sample);
+                }
+            }
+            Phase::WaitingAfterFadeout => {
+                if !line.is_primed() {
+                    assert!(
+                        out.iter().all(|&s| s == 0.0),
+                        "step {step}: silence wait block must be exact zero"
+                    );
+                    silence_wait_blocks += 1;
+                } else {
+                    phase = Phase::PostStepResumed;
+                    for f in 0..240 {
+                        let s = out[f * 2];
+                        assert!(
+                            s > max_pre_step_sample,
+                            "step {step} f={f}: historical sample repeated! post={s} <= max_pre={max_pre_step_sample}"
+                        );
+                        if post_step_audible_samples > 0 {
+                            assert!(
+                                s >= prev_post_sample - 1e-7,
+                                "step {step} f={f}: post-step sequence regressed ({s} < {prev_post_sample})"
+                            );
+                        }
+                        prev_post_sample = s;
+                        post_step_audible_samples += 1;
+                    }
+                }
+            }
+            Phase::PostStepResumed => {
+                for f in 0..240 {
+                    let s = out[f * 2];
+                    assert!(
+                        s > max_pre_step_sample,
+                        "step {step} f={f}: historical sample repeated! post={s} <= max_pre={max_pre_step_sample}"
+                    );
+                    assert!(
+                        s >= prev_post_sample - 1e-7,
+                        "step {step} f={f}: post-step audio regressed ({s} < {prev_post_sample})"
+                    );
+                    prev_post_sample = s;
+                    post_step_audible_samples += 1;
+                }
+            }
+        }
+    }
+
+    assert!(saw_fadeout_block, "must trigger negative-shift fadeout when D_group jumps 30ms -> 260ms");
+    assert!(
+        silence_wait_blocks >= 35,
+        "expected ~45 silence wait blocks (~225 ms) before 260 ms PTS arrived, got {silence_wait_blocks}"
+    );
+    assert!(
+        post_step_audible_samples >= 240 * 20,
+        "expected sustained monotonic playback after silence wait, got {post_step_audible_samples} samples"
+    );
+    assert!(
+        prev_post_sample > max_pre_step_sample + 0.04,
+        "resumed playback must advance well past pre-step watermark"
+    );
+    assert_eq!(
+        line.overrun_drops(),
+        0,
+        "32768-frame delay line must absorb 260 ms hold without overrun drops"
+    );
+
+    // 3. Direct negative shift in trigger_step_crossfade_80ms must also NEVER rewind read_cursor.
+    let cursor_before_xf = line.read_cursor();
+    line.trigger_step_crossfade_80ms(-4_800);
+    assert_eq!(
+        line.read_cursor(),
+        cursor_before_xf,
+        "trigger_step_crossfade_80ms(negative) must never rewind read_cursor"
+    );
+    let _ = line.render_aligned(&mut out, &clock, t0 + 140 * 5_000, hw_latency_us, 0);
+    assert_eq!(
+        line.read_cursor(),
+        cursor_before_xf,
+        "fadeout callback after negative trigger_step_crossfade_80ms must not rewind or consume"
+    );
+    assert!(!line.is_primed());
+    assert_eq!(out[239 * 2], 0.0);
+}

@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 pub const ZERO_RATCHET_LATE_DROP_US: i64 = 5_000;
 /// Maximum mixer input source slots (slot 0 = local `LocalSyncDelayLine`, slots 1..7 = remote).
 pub const MAX_MIXER_SOURCES: usize = 8;
-/// Default `LocalSyncDelayLine` capacity (`16384` stereo frames = `341.3 ms` @ 48 kHz).
-pub const DEFAULT_DELAY_LINE_CAPACITY_FRAMES: usize = 16_384;
+/// Default `LocalSyncDelayLine` capacity (`32768` stereo frames = `682.7 ms` @ 48 kHz > `350 ms` `MAX_SYNC_GROUP_DELAY_US`).
+pub const DEFAULT_DELAY_LINE_CAPACITY_FRAMES: usize = 32_768;
 /// Default `LinearGainRamp` duration (`5 ms = 240` frames @ 48 kHz).
 pub const DEFAULT_GAIN_RAMP_FRAMES: usize = 240;
 /// Default pre-allocated scratch buffer capacity in frames (`2048` frames = `42.67 ms` @ 48 kHz).
@@ -1476,12 +1476,16 @@ pub struct LocalSyncDelayLine {
     step_crossfade: EqualPowerCrossfade,
     /// Stack-sized snapshot buffer for 80 ms or 5 ms equal-power crossfade when jumping hold offset.
     xf_old_read_cursor: u64,
+    /// Most recently emitted stereo frame, used for smooth fade-out to silence on negative shifts.
+    last_output_frame: [f32; 2],
+    /// Deferred fade-out + re-prime requested by a negative shift in `trigger_step_crossfade_80ms`.
+    pending_negative_shift_fadeout: bool,
     last_phase_error_us: i32,
     overrun_drops: u64,
 }
 
 impl LocalSyncDelayLine {
-    /// Allocates a new [`LocalSyncDelayLine`] (default `16_384` stereo frames = `341.3 ms` @ 48 kHz).
+    /// Allocates a new [`LocalSyncDelayLine`] (default `32_768` stereo frames = `682.7 ms` @ 48 kHz).
     pub fn new(
         capacity_frames: usize,
         channels: usize,
@@ -1503,9 +1507,21 @@ impl LocalSyncDelayLine {
             resampler: PiAsrcV2Resampler::new(ch, sample_rate_hz, interpolation),
             step_crossfade: EqualPowerCrossfade::new(),
             xf_old_read_cursor: 0,
+            last_output_frame: [0.0, 0.0],
+            pending_negative_shift_fadeout: false,
             last_phase_error_us: 0,
             overrun_drops: 0,
         }
+    }
+
+    #[inline]
+    pub fn capacity_frames(&self) -> usize {
+        self.capacity_frames
+    }
+
+    #[inline]
+    pub fn read_cursor(&self) -> u64 {
+        self.read_cursor
     }
 
     #[inline]
@@ -1537,6 +1553,8 @@ impl LocalSyncDelayLine {
         self.resampler.reset();
         self.step_crossfade = EqualPowerCrossfade::new();
         self.xf_old_read_cursor = 0;
+        self.last_output_frame = [0.0, 0.0];
+        self.pending_negative_shift_fadeout = false;
         self.last_phase_error_us = 0;
     }
 
@@ -1601,17 +1619,47 @@ impl LocalSyncDelayLine {
 
     /// Triggers an 80 ms (`3840` frames) dual-pointer equal-power cosine crossfade when `D_group`
     /// steps by `> 20 ms` (RUST_CORE_SPEC §5.3 Strategy B).
+    ///
+    /// Positive shifts discard stale buffered audio and crossfade forward; negative shifts
+    /// (`D_group` expanded so the head frame's target PTS lies in the future) NEVER rewind
+    /// `read_cursor` — instead they fade smoothly to silence on the next render callback and let
+    /// `PrimingUntilPts` hold until the new target PTS arrives.
     pub fn trigger_step_crossfade_80ms(&mut self, target_shift_frames: i32) {
-        self.xf_old_read_cursor = self.read_cursor;
-        if target_shift_frames >= 0 {
+        if target_shift_frames > 0 {
+            self.xf_old_read_cursor = self.read_cursor;
             let advance = (target_shift_frames as u64).min(self.available_frames() as u64);
             self.read_cursor = self.read_cursor.saturating_add(advance);
-        } else {
-            let rewind = target_shift_frames.unsigned_abs() as u64;
-            let earliest = self.write_cursor.saturating_sub(self.capacity_frames as u64);
-            self.read_cursor = self.read_cursor.saturating_sub(rewind).max(earliest);
+            self.pending_negative_shift_fadeout = false;
+            self.step_crossfade.start_80ms();
+        } else if target_shift_frames < 0 {
+            self.step_crossfade = EqualPowerCrossfade::new();
+            self.pending_negative_shift_fadeout = true;
         }
-        self.step_crossfade.start_80ms();
+    }
+
+    /// Writes a smooth 5 ms (`<= 240`-frame) cosine fade-out from `self.last_output_frame` to
+    /// silence into `out_interleaved` and zeroes any trailing frames (zero heap).
+    fn write_fadeout_to_silence(&mut self, out_interleaved: &mut [f32]) {
+        let ch = self.channels;
+        let out_frames = out_interleaved.len() / ch;
+        let fade_frames = out_frames.min(PHASE_SNAP_CROSSFADE_FRAMES_5MS);
+        let [last_l, last_r] = self.last_output_frame;
+        for f in 0..fade_frames {
+            let w = if f + 1 >= fade_frames {
+                0.0f32
+            } else {
+                let t = ((f + 1) as f64) / (fade_frames as f64);
+                (t * core::f64::consts::FRAC_PI_2).cos() as f32
+            };
+            out_interleaved[f * ch] = flush_denormal(last_l * w);
+            if ch == 2 {
+                out_interleaved[f * ch + 1] = flush_denormal(last_r * w);
+            }
+        }
+        if fade_frames < out_frames {
+            out_interleaved[fade_frames * ch..out_frames * ch].fill(0.0);
+        }
+        self.last_output_frame = [0.0, 0.0];
     }
 
     #[inline]
@@ -1642,8 +1690,16 @@ impl LocalSyncDelayLine {
         if out_frames == 0 {
             return false;
         }
+        if self.pending_negative_shift_fadeout {
+            self.pending_negative_shift_fadeout = false;
+            self.write_fadeout_to_silence(out_interleaved);
+            self.primed = false;
+            self.resampler.reset();
+            return false;
+        }
         if self.available_frames() == 0 {
             out_interleaved.fill(0.0);
+            self.last_output_frame = [0.0, 0.0];
             if !self.primed {
                 return false;
             }
@@ -1694,6 +1750,7 @@ impl LocalSyncDelayLine {
             }
             if self.available_frames() < min_prime_frames {
                 out_interleaved.fill(0.0);
+                self.last_output_frame = [0.0, 0.0];
                 return false;
             }
             let head_slot = (self.read_cursor as usize) & mask;
@@ -1707,6 +1764,7 @@ impl LocalSyncDelayLine {
             );
             if pre_hold_us > cb_duration_us / 2 {
                 out_interleaved.fill(0.0);
+                self.last_output_frame = [0.0, 0.0];
                 return false;
             }
             self.primed = true;
@@ -1762,12 +1820,31 @@ impl LocalSyncDelayLine {
                     out_interleaved[f * ch + 1] = blended[1];
                 }
             }
+            let last_base = (out_frames - 1) * ch;
+            self.last_output_frame = [
+                out_interleaved[last_base],
+                if ch == 2 {
+                    out_interleaved[last_base + 1]
+                } else {
+                    0.0
+                },
+            ];
             return false;
         }
 
         let ratio = match self.resampler.step_control(instant_err_ms, dt_sec, false) {
             AsrcControlAction::Resample { ratio, .. } => ratio,
             AsrcControlAction::TriggerPhaseSnapCrossfade { target_shift_frames } => {
+                if target_shift_frames < 0 {
+                    // D_group jumped up so the head frame's target PTS lies > 25 ms in the future:
+                    // NEVER rewind `read_cursor` to replay historical audio! Smoothly fade out
+                    // from the last emitted sample to silence, keep `read_cursor` intact, disarm
+                    // priming, and let `PrimingUntilPts` hold until the new target PTS arrives.
+                    self.write_fadeout_to_silence(out_interleaved);
+                    self.primed = false;
+                    self.resampler.reset();
+                    return false;
+                }
                 let mut old_tail = [0.0f32; PHASE_SNAP_CROSSFADE_FRAMES_5MS * 2];
                 let avail = self.available_frames().min(PHASE_SNAP_CROSSFADE_FRAMES_5MS);
                 for f in 0..avail {
@@ -1780,11 +1857,6 @@ impl LocalSyncDelayLine {
                 if target_shift_frames > 0 {
                     let skip = (target_shift_frames as u64).min(self.available_frames() as u64);
                     self.read_cursor = self.read_cursor.saturating_add(skip);
-                } else if target_shift_frames < 0 {
-                    // Too early: remain at read_cursor and let priming wait if needed.
-                    let rewind = target_shift_frames.unsigned_abs() as u64;
-                    let earliest = self.write_cursor.saturating_sub(self.capacity_frames as u64);
-                    self.read_cursor = self.read_cursor.saturating_sub(rewind).max(earliest);
                 }
                 self.resampler
                     .begin_phase_snap_crossfade(&old_tail[..avail * ch]);
@@ -1801,6 +1873,7 @@ impl LocalSyncDelayLine {
             read_cursor,
             write_cursor,
             resampler,
+            last_output_frame,
             ..
         } = self;
         let ring_mask = *capacity_frames - 1;
@@ -1822,6 +1895,15 @@ impl LocalSyncDelayLine {
                 None
             }
         });
+        let last_base = (out_frames - 1) * *ring_ch;
+        *last_output_frame = [
+            out_interleaved[last_base],
+            if *ring_ch == 2 {
+                out_interleaved[last_base + 1]
+            } else {
+                0.0
+            },
+        ];
         underrun || resamp_under
     }
 }
