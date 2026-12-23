@@ -122,7 +122,7 @@ extension DisplaySession {
         )
       }
       let resolvedName: String = {
-        if displayKey > 0, let localName = localDisplayNames[displayKey], !localName.isEmpty {
+        if mon.builtin, displayKey > 0, let localName = localDisplayNames[displayKey], !localName.isEmpty {
           return localName
         }
         return mon.name

@@ -395,6 +395,35 @@ struct ResolvedPhysicalMonitor: Equatable, Sendable {
         self.suspectHint = suspectHint
         self.ports = ports
     }
+
+    func withName(_ newName: String) -> ResolvedPhysicalMonitor {
+        ResolvedPhysicalMonitor(
+            stableKey: stableKey,
+            groupId: groupId,
+            endpointKeys: endpointKeys,
+            name: newName,
+            pnp: pnp,
+            week: week,
+            year: year,
+            mmW: mmW,
+            mmH: mmH,
+            pxW: pxW,
+            pxH: pxH,
+            hz: hz,
+            localDisplayKey: localDisplayKey,
+            portrait: portrait,
+            builtin: builtin,
+            merged: merged,
+            isHardMatch: isHardMatch,
+            needsActiveChoice: needsActiveChoice,
+            off: off,
+            offline: offline,
+            activeOnLocal: activeOnLocal,
+            suspectGroup: suspectGroup,
+            suspectHint: suspectHint,
+            ports: ports
+        )
+    }
 }
 
 struct ResolvedPhysicalTopology: Equatable, Sendable {
@@ -442,6 +471,83 @@ enum PhysicalTopologyEngine {
         case 3: return ("usbc", "USB-C")
         default: return nil
         }
+    }
+
+    private static func trimAsciiWhitespace(_ raw: String) -> String {
+        let bytes = Array(raw.utf8)
+        var start = 0
+        var end = bytes.count
+        while start < end && (bytes[start] == 0x20 || bytes[start] == 0x09 || bytes[start] == 0x0D || bytes[start] == 0x0A) {
+            start += 1
+        }
+        while end > start && (bytes[end - 1] == 0x20 || bytes[end - 1] == 0x09 || bytes[end - 1] == 0x0D || bytes[end - 1] == 0x0A) {
+            end -= 1
+        }
+        if start == 0 && end == bytes.count {
+            return raw
+        }
+        return String(decoding: bytes[start..<end], as: UTF8.self)
+    }
+
+    private static func asciiLowercased(_ raw: String) -> String {
+        var out = [UInt8]()
+        out.reserveCapacity(raw.utf8.count)
+        for b in raw.utf8 {
+            if b >= 0x41 && b <= 0x5A {
+                out.append(b + 32)
+            } else {
+                out.append(b)
+            }
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    /// 剥离操作系统为同名显示器附加的尾随重复序号后缀（例如 `"Mi Monitor (2)"` → `"Mi Monitor"`）。
+    /// 严格仅剥离尾部 `" (N)"`（其中 `N` 为 `1...99` 且不含前导零，左括号前必须有 ASCII 空格且前缀非空），
+    /// 严禁误剥年份如 `"(2025)"`、端口名如 `"(HDMI)"` 或 `"(0)"`/`"(01)"`。
+    /// 与 Windows `PhysicalTopology.h` 保持逐字节 100% 语义对称。
+    static func stripOsDuplicateOrdinalSuffix(_ raw: String) -> String {
+        let trimmed = trimAsciiWhitespace(raw)
+        let bytes = Array(trimmed.utf8)
+        guard bytes.count >= 5, bytes[bytes.count - 1] == 0x29 /* ')' */ else {
+            return trimmed
+        }
+        var openIdx: Int? = nil
+        var i = bytes.count - 2
+        while i >= 0 {
+            if bytes[i] == 0x28 /* '(' */ {
+                openIdx = i
+                break
+            }
+            i -= 1
+        }
+        guard let open = openIdx, open > 0, bytes[open - 1] == 0x20 /* ' ' */ else {
+            return trimmed
+        }
+        let digitStart = open + 1
+        let digitEnd = bytes.count - 1
+        let digitLen = digitEnd - digitStart
+        guard digitLen == 1 || digitLen == 2 else {
+            return trimmed
+        }
+        let firstDigit = bytes[digitStart]
+        guard firstDigit >= 0x31 && firstDigit <= 0x39 /* '1'...'9' */ else {
+            return trimmed
+        }
+        if digitLen == 2 {
+            let secondDigit = bytes[digitStart + 1]
+            guard secondDigit >= 0x30 && secondDigit <= 0x39 /* '0'...'9' */ else {
+                return trimmed
+            }
+        }
+        var prefixEnd = open
+        while prefixEnd > 0 && (bytes[prefixEnd - 1] == 0x20 || bytes[prefixEnd - 1] == 0x09) {
+            prefixEnd -= 1
+        }
+        guard prefixEnd > 0 else {
+            return trimmed
+        }
+        return String(decoding: bytes[0..<prefixEnd], as: UTF8.self)
     }
 
     private struct LiveEndpoint {
@@ -714,11 +820,42 @@ enum PhysicalTopologyEngine {
                 needsActiveChoice: needsActiveChoice
             )
 
+            // 主机无关的跨端一致规范代表名（与 Windows PhysicalTopology.h 100% 对称）
+            let namedEps = liveEps
+                .filter { !trimAsciiWhitespace($0.descriptor.name).isEmpty }
+                .sorted { PhysicalTopologyConfig.asciiLessThan($0.endpointKey, $1.endpointKey) }
+            let chosenName: String = {
+                guard !namedEps.isEmpty else { return rep.descriptor.name }
+                let normalized = namedEps.map { ep -> (raw: String, base: String, baseLower: String) in
+                    let raw = trimAsciiWhitespace(ep.descriptor.name)
+                    let base = stripOsDuplicateOrdinalSuffix(raw)
+                    return (raw, base, asciiLowercased(base))
+                }
+                let firstLower = normalized[0].baseLower
+                let allSameBase = normalized.allSatisfy { $0.baseLower == firstLower }
+                if allSameBase {
+                    if let clean = normalized.first(where: { $0.raw == $0.base }) {
+                        return clean.base
+                    }
+                    return normalized[0].base
+                } else {
+                    if let activePort = resolvedPorts.first(where: { $0.active }),
+                       let activeEpKey = activePort.endpointKey,
+                       let activeEp = endpointsByKey[activeEpKey] {
+                        let activeRaw = trimAsciiWhitespace(activeEp.descriptor.name)
+                        if !activeRaw.isEmpty {
+                            return stripOsDuplicateOrdinalSuffix(activeRaw)
+                        }
+                    }
+                    return normalized[0].base
+                }
+            }()
+
             return ResolvedPhysicalMonitor(
                 stableKey: stableKey,
                 groupId: groupId,
                 endpointKeys: endpointKeys,
-                name: PhysicalPortEntry.truncate(rep.descriptor.name, maxCodePoints: 64),
+                name: PhysicalPortEntry.truncate(chosenName, maxCodePoints: 64),
                 pnp: PhysicalPortEntry.truncate(repPnp, maxCodePoints: 16),
                 week: UInt32(max(0, repWeek)),
                 year: UInt32(max(0, repYear)),
@@ -999,6 +1136,54 @@ enum PhysicalTopologyEngine {
         }
         if monitors.count > maxMonitors {
             monitors = Array(monitors.prefix(maxMonitors))
+        }
+
+        // 拓扑级跨端确定性规范命名与编号（仅针对非内置显示器，在排序与截断后执行）
+        var indicesByBaseLower: [String: [Int]] = [:]
+        var baseLowerOrder: [String] = []
+        for idx in monitors.indices {
+            let mon = monitors[idx]
+            guard !mon.builtin else { continue }
+            let raw = trimAsciiWhitespace(mon.name)
+            guard !raw.isEmpty else { continue }
+            let base = stripOsDuplicateOrdinalSuffix(raw)
+            guard !base.isEmpty else { continue }
+            let key = asciiLowercased(base)
+            if indicesByBaseLower[key] == nil {
+                baseLowerOrder.append(key)
+            }
+            indicesByBaseLower[key, default: []].append(idx)
+        }
+
+        for key in baseLowerOrder {
+            guard let indices = indicesByBaseLower[key], !indices.isEmpty else { continue }
+            let displayBase: String = {
+                for idx in indices {
+                    let raw = trimAsciiWhitespace(monitors[idx].name)
+                    let base = stripOsDuplicateOrdinalSuffix(raw)
+                    if raw == base {
+                        return base
+                    }
+                }
+                return stripOsDuplicateOrdinalSuffix(trimAsciiWhitespace(monitors[indices[0]].name))
+            }()
+
+            if indices.count >= 2 {
+                for (k, idx) in indices.enumerated() {
+                    let suffix = " (\(k + 1))"
+                    let maxBaseLen = max(0, 64 - suffix.count)
+                    let finalName = PhysicalPortEntry.truncate(displayBase, maxCodePoints: maxBaseLen) + suffix
+                    monitors[idx] = monitors[idx].withName(finalName)
+                }
+            } else {
+                let idx = indices[0]
+                let raw = trimAsciiWhitespace(monitors[idx].name)
+                let base = stripOsDuplicateOrdinalSuffix(raw)
+                if monitors[idx].merged || raw != base {
+                    let finalName = PhysicalPortEntry.truncate(displayBase, maxCodePoints: 64)
+                    monitors[idx] = monitors[idx].withName(finalName)
+                }
+            }
         }
 
         return ResolvedPhysicalTopology(
