@@ -96,6 +96,8 @@ namespace PeerProtocol
         DdcRelayAck = 0x13,
         CalibrationStateSync = 0x14,
         CalibrationCursorSync = 0x15,
+        DisplayBrightnessStep = 0x16,
+        DisplayBrightnessHud = 0x17,
 
         // Phase 3: 剪贴板、无限大小索引式文件/文件夹流式传输与跨设备拖拽（Control / Bulk）
         ClipboardText = 0x20,
@@ -1731,6 +1733,7 @@ namespace PeerProtocol
         int manufactureYear{ 0 }; // 可选：EDID 出厂年 1990..2245（0 表示未知）
         std::string transportFamily; // 可选："hdmi" | "dp" | ""
         int refreshRateHz{ 0 }; // 可选：刷新率 Hz（0 表示未知）
+        int brightnessPercent{ -1 }; // 可选：当前亮度百分比 0..100（-1 表示未知，仅 0..100 时序列化）
 
         bool operator==(PeerDisplayDescriptor const&) const = default;
     };
@@ -1963,6 +1966,10 @@ namespace PeerProtocol
         {
             obj["refreshRateHz"] = d.refreshRateHz;
         }
+        if (d.brightnessPercent >= 0 && d.brightnessPercent <= 100)
+        {
+            obj["brightnessPercent"] = d.brightnessPercent;
+        }
         return Json::Value(std::move(obj));
     }
 
@@ -2009,6 +2016,14 @@ namespace PeerProtocol
         {
             int64_t const hz = p->AsInt64(0);
             d.refreshRateHz = hz > 0 ? static_cast<int>((std::min<int64_t>)(hz, 1000000LL)) : 0;
+        }
+        if (auto const* p = v.Get("brightnessPercent"); p && p->IsNumber())
+        {
+            int64_t const pct = p->AsInt64(-1);
+            if (pct >= 0 && pct <= 100)
+            {
+                d.brightnessPercent = static_cast<int>(pct);
+            }
         }
         return d;
     }
@@ -3011,6 +3026,164 @@ namespace PeerProtocol
         std::vector<uint8_t> const& raw) noexcept
     {
         return DecodeCalibrationCursorSync(raw.data(), raw.size());
+    }
+
+    // —— 跨机显示亮度步进与 HUD 协议（0x16 DisplayBrightnessStep / 0x17 DisplayBrightnessHud）——
+
+    struct DisplayBrightnessStep
+    {
+        std::string senderHostId;
+        int direction{ 0 }; // -1 | 0 | +1
+        bool isRepeat{ false };
+        bool released{ false };
+        std::string targetDisplayKey; // 空串表示省略，由接收端按实时光标屏幕命中
+        std::string physicalGroupId;  // 空串表示省略
+        std::optional<int> targetPercent; // 0..100；无值时省略
+        bool relayExecutionOnly{ false }; // true 表示仅借对端执行背光写入，对端不弹 HUD
+
+        bool operator==(DisplayBrightnessStep const&) const = default;
+    };
+
+    struct DisplayBrightnessHud
+    {
+        std::string senderHostId;
+        std::string targetDisplayKey;
+        std::string physicalGroupId;
+        std::string monitorName;
+        int percent{ 0 }; // 0..100
+        std::optional<int> holdRemainingSec;
+        std::optional<double> holdProgress;
+
+        bool operator==(DisplayBrightnessHud const&) const = default;
+    };
+
+    inline std::string SerializeDisplayBrightnessStep(DisplayBrightnessStep const& step)
+    {
+        Json::Object obj;
+        obj["senderHostId"] = step.senderHostId;
+        obj["direction"] = std::clamp(step.direction, -1, 1);
+        obj["isRepeat"] = step.isRepeat;
+        obj["released"] = step.released;
+        if (!step.targetDisplayKey.empty())
+        {
+            obj["targetDisplayKey"] = step.targetDisplayKey;
+        }
+        if (!step.physicalGroupId.empty())
+        {
+            obj["physicalGroupId"] = step.physicalGroupId;
+        }
+        if (step.targetPercent.has_value() && *step.targetPercent >= 0)
+        {
+            obj["targetPercent"] = std::clamp(*step.targetPercent, 0, 100);
+        }
+        obj["relayExecutionOnly"] = step.relayExecutionOnly;
+        return Json::Stringify(Json::Value(std::move(obj)));
+    }
+
+    inline std::optional<DisplayBrightnessStep> ParseDisplayBrightnessStep(std::string_view json)
+    {
+        auto root = Json::Parse(json);
+        if (!root || !root->IsObject()) return std::nullopt;
+        DisplayBrightnessStep out{};
+        if (auto const* p = root->Get("senderHostId"); p && p->IsString())
+        {
+            out.senderHostId = p->AsString();
+        }
+        if (auto const* p = root->Get("direction"); p && p->IsNumber())
+        {
+            out.direction = static_cast<int>(std::clamp<int64_t>(p->AsInt64(0), -1, 1));
+        }
+        if (auto const* p = root->Get("isRepeat"); p && p->IsBool())
+        {
+            out.isRepeat = p->AsBool(false);
+        }
+        if (auto const* p = root->Get("released"); p && p->IsBool())
+        {
+            out.released = p->AsBool(false);
+        }
+        if (auto const* p = root->Get("targetDisplayKey"); p && p->IsString())
+        {
+            out.targetDisplayKey = p->AsString();
+        }
+        if (auto const* p = root->Get("physicalGroupId"); p && p->IsString())
+        {
+            out.physicalGroupId = p->AsString();
+        }
+        if (auto const* p = root->Get("targetPercent"); p && !p->IsNull() && p->IsNumber())
+        {
+            int64_t const pct = p->AsInt64(-1);
+            if (pct >= 0)
+            {
+                out.targetPercent = static_cast<int>(std::clamp<int64_t>(pct, 0, 100));
+            }
+        }
+        if (auto const* p = root->Get("relayExecutionOnly"); p && p->IsBool())
+        {
+            out.relayExecutionOnly = p->AsBool(false);
+        }
+        return out;
+    }
+
+    inline std::string SerializeDisplayBrightnessHud(DisplayBrightnessHud const& hud)
+    {
+        Json::Object obj;
+        obj["senderHostId"] = hud.senderHostId;
+        obj["targetDisplayKey"] = hud.targetDisplayKey;
+        if (!hud.physicalGroupId.empty())
+        {
+            obj["physicalGroupId"] = hud.physicalGroupId;
+        }
+        obj["monitorName"] = hud.monitorName;
+        obj["percent"] = std::clamp(hud.percent, 0, 100);
+        if (hud.holdRemainingSec.has_value())
+        {
+            obj["holdRemainingSec"] = (std::max)(0, *hud.holdRemainingSec);
+        }
+        if (hud.holdProgress.has_value() && std::isfinite(*hud.holdProgress))
+        {
+            obj["holdProgress"] = std::clamp(*hud.holdProgress, 0.0, 1.0);
+        }
+        return Json::Stringify(Json::Value(std::move(obj)));
+    }
+
+    inline std::optional<DisplayBrightnessHud> ParseDisplayBrightnessHud(std::string_view json)
+    {
+        auto root = Json::Parse(json);
+        if (!root || !root->IsObject()) return std::nullopt;
+        DisplayBrightnessHud out{};
+        if (auto const* p = root->Get("senderHostId"); p && p->IsString())
+        {
+            out.senderHostId = p->AsString();
+        }
+        if (auto const* p = root->Get("targetDisplayKey"); p && p->IsString())
+        {
+            out.targetDisplayKey = p->AsString();
+        }
+        if (auto const* p = root->Get("physicalGroupId"); p && p->IsString())
+        {
+            out.physicalGroupId = p->AsString();
+        }
+        if (auto const* p = root->Get("monitorName"); p && p->IsString())
+        {
+            out.monitorName = p->AsString();
+        }
+        if (auto const* p = root->Get("percent"); p && p->IsNumber())
+        {
+            out.percent = static_cast<int>(std::clamp<int64_t>(p->AsInt64(0), 0, 100));
+        }
+        if (auto const* p = root->Get("holdRemainingSec"); p && !p->IsNull() && p->IsNumber())
+        {
+            out.holdRemainingSec = static_cast<int>((std::max<int64_t>)(0, p->AsInt64(0)));
+        }
+        if (auto const* p = root->Get("holdProgress"); p && !p->IsNull() && p->IsNumber())
+        {
+            double const prog = p->AsDouble(0.0);
+            if (std::isfinite(prog))
+            {
+                out.holdProgress = std::clamp(prog, 0.0, 1.0);
+            }
+        }
+        return out;
     }
 
     // —— 心跳包 JSON（0x01 / 0x02，含时钟校准 echoTsMs 与 Symmetric KVM v2 可选微秒时标字段）——

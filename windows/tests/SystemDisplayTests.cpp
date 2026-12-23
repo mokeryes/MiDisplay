@@ -1207,7 +1207,8 @@ int main()
         clamshellTopo.displays.push_back(builtinOpen);
         Expect(!PhysicalTopology::WillOsSoftDisconnectHitAntiHeadless(clamshellTopo, singleDisconnect), "开盖双屏断开外接屏不应命中防全黑守卫");
 
-        // 4. 硬件切源成功时即使盒盖单屏命中 Protected 也绝不回滚；无硬件切源且本机发起则原子回滚 + 递增 revision 防乒乓
+        // 4. 信号源切换永不因盒盖单屏防全黑保护（osSoftDisconnectProtected）拒绝或触发回滚；
+        //    底层静默跳过 0-屏 OS 软断开，活跃端口归属与跨机布局照常生效。
         PeerProtocol::PhysicalTopologyConfig prevCfg{};
         prevCfg.revision = 5u;
         prevCfg.updatedAtMs = 1000;
@@ -1230,24 +1231,18 @@ int main()
             /*isLocalInitiated=*/true,
             /*lastReconciledRevision=*/6u);
         Expect(!hwOk.shouldRollback && !hwOk.shouldReturnProtected, "真实硬件切源成功时即使命中防全黑也绝不回滚");
+        Expect(!hwOk.rollbackConfig.has_value(), "不应构造回滚配置");
         ExpectEqual(hwOk.nextLastReconciledRevision, uint64_t(6u), "成功时不额外递增 revision");
 
-        auto const rolledBack = PhysicalTopology::EvaluateActivatePortGuardAndRollback(
+        auto const noHwProtected = PhysicalTopology::EvaluateActivatePortGuardAndRollback(
             prevCfg, nextCfg, "win", 1010,
             /*hardwareSwitched=*/false,
             /*osSoftDisconnectProtected=*/true,
             /*isLocalInitiated=*/true,
             /*lastReconciledRevision=*/6u);
-        Expect(rolledBack.shouldRollback && rolledBack.shouldReturnProtected, "无硬件切源且命中防全黑必须回滚并返回 Protected");
-        Expect(rolledBack.rollbackConfig.has_value(), "必须产出回滚配置");
-        ExpectEqual(rolledBack.rollbackConfig->revision, uint64_t(7u), "回滚 revision 必须严格递增至 7 覆盖失败的 6");
-        ExpectEqual(rolledBack.rollbackConfig->mergedGroups[0].activePortId, std::optional<std::string>("p-win"), "回滚必须恢复原活跃端口 p-win");
-        ExpectEqual(rolledBack.nextLastReconciledRevision, uint64_t(7u), "必须同步推进本地已调和 revision 防 0x11 乒乓");
-        Expect(PhysicalTopology::ShouldAcceptPhysicalTopology(*rolledBack.rollbackConfig, nextCfg), "对端 LWW 必须接受回滚配置");
-        Expect(!PhysicalTopology::ShouldAcceptPhysicalTopology(*rolledBack.rollbackConfig, *rolledBack.rollbackConfig), "同 rev=7 完全回声由 ShouldAcceptPhysicalTopology 拦截杜绝乒乓");
-        Expect(!PhysicalTopology::ShouldReconcileIncomingTopologyRevision(6u, rolledBack.nextLastReconciledRevision), "陈旧 rev=6 绝不得触发再次调和");
-        Expect(PhysicalTopology::ShouldReconcileIncomingTopologyRevision(7u, rolledBack.nextLastReconciledRevision), "同 rev=7 通过 LWW 胜出包必须触发活跃端口调和（与 macOS 对称）");
-        Expect(PhysicalTopology::ShouldReconcileIncomingTopologyRevision(8u, rolledBack.nextLastReconciledRevision), "严格更新 rev=8 正常放行");
+        Expect(!noHwProtected.shouldRollback && !noHwProtected.shouldReturnProtected, "切源路径已移除 .protected 拦截与回滚，即使命中单屏防全黑也不拒绝不回滚");
+        Expect(!noHwProtected.rollbackConfig.has_value(), "切源路径不构造 anti-headless 回滚配置");
+        ExpectEqual(noHwProtected.nextLastReconciledRevision, uint64_t(6u), "revision 保持推进至 nextCfg.revision");
 
         auto const remoteInit = PhysicalTopology::EvaluateActivatePortGuardAndRollback(
             prevCfg, nextCfg, "win", 1010,
@@ -1255,7 +1250,23 @@ int main()
             /*osSoftDisconnectProtected=*/true,
             /*isLocalInitiated=*/false,
             /*lastReconciledRevision=*/6u);
-        Expect(!remoteInit.shouldRollback && !remoteInit.shouldReturnProtected, "远端发起的切源（对端可能已走硬件切源）不由本机盲目回滚");
+        Expect(!remoteInit.shouldRollback && !remoteInit.shouldReturnProtected, "远端发起的切源同样不回滚不返回 Protected");
+
+        // 5. OS 软断开红线门控与 BuildAntiHeadlessRollbackConfig LWW / 防乒乓辅助校验
+        Expect(!PhysicalTopology::CanExecuteOsSoftDisconnectForSwitch(true, true, PhysicalTopology::HardwareSwitchKind::Smart, true), "纯手动归属校正永远禁止 OS 软断开");
+        Expect(!PhysicalTopology::CanExecuteOsSoftDisconnectForSwitch(false, true, PhysicalTopology::HardwareSwitchKind::Ddc, false), "本机发起但未确认硬件切源永远禁止 OS 软断开");
+        Expect(PhysicalTopology::CanExecuteOsSoftDisconnectForSwitch(true, true, PhysicalTopology::HardwareSwitchKind::Ddc, false), "本机已确认硬件切源允许 OS 软断开");
+        Expect(!PhysicalTopology::CanExecuteOsSoftDisconnectForSwitch(false, false, PhysicalTopology::HardwareSwitchKind::None, false), "远端发起且无硬件切源能力永远禁止 OS 软断开");
+        Expect(PhysicalTopology::CanExecuteOsSoftDisconnectForSwitch(false, false, PhysicalTopology::HardwareSwitchKind::PeerDdc, false), "远端发起且具备硬件切源通道允许 OS 软断开");
+
+        auto const explicitRollback = PhysicalTopology::BuildAntiHeadlessRollbackConfig(prevCfg, nextCfg, "win", 1010);
+        ExpectEqual(explicitRollback.revision, uint64_t(7u), "显式回滚配置 revision 必须严格递增至 7 覆盖失败的 6");
+        ExpectEqual(explicitRollback.mergedGroups[0].activePortId, std::optional<std::string>("p-win"), "显式回滚配置恢复原活跃端口 p-win");
+        Expect(PhysicalTopology::ShouldAcceptPhysicalTopology(explicitRollback, nextCfg), "对端 LWW 必须接受更高 revision 配置");
+        Expect(!PhysicalTopology::ShouldAcceptPhysicalTopology(explicitRollback, explicitRollback), "同 rev=7 完全回声由 ShouldAcceptPhysicalTopology 拦截杜绝乒乓");
+        Expect(!PhysicalTopology::ShouldReconcileIncomingTopologyRevision(6u, explicitRollback.revision), "陈旧 rev=6 绝不得触发再次调和");
+        Expect(PhysicalTopology::ShouldReconcileIncomingTopologyRevision(7u, explicitRollback.revision), "同 rev=7 通过 LWW 胜出包必须触发活跃端口调和（与 macOS 对称）");
+        Expect(PhysicalTopology::ShouldReconcileIncomingTopologyRevision(8u, explicitRollback.revision), "严格更新 rev=8 正常放行");
     });
 
     std::cout << "\n结果: " << (total - failed) << "/" << total << " 通过\n";

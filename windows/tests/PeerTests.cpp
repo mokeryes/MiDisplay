@@ -1169,10 +1169,10 @@ namespace
         layout.updatedAtMs = 5000;
         layout.updatedByHostId = "mac-1";
         layout.displays = {
-            PeerProtocol::UnifiedDisplayPlacement{ "mac-1", "macos", "MacBook Pro", "mac-builtin", "", 0, "MacBook Pro", true, true, 0, 344.7, 223.4, 1728, 1117, 0.0, 112.6 },
-            PeerProtocol::UnifiedDisplayPlacement{ "mac-1", "macos", "MacBook Pro", "mac-ext", "XMI27B3", 101, "Mac 27U", false, false, 0, 597.0, 336.0, 2560, 1440, 344.7, 0.0 },
-            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Moker-PC", "win-portrait", "DEL2701", 201, "Win Portrait", false, true, 90, 336.0, 597.0, 2160, 3840, 941.7, -130.5 },
-            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Moker-PC", "win-land", "DEL2702", 202, "Win Landscape", false, false, 0, 597.0, 336.0, 3840, 2160, 1277.7, 0.0 },
+            PeerProtocol::UnifiedDisplayPlacement{ "mac-1", "macos", "MacBook Pro", "mac-builtin", "", 0, "MacBook Pro", true, true, 0, 344.7, 223.4, 1728, 1117, 0.0, 112.6, "" },
+            PeerProtocol::UnifiedDisplayPlacement{ "mac-1", "macos", "MacBook Pro", "mac-ext", "XMI27B3", 101, "Mac 27U", false, false, 0, 597.0, 336.0, 2560, 1440, 344.7, 0.0, "" },
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Moker-PC", "win-portrait", "DEL2701", 201, "Win Portrait", false, true, 90, 336.0, 597.0, 2160, 3840, 941.7, -130.5, "" },
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Moker-PC", "win-land", "DEL2702", 202, "Win Landscape", false, false, 0, 597.0, 336.0, 3840, 2160, 1277.7, 0.0, "" },
         };
 
         auto resolved = PeerLayout::ResolveAllWorkspaceSeams(layout, winTopo, macTopo);
@@ -1256,9 +1256,9 @@ namespace
         layout.updatedAtMs = 6000;
         layout.updatedByHostId = "mac-1";
         layout.displays = {
-            PeerProtocol::UnifiedDisplayPlacement{ "mac-1", "macos", "Mac", "mac-main", "", 0, "Mac Main", false, true, 0, 500.0, 300.0, 2560, 1440, 0.0, 0.0 },
-            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-side", "", 0, "Win Side", false, true, 0, 500.0, 300.0, 2560, 1440, 500.0, 0.0 },
-            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-below", "", 0, "Win Below", false, false, 0, 500.0, 300.0, 1920, 1080, 500.0, 300.0 },
+            PeerProtocol::UnifiedDisplayPlacement{ "mac-1", "macos", "Mac", "mac-main", "", 0, "Mac Main", false, true, 0, 500.0, 300.0, 2560, 1440, 0.0, 0.0, "" },
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-side", "", 0, "Win Side", false, true, 0, 500.0, 300.0, 2560, 1440, 500.0, 0.0, "" },
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-below", "", 0, "Win Below", false, false, 0, 500.0, 300.0, 1920, 1080, 500.0, 300.0, "" },
         };
 
         auto shifted = PeerLayout::ApplySeamTangentDelta(
@@ -1286,8 +1286,8 @@ namespace
         hLayout.updatedAtMs = 7000;
         hLayout.updatedByHostId = "mac-1";
         hLayout.displays = {
-            PeerProtocol::UnifiedDisplayPlacement{ "mac-1", "macos", "Mac", "top", "", 0, "Top", false, true, 0, 500.0, 300.0, 2560, 1440, 0.0, 0.0 },
-            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "bottom", "", 0, "Bottom", false, true, 0, 500.0, 300.0, 2560, 1440, 0.0, 300.0 },
+            PeerProtocol::UnifiedDisplayPlacement{ "mac-1", "macos", "Mac", "top", "", 0, "Top", false, true, 0, 500.0, 300.0, 2560, 1440, 0.0, 0.0, "" },
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "bottom", "", 0, "Bottom", false, true, 0, 500.0, 300.0, 2560, 1440, 0.0, 300.0, "" },
         };
         auto hShifted = PeerLayout::ApplySeamTangentDelta(
             hLayout, "mac-1#top:bottom->win-1#bottom:top", 75.5, "mac-1");
@@ -1302,19 +1302,19 @@ namespace
         macDesc.displayKey = "mac-retina";
         macDesc.boundsX = -2560; macDesc.boundsY = -360; macDesc.boundsW = 2560; macDesc.boundsH = 1440;
         macDesc.scaleFactor = 2.0; macDesc.orientedWidthMm = 597.0; macDesc.orientedHeightMm = 336.0;
-        PeerProtocol::UnifiedDisplayPlacement macPlace{ "mac-1", "macos", "Mac", "mac-retina", "", 0, "Mac 27U", false, false, 0, 597.0, 336.0, 2560, 1440, 0.0, 0.0 };
+        PeerProtocol::UnifiedDisplayPlacement macPlace{ "mac-1", "macos", "Mac", "mac-retina", "", 0, "Mac 27U", false, false, 0, 597.0, 336.0, 2560, 1440, 0.0, 0.0, "" };
 
         PeerProtocol::PeerDisplayDescriptor win150Desc{};
         win150Desc.displayKey = "win-150";
         win150Desc.boundsX = 0; win150Desc.boundsY = 0; win150Desc.boundsW = 2560; win150Desc.boundsH = 1440;
         win150Desc.scaleFactor = 1.5; win150Desc.orientedWidthMm = 597.0; win150Desc.orientedHeightMm = 336.0;
-        PeerProtocol::UnifiedDisplayPlacement win150Place{ "win-1", "windows", "Win", "win-150", "", 0, "Win 150%", false, true, 0, 597.0, 336.0, 2560, 1440, 597.0, -42.0 };
+        PeerProtocol::UnifiedDisplayPlacement win150Place{ "win-1", "windows", "Win", "win-150", "", 0, "Win 150%", false, true, 0, 597.0, 336.0, 2560, 1440, 597.0, -42.0, "" };
 
         PeerProtocol::PeerDisplayDescriptor win175Desc{};
         win175Desc.displayKey = "win-175";
         win175Desc.boundsX = 2560; win175Desc.boundsY = 120; win175Desc.boundsW = 3840; win175Desc.boundsH = 2160;
         win175Desc.scaleFactor = 1.75; win175Desc.orientedWidthMm = 597.0; win175Desc.orientedHeightMm = 336.0;
-        PeerProtocol::UnifiedDisplayPlacement win175Place{ "win-1", "windows", "Win", "win-175", "", 0, "Win 175%", false, false, 0, 597.0, 336.0, 3840, 2160, 1194.0, 30.0 };
+        PeerProtocol::UnifiedDisplayPlacement win175Place{ "win-1", "windows", "Win", "win-175", "", 0, "Win 175%", false, false, 0, 597.0, 336.0, 3840, 2160, 1194.0, 30.0, "" };
 
         auto checkRoundTrip = [&](PeerProtocol::PeerDisplayDescriptor const& d, PeerProtocol::UnifiedDisplayPlacement const& p, PeerLayout::Point2D pt) {
             auto mm = PeerLayout::LogicalPointToPhysicalMm(d, p, pt);
@@ -1411,8 +1411,8 @@ namespace
         // 4. Blue seam hotzone hit-test, Done pill priority passthrough, tangent drag sign on fixed & moving displays
         PeerProtocol::UnifiedWorkspaceLayout layout{};
         layout.displays = {
-            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-main", "", 0, "Main", false, true, 0, 600.0, 300.0, 2400.0, 1200.0, 0.0, 0.0 },
-            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-side", "", 0, "Side", false, false, 0, 400.0, 200.0, 1600.0, 800.0, 600.0, 50.0 },
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-main", "", 0, "Main", false, true, 0, 600.0, 300.0, 2400.0, 1200.0, 0.0, 0.0, "" },
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-side", "", 0, "Side", false, false, 0, 400.0, 200.0, 1600.0, 800.0, 600.0, 50.0, "" },
         };
         PeerProtocol::PeerHostTopology localTopo{};
         localTopo.hostId = "win-1";
@@ -1514,10 +1514,10 @@ namespace
         layout.displays = {
             PeerProtocol::UnifiedDisplayPlacement{
                 "mac-host", "macos", "MacBook Pro", "mac-id-1", "APP0001", 1, "Built-in",
-                true, true, 0, 301.2, 195.6, 1512.0, 982.0, 0.0, -54.9 },
+                true, true, 0, 301.2, 195.6, 1512.0, 982.0, 0.0, -54.9, "" },
             PeerProtocol::UnifiedDisplayPlacement{
                 "mac-host", "macos", "MacBook Pro", "mac-id-3", "XMI27B3", 3, "Mi 27",
-                false, false, 0, 599.3, 340.2, 2560.0, 1440.0, -599.3, -195.1 },
+                false, false, 0, 599.3, 340.2, 2560.0, 1440.0, -599.3, -195.1, "" },
         };
 
         std::vector<PeerLayout::OsDisplayTarget> targets = {
@@ -1567,11 +1567,11 @@ namespace
         layout.updatedAtMs = 10000;
         layout.updatedByHostId = "mac-1";
         layout.displays = {
-            PeerProtocol::UnifiedDisplayPlacement{ "mac-1", "macos", "Mac", "mac-main", "", 0, "Mac Main", true, true, 0, 300.0, 200.0, 1512, 982, 0.0, 0.0 },
-            PeerProtocol::UnifiedDisplayPlacement{ "mac-1", "macos", "Mac", "mac-ext", "", 0, "Mac Ext", false, false, 0, 500.0, 300.0, 2560, 1440, 300.0, -50.0 },
-            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-left", "", 0, "Win Left", false, true, 0, 400.0, 300.0, 2560, 1440, 800.0, 0.0 },
-            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-right", "", 0, "Win Right", false, false, 0, 400.0, 300.0, 2560, 1440, 1200.0, 80.0 },
-            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-above", "", 0, "Win Above", false, false, 0, 400.0, 300.0, 2560, 1440, 800.0, -300.0 },
+            PeerProtocol::UnifiedDisplayPlacement{ "mac-1", "macos", "Mac", "mac-main", "", 0, "Mac Main", true, true, 0, 300.0, 200.0, 1512, 982, 0.0, 0.0, "" },
+            PeerProtocol::UnifiedDisplayPlacement{ "mac-1", "macos", "Mac", "mac-ext", "", 0, "Mac Ext", false, false, 0, 500.0, 300.0, 2560, 1440, 300.0, -50.0, "" },
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-left", "", 0, "Win Left", false, true, 0, 400.0, 300.0, 2560, 1440, 800.0, 0.0, "" },
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-right", "", 0, "Win Right", false, false, 0, 400.0, 300.0, 2560, 1440, 1200.0, 80.0, "" },
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-above", "", 0, "Win Above", false, false, 0, 400.0, 300.0, 2560, 1440, 800.0, -300.0, "" },
         };
 
         // CrossHost 拖动 +40mm：win-1 名下三块屏同步刚体平移 +40mm，相对间距 100% 保持，mac-1 不动
@@ -1606,8 +1606,8 @@ namespace
 
         PeerProtocol::UnifiedWorkspaceLayout layout{};
         layout.displays = {
-            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-main", "", 0, "Main", false, true, 0, 600.0, 300.0, 2400.0, 1200.0, 0.0, 0.0 },
-            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-side", "", 0, "Side", false, false, 0, 400.0, 200.0, 1600.0, 800.0, 600.0, 50.0 },
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-main", "", 0, "Main", false, true, 0, 600.0, 300.0, 2400.0, 1200.0, 0.0, 0.0, "" },
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-side", "", 0, "Side", false, false, 0, 400.0, 200.0, 1600.0, 800.0, 600.0, 50.0, "" },
         };
         PeerProtocol::PeerHostTopology localTopo{};
         localTopo.hostId = "win-1";
@@ -2747,6 +2747,486 @@ namespace
         EXPECT_TRUE(extra.find("secret.txt") == std::string::npos);
         EXPECT_TRUE(extra.find("AirPods") == std::string::npos);
     }
+
+    void TestDisplayBrightnessWireCodecsAndDescriptorPercent()
+    {
+        // 1. Opcode registration & 12B plain frame round-trip for 0x16 / 0x17
+        EXPECT_EQ(static_cast<uint8_t>(PeerProtocol::PeerMessageType::DisplayBrightnessStep), 0x16u);
+        EXPECT_EQ(static_cast<uint8_t>(PeerProtocol::PeerMessageType::DisplayBrightnessHud), 0x17u);
+
+        // 2. 0x16 DisplayBrightnessStep: pure cursor step (optional fields omitted)
+        PeerProtocol::DisplayBrightnessStep cursorStep{};
+        cursorStep.senderHostId = "mac-host-01";
+        cursorStep.direction = 1;
+        cursorStep.isRepeat = true;
+        cursorStep.released = false;
+        std::string const cursorJson = PeerProtocol::SerializeDisplayBrightnessStep(cursorStep);
+        EXPECT_TRUE(cursorJson.find("targetDisplayKey") == std::string::npos);
+        EXPECT_TRUE(cursorJson.find("physicalGroupId") == std::string::npos);
+        EXPECT_TRUE(cursorJson.find("targetPercent") == std::string::npos);
+        auto parsedCursor = PeerProtocol::ParseDisplayBrightnessStep(cursorJson);
+        EXPECT_TRUE(parsedCursor.has_value());
+        EXPECT_EQ(*parsedCursor, cursorStep);
+
+        // 3. 0x16 DisplayBrightnessStep: slider absolute percent + targetDisplayKey + physicalGroupId + relayExecutionOnly
+        PeerProtocol::DisplayBrightnessStep sliderStep{};
+        sliderStep.senderHostId = "win-host-02";
+        sliderStep.direction = 0;
+        sliderStep.isRepeat = false;
+        sliderStep.released = false;
+        sliderStep.targetDisplayKey = "05AC:9227";
+        sliderStep.physicalGroupId = "grp-12ab34cd";
+        sliderStep.targetPercent = 65;
+        sliderStep.relayExecutionOnly = true;
+        std::string const sliderJson = PeerProtocol::SerializeDisplayBrightnessStep(sliderStep);
+        EXPECT_TRUE(sliderJson.find(R"("targetDisplayKey":"05AC:9227")") != std::string::npos);
+        EXPECT_TRUE(sliderJson.find(R"("physicalGroupId":"grp-12ab34cd")") != std::string::npos);
+        EXPECT_TRUE(sliderJson.find(R"("targetPercent":65)") != std::string::npos);
+        EXPECT_TRUE(sliderJson.find(R"("relayExecutionOnly":true)") != std::string::npos);
+        auto parsedSlider = PeerProtocol::ParseDisplayBrightnessStep(sliderJson);
+        EXPECT_TRUE(parsedSlider.has_value());
+        EXPECT_EQ(*parsedSlider, sliderStep);
+
+        // 4. 0x16 tolerant parsing: missing optional fields, null / -1 targetPercent, direction & percent clamping
+        auto parsedNulls = PeerProtocol::ParseDisplayBrightnessStep(
+            R"({"senderHostId":"h1","direction":9,"targetPercent":null,"released":true})");
+        EXPECT_TRUE(parsedNulls.has_value());
+        EXPECT_EQ(parsedNulls->senderHostId, "h1");
+        EXPECT_EQ(parsedNulls->direction, 1);
+        EXPECT_TRUE(parsedNulls->released);
+        EXPECT_TRUE(!parsedNulls->isRepeat);
+        EXPECT_TRUE(parsedNulls->targetDisplayKey.empty());
+        EXPECT_TRUE(parsedNulls->physicalGroupId.empty());
+        EXPECT_TRUE(!parsedNulls->targetPercent.has_value());
+        EXPECT_TRUE(!parsedNulls->relayExecutionOnly);
+
+        auto parsedNeg = PeerProtocol::ParseDisplayBrightnessStep(
+            R"({"direction":-42,"targetPercent":-1})");
+        EXPECT_TRUE(parsedNeg.has_value());
+        EXPECT_EQ(parsedNeg->direction, -1);
+        EXPECT_TRUE(!parsedNeg->targetPercent.has_value());
+
+        auto parsedClamped = PeerProtocol::ParseDisplayBrightnessStep(
+            R"({"direction":0,"targetPercent":145})");
+        EXPECT_TRUE(parsedClamped.has_value());
+        EXPECT_EQ(parsedClamped->targetPercent, std::optional<int>(100));
+
+        PeerProtocol::DisplayBrightnessStep outOfRangeStep{};
+        outOfRangeStep.direction = -7;
+        outOfRangeStep.targetPercent = -1;
+        auto clampedStepJson = PeerProtocol::SerializeDisplayBrightnessStep(outOfRangeStep);
+        EXPECT_TRUE(clampedStepJson.find("targetPercent") == std::string::npos);
+        auto reparsedOutOfRange = PeerProtocol::ParseDisplayBrightnessStep(clampedStepJson);
+        EXPECT_TRUE(reparsedOutOfRange.has_value());
+        EXPECT_EQ(reparsedOutOfRange->direction, -1);
+        EXPECT_TRUE(!reparsedOutOfRange->targetPercent.has_value());
+        EXPECT_TRUE(!PeerProtocol::ParseDisplayBrightnessStep("[]").has_value());
+
+        // 5. 0x17 DisplayBrightnessHud: standard percent & long-press countdown
+        PeerProtocol::DisplayBrightnessHud basicHud{};
+        basicHud.senderHostId = "mac-host-01";
+        basicHud.targetDisplayKey = "DEL4192#1234";
+        basicHud.monitorName = "Redmi 27U";
+        basicHud.percent = 72;
+        std::string const basicHudJson = PeerProtocol::SerializeDisplayBrightnessHud(basicHud);
+        EXPECT_TRUE(basicHudJson.find("physicalGroupId") == std::string::npos);
+        EXPECT_TRUE(basicHudJson.find("holdRemainingSec") == std::string::npos);
+        EXPECT_TRUE(basicHudJson.find("holdProgress") == std::string::npos);
+        auto parsedBasicHud = PeerProtocol::ParseDisplayBrightnessHud(basicHudJson);
+        EXPECT_TRUE(parsedBasicHud.has_value());
+        EXPECT_EQ(*parsedBasicHud, basicHud);
+
+        PeerProtocol::DisplayBrightnessHud holdHud = basicHud;
+        holdHud.physicalGroupId = "grp-12ab34cd";
+        holdHud.percent = 0;
+        holdHud.holdRemainingSec = 2;
+        holdHud.holdProgress = 0.65;
+        std::string const holdHudJson = PeerProtocol::SerializeDisplayBrightnessHud(holdHud);
+        auto parsedHoldHud = PeerProtocol::ParseDisplayBrightnessHud(holdHudJson);
+        EXPECT_TRUE(parsedHoldHud.has_value());
+        EXPECT_EQ(parsedHoldHud->physicalGroupId, "grp-12ab34cd");
+        EXPECT_EQ(parsedHoldHud->percent, 0);
+        EXPECT_EQ(parsedHoldHud->holdRemainingSec, std::optional<int>(2));
+        EXPECT_TRUE(parsedHoldHud->holdProgress.has_value());
+        EXPECT_NEAR(*parsedHoldHud->holdProgress, 0.65, 1e-6);
+
+        // 0x17 null optional fields & clamping
+        auto parsedHudNulls = PeerProtocol::ParseDisplayBrightnessHud(
+            R"({"senderHostId":"s1","targetDisplayKey":"k1","monitorName":"M","percent":150,"holdRemainingSec":null,"holdProgress":null})");
+        EXPECT_TRUE(parsedHudNulls.has_value());
+        EXPECT_EQ(parsedHudNulls->percent, 100);
+        EXPECT_TRUE(!parsedHudNulls->holdRemainingSec.has_value());
+        EXPECT_TRUE(!parsedHudNulls->holdProgress.has_value());
+
+        auto parsedHudClamp = PeerProtocol::ParseDisplayBrightnessHud(
+            R"({"percent":-10,"holdRemainingSec":-3,"holdProgress":1.8})");
+        EXPECT_TRUE(parsedHudClamp.has_value());
+        EXPECT_EQ(parsedHudClamp->percent, 0);
+        EXPECT_EQ(parsedHudClamp->holdRemainingSec, std::optional<int>(0));
+        EXPECT_TRUE(parsedHudClamp->holdProgress.has_value());
+        EXPECT_NEAR(*parsedHudClamp->holdProgress, 1.0, 1e-6);
+        EXPECT_TRUE(!PeerProtocol::ParseDisplayBrightnessHud("123").has_value());
+
+        // PlainFrameStreamDecoder round-trip for 0x16 & 0x17
+        auto f16 = PeerProtocol::EncodePlainFrame(
+            PeerProtocol::PeerMessageType::DisplayBrightnessStep,
+            reinterpret_cast<uint8_t const*>(sliderJson.data()), sliderJson.size(), 0, 10);
+        auto f17 = PeerProtocol::EncodePlainFrame(
+            PeerProtocol::PeerMessageType::DisplayBrightnessHud,
+            reinterpret_cast<uint8_t const*>(holdHudJson.data()), holdHudJson.size(), 0, 11);
+        EXPECT_TRUE(f16.has_value() && f17.has_value());
+        std::vector<uint8_t> wire;
+        wire.insert(wire.end(), f16->begin(), f16->end());
+        wire.insert(wire.end(), f17->begin(), f17->end());
+        PeerProtocol::PlainFrameStreamDecoder dec;
+        std::vector<PeerProtocol::PlainFrame> decoded;
+        EXPECT_TRUE(dec.Feed(wire.data(), wire.size(), decoded));
+        EXPECT_EQ(decoded.size(), 2u);
+        EXPECT_EQ(decoded[0].header.msgType, PeerProtocol::PeerMessageType::DisplayBrightnessStep);
+        EXPECT_EQ(decoded[1].header.msgType, PeerProtocol::PeerMessageType::DisplayBrightnessHud);
+        auto f16Step = PeerProtocol::ParseDisplayBrightnessStep(
+            std::string_view(reinterpret_cast<char const*>(decoded[0].payload.data()), decoded[0].payload.size()));
+        auto f17Hud = PeerProtocol::ParseDisplayBrightnessHud(
+            std::string_view(reinterpret_cast<char const*>(decoded[1].payload.data()), decoded[1].payload.size()));
+        EXPECT_TRUE(f16Step.has_value() && *f16Step == sliderStep);
+        EXPECT_TRUE(f17Hud.has_value() && f17Hud->holdRemainingSec == std::optional<int>(2));
+
+        // 6. PeerDisplayDescriptor::brightnessPercent serialization/omission & parsing
+        PeerProtocol::PeerDisplayDescriptor desc{};
+        desc.displayKey = "disp-1";
+        desc.name = "Monitor";
+        EXPECT_EQ(desc.brightnessPercent, -1);
+        auto omitJson = PeerProtocol::Json::Stringify(PeerProtocol::ToJson(desc));
+        EXPECT_TRUE(omitJson.find("brightnessPercent") == std::string::npos);
+        auto parsedOmit = PeerProtocol::ParsePeerDisplayDescriptor(*PeerProtocol::Json::Parse(omitJson));
+        EXPECT_TRUE(parsedOmit.has_value() && parsedOmit->brightnessPercent == -1);
+
+        desc.brightnessPercent = 101;
+        EXPECT_TRUE(PeerProtocol::Json::Stringify(PeerProtocol::ToJson(desc)).find("brightnessPercent") == std::string::npos);
+
+        for (int pct : { 0, 58, 100 })
+        {
+            desc.brightnessPercent = pct;
+            auto pctJson = PeerProtocol::Json::Stringify(PeerProtocol::ToJson(desc));
+            EXPECT_TRUE(pctJson.find("\"brightnessPercent\":" + std::to_string(pct)) != std::string::npos);
+            auto parsedPct = PeerProtocol::ParsePeerDisplayDescriptor(*PeerProtocol::Json::Parse(pctJson));
+            EXPECT_TRUE(parsedPct.has_value() && parsedPct->brightnessPercent == pct);
+        }
+
+        auto parsedBadHigh = PeerProtocol::ParsePeerDisplayDescriptor(
+            *PeerProtocol::Json::Parse(R"({"displayKey":"d","brightnessPercent":105})"));
+        auto parsedBadLow = PeerProtocol::ParsePeerDisplayDescriptor(
+            *PeerProtocol::Json::Parse(R"({"displayKey":"d","brightnessPercent":-2})"));
+        auto parsedNullPct = PeerProtocol::ParsePeerDisplayDescriptor(
+            *PeerProtocol::Json::Parse(R"({"displayKey":"d","brightnessPercent":null})"));
+        EXPECT_TRUE(parsedBadHigh.has_value() && parsedBadHigh->brightnessPercent == -1);
+        EXPECT_TRUE(parsedBadLow.has_value() && parsedBadLow->brightnessPercent == -1);
+        EXPECT_TRUE(parsedNullPct.has_value() && parsedNullPct->brightnessPercent == -1);
+    }
+
+    void TestPhysicalTopologySwitchKindRemoteLightAnchoredLabelsAndGuards()
+    {
+        using PhysicalTopology::HardwareSwitchKind;
+
+        // 1. HardwareSwitchKind string conversions
+        EXPECT_EQ(PhysicalTopology::HardwareSwitchKindToString(HardwareSwitchKind::None), "none");
+        EXPECT_EQ(PhysicalTopology::HardwareSwitchKindToString(HardwareSwitchKind::Smart), "smart");
+        EXPECT_EQ(PhysicalTopology::HardwareSwitchKindToString(HardwareSwitchKind::Ddc), "ddc");
+        EXPECT_EQ(PhysicalTopology::HardwareSwitchKindToString(HardwareSwitchKind::PeerDdc), "peerDdc");
+        EXPECT_EQ(PhysicalTopology::ParseHardwareSwitchKind("smart"), HardwareSwitchKind::Smart);
+        EXPECT_EQ(PhysicalTopology::ParseHardwareSwitchKind("ddc"), HardwareSwitchKind::Ddc);
+        EXPECT_EQ(PhysicalTopology::ParseHardwareSwitchKind("peerDdc"), HardwareSwitchKind::PeerDdc);
+        EXPECT_EQ(PhysicalTopology::ParseHardwareSwitchKind("unknown"), HardwareSwitchKind::None);
+
+        auto makeDesc = [](
+            std::string key,
+            std::string name,
+            std::string pnp,
+            uint32_t serial,
+            std::string transport,
+            bool active,
+            bool isSmart,
+            std::string smartId,
+            bool supportsDdc,
+            int anchoredVcp60,
+            int brightnessPercent,
+            bool isBuiltin = false)
+        {
+            PeerProtocol::PeerDisplayDescriptor d{};
+            d.displayKey = std::move(key);
+            d.name = std::move(name);
+            d.pnpId = std::move(pnp);
+            d.serialNumber = serial;
+            d.transportFamily = std::move(transport);
+            d.isActive = active;
+            d.isSmartMonitor = isSmart;
+            d.smartMonitorId = std::move(smartId);
+            d.supportsDdcInput = supportsDdc;
+            d.anchoredVcp60 = anchoredVcp60;
+            d.brightnessPercent = brightnessPercent;
+            d.isBuiltin = isBuiltin;
+            d.pixelWidth = 3840;
+            d.pixelHeight = 2160;
+            d.orientedWidthMm = 597.0;
+            d.orientedHeightMm = 336.0;
+            return d;
+        };
+
+        auto findMonByKey = [](PhysicalTopology::ResolvedPhysicalTopology const& topo, std::string_view key)
+            -> PhysicalTopology::ResolvedPhysicalMonitor const*
+        {
+            for (auto const& m : topo.monitors)
+            {
+                if (m.stableKey == key) return &m;
+            }
+            return nullptr;
+        };
+
+        // 2. Unpaired XMI27B3 MUST resolve to None + needsSmartPairing == true (never DDC/PeerDdc!)
+        {
+            PeerProtocol::PeerHostTopology winTopo{};
+            winTopo.hostId = "win-1";
+            winTopo.hostName = "PC";
+            winTopo.os = "windows";
+            winTopo.displays = {
+                makeDesc("w-mi", "Redmi G Pro 27U", "XMI27B3", 9001u, "hdmi", true, true, "EA46C887", /*supportsDdc=*/true, 0x12, 80),
+            };
+            PeerProtocol::PeerHostTopology macTopo{};
+            macTopo.hostId = "mac-1";
+            macTopo.hostName = "Mac";
+            macTopo.os = "macos";
+            macTopo.displays = {
+                makeDesc("m-mi", "Redmi G Pro 27U", "XMI27B3", 9001u, "dp", false, false, "", /*supportsDdc=*/true, 0x10, 45),
+            };
+            PeerProtocol::PhysicalTopologyConfig emptyCfg{};
+
+            // Unpaired: neither in pairedSmartMonitorIds nor peer smartPortClaims
+            auto unpaired = PhysicalTopology::ResolvePhysicalTopology(
+                winTopo, macTopo, "win-1", "PC", "mac-1", "Mac", "macos", true, emptyCfg, "windows", {});
+            EXPECT_EQ(unpaired.monitors.size(), 1u);
+            EXPECT_EQ(unpaired.monitors[0].hardwareSwitchKind, HardwareSwitchKind::None);
+            EXPECT_TRUE(unpaired.monitors[0].needsSmartPairing);
+            // activeOnLocal == true -> remoteLight stays -1
+            EXPECT_TRUE(unpaired.monitors[0].activeOnLocal);
+            EXPECT_EQ(unpaired.monitors[0].remoteLight, -1);
+
+            // Anchored VCP 0x60 labels synthesized: 0x12 -> "HDMI 2", 0x10 -> "DP 2"
+            std::string winLabel, macLabel;
+            for (auto const& p : unpaired.monitors[0].ports)
+            {
+                if (p.hostId == std::optional<std::string>("win-1")) winLabel = p.label;
+                if (p.hostId == std::optional<std::string>("mac-1")) macLabel = p.label;
+            }
+            EXPECT_EQ(winLabel, "HDMI 2");
+            EXPECT_EQ(macLabel, "DP 2");
+
+            // Paired locally (lowercase input normalized) -> Smart + needsSmartPairing == false
+            auto pairedLocal = PhysicalTopology::ResolvePhysicalTopology(
+                winTopo, macTopo, "win-1", "PC", "mac-1", "Mac", "macos", false, emptyCfg, "windows", { "ea46c887" });
+            EXPECT_EQ(pairedLocal.monitors.size(), 1u);
+            EXPECT_EQ(pairedLocal.monitors[0].hardwareSwitchKind, HardwareSwitchKind::Smart);
+            EXPECT_TRUE(!pairedLocal.monitors[0].needsSmartPairing);
+
+            // Paired via peer smartPortClaims when peerOnline == true -> Smart; when peerOnline == false -> None + needsSmartPairing
+            macTopo.smartPortClaims.push_back(PeerProtocol::PeerSmartPortClaim{ "EA46C887", 29, "mac", false });
+            auto pairedPeerOnline = PhysicalTopology::ResolvePhysicalTopology(
+                winTopo, macTopo, "win-1", "PC", "mac-1", "Mac", "macos", true, emptyCfg, "windows", {});
+            EXPECT_EQ(pairedPeerOnline.monitors[0].hardwareSwitchKind, HardwareSwitchKind::Smart);
+            EXPECT_TRUE(!pairedPeerOnline.monitors[0].needsSmartPairing);
+
+            auto pairedPeerOffline = PhysicalTopology::ResolvePhysicalTopology(
+                winTopo, macTopo, "win-1", "PC", "mac-1", "Mac", "macos", false, emptyCfg, "windows", {});
+            EXPECT_EQ(pairedPeerOffline.monitors[0].hardwareSwitchKind, HardwareSwitchKind::None);
+            EXPECT_TRUE(pairedPeerOffline.monitors[0].needsSmartPairing);
+        }
+
+        // 3. DDC / PeerDdc / None + remoteLight propagation + persisted confirmed vs unconfirmed anchoredVcp60 labels
+        {
+            PeerProtocol::PeerHostTopology winTopo{};
+            winTopo.hostId = "win-1";
+            winTopo.hostName = "PC";
+            winTopo.os = "windows";
+            winTopo.displays = {
+                // Local active DDC monitor (merged with inactive peer)
+                makeDesc("w-ddc", "Dell U2723QE", "DEL4192", 1001u, "hdmi", true, false, "", true, 0x11, 70),
+                // Local inactive, peer active DDC monitor -> PeerDdc + remoteLight = 64
+                makeDesc("w-peerddc", "LG UltraFine", "GSM5B09", 2002u, "dp", false, false, "", true, 0x0F, 30),
+                // Local & peer both active, non-DDC -> None + needsSmartPairing == false
+                makeDesc("w-noddc", "Generic Monitor", "AOC2701", 3003u, "hdmi", true, false, "", false, 0x1B, 55),
+                // Builtin -> always None + label "内置" (ignores anchoredVcp60)
+                makeDesc("w-builtin", "Laptop", "BOE0123", 0u, "dp", true, false, "", true, 0x0F, 90, /*isBuiltin=*/true),
+            };
+            PeerProtocol::PeerHostTopology macTopo{};
+            macTopo.hostId = "mac-1";
+            macTopo.hostName = "Mac";
+            macTopo.os = "macos";
+            macTopo.displays = {
+                makeDesc("m-ddc", "Dell U2723QE", "DEL4192", 1001u, "dp", false, false, "", true, 0x10, 42),
+                makeDesc("m-peerddc", "LG UltraFine", "GSM5B09", 2002u, "hdmi", true, false, "", true, 0x12, 64),
+                makeDesc("m-noddc", "Generic Monitor", "AOC2701", 3003u, "dp", true, false, "", false, 0x00, 88),
+                // Standalone peer display with brightnessPercent = 77 -> remoteLight = 77
+                makeDesc("m-solo", "MacBook Built-in", "APP9001", 0u, "", true, false, "", false, 0x00, 77, /*isBuiltin=*/true),
+            };
+
+            // Persisted unconfirmed generic label "HDMI" vs confirmed label "HDMI" on standalone/merged
+            PeerProtocol::PhysicalTopologyConfig cfg{};
+            PeerProtocol::PhysicalMergedGroup grp{};
+            grp.groupId = "g-peerddc";
+            grp.endpointKeys = { "mac-1|m-peerddc", "win-1|w-peerddc" };
+            grp.activePortId = "det:mac-1|m-peerddc";
+            PeerProtocol::PhysicalPortEntry pWin{};
+            pWin.portId = "det:win-1|w-peerddc";
+            pWin.kind = "dp";
+            pWin.label = "DP"; // generic + confirmed == false -> should auto-upgrade to "DP 1" (0x0F)
+            pWin.hostId = "win-1";
+            pWin.endpointKey = "win-1|w-peerddc";
+            pWin.confirmed = false;
+            pWin.detected = true;
+            PeerProtocol::PhysicalPortEntry pMac{};
+            pMac.portId = "det:mac-1|m-peerddc";
+            pMac.kind = "hdmi";
+            pMac.label = "HDMI"; // generic + confirmed == true -> MUST NOT overwrite
+            pMac.hostId = "mac-1";
+            pMac.endpointKey = "mac-1|m-peerddc";
+            pMac.confirmed = true;
+            pMac.detected = true;
+            grp.ports = { pWin, pMac };
+            cfg.mergedGroups.push_back(grp);
+
+            auto res = PhysicalTopology::ResolvePhysicalTopology(
+                winTopo, macTopo, "win-1", "PC", "mac-1", "Mac", "macos", true, cfg, "windows", {});
+
+            // Check Dell -> Ddc, activeOnLocal == true, remoteLight == -1, labels HDMI 1 / DP 2
+            auto const* dell = findMonByKey(res, "hard:mac-1|m-ddc+win-1|w-ddc");
+            EXPECT_TRUE(dell != nullptr);
+            EXPECT_EQ(dell->hardwareSwitchKind, HardwareSwitchKind::Ddc);
+            EXPECT_TRUE(!dell->needsSmartPairing);
+            EXPECT_TRUE(dell->activeOnLocal);
+            EXPECT_EQ(dell->remoteLight, -1);
+            for (auto const& p : dell->ports)
+            {
+                if (p.hostId == std::optional<std::string>("win-1")) EXPECT_EQ(p.label, "HDMI 1");
+                if (p.hostId == std::optional<std::string>("mac-1")) EXPECT_EQ(p.label, "DP 2");
+            }
+
+            // Check LG -> PeerDdc, activeOnLocal == false, remoteLight == 64
+            // Unconfirmed generic "DP" upgraded to "DP 1"; confirmed "HDMI" preserved
+            auto const* lg = findMonByKey(res, "grp:g-peerddc");
+            EXPECT_TRUE(lg != nullptr);
+            EXPECT_EQ(lg->hardwareSwitchKind, HardwareSwitchKind::PeerDdc);
+            EXPECT_TRUE(!lg->needsSmartPairing);
+            EXPECT_TRUE(!lg->activeOnLocal);
+            EXPECT_EQ(lg->remoteLight, 64);
+            for (auto const& p : lg->ports)
+            {
+                if (p.portId == "det:win-1|w-peerddc") EXPECT_EQ(p.label, "DP 1");
+                if (p.portId == "det:mac-1|m-peerddc") EXPECT_EQ(p.label, "HDMI");
+            }
+
+            // Check Generic -> None, needsSmartPairing == false, 0x1B -> "USB-C" & kind "usbc"
+            auto const* aoc = findMonByKey(res, "hard:mac-1|m-noddc+win-1|w-noddc");
+            EXPECT_TRUE(aoc != nullptr);
+            EXPECT_EQ(aoc->hardwareSwitchKind, HardwareSwitchKind::None);
+            EXPECT_TRUE(!aoc->needsSmartPairing);
+            for (auto const& p : aoc->ports)
+            {
+                if (p.hostId == std::optional<std::string>("win-1"))
+                {
+                    EXPECT_EQ(p.label, "USB-C");
+                    EXPECT_EQ(p.kind, "usbc");
+                }
+            }
+
+            // Check local builtin -> None, label "内置", remoteLight == -1
+            auto const* winBuiltin = findMonByKey(res, "ep:win-1|w-builtin");
+            EXPECT_TRUE(winBuiltin != nullptr);
+            EXPECT_EQ(winBuiltin->hardwareSwitchKind, HardwareSwitchKind::None);
+            EXPECT_TRUE(!winBuiltin->needsSmartPairing);
+            EXPECT_EQ(winBuiltin->remoteLight, -1);
+            EXPECT_EQ(winBuiltin->ports[0].label, "\xE5\x86\x85\xE7\xBD\xAE");
+
+            // Check peer standalone builtin -> None, activeOnLocal == false, remoteLight == 77
+            auto const* macSolo = findMonByKey(res, "ep:mac-1|m-solo");
+            EXPECT_TRUE(macSolo != nullptr);
+            EXPECT_EQ(macSolo->hardwareSwitchKind, HardwareSwitchKind::None);
+            EXPECT_TRUE(!macSolo->activeOnLocal);
+            EXPECT_EQ(macSolo->remoteLight, 77);
+
+            // When peer goes offline: PeerDdc -> None and remoteLight -> -1
+            auto resOffline = PhysicalTopology::ResolvePhysicalTopology(
+                winTopo, macTopo, "win-1", "PC", "mac-1", "Mac", "macos", false, cfg, "windows", {});
+            auto const* lgOff = findMonByKey(resOffline, "grp:g-peerddc");
+            EXPECT_TRUE(lgOff != nullptr);
+            EXPECT_EQ(lgOff->hardwareSwitchKind, HardwareSwitchKind::None);
+            EXPECT_EQ(lgOff->remoteLight, -1);
+            auto const* macSoloOff = findMonByKey(resOffline, "ep:mac-1|m-solo");
+            EXPECT_TRUE(macSoloOff != nullptr);
+            EXPECT_EQ(macSoloOff->remoteLight, -1);
+        }
+
+        // 4. EvaluateActivatePortGuardAndRollback NEVER rejects or rolls back on osSoftDisconnectProtected
+        {
+            PeerProtocol::PhysicalTopologyConfig prevCfg{};
+            prevCfg.revision = 10u;
+            prevCfg.updatedAtMs = 5000;
+            prevCfg.originHostId = "win-1";
+            PeerProtocol::PhysicalTopologyConfig nextCfg = prevCfg;
+            nextCfg.revision = 11u;
+            nextCfg.updatedAtMs = 5010;
+
+            for (bool hw : { false, true })
+            {
+                for (bool prot : { false, true })
+                {
+                    for (bool localInit : { false, true })
+                    {
+                        auto dec = PhysicalTopology::EvaluateActivatePortGuardAndRollback(
+                            prevCfg, nextCfg, "win-1", 5020, hw, prot, localInit, 9u);
+                        EXPECT_TRUE(!dec.shouldRollback);
+                        EXPECT_TRUE(!dec.shouldReturnProtected);
+                        EXPECT_TRUE(!dec.rollbackConfig.has_value());
+                        EXPECT_EQ(dec.nextLastReconciledRevision, 11u);
+                    }
+                }
+            }
+        }
+
+        // 5. CanExecuteOsSoftDisconnectForSwitch exhaustive red-line matrix
+        {
+            HardwareSwitchKind const allKinds[] = {
+                HardwareSwitchKind::None,
+                HardwareSwitchKind::Smart,
+                HardwareSwitchKind::Ddc,
+                HardwareSwitchKind::PeerDdc,
+            };
+            for (bool hwSwitched : { false, true })
+            {
+                for (bool localInit : { false, true })
+                {
+                    for (HardwareSwitchKind kind : allKinds)
+                    {
+                        for (bool manualOnly : { false, true })
+                        {
+                            bool const allowed = PhysicalTopology::CanExecuteOsSoftDisconnectForSwitch(
+                                hwSwitched, localInit, kind, manualOnly);
+                            if (manualOnly)
+                            {
+                                EXPECT_TRUE(!allowed);
+                            }
+                            else if (localInit)
+                            {
+                                EXPECT_EQ(allowed, hwSwitched);
+                            }
+                            else
+                            {
+                                EXPECT_EQ(allowed, kind != HardwareSwitchKind::None);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 } // namespace
 
 int main()
@@ -2780,6 +3260,8 @@ int main()
     RunTest("PortHostAttributionEngine + PeerSmartPortClaim Synthetic Lease & Orphan DP Unplug Exemption", TestPortHostAttributionWithPeerSmartPortClaimsAndOrphanExempt);
     RunTest("LocalSeamWarpEngine: Heterogeneous PPI >5%, Physical mm Mapping, Hysteresis & Soft KVM Suppression", TestLocalSeamWarpEngineAndHysteresisAndSoftKvmSuppression);
     RunTest("Sanitized DiagnosticReportBuilder: Completeness & Zero Privacy Leak Redaction", TestSanitizedDiagnosticReportBuilder);
+    RunTest("0x16/0x17 DisplayBrightness Wire Codecs & PeerDisplayDescriptor::brightnessPercent", TestDisplayBrightnessWireCodecsAndDescriptorPercent);
+    RunTest("PhysicalTopology HardwareSwitchKind, remoteLight, anchoredVcp60 Labels & SoftDisconnect Guards", TestPhysicalTopologySwitchKindRemoteLightAnchoredLabelsAndGuards);
 
     std::cout << "\n结果: " << g_passed << "/" << (g_passed + g_failed) << " 通过\n";
     return g_failed == 0 ? 0 : 1;
