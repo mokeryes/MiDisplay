@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <optional>
 #include <string>
@@ -218,6 +219,27 @@ public:
         out_.append(std::to_string(value));
     }
 
+    void FixedPermille(uint32_t permille0To1000)
+    {
+        BeforeValue();
+        uint32_t const clamped = (std::min)(permille0To1000, 1000u);
+        char buf[16];
+        int const n = std::snprintf(
+            buf,
+            sizeof(buf),
+            "%u.%03u",
+            static_cast<unsigned>(clamped / 1000u),
+            static_cast<unsigned>(clamped % 1000u));
+        if (n > 0)
+        {
+            out_.append(buf, static_cast<size_t>(n));
+        }
+        else
+        {
+            out_.append("0.000");
+        }
+    }
+
     void KeyString(std::string_view key, std::string_view value)
     {
         Key(key);
@@ -240,6 +262,12 @@ public:
     {
         Key(key);
         Uint(value);
+    }
+
+    void KeyFixedPermille(std::string_view key, uint32_t permille0To1000)
+    {
+        Key(key);
+        FixedPermille(permille0To1000);
     }
 
     void KeyNull(std::string_view key)

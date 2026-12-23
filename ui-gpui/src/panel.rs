@@ -1306,16 +1306,50 @@ impl Kit {
         }
         let mut live = self.card().p(ui(14.)).gap(ui(5.));
         if mic == 1 {
-            let bits = m.routes[1][ep];
+            let active_ep = m.routes[1]
+                .iter()
+                .enumerate()
+                .take(names.len())
+                .find(|(_, b)| **b != 0)
+                .map_or(ep, |(i, _)| i);
+            let bits = m.routes[1][active_ep];
+            let mic_muted = m.cut(active_ep + 2);
+            let mic_hint = mix
+                .as_ref()
+                .map(|a| a.mic_hint.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| m.mic_hint());
+            let mic_level = if bits != 0 && !mic_muted {
+                m.mic_level.get()
+            } else {
+                0.0
+            };
             live = live
+                .relative()
+                .overflow_hidden()
+                .when(bits != 0 && !mic_muted && mic_level > 0.002, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left_0()
+                            .w(relative(mic_level.clamp(0.0, 1.0)))
+                            .bg(self.ink.opacity(if self.m.dark { 0.10 } else { 0.06 }))
+                            .border_r_1()
+                            .border_color(self.ink.opacity(if self.m.dark { 0.18 } else { 0.12 })),
+                    )
+                })
                 .child(
                     row()
+                        .relative()
                         .justify_between()
                         .child(bold("麦克风分发", 13.))
                         .child(txt(
                             if bits == 0 {
                                 "未分发"
-                            } else if m.cut(ep + 2) {
+                            } else if mic_muted {
                                 "已静音"
                             } else {
                                 "正在分发"
@@ -1325,16 +1359,17 @@ impl Kit {
                 )
                 .child(
                     row()
+                        .relative()
                         .gap(ui(4.))
                         .child(
                             row()
                                 .flex_1()
                                 .min_w_0()
                                 .gap(ui(4.))
-                                .child(txt(names[ep].to_owned(), 12.).min_w_0().truncate())
-                                .when(!hint_at(ep).is_empty(), |r| {
+                                .child(txt(names[active_ep].to_owned(), 12.).min_w_0().truncate())
+                                .when(!hint_at(active_ep).is_empty(), |r| {
                                     r.child(
-                                        txt(format!("· {}", hint_at(ep)), 11.)
+                                        txt(format!("· {}", hint_at(active_ep)), 11.)
                                             .text_color(self.sub)
                                             .flex_none()
                                             .max_w(ui(108.))
@@ -1348,6 +1383,14 @@ impl Kit {
                                 .map(|h| self.logo(h, 19.)),
                         ),
                 )
+                .when(!mic_hint.is_empty(), |d| {
+                    d.child(
+                        txt(mic_hint, 11.)
+                            .relative()
+                            .whitespace_normal()
+                            .text_color(self.sub),
+                    )
+                })
         } else {
             live = live.child(row().justify_between().child(bold("实时输出", 13.)).when(
                 mix.as_ref().map_or_else(
@@ -1422,6 +1465,20 @@ impl Kit {
             }
             if m.routes[0] == [0; 30] {
                 live = live.child(txt("暂无连接", 12.))
+            }
+            let sync_hint = mix
+                .as_ref()
+                .and_then(|a| a.sync.as_ref())
+                .map(|s| s.hint.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| m.sync_hint());
+            if !sync_hint.is_empty() {
+                live = live.child(
+                    txt(sync_hint, 11.)
+                        .whitespace_normal()
+                        .text_color(self.sub),
+                );
             }
         }
         col().gap(ui(10.)).child(top).child(body).child(live)

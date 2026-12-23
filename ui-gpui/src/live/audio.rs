@@ -1,5 +1,32 @@
 use super::*;
 use model::{Action::*, Model};
+
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(transparent)]
+pub struct UnitLevel(pub f32);
+
+impl UnitLevel {
+    pub fn get(self) -> f32 {
+        if self.0.is_finite() {
+            self.0.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn permille(self) -> u16 {
+        (self.get() * 1000.0).round() as u16
+    }
+}
+
+impl PartialEq for UnitLevel {
+    fn eq(&self, other: &Self) -> bool {
+        self.permille() == other.permille()
+    }
+}
+
+impl Eq for UnitLevel {}
+
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub(crate) struct Track {
     pub id: u32,
@@ -23,6 +50,8 @@ pub(crate) struct AudioSyncTelemetry {
     pub clock_offset_us: i64,   // 对端 - 本机时钟偏移 (us)
     pub sync_error_us: i32,     // worst_audio_sync_err_us / RenderResult.sync_error_us
     pub calibration: String,    // "idle" | "running" | "ok:+12.4ms" | "failed"
+    #[serde(default)]
+    pub hint: String,
 }
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub(crate) struct Mixer {
@@ -39,6 +68,10 @@ pub(crate) struct Mixer {
     pub master: Track,
     #[serde(default)]
     pub sync: Option<AudioSyncTelemetry>,
+    #[serde(default, rename = "micLevel")]
+    pub mic_level: UnitLevel,
+    #[serde(default, rename = "micHint")]
+    pub mic_hint: String,
 }
 pub(crate) fn mixer() -> Option<Mixer> {
     with(|s| s.snapshot.audio.clone()).flatten()
@@ -114,8 +147,16 @@ impl Mixer {
         } else if m.endpoint >= list.len() {
             m.endpoint = 0;
         }
+        let has_active_unmuted_mic = self.inputs.iter().any(|t| t.bits != 0 && !t.muted);
+        m.mic_level = if has_active_unmuted_mic {
+            UnitLevel(self.mic_level.get())
+        } else {
+            UnitLevel(0.0)
+        };
+        m.set_mic_hint(&self.mic_hint);
+        m.set_sync_hint(self.sync.as_ref().map_or("", |sync| sync.hint.as_str()));
         m.first = m.first.min(max_first);
-        if let Some((i, _, _)) = m.gain_drag
+        if let Some((i, _, _, _)) = m.gain_drag
             && self.track(m, i).map(|t| t.id) != m.drag_track
         {
             m.gain_drag = None;
@@ -149,7 +190,8 @@ impl Mixer {
                 m.drag_track = None;
                 let clicked = matches!(
                     old.gain_drag,
-                    Some((di, start, _)) if di == i && (start - x).abs() < 3
+                    Some((di, start, _, dragging))
+                        if di == i && !dragging && (x - start).abs() < model::GAIN_DRAG_DEADZONE_PX
                 );
                 if !clicked {
                     return None;
@@ -193,20 +235,25 @@ impl Mixer {
                 .then(|| self.track(m, i).map(|t| Op::Setting(t.id, "audio.mute", 0)))
                 .flatten(),
             AdjustGain(i, _) => volume(i),
-            DragGain(_) => volume(m.gain_drag?.0),
+            DragGain(_) => {
+                let (i, _, _, dragging) = m.gain_drag?;
+                dragging.then(|| volume(i)).flatten()
+            }
             Gain(_) => volume(m.endpoint + 2),
             Module(1) => Some(Op::Setting(0, "audio.show", u32::from(m.enabled(1)))),
             _ => None,
         }
     }
 }
-fn should_rollback_on_none(a: Action, old: &Model) -> bool {
+fn should_rollback_on_none(a: Action, old: &Model, m: &Model) -> bool {
     match a {
-        Route(..) | ToggleGain(_) | AdjustGain(..) | Gain(_) | DragGain(_) => true,
+        Route(..) | ToggleGain(_) | AdjustGain(..) | Gain(_) => true,
+        DragGain(_) => matches!(m.gain_drag, Some((_, _, _, true))),
         ReleaseGain(i, x) => {
             let clicked = matches!(
                 old.gain_drag,
-                Some((di, start, _)) if di == i && (start - x).abs() < 3
+                Some((di, start, _, dragging))
+                    if di == i && !dragging && (x - start).abs() < model::GAIN_DRAG_DEADZONE_PX
             );
             clicked && ((i < 2 && old.dial) || (i >= 2 && old.mic == 1))
         }
@@ -221,7 +268,7 @@ pub(crate) fn update(a: Action, old: &Model, m: &mut Model) -> Option<Op> {
             return None;
         }
         let op = mix.event(a, old, m);
-        if op.is_none() && should_rollback_on_none(a, old) {
+        if op.is_none() && should_rollback_on_none(a, old, m) {
             mix.restore(m, s)
         }
         op
@@ -231,7 +278,7 @@ pub(crate) fn update(a: Action, old: &Model, m: &mut Model) -> Option<Op> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, AudioSyncTelemetry, Mixer, Model, Op, State, Track};
+    use super::{Action, AudioSyncTelemetry, Mixer, Model, Op, State, Track, UnitLevel};
     fn track(id: u32) -> Track {
         Track {
             id,
@@ -259,6 +306,8 @@ mod tests {
             bridge: String::new(),
             master: track(0),
             sync: None,
+            mic_level: UnitLevel::default(),
+            mic_hint: String::new(),
         }
     }
     #[test]
@@ -312,6 +361,8 @@ mod tests {
                 bridge: String::new(),
                 master: track(0),
                 sync: None,
+                mic_level: UnitLevel::default(),
+                mic_hint: String::new(),
             };
             mix.outputs[0].active = true;
             let mut m = Model::default();
@@ -388,6 +439,7 @@ mod tests {
                 clock_offset_us: -12_400,
                 sync_error_us: 350,
                 calibration: "ok:+12.4ms".into(),
+                hint: String::new(),
             })
         );
     }
@@ -427,6 +479,8 @@ mod tests {
             bridge: String::new(),
             master: track(0),
             sync: None,
+            mic_level: UnitLevel::default(),
+            mic_hint: String::new(),
         };
         let mut m = Model::default();
         mix.restore(&mut m, &State::default());
@@ -453,6 +507,8 @@ mod tests {
             bridge: String::new(),
             master: track(0),
             sync: None,
+            mic_level: UnitLevel::default(),
+            mic_hint: String::new(),
         };
         mix.outputs[0].active = true;
         mix.inputs[0].active = true;
@@ -526,6 +582,8 @@ mod tests {
             bridge: String::new(),
             master: track(0),
             sync: None,
+            mic_level: UnitLevel::default(),
+            mic_hint: String::new(),
         };
         set_live_mixer(mix);
 
@@ -591,6 +649,8 @@ mod tests {
             bridge: String::new(),
             master: track(0),
             sync: None,
+            mic_level: UnitLevel::default(),
+            mic_hint: String::new(),
         };
         set_live_mixer(mix);
 
@@ -607,5 +667,198 @@ mod tests {
         assert_eq!(m.gains[0][0], 40);
 
         clear_live();
+    }
+
+    #[test]
+    fn test_gain_drag_5px_deadzone_preserves_click_mute() {
+        let mut mic0 = track(20);
+        mic0.volume = 60;
+        mic0.active = true;
+        let mix = Mixer {
+            hosts: [Some(track(1)), Some(track(2))],
+            outputs: vec![track(10)],
+            inputs: vec![mic0, track(21)],
+            dial: false,
+            visible: true,
+            aec: false,
+            processing: false,
+            keys: false,
+            tap: false,
+            bridge: String::new(),
+            master: track(0),
+            sync: None,
+            mic_level: UnitLevel::default(),
+            mic_hint: String::new(),
+        };
+        set_live_mixer(mix);
+
+        let mut m = Model {
+            mic: 1,
+            ..Default::default()
+        };
+        assert_eq!(super::update(Action::Device(Op::Sync), &m.clone(), &mut m), None);
+        assert_eq!(m.raw(2), 60);
+        assert!(!m.cut(2));
+
+        let step = |m: &mut Model, a: Action| -> Option<Op> {
+            let old = *m;
+            m.apply(a);
+            super::update(a, &old, m)
+        };
+
+        // Press and jitter +4px / -4px: stays inside 5px deadzone, 0 volume changes, 0 ops.
+        assert_eq!(step(&mut m, Action::BeginGain(2, 100)), None);
+        assert_eq!(step(&mut m, Action::DragGain(104)), None);
+        assert_eq!(m.raw(2), 60);
+        assert_eq!(step(&mut m, Action::DragGain(96)), None);
+        assert_eq!(m.raw(2), 60);
+        // Release within +-4px triggers pure click -> ToggleGain -> audio.mute.
+        assert_eq!(
+            step(&mut m, Action::ReleaseGain(2, 104)),
+            Some(Op::Setting(20, "audio.mute", 0))
+        );
+        assert!(m.cut(2));
+        assert_eq!(m.raw(2), 60);
+
+        // Press and move >= 5px enters drag, updates volume, emits audio.volume; release does NOT toggle mute.
+        assert_eq!(step(&mut m, Action::BeginGain(2, 100)), None);
+        assert_eq!(
+            step(&mut m, Action::DragGain(105)),
+            Some(Op::Setting(20, "audio.volume", 65))
+        );
+        assert_eq!(m.raw(2), 65);
+        assert!(!m.cut(2));
+        // Even if dragged back to start_x before release, dragging=true suppresses click mute.
+        assert_eq!(
+            step(&mut m, Action::DragGain(100)),
+            Some(Op::Setting(20, "audio.volume", 60))
+        );
+        assert_eq!(step(&mut m, Action::ReleaseGain(2, 100)), None);
+        assert!(!m.cut(2));
+
+        clear_live();
+    }
+
+    #[test]
+    fn test_dial_mic_switch_preserves_active_routes_and_knob_center_toggles_mute() {
+        let mut mic0 = track(20);
+        mic0.active = true;
+        mic0.bits = 2; // Mac receiving mic0
+        mic0.volume = 70;
+        let mut mic1 = track(21);
+        mic1.volume = 55;
+        let mix = Mixer {
+            hosts: [Some(track(1)), Some(track(2))],
+            outputs: vec![track(10), track(11)],
+            inputs: vec![mic0, mic1],
+            dial: true,
+            visible: true,
+            aec: false,
+            processing: false,
+            keys: false,
+            tap: false,
+            bridge: String::new(),
+            master: track(0),
+            sync: None,
+            mic_level: UnitLevel(0.45),
+            mic_hint: String::new(),
+        };
+        set_live_mixer(mix);
+
+        let mut m = Model {
+            mic: 1,
+            dial: true,
+            ..Default::default()
+        };
+        assert_eq!(super::update(Action::Device(Op::Sync), &m.clone(), &mut m), None);
+        assert_eq!(m.routes[1][0], 2);
+        assert_eq!(m.endpoint, 0);
+
+        let step = |m: &mut Model, a: Action| -> Option<Op> {
+            let old = *m;
+            m.apply(a);
+            super::update(a, &old, m)
+        };
+
+        // Switching Dial tab to mic1 preserves mic0's active route and sends audio.focus(21).
+        assert_eq!(
+            step(&mut m, Action::Endpoint(1)),
+            Some(Op::Setting(21, "audio.focus", 0))
+        );
+        assert_eq!(m.endpoint, 1);
+        assert_eq!(m.routes[1][0], 2);
+
+        // ToggleGain(2 + i) when mic == 1 targets inputs[i], NOT outputs[i].
+        assert_eq!(
+            step(&mut m, Action::ToggleGain(2 + 1)),
+            Some(Op::Setting(21, "audio.mute", 0))
+        );
+        assert!(m.cut(3));
+        assert_eq!(
+            step(&mut m, Action::ToggleGain(2 + 0)),
+            Some(Op::Setting(20, "audio.mute", 0))
+        );
+        assert!(m.cut(2));
+
+        // Knob center circle hit (< 16px without ring drag) toggles mute; ring drag or outer release does not.
+        assert!(crate::kit::dial_center_click_toggles_mute(true, false, 0.0, 0.0));
+        assert!(crate::kit::dial_center_click_toggles_mute(true, false, 11.0, 11.0));
+        assert!(!crate::kit::dial_center_click_toggles_mute(true, true, 0.0, 0.0));
+        assert!(!crate::kit::dial_center_click_toggles_mute(false, false, 0.0, 0.0));
+        assert!(!crate::kit::dial_center_click_toggles_mute(true, false, 16.0, 0.0));
+
+        clear_live();
+    }
+
+    #[test]
+    fn test_unit_level_eq_and_audio_json_defaults() {
+        // Non-finite and out-of-range clamping.
+        assert_eq!(UnitLevel(f32::NAN).get(), 0.0);
+        assert_eq!(UnitLevel(f32::INFINITY).get(), 0.0);
+        assert_eq!(UnitLevel(f32::NEG_INFINITY).get(), 0.0);
+        assert_eq!(UnitLevel(-0.25).get(), 0.0);
+        assert_eq!(UnitLevel(1.75).get(), 1.0);
+        assert_eq!(UnitLevel(0.642).permille(), 642);
+        // 0.1% Eq stability (including NaN == 0.0).
+        assert_eq!(UnitLevel(f32::NAN), UnitLevel(0.0));
+        assert_eq!(UnitLevel(0.4564), UnitLevel(0.4561));
+        assert_ne!(UnitLevel(0.456), UnitLevel(0.457));
+
+        // Legacy JSON missing micLevel / micHint / sync.hint defaults cleanly to 0.0 / "".
+        let legacy: Mixer = serde_json::from_str(
+            r#"{"hosts":[null,null],"outputs":[],"inputs":[],"dial":false,"visible":true,"aec":false,"processing":false,"keys":false,"tap":false,"bridge":"","master":{"id":0,"name":"主音量","icon":"speaker","volume":50,"muted":false,"bits":0,"active":false,"effective":[],"hint":""},"sync":{"backend":"rustSyncV3","mode":"sync","codec":"opus","secure":true,"clockSynced":true,"clockOffsetUs":0,"syncErrorUs":0,"calibration":"idle"}}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.mic_level, UnitLevel(0.0));
+        assert!(legacy.mic_hint.is_empty());
+        assert!(legacy.sync.as_ref().unwrap().hint.is_empty());
+
+        // Extended JSON parses micLevel / micHint / sync.hint and restore suppresses level when unrouted or muted.
+        let extended: Mixer = serde_json::from_str(
+            r#"{"hosts":[null,{"id":1,"name":"Mac","icon":"mac","volume":80,"muted":false,"bits":0,"active":false,"effective":[],"hint":""}],"outputs":[],"inputs":[{"id":20,"name":"USB Mic","icon":"mic","volume":75,"muted":false,"bits":2,"active":true,"effective":[],"hint":"Win"}],"dial":false,"visible":true,"aec":false,"processing":false,"keys":false,"tap":false,"bridge":"","master":{"id":0,"name":"主音量","icon":"speaker","volume":50,"muted":false,"bits":0,"active":false,"effective":[],"hint":""},"micLevel":0.642,"micHint":"需安装 BlackHole 虚拟声卡","sync":{"backend":"rustSyncV3","mode":"sync","codec":"opus","secure":true,"clockSynced":true,"clockOffsetUs":0,"syncErrorUs":0,"calibration":"idle","hint":"多设备含默认输出需虚拟声卡对齐"}}"#,
+        )
+        .unwrap();
+        assert_eq!(extended.mic_level.permille(), 642);
+        assert_eq!(extended.mic_hint, "需安装 BlackHole 虚拟声卡");
+        assert_eq!(
+            extended.sync.as_ref().unwrap().hint,
+            "多设备含默认输出需虚拟声卡对齐"
+        );
+
+        let mut m = Model::default();
+        extended.restore(&mut m, &State::default());
+        assert_eq!(m.mic_level.permille(), 642);
+        assert_eq!(m.mic_hint(), "需安装 BlackHole 虚拟声卡");
+        assert_eq!(m.sync_hint(), "多设备含默认输出需虚拟声卡对齐");
+
+        let mut muted_mix = extended.clone();
+        muted_mix.inputs[0].muted = true;
+        muted_mix.restore(&mut m, &State::default());
+        assert_eq!(m.mic_level.permille(), 0);
+
+        let mut unrouted_mix = extended;
+        unrouted_mix.inputs[0].bits = 0;
+        unrouted_mix.restore(&mut m, &State::default());
+        assert_eq!(m.mic_level.permille(), 0);
     }
 }
