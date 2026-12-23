@@ -18,6 +18,14 @@ pub(crate) struct TopoPort {
     pub can_activate: bool,
 }
 
+fn default_switch_kind() -> String {
+    "none".to_owned()
+}
+
+fn default_remote_light() -> i32 {
+    -1
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub(crate) struct TopoMonitor {
     pub id: u32,
@@ -58,8 +66,41 @@ pub(crate) struct TopoMonitor {
     pub(crate) offline: bool,
     #[serde(default, rename = "activeOnLocal")]
     pub(crate) active_on_local: bool,
+    #[serde(rename = "hardwareSwitchKind", default = "default_switch_kind")]
+    pub(crate) hardware_switch_kind: String,
+    #[serde(rename = "needsSmartPairing", default)]
+    pub(crate) needs_smart_pairing: bool,
+    #[serde(rename = "remoteLight", default = "default_remote_light")]
+    pub(crate) remote_light: i32,
     #[serde(default)]
     pub ports: Vec<TopoPort>,
+}
+
+impl TopoMonitor {
+    pub(crate) fn has_hardware_switch(&self) -> bool {
+        !self.hardware_switch_kind.is_empty() && self.hardware_switch_kind != "none"
+    }
+}
+
+pub(crate) const PORT_LABEL_PRESETS: [(u32, &str); 6] = [
+    (4, "改标为 HDMI 1"),
+    (5, "改标为 HDMI 2"),
+    (6, "改标为 DP 1"),
+    (7, "改标为 DP 2"),
+    (3, "改标为 USB-C"),
+    (0, "自定义标签…"),
+];
+
+pub(crate) fn port_quick_activate_mode(mon: &TopoMonitor) -> u32 {
+    if mon.has_hardware_switch() { 1 } else { 2 }
+}
+
+pub(crate) fn port_activate_menu_entries(mon: &TopoMonitor) -> &'static [(&'static str, u32)] {
+    if mon.has_hardware_switch() {
+        &[("切换信号至此接口", 1), ("仅标记为当前显示", 2)]
+    } else {
+        &[("标记为当前显示（仅校正归属）", 2)]
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -137,6 +178,9 @@ pub(crate) fn preview_topology() -> Topology {
                 off: false,
                 offline: false,
                 active_on_local: !cfg!(target_os = "windows"),
+                hardware_switch_kind: "none".to_owned(),
+                needs_smart_pairing: false,
+                remote_light: -1,
                 ports: vec![TopoPort {
                     id: 101,
                     label: "DP".to_owned(),
@@ -169,6 +213,9 @@ pub(crate) fn preview_topology() -> Topology {
                 off: false,
                 offline: false,
                 active_on_local: cfg!(target_os = "windows"),
+                hardware_switch_kind: "none".to_owned(),
+                needs_smart_pairing: false,
+                remote_light: -1,
                 ports: vec![TopoPort {
                     id: 102,
                     label: "HDMI 1".to_owned(),
@@ -201,6 +248,9 @@ pub(crate) fn preview_topology() -> Topology {
                 off: false,
                 offline: false,
                 active_on_local: !cfg!(target_os = "windows"),
+                hardware_switch_kind: "smart".to_owned(),
+                needs_smart_pairing: false,
+                remote_light: -1,
                 ports: vec![
                     TopoPort {
                         id: 103,
@@ -245,6 +295,9 @@ pub(crate) fn preview_topology() -> Topology {
                 off: false,
                 offline: false,
                 active_on_local: !cfg!(target_os = "windows"),
+                hardware_switch_kind: "none".to_owned(),
+                needs_smart_pairing: false,
+                remote_light: -1,
                 ports: vec![TopoPort {
                     id: 105,
                     label: "内置".to_owned(),
@@ -1143,6 +1196,7 @@ impl Kit {
         let unwired = port.host < 0;
         let can_quick_activate =
             !unwired && (!port.active || mon.needs_active_choice) && port.can_activate;
+        let quick_activate_mode = port_quick_activate_mode(mon);
 
         base.id(("topo-port", port_id as usize))
             .focusable()
@@ -1157,7 +1211,12 @@ impl Kit {
             .on_click(move |e, window, cx| {
                 cx.stop_propagation();
                 if can_quick_activate {
-                    dispatch(topo_action(is_live, port_id, "layout.topo.activate", 1));
+                    dispatch(topo_action(
+                        is_live,
+                        port_id,
+                        "layout.topo.activate",
+                        quick_activate_mode,
+                    ));
                 } else {
                     let (x, y) = menu_pos(e.position(), window);
                     dispatch(Action::TopoMenu(Some(TopoMenu::Port(port_id, x, y))));
@@ -1241,15 +1300,17 @@ pub(crate) fn menu_overlay(k: &Kit, window: &Window) -> Option<Stateful<Div>> {
             }
             let mut items = Vec::new();
             if (!port.active || mon.needs_active_choice) && port.host >= 0 && port.can_activate {
-                items.push(
-                    menu_row(
-                        k,
-                        &format!("tp-act-{port_id}"),
-                        "设为当前显示",
-                        topo_action(is_live, port_id, "layout.topo.activate", 1),
-                    )
-                    .into_any_element(),
-                );
+                for &(label, mode) in port_activate_menu_entries(mon) {
+                    items.push(
+                        menu_row(
+                            k,
+                            &format!("tp-act-{port_id}-{mode}"),
+                            label,
+                            topo_action(is_live, port_id, "layout.topo.activate", mode),
+                        )
+                        .into_any_element(),
+                    );
+                }
             }
             if !port.confirmed && port.host >= 0 {
                 let h_name = host_name_for(&live_topo.hosts, port.host).unwrap_or("当前电脑");
@@ -1279,12 +1340,7 @@ pub(crate) fn menu_overlay(k: &Kit, window: &Window) -> Option<Stateful<Div>> {
             if !items.is_empty() {
                 items.push(div().h(ui(1.)).bg(k.line).my(ui(3.)).into_any_element());
             }
-            for (code, label) in [
-                (1u32, "改标为 DP"),
-                (2, "改标为 HDMI"),
-                (3, "改标为 USB-C"),
-                (0, "自定义标签…"),
-            ] {
+            for (code, label) in PORT_LABEL_PRESETS {
                 items.push(
                     menu_row(
                         k,
@@ -1403,6 +1459,9 @@ mod tests {
             off: false,
             offline: false,
             active_on_local: true,
+            hardware_switch_kind: "none".to_owned(),
+            needs_smart_pairing: false,
+            remote_light: -1,
             ports,
         }
     }
@@ -1797,6 +1856,46 @@ mod tests {
         assert!(full.off);
         assert!(!full.offline);
         assert!(full.active_on_local);
+        assert_eq!(omitted.hardware_switch_kind, "none");
+        assert!(!omitted.needs_smart_pairing);
+        assert_eq!(omitted.remote_light, -1);
+
+        let switch_meta: TopoMonitor = serde_json::from_str(
+            r#"{
+                "id": 3,
+                "name": "Redmi 27U",
+                "hardwareSwitchKind": "peerDdc",
+                "needsSmartPairing": true,
+                "remoteLight": 64
+            }"#,
+        )
+        .expect("TopoMonitor with m5 switch/remoteLight fields must deserialize");
+        assert_eq!(switch_meta.hardware_switch_kind, "peerDdc");
+        assert!(switch_meta.has_hardware_switch());
+        assert!(switch_meta.needs_smart_pairing);
+        assert_eq!(switch_meta.remote_light, 64);
+
+        assert_eq!(super::port_quick_activate_mode(&omitted), 2);
+        assert_eq!(
+            super::port_activate_menu_entries(&omitted),
+            &[("标记为当前显示（仅校正归属）", 2)]
+        );
+        assert_eq!(super::port_quick_activate_mode(&switch_meta), 1);
+        assert_eq!(
+            super::port_activate_menu_entries(&switch_meta),
+            &[("切换信号至此接口", 1), ("仅标记为当前显示", 2)]
+        );
+        assert_eq!(
+            super::PORT_LABEL_PRESETS,
+            [
+                (4, "改标为 HDMI 1"),
+                (5, "改标为 HDMI 2"),
+                (6, "改标为 DP 1"),
+                (7, "改标为 DP 2"),
+                (3, "改标为 USB-C"),
+                (0, "自定义标签…"),
+            ]
+        );
     }
 
     #[test]
