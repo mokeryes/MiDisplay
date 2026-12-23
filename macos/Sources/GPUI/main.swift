@@ -952,7 +952,7 @@ func bridge(_ event: UInt32, _ raw: UInt, _ value: UInt32) {
   precondition(Thread.isMainThread)
   if event == 122, value > 0, value <= 8192, let p = UnsafeRawPointer(bitPattern: raw) {
     let data = Data(bytes: p, count: Int(value))
-    DispatchQueue.main.async {
+    MainRunLoopDispatcher.performOnMainRunLoop {
       guard let s = String(data: data, encoding: .utf8), let url = URL(string: s),
         let scheme = url.scheme?.lowercased(), ["midisplay", "monitorswitch"].contains(scheme)
       else { return }
@@ -962,7 +962,7 @@ func bridge(_ event: UInt32, _ raw: UInt, _ value: UInt32) {
   }
   if event == 120, value > 0, value <= maxCommandJsonBytes, let p = UnsafeRawPointer(bitPattern: raw) {
     let payload = Data(bytes: p, count: Int(value))
-    DispatchQueue.main.async { hardware?.accept(payload) }
+    MainRunLoopDispatcher.performOnMainRunLoop { hardware?.accept(payload) }
     return
   }
   if event == 109, let ptr = UnsafePointer<CChar>(bitPattern: raw) {

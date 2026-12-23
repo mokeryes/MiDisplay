@@ -53,6 +53,8 @@ enum SoftKvmWireConstants {
     static let cornerDeadzoneMinSeamLengthPt: Double = 60.0
     /// 重叠共享边两端防误触边角死区内缩（pt）
     static let cornerDeadzoneInsetPt: Double = 12.0
+    /// 自动入池防抢占活跃本地焦点的保护窗时长（ms，与 Windows 端对称一致）
+    static let autoPoolLocalFocusGuardMs: Int64 = 5_000
 }
 
 // MARK: - 0x30 KvmCrossEnter (Control JSON, v2 对称扩展可选字段)
@@ -2875,6 +2877,95 @@ struct KeyUpSweepTracker: Equatable, Sendable {
     }
 }
 
+// MARK: - 传输层 0x32 保活追踪器与主线程卡顿恢复守卫（免疫主队列短阻塞与排队乱序）
+
+/// 供 PeerLink Control 读线程零阻塞写入、MainActor 定时器读取的传输层 `0x32` 保活追踪器。
+public final class SoftKvmTransportKeepaliveTracker: @unchecked Sendable {
+    public static let defaultTimeoutMs: Int64 = SoftKvmWireConstants.watchdogTimeoutMs
+
+    private let lock = NSLock()
+    private var lastSessionId: UInt32 = 0
+    private var lastRecvMonoMs: Int64 = 0
+
+    public init() {}
+
+    /// 校验原始 `0x32 KvmInputBatch` 帧头与长度合法性，通过后以单调时间记录最新活跃会话并返回 `sessionId`。
+    @discardableResult
+    public func recordValidRawBatchPayload(_ payload: Data, monoMs: Int64) -> UInt32? {
+        let maxPayloadSize = 28 + 16 * SoftKvmWireConstants.maxBatchEvents
+        guard payload.count >= KvmInputBatchCodec.headerSize,
+              payload.count <= maxPayloadSize else {
+            return nil
+        }
+        let base = payload.startIndex
+        let sessionId = (UInt32(payload[base]) << 24)
+            | (UInt32(payload[base + 1]) << 16)
+            | (UInt32(payload[base + 2]) << 8)
+            | UInt32(payload[base + 3])
+        let eventCount = (UInt16(payload[base + 4]) << 8)
+            | UInt16(payload[base + 5])
+        guard sessionId != 0,
+              Int(eventCount) <= SoftKvmWireConstants.maxBatchEvents,
+              payload.count >= KvmInputBatchCodec.headerSize + Int(eventCount) * KvmInputBatchCodec.recordSize else {
+            return nil
+        }
+        record(sessionId: sessionId, monoMs: monoMs)
+        return sessionId
+    }
+
+    public func record(sessionId: UInt32, monoMs: Int64) {
+        guard sessionId != 0 else { return }
+        lock.lock()
+        lastSessionId = sessionId
+        lastRecvMonoMs = monoMs
+        lock.unlock()
+    }
+
+    public func hasFreshActivity(
+        forSessionId sessionId: UInt32,
+        nowMonoMs: Int64,
+        timeoutMs: Int64 = SoftKvmTransportKeepaliveTracker.defaultTimeoutMs
+    ) -> Bool {
+        guard sessionId != 0 else { return false }
+        lock.lock()
+        let sid = lastSessionId
+        let recvMs = lastRecvMonoMs
+        lock.unlock()
+        return sid == sessionId
+            && recvMs > 0
+            && nowMonoMs >= recvMs
+            && (nowMonoMs - recvMs) <= timeoutMs
+    }
+
+    public func reset() {
+        lock.lock()
+        lastSessionId = 0
+        lastRecvMonoMs = 0
+        lock.unlock()
+    }
+}
+
+/// 监测 50ms 快速看门狗心跳是否刚从 `> 500ms` 的主线程阻塞中恢复，避免已排队 `0x32` 尚未处理就被误杀。
+public struct SoftKvmHeartbeatStallGuard: Sendable {
+    public static let stallThresholdMs: Int64 = 500
+    private var lastFastTickMonoMs: Int64 = 0
+
+    public init() {}
+
+    /// 切换心跳定时器周期或退出快速看门狗态时重置，避免将空闲 2000ms 心跳周期或首帧误判为卡顿。
+    public mutating func reset(nowMonoMs: Int64 = 0) {
+        lastFastTickMonoMs = nowMonoMs
+    }
+
+    public mutating func observeFastWatchdogTick(nowMonoMs: Int64) -> Bool {
+        let stalled = lastFastTickMonoMs > 0
+            && nowMonoMs > lastFastTickMonoMs
+            && (nowMonoMs - lastFastTickMonoMs) > Self.stallThresholdMs
+        lastFastTickMonoMs = nowMonoMs
+        return stalled
+    }
+}
+
 // MARK: - 对端活跃屏幕与 PortHostSync 拓扑门禁（防止光标穿越到无活跃屏幕的“黑洞”）
 
 enum SoftKvmTopologyBlockReason: Equatable, Sendable {
@@ -3733,6 +3824,10 @@ struct SoftKvmContext: Equatable, Sendable {
     let peerIndependentActiveDisplayCount: Int?
     /// 校准/免快捷键自由跨屏模式是否激活（默认 false 确保向后兼容）
     var isCalibrationFreeCrossActive: Bool = false
+    /// 本机是否处于锁屏/休眠/会话非活跃态（默认 false 确保向后兼容）
+    var isScreenLockedOrSessionInactive: Bool = false
+    /// 本机是否处于 macOS `IsSecureEventInputEnabled()` 安全输入态（默认 false 确保向后兼容）
+    var isSecureEventInputEnabled: Bool = false
     let localOs: String
     let peerOs: String?
 
@@ -3768,6 +3863,8 @@ struct SoftKvmContext: Equatable, Sendable {
         portHostAllSharedDisplaysOnLocal: Bool = false,
         peerIndependentActiveDisplayCount: Int? = nil,
         isCalibrationFreeCrossActive: Bool = false,
+        isScreenLockedOrSessionInactive: Bool = false,
+        isSecureEventInputEnabled: Bool = false,
         localOs: String? = nil,
         peerOs: String? = nil
     ) {
@@ -3785,6 +3882,8 @@ struct SoftKvmContext: Equatable, Sendable {
         self.portHostAllSharedDisplaysOnLocal = portHostAllSharedDisplaysOnLocal
         self.peerIndependentActiveDisplayCount = peerIndependentActiveDisplayCount
         self.isCalibrationFreeCrossActive = isCalibrationFreeCrossActive
+        self.isScreenLockedOrSessionInactive = isScreenLockedOrSessionInactive
+        self.isSecureEventInputEnabled = isSecureEventInputEnabled
         self.localOs = PeerWireConstants.normalizeOsTag(localOs ?? localTopology?.os) ?? "macos"
         self.peerOs = PeerWireConstants.normalizeOsTag(peerOs)
     }
@@ -3926,8 +4025,23 @@ struct SoftKvmStateMachine: Sendable {
     private(set) var lastEmergencyReclaimAtMs: Int64?
     /// 是否已武装远端输入看门狗（由入站 `0x30` 或远端按下键触发，防止断网粘键）
     private(set) var remoteSessionWatchdogArmed: Bool = false
+    /// 主线程从长阻塞中恢复时给予的看门狗宽限截止时间（ms），避免已排队 `0x32` 尚未处理即误杀
+    private var watchdogGraceUntilMs: Int64 = 0
+    /// 最近一次观测到本机真实物理键鼠输入的时间戳（ms）
+    private(set) var lastLocalPhysicalInputMs: Int64 = 0
+    /// 从 `.pooledLocalFocus` 因内部自愈原因退回 `.locked` 后的本地焦点保护截止时间（ms）
+    private(set) var recentLocalFocusGuardUntilMs: Int64 = 0
+    /// 当前 `.locked` 周期内是否已消费过单次 `auto_pool_keep_focus` 反推，确保数学 0 乒乓
+    private var autoPoolKeepFocusUsedInCurrentLockedEpoch: Bool = false
     private(set) var tripleEscape = TripleEscapeDetector()
     private(set) var controlledSweepTracker = KeyUpSweepTracker()
+
+    /// 记录本机真实物理输入时间，供 `.locked` 态下拦截对端 `auto_pool` 无故抢焦点使用。
+    mutating func recordLocalPhysicalInput(nowMs: Int64) {
+        if nowMs > lastLocalPhysicalInputMs {
+            lastLocalPhysicalInputMs = nowMs
+        }
+    }
 
     /// 当前活跃会话围栏 ID（优先取账本 `ledger.sessionId`，回退 `state.activeSessionId`）
     var activeSessionId: UInt32? {
@@ -4183,6 +4297,9 @@ struct SoftKvmStateMachine: Sendable {
                 isRemoteCrossingActive = false
                 isCrossingArmedOnRemote = false
                 remoteSessionWatchdogArmed = false
+                watchdogGraceUntilMs = 0
+                autoPoolKeepFocusUsedInCurrentLockedEpoch = false
+                recentLocalFocusGuardUntilMs = 0
                 prevCursorPoint = nil
                 entryBounceGuard = nil
                 resetLocalDragSeamHysteresis()
@@ -4235,6 +4352,8 @@ struct SoftKvmStateMachine: Sendable {
             lastCrossingSyncEpochMs = epochMs
             lastKnownPeerIsHomogeneousOs = context.isHomogeneousOsPeer
             remoteSessionWatchdogArmed = false
+            watchdogGraceUntilMs = 0
+            recentLocalFocusGuardUntilMs = 0
             state = .pooledLocalFocus
             prevCursorPoint = cursor
             entryBounceGuard = nil
@@ -4281,6 +4400,9 @@ struct SoftKvmStateMachine: Sendable {
             isCrossingArmedOnRemote = false
             lastCrossingSyncEpochMs = epochMs
             remoteSessionWatchdogArmed = false
+            watchdogGraceUntilMs = 0
+            autoPoolKeepFocusUsedInCurrentLockedEpoch = false
+            recentLocalFocusGuardUntilMs = 0
             prevCursorPoint = nil
             entryBounceGuard = nil
             resetLocalDragSeamHysteresis()
@@ -4367,6 +4489,8 @@ struct SoftKvmStateMachine: Sendable {
         lastCrossingSyncEpochMs = epochMs
         lastKnownPeerIsHomogeneousOs = context.isHomogeneousOsPeer
         remoteSessionWatchdogArmed = false
+        watchdogGraceUntilMs = 0
+        recentLocalFocusGuardUntilMs = 0
         state = .pooledLocalFocus
         prevCursorPoint = cursor
         entryBounceGuard = nil
@@ -4490,6 +4614,9 @@ struct SoftKvmStateMachine: Sendable {
                 resetLocalDragSeamHysteresis()
                 if state != .locked && ledger.poolMode == .locked {
                     state = .locked
+                    watchdogGraceUntilMs = 0
+                    autoPoolKeepFocusUsedInCurrentLockedEpoch = false
+                    recentLocalFocusGuardUntilMs = 0
                     clearOutboundCrossGlareToken()
                     return [.updateOverlay(.hidden)]
                 }
@@ -4507,6 +4634,9 @@ struct SoftKvmStateMachine: Sendable {
                 resetLocalDragSeamHysteresis()
                 if state != .locked {
                     state = .locked
+                    watchdogGraceUntilMs = 0
+                    autoPoolKeepFocusUsedInCurrentLockedEpoch = false
+                    recentLocalFocusGuardUntilMs = 0
                     clearOutboundCrossGlareToken()
                     return [.updateOverlay(.hidden)]
                 }
@@ -4520,6 +4650,9 @@ struct SoftKvmStateMachine: Sendable {
                 resetLocalDragSeamHysteresis()
                 if state != .locked {
                     state = .locked
+                    watchdogGraceUntilMs = 0
+                    autoPoolKeepFocusUsedInCurrentLockedEpoch = false
+                    recentLocalFocusGuardUntilMs = 0
                     clearOutboundCrossGlareToken()
                     return [.updateOverlay(.hidden)]
                 }
@@ -4563,6 +4696,9 @@ struct SoftKvmStateMachine: Sendable {
         isSignificant: Bool,
         nowMs: Int64
     ) -> [SoftKvmEffect] {
+        if isSignificant {
+            recordLocalPhysicalInput(nowMs: nowMs)
+        }
         guard isSignificant,
               case .controlledByPeer = state,
               !controlledSweepTracker.hasPressedInputs,
@@ -4586,6 +4722,7 @@ struct SoftKvmStateMachine: Sendable {
         heldButtonsMask: UInt8? = nil,
         preserveLeftButtonInSweep: Bool = false
     ) -> [SoftKvmEffect] {
+        recordLocalPhysicalInput(nowMs: nowMs)
         if !isLocalDragging && wasLocalDragging {
             dragSeamHysteresis.reset()
         }
@@ -4608,6 +4745,9 @@ struct SoftKvmStateMachine: Sendable {
                 ledger.poolMode = .locked
                 ledger.activeFocusHostId = ""
                 clearOutboundCrossGlareToken()
+                watchdogGraceUntilMs = 0
+                autoPoolKeepFocusUsedInCurrentLockedEpoch = false
+                recentLocalFocusGuardUntilMs = 0
                 prevCursorPoint = nil
                 entryBounceGuard = nil
                 resetLocalDragSeamHysteresis()
@@ -4682,6 +4822,9 @@ struct SoftKvmStateMachine: Sendable {
             isRemoteCrossingActive = false
             isCrossingArmedOnRemote = false
             remoteSessionWatchdogArmed = false
+            watchdogGraceUntilMs = 0
+            autoPoolKeepFocusUsedInCurrentLockedEpoch = false
+            recentLocalFocusGuardUntilMs = 0
             prevCursorPoint = nil
             entryBounceGuard = nil
             resetLocalDragSeamHysteresis()
@@ -4721,6 +4864,9 @@ struct SoftKvmStateMachine: Sendable {
             isRemoteCrossingActive = false
             isCrossingArmedOnRemote = false
             remoteSessionWatchdogArmed = false
+            watchdogGraceUntilMs = 0
+            autoPoolKeepFocusUsedInCurrentLockedEpoch = false
+            recentLocalFocusGuardUntilMs = 0
             prevCursorPoint = nil
             entryBounceGuard = nil
             resetLocalDragSeamHysteresis()
@@ -4834,6 +4980,7 @@ struct SoftKvmStateMachine: Sendable {
         initiatorOs: String = "macos",
         hasActiveDrag: Bool = false
     ) -> [SoftKvmEffect] {
+        recordLocalPhysicalInput(nowMs: nowMs)
         guard tripleEscape.recordEscapeDown(atMs: nowMs, isRepeat: isRepeat) else {
             return []
         }
@@ -4888,8 +5035,18 @@ struct SoftKvmStateMachine: Sendable {
         isRemoteCrossingActive = false
         isCrossingArmedOnRemote = false
         remoteSessionWatchdogArmed = false
+        watchdogGraceUntilMs = 0
+        autoPoolKeepFocusUsedInCurrentLockedEpoch = false
         if isUserTripleEsc {
             emergencyReclaimPausedAutoPool = true
+            recentLocalFocusGuardUntilMs = 0
+        } else if wasLocalFocus, let nowMs {
+            recentLocalFocusGuardUntilMs = max(
+                recentLocalFocusGuardUntilMs,
+                nowMs + SoftKvmWireConstants.autoPoolLocalFocusGuardMs
+            )
+        } else {
+            recentLocalFocusGuardUntilMs = 0
         }
         entryBounceGuard = nil
         resetLocalDragSeamHysteresis()
@@ -5061,6 +5218,8 @@ struct SoftKvmStateMachine: Sendable {
         }
 
         remoteSessionWatchdogArmed = true
+        watchdogGraceUntilMs = 0
+        recentLocalFocusGuardUntilMs = 0
         resetLocalDragSeamHysteresis()
         prevCursorPoint = clampedEntryPoint
         controlledSweepTracker.touch(atMs: nowMs)
@@ -5143,6 +5302,7 @@ struct SoftKvmStateMachine: Sendable {
             clearOutboundCrossGlareToken()
             ledger.preParkCursorPoint = nil
             remoteSessionWatchdogArmed = false
+            watchdogGraceUntilMs = 0
             prevCursorPoint = clampedReturnPoint
             if let matchedSeam {
                 let dPerp = SoftKvmEntryBounceGuard.inwardNormalDistance(
@@ -5172,6 +5332,9 @@ struct SoftKvmStateMachine: Sendable {
         clearOutboundCrossGlareToken()
         ledger.preParkCursorPoint = nil
         remoteSessionWatchdogArmed = false
+        watchdogGraceUntilMs = 0
+        autoPoolKeepFocusUsedInCurrentLockedEpoch = false
+        recentLocalFocusGuardUntilMs = 0
         prevCursorPoint = nil
         entryBounceGuard = nil
         return [
@@ -5208,6 +5371,7 @@ struct SoftKvmStateMachine: Sendable {
         }
 
         controlledSweepTracker.touch(atMs: nowMs)
+        watchdogGraceUntilMs = 0
         if !batch.events.isEmpty {
             lastControlledRealInputMs = nowMs
         }
@@ -5370,6 +5534,9 @@ struct SoftKvmStateMachine: Sendable {
         isCrossingToggleActive = false
         isCrossingArmedOnRemote = false
         remoteSessionWatchdogArmed = false
+        watchdogGraceUntilMs = 0
+        autoPoolKeepFocusUsedInCurrentLockedEpoch = false
+        recentLocalFocusGuardUntilMs = 0
         entryBounceGuard = nil
         resetLocalDragSeamHysteresis()
         prevCursorPoint = nil
@@ -5482,6 +5649,7 @@ struct SoftKvmStateMachine: Sendable {
 
             // 场景 1：Toggle OFF（双端同步退回 Locked）
             if !active && !lockedOnPeer {
+                let wasLocked = (state == .locked)
                 let wasRemoteFocus = state.isPooledRemoteFocus
                 let wasPooled = state.isPooled
                 let prevRemoteActive = isRemoteCrossingActive
@@ -5500,6 +5668,13 @@ struct SoftKvmStateMachine: Sendable {
                 isRemoteCrossingActive = false
                 isCrossingArmedOnRemote = false
                 remoteSessionWatchdogArmed = false
+                watchdogGraceUntilMs = 0
+                autoPoolKeepFocusUsedInCurrentLockedEpoch = false
+                let normalizedSyncReason = (payload.reason ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let isInternalSelfHealEcho = wasLocked && (normalizedSyncReason == "watchdog_timeout" || normalizedSyncReason == "controlled_idle_preempt")
+                if !isInternalSelfHealEcho {
+                    recentLocalFocusGuardUntilMs = 0
+                }
                 entryBounceGuard = nil
                 prevCursorPoint = nil
                 resetLocalDragSeamHysteresis()
@@ -5547,6 +5722,82 @@ struct SoftKvmStateMachine: Sendable {
                     return context.peerTopology?.hostId ?? ""
                 }()
                 let focusIsLocal = focusHostId.lowercased() == context.localHostId.lowercased()
+
+                // 目标 D：`.locked` 态下本地活跃 / 刚因内部自愈退回 `.locked` 保护窗内，严禁对端 `auto_pool` 无故劫持本地焦点
+                let normalizedReason = (payload.reason ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let localHasActiveDisplay = context.localTopology.map {
+                    $0.activeDisplayCount > 0 && $0.displays.contains(where: \.isActive)
+                } ?? false
+                let isProtectedLocalFocus = (recentLocalFocusGuardUntilMs > 0 && nowMs < recentLocalFocusGuardUntilMs)
+                    || (lastLocalPhysicalInputMs > 0
+                        && nowMs >= lastLocalPhysicalInputMs
+                        && (nowMs - lastLocalPhysicalInputMs) <= SoftKvmWireConstants.autoPoolLocalFocusGuardMs)
+                if state == .locked,
+                   normalizedReason == "auto_pool",
+                   !lockedOnPeer,
+                   !focusIsLocal,
+                   localHasActiveDisplay,
+                   !context.isScreenLockedOrSessionInactive,
+                   !context.isSecureEventInputEnabled,
+                   !autoPoolKeepFocusUsedInCurrentLockedEpoch,
+                   isProtectedLocalFocus {
+                    autoPoolKeepFocusUsedInCurrentLockedEpoch = true
+                    recentLocalFocusGuardUntilMs = 0
+                    let keepFocusEpoch = max((payload.epochMs ?? 0) + 1, nextMonotonicEpochMs(nowMs))
+                    let allocatedSid = allocateSessionId()
+                    let keepSid: UInt32 = (allocatedSid != 0) ? allocatedSid : 1
+
+                    ledger.poolEpochMs = keepFocusEpoch
+                    lastCrossingSyncEpochMs = keepFocusEpoch
+                    ledger.poolWriterHostId = context.localHostId
+                    ledger.poolWriterOs = context.localOs
+                    ledger.poolMode = .pooledOpen
+                    ledger.initiatorHostId = context.localHostId
+                    ledger.activeFocusHostId = context.localHostId
+                    ledger.sessionId = keepSid
+                    clearOutboundCrossGlareToken()
+                    ledger.preParkCursorPoint = nil
+
+                    state = .pooledLocalFocus
+                    isCrossingToggleActive = true
+                    isRemoteCrossingActive = true
+                    isCrossingArmedOnRemote = true
+                    emergencyReclaimPausedAutoPool = false
+                    remoteSessionWatchdogArmed = false
+                    watchdogGraceUntilMs = 0
+                    lastKnownPeerIsHomogeneousOs = context.isHomogeneousOsPeer
+                    entryBounceGuard = nil
+                    resetLocalDragSeamHysteresis()
+                    prevCursorPoint = localCursor
+
+                    var effects: [SoftKvmEffect] = []
+                    let seams = Self.resolveActiveSeams(context: context)
+                    if !seams.isEmpty {
+                        effects.append(.updateOverlay(.armedLocal(seams: seams, peerHostName: context.peerHostName)))
+                    } else {
+                        effects.append(.updateOverlay(.hidden))
+                    }
+                    effects.append(.sendControlSync(KvmControlSyncPayload(
+                        sessionId: keepSid,
+                        action: KvmControlSyncPayload.actionCrossingModeSync,
+                        targetDisplayKey: "",
+                        crossingActive: true,
+                        cursorLockedOnPeer: false,
+                        reason: "auto_pool_keep_focus",
+                        epochMs: keepFocusEpoch,
+                        kvmSymVer: 2,
+                        writerHostId: context.localHostId,
+                        initiatorHostId: context.localHostId,
+                        activeFocusHostId: context.localHostId
+                    )))
+                    effects.append(.notifyCrossingModeChanged(
+                        active: true,
+                        cursorLockedOnPeer: false,
+                        reason: "auto_pool_keep_focus"
+                    ))
+                    return effects
+                }
+
                 let sid: UInt32 = (payload.sessionId != 0)
                     ? payload.sessionId
                     : (ledger.sessionId != 0 ? ledger.sessionId : allocateSessionId())
@@ -5572,6 +5823,8 @@ struct SoftKvmStateMachine: Sendable {
                     let restorePt = preferredReturnPoint ?? ledger.preParkCursorPoint
                     clearOutboundCrossGlareToken()
                     ledger.preParkCursorPoint = nil
+                    watchdogGraceUntilMs = 0
+                    recentLocalFocusGuardUntilMs = 0
                     state = .pooledLocalFocus
                     if wasRemoteFocus {
                         effects.append(.releaseLocalInput(warpTo: restorePt))
@@ -5605,6 +5858,8 @@ struct SoftKvmStateMachine: Sendable {
                     clearOutboundCrossGlareToken()
                     state = .pooledRemoteFocus(sessionId: sid)
                     remoteSessionWatchdogArmed = false
+                    watchdogGraceUntilMs = 0
+                    recentLocalFocusGuardUntilMs = 0
                     prevCursorPoint = nil
                     entryBounceGuard = nil
                     resetLocalDragSeamHysteresis()
@@ -5664,6 +5919,7 @@ struct SoftKvmStateMachine: Sendable {
             isRemoteCrossingActive = false
             isCrossingArmedOnRemote = false
             remoteSessionWatchdogArmed = false
+            watchdogGraceUntilMs = 0
             var effects: [SoftKvmEffect] = []
             if state != .locked {
                 state = .locked
@@ -5673,6 +5929,8 @@ struct SoftKvmStateMachine: Sendable {
                 ledger.sessionId = 0
                 clearOutboundCrossGlareToken()
                 ledger.preParkCursorPoint = nil
+                autoPoolKeepFocusUsedInCurrentLockedEpoch = false
+                recentLocalFocusGuardUntilMs = 0
                 prevCursorPoint = nil
                 entryBounceGuard = nil
                 resetLocalDragSeamHysteresis()
@@ -5696,6 +5954,7 @@ struct SoftKvmStateMachine: Sendable {
                 return []
             }
             let wasRemoteFocus = state.isPooledRemoteFocus
+            let wasLocalFocus = state.isPooledLocalFocus
             let wasPooled = state.isPooled || isCrossingToggleActive || isRemoteCrossingActive || ledger.poolMode != .locked
             let wasCursorLocked = isCursorLockedOnPeer
             let reason = payload.reason ?? "emergency_reclaim"
@@ -5731,8 +5990,18 @@ struct SoftKvmStateMachine: Sendable {
             isRemoteCrossingActive = false
             isCrossingArmedOnRemote = false
             remoteSessionWatchdogArmed = false
+            watchdogGraceUntilMs = 0
+            autoPoolKeepFocusUsedInCurrentLockedEpoch = false
             if isUserTripleEsc {
                 emergencyReclaimPausedAutoPool = true
+                recentLocalFocusGuardUntilMs = 0
+            } else if wasLocalFocus {
+                recentLocalFocusGuardUntilMs = max(
+                    recentLocalFocusGuardUntilMs,
+                    nowMs + SoftKvmWireConstants.autoPoolLocalFocusGuardMs
+                )
+            } else {
+                recentLocalFocusGuardUntilMs = 0
             }
             lastEmergencyReclaimAtMs = nowMs
             entryBounceGuard = nil
@@ -5817,6 +6086,9 @@ struct SoftKvmStateMachine: Sendable {
             isRemoteCrossingActive = false
             isCrossingArmedOnRemote = false
             remoteSessionWatchdogArmed = false
+            watchdogGraceUntilMs = 0
+            autoPoolKeepFocusUsedInCurrentLockedEpoch = false
+            recentLocalFocusGuardUntilMs = 0
             entryBounceGuard = nil
             resetLocalDragSeamHysteresis()
             prevCursorPoint = nil
@@ -5871,6 +6143,9 @@ struct SoftKvmStateMachine: Sendable {
                 isRemoteCrossingActive = false
                 isCrossingArmedOnRemote = false
                 remoteSessionWatchdogArmed = false
+                watchdogGraceUntilMs = 0
+                autoPoolKeepFocusUsedInCurrentLockedEpoch = false
+                recentLocalFocusGuardUntilMs = 0
                 entryBounceGuard = nil
                 resetLocalDragSeamHysteresis()
                 prevCursorPoint = nil
@@ -5917,6 +6192,9 @@ struct SoftKvmStateMachine: Sendable {
                     isRemoteCrossingActive = false
                     isCrossingArmedOnRemote = false
                     remoteSessionWatchdogArmed = false
+                    watchdogGraceUntilMs = 0
+                    autoPoolKeepFocusUsedInCurrentLockedEpoch = false
+                    recentLocalFocusGuardUntilMs = 0
                     prevCursorPoint = nil
                     entryBounceGuard = nil
                     resetLocalDragSeamHysteresis()
@@ -5957,6 +6235,9 @@ struct SoftKvmStateMachine: Sendable {
                     isCrossingToggleActive = false
                     isRemoteCrossingActive = false
                     isCrossingArmedOnRemote = false
+                    watchdogGraceUntilMs = 0
+                    autoPoolKeepFocusUsedInCurrentLockedEpoch = false
+                    recentLocalFocusGuardUntilMs = 0
                     prevCursorPoint = nil
                     entryBounceGuard = nil
                     resetLocalDragSeamHysteresis()
@@ -5987,7 +6268,12 @@ struct SoftKvmStateMachine: Sendable {
         }
     }
 
-    mutating func tick(nowMs: Int64, context: SoftKvmContext) -> [SoftKvmEffect] {
+    mutating func tick(
+        nowMs: Int64,
+        context: SoftKvmContext,
+        transportFreshForActiveSession: Bool = false,
+        mainThreadStallRecovered: Bool = false
+    ) -> [SoftKvmEffect] {
         switch state {
         case .crossedToPeer(let sessionId):
             if !context.isPeerConnected || !context.isEnabled {
@@ -6025,6 +6311,9 @@ struct SoftKvmStateMachine: Sendable {
                 isRemoteCrossingActive = false
                 isCrossingArmedOnRemote = false
                 remoteSessionWatchdogArmed = false
+                watchdogGraceUntilMs = 0
+                autoPoolKeepFocusUsedInCurrentLockedEpoch = false
+                recentLocalFocusGuardUntilMs = 0
                 entryBounceGuard = nil
                 resetLocalDragSeamHysteresis()
                 prevCursorPoint = nil
@@ -6041,39 +6330,58 @@ struct SoftKvmStateMachine: Sendable {
             if !topoEffects.isEmpty {
                 return topoEffects
             }
-            if remoteSessionWatchdogArmed && controlledSweepTracker.isWatchdogExpired(nowMs: nowMs) {
-                let sid = activeSessionId ?? 0
-                let swept = controlledSweepTracker.drainSweep()
-                let epochMs = nextMonotonicEpochMs(nowMs)
-                state = .locked
-                ledger.poolMode = .locked
-                ledger.activeFocusHostId = ""
-                ledger.initiatorHostId = ""
-                ledger.sessionId = 0
-                clearOutboundCrossGlareToken()
-                ledger.poolEpochMs = epochMs
-                lastCrossingSyncEpochMs = epochMs
-                isCrossingToggleActive = false
-                isRemoteCrossingActive = false
-                isCrossingArmedOnRemote = false
-                remoteSessionWatchdogArmed = false
-                entryBounceGuard = nil
-                prevCursorPoint = nil
-                lastOutboundSessionEndMs = nowMs
-                var effects: [SoftKvmEffect] = [.updateOverlay(.hidden)]
-                if !swept.keys.isEmpty || !swept.buttons.isEmpty {
-                    effects.append(.executeLocalKeyUpSweep(keys: swept.keys, buttons: swept.buttons))
+            if remoteSessionWatchdogArmed {
+                if transportFreshForActiveSession {
+                    controlledSweepTracker.touch(atMs: nowMs)
+                    watchdogGraceUntilMs = 0
+                } else if mainThreadStallRecovered {
+                    watchdogGraceUntilMs = max(
+                        watchdogGraceUntilMs,
+                        nowMs + SoftKvmWireConstants.watchdogTimeoutMs
+                    )
+                    controlledSweepTracker.touch(atMs: nowMs)
+                } else if watchdogGraceUntilMs > 0 && nowMs < watchdogGraceUntilMs {
+                    // 主线程刚从长阻塞恢复，仍在宽限窗内等待已排队 0x32 排空
+                } else if controlledSweepTracker.isWatchdogExpired(nowMs: nowMs) {
+                    let sid = activeSessionId ?? 0
+                    let swept = controlledSweepTracker.drainSweep()
+                    let epochMs = nextMonotonicEpochMs(nowMs)
+                    state = .locked
+                    ledger.poolMode = .locked
+                    ledger.activeFocusHostId = ""
+                    ledger.initiatorHostId = ""
+                    ledger.sessionId = 0
+                    clearOutboundCrossGlareToken()
+                    ledger.poolEpochMs = epochMs
+                    lastCrossingSyncEpochMs = epochMs
+                    isCrossingToggleActive = false
+                    isRemoteCrossingActive = false
+                    isCrossingArmedOnRemote = false
+                    remoteSessionWatchdogArmed = false
+                    watchdogGraceUntilMs = 0
+                    autoPoolKeepFocusUsedInCurrentLockedEpoch = false
+                    recentLocalFocusGuardUntilMs = max(
+                        recentLocalFocusGuardUntilMs,
+                        nowMs + SoftKvmWireConstants.autoPoolLocalFocusGuardMs
+                    )
+                    entryBounceGuard = nil
+                    prevCursorPoint = nil
+                    lastOutboundSessionEndMs = nowMs
+                    var effects: [SoftKvmEffect] = [.updateOverlay(.hidden)]
+                    if !swept.keys.isEmpty || !swept.buttons.isEmpty {
+                        effects.append(.executeLocalKeyUpSweep(keys: swept.keys, buttons: swept.buttons))
+                    }
+                    effects.append(.sendControlSync(KvmControlSyncPayload(
+                        sessionId: sid,
+                        action: KvmControlSyncPayload.actionEmergencyReclaim,
+                        targetDisplayKey: "",
+                        reason: "watchdog_timeout",
+                        epochMs: epochMs,
+                        kvmSymVer: 2
+                    )))
+                    effects.append(.notifyEmergencyReclaim(reason: "watchdog_timeout"))
+                    return effects
                 }
-                effects.append(.sendControlSync(KvmControlSyncPayload(
-                    sessionId: sid,
-                    action: KvmControlSyncPayload.actionEmergencyReclaim,
-                    targetDisplayKey: "",
-                    reason: "watchdog_timeout",
-                    epochMs: epochMs,
-                    kvmSymVer: 2
-                )))
-                effects.append(.notifyEmergencyReclaim(reason: "watchdog_timeout"))
-                return effects
             }
             return []
 
@@ -6099,6 +6407,9 @@ struct SoftKvmStateMachine: Sendable {
         isRemoteCrossingActive = false
         isCrossingArmedOnRemote = false
         remoteSessionWatchdogArmed = false
+        watchdogGraceUntilMs = 0
+        autoPoolKeepFocusUsedInCurrentLockedEpoch = false
+        recentLocalFocusGuardUntilMs = 0
         if reason == "peer_disconnected" || reason == "link_closed" {
             emergencyReclaimPausedAutoPool = false
         }
@@ -6305,6 +6616,8 @@ struct SoftKvmStateMachine: Sendable {
         isCrossingArmedOnRemote = isLocalCrossingChannelOpen || context.isCalibrationFreeCrossActive
         lastKnownPeerIsHomogeneousOs = context.isHomogeneousOsPeer
         remoteSessionWatchdogArmed = false
+        watchdogGraceUntilMs = 0
+        recentLocalFocusGuardUntilMs = 0
         entryBounceGuard = nil
         resetLocalDragSeamHysteresis()
         prevCursorPoint = nil

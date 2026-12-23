@@ -148,6 +148,7 @@ final class AppState: ObservableObject {
     @Published var diagnosticLogNotice: String?
     @Published var diagnosticLogNoticeIsError = false
     private var diagnosticNoticeClearWorkItem: DispatchWorkItem?
+    private var activeDiagnosticSavePanel: NSSavePanel?
 
     @Published private(set) var trustedPeerSlots: [TrustedPeerSlot] = []
     @Published private(set) var builtinBrightnessByDisplayId: [CGDirectDisplayID: Int] = [:]
@@ -3465,44 +3466,51 @@ final class AppState: ObservableObject {
     /// 处理 midisplay://provision?adb=…（兼容旧版 monitorswitch://provision）。任何程序都能打开 URL，所以必须先经用户确认。
     func handleOpenURL(_ url: URL) {
         guard let request = BleProvisioner.parseProvisionURL(url) else { return }
-        NSApp.activate(ignoringOtherApps: true)
-
-        guard canProvisionBluetooth else {
-            let msg = Adb.binary() == nil ? BleProvisioner.Failure.adbMissing.message : BleProvisioner.Failure.apkMissing.message
-            showAlert(title: "无法一键启用蓝牙", message: msg)
-            return
-        }
-        let confirm = NSAlert()
-        confirm.messageText = "为 \(request.address) 的显示器一键启用蓝牙？"
-        confirm.informativeText = "将通过 ADB 在该显示器上安装 MiDisplay BLE、授予蓝牙权限并写入配对 Token，然后把它添加到 MiDisplay。\n\n如果这不是你或你的助手发起的操作，请点「取消」。"
-        confirm.addButton(withTitle: "启用蓝牙")
-        confirm.addButton(withTitle: "取消")
-        guard confirm.runModal() == .alertFirstButtonReturn else { return }
-
-        let existingToken = controllers
-            .first(where: { $0.profile.adb.normalizedAddress == request.address })
-            .flatMap { $0.profile.bluetooth.enabled ? $0.profile.bluetooth.token : nil }
-        provisionBluetooth(address: request.address, existingToken: existingToken, progress: { _ in }) { [weak self] outcome in
+        // 通过主线程 RunLoop 派发弹窗与后续配对，确保即便调用方处于 DispatchQueue.main.async 栈内也绝不阻塞主队列
+        MainRunLoopDispatcher.performOnMainRunLoop { [weak self] in
             guard let self else { return }
-            switch outcome {
-            case .success(let result):
-                self.applyProvisionedBluetooth(result, address: request.address, name: request.name)
-                self.showAlert(
-                    title: "蓝牙已配置",
-                    message: "设备 ID \(Config.formatDeviceId(result.deviceId)) 已绑定，几秒内会自动连接。连接成功后显示器可以关闭 Wi-Fi 使用。"
-                )
-            case .failure(let failure):
-                self.showAlert(title: "一键启用蓝牙失败", message: failure.message)
+            NSApp.activate(ignoringOtherApps: true)
+
+            guard self.canProvisionBluetooth else {
+                let msg = Adb.binary() == nil ? BleProvisioner.Failure.adbMissing.message : BleProvisioner.Failure.apkMissing.message
+                self.showAlert(title: "无法一键启用蓝牙", message: msg)
+                return
+            }
+            let confirm = NSAlert()
+            confirm.messageText = "为 \(request.address) 的显示器一键启用蓝牙？"
+            confirm.informativeText = "将通过 ADB 在该显示器上安装 MiDisplay BLE、授予蓝牙权限并写入配对 Token，然后把它添加到 MiDisplay。\n\n如果这不是你或你的助手发起的操作，请点「取消」。"
+            confirm.addButton(withTitle: "启用蓝牙")
+            confirm.addButton(withTitle: "取消")
+            guard confirm.runModal() == .alertFirstButtonReturn else { return }
+
+            let existingToken = self.controllers
+                .first(where: { $0.profile.adb.normalizedAddress == request.address })
+                .flatMap { $0.profile.bluetooth.enabled ? $0.profile.bluetooth.token : nil }
+            self.provisionBluetooth(address: request.address, existingToken: existingToken, progress: { _ in }) { [weak self] outcome in
+                guard let self else { return }
+                switch outcome {
+                case .success(let result):
+                    self.applyProvisionedBluetooth(result, address: request.address, name: request.name)
+                    self.showAlert(
+                        title: "蓝牙已配置",
+                        message: "设备 ID \(Config.formatDeviceId(result.deviceId)) 已绑定，几秒内会自动连接。连接成功后显示器可以关闭 Wi-Fi 使用。"
+                    )
+                case .failure(let failure):
+                    self.showAlert(title: "一键启用蓝牙失败", message: failure.message)
+                }
             }
         }
     }
 
     private func showAlert(title: String, message: String) {
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = message
-        alert.addButton(withTitle: "好")
-        alert.runModal()
+        MainRunLoopDispatcher.performOnMainRunLoop {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = title
+            alert.informativeText = message
+            alert.addButton(withTitle: "好")
+            alert.runModal()
+        }
     }
 
     // MARK: - BLE 与 ADB 设备发现
@@ -3798,14 +3806,17 @@ final class AppState: ObservableObject {
                 // 若检测到从稳定签名退化为临时签名或切换证书，先弹窗确认防止意外丢权限
                 if case .warning(let reason) = prepared.signatureAssessment {
                     AppLogger.shared.warning("更新包 v\(target.version) 代码签名差异提示: \(reason)", category: .updater)
-                    let confirm = NSAlert()
-                    confirm.alertStyle = .warning
-                    confirm.messageText = "新版代码签名与当前版本不一致"
-                    confirm.informativeText = reason
-                    confirm.addButton(withTitle: "继续更新")
-                    confirm.addButton(withTitle: "取消")
-                    NSApp.activate(ignoringOtherApps: true)
-                    if confirm.runModal() != .alertFirstButtonReturn {
+                    let shouldContinue = await MainRunLoopDispatcher.performOnMainRunLoopAsync {
+                        let confirm = NSAlert()
+                        confirm.alertStyle = .warning
+                        confirm.messageText = "新版代码签名与当前版本不一致"
+                        confirm.informativeText = reason
+                        confirm.addButton(withTitle: "继续更新")
+                        confirm.addButton(withTitle: "取消")
+                        NSApp.activate(ignoringOtherApps: true)
+                        return confirm.runModal() == .alertFirstButtonReturn
+                    }
+                    if !shouldContinue {
                         AppLogger.shared.info("用户在签名差异提示后取消更新 v\(target.version)", category: .updater)
                         try? FileManager.default.removeItem(at: prepared.workDirURL)
                         self.updateState = .available(
@@ -3990,6 +4001,12 @@ final class AppState: ObservableObject {
     }
 
     func exportDiagnosticLog() {
+        if let existing = activeDiagnosticSavePanel {
+            NSApp.activate(ignoringOtherApps: true)
+            existing.makeKeyAndOrderFront(nil)
+            return
+        }
+
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone.current
@@ -4003,20 +4020,27 @@ final class AppState: ObservableObject {
         panel.allowedContentTypes = [.log, .plainText]
         panel.canCreateDirectories = true
 
+        activeDiagnosticSavePanel = panel
         NSApp.activate(ignoringOtherApps: true)
-        guard panel.runModal() == .OK, let destinationURL = panel.url else {
-            return
-        }
+        panel.begin { [weak self] response in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.activeDiagnosticSavePanel = nil
+                guard response == .OK, let destinationURL = panel.url else {
+                    return
+                }
 
-        do {
-            let header = buildDiagnosticHeader()
-            try AppLogger.shared.exportCombinedLog(header: header, to: destinationURL)
-            AppLogger.shared.info("已导出诊断日志: \(destinationURL.lastPathComponent)", category: .app)
-            showDiagnosticLogNotice("已导出至 \(destinationURL.lastPathComponent)", isError: false)
-            refreshLogSize()
-        } catch {
-            AppLogger.shared.error("导出诊断日志失败: \(error.localizedDescription)", category: .app)
-            showDiagnosticLogNotice("导出失败：\(error.localizedDescription)", isError: true)
+                do {
+                    let header = self.buildDiagnosticHeader()
+                    try AppLogger.shared.exportCombinedLog(header: header, to: destinationURL)
+                    AppLogger.shared.info("已导出诊断日志: \(destinationURL.lastPathComponent)", category: .app)
+                    self.showDiagnosticLogNotice("已导出至 \(destinationURL.lastPathComponent)", isError: false)
+                    self.refreshLogSize()
+                } catch {
+                    AppLogger.shared.error("导出诊断日志失败: \(error.localizedDescription)", category: .app)
+                    self.showDiagnosticLogNotice("导出失败：\(error.localizedDescription)", isError: true)
+                }
+            }
         }
     }
 
