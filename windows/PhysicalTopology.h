@@ -477,11 +477,13 @@ namespace PhysicalTopology
         inline PeerProtocol::PhysicalTopologyConfig BumpRevision(
             PeerProtocol::PhysicalTopologyConfig cfg,
             std::string const& localHostId,
-            int64_t nowMs)
+            int64_t nowMs,
+            bool manualAttributionOnly = false)
         {
             cfg.revision = cfg.revision + 1ULL;
             cfg.updatedAtMs = (std::max)(nowMs, cfg.updatedAtMs + 1);
             cfg.originHostId = localHostId;
+            cfg.manualAttributionOnly = manualAttributionOnly;
             return cfg;
         }
 
@@ -654,7 +656,8 @@ namespace PhysicalTopology
         bool peerOnline,
         PeerProtocol::PhysicalTopologyConfig const& config,
         std::string const& localOs = "windows",
-        std::unordered_set<std::string> const& pairedSmartMonitorIds = {})
+        std::unordered_set<std::string> const& pairedSmartMonitorIds = {},
+        std::unordered_set<std::string> const& pairedSmartLocalDisplayKeys = {})
     {
         std::unordered_set<std::string> normalizedPairedSmartIds;
         normalizedPairedSmartIds.reserve(pairedSmartMonitorIds.size());
@@ -663,6 +666,17 @@ namespace PhysicalTopology
             if (auto norm = BleProtocol::NormalizeDeviceId(rawId))
             {
                 normalizedPairedSmartIds.insert(std::move(*norm));
+            }
+        }
+
+        std::unordered_set<std::string> normalizedPairedLocalDisplayKeys;
+        normalizedPairedLocalDisplayKeys.reserve(pairedSmartLocalDisplayKeys.size());
+        for (auto const& rawKey : pairedSmartLocalDisplayKeys)
+        {
+            std::string normKey = Detail::ToAsciiLower(BleProtocol::Detail::TrimAscii(rawKey));
+            if (!normKey.empty())
+            {
+                normalizedPairedLocalDisplayKeys.insert(std::move(normKey));
             }
         }
 
@@ -703,6 +717,15 @@ namespace PhysicalTopology
                 {
                     if (normalizedPairedSmartIds.contains(*normSmartId)
                         || (peerOnline && peerClaimedSmartIds.contains(*normSmartId)))
+                    {
+                        hasPairedSmart = true;
+                    }
+                }
+                if (!hasPairedSmart && ep->isLocal && !ep->descriptor.displayKey.empty())
+                {
+                    std::string const lowerDispKey = Detail::ToAsciiLower(
+                        BleProtocol::Detail::TrimAscii(ep->descriptor.displayKey));
+                    if (normalizedPairedLocalDisplayKeys.contains(lowerDispKey))
                     {
                         hasPairedSmart = true;
                     }
@@ -2006,7 +2029,8 @@ namespace PhysicalTopology
         PeerProtocol::PhysicalTopologyConfig const& config,
         ResolvedPhysicalTopology const& resolved,
         std::string const& localHostId,
-        int64_t nowMs)
+        int64_t nowMs,
+        bool manualAttributionOnly = false)
     {
         ResolvedPhysicalMonitor const* mon = nullptr;
         ResolvedPhysicalPort const* port = nullptr;
@@ -2072,7 +2096,7 @@ namespace PhysicalTopology
             }
         }
 
-        res.config = Detail::BumpRevision(std::move(next), localHostId, nowMs);
+        res.config = Detail::BumpRevision(std::move(next), localHostId, nowMs, manualAttributionOnly);
         return res;
     }
 
@@ -2798,6 +2822,7 @@ namespace PhysicalTopology
         rollback.revision = (std::max)(prevConfig.revision, failedConfig.revision) + 1ULL;
         rollback.updatedAtMs = (std::max)({ nowMs, prevConfig.updatedAtMs + 1, failedConfig.updatedAtMs + 1 });
         rollback.originHostId = localHostId;
+        rollback.manualAttributionOnly = false;
         return rollback;
     }
 
@@ -2822,9 +2847,10 @@ namespace PhysicalTopology
 
     // 绝对红线：是否允许在物理拓扑切源调和阶段执行 OS 软断开（disable / SoftDisconnect）。
     // - 纯手动归属校正（isManualAttributionOnly == true）：永远禁止；
-    // - 本机发起但硬件切源未确认成功（isLocalInitiated && !hardwareSwitched）：永远禁止；
-    // - 远端发起但该物理屏无任何硬件切源通道（!isLocalInitiated && switchKind == None）：永远禁止；
-    // - 其余情况允许尝试 OS 软断开（底层仍会在仅剩最后 1 块活跃物理屏时静默跳过 0-屏 OS API 而不回滚）。
+    // - 本机发起（isLocalInitiated == true）：仅当硬件切源已确认成功（hardwareSwitched == true）时允许；
+    // - 远端发起（isLocalInitiated == false，收到 0x11 调和）：仅当 switchKind == Smart 时允许；
+    //   对于 Ddc / PeerDdc / None 一律返回 false（普通 DDC 屏绝不在 0x11 内抢先软断开，
+    //   必须保持活跃以接收紧随其后的 0x12，待 0x12 I2C 写完并回发 0x13(ok: true) 后再软断开）。
     inline constexpr bool CanExecuteOsSoftDisconnectForSwitch(
         bool hardwareSwitched,
         bool isLocalInitiated,
@@ -2839,7 +2865,7 @@ namespace PhysicalTopology
         {
             return hardwareSwitched;
         }
-        return switchKind != HardwareSwitchKind::None;
+        return switchKind == HardwareSwitchKind::Smart;
     }
 
     // 纯函数判定：信号源切换永不因单屏防全黑保护（osSoftDisconnectProtected / anti-headless）

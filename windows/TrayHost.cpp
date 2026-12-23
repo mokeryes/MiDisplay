@@ -3085,6 +3085,10 @@ namespace
                         }
                         bool PreviewHud() override
                         {
+                            if (host.tray.Window()) KillTimer(host.tray.Window(), HudAutoHideTimer);
+                            (void)host.prefsCtrl_.PresentLevel("亮度预览", 72, false, false, false, false, true);
+                            if (host.tray.Window()) SetTimer(host.tray.Window(), HudAutoHideTimer, 1700, nullptr);
+                            (void)host.SendSnapshot();
                             host.Show(View::PreviewHud);
                             return true;
                         }

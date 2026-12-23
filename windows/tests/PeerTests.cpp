@@ -3191,7 +3191,7 @@ namespace
             }
         }
 
-        // 5. CanExecuteOsSoftDisconnectForSwitch exhaustive red-line matrix
+        // 5. CanExecuteOsSoftDisconnectForSwitch exhaustive red-line matrix (P0-1: !localInit only Smart)
         {
             HardwareSwitchKind const allKinds[] = {
                 HardwareSwitchKind::None,
@@ -3219,12 +3219,176 @@ namespace
                             }
                             else
                             {
-                                EXPECT_EQ(allowed, kind != HardwareSwitchKind::None);
+                                EXPECT_EQ(allowed, kind == HardwareSwitchKind::Smart);
                             }
                         }
                     }
                 }
             }
+            // Explicit sanity checks for P0-1 DDC / PeerDdc / Smart remote 0x11 behavior
+            EXPECT_TRUE(!PhysicalTopology::CanExecuteOsSoftDisconnectForSwitch(false, false, HardwareSwitchKind::Ddc, false));
+            EXPECT_TRUE(!PhysicalTopology::CanExecuteOsSoftDisconnectForSwitch(true, false, HardwareSwitchKind::Ddc, false));
+            EXPECT_TRUE(!PhysicalTopology::CanExecuteOsSoftDisconnectForSwitch(false, false, HardwareSwitchKind::PeerDdc, false));
+            EXPECT_TRUE(PhysicalTopology::CanExecuteOsSoftDisconnectForSwitch(false, false, HardwareSwitchKind::Smart, false));
+            EXPECT_TRUE(!PhysicalTopology::CanExecuteOsSoftDisconnectForSwitch(true, true, HardwareSwitchKind::Smart, true));
+        }
+
+        // 6. PhysicalTopologyConfig::manualAttributionOnly JSON omit-when-false / serialize-when-true / null & legacy parse
+        {
+            PeerProtocol::PhysicalTopologyConfig cfgFalse{};
+            cfgFalse.revision = 4u;
+            cfgFalse.updatedAtMs = 123456;
+            cfgFalse.originHostId = "win-1";
+            cfgFalse.manualAttributionOnly = false;
+            std::string const jsonFalse = PeerProtocol::SerializePhysicalTopologyConfig(cfgFalse);
+            EXPECT_TRUE(jsonFalse.find("manualAttributionOnly") == std::string::npos);
+            auto parsedFalse = PeerProtocol::ParsePhysicalTopologyConfig(jsonFalse);
+            EXPECT_TRUE(parsedFalse.has_value());
+            EXPECT_TRUE(!parsedFalse->manualAttributionOnly);
+            EXPECT_EQ(*parsedFalse, cfgFalse);
+
+            PeerProtocol::PhysicalTopologyConfig cfgTrue = cfgFalse;
+            cfgTrue.manualAttributionOnly = true;
+            EXPECT_TRUE(!(cfgTrue == cfgFalse));
+            std::string const jsonTrue = PeerProtocol::SerializePhysicalTopologyConfig(cfgTrue);
+            EXPECT_TRUE(jsonTrue.find("\"manualAttributionOnly\":true") != std::string::npos);
+            auto parsedTrue = PeerProtocol::ParsePhysicalTopologyConfig(jsonTrue);
+            EXPECT_TRUE(parsedTrue.has_value());
+            EXPECT_TRUE(parsedTrue->manualAttributionOnly);
+            EXPECT_EQ(*parsedTrue, cfgTrue);
+
+            // Null / legacy missing field -> false
+            auto parsedNull = PeerProtocol::ParsePhysicalTopologyConfig(
+                R"({"revision":5,"updatedAtMs":200,"originHostId":"mac-1","mergedGroups":[],"standaloneOverrides":[],"splitPairs":[],"manualAttributionOnly":null})");
+            EXPECT_TRUE(parsedNull.has_value());
+            EXPECT_TRUE(!parsedNull->manualAttributionOnly);
+
+            // Round-trip inside 0x11 UnifiedWorkspaceLayout
+            PeerProtocol::UnifiedWorkspaceLayout layout{};
+            layout.updatedAtMs = 999999;
+            layout.updatedByHostId = "win-1";
+            layout.physicalTopology = cfgTrue;
+            std::string const layoutJson = PeerProtocol::SerializeUnifiedWorkspaceLayout(layout);
+            EXPECT_TRUE(layoutJson.find("\"manualAttributionOnly\":true") != std::string::npos);
+            auto parsedLayout = PeerProtocol::ParseUnifiedWorkspaceLayout(layoutJson);
+            EXPECT_TRUE(parsedLayout.has_value() && parsedLayout->physicalTopology.has_value());
+            EXPECT_TRUE(parsedLayout->physicalTopology->manualAttributionOnly);
+        }
+
+        // 7. ActivatePort(..., manualAttributionOnly=true) & automatic reset on all subsequent mutations
+        {
+            PeerProtocol::PeerHostTopology winTopo{};
+            winTopo.hostId = "win-1";
+            winTopo.hostName = "PC";
+            winTopo.os = "windows";
+            winTopo.displays = {
+                makeDesc("w-m1", "Dell U2723QE", "DEL4192", 7777u, "hdmi", true, false, "", true, 0x11, 70),
+            };
+            PeerProtocol::PeerHostTopology macTopo{};
+            macTopo.hostId = "mac-1";
+            macTopo.hostName = "Mac";
+            macTopo.os = "macos";
+            macTopo.displays = {
+                makeDesc("m-m1", "Dell U2723QE", "DEL4192", 7777u, "dp", false, false, "", true, 0x10, 50),
+            };
+
+            PeerProtocol::PhysicalTopologyConfig cfg{};
+            auto resolved0 = PhysicalTopology::ResolvePhysicalTopology(
+                winTopo, macTopo, "win-1", "PC", "mac-1", "Mac", "macos", true, cfg, "windows");
+            EXPECT_EQ(resolved0.monitors.size(), 1u);
+            std::string macPortId;
+            std::string winPortId;
+            for (auto const& p : resolved0.monitors[0].ports)
+            {
+                if (p.hostId == std::optional<std::string>("mac-1")) macPortId = p.portId;
+                if (p.hostId == std::optional<std::string>("win-1")) winPortId = p.portId;
+            }
+            EXPECT_TRUE(!macPortId.empty() && !winPortId.empty());
+
+            // mode == 2 (manualAttributionOnly = true) sets flag
+            auto manualAct = PhysicalTopology::ActivatePort(
+                resolved0.monitors[0].stableKey, macPortId, cfg, resolved0, "win-1", 1000, /*manualAttributionOnly=*/true);
+            EXPECT_TRUE(manualAct.has_value());
+            EXPECT_TRUE(manualAct->config.manualAttributionOnly);
+
+            // Subsequent normal ActivatePort (default false) resets flag
+            auto resolved1 = PhysicalTopology::ResolvePhysicalTopology(
+                winTopo, macTopo, "win-1", "PC", "mac-1", "Mac", "macos", true, manualAct->config, "windows");
+            auto normalAct = PhysicalTopology::ActivatePort(
+                resolved1.monitors[0].stableKey, winPortId, manualAct->config, resolved1, "win-1", 1100);
+            EXPECT_TRUE(normalAct.has_value());
+            EXPECT_TRUE(!normalAct->config.manualAttributionOnly);
+
+            // SetPortLabel / AddManualPort / WirePort / SplitGroup / SyncManualDisplayToggle / Rollback all reset flag
+            auto manualAgain = PhysicalTopology::ActivatePort(
+                resolved1.monitors[0].stableKey, macPortId, normalAct->config, resolved1, "win-1", 1200, true);
+            EXPECT_TRUE(manualAgain.has_value() && manualAgain->config.manualAttributionOnly);
+
+            auto resolved2 = PhysicalTopology::ResolvePhysicalTopology(
+                winTopo, macTopo, "win-1", "PC", "mac-1", "Mac", "macos", true, manualAgain->config, "windows");
+            auto labeled = PhysicalTopology::SetPortLabel(
+                resolved2.monitors[0].stableKey, winPortId, "HDMI 1", manualAgain->config, resolved2, "win-1", 1300);
+            EXPECT_TRUE(labeled.has_value() && !labeled->manualAttributionOnly);
+
+            auto added = PhysicalTopology::AddManualPort(
+                resolved2.monitors[0].stableKey, 3u, manualAgain->config, resolved2, "win-1", 1350);
+            EXPECT_TRUE(added.has_value() && !added->manualAttributionOnly);
+
+            auto wired = PhysicalTopology::WirePort(
+                resolved2.monitors[0].stableKey, macPortId, 1u, manualAgain->config, resolved2, "win-1", 1360);
+            EXPECT_TRUE(wired.has_value() && !wired->manualAttributionOnly);
+
+            auto split = PhysicalTopology::SplitGroup(
+                resolved2.monitors[0].stableKey, manualAgain->config, resolved2, "win-1", 1370);
+            EXPECT_TRUE(split.has_value() && !split->manualAttributionOnly);
+
+            auto toggled = PhysicalTopology::SyncManualDisplayToggle(
+                "win-1", "w-m1", true, manualAgain->config, winTopo, macTopo, 1380);
+            EXPECT_TRUE(toggled.has_value() && !toggled->config.manualAttributionOnly);
+
+            auto rollback = PhysicalTopology::BuildAntiHeadlessRollbackConfig(
+                manualAgain->config, normalAct->config, "win-1", 1390);
+            EXPECT_TRUE(!rollback.manualAttributionOnly);
+        }
+
+        // 8. P1-1: Wireless-ADB-only smart monitor (empty smartMonitorId / bleDeviceId) resolved via pairedSmartLocalDisplayKeys
+        {
+            PeerProtocol::PeerHostTopology winTopo{};
+            winTopo.hostId = "win-1";
+            winTopo.hostName = "PC";
+            winTopo.os = "windows";
+            winTopo.displays = {
+                makeDesc("MONITOR\\XMI27B3\\{4D36E96E}\\0001", "Redmi G Pro 27U", "XMI27B3", 8080u, "hdmi", true, /*isSmart=*/true, /*smartId=*/"", /*supportsDdc=*/true, 0x12, 80),
+            };
+            PeerProtocol::PeerHostTopology macTopo{};
+            macTopo.hostId = "mac-1";
+            macTopo.hostName = "Mac";
+            macTopo.os = "macos";
+            macTopo.displays = {
+                makeDesc("m-adb-only", "Redmi G Pro 27U", "XMI27B3", 8080u, "dp", false, /*isSmart=*/false, /*smartId=*/"", /*supportsDdc=*/true, 0x10, 45),
+            };
+            PeerProtocol::PhysicalTopologyConfig emptyCfg{};
+
+            // Without pairedSmartLocalDisplayKeys -> None + needsSmartPairing == true
+            auto withoutKeys = PhysicalTopology::ResolvePhysicalTopology(
+                winTopo, macTopo, "win-1", "PC", "mac-1", "Mac", "macos", true, emptyCfg, "windows", {}, {});
+            EXPECT_EQ(withoutKeys.monitors.size(), 1u);
+            EXPECT_EQ(withoutKeys.monitors[0].hardwareSwitchKind, HardwareSwitchKind::None);
+            EXPECT_TRUE(withoutKeys.monitors[0].needsSmartPairing);
+
+            // With peer-only key -> still None + needsSmartPairing == true (must only match ep.isLocal)
+            auto withPeerKeyOnly = PhysicalTopology::ResolvePhysicalTopology(
+                winTopo, macTopo, "win-1", "PC", "mac-1", "Mac", "macos", true, emptyCfg, "windows", {}, { "m-adb-only" });
+            EXPECT_EQ(withPeerKeyOnly.monitors[0].hardwareSwitchKind, HardwareSwitchKind::None);
+            EXPECT_TRUE(withPeerKeyOnly.monitors[0].needsSmartPairing);
+
+            // With normalized/trimmed lowercase local display key -> Smart + needsSmartPairing == false
+            auto withLocalKey = PhysicalTopology::ResolvePhysicalTopology(
+                winTopo, macTopo, "win-1", "PC", "mac-1", "Mac", "macos", true, emptyCfg, "windows", {},
+                { "  monitor\\xmi27b3\\{4d36e96e}\\0001  " });
+            EXPECT_EQ(withLocalKey.monitors.size(), 1u);
+            EXPECT_EQ(withLocalKey.monitors[0].hardwareSwitchKind, HardwareSwitchKind::Smart);
+            EXPECT_TRUE(!withLocalKey.monitors[0].needsSmartPairing);
         }
     }
 } // namespace

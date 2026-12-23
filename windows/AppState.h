@@ -587,7 +587,10 @@ private:
 
     void ProbeAdbForEntry(std::shared_ptr<MonitorEntry> const& entry, bool fullSync);
     void SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, int sourceId);
-    void SwitchDdcInputForEntry(std::shared_ptr<MonitorEntry> const& entry, DdcProtocol::DdcInputPortSpec spec);
+    void SwitchDdcInputForEntry(
+        std::shared_ptr<MonitorEntry> const& entry,
+        DdcProtocol::DdcInputPortSpec spec,
+        DdcMonitor::WriteCallback onComplete = {});
     void SwitchSourceViaAdb(std::shared_ptr<MonitorEntry> const& entry, int sourceId, bool allowBleFallback, uint64_t switchGen = 0);
     void SetBacklightViaAdb(std::shared_ptr<MonitorEntry> const& entry, int predicted, bool allowBleFallback);
 
@@ -775,6 +778,7 @@ private:
         NotAttempted = 0,
         SwitchedLocally = 1,
         PendingPeerDdcRelay = 2,
+        PendingLocalDdcSwitch = 3,
     };
     struct HardwareSwitchDispatchResult
     {
@@ -784,6 +788,20 @@ private:
         std::vector<std::string> localDisplayKeysForAnchor;
         bool targetIsLocal{ false };
         uint16_t requestedInputCode{ 0u };
+        std::wstring displayLabel;
+        std::shared_ptr<MonitorEntry> localDdcEntry;
+        DdcProtocol::DdcInputPortSpec localDdcSpec{};
+    };
+    struct PendingLocalDdcSwitch
+    {
+        uint64_t token{ 0u };
+        uint64_t revision{ 0u };
+        std::string groupId;
+        std::vector<std::string> localDisplayKeysToDisconnect;
+        std::vector<std::string> localDisplayKeysForAnchor;
+        bool targetIsLocal{ false };
+        uint16_t requestedInputCode{ 0u };
+        PeerProtocol::PhysicalTopologyConfig prevConfig;
         std::wstring displayLabel;
     };
     struct PendingDdcRelayContext
@@ -820,6 +838,7 @@ private:
     void HandleIncomingDdcRelayAck(PeerProtocol::DdcRelayAck const& ack);
     void HandlePendingDdcRelayTimeout(std::string const& requestId);
     void RollbackPendingDdcRelay(PendingDdcRelayContext const& ctx, std::string const& errorCode);
+    void HandlePendingLocalDdcSwitchComplete(uint64_t token, bool ok);
 
     // —— Phase 5 跨设备音频混合器内部协调 ——
     static std::string FormatPeerUdpTarget(PeerLink::StateSnapshot const& snap);
@@ -941,6 +960,8 @@ private:
     std::wstring m_diagnosticFeedback;
     uint64_t m_ddcRelayReqSeq{ 0 };
     std::unordered_map<std::string, PendingDdcRelayContext> m_pendingDdcRelays;
+    uint64_t m_localDdcSwitchSeq{ 0 };
+    std::unordered_map<uint64_t, PendingLocalDdcSwitch> m_pendingLocalDdcSwitches;
     uint64_t m_peerBrightnessSyncToken{ 0 };
     SoftKvm::BrightnessHotkeyMatcher m_brightnessHotkeyMatcher{};
     VolumeStepAccelerator m_remoteBrightnessAccelerator;

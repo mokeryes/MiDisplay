@@ -617,16 +617,21 @@ void TestWindowsAppLayerStaticSourceContracts()
         const std::string appSrc = ReadRepoFile("windows/AppState.cpp");
         assert(!appSrc.empty());
 
-        // 1a. BuildResolvedPhysicalTopology passes pairedSmartMonitorIds to ResolvePhysicalTopology
+        // 1a. BuildResolvedPhysicalTopology passes pairedSmartMonitorIds & pairedSmartLocalDisplayKeys (P1-1)
         const size_t buildTopoPos = appSrc.find("AppState::BuildResolvedPhysicalTopology() const");
         assert(buildTopoPos != std::string::npos);
         const size_t buildTopoEnd = appSrc.find("\nvoid AppState::PruneStaleUndoMergeGroupId", buildTopoPos);
         assert(buildTopoEnd != std::string::npos);
         const std::string_view buildTopoBody = std::string_view(appSrc).substr(buildTopoPos, buildTopoEnd - buildTopoPos);
         assert(buildTopoBody.find("pairedSmartMonitorIds") != std::string_view::npos);
+        assert(buildTopoBody.find("pairedSmartLocalDisplayKeys") != std::string_view::npos);
+        assert(buildTopoBody.find("physicalDisplayKey") != std::string_view::npos);
+        assert(buildTopoBody.find("pinnedDisplayKey") != std::string_view::npos);
+        assert(buildTopoBody.find("linkedDisplayKey") != std::string_view::npos);
 
         // 1b. HandlePhysicalTopologyActivate has NO WillOsSoftDisconnectHitAntiHeadless rejection/rollback,
-        // handles mode=1 SwitchUnavailable & mode=2 manual attribution, and commits 0x11 BEFORE Reconcile.
+        // handles mode=1 SwitchUnavailable & mode=2 manual attribution (passing isManualAttributionOnly to ActivatePort),
+        // and commits 0x11 BEFORE Reconcile.
         const size_t actPos = appSrc.find("AppState::HandlePhysicalTopologyActivate(\n    std::string const& monitorKey,\n    std::string const& portId,\n    uint32_t mode");
         assert(actPos != std::string::npos);
         const size_t actEnd = appSrc.find("\nbool AppState::HandlePhysicalTopologyPortLabel", actPos);
@@ -636,21 +641,64 @@ void TestWindowsAppLayerStaticSourceContracts()
         assert(actBody.find("return PhysicalTopologyActivateOutcome::Protected") == std::string_view::npos);
         assert(actBody.find("HardwareSwitchKind::None") != std::string_view::npos);
         assert(actBody.find("SwitchUnavailable") != std::string_view::npos);
+        assert(actBody.find("PhysicalTopology::ActivatePort(") != std::string_view::npos);
+        const size_t activatePortPos = actBody.find("PhysicalTopology::ActivatePort(");
         const size_t commitPos = actBody.find("CommitPhysicalTopology(");
         const size_t reconcilePos = actBody.find("ReconcilePhysicalTopologyActivePorts(");
-        assert(commitPos != std::string_view::npos && reconcilePos != std::string_view::npos && commitPos < reconcilePos);
+        assert(activatePortPos != std::string_view::npos && commitPos != std::string_view::npos
+            && reconcilePos != std::string_view::npos && activatePortPos < commitPos && commitPos < reconcilePos);
+        const std::string_view activatePortCall = actBody.substr(activatePortPos, commitPos - activatePortPos);
+        assert(activatePortCall.find("isManualAttributionOnly") != std::string_view::npos);
 
-        // 1c. ReconcilePhysicalTopologyActivePorts enforces CanExecuteOsSoftDisconnectForSwitch and tracks m_pendingDdcRelays
-        const size_t recPos = appSrc.find("AppState::ReconcilePhysicalTopologyActivePorts(");
+        // 1b2. SharedLayoutSync passes m_physicalTopology.manualAttributionOnly to ReconcilePhysicalTopologyActivePorts (P0-2)
+        const size_t slsPos = appSrc.find("case PeerProtocol::PeerMessageType::SharedLayoutSync:");
+        assert(slsPos != std::string::npos);
+        const size_t slsEnd = appSrc.find("case PeerProtocol::PeerMessageType::CalibrationStateSync:", slsPos);
+        assert(slsEnd != std::string::npos);
+        const std::string_view slsBody = std::string_view(appSrc).substr(slsPos, slsEnd - slsPos);
+        assert(slsBody.find("m_physicalTopology.manualAttributionOnly") != std::string_view::npos);
+
+        // 1c. P0-1: SwitchDdcInputForEntry forwards WriteCallback onComplete; TryHardwareSwitchForPhysicalPort defers local DDC
+        // via PendingLocalDdcSwitch (gated by isLocalInitiated); ReconcilePhysicalTopologyActivePorts skips non-Smart on !isLocalInitiated,
+        // defers local DDC soft-disconnect into m_pendingLocalDdcSwitches, and HandlePendingLocalDdcSwitchComplete gates on revision + ok.
+        const size_t swDdcPos = appSrc.find("void AppState::SwitchDdcInputForEntry(");
+        assert(swDdcPos != std::string::npos);
+        const size_t swDdcEnd = appSrc.find("\nvoid AppState::SwitchAllDisplaysInput(", swDdcPos);
+        assert(swDdcEnd != std::string::npos);
+        const std::string_view swDdcBody = std::string_view(appSrc).substr(swDdcPos, swDdcEnd - swDdcPos);
+        assert(swDdcBody.find("DdcMonitor::WriteCallback onComplete") != std::string_view::npos);
+        assert(swDdcBody.find("SetInputSourceSpecAsync(") != std::string_view::npos);
+
+        const size_t tryHwPos = appSrc.find("AppState::TryHardwareSwitchForPhysicalPort(");
+        assert(tryHwPos != std::string::npos);
+        const size_t recPos = appSrc.find("AppState::ReconcilePhysicalTopologyActivePorts(", tryHwPos);
         assert(recPos != std::string::npos);
+        const std::string_view tryHwBody = std::string_view(appSrc).substr(tryHwPos, recPos - tryHwPos);
+        assert(tryHwBody.find("HardwareSwitchDispatchKind::PendingLocalDdcSwitch") != std::string_view::npos);
+        assert(tryHwBody.find("SwitchDdcInputForEntry(") == std::string_view::npos);
+
         const size_t recEnd = appSrc.find("\nbool AppState::HandlePhysicalTopologyMerge", recPos);
         assert(recEnd != std::string::npos);
         const std::string_view recBody = std::string_view(appSrc).substr(recPos, recEnd - recPos);
         assert(recBody.find("CanExecuteOsSoftDisconnectForSwitch(") != std::string_view::npos);
         assert(recBody.find("m_pendingDdcRelays[") != std::string_view::npos);
+        assert(recBody.find("m_pendingLocalDdcSwitches[") != std::string_view::npos);
+        assert(recBody.find("HandlePendingLocalDdcSwitchComplete(") != std::string_view::npos);
+        assert(recBody.find("HardwareSwitchKind::Smart") != std::string_view::npos);
         assert(recBody.find("shouldRollback") == std::string_view::npos);
 
-        // 1d. Incoming 0x12 checks ddcInputSupported & smart monitors -> replies "ddc_unsupported"
+        const size_t localDdcDonePos = appSrc.find("void AppState::HandlePendingLocalDdcSwitchComplete(");
+        assert(localDdcDonePos != std::string::npos);
+        const size_t localDdcDoneEnd = appSrc.find("\nstd::optional<AppState::RelayPullBackCandidate>", localDdcDonePos);
+        assert(localDdcDoneEnd != std::string::npos);
+        const std::string_view localDdcDoneBody = std::string_view(appSrc).substr(localDdcDonePos, localDdcDoneEnd - localDdcDonePos);
+        assert(localDdcDoneBody.find("m_physicalTopology.revision != pending.revision") != std::string_view::npos);
+        assert(localDdcDoneBody.find("WillOsSoftDisconnectHitAntiHeadless") != std::string_view::npos);
+        assert(localDdcDoneBody.find("SetDisplaySoftDisconnectedByKey(") != std::string_view::npos);
+        assert(localDdcDoneBody.find("BuildAntiHeadlessRollbackConfig(") != std::string_view::npos);
+
+        // 1d. Incoming 0x12 checks ddcInputSupported & smart monitors -> replies "ddc_unsupported";
+        // after 0x13(ok:true), conditionally executes local soft-disconnect when !activeOnLocal & !manualAttributionOnly (P0-1).
         const size_t ddcReqPos = appSrc.find("void AppState::HandleIncomingDdcRelayRequest(");
         assert(ddcReqPos != std::string::npos);
         const size_t ddcReqEnd = appSrc.find("\nvoid AppState::HandleIncomingDdcRelayAck(", ddcReqPos);
@@ -659,6 +707,12 @@ void TestWindowsAppLayerStaticSourceContracts()
         assert(ddcReqBody.find("ddc_unsupported") != std::string_view::npos);
         assert(ddcReqBody.find("ddcInputSupported") != std::string_view::npos);
         assert(ddcReqBody.find("IsConfigurableSmartMonitor") != std::string_view::npos);
+        const size_t sendAckPos = ddcReqBody.find("SerializeDdcRelayAck(ack)");
+        const size_t postAckSoftDiscPos = ddcReqBody.find("SetDisplaySoftDisconnectedByKey(");
+        assert(sendAckPos != std::string_view::npos && postAckSoftDiscPos != std::string_view::npos
+            && sendAckPos < postAckSoftDiscPos);
+        assert(ddcReqBody.find("manualAttributionOnly") != std::string_view::npos);
+        assert(ddcReqBody.find("WillOsSoftDisconnectHitAntiHeadless") != std::string_view::npos);
 
         // 1e. Incoming 0x13 verifies topology revision match before deferred disconnect or rollback
         const size_t ddcAckEnd = appSrc.find("\nvoid AppState::HandlePendingDdcRelayTimeout(", ddcReqEnd);
@@ -667,11 +721,19 @@ void TestWindowsAppLayerStaticSourceContracts()
         assert(ddcAckBody.find("m_physicalTopology.revision != ctx.revision") != std::string_view::npos);
         assert(ddcAckBody.find("RollbackPendingDdcRelay") != std::string_view::npos);
 
-        // 1f. PeerMessageType 0x16 DisplayBrightnessStep & 0x17 DisplayBrightnessHud dispatched
+        // 1f. PeerMessageType 0x16 DisplayBrightnessStep & 0x17 DisplayBrightnessHud dispatched + P1-3 peer BLE relay
         assert(appSrc.find("case PeerProtocol::PeerMessageType::DisplayBrightnessStep:") != std::string::npos);
         assert(appSrc.find("case PeerProtocol::PeerMessageType::DisplayBrightnessHud:") != std::string::npos);
         assert(appSrc.find("HandleIncomingDisplayBrightnessStep") != std::string::npos);
         assert(appSrc.find("HandleIncomingDisplayBrightnessHud") != std::string::npos);
+        const size_t stepFnPos = appSrc.find("void AppState::HandleIncomingDisplayBrightnessStep(");
+        assert(stepFnPos != std::string::npos);
+        const size_t stepFnEnd = appSrc.find("\nvoid AppState::HandleIncomingDisplayBrightnessHud(", stepFnPos);
+        assert(stepFnEnd != std::string::npos);
+        const std::string_view stepFnBody = std::string_view(appSrc).substr(stepFnPos, stepFnEnd - stepFnPos);
+        assert(stepFnBody.find("FindPeerSmartRelayForMonitor(") != std::string_view::npos);
+        assert(stepFnBody.find("relayStep.relayExecutionOnly = true;") != std::string_view::npos);
+        assert(stepFnBody.find("SendDisplayBrightnessStep(relayStep)") != std::string_view::npos);
 
         // 1g. CursorScreen has NO fallback to selected/ActiveEntryShared and supports targetBuiltin
         const size_t cursorCasePos = appSrc.find("case Hotkeys::ControlTargetMode::CursorScreen:");
@@ -758,6 +820,25 @@ void TestWindowsAppLayerStaticSourceContracts()
         assert(hkBody.find("SoftKvm::kVkF14") != std::string_view::npos);
         assert(hkBody.find("SoftKvm::kVkF15") != std::string_view::npos);
         assert(hkBody.find("SetSoftKvmBrightnessHotkeyMatcher") != std::string_view::npos);
+
+        // 3f. P1-2: PrefsAdapter::PreviewHud resets HudAutoHideTimer, writes Level (without targetRect),
+        // synchronously calls SendSnapshot() BEFORE Show(View::PreviewHud)
+        const size_t prevHudPos = traySrc.find("bool PreviewHud() override");
+        assert(prevHudPos != std::string::npos);
+        const size_t prevNoticePos = traySrc.find("bool PreviewNotice() override", prevHudPos);
+        assert(prevNoticePos != std::string::npos);
+        const std::string_view prevHudBody = std::string_view(traySrc).substr(prevHudPos, prevNoticePos - prevHudPos);
+        const size_t killTimerPos = prevHudBody.find("KillTimer(");
+        const size_t presentPos = prevHudBody.find("PresentLevel(\"亮度预览\", 72, false, false, false, false, true)");
+        const size_t setTimerPos = prevHudBody.find("SetTimer(");
+        const size_t snapPos = prevHudBody.find("SendSnapshot()");
+        const size_t showPrevPos = prevHudBody.find("Show(View::PreviewHud)");
+        assert(killTimerPos != std::string_view::npos);
+        assert(presentPos != std::string_view::npos && presentPos > killTimerPos);
+        assert(setTimerPos != std::string_view::npos && setTimerPos > presentPos);
+        assert(snapPos != std::string_view::npos && snapPos > setTimerPos);
+        assert(showPrevPos != std::string_view::npos && showPrevPos > snapPos);
+        assert(prevHudBody.find("HudAutoHideTimer") != std::string_view::npos);
     }
 }
 

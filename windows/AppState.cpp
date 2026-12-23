@@ -3094,12 +3094,26 @@ void AppState::SwitchDdcInput(DdcProtocol::DdcInputPortSpec spec)
 
 void AppState::SwitchDdcInputForEntry(
     std::shared_ptr<MonitorEntry> const& entry,
-    DdcProtocol::DdcInputPortSpec spec)
+    DdcProtocol::DdcInputPortSpec spec,
+    DdcMonitor::WriteCallback onComplete)
 {
-    if (!spec.IsValid()) return;
-    if (!entry || entry->backendKind != SystemDisplay::DisplayBackendKind::Ddc
-        || !entry->hasPhysicalDisplay || entry->gdiDeviceName.empty())
+    if (!spec.IsValid()
+        || !entry
+        || entry->backendKind != SystemDisplay::DisplayBackendKind::Ddc
+        || !entry->hasPhysicalDisplay
+        || entry->gdiDeviceName.empty())
     {
+        if (onComplete)
+        {
+            auto cb = std::make_shared<DdcMonitor::WriteCallback>(std::move(onComplete));
+            auto weakSelf = weak_from_this();
+            Post([weakSelf, cb, spec]() {
+                if (auto self = weakSelf.lock(); self && cb && *cb)
+                {
+                    (*cb)(false, spec.vcpOpcode, static_cast<uint32_t>(spec.value));
+                }
+            });
+        }
         return;
     }
 
@@ -3115,9 +3129,14 @@ void AppState::SwitchDdcInputForEntry(
     uint64_t const switchGen = ++entry->sourceSwitchGeneration;
     auto weakSelf = weak_from_this();
     auto dispatch = m_dispatch;
+    auto cb = onComplete
+        ? std::make_shared<DdcMonitor::WriteCallback>(std::move(onComplete))
+        : std::shared_ptr<DdcMonitor::WriteCallback>{};
     m_ddcManager->SetInputSourceSpecAsync(key, gdi, spec,
-        [weakSelf, dispatch, entry, pnpId, serialNum, spec, switchGen](bool ok, uint8_t, uint32_t) {
-            dispatch([weakSelf, entry, pnpId, serialNum, spec, switchGen, ok]() {
+        [weakSelf, dispatch, entry, pnpId, serialNum, spec, switchGen, cb](
+            bool ok, uint8_t vcpCode, uint32_t rawValue) {
+            if (!dispatch) return;
+            dispatch([weakSelf, entry, pnpId, serialNum, spec, switchGen, cb, ok, vcpCode, rawValue]() {
                 if (auto self = weakSelf.lock())
                 {
                     if (entry->sourceSwitchGeneration != switchGen) return;
@@ -3128,10 +3147,16 @@ void AppState::SwitchDdcInputForEntry(
                             static_cast<int>(spec.value),
                             /*isDdcSwitch=*/true);
                     }
-                    else if (spec.vcpOpcode == DdcProtocol::kVcpInputSource && spec.value <= 0xFFu)
+                    else if ((!cb || !(*cb))
+                        && spec.vcpOpcode == DdcProtocol::kVcpInputSource
+                        && spec.value <= 0xFFu)
                     {
                         // 本地 DXVA2 写入失败时，若对端协同通道在线则自动通过 DdcRelayRequest 中继切源
                         self->SendDdcRelayToPeer(pnpId, serialNum, "", static_cast<uint8_t>(spec.value));
+                    }
+                    if (cb && *cb)
+                    {
+                        (*cb)(ok, vcpCode, rawValue);
                     }
                 }
             });
@@ -6396,6 +6421,50 @@ void AppState::HandleIncomingDisplayBrightnessStep(PeerProtocol::DisplayBrightne
                 : entry->screenOff.HandleDownReleased();
             ApplyScreenOffAction(entry, action, std::nullopt);
         }
+        if (auto cursorDisp = SystemDisplay::DisplayAtCursor(); cursorDisp.has_value() && !cursorDisp->isBuiltin)
+        {
+            bool hasLocalSmart = false;
+            for (auto const& mon : m_monitors)
+            {
+                if (!mon || mon->isSyntheticExternal) continue;
+                if ((OffHostDisconnect::Detail::DisplayKeysEqual(mon->physicalDisplayKey, cursorDisp->stableKey)
+                        || OffHostDisconnect::Detail::DisplayKeysEqual(mon->pinnedDisplayKey, cursorDisp->stableKey)
+                        || OffHostDisconnect::Detail::DisplayKeysEqual(mon->profile.linkedDisplayKey, cursorDisp->stableKey))
+                    && IsEntryOnline(*mon))
+                {
+                    hasLocalSmart = true;
+                    break;
+                }
+            }
+            if (!hasLocalSmart)
+            {
+                auto const resolvedTopo = BuildResolvedPhysicalTopology();
+                for (auto const& mon : resolvedTopo.monitors)
+                {
+                    if (!mon.localDisplayKey.empty()
+                        && OffHostDisconnect::Detail::DisplayKeysEqual(
+                            Util::Utf8ToWide(mon.localDisplayKey), cursorDisp->stableKey))
+                    {
+                        if (mon.activeOnLocal)
+                        {
+                            if (auto relay = FindPeerSmartRelayForMonitor(mon))
+                            {
+                                PeerProtocol::DisplayBrightnessStep relayStep{};
+                                relayStep.senderHostId = LocalPeerHostId();
+                                relayStep.direction = step.direction;
+                                relayStep.isRepeat = false;
+                                relayStep.released = true;
+                                relayStep.targetDisplayKey = relay->second;
+                                relayStep.physicalGroupId = relay->first;
+                                relayStep.relayExecutionOnly = true;
+                                (void)SendDisplayBrightnessStep(relayStep);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
         return;
     }
 
@@ -6411,6 +6480,7 @@ void AppState::HandleIncomingDisplayBrightnessStep(PeerProtocol::DisplayBrightne
     if (!targetDisp.has_value()) return;
 
     // 校验 PhysicalTopology 归属（合并屏归属对端时拒绝本机误调）
+    std::optional<PhysicalTopology::ResolvedPhysicalMonitor> matchedTopoMon;
     if (!targetDisp->isBuiltin)
     {
         auto const resolvedTopo = BuildResolvedPhysicalTopology();
@@ -6424,6 +6494,7 @@ void AppState::HandleIncomingDisplayBrightnessStep(PeerProtocol::DisplayBrightne
                 {
                     return;
                 }
+                matchedTopoMon = mon;
                 break;
             }
         }
@@ -6455,18 +6526,41 @@ void AppState::HandleIncomingDisplayBrightnessStep(PeerProtocol::DisplayBrightne
         return;
     }
 
-    // 匹配该外接屏对应的 MonitorEntry（优先已配对在线智能屏，其次合成外接屏 Tier 2/3/4）
+    // 2b. 匹配该外接屏对应的本机已配对在线智能屏（Tier 1）
     std::shared_ptr<MonitorEntry> matchedEntry;
     for (auto const& mon : m_monitors)
     {
         if (!mon || mon->isSyntheticExternal) continue;
-        if (OffHostDisconnect::Detail::DisplayKeysEqual(mon->physicalDisplayKey, targetDisp->stableKey)
+        if ((OffHostDisconnect::Detail::DisplayKeysEqual(mon->physicalDisplayKey, targetDisp->stableKey)
+                || OffHostDisconnect::Detail::DisplayKeysEqual(mon->pinnedDisplayKey, targetDisp->stableKey)
+                || OffHostDisconnect::Detail::DisplayKeysEqual(mon->profile.linkedDisplayKey, targetDisp->stableKey))
             && IsEntryOnline(*mon))
         {
             matchedEntry = mon;
             break;
         }
     }
+
+    // 2c. 合并屏归属本机，本机无在线智能屏控制器但对端有已配对在线智能屏 -> 借道对端 BLE/ADB 中继（单跳 relayExecutionOnly=true，零回环）
+    if (!matchedEntry && matchedTopoMon.has_value() && matchedTopoMon->activeOnLocal)
+    {
+        if (auto relay = FindPeerSmartRelayForMonitor(*matchedTopoMon))
+        {
+            PeerProtocol::DisplayBrightnessStep relayStep{};
+            relayStep.senderHostId = LocalPeerHostId();
+            relayStep.direction = step.direction;
+            relayStep.isRepeat = step.isRepeat;
+            relayStep.released = step.released;
+            relayStep.targetDisplayKey = relay->second;
+            relayStep.physicalGroupId = relay->first;
+            relayStep.targetPercent = step.targetPercent;
+            relayStep.relayExecutionOnly = true;
+            (void)SendDisplayBrightnessStep(relayStep);
+            return;
+        }
+    }
+
+    // 2d. 其次回退本机合成外接屏控制器（Tier 2 DDC / Tier 3 Gamma / Tier 4 Alpha）
     if (!matchedEntry)
     {
         for (auto const& mon : m_monitors)
@@ -10075,6 +10169,7 @@ void AppState::HandlePeerRemoteUnpaired()
     m_peerTopology.reset();
     m_lastMergedTopologyGroupId.reset();
     m_pendingDdcRelays.clear();
+    m_pendingLocalDdcSwitches.clear();
     m_activeRemoteBrightnessForwardDir = 0;
     m_activePeerSmartRelayTarget.reset();
     m_peerLearnedInputByDisplayKey.clear();
@@ -10316,7 +10411,10 @@ void AppState::HandlePeerControlMessage(
                     m_physicalTopology,
                     std::nullopt,
                     std::nullopt,
-                    /*isLocalInitiated=*/false);
+                    /*isLocalInitiated=*/false,
+                    /*hardwareAlreadyAttempted=*/false,
+                    /*hardwareAlreadySwitched=*/false,
+                    /*isManualAttributionOnly=*/m_physicalTopology.manualAttributionOnly);
                 SendAudioCatalogSyncToPeer();
                 needNotify = true;
             }
@@ -10574,6 +10672,65 @@ void AppState::HandleIncomingDdcRelayRequest(PeerProtocol::DdcRelayRequest const
                 self->m_peerLink->SendControlJson(
                     PeerProtocol::PeerMessageType::DdcRelayAck,
                     PeerProtocol::SerializeDdcRelayAck(ack));
+
+                // 0x12 I2C 写完并回发 0x13(ok: true) 后，再按最新物理拓扑条件安全执行本机 OS 软断开
+                if (ok && !self->m_physicalTopology.manualAttributionOnly)
+                {
+                    auto const resolvedTopo = self->BuildResolvedPhysicalTopology();
+                    std::wstring const matchedKeyW = Util::Utf8ToWide(matchedKey);
+                    bool shouldSoftDisconnect = false;
+                    for (auto const& mon : resolvedTopo.monitors)
+                    {
+                        if (!mon.merged || mon.activeOnLocal) continue;
+                        bool matchedMon = !mon.localDisplayKey.empty()
+                            && OffHostDisconnect::Detail::DisplayKeysEqual(
+                                Util::Utf8ToWide(mon.localDisplayKey),
+                                matchedKeyW);
+                        if (!matchedMon)
+                        {
+                            std::string const localHostId = self->LocalPeerHostId();
+                            for (auto const& ep : mon.endpointKeys)
+                            {
+                                if (auto parsed = PhysicalTopology::ParseEndpointKey(ep);
+                                    parsed && parsed->first == localHostId
+                                    && OffHostDisconnect::Detail::DisplayKeysEqual(
+                                        Util::Utf8ToWide(parsed->second),
+                                        matchedKeyW))
+                                {
+                                    matchedMon = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (matchedMon)
+                        {
+                            shouldSoftDisconnect = true;
+                            break;
+                        }
+                    }
+
+                    if (shouldSoftDisconnect)
+                    {
+                        auto const localTopo = self->BuildLocalPeerTopology();
+                        PhysicalTopology::ActivePortOsActions singleDisconnect{};
+                        singleDisconnect.disconnectDisplayKeys.push_back(matchedKey);
+                        if (self->m_displays.size() >= 2u
+                            && !PhysicalTopology::WillOsSoftDisconnectHitAntiHeadless(localTopo, singleDisconnect))
+                        {
+                            (void)self->SetDisplaySoftDisconnectedByKey(
+                                matchedKeyW,
+                                /*disconnect=*/true,
+                                /*syncTopologyActivePort=*/false);
+                            self->ReconcilePhysicalTopologyAudio();
+                        }
+                        else
+                        {
+                            MiDisplay::AppLogger::Shared().Info(
+                                "DdcRelayRequest 0x12 completed on sole active Windows display; silently skipping 0-path OS soft-disconnect",
+                                MiDisplay::LogCategory::Topology);
+                        }
+                    }
+                }
             });
         });
 }
@@ -10683,6 +10840,77 @@ void AppState::RollbackPendingDdcRelay(PendingDdcRelayContext const& ctx, std::s
     NotifyUser(2u, L"切换信号源失败", reason, 1u);
 }
 
+void AppState::HandlePendingLocalDdcSwitchComplete(uint64_t token, bool ok)
+{
+    auto it = m_pendingLocalDdcSwitches.find(token);
+    if (it == m_pendingLocalDdcSwitches.end())
+    {
+        return;
+    }
+    PendingLocalDdcSwitch pending = std::move(it->second);
+    m_pendingLocalDdcSwitches.erase(it);
+
+    // 若等待 I2C 期间用户又触发了新的切源或拓扑变更，安全丢弃过期回调
+    if (m_physicalTopology.revision != pending.revision)
+    {
+        MiDisplay::AppLogger::Shared().Info(
+            "PhysicalTopology discarded stale local DDC switch callback token=" + std::to_string(token)
+                + " pendingRev=" + std::to_string(pending.revision)
+                + " currentRev=" + std::to_string(m_physicalTopology.revision),
+            MiDisplay::LogCategory::Topology);
+        return;
+    }
+
+    if (ok)
+    {
+        if (pending.targetIsLocal
+            && pending.requestedInputCode > 0u
+            && pending.requestedInputCode <= 0xFFu)
+        {
+            for (auto const& lk : pending.localDisplayKeysForAnchor)
+            {
+                PersistAnchoredVcp60IfNeeded(Util::Utf8ToWide(lk), pending.requestedInputCode);
+            }
+        }
+
+        for (auto const& dk : pending.localDisplayKeysToDisconnect)
+        {
+            auto const localTopo = BuildLocalPeerTopology();
+            PhysicalTopology::ActivePortOsActions singleDisconnect{};
+            singleDisconnect.disconnectDisplayKeys.push_back(dk);
+            if (m_displays.size() < 2u
+                || PhysicalTopology::WillOsSoftDisconnectHitAntiHeadless(localTopo, singleDisconnect))
+            {
+                MiDisplay::AppLogger::Shared().Info(
+                    "PhysicalTopology local DDC switch succeeded on sole active Windows display; silently skipping 0-path OS soft-disconnect",
+                    MiDisplay::LogCategory::Topology);
+                continue;
+            }
+            (void)SetDisplaySoftDisconnectedByKey(
+                Util::Utf8ToWide(dk),
+                /*disconnect=*/true,
+                /*syncTopologyActivePort=*/false);
+        }
+        ReconcilePhysicalTopologyAudio();
+        Notify();
+    }
+    else
+    {
+        auto rollback = PhysicalTopology::BuildAntiHeadlessRollbackConfig(
+            pending.prevConfig,
+            m_physicalTopology,
+            LocalPeerHostId(),
+            CanonicalNowMs());
+        m_lastReconciledTopologyRevision = rollback.revision;
+        CommitPhysicalTopology(std::move(rollback), /*broadcastToPeer=*/true);
+
+        std::wstring const reason = pending.displayLabel.empty()
+            ? L"显示器未响应 DDC/CI 切源指令，已保留当前画面"
+            : (pending.displayLabel + L" 未响应 DDC/CI 切源指令，已保留当前画面");
+        NotifyUser(2u, L"切换信号源失败", reason, 1u);
+    }
+}
+
 std::optional<AppState::RelayPullBackCandidate> AppState::FindRelayPullBackCandidate(int monitorIndex) const
 {
     if (!m_peerState.controlConnected || !m_peerTopology.has_value())
@@ -10779,6 +11007,7 @@ void AppState::UnpairPeer()
     m_peerTopology.reset();
     m_lastMergedTopologyGroupId.reset();
     m_pendingDdcRelays.clear();
+    m_pendingLocalDdcSwitches.clear();
     m_activeRemoteBrightnessForwardDir = 0;
     m_activePeerSmartRelayTarget.reset();
     m_peerLearnedInputByDisplayKey.clear();
@@ -14461,6 +14690,16 @@ PhysicalTopology::ResolvedPhysicalTopology AppState::BuildResolvedPhysicalTopolo
     }
 
     std::unordered_set<std::string> pairedSmartMonitorIds;
+    std::unordered_set<std::string> pairedSmartLocalDisplayKeys;
+    auto recordLocalSmartDisplayKey = [&](std::wstring const& rawW) {
+        if (rawW.empty()) return;
+        std::string keyUtf8 = PhysicalTopology::Detail::ToAsciiLower(
+            BleProtocol::Detail::TrimAscii(Util::WideToUtf8(rawW)));
+        if (!keyUtf8.empty())
+        {
+            pairedSmartLocalDisplayKeys.insert(std::move(keyUtf8));
+        }
+    };
     for (auto const& mon : m_monitors)
     {
         if (!mon || mon->isSyntheticExternal) continue;
@@ -14470,6 +14709,9 @@ PhysicalTopology::ResolvedPhysicalTopology AppState::BuildResolvedPhysicalTopolo
         {
             pairedSmartMonitorIds.insert(std::move(*normId));
         }
+        recordLocalSmartDisplayKey(mon->physicalDisplayKey);
+        recordLocalSmartDisplayKey(mon->pinnedDisplayKey);
+        recordLocalSmartDisplayKey(mon->profile.linkedDisplayKey);
     }
 
     return PhysicalTopology::ResolvePhysicalTopology(
@@ -14483,7 +14725,8 @@ PhysicalTopology::ResolvedPhysicalTopology AppState::BuildResolvedPhysicalTopolo
         m_peerState.controlConnected,
         m_physicalTopology,
         "windows",
-        pairedSmartMonitorIds);
+        pairedSmartMonitorIds,
+        pairedSmartLocalDisplayKeys);
 }
 
 void AppState::PruneStaleUndoMergeGroupId(PhysicalTopology::ResolvedPhysicalTopology const& resolved)
@@ -14820,8 +15063,10 @@ AppState::HardwareSwitchDispatchResult AppState::TryHardwareSwitchForPhysicalPor
         return result;
     }
 
-    // Tier 2a：本机 DDC/CI VCP 0x60 在线切源（使用 SwitchDdcInputForEntry 精确切目标屏）
-    if (matchedDdc
+    // Tier 2a：仅在本机主动发起时执行本地 DDC/CI VCP 0x60 异步切源（收到远端 0x11 绝不抢先写 DDC，等 0x12 中继），
+    // 返回 PendingLocalDdcSwitch 由 ReconcilePhysicalTopologyActivePorts 登记异步 I2C 完成回调后再门控 OS 软断开！
+    if (isLocalInitiated
+        && matchedDdc
         && matchedDdc->hasPhysicalDisplay
         && !matchedDdc->gdiDeviceName.empty()
         && matchedDdc->ddcInputSupported)
@@ -14899,21 +15144,16 @@ AppState::HardwareSwitchDispatchResult AppState::TryHardwareSwitchForPhysicalPor
         }
         if (resolvedSpec.has_value() && resolvedSpec->IsValid())
         {
-            SwitchDdcInputForEntry(matchedDdc, *resolvedSpec);
-            if (switchingToLocal
-                && resolvedSpec->vcpOpcode == DdcProtocol::kVcpInputSource
-                && resolvedSpec->value <= 0xFFu)
-            {
-                PersistAnchoredVcp60IfNeeded(matchedDdc->physicalDisplayKey, resolvedSpec->value);
-            }
-            MiDisplay::AppLogger::Shared().Info(
-                "PhysicalTopology hardware switch Tier2 DDC monitor=" + matchedDdc->profile.id
-                    + " opcode=" + std::to_string(resolvedSpec->vcpOpcode)
-                    + " code=" + std::to_string(resolvedSpec->value)
-                    + " kind=" + std::string(portKind)
-                    + " label=" + std::string(portLabel),
-                MiDisplay::LogCategory::Topology);
-            result.kind = HardwareSwitchDispatchKind::SwitchedLocally;
+            result.kind = HardwareSwitchDispatchKind::PendingLocalDdcSwitch;
+            result.groupId = groupIdHint;
+            result.localDisplayKeysForAnchor = std::move(localDisplayKeysUtf8);
+            result.targetIsLocal = switchingToLocal;
+            result.requestedInputCode = (resolvedSpec->vcpOpcode == DdcProtocol::kVcpInputSource)
+                ? resolvedSpec->value
+                : 0u;
+            result.displayLabel = EntryName(*matchedDdc);
+            result.localDdcEntry = matchedDdc;
+            result.localDdcSpec = *resolvedSpec;
             return result;
         }
     }
@@ -15054,8 +15294,28 @@ AppState::PhysicalTopologyActivateOutcome AppState::ReconcilePhysicalTopologyAct
         targetGroups = PhysicalTopology::ChangedActivePortGroups(prevConfig, nextConfig);
     }
 
+    auto const resolvedTopo = BuildResolvedPhysicalTopology();
+    auto findSwitchKindForGroup = [&](std::string const& gid, std::string const& lowerLocalKey)
+        -> PhysicalTopology::HardwareSwitchKind
+    {
+        for (auto const& mon : resolvedTopo.monitors)
+        {
+            bool const matchGid = !gid.empty()
+                && ((mon.groupId.has_value() && *mon.groupId == gid) || mon.stableKey == ("grp:" + gid));
+            bool const matchLocalKey = !lowerLocalKey.empty()
+                && !mon.localDisplayKey.empty()
+                && PhysicalTopology::Detail::ToAsciiLower(mon.localDisplayKey) == lowerLocalKey;
+            if (matchGid || matchLocalKey)
+            {
+                return mon.hardwareSwitchKind;
+            }
+        }
+        return PhysicalTopology::HardwareSwitchKind::None;
+    };
+
     std::unordered_set<std::string> switchedGroupIds;
     std::unordered_map<std::string, HardwareSwitchDispatchResult> pendingRelaysByGroupId;
+    std::unordered_map<std::string, HardwareSwitchDispatchResult> pendingLocalDdcByGroupId;
     bool hardwareSwitchedAny = hardwareAlreadySwitched;
 
     if (!isManualAttributionOnly && !hardwareAlreadyAttempted)
@@ -15063,6 +15323,12 @@ AppState::PhysicalTopologyActivateOutcome AppState::ReconcilePhysicalTopologyAct
         for (auto const& group : targetGroups)
         {
             if (!group.activePortId.has_value() || group.activePortId->empty()) continue;
+            // 收到远端 0x11（!isLocalInitiated）时，对非 Smart 屏（Ddc / PeerDdc / None）绝不抢先执行本地 DDC 写
+            if (!isLocalInitiated
+                && findSwitchKindForGroup(group.groupId, "") != PhysicalTopology::HardwareSwitchKind::Smart)
+            {
+                continue;
+            }
             for (auto const& p : group.ports)
             {
                 if (p.portId == *group.activePortId)
@@ -15083,6 +15349,10 @@ AppState::PhysicalTopologyActivateOutcome AppState::ReconcilePhysicalTopologyAct
                     else if (dispatchRes.kind == HardwareSwitchDispatchKind::PendingPeerDdcRelay)
                     {
                         pendingRelaysByGroupId[group.groupId] = std::move(dispatchRes);
+                    }
+                    else if (dispatchRes.kind == HardwareSwitchDispatchKind::PendingLocalDdcSwitch)
+                    {
+                        pendingLocalDdcByGroupId[group.groupId] = std::move(dispatchRes);
                     }
                     break;
                 }
@@ -15105,6 +15375,12 @@ AppState::PhysicalTopologyActivateOutcome AppState::ReconcilePhysicalTopologyAct
                         {
                             localHint = parsed->second;
                         }
+                        if (!isLocalInitiated
+                            && findSwitchKindForGroup("", PhysicalTopology::Detail::ToAsciiLower(localHint))
+                                != PhysicalTopology::HardwareSwitchKind::Smart)
+                        {
+                            break;
+                        }
                         auto dispatchRes = TryHardwareSwitchForPhysicalPort(
                             { ov.endpointKey },
                             localHint,
@@ -15121,6 +15397,10 @@ AppState::PhysicalTopologyActivateOutcome AppState::ReconcilePhysicalTopologyAct
                         {
                             pendingRelaysByGroupId[ov.endpointKey] = std::move(dispatchRes);
                         }
+                        else if (dispatchRes.kind == HardwareSwitchDispatchKind::PendingLocalDdcSwitch)
+                        {
+                            pendingLocalDdcByGroupId[ov.endpointKey] = std::move(dispatchRes);
+                        }
                         break;
                     }
                 }
@@ -15129,7 +15409,6 @@ AppState::PhysicalTopologyActivateOutcome AppState::ReconcilePhysicalTopologyAct
         }
     }
 
-    auto const resolvedTopo = BuildResolvedPhysicalTopology();
     auto const localTopo = BuildLocalPeerTopology();
     auto const actions = PhysicalTopology::ComputeActivePortOsActions(
         prevConfig,
@@ -15165,8 +15444,9 @@ AppState::PhysicalTopologyActivateOutcome AppState::ReconcilePhysicalTopologyAct
             /*syncTopologyActivePort=*/false);
     }
 
-    // 2. disconnectDisplayKeys：绝对红线 + 异步 0x13 门控 + 最后 1 屏静默跳过（零报错、零回滚）
+    // 2. disconnectDisplayKeys：绝对红线 + 异步本地 DDC/0x13 门控 + 最后 1 屏静默跳过（零报错、零回滚）
     std::unordered_map<std::string, std::vector<std::string>> deferredDisconnectKeysByGroupId;
+    std::unordered_map<std::string, std::vector<std::string>> deferredLocalDdcDisconnectKeysByGroupId;
     bool blockedByAntiHeadless = false;
     for (auto const& keyUtf8 : actions.disconnectDisplayKeys)
     {
@@ -15184,23 +15464,18 @@ AppState::PhysicalTopologyActivateOutcome AppState::ReconcilePhysicalTopologyAct
             continue;
         }
 
-        bool const groupHardwareSwitched = hardwareAlreadySwitched
-            || (!gid.empty() ? switchedGroupIds.contains(gid) : hardwareSwitchedAny);
-        PhysicalTopology::HardwareSwitchKind switchKind = PhysicalTopology::HardwareSwitchKind::None;
-        for (auto const& mon : resolvedTopo.monitors)
+        // 若该物理组正在等待本机异步 DDC/CI I2C 写入完成，严禁在同调用栈同步软断开，等 onComplete(ok==true) 后补执行
+        if (!gid.empty() && pendingLocalDdcByGroupId.contains(gid))
         {
-            bool const matchGid = !gid.empty()
-                && ((mon.groupId.has_value() && *mon.groupId == gid) || mon.stableKey == ("grp:" + gid));
-            bool const matchLocalKey = !mon.localDisplayKey.empty()
-                && PhysicalTopology::Detail::ToAsciiLower(mon.localDisplayKey) == lowerKey;
-            if (matchGid || matchLocalKey)
-            {
-                switchKind = mon.hardwareSwitchKind;
-                break;
-            }
+            deferredLocalDdcDisconnectKeysByGroupId[gid].push_back(keyUtf8);
+            continue;
         }
 
-        // 绝对红线：CanExecuteOsSoftDisconnectForSwitch == false（含 hardwareSwitched == false / 纯手动归属校正）时 100% 跳过 OS 软断开！
+        bool const groupHardwareSwitched = hardwareAlreadySwitched
+            || (!gid.empty() ? switchedGroupIds.contains(gid) : hardwareSwitchedAny);
+        PhysicalTopology::HardwareSwitchKind const switchKind = findSwitchKindForGroup(gid, lowerKey);
+
+        // 绝对红线：CanExecuteOsSoftDisconnectForSwitch == false（含 hardwareSwitched == false / 纯手动归属校正 / 非 Smart 远端 0x11）时 100% 跳过 OS 软断开！
         if (!PhysicalTopology::CanExecuteOsSoftDisconnectForSwitch(
                 groupHardwareSwitched,
                 isLocalInitiated,
@@ -15238,7 +15513,62 @@ AppState::PhysicalTopologyActivateOutcome AppState::ReconcilePhysicalTopologyAct
             /*syncTopologyActivePort=*/false);
     }
 
-    // 3. 登记异步 0x13 DdcRelayAck 等待上下文及 3.0s 超时回滚定时器
+    // 3a. 登记本机异步 DDC/CI 切源上下文并派发 SwitchDdcInputForEntry(..., onComplete)
+    if (!pendingLocalDdcByGroupId.empty())
+    {
+        for (auto it = m_pendingLocalDdcSwitches.begin(); it != m_pendingLocalDdcSwitches.end(); )
+        {
+            if (it->second.revision < nextConfig.revision)
+            {
+                it = m_pendingLocalDdcSwitches.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+        auto weakSelf = weak_from_this();
+        for (auto& [gid, localDdc] : pendingLocalDdcByGroupId)
+        {
+            if (!localDdc.localDdcEntry) continue;
+            uint64_t const token = ++m_localDdcSwitchSeq;
+            PendingLocalDdcSwitch pending{};
+            pending.token = token;
+            pending.revision = nextConfig.revision;
+            pending.groupId = gid;
+            if (auto it = deferredLocalDdcDisconnectKeysByGroupId.find(gid);
+                it != deferredLocalDdcDisconnectKeysByGroupId.end())
+            {
+                pending.localDisplayKeysToDisconnect = std::move(it->second);
+            }
+            pending.localDisplayKeysForAnchor = std::move(localDdc.localDisplayKeysForAnchor);
+            pending.targetIsLocal = localDdc.targetIsLocal;
+            pending.requestedInputCode = localDdc.requestedInputCode;
+            pending.prevConfig = prevConfig;
+            pending.displayLabel = std::move(localDdc.displayLabel);
+            size_t const deferredCount = pending.localDisplayKeysToDisconnect.size();
+            m_pendingLocalDdcSwitches[token] = std::move(pending);
+
+            MiDisplay::AppLogger::Shared().Info(
+                "PhysicalTopology hardware switch Tier2a Local DDC dispatched token=" + std::to_string(token)
+                    + " monitor=" + localDdc.localDdcEntry->profile.id
+                    + " opcode=" + std::to_string(localDdc.localDdcSpec.vcpOpcode)
+                    + " code=" + std::to_string(localDdc.localDdcSpec.value)
+                    + " deferredDisconnects=" + std::to_string(deferredCount),
+                MiDisplay::LogCategory::Topology);
+            SwitchDdcInputForEntry(
+                localDdc.localDdcEntry,
+                localDdc.localDdcSpec,
+                [weakSelf, token](bool ok, uint8_t, uint32_t) {
+                    if (auto self = weakSelf.lock())
+                    {
+                        self->HandlePendingLocalDdcSwitchComplete(token, ok);
+                    }
+                });
+        }
+    }
+
+    // 3b. 登记异步 0x13 DdcRelayAck 等待上下文及 3.0s 超时回滚定时器
     for (auto& [gid, relay] : pendingRelaysByGroupId)
     {
         std::string const reqId = relay.relayRequestId;
@@ -15455,7 +15785,13 @@ AppState::PhysicalTopologyActivateOutcome AppState::HandlePhysicalTopologyActiva
 
     auto const prevConfig = m_physicalTopology;
     auto actOpt = PhysicalTopology::ActivatePort(
-        monitorKey, portId, m_physicalTopology, resolved, LocalPeerHostId(), CanonicalNowMs());
+        monitorKey,
+        portId,
+        m_physicalTopology,
+        resolved,
+        LocalPeerHostId(),
+        CanonicalNowMs(),
+        isManualAttributionOnly);
     if (!actOpt.has_value())
     {
         return PhysicalTopologyActivateOutcome::Denied;

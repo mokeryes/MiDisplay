@@ -2302,6 +2302,7 @@ namespace PeerProtocol
         std::vector<PhysicalMergedGroup> mergedGroups;
         std::vector<PhysicalStandaloneOverride> standaloneOverrides;
         std::vector<std::string> splitPairs;
+        bool manualAttributionOnly{ false };
 
         bool IsEmpty() const noexcept
         {
@@ -2526,6 +2527,10 @@ namespace PeerProtocol
             pairs.emplace_back(sp);
         }
         obj["splitPairs"] = std::move(pairs);
+        if (cfg.manualAttributionOnly)
+        {
+            obj["manualAttributionOnly"] = true;
+        }
         return Json::Value(std::move(obj));
     }
 
@@ -2577,6 +2582,10 @@ namespace PeerProtocol
                 }
             }
             out.splitPairs = CanonicalizePhysicalSplitPairs(rawPairs);
+        }
+        if (auto const* p = v.Get("manualAttributionOnly"); p && p->IsBool())
+        {
+            out.manualAttributionOnly = p->AsBool(false);
         }
         return out;
     }
