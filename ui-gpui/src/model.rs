@@ -285,6 +285,7 @@ pub enum Action {
     Shortcut(usize, [u8; 40]),
     BeginGain(usize, i32),
     DragGain(i32),
+    ReleaseGain(usize, i32),
     EndGain,
     ToggleGain(usize),
     AdjustGain(usize, i32),
@@ -384,11 +385,12 @@ impl Model {
         if i < 2 { i } else { i + self.mic * 30 }
     }
     fn gain(&mut self, i: usize, v: u32) {
-        self.muted_tracks &= !(1 << self.track(i));
         if i < 2 {
-            self.host_gain[i] = v.min(100)
+            self.muted_tracks &= !(1 << i);
+            self.host_gain[i] = v.clamp(1, 100);
         } else {
-            self.gains[self.mic][i - 2] = v.min(100)
+            self.muted_tracks &= !(1 << self.track(i));
+            self.gains[self.mic][i - 2] = v.min(100);
         }
     }
     pub fn apply(&mut self, a: Action) {
@@ -646,17 +648,35 @@ impl Model {
             BeginGain(i, x) if i < 2 + self.audio_count[self.mic] => {
                 self.gain_drag = Some((i, x, self.raw(i)))
             }
-            ToggleGain(i) if i < 2 + self.audio_count[self.mic] => {
+            ToggleGain(i) if self.mic == 1 && i >= 2 && i < 2 + self.audio_count[1] => {
                 self.muted_tracks ^= 1 << self.track(i)
             }
             DragGain(x) => {
                 if let Some((i, start, v)) = self.gain_drag {
-                    self.gain(i, (v as i32 + x - start).clamp(0, 100) as u32)
+                    let min = if i < 2 { 1 } else { 0 };
+                    self.gain(i, (v as i32 + x - start).clamp(min, 100) as u32)
+                }
+            }
+            ReleaseGain(i, x) => {
+                let clicked = matches!(
+                    self.gain_drag,
+                    Some((di, start, _)) if di == i && (start - x).abs() < 3
+                );
+                self.gain_drag = None;
+                if clicked {
+                    if i < 2 && self.dial {
+                        self.apply(Route(self.endpoint, i));
+                    } else if i >= 2 && self.mic == 0 {
+                        self.apply(Endpoint(i - 2));
+                    } else if i >= 2 && self.mic == 1 {
+                        self.apply(ToggleGain(i));
+                    }
                 }
             }
             EndGain => self.gain_drag = None,
             AdjustGain(i, d) if i < 2 + self.audio_count[self.mic] => {
-                self.gain(i, (self.raw(i) as i32 + d).clamp(0, 100) as u32)
+                let min = if i < 2 { 1 } else { 0 };
+                self.gain(i, (self.raw(i) as i32 + d).clamp(min, 100) as u32)
             }
             First(i) => self.first = i.min(self.max_audio_first(self.audio_count[self.mic])),
             Power if m.off || can_off => m.off = !m.off,
@@ -695,11 +715,13 @@ impl Model {
                     self.endpoint = i
                 }
                 self.endpoint = i;
-                if self.dial && self.cut(h) {
-                    self.muted_tracks &= !(1 << h);
-                    self.routes[self.mic][i] |= 1 << h;
-                } else {
-                    self.routes[self.mic][i] ^= 1 << h;
+                let turning_on = self.routes[self.mic][i] & (1 << h) == 0;
+                self.routes[self.mic][i] ^= 1 << h;
+                if self.mic == 0 && turning_on {
+                    self.muted_tracks &= !(1 << self.track(i + 2));
+                    if self.gains[0][i] == 0 {
+                        self.gains[0][i] = 40;
+                    }
                 }
             }
             Gain(v) => self.gain(2 + self.endpoint, v),
@@ -741,9 +763,12 @@ mod tests {
         m.apply(EndGain);
         assert_eq!(m.host_gain[0], 95);
         m.apply(ToggleGain(0));
-        assert!(m.cut(0));
+        assert!(!m.cut(0));
         m.apply(AdjustGain(0, -20));
         assert_eq!(m.raw(0), 75);
+        assert!(!m.cut(0));
+        m.apply(AdjustGain(0, -200));
+        assert_eq!(m.raw(0), 1);
         assert!(!m.cut(0));
         m.apply(Start(2, 0, 0));
         m.apply(Move(2, 0, -80));
@@ -858,5 +883,103 @@ mod tests {
         m.apply(TopoMenu(Some(TopoMenu::Monitor(1, 10, 20))));
         m.apply(Modal(0));
         assert_eq!(m.topo_menu, None);
+    }
+    #[test]
+    fn host_tracks_never_mute_or_drop_to_zero() {
+        let mut m = Model::default();
+        for h in 0..2 {
+            m.apply(ToggleGain(h));
+            assert!(!m.cut(h));
+            m.apply(BeginGain(h, 200));
+            m.apply(DragGain(0));
+            m.apply(ReleaseGain(h, 0));
+            assert_eq!(m.raw(h), 1);
+            assert!(!m.cut(h));
+            m.apply(AdjustGain(h, -50));
+            assert_eq!(m.raw(h), 1);
+            assert!(!m.cut(h));
+            m.apply(AdjustGain(h, 500));
+            assert_eq!(m.raw(h), 100);
+            assert!(!m.cut(h));
+        }
+        // Output track cannot be muted via ToggleGain either (mic == 0).
+        m.apply(ToggleGain(2));
+        assert!(!m.cut(2));
+    }
+    #[test]
+    fn release_gain_fast_click_and_drag_paths() {
+        // 1. i < 2 && !dial -> click is no-op (never mutes host)
+        let mut m = Model::default();
+        let before_routes = m.routes;
+        m.apply(BeginGain(0, 100));
+        m.apply(ReleaseGain(0, 101));
+        assert!(m.gain_drag.is_none());
+        assert!(!m.cut(0));
+        assert_eq!(m.routes, before_routes);
+
+        // 2. i < 2 && dial -> click toggles route for current endpoint
+        m.apply(Dial);
+        m.endpoint = 1;
+        let prev = m.routes[0][1];
+        m.apply(BeginGain(0, 80));
+        m.apply(ReleaseGain(0, 82));
+        assert!(m.gain_drag.is_none());
+        assert_eq!(m.routes[0][1], prev ^ 1);
+        assert!(!m.cut(0));
+
+        // 3. i >= 2 && mic == 0 -> click focuses output card, never mutes
+        m.apply(Dial); // back to matrix
+        m.endpoint = 0;
+        m.apply(BeginGain(4, 60)); // output index 2
+        m.apply(ReleaseGain(4, 60));
+        assert_eq!(m.endpoint, 2);
+        assert!(!m.cut(4));
+
+        // 4. i >= 2 && mic == 1 -> click toggles mic mute
+        m.apply(Mic(1));
+        assert!(!m.cut(2));
+        m.apply(BeginGain(2, 40));
+        m.apply(ReleaseGain(2, 40));
+        assert!(m.cut(2));
+        m.apply(BeginGain(2, 40));
+        m.apply(ReleaseGain(2, 41));
+        assert!(!m.cut(2));
+
+        // 5. Drag >= 3px does not trigger click action
+        m.apply(BeginGain(2, 40));
+        m.apply(DragGain(50));
+        m.apply(ReleaseGain(2, 50));
+        assert!(m.gain_drag.is_none());
+        assert!(!m.cut(2));
+        assert_eq!(m.raw(2), 85);
+    }
+    #[test]
+    fn output_route_unmutes_only_when_turning_on() {
+        let mut m = Model::default();
+        // Simulate physical keyboard mute on output 0 (already routed to host 1: bits = 2)
+        // and output 2 (unrouted, volume = 0).
+        m.muted_tracks = (1 << 2) | (1 << 4);
+        m.gains[0][0] = 55;
+        m.gains[0][2] = 0;
+        assert_eq!(m.routes[0][0], 2);
+        assert_eq!(m.routes[0][2], 0);
+
+        // Disconnecting an existing route (output 0, host 1) must NOT unmute.
+        m.apply(Route(0, 1));
+        assert_eq!(m.routes[0][0], 0);
+        assert!(m.cut(2));
+        assert_eq!(m.gains[0][0], 55);
+
+        // Turning on a route for a muted output with volume > 0 unmutes and preserves volume.
+        m.apply(Route(0, 0));
+        assert_eq!(m.routes[0][0], 1);
+        assert!(!m.cut(2));
+        assert_eq!(m.gains[0][0], 55);
+
+        // Turning on a route for a muted output with volume == 0 unmutes and restores 40%.
+        m.apply(Route(2, 1));
+        assert_eq!(m.routes[0][2], 2);
+        assert!(!m.cut(4));
+        assert_eq!(m.gains[0][2], 40);
     }
 }

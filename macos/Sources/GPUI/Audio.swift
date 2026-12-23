@@ -51,7 +51,7 @@ extension DisplaySession {
       model.hosts[i] = Track(
         id: audioID("h/" + host.hostId), name: host.name,
         icon: host.osLabel.contains("Win") ? "win" : "mac",
-        volume: min(100, max(0, host.volume)), muted: host.muted,
+        volume: min(100, max(1, host.volume)), muted: false,
         hint: host.captureUnavailableHint ?? host.osLabel)
     }
     for o in a.outputs.filter({ $0.isOnline }).prefix(30) {
@@ -145,7 +145,7 @@ extension DisplaySession {
         if mute {
           a.toggleHostMute(hostId: h.hostId)
         } else {
-          a.commitHostVolume(hostId: h.hostId, volume: v)
+          a.commitHostVolume(hostId: h.hostId, volume: max(1, v))
         }
       } else if let out {
         if mute {
