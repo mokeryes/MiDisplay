@@ -4,8 +4,8 @@
 
 use midisplay_core::{
     md_media_clock_create, md_media_clock_destroy, md_media_create, md_media_destroy,
-    md_media_next_sequence, md_media_packet, md_media_public_key, md_media_receive, MdMediaClock,
-    MdMediaSession,
+    md_media_make_probe, md_media_next_sequence, md_media_packet, md_media_public_key,
+    md_media_receive, MdMediaClock, MdMediaSession,
 };
 
 struct MediaPair {
@@ -393,4 +393,266 @@ fn md_media_receive_returns_zero_for_filtered_probes_and_minus7_for_tampered_cip
         )
     };
     assert_eq!(rc_bad_probe, -7, "tampered probe ciphertext must return -7");
+}
+
+#[test]
+fn md_media_make_probe_rejects_invalid_arguments() {
+    let pair = MediaPair::new([0x31; 16], [0x32; 16]);
+    let valid_uuid = b"aaaaaaaa-0000-0000-0000-000000000001";
+    let bad_uuid = b"zzzzzzzz-0000-0000-0000-000000000001";
+    let non_utf8 = [0xffu8; 36];
+    let mut out = [0u8; 100];
+
+    // SAFETY: Testing explicit null/argument validation paths.
+    unsafe {
+        assert_eq!(
+            md_media_make_probe(
+                std::ptr::null(),
+                valid_uuid.as_ptr(),
+                1,
+                0,
+                out.as_mut_ptr()
+            ),
+            -1
+        );
+        assert_eq!(
+            md_media_make_probe(pair.sink_sess, std::ptr::null(), 1, 0, out.as_mut_ptr()),
+            -1
+        );
+        assert_eq!(
+            md_media_make_probe(
+                pair.sink_sess,
+                valid_uuid.as_ptr(),
+                1,
+                0,
+                std::ptr::null_mut()
+            ),
+            -1
+        );
+        assert_eq!(
+            md_media_make_probe(pair.sink_sess, valid_uuid.as_ptr(), 1, 4, out.as_mut_ptr()),
+            -1
+        );
+        assert_eq!(
+            md_media_make_probe(pair.sink_sess, valid_uuid.as_ptr(), 0, 0, out.as_mut_ptr()),
+            -1
+        );
+        assert_eq!(
+            md_media_make_probe(pair.sink_sess, bad_uuid.as_ptr(), 1, 0, out.as_mut_ptr()),
+            -1
+        );
+        assert_eq!(
+            md_media_make_probe(pair.sink_sess, non_utf8.as_ptr(), 1, 0, out.as_mut_ptr()),
+            -1
+        );
+    }
+}
+
+#[test]
+fn md_media_make_probe_roundtrip_replay_isolation_and_non_m2_open() {
+    let mut pubkey = [0u8; 32];
+    // SAFETY: 32-byte writable buffer.
+    assert_eq!(unsafe { md_media_public_key(pubkey.as_mut_ptr()) }, 0);
+    let pub_hex: String = pubkey.iter().map(|b| format!("{b:02x}")).collect();
+
+    let salt_a = [0x41u8; 16];
+    let salt_b = [0x42u8; 16];
+    // SAFETY: Fixed-size salts and 64-byte hex key.
+    let sess_a = unsafe {
+        md_media_create(
+            salt_a.as_ptr(),
+            salt_b.as_ptr(),
+            pub_hex.as_ptr(),
+            pub_hex.len(),
+        )
+    };
+    let sess_b = unsafe {
+        md_media_create(
+            salt_b.as_ptr(),
+            salt_a.as_ptr(),
+            pub_hex.as_ptr(),
+            pub_hex.len(),
+        )
+    };
+    assert!(!sess_a.is_null());
+    assert!(!sess_b.is_null());
+
+    let uuid_a = b"11111111-2222-3333-4444-555555555551";
+    let uuid_b = b"11111111-2222-3333-4444-555555555552";
+    // SAFETY: 36-byte canonical UUIDs.
+    let clock_a = unsafe { md_media_clock_create(uuid_a.as_ptr(), 1, 0) };
+    let clock_b = unsafe { md_media_clock_create(uuid_b.as_ptr(), 2, 1) };
+    assert!(!clock_a.is_null());
+    assert!(!clock_b.is_null());
+
+    let t0 = 2_000_000_000_000_000i64;
+    let mut probe = [0u8; 100];
+    // SAFETY: Live session, 36-byte UUID, 100-byte writable frame buffer.
+    assert_eq!(
+        unsafe { md_media_make_probe(sess_a, uuid_a.as_ptr(), 1, 0, probe.as_mut_ptr()) },
+        0
+    );
+    assert_eq!(&probe[..4], b"MDA2");
+    assert_eq!(probe[5], 0xfe);
+    assert_eq!(probe[6], 1);
+    assert_eq!(probe[7], 0);
+    assert_ne!(
+        &probe[64..100],
+        uuid_a.as_slice(),
+        "probe payload must be encrypted and must not expose plaintext UUID"
+    );
+
+    let mut replay_probe = probe;
+    let mut reply = [0u8; 100];
+    let mut scratch = [0u8; 100];
+
+    // Receiver B opens active probe and produces a 100B kind=2 reply without delivering audio.
+    let rc_b = unsafe {
+        md_media_receive(
+            clock_b,
+            sess_b,
+            probe.as_mut_ptr(),
+            probe.len(),
+            t0,
+            reply.as_mut_ptr(),
+        )
+    };
+    assert_eq!(rc_b, 2);
+
+    // Replaying the same probe must be rejected by the dedicated 0xfe replay window (-7).
+    let rc_replay = unsafe {
+        md_media_receive(
+            clock_b,
+            sess_b,
+            replay_probe.as_mut_ptr(),
+            replay_probe.len(),
+            t0 + 10,
+            scratch.as_mut_ptr(),
+        )
+    };
+    assert_eq!(rc_replay, -7);
+
+    // Audio sequence 1 must remain completely untouched by md_media_make_probe.
+    let mut audio = [0u8; 40 + 960];
+    audio[..4].copy_from_slice(b"MDA2");
+    audio[4] = 0x98;
+    audio[5] = 0x01;
+    audio[6..8].copy_from_slice(&240u16.to_be_bytes());
+    audio[8..12].copy_from_slice(&1u32.to_be_bytes());
+    audio[16..24].copy_from_slice(&t0.to_be_bytes());
+    audio[40..].fill(0x55);
+    assert_eq!(
+        unsafe { md_media_packet(sess_a, audio.as_mut_ptr(), audio.len(), 1) },
+        0
+    );
+    let rc_audio = unsafe {
+        md_media_receive(
+            clock_b,
+            sess_b,
+            audio.as_mut_ptr(),
+            audio.len(),
+            t0 + 50,
+            scratch.as_mut_ptr(),
+        )
+    };
+    assert_eq!(rc_audio & 1, 1, "audio seq=1 must open and render cleanly");
+
+    // Returning B's kind=2 reply to A (with no tracked path / pending == None) returns 0 cleanly.
+    let rc_a = unsafe {
+        md_media_receive(
+            clock_a,
+            sess_a,
+            reply.as_mut_ptr(),
+            reply.len(),
+            t0 + 100,
+            scratch.as_mut_ptr(),
+        )
+    };
+    assert_eq!(rc_a, 0);
+
+    // Non-M2 receiver path: md_media_packet(..., sequence=0) opens the 0xfe kind=1 probe cleanly.
+    let mut probe2 = [0u8; 100];
+    assert_eq!(
+        unsafe { md_media_make_probe(sess_a, uuid_a.as_ptr(), 1, 0, probe2.as_mut_ptr()) },
+        0
+    );
+    assert_eq!(
+        unsafe { md_media_packet(sess_b, probe2.as_mut_ptr(), probe2.len(), 0) },
+        0
+    );
+    assert_eq!(probe2[5], 0xfe);
+    assert_eq!(probe2[6], 1);
+    assert_eq!(probe2[7], 0);
+    assert_eq!(&probe2[64..100], uuid_a.as_slice());
+
+    // SAFETY: Destroy owned live handles exactly once.
+    unsafe {
+        md_media_clock_destroy(clock_a);
+        md_media_clock_destroy(clock_b);
+        md_media_destroy(sess_a);
+        md_media_destroy(sess_b);
+    }
+}
+
+#[test]
+fn md_media_make_probe_is_thread_safe_across_concurrent_senders() {
+    #[derive(Clone, Copy)]
+    struct SharedSession(*const MdMediaSession);
+    impl SharedSession {
+        fn as_ptr(self) -> *const MdMediaSession {
+            self.0
+        }
+    }
+    // SAFETY: `MdMediaSession` wraps `MediaChannel` which is Send + Sync and `md_media_make_probe`
+    // only borrows `&MdMediaSession`.
+    unsafe impl Send for SharedSession {}
+    unsafe impl Sync for SharedSession {}
+
+    let pair = MediaPair::new([0x51; 16], [0x52; 16]);
+    let shared = SharedSession(pair.src_sess);
+    let uuid = *b"bbbbbbbb-0000-0000-0000-000000000002";
+
+    const THREADS: usize = 8;
+    const PER_THREAD: usize = 16;
+
+    let mut handles = Vec::with_capacity(THREADS);
+    for _ in 0..THREADS {
+        let sess = shared;
+        handles.push(std::thread::spawn(move || {
+            let mut frames = Vec::with_capacity(PER_THREAD);
+            for _ in 0..PER_THREAD {
+                let mut frame = [0u8; 100];
+                // SAFETY: Session outlives all spawned threads; buffers are local and valid.
+                let rc = unsafe {
+                    md_media_make_probe(sess.as_ptr(), uuid.as_ptr(), 2, 1, frame.as_mut_ptr())
+                };
+                assert_eq!(rc, 0);
+                frames.push(frame);
+            }
+            frames
+        }));
+    }
+
+    let mut all_frames = Vec::with_capacity(THREADS * PER_THREAD);
+    for h in handles {
+        all_frames.extend(h.join().expect("sender thread must not panic"));
+    }
+    assert_eq!(all_frames.len(), THREADS * PER_THREAD);
+
+    // Every concurrently produced probe must have a distinct sequence and open cleanly on peer.
+    let mut reply = [0u8; 100];
+    let base_t = 3_000_000_000_000_000i64;
+    for (idx, frame) in all_frames.iter_mut().enumerate() {
+        let rc = unsafe {
+            md_media_receive(
+                pair.sink_clk,
+                pair.sink_sess,
+                frame.as_mut_ptr(),
+                frame.len(),
+                base_t + idx as i64,
+                reply.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 2, "concurrent probe #{idx} failed peer verification");
+    }
 }
