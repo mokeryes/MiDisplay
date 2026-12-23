@@ -347,6 +347,17 @@ namespace AudioMixer
         bool operator==(VolumeMuteState const&) const = default;
     };
 
+    inline void NormalizeHostSourceState(VolumeMuteState& st) noexcept
+    {
+        int const vol = std::clamp(st.volume, 0, 100);
+        int const pre = std::clamp(st.preMuteVolume, 0, 100);
+        int effective = vol > 0 ? vol : (pre > 0 ? pre : kDefaultHostRestoreVolume);
+        effective = std::clamp(effective, 1, 100);
+        st.volume = effective;
+        st.preMuteVolume = effective;
+        st.muted = false;
+    }
+
     struct DistributedAudioMixerState
     {
         std::optional<std::string> activeMicGlobalId;
@@ -2788,7 +2799,22 @@ namespace AudioMixer
             ToggleMute(it->second, kDefaultMicRestoreVolume, stamp);
         }
 
-        static void ToggleHostMute(
+        static VolumeMuteState& SetHostVolume(
+            DistributedAudioMixerState& state,
+            std::string const& hostId,
+            int volume,
+            EntityVersionStamp const& stamp)
+        {
+            int const clamped = std::clamp(volume, 1, 100);
+            auto& entry = state.hostSources[hostId];
+            entry.volume = clamped;
+            entry.preMuteVolume = clamped;
+            entry.muted = false;
+            entry.stamp = stamp;
+            return entry;
+        }
+
+        static VolumeMuteState& ToggleHostMute(
             DistributedAudioMixerState& state,
             std::string const& hostId,
             EntityVersionStamp const& stamp)
@@ -2799,7 +2825,53 @@ namespace AudioMixer
                 VolumeMuteState init{ kDefaultHostRestoreVolume, kDefaultHostRestoreVolume, false, stamp };
                 it = state.hostSources.emplace(hostId, init).first;
             }
-            ToggleMute(it->second, kDefaultHostRestoreVolume, stamp);
+            NormalizeHostSourceState(it->second);
+            it->second.stamp = stamp;
+            return it->second;
+        }
+
+        static std::optional<VolumeMuteState> UnmuteOutputOnRouteConnectIfNeeded(
+            DistributedAudioMixerState& state,
+            std::string const& outputGlobalId,
+            EntityVersionStamp const& stamp,
+            bool isSuspendedByDisconnect = false)
+        {
+            if (isSuspendedByDisconnect)
+            {
+                return std::nullopt;
+            }
+            auto it = state.outputDevices.find(outputGlobalId);
+            if (it == state.outputDevices.end() || !it->second.muted)
+            {
+                return std::nullopt;
+            }
+            int restored = it->second.volume > 0
+                ? it->second.volume
+                : (it->second.preMuteVolume > 0 ? it->second.preMuteVolume : kDefaultOutputRestoreVolume);
+            restored = std::clamp(restored, 1, 100);
+            it->second.volume = restored;
+            it->second.preMuteVolume = restored;
+            it->second.muted = false;
+            it->second.stamp = stamp;
+            return it->second;
+        }
+
+        static std::optional<VolumeMuteState> UnmuteOutputOnRouteConnectIfNeeded(
+            DistributedAudioMixerState& state,
+            std::vector<AudioEndpointDescriptor> const& catalog,
+            std::string const& outputGlobalId,
+            EntityVersionStamp const& stamp)
+        {
+            bool suspended = false;
+            for (auto const& ep : catalog)
+            {
+                if (!ep.isInput && ep.globalId == outputGlobalId && ep.isSuspendedByDisconnect)
+                {
+                    suspended = true;
+                    break;
+                }
+            }
+            return UnmuteOutputOnRouteConnectIfNeeded(state, outputGlobalId, stamp, suspended);
         }
 
         static void ToggleOutputMute(
@@ -2945,6 +3017,11 @@ namespace AudioMixer
 
             mergeMap(local.micStates, remote.micStates);
             mergeMap(local.hostSources, remote.hostSources);
+            for (auto& [hid, hSt] : local.hostSources)
+            {
+                (void)hid;
+                NormalizeHostSourceState(hSt);
+            }
             mergeMap(local.outputDevices, remote.outputDevices);
 
             for (auto const& [hostId, rStamp] : remote.micReceiverStamps)
@@ -3049,6 +3126,13 @@ namespace AudioMixer
                 }
             }
 
+            // 兼容路由推导完成后，再对远端主机音源执行无静音归一化，防止旧包让主机卡在 muted = true
+            for (auto& [hid, hSt] : remote.hostSources)
+            {
+                (void)hid;
+                NormalizeHostSourceState(hSt);
+            }
+
             MergeRemoteState(local, remote);
         }
 
@@ -3093,8 +3177,9 @@ namespace AudioMixer
             }
 
             std::map<std::string, VolumeMuteState>* targetMap = nullptr;
+            bool const isHost = (mut.entityKind == "host");
             if (mut.entityKind == "mic") targetMap = &local.micStates;
-            else if (mut.entityKind == "host") targetMap = &local.hostSources;
+            else if (isHost) targetMap = &local.hostSources;
             else if (mut.entityKind == "output") targetMap = &local.outputDevices;
             if (!targetMap) return false;
 
@@ -3106,8 +3191,16 @@ namespace AudioMixer
                 st.preMuteVolume = std::clamp(mut.preMuteVolume, 0, 100);
                 st.muted = mut.muted;
                 st.stamp = rStamp;
+                if (isHost)
+                {
+                    NormalizeHostSourceState(st);
+                }
                 (*targetMap)[mut.entityId] = std::move(st);
                 return true;
+            }
+            if (isHost && (it->second.muted || it->second.volume <= 0))
+            {
+                NormalizeHostSourceState(it->second);
             }
             return false;
         }
