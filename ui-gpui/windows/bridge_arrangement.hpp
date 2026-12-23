@@ -67,6 +67,9 @@ struct TopoMonitorDto
     bool off{ false };
     bool offline{ false };
     bool activeOnLocal{ false };
+    std::string hardwareSwitchKind{ "none" }; // "none" | "smart" | "ddc" | "peerDdc"
+    bool needsSmartPairing{ false };
+    int32_t remoteLight{ -1 };
 
     bool operator==(const TopoMonitorDto&) const = default;
 };
@@ -135,6 +138,14 @@ struct LayoutPlacementMm
     bool operator==(const LayoutPlacementMm&) const = default;
 };
 
+enum class TopologyActivateResult : uint8_t
+{
+    Ok = 0,
+    SwitchUnavailable,
+    Protected,
+    Denied,
+};
+
 struct IArrangementHost
 {
     virtual ~IArrangementHost() = default;
@@ -181,6 +192,22 @@ struct IArrangementHost
     {
         (void)portId;
         outProtected = false;
+        return false;
+    }
+    virtual TopologyActivateResult TopologyActivateEx(uint32_t portId, uint32_t mode)
+    {
+        (void)mode;
+        bool isProtected = false;
+        if (TopologyActivate(portId, isProtected))
+        {
+            return TopologyActivateResult::Ok;
+        }
+        return isProtected ? TopologyActivateResult::Protected : TopologyActivateResult::Denied;
+    }
+    virtual bool TopologyLight(uint32_t monitorId, uint32_t value)
+    {
+        (void)monitorId;
+        (void)value;
         return false;
     }
     virtual bool TopologyPortLabel(uint32_t portId, uint32_t presetCode, std::string_view customText)
@@ -550,6 +577,14 @@ inline bool SerializeArrangementSection(
             w.KeyBool("off", m.off);
             w.KeyBool("offline", m.offline);
             w.KeyBool("activeOnLocal", m.activeOnLocal);
+            std::string_view const normSwitchKind =
+                (m.hardwareSwitchKind == "smart" || m.hardwareSwitchKind == "ddc" ||
+                 m.hardwareSwitchKind == "peerDdc" || m.hardwareSwitchKind == "none")
+                    ? std::string_view(m.hardwareSwitchKind)
+                    : std::string_view("none");
+            w.KeyString("hardwareSwitchKind", normSwitchKind);
+            w.KeyBool("needsSmartPairing", m.needsSmartPairing);
+            w.KeyInt("remoteLight", m.remoteLight < 0 ? -1 : std::clamp(m.remoteLight, 0, 100));
 
             w.Key("ports");
             w.BeginArray();
@@ -797,16 +832,30 @@ public:
         }
         if (cmd.op == "layout.topo.activate")
         {
-            if (cmd.key == 0u || cmd.value != 1u)
+            if (cmd.key == 0u || (cmd.value != 1u && cmd.value != 2u))
             {
                 return "layoutDenied";
             }
-            bool isProtected = false;
-            if (host.TopologyActivate(cmd.key, isProtected))
+            switch (host.TopologyActivateEx(cmd.key, cmd.value))
             {
+            case TopologyActivateResult::Ok:
                 return "ok";
+            case TopologyActivateResult::SwitchUnavailable:
+                return "switchUnavailable";
+            case TopologyActivateResult::Protected:
+                return "protected";
+            case TopologyActivateResult::Denied:
+            default:
+                return "layoutDenied";
             }
-            return isProtected ? "protected" : "layoutDenied";
+        }
+        if (cmd.op == "layout.topo.light")
+        {
+            if (cmd.key == 0u || cmd.value > 100u)
+            {
+                return "denied";
+            }
+            return host.TopologyLight(cmd.key, cmd.value) ? "ok" : "denied";
         }
         if (cmd.op == "layout.topo.portLabel")
         {

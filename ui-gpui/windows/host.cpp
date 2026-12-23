@@ -9,6 +9,7 @@
 #define _UNICODE
 #endif
 #include "../probe.h"
+#include "bridge_preferences.hpp"
 #include "ipc_protocol.hpp"
 #include "native_dialogs_win32.hpp"
 #include "snapshot.hpp"
@@ -51,6 +52,7 @@ struct PendingRenamePrompt
 
 std::deque<std::string> pendingJsonCommands;
 std::optional<PendingRenamePrompt> pendingRenamePrompt;
+std::optional<RECT> lastHudTargetRect;
 uint64_t lastSnapshotSession{ 0u };
 uint32_t lastSnapshotGeneration{ 0u };
 
@@ -123,6 +125,7 @@ bool ExtractUintField(std::string_view json, std::string_view keyPattern, uint64
 void TrackSnapshotMeta(const char* data, size_t len) noexcept
 {
     if (!data || len == 0) return;
+    std::string_view full(data, len);
     std::string_view head(data, (std::min)(len, size_t(256u)));
     uint64_t sess = 0u;
     uint64_t gen = 0u;
@@ -133,6 +136,14 @@ void TrackSnapshotMeta(const char* data, size_t len) noexcept
     if (ExtractUintField(head, "\"generation\":", gen) && gen > 0u && gen <= 0xFFFFFFFFu)
     {
         lastSnapshotGeneration = static_cast<uint32_t>(gen);
+    }
+    if (auto rect = MiDisplay::GpuiIpc::ExtractLevelTargetRectFromSnapshotJson(full))
+    {
+        lastHudTargetRect = RECT{ (*rect)[0], (*rect)[1], (*rect)[2], (*rect)[3] };
+    }
+    else
+    {
+        lastHudTargetRect.reset();
     }
 }
 
@@ -555,6 +566,37 @@ void issue(unsigned code, unsigned arg = 0)
         fail();
 }
 
+UINT GetMonitorDpi(HMONITOR monitor, HWND fallbackWin) noexcept
+{
+    if (monitor)
+    {
+        using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+        static GetDpiForMonitorFn const s_getDpiForMonitor = []() -> GetDpiForMonitorFn {
+            HMODULE shcore = GetModuleHandleW(L"Shcore.dll");
+            if (!shcore)
+                shcore = LoadLibraryW(L"Shcore.dll");
+            if (!shcore)
+                return nullptr;
+            return reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(shcore, "GetDpiForMonitor"));
+        }();
+        if (s_getDpiForMonitor)
+        {
+            UINT dpiX = 0u, dpiY = 0u;
+            // MDT_EFFECTIVE_DPI = 0
+            if (SUCCEEDED(s_getDpiForMonitor(monitor, 0, &dpiX, &dpiY)) && dpiX >= 48u)
+            {
+                return dpiX;
+            }
+        }
+    }
+    if (fallbackWin)
+    {
+        if (UINT const winDpi = GetDpiForWindow(fallbackWin); winDpi >= 48u)
+            return winDpi;
+    }
+    return 96u;
+}
+
 bool clipPopup(HWND win, unsigned role)
 {
     RECT frame{}, client{};
@@ -562,7 +604,20 @@ bool clipPopup(HWND win, unsigned role)
     const auto dpi = GetDpiForWindow(win);
     if (!dpi || !GetWindowRect(win, &frame) || !GetClientRect(win, &client) || !ClientToScreen(win, &origin))
         return false;
-    const int diameter = role == 3 ? client.bottom : 2 * md_panel_radius(client.right, dpi);
+    int diameter = 0;
+    if (role == 3)
+    {
+        diameter = client.bottom;
+    }
+    else if (role == 16)
+    {
+        int const r = static_cast<int>(std::ceil(21.0f * static_cast<float>(dpi) / 96.0f));
+        diameter = 2 * r;
+    }
+    else
+    {
+        diameter = 2 * md_panel_radius(client.right, dpi);
+    }
     OffsetRect(&client, origin.x - frame.left, origin.y - frame.top);
     HRGN region = CreateRoundRectRgn(client.left, client.top, client.right + 1, client.bottom + 1, diameter, diameter);
     if (!region)
@@ -640,8 +695,12 @@ void configure(HWND win, unsigned role)
         panel = win;
         SetWindowSubclass(win, WindowActivateSubclassProc, kPanelSubclassId, 0);
         SetWindowTextW(win, L"MiDisplay Panel");
-        if (!clipPopup(win, role))
-            std::fprintf(stderr, "Could not clip the shortcut panel\n");
+        auto const style = GetWindowLongPtrW(win, GWL_EXSTYLE);
+        if ((style & WS_EX_LAYERED) != 0)
+        {
+            SetWindowLongPtrW(win, GWL_EXSTYLE, style & ~WS_EX_LAYERED);
+            flags |= SWP_FRAMECHANGED;
+        }
         x = info.rcWork.right - width;
         y = info.rcWork.bottom - height;
         if (info.rcWork.top > info.rcMonitor.top)
@@ -660,35 +719,101 @@ void configure(HWND win, unsigned role)
     else if (role == 3)
     {
         SetWindowTextW(win, L"MiDisplay HUD");
+        auto const style = GetWindowLongPtrW(win, GWL_EXSTYLE);
+        SetWindowLongPtrW(win, GWL_EXSTYLE, (style & ~WS_EX_LAYERED) | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT);
+        flags |= SWP_FRAMECHANGED;
+
+        HMONITOR targetMonitor = nullptr;
+        if (lastHudTargetRect.has_value())
+        {
+            RECT target = *lastHudTargetRect;
+            targetMonitor = MonitorFromRect(&target, MONITOR_DEFAULTTONEAREST);
+        }
+        else
+        {
+            POINT cursor{};
+            if (GetCursorPos(&cursor))
+                targetMonitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        }
+        if (!targetMonitor)
+            targetMonitor = monitor;
+        MONITORINFO targetInfo{};
+        targetInfo.cbSize = sizeof targetInfo;
+        if (!GetMonitorInfoW(targetMonitor, &targetInfo))
+            targetInfo = info;
+
+        UINT const targetDpi = GetMonitorDpi(targetMonitor, win);
+        width = MulDiv(316, static_cast<int>(targetDpi), 96);
+        height = MulDiv(68, static_cast<int>(targetDpi), 96);
+        int const bottomInset = MulDiv(74, static_cast<int>(targetDpi), 96);
+        x = targetInfo.rcWork.left + ((targetInfo.rcWork.right - targetInfo.rcWork.left) - width) / 2;
+        y = targetInfo.rcWork.bottom - bottomInset - height;
+        flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
+    }
+    else if (role == 4)
+    {
+        auto const style = GetWindowLongPtrW(win, GWL_EXSTYLE);
+        if (!preview)
+        {
+            SetWindowLongPtrW(win, GWL_EXSTYLE, (style & ~WS_EX_LAYERED) | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT);
+            flags |= SWP_FRAMECHANGED;
+        }
+        else if ((style & WS_EX_LAYERED) != 0)
+        {
+            SetWindowLongPtrW(win, GWL_EXSTYLE, style & ~WS_EX_LAYERED);
+            flags |= SWP_FRAMECHANGED;
+        }
+        screens.insert(monitor);
+        x = info.rcMonitor.left;
+        y = info.rcMonitor.top;
+        width = info.rcMonitor.right - x;
+        height = info.rcMonitor.bottom - y;
+        flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
     }
     else if (role == 16)
     {
         SetWindowTextW(win, L"MiDisplay Notice");
+        auto const style = GetWindowLongPtrW(win, GWL_EXSTYLE);
+        // Keep notice clickable so the user can open settings or dismiss.
+        SetWindowLongPtrW(win, GWL_EXSTYLE, (style & ~WS_EX_LAYERED) | WS_EX_NOACTIVATE);
+        flags |= SWP_FRAMECHANGED;
+
+        HMONITOR primaryMon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO primaryInfo{};
+        primaryInfo.cbSize = sizeof primaryInfo;
+        if (!primaryMon || !GetMonitorInfoW(primaryMon, &primaryInfo))
+        {
+            primaryMon = monitor;
+            primaryInfo = info;
+        }
+        UINT const targetDpi = GetMonitorDpi(primaryMon, win);
+        int const margin = MulDiv(20, static_cast<int>(targetDpi), 96);
+        width = MulDiv(347, static_cast<int>(targetDpi), 96);
+        height = MulDiv(77, static_cast<int>(targetDpi), 96);
+        x = primaryInfo.rcWork.right - width - margin;
+        y = primaryInfo.rcWork.top + margin;
+        flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
     }
 
-    if (role == 3 || role == 4)
-    {
-        if (role == 3 || !preview)
-        {
-            auto style = GetWindowLongPtrW(win, GWL_EXSTYLE);
-            SetWindowLongPtrW(win, GWL_EXSTYLE, style | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED);
-            if (!SetLayeredWindowAttributes(win, 0, 255, LWA_ALPHA))
-                return fail();
-            if (role == 3 && !clipPopup(win, role))
-                std::fprintf(stderr, "Could not clip the HUD\n");
-        }
-        if (role == 4)
-        {
-            screens.insert(monitor);
-            x = info.rcMonitor.left;
-            y = info.rcMonitor.top;
-            width = info.rcMonitor.right - x;
-            height = info.rcMonitor.bottom - y;
-            flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
-        }
-    }
     if (!SetWindowPos(win, role == 2 ? HWND_NOTOPMOST : HWND_TOPMOST, x, y, width, height, flags))
         return fail();
+
+    // Always clip AFTER SetWindowPos so cross-DPI reuse computes HRGN from the new monitor's client rect.
+    if (role == 1)
+    {
+        if (!clipPopup(win, 1))
+            std::fprintf(stderr, "Could not clip the shortcut panel\n");
+    }
+    else if (role == 3)
+    {
+        if (!clipPopup(win, 3))
+            std::fprintf(stderr, "Could not clip the HUD\n");
+    }
+    else if (role == 16)
+    {
+        if (!clipPopup(win, 16))
+            std::fprintf(stderr, "Could not clip the notice\n");
+    }
 
     if (preview)
     {
