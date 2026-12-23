@@ -745,6 +745,10 @@ private:
         PeerProtocol::PhysicalTopologyConfig const& prevConfig,
         PeerProtocol::PhysicalTopologyConfig const& nextConfig);
     void ReconcilePhysicalTopologyAudio();
+    void LogAudioTopologyBindingDiagnostics(
+        std::vector<AudioMixer::AudioEndpointDescriptor> const& catalog,
+        PhysicalTopology::ResolvedPhysicalTopology const& resolved,
+        AudioMixer::PhysicalTopologyAudioProjection const& proj) const;
     void SyncAudioMixerRoutingAndHardware();
     void SendLocalAudioHelloOnlyToPeer(bool requestReply, char const* reason);
     void MaybeSelfHealMissingPeerAudioSession(std::string const& reason);
@@ -966,6 +970,8 @@ private:
     bool m_lastSentWantSystemAudio{ false };
     bool m_lastSentWantActiveMic{ false };
     std::string m_lastSentAudioCatalogSig;
+    mutable std::string m_lastAudioTopoDiagSig;
+    std::string m_lastTopoAudioVisibilitySig;
     std::map<std::string, AudioMixer::CoalescedRoutingCoordinator::HwVolumeRequest> m_lastRequestedHwVolumeByUid;
     AudioMixer::AudioEventDedupWindow m_audioStepDedupWindow;
     mutable std::unordered_map<std::string, uint64_t> m_audioOutputSortRank;

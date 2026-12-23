@@ -156,6 +156,62 @@ namespace PhysicalTopology
         }
     }
 
+    // 剥离 OS 自动附加的孤立重复序号后缀（如 "Mi Monitor (2)" -> "Mi Monitor"），与 macOS PhysicalTopology.swift 逐条对称。
+    // 严格限定 1..99 且括号前至少一个空格；保留 (0)、(01)、4 位年份 (2025)、接口名 (HDMI) 以及孤立 " (2)"。
+    inline std::string StripOsDuplicateOrdinalSuffix(std::string_view raw)
+    {
+        auto isAsciiWs = [](char c) noexcept -> bool {
+            return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+        };
+        size_t start = 0u;
+        while (start < raw.size() && isAsciiWs(raw[start]))
+        {
+            ++start;
+        }
+        size_t end = raw.size();
+        while (end > start && isAsciiWs(raw[end - 1u]))
+        {
+            --end;
+        }
+        std::string_view const trimmed = raw.substr(start, end - start);
+        if (trimmed.size() >= 5u && trimmed.back() == ')')
+        {
+            size_t const openPos = trimmed.rfind('(');
+            if (openPos != std::string_view::npos
+                && openPos > 0u
+                && trimmed[openPos - 1u] == ' ')
+            {
+                std::string_view const digits = trimmed.substr(openPos + 1u, trimmed.size() - openPos - 2u);
+                bool digitsValid = (digits.size() == 1u || digits.size() == 2u)
+                    && (digits[0] >= '1' && digits[0] <= '9');
+                if (digitsValid)
+                {
+                    for (char ch : digits)
+                    {
+                        if (ch < '0' || ch > '9')
+                        {
+                            digitsValid = false;
+                            break;
+                        }
+                    }
+                }
+                if (digitsValid)
+                {
+                    std::string_view prefix = trimmed.substr(0u, openPos);
+                    while (!prefix.empty() && (prefix.back() == ' ' || prefix.back() == '\t'))
+                    {
+                        prefix.remove_suffix(1u);
+                    }
+                    if (!prefix.empty())
+                    {
+                        return std::string(prefix);
+                    }
+                }
+            }
+        }
+        return std::string(trimmed);
+    }
+
     // =========================================================================
     // 2. Resolved View-Model & OS Action Types
     // =========================================================================
@@ -892,11 +948,106 @@ namespace PhysicalTopology
                 activeOnLocal = (localEp != nullptr && localEp->descriptor.isActive);
             }
 
+            // 主机无关的规范代表名（与 macOS PhysicalTopology.swift 逐条对称，不依赖 isLocal 顺序）
+            auto trimAsciiCopy = [](std::string_view s) -> std::string {
+                size_t a = 0u;
+                while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+                size_t b = s.size();
+                while (b > a && (s[b - 1u] == ' ' || s[b - 1u] == '\t' || s[b - 1u] == '\r' || s[b - 1u] == '\n')) --b;
+                return std::string(s.substr(a, b - a));
+            };
+            std::vector<Detail::LiveEndpoint const*> namedEps;
+            namedEps.reserve(liveEps.size());
+            for (auto const* ep : liveEps)
+            {
+                if (!trimAsciiCopy(ep->descriptor.name).empty())
+                {
+                    namedEps.push_back(ep);
+                }
+            }
+            std::sort(namedEps.begin(), namedEps.end(),
+                [](Detail::LiveEndpoint const* a, Detail::LiveEndpoint const* b) {
+                    return a->endpointKey < b->endpointKey;
+                });
+
+            std::string chosenName;
+            if (!namedEps.empty())
+            {
+                struct EpNameParts
+                {
+                    std::string raw;
+                    std::string base;
+                    std::string baseLower;
+                };
+                std::vector<EpNameParts> parts;
+                parts.reserve(namedEps.size());
+                for (auto const* ep : namedEps)
+                {
+                    EpNameParts np{};
+                    np.raw = trimAsciiCopy(ep->descriptor.name);
+                    np.base = StripOsDuplicateOrdinalSuffix(np.raw);
+                    np.baseLower = Detail::ToAsciiLower(np.base);
+                    parts.push_back(std::move(np));
+                }
+
+                bool allSameBase = true;
+                for (size_t idx = 1u; idx < parts.size(); ++idx)
+                {
+                    if (parts[idx].baseLower != parts[0].baseLower)
+                    {
+                        allSameBase = false;
+                        break;
+                    }
+                }
+
+                if (allSameBase)
+                {
+                    // 分支 A：全部非空端点共享同一个 baseLower -> 优先取首个 raw == base 的干净原名，否则取首个 base
+                    for (auto const& np : parts)
+                    {
+                        if (np.raw == np.base)
+                        {
+                            chosenName = np.raw;
+                            break;
+                        }
+                    }
+                    if (chosenName.empty())
+                    {
+                        chosenName = parts.front().base;
+                    }
+                }
+                else
+                {
+                    // 分支 B：各端点 baseLower 不相同 -> 优先活跃端口绑定端点，否则按 endpointKey 升序首个端点
+                    for (auto const& p : resolvedPorts)
+                    {
+                        if (!p.active || !p.endpointKey.has_value() || p.endpointKey->empty()) continue;
+                        if (auto const* activeEp = findLiveEndpoint(*p.endpointKey))
+                        {
+                            std::string const activeRaw = trimAsciiCopy(activeEp->descriptor.name);
+                            if (!activeRaw.empty())
+                            {
+                                chosenName = StripOsDuplicateOrdinalSuffix(activeRaw);
+                                break;
+                            }
+                        }
+                    }
+                    if (chosenName.empty())
+                    {
+                        chosenName = parts.front().base;
+                    }
+                }
+            }
+            else
+            {
+                chosenName = rep->descriptor.name;
+            }
+
             ResolvedPhysicalMonitor mon{};
             mon.stableKey = stableKey;
             mon.groupId = groupId;
             mon.endpointKeys = endpointKeys;
-            mon.name = PeerProtocol::TruncateUtf8CodePointsStrict(rep->descriptor.name, 64);
+            mon.name = PeerProtocol::TruncateUtf8CodePointsStrict(chosenName, 64);
             mon.pnp = PeerProtocol::TruncateUtf8CodePointsStrict(repPnp, 16);
             mon.week = static_cast<uint32_t>((std::max)(0, repWeek));
             mon.year = static_cast<uint32_t>((std::max)(0, repYear));
@@ -1259,6 +1410,72 @@ namespace PhysicalTopology
         if (out.monitors.size() > kMaxMonitors)
         {
             out.monitors.resize(kMaxMonitors);
+        }
+
+        // 拓扑级确定性规范命名与编号（在确定性排序及 kMaxMonitors 截断之后执行，与 macOS PhysicalTopology.swift 100% 对称）
+        {
+            auto trimAsciiCopy = [](std::string_view s) -> std::string {
+                size_t a = 0u;
+                while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+                size_t b = s.size();
+                while (b > a && (s[b - 1u] == ' ' || s[b - 1u] == '\t' || s[b - 1u] == '\r' || s[b - 1u] == '\n')) --b;
+                return std::string(s.substr(a, b - a));
+            };
+
+            std::map<std::string, std::vector<size_t>> groupIndicesByLowerBase;
+            for (size_t idx = 0u; idx < out.monitors.size(); ++idx)
+            {
+                auto const& mon = out.monitors[idx];
+                if (mon.builtin) continue;
+                std::string const raw = trimAsciiCopy(mon.name);
+                if (raw.empty()) continue;
+                std::string const base = StripOsDuplicateOrdinalSuffix(raw);
+                std::string const key = Detail::ToAsciiLower(base);
+                groupIndicesByLowerBase[key].push_back(idx);
+            }
+
+            for (auto const& [lowerKey, indices] : groupIndicesByLowerBase)
+            {
+                (void)lowerKey;
+                if (indices.empty()) continue;
+
+                std::string displayBase;
+                for (size_t idx : indices)
+                {
+                    std::string const raw = trimAsciiCopy(out.monitors[idx].name);
+                    std::string const base = StripOsDuplicateOrdinalSuffix(raw);
+                    if (raw == base)
+                    {
+                        displayBase = raw;
+                        break;
+                    }
+                }
+                if (displayBase.empty())
+                {
+                    displayBase = StripOsDuplicateOrdinalSuffix(trimAsciiCopy(out.monitors[indices[0]].name));
+                }
+
+                if (indices.size() >= 2u)
+                {
+                    for (size_t k = 0u; k < indices.size(); ++k)
+                    {
+                        std::string const suffix = " (" + std::to_string(k + 1u) + ")";
+                        size_t const maxBaseCodePoints = (64u > suffix.size()) ? (64u - suffix.size()) : 0u;
+                        out.monitors[indices[k]].name =
+                            PeerProtocol::TruncateUtf8CodePointsStrict(displayBase, maxBaseCodePoints) + suffix;
+                    }
+                }
+                else
+                {
+                    size_t const idx = indices[0];
+                    std::string const raw = trimAsciiCopy(out.monitors[idx].name);
+                    std::string const base = StripOsDuplicateOrdinalSuffix(raw);
+                    if (out.monitors[idx].merged || raw != base)
+                    {
+                        out.monitors[idx].name = PeerProtocol::TruncateUtf8CodePointsStrict(displayBase, 64);
+                    }
+                }
+            }
         }
 
         return out;

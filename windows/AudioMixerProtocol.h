@@ -1282,7 +1282,9 @@ namespace AudioMixer
     } // namespace CatalogMatchDetail
 
     // 原地将真实本地 WASAPI .DisplaySpeaker 端点与在线/软断开外接屏配对（对齐 macOS AudioMixerCoordinator）：
-    // 匹配优先级：Tier 1 ContainerID 精确匹配 > Tier 2 transportFamily(HDMI/DP)+型号匹配 > Tier 3 名称/关键字/单屏兜底。
+    // 两阶段全局分层匹配（Two-Phase Global Tiered Matching）：
+    //   Phase 1（isInactive == false 活跃物理屏）完整跑完 Pass A..F，确保软断开屏绝不抢占活跃屏；
+    //   Phase 2（isInactive == true 软断开物理屏）仅在 Phase 1 后仍有未绑定 DisplaySpeaker 端点时执行。
     // 始终写入 physicalDisplayKey，同时保留 linkedDisplayKey 与 gainMode 原有语义（软断开目标降级 PureSoftwareDigital）。
     inline size_t BindDisplaySpeakersInPlace(
         std::vector<AudioEndpointDescriptor>& localOutputs,
@@ -1309,9 +1311,6 @@ namespace AudioMixer
         }
 
         size_t totalPhysicalCount = 0u;
-        size_t singleAnyPhysicalIdx = 0u;
-        size_t activePhysicalCount = 0u;
-        size_t singleActivePhysicalIdx = 0u;
         std::vector<std::string> lowerDisplayNames;
         std::vector<std::string> targetContainerIds;
         std::vector<std::string> targetTransports;
@@ -1326,12 +1325,6 @@ namespace AudioMixer
             if (onlineDisplays[i].hasPhysicalDisplay)
             {
                 ++totalPhysicalCount;
-                singleAnyPhysicalIdx = i;
-                if (!onlineDisplays[i].isInactive)
-                {
-                    ++activePhysicalCount;
-                    singleActivePhysicalIdx = i;
-                }
             }
         }
         if (totalPhysicalCount == 0u)
@@ -1340,9 +1333,6 @@ namespace AudioMixer
                 localOutputs, originalNames, hardwareHintsByUid);
             return 0u;
         }
-
-        std::vector<bool> displayBound(onlineDisplays.size(), false);
-        size_t boundCount = 0u;
 
         auto findHintFor = [&](AudioEndpointDescriptor const& ep) -> LocalSpeakerHardwareHint const* {
             if (auto it = hardwareHintsByUid.find(ep.platformUid); it != hardwareHintsByUid.end())
@@ -1356,211 +1346,259 @@ namespace AudioMixer
             return nullptr;
         };
 
-        auto findMatchIndex = [&](
-            std::string const& epLower,
-            std::string const& epContainerId,
-            std::string const& epTransport,
-            std::string const& epDescLower) -> std::optional<size_t>
+        struct DisplaySpeakerEpInfo
         {
-            auto nameMatches = [&](size_t i) -> bool {
-                std::string const& dn = lowerDisplayNames[i];
-                if (dn.empty()) return false;
-                if (!epLower.empty()
-                    && (epLower.find(dn) != std::string::npos || dn.find(epLower) != std::string::npos))
-                {
-                    return true;
-                }
-                if (!epDescLower.empty()
-                    && (epDescLower.find(dn) != std::string::npos || dn.find(epDescLower) != std::string::npos))
-                {
-                    return true;
-                }
-                return false;
-            };
-
-            // Tier 1: ContainerID 精确匹配（最高优先级，忽略大小写且已过滤全零 GUID）
-            if (!epContainerId.empty())
-            {
-                for (int unusedPass = 0; unusedPass < 2; ++unusedPass)
-                {
-                    bool const onlyUnused = (unusedPass == 0);
-                    for (int activePass = 0; activePass < 2; ++activePass)
-                    {
-                        bool const onlyActive = (activePass == 0);
-                        for (size_t i = 0u; i < onlineDisplays.size(); ++i)
-                        {
-                            if (!onlineDisplays[i].hasPhysicalDisplay) continue;
-                            if (onlyUnused && displayBound[i]) continue;
-                            if (onlyActive && onlineDisplays[i].isInactive) continue;
-                            if (!targetContainerIds[i].empty() && targetContainerIds[i] == epContainerId)
-                            {
-                                return i;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Tier 2: transportFamily (HDMI vs DP) + EDID/型号名匹配；其次唯一同接口未配对目标
-            if (!epTransport.empty())
-            {
-                for (int unusedPass = 0; unusedPass < 2; ++unusedPass)
-                {
-                    bool const onlyUnused = (unusedPass == 0);
-                    for (int activePass = 0; activePass < 2; ++activePass)
-                    {
-                        bool const onlyActive = (activePass == 0);
-                        for (int blePass = 0; blePass < 2; ++blePass)
-                        {
-                            bool const requireBle = (blePass == 0);
-                            for (size_t i = 0u; i < onlineDisplays.size(); ++i)
-                            {
-                                if (!onlineDisplays[i].hasPhysicalDisplay) continue;
-                                if (onlyUnused && displayBound[i]) continue;
-                                if (onlyActive && onlineDisplays[i].isInactive) continue;
-                                if (requireBle && !onlineDisplays[i].supportsBleOrAdb) continue;
-                                if (targetTransports[i] != epTransport) continue;
-                                bool const modelMatch = nameMatches(i)
-                                    || ((CatalogMatchDetail::ContainsRedmiKeyword(epLower)
-                                            || CatalogMatchDetail::ContainsRedmiKeyword(epDescLower))
-                                        && CatalogMatchDetail::ContainsRedmiKeyword(lowerDisplayNames[i]));
-                                if (modelMatch)
-                                {
-                                    return i;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 若同接口仅存在唯一未配对的物理目标（如双同名屏幕一走 DP 一走 HDMI，音频名泛化为 GPU High Definition Audio）
-                for (int activePass = 0; activePass < 2; ++activePass)
-                {
-                    bool const onlyActive = (activePass == 0);
-                    std::optional<size_t> uniqueIdx;
-                    size_t matchCount = 0u;
-                    for (size_t i = 0u; i < onlineDisplays.size(); ++i)
-                    {
-                        if (!onlineDisplays[i].hasPhysicalDisplay || displayBound[i]) continue;
-                        if (onlyActive && onlineDisplays[i].isInactive) continue;
-                        if (targetTransports[i] == epTransport)
-                        {
-                            uniqueIdx = i;
-                            ++matchCount;
-                        }
-                    }
-                    if (matchCount == 1u && uniqueIdx.has_value())
-                    {
-                        return *uniqueIdx;
-                    }
-                }
-            }
-
-            // Tier 3a: 名称精确/包含匹配（活跃优先，BLE/ADB 优先，尚未配对优先）
-            for (int activePass = 0; activePass < 2; ++activePass)
-            {
-                bool const onlyActive = (activePass == 0);
-                for (int pass = 0; pass < 2; ++pass)
-                {
-                    bool const requireBle = (pass == 0);
-                    for (int unusedPass = 0; unusedPass < 2; ++unusedPass)
-                    {
-                        bool const onlyUnused = (unusedPass == 0);
-                        for (size_t i = 0u; i < onlineDisplays.size(); ++i)
-                        {
-                            if (!onlineDisplays[i].hasPhysicalDisplay) continue;
-                            if (onlyActive && onlineDisplays[i].isInactive) continue;
-                            if (requireBle && !onlineDisplays[i].supportsBleOrAdb) continue;
-                            if (onlyUnused && displayBound[i]) continue;
-                            if (nameMatches(i))
-                            {
-                                return i;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Tier 3b: Redmi / Xiaomi 关键字匹配优先绑定活跃且支持 BLE/ADB 的智能屏
-            if (CatalogMatchDetail::ContainsRedmiKeyword(epLower)
-                || CatalogMatchDetail::ContainsRedmiKeyword(epDescLower))
-            {
-                for (int activePass = 0; activePass < 2; ++activePass)
-                {
-                    bool const onlyActive = (activePass == 0);
-                    for (int unusedPass = 0; unusedPass < 2; ++unusedPass)
-                    {
-                        bool const onlyUnused = (unusedPass == 0);
-                        for (size_t i = 0u; i < onlineDisplays.size(); ++i)
-                        {
-                            if (!onlineDisplays[i].hasPhysicalDisplay) continue;
-                            if (onlyActive && onlineDisplays[i].isInactive) continue;
-                            if (onlyUnused && displayBound[i]) continue;
-                            if (onlineDisplays[i].supportsBleOrAdb)
-                            {
-                                return i;
-                            }
-                        }
-                    }
-                }
-                for (int activePass = 0; activePass < 2; ++activePass)
-                {
-                    bool const onlyActive = (activePass == 0);
-                    for (size_t i = 0u; i < onlineDisplays.size(); ++i)
-                    {
-                        if (!onlineDisplays[i].hasPhysicalDisplay) continue;
-                        if (onlyActive && onlineDisplays[i].isInactive) continue;
-                        if (!displayBound[i]) return i;
-                    }
-                }
-                for (size_t i = 0u; i < onlineDisplays.size(); ++i)
-                {
-                    if (onlineDisplays[i].hasPhysicalDisplay) return i;
-                }
-                return std::nullopt;
-            }
-
-            // Tier 3c: 唯一物理在位外接屏兜底规则
-            if (activePhysicalCount == 1u)
-            {
-                return singleActivePhysicalIdx;
-            }
-            if (activePhysicalCount == 0u && totalPhysicalCount == 1u)
-            {
-                return singleAnyPhysicalIdx;
-            }
-
-            return std::nullopt;
+            size_t outIdx{ 0u };
+            std::string epLower;
+            std::string epContainerId;
+            std::string epDescLower;
+            std::string epTransport;
+            bool epHasRedmi{ false };
+            std::optional<size_t> matchedTargetIdx;
         };
 
-        for (auto& ep : localOutputs)
+        std::vector<DisplaySpeakerEpInfo> epInfos;
+        epInfos.reserve(localOutputs.size());
+        for (size_t i = 0u; i < localOutputs.size(); ++i)
         {
+            auto& ep = localOutputs[i];
             if (ep.isInput || ep.kind != AudioEndpointKind::DisplaySpeaker)
             {
                 continue;
             }
+            // 清除参与本轮重配对的陈旧显示绑定，防止历史错绑残留
+            ep.physicalDisplayKey.reset();
+            ep.linkedDisplayKey.reset();
+
             LocalSpeakerHardwareHint const* hint = findHintFor(ep);
-            std::string const epLower = CatalogMatchDetail::ToAsciiLower(ep.displayName);
-            std::string const epContainerId = hint ? NormalizeContainerIdUtf8(hint->containerId) : std::string{};
-            std::string epTransport = hint ? NormalizeAudioTransportFamily(hint->transportFamily) : std::string{};
-            std::string const epDescLower = hint ? CatalogMatchDetail::ToAsciiLower(hint->deviceDesc) : std::string{};
-            if (epTransport.empty())
+            DisplaySpeakerEpInfo info{};
+            info.outIdx = i;
+            info.epLower = CatalogMatchDetail::ToAsciiLower(ep.displayName);
+            info.epContainerId = hint ? NormalizeContainerIdUtf8(hint->containerId) : std::string{};
+            info.epDescLower = hint ? CatalogMatchDetail::ToAsciiLower(hint->deviceDesc) : std::string{};
+            info.epTransport = hint ? NormalizeAudioTransportFamily(hint->transportFamily) : std::string{};
+            if (info.epTransport.empty())
             {
-                epTransport = NormalizeAudioTransportFamily(CatalogMatchDetail::ExtractDisplayInterfaceTag(ep.displayName));
+                info.epTransport = NormalizeAudioTransportFamily(
+                    CatalogMatchDetail::ExtractDisplayInterfaceTag(ep.displayName));
             }
-            if (epTransport.empty() && hint != nullptr)
+            if (info.epTransport.empty() && hint != nullptr)
             {
-                epTransport = NormalizeAudioTransportFamily(CatalogMatchDetail::ExtractDisplayInterfaceTag(hint->deviceDesc));
+                info.epTransport = NormalizeAudioTransportFamily(
+                    CatalogMatchDetail::ExtractDisplayInterfaceTag(hint->deviceDesc));
+            }
+            info.epHasRedmi = CatalogMatchDetail::ContainsRedmiKeyword(info.epLower)
+                || CatalogMatchDetail::ContainsRedmiKeyword(info.epDescLower);
+            epInfos.push_back(std::move(info));
+        }
+
+        std::vector<bool> displayBound(onlineDisplays.size(), false);
+
+        auto nameMatches = [&](DisplaySpeakerEpInfo const& info, size_t targetIdx) -> bool {
+            std::string const& dn = lowerDisplayNames[targetIdx];
+            if (dn.empty()) return false;
+            if (!info.epLower.empty()
+                && (info.epLower.find(dn) != std::string::npos || dn.find(info.epLower) != std::string::npos))
+            {
+                return true;
+            }
+            if (!info.epDescLower.empty()
+                && (info.epDescLower.find(dn) != std::string::npos || dn.find(info.epDescLower) != std::string::npos))
+            {
+                return true;
+            }
+            return false;
+        };
+
+        auto hasExplicitHardwareConflict = [&](DisplaySpeakerEpInfo const& info, size_t targetIdx) -> bool {
+            if (!info.epContainerId.empty()
+                && !targetContainerIds[targetIdx].empty()
+                && info.epContainerId != targetContainerIds[targetIdx])
+            {
+                return true;
+            }
+            if (!info.epTransport.empty()
+                && !targetTransports[targetIdx].empty()
+                && info.epTransport != targetTransports[targetIdx])
+            {
+                return true;
+            }
+            return false;
+        };
+
+        auto runTieredPhase = [&](bool matchInactive) {
+            auto isCandidate = [&](size_t i) -> bool {
+                return onlineDisplays[i].hasPhysicalDisplay
+                    && !displayBound[i]
+                    && (onlineDisplays[i].isInactive == matchInactive);
+            };
+            auto bindPair = [&](DisplaySpeakerEpInfo& epInfo, size_t targetIdx) {
+                epInfo.matchedTargetIdx = targetIdx;
+                displayBound[targetIdx] = true;
+            };
+
+            // Pass A (Tier 1 — Exact ContainerID)
+            for (auto& epInfo : epInfos)
+            {
+                if (epInfo.matchedTargetIdx.has_value() || epInfo.epContainerId.empty()) continue;
+                for (size_t i = 0u; i < onlineDisplays.size(); ++i)
+                {
+                    if (!isCandidate(i)) continue;
+                    if (!targetContainerIds[i].empty() && targetContainerIds[i] == epInfo.epContainerId)
+                    {
+                        bindPair(epInfo, i);
+                        break;
+                    }
+                }
             }
 
-            auto const matchIdx = findMatchIndex(epLower, epContainerId, epTransport, epDescLower);
-            if (!matchIdx.has_value())
+            // Pass B (Tier 2a — TransportFamily + Model/Name/Redmi，BLE/ADB 优先)
+            for (int blePass = 0; blePass < 2; ++blePass)
+            {
+                bool const requireBle = (blePass == 0);
+                for (auto& epInfo : epInfos)
+                {
+                    if (epInfo.matchedTargetIdx.has_value() || epInfo.epTransport.empty()) continue;
+                    for (size_t i = 0u; i < onlineDisplays.size(); ++i)
+                    {
+                        if (!isCandidate(i)) continue;
+                        if (requireBle && !onlineDisplays[i].supportsBleOrAdb) continue;
+                        if (targetTransports[i] != epInfo.epTransport) continue;
+                        bool const modelMatch = nameMatches(epInfo, i)
+                            || (epInfo.epHasRedmi && CatalogMatchDetail::ContainsRedmiKeyword(lowerDisplayNames[i]));
+                        if (modelMatch)
+                        {
+                            bindPair(epInfo, i);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Pass C (Tier 2b — 唯一未绑定同 TransportFamily)
+            for (auto& epInfo : epInfos)
+            {
+                if (epInfo.matchedTargetIdx.has_value() || epInfo.epTransport.empty()) continue;
+                std::optional<size_t> uniqueIdx;
+                size_t matchCount = 0u;
+                for (size_t i = 0u; i < onlineDisplays.size(); ++i)
+                {
+                    if (!isCandidate(i)) continue;
+                    if (targetTransports[i] == epInfo.epTransport)
+                    {
+                        uniqueIdx = i;
+                        ++matchCount;
+                    }
+                }
+                if (matchCount == 1u && uniqueIdx.has_value())
+                {
+                    bindPair(epInfo, *uniqueIdx);
+                }
+            }
+
+            // Pass D (Tier 3a — 名称精确/包含匹配，BLE/ADB 优先)
+            for (int blePass = 0; blePass < 2; ++blePass)
+            {
+                bool const requireBle = (blePass == 0);
+                for (auto& epInfo : epInfos)
+                {
+                    if (epInfo.matchedTargetIdx.has_value()) continue;
+                    for (size_t i = 0u; i < onlineDisplays.size(); ++i)
+                    {
+                        if (!isCandidate(i)) continue;
+                        if (requireBle && !onlineDisplays[i].supportsBleOrAdb) continue;
+                        if (nameMatches(epInfo, i))
+                        {
+                            bindPair(epInfo, i);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Pass E (Tier 3b — Redmi / Xiaomi 关键字匹配，BLE/ADB 优先，再匹配候选池内任意未绑定目标)
+            for (int blePass = 0; blePass < 2; ++blePass)
+            {
+                bool const requireBle = (blePass == 0);
+                for (auto& epInfo : epInfos)
+                {
+                    if (epInfo.matchedTargetIdx.has_value() || !epInfo.epHasRedmi) continue;
+                    for (size_t i = 0u; i < onlineDisplays.size(); ++i)
+                    {
+                        if (!isCandidate(i)) continue;
+                        if (requireBle && !onlineDisplays[i].supportsBleOrAdb) continue;
+                        bindPair(epInfo, i);
+                        break;
+                    }
+                }
+            }
+
+            // Pass F (Tier 3c — 唯一剩余未绑定目标兜底)
+            size_t unboundTargets = 0u;
+            size_t onlyTargetIdx = 0u;
+            for (size_t i = 0u; i < onlineDisplays.size(); ++i)
+            {
+                if (isCandidate(i))
+                {
+                    ++unboundTargets;
+                    onlyTargetIdx = i;
+                }
+            }
+            if (unboundTargets == 1u)
+            {
+                DisplaySpeakerEpInfo* chosen = nullptr;
+                for (auto& epInfo : epInfos)
+                {
+                    if (epInfo.matchedTargetIdx.has_value()) continue;
+                    if (!hasExplicitHardwareConflict(epInfo, onlyTargetIdx))
+                    {
+                        chosen = &epInfo;
+                        break;
+                    }
+                }
+                if (chosen == nullptr)
+                {
+                    for (auto& epInfo : epInfos)
+                    {
+                        if (!epInfo.matchedTargetIdx.has_value())
+                        {
+                            chosen = &epInfo;
+                            break;
+                        }
+                    }
+                }
+                if (chosen != nullptr)
+                {
+                    bindPair(*chosen, onlyTargetIdx);
+                }
+            }
+        };
+
+        // 铁律：先完整执行 Phase 1（仅活跃物理屏），仅当仍有未绑定 DisplaySpeaker 端点时才进入 Phase 2（软断开物理屏）
+        runTieredPhase(false);
+        bool hasUnboundEndpoint = false;
+        for (auto const& epInfo : epInfos)
+        {
+            if (!epInfo.matchedTargetIdx.has_value())
+            {
+                hasUnboundEndpoint = true;
+                break;
+            }
+        }
+        if (hasUnboundEndpoint)
+        {
+            runTieredPhase(true);
+        }
+
+        size_t boundCount = 0u;
+        for (auto const& epInfo : epInfos)
+        {
+            if (!epInfo.matchedTargetIdx.has_value())
             {
                 continue;
             }
-
-            auto const& target = onlineDisplays[*matchIdx];
-            displayBound[*matchIdx] = true;
+            auto& ep = localOutputs[epInfo.outIdx];
+            auto const& target = onlineDisplays[*epInfo.matchedTargetIdx];
             if (!target.physicalDisplayKey.empty())
             {
                 ep.physicalDisplayKey = target.physicalDisplayKey;

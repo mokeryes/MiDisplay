@@ -1853,6 +1853,191 @@ void TestPhysicalTopologyPanelControlFieldsAllStates()
     }
 }
 
+void TestCanonicalPhysicalTopologyNamingAndOrdinalNumbering()
+{
+    // 1. StripOsDuplicateOrdinalSuffix 边界用例
+    assert(PhysicalTopology::StripOsDuplicateOrdinalSuffix("Mi Monitor (2)") == "Mi Monitor");
+    assert(PhysicalTopology::StripOsDuplicateOrdinalSuffix("Mi Monitor (1)") == "Mi Monitor");
+    assert(PhysicalTopology::StripOsDuplicateOrdinalSuffix("Mi Monitor (99)") == "Mi Monitor");
+    assert(PhysicalTopology::StripOsDuplicateOrdinalSuffix("  Mi Monitor (2)  ") == "Mi Monitor");
+    assert(PhysicalTopology::StripOsDuplicateOrdinalSuffix("Mi Monitor (0)") == "Mi Monitor (0)");
+    assert(PhysicalTopology::StripOsDuplicateOrdinalSuffix("Mi Monitor (01)") == "Mi Monitor (01)");
+    assert(PhysicalTopology::StripOsDuplicateOrdinalSuffix("Mi Monitor (100)") == "Mi Monitor (100)");
+    assert(PhysicalTopology::StripOsDuplicateOrdinalSuffix("Redmi (2025)") == "Redmi (2025)");
+    assert(PhysicalTopology::StripOsDuplicateOrdinalSuffix("Monitor (HDMI)") == "Monitor (HDMI)");
+    assert(PhysicalTopology::StripOsDuplicateOrdinalSuffix(" (2)") == "(2)");
+    assert(PhysicalTopology::StripOsDuplicateOrdinalSuffix("Mi Monitor(2)") == "Mi Monitor(2)");
+    assert(PhysicalTopology::StripOsDuplicateOrdinalSuffix("\xE7\xAB\x96\xE5\xB1\x8F (2)") == "\xE7\xAB\x96\xE5\xB1\x8F"); // "竖屏 (2)" -> "竖屏"
+
+    auto makeDesc = [](std::string key, std::string name, std::string transport, bool active, bool builtin = false) {
+        PeerProtocol::PeerDisplayDescriptor d{};
+        d.displayKey = std::move(key);
+        d.name = std::move(name);
+        d.pnpId = "XMI27B3";
+        d.manufactureYear = 2024;
+        d.manufactureWeek = 12;
+        d.transportFamily = std::move(transport);
+        d.pixelWidth = 3840;
+        d.pixelHeight = 2160;
+        d.orientedWidthMm = 597.0;
+        d.orientedHeightMm = 336.0;
+        d.refreshRateHz = 60;
+        d.isActive = active;
+        d.isBuiltin = builtin;
+        return d;
+    };
+
+    // 2. 双端真实拓扑（grp:grp-193027ed + grp:grp-38886189）：
+    //    无论 Mac 报 "(2)"/"(1)" 还是 "Mi Monitor"、无论哪端活跃、无论从 Win 还是 Mac 视角解算，
+    //    双端均稳定产出 "Mi Monitor (1)" 与 "Mi Monitor (2)"。
+    struct Variant
+    {
+        std::string macName1;
+        std::string macName2;
+        bool g1MacActive;
+        bool g2WinActive;
+    };
+    std::vector<Variant> const variants = {
+        { "Mi Monitor (2)", "Mi Monitor (1)", true, true },
+        { "Mi Monitor (2)", "Mi Monitor (1)", false, false },
+        { "Mi Monitor (1)", "Mi Monitor (2)", true, false },
+        { "Mi Monitor", "Mi Monitor", false, true },
+    };
+    for (auto const& v : variants)
+    {
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-mpc";
+        winTopo.hostName = "mpc";
+        winTopo.os = "windows";
+        winTopo.displays = {
+            makeDesc("WIN-1", "Mi Monitor", "dp", !v.g1MacActive),
+            makeDesc("WIN-2", "Mi Monitor", "hdmi", v.g2WinActive),
+        };
+
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-mbp";
+        macTopo.hostName = "Mac";
+        macTopo.os = "macos";
+        macTopo.displays = {
+            makeDesc("MAC-1", v.macName1, "dp", v.g1MacActive),
+            makeDesc("MAC-2", v.macName2, "hdmi", !v.g2WinActive),
+        };
+
+        PeerProtocol::PhysicalTopologyConfig cfg{};
+        cfg.revision = 1u;
+        PeerProtocol::PhysicalMergedGroup g1{};
+        g1.groupId = "grp-193027ed";
+        g1.endpointKeys = { "win-mpc|WIN-1", "mac-mbp|MAC-1" };
+        PeerProtocol::PhysicalMergedGroup g2{};
+        g2.groupId = "grp-38886189";
+        g2.endpointKeys = { "win-mpc|WIN-2", "mac-mbp|MAC-2" };
+        cfg.mergedGroups = { g1, g2 };
+
+        auto const resWinView = PhysicalTopology::ResolvePhysicalTopology(
+            winTopo, macTopo, "win-mpc", "mpc", "mac-mbp", "Mac", "macos", true, cfg, "windows");
+        auto const resMacView = PhysicalTopology::ResolvePhysicalTopology(
+            macTopo, winTopo, "mac-mbp", "Mac", "win-mpc", "mpc", "windows", true, cfg, "macos");
+
+        assert(resWinView.monitors.size() == 2u);
+        assert(resMacView.monitors.size() == 2u);
+        assert(resWinView.monitors[0].stableKey == "grp:grp-193027ed");
+        assert(resWinView.monitors[0].name == "Mi Monitor (1)");
+        assert(resWinView.monitors[1].stableKey == "grp:grp-38886189");
+        assert(resWinView.monitors[1].name == "Mi Monitor (2)");
+        // Mac 视角与 Windows 视角 100% 一致
+        assert(resMacView.monitors[0].stableKey == resWinView.monitors[0].stableKey);
+        assert(resMacView.monitors[0].name == resWinView.monitors[0].name);
+        assert(resMacView.monitors[1].stableKey == resWinView.monitors[1].stableKey);
+        assert(resMacView.monitors[1].name == resWinView.monitors[1].name);
+    }
+
+    // 3. 单台合并屏 "Mi Monitor (2)" -> 剥离孤立后缀为 "Mi Monitor"；独立未合并自定义屏 "侧屏" 保留不变；独立孤立后缀 "Studio (2)" 剥离为 "Studio"
+    {
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-1";
+        winTopo.hostName = "mpc";
+        winTopo.os = "windows";
+        winTopo.displays = {
+            makeDesc("W-M1", "Mi Monitor (1)", "hdmi", false),
+            makeDesc("W-CUSTOM", "\xE4\xBE\xA7\xE5\xB1\x8F", "dp", true), // "侧屏"
+        };
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-1";
+        macTopo.hostName = "Mac";
+        macTopo.os = "macos";
+        macTopo.displays = {
+            makeDesc("M-M1", "Mi Monitor (2)", "dp", true),
+            makeDesc("M-ORPHAN", "Studio (2)", "dp", true),
+        };
+
+        PeerProtocol::PhysicalTopologyConfig cfg{};
+        cfg.revision = 1u;
+        PeerProtocol::PhysicalMergedGroup g{};
+        g.groupId = "grp-single";
+        g.endpointKeys = { "win-1|W-M1", "mac-1|M-M1" };
+        cfg.mergedGroups = { g };
+
+        auto const res = PhysicalTopology::ResolvePhysicalTopology(
+            winTopo, macTopo, "win-1", "mpc", "mac-1", "Mac", "macos", true, cfg, "windows");
+        assert(res.monitors.size() == 3u);
+        bool sawMerged = false;
+        bool sawCustom = false;
+        bool sawOrphan = false;
+        for (auto const& m : res.monitors)
+        {
+            if (m.stableKey == "grp:grp-single")
+            {
+                assert(m.name == "Mi Monitor");
+                sawMerged = true;
+            }
+            else if (m.stableKey == "ep:win-1|W-CUSTOM")
+            {
+                assert(m.name == "\xE4\xBE\xA7\xE5\xB1\x8F");
+                sawCustom = true;
+            }
+            else if (m.stableKey == "ep:mac-1|M-ORPHAN")
+            {
+                assert(m.name == "Studio");
+                sawOrphan = true;
+            }
+        }
+        assert(sawMerged && sawCustom && sawOrphan);
+    }
+
+    // 4. 分支 B（各端点 baseLower 不相同，例如一端自定义别名 "横屏"、另一端 "Mi Monitor"）：优先采用活跃端口端点名
+    {
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-1";
+        winTopo.hostName = "mpc";
+        winTopo.os = "windows";
+        winTopo.displays = {
+            makeDesc("W-1", "\xE6\xA8\xAA\xE5\xB1\x8F", "hdmi", true), // "横屏"
+        };
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-1";
+        macTopo.hostName = "Mac";
+        macTopo.os = "macos";
+        macTopo.displays = {
+            makeDesc("M-1", "Mi Monitor (2)", "dp", false),
+        };
+        PeerProtocol::PhysicalTopologyConfig cfg{};
+        cfg.revision = 1u;
+        PeerProtocol::PhysicalMergedGroup g{};
+        g.groupId = "grp-alias";
+        g.endpointKeys = { "win-1|W-1", "mac-1|M-1" };
+        cfg.mergedGroups = { g };
+
+        auto const resWin = PhysicalTopology::ResolvePhysicalTopology(
+            winTopo, macTopo, "win-1", "mpc", "mac-1", "Mac", "macos", true, cfg, "windows");
+        auto const resMac = PhysicalTopology::ResolvePhysicalTopology(
+            macTopo, winTopo, "mac-1", "Mac", "win-1", "mpc", "windows", true, cfg, "macos");
+        assert(resWin.monitors.size() == 1u);
+        assert(resMac.monitors.size() == 1u);
+        assert(resWin.monitors[0].name == "\xE6\xA8\xAA\xE5\xB1\x8F");
+        assert(resMac.monitors[0].name == "\xE6\xA8\xAA\xE5\xB1\x8F");
+    }
+}
+
 } // namespace
 
 int main()
@@ -1867,6 +2052,7 @@ int main()
     TestTopologyBridgeSerializationCommandsAndSizeBudget();
     TestPhysicalTopologyDualActiveNeedsChoiceAndManualToggleSync();
     TestPhysicalTopologyPanelControlFieldsAllStates();
+    TestCanonicalPhysicalTopologyNamingAndOrdinalNumbering();
     std::printf("ALL test_wave1_arrangement tests passed!\n");
     return 0;
 }
