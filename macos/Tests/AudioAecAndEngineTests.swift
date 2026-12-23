@@ -1448,7 +1448,8 @@ func runAudioAecAndEngineTests() {
             "Mute path must only call writeHardwareMute(true)"
         )
 
-        // 6. readCurrentHardwareOutputVolumeAndMute 实时读取底层 HAL 状态
+        // 6. readCurrentHardwareOutputVolumeAndMute 实时读取底层 HAL 状态并同步刷新快照缓存（防瞬态静音后缓存陈旧）
+        try aaeExpectEqual(monitor.endpointSnapshot(forUid: "bt-airpods-uid")?.isMuted, true)
         mockCatalog.endpoints = [
             LocalAudioEndpointSnapshot(
                 deviceId: 42,
@@ -1465,6 +1466,8 @@ func runAudioAecAndEngineTests() {
         let liveRead = monitor.readCurrentHardwareOutputVolumeAndMute(deviceUid: "bt-airpods-uid")
         try aaeExpectEqual(liveRead?.volumePercent, 64)
         try aaeExpectEqual(liveRead?.isMuted, false)
+        try aaeExpectEqual(monitor.endpointSnapshot(forUid: "bt-airpods-uid")?.volumePercent, 64)
+        try aaeExpectEqual(monitor.endpointSnapshot(forUid: "bt-airpods-uid")?.isMuted, false)
     }
 
     check("M5-AudioFix: AudioUdpMediaEngine 0xfe 主动探针构包、M2/非M2 吸收与无订阅者打洞") {

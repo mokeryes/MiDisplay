@@ -3184,8 +3184,11 @@ final class AudioMixerCoordinator: ObservableObject {
         let clampedVol = max(0, min(100, volumePercent))
         let existing = mixerState.outputDevices[globalId]
         let isBluetooth = localEndpointsRaw.first(where: { $0.deviceUid == deviceUid && $0.isOutput })?.transport == .bluetooth
+        let isBypassDefaultActive = isDirectHardwareBypass
+            && audioOutputMonitor.cachedDefaultOutputDeviceUid == deviceUid
+            && (existing?.muted == false)
         let isActivelyPlaying = !effectiveRoutedHosts(for: globalId).isEmpty
-            && (localOutputSinks[globalId] != nil || inFlightSinkStartsByGlobalId[globalId] != nil)
+            && (isBypassDefaultActive || localOutputSinks[globalId] != nil || inFlightSinkStartsByGlobalId[globalId] != nil)
 
         let decision = BluetoothHardwareMuteDebouncePolicy.evaluate(
             existingVolume: existing?.volume,
@@ -3245,6 +3248,13 @@ final class AudioMixerCoordinator: ObservableObject {
                             AudioDiagnosticsLog.info(
                                 "suppressed transient bluetooth hardware mute glitch uid=\(deviceUid) recheckedVol=\(rechecked.volumePercent) recheckedMuted=false"
                             )
+                            if self.mixerState.outputDevices[globalId]?.volume != rechecked.volumePercent {
+                                self.applyObservedExternalOutputHardwareState(
+                                    globalId: globalId,
+                                    volumePercent: rechecked.volumePercent,
+                                    isMuted: false
+                                )
+                            }
                         }
                     }
                 }
@@ -3459,22 +3469,22 @@ final class AudioMixerCoordinator: ObservableObject {
             publishViewState()
         }
 
-        // 解静音兜底闭环：从 Bypass 切入 Managed 或新的本机 osEndpointHardware 输出进入活跃纳管集合时，
-        // 统一执行一次原子解静音 + 音量同步，根绝 UI 活跃但 CoreAudio HAL 锁死 Mute=1 的分裂态。
-        let currentManagedActiveOsHardwareGlobalIds: Set<String> = bypass
-            ? []
-            : Set(
-                healthyActiveLocalOutputs
-                    .filter { $0.gainMode == .osEndpointHardware }
-                    .map(\.globalId)
-            )
-        let enteringManagedFromBypass = lastWasDirectHardwareBypass && !bypass
-        let newlyManagedOsHardwareIds = enteringManagedFromBypass
-            ? currentManagedActiveOsHardwareGlobalIds
-            : currentManagedActiveOsHardwareGlobalIds.subtracting(lastManagedActiveOsHardwareGlobalIds)
+        // 解静音兜底闭环：无论处于 ManagedMixerGraph 还是 DirectHardwareBypass，只要本机
+        // osEndpointHardware 输出属于健康活跃输出（已严格满足 !muted && !R(O).isEmpty && !degraded），
+        // 当管线模式切换或新进入活跃集合时统一执行一次原子解静音 + 音量同步，
+        // 根绝 UI 活跃但 CoreAudio HAL 锁死 Mute=1 的分裂态（含瞬态降级恢复直入 Bypass 路径）。
+        let currentActiveOsHardwareGlobalIds = Set(
+            healthyActiveLocalOutputs
+                .filter { $0.gainMode == .osEndpointHardware }
+                .map(\.globalId)
+        )
+        let pipelineModeChanged = (lastWasDirectHardwareBypass != bypass)
+        let newlyActiveOsHardwareIds = pipelineModeChanged
+            ? currentActiveOsHardwareGlobalIds
+            : currentActiveOsHardwareGlobalIds.subtracting(lastManagedActiveOsHardwareGlobalIds)
         lastWasDirectHardwareBypass = bypass
-        lastManagedActiveOsHardwareGlobalIds = currentManagedActiveOsHardwareGlobalIds
-        for gid in newlyManagedOsHardwareIds {
+        lastManagedActiveOsHardwareGlobalIds = currentActiveOsHardwareGlobalIds
+        for gid in newlyActiveOsHardwareIds {
             if let st = mixerState.outputDevices[gid],
                !st.muted,
                !effectiveRoutedHosts(for: gid).isEmpty {
@@ -5762,7 +5772,11 @@ final class AudioMixerCoordinator: ObservableObject {
             cancelPendingZeroRxProbeRetry()
         }
         guard packet != lastSentSubscriptionToPeer else { return }
-        let prevHwLatencyUs = lastSentSubscriptionToPeer?.maxActiveHwLatencyUs
+        let prevSub = lastSentSubscriptionToPeer
+        let prevHwLatencyUs = prevSub?.maxActiveHwLatencyUs
+        let streamNewlyActivated = (prevSub == nil && wantsAnyStream)
+            || (prevSub?.wantSystemAudio != true && packet.wantSystemAudio)
+            || (prevSub?.wantActiveMic != true && packet.wantActiveMic)
         lastSentSubscriptionToPeer = packet
         if peerLink?.sendAudioControlJSON(type: .audioStreamSubscription, value: packet) == true {
             if let logLine = subscriptionLogDedup.logMessageIfChanged(
@@ -5779,7 +5793,7 @@ final class AudioMixerCoordinator: ObservableObject {
                 )
             }
 
-            if wantsAnyStream {
+            if streamNewlyActivated {
                 scheduleMediaProbeBurst(toHostId: peerId, reason: "tx_0x45")
                 let baselineRx = udpEngine.metricsSnapshot().packetsReceived
                 cancelPendingZeroRxProbeRetry()

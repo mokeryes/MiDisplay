@@ -1599,7 +1599,13 @@ public final class SystemAudioOutputMonitor: @unchecked Sendable {
             return nil
         }
         let (vol, muted, _) = catalogReader.readEndpointVolumeAndMute(deviceId: snapshot.deviceId)
-        return (volumePercent: max(0, min(100, vol)), isMuted: muted)
+        let clampedVol = max(0, min(100, vol))
+        updateCachedOutputVolumeAndMute(
+            deviceUid: deviceUid,
+            volumePercent: clampedVol,
+            isMuted: muted
+        )
+        return (volumePercent: clampedVol, isMuted: muted)
     }
 
     private func updateCachedOutputVolumeAndMute(

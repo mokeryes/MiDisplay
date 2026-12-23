@@ -3666,6 +3666,14 @@ public struct AudioStreamSubscriptionPacket: Codable, Equatable, Sendable {
     public let targetUdpPort: UInt16
     public let maxActiveHwLatencyUs: UInt32?
 
+    private enum CodingKeys: String, CodingKey {
+        case subscriberHostId
+        case wantSystemAudio
+        case wantActiveMic
+        case targetUdpPort
+        case maxActiveHwLatencyUs
+    }
+
     public init(
         subscriberHostId: String,
         wantSystemAudio: Bool,
@@ -3678,6 +3686,35 @@ public struct AudioStreamSubscriptionPacket: Codable, Equatable, Sendable {
         self.wantActiveMic = wantActiveMic
         self.targetUdpPort = targetUdpPort
         self.maxActiveHwLatencyUs = maxActiveHwLatencyUs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.subscriberHostId = try container.decode(String.self, forKey: .subscriberHostId)
+        self.wantSystemAudio = try container.decode(Bool.self, forKey: .wantSystemAudio)
+        self.wantActiveMic = try container.decode(Bool.self, forKey: .wantActiveMic)
+        self.targetUdpPort = try container.decodeIfPresent(UInt16.self, forKey: .targetUdpPort) ?? 49530
+
+        let maxLatencyCap: UInt64 = 350_000
+        if !container.contains(.maxActiveHwLatencyUs)
+            || ((try? container.decodeNil(forKey: .maxActiveHwLatencyUs)) == true) {
+            self.maxActiveHwLatencyUs = nil
+        } else if let intVal = try? container.decode(Int64.self, forKey: .maxActiveHwLatencyUs) {
+            self.maxActiveHwLatencyUs = UInt32(max(0, min(Int64(maxLatencyCap), intVal)))
+        } else if let uintVal = try? container.decode(UInt64.self, forKey: .maxActiveHwLatencyUs) {
+            self.maxActiveHwLatencyUs = UInt32(min(maxLatencyCap, uintVal))
+        } else if let doubleVal = try? container.decode(Double.self, forKey: .maxActiveHwLatencyUs),
+                  doubleVal.isFinite {
+            if doubleVal <= 0 {
+                self.maxActiveHwLatencyUs = 0
+            } else if doubleVal >= Double(maxLatencyCap) {
+                self.maxActiveHwLatencyUs = UInt32(maxLatencyCap)
+            } else {
+                self.maxActiveHwLatencyUs = UInt32(doubleVal.rounded())
+            }
+        } else {
+            self.maxActiveHwLatencyUs = nil
+        }
     }
 }
 

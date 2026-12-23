@@ -3225,6 +3225,30 @@ func runAudioMixerStateAndGainTests() {
         try amsExpect(text.contains("\"maxActiveHwLatencyUs\":215000"), "Encoded JSON must include maxActiveHwLatencyUs: \(text)")
         let roundTripped = try JSONDecoder().decode(AudioStreamSubscriptionPacket.self, from: encoded)
         try amsExpectEqual(roundTripped, modern)
+
+        // 防御性解码：null / 负值 / 超 UInt32.max / 浮点 / 非法类型绝不导致整包 0x45 抛错丢弃
+        let nullJson = #"{"subscriberHostId":"win-null","wantSystemAudio":true,"wantActiveMic":false,"targetUdpPort":49530,"maxActiveHwLatencyUs":null}"#
+        let decodedNull = try JSONDecoder().decode(AudioStreamSubscriptionPacket.self, from: Data(nullJson.utf8))
+        try amsExpectEqual(decodedNull.maxActiveHwLatencyUs, nil)
+
+        let negJson = #"{"subscriberHostId":"win-neg","wantSystemAudio":true,"wantActiveMic":false,"targetUdpPort":49530,"maxActiveHwLatencyUs":-12345}"#
+        let decodedNeg = try JSONDecoder().decode(AudioStreamSubscriptionPacket.self, from: Data(negJson.utf8))
+        try amsExpectEqual(decodedNeg.wantSystemAudio, true)
+        try amsExpectEqual(decodedNeg.maxActiveHwLatencyUs, 0)
+
+        let overflowJson = #"{"subscriberHostId":"win-big","wantSystemAudio":true,"wantActiveMic":true,"targetUdpPort":49530,"maxActiveHwLatencyUs":999999999999}"#
+        let decodedOverflow = try JSONDecoder().decode(AudioStreamSubscriptionPacket.self, from: Data(overflowJson.utf8))
+        try amsExpectEqual(decodedOverflow.wantActiveMic, true)
+        try amsExpectEqual(decodedOverflow.maxActiveHwLatencyUs, 350_000)
+
+        let floatJson = #"{"subscriberHostId":"win-flt","wantSystemAudio":true,"wantActiveMic":false,"targetUdpPort":49530,"maxActiveHwLatencyUs":215000.6}"#
+        let decodedFloat = try JSONDecoder().decode(AudioStreamSubscriptionPacket.self, from: Data(floatJson.utf8))
+        try amsExpectEqual(decodedFloat.maxActiveHwLatencyUs, 215_001)
+
+        let badTypeJson = #"{"subscriberHostId":"win-str","wantSystemAudio":true,"wantActiveMic":false,"targetUdpPort":49530,"maxActiveHwLatencyUs":"corrupt"}"#
+        let decodedBadType = try JSONDecoder().decode(AudioStreamSubscriptionPacket.self, from: Data(badTypeJson.utf8))
+        try amsExpectEqual(decodedBadType.wantSystemAudio, true)
+        try amsExpectEqual(decodedBadType.maxActiveHwLatencyUs, nil)
     }
 
     check("M5-AudioFix: AudioSyncGroupPolicy.quantizeHwLatencyUs 与动态远端延迟预算（蓝牙/Wi-Fi/350ms 上限）") {
