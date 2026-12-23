@@ -2030,3 +2030,90 @@ fn test_local_capture_first_ts_reanchored_with_residual_512_frames() {
         "max timestamp drift across 12.8 s of 512-frame callbacks with +200 ppm skew was {max_ts_err_us} us"
     );
 }
+
+#[test]
+fn test_positive_acoustic_calibration_offset_lifts_solo_and_sync_group_floor() {
+    let clock = Arc::new(VClock(AtomicI64::new(80_000_000)));
+    let rt = make_rt(HOST_A, &clock);
+    rt.register_local_audio_endpoint_ex(0, true, 48_000, 2, 12_000, "mac::tap".into())
+        .unwrap();
+    let out = rt
+        .register_local_audio_endpoint_ex(1, false, 48_000, 2, 15_000, "mac::hdmi".into())
+        .unwrap();
+
+    // Baseline Solo without calibration offset.
+    rt.set_sync_group(1, 0, false).unwrap();
+    let mut cap_ring = MockRing::new(2);
+    let mut local_sink = MockRing::new(2);
+    let mut buf = [0u8; 4096];
+    let mut lens = [0u16; 8];
+    assert!(cap_ring.push_chunk(
+        &stereo_block(0.25, 240),
+        240,
+        TimestampedRingAnchor {
+            unified_capture_ts_us: 80_000_000,
+            ..Default::default()
+        },
+    ));
+    rt.pump_local_capture_packets(
+        0,
+        Some(1),
+        &mut cap_ring,
+        Some(&mut local_sink),
+        &mut buf,
+        &mut lens,
+    )
+    .unwrap();
+    let solo_delay_no_cal = local_sink
+        .q
+        .back()
+        .expect("solo frame pushed")
+        .1
+        .group_playout_delay_us;
+
+    // Apply +60 ms acoustic calibration offset (e.g. external HDMI/DP monitor DSP delay).
+    rt.set_endpoint_user_offset_us(1, 60_000).unwrap();
+    assert_eq!(out.atomics.user_offset_us.load(Ordering::Relaxed), 60_000);
+
+    // 1. Solo mode d_local must lift by +60_000 us so LocalSyncDelayLine never sees negative hold.
+    local_sink.q.clear();
+    clock.set(80_005_000);
+    assert!(cap_ring.push_chunk(
+        &stereo_block(0.25, 240),
+        240,
+        TimestampedRingAnchor {
+            unified_capture_ts_us: 80_005_000,
+            ..Default::default()
+        },
+    ));
+    rt.pump_local_capture_packets(
+        0,
+        Some(1),
+        &mut cap_ring,
+        Some(&mut local_sink),
+        &mut buf,
+        &mut lens,
+    )
+    .unwrap();
+    let solo_delay_with_cal = local_sink
+        .q
+        .back()
+        .expect("solo calibrated frame pushed")
+        .1
+        .group_playout_delay_us;
+    assert_eq!(
+        solo_delay_with_cal,
+        solo_delay_no_cal + 60_000,
+        "Solo d_local must account for positive calibrated_offset_us (+60 ms)"
+    );
+
+    // 2. SyncGroup floor must also lift >= solo_delay_with_cal (eff_hw_us = 15 ms + 60 ms = 75 ms).
+    rt.register_local_audio_endpoint_ex(2, false, 48_000, 2, 10_000, "mac::spk".into())
+        .unwrap();
+    rt.set_sync_group(2, 0, false).unwrap();
+    let sync_delay = rt.group_playout_delay_us();
+    assert!(
+        sync_delay >= solo_delay_with_cal,
+        "SyncGroup floor ({sync_delay} us) must cover calibrated local Solo floor ({solo_delay_with_cal} us)"
+    );
+}

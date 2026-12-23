@@ -1668,19 +1668,52 @@ TrayProtocol::Snapshot AppState::Snapshot() const
     CopyAsciiTruncated(snap.audioFocusedOutputId, std::size(snap.audioFocusedOutputId), m_audioFocusedOutputId);
     CopyAsciiTruncated(snap.focusedMicGlobalId, std::size(snap.focusedMicGlobalId), m_focusedMicGlobalId);
     snap.audioActiveMicLevelPermille = GetLiveAudioMicLevelPermille();
-    CopyAsciiTruncated(snap.audioMicHint, std::size(snap.audioMicHint), m_audioMicHint);
-    std::string const audioSyncHint = (m_audioEngine && m_audioEngine->IsLevel3VirtualBusUnavailableHint())
-        ? std::string("多设备含默认输出需虚拟声卡对齐")
-        : std::string{};
-    CopyAsciiTruncated(snap.audioSyncHint, std::size(snap.audioSyncHint), audioSyncHint);
-    CopyAsciiTruncated(snap.localVirtualMicName, std::size(snap.localVirtualMicName), m_localAudioCatalog.virtualMicName);
-
     auto const combinedCatalog = BuildCombinedAudioCatalog();
     std::string const localHostId = LocalAudioHostId();
     auto const onlineHostIds = OnlineAudioHostIds();
     std::string const defaultRenderUid = m_audioEngine
         ? m_audioEngine->GetDefaultRenderPlatformUid()
         : std::string{};
+
+    bool activeMicIsRemote = false;
+    if (m_audioState.activeMicGlobalId.has_value() && !m_audioState.activeMicGlobalId->empty())
+    {
+        std::string const& activeId = *m_audioState.activeMicGlobalId;
+        for (auto const& d : combinedCatalog)
+        {
+            if (d.isInput && d.globalId == activeId)
+            {
+                activeMicIsRemote = (!d.hostId.empty() && d.hostId != localHostId);
+                break;
+            }
+        }
+        if (!activeMicIsRemote)
+        {
+            auto const sep = activeId.find("::");
+            if (sep != std::string::npos)
+            {
+                std::string const prefix = activeId.substr(0u, sep);
+                activeMicIsRemote = (!prefix.empty() && prefix != localHostId);
+            }
+        }
+    }
+    bool const localHasVirtualMic = m_localAudioCatalog.hasVirtualMicSink
+        || (m_audioEngine && m_audioEngine->HasVirtualMicSink());
+    bool const localRemoteMicBlockedByMissingDriver = activeMicIsRemote && !localHasVirtualMic;
+    std::string projectedMicHint = m_audioMicHint;
+    if (projectedMicHint.empty()
+        && localRemoteMicBlockedByMissingDriver
+        && AudioMixer::ResolveMicReceiveEnabled(m_audioState.micReceivers, localHostId))
+    {
+        projectedMicHint = "需安装 VB-Cable 虚拟声卡";
+    }
+    CopyAsciiTruncated(snap.audioMicHint, std::size(snap.audioMicHint), projectedMicHint);
+
+    std::string const audioSyncHint = (m_audioEngine && m_audioEngine->IsLevel3VirtualBusUnavailableHint())
+        ? std::string("多设备含默认输出需虚拟声卡对齐")
+        : std::string{};
+    CopyAsciiTruncated(snap.audioSyncHint, std::size(snap.audioSyncHint), audioSyncHint);
+    CopyAsciiTruncated(snap.localVirtualMicName, std::size(snap.localVirtualMicName), m_localAudioCatalog.virtualMicName);
 
     // 1. 麦克风列表（按物理连接归属主机固定分组与排序，切麦永不跳动）
     std::vector<AudioMixer::AudioEndpointDescriptor> mics;
@@ -1742,7 +1775,8 @@ TrayProtocol::Snapshot AppState::Snapshot() const
             slot.volume = 100;
             slot.muted = false;
         }
-        slot.receivesActiveMic = AudioMixer::ResolveMicReceiveEnabled(m_audioState.micReceivers, hid);
+        bool const rawReceives = AudioMixer::ResolveMicReceiveEnabled(m_audioState.micReceivers, hid);
+        slot.receivesActiveMic = (isLocal && localRemoteMicBlockedByMissingDriver) ? false : rawReceives;
     };
 
     std::string const localName = Config::LocalComputerNameUtf8();
@@ -15242,9 +15276,19 @@ void AppState::EnsureAudioMixerDefaults()
         if (!activeMicOnline)
         {
             auto const clearStamp = NextAudioStamp();
+            std::unordered_set<std::string> priorHosts;
             for (auto const& [hid, enabled] : m_audioState.micReceivers)
             {
                 (void)enabled;
+                priorHosts.insert(hid);
+            }
+            for (auto const& [hid, prevStamp] : m_audioState.micReceiverStamps)
+            {
+                (void)prevStamp;
+                priorHosts.insert(hid);
+            }
+            for (auto const& hid : priorHosts)
+            {
                 m_audioState.micReceiverStamps[hid] = clearStamp;
             }
             m_audioState.micReceivers.clear();

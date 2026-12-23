@@ -4393,6 +4393,58 @@ namespace
         EXPECT_EQ(dacPad480, 1025000LL);
         EXPECT_EQ(AudioMixer::QuantizeHwLatencyUs(wiredLat), 15000u);
     }
+
+    void TestWave3AuditFixesMicTombstoneAndWiredStereoGuard()
+    {
+        // P0-1: MergeRemoteState 必须消费 remote.micReceiverStamps 中缺失于 remote.micReceivers 的墓碑 false，
+        //       确保跨机切麦或关麦后 Windows 侧 + 路由彻底清零不残留。
+        AudioMixer::DistributedAudioMixerState winState{};
+        AudioMixer::StateReducer::ActivateMicRoute(winState, "win::mic1", "win", { 1, "win" });
+        AudioMixer::StateReducer::ActivateMicRoute(winState, "win::mic1", "mac", { 2, "win" });
+        EXPECT_TRUE(AudioMixer::ResolveMicReceiveEnabled(winState.micReceivers, "win"));
+        EXPECT_TRUE(AudioMixer::ResolveMicReceiveEnabled(winState.micReceivers, "mac"));
+
+        // 模拟 Mac 端点击另一只麦 mac::mic2 的 Mac +（清空其他主机 micReceivers 并写入 win 墓碑戳）
+        AudioMixer::DistributedAudioMixerState macState = winState;
+        AudioMixer::StateReducer::ActivateMicRoute(macState, "mac::mic2", "mac", { 3, "mac" });
+        EXPECT_TRUE(macState.micReceivers.find("win") == macState.micReceivers.end());
+        EXPECT_TRUE(macState.micReceiverStamps.find("win") != macState.micReceiverStamps.end());
+
+        // Windows 合并 Mac 0x42 状态：win 必须从 true 被墓碑清零为 false！
+        AudioMixer::StateReducer::MergeRemoteState(winState, macState);
+        EXPECT_EQ(winState.activeMicGlobalId.value_or(""), "mac::mic2");
+        EXPECT_TRUE(!AudioMixer::ResolveMicReceiveEnabled(winState.micReceivers, "win"));
+        EXPECT_TRUE(AudioMixer::ResolveMicReceiveEnabled(winState.micReceivers, "mac"));
+
+        // 随后 Mac 端关闭最后一个 Mac +（清空 activeMicGlobalId 与全部 micReceivers）
+        AudioMixer::StateReducer::ActivateMicRoute(macState, "mac::mic2", "mac", { 4, "mac" });
+        EXPECT_TRUE(!macState.activeMicGlobalId.has_value());
+        AudioMixer::StateReducer::MergeRemoteState(winState, macState);
+        EXPECT_TRUE(!winState.activeMicGlobalId.has_value());
+        EXPECT_TRUE(!AudioMixer::ResolveMicReceiveEnabled(winState.micReceivers, "win"));
+        EXPECT_TRUE(!AudioMixer::ResolveMicReceiveEnabled(winState.micReceivers, "mac"));
+
+        // P1-1: 有线/USB/HDMI 含 "Stereo" 端点不得误判为蓝牙 A2DP；无 ContainerID 的未知品牌
+        //       "Foo Stereo" 与同机 "Foo Hands-Free AG Audio" 仍须通过底名关联编组。
+        EXPECT_TRUE(!AudioMixer::IsBluetoothAudioEndpointName("Speakers (Realtek High Definition Audio Stereo)"));
+        EXPECT_TRUE(!AudioMixer::IsBluetoothAudioEndpointName("Stereo Mix (Realtek(R) Audio)"));
+        EXPECT_TRUE(!AudioMixer::IsBluetoothAudioEndpointName("Redmi G Pro 27U (NVIDIA High Definition Audio Stereo)"));
+        EXPECT_TRUE(AudioMixer::IsBluetoothAudioEndpointName("Headphones (AirPods Pro Stereo)"));
+
+        AudioMixer::BluetoothHeadsetGroupTable table{};
+        std::vector<AudioMixer::BluetoothHeadsetEndpointInfo> catalog = {
+            { "wired-spk", "Speakers (Realtek Stereo)", "{11111111-1111-1111-1111-111111111111}", false, true, AudioMixer::AudioEndpointKind::BuiltInSpeaker },
+            { "bt-a2dp", "Headphones (UnknownBrand Stereo)", "", false, true, AudioMixer::AudioEndpointKind::Headphones },
+            { "bt-hfp-out", "Headset Earphone (UnknownBrand Hands-Free AG Audio)", "", false, true, AudioMixer::AudioEndpointKind::Headphones },
+            { "bt-hfp-in", "Headset Microphone (UnknownBrand Hands-Free AG Audio)", "", true, true, AudioMixer::AudioEndpointKind::ExternalMic }
+        };
+        table.UpdateCatalog(catalog, 1000u);
+        EXPECT_EQ(table.GroupCount(), 1u);
+        EXPECT_TRUE(!table.IsA2dpRenderUid("wired-spk"));
+        EXPECT_TRUE(table.IsA2dpRenderUid("bt-a2dp"));
+        EXPECT_TRUE(table.AreInSameGroup("bt-a2dp", "bt-hfp-in"));
+        EXPECT_TRUE(table.AreInSameGroup("bt-a2dp", "bt-hfp-out"));
+    }
 } // namespace
 
 int main()
@@ -4454,6 +4506,7 @@ int main()
     RunTest("BluetoothHeadsetGroupTableHfpFailoverAndRecovery", TestBluetoothHeadsetGroupTableHfpFailoverAndRecovery);
     RunTest("Level3VirtualBusRoleIsolationPolicyAndWal", TestLevel3VirtualBusRoleIsolationPolicyAndWal);
     RunTest("MicLevelEnvelopeAndStablePostBufferLatency", TestMicLevelEnvelopeAndStablePostBufferLatency);
+    RunTest("Wave3AuditFixesMicTombstoneAndWiredStereoGuard", TestWave3AuditFixesMicTombstoneAndWiredStereoGuard);
 
     std::cout << "Summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;

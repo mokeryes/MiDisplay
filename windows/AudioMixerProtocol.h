@@ -1301,16 +1301,42 @@ namespace AudioMixer
     // 3.6.5 蓝牙耳机 A2DP/HFP 编组、开麦断连抑制与透明故障转移状态机（M5-1.5，跨平台可单测）
     // =========================================================================
 
+    inline bool ContainsAsciiCaseInsensitive(std::string_view haystack, std::string_view needle) noexcept
+    {
+        if (needle.empty())
+        {
+            return true;
+        }
+        if (haystack.size() < needle.size())
+        {
+            return false;
+        }
+        auto const toLowerAscii = [](unsigned char ch) noexcept -> unsigned char {
+            return (ch >= 'A' && ch <= 'Z') ? static_cast<unsigned char>(ch - 'A' + 'a') : ch;
+        };
+        size_t const maxStart = haystack.size() - needle.size();
+        for (size_t i = 0u; i <= maxStart; ++i)
+        {
+            bool matched = true;
+            for (size_t j = 0u; j < needle.size(); ++j)
+            {
+                if (toLowerAscii(static_cast<unsigned char>(haystack[i + j]))
+                    != toLowerAscii(static_cast<unsigned char>(needle[j])))
+                {
+                    matched = false;
+                    break;
+                }
+            }
+            if (matched)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     inline bool IsBluetoothHandsFreeName(std::string_view friendlyName) noexcept
     {
-        std::string lower;
-        lower.reserve(friendlyName.size());
-        for (unsigned char ch : friendlyName)
-        {
-            lower.push_back((ch >= 'A' && ch <= 'Z')
-                ? static_cast<char>(ch - 'A' + 'a')
-                : static_cast<char>(ch));
-        }
         static constexpr std::array<std::string_view, 7> kHfpKeywords = {
             "hands-free ag audio",
             "hands-free",
@@ -1322,7 +1348,7 @@ namespace AudioMixer
         };
         for (std::string_view kw : kHfpKeywords)
         {
-            if (lower.find(kw) != std::string::npos)
+            if (ContainsAsciiCaseInsensitive(friendlyName, kw))
             {
                 return true;
             }
@@ -1336,20 +1362,13 @@ namespace AudioMixer
         {
             return true;
         }
-        std::string lower;
-        lower.reserve(friendlyName.size());
-        for (unsigned char ch : friendlyName)
-        {
-            lower.push_back((ch >= 'A' && ch <= 'Z')
-                ? static_cast<char>(ch - 'A' + 'a')
-                : static_cast<char>(ch));
-        }
-        static constexpr std::array<std::string_view, 14> kBtKeywords = {
+        // 注意：严禁将裸 "stereo" 列为蓝牙关键词，避免有线/USB/HDMI/Stereo Mix 被误判为蓝牙 A2DP 并强加 120ms 延迟下限；
+        // 未知品牌 "Foo Stereo" 可在 BluetoothHeadsetGroupTable Pass 1 中通过同机 "Foo Hands-Free AG Audio" 的底名关联编组。
+        static constexpr std::array<std::string_view, 13> kBtKeywords = {
             "bluetooth",
             "airpods",
             "bth ",
             "le audio",
-            "stereo",
             "a2dp",
             "wh-",
             "wf-",
@@ -1362,7 +1381,7 @@ namespace AudioMixer
         };
         for (std::string_view kw : kBtKeywords)
         {
-            if (lower.find(kw) != std::string::npos)
+            if (ContainsAsciiCaseInsensitive(friendlyName, kw))
             {
                 return true;
             }
@@ -1576,15 +1595,24 @@ namespace AudioMixer
                 g.hfpCaptureOnline = false;
             }
 
-            // Pass 1：识别包含任意蓝牙/HFP 特征端点的 ContainerID
+            // Pass 1：识别包含任意蓝牙/HFP 特征端点的 ContainerID 及规范化蓝牙底名
+            // （使无 ContainerID 的未知品牌 "Foo Stereo" 可通过同机 "Foo Hands-Free AG Audio" 关联编组，
+            //  同时彻底避免独立有线/USB/HDMI "Stereo" 设备被误判为蓝牙）
             std::unordered_set<std::string> btContainerIds;
+            std::unordered_set<std::string> btNormalizedNames;
             for (auto const& ep : endpoints)
             {
                 if (ep.platformUid.empty() || !ep.isOnline) continue;
+                if (!IsBluetoothAudioEndpointName(ep.friendlyName)) continue;
                 std::string const cid = NormalizeContainerIdUtf8(ep.containerId);
-                if (!cid.empty() && IsBluetoothAudioEndpointName(ep.friendlyName))
+                if (!cid.empty())
                 {
                     btContainerIds.insert(cid);
+                }
+                std::string const norm = NormalizeBluetoothHeadsetBaseName(ep.friendlyName);
+                if (!norm.empty())
+                {
+                    btNormalizedNames.insert(norm);
                 }
             }
 
@@ -1593,14 +1621,15 @@ namespace AudioMixer
             {
                 if (ep.platformUid.empty() || !ep.isOnline) continue;
                 std::string const cid = NormalizeContainerIdUtf8(ep.containerId);
+                std::string const normName = NormalizeBluetoothHeadsetBaseName(ep.friendlyName);
                 bool const isBtByCid = !cid.empty() && btContainerIds.contains(cid);
                 bool const isBtByName = IsBluetoothAudioEndpointName(ep.friendlyName);
-                if (!isBtByCid && !isBtByName)
+                bool const isBtByPeerNormName = !normName.empty() && btNormalizedNames.contains(normName);
+                if (!isBtByCid && !isBtByName && !isBtByPeerNormName)
                 {
                     continue;
                 }
 
-                std::string const normName = NormalizeBluetoothHeadsetBaseName(ep.friendlyName);
                 BluetoothHeadsetGroup* grp = FindGroupByUidMutable(ep.platformUid);
                 if (!grp && !cid.empty())
                 {
@@ -1688,7 +1717,7 @@ namespace AudioMixer
                 if (g.hfpCaptureUid == captureUid)
                 {
                     g.hfpCaptureActive = true;
-                    g.guardWindowUntilMs = std::max(g.guardWindowUntilMs, nowMs + kHfpGuardWindowMs);
+                    g.guardWindowUntilMs = (std::max)(g.guardWindowUntilMs, nowMs + kHfpGuardWindowMs);
                     g.nextA2dpRecheckAtMs = 0u;
                     g.a2dpRecheckAttempt = 0u;
                     break;
@@ -1705,7 +1734,7 @@ namespace AudioMixer
                     if (g.hfpCaptureActive)
                     {
                         g.hfpCaptureActive = false;
-                        g.guardWindowUntilMs = std::max(g.guardWindowUntilMs, nowMs + kHfpGuardWindowMs);
+                        g.guardWindowUntilMs = (std::max)(g.guardWindowUntilMs, nowMs + kHfpGuardWindowMs);
                     }
                     if (g.usingHfpRenderFallback)
                     {
@@ -1726,7 +1755,7 @@ namespace AudioMixer
                     g.a2dpRenderOnline = false;
                     if (g.hfpCaptureActive || nowMs <= g.guardWindowUntilMs)
                     {
-                        g.guardWindowUntilMs = std::max(g.guardWindowUntilMs, nowMs + kHfpGuardWindowMs);
+                        g.guardWindowUntilMs = (std::max)(g.guardWindowUntilMs, nowMs + kHfpGuardWindowMs);
                     }
                     break;
                 }
@@ -3775,9 +3804,19 @@ namespace AudioMixer
                 state.activeMicGlobalId = micGlobalId;
                 state.activeMicSelectionStamp = stamp;
 
+                std::unordered_set<std::string> priorHosts;
                 for (auto const& [prevHost, prevEnabled] : state.micReceivers)
                 {
                     (void)prevEnabled;
+                    priorHosts.insert(prevHost);
+                }
+                for (auto const& [prevHost, prevStamp] : state.micReceiverStamps)
+                {
+                    (void)prevStamp;
+                    priorHosts.insert(prevHost);
+                }
+                for (auto const& prevHost : priorHosts)
+                {
                     if (prevHost != hostId)
                     {
                         state.micReceiverStamps[prevHost] = stamp;
@@ -3828,9 +3867,19 @@ namespace AudioMixer
             }
             if (!anyEnabled)
             {
+                std::unordered_set<std::string> priorHosts;
                 for (auto const& [hid, en] : state.micReceivers)
                 {
                     (void)en;
+                    priorHosts.insert(hid);
+                }
+                for (auto const& [hid, prevStamp] : state.micReceiverStamps)
+                {
+                    (void)prevStamp;
+                    priorHosts.insert(hid);
+                }
+                for (auto const& hid : priorHosts)
+                {
                     state.micReceiverStamps[hid] = stamp;
                 }
                 state.micReceivers.clear();
@@ -4158,14 +4207,11 @@ namespace AudioMixer
             for (auto const& [hostId, rStamp] : remote.micReceiverStamps)
             {
                 auto const rValIt = remote.micReceivers.find(hostId);
-                if (rValIt == remote.micReceivers.end())
-                {
-                    continue;
-                }
+                bool const rEnabled = (rValIt != remote.micReceivers.end()) ? rValIt->second : false;
                 auto const lStIt = local.micReceiverStamps.find(hostId);
                 if (lStIt == local.micReceiverStamps.end() || lStIt->second < rStamp)
                 {
-                    local.micReceivers[hostId] = rValIt->second;
+                    local.micReceivers[hostId] = rEnabled;
                     local.micReceiverStamps[hostId] = rStamp;
                 }
             }

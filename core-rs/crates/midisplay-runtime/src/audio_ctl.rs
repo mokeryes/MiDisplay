@@ -808,6 +808,8 @@ impl CoreRuntime {
         for ep in inner.endpoints.values().filter(|e| e.active && !e.is_input) {
             let muted = ep.info.muted || ep.atomics.muted.load(Ordering::Relaxed) != 0;
             let hw_us = ep.atomics.hw_latency_us.load(Ordering::Relaxed);
+            let cal_us = ep.atomics.user_offset_us.load(Ordering::Relaxed);
+            let eff_hw_us = (i64::from(hw_us) + i64::from(cal_us)).max(0) as u32;
             max_phase_err = max_phase_err.max(
                 ep.atomics
                     .sync_error_us
@@ -818,7 +820,7 @@ impl CoreRuntime {
                 continue;
             }
             has_active_local_out = true;
-            max_active_local_hw_us = max_active_local_hw_us.max(hw_us);
+            max_active_local_hw_us = max_active_local_hw_us.max(eff_hw_us);
             if !in_multi_group && (budgets.len() as u32) >= cfg.active_output_count {
                 continue;
             }
@@ -833,7 +835,7 @@ impl CoreRuntime {
                 net_p99_us: 0,
                 jitter_us: 0,
                 hw_latency_us: hw_us,
-                calibrated_offset_us: ep.atomics.user_offset_us.load(Ordering::Relaxed),
+                calibrated_offset_us: cal_us,
             });
             first_local = false;
         }
@@ -1063,7 +1065,9 @@ impl CoreRuntime {
             match guard.endpoints.get(slot) {
                 Some(ep) if ep.active && !ep.is_input => {
                     let hw = ep.atomics.hw_latency_us.load(Ordering::Relaxed);
-                    max_local_hw_us = Some(max_local_hw_us.map_or(hw, |cur| cur.max(hw)));
+                    let cal = ep.atomics.user_offset_us.load(Ordering::Relaxed);
+                    let eff_hw = (i64::from(hw) + i64::from(cal)).max(0) as u32;
+                    max_local_hw_us = Some(max_local_hw_us.map_or(eff_hw, |cur| cur.max(eff_hw)));
                 }
                 _ => {
                     return Err(RuntimeError::InvalidArg(

@@ -11867,6 +11867,7 @@ namespace AudioMixer
         std::string hostNameCopy;
         std::string platformUid;
         uint32_t targetRustSlot = RustAudioSyncBridge::kInvalidEndpointSlot;
+        size_t firstFreeIdx = kMaxActiveRenderers;
         {
             std::lock_guard<std::mutex> lock(m_impl->stateMutex);
             hostIdCopy = m_impl->localHostId;
@@ -11874,10 +11875,18 @@ namespace AudioMixer
             platformUid = StripHostPrefix(endpointId, m_impl->localHostId);
             for (size_t i = 0; i < kMaxActiveRenderers; ++i)
             {
-                if (m_impl->renderSlots[i]
-                    && m_impl->renderSlots[i]->inUse.load(std::memory_order_acquire)
-                    && (m_impl->renderSlots[i]->platformUid == platformUid
-                        || m_impl->renderSlots[i]->globalId == endpointId))
+                bool const slotInUse = m_impl->renderSlots[i]
+                    && m_impl->renderSlots[i]->inUse.load(std::memory_order_acquire);
+                if (!slotInUse)
+                {
+                    if (firstFreeIdx == kMaxActiveRenderers)
+                    {
+                        firstFreeIdx = i;
+                    }
+                    continue;
+                }
+                if (m_impl->renderSlots[i]->platformUid == platformUid
+                    || m_impl->renderSlots[i]->globalId == endpointId)
                 {
                     targetRustSlot = kRustRenderSlotBase + static_cast<uint32_t>(i);
                     break;
@@ -11892,8 +11901,12 @@ namespace AudioMixer
 
         if (targetRustSlot == RustAudioSyncBridge::kInvalidEndpointSlot)
         {
-            // 若该输出当前尚未占用渲染槽，先在槽 0 预注册以便立即可触发标定
-            targetRustSlot = kRustRenderSlotBase;
+            // 若该输出当前尚未占用渲染槽，分配首个空闲渲染槽预注册，绝不覆盖正在播放的槽 0
+            if (firstFreeIdx >= kMaxActiveRenderers)
+            {
+                return false;
+            }
+            targetRustSlot = kRustRenderSlotBase + static_cast<uint32_t>(firstFreeIdx);
             std::lock_guard<std::mutex> bridgeLock(m_impl->rustBridgeMutex);
             if (!m_impl->rustBridge.IsValid()) return false;
             std::string const gid = hostIdCopy.empty() ? platformUid : MakeDeviceGlobalId(hostIdCopy, platformUid);
