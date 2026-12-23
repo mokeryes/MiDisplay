@@ -885,7 +885,7 @@ impl Kit {
                 .child(txt("离线", 11.).text_color(self.sub));
         }
         let value = m.raw(i);
-        let muted = m.cut(i);
+        let muted = i >= 2 && m.cut(i);
         let bg = div()
             .absolute()
             .left_0()
@@ -924,16 +924,10 @@ impl Kit {
                 }
             })
             .on_mouse_up(MouseButton::Left, move |e, window, _| {
-                if let Some((_, start, _)) = m.gain_drag
-                    && (start - (f32::from(e.position.x) / layout::scale(window)) as i32).abs() < 3
-                {
-                    if i < 2 && m.dial {
-                        dispatch(Route(m.endpoint, i))
-                    } else {
-                        dispatch(ToggleGain(i))
-                    }
-                }
-                dispatch(EndGain)
+                dispatch(ReleaseGain(
+                    i,
+                    (f32::from(e.position.x) / layout::scale(window)) as i32,
+                ))
             })
             .on_mouse_up_out(MouseButton::Left, |_, _, _| dispatch(EndGain))
             .on_scroll(move |e, _, cx| {
@@ -952,7 +946,8 @@ impl Kit {
                     "left" | "down" => dispatch(AdjustGain(i, -1)),
                     "right" | "up" => dispatch(AdjustGain(i, 1)),
                     "space" | "enter" if i < 2 && m.dial => dispatch(Route(m.endpoint, i)),
-                    "space" | "enter" => dispatch(ToggleGain(i)),
+                    "space" | "enter" if i >= 2 && m.mic == 0 => dispatch(Endpoint(i - 2)),
+                    "space" | "enter" if i >= 2 && m.mic == 1 => dispatch(ToggleGain(i)),
                     _ => return,
                 }
                 cx.stop_propagation()
@@ -966,7 +961,7 @@ impl Kit {
             let on = m.routes[m.mic][m.endpoint] & (1 << i) != 0
                 && !m.cut(m.endpoint + 2)
                 && m.raw(m.endpoint + 2) > 0
-                && (m.mic == 1 || (!muted && value > 0));
+                && (m.mic == 1 || value > 0);
             let t = self.selection(&format!("dial-host-{i}"), on);
             let fg = motion::mix(self.ink, self.bg, t);
             return button
@@ -1118,8 +1113,7 @@ impl Kit {
         }
         let route = |i: usize, h: usize| {
             let on = m.routes[mic][i] & (1 << h) != 0;
-            let audible =
-                !m.cut(i + 2) && m.raw(i + 2) > 0 && (mic == 1 || (!m.cut(h) && m.raw(h) > 0));
+            let audible = !m.cut(i + 2) && m.raw(i + 2) > 0 && (mic == 1 || m.raw(h) > 0);
             if mix.as_ref().is_some_and(|a| a.hosts[h].is_none()) {
                 return row()
                     .id(("offline", i * 2 + h))
@@ -1398,10 +1392,13 @@ impl Kit {
                     );
                 for h in 0..2 {
                     if m.routes[0][i] & (1 << h) != 0 {
-                        let muted = m.cut(h) || m.cut(i + 2);
+                        let offline = mix.as_ref().is_some_and(|a| a.hosts[h].is_none());
+                        let muted = m.cut(i + 2);
                         r = r.child(self.logo(h, 18.)).child(
                             bold(
-                                if muted {
+                                if offline {
+                                    "离线".into()
+                                } else if muted {
                                     "静音".into()
                                 } else {
                                     format!(
@@ -1413,7 +1410,7 @@ impl Kit {
                                 },
                                 12.,
                             )
-                            .text_color(if muted {
+                            .text_color(if offline || muted {
                                 self.sub
                             } else {
                                 rgb(0x129d70)
