@@ -9627,7 +9627,7 @@ PeerProtocol::PeerHostTopology AppState::BuildLocalPeerTopology() const
 
     // 保留本机已软断开的物理显示器（isActive = false + 完整 EDID/物理尺寸/DDC 锚定端口元数据），供物理连接拓扑识别与恢复
     {
-        std::unordered_map<std::string, uint8_t> ddcAnchorByKeyLower;
+        std::unordered_map<std::string, uint16_t> ddcAnchorByKeyLower;
         for (auto const& pref : Config::LoadExternalDisplayPrefs())
         {
             if (pref.displayKey.empty()) continue;
@@ -15219,7 +15219,7 @@ AppState::HardwareSwitchDispatchResult AppState::TryHardwareSwitchForPhysicalPor
             result.targetIsLocal = switchingToLocal;
             result.requestedInputCode = (resolvedSpec->vcpOpcode == DdcProtocol::kVcpInputSource)
                 ? resolvedSpec->value
-                : 0u;
+                : uint16_t{ 0u };
             result.displayLabel = EntryName(*matchedDdc);
             result.localDdcEntry = matchedDdc;
             result.localDdcSpec = *resolvedSpec;
@@ -16935,13 +16935,13 @@ void AppState::StartAudioMixer()
                 uint16_t const clamped = std::clamp<uint16_t>(*pkt.activeMicLevelPermille, 0u, 1000u);
                 pkt.activeMicLevelPermille = clamped;
                 self->m_lastSentMicLevelPermille = clamped;
-                self->m_lastSentMicLevelMs = MonotonicNowMs();
+                self->m_lastSentMicLevelMs = self->MonotonicNowMs();
             }
             else if (self->m_lastSentMicLevelPermille != 0u)
             {
-                pkt.activeMicLevelPermille = 0u;
+                pkt.activeMicLevelPermille = uint16_t{ 0u };
                 self->m_lastSentMicLevelPermille = 0u;
-                self->m_lastSentMicLevelMs = MonotonicNowMs();
+                self->m_lastSentMicLevelMs = self->MonotonicNowMs();
             }
             else
             {
@@ -18994,13 +18994,13 @@ uint16_t AppState::GetLiveAudioMicLevelPermille() const
     }
     if (live.isLocal)
     {
-        return m_audioEngine ? std::clamp<uint16_t>(m_audioEngine->GetActiveMicLevelPermille(), 0u, 1000u) : 0u;
+        return m_audioEngine ? std::clamp<uint16_t>(m_audioEngine->GetActiveMicLevelPermille(), 0u, 1000u) : uint16_t{ 0u };
     }
     bool const hasVirtualMic = (m_audioEngine && m_audioEngine->HasVirtualMicSink())
         || m_localAudioCatalog.hasVirtualMicSink;
     if (live.localReceives && hasVirtualMic)
     {
-        return m_audioEngine ? std::clamp<uint16_t>(m_audioEngine->GetActiveMicLevelPermille(), 0u, 1000u) : 0u;
+        return m_audioEngine ? std::clamp<uint16_t>(m_audioEngine->GetActiveMicLevelPermille(), 0u, 1000u) : uint16_t{ 0u };
     }
     return std::clamp<uint16_t>(m_remoteActiveMicLevelPermille.load(std::memory_order_relaxed), 0u, 1000u);
 }
@@ -19047,7 +19047,7 @@ void AppState::TickAudioMicLevelSync()
                 ? m_audioEngine->GetDiagnostics()
                 : AudioMixer::AudioDiagnosticStatsPacket{};
             if (pkt.hostId.empty()) pkt.hostId = LocalAudioHostId();
-            pkt.activeMicLevelPermille = 0u;
+            pkt.activeMicLevelPermille = uint16_t{ 0u };
             m_peerLink->SendControlJson(
                 PeerProtocol::PeerMessageType::AudioDiagnosticStats,
                 AudioMixer::SerializeAudioDiagnosticStats(pkt));
