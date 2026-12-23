@@ -216,6 +216,64 @@ namespace PhysicalTopology
     // 2. Resolved View-Model & OS Action Types
     // =========================================================================
 
+    enum class HardwareSwitchKind : uint8_t
+    {
+        None = 0,
+        Smart = 1,
+        Ddc = 2,
+        PeerDdc = 3,
+    };
+
+    inline std::string_view HardwareSwitchKindToString(HardwareSwitchKind kind) noexcept
+    {
+        switch (kind)
+        {
+        case HardwareSwitchKind::Smart: return "smart";
+        case HardwareSwitchKind::Ddc: return "ddc";
+        case HardwareSwitchKind::PeerDdc: return "peerDdc";
+        case HardwareSwitchKind::None:
+        default: return "none";
+        }
+    }
+
+    inline HardwareSwitchKind ParseHardwareSwitchKind(std::string_view raw) noexcept
+    {
+        if (raw == "smart") return HardwareSwitchKind::Smart;
+        if (raw == "ddc") return HardwareSwitchKind::Ddc;
+        if (raw == "peerDdc") return HardwareSwitchKind::PeerDdc;
+        return HardwareSwitchKind::None;
+    }
+
+    inline std::optional<std::string> AnchoredVcp60DefaultPortLabel(int anchoredVcp60)
+    {
+        switch (anchoredVcp60)
+        {
+        case 0x0F: return std::string("DP 1");
+        case 0x10: return std::string("DP 2");
+        case 0x11: return std::string("HDMI 1");
+        case 0x12: return std::string("HDMI 2");
+        case 0x1B: return std::string("USB-C");
+        default: return std::nullopt;
+        }
+    }
+
+    inline std::string AnchoredVcp60PortKind(int anchoredVcp60, std::string const& fallbackKind)
+    {
+        switch (anchoredVcp60)
+        {
+        case 0x0F:
+        case 0x10:
+            return "dp";
+        case 0x11:
+        case 0x12:
+            return "hdmi";
+        case 0x1B:
+            return "usbc";
+        default:
+            return fallbackKind;
+        }
+    }
+
     struct ResolvedPhysicalHost
     {
         uint32_t id{ 0u }; // 0 = Windows, 1 = Mac
@@ -270,6 +328,9 @@ namespace PhysicalTopology
         bool off{ false };
         bool offline{ false };
         bool activeOnLocal{ false };
+        HardwareSwitchKind hardwareSwitchKind{ HardwareSwitchKind::None };
+        bool needsSmartPairing{ false };
+        int remoteLight{ -1 };
 
         bool operator==(ResolvedPhysicalMonitor const&) const = default;
     };
@@ -344,6 +405,15 @@ namespace PhysicalTopology
             return lower == "mac" || lower == "macos" || lower == "darwin";
         }
 
+        inline bool IsGenericPhysicalPortLabel(std::string_view rawLabel)
+        {
+            auto trimmed = BleProtocol::Detail::TrimAscii(rawLabel);
+            if (trimmed.empty()) return true;
+            if (trimmed == "\xE4\xBF\xA1\xE5\x8F\xB7\xE5\x8F\xA3") return true; // 信号口
+            auto lower = ToAsciiLower(trimmed);
+            return lower == "hdmi" || lower == "dp" || lower == "displayport";
+        }
+
         inline std::string GenerateShortId(std::string_view prefix, uint64_t revision, int64_t nowMs, std::string_view seed)
         {
             static std::atomic<uint64_t> counter{ 1u };
@@ -407,11 +477,13 @@ namespace PhysicalTopology
         inline PeerProtocol::PhysicalTopologyConfig BumpRevision(
             PeerProtocol::PhysicalTopologyConfig cfg,
             std::string const& localHostId,
-            int64_t nowMs)
+            int64_t nowMs,
+            bool manualAttributionOnly = false)
         {
             cfg.revision = cfg.revision + 1ULL;
             cfg.updatedAtMs = (std::max)(nowMs, cfg.updatedAtMs + 1);
             cfg.originHostId = localHostId;
+            cfg.manualAttributionOnly = manualAttributionOnly;
             return cfg;
         }
 
@@ -583,8 +655,114 @@ namespace PhysicalTopology
         std::string const& peerOs,
         bool peerOnline,
         PeerProtocol::PhysicalTopologyConfig const& config,
-        std::string const& localOs = "windows")
+        std::string const& localOs = "windows",
+        std::unordered_set<std::string> const& pairedSmartMonitorIds = {},
+        std::unordered_set<std::string> const& pairedSmartLocalDisplayKeys = {})
     {
+        std::unordered_set<std::string> normalizedPairedSmartIds;
+        normalizedPairedSmartIds.reserve(pairedSmartMonitorIds.size());
+        for (auto const& rawId : pairedSmartMonitorIds)
+        {
+            if (auto norm = BleProtocol::NormalizeDeviceId(rawId))
+            {
+                normalizedPairedSmartIds.insert(std::move(*norm));
+            }
+        }
+
+        std::unordered_set<std::string> normalizedPairedLocalDisplayKeys;
+        normalizedPairedLocalDisplayKeys.reserve(pairedSmartLocalDisplayKeys.size());
+        for (auto const& rawKey : pairedSmartLocalDisplayKeys)
+        {
+            std::string normKey = Detail::ToAsciiLower(BleProtocol::Detail::TrimAscii(rawKey));
+            if (!normKey.empty())
+            {
+                normalizedPairedLocalDisplayKeys.insert(std::move(normKey));
+            }
+        }
+
+        std::unordered_set<std::string> peerClaimedSmartIds;
+        if (peerOnline && peerTopology.has_value())
+        {
+            peerClaimedSmartIds.reserve(peerTopology->smartPortClaims.size());
+            for (auto const& claim : peerTopology->smartPortClaims)
+            {
+                if (auto norm = BleProtocol::NormalizeDeviceId(claim.smartMonitorId))
+                {
+                    peerClaimedSmartIds.insert(std::move(*norm));
+                }
+            }
+        }
+
+        auto evaluateHardwareSwitchCapability = [&](
+            std::vector<Detail::LiveEndpoint const*> const& eps,
+            bool isBuiltin,
+            bool activeOnLocal) -> std::pair<HardwareSwitchKind, bool>
+        {
+            if (isBuiltin)
+            {
+                return { HardwareSwitchKind::None, false };
+            }
+            bool anySmartMonitor = false;
+            bool hasPairedSmart = false;
+            bool hasLocalActiveDdc = false;
+            bool hasPeerActiveDdc = false;
+
+            for (auto const* ep : eps)
+            {
+                if (ep->descriptor.isSmartMonitor)
+                {
+                    anySmartMonitor = true;
+                }
+                if (auto normSmartId = BleProtocol::NormalizeDeviceId(ep->descriptor.smartMonitorId))
+                {
+                    if (normalizedPairedSmartIds.contains(*normSmartId)
+                        || (peerOnline && peerClaimedSmartIds.contains(*normSmartId)))
+                    {
+                        hasPairedSmart = true;
+                    }
+                }
+                if (!hasPairedSmart && ep->isLocal && !ep->descriptor.displayKey.empty())
+                {
+                    std::string const lowerDispKey = Detail::ToAsciiLower(
+                        BleProtocol::Detail::TrimAscii(ep->descriptor.displayKey));
+                    if (normalizedPairedLocalDisplayKeys.contains(lowerDispKey))
+                    {
+                        hasPairedSmart = true;
+                    }
+                }
+                if (!ep->descriptor.isSmartMonitor && ep->descriptor.supportsDdcInput && ep->descriptor.isActive)
+                {
+                    if (ep->isLocal)
+                    {
+                        hasLocalActiveDdc = true;
+                    }
+                    else if (peerOnline)
+                    {
+                        hasPeerActiveDdc = true;
+                    }
+                }
+            }
+
+            if (hasPairedSmart)
+            {
+                return { HardwareSwitchKind::Smart, false };
+            }
+            if (anySmartMonitor)
+            {
+                return { HardwareSwitchKind::None, true };
+            }
+            if (activeOnLocal)
+            {
+                if (hasLocalActiveDdc) return { HardwareSwitchKind::Ddc, false };
+                if (hasPeerActiveDdc) return { HardwareSwitchKind::PeerDdc, false };
+            }
+            else
+            {
+                if (hasPeerActiveDdc) return { HardwareSwitchKind::PeerDdc, false };
+                if (hasLocalActiveDdc) return { HardwareSwitchKind::Ddc, false };
+            }
+            return { HardwareSwitchKind::None, false };
+        };
         std::optional<std::string> resolvedPeerHostId;
         if (peerTopology.has_value() && !peerTopology->hostId.empty())
         {
@@ -752,9 +930,23 @@ namespace PhysicalTopology
                 if (port.endpointKey.has_value())
                 {
                     seenEpKeys.insert(*port.endpointKey);
-                    if (findLiveEndpoint(*port.endpointKey) != nullptr)
+                    if (auto const* liveEp = findLiveEndpoint(*port.endpointKey))
                     {
                         port.detected = true;
+                        if (!port.confirmed
+                            && !liveEp->descriptor.isBuiltin
+                            && port.portId == ("det:" + *port.endpointKey)
+                            && Detail::IsGenericPhysicalPortLabel(port.label))
+                        {
+                            if (auto anchoredLabel = AnchoredVcp60DefaultPortLabel(liveEp->descriptor.anchoredVcp60))
+                            {
+                                port.label = std::move(*anchoredLabel);
+                                if (port.kind == "other" || liveEp->descriptor.anchoredVcp60 == 0x1B)
+                                {
+                                    port.kind = AnchoredVcp60PortKind(liveEp->descriptor.anchoredVcp60, port.kind);
+                                }
+                            }
+                        }
                     }
                 }
                 workingPorts.push_back(std::move(port));
@@ -762,11 +954,23 @@ namespace PhysicalTopology
             for (auto const* ep : liveEps)
             {
                 if (seenEpKeys.contains(ep->endpointKey)) continue;
-                std::string const kind = ep->transport.empty() ? "other" : ep->transport;
+                std::string kind = ep->transport.empty() ? "other" : ep->transport;
+                std::string label = PeerProtocol::DefaultPhysicalPortLabel(kind);
+                if (!ep->descriptor.isBuiltin)
+                {
+                    if (auto anchoredLabel = AnchoredVcp60DefaultPortLabel(ep->descriptor.anchoredVcp60))
+                    {
+                        label = std::move(*anchoredLabel);
+                        if (kind == "other" || ep->descriptor.anchoredVcp60 == 0x1B)
+                        {
+                            kind = AnchoredVcp60PortKind(ep->descriptor.anchoredVcp60, kind);
+                        }
+                    }
+                }
                 PeerProtocol::PhysicalPortEntry synth{};
                 synth.portId = "det:" + ep->endpointKey;
-                synth.kind = kind;
-                synth.label = PeerProtocol::DefaultPhysicalPortLabel(kind);
+                synth.kind = std::move(kind);
+                synth.label = std::move(label);
                 synth.hostId = ep->hostId;
                 synth.endpointKey = ep->endpointKey;
                 synth.confirmed = defaultConfirmed;
@@ -1068,6 +1272,37 @@ namespace PhysicalTopology
             mon.off = !anyEndpointActive && localSoftDisconnected;
             mon.offline = !hasOnlineEndpoint;
             mon.activeOnLocal = activeOnLocal;
+            auto const [hwKind, needsPairing] = evaluateHardwareSwitchCapability(liveEps, rep->descriptor.isBuiltin, activeOnLocal);
+            mon.hardwareSwitchKind = hwKind;
+            mon.needsSmartPairing = needsPairing;
+            mon.remoteLight = -1;
+            if (!activeOnLocal && peerOnline)
+            {
+                // 优先取当前活跃端口绑定的对端端点亮度，否则取任一对端活跃端点亮度
+                for (auto const& p : mon.ports)
+                {
+                    if (!p.active || !p.endpointKey.has_value() || p.endpointKey->empty()) continue;
+                    if (auto const* apEp = findLiveEndpoint(*p.endpointKey);
+                        apEp && !apEp->isLocal && apEp->descriptor.isActive
+                        && apEp->descriptor.brightnessPercent >= 0 && apEp->descriptor.brightnessPercent <= 100)
+                    {
+                        mon.remoteLight = apEp->descriptor.brightnessPercent;
+                        break;
+                    }
+                }
+                if (mon.remoteLight < 0)
+                {
+                    for (auto const* ep : liveEps)
+                    {
+                        if (!ep->isLocal && ep->descriptor.isActive
+                            && ep->descriptor.brightnessPercent >= 0 && ep->descriptor.brightnessPercent <= 100)
+                        {
+                            mon.remoteLight = ep->descriptor.brightnessPercent;
+                            break;
+                        }
+                    }
+                }
+            }
             return mon;
         };
 
@@ -1282,13 +1517,27 @@ namespace PhysicalTopology
                     {
                         hasDetected = true;
                         port.detected = true;
+                        if (!port.confirmed
+                            && !ep.descriptor.isBuiltin
+                            && port.portId == ("det:" + ep.endpointKey)
+                            && Detail::IsGenericPhysicalPortLabel(port.label))
+                        {
+                            if (auto anchoredLabel = AnchoredVcp60DefaultPortLabel(ep.descriptor.anchoredVcp60))
+                            {
+                                port.label = std::move(*anchoredLabel);
+                                if (port.kind == "other" || ep.descriptor.anchoredVcp60 == 0x1B)
+                                {
+                                    port.kind = AnchoredVcp60PortKind(ep.descriptor.anchoredVcp60, port.kind);
+                                }
+                            }
+                        }
                     }
                     workingPorts.push_back(std::move(port));
                 }
             }
             if (!hasDetected)
             {
-                std::string const kind = ep.descriptor.isBuiltin
+                std::string kind = ep.descriptor.isBuiltin
                     ? "other"
                     : (ep.transport.empty() ? "other" : ep.transport);
                 std::string defaultLabel;
@@ -1296,13 +1545,21 @@ namespace PhysicalTopology
                 {
                     defaultLabel = "\xE5\x86\x85\xE7\xBD\xAE"; // 内置
                 }
+                else if (auto anchoredLabel = AnchoredVcp60DefaultPortLabel(ep.descriptor.anchoredVcp60))
+                {
+                    defaultLabel = std::move(*anchoredLabel);
+                    if (kind == "other" || ep.descriptor.anchoredVcp60 == 0x1B)
+                    {
+                        kind = AnchoredVcp60PortKind(ep.descriptor.anchoredVcp60, kind);
+                    }
+                }
                 else
                 {
                     defaultLabel = PeerProtocol::DefaultPhysicalPortLabel(kind);
                 }
                 PeerProtocol::PhysicalPortEntry synth{};
                 synth.portId = "det:" + ep.endpointKey;
-                synth.kind = kind;
+                synth.kind = std::move(kind);
                 synth.label = std::move(defaultLabel);
                 synth.hostId = ep.hostId;
                 synth.endpointKey = ep.endpointKey;
@@ -1388,6 +1645,14 @@ namespace PhysicalTopology
             mon.off = !anyEndpointActive && localSoftDisconnected;
             mon.offline = !hasOnlineEndpoint;
             mon.activeOnLocal = activeOnLocal;
+            std::vector<Detail::LiveEndpoint const*> singleEpVec = { &ep };
+            auto const [hwKind, needsPairing] = evaluateHardwareSwitchCapability(singleEpVec, ep.descriptor.isBuiltin, activeOnLocal);
+            mon.hardwareSwitchKind = hwKind;
+            mon.needsSmartPairing = needsPairing;
+            mon.remoteLight = (!activeOnLocal && !ep.isLocal && peerOnline && ep.descriptor.isActive
+                               && ep.descriptor.brightnessPercent >= 0 && ep.descriptor.brightnessPercent <= 100)
+                ? ep.descriptor.brightnessPercent
+                : -1;
             out.monitors.push_back(std::move(mon));
             assignedEndpoints.insert(ep.endpointKey);
         }
@@ -1764,7 +2029,8 @@ namespace PhysicalTopology
         PeerProtocol::PhysicalTopologyConfig const& config,
         ResolvedPhysicalTopology const& resolved,
         std::string const& localHostId,
-        int64_t nowMs)
+        int64_t nowMs,
+        bool manualAttributionOnly = false)
     {
         ResolvedPhysicalMonitor const* mon = nullptr;
         ResolvedPhysicalPort const* port = nullptr;
@@ -1830,7 +2096,7 @@ namespace PhysicalTopology
             }
         }
 
-        res.config = Detail::BumpRevision(std::move(next), localHostId, nowMs);
+        res.config = Detail::BumpRevision(std::move(next), localHostId, nowMs, manualAttributionOnly);
         return res;
     }
 
@@ -2556,6 +2822,7 @@ namespace PhysicalTopology
         rollback.revision = (std::max)(prevConfig.revision, failedConfig.revision) + 1ULL;
         rollback.updatedAtMs = (std::max)({ nowMs, prevConfig.updatedAtMs + 1, failedConfig.updatedAtMs + 1 });
         rollback.originHostId = localHostId;
+        rollback.manualAttributionOnly = false;
         return rollback;
     }
 
@@ -2578,8 +2845,32 @@ namespace PhysicalTopology
         bool operator==(ActivatePortReconcileDecision const&) const = default;
     };
 
-    // 纯函数判定：硬件切源成功时即使盒盖单屏命中防全黑守卫也绝不回滚；
-    // 无硬件切源且本机发起的 OS 软断开被防全黑拦截时，构造递增 revision 回滚配置并更新本地已调和 revision 防乒乓。
+    // 绝对红线：是否允许在物理拓扑切源调和阶段执行 OS 软断开（disable / SoftDisconnect）。
+    // - 纯手动归属校正（isManualAttributionOnly == true）：永远禁止；
+    // - 本机发起（isLocalInitiated == true）：仅当硬件切源已确认成功（hardwareSwitched == true）时允许；
+    // - 远端发起（isLocalInitiated == false，收到 0x11 调和）：仅当 switchKind == Smart 时允许；
+    //   对于 Ddc / PeerDdc / None 一律返回 false（普通 DDC 屏绝不在 0x11 内抢先软断开，
+    //   必须保持活跃以接收紧随其后的 0x12，待 0x12 I2C 写完并回发 0x13(ok: true) 后再软断开）。
+    inline constexpr bool CanExecuteOsSoftDisconnectForSwitch(
+        bool hardwareSwitched,
+        bool isLocalInitiated,
+        HardwareSwitchKind switchKind,
+        bool isManualAttributionOnly) noexcept
+    {
+        if (isManualAttributionOnly)
+        {
+            return false;
+        }
+        if (isLocalInitiated)
+        {
+            return hardwareSwitched;
+        }
+        return switchKind == HardwareSwitchKind::Smart;
+    }
+
+    // 纯函数判定：信号源切换永不因单屏防全黑保护（osSoftDisconnectProtected / anti-headless）
+    // 拒绝或构造回滚配置；底层静默跳过 0-屏 OS 软断开，活跃端口与跨机归属照常生效。
+    // 保留全部形参以维持源码向后兼容。
     inline ActivatePortReconcileDecision EvaluateActivatePortGuardAndRollback(
         PeerProtocol::PhysicalTopologyConfig const& prevConfig,
         PeerProtocol::PhysicalTopologyConfig const& nextConfig,
@@ -2590,26 +2881,17 @@ namespace PhysicalTopology
         bool isLocalInitiated,
         uint64_t lastReconciledRevision)
     {
+        (void)prevConfig;
+        (void)localHostId;
+        (void)nowMs;
+        (void)hardwareSwitched;
+        (void)osSoftDisconnectProtected;
+        (void)isLocalInitiated;
         ActivatePortReconcileDecision decision{};
+        decision.shouldRollback = false;
+        decision.shouldReturnProtected = false;
         decision.nextLastReconciledRevision = (std::max)(lastReconciledRevision, nextConfig.revision);
-
-        if (hardwareSwitched)
-        {
-            decision.shouldRollback = false;
-            decision.shouldReturnProtected = false;
-            return decision;
-        }
-
-        if (osSoftDisconnectProtected && isLocalInitiated)
-        {
-            auto rollback = BuildAntiHeadlessRollbackConfig(prevConfig, nextConfig, localHostId, nowMs);
-            decision.shouldRollback = true;
-            decision.shouldReturnProtected = true;
-            decision.nextLastReconciledRevision = rollback.revision;
-            decision.rollbackConfig = std::move(rollback);
-            return decision;
-        }
-
+        decision.rollbackConfig = std::nullopt;
         return decision;
     }
 } // namespace PhysicalTopology

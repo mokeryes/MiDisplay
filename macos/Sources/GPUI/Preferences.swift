@@ -3,7 +3,14 @@ import MiDisplayCoreFFI
 
 extension DisplaySession {
   struct Level: Encodable, Equatable {
-    let label: String, value: Int, volume: Bool, muted: Bool
+    let label: String, value: Int, volume: Bool, muted: Bool, detail: String?
+    init(label: String, value: Int, volume: Bool, muted: Bool, detail: String? = nil) {
+      self.label = label
+      self.value = value
+      self.volume = volume
+      self.muted = muted
+      self.detail = detail
+    }
   }
   struct Banner: Encodable, Equatable {
     let kind: Int, title: String, detail: String, page: Int, screen: UInt32
@@ -31,23 +38,27 @@ extension DisplaySession {
     UserDefaults.standard.object(forKey: "gpui." + name) as? Bool ?? true
   }
   func presentLevel(
-    _ label: String, _ value: Int, _ volume: Bool, _ muted: Bool, _ screen: CGDirectDisplayID?
+    _ label: String, _ value: Int, _ volume: Bool, _ muted: Bool, _ screen: CGDirectDisplayID?,
+    detail: String? = nil
   ) {
-    guard !state.screenCalibration.isActive, !locked, state.showMonitorVolumeOsd else { return }
-    displayPreview(label, value, volume, muted, screen)
+    guard !state.screenCalibration.isActive, !locked, state.showScreenHudOverlay else { return }
+    displayPreview(label, value, volume, muted, screen, detail: detail)
   }
   func displayPreview(
-    _ label: String, _ value: Int, _ volume: Bool, _ muted: Bool, _ screen: CGDirectDisplayID?
+    _ label: String, _ value: Int, _ volume: Bool, _ muted: Bool, _ screen: CGDirectDisplayID?,
+    detail: String? = nil
   ) {
     guard !stopped else { return }
     targetScreen = screen
-    level = Level(label: label, value: min(100, max(0, value)), volume: volume, muted: muted)
+    level = Level(
+      label: label, value: min(100, max(0, value)), volume: volume, muted: muted, detail: detail)
     publish(force: true)
     send(3)
   }
   func dismissLevel() {
     send(8)
     level = nil
+    targetScreen = nil
     publish()
   }
   func notify(_ kind: Int, _ title: String, _ detail: String, page: Int, screen: UInt32 = 0) {
@@ -175,7 +186,7 @@ extension DisplaySession {
     return Preferences(
       login: state.launchAtLoginEnabled, dock: state.showDockIcon,
       brightness: state.captureBrightnessKeys, debug: state.debugLoggingEnabled,
-      hud: state.showMonitorVolumeOsd, files: preference("files"), devices: preference("devices"),
+      hud: state.showScreenHudOverlay, files: preference("files"), devices: preference("devices"),
       approval: state.launchAtLoginStatus.requiresApproval,
       loginError: state.launchAtLoginError ?? "", access: permission.accessibility,
       bluetooth: permission.bluetooth == .allowed,
@@ -209,7 +220,7 @@ extension DisplaySession {
       } else {
         return false
       }
-    case "pref.hud": state.showMonitorVolumeOsd = on
+    case "pref.hud": state.showScreenHudOverlay = on
     case "pref.files", "pref.devices":
       UserDefaults.standard.set(on, forKey: "gpui." + cmd.op.dropFirst(5))
     case "pref.access": state.openAccessibilitySettings()
@@ -231,7 +242,7 @@ extension DisplaySession {
     case "pref.cancel": state.cancelUpdateDownload()
     case "pref.preview":
       targetScreen = nil
-      level = nil
+      level = Level(label: "亮度预览", value: 72, volume: false, muted: false, detail: nil)
       publish(force: true)
       send(3)
     case "pref.test":

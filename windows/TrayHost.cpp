@@ -520,6 +520,9 @@ namespace
             state->OnHudFeedback = [weakSelf] {
                 if (auto self = weakSelf.lock()) self->HandleHudFeedback();
             };
+            state->OnUserNotice = [weakSelf](uint32_t kind, std::wstring const& titleW, std::wstring const& detailW, uint32_t page) {
+                if (auto self = weakSelf.lock()) self->HandleUserNotice(kind, titleW, detailW, page);
+            };
             state->OnScheduleOffHostTimer = [weakSelf](std::optional<uint32_t> delayMs) {
                 auto self = weakSelf.lock();
                 if (!self || !self->tray.Window()) return;
@@ -894,6 +897,20 @@ namespace
                     : std::clamp(snap.hudValue, 0, 100);
                 std::string label = Util::WideToUtf8(headline ? std::wstring_view(headline) : std::wstring_view{});
                 if (label.empty()) label = isVolume ? "音量" : "亮度";
+                std::string detail = Util::WideToUtf8(snap.hudSubtitle);
+                if (detail == "亮度" || detail == "音量") detail.clear();
+                std::optional<std::array<int32_t, 4>> optTargetRect;
+                if (snap.hudHasTargetRect
+                    && snap.hudTargetRect.right > snap.hudTargetRect.left
+                    && snap.hudTargetRect.bottom > snap.hudTargetRect.top)
+                {
+                    optTargetRect = std::array<int32_t, 4>{
+                        static_cast<int32_t>(snap.hudTargetRect.left),
+                        static_cast<int32_t>(snap.hudTargetRect.top),
+                        static_cast<int32_t>(snap.hudTargetRect.right),
+                        static_cast<int32_t>(snap.hudTargetRect.bottom)
+                    };
+                }
                 if (prefsCtrl_.PresentLevel(
                         label,
                         pct,
@@ -901,10 +918,12 @@ namespace
                         isVolume && snap.hudMuted,
                         snap.screenCalibrationActive,
                         sessionLocked_,
-                        hudEnabled_))
+                        hudEnabled_,
+                        detail,
+                        optTargetRect))
                 {
                     if (tray.Window()) SetTimer(tray.Window(), HudAutoHideTimer, 1700, nullptr);
-                    QueuePublish();
+                    (void)SendSnapshot();
                     Show(View::Hud);
                 }
                 break;
@@ -927,11 +946,39 @@ namespace
                         devicesNoticeEnabled_))
                 {
                     if (tray.Window()) SetTimer(tray.Window(), NoticeAutoHideTimer, 5000, nullptr);
-                    QueuePublish();
+                    (void)SendSnapshot();
                     Show(View::Notice);
                 }
                 break;
             }
+            }
+        }
+
+        void HandleUserNotice(
+            uint32_t kind,
+            std::wstring const& titleW,
+            std::wstring const& detailW,
+            uint32_t page)
+        {
+            if (!state) return;
+            auto const snap = state->Snapshot();
+            std::string const title = Util::WideToUtf8(titleW);
+            std::string const detail = Util::WideToUtf8(detailW);
+            if (!title.empty() && prefsCtrl_.NotifyBanner(
+                    kind,
+                    title,
+                    detail,
+                    page,
+                    0u,
+                    UptimeSec(),
+                    snap.screenCalibrationActive,
+                    sessionLocked_,
+                    filesNoticeEnabled_,
+                    devicesNoticeEnabled_))
+            {
+                if (tray.Window()) SetTimer(tray.Window(), NoticeAutoHideTimer, 5000, nullptr);
+                (void)SendSnapshot();
+                Show(View::Notice);
             }
         }
 
@@ -954,6 +1001,7 @@ namespace
                         devicesNoticeEnabled_))
                 {
                     if (tray.Window()) SetTimer(tray.Window(), NoticeAutoHideTimer, 5000, nullptr);
+                    (void)SendSnapshot();
                     Show(View::Notice);
                 }
             }
@@ -986,6 +1034,7 @@ namespace
                             devicesNoticeEnabled_))
                     {
                         if (tray.Window()) SetTimer(tray.Window(), NoticeAutoHideTimer, 5000, nullptr);
+                        (void)SendSnapshot();
                         Show(View::Notice);
                     }
                 }
@@ -996,6 +1045,7 @@ namespace
                 if (prefsCtrl_.FlushDeferredBanner(UptimeSec(), sessionLocked_))
                 {
                     if (tray.Window()) SetTimer(tray.Window(), NoticeAutoHideTimer, 5000, nullptr);
+                    (void)SendSnapshot();
                     Show(View::Notice);
                 }
             }
@@ -2028,12 +2078,14 @@ namespace
             auto const regStatus = hotkeys.RegistrationStatus();
             auto const upBinding = hkCfg.Binding(Hotkeys::HotkeyAction::BrightnessUp);
             auto const downBinding = hkCfg.Binding(Hotkeys::HotkeyAction::BrightnessDown);
-            bool const hasAnyBrightnessBinding = upBinding.has_value() || downBinding.has_value();
+            bool const usingDefaultF14F15 = brightnessKeysEnabled_ && !upBinding.has_value() && !downBinding.has_value();
+            bool const hasEffectiveUp = upBinding.has_value() || usingDefaultF14F15;
+            bool const hasEffectiveDown = downBinding.has_value() || usingDefaultF14F15;
             prefsIn.brightnessEnabled = brightnessKeysEnabled_;
             prefsIn.brightnessHookActive = brightnessKeysEnabled_ && hotkeys.IsRunning()
-                && hasAnyBrightnessBinding
-                && (!upBinding.has_value() || regStatus[Hotkeys::HotkeyActionIndex(Hotkeys::HotkeyAction::BrightnessUp)])
-                && (!downBinding.has_value() || regStatus[Hotkeys::HotkeyActionIndex(Hotkeys::HotkeyAction::BrightnessDown)]);
+                && (hasEffectiveUp || hasEffectiveDown)
+                && (!hasEffectiveUp || regStatus[Hotkeys::HotkeyActionIndex(Hotkeys::HotkeyAction::BrightnessUp)])
+                && (!hasEffectiveDown || regStatus[Hotkeys::HotkeyActionIndex(Hotkeys::HotkeyAction::BrightnessDown)]);
             prefsIn.brightnessUpKey = upBinding ? upBinding->DisplayStringUtf8() : std::string{};
             prefsIn.brightnessDownKey = downBinding ? downBinding->DisplayStringUtf8() : std::string{};
 
@@ -2138,8 +2190,12 @@ namespace
                 bool SetBrightness(int monitorSlot, int value) override
                 {
                     if (monitorSlot < 0 || monitorSlot >= MaxMonitors || value < 0 || value > 100) return false;
-                    app.SelectMonitor(monitorSlot);
-                    app.SetBacklight(value);
+                    bool handledRemotely = false;
+                    if (!app.SetBrightnessForSlot(monitorSlot, value, &handledRemotely)) return false;
+                    if (!handledRemotely)
+                    {
+                        app.PublishSliderBrightnessHud(monitorSlot, value);
+                    }
                     return true;
                 }
 
@@ -2147,6 +2203,7 @@ namespace
                 {
                     if (value < 0 || value > 100) return false;
                     app.SetBuiltinBrightness(value);
+                    app.PublishBuiltinBrightnessHud(value);
                     return true;
                 }
 
@@ -2177,6 +2234,16 @@ namespace
                     auto const& tab = current.monitors[monitorSlot];
                     bool const isOff = tab.isManualSoftDisconnected || tab.isAutoSoftDisconnected;
                     if (powerOn != isOff) return false;
+                    if (!powerOn && !app.IsPeerControlConnected())
+                    {
+                        int activePhys = 0;
+                        int const physCount = (std::min)(current.physicalDisplayCount, MaxMonitors);
+                        for (int k = 0; k < physCount; ++k)
+                        {
+                            if (!current.physicalDisplays[k].isSoftDisconnected) ++activePhys;
+                        }
+                        if (activePhys < 2) return false;
+                    }
                     if (tab.stableKey[0] != L'\0')
                     {
                         return app.SetDisplaySoftDisconnectedByKey(tab.stableKey, !powerOn)
@@ -2379,19 +2446,35 @@ namespace
                         bool TopologyActivate(uint32_t portId, bool& outProtected) override
                         {
                             outProtected = false;
+                            return TopologyActivateEx(portId, 1u) == TopologyActivateResult::Ok;
+                        }
+                        TopologyActivateResult TopologyActivateEx(uint32_t portId, uint32_t mode) override
+                        {
                             auto it = host.topoPortRefById_.find(portId);
-                            if (it == host.topoPortRefById_.end()) return false;
-                            auto const outcome = app.HandlePhysicalTopologyActivate(it->second.monitorKey, it->second.portId);
-                            if (outcome == AppState::PhysicalTopologyActivateOutcome::Applied)
+                            if (it == host.topoPortRefById_.end()) return TopologyActivateResult::Denied;
+                            bool switchUnavailable = false;
+                            auto const outcome = app.HandlePhysicalTopologyActivate(
+                                it->second.monitorKey,
+                                it->second.portId,
+                                mode,
+                                &switchUnavailable);
+                            if (outcome == AppState::PhysicalTopologyActivateOutcome::Applied
+                                || outcome == AppState::PhysicalTopologyActivateOutcome::Protected)
                             {
-                                return true;
+                                return TopologyActivateResult::Ok;
                             }
-                            outProtected = (outcome == AppState::PhysicalTopologyActivateOutcome::Protected);
-                            if (outProtected)
+                            if (switchUnavailable
+                                || outcome == AppState::PhysicalTopologyActivateOutcome::SwitchUnavailable)
                             {
-                                app.SetDiagnosticFeedback(L"Windows 仅剩此活跃屏幕，系统防全黑保护无法关闭");
+                                return TopologyActivateResult::SwitchUnavailable;
                             }
-                            return false;
+                            return TopologyActivateResult::Denied;
+                        }
+                        bool TopologyLight(uint32_t monitorId, uint32_t value) override
+                        {
+                            auto it = host.topoMonitorKeyById_.find(monitorId);
+                            if (it == host.topoMonitorKeyById_.end()) return false;
+                            return app.HandleTopologyLight(it->second, static_cast<int>(value));
                         }
                         bool TopologyPortLabel(uint32_t portId, uint32_t presetCode, std::string_view customText) override
                         {
@@ -3002,6 +3085,10 @@ namespace
                         }
                         bool PreviewHud() override
                         {
+                            if (host.tray.Window()) KillTimer(host.tray.Window(), HudAutoHideTimer);
+                            (void)host.prefsCtrl_.PresentLevel("亮度预览", 72, false, false, false, false, true);
+                            if (host.tray.Window()) SetTimer(host.tray.Window(), HudAutoHideTimer, 1700, nullptr);
+                            (void)host.SendSnapshot();
                             host.Show(View::PreviewHud);
                             return true;
                         }
@@ -3009,7 +3096,7 @@ namespace
                         {
                             if (host.tray.Window()) KillTimer(host.tray.Window(), NoticeAutoHideTimer);
                             host.prefsCtrl_.DismissBanner();
-                            host.QueuePublish();
+                            (void)host.SendSnapshot();
                             host.Show(View::Notice);
                             return true;
                         }
@@ -3216,7 +3303,7 @@ namespace
                     {
                         bool const isOff = snap.physicalDisplays[i].isSoftDisconnected;
                         if (wantOn != isOff) return "denied";
-                        if (!wantOn && activePhysCount < 2) return "protected";
+                        if (!wantOn && !state->IsPeerControlConnected() && activePhysCount < 2) return "protected";
                         auto const res = state->SetDisplaySoftDisconnectedByKey(stableKeyW, !wantOn);
                         if (res == AppState::SoftDisconnectResult::Ok) return "ok";
                         if (res == AppState::SoftDisconnectResult::Protected) return "protected";
@@ -4137,12 +4224,36 @@ namespace
         void ApplyActiveHotkeys()
         {
             auto cfg = StripInputSwitchHotkeys(state->HotkeyConfig());
+            auto const customUp = cfg.Binding(Hotkeys::HotkeyAction::BrightnessUp);
+            auto const customDown = cfg.Binding(Hotkeys::HotkeyAction::BrightnessDown);
+
             if (!brightnessKeysEnabled_)
             {
                 cfg.ClearBinding(Hotkeys::HotkeyAction::BrightnessUp);
                 cfg.ClearBinding(Hotkeys::HotkeyAction::BrightnessDown);
             }
+            else if (!customUp.has_value() && !customDown.has_value())
+            {
+                // 默认无冲突硬件亮度键：F14（减亮）/ F15（加亮），一旦用户录制自定义快捷键则以自定义为准
+                cfg.SetBinding(Hotkeys::HotkeyAction::BrightnessDown, Hotkeys::HotkeyBinding(SoftKvm::kVkF14, 0u));
+                cfg.SetBinding(Hotkeys::HotkeyAction::BrightnessUp, Hotkeys::HotkeyBinding(SoftKvm::kVkF15, 0u));
+            }
             LogHotkeyStatus(hotkeys.ApplyConfig(cfg));
+
+            SoftKvm::BrightnessHotkeyMatcher matcher{};
+            matcher.enabled = brightnessKeysEnabled_;
+            matcher.defaultF14F15 = true;
+            if (customUp.has_value())
+            {
+                matcher.upVk = customUp->vk;
+                matcher.upMods = Win32ModsToSoftKvmMods(customUp->modifiers);
+            }
+            if (customDown.has_value())
+            {
+                matcher.downVk = customDown->vk;
+                matcher.downMods = Win32ModsToSoftKvmMods(customDown->modifiers);
+            }
+            state->SetSoftKvmBrightnessHotkeyMatcher(matcher);
         }
 
         void StartHotkeys()
@@ -4362,6 +4473,7 @@ namespace
 
         bool SendSnapshot()
         {
+            if (!endpoint) return false;
             auto snapshot = state->Snapshot();
             if (snapshot.hasPendingTrust && !lastSnapshotPendingTrust && child)
             {
@@ -4692,6 +4804,9 @@ namespace
                 md.off = m.off;
                 md.offline = m.offline;
                 md.activeOnLocal = m.activeOnLocal;
+                md.hardwareSwitchKind = std::string(PhysicalTopology::HardwareSwitchKindToString(m.hardwareSwitchKind));
+                md.needsSmartPairing = m.needsSmartPairing;
+                md.remoteLight = m.remoteLight;
 
                 size_t const portCount = (std::min)(m.ports.size(), kMaxTopologyPortsPerMonitor);
                 md.ports.reserve(portCount);

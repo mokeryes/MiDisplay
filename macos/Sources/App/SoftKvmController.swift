@@ -453,8 +453,13 @@ final class SoftKvmController: ObservableObject {
     private var localHeldMouseButtons: Set<KvmMouseButton> = []
     /// 在本地态未消费（已放行给 macOS 内核）的按键集合；跨屏后收到其抬起事件时必须放行，防止 macOS 粘键
     private var keysPassedToLocalOs: Set<UInt16> = []
+    /// 跨机焦点态（`isPooledRemoteFocus`）下，是否放行裸/Shift F14/F15 给下层 `VolumeKeyInterceptor` 转为 `0x16`
+    var shouldPassThroughCrossedBrightnessFunctionKeys: () -> Bool = { false }
+
     /// 命中 Toggle 跨屏快捷键的主键集合；吞掉其 keyDown/repeat 与随后匹配的 keyUp，严禁透传给被控端或本机应用
     private var suppressedToggleKeyCodes: Set<UInt16> = []
+    /// 跨机焦点态下已放行给 `VolumeKeyInterceptor` 的 F14/F15 亮度键集合（确保 keyDown/keyUp 成对透传不进 0x32）
+    private var passedThroughBrightnessKeyCodes: Set<UInt16> = []
     /// 当前 `CrossedToPeer` 会话内实际已向对端发送过 `keyDown` 的键码集合（用于精确补发 `keyUp` 防粘键）
     private var forwardedRemoteKeyCodes: Set<UInt16> = []
     private var lastLocalCursorPoint: CGPoint = .zero
@@ -2229,6 +2234,7 @@ final class SoftKvmController: ObservableObject {
             localHeldMouseButtons.removeAll()
             keysPassedToLocalOs.removeAll()
             suppressedToggleKeyCodes.removeAll()
+            passedThroughBrightnessKeyCodes.removeAll()
             forwardedRemoteKeyCodes.removeAll()
             nativePassthroughDownSet.removeAll()
             physicalLeftHeldInRemoteSession = false
@@ -2339,6 +2345,29 @@ final class SoftKvmController: ObservableObject {
 
         guard effectiveEnabled, !isRecordingCustomTrigger else {
             return Unmanaged.passUnretained(event)
+        }
+
+        // 跨机焦点态下：若亮度键接管已启用，将裸/Shift F14/F15 放行给下层 CGSessionEventTap (VolumeKeyInterceptor)，
+        // 避免 .cghidEventTap 将其当普通 0x32 HID 键发往对端而绕过 0x16 DisplayBrightnessStep。
+        if !isCalibrationSessionActive && (type == .keyDown || type == .keyUp) {
+            let rawKeyCode = event.getIntegerValueField(.keyboardEventKeycode)
+            if rawKeyCode == BrightnessKeyMapper.keyCodeF14 || rawKeyCode == BrightnessKeyMapper.keyCodeF15 {
+                let keyCode16 = UInt16(truncatingIfNeeded: rawKeyCode)
+                if type == .keyUp {
+                    if passedThroughBrightnessKeyCodes.remove(keyCode16) != nil {
+                        localModifierFlags = event.flags
+                        localHeldKeyCodes.remove(keyCode16)
+                        return Unmanaged.passUnretained(event)
+                    }
+                } else if stateMachine.state.isPooledRemoteFocus && shouldPassThroughCrossedBrightnessFunctionKeys() {
+                    let mods = BrightnessKeyMapper.extractModifiers(from: event.flags)
+                    if !mods.contains(.option) && !mods.contains(.command) && !mods.contains(.control) {
+                        passedThroughBrightnessKeyCodes.insert(keyCode16)
+                        localModifierFlags = event.flags
+                        return Unmanaged.passUnretained(event)
+                    }
+                }
+            }
         }
 
         // Phase 3 RustSynergyBridge: 转发真实物理 HID 事件至 Rust 对称引擎（置于校准 ESC 拦截与录制门禁之后，杜绝误触发 3×Esc）。

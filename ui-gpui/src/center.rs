@@ -1156,7 +1156,7 @@ impl Kit {
             .border_1()
             .border_color(rgba(if self.m.dark { 0xffffff24 } else { 0xffffffdb }))
             .rounded(ui(21.))
-            .shadow(haze())
+            .when(!cfg!(windows) || !floating, |d| d.shadow(haze()))
             .child(
                 div()
                     .relative()
@@ -1252,6 +1252,13 @@ impl Kit {
         } else {
             reading.as_ref().map_or(s.light, |r| r.1)
         };
+        let detail = level
+            .as_ref()
+            .and_then(|l| l.detail.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let has_detail = detail.is_some();
         row()
             .w(ui(HUD_WIDTH))
             .h(ui(HUD_HEIGHT))
@@ -1279,35 +1286,50 @@ impl Kit {
             .child(
                 col()
                     .flex_1()
-                    .gap(ui(8.))
+                    .gap(ui(if has_detail { 4. } else { 8. }))
                     .child(
                         row()
                             .justify_between()
+                            .gap(ui(6.))
                             .child(
-                                bold(
-                                    if let Some(l) = level {
-                                        l.label
-                                    } else if vol {
-                                        live::audio::mixer()
-                                            .and_then(|a| {
-                                                a.list(m.mic)
-                                                    .get(m.endpoint)
-                                                    .map(|t| t.name.clone())
-                                            })
-                                            .unwrap_or_else(|| {
-                                                NAMES
-                                                    .get(m.endpoint)
-                                                    .copied()
-                                                    .unwrap_or("音量")
-                                                    .to_owned()
-                                            })
-                                    } else {
-                                        reading.map_or_else(|| s.label(), |r| r.0)
-                                    },
-                                    13.,
-                                )
-                                .max_w(ui(172.))
-                                .truncate(),
+                                col()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .gap(ui(1.))
+                                    .child(
+                                        bold(
+                                            if let Some(l) = level {
+                                                l.label
+                                            } else if vol {
+                                                live::audio::mixer()
+                                                    .and_then(|a| {
+                                                        a.list(m.mic)
+                                                            .get(m.endpoint)
+                                                            .map(|t| t.name.clone())
+                                                    })
+                                                    .unwrap_or_else(|| {
+                                                        NAMES
+                                                            .get(m.endpoint)
+                                                            .copied()
+                                                            .unwrap_or("音量")
+                                                            .to_owned()
+                                                    })
+                                            } else {
+                                                reading.map_or_else(|| s.label(), |r| r.0)
+                                            },
+                                            13.,
+                                        )
+                                        .max_w(ui(172.))
+                                        .truncate(),
+                                    )
+                                    .when_some(detail, |d, sub_text| {
+                                        d.child(
+                                            txt(sub_text, 11.)
+                                                .text_color(self.sub)
+                                                .max_w(ui(172.))
+                                                .truncate(),
+                                        )
+                                    }),
                             )
                             .child(bold(
                                 if vol && muted {

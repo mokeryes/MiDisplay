@@ -3,10 +3,12 @@
 #include "bridge_types.hpp"
 #include "ipc_protocol.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -40,6 +42,8 @@ struct PreferenceLevelDto
     uint32_t value{ 0u };
     bool volume{ false };
     bool muted{ false };
+    std::string detail;
+    std::optional<std::array<int32_t, 4>> targetRect;
 
     bool operator==(const PreferenceLevelDto&) const = default;
 };
@@ -390,6 +394,21 @@ inline bool SerializePreferencesSection(JsonWriter& w, const PreferencesStateDto
         w.KeyUint("value", p.level->value);
         w.KeyBool("volume", p.level->volume);
         w.KeyBool("muted", p.level->muted);
+        if (!p.level->detail.empty())
+        {
+            w.KeyString("detail", p.level->detail);
+        }
+        if (p.level->targetRect.has_value())
+        {
+            const auto& r = *p.level->targetRect;
+            w.Key("targetRect");
+            w.BeginArray();
+            w.Int(r[0]);
+            w.Int(r[1]);
+            w.Int(r[2]);
+            w.Int(r[3]);
+            w.EndArray();
+        }
         w.EndObject();
     }
 
@@ -422,6 +441,134 @@ inline bool SerializePreferencesSection(JsonWriter& w, const PreferencesStateDto
 
     w.EndObject();
     return false;
+}
+
+inline std::optional<std::array<int32_t, 4>> ExtractLevelTargetRectFromSnapshotJson(std::string_view json) noexcept
+{
+    auto skipWs = [&](size_t& pos) noexcept {
+        while (pos < json.size() &&
+               (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n'))
+        {
+            ++pos;
+        }
+    };
+    auto skipString = [&](size_t& pos) noexcept -> bool {
+        if (pos >= json.size() || json[pos] != '"') return false;
+        ++pos;
+        while (pos < json.size())
+        {
+            char const ch = json[pos++];
+            if (ch == '\\')
+            {
+                if (pos >= json.size()) return false;
+                ++pos;
+                continue;
+            }
+            if (ch == '"') return true;
+        }
+        return false;
+    };
+    auto parseInt32 = [&](size_t& pos, int32_t& out) noexcept -> bool {
+        skipWs(pos);
+        if (pos >= json.size()) return false;
+        bool neg = false;
+        if (json[pos] == '-')
+        {
+            neg = true;
+            ++pos;
+        }
+        if (pos >= json.size() || json[pos] < '0' || json[pos] > '9') return false;
+        int64_t val = 0;
+        while (pos < json.size() && json[pos] >= '0' && json[pos] <= '9')
+        {
+            val = val * 10 + (json[pos] - '0');
+            if (val > static_cast<int64_t>((std::numeric_limits<int32_t>::max)()) + 1)
+            {
+                return false;
+            }
+            ++pos;
+        }
+        if (neg)
+        {
+            val = -val;
+        }
+        if (val < (std::numeric_limits<int32_t>::min)() || val > (std::numeric_limits<int32_t>::max)())
+        {
+            return false;
+        }
+        out = static_cast<int32_t>(val);
+        return true;
+    };
+
+    size_t pos = 0u;
+    while (pos < json.size())
+    {
+        if (json[pos] == '"')
+        {
+            size_t const start = pos + 1u;
+            if (!skipString(pos)) return std::nullopt;
+            std::string_view const key = json.substr(start, (pos - 1u) - start);
+            size_t afterKey = pos;
+            skipWs(afterKey);
+            if (afterKey < json.size() && json[afterKey] == ':' && key == "level")
+            {
+                pos = afterKey + 1u;
+                skipWs(pos);
+                if (pos >= json.size() || json[pos] != '{')
+                {
+                    return std::nullopt;
+                }
+                // Scan inside the "level" object up to its matching closing brace.
+                int depth = 1;
+                ++pos;
+                while (pos < json.size() && depth > 0)
+                {
+                    char const ch = json[pos];
+                    if (ch == '"')
+                    {
+                        size_t const kStart = pos + 1u;
+                        if (!skipString(pos)) return std::nullopt;
+                        if (depth == 1)
+                        {
+                            std::string_view const innerKey = json.substr(kStart, (pos - 1u) - kStart);
+                            size_t colon = pos;
+                            skipWs(colon);
+                            if (colon < json.size() && json[colon] == ':' && innerKey == "targetRect")
+                            {
+                                size_t arr = colon + 1u;
+                                skipWs(arr);
+                                if (arr >= json.size() || json[arr] != '[') return std::nullopt;
+                                ++arr;
+                                std::array<int32_t, 4> rect{};
+                                for (size_t i = 0u; i < 4u; ++i)
+                                {
+                                    if (!parseInt32(arr, rect[i])) return std::nullopt;
+                                    skipWs(arr);
+                                    if (i < 3u)
+                                    {
+                                        if (arr >= json.size() || json[arr] != ',') return std::nullopt;
+                                        ++arr;
+                                    }
+                                }
+                                skipWs(arr);
+                                if (arr >= json.size() || json[arr] != ']') return std::nullopt;
+                                if (rect[2] <= rect[0] || rect[3] <= rect[1]) return std::nullopt;
+                                return rect;
+                            }
+                        }
+                        continue;
+                    }
+                    if (ch == '{') ++depth;
+                    else if (ch == '}') --depth;
+                    ++pos;
+                }
+                return std::nullopt;
+            }
+            continue;
+        }
+        ++pos;
+    }
+    return std::nullopt;
 }
 
 class PreferencesBridge
@@ -467,7 +614,9 @@ public:
         bool muted,
         bool calibrationActive,
         bool sessionLocked,
-        bool hudEnabled)
+        bool hudEnabled,
+        std::string_view detail = {},
+        std::optional<std::array<int32_t, 4>> targetRect = std::nullopt)
     {
         if (calibrationActive || sessionLocked || !hudEnabled)
         {
@@ -478,6 +627,8 @@ public:
         next.value = static_cast<uint32_t>(std::clamp(value, 0, 100));
         next.volume = volume;
         next.muted = muted;
+        next.detail.assign(detail);
+        next.targetRect = targetRect;
         level_ = next;
         lastState_.level = std::move(next);
         return true;

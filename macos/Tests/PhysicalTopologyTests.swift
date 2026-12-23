@@ -1535,8 +1535,8 @@ func runPhysicalTopologyTests() {
         )
     }
 
-    // 20. Anti-headless activation outcome & atomic revision-bumped rollback (anti-ping-pong)
-    test("PhysicalTopologyEngine 硬件切源防全黑决策与回滚（有硬件切源不回滚；无硬件切源撞防全黑回滚且递增 revision 防 0x11 乒乓）") {
+    // 20. Signal-switch no longer returns .protected on single-screen; atomic revision-bumped rollback still works for DDC relay failures
+    test("PhysicalTopologyEngine 切源永不触发 .protected 拦截，且失败回滚保持递增 revision 防 0x11 乒乓") {
         // 1. Hardware switched (Tier 1 BLE/ADB or Tier 2 DDC/Relay) + single-screen anti-headless -> .applied (skip OS disable, do NOT rollback)
         try topoExpectEqual(
             PhysicalTopologyEngine.evaluateActivationOutcome(
@@ -1546,16 +1546,16 @@ func runPhysicalTopologyTests() {
             ),
             .applied
         )
-        // 2. No hardware switch + local initiated + blocked by anti-headless -> .protected (must rollback!)
+        // 2. Signal source switch NEVER returns .protected even if blockedByAntiHeadless is true (0-screen CGS disable silently skipped)
         try topoExpectEqual(
             PhysicalTopologyEngine.evaluateActivationOutcome(
                 hardwareSwitched: false,
                 blockedByAntiHeadless: true,
                 isLocalInitiated: true
             ),
-            .protected
+            .applied
         )
-        // 3. Peer initiated + no hardware switch (unpaired ddc=0 smart monitor) + anti-headless -> .applied (log & skip without error)
+        // 3. Peer initiated + anti-headless -> .applied (skip without error)
         try topoExpectEqual(
             PhysicalTopologyEngine.evaluateActivationOutcome(
                 hardwareSwitched: false,

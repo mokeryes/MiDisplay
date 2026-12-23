@@ -52,6 +52,8 @@ enum PeerMessageType: UInt8, Codable, CaseIterable, Equatable, Hashable, Sendabl
     case ddcRelayAck = 0x13
     case calibrationStateSync = 0x14
     case calibrationCursorSync = 0x15
+    case displayBrightnessStep = 0x16
+    case displayBrightnessHud = 0x17
 
     // Phase 3: Unified Clipboard, Index-Based File/Folder Streaming & Cross-Device Drag (0x20..0x2C)
     case clipboardText = 0x20
@@ -754,18 +756,24 @@ struct PeerSmartMonitorBinding: Equatable, Sendable {
     let smartMonitorId: String?
     let isVisiblyOnOtherHost: Bool
     let displayName: String?
+    let isOnline: Bool
+    let brightnessPercent: Int?
 
     init(
         displayId: CGDirectDisplayID,
         smartMonitorId: String? = nil,
         isVisiblyOnOtherHost: Bool = false,
-        displayName: String? = nil
+        displayName: String? = nil,
+        isOnline: Bool = false,
+        brightnessPercent: Int? = nil
     ) {
         self.displayId = displayId
         self.smartMonitorId = Config.normalizeDeviceId(smartMonitorId)
         self.isVisiblyOnOtherHost = isVisiblyOnOtherHost
         let trimmed = displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.displayName = (trimmed?.isEmpty == false) ? trimmed : nil
+        self.isOnline = isOnline
+        self.brightnessPercent = PeerDisplayDescriptor.normalizeBrightnessPercent(brightnessPercent)
     }
 }
 
@@ -795,8 +803,14 @@ struct PeerDisplayDescriptor: Codable, Equatable, Identifiable, Sendable {
     var manufactureYear: Int?
     var transportFamily: String?
     let refreshRateHz: Int?
+    let brightnessPercent: Int?
 
     var id: String { displayKey }
+
+    static func normalizeBrightnessPercent(_ raw: Int?) -> Int? {
+        guard let raw, raw >= 0 else { return nil }
+        return min(100, raw)
+    }
 
     static func normalizeRefreshRateHz(_ raw: Int?) -> Int? {
         guard let raw, raw > 0 else { return nil }
@@ -851,6 +865,7 @@ struct PeerDisplayDescriptor: Codable, Equatable, Identifiable, Sendable {
         case manufactureYear
         case transportFamily
         case refreshRateHz
+        case brightnessPercent
     }
 
     init(
@@ -878,7 +893,8 @@ struct PeerDisplayDescriptor: Codable, Equatable, Identifiable, Sendable {
         manufactureWeek: Int? = nil,
         manufactureYear: Int? = nil,
         transportFamily: String? = nil,
-        refreshRateHz: Int? = nil
+        refreshRateHz: Int? = nil,
+        brightnessPercent: Int? = nil
     ) {
         self.displayKey = displayKey
         self.name = name
@@ -905,6 +921,7 @@ struct PeerDisplayDescriptor: Codable, Equatable, Identifiable, Sendable {
         self.manufactureYear = Self.normalizeManufactureYear(manufactureYear)
         self.transportFamily = Self.normalizeTransportFamily(transportFamily)
         self.refreshRateHz = Self.normalizeRefreshRateHz(refreshRateHz)
+        self.brightnessPercent = Self.normalizeBrightnessPercent(brightnessPercent)
     }
 
     init(from decoder: Decoder) throws {
@@ -934,6 +951,7 @@ struct PeerDisplayDescriptor: Codable, Equatable, Identifiable, Sendable {
         self.manufactureYear = Self.normalizeManufactureYear(try c.decodeIfPresent(Int.self, forKey: .manufactureYear))
         self.transportFamily = Self.normalizeTransportFamily(try c.decodeIfPresent(String.self, forKey: .transportFamily))
         self.refreshRateHz = Self.normalizeRefreshRateHz(try c.decodeIfPresent(Int.self, forKey: .refreshRateHz))
+        self.brightnessPercent = Self.normalizeBrightnessPercent(try c.decodeIfPresent(Int.self, forKey: .brightnessPercent))
     }
 
     func encode(to encoder: Encoder) throws {
@@ -972,6 +990,9 @@ struct PeerDisplayDescriptor: Codable, Equatable, Identifiable, Sendable {
         }
         if let hz = Self.normalizeRefreshRateHz(refreshRateHz) {
             try c.encode(hz, forKey: .refreshRateHz)
+        }
+        if let pct = Self.normalizeBrightnessPercent(brightnessPercent) {
+            try c.encode(pct, forKey: .brightnessPercent)
         }
     }
 }
@@ -1545,6 +1566,164 @@ struct DdcRelayAck: Codable, Equatable, Sendable {
         self.error = error
         self.matchedDisplayKey = matchedDisplayKey
         self.appliedInputCode = appliedInputCode
+    }
+}
+
+// MARK: - 5.2b 跨机亮度协同与目标屏 HUD（0x16 DisplayBrightnessStep & 0x17 DisplayBrightnessHud）
+
+struct PeerDisplayBrightnessStep: Codable, Equatable, Sendable {
+    let senderHostId: String
+    let direction: Int
+    let isRepeat: Bool
+    let released: Bool
+    let targetDisplayKey: String?
+    let physicalGroupId: String?
+    let targetPercent: Int?
+    let relayExecutionOnly: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case senderHostId
+        case direction
+        case isRepeat
+        case released
+        case targetDisplayKey
+        case physicalGroupId
+        case targetPercent
+        case relayExecutionOnly
+    }
+
+    init(
+        senderHostId: String,
+        direction: Int,
+        isRepeat: Bool = false,
+        released: Bool = false,
+        targetDisplayKey: String? = nil,
+        physicalGroupId: String? = nil,
+        targetPercent: Int? = nil,
+        relayExecutionOnly: Bool? = nil
+    ) {
+        self.senderHostId = senderHostId
+        self.direction = direction
+        self.isRepeat = isRepeat
+        self.released = released
+        let trimmedKey = targetDisplayKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.targetDisplayKey = (trimmedKey?.isEmpty == false) ? trimmedKey : nil
+        let trimmedGroup = physicalGroupId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.physicalGroupId = (trimmedGroup?.isEmpty == false) ? trimmedGroup : nil
+        if let targetPercent, targetPercent >= 0 {
+            self.targetPercent = min(100, targetPercent)
+        } else {
+            self.targetPercent = nil
+        }
+        self.relayExecutionOnly = relayExecutionOnly
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let senderHostId = try c.decodeIfPresent(String.self, forKey: .senderHostId) ?? ""
+        let direction = try c.decodeIfPresent(Int.self, forKey: .direction) ?? 0
+        let isRepeat = try c.decodeIfPresent(Bool.self, forKey: .isRepeat) ?? false
+        let released = try c.decodeIfPresent(Bool.self, forKey: .released) ?? false
+        let targetDisplayKey = try c.decodeIfPresent(String.self, forKey: .targetDisplayKey)
+        let physicalGroupId = try c.decodeIfPresent(String.self, forKey: .physicalGroupId)
+        let targetPercent = try c.decodeIfPresent(Int.self, forKey: .targetPercent)
+        let relayExecutionOnly = try c.decodeIfPresent(Bool.self, forKey: .relayExecutionOnly)
+        self.init(
+            senderHostId: senderHostId,
+            direction: direction,
+            isRepeat: isRepeat,
+            released: released,
+            targetDisplayKey: targetDisplayKey,
+            physicalGroupId: physicalGroupId,
+            targetPercent: targetPercent,
+            relayExecutionOnly: relayExecutionOnly
+        )
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(senderHostId, forKey: .senderHostId)
+        try c.encode(direction, forKey: .direction)
+        try c.encode(isRepeat, forKey: .isRepeat)
+        try c.encode(released, forKey: .released)
+        try c.encodeIfPresent(targetDisplayKey, forKey: .targetDisplayKey)
+        try c.encodeIfPresent(physicalGroupId, forKey: .physicalGroupId)
+        try c.encodeIfPresent(targetPercent, forKey: .targetPercent)
+        try c.encodeIfPresent(relayExecutionOnly, forKey: .relayExecutionOnly)
+    }
+}
+
+struct PeerDisplayBrightnessHud: Codable, Equatable, Sendable {
+    let senderHostId: String
+    let targetDisplayKey: String
+    let physicalGroupId: String?
+    let monitorName: String
+    let percent: Int
+    let holdRemainingSec: Int?
+    let holdProgress: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case senderHostId
+        case targetDisplayKey
+        case physicalGroupId
+        case monitorName
+        case percent
+        case holdRemainingSec
+        case holdProgress
+    }
+
+    init(
+        senderHostId: String,
+        targetDisplayKey: String,
+        physicalGroupId: String? = nil,
+        monitorName: String,
+        percent: Int,
+        holdRemainingSec: Int? = nil,
+        holdProgress: Double? = nil
+    ) {
+        self.senderHostId = senderHostId
+        self.targetDisplayKey = targetDisplayKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedGroup = physicalGroupId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.physicalGroupId = (trimmedGroup?.isEmpty == false) ? trimmedGroup : nil
+        self.monitorName = monitorName
+        self.percent = min(max(percent, 0), 100)
+        self.holdRemainingSec = holdRemainingSec
+        if let holdProgress, holdProgress.isFinite {
+            self.holdProgress = min(max(holdProgress, 0.0), 1.0)
+        } else {
+            self.holdProgress = nil
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let senderHostId = try c.decodeIfPresent(String.self, forKey: .senderHostId) ?? ""
+        let targetDisplayKey = try c.decodeIfPresent(String.self, forKey: .targetDisplayKey) ?? ""
+        let physicalGroupId = try c.decodeIfPresent(String.self, forKey: .physicalGroupId)
+        let monitorName = try c.decodeIfPresent(String.self, forKey: .monitorName) ?? ""
+        let percent = try c.decodeIfPresent(Int.self, forKey: .percent) ?? 0
+        let holdRemainingSec = try c.decodeIfPresent(Int.self, forKey: .holdRemainingSec)
+        let holdProgress = try c.decodeIfPresent(Double.self, forKey: .holdProgress)
+        self.init(
+            senderHostId: senderHostId,
+            targetDisplayKey: targetDisplayKey,
+            physicalGroupId: physicalGroupId,
+            monitorName: monitorName,
+            percent: percent,
+            holdRemainingSec: holdRemainingSec,
+            holdProgress: holdProgress
+        )
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(senderHostId, forKey: .senderHostId)
+        try c.encode(targetDisplayKey, forKey: .targetDisplayKey)
+        try c.encodeIfPresent(physicalGroupId, forKey: .physicalGroupId)
+        try c.encode(monitorName, forKey: .monitorName)
+        try c.encode(percent, forKey: .percent)
+        try c.encodeIfPresent(holdRemainingSec, forKey: .holdRemainingSec)
+        try c.encodeIfPresent(holdProgress, forKey: .holdProgress)
     }
 }
 

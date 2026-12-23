@@ -35,6 +35,8 @@ const HUD_WIDTH: f32 = 316.;
 const HUD_HEIGHT: f32 = 68.;
 pub const RULERS: u32 = 4;
 pub const NOTICE: u32 = 16;
+const NOTICE_WIDTH: f32 = 347.;
+const NOTICE_HEIGHT: f32 = 77.;
 const CLEAR: u32 = 5;
 const QUIT: u32 = 6;
 const HIDE_PANEL: u32 = 7;
@@ -138,6 +140,23 @@ fn snapshot(index: u32, windows: &[Opened], cx: &mut App) {
     }
 }
 
+fn notice_window_bounds(safe: Bounds<Pixels>, is_windows: bool) -> Bounds<Pixels> {
+    if is_windows {
+        Bounds {
+            origin: point(
+                safe.right() - px(NOTICE_WIDTH + 20.),
+                safe.top() + px(20.),
+            ),
+            size: size(px(NOTICE_WIDTH), px(NOTICE_HEIGHT)),
+        }
+    } else {
+        Bounds::centered_at(
+            point(safe.right() - px(212.), safe.top() + px(77.)),
+            size(px(423.), px(154.)),
+        )
+    }
+}
+
 fn options(role: u32, display: &dyn PlatformDisplay) -> WindowOptions {
     let safe = display.visible_bounds();
     #[cfg(windows)]
@@ -146,10 +165,7 @@ fn options(role: u32, display: &dyn PlatformDisplay) -> WindowOptions {
     let factor = 1.;
     let mut rect = match role {
         RULERS => display.bounds(),
-        NOTICE => Bounds::centered_at(
-            point(safe.right() - px(212.), safe.top() + px(77.)),
-            size(px(423.), px(154.)),
-        ),
+        NOTICE => notice_window_bounds(safe, cfg!(windows)),
         HUD => Bounds::centered_at(
             point(safe.center().x, safe.bottom() - px(108.)),
             // Windows composites the whole popup backdrop, including shadow padding.
@@ -683,7 +699,28 @@ fn md_run_inner(callback: Event) {
 
 #[cfg(test)]
 mod tests {
-    use super::{BRIGHTNESS, CLEAR, Message, PANEL, QUIT, TX, ffi_guard, md_name, md_request, parse_name};
+    use super::{
+        BRIGHTNESS, CLEAR, Message, NOTICE_HEIGHT, NOTICE_WIDTH, PANEL, QUIT, TX, ffi_guard,
+        md_name, md_request, notice_window_bounds, parse_name,
+    };
+    use gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn notice_window_bounds_tight_on_windows_and_padded_on_macos() {
+        let safe = Bounds {
+            origin: point(px(0.), px(0.)),
+            size: size(px(1920.), px(1040.)),
+        };
+        let win_bounds = notice_window_bounds(safe, true);
+        assert_eq!(win_bounds.size.width, px(NOTICE_WIDTH));
+        assert_eq!(win_bounds.size.height, px(NOTICE_HEIGHT));
+        assert_eq!(win_bounds.origin.x, px(1920. - (NOTICE_WIDTH + 20.)));
+        assert_eq!(win_bounds.origin.y, px(20.));
+
+        let mac_bounds = notice_window_bounds(safe, false);
+        assert_eq!(mac_bounds.size.width, px(423.));
+        assert_eq!(mac_bounds.size.height, px(154.));
+    }
 
     #[test]
     fn ffi_guard_catches_panics_and_returns_fallback() {

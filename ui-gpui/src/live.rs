@@ -13,6 +13,9 @@ mod tools;
 pub(crate) mod topology;
 pub(crate) use management::options;
 const LOCAL: usize = if cfg!(target_os = "windows") { 0 } else { 1 };
+const REMOTE_LIGHT_FLAG: u32 = 0x8000_0000;
+const SMART_PAIRING_SWITCH_HINT: &str = "需先配对智能显示器（BLE / 无线 ADB）以启用硬件切源";
+const DDC_DISABLED_SWITCH_HINT: &str = "显示器未开启 DDC/CI，请在显示器 OSD 开启后重试";
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -183,7 +186,7 @@ pub unsafe extern "C" fn md_live_snapshot(data: *const u8, len: usize) -> bool {
 impl State {
     fn ack_error(result: &str) -> &'static str {
         match result {
-            "ok" | "software" | "restore" => "",
+            "ok" | "software" | "restore" | "switchUnavailable" => "",
             "refresh" => "已刷新",
             "copied" => "已复制脱敏兼容性报告",
             "blind" => "此屏仅支持写入，无法回读",
@@ -393,6 +396,20 @@ impl State {
             .filter(|p| p.op == "light")
             .map_or(s.light, |p| p.value as i32)
     }
+    fn topo_remote_light(&self, mon: &topology::TopoMonitor) -> i32 {
+        self.pending
+            .get(&mon.id)
+            .filter(|p| p.op == "layout.topo.light")
+            .map_or(mon.remote_light, |p| p.value as i32)
+    }
+    fn translate_op_light(k: u32, v: u32) -> (u32, &'static str, u32) {
+        let clamped = v.clamp(1, 100);
+        if (k & REMOTE_LIGHT_FLAG) != 0 {
+            (k & !REMOTE_LIGHT_FLAG, "layout.topo.light", clamped)
+        } else {
+            (k, "light", clamped)
+        }
+    }
     fn send(&self, req: Request, callback: Event, cx: &mut AsyncApp) {
         if let Ok(bytes) = serde_json::to_vec(&req) {
             callback(120, bytes.as_ptr() as usize, bytes.len() as u32);
@@ -509,7 +526,10 @@ impl State {
                 if self.queued.get(&k) == Some(&id) {
                     self.queued.remove(&k);
                     if let Some(&r) = self.pending.get(&k)
-                        && matches!(r.op, "light" | "contrast" | "audio.volume")
+                        && matches!(
+                            r.op,
+                            "light" | "contrast" | "audio.volume" | "layout.topo.light"
+                        )
                     {
                         self.send(r, callback, cx);
                         if r.op == "light" && model.on(9) && self.snapshot.preferences.is_none() {
@@ -519,7 +539,7 @@ impl State {
                 }
                 return;
             }
-            Op::Light(k, v) => (k, "light", v.clamp(1, 100)),
+            Op::Light(k, v) => Self::translate_op_light(k, v),
             Op::Input(k, v) | Op::QuickInput(k, v) => (k, "input", v),
             Op::Power(k, on) => (k, "power", u32::from(on)),
             Op::Refresh => (0, "refresh", 0),
@@ -528,7 +548,10 @@ impl State {
         let Some(req) = self.resolve_device_request(key, kind, value, op, confirmed) else {
             return;
         };
-        if matches!(kind, "light" | "contrast" | "audio.volume") {
+        if matches!(
+            kind,
+            "light" | "contrast" | "audio.volume" | "layout.topo.light"
+        ) {
             if kind == "light" {
                 self.hud = key;
                 model.volume_hud = false;
@@ -759,15 +782,28 @@ fn resolve_topo_routes(
     if wired.len() > 1 {
         let items = wired
             .into_iter()
-            .map(|p| panel::V27Route {
-                id: format!("route-topo-{}-{}", mon.id, p.id),
-                host: topology::host_name_for(&topo.hosts, p.host)
-                    .unwrap_or("")
-                    .to_owned(),
-                label: p.label.clone(),
-                active: p.active,
-                action: ((!p.active || mon.needs_active_choice) && p.can_activate)
-                    .then_some(Device(Op::Setting(p.id, "layout.topo.activate", 1))),
+            .map(|p| {
+                let clickable = (!p.active || mon.needs_active_choice) && p.can_activate;
+                let action = if !clickable {
+                    None
+                } else if !mon.has_hardware_switch() {
+                    Some(Action::Toast(if mon.needs_smart_pairing {
+                        SMART_PAIRING_SWITCH_HINT
+                    } else {
+                        DDC_DISABLED_SWITCH_HINT
+                    }))
+                } else {
+                    Some(Device(Op::Setting(p.id, "layout.topo.activate", 1)))
+                };
+                panel::V27Route {
+                    id: format!("route-topo-{}-{}", mon.id, p.id),
+                    host: topology::host_name_for(&topo.hosts, p.host)
+                        .unwrap_or("")
+                        .to_owned(),
+                    label: p.label.clone(),
+                    active: p.active,
+                    action,
+                }
             })
             .collect();
         return panel::V27Routes::Switch(items);
@@ -827,6 +863,16 @@ fn resolve_topo_brightness(
                 slider_id: format!("lum-{}", mon.id),
                 value: light as u32,
                 target: panel::V27LightTarget::Live(mon.display_key),
+            };
+        }
+    }
+    if !mon.active_on_local && !mon.offline && !mon.off {
+        let remote = l.topo_remote_light(mon);
+        if remote >= 0 {
+            return panel::V27Brightness::Available {
+                slider_id: format!("lum-{}", mon.id),
+                value: remote.min(100) as u32,
+                target: panel::V27LightTarget::Live(REMOTE_LIGHT_FLAG | mon.id),
             };
         }
     }
@@ -2027,12 +2073,9 @@ impl Kit {
                             .justify_between()
                             .child(txt("亮度", 14.))
                             .child(
-                                div().w(ui(380.)).child(
-                                    row().h(ui(26.)).justify_center().child(
-                                        txt("由对端电脑管理，暂不支持跨机调节亮度", 12.)
-                                            .text_color(self.sub),
-                                    ),
-                                ),
+                                div()
+                                    .w(ui(380.))
+                                    .child(self.live_topo_meter(l, mon, None, "lum-mg")),
                             ),
                     )
                     .child(self.live_status(l));
@@ -2772,6 +2815,9 @@ mod tests {
             off: false,
             offline: false,
             active_on_local: true,
+            hardware_switch_kind: "smart".to_owned(),
+            needs_smart_pairing: false,
+            remote_light: -1,
             ports: vec![],
         }
     }
@@ -3717,6 +3763,105 @@ mod tests {
         assert_eq!(
             super::smart_tools_entry_label(true, true),
             Some("连接与配对")
+        );
+    }
+
+    #[test]
+    fn switch_unavailable_routes_emit_targeted_toast_and_ack_error_is_silent() {
+        use crate::model::Action;
+        use crate::panel::V27Routes;
+
+        assert_eq!(State::ack_error("switchUnavailable"), "");
+
+        let topo = super::topology::Topology {
+            monitors: vec![],
+            hosts: v27_hosts(),
+            suspect_count: 0,
+            undo_merge_id: 0,
+        };
+        let mut mon = v27_topo_monitor(50, "Unpaired Smart");
+        mon.hardware_switch_kind = "none".to_owned();
+        mon.needs_smart_pairing = true;
+        mon.ports = vec![
+            v27_topo_port(501, 1, "USB-C", true),
+            v27_topo_port(502, 0, "HDMI 1", false),
+        ];
+
+        match super::resolve_topo_routes(&mon, &topo, None, None) {
+            V27Routes::Switch(items) => {
+                assert_eq!(items[0].action, None);
+                assert_eq!(
+                    items[1].action,
+                    Some(Action::Toast(super::SMART_PAIRING_SWITCH_HINT))
+                );
+            }
+            other => panic!("expected Switch, got {other:?}"),
+        }
+
+        mon.needs_smart_pairing = false;
+        match super::resolve_topo_routes(&mon, &topo, None, None) {
+            V27Routes::Switch(items) => {
+                assert_eq!(
+                    items[1].action,
+                    Some(Action::Toast(super::DDC_DISABLED_SWITCH_HINT))
+                );
+            }
+            other => panic!("expected Switch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cross_host_brightness_uses_high_bit_handle_and_routes_to_topo_light() {
+        use crate::panel::{V27Brightness, V27LightTarget};
+
+        let mut state = State::default();
+        state.apply(snapshot(1));
+
+        let mut remote_mon = v27_topo_monitor(42, "Mac Builtin");
+        remote_mon.display_key = 0;
+        remote_mon.active_on_local = false;
+        remote_mon.remote_light = 65;
+
+        assert_eq!(
+            super::resolve_topo_brightness(&state, &remote_mon, None, true),
+            V27Brightness::Available {
+                slider_id: "lum-42".to_owned(),
+                value: 65,
+                target: V27LightTarget::Live(0x8000_0000 | 42),
+            }
+        );
+
+        let (key, kind, value) = State::translate_op_light(0x8000_0000 | 42, 78);
+        assert_eq!((key, kind, value), (42, "layout.topo.light", 78));
+
+        let req = state
+            .resolve_device_request(
+                key,
+                kind,
+                value,
+                super::Op::Light(0x8000_0000 | 42, 78),
+                false,
+            )
+            .expect("layout.topo.light must not require local screen key");
+        assert_eq!(req.key, 42);
+        assert_eq!(req.op, "layout.topo.light");
+        assert_eq!(req.value, 78);
+        assert_eq!(state.topo_remote_light(&remote_mon), 78);
+
+        // Local light still uses normal key and "light" op
+        assert_eq!(State::translate_op_light(7, 0), (7, "light", 1));
+
+        // Offline or soft-off remote monitor must not expose remote slider
+        remote_mon.off = true;
+        assert_eq!(
+            super::resolve_topo_brightness(&state, &remote_mon, None, true),
+            V27Brightness::Unavailable
+        );
+        remote_mon.off = false;
+        remote_mon.offline = true;
+        assert_eq!(
+            super::resolve_topo_brightness(&state, &remote_mon, None, true),
+            V27Brightness::Unavailable
         );
     }
 }

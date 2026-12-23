@@ -247,6 +247,7 @@ final class VolumeHUDController {
             hardware.presentLevel(label, percent, model.mode == .volume, model.isMuted, targetDisplayId)
             return
         }
+        guard Config.showScreenHudOverlay else { return }
         let panel = ensurePanel()
         position(panel, targetDisplayId: targetDisplayId)
 

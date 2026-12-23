@@ -11,6 +11,8 @@ pub(super) struct Level {
     pub value: u32,
     pub volume: bool,
     pub muted: bool,
+    #[serde(default)]
+    pub detail: Option<String>,
 }
 #[derive(Debug, Deserialize, PartialEq, Eq, Clone)]
 pub(super) struct Banner {
@@ -67,6 +69,31 @@ pub(crate) struct Preferences {
     #[serde(default)]
     pub engine: Option<EngineDiagnostics>,
 }
+#[allow(dead_code)]
+fn windows_brightness_key_labels<'a>(
+    brightness_enabled: bool,
+    up_key: &'a str,
+    down_key: &'a str,
+) -> (&'a str, &'a str, Option<&'static str>) {
+    let both_empty = up_key.is_empty() && down_key.is_empty();
+    let default_hint = (brightness_enabled && both_empty).then_some("默认 F14 / F15");
+    let up_desc = if !up_key.is_empty() {
+        up_key
+    } else if brightness_enabled && both_empty {
+        "默认 F15"
+    } else {
+        "未设置"
+    };
+    let down_desc = if !down_key.is_empty() {
+        down_key
+    } else if brightness_enabled && both_empty {
+        "默认 F14"
+    } else {
+        "未设置"
+    };
+    (up_desc, down_desc, default_hint)
+}
+
 pub(super) fn pref(op: &'static str, v: u32) -> Action {
     Device(live::Op::Setting(0, op, v))
 }
@@ -142,17 +169,19 @@ impl Kit {
             );
         #[cfg(windows)]
         let keys = {
-            let up_desc = if p.brightness_up_key.is_empty() {
-                "未设置"
-            } else {
-                p.brightness_up_key.as_str()
-            };
-            let down_desc = if p.brightness_down_key.is_empty() {
-                "未设置"
-            } else {
-                p.brightness_down_key.as_str()
-            };
-            keys.child(
+            let (up_desc, down_desc, default_hint) = windows_brightness_key_labels(
+                p.brightness,
+                p.brightness_up_key.as_str(),
+                p.brightness_down_key.as_str(),
+            );
+            keys.when_some(default_hint, |r, hint| {
+                r.child(
+                    row()
+                        .pt(ui(6.))
+                        .child(txt(hint, 12.).text_color(self.sub)),
+                )
+            })
+            .child(
                 self.item(66., true)
                     .child(self.line("增加亮度快捷键", up_desc))
                     .child(self.pill("录制", pref("pref.recordBrightnessUp", 0), ""))
@@ -422,5 +451,32 @@ mod tests {
                 .unwrap();
         assert_eq!(notice.page, 4);
         assert!(level.volume && level.muted);
+        assert_eq!(level.detail, None);
+
+        let with_detail: Level = serde_json::from_str(
+            r#"{"label":"Redmi 27U","value":72,"volume":false,"muted":false,"detail":"同步至对端"}"#,
+        )
+        .unwrap();
+        assert_eq!(with_detail.detail.as_deref(), Some("同步至对端"));
+    }
+
+    #[test]
+    fn windows_brightness_hotkey_default_f14_f15_hint_activates_only_when_enabled_and_empty() {
+        assert_eq!(
+            super::windows_brightness_key_labels(true, "", ""),
+            ("默认 F15", "默认 F14", Some("默认 F14 / F15"))
+        );
+        assert_eq!(
+            super::windows_brightness_key_labels(false, "", ""),
+            ("未设置", "未设置", None)
+        );
+        assert_eq!(
+            super::windows_brightness_key_labels(true, "Ctrl+Alt+Up", ""),
+            ("Ctrl+Alt+Up", "未设置", None)
+        );
+        assert_eq!(
+            super::windows_brightness_key_labels(true, "Ctrl+Alt+Up", "Ctrl+Alt+Down"),
+            ("Ctrl+Alt+Up", "Ctrl+Alt+Down", None)
+        );
     }
 }
