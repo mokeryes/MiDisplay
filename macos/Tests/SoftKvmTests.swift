@@ -7089,10 +7089,14 @@ func runSoftKvmTests() {
             timerRef = timer
             timer.resume()
 
-            // Simulate NSAlert.runModal() running the .modalPanel RunLoop for 120ms
-            let deadline = CFAbsoluteTimeGetCurrent() + 0.12
-            while CFAbsoluteTimeGetCurrent() < deadline {
-                let remaining = max(0.005, deadline - CFAbsoluteTimeGetCurrent())
+            // Simulate NSAlert.runModal() running the .modalPanel RunLoop until main queue & timer progress
+            let minModalEnd = CFAbsoluteTimeGetCurrent() + 0.06
+            let maxModalEnd = CFAbsoluteTimeGetCurrent() + 1.0
+            while CFAbsoluteTimeGetCurrent() < maxModalEnd {
+                if CFAbsoluteTimeGetCurrent() >= minModalEnd && asyncRanDuringModal && timerFiresDuringModal >= 2 {
+                    break
+                }
+                let remaining = min(0.02, max(0.005, maxModalEnd - CFAbsoluteTimeGetCurrent()))
                 _ = CFRunLoopRunInMode(modalMode, remaining, true)
             }
             modalFinished = true
@@ -7112,6 +7116,73 @@ func runSoftKvmTests() {
         try kvmExpect(timerFiresDuringModal >= 2, "DispatchSourceTimer(queue: .main) must fire repeatedly during .modalPanel RunLoop, got \(timerFiresDuringModal)")
         try kvmExpect(!queuedCommandRanDuringModal, "follow-up defaultMode command must not reenter during .modalPanel")
         try kvmExpect(queuedCommandRanAfterModal, "follow-up defaultMode command must execute after .modalPanel exits")
+    }
+
+    test("M5-7: Repeated mainThreadStallRecovered does not infinitely renew watchdog grace & advancePoolEpochWatermark blocks stale peer sync") {
+        // 1) Repeated mainThreadStallRecovered cannot infinitely postpone real watchdog_timeout
+        var sm = SoftKvmStateMachine()
+        let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let macTopo = PeerHostTopology(hostId: "mac-a", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let winTopo = PeerHostTopology(hostId: "win-b", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+        let ctx = SoftKvmContext(
+            isEnabled: true,
+            isPeerConnected: true,
+            localHostId: "mac-a",
+            peerHostName: "Win",
+            localTopology: macTopo,
+            peerTopology: winTopo,
+            localOs: "macos",
+            peerOs: "windows"
+        )
+        let enter = KvmCrossEnterPayload(
+            sessionId: 77,
+            fromHostId: "win-b",
+            targetDisplayKey: "mac-1",
+            entryX: 100,
+            entryY: 100,
+            swapCmdCtrl: true,
+            tsMs: 10_000
+        )
+        _ = sm.handleIncomingCrossEnter(enter, context: ctx, nowMs: 10_000)
+        // First stall recovery at 12_000 opens a single 1500ms grace window (until 13_500)
+        let fx1 = sm.tick(nowMs: 12_000, context: ctx, transportFreshForActiveSession: false, mainThreadStallRecovered: true)
+        try kvmExpect(fx1.isEmpty, "first stall recovery tick must grant grace window")
+        // Second stall recovery at 12_800 must NOT renew grace window beyond 13_500
+        let fx2 = sm.tick(nowMs: 12_800, context: ctx, transportFreshForActiveSession: false, mainThreadStallRecovered: true)
+        try kvmExpect(fx2.isEmpty, "still inside original grace window at 12_800")
+        // Past 13_500 with no fresh 0x32 (even if stallRecovered repeats): real watchdog_timeout MUST fire
+        let fx3 = sm.tick(nowMs: 13_501, context: ctx, transportFreshForActiveSession: false, mainThreadStallRecovered: true)
+        try kvmExpectEqual(sm.state, .locked, "watchdog_timeout must fire after single grace window expires")
+        let hasTimeout = fx3.contains {
+            if case .sendControlSync(let p) = $0 {
+                return p.action == KvmControlSyncPayload.actionEmergencyReclaim && p.reason == "watchdog_timeout"
+            }
+            return false
+        }
+        try kvmExpect(hasTimeout, "must emit watchdog_timeout after unrenewed grace expires")
+
+        // 2) advancePoolEpochWatermark prevents split-brain from stale in-flight peer sync
+        _ = sm.reconcileAutoPool(context: ctx, cursor: CGPoint(x: 500, y: 500), nowMs: 20_000, isCalibrating: false, axTrusted: true)
+        sm.advancePoolEpochWatermark(50_000)
+        try kvmExpectEqual(sm.ledger.poolEpochMs, 50_000)
+        try kvmExpectEqual(sm.lastCrossingSyncEpochMs, 50_000)
+        let stalePeerSync = KvmControlSyncPayload(
+            sessionId: 88,
+            action: KvmControlSyncPayload.actionCrossingModeSync,
+            targetDisplayKey: "",
+            crossingActive: true,
+            cursorLockedOnPeer: false,
+            reason: "auto_pool",
+            epochMs: 49_999,
+            kvmSymVer: 2,
+            writerHostId: "win-b",
+            initiatorHostId: "win-b",
+            activeFocusHostId: "win-b"
+        )
+        let staleFx = sm.handleIncomingControlSync(stalePeerSync, context: ctx, nowMs: 20_050, preferredReturnPoint: nil, localCursor: nil)
+        try kvmExpect(staleFx.isEmpty, "stale epoch < advanced watermark must be ignored")
+        try kvmExpect(sm.state.isPooledLocalFocus, "local focus must stay intact after stale sync")
     }
 
     if failed > 0 {

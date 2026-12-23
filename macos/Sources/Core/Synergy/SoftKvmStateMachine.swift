@@ -5671,7 +5671,12 @@ struct SoftKvmStateMachine: Sendable {
                 watchdogGraceUntilMs = 0
                 autoPoolKeepFocusUsedInCurrentLockedEpoch = false
                 let normalizedSyncReason = (payload.reason ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                let isInternalSelfHealEcho = wasLocked && (normalizedSyncReason == "watchdog_timeout" || normalizedSyncReason == "controlled_idle_preempt")
+                let isInternalSelfHealEcho = wasLocked && (
+                    normalizedSyncReason == "watchdog_timeout"
+                    || normalizedSyncReason == "controlled_idle_preempt"
+                    || normalizedSyncReason == "tray_reclaim"
+                    || normalizedSyncReason == "manual_reclaim"
+                )
                 if !isInternalSelfHealEcho {
                     recentLocalFocusGuardUntilMs = 0
                 }
@@ -6334,7 +6339,7 @@ struct SoftKvmStateMachine: Sendable {
                 if transportFreshForActiveSession {
                     controlledSweepTracker.touch(atMs: nowMs)
                     watchdogGraceUntilMs = 0
-                } else if mainThreadStallRecovered {
+                } else if mainThreadStallRecovered && watchdogGraceUntilMs == 0 {
                     watchdogGraceUntilMs = max(
                         watchdogGraceUntilMs,
                         nowMs + SoftKvmWireConstants.watchdogTimeoutMs
@@ -6578,6 +6583,15 @@ struct SoftKvmStateMachine: Sendable {
         let sid = nextSessionId
         nextSessionId = (nextSessionId == UInt32.max) ? 1 : (nextSessionId &+ 1)
         return sid
+    }
+
+    public mutating func advancePoolEpochWatermark(_ epochMs: Int64) {
+        if epochMs > ledger.poolEpochMs {
+            ledger.poolEpochMs = epochMs
+        }
+        if epochMs > lastCrossingSyncEpochMs {
+            lastCrossingSyncEpochMs = epochMs
+        }
     }
 
     private func nextMonotonicEpochMs(_ nowMs: Int64) -> Int64 {

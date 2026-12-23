@@ -4549,6 +4549,38 @@ namespace SoftKvm
                 m_ledger.poolEpochMs = epochMs;
                 m_lastCrossingSyncEpochMs = (std::max)(m_lastCrossingSyncEpochMs, epochMs);
             }
+            else if (epochMs > m_lastCrossingSyncEpochMs)
+            {
+                m_lastCrossingSyncEpochMs = epochMs;
+            }
+        }
+        static std::string NormalizeAsciiTrimLower(std::string_view sv)
+        {
+            auto isAsciiSpace = [](unsigned char c) noexcept -> bool {
+                return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
+            };
+            size_t start = 0;
+            while (start < sv.size() && isAsciiSpace(static_cast<unsigned char>(sv[start])))
+            {
+                ++start;
+            }
+            size_t end = sv.size();
+            while (end > start && isAsciiSpace(static_cast<unsigned char>(sv[end - 1])))
+            {
+                --end;
+            }
+            std::string out;
+            out.reserve(end - start);
+            for (size_t i = start; i < end; ++i)
+            {
+                unsigned char c = static_cast<unsigned char>(sv[i]);
+                if (c >= 'A' && c <= 'Z')
+                {
+                    c = static_cast<unsigned char>(c - 'A' + 'a');
+                }
+                out.push_back(static_cast<char>(c));
+            }
+            return out;
         }
         bool HasResidualCrossingSyncState() const noexcept
         {
@@ -4712,6 +4744,7 @@ namespace SoftKvm
             else if (!IsPooled() && m_state != KvmState::Locked)
             {
                 m_state = KvmState::Locked;
+                m_recentLocalFocusGuardUntilMs = 0;
                 m_autoPoolKeepFocusUsedInCurrentLockedEpoch = false;
                 m_bounceGuard.Reset();
                 ResetLocalDragSeamHysteresis();
@@ -4834,6 +4867,8 @@ namespace SoftKvm
                 if (!m_calibrationFreeCross)
                 {
                     m_state = KvmState::Locked;
+                    m_recentLocalFocusGuardUntilMs = 0;
+                    m_autoPoolKeepFocusUsedInCurrentLockedEpoch = false;
                     SetVisual(fx, MakeHiddenVisual());
                 }
                 m_crossingToggleActive = false;
@@ -4955,15 +4990,20 @@ namespace SoftKvm
             bool isLocalDragging = false,
             std::optional<int64_t> unifiedTsUs = std::nullopt,
             std::string_view leaseOwnerHostId = {},
-            uint8_t heldButtonsMask = 0u)
+            uint8_t heldButtonsMask = 0u,
+            bool isPhysicalLocalInput = true)
         {
             StateMachineEffects fx{};
             uint64_t const effectiveNowMs = (nowMs > 0)
                 ? nowMs
                 : (wallClockMs > 0 ? static_cast<uint64_t>(wallClockMs) : 0ULL);
-            if (effectiveNowMs > 0ULL)
+            // 严禁使用远端注入、对端租约或墙钟兜底污染本机单调物理输入时间戳
+            bool const leaseOwnedByLocalOrNone = leaseOwnerHostId.empty()
+                || (!m_localHostId.empty()
+                    && UnifiedEventPrecedence::CompareAsciiLower(leaseOwnerHostId, m_localHostId) == 0);
+            if (isPhysicalLocalInput && nowMs > 0ULL && leaseOwnedByLocalOrNone)
             {
-                RecordLocalPhysicalInput(static_cast<int64_t>(effectiveNowMs));
+                RecordLocalPhysicalInput(static_cast<int64_t>(nowMs));
             }
 
             std::optional<std::pair<double, double>> prevPt;
@@ -5158,6 +5198,8 @@ namespace SoftKvm
 
                         RecordOutboundSessionEnd(effectiveNowMs > 0 ? effectiveNowMs : m_lastRemoteActivityMs);
                         m_state = KvmState::Locked;
+                        m_recentLocalFocusGuardUntilMs = 0;
+                        m_autoPoolKeepFocusUsedInCurrentLockedEpoch = false;
                         m_activeSessionId = 0;
                         m_crossingArmedOnRemote = false;
                         m_lastRemoteActivityMs = 0;
@@ -5279,6 +5321,7 @@ namespace SoftKvm
             }
 
             m_state = KvmState::PooledLocalFocus;
+            m_recentLocalFocusGuardUntilMs = 0;
             m_crossingToggleActive = true;
             m_remoteCrossingActive = (m_ledger.poolMode == PoolMode::PooledOpen);
             m_crossingArmedOnRemote = IsEffectiveCrossingOpen();
@@ -5396,6 +5439,8 @@ namespace SoftKvm
                 {
                     bool const wasPooled = IsCrossingToggleActive();
                     m_state = KvmState::Locked;
+                    m_recentLocalFocusGuardUntilMs = 0;
+                    m_autoPoolKeepFocusUsedInCurrentLockedEpoch = false;
                     m_ledger.poolMode = PoolMode::Locked;
                     m_ledger.activeFocusHostId.clear();
                     m_ledger.initiatorHostId.clear();
@@ -5432,6 +5477,8 @@ namespace SoftKvm
                     return fx;
                 }
                 m_state = KvmState::Locked;
+                m_recentLocalFocusGuardUntilMs = 0;
+                m_autoPoolKeepFocusUsedInCurrentLockedEpoch = false;
                 m_ledger.poolMode = PoolMode::Locked;
                 m_ledger.activeFocusHostId.clear();
                 m_ledger.sessionId = 0;
@@ -5592,6 +5639,7 @@ namespace SoftKvm
                     bool const wasAnyActive = (m_ledger.poolMode != PoolMode::Locked)
                         || m_crossingToggleActive
                         || m_remoteCrossingActive;
+                    bool const wasLocked = (m_state == KvmState::Locked);
                     bool const prevCursorLocked = (m_ledger.poolMode == PoolMode::PooledCursorLocked);
                     bool const wasRemoteFocus = (m_state == KvmState::PooledRemoteFocus);
 
@@ -5619,7 +5667,16 @@ namespace SoftKvm
                     if (!m_calibrationFreeCross)
                     {
                         m_state = KvmState::Locked;
-                        m_recentLocalFocusGuardUntilMs = 0;
+                        std::string const normReason = NormalizeAsciiTrimLower(msg.reason);
+                        bool const isInternalSelfHealEcho = wasLocked
+                            && (normReason == "watchdog_timeout"
+                                || normReason == "controlled_idle_preempt"
+                                || normReason == "tray_reclaim"
+                                || normReason == "manual_reclaim");
+                        if (!isInternalSelfHealEcho)
+                        {
+                            m_recentLocalFocusGuardUntilMs = 0;
+                        }
                         m_autoPoolKeepFocusUsedInCurrentLockedEpoch = false;
                     }
                     if (wasRemoteFocus)
@@ -5726,6 +5783,8 @@ namespace SoftKvm
                     && NormalizeAsciiTrimLower(msg.reason) == "auto_pool"
                     && !lockedOnScreen
                     && !focusIsLocal
+                    && !m_localHostId.empty()
+                    && m_localTopology.activeDisplayCount > 0
                     && CountActiveDisplays(m_localTopology) > 0
                     && !m_sessionLocked
                     && !m_secureInputOrDesktopActive
@@ -5811,6 +5870,7 @@ namespace SoftKvm
                 }
                 m_crossingToggleActive = true;
                 m_emergencyReclaimPausedAutoPool = false;
+                m_recentLocalFocusGuardUntilMs = 0;
                 m_remoteCrossingActive = (nextMode == PoolMode::PooledOpen);
                 m_crossingArmedOnRemote = IsEffectiveCrossingOpen();
                 ResetPendingOutboundCross();
@@ -6684,6 +6744,7 @@ namespace SoftKvm
             m_ledger.sessionId = m_activeSessionId;
 
             m_state = KvmState::PooledLocalFocus;
+            m_recentLocalFocusGuardUntilMs = 0;
             m_emergencyReclaimPausedAutoPool = false;
             m_crossingToggleActive = true;
             m_remoteCrossingActive = true;
@@ -6725,35 +6786,6 @@ namespace SoftKvm
                     m_recentLocalFocusGuardUntilMs,
                     nowMs + kAutoPoolLocalFocusGuardMs);
             }
-        }
-
-        static std::string NormalizeAsciiTrimLower(std::string_view sv)
-        {
-            auto isAsciiSpace = [](unsigned char c) noexcept -> bool {
-                return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
-            };
-            size_t start = 0;
-            while (start < sv.size() && isAsciiSpace(static_cast<unsigned char>(sv[start])))
-            {
-                ++start;
-            }
-            size_t end = sv.size();
-            while (end > start && isAsciiSpace(static_cast<unsigned char>(sv[end - 1])))
-            {
-                --end;
-            }
-            std::string out;
-            out.reserve(end - start);
-            for (size_t i = start; i < end; ++i)
-            {
-                unsigned char c = static_cast<unsigned char>(sv[i]);
-                if (c >= 'A' && c <= 'Z')
-                {
-                    c = static_cast<unsigned char>(c - 'A' + 'a');
-                }
-                out.push_back(static_cast<char>(c));
-            }
-            return out;
         }
 
         std::string LocalOs() const
