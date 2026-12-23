@@ -276,6 +276,7 @@ public enum AudioEndpointClassifier {
         "cable output",
         "existentialaudio",
         "soundflower",
+        "midisplay virtual",
         "midisplay virtual mic",
     ]
 
@@ -1721,12 +1722,26 @@ public final class SystemAudioOutputMonitor: @unchecked Sendable {
     }
 
     /// 切换 macOS 系统默认输入设备（`kAudioHardwarePropertyDefaultInputDevice`，公开稳定 CoreAudio API）。
+    /// 当缓存尚未初始化（如启动崩溃 WAL 恢复）或刚完成热插拔时自动回退查询实时 CoreAudio 端点目录。
     @discardableResult
     public func setDefaultInputDevice(deviceUid: String) -> Bool {
-        guard let endpoint = endpointSnapshot(forUid: deviceUid), endpoint.isInput else {
+        if let endpoint = endpointSnapshot(forUid: deviceUid), endpoint.isInput {
+            return catalogReader.writeDefaultInputDevice(deviceId: endpoint.deviceId)
+        }
+        let liveEndpoints = catalogReader.readAllEndpoints()
+        guard let live = liveEndpoints.first(where: { $0.deviceUid == deviceUid && $0.isInput }) else {
             return false
         }
-        return catalogReader.writeDefaultInputDevice(deviceId: endpoint.deviceId)
+        return catalogReader.writeDefaultInputDevice(deviceId: live.deviceId)
+    }
+
+    /// 读取当前在线的非虚拟物理输入设备 UID 列表（供默认输入设备还原兜底使用，请在后台队列调用）。
+    public func readOnlineNonVirtualInputDeviceUids() -> [String] {
+        let cached = cachedAllEndpoints
+        let source = cached.isEmpty ? catalogReader.readAllEndpoints() : cached
+        return source
+            .filter { $0.isInput && !$0.isVirtualLoopback && !$0.isPrivateAggregate }
+            .map(\.deviceUid)
     }
 
     /// 处理单台输入设备上报的硬件输入音量/静音变更；受独立 `inputEchoGuard` 与模拟静音保护。

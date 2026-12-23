@@ -430,6 +430,17 @@ public final class CoreAudioDirectedOutputSink {
     public static let sampleRate: Double = 48_000.0
     public static let maxFramesPerChunk: Int = 4096
     public static let slotRingCapacityFrames: Int = 8192
+    public static let formatReconfigRetryDelaysMs: [Int] = [60, 140, 300, 600]
+
+    /// 当目标输出设备物理通道数 `deviceChannelCount > 2`（如 BlackHole 16ch / 64ch）时，
+    /// 构造 `[0, 1, -1, -1, ...]` 通道映射，确保 ch0/ch1 承载双声道镜像、ch2..chN-1 严格清零。
+    public static func buildStereoChannelMap(deviceChannelCount: Int) -> [Int32]? {
+        guard deviceChannelCount > 2 else { return nil }
+        var channelMap = [Int32](repeating: -1, count: deviceChannelCount)
+        channelMap[0] = 0
+        channelMap[1] = 1
+        return channelMap
+    }
 
     public let deviceId: AudioDeviceID
     public let deviceUid: String
@@ -451,12 +462,15 @@ public final class CoreAudioDirectedOutputSink {
     private var audioUnit: AudioComponentInstance?
     private var deviceListenerBlock: AudioObjectPropertyListenerBlock?
     private var registeredListenerAddresses: [AudioObjectPropertyAddress] = []
+    private var registeredStreamListeners: [(streamId: AudioStreamID, address: AudioObjectPropertyAddress, block: AudioObjectPropertyListenerBlock)] = []
+    private var reconfigEpoch: UInt64 = 0
     private var preferred16BitNegotiated: Bool = false
 
     private var _isRunning: Bool = false
     private var _isInvalidated: Bool = false
     private var _outputChannelCount: Int = 2
     private var _reconfigureCount: Int = 0
+    private var _lastProbedLatency: CoreAudioLatencyMeasurement?
     private var _onDeviceInvalidated: ((String) -> Void)?
     private var _onFormatReconfigured: ((_ channelCount: Int, _ nominalSampleRate: Double) -> Void)?
     private var _onLatencyChanged: ((_ deviceId: AudioDeviceID, _ measurement: CoreAudioLatencyMeasurement) -> Void)?
@@ -483,6 +497,12 @@ public final class CoreAudioDirectedOutputSink {
         stateLock.lock()
         defer { stateLock.unlock() }
         return _reconfigureCount
+    }
+
+    public var lastProbedLatency: CoreAudioLatencyMeasurement? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _lastProbedLatency
     }
 
     public var renderedFrameCount: UInt64 {
@@ -946,7 +966,7 @@ public final class CoreAudioDirectedOutputSink {
             throw err
         }
 
-        let initialLatency = CoreAudioLatencyProbe.probe(deviceId: deviceId, isInput: false)
+        let initialLatency = CoreAudioLatencyProbe.probe(deviceId: deviceId, isInput: false, audioUnit: audioUnit)
         rustRenderBoxPtr.pointee.hwLatencyUs = initialLatency.totalLatencyUs
         rustRenderBoxPtr.pointee.postHostTimeLatencyUs = initialLatency.postHostTimeLatencyUs
         OSMemoryBarrier()
@@ -956,6 +976,7 @@ public final class CoreAudioDirectedOutputSink {
         stateLock.lock()
         _isRunning = true
         _isInvalidated = false
+        _lastProbedLatency = initialLatency
         let latencyCb = _onLatencyChanged
         stateLock.unlock()
 
@@ -1115,6 +1136,7 @@ public final class CoreAudioDirectedOutputSink {
     private func stopLocked() {
         let hadUnit = (audioUnit != nil)
         let startNs = DispatchTime.now().uptimeNanoseconds
+        reconfigEpoch &+= 1
         contextPtr.pointee.active = 0
         OSMemoryBarrier()
 
@@ -1196,11 +1218,13 @@ public final class CoreAudioDirectedOutputSink {
             UInt32(MemoryLayout<UInt32>.size)
         )
 
-        let physicalCh = max(
-            1,
-            min(2, CoreAudioEndpointCatalogReader.readChannelCount(deviceId: deviceId, scope: kAudioObjectPropertyScopeOutput))
+        let rawPhysicalCh = CoreAudioEndpointCatalogReader.readChannelCount(
+            deviceId: deviceId,
+            scope: kAudioObjectPropertyScopeOutput
         )
+        let physicalCh = max(1, min(2, rawPhysicalCh))
         try applyInputStreamFormatLocked(unit: unit, channelCount: physicalCh)
+        applyMultiChannelMapIfNeededLocked(unit: unit, deviceChannelCount: rawPhysicalCh)
 
         var cbStruct = AURenderCallbackStruct(
             inputProc: directedOutputRenderCallback,
@@ -1252,7 +1276,95 @@ public final class CoreAudioDirectedOutputSink {
         stateLock.unlock()
     }
 
+    private func applyMultiChannelMapIfNeededLocked(unit: AudioComponentInstance, deviceChannelCount: Int) {
+        guard var channelMap = Self.buildStereoChannelMap(deviceChannelCount: deviceChannelCount) else {
+            return
+        }
+        let status = channelMap.withUnsafeMutableBufferPointer { buf -> OSStatus in
+            guard let base = buf.baseAddress else { return kAudioHardwareUnspecifiedError }
+            return AudioUnitSetProperty(
+                unit,
+                kAudioOutputUnitProperty_ChannelMap,
+                kAudioUnitScope_Output,
+                0,
+                base,
+                UInt32(buf.count * MemoryLayout<Int32>.size)
+            )
+        }
+        if status != noErr {
+            AudioDiagnosticsLog.warn(
+                "sink ChannelMap(\(deviceChannelCount)ch) failed deviceID=\(deviceId) uid=\(deviceUid) status=\(AudioHalStatusFormatter.formatOSStatus(status))"
+            )
+        }
+    }
+
     // MARK: AirPods A2DP <-> HFP Hot-Reconfiguration & Device Disconnect Listener (Control Queue Only)
+
+    private func probeAndNotifyLatencyLocked() {
+        guard Self.isDeviceAlive(deviceId) else { return }
+        let measurement = CoreAudioLatencyProbe.probe(deviceId: deviceId, isInput: false, audioUnit: audioUnit)
+        rustRenderBoxPtr.pointee.hwLatencyUs = measurement.totalLatencyUs
+        rustRenderBoxPtr.pointee.postHostTimeLatencyUs = measurement.postHostTimeLatencyUs
+        OSMemoryBarrier()
+        stateLock.lock()
+        _lastProbedLatency = measurement
+        let latencyCb = _onLatencyChanged
+        stateLock.unlock()
+        latencyCb?(deviceId, measurement)
+    }
+
+    private func readOutputStreamIdsLocked() -> [AudioStreamID] {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreams,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectHasProperty(deviceId, &address) else { return [] }
+        var dataSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(deviceId, &address, 0, nil, &dataSize) == noErr,
+              dataSize >= UInt32(MemoryLayout<AudioStreamID>.size) else {
+            return []
+        }
+        let count = Int(dataSize) / MemoryLayout<AudioStreamID>.size
+        var streamIds = [AudioStreamID](repeating: AudioStreamID(kAudioObjectUnknown), count: count)
+        let status = streamIds.withUnsafeMutableBufferPointer { buf -> OSStatus in
+            guard let base = buf.baseAddress else { return kAudioHardwareUnspecifiedError }
+            return AudioObjectGetPropertyData(deviceId, &address, 0, nil, &dataSize, base)
+        }
+        guard status == noErr else { return [] }
+        return streamIds.filter { $0 != AudioStreamID(kAudioObjectUnknown) }
+    }
+
+    private func reinstallOutputStreamLatencyListenersLocked() {
+        removeOutputStreamLatencyListenersLocked()
+        let streamIds = readOutputStreamIdsLocked()
+        guard !streamIds.isEmpty else { return }
+        var latencyAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioStreamPropertyLatency,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        for sid in streamIds {
+            guard AudioObjectHasProperty(sid, &latencyAddr) else { continue }
+            var copy = latencyAddr
+            let streamBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                guard let self, self.audioUnit != nil else { return }
+                self.probeAndNotifyLatencyLocked()
+            }
+            if AudioObjectAddPropertyListenerBlock(sid, &copy, controlQueue, streamBlock) == noErr {
+                registeredStreamListeners.append((streamId: sid, address: copy, block: streamBlock))
+            }
+        }
+    }
+
+    private func removeOutputStreamLatencyListenersLocked() {
+        guard !registeredStreamListeners.isEmpty else { return }
+        for entry in registeredStreamListeners {
+            var copy = entry.address
+            _ = AudioObjectRemovePropertyListenerBlock(entry.streamId, &copy, controlQueue, entry.block)
+        }
+        registeredStreamListeners.removeAll()
+    }
 
     private func installDeviceListenersLocked() {
         removeDeviceListenersLocked()
@@ -1279,6 +1391,16 @@ public final class CoreAudioDirectedOutputSink {
                 mElement: kAudioObjectPropertyElementMain
             ),
             AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertySafetyOffset,
+                mScope: kAudioObjectPropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            ),
+            AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyStreams,
+                mScope: kAudioObjectPropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            ),
+            AudioObjectPropertyAddress(
                 mSelector: kAudioDevicePropertyDeviceIsAlive,
                 mScope: kAudioObjectPropertyScopeGlobal,
                 mElement: kAudioObjectPropertyElementMain
@@ -1289,6 +1411,7 @@ public final class CoreAudioDirectedOutputSink {
             guard let self else { return }
             var aliveChanged = false
             var formatChanged = false
+            var streamsChanged = false
             var latencyChanged = false
             for i in 0..<Int(numAddresses) {
                 let sel = addressesPtr[i].mSelector
@@ -1298,8 +1421,12 @@ public final class CoreAudioDirectedOutputSink {
                     || sel == kAudioDevicePropertyStreamConfiguration {
                     formatChanged = true
                     latencyChanged = true
+                } else if sel == kAudioDevicePropertyStreams {
+                    streamsChanged = true
+                    latencyChanged = true
                 } else if sel == kAudioDevicePropertyBufferFrameSize
-                    || sel == kAudioDevicePropertyLatency {
+                    || sel == kAudioDevicePropertyLatency
+                    || sel == kAudioDevicePropertySafetyOffset {
                     latencyChanged = true
                 }
             }
@@ -1309,18 +1436,14 @@ public final class CoreAudioDirectedOutputSink {
                 self.handleDeviceInvalidatedLocked()
                 return
             }
+            if streamsChanged && Self.isDeviceAlive(self.deviceId) {
+                self.reinstallOutputStreamLatencyListenersLocked()
+            }
             if formatChanged {
                 self.reconfigureForDeviceFormatChangeLocked()
             }
             if latencyChanged && Self.isDeviceAlive(self.deviceId) {
-                let measurement = CoreAudioLatencyProbe.probe(deviceId: self.deviceId, isInput: false)
-                self.rustRenderBoxPtr.pointee.hwLatencyUs = measurement.totalLatencyUs
-                self.rustRenderBoxPtr.pointee.postHostTimeLatencyUs = measurement.postHostTimeLatencyUs
-                OSMemoryBarrier()
-                self.stateLock.lock()
-                let latencyCb = self._onLatencyChanged
-                self.stateLock.unlock()
-                latencyCb?(self.deviceId, measurement)
+                self.probeAndNotifyLatencyLocked()
             }
         }
 
@@ -1334,9 +1457,11 @@ public final class CoreAudioDirectedOutputSink {
         }
         deviceListenerBlock = block
         registeredListenerAddresses = installed
+        reinstallOutputStreamLatencyListenersLocked()
     }
 
     private func removeDeviceListenersLocked() {
+        removeOutputStreamLatencyListenersLocked()
         guard let block = deviceListenerBlock else { return }
         for addr in registeredListenerAddresses {
             var copy = addr
@@ -1346,8 +1471,45 @@ public final class CoreAudioDirectedOutputSink {
         registeredListenerAddresses.removeAll()
     }
 
+    private func scheduleFormatReconfigRetryOrInvalidateLocked(
+        retryAttempt: Int,
+        currentEpoch: UInt64,
+        reason: String
+    ) {
+        if Self.isDeviceAlive(deviceId), retryAttempt < Self.formatReconfigRetryDelaysMs.count {
+            let delayMs = Self.formatReconfigRetryDelaysMs[retryAttempt]
+            AudioDiagnosticsLog.warn(
+                "sink reconfig transient failure (\(reason)) -> scheduling backoff retry \(retryAttempt + 1)/\(Self.formatReconfigRetryDelaysMs.count) in \(delayMs)ms deviceID=\(deviceId) uid=\(deviceUid)"
+            )
+            controlQueue.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
+                self?.reconfigureForDeviceFormatChangeLocked(
+                    retryAttempt: retryAttempt + 1,
+                    expectedEpoch: currentEpoch
+                )
+            }
+            return
+        }
+        handleDeviceInvalidatedLocked()
+    }
+
     /// 热重配状态机（独立控制串行队列执行）：`Stop -> Uninitialize -> 重新查询物理声道与格式 -> Initialize -> Start`。
-    private func reconfigureForDeviceFormatChangeLocked() {
+    /// 遇蓝牙 eSCO（HFP 16/24kHz 1ch <-> A2DP 48kHz 2ch）切换瞬态失败且设备仍在线时，执行最多 4 次指数退避重配
+    /// （`60ms -> 140ms -> 300ms -> 600ms`），避免误判耳机断连触发防外放静音。
+    private func reconfigureForDeviceFormatChangeLocked(
+        retryAttempt: Int = 0,
+        expectedEpoch: UInt64? = nil
+    ) {
+        if let expectedEpoch, expectedEpoch != reconfigEpoch {
+            return
+        }
+        let currentEpoch: UInt64
+        if let expectedEpoch {
+            currentEpoch = expectedEpoch
+        } else {
+            reconfigEpoch &+= 1
+            currentEpoch = reconfigEpoch
+        }
+
         guard let unit = audioUnit else { return }
         let startNs = DispatchTime.now().uptimeNanoseconds
         guard Self.isDeviceAlive(deviceId) else {
@@ -1373,19 +1535,26 @@ public final class CoreAudioDirectedOutputSink {
         var newRate = Self.sampleRate
 
         while true {
-            newChannels = max(
-                1,
-                min(2, CoreAudioEndpointCatalogReader.readChannelCount(deviceId: deviceId, scope: kAudioObjectPropertyScopeOutput))
+            let rawPhysicalCh = CoreAudioEndpointCatalogReader.readChannelCount(
+                deviceId: deviceId,
+                scope: kAudioObjectPropertyScopeOutput
             )
+            newChannels = max(1, min(2, rawPhysicalCh))
             newRate = CoreAudioEndpointCatalogReader.readNominalSampleRate(deviceId: deviceId)
 
             do {
                 try applyInputStreamFormatLocked(unit: unit, channelCount: newChannels)
+                applyMultiChannelMapIfNeededLocked(unit: unit, deviceChannelCount: rawPhysicalCh)
                 let initStatus = AudioUnitInitialize(unit)
                 guard initStatus == noErr else {
                     let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
-                    AudioDiagnosticsLog.error("sink reconfig init failed deviceID=\(deviceId) uid=\(deviceUid) ch=\(newChannels) rate=\(Int(newRate)) elapsed=\(ms)ms status=\(AudioHalStatusFormatter.formatOSStatus(initStatus))")
-                    handleDeviceInvalidatedLocked()
+                    let statusDesc = AudioHalStatusFormatter.formatOSStatus(initStatus)
+                    AudioDiagnosticsLog.error("sink reconfig init failed deviceID=\(deviceId) uid=\(deviceUid) ch=\(newChannels) rate=\(Int(newRate)) attempt=\(retryAttempt) elapsed=\(ms)ms status=\(statusDesc)")
+                    scheduleFormatReconfigRetryOrInvalidateLocked(
+                        retryAttempt: retryAttempt,
+                        currentEpoch: currentEpoch,
+                        reason: "init:\(statusDesc)"
+                    )
                     return
                 }
                 contextPtr.pointee.active = 1
@@ -1412,13 +1581,23 @@ public final class CoreAudioDirectedOutputSink {
                 }
 
                 let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
-                AudioDiagnosticsLog.error("sink reconfig start failed deviceID=\(deviceId) uid=\(deviceUid) ch=\(newChannels) rate=\(Int(newRate)) elapsed=\(ms)ms status=\(AudioHalStatusFormatter.formatOSStatus(startStatus))")
-                handleDeviceInvalidatedLocked()
+                let statusDesc = AudioHalStatusFormatter.formatOSStatus(startStatus)
+                AudioDiagnosticsLog.error("sink reconfig start failed deviceID=\(deviceId) uid=\(deviceUid) ch=\(newChannels) rate=\(Int(newRate)) attempt=\(retryAttempt) elapsed=\(ms)ms status=\(statusDesc)")
+                scheduleFormatReconfigRetryOrInvalidateLocked(
+                    retryAttempt: retryAttempt,
+                    currentEpoch: currentEpoch,
+                    reason: "start:\(statusDesc)"
+                )
                 return
             } catch {
                 let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
-                AudioDiagnosticsLog.error("sink reconfig failed deviceID=\(deviceId) uid=\(deviceUid) ch=\(newChannels) rate=\(Int(newRate)) elapsed=\(ms)ms err=\(AudioHalStatusFormatter.describeError(error))")
-                handleDeviceInvalidatedLocked()
+                let errDesc = AudioHalStatusFormatter.describeError(error)
+                AudioDiagnosticsLog.error("sink reconfig failed deviceID=\(deviceId) uid=\(deviceUid) ch=\(newChannels) rate=\(Int(newRate)) attempt=\(retryAttempt) elapsed=\(ms)ms err=\(errDesc)")
+                scheduleFormatReconfigRetryOrInvalidateLocked(
+                    retryAttempt: retryAttempt,
+                    currentEpoch: currentEpoch,
+                    reason: "err:\(errDesc)"
+                )
                 return
             }
         }
@@ -1429,8 +1608,10 @@ public final class CoreAudioDirectedOutputSink {
         callback = _onFormatReconfigured
         stateLock.unlock()
 
+        probeAndNotifyLatencyLocked()
+
         let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
-        AudioDiagnosticsLog.info("sink reconfig ok deviceID=\(deviceId) uid=\(deviceUid) ch=\(newChannels) rate=\(Int(newRate)) elapsed=\(ms)ms")
+        AudioDiagnosticsLog.info("sink reconfig ok deviceID=\(deviceId) uid=\(deviceUid) ch=\(newChannels) rate=\(Int(newRate)) attempt=\(retryAttempt) elapsed=\(ms)ms")
         callback?(newChannels, newRate)
     }
 
@@ -2595,21 +2776,30 @@ public enum VirtualMicBridgeStatus: Equatable, Sendable {
         if case .available(_, _, let name) = self { return name }
         return ""
     }
+
+    public var targetDeviceUid: String? {
+        if case .available(_, let uid, _) = self { return uid }
+        return nil
+    }
 }
 
 /// $0 虚拟麦自动探测与定向写入桥接器（§4.3.3）：
-/// - 自动扫描本机已安装的 `BlackHole 2ch` / `BlackHole 16ch` / `VB-Cable` 环回设备，支持热插拔重扫；
+/// - 自动扫描本机已安装的 `MiDisplay Virtual` / `BlackHole 2ch` / `BlackHole 16ch` / `BlackHole 64ch` / `VB-Cable` / `Soundflower (2ch)` 环回设备，支持热插拔重扫；
 /// - 通过定向 `CoreAudioDirectedOutputSink` 写入纯净单声道麦克风流；
 /// - 未勾选本机接收（`localReceiveEnabled == false`）时写入纯净静音帧实现本机防串麦软隔离。
 public final class MacVirtualMicBridge {
     private static let micSlotSourceId = "midisplay.virtual-mic.feed"
-    private static let priorityMatchers: [String] = [
+    public static let priorityMatchers: [String] = [
+        "midisplay virtual",
         "blackhole 2ch",
         "blackhole 16ch",
+        "blackhole 64ch",
+        "blackhole",
         "vb-cable",
         "vbcable",
         "vb-audio",
-        "blackhole",
+        "soundflower (2ch)",
+        "soundflower",
     ]
 
     private let lock = NSLock()
@@ -2625,6 +2815,10 @@ public final class MacVirtualMicBridge {
         lock.lock()
         defer { lock.unlock() }
         return _status
+    }
+
+    public var targetDeviceUid: String? {
+        status.targetDeviceUid
     }
 
     public var localReceiveEnabled: Bool {

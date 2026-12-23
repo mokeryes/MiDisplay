@@ -1151,6 +1151,155 @@ func runRustAudioSyncTests() {
             )
             try rustSyncExpect(stale == nil, "stale hostTime far outside ±500ms window must be rejected")
         }
+
+        // ------------------------------------------------------------------
+        // Case 10: M5-AudioMicSync 2.3 — AUHAL 延迟累加、启动后探测防覆写 & Bypass+无激活麦校准计划
+        // ------------------------------------------------------------------
+        check("M5-AudioMicSync 2.3: AUHAL kAudioUnitProperty_Latency 累加、防旧 initialLatency 覆写与 Bypass 无激活麦临时借麦校准") {
+            // 1. CoreAudioLatencyMeasurement 累加 audioUnitLatencyUs 至 totalLatencyUs 与 postHostTimeLatencyUs
+            let mWithAu = CoreAudioLatencyMeasurement(
+                deviceId: 202,
+                isInput: false,
+                deviceLatencyFrames: 480,   // 10_000 us
+                streamLatencyFrames: 144,   // 3_000 us
+                safetyOffsetFrames: 96,     // 2_000 us
+                bufferFrameSize: 512,       // 10_667 us
+                sampleRateHz: 48_000.0,
+                audioUnitLatencyUs: 2_500   // 2.5 ms AUHAL internal latency
+            )
+            try rustSyncExpectEqual(mWithAu.audioUnitLatencyUs, 2_500)
+            try rustSyncExpectEqual(mWithAu.totalLatencyUs, 28_167, "totalLatencyUs must add audioUnitLatencyUs")
+            try rustSyncExpectEqual(mWithAu.postHostTimeLatencyUs, 15_500, "postHostTimeLatencyUs must add audioUnitLatencyUs")
+
+            // 2. commitStartedLocalOutputSink 防覆写：pre-start 旧 initialLatency 绝不覆盖启动后最新探测值
+            try rustSyncExpectEqual(
+                CalibrationMicPlanSelector.resolveEffectivePostStartLatencyUs(
+                    preStartLatencyUs: 12_000,
+                    postStartLatencyUs: 185_000,
+                    latestObservedLatencyUs: nil
+                ),
+                185_000,
+                "post-start latency must override stale pre-start initialLatency"
+            )
+            try rustSyncExpectEqual(
+                CalibrationMicPlanSelector.resolveEffectivePostStartLatencyUs(
+                    preStartLatencyUs: 12_000,
+                    postStartLatencyUs: 185_000,
+                    latestObservedLatencyUs: 210_000
+                ),
+                210_000,
+                "latest listener-observed dynamic latency must win over both pre-start and post-start"
+            )
+            try rustSyncExpectEqual(
+                CalibrationMicPlanSelector.resolveEffectivePostStartLatencyUs(
+                    preStartLatencyUs: 12_000,
+                    postStartLatencyUs: nil,
+                    latestObservedLatencyUs: nil
+                ),
+                12_000,
+                "pre-start latency only used as fallback when post-start unavailable"
+            )
+
+            // 3. Bypass + 无激活麦场景下：校准强制 Managed 模式（bypass == false）
+            let bypassNormally = AudioBypassPolicy.shouldUseDirectHardwareBypass(
+                hasIncomingRemoteStreams: false,
+                hasRemoteSubscribersToLocalSystemAudio: false,
+                activeLocalOutputGlobalIds: ["mac::spk"],
+                systemDefaultOutputGlobalId: "mac::spk",
+                localHostSourceVolume: 100,
+                localHostSourceMuted: false,
+                localHostId: "mac",
+                defaultOutputEffectiveRoutedHosts: ["mac"],
+                shouldActivateAec3: false,
+                isCalibrating: false
+            )
+            try rustSyncExpectEqual(bypassNormally, true, "normal single default output should be DirectHardwareBypass")
+
+            let bypassWhileCalibrating = AudioBypassPolicy.shouldUseDirectHardwareBypass(
+                hasIncomingRemoteStreams: false,
+                hasRemoteSubscribersToLocalSystemAudio: false,
+                activeLocalOutputGlobalIds: ["mac::spk"],
+                systemDefaultOutputGlobalId: "mac::spk",
+                localHostSourceVolume: 100,
+                localHostSourceMuted: false,
+                localHostId: "mac",
+                defaultOutputEffectiveRoutedHosts: ["mac"],
+                shouldActivateAec3: false,
+                isCalibrating: true
+            )
+            try rustSyncExpectEqual(bypassWhileCalibrating, false, "calibration must force Managed mode (bypass=false)")
+
+            // 4. 无激活麦时自动临时借用本机内置麦（跳过虚拟环回麦 BlackHole），绝不改 activeMicGlobalId
+            let blackHoleSnap = LocalAudioEndpointSnapshot(
+                deviceId: 50,
+                deviceUid: "BlackHole2ch_UID",
+                name: "BlackHole 2ch",
+                isInput: true,
+                isOutput: true,
+                transport: .virtual,
+                channelCount: 2
+            )
+            let usbMicSnap = LocalAudioEndpointSnapshot(
+                deviceId: 51,
+                deviceUid: "UsbMic_UID",
+                name: "USB Mic",
+                isInput: true,
+                isOutput: false,
+                transport: .usb,
+                channelCount: 1
+            )
+            let builtInMicSnap = LocalAudioEndpointSnapshot(
+                deviceId: 52,
+                deviceUid: "BuiltInMic_UID",
+                name: "MacBook Pro Microphone",
+                isInput: true,
+                isOutput: false,
+                transport: .builtIn,
+                channelCount: 1
+            )
+            let catalog: [AudioEndpointDescriptor] = [
+                AudioEndpointDescriptor(hostId: "mac", hostShortName: "Mac", platformUid: "UsbMic_UID", displayName: "USB Mic", isInput: true, kind: .externalMic),
+                AudioEndpointDescriptor(hostId: "mac", hostShortName: "Mac", platformUid: "BuiltInMic_UID", displayName: "MacBook Pro Microphone", isInput: true, kind: .builtInMic),
+                AudioEndpointDescriptor(hostId: "win", hostShortName: "Win", platformUid: "WinMic_UID", displayName: "Win Mic", isInput: true, kind: .externalMic),
+            ]
+
+            let borrowedWhenNil = CalibrationMicPlanSelector.selectLocalMicForCalibration(
+                activeMicGlobalId: nil,
+                activeMicAlreadyCapturingNormally: false,
+                catalog: catalog,
+                localEndpoints: [blackHoleSnap, usbMicSnap, builtInMicSnap],
+                localHostId: "mac"
+            )
+            try rustSyncExpectEqual(
+                borrowedWhenNil,
+                CalibrationMicPlanSelection(deviceId: 52, deviceUid: "BuiltInMic_UID", isCalibrationOnlyTemporaryMic: true),
+                "calibration with nil activeMicGlobalId must prefer local built-in physical mic"
+            )
+
+            // 远端麦激活时校准亦自动借用本机内置麦
+            let borrowedWhenRemote = CalibrationMicPlanSelector.selectLocalMicForCalibration(
+                activeMicGlobalId: "win::WinMic_UID",
+                activeMicAlreadyCapturingNormally: false,
+                catalog: catalog,
+                localEndpoints: [blackHoleSnap, usbMicSnap, builtInMicSnap],
+                localHostId: "mac"
+            )
+            try rustSyncExpectEqual(
+                borrowedWhenRemote,
+                CalibrationMicPlanSelection(deviceId: 52, deviceUid: "BuiltInMic_UID", isCalibrationOnlyTemporaryMic: true),
+                "calibration with remote active mic must borrow local physical mic"
+            )
+
+            // 仅存在 BlackHole 虚拟输入且无物理麦时返回 nil（严禁借用虚拟回环麦）
+            let onlyVirtual = CalibrationMicPlanSelector.selectLocalMicForCalibration(
+                activeMicGlobalId: nil,
+                activeMicAlreadyCapturingNormally: false,
+                catalog: [],
+                localEndpoints: [blackHoleSnap],
+                localHostId: "mac"
+            )
+            try rustSyncExpectEqual(onlyVirtual, nil, "calibration must never borrow virtual loopback mic")
+        }
     }
 
     if failed == 0 {

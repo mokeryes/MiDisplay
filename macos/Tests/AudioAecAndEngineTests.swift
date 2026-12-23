@@ -1607,6 +1607,100 @@ func runAudioAecAndEngineTests() {
         try aaeExpectEqual(bMetrics.droppedProtocolErrors, 0)
     }
 
+    check("M5-AudioMicSync: BlackHole 64ch 虚拟麦优先级匹配与多声道 ChannelMap [0, 1, -1, ...] 构造") {
+        let builtIn = LocalAudioEndpointSnapshot(
+            deviceId: 10,
+            deviceUid: "BuiltInSpeakerDevice",
+            name: "MacBook Pro Speakers",
+            isInput: false,
+            isOutput: true,
+            transport: .builtIn,
+            channelCount: 2
+        )
+        let bh64 = LocalAudioEndpointSnapshot(
+            deviceId: 64,
+            deviceUid: "BlackHole64ch_UID",
+            name: "BlackHole 64ch",
+            isInput: true,
+            isOutput: true,
+            transport: .virtual,
+            inputChannelCount: 64,
+            outputChannelCount: 64,
+            channelCount: 64
+        )
+        let bh2 = LocalAudioEndpointSnapshot(
+            deviceId: 2,
+            deviceUid: "BlackHole2ch_UID",
+            name: "BlackHole 2ch",
+            isInput: true,
+            isOutput: true,
+            transport: .virtual,
+            channelCount: 2
+        )
+        let miVirt = LocalAudioEndpointSnapshot(
+            deviceId: 1,
+            deviceUid: "MiDisplayVirtual_UID",
+            name: "MiDisplay Virtual",
+            isInput: true,
+            isOutput: true,
+            transport: .virtual,
+            channelCount: 2
+        )
+        let sf2 = LocalAudioEndpointSnapshot(
+            deviceId: 99,
+            deviceUid: "Soundflower2ch_UID",
+            name: "Soundflower (2ch)",
+            isInput: true,
+            isOutput: true,
+            transport: .virtual,
+            channelCount: 2
+        )
+
+        // 1. 仅安装 BlackHole 64ch 时成功匹配并暴露 targetDeviceUid
+        let onlyBh64 = MacVirtualMicBridge.detectVirtualMic(from: [builtIn, bh64])
+        try aaeExpectEqual(onlyBh64, .available(deviceId: 64, deviceUid: "BlackHole64ch_UID", name: "BlackHole 64ch"))
+        try aaeExpectEqual(onlyBh64.targetDeviceUid, "BlackHole64ch_UID")
+
+        // 2. 优先级顺序：MiDisplay Virtual > BlackHole 2ch > BlackHole 64ch > Soundflower (2ch)
+        try aaeExpectEqual(
+            MacVirtualMicBridge.detectVirtualMic(from: [sf2, bh64, bh2, miVirt]).targetDeviceUid,
+            "MiDisplayVirtual_UID"
+        )
+        try aaeExpectEqual(
+            MacVirtualMicBridge.detectVirtualMic(from: [sf2, bh64, bh2]).targetDeviceUid,
+            "BlackHole2ch_UID"
+        )
+        try aaeExpectEqual(
+            MacVirtualMicBridge.detectVirtualMic(from: [sf2, bh64]).targetDeviceUid,
+            "BlackHole64ch_UID"
+        )
+        try aaeExpectEqual(
+            MacVirtualMicBridge.detectVirtualMic(from: [builtIn, sf2]).targetDeviceUid,
+            "Soundflower2ch_UID"
+        )
+        try aaeExpectEqual(MacVirtualMicBridge.detectVirtualMic(from: [builtIn]), .notInstalled)
+
+        // 3. ChannelMap 构造：<=2ch 返回 nil；16ch/64ch 返回 [0, 1, -1, -1, ...] 精确清零多余通道
+        try aaeExpect(CoreAudioDirectedOutputSink.buildStereoChannelMap(deviceChannelCount: 1) == nil, "1ch should not require channelMap")
+        try aaeExpect(CoreAudioDirectedOutputSink.buildStereoChannelMap(deviceChannelCount: 2) == nil, "2ch should not require channelMap")
+
+        guard let map16 = CoreAudioDirectedOutputSink.buildStereoChannelMap(deviceChannelCount: 16) else {
+            throw AudioEngineTestError(description: "16ch channelMap must not be nil")
+        }
+        try aaeExpectEqual(map16.count, 16)
+        try aaeExpectEqual(map16[0], 0)
+        try aaeExpectEqual(map16[1], 1)
+        try aaeExpect(map16.dropFirst(2).allSatisfy { $0 == -1 }, "16ch ch2..ch15 must all be -1")
+
+        guard let map64 = CoreAudioDirectedOutputSink.buildStereoChannelMap(deviceChannelCount: 64) else {
+            throw AudioEngineTestError(description: "64ch channelMap must not be nil")
+        }
+        try aaeExpectEqual(map64.count, 64)
+        try aaeExpectEqual(map64[0], 0)
+        try aaeExpectEqual(map64[1], 1)
+        try aaeExpect(map64.dropFirst(2).allSatisfy { $0 == -1 }, "64ch ch2..ch63 must all be -1")
+    }
+
     if failed > 0 {
         fputs("❌ AudioAecAndEngineTests: \(passed) passed, \(failed) failed\n", stderr)
         exit(1)
